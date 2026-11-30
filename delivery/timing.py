@@ -650,6 +650,34 @@ DIVIDE_IN_PLACE_F64 = "divide_inplace_f64" if ON_ARM64 else None
 DECAY, DIVISOR, NEAR_ONE = 0.999, 1.001, 1e-6
 
 
+# The loops of the binding that take float64 comparisons, where they are
+# built: ARM64 only. Elsewhere the statements are timed as calls left to NumPy.
+LESS_F64 = "less_f64" if ON_ARM64 else None
+EQUAL_F64 = "equal_f64" if ON_ARM64 else None
+# The number the comparisons with a number compare with: the middle of the
+# timed values' range, so that half the answers are True.
+THRESHOLD = 0.0
+# Element counts the comparisons are timed at: in the second-level cache, in
+# the system cache, and beyond every cache. The issue that asked for them
+# measured NumPy at these (docs/elementwise-arm64-findings.md).
+COMPARE_SIZES = (65_536, 1_048_576, 16_777_216)
+
+
+def _less_than_number(x: np.ndarray) -> np.ndarray:
+    """Run `x < 0.0`."""
+    return x < THRESHOLD
+
+
+def _less(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Run `x < y`."""
+    return x < y
+
+
+def _equal(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Run `x == y`."""
+    return x == y
+
+
 def _set_element(x: np.ndarray) -> None:
     """Run `x[3] = 1.0`."""
     x[3] = 1.0
@@ -696,6 +724,10 @@ TAKEN: tuple[Timed, ...] = (
           min_n=INPLACE_MIN_N_F64),
     Timed("inplace", "np.divide(w, b, out=w)", "float64", _floats_and_near_one, _divide_out, DIVIDE_IN_PLACE_F64,
           min_n=INPLACE_MIN_N_F64),
+    Timed("compare", "x < 0.0", "float64", partial(_floats, np.float64), _less_than_number, LESS_F64,
+          sizes=COMPARE_SIZES),
+    Timed("compare", "x < y", "float64", _two_floats, _less, LESS_F64, sizes=COMPARE_SIZES),
+    Timed("compare", "x == y", "float64", _two_floats, _equal, EQUAL_F64, sizes=COMPARE_SIZES),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
     Timed("compress", "x[mask]", "float32, half selected", partial(_masked, np.float32, HALF), lambda x, m: x[m], "compress_f32"),
     Timed("compress", "x[mask]", "float64, half selected", partial(_masked, np.float64, HALF), lambda x, m: x[m], "compress_f64"),
@@ -846,6 +878,8 @@ LEFT: tuple[Timed, ...] = (
     Timed("inplace", "a + b", "float32", _two_float32s, np.add, None),
     Timed("inplace", "a * b", "float64", _two_floats, np.multiply, None),
     Timed("inplace", "a / b", "float64", _floats_and_near_one, np.divide, None),
+    Timed("compare", "x[::2] < 0.0", "float64, strided", partial(_floats, np.float64),
+          lambda x: x[::2] < THRESHOLD, None),
     Timed("astype", "x.astype(np.float64)", "uint8", _bytes, lambda x: x.astype(np.float64), None),
     Timed("sum", "np.sum(x)", "int64", partial(_ints, np.int64), np.sum, None),
     Timed("sum", "np.sum(x[::2])", "float32, strided", partial(_floats, np.float32), lambda x: np.sum(x[::2]), None),

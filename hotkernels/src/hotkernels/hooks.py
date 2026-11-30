@@ -50,8 +50,8 @@ BOTTLENECK_PROBE_SEED = 192
 # Names platform.machine() gives an ARM64 processor: arm64 on macOS, aarch64 on Linux.
 ARM64_MACHINES = ("arm64", "aarch64")
 # Whether this is an ARM64 machine, where the binding has the in-place add,
-# subtract, multiply and divide loops. They are not built for other
-# architectures.
+# subtract, multiply and divide loops and the float64 comparison loops. They
+# are not built for other architectures.
 ON_ARM64 = platform.machine() in ARM64_MACHINES
 # The operation of the in-place loops. The binding does not count the calls
 # they leave to NumPy, since every float64 and float32 add and subtract and
@@ -65,6 +65,24 @@ INPLACE_ARM64_ONLY = "ARM64 only: see docs/gradient-step-findings.md"
 PROBE_INPLACE_N = {np.float64: 131072, np.float32: 65536}
 # Value the in-place probes add to or subtract from each element.
 PROBE_INPLACE_STEP = 0.375
+
+# The operation of the float64 comparison loops, as the binding counts the
+# calls they leave to NumPy.
+COMPARE = "compare"
+# Why the comparison loops are not installed on another architecture.
+COMPARE_ARM64_ONLY = "ARM64 only: see docs/elementwise-arm64-findings.md"
+# The comparison loops, by ufunc name: the operator a user writes for each.
+COMPARE_OPERATORS = {
+    "less": "<", "less_equal": "<=", "greater": ">", "greater_equal": ">=", "equal": "==", "not_equal": "!=",
+}
+# Values the comparison probes place among their elements: zeros of both
+# signs, the infinities, NumPy's NaN, a signalling NaN and a negative NaN with
+# a payload, as bit patterns of float64, and the number they compare with.
+PROBE_COMPARE_SPECIALS = (
+    0x0000000000000000, 0x8000000000000000, 0x7FF0000000000000, 0xFFF0000000000000,
+    0x7FF8000000000000, 0x7FF4000000000001, 0xFFF8000000000123,
+)
+PROBE_COMPARE_NUMBER = 0.5
 
 # Element count of a probe array. Large enough for every size threshold in
 # the binding, small enough that install() stays fast.
@@ -204,10 +222,11 @@ class KernelInfo:
     # Why the kernel has no hook, or None when it has one.
     unbound_reason: str | None = None
     # True for a loop built into the binding, for calls on short arrays or
-    # for accumulations along the first axis of a matrix, or for in-place adds
-    # and subtracts, which is plain C in the hook files and not a kernel from
-    # `kernels/`: the judge never sees it, and `report()` shows it as exact C
-    # and does not count it among the kernels.
+    # for accumulations along the first axis of a matrix, or for in-place adds,
+    # subtracts, multiplies and divides and float64 comparisons, which is plain C
+    # in the hook files and not a kernel from `kernels/`: the judge never sees
+    # it, and `report()` shows it as exact C and does not count it among the
+    # kernels.
     builtin: bool = False
     # What `report()` shows in its Kernel column for a row built into the
     # binding that is not C of its own, or None for C: "NumPy" for the ufunc
@@ -385,6 +404,53 @@ def _inplace(dtype: type, in_place: Callable[[np.ndarray, np.ndarray], np.ndarra
     w = np.arange(n, dtype=dtype)
     b = np.full(n, PROBE_INPLACE_STEP, dtype=dtype)
     return in_place(w, b) is w, w
+
+
+def _compare_operands(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return two float64 arrays of `n` elements for the comparison probes.
+
+    The first holds the values (i mod 7) / 4 - 0.75, which meet the probe's
+    number and each other; the second is the first turned around. Every
+    PROBE_COMPARE_SPECIALS value is placed in both, at different positions,
+    so each meets a number, itself and another special value.
+
+    Args:
+        n: Element count, at least twice the number of special values.
+
+    Returns:
+        (x, y).
+    """
+    x = (np.arange(n) % 7) / 4.0 - 0.75
+    y = x[::-1].copy()
+    specials = np.array(PROBE_COMPARE_SPECIALS, dtype=np.uint64).view(np.float64)
+    x[1:1 + 2 * len(specials):2] = specials
+    y[1:1 + 2 * len(specials):2] = specials
+    y[2:2 + len(specials)] = specials
+    return x, y
+
+
+def _compare(ufunc: np.ufunc) -> tuple[np.ndarray, ...]:
+    """Probe a comparison loop: an array against an array, against a number on either side, and under errstate.
+
+    Each call is made on PROBE_N elements and on SMALL_PROBE_N, below the
+    loop's step of 16 and above it. The last calls run under
+    np.errstate(invalid="raise") on arrays with NaNs, where NumPy neither
+    warns nor raises.
+
+    Args:
+        ufunc: np.less, np.less_equal, np.greater, np.greater_equal, np.equal
+            or np.not_equal.
+
+    Returns:
+        The results, in order.
+    """
+    results = []
+    for n in (PROBE_N, SMALL_PROBE_N):
+        x, y = _compare_operands(n)
+        results += [ufunc(x, y), ufunc(x, PROBE_COMPARE_NUMBER), ufunc(PROBE_COMPARE_NUMBER, x)]
+        with np.errstate(all="raise"):
+            results += [ufunc(x, y), ufunc(x, np.nan)]
+    return tuple(results)
 
 
 def _clip_i64_with(clip: Callable[[np.ndarray, int, int], np.ndarray]) -> np.ndarray:
@@ -1021,6 +1087,8 @@ HOOKS: tuple[Hook, ...] = (
              (Probe("multiply_inplace_f64", partial(_inplace, np.float64, operator.imul)),)),
         Hook("loop.divide.f64", INNER_LOOP,
              (Probe("divide_inplace_f64", partial(_inplace, np.float64, operator.itruediv)),)),
+        *(Hook(f"loop.{name}.f64", INNER_LOOP, (Probe(f"{name}_f64", partial(_compare, getattr(np, name))),))
+          for name in COMPARE_OPERATORS),
     ) if ON_ARM64 else ()),
     Hook("function.argmax", FUNCTION, (
         Probe("argmax_f32", partial(_argext_function, np.float32, np.argmax, 1.0)),
@@ -1284,6 +1352,11 @@ KERNELS: tuple[KernelInfo, ...] = (
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
     KernelInfo("divide_inplace_f64", "x /= y", "float64", INPLACE, ("loop.divide.f64",),
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+    # Loops built into the binding for the comparisons of float64, on ARM64:
+    # against an array or a number, `x < y` and `x < 0.5`.
+    *(KernelInfo(f"{name}_f64", f"x {symbol} y", "float64", COMPARE, (f"loop.{name}.f64",),
+                 unbound_reason=None if ON_ARM64 else COMPARE_ARM64_ONLY, builtin=True)
+      for name, symbol in COMPARE_OPERATORS.items()),
     # NumPy's own inner loops, called directly by the ufunc lane for
     # elementwise calls on small arrays: `a + b`, `a > 0`, `np.exp(a)`.
     KernelInfo("ufunc_lane", "elementwise ufuncs", "numeric", "ufunc", ("ufunc.call",), builtin=True,
