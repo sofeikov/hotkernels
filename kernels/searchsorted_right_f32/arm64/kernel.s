@@ -19,33 +19,46 @@
 //     last:   if (a[base] < key) base += 1
 // ("<" stands for "moves right": a[i] < key on the left side, a[i] <= key on
 // the right.) The steps depend only on n, so many searches run in step and
-// their probes overlap. The first step needs no gather: every needle probes
-// a[q - 1].
+// their probes overlap.
+//
+// Needles are taken in blocks of up to 256, a multiple of four. Each step is
+// one sweep over the block, four needles to a vector register: their bases
+// are kept packed as 32-bit byte offsets in the block's own part of `out`,
+// which has eight bytes per needle. A step for four needles loads their
+// bases twice (into general registers for the addresses, and as a vector),
+// loads the four probes one by one and puts them together with `ins`,
+// compares them with the four keys, and adds h where the compare holds.
+//
+// The first sweep takes the first three steps without a gather: every
+// needle's first probe is a[q - 1], its second one of two elements and its
+// third one of four, all known before the sweep and chosen with the masks of
+// the steps before (`bsl`). The last steps are a count: once a search's
+// window is eight elements, they are loaded with one `ldp` and the answer is
+// base plus the number below the key. Short arrays use fewer of these: three
+// first steps from q = 16, two at q = 8, one below; the count over eight
+// from q = 32, over four from q = 4 to q = 16, where the first sweep leaves
+// four, and a sweep per step below that.
 //
 // The compares are false for a NaN on either side. A NaN in a is last and
 // never passed, which is right for every key that is not NaN. A NaN key
-// stays at 0 and is given its answer at the end: n on the right, and on the
-// left the index of the first NaN of a, found once per call (one load of
-// a[n - 1] when a holds no NaN).
+// stays at 0 and is given its answer in the last sweep, which also turns the
+// bases into 64-bit indices in place, from the end of the block down: n on
+// the right, and on the left the index of the first NaN of a, found once per
+// call (one load of a[n - 1] when a holds no NaN). One to three leftover
+// needles are covered by one more block of four that ends at the last needle.
 //
-// Needles are taken in blocks of up to 256, a multiple of four. Each step is
-// one sweep over the block, four needles to a vector register: their 32-bit
-// bases are kept packed in the block's own part of `out`, which has eight
-// bytes per needle, the four probes are loaded one by one and put together,
-// compared with the four keys, and h is added where the compare holds. A last
-// sweep, from the end of the block down, widens the bases to 64 bits in
-// place and gives NaN keys their answer. One to three leftover needles are
-// covered by one more block of four that ends at the last needle.
-//
-// Fewer than four needles, and arrays of 2^32 elements or more, whose
-// positions do not fit 32 bits, take the same steps one needle at a time
-// with fcmp and csel (Lscalar).
+// Fewer than four needles, and arrays of 2^30 elements or more, whose byte
+// offsets do not fit 32 bits, take the same steps one needle at a time with
+// fcmp and csel (Lscalar).
 //
 // x0 a, x1 block's needles, x2 block's out, x3 n, x4 needles left,
 // x6 the answer of a NaN key, x7 q, x12 r, x13 q/2, x11 needles in the block,
 // x9 sweeps left, x10 h, x14/x15 cursors over keys and bases, x16 count,
-// x17 &a[h - 1], x5-x8 the four probes' bases.
-// v28 r, v29 a[q - 1], v30 the answer of a NaN key, v31 h, all four lanes.
+// x17 &a[h - 1], x5-x8 the four needles' bases.
+// All four lanes: v28 r (bytes), v29 a[q - 1], v30 the answer of a NaN key,
+// v31 h (bytes); for the first sweep v27/v26 the second probe from base 0/r,
+// v25 q/2 (bytes), v20-v23 the third probe from base 0, q/2, r, r + q/2,
+// v24 q/4 (bytes).
 .text
 .globl _searchsorted_right_f32
 .p2align 2
@@ -119,15 +132,15 @@ Lfirst:                             // base = (a[q - 1] < key) ? r : 0
     subs    x16, x16, #1
     b.ne    Lfirst
     cmp     x13, #2
-    b.lo    Lshort
-    clz     x9, x13
-    mov     x5, #62
-    sub     x9, x5, x9              // sweeps before the window: log2(q) - 2
-    mov     x10, x13                // h = q/2
-    cbz     x9, Lwindow
+    b.hs    Lwindow4                // q = 4
+    clz     x9, x13                 // q < 4: every step is a sweep
+    mov     x5, #65
+    sub     x9, x5, x9              // sweeps: log2(q) + 1
+    cmp     x13, #1
+    csinc   x10, x13, xzr, hs       // h = max(q/2, 1)
     b       Lsweep
-    // From q = 8 the first sweep takes the second step as well: its probe
-    // is one of two elements, chosen with the first step's mask.
+    // At q = 8 the first sweep takes the second step as well: its probe is
+    // one of two elements, chosen with the first step's mask. It leaves len 4.
 Lfirst2:
     ldr     q0, [x14], #16
     fcmge   v1.4s, v0.4s, v29.4s
@@ -139,12 +152,7 @@ Lfirst2:
     str     q2, [x15], #16
     subs    x16, x16, #1
     b.ne    Lfirst2
-    clz     x9, x13
-    mov     x5, #61
-    sub     x9, x5, x9              // sweeps before the window: log2(q) - 3
-    lsr     x10, x13, #1            // h = q/4
-    cbz     x9, Lwindow
-    b       Lsweep
+    b       Lwindow4
     // From q = 16 it takes the third step as well, whose probe is one of
     // four elements, chosen with the masks of the first two steps.
 Lfirst3:
@@ -166,18 +174,13 @@ Lfirst3:
     str     q2, [x15], #16
     subs    x16, x16, #1
     b.ne    Lfirst3
+    cmp     x13, #16
+    b.lo    Lwindow4                // q = 16: len is 4
     clz     x9, x13
-    mov     x5, #60
-    sub     x9, x5, x9              // sweeps before the window: log2(q) - 4
+    mov     x5, #59
+    sub     x9, x5, x9              // sweeps before the count: log2(q) - 5
     lsr     x10, x13, #2            // h = q/8
-    cbz     x9, Lwindow
-    b       Lsweep
-Lshort:                             // q < 4: every step is a sweep
-    clz     x9, x13
-    mov     x5, #65
-    sub     x9, x5, x9              // sweeps: log2(q) + 1
-    cmp     x13, #1
-    csinc   x10, x13, xzr, hs       // h = max(q/2, 1)
+    cbz     x9, Lwindow8
 Lsweep:
     lsl     x5, x10, #2
     dup     v31.4s, w5              // h, in bytes
@@ -209,15 +212,59 @@ Lprobe:
     csinc   x10, x5, xzr, ne        // h = max(h/2, 1): the last step is h = 1 again
     subs    x9, x9, #1
     b.ne    Lsweep
-    cmp     x13, #2
-    b.lo    Lwiden_start
-    // The window: len is 4, so the answer is base plus the number of
-    // a[base .. base + 3] that are < key, and base + 4 <= n.
-Lwindow:
+    cmp     x13, #4
+    b.lo    Lwiden_start            // q < 4: the sweeps took every step
+    // The count over eight: len is 8, so the answer is base plus the number
+    // of a[base .. base + 7] that are < key, and base + 8 <= n.
+Lwindow8:
     mov     x14, x1
     mov     x15, x2
     lsr     x16, x11, #2
-Lcount:
+Lcount8:
+    ldp     w5, w6, [x15]
+    ldp     w7, w8, [x15, #8]
+    ldr     q1, [x15]
+    ldr     q2, [x14], #16
+    add     x5, x0, w5, uxtw
+    add     x6, x0, w6, uxtw
+    add     x7, x0, w7, uxtw
+    add     x8, x0, w8, uxtw
+    ldp     q0, q6, [x5]
+    ldp     q3, q7, [x6]
+    ldp     q4, q16, [x7]
+    ldp     q5, q17, [x8]
+    dup     v18.4s, v2.s[0]
+    dup     v19.4s, v2.s[1]
+    fcmge   v0.4s, v18.4s, v0.4s
+    fcmge   v6.4s, v18.4s, v6.4s
+    fcmge   v3.4s, v19.4s, v3.4s
+    fcmge   v7.4s, v19.4s, v7.4s
+    dup     v18.4s, v2.s[2]
+    dup     v19.4s, v2.s[3]
+    fcmge   v4.4s, v18.4s, v4.4s
+    fcmge   v16.4s, v18.4s, v16.4s
+    fcmge   v5.4s, v19.4s, v5.4s
+    fcmge   v17.4s, v19.4s, v17.4s
+    add     v0.4s, v0.4s, v6.4s
+    add     v3.4s, v3.4s, v7.4s
+    add     v4.4s, v4.4s, v16.4s
+    add     v5.4s, v5.4s, v17.4s
+    addp    v0.4s, v0.4s, v3.4s
+    addp    v4.4s, v4.4s, v5.4s
+    addp    v0.4s, v0.4s, v4.4s     // minus each needle's count
+    shl     v0.4s, v0.4s, #2
+    sub     v1.4s, v1.4s, v0.4s
+    str     q1, [x15], #16
+    subs    x16, x16, #1
+    b.ne    Lcount8
+    b       Lwiden_start
+    // The count over four, from q = 4 to q = 16, where the first sweep
+    // leaves len 4.
+Lwindow4:
+    mov     x14, x1
+    mov     x15, x2
+    lsr     x16, x11, #2
+Lcount4:
     ldp     w5, w6, [x15]
     ldp     w7, w8, [x15, #8]
     ldr     q1, [x15]
@@ -230,10 +277,10 @@ Lcount:
     dup     v4.4s, v2.s[1]
     dup     v5.4s, v2.s[2]
     dup     v0.4s, v2.s[3]
-    fcmge v16.4s, v3.4s, v16.4s
-    fcmge v17.4s, v4.4s, v17.4s
-    fcmge v18.4s, v5.4s, v18.4s
-    fcmge v19.4s, v0.4s, v19.4s
+    fcmge   v16.4s, v3.4s, v16.4s
+    fcmge   v17.4s, v4.4s, v17.4s
+    fcmge   v18.4s, v5.4s, v18.4s
+    fcmge   v19.4s, v0.4s, v19.4s
     addp    v16.4s, v16.4s, v17.4s
     addp    v18.4s, v18.4s, v19.4s
     addp    v16.4s, v16.4s, v18.4s  // minus each needle's count
@@ -241,7 +288,7 @@ Lcount:
     sub     v1.4s, v1.4s, v16.4s
     str     q1, [x15], #16
     subs    x16, x16, #1
-    b.ne    Lcount
+    b.ne    Lcount4
 Lwiden_start:
     // Widen the bases in place, from the end down: group i of four is read
     // from bytes 16i and written to 32i, over groups 2i and 2i + 1, which

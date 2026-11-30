@@ -41,3 +41,10 @@ This kernel is `searchsorted_f32` with the comparison turned round: the search m
 - **check:** pass, 226,574 cases
 - **compare:** no significant difference, 1.001x [0.998 – 1.004] (load average 60)
 - **Kept:** no. The two kernels differ in this one instruction from here on: the generator writes `mls` on the left and `and` with `add` on the right.
+
+## 6. A count over eight elements in place of the step h = 4 and the count over four (left attempt 8)
+
+- **Idea:** as on the left. (The left side's attempt 7 was rejected there and not tried here.)
+- **check:** pass, 226,574 cases
+- **compare:** significantly faster, 1.016x [1.015 – 1.017] (load average 34)
+- **Kept:** yes

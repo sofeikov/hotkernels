@@ -53,3 +53,18 @@ What the compiler does with `naive.c`: one search at a time with a branch per st
 - **compare:** significantly faster, 1.003x [1.001 – 1.005] (load average 84)
 - **Kept:** yes, under the rule; the gain is within what a busier or quieter machine could move.
 - **Notes:** no single size is significant; 1.01x at 1,048,576 and 16,777,216 with 64 needles.
+
+## 7. Eight needles per iteration of a sweep
+
+- **Idea:** two groups of four in each iteration, with their own vector registers, so the loop's two instructions are paid once per eight needles: seventeen instructions per four needles become sixteen.
+- **check:** pass, 226,574 cases
+- **compare:** significantly faster, 1.002x [1.001 – 1.004] (load average 59)
+- **Kept:** no. No size moved, and the code is longer by a second copy of the step; a gain of 0.2% is not worth it. The core's renaming already overlaps the iterations.
+
+## 8. A count over eight elements in place of the step h = 4 and the count over four
+
+- **Idea:** from q = 32, where the first sweep leaves a window of eight or more, the step h = 4 and the count over four become one count over eight: per needle one `add` for the address and one `ldp` of two vectors, and per four needles eight compares, four adds and the three `addp`. About 33 instructions and 8 loads per four needles in place of 40 and 12. Arrays with q of 16 or less keep the count over four after their first sweep.
+- **check:** pass, 226,574 cases
+- **compare:** significantly faster, 1.013x [1.008 – 1.017] (load average 24)
+- **Kept:** yes
+- **Notes:** 1.02x to 1.05x from 64 to 1,024 elements, 1.01x to 1.02x at 65,536, nothing from 1,048,576. Tried first with the count over eight wherever the window could be eight, which at 16 elements meant one step in the first sweep and a count over eight instead of two steps and a count over four: 0.989x [0.983 – 0.994] overall and 0.76x to 0.80x at 16 elements. A step taken in the first sweep with `bsl` costs a few instructions; a wider count only pays where it replaces a gather sweep.
