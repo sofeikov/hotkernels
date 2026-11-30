@@ -1,4 +1,4 @@
-<p class="lede">The kernels of the last two chapters, 49 of them, are native functions, each proven correct on a flat buffer and none reachable from Python. The remaining problem sounds like plumbing and is closer to half the project: make <code>x[mask]</code> in somebody's existing notebook run a kernel, without that person changing a character, and without breaking anything on the day their array is strided, or a subclass, or of a type no kernel handles.</p>
+<p class="lede">The kernels of the last two chapters, 55 of them, are native functions, each proven correct on a flat buffer and none reachable from Python. The remaining problem sounds like plumbing and is closer to half the project: make <code>x[mask]</code> in somebody's existing notebook run a kernel, without that person changing a character, and without breaking anything on the day their array is strided, or a subclass, or of a type no kernel handles.</p>
 
 ## What "no friction" rules out
 
@@ -117,7 +117,7 @@ A call passed on by one hook can meet another below it, and the deeper hook make
 | `x.astype(np.float32)` | Method | `cast_u8_f32` |
 | `np.searchsorted(a, v)`, `a.searchsorted(v)`, `np.digitize(x, bins)` | Method | The `searchsorted` kernels, one per side |
 | `np.argsort(x, kind="stable")`, `x.argsort(kind="stable")` | Method | The `argsort` kernels |
-| `np.maximum.accumulate(x)`, `np.fmax.accumulate(x)`, `np.fmax.reduceat(x, starts)` | Method of the ufunc type | `cummax_i64`, `cumfmax_f64`, `fmax_reduce_f64` |
+| `np.maximum.accumulate(x)`, `np.fmax.accumulate(x)`, `np.fmax.reduceat(x, starts)`, `np.fmin.reduceat(x, starts)`, `np.maximum.reduceat(x, starts)`, `np.minimum.reduceat(x, starts)` | Method of the ufunc type | `cummax_i64`, `cummax_f64`, `cumfmax_f64`, `fmax_reduce_f64`, `fmax_reduce_f32`, `fmin_reduce_f64`, `fmin_reduce_f32`, `maximum_reduce_f64`, `minimum_reduce_f64` |
 | `a.cumsum(axis=0)`, `a.cumprod(axis=0)`, `np.add.accumulate(a)` and the rest down the columns of a matrix | Method: `cumsum`'s, or the ufunc type's `accumulate` | Loops of the binding's, `cumsum_rows_f64` and three more |
 | `a + b`, `a * 2.0`, `a > 0`, `-a`, `np.exp(a)`, `x += y`, every NumPy ufunc with one or two inputs | Ufunc call | NumPy's own inner loop, called directly |
 | `w -= b`, `w += b` on float64 or float32 | Ufunc call, then the inner loop of `subtract` or `add` (Apple Silicon) | NumPy's loop up to 16,384 elements; from 131,072 float64 or 65,536 float32 elements, a loop of the binding's |
@@ -293,7 +293,7 @@ The judge proves a kernel right as a native function. It says nothing about the 
 | Spellings | Positional, keyword, `out=`, `axis=`, method and function forms |
 | Values | The judge's value classes: NaN, infinities, signed zeros, ties |
 
-That is **427,977 calls over the 24 hooked NumPy operations and bottleneck's four functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. A quarter of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
+That is **450,178 calls over the 24 hooked NumPy operations and bottleneck's four functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. More than a fifth of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
 
 **Each case also states whether a kernel should have run**, and the counters are checked against it. Without that, a check that quietly stopped matching would pass every comparison, since NumPy's fallback is always right, while delivering nothing.
 
@@ -307,6 +307,6 @@ The binding runs without guard pages. A wrong length passed to a correct kernel 
 
 ## Where that leaves things
 
-Of the 49 kernels, 47 are installed by `install()` and the other 2 with `install(inexact=True)`; 4 of the 47 serve bottleneck's functions, and are applied once bottleneck is imported. `searchsorted` and `interp` were bound late: they were written with one length for the sorted array and the needles, which no real call has, and had to be given a second before a hook could hand them anything. The last kernel added is the right side of the search, which `np.digitize` asks for by default. The stable `argsort` kernels came from a study of whole applications, where sorting was the largest cost no kernel touched; they are reached through a hook on the `argsort` method, because NumPy 2.5 no longer sorts through the per-type table that `argmax` is hooked into. The search on int64 came from a production pipeline, whose calls with one `np.int64` needle all reached the hook and went to NumPy ([issue 160](https://github.com/sofeikov/hotkernels/issues/160)). An ordinary NumPy program that uses eleven of these operations on two million elements runs in 45 ms on plain NumPy and 8.4 ms with the one line added, with the same results bit for bit.
+Of the 55 kernels, 53 are installed by `install()` and the other 2 with `install(inexact=True)`; 4 of the 53 serve bottleneck's functions, and are applied once bottleneck is imported. `searchsorted` and `interp` were bound late: they were written with one length for the sorted array and the needles, which no real call has, and had to be given a second before a hook could hand them anything. The last kernel added is the right side of the search, which `np.digitize` asks for by default. The stable `argsort` kernels came from a study of whole applications, where sorting was the largest cost no kernel touched; they are reached through a hook on the `argsort` method, because NumPy 2.5 no longer sorts through the per-type table that `argmax` is hooked into. The search on int64 came from a production pipeline, whose calls with one `np.int64` needle all reached the hook and went to NumPy ([issue 160](https://github.com/sofeikov/hotkernels/issues/160)). An ordinary NumPy program that uses eleven of these operations on two million elements runs in 45 ms on plain NumPy and 8.4 ms with the one line added, with the same results bit for bit.
 
 The last chapter collects every number, and is candid about which of them mean less than they appear to.
