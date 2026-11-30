@@ -9,7 +9,7 @@ This design gives each equation a name and one record, checks every record the s
 ## Summary
 
 - **The layer already does what deforestation does, by another mechanism.** An intermediate that is read once is never written to memory: it is a register inside a kernel, or a buffer of one block between two kernels. Deforestation gets there by rewriting the program; the layer gets there by choosing a kernel. See [What deforestation is, and what of it applies](#what-deforestation-is-and-what-of-it-applies).
-- **Fifteen laws are applied.** Six say how a node is read as an operation, two say when two trees are one pattern, and seven say when a result need not be written. See [The laws the layer applies](#the-laws-the-layer-applies).
+- **Fifteen laws are applied.** Six say how a node is read as an operation, two say when two trees are one pattern, and seven say when a result need not be written. They are thirty-one records, since a law with several cases has a record for each. See [The laws the layer applies](#the-laws-the-layer-applies).
 - **A law is one record in a registry,** [`prototypes/lazy/laws.py`](../prototypes/lazy/laws.py): its name, its two sides as NumPy expressions, the condition it holds under, the architectures it holds on, and the limits that say when applying it pays. `uv run python -m prototypes.lazy.laws` lists them. See [The registry](#the-registry).
 - **The readers' tables are made from the records.** `SCALED`, `SQUARE_EXPONENTS`, `IN_PLACE`, `COMMUTATIVE` and `WHOLE_SCALARS` of `fuse.py` keep their names and their form, so the C core is handed what it is handed now and does not change.
 - **Every law is checked one way, on the architecture the tests run on.** Its two sides are run on the real NumPy and compared bit for bit on the judge's values; then the layer is held to apply it where it holds and not to apply it where it does not. See [How a law is checked](#how-a-law-is-checked).
@@ -21,7 +21,28 @@ This design gives each equation a name and one record, checks every record the s
 
 ## What deforestation is, and what of it applies
 
-In a pure functional language `map f (map g xs)` builds a list that is read once and thrown away. Deforestation (Wadler, 1990) rewrites the composition so that the list is never built. Short-cut fusion (Gill, Launchbury and Peyton Jones, 1993) does it with one law, `foldr c n (build g) = g c n`: a producer written with `build` and a consumer written with `foldr` cancel. Stream fusion (Coutts, Leshchinskiy and Stewart, 2007) does it by turning each list function into a step function over a state, so that a chain of them is one loop. All three are equations applied by a compiler wherever their left side is found.
+In a pure functional language `map f (map g xs)` builds a list that is read once and thrown away. Three lines of work remove it, and all three are equations applied by a compiler wherever their left side is found.
+
+- **Deforestation** [[1]](#ref-1) rewrites a composition of functions so that the tree between them is never built.
+- **Short-cut fusion** [[2]](#ref-2) does it with one law, `foldr c n (build g) = g c n`: a producer written with `build` and a consumer written with `foldr` cancel. The law is true because of the type `build` demands of its argument, by the free theorem of that type [[3]](#ref-3).
+- **Stream fusion** [[4]](#ref-4) turns each list function into a step function over a state, so that a chain of them is one loop, and it fuses functions the short-cut law cannot, such as a `zip` of two producers [[5]](#ref-5).
+
+The same idea was carried to arrays. Repa [[6]](#ref-6) and Accelerate [[7]](#ref-7) keep an array as a function from index to element until it is forced, Futhark [[8]](#ref-8) fuses its array combinators by rewriting a graph of them [[9]](#ref-9), and Bohrium [[10]](#ref-10), which runs NumPy programs, poses the choice of which array operations to fuse as a partitioning of their graph under a cost model.
+
+```mermaid
+flowchart TB
+    subgraph eager["NumPy: two passes"]
+        direction LR
+        b1["b"] --> m1["pass 1: s * b"] --> t1[("temporary array")] --> a1["pass 2: a + temporary"] --> r1["result"]
+        a0["a"] --> a1
+    end
+    subgraph fused["The layer: one pass"]
+        direction LR
+        b2["b"] --> k["one kernel: a + s * b"] --> r2["result"]
+        a2["a"] --> k
+    end
+    eager ~~~ fused
+```
 
 | In deforestation | In the lazy layer |
 |---|---|
@@ -34,10 +55,22 @@ In a pure functional language `map f (map g xs)` builds a list that is read once
 
 Two things do not carry over.
 
-- **A stream is one element at a time, in order.** A kernel computes eight elements a step and a program of kernels 4,096 a block. The laws below say why that is the same result; a step function per element would give up the vector instructions that are the kernels' whole speed.
+- **A stream is one element at a time, in order.** A kernel computes eight elements a step and a program of kernels 4,096 a block. The laws below say why that is the same result. Generalized stream fusion [[11]](#ref-11) answers this for Haskell's vector library, by having a stream carry more than one representation of itself, one of them in chunks a vector instruction takes; it is the nearest published work to what the kernels do, and it generates its loops where the layer chooses them.
 - **A rewrite makes new code; the layer chooses code written beforehand.** Each kernel is checked by the judge on 20,000 to 370,000 cases before a program meets it. A loop written at run time for an expression would be checked by nothing.
 
+Floating point is why the second matters. IEEE 754 [[12]](#ref-12) fixes the result of each operation and nothing about a sequence of them: addition is not associative [[13]](#ref-13), a sum's value depends on the order it is added in, which for NumPy is pairwise [[14]](#ref-14), and a compiler that contracts or regroups changes bits without being wrong by its own rules [[15]](#ref-15). A fusion that is to give NumPy's [[16]](#ref-16) bits has to keep the order of operations NumPy has, which the literature on fusion does not ask of itself.
+
 So what is taken from deforestation is its discipline: name each law, give its condition, check it once, and let the machinery that already exists apply it.
+
+```mermaid
+flowchart TD
+    P["The program's lines"] --> G["Graph of pending nodes"]
+    G -->|"reading laws: x ** 2 is one multiplication"| E["Expressions: trees of operations"]
+    E -->|"matching laws: operands in either order"| T["Tiles: one kernel for each shape found"]
+    T -->|"fusion laws: nothing written between the steps"| R["A program of kernel calls, run a block at a time"]
+    R --> O["The result, with NumPy's bits"]
+    X["Rejected equations"] -.->|"never applied"| E
+```
 
 ## The laws the layer applies
 
@@ -77,7 +110,19 @@ These are the fusion laws proper. Each has an argument, given once here, and the
 | `row-fold` | `np.sum(a * b, axis=-1)` on rows of two to seven is `(0.0 + a0 * b0) + a1 * b1 ...` at each row | NumPy's result is in C order. `np.max` and `np.min` are not taken |
 | `store-map` | `u[part] = e` computed straight into the part has the bits of `e` computed and then assigned | Float64 into float64. A kernel is never asked to write memory it reads, other than element for element |
 | `in-place` | A kernel's result may be written over one of its operands, element for element | Every load of a step comes before its store; the module calls only lengths for which that holds |
-| `walks` | An expression's elements may be visited in any order and in any grouping: a run for each row, an array repeated in a buffer, an array gathered, the elements between rows computed and thrown away | The result is laid out as NumPy lays it out, so that a later sum adds in NumPy's order |
+| The walks | An expression's elements may be visited in any order and in any grouping | The result is laid out as NumPy lays it out, so that a later sum adds in NumPy's order |
+
+The walks are one law with one argument, and seven records, since each walk has a condition and limits of its own:
+
+| Record | The walk | Its condition |
+|---|---|---|
+| `walk-rows` | An expression on slices is a run of its kernels for each row | Strides positive. Rows of fewer than sixteen elements all at one pitch |
+| `walk-through` | Short rows at one pitch are walked straight through, and what lies between them is computed and dropped | Every array has the same elements between its rows |
+| `walk-repeated` | An array the same along an outer axis is read from a buffer that repeats it | The array has the length of the innermost axis |
+| `walk-gathered` | An array that steps over elements is copied into a block for the kernels | More operations than arrays to copy |
+| `walk-row-values` | One value for each row is a number for the row's run, or is filled into a block | The other arrays lie one row after the other |
+| `walk-out-of-order` | Arrays that all lie in one other order are walked in that order | Every array in the same order, and no axis of length one |
+| `walk-alone` | One operation that NumPy would make a short row at a time is a kernel's | Rows shorter than sixteen, and an operand that does not lie in one run with the others |
 
 **Why `map-map` and `blocks` hold.** The result of an element-by-element operation at one element depends on its operands at that element and on the rounding mode, and on nothing else. NumPy applies `g` to every element and then `f` to every element. A kernel applies `g` and then `f` to each element in turn. Either way element `i` goes through the same two instructions on the same bits, and each rounds by itself, so the bits are the same. Nothing in the argument depends on how many elements are done between `g` and `f`, which is why eight at a step and 4,096 at a block are the same law. It fails the moment two operations become one instruction that rounds once, which is why no kernel has a multiply-add.
 
@@ -120,14 +165,14 @@ class Law:
 
     # The law's name, as tests, listings and the documentation give it.
     name: str
-    # READING, MATCHING or FUSION for a law the layer applies; REJECTED for an equation it must not.
-    kind: str
+    # Whether it is a law the layer applies, and of which kind, or an equation it must not.
+    kind: Kind
     # The law in one line, for the listing.
     statement: str
     # What has to be true of the operands, in words.
     condition: str
-    # The architectures the law holds on, by this module's names for them. Empty for a rejected equation.
-    holds_on: frozenset[str] = BOTH
+    # The architectures the law holds on. Empty for a rejected equation.
+    holds_on: frozenset[Architecture] = BOTH
     # The left side as a program writes it, a function of arrays and then numbers, run on the real NumPy and on
     # lazy arrays. None for a fusion law, whose sides are one expression.
     written: Callable[..., Any] | None = None
@@ -138,34 +183,35 @@ class Law:
     numbers: int = 0
     # The table of `fuse.py` this law gives entries to, and the entries as (key, value); None and empty for a
     # law the readers apply by other code.
-    table: str | None = None
+    table: Table | None = None
     entries: tuple[tuple[Any, Any], ...] = ()
-    # The names of the constants of `fuse.py` that say when applying the law pays.
-    limits: tuple[str, ...] = ()
+    # The constants of `fuse.py` that say when applying the law pays.
+    limits: tuple[Limit, ...] = ()
     # Why the law needs no limit, where it has none.
     unlimited: str = ""
     # Operands on which the two sides differ: for a rejected equation, and for a law that holds on one
     # architecture, where it is what shows on the other.
-    counterexample: tuple[Any, ...] | None = None
+    counterexample: Counterexample | None = None
     # The programs of a fusion law.
     programs: tuple[Program, ...] = ()
 ```
 
 ```python
-Law(name="scale-radians", kind=READING,
+Law(name="scale-radians", kind=Kind.READING,
     statement="np.radians(x) is x * (pi / 180)",
     condition="float64",
     written=lambda x, y: np.radians(x) + y, computed=lambda x, y: x * RADIANS + y, arrays=2,
-    table=SCALED, entries=((np.radians, RADIANS),), unlimited=SAME_INSTRUCTION),
+    table=Table.SCALED, entries=((np.radians, RADIANS),), unlimited=SAME_INSTRUCTION),
 ```
 
+- **What a record may be is an enumeration,** not a string: its `Kind`, the `Architecture`s it holds on, the `Table` it gives entries to and the `Limit`s it names. A limit's value is the name of its constant in `fuse.py`, and a table's the name of the table there.
 - **The two sides are NumPy expressions,** as a kernel's oracle is one. The pattern is not written down a second time: run on lazy arrays, each side writes a graph, and its shape is its pattern, read as a kernel's is ([lazy-fusion-design.md](lazy-fusion-design.md#the-library)).
 - **Each side has a second operation,** `+ y` in the record above. One operation by itself is NumPy's call, so with it alone the layer would compute nothing of a law. With a second, a kernel computes what the law reads, and the check is of the kernel's bits.
-- **The readers' tables are built from the records.** `fuse.SCALED` is `laws.mapping(laws.SCALED)`, and the same for `IN_PLACE`; `SQUARE_EXPONENTS`, `COMMUTATIVE` and `WHOLE_SCALARS` are `laws.members` of their tables. Each keeps its name and its form, and each was compared with what it was before, entry for entry and in order. `_Finder` reads them as before, and `find_setup` hands the C core the same dictionaries, so `_core.c` is not touched and the tests that hold the two readers to each other stand as they are.
+- **The readers' tables are built from the records.** `fuse.SCALED` is `laws.mapping(laws.Table.SCALED)`, and the same for `IN_PLACE`; `SQUARE_EXPONENTS`, `COMMUTATIVE` and `WHOLE_SCALARS` are `laws.members` of their tables. Each keeps its name and its form, and each was compared with what it was before, entry for entry and in order. `_Finder` reads them as before, and `find_setup` hands the C core the same dictionaries, so `_core.c` is not touched and the tests that hold the two readers to each other stand as they are.
 - **A table entry with no record cannot exist,** since the tables have no other source.
 - **A record that cannot be checked is refused when the module is loaded:** a rejected equation with no counterexample, a law that holds on one architecture with nothing to show on the other, a fusion law with no program the layer fuses, a law with neither a limit nor a reason for none, a name or a table's key used twice.
 - **The operations themselves stay where they are.** `ARITHMETIC`, `UNARY` and `COMPARISONS` are the vocabulary of a pattern, not laws between two ways of writing something. That `np.add` is one IEEE addition is held by the kernel of that one operation, which the judge checks against NumPy's call.
-- **A law of the tables above may be several records.** `scale` is four, one for each of NumPy's names, `square` is one for the exponent 2 and one for 2.0, `operator-write` is one for each operator and `commute` one for each operation: thirteen reading records and five matching ones, each with an entry of its own that the check exercises.
+- **A law of the tables above may be several records.** `scale` is four, one for each of NumPy's names, `square` is one for the exponent 2 and one for 2.0, `operator-write` is one for each operator, `commute` one for each operation, and the walks one for each walk: thirteen reading records, five matching ones and thirteen fusion ones, each checked by itself.
 - **`holds_on` replaces the test of the machine's name** that `COMMUTATIVE` was built with. The laws for `max` and `min` hold on ARM64 alone, and on x86-64 the same records are checked as laws that are not applied. On a machine that is neither architecture no law holds, as no kernel exists there.
 - **A fusion law has programs in place of sides.** Both sides of `map-map` are the same NumPy expression; what differs is how it is computed. Its record holds programs the layer fuses, and one for each way the condition can fail: the intermediate read twice, the intermediate held by a name, an operand of another shape. A `Program` has its lines as a function, the shapes it is run at, and whether the layer computes it with kernels.
 - **A new law of a form the readers have is one record.** Another ufunc that is one multiplication by a constant, say. A law of a new form needs both readers changed, as before.
@@ -173,6 +219,15 @@ Law(name="scale-radians", kind=READING,
 ## How a law is checked
 
 One test module, `tests/test_lazy_laws.py`, with one parametrised case for each record, checked against the architecture it runs on. CI runs `pytest tests` on x86-64 alone, so on ARM64 the module is held when the tests are run on such a machine ([Open](#open)).
+
+```mermaid
+flowchart LR
+    L["A record: written and computed"] --> Q1{"On NumPy: the same bits?"}
+    Q1 -->|"no"| N["A rejected equation: the layer must give the bits of what was written"]
+    Q1 -->|"yes"| Q2{"On lazy arrays: read as one pattern?"}
+    Q2 -->|"yes"| Q3{"Computed by kernels, to NumPy's bits?"}
+    Q3 -->|"yes"| A["A law the layer applies"]
+```
 
 | Kind | What is held |
 |---|---|
@@ -200,14 +255,17 @@ Deforestation in GHC fires wherever its rule matches, on the assumption that rem
 | | `MOST_OPERATIONS`, 6 to a shape, and `MOST_DEPTH`, 200 operations deep | A kernel's registers; Python's limit on calls within calls |
 | | A line whose kernel raised a flag NumPy reports is left to NumPy from then on | The expression is computed twice |
 | `blocks` | `BLOCK_ELEMENTS`, 4,096 | The sweep from 256 to 32,768 on the corpus |
-| `walks` | `OPERATIONS_A_COPY`, three operations for each array copied or filled | A copy costs a pass: 458 µs for a million elements three apart |
-| | `SHORT_ROW`, 16, `SLIGHT_ROW`, 8, and `ROW_VALUES_BELOW`, 32 | The tables of [lazy-fusion-design.md](lazy-fusion-design.md#computing-a-group) |
+| `walk-gathered` | `OPERATIONS_A_COPY`, three operations for each array copied or filled | A copy costs a pass: 458 µs for a million elements three apart |
+| `walk-rows`, `walk-through` | `SHORT_ROW`, 16 | The tables of [lazy-fusion-design.md](lazy-fusion-design.md#computing-a-group) |
+| `walk-alone` | `SHORT_ROW`, 16, and `SLIGHT_ROW`, 8 | The table of one operation by itself in [lazy-fusion-design.md](lazy-fusion-design.md#an-expression-block-by-block) |
+| `walk-row-values` | `ROW_VALUES_BELOW`, 32, and `SHORT_ROW` | [lazy-fusion-design.md](lazy-fusion-design.md#planning) |
+| `walk-repeated`, `walk-out-of-order` | None: nothing is copied but the repeated array's own elements, and no pass is added | |
 | `store-map`, `in-place` | `MIN_ELEMENTS`, as for any expression | Whether the result goes into the array itself is a condition and not a limit: a kernel's result is dropped when it raised a flag NumPy reports, which needs the operands to be what they were |
 
 The rule for the registry:
 
 - **A law that computes the instruction NumPy computes, in the pass NumPy makes, needs no limit.** All six reading laws and both matching laws are of that kind. `np.radians(x)` read as a product is the same multiplication.
-- **Any other law names a limit, and the limit's comment names its measurement.** A limit is the name of a constant of `fuse.py`, which a test holds to exist. A record with no limit and no reason for having none is refused when the registry is loaded. `row-fold` is the one fusion law with a reason: its bound of two to seven elements is where NumPy's order of addition changes, a condition of its truth.
+- **Any other law names a limit, and the limit's comment names its measurement.** A limit is a member of `Limit`, each of which a test holds to name a constant of `fuse.py`. A record with no limit and no reason for having none is refused when the registry is loaded. Three fusion records have a reason: the two walks above, and `row-fold`, whose bound of two to seven elements is where NumPy's order of addition changes, a condition of its truth.
 - **A law is adopted with three things:** its check, its share of the corpus's time by [`programs/mine.py`](../prototypes/lazy/programs/mine.py), and the layer timed with it and without it on native hardware. A law with no share of any program is not written, however true it is.
 
 ## What a run reports
@@ -236,6 +294,22 @@ Three equations of this kind were run with the rejected ones above, on the same 
 
 None of the three is proposed. Whether a program of the corpus writes any of them is not known, and by the rule above that is asked first. They have not been run on x86-64.
 
+## Laws the theory has and the layer does not
+
+The laws above are the ones the layer needed. The literature has more, and this is the answer to which of them would be worth having, by the theory alone. None is built and none was measured, so each is a candidate for the rule of [Limits](#limits): its check, its share of the corpus, and a timing.
+
+| Law | In the literature | Here | The bits | What it needs |
+|---|---|---|---|---|
+| **Two readers of one producer.** A producer read twice is computed once, in the loop that serves both readers | Fusion of a producer that has several readers, on a graph [[9]](#ref-9); the tupling of two folds into one, the banana-split law [[17]](#ref-17) | An intermediate read twice ends an expression today. With this it would be a buffer of one block that two steps read. `x.min()` and `x.max()` would be one pass | NumPy's: no operation changes | A program with two results, and a planner that covers a graph and not a tree. It is the one case deforestation refuses, so it is the largest gap by the theory |
+| **A constant array is a number.** `a * np.full(n, s)` is `a * s` | A producer that is never built: `build` [[2]](#ref-2), a delayed array [[6]](#ref-6) | `np.zeros`, `np.ones` and `np.full` pending beside an array are a number to a kernel | NumPy's: the same instruction on the same value | A reading law of a new form, in both readers |
+| **An index is a producer.** `np.arange(n) * dx` with no array of indices | The same: an array given as a function of its index [[6]](#ref-6)[[7]](#ref-7) | A kernel that counts | NumPy's for `arange` below 2 to the power 53. `np.linspace` has a formula of its own, which would have to be NumPy's | Kernels with an index for an operand |
+| **Only what is asked for is computed.** `f(x)[i] = f(x[i])`, and the same for a slice and for a mask | Fusion with a permutation of indices in Repa and Accelerate [[6]](#ref-6)[[7]](#ref-7); a stream that skips [[4]](#ref-4) | `t = a + b; t[0]` computes all of `t` today | The values are NumPy's. The warnings are not: NumPy computes every element and reports a flag any of them raises | To be applied only where nothing is reported under the line's `np.errstate` |
+| **A map into a scan.** `np.cumsum(f(x))` with no array of `f(x)` | The fold's law with an accumulation in the fold's place: a scan is a fold that keeps every partial result [[18]](#ref-18) | One pass for a running sum of an expression | NumPy's if the kernel adds from left to right, as `np.cumsum` does | A kernel for each shape that ends in a scan |
+| **A fold along an axis.** `np.sum(f(x), axis=0)` | The same law as `fold-map` | The layer has it for every element, and for a last axis of two to seven | NumPy's order along an axis is another one again, and would have to be reproduced | A kernel for each order |
+| **A selection made first.** `np.where(c, f(a), f(b)) = f(np.where(c, a, b))` | True of any function that is applied to one element at a time | One call of `f` in place of two | The values are NumPy's; the warnings are not, as above | The same condition |
+
+Three laws of the theory are false in floating point and belong with the rejected ones: a sum of sums regrouped, `sum(a + b) = sum(a) + sum(b)`; a factor taken out of a sum, `s * sum(x) = sum(s * x)`; and any other of the promotion laws that let a reduction be split and regrouped [[18]](#ref-18). They are what makes fusion of reductions powerful on integers and unusable here.
+
 ## What is not proposed
 
 - **A loop written for each expression.** This is what stream fusion would be for arrays: fuse the whole tree into one loop, with no library of shapes. It was measured with a C loop for each whole expression in place of a program of kernels: 29.2 ms against 25.9 ms on the equation of state's 35 expressions, level on the regression, and within what a run moves by on Black-Scholes and isoneutral mixing ([lazy-fusion-design.md](lazy-fusion-design.md#the-best-a-kernel-for-it-could-do)). A loop over a dozen arrays reads them all from memory at once, where a program reads two or three at a step. And such a loop would be code the judge never saw.
@@ -244,13 +318,15 @@ None of the three is proposed. Whether a program of the corpus writes any of the
 
 ## What changed in the building
 
-The registry, its tests, `fuse.laws_of` and the listing are built as designed above, and the layer computes what it computed before: the five tables are equal to what they were, and the 1,640 tests of the repository pass on the M1 Pro, the lazy ones with both readers. This document says what was built; what follows is where the building departed from the design as it was first written.
+The registry, its tests, `fuse.laws_of` and the listing are built as designed above, and the layer computes what it computed before: the five tables are equal to what they were, and the tests of the repository pass on the M1 Pro and, in CI, on x86-64, the lazy ones with both readers. This document says what was built; what follows is where the building departed from the design as it was first written.
 
 - **A fifteenth law was found by writing the records.** `x * x` on one array is read as the square, by a line of `_Finder._operation` and its twin in the C core. It is the record `square-product`, with no table.
 - **A rejected equation is held by the layer's bits and not by its patterns.** The design had the two sides write graphs of different patterns. A multiply-add has no NumPy expression to write a graph with, and a division by a number is one operation, which is no expression. What holds for every rejected record is that the layer's run of the left side has the left side's bits where the right side's differ.
 - **The multiply-add is run after all.** Its right side is computed in exact arithmetic and rounded once, which is what the instruction does.
-- **The maximum on x86-64 is not a rejected record.** It is the counterexample of `commute-max`, and `commute-min` has its own. So there are twelve rejected records, and thirty-seven records in all.
+- **The maximum on x86-64 is not a rejected record.** It is the counterexample of `commute-max`, and `commute-min` has its own. So there are twelve rejected records, and forty-three records in all.
 - **`laws.applied(node)` is `fuse.laws_of(node)`.** Naming a node's laws needs the readers' functions, and the registry imports nothing of the layer.
+- **The walks are a record each,** seven of them, where the design had one record for all. Each has programs that take that walk and, where its condition can fail, one in which it does. One operation by itself is a kernel's call with no node inside it, so what the tests read is that a kernel was called at all.
+- **CI's Apple Silicon job runs the laws' tests,** since two of the laws hold on ARM64 alone and `pytest tests` runs on x86-64.
 - **A store that overlaps what it reads is fused, and is right.** The record of `store-map` was written with `u[1:] = u[:-1] * s + a[1:]` as a program the layer would leave to NumPy. The layer computes it with a kernel into other memory than it reads, to NumPy's bits at every length tried, so the program stands in the record as one that is fused.
 - **A program of several kernels is not run on a handful of elements.** On fewer than sixteen the module leaves it to NumPy, which is a limit and no failure. The check of a reading law therefore holds that kernels computed some of its cases, and the program of `blocks` starts at 64 elements.
 - **The counters of `fuse.STATS` were not renamed.**
@@ -266,7 +342,28 @@ No release note is needed: the prototype is not in the package.
 >
 > **Recommended: no, until mining shows a program it matters to.** The gain measured is 1.2x on one operation in the cache and 1.06x out of it, and the layer's programs are bound by memory more often than by arithmetic.
 
-- **The registry on x86-64.** Its tests were run on the M1 Pro. CI runs `pytest tests` on x86-64, which is where the two laws that hold on ARM64 alone are checked as laws not applied, and the twelve rejected equations are run on that processor.
-- **Whether CI's Apple Silicon job runs the laws' tests.** It runs the judge's self-test and the delivery check, and `pytest tests` runs on x86-64 alone. A law that holds on ARM64 alone, as `commute-max` does, is otherwise held only by whoever runs the tests on such a machine.
-- **The three candidates for a whole tree on x86-64,** and their share of the corpus. `programs/mine.py` counts shapes and not the values of numbers; it would need to say how many divisions are by a power of two.
+- **The three candidates for a whole tree on x86-64,** and their share of the corpus. The registry's own tests pass there, in CI. `programs/mine.py` counts shapes and not the values of numbers; it would need to say how many divisions are by a power of two.
 - **What the fusion design says of a store that overlaps what it reads.** [lazy-fusion-design.md](lazy-fusion-design.md#writes) says such a result "is declined before a kernel runs, and NumPy computes it", with `u[1:] = u[:-1] + 1` as its example. On the M1 Pro that line is computed by a kernel, to NumPy's bits, with nothing declined. The module's refusal of overlapping memory stands; it seems the layer no longer asks it. That sentence was not changed here, since which of the layer's rules sends the result to other memory was not traced.
+
+## References
+
+Numbered in the order they are first cited. The authors, title, year and pages of each were checked against the record its DOI resolves to.
+
+1. <a id="ref-1"></a>P. Wadler. 1990. Deforestation: transforming programs to eliminate trees. *Theoretical Computer Science* 73(2), 231–248. <https://doi.org/10.1016/0304-3975(90)90147-A>. The original: intermediate trees removed by rewriting compositions.
+2. <a id="ref-2"></a>A. Gill, J. Launchbury and S. L. Peyton Jones. 1993. A short cut to deforestation. In *Functional Programming Languages and Computer Architecture (FPCA '93)*, 223–232. <https://doi.org/10.1145/165180.165214>. The `foldr`/`build` law, which GHC applies to its list functions.
+3. <a id="ref-3"></a>P. Wadler. 1989. Theorems for free! In *Functional Programming Languages and Computer Architecture (FPCA '89)*, 347–359. <https://doi.org/10.1145/99370.99404>. Why a law can follow from a type alone, which is how the short-cut law is proved.
+4. <a id="ref-4"></a>D. Coutts, R. Leshchinskiy and D. Stewart. 2007. Stream fusion: from lists to streams to nothing at all. In *International Conference on Functional Programming (ICFP '07)*, 315–326. <https://doi.org/10.1145/1291151.1291199>. Lists as step functions over a state, fused to one loop by a compiler's ordinary optimisations.
+5. <a id="ref-5"></a>J. Svenningsson. 2002. Shortcut fusion for accumulating parameters & zip-like functions. In *International Conference on Functional Programming (ICFP '02)*, 124–132. <https://doi.org/10.1145/581478.581491>. What the short-cut law cannot fuse, and a dual law that can.
+6. <a id="ref-6"></a>G. Keller, M. M. T. Chakravarty, R. Leshchinskiy, S. Peyton Jones and B. Lippmeier. 2010. Regular, shape-polymorphic, parallel arrays in Haskell. In *International Conference on Functional Programming (ICFP '10)*, 261–272. <https://doi.org/10.1145/1863543.1863582>. Repa: an array kept as a function from index to element until it is forced.
+7. <a id="ref-7"></a>T. L. McDonell, M. M. T. Chakravarty, G. Keller and B. Lippmeier. 2013. Optimising purely functional GPU programs. In *International Conference on Functional Programming (ICFP '13)*, 49–60. <https://doi.org/10.1145/2500365.2500595>. Fusion in Accelerate, with sharing recovered first so that fusing does not duplicate work.
+8. <a id="ref-8"></a>T. Henriksen, N. G. W. Serup, M. Elsman, F. Henglein and C. E. Oancea. 2017. Futhark: purely functional GPU-programming with nested parallelism and in-place array updates. In *Programming Language Design and Implementation (PLDI '17)*, 556–571. <https://doi.org/10.1145/3062341.3062354>. An array language whose compiler fuses, and whose types make an update in place safe.
+9. <a id="ref-9"></a>T. Henriksen and C. E. Oancea. 2013. A T2 graph-reduction approach to fusion. In *Functional High-Performance Computing (FHPC '13)*, 47–58. <https://doi.org/10.1145/2502323.2502328>. Fusion on a graph of array combinators, including a producer with more than one reader.
+10. <a id="ref-10"></a>M. R. B. Kristensen, S. A. F. Lund, T. Blum and J. Avery. 2016. Fusion of parallel array operations. In *Parallel Architectures and Compilation (PACT '16)*, 71–85. <https://doi.org/10.1145/2967938.2967945>. Bohrium: which operations of a NumPy program to fuse, as a problem of partitioning a graph under a cost model.
+11. <a id="ref-11"></a>G. Mainland, R. Leshchinskiy and S. Peyton Jones. 2013. Exploiting vector instructions with generalized stream fusion. In *International Conference on Functional Programming (ICFP '13)*, 37–48. <https://doi.org/10.1145/2500365.2500601>. Stream fusion that reaches SIMD instructions; the nearest published work to fused kernels.
+12. <a id="ref-12"></a>IEEE. 2019. *IEEE Standard for Floating-Point Arithmetic*, IEEE Std 754-2019. <https://doi.org/10.1109/IEEESTD.2019.8766229>. What one operation must return, which is all the laws here rest on.
+13. <a id="ref-13"></a>D. Goldberg. 1991. What every computer scientist should know about floating-point arithmetic. *ACM Computing Surveys* 23(1), 5–48. <https://doi.org/10.1145/103162.103163>. Why the algebra of the reals does not hold, with the examples.
+14. <a id="ref-14"></a>N. J. Higham. 2002. *Accuracy and Stability of Numerical Algorithms*, 2nd edition. SIAM. <https://doi.org/10.1137/1.9780898718027>. Chapter 4 is on summation and its orders, pairwise among them.
+15. <a id="ref-15"></a>D. Monniaux. 2008. The pitfalls of verifying floating-point computations. *ACM Transactions on Programming Languages and Systems* 30(3), 1–41. <https://doi.org/10.1145/1353445.1353446>. How compilers and processors change the bits of a program that looks fixed.
+16. <a id="ref-16"></a>C. R. Harris, K. J. Millman, S. J. van der Walt et al. 2020. Array programming with NumPy. *Nature* 585, 357–362. <https://doi.org/10.1038/s41586-020-2649-2>. The library whose bits the layer keeps.
+17. <a id="ref-17"></a>E. Meijer, M. Fokkinga and R. Paterson. 1991. Functional programming with bananas, lenses, envelopes and barbed wire. In J. Hughes (ed.), *Functional Programming Languages and Computer Architecture (FPCA '91)*, Lecture Notes in Computer Science, Springer, 124–144. <https://doi.org/10.1007/3540543961_7>. Folds and their laws in general, the fusion law and the banana-split law among them.
+18. <a id="ref-18"></a>R. S. Bird. 1987. An introduction to the theory of lists. In M. Broy (ed.), *Logic of Programming and Calculi of Discrete Design*, Springer, 5–42. <https://doi.org/10.1007/978-3-642-87374-4_1>. The calculus of `map`, `reduce` and accumulations, with their promotion laws; the others descend from it.

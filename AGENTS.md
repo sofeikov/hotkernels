@@ -39,6 +39,17 @@ The documentation and the explanations written for users are part of the change,
 
 **Design documents.** A design in `docs/` is written before the code. When the building departs from it, say so in the document in the same pull request (a "What changed in the building" section, as in `docs/delivery-design.md`), and resolve what it listed as open. Do not leave a design that describes something other than what was built.
 
+**Literature in a design.** A design that rests on published work cites it as an article does, and its references are kept as carefully as its figures.
+
+- **Cite where the statement is.** A statement taken from a source carries a numbered citation that links to its entry, `[[3]](#ref-3)`. A name and a year in the text, "(Wadler, 1990)", is not a citation.
+- **End the document with a `## References` section,** numbered in the order the sources are first cited. Each entry begins with its anchor, `<a id="ref-3"></a>`, and gives the authors, the year, the title, where it was published with its pages, and a link that will last: the DOI as `<https://doi.org/...>`, or the publisher's or the project's own page where there is none.
+- **Say what each source is for,** in a sentence after the entry, so that a reader knows which to open.
+- **Check every entry before it is written,** against the record its DOI resolves to (`https://api.crossref.org/works/<doi>` gives the title, the authors, the year and the pages). Never cite from memory alone, and leave out a detail the record does not confirm.
+- **Keep the list right as the document changes.** An entry nothing cites is removed, a new source is numbered where it is first cited and the later ones renumbered, and every link in the text still points at its entry. As with any other statement, a reference that has become wrong is a defect of the change that made it so.
+- **Related work is part of a design.** Where a design takes an idea from the literature, or decides against one, it says which and why, and what a reader would study to go further.
+
+`docs/lazy-laws-design.md` is written this way. A document of findings follows the same rule where it cites anything.
+
 **Explain it to a user.** Where the change is visible to someone who calls NumPy, the user-facing pages (`docsite/pages/start.md`, `hotkernels/README.md`) say what they get and what they must know, in their terms: the call they write, not the hook or the file that serves it. This is in addition to the release note, which is one bullet; the pages are where the conditions and the caveats go.
 
 **Say what you updated.** The pull request description lists the documents changed, or says that the change makes no existing statement untrue and how that was checked.
