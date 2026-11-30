@@ -68,3 +68,11 @@ What the compiler does with `naive.c`: one search at a time with a branch per st
 - **compare:** significantly faster, 1.013x [1.008 – 1.017] (load average 24)
 - **Kept:** yes
 - **Notes:** 1.02x to 1.05x from 64 to 1,024 elements, 1.01x to 1.02x at 65,536, nothing from 1,048,576. Tried first with the count over eight wherever the window could be eight, which at 16 elements meant one step in the first sweep and a count over eight instead of two steps and a count over four: 0.989x [0.983 – 0.994] overall and 0.76x to 0.80x at 16 elements. A step taken in the first sweep with `bsl` costs a few instructions; a wider count only pays where it replaces a gather sweep.
+
+## 9. Two steps in one sweep while the array is in the cache
+
+- **Idea:** a step for four needles loads their bases, keys and the stored bases again in the next sweep: four loads and a store that do not depend on how many steps the sweep takes. Two steps in a sweep pay them once; the second step takes the new bases from the vector register (`fmov`, `mov` from `d[1]` and two `lsr`, as in attempt 5) and probes with its own h. About 28 instructions and 12 loads per four needles for two steps, in place of 34 and 16. Attempt 5 showed the transfer out of the vector unit costing at large sizes, so this is limited to arrays of up to 131,072 elements.
+- **check:** pass, 226,574 cases
+- **compare:** significantly faster, 1.031x [1.030 – 1.033] (load average 39)
+- **Kept:** yes
+- **Notes:** 1.03x to 1.04x at 256 elements, 1.08x to 1.11x from 1,024 to 16,384, 1.04x to 1.09x at 65,536, nothing elsewhere. First tried up to 262,144 elements: 1.026x [1.023 – 1.029], with 0.95x to 0.97x at 262,144 (1 MB of float32) and the same gains below.

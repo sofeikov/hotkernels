@@ -28,6 +28,10 @@
 // bases twice (into general registers for the addresses, and as a vector),
 // loads the four probes one by one and puts them together with `ins`,
 // compares them with the four keys, and adds h where the compare holds.
+// Up to 131,072 elements, where a is in the cache and a probe is short, a
+// sweep takes two steps: the second takes the new bases from the vector
+// (`fmov`, `mov` and two `lsr`) instead of from memory. Beyond that the
+// longer path from one step to the next leaves fewer misses in flight.
 //
 // The first sweep takes the first three steps without a gather: every
 // needle's first probe is a[q - 1], its second one of two elements and its
@@ -53,8 +57,9 @@
 //
 // x0 a, x1 block's needles, x2 block's out, x3 n, x4 needles left,
 // x6 the answer of a NaN key, x7 q, x12 r, x13 q/2, x11 needles in the block,
-// x9 sweeps left, x10 h, x14/x15 cursors over keys and bases, x16 count,
-// x17 &a[h - 1], x5-x8 the four needles' bases.
+// x9 steps left before the count, x10 h, x14/x15 cursors over keys and
+// bases, x16 count, x17 &a[h - 1] (and x12 &a[h/2 - 1] in a sweep of two
+// steps, where v7 holds h/2 in bytes), x5-x8 the four needles' bases.
 // All four lanes: v28 r (bytes), v29 a[q - 1], v30 the answer of a NaN key,
 // v31 h (bytes); for the first sweep v27/v26 the second probe from base 0/r,
 // v25 q/2 (bytes), v20-v23 the third probe from base 0, q/2, r, r + q/2,
@@ -182,6 +187,63 @@ Lfirst3:
     lsr     x10, x13, #2            // h = q/8
     cbz     x9, Lwindow8
 Lsweep:
+    cmp     x9, #2
+    b.lo    Lsweep1
+    cmp     x10, #2
+    b.lo    Lsweep1
+    mov     x5, #131072
+    cmp     x3, x5
+    b.hi    Lsweep1
+    // Two steps in one sweep, while a fits the cache: the bases stay in a
+    // register between them, and the second step takes them from it.
+    lsl     x5, x10, #2
+    dup     v31.4s, w5              // h, in bytes
+    lsl     x5, x10, #1
+    dup     v7.4s, w5               // h/2, in bytes
+    add     x17, x0, x10, lsl #2
+    sub     x17, x17, #4            // &a[h - 1]
+    add     x12, x0, x10, lsl #1
+    sub     x12, x12, #4            // &a[h/2 - 1]
+    mov     x14, x1
+    mov     x15, x2
+    lsr     x16, x11, #2
+Lprobe2:
+    ldp     w5, w6, [x15]
+    ldp     w7, w8, [x15, #8]
+    ldr     q1, [x15]
+    ldr     q2, [x14], #16
+    ldr     s0, [x17, w5, uxtw]
+    ldr     s3, [x17, w6, uxtw]
+    ldr     s4, [x17, w7, uxtw]
+    ldr     s5, [x17, w8, uxtw]
+    ins     v0.s[1], v3.s[0]
+    ins     v0.s[2], v4.s[0]
+    ins     v0.s[3], v5.s[0]
+    fcmge   v0.4s, v2.4s, v0.4s
+    and     v0.16b, v0.16b, v31.16b
+    add     v1.4s, v1.4s, v0.4s     // base += h where the compare holds
+    fmov    x5, d1
+    mov     x7, v1.d[1]
+    lsr     x6, x5, #32
+    lsr     x8, x7, #32
+    ldr     s0, [x12, w5, uxtw]
+    ldr     s3, [x12, w6, uxtw]
+    ldr     s4, [x12, w7, uxtw]
+    ldr     s5, [x12, w8, uxtw]
+    ins     v0.s[1], v3.s[0]
+    ins     v0.s[2], v4.s[0]
+    ins     v0.s[3], v5.s[0]
+    fcmge   v0.4s, v2.4s, v0.4s
+    and     v0.16b, v0.16b, v7.16b
+    add     v1.4s, v1.4s, v0.4s     // base += h where the compare holds
+    str     q1, [x15], #16
+    subs    x16, x16, #1
+    b.ne    Lprobe2
+    lsr     x10, x10, #2
+    subs    x9, x9, #2
+    b.ne    Lsweep
+    b       Lswept
+Lsweep1:
     lsl     x5, x10, #2
     dup     v31.4s, w5              // h, in bytes
     add     x17, x0, x10, lsl #2
@@ -212,6 +274,7 @@ Lprobe:
     csinc   x10, x5, xzr, ne        // h = max(h/2, 1): the last step is h = 1 again
     subs    x9, x9, #1
     b.ne    Lsweep
+Lswept:
     cmp     x13, #4
     b.lo    Lwiden_start            // q < 4: the sweeps took every step
     // The count over eight: len is 8, so the answer is base plus the number

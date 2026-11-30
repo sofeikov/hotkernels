@@ -48,3 +48,11 @@ This kernel is `searchsorted_f32` with the comparison turned round: the search m
 - **check:** pass, 226,574 cases
 - **compare:** significantly faster, 1.016x [1.015 – 1.017] (load average 34)
 - **Kept:** yes
+
+## 7. Two steps in one sweep while the array is in the cache (left attempt 9)
+
+- **Idea:** as on the left, up to 131,072 elements.
+- **check:** pass, 226,574 cases
+- **compare:** significantly faster, 1.026x [1.022 – 1.029] (load average 36)
+- **Kept:** yes
+- **Notes:** 1.07x to 1.09x at 1,024 elements, level at 262,144.
