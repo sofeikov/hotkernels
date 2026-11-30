@@ -448,6 +448,8 @@ The argument is per operation, and the judge checks it per kernel.
 | An output that overlaps an input | Every load of a block comes before its store, so the result may be exactly one of the arrays, for a length the module chooses; any other overlap is declined before a kernel runs | Tests of a program written in place at every length around its blocks, and of the module's refusal |
 | A warning or an error | The flags are read and NumPy's calls are made | Tests of each, with the line |
 
+**Each row of the argument is a named law.** The equations the layer computes by are records of [`prototypes/lazy/laws.py`](../prototypes/lazy/laws.py): how a call is read as an operation (`square`, `scale-radians`, `whole-number`, `operator-write-add` and the rest), when two trees are one pattern (`commute-add`, `twice-read`), and when a result need not be written (`map-map`, `blocks`, `fold-map`, `row-fold`, `store-map`, `in-place`, `walks`). The first three hazards of the table are records as well, of equations the layer must not apply (`contract`, `reciprocal-number`, `regroup-product`), each with operands on which its two sides differ. `tests/test_lazy_laws.py` holds every record the same way; the design is [lazy-laws-design.md](lazy-laws-design.md).
+
 **One thing is not specified: which NaN comes of two.** When an operation meets two NaNs of different sign or payload, the processor returns its first operand's. Which operand is first in NumPy's loop is its compiler's choice, and a pattern does not record how the program ordered a sum. Whether a result is NaN is always NumPy's; which NaN it is, is NumPy's whenever a program has one kind of NaN, which is what arithmetic and `np.nan` give.
 
 ## What was measured

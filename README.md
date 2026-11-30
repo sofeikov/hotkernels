@@ -310,6 +310,7 @@ uv run --group apps --group workloads python -m prototypes.lazy.programs.limit  
 uv run --group apps --group workloads python -m prototypes.lazy.programs.mine          # which shapes of expression occur, and what they cost
 uv run --group apps --group codebases python -m prototypes.lazy.programs.fusion_time --program codebases   # the ten programs of other codebases
 uv run python -m prototypes.lazy.make_kernel "sub(V0,mul(S0,V1))"   # write the fused kernel of a shape
+uv run python -m prototypes.lazy.laws                               # the laws fusion computes by, and which hold on this machine
 uv run judge check fuse_add_scaled_f64                              # check a fused kernel, as any other
 ```
 
