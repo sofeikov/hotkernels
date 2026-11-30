@@ -92,6 +92,15 @@ Lq_set:
     dup     v28.4s, w5              // r, in bytes
     ldr     s29, [x17, x7, lsl #2]
     dup     v29.4s, v29.s[0]        // a[q - 1]
+    cmp     x13, #4
+    b.lo    Lblock
+    ldr     s27, [x17, x13, lsl #2]
+    dup     v27.4s, v27.s[0]        // a[q/2 - 1], the second probe from base 0
+    add     x5, x12, x13
+    ldr     s26, [x17, x5, lsl #2]
+    dup     v26.4s, v26.s[0]        // a[r + q/2 - 1], the second probe from base r
+    lsl     x5, x13, #2
+    dup     v25.4s, w5              // q/2, in bytes
 Lblock:
     and     x11, x4, #0xfffffffffffffffc
     mov     x5, #256
@@ -100,6 +109,8 @@ Lblock:
     mov     x14, x1
     mov     x15, x2
     lsr     x16, x11, #2
+    cmp     x13, #4
+    b.hs    Lfirst2
 Lfirst:                             // base = (a[q - 1] < key) ? r : 0
     ldr     q0, [x14], #16
     fcmgt   v0.4s, v0.4s, v29.4s
@@ -113,6 +124,25 @@ Lfirst:                             // base = (a[q - 1] < key) ? r : 0
     mov     x5, #62
     sub     x9, x5, x9              // sweeps before the window: log2(q) - 2
     mov     x10, x13                // h = q/2
+    cbz     x9, Lwindow
+    b       Lsweep
+    // From q = 8 the first sweep takes the second step as well: its probe
+    // is one of two elements, chosen with the first step's mask.
+Lfirst2:
+    ldr     q0, [x14], #16
+    fcmgt   v1.4s, v0.4s, v29.4s
+    and     v2.16b, v1.16b, v28.16b // base = (a[q - 1] < key) ? r : 0
+    bsl     v1.16b, v26.16b, v27.16b // a[base + q/2 - 1]
+    fcmgt   v1.4s, v0.4s, v1.4s
+    and     v1.16b, v1.16b, v25.16b
+    add     v2.4s, v2.4s, v1.4s
+    str     q2, [x15], #16
+    subs    x16, x16, #1
+    b.ne    Lfirst2
+    clz     x9, x13
+    mov     x5, #61
+    sub     x9, x5, x9              // sweeps before the window: log2(q) - 3
+    lsr     x10, x13, #1            // h = q/4
     cbz     x9, Lwindow
     b       Lsweep
 Lshort:                             // q < 4: every step is a sweep

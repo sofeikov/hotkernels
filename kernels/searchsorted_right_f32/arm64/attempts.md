@@ -20,3 +20,10 @@ This kernel is `searchsorted_f32` with the comparison turned round: the search m
 - **check:** pass, 226,574 cases
 - **compare:** significantly faster, 1.160x [1.154 – 1.166] (load average 12.0)
 - **Kept:** yes
+
+## 3. The first sweep takes the second step too, without a gather (left attempt 3)
+
+- **Idea:** as on the left.
+- **check:** pass, 226,574 cases
+- **compare:** significantly faster, 1.094x [1.093 – 1.095] (load average 5.8)
+- **Kept:** yes

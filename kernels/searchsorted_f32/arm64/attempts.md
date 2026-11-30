@@ -21,3 +21,11 @@ What the compiler does with `naive.c`: one search at a time with a branch per st
 - **compare:** significantly faster, 1.161x [1.149 – 1.172] (load average 9.4)
 - **Kept:** yes
 - **Notes:** 1.67x at 16 elements with 1,000 needles, where three of five sweeps became one, 1.19x at 1,024, 1.05x at 262,144 and 1.02x to 1.05x from 1,048,576, where the last steps hit the cache that the earlier ones missed.
+
+## 3. The first sweep takes the second step too, without a gather
+
+- **Idea:** the second step's probe is one of two elements, `a[q/2 - 1]` from base 0 and `a[r + q/2 - 1]` from base r, both known before the first sweep. The first step's mask chooses between them with one `bsl`, so the first sweep takes two steps for three more instructions per four needles and a whole gather sweep goes. From q = 8; below that the next step is the window.
+- **check:** pass, 226,574 cases
+- **compare:** significantly faster, 1.097x [1.091 – 1.103] (load average 8.1)
+- **Kept:** yes
+- **Notes:** 1.37x at 16 elements, 1.19x to 1.21x at 64, 1.10x at 1,024 and 1.02x at 1,048,576, for both needle counts.
