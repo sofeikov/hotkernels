@@ -1,0 +1,15 @@
+# searchsorted_right_f32 attempts (arm64)
+
+**Spec.** As for [`searchsorted_f32`](../../searchsorted_f32/arm64/attempts.md): new in this run's pull request, committed before the first line of assembly and not changed after, so every judge command in this log was run with `--unlocked`.
+
+All runs on an Apple M1 Pro, while other agents were running and timing on the same machine: the one-minute load average is given with each figure, which are indicative.
+
+This kernel is `searchsorted_f32` with the comparison turned round: the search moves right where `a[i] <= key`, so `fcmgt` with the key first becomes `fcmge`, and `mi` after `fcmp` becomes `ls`. Both are false when either side is NaN, which keeps a NaN in `a` after every key; a NaN key's answer is n, which needs no search. Both kernels are written by one generator, so every attempt was made on both; the attempts are numbered for this kernel, and the left side's log describes the idea and the measurements.
+
+## 1. Baseline: branchless upper bound, blocks of up to 256 needles swept once per step (left attempt 1)
+
+- **Idea:** as on the left, with `fcmge` and `ls`.
+- **check:** pass, 226,574 cases
+- **compare:** not applicable (first version). `run` at a load average of 8.4: 9.57x [9.52 – 9.63] over the naive C and 7.30x over NumPy; 64 needles 5.42x and 4.84x, 1,000 needles 16.9x and 11.0x.
+- **Kept:** yes
+- **Notes:** the naive C is slower on this side with 1,000 needles than on the left, which is where the higher figure over it comes from.

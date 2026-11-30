@@ -1,0 +1,211 @@
+// void searchsorted_f32(const float *a, const float *v, int64_t *out, size_t n,
+//                       size_t needles);
+//
+// a holds n float32 values sorted ascending, NaN last; v holds `needles`
+// values to search for. For each needle, out[j] = the first index i with
+// !less(a[i], v[j]), where less(x, y) = x < y || (y is NaN && x is not NaN):
+// np.searchsorted(a, v).
+//
+// The search is a branchless lower bound with power-of-two steps. Let p be
+// the largest power of two <= n, and q, r the first probe and the first move:
+// q = p and r = n - p, except that when n is a power of two the first step
+// could only give 0, and the step h = p/2 takes its place (q = r = p/2).
+// Each needle keeps an index `base`, with the answer always in
+// [base, base + len] and base + len <= n:
+//     first:  base = (a[q - 1] < key) ? r : 0           len = q
+//     then for h = q/2, q/4, ..., 1:
+//             if (a[base + h - 1] < key) base += h      len = h
+//     last:   if (a[base] < key) base += 1
+// ("<" stands for "moves right": a[i] < key on the left side, a[i] <= key on
+// the right.) The steps depend only on n, so many searches run in step and
+// their probes overlap. The first step needs no gather: every needle probes
+// a[q - 1].
+//
+// The compares are false for a NaN on either side. A NaN in a is last and
+// never passed, which is right for every key that is not NaN. A NaN key
+// stays at 0 and is given its answer at the end: n on the right, and on the
+// left the index of the first NaN of a, found once per call (one load of
+// a[n - 1] when a holds no NaN).
+//
+// Needles are taken in blocks of up to 256, a multiple of four. Each step is
+// one sweep over the block, four needles to a vector register: their 32-bit
+// bases are kept packed in the block's own part of `out`, which has eight
+// bytes per needle, the four probes are loaded one by one and put together,
+// compared with the four keys, and h is added where the compare holds. A last
+// sweep, from the end of the block down, widens the bases to 64 bits in
+// place and gives NaN keys their answer. One to three leftover needles are
+// covered by one more block of four that ends at the last needle.
+//
+// Fewer than four needles, and arrays of 2^32 elements or more, whose
+// positions do not fit 32 bits, take the same steps one needle at a time
+// with fcmp and csel (Lscalar).
+//
+// x0 a, x1 block's needles, x2 block's out, x3 n, x4 needles left,
+// x6 the answer of a NaN key, x7 q, x12 r, x13 q/2, x11 needles in the block,
+// x9 sweeps left, x10 h, x14/x15 cursors over keys and bases, x16 count,
+// x17 &a[h - 1], x5-x8 the four probes' bases.
+// v28 r, v29 a[q - 1], v30 the answer of a NaN key, v31 h, all four lanes.
+.text
+.globl _searchsorted_f32
+.p2align 2
+_searchsorted_f32:
+    cbz     x4, Lret
+    cbz     x3, Lzero
+    add     x5, x0, x3, lsl #2
+    ldur    s0, [x5, #-4]           // a[n - 1]
+    mov     x6, x3                  // no NaN in a: a NaN key's answer is n
+    fcmp    s0, s0
+    b.vc    Lnan_answer
+    mov     x7, #0                  // the first NaN is in a[0 .. n - 1]
+    sub     x6, x3, #1
+Lfind_nan:
+    cmp     x7, x6
+    b.hs    Lfound_nan
+    add     x8, x7, x6
+    lsr     x8, x8, #1
+    ldr     s0, [x0, x8, lsl #2]
+    fcmp    s0, s0
+    csel    x6, x8, x6, vs          // a[mid] is NaN: hi = mid
+    csinc   x7, x7, x8, vs          // otherwise lo = mid + 1
+    b       Lfind_nan
+Lfound_nan:
+    mov     x6, x7
+Lnan_answer:
+    clz     x5, x3
+    mov     x7, #0x8000000000000000
+    lsr     x7, x7, x5              // p
+    sub     x12, x3, x7             // r = n - p
+    cbnz    x12, Lq_set
+    cmp     x7, #1
+    b.eq    Lq_set                  // n = 1: q = 1, r = 0
+    lsr     x7, x7, #1              // n = p: q = r = p/2
+    mov     x12, x7
+Lq_set:
+    lsr     x13, x7, #1             // q/2
+    sub     x17, x0, #4             // &a[-1]
+    lsr     x5, x3, #32
+    cbnz    x5, Lscalar             // positions do not fit 32 bits
+    cmp     x4, #4
+    b.lo    Lscalar
+    dup     v30.4s, w6
+    dup     v28.4s, w12
+    ldr     s29, [x17, x7, lsl #2]
+    dup     v29.4s, v29.s[0]        // a[q - 1]
+Lblock:
+    and     x11, x4, #0xfffffffffffffffc
+    mov     x5, #256
+    cmp     x11, x5
+    csel    x11, x11, x5, lo        // needles in the block
+    mov     x14, x1
+    mov     x15, x2
+    lsr     x16, x11, #2
+Lfirst:                             // base = (a[q - 1] < key) ? r : 0
+    ldr     q0, [x14], #16
+    fcmgt   v0.4s, v0.4s, v29.4s
+    and     v0.16b, v0.16b, v28.16b
+    str     q0, [x15], #16
+    subs    x16, x16, #1
+    b.ne    Lfirst
+    clz     x9, x13
+    mov     x5, #65
+    sub     x9, x5, x9              // sweeps: log2(q) + 1
+    cmp     x13, #1
+    csinc   x10, x13, xzr, hs       // h = max(q/2, 1)
+Lsweep:
+    dup     v31.4s, w10
+    add     x17, x0, x10, lsl #2
+    sub     x17, x17, #4            // &a[h - 1]
+    mov     x14, x1
+    mov     x15, x2
+    lsr     x16, x11, #2
+Lprobe:
+    ldp     w5, w6, [x15]
+    ldp     w7, w8, [x15, #8]
+    ldr     q1, [x15]
+    ldr     q2, [x14], #16
+    ldr     s0, [x17, w5, uxtw #2]
+    ldr     s3, [x17, w6, uxtw #2]
+    ldr     s4, [x17, w7, uxtw #2]
+    ldr     s5, [x17, w8, uxtw #2]
+    ins     v0.s[1], v3.s[0]
+    ins     v0.s[2], v4.s[0]
+    ins     v0.s[3], v5.s[0]
+    fcmgt   v0.4s, v2.4s, v0.4s
+    and     v0.16b, v0.16b, v31.16b
+    add     v1.4s, v1.4s, v0.4s     // base += h where the compare holds
+    str     q1, [x15], #16
+    subs    x16, x16, #1
+    b.ne    Lprobe
+    lsr     x5, x10, #1
+    cmp     x5, #0
+    csinc   x10, x5, xzr, ne        // h = max(h/2, 1): the last step is h = 1 again
+    subs    x9, x9, #1
+    b.ne    Lsweep
+    // Widen the bases in place, from the end down: group i of four is read
+    // from bytes 16i and written to 32i, over groups 2i and 2i + 1, which
+    // have been read already.
+    lsr     x16, x11, #2
+    add     x14, x1, x11, lsl #2
+    add     x15, x2, x11, lsl #2
+    add     x5, x2, x11, lsl #3
+Lwiden:
+    ldr     q1, [x15, #-16]!
+    ldr     q2, [x14, #-16]!
+    fcmeq   v2.4s, v2.4s, v2.4s     // false for a NaN key
+    bif     v1.16b, v30.16b, v2.16b
+    uxtl    v3.2d, v1.2s
+    uxtl2   v4.2d, v1.4s
+    stp     q3, q4, [x5, #-32]!
+    subs    x16, x16, #1
+    b.ne    Lwiden
+    add     x1, x1, x11, lsl #2
+    add     x2, x2, x11, lsl #3
+    sub     x4, x4, x11
+    cmp     x4, #4
+    b.hs    Lblock
+    cbz     x4, Lret
+    mov     x5, #4                  // one to three left: redo the last four
+    sub     x5, x5, x4
+    sub     x1, x1, x5, lsl #2
+    sub     x2, x2, x5, lsl #3
+    mov     x4, #4
+    b       Lblock
+Lret:
+    ret
+Lzero:                              // n = 0: every answer is 0
+    str     xzr, [x2], #8
+    subs    x4, x4, #1
+    b.ne    Lzero
+    ret
+
+    // One needle at a time, the same steps with fcmp and csel. x6 the answer
+    // of a NaN key, x7 q, x12 r, x13 q/2, x17 &a[-1].
+Lscalar:
+    ldr     s0, [x1], #4
+    fcmp    s0, s0
+    b.vs    Lscalar_nan
+    ldr     s1, [x17, x7, lsl #2]   // a[q - 1]
+    fcmp    s1, s0
+    csel    x8, x12, xzr, mi
+    mov     x10, x13
+    cbz     x10, Lscalar_last
+Lscalar_step:
+    add     x5, x8, x10
+    ldr     s1, [x17, x5, lsl #2]   // a[base + h - 1]
+    fcmp    s1, s0
+    csel    x8, x5, x8, mi
+    lsr     x10, x10, #1
+    cbnz    x10, Lscalar_step
+Lscalar_last:
+    ldr     s1, [x0, x8, lsl #2]
+    fcmp    s1, s0
+    cinc    x8, x8, mi
+    str     x8, [x2], #8
+    subs    x4, x4, #1
+    b.ne    Lscalar
+    ret
+Lscalar_nan:
+    str     x6, [x2], #8
+    subs    x4, x4, #1
+    b.ne    Lscalar
+    ret
