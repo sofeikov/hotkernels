@@ -1,0 +1,21 @@
+Each program as published and adapted, three ways each ({{ size }} size, the quickest of {{ runs }} rounds, the ways timed in turn)
+
+{{ "%-18s %9s %9s %9s  %9s %9s %9s  %8s %8s %8s %8s"|format("program", "NumPy ms", "inst.", "fused", "NumPy* ms", "inst.*", "fused*", "fused", "NumPy*", "fused*", "fused*/") }}
+{{ "%-18s %9s %9s %9s  %9s %9s %9s  %8s %8s %8s %8s"|format("", "", "", "", "", "", "", "vs NumPy", "vs NumPy", "vs NumPy", "fused") }}
+{% for row in rows %}
+{{ "%-18s %9.2f %9.2f %9.2f  %9.2f %9.2f %9.2f  %7.2fx %7.2fx %7.2fx %7.2fx"|format(row.name, row.original[numpy].total_ns / ns_per_ms, row.original[installed].total_ns / ns_per_ms, row.original[fused].total_ns / ns_per_ms, row.adapted[numpy].total_ns / ns_per_ms, row.adapted[installed].total_ns / ns_per_ms, row.adapted[fused].total_ns / ns_per_ms, row.gain(row.original, fused), row.gain(row.adapted, numpy), row.gain(row.adapted, fused), row.original[fused].total_ns / row.adapted[fused].total_ns) }}
+{% endfor %}
+
+A `*` marks the adapted program. `NumPy` is a program with nothing installed; `inst.` the eager program under
+hotkernels.install(); `fused` the lazy layer with fusion under install(). Every `vs NumPy` is how many times quicker
+than the original program on plain NumPy. `fused*/fused` is how many times quicker the adapted fused run is than the
+original's. Every run of the adapted program gave the original's results bit for bit before it was timed.
+
+What was changed
+{% for row in rows %}
+
+{{ row.name }}
+{% for change in row.changes %}
+  - {{ change }}
+{% endfor %}
+{% endfor %}
