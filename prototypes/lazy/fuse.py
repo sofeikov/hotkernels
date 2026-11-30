@@ -33,11 +33,15 @@ operations of `ARITHMETIC`, `UNARY`, `COMPARISONS` and `np.where` are such
 operations, and so are those of `SCALED`, `np.radians` and `np.degrees`,
 each a multiplication by a constant; `np.exp`, `np.tanh` and a power other than 2 are calls into a
 mathematics library, which a kernel cannot make, and end an expression.
+
+Each equation this relies on, that a call is one such operation, that two
+operands may change places, that an intermediate need not be written, is a
+record of `laws.py` with a name; five of the tables below are built from
+those records, and `laws_of` names the laws a node is read by.
 """
 from __future__ import annotations
 
 import operator
-import platform
 import sys
 import time
 from dataclasses import dataclass, field
@@ -45,7 +49,7 @@ from typing import Any, Iterable, Iterator
 
 import numpy as np
 
-from . import array, evaluate, graph, rules
+from . import array, evaluate, graph, laws, rules
 from .graph import Node
 
 # The element type every operand and result of a fused expression has.
@@ -58,29 +62,31 @@ ARITHMETIC = {np.add: "add", np.subtract: "sub", np.multiply: "mul", np.true_div
               np.maximum: "max", np.minimum: "min"}
 # The same of one operand. `np.square` is one multiplication.
 UNARY = {np.negative: "neg", np.absolute: "abs", np.sqrt: "sqrt", np.square: "sq"}
-# Conversions between degrees and radians, each a multiplication by a constant. NumPy's loop for `np.radians` and
-# `np.deg2rad` is `npy_deg2rad`, `x * (NPY_PI / 180.0)`, and for `np.degrees` and `np.rad2deg` `npy_rad2deg`,
-# `x * (180.0 / NPY_PI)`, the constant folded in double by the compiler: one IEEE multiplication each, so a kernel's
-# product by the same float64 has its bits (issue 315). `np.pi / 180.0` is that same division of the same two
-# doubles. Each is read as `mul` with its constant as a number; `operation_of` writes the constant second, as NumPy
-# multiplies, though a product's order does not change its bits.
-RADIANS, DEGREES = np.pi / 180.0, 180.0 / np.pi
-SCALED = {np.radians: RADIANS, np.deg2rad: RADIANS, np.degrees: DEGREES, np.rad2deg: DEGREES}
+# The five tables below that say how a call is read, and which operands may change places, are built from the
+# records of `laws.py`: each entry is a law with a name, held to NumPy by `tests/test_lazy_laws.py`. Nothing is in
+# one of them without a law. They keep the form the readers take them in, `_Finder` here and `find` of `_core.c`.
+
+# Conversions between degrees and radians, each a multiplication by a constant, by the constant: the laws
+# `scale-radians` and its three siblings. NumPy's loop for each is one IEEE multiplication by a constant the
+# compiler folded in double, so a kernel's product by the same float64 has its bits (issue 315). Each is read as
+# `mul` with its constant as a number; `operation_of` writes the constant second, as NumPy multiplies, though a
+# product's order does not change its bits.
+RADIANS, DEGREES = laws.RADIANS, laws.DEGREES
+SCALED = laws.mapping(laws.SCALED)
 # Comparisons. Their result is a mask, which a pattern reads only as the condition of a `where`.
 COMPARISONS = {np.greater: "gt", np.greater_equal: "ge", np.less: "lt", np.less_equal: "le",
                np.equal: "eq", np.not_equal: "ne"}
 # The names of the comparisons.
 MASKS = frozenset(COMPARISONS.values())
-# The machine names of ARM64, where `np.maximum` and `np.minimum` give the same bits with their operands either way.
-ARM64_MACHINES = ("arm64", "aarch64")
-# The operations whose two operands may be written in either order. On x86-64 `np.maximum` and `np.minimum` give
-# the second operand of two zeros, so `np.maximum(x, 0.0)` and `np.maximum(0.0, x)` differ where x is -0.0, and
-# a kernel takes their operands only in the order the program wrote them.
-COMMUTATIVE = frozenset({"add", "mul"} | ({"max", "min"} if platform.machine().lower() in ARM64_MACHINES else set()))
+# The operations whose two operands may be written in either order: the laws `commute-add`, `commute-mul`,
+# `commute-max` and `commute-min`, those of them that hold on this machine. On x86-64 `np.maximum` and
+# `np.minimum` give the second operand of two zeros, so `np.maximum(x, 0.0)` and `np.maximum(0.0, x)` differ
+# where x is -0.0, and a kernel takes their operands only in the order the program wrote them.
+COMMUTATIVE = frozenset(laws.members(laws.COMMUTATIVE))
 # Every such operation by the callable a node holds for it.
 OPERATIONS = {**ARITHMETIC, **UNARY, **COMPARISONS, np.where: "where"}
-# The ufunc an in-place operator applies, by the name `array.py` gives its write.
-IN_PLACE = {"x += y": np.add, "x -= y": np.subtract, "x *= y": np.multiply, "x /= y": np.true_divide}
+# The ufunc an in-place operator applies, by the name `array.py` gives its write: the four laws `operator-write-*`.
+IN_PLACE = laws.mapping(laws.IN_PLACE)
 # The largest whole number a float64 holds exactly: a Python integer up to it is the same number as a float.
 EXACT_INTEGER = 2 ** 53
 # The kinds of element type, by NumPy's letters for them, that hold whole numbers: booleans, and integers with a
@@ -88,12 +94,13 @@ EXACT_INTEGER = 2 ** 53
 WHOLE_KINDS = "biu"
 # NumPy's scalar types of those kinds: `np.bool_` and one for each integer type of C, `np.int64` and `np.longlong`
 # apart. Beside a float64 array NumPy gives each of them the float64 its own conversion makes, once, and then
-# runs the float64 loop, so such a scalar is a number to a kernel by that value (`_is_number`). The types are
-# listed and not asked for by `isinstance(x, np.integer)`: `np.timedelta64` is an `np.signedinteger` too, and is
-# no number.
-WHOLE_SCALARS = frozenset({np.bool_} | {np.dtype(code).type for code in np.typecodes["AllInteger"]})
-# The exponents of `np.power` that NumPy computes as one multiplication, `x * x`.
-SQUARE_EXPONENTS = (2, 2.0)
+# runs the float64 loop, so such a scalar is a number to a kernel by that value (`_is_number`): the law
+# `whole-number`. The types are listed and not asked for by `isinstance(x, np.integer)`: `np.timedelta64` is an
+# `np.signedinteger` too, and is no number.
+WHOLE_SCALARS = frozenset(laws.members(laws.WHOLE_SCALARS))
+# The exponents of `np.power` that NumPy computes as one multiplication, `x * x`: the laws `square` and
+# `square-float`.
+SQUARE_EXPONENTS = laws.members(laws.SQUARE_EXPONENTS)
 # The name of the operation that is one multiplication of a value by itself.
 SQUARE = "sq"
 # The name of `np.where` inside a pattern.
@@ -397,6 +404,41 @@ def operation_of(node: Node) -> tuple[str, tuple] | None:
             and (type(args[1]) in (int, float) or type(args[1]) in WHOLE_SCALARS) and args[1] in SQUARE_EXPONENTS:
         return SQUARE, args[:1]
     return None
+
+
+def laws_of(node: Node) -> tuple[str, ...]:
+    """Name the reading laws by which a node is one operation of a pattern.
+
+    For whoever shows a graph, not for a computation: nothing that plans or computes calls it. It asks
+    `call_of` and `operation_of` what the node is read as and names the laws of `laws.py` that say so, so it
+    cannot disagree with the readers about which nodes are read.
+
+    Args:
+        node: A pending node.
+
+    Returns:
+        The names of the laws, in the registry's order of kinds: none for a node that is no operation of a
+        pattern, and none for an operation written as the pattern names it, `a + b`.
+    """
+    call, read = call_of(node), operation_of(node)
+    if call is None or read is None:
+        return ()
+    operation, args = call
+    found = []
+    if node.kind == rules.WRITE:
+        into = (type(node.operation.perform) is array._Into if type(node.operation) is array._Write
+                else not node.operation.reads_old)
+        found.append(laws.OUT_WRITE if into else laws.owner(laws.IN_PLACE, node.name).name)
+    scaled = laws.owner(laws.SCALED, operation) if isinstance(operation, np.ufunc) else None
+    if scaled is not None:
+        found.append(scaled.name)
+    if read[0] == SQUARE and operation is not np.square:
+        found.append(laws.owner(laws.SQUARE_EXPONENTS, args[1]).name)
+    if read[0] == ARITHMETIC[np.multiply] and len(args) == 2 and type(args[0]) is Node and args[0] is args[1]:
+        found.append(laws.SQUARE_PRODUCT)
+    if any(is_whole_number(arg) for arg in args):
+        found.append(laws.WHOLE_NUMBER)
+    return tuple(found)
 
 
 class _WholeCall:

@@ -1,0 +1,10 @@
+{# What `python -m prototypes.lazy.laws` prints: one line per record of the registry, with whether the layer applies it on this machine. #}
+{% set name_width = 20 %}
+{% set kind_width = 9 %}
+{% set applied_width = 8 %}
+The laws of fusion, and the equations it must not apply ({{ architecture }})
+
+{{ "law".ljust(name_width) }} {{ "kind".ljust(kind_width) }} {{ "applied".ljust(applied_width) }} what it says
+{% for row in rows %}
+{{ row.name.ljust(name_width) }} {{ row.kind.ljust(kind_width) }} {{ row.applied.ljust(applied_width) }} {{ row.statement }}
+{% endfor %}
