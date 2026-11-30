@@ -18,6 +18,7 @@ import ctypes.util
 import itertools
 import math
 import operator
+import platform
 import tempfile
 from dataclasses import dataclass, replace
 from functools import partial
@@ -38,6 +39,9 @@ KERNELS_DIR = ROOT / "kernels"
 # before argmax, for example), and whether it does is NumPy's business. The
 # results must match either way.
 ANY = "*"
+
+# The names platform.machine() gives x86-64 under Linux and macOS.
+X86_64_MACHINES = ("x86_64", "AMD64")
 
 # Seed of all generated data. A case builds the same arguments every time.
 SEED = 1
@@ -5024,8 +5028,9 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax
     the value classes checks both ways of every guard: no index outside
     [0, n); no signalling NaN; and the call is left to NumPy when the array
     holds a negative zero and a result is a zero, or holds NaNs of more than
-    one bit pattern and a result is a NaN. The rule is the same for every
-    ufunc and element type with a kernel.
+    one bit pattern and a result is a NaN; and, on x86-64, when a result of
+    np.maximum or np.minimum is a NaN. The rule is otherwise the same for
+    every ufunc and element type with a kernel.
 
     Args:
         x: The array, contiguous float64 or float32, one-dimensional.
@@ -5047,6 +5052,10 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax
     # so NumPy's own call says which are zeros and NaNs.
     result = ufunc.reduceat(x, starts)
     if (bits == unsigned(sign)).any() and (result == 0).any():
+        return False
+    # On x86-64 NumPy's np.maximum and np.minimum give a NaN of their own,
+    # so a NaN result of theirs is left to NumPy there (any_nan_f64).
+    if platform.machine() in X86_64_MACHINES and ufunc in (np.maximum, np.minimum) and np.isnan(result).any():
         return False
     return not (len(np.unique(bits[nan])) > 1 and np.isnan(result).any())
 

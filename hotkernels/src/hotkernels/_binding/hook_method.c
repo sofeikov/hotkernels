@@ -1626,6 +1626,17 @@ static bool runs_ambiguous_f32(const float *x, size_t n, const float *out, size_
     return (zero && has_negative_zero_f32(x, n)) || (nan && nans_are_mixed_f32(x, n));
 }
 
+// True when one of the `m` results at `out` is NaN. On x86-64, NumPy's
+// np.maximum and np.minimum give a NaN of their own for a run that holds
+// one, not the element's bits, which the kernels return as the ARM64 build of
+// NumPy does (shown by CI's Linux runner on NaNs of one pattern, with and
+// without a payload). There a NaN result sends the call to NumPy.
+static bool any_nan_f64(const double *out, size_t m) {
+    bool nan = false;
+    for (size_t i = 0; i < m; i++) nan |= out[i] != out[i];
+    return nan;
+}
+
 // `ufunc` is one of np.fmax, np.fmin, np.maximum and np.minimum: the kernel
 // for its reduceat of `array`, or HK_KERNEL_COUNT when there is none. float64
 // has a kernel for each; float32 for np.fmax and np.fmin.
@@ -1667,7 +1678,8 @@ static reduce_f64_kernel reduce_f64_of(hk_kernel kernel) {
 // anywhere in `x`, looked for as the runs go (runs_f64, runs_f32); and, after
 // the runs, a zero result when `x` holds a negative zero, and a NaN result
 // when its NaNs are of more than one pattern (runs_ambiguous_f64,
-// runs_ambiguous_f32). A kernel's vmaxpd sets the invalid-operation flag for
+// runs_ambiguous_f32); and on x86-64 a NaN result of np.maximum or np.minimum
+// (any_nan_f64). A kernel's vmaxpd sets the invalid-operation flag for
 // every NaN operand, quiet ones included, and NumPy's own loop leaves no flag
 // behind, so the flags are cleared after the kernel (hk_clear_float_flags),
 // as after the clip kernels.
@@ -1712,6 +1724,11 @@ static HK_NOINLINE PyObject *try_reduceat(PyObject *ufunc, PyObject *const *args
             taken = runs_f64(reduce_f64_of(kernel), data, (uint64_t)n, starts, (size_t)m, out);
             hk_clear_float_flags();
             taken = taken && !runs_ambiguous_f64(data, (size_t)n, out, (size_t)m);
+#if defined(__x86_64__)
+            if (kernel == HK_MAXIMUM_REDUCE_F64 || kernel == HK_MINIMUM_REDUCE_F64) {
+                taken = taken && !any_nan_f64(out, (size_t)m);
+            }
+#endif
         }
         HK_END_NOGIL
     }
