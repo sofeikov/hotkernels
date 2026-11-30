@@ -11,3 +11,11 @@ All runs on an Apple M1 Pro (performance core), macOS, native, in the run for [i
 - **compare:** n/a (first version)
 - **Kept:** yes
 - **Notes:** starting point; the chain is one `fmin` latency per element.
+
+## 2. Vectors: `fmax_reduce_f64`'s kernel with `fmin`
+
+- **Idea:** the order does not matter within the domain (see above), so the tuned kernel of `fmax_reduce_f64` with `fmin` for `fmaxnm` and `fminp` for `fmaxnmp`: up to 32 elements no loop, the first and the last 2, 4, 8 or 16 elements as vectors that overlap in the middle; from 33 elements eight two-lane accumulators, 16 elements per step, the last step the last 16 elements. What `fmax_reduce_f64`'s log found about this loop (bound by its loads, no gain from `ldnp`, prefetch, a wider step or a branch-free dispatch) was not tried again: the instruction changed, and `fmin` has the latency and throughput of `fmaxnm` on this core.
+- **check:** pass (20,313 cases)
+- **compare:** significantly faster, 6.95x [6.69 – 7.22] (load average 4 to 10)
+- **Kept:** yes
+- **Notes:** 1.3 ns at 16 (5.2x), 221 ns at 4,096 (11.7x), 106 us at 1,048,576 (6.4x), the same on `some_nan`.

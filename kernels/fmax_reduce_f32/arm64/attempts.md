@@ -11,3 +11,11 @@ All runs on an Apple M1 Pro (performance core), macOS, native, in the run for [i
 - **compare:** n/a (first version)
 - **Kept:** yes
 - **Notes:** starting point; the chain is one `fmaxnm` latency per element.
+
+## 2. Vectors: `fmax_reduce_f64`'s kernel on four lanes
+
+- **Idea:** the order does not matter within the domain (see above), so the shape of `fmax_reduce_f64`'s kernel with four lanes to a vector: up to 64 elements no loop, the first and the last 2 (8-byte loads), 4, 8, 16 or 32 elements as vectors that overlap in the middle, folded as a tree of `fmaxnm` and one `fmaxnmv` (the reduction across four lanes, where the float64 kernel has a pairwise one); from 65 elements eight four-lane accumulators, 32 elements per step, the last step the last 32 elements. The class is found from the bits of n - 1, one more test than the float64 kernel.
+- **check:** pass (20,313 cases)
+- **compare:** significantly faster, 12.87x [12.73 – 13.01] (load average 4 to 11)
+- **Kept:** yes
+- **Notes:** 1.3 ns at 16 (5.2x), 114 ns at 4,096 (0.028 ns per element, 22.7x), 51 us at 1,048,576 (13.1x): the float64 kernel's time per vector, with twice the elements in a vector.
