@@ -37,3 +37,19 @@ What the compiler does with `naive.c`: one search at a time with a branch per st
 - **compare:** significantly faster, 1.066x [1.062 – 1.069] (load average 10.2)
 - **Kept:** yes
 - **Notes:** 1.13x at 64 elements, 1.09x to 1.10x at 1,024, 1.03x to 1.04x at 1,048,576; nothing at 16, where q is 8.
+
+## 5. The bases of a sweep taken from the vector, not loaded twice
+
+- **Idea:** a step for four needles loads their bases twice, once as a vector and once with two `ldp` into general registers, which makes eight loads to the probes' four; this core issues three loads a cycle. Taking them from the vector (`fmov`, `mov` from `d[1]` and two `lsr`) leaves six loads for four more instructions.
+- **check:** pass, 226,574 cases
+- **compare:** significantly slower, 0.969x [0.960 – 0.977] (load average 104)
+- **Kept:** no
+- **Notes:** 1.02x to 1.03x at 1,024 elements, and 0.79x to 0.95x from 1,048,576, where the transfers out of the vector unit lengthen the path from one step's bases to the next step's probes. The machine was at its busiest during this run, but the slowdown at the largest sizes is far outside its noise. Not tried on the right side.
+
+## 6. One `mls` in place of `and` and `add` in a step
+
+- **Idea:** the compare's mask is -1 where the search moves, so base - mask * h is base + h there; `mls` does it in one instruction, as in `searchsorted_f64`. One fewer instruction per four probes is more probes in the window of the processor beyond the cache.
+- **check:** pass, 226,574 cases
+- **compare:** significantly faster, 1.003x [1.001 – 1.005] (load average 84)
+- **Kept:** yes, under the rule; the gain is within what a busier or quieter machine could move.
+- **Notes:** no single size is significant; 1.01x at 1,048,576 and 16,777,216 with 64 needles.

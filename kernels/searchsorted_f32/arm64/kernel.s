@@ -217,8 +217,7 @@ Lprobe:
     ins     v0.s[2], v4.s[0]
     ins     v0.s[3], v5.s[0]
     fcmgt   v0.4s, v2.4s, v0.4s
-    and     v0.16b, v0.16b, v31.16b
-    add     v1.4s, v1.4s, v0.4s     // base += h where the compare holds
+    mls     v1.4s, v0.4s, v31.4s    // base += h where the compare holds (-1)
     str     q1, [x15], #16
     subs    x16, x16, #1
     b.ne    Lprobe
