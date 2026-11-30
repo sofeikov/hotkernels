@@ -45,7 +45,7 @@ Try it from the repository's root with `uv run python`.
 | [_fused.c](_fused.c), [build_fused.py](build_fused.py) | The run of an expression's kernel calls, block by block, on arrays of any shape, in C, and the command that builds it with the kernels |
 | [kernels/](kernels) | The fused kernels, one directory each, checked by the judge as the kernels of `kernels/` are |
 | [make_kernel.py](make_kernel.py) | Writes a kernel from the name of its shape: the spec, the C reference, and the NEON and AVX2 assembly |
-| [programs/](programs) | A linear regression and a transformer block, each run both ways by the tests; a regression that gathers as it goes; `pages.py`, which writes the page of all three; and `build_time.py`, which times how long their graphs take to write. For fusion: `corpus.py`, twenty-seven programs that run with NumPy or with the stand-in (all but `monitor`, which gathers as it goes, run both ways and are timed), three of them copied into `vendor/` and the rest the examples here and the applications and workloads of `delivery/`; `mine.py`, which ranks the shapes of expression in them; `fusion_time.py`, which times each four ways; and `limit.py`, which measures what part of each program's time no fusion could remove, what the fused run leaves above it by kind of operation, and what the calls NumPy still makes in the fused run could at most lose. `codebases.py`, ten more programs that are the NumPy code of other projects (Matplotlib, pvlib, scikit-image, scikit-learn, SALib, prysm, Astropy, python_speech_features, and two copied into `vendor/`), which the same tools run by name |
+| [programs/](programs) | A linear regression and a transformer block, each run both ways by the tests; a regression that gathers as it goes; `pages.py`, which writes the page of all three; and `build_time.py`, which times how long their graphs take to write. For fusion: `corpus.py`, twenty-seven programs that run with NumPy or with the stand-in (all but `monitor`, which gathers as it goes, run both ways and are timed), three of them copied into `vendor/` and the rest the examples here and the applications and workloads of `delivery/`; `mine.py`, which ranks the shapes of expression in them; `fusion_time.py`, which times each four ways; and `limit.py`, which measures what part of each program's time no fusion could remove, what the fused run leaves above it by kind of operation, and what the calls NumPy still makes in the fused run could at most lose. `codebases.py`, ten more programs that are the NumPy code of other projects (Matplotlib, pvlib, scikit-image, scikit-learn, SALib, prysm, Astropy, python_speech_features, and two copied into `vendor/`), which the same tools run by name. `adapted/`, sixteen of these programs adapted by a few lines with their bits kept, and `adapted_time.py`, which checks them against the originals and times both |
 
 ## Looking at its graphs
 
@@ -130,6 +130,14 @@ uv run --group apps --group codebases python -m prototypes.lazy.programs.fusion_
 
 `--program` takes a program's name, several times if wanted, and `codebases` for the ten of `codebases.py`, which need `--group codebases` and are not among the programs run by default. What they showed is in [docs/lazy-codebases-findings.md](../../docs/lazy-codebases-findings.md).
 
+The same programs adapted by a few lines, with the original's bits kept, are in [programs/adapted/](programs/adapted/__init__.py), one module per program. `adapted_time` checks each against its original bit for bit and times both on plain NumPy, under `install()` and fused, the ways in turn and the two versions in alternating order:
+
+```bash
+uv run --group apps --group workloads --group codebases python -m prototypes.lazy.programs.adapted_time --size large --runs 6
+```
+
+What they showed is in [docs/lazy-adapted-findings.md](../../docs/lazy-adapted-findings.md).
+
 `fusion_time` and `limit` time their ways in turn: each round runs the program once every way, and the quickest run of each way counts. Timed one way after another, a slow stretch of the machine or a state of the process falls on all the runs of one way; the way timed first, NumPy's, was the slowest by 5% to 14% for it on some programs of large temporaries. `--one-after-another` asks either tool for that order. Neither tool keeps a result of a program while it times: on Linux one array left alive keeps the C library from giving the memory under it back to the system, and a program of large temporaries then runs a fifth to a quarter quicker ([the figures](../../docs/lazy-codebases-findings.md#issue-323-the-ways-timed-in-turn-by-default)).
 
 The timing tools run the lazy layer with `hotkernels.install()` in effect, since that is how the package is used, and measure against the program on plain NumPy.
@@ -139,7 +147,7 @@ Run them on a machine that is doing nothing else.
 ## Testing it
 
 ```bash
-uv run --group apps --group workloads --group dev pytest tests/test_lazy_prototype.py tests/test_lazy_graphs.py tests/test_lazy_building.py tests/test_lazy_fusion.py tests/test_lazy_at_once.py tests/test_lazy_timing.py
+uv run --group apps --group workloads --group dev pytest tests/test_lazy_prototype.py tests/test_lazy_graphs.py tests/test_lazy_building.py tests/test_lazy_fusion.py tests/test_lazy_at_once.py tests/test_lazy_timing.py tests/test_lazy_adapted.py
 ```
 
 Each test holds one rule of the design to what the real `numpy` module gives for the same lines. Those of `test_lazy_building.py` hold what the layer remembers while it writes a graph to what it would work out from nothing, and what the C core answers for a first call to what the rules answer. Those of `test_lazy_fusion.py` hold every fused result, warning and error to NumPy's, and run the programs of the corpus with fusion on; they build the fused kernels for the run and are skipped where clang is missing. Those of `test_lazy_at_once.py` hold writes made in place, calls made at once, the calls of a library on plain arrays, and random programs of views and writes and of such calls, to NumPy's arrays, and run the corpus as the timing tool runs it. Those of `test_lazy_timing.py` hold the order in which the two timing tools time the ways a program is run. The fusion and at-once tests run the ten programs of `codebases.py` as well, each skipped where its library is not installed (`--group codebases`). Every test runs twice, in Python alone and with the C core, which is built for the run; the second is skipped where clang is missing.

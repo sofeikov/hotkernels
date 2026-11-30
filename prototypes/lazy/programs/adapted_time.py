@@ -17,8 +17,9 @@ fused under `install()` against the original's eager run under `install()`.
 The run stops if any differ.
 
 The six ways are timed in turn, round after round, and the quickest run of
-each counts, as `fusion_time` does. Timings are only meaningful on a machine
-that is doing nothing else.
+each counts, as `fusion_time` does; which of the two versions runs first
+changes every round. Timings are only meaningful on a machine that is doing
+nothing else.
 """
 from __future__ import annotations
 
@@ -133,10 +134,15 @@ def measure(adaptation: Adaptation, size: str, runs: int, enabled: Callable[[], 
     inputs = original.make(size)
     check(adaptation, inputs, enabled)
     row = Row(original.name, original.sizes[size], adaptation.changes)
-    for _ in range(runs):
+    versions = [(original, row.original), (adapted, row.adapted)]
+    for round_ in range(runs):
+        # Which version goes first changes every round. Run always second, an unchanged copy of `veros_eos` read
+        # 1.06x quicker fused than the original it copies: the run just after another of the same program finds
+        # the process and its allocator in the state the first left.
+        order = versions if round_ % 2 == 0 else versions[::-1]
         for way in WAYS:
-            row.original[way] = _quicker(row.original.get(way), _once(original, inputs, way, enabled))
-            row.adapted[way] = _quicker(row.adapted.get(way), _once(adapted, inputs, way, enabled))
+            for program, timings in order:
+                timings[way] = _quicker(timings.get(way), _once(program, inputs, way, enabled))
     return row
 
 
