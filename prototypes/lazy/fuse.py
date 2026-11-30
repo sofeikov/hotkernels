@@ -72,7 +72,7 @@ UNARY = {np.negative: "neg", np.absolute: "abs", np.sqrt: "sqrt", np.square: "sq
 # `mul` with its constant as a number; `operation_of` writes the constant second, as NumPy multiplies, though a
 # product's order does not change its bits.
 RADIANS, DEGREES = laws.RADIANS, laws.DEGREES
-SCALED = laws.mapping(laws.SCALED)
+SCALED = laws.mapping(laws.Table.SCALED)
 # Comparisons. Their result is a mask, which a pattern reads only as the condition of a `where`.
 COMPARISONS = {np.greater: "gt", np.greater_equal: "ge", np.less: "lt", np.less_equal: "le",
                np.equal: "eq", np.not_equal: "ne"}
@@ -82,11 +82,11 @@ MASKS = frozenset(COMPARISONS.values())
 # `commute-max` and `commute-min`, those of them that hold on this machine. On x86-64 `np.maximum` and
 # `np.minimum` give the second operand of two zeros, so `np.maximum(x, 0.0)` and `np.maximum(0.0, x)` differ
 # where x is -0.0, and a kernel takes their operands only in the order the program wrote them.
-COMMUTATIVE = frozenset(laws.members(laws.COMMUTATIVE))
+COMMUTATIVE = frozenset(laws.members(laws.Table.COMMUTATIVE))
 # Every such operation by the callable a node holds for it.
 OPERATIONS = {**ARITHMETIC, **UNARY, **COMPARISONS, np.where: "where"}
 # The ufunc an in-place operator applies, by the name `array.py` gives its write: the four laws `operator-write-*`.
-IN_PLACE = laws.mapping(laws.IN_PLACE)
+IN_PLACE = laws.mapping(laws.Table.IN_PLACE)
 # The largest whole number a float64 holds exactly: a Python integer up to it is the same number as a float.
 EXACT_INTEGER = 2 ** 53
 # The kinds of element type, by NumPy's letters for them, that hold whole numbers: booleans, and integers with a
@@ -97,10 +97,10 @@ WHOLE_KINDS = "biu"
 # runs the float64 loop, so such a scalar is a number to a kernel by that value (`_is_number`): the law
 # `whole-number`. The types are listed and not asked for by `isinstance(x, np.integer)`: `np.timedelta64` is an
 # `np.signedinteger` too, and is no number.
-WHOLE_SCALARS = frozenset(laws.members(laws.WHOLE_SCALARS))
+WHOLE_SCALARS = frozenset(laws.members(laws.Table.WHOLE_SCALARS))
 # The exponents of `np.power` that NumPy computes as one multiplication, `x * x`: the laws `square` and
 # `square-float`.
-SQUARE_EXPONENTS = laws.members(laws.SQUARE_EXPONENTS)
+SQUARE_EXPONENTS = laws.members(laws.Table.SQUARE_EXPONENTS)
 # The name of the operation that is one multiplication of a value by itself.
 SQUARE = "sq"
 # The name of `np.where` inside a pattern.
@@ -428,12 +428,12 @@ def laws_of(node: Node) -> tuple[str, ...]:
     if node.kind == rules.WRITE:
         into = (type(node.operation.perform) is array._Into if type(node.operation) is array._Write
                 else not node.operation.reads_old)
-        found.append(laws.OUT_WRITE if into else laws.owner(laws.IN_PLACE, node.name).name)
-    scaled = laws.owner(laws.SCALED, operation) if isinstance(operation, np.ufunc) else None
+        found.append(laws.OUT_WRITE if into else laws.owner(laws.Table.IN_PLACE, node.name).name)
+    scaled = laws.owner(laws.Table.SCALED, operation) if isinstance(operation, np.ufunc) else None
     if scaled is not None:
         found.append(scaled.name)
     if read[0] == SQUARE and operation is not np.square:
-        found.append(laws.owner(laws.SQUARE_EXPONENTS, args[1]).name)
+        found.append(laws.owner(laws.Table.SQUARE_EXPONENTS, args[1]).name)
     if read[0] == ARITHMETIC[np.multiply] and len(args) == 2 and type(args[0]) is Node and args[0] is args[1]:
         found.append(laws.SQUARE_PRODUCT)
     if any(is_whole_number(arg) for arg in args):

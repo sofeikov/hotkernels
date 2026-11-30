@@ -6,5 +6,5 @@ The laws of fusion, and the equations it must not apply ({{ architecture }})
 
 {{ "law".ljust(name_width) }} {{ "kind".ljust(kind_width) }} {{ "applied".ljust(applied_width) }} what it says
 {% for row in rows %}
-{{ row.name.ljust(name_width) }} {{ row.kind.ljust(kind_width) }} {{ row.applied.ljust(applied_width) }} {{ row.statement }}
+{{ row.name.ljust(name_width) }} {{ row.kind.value.ljust(kind_width) }} {{ ("yes" if row.applied else "no").ljust(applied_width) }} {{ row.statement }}
 {% endfor %}

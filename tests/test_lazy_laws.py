@@ -61,8 +61,8 @@ SPECIAL_SHARE = 0.1
 # elements left over, so that the two sides differ whichever of its loops NumPy runs.
 REPEATS = 17
 # The records by what is held of them.
-SIDED = [law.name for law in laws.LAWS if law.kind in (laws.READING, laws.MATCHING)]
-FUSION = [law.name for law in laws.LAWS if law.kind == laws.FUSION]
+SIDED = [law.name for law in laws.LAWS if law.kind in (laws.Kind.READING, laws.Kind.MATCHING)]
+FUSION = [law.name for law in laws.LAWS if law.kind is laws.Kind.FUSION]
 WITH_COUNTEREXAMPLE = [law.name for law in laws.LAWS if law.counterexample is not None]
 
 lazy = get_lazy()
@@ -314,6 +314,16 @@ def program_arrays(program: laws.Program, shapes: tuple[tuple[int, ...], ...], s
     return drawn
 
 
+def computed_by_the_layer() -> bool:
+    """Say whether the layer computed anything itself since `fuse.STATS` was last reset.
+
+    Returns:
+        True when a node was computed inside a kernel call or a loop of the module's own, or a kernel was called
+        at all: one operation by itself, where it is a kernel's, is a call that has no node inside it.
+    """
+    return fuse.STATS.fused_nodes > 0 or sum(fuse.STATS.calls.values()) > 0
+
+
 def shapes_of(program: laws.Program) -> tuple[tuple[tuple[int, ...], ...], ...]:
     """List the shapes one program is run at.
 
@@ -331,7 +341,7 @@ def test_the_two_sides_of_a_law_have_the_same_bits_in_numpy(name: str):
     """Where a law holds, what the program writes and what the layer computes for it are one result in NumPy."""
     law = laws.by_name(name)
     if not laws.holds_here(law):
-        pytest.skip(f"{name} does not hold on {laws.architecture()}")
+        pytest.skip(f"{name} does not hold on this machine")
     for arrays, numbers in operands(law, range(1, LONGEST + 1)):
         assert same(plain(law.written, arrays, numbers), plain(law.computed, arrays, numbers)), (
             name, len(arrays[0]), numbers)
@@ -369,7 +379,7 @@ def test_an_equation_that_does_not_hold_still_does_not(name: str):
     """
     law = laws.by_name(name)
     if laws.holds_here(law):
-        pytest.skip(f"{name} holds on {laws.architecture()}")
+        pytest.skip(f"{name} holds on this machine")
     arrays, numbers = counterexample(law)
     expected = plain(law.written, arrays, numbers)
     assert not same(expected, plain(law.computed, arrays, numbers))
@@ -388,10 +398,10 @@ def test_a_fusion_law_is_numpys_and_is_applied_only_where_its_condition_holds(na
                 fuse.STATS.reset()
                 got = through_the_layer(program.run, arrays, numbers)
                 assert same(plain(program.run, arrays, numbers), got), (program.name, shapes, special)
-                assert (fuse.STATS.fused_nodes > 0) == program.fused, (program.name, shapes, special)
+                assert computed_by_the_layer() == program.fused, (program.name, shapes, special)
 
 
-@pytest.mark.parametrize("name", [law.name for law in laws.LAWS if law.kind == laws.READING])
+@pytest.mark.parametrize("name", [law.name for law in laws.LAWS if law.kind is laws.Kind.READING])
 def test_a_node_is_named_by_the_law_it_is_read_by(name: str):
     """`fuse.laws_of` names each reading law on a node of what the law's left side writes, and on none of its right."""
     law = laws.by_name(name)
@@ -409,18 +419,19 @@ def test_an_operation_written_as_the_pattern_names_it_is_read_by_no_law():
 
 def test_every_entry_of_a_table_is_a_law():
     """The tables the readers take are the registry's, entry for entry: none has a key no law gives it."""
-    for table in laws.TABLES:
-        for key in getattr(fuse, table):
+    for table in laws.Table:
+        for key in getattr(fuse, table.value):
             assert laws.owner(table, key) is not None, (table, key)
     assert set(fuse.SCALED.values()) == {fuse.RADIANS, fuse.DEGREES}
     assert [type(exponent) for exponent in fuse.SQUARE_EXPONENTS] == [int, float]
 
 
 def test_a_law_names_limits_that_exist():
-    """A limit is a constant of `fuse.py`, and a law that the layer applies has limits or a reason for none."""
+    """Every limit names a constant of `fuse.py`, and a law that the layer applies has limits or a reason for none."""
+    for limit in laws.Limit:
+        assert isinstance(getattr(fuse, limit.value), int), limit
     for law in laws.LAWS:
-        for limit in law.limits:
-            assert isinstance(getattr(fuse, limit), int), (law.name, limit)
+        assert all(type(limit) is laws.Limit for limit in law.limits), law.name
         if law.kind in laws.APPLIED:
             assert bool(law.limits) != bool(law.unlimited), law.name
 
@@ -430,21 +441,21 @@ def test_a_record_that_cannot_be_checked_is_refused():
     known = laws.by_name("add-zero")
     fusion = laws.by_name("map-map")
     sided = laws.by_name("square")
-    for bad in (laws.Law(name="no-counterexample", kind=laws.REJECTED, statement="", condition="",
+    for bad in (laws.Law(name="no-counterexample", kind=laws.Kind.REJECTED, statement="", condition="",
                          holds_on=frozenset(), written=known.written, computed=known.computed, arrays=1),
-                laws.Law(name="no-limit", kind=laws.FUSION, statement="", condition="", programs=fusion.programs),
-                laws.Law(name="no-program", kind=laws.FUSION, statement="", condition="", limits=fusion.limits),
-                laws.Law(name="one-side", kind=laws.READING, statement="", condition="", written=sided.written,
+                laws.Law(name="no-limit", kind=laws.Kind.FUSION, statement="", condition="", programs=fusion.programs),
+                laws.Law(name="no-program", kind=laws.Kind.FUSION, statement="", condition="", limits=fusion.limits),
+                laws.Law(name="one-side", kind=laws.Kind.READING, statement="", condition="", written=sided.written,
                          arrays=2, unlimited=laws.SAME_INSTRUCTION),
-                laws.Law(name="one-architecture", kind=laws.MATCHING, statement="", condition="",
-                         holds_on=frozenset({laws.ARM64}), written=sided.written, computed=sided.computed,
+                laws.Law(name="one-architecture", kind=laws.Kind.MATCHING, statement="", condition="",
+                         holds_on=frozenset({laws.Architecture.ARM64}), written=sided.written, computed=sided.computed,
                          arrays=2, unlimited=laws.SAME_INSTRUCTION)):
         with pytest.raises(laws.BadLaw):
             laws._checked((bad,))
     with pytest.raises(laws.BadLaw):
         laws._checked((known, known))
     with pytest.raises(laws.BadLaw):
-        laws._checked((sided, laws.Law(name="again", kind=laws.READING, statement="", condition="",
+        laws._checked((sided, laws.Law(name="again", kind=laws.Kind.READING, statement="", condition="",
                                        written=sided.written, computed=sided.computed, arrays=2,
                                        table=sided.table, entries=sided.entries, unlimited=sided.unlimited)))
 

@@ -7,7 +7,7 @@ equation: what the program wrote has the bits of what the kernel computes.
 A `Law` is one such equation with a name, its two sides as NumPy
 expressions, the condition it holds under, the architectures it holds on
 and the limits that say when applying it pays. An equation that is false is
-a record too (`REJECTED`), with operands on which its sides differ.
+a record too (`Kind.REJECTED`), with operands on which its sides differ.
 
 Three kinds of law are applied:
 
@@ -29,6 +29,7 @@ The design is docs/lazy-laws-design.md.
 """
 from __future__ import annotations
 
+import enum
 import logging
 import operator
 import platform
@@ -42,22 +43,74 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 log = logging.getLogger(__name__)
 
-# The kinds of record: three kinds of law the layer applies, and an equation it must not.
-READING, MATCHING, FUSION, REJECTED = "reading", "matching", "fusion", "rejected"
+class Kind(enum.Enum):
+    """What a record is: one of three kinds of law the layer applies, or an equation it must not. The value is
+    the word the listing prints."""
+
+    # A call the program wrote is one operation of a pattern.
+    READING = "reading"
+    # Two trees are one pattern.
+    MATCHING = "matching"
+    # A result need not be written to memory.
+    FUSION = "fusion"
+    # An equation that would not give NumPy's bits.
+    REJECTED = "rejected"
+
+
 # The kinds the layer applies.
-APPLIED = (READING, MATCHING, FUSION)
+APPLIED = frozenset({Kind.READING, Kind.MATCHING, Kind.FUSION})
 
-# The architectures the kernels exist for, by the names this module gives them.
-ARM64, X86_64 = "arm64", "x86_64"
+
+class Architecture(enum.Enum):
+    """An architecture the kernels exist for. The value is the name the listing prints."""
+
+    # Apple Silicon, and ARM64 under Linux.
+    ARM64 = "arm64"
+    # x86-64.
+    X86_64 = "x86_64"
+
+
 # What `platform.machine()` calls each of them, in lower case.
-_MACHINES = {"arm64": ARM64, "aarch64": ARM64, "x86_64": X86_64, "amd64": X86_64}
+_MACHINES = {"arm64": Architecture.ARM64, "aarch64": Architecture.ARM64,
+             "x86_64": Architecture.X86_64, "amd64": Architecture.X86_64}
 # A law that holds wherever there are kernels.
-BOTH = frozenset({ARM64, X86_64})
+BOTH = frozenset(Architecture)
 
-# The tables of `fuse.py` that are built from the records.
-SCALED, SQUARE_EXPONENTS, IN_PLACE, COMMUTATIVE, WHOLE_SCALARS = (
-    "SCALED", "SQUARE_EXPONENTS", "IN_PLACE", "COMMUTATIVE", "WHOLE_SCALARS")
-TABLES = (SCALED, SQUARE_EXPONENTS, IN_PLACE, COMMUTATIVE, WHOLE_SCALARS)
+
+class Table(enum.Enum):
+    """A table of `fuse.py` that is built from the records. The value is the table's name there."""
+
+    # A ufunc that is one multiplication by a constant -> the constant.
+    SCALED = "SCALED"
+    # The exponents of a power that is one multiplication.
+    SQUARE_EXPONENTS = "SQUARE_EXPONENTS"
+    # The name of an in-place operator's write -> the ufunc it applies.
+    IN_PLACE = "IN_PLACE"
+    # The operations whose two operands may change places.
+    COMMUTATIVE = "COMMUTATIVE"
+    # NumPy's scalar types that are a number to a kernel by their float.
+    WHOLE_SCALARS = "WHOLE_SCALARS"
+
+
+class Limit(enum.Enum):
+    """A constant of `fuse.py` that says when applying a law pays. The value is the constant's name there."""
+
+    # The fewest elements an expression has for its operations to be fused.
+    MIN_ELEMENTS = "MIN_ELEMENTS"
+    # The most operations a shape cut out of an expression may have.
+    MOST_OPERATIONS = "MOST_OPERATIONS"
+    # The most operations deep an expression is read.
+    MOST_DEPTH = "MOST_DEPTH"
+    # The elements of a block, which a program of kernels is run at a time.
+    BLOCK_ELEMENTS = "BLOCK_ELEMENTS"
+    # The operations a program has for each array it copies or fills.
+    OPERATIONS_A_COPY = "OPERATIONS_A_COPY"
+    # The innermost dimension below which one operation by itself can be an expression.
+    SHORT_ROW = "SHORT_ROW"
+    # The same for an operation the module has no loop of its own for.
+    SLIGHT_ROW = "SLIGHT_ROW"
+    # The innermost dimension below which one value for each row is also planned as an array.
+    ROW_VALUES_BELOW = "ROW_VALUES_BELOW"
 
 # The constants NumPy's loops for `np.radians` and `np.degrees` multiply by. Its loops are `npy_deg2rad`,
 # `x * (NPY_PI / 180.0)`, and `npy_rad2deg`, `x * (180.0 / NPY_PI)`, each constant folded in double by the
@@ -84,10 +137,21 @@ AROUND_STEPS = (1, 7, 8, 9, 64, 4095, 4096, 4097, 9000)
 AROUND_BLOCKS = tuple(length for length in AROUND_STEPS if length >= 64)
 # How many elements a slice `[1:-1]` leaves out, so that what is stored into one has the lengths above.
 ENDS = 2
-# Shorter and longer rows than the 16 and 32 elements below which the module walks rows in other ways.
+# A grid whose interior has rows longer than the 16 and 32 elements below which the module walks rows in other ways.
 GRID = (30, 40)
 # A grid with a last axis as long as a vertical axis of the corpus's ocean routines, and that axis alone.
 DEEP_GRID, DEPTH = (9, 12, 26), (26,)
+# Grids one element longer than rows of 25 and of 15, and arrays of those rows by themselves: a slice of the
+# first beside the second has rows at two pitches, which are a program each from `fuse.SHORT_ROW` elements.
+WIDE_25, ROWS_25, WIDE_15, ROWS_15 = (6, 5, 26), (6, 5, 25), (6, 5, 16), (6, 5, 15)
+# A table of four columns, long enough for a block of 4,096 rows and more.
+TABLE = (5000, 4)
+# Pixels of four colour values, and one weight for each pixel.
+PIXELS, WEIGHTS = (50, 60, 4), (50, 60, 1)
+# A shape and the shape of its transpose.
+TALL, WIDE = (40, 33), (33, 40)
+# Many rows of four and of sixteen elements, and one row of each: below and at `fuse.SHORT_ROW`.
+SHORT_TABLE, SHORT_ROW_ALONE, LONG_TABLE, LONG_ROW_ALONE = (500, 4), (4,), (500, 16), (16,)
 # Rows a sum along the last axis adds from left to right, and the shortest it adds pairwise.
 SHORT_ROWS, PAIRWISE_ROW = (2, 3, 4, 5, 6, 7), 8
 # How many rows the arrays of a sum along the last axis have.
@@ -124,20 +188,24 @@ class Program:
     fused: bool
 
 
+# A counterexample's arrays, each as its values, and then its numbers.
+Counterexample = tuple[tuple[float, ...] | float, ...]
+
+
 @dataclass(frozen=True)
 class Law:
     """One equation the layer computes by, or one it must not: what a program writes, and what is computed for it."""
 
     # The law's name, as tests, listings and the documentation give it.
     name: str
-    # READING, MATCHING or FUSION for a law the layer applies; REJECTED for an equation it must not.
-    kind: str
+    # Whether it is a law the layer applies, and of which kind, or an equation it must not.
+    kind: Kind
     # The law in one line, for the listing.
     statement: str
     # What has to be true of the operands, in words.
     condition: str
-    # The architectures the law holds on, by this module's names for them. Empty for a rejected equation.
-    holds_on: frozenset[str] = BOTH
+    # The architectures the law holds on. Empty for a rejected equation.
+    holds_on: frozenset[Architecture] = BOTH
     # The left side as a program writes it, a function of arrays and then numbers, run on the real NumPy and on
     # lazy arrays. None for a fusion law, whose sides are one expression.
     written: Callable[..., Any] | None = None
@@ -148,15 +216,15 @@ class Law:
     numbers: int = 0
     # The table of `fuse.py` this law gives entries to, and the entries as (key, value); None and empty for a
     # law the readers apply by other code. A table that is a set of keys has None for every value.
-    table: str | None = None
+    table: Table | None = None
     entries: tuple[tuple[Any, Any], ...] = ()
-    # The names of the constants of `fuse.py` that say when applying the law pays.
-    limits: tuple[str, ...] = ()
+    # The constants of `fuse.py` that say when applying the law pays.
+    limits: tuple[Limit, ...] = ()
     # Why the law needs no limit, where it has none.
     unlimited: str = ""
     # Operands on which the two sides differ, arrays as tuples of floats and then numbers: for a rejected
     # equation, and for a law that holds on one architecture, where it is what shows on the other.
-    counterexample: tuple[Any, ...] | None = None
+    counterexample: Counterexample | None = None
     # The programs of a fusion law.
     programs: tuple[Program, ...] = ()
 
@@ -254,6 +322,20 @@ def _stencil(u: Any) -> Any:
     return 4.0 * u[1:-1, 1:-1] - (u[2:, 1:-1] + u[:-2, 1:-1] + u[1:-1, 2:] + u[1:-1, :-2])
 
 
+def _cut_rows(x: Any, y: Any, z: Any) -> Any:
+    """Write an expression on slices that cut the innermost axis of three grids.
+
+    Args:
+        x, y, z: Arrays of three dimensions and one shape.
+
+    Returns:
+        The expression. Every slice has rows one element shorter than the grid's, with one element between a
+        row and the next, so all of them lie at one pitch.
+    """
+    left, right = (slice(1, -1), slice(1, -1), slice(None, -1)), (slice(1, -1), slice(1, -1), slice(1, None))
+    return (x[left] - y[right]) * z[left] + 0.25 * x[right]
+
+
 def _in_place(apply: Callable[[Any, Any], Any]) -> Callable[[Any, Any, float], Any]:
     """Write an in-place operator applied to an array and a product.
 
@@ -268,108 +350,108 @@ def _in_place(apply: Callable[[Any, Any], Any]) -> Callable[[Any, Any, float], A
 
 LAWS: tuple[Law, ...] = (
     # ---- How a node is read. ----
-    Law(name="square", kind=READING,
+    Law(name="square", kind=Kind.READING,
         statement="x ** 2 is one multiplication",
         condition="float64; the exponent a Python or a whole NumPy number",
         written=lambda x, y: x ** 2 + y, computed=lambda x, y: np.square(x) + y, arrays=2,
-        table=SQUARE_EXPONENTS, entries=((2, None),), unlimited=SAME_INSTRUCTION),
-    Law(name="square-float", kind=READING,
+        table=Table.SQUARE_EXPONENTS, entries=((2, None),), unlimited=SAME_INSTRUCTION),
+    Law(name="square-float", kind=Kind.READING,
         statement="x ** 2.0 is one multiplication",
         condition="float64",
         written=lambda x, y: x ** 2.0 + y, computed=lambda x, y: np.square(x) + y, arrays=2,
-        table=SQUARE_EXPONENTS, entries=((2.0, None),), unlimited=SAME_INSTRUCTION),
-    Law(name=SQUARE_PRODUCT, kind=READING,
+        table=Table.SQUARE_EXPONENTS, entries=((2.0, None),), unlimited=SAME_INSTRUCTION),
+    Law(name=SQUARE_PRODUCT, kind=Kind.READING,
         statement="x * x is the square of x",
         condition="float64; both operands the same array",
         written=lambda x, y: x * x + y, computed=lambda x, y: np.square(x) + y, arrays=2,
         unlimited=SAME_INSTRUCTION),
-    Law(name="scale-radians", kind=READING,
+    Law(name="scale-radians", kind=Kind.READING,
         statement="np.radians(x) is x * (pi / 180)",
         condition="float64",
         written=lambda x, y: np.radians(x) + y, computed=lambda x, y: x * RADIANS + y, arrays=2,
-        table=SCALED, entries=((np.radians, RADIANS),), unlimited=SAME_INSTRUCTION),
-    Law(name="scale-deg2rad", kind=READING,
+        table=Table.SCALED, entries=((np.radians, RADIANS),), unlimited=SAME_INSTRUCTION),
+    Law(name="scale-deg2rad", kind=Kind.READING,
         statement="np.deg2rad(x) is x * (pi / 180)",
         condition="float64",
         written=lambda x, y: np.deg2rad(x) + y, computed=lambda x, y: x * RADIANS + y, arrays=2,
-        table=SCALED, entries=((np.deg2rad, RADIANS),), unlimited=SAME_INSTRUCTION),
-    Law(name="scale-degrees", kind=READING,
+        table=Table.SCALED, entries=((np.deg2rad, RADIANS),), unlimited=SAME_INSTRUCTION),
+    Law(name="scale-degrees", kind=Kind.READING,
         statement="np.degrees(x) is x * (180 / pi)",
         condition="float64",
         written=lambda x, y: np.degrees(x) + y, computed=lambda x, y: x * DEGREES + y, arrays=2,
-        table=SCALED, entries=((np.degrees, DEGREES),), unlimited=SAME_INSTRUCTION),
-    Law(name="scale-rad2deg", kind=READING,
+        table=Table.SCALED, entries=((np.degrees, DEGREES),), unlimited=SAME_INSTRUCTION),
+    Law(name="scale-rad2deg", kind=Kind.READING,
         statement="np.rad2deg(x) is x * (180 / pi)",
         condition="float64",
         written=lambda x, y: np.rad2deg(x) + y, computed=lambda x, y: x * DEGREES + y, arrays=2,
-        table=SCALED, entries=((np.rad2deg, DEGREES),), unlimited=SAME_INSTRUCTION),
-    Law(name=WHOLE_NUMBER, kind=READING,
+        table=Table.SCALED, entries=((np.rad2deg, DEGREES),), unlimited=SAME_INSTRUCTION),
+    Law(name=WHOLE_NUMBER, kind=Kind.READING,
         statement="a whole number of NumPy's beside a float64 array is its float",
         condition="a scalar of a boolean or an integer type; the other operand a float64 array",
         written=lambda x, y: x * np.int64(3) + y, computed=lambda x, y: x * 3.0 + y, arrays=2,
-        table=WHOLE_SCALARS, entries=tuple((kind, None) for kind in _WHOLE_TYPES), unlimited=SAME_INSTRUCTION),
-    Law(name="operator-write-add", kind=READING,
+        table=Table.WHOLE_SCALARS, entries=tuple((kind, None) for kind in _WHOLE_TYPES), unlimited=SAME_INSTRUCTION),
+    Law(name="operator-write-add", kind=Kind.READING,
         statement="x += y on a whole array is x + y, laid out as x",
         condition="float64 into float64",
         written=_in_place(operator.iadd), computed=lambda x, y, s: x + s * y, arrays=2, numbers=1,
-        table=IN_PLACE, entries=(("x += y", np.add),), unlimited=SAME_INSTRUCTION),
-    Law(name="operator-write-sub", kind=READING,
+        table=Table.IN_PLACE, entries=(("x += y", np.add),), unlimited=SAME_INSTRUCTION),
+    Law(name="operator-write-sub", kind=Kind.READING,
         statement="x -= y on a whole array is x - y, laid out as x",
         condition="float64 into float64",
         written=_in_place(operator.isub), computed=lambda x, y, s: x - s * y, arrays=2, numbers=1,
-        table=IN_PLACE, entries=(("x -= y", np.subtract),), unlimited=SAME_INSTRUCTION),
-    Law(name="operator-write-mul", kind=READING,
+        table=Table.IN_PLACE, entries=(("x -= y", np.subtract),), unlimited=SAME_INSTRUCTION),
+    Law(name="operator-write-mul", kind=Kind.READING,
         statement="x *= y on a whole array is x * y, laid out as x",
         condition="float64 into float64",
         written=_in_place(operator.imul), computed=lambda x, y, s: x * (s * y), arrays=2, numbers=1,
-        table=IN_PLACE, entries=(("x *= y", np.multiply),), unlimited=SAME_INSTRUCTION),
-    Law(name="operator-write-div", kind=READING,
+        table=Table.IN_PLACE, entries=(("x *= y", np.multiply),), unlimited=SAME_INSTRUCTION),
+    Law(name="operator-write-div", kind=Kind.READING,
         statement="x /= y on a whole array is x / y, laid out as x",
         condition="float64 into float64",
         written=_in_place(operator.itruediv), computed=lambda x, y, s: x / (s * y), arrays=2, numbers=1,
-        table=IN_PLACE, entries=(("x /= y", np.true_divide),), unlimited=SAME_INSTRUCTION),
-    Law(name=OUT_WRITE, kind=READING,
+        table=Table.IN_PLACE, entries=(("x /= y", np.true_divide),), unlimited=SAME_INSTRUCTION),
+    Law(name=OUT_WRITE, kind=Kind.READING,
         statement="np.add(a, b, out=x) is a + b, in the memory x had",
         condition="float64 into float64; the call leaves nothing of what x held",
         written=lambda a, b, x: np.multiply(np.add(a, b, out=x), 0.5, out=x),
         computed=lambda a, b, x: (a + b) * 0.5, arrays=3, unlimited=SAME_INSTRUCTION),
 
     # ---- When two trees are one pattern. ----
-    Law(name="commute-add", kind=MATCHING,
+    Law(name="commute-add", kind=Kind.MATCHING,
         statement="the operands of a sum may be in either order",
         condition="one kind of NaN among the operands",
         written=lambda a, b, s: s * b + a, computed=lambda a, b, s: a + s * b, arrays=2, numbers=1,
-        table=COMMUTATIVE, entries=(("add", None),), unlimited=SAME_INSTRUCTION),
-    Law(name="commute-mul", kind=MATCHING,
+        table=Table.COMMUTATIVE, entries=(("add", None),), unlimited=SAME_INSTRUCTION),
+    Law(name="commute-mul", kind=Kind.MATCHING,
         statement="the operands of a product may be in either order",
         condition="one kind of NaN among the operands",
         written=lambda a, b, s: (a + b) * s, computed=lambda a, b, s: s * (a + b), arrays=2, numbers=1,
-        table=COMMUTATIVE, entries=(("mul", None),), unlimited=SAME_INSTRUCTION),
-    Law(name="commute-max", kind=MATCHING,
+        table=Table.COMMUTATIVE, entries=(("mul", None),), unlimited=SAME_INSTRUCTION),
+    Law(name="commute-max", kind=Kind.MATCHING,
         statement="the operands of np.maximum may be in either order",
         condition="one kind of NaN among the operands. On x86-64 NumPy's maximum of two zeros is its second operand",
-        holds_on=frozenset({ARM64}),
+        holds_on=frozenset({Architecture.ARM64}),
         written=lambda a, b, s: np.maximum(s, a) + b, computed=lambda a, b, s: np.maximum(a, s) + b,
-        arrays=2, numbers=1, table=COMMUTATIVE, entries=(("max", None),), unlimited=SAME_INSTRUCTION,
+        arrays=2, numbers=1, table=Table.COMMUTATIVE, entries=(("max", None),), unlimited=SAME_INSTRUCTION,
         counterexample=((-0.0,), (-0.0,), 0.0)),
-    Law(name="commute-min", kind=MATCHING,
+    Law(name="commute-min", kind=Kind.MATCHING,
         statement="the operands of np.minimum may be in either order",
         condition="one kind of NaN among the operands. On x86-64 NumPy's minimum of two zeros is its second operand",
-        holds_on=frozenset({ARM64}),
+        holds_on=frozenset({Architecture.ARM64}),
         written=lambda a, b, s: np.minimum(s, a) + b, computed=lambda a, b, s: np.minimum(a, s) + b,
-        arrays=2, numbers=1, table=COMMUTATIVE, entries=(("min", None),), unlimited=SAME_INSTRUCTION,
+        arrays=2, numbers=1, table=Table.COMMUTATIVE, entries=(("min", None),), unlimited=SAME_INSTRUCTION,
         counterexample=((-0.0,), (-0.0,), 0.0)),
-    Law(name="twice-read", kind=MATCHING,
+    Law(name="twice-read", kind=Kind.MATCHING,
         statement="an array read in two places is read as two arrays would be",
         condition="a kernel only reads its inputs",
         written=lambda a, s: a + s * a, computed=lambda a, s: a + s * np.copy(a), arrays=1, numbers=1,
         unlimited=SAME_INSTRUCTION),
 
     # ---- When a result need not be written. ----
-    Law(name="map-map", kind=FUSION,
+    Law(name="map-map", kind=Kind.FUSION,
         statement="an intermediate read once is computed element by element with what reads it",
         condition="every operation one IEEE operation, the instruction NumPy's loop executes; one shape; float64",
-        limits=("MIN_ELEMENTS", "MOST_OPERATIONS", "MOST_DEPTH"),
+        limits=(Limit.MIN_ELEMENTS, Limit.MOST_OPERATIONS, Limit.MOST_DEPTH),
         programs=(
             Program("a sum of an array and a product", lambda a, b, s: a + s * b, 2, 1, (), True),
             Program("an intermediate read twice", _read_twice, 2, 1, (), False),
@@ -377,25 +459,26 @@ LAWS: tuple[Law, ...] = (
             Program("an intermediate of another shape", lambda a, b, s: a + s * b, 2, 1,
                     ((LONG_ROW, LONG_ROW[1:]),), False),
         )),
-    Law(name="blocks", kind=FUSION,
+    Law(name="blocks", kind=Kind.FUSION,
         statement="a program of kernels run a block at a time is each kernel run over the whole array",
         condition="as map-map",
-        limits=("BLOCK_ELEMENTS",),
+        limits=(Limit.BLOCK_ELEMENTS,),
         programs=(
             Program("an expression of several kernels",
                     lambda a, b, c, s: ((a + b) * c - a * s) / (b * b + c) - c * a, 3, 1,
                     tuple(((length,),) * 3 for length in AROUND_BLOCKS), True),
         )),
-    Law(name="fold-map", kind=FUSION,
+    Law(name="fold-map", kind=Kind.FUSION,
         statement="a sum of an expression is computed with no array of the expression",
         condition="NumPy's pairwise additions, in its order for that length; the arrays lie in one run",
-        limits=("MIN_ELEMENTS",),
+        limits=(Limit.MIN_ELEMENTS,),
         programs=(
             Program("a sum of squares", lambda x: np.sum(x * x), 1, 0, (), True),
             Program("a mean of squares", lambda x: np.mean(x ** 2), 1, 0, (), True),
-            Program("a sum of squares of every other element", lambda x: np.sum(x[::2] * x[::2]), 1, 0, (), False),
+            Program("a sum of squares of every other element", lambda x: np.sum(x[::2] * x[::2]), 1, 0,
+                    tuple(((length,),) for length in AROUND_STEPS if length > 1), False),
         )),
-    Law(name="row-fold", kind=FUSION,
+    Law(name="row-fold", kind=Kind.FUSION,
         statement="a sum of a product along a last axis of two to seven is added from the left, from 0.0",
         condition="NumPy's result is in C order",
         unlimited="its bound of two to seven elements is where NumPy's order of addition changes: a condition of "
@@ -406,93 +489,149 @@ LAWS: tuple[Law, ...] = (
             Program("dot products of rows of eight", lambda a, b: np.sum(a * b, axis=-1), 2, 0,
                     (((ROWS, PAIRWISE_ROW), (ROWS, PAIRWISE_ROW)),), False),
         )),
-    Law(name="store-map", kind=FUSION,
+    Law(name="store-map", kind=Kind.FUSION,
         statement="an expression assigned to part of an array is computed straight into the part",
         condition="float64 into float64; a kernel is never asked to write memory it reads, other than element "
                   "for element",
-        limits=("MIN_ELEMENTS",),
+        limits=(Limit.MIN_ELEMENTS,),
         programs=(
             Program("an expression stored into a slice", _store, 3, 1,
                     tuple(((length + ENDS,),) * 3 for length in AROUND_STEPS), True),
             Program("a store that overlaps what it reads", _store_shifted, 2, 1,
                     tuple(((length + ENDS,),) * 2 for length in AROUND_STEPS), True),
         )),
-    Law(name="in-place", kind=FUSION,
+    Law(name="in-place", kind=Kind.FUSION,
         statement="a kernel's result may be written over one of its operands, element for element",
         condition="every load of a step comes before its store",
-        limits=("MIN_ELEMENTS",),
+        limits=(Limit.MIN_ELEMENTS,),
         programs=(
             Program("an in-place operator on a product", _in_place(operator.isub), 2, 1, (), True),
         )),
-    Law(name="walks", kind=FUSION,
-        statement="an expression's elements may be visited in any order and in any grouping",
-        condition="the result is laid out as NumPy lays it out; strides positive and not growing along the walk",
-        limits=("OPERATIONS_A_COPY", "SHORT_ROW", "SLIGHT_ROW", "ROW_VALUES_BELOW"),
+    # The walks: one law, that an expression's elements may be visited in any order and in any grouping when the
+    # result is laid out as NumPy lays it out. A record for each walk, since each has a condition and limits of
+    # its own.
+    Law(name="walk-rows", kind=Kind.FUSION,
+        statement="an expression on slices is a run of its kernels for each row",
+        condition="strides positive; rows of fewer than sixteen elements all at one pitch",
+        limits=(Limit.SHORT_ROW,),
         programs=(
-            Program("slices of a grid, a run for each row", _stencil, 1, 0, ((GRID,),), True),
-            Program("an array the same along the outer axes",
-                    lambda a, b, c: a * (b + c), 3, 0, ((DEEP_GRID, DEEP_GRID, DEPTH),), True),
+            Program("slices of a grid", _stencil, 1, 0, ((GRID,),), True),
+            Program("rows of 25 at two pitches", lambda x, b, z, d: (x[..., :-1] + b) * z[..., :-1] - d, 4, 0,
+                    ((WIDE_25, ROWS_25, WIDE_25, ROWS_25),), True),
+            Program("rows of 15 at two pitches", lambda x, b, z, d: (x[..., :-1] + b) * z[..., :-1] - d, 4, 0,
+                    ((WIDE_15, ROWS_15, WIDE_15, ROWS_15),), False),
             Program("an array walked backwards", lambda a, b, s: a[::-1] + s * b, 2, 1,
                     tuple(((length,),) * 2 for length in AROUND_STEPS if length > 1), False),
         )),
+    Law(name="walk-through", kind=Kind.FUSION,
+        statement="short rows at one pitch are walked straight through, what lies between them computed and dropped",
+        condition="every array has the same elements between its rows; a flag only those raise drops the result",
+        limits=(Limit.SHORT_ROW,),
+        programs=(
+            Program("slices that cut the innermost axis", _cut_rows, 3, 0, ((DEEP_GRID,) * 3,), True),
+        )),
+    Law(name="walk-repeated", kind=Kind.FUSION,
+        statement="an array the same along an outer axis is read from a buffer that repeats it",
+        condition="the array has the length of the innermost axis",
+        unlimited="the run is lengthened and nothing is copied but the repeated array's own elements",
+        programs=(
+            Program("a profile beside a grid", lambda a, b, c: a * (b + c), 3, 0,
+                    ((DEEP_GRID, DEEP_GRID, DEPTH),), True),
+        )),
+    Law(name="walk-gathered", kind=Kind.FUSION,
+        statement="an array that steps over elements is copied into a block for the kernels",
+        condition="more operations than arrays to copy",
+        limits=(Limit.OPERATIONS_A_COPY,),
+        programs=(
+            Program("five operations on three columns",
+                    lambda t, o: ((t[:, 1] * t[:, 2] - o[:, 0]) / 3.0 + 1.0) * 0.5, 2, 0, ((TABLE, TABLE),), True),
+            Program("two operations on three columns",
+                    lambda t, o: (t[:, 1] - t[:, 2]) * o[:, 0], 2, 0, ((TABLE, TABLE),), False),
+        )),
+    Law(name="walk-row-values", kind=Kind.FUSION,
+        statement="one value for each row is a number for the row's run, or is filled into a block",
+        condition="the other arrays lie one row after the other",
+        limits=(Limit.ROW_VALUES_BELOW, Limit.SHORT_ROW),
+        programs=(
+            Program("a weight for each pixel", lambda rgb, w: 1.0 - w * (1.0 - rgb), 2, 0,
+                    ((PIXELS, WEIGHTS),), True),
+        )),
+    Law(name="walk-out-of-order", kind=Kind.FUSION,
+        statement="arrays that all lie in one other order are walked in that order",
+        condition="every array in the same order; no axis of length one",
+        unlimited="no pass is added: the arrays are read where they lie",
+        programs=(
+            Program("three transposed arrays", lambda a, b, c: a.T * (b.T - c.T), 3, 0, ((TALL,) * 3,), True),
+            Program("arrays in two orders", lambda a, b, s: a.T + s * b, 2, 1, ((WIDE, TALL),), False),
+        )),
+    Law(name="walk-alone", kind=Kind.FUSION,
+        statement="one operation NumPy would make a short row at a time is a kernel's",
+        condition="rows shorter than sixteen, and an operand that does not lie in one run with the others",
+        limits=(Limit.SHORT_ROW, Limit.SLIGHT_ROW),
+        programs=(
+            Program("a table less a row", lambda t, r: t - r, 2, 0, ((SHORT_TABLE, SHORT_ROW_ALONE),), True),
+            Program("a table less a row of sixteen", lambda t, r: t - r, 2, 0,
+                    ((LONG_TABLE, LONG_ROW_ALONE),), False),
+            Program("two tables in one run", lambda t, o: t * o, 2, 0, ((SHORT_TABLE, SHORT_TABLE),), False),
+        )),
 
     # ---- The equations the layer must not apply. ----
-    Law(name="contract", kind=REJECTED, holds_on=frozenset(),
+    Law(name="contract", kind=Kind.REJECTED, holds_on=frozenset(),
         statement="a * b + c as one multiply-add",
         condition="it rounds once where NumPy rounds twice",
         written=lambda a, b, c: a * b + c, computed=_multiply_add, arrays=3,
         counterexample=((1.0 + 2.0 ** -30,), (1.0 + 2.0 ** -30,), (-(1.0 + 2.0 ** -29),))),
-    Law(name="reciprocal-number", kind=REJECTED, holds_on=frozenset(),
+    Law(name="reciprocal-number", kind=Kind.REJECTED, holds_on=frozenset(),
         statement="x / s = x * (1 / s)",
         condition="the reciprocal is rounded, and then the product",
         written=lambda x, s: x / s, computed=lambda x, s: x * (1.0 / s), arrays=1, numbers=1,
         counterexample=((1.7976931348623157e308,), 3.0)),
-    Law(name="reciprocal-array", kind=REJECTED, holds_on=frozenset(),
+    Law(name="reciprocal-array", kind=Kind.REJECTED, holds_on=frozenset(),
         statement="x / y = x * (1 / y)",
         condition="the reciprocal is rounded, or overflows",
         written=lambda x, y: x / y, computed=lambda x, y: x * (1.0 / y), arrays=2,
         counterexample=((0.0,), (5e-324,))),
-    Law(name="regroup-product", kind=REJECTED, holds_on=frozenset(),
+    Law(name="regroup-product", kind=Kind.REJECTED, holds_on=frozenset(),
         statement="s0 * (s1 * x) = (s0 * s1) * x",
         condition="multiplication is not associative",
         written=lambda x, s0, s1: s0 * (s1 * x), computed=lambda x, s0, s1: (s0 * s1) * x, arrays=1, numbers=2,
         counterexample=((3.0,), 0.1, 3.0)),
-    Law(name="regroup-quotient", kind=REJECTED, holds_on=frozenset(),
+    Law(name="regroup-quotient", kind=Kind.REJECTED, holds_on=frozenset(),
         statement="(x / s0) / s1 = x / (s0 * s1)",
         condition="two divisions round twice",
         written=lambda x, s0, s1: (x / s0) / s1, computed=lambda x, s0, s1: x / (s0 * s1), arrays=1, numbers=2,
         counterexample=((1e308,), 3.0, 7.0)),
-    Law(name="add-zero", kind=REJECTED, holds_on=frozenset(),
+    Law(name="add-zero", kind=Kind.REJECTED, holds_on=frozenset(),
         statement="x + 0.0 = x",
         condition="-0.0 + 0.0 is 0.0",
         written=lambda x: x + 0.0, computed=lambda x: np.positive(x), arrays=1,
         counterexample=((-0.0,),)),
-    Law(name="negate-difference", kind=REJECTED, holds_on=frozenset(),
+    Law(name="negate-difference", kind=Kind.REJECTED, holds_on=frozenset(),
         statement="-(a - b) = b - a",
         condition="where a equals b the two give zeros of different sign",
         written=lambda a, b: -(a - b), computed=lambda a, b: b - a, arrays=2,
         counterexample=((1.0,), (1.0,))),
-    Law(name="root-of-square", kind=REJECTED, holds_on=frozenset(),
+    Law(name="root-of-square", kind=Kind.REJECTED, holds_on=frozenset(),
         statement="np.sqrt(x * x) = np.abs(x)",
         condition="the square overflows, underflows or rounds",
         written=lambda x: np.sqrt(x * x), computed=lambda x: np.abs(x), arrays=1,
         counterexample=((1e308,),)),
-    Law(name="add-negated", kind=REJECTED, holds_on=frozenset(),
+    Law(name="add-negated", kind=Kind.REJECTED, holds_on=frozenset(),
         statement="a + (-b) = a - b",
         condition="a negation flips the sign of a NaN",
         written=lambda a, b: a + (-b), computed=lambda a, b: a - b, arrays=2,
         counterexample=((1.0,), (DEFAULT_NAN,))),
-    Law(name="subtract-negated", kind=REJECTED, holds_on=frozenset(),
+    Law(name="subtract-negated", kind=Kind.REJECTED, holds_on=frozenset(),
         statement="a - (-b) = a + b",
         condition="a negation flips the sign of a NaN",
         written=lambda a, b: a - (-b), computed=lambda a, b: a + b, arrays=2,
         counterexample=((1.0,), (DEFAULT_NAN,))),
-    Law(name="negate-product", kind=REJECTED, holds_on=frozenset(),
+    Law(name="negate-product", kind=Kind.REJECTED, holds_on=frozenset(),
         statement="(-a) * b = -(a * b)",
         condition="a negation flips the sign of a NaN",
         written=lambda a, b: (-a) * b, computed=lambda a, b: -(a * b), arrays=2,
         counterexample=((1.0,), (DEFAULT_NAN,))),
-    Law(name="square-negated", kind=REJECTED, holds_on=frozenset(),
+    Law(name="square-negated", kind=Kind.REJECTED, holds_on=frozenset(),
         statement="(-x) ** 2 = x ** 2",
         condition="a negation flips the sign of a NaN",
         written=lambda x: (-x) ** 2, computed=lambda x: x ** 2, arrays=1,
@@ -500,15 +639,13 @@ LAWS: tuple[Law, ...] = (
 )
 
 
-def architecture() -> str:
-    """Return this machine's architecture by this module's name for it.
+def architecture() -> Architecture | None:
+    """Return this machine's architecture.
 
     Returns:
-        ARM64 or X86_64, or what `platform.machine()` says, in lower case, for a machine that is neither: no law
-        holds there, as no kernel exists there.
+        The architecture, or None for a machine that is neither: no law holds there, as no kernel exists there.
     """
-    machine = platform.machine().lower()
-    return _MACHINES.get(machine, machine)
+    return _MACHINES.get(platform.machine().lower())
 
 
 def holds_here(law: Law) -> bool:
@@ -538,11 +675,11 @@ def by_name(name: str) -> Law:
     return _BY_NAME[name]
 
 
-def mapping(table: str) -> dict[Any, Any]:
+def mapping(table: Table) -> dict[Any, Any]:
     """Build one of `fuse.py`'s tables that maps a key to a value.
 
     Args:
-        table: The table's name: SCALED or IN_PLACE.
+        table: The table: SCALED or IN_PLACE.
 
     Returns:
         Key -> value, of every entry the laws that hold on this machine give that table, in the laws' order.
@@ -550,11 +687,11 @@ def mapping(table: str) -> dict[Any, Any]:
     return {key: value for law in LAWS if law.table == table and holds_here(law) for key, value in law.entries}
 
 
-def members(table: str) -> tuple[Any, ...]:
+def members(table: Table) -> tuple[Any, ...]:
     """Build one of `fuse.py`'s tables that is a set of keys.
 
     Args:
-        table: The table's name: SQUARE_EXPONENTS, COMMUTATIVE or WHOLE_SCALARS.
+        table: The table: SQUARE_EXPONENTS, COMMUTATIVE or WHOLE_SCALARS.
 
     Returns:
         The keys the laws that hold on this machine give that table, in the laws' order.
@@ -562,11 +699,11 @@ def members(table: str) -> tuple[Any, ...]:
     return tuple(key for law in LAWS if law.table == table and holds_here(law) for key, _ in law.entries)
 
 
-def owner(table: str, key: Any) -> Law | None:
+def owner(table: Table, key: Any) -> Law | None:
     """Find the law an entry of a table comes from.
 
     Args:
-        table: The table's name.
+        table: The table.
         key: The entry's key.
 
     Returns:
@@ -612,25 +749,21 @@ def _refuse(law: Law) -> str | None:
     Returns:
         The reason it cannot be checked, or None for a record that can.
     """
-    if law.kind not in APPLIED + (REJECTED,):
-        return "its kind is none of the four"
-    if law.table is not None and law.table not in TABLES:
-        return "its table is none of fuse.py's"
     if bool(law.entries) != (law.table is not None):
         return "a table needs entries, and entries a table"
-    if law.kind == FUSION:
+    if law.kind is Kind.FUSION:
         if not law.programs or not any(program.fused for program in law.programs):
             return "a fusion law needs a program the layer fuses"
         if law.written is not None or law.computed is not None:
             return "a fusion law has programs, not sides"
     elif law.written is None or law.computed is None or not law.arrays:
         return "it needs both sides, and an array for them to read"
-    if law.kind == REJECTED:
+    if law.kind is Kind.REJECTED:
         if law.holds_on or law.table is not None or law.counterexample is None:
             return "a rejected equation holds nowhere, gives no table an entry and has a counterexample"
         return None
-    if not law.holds_on <= BOTH or not law.holds_on:
-        return "it holds on no architecture there are kernels for"
+    if not law.holds_on:
+        return "it holds on no architecture"
     if law.holds_on != BOTH and law.counterexample is None:
         return "a law that holds on one architecture needs what shows on the other"
     if bool(law.limits) == bool(law.unlimited):
@@ -676,11 +809,12 @@ _BY_NAME = _checked(LAWS)
 class Row:
     """One line of the listing."""
 
-    # The law's name and kind.
+    # The law's name.
     name: str
-    kind: str
-    # "yes" where the layer applies the law on this machine, "no" where it does not.
-    applied: str
+    # Its kind.
+    kind: Kind
+    # Whether the layer applies the law on this machine.
+    applied: bool
     # The law in one line.
     statement: str
 
@@ -691,7 +825,7 @@ def rows() -> list[Row]:
     Returns:
         A row for each, in the registry's order.
     """
-    return [Row(law.name, law.kind, "yes" if holds_here(law) else "no", law.statement) for law in LAWS]
+    return [Row(law.name, law.kind, holds_here(law), law.statement) for law in LAWS]
 
 
 def render() -> str:
@@ -702,7 +836,9 @@ def render() -> str:
     """
     environment = Environment(loader=FileSystemLoader(TEMPLATES), undefined=StrictUndefined,
                               trim_blocks=True, lstrip_blocks=True)
-    return environment.get_template(LISTING_TEMPLATE).render(rows=rows(), architecture=architecture()).strip("\n")
+    here = architecture()
+    machine = here.value if here is not None else platform.machine().lower()
+    return environment.get_template(LISTING_TEMPLATE).render(rows=rows(), architecture=machine).strip("\n")
 
 
 def main() -> None:
