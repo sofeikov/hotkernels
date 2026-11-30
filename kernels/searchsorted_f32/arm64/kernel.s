@@ -101,6 +101,22 @@ Lq_set:
     dup     v26.4s, v26.s[0]        // a[r + q/2 - 1], the second probe from base r
     lsl     x5, x13, #2
     dup     v25.4s, w5              // q/2, in bytes
+    cmp     x13, #8
+    b.lo    Lblock
+    lsr     x8, x13, #1             // q/4
+    lsl     x5, x8, #2
+    dup     v24.4s, w5              // q/4, in bytes
+    ldr     s20, [x17, x8, lsl #2]
+    dup     v20.4s, v20.s[0]        // the third probe from base 0
+    add     x5, x8, x13
+    ldr     s21, [x17, x5, lsl #2]
+    dup     v21.4s, v21.s[0]        // from base q/2
+    add     x5, x8, x12
+    ldr     s22, [x17, x5, lsl #2]
+    dup     v22.4s, v22.s[0]        // from base r
+    add     x5, x5, x13
+    ldr     s23, [x17, x5, lsl #2]
+    dup     v23.4s, v23.s[0]        // from base r + q/2
 Lblock:
     and     x11, x4, #0xfffffffffffffffc
     mov     x5, #256
@@ -109,6 +125,8 @@ Lblock:
     mov     x14, x1
     mov     x15, x2
     lsr     x16, x11, #2
+    cmp     x13, #8
+    b.hs    Lfirst3
     cmp     x13, #4
     b.hs    Lfirst2
 Lfirst:                             // base = (a[q - 1] < key) ? r : 0
@@ -143,6 +161,33 @@ Lfirst2:
     mov     x5, #61
     sub     x9, x5, x9              // sweeps before the window: log2(q) - 3
     lsr     x10, x13, #1            // h = q/4
+    cbz     x9, Lwindow
+    b       Lsweep
+    // From q = 16 it takes the third step as well, whose probe is one of
+    // four elements, chosen with the masks of the first two steps.
+Lfirst3:
+    ldr     q0, [x14], #16
+    fcmgt   v1.4s, v0.4s, v29.4s
+    and     v2.16b, v1.16b, v28.16b // base = (a[q - 1] < key) ? r : 0
+    mov     v3.16b, v1.16b
+    bsl     v3.16b, v26.16b, v27.16b // a[base + q/2 - 1]
+    fcmgt   v3.4s, v0.4s, v3.4s
+    and     v4.16b, v3.16b, v25.16b
+    add     v2.4s, v2.4s, v4.4s
+    mov     v4.16b, v3.16b
+    bsl     v4.16b, v23.16b, v22.16b
+    bsl     v3.16b, v21.16b, v20.16b
+    bsl     v1.16b, v4.16b, v3.16b  // a[base + q/4 - 1]
+    fcmgt   v1.4s, v0.4s, v1.4s
+    and     v1.16b, v1.16b, v24.16b
+    add     v2.4s, v2.4s, v1.4s
+    str     q2, [x15], #16
+    subs    x16, x16, #1
+    b.ne    Lfirst3
+    clz     x9, x13
+    mov     x5, #60
+    sub     x9, x5, x9              // sweeps before the window: log2(q) - 4
+    lsr     x10, x13, #2            // h = q/8
     cbz     x9, Lwindow
     b       Lsweep
 Lshort:                             // q < 4: every step is a sweep
@@ -199,14 +244,14 @@ Lcount:
     ldr     q17, [x0, w6, uxtw]
     ldr     q18, [x0, w7, uxtw]
     ldr     q19, [x0, w8, uxtw]
-    dup     v20.4s, v2.s[0]
-    dup     v21.4s, v2.s[1]
-    dup     v22.4s, v2.s[2]
-    dup     v23.4s, v2.s[3]
-    fcmgt v16.4s, v20.4s, v16.4s
-    fcmgt v17.4s, v21.4s, v17.4s
-    fcmgt v18.4s, v22.4s, v18.4s
-    fcmgt v19.4s, v23.4s, v19.4s
+    dup     v3.4s, v2.s[0]
+    dup     v4.4s, v2.s[1]
+    dup     v5.4s, v2.s[2]
+    dup     v0.4s, v2.s[3]
+    fcmgt v16.4s, v3.4s, v16.4s
+    fcmgt v17.4s, v4.4s, v17.4s
+    fcmgt v18.4s, v5.4s, v18.4s
+    fcmgt v19.4s, v0.4s, v19.4s
     addp    v16.4s, v16.4s, v17.4s
     addp    v18.4s, v18.4s, v19.4s
     addp    v16.4s, v16.4s, v18.4s  // minus each needle's count

@@ -29,3 +29,11 @@ What the compiler does with `naive.c`: one search at a time with a branch per st
 - **compare:** significantly faster, 1.097x [1.091 – 1.103] (load average 8.1)
 - **Kept:** yes
 - **Notes:** 1.37x at 16 elements, 1.19x to 1.21x at 64, 1.10x at 1,024 and 1.02x at 1,048,576, for both needle counts.
+
+## 4. And the third step, from one of four elements
+
+- **Idea:** from q = 16 the first sweep also takes the third step: its probe is one of `a[q/4 - 1]`, `a[q/2 + q/4 - 1]`, `a[r + q/4 - 1]` and `a[r + q/2 + q/4 - 1]`, chosen with three `bsl` on the masks of the first two steps (and two `mov`, since `bsl` overwrites its mask). Eight more instructions per four needles take the place of a gather sweep of fifteen. The window count's temporaries moved to free four registers for the candidates.
+- **check:** pass, 226,574 cases
+- **compare:** significantly faster, 1.066x [1.062 – 1.069] (load average 10.2)
+- **Kept:** yes
+- **Notes:** 1.13x at 64 elements, 1.09x to 1.10x at 1,024, 1.03x to 1.04x at 1,048,576; nothing at 16, where q is 8.

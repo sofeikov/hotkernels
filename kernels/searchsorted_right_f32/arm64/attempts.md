@@ -27,3 +27,10 @@ This kernel is `searchsorted_f32` with the comparison turned round: the search m
 - **check:** pass, 226,574 cases
 - **compare:** significantly faster, 1.094x [1.093 – 1.095] (load average 5.8)
 - **Kept:** yes
+
+## 4. And the third step, from one of four elements (left attempt 4)
+
+- **Idea:** as on the left.
+- **check:** pass, 226,574 cases
+- **compare:** significantly faster, 1.064x [1.062 – 1.066] (load average rising from 10 to 45 during the run)
+- **Kept:** yes
