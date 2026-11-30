@@ -13,3 +13,10 @@ This kernel is `searchsorted_f32` with the comparison turned round: the search m
 - **compare:** not applicable (first version). `run` at a load average of 8.4: 9.57x [9.52 – 9.63] over the naive C and 7.30x over NumPy; 64 needles 5.42x and 4.84x, 1,000 needles 16.9x and 11.0x.
 - **Kept:** yes
 - **Notes:** the naive C is slower on this side with 1,000 needles than on the left, which is where the higher figure over it comes from.
+
+## 2. The last three steps replaced by a count over four elements (left attempt 2)
+
+- **Idea:** as on the left, counting the elements `<= key` with `fcmge`.
+- **check:** pass, 226,574 cases
+- **compare:** significantly faster, 1.160x [1.154 – 1.166] (load average 12.0)
+- **Kept:** yes

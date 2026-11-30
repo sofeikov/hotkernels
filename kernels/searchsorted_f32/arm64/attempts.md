@@ -13,3 +13,11 @@ What the compiler does with `naive.c`: one search at a time with a branch per st
 - **compare:** not applicable (first version). `run` at a load average of 5.5: 8.51x [8.47 – 8.54] over the naive C and 6.44x over NumPy; 64 needles 8.05x and 4.55x, 1,000 needles 8.98x and 9.13x.
 - **Kept:** yes
 - **Notes:** with 1,000 needles, 2.9 ns per needle at 1,024 elements, 11.8 ns at 1,048,576 and 27.4 ns at 16,777,216. The close-placement table is level (1.00x).
+
+## 2. The last three steps replaced by a count over four elements
+
+- **Idea:** once a search's window is four elements (after the step h = 4), load all four with one `ldr q` and count how many are below the key: base plus that count is the answer. Three sweeps (h = 2, h = 1 and the last probe) become one. Per four needles the count is four `ldr q`, four `dup` of the keys, four compares and three `addp`, which add the masks of each needle into one lane. A `ldr q` with a register offset scales it by 16 or not at all, so the bases are now kept as byte offsets (`ldr s` takes them unscaled too) and shifted back to elements in the last sweep; arrays of 2^30 elements or more, whose byte offsets do not fit 32 bits, go one needle at a time. Arrays shorter than eight elements keep a sweep per step.
+- **check:** pass, 226,574 cases
+- **compare:** significantly faster, 1.161x [1.149 – 1.172] (load average 9.4)
+- **Kept:** yes
+- **Notes:** 1.67x at 16 elements with 1,000 needles, where three of five sweeps became one, 1.19x at 1,024, 1.05x at 262,144 and 1.02x to 1.05x from 1,048,576, where the last steps hit the cache that the earlier ones missed.

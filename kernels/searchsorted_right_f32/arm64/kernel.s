@@ -65,12 +65,13 @@ _searchsorted_right_f32:
 Lq_set:
     lsr     x13, x7, #1             // q/2
     sub     x17, x0, #4             // &a[-1]
-    lsr     x5, x3, #32
-    cbnz    x5, Lscalar             // positions do not fit 32 bits
+    lsr     x5, x3, #30
+    cbnz    x5, Lscalar             // byte offsets do not fit 32 bits
     cmp     x4, #4
     b.lo    Lscalar
     dup     v30.4s, w6
-    dup     v28.4s, w12
+    lsl     x5, x12, #2
+    dup     v28.4s, w5              // r, in bytes
     ldr     s29, [x17, x7, lsl #2]
     dup     v29.4s, v29.s[0]        // a[q - 1]
 Lblock:
@@ -88,13 +89,23 @@ Lfirst:                             // base = (a[q - 1] < key) ? r : 0
     str     q0, [x15], #16
     subs    x16, x16, #1
     b.ne    Lfirst
+    cmp     x13, #2
+    b.lo    Lshort
+    clz     x9, x13
+    mov     x5, #62
+    sub     x9, x5, x9              // sweeps before the window: log2(q) - 2
+    mov     x10, x13                // h = q/2
+    cbz     x9, Lwindow
+    b       Lsweep
+Lshort:                             // q < 4: every step is a sweep
     clz     x9, x13
     mov     x5, #65
     sub     x9, x5, x9              // sweeps: log2(q) + 1
     cmp     x13, #1
     csinc   x10, x13, xzr, hs       // h = max(q/2, 1)
 Lsweep:
-    dup     v31.4s, w10
+    lsl     x5, x10, #2
+    dup     v31.4s, w5              // h, in bytes
     add     x17, x0, x10, lsl #2
     sub     x17, x17, #4            // &a[h - 1]
     mov     x14, x1
@@ -105,10 +116,10 @@ Lprobe:
     ldp     w7, w8, [x15, #8]
     ldr     q1, [x15]
     ldr     q2, [x14], #16
-    ldr     s0, [x17, w5, uxtw #2]
-    ldr     s3, [x17, w6, uxtw #2]
-    ldr     s4, [x17, w7, uxtw #2]
-    ldr     s5, [x17, w8, uxtw #2]
+    ldr     s0, [x17, w5, uxtw]
+    ldr     s3, [x17, w6, uxtw]
+    ldr     s4, [x17, w7, uxtw]
+    ldr     s5, [x17, w8, uxtw]
     ins     v0.s[1], v3.s[0]
     ins     v0.s[2], v4.s[0]
     ins     v0.s[3], v5.s[0]
@@ -123,6 +134,40 @@ Lprobe:
     csinc   x10, x5, xzr, ne        // h = max(h/2, 1): the last step is h = 1 again
     subs    x9, x9, #1
     b.ne    Lsweep
+    cmp     x13, #2
+    b.lo    Lwiden_start
+    // The window: len is 4, so the answer is base plus the number of
+    // a[base .. base + 3] that are < key, and base + 4 <= n.
+Lwindow:
+    mov     x14, x1
+    mov     x15, x2
+    lsr     x16, x11, #2
+Lcount:
+    ldp     w5, w6, [x15]
+    ldp     w7, w8, [x15, #8]
+    ldr     q1, [x15]
+    ldr     q2, [x14], #16
+    ldr     q16, [x0, w5, uxtw]
+    ldr     q17, [x0, w6, uxtw]
+    ldr     q18, [x0, w7, uxtw]
+    ldr     q19, [x0, w8, uxtw]
+    dup     v20.4s, v2.s[0]
+    dup     v21.4s, v2.s[1]
+    dup     v22.4s, v2.s[2]
+    dup     v23.4s, v2.s[3]
+    fcmge v16.4s, v20.4s, v16.4s
+    fcmge v17.4s, v21.4s, v17.4s
+    fcmge v18.4s, v22.4s, v18.4s
+    fcmge v19.4s, v23.4s, v19.4s
+    addp    v16.4s, v16.4s, v17.4s
+    addp    v18.4s, v18.4s, v19.4s
+    addp    v16.4s, v16.4s, v18.4s  // minus each needle's count
+    shl     v16.4s, v16.4s, #2
+    sub     v1.4s, v1.4s, v16.4s
+    str     q1, [x15], #16
+    subs    x16, x16, #1
+    b.ne    Lcount
+Lwiden_start:
     // Widen the bases in place, from the end down: group i of four is read
     // from bytes 16i and written to 32i, over groups 2i and 2i + 1, which
     // have been read already.
@@ -133,6 +178,7 @@ Lprobe:
 Lwiden:
     ldr     q1, [x15, #-16]!
     ldr     q2, [x14, #-16]!
+    ushr    v1.4s, v1.4s, #2        // bytes to elements
     fcmeq   v2.4s, v2.4s, v2.4s     // false for a NaN key
     bif     v1.16b, v30.16b, v2.16b
     uxtl    v3.2d, v1.2s
