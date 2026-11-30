@@ -76,3 +76,9 @@ What the compiler does with `naive.c`: one search at a time with a branch per st
 - **compare:** significantly faster, 1.031x [1.030 – 1.033] (load average 39)
 - **Kept:** yes
 - **Notes:** 1.03x to 1.04x at 256 elements, 1.08x to 1.11x from 1,024 to 16,384, 1.04x to 1.09x at 65,536, nothing elsewhere. First tried up to 262,144 elements: 1.026x [1.023 – 1.029], with 0.95x to 0.97x at 262,144 (1 MB of float32) and the same gains below.
+
+## Where the kernel stands
+
+Recorded with `uv run judge run searchsorted_f32 --unlocked --record` on 30 November 2026 at a load average of 24 (`results/searchsorted_f32/arm64-apple-m1-pro.json`): 11.5x [11.40 – 11.56] over the naive C and 9.41x over NumPy across both needle counts. With 64 needles 11.1x and 6.80x, with 1,000 needles 11.8x and 13.0x. Faster than the C and than NumPy at every size; the close-placement table is level (0.96x to 1.03x, none significant but the largest size at 1.03x). The machine was busy throughout, so the figures are indicative.
+
+Not tried: a count over sixteen elements (two more loads and compares per needle in place of a sweep, which costs about as much), blocks of 512 needles for arrays beyond the cache (the window of the core, not the block, bounds the probes in flight), and the transfer of the second step's bases through memory rather than out of the vector unit, which might extend attempt 9 past 131,072 elements.

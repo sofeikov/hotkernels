@@ -56,3 +56,7 @@ This kernel is `searchsorted_f32` with the comparison turned round: the search m
 - **compare:** significantly faster, 1.026x [1.022 – 1.029] (load average 36)
 - **Kept:** yes
 - **Notes:** 1.07x to 1.09x at 1,024 elements, level at 262,144.
+
+## Where the kernel stands
+
+Recorded with `uv run judge run searchsorted_right_f32 --unlocked --record` on 30 November 2026 at a load average of 25 to 43, flagged by the judge as noisy (`results/searchsorted_right_f32/arm64-apple-m1-pro.json`): 13.2x [12.91 – 13.52] over the naive C and 9.50x over NumPy across both needle counts. With 64 needles 7.54x and 6.76x, with 1,000 needles 23.2x and 13.3x. Faster than the C and than NumPy at every size. The naive C of this side has a branch per probe, which the judge's 64 repeated needles teach the predictor from 1,024 elements; that is why the figure over it with 64 needles falls from 36x at 64 elements to 5.7x at 1,024.
