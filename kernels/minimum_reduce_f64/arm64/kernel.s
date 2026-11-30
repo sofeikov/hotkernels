@@ -24,7 +24,13 @@
 //   17..32    the first sixteen and the last sixteen
 //   33..      eight accumulators of two lanes, 16 elements per step; the
 //             first step is the first 16 elements, the last step the last 16,
-//             overlapping the step before it
+//             overlapping the step before it. Every NAN_CHECK_STEPS steps
+//             the accumulators are folded and tested for a NaN: once one
+//             holds a NaN the result is that NaN (the domain has one
+//             pattern), and the rest of the array is not read.
+
+// Steps of the loop between two tests for a NaN: 256 elements.
+NAN_CHECK_STEPS = 16
 
 .text
 .globl _minimum_reduce_f64
@@ -91,6 +97,7 @@ Lbig:
     ldp     q6, q7, [x0, #96]
     add     x0, x0, #128
     sub     x4, x2, #128                // start of the last step
+    mov     x5, #NAN_CHECK_STEPS        // steps to the next test
     cmp     x0, x4
     b.hs    Llast
 Lloop:
@@ -107,6 +114,9 @@ Lloop:
     fmin    v5.2d, v5.2d, v21.2d
     fmin    v6.2d, v6.2d, v22.2d
     fmin    v7.2d, v7.2d, v23.2d
+    subs    x5, x5, #1
+    b.eq    Lcheck
+Lnext:
     cmp     x0, x4
     b.lo    Lloop
 Llast:
@@ -132,4 +142,21 @@ Lfold16:
     fmin    v4.2d, v4.2d, v6.2d
     fmin    v0.2d, v0.2d, v4.2d
     fminp   d0, v0.2d
+    ret
+
+Lcheck:
+    // Fold the accumulators into d24 without changing them; a NaN in any
+    // lane is the result.
+    fmin    v24.2d, v0.2d, v1.2d
+    fmin    v25.2d, v2.2d, v3.2d
+    fmin    v26.2d, v4.2d, v5.2d
+    fmin    v27.2d, v6.2d, v7.2d
+    fmin    v24.2d, v24.2d, v25.2d
+    fmin    v26.2d, v26.2d, v27.2d
+    fmin    v24.2d, v24.2d, v26.2d
+    fminp   d24, v24.2d
+    mov     x5, #NAN_CHECK_STEPS
+    fcmp    d24, d24
+    b.vc    Lnext
+    fmov    d0, d24
     ret

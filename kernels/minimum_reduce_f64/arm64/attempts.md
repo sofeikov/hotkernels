@@ -19,3 +19,11 @@ All runs on an Apple M1 Pro (performance core), macOS, native, in the run for [i
 - **compare:** significantly faster, 6.95x [6.69 – 7.22] (load average 4 to 10)
 - **Kept:** yes
 - **Notes:** 1.3 ns at 16 (5.2x), 221 ns at 4,096 (11.7x), 106 us at 1,048,576 (6.4x), the same on `some_nan`.
+
+## 3. Stop at the first NaN, tested every 256 elements
+
+- **Idea:** `judge run` after attempt 2 had the naive C far ahead on `some_nan` (0.00x from 16,384 elements): its loop stops at the first NaN, which is the result, and with 5% NaN that is within the first few dozen elements. The kernel read the whole array. Now every 16 steps of the loop the eight accumulators are folded into one register by seven `fmin` and a pairwise one, without changing them, and a NaN there is returned at once. The paths up to 32 elements are unchanged.
+- **check:** pass (20,313 cases)
+- **compare:** significantly faster, 11.04x [10.98 – 11.10] (load average 80 to 104)
+- **Kept:** yes
+- **Notes:** `some_nan` 14x at 4,096 elements and constant 15.5 ns from there up, where it read everything before; `random` 1.00x overall, 0.98x at 4,096 (the fold every 256 elements). The binding's runs are about 16 elements, which take no loop, so from Python nothing changes; it is a judge figure and a guard against long runs with NaN.
