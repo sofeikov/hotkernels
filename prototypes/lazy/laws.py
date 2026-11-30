@@ -43,31 +43,31 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 log = logging.getLogger(__name__)
 
-class Kind(enum.Enum):
-    """What a record is: one of three kinds of law the layer applies, or an equation it must not. The value is
-    the word the listing prints."""
+class Kind(enum.StrEnum):
+    """What a record is: one of three kinds of law the layer applies, or an equation it must not. A member is the
+    word the listing prints, its name in lower case."""
 
     # A call the program wrote is one operation of a pattern.
-    READING = "reading"
+    READING = enum.auto()
     # Two trees are one pattern.
-    MATCHING = "matching"
+    MATCHING = enum.auto()
     # A result need not be written to memory.
-    FUSION = "fusion"
+    FUSION = enum.auto()
     # An equation that would not give NumPy's bits.
-    REJECTED = "rejected"
+    REJECTED = enum.auto()
 
 
 # The kinds the layer applies.
 APPLIED = frozenset({Kind.READING, Kind.MATCHING, Kind.FUSION})
 
 
-class Architecture(enum.Enum):
-    """An architecture the kernels exist for. The value is the name the listing prints."""
+class Architecture(enum.StrEnum):
+    """An architecture the kernels exist for. A member is the name the listing prints, its own in lower case."""
 
     # Apple Silicon, and ARM64 under Linux.
-    ARM64 = "arm64"
+    ARM64 = enum.auto()
     # x86-64.
-    X86_64 = "x86_64"
+    X86_64 = enum.auto()
 
 
 # What `platform.machine()` calls each of them, in lower case.
@@ -77,40 +77,40 @@ _MACHINES = {"arm64": Architecture.ARM64, "aarch64": Architecture.ARM64,
 BOTH = frozenset(Architecture)
 
 
-class Table(enum.Enum):
-    """A table of `fuse.py` that is built from the records. The value is the table's name there."""
+class Table(enum.StrEnum):
+    """A table of `fuse.py` that is built from the records. A member's name is the table's name there."""
 
     # A ufunc that is one multiplication by a constant -> the constant.
-    SCALED = "SCALED"
+    SCALED = enum.auto()
     # The exponents of a power that is one multiplication.
-    SQUARE_EXPONENTS = "SQUARE_EXPONENTS"
+    SQUARE_EXPONENTS = enum.auto()
     # The name of an in-place operator's write -> the ufunc it applies.
-    IN_PLACE = "IN_PLACE"
-    # The operations whose two operands may change places.
-    COMMUTATIVE = "COMMUTATIVE"
+    IN_PLACE = enum.auto()
+    # The ufuncs whose two operands may change places.
+    COMMUTATIVE = enum.auto()
     # NumPy's scalar types that are a number to a kernel by their float.
-    WHOLE_SCALARS = "WHOLE_SCALARS"
+    WHOLE_SCALARS = enum.auto()
 
 
-class Limit(enum.Enum):
-    """A constant of `fuse.py` that says when applying a law pays. The value is the constant's name there."""
+class Limit(enum.StrEnum):
+    """A constant of `fuse.py` that says when applying a law pays. A member's name is the constant's name there."""
 
     # The fewest elements an expression has for its operations to be fused.
-    MIN_ELEMENTS = "MIN_ELEMENTS"
+    MIN_ELEMENTS = enum.auto()
     # The most operations a shape cut out of an expression may have.
-    MOST_OPERATIONS = "MOST_OPERATIONS"
+    MOST_OPERATIONS = enum.auto()
     # The most operations deep an expression is read.
-    MOST_DEPTH = "MOST_DEPTH"
+    MOST_DEPTH = enum.auto()
     # The elements of a block, which a program of kernels is run at a time.
-    BLOCK_ELEMENTS = "BLOCK_ELEMENTS"
+    BLOCK_ELEMENTS = enum.auto()
     # The operations a program has for each array it copies or fills.
-    OPERATIONS_A_COPY = "OPERATIONS_A_COPY"
+    OPERATIONS_A_COPY = enum.auto()
     # The innermost dimension below which one operation by itself can be an expression.
-    SHORT_ROW = "SHORT_ROW"
+    SHORT_ROW = enum.auto()
     # The same for an operation the module has no loop of its own for.
-    SLIGHT_ROW = "SLIGHT_ROW"
+    SLIGHT_ROW = enum.auto()
     # The innermost dimension below which one value for each row is also planned as an array.
-    ROW_VALUES_BELOW = "ROW_VALUES_BELOW"
+    ROW_VALUES_BELOW = enum.auto()
 
 # The constants NumPy's loops for `np.radians` and `np.degrees` multiply by. Its loops are `npy_deg2rad`,
 # `x * (NPY_PI / 180.0)`, and `npy_rad2deg`, `x * (180.0 / NPY_PI)`, each constant folded in double by the
@@ -229,9 +229,16 @@ class Law:
     programs: tuple[Program, ...] = ()
 
 
-# The names of the reading laws the readers apply by code of their own, with no table: `fuse.laws_of` names a
-# node by them.
-SQUARE_PRODUCT, OUT_WRITE, WHOLE_NUMBER = "square-product", "out-write", "whole-number"
+class ReadByCode(enum.StrEnum):
+    """The reading laws the readers apply by code of their own, with no table: `fuse.laws_of` names a node by
+    them. A member is the law's name, which is written out because the laws' names have hyphens."""
+
+    # `x * x` on one array is the square.
+    SQUARE_PRODUCT = "square-product"
+    # A ufunc with `out=` is the ufunc on its own operands.
+    OUT_WRITE = "out-write"
+    # A whole number of NumPy's is its float.
+    WHOLE_NUMBER = "whole-number"
 
 # Why a reading or a matching law has no limit: nothing is computed that NumPy would not compute.
 SAME_INSTRUCTION = "the instruction NumPy's loop executes, in the pass NumPy makes"
@@ -360,7 +367,7 @@ LAWS: tuple[Law, ...] = (
         condition="float64",
         written=lambda x, y: x ** 2.0 + y, computed=lambda x, y: np.square(x) + y, arrays=2,
         table=Table.SQUARE_EXPONENTS, entries=((2.0, None),), unlimited=SAME_INSTRUCTION),
-    Law(name=SQUARE_PRODUCT, kind=Kind.READING,
+    Law(name=ReadByCode.SQUARE_PRODUCT, kind=Kind.READING,
         statement="x * x is the square of x",
         condition="float64; both operands the same array",
         written=lambda x, y: x * x + y, computed=lambda x, y: np.square(x) + y, arrays=2,
@@ -385,7 +392,7 @@ LAWS: tuple[Law, ...] = (
         condition="float64",
         written=lambda x, y: np.rad2deg(x) + y, computed=lambda x, y: x * DEGREES + y, arrays=2,
         table=Table.SCALED, entries=((np.rad2deg, DEGREES),), unlimited=SAME_INSTRUCTION),
-    Law(name=WHOLE_NUMBER, kind=Kind.READING,
+    Law(name=ReadByCode.WHOLE_NUMBER, kind=Kind.READING,
         statement="a whole number of NumPy's beside a float64 array is its float",
         condition="a scalar of a boolean or an integer type; the other operand a float64 array",
         written=lambda x, y: x * np.int64(3) + y, computed=lambda x, y: x * 3.0 + y, arrays=2,
@@ -410,7 +417,7 @@ LAWS: tuple[Law, ...] = (
         condition="float64 into float64",
         written=_in_place(operator.itruediv), computed=lambda x, y, s: x / (s * y), arrays=2, numbers=1,
         table=Table.IN_PLACE, entries=(("x /= y", np.true_divide),), unlimited=SAME_INSTRUCTION),
-    Law(name=OUT_WRITE, kind=Kind.READING,
+    Law(name=ReadByCode.OUT_WRITE, kind=Kind.READING,
         statement="np.add(a, b, out=x) is a + b, in the memory x had",
         condition="float64 into float64; the call leaves nothing of what x held",
         written=lambda a, b, x: np.multiply(np.add(a, b, out=x), 0.5, out=x),
@@ -421,25 +428,25 @@ LAWS: tuple[Law, ...] = (
         statement="the operands of a sum may be in either order",
         condition="one kind of NaN among the operands",
         written=lambda a, b, s: s * b + a, computed=lambda a, b, s: a + s * b, arrays=2, numbers=1,
-        table=Table.COMMUTATIVE, entries=(("add", None),), unlimited=SAME_INSTRUCTION),
+        table=Table.COMMUTATIVE, entries=((np.add, None),), unlimited=SAME_INSTRUCTION),
     Law(name="commute-mul", kind=Kind.MATCHING,
         statement="the operands of a product may be in either order",
         condition="one kind of NaN among the operands",
         written=lambda a, b, s: (a + b) * s, computed=lambda a, b, s: s * (a + b), arrays=2, numbers=1,
-        table=Table.COMMUTATIVE, entries=(("mul", None),), unlimited=SAME_INSTRUCTION),
+        table=Table.COMMUTATIVE, entries=((np.multiply, None),), unlimited=SAME_INSTRUCTION),
     Law(name="commute-max", kind=Kind.MATCHING,
         statement="the operands of np.maximum may be in either order",
         condition="one kind of NaN among the operands. On x86-64 NumPy's maximum of two zeros is its second operand",
         holds_on=frozenset({Architecture.ARM64}),
         written=lambda a, b, s: np.maximum(s, a) + b, computed=lambda a, b, s: np.maximum(a, s) + b,
-        arrays=2, numbers=1, table=Table.COMMUTATIVE, entries=(("max", None),), unlimited=SAME_INSTRUCTION,
+        arrays=2, numbers=1, table=Table.COMMUTATIVE, entries=((np.maximum, None),), unlimited=SAME_INSTRUCTION,
         counterexample=((-0.0,), (-0.0,), 0.0)),
     Law(name="commute-min", kind=Kind.MATCHING,
         statement="the operands of np.minimum may be in either order",
         condition="one kind of NaN among the operands. On x86-64 NumPy's minimum of two zeros is its second operand",
         holds_on=frozenset({Architecture.ARM64}),
         written=lambda a, b, s: np.minimum(s, a) + b, computed=lambda a, b, s: np.minimum(a, s) + b,
-        arrays=2, numbers=1, table=Table.COMMUTATIVE, entries=(("min", None),), unlimited=SAME_INSTRUCTION,
+        arrays=2, numbers=1, table=Table.COMMUTATIVE, entries=((np.minimum, None),), unlimited=SAME_INSTRUCTION,
         counterexample=((-0.0,), (-0.0,), 0.0)),
     Law(name="twice-read", kind=Kind.MATCHING,
         statement="an array read in two places is read as two arrays would be",
@@ -837,7 +844,7 @@ def render() -> str:
     environment = Environment(loader=FileSystemLoader(TEMPLATES), undefined=StrictUndefined,
                               trim_blocks=True, lstrip_blocks=True)
     here = architecture()
-    machine = here.value if here is not None else platform.machine().lower()
+    machine = here if here is not None else platform.machine().lower()
     return environment.get_template(LISTING_TEMPLATE).render(rows=rows(), architecture=machine).strip("\n")
 
 

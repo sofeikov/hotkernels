@@ -420,8 +420,14 @@ def test_an_operation_written_as_the_pattern_names_it_is_read_by_no_law():
 def test_every_entry_of_a_table_is_a_law():
     """The tables the readers take are the registry's, entry for entry: none has a key no law gives it."""
     for table in laws.Table:
-        for key in getattr(fuse, table.value):
+        if table is laws.Table.COMMUTATIVE:
+            continue
+        for key in getattr(fuse, table.name):
             assert laws.owner(table, key) is not None, (table, key)
+    # The laws name the ufuncs whose operands may change places, and the table has their names in a pattern.
+    commuting = laws.members(laws.Table.COMMUTATIVE)
+    assert fuse.COMMUTATIVE == {fuse.ARITHMETIC[ufunc] for ufunc in commuting}
+    assert all(laws.owner(laws.Table.COMMUTATIVE, ufunc) is not None for ufunc in commuting)
     assert set(fuse.SCALED.values()) == {fuse.RADIANS, fuse.DEGREES}
     assert [type(exponent) for exponent in fuse.SQUARE_EXPONENTS] == [int, float]
 
@@ -429,7 +435,7 @@ def test_every_entry_of_a_table_is_a_law():
 def test_a_law_names_limits_that_exist():
     """Every limit names a constant of `fuse.py`, and a law that the layer applies has limits or a reason for none."""
     for limit in laws.Limit:
-        assert isinstance(getattr(fuse, limit.value), int), limit
+        assert isinstance(getattr(fuse, limit.name), int), limit
     for law in laws.LAWS:
         assert all(type(limit) is laws.Limit for limit in law.limits), law.name
         if law.kind in laws.APPLIED:

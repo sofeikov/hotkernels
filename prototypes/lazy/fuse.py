@@ -41,6 +41,7 @@ those records, and `laws_of` names the laws a node is read by.
 """
 from __future__ import annotations
 
+import enum
 import operator
 import sys
 import time
@@ -57,11 +58,71 @@ FLOAT64 = np.dtype(np.float64)
 # The element type a comparison inside an expression has.
 BOOLEAN = np.dtype(np.bool_)
 
+class Op(enum.StrEnum):
+    """An operation by the name a pattern gives it. A member is that name, its own in lower case, so the text of
+    a pattern (`add(V0,mul(S0,V1))`) is made of members, and one equals the same word wherever it is written:
+    in a kernel's name, in `make_kernel.py`, in a node's name."""
+
+    # Arithmetic of two operands.
+    ADD = enum.auto()
+    SUB = enum.auto()
+    MUL = enum.auto()
+    DIV = enum.auto()
+    MAX = enum.auto()
+    MIN = enum.auto()
+    # Of one operand. SQ is one multiplication of a value by itself.
+    NEG = enum.auto()
+    ABS = enum.auto()
+    SQRT = enum.auto()
+    SQ = enum.auto()
+    # Comparisons, whose result is a mask.
+    GT = enum.auto()
+    GE = enum.auto()
+    LT = enum.auto()
+    LE = enum.auto()
+    EQ = enum.auto()
+    NE = enum.auto()
+    # `np.where`.
+    WHERE = enum.auto()
+    # The reductions over every element that a pattern may end in. Each is also the name of its node.
+    SUM = enum.auto()
+    MEAN = enum.auto()
+
+
+class LeafKind(enum.StrEnum):
+    """What a leaf of a pattern reads. A member is the letter a pattern's name has for it, as in `V0` and `S0`."""
+
+    # An array read along the innermost axis.
+    VECTOR = "V"
+    # A number that is the same along it.
+    SCALAR = "S"
+
+
+class Result(enum.StrEnum):
+    """What an expression gives, when it is not the sum or the mean of one, which is named by its `Op`."""
+
+    # An array of its own.
+    ARRAY = enum.auto()
+    # An array stored into part of another.
+    STORE = enum.auto()
+
+
+class Overwrite(enum.StrEnum):
+    """How a program's result gets into an array that a write is made into."""
+
+    # Written where the array is.
+    INTO_ARRAY = enum.auto()
+    # Computed into a temporary of the part and assigned from there.
+    THROUGH = enum.auto()
+    # Written into a copy of the array.
+    COPIED = enum.auto()
+
+
 # Element-by-element operations of two operands that are one IEEE operation each, by the name a pattern gives them.
-ARITHMETIC = {np.add: "add", np.subtract: "sub", np.multiply: "mul", np.true_divide: "div",
-              np.maximum: "max", np.minimum: "min"}
+ARITHMETIC = {np.add: Op.ADD, np.subtract: Op.SUB, np.multiply: Op.MUL, np.true_divide: Op.DIV,
+              np.maximum: Op.MAX, np.minimum: Op.MIN}
 # The same of one operand. `np.square` is one multiplication.
-UNARY = {np.negative: "neg", np.absolute: "abs", np.sqrt: "sqrt", np.square: "sq"}
+UNARY = {np.negative: Op.NEG, np.absolute: Op.ABS, np.sqrt: Op.SQRT, np.square: Op.SQ}
 # The five tables below that say how a call is read, and which operands may change places, are built from the
 # records of `laws.py`: each entry is a law with a name, held to NumPy by `tests/test_lazy_laws.py`. Nothing is in
 # one of them without a law. They keep the form the readers take them in, `_Finder` here and `find` of `_core.c`.
@@ -74,17 +135,17 @@ UNARY = {np.negative: "neg", np.absolute: "abs", np.sqrt: "sqrt", np.square: "sq
 RADIANS, DEGREES = laws.RADIANS, laws.DEGREES
 SCALED = laws.mapping(laws.Table.SCALED)
 # Comparisons. Their result is a mask, which a pattern reads only as the condition of a `where`.
-COMPARISONS = {np.greater: "gt", np.greater_equal: "ge", np.less: "lt", np.less_equal: "le",
-               np.equal: "eq", np.not_equal: "ne"}
+COMPARISONS = {np.greater: Op.GT, np.greater_equal: Op.GE, np.less: Op.LT, np.less_equal: Op.LE,
+               np.equal: Op.EQ, np.not_equal: Op.NE}
 # The names of the comparisons.
 MASKS = frozenset(COMPARISONS.values())
 # The operations whose two operands may be written in either order: the laws `commute-add`, `commute-mul`,
 # `commute-max` and `commute-min`, those of them that hold on this machine. On x86-64 `np.maximum` and
 # `np.minimum` give the second operand of two zeros, so `np.maximum(x, 0.0)` and `np.maximum(0.0, x)` differ
 # where x is -0.0, and a kernel takes their operands only in the order the program wrote them.
-COMMUTATIVE = frozenset(laws.members(laws.Table.COMMUTATIVE))
+COMMUTATIVE = frozenset(ARITHMETIC[ufunc] for ufunc in laws.members(laws.Table.COMMUTATIVE))
 # Every such operation by the callable a node holds for it.
-OPERATIONS = {**ARITHMETIC, **UNARY, **COMPARISONS, np.where: "where"}
+OPERATIONS = {**ARITHMETIC, **UNARY, **COMPARISONS, np.where: Op.WHERE}
 # The ufunc an in-place operator applies, by the name `array.py` gives its write: the four laws `operator-write-*`.
 IN_PLACE = laws.mapping(laws.Table.IN_PLACE)
 # The largest whole number a float64 holds exactly: a Python integer up to it is the same number as a float.
@@ -101,17 +162,8 @@ WHOLE_SCALARS = frozenset(laws.members(laws.Table.WHOLE_SCALARS))
 # The exponents of `np.power` that NumPy computes as one multiplication, `x * x`: the laws `square` and
 # `square-float`.
 SQUARE_EXPONENTS = laws.members(laws.Table.SQUARE_EXPONENTS)
-# The name of the operation that is one multiplication of a value by itself.
-SQUARE = "sq"
-# The name of `np.where` inside a pattern.
-WHERE = "where"
 # The reductions over every element that a pattern may end in, by the node's name.
-REDUCTIONS = frozenset({"sum", "mean"})
-
-# Leaves of a pattern: an array read along the innermost axis, and a number that is the same along it.
-VECTOR, SCALAR = "V", "S"
-# What an expression gives: an array of its own, the sum or the mean of one, or an array stored into part of another.
-ARRAY, STORE = "array", "store"
+REDUCTIONS = frozenset({Op.SUM, Op.MEAN})
 
 # The most operations deep an expression is read: below that an operand is read as an array, which is then the
 # top of an expression of its own. A loop that adds to one array a few thousand times without ever asking for a
@@ -127,8 +179,8 @@ MOST_OPERATIONS = 6
 class Leaf:
     """One operand of an expression that is not computed inside it."""
 
-    # VECTOR or SCALAR.
-    kind: str
+    # What it reads.
+    kind: LeafKind
     # Its place among the expression's operands.
     place: int
 
@@ -137,7 +189,8 @@ class Leaf:
 class Term:
     """One operation of an expression."""
 
-    # The operation's name in a pattern: a value of ARITHMETIC, UNARY or COMPARISONS, WHERE, or a name of REDUCTIONS.
+    # The operation's name in a pattern: a member of `Op`, or text equal to one, which is what the C core hands
+    # over for a reduction, whose name it takes from the node.
     op: str
     # Its operands: terms and leaves.
     operands: tuple
@@ -178,11 +231,11 @@ class Expression:
     term: Term
     # What it reads, in the order the leaves count: nodes, `ndarray`s, numbers, and `ViewOf` for a part written into.
     operands: list
-    # ARRAY, STORE, or a name of REDUCTIONS.
+    # A member of `Result`, or for a sum or a mean the reduction's name, a member of `Op` or text equal to one.
     result: str
     # The shape the element-by-element operations run over.
     shape: tuple[int, ...]
-    # For STORE: where the result goes, as the part of a copy of an array. None otherwise.
+    # For Result.STORE: where the result goes, as the part of a copy of an array. None otherwise.
     target: ViewOf | None = None
     # What planning reads off the tree, where the reader has written it down already, as the C core's does:
     # `_signature` of the tree; the nodes of its terms in ascending number; and the different error settings
@@ -326,23 +379,23 @@ def _leaf_kind(arg: Any, shape: tuple[int, ...]) -> str | None:
         shape: The shape the expression's operations run over; at least one dimension.
 
     Returns:
-        VECTOR for a float64 array as long as the shape along the innermost
-        axis, SCALAR for a number, a float64 array of length one along it,
+        LeafKind.VECTOR for a float64 array as long as the shape along the innermost
+        axis, LeafKind.SCALAR for a number, a float64 array of length one along it,
         or an array without dimensions of a whole-number or boolean type,
         and None for anything a fused kernel does not read: another element
         type, a length that is not known.
     """
     if _is_number(arg):
-        return SCALAR
+        return LeafKind.SCALAR
     if type(arg) is not Node and type(arg) is not np.ndarray:
         return None
     if arg.dtype != FLOAT64 or not arg.dtype.isnative:
         # One whole number, `np.asarray(3)` or `counts.sum()`, is a number as its NumPy scalar is (`_is_number`).
         # With a dimension it is an array of another type, which NumPy converts element by element.
-        return SCALAR if is_whole_number(arg) else None
+        return LeafKind.SCALAR if is_whole_number(arg) else None
     if not arg.shape or arg.shape[-1] == 1 != shape[-1]:
-        return SCALAR
-    return VECTOR if arg.shape[-1] == shape[-1] and graph.is_known(arg.shape) else None
+        return LeafKind.SCALAR
+    return LeafKind.VECTOR if arg.shape[-1] == shape[-1] and graph.is_known(arg.shape) else None
 
 
 def call_of(node: Node) -> tuple[Any, tuple] | None:
@@ -402,7 +455,7 @@ def operation_of(node: Node) -> tuple[str, tuple] | None:
     # multiplies, as it does for a Python 2: the same bits as `x * x`, at a multiplication's speed.
     if (operation is np.power or operation is operator.pow) \
             and (type(args[1]) in (int, float) or type(args[1]) in WHOLE_SCALARS) and args[1] in SQUARE_EXPONENTS:
-        return SQUARE, args[:1]
+        return Op.SQ, args[:1]
     return None
 
 
@@ -428,16 +481,16 @@ def laws_of(node: Node) -> tuple[str, ...]:
     if node.kind == rules.WRITE:
         into = (type(node.operation.perform) is array._Into if type(node.operation) is array._Write
                 else not node.operation.reads_old)
-        found.append(laws.OUT_WRITE if into else laws.owner(laws.Table.IN_PLACE, node.name).name)
+        found.append(laws.ReadByCode.OUT_WRITE if into else laws.owner(laws.Table.IN_PLACE, node.name).name)
     scaled = laws.owner(laws.Table.SCALED, operation) if isinstance(operation, np.ufunc) else None
     if scaled is not None:
         found.append(scaled.name)
-    if read[0] == SQUARE and operation is not np.square:
+    if read[0] == Op.SQ and operation is not np.square:
         found.append(laws.owner(laws.Table.SQUARE_EXPONENTS, args[1]).name)
-    if read[0] == ARITHMETIC[np.multiply] and len(args) == 2 and type(args[0]) is Node and args[0] is args[1]:
-        found.append(laws.SQUARE_PRODUCT)
+    if read[0] == Op.MUL and len(args) == 2 and type(args[0]) is Node and args[0] is args[1]:
+        found.append(laws.ReadByCode.SQUARE_PRODUCT)
     if any(is_whole_number(arg) for arg in args):
-        found.append(laws.WHOLE_NUMBER)
+        found.append(laws.ReadByCode.WHOLE_NUMBER)
     return tuple(found)
 
 
@@ -585,7 +638,7 @@ class _Finder:
         if not root.shape or root.dtype != FLOAT64 or _elements(root.shape) < self.fewest:
             return None
         term = self._term(root, root.shape, operands, inner=False)
-        return Expression(root, term, operands, ARRAY, root.shape) if term is not None else None
+        return Expression(root, term, operands, Result.ARRAY, root.shape) if term is not None else None
 
     def _reduction(self, root: Node, operands: list) -> Expression | None:
         """Read a sum or a mean over every element of an expression.
@@ -640,7 +693,7 @@ class _Finder:
             term = self._term(stored, part, operands, inner=True)
             target = ViewOf(old, steps + (array._Step(operator.getitem, "getitem", (perform.index,), {}, part, FLOAT64,
                                                       root.origin),))
-            return Expression(root, term, operands, STORE, part, target) if term is not None else None
+            return Expression(root, term, operands, Result.STORE, part, target) if term is not None else None
         part = steps[-1].shape
         if not part or not graph.is_known(part) or steps[-1].dtype != FLOAT64:
             return None
@@ -652,7 +705,7 @@ class _Finder:
         if name is None:
             return None
         term = self._operation(root, name, written, part, operands)
-        return Expression(root, term, operands, STORE, part, target) if term is not None else None
+        return Expression(root, term, operands, Result.STORE, part, target) if term is not None else None
 
     def _is_inner(self, node: Node, shape: tuple[int, ...]) -> bool:
         """Say whether a node may be computed inside an expression instead of by itself.
@@ -707,14 +760,14 @@ class _Finder:
         mark, inside = len(operands), len(self.journal)
         parts = []
         for place, arg in enumerate(written):
-            part = self._operand(arg, shape, operands, mask=name == WHERE and place == 0)
+            part = self._operand(arg, shape, operands, mask=name == Op.WHERE and place == 0)
             if part is None:
                 del operands[mark:]
                 self.give_up(inside)
                 return None
             parts.append(part)
-        if name == "mul" and parts[0] == parts[1] and type(parts[0]) is Leaf:
-            return Term(SQUARE, (parts[0],), node)
+        if name == Op.MUL and parts[0] == parts[1] and type(parts[0]) is Leaf:
+            return Term(Op.SQ, (parts[0],), node)
         return Term(name, tuple(parts), node)
 
     def _operand(self, arg: Any, shape: tuple[int, ...], operands: list, mask: bool) -> Term | Leaf | None:
@@ -741,13 +794,13 @@ class _Finder:
         if mask:
             return None
         if type(arg) is ViewOf:
-            kind = VECTOR
+            kind = LeafKind.VECTOR
         else:
             kind = _leaf_kind(arg, shape)
             if kind is None:
                 return None
         for place, known in enumerate(operands):
-            if known is arg and kind == VECTOR:
+            if known is arg and kind == LeafKind.VECTOR:
                 return Leaf(kind, place)
         operands.append(arg)
         return Leaf(kind, len(operands) - 1)
@@ -770,8 +823,8 @@ def _reading_core() -> Any:
     if core is not None and core is not _told_core:
         core.find_setup(Expression=Expression, Term=Term, Leaf=Leaf, ViewOf=ViewOf, WholeCall=_WholeCall,
                         operations=OPERATIONS, in_place=IN_PLACE, arithmetic=ARITHMETIC, unary=UNARY, masks=MASKS,
-                        reductions=REDUCTIONS, square_exponents=SQUARE_EXPONENTS, square=SQUARE, where=WHERE,
-                        vector=VECTOR, scalar=SCALAR, array=ARRAY, store=STORE, mul=ARITHMETIC[np.multiply],
+                        reductions=REDUCTIONS, square_exponents=SQUARE_EXPONENTS, square=Op.SQ, where=Op.WHERE,
+                        vector=LeafKind.VECTOR, scalar=LeafKind.SCALAR, array=Result.ARRAY, store=Result.STORE, mul=Op.MUL,
                         float64=FLOAT64, boolean=BOOLEAN, power=np.power, pow=operator.pow,
                         is_basic_index=rules.is_basic_index, exact_integer=EXACT_INTEGER, most_depth=MOST_DEPTH,
                         whole_scalars=WHOLE_SCALARS, scaled=SCALED,
@@ -798,7 +851,7 @@ def _reading_core() -> Any:
 SHORT_ROW = 16
 SLIGHT_ROW = 8
 # The operations the module makes a row at a time, by their names in a pattern: `ROW_KERNELS` of `_fused.c`.
-ROW_OPERATIONS = ("add", "sub", "mul", "div")
+ROW_OPERATIONS = (Op.ADD, Op.SUB, Op.MUL, Op.DIV)
 
 
 def worth_alone(expression: Expression) -> bool:
@@ -822,7 +875,7 @@ def worth_alone(expression: Expression) -> bool:
         not, and anything else as lying in one run.
     """
     shape = expression.shape
-    if expression.result != ARRAY or len(shape) < 2 or not 0 < shape[-1] < SHORT_ROW:
+    if expression.result != Result.ARRAY or len(shape) < 2 or not 0 < shape[-1] < SHORT_ROW:
         return False
     by_rows = type(expression.term) is Term and expression.term.op in ROW_OPERATIONS
     for operand in expression.operands:
@@ -875,7 +928,7 @@ def find(todo: list[Node], fewest: int = 1, alone: bool = False) -> tuple[list[E
             continue
         mark = len(finder.journal)
         expression = finder.expression(node)
-        if expression is not None and (alone or count_operations(expression.term) > 1 or expression.result == STORE
+        if expression is not None and (alone or count_operations(expression.term) > 1 or expression.result == Result.STORE
                                        or worth_alone(expression)):
             found.append(expression)
         else:
@@ -992,7 +1045,7 @@ def _structure(cut: Any) -> str:
     if type(cut) is Leaf:
         return cut.kind
     if type(cut) is Term:
-        return VECTOR
+        return LeafKind.VECTOR
     op, parts, _ = cut
     texts = [_structure(part) for part in parts]
     if op in COMMUTATIVE:
@@ -1014,15 +1067,15 @@ def _named(cut: Any, vectors: list, scalars: list, terms: list) -> str:
         written in the order of their structure, so `c + a * b` and
         `a * b + c` have one name.
     """
-    if type(cut) is Leaf and cut.kind == SCALAR:
+    if type(cut) is Leaf and cut.kind == LeafKind.SCALAR:
         scalars.append(cut)
-        return f"{SCALAR}{len(scalars) - 1}"
+        return f"{LeafKind.SCALAR}{len(scalars) - 1}"
     if type(cut) is Leaf or type(cut) is Term:
         # Each place an array is read is a leaf of its own, even where two read one array: a kernel takes a
         # pointer per leaf, and may be given the same one twice. So `a + s * a` is served by the kernel of
         # `a + s * b`, and a shape's name does not depend on which of its arrays happen to be the same.
         vectors.append(cut)
-        return f"{VECTOR}{len(vectors) - 1}"
+        return f"{LeafKind.VECTOR}{len(vectors) - 1}"
     op, parts, term = cut
     terms.append(term)
     if op in COMMUTATIVE:
@@ -1125,8 +1178,8 @@ class Pattern:
     op: str
     # The operation's operands, as patterns.
     parts: tuple = ()
-    # For a leaf: VECTOR or SCALAR, and its number among the shape's leaves of that kind.
-    kind: str = ""
+    # For a leaf: what it reads, and its number among the shape's leaves of that kind. None for an operation.
+    kind: LeafKind | None = None
     place: int = 0
 
 
@@ -1157,7 +1210,7 @@ def _parse(text: str, start: int) -> tuple[Pattern, int]:
         end += 1
     word = text[start:end]
     if end == len(text) or text[end] != "(":
-        return Pattern("", (), word[0], int(word[1:])), end
+        return Pattern("", (), LeafKind(word[0]), int(word[1:])), end
     parts = []
     at = end + 1
     while True:
@@ -1187,13 +1240,13 @@ def _fits(pattern: Pattern, part: Term | Leaf, vectors: list, scalars: list, ter
         left, and are written again by whatever fits later.
     """
     if not pattern.op:
-        if pattern.kind == SCALAR:
-            if type(part) is not Leaf or part.kind != SCALAR:
+        if pattern.kind == LeafKind.SCALAR:
+            if type(part) is not Leaf or part.kind != LeafKind.SCALAR:
                 return False
             scalars[pattern.place] = part
             return True
         if type(part) is Leaf:
-            if part.kind != VECTOR:
+            if part.kind != LeafKind.VECTOR:
                 return False
         elif part.op in MASKS:
             return False  # A comparison gives a mask, which no kernel reads as an array.
@@ -1231,7 +1284,7 @@ class Entry:
     # How many vector leaves and scalar leaves the shape has.
     vectors: int
     scalars: int
-    # What each operand of the shape's top operation is: an operation's name, VECTOR or SCALAR. And the same
+    # What each operand of the shape's top operation is: an operation's name, LeafKind.VECTOR or LeafKind.SCALAR. And the same
     # with the two operands the other way round, for a top operation whose operands may be in either order; else None.
     heads: tuple[str, ...] = ()
     turned: tuple[str, ...] | None = None
@@ -1251,7 +1304,7 @@ def index(library: dict[str, Any]) -> dict[str, list[Entry]]:
         pattern = parse(name)
         heads = tuple(part.op or part.kind for part in pattern.parts)
         turned = heads[::-1] if pattern.op in COMMUTATIVE and len(heads) == 2 and heads[0] != heads[1] else None
-        entry = Entry(name, pattern, kernel, name.count(VECTOR), name.count(SCALAR), heads, turned)
+        entry = Entry(name, pattern, kernel, name.count(LeafKind.VECTOR), name.count(LeafKind.SCALAR), heads, turned)
         by_top.setdefault(pattern.op, []).append(entry)
     for entries in by_top.values():
         entries.sort(key=lambda entry: entry.name.count("("), reverse=True)
@@ -1344,8 +1397,8 @@ def _may_fit(heads: tuple[str, ...], found: tuple[str, ...]) -> bool:
     """Say whether a shape's top operation could take a term's operands, by what each operand is.
 
     Args:
-        heads: What the shape has for each operand: an operation's name, VECTOR or SCALAR.
-        found: What the term has: an operation's name for a term, VECTOR or SCALAR for something read.
+        heads: What the shape has for each operand: an operation's name, LeafKind.VECTOR or LeafKind.SCALAR.
+        found: What the term has: an operation's name for a term, LeafKind.VECTOR or LeafKind.SCALAR for something read.
 
     Returns:
         False when some operand cannot fit: an operation where the term
@@ -1356,7 +1409,7 @@ def _may_fit(heads: tuple[str, ...], found: tuple[str, ...]) -> bool:
     if len(heads) != len(found):
         return False
     for wanted, there in zip(heads, found):
-        if wanted != there and (wanted != VECTOR or there == SCALAR or there in MASKS):
+        if wanted != there and (wanted != LeafKind.VECTOR or there == LeafKind.SCALAR or there in MASKS):
             return False
     return True
 
@@ -1521,9 +1574,6 @@ MIN_ELEMENTS = 32_768
 BLOCK_ELEMENTS = 4096
 # What `_fused.program` takes at most: steps, arrays or numbers read, and buffers. As `_fused.c` has them.
 MOST_STEPS, MOST_OPERANDS, MOST_BUFFERS = 512, 128, 64
-# How a program's result gets into an array that a write is made into: written where the array is; computed into
-# a temporary of the part and assigned from there; or written into a copy of the array.
-INTO_ARRAY, THROUGH, COPIED = "into the array", "through a temporary", "copied"
 # Where a program's last step writes: the program's result. And the place of a program's first buffer while its
 # steps are written, counted down from here, before the count of its operands is known.
 RESULT, BUFFERS = -1, -2
@@ -1798,8 +1848,8 @@ class _Group:
             sources: What is read, the arrays and then the numbers: nodes, `ndarray`s, numbers, a `ViewOf`.
             members: The nodes inside, oldest first, without the node the group gives the value of.
             watched: The floating-point exceptions NumPy would report for these nodes, as `_fused`'s bits.
-            result: ARRAY, STORE, or a name of REDUCTIONS.
-            target: For STORE, the part of the array written into.
+            result: Result.ARRAY, Result.STORE, or a name of REDUCTIONS.
+            target: For Result.STORE, the part of the array written into.
             shape: The shape the operations run over.
         """
         self.kernel, self.steps, self.arrays, self.names = kernel, steps, arrays, names
@@ -1897,7 +1947,7 @@ class _Group:
             array, and none when a layout is one whose bytes `_bytes_of` does not work out.
         """
         old = write.args[0]
-        if self.result != STORE or self.target is None or type(old) is not Node or type(old.value) is not np.ndarray:
+        if self.result != Result.STORE or self.target is None or type(old) is not Node or type(old.value) is not np.ndarray:
             return 0
         memory = old.value
         written = _bytes_of(self.target.of(memory))
@@ -1912,7 +1962,7 @@ class _Group:
                     views[source.number] = read is not None and (read[1] <= written[0] or written[1] <= read[0])
         return sum(views.values())
 
-    def _may_overwrite(self, write: Node) -> str:
+    def _may_overwrite(self, write: Node) -> Overwrite:
         """Say whether the kernel may write its result into the memory the written array has.
 
         A kernel's result is dropped when it raised a floating-point
@@ -1928,10 +1978,10 @@ class _Group:
             write: The write whose array the result belongs in, from `_written`.
 
         Returns:
-            INTO_ARRAY when it may. THROUGH when the array itself may be
+            Overwrite.INTO_ARRAY when it may. Overwrite.THROUGH when the array itself may be
             written, since nothing else reads what it held, but the kernel
             reads it and its result may have to be dropped: the result
-            then goes to a temporary and is assigned from there. COPIED
+            then goes to a temporary and is assigned from there. Overwrite.COPIED
             when something else still reads what the array held.
         """
         held = self._held(write)
@@ -1940,8 +1990,8 @@ class _Group:
         reading = held - (1 if self.target is not None and self.target.old is write.args[0]
                           and not any(source is self.target for source in self.sources) else 0)
         if not evaluate.reusable(write, held, self._apart(write)):
-            return COPIED
-        return THROUGH if reading and self.watched else INTO_ARRAY
+            return Overwrite.COPIED
+        return Overwrite.THROUGH if reading and self.watched else Overwrite.INTO_ARRAY
 
     def _into_new(self, operands: tuple, shape: tuple[int, ...]) -> tuple[int, np.ndarray]:
         """Run the group's program into new memory, laid out as NumPy lays out the result.
@@ -1971,14 +2021,14 @@ class _Group:
                 raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS)
         return raised, out
 
-    def _elementwise(self, write: Node | None, operands: tuple, how: str, origin: Any = None) -> tuple[int, Any]:
+    def _elementwise(self, write: Node | None, operands: tuple, how: Overwrite, origin: Any = None) -> tuple[int, Any]:
         """Make the group's kernel call into the memory its result belongs in.
 
         Args:
             write: The write whose array the result belongs in, from `_written`; None when the group's node is
                 no write.
             operands: What the kernel reads.
-            how: INTO_ARRAY, THROUGH or COPIED, from `_may_overwrite`.
+            how: Overwrite.INTO_ARRAY, Overwrite.THROUGH or Overwrite.COPIED, from `_may_overwrite`.
             origin: The line that wrote the node the group gives the value of.
 
         Returns:
@@ -1991,7 +2041,7 @@ class _Group:
         if write is None:
             return self._into_new(operands, self.shape)
         old = write.args[0]
-        if (self.result != STORE and type(old) is Node and old.operation is not None and old.failure is None
+        if (self.result != Result.STORE and type(old) is Node and old.operation is not None and old.failure is None
                 and any(old is member for member in self.members)):
             # What the array held is an operation this program makes itself (`e = a - b; e /= s`): there is no
             # memory of the array's yet, and the write's value is new memory, as the operation's would have been.
@@ -1999,14 +2049,14 @@ class _Group:
         if type(old) is not Node or old.operation is not None or old.failure is not None:
             return _fused.DECLINED, None
         memory = old.value
-        through = self.result == STORE and how != INTO_ARRAY
+        through = self.result == Result.STORE and how != Overwrite.INTO_ARRAY
         made = None
-        if self.result != STORE:
+        if self.result != Result.STORE:
             # The whole array is written: where it is, or into new memory laid out as it is. Never a copy.
-            value = out = memory if how == INTO_ARRAY else np.empty_like(memory)
-        elif how == INTO_ARRAY:
+            value = out = memory if how == Overwrite.INTO_ARRAY else np.empty_like(memory)
+        elif how == Overwrite.INTO_ARRAY:
             value, out = memory, self.target.of(memory)
-        elif how == COPIED and origin in _kept:
+        elif how == Overwrite.COPIED and origin in _kept:
             # This line's program ran and was kept before, so it is taken to run again: the array is copied
             # first and the program writes the part of the copy, a pass fewer than by way of a temporary.
             through = False
@@ -2023,7 +2073,7 @@ class _Group:
         raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS) if made is None else made
         kept = raised != _fused.DECLINED and not raised & self.watched
         if kept and through:
-            if how == THROUGH:
+            if how == Overwrite.THROUGH:
                 value, part = memory, self.target.of(memory)
             else:
                 value, part = _copy_for(self.target, memory)
@@ -2034,7 +2084,7 @@ class _Group:
             # The old node's memory is this node's now.
             old.value = None
             evaluate.WRITES["in_place"] += 1
-        if kept and how == COPIED and origin is not None:
+        if kept and how == Overwrite.COPIED and origin is not None:
             if len(_kept) >= FLAGGED_LIMIT:
                 _kept.clear()
             _kept.add(origin)
@@ -2058,12 +2108,12 @@ class _Group:
             return False
         # Asked before the operands are collected: a view of the array among them would count as a reader of it.
         write = self._written(node) if node.kind == rules.WRITE else None
-        how = self._may_overwrite(write) if write is not None else COPIED
+        how = self._may_overwrite(write) if write is not None else Overwrite.COPIED
         operands = self.operands()
         if operands is None:
             return False
         stepped, filled = _copies(operands) if self.steps else (0, 0)
-        operations = len(self.members) + (0 if self.result == STORE else 1)
+        operations = len(self.members) + (0 if self.result == Result.STORE else 1)
         if stepped and (operations <= stepped if not filled else operations < OPERATIONS_A_COPY * (stepped + filled)):
             # As many arrays to copy as passes the program saves: NumPy's own calls are as quick.
             STATS.declined += 1
@@ -2173,14 +2223,14 @@ def _watched_under(errstate: dict | None) -> int:
 # The reductions along a last axis of a few elements that `_fused.row_sums` makes, by the node's name. NumPy's mean
 # is its sum divided by the count. `np.max` and `np.min` along such rows were tried and are not here: on x86-64 the
 # sign of a zero and which NaN they give depend on the row's length and the number of rows (`_short_row_sums`).
-ROW_REDUCTIONS = frozenset({"sum", "mean"})
+ROW_REDUCTIONS = frozenset({Op.SUM, Op.MEAN})
 # The shortest and the longest last axis a sum along it is made by `_fused.row_sums`: `LONGEST_SUMMED_ROW` of
 # `_fused.c`. NumPy adds a row of fewer than eight elements from left to right, starting from 0.0, whichever order
 # its iterator walks the rows in; from eight it adds pairwise. A row of one is a copy, for which NumPy's pass is
 # quick already.
 SHORTEST_SUMMED_ROW, LONGEST_SUMMED_ROW = 2, 7
 # What a sum along rows reads to be one pass with the product: the names of `operation_of` for `a * b` and `a * a`.
-ROW_PRODUCTS = frozenset({"mul", SQUARE})
+ROW_PRODUCTS = frozenset({Op.MUL, Op.SQ})
 # The name the counters give `_fused.row_sums`, with a product and without.
 ROW_SUMS_OF_PRODUCTS, ROW_SUMS = "row_sums(mul)", "row_sums"
 
@@ -2390,7 +2440,7 @@ def _plan_row_sum(total: Node, product: Node | None, planned: Plan) -> None:
         sources, members = list(operation_of(product)[1]), [product]
         watched |= _watched_under(product.errstate)
         planned.inner.add(product.number)
-    planned.groups[total.number] = _RowSum(sources, members, watched, total.name == "mean")
+    planned.groups[total.number] = _RowSum(sources, members, watched, total.name == Op.MEAN)
 
 
 def plan(todo: list[Node]) -> Plan | None:
@@ -2601,7 +2651,7 @@ def _replayed(expression: Expression, key: tuple, planned: Plan) -> bool:
     if recipe is None:
         return False
     top, root = expression.term, expression.root
-    own = root if expression.result == STORE else top.node
+    own = root if expression.result == Result.STORE else top.node
     if own.origin in _flagged:
         return False
     steps, arrays, names, places = recipe
@@ -2618,7 +2668,7 @@ def _replayed(expression: Expression, key: tuple, planned: Plan) -> bool:
         members = sorted((node for node in covered if node is not own), key=_number)
     planned.groups[own.number] = _Group(None, steps, arrays, names, [operands[place] for place in places], members,
                                         watched, expression.result,
-                                        expression.target if expression.result == STORE else None, expression.shape)
+                                        expression.target if expression.result == Result.STORE else None, expression.shape)
     planned.inner.update(node.number for node in members)
     STATS.tiled += 1
     return True
@@ -2648,9 +2698,9 @@ def _with_row_values(part: Term | Leaf, operands: list, changed: list[int]) -> T
     """
     if type(part) is Leaf:
         shape = getattr(operands[part.place], "shape", None)
-        if part.kind == SCALAR and shape and shape[-1] == 1 and any(length != 1 for length in shape):
+        if part.kind == LeafKind.SCALAR and shape and shape[-1] == 1 and any(length != 1 for length in shape):
             changed.append(part.place)
-            return Leaf(VECTOR, part.place)
+            return Leaf(LeafKind.VECTOR, part.place)
         return part
     return Term(part.op, tuple(_with_row_values(each, operands, changed) for each in part.operands), part.node)
 
@@ -2662,7 +2712,7 @@ def _row_values_as_arrays(expression: Expression) -> Expression | None:
         expression: An expression as it was read.
 
     Returns:
-        The same expression with those leaves VECTOR, or None when it has
+        The same expression with those leaves LeafKind.VECTOR, or None when it has
         none: an operand of length one along the innermost axis that has
         more than one element.
     """
@@ -2692,7 +2742,7 @@ def _plan_expression(expression: Expression, planned: Plan) -> None:
     if group is None or not group.steps or not expression.shape or expression.shape[-1] >= ROW_VALUES_BELOW:
         return
     top = expression.term
-    whole = count_operations(top) - (0 if expression.result == STORE else 1)
+    whole = count_operations(top) - (0 if expression.result == Result.STORE else 1)
     if len(group.members) != whole:
         return  # Not one program for the whole expression.
     values = tuple(index for index, operand in enumerate(expression.operands)
@@ -2744,7 +2794,7 @@ def _plan_as_read(expression: Expression, planned: Plan) -> None:
         planned: The computation's plan, which gains the expression's groups.
     """
     top, root = expression.term, expression.root
-    stores = expression.result == STORE
+    stores = expression.result == Result.STORE
     key = (expression.result, expression.signature if expression.signature is not None else _signature(top))
     if _replayed(expression, key, planned):
         return
@@ -2782,14 +2832,14 @@ def _plan_as_read(expression: Expression, planned: Plan) -> None:
                 continue  # Larger than `_fused` takes: left to NumPy's calls.
             sources, covered, watched = program.arrays + program.numbers, program.covered, program.watched
             steps, arrays, names = program.finished(), len(program.arrays), tuple(program.names)
-            result, only = STORE if at_top and stores else ARRAY, None
+            result, only = Result.STORE if at_top and stores else Result.ARRAY, None
             if at_top and len(covered) == count_operations(top) and len(planned.groups) == groups_before:
                 # One program for the whole expression: the next expression of this shape is planned from here.
                 _remember(key, expression, steps, arrays, names, sources)
         watched |= _watched_under(own.errstate)
         members = sorted((node for node in covered if node is not own), key=_number)
         planned.groups[own.number] = _Group(only, steps, arrays, names, sources, members, watched, result,
-                                            expression.target if result == STORE else None, expression.shape)
+                                            expression.target if result == Result.STORE else None, expression.shape)
         planned.inner.update(node.number for node in members)
     if stores and top.node.number not in tiles and top.node is not root and _store_directly(expression):
         planned.inner.add(top.node.number)
@@ -2863,8 +2913,8 @@ def comparisons_selected_by(library: Iterable[str]) -> frozenset:
         while todo:
             pattern = todo.pop()
             todo.extend(pattern.parts)
-            if pattern.op == WHERE and pattern.parts[0].op in MASKS \
-                    and tuple((part.op, part.kind) for part in pattern.parts[0].parts) == (("", VECTOR), ("", SCALAR)):
+            if pattern.op == Op.WHERE and pattern.parts[0].op in MASKS \
+                    and tuple((part.op, part.kind) for part in pattern.parts[0].parts) == (("", LeafKind.VECTOR), ("", LeafKind.SCALAR)):
                 found.add(by_name[pattern.parts[0].op])
     return frozenset(found)
 
