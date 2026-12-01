@@ -34,7 +34,7 @@ const SIZES = [16, 1048576];
 const HOOKS = {
   function: { name: "Function hook", pointer: "The call pointer inside the NumPy function object, the one CPython calls it through, was changed. The function is still the same object, so names imported before install() reach the hook too." },
   method: { name: "Method hook", pointer: "The C function pointer in the method's entry of its type's method table was changed. Every way of calling the method, a bound method saved earlier included, reads it at the time of the call." },
-  index: { name: "Indexing hook", pointer: "One of the two pointers behind a[i] and a[i] = v in ndarray's type was changed. Every index operation passes it; one whose index is not a boolean array leaves after one comparison." },
+  index: { name: "Indexing hook", pointer: "One of the two pointers behind a[i] and a[i] = v in ndarray's type was changed. Every index operation passes it; one whose index is not an array leaves after one comparison." },
   slot: { name: "Type-slot hook", pointer: "The argmax or argmin entry in the element type's own table of functions was changed." },
   loop: { name: "Inner-loop hook", pointer: "The ufunc's loop for this element type was replaced, through the interface NumPy provides for it." },
   ufunc: { name: "Ufunc call hook", pointer: "The call pointer inside each of NumPy's ufunc objects was changed. ndarray's operators, a + b and a > 0 among them, call through it too." },
@@ -73,6 +73,18 @@ const FILL_TYPES = [T("float64 or int64", kernel("maskfill_f64")), T("float32 or
 const FILL_TYPE_TEXT = "elements are float64, int64, float32 or int32: the maskfill kernels move them as 8- and 4-byte patterns";
 const FILL_VALUE = "v is a value it takes for x's type: a Python float or int for float64; for int64 and int32 a Python int in range or the array's own scalar type (see Get started)";
 const LANE_GIVEN = ["no keyword but out, which is the first input itself or an array clear of the inputs"];
+const TAKE_TYPES = [
+  T("float64, int64 or uint64", builtin("take_64", "rows copied in pieces of a fixed size")),
+  T("float32, int32 or uint32", builtin("take_32", "rows copied in pieces of a fixed size")), OTHER,
+];
+const TAKE_TYPE_TEXT = "elements are integers or floats of 4 or 8 bytes: the loop moves rows as bytes";
+const TAKE_INDEX = "idx is a plain ndarray of np.intp (int64), contiguous and aligned, with at least one dimension and one element";
+const TAKE_DETOUR = "about 1 ns when a check before the loop fails; when an index fails, the loop's work up to that index as well";
+const TAKE_EXTRA = {
+  label: "Indices",
+  options: [{ label: "all in range", ok: true }, { label: "one negative", ok: false }, { label: "one past the end", ok: false }],
+  check: "every index is from 0 to the number of rows less one (read as the loop goes: at the first that is not, the loop's own result is dropped and NumPy wraps the negative index or raises IndexError)",
+};
 
 function check(label, ok) {
   return { label, ok };
@@ -108,7 +120,7 @@ function slotStage(via, rows = false) {
 }
 
 // The families, as groups of the statement list.
-const FIND = "Finding", CLIP = "Clipping, rounding, median", MASKS = "Masks", COUNT = "Sums and counts",
+const FIND = "Finding", CLIP = "Clipping, rounding, median", MASKS = "Masks", GATHER = "Gathering", COUNT = "Sums and counts",
   SEARCH = "Searching and sorting", ACC = "Accumulating", ELEM = "Elementwise", BN = "bottleneck";
 
 // One entry per statement.
@@ -208,6 +220,19 @@ const STATEMENTS = [
     family: MASKS, code: "x[mask] = v", array: "x", types: FILL_TYPES, typeText: FILL_TYPE_TEXT,
     path: [
       { hook: "index", checks: (c) => common(c, { layout: "x and mask are contiguous and of the same shape, of any number of dimensions", given: ["the index is a plain boolean ndarray", FILL_VALUE, "x is writable and does not share memory with mask", MASK_CLEAN] }) },
+    ],
+  },
+  { // hook_index.c get_by_indices and hk_try_take.
+    family: GATHER, code: "a[idx]", array: "a", types: TAKE_TYPES, typeText: TAKE_TYPE_TEXT, extra: TAKE_EXTRA, detour: TAKE_DETOUR,
+    path: [
+      { hook: "index", checks: (c) => common(c, { layout: "a is in C order, of any number of dimensions: idx picks its rows along the first axis", given: [TAKE_INDEX, "idx is the whole subscript: a[idx, j] is a tuple and NumPy's"] }) },
+    ],
+  },
+  { // hook_method.c method_take and try_take, sharing hook_index.c hk_try_take.
+    family: GATHER, code: "np.take(a, idx)", array: "a", types: TAKE_TYPES, typeText: TAKE_TYPE_TEXT, extra: TAKE_EXTRA, detour: TAKE_DETOUR,
+    path: [
+      { hook: "method", via: "np.take(a, idx) is a Python function that calls a.take(idx, axis=None, out=None, mode='raise').",
+        checks: (c) => common(c, { layout: "a is in C order, of any number of dimensions: read flattened, or by rows with axis=0", given: [TAKE_INDEX, "axis left out or None, or the number 0 or -a.ndim; out left out or None; mode left out or 'raise'"] }) },
     ],
   },
   { // hook_function.c try_compress, sharing hook_index.c hk_try_compress; without an axis NumPy flattens x.

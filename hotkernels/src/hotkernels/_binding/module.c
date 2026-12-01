@@ -34,6 +34,7 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "add_inplace_f64", "subtract_inplace_f64", "add_inplace_f32", "subtract_inplace_f32",
     "multiply_inplace_f64", "divide_inplace_f64",
     "sum_rows_f64", "sum_rows_f32",
+    "take_32", "take_64",
     "ufunc_lane",
 };
 
@@ -43,7 +44,7 @@ static const char *const HK_OPERATION_NAMES[HK_OPERATION_COUNT] = {
     "nonzero", "cumsum", "astype", "sum", "count_nonzero",
     "histogram", "bincount", "isin", "searchsorted", "interp",
     "where", "accumulate", "reduceat", "any", "round", "median",
-    "unique", "argsort", "ufunc",
+    "unique", "argsort", "ufunc", "take",
     "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax",
 };
 

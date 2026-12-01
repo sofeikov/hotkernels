@@ -130,7 +130,7 @@ From `report()` over the test run:
 - **`np.clip`:** 78,131 of 80,913 calls are on an int64 array, clamping the indices a search returned. They never reach a hook, so `report()` does not count them. The float calls with one bound, `np.clip(x, 0, None)`, go to NumPy's `maximum` and are not counted either.
 - **`np.bincount`:** on int16 and int64, never uint8.
 - **`np.sum` and `astype`:** never on uint8.
-- **`a[idx]` with an integer array** is the commonest subscript of all: 18,507, nearly three times the mask selections. It is not a target; see [below](#not-targets).
+- **`a[idx]` with an integer array** is the commonest subscript of all: 18,507, nearly three times the mask selections. It is not a target; see [below](#not-targets). It is served since by a loop of the binding's, for the gain over NumPy's indexing measured on ARM64 ([gather-design.md](gather-design.md)).
 
 ## Where the time went
 

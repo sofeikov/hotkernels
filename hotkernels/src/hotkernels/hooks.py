@@ -947,6 +947,61 @@ def _argsort(dtype: type) -> np.ndarray:
     return np.argsort(np.array(values, dtype), kind="stable")
 
 
+# Columns of the matrix whose rows the gather probes take: three float64 are
+# 24 bytes, a row the loop copies in two pieces that overlap, and three
+# float32 are 12.
+PROBE_TAKE_COLS = 3
+
+
+def _take_values(dtype: type) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return what the gather probes index: an array, a matrix, and an index for each.
+
+    The array is _selection_values (a negative zero, then whole numbers),
+    and the matrix the same values in rows of PROBE_TAKE_COLS. Each index
+    holds every position once, shuffled by PROBE_SORT_STEP, with its first
+    and last position among them, in a two-dimensional index for the array
+    and a one-dimensional one for the matrix.
+
+    Args:
+        dtype: Element type of the array and the matrix.
+
+    Returns:
+        (array, index of the array, matrix, index of the matrix's rows).
+    """
+    x = _selection_values(dtype)
+    rows = PROBE_N // PROBE_TAKE_COLS
+    m = x[: rows * PROBE_TAKE_COLS].reshape(rows, PROBE_TAKE_COLS)
+    flat_index = (np.arange(PROBE_N, dtype=np.intp) * PROBE_SORT_STEP % PROBE_N).reshape(-1, PROBE_TAKE_COLS + 1)
+    row_index = np.arange(rows, dtype=np.intp) * PROBE_SORT_STEP % rows
+    return x, flat_index, m, row_index
+
+
+def _take_index(dtype: type) -> tuple[np.ndarray, np.ndarray]:
+    """Probe the indexing hook: `x[idx]` with a two-dimensional index, and `m[idx]` on rows.
+
+    Args:
+        dtype: Element type of the probe arrays.
+
+    Returns:
+        What the two calls returned.
+    """
+    x, flat_index, m, row_index = _take_values(dtype)
+    return x[flat_index], m[row_index]
+
+
+def _take_method(dtype: type) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Probe the method hook: `np.take(x, idx)`, `x.take(idx)` and `np.take(m, idx, axis=0)`.
+
+    Args:
+        dtype: Element type of the probe arrays.
+
+    Returns:
+        What the three calls returned.
+    """
+    x, flat_index, m, row_index = _take_values(dtype)
+    return np.take(x, flat_index), x.take(flat_index), np.take(m, row_index, axis=0)
+
+
 # Element count of the ufunc lane's probes: far below every threshold of the lane.
 LANE_PROBE_N = 16
 # Rows and columns of the matrix the lane's row probe subtracts a row from.
@@ -1183,7 +1238,13 @@ HOOKS: tuple[Hook, ...] = (
         Probe("argsort_i64", partial(_argsort, np.int64)),
         Probe("argsort_u64", partial(_argsort, np.uint64)),
     )),
+    Hook("method.take", METHOD, (
+        Probe("take_32", partial(_take_method, np.float32)),
+        Probe("take_64", partial(_take_method, np.float64)),
+    )),
     Hook("index.get", INDEXING, (
+        Probe("take_32", partial(_take_index, np.float32)),
+        Probe("take_64", partial(_take_index, np.float64)),
         Probe("compress_f32", partial(_compress, np.float32)),
         Probe("compress_f64", partial(_compress, np.float64)),
         # The kernels move bits, so int32 goes to the float32 one.
@@ -1248,6 +1309,11 @@ KERNELS: tuple[KernelInfo, ...] = (
     # and uint16.
     KernelInfo("compress_u8", "x[mask]", "uint8", "compress", COMPRESS_HOOKS),
     KernelInfo("compress_i16", "x[mask]", "int16", "compress", COMPRESS_HOOKS),
+    # A loop built into the binding: gathering by an integer index, a[idx] and
+    # np.take, on any integer or float type of the width, whole rows of a
+    # matrix included.
+    KernelInfo("take_32", "a[idx], np.take", "32-bit", "take", ("index.get", "method.take"), builtin=True),
+    KernelInfo("take_64", "a[idx], np.take", "64-bit", "take", ("index.get", "method.take"), builtin=True),
     KernelInfo("maskfill_f32", "x[mask] = v", "float32", "maskfill", ("index.set", "function.putmask", "function.copyto")),
     KernelInfo("maskfill_f64", "x[mask] = v", "float64", "maskfill", ("index.set", "function.putmask", "function.copyto")),
     KernelInfo("nonzero_bool", "np.nonzero", "bool", "nonzero", ("method.nonzero", "function.where")),
