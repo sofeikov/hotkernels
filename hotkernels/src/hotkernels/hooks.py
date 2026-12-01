@@ -953,6 +953,24 @@ def _searchsorted_i64(side: str) -> np.ndarray:
     return np.searchsorted(table, np.arange(PROBE_N, dtype=np.int64) % PROBE_TABLE_N, side=side)
 
 
+def _searchsorted_f32(side: str) -> list:
+    """Probe the method hook: `np.searchsorted` on float32 for needles that are elements.
+
+    Every needle equals one element, so the two sides differ by one at each of
+    them: a call that reached the kernel of the other side fails. The needles
+    are searched as a float32 array and as one `np.float32`.
+
+    Args:
+        side: The `side` argument of the call, 'left' or 'right'.
+
+    Returns:
+        What the calls returned.
+    """
+    table = np.arange(PROBE_TABLE_N, dtype=np.float32)
+    needles = (np.arange(PROBE_N) % PROBE_TABLE_N).astype(np.float32)
+    return [np.searchsorted(table, needles, side=side), np.searchsorted(table, needles[PROBE_INDEX], side=side)]
+
+
 def _interp() -> np.ndarray:
     """Probe the function hook: `np.interp` through points on the line y = 2x."""
     points = np.arange(PROBE_TABLE_N, dtype=np.float64)
@@ -1217,6 +1235,8 @@ HOOKS: tuple[Hook, ...] = (
         Probe("searchsorted_right_f64", _searchsorted_right),
         Probe("searchsorted_i64", partial(_searchsorted_i64, "left")),
         Probe("searchsorted_right_i64", partial(_searchsorted_i64, "right")),
+        Probe("searchsorted_f32", partial(_searchsorted_f32, "left")),
+        Probe("searchsorted_right_f32", partial(_searchsorted_f32, "right")),
     )),
     Hook("method.argmax", METHOD, (
         Probe("argmax_f32", partial(_argext_small_method, np.float32, "argmax", 1.0)),
@@ -1352,6 +1372,8 @@ KERNELS: tuple[KernelInfo, ...] = (
     # Indented under the row above: the same call with one argument more, in a
     # column the report keeps to 19 characters.
     KernelInfo("searchsorted_right_f64", "  side='right'", "float64", "searchsorted", ("method.searchsorted",)),
+    KernelInfo("searchsorted_f32", "np.searchsorted", "float32", "searchsorted", ("method.searchsorted",)),
+    KernelInfo("searchsorted_right_f32", "  side='right'", "float32", "searchsorted", ("method.searchsorted",)),
     KernelInfo("searchsorted_i64", "np.searchsorted", "int64", "searchsorted", ("method.searchsorted",)),
     KernelInfo("searchsorted_right_i64", "  side='right'", "int64", "searchsorted", ("method.searchsorted",)),
     KernelInfo("interp_f64", "np.interp", "float64", "interp", ("function.interp",)),

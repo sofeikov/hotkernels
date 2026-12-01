@@ -46,6 +46,7 @@ const C_KERNELS = {
   cast_u8_f32: "ARM64", compress_i16: "ARM64", compress_u8: "ARM64", isin_i32: "ARM64", maskfill_f32: "ARM64",
   argsort_f64: "both", argsort_i64: "both", argsort_u64: "both",
   nanmean_cols_f64: "both", nanstd_cols_f64: "both", nanmin_cols_f64: "x86-64", nanmax_cols_f64: "x86-64",
+  searchsorted_f32: "x86-64", searchsorted_right_f32: "x86-64",
 };
 
 // What can serve a call.
@@ -401,12 +402,12 @@ const STATEMENTS = [
   },
   { // hook_method.c method_searchsorted; each side has a kernel of its own.
     family: SEARCH, code: "np.searchsorted(a, v)", array: "a",
-    types: [T("float64", null, { k: "searchsorted_f64", right: "searchsorted_right_f64" }), T("int64", null, { k: "searchsorted_i64", right: "searchsorted_right_i64" }), OTHER],
-    typeText: "elements are float64 or int64",
+    types: [T("float64", null, { k: "searchsorted_f64", right: "searchsorted_right_f64" }), T("float32", null, { k: "searchsorted_f32", right: "searchsorted_right_f32" }), T("int64", null, { k: "searchsorted_i64", right: "searchsorted_right_i64" }), OTHER],
+    typeText: "elements are float64, float32 or int64",
     extra: { label: "Side", options: [{ label: "left", ok: true }, { label: "right", ok: true, right: true }] },
     path: [
       { hook: "method", via: "np.searchsorted(a, v) is a Python function that calls a.searchsorted(v). np.digitize(x, bins) calls np.searchsorted when its bins increase.",
-        checks: (c) => common(c, { layout: "a is one-dimensional and contiguous", given: ["v is an array of a's element type (a float64 a also takes float32), or a single number; no sorter"] }),
+        checks: (c) => common(c, { layout: "a is one-dimensional and contiguous", given: ["v is an array of a's element type (a float64 a also takes float32), or a single number (for a float32 a, an np.float32: NumPy compares a Python float in float64); no sorter"] }),
         serve: (c) => kernel(c.extra.right ? c.type.right : c.type.k) },
     ],
   },

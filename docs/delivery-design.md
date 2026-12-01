@@ -112,7 +112,7 @@ Rules:
 `print(hotkernels.report())` after running a script, as an illustration of the layout:
 
 ```
-hotkernels 0.4.0: installed, 48 of 50 kernels (NumPy 2.5.5)
+hotkernels 0.4.0: installed, 50 of 52 kernels (NumPy 2.5.5)
 
 NumPy call         Elements Kernel    Result            Kernel calls  Left to NumPy
 np.argmax          float32  assembly  exact                   10,412              0

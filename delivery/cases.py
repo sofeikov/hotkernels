@@ -3940,9 +3940,10 @@ def _search_grid_cases(text: str, search: Callable, kernel: str) -> Iterator[Cas
 
 
 def searchsorted_cases() -> Iterator[Case]:
-    """Yield the cases of `searchsorted`: float64 and then int64, for both sides."""
+    """Yield the cases of `searchsorted`: float64, float64 with float32 needles, float32 and int64, for both sides."""
     yield from searchsorted_float_cases()
     yield from searchsorted_f32_needle_cases()
+    yield from searchsorted_float32_cases()
     yield from searchsorted_int_cases()
 
 
@@ -4113,7 +4114,8 @@ def searchsorted_f32_needle_cases() -> Iterator[Case]:
         ("np.searchsorted(a, np.array(v32[0]))", lambda a, v: np.searchsorted(a, np.array(v[0])), None),
         ("np.searchsorted(a, v32.astype(np.float16))", lambda a, v: np.searchsorted(a, v.astype(np.float16)), None),
         ("np.searchsorted(a, v32.astype('>f4'))", lambda a, v: np.searchsorted(a, v.astype(">f4")), None),
-        ("np.searchsorted(a.astype(np.float32), v32)", lambda a, v: np.searchsorted(a.astype(np.float32), v), None),
+        # Both float32: the float32 kernel's, with nothing converted.
+        ("np.searchsorted(a.astype(np.float32), v32)", lambda a, v: np.searchsorted(a.astype(np.float32), v), "searchsorted_f32"),
         ("np.searchsorted(a.astype(np.int64), v32)", lambda a, v: np.searchsorted(a.astype(np.int64), v), None),
     )
     for text, call, expect in spellings:
@@ -4135,6 +4137,166 @@ def _search_raising_invalid(a, v):
     """
     with np.errstate(invalid="raise"):
         return np.searchsorted(a, v)
+
+
+# The two sides of a search on float32, as SEARCH_SIDES.
+F32_SEARCH_SIDES = (
+    ("np.searchsorted(a, v)", np.searchsorted, "searchsorted_f32"),
+    ("np.searchsorted(a, v, side='right')", _search_right, "searchsorted_right_f32"),
+)
+# Lengths of the sorted array for the float32 search kernels. Besides the
+# float64 kernels' lengths, those either side of where their steps change:
+# the first sweep takes one, two or three steps for q of 4 or less, 8, and 16
+# or more (q being the largest power of two not above the length, or half
+# of it for a power of two), the count at the end covers four elements below
+# q = 32 and eight from it, and arrays of 2 to 4 elements take every step
+# apart.
+F32_TABLE_SIZES = (*TABLE_SIZES, 3, 4, 5, 7, 8, 9, 31, 32, 33, 128, 129)
+# Numbers of needles for the float32 search kernels: either side of the four
+# from which they search in vectors and of the blocks of 256 they sweep, and
+# counts that leave one to three needles over.
+F32_SEARCH_NEEDLE_COUNTS = (0, 1, 2, 3, 4, 5, 7, 8, 9, 63, 65, 255, 256, 257, 1000)
+# Lengths around 131,072, the longest array for which the float32 kernels
+# take two steps in a sweep, and the long arrays of the float64 kernels.
+F32_LARGE_TABLE_SIZES = (131_072, 131_073, LARGE_TABLE_N, BEYOND_LARGE_TABLE_N)
+# Bits of float32 values a needle may hold that no value class makes: a
+# signalling NaN, a negative quiet NaN, the smallest denormal and -0.0.
+F32_ODD_NEEDLES = (0x7F800001, 0xFFC00000, 0x00000001, 0x80000000)
+
+
+def _f32_table_arguments(n: int, table_class: str, count: int, needle_class: str) -> tuple:
+    """Build a sorted float32 array and float32 needles for a searchsorted case.
+
+    Args:
+        n: Length of the sorted array.
+        table_class: Value class of the sorted array.
+        count: Number of needles.
+        needle_class: Value class of the needles, or "hits" for needles taken
+            from the array itself.
+
+    Returns:
+        (sorted float32 array, float32 needles).
+    """
+    return _search_arguments(n, table_class, count, needle_class, "f32")
+
+
+def _f32_odd_needle_arguments(table_class: str) -> tuple:
+    """Build a sorted float32 array and needles holding F32_ODD_NEEDLES among random ones.
+
+    Args:
+        table_class: Value class of the sorted array.
+
+    Returns:
+        (sorted float32 array of ORDINARY_N elements, SPELLING_NEEDLES float32 needles).
+    """
+    needles = values("f32", SPELLING_NEEDLES, arg="v")
+    needles[1:1 + len(F32_ODD_NEEDLES)] = np.array(F32_ODD_NEEDLES, dtype=np.uint32).view(np.float32)
+    return _table(ORDINARY_N, table_class, "f32"), needles
+
+
+def searchsorted_float32_cases() -> Iterator[Case]:
+    """Yield the cases of `searchsorted` on a float32 array with float32 needles, for both sides.
+
+    The needles the kernels take are a float32 array of any shape and an
+    `np.float32`. Every other kind is NumPy's: a Python float or int, or a
+    float64 needle, makes NumPy convert the whole array to float64 and
+    compare there, and each kind is here so that a change to what the
+    binding takes shows.
+    """
+    kernel, right = "searchsorted_f32", "searchsorted_right_f32"
+    # Every class of needle on an ordinary array, then every class of array,
+    # then signed zeros against signed zeros and NaNs against NaNs.
+    pairs = [("random", needle_class) for needle_class in (*NEEDLE_CLASSES, "hits")]
+    pairs += [(table_class, needle_class) for table_class in (*TABLE_CLASSES[1:], "zeros", "equal")
+              for needle_class in ("random", "hits")]
+    pairs += [("zeros", "zeros"), ("nan_some", "nan_some"), ("nan_all", "random"), ("nan_all", "nan_some")]
+    for text, search, expect in F32_SEARCH_SIDES:
+        grid = itertools.product(F32_TABLE_SIZES, F32_SEARCH_NEEDLE_COUNTS, pairs)
+        large = itertools.product(F32_LARGE_TABLE_SIZES, LARGE_TABLE_NEEDLES, LARGE_TABLE_PAIRS)
+        for n, count, (table_class, needle_class) in itertools.chain(grid, large):
+            yield Case("searchsorted", f"{text} float32 a={table_class} n={n} v={needle_class} needles={count}",
+                       partial(_f32_table_arguments, n, table_class, count, needle_class), search, expect)
+        # A signalling NaN needle is not converted, so it is searched as
+        # NumPy searches it: a NaN, after everything.
+        for table_class in ("random", "nan_some"):
+            yield Case("searchsorted", f"{text} float32 a={table_class} v=signalling NaN, -NaN, denormal, -0.0 "
+                       f"needles={SPELLING_NEEDLES}", partial(_f32_odd_needle_arguments, table_class), search, expect)
+
+    n, count = ORDINARY_N, SPELLING_NEEDLES
+    arguments = partial(_f32_table_arguments, n, "random", count, "random")
+    spellings = (
+        ("a.searchsorted(v)", lambda a, v: a.searchsorted(v), kernel),
+        ("np.searchsorted(a, v, 'left')", lambda a, v: np.searchsorted(a, v, "left"), kernel),
+        ("a.searchsorted(v=v, side='left')", lambda a, v: a.searchsorted(v=v, side="left"), kernel),
+        ("np.searchsorted(a, v, 'right')", lambda a, v: np.searchsorted(a, v, "right"), right),
+        ("a.searchsorted(v=v, side='right')", lambda a, v: a.searchsorted(v=v, side="right"), right),
+        ("np.searchsorted(a, v, side='right', sorter=None)", lambda a, v: np.searchsorted(a, v, side="right", sorter=None), right),
+        ("np.searchsorted(a, v.reshape(4, -1))", lambda a, v: np.searchsorted(a, v.reshape(4, -1)), kernel),
+        ("np.searchsorted(a, a)", lambda a, v: np.searchsorted(a, a), kernel),
+        ("np.searchsorted(a, a, side='right')", lambda a, v: np.searchsorted(a, a, side="right"), right),
+        ("np.digitize(v, a)", lambda a, v: np.digitize(v, a), right),
+        ("np.digitize(v, a, right=True)", lambda a, v: np.digitize(v, a, right=True), kernel),
+        ("np.digitize(a, a)", lambda a, v: np.digitize(a, a), right),
+        ("np.digitize(a, a, right=True)", lambda a, v: np.digitize(a, a, right=True), kernel),
+        # One needle: an element of a float32 array is an np.float32.
+        ("np.searchsorted(a, v[0])", lambda a, v: np.searchsorted(a, v[0]), kernel),
+        ("np.searchsorted(a, v[0], side='right')", lambda a, v: np.searchsorted(a, v[0], side="right"), right),
+        ("np.searchsorted(a, a[3])", lambda a, v: np.searchsorted(a, a[3]), kernel),
+        ("a.searchsorted(a[3], 'right')", lambda a, v: a.searchsorted(a[3], "right"), right),
+        ("np.searchsorted(a, np.float32('nan'))", lambda a, v: np.searchsorted(a, np.float32("nan")), kernel),
+        ("np.searchsorted(a, np.float32('nan'), side='right')", lambda a, v: np.searchsorted(a, np.float32("nan"), side="right"), right),
+        ("np.searchsorted(a, np.float32(-0.0))", lambda a, v: np.searchsorted(a, np.float32(-0.0)), kernel),
+        ("np.searchsorted(a, np.float32(-0.0), side='right')", lambda a, v: np.searchsorted(a, np.float32(-0.0), side="right"), right),
+        ("np.searchsorted(a, np.float32('inf'))", lambda a, v: np.searchsorted(a, np.float32("inf")), kernel),
+        ("np.searchsorted(a, np.float32('-inf'), side='right')", lambda a, v: np.searchsorted(a, np.float32("-inf"), side="right"), right),
+        # Needles of every other kind are NumPy's.
+        ("np.searchsorted(a, v, sorter=np.arange(len(a)))", lambda a, v: np.searchsorted(a, v, sorter=np.arange(len(a))), None),
+        ("np.searchsorted(a, v, side='right', sorter=np.arange(len(a)))", lambda a, v: np.searchsorted(a, v, side="right", sorter=np.arange(len(a))), None),
+        ("np.searchsorted(a, 0.25)", lambda a, v: np.searchsorted(a, 0.25), None),
+        ("np.searchsorted(a, float(a[3]), side='right')", lambda a, v: np.searchsorted(a, float(a[3]), side="right"), None),
+        ("np.searchsorted(a, float('nan'))", lambda a, v: np.searchsorted(a, float("nan")), None),
+        ("np.searchsorted(a, -0.0)", lambda a, v: np.searchsorted(a, -0.0), None),
+        ("np.searchsorted(a, 1)", lambda a, v: np.searchsorted(a, 1), None),
+        ("np.searchsorted(a, True)", lambda a, v: np.searchsorted(a, True), None),
+        ("np.searchsorted(a, np.float64(0.25))", lambda a, v: np.searchsorted(a, np.float64(0.25)), None),
+        ("np.searchsorted(a, np.float16(0.25))", lambda a, v: np.searchsorted(a, np.float16(0.25)), None),
+        ("np.searchsorted(a, np.array(v[0]))", lambda a, v: np.searchsorted(a, np.array(v[0])), None),
+        ("np.searchsorted(a, v.tolist())", lambda a, v: np.searchsorted(a, v.tolist()), None),
+        ("np.searchsorted(a, v.astype(np.float64))", lambda a, v: np.searchsorted(a, v.astype(np.float64)), None),
+        ("np.searchsorted(a, v.astype(np.float64), side='right')", lambda a, v: np.searchsorted(a, v.astype(np.float64), side="right"), None),
+        ("np.searchsorted(a, v.astype(np.float16))", lambda a, v: np.searchsorted(a, v.astype(np.float16)), None),
+        ("np.searchsorted(a, v.astype('>f4'))", lambda a, v: np.searchsorted(a, v.astype(">f4")), None),
+        ("np.searchsorted(a, v.astype(np.int64))", lambda a, v: np.searchsorted(a, v.astype(np.int64)), None),
+        ("np.searchsorted(a, v[::2])", lambda a, v: np.searchsorted(a, v[::2]), None),
+        ("np.searchsorted(a.astype('>f4'), v)", lambda a, v: np.searchsorted(a.astype(">f4"), v), None),
+        ("np.searchsorted(a.astype(np.float16), v)", lambda a, v: np.searchsorted(a.astype(np.float16), v), None),
+        ("np.searchsorted(a, v, side='up')", lambda a, v: np.searchsorted(a, v, side="up"), None),
+        ("np.searchsorted(a, v, side=None)", lambda a, v: np.searchsorted(a, v, side=None), None),
+    )
+    for text, call, expect in spellings:
+        yield Case("searchsorted", f"{text} float32 n={n} needles={count}", arguments, call, expect)
+
+    # One np.float32 needle at every length of the array, from either side.
+    for size in F32_TABLE_SIZES:
+        arguments = partial(_f32_table_arguments, size, "random", 1, "hits")
+        yield Case("searchsorted", f"np.searchsorted(a, v[0]) float32 n={size}", arguments,
+                   lambda a, v: np.searchsorted(a, v[0]), kernel)
+        yield Case("searchsorted", f"np.searchsorted(a, v[0], side='right') float32 n={size}", arguments,
+                   lambda a, v: np.searchsorted(a, v[0], side="right"), right)
+
+    for (text, search, side_kernel), size in itertools.product(F32_SEARCH_SIDES, (0, *LAYOUT_SIZES)):
+        for variant in variants_for("f32", size):
+            # A list has no method of its own: NumPy converts it, to float64,
+            # and calls the method of the array it made, which the float64
+            # kernels may take with the float32 needles converted.
+            expect = ANY if variant.name == "list" else _search_layout_expectation(side_kernel, variant, size, any_shape=False)
+            yield Case("searchsorted", f"{text} float32 n={size} needles={count} a layout={variant.name}",
+                       lambda size=size, variant=variant: (variant.build(_table(size, dtype="f32")), values("f32", count, arg="v")),
+                       search, expect)
+            expect = None if variant.name == "list" else _search_layout_expectation(side_kernel, variant, size, any_shape=True)
+            yield Case("searchsorted", f"{text} float32 n={n} needles={size} v layout={variant.name}",
+                       lambda size=size, variant=variant: (_table(n, dtype="f32"), variant.build(values("f32", size, arg="v"))),
+                       search, expect)
 
 
 # The two sides of a search on int64, as SEARCH_SIDES.

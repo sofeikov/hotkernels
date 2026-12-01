@@ -440,6 +440,20 @@ def _search_f32_needles(table: int | None, n: int) -> tuple:
     return (a, v.astype(np.float32))
 
 
+def _f32_search(table: int | None, n: int) -> tuple:
+    """Build a sorted float32 array and `n` float32 needles for `np.searchsorted`.
+
+    Args:
+        table: Length of the sorted array, or None for as many elements as needles.
+        n: Number of needles.
+
+    Returns:
+        (sorted array, needles), both float32.
+    """
+    a, v = _search(table, n)
+    return (a.astype(np.float32), v.astype(np.float32))
+
+
 def _int_search(table: int | None, n: int) -> tuple:
     """Build a sorted int64 array and `n` int64 needles for `np.searchsorted`.
 
@@ -843,6 +857,9 @@ TAKEN: tuple[Timed, ...] = (
           partial(_search_f32_needles, None), np.searchsorted, "searchsorted_f64"),
     Timed("searchsorted", "np.searchsorted(a, v)", "float64, float32 needles, 1,000 elements",
           partial(_search_f32_needles, SMALL_TABLE), np.searchsorted, "searchsorted_f64"),
+    Timed("searchsorted", "np.searchsorted(a, v)", "float32, as many needles as elements", partial(_f32_search, None), np.searchsorted, "searchsorted_f32"),
+    Timed("searchsorted", "np.searchsorted(a, v)", "float32, 1,000 elements", partial(_f32_search, SMALL_TABLE), np.searchsorted, "searchsorted_f32"),
+    Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float32, as many needles as elements", partial(_f32_search, None), _search_right, "searchsorted_right_f32"),
     Timed("searchsorted", "np.searchsorted(a, f)", "int64, one np.int64 needle", _int_search_one, np.searchsorted, "searchsorted_i64"),
     Timed("searchsorted", "np.searchsorted(a, f, side='right')", "int64, one np.int64 needle", _int_search_one, _search_right, "searchsorted_right_i64"),
     Timed("searchsorted", "np.searchsorted(a, v)", "int64, as many needles as elements", partial(_int_search, None), np.searchsorted, "searchsorted_i64"),
