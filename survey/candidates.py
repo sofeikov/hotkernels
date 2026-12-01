@@ -31,6 +31,8 @@ SORT = "argsort"
 GAPS = "coverage gaps"
 # NumPy's plain elementwise loops and the copies that are their floor (issue 239).
 ELEMENTWISE = "elementwise loops"
+# Sorting along the short rows of a tall matrix (issue 209).
+SHORT_ROWS = "short-row sort"
 
 # Mask densities measured: the worst case for a branch predictor, and a sparse mask.
 DENSITIES = (0.5, 0.05)
@@ -59,6 +61,13 @@ UNIQUE_TABLE = 64
 # Elements of output the argsort candidates have per element of input: the
 # result, and the working memory of the C sorts (see survey/naive.c).
 ARGSORT_OUT_PER_ELEMENT = 5
+# Widths of the short-row sorts: the rows of two of trimesh's edges, of ten of
+# scikit-learn's top-k scores, of six and seven of a rolling median's windows,
+# and those in between (issue 209).
+SHORT_ROW_WIDTHS = (2, 3, 4, 5, 6, 7, 8, 10)
+# Widths at which the insertion sort NumPy runs on each row is measured as
+# well, without NumPy's call per row.
+SHORT_ROW_INSERTION_WIDTHS = (2, 6, 10)
 # Coverage gaps: the columns of the mask reduced down its columns, the rows of
 # the one reduced over a few long rows, and the columns of the mask whose True
 # elements are located. The shapes the program had were about 30 by 31 and 30
@@ -561,6 +570,36 @@ def _argsort() -> list[Cand]:
     return cands
 
 
+def _short_rows() -> list[Cand]:
+    """np.sort and np.argsort along the rows of a matrix of a few columns, by a sorting network per width.
+
+    The float data is random, so no row holds a NaN or two equal elements:
+    every correct sort, stable or not, gives NumPy's answer. The C sorts all
+    rows in one call; NumPy calls its sort once per row.
+
+    Returns:
+        The candidates of this group, in measuring order.
+    """
+    cands = []
+    for cols in SHORT_ROW_WIDTHS:
+        rows = f"max(n // {cols}, 1)"
+        shape = f"({rows}, {cols})"
+        draw = {"f64": f"rng.random({shape})", "i64": f"rng.integers(-(1 << 40), 1 << 40, {shape})"}
+        args = ("ptr(m)", "ptr(out)", "len(m)", str(cols))
+        for t in ("f64", "i64"):
+            cands.append(Cand(f"sort_rows_{t} {cols} columns", SHORT_ROWS, "np.sort(m, axis=1)", f"sort_rows_{t}",
+                              "ppii", {"m": draw[t], "out": "np.empty_like(m)"}, args, "out", "np.sort(m, axis=1)",
+                              out="out", alloc=True, work="m.size"))
+            cands.append(Cand(f"argsort_rows_{t} {cols} columns", SHORT_ROWS, "np.argsort(m, axis=1)",
+                              f"argsort_rows_{t}", "ppii", {"m": draw[t], "out": "np.empty(m.shape, np.int64)"},
+                              args, "out", "np.argsort(m, axis=1)", out="out", alloc=True, work="m.size"))
+        if cols in SHORT_ROW_INSERTION_WIDTHS:
+            cands.append(Cand(f"sort_rows_f64 {cols} columns (insertion)", SHORT_ROWS, "np.sort(m, axis=1)",
+                              "sort_rows_insertion_f64", "ppii", {"m": draw["f64"], "out": "np.empty_like(m)"},
+                              args, "out", "np.sort(m, axis=1)", out="out", alloc=True, work="m.size"))
+    return cands
+
+
 def _coverage_gaps() -> list[Cand]:
     """The calls of docs/coverage-gaps-arm64.md that had no survey row.
 
@@ -679,5 +718,5 @@ def candidates() -> list[Cand]:
     """
     groups = (_argmax, _controls, _mask_selection, _counting, _nonzero, _accumulations, _searching,
               _clip, _any_all, _indexing, _membership_and_binning, _elementwise, _stepped_slices,
-              _second_shortlist, _applications, _argsort, _coverage_gaps, _elementwise_loops)
+              _second_shortlist, _applications, _argsort, _coverage_gaps, _elementwise_loops, _short_rows)
     return [cand for group in groups for cand in group()]

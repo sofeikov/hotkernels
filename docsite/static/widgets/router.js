@@ -21,6 +21,8 @@ const LANE_MAX_N = 16384;
 const SHORT_LOOP_MAX_N = 4096;
 // Fewest elements the stable argsort kernels take (ARGSORT_MIN_N in hook_method.c).
 const ARGSORT_MIN_N = 256;
+// Most columns the short-row sorts take (SORT_ROWS_MAX_COLS in sort_rows.c).
+const SORT_ROWS_MAX_COLS = 16;
 // Fewest elements the in-place loops take, and their size,
 // by element type (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
 const INPLACE_MIN_N = { float64: 131072, float32: 65536 };
@@ -73,6 +75,10 @@ const FILL_TYPES = [T("float64 or int64", kernel("maskfill_f64")), T("float32 or
 const FILL_TYPE_TEXT = "elements are float64, int64, float32 or int32: the maskfill kernels move them as 8- and 4-byte patterns";
 const FILL_VALUE = "v is a value it takes for x's type: a Python float or int for float64; for int64 and int32 a Python int in range or the array's own scalar type (see Get started)";
 const LANE_GIVEN = ["no keyword but out, which is the first input itself or an array clear of the inputs"];
+const SORT_ROWS_GIVEN = [
+  "axis left out, or the number 1 or -1; no order; kind left out or one of NumPy's four names in full, or stable=True or False",
+  "a float64 row holding a NaN or zeros of both signs is sorted by NumPy inside the call: the order of those is its own",
+];
 
 function check(label, ok) {
   return { label, ok };
@@ -383,6 +389,35 @@ const STATEMENTS = [
         checks: (c) => common(c, { layout: "x is one-dimensional; it need not be contiguous: a view with a step is copied first",
           size: { text: `at least ${ARGSORT_MIN_N} elements`, ok: (n) => n >= ARGSORT_MIN_N },
           given: ["no order or descending; axis left out, 0 or -1", "the memory it borrows, 32 bytes an element, can be had; an array already sorted is answered without sorting"] }) },
+    ],
+  },
+  { // hook_function.c call_sort, hook_method.c method_sort; the loops and their rules in sort_rows.c.
+    family: SEARCH, code: "np.sort(m, axis=1)", array: "m", sizes: false,
+    types: [T("float64", builtin("sort_rows_f64", "a sorting network per row")), T("int64", builtin("sort_rows_i64", "a sorting network per row")), OTHER],
+    typeText: "elements are float64 or int64",
+    extra: { label: "Columns", options: [{ label: "1 to 16", ok: true }, { label: "17 or more", ok: false }], check: `m has 1 to ${SORT_ROWS_MAX_COLS} columns` },
+    path: [
+      { hook: "function", skips: true,
+        checks: (c) => common(c, { layout: "m is two-dimensional, in C order and aligned, with at least one row", given: SORT_ROWS_GIVEN }) },
+      { hook: "method", via: "The hook passes the call on. NumPy's np.sort copies m, in C order when m is in no other order, and calls the copy's sort method.",
+        checks: (c) => [
+          check(`the copy is exactly an ndarray, not a subclass`, c.plain),
+          check(c.statement.typeText, c.typeOk),
+          check("the copy is two-dimensional, in C order and aligned: a strided m gives such a copy, a Fortran-ordered one does not", true),
+          ...SORT_ROWS_GIVEN.map((label) => check(label, true)),
+          check(c.statement.extra.check, c.extra.ok),
+        ] },
+    ],
+  },
+  { // hook_method.c method_argsort and try_argsort_rows; the loops and their rules in sort_rows.c.
+    family: SEARCH, code: "np.argsort(m, axis=1)", array: "m", sizes: false,
+    types: [T("float64", builtin("argsort_rows_f64", "four rows at a time, by counting")), T("int64", builtin("argsort_rows_i64", "four rows at a time, by counting")), OTHER],
+    typeText: "elements are float64 or int64",
+    extra: { label: "Columns", options: [{ label: "1 to 16", ok: true }, { label: "17 or more", ok: false }], check: `m has 1 to ${SORT_ROWS_MAX_COLS} columns` },
+    path: [
+      { hook: "method", via: "np.argsort(m, axis=1) is a Python function that calls m.argsort(axis=1).",
+        checks: (c) => common(c, { layout: "m is two-dimensional, in C order and aligned, with at least one row",
+          given: [...SORT_ROWS_GIVEN.slice(0, 1), "equal elements keep their order, NumPy's for the stable kinds, and for the default kind on ARM64; elsewhere a row with equal elements is argsorted by NumPy inside the call"] }) },
     ],
   },
   { // hook_method.c method_accumulate, the ufunc type's method.

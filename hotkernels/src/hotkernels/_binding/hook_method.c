@@ -30,7 +30,7 @@
 
 // The methods that are hooked, as indices into `methods`.
 enum { M_ASTYPE, M_SUM, M_NONZERO, M_CUMSUM, M_SEARCHSORTED, M_ARGMAX, M_ARGMIN, M_CLIP, M_ACCUMULATE, M_REDUCEAT,
-       M_ANY, M_ROUND, M_ARGSORT, M_COUNT };
+       M_ANY, M_ROUND, M_ARGSORT, M_SORT, M_COUNT };
 
 // The type whose method table holds a hooked method. The ufunc type is reached
 // through NumPy's table of pointers, which is filled only when the module is
@@ -2187,10 +2187,34 @@ static HK_NOINLINE PyObject *try_argsort(PyObject *self, argsort_keys keys, PyOb
     return result;
 }
 
+// The sort a call of m.sort or m.argsort asks for along the last axis of a
+// matrix, from the method's arguments: axis, kind and order by position or
+// keyword, stable by keyword only. False for anything else, `descending`
+// among it. See hk_sort_rows_kind.
+static HK_NOINLINE bool sort_rows_arguments(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames,
+                                            NPY_SORTKIND *kind) {
+    enum { AXIS, KIND, ORDER, STABLE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"axis", "kind", "order", "stable"};
+    enum { POSITIONAL = 3 };
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, POSITIONAL, bound)) return false;
+    return hk_sort_rows_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE], kind);
+}
+
+// m.argsort(axis=1) on a matrix of a few columns, any kind but a NumPy
+// spelling of it the hook does not know: hk_try_argsort_rows. np.argsort(m,
+// axis=1) calls the method.
+static HK_NOINLINE PyObject *try_argsort_rows(PyObject *self, PyObject *const *args, Py_ssize_t nargs,
+                                              PyObject *kwnames) {
+    NPY_SORTKIND kind;
+    if (!sort_rows_arguments(args, nargs, kwnames, &kind)) return NULL;
+    return hk_try_argsort_rows(self, kind);
+}
+
 // The array's type is tested before the arguments are looked at. A call on
 // an element type without a kernel goes on uncounted; one on a type that has
-// a kernel and is not taken (the default kind, an axis of a matrix, a short
-// or nearly sorted array) is counted.
+// a kernel and is not taken (the default kind of a one-dimensional array, a
+// wide matrix, a short or nearly sorted array) is counted.
 static PyObject *method_argsort(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     if (hk_is_plain_array(self)) {
         PyArrayObject *x = (PyArrayObject *)self;
@@ -2199,11 +2223,45 @@ static PyObject *method_argsort(PyObject *self, PyObject *const *args, Py_ssize_
             if (PyArray_NDIM(x) == 1 && PyArray_ISNOTSWAPPED(x)) {
                 PyObject *result = try_argsort(self, keys, args, nargs, kwnames);
                 if (result != NULL) return result;
+            } else if (PyArray_NDIM(x) == 2) {
+                PyObject *result = try_argsort_rows(self, args, nargs, kwnames);
+                if (result != NULL) return result;
             }
             hk_pass(HK_OP_ARGSORT);
         }
     }
     return ((hk_fast_keywords)(void (*)(void))methods[M_ARGSORT].original)(self, args, nargs, kwnames);
+}
+
+// ---------------------------------------------------------------------- sort
+
+// m.sort(axis=1) in place on a matrix of a few columns: hk_try_sort_rows_in_place.
+// NumPy's np.sort copies its argument and calls this method on the copy, so
+// it reaches here whenever the function hook does not take it.
+static HK_NOINLINE PyObject *try_sort_rows(PyObject *self, PyObject *const *args, Py_ssize_t nargs,
+                                           PyObject *kwnames) {
+    NPY_SORTKIND kind;
+    if (!sort_rows_arguments(args, nargs, kwnames, &kind) || !hk_try_sort_rows_in_place(self, kind)) return NULL;
+    Py_RETURN_NONE;
+}
+
+// A call on an array of another element type than float64 and the 64-bit
+// integers goes on uncounted; one on such an array that is not taken (one
+// dimension, more than 16 columns, a layout or argument the loops do not
+// take) is counted, once, here.
+static PyObject *method_sort(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    if (hk_is_plain_array(self)) {
+        PyArrayObject *x = (PyArrayObject *)self;
+        const argsort_keys keys = argsort_key_type(x);
+        if (keys == ARGSORT_F64 || keys == ARGSORT_I64) {
+            if (PyArray_NDIM(x) == 2) {
+                PyObject *result = try_sort_rows(self, args, nargs, kwnames);
+                if (result != NULL) return result;
+            }
+            hk_pass(HK_OP_SORT);
+        }
+    }
+    return ((hk_fast_keywords)(void (*)(void))methods[M_SORT].original)(self, args, nargs, kwnames);
 }
 
 // ----------------------------------------------------------------- the hook
@@ -2230,6 +2288,7 @@ static hk_method methods[M_COUNT] = {
     [M_ANY] = HK_METHOD("any", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_any),
     [M_ROUND] = HK_METHOD("round", OWNER_NDARRAY, NULL, METH_VARARGS | METH_KEYWORDS, method_round),
     [M_ARGSORT] = HK_METHOD("argsort", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_argsort),
+    [M_SORT] = HK_METHOD("sort", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_sort),
 };
 
 // The type object of `owner`, and its name for messages.
@@ -2290,5 +2349,6 @@ hk_hook hk_method_hooks[] = {
     {"method.any", method_apply, method_remove, M_ANY, false},
     {"method.round", method_apply, method_remove, M_ROUND, false},
     {"method.argsort", method_apply, method_remove, M_ARGSORT, false},
+    {"method.sort", method_apply, method_remove, M_SORT, false},
     {NULL, NULL, NULL, 0, false},
 };

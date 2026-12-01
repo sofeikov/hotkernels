@@ -24,7 +24,7 @@
 enum {
     F_ARGMAX, F_ARGMIN, F_COUNT_NONZERO, F_SUM, F_HISTOGRAM, F_BINCOUNT, F_ISIN, F_INTERP,
     F_COMPRESS, F_EXTRACT, F_PUTMASK, F_COPYTO, F_WHERE, F_CLIP, F_ANY, F_ROUND, F_AROUND, F_MEDIAN,
-    F_UNIQUE,
+    F_UNIQUE, F_SORT,
     F_COUNT
 };
 
@@ -2395,6 +2395,41 @@ static PyObject *call_unique(HK_VECTORCALL_PARAMETERS) {
     return functions[F_UNIQUE].original(callable, args, nargsf, kwnames);
 }
 
+// -------------------------------------------------------------------- sort
+
+// np.sort(m, axis=1) on a matrix of a few columns: the rows sorted into a new
+// matrix (hk_try_sort_rows), in one pass from the caller's array. NumPy's own
+// np.sort copies the array and calls the copy's sort method, which the method
+// hook would also take; this saves the copy and the Python wrapper. The
+// parameters are a, axis, kind, order and, by keyword only, stable; `axis`
+// absent is NumPy's default, -1. Anything else, `descending` among it, goes
+// to NumPy uncounted: NumPy's wrapper reaches the method hook, which counts
+// it there once.
+static HK_NOINLINE PyObject *try_sort(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    enum { A, AXIS, KIND, ORDER, STABLE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"a", "axis", "kind", "order", "stable"};
+    // `stable` is keyword-only.
+    enum { POSITIONAL = 4 };
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, POSITIONAL, bound)) return NULL;
+    NPY_SORTKIND kind;
+    if (bound[A] == NULL || !hk_sort_rows_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE], &kind)) {
+        return NULL;
+    }
+    return hk_try_sort_rows(bound[A], kind);
+}
+
+// The array is tested before the arguments are bound: a call on anything but
+// a plain two-dimensional array goes on at the first test.
+static PyObject *call_sort(HK_VECTORCALL_PARAMETERS) {
+    const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    if (nargs >= 1 && hk_is_plain_array(args[0]) && PyArray_NDIM((PyArrayObject *)args[0]) == 2) {
+        PyObject *result = try_sort(args, nargs, kwnames);
+        if (result != NULL) return result;
+    }
+    return functions[F_SORT].original(callable, args, nargsf, kwnames);
+}
+
 // ----------------------------------------------------------------- the hook
 
 static hk_function functions[F_COUNT] = {
@@ -2417,6 +2452,7 @@ static hk_function functions[F_COUNT] = {
     [F_AROUND] = {"around", call_around, NULL, NULL, NULL},
     [F_MEDIAN] = {"median", call_median, NULL, NULL, NULL},
     [F_UNIQUE] = {"unique", call_unique, NULL, NULL, NULL},
+    [F_SORT] = {"sort", call_sort, NULL, NULL, NULL},
 };
 
 // Return the address of the call pointer inside a callable object, or NULL
@@ -2486,5 +2522,6 @@ hk_hook hk_function_hooks[] = {
     {"function.around", function_apply, function_remove, F_AROUND, false},
     {"function.median", function_apply, function_remove, F_MEDIAN, false},
     {"function.unique", function_apply, function_remove, F_UNIQUE, false},
+    {"function.sort", function_apply, function_remove, F_SORT, false},
     {NULL, NULL, NULL, 0, false},
 };
