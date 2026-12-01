@@ -1402,10 +1402,10 @@ def _positions_shape(shape: tuple[int, ...], items: tuple, is_tuple: bool) -> tu
     is asked twice, on stand-ins of one and of two positions along each
     dimension of the arrays' broadcast shape; the dimensions where the two
     answers differ are where that shape goes. Whether the positions of an
-    array that has its values are in bounds is asked of its least and
-    largest element, of its own element type, which NumPy checks as it
-    would the whole array. Pending positions are zeros, as in
-    `index_stand_in`.
+    array that has its values are in bounds is asked of its largest element,
+    and of its least as well where one is negative (`_extremes`), of its own
+    element type, which NumPy checks as it would the whole array. Pending
+    positions are zeros, as in `index_stand_in`.
 
     Anything that is not plainly such an index is left to `_indexed_shape`:
     a mask, a list, positions whose number is not known, unsigned positions
@@ -1453,9 +1453,8 @@ def _positions_shape(shape: tuple[int, ...], items: tuple, is_tuple: bool) -> tu
 
         ones = answer({place: np.zeros((1,) * len(broadcast), np.intp) for place in arrays})
         twos = answer({place: np.zeros((2,) * len(broadcast), np.intp) for place in arrays})
-        bounds = {place: (np.zeros((), np.intp) if isinstance(items[place], Node)
-                          else np.array([items[place].min(), items[place].max()], items[place].dtype)) for place in arrays}
-        answer(bounds)
+        answer({place: np.zeros((), np.intp) if isinstance(items[place], Node) else _extremes(items[place])
+                for place in arrays})
     except Exception:
         # NumPy refuses the index: its own walk below raises the error with the eager line's message.
         return None
@@ -1469,12 +1468,45 @@ def _positions_shape(shape: tuple[int, ...], items: tuple, is_tuple: bool) -> tu
     return ones[:differ[0]] + broadcast + ones[differ[-1] + 1:]
 
 
+def _extremes(positions: np.ndarray) -> np.ndarray:
+    """Return the positions that decide whether an array of positions is in bounds, in one pass where it can.
+
+    An array of positions is in bounds when its least and its largest
+    element are. Asking NumPy for both is two passes over the array, each
+    as long as taking the elements by it: SALib's 39 calls of `A[r]` on a
+    table of 3.3 million positions spent 39 ms on them, most of what its run
+    node by node was behind the eager program by, which takes the elements
+    and checks the bounds in one pass (docs/lazy-codebases-findings.md).
+    Read as unsigned numbers of the same width, every negative position is
+    larger than every other, so one largest element says whether there is
+    a negative one; where there is none it is the largest position, and the
+    least is 0 or more, in bounds wherever an array has an element. Only
+    where a position is negative are the least and the largest asked for.
+
+    Args:
+        positions: An `ndarray` of signed or unsigned integers, not empty.
+
+    Returns:
+        An array of its own element type holding its largest element when
+        none is negative, and its least and largest otherwise. NumPy checks
+        it as it would the whole array.
+    """
+    if positions.dtype.kind == "u":
+        return np.array([positions.max()], positions.dtype)
+    if type(positions) is np.ndarray:
+        # The same bits read as unsigned: '<i8' is '<u8', with the byte order kept.
+        top = positions.view(positions.dtype.str.replace("i", "u")).max()
+        if top <= np.iinfo(positions.dtype).max:
+            return np.array([top], positions.dtype)
+    return np.array([positions.min(), positions.max()], positions.dtype)
+
+
 # The element kinds of arrays of positions that `_positions_shape` takes, and the size from which it declines
 # unsigned ones: a position of eight bytes above the largest signed one is not ordered as NumPy casts it.
 _POSITION_KINDS = frozenset("iu")
 _WIDE_UNSIGNED = 8
 # How many positions an index must hold in all for `_positions_shape` to be worth asking: below this NumPy's own
-# walk takes a few microseconds, and the two stand-ins and the least and largest element cost as much.
+# walk takes a few microseconds, and the two stand-ins and the largest element cost as much.
 QUICK_POSITIONS = 4096
 # The most dimensions the arrays of an index may broadcast to for `_positions_shape`: its stand-in of two positions
 # along each holds 2 ** this many.
