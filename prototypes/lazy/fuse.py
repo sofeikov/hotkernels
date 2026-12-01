@@ -1472,7 +1472,9 @@ def load_library(module: Any) -> dict[str, Kernel]:
 
 # The fewest elements an expression has for its operations to be fused. Below it the calls are left to NumPy:
 # reading an expression off the graph costs about two microseconds a node, and a pass of NumPy's over fewer
-# elements than this costs no more than that, so there is nothing to win back.
+# elements than this costs no more than that, so there is nothing to win back. Kept by the corpus's two loops of
+# stencils just above it (issue 311): raised above 39,204 or 65,536 it costs `wave` or `gray_scott` its 1.38x or
+# 1.41x; at 16,384 they are the same (docs/lazy-fusion-design.md, "Planning").
 MIN_ELEMENTS = 32_768
 # The elements of a block of a program (`_fused.program`): what the kernels of an expression pass from one to
 # the next is this long, so that it stays in the first-level cache whatever the arrays' size.
@@ -2525,6 +2527,16 @@ def _remember(key: tuple, expression: Expression, steps: tuple, arrays: int, nam
     program and where each thing it reads is among the expression's
     operands, which is the same for any expression of that shape.
 
+    Save for one thing the signature does not hold. Each number of an
+    expression has a place of its own among its operands, but the program
+    reads one object once (`_Program._place`): where the same object fills
+    two places, the interned `2` of `D1 = 2` and of `2*u` in one statement,
+    the program has one number for both, read from the later place. So the
+    recipe keeps those pairs of places, and `_replayed` uses it only for an
+    expression whose operands are the same object at each pair: the wave
+    equation's first step, whose `D1` is `1`, was otherwise computed with
+    the `2` of a later step's recipe (issue 311).
+
     Args:
         key: The expression's result kind and the signature of its tree.
         expression: The expression.
@@ -2533,13 +2545,33 @@ def _remember(key: tuple, expression: Expression, steps: tuple, arrays: int, nam
         names: The kernels it calls, in order.
         sources: What it reads, the arrays and then the numbers: each one of the expression's operands.
     """
-    place_of = {id(operand): place for place, operand in enumerate(expression.operands)}
+    place_of, shared = _places_by_identity(expression.operands)
     places = tuple(place_of.get(id(source), UNPLACED) for source in sources)
     if UNPLACED in places:
         return
     if len(_RECIPES) >= RECIPE_LIMIT:
         _RECIPES.clear()
-    _RECIPES[key] = (steps, arrays, names, places)
+    _RECIPES[key] = (steps, arrays, names, places, shared)
+
+
+def _places_by_identity(operands: list) -> tuple[dict[int, int], tuple[tuple[int, int], ...]]:
+    """Say where each object among an expression's operands is, as a program that reads it once finds it.
+
+    Args:
+        operands: The expression's operands. A number has a place of its own each time it is written, so one
+            object may be at several places; an array is at one.
+
+    Returns:
+        (the last place of each object, by its `id`; each pair of places that hold one object, the earlier first).
+    """
+    place_of: dict[int, int] = {}
+    shared = []
+    for place, operand in enumerate(operands):
+        earlier = place_of.get(id(operand))
+        if earlier is not None:
+            shared.append((earlier, place))
+        place_of[id(operand)] = place
+    return place_of, tuple(shared)
 
 
 def _replayed(expression: Expression, key: tuple, planned: Plan) -> bool:
@@ -2552,18 +2584,22 @@ def _replayed(expression: Expression, key: tuple, planned: Plan) -> bool:
 
     Returns:
         True when the expression is planned. False when its shape is new,
-        or when its line's kernel once raised an exception NumPy reports:
-        the ordinary way decides then.
+        when the expression planned for it read one object at two places
+        and this one has two there (`_remember`), or when its line's kernel
+        once raised an exception NumPy reports: the ordinary way decides then.
     """
     recipe = _RECIPES.get(key)
     if recipe is None:
         return False
+    steps, arrays, names, places, shared = recipe
+    operands = expression.operands
+    for earlier, later in shared:
+        if operands[earlier] is not operands[later]:
+            return False
     top, root = expression.term, expression.root
     own = root if expression.result == STORE else top.node
     if own.origin in _flagged:
         return False
-    steps, arrays, names, places = recipe
-    operands = expression.operands
     watched = _watched_under(own.errstate)
     if expression.nodes is not None:
         for settings in expression.errstates:
@@ -2657,8 +2693,13 @@ def _plan_expression(expression: Expression, planned: Plan) -> None:
                    if getattr(operand, "shape", None) and operand.shape[-1] == 1 and any(length != 1 for length in operand.shape))
     if not values:
         return
-    # Remembered by what the first program is remembered by, and which of its operands are a value for each row.
-    key = (expression.result, expression.signature if expression.signature is not None else _signature(top), values)
+    # Remembered by what the first program is remembered by, which of its operands are a value for each row, and
+    # where each thing the first program reads is among them: the places below are among the first program's sources,
+    # and one number read at two places of the expression is one source of a program planned for it (`_remember`).
+    place_of, _ = _places_by_identity(expression.operands)
+    layout = tuple(place_of.get(id(source), UNPLACED) for source in group.sources)
+    key = (expression.result, expression.signature if expression.signature is not None else _signature(top), values,
+           layout)
     if key in _seconds:
         group.otherwise = _seconds[key]
         return

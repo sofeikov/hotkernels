@@ -1,5 +1,8 @@
 // The workloads over time: how much faster they run with hotkernels, run by
 // run, with the merges that changed the package marked on the time axis.
+// With data-set="fusion", the lazy layer's fusion corpus instead: each program
+// eagerly under hotkernels.install() and fused, both against NumPy, with the
+// merges into the layer marked as well.
 //
 // Data: data/history.json, which the build reads from the perf-history branch
 // (delivery/history.py). Runs are placed at the date and time they started,
@@ -7,8 +10,11 @@
 // and the line goes through every run. Runs of one commit on several nights
 // are enclosed in a band that spans their dates and their values: how far a
 // figure moves by chance. A change of Python, NumPy or a library breaks a
-// line, as does a change of the set of workloads in the headline.
+// line, as does a change of the set of workloads in the headline. A fused
+// line is dashed: on the workloads' charts it is the same night's fusion run,
+// drawn at the workloads run it followed (docs/fusion-history-design.md).
 // Attributes: data-repo  the repository's URL, to link a change to its pull request.
+//             data-set   "workloads" (the default) or "fusion".
 // Pointing at a dot, or tabbing to it, fills the table under the chart with that run.
 
 import { h, s, loadData, seg, fmtX, fmtNs, fmtN, scale } from "./util.js";
@@ -18,8 +24,11 @@ const BIG = { W: 680, H: 320, LEFT: 52, RIGHT: 20, TOP: 34, BOTTOM: 40, dot: 4.5
 const SMALL = { W: 340, H: 190, LEFT: 44, RIGHT: 12, TOP: 14, BOTTOM: 30, dot: 3.2 };
 // One colour per machine, in the order they first recorded a run.
 const MACHINE_COLORS = ["var(--hot)", "var(--np)", "var(--cc)", "var(--good)"];
-// One colour per size in the small charts.
+// One colour per size in the small charts of the workloads, and per way in those of the fusion corpus.
 const SIZE_COLORS = { S: "var(--cc)", M: "var(--hot)", L: "var(--np)" };
+const WAY_COLORS = { installed: "var(--hot)", fused: "var(--good)" };
+// The dashes of a fused line.
+const FUSED_DASH = "6 4";
 const DAY_MS = 86400000;
 // Steps of the date axis, in days; the first that keeps the ticks at MAX_DATE_TICKS or fewer is used.
 const DATE_STEPS = [1, 2, 7, 14, 28, 56, 91, 182, 364];
@@ -168,16 +177,20 @@ function chart(box, series, { changes = [], labels = false, selected = null, onR
     // A break starts a new piece of line, so that two runs that cannot be compared are not joined.
     const d = sr.groups.flatMap((g, i) => g.runs.map(([id, value], j) =>
       `${(i === 0 || g.break) && j === 0 ? "M" : "L"}${x(runTime(sr, id)).toFixed(1)} ${y(value).toFixed(1)}`)).join(" ");
-    svg.append(s("path", { class: "hs-line", d, style: `stroke:${sr.color}` }));
+    svg.append(s("path", { class: "hs-line", d, style: `stroke:${sr.color}${sr.way === "fused" ? `;stroke-dasharray:${FUSED_DASH}` : ""}` }));
   }
-  // Dots go on top of every line. A busy run is drawn hollow.
+  // Dots go on top of every line. A busy run is drawn hollow, and a fused run's dot is a square,
+  // so that a run with no line through it yet still says which way it is.
   for (const sr of series) {
     for (const g of sr.groups) {
       g.runs.forEach(([id, value]) => {
         const run = sr.runs[id];
-        const cx = x(runTime(sr, id));
-        svg.append(s("circle", {
-          class: `hs-dot${id === selected ? " on" : ""}`, cx, cy: y(value), r: dot, tabindex: box === BIG ? 0 : null,
+        const cx = x(runTime(sr, id)), cy = y(value);
+        const shape = sr.way === "fused"
+          ? ["rect", { x: cx - dot * 0.9, y: cy - dot * 0.9, width: dot * 1.8, height: dot * 1.8 }]
+          : ["circle", { cx, cy, r: dot }];
+        svg.append(s(shape[0], {
+          ...shape[1], class: `hs-dot${id === selected ? " on" : ""}`, tabindex: box === BIG ? 0 : null,
           style: `fill:${run.busy ? "var(--bg-raised)" : sr.color};stroke:${run.busy ? sr.color : "var(--bg-raised)"}`,
           onclick: () => onRun(id), onfocus: () => onRun(id), onmouseenter: () => onRun(id, true),
         }, s("title", {}, `${sr.label}, commit ${g.commit}, run of ${fmtWhen(run.recorded_at)}: ${fmtX(value)}${run.busy ? ", machine busy" : ""}`)));
@@ -187,17 +200,42 @@ function chart(box, series, { changes = [], labels = false, selected = null, onR
   return svg;
 }
 
-// The night's table: one row per workload and size of a run, sortable by any column.
-function runTable(run, sortState, onSort) {
+// The night's table of the workloads: one row per workload and size. The fused columns are
+// shown when the run has a fusion run after it, and filled at size M, the size the corpus runs.
+function workloadColumns(run) {
   const columns = [
     { key: "workload", label: "Workload" },
     { key: "size", label: "Size" },
     { key: "numpy_ns", label: "NumPy", num: true, fmt: (r) => (r.identical ? fmtNs(r.numpy_ns) : "–") },
     { key: "hotkernels_ns", label: "hotkernels", num: true, fmt: (r) => (r.identical ? fmtNs(r.hotkernels_ns) : "–") },
-    { key: "speedup", label: "Faster by", num: true, fmt: (r) => (r.identical ? fmtX(r.speedup) : "results differ") },
+    { key: "speedup", label: "Faster by", num: true, differ: true, fmt: (r) => (r.identical ? fmtX(r.speedup) : "results differ") },
     { key: "calls", label: "Kernel calls", num: true, fmt: (r) => fmtN(r.calls) },
     { key: "left", label: "Left to NumPy", num: true, fmt: (r) => fmtN(r.left) },
   ];
+  if (!run.fusion_commit) return columns;
+  return [...columns.slice(0, 5),
+    { key: "fused_ns", label: "Fused", num: true, fmt: (r) => (r.fused_ns ? fmtNs(r.fused_ns) : "–") },
+    { key: "fused_speedup", label: "Fused faster by", num: true, fmt: (r) => (r.fused_speedup ? fmtX(r.fused_speedup) : "–") },
+    ...columns.slice(5)];
+}
+
+// The night's table of the fusion corpus: one row per program.
+function fusionColumns() {
+  const time = (key) => (r) => (r.identical ? fmtNs(r[key]) : "–");
+  const times = (key) => (r) => (r.identical ? fmtX(r[key]) : "results differ");
+  return [
+    { key: "program", label: "Program" },
+    { key: "numpy_ns", label: "NumPy", num: true, fmt: time("numpy_ns") },
+    { key: "installed_ns", label: "Installed", num: true, fmt: time("installed_ns") },
+    { key: "fused_ns", label: "Fused", num: true, fmt: time("fused_ns") },
+    { key: "installed", label: "Installed faster by", num: true, fmt: times("installed") },
+    { key: "fused", label: "Fused faster by", num: true, differ: true, fmt: times("fused") },
+    { key: "gain", label: "Fused vs installed", num: true, fmt: times("gain") },
+  ];
+}
+
+// The night's table, sortable by any column.
+function runTable(run, columns, sortState, onSort) {
   const rows = run.rows.slice();
   if (sortState.key) {
     const sign = sortState.dir === "ascending" ? 1 : -1;
@@ -208,23 +246,52 @@ function runTable(run, sortState, onSort) {
       class: c.num ? "num" : null, "aria-sort": sortState.key === c.key ? sortState.dir : null, scope: "col",
     }, h("button", { type: "button", onclick: () => onSort(c.key) }, c.label))))),
     h("tbody", {}, rows.map((r) => h("tr", {}, columns.map((c) => h("td", {
-      class: [c.num ? "num" : "", c.key === "speedup" && !r.identical ? "differ" : ""].join(" ").trim() || null,
+      class: [c.num ? "num" : "", c.differ && !r.identical ? "differ" : ""].join(" ").trim() || null,
     }, c.fmt ? c.fmt(r) : r[c.key])))))));
+}
+
+// What differs between the two figures: which runs, series, items and columns they draw.
+function figureOf(data, set) {
+  if (set === "fusion") {
+    const f = data.fusion;
+    return {
+      runs: f.runs, series: f.series, changes: f.changes, items: f.programs.map((p) => ({ name: p.name, title: p.title, note: p.described })),
+      columns: () => fusionColumns(), itemLabel: "Each program", empty: "No fusion runs have been recorded yet. The chart fills in once the nightly runs time the lazy layer.",
+      // The small charts compare the two ways of one machine.
+      smallColor: (sr) => WAY_COLORS[sr.way], smallLabel: (name, sr) => `${name}, ${sr.way}`,
+      smallLegend: () => Object.entries(WAY_COLORS).map(([way, c]) => ({ color: c, label: way })),
+      markLegend: "dashed: a merge with a release note or into the lazy layer",
+      aria: "Geometric mean over the fusion corpus of how many times faster than NumPy each program runs, installed and fused, against date, per machine",
+      what: "geometric mean over the programs",
+    };
+  }
+  return {
+    runs: data.runs, series: data.series, changes: data.changes,
+    items: data.workloads.map((w) => ({ name: w.name, title: w.title, note: w.ours ? "ours" : "" })),
+    columns: (run) => workloadColumns(run), itemLabel: "Each workload", empty: "No runs have been recorded yet. The chart fills in once the nightly runs start.",
+    smallColor: (sr) => SIZE_COLORS[sr.size] || "var(--ink)", smallLabel: (name, sr) => `${name} at ${sr.size}${sr.way === "fused" ? ", fused" : ""}`,
+    smallLegend: (series) => [...new Set(series.map((sr) => sr.size))].map((size) => ({ color: SIZE_COLORS[size], label: `size ${size}` })),
+    markLegend: "dashed: a merge with a release note",
+    aria: `Geometric mean of the workloads' speedups at size ${data.headline_size} against date, per machine`,
+    what: `geometric mean at size ${data.headline_size}`,
+  };
 }
 
 export default async function mount(el) {
   const data = await loadData("history");
   const repo = el.dataset.repo || "";
-  if (!data.runs.length) {
-    el.append(h("p", { class: "w-note" }, "No runs have been recorded yet. The chart fills in once the nightly runs start."));
+  const fig = figureOf(data, el.dataset.set || "workloads");
+  if (!fig.runs.length) {
+    el.append(h("p", { class: "w-note" }, fig.empty));
     return;
   }
-  const runs = data.runs;
+  const runs = fig.runs;
   const cpu = Object.fromEntries(data.machines.map((m) => [m.slug, m.cpu]));
   const color = Object.fromEntries(data.machines.map((m, i) => [m.slug, MACHINE_COLORS[i % MACHINE_COLORS.length]]));
   const withRuns = (sr, label, c) => ({ ...sr, label, color: c, runs });
-  const headline = data.series.filter((sr) => sr.workload === null)
-    .map((sr) => withRuns(sr, cpu[sr.machine], color[sr.machine]));
+  const headline = fig.series.filter((sr) => sr.workload === null)
+    .map((sr) => withRuns(sr, `${cpu[sr.machine]}, ${sr.way}`, color[sr.machine]));
+  const hasFused = fig.series.some((sr) => sr.way === "fused");
 
   let selected = runs[runs.length - 1].id;
   let machine = runs[selected].machine;
@@ -241,10 +308,12 @@ export default async function mount(el) {
 
   function showRun(id, hoverOnly = false) {
     const run = runs[id];
-    const head = headline.find((sr) => sr.machine === run.machine);
-    const value = head && head.groups.flatMap((g) => g.runs).find((r) => r[0] === id);
+    const means = headline.filter((sr) => sr.machine === run.machine).map((sr) => {
+      const value = sr.groups.flatMap((g) => g.runs).find((r) => r[0] === id);
+      return value ? `${fmtX(value[1])} ${sr.way}` : null;
+    }).filter(Boolean);
     read.replaceChildren(h("b", {}, cpu[run.machine]), `, commit ${run.commit}, run of ${fmtWhen(run.recorded_at)}: `,
-      value ? h("b", {}, `${fmtX(value[1])} `) : "", value ? `geometric mean at size ${data.headline_size}. ` : "",
+      means.length ? h("b", {}, `${means.join(", ")} `) : "", means.length ? `(${fig.what}). ` : "",
       `NumPy ${run.numpy}, Python ${run.python}, hotkernels ${run.hotkernels}. Load average ${run.load_average} at the start, ${run.load_average_end} at the end${run.busy ? ": the machine was in use" : ""}.`
       + (run.source !== "nightly" ? ` A ${run.source} run.` : ""));
     if (hoverOnly) return;
@@ -257,29 +326,29 @@ export default async function mount(el) {
     const link = (c) => (repo ? h("a", { href: `${repo}/pull/${c.pull_request}` }, `#${c.pull_request}`) : `#${c.pull_request}`);
     const line = (c) => [link(c), ` (${c.kind}), merged ${fmtWhen(c.date)}: `, h("span", { html: c.note })];
     read.replaceChildren(...(group.length === 1 ? line(group[0])
-      : [h("b", {}, `${group.length} merges with a release note:`), h("ul", { class: "hs-notes" }, group.map((c) => h("li", {}, line(c))))]));
+      : [h("b", {}, `${group.length} merges:`), h("ul", { class: "hs-notes" }, group.map((c) => h("li", {}, line(c))))]));
   }
 
   function drawBig() {
     stage.replaceChildren(chart(BIG, headline, {
-      changes: marks === "on" ? data.changes : [], labels: true, selected, onRun: showRun, onChange: showChange,
-      aria: `Geometric mean of the workloads' speedups at size ${data.headline_size} against date, per machine`,
+      changes: marks === "on" ? fig.changes : [], labels: true, selected, onRun: showRun, onChange: showChange, aria: fig.aria,
     }));
   }
 
   function drawSmall() {
-    grid.replaceChildren(...data.workloads.map((w) => {
-      const series = data.series.filter((sr) => sr.workload === w.name && sr.machine === machine)
-        .map((sr) => withRuns(sr, `${w.name} at ${sr.size}`, SIZE_COLORS[sr.size] || "var(--ink)"));
+    grid.replaceChildren(...fig.items.map((item) => {
+      const series = fig.series.filter((sr) => sr.workload === item.name && sr.machine === machine)
+        .map((sr) => withRuns(sr, fig.smallLabel(item.name, sr), fig.smallColor(sr)));
       if (!series.length) return null;
-      return h("div", {}, h("h4", {}, w.name, w.ours ? h("small", {}, " (ours)") : ""),
-        chart(SMALL, series, { changes: marks === "on" ? data.changes : [], selected, onRun: showRun, onChange: showChange,
-          aria: `${w.name}: speedup against date at sizes ${series.map((sr) => sr.size).join(" and ")}` }));
+      return h("div", {}, h("h4", { title: item.title }, item.name, item.note ? h("small", {}, ` (${item.note})`) : ""),
+        chart(SMALL, series, { changes: marks === "on" ? fig.changes : [], selected, onRun: showRun, onChange: showChange,
+          aria: `${item.name}: speedup against date, ${series.map((sr) => sr.label).join(" and ")}` }));
     }).filter(Boolean));
   }
 
   function drawTable() {
-    table.replaceChildren(runTable(runs[selected], sortState, (key) => {
+    const run = runs[selected];
+    table.replaceChildren(runTable(run, fig.columns(run), sortState, (key) => {
       sortState = { key, dir: sortState.key === key && sortState.dir === "ascending" ? "descending" : "ascending" };
       drawTable();
     }));
@@ -287,20 +356,21 @@ export default async function mount(el) {
 
   function drawAll() { drawBig(); drawSmall(); drawTable(); }
 
-  const sizes = [...new Set(data.series.filter((sr) => sr.workload).map((sr) => sr.size))];
+  const smallSeries = fig.series.filter((sr) => sr.workload !== null);
   // The DOM's own append writes a null child as the text "null", so absent parts are left out first.
   el.append(...[
     h("div", { class: "w-controls" },
       seg([{ value: "on", label: "Mark merges" }, { value: "off", label: "No marks" }], marks, (v) => { marks = v; drawBig(); drawSmall(); })),
     stage,
     h("div", { class: "w-legend" },
-      headline.map((sr) => h("span", {}, h("i", { style: `background:${sr.color}` }), sr.label)),
-      h("span", {}, "hollow dot: machine in use"), h("span", {}, "band: runs of one commit"), h("span", {}, "dashed: a merge with a release note")),
+      headline.filter((sr) => sr.way !== "fused").map((sr) => h("span", {}, h("i", { style: `background:${sr.color}` }), cpu[sr.machine])),
+      hasFused ? h("span", {}, "dashed line, square dot: fused by the lazy layer") : null,
+      h("span", {}, "hollow dot: machine in use"), h("span", {}, "band: runs of one commit"), h("span", {}, fig.markLegend)),
     read,
     table,
-    h("h4", { class: "w-label", style: "margin-top:1.6rem" }, "Each workload"),
+    h("h4", { class: "w-label", style: "margin-top:1.6rem" }, fig.itemLabel),
     machineSeg ? h("div", { class: "w-controls" }, machineSeg) : null,
-    h("div", { class: "w-legend" }, sizes.map((size) => h("span", {}, h("i", { style: `background:${SIZE_COLORS[size]}` }), `size ${size}`))),
+    h("div", { class: "w-legend" }, fig.smallLegend(smallSeries).map((l) => h("span", {}, h("i", { style: `background:${l.color}` }), l.label))),
     grid,
     h("p", { class: "w-note" }, `${fmtN(runs.length)} runs, read from ${data.ref} when this site was built.`),
   ].filter(Boolean));

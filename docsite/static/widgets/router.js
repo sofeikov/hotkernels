@@ -21,6 +21,8 @@ const LANE_MAX_N = 16384;
 const SHORT_LOOP_MAX_N = 4096;
 // Fewest elements the stable argsort kernels take (ARGSORT_MIN_N in hook_method.c).
 const ARGSORT_MIN_N = 256;
+// Most columns the short-row sorts take (SORT_ROWS_MAX_COLS in sort_rows.c).
+const SORT_ROWS_MAX_COLS = 16;
 // Fewest elements the in-place loops take, and their size,
 // by element type (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
 const INPLACE_MIN_N = { float64: 131072, float32: 65536 };
@@ -46,6 +48,9 @@ const C_KERNELS = {
   cast_u8_f32: "ARM64", compress_i16: "ARM64", compress_u8: "ARM64", isin_i32: "ARM64", maskfill_f32: "ARM64",
   argsort_f64: "both", argsort_i64: "both", argsort_u64: "both",
   nanmean_cols_f64: "both", nanstd_cols_f64: "both", nanmin_cols_f64: "x86-64", nanmax_cols_f64: "x86-64",
+  searchsorted_f32: "x86-64", searchsorted_right_f32: "x86-64",
+  fmin_reduce_f64: "x86-64", maximum_reduce_f64: "x86-64", minimum_reduce_f64: "x86-64",
+  fmax_reduce_f32: "x86-64", fmin_reduce_f32: "x86-64", cummax_f64: "x86-64",
 };
 
 // What can serve a call.
@@ -79,6 +84,10 @@ const SCATTER_INDEX = { label: "Positions", options: [{ label: "all in range", o
 const SCATTER_DETOUR = "about 1 ns, and with a position out of range the read of the index up to it";
 const SCATTER_GIVEN = "the index is a plain, aligned np.intp (int64) array in C order, and v an array of x's exact type with one value per position, or a number x[mask] = v takes for x's type (not for the unsigned types); none of the three shares memory with another";
 const LANE_GIVEN = ["no keyword but out, which is the first input itself or an array clear of the inputs"];
+const SORT_ROWS_GIVEN = [
+  "axis left out, or the number 1 or -1; no order; kind left out or one of NumPy's four names in full, or stable=True or False",
+  "a float64 row holding a NaN or zeros of both signs is sorted by NumPy inside the call: the order of those is its own",
+];
 
 function check(label, ok) {
   return { label, ok };
@@ -110,6 +119,40 @@ function slotStage(via, rows = false) {
     hook: "slot", via, note: SLOT_NOTE, applies: (c) => c.type.k !== undefined,
     checks: () => [check(`a run of any length: the kernel runs without the interpreter lock, as NumPy's own loop does, and is faster than it on short runs too`, true)],
     serve: (c) => kernel(c.type.k, rows ? "once per row" : ""),
+  };
+}
+
+// A float64 comparison: hook_ufunc.c call_lane; below it hook_loop.c, the
+// loops of the six comparisons, ARM64 only (HK_COMPARE_LOOP). The lane calls
+// the loop NumPy would run, which on Apple Silicon is the binding's, so a
+// small call ends there too.
+//   code         the statement
+//   laneLayout   how the lane's layout check reads
+//   laneGiven    the lane's other conditions, shown as met
+//   via          what NumPy does between the lane and the loop
+//   loopLayout   the loop's checks of the operands' steps, which the layout decides
+function compareStatement(code, laneLayout, laneGiven, via, loopLayout) {
+  const loopServe = (c) => builtin(c.type.compare, "16 elements at a time");
+  return {
+    family: ELEM, code, array: "x", plainText: code.includes("y") ? "x and y are exactly ndarrays, not subclasses" : undefined,
+    detour: "3 to 4 ns",
+    types: [T("float64", LANE, { compare: "less_f64" }), T("float32", LANE), OTHER],
+    typeText: code.includes("y") ? "x and y share an element type the lane takes: here float64 or float32" : "NumPy's loop needs no conversion of x: float64 and float32 compare with a Python float as they are",
+    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
+    path: [
+      { hook: "ufunc", checks: (c) => common(c, { layout: laneLayout,
+        size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
+        given: laneGiven }),
+        serve: (c) => (c.type.compare && c.extra.arm ? builtin(c.type.compare, "called by the lane as the loop NumPy would run") : LANE) },
+      { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.compare),
+        via: `The lane passes the call on. ${via}`,
+        checks: (c) => [
+          ...loopLayout.map((label) => check(label, c.layoutOk)),
+          check("the output steps by one byte and shares no byte with an input", true),
+          check("an Apple Silicon machine: on x86-64 the loop is not built, and NumPy's runs at the speed of memory", Boolean(c.extra.arm)),
+        ],
+        serve: loopServe },
+    ],
   };
 }
 
@@ -256,12 +299,12 @@ const STATEMENTS = [
         checks: (c) => common(c, { layout: NONZERO_LAYOUT, given: ["no arguments reach the method", MASK_CLEAN] }) },
     ],
   },
-  { // hook_function.c call_where, try_where; int64 moves through the float64 kernel as bit patterns.
+  { // hook_function.c call_where, try_where, where_scalar_for; int64 moves through the float64 kernel as bit patterns.
     family: MASKS, code: "np.where(mask, a, b)", array: "a",
-    types: [T("float64", kernel("where_f64")), T("int64", kernel("where_f64", "as bit patterns")), OTHER],
-    typeText: "a and b are both float64 or both int64",
+    types: [T("float64", kernel("where_f64")), T("int64", kernel("where_f64", "as bit patterns")), T("float32", kernel("where_f32")), OTHER],
+    typeText: "a and b are both float64, both int64 or both float32",
     path: [
-      { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask, a and b are contiguous and of one shape, of any number of dimensions", given: ["mask is a plain boolean ndarray; for float64 one of a and b may be a single number instead", MASK_CLEAN] }) },
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask, a and b are contiguous and of one shape, of any number of dimensions", given: ["mask is a plain boolean ndarray; one of a and b may be a single number instead that keeps the result's type: a Python float or int (for int64 one that fits it, for float32 one that does not overflow it), or a NumPy scalar of the array's own type", MASK_CLEAN] }) },
     ],
   },
   { // hook_method.c method_any and hk_try_any_rows; np.any(m, axis=1) has a function hook of its own.
@@ -386,12 +429,12 @@ const STATEMENTS = [
   },
   { // hook_method.c method_searchsorted; each side has a kernel of its own.
     family: SEARCH, code: "np.searchsorted(a, v)", array: "a",
-    types: [T("float64", null, { k: "searchsorted_f64", right: "searchsorted_right_f64" }), T("int64", null, { k: "searchsorted_i64", right: "searchsorted_right_i64" }), OTHER],
-    typeText: "elements are float64 or int64",
+    types: [T("float64", null, { k: "searchsorted_f64", right: "searchsorted_right_f64" }), T("float32", null, { k: "searchsorted_f32", right: "searchsorted_right_f32" }), T("int64", null, { k: "searchsorted_i64", right: "searchsorted_right_i64" }), OTHER],
+    typeText: "elements are float64, float32 or int64",
     extra: { label: "Side", options: [{ label: "left", ok: true }, { label: "right", ok: true, right: true }] },
     path: [
       { hook: "method", via: "np.searchsorted(a, v) is a Python function that calls a.searchsorted(v). np.digitize(x, bins) calls np.searchsorted when its bins increase.",
-        checks: (c) => common(c, { layout: "a is one-dimensional and contiguous", given: ["v is an array of a's element type (a float64 a also takes float32), or a single number; no sorter"] }),
+        checks: (c) => common(c, { layout: "a is one-dimensional and contiguous", given: ["v is an array of a's element type (a float64 a also takes float32), or a single number (for a float32 a, an np.float32: NumPy compares a Python float in float64); no sorter"] }),
         serve: (c) => kernel(c.extra.right ? c.type.right : c.type.k) },
     ],
   },
@@ -415,6 +458,35 @@ const STATEMENTS = [
           given: ["no order or descending; axis left out, 0 or -1", "the memory it borrows, 32 bytes an element, can be had; an array already sorted is answered without sorting"] }) },
     ],
   },
+  { // hook_function.c call_sort, hook_method.c method_sort; the loops and their rules in sort_rows.c.
+    family: SEARCH, code: "np.sort(m, axis=1)", array: "m", sizes: false,
+    types: [T("float64", builtin("sort_rows_f64", "a sorting network per row")), T("int64", builtin("sort_rows_i64", "a sorting network per row")), OTHER],
+    typeText: "elements are float64 or int64",
+    extra: { label: "Columns", options: [{ label: "1 to 16", ok: true }, { label: "17 or more", ok: false }], check: `m has 1 to ${SORT_ROWS_MAX_COLS} columns` },
+    path: [
+      { hook: "function", skips: true,
+        checks: (c) => common(c, { layout: "m is two-dimensional, in C order and aligned, with at least one row", given: SORT_ROWS_GIVEN }) },
+      { hook: "method", via: "The hook passes the call on. NumPy's np.sort copies m, in C order when m is in no other order, and calls the copy's sort method.",
+        checks: (c) => [
+          check(`the copy is exactly an ndarray, not a subclass`, c.plain),
+          check(c.statement.typeText, c.typeOk),
+          check("the copy is two-dimensional, in C order and aligned: a strided m gives such a copy, a Fortran-ordered one does not", true),
+          ...SORT_ROWS_GIVEN.map((label) => check(label, true)),
+          check(c.statement.extra.check, c.extra.ok),
+        ] },
+    ],
+  },
+  { // hook_method.c method_argsort and try_argsort_rows; the loops and their rules in sort_rows.c.
+    family: SEARCH, code: "np.argsort(m, axis=1)", array: "m", sizes: false,
+    types: [T("float64", builtin("argsort_rows_f64", "four rows at a time, by counting")), T("int64", builtin("argsort_rows_i64", "four rows at a time, by counting")), OTHER],
+    typeText: "elements are float64 or int64",
+    extra: { label: "Columns", options: [{ label: "1 to 16", ok: true }, { label: "17 or more", ok: false }], check: `m has 1 to ${SORT_ROWS_MAX_COLS} columns` },
+    path: [
+      { hook: "method", via: "np.argsort(m, axis=1) is a Python function that calls m.argsort(axis=1).",
+        checks: (c) => common(c, { layout: "m is two-dimensional, in C order and aligned, with at least one row",
+          given: [...SORT_ROWS_GIVEN.slice(0, 1), "equal elements keep their order, NumPy's for the stable kinds, and for the default kind on ARM64; elsewhere a row with equal elements is argsorted by NumPy inside the call"] }) },
+    ],
+  },
   { // hook_method.c method_accumulate, the ufunc type's method.
     family: ACC, code: "np.fmax.accumulate(x)", array: "x",
     types: [T("int64", kernel("cummax_i64")),
@@ -425,9 +497,11 @@ const STATEMENTS = [
         checks: (c) => common(c, { layout: "x is one-dimensional and contiguous, with at least one element", given: ["no dtype or out; axis left out, 0 or -1"] }) },
     ],
   },
-  { // hook_method.c method_accumulate; float64 maximum carries a NaN forward, which no kernel does.
+  { // hook_method.c method_accumulate; float64 maximum carries a NaN forward, as cummax_f64 does.
     family: ACC, code: "np.maximum.accumulate(x)", array: "x",
-    types: [T("int64", kernel("cummax_i64")), OTHER], typeText: "elements are int64 (on float64 np.maximum carries a NaN forward, which no kernel does)",
+    types: [T("int64", kernel("cummax_i64")),
+      T("float64", kernel("cummax_f64"), { given: ["x holds no signalling NaN, no negative zero, and NaNs of one bit pattern only (it is read once to check)"] }), OTHER],
+    typeText: "elements are int64 or float64",
     path: [
       { hook: "method", note: "accumulate is a method of the ufunc type, which every ufunc shares: the hook tells np.maximum from the others by the object it is called on.",
         checks: (c) => common(c, { layout: "x is one-dimensional and contiguous, with at least one element", given: ["no dtype or out; axis left out, 0 or -1"] }) },
@@ -444,11 +518,38 @@ const STATEMENTS = [
   },
   { // hook_method.c method_reduceat, the ufunc type's method.
     family: ACC, code: "np.fmax.reduceat(x, starts)", array: "x",
-    types: [T("float64", kernel("fmax_reduce_f64", "once per run")), OTHER], typeText: "elements are float64",
+    types: [T("float64", kernel("fmax_reduce_f64", "once per run")), T("float32", kernel("fmax_reduce_f32", "once per run")), OTHER], typeText: "elements are float64 or float32",
     path: [
       { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.fmax from the others by the object it is called on.",
         checks: (c) => common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
-          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)"] }) },
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run is all NaN while x holds NaNs of two bit patterns (read after the runs)"] }) },
+    ],
+  },
+  { // hook_method.c method_reduceat, the ufunc type's method.
+    family: ACC, code: "np.fmin.reduceat(x, starts)", array: "x",
+    types: [T("float64", kernel("fmin_reduce_f64", "once per run")), T("float32", kernel("fmin_reduce_f32", "once per run")), OTHER], typeText: "elements are float64 or float32",
+    path: [
+      { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.fmin from the others by the object it is called on.",
+        checks: (c) => common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run is all NaN while x holds NaNs of two bit patterns (read after the runs)"] }) },
+    ],
+  },
+  { // hook_method.c method_reduceat, the ufunc type's method.
+    family: ACC, code: "np.maximum.reduceat(x, starts)", array: "x",
+    types: [T("float64", kernel("maximum_reduce_f64", "once per run")), OTHER], typeText: "elements are float64",
+    path: [
+      { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.maximum from the others by the object it is called on.",
+        checks: (c) => common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }) },
+    ],
+  },
+  { // hook_method.c method_reduceat, the ufunc type's method.
+    family: ACC, code: "np.minimum.reduceat(x, starts)", array: "x",
+    types: [T("float64", kernel("minimum_reduce_f64", "once per run")), OTHER], typeText: "elements are float64",
+    path: [
+      { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.minimum from the others by the object it is called on.",
+        checks: (c) => common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }) },
     ],
   },
   { // hook_ufunc.c call_lane.
@@ -510,6 +611,38 @@ const STATEMENTS = [
           check("an Apple Silicon machine: on x86-64 the loop is not built", Boolean(c.extra.arm)),
         ],
         serve: (c) => builtin(c.type.inplace, "prefetching the output for a store") },
+    ],
+  },
+  compareStatement("x < 0.5", "x is contiguous (any shape)",
+    ["the number is a Python float or int, or a NumPy number of x's type, and converts to x's type exactly", ...LANE_GIVEN],
+    "NumPy runs its less ufunc, which calls its loop for two float64 inputs and a bool output, the number an operand that steps by zero bytes.",
+    ["x steps by 8 bytes: contiguous along the loop", "the number steps by zero bytes"]),
+  compareStatement("x < y", "x and y are contiguous and of one shape, or y is a row of x",
+    LANE_GIVEN,
+    "NumPy runs its less ufunc, which calls its loop for two float64 inputs and a bool output.",
+    ["x and y step by 8 bytes along the loop, or one of them by zero (a row or column broadcast along it)"]),
+  { // hook_ufunc.c call_lane; below it hook_loop.c loop_remainder_f64, ARM64 only (docs/remainder-design.md).
+    family: ELEM, code: "x % 180.0", array: "x", detour: "3 to 4 ns",
+    types: [T("float64", LANE, { remainder: "remainder_f64" }), T("float32", LANE), OTHER],
+    typeText: "NumPy's loop needs no conversion of x: float64 and float32 take a Python float as they are",
+    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
+    path: [
+      { hook: "ufunc", checks: (c) => common(c, { layout: "x is contiguous (any shape)",
+        size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
+        given: ["the number is a Python float or int, or a NumPy number of x's type, and converts to x's type exactly", ...LANE_GIVEN] }),
+        // On Apple Silicon the loop the lane calls for float64 is the binding's own.
+        serve: (c) => (c.type.remainder && c.extra.arm
+          ? builtin(c.type.remainder, "called by the lane as NumPy's float64 remainder loop")
+          : LANE) },
+      { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.remainder),
+        via: "The lane passes the call on. NumPy runs its remainder ufunc, which calls its loop for float64 with the number as an operand that steps by zero bytes.",
+        checks: (c) => [
+          check("x and the output step by 8 bytes: contiguous", c.layoutOk),
+          check("the number steps by zero bytes, is finite and not zero, and is not inside the output", true),
+          check("the output is x itself, or shares no memory with it", true),
+          check("an Apple Silicon machine: on x86-64 the loop is not built", Boolean(c.extra.arm)),
+        ],
+        serve: (c) => builtin(c.type.remainder, "a division and a fused multiply-add for two elements at a time") },
     ],
   },
   { // hook_bottleneck.c call_nanmean and the column kernels.

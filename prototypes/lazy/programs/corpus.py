@@ -1,8 +1,12 @@
 """The programs fusion is studied on: each can be run with NumPy or with the lazy stand-in for it.
 
-Twenty-seven programs, twenty-six of which run eagerly as well and are timed
+Twenty-nine programs, twenty-eight of which run eagerly as well and are timed
 four ways. Three are this directory's examples, three are published
-benchmarks copied unchanged into `vendor/`, and the rest are every program
+benchmarks copied unchanged into `vendor/`, two are simulations on grids of
+39,204 and 65,536 elements written here after published code (the Gray-Scott
+model of Rougier's *From Python to Numpy* and the wave equation of Langtangen
+and Linge), added for issue 311 so that the corpus has arrays between 32,768
+and 100,000 elements, where the limit of fusion is set, and the rest are every program
 the repository times with and without `hotkernels.install()`: the ten
 applications of `delivery/apps/` (the three Veros routines count one each)
 and the nine workloads of `delivery/workloads/`. One of the examples,
@@ -40,7 +44,7 @@ import numpy
 from delivery import apps as applications
 from delivery import workloads
 from delivery.apps import min_char_rnn, mlp_train, particle_filter, veros_ocean
-from prototypes.lazy.programs import attention, monitor, regression
+from prototypes.lazy.programs import attention, gray_scott, monitor, regression, wave
 from prototypes.lazy.programs.vendor.npbench import cavity_flow_numpy, hdiff_numpy
 
 # The two sizes every program has.
@@ -71,6 +75,17 @@ OPTIONS = {SMALL: 4_096, LARGE: 2_000_000}
 # Black-Scholes: the ranges prices, strikes and maturities are drawn from, and the two rates, as dpbench has them.
 PRICE_RANGE, STRIKE_RANGE, MATURITY_RANGE = (10.0, 50.0), (10.0, 50.0), (1.0, 2.0)
 RISK_FREE, VOLATILITY = 0.1, 0.2
+# Gray-Scott reaction and diffusion: (cells along a side inside the border, steps) by size. 256 × 256 is the book's
+# grid: every array the loop computes has 65,536 elements, between the limits of fusion tried for issue 311.
+GRAY_SCOTT = {SMALL: (256, 20), LARGE: (256, 200)}
+# Its start, as the book sets it: the first chemical everywhere and a square of both in the middle, this many cells
+# from the centre each way, with this much uniform noise added inside the border.
+GRAY_SCOTT_SQUARE, GRAY_SCOTT_U, GRAY_SCOTT_V, GRAY_SCOTT_NOISE = 20, (0.50, 0.25), (1.0, 0.0), 0.05
+# The wave equation: (points along a side, edges included, steps after the first) by size. Its arrays inside the
+# edges have 198 × 198 = 39,204 elements, between the limits of fusion tried for issue 311.
+WAVE = {SMALL: (200, 20), LARGE: (200, 500)}
+# The wave's start: a Gaussian bump at the middle of the unit square, this wide.
+WAVE_WIDTH = 0.05
 # The line of `min-char-rnn.py` that says what `np` is: the lazy run takes it out and supplies the stand-in.
 RNN_IMPORT = (r"^import numpy as np$", "", "the module is supplied by the caller")
 # The routines of the Veros ocean model, by the short name used here.
@@ -382,6 +397,54 @@ def _run_options(np: Any, inputs: tuple) -> Any:
     return call, put
 
 
+def _gray_scott_data(size: str) -> tuple:
+    """Set the two fields of the Gray-Scott model as the book does, with this corpus's seed.
+
+    Args:
+        size: SMALL or LARGE.
+
+    Returns:
+        (the first field, the second, steps), each field (n + 2) × (n + 2).
+    """
+    n, steps = GRAY_SCOTT[size]
+    rng = numpy.random.default_rng(SEED)
+    (square_u, square_v), (rest_u, rest_v) = GRAY_SCOTT_U, GRAY_SCOTT_V
+    U, V = numpy.zeros((n + 2, n + 2)), numpy.zeros((n + 2, n + 2))
+    U[1:-1, 1:-1], V[1:-1, 1:-1] = rest_u, rest_v
+    middle = slice(n // 2 - GRAY_SCOTT_SQUARE, n // 2 + GRAY_SCOTT_SQUARE)
+    U[middle, middle], V[middle, middle] = square_u, square_v
+    U[1:-1, 1:-1] += GRAY_SCOTT_NOISE * rng.uniform(-1, +1, (n, n))
+    V[1:-1, 1:-1] += GRAY_SCOTT_NOISE * rng.uniform(-1, +1, (n, n))
+    return U, V, steps
+
+
+def _run_gray_scott(np: Any, inputs: tuple) -> Any:
+    """Run the Gray-Scott model on copies of its two fields, which it writes into, and return them."""
+    u_field, v_field, steps = inputs
+    return gray_scott.simulate(np, np.array(u_field), np.array(v_field), steps)
+
+
+def _wave_data(size: str) -> tuple:
+    """Set a Gaussian bump at rest in the middle of the unit square, its edges zero.
+
+    Args:
+        size: SMALL or LARGE.
+
+    Returns:
+        (the field at time zero, the distance between two points, steps after the first).
+    """
+    points, steps = WAVE[size]
+    x = numpy.linspace(0.0, 1.0, points)
+    field = numpy.exp(-((x[:, None] - 0.5) ** 2 + (x[None, :] - 0.5) ** 2) / (2 * WAVE_WIDTH ** 2))
+    field[0, :] = field[-1, :] = field[:, 0] = field[:, -1] = 0.0
+    return field, x[1] - x[0], steps
+
+
+def _run_wave(np: Any, inputs: tuple) -> Any:
+    """Run the wave equation from its start and return the last field."""
+    return wave.solve(np, *inputs)
+
+
 # Applications given plain `ndarray`s whatever module they run with. scikit-image's `regionprops_table` asks
 # `np.isscalar` of the mean of an image it was handed, with its own `numpy`, whose function looks at the type of
 # its argument; for a lazy image that mean is a lazy array without dimensions, not a number, and the library
@@ -512,6 +575,11 @@ def programs() -> list[Program]:
         Program("black_scholes", "Black-Scholes option pricing (dpbench)", vendor + "dpbench/black_scholes_numpy.py",
                 _options_data, _run_options, {size: f"{count:,} options" for size, count in OPTIONS.items()},
                 requires=(SCIPY,)),
+        Program("gray_scott", "Gray-Scott reaction and diffusion (From Python to Numpy)", here + "gray_scott.py",
+                _gray_scott_data, _run_gray_scott,
+                _described(GRAY_SCOTT, "a grid of {0:,} × {0:,} inside a border, {1} steps")),
+        Program("wave", "The wave equation in two dimensions (Langtangen and Linge)", here + "wave.py",
+                _wave_data, _run_wave, _described(WAVE, "a grid of {0} × {0}, {1} steps")),
         *(_application(name) for name in APPLICATIONS),
         *(_workload(workload) for workload in workloads.load()),
     ]

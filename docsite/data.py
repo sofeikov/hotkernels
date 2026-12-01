@@ -366,16 +366,15 @@ def python_at(timings: dict, n: int) -> list[dict]:
             for row in timings["rows"] if row["kernel"] and row["n"] == n]
 
 
-def _history_run(index: int, run: H.Run) -> dict:
-    """Describe one recorded run for the history figure.
+def _run_meta(index: int, run: H.Run) -> dict:
+    """Describe what any recorded run, of the workloads or of the fusion corpus, says about itself.
 
     Args:
         index: The run's position in time order, by which the series refer to it.
         run: The run.
 
     Returns:
-        What the night's table shows, with the run's versions and load, and
-        placed_at: where the run sits on the time axis.
+        The run's id, machine, commit, dates, versions and load, and placed_at: where it sits on the time axis.
     """
     meta = run.meta
     return {
@@ -384,11 +383,65 @@ def _history_run(index: int, run: H.Run) -> dict:
         "placed_at": run.placed_at.isoformat(), "source": meta["source"],
         "numpy": meta["numpy"], "python": meta["python"], "hotkernels": meta["hotkernels"],
         "load_average": meta.get("load_average"), "load_average_end": meta.get("load_average_end"), "busy": run.busy,
-        "rows": [{"workload": r["workload"], "size": r["size"], "identical": r["identical"],
-                  "numpy_ns": r["numpy_ns"], "hotkernels_ns": r["hotkernels_ns"], "speedup": r["speedup"],
-                  "calls": sum(c["calls"] for c in r["counts"]),
-                  "left": sum(c["left_to_numpy"] for c in r["counts"])} for r in run.rows],
     }
+
+
+def _fused_of(row: dict, fusion: H.Run | None) -> dict:
+    """Give a workloads row the fused figures of its workload from the fusion run made after it, if any.
+
+    Args:
+        row: A row of a workloads run, as the history file has it.
+        fusion: The fusion run the workloads run is paired with, or None.
+
+    Returns:
+        fused_ns, the fused time, and fused_speedup, NumPy's time over it, both from the fusion run; None for a
+        row at another size than the corpus runs a workload at, or with no fusion run that timed it.
+    """
+    timed = fusion.program(row["workload"]) if fusion and row["size"] == H.HEADLINE_SIZE else None
+    return {"fused_ns": timed["fused_ns"] if timed else None,
+            "fused_speedup": H.fusion_speedup(timed, H.FUSED) if timed else None}
+
+
+def _history_run(index: int, run: H.Run, fusion: H.Run | None = None) -> dict:
+    """Describe one recorded run for the history figure.
+
+    Args:
+        index: The run's position in time order, by which the series refer to it.
+        run: The run.
+        fusion: The fusion run made after it the same night, if any, for the fused column of its table.
+
+    Returns:
+        What the night's table shows, with the run's versions and load, and
+        placed_at: where the run sits on the time axis.
+    """
+    return {**_run_meta(index, run), "fusion_commit": fusion.commit[:H.SHORT_COMMIT] if fusion else None,
+            "rows": [{"workload": r["workload"], "size": r["size"], "identical": r["identical"],
+                      "numpy_ns": r["numpy_ns"], "hotkernels_ns": r["hotkernels_ns"], "speedup": r["speedup"],
+                      "calls": sum(c["calls"] for c in r["counts"]),
+                      "left": sum(c["left_to_numpy"] for c in r["counts"]), **_fused_of(r, fusion)} for r in run.rows]}
+
+
+def _fusion_run(index: int, run: H.Run) -> dict:
+    """Describe one recorded run of the fusion corpus for the history figure.
+
+    Args:
+        index: The run's position in time order, by which the series refer to it.
+        run: The run.
+
+    Returns:
+        What the night's table shows: per program its four times, whether its results were identical, and the
+        speedups installed and fused; with the run's versions and load.
+    """
+    def speedup(row: dict, way: str) -> float | None:
+        """Return NumPy's time over the time one way, or None for a program not timed."""
+        return H.fusion_speedup(row, way) if row["identical"] and row[f"{way}_ns"] else None
+
+    return {**_run_meta(index, run), "core": run.meta.get("core"), "fused_kernels": run.meta.get("fused_kernels"),
+            "rows": [{"program": r["program"], "identical": r["identical"], "numpy_ns": r["numpy_ns"],
+                      "installed_ns": r["installed_ns"], "fused_ns": r["fused_ns"],
+                      "installed": speedup(r, H.INSTALLED), "fused": speedup(r, H.FUSED),
+                      "gain": r["installed_ns"] / r["fused_ns"] if r["identical"] and r["fused_ns"] else None}
+                     for r in run.rows]}
 
 
 def _history_series(series: H.Series, ids: dict[str, int]) -> dict:
@@ -399,47 +452,94 @@ def _history_series(series: H.Series, ids: dict[str, int]) -> dict:
         ids: Each run's id, by the path of its file.
 
     Returns:
-        The machine, workload (None for the headline) and size, and per group
-        of runs of one commit: its date, the median speedup, whether it follows
-        a break, and (run id, speedup) for each run.
+        The machine, workload or program (None for a headline), size and way
+        (installed or fused), and per group of runs of one commit: its date,
+        the median speedup, whether it follows a break, and (run id, speedup)
+        for each run.
     """
     return {
-        "machine": series.machine, "workload": series.workload, "size": series.size,
+        "machine": series.machine, "workload": series.workload, "size": series.size, "way": series.way,
         "groups": [{"commit": g.commit[:H.SHORT_COMMIT], "date": g.commit_date.isoformat(), "value": g.value,
                     "break": g.break_before, "runs": [[ids[run.path], speedup] for run, speedup in g.points]}
                    for g in series.groups],
     }
 
 
+def _changes(changes: list[H.Change], inline: Callable[[str], str]) -> list[dict]:
+    """Describe the merges marked on a chart.
+
+    Args:
+        changes: The merges, as `history.changes` finds them.
+        inline: Renders one line of Markdown to HTML, for the release notes and the titles.
+
+    Returns:
+        Per merge: the short commit, its date, the pull request's number, the kind and the note as HTML.
+    """
+    return [{"commit": c.commit[:H.SHORT_COMMIT], "date": c.date.isoformat(), "pull_request": c.pull_request,
+             "kind": c.kind, "note": inline(c.note)} for c in changes]
+
+
+def _fusion(runs: list[H.Run], machines: list[str], inline: Callable[[str], str]) -> dict:
+    """Describe the fusion corpus's runs for the second chart of the history page.
+
+    Args:
+        runs: The fusion runs, in time order.
+        machines: Every machine with a run of either kind, in the order of their colours.
+        inline: Renders one line of Markdown to HTML.
+
+    Returns:
+        The runs, the programs, the series (per machine a headline installed and one fused, and the same per
+        program), and the merges that changed the package or the lazy layer.
+    """
+    ids = {run.path: index for index, run in enumerate(runs)}
+    programs = {r["program"]: (r["title"], r["described"]) for run in runs for r in run.rows}
+    series = [H.fusion_headline_series(runs, m, way) for m in machines for way in (H.INSTALLED, H.FUSED)]
+    series += [H.program_series(runs, m, name, way) for m in machines for name in programs
+               for way in (H.INSTALLED, H.FUSED)]
+    return {
+        "programs": [{"name": name, "title": title, "described": described}
+                     for name, (title, described) in programs.items()],
+        "runs": [_fusion_run(index, run) for index, run in enumerate(runs)],
+        "series": [_history_series(s, ids) for s in series if s.groups],
+        "changes": _changes(H.changes(runs, layer=True), inline),
+    }
+
+
 def history(inline: Callable[[str], str]) -> dict:
-    """Read the workloads' recorded runs and the merges between them, for the history page.
+    """Read the recorded runs and the merges between them, for the history page.
 
     Args:
         inline: Renders one line of Markdown to HTML, for the release notes.
 
     Returns:
         The ref read (None if no history is available, and everything else
-        empty), the machines, the runs, the workloads, the series (a headline
-        per machine and one per workload and size), and the changes.
+        empty), the machines, the workloads' runs, the workloads, the series
+        (a headline per machine, installed and fused, and the same per
+        workload and size), the changes, and under `fusion` the same for the
+        lazy layer's fusion corpus.
     """
     ref = next((r for r in HISTORY_REFS if H.ref_exists(r)), None)
     if ref is None:
         log.warning("no workloads history: fetch it with `git fetch origin %s`", H.DATA_BRANCH)
-        runs = []
+        runs, fusion_runs = [], []
     else:
-        runs = H.load_runs(ref)
+        runs, fusion_runs = H.load_runs(ref), H.load_runs(ref, kind=H.FUSION_DIR)
     ids = {run.path: index for index, run in enumerate(runs)}
-    machines = H.machines(runs)
+    paired = H.partners(runs, fusion_runs)
+    machines = H.machines(runs + fusion_runs)
     titles = {r["workload"]: (r["title"], r["ours"]) for run in runs for r in run.rows}
     sizes = [size for size in H.SIZE_ORDER if any(r["size"] == size for run in runs for r in run.rows)]
     series = [H.headline_series(runs, machine) for machine in machines]
+    series += [H.fused_workload_series(runs, paired, machine) for machine in machines]
     series += [H.workload_series(runs, machine, name, size) for machine in machines for name in titles for size in sizes]
+    series += [H.fused_workload_series(runs, paired, machine, name) for machine in machines for name in titles]
     return {
         "ref": ref, "busy_load": H.BUSY_LOAD, "headline_size": H.HEADLINE_SIZE,
-        "machines": [{"slug": m, "cpu": next(r.meta["cpu"] for r in runs if r.machine == m)} for m in machines],
+        "machines": [{"slug": m, "cpu": next(r.meta["cpu"] for r in runs + fusion_runs if r.machine == m)}
+                     for m in machines],
         "workloads": [{"name": name, "title": title, "ours": ours} for name, (title, ours) in titles.items()],
-        "runs": [_history_run(index, run) for index, run in enumerate(runs)],
+        "runs": [_history_run(index, run, paired.get(run.path)) for index, run in enumerate(runs)],
         "series": [_history_series(s, ids) for s in series if s.groups],
-        "changes": [{"commit": c.commit[:H.SHORT_COMMIT], "date": c.date.isoformat(), "pull_request": c.pull_request,
-                     "kind": c.kind, "note": inline(c.note)} for c in H.changes(runs)],
+        "changes": _changes(H.changes(runs), inline),
+        "fusion": _fusion(fusion_runs, machines, inline),
     }
