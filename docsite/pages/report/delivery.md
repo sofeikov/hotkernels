@@ -213,17 +213,31 @@ sequenceDiagram
     H->>N: original function, same arguments
     N-->>P: result
   else plain contiguous float64 and a mask of the same shape
-    H->>H: scratch buffer of n elements (on the stack up to 2 KB)
-    H->>H: scan the mask once: every byte 0 or 1?
-    H->>K: x, mask, scratch, n
-    K-->>H: count
+    H->>H: scan the mask once: every byte 0 or 1? count the True ones
     H->>N: new array of exactly count elements
-    H->>H: copy count elements, free the scratch
+    loop pieces of 2,048 elements
+      H->>K: x and mask of the piece, the room left in the result
+      K-->>H: count of the piece
+    end
+    Note over H,K: near the end, where less room is left than a piece, the piece goes to a buffer on the stack and its few elements are copied in
     H-->>P: result
   end
 ```
 
-Two other strategies were measured and lost: shrinking the big buffer in place was slower than copying out (555 µs against 301 µs at a million elements, half selected). The cost shows in the results: from Python, `x[mask]` on float64 is 15.8x faster than NumPy where the kernel alone is 22.5x. The buffer, the copy and the mask scan take about a third of the gain.
+The kernel's spec lets it store anywhere in room for all $n$ elements, so it can never be handed the result for the whole array: its last stores would run past the end. It can be handed a piece of the array whose room fits what is left of the result, and whatever it stores past the piece's own count is overwritten by the next piece. `np.nonzero` works the same way, except that its first piece is as long as the result, so that its indices need no adjustment, and each later piece's indices are offset by where the piece starts while they are still in the first-level cache.
+
+The binding did not always work like this. It used to give the kernel a buffer of $n$ elements and copy the selected ones into a new array; shrinking the big buffer in place was slower still (555 µs against 301 µs at a million elements, half selected). The buffer, the copy and the mask scan then took about a third of the gain: from Python `x[mask]` on float32 was 31.0x faster than NumPy where the kernel alone is 41.7x ([issue 20](https://github.com/sofeikov/hotkernels/issues/20)). Counting into the result keeps most of it. On the Apple M1 Pro at a million elements, under load (load average 18 to 32, so the judge was run beside it):
+
+| Statement | From Python, before | From Python, now | Kernel alone (judge) |
+|---|---|---|---|
+| `x[mask]`, float32, half selected | 30.3x | 36.9x | 40.4x |
+| `x[mask]`, int32 (the float32 kernel), few selected | 13.8x | 13.9x | 16.3x |
+| `x[mask]`, float64, half selected | 16.6x | 21.2x | 19.8x |
+| `x[mask]`, float64, few selected | 9.0x | 9.5x | 9.3x |
+| `np.nonzero(mask)`, half selected | 3.30x | 3.74x | 5.19x |
+| `np.nonzero(mask)`, few selected | 13.2x | 12.6x | 19.2x |
+
+What remains is the scan of the mask, which checks it and counts it in one pass: about 16 µs a million bytes, of which 13 µs is the check alone. Against a kernel of 65 µs, as with few elements selected, that is the gap. The count is what sizes the result, so it stays even where the check could go: without it the result would be allocated at $n$ and shrunk, and macOS moves a block that large to shrink it. NumPy counts first too, but the judge times the kernel alone. `np.nonzero` keeps more of a gap: its kernel writes eight bytes per selected element, and offsetting the indices of all but the first piece is a second pass of stores over about half of them. A kernel that promised to write no more than a few elements past its count could be given the exact result whole, with no offsets; that is a change to its contract, not to the binding ([delivery-design.md](https://github.com/sofeikov/hotkernels/blob/main/docs/delivery-design.md#selection-into-the-result)).
 
 The mask scan is there for a reason nobody expected. A NumPy boolean array is supposed to hold bytes of 0 or 1, but nothing stops one holding a 2 (through a view of other data, for instance). The kernels multiply the mask bytes as numbers; a 2 would make them count past the buffer's capacity and write outside it. The judge never generates such a mask, so the kernels pass. The binding reads the mask once first, and any byte above 1 sends the call to NumPy.
 
@@ -305,7 +319,7 @@ The judge proves a kernel right as a native function. It says nothing about the 
 | Spellings | Positional, keyword, `out=`, `axis=`, method and function forms |
 | Values | The judge's value classes: NaN, infinities, signed zeros, ties |
 
-That is **609,768 calls over the 34 hooked NumPy operations and bottleneck's five functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
+That is **610,578 calls over the 34 hooked NumPy operations and bottleneck's five functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
 
 **Each case also states whether a kernel should have run**, and the counters are checked against it. Without that, a check that quietly stopped matching would pass every comparison, since NumPy's fallback is always right, while delivering nothing.
 
