@@ -1730,6 +1730,655 @@ def median_cases() -> Iterator[Case]:
                            partial(_built, dtype, n, variant), spelling.call, expect)
 
 
+# ------------------------------------------------- quantile and percentile
+
+# Most quantiles one call may ask for and still be answered by the binding
+# (QUANTILE_MAX_COUNT in hook_function.c).
+QUANTILE_MAX_COUNT = 4096
+# Sizes of the sweep over values: one and two elements, either side of a
+# block of eight, of the 64 candidates that are sorted rather than counted, of
+# the 4,096 elements from which the selection counts into eight sets, and of
+# the count from which the binding releases the interpreter lock.
+QUANTILE_SIZES = (1, 2, 3, 7, 8, 9, 16, 17, 63, 64, 65, 100, 1000, 4095, 4096, 4097, 8191, 8192, 8193, 20000)
+# The quantiles of the sweep over values, as (label, q of np.quantile, q of
+# np.percentile): one in the middle and one between elements, the deciles
+# with both ends, a list, whole numbers (np.quantile then takes elements
+# without arithmetic), both ends as floats, and a negative zero, whose
+# virtual index -0.0 NumPy carries into the weight.
+QUANTILE_SWEEP: tuple[tuple[str, object, object], ...] = (
+    ("one", 0.5, 50),
+    ("a third", 1 / 3, 100 / 3),
+    ("deciles", np.linspace(0, 1, 11), np.linspace(0, 100, 11)),
+    ("a list", [0.25, 0.75], [25.0, 75.0]),
+    ("whole numbers", [0, 1], [0, 100]),
+    ("0.0", 0.0, 0.0),
+    ("1.0", 1.0, 100.0),
+    ("-0.0", -0.0, -0.0),
+)
+# The quantiles of the large arrays, as for QUANTILE_SWEEP.
+QUANTILE_LARGE: tuple[tuple[str, object, object], ...] = (
+    ("one", 0.5, 50),
+    ("deciles", np.linspace(0, 1, 11), np.linspace(0, 100, 11)),
+    ("1% and 99%", [0.01, 0.99], [1, 99]),
+)
+# Element count of the array the forms of q are tried on, above
+# HK_NOGIL_MIN_N, and of the short and single-element ones beside it.
+QUANTILE_FORM_SIZES = (1, 16, 20000)
+# Standard deviation of the noise added to sorted normal values for the
+# arrays nearly in order (issue 231), and the step of the smooth curve.
+QUANTILE_NEARLY_NOISE = 0.01
+QUANTILE_CURVE_STEP = 0.001
+# Element count of the arrays of pandas' shape, (1, n) and its transpose.
+QUANTILE_PANDAS_N = 20000
+
+
+def _quantile_q_values(q: object, percent: bool) -> tuple[list[float], bool] | None:
+    """Read q as the binding reads it (quantile_read in hook_function.c).
+
+    Args:
+        q: The quantiles as the call gives them.
+        percent: True for np.percentile, whose q is in hundredths.
+
+    Returns:
+        The quantiles, divided by 100 for np.percentile, and whether
+        np.quantile was given whole numbers only; None when the binding
+        leaves the call to NumPy for its q.
+    """
+    whole_max = 100 if percent else 1
+    array = type(q) is np.ndarray
+    if type(q) in (list, tuple):
+        items = list(q)
+    elif array:
+        if (q.dtype != np.float64 or not q.dtype.isnative or q.ndim > 1 or not q.flags.c_contiguous):
+            return None
+        items = [float(v) for v in q.ravel()]
+    else:
+        items = [q]
+    if not 1 <= len(items) <= QUANTILE_MAX_COUNT:
+        return None
+    numbers = []
+    all_whole = not array
+    for item in items:
+        if type(item) in (float, np.float64):
+            given, whole = float(item), False
+        elif type(item) is int and 0 <= item <= whole_max:
+            given, whole = float(item), True
+        else:
+            return None
+        all_whole &= whole
+        value = given / 100.0 if percent else given
+        if math.isnan(value) or not 0.0 <= value <= 1.0:
+            return None
+        # A quotient of the smallest normal number may have been tiny before rounding.
+        if given != 0.0 and (abs(value) <= _DBL_MIN if percent else abs(value) < _DBL_MIN):
+            return None
+        numbers.append(value)
+    return numbers, all_whole and not percent
+
+
+def _add_raises(a: np.float64, b: np.float64, result: np.float64) -> bool:
+    """Mirror quantile_add_raises: a NaN, or an infinity from two finite numbers."""
+    return bool(np.isnan(result) or (np.isinf(result) and np.isfinite(a) and np.isfinite(b)))
+
+
+def _multiply_raises(a: np.float64, b: np.float64, result: np.float64) -> bool:
+    """Mirror quantile_multiply_raises: as _add_raises, or a tiny product of two non-zero finite factors."""
+    if np.isnan(result):
+        return True
+    if np.isinf(result):
+        return bool(np.isfinite(a) and np.isfinite(b))
+    return bool(a != 0 and b != 0 and abs(result) <= _DBL_MIN)
+
+
+def _lerp_raises(a: np.float64, b: np.float64, t: np.float64) -> bool:
+    """Say whether NumPy's `_lerp(a, b, t)` raises a flag the binding leaves to NumPy (quantile_lerp).
+
+    Args:
+        a: The element below.
+        b: The element above.
+        t: The weight.
+
+    Returns:
+        True when one of the operations NumPy makes raises, or, for a
+        product, may raise, a flag NumPy reports.
+    """
+    with np.errstate(all="ignore"):
+        difference = b - a
+        if _add_raises(b, a, difference):
+            return True
+        low = difference * t
+        if _multiply_raises(difference, t, low) or _add_raises(a, low, a + low):
+            return True
+        rest = np.float64(1.0) - t
+        high = difference * rest
+        if _multiply_raises(difference, rest, high):
+            return True
+        return bool(t >= 0.5 and _add_raises(b, high, b - high))
+
+
+def _has_both_zeros(x: np.ndarray) -> bool:
+    """Say whether a float64 array holds a zero of each sign."""
+    bits = np.ascontiguousarray(x).view(np.uint64)
+    return bool((bits == 0).any() and (bits == np.uint64(1 << 63)).any())
+
+
+def _quantile_expect(x: np.ndarray, q: object, percent: bool) -> str | None:
+    """Say whether the binding takes np.quantile or np.percentile of a plain float64 array.
+
+    Args:
+        x: The array, exactly an ndarray, C-contiguous, as the call receives it.
+        q: The quantiles as the call gives them.
+        percent: True for np.percentile.
+
+    Returns:
+        "quantile_f64" or "percentile_f64" when the array has 1 to
+        MEDIAN_F64_MAX_N elements and no NaN, q is one the binding reads, the
+        interpolation between the neighbours of every quantile raises nothing
+        NumPy reports, and no neighbour is a zero when the array holds zeros
+        of both signs; else None.
+    """
+    n = x.size
+    read = _quantile_q_values(q, percent)
+    if not 1 <= n <= MEDIAN_F64_MAX_N or read is None or np.isnan(x).any():
+        return None
+    numbers, whole = read
+    ordered = np.sort(x.ravel())
+    last = np.float64(n - 1)
+    zero = False
+    with np.errstate(all="ignore"):
+        for value in numbers:
+            if whole:
+                zero |= bool(ordered[0 if value == 0 else n - 1] == 0)
+                continue
+            virtual = last * np.float64(value)
+            if virtual >= last:
+                low = high = n - 1
+                previous = np.float64(-1.0)
+            else:
+                low = int(np.floor(virtual))
+                high = low + 1
+                previous = np.float64(low)
+            a, b = ordered[low], ordered[high]
+            zero |= bool(a == 0 or b == 0)
+            if _lerp_raises(a, b, virtual - previous):
+                return None
+    if zero and _has_both_zeros(x):
+        return None
+    return "percentile_f64" if percent else "quantile_f64"
+
+
+def _quantile_call(percent: bool, q: object, x, **keywords):
+    """Call np.percentile(x, q, **keywords) or np.quantile(x, q, **keywords).
+
+    Args:
+        percent: True for np.percentile.
+        q: The quantiles.
+        x: The array.
+        keywords: Further arguments, by keyword.
+
+    Returns:
+        The result.
+    """
+    return (np.percentile if percent else np.quantile)(x, q, **keywords)
+
+
+def _quantile_errstate(setting: str, percent: bool, q: object, x):
+    """Call `_quantile_call(percent, q, x)` with every floating-point error set to `setting`.
+
+    Args:
+        setting: A value np.errstate takes, such as "raise" or "warn".
+        percent: True for np.percentile.
+        q: The quantiles.
+        x: The array.
+
+    Returns:
+        The result.
+    """
+    with np.errstate(all=setting):
+        return _quantile_call(percent, q, x)
+
+
+def _quantile_out(percent: bool, q: object, x):
+    """Call np.quantile or np.percentile with `out`, a new float64 array of the result's shape, and return it."""
+    out = np.empty(np.shape(q), np.float64)
+    return (np.percentile if percent else np.quantile)(x, q, out=out)
+
+
+def _nearly_ordered(rng: np.random.Generator, n: int) -> np.ndarray:
+    """Return sorted normal values with a little noise added: nearly in order, as issue 231 measured.
+
+    Args:
+        rng: Source of the values.
+        n: Element count.
+
+    Returns:
+        A float64 array of `n` elements.
+    """
+    return np.sort(rng.standard_normal(n)) + rng.normal(0.0, QUANTILE_NEARLY_NOISE, n)
+
+
+# The large arrays of the quantile cases: those of the median, and three more
+# shapes, data nearly in order, a smooth curve and a skewed distribution.
+QUANTILE_LARGE_ARRAYS: tuple[tuple[str, Callable[[np.random.Generator, int], np.ndarray]], ...] = (
+    *MEDIAN_LARGE_ARRAYS,
+    ("ascending plus normal(0, 0.01): nearly in order", _nearly_ordered),
+    ("sin(0.001 i): a smooth curve", lambda rng, n: np.sin(QUANTILE_CURVE_STEP * np.arange(n))),
+    ("lognormal", lambda rng, n: rng.lognormal(3.0, 1.0, n)),
+)
+
+# Small arrays and quantiles that probe each guard and the cases on either
+# side of it, as (label, values, q of np.quantile, whether the binding takes
+# it). A neighbour that is a zero beside zeros of both signs goes to NumPy;
+# an infinite neighbour makes b - a or a product invalid or infinite, which
+# NumPy warns of; a difference that overflows, a product that is tiny, and a
+# quantile that is tiny but not zero go to NumPy too. Each is tried as
+# np.percentile too, with q times 100.
+QUANTILE_GUARDS: tuple[tuple[str, tuple[float, ...], float, bool], ...] = (
+    ("-0.0 and 1 at 0.0: the weight 0.0 makes it 0.0", (-0.0, 1.0), 0.0, True),
+    ("-0.0 and 1 at -0.0: the weight -0.0 keeps it -0.0", (-0.0, 1.0), -0.0, True),
+    ("two -0.0 at 1.0: the end makes it 0.0", (-0.0, -0.0), 1.0, True),
+    ("0.0 and -0.0 at 0.5", (0.0, -0.0), 0.5, False),
+    ("-1, -0.0, 0.0, 1 at 0.5", (-1.0, -0.0, 0.0, 1.0), 0.5, False),
+    ("-1, -0.0, 0.0, 1 at 1.0, away from the zeros", (-1.0, -0.0, 0.0, 1.0), 1.0, True),
+    ("-0.0 away from the neighbours", (-0.0, 1.0, 2.0, 3.0, 4.0), 0.5, True),
+    ("1 and inf at 1.0", (1.0, np.inf), 1.0, False),
+    ("1 and inf at 0.0", (1.0, np.inf), 0.0, False),
+    ("1 and inf at 0.5", (1.0, np.inf), 0.5, False),
+    ("1, 2 and inf at 0.25, away from it", (1.0, 2.0, np.inf), 0.25, True),
+    ("-inf, -inf and 5 at 0.0", (-np.inf, -np.inf, 5.0), 0.0, False),
+    ("inf alone", (np.inf,), 0.5, False),
+    ("5 alone", (5.0,), 0.5, True),
+    ("5 alone at 1.0", (5.0,), 1.0, True),
+    ("the largest and its negative at 0.5: b - a overflows", (-_DBL_MAX, _DBL_MAX), 0.5, False),
+    ("the largest twice", (_DBL_MAX, _DBL_MAX), 0.5, True),
+    ("0 and the smallest subnormal: a product that underflows", (0.0, _DBL_TRUE_MIN), 0.5, False),
+    ("0 and the smallest normal: a tiny product, left to NumPy though exact", (0.0, _DBL_MIN), 0.5, False),
+    ("0 and four times the smallest normal", (0.0, 4 * _DBL_MIN), 0.5, True),
+    ("q the smallest subnormal", (1.0, 2.0, 3.0), _DBL_TRUE_MIN, False),
+    ("q the smallest normal", (1.0, 2.0, 3.0), _DBL_MIN, True),
+    ("q just below 1", (1.0, 2.0, 3.0), 1 - 2 ** -53, True),
+    ("q above 1", (1.0, 2.0, 3.0), 1.5, False),
+    ("q below 0", (1.0, 2.0, 3.0), -0.1, False),
+    ("q a NaN", (1.0, 2.0, 3.0), math.nan, False),
+    ("a NaN", (1.0, np.nan, 2.0), 0.5, False),
+    ("only NaN", (np.nan,), 0.5, False),
+)
+
+
+def _quantile_value_cases(percent: bool) -> Iterator[Case]:
+    """Yield every value class at QUANTILE_SIZES with every quantile of QUANTILE_SWEEP."""
+    name = "percentile" if percent else "quantile"
+    for n, _, label, maker in value_arrays("f64", QUANTILE_SIZES):
+        x = maker()
+        for text, q_fraction, q_percent in QUANTILE_SWEEP:
+            q = q_percent if percent else q_fraction
+            yield Case(name, f"np.{name}(x, {text}) f64 {label}", partial(_made, maker),
+                       partial(_quantile_call, percent, q), _quantile_expect(x, q, percent))
+
+
+def _quantile_large_cases(percent: bool) -> Iterator[Case]:
+    """Yield the large arrays at both of MEDIAN_LARGE_SIZES, and the image sizes of the median cases."""
+    name = "percentile" if percent else "quantile"
+    for (label, maker), n in itertools.product(QUANTILE_LARGE_ARRAYS, MEDIAN_LARGE_SIZES):
+        make = partial(_median_large, maker, n)
+        x = make()
+        for text, q_fraction, q_percent in QUANTILE_LARGE:
+            q = q_percent if percent else q_fraction
+            expect = _quantile_expect(x, q, percent)
+            yield Case(name, f"np.{name}(x, {text}) f64 n={n} x={label}", partial(_made, make),
+                       partial(_quantile_call, percent, q), expect)
+            if expect is None:
+                yield Case(name, f"np.errstate(all='raise') np.{name}(x, {text}) f64 n={n} x={label}",
+                           partial(_made, make), partial(_quantile_errstate, "raise", percent, q), None)
+    for n in MEDIAN_IMAGE_SIZES:
+        for label, maker in (("normal", dict(MEDIAN_LARGE_ARRAYS)["normal"]), ("a sky with stars", _sky),
+                             ("nearly in order", _nearly_ordered)):
+            make = partial(_median_large, maker, n)
+            q = QUANTILE_LARGE[1][2] if percent else QUANTILE_LARGE[1][1]
+            yield Case(name, f"np.{name}(x, deciles) f64 n={n} x={label}", partial(_made, make),
+                       partial(_quantile_call, percent, q), _quantile_expect(make(), q, percent))
+        side = math.isqrt(n)
+        if side * side == n:
+            square = partial(_median_large, _sky, n, (side, side))
+            q = QUANTILE_LARGE[0][2] if percent else QUANTILE_LARGE[0][1]
+            yield Case(name, f"np.{name}(x, one) f64 {side} x {side} x=a sky with stars", partial(_made, square),
+                       partial(_quantile_call, percent, q), _quantile_expect(square(), q, percent))
+
+
+def _quantile_guard_cases(percent: bool) -> Iterator[Case]:
+    """Yield QUANTILE_GUARDS, plainly and under every error setting, and NaNs of unusual bits."""
+    name = "percentile" if percent else "quantile"
+    kernel = f"{name}_f64"
+    for label, numbers, q_fraction, taken in QUANTILE_GUARDS:
+        q = q_fraction * 100 if percent else q_fraction
+        x = np.array(numbers, np.float64)
+        make = partial(_made, x.copy)
+        # A hundredth of q times 100 need not be q again, so np.percentile's
+        # expectation is worked out from the rules rather than stated.
+        expect = _quantile_expect(x, q, True) if percent else kernel if taken else None
+        yield Case(name, f"np.{name}(x, q) f64 {label}", make, partial(_quantile_call, percent, q), expect)
+        for setting in ("raise", "warn", "ignore"):
+            yield Case(name, f"np.errstate(all={setting!r}) np.{name}(x, q) f64 {label}", make,
+                       partial(_quantile_errstate, setting, percent, q), expect)
+    if percent:
+        # A percentage that is not tiny but whose hundredth is.
+        x = np.array((1.0, 2.0, 3.0))
+        yield Case(name, "np.percentile(x, 1e-307) f64: a hundredth that underflows", partial(_made, x.copy),
+                   partial(_quantile_call, True, 1e-307), None)
+    for n in (1, 16, 1000, MEDIAN_LARGE_SIZES[0]):
+        yield Case(name, f"np.{name}(x, deciles) f64 n={n} x=signalling and negative NaNs",
+                   partial(_made, partial(unusual_nans, "f64", n)),
+                   partial(_quantile_call, percent, QUANTILE_LARGE[1][2] if percent else QUANTILE_LARGE[1][1]), None)
+
+
+def _quantile_forms(percent: bool) -> tuple[tuple[str, object, str], ...]:
+    """Return the forms of q tried on one array, as (label, q, TAKES or NEVER).
+
+    Args:
+        percent: True for np.percentile, whose quantiles are in hundredths.
+
+    Returns:
+        The forms. Those the binding reads take the call whenever the values
+        allow; the others are NumPy's whatever the values.
+    """
+    scale = 100 if percent else 1
+    many = [scale * i / (QUANTILE_MAX_COUNT - 1) for i in range(QUANTILE_MAX_COUNT)]
+    return (
+        ("a Python float", 0.3 * scale, TAKES),
+        ("a Python int", scale, TAKES),
+        ("np.float64", np.float64(0.3 * scale), TAKES),
+        ("a zero-dimensional float64 array", np.array(0.3 * scale), TAKES),
+        ("a float64 array", np.linspace(0, scale, 11), TAKES),
+        ("a float64 array of one", np.array([0.3 * scale]), TAKES),
+        ("a list of floats", [0.1 * scale, 0.9 * scale], TAKES),
+        ("a tuple of floats", (0.1 * scale, 0.9 * scale), TAKES),
+        ("a list of ints", [0, scale], TAKES),
+        ("a list of ints and a float", [0, 0.5 * scale, scale], TAKES),
+        ("a list of np.float64", [np.float64(0.25 * scale), np.float64(0.75 * scale)], TAKES),
+        (f"{QUANTILE_MAX_COUNT} quantiles", many, TAKES),
+        (f"{QUANTILE_MAX_COUNT + 1} quantiles", [*many, scale], NEVER),
+        ("an empty list", [], NEVER),
+        ("an int64 array", np.array([0, scale]), NEVER),
+        ("a float32 array", np.array([0.25 * scale, 0.75 * scale], np.float32), NEVER),
+        ("a two-dimensional array", np.array([[0.25 * scale], [0.75 * scale]]), NEVER),
+        ("a strided array", np.linspace(0, scale, 22)[::2], NEVER),
+        ("a byte-swapped array", np.linspace(0, scale, 11).astype(">f8"), NEVER),
+        ("a list of np.int64", [np.int64(0), np.int64(scale)], NEVER),
+        ("a bool", True, NEVER),
+        ("np.int64", np.int64(scale), NEVER),
+        ("np.float32", np.float32(0.5 * scale), NEVER),
+        ("a float above the range", 1.5 * scale, NEVER),
+        ("a NaN", math.nan, NEVER),
+        ("a nested list", [[0.5 * scale]], NEVER),
+    )
+
+
+def _quantile_form_cases(percent: bool) -> Iterator[Case]:
+    """Yield every form of q on random arrays of QUANTILE_FORM_SIZES."""
+    name = "percentile" if percent else "quantile"
+    for n in QUANTILE_FORM_SIZES:
+        maker = partial(values, "f64", n)
+        for label, q, kind in _quantile_forms(percent):
+            expect = _quantile_expect(maker(), q, percent) if kind == TAKES else None
+            yield Case(name, f"np.{name}(x, q) f64 n={n} q={label}", partial(_made, maker),
+                       partial(_quantile_call, percent, q), expect)
+
+
+def _quantile_spellings(percent: bool) -> tuple[Spelling, ...]:
+    """Return the ways of writing the call the layouts are tried with, for np.quantile or np.percentile.
+
+    Args:
+        percent: True for np.percentile.
+
+    Returns:
+        The spellings, each with q the deciles in its units.
+    """
+    function = np.percentile if percent else np.quantile
+    name = function.__name__
+    q = np.linspace(0, 100 if percent else 1, 11)
+    return (
+        Spelling(f"np.{name}(x, q)", lambda x: function(x, q), min_n=1),
+        Spelling(f"np.{name}(x, q, None)", lambda x: function(x, q, None), min_n=1),
+        Spelling(f"np.{name}(x, q, axis=None)", lambda x: function(x, q, axis=None), min_n=1),
+        Spelling(f"np.{name}(x, q, method='linear')", lambda x: function(x, q, method="linear"), min_n=1),
+        Spelling(f"np.{name}(x, q, axis=None, method='linear')",
+                 lambda x: function(x, q, axis=None, method="linear"), min_n=1),
+        # An axis is taken only when every other axis has length 1.
+        Spelling(f"np.{name}(x, q, axis=-1)", lambda x: function(x, q, axis=-1), min_n=1, any_shape=False),
+        Spelling(f"np.{name}(x, q, 0)", lambda x: function(x, q, 0), min_n=1, any_shape=False),
+        Spelling(f"np.{name}(a=x, q=q)", lambda x: function(a=x, q=q), NEVER),
+        Spelling(f"np.{name}(x, q=q)", lambda x: function(x, q=q), NEVER),
+        Spelling(f"np.{name}(x, q, None, None)", lambda x: function(x, q, None, None), NEVER),
+        Spelling(f"np.{name}(x, q, out=o)", partial(_quantile_out, percent, q), NEVER),
+        Spelling(f"np.{name}(x, q, overwrite_input=False)", lambda x: function(x, q, overwrite_input=False), NEVER),
+        Spelling(f"np.{name}(x, q, overwrite_input=True)", lambda x: function(x, q, overwrite_input=True), NEVER),
+        Spelling(f"np.{name}(x, q, keepdims=False)", lambda x: function(x, q, keepdims=False), NEVER),
+        Spelling(f"np.{name}(x, q, keepdims=True)", lambda x: function(x, q, keepdims=True), NEVER),
+        Spelling(f"np.{name}(x, q, weights=None)", lambda x: function(x, q, weights=None), NEVER),
+        Spelling(f"np.{name}(x, q, method='lower')", lambda x: function(x, q, method="lower"), NEVER),
+        Spelling(f"np.{name}(x, q, method='nearest')", lambda x: function(x, q, method="nearest"), NEVER),
+        Spelling(f"np.{name}(x, q, method='median_unbiased')", lambda x: function(x, q, method="median_unbiased"),
+                 NEVER),
+        Spelling(f"np.{name}(x, q, method=np.str_('linear'))", lambda x: function(x, q, method=np.str_("linear")),
+                 NEVER),
+        Spelling(f"np.{name}(x, q, axis=(0,))", lambda x: function(x, q, axis=(0,)), NEVER),
+        Spelling(f"np.{name}(x, q, axis=np.int64(0))", lambda x: function(x, q, axis=np.int64(0)), NEVER),
+        Spelling(f"np.nan{name}(x, q)", lambda x: getattr(np, f"nan{name}")(x, q), NEVER),
+    )
+
+
+def _quantile_layout_cases(percent: bool) -> Iterator[Case]:
+    """Yield every spelling over every layout, for float64 and the element types beside it."""
+    name = "percentile" if percent else "quantile"
+    kernel = f"{name}_f64"
+    q = np.linspace(0, 100 if percent else 1, 11)
+    for dtype in ("f64", *MEDIAN_NEIGHBOURS):
+        for n, spelling in itertools.product((0, *LAYOUT_SIZES), _quantile_spellings(percent)):
+            for variant in variants_for(dtype, n):
+                expect = expectation(kernel if dtype == "f64" else None, spelling, variant, n)
+                if expect == kernel:
+                    expect = _quantile_expect(_built(dtype, n, variant)[0], q, percent)
+                yield Case(name, f"{spelling.text} {dtype} n={n} layout={variant.name}",
+                           partial(_built, dtype, n, variant), spelling.call, expect)
+
+
+def _pandas_shaped(shape: tuple[int, ...]) -> np.ndarray:
+    """Return random float64 values of QUANTILE_PANDAS_N elements in the given shape."""
+    return values("f64", QUANTILE_PANDAS_N).reshape(shape)
+
+
+def _quantile_axis_cases(percent: bool) -> Iterator[Case]:
+    """Yield an axis named on arrays where every other axis has length 1, as pandas calls it, and where not.
+
+    pandas' Series.quantile and pd.qcut call np.quantile(values, q, axis=1,
+    method='linear') on a block of shape (1, n).
+    """
+    name = "percentile" if percent else "quantile"
+    kernel = f"{name}_f64"
+    n = QUANTILE_PANDAS_N
+    deciles = np.linspace(0, 100 if percent else 1, 11)
+    one = 50 if percent else 0.5
+    shapes = (
+        ((1, n), 1, True), ((1, n), -1, True), ((n, 1), 0, True), ((1, n, 1), 1, True), ((1, 1, n), 2, True),
+        ((n, 1), 1, False), ((2, n // 2), 1, False), ((1, n), 0, False), ((1, n), 2, False),
+    )
+    for (shape, axis, taken), (text, q) in itertools.product(shapes, (("deciles", deciles), ("one", one))):
+        make = partial(_pandas_shaped, shape)
+        expect = kernel if taken else None
+        yield Case(name, f"np.{name}(x, {text}, axis={axis}, method='linear') f64 shape={shape}",
+                   partial(_made, make), partial(_quantile_call, percent, q, axis=axis, method="linear"), expect)
+    if not percent:
+        # Whole numbers: NumPy takes the elements, shaped as the axes say.
+        for whole in ([0, 1], 1):
+            yield Case(name, f"np.quantile(x, {whole}, axis=1) f64 shape=(1, {n})",
+                       partial(_made, partial(_pandas_shaped, (1, n))), partial(_quantile_call, False, whole, axis=1),
+                       kernel)
+
+
+def quantile_cases(percent: bool = False) -> Iterator[Case]:
+    """Yield the cases of `np.quantile`, or of `np.percentile` for `percent`.
+
+    The function hook answers np.quantile(x, q) and np.percentile(x, q) by the
+    default method, 'linear', on a plain contiguous float64 array of any shape
+    with at least one element and no NaN, with q a number, a float64 array of
+    at most one dimension or a list or tuple of numbers; axis None, or naming
+    an axis when every other has length 1; method 'linear' by keyword, or
+    absent. A call whose interpolation raises a flag NumPy reports, or that
+    has a zero for a neighbour beside zeros of both signs, is NumPy's. So is
+    every other call.
+
+    Args:
+        percent: True for np.percentile.
+    """
+    yield from _quantile_large_cases(percent)
+    yield from _quantile_value_cases(percent)
+    yield from _quantile_guard_cases(percent)
+    yield from _quantile_form_cases(percent)
+    yield from _quantile_layout_cases(percent)
+    yield from _quantile_axis_cases(percent)
+
+
+# ------------------------------------------------- bottleneck's nanmedian
+
+# NaN mixes of the large nanmedian arrays, as (label, share of the elements
+# that are NaN): a few, most, and every one.
+NANMEDIAN_NAN_SHARES = (("10% NaN", 0.1), ("90% NaN", 0.9), ("all NaN", 1.0))
+# Small arrays that probe each guard, as (label, values, whether the
+# binding takes it). A zero in the middle beside zeros of both signs is
+# bottleneck's; everything else, NaNs and infinities and sums that overflow
+# included, is answered, since bottleneck checks no flag.
+NANMEDIAN_GUARDS: tuple[tuple[str, tuple[float, ...], bool], ...] = (
+    ("one -0.0", (-0.0,), True),
+    ("-0.0 and 0.0", (-0.0, 0.0), False),
+    ("0.0, -0.0 and NaN", (0.0, -0.0, np.nan), False),
+    ("-1, -0.0, 0.0, 1 and NaN", (-1.0, -0.0, 0.0, 1.0, np.nan), False),
+    ("-0.0 away from the middle, and NaN", (-0.0, 1.0, 2.0, np.nan, 3.0), True),
+    ("one NaN", (np.nan,), True),
+    ("two NaN", (np.nan, np.nan), True),
+    ("NaN before the numbers", (np.nan, 1.0, 2.0), True),
+    ("inf and -inf", (np.inf, -np.inf), True),
+    ("the largest twice: a sum that overflows", (_DBL_MAX, _DBL_MAX), True),
+    ("0 and the smallest subnormal: a half that underflows", (0.0, _DBL_TRUE_MIN), True),
+)
+
+
+def _nanmedian_expect(x: np.ndarray) -> str | None:
+    """Say whether the binding takes bn.nanmedian of a plain contiguous float64 array.
+
+    Args:
+        x: The array, as the call receives it.
+
+    Returns:
+        "nanmedian_f64" when the array has 1 to MEDIAN_F64_MAX_N elements and
+        the middle numbers, NaNs left out, are not a zero beside zeros of both
+        signs; else None.
+    """
+    if not 1 <= x.size <= MEDIAN_F64_MAX_N:
+        return None
+    numbers = np.sort(x.ravel()[~np.isnan(x.ravel())])
+    m = numbers.size
+    if m and (numbers[(m - 1) // 2] == 0 or numbers[m // 2] == 0) and _has_both_zeros(x):
+        return None
+    return "nanmedian_f64"
+
+
+def _with_nans(maker: Callable[[np.random.Generator, int], np.ndarray], share: float,
+               rng: np.random.Generator, n: int) -> np.ndarray:
+    """Return a large array with a share of its elements set to NaN.
+
+    Args:
+        maker: The array's maker.
+        share: Share of the elements that become NaN.
+        rng: Source of the values and of where the NaNs go.
+        n: Element count.
+
+    Returns:
+        A float64 array.
+    """
+    x = np.asarray(maker(rng, n), np.float64).copy()
+    x[rng.random(n) < share] = np.nan
+    return x
+
+
+def _nanmedian_call(x, *args, **keywords):
+    """Call bottleneck's nanmedian, looked up at call time."""
+    return _bn("nanmedian")(x, *args, **keywords)
+
+
+def _nanmedian_spellings() -> tuple[Spelling, ...]:
+    """Return the ways of writing bn.nanmedian the layouts are tried with."""
+    return (
+        Spelling("bn.nanmedian(x)", _nanmedian_call, min_n=1),
+        Spelling("bn.nanmedian(x, None)", lambda x: _nanmedian_call(x, None), min_n=1),
+        Spelling("bn.nanmedian(x, axis=None)", lambda x: _nanmedian_call(x, axis=None), min_n=1),
+        Spelling("bn.nanmedian(a=x)", lambda x: _bn("nanmedian")(a=x), min_n=1),
+        Spelling("bn.nanmedian(a=x, axis=None)", lambda x: _bn("nanmedian")(a=x, axis=None), min_n=1),
+        Spelling("bn.nanmedian(x, 0)", lambda x: _nanmedian_call(x, 0), NEVER),
+        Spelling("bn.nanmedian(x, axis=-1)", lambda x: _nanmedian_call(x, axis=-1), NEVER),
+        Spelling("bn.nanmedian(x, axis=np.int64(0))", lambda x: _nanmedian_call(x, axis=np.int64(0)), NEVER),
+        Spelling("bn.nanmedian(x, None, 1)", lambda x: _nanmedian_call(x, None, 1), NEVER),
+        Spelling("bn.nanmedian(x, ddof=1)", lambda x: _nanmedian_call(x, ddof=1), NEVER),
+        Spelling("bn.nanmean(x)", lambda x: _bn("nanmean")(x), NEVER),
+        Spelling("np.nanmedian(x)", np.nanmedian, NEVER),
+    )
+
+
+def nanmedian_cases() -> Iterator[Case]:
+    """Yield the cases of bottleneck's nanmedian.
+
+    The bottleneck hook answers bn.nanmedian(a) and bn.nanmedian(a, axis=None),
+    `a` by position or keyword, on a plain contiguous float64 array of any
+    shape with at least one element, NaNs left out as bottleneck leaves them
+    out, unless the middle numbers are a zero beside zeros of both signs.
+    Every other call is bottleneck's. bottleneck must be installed; it is a
+    dependency of the development environment.
+    """
+    import bottleneck  # noqa: F401  Imported before install(), as most programs do.
+
+    operation = "bn.nanmedian"
+    for (label, maker), n in itertools.product(QUANTILE_LARGE_ARRAYS, MEDIAN_LARGE_SIZES):
+        make = partial(_median_large, maker, n)
+        yield Case(operation, f"bn.nanmedian(x) f64 n={n} x={label}", partial(_made, make), _nanmedian_call,
+                   _nanmedian_expect(make()))
+    for (text, share), n in itertools.product(NANMEDIAN_NAN_SHARES, MEDIAN_LARGE_SIZES):
+        for label in ("normal", "ascending", "ten whole numbers"):
+            maker = dict(MEDIAN_LARGE_ARRAYS)[label]
+            make = partial(_median_large, partial(_with_nans, maker, share), n)
+            yield Case(operation, f"bn.nanmedian(x) f64 n={n} x={label}, {text}", partial(_made, make),
+                       _nanmedian_call, _nanmedian_expect(make()))
+    for n in MEDIAN_IMAGE_SIZES:
+        normal = dict(MEDIAN_LARGE_ARRAYS)["normal"]
+        for label, maker in (("a sky with stars", _sky), ("normal, 10% NaN", partial(_with_nans, normal, 0.1))):
+            make = partial(_median_large, maker, n)
+            yield Case(operation, f"bn.nanmedian(x) f64 n={n} x={label}", partial(_made, make), _nanmedian_call,
+                       _nanmedian_expect(make()))
+        side = math.isqrt(n)
+        if side * side == n:
+            square = partial(_median_large, _sky, n, (side, side))
+            yield Case(operation, f"bn.nanmedian(x, axis=None) f64 {side} x {side} x=a sky with stars",
+                       partial(_made, square), lambda x: _nanmedian_call(x, axis=None), _nanmedian_expect(square()))
+    for n, _, label, maker in value_arrays("f64", QUANTILE_SIZES):
+        yield Case(operation, f"bn.nanmedian(x) f64 {label}", partial(_made, maker), _nanmedian_call,
+                   _nanmedian_expect(maker()))
+    for label, numbers, taken in NANMEDIAN_GUARDS:
+        x = np.array(numbers, np.float64)
+        yield Case(operation, f"bn.nanmedian(x) f64 {label}", partial(_made, x.copy), _nanmedian_call,
+                   "nanmedian_f64" if taken else None)
+    for n in (1, 2, 16, 65, MEDIAN_LARGE_SIZES[0]):
+        make = partial(unusual_nans, "f64", n)
+        yield Case(operation, f"bn.nanmedian(x) f64 n={n} x=signalling and negative NaNs", partial(_made, make),
+                   _nanmedian_call, _nanmedian_expect(make()))
+    for dtype in ("f64", *MEDIAN_NEIGHBOURS):
+        kernel = "nanmedian_f64" if dtype == "f64" else None
+        for n, spelling in itertools.product((0, *LAYOUT_SIZES), _nanmedian_spellings()):
+            for variant in variants_for(dtype, n):
+                expect = expectation(kernel, spelling, variant, n)
+                if expect == kernel and kernel is not None:
+                    expect = _nanmedian_expect(_built(dtype, n, variant)[0])
+                yield Case(operation, f"{spelling.text} {dtype} n={n} layout={variant.name}",
+                           partial(_built, dtype, n, variant), spelling.call, expect)
+
+
 def _clip3(function, lo, hi, x):
     """Call `function(x, lo, hi)`."""
     return function(x, lo, hi)
@@ -9899,11 +10548,14 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "any": any_cases,
     "round": round_cases,
     "median": median_cases,
+    "quantile": quantile_cases,
+    "percentile": partial(quantile_cases, True),
     "unique": unique_cases,
     "inplace": inplace_cases,
     "compare": compare_cases,
     "remainder": remainder_cases,
     **{f"bn.{function}": partial(bottleneck_cases, function) for function in BN_FUNCTIONS},
+    "bn.nanmedian": nanmedian_cases,
     "argsort": argsort_cases,
     "sort": partial(sort_rows_cases, "sort"),
     "ufunc": ufunc_cases,

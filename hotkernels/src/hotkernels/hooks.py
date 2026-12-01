@@ -553,6 +553,73 @@ def _median() -> list:
     return answers
 
 
+# The quantiles the quantile probes ask for, as fractions: a single one, and
+# the deciles and both ends, which fall in many digits of the selection.
+PROBE_QUANTILE = 0.3
+PROBE_QUANTILES = tuple(i / 10 for i in range(11))
+# The percentile probes' percentages: a single whole number, which NumPy
+# divides by 100, and quartiles beside the ends.
+PROBE_PERCENTILE = 50
+PROBE_PERCENTILES = (0, 25, 50, 75, 100)
+# Every how many elements the probe of bottleneck's nanmedian holds a NaN.
+PROBE_NANMEDIAN_NAN_EVERY = 7
+
+
+def _shuffled_halves(n: int) -> np.ndarray:
+    """Return the halves of 1 to n, shuffled by PROBE_SORT_STEP, which has no factor in common with PROBE_N or PROBE_N - 1.
+
+    Args:
+        n: Element count.
+
+    Returns:
+        A float64 array of `n` distinct elements, in no order, so that the
+        selection by bits serves it rather than the shortcut for an array in
+        order.
+    """
+    return (np.arange(n) * PROBE_SORT_STEP % n + 1) * 0.5
+
+
+def _quantile() -> list:
+    """Probe the function hook: `np.quantile` of shuffled halves, one quantile and the deciles.
+
+    One quantile of PROBE_N elements, and the deciles and both ends of
+    PROBE_N - 1, which lie between two elements, so a call that took the
+    wrong neighbour or did not interpolate as NumPy's `_lerp` does fails.
+
+    Returns:
+        The two results.
+    """
+    return [np.quantile(_shuffled_halves(PROBE_N), PROBE_QUANTILE),
+            np.quantile(_shuffled_halves(PROBE_N - 1), list(PROBE_QUANTILES))]
+
+
+def _percentile() -> list:
+    """Probe the function hook: `np.percentile` of shuffled halves, a whole percentage and quartiles.
+
+    Returns:
+        The two results.
+    """
+    return [np.percentile(_shuffled_halves(PROBE_N), PROBE_PERCENTILE),
+            np.percentile(_shuffled_halves(PROBE_N - 1), list(PROBE_PERCENTILES))]
+
+
+def _bn_nanmedian() -> list:
+    """Probe the bottleneck hook: `bn.nanmedian` of shuffled halves, even and odd, and with NaNs.
+
+    bottleneck is in sys.modules when this runs. The array with a NaN every
+    PROBE_NANMEDIAN_NAN_EVERY elements reaches the selection over the numbers
+    alone, which a NaN counted among them would move off the middle.
+
+    Returns:
+        The three medians, Python floats.
+    """
+    nanmedian = sys.modules[BOTTLENECK_MODULE].nanmedian
+    gapped = _shuffled_halves(PROBE_N)
+    gapped[::PROBE_NANMEDIAN_NAN_EVERY] = np.nan
+    return [nanmedian(_shuffled_halves(PROBE_N)), nanmedian(_shuffled_halves(PROBE_N - 1), axis=None),
+            nanmedian(gapped)]
+
+
 def _stride_mask() -> np.ndarray:
     """Return a boolean mask that is True at every PROBE_STRIDE-th position."""
     return np.arange(PROBE_N) % PROBE_STRIDE == 0
@@ -1375,6 +1442,8 @@ HOOKS: tuple[Hook, ...] = (
     Hook("function.round", FUNCTION, (Probe("round_f64", partial(_round_with, np.round)),)),
     Hook("function.around", FUNCTION, (Probe("round_f64", partial(_round_with, np.around)),)),
     Hook("function.median", FUNCTION, (Probe("median_f64", _median),)),
+    Hook("function.quantile", FUNCTION, (Probe("quantile_f64", _quantile),)),
+    Hook("function.percentile", FUNCTION, (Probe("percentile_f64", _percentile),)),
     Hook("function.unique", FUNCTION, (Probe("unique_i64", _unique),)),
     Hook("function.sort", FUNCTION, (Probe("sort_rows_f64", _sort_rows_function),)),
     Hook("method.astype", METHOD, (Probe("cast_u8_f32", _astype),)),
@@ -1484,6 +1553,7 @@ HOOKS: tuple[Hook, ...] = (
            (Probe(f"{function}_cols_f64", partial(_bottleneck, function)),),
            module=BOTTLENECK_MODULE)
       for function in ("nanmean", "nanstd", "nanmin", "nanmax")),
+    Hook("bottleneck.nanmedian", BOTTLENECK, (Probe("nanmedian_f64", _bn_nanmedian),), module=BOTTLENECK_MODULE),
     # The ufunc lane, last: the inner-loop hooks above can change which loop
     # NumPy hands it.
     Hook("ufunc.call", UFUNC, (
@@ -1604,6 +1674,9 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("round_f64", "np.round", "float64", "round", ("function.round", "function.around", "method.round"),
                builtin=True),
     KernelInfo("median_f64", "np.median", "float64", "median", ("function.median",), builtin=True),
+    # The same selection, for the default method, 'linear'.
+    KernelInfo("quantile_f64", "np.quantile", "float64", "quantile", ("function.quantile",), builtin=True),
+    KernelInfo("percentile_f64", "np.percentile", "float64", "percentile", ("function.percentile",), builtin=True),
     # Loops built into the binding for adds, subtracts, multiplies and divides in place, on ARM64.
     KernelInfo("add_inplace_f64", "x += y", "float64", INPLACE, ("loop.add.f64",),
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
@@ -1633,4 +1706,7 @@ KERNELS: tuple[KernelInfo, ...] = (
     # axis=0)` on a matrix whose rows' elements are adjacent.
     *(KernelInfo(f"{function}_cols_f64", f"bn.{function}", "float64", f"bn.{function}", (f"bottleneck.{function}",))
       for function in ("nanmean", "nanstd", "nanmin", "nanmax")),
+    # The selection of np.median over the numbers among all the elements:
+    # `bn.nanmedian(a)`, as Astropy's sigma clipping calls it.
+    KernelInfo("nanmedian_f64", "bn.nanmedian", "float64", "bn.nanmedian", ("bottleneck.nanmedian",), builtin=True),
 )
