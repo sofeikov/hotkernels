@@ -7,7 +7,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -114,9 +113,8 @@ def check(
     raise typer.Exit(EXIT_OK if failures == 0 else EXIT_FAILED)
 
 
-def _slug(text: str) -> str:
-    """Turn a processor name into a file name: lower case, words joined by hyphens."""
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+# Turns a processor name into a file name. In history.py, so that the lazy layer's timing tool names its files alike.
+_slug = H.slug
 
 
 def _time_context(meta: dict, measurements: list) -> dict:
@@ -308,12 +306,64 @@ def _history_lines(series: H.Series) -> list[dict]:
     return lines
 
 
+def _fusion_lines(installed: H.Series, fused: H.Series) -> list[dict]:
+    """Turn the two series of one program, or the two headlines, into one line per fusion run.
+
+    Args:
+        installed: The series of speedups under `hotkernels.install()`.
+        fused: The series of speedups of the fused run, over the same runs.
+
+    Returns:
+        Per run: when it ran, the commit, NumPy's version, the two speedups, and the marks that apply.
+    """
+    fused_by_run = {run.path: speedup for group in fused.groups for run, speedup in group.points}
+    lines = []
+    for group in installed.groups:
+        for index, (run, speedup) in enumerate(group.points):
+            marks = [mark for mark, applies in (("break", group.break_before and index == 0), ("busy", run.busy),
+                                                (run.meta["source"], run.meta["source"] != H.NIGHTLY)) if applies]
+            lines.append({"recorded_at": run.recorded_at.strftime("%Y-%m-%d %H:%M"), "commit": run.commit[:H.SHORT_COMMIT],
+                          "numpy": run.meta["numpy"], "installed": speedup, "fused": fused_by_run.get(run.path),
+                          "marks": marks})
+    return lines
+
+
+def _fusion_report(ref: str, machine: str, program: Optional[str]) -> None:
+    """Print the recorded runs of the fusion corpus on one machine: `delivery history --fusion`.
+
+    Args:
+        ref: The branch the runs are read from.
+        machine: The machine's slug.
+        program: The one program to show, or None for the headline and every program.
+
+    Raises:
+        typer.Exit: If the ref is missing.
+    """
+    try:
+        runs = H.load_runs(ref, kind=H.FUSION_DIR)
+    except H.HistoryError as error:
+        log.error("%s", error)
+        raise typer.Exit(EXIT_FAILED)
+    names = [program] if program else list(dict.fromkeys(
+        row["program"] for run in runs if run.machine == machine for row in run.rows))
+    blocks = [] if program else [{"program": None, "lines": _fusion_lines(
+        H.fusion_headline_series(runs, machine, H.INSTALLED), H.fusion_headline_series(runs, machine, H.FUSED))}]
+    blocks += [{"program": name, "lines": _fusion_lines(H.program_series(runs, machine, name, H.INSTALLED),
+                                                        H.program_series(runs, machine, name, H.FUSED))}
+               for name in names]
+    log.info("%s", render("fusion_history.txt.j2", machine=machine, ref=ref, blocks=blocks,
+                          machines=H.machines(runs), busy_load=BUSY_LOAD).rstrip("\n"))
+
+
 @app.command(name="history")
 def history_report(
     machine: Optional[str] = typer.Option(None, help="Machine, as its history directory is named. Default: this one."),
-    workload: Optional[str] = typer.Option(None, help="One workload. Default: the headline and every workload."),
-    size: str = typer.Option(H.HEADLINE_SIZE, help="The size: S, M or L."),
+    workload: Optional[str] = typer.Option(None, help="One workload, or with --fusion one program. Default: the "
+                                           "headline and every one."),
+    size: str = typer.Option(H.HEADLINE_SIZE, help="The size: S, M or L. Not with --fusion, whose runs have one."),
     ref: str = typer.Option(H.DEFAULT_REF, help="The branch the runs are read from."),
+    fusion: bool = typer.Option(False, help="The lazy layer's fusion corpus, installed and fused, instead of the "
+                                "workloads."),
 ) -> None:
     """Print the recorded workload runs of one machine, in the order they ran.
 
@@ -321,16 +371,20 @@ def history_report(
 
     Args:
         machine: The machine's slug, or None for the one this runs on.
-        workload: The one workload to show, or None for the headline and all of them.
+        workload: The one workload or program to show, or None for the headline and all of them.
         size: The size to show.
         ref: The branch the runs are read from.
+        fusion: Whether to show the fusion corpus's runs instead of the workloads'.
     """
+    machine = machine or _slug(T.machine())
+    if fusion:
+        _fusion_report(ref, machine, workload)
+        return
     try:
         runs = H.load_runs(ref)
     except H.HistoryError as error:
         log.error("%s", error)
         raise typer.Exit(EXIT_FAILED)
-    machine = machine or _slug(T.machine())
     names = [workload] if workload else list(dict.fromkeys(
         row["workload"] for run in runs if run.machine == machine for row in run.rows))
     series = [] if workload else [H.headline_series(runs, machine, size)]

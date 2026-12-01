@@ -30,7 +30,7 @@
 
 // The methods that are hooked, as indices into `methods`.
 enum { M_ASTYPE, M_SUM, M_NONZERO, M_CUMSUM, M_SEARCHSORTED, M_ARGMAX, M_ARGMIN, M_CLIP, M_ACCUMULATE, M_REDUCEAT,
-       M_ANY, M_ROUND, M_ARGSORT, M_TAKE, M_COUNT };
+       M_ANY, M_ROUND, M_ARGSORT, M_SORT, M_TAKE, M_COUNT };
 
 // The type whose method table holds a hooked method. The ufunc type is reached
 // through NumPy's table of pointers, which is filled only when the module is
@@ -474,29 +474,33 @@ static PyObject *method_cumsum(PyObject *self, PyObject *args, PyObject *kwargs)
 
 // ------------------------------------------------------------ searchsorted
 
-// Choose the kernel for a search of `a`, which is float64 or int64, from the
-// `side` argument: absent or 'left' gives the left kernel of that element
-// type, 'right' the right one. Returns HK_KERNEL_COUNT for anything else,
-// including a subclass of str, which is left for NumPy to judge.
+// Choose the kernel for a search of `a`, which is float64, float32 or int64,
+// from the `side` argument: absent or 'left' gives the left kernel of that
+// element type, 'right' the right one. Returns HK_KERNEL_COUNT for anything
+// else, including a subclass of str, which is left for NumPy to judge.
 static hk_kernel search_kernel(PyArrayObject *a, PyObject *side) {
-    const bool integers = PyArray_TYPE(a) == NPY_INT64;
+    const int type = PyArray_TYPE(a);
     if (side == NULL || (PyUnicode_CheckExact(side) && hk_text_is(side, "left"))) {
-        return integers ? HK_SEARCHSORTED_I64 : HK_SEARCHSORTED_F64;
+        return type == NPY_INT64 ? HK_SEARCHSORTED_I64 : type == NPY_FLOAT ? HK_SEARCHSORTED_F32 : HK_SEARCHSORTED_F64;
     }
     if (PyUnicode_CheckExact(side) && hk_text_is(side, "right")) {
-        return integers ? HK_SEARCHSORTED_RIGHT_I64 : HK_SEARCHSORTED_RIGHT_F64;
+        return type == NPY_INT64   ? HK_SEARCHSORTED_RIGHT_I64
+               : type == NPY_FLOAT ? HK_SEARCHSORTED_RIGHT_F32
+                                   : HK_SEARCHSORTED_RIGHT_F64;
     }
     return HK_KERNEL_COUNT;
 }
 
-// Run one of the four search kernels, which have one signature but for the
-// element type: `a` holds n sorted elements and `v` the needles, both float64
-// for the float64 kernels and both int64 for the int64 ones; `out` gets one
-// position per needle.
+// Run one of the six search kernels, which have one signature but for the
+// element type: `a` holds n sorted elements and `v` the needles, both of the
+// kernel's element type (float64, float32 or int64); `out` gets one position
+// per needle.
 static void run_search(hk_kernel kernel, const void *a, const void *v, int64_t *out, size_t n, size_t needles) {
     switch (kernel) {
     case HK_SEARCHSORTED_F64: searchsorted_f64(a, v, out, n, needles); break;
     case HK_SEARCHSORTED_RIGHT_F64: searchsorted_right_f64(a, v, out, n, needles); break;
+    case HK_SEARCHSORTED_F32: searchsorted_f32(a, v, out, n, needles); break;
+    case HK_SEARCHSORTED_RIGHT_F32: searchsorted_right_f32(a, v, out, n, needles); break;
     case HK_SEARCHSORTED_I64: searchsorted_i64(a, v, out, n, needles); break;
     default: searchsorted_right_i64(a, v, out, n, needles); break;
     }
@@ -507,15 +511,23 @@ static void run_search(hk_kernel kernel, const void *a, const void *v, int64_t *
 // np.intp scalar. Returns NULL with no exception set if `needle` is not a
 // number the kernel's element type holds as NumPy would convert it: for
 // float64 a Python float, or a Python int a double holds exactly; for int64
-// an np.int64, or a Python int that fits int64.
+// an np.int64, or a Python int that fits int64; for float32 an np.float32
+// only. A Python float or int against a float32 array is NumPy's: it finds
+// float64 as the common type and converts the whole array to it, so the
+// comparison is made in float64, and the conversion of a signalling NaN in
+// the array would warn.
 static PyObject *searchsorted_scalar(PyArrayObject *a, PyObject *needle, hk_kernel kernel) {
-    // The needle's eight bytes, as the element type of `a`.
+    // The needle's bytes, as the element type of `a`.
     union {
         double f64;
+        float f32;
         int64_t i64;
     } value;
     if (PyArray_TYPE(a) == NPY_INT64) {
         if (!hk_as_int64(needle, &value.i64)) return NULL;
+    } else if (PyArray_TYPE(a) == NPY_FLOAT) {
+        if (!Py_IS_TYPE(needle, &PyFloat32ArrType_Type)) return NULL;
+        value.f32 = PyArrayScalar_VAL(needle, Float32);
     } else if (!hk_as_exact_double(needle, &value.f64)) {
         return NULL;
     }
@@ -589,9 +601,11 @@ static PyObject *searchsorted_f32_needles(PyArrayObject *a, PyArrayObject *v, hk
     return result;
 }
 
-// a.searchsorted(v) for a one-dimensional contiguous float64 or int64 array
-// `a` and needles of the same element type: a contiguous array of any shape,
-// whose shape the result takes, or one number (see searchsorted_scalar).
+// a.searchsorted(v) for a one-dimensional contiguous float64, float32 or
+// int64 array `a` and needles of the same element type: a contiguous array of
+// any shape, whose shape the result takes, or one number (see
+// searchsorted_scalar). float32 has kernels of its own, which compare in
+// float32 as NumPy does for float32 needles: no argument is converted.
 // A float64 array also takes a contiguous float32 array of needles of any
 // shape (see searchsorted_f32_needles).
 // `side` must be absent, 'left' or 'right'; each side has its own kernel.
@@ -644,7 +658,7 @@ static HK_NOINLINE PyObject *try_searchsorted(PyObject *self, PyObject *const *a
 // The array's type is tested before the arguments are looked at: most calls
 // are for another element type, and rejecting those must cost almost nothing.
 static PyObject *method_searchsorted(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-    if (hk_is_flat_1d(self, NPY_DOUBLE) || hk_is_flat_1d(self, NPY_INT64)) {
+    if (hk_is_flat_1d(self, NPY_DOUBLE) || hk_is_flat_1d(self, NPY_INT64) || hk_is_flat_1d(self, NPY_FLOAT)) {
         PyObject *result = try_searchsorted(self, args, nargs, kwnames);
         if (result != NULL) return result;
     }
@@ -767,35 +781,45 @@ static PyObject *method_clip(PyObject *self, PyObject *const *args, Py_ssize_t n
 // -------------------------------------------------------------- accumulate
 
 // The ufunc objects `np.maximum` and `np.fmax`, the two whose accumulation of
-// one dimension has a kernel; `np.fmax` is also the one whose reduceat has one. NumPy keeps one
-// of each, so a call is recognised by comparing `self` with them. Fetched
-// when the first of the two hooks is applied, and kept.
+// one dimension has a kernel, and with `np.minimum` and `np.fmin` the four
+// whose reduceat has one. NumPy keeps one of each, so a call is recognised
+// by comparing `self` with them. Fetched when the first of the hooks is
+// applied, and kept.
 static PyObject *maximum_ufunc;
 static PyObject *fmax_ufunc;
+static PyObject *minimum_ufunc;
+static PyObject *fmin_ufunc;
 
 // np.add and np.multiply, which have row loops (below).
 static PyObject *add_ufunc;
 static PyObject *multiply_ufunc;
 
-// Fetch np.maximum, np.fmax, np.add and np.multiply. See hk_method.prepare.
-// Also the preparation of method.cumsum, whose row loop is np.add's.
+// Fetch np.maximum, np.fmax, np.minimum, np.fmin, np.add and np.multiply.
+// See hk_method.prepare. Also the preparation of method.cumsum, whose row
+// loop is np.add's.
 static int accumulate_prepare(void) {
     if (multiply_ufunc != NULL) return 0;
     PyObject *numpy = PyImport_ImportModule("numpy");
     if (numpy == NULL) return -1;
     PyObject *maximum = PyObject_GetAttrString(numpy, "maximum");
     PyObject *fmax = maximum != NULL ? PyObject_GetAttrString(numpy, "fmax") : NULL;
-    PyObject *add = fmax != NULL ? PyObject_GetAttrString(numpy, "add") : NULL;
+    PyObject *minimum = fmax != NULL ? PyObject_GetAttrString(numpy, "minimum") : NULL;
+    PyObject *fmin = minimum != NULL ? PyObject_GetAttrString(numpy, "fmin") : NULL;
+    PyObject *add = fmin != NULL ? PyObject_GetAttrString(numpy, "add") : NULL;
     PyObject *multiply = add != NULL ? PyObject_GetAttrString(numpy, "multiply") : NULL;
     Py_DECREF(numpy);
     if (multiply == NULL) {
         Py_XDECREF(maximum);
         Py_XDECREF(fmax);
+        Py_XDECREF(minimum);
+        Py_XDECREF(fmin);
         Py_XDECREF(add);
         return -1;
     }
     maximum_ufunc = maximum;
     fmax_ufunc = fmax;
+    minimum_ufunc = minimum;
+    fmin_ufunc = fmin;
     add_ufunc = add;
     multiply_ufunc = multiply;
     return 0;
@@ -816,26 +840,30 @@ static bool accumulate_axis_is_first(PyObject *axis) {
 // `ufunc` is np.maximum or np.fmax: the kernel for its accumulation of
 // `array`, or HK_KERNEL_COUNT when there is none. int64 takes cummax_i64
 // under either ufunc: for integers the two are one function, and NumPy returns
-// int64 for both. float64 takes cumfmax_f64 under np.fmax only. np.maximum
-// on floats propagates NaN, which neither kernel does.
+// int64 for both. float64 takes cumfmax_f64 under np.fmax, which ignores
+// NaN, and cummax_f64 under np.maximum, which propagates it.
 static hk_kernel accumulate_kernel(PyObject *ufunc, PyObject *array) {
     if (hk_is_flat_1d(array, NPY_INT64)) return HK_CUMMAX_I64;
-    if (ufunc == fmax_ufunc && hk_is_flat_1d(array, NPY_DOUBLE)) return HK_CUMFMAX_F64;
-    return HK_KERNEL_COUNT;
+    if (!hk_is_flat_1d(array, NPY_DOUBLE)) return HK_KERNEL_COUNT;
+    return ufunc == fmax_ufunc ? HK_CUMFMAX_F64 : HK_CUMMAX_F64;
 }
 
-// True when np.fmax.accumulate of the `n` doubles at `values` is left to
-// NumPy: the array holds a signalling NaN, a negative zero, or NaNs of more
-// than one bit pattern.
+// True when np.fmax.accumulate or np.maximum.accumulate of the `n` doubles at
+// `values` is left to NumPy: the array holds a signalling NaN, a negative
+// zero, or NaNs of more than one bit pattern. The guard of cumfmax_f64 and
+// cummax_f64, and of the row loops of both ufuncs.
 //
 // cumfmax_f64 ignores every NaN; NumPy ignores a quiet one and answers a
-// signalling one with a quiet NaN, through the C library's fmax. The other two
-// are where NumPy's own answer depends on its build: which zero a running
-// maximum of zeros of both signs is, and which NaN an output is while every
-// element so far is NaN. NumPy's x86-64 and ARM64 builds give a different sign
-// for the zero (seen in CI on Apple Silicon), and the kernel reproduces one
-// build. Both conditions are broader than needed, since a negative zero
-// matters only where a zero is the running maximum, and are kept simple.
+// signalling one with a quiet NaN, through the C library's fmax. cummax_f64
+// propagates a NaN, and NumPy's builds differ on whether a signalling NaN
+// comes out quieted. The other two are where NumPy's own answer depends on
+// its build: which zero a running maximum of zeros of both signs is, and
+// which NaN an output is while every element so far is NaN (fmax) or after a
+// second NaN of another pattern (maximum). NumPy's x86-64 and ARM64 builds
+// give a different sign for the zero (seen in CI on Apple Silicon), and the
+// kernels reproduce neither build there. Both conditions are broader than
+// needed, since a negative zero matters only where a zero is the running
+// maximum, and are kept simple.
 //
 // One pass with no branch. A NaN is the one value that differs from itself:
 // `nan` is all ones for one. `set` and `clear` gather the bits set and clear
@@ -960,12 +988,12 @@ static HK_TARGET_KERNEL_LEVEL bool fmax_accumulate_left_to_numpy(const double *v
 // contiguous array with at least one element, `axis` the first, and `dtype`
 // and `out` absent or None. The parameters are NumPy's, which takes all four
 // by position or by keyword. The result is a new array of the input's type
-// and length, so it cannot overlap the input, which both kernels require.
+// and length, so it cannot overlap the input, which the kernels require.
 //
 // A float64 array is read first (fmax_accumulate_left_to_numpy), and one
 // that holds a signalling NaN, a negative zero, or NaNs of several patterns
-// is NumPy's. The kernel's vmaxpd sets the invalid-operation flag for every
-// NaN operand, quiet ones included, and NumPy's own loop leaves no flag
+// is NumPy's. A float64 kernel's vmaxpd sets the invalid-operation flag for
+// every NaN operand, quiet ones included, and NumPy's own loop leaves no flag
 // behind, so the flags are cleared after it (hk_clear_float_flags), as after
 // the clip kernels.
 static HK_NOINLINE PyObject *try_accumulate(PyObject *ufunc, PyObject *const *args, Py_ssize_t nargs,
@@ -1001,7 +1029,11 @@ static HK_NOINLINE PyObject *try_accumulate(PyObject *ufunc, PyObject *const *ar
         } else {
             left = fmax_accumulate_left_to_numpy(PyArray_DATA(x), (size_t)n);
             if (!left) {
-                cumfmax_f64(PyArray_DATA(x), out, (size_t)n);
+                if (kernel == HK_CUMFMAX_F64) {
+                    cumfmax_f64(PyArray_DATA(x), out, (size_t)n);
+                } else {
+                    cummax_f64(PyArray_DATA(x), out, (size_t)n);
+                }
                 hk_clear_float_flags();
             }
         }
@@ -1385,8 +1417,12 @@ static bool check_ahead(const double *x, uint64_t n, uint64_t upto, uint64_t *ch
     return true;
 }
 
-// Every run of np.fmax.reduceat(x, indices), into `out`, one element per
-// index. NumPy's rule for run i: it ends at indices[i + 1], or at n for the
+// A reduceat kernel on float64: the reduction of the `n` elements at `x`, n
+// at least 1.
+typedef double (*reduce_f64_kernel)(const double *x, size_t n);
+
+// Every run of ufunc.reduceat(x, indices), into `out`, one element per
+// index, `reduce` the ufunc's kernel. NumPy's rule for run i: it ends at indices[i + 1], or at n for the
 // last run; if it starts before it ends, its result is the reduction of
 // x[indices[i]:end], and otherwise the single element x[indices[i]]. A run of
 // one element is that element too, so the kernel, which needs at least one,
@@ -1402,14 +1438,16 @@ static bool check_ahead(const double *x, uint64_t n, uint64_t upto, uint64_t *ch
 // elements a run uses (check_ahead): everything below the furthest element
 // any run has used. The last run ends at n, so the whole array is read by
 // the end. A signalling NaN anywhere sends the call to NumPy: NumPy's fmax
-// answers one with a quiet NaN, where the kernel would skip it.
+// answers one with a quiet NaN, where the kernel would skip it, and which
+// NaN np.maximum returns for one depends on NumPy's build.
 //
 // Returns false at the first index outside [0, n), whose call is NumPy's (it
 // raises IndexError), and when `x` holds a signalling NaN. Inside the loop
 // the only call besides the kernel is the check, once per block of
 // elements. The loop runs once per run of perhaps 16 elements, where the
 // kernel takes about 1.5 ns.
-static bool fmax_runs(const double *x, uint64_t n, const npy_intp *indices, size_t m, double *out) {
+static bool runs_f64(reduce_f64_kernel reduce, const double *x, uint64_t n, const npy_intp *indices, size_t m,
+                     double *out) {
     uint64_t checked = 0;
     uint64_t start = (uint64_t)indices[0];
     if (start >= n) return false;
@@ -1419,11 +1457,59 @@ static bool fmax_runs(const double *x, uint64_t n, const npy_intp *indices, size
         // One past the last element the run reads.
         const uint64_t last = end > start + 1 ? end : start + 1;
         if (last > checked && !check_ahead(x, n, last, &checked)) return false;
-        out[i] = end > start + 1 ? fmax_reduce_f64(x + start, (size_t)(end - start)) : x[start];
+        out[i] = end > start + 1 ? reduce(x + start, (size_t)(end - start)) : x[start];
         start = end;
     }
     if (n > checked && !check_ahead(x, n, n, &checked)) return false;
-    out[m - 1] = n > start + 1 ? fmax_reduce_f64(x + start, (size_t)(n - start)) : x[start];
+    out[m - 1] = n > start + 1 ? reduce(x + start, (size_t)(n - start)) : x[start];
+    return true;
+}
+
+// The float32 versions of hk_has_signalling_nan, check_ahead and runs_f64,
+// for np.fmax.reduceat and np.fmin.reduceat on float32. The quiet bit of a
+// float is the top bit of its fraction, bit 22. One loop with no branch on
+// both architectures, with masks as wide as an element so that the compiler
+// makes vector code of it; the NaN compare is the quiet kind, as in the
+// float64 version.
+static HK_TARGET_KERNEL_LEVEL bool has_signalling_nan_f32(const float *values, size_t n) {
+    // The quiet bit of a NaN.
+    const uint32_t quiet = 0x00400000U;
+    uint32_t clear = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t bits;
+        memcpy(&bits, &values[i], sizeof bits);
+        const uint32_t nan = values[i] != values[i] ? ~0U : 0;
+        clear |= ~bits & nan;
+    }
+    return (clear & quiet) != 0;
+}
+
+static bool check_ahead_f32(const float *x, uint64_t n, uint64_t upto, uint64_t *checked) {
+    uint64_t to = upto - *checked < REDUCEAT_CHECK_BLOCK ? *checked + REDUCEAT_CHECK_BLOCK : upto;
+    if (to > n) to = n;
+    if (has_signalling_nan_f32(x + *checked, (size_t)(to - *checked))) return false;
+    *checked = to;
+    return true;
+}
+
+// A reduceat kernel on float32, as reduce_f64_kernel.
+typedef float (*reduce_f32_kernel)(const float *x, size_t n);
+
+static bool runs_f32(reduce_f32_kernel reduce, const float *x, uint64_t n, const npy_intp *indices, size_t m,
+                     float *out) {
+    uint64_t checked = 0;
+    uint64_t start = (uint64_t)indices[0];
+    if (start >= n) return false;
+    for (size_t i = 0; i + 1 < m; i++) {
+        const uint64_t end = (uint64_t)indices[i + 1];
+        if (end >= n) return false;
+        const uint64_t last = end > start + 1 ? end : start + 1;
+        if (last > checked && !check_ahead_f32(x, n, last, &checked)) return false;
+        out[i] = end > start + 1 ? reduce(x + start, (size_t)(end - start)) : x[start];
+        start = end;
+    }
+    if (n > checked && !check_ahead_f32(x, n, n, &checked)) return false;
+    out[m - 1] = n > start + 1 ? reduce(x + start, (size_t)(n - start)) : x[start];
     return true;
 }
 
@@ -1504,23 +1590,56 @@ static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed(const double *values, size_t n
     return (set & clear) != 0;
 }
 
+// The float32 versions of has_negative_zero and nans_are_mixed, written as
+// the x86-64 versions of the float64 ones: one loop with no branch, masks as
+// wide as an element. The pattern of -0.0 is the sign bit alone.
+static HK_TARGET_KERNEL_LEVEL bool has_negative_zero_f32(const float *values, size_t n) {
+    // The pattern of -0.0.
+    const uint32_t negative_zero = 0x80000000U;
+    uint32_t seen = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t bits;
+        memcpy(&bits, &values[i], sizeof bits);
+        seen |= bits == negative_zero ? ~0U : 0;
+    }
+    return seen != 0;
+}
+
+static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed_f32(const float *values, size_t n) {
+    // Clears the sign bit.
+    const uint32_t magnitude = 0x7fffffffU;
+    // The pattern of infinity, which the magnitude of every NaN is above.
+    const int32_t infinity = 0x7f800000;
+    uint32_t set = 0, clear = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t bits;
+        memcpy(&bits, &values[i], sizeof bits);
+        const uint32_t nan = (int32_t)(bits & magnitude) > infinity ? ~0U : 0;
+        set |= bits & nan;
+        clear |= ~bits & nan;
+    }
+    return (set & clear) != 0;
+}
+
 // True when the results of the runs of `x`, `out[0..m)`, hold one whose bits
 // NumPy does not fix apart from the lane structure of its vector loop: a
 // zero, when `x` holds a negative zero, or a NaN, when the NaNs of `x` are
-// not all of one pattern. For a zero maximum with zeros of both signs
+// not all of one pattern. The same holds of all four ufuncs with a reduceat
+// kernel: the maximum and the minimum, NaN ignored (fmax, fmin) or
+// propagated (maximum, minimum). For a zero maximum with zeros of both signs
 // present, or a run that is all NaN with different NaNs, NumPy's answer
 // depends on which lane of its loop each element falls in, and NumPy picks
 // its AVX2 or its AVX-512 loop when it runs, which have four and eight
 // lanes, and its ARM64 loop a chain of fmaxnm. Everywhere else every correct
-// maximum is the same number. The kernel reproduces the AVX2 loop; the
-// binding does not depend on it, and leaves such calls to NumPy. The spec's
-// domain is this condition, one run at a time, so the judge checks the
-// kernel only where every loop agrees.
+// maximum is the same number. The x86-64 kernel of np.fmax reproduces the
+// AVX2 loop; the binding does not depend on it, and leaves such calls to
+// NumPy. Each spec's domain is this condition, one run at a time, so the
+// judge checks a kernel only where every loop agrees.
 //
 // The results are read first, which is short: one per run. `x` is read again
 // only when a result is a zero or a NaN. The comparisons raise no flag for a
 // quiet NaN, and `out` holds no other kind.
-static bool fmax_runs_ambiguous(const double *x, size_t n, const double *out, size_t m) {
+static bool runs_ambiguous_f64(const double *x, size_t n, const double *out, size_t m) {
     bool zero = false, nan = false;
     for (size_t i = 0; i < m; i++) {
         zero |= out[i] == 0.0;
@@ -1529,30 +1648,84 @@ static bool fmax_runs_ambiguous(const double *x, size_t n, const double *out, si
     return (zero && has_negative_zero(x, n)) || (nan && nans_are_mixed(x, n));
 }
 
-// np.fmax.reduceat(x, indices) on a one-dimensional contiguous float64 array
-// with at least one element, `indices` a one-dimensional contiguous array of
+static bool runs_ambiguous_f32(const float *x, size_t n, const float *out, size_t m) {
+    bool zero = false, nan = false;
+    for (size_t i = 0; i < m; i++) {
+        zero |= out[i] == 0.0f;
+        nan |= out[i] != out[i];
+    }
+    return (zero && has_negative_zero_f32(x, n)) || (nan && nans_are_mixed_f32(x, n));
+}
+
+// True when one of the `m` results at `out` is NaN. On x86-64, NumPy's
+// np.maximum and np.minimum give a NaN of their own for a run that holds
+// one, not the element's bits, which the kernels return as the ARM64 build of
+// NumPy does (shown by CI's Linux runner on NaNs of one pattern, with and
+// without a payload). There a NaN result sends the call to NumPy.
+static bool any_nan_f64(const double *out, size_t m) {
+    bool nan = false;
+    for (size_t i = 0; i < m; i++) nan |= out[i] != out[i];
+    return nan;
+}
+
+// `ufunc` is one of np.fmax, np.fmin, np.maximum and np.minimum: the kernel
+// for its reduceat of `array`, or HK_KERNEL_COUNT when there is none. float64
+// has a kernel for each; float32 for np.fmax and np.fmin.
+static hk_kernel reduceat_kernel(PyObject *ufunc, PyObject *array) {
+    if (hk_is_flat_1d(array, NPY_DOUBLE)) {
+        if (ufunc == fmax_ufunc) return HK_FMAX_REDUCE_F64;
+        if (ufunc == fmin_ufunc) return HK_FMIN_REDUCE_F64;
+        if (ufunc == maximum_ufunc) return HK_MAXIMUM_REDUCE_F64;
+        return HK_MINIMUM_REDUCE_F64;
+    }
+    if (hk_is_flat_1d(array, NPY_FLOAT)) {
+        if (ufunc == fmax_ufunc) return HK_FMAX_REDUCE_F32;
+        if (ufunc == fmin_ufunc) return HK_FMIN_REDUCE_F32;
+    }
+    return HK_KERNEL_COUNT;
+}
+
+// The function of a float64 reduceat kernel.
+static reduce_f64_kernel reduce_f64_of(hk_kernel kernel) {
+    switch (kernel) {
+    case HK_FMIN_REDUCE_F64: return fmin_reduce_f64;
+    case HK_MAXIMUM_REDUCE_F64: return maximum_reduce_f64;
+    case HK_MINIMUM_REDUCE_F64: return minimum_reduce_f64;
+    default: return fmax_reduce_f64;
+    }
+}
+
+// ufunc.reduceat(x, indices), `ufunc` one of np.fmax, np.fmin, np.maximum and
+// np.minimum, on a one-dimensional contiguous array with at least one
+// element that has a kernel (reduceat_kernel: float64 for all four, float32
+// for np.fmax and np.fmin), `indices` a one-dimensional contiguous array of
 // np.intp (int64) with at least one element, `axis` the first, and `dtype`
 // and `out` absent or None. The parameters are NumPy's, which takes all five
 // by position or by keyword. Indices of another type, and lists, are NumPy's
-// to convert. The result is a new float64 array with one element per index.
+// to convert. The result is a new array of the input's type with one element
+// per index.
 //
 // Three guards, all of which send the whole call to NumPy: a signalling NaN
-// anywhere in `x`, looked for as the runs go (fmax_runs); and, after the
-// runs, a zero result when `x` holds a negative zero, and a NaN result when
-// its NaNs are of more than one pattern (fmax_runs_ambiguous). The kernel's vmaxpd sets the
-// invalid-operation flag for every NaN operand, quiet ones included, and
-// NumPy's own loop leaves no flag behind, so the flags are cleared after the
-// kernel (hk_clear_float_flags), as after the clip kernels.
-static HK_NOINLINE PyObject *try_reduceat(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+// anywhere in `x`, looked for as the runs go (runs_f64, runs_f32); and, after
+// the runs, a zero result when `x` holds a negative zero, and a NaN result
+// when its NaNs are of more than one pattern (runs_ambiguous_f64,
+// runs_ambiguous_f32); and on x86-64 a NaN result of np.maximum or np.minimum
+// (any_nan_f64). A kernel's vmaxpd sets the invalid-operation flag for
+// every NaN operand, quiet ones included, and NumPy's own loop leaves no flag
+// behind, so the flags are cleared after the kernel (hk_clear_float_flags),
+// as after the clip kernels.
+static HK_NOINLINE PyObject *try_reduceat(PyObject *ufunc, PyObject *const *args, Py_ssize_t nargs,
+                                          PyObject *kwnames) {
     enum { ARRAY, INDICES, AXIS, DTYPE, OUT, PARAMETERS };
     static const char *const names[PARAMETERS] = {"array", "indices", "axis", "dtype", "out"};
     // The array is nearly always the first positional argument, and its type
     // decides most calls; it is tested before the arguments are matched.
-    if (nargs >= 1 && !hk_is_flat_1d(args[0], NPY_DOUBLE)) return NULL;
+    if (nargs >= 1 && reduceat_kernel(ufunc, args[0]) == HK_KERNEL_COUNT) return NULL;
     PyObject *bound[PARAMETERS];
     if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) return NULL;
     if (bound[ARRAY] == NULL || bound[INDICES] == NULL) return NULL;
-    if (!hk_is_flat_1d(bound[ARRAY], NPY_DOUBLE) || !hk_is_flat_1d(bound[INDICES], NPY_INTP) ||
+    const hk_kernel kernel = reduceat_kernel(ufunc, bound[ARRAY]);
+    if (kernel == HK_KERNEL_COUNT || !hk_is_flat_1d(bound[INDICES], NPY_INTP) ||
         !accumulate_axis_is_first(bound[AXIS]) || !hk_is_absent(bound[DTYPE]) || !hk_is_absent(bound[OUT])) {
         return NULL;
     }
@@ -1560,36 +1733,51 @@ static HK_NOINLINE PyObject *try_reduceat(PyObject *const *args, Py_ssize_t narg
     const npy_intp n = PyArray_SIZE(x);
     npy_intp m = PyArray_SIZE(indices);
     if (n < 1 || m < 1) return NULL;
-    PyObject *result = PyArray_SimpleNew(1, &m, NPY_DOUBLE);
+    PyObject *result = PyArray_SimpleNew(1, &m, PyArray_TYPE(x));
     if (result == NULL) {
         PyErr_Clear();
         return NULL;
     }
-    const double *data = PyArray_DATA(x);
-    double *out = PyArray_DATA((PyArrayObject *)result);
+    const npy_intp *starts = PyArray_DATA(indices);
+    void *out = PyArray_DATA((PyArrayObject *)result);
     // True when the kernel's results stand and the call is taken.
     bool taken = false;
     {
         HK_BEGIN_NOGIL(n)
-        taken = fmax_runs(data, (uint64_t)n, PyArray_DATA(indices), (size_t)m, out);
-        hk_clear_float_flags();
-        taken = taken && !fmax_runs_ambiguous(data, (size_t)n, out, (size_t)m);
+        if (kernel == HK_FMAX_REDUCE_F32 || kernel == HK_FMIN_REDUCE_F32) {
+            const float *data = PyArray_DATA(x);
+            const reduce_f32_kernel reduce = kernel == HK_FMAX_REDUCE_F32 ? fmax_reduce_f32 : fmin_reduce_f32;
+            taken = runs_f32(reduce, data, (uint64_t)n, starts, (size_t)m, out);
+            hk_clear_float_flags();
+            taken = taken && !runs_ambiguous_f32(data, (size_t)n, out, (size_t)m);
+        } else {
+            const double *data = PyArray_DATA(x);
+            taken = runs_f64(reduce_f64_of(kernel), data, (uint64_t)n, starts, (size_t)m, out);
+            hk_clear_float_flags();
+            taken = taken && !runs_ambiguous_f64(data, (size_t)n, out, (size_t)m);
+#if defined(__x86_64__)
+            if (kernel == HK_MAXIMUM_REDUCE_F64 || kernel == HK_MINIMUM_REDUCE_F64) {
+                taken = taken && !any_nan_f64(out, (size_t)m);
+            }
+#endif
+        }
         HK_END_NOGIL
     }
     if (!taken) {
         Py_DECREF(result);
         return NULL;
     }
-    hk_take(HK_FMAX_REDUCE_F64);
+    hk_take(kernel);
     return result;
 }
 
-// Every ufunc's reduceat arrives here. Any ufunc but np.fmax goes straight on
-// after one pointer comparison, uncounted: no kernel serves it. A call to
-// np.fmax that is not taken is counted.
+// Every ufunc's reduceat arrives here. Any ufunc but np.fmax, np.fmin,
+// np.maximum and np.minimum goes straight on after four pointer comparisons,
+// uncounted: no kernel serves it. A call to one of the four that is not
+// taken is counted.
 static PyObject *method_reduceat(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-    if (self == fmax_ufunc) {
-        PyObject *result = try_reduceat(args, nargs, kwnames);
+    if (self == fmax_ufunc || self == fmin_ufunc || self == maximum_ufunc || self == minimum_ufunc) {
+        PyObject *result = try_reduceat(self, args, nargs, kwnames);
         if (result != NULL) return result;
         hk_pass(HK_OP_REDUCEAT);
     }
@@ -2204,10 +2392,34 @@ static HK_NOINLINE PyObject *try_argsort(PyObject *self, argsort_keys keys, PyOb
     return result;
 }
 
+// The sort a call of m.sort or m.argsort asks for along the last axis of a
+// matrix, from the method's arguments: axis, kind and order by position or
+// keyword, stable by keyword only. False for anything else, `descending`
+// among it. See hk_sort_rows_kind.
+static HK_NOINLINE bool sort_rows_arguments(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames,
+                                            NPY_SORTKIND *kind) {
+    enum { AXIS, KIND, ORDER, STABLE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"axis", "kind", "order", "stable"};
+    enum { POSITIONAL = 3 };
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, POSITIONAL, bound)) return false;
+    return hk_sort_rows_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE], kind);
+}
+
+// m.argsort(axis=1) on a matrix of a few columns, any kind but a NumPy
+// spelling of it the hook does not know: hk_try_argsort_rows. np.argsort(m,
+// axis=1) calls the method.
+static HK_NOINLINE PyObject *try_argsort_rows(PyObject *self, PyObject *const *args, Py_ssize_t nargs,
+                                              PyObject *kwnames) {
+    NPY_SORTKIND kind;
+    if (!sort_rows_arguments(args, nargs, kwnames, &kind)) return NULL;
+    return hk_try_argsort_rows(self, kind);
+}
+
 // The array's type is tested before the arguments are looked at. A call on
 // an element type without a kernel goes on uncounted; one on a type that has
-// a kernel and is not taken (the default kind, an axis of a matrix, a short
-// or nearly sorted array) is counted.
+// a kernel and is not taken (the default kind of a one-dimensional array, a
+// wide matrix, a short or nearly sorted array) is counted.
 static PyObject *method_argsort(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     if (hk_is_plain_array(self)) {
         PyArrayObject *x = (PyArrayObject *)self;
@@ -2216,11 +2428,45 @@ static PyObject *method_argsort(PyObject *self, PyObject *const *args, Py_ssize_
             if (PyArray_NDIM(x) == 1 && PyArray_ISNOTSWAPPED(x)) {
                 PyObject *result = try_argsort(self, keys, args, nargs, kwnames);
                 if (result != NULL) return result;
+            } else if (PyArray_NDIM(x) == 2) {
+                PyObject *result = try_argsort_rows(self, args, nargs, kwnames);
+                if (result != NULL) return result;
             }
             hk_pass(HK_OP_ARGSORT);
         }
     }
     return ((hk_fast_keywords)(void (*)(void))methods[M_ARGSORT].original)(self, args, nargs, kwnames);
+}
+
+// ---------------------------------------------------------------------- sort
+
+// m.sort(axis=1) in place on a matrix of a few columns: hk_try_sort_rows_in_place.
+// NumPy's np.sort copies its argument and calls this method on the copy, so
+// it reaches here whenever the function hook does not take it.
+static HK_NOINLINE PyObject *try_sort_rows(PyObject *self, PyObject *const *args, Py_ssize_t nargs,
+                                           PyObject *kwnames) {
+    NPY_SORTKIND kind;
+    if (!sort_rows_arguments(args, nargs, kwnames, &kind) || !hk_try_sort_rows_in_place(self, kind)) return NULL;
+    Py_RETURN_NONE;
+}
+
+// A call on an array of another element type than float64 and the 64-bit
+// integers goes on uncounted; one on such an array that is not taken (one
+// dimension, more than 16 columns, a layout or argument the loops do not
+// take) is counted, once, here.
+static PyObject *method_sort(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    if (hk_is_plain_array(self)) {
+        PyArrayObject *x = (PyArrayObject *)self;
+        const argsort_keys keys = argsort_key_type(x);
+        if (keys == ARGSORT_F64 || keys == ARGSORT_I64) {
+            if (PyArray_NDIM(x) == 2) {
+                PyObject *result = try_sort_rows(self, args, nargs, kwnames);
+                if (result != NULL) return result;
+            }
+            hk_pass(HK_OP_SORT);
+        }
+    }
+    return ((hk_fast_keywords)(void (*)(void))methods[M_SORT].original)(self, args, nargs, kwnames);
 }
 
 // -------------------------------------------------------------------- take
@@ -2284,6 +2530,7 @@ static hk_method methods[M_COUNT] = {
     [M_ANY] = HK_METHOD("any", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_any),
     [M_ROUND] = HK_METHOD("round", OWNER_NDARRAY, NULL, METH_VARARGS | METH_KEYWORDS, method_round),
     [M_ARGSORT] = HK_METHOD("argsort", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_argsort),
+    [M_SORT] = HK_METHOD("sort", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_sort),
     [M_TAKE] = HK_METHOD("take", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_take),
 };
 
@@ -2345,6 +2592,7 @@ hk_hook hk_method_hooks[] = {
     {"method.any", method_apply, method_remove, M_ANY, false},
     {"method.round", method_apply, method_remove, M_ROUND, false},
     {"method.argsort", method_apply, method_remove, M_ARGSORT, false},
+    {"method.sort", method_apply, method_remove, M_SORT, false},
     {"method.take", method_apply, method_remove, M_TAKE, false},
     {NULL, NULL, NULL, 0, false},
 };
