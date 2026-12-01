@@ -2000,7 +2000,7 @@ static bool round_decimals(PyObject *decimals, long *value) {
 // would give. Compiled for the kernels' level, where rint is one vroundpd
 // per four elements; for any x86-64 it is a call into the C library per
 // element, since SSE2 has no rounding instruction.
-static HK_TARGET_KERNEL_LEVEL void round_loop(const double *restrict x, double *restrict out, size_t n,
+static HK_TARGET_KERNEL_LEVEL void round_loop(const hk_any_f64 *restrict x, double *restrict out, size_t n,
                                               double scale) {
     if (scale == 1.0) {
         for (size_t i = 0; i < n; i++) out[i] = rint(x[i]);
@@ -2013,7 +2013,7 @@ static HK_TARGET_KERNEL_LEVEL void round_loop(const double *restrict x, double *
 // round_loop, between clearing the floating-point flags and reading them.
 // Returns false if a flag NumPy reports was raised: `out` is then not to be
 // used. The flags are left clear either way.
-static bool round_values(const double *x, double *out, size_t n, long places) {
+static bool round_values(const hk_any_f64 *x, double *out, size_t n, long places) {
     hk_clear_float_flags();
     round_loop(x, out, n, ROUND_POWERS[places]);
     const bool raised = hk_float_flags_reported();
