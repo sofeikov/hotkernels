@@ -68,10 +68,11 @@ static hk_function functions[F_COUNT];
 // points per query the pass costs under a third of what NumPy would have
 // spent; with fewer queries than that it would be most of the call.
 #define INTERP_MAX_POINTS_PER_QUERY 64
-// Elements of the buffer np.where spreads a scalar over, and so of each call
-// of the kernel when one side is a scalar: the largest buffer kept on the
-// stack.
-#define WHERE_BLOCK ((npy_intp)(HK_STACK_SCRATCH_BYTES / sizeof(double)))
+// Bytes of the buffer np.where spreads a scalar over, and so of each call of
+// the kernel when one side is a scalar: the largest buffer kept on the stack.
+// It holds HK_STACK_SCRATCH_BYTES / 8 elements of 8 bytes or twice as many of
+// 4.
+#define WHERE_BLOCK_BYTES HK_STACK_SCRATCH_BYTES
 
 // numpy.linspace and the float64 type descriptor, fetched on first use.
 static PyObject *numpy_linspace;
@@ -453,9 +454,138 @@ PyObject *hk_try_sum(PyObject *array) {
     return result;
 }
 
+// ------------------------------------------------ sum along the last axis
+
+// Widest row np.sum(x, axis=-1) is taken for. NumPy's reduction starts each
+// row's result at the identity of addition, +0.0, and its float add loop
+// adds the row to it as `out += pairwise_sum(row)`. Its pairwise sum
+// (loops_utils.h.src) adds a run of fewer than eight elements one after
+// another from -0.0, and a longer one in eight running sums and a tree. So a
+// row of 1 to 7 elements is +0.0 + (((-0.0 + x0) + x1) + ... + x[n-1]): the
+// row added from left to right, a sum of -0.0 made +0.0. float32 is added in
+// float32 the same way. Eight and more are another order and stay NumPy's.
+// Shown for every width, both types and the spellings np.sum, x.sum and
+// np.add.reduce by docs/short-row-sum-design.md.
+#define SUM_ROWS_MAX_COLS 7
+
+// One row width of the loop: out[r] = +0.0 + the `COLS` elements of row r,
+// added from -0.0 one after another. COLS is a constant, so the compiler
+// unrolls the row and may run several rows at once in vector lanes, which
+// keeps every row's additions in their order. -0.0 + x is x, but for a
+// signalling NaN, which both this loop and NumPy's raise the invalid flag
+// for. The +0.0 is kept: it changes a sum of -0.0. `nan` is set when a row's
+// sum is NaN (see SUM_ROWS_LOOP).
+#define SUM_ROWS_FIXED(c_type, COLS)                    \
+    for (size_t r = 0; r < rows; r++) {                  \
+        const c_type *x = m + r * (COLS);                \
+        c_type total = (c_type)-0.0;                     \
+        for (size_t j = 0; j < (COLS); j++) total += x[j]; \
+        out[r] = (c_type)0.0 + total;                    \
+        nan |= out[r] != out[r];                         \
+    }
+
+// The binding's loop: out[r] = NumPy's sum of row r of the `rows` rows of
+// `cols` elements at `m`, for 1 <= cols <= SUM_ROWS_MAX_COLS. It reads each
+// element once and touches no Python object. Returns true when a sum is NaN.
+// Which NaN an addition of two NaNs gives depends on the order of its
+// operands, which the C does not fix (the compiler may swap them, and x86-64
+// keeps the first operand's NaN where it swapped them), so such a call is
+// NumPy's: a row with two NaNs of different bits must give NumPy's one.
+#define SUM_ROWS_LOOP(name, c_type)                                                                \
+    static HK_TARGET_KERNEL_LEVEL bool name(const c_type *m, size_t rows, size_t cols, c_type *out) { \
+        bool nan = false;                                                                          \
+        switch (cols) {                                                                            \
+            case 1: SUM_ROWS_FIXED(c_type, 1) break;                                               \
+            case 2: SUM_ROWS_FIXED(c_type, 2) break;                                               \
+            case 3: SUM_ROWS_FIXED(c_type, 3) break;                                               \
+            case 4: SUM_ROWS_FIXED(c_type, 4) break;                                               \
+            case 5: SUM_ROWS_FIXED(c_type, 5) break;                                               \
+            case 6: SUM_ROWS_FIXED(c_type, 6) break;                                               \
+            default: SUM_ROWS_FIXED(c_type, 7) break;                                              \
+        }                                                                                          \
+        return nan;                                                                                \
+    }
+
+SUM_ROWS_LOOP(sum_rows_f64, double)
+SUM_ROWS_LOOP(sum_rows_f32, float)
+
+// True when `axis` names the last axis of an array of `ndim` dimensions as a
+// Python int: ndim - 1 or -1. None, a tuple, a bool and NumPy integers are
+// NumPy's to interpret.
+static bool names_last_axis(PyObject *axis, int ndim) {
+    if (!PyLong_CheckExact(axis)) return false;
+    int overflow = 0;
+    const long value = PyLong_AsLongAndOverflow(axis, &overflow);
+    return overflow == 0 && (value == ndim - 1 || value == -1);
+}
+
+PyObject *hk_try_sum_rows(PyObject *array, PyObject *axis) {
+    if (!hk_is_plain_array(array)) return NULL;
+    PyArrayObject *a = (PyArrayObject *)array;
+    const int type_num = PyArray_TYPE(a);
+    const int ndim = PyArray_NDIM(a);
+    // An array whose elements are not aligned to their size is copied by
+    // NumPy in blocks of its buffer size, which may cut a row in two and add
+    // the two parts' sums: another order.
+    if (ndim < 2 || !(type_num == NPY_DOUBLE || type_num == NPY_FLOAT) || !PyArray_ISNOTSWAPPED(a) ||
+        !PyArray_IS_C_CONTIGUOUS(a) || !PyArray_ISALIGNED(a) || !names_last_axis(axis, ndim)) {
+        return NULL;
+    }
+    const npy_intp cols = PyArray_DIM(a, ndim - 1);
+    if (cols < 1 || cols > SUM_ROWS_MAX_COLS) return NULL;
+    const npy_intp n = PyArray_SIZE(a);
+    PyObject *result = PyArray_SimpleNew(ndim - 1, PyArray_DIMS(a), type_num);
+    if (result == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    // NumPy clears the four flags it reports before its loop and warns or
+    // raises for any its additions set: an overflow, infinities of both
+    // signs, a signalling NaN. A call whose additions set one is NumPy's, so
+    // that the warning and the NaN's bits are its own.
+    hk_clear_reported_float_flags();
+    bool nan;
+    {
+        HK_BEGIN_NOGIL(n)
+        if (type_num == NPY_DOUBLE) {
+            nan = sum_rows_f64(PyArray_DATA(a), (size_t)(n / cols), (size_t)cols, PyArray_DATA((PyArrayObject *)result));
+        } else {
+            nan = sum_rows_f32(PyArray_DATA(a), (size_t)(n / cols), (size_t)cols, PyArray_DATA((PyArrayObject *)result));
+        }
+        HK_END_NOGIL
+    }
+    if (nan || hk_float_flags_reported()) {
+        hk_clear_reported_float_flags();
+        Py_DECREF(result);
+        return NULL;
+    }
+    hk_take(type_num == NPY_DOUBLE ? HK_SUM_ROWS_F64 : HK_SUM_ROWS_F32);
+    return result;
+}
+
+// np.sum(a, axis, dtype, out) with `axis` the last axis and `dtype` and `out`
+// absent or None, by position or by keyword. keepdims, initial and where,
+// given at all, leave the call to NumPy.
+static HK_NOINLINE PyObject *try_sum_rows_function(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    enum { A, AXIS, DTYPE, OUT, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"a", "axis", "dtype", "out"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) return NULL;
+    if (bound[A] == NULL || bound[AXIS] == NULL || !hk_is_absent(bound[DTYPE]) || !hk_is_absent(bound[OUT])) {
+        return NULL;
+    }
+    return hk_try_sum_rows(bound[A], bound[AXIS]);
+}
+
+// np.sum(x) on a flat array (hk_try_sum), and np.sum(x, axis=-1) along short
+// rows (hk_try_sum_rows).
 static PyObject *call_sum(HK_VECTORCALL_PARAMETERS) {
-    if (PyVectorcall_NARGS(nargsf) == 1 && kwnames == NULL) {
+    const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    if (nargs == 1 && kwnames == NULL) {
         PyObject *result = hk_try_sum(args[0]);
+        if (result != NULL) return result;
+    } else {
+        PyObject *result = try_sum_rows_function(args, nargs, kwnames);
         if (result != NULL) return result;
     }
     hk_pass(HK_OP_SUM);
@@ -1380,41 +1510,85 @@ static void prepare_clip(PyObject *object) {
 // gives the positions that are True, as np.nonzero does: the nonzero_bool
 // kernel, and for a matrix the nonzero_2d_bool kernel, counted under
 // nonzero. With `x` and `y` it selects, element by element, from `x` where
-// the condition is True and from `y` where it is not: the where_f64 kernel,
-// counted under where. NumPy accepts no keywords for either, and a call with
+// the condition is True and from `y` where it is not: the where_f64 and
+// where_f32 kernels, counted under where. NumPy accepts no keywords for either, and a call with
 // keywords or another number of arguments is passed on without being
 // counted.
 //
 // The selection is taken only when it needs no broadcasting and no type
 // conversion: the condition and the arrays have one shape, and the arrays
-// one element type. The kernel only moves 64-bit elements, so it serves
-// float64 and int64 alike, and a NaN keeps its payload. Which type NumPy
-// gives the result follows NEP 50: beside a float64 array a Python float, a
-// Python int or an np.float64 leaves it float64, so such a scalar is taken
-// on either side, converted as a float64 clip bound is (clip_bound_f64: an
-// int only when a double holds it exactly). Beside an int64 array a float
-// would change the result's type, and an int may not fit; both are NumPy's.
+// one element type. where_f64 only moves 64-bit elements, so it serves
+// float64 and int64 alike, and a NaN keeps its payload; where_f32 serves
+// float32. Which type NumPy gives the result follows NEP 50, a Python number
+// being weak beside an array:
+//
+// - Beside a float64 array a Python float, a Python int or an np.float64
+//   leaves it float64, so such a scalar is taken on either side, converted
+//   as a float64 clip bound is (clip_bound_f64: an int only when a double
+//   holds it exactly).
+// - Beside an int64 array a Python int that fits int64, or an np.int64,
+//   leaves it int64 (hk_as_int64). A Python int outside int64 makes NumPy
+//   raise OverflowError; a float, a bool and the other NumPy scalars change
+//   the result's type or are converted by NumPy's own rules. All are NumPy's.
+// - Beside a float32 array a Python float is cast to float32, a Python int
+//   converted to it, and an np.float32 kept (hk_as_float32: a float that
+//   would overflow to an infinity, where NumPy warns, or underflow below the
+//   smallest normal float32 is NumPy's, and an int only up to 2**24 in
+//   magnitude, where every one is a float32 exactly). An np.float64 or any
+//   NumPy integer makes the result float64, and a bool or an np.float16 is
+//   converted by NumPy's rules; those are NumPy's.
 
-// Run where_f64 into a new array of the condition's shape and of NumPy type
-// `type_num`. `a` and `b` are the data of the arrays selected from, of the
+// The scalar np.where spreads over one side, as the bits of one element of
+// the result's type. The spreading copies the integer members, so that no
+// bit pattern goes through a floating-point register.
+typedef union {
+    // The value for a float64 result.
+    double f64;
+    // The value for an int64 result, and the bits of `f64`.
+    int64_t i64;
+    // The value for a float32 result.
+    float f32;
+    // The bits of `f32`.
+    int32_t i32;
+} where_scalar;
+
+// The buffer a scalar is spread over, at either element width.
+typedef union {
+    // For an 8-byte element: float64 or int64.
+    int64_t i64[WHERE_BLOCK_BYTES / sizeof(int64_t)];
+    // For a 4-byte element: float32.
+    int32_t i32[WHERE_BLOCK_BYTES / sizeof(int32_t)];
+} where_spread;
+
+// Run the kernel of NumPy type `type_num` on n elements: where_f32 for
+// float32, where_f64 for float64 and int64, which it moves as bit patterns.
+// The pointers are the condition, the two sides and the output.
+static inline void where_kernel(int type_num, const bool *c, const void *a, const void *b, void *out, size_t n) {
+    if (type_num == NPY_FLOAT) where_f32(c, a, b, out, n);
+    else where_f64(c, a, b, out, n);
+}
+
+// Run where_f64 or where_f32 (where_kernel) into a new array of the
+// condition's shape and of NumPy type `type_num`, NPY_DOUBLE, NPY_INT64 or
+// NPY_FLOAT. `a` and `b` are the data of the arrays selected from, of the
 // condition's size; either may be NULL, and that side is then the scalar
-// `fill` at every position. The result is the binding's own buffer and cannot
-// overlap an input, which the kernel requires.
+// `*fill` at every position. The result is the binding's own buffer and
+// cannot overlap an input, which the kernels require.
 //
-// The kernel reads n elements from each side, so a scalar is spread over a
-// buffer on the stack, WHERE_BLOCK elements long, and the kernel runs block
-// by block with that buffer as the scalar's side. A buffer of n elements
-// would be written in full and read back from wherever it lies; at a million
+// The kernels read n elements from each side, so a scalar is spread over a
+// buffer on the stack, WHERE_BLOCK_BYTES long, and the kernel runs block by
+// block with that buffer as the scalar's side. A buffer of n elements would
+// be written in full and read back from wherever it lies; at a million
 // elements that made the call no faster than NumPy's. The blocks give up the
-// x86-64 kernel's stores past the caches, which it starts from millions of
-// elements.
+// x86-64 where_f64 kernel's stores past the caches, which it starts from
+// millions of elements.
 //
-// Both kernels take any non-zero byte of the condition as True, as NumPy
-// does, but the spec promises only 0 and 1; the condition is checked first,
-// as for the other mask kernels, and one with another byte is NumPy's. Returns NULL with no exception set when the call
-// goes to NumPy after all.
-static HK_NOINLINE PyObject *run_where(PyArrayObject *condition, const void *a, const void *b, double fill,
-                                       int type_num) {
+// The kernels take any non-zero byte of the condition as True, as NumPy
+// does, but the specs promise only 0 and 1; the condition is checked first,
+// as for the other mask kernels, and one with another byte is NumPy's.
+// Returns NULL with no exception set when the call goes to NumPy after all.
+static HK_NOINLINE PyObject *run_where(PyArrayObject *condition, const void *a, const void *b,
+                                       const where_scalar *fill, int type_num) {
     const npy_intp n = PyArray_SIZE(condition);
     PyObject *result = PyArray_SimpleNew(PyArray_NDIM(condition), PyArray_DIMS(condition), type_num);
     if (result == NULL) {
@@ -1422,7 +1596,8 @@ static HK_NOINLINE PyObject *run_where(PyArrayObject *condition, const void *a, 
         return NULL;
     }
     const bool *c = PyArray_DATA(condition);
-    double *out = PyArray_DATA((PyArrayObject *)result);
+    char *out = PyArray_DATA((PyArrayObject *)result);
+    const npy_intp width = type_num == NPY_FLOAT ? (npy_intp)sizeof(float) : (npy_intp)sizeof(double);
     bool clean = true;
     {
         // The kernel reads each input once and writes only the new array, which
@@ -1430,20 +1605,26 @@ static HK_NOINLINE PyObject *run_where(PyArrayObject *condition, const void *a, 
         HK_BEGIN_NOGIL(n)
         if (a != NULL && b != NULL) {
             clean = hk_mask_is_clean((const uint8_t *)c, (size_t)n);
-            if (clean) where_f64(c, a, b, out, (size_t)n);
+            if (clean) where_kernel(type_num, c, a, b, out, (size_t)n);
         } else {
-            double spread[WHERE_BLOCK];
-            const npy_intp filled = n < WHERE_BLOCK ? n : WHERE_BLOCK;
-            for (npy_intp i = 0; i < filled; i++) spread[i] = fill;
-            const double *array = a != NULL ? a : b;
+            where_spread spread;
+            const npy_intp block = WHERE_BLOCK_BYTES / width;
+            const npy_intp filled = n < block ? n : block;
+            if (width == (npy_intp)sizeof(float)) {
+                for (npy_intp i = 0; i < filled; i++) spread.i32[i] = fill->i32;
+            } else {
+                for (npy_intp i = 0; i < filled; i++) spread.i64[i] = fill->i64;
+            }
+            const char *array = a != NULL ? a : b;
             // Each block's condition is checked just before the kernel reads it,
             // from the first-level cache. A bad byte drops the whole result.
-            for (npy_intp done = 0; done < n; done += WHERE_BLOCK) {
-                const size_t count = (size_t)(n - done < WHERE_BLOCK ? n - done : WHERE_BLOCK);
+            for (npy_intp done = 0; done < n; done += block) {
+                const size_t count = (size_t)(n - done < block ? n - done : block);
                 clean = hk_mask_is_clean((const uint8_t *)c + done, count);
                 if (!clean) break;
-                if (a != NULL) where_f64(c + done, array + done, spread, out + done, count);
-                else where_f64(c + done, spread, array + done, out + done, count);
+                const char *side = array + done * width;
+                if (a != NULL) where_kernel(type_num, c + done, side, &spread, out + done * width, count);
+                else where_kernel(type_num, c + done, &spread, side, out + done * width, count);
             }
         }
         HK_END_NOGIL
@@ -1452,33 +1633,50 @@ static HK_NOINLINE PyObject *run_where(PyArrayObject *condition, const void *a, 
         Py_DECREF(result);
         return NULL;
     }
-    hk_take(HK_WHERE_F64);
+    hk_take(type_num == NPY_FLOAT ? HK_WHERE_F32 : HK_WHERE_F64);
     return result;
 }
 
+// Convert the scalar `value` beside a contiguous array of NumPy type
+// `type_num` to the element NumPy's result holds for it, when the result
+// keeps the array's type (see above). Returns false, with no exception set,
+// for a scalar or an array type that is NumPy's.
+static bool where_scalar_for(PyObject *value, int type_num, where_scalar *fill) {
+    switch (type_num) {
+    case NPY_DOUBLE: return clip_bound_f64(value, &fill->f64);
+    case NPY_INT64: return hk_as_int64(value, &fill->i64);
+    case NPY_FLOAT: return hk_as_float32(value, &fill->f32);
+    default: return false;
+    }
+}
+
 // np.where(condition, x, y) for a contiguous boolean condition with at least
-// one dimension and, of exactly its shape, two contiguous float64 arrays, two
-// contiguous int64 arrays, or one contiguous float64 array and a scalar that
-// keeps the result float64 (see above). An empty condition is taken: the
-// kernel writes nothing and the result is NumPy's empty array of that shape.
+// one dimension and, of exactly its shape, two contiguous arrays of float64,
+// int64 or float32, or one such array and a scalar that keeps the result of
+// the array's type (see above), on either side. An empty condition is taken:
+// the kernel writes nothing and the result is NumPy's empty array of that
+// shape.
 static HK_NOINLINE PyObject *try_where(PyObject *condition, PyObject *x, PyObject *y) {
     if (!hk_is_flat(condition, NPY_BOOL)) return NULL;
     PyArrayObject *c = (PyArrayObject *)condition;
-    double fill = 0.0;
+    where_scalar fill = {.i64 = 0};
     if (hk_is_plain_array(x) && hk_is_plain_array(y)) {
         const int type_num = PyArray_TYPE((PyArrayObject *)x);
-        if (type_num != NPY_DOUBLE && type_num != NPY_INT64) return NULL;
+        if (type_num != NPY_DOUBLE && type_num != NPY_INT64 && type_num != NPY_FLOAT) return NULL;
         if (!hk_is_flat(x, type_num) || !hk_is_flat(y, type_num)) return NULL;
         if (!hk_same_shape(c, (PyArrayObject *)x) || !hk_same_shape(c, (PyArrayObject *)y)) return NULL;
-        return run_where(c, PyArray_DATA((PyArrayObject *)x), PyArray_DATA((PyArrayObject *)y), fill, type_num);
+        return run_where(c, PyArray_DATA((PyArrayObject *)x), PyArray_DATA((PyArrayObject *)y), &fill, type_num);
     }
-    if (hk_is_flat(x, NPY_DOUBLE) && hk_same_shape(c, (PyArrayObject *)x) && clip_bound_f64(y, &fill)) {
-        return run_where(c, PyArray_DATA((PyArrayObject *)x), NULL, fill, NPY_DOUBLE);
-    }
-    if (hk_is_flat(y, NPY_DOUBLE) && hk_same_shape(c, (PyArrayObject *)y) && clip_bound_f64(x, &fill)) {
-        return run_where(c, NULL, PyArray_DATA((PyArrayObject *)y), fill, NPY_DOUBLE);
-    }
-    return NULL;
+    // One side an array, the other a scalar.
+    const bool x_is_array = hk_is_plain_array(x);
+    PyObject *array = x_is_array ? x : y;
+    PyObject *scalar = x_is_array ? y : x;
+    if (!hk_is_plain_array(array)) return NULL;
+    const int type_num = PyArray_TYPE((PyArrayObject *)array);
+    if (!hk_is_flat(array, type_num) || !hk_same_shape(c, (PyArrayObject *)array)) return NULL;
+    if (!where_scalar_for(scalar, type_num, &fill)) return NULL;
+    const void *data = PyArray_DATA((PyArrayObject *)array);
+    return x_is_array ? run_where(c, data, NULL, &fill, type_num) : run_where(c, NULL, data, &fill, type_num);
 }
 
 // np.where(condition, x, y), and np.where(condition) with nothing but a
