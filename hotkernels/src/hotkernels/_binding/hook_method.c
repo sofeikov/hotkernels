@@ -134,10 +134,27 @@ static PyObject *method_astype(PyObject *self, PyObject *const *args, Py_ssize_t
 
 // --------------------------------------------------------------------- sum
 
-// x.sum() with no arguments.
+// x.sum(axis, dtype, out) with `axis` the last axis and `dtype` and `out`
+// absent or None, by position or by keyword: hk_try_sum_rows. The method's
+// other parameters, keepdims, initial and where, given at all, leave the
+// call to NumPy.
+static HK_NOINLINE PyObject *try_sum_rows_method(PyObject *self, PyObject *const *args, Py_ssize_t nargs,
+                                                 PyObject *kwnames) {
+    enum { AXIS, DTYPE, OUT, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"axis", "dtype", "out"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) return NULL;
+    if (bound[AXIS] == NULL || !hk_is_absent(bound[DTYPE]) || !hk_is_absent(bound[OUT])) return NULL;
+    return hk_try_sum_rows(self, bound[AXIS]);
+}
+
+// x.sum() with no arguments, and x.sum(axis=-1) along short rows.
 static PyObject *method_sum(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     if (nargs == 0 && kwnames == NULL) {
         PyObject *result = hk_try_sum(self);
+        if (result != NULL) return result;
+    } else if (hk_is_plain_array(self)) {
+        PyObject *result = try_sum_rows_method(self, args, nargs, kwnames);
         if (result != NULL) return result;
     }
     hk_pass(HK_OP_SUM);

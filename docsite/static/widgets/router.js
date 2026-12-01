@@ -108,6 +108,40 @@ function slotStage(via, rows = false) {
   };
 }
 
+// A float64 comparison: hook_ufunc.c call_lane; below it hook_loop.c, the
+// loops of the six comparisons, ARM64 only (HK_COMPARE_LOOP). The lane calls
+// the loop NumPy would run, which on Apple Silicon is the binding's, so a
+// small call ends there too.
+//   code         the statement
+//   laneLayout   how the lane's layout check reads
+//   laneGiven    the lane's other conditions, shown as met
+//   via          what NumPy does between the lane and the loop
+//   loopLayout   the loop's checks of the operands' steps, which the layout decides
+function compareStatement(code, laneLayout, laneGiven, via, loopLayout) {
+  const loopServe = (c) => builtin(c.type.compare, "16 elements at a time");
+  return {
+    family: ELEM, code, array: "x", plainText: code.includes("y") ? "x and y are exactly ndarrays, not subclasses" : undefined,
+    detour: "3 to 4 ns",
+    types: [T("float64", LANE, { compare: "less_f64" }), T("float32", LANE), OTHER],
+    typeText: code.includes("y") ? "x and y share an element type the lane takes: here float64 or float32" : "NumPy's loop needs no conversion of x: float64 and float32 compare with a Python float as they are",
+    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
+    path: [
+      { hook: "ufunc", checks: (c) => common(c, { layout: laneLayout,
+        size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
+        given: laneGiven }),
+        serve: (c) => (c.type.compare && c.extra.arm ? builtin(c.type.compare, "called by the lane as the loop NumPy would run") : LANE) },
+      { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.compare),
+        via: `The lane passes the call on. ${via}`,
+        checks: (c) => [
+          ...loopLayout.map((label) => check(label, c.layoutOk)),
+          check("the output steps by one byte and shares no byte with an input", true),
+          check("an Apple Silicon machine: on x86-64 the loop is not built, and NumPy's runs at the speed of memory", Boolean(c.extra.arm)),
+        ],
+        serve: loopServe },
+    ],
+  };
+}
+
 // The families, as groups of the statement list.
 const FIND = "Finding", CLIP = "Clipping, rounding, median", MASKS = "Masks", COUNT = "Sums and counts",
   SEARCH = "Searching and sorting", ACC = "Accumulating", ELEM = "Elementwise", BN = "bottleneck";
@@ -238,12 +272,12 @@ const STATEMENTS = [
         checks: (c) => common(c, { layout: NONZERO_LAYOUT, given: ["no arguments reach the method", MASK_CLEAN] }) },
     ],
   },
-  { // hook_function.c call_where, try_where; int64 moves through the float64 kernel as bit patterns.
+  { // hook_function.c call_where, try_where, where_scalar_for; int64 moves through the float64 kernel as bit patterns.
     family: MASKS, code: "np.where(mask, a, b)", array: "a",
-    types: [T("float64", kernel("where_f64")), T("int64", kernel("where_f64", "as bit patterns")), OTHER],
-    typeText: "a and b are both float64 or both int64",
+    types: [T("float64", kernel("where_f64")), T("int64", kernel("where_f64", "as bit patterns")), T("float32", kernel("where_f32")), OTHER],
+    typeText: "a and b are both float64, both int64 or both float32",
     path: [
-      { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask, a and b are contiguous and of one shape, of any number of dimensions", given: ["mask is a plain boolean ndarray; for float64 one of a and b may be a single number instead", MASK_CLEAN] }) },
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask, a and b are contiguous and of one shape, of any number of dimensions", given: ["mask is a plain boolean ndarray; one of a and b may be a single number instead that keeps the result's type: a Python float or int (for int64 one that fits it, for float32 one that does not overflow it), or a NumPy scalar of the array's own type", MASK_CLEAN] }) },
     ],
   },
   { // hook_method.c method_any and hk_try_any_rows; np.any(m, axis=1) has a function hook of its own.
@@ -272,6 +306,17 @@ const STATEMENTS = [
     typeText: "elements are uint8, bool, float32 or float64",
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["only the array is passed: no axis, dtype, out, keepdims, initial or where"] }) },
+    ],
+  },
+  { // hook_function.c try_sum_rows_function and hk_try_sum_rows (SUM_ROWS_MAX_COLS); x.sum(axis=-1) has the same checks at the method hook.
+    family: COUNT, code: "np.sum(x, axis=-1)", array: "x", sizes: false,
+    types: [T("float32", builtin("sum_rows_f32", "several rows at once")), T("float64", builtin("sum_rows_f64", "several rows at once")), OTHER],
+    typeText: "elements are float32 or float64",
+    extra: { label: "Rows", options: [{ label: "2 elements", ok: true }, { label: "7 elements", ok: true }, { label: "8 elements", ok: false }],
+      check: "the last axis has 1 to 7 elements: NumPy adds such a row from left to right, and a longer one in another order" },
+    path: [
+      { hook: "function", skips: true,
+        checks: (c) => common(c, { layout: "x has two or more dimensions, is in C order and aligned to its element size", given: ["axis is the number -1 or the last axis's, by position or by name", "dtype and out left out or None; no keepdims, initial or where", "the additions raise no flag NumPy reports (an overflow, infinities of both signs, a signalling NaN): otherwise the result is dropped and NumPy computes it and warns"] }) },
     ],
   },
   { // hook_function.c call_count_nonzero.
@@ -483,6 +528,14 @@ const STATEMENTS = [
         serve: (c) => builtin(c.type.inplace, "prefetching the output for a store") },
     ],
   },
+  compareStatement("x < 0.5", "x is contiguous (any shape)",
+    ["the number is a Python float or int, or a NumPy number of x's type, and converts to x's type exactly", ...LANE_GIVEN],
+    "NumPy runs its less ufunc, which calls its loop for two float64 inputs and a bool output, the number an operand that steps by zero bytes.",
+    ["x steps by 8 bytes: contiguous along the loop", "the number steps by zero bytes"]),
+  compareStatement("x < y", "x and y are contiguous and of one shape, or y is a row of x",
+    LANE_GIVEN,
+    "NumPy runs its less ufunc, which calls its loop for two float64 inputs and a bool output.",
+    ["x and y step by 8 bytes along the loop, or one of them by zero (a row or column broadcast along it)"]),
   { // hook_bottleneck.c call_nanmean and the column kernels.
     family: BN, code: "bn.nanmean(a, axis=0)", array: "a", sizes: false, fallback: "bottleneck",
     types: [T("float64", kernel("nanmean_cols_f64")), OTHER], typeText: "elements are float64",

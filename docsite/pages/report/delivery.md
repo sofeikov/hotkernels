@@ -1,4 +1,4 @@
-<p class="lede">The kernels of the last two chapters, 51 of them, are native functions, each proven correct on a flat buffer and none reachable from Python. The remaining problem sounds like plumbing and is closer to half the project: make <code>x[mask]</code> in somebody's existing notebook run a kernel, without that person changing a character, and without breaking anything on the day their array is strided, or a subclass, or of a type no kernel handles.</p>
+<p class="lede">The kernels of the last two chapters, 52 of them, are native functions, each proven correct on a flat buffer and none reachable from Python. The remaining problem sounds like plumbing and is closer to half the project: make <code>x[mask]</code> in somebody's existing notebook run a kernel, without that person changing a character, and without breaking anything on the day their array is strided, or a subclass, or of a type no kernel handles.</p>
 
 ## What "no friction" rules out
 
@@ -85,7 +85,7 @@ The flags matter. A method declared `METH_FASTCALL | METH_KEYWORDS` is called wi
 
 **Type-slot hook** (`hook_slot.c`). NumPy keeps, for each element type, a table of C functions, `PyArray_ArrFuncs`, which the binding reaches through the type's descriptor (`PyDataType_GetArrFuncs`). Its `argmax` and `argmin` entries are where every route to `argmax` ends: `np.argmax(x)`, `x.argmax()`, `axis=` (one call per row or column) and `np.nanargmax`. NumPy calls the entry with one contiguous run of elements in native byte order, having copied the data first if the array was laid out any other way, so the hook checks nothing but the length. The binding replaces the float32 and float64 entries.
 
-**Inner-loop hook** (`hook_loop.c`). A ufunc holds, for each combination of element types it supports, a C loop that NumPy calls with a pointer per operand, an element count, and a step in bytes per operand. `PyUFunc_ReplaceLoopBySignature`, in NumPy's C API for exactly this, swaps the loop for one combination and returns the old one. The binding replaces the float32 and float64 loops of `clip`, and on Apple Silicon the float64 and float32 loops of `subtract` and `add` and the float64 loops of `multiply` and `divide`. When NumPy calls a loop it has already converted the arguments, settled the element type and allocated the output, so the hook sees memory only: a strided operand shows up as a step that is not the element size, and goes to NumPy's loop.
+**Inner-loop hook** (`hook_loop.c`). A ufunc holds, for each combination of element types it supports, a C loop that NumPy calls with a pointer per operand, an element count, and a step in bytes per operand. `PyUFunc_ReplaceLoopBySignature`, in NumPy's C API for exactly this, swaps the loop for one combination and returns the old one. The binding replaces the float32 and float64 loops of `clip`, and on Apple Silicon the float64 and float32 loops of `subtract` and `add`, the float64 loops of `multiply` and `divide`, and the loops of the six comparisons, `less`, `less_equal`, `greater`, `greater_equal`, `equal` and `not_equal`, for two float64 inputs and a bool output. A comparison's signature is not one type throughout, so each hooked loop names the type of its inputs and of its output. When NumPy calls a loop it has already converted the arguments, settled the element type and allocated the output, so the hook sees memory only: a strided operand shows up as a step that is not the element size, and goes to NumPy's loop.
 
 **Ufunc call hook** (`hook_ufunc.c`). `np.add`, `np.exp` and every other ufunc are objects of type `np.ufunc`, and like NumPy's functions they are called through a pointer inside the object (the `vectorcall` field of NumPy's `PyUFuncObject`). `ndarray`'s operators call the same objects: `a + b` calls `np.add`, `a > 0` `np.greater`, `x += y` `np.add` with `out=x`. The binding walks the `numpy` module's dictionary, not `dir()`, which would import NumPy's lazily loaded submodules, and points every ufunc with one or two inputs, one output and no core dimensions at its own function, provided the ufunc's pointer is still NumPy's. Ufuncs of other libraries, such as `scipy.special.expit`, and ufuncs made after `install()` are not touched. First it checks that NumPy's interface for fetching loops answers in the form the binding reads (a capsule named `numpy_1.24_ufunc_call_info`), and leaves the hook off if not.
 
@@ -109,9 +109,10 @@ A call passed on by one hook can meet another below it, and the deeper hook make
 | `x[mask]`, `x[mask] = v` | Indexing | The `compress` and `maskfill` kernels |
 | `np.compress`, `np.extract`, `np.putmask`, `np.copyto(x, v, where=mask)` | Function | The same kernels |
 | `np.nonzero(m)`, `m.nonzero()`, `np.argwhere(m)` | Method | `nonzero_bool`, `nonzero_2d_bool` |
-| `np.where(mask)`, `np.where(mask, a, b)` | Function | The `nonzero` kernels; `where_f64` |
+| `np.where(mask)`, `np.where(mask, a, b)` | Function | The `nonzero` kernels; `where_f64`, `where_f32` |
 | `m.any(axis=1)`, `m.any(axis=0)`; `np.any(m, axis=...)` | Method; function | `any_rows_bool`, `any_cols_bool` |
 | `np.sum(x)`; `x.sum()` | Function; method | The `sum` kernels |
+| `np.sum(x, axis=-1)`; `x.sum(axis=-1)` on rows of 1 to 7 float32 or float64 elements | Function; method | Loops of the binding's, `sum_rows_f64` and `sum_rows_f32` |
 | `np.count_nonzero`, `np.bincount`, `np.histogram`, `np.isin`, `np.interp`, `np.unique` | Function | Each its own kernels |
 | `np.cumsum(x)`, `x.cumsum()`, and with `out=` an array clear of `x` or, on int64, `x` itself | Method | The `cumsum` kernels |
 | `x.astype(np.float32)` | Method | `cast_u8_f32` |
@@ -122,6 +123,7 @@ A call passed on by one hook can meet another below it, and the deeper hook make
 | `a + b`, `a * 2.0`, `a > 0`, `-a`, `np.exp(a)`, `x += y`, every NumPy ufunc with one or two inputs | Ufunc call | NumPy's own inner loop, called directly |
 | `w -= b`, `w += b` on float64 or float32 | Ufunc call, then the inner loop of `subtract` or `add` (Apple Silicon) | NumPy's loop up to 16,384 elements; from 131,072 float64 or 65,536 float32 elements, a loop of the binding's |
 | `w *= 0.9`, `w /= s`, `w *= b`, `w /= b` on float64 | Ufunc call, then the inner loop of `multiply` or `divide` (Apple Silicon) | NumPy's loop up to 16,384 elements; from 131,072, a loop of the binding's |
+| `x < y`, `x < 0.5`, `x == y`, `x != 0.5` and the other comparisons on float64 | Ufunc call, then the inner loop of `less`, `greater`, `equal` or the rest (Apple Silicon) | A loop of the binding's at every size, `less_f64` and five more: up to 16,384 elements the lane calls it as the loop NumPy would, above that NumPy does |
 | `bn.nanmean`, `bn.nanstd`, `bn.nanmin`, `bn.nanmax` | bottleneck | The four `*_cols_f64` kernels |
 
 Which element types and arguments each one takes is in [the table of Get started]([[ root ]]start/#what-gets-faster), and with every condition the binding tests in [Which hook serves which kernel](https://github.com/sofeikov/hotkernels/blob/main/docs/delivery-design.md#which-hook-serves-which-kernel), in the design of the binding. Try it here. The figure below encodes the binding's rules: the hooks a call meets, the checks each one makes, and what serves it.
@@ -239,7 +241,7 @@ The binding's check is what handles each row today. Fixing the kernels themselve
 
 NumPy releases Python's interpreter lock around long loops so that other threads can run. The binding follows NumPy's lead, with one exception that a kernel property described earlier calls for:
 
-- **Inner loop** (`clip`, and `add`, `subtract`, `multiply` and `divide` on Apple Silicon): the loop runs wherever NumPy's loop ran, lock held or released as NumPy decided.
+- **Inner loop** (`clip`, and on Apple Silicon `add`, `subtract`, `multiply`, `divide` and the six float64 comparisons): the loop runs wherever NumPy's loop ran, lock held or released as NumPy decided.
 - **Function, method, indexing and bottleneck hooks**: release the lock above 8,192 elements, as a kernel is a pure function touching no Python object.
 - **Ufunc call hook**: releases the lock around NumPy's loop above 500 elements, the threshold NumPy itself uses. A loop that needs the Python API is not taken at all.
 - **Type slot (`argmax`)**: runs where NumPy's loop ran, without the lock. It used to take the lock back, while the kernels, which read the array twice, were not safe against a concurrent writer. Both looks are bounded now, on both architectures.
@@ -293,7 +295,7 @@ The judge proves a kernel right as a native function. It says nothing about the 
 | Spellings | Positional, keyword, `out=`, `axis=`, method and function forms |
 | Values | The judge's value classes: NaN, infinities, signed zeros, ties |
 
-That is **442,926 calls over the 24 hooked NumPy operations and bottleneck's four functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. A quarter of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
+That is **480,898 calls over the 26 hooked NumPy operations and bottleneck's four functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. About a fifth of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
 
 **Each case also states whether a kernel should have run**, and the counters are checked against it. Without that, a check that quietly stopped matching would pass every comparison, since NumPy's fallback is always right, while delivering nothing.
 
@@ -307,6 +309,6 @@ The binding runs without guard pages. A wrong length passed to a correct kernel 
 
 ## Where that leaves things
 
-Of the 51 kernels, 49 are installed by `install()` and the other 2 with `install(inexact=True)`; 4 of the 49 serve bottleneck's functions, and are applied once bottleneck is imported. `searchsorted` and `interp` were bound late: they were written with one length for the sorted array and the needles, which no real call has, and had to be given a second before a hook could hand them anything. The last kernel added is the right side of the search, which `np.digitize` asks for by default. The stable `argsort` kernels came from a study of whole applications, where sorting was the largest cost no kernel touched; they are reached through a hook on the `argsort` method, because NumPy 2.5 no longer sorts through the per-type table that `argmax` is hooked into. The search on int64 came from a production pipeline, whose calls with one `np.int64` needle all reached the hook and went to NumPy ([issue 160](https://github.com/sofeikov/hotkernels/issues/160)). An ordinary NumPy program that uses eleven of these operations on two million elements runs in 45 ms on plain NumPy and 8.4 ms with the one line added, with the same results bit for bit.
+Of the 52 kernels, 50 are installed by `install()` and the other 2 with `install(inexact=True)`; 4 of the 50 serve bottleneck's functions, and are applied once bottleneck is imported. `searchsorted` and `interp` were bound late: they were written with one length for the sorted array and the needles, which no real call has, and had to be given a second before a hook could hand them anything. The last kernel added is the right side of the search, which `np.digitize` asks for by default. The stable `argsort` kernels came from a study of whole applications, where sorting was the largest cost no kernel touched; they are reached through a hook on the `argsort` method, because NumPy 2.5 no longer sorts through the per-type table that `argmax` is hooked into. The search on int64 came from a production pipeline, whose calls with one `np.int64` needle all reached the hook and went to NumPy ([issue 160](https://github.com/sofeikov/hotkernels/issues/160)). An ordinary NumPy program that uses eleven of these operations on two million elements runs in 45 ms on plain NumPy and 8.4 ms with the one line added, with the same results bit for bit.
 
 The last chapter collects every number, and is candid about which of them mean less than they appear to.
