@@ -2,15 +2,15 @@
 
 A short design note for the rest of [issue 220](https://github.com/sofeikov/hotkernels/issues/220), written with the code. The `np.median` part is [median-large-design.md](median-large-design.md): an exact selection on the bits of the elements, in the binding. This note extends that selection to the other three calls the issue found: `np.quantile` and `np.percentile` by NumPy's default method, which `pd.qcut` and `Series.quantile` call (6.8% of `pandas_sales`), and bottleneck's `nanmedian`, which Astropy's sigma clipping calls (15.4% of `astropy_timeseries`; [applications-second-findings.md](applications-second-findings.md)). It says what NumPy and bottleneck compute, why the binding's result is theirs bit for bit, which calls are taken, and what was measured.
 
-Every figure is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5 and bottleneck 1.6.1, from Python. The machine was very busy while they were taken (load averages are given with each table), so the ratios are what to read, and they are rough. No x86-64 figure has been taken; `delivery check` runs there in CI.
+Every figure is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5 and bottleneck 1.6.1, from Python. The machine was busy while they were taken (load averages of 9 to 12; the machine also hosts the project's CI runners), so the ratios are what to read. No x86-64 figure has been taken; `delivery check` runs there in CI.
 
 ## Summary
 
 - **Served.** `np.quantile(x, q)` and `np.percentile(x, q)` with the default method, `'linear'`, on a contiguous float64 array of any shape with no NaN, `q` a number, a float64 array of at most one dimension or a list or tuple of numbers; `axis` None, or naming an axis when every other axis has length 1, which is how pandas calls it on a `(1, n)` block; `method="linear"` by keyword. And `bn.nanmedian(a)` and `bn.nanmedian(a, axis=None)` on a contiguous float64 array of any shape, NaNs left out as bottleneck leaves them out.
 - **How.** The elements whose ranks neighbour each quantile are found by `np.median`'s selection, extended to many ranks at once: one count of the elements by their top varying bits, then one copy of every digit that holds a wanted rank, each to a run of its own, and the selection goes on within each run. The array is read three times, however many quantiles are asked for. NumPy's arithmetic on the neighbours (`_get_indexes`, `_get_gamma`, `_lerp`) is then done in NumPy's order, one operation at a time, and bottleneck's `0.5 * (upper + lower)` in bottleneck's.
 - **Exact.** A quantile by the linear method is a function of the sorted values alone, and so is bottleneck's median of the numbers. The selection finds the same elements by construction; the arithmetic after it is the same operations on the same operands. The calls where that would not give the same bits, or where NumPy would warn, go to NumPy or bottleneck: an array holding a NaN (for `np.quantile`), an interpolation that raises a flag NumPy reports, and a zero beside zeros of both signs, whose sign is the partition's choice.
-- **Speed.** At 1,048,576 normally distributed elements, from Python: `np.quantile(x, deciles)` XX, `np.percentile(x, 50)` XX, `bn.nanmedian(x)` XX. See [Measurements](#measurements).
-- **Data nearly in order** ([issue 231](https://github.com/sofeikov/hotkernels/issues/231)), where `np.median` was 0.74x: XX. See [Data nearly in order](#data-nearly-in-order).
+- **Speed.** At 1,048,576 normally distributed elements, from Python: `np.quantile(x, deciles)` 8.4x faster (24.0 ms to 2.87 ms), `np.percentile(x, 50)` 8.7x (10.5 ms to 1.20 ms), `bn.nanmedian(x)` 8.4x (10.3 ms to 1.23 ms); on a 1,024 × 1,024 image 6.7x, 10.0x and 6.5x. Short arrays gain most, from NumPy's Python: `np.percentile(x, 50)` of 16 elements 19.8x. See [Measurements](#measurements).
+- **Data nearly in order** ([issue 231](https://github.com/sofeikov/hotkernels/issues/231)), where `np.median` was 0.74x: none of the three is slower than NumPy or bottleneck on that shape. `np.quantile(x, deciles)` is 5.9x, `np.percentile(x, 50)` 2.8x, `bn.nanmedian(x)` 1.23x. See [Data nearly in order](#data-nearly-in-order).
 - **Left for later:** other methods, `axis` along rows, `out` and `overwrite_input`; NumPy's own `np.nanquantile`, `np.nanpercentile` and `np.nanmedian`; `bn.nanmedian` along an axis.
 
 ## How NumPy computes a quantile
@@ -78,7 +78,7 @@ The quantiles ask for up to two ranks each. They are gathered, sorted and made d
 4. **Gather.** With one group, its elements are copied as `np.median` copies them (`median_gather`). With several, one read of the set copies the elements of every group's digit to a run of its own in one buffer (`quantile_gather`): each element is written to its digit's next place, and the elements of other digits to one place past the runs, which is overwritten, so there is no branch on the elements. Consecutive elements of one digit, as in data nearly in order, would each wait for the place the one before stored; so, as the count puts element `i` of a block of eight into set `i`, each run is split into eight parts of the lengths the sets counted, and element `i` goes to part `i`, whose place advances independently.
 5. **Recurse.** Each run is a set of its own, whose keys share eleven more bits: its range, then the same steps, for the ranks it holds less the elements below it. A set whose keys are all equal is its own answer, and one of at most 64 keys is sorted. Each level leaves eleven fewer varying bits, so there are at most six.
 
-On normally distributed values the digits are the sign and the top of the exponent, and the deciles fall in four of them, which hold about 80% of the elements: the gather copies most of the array once, and the second level counts it again, where the median's single digit near zero holds a few hundred. That is why the deciles cost about twice the median here (XX against XX ms).
+On normally distributed values the digits are the sign and the top of the exponent, and the deciles fall in four of them, which hold about 80% of the elements: the gather copies most of the array once, and the second level counts it again, where the median's single digit near zero holds a few hundred. That is why the deciles cost about twice the median here (2.87 ms against 1.20 ms at a million elements).
 
 **`nanmedian`.** Without a NaN, the array's two middle elements are found by `median_select`, unchanged. With one, which the first read finds, the numbers' keys are copied to a buffer (a branchless compaction: each key is stored at the next free place, which advances only past a number) and `median_select_set`, the median's selection after its first read, runs on the buffer for the middle ranks of their count. That is one more read and a write of the array, against bottleneck's copy of the numbers, which it always makes.
 
@@ -98,15 +98,32 @@ On normally distributed values the digits are the sign and the top of the expone
 
 ## Measurements
 
-From Python, minimum of seven calls in each of three alternating rounds, plain against installed, Apple M1 Pro, NumPy 2.5.5, bottleneck 1.6.1; load average XX:
+From Python, the minimum of seven calls in each of three alternating rounds, plain against installed, 1,048,576 elements unless the row says otherwise; Apple M1 Pro, NumPy 2.5.5, bottleneck 1.6.1; load average 9 to 12. `deciles` is `np.linspace(0.1, 0.9, 9)`.
 
-XX
+| Data | `np.quantile(x, deciles)` | `np.percentile(x, 50)` | `bn.nanmedian(x)` |
+|---|---|---|---|
+| normal | 8.39x (24.0 ms to 2.87 ms) | 8.72x (10.5 ms to 1.20 ms) | 8.37x (10.3 ms to 1.23 ms) |
+| normal, 1,024 × 1,024 | 6.65x (20.2 ms to 3.03 ms) | 9.98x (12.3 ms to 1.23 ms) | 6.52x (9.20 ms to 1.41 ms) |
+| sky: `normal(100, 5)`, 2% stars | 11.1x (22.8 ms to 2.04 ms) | 7.74x | 8.03x |
+| lognormal | 7.19x | 7.13x | 6.40x |
+| ten whole numbers | 5.55x | 6.39x | 4.56x |
+| ascending | 3.99x (2.77 ms to 0.69 ms) | 2.85x | 1.94x |
+| ascending plus `normal(0, 0.01)` | 5.90x (18.1 ms to 3.06 ms) | 2.78x (3.59 ms to 1.29 ms) | 1.23x (1.59 ms to 1.29 ms) |
+| `sin(0.001 i)` | 1.91x (5.98 ms to 3.13 ms) | 1.62x | 1.55x |
+| normal, 10% NaN | | | 5.19x (10.0 ms to 1.93 ms) |
+
+Through `uv run delivery time`, which gains a row for each of the first two (normally distributed values, load average 9 to 10):
+
+| Statement | 16 | 4,096 | 1,048,576 |
+|---|---|---|---|
+| `np.quantile(x, deciles)` | 12.7x (21.1 µs to 1.66 µs) | 3.56x (87.1 µs to 24.5 µs) | 7.24x (23.4 ms to 3.24 ms) |
+| `np.percentile(x, 50)` | 19.8x (17.9 µs to 905 ns) | 6.48x (46.7 µs to 7.2 µs) | 7.90x (10.3 ms to 1.31 ms) |
+
+**How the gather of several digits was chosen.** With one place per digit, the deciles of the data nearly in order took 4.25 ms and of the smooth curve 4.42 ms, against 2.97 ms on normal data, at a load average near 90: consecutive elements of one digit waited for one another's store. With a place per set of the count, as above, they took 3.05 ms and 3.13 ms, and normal data was unchanged.
 
 ## Data nearly in order
 
-[Issue 231](https://github.com/sofeikov/hotkernels/issues/231) found `np.median` 0.74x NumPy's speed on a million sorted elements with noise of `normal(0, 0.01)` added, where NumPy's `introselect` finds good pivots and the selection reads the array three times. Measured on the same shape:
-
-XX
+[Issue 231](https://github.com/sofeikov/hotkernels/issues/231) found `np.median` 0.74x NumPy's speed on a million sorted elements with noise of `normal(0, 0.01)` added, where NumPy's `introselect` finds good pivots and the selection reads the array three times. Measured on the same shape at a million elements, in the table above: `np.quantile(x, deciles)` 5.90x, `np.percentile(x, 50)` 2.78x and `bn.nanmedian(x)` 1.23x. None of the three loses there, for two reasons. NumPy's quantile and percentile partition at more ranks than the median (both ends as well, for its NaN check, and every neighbour), and on this data each costs it about another read: 3.6 ms for one percentile, where `np.median` took 0.9 ms. bottleneck's partition is Wirth's selection, which has no median-of-three pivot and takes 1.6 ms. The selection's cost is the same three reads as on any data, 1.3 ms. `np.median` itself on this shape is unchanged by this note, and issue 231 stays open for it.
 
 ## Left for later
 
