@@ -22,6 +22,7 @@ from . import check as C
 from . import demo as D
 from . import history as H
 from .gradient_step import study as G
+from . import guard_pages as GP
 from . import numpy_suite
 from . import timing as T
 from . import workload_timing as W
@@ -85,6 +86,8 @@ def check(
     all_failures: bool = typer.Option(False, help="Print every failure, not the first few per operation."),
     jobs: int = typer.Option(os.cpu_count() or 1, min=1,
                              help="Worker processes. Default: one per core. 1 runs everything in this process."),
+    guard_pages: bool = typer.Option(False, help="End every array the cases make at an inaccessible page, "
+                                                 "so a read or write past one crashes."),
 ) -> None:
     """Run every hooked NumPy call with and without hotkernels and compare them.
 
@@ -93,12 +96,20 @@ def check(
         case: Text a case's label must contain.
         all_failures: Whether to print every failure.
         jobs: Number of worker processes; 1 runs the cases in this process.
+        guard_pages: Whether to give NumPy the guard-page allocator
+            (delivery/guard_pages.c) in every process that runs cases.
     """
     operations = {name: make for name, make in OPERATIONS.items() if only in (None, name)}
     inexact = {name: make for name, make in INEXACT_OPERATIONS.items() if only in (None, name)}
     keep = C.CaseFilter(only, case)
+    allocator = GP.build() if guard_pages else None
+    if allocator is not None:
+        # This process runs the checks of install() and, with --jobs 1, every case.
+        GP.install(allocator)
+        log.info("guard pages: every array ends at an inaccessible page")
     installation = [] if only or case else [C.installation_checks()]
-    finished = C.run(operations, inexact, keep) if jobs == 1 else C.run_parallel(operations, inexact, keep, jobs)
+    finished = (C.run(operations, inexact, keep) if jobs == 1
+                else C.run_parallel(operations, inexact, keep, jobs, allocator))
     summaries = []
     for summary in finished:
         log.info("%s: %d cases, %d failed", summary.operation, summary.cases, len(summary.failures))
