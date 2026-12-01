@@ -128,6 +128,10 @@ ROWS_SPREAD = 0.01
 # Element count from which the argsort kernels take a stable argsort: the
 # binding's limit (ARGSORT_MIN_N in hook_method.c).
 ARGSORT_MIN_N = 256
+# Element counts from which the argsort kernels take a stable sort of values
+# and a key of np.lexsort (SORT_STABLE_MIN_N and LEXSORT_MIN_N in sort_stable.c).
+SORT_STABLE_MIN_N = 256
+LEXSORT_MIN_N = 256
 # The share of a sorted array that the "nearly sorted" timing shuffles at its
 # end: few enough that the binding leaves the call to NumPy's timsort.
 ARGSORT_SHUFFLED_SHARE = 100
@@ -277,6 +281,18 @@ def _nearly_sorted_floats(n: int) -> tuple:
 def _stable_argsort(x: np.ndarray) -> np.ndarray:
     """Call `np.argsort(x, kind='stable')`."""
     return np.argsort(x, kind="stable")
+
+
+def _stable_sort(x: np.ndarray) -> np.ndarray:
+    """Call `np.sort(x, kind='stable')`."""
+    return np.sort(x, kind="stable")
+
+
+def _lexsort_keys(n: int) -> tuple:
+    """Build the keys of the timed two-key np.lexsort: normally distributed float64, then int64 of ten values."""
+    (x,) = _floats(np.float64, n)
+    (y,) = _ints(np.int64, n)
+    return x, y
 
 
 def _spread_ints(n: int) -> tuple:
@@ -995,6 +1011,21 @@ TAKEN: tuple[Timed, ...] = (
     Timed("argsort", "np.argsort(np.flip(x), kind='stable')", "float64, a reversed view",
           partial(_floats, np.float64), lambda x: np.argsort(np.flip(x), kind="stable"), "argsort_f64",
           min_n=ARGSORT_MIN_N),
+    # The argsort kernels serving a stable sort of values and np.lexsort.
+    Timed("sort", "np.sort(x, kind='stable')", "float64", partial(_floats, np.float64), _stable_sort,
+          "sort_stable_f64", min_n=SORT_STABLE_MIN_N),
+    Timed("sort", "np.sort(x, kind='stable')", "int64, the whole range", _spread_ints, _stable_sort,
+          "sort_stable_i64", min_n=SORT_STABLE_MIN_N),
+    Timed("sort", "np.sort(x, kind='stable')", "uint64, the whole range", _unsigned, _stable_sort,
+          "sort_stable_u64", min_n=SORT_STABLE_MIN_N),
+    # In place, on a fresh copy each time: the copy is timed on both sides.
+    Timed("sort", "x.copy().sort(kind='stable')", "float64", partial(_floats, np.float64),
+          lambda x: x.copy().sort(kind="stable"), "sort_stable_f64", min_n=SORT_STABLE_MIN_N),
+    Timed("lexsort", "np.lexsort((x,))", "float64", partial(_floats, np.float64), lambda x: np.lexsort((x,)),
+          "lexsort_f64", min_n=LEXSORT_MIN_N),
+    # The issue's example: rows ordered by a key of ten values, ties by a float.
+    Timed("lexsort", "np.lexsort((x, y))", "float64, then int64 of ten values", _lexsort_keys,
+          lambda x, y: np.lexsort((x, y)), "lexsort_i64", min_n=LEXSORT_MIN_N),
     # Gathering by an integer index: a loop of the binding's, at every size.
     *(Timed("take", "a[idx]", f"{np.dtype(dtype).name}, {order} index", partial(_gathered, dtype, order),
             lambda a, index: a[index], loop)
@@ -1081,6 +1112,8 @@ LEFT: tuple[Timed, ...] = (
     Timed("argsort", "np.argsort(x, kind='stable')", "float64, nearly sorted",
           _nearly_sorted_floats, _stable_argsort, None),
     Timed("argsort", "np.argsort(x, kind='stable')", "float32", partial(_floats, np.float32), _stable_argsort, None),
+    Timed("sort", "np.sort(x, kind='stable')", "float64, nearly sorted", _nearly_sorted_floats, _stable_sort, None),
+    Timed("sort", "np.sort(x)", "float64, the default kind", partial(_floats, np.float64), np.sort, None),
     Timed("ufunc", "a + b", "float64, strided", _strided_pair, np.add, None),
     Timed("ufunc", "a + b", "float16", lambda n: tuple(a.astype(np.float16) for a in _two_floats(n)), np.add, None),
 )

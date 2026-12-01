@@ -1,0 +1,397 @@
+// Stable sorts of one-dimensional arrays of 64-bit keys by the argsort
+// kernels: np.argsort(x, kind='stable'), np.sort(x, kind='stable') and its
+// in-place form x.sort(kind='stable'), and each key of np.lexsort. Not a hook
+// of its own: the work that the method hooks of argsort and sort
+// (hook_method.c), the function hook of np.sort (hook_function.c) and the
+// type-slot hooks of argsort (hook_slot.c) share. See docs/sort-design.md.
+//
+// Every one of them is the same three steps:
+//
+// 1. A copy of the keys, made by the binding. The kernel reads its input
+//    three times and sizes the places it scatters to from the first reading,
+//    so it must not see the keys change in between: another thread writing
+//    the caller's array would send it outside its buffers.
+// 2. A look at the order of the keys (hk_stable_look). NumPy sorts stably
+//    with timsort, which is far quicker than the kernel on input that is
+//    nearly in order; such input is NumPy's, and input already in order, or
+//    in strictly descending order, has an answer known without a sort.
+// 3. The argsort kernel on the copy, and from its indices the answer the
+//    caller asked for: the indices themselves, the elements in that order, or
+//    the caller's own indices in that order.
+//
+// Why the answer is NumPy's, bit for bit: a stable sort has exactly one right
+// answer, the order in which equal elements keep their order, and the kernel
+// returns it (its header comment and docs/sort-design.md give the proof).
+// np.sort's answer is the elements in that order, so the elements gathered
+// through the kernel's indices from the copy are NumPy's array, the zeros of
+// either sign and NaNs of any payload included: each element is moved as its
+// own bits, never rebuilt from its key. np.lexsort asks the element type's
+// argsort function to sort an array of indices `tosort` by the keys they
+// point at, stably; that is the argsort of the keys gathered through
+// `tosort`, read back through `tosort`.
+#include "binding.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+// The argsort kernels are defined below this many elements (their header
+// comments say why).
+#define STABLE_MAX_N ((npy_intp)1 << 26)
+
+// Words of memory a sort needs per element: a copy of the keys, and the
+// kernel's output of three words, of which the first is the result.
+#define STABLE_WORDS_PER_ELEMENT 4
+
+// Below this many elements a key of np.lexsort is left to NumPy's timsort.
+// Measured as above, np.lexsort((x,)) of float64 took up to 1.6 times NumPy's
+// time with the kernel below 128 elements, was level at 192 and 1.4x faster
+// at 256.
+#define LEXSORT_MIN_N 256
+
+// ------------------------------------------------------- the look at order
+
+// NumPy sorts stably with timsort, which takes time in proportion to the
+// disorder of its input and is far quicker than the kernel on input that is
+// nearly in order: a million sorted float64 take it 1 ms where the kernel
+// takes 7. Merging is what it is slow at: two sorted halves of a million
+// already take it as long as the kernel takes on random elements. So the
+// call is looked at before the kernel gets it (stable_ascending_*), in terms
+// of falls: places where an element is less than the one before it.
+//
+// - No fall at all: the array is sorted and the answer is known.
+// - At most STABLE_FALL_LIMIT falls: sorted but for a few elements. NumPy's.
+// - One run, from one fall to the next, that leaves out fewer than one
+//   element in STABLE_RUN_REMAINDER: a sorted array with a few new elements
+//   appended, for example. NumPy's. Such a run starts in the first
+//   n / STABLE_RUN_REMAINDER elements, so only the run that begins at the
+//   last fall in that stretch is measured.
+//
+// The same three, mirrored, for an array in strictly descending order, which
+// timsort reverses: no element that is not a fall gives the elements in
+// reverse.
+//
+// On shuffled data the count passes the limit within a few dozen elements
+// and the run that is measured ends at once, so the look costs a few hundred
+// comparisons. On ordered data it is one pass over the array a block at a
+// time, which the compiler turns into vector compares.
+#define STABLE_FALL_LIMIT 8
+#define STABLE_RUN_REMAINDER 32
+
+// Elements compared at a time when looking for the next fall.
+#define STABLE_SCAN_BLOCK 64
+
+// What a look at the order of an array found.
+typedef enum {
+    // Not in any order worth leaving to NumPy: the kernel's.
+    STABLE_SHUFFLED,
+    // No fall at all: the answer is known.
+    STABLE_IN_ORDER,
+    // Nearly in order: NumPy's.
+    STABLE_NEARLY_IN_ORDER,
+} stable_order;
+
+// NumPy's order of two elements: true when `a` sorts before `b`. For floats
+// a NaN sorts after every number and is not before another NaN.
+#define STABLE_LESS_INT(a, b) ((a) < (b))
+#define STABLE_LESS_FLOAT(a, b) (((a) < (b)) | (((b) != (b)) & ((a) == (a))))
+
+// Defines `next_function`, the first index from `k` up to `n` whose element
+// breaks the run after the one before it (or `n`), and `order_function`, the
+// look described above. `BREAKS(a, b)` says whether `b`, coming right after
+// `a`, breaks a run: `b` sorts before `a` for ascending runs, and does not
+// for strictly descending ones. `KEEPS(a, b)` is one comparison that is true
+// only when `b` does not break the run; a block is passed over when it holds
+// for every pair in it. For floats it is false whenever a NaN is involved,
+// so a block with a NaN gets the exact test: on the Apple M1 Pro a million
+// sorted float64 are passed over in 0.16 ms this way and in 0.25 ms by the
+// exact test alone.
+#define STABLE_ORDER_TEST(next_function, order_function, c_type, BREAKS, KEEPS)                 \
+    static npy_intp next_function(const c_type *x, npy_intp k, npy_intp n) {                    \
+        while (k + STABLE_SCAN_BLOCK <= n) {                                                    \
+            unsigned kept = 1;                                                                  \
+            for (int j = 0; j < STABLE_SCAN_BLOCK; j++) kept &= (unsigned)KEEPS(x[k + j - 1], x[k + j]); \
+            if (!kept) {                                                                        \
+                unsigned any = 0;                                                               \
+                for (int j = 0; j < STABLE_SCAN_BLOCK; j++) any |= (unsigned)BREAKS(x[k + j - 1], x[k + j]); \
+                if (any) break;                                                                 \
+            }                                                                                   \
+            k += STABLE_SCAN_BLOCK;                                                             \
+        }                                                                                       \
+        while (k < n && !BREAKS(x[k - 1], x[k])) k++;                                           \
+        return k;                                                                               \
+    }                                                                                           \
+    static stable_order order_function(const c_type *x, npy_intp n) {                           \
+        const npy_intp enough = n - n / STABLE_RUN_REMAINDER, head = n - enough;                \
+        npy_intp falls = 0, start = 0, longest = 0;                                             \
+        for (;;) {                                                                              \
+            const npy_intp fall = next_function(x, start + 1, n);                               \
+            if (fall - start > longest) longest = fall - start;                                 \
+            if (fall == n) return falls == 0 ? STABLE_IN_ORDER : STABLE_NEARLY_IN_ORDER;        \
+            start = fall;                                                                       \
+            if (++falls > STABLE_FALL_LIMIT) break;                                             \
+        }                                                                                       \
+        if (longest >= enough) return STABLE_NEARLY_IN_ORDER;                                   \
+        if (start > head) return STABLE_SHUFFLED;                                               \
+        /* The last fall at or before `head`, found from `head` downwards. */                   \
+        npy_intp last = head;                                                                   \
+        while (last > start && !BREAKS(x[last - 1], x[last])) last--;                           \
+        const npy_intp end = next_function(x, head + 1, n);                                     \
+        return end - last >= enough ? STABLE_NEARLY_IN_ORDER : STABLE_SHUFFLED;                 \
+    }
+
+#define STABLE_FALLS_INT(a, b) STABLE_LESS_INT(b, a)
+#define STABLE_FALLS_FLOAT(a, b) STABLE_LESS_FLOAT(b, a)
+#define STABLE_RISES_INT(a, b) (!STABLE_LESS_INT(b, a))
+#define STABLE_RISES_FLOAT(a, b) (!STABLE_LESS_FLOAT(b, a))
+#define STABLE_NOT_BELOW(a, b) ((b) >= (a))
+#define STABLE_BELOW(a, b) ((b) < (a))
+
+STABLE_ORDER_TEST(stable_next_fall_f64, stable_ascending_f64, double, STABLE_FALLS_FLOAT, STABLE_NOT_BELOW)
+STABLE_ORDER_TEST(stable_next_rise_f64, stable_descending_f64, double, STABLE_RISES_FLOAT, STABLE_BELOW)
+STABLE_ORDER_TEST(stable_next_fall_i64, stable_ascending_i64, int64_t, STABLE_FALLS_INT, STABLE_NOT_BELOW)
+STABLE_ORDER_TEST(stable_next_rise_i64, stable_descending_i64, int64_t, STABLE_RISES_INT, STABLE_BELOW)
+STABLE_ORDER_TEST(stable_next_fall_u64, stable_ascending_u64, uint64_t, STABLE_FALLS_INT, STABLE_NOT_BELOW)
+STABLE_ORDER_TEST(stable_next_rise_u64, stable_descending_u64, uint64_t, STABLE_RISES_INT, STABLE_BELOW)
+
+hk_sort_keys hk_sort_keys_of(int type_num) {
+    switch (type_num) {
+    case NPY_DOUBLE: return HK_KEYS_F64;
+#if NPY_SIZEOF_LONG == 8
+    case NPY_LONG: return HK_KEYS_I64;
+    case NPY_ULONG: return HK_KEYS_U64;
+#endif
+#if NPY_SIZEOF_LONGLONG == 8
+    case NPY_LONGLONG: return HK_KEYS_I64;
+    case NPY_ULONGLONG: return HK_KEYS_U64;
+#endif
+    default: return HK_KEYS_NONE;
+    }
+}
+
+hk_stable_plan hk_stable_look(hk_sort_keys keys, const void *data, npy_intp n) {
+    const stable_order ascending = keys == HK_KEYS_F64   ? stable_ascending_f64(data, n)
+                                   : keys == HK_KEYS_I64 ? stable_ascending_i64(data, n)
+                                                         : stable_ascending_u64(data, n);
+    if (ascending == STABLE_IN_ORDER) return HK_STABLE_ASCENDING;
+    if (ascending == STABLE_NEARLY_IN_ORDER) return HK_STABLE_LEAVE;
+    const stable_order descending = keys == HK_KEYS_F64   ? stable_descending_f64(data, n)
+                                    : keys == HK_KEYS_I64 ? stable_descending_i64(data, n)
+                                                          : stable_descending_u64(data, n);
+    if (descending == STABLE_IN_ORDER) return HK_STABLE_DESCENDING;
+    return descending == STABLE_NEARLY_IN_ORDER ? HK_STABLE_LEAVE : HK_STABLE_SORT;
+}
+
+bool hk_stable_fits(npy_intp n) {
+    return n < STABLE_MAX_N;
+}
+
+uint64_t *hk_stable_memory(npy_intp n) {
+    return malloc((size_t)n * STABLE_WORDS_PER_ELEMENT * sizeof(uint64_t));
+}
+
+void hk_stable_copy(uint64_t *copy, const char *data, npy_intp stride, npy_intp n) {
+    if (stride == (npy_intp)sizeof(uint64_t)) {
+        memcpy(copy, data, (size_t)n * sizeof(uint64_t));
+        return;
+    }
+    for (npy_intp i = 0; i < n; i++) memcpy(&copy[i], data + i * stride, sizeof(uint64_t));
+}
+
+const int64_t *hk_stable_argsort(hk_sort_keys keys, uint64_t *memory, npy_intp n) {
+    int64_t *out = (int64_t *)(memory + n);
+    if (keys == HK_KEYS_F64) argsort_f64((const double *)memory, out, (size_t)n);
+    else if (keys == HK_KEYS_I64) argsort_i64((const int64_t *)memory, out, (size_t)n);
+    else argsort_u64(memory, out, (size_t)n);
+    return out;
+}
+
+bool hk_stable_kind(PyObject *axis, PyObject *kind, PyObject *order, PyObject *stable) {
+    if (!hk_is_absent(order)) return false;
+    if (axis != NULL) {
+        if (!PyLong_CheckExact(axis)) return false;
+        int overflow = 0;
+        const long value = PyLong_AsLongAndOverflow(axis, &overflow);
+        if (overflow != 0 || (value != -1 && value != 0)) return false;
+    }
+    if (hk_is_absent(kind)) return stable == Py_True;
+    if (!hk_is_absent(stable) || !PyUnicode_CheckExact(kind)) return false;
+    return hk_text_is(kind, "stable") || hk_text_is(kind, "mergesort");
+}
+
+// ------------------------------------------------------------------ np.sort
+
+// The counter of the stable sort of values for each element type.
+static hk_kernel sort_stable_kernel(hk_sort_keys keys) {
+    return keys == HK_KEYS_F64 ? HK_SORT_STABLE_F64 : keys == HK_KEYS_I64 ? HK_SORT_STABLE_I64 : HK_SORT_STABLE_U64;
+}
+
+// True when `x` is one an in-place sort of the kernels may write: writeable,
+// and with elements that do not overlap, so that each is written once. A
+// step of zero or of less than an element is NumPy's (np.lib.stride_tricks
+// makes such arrays, and can leave them writeable).
+static bool sort_stable_writes(PyArrayObject *x) {
+    const npy_intp stride = PyArray_STRIDES(x)[0];
+    return PyArray_ISWRITEABLE(x) && (stride >= (npy_intp)sizeof(uint64_t) || stride <= -(npy_intp)sizeof(uint64_t));
+}
+
+PyObject *hk_try_sort_stable(PyArrayObject *x, hk_sort_keys keys) {
+    npy_intp n = PyArray_SIZE(x);
+    if (n < HK_SORT_STABLE_MIN_N || !hk_stable_fits(n)) return NULL;
+    const char *data = PyArray_BYTES(x);
+    const npy_intp stride = PyArray_STRIDES(x)[0];
+    const bool in_place = stride == (npy_intp)sizeof(uint64_t) && PyArray_ISALIGNED(x);
+
+    uint64_t *memory = NULL;
+    if (!in_place) {
+        memory = hk_stable_memory(n);
+        if (memory == NULL) return NULL;
+        hk_stable_copy(memory, data, stride, n);
+    }
+    const uint64_t *keys_at = in_place ? (const uint64_t *)data : memory;
+    const hk_stable_plan plan = hk_stable_look(keys, keys_at, n);
+    // The array np.sort returns: a new one-dimensional array of the same
+    // element type, as `asanyarray(a).copy(order="K")` makes it.
+    PyArray_Descr *descr = PyArray_DESCR(x);
+    Py_INCREF(descr);
+    PyObject *result = PyArray_NewFromDescr(&PyArray_Type, descr, 1, &n, NULL, NULL, 0, NULL);
+    if (result == NULL) {
+        // No memory for the result, which is NumPy's to report.
+        PyErr_Clear();
+        free(memory);
+        return NULL;
+    }
+    uint64_t *out = PyArray_DATA((PyArrayObject *)result);
+    if (plan == HK_STABLE_ASCENDING || plan == HK_STABLE_LEAVE) {
+        memcpy(out, keys_at, (size_t)n * sizeof(uint64_t));
+        if (plan == HK_STABLE_LEAVE) {
+            // Nearly in order: NumPy's timsort sorts the copy, as NumPy's own
+            // np.sort would have after making the same copy.
+            free(memory);
+            if (PyArray_Sort((PyArrayObject *)result, 0, NPY_STABLESORT) < 0) {
+                PyErr_Clear();
+                Py_DECREF(result);
+                return NULL;
+            }
+            hk_pass(HK_OP_SORT);
+            return result;
+        }
+    } else if (plan == HK_STABLE_DESCENDING) {
+        // No two elements are equal, so the reversed order is the only sorted one.
+        for (npy_intp i = 0; i < n; i++) out[i] = keys_at[n - 1 - i];
+    } else {
+        if (memory == NULL) {
+            memory = hk_stable_memory(n);
+            if (memory == NULL) {
+                Py_DECREF(result);
+                return NULL;
+            }
+            hk_stable_copy(memory, data, stride, n);
+        }
+        HK_BEGIN_NOGIL(n)
+        const int64_t *order = hk_stable_argsort(keys, memory, n);
+        for (npy_intp i = 0; i < n; i++) out[i] = memory[order[i]];
+        HK_END_NOGIL
+    }
+    free(memory);
+    hk_take(sort_stable_kernel(keys));
+    return result;
+}
+
+int hk_try_sort_stable_in_place(PyArrayObject *x, hk_sort_keys keys) {
+    const npy_intp n = PyArray_SIZE(x);
+    if (n < HK_SORT_STABLE_MIN_N || !hk_stable_fits(n) || !sort_stable_writes(x)) return 0;
+    char *data = PyArray_BYTES(x);
+    const npy_intp stride = PyArray_STRIDES(x)[0];
+    const bool in_place = stride == (npy_intp)sizeof(uint64_t) && PyArray_ISALIGNED(x);
+
+    uint64_t *memory = NULL;
+    if (!in_place) {
+        memory = hk_stable_memory(n);
+        if (memory == NULL) return 0;
+        hk_stable_copy(memory, data, stride, n);
+    }
+    const hk_stable_plan plan = hk_stable_look(keys, in_place ? (const void *)data : (const void *)memory, n);
+    if (plan == HK_STABLE_LEAVE) {
+        free(memory);
+        return 0;
+    }
+    if (plan == HK_STABLE_DESCENDING) {
+        // No two elements are equal: the elements in reverse.
+        if (in_place) {
+            uint64_t *x64 = (uint64_t *)data;
+            for (npy_intp i = 0, j = n - 1; i < j; i++, j--) {
+                const uint64_t t = x64[i];
+                x64[i] = x64[j];
+                x64[j] = t;
+            }
+        } else {
+            for (npy_intp i = 0; i < n; i++) memcpy(data + i * stride, &memory[n - 1 - i], sizeof(uint64_t));
+        }
+    } else if (plan == HK_STABLE_SORT) {
+        if (memory == NULL) {
+            memory = hk_stable_memory(n);
+            if (memory == NULL) return 0;
+            hk_stable_copy(memory, data, stride, n);
+        }
+        HK_BEGIN_NOGIL(n)
+        const int64_t *order = hk_stable_argsort(keys, memory, n);
+        if (in_place) {
+            uint64_t *x64 = (uint64_t *)data;
+            for (npy_intp i = 0; i < n; i++) x64[i] = memory[order[i]];
+        } else {
+            // The elements are written in order, each at its own place, as
+            // NumPy copies its sorted buffer back.
+            for (npy_intp i = 0; i < n; i++) memcpy(data + i * stride, &memory[order[i]], sizeof(uint64_t));
+        }
+        HK_END_NOGIL
+    }
+    // HK_STABLE_ASCENDING: the array is sorted already and stays as it is.
+    free(memory);
+    hk_take(sort_stable_kernel(keys));
+    return 1;
+}
+
+// ---------------------------------------------------------------- lexsort
+
+bool hk_lexsort_key(hk_sort_keys keys, const void *v, npy_intp *tosort, npy_intp n) {
+    if (n < LEXSORT_MIN_N || !hk_stable_fits(n)) return false;
+    uint64_t *memory = hk_stable_memory(n);
+    if (memory == NULL) return false;
+    // The keys in the order of `tosort`. np.lexsort hands the first key's
+    // function 0, 1, 2, ...; the gather is then a copy, and the indices the
+    // kernel returns are the answer as they are.
+    const uint64_t *values = v;
+    bool identity = true;
+    for (npy_intp k = 0; k < n; k++) {
+        const npy_intp i = tosort[k];
+        identity &= i == k;
+        memory[k] = values[i];
+    }
+    const hk_stable_plan plan = hk_stable_look(keys, memory, n);
+    if (plan == HK_STABLE_LEAVE) {
+        free(memory);
+        return false;
+    }
+    if (plan == HK_STABLE_DESCENDING) {
+        // No two keys are equal: `tosort` in reverse.
+        for (npy_intp i = 0, j = n - 1; i < j; i++, j--) {
+            const npy_intp t = tosort[i];
+            tosort[i] = tosort[j];
+            tosort[j] = t;
+        }
+    } else if (plan == HK_STABLE_SORT) {
+        const int64_t *order = hk_stable_argsort(keys, memory, n);
+        if (identity) {
+            for (npy_intp k = 0; k < n; k++) tosort[k] = (npy_intp)order[k];
+        } else {
+            // The gathered keys are not needed any more; their place holds
+            // the indices as they came.
+            npy_intp *before = (npy_intp *)memory;
+            memcpy(before, tosort, (size_t)n * sizeof(npy_intp));
+            for (npy_intp k = 0; k < n; k++) tosort[k] = before[order[k]];
+        }
+    }
+    // HK_STABLE_ASCENDING: `tosort` is in order already and stays as it is.
+    free(memory);
+    return true;
+}
