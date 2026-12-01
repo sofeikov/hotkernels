@@ -45,7 +45,7 @@
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 41
+#define CORE_VERSION 42
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
@@ -77,8 +77,8 @@ static const char *const SELECT_FIELDS[X_FIELDS] = {"template", "whole"};
 static Py_ssize_t select_at[X_FIELDS];
 
 /* The fields of `namespace.LazyCallable` and of `namespace.LazyNumPy`. */
-enum { F_FUNCTION, F_STRICT, F_SOURCE, F_FIELDS };
-static const char *const CALLABLE_FIELDS[F_FIELDS] = {"_function", "_strict", "_source"};
+enum { F_FUNCTION, F_STRICT, F_SOURCE, F_FACTS, F_FIELDS };
+static const char *const CALLABLE_FIELDS[F_FIELDS] = {"_function", "_strict", "_source", "_facts"};
 enum { M_MODULE, M_STRICT, M_ANSWERS, M_FIELDS };
 static const char *const MODULE_FIELDS[M_FIELDS] = {"_module", "_strict", "_answers"};
 
@@ -158,6 +158,8 @@ static long long lent = 0;
  * values: nothing above it could be computed together with it, so its node would only cost. NULL for none given,
  * where only small calls and views are made at once. */
 static PyObject *fusible_calls = NULL, *fusible_dtype = NULL;
+/* How many times `fusible_calls` was set: what a stand-in's function was found to be in it holds for one count. */
+static long fusible_generation = 0;
 /* Those of `fusible_calls` whose result is a mask and not of `fusible_dtype`: the comparisons a kernel selects by
  * (`np.where(x <= 0.5, a, b)`). Such a call waits like the others when it is written as the kernel reads it, an
  * array of the type and then a number; NULL for none. See `selected_by`. */
@@ -3294,6 +3296,15 @@ index_now(PyObject *index, int *basic, int *plain, int *strict)
         return index_item_now(index, basic, plain, strict);
     }
     Py_ssize_t count = PyTuple_GET_SIZE(index);
+    /* `a[i, j]` and `a[i, 1:-1]`: numbers and slices written in the program, which NumPy takes as they are. The
+     * tuple the program made is the index then, with no second one made of the same items. */
+    Py_ssize_t written = 0;
+    while (written < count && is_plain_part(PyTuple_GET_ITEM(index, written))) {
+        written++;
+    }
+    if (written == count) {
+        return Py_NewRef(index);
+    }
     PyObject *settled = PyTuple_New(count);
     if (settled == NULL) {
         return NULL;
@@ -4096,6 +4107,89 @@ done:
     return result;
 }
 
+/* ---- What the road of a stand-in's call finds out about its function, once. `np.argmin(s)` asked up to five
+ * sets for every call whether they hold `np.argmin` (`shaped_like`, `fresh_functions`, `fusible_calls`,
+ * `never_deferred`, `handled_apart`) and the dictionary of where it takes `out`. The answers do not change for a
+ * function, but for `fusible_calls`, which `fuse.enable` sets, so they are kept on the `LazyCallable` as one
+ * whole number (`_facts`), with the count of the times `fusible_calls` was set when they were found. ---- */
+
+/* The bits of the facts. KNOWN says that they were found; OUT_KNOWN that `out_places` has the function, which
+ * Python adds at the function's first call, so the facts are found again until it does. */
+enum { FACT_KNOWN = 1, FACT_SHAPED_LIKE = 2, FACT_FRESH = 4, FACT_NEVER = 8, FACT_APART = 16, FACT_FUSIBLE = 32,
+       FACT_OUT_KNOWN = 64 };
+/* Above the bits: where the function takes `out` by position plus one, 0 for nowhere, in FACT_OUT_BITS bits;
+ * and above that the count of `fusible` calls the facts were found at. */
+#define FACT_OUT_SHIFT 8
+#define FACT_OUT_BITS 8
+#define FACT_GENERATION_SHIFT (FACT_OUT_SHIFT + FACT_OUT_BITS)
+
+/* Whether a set holds a callable, with an error taken as no: what each lookup the facts replace did. */
+static int
+holds(PyObject *set, PyObject *function)
+{
+    if (set == NULL) {
+        return 0;
+    }
+    int found = PySet_Contains(set, function);
+    if (found < 0) {
+        PyErr_Clear();
+        return 0;
+    }
+    return found;
+}
+
+/* The facts of a stand-in's function: those kept on it when they are of the present `fusible_calls`, else found
+ * now and kept. Never leaves an error set; a fact that cannot be kept is found again at the next call. */
+static long
+facts_of(PyObject *standin, PyObject *function)
+{
+    PyObject *kept = SLOT(standin, callable_at[F_FACTS]);
+    if (kept != NULL && PyLong_CheckExact(kept)) {
+        long facts = PyLong_AsLong(kept);
+        if ((facts >> FACT_GENERATION_SHIFT) == (fusible_generation & (LONG_MAX >> FACT_GENERATION_SHIFT))
+            && (facts & FACT_OUT_KNOWN)) {
+            return facts;
+        }
+    }
+    PyErr_Clear();
+    long facts = FACT_KNOWN;
+    facts |= holds(shaped_like, function) ? FACT_SHAPED_LIKE : 0;
+    facts |= holds(fresh_functions, function) ? FACT_FRESH : 0;
+    facts |= holds(never_deferred, function) ? FACT_NEVER : 0;
+    facts |= holds(handled_apart, function) ? FACT_APART : 0;
+    facts |= holds(fusible_calls, function) ? FACT_FUSIBLE : 0;
+    PyObject *place = PyDict_GetItemWithError(out_places, function);
+    if (place != NULL) {
+        Py_ssize_t at = place == Py_None ? -1 : PyLong_AsSsize_t(place);
+        if (at < -1 || at + 1 >= (1 << FACT_OUT_BITS)) {
+            PyErr_Clear(); /* Not a place the facts can hold: asked of `out_places` at every call. */
+        } else {
+            facts |= FACT_OUT_KNOWN | ((long)(at + 1) << FACT_OUT_SHIFT);
+        }
+    }
+    PyErr_Clear();
+    facts |= (fusible_generation & (LONG_MAX >> FACT_GENERATION_SHIFT)) << FACT_GENERATION_SHIFT;
+    PyObject *number = PyLong_FromLong(facts);
+    if (number == NULL) {
+        PyErr_Clear();
+    } else {
+        Py_XSETREF(SLOT(standin, callable_at[F_FACTS]), number);
+    }
+    return facts;
+}
+
+/* `names_out_by_position` from the facts: 1 for a call that names its output by position, and for a function
+ * whose place is not known. */
+static int
+facts_name_out(long facts, PyObject *function, PyObject *const *given, Py_ssize_t count)
+{
+    if (!(facts & FACT_OUT_KNOWN)) {
+        return names_out_by_position(function, given, count);
+    }
+    Py_ssize_t at = ((facts >> FACT_OUT_SHIFT) & ((1 << FACT_OUT_BITS) - 1)) - 1;
+    return at >= 0 && count > at && given[at] != Py_None;
+}
+
 /* Forget the call the rules last declined. */
 static void
 forget_declined(void)
@@ -4204,11 +4298,9 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
                 return quick;
             }
         }
+        long facts = !owned && small_limit != 0 && Py_TYPE(function) != Ufunc ? facts_of(args[0], function) : 0;
         if (!owned && !plain && small_limit != 0 && count >= 2 && Py_TYPE(args[1]) == Lazy && Py_TYPE(function) != Ufunc) {
-            int alike = PySet_Contains(shaped_like, function);
-            if (alike < 0) {
-                PyErr_Clear();
-            } else if (alike) {
+            if (facts & FACT_SHAPED_LIKE) {
                 /* `np.zeros_like(x)` of an array that has its values: NumPy's own, on the values. */
                 int strict = SLOT(args[0], callable_at[F_STRICT]) == Py_True;
                 int lone = 1;
@@ -4248,13 +4340,11 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
             /* `np.dot(a, b)`, `np.sum(x)` and the like on small arrays that have their values: NumPy's own call,
              * there and then, with no rule asked. Only for the functions listed as giving one new array that
              * shares no memory with an argument, so the result is an array of its own like any call's. */
-            int fresh = PySet_Contains(fresh_functions, function);
+            int fresh = (facts & FACT_FRESH) != 0;
             /* Whether the call is made now whatever its size, as `ready_now` has it for a node: the planner has
              * said what a kernel can make, and this function is none of it. A matrix product of a batch. */
-            int any_size = fresh > 0 && fusible_calls != NULL && PySet_Contains(fusible_calls, function) == 0;
-            if (fresh < 0 || PyErr_Occurred()) {
-                PyErr_Clear();
-            } else if (fresh && !names_out_by_position(function, args + 1, count - 1)) {
+            int any_size = fresh && fusible_calls != NULL && !(facts & FACT_FUSIBLE);
+            if (fresh && !facts_name_out(facts, function, args + 1, count - 1)) {
                 /* Not a call that names its output by position, `np.sum(x, 0, None, y)`: that is a write, and
                  * Python's to make after computing what is pending. */
                 PyObject *stack[8], *values[8];
@@ -4310,10 +4400,7 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
              * for arguments that have their values, whatever their size: 0.6 µs over NumPy's call where the way
              * through NumPy's protocol and Python took 7.5. The call is outside the deferred set, and is counted
              * and logged as one, which is 0.4 µs of the 0.6. */
-            int never = PySet_Contains(never_deferred, function);
-            if (never < 0) {
-                PyErr_Clear();
-            } else if (never && !names_out_by_position(function, args + 1, count - 1)) {
+            if ((facts & FACT_NEVER) && !facts_name_out(facts, function, args + 1, count - 1)) {
                 /* Not `np.clip(x, lo, hi, y)`, a write by position: Python's, as for the functions above. */
                 PyObject *stack[8], *values[8];
                 Py_ssize_t held = 0;
@@ -4420,7 +4507,18 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
         if (named || count != 2 || Py_TYPE(args[0]) != StandInModule) {
             goto python;
         }
-        PyObject *attribute = PyObject_GetAttr(SLOT(args[0], module_at[M_MODULE]), args[1]);
+        /* What the module has under the name, from its dictionary where it is there: the module's own attribute
+         * lookup finds it there too, after asking the module's type, which has no such name. */
+        PyObject *module = SLOT(args[0], module_at[M_MODULE]);
+        PyObject *attribute = NULL;
+        if (PyModule_CheckExact(module) && PyUnicode_CheckExact(args[1])) {
+            attribute = PyDict_GetItemWithError(PyModule_GetDict(module), args[1]);
+            Py_XINCREF(attribute);
+        }
+        if (attribute == NULL) {
+            PyErr_Clear();
+            attribute = PyObject_GetAttr(module, args[1]);
+        }
         if (attribute == NULL) {
             return NULL;
         }
@@ -6846,6 +6944,7 @@ module_fusible(PyObject *module, PyObject *const *args, Py_ssize_t count)
         return NULL;
     }
     Py_XSETREF(fusible_calls, args[0] == Py_None ? NULL : Py_NewRef(args[0]));
+    fusible_generation++; /* What a stand-in's function was found to be in `fusible_calls` is out of date. */
     Py_XSETREF(fusible_dtype, args[0] == Py_None ? NULL : Py_NewRef(args[1]));
     Py_XSETREF(fusible_masks, args[0] == Py_None ? NULL : Py_NewRef(args[2]));
     Py_RETURN_NONE;
