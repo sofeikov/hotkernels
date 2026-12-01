@@ -2257,11 +2257,220 @@ static median_outcome median_select_set(median_source source, median_range range
     return outcome;
 }
 
+// The keys of +inf and -inf: a key above the first or below the second is a
+// NaN's.
+#define MEDIAN_KEY_PLUS_INF ((uint64_t)0xfff0000000000000ULL)
+#define MEDIAN_KEY_MINUS_INF ((uint64_t)0x000fffffffffffffULL)
+
+// Fewest elements for which median_select first looks whether the array is
+// in order at the scale of a sample (median_sample_ordered), and if it is,
+// selects from a band of values around the middle (median_select_band). Data
+// nearly in order is where NumPy's partition is quick and the radix selection
+// is not: on sorted normal values plus normal(0, 0.01) the radix selection was
+// 0.75x NumPy at 8,192 elements and 0.74x at 1,048,576. On data exactly in
+// order the band was quicker than the scan's test of order from 2,048
+// elements (by 6% there) and no quicker at 1,024. See docs/median-large-design.md, "Data nearly in order".
+#define MEDIAN_BAND_MIN_N 2048
+// Elements of the sample, taken at the middle of each of as many equal steps
+// through the array.
+#define MEDIAN_SAMPLE 64
+// Most steps between consecutive elements of the sample that may go against
+// the sample's main direction for the array to count as in order: one in
+// eight. Values in no order have about half, as do a random walk and a smooth
+// curve that rises and falls.
+#define MEDIAN_SAMPLE_DISORDER (MEDIAN_SAMPLE / 8)
+// Elements of the sorted sample beyond its two middle ones, on each side,
+// whose keys bound the band: with two, the band is about five steps of the
+// sample wide, and the middle ranks are two and a half steps inside each
+// bound. With one, a sample holding two elements moved far from their place
+// missed on some arrays in order but for 1% of their elements swapped.
+#define MEDIAN_BAND_MARGIN 2
+// The band's buffer holds as many keys as a quarter of the array's elements:
+// more than three times the five steps of the sample, 5/64. A band that
+// overflows it, as one of many equal values does, sends the call on to the
+// radix selection.
+#define MEDIAN_BAND_SHARE_SHIFT 2
+
+// Whether the `n` doubles whose bits are at `x`, n >= MEDIAN_BAND_MIN_N, are
+// in order at the scale of MEDIAN_SAMPLE elements taken at even steps: at
+// most MEDIAN_SAMPLE_DISORDER steps between consecutive ones against the main
+// direction, either way. When they are, the sample's keys, sorted ascending,
+// are left in `sample`. A NaN in the sample is a key like any other here; the
+// band's read finds every NaN.
+static bool median_sample_ordered(const hk_any_u64 *x, size_t n, uint64_t sample[MEDIAN_SAMPLE]) {
+    size_t falls = 0, rises = 0;
+    for (size_t j = 0; j < MEDIAN_SAMPLE; j++) {
+        // The middle of step j: n < 2^32, so the product does not overflow.
+        uint64_t bits;
+        memcpy(&bits, x + (2 * j + 1) * n / (2 * MEDIAN_SAMPLE), sizeof bits);
+        sample[j] = median_key(bits);
+        if (j > 0) {
+            falls += sample[j] < sample[j - 1];
+            rises += sample[j] > sample[j - 1];
+        }
+    }
+    if ((falls < rises ? falls : rises) > MEDIAN_SAMPLE_DISORDER) return false;
+    // Reversed first when it mostly falls, so that the insertion sort meets a
+    // sample nearly in order either way.
+    if (falls > rises) {
+        for (size_t j = 0; j < MEDIAN_SAMPLE / 2; j++) {
+            const uint64_t swap = sample[j];
+            sample[j] = sample[MEDIAN_SAMPLE - 1 - j];
+            sample[MEDIAN_SAMPLE - 1 - j] = swap;
+        }
+    }
+    median_sort_keys(sample, MEDIAN_SAMPLE);
+    return true;
+}
+
+// One read of the `n` doubles whose bits are at `x`, n >= MEDIAN_BLOCK: count
+// the elements whose key is below `low` into `below`, and copy the keys from
+// `low` to `high`, inclusive, to `out`, which holds capacity + MEDIAN_BLOCK,
+// returning how many there were, or capacity + 1 when there were more. False
+// when one of the elements is a NaN. Integer operations only, so no
+// floating-point flag is raised, by a signalling NaN either.
+//
+// Each block's keys are computed and tested in vectors, and a block is looked
+// at one element at a time only when one of its keys is in the band, as the
+// sparse gather does: on data nearly in order the band's elements are in a
+// few runs of blocks. Within such a block each key is stored at the next free
+// place, which advances only when it is in the band, and the count is checked
+// once a block, so a block may store up to MEDIAN_BLOCK - 1 keys past the
+// capacity before the check; the copying stops there. A thread writing the
+// array meanwhile can make the counts meaningless, but no write leaves `out`.
+static HK_TARGET_KERNEL_LEVEL bool median_band(const hk_any_u64 *x, size_t n, uint64_t low, uint64_t high,
+                                               uint64_t *out, size_t capacity, size_t *below, size_t *kept) {
+    // A key k is in the band when k - low, unsigned, is at most the width,
+    // and a NaN's when k - MEDIAN_KEY_MINUS_INF is above the numbers' width:
+    // one subtraction and one compare each.
+    const median_u64xv low_v = (median_u64xv){0} + low, width_v = (median_u64xv){0} + (high - low);
+    const median_u64xv numbers_v = (median_u64xv){0} + MEDIAN_KEY_MINUS_INF;
+    const median_u64xv numbers_width_v = (median_u64xv){0} + (MEDIAN_KEY_PLUS_INF - MEDIAN_KEY_MINUS_INF);
+    median_u64xv nan = {0};
+    // Each lane counts down by one for each key below `low`: a true compare is
+    // all ones.
+    median_u64xv under = {0};
+    size_t taken = 0;
+    bool copying = true;
+    size_t i = 0;
+    for (; i + MEDIAN_BLOCK <= n; i += MEDIAN_BLOCK) {
+        median_u64xv hits = {0};
+        for (size_t k = 0; k < MEDIAN_BLOCK; k += MEDIAN_LANES) {
+            median_u64xv v;
+            memcpy(&v, x + i + k, sizeof v);
+            v = median_vector_key(v);
+            nan |= (median_u64xv)(v - numbers_v > numbers_width_v);
+            under += (median_u64xv)(v < low_v);
+            hits |= (median_u64xv)(v - low_v <= width_v);
+        }
+        uint64_t any = 0;
+        for (size_t j = 0; j < MEDIAN_LANES; j++) any |= hits[j];
+        if (!any || !copying) continue;
+        for (size_t k = 0; k < MEDIAN_BLOCK; k++) {
+            uint64_t bits;
+            memcpy(&bits, x + i + k, sizeof bits);
+            const uint64_t key = median_key(bits);
+            out[taken] = key;
+            taken += key - low <= high - low;
+        }
+        if (taken > capacity) copying = false;
+    }
+    uint64_t nans = 0, count = 0;
+    for (size_t j = 0; j < MEDIAN_LANES; j++) {
+        nans |= nan[j];
+        count -= under[j];
+    }
+    for (; i < n; i++) {
+        uint64_t bits;
+        memcpy(&bits, x + i, sizeof bits);
+        const uint64_t key = median_key(bits);
+        nans |= key - MEDIAN_KEY_MINUS_INF > MEDIAN_KEY_PLUS_INF - MEDIAN_KEY_MINUS_INF;
+        count += key < low;
+        if (copying && key - low <= high - low) {
+            if (taken == capacity) {
+                copying = false;
+                continue;
+            }
+            out[taken++] = key;
+        }
+    }
+    if (nans) return false;
+    *below = (size_t)count;
+    *kept = copying ? taken : capacity + 1;
+    return true;
+}
+
+// What median_select_band did.
+typedef enum {
+    // It found the keys, or an outcome that ends the call (a NaN, no memory,
+    // or an array that changed): median_select returns its outcome.
+    MEDIAN_BAND_DONE,
+    // The ranks were outside the band, or the band overflowed its buffer:
+    // median_select goes on to the radix selection.
+    MEDIAN_BAND_MISSED,
+} median_band_result;
+
+// Select the two middle ranks of the `n` doubles whose bits are at `x` from a
+// band of values, given the sorted keys of an ordered sample: the keys from
+// the one MEDIAN_BAND_MARGIN below the sample's lower middle to the one as
+// far above its upper middle. One read counts the elements below the band
+// and copies the band (median_band); when both ranks fall in it, they are
+// selected among its keys by median_select_set, with the elements below
+// taken off. Exact whatever the sample: the counts say whether the ranks are
+// in the band, and only then is it used. Into `outcome` the selection's
+// outcome when it returns MEDIAN_BAND_DONE.
+static median_band_result median_select_band(const hk_any_u64 *x, size_t n, const uint64_t sample[MEDIAN_SAMPLE],
+                                             size_t ranks[2], uint64_t keys[2], median_outcome *outcome) {
+    const uint64_t low = sample[MEDIAN_SAMPLE / 2 - 1 - MEDIAN_BAND_MARGIN];
+    const uint64_t high = sample[MEDIAN_SAMPLE / 2 + MEDIAN_BAND_MARGIN];
+    const size_t capacity = n >> MEDIAN_BAND_SHARE_SHIFT;
+    uint64_t *band = malloc((capacity + MEDIAN_BLOCK) * sizeof band[0]);
+    if (band == NULL) {
+        *outcome = MEDIAN_NO_MEMORY;
+        return MEDIAN_BAND_DONE;
+    }
+    size_t below, kept;
+    median_band_result result = MEDIAN_BAND_DONE;
+    if (!median_band(x, n, low, high, band, capacity, &below, &kept)) {
+        *outcome = MEDIAN_HAS_NAN;
+    } else if (kept > capacity || ranks[0] < below || ranks[1] >= below + kept) {
+        result = MEDIAN_BAND_MISSED;
+    } else {
+        size_t band_ranks[2] = {ranks[0] - below, ranks[1] - below};
+        bool falls = false, rises = false;
+        for (size_t i = 1; i < kept && !(falls && rises); i++) {
+            falls |= band[i] < band[i - 1];
+            rises |= band[i] > band[i - 1];
+        }
+        if (!falls || !rises) {
+            // The band, copied in the array's order, is in order, as it is
+            // when the array is: each rank is at its place, counted from the
+            // end when it descends.
+            for (size_t r = 0; r < 2; r++) keys[r] = band[falls ? kept - 1 - band_ranks[r] : band_ranks[r]];
+            *outcome = MEDIAN_SELECTED;
+        } else {
+            median_range range;
+            median_key_range(band, kept, &range);
+            *outcome = median_select_set((median_source){band, kept, false}, range, band_ranks, keys);
+        }
+    }
+    free(band);
+    return result;
+}
+
 // Find the keys of the elements of rank `ranks[0]` and `ranks[1]`, counted
 // from 0 in ascending order, among the `n` doubles whose bits are at `x`,
 // into `keys`: for an even count the two middle elements, for an odd one the
 // middle element twice. Exact: it works on the bits alone, with integer
 // operations.
+//
+// From MEDIAN_BAND_MIN_N elements a sample of MEDIAN_SAMPLE elements is read
+// first. When it is in order, but for a few steps, the array is taken to be
+// in order or nearly so, as data sorted with a little noise added is, where
+// NumPy's partition is quick: one read counts the elements below a band of
+// values bounded by the sample and copies those in it, and when both middle
+// ranks fall in the band they are found among its elements (median_select_band).
+// When they do not, or the sample is not in order, the selection below runs.
 //
 // The first read of the array finds the range of the keys and whether the
 // array is already in order; one in order, ascending or descending, has its
@@ -2283,8 +2492,16 @@ static median_outcome median_select_set(median_source source, median_range range
 // inside the binding's buffers, and a count that disagrees with what is
 // copied gives MEDIAN_CHANGED. Memory: MEDIAN_WAYS * MEDIAN_DIGITS counters,
 // 64 KB, and a buffer as long as the digit that holds the middle, at most
-// eight bytes an element.
+// eight bytes an element; for the band, a buffer of two bytes an element.
 static median_outcome median_select(const hk_any_u64 *x, size_t n, size_t ranks[2], uint64_t keys[2]) {
+    if (n >= MEDIAN_BAND_MIN_N) {
+        uint64_t sample[MEDIAN_SAMPLE];
+        median_outcome outcome;
+        if (median_sample_ordered(x, n, sample) &&
+            median_select_band(x, n, sample, ranks, keys, &outcome) == MEDIAN_BAND_DONE) {
+            return outcome;
+        }
+    }
     median_range range;
     bool in_order, ascending;
     if (!median_scan(x, n, &range, &in_order, &ascending)) return MEDIAN_HAS_NAN;
@@ -3058,10 +3275,6 @@ static PyObject *call_percentile(HK_VECTORCALL_PARAMETERS) {
 // its partition leaves there is its own. bottleneck checks no flag, so
 // nothing else is. The hook is in hook_bottleneck.c.
 
-// The keys of +inf and -inf: a key above the first or below the second is a
-// NaN's.
-#define MEDIAN_KEY_PLUS_INF ((uint64_t)0xfff0000000000000ULL)
-#define MEDIAN_KEY_MINUS_INF ((uint64_t)0x000fffffffffffffULL)
 // The bits of the NaN bottleneck returns when every element is a NaN: its
 // BN_NAN, a float quiet NaN widened to double.
 #define BOTTLENECK_NAN_BITS ((uint64_t)0x7ff8000000000000ULL)
