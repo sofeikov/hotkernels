@@ -9476,6 +9476,14 @@ BN_DDOFS = (0, 1, 2, -1, 1000)
 BN_LAYOUT_SHAPE = (300, 41)
 # Elements left between the rows of the matrix whose rows have gaps.
 BN_GAP = 5
+# Element counts of the one-dimensional arrays the value classes fill, reduced
+# over every element: one element, either side of a block of 16, a series of
+# twenty years of trading days, and one long enough to release the
+# interpreter lock (HK_NOGIL_MIN_N).
+BN_ALL_SIZES = (1, 2, 15, 16, 17, 33, 5040, 10000)
+# The kernels' forms, as in their names: down the columns of a matrix, along
+# its rows, and over every element.
+BN_COLS, BN_ROWS, BN_ALL = "cols", "rows", "all"
 
 
 def _bn(function: str):
@@ -9495,7 +9503,7 @@ def _bn_keywords(function: str) -> dict:
     return {"ddof": 1} if function == "nanstd" else {}
 
 
-def _bn_case(function: str, label: str, maker: Callable[[], object], call: Callable, takes: bool) -> Case:
+def _bn_case(function: str, label: str, maker: Callable[[], object], call: Callable, form: str | None) -> Case:
     """Return one case of a bottleneck function.
 
     Args:
@@ -9503,13 +9511,14 @@ def _bn_case(function: str, label: str, maker: Callable[[], object], call: Calla
         label: What the call is.
         maker: Builds the array.
         call: Makes the call on the array.
-        takes: Whether the column kernel must take the call; otherwise it must not.
+        form: The kernel that must take the call, as one of BN_FORMS, or None
+            when no kernel may.
 
     Returns:
         The case, under the operation `bn.<function>`.
     """
     return Case(f"bn.{function}", f"bn.{function} {label}", partial(_made, maker), call,
-                f"{function}_cols_f64" if takes else None)
+                f"{function}_{form}_f64" if form else None)
 
 
 def _bn_matrix(maker: Callable[[], np.ndarray], rows: int, cols: int) -> np.ndarray:
@@ -9534,37 +9543,56 @@ def _bn_random(rows: int, cols: int) -> np.ndarray:
     return values("f64", rows * cols, "nan_some", 0, "bn").reshape(rows, cols)
 
 
+def _bn_axis1_form(cols: int) -> str:
+    """Return the kernel that takes axis 1 of a C-ordered matrix of `cols` columns.
+
+    With one column the kept axis has a stride of one element too, and the
+    column kernel takes it; otherwise the row kernel does (hook_bottleneck.c).
+    """
+    return BN_COLS if cols == 1 else BN_ROWS
+
+
 def _bn_value_cases(function: str) -> Iterator[Case]:
-    """Yield every float64 value class as C-ordered matrices and as rolling windows, reduced along axis 0."""
+    """Yield every float64 value class in each form: C-ordered matrices and rolling windows along each axis, and every element."""
     keywords = _bn_keywords(function)
-    call = partial(_bn_call, function, axis=0, **keywords)
+    down = partial(_bn_call, function, axis=0, **keywords)
+    along = partial(_bn_call, function, axis=1, **keywords)
+    every = partial(_bn_call, function, **keywords)
     for rows, cols in BN_SHAPES:
         for _, _, label, maker in value_arrays("f64", (rows * cols,), arg="bn"):
-            yield _bn_case(function, f"{rows}x{cols} {label}", partial(_bn_matrix, maker, rows, cols), call, True)
+            matrix = partial(_bn_matrix, maker, rows, cols)
+            yield _bn_case(function, f"{rows}x{cols} {label}", matrix, down, BN_COLS)
+            yield _bn_case(function, f"(a, axis=1) {rows}x{cols} {label}", matrix, along, _bn_axis1_form(cols))
     for cols in BN_WINDOW_COLS:
         for _, _, label, maker in value_arrays("f64", (BN_WINDOW_N,), arg="bn"):
-            yield _bn_case(function, f"windows of {cols} {label}", partial(_bn_windows, maker, cols), call, True)
+            yield _bn_case(function, f"windows of {cols} {label}", partial(_bn_windows, maker, cols), down, BN_COLS)
+    for n in BN_ALL_SIZES:
+        for _, _, label, maker in value_arrays("f64", (n,), arg="bn"):
+            yield _bn_case(function, f"(a) n={n} {label}", maker, every, BN_ALL)
 
 
-def _bn_positional(ddof: int, a: np.ndarray) -> np.ndarray:
-    """Return `bn.nanstd(a, 0, ddof)`, every argument by position."""
-    return _bn("nanstd")(a, 0, ddof)
+def _bn_positional(ddof: int, axis: int, a: np.ndarray) -> np.ndarray:
+    """Return `bn.nanstd(a, axis, ddof)`, every argument by position."""
+    return _bn("nanstd")(a, axis, ddof)
 
 
 def _bn_ddof_cases() -> Iterator[Case]:
-    """Yield nanstd with every value of ddof, by keyword and by position."""
+    """Yield nanstd with every value of ddof, by keyword and by position, in each form."""
     rows, cols = BN_SHAPES[-2]
     for ddof in BN_DDOFS:
         for cls in ("random", "nan_some", "nan_all", "zeros", "inf_mix"):
             maker = partial(lambda c: values("f64", rows * cols, c, 0, "bn").reshape(rows, cols), cls)
-            yield _bn_case("nanstd", f"{rows}x{cols} x={cls} ddof={ddof}", maker,
-                           partial(_bn_call, "nanstd", axis=0, ddof=ddof), True)
-            yield _bn_case("nanstd", f"{rows}x{cols} x={cls} (a, 0, {ddof})", maker,
-                           partial(_bn_positional, ddof), True)
+            for axis, form in ((0, BN_COLS), (1, BN_ROWS)):
+                yield _bn_case("nanstd", f"{rows}x{cols} x={cls} axis={axis} ddof={ddof}", maker,
+                               partial(_bn_call, "nanstd", axis=axis, ddof=ddof), form)
+                yield _bn_case("nanstd", f"{rows}x{cols} x={cls} (a, {axis}, {ddof})", maker,
+                               partial(_bn_positional, ddof, axis), form)
+            yield _bn_case("nanstd", f"{rows}x{cols} x={cls} axis=None ddof={ddof}", maker,
+                           partial(_bn_call, "nanstd", axis=None, ddof=ddof), BN_ALL)
 
 
 def _bn_fortran(rows: int, cols: int) -> np.ndarray:
-    """Return a Fortran-ordered matrix, whose axis 1 is the one a column kernel reduces."""
+    """Return a Fortran-ordered matrix: its axis 1 is the one a column kernel reduces, its axis 0 a row kernel's."""
     return np.asfortranarray(_bn_random(rows, cols))
 
 
@@ -9574,75 +9602,125 @@ def _bn_gapped(rows: int, cols: int) -> np.ndarray:
 
 
 def _bn_layout_cases(function: str) -> Iterator[Case]:
-    """Yield the spellings and layouts the kernel takes, and the ones it leaves to bottleneck."""
+    """Yield the spellings and layouts the kernels take, and the ones they leave to bottleneck."""
     rows, cols = BN_LAYOUT_SHAPE
     keywords = _bn_keywords(function)
     matrix = partial(_bn_random, rows, cols)
+    line = lambda: values("f64", rows * cols, "nan_some", 0, "bn")  # noqa: E731
     taking = (
-        ("(a, 0)", lambda a, f=function, k=keywords: _bn(f)(a, 0, **k)),
-        ("(a, axis=0)", partial(_bn_call, function, axis=0, **keywords)),
-        ("(a, axis=-2)", partial(_bn_call, function, axis=-2, **keywords)),
-        ("(a=a, axis=0)", lambda a, f=function, k=keywords: _bn(f)(a=a, axis=0, **k)),
+        ("(a, 0)", matrix, lambda a, f=function, k=keywords: _bn(f)(a, 0, **k), BN_COLS),
+        ("(a, axis=0)", matrix, partial(_bn_call, function, axis=0, **keywords), BN_COLS),
+        ("(a, axis=-2)", matrix, partial(_bn_call, function, axis=-2, **keywords), BN_COLS),
+        ("(a=a, axis=0)", matrix, lambda a, f=function, k=keywords: _bn(f)(a=a, axis=0, **k), BN_COLS),
+        ("(a, 1)", matrix, lambda a, f=function, k=keywords: _bn(f)(a, 1, **k), BN_ROWS),
+        ("(a, axis=1)", matrix, partial(_bn_call, function, axis=1, **keywords), BN_ROWS),
+        ("(a, axis=-1)", matrix, partial(_bn_call, function, axis=-1, **keywords), BN_ROWS),
+        ("(a=a, axis=1)", matrix, lambda a, f=function, k=keywords: _bn(f)(a=a, axis=1, **k), BN_ROWS),
+        ("(a) no axis", matrix, partial(_bn_call, function, **keywords), BN_ALL),
+        ("(a, axis=None)", matrix, partial(_bn_call, function, axis=None, **keywords), BN_ALL),
+        ("(a, None)", matrix, lambda a, f=function, k=keywords: _bn(f)(a, None, **k), BN_ALL),
+        ("(a=a)", matrix, lambda a, f=function, k=keywords: _bn(f)(a=a, **k), BN_ALL),
+        ("(a) 1-D", line, partial(_bn_call, function, **keywords), BN_ALL),
+        ("(a, axis=0) 1-D", line, partial(_bn_call, function, axis=0, **keywords), BN_ALL),
+        ("(a, axis=-1) 1-D", line, partial(_bn_call, function, axis=-1, **keywords), BN_ALL),
+        ("(a, axis=None) Fortran order", partial(_bn_fortran, rows, cols),
+         partial(_bn_call, function, axis=None, **keywords), BN_ALL),
+        ("(a) 3-D", lambda: _bn_random(rows, cols)[:, :40].copy().reshape(rows, 4, 10),
+         partial(_bn_call, function, **keywords), BN_ALL),
+        ("(a, axis=1) Fortran order", partial(_bn_fortran, rows, cols),
+         partial(_bn_call, function, axis=1, **keywords), BN_COLS),
+        ("(a, axis=-1) Fortran order", partial(_bn_fortran, rows, cols),
+         partial(_bn_call, function, axis=-1, **keywords), BN_COLS),
+        ("(a, axis=0) Fortran order", partial(_bn_fortran, rows, cols),
+         partial(_bn_call, function, axis=0, **keywords), BN_ROWS),
+        ("(a, axis=0) rows with gaps", partial(_bn_gapped, rows, cols),
+         partial(_bn_call, function, axis=0, **keywords), BN_COLS),
+        ("(a, axis=1) rows with gaps", partial(_bn_gapped, rows, cols),
+         partial(_bn_call, function, axis=1, **keywords), BN_ROWS),
+        ("(a, axis=0) misaligned", lambda r=rows, c=cols: _misaligned(_bn_random(r, c).ravel()).reshape(r, c),
+         partial(_bn_call, function, axis=0, **keywords), BN_COLS),
+        ("(a, axis=1) misaligned", lambda r=rows, c=cols: _misaligned(_bn_random(r, c).ravel()).reshape(r, c),
+         partial(_bn_call, function, axis=1, **keywords), BN_ROWS),
+        ("(a) misaligned", lambda r=rows, c=cols: _misaligned(_bn_random(r, c).ravel()),
+         partial(_bn_call, function, **keywords), BN_ALL),
+        ("(a, axis=0) read-only", lambda r=rows, c=cols: _readonly(_bn_random(r, c).ravel()).reshape(r, c),
+         partial(_bn_call, function, axis=0, **keywords), BN_COLS),
+        ("(a, axis=1) read-only", lambda r=rows, c=cols: _readonly(_bn_random(r, c).ravel()).reshape(r, c),
+         partial(_bn_call, function, axis=1, **keywords), BN_ROWS),
+        ("(a) read-only", lambda r=rows, c=cols: _readonly(_bn_random(r, c).ravel()),
+         partial(_bn_call, function, **keywords), BN_ALL),
     )
-    for text, call in taking:
-        yield _bn_case(function, f"{text} {rows}x{cols}", matrix, call, True)
-    yield _bn_case(function, f"(a, axis=1) {rows}x{cols} Fortran order", partial(_bn_fortran, rows, cols),
-                   partial(_bn_call, function, axis=1, **keywords), True)
-    yield _bn_case(function, f"(a, axis=-1) {rows}x{cols} Fortran order", partial(_bn_fortran, rows, cols),
-                   partial(_bn_call, function, axis=-1, **keywords), True)
-    yield _bn_case(function, f"(a, axis=0) {rows}x{cols} rows with gaps", partial(_bn_gapped, rows, cols),
-                   partial(_bn_call, function, axis=0, **keywords), True)
-    yield _bn_case(function, f"(a, axis=0) {rows}x{cols} misaligned",
-                   lambda r=rows, c=cols: _misaligned(_bn_random(r, c).ravel()).reshape(r, c),
-                   partial(_bn_call, function, axis=0, **keywords), True)
-    yield _bn_case(function, f"(a, axis=0) {rows}x{cols} read-only",
-                   lambda r=rows, c=cols: _readonly(_bn_random(r, c).ravel()).reshape(r, c),
-                   partial(_bn_call, function, axis=0, **keywords), True)
+    for text, maker, call, form in taking:
+        yield _bn_case(function, f"{text} {rows}x{cols}", maker, call, form)
     never = (
-        ("(a) no axis", matrix, partial(_bn_call, function, **keywords)),
-        ("(a, axis=None)", matrix, partial(_bn_call, function, axis=None, **keywords)),
-        ("(a, axis=1) C order", matrix, partial(_bn_call, function, axis=1, **keywords)),
         ("(a, axis=np.int64(0))", matrix, partial(_bn_call, function, axis=np.int64(0), **keywords)),
         ("(a, axis=True)", matrix, partial(_bn_call, function, axis=True, **keywords)),
         ("(a, axis=2) out of range", matrix, partial(_bn_call, function, axis=2, **keywords)),
         ("(a, axis=-3) out of range", matrix, partial(_bn_call, function, axis=-3, **keywords)),
         ("(a, axis=0, out=None) unknown keyword", matrix, partial(_bn_call, function, axis=0, out=None)),
         ("(a, 0, 1, 2) too many", matrix, lambda a, f=function: _bn(f)(a, 0, 1, 2)),
-        ("1-D", lambda: values("f64", rows, "nan_some", 0, "bn"), partial(_bn_call, function, axis=0, **keywords)),
-        ("3-D", lambda: _bn_random(rows, cols)[:, :40].reshape(rows, 4, 10),
+        ("1-D (a, axis=1) out of range", line, partial(_bn_call, function, axis=1, **keywords)),
+        ("1-D (a, axis=np.int64(0))", line, partial(_bn_call, function, axis=np.int64(0), **keywords)),
+        ("1-D strided", lambda: line()[::2], partial(_bn_call, function, **keywords)),
+        ("1-D reversed", lambda: line()[::-1], partial(_bn_call, function, **keywords)),
+        ("1-D empty", lambda: np.empty(0), partial(_bn_call, function, **keywords)),
+        ("0-D", lambda: np.array(2.5), partial(_bn_call, function, **keywords)),
+        ("(a) columns strided", lambda: _bn_random(rows, 2 * cols)[:, ::2], partial(_bn_call, function, **keywords)),
+        ("(a) rows with gaps", partial(_bn_gapped, rows, cols), partial(_bn_call, function, **keywords)),
+        ("(a) transposed 3-D", lambda: _bn_random(rows, cols)[:, :40].copy().reshape(rows, 4, 10).transpose(1, 0, 2),
+         partial(_bn_call, function, **keywords)),
+        ("3-D (a, axis=0)", lambda: _bn_random(rows, cols)[:, :40].reshape(rows, 4, 10),
          partial(_bn_call, function, axis=0, **keywords)),
         ("float32", lambda: _bn_random(rows, cols).astype(np.float32), partial(_bn_call, function, axis=0, **keywords)),
+        ("float32 (a)", lambda: _bn_random(rows, cols).astype(np.float32), partial(_bn_call, function, **keywords)),
         ("int64", lambda: np.arange(rows * cols, dtype=np.int64).reshape(rows, cols),
          partial(_bn_call, function, axis=0, **keywords)),
         ("byte-swapped", lambda: _byteswapped(_bn_random(rows, cols)), partial(_bn_call, function, axis=0, **keywords)),
+        ("byte-swapped (a)", lambda: _byteswapped(_bn_random(rows, cols)), partial(_bn_call, function, **keywords)),
         ("subclass", lambda: _bn_random(rows, cols).view(_Subclass), partial(_bn_call, function, axis=0, **keywords)),
+        ("subclass (a)", lambda: _bn_random(rows, cols).view(_Subclass), partial(_bn_call, function, **keywords)),
         ("list", lambda: _bn_random(4, 3).tolist(), partial(_bn_call, function, axis=0, **keywords)),
+        ("list (a)", lambda: _bn_random(4, 3).tolist(), partial(_bn_call, function, **keywords)),
         ("rows reversed", lambda: _bn_random(rows, cols)[::-1], partial(_bn_call, function, axis=0, **keywords)),
+        ("rows reversed (a, axis=1)", lambda: _bn_random(rows, cols)[::-1], partial(_bn_call, function, axis=1, **keywords)),
         ("columns strided", lambda: _bn_random(rows, 2 * cols)[:, ::2], partial(_bn_call, function, axis=0, **keywords)),
+        ("columns strided (a, axis=1)", lambda: _bn_random(rows, 2 * cols)[:, ::2],
+         partial(_bn_call, function, axis=1, **keywords)),
         ("row stride 0", lambda: np.broadcast_to(_bn_random(1, cols), (rows, cols)),
          partial(_bn_call, function, axis=0, **keywords)),
+        ("row stride 0 (a, axis=1)", lambda: np.broadcast_to(_bn_random(1, cols), (rows, cols)),
+         partial(_bn_call, function, axis=1, **keywords)),
         ("0 rows", lambda: _bn_random(0, cols), partial(_bn_call, function, axis=0, **keywords)),
+        ("0 rows (a, axis=1)", lambda: _bn_random(0, cols), partial(_bn_call, function, axis=1, **keywords)),
         ("0 columns", lambda: _bn_random(rows, 0), partial(_bn_call, function, axis=0, **keywords)),
+        ("0 columns (a, axis=1)", lambda: _bn_random(rows, 0), partial(_bn_call, function, axis=1, **keywords)),
+        ("0 columns (a)", lambda: _bn_random(rows, 0), partial(_bn_call, function, **keywords)),
     )
     for text, maker, call in never:
-        yield _bn_case(function, f"{text} {rows}x{cols}", maker, call, False)
+        yield _bn_case(function, f"{text} {rows}x{cols}", maker, call, None)
     if function == "nanstd":
         for text, ddof in (("np.int64(1)", np.int64(1)), ("1.0", 1.0), ("True", True), ("2**40", 2 ** 40)):
-            yield _bn_case(function, f"(a, axis=0, ddof={text}) {rows}x{cols}", matrix,
-                           partial(_bn_call, function, axis=0, ddof=ddof), False)
+            for axis in (0, 1, None):
+                yield _bn_case(function, f"(a, axis={axis}, ddof={text}) {rows}x{cols}", matrix,
+                               partial(_bn_call, function, axis=axis, ddof=ddof), None)
     else:
-        yield _bn_case(function, f"(a, axis=0, ddof=1) {rows}x{cols}", matrix,
-                       partial(_bn_call, function, axis=0, ddof=1), False)
+        for axis in (0, 1, None):
+            yield _bn_case(function, f"(a, axis={axis}, ddof=1) {rows}x{cols}", matrix,
+                           partial(_bn_call, function, axis=axis, ddof=1), None)
 
 
 def bottleneck_cases(function: str) -> Iterator[Case]:
     """Yield the cases of one of bottleneck's functions.
 
-    The column kernel takes a plain two-dimensional float64 ndarray in native
-    byte order reduced along the axis given as a Python int, when the other
-    axis has a stride of one element and the reduced one a positive stride
-    that is a whole number of elements; see hook_bottleneck.c. bottleneck
-    must be installed; it is a dependency of the development environment.
+    A plain float64 ndarray in native byte order is taken in three forms (see
+    hook_bottleneck.c): two dimensions reduced along the axis given as a
+    Python int, by the column kernel when the other axis has a stride of one
+    element and by the row kernel when the reduced one has, the other axis a
+    positive stride that is a whole number of elements; and every element of
+    a C- or Fortran-contiguous array of at least one element, with `axis`
+    absent or None or, in one dimension, naming it, by the kernel over every
+    element. bottleneck must be installed; it is a dependency of the
+    development environment.
 
     Args:
         function: One of BN_FUNCTIONS.

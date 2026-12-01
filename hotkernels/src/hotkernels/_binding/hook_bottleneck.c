@@ -16,6 +16,14 @@
 // caller's arguments, which is what CPython does for it without the hook, so
 // bottleneck parses them, converts them and raises its own errors.
 //
+// For nanmean, nanstd, nanmin and nanmax, three forms of call take a kernel,
+// each with bottleneck's order of additions and so its bits: along an axis of
+// a matrix whose other axis is contiguous (`bn.nanstd(a, axis=0)` on a C-ordered array, empyrical's
+// windows), along the contiguous axis (`axis=1` on a C-ordered array, what
+// pandas sends for a DataFrame), and every element of a contiguous array
+// (`axis=None`, or a one-dimensional array: pandas' Series, Astropy's
+// sigma_clip). The last returns a Python float, as bottleneck does.
+//
 // The hook is applied only when bottleneck is already imported: hotkernels
 // never imports it. See docs/bottleneck-design.md.
 #include "binding.h"
@@ -37,9 +45,13 @@
 // The hooked functions, as indices into `functions`.
 enum { B_NANMEAN, B_NANSTD, B_NANMIN, B_NANMAX, B_NANMEDIAN, B_COUNT };
 
-// A kernel of the column form: reduce each column of the matrix whose element
-// (i, j) is a[i * step + j]. See kernels/nanmean_cols_f64/spec.py.
-typedef size_t (*cols_kernel)(const double *a, double *out, size_t n, size_t cols, size_t step);
+// A kernel of a matrix form: reduce each column (nanmean_cols_f64) or each
+// row (nanmean_rows_f64) of the matrix whose element (i, j) is
+// a[i * step + j]. See kernels/nanmean_cols_f64/spec.py.
+typedef size_t (*matrix_kernel)(const double *a, double *out, size_t n, size_t cols, size_t step);
+// A kernel of every element of contiguous data, in memory order. See
+// kernels/nanmean_all_f64/spec.py.
+typedef double (*all_kernel)(const double *a, size_t n);
 
 // One hooked function.
 typedef struct {
@@ -99,31 +111,43 @@ static PyObject *pass_on(HK_VECTORCALL_PARAMETERS) {
 
 // --------------------------------------------------------- taking a kernel
 
-// The matrix a column kernel reduces, read from a call's array and axis.
+// The three forms of a call a kernel takes.
+typedef enum {
+    // Along an axis of a matrix whose other, kept axis is contiguous: one
+    // result per column of the kernel's matrix (nanmean_cols_f64).
+    BN_COLS,
+    // Along the contiguous axis of a matrix: one result per row of the
+    // kernel's matrix (nanmean_rows_f64).
+    BN_ROWS,
+    // Every element of a contiguous array, in memory order: one Python float
+    // (nanmean_all_f64).
+    BN_ALL,
+} bn_form;
+
+// What a kernel reduces, read from a call's array and axis.
 typedef struct {
+    // Which kernel takes the call.
+    bn_form form;
     // First element.
     const double *data;
-    // Elements the kernel may read: (rows - 1) * step + cols.
+    // Elements the kernel may read: (rows - 1) * step + cols for a matrix,
+    // the array's size for BN_ALL.
     size_t n;
-    // Length of the kept axis: one result each.
+    // Elements in a row of the kernel's matrix: adjacent in memory.
     size_t cols;
-    // Elements from one step of the reduced axis to the next.
+    // Elements from one row of the kernel's matrix to the next.
     size_t step;
-    // Length of the reduced axis.
+    // Rows of the kernel's matrix.
     size_t rows;
-} bn_matrix;
+} bn_call;
 
-// Read `array` and `axis` as a matrix a column kernel takes. True when
-// `array` is exactly an ndarray of float64 in native byte order with two
-// dimensions of at least one element each; `axis` is a Python int naming one
-// of them; the other, kept axis has a stride of one element; and the reduced
-// axis a positive stride that is a whole number of elements. Then the kernel
-// sees the kept axis as its columns and the reduced axis as its rows. A bool,
-// a NumPy integer or None is bottleneck's to interpret.
-static bool read_matrix(PyObject *array, PyObject *axis, bn_matrix *m) {
-    if (!hk_is_plain_array(array) || axis == NULL || !PyLong_CheckExact(axis)) return false;
-    PyArrayObject *a = (PyArrayObject *)array;
-    if (PyArray_TYPE(a) != NPY_DOUBLE || !PyArray_ISNOTSWAPPED(a) || PyArray_NDIM(a) != 2) return false;
+// Read a two-dimensional `a` and the Python int `axis` as a matrix whose
+// rows' elements are adjacent. The kernel's matrix has the contiguous axis as
+// its rows; when that is the kept axis the call is BN_COLS (the kernel
+// reduces down the columns), when it is the reduced axis BN_ROWS. The other
+// axis must have a positive stride that is a whole number of elements. When
+// both axes have a stride of one element (rolling windows), BN_COLS.
+static bool read_matrix(PyArrayObject *a, PyObject *axis, bn_call *c) {
     int overflow = 0;
     long reduced = PyLong_AsLongAndOverflow(axis, &overflow);
     if (overflow != 0 || reduced < -2 || reduced > 1) return false;
@@ -131,48 +155,133 @@ static bool read_matrix(PyObject *array, PyObject *axis, bn_matrix *m) {
     const int kept = 1 - (int)reduced;
     const npy_intp *shape = PyArray_DIMS(a), *strides = PyArray_STRIDES(a);
     if (shape[0] < 1 || shape[1] < 1) return false;
-    if (strides[kept] != F64_BYTES || strides[reduced] <= 0 || strides[reduced] % F64_BYTES != 0) return false;
-    m->data = (const double *)PyArray_DATA(a);
-    m->rows = (size_t)shape[reduced];
-    m->cols = (size_t)shape[kept];
-    m->step = (size_t)(strides[reduced] / F64_BYTES);
-    m->n = (m->rows - 1) * m->step + m->cols;
+    // `along` is the axis whose elements are adjacent, `across` the other.
+    int along, across;
+    if (strides[kept] == F64_BYTES) {
+        c->form = BN_COLS;
+        along = kept;
+        across = (int)reduced;
+    } else if (strides[reduced] == F64_BYTES) {
+        c->form = BN_ROWS;
+        along = (int)reduced;
+        across = kept;
+    } else {
+        return false;
+    }
+    if (strides[across] <= 0 || strides[across] % F64_BYTES != 0) return false;
+    c->data = (const double *)PyArray_DATA(a);
+    c->rows = (size_t)shape[across];
+    c->cols = (size_t)shape[along];
+    c->step = (size_t)(strides[across] / F64_BYTES);
+    c->n = (c->rows - 1) * c->step + c->cols;
     return true;
 }
 
-// A new one-dimensional float64 array of `cols` elements, as bottleneck
+// Read a call as one of the forms a kernel takes. True when `array` is
+// exactly an ndarray of float64 in native byte order and either
+//   - `axis` is absent or None, or the array has one dimension and `axis` is
+//     a Python int naming it (0 or -1): bottleneck then reduces every element
+//     in one loop, which visits a C- or Fortran-contiguous array of at least
+//     one element in memory order (BN_ALL); or
+//   - the array has two dimensions of at least one element each and `axis` is
+//     a Python int naming one of them, as read_matrix takes it.
+// A bool, a NumPy integer or anything else as `axis` is bottleneck's to
+// interpret, and so is an empty array: nanmin and nanmax raise on it.
+static bool read_call(PyObject *array, PyObject *axis, bn_call *c) {
+    if (!hk_is_plain_array(array)) return false;
+    PyArrayObject *a = (PyArrayObject *)array;
+    if (PyArray_TYPE(a) != NPY_DOUBLE || !PyArray_ISNOTSWAPPED(a)) return false;
+    const int ndim = PyArray_NDIM(a);
+    if (axis != NULL && axis != Py_None) {
+        if (!PyLong_CheckExact(axis)) return false;
+        if (ndim == 2) return read_matrix(a, axis, c);
+        if (ndim != 1) return false;
+        int overflow = 0;
+        const long named = PyLong_AsLongAndOverflow(axis, &overflow);
+        if (overflow != 0 || (named != 0 && named != -1)) return false;
+    }
+    if (ndim < 1 || PyArray_SIZE(a) < 1) return false;
+    if (!PyArray_IS_C_CONTIGUOUS(a) && !PyArray_IS_F_CONTIGUOUS(a)) return false;
+    c->form = BN_ALL;
+    c->data = (const double *)PyArray_DATA(a);
+    c->n = (size_t)PyArray_SIZE(a);
+    c->cols = c->n;
+    c->step = c->n;
+    c->rows = 1;
+    return true;
+}
+
+// A new one-dimensional float64 array of `length` elements, as bottleneck
 // allocates its result, or NULL with no exception set.
-static PyArrayObject *new_result(size_t cols) {
-    npy_intp length = (npy_intp)cols;
-    PyObject *result = PyArray_SimpleNew(1, &length, NPY_DOUBLE);
+static PyArrayObject *new_result(size_t length) {
+    npy_intp dims = (npy_intp)length;
+    PyObject *result = PyArray_SimpleNew(1, &dims, NPY_DOUBLE);
     if (result == NULL) PyErr_Clear();
     return (PyArrayObject *)result;
+}
+
+// A Python float, as bottleneck returns for a reduction of every element, or
+// NULL with no exception set.
+static PyObject *new_float(double value) {
+    PyObject *result = PyFloat_FromDouble(value);
+    if (result == NULL) PyErr_Clear();
+    return result;
 }
 
 // bottleneck's parameters, in its order. `ddof` exists only for nanstd.
 enum { P_A, P_AXIS, P_DDOF, PARAMETERS };
 static const char *const PARAMETER_NAMES[PARAMETERS] = {"a", "axis", "ddof"};
 
-// The result of `nanmean`, `nanmin` or `nanmax` from a column kernel, or NULL
-// with no exception set when the call is bottleneck's.
-static HK_NOINLINE PyObject *try_cols(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames,
-                                      cols_kernel kernel, hk_kernel counter) {
+// The kernels of `nanmean`, `nanmin` or `nanmax`, one per form.
+typedef struct {
+    // Down the columns of a matrix (BN_COLS).
+    matrix_kernel cols;
+    hk_kernel cols_counter;
+    // Along the rows of a matrix (BN_ROWS).
+    matrix_kernel rows;
+    hk_kernel rows_counter;
+    // Every element (BN_ALL).
+    all_kernel all;
+    hk_kernel all_counter;
+} bn_kernels;
+
+static const bn_kernels NANMEAN_KERNELS = {nanmean_cols_f64, HK_NANMEAN_COLS_F64, nanmean_rows_f64,
+                                           HK_NANMEAN_ROWS_F64, nanmean_all_f64, HK_NANMEAN_ALL_F64};
+static const bn_kernels NANMIN_KERNELS = {nanmin_cols_f64, HK_NANMIN_COLS_F64, nanmin_rows_f64,
+                                          HK_NANMIN_ROWS_F64, nanmin_all_f64, HK_NANMIN_ALL_F64};
+static const bn_kernels NANMAX_KERNELS = {nanmax_cols_f64, HK_NANMAX_COLS_F64, nanmax_rows_f64,
+                                          HK_NANMAX_ROWS_F64, nanmax_all_f64, HK_NANMAX_ALL_F64};
+
+// The result of `nanmean`, `nanmin` or `nanmax` from one of its kernels, or
+// NULL with no exception set when the call is bottleneck's.
+static HK_NOINLINE PyObject *try_reduce(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames,
+                                        const bn_kernels *k) {
     PyObject *bound[PARAMETERS];
     // Two parameters, a and axis: a third is bottleneck's to reject.
     if (!hk_bind_arguments(args, nargs, kwnames, PARAMETER_NAMES, P_DDOF, P_DDOF, bound)) return NULL;
-    bn_matrix m;
-    if (bound[P_A] == NULL || !read_matrix(bound[P_A], bound[P_AXIS], &m)) return NULL;
-    PyArrayObject *result = new_result(m.cols);
+    bn_call c;
+    if (bound[P_A] == NULL || !read_call(bound[P_A], bound[P_AXIS], &c)) return NULL;
+    if (c.form == BN_ALL) {
+        double value;
+        HK_BEGIN_NOGIL(c.n)
+        value = k->all(c.data, c.n);
+        HK_END_NOGIL
+        PyObject *result = new_float(value);
+        if (result != NULL) hk_take(k->all_counter);
+        return result;
+    }
+    const bool cols = c.form == BN_COLS;
+    PyArrayObject *result = new_result(cols ? c.cols : c.rows);
     if (result == NULL) return NULL;
     double *out = (double *)PyArray_DATA(result);
-    HK_BEGIN_NOGIL(m.rows * m.cols)
-    kernel(m.data, out, m.n, m.cols, m.step);
+    HK_BEGIN_NOGIL(c.rows * c.cols)
+    (cols ? k->cols : k->rows)(c.data, out, c.n, c.cols, c.step);
     HK_END_NOGIL
-    hk_take(counter);
+    hk_take(cols ? k->cols_counter : k->rows_counter);
     return (PyObject *)result;
 }
 
-// The result of `nanstd` from its column kernel, or NULL with no exception
+// The result of `nanstd` from one of its kernels, or NULL with no exception
 // set when the call is bottleneck's. `ddof` must be absent or a Python int
 // that bottleneck's conversion to a C int accepts.
 static HK_NOINLINE PyObject *try_nanstd(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
@@ -185,15 +294,29 @@ static HK_NOINLINE PyObject *try_nanstd(PyObject *const *args, Py_ssize_t nargs,
         ddof = PyLong_AsLongAndOverflow(bound[P_DDOF], &overflow);
         if (overflow != 0 || ddof < INT_MIN || ddof > INT_MAX) return NULL;
     }
-    bn_matrix m;
-    if (bound[P_A] == NULL || !read_matrix(bound[P_A], bound[P_AXIS], &m)) return NULL;
-    PyArrayObject *result = new_result(m.cols);
+    bn_call c;
+    if (bound[P_A] == NULL || !read_call(bound[P_A], bound[P_AXIS], &c)) return NULL;
+    if (c.form == BN_ALL) {
+        double value;
+        HK_BEGIN_NOGIL(c.n)
+        value = nanstd_all_f64(c.data, c.n, (int64_t)ddof);
+        HK_END_NOGIL
+        PyObject *result = new_float(value);
+        if (result != NULL) hk_take(HK_NANSTD_ALL_F64);
+        return result;
+    }
+    const bool cols = c.form == BN_COLS;
+    PyArrayObject *result = new_result(cols ? c.cols : c.rows);
     if (result == NULL) return NULL;
     double *out = (double *)PyArray_DATA(result);
-    HK_BEGIN_NOGIL(m.rows * m.cols)
-    nanstd_cols_f64(m.data, out, m.n, m.cols, m.step, (int64_t)ddof);
+    HK_BEGIN_NOGIL(c.rows * c.cols)
+    if (cols) {
+        nanstd_cols_f64(c.data, out, c.n, c.cols, c.step, (int64_t)ddof);
+    } else {
+        nanstd_rows_f64(c.data, out, c.n, c.cols, c.step, (int64_t)ddof);
+    }
     HK_END_NOGIL
-    hk_take(HK_NANSTD_COLS_F64);
+    hk_take(cols ? HK_NANSTD_COLS_F64 : HK_NANSTD_ROWS_F64);
     return (PyObject *)result;
 }
 
@@ -223,7 +346,7 @@ static HK_NOINLINE PyObject *try_nanmedian(PyObject *const *args, Py_ssize_t nar
 // The five wrappers: a kernel or the binding's own loop if the call is one,
 // bottleneck otherwise. Every call not taken is counted.
 static PyObject *call_nanmean(HK_VECTORCALL_PARAMETERS) {
-    PyObject *result = try_cols(args, PyVectorcall_NARGS(nargsf), kwnames, nanmean_cols_f64, HK_NANMEAN_COLS_F64);
+    PyObject *result = try_reduce(args, PyVectorcall_NARGS(nargsf), kwnames, &NANMEAN_KERNELS);
     if (result != NULL) return result;
     hk_pass(HK_OP_BN_NANMEAN);
     return pass_on(callable, args, nargsf, kwnames);
@@ -237,14 +360,14 @@ static PyObject *call_nanstd(HK_VECTORCALL_PARAMETERS) {
 }
 
 static PyObject *call_nanmin(HK_VECTORCALL_PARAMETERS) {
-    PyObject *result = try_cols(args, PyVectorcall_NARGS(nargsf), kwnames, nanmin_cols_f64, HK_NANMIN_COLS_F64);
+    PyObject *result = try_reduce(args, PyVectorcall_NARGS(nargsf), kwnames, &NANMIN_KERNELS);
     if (result != NULL) return result;
     hk_pass(HK_OP_BN_NANMIN);
     return pass_on(callable, args, nargsf, kwnames);
 }
 
 static PyObject *call_nanmax(HK_VECTORCALL_PARAMETERS) {
-    PyObject *result = try_cols(args, PyVectorcall_NARGS(nargsf), kwnames, nanmax_cols_f64, HK_NANMAX_COLS_F64);
+    PyObject *result = try_reduce(args, PyVectorcall_NARGS(nargsf), kwnames, &NANMAX_KERNELS);
     if (result != NULL) return result;
     hk_pass(HK_OP_BN_NANMAX);
     return pass_on(callable, args, nargsf, kwnames);

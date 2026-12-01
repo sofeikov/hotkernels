@@ -48,6 +48,8 @@ const C_KERNELS = {
   cast_u8_f32: "ARM64", compress_i16: "ARM64", compress_u8: "ARM64", isin_i32: "ARM64", maskfill_f32: "ARM64",
   argsort_f64: "both", argsort_i64: "both", argsort_u64: "both",
   nanmean_cols_f64: "both", nanstd_cols_f64: "both", nanmin_cols_f64: "x86-64", nanmax_cols_f64: "x86-64",
+  nanmean_rows_f64: "x86-64", nanstd_rows_f64: "x86-64", nanmin_rows_f64: "x86-64", nanmax_rows_f64: "x86-64",
+  nanmean_all_f64: "both", nanstd_all_f64: "both", nanmin_all_f64: "x86-64", nanmax_all_f64: "x86-64",
   searchsorted_f32: "x86-64", searchsorted_right_f32: "x86-64",
   fmin_reduce_f64: "x86-64", maximum_reduce_f64: "x86-64", minimum_reduce_f64: "x86-64",
   fmax_reduce_f32: "x86-64", fmin_reduce_f32: "x86-64", cummax_f64: "x86-64",
@@ -725,6 +727,24 @@ const STATEMENTS = [
     path: [
       { hook: "bottleneck", checks: (c) => common(c, { layout: "a is two-dimensional, and the axis that is kept has its elements next to each other: axis=0 of a C-ordered array or of a rolling-window view",
         given: ["axis is a Python int, by position or by name, and there is no other argument", "bottleneck was imported, before install() or after it"] }) },
+    ],
+  },
+  { // hook_bottleneck.c call_nanstd and the row kernels: what pandas sends for DataFrame.std().
+    family: BN, code: "bn.nanstd(a, axis=1, ddof=1)", array: "a", sizes: false, fallback: "bottleneck",
+    types: [T("float64", kernel("nanstd_rows_f64")), OTHER], typeText: "elements are float64",
+    layouts: [{ label: "C order", ok: true }, { label: "rows skipped, a[::2]", ok: true }, { label: "columns skipped, a[:, ::2]", ok: false }],
+    path: [
+      { hook: "bottleneck", checks: (c) => common(c, { layout: "a is two-dimensional, and the reduced axis has its elements next to each other: axis=1 of a C-ordered array, axis=0 of a Fortran-ordered one",
+        given: ["axis and ddof are Python ints, by position or by name, and there is no other argument", "bottleneck was imported, before install() or after it"] }) },
+    ],
+  },
+  { // hook_bottleneck.c call_nanstd and the kernels over every element: pandas' Series.std(), Astropy's sigma_clip.
+    family: BN, code: "bn.nanstd(x)", array: "x", sizes: false, fallback: "bottleneck",
+    types: [T("float64", kernel("nanstd_all_f64")), OTHER], typeText: "elements are float64",
+    layouts: [{ label: "contiguous", ok: true }, { label: "strided, x[::2]", ok: false }],
+    path: [
+      { hook: "bottleneck", checks: (c) => common(c, { layout: "x is contiguous, in C or Fortran order, with at least one element, of any number of dimensions",
+        given: ["axis is left out or None, or names the one axis of a one-dimensional x; ddof is a Python int", "bottleneck was imported, before install() or after it"] }) },
     ],
   },
   { // hook_bottleneck.c call_nanmedian and hook_function.c hk_nanmedian_f64.

@@ -31,6 +31,8 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "nanmean_f64", "nanvar_f64",
     // Served through bottleneck's functions.
     "nanmean_cols_f64", "nanstd_cols_f64", "nanmin_cols_f64", "nanmax_cols_f64",
+    "nanmean_rows_f64", "nanstd_rows_f64", "nanmin_rows_f64", "nanmax_rows_f64",
+    "nanmean_all_f64", "nanstd_all_f64", "nanmin_all_f64", "nanmax_all_f64",
     // Built into the binding.
     "clip_i64", "round_f64", "median_f64", "quantile_f64", "percentile_f64", "nanmedian_f64",
     "cumsum_rows_f64", "cumprod_rows_f64", "cummax_rows_f64", "cumfmax_rows_f64",
