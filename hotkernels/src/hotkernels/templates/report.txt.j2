@@ -31,8 +31,8 @@ many rows NumPy splits it into. On the bn.* rows, calls to bottleneck's
 functions, "Left to NumPy" counts calls left to bottleneck.
 {% set uncounted = report.kernels | selectattr("installed") | selectattr("uncounted") | list %}
 {% if uncounted %}
-It is not counted for {% for kernel in uncounted %}{{ kernel.numpy_call }}{{ " and " if loop.revindex == 2 else (", " if not loop.last else "") }}{% endfor %}, since every add and
-subtract of float64 arrays passes their hook.
+It is not counted for {% for kernel in uncounted %}{{ kernel.numpy_call }}{{ " and " if loop.revindex == 2 else (", " if not loop.last else "") }}{% endfor %}, since every
+call of their operation on their element type passes their hook.
 {% endif %}
 {% set lanes = report.kernels | selectattr("builtin") | selectattr("implementation", "equalto", "NumPy") | list %}
 {% set builtins = report.kernels | selectattr("builtin") | rejectattr("implementation", "equalto", "NumPy") | list %}

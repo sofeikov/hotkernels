@@ -182,6 +182,7 @@ No release note: nothing under `hotkernels/` changes.
 ## Out of scope
 
 - History for `judge run` and `delivery time`.
+- Fused runs of the lazy layer. Proposed in [fusion-history-design.md](fusion-history-design.md).
 - Deciding automatically whether a change is significant.
 - Filling in history for commits before the first nightly run, except the one-off of [Decisions still open](#decisions-still-open).
 

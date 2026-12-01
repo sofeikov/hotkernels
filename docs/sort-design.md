@@ -24,10 +24,10 @@ A trace of every sort NumPy ran, taken by wrapping NumPy's sort loops for the pu
 | Application | Calls | Served by this design |
 |---|---|---|
 | `sklearn_metrics` | 4 × `argsort`, float64, 1,000,000 elements, stable (`xp.argsort(y_score, stable=True, descending=True)` in `_binary_clf_curve`, which for NumPy becomes a stable sort of `np.flip(y_score)`) | Yes |
-| `sklearn_metrics` | 300,000 × `argsort`, float64, 10 elements, stable (one call, `axis=1`, in `top_k_accuracy_score`) | No: rows of ten |
+| `sklearn_metrics` | 300,000 × `argsort`, float64, 10 elements, stable (one call, `axis=1`, in `top_k_accuracy_score`) | No: rows of ten, served since by the loops of [short-row-sort-design.md](short-row-sort-design.md) |
 | `trimesh_mesh` | 2 × `argsort`, uint64, 245,760 elements, stable; 1 × 1,532 elements | Yes |
 | `trimesh_mesh` | 2 × `argsort`, uint64, 245,760 elements, and 2 × int64, 40,962 elements, default kind | No: not stable |
-| `trimesh_mesh` | 617,463 × `sort`, int64, 2 elements, default kind (one call, `np.sort(edges, axis=1)`) | No: rows of two, a different kernel |
+| `trimesh_mesh` | 617,463 × `sort`, int64, 2 elements, default kind (one call, `np.sort(edges, axis=1)`) | No: rows of two, served since by the loops of [short-row-sort-design.md](short-row-sort-design.md) |
 
 ### NumPy against a radix sort
 

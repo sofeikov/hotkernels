@@ -33,13 +33,14 @@ The tool is [prototypes/lazy/programs/fusion_time.py](repo:prototypes/lazy/progr
 uv run --group apps --group workloads python -m prototypes.lazy.programs.fusion_time --size large --plain
 ```
 
-## Twenty-seven programs, twenty-six timed
+## Twenty-nine programs, twenty-eight timed
 
-The corpus, in [prototypes/lazy/programs/corpus.py](repo:prototypes/lazy/programs/corpus.py), is every program this repository times with and without `hotkernels.install()`, and six more added for this work. Each runs with `import numpy as np` or with the stand-in, and nothing else in it changes. Twenty-six of the twenty-seven run eagerly as well and are timed four ways; `monitor` calls `gather()` itself, so it runs with the stand-in only, and the timing tools pass over it.
+The corpus, in [prototypes/lazy/programs/corpus.py](repo:prototypes/lazy/programs/corpus.py), is every program this repository times with and without `hotkernels.install()`, and eight more added for this work. Each runs with `import numpy as np` or with the stand-in, and nothing else in it changes. Twenty-eight of the twenty-nine run eagerly as well and are timed four ways; `monitor` calls `gather()` itself, so it runs with the stand-in only, and the timing tools pass over it. The two simulations were added last, to set the limit below which nothing is fused ([below](#what-is-open-in-the-layer-and-is-not-fusion)); the tables and the figure of this chapter were taken before, and have the other twenty-six.
 
 | Programs | What they are | From |
 |---|---|---|
 | `regression`, `monitor`, `attention` | A linear regression, the same recording its loss as it goes, a transformer block in float32 | Examples written for the lazy layer |
+| `gray_scott`, `wave` | The Gray-Scott model of reaction and diffusion on 256 × 256 cells, the wave equation on a grid of 200 × 200: every array they compute has 65,536 or 39,204 elements | Written for the lazy layer after published code: Nicolas Rougier's *From Python to Numpy*, and Hans Petter Langtangen and Svein Linge's *Finite Difference Computing with PDEs* |
 | `perceptron`, `char_rnn`, `particle_filter`, `veros_eos`, `veros_isoneutral`, `veros_tke` | A two-layer perceptron, Karpathy's `min-char-rnn.py`, a bootstrap particle filter, three routines of the Veros ocean model | The four applications in `delivery/apps/` that are NumPy code |
 | `cavity_flow`, `hdiff`, `black_scholes` | A lid-driven cavity flow and a weather model's horizontal diffusion from npbench, Black-Scholes from dpbench | Published benchmarks, copied unchanged into [vendor/](repo:prototypes/lazy/programs/vendor/README.md) |
 | `trimesh_mesh`, `sklearn_metrics`, `empyrical_stats`, `skimage_pipeline`, `pandas_sales`, `astropy_timeseries` | Six programs that are calls into a library | The other six applications in `delivery/apps/` |
@@ -109,7 +110,7 @@ Before whole programs, the first fourteen kernels written by hand were timed alo
 
 ## Every program, four ways
 
-Here are the four ways side by side, for every program, against plain NumPy.
+Here are the four ways side by side, for every program, against plain NumPy. The same programs are timed every night, and [Over time]([[ root ]]report/history/#the-lazy-layer-run-by-run) draws them run by run.
 
 <figure class="widget">
 <div data-widget="fusiontimes" data-size="large" data-program="cavity_flow"></div>
@@ -341,7 +342,7 @@ Ten more programs were run, on x86-64 and then on the Apple M1 Pro, each the Num
 
 - **What handing a lazy array to a library costs.** scikit-learn is 2% slower with lazy arrays handed in, with the kernels installed, and the time is not in the layer: the library takes a longer road for an array type it does not know. scikit-image fails on one. Whether a program whose work is a library's should lose anything is open.
 - **More of NumPy in the deferred set.** The workloads make calls the layer does not defer: `np.histogram`, `np.bincount`, `np.interp`, `np.isin`, `np.unique`, `np.stack`, `x.astype(...)`, `np.clip` without `out=`. None sits inside an expression the kernels could take, but for `np.clip`, which is a maximum and a minimum, and a cast, which is a kernel nobody wrote.
-- **The limit below which a call is made at once.** 32,768 elements is in the middle of a range, 16,384 to 65,536, over which no program of the corpus runs 1% differently, and only two programs have arrays near it. Timed by itself, `(a + b) * a` on 40,000 elements takes 22.9 µs fused for NumPy's 17.7 µs, and is ahead from about 70,000: a computation costs about 6 µs whatever is in it.
+- **The limit below which a call is made at once.** It stays at 32,768, set by the two loops of stencils added to the corpus for it. Raised to 65,536, it would leave the wave equation, whose arrays have 39,204 elements, to NumPy's calls made at once: 0.96x of NumPy where it is 1.38x fused. Raised to 131,072, it would do the same to the Gray-Scott model on 65,536 elements, 1.00x where it is 1.41x. At 16,384 and at 32,768 both are within 1%. Timed by itself, `(a + b) * a` on 40,000 elements is slower fused than NumPy's, and is ahead only from about 70,000: a computation costs about 6 µs whatever is in it. An expression of several operations pays that back well below 70,000 elements. What is open is below the limit. The same loops on grids of 24,000 to 32,767 elements gain 1.16x to 1.39x with the limit lower, and no program of the corpus has its arrays there.
 - **Reductions along an axis, and a sum of a longer expression.** `sum(sq(V0))` is a kernel of its own; a sum of a longer expression computes the expression into an array first, because NumPy's order of addition is over the whole array, not over blocks. `np.max(np.abs(e))` is left to NumPy, and so is `np.sum(e ** 2, axis=-1)` unless the last axis has two to seven elements. The tool finds 6 ms removable in the regression's reductions, and under 2 ms in any other program on large arrays.
 
 What is parked is in four issues:

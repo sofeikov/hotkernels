@@ -49,22 +49,33 @@ temporaries spends a quarter of its time on new pages; one array left alive
 above the rest keeps the memory under it, and every run after that is as
 much quicker. docs/lazy-codebases-findings.md has the figures.
 
+With `--history DIR` the run is also written to
+`DIR/fusion-history/<machine>/`, one file per run, for the `perf-history`
+branch and the site's "Over time" page (docs/fusion-history-design.md). A
+program whose results differ is then recorded as such and the others are
+still timed; the tool exits with an error once the file is written.
+
 Timings are only meaningful on a machine that is doing nothing else.
 """
 from __future__ import annotations
 
 import gc
+import importlib
+import json
 import logging
 import time
 import warnings
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Optional
 
 import numpy
 import typer
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
+from delivery import history as H
+from delivery import timing as T
 from prototypes.lazy import array, evaluate, fuse, get_lazy, graph, rules
 from prototypes.lazy.graph import Node
 from prototypes.lazy.programs import corpus
@@ -83,6 +94,10 @@ INSTALLED = "installed"
 # The package's logger. It says at INFO that it was installed and uninstalled, which timing in turn does once a
 # round for every program; the tool lets only its warnings through.
 PACKAGE = "hotkernels"
+# The file name a machine gets when its processor's name gives none.
+UNKNOWN_MACHINE = "unknown-machine"
+# Exit status when a program's lazy or fused results differed from the eager program's.
+EXIT_DIFFERED = 1
 
 app = typer.Typer(add_completion=False)
 
@@ -383,6 +398,73 @@ def measure(program: corpus.Program, size: str, runs: int, enabled: Callable[[],
     return row
 
 
+def _library_versions(programs: list[corpus.Program]) -> dict[str, str | None]:
+    """Return the version of each library the programs need, by the name it is imported by.
+
+    The corpus names a program's libraries by import name (`Program.requires`), and a history file keys its
+    versions the same way, so that `Run.versions` finds them. A library with no `__version__` is recorded as None.
+
+    Args:
+        programs: The programs run.
+
+    Returns:
+        Each library's version, by import name.
+    """
+    names = sorted({name for program in programs for name in program.requires})
+    return {name: getattr(importlib.import_module(name), "__version__", None) for name in names}
+
+
+def history_row(program: corpus.Program, size: str, row: Row | None) -> dict:
+    """Describe one program's result for a history file.
+
+    Args:
+        program: The program.
+        size: The size it ran at.
+        row: Its measurements, or None when its lazy or fused results differed from the eager program's.
+
+    Returns:
+        The program's name, title, size and libraries, whether its results were identical, the quickest time of
+        each way in nanoseconds (0 when not timed), and what the fused run spent outside computing and planning,
+        the nodes a kernel computed and the calls made at once.
+    """
+    timings = row.timings if row else {}
+    fused = timings.get(FUSED, Timing(0))
+    return {
+        "program": program.name, "title": program.title, "described": program.sizes[size],
+        "requires": list(program.requires), "identical": row is not None,
+        **{f"{way}_ns": timings[way].total_ns if row else 0 for way in (NUMPY, INSTALLED, LAZY, FUSED)},
+        "fused_building_ns": fused.building_ns, "fused_planning_ns": fused.planning_ns,
+        "kernel_nodes": row.stats.fused_nodes if row else 0, "at_once": row.fused.at_once if row else 0,
+    }
+
+
+def write_history(directory: Path, meta: dict, programs: list[corpus.Program], rows: list[dict], size: str,
+                  runs: int, source: str, started: datetime) -> Path:
+    """Write one run's history file under DIR/fusion-history/<machine>/.
+
+    Args:
+        directory: The directory given to --history.
+        meta: The machine's description, `delivery.timing.describe_machine()`, taken when the run started.
+        programs: The programs run, for the versions of their libraries.
+        rows: One row per program, as `history_row` makes them.
+        size: The size the programs ran at.
+        runs: How many rounds each time is the quickest of.
+        source: What started the run, one of `delivery.history.SOURCES`.
+        started: When the run started, in UTC.
+
+    Returns:
+        The file written.
+    """
+    import hotkernels
+    full = H.run_meta(meta, [size], source, started, hotkernels.__version__)
+    full.update(load_average_end=T.load_average(), libraries=_library_versions(programs), runs=runs,
+                core=array.core_in_use(), fused_kernels=len({kernel.name for kernel in fuse.LIBRARY.values()}))
+    path = H.run_path(directory, H.slug(meta["cpu"]) or UNKNOWN_MACHINE, started, full["commit"], H.FUSION_DIR)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"meta": full, "rows": rows}, indent=2) + "\n")
+    return path
+
+
 def render(rows: list[Row], size: str, runs: int, alternate: bool) -> str:
     """Write the tables as text.
 
@@ -414,7 +496,11 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
          plain: bool = typer.Option(False, help="Also time the lazy ways with nothing installed."),
          alternate: bool = typer.Option(True, "--alternate/--one-after-another",
                                         help="Time the ways in turn, round after round, so that each meets the "
-                                             "process in the same state; or every run of one way before the next.")) -> None:
+                                             "process in the same state; or every run of one way before the next."),
+         history: Optional[Path] = typer.Option(None, help="Also write the run to DIR/fusion-history/<machine>/, for "
+                                                "the data branch. Large size only; refused from a dirty tree."),
+         source: str = typer.Option(H.MANUAL, help="What started the run, as the history records it: "
+                                    + ", ".join(H.SOURCES) + ".")) -> None:
     """Time the corpus four ways and print the tables.
 
     Args:
@@ -423,7 +509,19 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
         runs: How many times each way is timed.
         plain: Whether to time the lazy and the fused run with nothing installed as well.
         alternate: Whether the ways are timed in turn and not one after another.
+        history: Directory to write a history file under, or None.
+        source: What started the run: nightly, manual or backfill.
     """
+    if source not in H.SOURCES:
+        raise typer.BadParameter(f"source must be one of {', '.join(H.SOURCES)}", param_hint="--source")
+    if history is not None and size != corpus.LARGE:
+        # The history pairs a program that is a workload with the workloads' size M, the corpus's large size.
+        raise typer.BadParameter(f"a history run is at size {corpus.LARGE}", param_hint="--history")
+    # A history file names the commit it timed; with changes in tracked files it would not say what ran.
+    if history is not None and H.is_dirty():
+        raise typer.BadParameter("tracked files differ from the commit; commit or stash them first",
+                                 param_hint="--history")
+    started = H.now_utc()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger(PACKAGE).setLevel(logging.WARNING)
     if not fuse.enable(install=False):
@@ -436,10 +534,26 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
         if not each.available:
             log.info("skipped %s: it needs %s (uv run --group apps ...)", each.name, ", ".join(each.requires))
     chosen = [each for each in asked if each.eager and each.available]
+    meta = T.describe_machine() if history is not None else {}
+    measured: list[Row | None] = []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        rows = [measure(each, size, runs, hotkernels.enabled, plain, alternate) for each in chosen]
-    log.info("%s", render(rows, size, runs, alternate))
+        for each in chosen:
+            if history is None:
+                measured.append(measure(each, size, runs, hotkernels.enabled, plain, alternate))
+                continue
+            # A history run keeps going past a program whose results differ: that is a result too.
+            try:
+                measured.append(measure(each, size, runs, hotkernels.enabled, plain, alternate))
+            except AssertionError as error:
+                log.error("%s", error)
+                measured.append(None)
+    log.info("%s", render([row for row in measured if row], size, runs, alternate))
+    if history is not None:
+        rows = [history_row(each, size, row) for each, row in zip(chosen, measured)]
+        log.info("history in %s", write_history(history, meta, chosen, rows, size, runs, source, started))
+        if any(row is None for row in measured):
+            raise typer.Exit(EXIT_DIFFERED)
 
 
 if __name__ == "__main__":
