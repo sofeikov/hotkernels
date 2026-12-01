@@ -774,7 +774,7 @@ typedef uint64_t bincount_u64x4 __attribute__((vector_size(32)));
 // maximum (umax) per eight; fewer than 64 are read one at a time. About
 // 0.014 ns per element in the first-level cache, where the x86-64 code took
 // 0.023 (Apple M1 Pro).
-static uint64_t bincount_top_i16(const int16_t *x, size_t n) {
+static uint64_t bincount_top_i16(const hk_any_i16 *x, size_t n) {
     const size_t step = BINCOUNT_NEON_STEP_BYTES / sizeof(int16_t);
     uint16_t largest = 0;
     if (n < step) {
@@ -804,7 +804,7 @@ static uint64_t bincount_top_i16(const int16_t *x, size_t n) {
 // meets rarely, the elements are read again one at a time. A step is 16
 // elements; fewer are read one at a time. About 0.059 ns per element in the
 // first-level cache (Apple M1 Pro).
-static uint64_t bincount_top_i64(const int64_t *x, size_t n) {
+static uint64_t bincount_top_i64(const hk_any_i64 *x, size_t n) {
     const size_t step = BINCOUNT_NEON_STEP_BYTES / sizeof(int64_t);
     if (n >= step) {
         uint32x4_t top[BINCOUNT_NEON_VECTORS];
@@ -835,7 +835,7 @@ static uint64_t bincount_top_i64(const int64_t *x, size_t n) {
 // No branch on the data. The vectors are loaded with memcpy, which the
 // compiler turns into unaligned loads, and the maximum is a compare and a
 // select, which it turns into vpmaxuw.
-static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i16(const int16_t *x, size_t n) {
+static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i16(const hk_any_i16 *x, size_t n) {
     const size_t step = BINCOUNT_SCAN_STEP_BYTES / sizeof(int16_t);
     bincount_u16x16 top[BINCOUNT_SCAN_VECTORS] = {{0}};
     size_t i = 0;
@@ -860,7 +860,7 @@ static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i16(const int16_t *x, size_t
 // As bincount_top_i16 for int64 elements: a negative one reads as 2^63 or
 // more. AVX2 has no 64-bit maximum: the compiler makes a signed compare of
 // the elements with their top bit flipped, and a blend.
-static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i64(const int64_t *x, size_t n) {
+static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i64(const hk_any_i64 *x, size_t n) {
     const size_t step = BINCOUNT_SCAN_STEP_BYTES / sizeof(int64_t);
     bincount_u64x4 top[BINCOUNT_SCAN_VECTORS] = {{0}};
     size_t i = 0;
@@ -1397,7 +1397,7 @@ static PyObject *run_clip(PyArrayObject *x, hk_kernel kernel, double lo, double 
 // clip loop computes it for integers. Compiled for the kernels' level, where
 // the compiler makes it a compare and a blend per four elements; for any
 // x86-64 it would leave it a scalar loop, since SSE2 has no 64-bit compare.
-static HK_TARGET_KERNEL_LEVEL void clip_i64_loop(const int64_t *restrict x, int64_t *restrict out, size_t n,
+static HK_TARGET_KERNEL_LEVEL void clip_i64_loop(const hk_any_i64 *restrict x, int64_t *restrict out, size_t n,
                                                  int64_t lo, int64_t hi) {
     for (size_t i = 0; i < n; i++) {
         const int64_t raised = x[i] < lo ? lo : x[i];
@@ -1926,7 +1926,7 @@ static inline HK_TARGET_KERNEL_LEVEL median_i64xv median_signed_keys(median_i64x
 // no order that is within the first step, and the rest of the scan is the
 // minimum and maximum alone. The last step ends at n and overlaps the one
 // before it, which none of this minds.
-static HK_TARGET_KERNEL_LEVEL bool median_scan(const uint64_t *x, size_t n, median_range *range, bool *in_order,
+static HK_TARGET_KERNEL_LEVEL bool median_scan(const hk_any_u64 *x, size_t n, median_range *range, bool *in_order,
                                                bool *ascending) {
     int64_t first;
     memcpy(&first, x, sizeof first);
@@ -2038,7 +2038,7 @@ static HK_TARGET_KERNEL_LEVEL void median_key_range(const uint64_t *x, size_t n,
 typedef struct {
     // The elements. The array's need not be aligned, so they are read with
     // memcpy, which the compiler turns into plain loads.
-    const uint64_t *elements;
+    const hk_any_u64 *elements;
     // How many.
     size_t count;
     // Whether they are the array's bits rather than keys.
@@ -2283,7 +2283,7 @@ static median_outcome median_select_set(median_source source, median_range range
 // copied gives MEDIAN_CHANGED. Memory: MEDIAN_WAYS * MEDIAN_DIGITS counters,
 // 64 KB, and a buffer as long as the digit that holds the middle, at most
 // eight bytes an element.
-static median_outcome median_select(const uint64_t *x, size_t n, size_t ranks[2], uint64_t keys[2]) {
+static median_outcome median_select(const hk_any_u64 *x, size_t n, size_t ranks[2], uint64_t keys[2]) {
     median_range range;
     bool in_order, ascending;
     if (!median_scan(x, n, &range, &in_order, &ascending)) return MEDIAN_HAS_NAN;
@@ -2333,7 +2333,7 @@ static bool median_raises(double low, double high, double sum, double median) {
 }
 
 // True when one of the `n` doubles at `v` is a negative zero.
-static bool median_has_negative_zero(const double *v, size_t n) {
+static bool median_has_negative_zero(const hk_any_f64 *v, size_t n) {
     for (size_t i = 0; i < n; i++) {
         if (v[i] == 0.0 && signbit(v[i])) return true;
     }
@@ -2346,7 +2346,7 @@ static bool median_has_negative_zero(const double *v, size_t n) {
 // signalling NaN raises the invalid flag in the test; the call is then
 // NumPy's, whose ufuncs clear the flags before they compute. The lock stays
 // held, as the array is short.
-static bool median_middle_by_sort(const double *data, size_t n, double middle[2]) {
+static bool median_middle_by_sort(const hk_any_f64 *data, size_t n, double middle[2]) {
     if (hk_has_nan(data, n)) return false;
     double sorted[MEDIAN_F64_SORT_MAX_N];
     memcpy(sorted, data, n * sizeof sorted[0]);
@@ -2362,12 +2362,12 @@ static bool median_middle_by_sort(const double *data, size_t n, double middle[2]
 // not copied first, and the interpreter lock is released from
 // HK_NOGIL_MIN_N elements: median_select stays inside its own buffers
 // whatever another thread writes to the array meanwhile.
-static bool median_middle_by_select(const double *data, size_t n, double middle[2]) {
+static bool median_middle_by_select(const hk_any_f64 *data, size_t n, double middle[2]) {
     size_t ranks[2] = {(n - 1) / 2, n / 2};
     uint64_t keys[2];
     median_outcome outcome;
     HK_BEGIN_NOGIL(n)
-    outcome = median_select((const uint64_t *)data, n, ranks, keys);
+    outcome = median_select((const hk_any_u64 *)data, n, ranks, keys);
     HK_END_NOGIL
     if (outcome != MEDIAN_SELECTED) return false;
     middle[0] = median_value(keys[0]);
@@ -2382,7 +2382,7 @@ static HK_NOINLINE PyObject *try_median(PyArrayObject *x) {
     const npy_intp n = PyArray_SIZE(x);
     // NumPy warns and answers NaN for an empty array.
     if (n < 1 || n > MEDIAN_F64_MAX_N) return NULL;
-    const double *data = PyArray_DATA(x);
+    const hk_any_f64 *data = PyArray_DATA(x);
     double middle[2];
     const bool found = n <= MEDIAN_F64_SORT_MAX_N ? median_middle_by_sort(data, (size_t)n, middle)
                                                   : median_middle_by_select(data, (size_t)n, middle);
@@ -2684,7 +2684,7 @@ static median_outcome quantile_select_set(median_source source, median_range ran
 // range, and whether the array is in order, when each rank is read from its
 // place. Then quantile_select_set. Memory: 72 KB of work space, and buffers
 // as long as the digits that hold the ranks.
-static median_outcome quantile_select(const uint64_t *x, size_t n, const size_t *ranks, size_t count,
+static median_outcome quantile_select(const hk_any_u64 *x, size_t n, const size_t *ranks, size_t count,
                                       uint64_t *keys) {
     median_range range;
     bool in_order, ascending;
@@ -2706,7 +2706,7 @@ static median_outcome quantile_select(const uint64_t *x, size_t n, const size_t 
 
 // True when the `n` doubles at `x` include a zero of each sign. Integer
 // operations only.
-static bool quantile_has_both_zeros(const uint64_t *x, size_t n) {
+static bool quantile_has_both_zeros(const hk_any_u64 *x, size_t n) {
     bool plus = false, minus = false;
     for (size_t i = 0; i < n; i++) {
         uint64_t bits;
@@ -2967,7 +2967,7 @@ static bool quantile_values_with(const double *data, size_t n, const quantile_q 
     }
     median_outcome outcome;
     HK_BEGIN_NOGIL(n)
-    outcome = quantile_select((const uint64_t *)data, n, ranks, distinct, keys);
+    outcome = quantile_select((const hk_any_u64 *)data, n, ranks, distinct, keys);
     HK_END_NOGIL
     if (outcome != MEDIAN_SELECTED) return false;
     bool zero = false, raises = false;
@@ -2982,7 +2982,7 @@ static bool quantile_values_with(const double *data, size_t n, const quantile_q 
     // loops leave clear; a call passed on leaves the flags to NumPy, whose
     // ufuncs clear them before they compute.
     hk_clear_float_flags();
-    return !raises && !(zero && quantile_has_both_zeros((const uint64_t *)data, n));
+    return !raises && !(zero && quantile_has_both_zeros((const hk_any_u64 *)data, n));
 }
 
 // np.quantile(x, q) or, for `percent`, np.percentile(x, q), with the
@@ -3069,7 +3069,7 @@ static PyObject *call_percentile(HK_VECTORCALL_PARAMETERS) {
 // `out`, which holds n, leaving out the NaNs, and return how many there are.
 // Each key is written to the next free place, which advances only past a
 // number: no branch on the elements, and no write past the element read.
-static HK_TARGET_KERNEL_LEVEL size_t nanmedian_numbers(const uint64_t *x, size_t n, uint64_t *out) {
+static HK_TARGET_KERNEL_LEVEL size_t nanmedian_numbers(const hk_any_u64 *x, size_t n, uint64_t *out) {
     size_t kept = 0;
     for (size_t i = 0; i < n; i++) {
         uint64_t bits;
@@ -3085,7 +3085,7 @@ static HK_TARGET_KERNEL_LEVEL size_t nanmedian_numbers(const uint64_t *x, size_t
 // `x`, which hold a NaN, into `keys`, and their count into `count`: a copy of
 // the numbers' keys, and median_select_set over it. A count of 0 leaves
 // `keys` unset.
-static median_outcome nanmedian_select(const uint64_t *x, size_t n, size_t *count, uint64_t keys[2]) {
+static median_outcome nanmedian_select(const hk_any_u64 *x, size_t n, size_t *count, uint64_t keys[2]) {
     uint64_t *numbers = malloc(n * sizeof *numbers);
     if (numbers == NULL) return MEDIAN_NO_MEMORY;
     const size_t m = nanmedian_numbers(x, n, numbers);
@@ -3110,8 +3110,8 @@ bool hk_nanmedian_f64(const double *data, size_t n, double *median) {
     size_t count = n;
     median_outcome outcome;
     HK_BEGIN_NOGIL(n)
-    outcome = median_select((const uint64_t *)data, n, ranks, keys);
-    if (outcome == MEDIAN_HAS_NAN) outcome = nanmedian_select((const uint64_t *)data, n, &count, keys);
+    outcome = median_select((const hk_any_u64 *)data, n, ranks, keys);
+    if (outcome == MEDIAN_HAS_NAN) outcome = nanmedian_select((const hk_any_u64 *)data, n, &count, keys);
     HK_END_NOGIL
     if (outcome != MEDIAN_SELECTED) return false;
     if (count == 0) {
@@ -3120,7 +3120,7 @@ bool hk_nanmedian_f64(const double *data, size_t n, double *median) {
         return true;
     }
     const double lower = median_value(keys[0]), upper = median_value(keys[1]);
-    if ((lower == 0.0 || upper == 0.0) && quantile_has_both_zeros((const uint64_t *)data, n)) return false;
+    if ((lower == 0.0 || upper == 0.0) && quantile_has_both_zeros((const hk_any_u64 *)data, n)) return false;
     // bottleneck's arithmetic, in its order: the upper middle element plus
     // the largest below it, times 0.5. It raises flags as it pleases and
     // checks none; they are cleared, as the binding leaves them.
@@ -3161,7 +3161,7 @@ typedef int64_t unique_i64xv __attribute__((vector_size(UNIQUE_SCAN_VECTOR_BYTES
 // mind; fewer elements than a step are read one at a time. The vectors are
 // loaded with memcpy, which the compiler turns into unaligned loads, and a
 // lane is chosen with a mask, which it turns into a select (bsl, vpblendvb).
-static HK_TARGET_KERNEL_LEVEL void unique_range(const int64_t *x, size_t n, int64_t *smallest, int64_t *largest) {
+static HK_TARGET_KERNEL_LEVEL void unique_range(const hk_any_i64 *x, size_t n, int64_t *smallest, int64_t *largest) {
     int64_t lo = x[0], hi = x[0];
     if (n >= UNIQUE_SCAN_STEP) {
         unique_i64xv low[UNIQUE_SCAN_VECTORS], high[UNIQUE_SCAN_VECTORS];
@@ -3200,7 +3200,7 @@ static HK_TARGET_KERNEL_LEVEL void unique_range(const int64_t *x, size_t n, int6
 // largest, with the lock released from HK_NOGIL_MIN_N elements. True when the
 // range between them is narrow (UNIQUE_FREE_SPAN): then `smallest` is the
 // first value of the range and `span` its number of values.
-static bool unique_narrow_range(const int64_t *x, npy_intp n, int64_t *smallest, npy_intp *span) {
+static bool unique_narrow_range(const hk_any_i64 *x, npy_intp n, int64_t *smallest, npy_intp *span) {
     int64_t largest;
     {
         HK_BEGIN_NOGIL(n)
@@ -3236,7 +3236,7 @@ static bool unique_narrow_range(const int64_t *x, npy_intp n, int64_t *smallest,
 // found, never make the kernel write outside its buffer.
 static HK_NOINLINE PyObject *unique_values(PyArrayObject *x) {
     const npy_intp n = PyArray_SIZE(x);
-    const int64_t *data = PyArray_DATA(x);
+    const hk_any_i64 *data = PyArray_DATA(x);
     int64_t smallest;
     npy_intp span;
     if (!unique_narrow_range(data, n, &smallest, &span)) return NULL;
@@ -3247,7 +3247,8 @@ static HK_NOINLINE PyObject *unique_values(PyArrayObject *x) {
     npy_intp count;
     {
         HK_BEGIN_NOGIL(n)
-        count = (npy_intp)unique_i64(data, table, (size_t)n, smallest, (size_t)span);
+        // The kernel is assembly and reads any address (see hk_any_i64).
+        count = (npy_intp)unique_i64((const int64_t *)data, table, (size_t)n, smallest, (size_t)span);
         HK_END_NOGIL
     }
     PyObject *result = PyArray_SimpleNew(1, &count, PyArray_TYPE(x));
@@ -3281,7 +3282,7 @@ typedef struct {
 // range and its rank against -1, so a thread that wrote the array since the
 // counts were taken can leave an entry at -1, never make the loop read or
 // write outside its buffers.
-static void unique_first(const int64_t *x, npy_intp n, const int64_t *rank, int64_t lo, npy_intp span,
+static void unique_first(const hk_any_i64 *x, npy_intp n, const int64_t *rank, int64_t lo, npy_intp span,
                          npy_intp *first, npy_intp count) {
     for (npy_intp r = 0; r < count; r++) first[r] = -1;
     npy_intp seen = 0;
@@ -3337,7 +3338,7 @@ static void unique_drop(PyObject *values, PyObject *index, PyObject *inverse, Py
 static HK_NOINLINE PyObject *unique_with_parts(PyArrayObject *x, unique_parts parts) {
     _Static_assert(sizeof(npy_intp) == sizeof(int64_t), "the kernels write np.intp as int64");
     const npy_intp n = PyArray_SIZE(x);
-    const int64_t *data = PyArray_DATA(x);
+    const hk_any_i64 *data = PyArray_DATA(x);
     int64_t lo;
     npy_intp span;
     if (!unique_narrow_range(data, n, &lo, &span)) return NULL;
@@ -3347,7 +3348,7 @@ static HK_NOINLINE PyObject *unique_with_parts(PyArrayObject *x, unique_parts pa
     if (table == NULL) return NULL;
     {
         HK_BEGIN_NOGIL(n)
-        unique_counts_i64(data, table, (size_t)n, lo, (size_t)span);
+        unique_counts_i64((const int64_t *)data, table, (size_t)n, lo, (size_t)span);
         HK_END_NOGIL
     }
     npy_intp count = 0;
@@ -3381,7 +3382,8 @@ static HK_NOINLINE PyObject *unique_with_parts(PyArrayObject *x, unique_parts pa
     if (inverse != NULL || index != NULL) {
         HK_BEGIN_NOGIL(n)
         if (inverse != NULL) {
-            unique_inverse_i64(data, table, PyArray_DATA((PyArrayObject *)inverse), (size_t)n, lo, (size_t)span);
+            unique_inverse_i64((const int64_t *)data, table, PyArray_DATA((PyArrayObject *)inverse), (size_t)n, lo,
+                               (size_t)span);
         }
         if (index != NULL) unique_first(data, n, table, lo, span, PyArray_DATA((PyArrayObject *)index), count);
         HK_END_NOGIL
