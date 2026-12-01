@@ -902,7 +902,7 @@ static hk_kernel accumulate_kernel(PyObject *ufunc, PyObject *array) {
 //
 // About 0.074 ns per element with no NaN, where the loop took 0.350, and
 // 0.24 with 5% of the elements NaN (Apple M1 Pro, first-level cache).
-static bool fmax_accumulate_left_to_numpy(const double *values, size_t n) {
+static bool fmax_accumulate_left_to_numpy(const hk_any_f64 *values, size_t n) {
     // The quiet bit of a NaN, the top bit of the fraction.
     const uint64_t quiet = 0x0008000000000000ULL;
     // The sign bit alone: the pattern of -0.0.
@@ -964,7 +964,7 @@ static bool fmax_accumulate_left_to_numpy(const double *values, size_t n) {
 }
 
 #else
-static HK_TARGET_KERNEL_LEVEL bool fmax_accumulate_left_to_numpy(const double *values, size_t n) {
+static HK_TARGET_KERNEL_LEVEL bool fmax_accumulate_left_to_numpy(const hk_any_f64 *values, size_t n) {
     // The quiet bit of a NaN, the top bit of the fraction.
     const uint64_t quiet = 0x0008000000000000ULL;
     // The sign bit alone: the pattern of -0.0.
