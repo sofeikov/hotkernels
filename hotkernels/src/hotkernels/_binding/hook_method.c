@@ -1409,7 +1409,7 @@ static HK_NOINLINE PyObject *try_cumsum_rows(PyObject *self, PyObject *args, PyO
 // to at least `upto`, which is above it: a block of REDUCEAT_CHECK_BLOCK
 // elements, or more if `upto` is further, and never past `n`. Returns false
 // when a signalling NaN was found, and advances `*checked` otherwise.
-static bool check_ahead(const double *x, uint64_t n, uint64_t upto, uint64_t *checked) {
+static bool check_ahead(const hk_any_f64 *x, uint64_t n, uint64_t upto, uint64_t *checked) {
     uint64_t to = upto - *checked < REDUCEAT_CHECK_BLOCK ? *checked + REDUCEAT_CHECK_BLOCK : upto;
     if (to > n) to = n;
     if (hk_has_signalling_nan(x + *checked, (size_t)(to - *checked))) return false;
@@ -1418,7 +1418,9 @@ static bool check_ahead(const double *x, uint64_t n, uint64_t upto, uint64_t *ch
 }
 
 // A reduceat kernel on float64: the reduction of the `n` elements at `x`, n
-// at least 1.
+// at least 1. The kernels are assembly and read any address, so the runs of
+// an array whose elements are not aligned are passed to them as they are,
+// cast to the kernel's type (see hk_any_f64).
 typedef double (*reduce_f64_kernel)(const double *x, size_t n);
 
 // Every run of ufunc.reduceat(x, indices), into `out`, one element per
@@ -1446,7 +1448,7 @@ typedef double (*reduce_f64_kernel)(const double *x, size_t n);
 // the only call besides the kernel is the check, once per block of
 // elements. The loop runs once per run of perhaps 16 elements, where the
 // kernel takes about 1.5 ns.
-static bool runs_f64(reduce_f64_kernel reduce, const double *x, uint64_t n, const npy_intp *indices, size_t m,
+static bool runs_f64(reduce_f64_kernel reduce, const hk_any_f64 *x, uint64_t n, const hk_any_intp *indices, size_t m,
                      double *out) {
     uint64_t checked = 0;
     uint64_t start = (uint64_t)indices[0];
@@ -1457,11 +1459,11 @@ static bool runs_f64(reduce_f64_kernel reduce, const double *x, uint64_t n, cons
         // One past the last element the run reads.
         const uint64_t last = end > start + 1 ? end : start + 1;
         if (last > checked && !check_ahead(x, n, last, &checked)) return false;
-        out[i] = end > start + 1 ? reduce(x + start, (size_t)(end - start)) : x[start];
+        out[i] = end > start + 1 ? reduce((const double *)(x + start), (size_t)(end - start)) : x[start];
         start = end;
     }
     if (n > checked && !check_ahead(x, n, n, &checked)) return false;
-    out[m - 1] = n > start + 1 ? reduce(x + start, (size_t)(n - start)) : x[start];
+    out[m - 1] = n > start + 1 ? reduce((const double *)(x + start), (size_t)(n - start)) : x[start];
     return true;
 }
 
@@ -1471,7 +1473,7 @@ static bool runs_f64(reduce_f64_kernel reduce, const double *x, uint64_t n, cons
 // both architectures, with masks as wide as an element so that the compiler
 // makes vector code of it; the NaN compare is the quiet kind, as in the
 // float64 version.
-static HK_TARGET_KERNEL_LEVEL bool has_signalling_nan_f32(const float *values, size_t n) {
+static HK_TARGET_KERNEL_LEVEL bool has_signalling_nan_f32(const hk_any_f32 *values, size_t n) {
     // The quiet bit of a NaN.
     const uint32_t quiet = 0x00400000U;
     uint32_t clear = 0;
@@ -1484,7 +1486,7 @@ static HK_TARGET_KERNEL_LEVEL bool has_signalling_nan_f32(const float *values, s
     return (clear & quiet) != 0;
 }
 
-static bool check_ahead_f32(const float *x, uint64_t n, uint64_t upto, uint64_t *checked) {
+static bool check_ahead_f32(const hk_any_f32 *x, uint64_t n, uint64_t upto, uint64_t *checked) {
     uint64_t to = upto - *checked < REDUCEAT_CHECK_BLOCK ? *checked + REDUCEAT_CHECK_BLOCK : upto;
     if (to > n) to = n;
     if (has_signalling_nan_f32(x + *checked, (size_t)(to - *checked))) return false;
@@ -1495,7 +1497,7 @@ static bool check_ahead_f32(const float *x, uint64_t n, uint64_t upto, uint64_t 
 // A reduceat kernel on float32, as reduce_f64_kernel.
 typedef float (*reduce_f32_kernel)(const float *x, size_t n);
 
-static bool runs_f32(reduce_f32_kernel reduce, const float *x, uint64_t n, const npy_intp *indices, size_t m,
+static bool runs_f32(reduce_f32_kernel reduce, const hk_any_f32 *x, uint64_t n, const hk_any_intp *indices, size_t m,
                      float *out) {
     uint64_t checked = 0;
     uint64_t start = (uint64_t)indices[0];
@@ -1505,11 +1507,11 @@ static bool runs_f32(reduce_f32_kernel reduce, const float *x, uint64_t n, const
         if (end >= n) return false;
         const uint64_t last = end > start + 1 ? end : start + 1;
         if (last > checked && !check_ahead_f32(x, n, last, &checked)) return false;
-        out[i] = end > start + 1 ? reduce(x + start, (size_t)(end - start)) : x[start];
+        out[i] = end > start + 1 ? reduce((const float *)(x + start), (size_t)(end - start)) : x[start];
         start = end;
     }
     if (n > checked && !check_ahead_f32(x, n, n, &checked)) return false;
-    out[m - 1] = n > start + 1 ? reduce(x + start, (size_t)(n - start)) : x[start];
+    out[m - 1] = n > start + 1 ? reduce((const float *)(x + start), (size_t)(n - start)) : x[start];
     return true;
 }
 
@@ -1526,7 +1528,7 @@ static bool runs_f32(reduce_f32_kernel reduce, const float *x, uint64_t n, const
 // ends at n and overlaps the one before it; fewer than 16 elements are tested
 // one at a time. About 0.078 ns per element, where the plain loop took 0.117
 // (Apple M1 Pro, first-level cache).
-static bool has_negative_zero(const double *values, size_t n) {
+static bool has_negative_zero(const hk_any_f64 *values, size_t n) {
     // The pattern of -0.0.
     const uint64_t negative_zero = 0x8000000000000000ULL;
     if (n < NEGATIVE_ZERO_STEP) {
@@ -1555,7 +1557,7 @@ static bool has_negative_zero(const double *values, size_t n) {
 }
 
 #else
-static HK_TARGET_KERNEL_LEVEL bool has_negative_zero(const double *values, size_t n) {
+static HK_TARGET_KERNEL_LEVEL bool has_negative_zero(const hk_any_f64 *values, size_t n) {
     // The pattern of -0.0.
     const uint64_t negative_zero = 0x8000000000000000ULL;
     // A 64-bit mask, as wide as an element: with a bool the compiler leaves
@@ -1574,7 +1576,7 @@ static HK_TARGET_KERNEL_LEVEL bool has_negative_zero(const double *values, size_
 // same bit pattern. A NaN is found as in hk_has_signalling_nan; `set` gathers
 // the bits set in some NaN and `clear` the bits clear in some NaN, and the
 // NaNs all have one pattern exactly when no bit is in both.
-static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed(const double *values, size_t n) {
+static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed(const hk_any_f64 *values, size_t n) {
     // Clears the sign bit.
     const uint64_t magnitude = 0x7fffffffffffffffULL;
     // The pattern of infinity, which the magnitude of every NaN is above.
@@ -1593,7 +1595,7 @@ static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed(const double *values, size_t n
 // The float32 versions of has_negative_zero and nans_are_mixed, written as
 // the x86-64 versions of the float64 ones: one loop with no branch, masks as
 // wide as an element. The pattern of -0.0 is the sign bit alone.
-static HK_TARGET_KERNEL_LEVEL bool has_negative_zero_f32(const float *values, size_t n) {
+static HK_TARGET_KERNEL_LEVEL bool has_negative_zero_f32(const hk_any_f32 *values, size_t n) {
     // The pattern of -0.0.
     const uint32_t negative_zero = 0x80000000U;
     uint32_t seen = 0;
@@ -1605,7 +1607,7 @@ static HK_TARGET_KERNEL_LEVEL bool has_negative_zero_f32(const float *values, si
     return seen != 0;
 }
 
-static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed_f32(const float *values, size_t n) {
+static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed_f32(const hk_any_f32 *values, size_t n) {
     // Clears the sign bit.
     const uint32_t magnitude = 0x7fffffffU;
     // The pattern of infinity, which the magnitude of every NaN is above.
@@ -1639,7 +1641,7 @@ static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed_f32(const float *values, size_
 // The results are read first, which is short: one per run. `x` is read again
 // only when a result is a zero or a NaN. The comparisons raise no flag for a
 // quiet NaN, and `out` holds no other kind.
-static bool runs_ambiguous_f64(const double *x, size_t n, const double *out, size_t m) {
+static bool runs_ambiguous_f64(const hk_any_f64 *x, size_t n, const double *out, size_t m) {
     bool zero = false, nan = false;
     for (size_t i = 0; i < m; i++) {
         zero |= out[i] == 0.0;
@@ -1648,7 +1650,7 @@ static bool runs_ambiguous_f64(const double *x, size_t n, const double *out, siz
     return (zero && has_negative_zero(x, n)) || (nan && nans_are_mixed(x, n));
 }
 
-static bool runs_ambiguous_f32(const float *x, size_t n, const float *out, size_t m) {
+static bool runs_ambiguous_f32(const hk_any_f32 *x, size_t n, const float *out, size_t m) {
     bool zero = false, nan = false;
     for (size_t i = 0; i < m; i++) {
         zero |= out[i] == 0.0f;
@@ -1738,20 +1740,20 @@ static HK_NOINLINE PyObject *try_reduceat(PyObject *ufunc, PyObject *const *args
         PyErr_Clear();
         return NULL;
     }
-    const npy_intp *starts = PyArray_DATA(indices);
+    const hk_any_intp *starts = PyArray_DATA(indices);
     void *out = PyArray_DATA((PyArrayObject *)result);
     // True when the kernel's results stand and the call is taken.
     bool taken = false;
     {
         HK_BEGIN_NOGIL(n)
         if (kernel == HK_FMAX_REDUCE_F32 || kernel == HK_FMIN_REDUCE_F32) {
-            const float *data = PyArray_DATA(x);
+            const hk_any_f32 *data = PyArray_DATA(x);
             const reduce_f32_kernel reduce = kernel == HK_FMAX_REDUCE_F32 ? fmax_reduce_f32 : fmin_reduce_f32;
             taken = runs_f32(reduce, data, (uint64_t)n, starts, (size_t)m, out);
             hk_clear_float_flags();
             taken = taken && !runs_ambiguous_f32(data, (size_t)n, out, (size_t)m);
         } else {
-            const double *data = PyArray_DATA(x);
+            const hk_any_f64 *data = PyArray_DATA(x);
             taken = runs_f64(reduce_f64_of(kernel), data, (uint64_t)n, starts, (size_t)m, out);
             hk_clear_float_flags();
             taken = taken && !runs_ambiguous_f64(data, (size_t)n, out, (size_t)m);
