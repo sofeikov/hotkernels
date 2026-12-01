@@ -51,7 +51,7 @@ The timings were taken on a machine in use (load average about 3). Every stateme
 | `np.bincount(x)`, uint8 | 6.74x | 6.74x |
 | `np.isin(x, eight_values)`, values close together | 18.2x | 75.6x |
 
-Three rows are well below the judge's figure. The mask kernels pay for a buffer and a copy, and for reading the mask once to check it. For `np.isin` the difference is on NumPy's side: NumPy takes 2.2 ms for this call here and took 9.3 ms in the judge's run, and why has not been established. The kernel's own time is the same (122 µs here, 115 µs in review).
+Three rows are well below the judge's figure. The mask kernels pay for a buffer and a copy, and for reading the mask once to check it. Since [issue 20](https://github.com/sofeikov/hotkernels/issues/20) the buffer and the copy are gone ([Selection into the result](#selection-into-the-result)). For `np.isin` the difference is on NumPy's side: NumPy takes 2.2 ms for this call here and took 9.3 ms in the judge's run, and why has not been established. The kernel's own time is the same (122 µs here, 115 µs in review).
 
 ## What changed in the building
 
@@ -65,7 +65,7 @@ Three rows are well below the judge's figure. The mask kernels pay for a buffer 
 | `entry/`, one C file per NumPy operation | One C file per kind of hook | An operation's code is short and belongs with the calling convention of its hook |
 | `x[mask] = v` for a Python float | Also a Python int | `x[mask] = 0` is the commonest spelling. NumPy converts the int to the same double |
 | `np.isin` with an int64 array of test values | Also a list or tuple of Python ints | `np.isin(x, [1, 2, 3])` is the commonest spelling, and NumPy converts such a list to int64 |
-| A scratch kernel runs on a buffer of `n` elements, then a copy | The same; the buffer is on the stack up to 2 KB | An allocation is most of a small call |
+| A scratch kernel runs on a buffer of `n` elements, then a copy | The same; the buffer is on the stack up to 2 KB. Since [issue 20](https://github.com/sofeikov/hotkernels/issues/20), `x[mask]`, `np.compress`, `np.extract` and one-dimensional `np.nonzero` count the mask first and run the kernel into the result in pieces that fit it ([Selection into the result](#selection-into-the-result)) | An allocation is most of a small call, and on a large one the buffer and the copy took about a third of the gain |
 | `meson-python`, not yet tried | `meson-python`, in a `uv` workspace | It worked as hoped. The package is installed non-editable, with the kernel and binding sources as `uv` cache keys, so `uv run` rebuilds it when they change |
 | Any NumPy 2, with the self-test as the guard (open decision 5) | NumPy 2.3 or later; `install()` refuses an older NumPy 2 | NumPy 2.0 to 2.2 answer `np.clip` and `np.count_nonzero` differently from later releases, the kernels follow the later answer, and the self-test did not see the difference. Since [issue 59](https://github.com/sofeikov/hotkernels/issues/59) it compares answers in full, which leaves those hooks off; the floor stands. See [Which NumPy versions](#which-numpy-versions) |
 
@@ -79,7 +79,7 @@ Not built, and recorded as issues:
 | Skipping NumPy's wrapper for `np.clip` and for methods on small arrays. Done: `np.clip` has a function hook, and `x.clip`, `x.argmax()` and `x.argmin()` method hooks; see [Calling the kernel above NumPy's wrapper](#calling-the-kernel-above-numpys-wrapper) | [17](https://github.com/sofeikov/kernel-arena/issues/17) |
 | `delivery check` against the oldest and newest NumPy 2 releases. Done: it runs in CI, and it moved the floor to NumPy 2.3. See [Which NumPy versions](#which-numpy-versions) | [18](https://github.com/sofeikov/kernel-arena/issues/18) |
 | Wheels, a build that needs no checkout, `python -m hotkernels` | [19](https://github.com/sofeikov/kernel-arena/issues/19) |
-| `x[mask]` and `np.nonzero` keep about two thirds of the kernel's speed: the buffer, the copy and the mask check | [20](https://github.com/sofeikov/kernel-arena/issues/20) |
+| `x[mask]` and `np.nonzero` keep about two thirds of the kernel's speed: the buffer, the copy and the mask check. Partly done: the buffer and the copy are gone, float64 selection is at the judge's figure and float32 within about 10% with half selected; few selected, and `np.nonzero`, are not. What is left, and why, is in [Selection into the result](#selection-into-the-result) | [20](https://github.com/sofeikov/kernel-arena/issues/20) |
 | Free-threaded Python | [21](https://github.com/sofeikov/kernel-arena/issues/21) |
 | A case with repeated test values in the `isin_i64` spec, since the binding pads with repeats. Done: the spec has value classes that pad the set the way the binding does | [22](https://github.com/sofeikov/kernel-arena/issues/22) |
 
@@ -216,7 +216,7 @@ Python statement to Python result, NumPy alone against the hooked call:
 What this says:
 
 - **Kernels that write into memory the caller already has keep the judge's number.** `argmax`, `clip` and masked assignment land within a few percent of it.
-- **Mask selection loses part of its number to allocation.** A scratch kernel needs room for all `n` elements. The probe allocated that, ran the kernel, and then either shrank the array in place or copied the result into one of the right size. Copying was faster: 301 µs against 555 µs at a million elements with half selected, and equal with few selected. The first number is the one in the table.
+- **Mask selection loses part of its number to allocation.** A scratch kernel needs room for all `n` elements. The probe allocated that, ran the kernel, and then either shrank the array in place or copied the result into one of the right size. Copying was faster: 301 µs against 555 µs at a million elements with half selected, and equal with few selected. The first number is the one in the table. Since [issue 20](https://github.com/sofeikov/hotkernels/issues/20) the binding does neither: see [Selection into the result](#selection-into-the-result).
 - **A deep hook does nothing for small arrays.** Through the type slot, `np.argmax` on 16 elements still costs 556 ns, nearly all of it NumPy's Python wrapper. The function hook removes the wrapper. This is the fixed cost the survey measured ([survey-design.md](survey-design.md#per-call-overhead)), and the function hook is the way to take it out.
 
 ## Design
@@ -367,9 +367,40 @@ Review of the ARM64 kernels found inputs where a kernel is wrong, or unsafe, and
 ### Results and memory
 
 - **A kernel never writes into a caller's buffer unless the operation is defined that way.** `clip` with `out=` and masked assignment are. Scratch kernels are not: [judge-design.md](judge-design.md#scratch-output-writing-inside-the-capacity) requires that a scratch kernel only ever sees a buffer the binding owns.
-- **Scratch output.** Allocate `n` elements, run the kernel, copy the reported elements into an array of exactly that size, free the first. This is the faster of the two ways tried. With few elements selected the large buffer barely shows: 9.8x end to end against the judge's 11.0x for the kernel alone.
+- **Scratch output.** For `x[mask]`, `np.compress`, `np.extract` and one-dimensional `np.nonzero`, the mask is counted, the result allocated at its final size, and the kernel run into it in pieces that fit the room left: see [Selection into the result](#selection-into-the-result). The other scratch kernels (`nonzero_2d_bool`, `unique_i64`, the stable `argsort`) run on a buffer of the binding's, and the reported elements are copied into an array of exactly that size. A buffer of up to 2 KB is on the stack, and so is the whole of a selection from an array of up to 2 KB.
 - **Result types match NumPy's.** `np.count_nonzero` returns a Python `int`, `np.sum` on `uint8` a `np.uint64`, on a boolean array a `np.intp`, and on float32 and float64 a `np.float32` and a `np.float64`, `np.histogram` a pair of counts and edges. Edges are produced by calling the NumPy function that NumPy itself uses, so they are identical by construction.
 - **`bincount_u8` always counts into 256 entries.** NumPy returns one entry more than the largest value present. The binding cuts the result to that length.
+
+### Selection into the result
+
+This section answers [issue 20](https://github.com/sofeikov/hotkernels/issues/20). The compress and `nonzero_bool` kernels write scratch output: given `n` elements they may store anywhere in room for `n`, whatever count they return (`spec.py`; [judge-design.md](judge-design.md#scratch-output-writing-inside-the-capacity)). The binding first ran them on a buffer of `n` elements of its own, checked the mask before, and copied the selected elements into a new array. From Python that kept about two thirds of the kernel's speed. Timed in C on the Apple M1 Pro at a million elements, half selected, the copy of the selection out of the buffer took about 50 µs beside a float32 kernel of 140 µs, and about 85 µs beside `nonzero_bool`'s 150 µs, as much again as the kernel's own stores. The check took 13 µs.
+
+Neither the kernels' specs nor the mask check change. What the binding does now (`hook_index.c`, `hook_method.c`):
+
+1. **One pass checks and counts the mask** (`hk_mask_count_clean`). It reads the bytes as 64-bit words, ORs them to find a byte above 1 and adds them in byte lanes to count the True ones: 16 µs for a million bytes, against 13 µs for the check alone. A dirty mask is NumPy's, as before.
+2. **The result is allocated at its final size**, as NumPy's is.
+3. **The kernel runs straight into the result in pieces.** A compress kernel is given 2,048 elements at a time (`COMPRESS_BLOCK`) while the result has room for 2,048 more after the elements already placed: its stores past the piece's count stay inside the result and are overwritten by the next piece. Where less room is left, the piece runs on a buffer on the stack and its selected elements are copied in, fewer in all than a piece holds. `nonzero_bool` is given as many of the mask's first bytes as the result has room for, in one call, whose indices are the array's own; the rest go in pieces of 2,048, whose indices count from the piece's start and are offset by it while they are in the first-level cache.
+4. **A mask that changes meanwhile** (another thread, the lock being released) can make the pieces select more or fewer elements than were counted. A piece that would pass the end of the result, or a result left short, drops it and sends the call to NumPy. Nothing is written outside the result.
+5. **An array of up to 2 KB** is checked, selected on a buffer on the stack and copied, as before: counting first and the larger frame cost about 8 ns on 16 elements.
+
+From Python on the Apple M1 Pro, at a million elements, `uv run delivery time` against `uv run judge run` taken right after it (load average 18 to 32; the "before" column is the same command on `main` at a load average of 9 to 22, its judge figures 38.7x, 17.1x, 16.8x, 8.31x, 5.23x and 19.5x):
+
+| Statement | Before | Now | Kernel alone (judge) | Now as a share of the judge's |
+|---|---|---|---|---|
+| `x[mask]`, float32, half selected | 30.3x | 36.9x | 40.4x | 91% |
+| `x[mask]`, int32 (the float32 kernel), few selected | 13.8x | 13.9x | 16.3x | 85% |
+| `x[mask]`, float64, half selected | 16.6x | 21.2x | 19.8x | 107% |
+| `x[mask]`, float64, few selected | 9.03x | 9.52x | 9.30x | 102% |
+| `np.nonzero(mask)`, half selected | 3.30x | 3.74x | 5.19x | 72% |
+| `np.nonzero(mask)`, few selected | 13.2x | 12.6x | 19.2x | 65% |
+
+`np.compress` and `np.extract` on float64 went from 6.1x to 8.3x, and the two-dimensional `x[mask]` from 15.1x to 22.1x. The uint8 and int16 kernels are slow enough (350 µs) that neither path shows. On the busy machine the judge's float64 figure at this size moves between 16.8x and 21.5x from run to run; the ratio of the Python figure to the judge's taken beside it is what is compared.
+
+**Where the rest goes.**
+
+- **`x[mask]` with few selected, and float32 with half: the scan.** 16 µs a million elements is about a quarter of the float32 kernel's 65 µs with 5% selected and a tenth of its 130 µs with half. The count cannot go even if the check could: it is what sizes the result, and without it the result would be allocated at `n` and shrunk. `realloc` of a block that large moves it on macOS (0.5 ms for `nonzero_bool`'s 8 MB, half selected, against 0.23 ms for the copy), and keeping the large block as the result's memory keeps the whole allocation alive. The scan reads the mask from the second-level cache at about 80 GB/s, which is what the check alone runs at too; reading it a piece at a time just before the kernel, while it is in the first-level cache, measured the same (77.5 µs against 78 µs for float32 with 5% selected).
+- **`np.nonzero`: the scan and the offsets.** With half selected the kernel stores 4 MB of indices. The first call covers as many mask bytes as there are True ones, so about half the indices need an offset, a second pass of stores over 2 MB: on its own in the first-level cache, 4 MB of offsets took 56 µs. Offsetting every piece's indices was no faster than the old copy (251 µs against 240 µs in C), nor was copying out of a buffer on the stack with the offset added (235 µs). With few selected the indices are few, and the scan is the whole gap.
+- **What would close it.** Both are changes to a kernel's contract, which are a person's to make, not the binding's: a spec that bounds how far past its count a kernel stores (a few vectors) would let the binding give it the exact result whole, with no pieces and no offsets, the issue's second option; and the count stays in any case. With the kernel running whole into the result, `nonzero_bool` in C took 162 µs against 150 µs for the kernel alone, half selected, and 62 µs against 48 µs with few, the difference being the scan.
 
 ### Threads
 
