@@ -12,7 +12,25 @@
 // write their result over their first input: `w -= b`, `w += b`, `w *= 0.9`,
 // `w /= s`, and the in-place operation NumPy substitutes for `t + b` when `t`
 // is a temporary. See docs/gradient-step-findings.md and below.
+//
+// Also on ARM64, the `dd->?` loops of the six comparisons, `less`,
+// `less_equal`, `greater`, `greater_equal`, `equal` and `not_equal`, are
+// hooked for contiguous operands: `x < y`, `x < 0.5`, `0.5 < x`, `x == y`
+// and the rest, and the same calls spelled `np.less(x, y)`. NumPy's own loops
+// there run at one speed whatever the size, slower than memory. See
+// docs/elementwise-arm64-findings.md and below.
+//
+// On ARM64 the loop of `remainder` on float64 is hooked too, for a number as
+// the divisor: `x % 180.0`, `np.remainder(x, c)`, `np.mod(x, c)`. NumPy's loop
+// calls the C library's fmod for each element; the binding's finds the same
+// bits with a division and a fused multiply-add on two elements at a time,
+// and raises the same floating-point flags (remainder_f64.h,
+// docs/remainder-design.md).
 #include "binding.h"
+
+#if defined(__aarch64__)
+#include "remainder_f64.h"
+#endif
 
 // Operands of the clip loop, in the order NumPy passes them.
 enum { CLIP_X, CLIP_LO, CLIP_HI, CLIP_OUT, CLIP_OPERANDS };
@@ -30,8 +48,11 @@ typedef struct {
     // Number of operands of its loop, inputs and output: the length of the
     // signature PyUFunc_ReplaceLoopBySignature matches.
     int operands;
-    // NumPy type number of all its operands.
+    // NumPy type number of its inputs.
     int type_num;
+    // NumPy type number of its output, the last operand: the inputs' type,
+    // or NPY_BOOL for a comparison.
+    int out_type_num;
     // The binding's loop.
     PyUFuncGenericFunction wrapper;
     // NumPy's own loop, kept while the hook is applied.
@@ -43,6 +64,9 @@ enum {
     LOOP_CLIP_F32, LOOP_CLIP_F64,
     LOOP_ADD_F64, LOOP_SUBTRACT_F64, LOOP_ADD_F32, LOOP_SUBTRACT_F32,
     LOOP_MULTIPLY_F64, LOOP_DIVIDE_F64,
+    LOOP_LESS_F64, LOOP_LESS_EQUAL_F64, LOOP_GREATER_F64, LOOP_GREATER_EQUAL_F64, LOOP_EQUAL_F64,
+    LOOP_NOT_EQUAL_F64,
+    LOOP_REMAINDER_F64,
     LOOP_COUNT
 };
 
@@ -300,31 +324,274 @@ HK_INPLACE_SCALAR_LOOP(loop_multiply_f64, LOOP_MULTIPLY_F64, multiply_inplace_f6
 HK_INPLACE_SCALAR_LOOP(loop_divide_f64, LOOP_DIVIDE_F64, divide_inplace_f64, divide_scalar_inplace_f64,
                        HK_DIVIDE_INPLACE_F64, double, INPLACE_MIN_N_F64)
 
+// ------------------------------------------------------ float64 comparisons
+
+// NumPy's loops for the float64 comparisons take about 0.34 ns per element on
+// the Apple M1 Pro at every size, in the caches and beyond them, against an
+// array or a number, where a plain loop of the same instructions follows the
+// speed of memory (docs/elementwise-arm64-findings.md). The loops below
+// compare 16 elements per step: eight registers of two float64 against
+// eight, by one `fcmgt`, `fcmge` or `fcmeq` each, which sets each lane to all
+// ones or all zeros. Three rounds of `uzp1` keep the low byte of every lane,
+// which holds the whole answer, and pack the 16 into one register of bytes;
+// an `and` with 1 turns 0xff into True. The answer is NumPy's bit for bit:
+// the instructions find a NaN unordered and unequal, so `nan < x`,
+// `nan == nan` and the rest are False and `nan != x` is True, and +0.0
+// equals -0.0.
+//
+// The floating-point flags are NumPy's too. `fcmgt` and `fcmge` raise the
+// invalid-operation flag on any NaN and `fcmeq` on a signalling one, and so
+// do the instructions of NumPy's own loops; those loops then clear the
+// invalid, divide-by-zero, overflow and underflow flags, whatever they found,
+// and leave the inexact flag, so that no comparison warns or raises under
+// np.errstate. The loops below end in the same way (COMPARE_CLEARED).
+
+// Elements compared per step: eight NEON registers of two float64, whose
+// answers fill one register of 16 bytes.
+#define COMPARE_BLOCK 16
+// The flags NumPy's comparison loops clear when they end
+// (npy_clear_floatstatus_barrier in NumPy): all but inexact. Measured on the
+// Apple M1 Pro with NumPy 2.5.5 by setting every flag before calling the
+// loop: it left inexact and the input-denormal flag, which fenv.h does not
+// name and which no comparison sets unless flush-to-zero is on.
+#define COMPARE_CLEARED (FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW)
+
+// Pack the answers of 16 comparisons, eight registers of two lanes of all
+// ones or all zeros in element order, into 16 bytes of 0xff or 0, in the
+// same order.
+static inline uint8x16_t compare_pack(const uint64x2_t m[8]) {
+    uint16x8_t half[2];
+    for (int h = 0; h < 2; h++) {
+        const uint32x4_t lo = vuzp1q_u32(vreinterpretq_u32_u64(m[4 * h]), vreinterpretq_u32_u64(m[4 * h + 1]));
+        const uint32x4_t hi = vuzp1q_u32(vreinterpretq_u32_u64(m[4 * h + 2]), vreinterpretq_u32_u64(m[4 * h + 3]));
+        half[h] = vuzp1q_u16(vreinterpretq_u16_u32(lo), vreinterpretq_u16_u32(hi));
+    }
+    return vuzp1q_u8(vreinterpretq_u8_u16(half[0]), vreinterpretq_u8_u16(half[1]));
+}
+
+// Turn 16 bytes of 0xff or 0 into bools: 1 where the comparison held, or,
+// when `invert` is true (`not_equal`, compared as `equal`), where it did not.
+static inline uint8x16_t compare_bools(uint8x16_t packed, bool invert) {
+    const uint8x16_t one = vdupq_n_u8(1);
+    return invert ? vbicq_u8(one, packed) : vandq_u8(one, packed);
+}
+
+// The vector comparison of each ufunc on two registers of float64: lanes of
+// all ones where it holds. `not_equal` uses vector_equal, inverted by
+// compare_bools.
+static inline uint64x2_t vector_less(float64x2_t a, float64x2_t b) { return vcltq_f64(a, b); }
+static inline uint64x2_t vector_less_equal(float64x2_t a, float64x2_t b) { return vcleq_f64(a, b); }
+static inline uint64x2_t vector_greater(float64x2_t a, float64x2_t b) { return vcgtq_f64(a, b); }
+static inline uint64x2_t vector_greater_equal(float64x2_t a, float64x2_t b) { return vcgeq_f64(a, b); }
+static inline uint64x2_t vector_equal(float64x2_t a, float64x2_t b) { return vceqq_f64(a, b); }
+
+// The same comparisons on one element each, for arrays shorter than a step.
+// C's comparisons are IEEE's: false when either side is a NaN, except `!=`.
+static inline npy_bool one_less(double a, double b) { return a < b; }
+static inline npy_bool one_less_equal(double a, double b) { return a <= b; }
+static inline npy_bool one_greater(double a, double b) { return a > b; }
+static inline npy_bool one_greater_equal(double a, double b) { return a >= b; }
+static inline npy_bool one_equal(double a, double b) { return a == b; }
+static inline npy_bool one_not_equal(double a, double b) { return a != b; }
+
+// The forms of a comparison's operands that the loops take: two arrays, an
+// array and a number, or a number and an array. A number steps by zero; so
+// does an array broadcast along the loop, which holds one value for all of it.
+typedef enum { COMPARE_NONE, COMPARE_ARRAYS, COMPARE_ARRAY_NUMBER, COMPARE_NUMBER_ARRAY } compare_form;
+
+// Say which form a comparison's call has, or COMPARE_NONE for one left to
+// NumPy: no elements, an output that does not step by one bool, an input
+// that steps by anything but one float64 or zero, two inputs that both step
+// by zero, or an output that shares a byte with an input. NumPy copies an
+// operand that overlaps the output before it calls a loop, so the test of
+// overlap only guards against a caller that does not; the loops need it,
+// since their last step over a long array goes again over elements the step
+// before it wrote (HK_COMPARE).
+static compare_form compare_form_of(char **args, npy_intp const *dimensions, npy_intp const *steps) {
+    const npy_intp n = dimensions[0];
+    const npy_intp size = (npy_intp)sizeof(double);
+    if (n < 1 || steps[BINARY_OUT] != (npy_intp)sizeof(npy_bool)) return COMPARE_NONE;
+    const npy_intp s1 = steps[BINARY_IN1], s2 = steps[BINARY_IN2];
+    compare_form form;
+    if (s1 == size && s2 == size) form = COMPARE_ARRAYS;
+    else if (s1 == size && s2 == 0) form = COMPARE_ARRAY_NUMBER;
+    else if (s1 == 0 && s2 == size) form = COMPARE_NUMBER_ARRAY;
+    else return COMPARE_NONE;
+    const size_t out_bytes = (size_t)n * sizeof(npy_bool);
+    const size_t in1_bytes = s1 == 0 ? sizeof(double) : (size_t)n * sizeof(double);
+    const size_t in2_bytes = s2 == 0 ? sizeof(double) : (size_t)n * sizeof(double);
+    if (!hk_disjoint(args[BINARY_IN1], in1_bytes, args[BINARY_OUT], out_bytes) ||
+        !hk_disjoint(args[BINARY_IN2], in2_bytes, args[BINARY_OUT], out_bytes))
+        return COMPARE_NONE;
+    return form;
+}
+
+// Defines `function(a, b, out, n)`, which sets out[i] = a[i] OP b[i] for
+// i < n, for one form of the operands: `load_a(i)` and `load_b(i)` give the
+// register of elements i and i + 1, and `one_a(i)` and `one_b(i)` element i,
+// of an array or of the number every element compares with, which is read
+// once, before the loop, into `every_a` or `every_b`. `vector` and `one` are
+// the comparison (vector_less and one_less, say), and `invert` is true for
+// `not_equal`. An array of COMPARE_BLOCK elements or more ends in one step
+// over its last COMPARE_BLOCK elements, which overlaps the step before it
+// and writes again what that step wrote, with the same answers.
+#define HK_COMPARE(function, vector, one, invert, load_a, load_b, one_a, one_b)                \
+    static void function(const double *a, const double *b, npy_bool *out, size_t n) {          \
+        const float64x2_t every_a = vld1q_dup_f64(a), every_b = vld1q_dup_f64(b);              \
+        (void)every_a;                                                                        \
+        (void)every_b;                                                                        \
+        if (n < COMPARE_BLOCK) {                                                              \
+            for (size_t i = 0; i < n; i++) out[i] = one(one_a(i), one_b(i));                  \
+            return;                                                                           \
+        }                                                                                     \
+        for (size_t i = 0;; i += COMPARE_BLOCK) {                                             \
+            if (i + COMPARE_BLOCK > n) i = n - COMPARE_BLOCK;                                 \
+            uint64x2_t m[8];                                                                  \
+            for (int r = 0; r < 8; r++) m[r] = vector(load_a(i + 2 * r), load_b(i + 2 * r));  \
+            vst1q_u8((uint8_t *)out + i, compare_bools(compare_pack(m), (invert)));           \
+            if (i + COMPARE_BLOCK == n) return;                                               \
+        }                                                                                     \
+    }
+
+// How each form reads its operands: an array's elements, or the one number
+// every element compares with.
+#define LOAD_ARRAY_A(i) vld1q_f64(a + (i))
+#define LOAD_ARRAY_B(i) vld1q_f64(b + (i))
+#define LOAD_NUMBER_A(i) every_a
+#define LOAD_NUMBER_B(i) every_b
+#define ONE_ARRAY_A(i) a[i]
+#define ONE_ARRAY_B(i) b[i]
+#define ONE_NUMBER_A(i) a[0]
+#define ONE_NUMBER_B(i) b[0]
+
+// Defines the three loops of one comparison, `name##_arrays`,
+// `name##_array_number` and `name##_number_array`, and `name##_loop`, the
+// hook's loop for entry `index` of `loops`, which counts the calls it takes
+// under `kernel_id`. A call compare_form_of declines goes to NumPy's loop and
+// is counted as passed on.
+#define HK_COMPARE_LOOP(name, vector, one, invert, index, kernel_id)                          \
+    HK_COMPARE(name##_arrays, vector, one, invert, LOAD_ARRAY_A, LOAD_ARRAY_B, ONE_ARRAY_A,   \
+               ONE_ARRAY_B)                                                                   \
+    HK_COMPARE(name##_array_number, vector, one, invert, LOAD_ARRAY_A, LOAD_NUMBER_B,         \
+               ONE_ARRAY_A, ONE_NUMBER_B)                                                     \
+    HK_COMPARE(name##_number_array, vector, one, invert, LOAD_NUMBER_A, LOAD_ARRAY_B,         \
+               ONE_NUMBER_A, ONE_ARRAY_B)                                                     \
+    static void name##_loop(char **args, npy_intp const *dimensions, npy_intp const *steps,   \
+                            void *data) {                                                    \
+        const double *a = (const double *)args[BINARY_IN1];                                   \
+        const double *b = (const double *)args[BINARY_IN2];                                   \
+        npy_bool *out = (npy_bool *)args[BINARY_OUT];                                         \
+        const size_t n = (size_t)dimensions[0];                                               \
+        switch (compare_form_of(args, dimensions, steps)) {                                   \
+        case COMPARE_ARRAYS: name##_arrays(a, b, out, n); break;                              \
+        case COMPARE_ARRAY_NUMBER: name##_array_number(a, b, out, n); break;                  \
+        case COMPARE_NUMBER_ARRAY: name##_number_array(a, b, out, n); break;                  \
+        case COMPARE_NONE:                                                                    \
+            hk_pass(HK_OP_COMPARE);                                                           \
+            loops[index].original(args, dimensions, steps, data);                             \
+            return;                                                                           \
+        }                                                                                     \
+        feclearexcept(COMPARE_CLEARED);                                                       \
+        hk_take(kernel_id);                                                                   \
+    }
+
+HK_COMPARE_LOOP(less, vector_less, one_less, false, LOOP_LESS_F64, HK_LESS_F64)
+HK_COMPARE_LOOP(less_equal, vector_less_equal, one_less_equal, false, LOOP_LESS_EQUAL_F64, HK_LESS_EQUAL_F64)
+HK_COMPARE_LOOP(greater, vector_greater, one_greater, false, LOOP_GREATER_F64, HK_GREATER_F64)
+HK_COMPARE_LOOP(greater_equal, vector_greater_equal, one_greater_equal, false, LOOP_GREATER_EQUAL_F64,
+                HK_GREATER_EQUAL_F64)
+HK_COMPARE_LOOP(equal, vector_equal, one_equal, false, LOOP_EQUAL_F64, HK_EQUAL_F64)
+HK_COMPARE_LOOP(not_equal, vector_equal, one_not_equal, true, LOOP_NOT_EQUAL_F64, HK_NOT_EQUAL_F64)
+
+// ---------------------------------------------------------------- remainder
+
+// The bits of a double other than its sign, and those of infinity.
+#define REMAINDER_MAGNITUDE 0x7fffffffffffffffULL
+#define REMAINDER_INFINITY 0x7ff0000000000000ULL
+
+// The hook's loop for float64 remainder: taken when the dividend and the
+// output step by one element, the divisor steps by zero (a number, or a
+// column broadcast along each row) and is finite and not zero, the output is
+// the dividend or shares no byte with it, and the divisor shares no byte
+// with the output. Everything else is NumPy's: an array of divisors, a
+// strided operand, a divisor that is zero, infinite or NaN (NumPy's code
+// for those is the C library's fmod, with its flags), and operands that
+// overlap. Calls left to NumPy are not counted: every float64 remainder
+// reaches the hook.
+static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data) {
+    const npy_intp n = dimensions[0];
+    const npy_intp size = (npy_intp)sizeof(double);
+    if (n > 0 && steps[BINARY_IN1] == size && steps[BINARY_OUT] == size && steps[BINARY_IN2] == 0) {
+        const size_t bytes = (size_t)n * sizeof(double);
+        double c;
+        uint64_t c_bits;
+        memcpy(&c, args[BINARY_IN2], sizeof c);
+        memcpy(&c_bits, args[BINARY_IN2], sizeof c_bits);
+        // Finite and not zero, tested on the bits: a magnitude from the
+        // smallest subnormal up to the largest double. A floating-point
+        // comparison would raise the invalid flag for a signalling NaN.
+        const uint64_t magnitude = c_bits & REMAINDER_MAGNITUDE;
+        if (magnitude - 1 < REMAINDER_INFINITY - 1 &&
+            (args[BINARY_IN1] == args[BINARY_OUT] || hk_disjoint(args[BINARY_IN1], bytes, args[BINARY_OUT], bytes)) &&
+            hk_disjoint(args[BINARY_IN2], sizeof c, args[BINARY_OUT], bytes)) {
+            hk_remainder_f64((const double *)args[BINARY_IN1], (double *)args[BINARY_OUT], (size_t)n, c);
+            hk_take(HK_REMAINDER_F64);
+            return;
+        }
+    }
+    loops[LOOP_REMAINDER_F64].original(args, dimensions, steps, data);
+}
+
 #define LOOP_ADD_F64_WRAPPER loop_add_f64
 #define LOOP_SUBTRACT_F64_WRAPPER loop_subtract_f64
 #define LOOP_ADD_F32_WRAPPER loop_add_f32
 #define LOOP_SUBTRACT_F32_WRAPPER loop_subtract_f32
 #define LOOP_MULTIPLY_F64_WRAPPER loop_multiply_f64
 #define LOOP_DIVIDE_F64_WRAPPER loop_divide_f64
+#define LOOP_LESS_F64_WRAPPER less_loop
+#define LOOP_LESS_EQUAL_F64_WRAPPER less_equal_loop
+#define LOOP_GREATER_F64_WRAPPER greater_loop
+#define LOOP_GREATER_EQUAL_F64_WRAPPER greater_equal_loop
+#define LOOP_EQUAL_F64_WRAPPER equal_loop
+#define LOOP_NOT_EQUAL_F64_WRAPPER not_equal_loop
+#define LOOP_REMAINDER_F64_WRAPPER loop_remainder_f64
 #else
-// Not installed on other architectures: see docs/gradient-step-findings.md.
+// Not installed on other architectures: see docs/gradient-step-findings.md,
+// and for the comparisons docs/elementwise-arm64-findings.md (on x86-64
+// NumPy's comparison loops already run at the speed of memory).
 #define LOOP_ADD_F64_WRAPPER NULL
 #define LOOP_SUBTRACT_F64_WRAPPER NULL
 #define LOOP_ADD_F32_WRAPPER NULL
 #define LOOP_SUBTRACT_F32_WRAPPER NULL
 #define LOOP_MULTIPLY_F64_WRAPPER NULL
 #define LOOP_DIVIDE_F64_WRAPPER NULL
+#define LOOP_LESS_F64_WRAPPER NULL
+#define LOOP_LESS_EQUAL_F64_WRAPPER NULL
+#define LOOP_GREATER_F64_WRAPPER NULL
+#define LOOP_GREATER_EQUAL_F64_WRAPPER NULL
+#define LOOP_EQUAL_F64_WRAPPER NULL
+#define LOOP_NOT_EQUAL_F64_WRAPPER NULL
+// Not installed on other architectures: see docs/remainder-design.md.
+#define LOOP_REMAINDER_F64_WRAPPER NULL
 #endif
 
 static hk_loop loops[LOOP_COUNT] = {
-    [LOOP_CLIP_F32] = {"clip", CLIP_OPERANDS, NPY_FLOAT, loop_clip_f32, NULL},
-    [LOOP_CLIP_F64] = {"clip", CLIP_OPERANDS, NPY_DOUBLE, loop_clip_f64, NULL},
-    [LOOP_ADD_F64] = {"add", BINARY_OPERANDS, NPY_DOUBLE, LOOP_ADD_F64_WRAPPER, NULL},
-    [LOOP_SUBTRACT_F64] = {"subtract", BINARY_OPERANDS, NPY_DOUBLE, LOOP_SUBTRACT_F64_WRAPPER, NULL},
-    [LOOP_ADD_F32] = {"add", BINARY_OPERANDS, NPY_FLOAT, LOOP_ADD_F32_WRAPPER, NULL},
-    [LOOP_SUBTRACT_F32] = {"subtract", BINARY_OPERANDS, NPY_FLOAT, LOOP_SUBTRACT_F32_WRAPPER, NULL},
-    [LOOP_MULTIPLY_F64] = {"multiply", BINARY_OPERANDS, NPY_DOUBLE, LOOP_MULTIPLY_F64_WRAPPER, NULL},
-    [LOOP_DIVIDE_F64] = {"divide", BINARY_OPERANDS, NPY_DOUBLE, LOOP_DIVIDE_F64_WRAPPER, NULL},
+    [LOOP_CLIP_F32] = {"clip", CLIP_OPERANDS, NPY_FLOAT, NPY_FLOAT, loop_clip_f32, NULL},
+    [LOOP_CLIP_F64] = {"clip", CLIP_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, loop_clip_f64, NULL},
+    [LOOP_ADD_F64] = {"add", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_ADD_F64_WRAPPER, NULL},
+    [LOOP_SUBTRACT_F64] = {"subtract", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_SUBTRACT_F64_WRAPPER, NULL},
+    [LOOP_ADD_F32] = {"add", BINARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_ADD_F32_WRAPPER, NULL},
+    [LOOP_SUBTRACT_F32] = {"subtract", BINARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_SUBTRACT_F32_WRAPPER, NULL},
+    [LOOP_MULTIPLY_F64] = {"multiply", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_MULTIPLY_F64_WRAPPER, NULL},
+    [LOOP_DIVIDE_F64] = {"divide", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_DIVIDE_F64_WRAPPER, NULL},
+    [LOOP_LESS_F64] = {"less", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_LESS_F64_WRAPPER, NULL},
+    [LOOP_LESS_EQUAL_F64] = {"less_equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_LESS_EQUAL_F64_WRAPPER, NULL},
+    [LOOP_GREATER_F64] = {"greater", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_GREATER_F64_WRAPPER, NULL},
+    [LOOP_GREATER_EQUAL_F64] = {"greater_equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL,
+                                LOOP_GREATER_EQUAL_F64_WRAPPER, NULL},
+    [LOOP_EQUAL_F64] = {"equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_EQUAL_F64_WRAPPER, NULL},
+    [LOOP_NOT_EQUAL_F64] = {"not_equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_NOT_EQUAL_F64_WRAPPER, NULL},
+    [LOOP_REMAINDER_F64] = {"remainder", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_REMAINDER_F64_WRAPPER, NULL},
 };
 
 // Return the ufunc numpy._core.umath.<name> as a new reference, or NULL with
@@ -344,7 +611,8 @@ static int swap_loop(int index, PyUFuncGenericFunction replacement, PyUFuncGener
     PyObject *ufunc = get_ufunc(loop->ufunc);
     if (ufunc == NULL) return -1;
     int signature[MAX_OPERANDS];
-    for (int i = 0; i < loop->operands; i++) signature[i] = loop->type_num;
+    for (int i = 0; i < loop->operands - 1; i++) signature[i] = loop->type_num;
+    signature[loop->operands - 1] = loop->out_type_num;
     int status = PyUFunc_ReplaceLoopBySignature((PyUFuncObject *)ufunc, replacement, signature, previous);
     Py_DECREF(ufunc);
     if (status != 0) {
@@ -386,6 +654,13 @@ hk_hook hk_loop_hooks[] = {
     {"loop.subtract.f32", loop_apply, loop_remove, LOOP_SUBTRACT_F32, false},
     {"loop.multiply.f64", loop_apply, loop_remove, LOOP_MULTIPLY_F64, false},
     {"loop.divide.f64", loop_apply, loop_remove, LOOP_DIVIDE_F64, false},
+    {"loop.less.f64", loop_apply, loop_remove, LOOP_LESS_F64, false},
+    {"loop.less_equal.f64", loop_apply, loop_remove, LOOP_LESS_EQUAL_F64, false},
+    {"loop.greater.f64", loop_apply, loop_remove, LOOP_GREATER_F64, false},
+    {"loop.greater_equal.f64", loop_apply, loop_remove, LOOP_GREATER_EQUAL_F64, false},
+    {"loop.equal.f64", loop_apply, loop_remove, LOOP_EQUAL_F64, false},
+    {"loop.not_equal.f64", loop_apply, loop_remove, LOOP_NOT_EQUAL_F64, false},
+    {"loop.remainder.f64", loop_apply, loop_remove, LOOP_REMAINDER_F64, false},
 #endif
     {NULL, NULL, NULL, 0, false},
 };

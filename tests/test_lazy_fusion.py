@@ -1484,6 +1484,22 @@ def test_an_expression_seen_before_is_planned_from_what_was_remembered(monkeypat
     assert len(covered) == 1 and len(fuse._RECIPES) == 1 and fuse.STATS.tiled == 3
 
 
+def test_a_number_written_twice_is_not_remembered_as_one_for_an_expression_with_two():
+    """One object at two places of an expression is one number of its program; a later expression may have two there.
+
+    `2 * a + 2 * b` reads the interned `2` once. `3 * a + 2 * b` has the same
+    shape, and is planned after it (the newest expression first): computed
+    with the first one's program it was `2 * a + 2 * b`. The wave equation's
+    first step was, beside a later step, until issue 311.
+    """
+    a, b = arrays(2, (300,))
+    fuse._RECIPES.clear()
+    first, second = lazy.asarray(a), lazy.asarray(b)
+    three, two = 3 * first + 2 * second, 2 * first + 2 * second
+    got = array.gather(three, two)
+    assert same(3 * a + 2 * b, got[0]) and same(2 * a + 2 * b, got[1])
+
+
 @pytest.mark.parametrize("shape", make_kernel.SHAPES)
 def test_a_kernel_written_from_its_shape_is_called_for_it_and_gives_numpys_bits(shape: str):
     """The oracle of a written kernel, run on lazy arrays, is computed by that kernel alone; one operation is NumPy's."""

@@ -52,7 +52,10 @@
 // sums along rows of a few elements, where NumPy calls its loop once a row;
 // and,
 // on ARM64, for float64 adds and subtracts in place, where what decides the
-// speed is which core's cache holds the output (hook_loop.c). They are plain
+// speed is which core's cache holds the output, for float64 comparisons,
+// whose NumPy loop is slower than memory, and for float64 `x % c` with a
+// number for c, where NumPy's loop calls the C library's fmod once per
+// element (hook_loop.c). They are plain
 // C in the hook files, not
 // kernels from `kernels/`, and the judge does not see them; `delivery check`
 // compares them with NumPy as it does the rest of the binding. They are
@@ -70,16 +73,23 @@ typedef enum {
     HK_BINCOUNT_I16, HK_BINCOUNT_I64, HK_UNIQUE_I64,
     HK_ARGSORT_F64, HK_ARGSORT_I64, HK_ARGSORT_U64,
     HK_SEARCHSORTED_I64, HK_SEARCHSORTED_RIGHT_I64, HK_ANY_COLS_BOOL, HK_SUM_F32,
-    HK_NONZERO_2D_BOOL, HK_SUM_F64, HK_ISIN_I32, HK_COMPRESS_U8, HK_COMPRESS_I16,
+    HK_NONZERO_2D_BOOL, HK_SUM_F64, HK_ISIN_I32, HK_COMPRESS_U8, HK_COMPRESS_I16, HK_WHERE_F32,
+    HK_SEARCHSORTED_F32, HK_SEARCHSORTED_RIGHT_F32,
+    HK_FMIN_REDUCE_F64, HK_MAXIMUM_REDUCE_F64, HK_MINIMUM_REDUCE_F64, HK_FMAX_REDUCE_F32, HK_FMIN_REDUCE_F32,
+    HK_CUMMAX_F64,
     // Served through bottleneck's functions, not NumPy's (hook_bottleneck.c).
     HK_NANMEAN_COLS_F64, HK_NANSTD_COLS_F64, HK_NANMIN_COLS_F64, HK_NANMAX_COLS_F64,
     // Built into the binding.
     HK_CLIP_I64, HK_ROUND_F64, HK_MEDIAN_F64, HK_QUANTILE_F64, HK_PERCENTILE_F64, HK_NANMEDIAN_F64,
     HK_CUMSUM_ROWS_F64, HK_CUMPROD_ROWS_F64, HK_CUMMAX_ROWS_F64, HK_CUMFMAX_ROWS_F64,
     HK_ARGMAX_ROWS_F32, HK_ARGMAX_ROWS_F64, HK_ARGMIN_ROWS_F32, HK_ARGMIN_ROWS_F64,
+    HK_SORT_ROWS_F64, HK_SORT_ROWS_I64, HK_ARGSORT_ROWS_F64, HK_ARGSORT_ROWS_I64,
     HK_ADD_INPLACE_F64, HK_SUBTRACT_INPLACE_F64, HK_ADD_INPLACE_F32, HK_SUBTRACT_INPLACE_F32,
     HK_MULTIPLY_INPLACE_F64, HK_DIVIDE_INPLACE_F64,
+    HK_LESS_F64, HK_LESS_EQUAL_F64, HK_GREATER_F64, HK_GREATER_EQUAL_F64, HK_EQUAL_F64, HK_NOT_EQUAL_F64,
     HK_SUM_ROWS_F64, HK_SUM_ROWS_F32,
+    // x % c on float64 with a number for c, ARM64 only (hook_loop.c).
+    HK_REMAINDER_F64,
     // Not a loop of the binding's own: NumPy's inner loops, called directly
     // for elementwise ufunc calls on small arrays (hook_ufunc.c).
     HK_UFUNC_LANE,
@@ -94,7 +104,7 @@ typedef enum {
     HK_OP_NONZERO, HK_OP_CUMSUM, HK_OP_ASTYPE, HK_OP_SUM, HK_OP_COUNT_NONZERO,
     HK_OP_HISTOGRAM, HK_OP_BINCOUNT, HK_OP_ISIN, HK_OP_SEARCHSORTED, HK_OP_INTERP,
     HK_OP_WHERE, HK_OP_ACCUMULATE, HK_OP_REDUCEAT, HK_OP_ANY, HK_OP_ROUND, HK_OP_MEDIAN, HK_OP_QUANTILE, HK_OP_PERCENTILE,
-    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC,
+    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT,
     // bottleneck's functions: a call counted here was left to bottleneck.
     HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX, HK_OP_BN_NANMEDIAN,
     HK_OPERATION_COUNT
@@ -631,6 +641,37 @@ PyObject *hk_try_sum_rows(PyObject *array, PyObject *axis);
 // there is no other argument but an `out` of None; the array's type, shape and
 // layout are tested here. In hook_function.c.
 PyObject *hk_try_argext_rows(PyObject *array, bool want_max);
+
+// The sort along the last axis of a matrix that a call of np.sort, m.sort or
+// m.argsort asks for, from its arguments as bound (NULL when not given):
+// `axis` absent or the Python int 1 or -1; `order` absent or None; `kind` the
+// string 'quicksort', 'heapsort', 'stable' or 'mergesort' with `stable` absent
+// or None, or `kind` absent or None and `stable` absent, None, True or False.
+// Sets `sort_kind` to NumPy's kind and returns true, or returns false for any
+// other call, which is NumPy's. In sort_rows.c.
+bool hk_sort_rows_kind(PyObject *axis, PyObject *kind, PyObject *order, PyObject *stable, NPY_SORTKIND *sort_kind);
+
+// np.sort(m, axis=1), as the new matrix NumPy returns, for a plain C-ordered,
+// aligned float64 or int64 matrix of 1 to 16 columns and at least one row:
+// the loop sort_rows_f64 or sort_rows_i64, with the rows whose order is
+// NumPy's to decide (a NaN, or zeros of both signs) sorted by NumPy. NULL,
+// with no exception set, for any other array, and for a matrix with more
+// than one such row in eight (and 64 more). In sort_rows.c.
+PyObject *hk_try_sort_rows(PyObject *array, NPY_SORTKIND kind);
+
+// m.sort(axis=1) in place, for the matrices of hk_try_sort_rows that are
+// writeable. Returns 1 when done and 0 when the call is NumPy's; the matrix
+// may then hold some rows already sorted as NumPy sorts them, which NumPy's
+// sort leaves as they are. In sort_rows.c.
+int hk_try_sort_rows_in_place(PyObject *array, NPY_SORTKIND kind);
+
+// np.argsort(m, axis=1), as the new np.intp matrix NumPy returns, for the
+// matrices of hk_try_sort_rows: the loop argsort_rows_f64 or
+// argsort_rows_i64, with the rows whose order of equal elements is not known
+// to be NumPy's argsorted by NumPy. NULL, with no exception set, for any other
+// array, and for a matrix with more than one such row in eight (and 64
+// more). In sort_rows.c.
+PyObject *hk_try_argsort_rows(PyObject *array, NPY_SORTKIND kind);
 
 // The array NumPy's clip returns for `array` clamped to the bounds `lo` and
 // `hi`, as given by the caller: the clip kernels, or for int64 the binding's
