@@ -51,7 +51,8 @@
 // of a matrix, where the gain is the order in which memory is walked; for
 // sums along rows of a few elements, where NumPy calls its loop once a row;
 // for gathering by an integer index, where NumPy's loop does not know the
-// size of a row; and,
+// size of a row; for writes through an integer index, where NumPy's general
+// indexing machinery is most of a call's cost; and,
 // on ARM64, for float64 adds and subtracts in place, where what decides the
 // speed is which core's cache holds the output, for float64 comparisons,
 // whose NumPy loop is slower than memory, and for float64 `x % c` with a
@@ -96,6 +97,7 @@ typedef enum {
     // elements: 4 bytes (float32, int32, uint32) or 8 (float64, int64,
     // uint64). In hook_index.c.
     HK_TAKE_32, HK_TAKE_64,
+    HK_SCATTER_F64, HK_SCATTER_F32,
     // Not a loop of the binding's own: NumPy's inner loops, called directly
     // for elementwise ufunc calls on small arrays (hook_ufunc.c).
     HK_UFUNC_LANE,
@@ -110,7 +112,7 @@ typedef enum {
     HK_OP_NONZERO, HK_OP_CUMSUM, HK_OP_ASTYPE, HK_OP_SUM, HK_OP_COUNT_NONZERO,
     HK_OP_HISTOGRAM, HK_OP_BINCOUNT, HK_OP_ISIN, HK_OP_SEARCHSORTED, HK_OP_INTERP,
     HK_OP_WHERE, HK_OP_ACCUMULATE, HK_OP_REDUCEAT, HK_OP_ANY, HK_OP_ROUND, HK_OP_MEDIAN, HK_OP_QUANTILE, HK_OP_PERCENTILE,
-    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_TAKE, HK_OP_NANMEAN, HK_OP_NANVAR,
+    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_TAKE, HK_OP_NANMEAN, HK_OP_NANVAR, HK_OP_SCATTER,
     // bottleneck's functions: a call counted here was left to bottleneck.
     HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX, HK_OP_BN_NANMEDIAN,
     HK_OPERATION_COUNT
@@ -781,6 +783,23 @@ bool hk_nanmedian_f64(const double *data, size_t n, double *median);
 // operation needs more, such as matching shapes, tests that first. In
 // hook_index.c.
 bool hk_try_maskfill(PyObject *x, PyObject *mask, PyObject *value);
+
+// Write `value` into `target` at the positions in `index`, in place: the
+// binding's own loops, scatter_f64 for elements of 8 bytes and scatter_f32
+// for elements of 4. `target` is a plain, aligned, C-ordered, writable array
+// of float64, int64, uint64, float32, int32 or uint32; `index` a plain,
+// aligned, C-ordered np.intp array, every element of which is from 0 to the
+// target's size less one; `value` an array of the target's type, layout and
+// the index's size, or a scalar as hk_try_maskfill takes it for the target's
+// type (none for the unsigned types). No two of the three share a byte.
+// `flat` is true for np.put, which reads all three in C order whatever their
+// shape, and false for `target[index] = value`, where all three must be
+// one-dimensional. The whole index is read before anything is written, and
+// the writes are made in the index's order, so that of repeated positions
+// the last write stays, as in NumPy. Returns true when the loop did it, and
+// false, having changed nothing and set no exception, when the call belongs
+// to NumPy: a negative or out-of-range position among them. In hook_index.c.
+bool hk_try_scatter(PyObject *target, PyObject *index, PyObject *value, bool flat);
 
 // Build a NumPy scalar of type `type_num` from the value at `value`. Returns
 // NULL with no exception set if it cannot be built.

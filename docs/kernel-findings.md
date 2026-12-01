@@ -967,6 +967,33 @@ Not a kernel. `a[idx]`, `np.take(a, idx)` and `np.take(a, idx, axis=0)` with an 
 
 Rows of two to eight float64 gain 6x to 13x on `m[idx]`; SALib's `A[r]`, a vector of 32,768 taken by a table of 32,768 x 100, 1.43x. Level: float32 with a random index at a million, and `np.take(m, idx, axis=0)` on sorted rows of 96 bytes or more, which NumPy and the loop both copy with `memcpy`. x86-64 is not measured.
 
+### Scattering by an integer index: `out[idx] = v` and `np.put`
+
+Not a kernel ([issue 232](https://github.com/sofeikov/hotkernels/issues/232)). Writing through an int64 index goes through NumPy's general indexing machinery even for a one-dimensional array, and `np.put` through a slower loop of its own. Measured first on the Apple M1 Pro with plain C loops called through `ctypes`, 1,048,576 elements and as many positions, best of 41 calls, load average 61 to 80 (CI runners and other sessions on the machine):
+
+| Statement | Positions | NumPy, float64 | C: check, then write | C: check alone |
+|---|---|---|---|---|
+| `out[idx] = v` | in order | 1.11 ms | 0.56 ms | 0.14 ms |
+| `out[idx] = v` | shuffled | 1.51 ms | 1.16 ms | 0.13 ms |
+| `out[idx] = 1.0` | in order | 1.08 ms | 0.46 ms | |
+| `np.put(out, idx, v)` | in order | 2.33 ms | 0.56 ms | |
+| `a.copy()`, for reference | | 0.20 ms | | |
+
+float32 gave the same picture, and `np.put` on float32 takes NumPy 4.0 ms. A copy of the target is 0.20 ms, so writing into a copy and copying it back, the other way not to write before every position is known to be good, costs more than reading the index first (0.13 ms): the binding reads the index whole, then writes. A third design, testing each position as it is written, would write before it knows, and is not allowed. The write loop tests each position again all the same, at no measurable cost on a shuffled index and under a tenth on one in order, because the lock is released around it and another thread may change the index in between; a position out of range then stops the loop and sends the call to NumPy. No assembly was tried: the write loop is two loads and a store per position, and in order it runs at 0.4 ns per position, near the store rate; shuffled, both NumPy and the loop wait on memory.
+
+So the binding has two loops of its own, `scatter_f64` and `scatter_f32`, which move 8- and 4-byte elements as bits and so serve float64, int64 and uint64, and float32, int32 and uint32 ([delivery-design.md](delivery-design.md#which-hook-serves-which-kernel)). `uv run delivery time --only scatter` on the Apple M1 Pro, load average 10.8 to 11.7, two runs:
+
+| Statement | Elements | 16 | 4,096 | 1,048,576 |
+|---|---|---|---|---|
+| `x[idx] = v`, positions in order | float64 | 1.88x | 2.85x | 1.87x to 2.08x |
+| `x[idx] = v`, shuffled | float64 | 1.87x | 2.12x | 1.16x to 1.37x |
+| `x[idx] = 1.0`, in order | float64 | 4.05x | 2.41x | 2.34x to 2.42x |
+| `np.put(x, idx, v)`, in order | float64 | 1.62x | 4.95x | 4.51x to 4.72x |
+| `x[idx] = v`, shuffled | float32 | 1.88x | 2.34x | 1.35x |
+| `x[idx] = v`, in order | int64 | 1.88x | 2.65x | 2.10x to 2.16x |
+
+The price is paid by a call with a negative or out-of-range position, which the binding leaves to NumPy after reading the index up to the block of 256 positions that holds it. With the bad position last, at a million positions, NumPy's 1.19 to 1.22 ms became 1.35 to 1.50 ms (14% and 23% more in two runs); with it first the cost is a few nanoseconds. x86-64 is not measured.
+
 ## Where the result is narrower than the number
 
 The second item is about the reference and holds on every architecture. The others describe the ARM64 kernels and do not arise on x86-64, which has its own, listed after them.

@@ -3159,6 +3159,368 @@ def maskfill_cases() -> Iterator[Case]:
                    partial(function, 1.5), None)
 
 
+# Element types of the scatter cases, and the loop that takes each. The loops
+# move bits, so the integer types of each width go to the float loop of that
+# width. uint8 and int16 have none.
+_SCATTER_LOOPS = {"f64": "scatter_f64", "f32": "scatter_f32", "i64": "scatter_f64", "i32": "scatter_f32",
+                  "u64": "scatter_f64", "u32": "scatter_f32", "u8": None, "i16": None}
+# The element types of the sweep over sizes, kinds of index and values.
+_SCATTER_SWEPT = ("f64", "f32", "i64", "i32")
+# Target sizes of that sweep: the smallest, a few small ones, and either side
+# of the 8,192 positions from which the loops release the interpreter lock.
+SCATTER_SIZES = (1, 2, 7, 16, 100, 1000, 8191, 8192, 8193, 20000)
+# Value classes the sweep writes, by NumPy's kind letter of the element type:
+# bits a loop could lose (a NaN's payload, a negative zero, a denormal) and
+# integers at their extremes.
+_SCATTER_CLASSES = {"f": ("random", "nan_some", "denormal", "neg_zero_at"), "i": ("random", "extremes")}
+# A position beyond every target of the cases, and the most negative int64.
+SCATTER_HUGE = 2**62
+SCATTER_MOST_NEGATIVE = -(2**63)
+
+
+def _scatter_rng(n: int, label: str) -> np.random.Generator:
+    """Return a generator that gives the same positions for one size and one kind of index every time.
+
+    Args:
+        n: Size of the target.
+        label: The kind of index, which varies the stream.
+
+    Returns:
+        A seeded generator.
+    """
+    return np.random.default_rng([SEED, n, sum(map(ord, label))])
+
+
+def _drawn_positions(label: str, n: int, m: int) -> np.ndarray:
+    """Return m positions from 0 to n - 1 drawn with repeats, as np.intp.
+
+    Args:
+        label: The kind of index, which varies the stream.
+        n: Size of the target.
+        m: Number of positions.
+
+    Returns:
+        The index.
+    """
+    return _scatter_rng(n, label).integers(0, n, m).astype(np.intp)
+
+
+# Kinds of index whose every position is in range, as (label, maker of the
+# positions for a target of n elements): in order, back to front, shuffled,
+# drawn with repeats, all at one place (only the last write may stay), fewer
+# and more positions than elements, and none.
+_GOOD_INDICES: tuple[tuple[str, Callable[[int], np.ndarray]], ...] = (
+    ("idx in order", lambda n: np.arange(n, dtype=np.intp)),
+    ("idx back to front", lambda n: np.arange(n, dtype=np.intp)[::-1].copy()),
+    ("idx shuffled", lambda n: _scatter_rng(n, "shuffled").permutation(n).astype(np.intp)),
+    ("idx with repeats", lambda n: _drawn_positions("repeats", n, n)),
+    ("idx all one position", lambda n: np.full(n, n // 2, np.intp)),
+    ("idx fewer than n", lambda n: _drawn_positions("fewer", n, max(n // 3, 1))),
+    ("idx more than n", lambda n: _drawn_positions("more", n, 2 * n + 1)),
+    ("idx empty", lambda n: np.empty(0, np.intp)),
+)
+
+
+def _repeats_index(n: int) -> np.ndarray:
+    """Return the ordinary index of the layout cases: n positions drawn with repeats."""
+    return _drawn_positions("repeats", n, n)
+
+
+def _with_position(n: int, at: int, position: int) -> np.ndarray:
+    """Return the positions 0 to n - 1 in order with one of them replaced.
+
+    Args:
+        n: Size of the target and of the index.
+        at: Which element of the index to replace.
+        position: What to put there.
+
+    Returns:
+        The np.intp index.
+    """
+    index = np.arange(n, dtype=np.intp)
+    index[at] = position
+    return index
+
+
+def _bad_indices(n: int) -> Iterator[tuple[str, Callable[[], np.ndarray], bool]]:
+    """Yield the indices of n positions of which one is negative or out of range: first, in the middle and last.
+
+    NumPy wraps a negative position and refuses one out of range, so every
+    one of these is NumPy's.
+
+    Args:
+        n: Size of the target and of the index.
+
+    Yields:
+        (label, maker of the index, whether the bad position is far out of
+        range). NumPy's np.put with mode='wrap' brings a position into range
+        by adding or subtracting the array's length once per step, which for
+        2**62 or -2**63 on a short array does not finish in any useful time,
+        so such an index is not given to that spelling.
+    """
+    for text, position in (("-1", -1), (f"-{n}", -n), (str(n), n), ("2**62", SCATTER_HUGE),
+                           ("-2**63", SCATTER_MOST_NEGATIVE)):
+        far = abs(position) > n
+        for at in sorted({0, n // 2, n - 1}):
+            yield f"idx[{at}] = {text}", partial(_with_position, n, at, position), far
+
+
+def _assign_at(x, index, value):
+    """Run `x[index] = value` and return `x`."""
+    x[index] = value
+    return x
+
+
+def _put_function(x, index, value):
+    """Run `np.put(x, index, value)` and return `x`."""
+    np.put(x, index, value)
+    return x
+
+
+def _put_method(x, index, value):
+    """Run `x.put(index, value)` and return `x`."""
+    x.put(index, value)
+    return x
+
+
+def _put_keywords(x, index, value):
+    """Run `x.put(indices=index, values=value, mode='raise')` and return `x`."""
+    x.put(indices=index, values=value, mode="raise")
+    return x
+
+
+def _put_clip(x, index, value):
+    """Run `np.put(x, index, value, mode='clip')` and return `x`."""
+    np.put(x, index, value, mode="clip")
+    return x
+
+
+def _put_wrap(x, index, value):
+    """Run `np.put(x, index, value, mode='wrap')` and return `x`."""
+    np.put(x, index, value, mode="wrap")
+    return x
+
+
+def _put_mode_number(x, index, value):
+    """Run `x.put(index, value, 0)`, a mode given as a number, and return `x`."""
+    x.put(index, value, 0)
+    return x
+
+
+# The ways to write a scatter: as text, the function that makes it, and
+# whether it reads its arrays in C order whatever their shapes (np.put) or
+# needs all three one-dimensional (`x[idx] = v`). In range, every mode of
+# np.put writes the same.
+_SCATTERS: tuple[tuple[str, Callable, bool], ...] = (
+    ("x[idx] = v", _assign_at, False),
+    ("np.put(x, idx, v)", _put_function, True),
+    ("x.put(idx, v)", _put_method, True),
+    ("x.put(indices=idx, values=v, mode='raise')", _put_keywords, True),
+    ("np.put(x, idx, v, mode='clip')", _put_clip, True),
+    ("np.put(x, idx, v, mode='wrap')", _put_wrap, True),
+)
+# The two spellings of the sweep: one through each hook.
+_SWEPT_SCATTERS = _SCATTERS[:2]
+
+
+def _scatter_arguments(target: Callable[[], object], index: Callable[[], object],
+                       value: Callable[[int], object]) -> tuple:
+    """Build a target, an index and what to write.
+
+    Args:
+        target: Builds the target.
+        index: Builds the index.
+        value: Builds the values for an index of the given number of
+            elements, or returns a scalar.
+
+    Returns:
+        (target, index, values).
+    """
+    positions = index()
+    return (target(), positions, value(int(np.size(positions))))
+
+
+def _scatter_values(dtype: str, cls: str = judge_cases.RANDOM) -> Callable[[int], np.ndarray]:
+    """Return a maker of m values of a value class, with the class's special element in the middle.
+
+    A positional class has no place for its element in no values, so for
+    m = 0 the maker builds random ones: an empty array either way.
+
+    Args:
+        dtype: Element type, as a spec name.
+        cls: Value class.
+
+    Returns:
+        The maker, taking m.
+    """
+    return lambda m: values(dtype, m, cls if m else judge_cases.RANDOM, m // 2, arg="v")
+
+
+def _scatter_sweep_cases() -> Iterator[Case]:
+    """Yield `x[idx] = v` and `np.put` at every size, with every kind of index in range and every value class,
+    and every spelling with one position negative or out of range."""
+    for dtype in _SCATTER_SWEPT:
+        loop = _SCATTER_LOOPS[dtype]
+        for n in SCATTER_SIZES:
+            target = partial(values, dtype, n)
+            for index_label, index_maker in _GOOD_INDICES:
+                for cls in _SCATTER_CLASSES[np_dtype(dtype).kind]:
+                    make = partial(_scatter_arguments, target, partial(index_maker, n), _scatter_values(dtype, cls))
+                    for spelling, function, _ in _SWEPT_SCATTERS:
+                        yield Case("scatter", f"{spelling} {dtype} n={n} {index_label} v={cls}", make, function, loop)
+            for index_label, index_maker, far in _bad_indices(n):
+                make = partial(_scatter_arguments, target, index_maker, _scatter_values(dtype))
+                for spelling, function, _ in _SCATTERS:
+                    if far and function is _put_wrap:
+                        continue
+                    yield Case("scatter", f"{spelling} {dtype} n={n} {index_label}", make, function, None)
+
+
+def _scatter_scalar(value: object, m: int) -> object:
+    """Return `value`, whatever the number of positions `m`: the maker of a scalar to write."""
+    return value
+
+
+def _scatter_scalar_cases() -> Iterator[Case]:
+    """Yield `x[idx] = s` and `np.put(x, idx, s)` with every scalar the masked-assignment cases write.
+
+    The loops take the scalars the maskfill kernels take, by the same
+    conversions, and none for the unsigned types.
+    """
+    for dtype, loop in _SCATTER_LOOPS.items():
+        for n in (16, 20000):
+            for text, value, taken in _FILL_VALUES:
+                make = partial(_scatter_arguments, partial(values, dtype, n), partial(_repeats_index, n),
+                               partial(_scatter_scalar, value))
+                for spelling, function, _ in _SWEPT_SCATTERS:
+                    yield Case("scatter", f"{spelling} with v={text} {dtype} n={n}", make, function,
+                               loop if dtype in taken else None)
+
+
+def _overlapping_values(n: int) -> tuple:
+    """Build a float64 target, an index, and values that are the target's own first elements."""
+    x = values("f64", n)
+    return (x, np.arange(1, n // 2 + 1, dtype=np.intp), x[: n // 2])
+
+
+def _overlapping_index(n: int) -> tuple:
+    """Build an int64 target whose first half is the index, and values to write through it.
+
+    Every position of the index is in range, so the call is NumPy's only for
+    sharing memory with the target.
+    """
+    x = np.arange(n, dtype=np.int64)[::-1].copy()
+    return (x, x[: n // 2], np.arange(n // 2, dtype=np.int64) + n)
+
+
+def _layout_expectation(loop: str | None, variant: Variant, flat: bool, writes: bool) -> str | None:
+    """Say whether a scatter loop takes a call with one array in a variant and the others plain.
+
+    Args:
+        loop: The loop for the target's element type, or None.
+        variant: How the one array is laid out.
+        flat: Whether the spelling is np.put's, which takes two dimensions.
+        writes: Whether the array is the target, which must be writable.
+
+    Returns:
+        The loop, None, or ANY for a wrapper whose own methods decide.
+    """
+    if loop and not variant.predictable:
+        return ANY
+    takes = (variant.plain and variant.name != _MISALIGNED.name and (variant.dims == 1 or flat)
+             and (variant.writeable or not writes))
+    return loop if takes else None
+
+
+def _scatter_type_layout_cases(dtype: str, loop: str | None) -> Iterator[Case]:
+    """Yield the layout, kind, element-type and shape cases of one element type of the target.
+
+    A function of its own so that the makers below close over this type's
+    arrays, not over the last type of a loop.
+
+    Args:
+        dtype: Element type of the target, as a spec name.
+        loop: The loop that takes it, or None.
+
+    Yields:
+        The cases.
+    """
+    n = ORDINARY_N
+    rows = n // COLUMNS
+    same = partial(values, dtype, n)
+    plain_index = partial(_repeats_index, n)
+    plain_values = _scatter_values(dtype)
+    for spelling, function, flat in _SCATTERS:
+        # The target in every layout and kind, written at positions in range of its rows too.
+        for variant in variants_for(dtype, n):
+            if variant.name == "list":
+                continue
+            make = partial(_scatter_arguments, partial(_variant_of, dtype, n, variant, "x"),
+                           partial(_repeats_index, rows), plain_values)
+            yield Case("scatter", f"{spelling} {dtype} x={variant.name}", make, function,
+                       _layout_expectation(loop, variant, flat, True))
+        # The index in every layout and kind.
+        for variant in variants_for("i64", n):
+            make = partial(_scatter_arguments, same, lambda variant=variant: variant.build(plain_index()),
+                           plain_values)
+            yield Case("scatter", f"{spelling} {dtype} idx={variant.name}", make, function,
+                       _layout_expectation(loop, variant, flat, False))
+        # The values in every layout and kind. n is a multiple of
+        # COLUMNS, so the rows variant keeps every value.
+        for variant in variants_for(dtype, n):
+            make = partial(_scatter_arguments, same, plain_index,
+                           lambda m, variant=variant: variant.build(plain_values(m)))
+            yield Case("scatter", f"{spelling} {dtype} v={variant.name}", make, function,
+                       _layout_expectation(loop, variant, flat, False))
+        # Indices of other integer types, which NumPy converts.
+        for index_dtype in ("i32", "u64", "i16", "u8"):
+            make = partial(_scatter_arguments, same,
+                           lambda index_dtype=index_dtype: plain_index().astype(np_dtype(index_dtype)) % 128,
+                           plain_values)
+            yield Case("scatter", f"{spelling} {dtype} idx={index_dtype}", make, function, None)
+        # Values of another element type, which NumPy converts, and of
+        # another number, which NumPy broadcasts, repeats, cuts short or
+        # refuses.
+        other = "f32" if dtype == "f64" else "f64"
+        make = partial(_scatter_arguments, same, plain_index, _scatter_values(other))
+        yield Case("scatter", f"{spelling} {dtype} v={other}", make, function, None)
+        for text, count in (("one value", lambda m: 1), ("half as many values", lambda m: m // 2),
+                            ("one value more", lambda m: m + 1), ("no values", lambda m: 0)):
+            make = partial(_scatter_arguments, same, plain_index,
+                           lambda m, count=count: plain_values(count(m)))
+            yield Case("scatter", f"{spelling} {dtype} {text}", make, function, None)
+        # All three two-dimensional, which np.put reads in C order.
+        make = lambda: (same().reshape(-1, COLUMNS), plain_index().reshape(-1, COLUMNS),
+                        plain_values(n).reshape(-1, COLUMNS))
+        yield Case("scatter", f"{spelling} {dtype} all two-dimensional", make, function, loop if flat else None)
+        # An empty target.
+        make = lambda: (np.empty(0, np_dtype(dtype)), np.empty(0, np.intp), np.empty(0, np_dtype(dtype)))
+        yield Case("scatter", f"{spelling} {dtype} x empty, idx empty", make, function, loop)
+        make = lambda: (np.empty(0, np_dtype(dtype)), np.zeros(1, np.intp), plain_values(1))
+        yield Case("scatter", f"{spelling} {dtype} x empty, idx [0]", make, function, None)
+
+
+def _scatter_layout_cases() -> Iterator[Case]:
+    """Yield the cases about the layout, kind, element type and shape of the target, the index and the values."""
+    for dtype, loop in _SCATTER_LOOPS.items():
+        yield from _scatter_type_layout_cases(dtype, loop)
+    for spelling, function, _ in _SCATTERS:
+        yield Case("scatter", f"{spelling} f64 v is a view of x", partial(_overlapping_values, ORDINARY_N), function,
+                   None)
+        yield Case("scatter", f"{spelling} i64 idx is a view of x", partial(_overlapping_index, ORDINARY_N), function,
+                   None)
+    yield Case("scatter", "x.put(idx, v, 0), the mode as a number",
+               partial(_scatter_arguments, partial(values, "f64", ORDINARY_N), partial(_repeats_index, ORDINARY_N),
+                       _scatter_values("f64")), _put_mode_number, None)
+
+
+def scatter_cases() -> Iterator[Case]:
+    """Yield the cases of `x[idx] = v`, `np.put(x, idx, v)` and `x.put(idx, v)`."""
+    yield from _scatter_sweep_cases()
+    yield from _scatter_scalar_cases()
+    yield from _scatter_layout_cases()
+
+
 # The kernel that takes np.nonzero on a C-ordered boolean matrix.
 NONZERO_2D = "nonzero_2d_bool"
 # Shapes of the boolean matrices of the nonzero cases: no rows or no
@@ -10850,6 +11212,7 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "clip": clip_cases,
     "compress": compress_cases,
     "maskfill": maskfill_cases,
+    "scatter": scatter_cases,
     "nonzero": nonzero_cases,
     "cumsum": partial(cumsum_cases, False),
     "astype": astype_cases,
