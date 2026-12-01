@@ -61,7 +61,7 @@ Whole programs at their large size, fused with `install()` in effect, against pl
 | scikit-learn metrics | 3.50x | 3.56x | 3.19x | 3.24x |
 | Character RNN, small arrays | 0.98x | 1.12x | 0.97x | 1.15x |
 
-Fusion gains where a program is expressions on large arrays. Where a program's gain is single calls, it is `install()`'s, and the fused run keeps it. On small arrays the graph costs more than it saves. All twenty-six programs, the ten from other codebases and what is left are in [what fusion gained]([[ root ]]report/fusion-results/).
+Fusion gains where a program is expressions on large arrays. Where a program's gain is single calls, it is `install()`'s, and the fused run keeps it. On small arrays the graph costs more than it saves. The corpus's programs, the ten from other codebases and what is left are in [what fusion gained]([[ root ]]report/fusion-results/).
 
 ## How it was built, and why you might care
 
