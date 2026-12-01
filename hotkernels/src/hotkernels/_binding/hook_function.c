@@ -24,7 +24,7 @@
 enum {
     F_ARGMAX, F_ARGMIN, F_COUNT_NONZERO, F_SUM, F_HISTOGRAM, F_BINCOUNT, F_ISIN, F_INTERP,
     F_COMPRESS, F_EXTRACT, F_PUTMASK, F_COPYTO, F_WHERE, F_CLIP, F_ANY, F_ROUND, F_AROUND, F_MEDIAN,
-    F_UNIQUE,
+    F_UNIQUE, F_NANMEAN, F_NANVAR, F_NANSTD,
     F_COUNT
 };
 
@@ -2524,6 +2524,184 @@ static PyObject *call_unique(HK_VECTORCALL_PARAMETERS) {
     return functions[F_UNIQUE].original(callable, args, nargsf, kwnames);
 }
 
+// ------------------------------------------------ nanmean, nanvar, nanstd
+//
+// np.nanmean, np.nanvar and np.nanstd are Python code
+// (numpy/lib/_nanfunctions_impl.py). For a float64 array they copy it with
+// +0.0 over every NaN, count the elements that are not NaN, and sum the copy
+// with np.sum, NumPy's pairwise summation over the whole buffer; the mean is
+// that sum divided by the count. np.nanvar then subtracts the mean from the
+// copy, writes +0.0 over the NaNs' places again, squares in place, sums the
+// squares the same way and divides by count - ddof; np.nanstd takes the
+// square root of that. The nanmean_f64 and nanvar_f64 kernels make the same
+// operations in the same order without the copy (their specs say how), so
+// the result is NumPy's bits; the square root here is the C library's, which
+// like np.sqrt is correctly rounded.
+//
+// The copy NumPy sums is a new array: aligned, and laid out as the input is
+// when that is C- or F-contiguous, which its sum then walks in the order of
+// memory as one run. So an input of either layout and of any number of
+// dimensions, aligned or not, is summed in the order of its buffer, which is
+// what the kernels read. Shown for one dimension, C- and F-ordered matrices
+// and C-ordered arrays of three dimensions in docs/nanmean-design.md.
+//
+// A call whose arithmetic NumPy would report is NumPy's: a result that is not
+// finite (an infinity in the input, an overflow, every element NaN, or no
+// more elements than ddof, each with NumPy's warning), and any of the four
+// flags NumPy reports raised by the kernel (a mean or a square that
+// underflows, which np.errstate(under=...) can make an error; a signalling
+// NaN, which the kernel's comparison raises invalid for and NumPy's isnan
+// does not, but whose answer NumPy then gives as quickly).
+
+// Largest ddof, in magnitude, the binding takes: count - ddof is then exact
+// in int64 and in a double. Larger ones are NumPy's.
+#define NAN_DDOF_LIMIT ((long long)1 << 32)
+
+// numpy._NoValue: what NumPy's own code passes for a keyword it leaves at its
+// default, as np.nanstd does for every keyword of its call of np.nanvar. Read
+// when a hook is applied; NULL if NumPy has none.
+static PyObject *numpy_no_value;
+
+// Read numpy._NoValue for the hooks of np.nanmean, np.nanvar and np.nanstd.
+// Takes the function object, which it does not need; raises nothing.
+static void prepare_nan_function(PyObject *object) {
+    (void)object;
+    if (numpy_no_value != NULL) return;
+    PyObject *numpy = PyImport_ImportModule("numpy");
+    numpy_no_value = numpy != NULL ? PyObject_GetAttrString(numpy, "_NoValue") : NULL;
+    Py_XDECREF(numpy);
+    PyErr_Clear();
+}
+
+// True when a keyword was not given or was given as numpy._NoValue.
+static inline bool nan_keyword_unset(PyObject *value) {
+    return value == NULL || (numpy_no_value != NULL && value == numpy_no_value);
+}
+
+// True when `keepdims` leaves the result a scalar: unset or False itself.
+static inline bool nan_keepdims_off(PyObject *keepdims) {
+    return nan_keyword_unset(keepdims) || keepdims == Py_False;
+}
+
+// True when `array` is exactly an ndarray of float64 in native byte order
+// with at least one element, C- or F-contiguous (any number of dimensions,
+// zero included), and `axis` is absent or None, or for a one-dimensional
+// array the Python int 0 or -1, which reduces the same single axis.
+static bool nan_array_taken(PyObject *array, PyObject *axis) {
+    if (!hk_is_plain_array(array)) return false;
+    PyArrayObject *a = (PyArrayObject *)array;
+    if (PyArray_TYPE(a) != NPY_DOUBLE || !PyArray_ISNOTSWAPPED(a) || PyArray_SIZE(a) < 1) return false;
+    if (!PyArray_IS_C_CONTIGUOUS(a) && !PyArray_IS_F_CONTIGUOUS(a)) return false;
+    if (hk_is_absent(axis)) return true;
+    if (PyArray_NDIM(a) != 1 || !PyLong_CheckExact(axis)) return false;
+    int overflow = 0;
+    const long value = PyLong_AsLongAndOverflow(axis, &overflow);
+    return overflow == 0 && (value == 0 || value == -1);
+}
+
+// Read `ddof`: absent means NumPy's default, 0; otherwise a Python int (not a
+// bool, not a NumPy integer, not a float) of at most NAN_DDOF_LIMIT in
+// magnitude. Returns false for anything else, which is NumPy's.
+static bool nan_ddof(PyObject *value, int64_t *ddof) {
+    if (value == NULL) {
+        *ddof = 0;
+        return true;
+    }
+    if (!PyLong_CheckExact(value)) return false;
+    int overflow = 0;
+    const long long v = PyLong_AsLongLongAndOverflow(value, &overflow);
+    if (overflow != 0 || v < -NAN_DDOF_LIMIT || v > NAN_DDOF_LIMIT) return false;
+    *ddof = (int64_t)v;
+    return true;
+}
+
+// What a nan reduction returns.
+typedef enum { NAN_MEAN, NAN_VAR, NAN_STD } nan_result;
+
+// The kernel on the buffer of `a`, which nan_array_taken accepted: the mean,
+// the variance or its square root, as the np.float64 NumPy returns. NULL with
+// no exception set when the call is NumPy's (see above). The kernels read
+// each element once (nanmean_f64) or twice (nanvar_f64) and touch no Python
+// object, so the lock is released for a large array; a thread that writes the
+// array meanwhile can change the answer, as it can NumPy's, which also reads
+// it with the lock released.
+static HK_NOINLINE PyObject *nan_reduce(PyArrayObject *a, nan_result what, int64_t ddof) {
+    const npy_intp n = PyArray_SIZE(a);
+    const double *data = PyArray_DATA(a);
+    double result;
+    hk_clear_reported_float_flags();
+    {
+        HK_BEGIN_NOGIL(n)
+        result = what == NAN_MEAN ? nanmean_f64(data, (size_t)n) : nanvar_f64(data, (size_t)n, ddof);
+        HK_END_NOGIL
+    }
+    const bool reported = hk_float_flags_reported();
+    hk_clear_reported_float_flags();
+    if (reported || !isfinite(result)) return NULL;
+    if (what == NAN_STD) result = sqrt(result);
+    PyObject *scalar = hk_scalar(NPY_DOUBLE, &result);
+    if (scalar != NULL) hk_take(what == NAN_MEAN ? HK_NANMEAN_F64 : HK_NANVAR_F64);
+    return scalar;
+}
+
+// np.nanmean(a, axis, dtype, out, keepdims, *, where): the array as
+// nan_array_taken says, dtype and out absent or None, keepdims unset or
+// False, where unset. The parameters are NumPy 2.3 to 2.5's.
+static HK_NOINLINE PyObject *try_nanmean(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    enum { A, AXIS, DTYPE, OUT, KEEPDIMS, WHERE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"a", "axis", "dtype", "out", "keepdims", "where"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, WHERE, bound)) return NULL;
+    if (bound[A] == NULL || !nan_array_taken(bound[A], bound[AXIS]) || !hk_is_absent(bound[DTYPE]) ||
+        !hk_is_absent(bound[OUT]) || !nan_keepdims_off(bound[KEEPDIMS]) || !nan_keyword_unset(bound[WHERE])) {
+        return NULL;
+    }
+    return nan_reduce((PyArrayObject *)bound[A], NAN_MEAN, 0);
+}
+
+static PyObject *call_nanmean(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = try_nanmean(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_NANMEAN);
+    return functions[F_NANMEAN].original(callable, args, nargsf, kwnames);
+}
+
+// np.nanvar and np.nanstd(a, axis, dtype, out, ddof, keepdims, *, where,
+// mean, correction): the array as nan_array_taken says, dtype and out absent
+// or None, ddof as nan_ddof says, keepdims unset or False, where, mean and
+// correction unset. The parameters are NumPy 2.3 to 2.5's.
+static HK_NOINLINE PyObject *try_nanvar(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, nan_result what) {
+    enum { A, AXIS, DTYPE, OUT, DDOF, KEEPDIMS, WHERE, MEAN, CORRECTION, PARAMETERS };
+    static const char *const names[PARAMETERS] = {
+        "a", "axis", "dtype", "out", "ddof", "keepdims", "where", "mean", "correction",
+    };
+    PyObject *bound[PARAMETERS];
+    int64_t ddof;
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, WHERE, bound)) return NULL;
+    if (bound[A] == NULL || !nan_array_taken(bound[A], bound[AXIS]) || !hk_is_absent(bound[DTYPE]) ||
+        !hk_is_absent(bound[OUT]) || !nan_ddof(bound[DDOF], &ddof) || !nan_keepdims_off(bound[KEEPDIMS]) ||
+        !nan_keyword_unset(bound[WHERE]) || !nan_keyword_unset(bound[MEAN]) ||
+        !nan_keyword_unset(bound[CORRECTION])) {
+        return NULL;
+    }
+    return nan_reduce((PyArrayObject *)bound[A], what, ddof);
+}
+
+static PyObject *call_nanvar(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = try_nanvar(args, PyVectorcall_NARGS(nargsf), kwnames, NAN_VAR);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_NANVAR);
+    return functions[F_NANVAR].original(callable, args, nargsf, kwnames);
+}
+
+// A call of np.nanstd passed on is not counted here: NumPy's nanstd calls
+// np.nanvar with the same arguments, whose hook counts it.
+static PyObject *call_nanstd(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = try_nanvar(args, PyVectorcall_NARGS(nargsf), kwnames, NAN_STD);
+    if (result != NULL) return result;
+    return functions[F_NANSTD].original(callable, args, nargsf, kwnames);
+}
+
 // ----------------------------------------------------------------- the hook
 
 static hk_function functions[F_COUNT] = {
@@ -2546,6 +2724,9 @@ static hk_function functions[F_COUNT] = {
     [F_AROUND] = {"around", call_around, NULL, NULL, NULL},
     [F_MEDIAN] = {"median", call_median, NULL, NULL, NULL},
     [F_UNIQUE] = {"unique", call_unique, NULL, NULL, NULL},
+    [F_NANMEAN] = {"nanmean", call_nanmean, prepare_nan_function, NULL, NULL},
+    [F_NANVAR] = {"nanvar", call_nanvar, prepare_nan_function, NULL, NULL},
+    [F_NANSTD] = {"nanstd", call_nanstd, prepare_nan_function, NULL, NULL},
 };
 
 // Return the address of the call pointer inside a callable object, or NULL
@@ -2615,5 +2796,8 @@ hk_hook hk_function_hooks[] = {
     {"function.around", function_apply, function_remove, F_AROUND, false},
     {"function.median", function_apply, function_remove, F_MEDIAN, false},
     {"function.unique", function_apply, function_remove, F_UNIQUE, false},
+    {"function.nanmean", function_apply, function_remove, F_NANMEAN, false},
+    {"function.nanvar", function_apply, function_remove, F_NANVAR, false},
+    {"function.nanstd", function_apply, function_remove, F_NANSTD, false},
     {NULL, NULL, NULL, 0, false},
 };

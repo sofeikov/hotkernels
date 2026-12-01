@@ -25,6 +25,7 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "argsort_f64", "argsort_i64", "argsort_u64",
     "searchsorted_i64", "searchsorted_right_i64", "any_cols_bool", "sum_f32",
     "nonzero_2d_bool", "sum_f64", "isin_i32", "compress_u8", "compress_i16",
+    "nanmean_f64", "nanvar_f64",
     // Served through bottleneck's functions.
     "nanmean_cols_f64", "nanstd_cols_f64", "nanmin_cols_f64", "nanmax_cols_f64",
     // Built into the binding.
@@ -43,7 +44,7 @@ static const char *const HK_OPERATION_NAMES[HK_OPERATION_COUNT] = {
     "nonzero", "cumsum", "astype", "sum", "count_nonzero",
     "histogram", "bincount", "isin", "searchsorted", "interp",
     "where", "accumulate", "reduceat", "any", "round", "median",
-    "unique", "argsort", "ufunc",
+    "unique", "argsort", "ufunc", "nanmean", "nanvar",
     "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax",
 };
 

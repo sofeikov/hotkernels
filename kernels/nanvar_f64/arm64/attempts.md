@@ -18,4 +18,4 @@ The design is `nanmean_f64`'s, twice: NumPy's tree walked with an explicit stack
 - **check:** pass
 - **compare:** significantly faster, 1.095x [1.095 – 1.096]
 - **Kept:** yes
-- **Notes:** 1.11x from 1,024 up (365.2 ns at 1,024, 389.2 us at 1,048,576), 1.03x to 1.08x below. Load average 48.
+- **Notes:** 1.11x from 1,024 up (365.2 ns at 1,024, 389.2 us at 1,048,576), 1.03x to 1.08x below. Load average 48. `uv run judge run nanvar_f64 --unlocked` afterwards, at a load average of 88: 2.26x [2.25 – 2.27] over the naive C overall (2.16x at 16, 2.29x at 4,096, 2.34x at 1,048,576: 1.5 us and 390.0 us) and 30.1x over NumPy.

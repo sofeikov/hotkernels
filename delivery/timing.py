@@ -104,6 +104,9 @@ INT_LO, INT_HI = 2, 7
 # size timed.
 CLIP_I64_MAX_N = 4096
 ROUND_F64_MAX_N = 4096
+# Share of the elements of the timed np.nanmean, np.nanvar and np.nanstd that
+# are NaN: missing values in a series.
+NAN_TIMED_SHARE = 0.1
 # Decimals of the timed np.round: the commonest in the program the second
 # shortlist came from.
 DECIMALS = 2
@@ -605,6 +608,14 @@ def _subtract_scalar(w: np.ndarray) -> None:
     w -= HI
 
 
+def _floats_with_nans(n: int) -> tuple:
+    """Build normally distributed float64 values with a share NAN_TIMED_SHARE of them NaN, at random places."""
+    rng = _rng(n)
+    x = rng.standard_normal(n)
+    x[rng.random(n) < NAN_TIMED_SHARE] = np.nan
+    return (x,)
+
+
 def _floats_and_near_one(n: int) -> tuple:
     """Build float64 values and as many factors within a millionth of one, so that `w *= b` keeps w's size."""
     rng = _rng(n)
@@ -697,6 +708,11 @@ TAKEN: tuple[Timed, ...] = (
     Timed("inplace", "np.divide(w, b, out=w)", "float64", _floats_and_near_one, _divide_out, DIVIDE_IN_PLACE_F64,
           min_n=INPLACE_MIN_N_F64),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
+    Timed("nanmean", "np.nanmean(x)", "float64, 10% NaN", _floats_with_nans, np.nanmean, "nanmean_f64"),
+    Timed("nanvar", "np.nanvar(x)", "float64, 10% NaN", _floats_with_nans, np.nanvar, "nanvar_f64"),
+    Timed("nanvar", "np.nanstd(x)", "float64, 10% NaN", _floats_with_nans, np.nanstd, "nanvar_f64"),
+    Timed("nanvar", "np.nanstd(x, ddof=1)", "float64, 10% NaN", _floats_with_nans,
+          lambda x: np.nanstd(x, ddof=1), "nanvar_f64"),
     Timed("compress", "x[mask]", "float32, half selected", partial(_masked, np.float32, HALF), lambda x, m: x[m], "compress_f32"),
     Timed("compress", "x[mask]", "float64, half selected", partial(_masked, np.float64, HALF), lambda x, m: x[m], "compress_f64"),
     Timed("compress", "x[mask]", "float64, few selected", partial(_masked, np.float64, FEW), lambda x, m: x[m], "compress_f64"),
@@ -841,6 +857,8 @@ LEFT: tuple[Timed, ...] = (
     Timed("clip", "np.clip(x, -0.5, None)", "float64", partial(_floats, np.float64), lambda x: np.clip(x, LO, None), None),
     Timed("round", "np.round(x, 2)", "float32", partial(_floats, np.float32), lambda x: np.round(x, DECIMALS), None),
     Timed("median", "np.median(x)", "float32", partial(_floats, np.float32), np.median, None),
+    Timed("nanmean", "np.nanmean(x)", "float32", partial(_floats, np.float32), np.nanmean, None),
+    Timed("nanvar", "np.nanstd(x)", "float32", partial(_floats, np.float32), np.nanstd, None),
     Timed("inplace", "a + b", "float64", _two_floats, np.add, None),
     Timed("inplace", "w -= 0.5", "float64", partial(_floats, np.float64), _subtract_scalar, None),
     Timed("inplace", "a + b", "float32", _two_float32s, np.add, None),
