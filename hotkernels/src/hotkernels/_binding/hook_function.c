@@ -3161,7 +3161,7 @@ typedef int64_t unique_i64xv __attribute__((vector_size(UNIQUE_SCAN_VECTOR_BYTES
 // mind; fewer elements than a step are read one at a time. The vectors are
 // loaded with memcpy, which the compiler turns into unaligned loads, and a
 // lane is chosen with a mask, which it turns into a select (bsl, vpblendvb).
-static HK_TARGET_KERNEL_LEVEL void unique_range(const int64_t *x, size_t n, int64_t *smallest, int64_t *largest) {
+static HK_TARGET_KERNEL_LEVEL void unique_range(const hk_any_i64 *x, size_t n, int64_t *smallest, int64_t *largest) {
     int64_t lo = x[0], hi = x[0];
     if (n >= UNIQUE_SCAN_STEP) {
         unique_i64xv low[UNIQUE_SCAN_VECTORS], high[UNIQUE_SCAN_VECTORS];
@@ -3216,7 +3216,7 @@ static HK_TARGET_KERNEL_LEVEL void unique_range(const int64_t *x, size_t n, int6
 // found, never make the kernel write outside its buffer.
 static HK_NOINLINE PyObject *unique_values(PyArrayObject *x) {
     const npy_intp n = PyArray_SIZE(x);
-    const int64_t *data = PyArray_DATA(x);
+    const hk_any_i64 *data = PyArray_DATA(x);
     int64_t smallest, largest;
     {
         HK_BEGIN_NOGIL(n)
@@ -3236,7 +3236,8 @@ static HK_NOINLINE PyObject *unique_values(PyArrayObject *x) {
     npy_intp count;
     {
         HK_BEGIN_NOGIL(n)
-        count = (npy_intp)unique_i64(data, table, (size_t)n, smallest, (size_t)span);
+        // The kernel is assembly and reads any address (see hk_any_i64).
+        count = (npy_intp)unique_i64((const int64_t *)data, table, (size_t)n, smallest, (size_t)span);
         HK_END_NOGIL
     }
     PyObject *result = PyArray_SimpleNew(1, &count, PyArray_TYPE(x));
