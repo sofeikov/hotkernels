@@ -48,6 +48,7 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "remainder_f64",
     "take_32", "take_64",
     "scatter_f64", "scatter_f32",
+    "searchsorted_edges_f64", "searchsorted_edges_f32", "searchsorted_edges_i64",
     "ufunc_lane",
 };
 

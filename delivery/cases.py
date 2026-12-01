@@ -5144,6 +5144,46 @@ INT_NEEDLE_CLASSES = ("random", "small", "equal", "extremes")
 # Mirrors INTERP_MAX_POINTS_PER_QUERY in the binding: with more sample points
 # than this per query, np.interp is left to NumPy.
 INTERP_MAX_POINTS_PER_QUERY = 64
+# Mirrors SEARCH_EDGES_MAX_F64, _F32 and _I64 in the binding: on ARM64 a
+# search of a sorted array of at most this many elements is answered by the
+# count over a short array named beside it, for either side, rather than by
+# the kernel.
+SEARCH_EDGES = {
+    "searchsorted_f64": ("searchsorted_edges_f64", 15),
+    "searchsorted_right_f64": ("searchsorted_edges_f64", 15),
+    "searchsorted_f32": ("searchsorted_edges_f32", 10),
+    "searchsorted_right_f32": ("searchsorted_edges_f32", 10),
+    "searchsorted_i64": ("searchsorted_edges_i64", 12),
+    "searchsorted_right_i64": ("searchsorted_edges_i64", 12),
+}
+# Lengths of the sorted array for the cases of the counts over a short array:
+# every length up to 17, which passes each element type's limit, and longer
+# ones up to 64, which the kernels take.
+EDGE_TABLE_SIZES = (*range(18), 20, 24, 32, 48, 64)
+# Numbers of needles for those cases: either side of the 8 needles the
+# float64 and int64 counts take at once and the 16 of the float32 count, and
+# many with some left over.
+EDGE_NEEDLE_COUNTS = (1, 7, 8, 9, 15, 16, 17, 100)
+# (value class of the sorted array, value class of the needles) for a float
+# search over a short array. "nan_tail" is an array whose last third is NaN,
+# as a sorted array with NaNs is; "hits" are needles drawn from the array, so
+# ties with its elements, NaN included; "zeros" mixes -0.0 and +0.0, which
+# NumPy holds equal.
+EDGE_FLOAT_PAIRS = (
+    ("random", "random"), ("random", "hits"), ("random", "nan_some"), ("random", "nan_all"),
+    ("random", "inf_mix"), ("random", "zeros"), ("ties", "hits"), ("inf_mix", "hits"),
+    ("nan_tail", "hits"), ("nan_tail", "nan_some"), ("nan_all", "random"), ("nan_all", "nan_some"),
+    ("zeros", "zeros"), ("zeros", "hits"), ("equal", "hits"),
+)
+# The same for an int64 search: ordinary values, a few repeated values, one
+# value, and the type's minimum and maximum with zero between.
+EDGE_INT_PAIRS = (
+    ("random", "random"), ("random", "hits"), ("small", "hits"), ("small", "small"),
+    ("equal", "hits"), ("extremes", "hits"), ("extremes", "extremes"),
+)
+# Length of the sorted array in the cases of the counts that vary the
+# spelling or the layout: short enough for every element type's count.
+EDGE_SPELLING_N = 7
 
 
 def _table(n: int, cls: str = judge_cases.RANDOM, dtype: str = "f64") -> np.ndarray:
@@ -5258,7 +5298,8 @@ def _search_grid_cases(text: str, search: Callable, kernel: str) -> Iterator[Cas
         pairs += [(table_class, needle_class) for table_class in TABLE_CLASSES[1:] for needle_class in ("random", "hits")]
         for table_class, needle_class in pairs:
             yield Case("searchsorted", f"{text} a={table_class} n={n} v={needle_class} needles={count}",
-                       partial(_search_arguments, n, table_class, count, needle_class), search, kernel)
+                       partial(_search_arguments, n, table_class, count, needle_class), search,
+                       _search_taker(kernel, n))
     # The long arrays get needles with NaNs among them, and needles that are
     # elements, so that the path for long arrays is seen to compare the right
     # way through the binding as well as in the judge, which draws needles
@@ -5272,12 +5313,158 @@ def _search_grid_cases(text: str, search: Callable, kernel: str) -> Iterator[Cas
                        partial(_search_arguments, n, table_class, count, needle_class), search, kernel)
 
 
+def _search_taker(kernel: str | None, n: int) -> str | None:
+    """Name what takes a search that would reach `kernel`, given the length of the sorted array.
+
+    Args:
+        kernel: One of the six search kernels, another kernel, or None.
+        n: Element count of the sorted array.
+
+    Returns:
+        On ARM64, the count over a short array (SEARCH_EDGES) when `kernel`
+        is a search kernel and n is at most its limit; otherwise `kernel`.
+    """
+    if ON_ARM64 and kernel in SEARCH_EDGES and n <= SEARCH_EDGES[kernel][1]:
+        return SEARCH_EDGES[kernel][0]
+    return kernel
+
+
 def searchsorted_cases() -> Iterator[Case]:
     """Yield the cases of `searchsorted`: float64, float64 with float32 needles, float32 and int64, for both sides."""
     yield from searchsorted_float_cases()
     yield from searchsorted_f32_needle_cases()
     yield from searchsorted_float32_cases()
     yield from searchsorted_int_cases()
+    yield from searchsorted_edge_cases()
+
+
+# Element types of the searches over a short array: (name in the case
+# labels, spec name of the sorted array, spec name of the needles, left
+# kernel, right kernel). float64 is also searched with float32 needles, which
+# the binding converts to float64.
+EDGE_SEARCH_TYPES = (
+    ("float64", "f64", "f64", "searchsorted_f64", "searchsorted_right_f64"),
+    ("float64 v32", "f64", "f32", "searchsorted_f64", "searchsorted_right_f64"),
+    ("float32", "f32", "f32", "searchsorted_f32", "searchsorted_right_f32"),
+    ("int64", "i64", "i64", "searchsorted_i64", "searchsorted_right_i64"),
+)
+
+
+def _edge_arguments(n: int, table_class: str, count: int, needle_class: str, table_type: str,
+                    needle_type: str) -> tuple:
+    """Build a short sorted array and needles for a case of the counts over a short array.
+
+    Args:
+        n: Length of the sorted array.
+        table_class: Value class of the sorted array, or "nan_tail" for
+            random values with the last third NaN.
+        count: Number of needles.
+        needle_class: Value class of the needles, or "hits" for needles taken
+            from the array itself.
+        table_type: Spec name of the sorted array's element type.
+        needle_type: Spec name of the needles' element type. float32 needles
+            against a float64 array are searched in float64, so the array
+            then holds float32 values, and needles taken from it equal its
+            elements after NumPy converts them.
+
+    Returns:
+        (sorted array, needles).
+    """
+    table = _table(n, "random" if table_class == "nan_tail" else table_class, table_type)
+    if table_class == "nan_tail":
+        table[n - (n + 2) // 3:] = np.nan
+    if needle_type != table_type:
+        table = table.astype(np.float32).astype(np.float64)
+    if needle_class == "hits":
+        return table, _hits(table, count).astype(np_dtype(needle_type))
+    return table, values(needle_type, count, needle_class, arg="v")
+
+
+def _edge_spellings(table_type: str, needle_type: str, left: str | None, right: str | None) -> list[tuple]:
+    """List the spellings that reach a search over a short array, with what takes each.
+
+    Args:
+        table_type: Spec name of the sorted array's element type.
+        needle_type: Spec name of the needles' element type.
+        left: What takes a left search of the array: a count, a kernel or None.
+        right: What takes a right search of it.
+
+    Returns:
+        (the call as a case names it, the call on (sorted array, needles),
+        what takes it) for each spelling.
+    """
+    # One number as the needle: a Python float for float64, which a float32
+    # needle converts to exactly, and the array's own scalar for float32 and
+    # int64.
+    converted = needle_type != table_type
+    one = float if table_type == "f64" else (lambda x: x)
+    spellings = [
+        ("a.searchsorted(v)", lambda a, v: a.searchsorted(v), left),
+        ("a.searchsorted(v, 'right')", lambda a, v: a.searchsorted(v, "right"), right),
+        ("np.searchsorted(a, v.reshape(4, -1), side='right')", lambda a, v: np.searchsorted(a, v.reshape(4, -1), side="right"), right),
+        ("np.digitize(v, a)", lambda a, v: np.digitize(v, a), right),
+        ("np.digitize(v, a, right=True)", lambda a, v: np.digitize(v, a, right=True), left),
+        # Decreasing bins: digitize searches them reversed, which for bins
+        # that are a reversed view is the contiguous array itself.
+        ("np.digitize(v, a[::-1])", lambda a, v: np.digitize(v, a[::-1]), right),
+        ("np.digitize(v, a[::-1], right=True)", lambda a, v: np.digitize(v, a[::-1], right=True), left),
+        # The inner edges against one column of a C-ordered matrix, as
+        # scikit-learn's KBinsDiscretizer searches: strided needles are NumPy's.
+        ("np.searchsorted(a[1:-1], np.stack([v, v], axis=1)[:, 0], side='right')",
+         lambda a, v: np.searchsorted(a[1:-1], np.stack([v, v], axis=1)[:, 0], side="right"), None),
+        ("np.searchsorted(a, v, sorter=np.arange(len(a)))", lambda a, v: np.searchsorted(a, v, sorter=np.arange(len(a))), None),
+        ("np.searchsorted(a, one(v[0]))", lambda a, v: np.searchsorted(a, one(v[0])), left),
+        ("np.searchsorted(a, one(v[0]), side='right')", lambda a, v: np.searchsorted(a, one(v[0]), side="right"), right),
+    ]
+    if not converted:
+        spellings += [
+            ("np.digitize(a, a)", lambda a, v: np.digitize(a, a), right),
+            ("np.digitize(a, a, right=True)", lambda a, v: np.digitize(a, a, right=True), left),
+        ]
+    if table_type == "i64":
+        spellings.append(("np.searchsorted(a, int(v[0]), side='right')", lambda a, v: np.searchsorted(a, int(v[0]), side="right"), right))
+    return spellings
+
+
+def searchsorted_edge_cases() -> Iterator[Case]:
+    """Yield the cases of the counts over a short sorted array, on every element type and both sides.
+
+    Each length in EDGE_TABLE_SIZES, so the counts and the kernels either
+    side of each limit are both seen against NumPy; then the spellings that
+    reach the search, np.digitize among them, one number as the needle, and
+    the layouts of a short array and of its needles.
+    """
+    for label, table_type, needle_type, left, right in EDGE_SEARCH_TYPES:
+        pairs = EDGE_INT_PAIRS if table_type == "i64" else EDGE_FLOAT_PAIRS
+        sides = (("np.searchsorted(a, v)", np.searchsorted, left), ("np.searchsorted(a, v, side='right')", _search_right, right))
+        for (text, search, kernel), n, count, (table_class, needle_class) in itertools.product(
+                sides, EDGE_TABLE_SIZES, EDGE_NEEDLE_COUNTS, pairs):
+            yield Case("searchsorted", f"{text} {label} short a={table_class} n={n} v={needle_class} needles={count}",
+                       partial(_edge_arguments, n, table_class, count, needle_class, table_type, needle_type),
+                       search, _search_taker(kernel, n))
+
+        n, count = EDGE_SPELLING_N, SPELLING_NEEDLES
+        lefts, rights = _search_taker(left, n), _search_taker(right, n)
+        classes = (("random", "random"), ("small", "hits") if table_type == "i64" else ("nan_tail", "nan_some"))
+        for (table_class, needle_class), (text, call, expect) in itertools.product(
+                classes, _edge_spellings(table_type, needle_type, lefts, rights)):
+            yield Case("searchsorted", f"{text} {label} short a={table_class} n={n} v={needle_class} needles={count}",
+                       partial(_edge_arguments, n, table_class, count, needle_class, table_type, needle_type), call, expect)
+
+        # The layouts of the short array, and of the needles against it.
+        short_table = partial(_edge_arguments, n, "random", 0, "random", table_type, needle_type)
+        for variant in variants_for(table_type, n):
+            expect = ANY if variant.name == "list" else _search_layout_expectation(lefts, variant, n, any_shape=False)
+            yield Case("searchsorted", f"np.searchsorted(a, v) {label} short n={n} needles={count} a layout={variant.name}",
+                       lambda variant=variant, short_table=short_table, needle_type=needle_type: (
+                           variant.build(short_table()[0]), values(needle_type, count, arg="v")),
+                       np.searchsorted, expect)
+        for variant in variants_for(needle_type, count):
+            expect = None if variant.name == "list" else _search_layout_expectation(rights, variant, count, any_shape=True)
+            yield Case("searchsorted", f"np.searchsorted(a, v, side='right') {label} short n={n} needles={count} v layout={variant.name}",
+                       lambda variant=variant, short_table=short_table, needle_type=needle_type: (
+                           short_table()[0], variant.build(values(needle_type, count, arg="v"))),
+                       _search_right, expect)
 
 
 def searchsorted_float_cases() -> Iterator[Case]:
@@ -5340,7 +5527,7 @@ def searchsorted_float_cases() -> Iterator[Case]:
         for variant in variants_for("f64", size):
             # A list has no method of its own: NumPy converts it and calls the
             # method of the array it made.
-            expect = ANY if variant.name == "list" else _search_layout_expectation(kernel, variant, size, any_shape=False)
+            expect = ANY if variant.name == "list" else _search_layout_expectation(_search_taker(kernel, size), variant, size, any_shape=False)
             yield Case("searchsorted", f"{text} n={size} needles={count} a layout={variant.name}",
                        lambda size=size, variant=variant: (variant.build(_table(size)), values("f64", count, arg="v")),
                        search, expect)
@@ -5410,10 +5597,12 @@ def searchsorted_f32_needle_cases() -> Iterator[Case]:
         for n, count in itertools.product(TABLE_SIZES, F32_NEEDLE_COUNTS):
             for needle_class in (*NEEDLE_CLASSES, "hits"):
                 yield Case("searchsorted", f"{text} a=random n={n} v32={needle_class} needles={count}",
-                           partial(_f32_search_arguments, n, "random", count, needle_class), search, kernel)
+                           partial(_f32_search_arguments, n, "random", count, needle_class), search,
+                           _search_taker(kernel, n))
             for table_class in TABLE_CLASSES[1:]:
                 yield Case("searchsorted", f"{text} a={table_class} n={n} v32=hits needles={count}",
-                           partial(_f32_search_arguments, n, table_class, count, "hits"), search, kernel)
+                           partial(_f32_search_arguments, n, table_class, count, "hits"), search,
+                           _search_taker(kernel, n))
         for n in (LARGE_TABLE_N, BEYOND_LARGE_TABLE_N):
             for count, (table_class, needle_class) in itertools.product(LARGE_TABLE_NEEDLES, LARGE_TABLE_PAIRS):
                 yield Case("searchsorted", f"{text} a={table_class} n={n} v32={needle_class} needles={count}",
@@ -5548,7 +5737,8 @@ def searchsorted_float32_cases() -> Iterator[Case]:
         large = itertools.product(F32_LARGE_TABLE_SIZES, LARGE_TABLE_NEEDLES, LARGE_TABLE_PAIRS)
         for n, count, (table_class, needle_class) in itertools.chain(grid, large):
             yield Case("searchsorted", f"{text} float32 a={table_class} n={n} v={needle_class} needles={count}",
-                       partial(_f32_table_arguments, n, table_class, count, needle_class), search, expect)
+                       partial(_f32_table_arguments, n, table_class, count, needle_class), search,
+                       _search_taker(expect, n))
         # A signalling NaN needle is not converted, so it is searched as
         # NumPy searches it: a NaN, after everything.
         for table_class in ("random", "nan_some"):
@@ -5613,16 +5803,16 @@ def searchsorted_float32_cases() -> Iterator[Case]:
     for size in F32_TABLE_SIZES:
         arguments = partial(_f32_table_arguments, size, "random", 1, "hits")
         yield Case("searchsorted", f"np.searchsorted(a, v[0]) float32 n={size}", arguments,
-                   lambda a, v: np.searchsorted(a, v[0]), kernel)
+                   lambda a, v: np.searchsorted(a, v[0]), _search_taker(kernel, size))
         yield Case("searchsorted", f"np.searchsorted(a, v[0], side='right') float32 n={size}", arguments,
-                   lambda a, v: np.searchsorted(a, v[0], side="right"), right)
+                   lambda a, v: np.searchsorted(a, v[0], side="right"), _search_taker(right, size))
 
     for (text, search, side_kernel), size in itertools.product(F32_SEARCH_SIDES, (0, *LAYOUT_SIZES)):
         for variant in variants_for("f32", size):
             # A list has no method of its own: NumPy converts it, to float64,
             # and calls the method of the array it made, which the float64
             # kernels may take with the float32 needles converted.
-            expect = ANY if variant.name == "list" else _search_layout_expectation(side_kernel, variant, size, any_shape=False)
+            expect = ANY if variant.name == "list" else _search_layout_expectation(_search_taker(side_kernel, size), variant, size, any_shape=False)
             yield Case("searchsorted", f"{text} float32 n={size} needles={count} a layout={variant.name}",
                        lambda size=size, variant=variant: (variant.build(_table(size, dtype="f32")), values("f32", count, arg="v")),
                        search, expect)
@@ -5663,7 +5853,8 @@ def _int_search_grid_cases(text: str, search: Callable, kernel: str) -> Iterator
     large = itertools.product(INT_LARGE_TABLE_SIZES, INT_LARGE_TABLE_NEEDLES, INT_LARGE_TABLE_PAIRS)
     for n, count, (table_class, needle_class) in itertools.chain(grid, large):
         yield Case("searchsorted", f"{text} int64 a={table_class} n={n} v={needle_class} needles={count}",
-                   partial(_search_arguments, n, table_class, count, needle_class, "i64"), search, kernel)
+                   partial(_search_arguments, n, table_class, count, needle_class, "i64"), search,
+                   _search_taker(kernel, n))
 
 
 def searchsorted_int_cases() -> Iterator[Case]:
@@ -5747,20 +5938,21 @@ def searchsorted_int_cases() -> Iterator[Case]:
     # One needle of each kind the kernels take, at every length of the array.
     for size in INT_TABLE_SIZES:
         arguments = partial(_search_arguments, size, "random", 1, "hits", "i64")
+        left_taker, right_taker = _search_taker(kernel, size), _search_taker(right, size)
         yield Case("searchsorted", f"np.searchsorted(a, v[0]) int64 n={size}", arguments,
-                   lambda a, v: np.searchsorted(a, v[0]), kernel)
+                   lambda a, v: np.searchsorted(a, v[0]), left_taker)
         yield Case("searchsorted", f"np.searchsorted(a, v[0], side='right') int64 n={size}", arguments,
-                   lambda a, v: np.searchsorted(a, v[0], side="right"), right)
+                   lambda a, v: np.searchsorted(a, v[0], side="right"), right_taker)
         yield Case("searchsorted", f"np.searchsorted(a, int(v[0])) int64 n={size}", arguments,
-                   lambda a, v: np.searchsorted(a, int(v[0])), kernel)
+                   lambda a, v: np.searchsorted(a, int(v[0])), left_taker)
         yield Case("searchsorted", f"np.searchsorted(a, int(v[0]), side='right') int64 n={size}", arguments,
-                   lambda a, v: np.searchsorted(a, int(v[0]), side="right"), right)
+                   lambda a, v: np.searchsorted(a, int(v[0]), side="right"), right_taker)
 
     for (text, search, kernel), size in itertools.product(INT_SEARCH_SIDES, (0, *LAYOUT_SIZES)):
         for variant in variants_for("i64", size):
             # A list has no method of its own: NumPy converts it and calls the
             # method of the array it made.
-            expect = ANY if variant.name == "list" else _search_layout_expectation(kernel, variant, size, any_shape=False)
+            expect = ANY if variant.name == "list" else _search_layout_expectation(_search_taker(kernel, size), variant, size, any_shape=False)
             yield Case("searchsorted", f"{text} int64 n={size} needles={count} a layout={variant.name}",
                        lambda size=size, variant=variant: (variant.build(_table(size, dtype="i64")), values("i64", count, arg="v")),
                        search, expect)

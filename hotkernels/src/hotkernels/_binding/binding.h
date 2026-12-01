@@ -53,7 +53,9 @@
 // for gathering by an integer index, where NumPy's loop does not know the
 // size of a row; for writes through an integer index, where NumPy's general
 // indexing machinery is most of a call's cost; and,
-// on ARM64, for float64 adds and subtracts in place, where what decides the
+// on ARM64, for searches of a sorted array of a few elements, where the
+// kernels' binary search is a few unpredictable branches per needle, for
+// float64 adds and subtracts in place, where what decides the
 // speed is which core's cache holds the output, for float64 comparisons,
 // whose NumPy loop is slower than memory, and for float64 `x % c` with a
 // number for c, where NumPy's loop calls the C library's fmod once per
@@ -105,6 +107,9 @@ typedef enum {
     // uint64). In hook_index.c.
     HK_TAKE_32, HK_TAKE_64,
     HK_SCATTER_F64, HK_SCATTER_F32,
+    // np.searchsorted on a sorted array of a few elements, such as bin
+    // edges, answered by counting on ARM64, both sides (hook_method.c).
+    HK_SEARCH_EDGES_F64, HK_SEARCH_EDGES_F32, HK_SEARCH_EDGES_I64,
     // Not a loop of the binding's own: NumPy's inner loops, called directly
     // for elementwise ufunc calls on small arrays (hook_ufunc.c).
     HK_UFUNC_LANE,

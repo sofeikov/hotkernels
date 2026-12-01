@@ -541,6 +541,29 @@ const STATEMENTS = [
         serve: (c) => kernel(c.extra.right ? c.type.right : c.type.k) },
     ],
   },
+  { // hook_method.c search_taker and run_search: on ARM64 a short sorted array is counted, not searched
+    // (SEARCH_EDGES_MAX_F64, _F32 and _I64; docs/search-edges-design.md).
+    family: SEARCH, code: "np.digitize(x, bins)", array: "bins", sizes: false,
+    types: [
+      T("float64", null, { k: "searchsorted_right_f64", edges: "searchsorted_edges_f64" }),
+      T("float32", null, { k: "searchsorted_right_f32", edges: "searchsorted_edges_f32" }),
+      T("int64", null, { k: "searchsorted_right_i64", edges: "searchsorted_edges_i64" }), OTHER,
+    ],
+    typeText: "bins and x are float64, float32 or int64, of one type (float64 bins also take float32 x)",
+    extra: { label: "Bins", options: [
+      { label: "6 edges, Apple Silicon", ok: true, short: true, arm: true },
+      { label: "6 edges, x86-64", ok: true, short: true },
+      { label: "1,000 edges", ok: true },
+    ] },
+    path: [
+      { hook: "method", via: "np.digitize(x, bins) checks that the bins increase, then calls np.searchsorted(bins, x, side='right'), which calls bins.searchsorted(x, side='right'). right=True searches the left side.",
+        checks: (c) => common(c, { layout: "bins is one-dimensional and contiguous", given: ["x is an array of the bins' element type, of any shape; no sorter"] }),
+        // Up to 15 float64, 10 float32 or 12 int64 edges on Apple Silicon: a count of the edges below each value.
+        serve: (c) => (c.extra.short && c.extra.arm
+          ? builtin(c.type.edges, "the edges below each value counted, two or four values at a time, with no branch")
+          : kernel(c.type.k)) },
+    ],
+  },
   { // hook_function.c try_interp.
     family: SEARCH, code: "np.interp(x, xp, fp)", array: "x",
     types: [T("float64", kernel("interp_f64")), OTHER], typeText: "x, xp and fp are float64",

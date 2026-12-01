@@ -138,6 +138,10 @@ ARGSORT_SHUFFLED_SHARE = 100
 # Length of the sorted array in the search statements that hold it fixed while
 # the number of needles grows: the shape of a lookup in a small table.
 SMALL_TABLE = 1000
+# Length of the sorted array in the search statements over bin edges, as
+# np.digitize and pd.cut search them: short enough that on ARM64 the binding
+# counts rather than searches (docs/search-edges-design.md).
+BIN_EDGES = 6
 
 
 @dataclass(frozen=True)
@@ -741,6 +745,11 @@ DECAY, DIVISOR, NEAR_ONE = 0.999, 1.001, 1e-6
 # built: ARM64 only. Elsewhere the statements are timed as calls left to NumPy.
 LESS_F64 = "less_f64" if ON_ARM64 else None
 EQUAL_F64 = "equal_f64" if ON_ARM64 else None
+# The counts of the binding that take a search of a short sorted array, where
+# they are built: ARM64 only. Elsewhere the kernels take those statements.
+EDGES_F64 = "searchsorted_edges_f64" if ON_ARM64 else "searchsorted_right_f64"
+EDGES_F32 = "searchsorted_edges_f32" if ON_ARM64 else "searchsorted_f32"
+EDGES_I64 = "searchsorted_edges_i64" if ON_ARM64 else "searchsorted_right_i64"
 # The number the comparisons with a number compare with: the middle of the
 # timed values' range, so that half the answers are True.
 THRESHOLD = 0.0
@@ -986,6 +995,9 @@ TAKEN: tuple[Timed, ...] = (
     Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float64, as many needles as elements", partial(_search, None), _search_right, "searchsorted_right_f64"),
     Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float64, 1,000 elements", partial(_search, SMALL_TABLE), _search_right, "searchsorted_right_f64"),
     Timed("searchsorted", "np.digitize(x, bins)", "float64, 1,000 bin edges", partial(_search, SMALL_TABLE), _digitize, "searchsorted_right_f64"),
+    Timed("searchsorted", "np.digitize(x, bins)", f"float64, {BIN_EDGES} bin edges", partial(_search, BIN_EDGES), _digitize, EDGES_F64),
+    Timed("searchsorted", "np.searchsorted(a, v)", f"float32, {BIN_EDGES} elements", partial(_f32_search, BIN_EDGES), np.searchsorted, EDGES_F32),
+    Timed("searchsorted", "np.searchsorted(a, v, side='right')", f"int64, {BIN_EDGES} elements", partial(_int_search, BIN_EDGES), _search_right, EDGES_I64),
     Timed("searchsorted", "np.searchsorted(a, v)", "float64, float32 needles, as many needles as elements",
           partial(_search_f32_needles, None), np.searchsorted, "searchsorted_f64"),
     Timed("searchsorted", "np.searchsorted(a, v)", "float64, float32 needles, 1,000 elements",
