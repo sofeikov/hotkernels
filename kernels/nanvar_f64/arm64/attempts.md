@@ -11,3 +11,11 @@ The design is `nanmean_f64`'s, twice: NumPy's tree walked with an explicit stack
 - **compare:** n/a (first version)
 - **Kept:** yes
 - **Notes:** 2.07x the naive C overall (2.03x at 16, 2.06x at 4,096, 2.10x at 1,048,576: 1.6 us and 433.8 us); NumPy's `np.nanvar` from Python 15.3x at 4,096 and 5.23x at 1,048,576. Load average 93.
+
+## 2. The second walk without masks when the mean is finite
+
+- **Idea:** with a finite mean, `x - mean` is NaN exactly where `x` is, and so is its square; every other square is +0.0 or more. `fmaxnm` with +0.0 turns the NaN into +0.0 and leaves the rest, so `fsub`, `fmul`, `fmaxnm`, `fadd` are the whole term: sixteen instructions a vector where the masks took twenty. A mean that is not finite keeps the masked walk, whose NaNs and infinities fmaxnm would change.
+- **check:** pass
+- **compare:** significantly faster, 1.095x [1.095 – 1.096]
+- **Kept:** yes
+- **Notes:** 1.11x from 1,024 up (365.2 ns at 1,024, 389.2 us at 1,048,576), 1.03x to 1.08x below. Load average 48.

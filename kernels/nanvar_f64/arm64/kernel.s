@@ -16,7 +16,11 @@
 // the first walk the same masks, all ones being -1 as an integer, are
 // subtracted from four counters, which so count the numbers. fcmeq is a
 // quiet comparison: it raises invalid for a signalling NaN only, which the
-// binding sends to NumPy.
+// binding sends to NumPy. When the mean is finite the second walk needs no
+// mask: x - mean is NaN only where x is, so is its square, and fmaxnm with
+// +0.0 turns that NaN into +0.0 and leaves every square, +0.0 or more, as it
+// is. A mean that is not finite (an infinity in x, an overflow, no number)
+// takes the masks.
 //
 // NumPy's tree, n = 8m + t:
 //   n < 8        one after another
@@ -99,6 +103,31 @@
     fsub    d1, d1, d25
     fmul    d1, d1, d1
     and     v1.8b, v1.8b, v2.8b
+.endm
+
+// Second walk when the mean is finite: x - mean is then NaN only where x is,
+// and so is its square, which is otherwise +0.0 or more. fmaxnm with +0.0 (in
+// v26) turns that NaN into +0.0 and leaves every other square as it is: one
+// instruction where the mask takes two.
+.macro TERMS3 a, b, c, d
+    fsub    v\a\().2d, v\a\().2d, v25.2d
+    fsub    v\b\().2d, v\b\().2d, v25.2d
+    fsub    v\c\().2d, v\c\().2d, v25.2d
+    fsub    v\d\().2d, v\d\().2d, v25.2d
+    fmul    v\a\().2d, v\a\().2d, v\a\().2d
+    fmul    v\b\().2d, v\b\().2d, v\b\().2d
+    fmul    v\c\().2d, v\c\().2d, v\c\().2d
+    fmul    v\d\().2d, v\d\().2d, v\d\().2d
+    fmaxnm  v\a\().2d, v\a\().2d, v26.2d
+    fmaxnm  v\b\().2d, v\b\().2d, v26.2d
+    fmaxnm  v\c\().2d, v\c\().2d, v26.2d
+    fmaxnm  v\d\().2d, v\d\().2d, v26.2d
+.endm
+
+.macro TERM3
+    fsub    d1, d1, d25
+    fmul    d1, d1, d1
+    fmaxnm  d1, d1, d26
 .endm
 
 // Add the terms of the x7 elements at x6 to d0 one after another. Leaves x6
@@ -219,7 +248,24 @@ Lmean:
     sub     x3, x3, x2
     cmp     x3, #0
     b.le    Lno_freedom
+    // A mean that is not finite (all exponent bits set) takes the masks.
+    fmov    x4, d0
+    ubfx    x4, x4, #52, #11
+    cmp     x4, #0x7ff
+    b.eq    Lmasked
+    movi    v26.2d, #0
+    cmp     x1, #LANES
+    b.hs    Lwalk3
+    movi    d0, #0
+    mov     x6, x0
+    mov     x7, x1
+    TAIL    TERM3
+    b       Lvariance
+Lwalk3:
+    WALK    3
+    b       Lvariance
 
+Lmasked:
     cmp     x1, #LANES
     b.hs    Lwalk2
     movi    d0, #0
