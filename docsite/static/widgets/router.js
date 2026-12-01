@@ -236,6 +236,16 @@ const STATEMENTS = [
       slotStage("The hook passes the call on. NumPy's own np.argmax calls the element type's argmax function once per row.", true),
     ],
   },
+  { // hook_function.c call_nanargmax and nanargmax_of: the argmax kernels, whose answer is a NaN exactly when x holds one.
+    family: FIND, code: "np.nanargmax(x)", array: "x", detour: "about 1 ns when a check before the kernel fails; with a NaN, the kernel's read of x up to its first NaN as well",
+    types: [T("float32", kernel("argmax_f32", "counted as nanargmax_f32")), T("float64", kernel("argmax_f64", "counted as nanargmax_f64")), OTHER],
+    typeText: "elements are float32 or float64",
+    extra: { label: "Values", options: [{ label: "no NaN", ok: true }, { label: "a NaN", ok: false }],
+      check: "the element at the kernel's answer is not a NaN: argmax answers the first NaN when there is one, so no separate pass looks for one" },
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["axis left out or None, or 0 or -1 for one dimension; out left out or None; keepdims left out or False"] }) },
+    ],
+  },
   { // hook_function.c try_clip and hk_try_clip; hook_method.c method_clip; below them hook_loop.c HK_CLIP_LOOP.
     family: CLIP, code: "np.clip(x, lo, hi)", array: "x",
     types: [
@@ -324,6 +334,17 @@ const STATEMENTS = [
         checks: (c) => common(c, { layout: "a is in C order, of any number of dimensions: read flattened, or by rows with axis=0", given: [TAKE_INDEX, "axis left out or None, or the number 0 or -a.ndim; out left out or None; mode left out or 'raise'"] }) },
     ],
   },
+  { // hook_function.c call_ix, try_ix and ix_flat.
+    family: GATHER, code: "np.ix_(rows, cols)", array: "rows", detour: "about 1 ns when an argument is not a list, tuple or array; for a list, the read of it up to the first item that is not an int that fits int64",
+    plainText: "each argument is exactly a list, a tuple or an ndarray, not a subclass",
+    types: [T("Python ints", builtin("ix_i64", "then NumPy's own reshape")), T("an integer array", builtin("ix_i64", "then NumPy's own reshape")),
+      T("bools: a mask", null), T("floats", null)],
+    typeText: "each list or tuple holds Python ints that fit int64, each array is of an integer type: a mask is NumPy's to turn into positions",
+    layouts: [{ label: "one-dimensional", ok: true }, { label: "nested, or a matrix", ok: false }],
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "each argument is one-dimensional", given: ["at least one argument and no more than NumPy's 64 dimensions; no keyword"] }) },
+    ],
+  },
   { // hook_function.c try_compress, sharing hook_index.c hk_try_compress; without an axis NumPy flattens x.
     family: MASKS, code: "np.compress(mask, x)", array: "x", types: MASK_TYPES, typeText: MASK_TYPE_TEXT,
     path: [
@@ -362,6 +383,13 @@ const STATEMENTS = [
     path: [
       { hook: "method", via: "np.nonzero(mask) is a Python function that calls mask.nonzero(); np.argwhere calls np.nonzero.",
         checks: (c) => common(c, { layout: NONZERO_LAYOUT, given: ["no arguments reach the method", MASK_CLEAN] }) },
+    ],
+  },
+  { // hook_function.c call_flatnonzero and hook_method.c hk_try_flatnonzero.
+    family: MASKS, code: "np.flatnonzero(mask)", array: "mask",
+    types: [T("bool", kernel("nonzero_bool", "counted as flatnonzero_bool")), OTHER], typeText: "elements are bool",
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask is in C order, of any shape: its ravel is the same bytes", given: ["mask is the only argument", MASK_CLEAN] }) },
     ],
   },
   { // hook_function.c call_where, try_where, where_scalar_for; int64 moves through the float64 kernel as bit patterns.
@@ -409,6 +437,16 @@ const STATEMENTS = [
     path: [
       { hook: "function", skips: true,
         checks: (c) => common(c, { layout: "x has two or more dimensions, is in C order and aligned to its element size", given: ["axis is the number -1 or the last axis's, by position or by name", "dtype and out left out or None; no keepdims, initial or where", "the additions raise no flag NumPy reports (an overflow, infinities of both signs, a signalling NaN): otherwise the result is dropped and NumPy computes it and warns"] }) },
+    ],
+  },
+  { // hook_function.c try_mean and mean_of: the sum kernel and NumPy's division by the count.
+    family: COUNT, code: "np.mean(x)", array: "x",
+    types: [T("float64", kernel("sum_f64", "and one division, counted as mean_f64")), OTHER],
+    typeText: "elements are float64",
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous in C order (any shape) and aligned to 8 bytes", given: [
+        "axis left out or None, or 0 or -1 for one dimension; dtype and out left out or None; keepdims left out or False; no where",
+        "the sum is finite and the mean is not below the smallest normal double: otherwise the result is dropped and NumPy computes it and warns"] }) },
     ],
   },
   { // hook_function.c try_nanmean and nan_reduce.

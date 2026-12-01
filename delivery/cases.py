@@ -3906,7 +3906,9 @@ def nonzero_cases() -> Iterator[Case]:
     spellings = (
         Spelling("mask.nonzero()", lambda m: m.nonzero(), any_shape=False),
         Spelling("np.nonzero(mask)", np.nonzero, any_shape=False, normalises=True),
-        Spelling("np.flatnonzero(mask)", np.flatnonzero, normalises=True),
+        # A function hook of its own takes a clean C-contiguous mask
+        # (flatnonzero_cases); NumPy's ravel and nonzero may reach this kernel.
+        Spelling("np.flatnonzero(mask)", np.flatnonzero, MAYBE),
         Spelling("np.argwhere(mask)", np.argwhere, MAYBE),
         Spelling("np.where(mask)", np.where, any_shape=False),
         Spelling("np.where(mask, 1.0, 0.0)", lambda m: np.where(m, 1.0, 0.0), NEVER),
@@ -12196,6 +12198,364 @@ def take_cases() -> Iterator[Case]:
     yield from _take_layout_cases()
 
 
+# ------------------------------------------ nanargmax, mean, flatnonzero, ix_
+#
+# Calls whose cost on a short array is NumPy's Python around them, answered by
+# function hooks without it (hook_function.c, "calls on short arrays").
+
+# Element types each of the first three serves, and their neighbours, which
+# stay NumPy's.
+NANARGMAX_KERNELS = {"f64": "nanargmax_f64", "f32": "nanargmax_f32"}
+NANARGMAX_NEIGHBOURS = ("i64", "i32")
+MEAN_KERNELS = {"f64": "mean_f64"}
+MEAN_NEIGHBOURS = ("f32", "i64", "bool")
+FLATNONZERO_KERNELS = {"bool": "flatnonzero_bool"}
+FLATNONZERO_NEIGHBOURS = ("u8", "f64", "i64")
+# The shapes of more than one dimension the sweeps reshape an array of a
+# multiple of four elements into: a C-ordered matrix and a cube.
+SHORT_SHAPES = ((-1, 4), (-1, 2, 2))
+# Small arrays at the edges of what the mean takes, as (label, values). A
+# quotient below the smallest normal double from a sum that is not zero is
+# NumPy's, whether or not it is exact; sums that are not finite are NumPy's.
+MEAN_EDGES = (
+    ("one -0.0", (-0.0,)),
+    ("two -0.0", (-0.0, -0.0)),
+    ("-0.0 and 0.0", (-0.0, 0.0)),
+    ("the smallest subnormal", (_DBL_TRUE_MIN,)),
+    ("the smallest subnormal and 0: an inexact half", (_DBL_TRUE_MIN, 0.0)),
+    ("two smallest subnormals: an exact quotient", (_DBL_TRUE_MIN, _DBL_TRUE_MIN)),
+    ("the smallest normal", (_DBL_MIN,)),
+    ("the smallest normal and 0: a subnormal quotient", (_DBL_MIN, 0.0)),
+    ("twice the smallest normal and 0", (2 * _DBL_MIN, 0.0)),
+    ("the largest two: an overflow", (_DBL_MAX, _DBL_MAX)),
+    ("the largest and its negative", (_DBL_MAX, -_DBL_MAX)),
+    ("inf and 1", (np.inf, 1.0)),
+    ("inf and -inf", (np.inf, -np.inf)),
+    ("a NaN", (1.0, np.nan, 2.0)),
+    ("1, 2 and 4: a quotient that rounds", (1.0, 2.0, 4.0)),
+)
+
+
+def _nanargmax_expect(kernel: str, x: np.ndarray) -> str | None:
+    """Say whether the binding takes np.nanargmax of a plain contiguous float array.
+
+    Args:
+        kernel: The kernel row that counts the array's element type.
+        x: The array.
+
+    Returns:
+        `kernel` when the array has an element and no NaN; else None.
+    """
+    return kernel if x.size and not np.isnan(x).any() else None
+
+
+def _mean_expect(x: np.ndarray) -> str | None:
+    """Say whether the binding takes np.mean of a plain C-contiguous aligned float64 array.
+
+    Args:
+        x: The array.
+
+    Returns:
+        "mean_f64" when the array has an element, its sum in NumPy's order
+        is finite, and the quotient is at least the smallest normal double
+        or the sum is zero; else None.
+    """
+    if x.size == 0:
+        return None
+    with np.errstate(all="ignore"):
+        total = np.add.reduce(x.ravel())
+        if not np.isfinite(total):
+            return None
+        mean = total / np.float64(x.size)
+    return None if total != 0 and abs(mean) < _DBL_MIN else "mean_f64"
+
+
+def _mean_errstate(setting: str, x):
+    """Call `np.mean(x)` with every floating-point error set to `setting`.
+
+    Args:
+        setting: A value np.errstate takes, such as "raise" or "warn".
+        x: The array.
+
+    Returns:
+        The mean.
+    """
+    with np.errstate(all=setting):
+        return np.mean(x)
+
+
+def _layout_expect(kernel: str | None, spelling: Spelling, variant: Variant, n: int, aligned_only: bool) -> str | None:
+    """Say whether a function hook of this section takes a call on random values in a layout.
+
+    As `expectation`, but a list, which these hooks never take, and for the
+    mean a misaligned array, which NumPy sums in another order, are NumPy's.
+
+    Args:
+        kernel: The kernel row for the element type, or None.
+        spelling: How the call is written.
+        variant: How the array is laid out.
+        n: Element count.
+        aligned_only: Whether a misaligned array is NumPy's.
+
+    Returns:
+        The kernel row's name, None, or ANY.
+    """
+    if variant.name == "list" or (aligned_only and variant is _MISALIGNED):
+        return None if variant.predictable else ANY
+    return expectation(kernel, spelling, variant, n)
+
+
+def _short_layout_cases(operation: str, kernels: dict[str, str], neighbours: tuple[str, ...],
+                        spellings: tuple[Spelling, ...], aligned_only: bool = False) -> Iterator[Case]:
+    """Yield every spelling on every layout at LAYOUT_SIZES and on an empty array, for an operation of this section.
+
+    Args:
+        operation: Operation name.
+        kernels: Element type (spec name) -> kernel row.
+        neighbours: Element types the operation has no row for.
+        spellings: The ways of writing the call.
+        aligned_only: Whether a misaligned array is NumPy's.
+
+    Yields:
+        The cases. Random values hold no NaN, so every taken spelling takes them.
+    """
+    for dtype in (*kernels, *neighbours):
+        kernel = kernels.get(dtype)
+        for n, spelling in itertools.product(LAYOUT_SIZES, spellings):
+            for variant in variants_for(dtype, n):
+                yield Case(operation, f"{spelling.text} {dtype} n={n} layout={variant.name}",
+                           partial(_built, dtype, n, variant), spelling.call,
+                           _layout_expect(kernel, spelling, variant, n, aligned_only))
+        for spelling in spellings:
+            yield Case(operation, f"{spelling.text} {dtype} n=0", partial(_built, dtype, 0, CONTIGUOUS),
+                       spelling.call, None)
+
+
+def _shaped(maker: Callable[[], np.ndarray], shape: tuple[int, ...]) -> np.ndarray:
+    """Build an array with a maker and reshape it, C-ordered.
+
+    Args:
+        maker: Builds a one-dimensional array.
+        shape: The new shape, with -1 for the length NumPy works out.
+
+    Returns:
+        The reshaped array, its own copy.
+    """
+    return maker().reshape(shape).copy()
+
+
+def nanargmax_cases() -> Iterator[Case]:
+    """Yield the cases of `np.nanargmax`.
+
+    The function hook takes a contiguous float32 or float64 array of any
+    shape with at least one element, with axis absent or None (0 or -1 for
+    one dimension), out absent or None and keepdims unset or False, when the
+    argmax kernel's answer is not a NaN: when the array holds none. Every
+    other call is NumPy's.
+    """
+    for dtype, kernel in NANARGMAX_KERNELS.items():
+        for n, _, label, maker in value_arrays(dtype):
+            yield Case("nanargmax", f"np.nanargmax(x) {dtype} {label}", partial(_made, maker), np.nanargmax,
+                       _nanargmax_expect(kernel, maker()))
+            if n % 4 == 0:
+                for shape in SHORT_SHAPES:
+                    shaped = partial(_shaped, maker, shape)
+                    yield Case("nanargmax", f"np.nanargmax(x) {dtype} shape {shape} {label}",
+                               partial(_made, shaped), np.nanargmax, _nanargmax_expect(kernel, shaped()))
+        for n in (1, 2, 16, 1000, 100003):
+            yield Case("nanargmax", f"np.nanargmax(x) {dtype} n={n} x=signalling and negative NaNs",
+                       partial(_made, partial(unusual_nans, dtype, n)), np.nanargmax, None)
+    spellings = (
+        Spelling("np.nanargmax(x)", np.nanargmax),
+        Spelling("np.nanargmax(a=x)", lambda x: np.nanargmax(a=x)),
+        Spelling("np.nanargmax(x, None)", lambda x: np.nanargmax(x, None)),
+        Spelling("np.nanargmax(x, axis=None)", lambda x: np.nanargmax(x, axis=None)),
+        Spelling("np.nanargmax(x, axis=0)", lambda x: np.nanargmax(x, axis=0), any_shape=False),
+        Spelling("np.nanargmax(x, axis=-1)", lambda x: np.nanargmax(x, axis=-1), any_shape=False),
+        Spelling("np.nanargmax(x, None, None)", lambda x: np.nanargmax(x, None, None)),
+        Spelling("np.nanargmax(x, keepdims=False)", lambda x: np.nanargmax(x, keepdims=False)),
+        Spelling("np.nanargmax(x, keepdims=True)", lambda x: np.nanargmax(x, keepdims=True), NEVER),
+        Spelling("np.nanargmax(x, axis=np.int64(0))", lambda x: np.nanargmax(x, axis=np.int64(0)), NEVER),
+        Spelling("np.nanargmax(x, out=o)", lambda x: np.nanargmax(x, out=np.empty((), np.intp)), NEVER),
+        Spelling("np.nanargmax(x, bogus=1)", lambda x: np.nanargmax(x, bogus=1), NEVER),
+        Spelling("np.nanargmin(x)", np.nanargmin, NEVER),
+    )
+    yield from _short_layout_cases("nanargmax", NANARGMAX_KERNELS, NANARGMAX_NEIGHBOURS, spellings)
+
+
+def mean_cases() -> Iterator[Case]:
+    """Yield the cases of `np.mean`.
+
+    The function hook takes an aligned C-contiguous float64 array of any
+    shape with at least one element, with axis absent or None (0 or -1 for
+    one dimension), dtype and out absent or None, keepdims unset or False and
+    where unset, when the sum is finite and the quotient cannot underflow
+    (_mean_expect). Every other call is NumPy's.
+    """
+    for n, _, label, maker in value_arrays("f64"):
+        yield Case("mean", f"np.mean(x) f64 {label}", partial(_made, maker), np.mean, _mean_expect(maker()))
+        if n % 4 == 0:
+            for shape in SHORT_SHAPES:
+                shaped = partial(_shaped, maker, shape)
+                yield Case("mean", f"np.mean(x) f64 shape {shape} {label}", partial(_made, shaped), np.mean,
+                           _mean_expect(shaped()))
+    for n in (1, 2, 16, 1000, 100003):
+        yield Case("mean", f"np.mean(x) f64 n={n} x=signalling and negative NaNs",
+                   partial(_made, partial(unusual_nans, "f64", n)), np.mean, None)
+    for label, numbers in MEAN_EDGES:
+        x = np.array(numbers, np.float64)
+        expect = _mean_expect(x)
+        yield Case("mean", f"np.mean(x) f64 {label}", partial(_made, x.copy), np.mean, expect)
+        for setting in ("raise", "warn", "ignore"):
+            yield Case("mean", f"np.errstate(all={setting!r}) np.mean(x) f64 {label}", partial(_made, x.copy),
+                       partial(_mean_errstate, setting), expect)
+    spellings = (
+        Spelling("np.mean(x)", np.mean),
+        Spelling("np.mean(a=x)", lambda x: np.mean(a=x)),
+        Spelling("np.mean(x, None)", lambda x: np.mean(x, None)),
+        Spelling("np.mean(x, axis=None)", lambda x: np.mean(x, axis=None)),
+        Spelling("np.mean(x, axis=0)", lambda x: np.mean(x, axis=0), any_shape=False),
+        Spelling("np.mean(x, axis=-1)", lambda x: np.mean(x, axis=-1), any_shape=False),
+        Spelling("np.mean(x, None, None, None)", lambda x: np.mean(x, None, None, None)),
+        Spelling("np.mean(x, keepdims=False)", lambda x: np.mean(x, keepdims=False)),
+        Spelling("np.mean(x, keepdims=True)", lambda x: np.mean(x, keepdims=True), NEVER),
+        Spelling("np.mean(x, dtype=np.float64)", lambda x: np.mean(x, dtype=np.float64), NEVER),
+        Spelling("np.mean(x, out=o)", lambda x: np.mean(x, out=np.empty((), np.float64)), NEVER),
+        Spelling("np.mean(x, where=True)", lambda x: np.mean(x, where=True), NEVER),
+        Spelling("np.mean(x, axis=(0,))", lambda x: np.mean(x, axis=(0,)), NEVER),
+        Spelling("np.mean(x, bogus=1)", lambda x: np.mean(x, bogus=1), NEVER),
+        Spelling("x.mean()", lambda x: x.mean(), NEVER),
+        Spelling("np.average(x)", np.average, NEVER),
+    )
+    yield from _short_layout_cases("mean", MEAN_KERNELS, MEAN_NEIGHBOURS, spellings, aligned_only=True)
+
+
+def flatnonzero_cases() -> Iterator[Case]:
+    """Yield the cases of `np.flatnonzero`.
+
+    The function hook takes a C-contiguous boolean array of any shape, the
+    empty one included, whose bytes are all 0 or 1. Every other call is
+    NumPy's, which ravels it and calls its nonzero method.
+    """
+    for n, _, label, maker in value_arrays("bool"):
+        yield Case("flatnonzero", f"np.flatnonzero(m) bool {label}", partial(_made, maker), np.flatnonzero,
+                   "flatnonzero_bool")
+        if n % 4 == 0:
+            for shape in SHORT_SHAPES:
+                yield Case("flatnonzero", f"np.flatnonzero(m) bool shape {shape} {label}",
+                           partial(_made, partial(_shaped, maker, shape)), np.flatnonzero, "flatnonzero_bool")
+    for n in LAYOUT_SIZES:
+        for byte in BAD_MASK_BYTES:
+            yield Case("flatnonzero", f"np.flatnonzero(m) n={n} mask bytes are {byte}",
+                       lambda n=n, byte=byte: (_bad_mask(n, byte),), np.flatnonzero, None)
+    spellings = (
+        Spelling("np.flatnonzero(m)", np.flatnonzero),
+        Spelling("np.flatnonzero(a=m)", lambda m: np.flatnonzero(a=m), NEVER),
+        Spelling("np.nonzero(np.ravel(m))[0]", lambda m: np.nonzero(np.ravel(m))[0], NEVER),
+    )
+    for case in _short_layout_cases("flatnonzero", FLATNONZERO_KERNELS, FLATNONZERO_NEIGHBOURS, spellings):
+        # The empty mask is taken: the binding's nonzero answers it.
+        empty = case.label == "np.flatnonzero(m) bool n=0"
+        yield replace(case, expect="flatnonzero_bool") if empty else case
+
+
+def _ix_seen(*sequences) -> tuple:
+    """Call `np.ix_` and return what a caller could see of its arrays.
+
+    `describe` compares an array's type, element type, shape, a few flags and
+    bytes; a caller can also see its strides, whether it owns its data and
+    whether it is a view, and index with the mesh.
+
+    Args:
+        *sequences: The arguments of np.ix_.
+
+    Returns:
+        The mesh, each array's strides, whether each owns its data and
+        whether each has a base.
+    """
+    mesh = np.ix_(*sequences)
+    return mesh, [a.strides for a in mesh], [a.flags.owndata for a in mesh], [a.base is None for a in mesh]
+
+
+def _ix_indexed(a: np.ndarray, *sequences) -> np.ndarray:
+    """Return `a[np.ix_(*sequences)]`, the call ix_ is made for."""
+    return a[np.ix_(*sequences)]
+
+
+def _ix_arguments(*makers: Callable[[], object]) -> tuple:
+    """Build the arguments of an ix_ case, each afresh.
+
+    Args:
+        *makers: Each builds one argument.
+
+    Returns:
+        The arguments.
+    """
+    return tuple(make() for make in makers)
+
+
+class _ListSubclass(list):
+    """A do-nothing subclass of list. The binding must leave it to NumPy."""
+
+
+# The arguments of the ix_ cases, as (label, makers, whether the binding takes
+# the call). Lists and tuples of Python ints that fit int64, empty ones, and
+# one-dimensional integer arrays of any layout are taken; masks, other
+# element types, nested sequences, NumPy integers, ints beyond int64 and
+# subclasses are NumPy's.
+IX_ARGUMENTS: tuple[tuple[str, tuple[Callable[[], object], ...], bool], ...] = (
+    ("a list of 17 and a list of 11", (lambda: list(range(17)), lambda: list(range(11))), True),
+    ("one list", (lambda: [3, 1, 2],), True),
+    ("lists out of order with repeats and negatives", (lambda: [5, -1, 5, 0], lambda: [-3, 2]), True),
+    ("three lists", (lambda: [0, 1], lambda: [2], lambda: [4, 3, 2]), True),
+    ("a tuple and a list", (lambda: (1, 2, 3), lambda: [0]), True),
+    ("an empty list", (lambda: [], lambda: [1, 2]), True),
+    ("an empty tuple alone", (lambda: (),), True),
+    ("the extremes of int64", (lambda: [-2**63, 2**63 - 1], lambda: [0]), True),
+    ("an int64 array and a list", (lambda: np.arange(4), lambda: [1, 0]), True),
+    ("an int32 array and a uint8 array", (lambda: np.arange(3, dtype=np.int32), lambda: np.arange(2, dtype=np.uint8)),
+     True),
+    ("a strided int64 array", (lambda: np.arange(10)[::3], lambda: [1]), True),
+    ("a reversed int64 array", (lambda: np.arange(5)[::-1], lambda: [1]), True),
+    ("a readonly int64 array", (lambda: _readonly(np.arange(5)), lambda: [1]), True),
+    ("a byteswapped int64 array", (lambda: _byteswapped(np.arange(5)), lambda: [1]), True),
+    ("an empty int64 array", (lambda: np.arange(0), lambda: [1]), True),
+    ("32 lists", tuple((lambda k=k: [k]) for k in range(32)), True),
+    ("64 lists", tuple((lambda k=k: [k, k + 1]) for k in range(64)), True),
+    ("65 lists", tuple((lambda k=k: [k]) for k in range(65)), False),
+    ("no argument", (), False),
+    ("a list of bools", (lambda: [True, False, True], lambda: [1]), False),
+    ("a bool array", (lambda: np.array([True, False, True]), lambda: [1]), False),
+    ("ints and a bool", (lambda: [1, True], lambda: [1]), False),
+    ("a list of floats", (lambda: [1.0, 2.0], lambda: [1]), False),
+    ("a float64 array", (lambda: np.arange(3.0), lambda: [1]), False),
+    ("a list of np.int64", (lambda: [np.int64(1), np.int64(2)], lambda: [1]), False),
+    ("2**63 in a list", (lambda: [2**63, 1], lambda: [0]), False),
+    ("-2**63 - 1 in a list", (lambda: [-2**63 - 1], lambda: [0]), False),
+    ("2**64 in a list", (lambda: [2**64], lambda: [0]), False),
+    ("a nested list", (lambda: [[1, 2], [3, 4]], lambda: [0]), False),
+    ("a matrix", (lambda: np.arange(4).reshape(2, 2), lambda: [0]), False),
+    ("a zero-dimensional array", (lambda: np.array(3), lambda: [0]), False),
+    ("a range", (lambda: range(3), lambda: [0]), False),
+    ("a list subclass", (lambda: _ListSubclass([1, 2]), lambda: [0]), False),
+    ("an ndarray subclass", (lambda: np.arange(3).view(_Subclass), lambda: [0]), False),
+    ("a string", (lambda: "ab", lambda: [0]), False),
+)
+
+
+def ix_cases() -> Iterator[Case]:
+    """Yield the cases of `np.ix_`, alone and indexing a matrix, as IX_ARGUMENTS says."""
+    for label, makers, taken in IX_ARGUMENTS:
+        make = partial(_ix_arguments, *makers)
+        yield Case("ix_", f"np.ix_ of {label}", make, _ix_seen, "ix_i64" if taken else None)
+    matrix = partial(np.arange, 17 * 11 * 1.0)
+    yield Case("ix_", "a[np.ix_(rows, cols)] of a 17 x 11 matrix",
+               partial(_ix_arguments, lambda: matrix().reshape(17, 11), lambda: [16, 0, 3], lambda: [10, 2]),
+               _ix_indexed, "ix_i64")
+    yield Case("ix_", "np.ix_(rows, cols=...) by keyword",
+               partial(_ix_arguments, lambda: [1, 2]), lambda r: np.ix_(r, cols=[1]), None)
+
+
 # Every operation that has a hook, with its exact cases.
 OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "argmax": partial(argext_cases, "argmax"),
@@ -12235,6 +12595,10 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "lexsort": lexsort_cases,
     "ufunc": ufunc_cases,
     "take": take_cases,
+    "nanargmax": nanargmax_cases,
+    "mean": mean_cases,
+    "flatnonzero": flatnonzero_cases,
+    "ix_": ix_cases,
 }
 
 # Operations that have kernels which are not bit-identical to NumPy, with the

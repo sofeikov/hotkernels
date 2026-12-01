@@ -25,6 +25,7 @@ enum {
     F_ARGMAX, F_ARGMIN, F_COUNT_NONZERO, F_SUM, F_HISTOGRAM, F_BINCOUNT, F_ISIN, F_INTERP,
     F_COMPRESS, F_EXTRACT, F_PUTMASK, F_COPYTO, F_WHERE, F_CLIP, F_ANY, F_ROUND, F_AROUND, F_MEDIAN,
     F_QUANTILE, F_PERCENTILE, F_UNIQUE, F_SORT, F_NANMEAN, F_NANVAR, F_NANSTD,
+    F_NANARGMAX, F_MEAN, F_FLATNONZERO, F_IX,
     F_COUNT
 };
 
@@ -3911,6 +3912,274 @@ static PyObject *call_nanstd(HK_VECTORCALL_PARAMETERS) {
     return functions[F_NANSTD].original(callable, args, nargsf, kwnames);
 }
 
+// ------------------------------------------------- calls on short arrays
+//
+// Four functions whose cost on a short array is NumPy's Python code around a
+// call the binding can already answer, or answer without a loop worth a
+// kernel (issue 278): np.nanargmax, np.mean, np.flatnonzero and np.ix_. Each
+// takes only what it can answer with NumPy's bits and hands every other call
+// to NumPy as it came. The fifth function of the issue, np.partition, has no
+// hook. See docs/delivery-design.md, "Calling the kernel above NumPy's
+// wrapper".
+
+// True when an axis asks for every element of an array of `ndim`
+// dimensions: absent or None, or for one dimension the Python int 0 or -1.
+static bool axis_is_whole(PyObject *axis, int ndim) {
+    if (hk_is_absent(axis)) return true;
+    if (ndim != 1 || !PyLong_CheckExact(axis)) return false;
+    int overflow = 0;
+    const long value = PyLong_AsLongAndOverflow(axis, &overflow);
+    return overflow == 0 && (value == 0 || value == -1);
+}
+
+// np.nanargmax(a) is NumPy's Python: _replace_nan copies the array and puts
+// -inf where np.isnan finds a NaN, np.all and np.any test for a slice of
+// NaN only, and np.argmax runs on the copy. Without a NaN the copy is the
+// array, nothing raises, and the answer is np.argmax's on the array itself.
+// The argmax kernels give NumPy's argmax, which is the index of the first NaN
+// when there is one. So the element at the kernel's answer is a NaN exactly
+// when the array holds one, and then the call is NumPy's, which answers it
+// or raises "All-NaN slice encountered": no separate pass looks for a NaN.
+// The test of that element is a quiet comparison: it raises no flag for a
+// quiet NaN, and the flags a signalling one raised in the kernel or here
+// are cleared before NumPy runs. The result is the np.intp NumPy returns.
+static HK_NOINLINE PyObject *nanargmax_of(PyArrayObject *a) {
+    const npy_intp n = PyArray_SIZE(a);
+    // NumPy raises for an empty array; the kernels never see n = 0.
+    if (n < 1) return NULL;
+    npy_intp index;
+    bool nan;
+    hk_kernel row;
+    // The interpreter lock stays held, as for np.argmax (hk_try_argext).
+    if (PyArray_TYPE(a) == NPY_DOUBLE) {
+        const hk_any_f64 *x = PyArray_DATA(a);
+        index = (npy_intp)argmax_f64(PyArray_DATA(a), (size_t)n);
+        nan = x[index] != x[index];
+        row = HK_NANARGMAX_F64;
+    } else {
+        const hk_any_f32 *x = PyArray_DATA(a);
+        index = (npy_intp)argmax_f32(PyArray_DATA(a), (size_t)n);
+        nan = x[index] != x[index];
+        row = HK_NANARGMAX_F32;
+    }
+    if (nan) {
+        hk_clear_reported_float_flags();
+        return NULL;
+    }
+    PyObject *result = hk_scalar(NPY_INTP, &index);
+    if (result != NULL) hk_take(row);
+    return result;
+}
+
+// np.nanargmax(a, axis, out, *, keepdims): a contiguous float32 or float64
+// array (hk_is_flat), the axis as axis_is_whole says, out absent or None,
+// keepdims unset or False. The parameters are NumPy 2.3 to 2.5's.
+static HK_NOINLINE PyObject *try_nanargmax(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    enum { A, AXIS, OUT, KEEPDIMS, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"a", "axis", "out", "keepdims"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, KEEPDIMS, bound)) return NULL;
+    PyObject *a = bound[A];
+    if (a == NULL || !(hk_is_flat(a, NPY_DOUBLE) || hk_is_flat(a, NPY_FLOAT))) return NULL;
+    if (!axis_is_whole(bound[AXIS], PyArray_NDIM((PyArrayObject *)a)) || !hk_is_absent(bound[OUT]) ||
+        !nan_keepdims_off(bound[KEEPDIMS])) {
+        return NULL;
+    }
+    return nanargmax_of((PyArrayObject *)a);
+}
+
+// Every call not taken is counted here. NumPy's function then calls
+// np.argmax, whose hooks count or take that call as their own.
+static PyObject *call_nanargmax(HK_VECTORCALL_PARAMETERS) {
+    const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    if (nargs >= 1 ? hk_is_plain_array(args[0]) : kwnames != NULL) {
+        PyObject *result = try_nanargmax(args, nargs, kwnames);
+        if (result != NULL) return result;
+    }
+    hk_pass(HK_OP_NANARGMAX);
+    return functions[F_NANARGMAX].original(callable, args, nargsf, kwnames);
+}
+
+// np.mean(x) on float64 is NumPy's _methods._mean: the element count as an
+// np.intp, np.add.reduce of the array, and the np.float64 sum divided by the
+// count, `ret.dtype.type(ret / rcount)`. The division is NumPy's scalar
+// arithmetic, which converts the count to a double (exact below 2^53) and
+// divides once. The sum_f64 kernel gives np.add.reduce's bits for an
+// aligned C-contiguous array (try_sum_f64); a C-contiguous array of more
+// dimensions is reduced over its whole buffer as one run, in the same order,
+// which the delivery check's matrices and cubes confirm. So the mean is the
+// kernel's sum divided by the count in C, the same bits.
+//
+// NumPy warns or raises by np.errstate for what its arithmetic reports, so
+// those calls are NumPy's: an empty array ("Mean of empty slice"), a sum
+// that is not finite (a NaN, an infinity, an overflow, each with NumPy's
+// warning and its NaN's bits), and a quotient that may underflow, recognised
+// from the numbers: a magnitude below the smallest normal double from a sum
+// that is not zero. A division of a finite sum by a count of at least one
+// cannot overflow, divide by zero or be invalid. A zero sum divides to a
+// zero of its sign, as in NumPy.
+static HK_NOINLINE PyObject *mean_of(PyArrayObject *a) {
+    const npy_intp n = PyArray_SIZE(a);
+    if (n < 1) return NULL;
+    double total;
+    {
+        HK_BEGIN_NOGIL(n)
+        total = sum_f64(PyArray_DATA(a), (size_t)n);
+        HK_END_NOGIL
+    }
+    hk_clear_reported_float_flags();
+    if (!isfinite(total)) return NULL;
+    double mean = total / (double)n;
+    if (total != 0.0 && fabs(mean) < DBL_MIN) return NULL;
+    // The division may have raised the precision flag, which NumPy leaves
+    // clear; see try_median.
+    hk_clear_float_flags();
+    PyObject *result = hk_scalar(NPY_DOUBLE, &mean);
+    if (result != NULL) hk_take(HK_MEAN_F64);
+    return result;
+}
+
+// np.mean(a, axis, dtype, out, keepdims, *, where): an aligned C-contiguous
+// float64 array of any number of dimensions, the axis as axis_is_whole
+// says, dtype and out absent or None, keepdims unset or False, where unset.
+// An unaligned array is reduced by NumPy in blocks of its buffer, another
+// order (hk_try_sum). The parameters are NumPy 2.3 to 2.5's.
+static HK_NOINLINE PyObject *try_mean(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    enum { A, AXIS, DTYPE, OUT, KEEPDIMS, WHERE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"a", "axis", "dtype", "out", "keepdims", "where"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, WHERE, bound)) return NULL;
+    PyObject *a = bound[A];
+    if (a == NULL || !hk_is_flat(a, NPY_DOUBLE) || !PyArray_ISALIGNED((PyArrayObject *)a)) return NULL;
+    if (!axis_is_whole(bound[AXIS], PyArray_NDIM((PyArrayObject *)a)) || !hk_is_absent(bound[DTYPE]) ||
+        !hk_is_absent(bound[OUT]) || !nan_keepdims_off(bound[KEEPDIMS]) || !nan_keyword_unset(bound[WHERE])) {
+        return NULL;
+    }
+    return mean_of((PyArrayObject *)a);
+}
+
+// Every call not taken is counted here. np.mean on any other element type,
+// and on a float64 array it leaves, is NumPy's. The element type of an array
+// given by position is tested first: most calls of np.mean are on other
+// types or on lists, and those leave after it.
+static PyObject *call_mean(HK_VECTORCALL_PARAMETERS) {
+    const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    if (nargs >= 1 ? hk_is_plain_array(args[0]) && PyArray_TYPE((PyArrayObject *)args[0]) == NPY_DOUBLE
+                   : kwnames != NULL) {
+        PyObject *result = try_mean(args, nargs, kwnames);
+        if (result != NULL) return result;
+    }
+    hk_pass(HK_OP_MEAN);
+    return functions[F_MEAN].original(callable, args, nargsf, kwnames);
+}
+
+// np.flatnonzero(mask) on a C-contiguous boolean array of any number of
+// dimensions: hk_try_flatnonzero. Every call not taken is counted here;
+// NumPy's function then calls mask.nonzero(), whose hook may take it.
+static PyObject *call_flatnonzero(HK_VECTORCALL_PARAMETERS) {
+    if (PyVectorcall_NARGS(nargsf) == 1 && kwnames == NULL && hk_is_flat(args[0], NPY_BOOL)) {
+        PyObject *result = hk_try_flatnonzero(args[0]);
+        if (result != NULL) return result;
+    }
+    hk_pass(HK_OP_FLATNONZERO);
+    return functions[F_FLATNONZERO].original(callable, args, nargsf, kwnames);
+}
+
+// One argument of np.ix_ as the one-dimensional array NumPy's ix_ reshapes,
+// or NULL with no exception set when the call is NumPy's. NumPy's ix_ turns
+// a sequence into an array with np.asarray, which makes a list or tuple of
+// Python ints that all fit int64 an np.intp array, C-contiguous and its own;
+// an empty one is float64 and ix_ casts it to np.intp. An ndarray is used as
+// it is. Taken here: an exact list or tuple whose items are exact Python
+// ints (not bools, which make a mask) that fit int64, read into a new
+// np.intp array, and an exact ndarray of one dimension of an integer type,
+// given back with a new reference. Anything else, a mask among them, is
+// NumPy's.
+static PyArrayObject *ix_flat(PyObject *item) {
+    if (hk_is_plain_array(item)) {
+        PyArrayObject *array = (PyArrayObject *)item;
+        if (PyArray_NDIM(array) != 1 || !PyTypeNum_ISINTEGER(PyArray_TYPE(array))) return NULL;
+        Py_INCREF(item);
+        return array;
+    }
+    if (!PyList_CheckExact(item) && !PyTuple_CheckExact(item)) return NULL;
+    // The items of the list or tuple, as an array of borrowed references.
+    PyObject **items = PySequence_Fast_ITEMS(item);
+    npy_intp n = PySequence_Fast_GET_SIZE(item);
+    PyArrayObject *flat = (PyArrayObject *)PyArray_SimpleNew(1, &n, NPY_INTP);
+    if (flat == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    // A new array, aligned by NumPy's allocator.
+    npy_intp *out = PyArray_DATA(flat);
+    for (npy_intp i = 0; i < n; i++) {
+        int overflow = 0;
+        if (!PyLong_CheckExact(items[i])) {
+            Py_DECREF(flat);
+            return NULL;
+        }
+        const long long value = PyLong_AsLongLongAndOverflow(items[i], &overflow);
+        if (overflow != 0) {
+            Py_DECREF(flat);
+            return NULL;
+        }
+        out[i] = (npy_intp)value;
+    }
+    return flat;
+}
+
+// np.ix_(*sequences): for each argument k of nd, the one-dimensional array
+// ix_flat gives, reshaped by NumPy's own reshape (PyArray_Newshape, which
+// the method `reshape` calls) to length 1 along every axis but k. The
+// results are NumPy's: views of the arrays NumPy's ix_ would have built,
+// with the same shapes, strides, flags and bases. Every element is read
+// here, so the gain is the Python around it: np.asarray, np.issubdtype and
+// the method call, per argument. NULL with no exception set when the call
+// is NumPy's: no argument, more than NumPy's dimensions, or an argument
+// ix_flat leaves.
+static HK_NOINLINE PyObject *try_ix(PyObject *const *args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > NPY_MAXDIMS) return NULL;
+    npy_intp shape[NPY_MAXDIMS];
+    for (Py_ssize_t k = 0; k < nargs; k++) shape[k] = 1;
+    PyArray_Dims dims = {shape, (int)nargs};
+    PyObject *result = PyTuple_New(nargs);
+    if (result == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    for (Py_ssize_t k = 0; k < nargs; k++) {
+        PyArrayObject *flat = ix_flat(args[k]);
+        if (flat == NULL) {
+            Py_DECREF(result);
+            return NULL;
+        }
+        shape[k] = PyArray_DIM(flat, 0);
+        PyObject *view = PyArray_Newshape(flat, &dims, NPY_CORDER);
+        shape[k] = 1;
+        Py_DECREF(flat);
+        if (view == NULL) {
+            PyErr_Clear();
+            Py_DECREF(result);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(result, k, view);
+    }
+    hk_take(HK_IX_I64);
+    return result;
+}
+
+// np.ix_ takes its sequences by position only. Every call not taken is
+// counted here.
+static PyObject *call_ix(HK_VECTORCALL_PARAMETERS) {
+    if (kwnames == NULL) {
+        PyObject *result = try_ix(args, PyVectorcall_NARGS(nargsf));
+        if (result != NULL) return result;
+    }
+    hk_pass(HK_OP_IX);
+    return functions[F_IX].original(callable, args, nargsf, kwnames);
+}
+
 // ----------------------------------------------------------------- the hook
 
 static hk_function functions[F_COUNT] = {
@@ -3939,6 +4208,10 @@ static hk_function functions[F_COUNT] = {
     [F_NANMEAN] = {"nanmean", call_nanmean, prepare_nan_function, NULL, NULL},
     [F_NANVAR] = {"nanvar", call_nanvar, prepare_nan_function, NULL, NULL},
     [F_NANSTD] = {"nanstd", call_nanstd, prepare_nan_function, NULL, NULL},
+    [F_NANARGMAX] = {"nanargmax", call_nanargmax, prepare_nan_function, NULL, NULL},
+    [F_MEAN] = {"mean", call_mean, prepare_nan_function, NULL, NULL},
+    [F_FLATNONZERO] = {"flatnonzero", call_flatnonzero, NULL, NULL, NULL},
+    [F_IX] = {"ix_", call_ix, NULL, NULL, NULL},
 };
 
 // Return the address of the call pointer inside a callable object, or NULL
@@ -4014,5 +4287,9 @@ hk_hook hk_function_hooks[] = {
     {"function.nanmean", function_apply, function_remove, F_NANMEAN, false},
     {"function.nanvar", function_apply, function_remove, F_NANVAR, false},
     {"function.nanstd", function_apply, function_remove, F_NANSTD, false},
+    {"function.nanargmax", function_apply, function_remove, F_NANARGMAX, false},
+    {"function.mean", function_apply, function_remove, F_MEAN, false},
+    {"function.flatnonzero", function_apply, function_remove, F_FLATNONZERO, false},
+    {"function.ix_", function_apply, function_remove, F_IX, false},
     {NULL, NULL, NULL, 0, false},
 };
