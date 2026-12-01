@@ -4,7 +4,8 @@
 // path the call takes: the statement, each hook it meets with the checks that
 // hook makes, the NumPy code that runs between two hooks, and where the call
 // ends: in a kernel, in a loop built into hotkernels, in NumPy's own inner
-// loop called directly, or in NumPy's own code exactly as before.
+// loop or selection called directly, or in NumPy's own code exactly as
+// before.
 //
 // The rules are those of the binding, hotkernels/src/hotkernels/_binding/,
 // and of the table "Which hook serves which kernel" in docs/delivery-design.md.
@@ -65,6 +66,7 @@ const kernel = (name, how = "") => ({ kind: "kernel", name, how });
 const inexactKernel = (name) => ({ kind: "kernel", name, how: "", inexact: true });
 const builtin = (name, how = "") => ({ kind: "builtin", name, how });
 const LANE = { kind: "lane", name: "ufunc_lane" };
+const NUMPY_SELECT = { kind: "select", name: "partition_numpy" };
 
 // An element type the reader can pick: its label, what serves it, and what more it needs.
 const T = (label, serve, more = {}) => ({ label, serve, ...more });
@@ -236,6 +238,16 @@ const STATEMENTS = [
       slotStage("The hook passes the call on. NumPy's own np.argmax calls the element type's argmax function once per row.", true),
     ],
   },
+  { // hook_function.c call_nanargmax and nanargmax_of: the argmax kernels, whose answer is a NaN exactly when x holds one.
+    family: FIND, code: "np.nanargmax(x)", array: "x",
+    types: [T("float32", kernel("argmax_f32", "counted as nanargmax_f32")), T("float64", kernel("argmax_f64", "counted as nanargmax_f64")), OTHER],
+    typeText: "elements are float32 or float64",
+    extra: { label: "Values", options: [{ label: "no NaN", ok: true }, { label: "a NaN", ok: false }],
+      check: "the element at the kernel's answer is not a NaN: argmax answers the first NaN when there is one, so no separate pass looks for one" },
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["axis left out or None, or 0 or -1 for one dimension; out left out or None; keepdims left out or False"] }) },
+    ],
+  },
   { // hook_function.c try_clip and hk_try_clip; hook_method.c method_clip; below them hook_loop.c HK_CLIP_LOOP.
     family: CLIP, code: "np.clip(x, lo, hi)", array: "x",
     types: [
@@ -273,6 +285,16 @@ const STATEMENTS = [
     extra: { label: "Values", options: [{ label: "no NaN", ok: true }, { label: "a NaN", ok: false }], check: "x holds no NaN (it is read once to check)" },
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["the array alone, or with axis=None", "no zero median beside a negative zero, and no overflow in the mean of the two middle elements"] }) },
+    ],
+  },
+  { // hook_function.c call_partition and try_partition: NumPy's own copy and selection, called from C.
+    family: CLIP, code: "np.partition(a, -2, axis=0)", array: "a", anyLayout: true,
+    types: [T("float64", NUMPY_SELECT), T("int64, bool or another number type", NUMPY_SELECT), T("object or a structured type", null)],
+    typeText: "elements are a boolean or number type",
+    extra: { label: "kth", options: [{ label: "-2, in range", ok: true }, { label: "out of range", ok: false }, { label: "a list of two", ok: false }],
+      check: "kth is one Python int in range, and the axis is in range: otherwise NumPy's own call raises its error or takes the list" },
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "any layout: the copy keeps it, as NumPy's .copy(order=\"K\") does", given: ["axis left out, None or a Python int; kind left out or 'introselect'; order left out or None"] }) },
     ],
   },
   { // hook_function.c call_quantile and try_quantile.
@@ -324,6 +346,17 @@ const STATEMENTS = [
         checks: (c) => common(c, { layout: "a is in C order, of any number of dimensions: read flattened, or by rows with axis=0", given: [TAKE_INDEX, "axis left out or None, or the number 0 or -a.ndim; out left out or None; mode left out or 'raise'"] }) },
     ],
   },
+  { // hook_function.c call_ix, try_ix and ix_flat.
+    family: GATHER, code: "np.ix_(rows, cols)", array: "rows",
+    plainText: "each argument is exactly a list, a tuple or an ndarray, not a subclass",
+    types: [T("Python ints", builtin("ix_i64", "then NumPy's own reshape")), T("an integer array", builtin("ix_i64", "then NumPy's own reshape")),
+      T("bools: a mask", null), T("floats", null)],
+    typeText: "each list or tuple holds Python ints that fit int64, each array is of an integer type: a mask is NumPy's to turn into positions",
+    layouts: [{ label: "one-dimensional", ok: true }, { label: "nested, or a matrix", ok: false }],
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "each argument is one-dimensional", given: ["at least one argument and no more than NumPy's 64 dimensions; no keyword"] }) },
+    ],
+  },
   { // hook_function.c try_compress, sharing hook_index.c hk_try_compress; without an axis NumPy flattens x.
     family: MASKS, code: "np.compress(mask, x)", array: "x", types: MASK_TYPES, typeText: MASK_TYPE_TEXT,
     path: [
@@ -362,6 +395,13 @@ const STATEMENTS = [
     path: [
       { hook: "method", via: "np.nonzero(mask) is a Python function that calls mask.nonzero(); np.argwhere calls np.nonzero.",
         checks: (c) => common(c, { layout: NONZERO_LAYOUT, given: ["no arguments reach the method", MASK_CLEAN] }) },
+    ],
+  },
+  { // hook_function.c call_flatnonzero and hook_method.c hk_try_flatnonzero.
+    family: MASKS, code: "np.flatnonzero(mask)", array: "mask",
+    types: [T("bool", kernel("nonzero_bool", "counted as flatnonzero_bool")), OTHER], typeText: "elements are bool",
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask is in C order, of any shape: its ravel is the same bytes", given: ["mask is the only argument", MASK_CLEAN] }) },
     ],
   },
   { // hook_function.c call_where, try_where, where_scalar_for; int64 moves through the float64 kernel as bit patterns.
@@ -409,6 +449,16 @@ const STATEMENTS = [
     path: [
       { hook: "function", skips: true,
         checks: (c) => common(c, { layout: "x has two or more dimensions, is in C order and aligned to its element size", given: ["axis is the number -1 or the last axis's, by position or by name", "dtype and out left out or None; no keepdims, initial or where", "the additions raise no flag NumPy reports (an overflow, infinities of both signs, a signalling NaN): otherwise the result is dropped and NumPy computes it and warns"] }) },
+    ],
+  },
+  { // hook_function.c try_mean and mean_of: the sum kernel and NumPy's division by the count.
+    family: COUNT, code: "np.mean(x)", array: "x",
+    types: [T("float64", kernel("sum_f64", "and one division, counted as mean_f64")), OTHER],
+    typeText: "elements are float64",
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous in C order (any shape) and aligned to 8 bytes", given: [
+        "axis left out or None, or 0 or -1 for one dimension; dtype and out left out or None; keepdims left out or False; no where",
+        "the sum is finite and the mean is not below the smallest normal double: otherwise the result is dropped and NumPy computes it and warns"] }) },
     ],
   },
   { // hook_function.c try_nanmean and nan_reduce.
@@ -914,6 +964,11 @@ function drawServe(step) {
     return h("div", { class: "rt-box rt-out kernel" },
       h("div", { class: "title" }, "NumPy's own inner loop, called directly"),
       h("p", {}, "The loop NumPy would have run, asked for once for this ufunc and these operand types and kept. The binding allocates the output and calls the loop with NumPy's counts and strides, so the result is NumPy's by construction. Floating-point errors go to NumPy's own handler, so warnings and np.errstate are unchanged."));
+  }
+  if (step.kind === "select") {
+    return h("div", { class: "rt-box rt-out kernel" },
+      h("div", { class: "title" }, "NumPy's own copy and selection, called directly"),
+      h("p", {}, "The binding makes the copy np.partition makes and calls NumPy's partition on it, as the method a.partition would. Where the other elements end up is NumPy's selection's to decide, and differs between machines, so no loop of the binding's could match it; this way the whole array is NumPy's, element for element."));
   }
   if (step.kind === "builtin") {
     return h("div", { class: "rt-box rt-out kernel" },

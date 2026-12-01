@@ -820,6 +820,51 @@ def _put(x: np.ndarray, index: np.ndarray, v: np.ndarray) -> None:
     np.put(x, index, v)
 
 
+# The sizes of the calls of issue 278, from a program that draws a football
+# team's lineup, with 1,024 and 1,048,576 elements beside each: np.nanargmax
+# on 2 float64, np.mean on 10, np.flatnonzero on a mask of 24, np.ix_ of a
+# list of 17 (and one of IX_COLUMNS), and np.partition(a, -2, axis=0) on 16
+# rows of 10 columns.
+NANARGMAX_SIZES = (2, 1024, 1_048_576)
+MEAN_SIZES = (10, 1024, 1_048_576)
+FLATNONZERO_SIZES = (24, 1024, 1_048_576)
+IX_SIZES = (17, 1024, 1_048_576)
+IX_COLUMNS = 11
+PARTITION_ROWS = 16
+PARTITION_SIZES = (PARTITION_ROWS * 10, 1024, 1_048_576)
+# The k-th element the timed partition down columns selects: the second
+# largest of each, as the program asks.
+PARTITION_KTH = -2
+
+
+def _floats_with_nan(n: int) -> tuple:
+    """Build normally distributed float64 with a NaN in the middle: np.nanargmax's call left to NumPy."""
+    (x,) = _floats(np.float64, n)
+    x[n // 2] = np.nan
+    return (x,)
+
+
+def _ix_lists(n: int) -> tuple:
+    """Build the arguments of the timed np.ix_: a list of `n` Python ints and one of IX_COLUMNS."""
+    return (list(range(n)), list(range(IX_COLUMNS)))
+
+
+def _ix_mask_list(n: int) -> tuple:
+    """Build the arguments of np.ix_ left to NumPy: a list of `n` bools, a mask, and a list of IX_COLUMNS ints."""
+    return ((_rng(n).random(n) < HALF).tolist(), list(range(IX_COLUMNS)))
+
+
+def _partition_columns(n: int) -> tuple:
+    """Build a float64 matrix of PARTITION_ROWS rows and n // PARTITION_ROWS columns, the shape of issue 278 at 160."""
+    (x,) = _floats(np.float64, n)
+    return (x.reshape(PARTITION_ROWS, -1),)
+
+
+def _partition_down(a: np.ndarray) -> np.ndarray:
+    """Return np.partition(a, PARTITION_KTH, axis=0)."""
+    return np.partition(a, PARTITION_KTH, axis=0)
+
+
 # Statements a kernel takes: at least one per installed kernel.
 TAKEN: tuple[Timed, ...] = (
     Timed("argmax", "np.argmax(x)", "float32", partial(_floats, np.float32), np.argmax, "argmax_f32"),
@@ -866,6 +911,17 @@ TAKEN: tuple[Timed, ...] = (
     Timed("compare", "x < y", "float64", _two_floats, _less, LESS_F64, sizes=COMPARE_SIZES),
     Timed("compare", "x == y", "float64", _two_floats, _equal, EQUAL_F64, sizes=COMPARE_SIZES),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
+    Timed("nanargmax", "np.nanargmax(x)", "float64", partial(_floats, np.float64), np.nanargmax, "nanargmax_f64",
+          sizes=NANARGMAX_SIZES),
+    Timed("mean", "np.mean(x)", "float64", partial(_floats, np.float64), np.mean, "mean_f64", sizes=MEAN_SIZES),
+    Timed("flatnonzero", "np.flatnonzero(m)", "bool, half True", partial(_mask, HALF), np.flatnonzero,
+          "flatnonzero_bool", sizes=FLATNONZERO_SIZES),
+    Timed("ix_", "np.ix_(rows, cols)", f"lists of n and {IX_COLUMNS} Python ints", _ix_lists, np.ix_, "ix_i64",
+          sizes=IX_SIZES),
+    Timed("partition", "np.partition(a, -2, axis=0)", f"float64, {PARTITION_ROWS} rows", _partition_columns,
+          _partition_down, "partition_numpy", sizes=PARTITION_SIZES),
+    Timed("partition", "np.partition(x, n // 2)", "float64", partial(_floats, np.float64),
+          lambda x: np.partition(x, len(x) // 2), "partition_numpy", sizes=PARTITION_SIZES[1:]),
     Timed("nanmean", "np.nanmean(x)", "float64, 10% NaN", _floats_with_nans, np.nanmean, "nanmean_f64"),
     Timed("nanvar", "np.nanvar(x)", "float64, 10% NaN", _floats_with_nans, np.nanvar, "nanvar_f64"),
     Timed("nanvar", "np.nanstd(x)", "float64, 10% NaN", _floats_with_nans, np.nanstd, "nanvar_f64"),
@@ -1084,6 +1140,14 @@ LEFT: tuple[Timed, ...] = (
     Timed("round", "np.round(x, 2)", "float32", partial(_floats, np.float32), lambda x: np.round(x, DECIMALS), None),
     Timed("median", "np.median(x)", "float32", partial(_floats, np.float32), np.median, None),
     Timed("nanmean", "np.nanmean(x)", "float32", partial(_floats, np.float32), np.nanmean, None),
+    Timed("nanargmax", "np.nanargmax(x)", "float64, one NaN", _floats_with_nan, np.nanargmax, None,
+          sizes=NANARGMAX_SIZES),
+    Timed("mean", "np.mean(x)", "float32", partial(_floats, np.float32), np.mean, None, sizes=MEAN_SIZES),
+    Timed("flatnonzero", "np.flatnonzero(x)", "int64", partial(_ints, np.int64), np.flatnonzero, None,
+          sizes=FLATNONZERO_SIZES),
+    Timed("ix_", "np.ix_(mask, cols)", "a list of bools", _ix_mask_list, np.ix_, None, sizes=IX_SIZES),
+    Timed("partition", "np.partition(x, [1, 2])", "float64, two kths", partial(_floats, np.float64),
+          lambda x: np.partition(x, [1, 2]), None, sizes=PARTITION_SIZES),
     Timed("nanvar", "np.nanstd(x)", "float32", partial(_floats, np.float32), np.nanstd, None),
     Timed("inplace", "a + b", "float64", _two_floats, np.add, None),
     Timed("inplace", "w -= 0.5", "float64", partial(_floats, np.float64), _subtract_scalar, None),

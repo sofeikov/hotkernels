@@ -379,6 +379,21 @@ HK_NOINLINE PyObject *hk_try_nonzero(PyObject *self) {
     return NULL;
 }
 
+// np.flatnonzero is np.nonzero(np.ravel(mask))[0]. For a C-contiguous mask
+// the ravel is a view of the same bytes in the same order, so the answer is
+// the one-dimensional nonzero of its buffer: the array try_nonzero_1d puts
+// in its tuple, without the tuple.
+HK_NOINLINE PyObject *hk_try_flatnonzero(PyObject *mask) {
+    PyArrayObject *m = (PyArrayObject *)mask;
+    PyObject *indices = nonzero_indices(m, PyArray_SIZE(m));
+    if (indices == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    hk_take(HK_FLATNONZERO_BOOL);
+    return indices;
+}
+
 // Called with a tuple of positional arguments (METH_VARARGS).
 static PyObject *method_nonzero(PyObject *self, PyObject *args) {
     if (PyTuple_GET_SIZE(args) == 0) {

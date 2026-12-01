@@ -67,8 +67,9 @@ class KernelReport:
     # True when the binding does not count the calls of the kernel's
     # operation that it leaves to NumPy.
     uncounted: bool = False
-    # For a row of another NumPy call that a kernel serves (the stable np.sort
-    # and np.lexsort rows), that kernel's name; such a row is not one of the
+    # For a row of another NumPy call that a kernel serves (the stable np.sort,
+    # np.lexsort, np.nanargmax, np.mean and np.flatnonzero rows), that
+    # kernel's name; such a row is not one of the
     # kernels the report's first line counts. None for every other row.
     served_by: str | None = None
 

@@ -113,6 +113,12 @@ typedef enum {
     // Not a loop of the binding's own: NumPy's inner loops, called directly
     // for elementwise ufunc calls on small arrays (hook_ufunc.c).
     HK_UFUNC_LANE,
+    // Calls whose cost is NumPy's Python wrapper, answered without it
+    // (hook_function.c): np.nanargmax by the argmax kernels, np.mean by
+    // sum_f64 and np.flatnonzero by nonzero_bool, each counted apart from
+    // the kernel's own calls; np.ix_ by a loop of the binding's own; and
+    // np.partition by NumPy's own selection, called directly.
+    HK_NANARGMAX_F32, HK_NANARGMAX_F64, HK_MEAN_F64, HK_FLATNONZERO_BOOL, HK_IX_I64, HK_PARTITION_NUMPY,
     HK_KERNEL_COUNT
 } hk_kernel;
 
@@ -125,6 +131,7 @@ typedef enum {
     HK_OP_HISTOGRAM, HK_OP_BINCOUNT, HK_OP_ISIN, HK_OP_SEARCHSORTED, HK_OP_INTERP,
     HK_OP_WHERE, HK_OP_ACCUMULATE, HK_OP_REDUCEAT, HK_OP_ANY, HK_OP_ROUND, HK_OP_MEDIAN, HK_OP_QUANTILE, HK_OP_PERCENTILE,
     HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_TAKE, HK_OP_NANMEAN, HK_OP_NANVAR, HK_OP_SCATTER, HK_OP_LEXSORT,
+    HK_OP_NANARGMAX, HK_OP_MEAN, HK_OP_FLATNONZERO, HK_OP_IX, HK_OP_PARTITION,
     // bottleneck's functions: a call counted here was left to bottleneck.
     HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX, HK_OP_BN_NANMEDIAN,
     HK_OPERATION_COUNT
@@ -853,6 +860,13 @@ PyObject *hk_try_take(PyObject *array, PyObject *index, bool flat);
 // NumPy's nonzero returns: for one dimension the nonzero_bool kernel, and for
 // two (C order) the nonzero_2d_bool kernel. In hook_method.c.
 PyObject *hk_try_nonzero(PyObject *mask);
+
+// np.flatnonzero(mask) for a C-contiguous boolean array of any number of
+// dimensions: the int64 array of the flat positions of its True elements,
+// from the nonzero_bool kernel, or NULL with no exception set when the call
+// is NumPy's (a byte other than 0 or 1). The caller has tested hk_is_flat.
+// In hook_method.c.
+PyObject *hk_try_flatnonzero(PyObject *mask);
 
 // Whether each row of a boolean matrix holds a True, as the new
 // one-dimensional boolean array NumPy's `m.any(axis=1)` returns: the

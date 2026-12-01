@@ -34,8 +34,9 @@ INDEXING = "indexing"
 BOTTLENECK = "bottleneck"
 UFUNC = "ufunc call"
 
-# What report() shows as the implementation of the ufunc lane: NumPy's own
-# inner loops, which the binding calls without NumPy's call path.
+# What report() shows as the implementation of the ufunc lane and of
+# np.partition: NumPy's own inner loops and selection, which the binding
+# calls without NumPy's call path.
 NUMPY_LOOPS = "NumPy"
 
 # The module that defines bottleneck's functions. A bottleneck hook is applied
@@ -286,7 +287,9 @@ class KernelInfo:
     implementation: str | None = None
     # For a row that is not a kernel of its own but another NumPy call a
     # kernel serves, the name of that kernel, as in `kernels/`: the stable
-    # np.sort and np.lexsort rows, served by the argsort kernels. The binding
+    # np.sort and np.lexsort rows, served by the argsort kernels, and the
+    # np.nanargmax, np.mean and np.flatnonzero rows, served by argmax, sum
+    # and nonzero kernels. The binding
     # counts such calls apart, under this row's `name`; the report takes the
     # row's implementation and result from that kernel and does not count the
     # row among the kernels. None for every other row.
@@ -619,6 +622,97 @@ def _nanvar(call: Callable) -> list:
     """
     x = _nan_values()
     return [call(x), call(x, ddof=1)]
+
+
+# Index of the NaN the nanargmax probe places before its largest element,
+# which is at SMALL_PROBE_INDEX: np.argmax would answer this index.
+PROBE_NAN_INDEX = 3
+# Shape of the matrix the mean and flatnonzero probes reshape their first
+# PROBE_N elements into: PROBE_ROWS rows.
+PROBE_MATRIX_SHAPE = (PROBE_ROWS, PROBE_N // PROBE_ROWS)
+# The sequences the ix_ probe builds its open mesh from: a list of Python
+# ints out of order, a tuple, and a one-dimensional int32 array.
+PROBE_IX_LIST = [5, 0, 3, 3, 1]
+PROBE_IX_TUPLE = (2, 4)
+PROBE_IX_ARRAY_N = 3
+# The k-th elements the partition probes select: one near the end of a
+# column of the probe matrix, as np.partition(a, -2, axis=0), and one in the
+# middle of the whole array.
+PROBE_PARTITION_KTH = -2
+PROBE_PARTITION_MIDDLE = PROBE_N // 2
+
+
+def _nanargmax(dtype: type) -> list:
+    """Probe the function hook: `np.nanargmax(x)` on a short array, alone and after a NaN.
+
+    The first array has its largest element at SMALL_PROBE_INDEX and again
+    after it, so the first of two equal largest must win. The second has a
+    NaN before it as well: NumPy answers SMALL_PROBE_INDEX, where np.argmax
+    would answer the NaN's index, so a hook that took the call fails.
+
+    Args:
+        dtype: np.float32 or np.float64.
+
+    Returns:
+        The two indices.
+    """
+    x = _marked(dtype, SMALL_PROBE_N, SMALL_PROBE_INDEX, 1.0)
+    x[-1] = 1.0
+    gapped = x.copy()
+    gapped[PROBE_NAN_INDEX] = np.nan
+    return [np.nanargmax(x), np.nanargmax(gapped)]
+
+
+def _mean() -> list:
+    """Probe the function hook: `np.mean(x)` on floats whose sum depends on the order of the additions.
+
+    The values are _sum_float's, whole and as a matrix of their first
+    PROBE_N, which NumPy sums as one run of its buffer.
+
+    Returns:
+        The two means.
+    """
+    steps = (np.arange(PROBE_SUM_N) * PROBE_SORT_STEP) % PROBE_SUM_N - PROBE_SUM_N // 2
+    x = steps / PROBE_SUM_DIVISOR + PROBE_SUM_OFFSET
+    return [np.mean(x), np.mean(x[:PROBE_N].reshape(PROBE_MATRIX_SHAPE))]
+
+
+def _flatnonzero() -> list:
+    """Probe the function hook: `np.flatnonzero(mask)` on the stride mask, flat and as a matrix.
+
+    Returns:
+        The two index arrays.
+    """
+    mask = _stride_mask()
+    return [np.flatnonzero(mask), np.flatnonzero(mask.reshape(PROBE_MATRIX_SHAPE))]
+
+
+def _ix() -> list:
+    """Probe the function hook: `np.ix_` of a list, a tuple and an int32 array.
+
+    The answer carries each array's strides and whether it is a view, which
+    a caller can see and `describe` does not compare.
+
+    Returns:
+        The tuple of arrays, their strides, and whether each has a base.
+    """
+    mesh = np.ix_(PROBE_IX_LIST, PROBE_IX_TUPLE, np.arange(PROBE_IX_ARRAY_N, dtype=np.int32))
+    return [mesh, [a.strides for a in mesh], [a.base is not None for a in mesh]]
+
+
+def _partition() -> list:
+    """Probe the function hook: `np.partition` of shuffled values, down columns, flat and flattened.
+
+    The values are _shuffled_halves of PROBE_N, as a matrix and whole. They
+    are distinct and in no order, so the order NumPy's selection leaves the
+    other elements in is compared too.
+
+    Returns:
+        The three partitioned arrays.
+    """
+    x = _shuffled_halves(PROBE_N)
+    return [np.partition(x.reshape(PROBE_MATRIX_SHAPE), PROBE_PARTITION_KTH, axis=0),
+            np.partition(x, PROBE_PARTITION_MIDDLE), np.partition(x.reshape(PROBE_MATRIX_SHAPE), 0, axis=None)]
 
 
 # The quantiles the quantile probes ask for, as fractions: a single one, and
@@ -1714,6 +1808,14 @@ HOOKS: tuple[Hook, ...] = (
     Hook("function.nanmean", FUNCTION, (Probe("nanmean_f64", _nanmean),)),
     Hook("function.nanvar", FUNCTION, (Probe("nanvar_f64", partial(_nanvar, np.nanvar)),)),
     Hook("function.nanstd", FUNCTION, (Probe("nanvar_f64", partial(_nanvar, np.nanstd)),)),
+    Hook("function.nanargmax", FUNCTION, (
+        Probe("nanargmax_f32", partial(_nanargmax, np.float32)),
+        Probe("nanargmax_f64", partial(_nanargmax, np.float64)),
+    )),
+    Hook("function.mean", FUNCTION, (Probe("mean_f64", _mean),)),
+    Hook("function.flatnonzero", FUNCTION, (Probe("flatnonzero_bool", _flatnonzero),)),
+    Hook("function.ix_", FUNCTION, (Probe("ix_i64", _ix),)),
+    Hook("function.partition", FUNCTION, (Probe("partition_numpy", _partition),)),
     Hook("method.astype", METHOD, (Probe("cast_u8_f32", _astype),)),
     Hook("method.sum", METHOD, (
         Probe("sum_u8", _sum_method),
@@ -1869,6 +1971,11 @@ KERNELS: tuple[KernelInfo, ...] = (
     # kernels above.
     KernelInfo("argmax_rows_f32", "argmax(axis=1)", "float32", "argmax", ("function.argmax", "method.argmax"), builtin=True),
     KernelInfo("argmax_rows_f64", "argmax(axis=1)", "float64", "argmax", ("function.argmax", "method.argmax"), builtin=True),
+    # The argmax kernels serving np.nanargmax on an array without NaN, counted apart.
+    KernelInfo("nanargmax_f32", "np.nanargmax", "float32", "nanargmax", ("function.nanargmax",),
+               served_by="argmax_f32"),
+    KernelInfo("nanargmax_f64", "np.nanargmax", "float64", "nanargmax", ("function.nanargmax",),
+               served_by="argmax_f64"),
     KernelInfo("argmin_f32", "np.argmin", "float32", "argmin", ("slot.argmin.f32", "function.argmin", "method.argmin")),
     KernelInfo("argmin_f64", "np.argmin", "float64", "argmin", ("slot.argmin.f64", "function.argmin", "method.argmin")),
     KernelInfo("argmin_rows_f32", "argmin(axis=1)", "float32", "argmin", ("function.argmin", "method.argmin"), builtin=True),
@@ -1898,6 +2005,9 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("nonzero_bool", "np.nonzero", "bool", "nonzero", ("method.nonzero", "function.where")),
     # The same call on a C-ordered matrix.
     KernelInfo("nonzero_2d_bool", "np.nonzero, matrix", "bool", "nonzero", ("method.nonzero", "function.where")),
+    # The nonzero kernel serving np.flatnonzero, counted apart.
+    KernelInfo("flatnonzero_bool", "np.flatnonzero", "bool", "flatnonzero", ("function.flatnonzero",),
+               served_by="nonzero_bool"),
     KernelInfo("cumsum_i64", "np.cumsum", "int64", "cumsum", ("method.cumsum",)),
     KernelInfo("cumsum_f32", "np.cumsum", "float32", "cumsum", ("method.cumsum",)),
     KernelInfo("cumsum_f64", "np.cumsum", "float64", "cumsum", ("method.cumsum",)),
@@ -1913,6 +2023,8 @@ KERNELS: tuple[KernelInfo, ...] = (
     # elements, np.sum(x, axis=-1) and x.sum(axis=-1).
     KernelInfo("sum_rows_f32", "np.sum(x, axis=-1)", "float32", "sum", ("function.sum", "method.sum"), builtin=True),
     KernelInfo("sum_rows_f64", "np.sum(x, axis=-1)", "float64", "sum", ("function.sum", "method.sum"), builtin=True),
+    # The sum kernel serving np.mean, which divides its sum by the count, counted apart.
+    KernelInfo("mean_f64", "np.mean", "float64", "mean", ("function.mean",), served_by="sum_f64"),
     KernelInfo("nanmean_f64", "np.nanmean", "float64", "nanmean", ("function.nanmean",)),
     # np.nanstd is the square root of np.nanvar, taken by the binding.
     KernelInfo("nanvar_f64", "np.nanvar, nanstd", "float64", "nanvar", ("function.nanvar", "function.nanstd")),
@@ -2021,6 +2133,12 @@ KERNELS: tuple[KernelInfo, ...] = (
     # NumPy's own inner loops, called directly by the ufunc lane for
     # elementwise calls on small arrays: `a + b`, `a > 0`, `np.exp(a)`.
     KernelInfo("ufunc_lane", "elementwise ufuncs", "numeric", "ufunc", ("ufunc.call",), builtin=True,
+               implementation=NUMPY_LOOPS),
+    # A loop built into the binding: the open mesh of np.ix_ from lists of
+    # Python ints and integer arrays.
+    KernelInfo("ix_i64", "np.ix_", "int64", "ix_", ("function.ix_",), builtin=True),
+    # NumPy's own selection, called without np.partition's Python wrapper.
+    KernelInfo("partition_numpy", "np.partition", "numeric", "partition", ("function.partition",), builtin=True,
                implementation=NUMPY_LOOPS),
     # Calls a library sends to bottleneck rather than NumPy: `bn.nanmean(a,
     # axis=0)` on a matrix whose rows' elements are adjacent, then indented
