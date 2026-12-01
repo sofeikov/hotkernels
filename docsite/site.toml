@@ -100,7 +100,7 @@ path = "report/x86-64"
 source = "report/x86-64.md"
 title = "The same kernels on a second architecture"
 label = "A second architecture"
-summary = "The 49 kernels for x86-64 with AVX2, written against the same specs and judge as ARM64: what carried over, what did not, and what they are worth where NumPy already has vector loops."
+summary = "The 51 kernels for x86-64 with AVX2, written against the same specs and judge as ARM64: what carried over, what did not, and what they are worth where NumPy already has vector loops."
 layout = "report"
 
 [[page]]
