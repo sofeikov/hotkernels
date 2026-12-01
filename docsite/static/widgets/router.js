@@ -72,6 +72,8 @@ const MASK_TYPE_TEXT = "elements are float64, int64, float32, int32, int16, uint
 const FILL_TYPES = [T("float64 or int64", kernel("maskfill_f64")), T("float32 or int32", kernel("maskfill_f32")), OTHER];
 const FILL_TYPE_TEXT = "elements are float64, int64, float32 or int32: the maskfill kernels move them as 8- and 4-byte patterns";
 const FILL_VALUE = "v is a value it takes for x's type: a Python float or int for float64; for int64 and int32 a Python int in range or the array's own scalar type (see Get started)";
+const NAN_LAYOUT = "x is C- or F-contiguous, of any shape, aligned or not";
+const NAN_RESULT = "the result is finite and the kernel raised no flag NumPy reports (an underflow, a signalling NaN): otherwise it is dropped and NumPy computes the call and warns";
 const LANE_GIVEN = ["no keyword but out, which is the first input itself or an array clear of the inputs"];
 
 function check(label, ok) {
@@ -282,6 +284,28 @@ const STATEMENTS = [
     path: [
       { hook: "function", skips: true,
         checks: (c) => common(c, { layout: "x has two or more dimensions, is in C order and aligned to its element size", given: ["axis is the number -1 or the last axis's, by position or by name", "dtype and out left out or None; no keepdims, initial or where", "the additions raise no flag NumPy reports (an overflow, infinities of both signs, a signalling NaN): otherwise the result is dropped and NumPy computes it and warns"] }) },
+    ],
+  },
+  { // hook_function.c try_nanmean and nan_reduce.
+    family: COUNT, code: "np.nanmean(x)", array: "x",
+    types: [T("float64", kernel("nanmean_f64")), OTHER],
+    typeText: "elements are float64",
+    extra: { label: "Values", options: [{ label: "some NaN", ok: true }, { label: "every element NaN", ok: false }],
+      check: "x holds a number: the mean of none is NaN, which NumPy computes, with its warning" },
+    path: [
+      { hook: "function", skips: true,
+        checks: (c) => common(c, { layout: NAN_LAYOUT, given: ["axis left out or None, or 0 or -1 for one dimension; dtype and out left out or None; keepdims left out or False; no where", NAN_RESULT] }) },
+    ],
+  },
+  { // hook_function.c try_nanvar and nan_reduce; np.nanvar(x) the same, without the square root.
+    family: COUNT, code: "np.nanstd(x, ddof=1)", array: "x",
+    types: [T("float64", kernel("nanvar_f64", "and a square root")), OTHER],
+    typeText: "elements are float64",
+    extra: { label: "Numbers in x", options: [{ label: "two or more", ok: true }, { label: "one", ok: false }],
+      check: "more numbers than ddof: otherwise NumPy answers NaN, with its warning" },
+    path: [
+      { hook: "function", skips: true,
+        checks: (c) => common(c, { layout: NAN_LAYOUT, given: ["ddof is a Python int; axis left out or None, or 0 or -1 for one dimension; dtype and out left out or None; keepdims left out or False; no where, mean or correction", NAN_RESULT] }) },
     ],
   },
   { // hook_function.c call_count_nonzero.
