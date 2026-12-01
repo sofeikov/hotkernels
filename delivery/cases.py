@@ -1671,6 +1671,137 @@ def median_large_cases() -> Iterator[Case]:
                        partial(_made, square), _median_axis_none, _median_expect(square()))
 
 
+# Fewest elements for which the selection first tests a sample for order and,
+# on data in order at its scale, selects from a band of values around the
+# middle: MEDIAN_BAND_MIN_N in hook_function.c. Elements of the sample, taken
+# at the middle of each of as many equal steps: MEDIAN_SAMPLE.
+MEDIAN_BAND_MIN_N = 2048
+MEDIAN_SAMPLE = 64
+# Sizes of the arrays nearly in order: either side of MEDIAN_BAND_MIN_N, a few
+# steps above it, and the large sizes, even and odd.
+MEDIAN_BAND_SIZES = (MEDIAN_BAND_MIN_N - 1, MEDIAN_BAND_MIN_N, MEDIAN_BAND_MIN_N + 1, 4097, *MEDIAN_LARGE_SIZES)
+# Standard deviations of the noise added to sorted normal values: one the
+# sample sees as in order, one near the most disorder it accepts, and one
+# beyond it.
+MEDIAN_BAND_NOISES = (0.01, 0.03, 0.1)
+# Share of the middle of a sorted array set to one value, so that the band
+# holds more than the quarter of the array its buffer takes.
+MEDIAN_BAND_FLAT_SHARE = 0.6
+# The sample steps from which the "sample above the rest" array raises its
+# sampled elements past every other element: the sample stays in order, and
+# the band, from its middle, lies above the middle ranks.
+MEDIAN_BAND_RAISED_FROM = MEDIAN_SAMPLE // 4
+# NaNs the band's read must find, as (name, bits): a quiet one, a signalling
+# one, which an integer test raises no flag for, and a negative one, whose
+# key lies below every number's rather than above.
+MEDIAN_BAND_NANS = (("a NaN", 0x7FF8000000000000), ("a signalling NaN", _UNUSUAL_NANS[8][1]),
+                    ("a negative NaN", _UNUSUAL_NANS[8][2]))
+
+
+def _noisy_sorted(noise: float, descending: bool, rng: np.random.Generator, n: int) -> np.ndarray:
+    """Return sorted normal values with normal noise added: data nearly in order.
+
+    Args:
+        noise: Standard deviation of the noise.
+        descending: Whether the values are sorted descending.
+        rng: Source of the values.
+        n: Element count.
+
+    Returns:
+        A float64 array of `n` elements.
+    """
+    x = np.sort(rng.standard_normal(n))
+    return (x[::-1] if descending else x) + rng.normal(0.0, noise, n)
+
+
+def _flat_middle(rng: np.random.Generator, n: int) -> np.ndarray:
+    """Return sorted noisy values whose middle MEDIAN_BAND_FLAT_SHARE is one value: a band too wide for its buffer.
+
+    Args:
+        rng: Source of the values.
+        n: Element count.
+
+    Returns:
+        A float64 array of `n` elements.
+    """
+    x = _noisy_sorted(MEDIAN_BAND_NOISES[0], False, rng, n)
+    edge = int(n * (1 - MEDIAN_BAND_FLAT_SHARE) / 2)
+    x[edge:n - edge] = 0.5
+    return x
+
+
+def _sample_raised(rng: np.random.Generator, n: int) -> np.ndarray:
+    """Return ascending values whose sampled elements from MEDIAN_BAND_RAISED_FROM on exceed all others.
+
+    The sample, at the middle of each of MEDIAN_SAMPLE steps as the binding
+    takes it, stays in order, so the band is tried; its bounds come from the
+    raised elements, so it holds neither middle rank, and the selection goes
+    on to count the whole array.
+
+    Args:
+        rng: Unused; the values are fixed.
+        n: Element count.
+
+    Returns:
+        A float64 array of `n` elements.
+    """
+    x = np.arange(n, dtype=np.float64)
+    for j in range(MEDIAN_BAND_RAISED_FROM, MEDIAN_SAMPLE):
+        x[(2 * j + 1) * n // (2 * MEDIAN_SAMPLE)] += n
+    return x
+
+
+def _with_bits_at(maker: Callable[[np.random.Generator, int], np.ndarray], index: int, bits: int,
+                  rng: np.random.Generator, n: int) -> np.ndarray:
+    """Return an array from `maker` with the element at `index` set to the float64 of `bits`.
+
+    Args:
+        maker: The array's maker.
+        index: Where the element goes; index 1 is never in the sample.
+        bits: The element's 64 bits, such as those of a signalling NaN.
+        rng: Source of the values.
+        n: Element count.
+
+    Returns:
+        A float64 array of `n` elements.
+    """
+    x = np.asarray(maker(rng, n), np.float64).copy()
+    x.view(np.uint64)[index] = bits
+    return x
+
+
+# Arrays in order or nearly so, as (label, maker), each built at every size of
+# MEDIAN_BAND_SIZES: the paths of the band (taken, in order, missed,
+# overflowing) and a NaN found by its read.
+MEDIAN_BAND_ARRAYS: tuple[tuple[str, Callable[[np.random.Generator, int], np.ndarray]], ...] = (
+    *((f"ascending plus normal(0, {noise})", partial(_noisy_sorted, noise, False)) for noise in MEDIAN_BAND_NOISES),
+    ("descending plus normal(0, 0.01)", partial(_noisy_sorted, MEDIAN_BAND_NOISES[0], True)),
+    ("ascending", lambda rng, n: np.sort(rng.standard_normal(n))),
+    ("descending", lambda rng, n: np.sort(rng.standard_normal(n))[::-1].copy()),
+    ("ascending whole numbers, with ties", lambda rng, n: np.sort(rng.integers(0, MEDIAN_MANY_VALUES, n)).astype(np.float64)),
+    ("nearly in order between -inf and +inf",
+     lambda rng, n: np.concatenate(([-np.inf], _noisy_sorted(MEDIAN_BAND_NOISES[0], False, rng, n - 2), [np.inf]))),
+    ("-1, -0.0, 0.0 and 1 in that order, a median of 1",
+     lambda rng, n: np.repeat([-1.0, -0.0, 0.0, 1.0], _ordered_zero_counts(n))),
+    ("nearly in order, the middle flat: the band overflows", _flat_middle),
+    ("the sample above the rest: the band misses", _sample_raised),
+    *((f"nearly in order, {name} outside the sample",
+       partial(_with_bits_at, partial(_noisy_sorted, MEDIAN_BAND_NOISES[0], False), 1, bits))
+      for name, bits in MEDIAN_BAND_NANS),
+)
+
+
+def median_band_arrays() -> Iterator[tuple[int, str, Callable[[], np.ndarray]]]:
+    """Yield each array of MEDIAN_BAND_ARRAYS at each size of MEDIAN_BAND_SIZES.
+
+    Returns:
+        (element count, label, maker) triples; the maker builds the same
+        array every time.
+    """
+    for (label, maker), n in itertools.product(MEDIAN_BAND_ARRAYS, MEDIAN_BAND_SIZES):
+        yield n, label, partial(_median_large, maker, n)
+
+
 def median_cases() -> Iterator[Case]:
     """Yield the cases of `np.median`.
 
@@ -1681,6 +1812,9 @@ def median_cases() -> Iterator[Case]:
     beside a negative zero. Every other call is NumPy's.
     """
     yield from median_large_cases()
+    for n, label, make in median_band_arrays():
+        yield Case("median", f"np.median(x) f64 n={n} x={label}", partial(_made, make), np.median,
+                   _median_expect(make()))
     for n, _, label, maker in value_arrays("f64", MEDIAN_SIZES):
         yield Case("median", f"np.median(x) f64 {label}", partial(_made, maker), np.median, _median_expect(maker()))
         cube = n % 4 == 0 and n >= 4
@@ -2656,6 +2790,9 @@ def nanmedian_cases() -> Iterator[Case]:
     operation = "bn.nanmedian"
     for (label, maker), n in itertools.product(QUANTILE_LARGE_ARRAYS, MEDIAN_LARGE_SIZES):
         make = partial(_median_large, maker, n)
+        yield Case(operation, f"bn.nanmedian(x) f64 n={n} x={label}", partial(_made, make), _nanmedian_call,
+                   _nanmedian_expect(make()))
+    for n, label, make in median_band_arrays():
         yield Case(operation, f"bn.nanmedian(x) f64 n={n} x={label}", partial(_made, make), _nanmedian_call,
                    _nanmedian_expect(make()))
     for (text, share), n in itertools.product(NANMEDIAN_NAN_SHARES, MEDIAN_LARGE_SIZES):
