@@ -107,6 +107,40 @@ function slotStage(via, rows = false) {
   };
 }
 
+// A float64 comparison: hook_ufunc.c call_lane; below it hook_loop.c, the
+// loops of the six comparisons, ARM64 only (HK_COMPARE_LOOP). The lane calls
+// the loop NumPy would run, which on Apple Silicon is the binding's, so a
+// small call ends there too.
+//   code         the statement
+//   laneLayout   how the lane's layout check reads
+//   laneGiven    the lane's other conditions, shown as met
+//   via          what NumPy does between the lane and the loop
+//   loopLayout   the loop's checks of the operands' steps, which the layout decides
+function compareStatement(code, laneLayout, laneGiven, via, loopLayout) {
+  const loopServe = (c) => builtin(c.type.compare, "16 elements at a time");
+  return {
+    family: ELEM, code, array: "x", plainText: code.includes("y") ? "x and y are exactly ndarrays, not subclasses" : undefined,
+    detour: "3 to 4 ns",
+    types: [T("float64", LANE, { compare: "less_f64" }), T("float32", LANE), OTHER],
+    typeText: code.includes("y") ? "x and y share an element type the lane takes: here float64 or float32" : "NumPy's loop needs no conversion of x: float64 and float32 compare with a Python float as they are",
+    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
+    path: [
+      { hook: "ufunc", checks: (c) => common(c, { layout: laneLayout,
+        size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
+        given: laneGiven }),
+        serve: (c) => (c.type.compare && c.extra.arm ? builtin(c.type.compare, "called by the lane as the loop NumPy would run") : LANE) },
+      { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.compare),
+        via: `The lane passes the call on. ${via}`,
+        checks: (c) => [
+          ...loopLayout.map((label) => check(label, c.layoutOk)),
+          check("the output steps by one byte and shares no byte with an input", true),
+          check("an Apple Silicon machine: on x86-64 the loop is not built, and NumPy's runs at the speed of memory", Boolean(c.extra.arm)),
+        ],
+        serve: loopServe },
+    ],
+  };
+}
+
 // The families, as groups of the statement list.
 const FIND = "Finding", CLIP = "Clipping, rounding, median", MASKS = "Masks", COUNT = "Sums and counts",
   SEARCH = "Searching and sorting", ACC = "Accumulating", ELEM = "Elementwise", BN = "bottleneck";
@@ -493,6 +527,14 @@ const STATEMENTS = [
         serve: (c) => builtin(c.type.inplace, "prefetching the output for a store") },
     ],
   },
+  compareStatement("x < 0.5", "x is contiguous (any shape)",
+    ["the number is a Python float or int, or a NumPy number of x's type, and converts to x's type exactly", ...LANE_GIVEN],
+    "NumPy runs its less ufunc, which calls its loop for two float64 inputs and a bool output, the number an operand that steps by zero bytes.",
+    ["x steps by 8 bytes: contiguous along the loop", "the number steps by zero bytes"]),
+  compareStatement("x < y", "x and y are contiguous and of one shape, or y is a row of x",
+    LANE_GIVEN,
+    "NumPy runs its less ufunc, which calls its loop for two float64 inputs and a bool output.",
+    ["x and y step by 8 bytes along the loop, or one of them by zero (a row or column broadcast along it)"]),
   { // hook_bottleneck.c call_nanmean and the column kernels.
     family: BN, code: "bn.nanmean(a, axis=0)", array: "a", sizes: false, fallback: "bottleneck",
     types: [T("float64", kernel("nanmean_cols_f64")), OTHER], typeText: "elements are float64",

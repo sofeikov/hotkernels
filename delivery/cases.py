@@ -6988,6 +6988,494 @@ def _inplace_layout_cases(operation: str, dtype: str, spellings: tuple) -> Itera
                            spelling_call, expect)
 
 
+# ---------------------------------------------------------------- compare
+
+# The float64 comparisons whose `dd->?` loops the binding replaces on ARM64
+# (hook_loop.c): the ufunc, its Python operator and the operator's symbol.
+# Elsewhere the loops are not built and every call is NumPy's.
+COMPARE_UFUNCS = {
+    "less": (np.less, operator.lt, "<"),
+    "less_equal": (np.less_equal, operator.le, "<="),
+    "greater": (np.greater, operator.gt, ">"),
+    "greater_equal": (np.greater_equal, operator.ge, ">="),
+    "equal": (np.equal, operator.eq, "=="),
+    "not_equal": (np.not_equal, operator.ne, "!="),
+}
+# The comparison Python makes of `number OP x` when the number is a Python
+# float or int, whose own operator gives up on an array: `0.5 < x` is
+# `x > 0.5`, served by greater's loop. A NumPy number compares itself, so
+# `np.float64(0.5) < x` is `np.less(0.5, x)`, served by less's.
+COMPARE_REFLECTED = {
+    "less": "greater", "less_equal": "greater_equal", "greater": "less", "greater_equal": "less_equal",
+    "equal": "equal", "not_equal": "not_equal",
+}
+# Sizes of the sweep over values: every size up to past two steps of the
+# loops (16 elements), the neighbours of larger powers of two, and sizes from
+# which NumPy releases the interpreter lock and the ufunc lane stops.
+COMPARE_SIZES = (*range(1, 35), 63, 64, 65, 127, 128, 129, 255, 256, 257, 1000, 1023, 1024, 1025,
+                 8191, 8192, 8193, 16383, 16384, 16385, 20000, 100003)
+# Fewer sizes, for the sweeps over numbers, spellings and layouts.
+COMPARE_FEW_SIZES = (1, 2, 15, 16, 17, 31, 32, 33, 100, 1000, 8193, 20000, 100003)
+# Sizes of the layout sweep: no elements, and LAYOUT_SIZES.
+COMPARE_LAYOUT_SIZES = (0, *LAYOUT_SIZES)
+# Numbers the arrays are compared with, as np.float64 so that a NaN keeps its
+# bits: a plain number, zeros of both signs, infinities, the smallest
+# subnormal, a huge number, NumPy's NaN, a signalling NaN and a negative quiet
+# NaN with a payload.
+COMPARE_NUMBERS = (
+    ("0.5", np.float64(0.5)), ("0.0", np.float64(0.0)), ("-0.0", np.float64(-0.0)),
+    ("inf", np.float64(np.inf)), ("-inf", np.float64(-np.inf)), ("5e-324", np.float64(5e-324)),
+    ("1e308", np.float64(1e308)), ("nan", np.float64(np.nan)),
+    ("signalling NaN", np.uint64(0x7FF4000000000001).view(np.float64)),
+    ("negative NaN with a payload", np.uint64(0xFFF8000000000123).view(np.float64)),
+)
+# Bit patterns of the special values every pair of which the grid case
+# compares: zeros of both signs, infinities, the smallest subnormal of both
+# signs, the largest number, 0.5 and -0.5, NumPy's NaN, a signalling NaN of
+# either sign, and a negative quiet NaN with a payload.
+COMPARE_SPECIAL_BITS = (
+    0x0000000000000000, 0x8000000000000000, 0x7FF0000000000000, 0xFFF0000000000000,
+    0x0000000000000001, 0x8000000000000001, 0x7FEFFFFFFFFFFFFF, 0x3FE0000000000000, 0xBFE0000000000000,
+    0x7FF8000000000000, 0x7FF4000000000001, 0xFFF4000000000001, 0xFFF8000000000123,
+)
+# Layouts on which a call is taken: NumPy hands the loop the operands' own
+# memory with steps of one element (Fortran order and C order alike), or
+# converts a list to such an array first. A memory-mapped array and a
+# subclass are ndarrays to the loop.
+COMPARE_TAKEN_LAYOUTS = ("contiguous", "readonly", "memmap", "subclass", "rows", "fortran_rows", "list")
+# Layouts the loops never see with steps they take: every second element.
+COMPARE_DECLINED_LAYOUTS = ("strided",)
+# The layout of every second element.
+_STRIDED = next(variant for variant in VARIANTS if variant.name == "strided")
+# Shapes of the broadcasting cases: a matrix against a row of it, against a
+# column, a column against a row (an outer comparison), and a short
+# matrix of long rows against a column.
+COMPARE_BROADCASTS = (((300, 41), (41,)), ((300, 41), (300, 1)), ((300, 1), (1, 41)), ((3, 7000), (3, 1)))
+# The judge's value class with NaNs among random values.
+COMPARE_NAN_CLASS = "nan_some"
+# The factor random values in [0, 1) are scaled by before they are truncated
+# to an integer type, for the cases of mixed element types.
+COMPARE_INTEGER_SCALE = 100.0
+# np.errstate settings the cases on NaNs run under. np.errstate(all="call")
+# and all="log" are left to the ufunc lane's cases: the loops' answer to them
+# is the same as to "warn", a flag left set or not.
+COMPARE_ERRSTATES = ("raise", "warn", "ignore")
+
+
+def _compare_kernel(name: str) -> str | None:
+    """Return the loop that takes a plain call of comparison `name` on float64, or None where it is not built."""
+    return f"{name}_f64" if ON_ARM64 else None
+
+
+def _compare_pair(n: int, x_class: str, y_class: str, x_variant: Variant = CONTIGUOUS,
+                  y_variant: Variant = CONTIGUOUS) -> tuple:
+    """Build the two float64 operands of an array-against-array case.
+
+    Args:
+        n: Element count of each.
+        x_class: Value class of the first.
+        y_class: Value class of the second.
+        x_variant: Layout of the first.
+        y_variant: Layout of the second.
+
+    Returns:
+        (x, y).
+    """
+    x = x_variant.build(values("f64", n, x_class, n // 2, "x"))
+    y = y_variant.build(values("f64", n, y_class, n // 3, "y"))
+    return x, y
+
+
+def _compare_ties(n: int) -> tuple:
+    """Build float64 operands equal at every second element, with zeros of both signs among the ties.
+
+    Args:
+        n: Element count of each.
+
+    Returns:
+        (x, y): y is x with every second element, from the second, replaced
+        by other random values, and with -0.0 where x holds +0.0 at every
+        fifth element.
+    """
+    x = values("f64", n, arg="x")
+    y = x.copy()
+    y[1::2] = values("f64", n, arg="y")[1::2]
+    x[::5] = 0.0
+    y[::5] = -0.0
+    return x, y
+
+
+def _compare_unusual_nans(n: int) -> tuple:
+    """Build float64 operands that both hold signalling and negative NaNs with payloads, at different positions."""
+    return unusual_nans("f64", n), np.roll(unusual_nans("f64", n), 1)
+
+
+def _compare_grid(count: int) -> tuple:
+    """Build operands that between them hold every ordered pair of COMPARE_SPECIAL_BITS, cut to `count` elements.
+
+    Args:
+        count: Element count, at most the number of pairs.
+
+    Returns:
+        (x, y).
+    """
+    bits = np.array(COMPARE_SPECIAL_BITS, dtype=np.uint64)
+    x, y = np.meshgrid(bits, bits)
+    return x.ravel()[:count].view(np.float64).copy(), y.ravel()[:count].view(np.float64).copy()
+
+
+def _compare_number_operand(n: int, unusual: bool) -> tuple:
+    """Build the array of an array-against-number case: random values, or NaNs of unusual payloads among them.
+
+    Args:
+        n: Element count.
+        unusual: Whether signalling and negative NaNs are spread through it.
+
+    Returns:
+        (x, an unused operand), so that the calls take the same arguments
+        as an array-against-array case.
+    """
+    x = unusual_nans("f64", n) if unusual else values("f64", n, judge_cases.RANDOM, 0, "x")
+    return x, x[:1].copy()
+
+
+def _ufunc_arrays(name: str, x, y):
+    """Call `np.less(x, y)`, or the ufunc of another comparison."""
+    return COMPARE_UFUNCS[name][0](x, y)
+
+
+def _operator_arrays(name: str, x, y):
+    """Call `x < y`, or the operator of another comparison."""
+    return COMPARE_UFUNCS[name][1](x, y)
+
+
+def _ufunc_number(name: str, number: object, x, y):
+    """Call `np.less(x, number)`; y is not used."""
+    return COMPARE_UFUNCS[name][0](x, number)
+
+
+def _ufunc_number_first(name: str, number: object, x, y):
+    """Call `np.less(number, x)`: the number is the first operand; y is not used."""
+    return COMPARE_UFUNCS[name][0](number, x)
+
+
+def _operator_number(name: str, number: object, x, y):
+    """Call `x < number`; y is not used."""
+    return COMPARE_UFUNCS[name][1](x, number)
+
+
+def _operator_number_first(name: str, number: object, x, y):
+    """Call `number < x`, which Python turns into `x > number`; y is not used."""
+    return COMPARE_UFUNCS[name][1](number, x)
+
+
+def _compare_errstate(setting: str, call: Callable, x, y):
+    """Make a comparison with every floating-point error set to `setting`.
+
+    Args:
+        setting: A value np.errstate takes, such as "raise".
+        call: Makes the comparison on (x, y).
+        x: The first operand.
+        y: The second.
+
+    Returns:
+        What the call returns.
+    """
+    with np.errstate(all=setting):
+        return call(x, y)
+
+
+def _compare_into(name: str, kind: str, x, y):
+    """Call `np.less(x, y, out=...)` with an output of one kind, and return the result and the output.
+
+    Args:
+        name: A key of COMPARE_UFUNCS.
+        kind: "fresh", a new bool array; "strided", every second element of
+            a bool array; "float", a float64 array, which NumPy casts the
+            answers into; "overlapping", the bytes of x seen as bools, which
+            NumPy copies x out of first; "where", a bool array written only
+            where x > 0; "readonly", which NumPy refuses.
+        x: The first operand.
+        y: The second.
+
+    Returns:
+        (the result, the output), so that both are compared.
+    """
+    n = len(x)
+    if kind == "fresh":
+        out = np.zeros(n, np.bool_)
+    elif kind == "strided":
+        out = np.zeros(2 * n, np.bool_)[::2]
+    elif kind == "float":
+        out = np.full(n, 7.0)
+    elif kind == "overlapping":
+        out = x.view(np.bool_)[:n]
+    elif kind == "where":
+        out = np.zeros(n, np.bool_)
+        return COMPARE_UFUNCS[name][0](x, y, out=out, where=x > 0), out
+    else:
+        out = np.zeros(n, np.bool_)
+        out.flags.writeable = False
+    return COMPARE_UFUNCS[name][0](x, y, out=out), out
+
+
+# What each kind of output of _compare_into expects: taken, left to NumPy, or
+# either. NumPy casts into a float64 output through a buffer of bools, copies
+# an input the output overlaps, and calls the loop once per run of True of a
+# `where` mask; whether it does each with contiguous steps is NumPy's affair.
+COMPARE_OUTPUTS = {"fresh": TAKES, "strided": NEVER, "float": MAYBE, "overlapping": MAYBE, "where": MAYBE,
+                   "readonly": NEVER}
+
+
+def _compare_mixed(x_type: str, y_type: str, n: int) -> tuple:
+    """Build operands of two element types, from the same random float64 values.
+
+    Args:
+        x_type: NumPy type name of the first, such as "float32".
+        y_type: The second's.
+        n: Element count.
+
+    Returns:
+        (x, y): an integer type gets the values scaled by
+        COMPARE_INTEGER_SCALE and truncated, a float or complex type the
+        values themselves.
+    """
+    built = []
+    for arg, type_name in (("x", x_type), ("y", y_type)):
+        v = values("f64", n, arg=arg)
+        built.append((v * COMPARE_INTEGER_SCALE if np.dtype(type_name).kind in "iu" else v).astype(type_name))
+    return tuple(built)
+
+
+# Pairs of element types for the mixed cases, and whether they reach the
+# float64 loop: NumPy promotes float32 and int64 against float64 to float64
+# and casts through buffers, which it may hand the loop as whole runs or not;
+# float32 and int64 alone have loops of their own.
+COMPARE_MIXED = ((("float32", "float64"), MAYBE), (("int64", "float64"), MAYBE), (("float64", "int32"), MAYBE),
+                 (("float32", "float32"), NEVER), (("int64", "int64"), NEVER), (("float64", "complex128"), NEVER))
+
+
+def _compare_flags(call: Callable, x, y):
+    """Make a comparison with the invalid and inexact flags raised, and return its result and the flags it left."""
+    return _float_flags_after(call, x, y)
+
+
+def _compare_broadcast(shape: tuple[int, ...], other: tuple[int, ...]) -> tuple:
+    """Build operands of two shapes that broadcast against each other: random values, and values with NaNs."""
+    return (values("f64", math.prod(shape), arg="x").reshape(shape),
+            values("f64", math.prod(other), COMPARE_NAN_CLASS, 0, "y").reshape(other))
+
+
+def _compare_filter(name: str, x, y):
+    """Select the elements of x for which `x < 0.5`, or another comparison with 0.5, holds: `x[x < 0.5]`."""
+    return x[COMPARE_UFUNCS[name][1](x, 0.5)]
+
+
+def _compare_where(name: str, x, y):
+    """Call `np.where(x < 0.5, x, y)`, or the same with another comparison."""
+    return np.where(COMPARE_UFUNCS[name][1](x, 0.5), x, y)
+
+
+def _compare_value_cases(name: str) -> Iterator[Case]:
+    """Yield one comparison's sweep over values against an array.
+
+    Args:
+        name: A key of COMPARE_UFUNCS.
+
+    Yields:
+        Every value class in either operand at every size of COMPARE_SIZES,
+        written as the operator; ties with zeros of both signs, NaNs of
+        unusual payloads in both and every pair of special values, through
+        the ufunc and the operator.
+    """
+    ufunc, _, symbol = COMPARE_UFUNCS[name]
+    kernel = _compare_kernel(name)
+    plain, positional = judge_cases.classes("f64")
+    call = partial(_operator_arrays, name)
+    for n in COMPARE_SIZES:
+        for cls in (*plain, *positional):
+            yield Case("compare", f"x {symbol} y f64 n={n} x={cls}", partial(_compare_pair, n, cls, judge_cases.RANDOM),
+                       call, kernel)
+            yield Case("compare", f"x {symbol} y f64 n={n} y={cls}", partial(_compare_pair, n, judge_cases.RANDOM, cls),
+                       call, kernel)
+        for text, spelled in ((f"x {symbol} y", call), (f"np.{name}(x, y)", partial(_ufunc_arrays, name))):
+            yield Case("compare", f"{text} f64 n={n} ties with signed zeros", partial(_compare_ties, n), spelled, kernel)
+            yield Case("compare", f"{text} f64 n={n} both=signalling and negative NaNs",
+                       partial(_compare_unusual_nans, n), spelled, kernel)
+    pairs = len(COMPARE_SPECIAL_BITS) ** 2
+    for count in sorted({*range(1, 34), pairs}):
+        if count <= pairs:
+            yield Case("compare", f"np.{name}(x, y) f64 every pair of special values, first {count}",
+                       partial(_compare_grid, count), partial(_ufunc_arrays, name), kernel)
+
+
+def _compare_number_cases(name: str) -> Iterator[Case]:
+    """Yield one comparison's sweep against a number on either side.
+
+    Args:
+        name: A key of COMPARE_UFUNCS.
+
+    Yields:
+        Random arrays, and arrays with NaNs of unusual payloads, against each
+        of COMPARE_NUMBERS at every size of COMPARE_FEW_SIZES, the number
+        second and first, through the ufunc and the operator, as an
+        np.float64 and as a Python float with the same bits; a Python float
+        first through the operator is served by the reflected comparison's
+        loop (COMPARE_REFLECTED). A Python int is compared too.
+    """
+    _, _, symbol = COMPARE_UFUNCS[name]
+    kernel = _compare_kernel(name)
+    reflected = _compare_kernel(COMPARE_REFLECTED[name])
+    for n in COMPARE_FEW_SIZES:
+        for unusual in (False, True):
+            data = "signalling and negative NaNs" if unusual else "random"
+            make = partial(_compare_number_operand, n, unusual)
+            for label, number in COMPARE_NUMBERS:
+                python = float(number)
+                for text, spelled, expect in (
+                        (f"np.{name}(x, {label})", partial(_ufunc_number, name, number), kernel),
+                        (f"np.{name}({label}, x)", partial(_ufunc_number_first, name, number), kernel),
+                        (f"x {symbol} np.float64({label})", partial(_operator_number, name, number), kernel),
+                        (f"np.float64({label}) {symbol} x", partial(_operator_number_first, name, number), kernel),
+                        (f"x {symbol} {label}", partial(_operator_number, name, python), kernel),
+                        (f"{label} {symbol} x", partial(_operator_number_first, name, python), reflected)):
+                    yield Case("compare", f"{text} f64 n={n} x={data}", make, spelled, expect)
+        make = partial(_compare_number_operand, n, False)
+        yield Case("compare", f"x {symbol} 1 f64 n={n}", make, partial(_operator_number, name, 1), kernel)
+        yield Case("compare", f"1 {symbol} x f64 n={n}", make, partial(_operator_number_first, name, 1), reflected)
+
+
+def _compare_layout_cases(name: str) -> Iterator[Case]:
+    """Yield one comparison on every layout of both operands, against an array and against a number on either side.
+
+    Args:
+        name: A key of COMPARE_UFUNCS.
+
+    Yields:
+        One case per spelling, size and layout. A layout in
+        COMPARE_TAKEN_LAYOUTS is taken, a layout in COMPARE_DECLINED_LAYOUTS
+        is left to NumPy, and on the others NumPy may copy first or not.
+    """
+    kernel = _compare_kernel(name)
+    spellings = (
+        (f"np.{name}(x, y)", partial(_ufunc_arrays, name)),
+        (f"np.{name}(x, 0.5)", partial(_ufunc_number, name, 0.5)),
+        (f"np.{name}(0.5, x)", partial(_ufunc_number_first, name, 0.5)),
+    )
+    for n in COMPARE_LAYOUT_SIZES:
+        for variant in variants_for("f64", n):
+            if kernel is None or n == 0 or variant.name in COMPARE_DECLINED_LAYOUTS:
+                expect = None
+            elif variant.name in COMPARE_TAKEN_LAYOUTS:
+                expect = kernel
+            else:
+                expect = ANY
+            for text, spelled in spellings:
+                yield Case("compare", f"{text} f64 n={n} layout={variant.name}",
+                           partial(_compare_pair, n, judge_cases.RANDOM, judge_cases.RANDOM, variant, variant),
+                           spelled, expect)
+
+
+def _compare_misc_cases(name: str) -> Iterator[Case]:
+    """Yield one comparison with outputs, broadcasting, other element types, error settings and flags.
+
+    Args:
+        name: A key of COMPARE_UFUNCS.
+
+    Yields:
+        Every kind of output of _compare_into; every second element of an
+        array against an array, a number or a number first, which is not
+        taken; operands that broadcast, whose inner loops step by one element
+        and zero and are taken; a matrix's every second column against a
+        row; mixed element types; NaNs under each of COMPARE_ERRSTATES; the
+        flags each form leaves; and the comparison used as a filter and in
+        np.where.
+    """
+    _, _, symbol = COMPARE_UFUNCS[name]
+    kernel = _compare_kernel(name)
+    for n in COMPARE_FEW_SIZES:
+        for kind, expectation_kind in COMPARE_OUTPUTS.items():
+            expect = {TAKES: kernel, NEVER: None, MAYBE: ANY if kernel else None}[expectation_kind]
+            # NumPy hands the loop one element with the step of a contiguous
+            # array, whatever the output's own step.
+            if kind == "strided" and n == 1 and kernel:
+                expect = ANY
+            yield Case("compare", f"np.{name}(x, y, out=...) f64 n={n} out={kind}",
+                       partial(_compare_pair, n, judge_cases.RANDOM, "nan_some"), partial(_compare_into, name, kind),
+                       expect)
+        for (x_type, y_type), expectation_kind in COMPARE_MIXED:
+            expect = ANY if kernel and expectation_kind == MAYBE else None
+            yield Case("compare", f"x {symbol} y {x_type} with {y_type} n={n}", partial(_compare_mixed, x_type, y_type, n),
+                       partial(_operator_arrays, name), expect)
+        for setting in COMPARE_ERRSTATES:
+            for text, spelled, make in (
+                    (f"x {symbol} y", partial(_operator_arrays, name), partial(_compare_unusual_nans, n)),
+                    (f"x {symbol} nan", partial(_operator_number, name, np.float64(np.nan)),
+                     partial(_compare_number_operand, n, False)),
+                    (f"nan {symbol} x", partial(_ufunc_number_first, name, np.float64(np.nan)),
+                     partial(_compare_number_operand, n, True))):
+                yield Case("compare", f"np.errstate(all={setting!r}) {text} f64 n={n}", make,
+                           partial(_compare_errstate, setting, spelled), kernel)
+        for text, spelled, make in (
+                (f"x {symbol} y", partial(_operator_arrays, name), partial(_compare_unusual_nans, n)),
+                (f"x {symbol} 0.5", partial(_operator_number, name, 0.5), partial(_compare_number_operand, n, True)),
+                (f"np.{name}(nan, x)", partial(_ufunc_number_first, name, np.float64(np.nan)),
+                 partial(_compare_number_operand, n, False))):
+            yield Case("compare", f"flags left by {text} f64 n={n}", make, partial(_compare_flags, spelled), kernel)
+        yield Case("compare", f"x[x {symbol} 0.5] f64 n={n}", partial(_compare_number_operand, n, True),
+                   partial(_compare_filter, name), kernel)
+        yield Case("compare", f"np.where(x {symbol} 0.5, x, y) f64 n={n}",
+                   partial(_compare_pair, n, "nan_some", judge_cases.RANDOM), partial(_compare_where, name), kernel)
+        # One element is contiguous to NumPy whatever its step.
+        strided = ANY if n == 1 and kernel else None
+        for text, spelled in ((f"x[::2] {symbol} y[::2]", partial(_operator_arrays, name)),
+                              (f"x[::2] {symbol} 0.5", partial(_operator_number, name, 0.5)),
+                              (f"np.{name}(0.5, x[::2])", partial(_ufunc_number_first, name, 0.5))):
+            yield Case("compare", f"{text} f64 n={n}", partial(_compare_pair, n, "nan_some", judge_cases.RANDOM,
+                                                                 _STRIDED, _STRIDED), spelled, strided)
+    for shape, other in COMPARE_BROADCASTS:
+        for first in (True, False):
+            make = partial(_compare_broadcast, shape, other) if first else partial(_swapped_broadcast, shape, other)
+            yield Case("compare", f"x {symbol} y f64 shapes {shape if first else other} and {other if first else shape}",
+                       make, partial(_operator_arrays, name), kernel)
+    # A matrix's every second column steps by two elements, which NumPy's
+    # iterator copies through its buffers in runs it then hands the loop
+    # contiguous, measured with NumPy 2.5.5; whether it does is its affair.
+    shape = COMPARE_BROADCASTS[0][0]
+    yield Case("compare", f"m[:, ::2] {symbol} row f64 shape {shape}", partial(_every_second_column, shape),
+               partial(_operator_arrays, name), ANY if kernel else None)
+
+
+def _swapped_broadcast(shape: tuple[int, ...], other: tuple[int, ...]) -> tuple:
+    """Build the operands of _compare_broadcast in the other order."""
+    x, y = _compare_broadcast(shape, other)
+    return y, x
+
+
+def _every_second_column(shape: tuple[int, int]) -> tuple:
+    """Build every second column of a matrix of `shape`, whose inner loop steps by two elements, and a row to compare it with."""
+    m = values("f64", math.prod(shape), arg="x").reshape(shape)[:, ::2]
+    return m, values("f64", m.shape[1], arg="y")
+
+
+def compare_cases() -> Iterator[Case]:
+    """Yield the cases of the float64 comparisons: `<`, `<=`, `>`, `>=`, `==` and `!=`.
+
+    On ARM64 the binding's loops take a comparison of float64 operands into
+    bools when both inputs step by one element, or one steps by one and the
+    other, a number or a broadcast column, by zero, and the output steps by
+    one bool and shares no byte with an input: `x < y`, `x < 0.5`,
+    `np.less(0.5, x)`, `0.5 < x` (which Python makes `x > 0.5`). Every other
+    step pattern is NumPy's, and so is every other element type. On other
+    architectures every call is NumPy's.
+    """
+    for name in COMPARE_UFUNCS:
+        yield from _compare_value_cases(name)
+        yield from _compare_number_cases(name)
+        yield from _compare_layout_cases(name)
+        yield from _compare_misc_cases(name)
+
+
 # --- bottleneck's nanmean, nanstd, nanmin and nanmax -----------------------
 
 # The four functions served through bottleneck, each an operation of its own.
@@ -8014,6 +8502,7 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "median": median_cases,
     "unique": unique_cases,
     "inplace": inplace_cases,
+    "compare": compare_cases,
     **{f"bn.{function}": partial(bottleneck_cases, function) for function in BN_FUNCTIONS},
     "argsort": argsort_cases,
     "ufunc": ufunc_cases,

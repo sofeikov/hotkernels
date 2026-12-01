@@ -52,7 +52,8 @@
 // sums along rows of a few elements, where NumPy calls its loop once a row;
 // and,
 // on ARM64, for float64 adds and subtracts in place, where what decides the
-// speed is which core's cache holds the output (hook_loop.c). They are plain
+// speed is which core's cache holds the output, and for float64 comparisons,
+// whose NumPy loop is slower than memory (hook_loop.c). They are plain
 // C in the hook files, not
 // kernels from `kernels/`, and the judge does not see them; `delivery check`
 // compares them with NumPy as it does the rest of the binding. They are
@@ -79,6 +80,7 @@ typedef enum {
     HK_ARGMAX_ROWS_F32, HK_ARGMAX_ROWS_F64, HK_ARGMIN_ROWS_F32, HK_ARGMIN_ROWS_F64,
     HK_ADD_INPLACE_F64, HK_SUBTRACT_INPLACE_F64, HK_ADD_INPLACE_F32, HK_SUBTRACT_INPLACE_F32,
     HK_MULTIPLY_INPLACE_F64, HK_DIVIDE_INPLACE_F64,
+    HK_LESS_F64, HK_LESS_EQUAL_F64, HK_GREATER_F64, HK_GREATER_EQUAL_F64, HK_EQUAL_F64, HK_NOT_EQUAL_F64,
     HK_SUM_ROWS_F64, HK_SUM_ROWS_F32,
     // Not a loop of the binding's own: NumPy's inner loops, called directly
     // for elementwise ufunc calls on small arrays (hook_ufunc.c).
@@ -94,7 +96,7 @@ typedef enum {
     HK_OP_NONZERO, HK_OP_CUMSUM, HK_OP_ASTYPE, HK_OP_SUM, HK_OP_COUNT_NONZERO,
     HK_OP_HISTOGRAM, HK_OP_BINCOUNT, HK_OP_ISIN, HK_OP_SEARCHSORTED, HK_OP_INTERP,
     HK_OP_WHERE, HK_OP_ACCUMULATE, HK_OP_REDUCEAT, HK_OP_ANY, HK_OP_ROUND, HK_OP_MEDIAN,
-    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC,
+    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE,
     // bottleneck's functions: a call counted here was left to bottleneck.
     HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX,
     HK_OPERATION_COUNT
