@@ -1135,6 +1135,27 @@ def _unique() -> np.ndarray:
     return np.unique(np.resize(np.array([7, -3, 0], np.int64), PROBE_N))
 
 
+def _unique_counts() -> tuple:
+    """Probe the function hook: `np.unique(x, return_counts=True)` on PROBE_N int64 values with gaps.
+
+    The elements are -3, 0 and 7 in an order that gives each a different
+    count, so a kernel that counted in the wrong place, or wrote a count for
+    a value that is absent, fails.
+    """
+    return np.unique(np.resize(np.array([7, -3, 0, 7, 0, 7], np.int64), PROBE_N), return_counts=True)
+
+
+def _unique_inverse() -> tuple:
+    """Probe the function hook: `np.unique` with every flag on a matrix of PROBE_N int64 values with gaps.
+
+    The inverse has the matrix's shape and numbers -3, 0 and 7 as 0, 1 and
+    2; the first index of each is a different place, so a kernel that numbered
+    the range rather than the values present, or lost the shape, fails.
+    """
+    x = np.resize(np.array([0, 7, 0, -3], np.int64), PROBE_N).reshape(PROBE_ROWS, -1)
+    return np.unique(x, return_index=True, return_inverse=True, return_counts=True)
+
+
 def _isin(dtype: type = np.int64) -> np.ndarray:
     """Probe the function hook: `np.isin` with two test values.
 
@@ -1649,7 +1670,8 @@ HOOKS: tuple[Hook, ...] = (
     Hook("function.median", FUNCTION, (Probe("median_f64", _median),)),
     Hook("function.quantile", FUNCTION, (Probe("quantile_f64", _quantile),)),
     Hook("function.percentile", FUNCTION, (Probe("percentile_f64", _percentile),)),
-    Hook("function.unique", FUNCTION, (Probe("unique_i64", _unique),)),
+    Hook("function.unique", FUNCTION, (Probe("unique_i64", _unique), Probe("unique_counts_i64", _unique_counts),
+                                       Probe("unique_inverse_i64", _unique_inverse))),
     Hook("function.sort", FUNCTION, (
         Probe("sort_rows_f64", _sort_rows_function),
         Probe("sort_stable_f64", _sort_stable_function),
@@ -1893,6 +1915,11 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("any_rows_bool", "m.any(axis=1)", "bool", "any", ("method.any", "function.any")),
     KernelInfo("any_cols_bool", "m.any(axis=0)", "bool", "any", ("method.any", "function.any")),
     KernelInfo("unique_i64", "np.unique", "int64", "unique", ("function.unique",)),
+    # Indented under the row above: the same call asking for counts, an
+    # inverse or first indices. The counts are taken for each of them; the
+    # inverse kernel runs as well when the inverse is asked for.
+    KernelInfo("unique_counts_i64", "  counts, inverse", "int64", "unique", ("function.unique",)),
+    KernelInfo("unique_inverse_i64", "  return_inverse", "int64", "unique", ("function.unique",)),
     # The stable kinds only: kind='stable', kind='mergesort' and stable=True.
     KernelInfo("argsort_f64", "np.argsort, stable", "float64", "argsort", ("method.argsort",)),
     KernelInfo("argsort_i64", "np.argsort, stable", "int64", "argsort", ("method.argsort",)),

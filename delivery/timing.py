@@ -972,6 +972,12 @@ TAKEN: tuple[Timed, ...] = (
           np.bincount, "bincount_i64"),
     *(Timed("unique", "np.unique(x)", f"int64, {classes} values", partial(_labels, classes), np.unique, "unique_i64")
       for classes in UNIQUE_LABELS),
+    *(Timed("unique", "np.unique(x, return_counts=True)", f"int64, {classes} values", partial(_labels, classes),
+            partial(np.unique, return_counts=True), "unique_counts_i64")
+      for classes in UNIQUE_LABELS),
+    *(Timed("unique", "np.unique(x, return_inverse=True)", f"int64, {classes} values", partial(_labels, classes),
+            partial(np.unique, return_inverse=True), "unique_inverse_i64")
+      for classes in UNIQUE_LABELS),
     Timed("isin", "np.isin(x, eight_values)", "int64, values close together", _narrow_ints, lambda x: np.isin(x, ISIN_TEST), "isin_i64"),
     Timed("isin", "np.isin(x, eight_values)", "int32, values close together", partial(_narrow_ints, dtype=np.int32),
           lambda x: np.isin(x, ISIN_TEST), "isin_i32"),

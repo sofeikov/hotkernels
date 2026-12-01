@@ -3196,6 +3196,26 @@ static HK_TARGET_KERNEL_LEVEL void unique_range(const hk_any_i64 *x, size_t n, i
     *largest = hi;
 }
 
+// Reads the `n` int64 elements at `x`, n >= 1, for their smallest and
+// largest, with the lock released from HK_NOGIL_MIN_N elements. True when the
+// range between them is narrow (UNIQUE_FREE_SPAN): then `smallest` is the
+// first value of the range and `span` its number of values.
+static bool unique_narrow_range(const hk_any_i64 *x, npy_intp n, int64_t *smallest, npy_intp *span) {
+    int64_t largest;
+    {
+        HK_BEGIN_NOGIL(n)
+        unique_range(x, (size_t)n, smallest, &largest);
+        HK_END_NOGIL
+    }
+    // The width of the range less one, in unsigned arithmetic, where it
+    // cannot overflow: at most 2^64 - 1.
+    const uint64_t width = (uint64_t)largest - (uint64_t)*smallest;
+    const npy_intp limit = n > UNIQUE_FREE_SPAN ? n : UNIQUE_FREE_SPAN;
+    if (width >= (uint64_t)limit) return false;
+    *span = (npy_intp)width + 1;
+    return true;
+}
+
 // np.unique(x) for an int64 array `x`, of any shape and at least one element,
 // C-contiguous: the unique_i64 kernel. Returns a new reference, or NULL with
 // no exception set for a call that is NumPy's.
@@ -3217,18 +3237,9 @@ static HK_TARGET_KERNEL_LEVEL void unique_range(const hk_any_i64 *x, size_t n, i
 static HK_NOINLINE PyObject *unique_values(PyArrayObject *x) {
     const npy_intp n = PyArray_SIZE(x);
     const hk_any_i64 *data = PyArray_DATA(x);
-    int64_t smallest, largest;
-    {
-        HK_BEGIN_NOGIL(n)
-        unique_range(data, (size_t)n, &smallest, &largest);
-        HK_END_NOGIL
-    }
-    // The width of the range less one, in unsigned arithmetic, where it
-    // cannot overflow: at most 2^64 - 1.
-    const uint64_t width = (uint64_t)largest - (uint64_t)smallest;
-    const npy_intp limit = n > UNIQUE_FREE_SPAN ? n : UNIQUE_FREE_SPAN;
-    if (width >= (uint64_t)limit) return NULL;
-    const npy_intp span = (npy_intp)width + 1;
+    int64_t smallest;
+    npy_intp span;
+    if (!unique_narrow_range(data, n, &smallest, &span)) return NULL;
 
     int64_t on_stack[UNIQUE_FREE_SPAN];
     int64_t *table = span <= UNIQUE_FREE_SPAN ? on_stack : malloc((size_t)span * sizeof(int64_t));
@@ -3251,18 +3262,167 @@ static HK_NOINLINE PyObject *unique_values(PyArrayObject *x) {
     return result;
 }
 
-// True when a flag of np.unique was not given or is False itself. Anything
-// else, 0 and None included, is NumPy's to interpret.
-static inline bool unique_flag_off(PyObject *flag) {
-    return flag == NULL || flag == Py_False;
+// The parts of np.unique's answer a call asks for beyond the distinct values,
+// by its flags return_index, return_inverse and return_counts.
+typedef struct {
+    // return_index=True: the first index of each distinct value.
+    bool index;
+    // return_inverse=True: each element's place among the distinct values.
+    bool inverse;
+    // return_counts=True: how many times each distinct value occurs.
+    bool counts;
+} unique_parts;
+
+// The index of the first element of each of the `count` distinct values, into
+// `first`: each element of the `n` at `x` in turn is given its rank by `rank`
+// (entry x - lo; -1 for a value absent), until every rank has been seen. A
+// loop of the binding's own rather than a kernel: on labels it stops after a
+// few elements, once each class has appeared, and reads the whole array only
+// when a value first appears at its end. Each element is tested against the
+// range and its rank against -1, so a thread that wrote the array since the
+// counts were taken can leave an entry at -1, never make the loop read or
+// write outside its buffers.
+static void unique_first(const hk_any_i64 *x, npy_intp n, const int64_t *rank, int64_t lo, npy_intp span,
+                         npy_intp *first, npy_intp count) {
+    for (npy_intp r = 0; r < count; r++) first[r] = -1;
+    npy_intp seen = 0;
+    for (npy_intp i = 0; i < n && seen < count; i++) {
+        const uint64_t offset = (uint64_t)x[i] - (uint64_t)lo;
+        if (offset >= (uint64_t)span) continue;
+        const int64_t r = rank[offset];
+        if (r >= 0 && first[r] < 0) {
+            first[r] = i;
+            seen++;
+        }
+    }
 }
 
-// np.unique(ar) for an int64 ndarray `ar` of at least one dimension and one
-// element, with return_index, return_inverse and return_counts absent or
-// False, axis absent or None, equal_nan absent or a bool (it means nothing
-// for integers), and sorted absent or True. The parameters are those of NumPy
-// 2.3 to 2.5: five by position, equal_nan and sorted by keyword only.
-// sorted=False is NumPy's: its order is that of NumPy's hash set.
+// Drops the references to the arrays of a tuple np.unique did not get to
+// return, any of which may be NULL, and clears the error a failed allocation
+// set: the call is then NumPy's.
+static void unique_drop(PyObject *values, PyObject *index, PyObject *inverse, PyObject *counts) {
+    Py_XDECREF(values);
+    Py_XDECREF(index);
+    Py_XDECREF(inverse);
+    Py_XDECREF(counts);
+    PyErr_Clear();
+}
+
+// np.unique(x, return_index=..., return_inverse=..., return_counts=...) for an
+// int64 array `x`, of any shape and at least one element, C-contiguous, with
+// at least one part asked for: the unique_counts_i64 kernel, and
+// unique_inverse_i64 for an inverse. Returns a new reference to the tuple
+// NumPy returns, or NULL with no exception set for a call that is NumPy's.
+//
+// For an integer array every NumPy release from 2.3 answers with a tuple: the
+// distinct values in ascending order, of the array's element type, then the
+// parts asked for, in the order index, inverse, counts. Each part is an
+// array of np.intp; the index and the counts have one element per distinct
+// value, and the inverse has the array's shape (_unique1d reshapes it to
+// `inverse_shape`, the shape of `ar`, when axis is None). The index is the
+// first occurrence: NumPy sorts with a stable mergesort when it is asked for.
+//
+// After the scan, a narrow range is counted by the kernel into a buffer of
+// one counter per value of the range, on the stack up to UNIQUE_FREE_SPAN
+// values. The counters that are not zero give the distinct values and their
+// counts; the buffer is then turned into the table of ranks that the inverse
+// kernel and the first-index loop read: each value's place among the
+// distinct ones, -1 for a value absent. np.intp is int64 on both platforms
+// the kernels are built for, so the kernels write the parts in place.
+//
+// The lock is released for the scan and the kernels from HK_NOGIL_MIN_N
+// elements. The kernels ignore elements outside the range they are given,
+// and the inverse kernel writes -1 for them, so a thread that writes the
+// array between the reads can change the answer, never make a kernel read or
+// write outside its buffers.
+static HK_NOINLINE PyObject *unique_with_parts(PyArrayObject *x, unique_parts parts) {
+    _Static_assert(sizeof(npy_intp) == sizeof(int64_t), "the kernels write np.intp as int64");
+    const npy_intp n = PyArray_SIZE(x);
+    const hk_any_i64 *data = PyArray_DATA(x);
+    int64_t lo;
+    npy_intp span;
+    if (!unique_narrow_range(data, n, &lo, &span)) return NULL;
+
+    int64_t on_stack[UNIQUE_FREE_SPAN];
+    int64_t *table = span <= UNIQUE_FREE_SPAN ? on_stack : malloc((size_t)span * sizeof(int64_t));
+    if (table == NULL) return NULL;
+    {
+        HK_BEGIN_NOGIL(n)
+        unique_counts_i64((const int64_t *)data, table, (size_t)n, lo, (size_t)span);
+        HK_END_NOGIL
+    }
+    npy_intp count = 0;
+    for (npy_intp j = 0; j < span; j++) count += table[j] != 0;
+
+    // The tuple's arrays: the values, then the parts asked for.
+    PyObject *values = PyArray_SimpleNew(1, &count, PyArray_TYPE(x));
+    PyObject *index = parts.index ? PyArray_SimpleNew(1, &count, NPY_INTP) : NULL;
+    PyObject *inverse = parts.inverse ? PyArray_SimpleNew(PyArray_NDIM(x), PyArray_DIMS(x), NPY_INTP) : NULL;
+    PyObject *counts = parts.counts ? PyArray_SimpleNew(1, &count, NPY_INTP) : NULL;
+    if (values == NULL || (parts.index && index == NULL) || (parts.inverse && inverse == NULL) ||
+        (parts.counts && counts == NULL)) {
+        if (table != on_stack) free(table);
+        unique_drop(values, index, inverse, counts);
+        return NULL;
+    }
+
+    // The values present and their counts, in ascending order, and the ranks.
+    int64_t *value_out = PyArray_DATA((PyArrayObject *)values);
+    npy_intp *count_out = counts != NULL ? PyArray_DATA((PyArrayObject *)counts) : NULL;
+    npy_intp rank = 0;
+    for (npy_intp j = 0; j < span; j++) {
+        if (table[j] == 0) {
+            table[j] = -1;
+            continue;
+        }
+        value_out[rank] = (int64_t)((uint64_t)lo + (uint64_t)j);
+        if (count_out != NULL) count_out[rank] = (npy_intp)table[j];
+        table[j] = rank++;
+    }
+    if (inverse != NULL || index != NULL) {
+        HK_BEGIN_NOGIL(n)
+        if (inverse != NULL) {
+            unique_inverse_i64((const int64_t *)data, table, PyArray_DATA((PyArrayObject *)inverse), (size_t)n, lo,
+                               (size_t)span);
+        }
+        if (index != NULL) unique_first(data, n, table, lo, span, PyArray_DATA((PyArrayObject *)index), count);
+        HK_END_NOGIL
+    }
+    if (table != on_stack) free(table);
+
+    PyObject *result = PyTuple_New(1 + parts.index + parts.inverse + parts.counts);
+    if (result == NULL) {
+        unique_drop(values, index, inverse, counts);
+        return NULL;
+    }
+    // PyTuple_SET_ITEM steals each reference.
+    Py_ssize_t slot = 0;
+    PyTuple_SET_ITEM(result, slot++, values);
+    if (index != NULL) PyTuple_SET_ITEM(result, slot++, index);
+    if (inverse != NULL) PyTuple_SET_ITEM(result, slot++, inverse);
+    if (counts != NULL) PyTuple_SET_ITEM(result, slot++, counts);
+    hk_take(HK_UNIQUE_COUNTS_I64);
+    if (inverse != NULL) hk_take(HK_UNIQUE_INVERSE_I64);
+    return result;
+}
+
+// Reads a flag of np.unique into `on`. True when it was not given or is True
+// or False itself; anything else, 0 and None included, is NumPy's to
+// interpret.
+static inline bool unique_flag(PyObject *flag, bool *on) {
+    *on = flag == Py_True;
+    return flag == NULL || flag == Py_False || flag == Py_True;
+}
+
+// np.unique(ar, ...) for an int64 ndarray `ar` of at least one dimension and
+// one element, with return_index, return_inverse and return_counts each
+// absent, True or False, axis absent or None, equal_nan absent or a bool (it
+// means nothing for integers), and sorted absent or True. The parameters are
+// those of NumPy 2.3 to 2.5: five by position, equal_nan and sorted by
+// keyword only. sorted=False is NumPy's: for the plain call its order is that
+// of NumPy's hash set. np.unique_counts, np.unique_inverse and np.unique_all
+// call np.unique by name with flags of True and False, so they arrive here
+// too and build their named tuples from what is returned.
 //
 // An array of any layout is taken: one that is not C-contiguous is copied in
 // C order first, as NumPy's own flatten() copies every array.
@@ -3281,19 +3441,22 @@ static HK_NOINLINE PyObject *try_unique(PyObject *const *args, Py_ssize_t nargs,
     if (PyArray_TYPE(x) != NPY_INT64 || !PyArray_ISNOTSWAPPED(x) || PyArray_NDIM(x) < 1 || PyArray_SIZE(x) < 1) {
         return NULL;
     }
-    if (!unique_flag_off(bound[RETURN_INDEX]) || !unique_flag_off(bound[RETURN_INVERSE]) ||
-        !unique_flag_off(bound[RETURN_COUNTS]) || !hk_is_absent(bound[AXIS])) {
+    unique_parts parts;
+    if (!unique_flag(bound[RETURN_INDEX], &parts.index) || !unique_flag(bound[RETURN_INVERSE], &parts.inverse) ||
+        !unique_flag(bound[RETURN_COUNTS], &parts.counts) || !hk_is_absent(bound[AXIS])) {
         return NULL;
     }
     if (bound[EQUAL_NAN] != NULL && !PyBool_Check(bound[EQUAL_NAN])) return NULL;
     if (bound[SORTED] != NULL && bound[SORTED] != Py_True) return NULL;
-    if (PyArray_IS_C_CONTIGUOUS(x)) return unique_values(x);
+    const bool plain = !parts.index && !parts.inverse && !parts.counts;
+    if (PyArray_IS_C_CONTIGUOUS(x)) return plain ? unique_values(x) : unique_with_parts(x, parts);
+    // The copy keeps the array's shape, which the inverse takes.
     PyObject *copy = PyArray_NewCopy(x, NPY_CORDER);
     if (copy == NULL) {
         PyErr_Clear();
         return NULL;
     }
-    PyObject *result = unique_values((PyArrayObject *)copy);
+    PyObject *result = plain ? unique_values((PyArrayObject *)copy) : unique_with_parts((PyArrayObject *)copy, parts);
     Py_DECREF(copy);
     return result;
 }
