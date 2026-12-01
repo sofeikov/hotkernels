@@ -230,15 +230,148 @@ static inline bool is_integer_array(PyObject *index) {
     return hk_is_plain_array(index) && PyTypeNum_ISINTEGER(PyArray_TYPE((PyArrayObject *)index));
 }
 
-// The compress kernels on a buffer of the binding's own. See binding.h.
+// ---------------------------------------------------------------- compress
+//
+// x[mask], np.compress and np.extract return a new array of exactly the
+// selected elements. The kernels' output is scratch (their spec.py): given n
+// elements, they may write anywhere in an n-element buffer, whatever count
+// they return. Running one on a buffer of n elements and copying the
+// selected ones out cost a third of the kernel's speed from Python (issue
+// 20): at a million float32 elements, half selected, the copy and the
+// buffer took about 50 µs beside the kernel's 140 µs (Apple M1 Pro).
+//
+// So the mask is counted first, in the pass that checks its bytes, and the
+// result is allocated at its final size. The kernel then runs block by block
+// on COMPRESS_BLOCK elements at a time, straight into the result wherever
+// the result has room for a whole block's capacity after the elements
+// already placed: what a block writes past its own count lies inside the
+// result and is overwritten by the next block. Near the end, where the
+// result has less room than a block, the block runs on a buffer on the
+// stack and its selected elements are copied in: fewer elements in all than
+// a block holds. The count costs a little more than the check alone did
+// (16 µs against 13 µs for a million bytes). An array of at most
+// HK_STACK_SCRATCH_BYTES is selected as before, on a buffer on the stack.
+//
+// Another thread may write to the mask while the lock is released. If the
+// blocks then select more or fewer elements than were counted, a block that
+// would pass the end of the result, or a result left short, drops the whole
+// result and sends the call to NumPy. A byte above 1 written after the count
+// is the hazard it was before (issue 8): the check and the kernel read the
+// mask at different times.
+
+// Elements given to the kernel at a time: the block's capacity, and what the
+// buffer on the stack holds. Its float64 elements fill 16 KB. Blocks of 1,024
+// to 16,384 elements timed the same (Apple M1 Pro, a million elements).
+#define COMPRESS_BLOCK 2048
+// The count in each byte lane of a 64-bit word stays below 256 for this many
+// words of bytes that are each 0 or 1.
+#define MASK_WORDS_PER_LANE_SUM 255
+// The low bit of every byte of a 64-bit word: a word of mask bytes that are
+// each 0 or 1 has no bit outside it.
+#define MASK_LOW_BITS 0x0101010101010101ULL
+// Every other byte of a 64-bit word, for adding neighbouring byte lanes.
+#define MASK_EVEN_BYTES 0x00FF00FF00FF00FFULL
+// Sums the four 16-bit lanes of a word into its top 16 bits.
+#define MASK_SUM_LANES_16 0x0001000100010001ULL
+// The shift that brings the top 16 bits of a word down.
+#define MASK_TOP_16_SHIFT 48
+
+// See binding.h. The bytes are read as 64-bit words, which the compiler
+// vectorises: each word is added into a word whose eight byte lanes count
+// the True bytes of their lane, emptied into the total before a lane can
+// reach 256. A dirty mask overflows the lanes, and is refused all the same.
+HK_NOINLINE HK_TARGET_KERNEL_LEVEL bool hk_mask_count_clean(const uint8_t *mask, size_t n, size_t *count) {
+    uint64_t seen = 0;
+    size_t total = 0;
+    const size_t words = n / sizeof(uint64_t);
+    for (size_t word = 0; word < words;) {
+        const size_t round = words - word < MASK_WORDS_PER_LANE_SUM ? words - word : MASK_WORDS_PER_LANE_SUM;
+        uint64_t lanes = 0;
+        for (size_t k = 0; k < round; k++) {
+            uint64_t bytes;
+            memcpy(&bytes, mask + (word + k) * sizeof(uint64_t), sizeof bytes);
+            lanes += bytes;
+            seen |= bytes;
+        }
+        // Pairs of byte lanes into 16-bit lanes, of at most 510 each, and
+        // the four of those into the top 16 bits, at most 2,040.
+        const uint64_t pairs = (lanes & MASK_EVEN_BYTES) + ((lanes >> 8) & MASK_EVEN_BYTES);
+        total += (size_t)((pairs * MASK_SUM_LANES_16) >> MASK_TOP_16_SHIFT);
+        word += round;
+    }
+    for (size_t i = words * sizeof(uint64_t); i < n; i++) {
+        seen |= mask[i];
+        total += mask[i];
+    }
+    *count = total;
+    return (seen & ~MASK_LOW_BITS) == 0;
+}
+
+// The compress kernel `kernel` on `n` elements of `x` under `mask`, into
+// `out`, which has room for `n` elements. Returns the count it selected.
+static inline size_t compress_block(hk_kernel kernel, const char *x, const bool *mask, char *out, size_t n) {
+    const void *from = x;
+    void *to = out;
+    switch (kernel) {
+    case HK_COMPRESS_F64: return compress_f64(from, mask, to, n);
+    case HK_COMPRESS_F32: return compress_f32(from, mask, to, n);
+    case HK_COMPRESS_I16: return compress_i16(from, mask, to, n);
+    default: return compress_u8(from, mask, to, n);
+    }
+}
+
+// The elements of the `n` at `x`, of `element` bytes each, that `mask`
+// selects, into `out`, which holds exactly `count` elements: the number of
+// True bytes `mask` had when it was counted. False if the mask no longer
+// selects `count` elements, when `out` is not the selection; nothing is
+// written outside `out` all the same. See the comment above COMPRESS_BLOCK.
+static HK_NOINLINE bool compress_into(hk_kernel kernel, const char *x, const bool *mask, size_t n, size_t element,
+                                      char *out, size_t count) {
+    // Doubles, so that it is aligned for any element type the kernels take.
+    double on_stack[COMPRESS_BLOCK];
+    size_t placed = 0;
+    for (size_t done = 0; done < n; done += COMPRESS_BLOCK) {
+        const size_t block = n - done < COMPRESS_BLOCK ? n - done : COMPRESS_BLOCK;
+        char *at = out + placed * element;
+        // Straight into the result when its room after the elements placed
+        // holds the block's whole capacity.
+        const bool direct = count - placed >= block;
+        const size_t selected =
+            compress_block(kernel, x + done * element, mask + done, direct ? at : (char *)on_stack, block);
+        if (selected > count - placed) return false;
+        if (!direct) memcpy(at, on_stack, selected * element);
+        placed += selected;
+    }
+    return placed == count;
+}
+
+// The selection of an array of at most HK_STACK_SCRATCH_BYTES: the mask
+// checked, the kernel run on a buffer on the stack, and the selected
+// elements copied into a new array. Counting first
+// and calling compress_into, whose frame holds a whole block, made `x[mask]`
+// on 16 elements about 8 ns slower from Python (Apple M1 Pro). `n` is below
+// HK_NOGIL_MIN_N, so the lock is held.
+static PyObject *compress_small(hk_kernel kernel, int type_num, PyArrayObject *x, PyArrayObject *mask, npy_intp n) {
+    double on_stack[HK_STACK_SCRATCH_BYTES / sizeof(double)];
+    if (!hk_mask_is_clean(PyArray_DATA(mask), (size_t)n)) return NULL;
+    npy_intp count = (npy_intp)compress_block(kernel, PyArray_DATA(x), PyArray_DATA(mask), (char *)on_stack, (size_t)n);
+    PyObject *result = PyArray_SimpleNew(1, &count, type_num);
+    if (result == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    memcpy(PyArray_DATA((PyArrayObject *)result), on_stack, (size_t)count * (size_t)PyArray_ITEMSIZE(x));
+    hk_take(kernel);
+    return result;
+}
+
+// The compress kernels into an array of their result's size. See the
+// comment above COMPRESS_BLOCK and binding.h.
 // The kernels move elements by their bits and never compute with one, so
 // each serves every element type of its width: int64 elements go to the
 // float64 kernel and int32 elements to the float32 one, counted as their
 // calls; int8 and bool to compress_u8, uint16 to compress_i16.
-// As with nonzero, the kernel's output is scratch, so it runs on a buffer of
-// n elements and the selected elements are copied into an array of exactly
-// their number. Shared with the function hooks for np.compress and
-// np.extract.
+// Shared with the function hooks for np.compress and np.extract.
 HK_NOINLINE PyObject *hk_try_compress(PyObject *array, PyObject *selector) {
     hk_kernel kernel;
     int type_num;
@@ -256,32 +389,34 @@ HK_NOINLINE PyObject *hk_try_compress(PyObject *array, PyObject *selector) {
     PyArrayObject *x = (PyArrayObject *)array, *mask = (PyArrayObject *)selector;
     const npy_intp n = PyArray_SIZE(x);
     if (n != PyArray_SIZE(mask)) return NULL;
+    if ((size_t)n * (size_t)PyArray_ITEMSIZE(x) <= HK_STACK_SCRATCH_BYTES) {
+        return compress_small(kernel, type_num, x, mask, n);
+    }
 
-    const size_t element = (size_t)PyArray_ITEMSIZE(x);
-    const size_t bytes = (size_t)n * element;
-    double on_stack[HK_STACK_SCRATCH_BYTES / sizeof(double)];
-    void *scratch = bytes <= sizeof on_stack ? (void *)on_stack : malloc(bytes);
-    if (scratch == NULL) return NULL;
-
-    npy_intp count = -1;
+    size_t counted;
+    bool clean;
     {
         HK_BEGIN_NOGIL(n)
-        if (hk_mask_is_clean(PyArray_DATA(mask), (size_t)n)) {
-            const bool *selected = PyArray_DATA(mask);
-            switch (kernel) {
-            case HK_COMPRESS_F64: count = (npy_intp)compress_f64(PyArray_DATA(x), selected, scratch, (size_t)n); break;
-            case HK_COMPRESS_F32: count = (npy_intp)compress_f32(PyArray_DATA(x), selected, scratch, (size_t)n); break;
-            case HK_COMPRESS_I16: count = (npy_intp)compress_i16(PyArray_DATA(x), selected, scratch, (size_t)n); break;
-            default: count = (npy_intp)compress_u8(PyArray_DATA(x), selected, scratch, (size_t)n); break;
-            }
-        }
+        clean = hk_mask_count_clean(PyArray_DATA(mask), (size_t)n, &counted);
         HK_END_NOGIL
     }
-    PyObject *result = count >= 0 ? PyArray_SimpleNew(1, &count, type_num) : NULL;
-    if (result != NULL) memcpy(PyArray_DATA((PyArrayObject *)result), scratch, (size_t)count * element);
-    if (scratch != (void *)on_stack) free(scratch);
+    if (!clean) return NULL;
+    npy_intp count = (npy_intp)counted;
+    PyObject *result = PyArray_SimpleNew(1, &count, type_num);
     if (result == NULL) {
         PyErr_Clear();
+        return NULL;
+    }
+    bool done;
+    {
+        // The result is new: no other thread can see it yet.
+        HK_BEGIN_NOGIL(n)
+        done = compress_into(kernel, PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, (size_t)PyArray_ITEMSIZE(x),
+                             PyArray_DATA((PyArrayObject *)result), counted);
+        HK_END_NOGIL
+    }
+    if (!done) {
+        Py_DECREF(result);
         return NULL;
     }
     hk_take(kernel);

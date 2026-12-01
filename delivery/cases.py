@@ -2841,6 +2841,83 @@ _COMPRESS_VALUE_CLASSES = {"f32": ("random", "nan_some"), "f64": ("random", "nan
                            "bool": ("random",), "i16": ("random", "extremes"), "u16": ("random", "extremes")}
 
 
+# Element counts around the blocks in which the binding runs a compress or
+# nonzero kernel into the result (COMPRESS_BLOCK in hook_index.c and
+# NONZERO_BLOCK in hook_method.c, 2,048 elements each), and one that is not a
+# whole number of the 8-byte words in which it counts the mask.
+SELECTION_BLOCK_SIZES = (2047, 2048, 2049, 4095, 4096, 4097, 6143, 6145, 20003)
+# Shares of a mask, from its start, that are False before the rest is True, or
+# True before the rest is False: selections that fill the result from one end,
+# so that the blocks that run on the stack are the first or the last ones.
+SELECTION_SPLITS = (0.25, 0.5, 0.9)
+
+
+def _split_mask(n: int, share: float, first: bool) -> np.ndarray:
+    """Return a mask whose first `share` of elements are `first` and the rest are not.
+
+    Args:
+        n: Element count.
+        share: Fraction of the mask, from its start, that holds `first`.
+        first: The value of the leading elements.
+
+    Returns:
+        The boolean array.
+    """
+    mask = np.full(n, not first)
+    mask[: int(n * share)] = first
+    return mask
+
+
+def _mask_with_bad_byte(n: int, position: int) -> np.ndarray:
+    """Return a random mask whose element at `position` is True, stored as the byte 2.
+
+    Args:
+        n: Element count.
+        position: Index of the one byte other than 0 and 1.
+
+    Returns:
+        The boolean array.
+    """
+    raw = values("bool", n, arg="mask").astype(np.uint8)
+    raw[position] = BAD_MASK_BYTES[0]
+    return raw.view(np.bool_)
+
+
+def _select(x, mask):
+    """Return `x[mask]`."""
+    return x[mask]
+
+
+def _compress_block_cases(dtype: str, kernel: str) -> Iterator[Case]:
+    """Yield the cases of `x[mask]` around the binding's blocks.
+
+    The binding counts the mask, allocates the result at its size and runs the
+    kernel block by block, straight into the result while the result has room
+    for a block and on the stack after that. These masks select from one end
+    only, and each element count is around a block's edge. A mask with one bad
+    byte, first, last or in its middle, is NumPy's: the count must see it
+    wherever it is, including in the bytes after the last whole word.
+
+    Args:
+        dtype: Element type of `x`, as a spec name.
+        kernel: The compress kernel for that type.
+
+    Yields:
+        The cases.
+    """
+    for n in SELECTION_BLOCK_SIZES:
+        for share in SELECTION_SPLITS:
+            for first in (False, True):
+                mask_maker = partial(_split_mask, n, share, first)
+                make = partial(_values_and_mask, dtype, n, "random", mask_maker)
+                yield Case("compress", f"x[mask] {dtype} n={n} first {share} of mask {first}", make, _select, kernel)
+        for position in (0, n // 2, n - 1):
+            mask_maker = partial(_mask_with_bad_byte, n, position)
+            make = partial(_values_and_mask, dtype, n, "random", mask_maker)
+            yield Case("compress", f"x[mask] {dtype} n={n} mask byte {position} is {BAD_MASK_BYTES[0]}", make, _select,
+                       None)
+
+
 def compress_cases() -> Iterator[Case]:
     """Yield the cases of `x[mask]`, `np.compress(mask, x)` and `np.extract(mask, x)`.
 
@@ -2907,6 +2984,8 @@ def compress_cases() -> Iterator[Case]:
                                    partial(_x_and_mask, dtype, n, CONTIGUOUS, other), spelling.call, None)
         yield from _select_shape_cases(dtype, kernel)
         yield from _compress_shape_cases(dtype, kernel)
+        if kernel is not None:
+            yield from _compress_block_cases(dtype, kernel)
 
 
 def _values_and_mask(dtype: str, n: int, x_class: str, mask_maker: Callable[[], np.ndarray]) -> tuple:
@@ -3709,7 +3788,31 @@ def nonzero_cases() -> Iterator[Case]:
             for spelling in taking:
                 yield Case("nonzero", f"{spelling.text} n={n} mask bytes are {byte}",
                            lambda n=n, byte=byte: (_bad_mask(n, byte),), spelling.call, None)
+    yield from _nonzero_block_cases()
     yield from nonzero_2d_cases()
+
+
+def _nonzero_block_cases() -> Iterator[Case]:
+    """Yield the cases of `np.nonzero(mask)` around the binding's blocks.
+
+    The binding counts the mask, gives the kernel as many of its first bytes
+    as there are True ones, straight into the result, and the rest in blocks,
+    whose indices it offsets by the block's start. These masks put the True
+    elements at one end, so that the first call covers a short or a long part
+    of the mask, and each element count is around a block's edge. A mask with
+    one bad byte, first, last or in its middle, is NumPy's.
+
+    Yields:
+        The cases.
+    """
+    for n in SELECTION_BLOCK_SIZES:
+        for share in SELECTION_SPLITS:
+            for first in (False, True):
+                yield Case("nonzero", f"np.nonzero(mask) n={n} first {share} of mask {first}",
+                           partial(_made, partial(_split_mask, n, share, first)), np.nonzero, "nonzero_bool")
+        for position in (0, n // 2, n - 1):
+            yield Case("nonzero", f"np.nonzero(mask) n={n} mask byte {position} is {BAD_MASK_BYTES[0]}",
+                       partial(_made, partial(_mask_with_bad_byte, n, position)), np.nonzero, None)
 
 
 # ------------------------------------------------------------ cumsum, out=
