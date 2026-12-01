@@ -317,8 +317,15 @@ That is **626,568 calls over the 35 hooked NumPy operations and bottleneck's fiv
 
 The test earned its keep while it was being written. It found two defects in the binding: `np.count_nonzero` returned a Python `int` where NumPy returns `np.intp`, and `np.histogram` issued NumPy's overflow warnings twice for a range wider than a double can hold. Neither was a wrong number. Both were differences a user's code could have observed.
 
+**Memory, checked twice.** The differential test sees results only: a wrong length passed to a correct kernel, or a loop of the binding that reads past an array, would pass it whenever the result came out right. So the same cases run twice more in continuous integration, on the x86-64 runner:
+
+- **With guard pages**, as the judge runs a kernel. `delivery check --guard-pages` replaces NumPy's allocator for array data (NumPy allows it: NEP 49) with one that ends every array exactly at an inaccessible page. A kernel, assembly or C, or a loop of the binding that touches one byte past an array crashes the run. This is the one test that catches a wrong length handed to a correct assembly kernel.
+- **Under AddressSanitizer and UndefinedBehaviorSanitizer.** `delivery sanitize` builds the binding and the kernels that ship as C with both, and runs every case on that build. They see every buffer the C code touches, including the binding's own scratch memory, which the guard pages do not, and the rest of what C leaves undefined. They do not see inside the assembly.
+
+The first sanitizer run found no access outside a buffer. It found loads of misaligned elements, in 13 loops of the binding: NumPy allows an array at an odd byte offset, most hooks take one since the kernels read any address, and the loops read it through a `double *`, which C leaves undefined and a compiler may turn into vector loads that need the alignment. None gave a wrong answer; the loops now say the alignment is one byte, and the ARM64 machine code is unchanged. Seven kernels that ship as C read such arrays the same way. The judge never places a buffer at an odd byte, so whether a kernel must accept one is the kernels' to decide; until then the sanitizer lets that one finding pass in them. A run with guard pages on the Apple M1 Pro found no access past an array.
+
 ::: note What this test does not cover
-The binding runs without guard pages. A wrong length passed to a correct kernel is caught only if it changes a result. The kernels' memory safety is established by the judge; the binding's is established by review and by the differential test, which is weaker.
+The guard pages sit after each array, not before it, and do not cover the binding's own buffers; the sanitizers cover those for the C code but not for an assembly kernel writing into them. A thread that changes an array while a kernel reads it is not tested.
 :::
 
 ## Where that leaves things
