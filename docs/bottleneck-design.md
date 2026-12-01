@@ -44,7 +44,7 @@ From Python, best of 15 calls, at 252 × 4,789, bottleneck's own call against th
 | The attempts logs say no assembly was tried | Each holds one attempt, the C itself | The documentation site requires a numbered attempt in every log |
 | No version test (open decision 2) | No version test; the development environment asks for bottleneck 1.4 or later | 1.3.8 does not import on NumPy 2. The checks of the object's layout and the probes are the guard, as for NumPy |
 
-Not built, and proposed as issues: assembly for the four kernels, the last-axis and one-dimensional forms, and kernels for NumPy's own `np.nanmean` and `np.nanstd`.
+Not built, and proposed as issues: assembly for the four kernels, the last-axis and one-dimensional forms, and kernels for NumPy's own `np.nanmean` and `np.nanstd`. The last were built later, for issue 214: [nanmean-design.md](nanmean-design.md).
 
 ## What the application calls
 

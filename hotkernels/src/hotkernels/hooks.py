@@ -190,6 +190,9 @@ PROBE_SORT_ROWS_EVERY = 20
 PROBE_SUM_N = 1003
 PROBE_SUM_DIVISOR = 7
 PROBE_SUM_OFFSET = 0.1
+# Every how many elements the nanmean, nanvar and nanstd probes hold a NaN:
+# not a divisor of 8, so the NaNs move across the lanes of NumPy's running sums.
+PROBE_NAN_EVERY = 5
 # Every how many rows the probe of the sum along rows holds a row of negative
 # zeros.
 PROBE_SUM_ROWS_ZEROS_EVERY = 5
@@ -551,6 +554,45 @@ def _median() -> list:
         x = order * 0.5
         answers.append(np.median(x, axis=None) if n % 2 == 0 else np.median(x))
     return answers
+
+
+def _nan_values() -> np.ndarray:
+    """Return the array the nanmean, nanvar and nanstd probes reduce: _sum_float's float64 values with NaNs.
+
+    Every PROBE_NAN_EVERY-th element is a NaN, so the NaNs fall on both
+    sides of the boundaries of NumPy's blocks of 8 and 128 elements. The mean
+    and the variance in NumPy's order, with zeros added in the NaNs' places,
+    differ from those of a sum that skips the NaNs' places, adds one element
+    after another, splits at n / 2 not rounded to a multiple of 8 or has
+    leaves of 256 elements, so a kernel that adds in any of those orders fails.
+    """
+    steps = (np.arange(PROBE_SUM_N) * PROBE_SORT_STEP) % PROBE_SUM_N - PROBE_SUM_N // 2
+    x = steps / PROBE_SUM_DIVISOR + PROBE_SUM_OFFSET
+    x[::PROBE_NAN_EVERY] = np.nan
+    return x
+
+
+def _nanmean() -> list:
+    """Probe the function hook: `np.nanmean(x)` and `np.nanmean(x, axis=0)` on _nan_values.
+
+    Returns:
+        The two means.
+    """
+    x = _nan_values()
+    return [np.nanmean(x), np.nanmean(x, axis=0)]
+
+
+def _nanvar(call: Callable) -> list:
+    """Probe the function hook of `np.nanvar` or `np.nanstd`: on _nan_values, with ddof 0 and 1.
+
+    Args:
+        call: np.nanvar or np.nanstd.
+
+    Returns:
+        The two results.
+    """
+    x = _nan_values()
+    return [call(x), call(x, ddof=1)]
 
 
 # The quantiles the quantile probes ask for, as fractions: a single one, and
@@ -1446,6 +1488,9 @@ HOOKS: tuple[Hook, ...] = (
     Hook("function.percentile", FUNCTION, (Probe("percentile_f64", _percentile),)),
     Hook("function.unique", FUNCTION, (Probe("unique_i64", _unique),)),
     Hook("function.sort", FUNCTION, (Probe("sort_rows_f64", _sort_rows_function),)),
+    Hook("function.nanmean", FUNCTION, (Probe("nanmean_f64", _nanmean),)),
+    Hook("function.nanvar", FUNCTION, (Probe("nanvar_f64", partial(_nanvar, np.nanvar)),)),
+    Hook("function.nanstd", FUNCTION, (Probe("nanvar_f64", partial(_nanvar, np.nanstd)),)),
     Hook("method.astype", METHOD, (Probe("cast_u8_f32", _astype),)),
     Hook("method.sum", METHOD, (
         Probe("sum_u8", _sum_method),
@@ -1621,6 +1666,9 @@ KERNELS: tuple[KernelInfo, ...] = (
     # elements, np.sum(x, axis=-1) and x.sum(axis=-1).
     KernelInfo("sum_rows_f32", "np.sum(x, axis=-1)", "float32", "sum", ("function.sum", "method.sum"), builtin=True),
     KernelInfo("sum_rows_f64", "np.sum(x, axis=-1)", "float64", "sum", ("function.sum", "method.sum"), builtin=True),
+    KernelInfo("nanmean_f64", "np.nanmean", "float64", "nanmean", ("function.nanmean",)),
+    # np.nanstd is the square root of np.nanvar, taken by the binding.
+    KernelInfo("nanvar_f64", "np.nanvar, nanstd", "float64", "nanvar", ("function.nanvar", "function.nanstd")),
     KernelInfo("count_nonzero_i64", "np.count_nonzero", "int64", "count_nonzero", ("function.count_nonzero",)),
     KernelInfo("count_nonzero_f64", "np.count_nonzero", "float64", "count_nonzero", ("function.count_nonzero",)),
     KernelInfo("histogram_f64", "np.histogram", "float64", "histogram", ("function.histogram",)),

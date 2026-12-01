@@ -20,6 +20,7 @@ import math
 import operator
 import platform
 import tempfile
+import warnings
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -1728,6 +1729,323 @@ def median_cases() -> Iterator[Case]:
                     expect = None
                 yield Case("median", f"{spelling.text} {dtype} n={n} layout={variant.name}",
                            partial(_built, dtype, n, variant), spelling.call, expect)
+
+
+# -------------------------------------------------- nanmean, nanvar, nanstd
+
+# Element type (spec name) -> the kernel that serves np.nanmean, and the one
+# that serves np.nanvar and np.nanstd.
+NANMEAN_KERNELS = {"f64": "nanmean_f64"}
+NANVAR_KERNELS = {"f64": "nanvar_f64"}
+# Element types neither has a kernel for: float32, and an integer type, whose
+# nan functions are np.mean, np.var and np.std.
+NAN_NEIGHBOURS = ("f32", "i64")
+# Sizes of the sweeps over NaN densities and over the values of ddof: either
+# side of NumPy's blocks of 8 and 128 elements and of its first splits, and
+# either side of the size from which the hook releases the interpreter lock.
+NAN_BLOCK_SIZES = (1, 2, 7, 8, 9, 15, 16, 17, 127, 128, 129, 135, 136, 137, 255, 256, 257, 1023, 1024, 1025,
+                   8191, 8192, 8193, 100003)
+# Shares of NaN in the density sweep: none, a few, half, nearly all, all.
+NAN_DENSITIES = (0.0, 0.01, 0.5, 0.99, 1.0)
+# Values of ddof given by keyword: NumPy's default, the sample variance, more
+# than one, a negative one, and the largest the binding takes, which leaves no
+# degree of freedom; one beyond it, and a float, a NumPy integer and a bool,
+# which are NumPy's.
+NAN_DDOFS_TAKEN = (0, 1, 2, -1)
+NAN_DDOF_LIMIT = 1 << 32
+# Small arrays at the edges of what the kernels take, as (label, values).
+NAN_EDGES = (
+    ("one NaN", (np.nan,)),
+    ("one -0.0", (-0.0,)),
+    ("-0.0 and NaN", (-0.0, np.nan)),
+    ("nine -0.0 and a NaN", (-0.0,) * 9 + (np.nan,)),
+    ("-0.0 and 0.0", (-0.0, 0.0)),
+    ("inf", (np.inf, 1.0, np.nan)),
+    ("inf and -inf", (np.inf, -np.inf, np.nan)),
+    ("the largest twice: the sum overflows", (_DBL_MAX, _DBL_MAX, np.nan)),
+    ("the largest and its negative: a square overflows", (_DBL_MAX, -_DBL_MAX)),
+    ("the smallest subnormal and NaN", (_DBL_TRUE_MIN, np.nan)),
+    ("the smallest subnormal and 0: the mean underflows", (_DBL_TRUE_MIN, 0.0)),
+    ("two smallest normals and a NaN", (_DBL_MIN, _DBL_MIN, np.nan)),
+    ("1e-200 and 2e-200: the squares underflow", (1e-200, 2e-200)),
+)
+
+
+def _nan_spec_classes(kernel: str) -> dict[str, Callable]:
+    """Return the value classes a nan kernel's spec gives its input, by name."""
+    return dict(spec(kernel).args[0].classes)
+
+
+def _nan_expect(kernel: str, call: Callable, x: object) -> str | None:
+    """Say whether the binding takes a call of np.nanmean, np.nanvar or np.nanstd on an array it accepts.
+
+    The binding takes the call when the kernel's result is finite and its
+    arithmetic raised none of the flags NumPy reports. The kernel makes
+    NumPy's operations, except that it compares a signalling NaN where NumPy's
+    isnan does not, and it divides 0 by 0 for the mean of no element where
+    NumPy does so under np.errstate(invalid="ignore"). So it is NumPy's own
+    call, run with every floating-point error raised and every warning an
+    error, that says whether the arithmetic raises.
+
+    Args:
+        kernel: The kernel that would take the call.
+        call: Makes the call on the array.
+        x: The array, which the binding accepts by its type and layout.
+
+    Returns:
+        `kernel`, or None when the call is NumPy's.
+    """
+    a = np.asarray(x, dtype=np.float64).ravel()
+    bits = a.view(np.uint64)
+    signalling = np.isnan(a) & ((bits & np.uint64(1 << 51)) == 0)
+    if signalling.any() or np.isnan(a).all():
+        return None
+    try:
+        with warnings.catch_warnings(), np.errstate(all="raise"):
+            warnings.simplefilter("error", RuntimeWarning)
+            result = call(x)
+    except (FloatingPointError, RuntimeWarning):
+        return None
+    return kernel if np.isfinite(result) else None
+
+
+def _nan_dense(n: int, share: float) -> np.ndarray:
+    """Build random float64 values with a share of them NaN, at random places.
+
+    Args:
+        n: Element count.
+        share: Share of the elements that are NaN, from 0 to 1.
+
+    Returns:
+        A contiguous array; the same arguments always give the same array.
+    """
+    x = values("f64", n)
+    x[np.random.default_rng(SEED).random(n) < share] = np.nan
+    return x
+
+
+def _nan_shaped(build: Callable[[np.ndarray], np.ndarray], shape: tuple[int, ...], maker: Callable[[], np.ndarray]) -> np.ndarray:
+    """Return an array of a maker's values reshaped and laid out by `build`."""
+    return build(maker().reshape(shape))
+
+
+def _nanmean_out(x):
+    """Call `np.nanmean(x, out=o)` into a new zero-dimensional float64 array and return it."""
+    return np.nanmean(x, out=np.empty((), np.float64))
+
+
+def _nanvar_out(function: Callable, x):
+    """Call `function(x, out=o)` into a new zero-dimensional float64 array and return it."""
+    return function(x, out=np.empty((), np.float64))
+
+
+def _nanvar_mean(function: Callable, x):
+    """Call `function(x, mean=m)` with NumPy's own mean, kept as an array of the same dimensions."""
+    return function(x, mean=np.nanmean(x, keepdims=True))
+
+
+def _nan_where(function: Callable, x):
+    """Call `function(x, where=w)` with a mask that is True everywhere."""
+    return function(x, where=np.ones(np.shape(x), bool))
+
+
+def _nan_errstate(setting: str, call: Callable, x):
+    """Make a call with every floating-point error set to `setting`.
+
+    Args:
+        setting: A value np.errstate takes, such as "raise" or "warn".
+        call: Makes the call on the array.
+        x: The array.
+
+    Returns:
+        What the call returned.
+    """
+    with np.errstate(all=setting):
+        return call(x)
+
+
+def _nan_spellings(function: Callable) -> tuple[Spelling, ...]:
+    """Return the ways of writing a call of np.nanmean, np.nanvar or np.nanstd that the sweeps over layouts make.
+
+    Args:
+        function: np.nanmean, np.nanvar or np.nanstd.
+
+    Returns:
+        The spellings, those the kernel takes first.
+    """
+    name = f"np.{function.__name__}"
+    variance = function is not np.nanmean
+    spellings = [
+        Spelling(f"{name}(x)", function),
+        Spelling(f"{name}(a=x)", lambda x: function(a=x), sweep_values=False),
+        Spelling(f"{name}(x, None)", lambda x: function(x, None), sweep_values=False),
+        Spelling(f"{name}(x, axis=None)", lambda x: function(x, axis=None), sweep_values=False),
+        Spelling(f"{name}(x, axis=0)", lambda x: function(x, axis=0), any_shape=False, sweep_values=False),
+        Spelling(f"{name}(x, axis=-1)", lambda x: function(x, axis=-1), any_shape=False, sweep_values=False),
+        Spelling(f"{name}(x, dtype=None, out=None)", lambda x: function(x, dtype=None, out=None), sweep_values=False),
+        Spelling(f"{name}(x, keepdims=False)", lambda x: function(x, keepdims=False), sweep_values=False),
+        Spelling(f"{name}(x, axis=1)", lambda x: function(x, axis=1), NEVER),
+        Spelling(f"{name}(x, axis=np.int64(0))", lambda x: function(x, axis=np.int64(0)), NEVER),
+        Spelling(f"{name}(x, axis=(0,))", lambda x: function(x, axis=(0,)), NEVER),
+        Spelling(f"{name}(x, dtype=np.float64)", lambda x: function(x, dtype=np.float64), NEVER),
+        Spelling(f"{name}(x, dtype=np.float32)", lambda x: function(x, dtype=np.float32), NEVER),
+        Spelling(f"{name}(x, out=o)", partial(_nanvar_out, function), NEVER),
+        Spelling(f"{name}(x, keepdims=True)", lambda x: function(x, keepdims=True), NEVER),
+        Spelling(f"{name}(x, where=w)", partial(_nan_where, function), NEVER),
+        Spelling(f"{name}(x, where=True)", lambda x: function(x, where=True), NEVER),
+        Spelling(f"{name}(x, bogus=1)", lambda x: function(x, bogus=1), NEVER),
+    ]
+    if variance:
+        spellings[1:1] = [
+            Spelling(f"{name}(x, ddof=1)", lambda x: function(x, ddof=1)),
+            Spelling(f"{name}(x, None, None, None, 1, False)", lambda x: function(x, None, None, None, 1, False),
+                     sweep_values=False),
+        ]
+        spellings += [
+            Spelling(f"{name}(x, ddof=1.0)", lambda x: function(x, ddof=1.0), NEVER),
+            Spelling(f"{name}(x, ddof=np.int64(1))", lambda x: function(x, ddof=np.int64(1)), NEVER),
+            Spelling(f"{name}(x, ddof=True)", lambda x: function(x, ddof=True), NEVER),
+            Spelling(f"{name}(x, ddof={NAN_DDOF_LIMIT + 1})", lambda x: function(x, ddof=NAN_DDOF_LIMIT + 1), NEVER),
+            Spelling(f"{name}(x, correction=1)", lambda x: function(x, correction=1), NEVER),
+            Spelling(f"{name}(x, mean=m)", partial(_nanvar_mean, function), NEVER),
+        ]
+    else:
+        spellings.insert(1, Spelling(f"{name}(x, None, None, None, False)", lambda x: function(x, None, None, None, False),
+                                     sweep_values=False))
+    return tuple(spellings)
+
+
+# Layouts (VARIANTS by name) the nan hooks take: exactly an ndarray in native
+# byte order, C- or F-contiguous, aligned or not, of any number of dimensions.
+NAN_TAKEN_LAYOUTS = frozenset({"contiguous", "misaligned", "readonly", "rows", "fortran_rows", "zero_d"})
+
+
+def _nan_layout_expect(kernel: str | None, spelling: Spelling, variant: Variant, x: object) -> str | None:
+    """Say whether the binding takes a call on an array of one of VARIANTS.
+
+    Args:
+        kernel: The kernel for the array's element type, or None.
+        spelling: How the call is written.
+        variant: How the array is laid out.
+        x: The array as built.
+
+    Returns:
+        The kernel name, None, or ANY.
+    """
+    if kernel is None or spelling.kind == NEVER:
+        return None
+    if not variant.predictable:
+        return ANY
+    if variant.name not in NAN_TAKEN_LAYOUTS or np.size(x) == 0:
+        return None
+    if variant.dims != 1 and not spelling.any_shape:
+        return None
+    return _nan_expect(kernel, spelling.call, x)
+
+
+def nan_cases(function: Callable) -> Iterator[Case]:
+    """Yield the cases of np.nanmean, or of np.nanvar or np.nanstd.
+
+    The function hook takes a float64 ndarray in native byte order, C- or
+    F-contiguous, of at least one element, with axis absent or None (or 0 or
+    -1 for one dimension), dtype and out absent or None, keepdims unset or
+    False, where (and for the variance mean and correction) unset, and ddof a
+    Python int; when the kernel's result is finite and its arithmetic raised
+    nothing NumPy reports. See hook_function.c.
+
+    Args:
+        function: np.nanmean, np.nanvar or np.nanstd. The cases of the last
+            two are counted under nanvar.
+    """
+    mean = function is np.nanmean
+    operation, kernel = ("nanmean", "nanmean_f64") if mean else ("nanvar", "nanvar_f64")
+    name = f"np.{function.__name__}"
+    calls = [(f"{name}(x)", function)]
+    if not mean:
+        calls.append((f"{name}(x, ddof=1)", lambda x: function(x, ddof=1)))
+    # Every value class of the judge and of the kernel's spec, at every size.
+    own = _nan_spec_classes(kernel)
+    for text, call in calls:
+        for n, _, label, maker in value_arrays("f64"):
+            yield Case(operation, f"{text} f64 {label}", partial(_made, maker), call, _nan_expect(kernel, call, maker()))
+        for n in VALUE_SIZES:
+            for cls, make in own.items():
+                maker = partial(make, values("f64", n))
+                yield Case(operation, f"{text} f64 n={n} x={cls}", partial(_made, maker), call,
+                           _nan_expect(kernel, call, maker()))
+    # NaN densities at the sizes where NumPy's order changes, in one
+    # dimension and as C- and F-ordered matrices and a C-ordered cube.
+    for n, share in itertools.product(NAN_BLOCK_SIZES, NAN_DENSITIES):
+        maker = partial(_nan_dense, n, share)
+        for text, call in calls:
+            yield Case(operation, f"{text} f64 n={n} NaN share {share}", partial(_made, maker), call,
+                       _nan_expect(kernel, call, maker()))
+        if n % 4 == 0:
+            for layout, build, shape in (("C matrix", np.ascontiguousarray, (-1, 4)),
+                                         ("F matrix", np.asfortranarray, (-1, 4)),
+                                         ("C cube", np.ascontiguousarray, (-1, 2, 2))):
+                shaped = partial(_nan_shaped, build, shape, maker)
+                yield Case(operation, f"{name}(x) f64 n={n} {layout} NaN share {share}", partial(_made, shaped),
+                           function, _nan_expect(kernel, function, shaped()))
+    # Values of ddof, the largest taken among them.
+    if not mean:
+        for n, ddof in itertools.product(FEW_SIZES, (*NAN_DDOFS_TAKEN, NAN_DDOF_LIMIT, -NAN_DDOF_LIMIT)):
+            call = partial(lambda d, x: function(x, ddof=d), ddof)
+            maker = partial(_nan_dense, n, 0.5)
+            yield Case(operation, f"{name}(x, ddof={ddof}) f64 n={n} NaN share 0.5", partial(_made, maker), call,
+                       _nan_expect(kernel, call, maker()))
+        # As many numbers as ddof, and one more.
+        for count in (1, 2, 3):
+            x = np.array([1.5] * count + [np.nan] * 3)
+            for ddof in (count - 1, count):
+                call = partial(lambda d, x: function(x, ddof=d), ddof)
+                yield Case(operation, f"{name}(x, ddof={ddof}) f64 {count} numbers and 3 NaN", partial(_made, x.copy),
+                           call, _nan_expect(kernel, call, x))
+        # Every element NaN and a negative ddof: NumPy answers 0 with no
+        # warning, after a mean of 0 / 0 the kernel raises invalid for.
+        x = np.full(9, np.nan)
+        call = partial(lambda d, x: function(x, ddof=d), -1)
+        yield Case(operation, f"{name}(x, ddof=-1) f64 every element NaN", partial(_made, x.copy), call, None)
+    # Signed zeros, infinities, overflow and underflow, and each under every
+    # setting of np.errstate.
+    for label, numbers in NAN_EDGES:
+        x = np.array(numbers, np.float64)
+        for text, call in calls:
+            expect = _nan_expect(kernel, call, x)
+            yield Case(operation, f"{text} f64 {label}", partial(_made, x.copy), call, expect)
+            for setting in ("raise", "warn", "ignore"):
+                yield Case(operation, f"np.errstate(all={setting!r}) {text} f64 {label}", partial(_made, x.copy),
+                           partial(_nan_errstate, setting, call), expect)
+    for n in (1, 2, 16, 1000, 100003):
+        for text, call in calls:
+            yield Case(operation, f"{text} f64 n={n} x=signalling and negative NaNs",
+                       partial(_made, partial(unusual_nans, "f64", n)), call, None)
+    # Every spelling on every layout, for float64 and its neighbours.
+    kernels = NANMEAN_KERNELS if mean else NANVAR_KERNELS
+    for dtype in (*kernels, *NAN_NEIGHBOURS):
+        own_kernel = kernels.get(dtype)
+        for n, spelling in itertools.product(LAYOUT_SIZES, _nan_spellings(function)):
+            for variant in variants_for(dtype, n):
+                maker = partial(_nan_layout_values, dtype, n, variant)
+                yield Case(operation, f"{spelling.text} {dtype} n={n} layout={variant.name}", maker, spelling.call,
+                           _nan_layout_expect(own_kernel, spelling, variant, maker()[0]))
+        for spelling in _nan_spellings(function):
+            yield Case(operation, f"{spelling.text} {dtype} n=0", partial(_built, dtype, 0, CONTIGUOUS),
+                       spelling.call, None)
+
+
+def _nan_layout_values(dtype: str, n: int, variant: Variant) -> tuple:
+    """Build the one argument of a layout case: values with a NaN in five, from the third, for a float type, in a variant."""
+    x = values(dtype, n)
+    if x.dtype.kind == "f":
+        x[2::5] = np.nan
+    return (variant.build(x),)
+
+
+def nanvar_cases() -> Iterator[Case]:
+    """Yield the cases of np.nanvar and np.nanstd, which the nanvar_f64 kernel serves."""
+    yield from nan_cases(np.nanvar)
+    yield from nan_cases(np.nanstd)
 
 
 # ------------------------------------------------- quantile and percentile
@@ -10548,6 +10866,8 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "any": any_cases,
     "round": round_cases,
     "median": median_cases,
+    "nanmean": partial(nan_cases, np.nanmean),
+    "nanvar": nanvar_cases,
     "quantile": quantile_cases,
     "percentile": partial(quantile_cases, True),
     "unique": unique_cases,
