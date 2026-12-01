@@ -2880,8 +2880,346 @@ def _float_sum_cases() -> Iterator[Case]:
                                partial(_float_flags_after, spelling.call), kernel)
 
 
+# ------------------------------------------------------ sum along short rows
+
+# Widest last axis np.sum(x, axis=-1) is taken for: NumPy adds fewer than eight
+# elements from left to right (SUM_ROWS_MAX_COLS in hook_function.c).
+SUM_ROWS_MAX_COLS = 7
+# The loops built into the binding for the sum along short rows, by element type.
+SUM_ROWS_LOOPS = {"f64": "sum_rows_f64", "f32": "sum_rows_f32"}
+# Row widths of the sweep: each width the loop takes, and the two above it,
+# which NumPy adds in another order.
+SUM_ROWS_COLS = tuple(range(1, SUM_ROWS_MAX_COLS + 3))
+# Row counts of the sweep: either side of four float64 and eight float32
+# vector lanes. A further count per width puts the matrix above the size from
+# which the binding releases the interpreter lock (_any_large_rows).
+SUM_ROWS_ROWS = (1, 3, 4, 5, 9)
+# Shapes of the layouts and spellings sweep: rows of two, as in a noise
+# generator's dot products, and of the widest width taken, and one above it.
+SUM_ROWS_LAYOUT_SHAPES = ((100, 2), (9, 3), (100, SUM_ROWS_MAX_COLS), (100, SUM_ROWS_MAX_COLS + 1))
+# Range of the powers of two the elements of the matrices of mixed magnitudes
+# are scaled by: wide enough that an addition rounds in most rows, so that any
+# other order of the additions gives other bits.
+SUM_ROWS_MAGNITUDES = (-30, 30)
+
+
+def _sum_rows_kernel(dtype: str, cols: int) -> str | None:
+    """Return the loop that takes a sum along rows of `cols` elements of `dtype`, or None when NumPy must.
+
+    Args:
+        dtype: Element type as a spec name: "f64" and "f32" have a loop.
+        cols: Elements per row.
+
+    Returns:
+        The loop's name, or None.
+    """
+    return SUM_ROWS_LOOPS.get(dtype) if 1 <= cols <= SUM_ROWS_MAX_COLS else None
+
+
+def _sum_rows_expect(dtype: str, cols: int, maker: Callable[[], np.ndarray]) -> str | None:
+    """Say whether the binding's loop takes a sum along short rows: when no sum is NaN and NumPy's additions raise no flag it reports.
+
+    An overflow, infinities of both signs and a signalling NaN raise a flag
+    NumPy turns into a warning, and the binding passes such a call on so that
+    the warning and the NaN are NumPy's. A call with any NaN sum is passed on
+    too: which NaN an addition of two gives depends on the order of its
+    operands, which the binding's C does not fix.
+
+    Args:
+        dtype: "f64" or "f32".
+        cols: Elements per row.
+        maker: Builds the array.
+
+    Returns:
+        The loop's name, or None.
+    """
+    kernel = _sum_rows_kernel(dtype, cols)
+    if kernel is None:
+        return None
+    with np.errstate(all="raise"):
+        try:
+            sums = np.add.reduce(maker(), axis=-1)
+        except FloatingPointError:
+            return None
+    return None if np.isnan(sums).any() else kernel
+
+
+def _sum_rows_mixed(dtype: str, rows: int, cols: int) -> np.ndarray:
+    """Return a C-ordered matrix of random elements of mixed magnitudes, whose row sums depend on the order.
+
+    Args:
+        dtype: "f64" or "f32".
+        rows: Row count.
+        cols: Elements per row.
+
+    Returns:
+        Normal values each scaled by a power of two from SUM_ROWS_MAGNITUDES.
+    """
+    rng = np.random.default_rng(SEED)
+    scale = np.exp2(rng.integers(*SUM_ROWS_MAGNITUDES, size=(rows, cols)))
+    return (rng.standard_normal((rows, cols)) * scale).astype(np_dtype(dtype))
+
+
+def _sum_rows_cancelling(dtype: str, rows: int, cols: int) -> np.ndarray:
+    """Return a matrix whose rows start with a large element and end with its negation, with ones between.
+
+    From the left the ones are lost against the large element, which then
+    cancels; summed in another order some of them survive.
+
+    Args:
+        dtype: "f64" or "f32".
+        rows: Row count.
+        cols: Elements per row, at least 2.
+
+    Returns:
+        The matrix.
+    """
+    m = _sum_rows_mixed(dtype, rows, cols)
+    m[:, 0] = np.finfo(np_dtype(dtype)).eps ** -1 * 4
+    m[:, 1:-1] = 1.0
+    m[:, -1] = -m[:, 0]
+    return m
+
+
+def _sum_rows_nans(dtype: str, rows: int, cols: int) -> np.ndarray:
+    """Return random rows each holding a quiet NaN and a negative quiet NaN with a payload, in moving places.
+
+    The sum of a row is the NaN its additions meet first, so a loop that added
+    in another order, or swapped an addition's operands, gives other bits.
+
+    Args:
+        dtype: "f64" or "f32".
+        rows: Row count.
+        cols: Elements per row; with one, the negative NaN replaces the other.
+
+    Returns:
+        The matrix.
+    """
+    m = values(dtype, rows * cols, arg="m").reshape(rows, cols).copy()
+    unsigned, _, negative = _UNUSUAL_NANS[m.dtype.itemsize]
+    bits = m.view(unsigned)
+    r = np.arange(rows)
+    bits[r, r % cols] = np.array(np.nan, m.dtype).view(unsigned)
+    bits[r, (r + 1 + r // cols) % cols] = negative
+    return m
+
+
+def _sum_rows_laid_out(build: Callable[[np.ndarray], object], dtype: str, rows: int, cols: int) -> object:
+    """Return a random matrix of `rows` by `cols` as `build` lays it out.
+
+    Args:
+        build: Lays out or wraps a C-ordered matrix.
+        dtype: Element type as a spec name.
+        rows: Row count.
+        cols: Elements per row.
+
+    Returns:
+        What `build` returns.
+    """
+    return build(_argext_matrix(dtype, rows, cols))
+
+
+def _misaligned_matrix(m: np.ndarray) -> np.ndarray:
+    """Return a C-ordered copy of a matrix that starts one byte off any alignment.
+
+    Args:
+        m: A C-ordered matrix.
+
+    Returns:
+        A copy of `m` whose elements are not aligned to their size.
+    """
+    return _misaligned(m.ravel()).reshape(m.shape)
+
+
+def _sum_rows_shaped(dtype: str, shape: tuple[int, ...]) -> np.ndarray:
+    """Return random elements as a C-ordered array of `shape`.
+
+    Args:
+        dtype: Element type as a spec name.
+        shape: The array's shape, of any number of dimensions.
+
+    Returns:
+        The array, of its own memory.
+    """
+    return values(dtype, math.prod(shape), arg="m").reshape(shape).copy()
+
+
+def _sum_rows_out(m: np.ndarray) -> np.ndarray:
+    """Return `np.sum(m, axis=-1, out=o)` into a new array of the result's shape.
+
+    Args:
+        m: The array summed.
+
+    Returns:
+        `o`, as NumPy returns it.
+    """
+    return np.sum(m, axis=-1, out=np.empty(m.shape[:-1], m.dtype))
+
+
+# The spellings of the sum along the last axis that the loop takes. The first
+# two are the ones the sweep over every value runs.
+_SUM_ROWS_TAKING: tuple[tuple[str, Callable], ...] = (
+    ("np.sum(m, axis=-1)", lambda m: np.sum(m, axis=-1)),
+    ("m.sum(axis=-1)", lambda m: m.sum(axis=-1)),
+    ("np.sum(m, axis=1)", lambda m: np.sum(m, axis=1)),
+    ("m.sum(axis=1)", lambda m: m.sum(axis=1)),
+    ("np.sum(m, -1)", lambda m: np.sum(m, -1)),
+    ("m.sum(-1)", lambda m: m.sum(-1)),
+    ("np.sum(a=m, axis=-1)", lambda m: np.sum(a=m, axis=-1)),
+    ("np.sum(m, -1, None, None)", lambda m: np.sum(m, -1, None, None)),
+    ("np.sum(m, axis=-1, dtype=None, out=None)", lambda m: np.sum(m, axis=-1, dtype=None, out=None)),
+    ("m.sum(-1, None, None)", lambda m: m.sum(-1, None, None)),
+    ("m.sum(axis=1, dtype=None, out=None)", lambda m: m.sum(axis=1, dtype=None, out=None)),
+)
+# The spellings the loop must leave to NumPy, whatever the matrix: another
+# axis, an argument the loop does not implement, even at its default, and
+# np.add.reduce, which has no hook.
+_SUM_ROWS_NEVER: tuple[tuple[str, Callable], ...] = (
+    ("np.add.reduce(m, axis=-1)", lambda m: np.add.reduce(m, axis=-1)),
+    ("np.add.reduce(m, -1)", lambda m: np.add.reduce(m, -1)),
+    ("np.sum(m, axis=0)", lambda m: np.sum(m, axis=0)),
+    ("m.sum(axis=-2)", lambda m: m.sum(axis=-2)),
+    ("np.sum(m, axis=None)", lambda m: np.sum(m, axis=None)),
+    ("np.sum(m, axis=(-1,))", lambda m: np.sum(m, axis=(-1,))),
+    ("np.sum(m, axis=np.int64(-1))", lambda m: np.sum(m, axis=np.int64(-1))),
+    ("m.sum(axis=True)", lambda m: m.sum(axis=True)),
+    ("np.sum(m, axis=-1, keepdims=True)", lambda m: np.sum(m, axis=-1, keepdims=True)),
+    ("m.sum(axis=-1, keepdims=False)", lambda m: m.sum(axis=-1, keepdims=False)),
+    ("np.sum(m, axis=-1, dtype=m.dtype)", lambda m: np.sum(m, axis=-1, dtype=m.dtype)),
+    ("m.sum(axis=-1, dtype=np.float64)", lambda m: m.sum(axis=-1, dtype=np.float64)),
+    ("np.sum(m, axis=-1, out=o)", _sum_rows_out),
+    ("np.sum(m, axis=-1, initial=0.0)", lambda m: np.sum(m, axis=-1, initial=0.0)),
+    ("m.sum(axis=-1, initial=1.0)", lambda m: m.sum(axis=-1, initial=1.0)),
+    ("np.sum(m, axis=-1, where=True)", lambda m: np.sum(m, axis=-1, where=True)),
+    ("m.sum(axis=-1, bogus=1)", lambda m: m.sum(axis=-1, bogus=1)),
+    ("np.mean(m, axis=-1)", lambda m: np.mean(m, axis=-1)),
+)
+# Ways a matrix can be laid out or wrapped, built from a C-ordered one, and
+# whether the loop takes it: True, False, or ANY for a wrapper whose own
+# method decides.
+_SUM_ROWS_LAYOUTS: tuple[tuple[str, Callable[[np.ndarray], object], bool | str], ...] = (
+    ("contiguous", np.copy, True),
+    ("readonly", _readonly, True),
+    ("misaligned", _misaligned_matrix, False),
+    ("fortran", np.asfortranarray, False),
+    ("strided rows", lambda m: np.repeat(m, 2, axis=0)[::2], False),
+    ("strided columns", lambda m: np.repeat(m, 2, axis=1)[:, ::2], False),
+    ("reversed rows", lambda m: m[::-1].copy()[::-1], False),
+    ("transposed", lambda m: np.ascontiguousarray(m.T).T, False),
+    ("byteswapped", _byteswapped, False),
+    ("subclass", lambda m: m.copy().view(_Subclass), False),
+    ("memmap", _memmap, False),
+    ("matrix", np.asmatrix, False),
+    ("masked_array", lambda m: np.ma.array(m.copy()), ANY),
+    # np.sum makes an array of a list and reduces it with np.add.reduce,
+    # which has no hook; a list has no sum method and raises.
+    ("list", lambda m: m.tolist(), ANY),
+)
+# Shapes of arrays of more than two dimensions, and the spellings of their last
+# axis: the loop takes any C-ordered array along its last axis.
+SUM_ROWS_CUBE_SHAPES = ((100, 1, 2), (4, 5, 3), (2, 3, 4, SUM_ROWS_MAX_COLS), (5, 4, SUM_ROWS_MAX_COLS + 1),
+                        (0, 3, 2))
+
+
+def _sum_rows_case(label: str, maker: Callable[[], object], call: Callable, expect: str | None) -> Case:
+    """Return one case of the sum along rows, its one argument built by `maker`.
+
+    Args:
+        label: What the call is.
+        maker: Builds the array.
+        call: Makes the call on it.
+        expect: The loop that must take the call, None, or ANY.
+
+    Returns:
+        The case.
+    """
+    return Case("sum", label, partial(_made, maker), call, expect)
+
+
+def _sum_rows_value_cases() -> Iterator[Case]:
+    """Yield every value class of both float types at every width and row count, for the two main spellings."""
+    for dtype in SUM_ROWS_LOOPS:
+        for cols in SUM_ROWS_COLS:
+            for rows in (*SUM_ROWS_ROWS, _any_large_rows(cols)):
+                makers = [(f"{label.split(' ', 1)[1]}", partial(_any_matrix, maker, cols))
+                          for _, _, label, maker in value_arrays(dtype, (rows * cols,), arg="m")]
+                makers += [
+                    ("mixed magnitudes", partial(_sum_rows_mixed, dtype, rows, cols)),
+                    ("all negative zeros", partial(np.full, (rows, cols), -0.0, np_dtype(dtype))),
+                    ("two NaNs a row", partial(_sum_rows_nans, dtype, rows, cols)),
+                    ("signalling and negative NaNs", partial(_any_matrix, partial(unusual_nans, dtype, rows * cols),
+                                                             cols)),
+                ]
+                if cols >= 2:
+                    makers.append(("cancelling", partial(_sum_rows_cancelling, dtype, rows, cols)))
+                for label, maker in makers:
+                    expect = _sum_rows_expect(dtype, cols, maker)
+                    for text, call in _SUM_ROWS_TAKING[:2]:
+                        yield _sum_rows_case(f"{text} {dtype} {rows}x{cols} {label}", maker, call, expect)
+            for text, call in _SUM_ROWS_TAKING[:2]:
+                yield _sum_rows_case(f"{text} {dtype} 0x{cols}", partial(_argext_matrix, dtype, 0, cols), call,
+                                     _sum_rows_kernel(dtype, cols))
+                # NumPy leaves the inexact flag as its additions leave it and
+                # the four flags it reports clear.
+                for cls in (judge_cases.RANDOM, "equal"):
+                    maker = partial(_any_matrix, partial(values, dtype, 100 * cols, cls), cols)
+                    yield _sum_rows_case(f"{text} {dtype} 100x{cols} x={cls} flags after", maker,
+                                         partial(_float_flags_after, call), _sum_rows_kernel(dtype, cols))
+
+
+def _sum_rows_layout_cases() -> Iterator[Case]:
+    """Yield every spelling, every layout, arrays of more dimensions and other element types, at a few shapes."""
+    for dtype in SUM_ROWS_LOOPS:
+        for rows, cols in SUM_ROWS_LAYOUT_SHAPES:
+            shape = f"{rows}x{cols}"
+            expect = _sum_rows_kernel(dtype, cols)
+            matrix = partial(_argext_matrix, dtype, rows, cols)
+            for text, call in _SUM_ROWS_TAKING:
+                yield _sum_rows_case(f"{text} {dtype} {shape}", matrix, call, expect)
+            for text, call in _SUM_ROWS_NEVER:
+                yield _sum_rows_case(f"{text} {dtype} {shape}", matrix, call, None)
+            for layout, build, takes in _SUM_ROWS_LAYOUTS:
+                laid_out = partial(_sum_rows_laid_out, build, dtype, rows, cols)
+                layout_expect = expect if takes is True else (ANY if takes is ANY else None)
+                for text, call in _SUM_ROWS_TAKING[:2]:
+                    yield _sum_rows_case(f"{text} {dtype} {shape} layout={layout}", laid_out, call, layout_expect)
+        for shape in SUM_ROWS_CUBE_SHAPES:
+            cube = partial(_sum_rows_shaped, dtype, shape)
+            label = "x".join(map(str, shape))
+            last = len(shape) - 1
+            taking = (
+                *_SUM_ROWS_TAKING[:2],
+                (f"np.sum(m, {last})", lambda m, axis=last: np.sum(m, axis)),
+                (f"m.sum(axis={last})", lambda m, axis=last: m.sum(axis=axis)),
+            )
+            for text, call in taking:
+                yield _sum_rows_case(f"{text} {dtype} {label}", cube, call, _sum_rows_kernel(dtype, shape[-1]))
+            for text, call in (("np.sum(m, 1)", lambda m: np.sum(m, 1)), ("m.sum(axis=-2)", lambda m: m.sum(axis=-2))):
+                yield _sum_rows_case(f"{text} {dtype} {label}", cube, call, None)
+        for text, call in _SUM_ROWS_TAKING[:2]:
+            for rows, cols in ((3, 0), (0, 0)):
+                yield _sum_rows_case(f"{text} {dtype} {rows}x{cols}", partial(_argext_matrix, dtype, rows, cols),
+                                     call, None)
+    for other in ("i64", "i32", "u8", "bool"):
+        for text, call in _SUM_ROWS_TAKING[:2]:
+            yield _sum_rows_case(f"{text} {other} 9x3", partial(_argext_matrix, other, 9, 3), call, None)
+
+
+def sum_rows_cases() -> Iterator[Case]:
+    """Yield the cases of `sum` along the last axis of an array of rows of a few float elements.
+
+    The function and method hooks take a plain, aligned, C-ordered float32 or
+    float64 array of two or more dimensions whose last axis has 1 to
+    SUM_ROWS_MAX_COLS elements, `axis` -1 or ndim - 1 as a Python int, and
+    `dtype` and `out` absent or None; see the binding's hk_try_sum_rows. A
+    call whose additions raise a flag NumPy reports is NumPy's.
+    """
+    yield from _sum_rows_value_cases()
+    yield from _sum_rows_layout_cases()
+
+
 def sum_cases() -> Iterator[Case]:
-    """Yield the cases of `sum`: on uint8 and on booleans, which one kernel serves, and on floats."""
+    """Yield the cases of `sum`: on uint8 and on booleans, which one kernel serves, on floats, and along short rows."""
     spellings = (
         Spelling("np.sum(x)", np.sum),
         Spelling("x.sum()", lambda x: x.sum()),
@@ -2889,6 +3227,7 @@ def sum_cases() -> Iterator[Case]:
     )
     yield from unary_cases("sum", {"u8": "sum_u8", "bool": "sum_u8"}, ("i8", "u16"), spellings)
     yield from _float_sum_cases()
+    yield from sum_rows_cases()
     # A mask holding a byte other than 0 or 1 counts once per element in NumPy.
     for n, byte, spelling in itertools.product(LAYOUT_SIZES, BAD_MASK_BYTES, spellings[:2]):
         yield Case("sum", f"{spelling.text} bool n={n} mask bytes are {byte}",
@@ -4042,11 +4381,18 @@ def interp_cases() -> Iterator[Case]:
 # Element types np.where(c, a, b) is taken for when `a` and `b` are both
 # arrays of it, with the kernel that takes it: int64 elements are moved by the
 # float64 kernel as bit patterns.
-_WHERE_KERNELS = {"f64": "where_f64", "i64": "where_f64"}
+_WHERE_KERNELS = {"f64": "where_f64", "i64": "where_f64", "f32": "where_f32"}
 # Element types of two arrays that np.where leaves to NumPy.
-_WHERE_NEIGHBOURS = ("f32", "u64", "i32", "u8", "bool")
+_WHERE_NEIGHBOURS = ("u64", "i32", "u8", "bool")
 # Argument name of the condition, which gives it random data of its own.
 _CONDITION = "mask"
+# The bits of a negative quiet float64 NaN whose payload reaches the top of
+# its fraction, so that a float32 made from it keeps some of the payload.
+_HIGH_PAYLOAD_NAN_BITS = 0xFFFC000020000000
+# The smallest magnitude of a Python float that NumPy's cast to float32 takes
+# to an infinity, with a warning: the largest float32 plus half the gap above
+# it, which rounds away from the largest float32 because its last bit is odd.
+_FLOAT32_OVERFLOW = 3.4028235677973366e38
 
 
 def _signalling_nan() -> np.float64:
@@ -4055,28 +4401,116 @@ def _signalling_nan() -> np.float64:
     return np.array([signalling], unsigned).view(np.float64)[0]
 
 
-# Scalars given as `a` or `b` beside a float64 array: (text, maker, taken).
-# Taken are those that leave NumPy's result float64 and that it stores
-# exactly: a Python float, a Python int a double holds exactly, an
-# np.float64. The rest change the result's type or value, or raise.
-_WHERE_SCALARS: tuple[tuple[str, Callable[[], object], bool], ...] = (
-    ("1.5", lambda: 1.5, True),
-    ("nan", lambda: float("nan"), True),
-    ("-0.0", lambda: -0.0, True),
-    ("-inf", lambda: float("-inf"), True),
-    ("0", lambda: 0, True),
-    ("-2**53", lambda: -(2**53), True),
-    ("np.float64(-0.0)", lambda: np.float64(-0.0), True),
-    ("np.float64(signalling NaN)", _signalling_nan, True),
-    ("2**53 + 1", lambda: 2**53 + 1, False),
-    ("10**400", lambda: 10**400, False),
-    ("True", lambda: True, False),
-    ("np.float32(1.5)", lambda: np.float32(1.5), False),
-    ("np.int64(3)", lambda: np.int64(3), False),
-    ("1j", lambda: 1j, False),
-    ("np.array(1.5)", lambda: np.array(1.5), False),
-    ("None", lambda: None, False),
-)
+def _signalling_nan_f32() -> np.float32:
+    """Return an np.float32 holding a signalling NaN with a payload, which the result must keep bit for bit."""
+    unsigned, signalling, _ = _UNUSUAL_NANS[4]
+    return np.array([signalling], unsigned).view(np.float32)[0]
+
+
+def _python_float_of_bits(bits: int) -> float:
+    """Return the Python float whose IEEE 754 double has the given bits.
+
+    Args:
+        bits: The 64 bits, as an unsigned integer.
+
+    Returns:
+        The Python float, which keeps a NaN's sign and payload.
+    """
+    return np.array([bits], np.uint64).view(np.float64)[0].item()
+
+
+def _largest_below_float32_overflow() -> float:
+    """Return the largest Python float that NumPy's cast to float32 rounds to the largest float32, not an infinity."""
+    return math.nextafter(_FLOAT32_OVERFLOW, 0.0)
+
+
+# Scalars given as `a` or `b` beside an array of each type that is taken:
+# (text, maker, taken). Taken are those that leave NumPy's result of the
+# array's type, under NEP 50, and whose value NumPy stores without a warning
+# or an error. The rest change the result's type, or NumPy warns or raises,
+# or converts them by rules of its own.
+_WHERE_SCALARS: dict[str, tuple[tuple[str, Callable[[], object], bool], ...]] = {
+    # Beside float64: a Python float, a Python int a double holds exactly, an
+    # np.float64.
+    "f64": (
+        ("1.5", lambda: 1.5, True),
+        ("nan", lambda: float("nan"), True),
+        ("-0.0", lambda: -0.0, True),
+        ("-inf", lambda: float("-inf"), True),
+        ("0", lambda: 0, True),
+        ("-2**53", lambda: -(2**53), True),
+        ("np.float64(-0.0)", lambda: np.float64(-0.0), True),
+        ("np.float64(signalling NaN)", _signalling_nan, True),
+        ("2**53 + 1", lambda: 2**53 + 1, False),
+        ("10**400", lambda: 10**400, False),
+        ("True", lambda: True, False),
+        ("np.float32(1.5)", lambda: np.float32(1.5), False),
+        ("np.int64(3)", lambda: np.int64(3), False),
+        ("1j", lambda: 1j, False),
+        ("np.array(1.5)", lambda: np.array(1.5), False),
+        ("None", lambda: None, False),
+    ),
+    # Beside int64: a Python int that fits int64, an np.int64. A Python int
+    # outside int64 makes NumPy raise OverflowError; a bool keeps the result
+    # int64 but is NumPy's to convert; a float, an np.uint64 or an np.float32
+    # makes the result float64; an np.int32 is NumPy's to convert.
+    "i64": (
+        ("0", lambda: 0, True),
+        ("-1", lambda: -1, True),
+        ("2**63 - 1", lambda: 2**63 - 1, True),
+        ("-2**63", lambda: -(2**63), True),
+        ("np.int64(-5)", lambda: np.int64(-5), True),
+        ("2**63", lambda: 2**63, False),
+        ("-2**63 - 1", lambda: -(2**63) - 1, False),
+        ("10**400", lambda: 10**400, False),
+        ("True", lambda: True, False),
+        ("1.5", lambda: 1.5, False),
+        ("nan", lambda: float("nan"), False),
+        ("np.int32(3)", lambda: np.int32(3), False),
+        ("np.uint64(3)", lambda: np.uint64(3), False),
+        ("np.float32(1.5)", lambda: np.float32(1.5), False),
+        ("np.array(3)", lambda: np.array(3), False),
+        ("None", lambda: None, False),
+    ),
+    # Beside float32: a Python float that NumPy's cast rounds to a normal
+    # float32, a zero, an infinity or a quiet NaN; a Python int of at most
+    # 2**24 in magnitude; an np.float32. A float that overflows makes NumPy
+    # warn; one below the smallest normal float32 is NumPy's (the binding
+    # would leave the underflow flag raised); an int above 2**24 is rounded by
+    # NumPy's rules; a signalling NaN raises the invalid flag in the cast; an
+    # np.float64 or a NumPy integer makes the result float64; a bool and an
+    # np.float16 are NumPy's to convert.
+    "f32": (
+        ("1.5", lambda: 1.5, True),
+        ("0.1", lambda: 0.1, True),
+        ("-1e-30", lambda: -1e-30, True),
+        ("nan", lambda: float("nan"), True),
+        ("negative NaN with a payload", partial(_python_float_of_bits, _HIGH_PAYLOAD_NAN_BITS), True),
+        ("-0.0", lambda: -0.0, True),
+        ("-inf", lambda: float("-inf"), True),
+        ("largest below the float32 overflow", _largest_below_float32_overflow, True),
+        ("0", lambda: 0, True),
+        ("-2**24", lambda: -(2**24), True),
+        ("np.float32(-0.0)", lambda: np.float32(-0.0), True),
+        ("np.float32(signalling NaN)", _signalling_nan_f32, True),
+        ("float32 overflow", lambda: _FLOAT32_OVERFLOW, False),
+        ("-1e300", lambda: -1e300, False),
+        ("1e-40", lambda: 1e-40, False),
+        ("1e-46", lambda: 1e-46, False),
+        ("signalling NaN", partial(_python_float_of_bits, int(_UNUSUAL_NANS[8][1])), False),
+        ("2**24 + 1", lambda: 2**24 + 1, False),
+        ("10**40", lambda: 10**40, False),
+        ("True", lambda: True, False),
+        ("np.float64(1.5)", lambda: np.float64(1.5), False),
+        ("np.float16(1.5)", lambda: np.float16(1.5), False),
+        ("np.int32(3)", lambda: np.int32(3), False),
+        ("np.array(1.5, np.float32)", lambda: np.array(1.5, np.float32), False),
+        ("None", lambda: None, False),
+    ),
+}
+# One scalar per element type for the cases of other shapes and of bad
+# conditions: (text, value).
+_WHERE_SHAPE_SCALARS = {"f64": ("nan", float("nan")), "i64": ("-1", -1), "f32": ("0.5", 0.5)}
 
 
 def _where(c, a, b):
@@ -4094,9 +4528,17 @@ def _given(value: object) -> object:
     return value
 
 
-def _unusual_nans_reversed(n: int) -> np.ndarray:
-    """Return the float64 array of `unusual_nans`, back to front, so that its NaNs fall elsewhere."""
-    return unusual_nans("f64", n)[::-1].copy()
+def _unusual_nans_reversed(dtype: str, n: int) -> np.ndarray:
+    """Return the array of `unusual_nans`, back to front, so that its NaNs fall elsewhere.
+
+    Args:
+        dtype: "f32" or "f64".
+        n: Element count.
+
+    Returns:
+        A contiguous array of n elements.
+    """
+    return unusual_nans(dtype, n)[::-1].copy()
 
 
 def _where_value_cases() -> Iterator[Case]:
@@ -4118,19 +4560,18 @@ def _where_value_cases() -> Iterator[Case]:
             for mask_label, mask_maker in _mask_makers(n):
                 yield Case("where", f"np.where(c, a, b) {dtype} n={n} c={mask_label.split('=', 1)[1]}",
                            partial(_built_each, mask_maker, a_maker, b_maker), _where, kernel)
-    for n in VALUE_SIZES:
-        condition = partial(values, "bool", n, arg=_CONDITION)
-        yield Case("where", f"np.where(c, a, b) f64 n={n} a and b=signalling and negative NaNs",
-                   partial(_built_each, condition, partial(unusual_nans, "f64", n), partial(_unusual_nans_reversed, n)),
-                   _where, "where_f64")
-        array = partial(values, "f64", n, arg="a")
-        for text, scalar, taken in _WHERE_SCALARS:
-            if not taken:
-                continue
-            yield Case("where", f"np.where(c, a, {text}) f64 n={n}", partial(_built_each, condition, array, scalar),
-                       _where, "where_f64")
-            yield Case("where", f"np.where(c, {text}, b) f64 n={n}", partial(_built_each, condition, scalar, array),
-                       _where, "where_f64")
+            if dtype != "i64":
+                yield Case("where", f"np.where(c, a, b) {dtype} n={n} a and b=signalling and negative NaNs",
+                           partial(_built_each, condition, partial(unusual_nans, dtype, n),
+                                   partial(_unusual_nans_reversed, dtype, n)),
+                           _where, kernel)
+            for text, scalar, taken in _WHERE_SCALARS[dtype]:
+                if not taken:
+                    continue
+                yield Case("where", f"np.where(c, a, {text}) {dtype} n={n}",
+                           partial(_built_each, condition, a_maker, scalar), _where, kernel)
+                yield Case("where", f"np.where(c, {text}, b) {dtype} n={n}",
+                           partial(_built_each, condition, scalar, b_maker), _where, kernel)
 
 
 def _where_layout_cases() -> Iterator[Case]:
@@ -4161,7 +4602,8 @@ def _where_shape_cases(dtype: str, kernel: str) -> Iterator[Case]:
     """Yield `np.where(c, a, b)` with arrays of more than one dimension, and shapes that broadcast.
 
     Arrays of one shape and C order are taken whatever their number of
-    dimensions. Shapes that differ are NumPy's to broadcast or refuse.
+    dimensions, and so is such an array beside a scalar. Shapes that differ
+    are NumPy's to broadcast or refuse.
 
     Args:
         dtype: Element type of `a` and `b`, as a spec name.
@@ -4191,44 +4633,61 @@ def _where_shape_cases(dtype: str, kernel: str) -> Iterator[Case]:
     for text, c_maker, a_maker, b_maker, expect in shapes:
         yield Case("where", f"np.where(c, a, b) {dtype} {text}", partial(_built_each, c_maker, a_maker, b_maker),
                    _where, expect)
-    if dtype == "f64":
-        yield Case("where", "np.where(c, a, nan) f64 c and a two-dimensional",
-                   partial(_built_each, _reshaped(c), _reshaped(a), partial(_given, float("nan"))), _where, kernel)
-        yield Case("where", "np.where(c, 0, b) f64 c and b three-dimensional",
-                   partial(_built_each, _cube(c), partial(_given, 0), _cube(b)), _where, kernel)
-        yield Case("where", "np.where(c, a, nan) f64 c two-dimensional, a of one dimension",
-                   partial(_built_each, _reshaped(c), a, partial(_given, float("nan"))), _where, None)
+    text, scalar = _WHERE_SHAPE_SCALARS[dtype]
+    given = partial(_given, scalar)
+    yield Case("where", f"np.where(c, a, {text}) {dtype} c and a two-dimensional",
+               partial(_built_each, _reshaped(c), _reshaped(a), given), _where, kernel)
+    yield Case("where", f"np.where(c, {text}, b) {dtype} c and b three-dimensional",
+               partial(_built_each, _cube(c), given, _cube(b)), _where, kernel)
+    yield Case("where", f"np.where(c, a, {text}) {dtype} c two-dimensional, a of one dimension",
+               partial(_built_each, _reshaped(c), a, given), _where, None)
 
 
-# Calls of np.where on plain float64 arrays, written other ways: (text,
-# call, taken). The call receives the condition and two float64 arrays.
-_WHERE_SPELLINGS: tuple[tuple[str, Callable, bool], ...] = (
-    ("np.where(c, a, a)", lambda c, a, b: np.where(c, a, a), True),
-    ("np.where(c, b, a)", lambda c, a, b: np.where(c, b, a), True),
-    ("np.where(c, x=a, y=b)", lambda c, a, b: np.where(c, x=a, y=b), False),
-    ("np.where(c, a)", lambda c, a, b: np.where(c, a), False),
-    ("np.where(c, a, b, b)", lambda c, a, b: np.where(c, a, b, b), False),
-    ("np.where(c.astype(int), a, b)", lambda c, a, b: np.where(c.astype(np.int64), a, b), False),
-    ("np.where(c.view(np.uint8), a, b)", lambda c, a, b: np.where(c.view(np.uint8), a, b), False),
-    ("np.where(c, c, c)", lambda c, a, b: np.where(c, c, c), False),
-    ("np.where(c, 1.0, 0.0)", lambda c, a, b: np.where(c, 1.0, 0.0), False),
-    ("np.where(c, 0, nan)", lambda c, a, b: np.where(c, 0, float("nan")), False),
-    ("np.where(c, a, b.astype(np.float32))", lambda c, a, b: np.where(c, a, b.astype(np.float32)), False),
-    ("np.where(c, a.astype(np.float32), b)", lambda c, a, b: np.where(c, a.astype(np.float32), b), False),
-    ("np.where(c, a.astype(np.int64), b)", lambda c, a, b: np.where(c, a.astype(np.int64), b), False),
-    ("np.where(c, a.astype(np.int64), 0)", lambda c, a, b: np.where(c, a.astype(np.int64), 0), False),
-    ("np.where(c, 1.5, b.astype(np.int64))", lambda c, a, b: np.where(c, 1.5, b.astype(np.int64)), False),
-    ("np.where(c, a, b.astype('>f8'))", lambda c, a, b: np.where(c, a, b.astype(">f8")), False),
+# Calls of np.where on plain float64 arrays, written other ways: (text, call,
+# the kernel that takes it or None). The call receives the condition and two
+# float64 arrays, and converts them where its text says so.
+_WHERE_SPELLINGS: tuple[tuple[str, Callable, str | None], ...] = (
+    ("np.where(c, a, a)", lambda c, a, b: np.where(c, a, a), "where_f64"),
+    ("np.where(c, b, a)", lambda c, a, b: np.where(c, b, a), "where_f64"),
+    ("np.where(c, x=a, y=b)", lambda c, a, b: np.where(c, x=a, y=b), None),
+    ("np.where(c, a)", lambda c, a, b: np.where(c, a), None),
+    ("np.where(c, a, b, b)", lambda c, a, b: np.where(c, a, b, b), None),
+    ("np.where(c.astype(int), a, b)", lambda c, a, b: np.where(c.astype(np.int64), a, b), None),
+    ("np.where(c.view(np.uint8), a, b)", lambda c, a, b: np.where(c.view(np.uint8), a, b), None),
+    ("np.where(c, c, c)", lambda c, a, b: np.where(c, c, c), None),
+    ("np.where(c, 1.0, 0.0)", lambda c, a, b: np.where(c, 1.0, 0.0), None),
+    ("np.where(c, 0, nan)", lambda c, a, b: np.where(c, 0, float("nan")), None),
+    ("np.where(c, a, b.astype(np.float32))", lambda c, a, b: np.where(c, a, b.astype(np.float32)), None),
+    ("np.where(c, a.astype(np.float32), b)", lambda c, a, b: np.where(c, a.astype(np.float32), b), None),
+    ("np.where(c, a.astype(np.int64), b)", lambda c, a, b: np.where(c, a.astype(np.int64), b), None),
+    ("np.where(c, a.astype(np.int64), 0)", lambda c, a, b: np.where(c, a.astype(np.int64), 0), "where_f64"),
+    ("np.where(c, -1, b.astype(np.int64))", lambda c, a, b: np.where(c, -1, b.astype(np.int64)), "where_f64"),
+    ("np.where(c, 1.5, b.astype(np.int64))", lambda c, a, b: np.where(c, 1.5, b.astype(np.int64)), None),
+    ("np.where(c, a.astype(np.int64), b.astype(np.int32))",
+     lambda c, a, b: np.where(c, a.astype(np.int64), b.astype(np.int32)), None),
+    ("np.where(c, a.astype(np.float32), b.astype(np.float32))",
+     lambda c, a, b: np.where(c, a.astype(np.float32), b.astype(np.float32)), "where_f32"),
+    ("np.where(c, a.astype(np.float32), 0.5)", lambda c, a, b: np.where(c, a.astype(np.float32), 0.5), "where_f32"),
+    ("np.where(c, nan, b.astype(np.float32))",
+     lambda c, a, b: np.where(c, float("nan"), b.astype(np.float32)), "where_f32"),
+    ("np.where(c, a.astype(np.float32), np.float64(0.5))",
+     lambda c, a, b: np.where(c, a.astype(np.float32), np.float64(0.5)), None),
+    ("np.where(c, a.astype(np.float32), b.astype(np.float16))",
+     lambda c, a, b: np.where(c, a.astype(np.float32), b.astype(np.float16)), None),
+    ("np.where(c, a, b.astype('>f8'))", lambda c, a, b: np.where(c, a, b.astype(">f8")), None),
+    ("np.where(c, a.astype('>f4'), b.astype('>f4'))",
+     lambda c, a, b: np.where(c, a.astype(">f4"), b.astype(">f4")), None),
+    ("np.where(c, a.astype('>f4'), 0.5)", lambda c, a, b: np.where(c, a.astype(">f4"), 0.5), None),
 )
 
 
 def where_cases() -> Iterator[Case]:
     """Yield the cases of `np.where(c, a, b)`.
 
-    float64 and int64 pairs are taken, the int64 ones by the float64 kernel
-    moving bit patterns, and so are float64 arrays beside a scalar that keeps
-    the result float64. Everything else, and a condition holding a byte other
-    than 0 or 1, is NumPy's.
+    float64, int64 and float32 pairs are taken, the int64 ones by the float64
+    kernel moving bit patterns, and so are arrays of those types beside a
+    scalar that keeps the result of the array's type. Everything else, and a
+    condition holding a byte other than 0 or 1, is NumPy's.
     """
     yield from _where_value_cases()
     yield from _where_layout_cases()
@@ -4238,15 +4697,12 @@ def where_cases() -> Iterator[Case]:
         condition = partial(values, "bool", n, arg=_CONDITION)
         floats = partial(values, "f64", n, arg="a")
         others = partial(values, "f64", n, arg="b")
-        for text, call, taken in _WHERE_SPELLINGS:
-            yield Case("where", f"{text} f64 n={n}", partial(_built_each, condition, floats, others), call,
-                       "where_f64" if taken else None)
-        for dtype in _WHERE_KERNELS:
+        for text, call, kernel in _WHERE_SPELLINGS:
+            yield Case("where", f"{text} f64 n={n}", partial(_built_each, condition, floats, others), call, kernel)
+        for dtype, kernel in _WHERE_KERNELS.items():
             array = partial(values, dtype, n, arg="a")
-            for text, scalar, taken in _WHERE_SCALARS:
-                # Beside an int64 array no scalar is taken: a float changes the
-                # result's type, and an int is NumPy's to fit.
-                expect = "where_f64" if taken and dtype == "f64" else None
+            for text, scalar, taken in _WHERE_SCALARS[dtype]:
+                expect = kernel if taken else None
                 yield Case("where", f"np.where(c, a, {text}) {dtype} n={n}",
                            partial(_built_each, condition, array, scalar), _where, expect)
                 yield Case("where", f"np.where(c, {text}, b) {dtype} n={n}",
@@ -4254,19 +4710,22 @@ def where_cases() -> Iterator[Case]:
         if n:
             for byte in BAD_MASK_BYTES:
                 bad = partial(_bad_mask, n, byte)
-                for dtype in _WHERE_KERNELS:
-                    yield Case("where", f"np.where(c, a, b) {dtype} n={n} c bytes are {byte}",
-                               partial(_built_each, bad, partial(values, dtype, n, arg="a"),
-                                       partial(values, dtype, n, arg="b")), _where, None)
-                yield Case("where", f"np.where(c, a, nan) f64 n={n} c bytes are {byte}",
-                           partial(_built_each, bad, floats, partial(_given, float("nan"))), _where, None)
-                # With a scalar the binding checks the condition block by block;
-                # this one is clean until its last element.
+                # With a scalar the binding checks the condition block by
+                # block; this one is clean until its last element.
                 late = partial(_late_bad_mask, n, byte)
-                yield Case("where", f"np.where(c, nan, b) f64 n={n} c bytes are {byte} at the end only",
-                           partial(_built_each, late, partial(_given, float("nan")), others), _where, None)
-                yield Case("where", f"np.where(c, a, b) f64 n={n} c bytes are {byte} at the end only",
-                           partial(_built_each, late, floats, others), _where, None)
+                for dtype in _WHERE_KERNELS:
+                    array = partial(values, dtype, n, arg="a")
+                    other = partial(values, dtype, n, arg="b")
+                    text, scalar = _WHERE_SHAPE_SCALARS[dtype]
+                    given = partial(_given, scalar)
+                    yield Case("where", f"np.where(c, a, b) {dtype} n={n} c bytes are {byte}",
+                               partial(_built_each, bad, array, other), _where, None)
+                    yield Case("where", f"np.where(c, a, {text}) {dtype} n={n} c bytes are {byte}",
+                               partial(_built_each, bad, array, given), _where, None)
+                    yield Case("where", f"np.where(c, {text}, b) {dtype} n={n} c bytes are {byte} at the end only",
+                               partial(_built_each, late, given, other), _where, None)
+                    yield Case("where", f"np.where(c, a, b) {dtype} n={n} c bytes are {byte} at the end only",
+                               partial(_built_each, late, array, other), _where, None)
 
 
 # ------------------------------------------------------------- accumulate

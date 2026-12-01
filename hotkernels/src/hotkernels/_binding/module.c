@@ -24,7 +24,7 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "bincount_i16", "bincount_i64", "unique_i64",
     "argsort_f64", "argsort_i64", "argsort_u64",
     "searchsorted_i64", "searchsorted_right_i64", "any_cols_bool", "sum_f32",
-    "nonzero_2d_bool", "sum_f64", "isin_i32", "compress_u8", "compress_i16",
+    "nonzero_2d_bool", "sum_f64", "isin_i32", "compress_u8", "compress_i16", "where_f32",
     // Served through bottleneck's functions.
     "nanmean_cols_f64", "nanstd_cols_f64", "nanmin_cols_f64", "nanmax_cols_f64",
     // Built into the binding.
@@ -34,6 +34,7 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "add_inplace_f64", "subtract_inplace_f64", "add_inplace_f32", "subtract_inplace_f32",
     "multiply_inplace_f64", "divide_inplace_f64",
     "less_f64", "less_equal_f64", "greater_f64", "greater_equal_f64", "equal_f64", "not_equal_f64",
+    "sum_rows_f64", "sum_rows_f32",
     "ufunc_lane",
 };
 

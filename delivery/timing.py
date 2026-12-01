@@ -332,6 +332,20 @@ def _selected(dtype: type, share: float, n: int) -> tuple:
     return (rng.random(n) < share, rng.standard_normal(n).astype(dtype), rng.standard_normal(n).astype(dtype))
 
 
+def _selected_codes(share: float, n: int) -> tuple:
+    """Build a mask that is True for `share` of its elements and an int64 array of codes to select from.
+
+    Args:
+        share: Probability that an element of the mask is True, from 0 to 1.
+        n: Element count of each array.
+
+    Returns:
+        (mask, codes): the codes are row numbers in a random order.
+    """
+    rng = _rng(n)
+    return (rng.random(n) < share, rng.permutation(n).astype(np.int64))
+
+
 def _fortran_matrix(share: float, n: int) -> tuple:
     """Build the matrix of `_matrix` in Fortran order, which the binding leaves to NumPy.
 
@@ -768,6 +782,12 @@ TAKEN: tuple[Timed, ...] = (
     Timed("where", "np.where(mask, a, b)", "float64, half true", partial(_selected, np.float64, HALF), np.where, "where_f64"),
     Timed("where", "np.where(mask, a, np.nan)", "float64, mostly true", partial(_selected, np.float64, MOSTLY),
           lambda m, a, b: np.where(m, a, np.nan), "where_f64"),
+    Timed("where", "np.where(mask, codes, -1)", "int64, half true", partial(_selected_codes, HALF),
+          lambda m, codes: np.where(m, codes, -1), "where_f64"),
+    Timed("where", "np.where(mask, a, b)", "float32, half true", partial(_selected, np.float32, HALF), np.where,
+          "where_f32"),
+    Timed("where", "np.where(mask, a, 0.0)", "float32, half true", partial(_selected, np.float32, HALF),
+          lambda m, a, b: np.where(m, a, 0.0), "where_f32"),
     Timed("cumsum", "np.cumsum(x)", "int64", partial(_ints, np.int64), np.cumsum, "cumsum_i64"),
     Timed("accumulate", "np.maximum.accumulate(x)", "int64", _spread_ints, np.maximum.accumulate, "cummax_i64"),
     Timed("accumulate", "np.fmax.accumulate(x)", "float64", partial(_floats, np.float64), np.fmax.accumulate,
@@ -910,7 +930,8 @@ LEFT: tuple[Timed, ...] = (
           partial(_assign, np.float64(0.0)), None),
     Timed("maskfill", "np.copyto(x, 0.0)", "float64", partial(_floats, np.float64), lambda x: np.copyto(x, 0.0), None),
     Timed("where", "np.where(mask, 1.0, 0.0)", "bool, half selected", partial(_mask, HALF), lambda m: np.where(m, 1.0, 0.0), None),
-    Timed("where", "np.where(mask, a, b)", "float32, half true", partial(_selected, np.float32, HALF), np.where, None),
+    Timed("where", "np.where(mask, a, np.float64(0.0))", "float32, half true", partial(_selected, np.float32, HALF),
+          lambda m, a, b: np.where(m, a, np.float64(0.0)), None),
     Timed("argsort", "np.argsort(x)", "float64, the default kind", partial(_floats, np.float64), np.argsort, None),
     Timed("argsort", "np.argsort(x, kind='stable')", "float64, nearly sorted",
           _nearly_sorted_floats, _stable_argsort, None),

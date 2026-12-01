@@ -163,6 +163,9 @@ PROBE_SORT_TIES = 4
 PROBE_SUM_N = 1003
 PROBE_SUM_DIVISOR = 7
 PROBE_SUM_OFFSET = 0.1
+# Every how many rows the probe of the sum along rows holds a row of negative
+# zeros.
+PROBE_SUM_ROWS_ZEROS_EVERY = 5
 
 # Element count of the sorted array the search probes look in. It differs
 # from PROBE_N so that a kernel which confused its two lengths would fail.
@@ -619,17 +622,20 @@ def _nonzero_2d(function: Callable[[np.ndarray], tuple]) -> tuple:
     return function(_stride_mask().reshape(PROBE_ROWS, -1))
 
 
-def _where() -> np.ndarray:
-    """Probe the function hook: `np.where(mask, a, b)` on float64, with a mask True at every PROBE_STRIDE-th position.
+def _where(dtype: type = np.float64) -> np.ndarray:
+    """Probe the function hook: `np.where(mask, a, b)`, with a mask True at every PROBE_STRIDE-th position.
 
     The two arrays differ at every position, so an element taken from the
     wrong one fails the probe. The first element of `a`, which is taken, and
     the second of `b`, which is taken too, are -0.0.
 
+    Args:
+        dtype: Element type of `a` and `b`: np.float64 or np.float32.
+
     Returns:
         What the call returned.
     """
-    a = np.arange(PROBE_N, dtype=np.float64)
+    a = np.arange(PROBE_N, dtype=dtype)
     b = -a - 1.0
     a[0] = -0.0
     b[1] = -0.0
@@ -834,6 +840,30 @@ def _sum_float(dtype: type, call: Callable[[np.ndarray], object]) -> object:
 def _sum_method_of(x: np.ndarray) -> object:
     """Return `x.sum()`."""
     return x.sum()
+
+
+def _sum_rows(dtype: type, call: Callable[[np.ndarray], np.ndarray]) -> np.ndarray:
+    """Probe `np.sum(m, axis=-1)` or `m.sum(axis=-1)` on short rows whose sums depend on the order of the additions.
+
+    Row r is (1, h, h) with h half the spacing of the element type at 1, or
+    all negative zeros when r is a multiple of PROBE_SUM_ROWS_ZEROS_EVERY.
+    From the left, 1 + h rounds back to 1 twice and the row sums to 1;
+    adding h + h first gives the next value above 1. NumPy's sum of negative
+    zeros is +0.0, and a loop that started from -0.0 or from the first
+    element would keep the sign.
+
+    Args:
+        dtype: np.float32 or np.float64.
+        call: Makes the call on the matrix.
+
+    Returns:
+        What the call returned.
+    """
+    half_step = np.finfo(dtype).eps / 2
+    row = np.array([1.0, half_step, half_step], dtype)
+    m = np.tile(row, (PROBE_N // row.size, 1))
+    m[::PROBE_SUM_ROWS_ZEROS_EVERY] = -0.0
+    return call(m)
 
 
 def _count_nonzero(dtype: type) -> object:
@@ -1110,6 +1140,8 @@ HOOKS: tuple[Hook, ...] = (
         Probe("sum_u8", _sum_function),
         Probe("sum_f32", partial(_sum_float, np.float32, np.sum)),
         Probe("sum_f64", partial(_sum_float, np.float64, np.sum)),
+        Probe("sum_rows_f64", partial(_sum_rows, np.float64, lambda m: np.sum(m, axis=-1))),
+        Probe("sum_rows_f32", partial(_sum_rows, np.float32, lambda m: np.sum(m, axis=-1))),
     )),
     Hook("function.histogram", FUNCTION, (Probe("histogram_f64", _histogram),)),
     Hook("function.bincount", FUNCTION, (
@@ -1146,6 +1178,7 @@ HOOKS: tuple[Hook, ...] = (
         Probe("nonzero_bool", partial(_nonzero, np.where)),
         Probe("nonzero_2d_bool", partial(_nonzero_2d, np.where)),
         Probe("where_f64", _where),
+        Probe("where_f32", partial(_where, np.float32)),
     )),
     Hook("function.clip", FUNCTION, (
         Probe("clip_f32", partial(_clip, np.float32)),
@@ -1165,6 +1198,8 @@ HOOKS: tuple[Hook, ...] = (
         Probe("sum_u8", _sum_method),
         Probe("sum_f32", partial(_sum_float, np.float32, _sum_method_of)),
         Probe("sum_f64", partial(_sum_float, np.float64, _sum_method_of)),
+        Probe("sum_rows_f64", partial(_sum_rows, np.float64, lambda m: m.sum(axis=-1))),
+        Probe("sum_rows_f32", partial(_sum_rows, np.float32, lambda m: m.sum(axis=-1))),
     )),
     Hook("method.nonzero", METHOD, (
         Probe("nonzero_bool", partial(_nonzero, _nonzero_method)),
@@ -1301,6 +1336,10 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("sum_u8", "np.sum", "uint8", "sum", ("function.sum", "method.sum")),
     KernelInfo("sum_f32", "np.sum", "float32", "sum", ("function.sum", "method.sum")),
     KernelInfo("sum_f64", "np.sum", "float64", "sum", ("function.sum", "method.sum")),
+    # Loops built into the binding: the sum along a last axis of 1 to 7
+    # elements, np.sum(x, axis=-1) and x.sum(axis=-1).
+    KernelInfo("sum_rows_f32", "np.sum(x, axis=-1)", "float32", "sum", ("function.sum", "method.sum"), builtin=True),
+    KernelInfo("sum_rows_f64", "np.sum(x, axis=-1)", "float64", "sum", ("function.sum", "method.sum"), builtin=True),
     KernelInfo("count_nonzero_i64", "np.count_nonzero", "int64", "count_nonzero", ("function.count_nonzero",)),
     KernelInfo("count_nonzero_f64", "np.count_nonzero", "float64", "count_nonzero", ("function.count_nonzero",)),
     KernelInfo("histogram_f64", "np.histogram", "float64", "histogram", ("function.histogram",)),
@@ -1316,6 +1355,7 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("searchsorted_i64", "np.searchsorted", "int64", "searchsorted", ("method.searchsorted",)),
     KernelInfo("searchsorted_right_i64", "  side='right'", "int64", "searchsorted", ("method.searchsorted",)),
     KernelInfo("interp_f64", "np.interp", "float64", "interp", ("function.interp",)),
+    KernelInfo("where_f32", "np.where(c, a, b)", "float32", "where", ("function.where",)),
     KernelInfo("where_f64", "np.where(c, a, b)", "float64", "where", ("function.where",)),
     # np.maximum.accumulate does not fit the report's column of 19 characters.
     KernelInfo("cummax_i64", "maximum.accumulate", "int64", "accumulate", ("ufunc.accumulate",)),

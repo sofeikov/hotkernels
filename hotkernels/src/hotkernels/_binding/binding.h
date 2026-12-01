@@ -48,7 +48,9 @@
 // The entries after the kernels are loops built into the binding: for calls
 // on short arrays, where NumPy's own call path is nearly all of a call's
 // cost and the loop hardly matters; for accumulations along the first axis
-// of a matrix, where the gain is the order in which memory is walked; and,
+// of a matrix, where the gain is the order in which memory is walked; for
+// sums along rows of a few elements, where NumPy calls its loop once a row;
+// and,
 // on ARM64, for float64 adds and subtracts in place, where what decides the
 // speed is which core's cache holds the output, and for float64 comparisons,
 // whose NumPy loop is slower than memory (hook_loop.c). They are plain
@@ -69,7 +71,7 @@ typedef enum {
     HK_BINCOUNT_I16, HK_BINCOUNT_I64, HK_UNIQUE_I64,
     HK_ARGSORT_F64, HK_ARGSORT_I64, HK_ARGSORT_U64,
     HK_SEARCHSORTED_I64, HK_SEARCHSORTED_RIGHT_I64, HK_ANY_COLS_BOOL, HK_SUM_F32,
-    HK_NONZERO_2D_BOOL, HK_SUM_F64, HK_ISIN_I32, HK_COMPRESS_U8, HK_COMPRESS_I16,
+    HK_NONZERO_2D_BOOL, HK_SUM_F64, HK_ISIN_I32, HK_COMPRESS_U8, HK_COMPRESS_I16, HK_WHERE_F32,
     // Served through bottleneck's functions, not NumPy's (hook_bottleneck.c).
     HK_NANMEAN_COLS_F64, HK_NANSTD_COLS_F64, HK_NANMIN_COLS_F64, HK_NANMAX_COLS_F64,
     // Built into the binding.
@@ -79,6 +81,7 @@ typedef enum {
     HK_ADD_INPLACE_F64, HK_SUBTRACT_INPLACE_F64, HK_ADD_INPLACE_F32, HK_SUBTRACT_INPLACE_F32,
     HK_MULTIPLY_INPLACE_F64, HK_DIVIDE_INPLACE_F64,
     HK_LESS_F64, HK_LESS_EQUAL_F64, HK_GREATER_F64, HK_GREATER_EQUAL_F64, HK_EQUAL_F64, HK_NOT_EQUAL_F64,
+    HK_SUM_ROWS_F64, HK_SUM_ROWS_F32,
     // Not a loop of the binding's own: NumPy's inner loops, called directly
     // for elementwise ufunc calls on small arrays (hook_ufunc.c).
     HK_UFUNC_LANE,
@@ -611,6 +614,16 @@ static inline bool hk_as_int64(PyObject *obj, int64_t *out) {
 // belongs to NumPy. None of them raises.
 PyObject *hk_try_sum(PyObject *array);
 PyObject *hk_try_argext(PyObject *array, bool want_max);
+
+// The sum along the last axis of a plain, aligned, C-ordered float32 or
+// float64 array of two or more dimensions whose last axis has 1 to 7
+// elements, as the new array of the other axes NumPy's `np.sum(x, axis=-1)`
+// returns: a loop of the binding's own, sum_rows_f64 or sum_rows_f32, which
+// adds each row in NumPy's order. `axis` is the caller's argument and must be
+// the Python int -1 or ndim - 1; the caller has tested that `dtype` and `out`
+// are absent or None and that nothing else was given. A call whose additions
+// raise a flag NumPy reports is NumPy's. In hook_function.c.
+PyObject *hk_try_sum_rows(PyObject *array, PyObject *axis);
 
 // argmax or argmin along the last axis of a matrix, as the new
 // one-dimensional np.intp array NumPy's `m.argmax(axis=1)` returns: the
