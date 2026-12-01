@@ -52,16 +52,10 @@ rather than kernels:
 
 {% endif %}
 {% for kernel in lanes %}
-{% if kernel.name == "partition_numpy" %}
-The {{ kernel.numpy_call }} row is NumPy's own selection, which hotkernels calls
-without NumPy's Python wrapper, so the result is NumPy's array element for
-element. It is not counted on the first line.
-{% else %}
 The {{ kernel.numpy_call }} row is NumPy's own loops, which hotkernels calls
 for small arrays without NumPy's call path: a + b, a > 0, np.exp(a), x += y.
 Its "Left to NumPy" counts every other ufunc call. It is not counted on the
 first line.
-{% endif %}
 
 {% endfor %}
 {% if not report.inexact %}

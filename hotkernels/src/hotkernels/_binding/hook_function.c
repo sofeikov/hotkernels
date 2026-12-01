@@ -25,7 +25,7 @@ enum {
     F_ARGMAX, F_ARGMIN, F_COUNT_NONZERO, F_SUM, F_HISTOGRAM, F_BINCOUNT, F_ISIN, F_INTERP,
     F_COMPRESS, F_EXTRACT, F_PUTMASK, F_COPYTO, F_WHERE, F_CLIP, F_ANY, F_ROUND, F_AROUND, F_MEDIAN,
     F_QUANTILE, F_PERCENTILE, F_UNIQUE, F_SORT, F_NANMEAN, F_NANVAR, F_NANSTD,
-    F_NANARGMAX, F_MEAN, F_FLATNONZERO, F_IX, F_PARTITION,
+    F_NANARGMAX, F_MEAN, F_FLATNONZERO, F_IX,
     F_COUNT
 };
 
@@ -3701,12 +3701,13 @@ static PyObject *call_nanstd(HK_VECTORCALL_PARAMETERS) {
 
 // ------------------------------------------------- calls on short arrays
 //
-// Five functions whose cost on a short array is NumPy's Python code around a
+// Four functions whose cost on a short array is NumPy's Python code around a
 // call the binding can already answer, or answer without a loop worth a
-// kernel (issue 278): np.nanargmax, np.mean, np.flatnonzero, np.ix_ and
-// np.partition. Each takes only what it can answer with NumPy's bits and
-// hands every other call to NumPy as it came. See
-// docs/delivery-design.md, "Calling the kernel above NumPy's wrapper".
+// kernel (issue 278): np.nanargmax, np.mean, np.flatnonzero and np.ix_. Each
+// takes only what it can answer with NumPy's bits and hands every other call
+// to NumPy as it came. The fifth function of the issue, np.partition, has no
+// hook. See docs/delivery-design.md, "Calling the kernel above NumPy's
+// wrapper".
 
 // True when an axis asks for every element of an array of `ndim`
 // dimensions: absent or None, or for one dimension the Python int 0 or -1.
@@ -3966,69 +3967,6 @@ static PyObject *call_ix(HK_VECTORCALL_PARAMETERS) {
     return functions[F_IX].original(callable, args, nargsf, kwnames);
 }
 
-// np.partition(a, kth, axis=-1, kind='introselect', order=None) is NumPy's
-// Python: `asanyarray(a).copy(order="K")`, or `.flatten()` for axis None
-// (then axis -1), and the method `partition` on the copy, which converts kth
-// with PyArray_FromAny and calls PyArray_Partition. Where the elements other
-// than the k-th end up is decided by NumPy's selection, which differs by
-// architecture and NumPy version (docs/delivery-design.md), so no loop of
-// the binding's reproduces it. The hook calls the same three functions of
-// NumPy's C API itself, which gives NumPy's whole array, bit for bit, on
-// every architecture and version, and leaves out the Python around them.
-// Taken: an exact ndarray of a boolean or number type, at least one
-// dimension; kth an exact Python int (a sequence of kths is NumPy's); axis
-// absent, None or an exact Python int; kind absent or the string
-// 'introselect'; order absent or None. A call PyArray_Partition refuses (a
-// kth or an axis out of range) is given to NumPy, which raises its own
-// error. The selection releases the interpreter lock as NumPy's does.
-static HK_NOINLINE PyObject *try_partition(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-    enum { A, KTH, AXIS, KIND, ORDER, PARAMETERS };
-    static const char *const names[PARAMETERS] = {"a", "kth", "axis", "kind", "order"};
-    PyObject *bound[PARAMETERS];
-    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) return NULL;
-    PyObject *a = bound[A], *kth = bound[KTH], *axis = bound[AXIS], *kind = bound[KIND];
-    if (a == NULL || kth == NULL || !hk_is_plain_array(a) || !PyLong_CheckExact(kth) || !hk_is_absent(bound[ORDER])) {
-        return NULL;
-    }
-    PyArrayObject *x = (PyArrayObject *)a;
-    const int type_num = PyArray_TYPE(x);
-    if (PyArray_NDIM(x) < 1 || !(PyTypeNum_ISBOOL(type_num) || PyTypeNum_ISNUMBER(type_num))) return NULL;
-    if (kind != NULL && !(PyUnicode_CheckExact(kind) && hk_text_is(kind, "introselect"))) return NULL;
-    int along = -1;
-    if (axis != NULL && axis != Py_None) {
-        if (!PyLong_CheckExact(axis)) return NULL;
-        int overflow = 0;
-        const long value = PyLong_AsLongAndOverflow(axis, &overflow);
-        if (overflow != 0 || value < INT_MIN || value > INT_MAX) return NULL;
-        along = (int)value;
-    }
-    const bool flatten = axis == Py_None;
-    PyObject *copy = flatten ? PyArray_Flatten(x, NPY_CORDER) : PyArray_NewCopy(x, NPY_KEEPORDER);
-    PyObject *kth_array = copy != NULL ? PyArray_FromAny(kth, NULL, 0, 1, NPY_ARRAY_DEFAULT, NULL) : NULL;
-    const int done = kth_array != NULL
-        ? PyArray_Partition((PyArrayObject *)copy, (PyArrayObject *)kth_array, along, NPY_INTROSELECT)
-        : -1;
-    Py_XDECREF(kth_array);
-    if (done < 0) {
-        PyErr_Clear();
-        Py_XDECREF(copy);
-        return NULL;
-    }
-    hk_take(HK_PARTITION_NUMPY);
-    return copy;
-}
-
-// Every call not taken is counted here.
-static PyObject *call_partition(HK_VECTORCALL_PARAMETERS) {
-    const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
-    if (nargs >= 1 ? hk_is_plain_array(args[0]) : kwnames != NULL) {
-        PyObject *result = try_partition(args, nargs, kwnames);
-        if (result != NULL) return result;
-    }
-    hk_pass(HK_OP_PARTITION);
-    return functions[F_PARTITION].original(callable, args, nargsf, kwnames);
-}
-
 // ----------------------------------------------------------------- the hook
 
 static hk_function functions[F_COUNT] = {
@@ -4061,7 +3999,6 @@ static hk_function functions[F_COUNT] = {
     [F_MEAN] = {"mean", call_mean, prepare_nan_function, NULL, NULL},
     [F_FLATNONZERO] = {"flatnonzero", call_flatnonzero, NULL, NULL, NULL},
     [F_IX] = {"ix_", call_ix, NULL, NULL, NULL},
-    [F_PARTITION] = {"partition", call_partition, NULL, NULL, NULL},
 };
 
 // Return the address of the call pointer inside a callable object, or NULL
@@ -4141,6 +4078,5 @@ hk_hook hk_function_hooks[] = {
     {"function.mean", function_apply, function_remove, F_MEAN, false},
     {"function.flatnonzero", function_apply, function_remove, F_FLATNONZERO, false},
     {"function.ix_", function_apply, function_remove, F_IX, false},
-    {"function.partition", function_apply, function_remove, F_PARTITION, false},
     {NULL, NULL, NULL, 0, false},
 };

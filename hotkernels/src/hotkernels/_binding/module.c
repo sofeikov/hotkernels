@@ -50,7 +50,7 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "scatter_f64", "scatter_f32",
     "searchsorted_edges_f64", "searchsorted_edges_f32", "searchsorted_edges_i64",
     "ufunc_lane",
-    "nanargmax_f32", "nanargmax_f64", "mean_f64", "flatnonzero_bool", "ix_i64", "partition_numpy",
+    "nanargmax_f32", "nanargmax_f64", "mean_f64", "flatnonzero_bool", "ix_i64",
 };
 
 // Operation names, in the order of hk_operation.
@@ -60,7 +60,7 @@ static const char *const HK_OPERATION_NAMES[HK_OPERATION_COUNT] = {
     "histogram", "bincount", "isin", "searchsorted", "interp",
     "where", "accumulate", "reduceat", "any", "round", "median", "quantile", "percentile",
     "unique", "argsort", "ufunc", "compare", "sort", "take", "nanmean", "nanvar", "scatter", "lexsort",
-    "nanargmax", "mean", "flatnonzero", "ix_", "partition",
+    "nanargmax", "mean", "flatnonzero", "ix_",
     "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax", "bn.nanmedian",
 };
 

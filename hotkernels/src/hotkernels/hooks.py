@@ -34,9 +34,8 @@ INDEXING = "indexing"
 BOTTLENECK = "bottleneck"
 UFUNC = "ufunc call"
 
-# What report() shows as the implementation of the ufunc lane and of
-# np.partition: NumPy's own inner loops and selection, which the binding
-# calls without NumPy's call path.
+# What report() shows as the implementation of the ufunc lane: NumPy's own
+# inner loops, which the binding calls without NumPy's call path.
 NUMPY_LOOPS = "NumPy"
 
 # The module that defines bottleneck's functions. A bottleneck hook is applied
@@ -635,11 +634,6 @@ PROBE_MATRIX_SHAPE = (PROBE_ROWS, PROBE_N // PROBE_ROWS)
 PROBE_IX_LIST = [5, 0, 3, 3, 1]
 PROBE_IX_TUPLE = (2, 4)
 PROBE_IX_ARRAY_N = 3
-# The k-th elements the partition probes select: one near the end of a
-# column of the probe matrix, as np.partition(a, -2, axis=0), and one in the
-# middle of the whole array.
-PROBE_PARTITION_KTH = -2
-PROBE_PARTITION_MIDDLE = PROBE_N // 2
 
 
 def _nanargmax(dtype: type) -> list:
@@ -698,21 +692,6 @@ def _ix() -> list:
     """
     mesh = np.ix_(PROBE_IX_LIST, PROBE_IX_TUPLE, np.arange(PROBE_IX_ARRAY_N, dtype=np.int32))
     return [mesh, [a.strides for a in mesh], [a.base is not None for a in mesh]]
-
-
-def _partition() -> list:
-    """Probe the function hook: `np.partition` of shuffled values, down columns, flat and flattened.
-
-    The values are _shuffled_halves of PROBE_N, as a matrix and whole. They
-    are distinct and in no order, so the order NumPy's selection leaves the
-    other elements in is compared too.
-
-    Returns:
-        The three partitioned arrays.
-    """
-    x = _shuffled_halves(PROBE_N)
-    return [np.partition(x.reshape(PROBE_MATRIX_SHAPE), PROBE_PARTITION_KTH, axis=0),
-            np.partition(x, PROBE_PARTITION_MIDDLE), np.partition(x.reshape(PROBE_MATRIX_SHAPE), 0, axis=None)]
 
 
 # The quantiles the quantile probes ask for, as fractions: a single one, and
@@ -1815,7 +1794,6 @@ HOOKS: tuple[Hook, ...] = (
     Hook("function.mean", FUNCTION, (Probe("mean_f64", _mean),)),
     Hook("function.flatnonzero", FUNCTION, (Probe("flatnonzero_bool", _flatnonzero),)),
     Hook("function.ix_", FUNCTION, (Probe("ix_i64", _ix),)),
-    Hook("function.partition", FUNCTION, (Probe("partition_numpy", _partition),)),
     Hook("method.astype", METHOD, (Probe("cast_u8_f32", _astype),)),
     Hook("method.sum", METHOD, (
         Probe("sum_u8", _sum_method),
@@ -2137,9 +2115,6 @@ KERNELS: tuple[KernelInfo, ...] = (
     # A loop built into the binding: the open mesh of np.ix_ from lists of
     # Python ints and integer arrays.
     KernelInfo("ix_i64", "np.ix_", "int64", "ix_", ("function.ix_",), builtin=True),
-    # NumPy's own selection, called without np.partition's Python wrapper.
-    KernelInfo("partition_numpy", "np.partition", "numeric", "partition", ("function.partition",), builtin=True,
-               implementation=NUMPY_LOOPS),
     # Calls a library sends to bottleneck rather than NumPy: `bn.nanmean(a,
     # axis=0)` on a matrix whose rows' elements are adjacent, then indented
     # under it the same function along the contiguous axis (`axis=-1` of a

@@ -12061,7 +12061,7 @@ def take_cases() -> Iterator[Case]:
     yield from _take_layout_cases()
 
 
-# ------------------------------- nanargmax, mean, flatnonzero, ix_, partition
+# ------------------------------------------ nanargmax, mean, flatnonzero, ix_
 #
 # Calls whose cost on a short array is NumPy's Python around them, answered by
 # function hooks without it (hook_function.c, "calls on short arrays").
@@ -12097,26 +12097,6 @@ MEAN_EDGES = (
     ("a NaN", (1.0, np.nan, 2.0)),
     ("1, 2 and 4: a quotient that rounds", (1.0, 2.0, 4.0)),
 )
-# The k-th elements the partition sweep asks for, as functions of the count:
-# the first, the second, the middle, the last but one and the last, by
-# position and from the end.
-PARTITION_KTHS: tuple[tuple[str, Callable[[int], int]], ...] = (
-    ("0", lambda n: 0),
-    ("1", lambda n: min(1, n - 1)),
-    ("n // 2", lambda n: n // 2),
-    ("-2", lambda n: -min(2, n)),
-    ("-1", lambda n: -1),
-)
-# Element types of the partition sweep: every kind NumPy's selection has a
-# loop of its own for, and a half float and a complex type.
-PARTITION_DTYPES = ("f64", "f32", "i64", "i32", "u8", "bool")
-PARTITION_EXTRA_DTYPES = (np.float16, np.complex128)
-# The shape of the parent issue's call: np.partition(a, -2, axis=0) on 16 rows
-# of 10 columns.
-PARTITION_MATRIX = (16, 10)
-# Element counts of the partition sweep over values and kths: around the
-# selection's own small-count paths and its median of medians.
-PARTITION_SIZES = (1, 2, 3, 4, 5, 7, 8, 16, 17, 64, 100, 1000, 8193, 100003)
 
 
 def _nanargmax_expect(kernel: str, x: np.ndarray) -> str | None:
@@ -12439,174 +12419,6 @@ def ix_cases() -> Iterator[Case]:
                partial(_ix_arguments, lambda: [1, 2]), lambda r: np.ix_(r, cols=[1]), None)
 
 
-def _partition_values(dtype: object, n: int, maker: Callable[[], np.ndarray] | None = None) -> np.ndarray:
-    """Build the values of a partition case: random, or from a maker, in an element type.
-
-    Args:
-        dtype: A spec name, or a NumPy type for the types specs do not name.
-        n: Element count.
-        maker: Builds the array; None for random values.
-
-    Returns:
-        A contiguous array.
-    """
-    if maker is not None:
-        return maker()
-    if isinstance(dtype, str):
-        return values(dtype, n)
-    return values("f64", n).astype(dtype)
-
-
-def _partition_call(kth: Callable[[int], int], axis: object, a):
-    """Call `np.partition(a, k)` with k from the length of the axis partitioned, and `axis` if given.
-
-    Args:
-        kth: Gives k from the length of the axis.
-        axis: An axis, None, or the string "absent" for no axis argument.
-        a: The array.
-
-    Returns:
-        The partitioned copy.
-    """
-    shape = np.shape(a)
-    length = int(np.prod(shape)) if axis is None or not shape else shape[-1 if axis == "absent" else axis]
-    k = kth(max(length, 1))
-    return np.partition(a, k) if axis == "absent" else np.partition(a, k, axis=axis)
-
-
-def _partition_shaped(dtype: str, shape: tuple[int, ...], layout: Callable[[np.ndarray], np.ndarray]) -> np.ndarray:
-    """Build random values of an element type in a shape and a memory order.
-
-    Args:
-        dtype: Element type as a spec name.
-        shape: The shape.
-        layout: np.ascontiguousarray or np.asfortranarray.
-
-    Returns:
-        A new array.
-    """
-    return layout(values(dtype, int(np.prod(shape))).reshape(shape))
-
-
-def _partition_takes(a: object) -> bool:
-    """Say whether the binding takes np.partition of this array with a kth in range.
-
-    Args:
-        a: The array, as the call receives it.
-
-    Returns:
-        True for an exact ndarray of a boolean or number type with at least
-        one dimension.
-    """
-    return type(a) is np.ndarray and a.ndim >= 1 and a.dtype.kind in "biufc"
-
-
-def _partition_expect(taken: bool, call: Callable, a: object) -> str | None:
-    """Say whether the binding takes a spelling of np.partition on an array.
-
-    Args:
-        taken: Whether the spelling's arguments are ones the binding takes.
-        call: Makes the call on the array.
-        a: The array, as the call receives it.
-
-    Returns:
-        "partition_numpy" when the spelling and the array are taken and
-        NumPy's call returns, its kth and axis being in range; else None.
-    """
-    if not taken or not _partition_takes(a):
-        return None
-    try:
-        call(a)
-    except (ValueError, np.exceptions.AxisError):
-        return None
-    return "partition_numpy"
-
-
-def partition_cases() -> Iterator[Case]:
-    """Yield the cases of `np.partition`.
-
-    The function hook calls NumPy's own copy and selection for an exact
-    ndarray of a boolean or number type with at least one dimension, kth a
-    Python int in range, axis absent, None or a Python int in range, kind
-    absent or 'introselect' and order absent or None. The whole array is
-    compared, so the order NumPy's selection leaves the other elements in
-    must be the same too.
-    """
-    for dtype in PARTITION_DTYPES:
-        for n, _, label, maker in value_arrays(dtype, PARTITION_SIZES):
-            for text, kth in PARTITION_KTHS:
-                yield Case("partition", f"np.partition(x, {text}) {dtype} {label}", partial(_made, maker),
-                           partial(_partition_call, kth, "absent"), "partition_numpy")
-    for dtype, n in itertools.product(PARTITION_EXTRA_DTYPES, (1, 16, 1000)):
-        name = np.dtype(dtype).name
-        yield Case("partition", f"np.partition(x, n // 2) {name} n={n}",
-                   partial(_made, partial(_partition_values, dtype, n)), partial(_partition_call, lambda m: m // 2,
-                                                                                  "absent"), "partition_numpy")
-    for n in (1, 16, 1000, 100003):
-        yield Case("partition", f"np.partition(x, n // 2) f64 n={n} x=signalling and negative NaNs",
-                   partial(_made, partial(unusual_nans, "f64", n)), partial(_partition_call, lambda m: m // 2,
-                                                                            "absent"), "partition_numpy")
-    # The parent issue's call, and every axis of matrices and a cube.
-    rows, cols = PARTITION_MATRIX
-    for dtype in ("f64", "i64"):
-        for shape in (PARTITION_MATRIX, (cols, rows), (4, 5, 6)):
-            size = int(np.prod(shape))
-            for axis in (0, 1, -1, -2, None, "absent", *((2,) if len(shape) == 3 else ())):
-                for text, kth in PARTITION_KTHS:
-                    for order, layout in (("C", np.ascontiguousarray), ("F", np.asfortranarray)):
-                        shaped = partial(_partition_shaped, dtype, shape, layout)
-                        yield Case("partition", f"np.partition(a, {text}, axis={axis}) {dtype} {shape} {order}",
-                                   partial(_made, shaped), partial(_partition_call, kth, axis), "partition_numpy")
-    # (text, call, whether its arguments are of a kind the binding takes).
-    # Whether NumPy accepts them, a kth or an axis out of range, is
-    # _partition_expect's to find out.
-    spellings = (
-        ("np.partition(x, k)", lambda x: np.partition(x, len(x) // 2), True),
-        ("np.partition(a=x, kth=k)", lambda x: np.partition(a=x, kth=len(x) // 2), True),
-        ("np.partition(x, k, -1)", lambda x: np.partition(x, len(x) // 2, -1), True),
-        ("np.partition(x, k, 0)", lambda x: np.partition(x, len(x) // 2, 0), True),
-        ("np.partition(x, k, None)", lambda x: np.partition(x, len(x) // 2, None), True),
-        ("np.partition(x, k, kind='introselect')", lambda x: np.partition(x, len(x) // 2, kind="introselect"), True),
-        ("np.partition(x, k, order=None)", lambda x: np.partition(x, len(x) // 2, order=None), True),
-        ("np.partition(x, k, -1, 'introselect', None)",
-         lambda x: np.partition(x, len(x) // 2, -1, "introselect", None), True),
-        ("np.partition(x, [k, k + 1])", lambda x: np.partition(x, [len(x) // 2, len(x) // 2 + 1]), False),
-        ("np.partition(x, np.int64(k))", lambda x: np.partition(x, np.int64(len(x) // 2)), False),
-        ("np.partition(x, True)", lambda x: np.partition(x, True), False),
-        ("np.partition(x, float(k))", lambda x: np.partition(x, float(len(x) // 2)), False),
-        ("np.partition(x, n)", lambda x: np.partition(x, len(x)), True),
-        ("np.partition(x, -n - 1)", lambda x: np.partition(x, -len(x) - 1), True),
-        ("np.partition(x, k, axis=1)", lambda x: np.partition(x, len(x) // 2, axis=1), True),
-        ("np.partition(x, k, axis=np.int64(0))", lambda x: np.partition(x, len(x) // 2, axis=np.int64(0)), False),
-        ("np.partition(x, k, axis=True)", lambda x: np.partition(x, len(x) // 2, axis=True), False),
-        ("np.partition(x, k, kind='quicksort')", lambda x: np.partition(x, len(x) // 2, kind="quicksort"), False),
-        ("np.partition(x, k, kind=b'introselect')", lambda x: np.partition(x, len(x) // 2, kind=b"introselect"),
-         False),
-        ("np.partition(x, k, order='a')", lambda x: np.partition(x, len(x) // 2, order="a"), False),
-        ("np.partition(x, k, bogus=1)", lambda x: np.partition(x, len(x) // 2, bogus=1), False),
-        ("x.partition(k)", lambda x: x.partition(len(x) // 2), False),
-        ("np.argpartition(x, k)", lambda x: np.argpartition(x, len(x) // 2), False),
-    )
-    for dtype in ("f64", "i64"):
-        for n, (text, call, taken) in itertools.product(LAYOUT_SIZES, spellings):
-            for variant in variants_for(dtype, n):
-                maker = partial(_built, dtype, n, variant)
-                expect = _partition_expect(taken, call, maker()[0]) if variant.predictable else ANY
-                yield Case("partition", f"{text} {dtype} n={n} layout={variant.name}", maker, call, expect)
-        # NumPy partitions an empty array by any kth without complaint.
-        for text, call, taken in spellings:
-            maker = partial(_built, dtype, 0, CONTIGUOUS)
-            yield Case("partition", f"{text} {dtype} n=0", maker, call, _partition_expect(taken, call, maker()[0]))
-    yield Case("partition", "np.partition(x, 1) object", lambda: (np.array([3, 1, 2], dtype=object),),
-               lambda x: np.partition(x, 1), None)
-    yield Case("partition", "np.partition(x, 1) structured",
-               lambda: (np.array([(3, 1.0), (1, 2.0), (2, 0.5)], dtype=[("a", "i8"), ("b", "f8")]),),
-               lambda x: np.partition(x, 1), None)
-    yield Case("partition", "np.partition(x, 1) datetime64",
-               lambda: (np.array([3, 1, 2], dtype="datetime64[s]"),), lambda x: np.partition(x, 1), None)
-
-
-
 # Every operation that has a hook, with its exact cases.
 OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "argmax": partial(argext_cases, "argmax"),
@@ -12650,7 +12462,6 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "mean": mean_cases,
     "flatnonzero": flatnonzero_cases,
     "ix_": ix_cases,
-    "partition": partition_cases,
 }
 
 # Operations that have kernels which are not bit-identical to NumPy, with the
