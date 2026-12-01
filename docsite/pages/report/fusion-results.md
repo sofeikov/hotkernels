@@ -109,7 +109,7 @@ Before whole programs, the first fourteen kernels written by hand were timed alo
 
 ## Every program, four ways
 
-Here are the four ways side by side, for every program, against plain NumPy.
+Here are the four ways side by side, for every program, against plain NumPy. The same programs are timed every night, and [Over time]([[ root ]]report/history/#the-lazy-layer-run-by-run) draws them run by run.
 
 <figure class="widget">
 <div data-widget="fusiontimes" data-size="large" data-program="cavity_flow"></div>

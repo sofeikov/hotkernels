@@ -79,5 +79,5 @@ The report walks through all of it from the ground up. It assumes you know NumPy
 <a class="card" href="[[ root ]]report/results/"><h3>Results, and what they do not say</h3><p>Every number, where it came from, and the cases where the result is narrower than the headline.</p><span class="more">Chapter 8 →</span></a>
 <a class="card" href="[[ root ]]report/x86-64/"><h3>x86-64 with AVX2</h3><p>The same 50 kernels for Linux on x86-64, against a NumPy that already has vector loops for some of these calls.</p><span class="more">Chapter 9 →</span></a>
 <a class="card" href="[[ root ]]report/lazy/"><h3>A whole expression at once</h3><p>A prototype, not in the package: NumPy code written down as a graph with NumPy's bits, and kernels that compute an expression from it in one pass.</p><span class="more">Chapters 10 to 12 →</span></a>
-<a class="card" href="[[ root ]]report/history/"><h3>Over time</h3><p>The workloads, run by run, with the merges that changed the package marked where they landed.</p><span class="more">Chapter 13 →</span></a>
+<a class="card" href="[[ root ]]report/history/"><h3>Over time</h3><p>The workloads and the lazy layer's fused programs, run by run, with the merges that changed them marked where they landed.</p><span class="more">Chapter 13 →</span></a>
 </div>

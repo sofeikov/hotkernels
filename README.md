@@ -344,6 +344,7 @@ uv run delivery time          # time statements from Python; add --record to kee
 uv run --group workloads delivery workloads   # library and benchmark-suite code, both ways
 uv run --group workloads delivery workloads --size M,L --history DIR   # also keep the run under DIR/history/
 uv run delivery history       # the kept runs of this machine, from the perf-history branch
+uv run delivery history --fusion   # the same for the lazy layer's fusion corpus, installed and fused
 uv run delivery numpy-tests   # NumPy's own test suite, both ways at once; about a minute, and CI runs it
 uv run --group apps delivery apps --profile   # five whole applications at two sizes, both ways, and where their time goes
 uv run --group apps delivery apps --set second --profile   # five more, recorded apart
@@ -356,7 +357,7 @@ uv run docsite serve   # build the site and serve it at http://127.0.0.1:8000, r
 uv run docsite build   # build it into build/site
 ```
 
-Pages are Markdown under `docsite/pages/` and are listed in `docsite/site.toml`. The page "Over time" draws the workload runs on the `perf-history` branch; run `git fetch origin perf-history` first, or the page shows no runs.
+Pages are Markdown under `docsite/pages/` and are listed in `docsite/site.toml`. The page "Over time" draws the workload runs and the fusion corpus's runs on the `perf-history` branch; run `git fetch origin perf-history` first, or the page shows no runs.
 
 ## Using the self-hosted runners
 
@@ -369,7 +370,7 @@ The macOS jobs of a pull request run on the maintainer's own Mac when it is onli
 - On a pull request, `numpy-range` runs only when the change touches what it checks on ARM64. The rules are in [`.github/scripts/ci-scope.sh`](.github/scripts/ci-scope.sh).
 - To run every job on any branch: `gh workflow run ci.yml --ref <branch>`.
 
-The same Mac runs `.github/workflows/nightly.yml` at 02:00 UTC: it times the workloads and pushes the run to the `perf-history` branch. A night when the Mac is offline or busy has no run.
+The same Mac runs `.github/workflows/nightly.yml` at 02:00 UTC: it times the workloads, then the lazy layer's fusion corpus four ways, and pushes both runs to the `perf-history` branch. A night when the Mac is offline or busy has no run.
 
 To set the runners up on a Mac with Apple Silicon:
 
@@ -412,7 +413,7 @@ The tag starts the release workflow, which builds and tests the wheels and waits
 - [docs/kernel-findings.md](docs/kernel-findings.md): what each kernel achieves, how, and where assembly could not win
 - [docs/delivery-design.md](docs/delivery-design.md): how the kernels reach unmodified NumPy code: the binding, `install()` and `report()`, and how they are tested
 - [docs/applications-findings.md](docs/applications-findings.md): what five whole NumPy programs gain from `install()`, where their time goes, and the gaps that follow; designed in [docs/applications-design.md](docs/applications-design.md). Five more are in [docs/applications-second-findings.md](docs/applications-second-findings.md), designed in [docs/applications-second-design.md](docs/applications-second-design.md)
-- [docs/workloads-design.md](docs/workloads-design.md): library and benchmark-suite code run both ways, and how the runs are kept over time ([docs/workloads-history-design.md](docs/workloads-history-design.md))
+- [docs/workloads-design.md](docs/workloads-design.md): library and benchmark-suite code run both ways, and how the runs are kept over time ([docs/workloads-history-design.md](docs/workloads-history-design.md)), with the lazy layer's fused runs beside them ([docs/fusion-history-design.md](docs/fusion-history-design.md))
 - [docs/second-shortlist-design.md](docs/second-shortlist-design.md): the second set of kernels, taken from the NumPy calls of a program in use
 - [docs/sort-design.md](docs/sort-design.md), [docs/unique-design.md](docs/unique-design.md), [docs/median-large-design.md](docs/median-large-design.md), [docs/accumulate-rows-design.md](docs/accumulate-rows-design.md), [docs/gradient-step-findings.md](docs/gradient-step-findings.md), [docs/elementwise-arm64-findings.md](docs/elementwise-arm64-findings.md): the calls served by a different algorithm or by a loop of the binding's own: stable `argsort`, `np.unique`, `np.median`, accumulations down the columns of a matrix, `w -= b`, and the float64 comparisons on ARM64
 - [docs/coverage-gaps-design.md](docs/coverage-gaps-design.md): the calls a production pipeline made that no kernel took, which of them get a kernel and which do not; the ARM64 side is [docs/coverage-gaps-arm64.md](docs/coverage-gaps-arm64.md)

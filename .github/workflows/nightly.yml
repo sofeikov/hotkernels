@@ -1,8 +1,9 @@
 name: nightly
 
-# Times the workloads on the maintainer's Mac every night and keeps the run on
-# the perf-history branch, for the site's "Over time" page and `delivery
-# history`. The design is in docs/workloads-history-design.md.
+# Times the workloads on the maintainer's Mac every night, then the lazy
+# layer's fusion corpus, and keeps both runs on the perf-history branch, for
+# the site's "Over time" page and `delivery history`. The designs are in
+# docs/workloads-history-design.md and docs/fusion-history-design.md.
 #
 # Only the Mac is used. If it is offline, or a runner on it is busy, the night
 # has no run: a hosted runner's figures move with the host and would not be
@@ -76,8 +77,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - name: Build hotkernels and the workloads' libraries
-        run: uv sync --group workloads
+      # The apps group brings the libraries eight programs of the fusion corpus call.
+      - name: Build hotkernels and the libraries of the workloads and the fusion corpus
+        run: uv sync --group workloads --group apps
       - name: Wait for a quiet minute
         run: |
           for _ in $(seq "$WAIT_MINUTES"); do
@@ -105,7 +107,22 @@ jobs:
         name: Run the workloads
         continue-on-error: true
         run: uv run --group workloads delivery workloads --size M,L --history "$HISTORY" --source nightly
-      - name: Push the run to perf-history
+      # The lazy layer's C core and its fused kernels, with clang. A failure
+      # here skips the fusion corpus and leaves the night's workloads run as it is.
+      - id: build_lazy
+        name: Build the lazy layer
+        continue-on-error: true
+        run: |
+          uv run --group workloads --group apps python -m prototypes.lazy.build_core
+          uv run --group workloads --group apps python -m prototypes.lazy.build_fused
+      # After the workloads, so that their run is the same as before. A program
+      # whose lazy or fused results differ fails this step, and its file is kept.
+      - id: fusion
+        name: Run the fusion corpus
+        if: steps.build_lazy.outcome == 'success'
+        continue-on-error: true
+        run: uv run --group workloads --group apps python -m prototypes.lazy.programs.fusion_time --size large --history "$HISTORY" --source nightly
+      - name: Push the runs to perf-history
         working-directory: ${{ env.HISTORY }}
         env:
           GIT_AUTHOR_NAME: github-actions[bot]
@@ -114,6 +131,8 @@ jobs:
           GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: |
           git add history
+          # Absent on a night the lazy layer did not build.
+          if [ -d fusion-history ]; then git add fusion-history; fi
           if git diff --cached --quiet; then
             echo "::error::delivery workloads wrote no history file"
             exit 1
@@ -130,6 +149,11 @@ jobs:
         if: steps.workloads.outcome == 'failure'
         run: |
           echo "::error::delivery workloads failed; the run was kept. See its step for the workload."
+          exit 1
+      - name: Fail if the lazy layer did not build or a program's results differed
+        if: steps.build_lazy.outcome == 'failure' || steps.fusion.outcome == 'failure'
+        run: |
+          echo "::error::the fusion corpus did not run, or a program's results differed; any run was kept. See the steps above."
           exit 1
       # The runner keeps its working directory between jobs, and with it the
       # record of the worktree.
