@@ -595,6 +595,73 @@ def _nanvar(call: Callable) -> list:
     return [call(x), call(x, ddof=1)]
 
 
+# The quantiles the quantile probes ask for, as fractions: a single one, and
+# the deciles and both ends, which fall in many digits of the selection.
+PROBE_QUANTILE = 0.3
+PROBE_QUANTILES = tuple(i / 10 for i in range(11))
+# The percentile probes' percentages: a single whole number, which NumPy
+# divides by 100, and quartiles beside the ends.
+PROBE_PERCENTILE = 50
+PROBE_PERCENTILES = (0, 25, 50, 75, 100)
+# Every how many elements the probe of bottleneck's nanmedian holds a NaN.
+PROBE_NANMEDIAN_NAN_EVERY = 7
+
+
+def _shuffled_halves(n: int) -> np.ndarray:
+    """Return the halves of 1 to n, shuffled by PROBE_SORT_STEP, which has no factor in common with PROBE_N or PROBE_N - 1.
+
+    Args:
+        n: Element count.
+
+    Returns:
+        A float64 array of `n` distinct elements, in no order, so that the
+        selection by bits serves it rather than the shortcut for an array in
+        order.
+    """
+    return (np.arange(n) * PROBE_SORT_STEP % n + 1) * 0.5
+
+
+def _quantile() -> list:
+    """Probe the function hook: `np.quantile` of shuffled halves, one quantile and the deciles.
+
+    One quantile of PROBE_N elements, and the deciles and both ends of
+    PROBE_N - 1, which lie between two elements, so a call that took the
+    wrong neighbour or did not interpolate as NumPy's `_lerp` does fails.
+
+    Returns:
+        The two results.
+    """
+    return [np.quantile(_shuffled_halves(PROBE_N), PROBE_QUANTILE),
+            np.quantile(_shuffled_halves(PROBE_N - 1), list(PROBE_QUANTILES))]
+
+
+def _percentile() -> list:
+    """Probe the function hook: `np.percentile` of shuffled halves, a whole percentage and quartiles.
+
+    Returns:
+        The two results.
+    """
+    return [np.percentile(_shuffled_halves(PROBE_N), PROBE_PERCENTILE),
+            np.percentile(_shuffled_halves(PROBE_N - 1), list(PROBE_PERCENTILES))]
+
+
+def _bn_nanmedian() -> list:
+    """Probe the bottleneck hook: `bn.nanmedian` of shuffled halves, even and odd, and with NaNs.
+
+    bottleneck is in sys.modules when this runs. The array with a NaN every
+    PROBE_NANMEDIAN_NAN_EVERY elements reaches the selection over the numbers
+    alone, which a NaN counted among them would move off the middle.
+
+    Returns:
+        The three medians, Python floats.
+    """
+    nanmedian = sys.modules[BOTTLENECK_MODULE].nanmedian
+    gapped = _shuffled_halves(PROBE_N)
+    gapped[::PROBE_NANMEDIAN_NAN_EVERY] = np.nan
+    return [nanmedian(_shuffled_halves(PROBE_N)), nanmedian(_shuffled_halves(PROBE_N - 1), axis=None),
+            nanmedian(gapped)]
+
+
 def _stride_mask() -> np.ndarray:
     """Return a boolean mask that is True at every PROBE_STRIDE-th position."""
     return np.arange(PROBE_N) % PROBE_STRIDE == 0
@@ -1185,6 +1252,59 @@ def _sort_rows_method(dtype: type) -> np.ndarray:
 def _argsort_rows(dtype: type) -> np.ndarray:
     """Probe the method hook: `np.argsort(m, axis=1)` of the default kind, whose order of ties must be NumPy's."""
     return np.argsort(_sort_rows_matrix(dtype), axis=1)
+# Columns of the matrix whose rows the gather probes take: three float64 are
+# 24 bytes, a row the loop copies in two pieces that overlap, and three
+# float32 are 12.
+PROBE_TAKE_COLS = 3
+
+
+def _take_values(dtype: type) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return what the gather probes index: an array, a matrix, and an index for each.
+
+    The array is _selection_values (a negative zero, then whole numbers),
+    and the matrix the same values in rows of PROBE_TAKE_COLS. Each index
+    holds every position once, shuffled by PROBE_SORT_STEP, with its first
+    and last position among them, in a two-dimensional index for the array
+    and a one-dimensional one for the matrix.
+
+    Args:
+        dtype: Element type of the array and the matrix.
+
+    Returns:
+        (array, index of the array, matrix, index of the matrix's rows).
+    """
+    x = _selection_values(dtype)
+    rows = PROBE_N // PROBE_TAKE_COLS
+    m = x[: rows * PROBE_TAKE_COLS].reshape(rows, PROBE_TAKE_COLS)
+    flat_index = (np.arange(PROBE_N, dtype=np.intp) * PROBE_SORT_STEP % PROBE_N).reshape(-1, PROBE_TAKE_COLS + 1)
+    row_index = np.arange(rows, dtype=np.intp) * PROBE_SORT_STEP % rows
+    return x, flat_index, m, row_index
+
+
+def _take_index(dtype: type) -> tuple[np.ndarray, np.ndarray]:
+    """Probe the indexing hook: `x[idx]` with a two-dimensional index, and `m[idx]` on rows.
+
+    Args:
+        dtype: Element type of the probe arrays.
+
+    Returns:
+        What the two calls returned.
+    """
+    x, flat_index, m, row_index = _take_values(dtype)
+    return x[flat_index], m[row_index]
+
+
+def _take_method(dtype: type) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Probe the method hook: `np.take(x, idx)`, `x.take(idx)` and `np.take(m, idx, axis=0)`.
+
+    Args:
+        dtype: Element type of the probe arrays.
+
+    Returns:
+        What the three calls returned.
+    """
+    x, flat_index, m, row_index = _take_values(dtype)
+    return np.take(x, flat_index), x.take(flat_index), np.take(m, row_index, axis=0)
 
 
 # Element count of the ufunc lane's probes: far below every threshold of the lane.
@@ -1364,6 +1484,8 @@ HOOKS: tuple[Hook, ...] = (
     Hook("function.round", FUNCTION, (Probe("round_f64", partial(_round_with, np.round)),)),
     Hook("function.around", FUNCTION, (Probe("round_f64", partial(_round_with, np.around)),)),
     Hook("function.median", FUNCTION, (Probe("median_f64", _median),)),
+    Hook("function.quantile", FUNCTION, (Probe("quantile_f64", _quantile),)),
+    Hook("function.percentile", FUNCTION, (Probe("percentile_f64", _percentile),)),
     Hook("function.unique", FUNCTION, (Probe("unique_i64", _unique),)),
     Hook("function.sort", FUNCTION, (Probe("sort_rows_f64", _sort_rows_function),)),
     Hook("function.nanmean", FUNCTION, (Probe("nanmean_f64", _nanmean),)),
@@ -1447,7 +1569,13 @@ HOOKS: tuple[Hook, ...] = (
         Probe("sort_rows_f64", partial(_sort_rows_method, np.float64)),
         Probe("sort_rows_i64", partial(_sort_rows_method, np.int64)),
     )),
+    Hook("method.take", METHOD, (
+        Probe("take_32", partial(_take_method, np.float32)),
+        Probe("take_64", partial(_take_method, np.float64)),
+    )),
     Hook("index.get", INDEXING, (
+        Probe("take_32", partial(_take_index, np.float32)),
+        Probe("take_64", partial(_take_index, np.float64)),
         Probe("compress_f32", partial(_compress, np.float32)),
         Probe("compress_f64", partial(_compress, np.float64)),
         # The kernels move bits, so int32 goes to the float32 one.
@@ -1470,6 +1598,7 @@ HOOKS: tuple[Hook, ...] = (
            (Probe(f"{function}_cols_f64", partial(_bottleneck, function)),),
            module=BOTTLENECK_MODULE)
       for function in ("nanmean", "nanstd", "nanmin", "nanmax")),
+    Hook("bottleneck.nanmedian", BOTTLENECK, (Probe("nanmedian_f64", _bn_nanmedian),), module=BOTTLENECK_MODULE),
     # The ufunc lane, last: the inner-loop hooks above can change which loop
     # NumPy hands it.
     Hook("ufunc.call", UFUNC, (
@@ -1512,6 +1641,11 @@ KERNELS: tuple[KernelInfo, ...] = (
     # and uint16.
     KernelInfo("compress_u8", "x[mask]", "uint8", "compress", COMPRESS_HOOKS),
     KernelInfo("compress_i16", "x[mask]", "int16", "compress", COMPRESS_HOOKS),
+    # A loop built into the binding: gathering by an integer index, a[idx] and
+    # np.take, on any integer or float type of the width, whole rows of a
+    # matrix included.
+    KernelInfo("take_32", "a[idx], np.take", "32-bit", "take", ("index.get", "method.take"), builtin=True),
+    KernelInfo("take_64", "a[idx], np.take", "64-bit", "take", ("index.get", "method.take"), builtin=True),
     KernelInfo("maskfill_f32", "x[mask] = v", "float32", "maskfill", ("index.set", "function.putmask", "function.copyto")),
     KernelInfo("maskfill_f64", "x[mask] = v", "float64", "maskfill", ("index.set", "function.putmask", "function.copyto")),
     KernelInfo("nonzero_bool", "np.nonzero", "bool", "nonzero", ("method.nonzero", "function.where")),
@@ -1588,6 +1722,9 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("round_f64", "np.round", "float64", "round", ("function.round", "function.around", "method.round"),
                builtin=True),
     KernelInfo("median_f64", "np.median", "float64", "median", ("function.median",), builtin=True),
+    # The same selection, for the default method, 'linear'.
+    KernelInfo("quantile_f64", "np.quantile", "float64", "quantile", ("function.quantile",), builtin=True),
+    KernelInfo("percentile_f64", "np.percentile", "float64", "percentile", ("function.percentile",), builtin=True),
     # Loops built into the binding for adds, subtracts, multiplies and divides in place, on ARM64.
     KernelInfo("add_inplace_f64", "x += y", "float64", INPLACE, ("loop.add.f64",),
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
@@ -1617,4 +1754,7 @@ KERNELS: tuple[KernelInfo, ...] = (
     # axis=0)` on a matrix whose rows' elements are adjacent.
     *(KernelInfo(f"{function}_cols_f64", f"bn.{function}", "float64", f"bn.{function}", (f"bottleneck.{function}",))
       for function in ("nanmean", "nanstd", "nanmin", "nanmax")),
+    # The selection of np.median over the numbers among all the elements:
+    # `bn.nanmedian(a)`, as Astropy's sigma clipping calls it.
+    KernelInfo("nanmedian_f64", "bn.nanmedian", "float64", "bn.nanmedian", ("bottleneck.nanmedian",), builtin=True),
 )

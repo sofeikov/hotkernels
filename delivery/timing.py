@@ -110,6 +110,10 @@ NAN_TIMED_SHARE = 0.1
 # Decimals of the timed np.round: the commonest in the program the second
 # shortlist came from.
 DECIMALS = 2
+# The quantiles of the timed np.quantile, the deciles pd.qcut asks for
+# without their ends, and the percentage of the timed np.percentile.
+DECILES = np.linspace(0.1, 0.9, 9)
+MIDDLE_PERCENT = 50
 # The element count a statement on one number is timed at: it takes one
 # number whatever the count, and is shown at 1.
 ONE_NUMBER = (1,)
@@ -195,6 +199,33 @@ class Measurement:
     def extra_ns(self) -> float:
         """Return what hotkernels adds to the call, in nanoseconds."""
         return self.hotkernels_ns - self.numpy_ns
+
+
+# Elements of a row in the gather statements on a matrix: the vertices of
+# trimesh and the particles of a filter have two to four.
+GATHER_COLUMNS = 4
+
+
+def _gathered(dtype: type, order: str, n: int, columns: int = 1) -> tuple:
+    """Build an array and an np.intp index of as many of its rows, for `a[idx]` and `np.take`.
+
+    Args:
+        dtype: Element type of the array.
+        order: "sorted" or "random": the order of the index, which repeats rows.
+        n: Element count asked for; the array has `n // columns` rows, at least one.
+        columns: Elements per row; 1 builds a one-dimensional array.
+
+    Returns:
+        (array, index).
+    """
+    rows = max(n // columns, 1)
+    rng = _rng(n)
+    values = rng.standard_normal(rows * columns).astype(dtype)
+    array = values if columns == 1 else values.reshape(rows, columns)
+    index = rng.integers(0, rows, rows).astype(np.intp)
+    if order == "sorted":
+        index.sort()
+    return array, index
 
 
 def _rng(n: int) -> np.random.Generator:
@@ -774,6 +805,10 @@ TAKEN: tuple[Timed, ...] = (
     Timed("nanvar", "np.nanstd(x)", "float64, 10% NaN", _floats_with_nans, np.nanstd, "nanvar_f64"),
     Timed("nanvar", "np.nanstd(x, ddof=1)", "float64, 10% NaN", _floats_with_nans,
           lambda x: np.nanstd(x, ddof=1), "nanvar_f64"),
+    Timed("quantile", "np.quantile(x, deciles)", "float64", partial(_floats, np.float64),
+          lambda x: np.quantile(x, DECILES), "quantile_f64"),
+    Timed("percentile", "np.percentile(x, 50)", "float64", partial(_floats, np.float64),
+          lambda x: np.percentile(x, MIDDLE_PERCENT), "percentile_f64"),
     Timed("compress", "x[mask]", "float32, half selected", partial(_masked, np.float32, HALF), lambda x, m: x[m], "compress_f32"),
     Timed("compress", "x[mask]", "float64, half selected", partial(_masked, np.float64, HALF), lambda x, m: x[m], "compress_f64"),
     Timed("compress", "x[mask]", "float64, few selected", partial(_masked, np.float64, FEW), lambda x, m: x[m], "compress_f64"),
@@ -913,6 +948,19 @@ TAKEN: tuple[Timed, ...] = (
     Timed("argsort", "np.argsort(np.flip(x), kind='stable')", "float64, a reversed view",
           partial(_floats, np.float64), lambda x: np.argsort(np.flip(x), kind="stable"), "argsort_f64",
           min_n=ARGSORT_MIN_N),
+    # Gathering by an integer index: a loop of the binding's, at every size.
+    *(Timed("take", "a[idx]", f"{np.dtype(dtype).name}, {order} index", partial(_gathered, dtype, order),
+            lambda a, index: a[index], loop)
+      for dtype, loop in ((np.float64, "take_64"), (np.float32, "take_32")) for order in ("sorted", "random")),
+    *(Timed("take", "np.take(a, idx)", f"float64, {order} index", partial(_gathered, np.float64, order),
+            np.take, "take_64")
+      for order in ("sorted", "random")),
+    *(Timed("take", "m[idx]", f"float64, {GATHER_COLUMNS} columns, {order} index",
+            partial(_gathered, np.float64, order, columns=GATHER_COLUMNS), lambda m, index: m[index], "take_64")
+      for order in ("sorted", "random")),
+    Timed("take", "np.take(m, idx, axis=0)", f"float64, {GATHER_COLUMNS} columns, random index",
+          partial(_gathered, np.float64, "random", columns=GATHER_COLUMNS),
+          lambda m, index: np.take(m, index, axis=0), "take_64"),
     # The ufunc lane: NumPy's own loops without NumPy's call path, up to
     # LANE_MAX_ELEMENTS; above it the statements are measured as left to NumPy.
     Timed("ufunc", "a + b", "float64", _two_floats, np.add, "ufunc_lane", max_n=LANE_MAX_ELEMENTS),

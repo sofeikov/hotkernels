@@ -952,6 +952,21 @@ Not a kernel. `a + b` on 16 float64 elements is about 250 ns from Python and the
 
 Above 16,384 elements the call is NumPy's; at a million elements every one of these is within 0.4% of NumPy. A call the lane declines costs 3 to 4 ns more. What is left of a small call is about 125 ns, of which 83 ns is NumPy allocating and freeing the result and about 20 ns Python reaching the ufunc. On whole programs the gain is what their small elementwise calls cost them: shap's explainers 4% to 10%, where NumPy has a quarter to a third of the time. x86-64 is not measured.
 
+### Gathering by an integer index: a loop of the binding's
+
+Not a kernel. `a[idx]`, `np.take(a, idx)` and `np.take(a, idx, axis=0)` with an int64 index, on integers and floats of 4 or 8 bytes, are served by a loop of the binding's own that copies each row in pieces of a fixed size, prefetches wide rows and checks each index as it reads it ([gather-design.md](gather-design.md)). The result is NumPy's by construction: bytes are only moved. What it saves is NumPy's indexing machinery, which copies through a loop that does not know the row's size, and `np.take`'s `memmove` per element. `uv run delivery time --only take` on the Apple M1 Pro, load average 54; `m` has four columns:
+
+| Statement | Data | 16 | 4,096 | 1,048,576 |
+|---|---|---|---|---|
+| `a[idx]` | float64, sorted index | 1.23x | 1.81x | 1.60x |
+| `a[idx]` | float64, random index | 1.25x | 1.73x | 1.75x |
+| `a[idx]` | float32, random index | 1.26x | 1.75x | 1.07x |
+| `np.take(a, idx)` | float64, random index | 1.36x | 4.31x | 5.86x |
+| `m[idx]` | float64, random index | 4.94x | 13.28x | 12.53x |
+| `np.take(m, idx, axis=0)` | float64, random index | 1.27x | 4.33x | 5.03x |
+
+Rows of two to eight float64 gain 6x to 13x on `m[idx]`; SALib's `A[r]`, a vector of 32,768 taken by a table of 32,768 x 100, 1.43x. Level: float32 with a random index at a million, and `np.take(m, idx, axis=0)` on sorted rows of 96 bytes or more, which NumPy and the loop both copy with `memcpy`. x86-64 is not measured.
+
 ## Where the result is narrower than the number
 
 The second item is about the reference and holds on every architecture. The others describe the ARM64 kernels and do not arise on x86-64, which has its own, listed after them.
