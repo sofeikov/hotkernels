@@ -205,6 +205,13 @@ PROBE_SUM_ROWS_ZEROS_EVERY = 5
 # Element count of the sorted array the search probes look in. It differs
 # from PROBE_N so that a kernel which confused its two lengths would fail.
 PROBE_TABLE_N = 37
+# Element count of the sorted array the probes of the counts over a short
+# array look in, on ARM64: few enough for every element type's count
+# (SEARCH_EDGES_MAX_F64, _F32 and _I64 in hook_method.c). The float probes
+# make the last element a NaN.
+PROBE_EDGES_N = 7
+# Why the counts over a short sorted array are not installed on another architecture.
+SEARCH_EDGES_ARM64_ONLY = "ARM64 only: see docs/search-edges-design.md"
 
 
 @dataclass(frozen=True)
@@ -1190,6 +1197,34 @@ def _searchsorted_f32(side: str) -> list:
     return [np.searchsorted(table, needles, side=side), np.searchsorted(table, needles[PROBE_INDEX], side=side)]
 
 
+def _search_edges(dtype: type) -> list:
+    """Probe the count over a short sorted array: `np.searchsorted` on both sides, and `np.digitize`.
+
+    The array holds PROBE_EDGES_N whole numbers, the last of them a NaN for
+    a float type. The needles cycle through every element, halfway between
+    two, a NaN for a float type, and the numbers beyond both ends, so the
+    two sides differ at every element and a NaN element changes the right
+    side's answer for a NaN needle.
+
+    Args:
+        dtype: Element type of the array and the needles: np.float64,
+            np.float32 or np.int64.
+
+    Returns:
+        What the calls returned.
+    """
+    table = np.arange(PROBE_EDGES_N, dtype=dtype)
+    steps = np.arange(PROBE_N) % (2 * PROBE_EDGES_N + 4) - 2
+    if dtype == np.int64:
+        needles = steps.astype(np.int64)
+    else:
+        table[-1] = np.nan
+        needles = (steps / 2).astype(dtype)
+        needles[::PROBE_EDGES_N] = np.nan
+    return [np.searchsorted(table, needles), np.searchsorted(table, needles, side="right"),
+            np.digitize(needles, table), np.digitize(needles, table, right=True)]
+
+
 def _interp() -> np.ndarray:
     """Probe the function hook: `np.interp` through points on the line y = 2x."""
     points = np.arange(PROBE_TABLE_N, dtype=np.float64)
@@ -1602,6 +1637,11 @@ HOOKS: tuple[Hook, ...] = (
         Probe("searchsorted_right_i64", partial(_searchsorted_i64, "right")),
         Probe("searchsorted_f32", partial(_searchsorted_f32, "left")),
         Probe("searchsorted_right_f32", partial(_searchsorted_f32, "right")),
+        *((
+            Probe("searchsorted_edges_f64", partial(_search_edges, np.float64)),
+            Probe("searchsorted_edges_f32", partial(_search_edges, np.float32)),
+            Probe("searchsorted_edges_i64", partial(_search_edges, np.int64)),
+        ) if ON_ARM64 else ()),
     )),
     Hook("method.argmax", METHOD, (
         Probe("argmax_f32", partial(_argext_small_method, np.float32, "argmax", 1.0)),
@@ -1786,6 +1826,15 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("searchsorted_right_f32", "  side='right'", "float32", "searchsorted", ("method.searchsorted",)),
     KernelInfo("searchsorted_i64", "np.searchsorted", "int64", "searchsorted", ("method.searchsorted",)),
     KernelInfo("searchsorted_right_i64", "  side='right'", "int64", "searchsorted", ("method.searchsorted",)),
+    # Loops built into the binding, on ARM64: a search of a sorted array of a
+    # few elements, such as bin edges, counts the elements below each needle.
+    # Each serves both sides, and the float64 one float32 needles too.
+    KernelInfo("searchsorted_edges_f64", "searchsorted <= 15", "float64", "searchsorted", ("method.searchsorted",),
+               unbound_reason=None if ON_ARM64 else SEARCH_EDGES_ARM64_ONLY, builtin=True),
+    KernelInfo("searchsorted_edges_f32", "searchsorted <= 10", "float32", "searchsorted", ("method.searchsorted",),
+               unbound_reason=None if ON_ARM64 else SEARCH_EDGES_ARM64_ONLY, builtin=True),
+    KernelInfo("searchsorted_edges_i64", "searchsorted <= 12", "int64", "searchsorted", ("method.searchsorted",),
+               unbound_reason=None if ON_ARM64 else SEARCH_EDGES_ARM64_ONLY, builtin=True),
     KernelInfo("interp_f64", "np.interp", "float64", "interp", ("function.interp",)),
     KernelInfo("where_f32", "np.where(c, a, b)", "float32", "where", ("function.where",)),
     KernelInfo("where_f64", "np.where(c, a, b)", "float64", "where", ("function.where",)),

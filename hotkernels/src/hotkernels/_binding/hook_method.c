@@ -491,11 +491,225 @@ static hk_kernel search_kernel(PyArrayObject *a, PyObject *side) {
     return HK_KERNEL_COUNT;
 }
 
+#if defined(__aarch64__)
+// A search of a short sorted array, such as the bin edges np.digitize and
+// pd.cut search, is answered on ARM64 by counting, for each needle, the
+// elements below it: a compare and an add per element for two or four
+// needles at once, and no branch. The kernels' binary search over so few
+// elements is a few branches per needle that the processor cannot predict.
+// See docs/search-edges-design.md.
+//
+// The longest sorted array the count takes, by element type, measured on an
+// Apple M1 Pro: up to these the count is faster than the kernel with a
+// million needles, above them slower. float64 also covers float32 needles,
+// which are converted to float64 first.
+#define SEARCH_EDGES_MAX_F64 15
+#define SEARCH_EDGES_MAX_F32 10
+#define SEARCH_EDGES_MAX_I64 12
+// Needles counted at once: four vectors of two float64 or int64 elements, or
+// of four float32 elements.
+#define SEARCH_EDGES_STEP_64 8
+#define SEARCH_EDGES_STEP_32 16
+#endif
+
+// The counter of the search that answers a call of `kernel` on a sorted
+// array of n elements: on ARM64 the count over a short array (above) when n
+// is short enough for the element type, otherwise `kernel` itself.
+static hk_kernel search_taker(hk_kernel kernel, size_t n) {
+#if defined(__aarch64__)
+    switch (kernel) {
+    case HK_SEARCHSORTED_F64:
+    case HK_SEARCHSORTED_RIGHT_F64: return n <= SEARCH_EDGES_MAX_F64 ? HK_SEARCH_EDGES_F64 : kernel;
+    case HK_SEARCHSORTED_F32:
+    case HK_SEARCHSORTED_RIGHT_F32: return n <= SEARCH_EDGES_MAX_F32 ? HK_SEARCH_EDGES_F32 : kernel;
+    case HK_SEARCHSORTED_I64:
+    case HK_SEARCHSORTED_RIGHT_I64: return n <= SEARCH_EDGES_MAX_I64 ? HK_SEARCH_EDGES_I64 : kernel;
+    default: break;
+    }
+#endif
+    return kernel;
+}
+
+#if defined(__aarch64__)
+// Why the count is NumPy's answer. NumPy's search orders floats with
+// less(x, y) = x < y || (y is NaN && x is not NaN): NaNs last, and -0.0
+// equal to +0.0. The left side's answer is the number of elements e with
+// less(e, v), the right side's the number with !less(v, e); on a sorted
+// array both are counts, whatever the search that finds them. Let m be the
+// number of elements before the first NaN, which in a sorted array is the
+// number that are not NaN. Then, for a needle v:
+//   left:  m - #{e among the first m : e >= v}
+//          v a number: the count of e < v. v a NaN: no e >= v, so m.
+//   right: m - #{e among the first m : e > v}, plus n - m if v is a NaN
+//          v a number: the count of e <= v; a NaN element is never <= v.
+//          v a NaN: every element, n.
+// So only the first m elements are compared, and the compares are ordinary
+// IEEE compares, false for a NaN operand. int64 has no NaN and m = n.
+//
+// An array that is not sorted gives a meaningless answer, as from NumPy and
+// from the kernels, not the same one; the count reads only the array's n
+// elements and writes only the needles' outputs whatever the data.
+//
+// Elements and needles are not required to be aligned: the elements are
+// copied out by memcpy, and NEON's loads take any address on ARM64.
+
+// The count of a float64 search: `a` holds n sorted elements, n at most
+// SEARCH_EDGES_MAX_F64, `v` the needles, and `out` gets one position per
+// needle. `right` is a constant at each call, so each side compiles to a
+// loop of its own.
+static inline __attribute__((always_inline)) void search_edges_f64_side(const double *a, const double *v,
+                                                                        int64_t *out, size_t n, size_t needles,
+                                                                        bool right) {
+    // The elements before the first NaN, copied into registers' reach.
+    double edges[SEARCH_EDGES_MAX_F64];
+    size_t m = 0;
+    for (; m < n; m++) {
+        memcpy(&edges[m], a + m, sizeof(double));
+        if (edges[m] != edges[m]) break;
+    }
+    // What a NaN needle adds on the right side: the NaN elements.
+    const int64_t nan_extra = right ? (int64_t)(n - m) : 0;
+    const int64x2_t start = vdupq_n_s64((int64_t)m), extra = vdupq_n_s64(nan_extra);
+    size_t j = 0;
+    for (; j + SEARCH_EDGES_STEP_64 <= needles; j += SEARCH_EDGES_STEP_64) {
+        float64x2_t x[4];
+        int64x2_t count[4];
+        for (int k = 0; k < 4; k++) {
+            x[k] = vld1q_f64(v + j + 2 * k);
+            count[k] = start;
+        }
+        for (size_t i = 0; i < m; i++) {
+            const float64x2_t e = vdupq_n_f64(edges[i]);
+            // A true compare is all ones, -1, so adding it subtracts one.
+            for (int k = 0; k < 4; k++) {
+                const uint64x2_t above = right ? vcgtq_f64(e, x[k]) : vcgeq_f64(e, x[k]);
+                count[k] = vaddq_s64(count[k], vreinterpretq_s64_u64(above));
+            }
+        }
+        if (nan_extra != 0) {
+            // A needle equal to itself is not a NaN: those lanes add nothing.
+            for (int k = 0; k < 4; k++) {
+                count[k] = vaddq_s64(count[k], vbicq_s64(extra, vreinterpretq_s64_u64(vceqq_f64(x[k], x[k]))));
+            }
+        }
+        for (int k = 0; k < 4; k++) vst1q_s64(out + j + 2 * k, count[k]);
+    }
+    for (; j < needles; j++) {
+        double x;
+        memcpy(&x, v + j, sizeof x);
+        int64_t count = (int64_t)m;
+        for (size_t i = 0; i < m; i++) count -= right ? edges[i] > x : edges[i] >= x;
+        out[j] = x != x ? count + nan_extra : count;
+    }
+}
+
+// The count of a float32 search, as search_edges_f64_side with float32
+// elements and needles and n at most SEARCH_EDGES_MAX_F32. The counts are
+// kept in 32-bit lanes, four needles to a vector, and widened as they are
+// stored.
+static inline __attribute__((always_inline)) void search_edges_f32_side(const float *a, const float *v, int64_t *out,
+                                                                        size_t n, size_t needles, bool right) {
+    float edges[SEARCH_EDGES_MAX_F32];
+    size_t m = 0;
+    for (; m < n; m++) {
+        memcpy(&edges[m], a + m, sizeof(float));
+        if (edges[m] != edges[m]) break;
+    }
+    const int32_t nan_extra = right ? (int32_t)(n - m) : 0;
+    const int32x4_t start = vdupq_n_s32((int32_t)m), extra = vdupq_n_s32(nan_extra);
+    size_t j = 0;
+    for (; j + SEARCH_EDGES_STEP_32 <= needles; j += SEARCH_EDGES_STEP_32) {
+        float32x4_t x[4];
+        int32x4_t count[4];
+        for (int k = 0; k < 4; k++) {
+            x[k] = vld1q_f32(v + j + 4 * k);
+            count[k] = start;
+        }
+        for (size_t i = 0; i < m; i++) {
+            const float32x4_t e = vdupq_n_f32(edges[i]);
+            for (int k = 0; k < 4; k++) {
+                const uint32x4_t above = right ? vcgtq_f32(e, x[k]) : vcgeq_f32(e, x[k]);
+                count[k] = vaddq_s32(count[k], vreinterpretq_s32_u32(above));
+            }
+        }
+        if (nan_extra != 0) {
+            for (int k = 0; k < 4; k++) {
+                count[k] = vaddq_s32(count[k], vbicq_s32(extra, vreinterpretq_s32_u32(vceqq_f32(x[k], x[k]))));
+            }
+        }
+        for (int k = 0; k < 4; k++) {
+            vst1q_s64(out + j + 4 * k, vmovl_s32(vget_low_s32(count[k])));
+            vst1q_s64(out + j + 4 * k + 2, vmovl_high_s32(count[k]));
+        }
+    }
+    for (; j < needles; j++) {
+        float x;
+        memcpy(&x, v + j, sizeof x);
+        int64_t count = (int64_t)m;
+        for (size_t i = 0; i < m; i++) count -= right ? edges[i] > x : edges[i] >= x;
+        out[j] = x != x ? count + nan_extra : count;
+    }
+}
+
+// The count of an int64 search, as search_edges_f64_side with int64
+// elements and needles, n at most SEARCH_EDGES_MAX_I64, and no NaN.
+static inline __attribute__((always_inline)) void search_edges_i64_side(const int64_t *a, const int64_t *v,
+                                                                        int64_t *out, size_t n, size_t needles,
+                                                                        bool right) {
+    int64_t edges[SEARCH_EDGES_MAX_I64];
+    memcpy(edges, a, n * sizeof(int64_t));
+    const int64x2_t start = vdupq_n_s64((int64_t)n);
+    size_t j = 0;
+    for (; j + SEARCH_EDGES_STEP_64 <= needles; j += SEARCH_EDGES_STEP_64) {
+        int64x2_t x[4], count[4];
+        for (int k = 0; k < 4; k++) {
+            x[k] = vld1q_s64(v + j + 2 * k);
+            count[k] = start;
+        }
+        for (size_t i = 0; i < n; i++) {
+            const int64x2_t e = vdupq_n_s64(edges[i]);
+            for (int k = 0; k < 4; k++) {
+                const uint64x2_t above = right ? vcgtq_s64(e, x[k]) : vcgeq_s64(e, x[k]);
+                count[k] = vaddq_s64(count[k], vreinterpretq_s64_u64(above));
+            }
+        }
+        for (int k = 0; k < 4; k++) vst1q_s64(out + j + 2 * k, count[k]);
+    }
+    for (; j < needles; j++) {
+        int64_t x;
+        memcpy(&x, v + j, sizeof x);
+        int64_t count = (int64_t)n;
+        for (size_t i = 0; i < n; i++) count -= right ? edges[i] > x : edges[i] >= x;
+        out[j] = count;
+    }
+}
+
+// Run the count for one call of `kernel`, which search_taker gave a count
+// for: the element type and the side are the kernel's.
+static void run_search_edges(hk_kernel kernel, const void *a, const void *v, int64_t *out, size_t n,
+                             size_t needles) {
+    switch (kernel) {
+    case HK_SEARCHSORTED_F64: search_edges_f64_side(a, v, out, n, needles, false); break;
+    case HK_SEARCHSORTED_RIGHT_F64: search_edges_f64_side(a, v, out, n, needles, true); break;
+    case HK_SEARCHSORTED_F32: search_edges_f32_side(a, v, out, n, needles, false); break;
+    case HK_SEARCHSORTED_RIGHT_F32: search_edges_f32_side(a, v, out, n, needles, true); break;
+    case HK_SEARCHSORTED_I64: search_edges_i64_side(a, v, out, n, needles, false); break;
+    default: search_edges_i64_side(a, v, out, n, needles, true); break;
+    }
+}
+#endif
+
 // Run one of the six search kernels, which have one signature but for the
 // element type: `a` holds n sorted elements and `v` the needles, both of the
 // kernel's element type (float64, float32 or int64); `out` gets one position
-// per needle.
+// per needle. On ARM64 a short array is counted instead (search_taker).
 static void run_search(hk_kernel kernel, const void *a, const void *v, int64_t *out, size_t n, size_t needles) {
+#if defined(__aarch64__)
+    if (search_taker(kernel, n) != kernel) {
+        run_search_edges(kernel, a, v, out, n, needles);
+        return;
+    }
+#endif
     switch (kernel) {
     case HK_SEARCHSORTED_F64: searchsorted_f64(a, v, out, n, needles); break;
     case HK_SEARCHSORTED_RIGHT_F64: searchsorted_right_f64(a, v, out, n, needles); break;
@@ -550,7 +764,8 @@ static PyObject *searchsorted_scalar(PyArrayObject *a, PyObject *needle, hk_kern
 #define F32_ABS_BITS 0x7fffffffu
 
 // a.searchsorted(v) for a float64 array `a` and a contiguous float32 array of
-// needles `v`, with one of the two float64 kernels. NumPy converts both to
+// needles `v`, with one of the two float64 kernels, or on ARM64 the float64
+// count for a short `a` (run_search). NumPy converts both to
 // their common type, float64, and searches that. Every float32 is exactly a
 // float64, a quiet NaN included, which sorts last as any float64 NaN does, so
 // converting the needles and running the float64 kernel gives NumPy's answer.
@@ -617,6 +832,10 @@ static PyObject *searchsorted_f32_needles(PyArrayObject *a, PyArrayObject *v, hk
 // right=True, and on a reversed view, which is not contiguous and is passed
 // on, when its bins decrease.
 //
+// On ARM64 a short `a`, up to SEARCH_EDGES_MAX_F64, _F32 or _I64 elements by
+// type, is counted rather than searched, and the call is counted under the
+// count's counter (search_taker), whatever the needles' form.
+//
 // An array that is not sorted is not detected. NumPy does not detect it
 // either; both give a meaningless result, not the same one, and the kernel
 // stays inside its buffers whatever the data.
@@ -651,7 +870,7 @@ static HK_NOINLINE PyObject *try_searchsorted(PyObject *self, PyObject *const *a
         result = searchsorted_scalar(a, bound[V], kernel);
         if (result == NULL) return NULL;
     }
-    hk_take(kernel);
+    hk_take(search_taker(kernel, (size_t)PyArray_SIZE(a)));
     return result;
 }
 
