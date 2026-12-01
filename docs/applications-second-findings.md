@@ -62,7 +62,7 @@ A bootstrap particle filter tracking a target from range and bearing, written fo
 | 4.6%, 2.8% | `DOUBLE_add`, `DOUBLE_multiply` | the arithmetic of the step |
 | 2.5% | `DOUBLE_remainder` | wrapping the bearing error into [-π, π) with `%` |
 
-**Why it does not gain more.** A fifth of the program draws normal random numbers, which no hook reaches: `Generator.standard_normal` is a method of a Cython class in `numpy.random`, and a kernel would have to give the same stream bit for bit ([#223](https://github.com/sofeikov/hotkernels/issues/223)). `np.arctan2` calls the C library's `atan2` per element, at 25 ns per element against 1.9 ns for `np.hypot` ([#221](https://github.com/sofeikov/hotkernels/issues/221)). The resampling gather `particles[idx]` takes 0.79 ms, twice `np.take` and sixteen times a copy, and no kernel serves it ([#224](https://github.com/sofeikov/hotkernels/issues/224)). `x % c` is a scalar loop ([#222](https://github.com/sofeikov/hotkernels/issues/222)). The cumulative sum before the search is `float64`, which only `install(inexact=True)` serves: 1.13x in that mode.
+**Why it does not gain more.** A fifth of the program draws normal random numbers, which no hook reaches: `Generator.standard_normal` is a method of a Cython class in `numpy.random`, and a kernel would have to give the same stream bit for bit ([#223](https://github.com/sofeikov/hotkernels/issues/223)). `np.arctan2` calls the C library's `atan2` per element, at 25 ns per element against 1.9 ns for `np.hypot` ([#221](https://github.com/sofeikov/hotkernels/issues/221)). The resampling gather `particles[idx]` takes 0.79 ms, twice `np.take` and sixteen times a copy, and no kernel served it ([#224](https://github.com/sofeikov/hotkernels/issues/224)); a loop of the binding's does since ([gather-design.md](gather-design.md)). `x % c` is a scalar loop ([#222](https://github.com/sofeikov/hotkernels/issues/222)). The cumulative sum before the search is `float64`, which only `install(inexact=True)` serves: 1.13x in that mode.
 
 **Left to NumPy.** `np.sum` on `float64` (200, no kernel), `np.cumsum` on `float64` (42, the inexact kernel) and two casts. None is a visible share.
 
@@ -93,7 +93,7 @@ scikit-image 0.26.0 on four noisy, unevenly lit images of blobs: adaptive histog
 | 3.1% | `DOUBLE_remainder` | `% 180` on HOG's orientations |
 | 2.3% | `arr_bincount` | CLAHE's histogram of each tile, `np.bincount` through `np.apply_along_axis`, and `remove_small_objects` |
 
-**Why it does not gain more.** Over a third of the pipeline is compiled code that is not NumPy's: SciPy's `ndimage` and scikit-image's Cython, which no NumPy hook reaches. Of what is NumPy's, the largest calls have no kernel: `np.arctan2` ([#221](https://github.com/sofeikov/hotkernels/issues/221)), the gathers ([#224](https://github.com/sofeikov/hotkernels/issues/224)) and `%` ([#222](https://github.com/sofeikov/hotkernels/issues/222)).
+**Why it does not gain more.** Over a third of the pipeline is compiled code that is not NumPy's: SciPy's `ndimage` and scikit-image's Cython, which no NumPy hook reaches. Of what is NumPy's, the largest calls have no kernel: `np.arctan2` ([#221](https://github.com/sofeikov/hotkernels/issues/221)), the gathers ([#224](https://github.com/sofeikov/hotkernels/issues/224), served since by a loop of the binding's: [gather-design.md](gather-design.md)) and `%` ([#222](https://github.com/sofeikov/hotkernels/issues/222)).
 
 **Left to NumPy.** 133,794 calls, of which 128,017 are `np.sum` on 81-element `float64` blocks from HOG's Python loop. They are about a tenth of the run between them, and the cost is the call, not the sum ([#99](https://github.com/sofeikov/hotkernels/issues/99), where this program's figures were added). The rest are casts to `float32` from types other than `uint8` (2,461), `x[mask] = v` with an array `v` (1,320) and `np.count_nonzero` (1,096), none of them a visible share.
 
@@ -155,7 +155,7 @@ Astropy 8.0.3 on a small survey: sigma-clipped and biweight statistics of four i
 | The C library's `atan2` | 9.5% of `skimage_pipeline`, 7.3% of `particle_filter` | Yes, as `hypot` was: [#221](https://github.com/sofeikov/hotkernels/issues/221) |
 | Sorting with the default kind | about 10% of `pandas_sales` | Yes, if the stable kernel may answer: [#207](https://github.com/sofeikov/hotkernels/issues/207) |
 | A hooked call with an argument it will not convert, or a shape its kernel is slow at | `searchsorted` from `pd.cut`, 9.0% of `pandas_sales` | Yes: [#225](https://github.com/sofeikov/hotkernels/issues/225) |
-| Gathering by index | 6.5% of `skimage_pipeline`, about 4% of `particle_filter` | Yes, with a kernel: [#224](https://github.com/sofeikov/hotkernels/issues/224) |
+| Gathering by index | 6.5% of `skimage_pipeline`, about 4% of `particle_filter` | Yes: [#224](https://github.com/sofeikov/hotkernels/issues/224), served since by a loop of the binding's for `a[idx]` and `np.take`, not `np.take_along_axis` ([gather-design.md](gather-design.md)) |
 | NumPy's call path on short arrays | about 10% of `skimage_pipeline` | Partly: [#99](https://github.com/sofeikov/hotkernels/issues/99) |
 | `x % c` on floats | 3.1% of `skimage_pipeline`, 2.5% of `particle_filter` | Yes: [#222](https://github.com/sofeikov/hotkernels/issues/222) |
 
