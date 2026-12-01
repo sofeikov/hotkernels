@@ -22,9 +22,9 @@ np.argmax(x)       <span class="c"># 7x faster</span></code></pre>
 </section>
 
 <div class="stats">
-<div><b>58</b><span>kernels for 23 NumPy operations and four functions of bottleneck</span></div>
+<div><b>66</b><span>kernels for 23 NumPy operations and four functions of bottleneck</span></div>
 <div><b>5x+</b><span>faster than NumPy for 31 of the 44 measured on an Apple M1 Pro, at a million elements</span></div>
-<div><b>56 / 58</b><span>return NumPy's result, or bottleneck's, bit for bit; the other two are opt-in</span></div>
+<div><b>64 / 66</b><span>return NumPy's result, or bottleneck's, bit for bit; the other two are opt-in</span></div>
 <div><b>~1 ns</b><span>added to a call that no kernel takes</span></div>
 </div>
 
@@ -39,7 +39,7 @@ Each bar is one NumPy call on an array of 1,048,576 elements, timed as a native 
 
 ## What stands behind the numbers
 
-- **Checked against NumPy, not against a description of it.** Every kernel is compared with NumPy's own output on inputs that include NaN, infinities, signed zeros, ties and denormals. Fifty-six of the 58 match bit for bit, 52 of them NumPy and 4 the functions of bottleneck they stand in for. The two float `cumsum` kernels regroup the additions, which is where their speed comes from; they stay inside a declared error bound and are installed only on request.
+- **Checked against NumPy, not against a description of it.** Every kernel is compared with NumPy's own output on inputs that include NaN, infinities, signed zeros, ties and denormals. Sixty-four of the 66 match bit for bit, 52 of them NumPy and 12 the functions of bottleneck they stand in for. The two float `cumsum` kernels regroup the additions, which is where their speed comes from; they stay inside a declared error bound and are installed only on request.
 - **Memory-safe by test.** Each kernel is run with its buffers pressed against pages the process may not touch. Reading or writing one byte outside a buffer crashes the check.
 - **Assembly only where it wins.** A kernel keeps its assembly only if it is measurably faster than the compiled C. Where it is not, the C ships.
 - **Nothing breaks when a kernel does not apply.** A strided array, another element type, an argument a kernel does not implement: the call goes to NumPy exactly as written. With hotkernels installed, NumPy's own test suite gives the same outcome for each of its 47,234 tests.
@@ -77,7 +77,7 @@ The report walks through all of it from the ground up. It assumes you know NumPy
 <a class="card" href="[[ root ]]report/selection/"><h3>The kernels</h3><p>How <code>x[mask]</code> runs without a branch, why float <code>cumsum</code> cannot be both exact and fast, and a histogram that replaces arithmetic with a proof.</p><span class="more">Chapters 5 and 6 →</span></a>
 <a class="card" href="[[ root ]]report/delivery/"><h3>Into NumPy</h3><p>Seven kinds of hook that route unmodified code to the kernels, including <code>x[mask]</code>, which is not a function at all, and <code>a + b</code>.</p><span class="more">Chapter 7 →</span></a>
 <a class="card" href="[[ root ]]report/results/"><h3>Results, and what they do not say</h3><p>Every number, where it came from, and the cases where the result is narrower than the headline.</p><span class="more">Chapter 8 →</span></a>
-<a class="card" href="[[ root ]]report/x86-64/"><h3>x86-64 with AVX2</h3><p>The same 58 kernels for Linux on x86-64, against a NumPy that already has vector loops for some of these calls.</p><span class="more">Chapter 9 →</span></a>
+<a class="card" href="[[ root ]]report/x86-64/"><h3>x86-64 with AVX2</h3><p>The same 66 kernels for Linux on x86-64, against a NumPy that already has vector loops for some of these calls.</p><span class="more">Chapter 9 →</span></a>
 <a class="card" href="[[ root ]]report/lazy/"><h3>A whole expression at once</h3><p>A prototype, not in the package: NumPy code written down as a graph with NumPy's bits, and kernels that compute an expression from it in one pass.</p><span class="more">Chapters 10 to 12 →</span></a>
 <a class="card" href="[[ root ]]report/history/"><h3>Over time</h3><p>The workloads and the lazy layer's fused programs, run by run, with the merges that changed them marked where they landed.</p><span class="more">Chapter 13 →</span></a>
 </div>

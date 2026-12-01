@@ -44,7 +44,55 @@ From Python, best of 15 calls, at 252 × 4,789, bottleneck's own call against th
 | The attempts logs say no assembly was tried | Each holds one attempt, the C itself | The documentation site requires a numbered attempt in every log |
 | No version test (open decision 2) | No version test; the development environment asks for bottleneck 1.4 or later | 1.3.8 does not import on NumPy 2. The checks of the object's layout and the probes are the guard, as for NumPy |
 
-Not built, and proposed as issues: assembly for the four kernels, the last-axis and one-dimensional forms, and kernels for NumPy's own `np.nanmean` and `np.nanstd`.
+Not built here, and proposed as issues: assembly for the four kernels (since built for `nanmin` and `nanmax`, [issue 212](https://github.com/sofeikov/hotkernels/issues/212)), the last-axis and one-dimensional forms (since built, [issue 213](https://github.com/sofeikov/hotkernels/issues/213): see [The last axis and one dimension](#the-last-axis-and-one-dimension)), and kernels for NumPy's own `np.nanmean` and `np.nanstd`.
+
+## The last axis and one dimension
+
+Built for [issue 213](https://github.com/sofeikov/hotkernels/issues/213), on the measurements of [Question 1](#question-1-are-nan-aware-reductions-worth-a-kernel), which had found both forms bit-identical to bottleneck. Figures are ARM64's, from the Apple M1 Pro with CPython 3.13.12, NumPy 2.5.5, bottleneck 1.6.1 and pandas 3.1.1, at a load average of 13 to 26 with other work running.
+
+**Eight kernels**, two per function, with bottleneck as their oracle:
+
+```c
+size_t nanmean_rows_f64(const double *a, double *out, size_t n, size_t cols, size_t step);
+size_t nanstd_rows_f64(const double *a, double *out, size_t n, size_t cols, size_t step, int64_t ddof);
+double nanmean_all_f64(const double *a, size_t n);
+double nanstd_all_f64(const double *a, size_t n, int64_t ddof);
+```
+
+and `nanmin` and `nanmax` likewise. A `*_rows_f64` kernel takes the layout of the column kernels and reduces each row instead of each column: one result per row, the row's elements adjacent. A `*_all_f64` kernel reduces `n >= 1` elements in memory order and returns the result.
+
+**What bottleneck does in these forms.** Along an axis, `*_one_float64` is the loop described in [What bottleneck computes](#what-bottleneck-computes), over each row. With `axis=None`, or on a one-dimensional array with any `axis` it accepts, it calls `*_all_float64`, the same loop over every element once, and returns a Python float. Its iterator (`init_iter_all` in `iterators.h`) visits a C-contiguous array, and a Fortran-contiguous one, in the order the elements sit in memory, and any other array along its axes sorted by stride. On 300 random arrays its ARM64 wheel's `nanstd_all_float64` gave the fused square and add every time (unfused differed in 48), as `nanstd_one_float64` does. bottleneck has no SIMD loop for these functions, so nothing in its answer is left for its build to decide but that fusion, which the self-test already checks. `nanmin` and `nanmax` raise on an empty array; `nanmean` and `nanstd` give NaN.
+
+**What the hook takes.** In `hook_bottleneck.c`, beside the column form:
+
+- along an axis of a two-dimensional array, as before, but either axis may be the contiguous one: a contiguous kept axis goes to `*_cols_f64` (as before; when both axes have a stride of 8 bytes, as in a view of rolling windows, this one), a contiguous reduced axis to `*_rows_f64`;
+- every element: `axis` absent or None, or the one axis of a one-dimensional array as a Python int (0 or -1), on an array that is C- or Fortran-contiguous and has at least one element, of any number of dimensions. The result is a Python float.
+
+Left to bottleneck: a strided or reversed one-dimensional array, `axis=None` on an array that is not contiguous (bottleneck's order then follows the strides), three or more dimensions along an axis, an empty array, and everything that was left before.
+
+**Order.** Every form keeps bottleneck's order of additions: within a row for the row kernels, over the whole array for the others. For `nanmin` and `nanmax` only the sign of a zero depends on the order, so the kernels take a row, or the array, in vectors in any grouping, combine the lanes by value, and then give a zero result the sign of the last zero, found from the end, and turn the starting infinity into NaN when no element is a number. A fuzz against bottleneck of 48,000 calls in both forms, with zeros of both signs, infinities and quiet and signalling NaNs, found no difference.
+
+**What each gains, against bottleneck's own call, from Python, best of 15:**
+
+| Call | bottleneck | hotkernels | |
+|---|---|---|---|
+| `bn.nanmean(a, axis=1)`, 4,789 × 252 | 1.614 ms | 0.199 ms | 8.10x |
+| `bn.nanstd(a, axis=1, ddof=1)`, 4,789 × 252 | 3.917 ms | 0.442 ms | 8.86x |
+| `bn.nanmin(a, axis=1)`, 4,789 × 252 | 1.363 ms | 0.132 ms | 10.3x |
+| `bn.nanmax(a, axis=1)`, 4,789 × 252 | 1.371 ms | 0.153 ms | 8.96x |
+| `bn.nanmin(x)`, 1,048,576 | 1.402 ms | 0.115 ms | 12.2x |
+| `bn.nanmax(x)`, 1,048,576 | 1.393 ms | 0.110 ms | 12.7x |
+| `bn.nanmean(x)`, 1,048,576 | 1.733 ms | 1.030 ms | 1.68x |
+| `bn.nanstd(x, ddof=1)`, 1,048,576 | 3.850 ms | 2.396 ms | 1.61x |
+| `bn.nanmin(x)`, 5,040 | 6.7 µs | 0.5 µs | 14.7x |
+| `bn.nanstd(x, ddof=1)`, 5,040 | 18.4 µs | 11.5 µs | 1.60x |
+| `bn.nanstd(img)`, 1,024 × 1,024 | 3.845 ms | 2.434 ms | 1.58x |
+| pandas `df.std()`, 252 rows × 4,789 columns | 4.150 ms | 0.627 ms | 6.62x |
+| pandas `df.min()`, the same frame | 1.381 ms | 0.156 ms | 8.83x |
+
+`nanmean` and `nanstd` over every element gain what [Question 1](#question-1-are-nan-aware-reductions-worth-a-kernel) said they could: one chain of additions, at the latency of an add, against bottleneck's chain with its NaN branch on it. Their ARM64 kernels are the naive C, which is already at that latency; assembly for `nanmean_all_f64` was no faster and was not kept. The other six have ARM64 assembly, and x86-64 ships the naive C for all eight. The kernels' logs and [kernel-findings.md](kernel-findings.md#bottlenecks-nan-aware-reductions) have the details.
+
+`report()` shows each function's two new kernels as rows indented under its column row, `axis=-1` and `axis=None`. The probes of each hook now also reduce the probe matrix's transpose along axis 1 and each of its columns as a one-dimensional array, so a bottleneck that rounds `nanstd` the other way still fails the probe in every form.
 
 ## What the application calls
 
@@ -194,7 +242,7 @@ size_t nanmax_cols_f64(const double *a, double *out, size_t n, size_t cols, size
 - **C on both architectures.** `naive.c` is the blocked loop of the prototype: 32 columns at a time, one accumulator each, rows in order. It is simple, it is what the prototype measured, and on ARM64 the compiler makes vector code of it. Assembly is for a later run, once the specs are on `main`; the room is in `nanmin` and `nanmax`, where NumPy's vector loop is 1.5x faster than the C.
 - `nanstd_cols_f64`'s `naive.c` fuses the square and add on ARM64 and does not on x86-64, by an `#if` like `interp_f64`'s. Its oracle is bottleneck on the machine it runs on, so each architecture's `naive.c` is checked against that architecture's bottleneck, and CI checks it on both, as it does `interp_f64`.
 
-The last-axis and one-dimensional forms are not built: this application does not use them, pandas does not send `nanmean` to bottleneck, and `nanmean` and `nanstd` in one dimension gain at most 1.6x. They are left for an issue.
+The last-axis and one-dimensional forms are not built: this application does not use them, pandas does not send `nanmean` to bottleneck, and `nanmean` and `nanstd` in one dimension gain at most 1.6x. They are left for an issue. (Built since, in [issue 213](https://github.com/sofeikov/hotkernels/issues/213): see [The last axis and one dimension](#the-last-axis-and-one-dimension).)
 
 ### Hooks
 

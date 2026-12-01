@@ -1084,6 +1084,47 @@ def _bottleneck(function: str) -> list:
     return [call(a, axis=0, **keywords) for a in (x, windows)]
 
 
+def _bottleneck_rows(function: str) -> list:
+    """Probe a bottleneck hook along the contiguous axis: axis 1 of the probe matrix transposed, in two layouts.
+
+    The layouts are C order, whose rows are the probe matrix's columns with
+    their special values, and a view of overlapping rows. Otherwise as
+    `_bottleneck`.
+
+    Args:
+        function: "nanmean", "nanstd", "nanmin" or "nanmax"; nanstd is called
+            with ddof=1, as pandas calls it.
+
+    Returns:
+        The two results.
+    """
+    call = getattr(sys.modules[BOTTLENECK_MODULE], function)
+    keywords = {"ddof": 1} if function == "nanstd" else {}
+    x = np.ascontiguousarray(_bottleneck_probe_matrix().T)
+    windows = np.lib.stride_tricks.as_strided(x.ravel(), (x.size - x.shape[1] + 1, x.shape[1]), (8, 8))
+    return [call(a, axis=1, **keywords) for a in (x, windows)]
+
+
+def _bottleneck_all(function: str) -> list:
+    """Probe a bottleneck hook over every element: each column of the probe matrix as a one-dimensional array, then the whole matrix.
+
+    The columns carry the special values one at a time: all NaN, zeros of
+    each sign last, infinities among NaN. Otherwise as `_bottleneck`.
+
+    Args:
+        function: "nanmean", "nanstd", "nanmin" or "nanmax"; nanstd is called
+            with ddof=1, as pandas calls it.
+
+    Returns:
+        The results, Python floats.
+    """
+    call = getattr(sys.modules[BOTTLENECK_MODULE], function)
+    keywords = {"ddof": 1} if function == "nanstd" else {}
+    x = _bottleneck_probe_matrix()
+    columns = [call(np.ascontiguousarray(x[:, j]), **keywords) for j in range(x.shape[1])]
+    return columns + [call(x, axis=None, **keywords)]
+
+
 def _argsort(dtype: type) -> np.ndarray:
     """Probe the method hook: `np.argsort(x, kind="stable")` on shuffled values with ties.
 
@@ -1422,7 +1463,9 @@ HOOKS: tuple[Hook, ...] = (
     )),
     # bottleneck's functions, applied only when bottleneck is imported.
     *(Hook(f"bottleneck.{function}", BOTTLENECK,
-           (Probe(f"{function}_cols_f64", partial(_bottleneck, function)),),
+           (Probe(f"{function}_cols_f64", partial(_bottleneck, function)),
+            Probe(f"{function}_rows_f64", partial(_bottleneck_rows, function)),
+            Probe(f"{function}_all_f64", partial(_bottleneck_all, function))),
            module=BOTTLENECK_MODULE)
       for function in ("nanmean", "nanstd", "nanmin", "nanmax")),
     # The ufunc lane, last: the inner-loop hooks above can change which loop
@@ -1566,7 +1609,11 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("ufunc_lane", "elementwise ufuncs", "numeric", "ufunc", ("ufunc.call",), builtin=True,
                implementation=NUMPY_LOOPS),
     # Calls a library sends to bottleneck rather than NumPy: `bn.nanmean(a,
-    # axis=0)` on a matrix whose rows' elements are adjacent.
-    *(KernelInfo(f"{function}_cols_f64", f"bn.{function}", "float64", f"bn.{function}", (f"bottleneck.{function}",))
-      for function in ("nanmean", "nanstd", "nanmin", "nanmax")),
+    # axis=0)` on a matrix whose rows' elements are adjacent, then indented
+    # under it the same function along the contiguous axis (`axis=-1` of a
+    # C-ordered matrix, which pandas sends for a DataFrame) and over every
+    # element of contiguous data (`axis=None`, or a one-dimensional array).
+    *(KernelInfo(f"{function}_{form}_f64", call, "float64", f"bn.{function}", (f"bottleneck.{function}",))
+      for function in ("nanmean", "nanstd", "nanmin", "nanmax")
+      for form, call in (("cols", f"bn.{function}"), ("rows", "  axis=-1"), ("all", "  axis=None"))),
 )
