@@ -12,9 +12,9 @@ NumPy exactly as it was written. `uninstall()` puts every pointer back, and
 Importing this package changes nothing. Only `install()` does, and it covers
 the whole process: every thread and every library that calls NumPy.
 
-It also serves four functions of bottleneck, `nanmean`, `nanstd`, `nanmin` and
-`nanmax`, which libraries such as pandas and empyrical call in place of
-NumPy's. Those hooks are applied only once bottleneck is imported; hotkernels
+It also serves five functions of bottleneck, `nanmean`, `nanstd`, `nanmin`,
+`nanmax` and `nanmedian`, which libraries such as pandas, empyrical and
+Astropy call in place of NumPy's. Those hooks are applied only once bottleneck is imported; hotkernels
 never imports it, and `install(bottleneck=False)` leaves them out.
 """
 from __future__ import annotations
@@ -340,8 +340,9 @@ def install(inexact: bool = False, bottleneck: bool = True) -> None:
             kernels, which regroup the additions: their output stays within a
             declared tolerance but, unlike NumPy's, is not monotonic for
             non-negative input.
-        bottleneck: Also serve bottleneck's `nanmean`, `nanstd`, `nanmin` and
-            `nanmax`, bit-identical to bottleneck's own results. If bottleneck
+        bottleneck: Also serve bottleneck's `nanmean`, `nanstd`, `nanmin`,
+            `nanmax` and `nanmedian`, bit-identical to bottleneck's own
+            results. If bottleneck
             is not imported yet, they are served from when it is; hotkernels
             never imports it.
     """

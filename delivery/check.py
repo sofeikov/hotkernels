@@ -365,7 +365,7 @@ _DIRECT_CLIP_N = 16
 
 
 # bottleneck's functions whose call pointers hotkernels changes.
-_BOTTLENECK_FUNCTIONS = ("nanmean", "nanstd", "nanmin", "nanmax")
+_BOTTLENECK_FUNCTIONS = ("nanmean", "nanstd", "nanmin", "nanmax", "nanmedian")
 
 # Run in a fresh interpreter: install() must not import bottleneck, and an
 # import after it must be served, with bottleneck's own answer, and stop being
@@ -386,18 +386,18 @@ print("ok")
 """
 
 # Run in a fresh interpreter: a `bottleneck.reduce` whose functions are not
-# what the hook was written for (here Python functions) must leave the four
+# what the hook was written for (here Python functions) must leave the five
 # hooks off, say so in report(), and keep the functions working. Prints "ok".
 _FOREIGN_LAYOUT_PROGRAM = """
 import sys, types, hotkernels
 fake = types.ModuleType("bottleneck.reduce")
-for name in ("nanmean", "nanstd", "nanmin", "nanmax"):
+for name in ("nanmean", "nanstd", "nanmin", "nanmax", "nanmedian"):
     setattr(fake, name, lambda a, axis=None, ddof=0: "bottleneck's own")
 sys.modules["bottleneck.reduce"] = fake
 hotkernels.install()
 report = hotkernels.report()
 assert report.installed, "install() did not install the rest"
-assert sum("bottleneck" in p for p in report.problems) == 4, report.problems
+assert sum("bottleneck" in p for p in report.problems) == 5, report.problems
 assert fake.nanmean(None, axis=0) == "bottleneck's own"
 print("ok")
 """

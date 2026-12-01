@@ -12,7 +12,7 @@ Every figure here is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5, from
 - **On data already in order NumPy is fast too,** about 1 ms at a million elements, because `introselect` picks good pivots there; the probe is level with it (0.8x to 1.3x). This is the one place the proposal does not gain.
 - **The same call and guards, one more spelling.** `np.median(x)` and now `np.median(x, axis=None)`, which Astropy writes, on an exactly-`ndarray` contiguous float64 array of any shape and at least one element, with no NaN. A mean of the two middle elements that NumPy would warn about, and a zero median beside a negative zero, go to NumPy as today.
 - **Memory: 64 KB of counters and a buffer of the candidates,** at most eight bytes an element and usually under a few per cent of that, where NumPy's own call copies the whole array. A call that cannot get it goes to NumPy. The interpreter lock is released from 8,192 elements; the selection is written so that a thread writing the array meanwhile cannot make it write outside its buffers.
-- **Left for later:** bottleneck's `nanmedian` and `np.quantile`/`np.percentile`, the other two parts of #220, and `np.median` along an axis.
+- **Left for later:** bottleneck's `nanmedian` and `np.quantile`/`np.percentile`, the other two parts of #220, since built on this selection ([quantile-design.md](quantile-design.md)), and `np.median` along an axis.
 
 ## What is slow today
 
@@ -195,7 +195,6 @@ There is no x86-64 machine here. The selection is portable C: the vector loops u
 
 ## Left for later
 
-- **bottleneck's `nanmedian`** (15.9% of `astropy_timeseries`): the same selection after leaving out the NaNs, reached through the bottleneck hooks. Its result and its handling of an all-NaN array are bottleneck's, not NumPy's.
-- **`np.quantile` and `np.percentile`** (6.5% of `pandas_sales`): several ranks at once, and NumPy's interpolation between neighbours (`_lerp`) after them.
+- **bottleneck's `nanmedian`** (15.9% of `astropy_timeseries`) and **`np.quantile` and `np.percentile`** (6.5% of `pandas_sales`): built since, on this selection extended to several ranks at once ([quantile-design.md](quantile-design.md)).
 - **`np.median` along an axis**, and with `overwrite_input=True`.
 - **Data nearly in order**, where NumPy's partition is quick and the selection is not: 0.74x on a sorted million with a little noise. A test of the order from a sample, sending such arrays to NumPy as the argsort hook sends nearly sorted ones, would need a rule that does not also send away the smooth curves the selection wins on (1.2x).

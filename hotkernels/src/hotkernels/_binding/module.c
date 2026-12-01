@@ -28,10 +28,11 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "searchsorted_f32", "searchsorted_right_f32",
     "fmin_reduce_f64", "maximum_reduce_f64", "minimum_reduce_f64", "fmax_reduce_f32", "fmin_reduce_f32",
     "cummax_f64",
+    "nanmean_f64", "nanvar_f64",
     // Served through bottleneck's functions.
     "nanmean_cols_f64", "nanstd_cols_f64", "nanmin_cols_f64", "nanmax_cols_f64",
     // Built into the binding.
-    "clip_i64", "round_f64", "median_f64",
+    "clip_i64", "round_f64", "median_f64", "quantile_f64", "percentile_f64", "nanmedian_f64",
     "cumsum_rows_f64", "cumprod_rows_f64", "cummax_rows_f64", "cumfmax_rows_f64",
     "argmax_rows_f32", "argmax_rows_f64", "argmin_rows_f32", "argmin_rows_f64",
     "sort_rows_f64", "sort_rows_i64", "argsort_rows_f64", "argsort_rows_i64",
@@ -40,6 +41,7 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "less_f64", "less_equal_f64", "greater_f64", "greater_equal_f64", "equal_f64", "not_equal_f64",
     "sum_rows_f64", "sum_rows_f32",
     "remainder_f64",
+    "take_32", "take_64",
     "scatter_f64", "scatter_f32",
     "ufunc_lane",
 };
@@ -49,9 +51,9 @@ static const char *const HK_OPERATION_NAMES[HK_OPERATION_COUNT] = {
     "argmax", "argmin", "clip", "compress", "maskfill",
     "nonzero", "cumsum", "astype", "sum", "count_nonzero",
     "histogram", "bincount", "isin", "searchsorted", "interp",
-    "where", "accumulate", "reduceat", "any", "round", "median",
-    "unique", "argsort", "ufunc", "compare", "sort", "scatter",
-    "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax",
+    "where", "accumulate", "reduceat", "any", "round", "median", "quantile", "percentile",
+    "unique", "argsort", "ufunc", "compare", "sort", "take", "nanmean", "nanvar", "scatter",
+    "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax", "bn.nanmedian",
 };
 
 // Every table of hooks, in the order hooks are listed to Python: deepest first.

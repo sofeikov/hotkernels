@@ -24,7 +24,7 @@
 enum {
     F_ARGMAX, F_ARGMIN, F_COUNT_NONZERO, F_SUM, F_HISTOGRAM, F_BINCOUNT, F_ISIN, F_INTERP,
     F_COMPRESS, F_EXTRACT, F_PUTMASK, F_COPYTO, F_WHERE, F_CLIP, F_ANY, F_ROUND, F_AROUND, F_MEDIAN,
-    F_UNIQUE, F_SORT,
+    F_QUANTILE, F_PERCENTILE, F_UNIQUE, F_SORT, F_NANMEAN, F_NANVAR, F_NANSTD,
     F_COUNT
 };
 
@@ -1917,15 +1917,17 @@ static inline HK_TARGET_KERNEL_LEVEL median_i64xv median_signed_keys(median_i64x
 // The smallest and largest key of the `n` doubles, n >= 1, whose bits are at
 // `x`, into `range`, and into `in_order` whether they are in order, either
 // no element below the one before it or none above it, in the order of the
-// keys; false, with neither set, when one of them is a NaN. Integer operations only, so
-// no floating-point flag is raised, by a signalling NaN either.
+// keys, and into `ascending` whether no element is below the one before it;
+// false, with none set, when one of them is a NaN. Integer operations only,
+// so no floating-point flag is raised, by a signalling NaN either.
 //
 // Each step of MEDIAN_SCAN_STEP elements also compares every element with
 // the one before it, until a fall and a rise have both been seen; on data in
 // no order that is within the first step, and the rest of the scan is the
 // minimum and maximum alone. The last step ends at n and overlaps the one
 // before it, which none of this minds.
-static HK_TARGET_KERNEL_LEVEL bool median_scan(const uint64_t *x, size_t n, median_range *range, bool *in_order) {
+static HK_TARGET_KERNEL_LEVEL bool median_scan(const uint64_t *x, size_t n, median_range *range, bool *in_order,
+                                               bool *ascending) {
     int64_t first;
     memcpy(&first, x, sizeof first);
     first ^= (first >> 63) & (int64_t)~MEDIAN_KEY_TOP;
@@ -1987,6 +1989,7 @@ static HK_TARGET_KERNEL_LEVEL bool median_scan(const uint64_t *x, size_t n, medi
     range->low = (uint64_t)lo ^ MEDIAN_KEY_TOP;
     range->high = (uint64_t)hi ^ MEDIAN_KEY_TOP;
     *in_order = !falls || !rises;
+    *ascending = !falls;
     return true;
 }
 
@@ -2189,54 +2192,19 @@ typedef enum {
 } median_outcome;
 
 // Find the keys of the elements of rank `ranks[0]` and `ranks[1]`, counted
-// from 0 in ascending order, among the `n` doubles whose bits are at `x`,
-// into `keys`: for an even count the two middle elements, for an odd one the
-// middle element twice. Exact: it works on the bits alone, with integer
-// operations.
-//
-// The first read of the array finds the range of the keys and whether the
-// array is already in order; one in order, ascending or descending, has its
-// middle elements at known places, where NumPy's partition is also quick.
-// Otherwise it is a radix selection that looks only at the bits that vary.
-// The range of the keys gives the bits all of them share; the elements are counted by
-// the next MEDIAN_DIGIT_BITS bits below those, which says which digit holds
-// each rank. If both ranks fall in one digit, the elements with that digit
-// are copied to a buffer, and the selection goes on among them, whose keys
-// share MEDIAN_DIGIT_BITS more bits; the array itself is read three times
-// (range, count, copy). If the ranks fall in two digits, the lower is the
-// largest key in its digit and the upper the smallest in its, which one
-// more pass finds. A set whose keys are all equal is its own answer, and one
-// of at most MEDIAN_SORT_CANDIDATES elements is sorted. Each count leaves
-// MEDIAN_DIGIT_BITS fewer bits that vary, so there are at most six.
-//
-// The array may change while it is read if another thread writes to it,
-// with the interpreter lock released or not. Every write is then still
-// inside the binding's buffers, and a count that disagrees with what is
-// copied gives MEDIAN_CHANGED. Memory: MEDIAN_WAYS * MEDIAN_DIGITS counters,
-// 64 KB, and a buffer as long as the digit that holds the middle, at most
-// eight bytes an element.
-static median_outcome median_select(const uint64_t *x, size_t n, size_t ranks[2], uint64_t keys[2]) {
-    median_range range;
-    bool in_order;
-    if (!median_scan(x, n, &range, &in_order)) return MEDIAN_HAS_NAN;
-    if (in_order) {
-        // The two middle places hold the two middle elements: in ascending
-        // order the one of rank (n-1)/2 first, in descending order the one
-        // of rank n/2, which is the other for an even count and the same for
-        // an odd one.
-        uint64_t first, second;
-        memcpy(&first, x + ranks[0], sizeof first);
-        memcpy(&second, x + ranks[1], sizeof second);
-        first = median_key(first);
-        second = median_key(second);
-        keys[0] = first < second ? first : second;
-        keys[1] = first < second ? second : first;
-        return MEDIAN_SELECTED;
-    }
+// from 0 in ascending order, among the elements of `source`, whose keys lie
+// in `range`, into `keys`: the radix selection of median_select below, after
+// its first read. A source that is not the array is a buffer of keys the
+// caller owns, which the selection may reorder and overwrite; the array is
+// only read.
+static median_outcome median_select_set(median_source source, median_range range, size_t ranks[2],
+                                        uint64_t keys[2]) {
     uint32_t *counts = malloc(MEDIAN_WAYS * MEDIAN_DIGITS * sizeof(uint32_t));
     if (counts == NULL) return MEDIAN_NO_MEMORY;
-    uint64_t *candidates = NULL;
-    median_source source = {x, n, true};
+    // The buffer the candidates are gathered to: the caller's own, or one
+    // allocated here on the first gather from the array.
+    uint64_t *owned = NULL;
+    uint64_t *candidates = source.raw ? NULL : (uint64_t *)source.elements;
     median_outcome outcome = MEDIAN_SELECTED;
     for (;;) {
         if (range.low == range.high) {
@@ -2268,7 +2236,7 @@ static median_outcome median_select(const uint64_t *x, size_t n, size_t ranks[2]
         const size_t kept = counts[low_digit];
         if (source.raw) {
             // Later rounds gather in place, from fewer elements.
-            candidates = malloc((kept + MEDIAN_BLOCK) * sizeof candidates[0]);
+            owned = candidates = malloc((kept + MEDIAN_BLOCK) * sizeof candidates[0]);
             if (candidates == NULL) {
                 outcome = MEDIAN_NO_MEMORY;
                 break;
@@ -2283,9 +2251,57 @@ static median_outcome median_select(const uint64_t *x, size_t n, size_t ranks[2]
         ranks[0] -= below;
         ranks[1] -= below;
     }
-    free(candidates);
+    free(owned);
     free(counts);
     return outcome;
+}
+
+// Find the keys of the elements of rank `ranks[0]` and `ranks[1]`, counted
+// from 0 in ascending order, among the `n` doubles whose bits are at `x`,
+// into `keys`: for an even count the two middle elements, for an odd one the
+// middle element twice. Exact: it works on the bits alone, with integer
+// operations.
+//
+// The first read of the array finds the range of the keys and whether the
+// array is already in order; one in order, ascending or descending, has its
+// middle elements at known places, where NumPy's partition is also quick.
+// Otherwise it is a radix selection that looks only at the bits that vary.
+// The range of the keys gives the bits all of them share; the elements are counted by
+// the next MEDIAN_DIGIT_BITS bits below those, which says which digit holds
+// each rank. If both ranks fall in one digit, the elements with that digit
+// are copied to a buffer, and the selection goes on among them, whose keys
+// share MEDIAN_DIGIT_BITS more bits; the array itself is read three times
+// (range, count, copy). If the ranks fall in two digits, the lower is the
+// largest key in its digit and the upper the smallest in its, which one
+// more pass finds. A set whose keys are all equal is its own answer, and one
+// of at most MEDIAN_SORT_CANDIDATES elements is sorted. Each count leaves
+// MEDIAN_DIGIT_BITS fewer bits that vary, so there are at most six.
+//
+// The array may change while it is read if another thread writes to it,
+// with the interpreter lock released or not. Every write is then still
+// inside the binding's buffers, and a count that disagrees with what is
+// copied gives MEDIAN_CHANGED. Memory: MEDIAN_WAYS * MEDIAN_DIGITS counters,
+// 64 KB, and a buffer as long as the digit that holds the middle, at most
+// eight bytes an element.
+static median_outcome median_select(const uint64_t *x, size_t n, size_t ranks[2], uint64_t keys[2]) {
+    median_range range;
+    bool in_order, ascending;
+    if (!median_scan(x, n, &range, &in_order, &ascending)) return MEDIAN_HAS_NAN;
+    if (in_order) {
+        // The two middle places hold the two middle elements: in ascending
+        // order the one of rank (n-1)/2 first, in descending order the one
+        // of rank n/2, which is the other for an even count and the same for
+        // an odd one.
+        uint64_t first, second;
+        memcpy(&first, x + ranks[0], sizeof first);
+        memcpy(&second, x + ranks[1], sizeof second);
+        first = median_key(first);
+        second = median_key(second);
+        keys[0] = first < second ? first : second;
+        keys[1] = first < second ? second : first;
+        return MEDIAN_SELECTED;
+    }
+    return median_select_set((median_source){x, n, true}, range, ranks, keys);
 }
 
 // Sort the `n` doubles at `v`, none of them NaN, into ascending order: an
@@ -2414,6 +2430,703 @@ static PyObject *call_median(HK_VECTORCALL_PARAMETERS) {
     }
     hk_pass(HK_OP_MEDIAN);
     return functions[F_MEDIAN].original(callable, args, nargsf, kwnames);
+}
+
+// ------------------------------------------------- quantile and percentile
+//
+// np.quantile(x, q) and np.percentile(x, q) by NumPy's default method,
+// 'linear', are functions of the sorted values alone. For each quantile
+// NumPy's _quantile (numpy/lib/_function_base_impl.py) computes a virtual
+// index (n - 1) * q, takes the elements whose ranks are its floor and the
+// next (_get_indexes; both the largest element when the index is at the end),
+// partitions a copy of the array so that they are in place, and interpolates
+// between them with _lerp, weighted by the index less the floor (_get_gamma).
+// np.percentile divides q by 100 first. Given whole numbers, np.quantile
+// takes the element of rank (n - 1) * q and does no arithmetic.
+//
+// The binding finds the same elements by the selection by bits of
+// np.median, for every quantile at once, and does NumPy's arithmetic on
+// them in NumPy's order, so the result is the same bits. Sent to NumPy, as
+// for the median: an array holding a NaN; arithmetic that raises a flag
+// NumPy reports (an infinity among the neighbours does, as b - a or a
+// product with it is invalid or infinite, and NumPy warns); and a zero
+// among the neighbours when the array holds zeros of both signs, as which
+// of the two NumPy's partition leaves at a rank is its own. See
+// docs/quantile-design.md.
+
+// Most quantiles one call of np.quantile or np.percentile may ask for to be
+// answered here; more are NumPy's. A bound on the binding's buffers, far
+// above the deciles and percentiles programs ask for.
+#define QUANTILE_MAX_COUNT 4096
+
+// The parameters of np.quantile and np.percentile the binding reads, in their
+// order: `a` and `q` by position only, `axis` by position or keyword, and
+// `method` by keyword. Any other argument, even at its default, is NumPy's.
+enum { Q_A, Q_Q, Q_AXIS, Q_METHOD, Q_PARAMETERS };
+static const char *const QUANTILE_PARAMETER_NAMES[Q_PARAMETERS] = {NULL, NULL, "axis", "method"};
+// Arguments np.quantile and np.percentile may be given by position here: the
+// array, the quantiles and `axis`. `out`, the fourth, is NumPy's.
+#define QUANTILE_MAX_POSITIONAL 3
+// The only method the binding answers: NumPy's default.
+#define QUANTILE_METHOD "linear"
+// np.percentile's quantiles are in hundredths. NumPy divides them by this.
+#define PERCENT 100.0
+// The largest whole number np.quantile and np.percentile accept as a
+// quantile, which NumPy holds as int64.
+#define QUANTILE_WHOLE_MAX 1
+#define PERCENTILE_WHOLE_MAX 100
+
+// The quantiles of one call, as NumPy holds them once it has checked them.
+typedef struct {
+    // The quantiles, each in [0, 1]: np.percentile's divided by 100 as NumPy
+    // divides them. `count` of them, from malloc.
+    double *values;
+    // How many.
+    size_t count;
+    // Dimensions they add to the result: 0 for one quantile given as a
+    // number or a zero-dimensional array, 1 for a sequence.
+    int dims;
+    // True when np.quantile was given whole numbers only, each 0 or 1: NumPy
+    // then takes the element of rank (n - 1) * q, without interpolating.
+    bool whole;
+} quantile_q;
+
+// One quantile as NumPy's _get_indexes and _get_gamma give it: the ranks of
+// the two elements it lies between, and its weight.
+typedef struct {
+    // Rank of the element below: the floor of (n - 1) * q, or n - 1 at the end.
+    size_t low;
+    // Rank of the element above: one more, or n - 1 at the end.
+    size_t high;
+    // The weight of the element above: (n - 1) * q less the rank below, or
+    // plus one at the end, where NumPy's rank below is -1.
+    double gamma;
+} quantile_point;
+
+// Work space of a selection of many ranks: the counters of median_count, and
+// which run of a gather each digit's elements go to.
+typedef struct {
+    // MEDIAN_WAYS sets of MEDIAN_DIGITS counters, as median_count needs.
+    uint32_t counts[MEDIAN_WAYS * MEDIAN_DIGITS];
+    // For each digit, the run of quantile_gather its elements go to: 1 + the
+    // index of its group, or 0, the run of the elements no rank needs.
+    uint32_t run[MEDIAN_DIGITS];
+} quantile_work;
+
+// A digit that holds at least one of the ranks being selected.
+typedef struct {
+    // The digit.
+    size_t digit;
+    // Elements of the set in lower digits.
+    size_t below;
+    // Elements of the set in this digit.
+    size_t size;
+    // Index of its first rank among the ranks being selected.
+    size_t first;
+    // How many of the ranks it holds.
+    size_t ranks;
+} quantile_group;
+
+// Copy the keys of the elements of `source` whose digit at `shift` is one of
+// the `count` groups' digits to `out`, each group's to a run of its own, in
+// the groups' order: `total` keys, their sizes added, into a buffer of total
+// + 1. The other elements are written to out[total] and dropped. One read of
+// the source, with no branch on the elements. False when a run did not get
+// exactly its size, which happens only when the array changed while it was
+// read, or when there is no memory for the cursors; nothing is written
+// outside the buffer either way.
+//
+// Each element is written to its run's next place, which then advances, so
+// consecutive elements of one digit, as in data nearly in order, would each
+// wait for the place the one before it stored. As median_count counts
+// element i of a block into set i, each group's run is split into one part
+// per set, of the length that set counted, and element i of a block goes to
+// part i: eight places advance independently. The counts must be those
+// median_count just made of the same source at the same shift.
+static HK_TARGET_KERNEL_LEVEL bool quantile_gather(median_source source, unsigned shift, const quantile_group *groups,
+                                                   size_t count, uint64_t *out, size_t total, quantile_work *work) {
+    const size_t n = source.count;
+    // median_count's choice: MEDIAN_WAYS sets, or one.
+    const size_t ways = n >= MEDIAN_WAYS_MIN_N ? MEDIAN_WAYS : 1;
+    // Runs of one set: run 0, the dropped elements', and one per group.
+    const size_t runs = count + 1;
+    // For set w and run r, next[w * runs + r] is where its next element goes
+    // and end[w * runs + r] one past its last place.
+    uint64_t *next = malloc(2 * ways * runs * sizeof *next);
+    if (next == NULL) return false;
+    uint64_t *end = next + ways * runs;
+    memset(work->run, 0, sizeof work->run);
+    size_t offset = 0;
+    for (size_t w = 0; w < ways; w++) next[w * runs] = end[w * runs] = total;
+    for (size_t g = 0; g < count; g++) {
+        const size_t digit = groups[g].digit;
+        work->run[digit] = (uint32_t)(g + 1);
+        // After median_count, set 0 holds the totals and sets 1 and up their
+        // own counts, so set 0's own count is what the others leave.
+        size_t others = 0;
+        for (size_t w = 1; w < ways; w++) others += work->counts[w * MEDIAN_DIGITS + digit];
+        for (size_t w = 0; w < ways; w++) {
+            const size_t length = w == 0 ? groups[g].size - others : work->counts[w * MEDIAN_DIGITS + digit];
+            next[w * runs + g + 1] = offset;
+            offset += length;
+            end[w * runs + g + 1] = offset;
+        }
+    }
+    const uint32_t *run = work->run;
+    size_t i = 0;
+    for (; i + MEDIAN_BLOCK <= n; i += MEDIAN_BLOCK) {
+        uint64_t keys[MEDIAN_BLOCK], digits[MEDIAN_BLOCK];
+        for (size_t k = 0; k < MEDIAN_BLOCK; k += MEDIAN_LANES) {
+            const median_u64xv key = median_source_keys(source, i + k);
+            const median_u64xv digit = (key >> shift) & (MEDIAN_DIGITS - 1);
+            memcpy(keys + k, &key, sizeof key);
+            memcpy(digits + k, &digit, sizeof digit);
+        }
+        for (size_t k = 0; k < MEDIAN_BLOCK; k++) {
+            const size_t at = (ways == 1 ? 0 : k * runs) + run[digits[k]];
+            const uint64_t place = next[at], last = end[at];
+            out[place < last ? place : last] = keys[k];
+            next[at] = place + 1;
+        }
+    }
+    // median_count counts the elements after the last block into set 0.
+    for (; i < n; i++) {
+        const uint64_t key = median_source_key(source, i);
+        const size_t at = run[median_digit(key, shift)];
+        const uint64_t place = next[at], last = end[at];
+        out[place < last ? place : last] = key;
+        next[at] = place + 1;
+    }
+    bool exact = true;
+    for (size_t w = 0; w < ways; w++) {
+        for (size_t r = 1; r < runs; r++) exact &= next[w * runs + r] == end[w * runs + r];
+    }
+    free(next);
+    return exact;
+}
+
+// Find the keys of the elements of the `count` ranks at `ranks`, ascending
+// and distinct, each less `base` counted from 0 in ascending order among the
+// elements of `source`, whose keys lie in `range`, into `keys`. The
+// selection of median_select_set for many ranks: count the elements by
+// their next digit, find the digits that hold a rank, copy the elements of
+// those digits, each digit to a run of its own, and go on in each run for
+// its ranks. One digit is copied as median_gather copies it; several in one
+// read, by quantile_gather. A source that is not the array is a buffer of
+// keys the caller owns, which this may reorder and overwrite. Each level
+// leaves MEDIAN_DIGIT_BITS fewer bits that vary, so the recursion is at most
+// six deep. The array may change while it is read, as for median_select.
+static median_outcome quantile_select_set(median_source source, median_range range, const size_t *ranks,
+                                          size_t count, size_t base, uint64_t *keys, quantile_work *work) {
+    if (range.low == range.high) {
+        for (size_t i = 0; i < count; i++) keys[i] = range.low;
+        return MEDIAN_SELECTED;
+    }
+    if (!source.raw && source.count <= MEDIAN_SORT_CANDIDATES) {
+        uint64_t *set = (uint64_t *)source.elements;
+        median_sort_keys(set, source.count);
+        for (size_t i = 0; i < count; i++) keys[i] = set[ranks[i] - base];
+        return MEDIAN_SELECTED;
+    }
+    const unsigned varying = 64 - (unsigned)__builtin_clzll(range.low ^ range.high);
+    const unsigned shift = varying > MEDIAN_DIGIT_BITS ? varying - MEDIAN_DIGIT_BITS : 0;
+    median_count(source, shift, work->counts);
+    quantile_group *groups = malloc(count * sizeof *groups);
+    if (groups == NULL) return MEDIAN_NO_MEMORY;
+    // The ranks are ascending, so the walk goes up the digits once. The
+    // counts add up to the set's size, which is more than any rank, so it
+    // ends inside the counters.
+    size_t found = 0, digit = 0, below = 0;
+    for (size_t i = 0; i < count; i++) {
+        const size_t rank = ranks[i] - base;
+        while (below + work->counts[digit] <= rank) below += work->counts[digit++];
+        if (found == 0 || groups[found - 1].digit != digit) {
+            groups[found++] = (quantile_group){digit, below, work->counts[digit], i, 0};
+        }
+        groups[found - 1].ranks++;
+    }
+    median_outcome outcome = MEDIAN_SELECTED;
+    uint64_t *buffer;
+    // Whether `buffer` was allocated here: a single digit of a buffer is
+    // gathered in place.
+    bool owned;
+    if (found == 1) {
+        const size_t size = groups[0].size;
+        owned = source.raw;
+        buffer = owned ? malloc((size + MEDIAN_BLOCK) * sizeof *buffer) : (uint64_t *)source.elements;
+        if (buffer == NULL) outcome = MEDIAN_NO_MEMORY;
+        else if (median_gather(source, shift, groups[0].digit, buffer, size) != size) outcome = MEDIAN_CHANGED;
+    } else {
+        size_t total = 0;
+        for (size_t g = 0; g < found; g++) total += groups[g].size;
+        owned = true;
+        buffer = malloc((total + 1) * sizeof *buffer);
+        if (buffer == NULL) outcome = MEDIAN_NO_MEMORY;
+        else if (!quantile_gather(source, shift, groups, found, buffer, total, work)) outcome = MEDIAN_CHANGED;
+    }
+    size_t offset = 0;
+    for (size_t g = 0; outcome == MEDIAN_SELECTED && g < found; g++) {
+        const quantile_group group = groups[g];
+        median_range sub;
+        median_key_range(buffer + offset, group.size, &sub);
+        outcome = quantile_select_set((median_source){buffer + offset, group.size, false}, sub, ranks + group.first,
+                                      group.ranks, base + group.below, keys + group.first, work);
+        offset += group.size;
+    }
+    if (owned) free(buffer);
+    free(groups);
+    return outcome;
+}
+
+// Find the keys of the elements of the `count` ranks at `ranks`, ascending
+// and distinct, counted from 0 in ascending order among the `n` doubles
+// whose bits are at `x`, into `keys`. The first read is median_select's: the
+// range, and whether the array is in order, when each rank is read from its
+// place. Then quantile_select_set. Memory: 72 KB of work space, and buffers
+// as long as the digits that hold the ranks.
+static median_outcome quantile_select(const uint64_t *x, size_t n, const size_t *ranks, size_t count,
+                                      uint64_t *keys) {
+    median_range range;
+    bool in_order, ascending;
+    if (!median_scan(x, n, &range, &in_order, &ascending)) return MEDIAN_HAS_NAN;
+    if (in_order) {
+        for (size_t i = 0; i < count; i++) {
+            uint64_t bits;
+            memcpy(&bits, x + (ascending ? ranks[i] : n - 1 - ranks[i]), sizeof bits);
+            keys[i] = median_key(bits);
+        }
+        return MEDIAN_SELECTED;
+    }
+    quantile_work *work = malloc(sizeof *work);
+    if (work == NULL) return MEDIAN_NO_MEMORY;
+    const median_outcome outcome = quantile_select_set((median_source){x, n, true}, range, ranks, count, 0, keys, work);
+    free(work);
+    return outcome;
+}
+
+// True when the `n` doubles at `x` include a zero of each sign. Integer
+// operations only.
+static bool quantile_has_both_zeros(const uint64_t *x, size_t n) {
+    bool plus = false, minus = false;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t bits;
+        memcpy(&bits, x + i, sizeof bits);
+        plus |= bits == 0;
+        minus |= bits == MEDIAN_KEY_TOP;
+    }
+    return plus && minus;
+}
+
+// True when `result`, the sum or difference of `a` and `b`, which are numbers
+// or infinities, raised a flag NumPy reports: invalid, which gives a NaN, or
+// overflow, an infinity from two finite numbers. A sum or difference that is
+// tiny is exact, and raises no underflow.
+static inline bool quantile_add_raises(double a, double b, double result) {
+    return isnan(result) || (isinf(result) && isfinite(a) && isfinite(b));
+}
+
+// True when `result`, the product of `a` and `b`, which are numbers or
+// infinities, may have raised a flag NumPy reports: invalid, overflow, or
+// underflow, which a product that is tiny, or zero, from two non-zero finite
+// factors may raise. Such a product counts whether or not it was exact, as
+// in median_raises.
+static inline bool quantile_multiply_raises(double a, double b, double result) {
+    if (isnan(result)) return true;
+    if (isinf(result)) return isfinite(a) && isfinite(b);
+    return a != 0.0 && b != 0.0 && fabs(result) <= DBL_MIN;
+}
+
+// NumPy's _lerp(a, b, t) for one quantile into `result`: a + (b - a) * t,
+// replaced by b - (b - a) * (1 - t) where t >= 0.5. NumPy computes the first
+// for every quantile and the second product for every quantile too, using it
+// only where t >= 0.5, so each of those is computed here, in its own
+// statement: none may be fused into a multiply-add, which rounds once where
+// NumPy rounds twice. clang fuses only inside one expression unless told
+// otherwise, and gcc not at all under -std=c11; the pragma makes it explicit.
+// False when one of them raises a flag NumPy reports, which makes the call
+// NumPy's.
+static bool quantile_lerp(double a, double b, double t, double *result) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const double difference = b - a;
+    if (quantile_add_raises(b, a, difference)) return false;
+    const double low_part = difference * t;
+    if (quantile_multiply_raises(difference, t, low_part)) return false;
+    double value = a + low_part;
+    if (quantile_add_raises(a, low_part, value)) return false;
+    // t lies in [0, n], so this is exact or inexact and raises nothing else.
+    const double rest = 1.0 - t;
+    const double high_part = difference * rest;
+    if (quantile_multiply_raises(difference, rest, high_part)) return false;
+    if (t >= 0.5) {
+        value = b - high_part;
+        if (quantile_add_raises(b, high_part, value)) return false;
+    }
+    *result = value;
+    return true;
+}
+
+// Read one quantile, as np.asanyarray would hold it, into `value` and whether
+// it is a whole number into `whole`: a Python float, an np.float64, or a
+// Python int (not a bool) from 0 to `whole_max`, which as a quantile NumPy
+// holds as int64. False for anything else, which is NumPy's.
+static bool quantile_number(PyObject *item, long whole_max, double *value, bool *whole) {
+    if (PyFloat_CheckExact(item)) {
+        *value = PyFloat_AS_DOUBLE(item);
+        *whole = false;
+    } else if (Py_IS_TYPE(item, &PyDoubleArrType_Type)) {
+        *value = PyArrayScalar_VAL(item, Double);
+        *whole = false;
+    } else if (PyLong_CheckExact(item)) {
+        int overflow = 0;
+        const long number = PyLong_AsLongAndOverflow(item, &overflow);
+        if (overflow != 0 || number < 0 || number > whole_max) return false;
+        *value = (double)number;
+        *whole = true;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// Read the quantiles of a call into `q`: one as a number (quantile_number) or
+// a zero-dimensional float64 array, or a sequence as a one-dimensional
+// C-contiguous float64 array or a list or tuple of numbers, of 1 to
+// QUANTILE_MAX_COUNT. For np.percentile (`percent`) each is divided by 100,
+// as NumPy divides them. Each must then be from 0 to 1, where NumPy raises
+// otherwise, and not subnormal unless it is zero, nor for np.percentile the
+// smallest normal number: (n - 1) * q, or the division, could underflow,
+// which NumPy reports under np.errstate. False for anything
+// else, with nothing allocated.
+static bool quantile_read(PyObject *given, bool percent, quantile_q *q) {
+    const long whole_max = percent ? PERCENTILE_WHOLE_MAX : QUANTILE_WHOLE_MAX;
+    PyObject *const *items = NULL;
+    const double *numbers = NULL;
+    size_t count;
+    if (PyList_CheckExact(given) || PyTuple_CheckExact(given)) {
+        const Py_ssize_t length = PySequence_Fast_GET_SIZE(given);
+        if (length < 1 || length > QUANTILE_MAX_COUNT) return false;
+        items = PySequence_Fast_ITEMS(given);
+        count = (size_t)length;
+        q->dims = 1;
+    } else if (hk_is_plain_array(given)) {
+        PyArrayObject *array = (PyArrayObject *)given;
+        if (!hk_is_flat_or_0d(given, NPY_DOUBLE) || PyArray_NDIM(array) > 1) return false;
+        const npy_intp length = PyArray_SIZE(array);
+        if (length < 1 || length > QUANTILE_MAX_COUNT) return false;
+        numbers = PyArray_DATA(array);
+        count = (size_t)length;
+        q->dims = PyArray_NDIM(array);
+    } else {
+        items = &given;
+        count = 1;
+        q->dims = 0;
+    }
+    q->values = malloc(count * sizeof q->values[0]);
+    if (q->values == NULL) return false;
+    q->count = count;
+    // A sequence of whole numbers only becomes an int64 array; one float
+    // among them makes it float64.
+    bool all_whole = numbers == NULL;
+    size_t i = 0;
+    for (; i < count; i++) {
+        double given_value;
+        bool whole = false;
+        if (numbers != NULL) given_value = numbers[i];
+        else if (!quantile_number(items[i], whole_max, &given_value, &whole)) break;
+        all_whole &= whole;
+        const double value = percent ? given_value / PERCENT : given_value;
+        if (isnan(value) || value < 0.0 || value > 1.0) break;
+        // (n - 1) * q of a q from the smallest normal number up is not tiny.
+        // A quotient that is the smallest normal number may have been tiny
+        // before it was rounded, which is when some processors detect it.
+        if (given_value != 0.0 && (percent ? fabs(value) <= DBL_MIN : fabs(value) < DBL_MIN)) break;
+        q->values[i] = value;
+    }
+    if (i < count) {
+        free(q->values);
+        return false;
+    }
+    // np.percentile divides whole numbers too, so its quantiles are never
+    // whole.
+    q->whole = all_whole && !percent;
+    return true;
+}
+
+// Whether `axis` asks for the quantiles of every element of `x`: absent or
+// None, or a Python int naming an axis of `x` when every other axis has
+// length 1, as pandas asks for those of a column: np.quantile(values, q,
+// axis=1, method='linear') on values of shape (1, n). Into `ones`, the axes
+// of length 1 NumPy keeps in the result: none for None, every axis but the
+// one named for an int.
+static bool quantile_axis(PyArrayObject *x, PyObject *axis, int *ones) {
+    if (axis == NULL || axis == Py_None) {
+        *ones = 0;
+        return true;
+    }
+    if (!PyLong_CheckExact(axis)) return false;
+    int overflow = 0;
+    long named = PyLong_AsLongAndOverflow(axis, &overflow);
+    const int ndim = PyArray_NDIM(x);
+    if (overflow != 0 || named < -ndim || named >= ndim) return false;
+    if (named < 0) named += ndim;
+    for (int d = 0; d < ndim; d++) {
+        if (d != named && PyArray_DIM(x, d) != 1) return false;
+    }
+    *ones = ndim - 1;
+    return true;
+}
+
+// Order two ranks for qsort.
+static int quantile_compare_ranks(const void *a, const void *b) {
+    const size_t first = *(const size_t *)a, second = *(const size_t *)b;
+    return (first > second) - (first < second);
+}
+
+// The index of `rank` among the `count` ascending ranks at `ranks`, which
+// hold it.
+static size_t quantile_find(const size_t *ranks, size_t count, size_t rank) {
+    size_t low = 0, high = count - 1;
+    while (low < high) {
+        const size_t middle = low + (high - low) / 2;
+        if (ranks[middle] < rank) low = middle + 1;
+        else high = middle;
+    }
+    return low;
+}
+
+// The ranks and weight of each quantile of `q` among `n` elements, into
+// `points`, as NumPy's _quantile computes them for the method 'linear'.
+static void quantile_points(const quantile_q *q, size_t n, quantile_point *points) {
+    // NumPy's (n - 1) * q: a Python int times float64, which NumPy converts
+    // to float64 first, exactly for any n below 2^53.
+    const double last = (double)(n - 1);
+    for (size_t i = 0; i < q->count; i++) {
+        if (q->whole) {
+            // int64 arithmetic: the rank itself.
+            points[i].low = points[i].high = q->values[i] == 0.0 ? 0 : n - 1;
+            points[i].gamma = 0.0;
+            continue;
+        }
+        const double virtual_index = last * q->values[i];
+        // _get_indexes: at or past the last rank both neighbours are the
+        // last element, which NumPy indexes as -1; -1 is also what it
+        // subtracts for the weight. Otherwise the floor and the next, of
+        // which the floor, an intp, is what it subtracts: a virtual index of
+        // -0.0 gives a weight of -0.0 - 0.
+        double previous;
+        if (virtual_index >= last) {
+            points[i].low = points[i].high = n - 1;
+            previous = -1.0;
+        } else {
+            points[i].low = (size_t)floor(virtual_index);
+            points[i].high = points[i].low + 1;
+            previous = (double)points[i].low;
+        }
+        points[i].gamma = virtual_index - previous;
+    }
+}
+
+static bool quantile_values_with(const double *data, size_t n, const quantile_q *q, quantile_point *points,
+                                 size_t *ranks, uint64_t *keys, double *results);
+
+// The quantiles of `q` among the `n` doubles at `data` into `results`, by
+// the selection and NumPy's arithmetic. False for a call that is NumPy's.
+// The interpreter lock is released from HK_NOGIL_MIN_N elements for the
+// selection, which stays inside its own buffers whatever another thread
+// writes to the array meanwhile.
+static bool quantile_values(const double *data, size_t n, const quantile_q *q, double *results) {
+    const size_t count = q->count;
+    quantile_point *points = malloc(count * sizeof *points);
+    size_t *ranks = malloc(2 * count * sizeof *ranks);
+    uint64_t *keys = malloc(2 * count * sizeof *keys);
+    const bool done = points != NULL && ranks != NULL && keys != NULL &&
+                      quantile_values_with(data, n, q, points, ranks, keys, results);
+    free(points);
+    free(ranks);
+    free(keys);
+    return done;
+}
+
+// The quantiles of `q` among the `n` doubles at `data` into `results`, with
+// `points` for q->count points, and `ranks` and `keys` for twice as many
+// ranks and keys. See quantile_values.
+static bool quantile_values_with(const double *data, size_t n, const quantile_q *q, quantile_point *points,
+                                 size_t *ranks, uint64_t *keys, double *results) {
+    const size_t count = q->count;
+    quantile_points(q, n, points);
+    for (size_t i = 0; i < count; i++) {
+        ranks[2 * i] = points[i].low;
+        ranks[2 * i + 1] = points[i].high;
+    }
+    qsort(ranks, 2 * count, sizeof *ranks, quantile_compare_ranks);
+    size_t distinct = 1;
+    for (size_t i = 1; i < 2 * count; i++) {
+        if (ranks[i] != ranks[distinct - 1]) ranks[distinct++] = ranks[i];
+    }
+    median_outcome outcome;
+    HK_BEGIN_NOGIL(n)
+    outcome = quantile_select((const uint64_t *)data, n, ranks, distinct, keys);
+    HK_END_NOGIL
+    if (outcome != MEDIAN_SELECTED) return false;
+    bool zero = false, raises = false;
+    for (size_t i = 0; i < count && !raises; i++) {
+        const double low = median_value(keys[quantile_find(ranks, distinct, points[i].low)]);
+        const double high = median_value(keys[quantile_find(ranks, distinct, points[i].high)]);
+        zero |= low == 0.0 || high == 0.0;
+        if (q->whole) results[i] = low;
+        else raises = !quantile_lerp(low, high, points[i].gamma, &results[i]);
+    }
+    // The arithmetic may have raised the precision flag, which NumPy's own
+    // loops leave clear; a call passed on leaves the flags to NumPy, whose
+    // ufuncs clear them before they compute.
+    hk_clear_float_flags();
+    return !raises && !(zero && quantile_has_both_zeros((const uint64_t *)data, n));
+}
+
+// np.quantile(x, q) or, for `percent`, np.percentile(x, q), with the
+// arguments as written. Returns what NumPy returns: an np.float64 for one
+// quantile of the whole array, else a new float64 array of the quantiles'
+// shape followed by the axes of length 1 NumPy keeps. NULL with no exception
+// set for a call that is NumPy's.
+static HK_NOINLINE PyObject *try_quantile(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, bool percent) {
+    PyObject *bound[Q_PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, QUANTILE_PARAMETER_NAMES, Q_PARAMETERS, QUANTILE_MAX_POSITIONAL,
+                           bound)) {
+        return NULL;
+    }
+    if (bound[Q_A] == NULL || bound[Q_Q] == NULL || !hk_is_flat(bound[Q_A], NPY_DOUBLE)) return NULL;
+    PyObject *method = bound[Q_METHOD];
+    if (method != NULL && !(PyUnicode_CheckExact(method) && hk_text_is(method, QUANTILE_METHOD))) return NULL;
+    PyArrayObject *x = (PyArrayObject *)bound[Q_A];
+    const npy_intp n = PyArray_SIZE(x);
+    // NumPy raises for an empty array; the selection counts in 32 bits.
+    if (n < 1 || n > MEDIAN_F64_MAX_N) return NULL;
+    int ones;
+    if (!quantile_axis(x, bound[Q_AXIS], &ones)) return NULL;
+    quantile_q q;
+    if (!quantile_read(bound[Q_Q], percent, &q)) return NULL;
+    PyObject *result = NULL;
+    double single;
+    double *results = q.dims + ones == 0 ? &single : malloc(q.count * sizeof *results);
+    if (results != NULL && quantile_values(PyArray_DATA(x), (size_t)n, &q, results)) {
+        if (q.dims + ones == 0) {
+            result = hk_scalar(NPY_DOUBLE, &single);
+        } else {
+            npy_intp shape[NPY_MAXDIMS];
+            int dims = 0;
+            if (q.dims == 1) shape[dims++] = (npy_intp)q.count;
+            for (int d = 0; d < ones; d++) shape[dims++] = 1;
+            result = PyArray_SimpleNew(dims, shape, NPY_DOUBLE);
+            if (result == NULL) PyErr_Clear();
+            else memcpy(PyArray_DATA((PyArrayObject *)result), results, q.count * sizeof *results);
+        }
+    }
+    if (results != &single) free(results);
+    free(q.values);
+    if (result != NULL) hk_take(percent ? HK_PERCENTILE_F64 : HK_QUANTILE_F64);
+    return result;
+}
+
+// np.quantile(x, q) and np.percentile(x, q): the binding's selection when the
+// call is one, NumPy otherwise. Every call not taken is counted.
+static PyObject *call_quantile(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = try_quantile(args, PyVectorcall_NARGS(nargsf), kwnames, false);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_QUANTILE);
+    return functions[F_QUANTILE].original(callable, args, nargsf, kwnames);
+}
+
+static PyObject *call_percentile(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = try_quantile(args, PyVectorcall_NARGS(nargsf), kwnames, true);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_PERCENTILE);
+    return functions[F_PERCENTILE].original(callable, args, nargsf, kwnames);
+}
+
+// ----------------------------------------------------- bottleneck's nanmedian
+//
+// bn.nanmedian(x) is the median of the numbers among the elements, the NaNs
+// left out (bottleneck's reduce_template.c, NANMEDIAN and EVEN_ODD): it copies
+// them to a buffer, partitions it around the middle, and returns the middle
+// element, or 0.5 * (upper + lower) for an even count, as a Python float; NaN
+// when there is no number. That is a function of the sorted numbers, so the
+// selection gives the same bits, with one exception sent to bottleneck: a
+// zero in the middle when the numbers hold zeros of both signs, as which one
+// its partition leaves there is its own. bottleneck checks no flag, so
+// nothing else is. The hook is in hook_bottleneck.c.
+
+// The keys of +inf and -inf: a key above the first or below the second is a
+// NaN's.
+#define MEDIAN_KEY_PLUS_INF ((uint64_t)0xfff0000000000000ULL)
+#define MEDIAN_KEY_MINUS_INF ((uint64_t)0x000fffffffffffffULL)
+// The bits of the NaN bottleneck returns when every element is a NaN: its
+// BN_NAN, a float quiet NaN widened to double.
+#define BOTTLENECK_NAN_BITS ((uint64_t)0x7ff8000000000000ULL)
+
+// Copy the keys of the numbers among the `n` doubles whose bits are at `x` to
+// `out`, which holds n, leaving out the NaNs, and return how many there are.
+// Each key is written to the next free place, which advances only past a
+// number: no branch on the elements, and no write past the element read.
+static HK_TARGET_KERNEL_LEVEL size_t nanmedian_numbers(const uint64_t *x, size_t n, uint64_t *out) {
+    size_t kept = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t bits;
+        memcpy(&bits, x + i, sizeof bits);
+        const uint64_t key = median_key(bits);
+        out[kept] = key;
+        kept += key >= MEDIAN_KEY_MINUS_INF && key <= MEDIAN_KEY_PLUS_INF;
+    }
+    return kept;
+}
+
+// The two middle keys of the numbers among the `n` doubles whose bits are at
+// `x`, which hold a NaN, into `keys`, and their count into `count`: a copy of
+// the numbers' keys, and median_select_set over it. A count of 0 leaves
+// `keys` unset.
+static median_outcome nanmedian_select(const uint64_t *x, size_t n, size_t *count, uint64_t keys[2]) {
+    uint64_t *numbers = malloc(n * sizeof *numbers);
+    if (numbers == NULL) return MEDIAN_NO_MEMORY;
+    const size_t m = nanmedian_numbers(x, n, numbers);
+    *count = m;
+    median_outcome outcome = MEDIAN_SELECTED;
+    if (m > 0) {
+        size_t ranks[2] = {(m - 1) / 2, m / 2};
+        median_range range;
+        median_key_range(numbers, m, &range);
+        outcome = median_select_set((median_source){numbers, m, false}, range, ranks, keys);
+    }
+    free(numbers);
+    return outcome;
+}
+
+bool hk_nanmedian_f64(const double *data, size_t n, double *median) {
+    if (n < 1 || n > (size_t)MEDIAN_F64_MAX_N) return false;
+    size_t ranks[2] = {(n - 1) / 2, n / 2};
+    uint64_t keys[2];
+    // The numbers among the elements: all of them unless the first selection
+    // finds a NaN.
+    size_t count = n;
+    median_outcome outcome;
+    HK_BEGIN_NOGIL(n)
+    outcome = median_select((const uint64_t *)data, n, ranks, keys);
+    if (outcome == MEDIAN_HAS_NAN) outcome = nanmedian_select((const uint64_t *)data, n, &count, keys);
+    HK_END_NOGIL
+    if (outcome != MEDIAN_SELECTED) return false;
+    if (count == 0) {
+        const uint64_t bits = BOTTLENECK_NAN_BITS;
+        memcpy(median, &bits, sizeof *median);
+        return true;
+    }
+    const double lower = median_value(keys[0]), upper = median_value(keys[1]);
+    if ((lower == 0.0 || upper == 0.0) && quantile_has_both_zeros((const uint64_t *)data, n)) return false;
+    // bottleneck's arithmetic, in its order: the upper middle element plus
+    // the largest below it, times 0.5. It raises flags as it pleases and
+    // checks none; they are cleared, as the binding leaves them.
+    *median = count % 2 ? lower : 0.5 * (upper + lower);
+    hk_clear_float_flags();
+    return true;
 }
 
 // ------------------------------------------------------------------ unique
@@ -2628,6 +3341,184 @@ static PyObject *call_sort(HK_VECTORCALL_PARAMETERS) {
     return functions[F_SORT].original(callable, args, nargsf, kwnames);
 }
 
+// ------------------------------------------------ nanmean, nanvar, nanstd
+//
+// np.nanmean, np.nanvar and np.nanstd are Python code
+// (numpy/lib/_nanfunctions_impl.py). For a float64 array they copy it with
+// +0.0 over every NaN, count the elements that are not NaN, and sum the copy
+// with np.sum, NumPy's pairwise summation over the whole buffer; the mean is
+// that sum divided by the count. np.nanvar then subtracts the mean from the
+// copy, writes +0.0 over the NaNs' places again, squares in place, sums the
+// squares the same way and divides by count - ddof; np.nanstd takes the
+// square root of that. The nanmean_f64 and nanvar_f64 kernels make the same
+// operations in the same order without the copy (their specs say how), so
+// the result is NumPy's bits; the square root here is the C library's, which
+// like np.sqrt is correctly rounded.
+//
+// The copy NumPy sums is a new array: aligned, and laid out as the input is
+// when that is C- or F-contiguous, which its sum then walks in the order of
+// memory as one run. So an input of either layout and of any number of
+// dimensions, aligned or not, is summed in the order of its buffer, which is
+// what the kernels read. Shown for one dimension, C- and F-ordered matrices
+// and C-ordered arrays of three dimensions in docs/nanmean-design.md.
+//
+// A call whose arithmetic NumPy would report is NumPy's: a result that is not
+// finite (an infinity in the input, an overflow, every element NaN, or no
+// more elements than ddof, each with NumPy's warning), and any of the four
+// flags NumPy reports raised by the kernel (a mean or a square that
+// underflows, which np.errstate(under=...) can make an error; a signalling
+// NaN, which the kernel's comparison raises invalid for and NumPy's isnan
+// does not, but whose answer NumPy then gives as quickly).
+
+// Largest ddof, in magnitude, the binding takes: count - ddof is then exact
+// in int64 and in a double. Larger ones are NumPy's.
+#define NAN_DDOF_LIMIT ((long long)1 << 32)
+
+// numpy._NoValue: what NumPy's own code passes for a keyword it leaves at its
+// default, as np.nanstd does for every keyword of its call of np.nanvar. Read
+// when a hook is applied; NULL if NumPy has none.
+static PyObject *numpy_no_value;
+
+// Read numpy._NoValue for the hooks of np.nanmean, np.nanvar and np.nanstd.
+// Takes the function object, which it does not need; raises nothing.
+static void prepare_nan_function(PyObject *object) {
+    (void)object;
+    if (numpy_no_value != NULL) return;
+    PyObject *numpy = PyImport_ImportModule("numpy");
+    numpy_no_value = numpy != NULL ? PyObject_GetAttrString(numpy, "_NoValue") : NULL;
+    Py_XDECREF(numpy);
+    PyErr_Clear();
+}
+
+// True when a keyword was not given or was given as numpy._NoValue.
+static inline bool nan_keyword_unset(PyObject *value) {
+    return value == NULL || (numpy_no_value != NULL && value == numpy_no_value);
+}
+
+// True when `keepdims` leaves the result a scalar: unset or False itself.
+static inline bool nan_keepdims_off(PyObject *keepdims) {
+    return nan_keyword_unset(keepdims) || keepdims == Py_False;
+}
+
+// True when `array` is exactly an ndarray of float64 in native byte order
+// with at least one element, C- or F-contiguous (any number of dimensions,
+// zero included), and `axis` is absent or None, or for a one-dimensional
+// array the Python int 0 or -1, which reduces the same single axis.
+static bool nan_array_taken(PyObject *array, PyObject *axis) {
+    if (!hk_is_plain_array(array)) return false;
+    PyArrayObject *a = (PyArrayObject *)array;
+    if (PyArray_TYPE(a) != NPY_DOUBLE || !PyArray_ISNOTSWAPPED(a) || PyArray_SIZE(a) < 1) return false;
+    if (!PyArray_IS_C_CONTIGUOUS(a) && !PyArray_IS_F_CONTIGUOUS(a)) return false;
+    if (hk_is_absent(axis)) return true;
+    if (PyArray_NDIM(a) != 1 || !PyLong_CheckExact(axis)) return false;
+    int overflow = 0;
+    const long value = PyLong_AsLongAndOverflow(axis, &overflow);
+    return overflow == 0 && (value == 0 || value == -1);
+}
+
+// Read `ddof`: absent means NumPy's default, 0; otherwise a Python int (not a
+// bool, not a NumPy integer, not a float) of at most NAN_DDOF_LIMIT in
+// magnitude. Returns false for anything else, which is NumPy's.
+static bool nan_ddof(PyObject *value, int64_t *ddof) {
+    if (value == NULL) {
+        *ddof = 0;
+        return true;
+    }
+    if (!PyLong_CheckExact(value)) return false;
+    int overflow = 0;
+    const long long v = PyLong_AsLongLongAndOverflow(value, &overflow);
+    if (overflow != 0 || v < -NAN_DDOF_LIMIT || v > NAN_DDOF_LIMIT) return false;
+    *ddof = (int64_t)v;
+    return true;
+}
+
+// What a nan reduction returns.
+typedef enum { NAN_MEAN, NAN_VAR, NAN_STD } nan_result;
+
+// The kernel on the buffer of `a`, which nan_array_taken accepted: the mean,
+// the variance or its square root, as the np.float64 NumPy returns. NULL with
+// no exception set when the call is NumPy's (see above). The kernels read
+// each element once (nanmean_f64) or twice (nanvar_f64) and touch no Python
+// object, so the lock is released for a large array; a thread that writes the
+// array meanwhile can change the answer, as it can NumPy's, which also reads
+// it with the lock released.
+static HK_NOINLINE PyObject *nan_reduce(PyArrayObject *a, nan_result what, int64_t ddof) {
+    const npy_intp n = PyArray_SIZE(a);
+    const double *data = PyArray_DATA(a);
+    double result;
+    hk_clear_reported_float_flags();
+    {
+        HK_BEGIN_NOGIL(n)
+        result = what == NAN_MEAN ? nanmean_f64(data, (size_t)n) : nanvar_f64(data, (size_t)n, ddof);
+        HK_END_NOGIL
+    }
+    const bool reported = hk_float_flags_reported();
+    hk_clear_reported_float_flags();
+    if (reported || !isfinite(result)) return NULL;
+    if (what == NAN_STD) result = sqrt(result);
+    PyObject *scalar = hk_scalar(NPY_DOUBLE, &result);
+    if (scalar != NULL) hk_take(what == NAN_MEAN ? HK_NANMEAN_F64 : HK_NANVAR_F64);
+    return scalar;
+}
+
+// np.nanmean(a, axis, dtype, out, keepdims, *, where): the array as
+// nan_array_taken says, dtype and out absent or None, keepdims unset or
+// False, where unset. The parameters are NumPy 2.3 to 2.5's.
+static HK_NOINLINE PyObject *try_nanmean(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    enum { A, AXIS, DTYPE, OUT, KEEPDIMS, WHERE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"a", "axis", "dtype", "out", "keepdims", "where"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, WHERE, bound)) return NULL;
+    if (bound[A] == NULL || !nan_array_taken(bound[A], bound[AXIS]) || !hk_is_absent(bound[DTYPE]) ||
+        !hk_is_absent(bound[OUT]) || !nan_keepdims_off(bound[KEEPDIMS]) || !nan_keyword_unset(bound[WHERE])) {
+        return NULL;
+    }
+    return nan_reduce((PyArrayObject *)bound[A], NAN_MEAN, 0);
+}
+
+static PyObject *call_nanmean(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = try_nanmean(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_NANMEAN);
+    return functions[F_NANMEAN].original(callable, args, nargsf, kwnames);
+}
+
+// np.nanvar and np.nanstd(a, axis, dtype, out, ddof, keepdims, *, where,
+// mean, correction): the array as nan_array_taken says, dtype and out absent
+// or None, ddof as nan_ddof says, keepdims unset or False, where, mean and
+// correction unset. The parameters are NumPy 2.3 to 2.5's.
+static HK_NOINLINE PyObject *try_nanvar(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, nan_result what) {
+    enum { A, AXIS, DTYPE, OUT, DDOF, KEEPDIMS, WHERE, MEAN, CORRECTION, PARAMETERS };
+    static const char *const names[PARAMETERS] = {
+        "a", "axis", "dtype", "out", "ddof", "keepdims", "where", "mean", "correction",
+    };
+    PyObject *bound[PARAMETERS];
+    int64_t ddof;
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, WHERE, bound)) return NULL;
+    if (bound[A] == NULL || !nan_array_taken(bound[A], bound[AXIS]) || !hk_is_absent(bound[DTYPE]) ||
+        !hk_is_absent(bound[OUT]) || !nan_ddof(bound[DDOF], &ddof) || !nan_keepdims_off(bound[KEEPDIMS]) ||
+        !nan_keyword_unset(bound[WHERE]) || !nan_keyword_unset(bound[MEAN]) ||
+        !nan_keyword_unset(bound[CORRECTION])) {
+        return NULL;
+    }
+    return nan_reduce((PyArrayObject *)bound[A], what, ddof);
+}
+
+static PyObject *call_nanvar(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = try_nanvar(args, PyVectorcall_NARGS(nargsf), kwnames, NAN_VAR);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_NANVAR);
+    return functions[F_NANVAR].original(callable, args, nargsf, kwnames);
+}
+
+// A call of np.nanstd passed on is not counted here: NumPy's nanstd calls
+// np.nanvar with the same arguments, whose hook counts it.
+static PyObject *call_nanstd(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = try_nanvar(args, PyVectorcall_NARGS(nargsf), kwnames, NAN_STD);
+    if (result != NULL) return result;
+    return functions[F_NANSTD].original(callable, args, nargsf, kwnames);
+}
+
 // ----------------------------------------------------------------- the hook
 
 static hk_function functions[F_COUNT] = {
@@ -2649,8 +3540,13 @@ static hk_function functions[F_COUNT] = {
     [F_ROUND] = {"round", call_round, NULL, NULL, NULL},
     [F_AROUND] = {"around", call_around, NULL, NULL, NULL},
     [F_MEDIAN] = {"median", call_median, NULL, NULL, NULL},
+    [F_QUANTILE] = {"quantile", call_quantile, NULL, NULL, NULL},
+    [F_PERCENTILE] = {"percentile", call_percentile, NULL, NULL, NULL},
     [F_UNIQUE] = {"unique", call_unique, NULL, NULL, NULL},
     [F_SORT] = {"sort", call_sort, NULL, NULL, NULL},
+    [F_NANMEAN] = {"nanmean", call_nanmean, prepare_nan_function, NULL, NULL},
+    [F_NANVAR] = {"nanvar", call_nanvar, prepare_nan_function, NULL, NULL},
+    [F_NANSTD] = {"nanstd", call_nanstd, prepare_nan_function, NULL, NULL},
 };
 
 // Return the address of the call pointer inside a callable object, or NULL
@@ -2719,7 +3615,12 @@ hk_hook hk_function_hooks[] = {
     {"function.round", function_apply, function_remove, F_ROUND, false},
     {"function.around", function_apply, function_remove, F_AROUND, false},
     {"function.median", function_apply, function_remove, F_MEDIAN, false},
+    {"function.quantile", function_apply, function_remove, F_QUANTILE, false},
+    {"function.percentile", function_apply, function_remove, F_PERCENTILE, false},
     {"function.unique", function_apply, function_remove, F_UNIQUE, false},
     {"function.sort", function_apply, function_remove, F_SORT, false},
+    {"function.nanmean", function_apply, function_remove, F_NANMEAN, false},
+    {"function.nanvar", function_apply, function_remove, F_NANVAR, false},
+    {"function.nanstd", function_apply, function_remove, F_NANSTD, false},
     {NULL, NULL, NULL, 0, false},
 };

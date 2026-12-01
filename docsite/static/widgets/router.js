@@ -36,7 +36,7 @@ const SIZES = [16, 1048576];
 const HOOKS = {
   function: { name: "Function hook", pointer: "The call pointer inside the NumPy function object, the one CPython calls it through, was changed. The function is still the same object, so names imported before install() reach the hook too." },
   method: { name: "Method hook", pointer: "The C function pointer in the method's entry of its type's method table was changed. Every way of calling the method, a bound method saved earlier included, reads it at the time of the call." },
-  index: { name: "Indexing hook", pointer: "One of the two pointers behind a[i] and a[i] = v in ndarray's type was changed. Every index operation passes it; one whose index is not an array leaves after one comparison, and an array index goes on only if it holds booleans or, for a[i] = v, np.intp positions." },
+  index: { name: "Indexing hook", pointer: "One of the two pointers behind a[i] and a[i] = v in ndarray's type was changed. Every index operation passes it; one whose index is not an array leaves after one comparison, and an array index goes on only if it holds booleans or np.intp positions." },
   slot: { name: "Type-slot hook", pointer: "The argmax or argmin entry in the element type's own table of functions was changed." },
   loop: { name: "Inner-loop hook", pointer: "The ufunc's loop for this element type was replaced, through the interface NumPy provides for it." },
   ufunc: { name: "Ufunc call hook", pointer: "The call pointer inside each of NumPy's ufunc objects was changed. ndarray's operators, a + b and a > 0 among them, call through it too." },
@@ -83,11 +83,25 @@ const SCATTER_INDEX = { label: "Positions", options: [{ label: "all in range", o
   check: "every position is from 0 to the length of x less one (the whole index is read before anything is written; NumPy wraps a negative one and refuses one past the end)" };
 const SCATTER_DETOUR = "about 1 ns, and with a position out of range the read of the index up to it";
 const SCATTER_GIVEN = "the index is a plain, aligned np.intp (int64) array in C order, and v an array of x's exact type with one value per position, or a number x[mask] = v takes for x's type (not for the unsigned types); none of the three shares memory with another";
+const NAN_LAYOUT = "x is C- or F-contiguous, of any shape, aligned or not";
+const NAN_RESULT = "the result is finite and the kernel raised no flag NumPy reports (an underflow, a signalling NaN): otherwise it is dropped and NumPy computes the call and warns";
 const LANE_GIVEN = ["no keyword but out, which is the first input itself or an array clear of the inputs"];
 const SORT_ROWS_GIVEN = [
   "axis left out, or the number 1 or -1; no order; kind left out or one of NumPy's four names in full, or stable=True or False",
   "a float64 row holding a NaN or zeros of both signs is sorted by NumPy inside the call: the order of those is its own",
 ];
+const TAKE_TYPES = [
+  T("float64, int64 or uint64", builtin("take_64", "rows copied in pieces of a fixed size")),
+  T("float32, int32 or uint32", builtin("take_32", "rows copied in pieces of a fixed size")), OTHER,
+];
+const TAKE_TYPE_TEXT = "elements are integers or floats of 4 or 8 bytes: the loop moves rows as bytes";
+const TAKE_INDEX = "idx is a plain ndarray of np.intp (int64), contiguous and aligned, with at least one dimension and one element";
+const TAKE_DETOUR = "about 1 ns when a check before the loop fails; when an index fails, the loop's work up to that index as well";
+const TAKE_EXTRA = {
+  label: "Indices",
+  options: [{ label: "all in range", ok: true }, { label: "one negative", ok: false }, { label: "one past the end", ok: false }],
+  check: "every index is from 0 to the number of rows less one (read as the loop goes: at the first that is not, the loop's own result is dropped and NumPy wraps the negative index or raises IndexError)",
+};
 
 function check(label, ok) {
   return { label, ok };
@@ -157,7 +171,7 @@ function compareStatement(code, laneLayout, laneGiven, via, loopLayout) {
 }
 
 // The families, as groups of the statement list.
-const FIND = "Finding", CLIP = "Clipping, rounding, median", MASKS = "Masks", PLACE = "Writing by position", COUNT = "Sums and counts",
+const FIND = "Finding", CLIP = "Clipping, rounding, median, quantiles", MASKS = "Masks", GATHER = "Gathering", PLACE = "Writing by position", COUNT = "Sums and counts",
   SEARCH = "Searching and sorting", ACC = "Accumulating", ELEM = "Elementwise", BN = "bottleneck";
 
 // One entry per statement.
@@ -247,6 +261,30 @@ const STATEMENTS = [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["the array alone, or with axis=None", "no zero median beside a negative zero, and no overflow in the mean of the two middle elements"] }) },
     ],
   },
+  { // hook_function.c call_quantile and try_quantile.
+    family: CLIP, code: "np.quantile(x, q)", array: "x",
+    types: [T("float64", builtin("quantile_f64")), OTHER],
+    typeText: "elements are float64",
+    extra: { label: "Values", options: [{ label: "no NaN", ok: true }, { label: "a NaN", ok: false }], check: "x holds no NaN (it is read once to check)" },
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: [
+        "q is a number, a float64 array of at most one dimension, or a list or tuple of numbers, each from 0 to 1",
+        "axis is None, or names an axis when every other axis has length 1 (pandas' (1, n) blocks); method, if given, is 'linear'; no other argument",
+        "no infinity, overflow or tiny product in the interpolation, and no zero neighbour beside zeros of both signs: otherwise NumPy computes the call and warns"] }) },
+    ],
+  },
+  { // hook_function.c call_percentile and try_quantile.
+    family: CLIP, code: "np.percentile(x, q)", array: "x",
+    types: [T("float64", builtin("percentile_f64")), OTHER],
+    typeText: "elements are float64",
+    extra: { label: "Values", options: [{ label: "no NaN", ok: true }, { label: "a NaN", ok: false }], check: "x holds no NaN (it is read once to check)" },
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: [
+        "q is a number, a float64 array of at most one dimension, or a list or tuple of numbers, each from 0 to 100",
+        "axis is None, or names an axis when every other axis has length 1; method, if given, is 'linear'; no other argument",
+        "no infinity, overflow or tiny product in the interpolation, and no zero neighbour beside zeros of both signs: otherwise NumPy computes the call and warns"] }) },
+    ],
+  },
   { // hook_index.c get_by_mask and hk_try_compress.
     family: MASKS, code: "x[mask]", array: "x", types: MASK_TYPES, typeText: MASK_TYPE_TEXT,
     path: [
@@ -257,6 +295,19 @@ const STATEMENTS = [
     family: MASKS, code: "x[mask] = v", array: "x", types: FILL_TYPES, typeText: FILL_TYPE_TEXT,
     path: [
       { hook: "index", checks: (c) => common(c, { layout: "x and mask are contiguous and of the same shape, of any number of dimensions", given: ["the index is a plain boolean ndarray", FILL_VALUE, "x is writable and does not share memory with mask", MASK_CLEAN] }) },
+    ],
+  },
+  { // hook_index.c get_by_indices and hk_try_take.
+    family: GATHER, code: "a[idx]", array: "a", types: TAKE_TYPES, typeText: TAKE_TYPE_TEXT, extra: TAKE_EXTRA, detour: TAKE_DETOUR,
+    path: [
+      { hook: "index", checks: (c) => common(c, { layout: "a is in C order, of any number of dimensions: idx picks its rows along the first axis", given: [TAKE_INDEX, "idx is the whole subscript: a[idx, j] is a tuple and NumPy's"] }) },
+    ],
+  },
+  { // hook_method.c method_take and try_take, sharing hook_index.c hk_try_take.
+    family: GATHER, code: "np.take(a, idx)", array: "a", types: TAKE_TYPES, typeText: TAKE_TYPE_TEXT, extra: TAKE_EXTRA, detour: TAKE_DETOUR,
+    path: [
+      { hook: "method", via: "np.take(a, idx) is a Python function that calls a.take(idx, axis=None, out=None, mode='raise').",
+        checks: (c) => common(c, { layout: "a is in C order, of any number of dimensions: read flattened, or by rows with axis=0", given: [TAKE_INDEX, "axis left out or None, or the number 0 or -a.ndim; out left out or None; mode left out or 'raise'"] }) },
     ],
   },
   { // hook_function.c try_compress, sharing hook_index.c hk_try_compress; without an axis NumPy flattens x.
@@ -344,6 +395,28 @@ const STATEMENTS = [
     path: [
       { hook: "function", skips: true,
         checks: (c) => common(c, { layout: "x has two or more dimensions, is in C order and aligned to its element size", given: ["axis is the number -1 or the last axis's, by position or by name", "dtype and out left out or None; no keepdims, initial or where", "the additions raise no flag NumPy reports (an overflow, infinities of both signs, a signalling NaN): otherwise the result is dropped and NumPy computes it and warns"] }) },
+    ],
+  },
+  { // hook_function.c try_nanmean and nan_reduce.
+    family: COUNT, code: "np.nanmean(x)", array: "x",
+    types: [T("float64", kernel("nanmean_f64")), OTHER],
+    typeText: "elements are float64",
+    extra: { label: "Values", options: [{ label: "some NaN", ok: true }, { label: "every element NaN", ok: false }],
+      check: "x holds a number: the mean of none is NaN, which NumPy computes, with its warning" },
+    path: [
+      { hook: "function", skips: true,
+        checks: (c) => common(c, { layout: NAN_LAYOUT, given: ["axis left out or None, or 0 or -1 for one dimension; dtype and out left out or None; keepdims left out or False; no where", NAN_RESULT] }) },
+    ],
+  },
+  { // hook_function.c try_nanvar and nan_reduce; np.nanvar(x) the same, without the square root.
+    family: COUNT, code: "np.nanstd(x, ddof=1)", array: "x",
+    types: [T("float64", kernel("nanvar_f64", "and a square root")), OTHER],
+    typeText: "elements are float64",
+    extra: { label: "Numbers in x", options: [{ label: "two or more", ok: true }, { label: "one", ok: false }],
+      check: "more numbers than ddof: otherwise NumPy answers NaN, with its warning" },
+    path: [
+      { hook: "function", skips: true,
+        checks: (c) => common(c, { layout: NAN_LAYOUT, given: ["ddof is a Python int; axis left out or None, or 0 or -1 for one dimension; dtype and out left out or None; keepdims left out or False; no where, mean or correction", NAN_RESULT] }) },
     ],
   },
   { // hook_function.c call_count_nonzero.
@@ -654,6 +727,14 @@ const STATEMENTS = [
         given: ["axis is a Python int, by position or by name, and there is no other argument", "bottleneck was imported, before install() or after it"] }) },
     ],
   },
+  { // hook_bottleneck.c call_nanmedian and hook_function.c hk_nanmedian_f64.
+    family: BN, code: "bn.nanmedian(a)", array: "a", fallback: "bottleneck",
+    types: [T("float64", builtin("nanmedian_f64")), OTHER], typeText: "elements are float64",
+    path: [
+      { hook: "bottleneck", checks: (c) => common(c, { layout: "a is contiguous (any shape)",
+        given: ["axis is left out or None, by position or by name, and there is no other argument", "NaNs are left out, as bottleneck leaves them out; no zero in the middle beside zeros of both signs", "bottleneck was imported, before install() or after it"] }) },
+    ],
+  },
 ];
 
 export const css = `
@@ -733,7 +814,9 @@ function drawServe(step) {
   if (step.kind === "builtin") {
     return h("div", { class: "rt-box rt-out kernel" },
       h("div", { class: "title" }, "Loop built into hotkernels: ", h("code", {}, step.name), ` (C${how})`),
-      h("p", {}, "Plain C inside the binding, not one of the judged kernels. delivery check compares it with NumPy like the rest of the binding: the result is NumPy's, bit for bit."));
+      h("p", {}, step.bottleneck
+        ? "Plain C inside the binding, not one of the judged kernels. delivery check compares it with bottleneck: the result is bottleneck's own, bit for bit."
+        : "Plain C inside the binding, not one of the judged kernels. delivery check compares it with NumPy like the rest of the binding: the result is NumPy's, bit for bit."));
   }
   const exact = step.bottleneck
     ? "The result is bottleneck's own, bit for bit."

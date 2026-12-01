@@ -50,8 +50,9 @@
 // cost and the loop hardly matters; for accumulations along the first axis
 // of a matrix, where the gain is the order in which memory is walked; for
 // sums along rows of a few elements, where NumPy calls its loop once a row;
-// for writes through an integer index, where NumPy's general indexing
-// machinery is most of a call's cost; and,
+// for gathering by an integer index, where NumPy's loop does not know the
+// size of a row; for writes through an integer index, where NumPy's general
+// indexing machinery is most of a call's cost; and,
 // on ARM64, for float64 adds and subtracts in place, where what decides the
 // speed is which core's cache holds the output, for float64 comparisons,
 // whose NumPy loop is slower than memory, and for float64 `x % c` with a
@@ -78,10 +79,11 @@ typedef enum {
     HK_SEARCHSORTED_F32, HK_SEARCHSORTED_RIGHT_F32,
     HK_FMIN_REDUCE_F64, HK_MAXIMUM_REDUCE_F64, HK_MINIMUM_REDUCE_F64, HK_FMAX_REDUCE_F32, HK_FMIN_REDUCE_F32,
     HK_CUMMAX_F64,
+    HK_NANMEAN_F64, HK_NANVAR_F64,
     // Served through bottleneck's functions, not NumPy's (hook_bottleneck.c).
     HK_NANMEAN_COLS_F64, HK_NANSTD_COLS_F64, HK_NANMIN_COLS_F64, HK_NANMAX_COLS_F64,
     // Built into the binding.
-    HK_CLIP_I64, HK_ROUND_F64, HK_MEDIAN_F64,
+    HK_CLIP_I64, HK_ROUND_F64, HK_MEDIAN_F64, HK_QUANTILE_F64, HK_PERCENTILE_F64, HK_NANMEDIAN_F64,
     HK_CUMSUM_ROWS_F64, HK_CUMPROD_ROWS_F64, HK_CUMMAX_ROWS_F64, HK_CUMFMAX_ROWS_F64,
     HK_ARGMAX_ROWS_F32, HK_ARGMAX_ROWS_F64, HK_ARGMIN_ROWS_F32, HK_ARGMIN_ROWS_F64,
     HK_SORT_ROWS_F64, HK_SORT_ROWS_I64, HK_ARGSORT_ROWS_F64, HK_ARGSORT_ROWS_I64,
@@ -91,6 +93,10 @@ typedef enum {
     HK_SUM_ROWS_F64, HK_SUM_ROWS_F32,
     // x % c on float64 with a number for c, ARM64 only (hook_loop.c).
     HK_REMAINDER_F64,
+    // The gather of a[idx] and np.take, counted by the size of the array's
+    // elements: 4 bytes (float32, int32, uint32) or 8 (float64, int64,
+    // uint64). In hook_index.c.
+    HK_TAKE_32, HK_TAKE_64,
     HK_SCATTER_F64, HK_SCATTER_F32,
     // Not a loop of the binding's own: NumPy's inner loops, called directly
     // for elementwise ufunc calls on small arrays (hook_ufunc.c).
@@ -105,10 +111,10 @@ typedef enum {
     HK_OP_ARGMAX, HK_OP_ARGMIN, HK_OP_CLIP, HK_OP_COMPRESS, HK_OP_MASKFILL,
     HK_OP_NONZERO, HK_OP_CUMSUM, HK_OP_ASTYPE, HK_OP_SUM, HK_OP_COUNT_NONZERO,
     HK_OP_HISTOGRAM, HK_OP_BINCOUNT, HK_OP_ISIN, HK_OP_SEARCHSORTED, HK_OP_INTERP,
-    HK_OP_WHERE, HK_OP_ACCUMULATE, HK_OP_REDUCEAT, HK_OP_ANY, HK_OP_ROUND, HK_OP_MEDIAN,
-    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_SCATTER,
+    HK_OP_WHERE, HK_OP_ACCUMULATE, HK_OP_REDUCEAT, HK_OP_ANY, HK_OP_ROUND, HK_OP_MEDIAN, HK_OP_QUANTILE, HK_OP_PERCENTILE,
+    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_TAKE, HK_OP_NANMEAN, HK_OP_NANVAR, HK_OP_SCATTER,
     // bottleneck's functions: a call counted here was left to bottleneck.
-    HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX,
+    HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX, HK_OP_BN_NANMEDIAN,
     HK_OPERATION_COUNT
 } hk_operation;
 
@@ -706,6 +712,17 @@ void hk_clip_in_place(hk_kernel kernel, void *data, size_t n, double lo, double 
 // being one-dimensional, tests that first. In hook_index.c.
 PyObject *hk_try_compress(PyObject *x, PyObject *mask);
 
+// The rows of `array` that `index` names, as the new array NumPy's `a[idx]`
+// and `np.take(a, idx, axis=0)` return, or with `flat` the elements of the
+// flattened array, as `np.take(a, idx)` returns them: the binding's own
+// gather loop. `array` is a plain C-ordered array of at least one dimension
+// whose elements are integers or floats of 4 or 8 bytes; `index` a plain
+// C-ordered np.intp array of at least one dimension and one element, every
+// one of them from 0 to the row count less one. A negative index, which
+// NumPy wraps, or one out of range, for which it raises, sends the call to
+// NumPy with nothing written to any array the caller holds. In hook_index.c.
+PyObject *hk_try_take(PyObject *array, PyObject *index, bool flat);
+
 // The positions where a contiguous boolean array is True, as the tuple
 // NumPy's nonzero returns: for one dimension the nonzero_bool kernel, and for
 // two (C order) the nonzero_2d_bool kernel. In hook_method.c.
@@ -737,6 +754,15 @@ PyObject *hk_try_round(PyObject *array, PyObject *decimals);
 // zero-dimensional float64 array, as the np.float64 NumPy returns for either,
 // with the loop and the conditions of hk_try_round. In hook_method.c.
 PyObject *hk_try_round_number(double value, PyObject *decimals);
+
+// bottleneck's nanmedian of all `n` doubles at `data`, NaNs left out, into
+// `median`: the bits bottleneck returns, by the selection of np.median, with
+// the interpreter lock released from HK_NOGIL_MIN_N elements. NaN, as
+// bottleneck's, when every element is a NaN. False, with nothing set, for a
+// call that is bottleneck's: n of 0 or of 2^32 or more, no memory for the
+// selection, or a zero in the middle when the numbers hold zeros of both
+// signs. In hook_function.c.
+bool hk_nanmedian_f64(const double *data, size_t n, double *median);
 
 // Set the elements of `x` where `mask` is True to `value`, in place: the
 // maskfill kernels. `x` is contiguous and writable, and `mask` a contiguous

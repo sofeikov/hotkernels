@@ -30,7 +30,7 @@
 
 // The methods that are hooked, as indices into `methods`.
 enum { M_ASTYPE, M_SUM, M_NONZERO, M_CUMSUM, M_SEARCHSORTED, M_ARGMAX, M_ARGMIN, M_CLIP, M_ACCUMULATE, M_REDUCEAT,
-       M_ANY, M_ROUND, M_ARGSORT, M_SORT, M_PUT, M_COUNT };
+       M_ANY, M_ROUND, M_ARGSORT, M_SORT, M_TAKE, M_PUT, M_COUNT };
 
 // The type whose method table holds a hooked method. The ufunc type is reached
 // through NumPy's table of pointers, which is filled only when the module is
@@ -2469,6 +2469,43 @@ static PyObject *method_sort(PyObject *self, PyObject *const *args, Py_ssize_t n
     return ((hk_fast_keywords)(void (*)(void))methods[M_SORT].original)(self, args, nargs, kwnames);
 }
 
+// -------------------------------------------------------------------- take
+
+// a.take(indices, axis=None, out=None, mode='raise'). np.take(a, indices)
+// calls this method with every argument by name, so both arrive here. The
+// gather loop takes the call (see hk_try_take) when `axis` is absent or
+// None, which reads the array flattened in C order, or names the first axis
+// as a Python int (0, or -ndim), which takes whole rows; `out` is absent or
+// None; and `mode` is absent or the string 'raise', under which NumPy wraps
+// a negative index and raises for one out of range, as with a[idx]. 'wrap'
+// and 'clip' are NumPy's, and so is None, which NumPy also reads as 'raise'.
+static HK_NOINLINE PyObject *try_take(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    enum { INDICES, AXIS, OUT, MODE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"indices", "axis", "out", "mode"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) return NULL;
+    if (bound[INDICES] == NULL || !hk_is_absent(bound[OUT])) return NULL;
+    if (bound[MODE] != NULL && !(PyUnicode_CheckExact(bound[MODE]) && hk_text_is(bound[MODE], "raise"))) return NULL;
+    PyObject *axis = bound[AXIS];
+    if (hk_is_absent(axis)) return hk_try_take(self, bound[INDICES], true);
+    if (!PyLong_CheckExact(axis)) return NULL;
+    int overflow = 0;
+    const long value = PyLong_AsLongAndOverflow(axis, &overflow);
+    const long dims = PyArray_NDIM((PyArrayObject *)self);
+    if (overflow != 0 || (value != 0 && value != -dims)) return NULL;
+    return hk_try_take(self, bound[INDICES], false);
+}
+
+// Every call on a plain array that is not taken is counted as left to NumPy.
+static PyObject *method_take(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    if (hk_is_plain_array(self)) {
+        PyObject *result = try_take(self, args, nargs, kwnames);
+        if (result != NULL) return result;
+        hk_pass(HK_OP_TAKE);
+    }
+    return ((hk_fast_keywords)(void (*)(void))methods[M_TAKE].original)(self, args, nargs, kwnames);
+}
+
 // --------------------------------------------------------------------- put
 
 // The values np.put's `mode` may have for the loop to take the call: absent,
@@ -2545,6 +2582,7 @@ static hk_method methods[M_COUNT] = {
     [M_ROUND] = HK_METHOD("round", OWNER_NDARRAY, NULL, METH_VARARGS | METH_KEYWORDS, method_round),
     [M_ARGSORT] = HK_METHOD("argsort", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_argsort),
     [M_SORT] = HK_METHOD("sort", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_sort),
+    [M_TAKE] = HK_METHOD("take", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_take),
     [M_PUT] = HK_METHOD("put", OWNER_NDARRAY, NULL, METH_VARARGS | METH_KEYWORDS, method_put),
 };
 
@@ -2607,6 +2645,7 @@ hk_hook hk_method_hooks[] = {
     {"method.round", method_apply, method_remove, M_ROUND, false},
     {"method.argsort", method_apply, method_remove, M_ARGSORT, false},
     {"method.sort", method_apply, method_remove, M_SORT, false},
+    {"method.take", method_apply, method_remove, M_TAKE, false},
     {"method.put", method_apply, method_remove, M_PUT, false},
     {NULL, NULL, NULL, 0, false},
 };
