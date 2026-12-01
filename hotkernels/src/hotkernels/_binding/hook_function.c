@@ -1926,7 +1926,7 @@ static inline HK_TARGET_KERNEL_LEVEL median_i64xv median_signed_keys(median_i64x
 // no order that is within the first step, and the rest of the scan is the
 // minimum and maximum alone. The last step ends at n and overlaps the one
 // before it, which none of this minds.
-static HK_TARGET_KERNEL_LEVEL bool median_scan(const uint64_t *x, size_t n, median_range *range, bool *in_order,
+static HK_TARGET_KERNEL_LEVEL bool median_scan(const hk_any_u64 *x, size_t n, median_range *range, bool *in_order,
                                                bool *ascending) {
     int64_t first;
     memcpy(&first, x, sizeof first);
@@ -2038,7 +2038,7 @@ static HK_TARGET_KERNEL_LEVEL void median_key_range(const uint64_t *x, size_t n,
 typedef struct {
     // The elements. The array's need not be aligned, so they are read with
     // memcpy, which the compiler turns into plain loads.
-    const uint64_t *elements;
+    const hk_any_u64 *elements;
     // How many.
     size_t count;
     // Whether they are the array's bits rather than keys.
@@ -2283,7 +2283,7 @@ static median_outcome median_select_set(median_source source, median_range range
 // copied gives MEDIAN_CHANGED. Memory: MEDIAN_WAYS * MEDIAN_DIGITS counters,
 // 64 KB, and a buffer as long as the digit that holds the middle, at most
 // eight bytes an element.
-static median_outcome median_select(const uint64_t *x, size_t n, size_t ranks[2], uint64_t keys[2]) {
+static median_outcome median_select(const hk_any_u64 *x, size_t n, size_t ranks[2], uint64_t keys[2]) {
     median_range range;
     bool in_order, ascending;
     if (!median_scan(x, n, &range, &in_order, &ascending)) return MEDIAN_HAS_NAN;
@@ -2333,7 +2333,7 @@ static bool median_raises(double low, double high, double sum, double median) {
 }
 
 // True when one of the `n` doubles at `v` is a negative zero.
-static bool median_has_negative_zero(const double *v, size_t n) {
+static bool median_has_negative_zero(const hk_any_f64 *v, size_t n) {
     for (size_t i = 0; i < n; i++) {
         if (v[i] == 0.0 && signbit(v[i])) return true;
     }
@@ -2346,7 +2346,7 @@ static bool median_has_negative_zero(const double *v, size_t n) {
 // signalling NaN raises the invalid flag in the test; the call is then
 // NumPy's, whose ufuncs clear the flags before they compute. The lock stays
 // held, as the array is short.
-static bool median_middle_by_sort(const double *data, size_t n, double middle[2]) {
+static bool median_middle_by_sort(const hk_any_f64 *data, size_t n, double middle[2]) {
     if (hk_has_nan(data, n)) return false;
     double sorted[MEDIAN_F64_SORT_MAX_N];
     memcpy(sorted, data, n * sizeof sorted[0]);
@@ -2362,12 +2362,12 @@ static bool median_middle_by_sort(const double *data, size_t n, double middle[2]
 // not copied first, and the interpreter lock is released from
 // HK_NOGIL_MIN_N elements: median_select stays inside its own buffers
 // whatever another thread writes to the array meanwhile.
-static bool median_middle_by_select(const double *data, size_t n, double middle[2]) {
+static bool median_middle_by_select(const hk_any_f64 *data, size_t n, double middle[2]) {
     size_t ranks[2] = {(n - 1) / 2, n / 2};
     uint64_t keys[2];
     median_outcome outcome;
     HK_BEGIN_NOGIL(n)
-    outcome = median_select((const uint64_t *)data, n, ranks, keys);
+    outcome = median_select((const hk_any_u64 *)data, n, ranks, keys);
     HK_END_NOGIL
     if (outcome != MEDIAN_SELECTED) return false;
     middle[0] = median_value(keys[0]);
@@ -2382,7 +2382,7 @@ static HK_NOINLINE PyObject *try_median(PyArrayObject *x) {
     const npy_intp n = PyArray_SIZE(x);
     // NumPy warns and answers NaN for an empty array.
     if (n < 1 || n > MEDIAN_F64_MAX_N) return NULL;
-    const double *data = PyArray_DATA(x);
+    const hk_any_f64 *data = PyArray_DATA(x);
     double middle[2];
     const bool found = n <= MEDIAN_F64_SORT_MAX_N ? median_middle_by_sort(data, (size_t)n, middle)
                                                   : median_middle_by_select(data, (size_t)n, middle);
@@ -2684,7 +2684,7 @@ static median_outcome quantile_select_set(median_source source, median_range ran
 // range, and whether the array is in order, when each rank is read from its
 // place. Then quantile_select_set. Memory: 72 KB of work space, and buffers
 // as long as the digits that hold the ranks.
-static median_outcome quantile_select(const uint64_t *x, size_t n, const size_t *ranks, size_t count,
+static median_outcome quantile_select(const hk_any_u64 *x, size_t n, const size_t *ranks, size_t count,
                                       uint64_t *keys) {
     median_range range;
     bool in_order, ascending;
@@ -2706,7 +2706,7 @@ static median_outcome quantile_select(const uint64_t *x, size_t n, const size_t 
 
 // True when the `n` doubles at `x` include a zero of each sign. Integer
 // operations only.
-static bool quantile_has_both_zeros(const uint64_t *x, size_t n) {
+static bool quantile_has_both_zeros(const hk_any_u64 *x, size_t n) {
     bool plus = false, minus = false;
     for (size_t i = 0; i < n; i++) {
         uint64_t bits;
@@ -2967,7 +2967,7 @@ static bool quantile_values_with(const double *data, size_t n, const quantile_q 
     }
     median_outcome outcome;
     HK_BEGIN_NOGIL(n)
-    outcome = quantile_select((const uint64_t *)data, n, ranks, distinct, keys);
+    outcome = quantile_select((const hk_any_u64 *)data, n, ranks, distinct, keys);
     HK_END_NOGIL
     if (outcome != MEDIAN_SELECTED) return false;
     bool zero = false, raises = false;
@@ -2982,7 +2982,7 @@ static bool quantile_values_with(const double *data, size_t n, const quantile_q 
     // loops leave clear; a call passed on leaves the flags to NumPy, whose
     // ufuncs clear them before they compute.
     hk_clear_float_flags();
-    return !raises && !(zero && quantile_has_both_zeros((const uint64_t *)data, n));
+    return !raises && !(zero && quantile_has_both_zeros((const hk_any_u64 *)data, n));
 }
 
 // np.quantile(x, q) or, for `percent`, np.percentile(x, q), with the
@@ -3069,7 +3069,7 @@ static PyObject *call_percentile(HK_VECTORCALL_PARAMETERS) {
 // `out`, which holds n, leaving out the NaNs, and return how many there are.
 // Each key is written to the next free place, which advances only past a
 // number: no branch on the elements, and no write past the element read.
-static HK_TARGET_KERNEL_LEVEL size_t nanmedian_numbers(const uint64_t *x, size_t n, uint64_t *out) {
+static HK_TARGET_KERNEL_LEVEL size_t nanmedian_numbers(const hk_any_u64 *x, size_t n, uint64_t *out) {
     size_t kept = 0;
     for (size_t i = 0; i < n; i++) {
         uint64_t bits;
@@ -3085,7 +3085,7 @@ static HK_TARGET_KERNEL_LEVEL size_t nanmedian_numbers(const uint64_t *x, size_t
 // `x`, which hold a NaN, into `keys`, and their count into `count`: a copy of
 // the numbers' keys, and median_select_set over it. A count of 0 leaves
 // `keys` unset.
-static median_outcome nanmedian_select(const uint64_t *x, size_t n, size_t *count, uint64_t keys[2]) {
+static median_outcome nanmedian_select(const hk_any_u64 *x, size_t n, size_t *count, uint64_t keys[2]) {
     uint64_t *numbers = malloc(n * sizeof *numbers);
     if (numbers == NULL) return MEDIAN_NO_MEMORY;
     const size_t m = nanmedian_numbers(x, n, numbers);
@@ -3110,8 +3110,8 @@ bool hk_nanmedian_f64(const double *data, size_t n, double *median) {
     size_t count = n;
     median_outcome outcome;
     HK_BEGIN_NOGIL(n)
-    outcome = median_select((const uint64_t *)data, n, ranks, keys);
-    if (outcome == MEDIAN_HAS_NAN) outcome = nanmedian_select((const uint64_t *)data, n, &count, keys);
+    outcome = median_select((const hk_any_u64 *)data, n, ranks, keys);
+    if (outcome == MEDIAN_HAS_NAN) outcome = nanmedian_select((const hk_any_u64 *)data, n, &count, keys);
     HK_END_NOGIL
     if (outcome != MEDIAN_SELECTED) return false;
     if (count == 0) {
@@ -3120,7 +3120,7 @@ bool hk_nanmedian_f64(const double *data, size_t n, double *median) {
         return true;
     }
     const double lower = median_value(keys[0]), upper = median_value(keys[1]);
-    if ((lower == 0.0 || upper == 0.0) && quantile_has_both_zeros((const uint64_t *)data, n)) return false;
+    if ((lower == 0.0 || upper == 0.0) && quantile_has_both_zeros((const hk_any_u64 *)data, n)) return false;
     // bottleneck's arithmetic, in its order: the upper middle element plus
     // the largest below it, times 0.5. It raises flags as it pleases and
     // checks none; they are cleared, as the binding leaves them.
