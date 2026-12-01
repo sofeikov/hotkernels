@@ -926,7 +926,7 @@ Each has its own kernel there, written separately: [`np.sum` on float32](#npsum-
 
 ### Stable `argsort`
 
-Kernels from [sort-design.md](sort-design.md), which took them from the applications study: half of a scikit-learn metrics run is `np.argsort(scores, kind="stable")`.
+Kernels from [sort-design.md](sort-design.md), which took them from the applications study: half of a scikit-learn metrics run is `np.argsort(scores, kind="stable")`. The binding also serves `np.sort(x, kind="stable")` with them, by moving the elements through their answer, and each key of `np.lexsort`, by sorting the key gathered through the order the keys before it left ([sort-design.md](sort-design.md#stable-sorts-that-reach-no-argsort)); the kernels are unchanged for it.
 
 #### The operation
 

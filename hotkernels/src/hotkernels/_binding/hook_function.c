@@ -3309,13 +3309,16 @@ static PyObject *call_unique(HK_VECTORCALL_PARAMETERS) {
 // -------------------------------------------------------------------- sort
 
 // np.sort(m, axis=1) on a matrix of a few columns: the rows sorted into a new
-// matrix (hk_try_sort_rows), in one pass from the caller's array. NumPy's own
-// np.sort copies the array and calls the copy's sort method, which the method
-// hook would also take; this saves the copy and the Python wrapper. The
-// parameters are a, axis, kind, order and, by keyword only, stable; `axis`
-// absent is NumPy's default, -1. Anything else, `descending` among it, goes
-// to NumPy uncounted: NumPy's wrapper reaches the method hook, which counts
-// it there once.
+// matrix (hk_try_sort_rows), in one pass from the caller's array; and
+// np.sort(x, kind='stable') on a one-dimensional float64, int64 or uint64
+// array: the argsort kernels (hk_try_sort_stable), with the elements gathered
+// from the binding's copy into the result. NumPy's own np.sort copies the
+// array and calls the copy's sort method, which the method hook would also
+// take; this saves the copy and the Python wrapper. The parameters are a,
+// axis, kind, order and, by keyword only, stable; `axis` absent is NumPy's
+// default, -1. Anything else, `descending` among it, goes to NumPy
+// uncounted: NumPy's wrapper reaches the method hook, which counts it there
+// once.
 static HK_NOINLINE PyObject *try_sort(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     enum { A, AXIS, KIND, ORDER, STABLE, PARAMETERS };
     static const char *const names[PARAMETERS] = {"a", "axis", "kind", "order", "stable"};
@@ -3323,18 +3326,30 @@ static HK_NOINLINE PyObject *try_sort(PyObject *const *args, Py_ssize_t nargs, P
     enum { POSITIONAL = 4 };
     PyObject *bound[PARAMETERS];
     if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, POSITIONAL, bound)) return NULL;
-    NPY_SORTKIND kind;
-    if (bound[A] == NULL || !hk_sort_rows_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE], &kind)) {
-        return NULL;
+    if (bound[A] == NULL) return NULL;
+    PyArrayObject *a = (PyArrayObject *)bound[A];
+    if (PyArray_NDIM(a) == 1) {
+        const hk_sort_keys keys = hk_sort_keys_of(PyArray_TYPE(a));
+        if (keys == HK_KEYS_NONE || !PyArray_ISNOTSWAPPED(a) ||
+            !hk_stable_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE])) {
+            return NULL;
+        }
+        return hk_try_sort_stable(a, keys);
     }
+    NPY_SORTKIND kind;
+    if (!hk_sort_rows_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE], &kind)) return NULL;
     return hk_try_sort_rows(bound[A], kind);
 }
 
 // The array is tested before the arguments are bound: a call on anything but
-// a plain two-dimensional array goes on at the first test.
+// a plain two-dimensional array, or a plain one-dimensional one long enough
+// for the kernels, goes on at the first tests.
 static PyObject *call_sort(HK_VECTORCALL_PARAMETERS) {
     const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
-    if (nargs >= 1 && hk_is_plain_array(args[0]) && PyArray_NDIM((PyArrayObject *)args[0]) == 2) {
+    if (nargs >= 1 && hk_is_plain_array(args[0]) &&
+        (PyArray_NDIM((PyArrayObject *)args[0]) == 2 ||
+         (PyArray_NDIM((PyArrayObject *)args[0]) == 1 &&
+          PyArray_SIZE((PyArrayObject *)args[0]) >= HK_SORT_STABLE_MIN_N))) {
         PyObject *result = try_sort(args, nargs, kwnames);
         if (result != NULL) return result;
     }

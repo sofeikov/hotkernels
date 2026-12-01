@@ -74,6 +74,10 @@ typedef enum {
     HK_WHERE_F64, HK_CUMMAX_I64, HK_CUMFMAX_F64, HK_FMAX_REDUCE_F64, HK_ANY_ROWS_BOOL,
     HK_BINCOUNT_I16, HK_BINCOUNT_I64, HK_UNIQUE_I64,
     HK_ARGSORT_F64, HK_ARGSORT_I64, HK_ARGSORT_U64,
+    // The argsort kernels again, counted apart for the other calls they
+    // serve: np.sort(x, kind='stable') and each key of np.lexsort (sort_stable.c).
+    HK_SORT_STABLE_F64, HK_SORT_STABLE_I64, HK_SORT_STABLE_U64,
+    HK_LEXSORT_F64, HK_LEXSORT_I64, HK_LEXSORT_U64,
     HK_SEARCHSORTED_I64, HK_SEARCHSORTED_RIGHT_I64, HK_ANY_COLS_BOOL, HK_SUM_F32,
     HK_NONZERO_2D_BOOL, HK_SUM_F64, HK_ISIN_I32, HK_COMPRESS_U8, HK_COMPRESS_I16, HK_WHERE_F32,
     HK_SEARCHSORTED_F32, HK_SEARCHSORTED_RIGHT_F32,
@@ -114,7 +118,7 @@ typedef enum {
     HK_OP_NONZERO, HK_OP_CUMSUM, HK_OP_ASTYPE, HK_OP_SUM, HK_OP_COUNT_NONZERO,
     HK_OP_HISTOGRAM, HK_OP_BINCOUNT, HK_OP_ISIN, HK_OP_SEARCHSORTED, HK_OP_INTERP,
     HK_OP_WHERE, HK_OP_ACCUMULATE, HK_OP_REDUCEAT, HK_OP_ANY, HK_OP_ROUND, HK_OP_MEDIAN, HK_OP_QUANTILE, HK_OP_PERCENTILE,
-    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_TAKE, HK_OP_NANMEAN, HK_OP_NANVAR, HK_OP_SCATTER,
+    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_TAKE, HK_OP_NANMEAN, HK_OP_NANVAR, HK_OP_SCATTER, HK_OP_LEXSORT,
     // bottleneck's functions: a call counted here was left to bottleneck.
     HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX, HK_OP_BN_NANMEDIAN,
     HK_OPERATION_COUNT
@@ -682,6 +686,96 @@ int hk_try_sort_rows_in_place(PyObject *array, NPY_SORTKIND kind);
 // array, and for a matrix with more than one such row in eight (and 64
 // more). In sort_rows.c.
 PyObject *hk_try_argsort_rows(PyObject *array, NPY_SORTKIND kind);
+
+// ------------------------------------- stable sorts of 64-bit keys (sort_stable.c)
+
+// The element types the argsort kernels sort: float64, and the 64-bit
+// integers. C's `long` and `long long` are two NumPy types each, and both are
+// 64 bits on the platforms the kernels are built for.
+typedef enum { HK_KEYS_F64, HK_KEYS_I64, HK_KEYS_U64, HK_KEYS_NONE } hk_sort_keys;
+
+// Which kernel sorts elements of NumPy type `type_num`, or HK_KEYS_NONE.
+// Datetimes, whose NaT sorts last, are HK_KEYS_NONE.
+hk_sort_keys hk_sort_keys_of(int type_num);
+
+// Below this many elements np.sort(x, kind='stable') is left to NumPy, which
+// sorts short arrays by insertion. From Python (Apple M1 Pro, NumPy 2.5.5,
+// load average about 14) int64 of the whole range took 1.5 times NumPy's time
+// with the kernel at 64 and 96 elements, 0.89x at 128, level at 160, and
+// 1.11x faster at 192 and 1.4x at 256; float64 was faster from 64 elements.
+// The limit is the argsort's (ARGSORT_MIN_N in hook_method.c). The hooks of
+// np.sort and x.sort test it before they read any argument, so that a short
+// array of the default kind, the common call, passes them at the cost of a
+// few comparisons.
+#define HK_SORT_STABLE_MIN_N 256
+
+// What a look at the order of the keys means for a stable sort of them.
+typedef enum {
+    // The kernel sorts them.
+    HK_STABLE_SORT,
+    // In ascending order: the answer is the keys as they are.
+    HK_STABLE_ASCENDING,
+    // In strictly descending order: no two are equal, and the answer is the
+    // keys in reverse.
+    HK_STABLE_DESCENDING,
+    // Nearly in order one way or the other: NumPy's timsort is quicker.
+    HK_STABLE_LEAVE,
+} hk_stable_plan;
+
+// Look at the order of the `n` contiguous, aligned keys at `data`. An array
+// is tested for descending order only when it is not in ascending order, so
+// one whose elements are all equal is ascending.
+hk_stable_plan hk_stable_look(hk_sort_keys keys, const void *data, npy_intp n);
+
+// True when the kernels are defined for `n` elements (below 2^26).
+bool hk_stable_fits(npy_intp n);
+
+// The memory of one stable sort of `n` keys: four words per element, the
+// keys in the first n and the kernel's output after them. NULL when it cannot
+// be had. Freed with free().
+uint64_t *hk_stable_memory(npy_intp n);
+
+// Copy the `n` elements of a one-dimensional array of 8-byte elements, which
+// lie `stride` bytes apart from `data`, to `copy`. An element may sit at an
+// address that is not a multiple of 8, so each is moved as bytes.
+void hk_stable_copy(uint64_t *copy, const char *data, npy_intp stride, npy_intp n);
+
+// Run the argsort kernel on the `n` keys at the start of `memory`, from
+// hk_stable_memory. Returns where the indices that sort them stably are, in
+// the same memory. Needs no interpreter lock.
+const int64_t *hk_stable_argsort(hk_sort_keys keys, uint64_t *memory, npy_intp n);
+
+// True when the arguments of a sort or argsort of a one-dimensional array,
+// as bound (NULL when not given), ask for a stable sort along its only axis
+// and for nothing else: `axis` absent or the Python int -1 or 0; `order`
+// absent or None; `kind` the string 'stable' or 'mergesort', NumPy's two
+// names for its stable sort, with `stable` absent or None, or `kind` absent
+// or None and `stable` True. NumPy reads only the first letter of `kind`, so
+// 'Stable' and 'm' are stable sorts too; they are rare spellings and are left
+// to it, as is every combination it rejects.
+bool hk_stable_kind(PyObject *axis, PyObject *kind, PyObject *order, PyObject *stable);
+
+// np.sort(x, kind='stable') of a plain one-dimensional array `x` in native
+// byte order whose elements the kernels sort, of any step: the new array
+// NumPy returns, its elements gathered from a copy through the kernel's
+// indices. NULL, with no exception set, when the call is NumPy's: fewer than
+// HK_SORT_STABLE_MIN_N elements, or no memory. An array nearly in order is
+// sorted here by NumPy's own sort, on the copy NumPy's np.sort would make,
+// and counted as left to NumPy.
+PyObject *hk_try_sort_stable(PyArrayObject *x, hk_sort_keys keys);
+
+// x.sort(kind='stable') in place, for the arrays of hk_try_sort_stable that
+// can be written and whose elements do not overlap. Returns 1 when done and
+// 0 when the call is NumPy's, with `x` unchanged.
+int hk_try_sort_stable_in_place(PyArrayObject *x, hk_sort_keys keys);
+
+// One key of np.lexsort: sort the `n` indices `tosort` stably by the keys
+// they point at in the `n` contiguous, aligned, native keys at `v`, as the
+// element type's argsort function for the stable kind does. Returns false,
+// with `tosort` unchanged, when the call is NumPy's: too few or too many
+// elements, no memory, or keys nearly in order. Called with the interpreter
+// lock released; touches no Python object.
+bool hk_lexsort_key(hk_sort_keys keys, const void *v, npy_intp *tosort, npy_intp n);
 
 // The array NumPy's clip returns for `array` clamped to the bounds `lo` and
 // `hi`, as given by the caller: the clip kernels, or for int64 the binding's
