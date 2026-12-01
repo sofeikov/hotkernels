@@ -774,7 +774,7 @@ typedef uint64_t bincount_u64x4 __attribute__((vector_size(32)));
 // maximum (umax) per eight; fewer than 64 are read one at a time. About
 // 0.014 ns per element in the first-level cache, where the x86-64 code took
 // 0.023 (Apple M1 Pro).
-static uint64_t bincount_top_i16(const int16_t *x, size_t n) {
+static uint64_t bincount_top_i16(const hk_any_i16 *x, size_t n) {
     const size_t step = BINCOUNT_NEON_STEP_BYTES / sizeof(int16_t);
     uint16_t largest = 0;
     if (n < step) {
@@ -804,7 +804,7 @@ static uint64_t bincount_top_i16(const int16_t *x, size_t n) {
 // meets rarely, the elements are read again one at a time. A step is 16
 // elements; fewer are read one at a time. About 0.059 ns per element in the
 // first-level cache (Apple M1 Pro).
-static uint64_t bincount_top_i64(const int64_t *x, size_t n) {
+static uint64_t bincount_top_i64(const hk_any_i64 *x, size_t n) {
     const size_t step = BINCOUNT_NEON_STEP_BYTES / sizeof(int64_t);
     if (n >= step) {
         uint32x4_t top[BINCOUNT_NEON_VECTORS];
@@ -835,7 +835,7 @@ static uint64_t bincount_top_i64(const int64_t *x, size_t n) {
 // No branch on the data. The vectors are loaded with memcpy, which the
 // compiler turns into unaligned loads, and the maximum is a compare and a
 // select, which it turns into vpmaxuw.
-static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i16(const int16_t *x, size_t n) {
+static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i16(const hk_any_i16 *x, size_t n) {
     const size_t step = BINCOUNT_SCAN_STEP_BYTES / sizeof(int16_t);
     bincount_u16x16 top[BINCOUNT_SCAN_VECTORS] = {{0}};
     size_t i = 0;
@@ -860,7 +860,7 @@ static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i16(const int16_t *x, size_t
 // As bincount_top_i16 for int64 elements: a negative one reads as 2^63 or
 // more. AVX2 has no 64-bit maximum: the compiler makes a signed compare of
 // the elements with their top bit flipped, and a blend.
-static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i64(const int64_t *x, size_t n) {
+static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i64(const hk_any_i64 *x, size_t n) {
     const size_t step = BINCOUNT_SCAN_STEP_BYTES / sizeof(int64_t);
     bincount_u64x4 top[BINCOUNT_SCAN_VECTORS] = {{0}};
     size_t i = 0;
