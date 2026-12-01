@@ -201,6 +201,23 @@ extern bool hk_inexact;
 // buffer comes from malloc.
 #define HK_STACK_SCRATCH_BYTES 2048
 
+// Elements that may sit at any address. NumPy allows an array whose elements
+// are not aligned to their size (a view at an odd byte offset), and most
+// hooks take one, as the kernels accept any address. In C a load or store
+// through a `double *` that is not aligned to 8 bytes is undefined, and so is
+// a memcpy from one: a compiler may assume the alignment, as GCC does when it
+// steps a loop to an aligned address before its vector loads, and on x86-64
+// such a load faults. A pointer to one of these types tells the compiler the
+// alignment is one byte, so a loop over a NumPy array's data reads through
+// it. On ARM64 and x86-64 the loads are the same instructions either way.
+// UndefinedBehaviorSanitizer found the loops that did not (issue 274).
+typedef double hk_any_f64 __attribute__((aligned(1)));
+typedef float hk_any_f32 __attribute__((aligned(1)));
+typedef int64_t hk_any_i64 __attribute__((aligned(1)));
+typedef uint64_t hk_any_u64 __attribute__((aligned(1)));
+typedef int16_t hk_any_i16 __attribute__((aligned(1)));
+typedef npy_intp hk_any_intp __attribute__((aligned(1)));
+
 // The ndarray type. NumPy's headers reach it through a table of pointers; it
 // is kept here so that the test made on every hooked call is one comparison.
 extern PyTypeObject *hk_ndarray_type;
@@ -295,7 +312,7 @@ static inline bool hk_mask_is_clean(const uint8_t *mask, size_t n) {
 // True when any of the `n` doubles at `values` is a NaN. A NaN is the only
 // value that differs from itself, and OR-ing the comparisons leaves a loop the
 // compiler turns into vector code: about 0.13 ns per element.
-static inline bool hk_has_nan(const double *values, size_t n) {
+static inline bool hk_has_nan(const hk_any_f64 *values, size_t n) {
     bool seen = false;
     for (size_t i = 0; i < n; i++) seen |= values[i] != values[i];
     return seen;
@@ -346,7 +363,7 @@ static inline bool hk_has_nan(const double *values, size_t n) {
 // gather them: of the high 32-bit words of four elements, then of the high
 // halves of those. Three instructions per eight elements, where a test of the
 // whole 64 bits takes at least two per two.
-static inline void hk_top_halves(const double *x, uint16x8_t top[4]) {
+static inline void hk_top_halves(const hk_any_f64 *x, uint16x8_t top[4]) {
     for (int k = 0; k < 4; k++) {
         const uint32x4_t a = vreinterpretq_u32_f64(vld1q_f64(x + 8 * k));
         const uint32x4_t b = vreinterpretq_u32_f64(vld1q_f64(x + 8 * k + 2));
@@ -358,7 +375,7 @@ static inline void hk_top_halves(const double *x, uint16x8_t top[4]) {
 
 // The test of every element, the loop of the x86-64 version below: true when
 // one of the `n` doubles at `values` is a signalling NaN.
-static inline bool hk_signalling_nan_scan(const double *values, size_t n) {
+static inline bool hk_signalling_nan_scan(const hk_any_f64 *values, size_t n) {
     // The quiet bit of a NaN.
     const uint64_t quiet = 0x0008000000000000ULL;
     uint64_t clear = 0;
@@ -378,7 +395,7 @@ static inline bool hk_signalling_nan_scan(const double *values, size_t n) {
 // takes exactly those, wrapping, below 0x10. A quiet NaN gives 0x10 to 0x1e,
 // and every number but an infinity more. Integer instructions only: no
 // floating-point flag is raised here.
-static inline bool hk_block_may_signal(const double *x) {
+static inline bool hk_block_may_signal(const hk_any_f64 *x) {
     // Added to the shifted top halfword: wraps the range of a signalling NaN
     // and an infinity to the bottom.
     const uint16x8_t bias = vdupq_n_u16(0x20);
@@ -401,7 +418,7 @@ static inline bool hk_block_may_signal(const double *x) {
 // and every signalling NaN is in a block it tests. About 0.062 ns per element
 // in the first-level cache, where the test of every element took 0.156, and
 // 0.097 from the second-level cache, where it took 0.156 (Apple M1 Pro).
-static inline bool hk_has_signalling_nan(const double *values, size_t n) {
+static inline bool hk_has_signalling_nan(const hk_any_f64 *values, size_t n) {
     if (n < HK_GUARD_BLOCK) return hk_signalling_nan_scan(values, n);
     for (size_t i = 0;; i += HK_GUARD_BLOCK) {
         if (i > n - HK_GUARD_BLOCK) i = n - HK_GUARD_BLOCK;
@@ -411,7 +428,7 @@ static inline bool hk_has_signalling_nan(const double *values, size_t n) {
 }
 
 #else
-static inline HK_TARGET_KERNEL_LEVEL bool hk_has_signalling_nan(const double *values, size_t n) {
+static inline HK_TARGET_KERNEL_LEVEL bool hk_has_signalling_nan(const hk_any_f64 *values, size_t n) {
     // The quiet bit of a NaN.
     const uint64_t quiet = 0x0008000000000000ULL;
     uint64_t clear = 0;
