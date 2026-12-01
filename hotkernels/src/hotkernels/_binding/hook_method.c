@@ -134,10 +134,27 @@ static PyObject *method_astype(PyObject *self, PyObject *const *args, Py_ssize_t
 
 // --------------------------------------------------------------------- sum
 
-// x.sum() with no arguments.
+// x.sum(axis, dtype, out) with `axis` the last axis and `dtype` and `out`
+// absent or None, by position or by keyword: hk_try_sum_rows. The method's
+// other parameters, keepdims, initial and where, given at all, leave the
+// call to NumPy.
+static HK_NOINLINE PyObject *try_sum_rows_method(PyObject *self, PyObject *const *args, Py_ssize_t nargs,
+                                                 PyObject *kwnames) {
+    enum { AXIS, DTYPE, OUT, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"axis", "dtype", "out"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) return NULL;
+    if (bound[AXIS] == NULL || !hk_is_absent(bound[DTYPE]) || !hk_is_absent(bound[OUT])) return NULL;
+    return hk_try_sum_rows(self, bound[AXIS]);
+}
+
+// x.sum() with no arguments, and x.sum(axis=-1) along short rows.
 static PyObject *method_sum(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     if (nargs == 0 && kwnames == NULL) {
         PyObject *result = hk_try_sum(self);
+        if (result != NULL) return result;
+    } else if (hk_is_plain_array(self)) {
+        PyObject *result = try_sum_rows_method(self, args, nargs, kwnames);
         if (result != NULL) return result;
     }
     hk_pass(HK_OP_SUM);
@@ -457,29 +474,33 @@ static PyObject *method_cumsum(PyObject *self, PyObject *args, PyObject *kwargs)
 
 // ------------------------------------------------------------ searchsorted
 
-// Choose the kernel for a search of `a`, which is float64 or int64, from the
-// `side` argument: absent or 'left' gives the left kernel of that element
-// type, 'right' the right one. Returns HK_KERNEL_COUNT for anything else,
-// including a subclass of str, which is left for NumPy to judge.
+// Choose the kernel for a search of `a`, which is float64, float32 or int64,
+// from the `side` argument: absent or 'left' gives the left kernel of that
+// element type, 'right' the right one. Returns HK_KERNEL_COUNT for anything
+// else, including a subclass of str, which is left for NumPy to judge.
 static hk_kernel search_kernel(PyArrayObject *a, PyObject *side) {
-    const bool integers = PyArray_TYPE(a) == NPY_INT64;
+    const int type = PyArray_TYPE(a);
     if (side == NULL || (PyUnicode_CheckExact(side) && hk_text_is(side, "left"))) {
-        return integers ? HK_SEARCHSORTED_I64 : HK_SEARCHSORTED_F64;
+        return type == NPY_INT64 ? HK_SEARCHSORTED_I64 : type == NPY_FLOAT ? HK_SEARCHSORTED_F32 : HK_SEARCHSORTED_F64;
     }
     if (PyUnicode_CheckExact(side) && hk_text_is(side, "right")) {
-        return integers ? HK_SEARCHSORTED_RIGHT_I64 : HK_SEARCHSORTED_RIGHT_F64;
+        return type == NPY_INT64   ? HK_SEARCHSORTED_RIGHT_I64
+               : type == NPY_FLOAT ? HK_SEARCHSORTED_RIGHT_F32
+                                   : HK_SEARCHSORTED_RIGHT_F64;
     }
     return HK_KERNEL_COUNT;
 }
 
-// Run one of the four search kernels, which have one signature but for the
-// element type: `a` holds n sorted elements and `v` the needles, both float64
-// for the float64 kernels and both int64 for the int64 ones; `out` gets one
-// position per needle.
+// Run one of the six search kernels, which have one signature but for the
+// element type: `a` holds n sorted elements and `v` the needles, both of the
+// kernel's element type (float64, float32 or int64); `out` gets one position
+// per needle.
 static void run_search(hk_kernel kernel, const void *a, const void *v, int64_t *out, size_t n, size_t needles) {
     switch (kernel) {
     case HK_SEARCHSORTED_F64: searchsorted_f64(a, v, out, n, needles); break;
     case HK_SEARCHSORTED_RIGHT_F64: searchsorted_right_f64(a, v, out, n, needles); break;
+    case HK_SEARCHSORTED_F32: searchsorted_f32(a, v, out, n, needles); break;
+    case HK_SEARCHSORTED_RIGHT_F32: searchsorted_right_f32(a, v, out, n, needles); break;
     case HK_SEARCHSORTED_I64: searchsorted_i64(a, v, out, n, needles); break;
     default: searchsorted_right_i64(a, v, out, n, needles); break;
     }
@@ -490,15 +511,23 @@ static void run_search(hk_kernel kernel, const void *a, const void *v, int64_t *
 // np.intp scalar. Returns NULL with no exception set if `needle` is not a
 // number the kernel's element type holds as NumPy would convert it: for
 // float64 a Python float, or a Python int a double holds exactly; for int64
-// an np.int64, or a Python int that fits int64.
+// an np.int64, or a Python int that fits int64; for float32 an np.float32
+// only. A Python float or int against a float32 array is NumPy's: it finds
+// float64 as the common type and converts the whole array to it, so the
+// comparison is made in float64, and the conversion of a signalling NaN in
+// the array would warn.
 static PyObject *searchsorted_scalar(PyArrayObject *a, PyObject *needle, hk_kernel kernel) {
-    // The needle's eight bytes, as the element type of `a`.
+    // The needle's bytes, as the element type of `a`.
     union {
         double f64;
+        float f32;
         int64_t i64;
     } value;
     if (PyArray_TYPE(a) == NPY_INT64) {
         if (!hk_as_int64(needle, &value.i64)) return NULL;
+    } else if (PyArray_TYPE(a) == NPY_FLOAT) {
+        if (!Py_IS_TYPE(needle, &PyFloat32ArrType_Type)) return NULL;
+        value.f32 = PyArrayScalar_VAL(needle, Float32);
     } else if (!hk_as_exact_double(needle, &value.f64)) {
         return NULL;
     }
@@ -572,9 +601,11 @@ static PyObject *searchsorted_f32_needles(PyArrayObject *a, PyArrayObject *v, hk
     return result;
 }
 
-// a.searchsorted(v) for a one-dimensional contiguous float64 or int64 array
-// `a` and needles of the same element type: a contiguous array of any shape,
-// whose shape the result takes, or one number (see searchsorted_scalar).
+// a.searchsorted(v) for a one-dimensional contiguous float64, float32 or
+// int64 array `a` and needles of the same element type: a contiguous array of
+// any shape, whose shape the result takes, or one number (see
+// searchsorted_scalar). float32 has kernels of its own, which compare in
+// float32 as NumPy does for float32 needles: no argument is converted.
 // A float64 array also takes a contiguous float32 array of needles of any
 // shape (see searchsorted_f32_needles).
 // `side` must be absent, 'left' or 'right'; each side has its own kernel.
@@ -627,7 +658,7 @@ static HK_NOINLINE PyObject *try_searchsorted(PyObject *self, PyObject *const *a
 // The array's type is tested before the arguments are looked at: most calls
 // are for another element type, and rejecting those must cost almost nothing.
 static PyObject *method_searchsorted(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-    if (hk_is_flat_1d(self, NPY_DOUBLE) || hk_is_flat_1d(self, NPY_INT64)) {
+    if (hk_is_flat_1d(self, NPY_DOUBLE) || hk_is_flat_1d(self, NPY_INT64) || hk_is_flat_1d(self, NPY_FLOAT)) {
         PyObject *result = try_searchsorted(self, args, nargs, kwnames);
         if (result != NULL) return result;
     }
