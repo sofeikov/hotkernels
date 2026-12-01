@@ -38,6 +38,7 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "multiply_inplace_f64", "divide_inplace_f64",
     "less_f64", "less_equal_f64", "greater_f64", "greater_equal_f64", "equal_f64", "not_equal_f64",
     "sum_rows_f64", "sum_rows_f32",
+    "remainder_f64",
     "ufunc_lane",
 };
 
