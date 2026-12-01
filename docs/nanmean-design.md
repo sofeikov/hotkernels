@@ -33,7 +33,7 @@ So the result depends only on the order of the elements in memory, and a kernel 
 - **An emulation in Python** of the steps above, the pairwise sum written out, against `np.nanmean`, `np.nanvar` and `np.nanstd` with `ddof` 0, 1 and 2: 600 random arrays of 1 to 4,096 elements, NaN shares of 0 to 90%, negative zeros in a fifth of them, one-dimensional and as C- and F-ordered matrices and C-ordered arrays of three dimensions. Every result equal in its bits; the only differences were the calls without a degree of freedom, where NumPy writes NaN, as above.
 - **The judge,** with NumPy as the oracle (`kernels/nanmean_f64/spec.py`, `kernels/nanvar_f64/spec.py`): every size to 65 and powers of two and their neighbours to 4,194,305, the judge's value classes, and five classes of the specs' own (nine NaNs in ten; NaNs of several signs, payloads and quietness; zeros of both signs and NaN; values offset by 10^6 with a NaN in five; runs of 37 NaNs); `ddof` 0, 1, 2, -1 and 10^8 for the variance. 22,228 and 36,108 cases, all passing, for both the naive C and the ARM64 assembly.
 - **A differential test** of the installed package against NumPy, `np.nanmean`, `np.nanvar` and `np.nanstd(ddof=1)` on every n from 1 to 3,000 and 300 random n up to 3,000,000, at random element offsets, NaN shares of 0 to 95% and negative zeros: bits and types equal everywhere.
-- **`delivery check`**, 16,904 cases of the three calls with and without hotkernels, below.
+- **`delivery check`**: 16,904 cases of the three calls with and without hotkernels, of 561,388 in all after merging `main`, every one passing.
 
 ## What is served
 

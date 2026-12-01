@@ -1,0 +1,23 @@
+{# The report of `delivery history --fusion`: one block per series, one line per recorded run of the fusion corpus. #}
+{% if not blocks or not blocks | selectattr("lines") | list %}
+No fusion runs of {{ machine }} on {{ ref }}.{{ " Machines with runs: " ~ machines | join(", ") if machines else "" }}
+{% else %}
+Fusion runs of {{ machine }}, from {{ ref }}, in the order they ran. Each figure is NumPy's time over the time
+under hotkernels.install(), eagerly (installed) or lazily with fusion (fused), both from the same run.
+Marks: break = Python, NumPy, a library or the set of programs changed, so the line before is not comparable;
+busy = load average above {{ busy_load }}; manual or backfill = not a nightly run.
+{% for block in blocks %}
+
+{% if block.program %}
+{{ block.program }}
+{% else %}
+Headline: geometric mean over the programs
+{% endif %}
+  {{ "run (UTC)" | ljust(18) }}{{ "commit" | ljust(9) }}{{ "NumPy" | ljust(8) }}{{ "installed" | rjust(10) }}{{ "fused" | rjust(9) }}  marks
+{% for line in block.lines %}
+  {{ line.recorded_at | ljust(18) }}{{ line.commit | ljust(9) }}{{ line.numpy | ljust(8) }}{{ line.installed | times | rjust(10) }}{{ (line.fused | times if line.fused else "-") | rjust(9) }}  {{ line.marks | join(", ") }}
+{% else %}
+  no run timed it
+{% endfor %}
+{% endfor %}
+{% endif %}
