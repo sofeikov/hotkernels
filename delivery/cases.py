@@ -7951,6 +7951,20 @@ _UNIQUE_STARTS: dict[str, Callable[[int], int]] = {
     "int64 min": lambda width: _INT64_MIN,
     "int64 max": lambda width: _INT64_MAX - width + 1,
 }
+# The kernels of np.unique with flags: the counts, taken for every flag, and
+# the inverse, which runs as well when the inverse is asked for. A case
+# expects the second for a call that asks for the inverse.
+UNIQUE_COUNTS = "unique_counts_i64"
+UNIQUE_INVERSE = "unique_inverse_i64"
+# The calls swept over every range and value class: the plain call, the
+# counts alone, and every part at once, each with the kernel that must take
+# it on a narrow range.
+_UNIQUE_SWEEP: tuple[tuple[str, Callable, str], ...] = (
+    ("np.unique(x)", np.unique, "unique_i64"),
+    ("np.unique(x, return_counts=True)", partial(np.unique, return_counts=True), UNIQUE_COUNTS),
+    ("np.unique(x, True, True, True)",
+     partial(np.unique, return_index=True, return_inverse=True, return_counts=True), UNIQUE_INVERSE),
+)
 # Element types next to int64 that np.unique accepts and that have no kernel.
 _UNIQUE_NEIGHBOURS = ("i32", "u64", "u8", "i16", "bool", "f64")
 # Layouts that reach the kernel: plain arrays, and arrays the binding copies
@@ -7978,23 +7992,26 @@ def _unique_takes(x: np.ndarray) -> bool:
     return int(x.max()) - int(x.min()) < max(x.size, UNIQUE_FREE_SPAN)
 
 
-def _unique_expect(dtype: str, variant: Variant, x: np.ndarray) -> str | None:
-    """Return the kernel for `np.unique` on `x` laid out as `variant`, or None or ANY.
+def _unique_expect(dtype: str, variant: Variant, x: np.ndarray, kernel: str) -> str | None:
+    """Return the kernel for a call of `np.unique` on `x` laid out as `variant`, or None or ANY.
 
     Args:
         dtype: Element type as a spec name.
         variant: How the array is laid out.
         x: The array's values, contiguous.
+        kernel: The kernel that takes the call on a narrow range: unique_i64
+            for the plain call, UNIQUE_COUNTS or UNIQUE_INVERSE for one with
+            flags.
 
     Returns:
-        "unique_i64", None when NumPy must answer, or ANY for a masked array.
+        `kernel`, None when NumPy must answer, or ANY for a masked array.
     """
     if not variant.predictable:
         return ANY
     if dtype != "i64" or not (variant.plain or variant.name in _UNIQUE_COPIED):
         return None
     built = variant.build(x)
-    return "unique_i64" if _unique_takes(np.asarray(built)) else None
+    return kernel if _unique_takes(np.asarray(built)) else None
 
 
 def _labels(n: int, width: int, start: int) -> np.ndarray:
@@ -8015,72 +8032,96 @@ def _labels(n: int, width: int, start: int) -> np.ndarray:
 
 
 def _unique_range_cases() -> Iterator[Case]:
-    """Yield np.unique(x) on int64 values of each range width and start, at every size of UNIQUE_SIZES.
+    """Yield the calls of _UNIQUE_SWEEP on int64 values of each range width and start, at every size of UNIQUE_SIZES.
 
     Yields:
         The cases, each taken when its range is narrow enough.
     """
-    for n, (width_name, width_of), (start_name, start_of) in itertools.product(
-            UNIQUE_SIZES, _UNIQUE_WIDTHS.items(), _UNIQUE_STARTS.items()):
+    for n, (width_name, width_of), (start_name, start_of), (text, call, kernel) in itertools.product(
+            UNIQUE_SIZES, _UNIQUE_WIDTHS.items(), _UNIQUE_STARTS.items(), _UNIQUE_SWEEP):
         width = width_of(n)
         maker = partial(_labels, n, width, start_of(width))
-        yield Case("unique", f"np.unique(x) i64 n={n} width={width_name} from={start_name}", partial(_made, maker),
-                   np.unique, "unique_i64" if _unique_takes(maker()) else None)
+        yield Case("unique", f"{text} i64 n={n} width={width_name} from={start_name}", partial(_made, maker),
+                   call, kernel if _unique_takes(maker()) else None)
 
 
 def _unique_value_cases() -> Iterator[Case]:
-    """Yield np.unique(x) on every value class of the judge, and of the kernel's spec, at every size.
+    """Yield the calls of _UNIQUE_SWEEP on every value class of the judge, and of the kernel's spec, at every size.
 
     Yields:
         The cases. Most of the judge's integer classes are spread over the
         whole of int64 and are NumPy's after the scan.
     """
-    for _, _, label, maker in value_arrays("i64"):
-        yield Case("unique", f"np.unique(x) i64 {label}", partial(_made, maker), np.unique,
-                   "unique_i64" if _unique_takes(maker()) else None)
+    for (_, _, label, maker), (text, call, kernel) in itertools.product(value_arrays("i64"), _UNIQUE_SWEEP):
+        yield Case("unique", f"{text} i64 {label}", partial(_made, maker), call,
+                   kernel if _unique_takes(maker()) else None)
     own = spec("unique_i64").args[0].classes
-    for (cls, build), n in itertools.product(own.items(), VALUE_SIZES):
+    for (cls, build), n, (text, call, kernel) in itertools.product(own.items(), VALUE_SIZES, _UNIQUE_SWEEP):
         maker = partial(_spec_class, build, "i64", n)
-        yield Case("unique", f"np.unique(x) i64 n={n} x={cls}", partial(_made, maker), np.unique,
-                   "unique_i64" if _unique_takes(maker()) else None)
+        yield Case("unique", f"{text} i64 n={n} x={cls}", partial(_made, maker), call,
+                   kernel if _unique_takes(maker()) else None)
 
 
-def _unique_spellings() -> tuple[Spelling, ...]:
+def _unique_spellings() -> tuple[tuple[Spelling, str | None], ...]:
     """Return the spellings of np.unique: the ones the binding takes, and the ones that are NumPy's.
 
     Returns:
-        The spellings. TAKES ones are the plain call written in the ways
-        NumPy 2.3 to 2.5 accept it; NEVER ones ask for something else, or
-        give a flag NumPy treats as false that is not False itself.
+        The spellings, each with the kernel that must take it on a narrow
+        range, or None for a NEVER one. TAKES ones are the call written in
+        the ways NumPy 2.3 to 2.5 accept it, with each flag absent, True or
+        False, and the array API's functions that call np.unique by name;
+        NEVER ones ask for something else, or give a flag NumPy reads as
+        true or false that is not True or False itself.
     """
+    plain = "unique_i64"
     return (
-        Spelling("np.unique(x)", np.unique),
-        Spelling("np.unique(ar=x)", lambda x: np.unique(ar=x)),
-        Spelling("np.unique(x, False, False, False)", lambda x: np.unique(x, False, False, False)),
-        Spelling("np.unique(x, False, False, False, None)", lambda x: np.unique(x, False, False, False, None)),
-        Spelling("np.unique(x, return_index=False, return_inverse=False, return_counts=False)",
-                 lambda x: np.unique(x, return_index=False, return_inverse=False, return_counts=False)),
-        Spelling("np.unique(x, axis=None)", lambda x: np.unique(x, axis=None)),
-        Spelling("np.unique(x, equal_nan=False)", lambda x: np.unique(x, equal_nan=False)),
-        Spelling("np.unique(x, equal_nan=True)", lambda x: np.unique(x, equal_nan=True)),
-        Spelling("np.unique(x, sorted=True)", lambda x: np.unique(x, sorted=True)),
-        Spelling("np.unique(x, return_counts=True)", lambda x: np.unique(x, return_counts=True), NEVER),
-        Spelling("np.unique(x, return_inverse=True)", lambda x: np.unique(x, return_inverse=True), NEVER),
-        Spelling("np.unique(x, return_index=True)", lambda x: np.unique(x, return_index=True), NEVER),
-        Spelling("np.unique(x, True, True, True)", lambda x: np.unique(x, True, True, True), NEVER),
-        Spelling("np.unique(x, return_counts=0)", lambda x: np.unique(x, return_counts=0), NEVER),
-        Spelling("np.unique(x, return_counts=None)", lambda x: np.unique(x, return_counts=None), NEVER),
-        Spelling("np.unique(x, axis=0)", lambda x: np.unique(x, axis=0), NEVER),
-        Spelling("np.unique(x, axis=-1)", lambda x: np.unique(x, axis=-1), NEVER),
-        Spelling("np.unique(x, sorted=False)", lambda x: np.unique(x, sorted=False), NEVER),
-        Spelling("np.unique(x, equal_nan=0)", lambda x: np.unique(x, equal_nan=0), NEVER),
-        Spelling("np.unique(x, False, False, False, None, True)",
-                 lambda x: np.unique(x, False, False, False, None, True), NEVER),
-        Spelling("np.unique(x, bogus=1)", lambda x: np.unique(x, bogus=1), NEVER),
-        Spelling("np.unique()", lambda x: np.unique(), NEVER),
-        Spelling("np.unique_values(x)", np.unique_values, NEVER),
-        Spelling("np.unique_counts(x)", np.unique_counts, NEVER),
-        Spelling("np.unique_inverse(x)", np.unique_inverse, NEVER),
+        (Spelling("np.unique(x)", np.unique), plain),
+        (Spelling("np.unique(ar=x)", lambda x: np.unique(ar=x)), plain),
+        (Spelling("np.unique(x, False, False, False)", lambda x: np.unique(x, False, False, False)), plain),
+        (Spelling("np.unique(x, False, False, False, None)", lambda x: np.unique(x, False, False, False, None)),
+         plain),
+        (Spelling("np.unique(x, return_index=False, return_inverse=False, return_counts=False)",
+                  lambda x: np.unique(x, return_index=False, return_inverse=False, return_counts=False)), plain),
+        (Spelling("np.unique(x, axis=None)", lambda x: np.unique(x, axis=None)), plain),
+        (Spelling("np.unique(x, equal_nan=False)", lambda x: np.unique(x, equal_nan=False)), plain),
+        (Spelling("np.unique(x, equal_nan=True)", lambda x: np.unique(x, equal_nan=True)), plain),
+        (Spelling("np.unique(x, sorted=True)", lambda x: np.unique(x, sorted=True)), plain),
+        (Spelling("np.unique(x, return_counts=True)", lambda x: np.unique(x, return_counts=True)), UNIQUE_COUNTS),
+        (Spelling("np.unique(x, return_inverse=True)", lambda x: np.unique(x, return_inverse=True)),
+         UNIQUE_INVERSE),
+        (Spelling("np.unique(x, return_index=True)", lambda x: np.unique(x, return_index=True)), UNIQUE_COUNTS),
+        (Spelling("np.unique(x, True, True, True)", lambda x: np.unique(x, True, True, True)), UNIQUE_INVERSE),
+        (Spelling("np.unique(x, False, True, False, None)", lambda x: np.unique(x, False, True, False, None)),
+         UNIQUE_INVERSE),
+        (Spelling("np.unique(x, return_index=True, return_inverse=True)",
+                  lambda x: np.unique(x, return_index=True, return_inverse=True)), UNIQUE_INVERSE),
+        (Spelling("np.unique(x, return_index=True, return_counts=True)",
+                  lambda x: np.unique(x, return_index=True, return_counts=True)), UNIQUE_COUNTS),
+        (Spelling("np.unique(x, return_inverse=True, return_counts=True, equal_nan=False)",
+                  lambda x: np.unique(x, return_inverse=True, return_counts=True, equal_nan=False)), UNIQUE_INVERSE),
+        (Spelling("np.unique(x, return_counts=True, sorted=True)",
+                  lambda x: np.unique(x, return_counts=True, sorted=True)), UNIQUE_COUNTS),
+        (Spelling("np.unique_counts(x)", np.unique_counts), UNIQUE_COUNTS),
+        (Spelling("np.unique_inverse(x)", np.unique_inverse), UNIQUE_INVERSE),
+        (Spelling("np.unique_all(x)", np.unique_all), UNIQUE_INVERSE),
+        (Spelling("np.unique(x, return_counts=0)", lambda x: np.unique(x, return_counts=0), NEVER), None),
+        (Spelling("np.unique(x, return_counts=None)", lambda x: np.unique(x, return_counts=None), NEVER), None),
+        (Spelling("np.unique(x, return_inverse=1)", lambda x: np.unique(x, return_inverse=1), NEVER), None),
+        (Spelling("np.unique(x, return_index=np.True_)", lambda x: np.unique(x, return_index=np.True_), NEVER),
+         None),
+        (Spelling("np.unique(x, return_inverse=True, axis=0)",
+                  lambda x: np.unique(x, return_inverse=True, axis=0), NEVER), None),
+        (Spelling("np.unique(x, return_counts=True, sorted=False)",
+                  lambda x: np.unique(x, return_counts=True, sorted=False), NEVER), None),
+        (Spelling("np.unique(x, axis=0)", lambda x: np.unique(x, axis=0), NEVER), None),
+        (Spelling("np.unique(x, axis=-1)", lambda x: np.unique(x, axis=-1), NEVER), None),
+        (Spelling("np.unique(x, sorted=False)", lambda x: np.unique(x, sorted=False), NEVER), None),
+        (Spelling("np.unique(x, equal_nan=0)", lambda x: np.unique(x, equal_nan=0), NEVER), None),
+        (Spelling("np.unique(x, False, False, False, None, True)",
+                  lambda x: np.unique(x, False, False, False, None, True), NEVER), None),
+        (Spelling("np.unique(x, bogus=1)", lambda x: np.unique(x, bogus=1), NEVER), None),
+        (Spelling("np.unique()", lambda x: np.unique(), NEVER), None),
+        (Spelling("np.unique_values(x)", np.unique_values, NEVER), None),
     )
 
 
@@ -8097,13 +8138,13 @@ def _unique_layout_cases() -> Iterator[Case]:
     """
     spellings = _unique_spellings()
     for dtype in ("i64", *_UNIQUE_NEIGHBOURS):
-        for n, spelling in itertools.product(LAYOUT_SIZES, spellings):
+        for n, (spelling, kernel) in itertools.product(LAYOUT_SIZES, spellings):
             maker = partial(_ten_labels, dtype, n)
             for variant in variants_for(dtype, n):
-                expect = _unique_expect(dtype, variant, maker()) if spelling.kind == TAKES else None
+                expect = _unique_expect(dtype, variant, maker(), kernel) if spelling.kind == TAKES else None
                 yield Case("unique", f"{spelling.text} {dtype} n={n} x=0..9 layout={variant.name}",
                            partial(_unique_variant, maker, variant), spelling.call, expect)
-        for spelling in spellings:
+        for spelling, _ in spellings:
             yield Case("unique", f"{spelling.text} {dtype} n=0", partial(_built, dtype, 0, CONTIGUOUS),
                        spelling.call, None)
     for n in LAYOUT_SIZES:
@@ -8120,9 +8161,10 @@ def _ten_labels(dtype: str, n: int) -> np.ndarray:
 def unique_cases() -> Iterator[Case]:
     """Yield the cases of `np.unique`.
 
-    The function hook takes the plain call on an int64 ndarray of any layout
-    with at least one element and a narrow range; see the binding's
-    try_unique. Everything else is NumPy's.
+    The function hook takes the call on an int64 ndarray of any layout with
+    at least one element and a narrow range, with each of return_index,
+    return_inverse and return_counts absent, True or False; see the
+    binding's try_unique. Everything else is NumPy's.
     """
     yield from _unique_value_cases()
     yield from _unique_range_cases()
