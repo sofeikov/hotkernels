@@ -251,18 +251,19 @@ def _spread_ints(n: int) -> tuple:
     return (_rng(n).integers(info.min, info.max, n, dtype=np.int64, endpoint=True),)
 
 
-def _runs(n: int, nan: float) -> tuple:
-    """Build normally distributed float64 values and the starts of runs of REDUCEAT_RUN elements.
+def _runs(n: int, nan: float, dtype: type = np.float64) -> tuple:
+    """Build normally distributed float values and the starts of runs of REDUCEAT_RUN elements.
 
     Args:
         n: Element count.
         nan: Share of the elements that are NaN, all of one bit pattern.
+        dtype: np.float64 or np.float32.
 
     Returns:
         (values, starts), the starts an int64 array beginning at 0.
     """
     rng = _rng(n)
-    x = rng.standard_normal(n)
+    x = rng.standard_normal(n).astype(dtype)
     x[rng.random(n) < nan] = np.nan
     return x, np.arange(0, n, REDUCEAT_RUN, dtype=np.int64)
 
@@ -804,6 +805,8 @@ TAKEN: tuple[Timed, ...] = (
           lambda m, a, b: np.where(m, a, 0.0), "where_f32"),
     Timed("cumsum", "np.cumsum(x)", "int64", partial(_ints, np.int64), np.cumsum, "cumsum_i64"),
     Timed("accumulate", "np.maximum.accumulate(x)", "int64", _spread_ints, np.maximum.accumulate, "cummax_i64"),
+    Timed("accumulate", "np.maximum.accumulate(x)", "float64", partial(_floats, np.float64), np.maximum.accumulate,
+          "cummax_f64"),
     Timed("accumulate", "np.fmax.accumulate(x)", "float64", partial(_floats, np.float64), np.fmax.accumulate,
           "cumfmax_f64"),
     Timed("accumulate", "np.fmax.accumulate(a, axis=0)", "float64 matrix", _window,
@@ -815,6 +818,16 @@ TAKEN: tuple[Timed, ...] = (
     Timed("cumsum", "a.cumsum(axis=0)", "float64 matrix", _window, lambda a: a.cumsum(axis=0), "cumsum_rows_f64"),
     Timed("reduceat", "np.fmax.reduceat(x, starts)", f"float64, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
           partial(_runs, nan=REDUCEAT_NAN), np.fmax.reduceat, "fmax_reduce_f64"),
+    Timed("reduceat", "np.fmin.reduceat(x, starts)", f"float64, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
+          partial(_runs, nan=REDUCEAT_NAN), np.fmin.reduceat, "fmin_reduce_f64"),
+    Timed("reduceat", "np.fmax.reduceat(x, starts)", f"float32, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
+          partial(_runs, nan=REDUCEAT_NAN, dtype=np.float32), np.fmax.reduceat, "fmax_reduce_f32"),
+    Timed("reduceat", "np.fmin.reduceat(x, starts)", f"float32, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
+          partial(_runs, nan=REDUCEAT_NAN, dtype=np.float32), np.fmin.reduceat, "fmin_reduce_f32"),
+    Timed("reduceat", "np.maximum.reduceat(x, starts)", f"float64, runs of {REDUCEAT_RUN}",
+          partial(_runs, nan=0.0), np.maximum.reduceat, "maximum_reduce_f64"),
+    Timed("reduceat", "np.minimum.reduceat(x, starts)", f"float64, runs of {REDUCEAT_RUN}",
+          partial(_runs, nan=0.0), np.minimum.reduceat, "minimum_reduce_f64"),
     Timed("cumsum", "np.cumsum(mask)", "bool, half selected", partial(_mask, HALF), np.cumsum, "cumsum_bool"),
     Timed("any", "m.any(axis=1)", f"bool, {ANY_COLUMNS} columns, few True", partial(_matrix, FEW),
           lambda m: m.any(axis=1), "any_rows_bool"),
@@ -923,7 +936,7 @@ LEFT: tuple[Timed, ...] = (
     Timed("count_nonzero", "np.count_nonzero(x)", "int32", partial(_ints, np.int32), np.count_nonzero, None),
     Timed("cumsum", "np.cumsum(x)", "float64, exact kernels only", partial(_floats, np.float64), np.cumsum, None),
     Timed("accumulate", "np.add.accumulate(x)", "int64", partial(_ints, np.int64), np.add.accumulate, None),
-    Timed("accumulate", "np.maximum.accumulate(x)", "float64", partial(_floats, np.float64), np.maximum.accumulate,
+    Timed("accumulate", "np.minimum.accumulate(x)", "float64", partial(_floats, np.float64), np.minimum.accumulate,
           None),
     Timed("any", "m.any()", "bool, one-dimensional", partial(_mask, HALF), lambda m: m.any(), None),
     Timed("any", "m.any(axis=0, keepdims=True)", f"bool, {ANY_COLUMNS} columns", partial(_matrix, FEW),

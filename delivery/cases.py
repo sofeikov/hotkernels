@@ -18,6 +18,7 @@ import ctypes.util
 import itertools
 import math
 import operator
+import platform
 import tempfile
 from dataclasses import dataclass, replace
 from functools import partial
@@ -38,6 +39,9 @@ KERNELS_DIR = ROOT / "kernels"
 # before argmax, for example), and whether it does is NumPy's business. The
 # results must match either way.
 ANY = "*"
+
+# The names platform.machine() gives x86-64 under Linux and macOS.
+X86_64_MACHINES = ("x86_64", "AMD64")
 
 # Seed of all generated data. A case builds the same arguments every time.
 SEED = 1
@@ -4984,26 +4988,35 @@ def _from_bits(patterns: tuple[int, ...]) -> np.ndarray:
     return np.array(patterns, np.uint64).view(np.float64)
 
 
-def _quiet_nans_only(n: int) -> np.ndarray:
-    """Return the float64 array of `unusual_nans` with each signalling NaN replaced.
+def _quiet_nans_only(n: int, dtype: str = "f64") -> np.ndarray:
+    """Return the array of `unusual_nans` with each signalling NaN replaced.
 
     It is replaced by the negative quiet NaN with a payload that the array
     already holds, so its NaNs all have that one pattern and the kernel takes
     it.
+
+    Args:
+        n: Element count.
+        dtype: "f64" or "f32".
+
+    Returns:
+        A contiguous array of `dtype`.
     """
-    x = unusual_nans("f64", n)
-    bits = x.view(np.uint64)
-    bits[::_SIGNALLING_EVERY] = _UNUSUAL_NANS[8][2]
+    x = unusual_nans(dtype, n)
+    unsigned, _, negative = _UNUSUAL_NANS[x.dtype.itemsize]
+    bits = x.view(unsigned)
+    bits[::_SIGNALLING_EVERY] = negative
     return x
 
 
 def _cumfmax_takes(x: np.ndarray) -> bool:
-    """Say whether the binding gives `np.fmax.accumulate(x)` to cumfmax_f64, for a plain float64 x.
+    """Say whether the binding gives `np.fmax.accumulate(x)` to cumfmax_f64, or `np.maximum.accumulate(x)` to cummax_f64, for a plain float64 x.
 
-    It does not when x holds a signalling NaN, which NumPy answers with a
-    quiet NaN, nor where NumPy's own answer depends on its build: when x
-    holds a negative zero (the sign of a zero running maximum differs between
-    NumPy's x86-64 and ARM64 builds), or NaNs of more than one bit pattern.
+    The two share one guard. It does not take x when x holds a signalling
+    NaN, which NumPy answers with a quiet NaN, nor where NumPy's own answer
+    depends on its build: when x holds a negative zero (the sign of a zero
+    running maximum differs between NumPy's x86-64 and ARM64 builds), or NaNs
+    of more than one bit pattern.
 
     Args:
         x: A one-dimensional contiguous float64 array.
@@ -5018,16 +5031,17 @@ def _cumfmax_takes(x: np.ndarray) -> bool:
 
 
 def _with_cumfmax_expectation(case: Case) -> Case:
-    """Return `case`, expecting NumPy instead of cumfmax_f64 where the binding leaves its array to NumPy.
+    """Return `case`, expecting NumPy instead of cumfmax_f64 or cummax_f64 where the binding leaves its array to NumPy.
 
     Args:
-        case: A case of np.fmax.accumulate; only one that expects cumfmax_f64
-            is changed, and its array is then plain.
+        case: A case of np.fmax.accumulate or np.maximum.accumulate; only one
+            that expects cumfmax_f64 or cummax_f64 is changed, and its array
+            is then plain.
 
     Returns:
         The case with its expectation worked out from its array.
     """
-    if case.expect != "cumfmax_f64":
+    if case.expect not in ("cumfmax_f64", "cummax_f64"):
         return case
     (x,) = case.make()
     return case if _cumfmax_takes(x) else replace(case, expect=None)
@@ -5048,8 +5062,15 @@ def _with_bits_at(n: int, patterns: tuple[int, ...]) -> np.ndarray:
     return x
 
 
+# The two float64 accumulations with a kernel: (text, call, kernel).
+_FLOAT_ACCUMULATIONS = (
+    ("np.fmax.accumulate(x)", _fmax_accumulate, "cumfmax_f64"),
+    ("np.maximum.accumulate(x)", _maximum_accumulate, "cummax_f64"),
+)
+
+
 def _accumulate_guard_cases() -> Iterator[Case]:
-    """Yield the cases of the two guards on np.fmax.accumulate that keep build-dependent answers with NumPy.
+    """Yield the cases of the two guards on np.fmax.accumulate and np.maximum.accumulate that keep build-dependent answers with NumPy.
 
     Each guard is shown taken and not taken: a negative zero anywhere sends
     the call to NumPy and a positive zero does not; NaNs of two patterns send
@@ -5057,23 +5078,26 @@ def _accumulate_guard_cases() -> Iterator[Case]:
     decides, at a size from which the binding releases the interpreter lock.
     """
     n = ACCUMULATE_LATE_N
-    for text, patterns, expect in (
-        ("negative zero last only", (_NEG_ZERO,), None),
-        ("positive zero last only", (_POS_ZERO,), "cumfmax_f64"),
-        ("zeros of both signs last", (_POS_ZERO, _NEG_ZERO), None),
-        ("NaNs of two patterns last", (_QUIET_NAN, _PAYLOAD_NAN), None),
-        ("NaNs of one pattern last", (_PAYLOAD_NAN, _PAYLOAD_NAN), "cumfmax_f64"),
-    ):
-        yield Case("accumulate", f"np.fmax.accumulate(x) f64 n={n} x={text}",
-                   partial(_made, partial(_with_bits_at, n, patterns)), _fmax_accumulate, expect)
-    for text, patterns, expect in (
-        ("all NaN of one pattern", (_PAYLOAD_NAN,) * 9, "cumfmax_f64"),
-        ("all NaN of two patterns", (_QUIET_NAN,) * 8 + (_OTHER_NAN,), None),
-        ("zeros, all positive", (_POS_ZERO,) * 9, "cumfmax_f64"),
-        ("zeros, one negative", (_POS_ZERO,) * 8 + (_NEG_ZERO,), None),
-    ):
-        yield Case("accumulate", f"np.fmax.accumulate(x) f64 x={text}",
-                   partial(_made, partial(_from_bits, patterns)), _fmax_accumulate, expect)
+    for name, call, kernel in _FLOAT_ACCUMULATIONS:
+        for text, patterns, takes in (
+            ("negative zero last only", (_NEG_ZERO,), False),
+            ("positive zero last only", (_POS_ZERO,), True),
+            ("zeros of both signs last", (_POS_ZERO, _NEG_ZERO), False),
+            ("NaNs of two patterns last", (_QUIET_NAN, _PAYLOAD_NAN), False),
+            ("NaNs of one pattern last", (_PAYLOAD_NAN, _PAYLOAD_NAN), True),
+        ):
+            yield Case("accumulate", f"{name} f64 n={n} x={text}",
+                       partial(_made, partial(_with_bits_at, n, patterns)), call, kernel if takes else None)
+        for text, patterns, takes in (
+            ("all NaN of one pattern", (_PAYLOAD_NAN,) * 9, True),
+            ("all NaN of two patterns", (_QUIET_NAN,) * 8 + (_OTHER_NAN,), False),
+            ("zeros, all positive", (_POS_ZERO,) * 9, True),
+            ("zeros, one negative", (_POS_ZERO,) * 8 + (_NEG_ZERO,), False),
+            ("a number, then NaNs of one pattern", (_ONE,) + (_PAYLOAD_NAN,) * 8, True),
+            ("a number, then NaNs of two patterns", (_ONE, _QUIET_NAN) + (_PAYLOAD_NAN,) * 7, False),
+        ):
+            yield Case("accumulate", f"{name} f64 x={text}",
+                       partial(_made, partial(_from_bits, patterns)), call, kernel if takes else None)
 
 
 def _late_signalling_nan(n: int) -> np.ndarray:
@@ -5399,48 +5423,46 @@ def rows_accumulate_cases() -> Iterator[Case]:
 def accumulate_cases() -> Iterator[Case]:
     """Yield the cases of `np.maximum.accumulate` and `np.fmax.accumulate`, and of the row loops.
 
-    Both ufuncs take cummax_i64 on int64. np.fmax takes cumfmax_f64 on
-    float64 unless the array holds a signalling NaN, a negative zero or NaNs
-    of more than one pattern (`_cumfmax_takes`); np.maximum on float64
-    propagates NaN and is NumPy's. On a C-ordered float64 matrix along its
-    first axis the row loops take np.maximum, np.fmax, np.add and
-    np.multiply. Other ufuncs' accumulations pass through the hook uncounted.
+    Both ufuncs take cummax_i64 on int64. On float64 np.fmax takes
+    cumfmax_f64 and np.maximum cummax_f64, unless the array holds a
+    signalling NaN, a negative zero or NaNs of more than one pattern
+    (`_cumfmax_takes`). On a C-ordered float64 matrix along its first axis
+    the row loops take np.maximum, np.fmax, np.add and np.multiply. Other
+    ufuncs' accumulations pass through the hook uncounted.
     """
-    for case in unary_cases("accumulate", {"i64": "cummax_i64"}, ("f64", "f32", "i32", "u64"),
+    for case in unary_cases("accumulate", {"i64": "cummax_i64", "f64": "cummax_f64"}, ("f32", "i32", "u64"),
                             (*_accumulate_spellings(np.maximum), *_OTHER_ACCUMULATIONS), empty_takes=False):
-        yield _with_rows_expectation(case)
+        yield _with_rows_expectation(_with_cumfmax_expectation(case))
     for case in unary_cases("accumulate", {"i64": "cummax_i64", "f64": "cumfmax_f64"}, ("f32", "i32", "u64"),
                             _accumulate_spellings(np.fmax), empty_takes=False):
         yield _with_rows_expectation(_with_cumfmax_expectation(case))
     yield from (case for case in rows_accumulate_cases() if case.operation == "accumulate")
-    # np.maximum on float64 over every value class, NaNs included: NumPy's.
-    for n, _, label, maker in value_arrays("f64", FEW_SIZES):
-        yield Case("accumulate", f"np.maximum.accumulate(x) f64 {label}", partial(_made, maker),
-                   _maximum_accumulate, None)
     for patterns in _SHORT_FLOATS:
         text = " ".join(f"{p:#x}" for p in patterns)
-        expect = "cumfmax_f64" if _cumfmax_takes(_from_bits(patterns)) else None
-        yield Case("accumulate", f"np.fmax.accumulate(x) f64 x=[{text}]", partial(_made, partial(_from_bits, patterns)),
-                   _fmax_accumulate, expect)
-        yield Case("accumulate", f"np.maximum.accumulate(x) f64 x=[{text}]",
-                   partial(_made, partial(_from_bits, patterns)), _maximum_accumulate, None)
+        for name, call, kernel in _FLOAT_ACCUMULATIONS:
+            expect = kernel if _cumfmax_takes(_from_bits(patterns)) else None
+            yield Case("accumulate", f"{name} f64 x=[{text}]", partial(_made, partial(_from_bits, patterns)), call,
+                       expect)
     for numbers in _SHORT_INTS:
         for text, call in (("np.maximum.accumulate(x)", _maximum_accumulate), ("np.fmax.accumulate(x)", _fmax_accumulate)):
             yield Case("accumulate", f"{text} i64 x={list(numbers)}",
                        partial(_made, partial(np.array, numbers, np.int64)), call, "cummax_i64")
-    # A signalling NaN is NumPy's: it answers with a quiet NaN where the kernel would skip it.
-    for n in VALUE_SIZES:
-        yield Case("accumulate", f"np.fmax.accumulate(x) f64 n={n} x=signalling and negative NaNs",
-                   partial(_made, partial(unusual_nans, "f64", n)), _fmax_accumulate, None)
-        yield Case("accumulate", f"np.fmax.accumulate(x) f64 n={n} x=negative NaNs with a payload",
-                   partial(_made, partial(_quiet_nans_only, n)), _fmax_accumulate, "cumfmax_f64")
-    yield Case("accumulate", f"np.fmax.accumulate(x) f64 n={ACCUMULATE_LATE_N} x=signalling NaN last only",
-               partial(_made, partial(_late_signalling_nan, ACCUMULATE_LATE_N)), _fmax_accumulate, None)
-    # The kernel's vmaxpd sets the invalid flag for a NaN; NumPy's loop leaves it clear.
-    for n in FEW_SIZES:
-        yield Case("accumulate", f"np.fmax.accumulate(x) f64 n={n} x=nan_some invalid flag after",
-                   partial(_made, partial(values, "f64", n, "nan_some")),
-                   partial(_invalid_flag_after, _fmax_accumulate), "cumfmax_f64")
+    for name, call, kernel in _FLOAT_ACCUMULATIONS:
+        # A signalling NaN is NumPy's: np.fmax answers it with a quiet NaN
+        # where the kernel would skip it, and which NaN np.maximum gives
+        # depends on NumPy's build.
+        for n in VALUE_SIZES:
+            yield Case("accumulate", f"{name} f64 n={n} x=signalling and negative NaNs",
+                       partial(_made, partial(unusual_nans, "f64", n)), call, None)
+            yield Case("accumulate", f"{name} f64 n={n} x=negative NaNs with a payload",
+                       partial(_made, partial(_quiet_nans_only, n)), call, kernel)
+        yield Case("accumulate", f"{name} f64 n={ACCUMULATE_LATE_N} x=signalling NaN last only",
+                   partial(_made, partial(_late_signalling_nan, ACCUMULATE_LATE_N)), call, None)
+        # A kernel's vmaxpd sets the invalid flag for a NaN; NumPy's loop leaves it clear.
+        for n in FEW_SIZES:
+            yield Case("accumulate", f"{name} f64 n={n} x=nan_some invalid flag after",
+                       partial(_made, partial(values, "f64", n, "nan_some")),
+                       partial(_invalid_flag_after, call), kernel)
     yield from _accumulate_guard_cases()
 
 
@@ -5504,6 +5526,33 @@ def _float_flags_after(call: Callable[..., object], *arguments: object) -> tuple
 
 # ---------------------------------------------------------------- reduceat
 
+# The reduceat kernels: (ufunc, element type) -> kernel. np.fmax.reduceat on
+# float64 has the most cases, and the others the same sweeps over values and
+# layouts with their expectations worked out.
+_REDUCEAT_KERNELS: dict[tuple[np.ufunc, str], str] = {
+    (np.fmax, "f64"): "fmax_reduce_f64",
+    (np.fmin, "f64"): "fmin_reduce_f64",
+    (np.maximum, "f64"): "maximum_reduce_f64",
+    (np.minimum, "f64"): "minimum_reduce_f64",
+    (np.fmax, "f32"): "fmax_reduce_f32",
+    (np.fmin, "f32"): "fmin_reduce_f32",
+}
+# The spec name of a float element type, by NumPy dtype.
+_FLOAT_NAMES = {np.dtype(np.float64): "f64", np.dtype(np.float32): "f32"}
+# Per float size in bytes: the unsigned type of the same width, the sign bit,
+# the magnitude mask, the pattern of infinity, and the quiet bit of a NaN.
+_FLOAT_BITS = {
+    8: (np.uint64, 0x8000000000000000, 0x7FFFFFFFFFFFFFFF, 0x7FF0000000000000, 0x0008000000000000),
+    4: (np.uint32, 0x80000000, 0x7FFFFFFF, 0x7F800000, 0x00400000),
+}
+# Bit patterns of the arrays built to hit the reduceat guards, per float size
+# in bytes: +0.0, -0.0, -1.0, 2.0, 1.0, a quiet NaN, a negative quiet NaN
+# with a payload.
+_GUARD_BITS = {
+    8: (_POS_ZERO, _NEG_ZERO, 0xBFF0000000000000, 0x4000000000000000, _ONE, _QUIET_NAN, _PAYLOAD_NAN),
+    4: (0x00000000, 0x80000000, 0xBF800000, 0x40000000, 0x3F800000, 0x7FC00000, 0xFFC00123),
+}
+
 # Run lengths of the regular starts of np.fmax.reduceat: runs of one element,
 # which the binding copies, the shortest runs the kernel is called for, the
 # length it was timed for, and a long one.
@@ -5515,9 +5564,6 @@ _REDUCEAT_RUN = 16
 _REDUCEAT_SPARSE = 8
 # Every how many elements the starts with one repeated start are placed.
 _REDUCEAT_REPEAT_STEP = 3
-# Bit pattern of float64 values, for the arrays built to hit the binding's
-# guards: the sign bit with the magnitude (the quiet bit is `_QUIET_BIT`).
-_MAGNITUDE = 0x7FFFFFFFFFFFFFFF
 # Element count of the arrays built to hit the binding's guards: ten groups
 # of four.
 _REDUCEAT_GUARD_N = 40
@@ -5596,18 +5642,21 @@ _REDUCEAT_FOREIGN_STARTS: tuple[tuple[str, Callable[[int], object]], ...] = (
 )
 
 
-def _reduceat_takes(x: np.ndarray, starts: np.ndarray) -> bool:
-    """Say whether the binding takes `np.fmax.reduceat(x, starts)` for a plain float64 x and int64 starts.
+def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax) -> bool:
+    """Say whether the binding takes `ufunc.reduceat(x, starts)` for a plain float x and int64 starts.
 
     It is the binding's rule written again in NumPy, so that the sweep over
     the value classes checks both ways of every guard: no index outside
     [0, n); no signalling NaN; and the call is left to NumPy when the array
     holds a negative zero and a result is a zero, or holds NaNs of more than
-    one bit pattern and a result is a NaN.
+    one bit pattern and a result is a NaN; and, on x86-64, when a result of
+    np.maximum or np.minimum is a NaN. The rule is otherwise the same for
+    every ufunc and element type with a kernel.
 
     Args:
-        x: The array, contiguous float64, one-dimensional.
+        x: The array, contiguous float64 or float32, one-dimensional.
         starts: The starts, contiguous int64, one-dimensional.
+        ufunc: np.fmax, np.fmin, np.maximum or np.minimum.
 
     Returns:
         True when the kernel must take the call.
@@ -5615,46 +5664,116 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray) -> bool:
     n = len(x)
     if n == 0 or len(starts) == 0 or starts.min() < 0 or starts.max() >= n:
         return False
-    bits = x.view(np.uint64)
-    nan = (bits & np.uint64(_MAGNITUDE)) > np.uint64(_NEG_INF & _MAGNITUDE)
-    if (nan & ((bits & np.uint64(_QUIET_BIT)) == 0)).any():
+    unsigned, sign, magnitude, infinity, quiet = _FLOAT_BITS[x.dtype.itemsize]
+    bits = x.view(unsigned)
+    nan = (bits & unsigned(magnitude)) > unsigned(infinity)
+    if (nan & ((bits & unsigned(quiet)) == 0)).any():
         return False
     # The values of the results do not depend on which bits a run returns,
     # so NumPy's own call says which are zeros and NaNs.
-    result = np.fmax.reduceat(x, starts)
-    if (bits == np.uint64(_NEG_ZERO)).any() and (result == 0).any():
+    result = ufunc.reduceat(x, starts)
+    if (bits == unsigned(sign)).any() and (result == 0).any():
+        return False
+    # On x86-64 NumPy's np.maximum and np.minimum give a NaN of their own,
+    # so a NaN result of theirs is left to NumPy there (any_nan_f64).
+    if platform.machine() in X86_64_MACHINES and ufunc in (np.maximum, np.minimum) and np.isnan(result).any():
         return False
     return not (len(np.unique(bits[nan])) > 1 and np.isnan(result).any())
 
 
-def _reduceat_expect(x_maker: Callable[[], np.ndarray], starts_maker: Callable[[], np.ndarray]) -> str | None:
-    """Return the kernel for a plain call built by the two makers, or None when the call is NumPy's."""
-    return "fmax_reduce_f64" if _reduceat_takes(x_maker(), starts_maker()) else None
+def _reduceat_expect(x_maker: Callable[[], np.ndarray], starts_maker: Callable[[], np.ndarray],
+                     ufunc: np.ufunc = np.fmax) -> str | None:
+    """Return the kernel for a plain call of `ufunc.reduceat` built by the two makers, or None when the call is NumPy's.
+
+    Args:
+        x_maker: Builds the array, plain and one-dimensional.
+        starts_maker: Builds the starts, plain int64.
+        ufunc: np.fmax, np.fmin, np.maximum or np.minimum.
+
+    Returns:
+        The kernel name, or None.
+    """
+    x = x_maker()
+    kernel = _REDUCEAT_KERNELS.get((ufunc, _FLOAT_NAMES.get(x.dtype, "")))
+    return kernel if kernel is not None and _reduceat_takes(x, starts_maker(), ufunc) else None
 
 
 def _reduceat_case(label: str, x_maker: Callable[[], object], starts_maker: Callable[[], object],
-                   call: Callable = _fmax_reduceat, expect: str | None = _WORKED_OUT) -> Case:
+                   call: Callable | None = None, expect: str | None = _WORKED_OUT,
+                   ufunc: np.ufunc = np.fmax) -> Case:
     """Build one reduceat case.
 
     Args:
         label: What the case is, after the call's text.
         x_maker: Builds the array.
         starts_maker: Builds the starts.
-        call: Makes the call on the array and the starts.
+        call: Makes the call on the array and the starts; None for
+            `ufunc.reduceat` itself.
         expect: The expectation. _WORKED_OUT, the default, has
             `_reduceat_expect` work it out for a plain call.
+        ufunc: The ufunc whose reduceat the case calls.
 
     Returns:
         The case.
     """
     if expect == _WORKED_OUT:
-        expect = _reduceat_expect(x_maker, starts_maker)
-    return Case("reduceat", label, partial(_built_each, x_maker, starts_maker), call, expect)
+        expect = _reduceat_expect(x_maker, starts_maker, ufunc)
+    return Case("reduceat", label, partial(_built_each, x_maker, starts_maker), call or ufunc.reduceat, expect)
 
 
 def _float_bits(*patterns: int) -> Callable[[], np.ndarray]:
     """Return a maker of the float64 array holding exactly the given bit patterns."""
     return partial(_from_bits, tuple(patterns))
+
+
+def _from_bits_f32(patterns: tuple[int, ...]) -> np.ndarray:
+    """Return a float32 array holding exactly the given bit patterns."""
+    return np.array(patterns, np.uint32).view(np.float32)
+
+
+def _sibling_guard_cases(ufunc: np.ufunc, dtype: str) -> Iterator[Case]:
+    """Yield the guard cases of a reduceat kernel other than np.fmax's on float64, each worked out.
+
+    The arrays are groups of four, as for np.fmax on float64, chosen so that
+    for the maximum and for the minimum some run's result is and is not a
+    zero beside a negative zero, and a NaN among NaNs of two patterns; with
+    runs of four and runs of one. Then signalling NaNs and NaNs of one
+    unusual pattern at every size.
+
+    Args:
+        ufunc: np.fmax, np.fmin, np.maximum or np.minimum.
+        dtype: "f64" or "f32".
+    """
+    size = np.dtype(np.float64 if dtype == "f64" else np.float32).itemsize
+    pos, neg, minus_one, two, one, quiet, payload = _GUARD_BITS[size]
+    from_bits = _from_bits if size == 8 else _from_bits_f32
+    groups = _REDUCEAT_GUARD_N // 4
+    name = f"np.{ufunc.__name__}.reduceat(x, s) {dtype}"
+    arrays = (
+        ("zeros of both signs and -1", (neg, pos, minus_one, neg)),
+        ("zeros of both signs and 2", (neg, pos, two, neg)),
+        ("a negative zero, -1 and 2", (neg, pos, minus_one, two)),
+        ("positive zeros", (pos, minus_one, pos, two)),
+        ("all NaN of two patterns", (quiet, payload, quiet, payload)),
+        ("all NaN of one pattern", (payload,) * 4),
+        ("NaNs of two patterns and numbers", (quiet, payload, one, two)),
+        ("NaNs of one pattern and numbers", (payload, one, payload, two)),
+    )
+    for text, group in arrays:
+        maker = partial(from_bits, group * groups)
+        for runs in (4, 1):
+            yield _reduceat_case(f"{name} x={text} s=runs of {runs}", maker,
+                                 partial(_regular_starts, runs, _REDUCEAT_GUARD_N), ufunc=ufunc)
+    for n in VALUE_SIZES:
+        regular = partial(_regular_starts, _REDUCEAT_RUN, n)
+        yield _reduceat_case(f"{name} n={n} x=signalling and negative NaNs s=runs of 16",
+                             partial(unusual_nans, dtype, n), regular, expect=None, ufunc=ufunc)
+        yield _reduceat_case(f"{name} n={n} x=negative NaNs with a payload s=runs of 16",
+                             partial(_quiet_nans_only, n, dtype), regular, ufunc=ufunc)
+    if dtype == "f64":
+        late = partial(_late_signalling_nan, ACCUMULATE_LATE_N)
+        yield _reduceat_case(f"{name} n={ACCUMULATE_LATE_N} x=signalling NaN last only", late,
+                             partial(_regular_starts, _REDUCEAT_RUN, ACCUMULATE_LATE_N), expect=None, ufunc=ufunc)
 
 
 def _reduceat_guard_cases() -> Iterator[Case]:
@@ -5709,25 +5828,30 @@ def _reduceat_guard_cases() -> Iterator[Case]:
                          partial(_regular_starts, _REDUCEAT_RUN, ACCUMULATE_LATE_N), expect=None)
 
 
-# Spellings of np.fmax.reduceat(x, s), and whether the kernel takes them on a
-# plain array: (text, call, taken). `axis` -1 names the one axis as 0 does.
-_REDUCEAT_SPELLINGS: tuple[tuple[str, Callable, bool], ...] = (
-    ("np.fmax.reduceat(x, s)", _fmax_reduceat, True),
-    ("np.fmax.reduceat(x, s, 0)", lambda x, s: np.fmax.reduceat(x, s, 0), True),
-    ("np.fmax.reduceat(x, s, axis=0)", lambda x, s: np.fmax.reduceat(x, s, axis=0), True),
-    ("np.fmax.reduceat(x, s, axis=-1)", lambda x, s: np.fmax.reduceat(x, s, axis=-1), True),
-    ("np.fmax.reduceat(array=x, indices=s)", lambda x, s: np.fmax.reduceat(array=x, indices=s), True),
-    ("np.fmax.reduceat(x, s, 0, None, None)", lambda x, s: np.fmax.reduceat(x, s, 0, None, None), True),
+# Spellings of ufunc.reduceat(x, s) on a plain float64 array, and the kernel
+# that takes them, or None: (text, call, kernel). `axis` -1 names the one axis
+# as 0 does.
+_REDUCEAT_SPELLINGS: tuple[tuple[str, Callable, str | None], ...] = (
+    ("np.fmax.reduceat(x, s)", _fmax_reduceat, "fmax_reduce_f64"),
+    ("np.fmax.reduceat(x, s, 0)", lambda x, s: np.fmax.reduceat(x, s, 0), "fmax_reduce_f64"),
+    ("np.fmax.reduceat(x, s, axis=0)", lambda x, s: np.fmax.reduceat(x, s, axis=0), "fmax_reduce_f64"),
+    ("np.fmax.reduceat(x, s, axis=-1)", lambda x, s: np.fmax.reduceat(x, s, axis=-1), "fmax_reduce_f64"),
+    ("np.fmax.reduceat(array=x, indices=s)", lambda x, s: np.fmax.reduceat(array=x, indices=s), "fmax_reduce_f64"),
+    ("np.fmax.reduceat(x, s, 0, None, None)", lambda x, s: np.fmax.reduceat(x, s, 0, None, None), "fmax_reduce_f64"),
     ("np.fmax.reduceat(x, s, axis=0, dtype=None, out=None)",
-     lambda x, s: np.fmax.reduceat(x, s, axis=0, dtype=None, out=None), True),
-    ("np.fmax.reduceat(x, s, axis=None)", lambda x, s: np.fmax.reduceat(x, s, axis=None), False),
-    ("np.fmax.reduceat(x, s, axis=np.int64(0))", lambda x, s: np.fmax.reduceat(x, s, axis=np.int64(0)), False),
-    ("np.fmax.reduceat(x, s, dtype=np.float64)", lambda x, s: np.fmax.reduceat(x, s, dtype=np.float64), False),
+     lambda x, s: np.fmax.reduceat(x, s, axis=0, dtype=None, out=None), "fmax_reduce_f64"),
+    ("np.fmax.reduceat(x, s, axis=None)", lambda x, s: np.fmax.reduceat(x, s, axis=None), None),
+    ("np.fmax.reduceat(x, s, axis=np.int64(0))", lambda x, s: np.fmax.reduceat(x, s, axis=np.int64(0)), None),
+    ("np.fmax.reduceat(x, s, dtype=np.float64)", lambda x, s: np.fmax.reduceat(x, s, dtype=np.float64), None),
     ("np.fmax.reduceat(x, s, out=o)",
-     lambda x, s: np.fmax.reduceat(x, s, out=np.empty(np.shape(s), np.float64)), False),
-    ("np.maximum.reduceat(x, s)", np.maximum.reduceat, False),
-    ("np.add.reduceat(x, s)", np.add.reduceat, False),
-    ("np.fmin.reduceat(x, s)", np.fmin.reduceat, False),
+     lambda x, s: np.fmax.reduceat(x, s, out=np.empty(np.shape(s), np.float64)), None),
+    ("np.maximum.reduceat(x, s)", np.maximum.reduceat, "maximum_reduce_f64"),
+    ("np.minimum.reduceat(array=x, indices=s)", lambda x, s: np.minimum.reduceat(array=x, indices=s),
+     "minimum_reduce_f64"),
+    ("np.fmin.reduceat(x, s, axis=-1)", lambda x, s: np.fmin.reduceat(x, s, axis=-1), "fmin_reduce_f64"),
+    ("np.maximum.reduceat(x, s, dtype=np.float64)", lambda x, s: np.maximum.reduceat(x, s, dtype=np.float64), None),
+    ("np.add.reduceat(x, s)", np.add.reduceat, None),
+    ("np.fmin.reduceat(x, s)", np.fmin.reduceat, "fmin_reduce_f64"),
 )
 
 
@@ -5758,12 +5882,26 @@ def _reduceat_layout_cases() -> Iterator[Case]:
                 expect = ANY
             yield _reduceat_case(f"np.fmax.reduceat(x, s) f64 n={n} s=runs of 2 layout={variant.name}",
                                  partial(values, "f64", n), partial(variant.build, pairs), expect=expect)
-        for text, call, taken in _REDUCEAT_SPELLINGS:
-            yield _reduceat_case(f"{text} f64 n={n}", partial(values, "f64", n), regular, call,
-                                 "fmax_reduce_f64" if taken else None)
-        for dtype in ("f32", "i64", "i32"):
-            yield _reduceat_case(f"np.fmax.reduceat(x, s) {dtype} n={n}", partial(values, dtype, n), regular,
-                                 expect=None)
+        for text, call, kernel in _REDUCEAT_SPELLINGS:
+            yield _reduceat_case(f"{text} f64 n={n}", partial(values, "f64", n), regular, call, kernel)
+        # The other kernels on every layout of the array, and their ufuncs on
+        # the element types that have no kernel.
+        for (ufunc, dtype), kernel in _REDUCEAT_KERNELS.items():
+            if (ufunc, dtype) == (np.fmax, "f64"):
+                continue
+            for variant in variants_for(dtype, n):
+                rows = n // COLUMNS if variant.dims == 2 else n
+                starts = partial(_regular_starts, _REDUCEAT_RUN, rows) if variant.dims == 2 else regular
+                expect = kernel if variant.plain and variant.dims == 1 else None
+                if not variant.predictable:
+                    expect = ANY
+                yield _reduceat_case(f"np.{ufunc.__name__}.reduceat(x, s) {dtype} n={n} x layout={variant.name}",
+                                     partial(_variant_of, dtype, n, variant, "x"), starts, expect=expect, ufunc=ufunc)
+        for ufunc in (np.fmax, np.fmin, np.maximum, np.minimum):
+            for dtype in ("f32", "i64", "i32"):
+                if (ufunc, dtype) not in _REDUCEAT_KERNELS:
+                    yield _reduceat_case(f"np.{ufunc.__name__}.reduceat(x, s) {dtype} n={n}",
+                                         partial(values, dtype, n), regular, expect=None, ufunc=ufunc)
         rows = partial(_variant_of, "f64", n, _ROWS, "x")
         yield _reduceat_case(f"np.fmax.reduceat(x, s, axis=1) f64 n={n} x=rows", rows,
                              partial(_fixed_starts, (0, 1, 1)),
@@ -5777,29 +5915,35 @@ def _reduceat_layout_cases() -> Iterator[Case]:
 
 
 def reduceat_cases() -> Iterator[Case]:
-    """Yield the cases of `np.fmax.reduceat`.
+    """Yield the cases of `np.fmax.reduceat`, `np.fmin.reduceat`, `np.maximum.reduceat` and `np.minimum.reduceat`.
 
-    The kernel takes a plain one-dimensional float64 array and plain
+    A kernel takes a plain one-dimensional array of its element type (float64
+    for all four ufuncs, float32 for np.fmax and np.fmin) and plain
     one-dimensional int64 starts in [0, n), and runs once per run; see the
-    binding's try_reduceat. Every value class at every size with runs of 16
-    and irregular starts; a few sizes with every kind of starts; the guards;
-    layouts, spellings and neighbouring types; and whether the call leaves
-    the invalid-operation flag set.
+    binding's try_reduceat. For each kernel: every value class at every size
+    with runs of 16 and irregular starts; a few sizes with every kind of
+    starts; the guards; layouts; and whether the call leaves the
+    invalid-operation flag set. For np.fmax on float64, also the spellings,
+    the layouts of the starts and the neighbouring types.
     """
-    for n, _, label, maker in value_arrays("f64"):
-        for text, starts in (("runs of 16", partial(_regular_starts, _REDUCEAT_RUN, n)),
-                             ("irregular", partial(_irregular_starts, n))):
-            yield _reduceat_case(f"np.fmax.reduceat(x, s) f64 {label} s={text}", maker, starts)
-    for n, _, label, maker in value_arrays("f64", FEW_SIZES):
-        for text, starts in _REDUCEAT_STARTS:
-            yield _reduceat_case(f"np.fmax.reduceat(x, s) f64 {label} s={text}", maker, partial(starts, n))
+    for (ufunc, dtype), kernel in _REDUCEAT_KERNELS.items():
+        name = f"np.{ufunc.__name__}.reduceat(x, s) {dtype}"
+        for n, _, label, maker in value_arrays(dtype):
+            for text, starts in (("runs of 16", partial(_regular_starts, _REDUCEAT_RUN, n)),
+                                 ("irregular", partial(_irregular_starts, n))):
+                yield _reduceat_case(f"{name} {label} s={text}", maker, starts, ufunc=ufunc)
+        for n, _, label, maker in value_arrays(dtype, FEW_SIZES):
+            for text, starts in _REDUCEAT_STARTS:
+                yield _reduceat_case(f"{name} {label} s={text}", maker, partial(starts, n), ufunc=ufunc)
+        if (ufunc, dtype) != (np.fmax, "f64"):
+            yield from _sibling_guard_cases(ufunc, dtype)
+        for n in FEW_SIZES:
+            nan_some = partial(values, dtype, n, "nan_some")
+            yield _reduceat_case(f"{name} n={n} x=nan_some invalid flag after",
+                                 nan_some, partial(_regular_starts, _REDUCEAT_RUN, n),
+                                 partial(_invalid_flag_after, ufunc.reduceat), ufunc=ufunc)
     yield from _reduceat_guard_cases()
     yield from _reduceat_layout_cases()
-    for n in FEW_SIZES:
-        nan_some = partial(values, "f64", n, "nan_some")
-        yield _reduceat_case(f"np.fmax.reduceat(x, s) f64 n={n} x=nan_some invalid flag after",
-                             nan_some, partial(_regular_starts, _REDUCEAT_RUN, n),
-                             partial(_invalid_flag_after, _fmax_reduceat))
 
 
 # ------------------------------------------------------------------- any

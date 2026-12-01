@@ -118,6 +118,12 @@ PROBE_INT_FILL = 7
 # Length of the runs the reduceat probe cuts its array into: the length the
 # kernel was timed for.
 PROBE_RUN = 16
+# Every how many elements the reduceat probes of np.maximum and np.minimum
+# put a NaN: about every other run of PROBE_RUN holds one, so that both a NaN
+# result and a maximum or minimum are checked.
+PROBE_PROPAGATING_NAN_STRIDE = 37
+# The names platform.machine() gives x86-64 under Linux and macOS.
+X86_64_MACHINES = ("x86_64", "AMD64")
 
 # Columns of the matrix the argmax(axis=1) probes search: narrower than the
 # rows the binding gives to the kernels, so its own loop takes them.
@@ -686,6 +692,18 @@ def _cumfmax() -> np.ndarray:
     return np.fmax.accumulate(np.array(values, np.float64))
 
 
+def _cummax_f64() -> np.ndarray:
+    """Probe the ufunc method hook: `np.maximum.accumulate(x)` on float64 with one NaN, in the middle.
+
+    The output is the running maximum before the NaN and the NaN from it on.
+    A kernel that skipped the NaN, as `np.fmax` does, or let the running
+    maximum through after it, fails.
+    """
+    values = _running_max_probe()
+    values[PROBE_N // 2] = float("nan")
+    return np.maximum.accumulate(np.array(values, np.float64))
+
+
 def _rows_probe(call: Callable[[np.ndarray], np.ndarray], values: list[float]) -> np.ndarray:
     """Probe a row loop: an accumulation along the first axis of a PROBE_ROWS-row float64 matrix.
 
@@ -728,21 +746,40 @@ def _rows_cumfmax() -> np.ndarray:
     return _rows_probe(np.fmax.accumulate, values)
 
 
-def _fmax_reduceat() -> np.ndarray:
-    """Probe the ufunc method hook: `np.fmax.reduceat(x, starts)` on float64, in runs of PROBE_RUN.
+def _reduceat(ufunc: np.ufunc, dtype: type) -> np.ndarray:
+    """Probe the ufunc method hook: `ufunc.reduceat(x, starts)`, in runs of PROBE_RUN.
 
     The values are those of the running-maximum probes, with a NaN at every
-    PROBE_STRIDE-th position; every run holds numbers, so no result is a NaN.
-    The last start is repeated, which gives the first of the two the single
-    element at that start, as NumPy does when a start is not below the next.
-    A kernel that let a NaN through, or reduced the wrong elements, fails.
+    PROBE_STRIDE-th position for `np.fmax` and `np.fmin`, where every run
+    still holds numbers, so no result is a NaN; and at every
+    PROBE_PROPAGATING_NAN_STRIDE-th for `np.maximum` and `np.minimum`, where
+    a run that holds one gives a NaN and the others a number (on ARM64 only:
+    on x86-64 such a call is NumPy's, and their probe holds no NaN). The last start is repeated, which
+    gives the first of the two the single element at that start, as NumPy
+    does when a start is not below the next. A kernel that handled a NaN the
+    other ufunc's way, took the wrong one of maximum and minimum, or reduced
+    the wrong elements, fails.
+
+    Args:
+        ufunc: `np.fmax`, `np.fmin`, `np.maximum` or `np.minimum`.
+        dtype: `np.float64`, or `np.float32` for `np.fmax` and `np.fmin`.
+            Every probe value is exact in both.
+
+    Returns:
+        What the call returned.
     """
     values = _running_max_probe()
-    for i in range(PROBE_STRIDE, PROBE_N, PROBE_STRIDE):
-        values[i] = float("nan")
+    propagating = ufunc in (np.maximum, np.minimum)
+    # On x86-64 the binding leaves a NaN result of np.maximum and np.minimum
+    # to NumPy, whose NaN there is its own (any_nan_f64 in hook_method.c), so
+    # a NaN in their probe would be a call the kernel must not take.
+    if not (propagating and platform.machine() in X86_64_MACHINES):
+        stride = PROBE_PROPAGATING_NAN_STRIDE if propagating else PROBE_STRIDE
+        for i in range(stride, PROBE_N, stride):
+            values[i] = float("nan")
     starts = list(range(0, PROBE_N, PROBE_RUN))
     starts.insert(-1, starts[-1])
-    return np.fmax.reduceat(np.array(values, np.float64), np.array(starts, np.intp))
+    return ufunc.reduceat(np.array(values, dtype), np.array(starts, np.intp))
 
 
 def _any_rows(reduce: Callable[[np.ndarray], np.ndarray]) -> np.ndarray:
@@ -1259,12 +1296,20 @@ HOOKS: tuple[Hook, ...] = (
         Probe("cummax_i64", partial(_cummax, np.maximum)),
         Probe("cummax_i64", partial(_cummax, np.fmax)),
         Probe("cumfmax_f64", _cumfmax),
+        Probe("cummax_f64", _cummax_f64),
         Probe("cumsum_rows_f64", partial(_rows_cumsum, np.add.accumulate)),
         Probe("cumprod_rows_f64", _rows_cumprod),
         Probe("cummax_rows_f64", _rows_cummax),
         Probe("cumfmax_rows_f64", _rows_cumfmax),
     )),
-    Hook("ufunc.reduceat", METHOD, (Probe("fmax_reduce_f64", _fmax_reduceat),)),
+    Hook("ufunc.reduceat", METHOD, (
+        Probe("fmax_reduce_f64", partial(_reduceat, np.fmax, np.float64)),
+        Probe("fmin_reduce_f64", partial(_reduceat, np.fmin, np.float64)),
+        Probe("maximum_reduce_f64", partial(_reduceat, np.maximum, np.float64)),
+        Probe("minimum_reduce_f64", partial(_reduceat, np.minimum, np.float64)),
+        Probe("fmax_reduce_f32", partial(_reduceat, np.fmax, np.float32)),
+        Probe("fmin_reduce_f32", partial(_reduceat, np.fmin, np.float32)),
+    )),
     Hook("method.any", METHOD, (
         Probe("any_rows_bool", partial(_any_rows, _any_method)),
         Probe("any_cols_bool", partial(_any_cols, _any_cols_method)),
@@ -1381,6 +1426,7 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("where_f64", "np.where(c, a, b)", "float64", "where", ("function.where",)),
     # np.maximum.accumulate does not fit the report's column of 19 characters.
     KernelInfo("cummax_i64", "maximum.accumulate", "int64", "accumulate", ("ufunc.accumulate",)),
+    KernelInfo("cummax_f64", "maximum.accumulate", "float64", "accumulate", ("ufunc.accumulate",)),
     KernelInfo("cumfmax_f64", "fmax.accumulate", "float64", "accumulate", ("ufunc.accumulate",)),
     # Loops built into the binding: accumulations down the columns of a matrix.
     KernelInfo("cumprod_rows_f64", "np.cumprod axis=0", "float64", "accumulate", ("ufunc.accumulate",),
@@ -1390,6 +1436,11 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("cumfmax_rows_f64", "fmax.acc axis=0", "float64", "accumulate", ("ufunc.accumulate",),
                builtin=True),
     KernelInfo("fmax_reduce_f64", "fmax.reduceat", "float64", "reduceat", ("ufunc.reduceat",)),
+    KernelInfo("fmax_reduce_f32", "fmax.reduceat", "float32", "reduceat", ("ufunc.reduceat",)),
+    KernelInfo("fmin_reduce_f64", "fmin.reduceat", "float64", "reduceat", ("ufunc.reduceat",)),
+    KernelInfo("fmin_reduce_f32", "fmin.reduceat", "float32", "reduceat", ("ufunc.reduceat",)),
+    KernelInfo("maximum_reduce_f64", "maximum.reduceat", "float64", "reduceat", ("ufunc.reduceat",)),
+    KernelInfo("minimum_reduce_f64", "minimum.reduceat", "float64", "reduceat", ("ufunc.reduceat",)),
     KernelInfo("any_rows_bool", "m.any(axis=1)", "bool", "any", ("method.any", "function.any")),
     KernelInfo("any_cols_bool", "m.any(axis=0)", "bool", "any", ("method.any", "function.any")),
     KernelInfo("unique_i64", "np.unique", "int64", "unique", ("function.unique",)),
