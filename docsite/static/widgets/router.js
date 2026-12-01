@@ -53,6 +53,7 @@ const C_KERNELS = {
   searchsorted_f32: "x86-64", searchsorted_right_f32: "x86-64",
   fmin_reduce_f64: "x86-64", maximum_reduce_f64: "x86-64", minimum_reduce_f64: "x86-64",
   fmax_reduce_f32: "x86-64", fmin_reduce_f32: "x86-64", cummax_f64: "x86-64",
+  unique_counts_i64: "x86-64", unique_inverse_i64: "x86-64",
 };
 
 // What can serve a call.
@@ -485,6 +486,22 @@ const STATEMENTS = [
     extra: { label: "Values", options: [{ label: "labels, close together", ok: true }, { label: "far apart", ok: false }], check: "the largest element minus the smallest is under 256 or under the element count (x is read once to check)" },
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x has at least one element, of any shape or layout: one that is not contiguous is copied first", given: ["no return_index, return_inverse or return_counts; no axis; sorted left at True"] }) },
+    ],
+  },
+  { // hook_function.c unique_with_parts: the counts kernel, then a table of ranks and the inverse kernel.
+    family: COUNT, code: "np.unique(x, return_inverse=True)", array: "x", anyLayout: true,
+    types: [T("int64", kernel("unique_inverse_i64", "after unique_counts_i64 has counted the range")), OTHER], typeText: "elements are int64",
+    extra: { label: "Values", options: [{ label: "labels, close together", ok: true }, { label: "far apart", ok: false }], check: "the largest element minus the smallest is under 256 or under the element count (x is read once to check)" },
+    path: [
+      { hook: "function", skips: true, note: "scikit-learn's LabelEncoder().fit_transform(y), and np.unique_inverse(x) and np.unique_all(x), make this call.", checks: (c) => common(c, { layout: "x has at least one element, of any shape or layout: one that is not contiguous is copied first; the inverse has x's shape", given: ["return_index, return_inverse and return_counts each True or False; no axis; sorted left at True"] }) },
+    ],
+  },
+  { // hook_function.c unique_with_parts: the counts kernel alone.
+    family: COUNT, code: "np.unique(x, return_counts=True)", array: "x", anyLayout: true,
+    types: [T("int64", kernel("unique_counts_i64")), OTHER], typeText: "elements are int64",
+    extra: { label: "Values", options: [{ label: "labels, close together", ok: true }, { label: "far apart", ok: false }], check: "the largest element minus the smallest is under 256 or under the element count (x is read once to check)" },
+    path: [
+      { hook: "function", skips: true, note: "np.unique_counts(x) makes this call.", checks: (c) => common(c, { layout: "x has at least one element, of any shape or layout: one that is not contiguous is copied first", given: ["return_index, return_inverse and return_counts each True or False; no axis; sorted left at True"] }) },
     ],
   },
   { // hook_method.c method_astype.

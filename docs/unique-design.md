@@ -11,6 +11,7 @@ The figures here are ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5. No x
 - **A new kernel, `unique_i64`, built like the bincount kernels.** Given the smallest value and the width of the range, it marks the values present in a table that is its own output buffer, and reads the table out in order. The binding reads the array once for its minimum and maximum first, and gives the kernel the range when it is narrow.
 - **A function hook on `np.unique`.** Every NumPy release the package supports, 2.3 to 2.5, sends this call through the same Python code, which ends in a sorted array of the distinct values. The hook answers it before that code runs.
 - **A wide range costs one read of the array** before the call goes to NumPy: about 0.2 ms at a million elements, where NumPy then takes 99 to 168 ms.
+- **Counts, an inverse and first indices came after** ([issue 200](https://github.com/sofeikov/hotkernels/issues/200)): `np.unique(y, return_inverse=True)`, which `LabelEncoder.fit_transform` calls, and `return_counts=True`, which class weights call, are served by two more kernels from the same scan. See [Counts, an inverse and first indices](#counts-an-inverse-and-first-indices).
 - **On x86-64 the kernel ships as its naive C**, as the second shortlist's kernels did on ARM64 until they had assembly there. That makes it the first C kernel on x86-64, and the Linux wheels then have to be built with clang, as [release-design.md](release-design.md#more-than-one-platform) says.
 
 ## Status
@@ -77,7 +78,7 @@ Every one of the 67 is the plain call, spelt with or without the three flags at 
 The hook takes a call when all of these hold, and passes everything else to NumPy unchanged:
 
 - `ar` is exactly an `ndarray` of `int64` in native byte order, with at least one dimension and at least one element. Any layout: one that is not C-contiguous is first copied in C order, as `flatten` does.
-- `return_index`, `return_inverse` and `return_counts` are absent or `False`, by position or keyword; `axis` is absent or None; `equal_nan` is absent, `True` or `False`; `sorted` is absent or `True`. Any other value, even one Python treats as false such as `0`, is NumPy's to interpret.
+- `return_index`, `return_inverse` and `return_counts` are absent or `False`, by position or keyword (since [issue 200](#counts-an-inverse-and-first-indices) also `True`, served by two more kernels); `axis` is absent or None; `equal_nan` is absent, `True` or `False`; `sorted` is absent or `True`. Any other value, even one Python treats as false such as `0`, is NumPy's to interpret.
 - The range is narrow: the largest element minus the smallest, plus one, is at most `max(n, 256)` for `n` elements. 256 values are 2 KB of table, the stack buffer the binding already keeps; above that the table is no larger than the array, so it costs at most about one more pass over as many bytes.
 
 Empty arrays and 0-d arrays are NumPy's. So are other integer types, bool, and `np.longlong` on Linux, which is a type of its own there.
@@ -130,9 +131,68 @@ The Linux wheels are built by `cibuildwheel` in a manylinux image whose compiler
 4. `np.unique(x)` from Python is several times faster than NumPy at a million elements of two values and 300,000 of ten, and not slower at small sizes or on a wide range.
 5. `sklearn_metrics` is faster with `install()` than before this change, with identical results.
 
+## Counts, an inverse and first indices
+
+Built for [issue 200](https://github.com/sofeikov/hotkernels/issues/200), after the rest of this document, measured first and built because the measurement said it gains. The figures are ARM64's, on the Apple M1 Pro with NumPy 2.5.5, at load averages of 7 to 18 with other agents' work on the machine (46 at the end of the `delivery time` run), so they are rough; the ratios are what to read.
+
+### What was measured first
+
+NumPy answers every call with a flag by sorting: `_unique1d` argsorts the flattened copy when an inverse or indices are asked for (a stable mergesort for indices), sorts it in place for counts alone, and compares neighbours. From Python, the minimum of seven batches:
+
+| Labels | `np.unique(y)` | `return_inverse=True` | `return_counts=True` | Both |
+|---|---|---|---|---|
+| 10,000, two values | 65 µs | 116 µs | 17 µs | 118 µs |
+| 10,000, ten values | 63 µs | 212 µs | 49 µs | 216 µs |
+| 10,000, 100 values | 68 µs | 323 µs | 98 µs | 331 µs |
+| 1,000,000, two values | 6.1 ms | 17.9 ms | 1.08 ms | 18.0 ms |
+| 1,000,000, ten values | 5.9 ms | 26.4 ms | 4.32 ms | 28.1 ms |
+| 1,000,000, 100 values | 6.1 ms | 44.6 ms | 8.73 ms | 39.4 ms |
+
+The same answers written in NumPy from the range (`bincount(x - lo)`, then a table of ranks indexed by `x - lo`) took 2.7 to 4.3 ms at a million labels, mostly NumPy's own passes; reading the array for its range took 0.21 ms. scikit-learn makes these calls: `LabelEncoder().fit_transform(y)` reaches `np.unique(y, return_inverse=True)` through `array_api_compat`'s `unique_inverse`, and took 18.8 ms on a million labels of two values and 29.7 ms of ten; `compute_class_weight("balanced", ...)` calls it too and took 30.2 and 40.5 ms. A `LogisticRegression(class_weight="balanced", max_iter=20).fit` on a million rows of four features spent 45 ms of its 250 ms in seven calls of `np.unique`, by `cProfile`. The plain call was already served; the flagged calls were worth a kernel.
+
+### What NumPy returns
+
+Read from the installed sources of 2.3.0, 2.4.0 and 2.5.5, the same in each, and checked by calling them. With `axis` None, `np.unique` returns a plain tuple: the distinct values in ascending order, of the array's element type, then the parts asked for in the order index, inverse, counts. The index is `perm[mask]` from the stable argsort, so the first occurrence of each value, of `np.intp`. The inverse is of `np.intp` and has the shape of the array, N-dimensional ones included (`inverse_shape=ar.shape`). The counts are `np.diff` of positions, of `np.intp`. `sorted` is not read once a flag is set: the sort path always sorts. `equal_nan` changes nothing for integers. `np.unique_counts`, `np.unique_inverse` and `np.unique_all` call the module's `unique` by name, which is the same function object the hook changes, with flags of `True` and `False` and `equal_nan=False`, and build their named tuples from the tuple it returns; `array_api_compat`, which scikit-learn uses, calls `np.unique` with the flags too.
+
+### Two kernels
+
+The spec format allows one output per kernel, so the answer is split in two, as the issue proposed, with no change to the judge:
+
+```c
+// counts[v - lo] = how many elements of x equal v, for v in [lo, lo + span).
+// Other elements are ignored.
+void unique_counts_i64(const int64_t *x, int64_t *counts, size_t n, int64_t lo, size_t span);
+// out[i] = table[x[i] - lo] for x[i] in [lo, lo + span), and -1 for every other element.
+void unique_inverse_i64(const int64_t *x, const int64_t *table, int64_t *out, size_t n, int64_t lo, size_t span);
+```
+
+Both test the range in unsigned arithmetic, which is defined for every `lo` and `span`, so neither has `unique_i64`'s limit on the range. Each is safe on any input, as the bincount kernels are; the inverse never reads outside `table`.
+
+- **`unique_counts_i64` on ARM64 is `bincount_i64`'s kernel** with `lo` subtracted from each element as it is loaded, so it has that kernel's pair table, four and eight tables of 32-bit counters and sample of the data. For at most two values it has a path of its own, added as attempt 2: each element compared in NEON with `lo` and `lo + 1` into vector accumulators, with no table, since binary labels made every table path wait on the store of the counter the previous element touched. 2.89x over the naive C and 20.3x over NumPy across its six timed cases; binary labels with a range of two 184 µs at a million (10.8x over the C, 6.6x over NumPy), ten classes 324 µs (1.57x, 14.0x). The spec times the range of two values, which is what the binding passes for labels 0 and 1.
+- **`unique_inverse_i64` on ARM64** tests whether the table is 0, 1, 2 and on, which it is whenever every value of the range is present, and then writes `x - lo` in NEON with no lookup; otherwise four lookups per step. 1.47x over the naive C and 141x over NumPy across its six timed cases; 255 to 324 µs at a million, 61x to 249x over NumPy, about the speed of a copy here.
+- **On x86-64 both ship as their naive C,** compiled with clang as the Linux wheels are. No x86-64 machine was at hand; their logs say so.
+
+### The binding
+
+The function hook on `np.unique` reads each of `return_index`, `return_inverse` and `return_counts` as absent, `True` or `False`; any other value (`0`, `1`, `np.True_`, `None`) is NumPy's. The other conditions are the plain call's: an int64 `ndarray` of at least one element and any layout, `axis` absent or None, `equal_nan` a bool, `sorted` absent or `True`, and a range narrower than 256 values or than the array, found by the same scan. With no flag set the call goes to `unique_i64` as before. With one set:
+
+1. `unique_counts_i64` counts the range into a buffer of `span` counters, on the stack up to 2 KB and from `malloc` above.
+2. The binding walks the counters once: each that is not zero gives a value and its count, and its place becomes the value's rank; an empty place becomes -1. `span` is at most `max(n, 256)`, so the walk is at most about one more pass over as many elements.
+3. For an inverse, `unique_inverse_i64` writes it from the ranks straight into a new array of `np.intp` in the array's shape; `np.intp` is int64 on both platforms the kernels are built for.
+4. For indices, a loop of the binding's own looks up each element's rank from the start of the array and stops once every value has been seen, which on labels is after a few elements. A kernel would be judged on whole passes the call almost never makes, so it is a loop of a dozen lines rather than a third kernel; on an array whose last element is the first of its value it reads the whole array once.
+
+The lock is released for the scan, the kernels and the loop from 8,192 elements. A thread that writes the array meanwhile can change the answer, never make a kernel or the loop read or write outside its buffers: elements outside the range are ignored or given -1, and ranks of -1 are skipped. `report()` counts every such call on `unique_counts_i64`'s row, and the ones with an inverse on `unique_inverse_i64`'s too. `install()` probes both, the second on a matrix with every flag set.
+
+### Tests and results
+
+- **`judge check`** of both kernels, `--unlocked` because their specs are new on this branch: 24,995 cases for the counts and 48,802 for the inverse, the inverse's tables including the identity, tables with holes and one that differs from the identity in its last entry.
+- **`delivery check --only unique`**: 13,781 cases, 2,817 taken by a kernel, none failed. The sweeps over range widths and starts and over every value class run the plain call, `return_counts=True` and every flag at once; the layout sweep runs every spelling in every layout, `np.unique_counts`, `np.unique_inverse` and `np.unique_all` included, and the NEVER spellings above.
+- **From Python,** `uv run delivery time --only unique`, load average 13 rising to 46: `np.unique(x, return_inverse=True)` 18x at 16 elements (5.47 µs to 296 ns), 19x to 22x at 4,096 and 31x to 39x at 1,048,576 (19.3 ms to 613 µs on two values, 29.4 ms to 748 µs on ten); `np.unique(x, return_counts=True)` 17x at 16 elements, 6x to 10x at 4,096 and 3.4x to 8.4x at 1,048,576 (1.37 ms to 404 µs, 4.56 ms to 545 µs). NumPy's sort of two values is fast, so counts on binary labels gain least; at a million elements half of the 404 µs is the scan for the range. A wide range left to NumPy after the scan costs what the plain call's does.
+- **scikit-learn,** with `install()` against without, alternating, minimum of seven batches, load average 13 to 16: `LabelEncoder().fit_transform(y)` on a million labels 18.5 ms to 0.59 ms (31x) on two values and 28.8 ms to 0.75 ms (38x) on ten, on 10,000 labels 5x and 7x; `compute_class_weight("balanced", ...)` 5.1x and 9.2x at a million; `LogisticRegression(max_iter=20).fit` on a million rows of four features 187 ms to 171 ms (1.09x), and with `class_weight="balanced"` 229 ms to 180 ms (1.28x).
+
 ## Out of scope
 
-- **`return_counts`, `return_inverse`, `return_index`.** `np.unique(y, return_inverse=True)` is what `LabelEncoder` calls in an estimator's `fit`, and `return_counts=True` what class weights are computed with. The same table gives both (counts are what the bincount kernels compute), but they need a second kernel or a second output, and no call in the application asks for them. Recorded as [issue 200](https://github.com/sofeikov/hotkernels/issues/200).
+- **`return_counts`, `return_inverse`, `return_index`.** Out of scope here, since no call in the application asks for them; recorded as [issue 200](https://github.com/sofeikov/hotkernels/issues/200) and built since: [Counts, an inverse and first indices](#counts-an-inverse-and-first-indices).
 - **Other element types.** Labels from Python lists are `int64` on both platforms; `int32` and `uint8` labels can follow with kernels of their own.
 - **`sorted=False` and `np.unique_values`.** Their order is NumPy's hash set's.
 - **Labels spread over 65 or more values, on x86-64.** The x86-64 kernel's window takes ten neighbouring values in a range of 256, which is all the spec times; spread labels are a store each ([issue 241](https://github.com/sofeikov/hotkernels/issues/241)).
@@ -146,6 +206,7 @@ The Linux wheels are built by `cibuildwheel` in a manylinux image whose compiler
 | An attempts log on each architecture | An ARM64 log only at first; the x86-64 log came with the x86-64 kernel | Nothing had been tried on x86-64, and the documentation site refuses a log without a numbered attempt |
 | The naive C on x86-64 until someone with the hardware writes assembly | x86-64 assembly, written afterwards on an Intel Core i5-14600KF: the set by `vpsllvq`, and in front of the byte table a window of 64 values that follows the data | 3.00x over the naive C overall, 1.3x to 1.9x at a million elements; from Python `np.unique(x)` went from 374 µs to 279 µs at a million elements and from 1.49 µs to 835 ns at 4,096. `kernels/unique_i64/x86_64/attempts.md` |
 | A survey entry | The group `applications` in `survey/candidates.py`, recorded in `survey/results/apple-m1-pro-unique.md` | NumPy is 11.1x behind the naive C from 65,536 elements up |
+| `return_counts`, `return_inverse` and `return_index` out of scope | Served: two kernels, `unique_counts_i64` and `unique_inverse_i64`, and a loop of the binding's for first indices ([Counts, an inverse and first indices](#counts-an-inverse-and-first-indices)) | `LabelEncoder` and class weights make these calls; [issue 200](https://github.com/sofeikov/hotkernels/issues/200) measured them first |
 
 Decision 2, the limit on the range, is left as recommended. Decision 1 was left for review: the kernel shipped as C on x86-64, until its assembly was written, and the Linux wheels are built with clang. That change to the wheel build has not been run: the `build-linux` job of the release workflow runs it on the pull request, since it touches `kernels/` and `hotkernels/`.
 
