@@ -6529,6 +6529,352 @@ def _inplace_layout_cases(operation: str, dtype: str, spellings: tuple) -> Itera
                            spelling_call, expect)
 
 
+# ---------------------------------------------------------------- remainder
+
+# The binding's loop for float64 `x % c` with a number for c, on ARM64
+# (hook_loop.c, remainder_f64.h). Elsewhere it is not built.
+REMAINDER_KERNEL = "remainder_f64" if ON_ARM64 else None
+# The divisors every value class is tried with at every size: an angle in
+# degrees, the fractional part, 2 pi, a full turn, and negative divisors,
+# which the loop serves by symmetry.
+REMAINDER_DIVISORS = (180.0, 1.0, 2 * math.pi, 360.0, -1.0, -180.0)
+# The divisors of the cases built to reach every path of the loop: the common
+# ones, powers of two (multiplied by a reciprocal rather than divided), and
+# magnitudes at each of the loop's bounds: the smallest subnormal, the
+# smallest normal, tiny and huge numbers, the largest double, and 2^972, from
+# which the limit on |x| is infinity.
+REMAINDER_EDGE_DIVISORS = (1.0, -1.0, 180.0, -180.0, 2 * math.pi, -2 * math.pi, 360.0, 0.1, 3.0, 0.75, -0.5,
+                           5e-324, -2.0**-1022, 1e-300, 1e300, float(np.finfo(np.float64).max),
+                           -float(np.finfo(np.float64).max), 2.0**971, 2.0**972, 2.0**1023, 7.0)
+# Divisors the loop leaves to NumPy, whose code for them is the C library's
+# fmod: zeros of both signs, infinities and NaNs, as bits where a payload
+# matters.
+REMAINDER_DECLINED_DIVISORS = (
+    ("0.0", np.float64(0.0)), ("-0.0", np.float64(-0.0)), ("inf", np.float64(np.inf)),
+    ("-inf", np.float64(-np.inf)), ("nan", np.float64(np.nan)),
+    ("signalling NaN", np.uint64(0x7FF4000000000001).view(np.float64)),
+    ("negative NaN with a payload", np.uint64(0xFFF8000000000123).view(np.float64)),
+)
+# Dividends every edge case mixes in: zeros of both signs, infinities, NaNs of
+# unusual payloads, subnormal, tiny, huge and largest numbers, exact
+# multiples of the common divisors, and numbers around 2^51 to 2^53, where
+# the quotient by 1 leaves the loop's range.
+REMAINDER_EDGE_VALUES = (
+    0.0, -0.0, np.inf, -np.inf, np.nan, np.uint64(0x7FF0000000000001).view(np.float64),
+    np.uint64(0xFFF4000000000123).view(np.float64), 5e-324, -5e-324, 2.0**-1022, -2.0**-1023, 1e-310, -1e-310,
+    1e-300, -1e-300, np.finfo(np.float64).max, -np.finfo(np.float64).max, 1e300, -1e300, 1.0, -1.0, 0.5, -0.5,
+    180.0, -180.0, 360.0, -540.0, 2 * math.pi, -2 * math.pi, math.pi, 2.0**52, -2.0**52, 2.0**53, 2.0**52 - 0.5,
+    2.0**51 + 0.5, -(2.0**51 + 0.5), 1e16, -1e16, 0.1, -0.1, 1e-20, -1e-20, 1e22, 4.5e15, -4.5e15,
+)
+# Element counts of the edge cases: one element, one under and over a block
+# of eight, and enough for every value at several positions in a block.
+REMAINDER_EDGE_SIZES = (1, 7, 8, 9, 17, 1000)
+# Element count of the cases spread over many magnitudes.
+REMAINDER_SPREAD_N = 4096
+# Element counts of the timed sizes, compared as wholes.
+REMAINDER_LARGE_SIZES = (100000, 1048576)
+# Standard deviation of the normal dividends of the large cases: angles in
+# degrees of a few turns, and coordinates.
+REMAINDER_SPREAD = 1000.0
+# Exponent range of the dividends spread over every magnitude.
+REMAINDER_EXPONENTS = (-1074, 1023)
+# How far either side of a divisor's own exponent the dividends of the
+# near-range cases go: past 2^52 times the divisor above, and past 2^-1022
+# times it below where doubles reach that far.
+REMAINDER_NEAR_EXPONENTS = 60
+# Multiples of the divisor whose neighbours the overshoot cases take: small
+# ones, and quotients around 2^51, 2^52 and 2^53.
+REMAINDER_MULTIPLES = (*range(-40, 41), *(2**51 + k for k in range(-8, 9)), *(2**52 + k for k in range(-8, 9)),
+                       *(-(2**52) + k for k in range(-8, 9)), *(2**53 + k for k in range(-2, 3)))
+# Element types the layouts and spellings are swept on: only float64 is
+# served.
+REMAINDER_SWEPT_TYPES = ("f64", "f32", "i64", "i32")
+# Layouts on which a plain call must be taken: NumPy hands the loop the
+# array's own memory. On the others it may copy first, or not.
+REMAINDER_TAKEN_LAYOUTS = ("contiguous", "rows")
+# Divisor of the spellings of the layout sweep, and the scale of the column
+# of divisors of `rows % column`.
+REMAINDER_SPELLING_DIVISOR = 180.0
+REMAINDER_COLUMN_STEP = 0.75
+
+
+def _remainder_rng(label: str) -> np.random.Generator:
+    """Return a generator seeded from SEED and `label`, so that each maker's data is fixed and its own."""
+    return np.random.default_rng([SEED, *label.encode()])
+
+
+def _remainder_edges(n: int) -> np.ndarray:
+    """Build `n` dividends cycling through REMAINDER_EDGE_VALUES in two orders, so each value meets several positions in a block."""
+    edges = np.array(REMAINDER_EDGE_VALUES, dtype=np.float64)
+    cycle = np.concatenate([edges, edges[::-1], edges[::3]])
+    return np.resize(cycle, n)
+
+
+def _remainder_every_magnitude(n: int) -> np.ndarray:
+    """Build `n` dividends of both signs whose exponents are spread over every double's."""
+    rng = _remainder_rng("every magnitude")
+    lo, hi = REMAINDER_EXPONENTS
+    exponents = rng.integers(lo, hi, n, endpoint=True)
+    return np.ldexp(rng.uniform(1.0, 2.0, n), exponents) * rng.choice([-1.0, 1.0], n)
+
+
+def _remainder_near(c: float, n: int) -> np.ndarray:
+    """Build `n` dividends of both signs whose quotients by `c` cross both of the loop's bounds.
+
+    Args:
+        c: The divisor.
+        n: Element count.
+
+    Returns:
+        Dividends whose exponents lie within REMAINDER_NEAR_EXPONENTS of c's.
+    """
+    rng = _remainder_rng("near")
+    lo, hi = REMAINDER_EXPONENTS
+    own = math.frexp(abs(c))[1]
+    exponents = np.clip(rng.integers(own - REMAINDER_NEAR_EXPONENTS, own + REMAINDER_NEAR_EXPONENTS, n), lo, hi)
+    return np.ldexp(rng.uniform(1.0, 2.0, n), exponents) * rng.choice([-1.0, 1.0], n)
+
+
+def _remainder_multiples(c: float) -> np.ndarray:
+    """Build the finite multiples of `c` by REMAINDER_MULTIPLES, and the doubles either side of each.
+
+    Next to a multiple the rounded quotient may be the next integer, which
+    the loop corrects; the multiples near 2^52 sit at the edge of its range.
+    """
+    with np.errstate(all="ignore"):
+        base = np.array(REMAINDER_MULTIPLES, dtype=np.float64) * c
+        base = base[np.isfinite(base)]
+        return np.concatenate([base, np.nextafter(base, np.inf), np.nextafter(base, -np.inf)])
+
+
+def _remainder_spread(n: int) -> np.ndarray:
+    """Build `n` normal dividends around zero with standard deviation REMAINDER_SPREAD."""
+    return _remainder_rng("spread").normal(0.0, REMAINDER_SPREAD, n)
+
+
+def _remainder_by(c, x):
+    """Call `x % c`."""
+    return x % c
+
+
+def _remainder_errstate(setting: str, c, x):
+    """Call `x % c` with every floating-point error set to `setting`.
+
+    Args:
+        setting: A value np.errstate takes: "raise", "warn" or "ignore".
+        c: The divisor.
+        x: The dividends.
+
+    Returns:
+        What the operator returns.
+    """
+    with np.errstate(all=setting):
+        return x % c
+
+
+def _remainder_angles(e):
+    """Call `(e + np.pi) % (2 * np.pi) - np.pi`: angles wrapped into [-pi, pi)."""
+    return (e + np.pi) % (2 * np.pi) - np.pi
+
+
+def _remainder_function(x):
+    """Call `np.remainder(x, 180.0)`."""
+    return np.remainder(x, REMAINDER_SPELLING_DIVISOR)
+
+
+def _remainder_mod(x):
+    """Call `np.mod(x, 180.0)`."""
+    return np.mod(x, REMAINDER_SPELLING_DIVISOR)
+
+
+def _remainder_in_place(x):
+    """Call `x %= 180.0`, and return x."""
+    x %= REMAINDER_SPELLING_DIVISOR
+    return x
+
+
+def _remainder_out_self(x):
+    """Call `np.remainder(x, 180.0, out=x)`, and return what it returns and x."""
+    return np.remainder(x, REMAINDER_SPELLING_DIVISOR, out=x), x
+
+
+def _remainder_out_other(x):
+    """Call `np.remainder(x, 180.0, out=y)` into a new array of x's shape and of the result's type."""
+    out = np.empty(np.shape(x), dtype=np.result_type(np.asarray(x), REMAINDER_SPELLING_DIVISOR))
+    return np.remainder(x, REMAINDER_SPELLING_DIVISOR, out=out), out
+
+
+def _remainder_python_int(x):
+    """Call `x % 3`: a Python int, which NumPy makes a float64 divisor for a float64 array."""
+    return x % 3
+
+
+def _remainder_float32_number(x):
+    """Call `x % np.float32(1.5)`: a float32 number, which a float64 array casts to float64."""
+    return x % np.float32(1.5)
+
+
+def _remainder_array_divisor(x):
+    """Call `x % (x * 0 + 7.0)`: an array of divisors, which is NumPy's."""
+    with np.errstate(all="ignore"):
+        return x % (x * 0 + 7.0)
+
+
+def _remainder_reflected(x):
+    """Call `1000.0 % x`: the array is the divisor, which is NumPy's."""
+    with np.errstate(all="ignore"):
+        return 1000.0 % x
+
+
+def _remainder_fmod(x):
+    """Call `np.fmod(x, 180.0)`: another ufunc, which the loop must not take."""
+    return np.fmod(x, REMAINDER_SPELLING_DIVISOR)
+
+
+def _remainder_divmod(x):
+    """Call `divmod(x, 180.0)`: the divmod ufunc, which the loop must not take."""
+    return divmod(x, REMAINDER_SPELLING_DIVISOR)
+
+
+def _remainder_floor_divide(x):
+    """Call `x // 180.0`: floor division, which the loop must not take."""
+    return x // REMAINDER_SPELLING_DIVISOR
+
+
+def _remainder_column(x):
+    """Call `rows % column`: x as rows of COLUMNS (or of one), each row by its own number.
+
+    The divisor steps by zero along each row, and NumPy decides how many
+    calls of the loop that takes.
+    """
+    a = np.asarray(x)
+    rows = a.reshape(-1, COLUMNS) if a.size % COLUMNS == 0 else a.reshape(-1, 1)
+    column = np.arange(1, rows.shape[0] + 1, dtype=np.float64).reshape(-1, 1) * REMAINDER_COLUMN_STEP
+    return rows % column
+
+
+def _remainder_overlapping_divisor(x):
+    """Call `np.remainder(x, x[:1], out=x)`: the divisor is the output's first element, broadcast."""
+    with np.errstate(all="ignore"):
+        return np.remainder(x, x[:1], out=x), x
+
+
+# The spellings of the layout sweep: label, call, and whether the loop TAKES
+# a plain float64 call, NEVER does, or MAYBE does.
+REMAINDER_SPELLINGS = (
+    ("x % 180.0", partial(_remainder_by, REMAINDER_SPELLING_DIVISOR), TAKES),
+    ("np.remainder(x, 180.0)", _remainder_function, TAKES),
+    ("np.mod(x, 180.0)", _remainder_mod, TAKES),
+    ("x %= 180.0", _remainder_in_place, TAKES),
+    ("np.remainder(x, 180.0, out=x)", _remainder_out_self, TAKES),
+    ("np.remainder(x, 180.0, out=y)", _remainder_out_other, TAKES),
+    ("x % 3", _remainder_python_int, TAKES),
+    ("x % np.float32(1.5)", _remainder_float32_number, TAKES),
+    ("x % (x * 0 + 7.0)", _remainder_array_divisor, NEVER),
+    ("1000.0 % x", _remainder_reflected, NEVER),
+    ("np.fmod(x, 180.0)", _remainder_fmod, NEVER),
+    ("divmod(x, 180.0)", _remainder_divmod, NEVER),
+    ("x // 180.0", _remainder_floor_divide, NEVER),
+    ("rows % column", _remainder_column, MAYBE),
+    ("np.remainder(x, x[:1], out=x)", _remainder_overlapping_divisor, MAYBE),
+)
+
+
+def remainder_cases() -> Iterator[Case]:
+    """Yield the cases of `x % c` on arrays.
+
+    On ARM64 the binding's loop takes a float64 call whose dividend and output
+    step by one element, whose divisor is one finite, nonzero number, and
+    whose output is the dividend or shares no byte with it or the divisor:
+    `x % 180.0`, `np.remainder(x, c)`, `np.mod(x, c)`, `x %= c`. A zero,
+    infinite or NaN divisor, an array of divisors, strided operands, other
+    element types and other ufuncs are NumPy's. Elsewhere every call is
+    NumPy's.
+    """
+    yield from _remainder_value_cases()
+    yield from _remainder_edge_cases()
+    yield from _remainder_layout_cases()
+
+
+def _remainder_value_cases() -> Iterator[Case]:
+    """Yield every float64 value class at every size of the sweep, by each of REMAINDER_DIVISORS."""
+    for _n, _cls, label, make in value_arrays("f64"):
+        for c in REMAINDER_DIVISORS:
+            yield Case("remainder", f"x % {c!r} f64 {label}", partial(_made, make), partial(_remainder_by, c),
+                       REMAINDER_KERNEL)
+
+
+def _remainder_edge_cases() -> Iterator[Case]:
+    """Yield the cases built to reach every path of the loop and every flag NumPy's code raises.
+
+    For each of REMAINDER_EDGE_DIVISORS: the edge values at each of
+    REMAINDER_EDGE_SIZES, NaNs of unusual payloads, dividends of every
+    magnitude, dividends whose quotients cross the loop's bounds, and
+    neighbours of multiples, each under np.errstate set to raise, warn and
+    ignore. Then each of REMAINDER_DECLINED_DIVISORS, which NumPy keeps; and
+    the timed sizes and expressions.
+    """
+    makers = [(f"edges n={n}", partial(_remainder_edges, n)) for n in REMAINDER_EDGE_SIZES]
+    makers.append((f"every magnitude n={REMAINDER_SPREAD_N}", partial(_remainder_every_magnitude, REMAINDER_SPREAD_N)))
+    makers.append(("signalling and negative NaNs n=1000", partial(unusual_nans, "f64", 1000)))
+    for c in REMAINDER_EDGE_DIVISORS:
+        own = [*makers, (f"quotients across the bounds n={REMAINDER_SPREAD_N}",
+                         partial(_remainder_near, c, REMAINDER_SPREAD_N)),
+               ("neighbours of multiples", partial(_remainder_multiples, c))]
+        for label, make in own:
+            for setting in ("raise", "warn", "ignore"):
+                yield Case("remainder", f"np.errstate(all={setting!r}) x % {c!r} f64 {label}", partial(_made, make),
+                           partial(_remainder_errstate, setting, c), REMAINDER_KERNEL)
+    for label, c in REMAINDER_DECLINED_DIVISORS:
+        for setting in ("raise", "warn", "ignore"):
+            yield Case("remainder", f"np.errstate(all={setting!r}) x % {label} f64 edges n=1000",
+                       partial(_made, partial(_remainder_edges, 1000)), partial(_remainder_errstate, setting, c), None)
+    for n in REMAINDER_LARGE_SIZES:
+        normal = partial(_remainder_spread, n)
+        for c in (180.0, 1.0, 360.0, 2 * math.pi, -1.0):
+            yield Case("remainder", f"x % {c!r} f64 n={n} normal", partial(_made, normal), partial(_remainder_by, c),
+                       REMAINDER_KERNEL)
+        yield Case("remainder", f"(e + np.pi) % (2 * np.pi) - np.pi f64 n={n}", partial(_made, normal),
+                   _remainder_angles, REMAINDER_KERNEL)
+
+
+def _remainder_layout_expect(dtype: str, n: int, kind: str, variant: Variant) -> str | None:
+    """Say whether the loop takes one case of the layout sweep.
+
+    Args:
+        dtype: One of REMAINDER_SWEPT_TYPES.
+        n: Element count.
+        kind: TAKES, NEVER or MAYBE, for a plain float64 array.
+        variant: The array's layout.
+
+    Returns:
+        The loop's name for a plain float64 call it takes; ANY where NumPy
+        decides (another layout, a spelling that MAYBE takes, an integer
+        array that a float divisor promotes to float64, a list that NumPy
+        makes a float64 array); None otherwise, and wherever the loop is not
+        built.
+    """
+    if REMAINDER_KERNEL is None or kind == NEVER or n == 0:
+        return None
+    if dtype == "f64":
+        taken = kind == TAKES and variant.name in REMAINDER_TAKEN_LAYOUTS
+        return REMAINDER_KERNEL if taken else ANY
+    if dtype == "f32":
+        return ANY if variant.name == "list" else None
+    return ANY
+
+
+def _remainder_layout_cases() -> Iterator[Case]:
+    """Yield every spelling on every layout of every swept element type, empty and at the layout sizes."""
+    for dtype in REMAINDER_SWEPT_TYPES:
+        for n in (0, *LAYOUT_SIZES):
+            for text, call, kind in REMAINDER_SPELLINGS:
+                for variant in variants_for(dtype, n):
+                    expect = _remainder_layout_expect(dtype, n, kind, variant)
+                    yield Case("remainder", f"{text} {dtype} n={n} layout={variant.name}",
+                               partial(_built, dtype, n, variant), call, expect)
+
+
 # --- bottleneck's nanmean, nanstd, nanmin and nanmax -----------------------
 
 # The four functions served through bottleneck, each an operation of its own.
@@ -7555,6 +7901,7 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "median": median_cases,
     "unique": unique_cases,
     "inplace": inplace_cases,
+    "remainder": remainder_cases,
     **{f"bn.{function}": partial(bottleneck_cases, function) for function in BN_FUNCTIONS},
     "argsort": argsort_cases,
     "ufunc": ufunc_cases,

@@ -33,6 +33,7 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "argmax_rows_f32", "argmax_rows_f64", "argmin_rows_f32", "argmin_rows_f64",
     "add_inplace_f64", "subtract_inplace_f64", "add_inplace_f32", "subtract_inplace_f32",
     "multiply_inplace_f64", "divide_inplace_f64",
+    "remainder_f64",
     "ufunc_lane",
 };
 

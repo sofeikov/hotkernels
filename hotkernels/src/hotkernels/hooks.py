@@ -15,6 +15,7 @@ untouched.
 """
 from __future__ import annotations
 
+import math
 import operator
 import platform
 import sys
@@ -65,6 +66,19 @@ INPLACE_ARM64_ONLY = "ARM64 only: see docs/gradient-step-findings.md"
 PROBE_INPLACE_N = {np.float64: 131072, np.float32: 65536}
 # Value the in-place probes add to or subtract from each element.
 PROBE_INPLACE_STEP = 0.375
+# The operation of the float64 remainder loop, `x % c` with a number for c.
+# Like the in-place loops, the binding does not count the calls it leaves to
+# NumPy: every float64 remainder reaches the hook.
+REMAINDER = "remainder"
+# Why the remainder loop is not installed on another architecture.
+REMAINDER_ARM64_ONLY = "ARM64 only: see docs/remainder-design.md"
+# The divisors of the remainder probe: an angle in degrees, the fractional
+# part, a negative divisor, and 2 pi, which takes a division where the others
+# are powers of two or not.
+PROBE_REMAINDER_DIVISORS = (180.0, 1.0, -2.5, 2 * math.pi)
+# The probe's dividends are (i - PROBE_N / 2) * PROBE_REMAINDER_STEP: both
+# signs, zero, and exact multiples of some divisors.
+PROBE_REMAINDER_STEP = 0.625
 
 # Element count of a probe array. Large enough for every size threshold in
 # the binding, small enough that install() stays fast.
@@ -385,6 +399,16 @@ def _inplace(dtype: type, in_place: Callable[[np.ndarray, np.ndarray], np.ndarra
     w = np.arange(n, dtype=dtype)
     b = np.full(n, PROBE_INPLACE_STEP, dtype=dtype)
     return in_place(w, b) is w, w
+
+
+def _remainder() -> list[np.ndarray]:
+    """Probe the float64 remainder loop: `x % c` on PROBE_N values of both signs for each of PROBE_REMAINDER_DIVISORS.
+
+    Returns:
+        One result per divisor.
+    """
+    x = (np.arange(PROBE_N, dtype=np.float64) - PROBE_N // 2) * PROBE_REMAINDER_STEP
+    return [x % divisor for divisor in PROBE_REMAINDER_DIVISORS]
 
 
 def _clip_i64_with(clip: Callable[[np.ndarray, int, int], np.ndarray]) -> np.ndarray:
@@ -1021,6 +1045,7 @@ HOOKS: tuple[Hook, ...] = (
              (Probe("multiply_inplace_f64", partial(_inplace, np.float64, operator.imul)),)),
         Hook("loop.divide.f64", INNER_LOOP,
              (Probe("divide_inplace_f64", partial(_inplace, np.float64, operator.itruediv)),)),
+        Hook("loop.remainder.f64", INNER_LOOP, (Probe("remainder_f64", _remainder),)),
     ) if ON_ARM64 else ()),
     Hook("function.argmax", FUNCTION, (
         Probe("argmax_f32", partial(_argext_function, np.float32, np.argmax, 1.0)),
@@ -1284,6 +1309,9 @@ KERNELS: tuple[KernelInfo, ...] = (
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
     KernelInfo("divide_inplace_f64", "x /= y", "float64", INPLACE, ("loop.divide.f64",),
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+    # A loop built into the binding for Python's modulo by a number, on ARM64.
+    KernelInfo("remainder_f64", "x % c", "float64", REMAINDER, ("loop.remainder.f64",),
+               unbound_reason=None if ON_ARM64 else REMAINDER_ARM64_ONLY, builtin=True),
     # NumPy's own inner loops, called directly by the ufunc lane for
     # elementwise calls on small arrays: `a + b`, `a > 0`, `np.exp(a)`.
     KernelInfo("ufunc_lane", "elementwise ufuncs", "numeric", "ufunc", ("ufunc.call",), builtin=True,

@@ -50,7 +50,9 @@
 // cost and the loop hardly matters; for accumulations along the first axis
 // of a matrix, where the gain is the order in which memory is walked; and,
 // on ARM64, for float64 adds and subtracts in place, where what decides the
-// speed is which core's cache holds the output (hook_loop.c). They are plain
+// speed is which core's cache holds the output, and for float64 `x % c`
+// with a number for c, where NumPy's loop calls the C library's fmod once
+// per element (hook_loop.c). They are plain
 // C in the hook files, not
 // kernels from `kernels/`, and the judge does not see them; `delivery check`
 // compares them with NumPy as it does the rest of the binding. They are
@@ -77,6 +79,8 @@ typedef enum {
     HK_ARGMAX_ROWS_F32, HK_ARGMAX_ROWS_F64, HK_ARGMIN_ROWS_F32, HK_ARGMIN_ROWS_F64,
     HK_ADD_INPLACE_F64, HK_SUBTRACT_INPLACE_F64, HK_ADD_INPLACE_F32, HK_SUBTRACT_INPLACE_F32,
     HK_MULTIPLY_INPLACE_F64, HK_DIVIDE_INPLACE_F64,
+    // x % c on float64 with a number for c, ARM64 only (hook_loop.c).
+    HK_REMAINDER_F64,
     // Not a loop of the binding's own: NumPy's inner loops, called directly
     // for elementwise ufunc calls on small arrays (hook_ufunc.c).
     HK_UFUNC_LANE,

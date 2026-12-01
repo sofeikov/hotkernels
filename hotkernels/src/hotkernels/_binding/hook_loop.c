@@ -12,7 +12,18 @@
 // write their result over their first input: `w -= b`, `w += b`, `w *= 0.9`,
 // `w /= s`, and the in-place operation NumPy substitutes for `t + b` when `t`
 // is a temporary. See docs/gradient-step-findings.md and below.
+//
+// On ARM64 the loop of `remainder` on float64 is hooked too, for a number as
+// the divisor: `x % 180.0`, `np.remainder(x, c)`, `np.mod(x, c)`. NumPy's loop
+// calls the C library's fmod for each element; the binding's finds the same
+// bits with a division and a fused multiply-add on two elements at a time,
+// and raises the same floating-point flags (remainder_f64.h,
+// docs/remainder-design.md).
 #include "binding.h"
+
+#if defined(__aarch64__)
+#include "remainder_f64.h"
+#endif
 
 // Operands of the clip loop, in the order NumPy passes them.
 enum { CLIP_X, CLIP_LO, CLIP_HI, CLIP_OUT, CLIP_OPERANDS };
@@ -43,6 +54,7 @@ enum {
     LOOP_CLIP_F32, LOOP_CLIP_F64,
     LOOP_ADD_F64, LOOP_SUBTRACT_F64, LOOP_ADD_F32, LOOP_SUBTRACT_F32,
     LOOP_MULTIPLY_F64, LOOP_DIVIDE_F64,
+    LOOP_REMAINDER_F64,
     LOOP_COUNT
 };
 
@@ -300,12 +312,52 @@ HK_INPLACE_SCALAR_LOOP(loop_multiply_f64, LOOP_MULTIPLY_F64, multiply_inplace_f6
 HK_INPLACE_SCALAR_LOOP(loop_divide_f64, LOOP_DIVIDE_F64, divide_inplace_f64, divide_scalar_inplace_f64,
                        HK_DIVIDE_INPLACE_F64, double, INPLACE_MIN_N_F64)
 
+// ---------------------------------------------------------------- remainder
+
+// The bits of a double other than its sign, and those of infinity.
+#define REMAINDER_MAGNITUDE 0x7fffffffffffffffULL
+#define REMAINDER_INFINITY 0x7ff0000000000000ULL
+
+// The hook's loop for float64 remainder: taken when the dividend and the
+// output step by one element, the divisor steps by zero (a number, or a
+// column broadcast along each row) and is finite and not zero, the output is
+// the dividend or shares no byte with it, and the divisor shares no byte
+// with the output. Everything else is NumPy's: an array of divisors, a
+// strided operand, a divisor that is zero, infinite or NaN (NumPy's code
+// for those is the C library's fmod, with its flags), and operands that
+// overlap. Calls left to NumPy are not counted: every float64 remainder
+// reaches the hook.
+static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data) {
+    const npy_intp n = dimensions[0];
+    const npy_intp size = (npy_intp)sizeof(double);
+    if (n > 0 && steps[BINARY_IN1] == size && steps[BINARY_OUT] == size && steps[BINARY_IN2] == 0) {
+        const size_t bytes = (size_t)n * sizeof(double);
+        double c;
+        uint64_t c_bits;
+        memcpy(&c, args[BINARY_IN2], sizeof c);
+        memcpy(&c_bits, args[BINARY_IN2], sizeof c_bits);
+        // Finite and not zero, tested on the bits: a magnitude from the
+        // smallest subnormal up to the largest double. A floating-point
+        // comparison would raise the invalid flag for a signalling NaN.
+        const uint64_t magnitude = c_bits & REMAINDER_MAGNITUDE;
+        if (magnitude - 1 < REMAINDER_INFINITY - 1 &&
+            (args[BINARY_IN1] == args[BINARY_OUT] || hk_disjoint(args[BINARY_IN1], bytes, args[BINARY_OUT], bytes)) &&
+            hk_disjoint(args[BINARY_IN2], sizeof c, args[BINARY_OUT], bytes)) {
+            hk_remainder_f64((const double *)args[BINARY_IN1], (double *)args[BINARY_OUT], (size_t)n, c);
+            hk_take(HK_REMAINDER_F64);
+            return;
+        }
+    }
+    loops[LOOP_REMAINDER_F64].original(args, dimensions, steps, data);
+}
+
 #define LOOP_ADD_F64_WRAPPER loop_add_f64
 #define LOOP_SUBTRACT_F64_WRAPPER loop_subtract_f64
 #define LOOP_ADD_F32_WRAPPER loop_add_f32
 #define LOOP_SUBTRACT_F32_WRAPPER loop_subtract_f32
 #define LOOP_MULTIPLY_F64_WRAPPER loop_multiply_f64
 #define LOOP_DIVIDE_F64_WRAPPER loop_divide_f64
+#define LOOP_REMAINDER_F64_WRAPPER loop_remainder_f64
 #else
 // Not installed on other architectures: see docs/gradient-step-findings.md.
 #define LOOP_ADD_F64_WRAPPER NULL
@@ -314,6 +366,8 @@ HK_INPLACE_SCALAR_LOOP(loop_divide_f64, LOOP_DIVIDE_F64, divide_inplace_f64, div
 #define LOOP_SUBTRACT_F32_WRAPPER NULL
 #define LOOP_MULTIPLY_F64_WRAPPER NULL
 #define LOOP_DIVIDE_F64_WRAPPER NULL
+// Not installed on other architectures: see docs/remainder-design.md.
+#define LOOP_REMAINDER_F64_WRAPPER NULL
 #endif
 
 static hk_loop loops[LOOP_COUNT] = {
@@ -325,6 +379,7 @@ static hk_loop loops[LOOP_COUNT] = {
     [LOOP_SUBTRACT_F32] = {"subtract", BINARY_OPERANDS, NPY_FLOAT, LOOP_SUBTRACT_F32_WRAPPER, NULL},
     [LOOP_MULTIPLY_F64] = {"multiply", BINARY_OPERANDS, NPY_DOUBLE, LOOP_MULTIPLY_F64_WRAPPER, NULL},
     [LOOP_DIVIDE_F64] = {"divide", BINARY_OPERANDS, NPY_DOUBLE, LOOP_DIVIDE_F64_WRAPPER, NULL},
+    [LOOP_REMAINDER_F64] = {"remainder", BINARY_OPERANDS, NPY_DOUBLE, LOOP_REMAINDER_F64_WRAPPER, NULL},
 };
 
 // Return the ufunc numpy._core.umath.<name> as a new reference, or NULL with
@@ -386,6 +441,7 @@ hk_hook hk_loop_hooks[] = {
     {"loop.subtract.f32", loop_apply, loop_remove, LOOP_SUBTRACT_F32, false},
     {"loop.multiply.f64", loop_apply, loop_remove, LOOP_MULTIPLY_F64, false},
     {"loop.divide.f64", loop_apply, loop_remove, LOOP_DIVIDE_F64, false},
+    {"loop.remainder.f64", loop_apply, loop_remove, LOOP_REMAINDER_F64, false},
 #endif
     {NULL, NULL, NULL, 0, false},
 };

@@ -482,6 +482,30 @@ const STATEMENTS = [
         serve: (c) => builtin(c.type.inplace, "prefetching the output for a store") },
     ],
   },
+  { // hook_ufunc.c call_lane; below it hook_loop.c loop_remainder_f64, ARM64 only (docs/remainder-design.md).
+    family: ELEM, code: "x % 180.0", array: "x", detour: "3 to 4 ns",
+    types: [T("float64", LANE, { remainder: "remainder_f64" }), T("float32", LANE), OTHER],
+    typeText: "NumPy's loop needs no conversion of x: float64 and float32 take a Python float as they are",
+    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
+    path: [
+      { hook: "ufunc", checks: (c) => common(c, { layout: "x is contiguous (any shape)",
+        size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
+        given: ["the number is a Python float or int, or a NumPy number of x's type, and converts to x's type exactly", ...LANE_GIVEN] }),
+        // On Apple Silicon the loop the lane calls for float64 is the binding's own.
+        serve: (c) => (c.type.remainder && c.extra.arm
+          ? builtin(c.type.remainder, "called by the lane as NumPy's float64 remainder loop")
+          : LANE) },
+      { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.remainder),
+        via: "The lane passes the call on. NumPy runs its remainder ufunc, which calls its loop for float64 with the number as an operand that steps by zero bytes.",
+        checks: (c) => [
+          check("x and the output step by 8 bytes: contiguous", c.layoutOk),
+          check("the number steps by zero bytes, is finite and not zero, and is not inside the output", true),
+          check("the output is x itself, or shares no memory with it", true),
+          check("an Apple Silicon machine: on x86-64 the loop is not built", Boolean(c.extra.arm)),
+        ],
+        serve: (c) => builtin(c.type.remainder, "a division and a fused multiply-add for two elements at a time") },
+    ],
+  },
   { // hook_bottleneck.c call_nanmean and the column kernels.
     family: BN, code: "bn.nanmean(a, axis=0)", array: "a", sizes: false, fallback: "bottleneck",
     types: [T("float64", kernel("nanmean_cols_f64")), OTHER], typeText: "elements are float64",
