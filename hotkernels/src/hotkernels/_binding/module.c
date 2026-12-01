@@ -34,6 +34,7 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "clip_i64", "round_f64", "median_f64",
     "cumsum_rows_f64", "cumprod_rows_f64", "cummax_rows_f64", "cumfmax_rows_f64",
     "argmax_rows_f32", "argmax_rows_f64", "argmin_rows_f32", "argmin_rows_f64",
+    "sort_rows_f64", "sort_rows_i64", "argsort_rows_f64", "argsort_rows_i64",
     "add_inplace_f64", "subtract_inplace_f64", "add_inplace_f32", "subtract_inplace_f32",
     "multiply_inplace_f64", "divide_inplace_f64",
     "less_f64", "less_equal_f64", "greater_f64", "greater_equal_f64", "equal_f64", "not_equal_f64",
@@ -48,7 +49,7 @@ static const char *const HK_OPERATION_NAMES[HK_OPERATION_COUNT] = {
     "nonzero", "cumsum", "astype", "sum", "count_nonzero",
     "histogram", "bincount", "isin", "searchsorted", "interp",
     "where", "accumulate", "reduceat", "any", "round", "median",
-    "unique", "argsort", "ufunc", "compare",
+    "unique", "argsort", "ufunc", "compare", "sort",
     "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax",
 };
 

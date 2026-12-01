@@ -8512,7 +8512,15 @@ def argsort_cases() -> Iterator[Case]:
     by_text = {spelling.text: spelling for spelling in spellings}
     for case in unary_cases("argsort", ARGSORT_KERNELS, ARGSORT_NEIGHBOURS, spellings, empty_takes=False):
         layout = case.label.rsplit(" ", 1)[-1]
-        if layout == _MASKED_LAYOUT:
+        if layout == _ROWS_LAYOUT:
+            # A matrix of COLUMNS columns is short rows: the rows loop takes
+            # every spelling it knows, whatever the kind.
+            text, dtype, _size, _layout = case.label.rsplit(" ", 3)
+            if dtype in SORT_ROWS_TYPES and text in _ARGSORT_ROWS_TAKEN:
+                yield replace(case, expect=f"argsort_rows_{dtype}")
+            else:
+                yield case
+        elif layout == _MASKED_LAYOUT:
             # A masked array's own argsort fills the masked elements and calls
             # the method of the plain array underneath with the `kind` it was
             # given, whatever else the caller passed, so a call no kernel may
@@ -8553,6 +8561,399 @@ def argsort_cases() -> Iterator[Case]:
         # Times order like integers but for NaT, which sorts last: not the integer kernel's.
         yield Case("argsort", f"x.argsort(kind='stable') datetime64 n={n}",
                    lambda n=n: (values("i64", n).view("datetime64[ns]"),), _stable, None)
+    yield from sort_rows_cases("argsort")
+
+
+# ------------------------------------------------------ sorts along short rows
+
+# The widest row the rows loops take (SORT_ROWS_MAX_COLS in sort_rows.c).
+SORT_ROWS_MAX_COLS = 16
+# A call leaves at most one row in SORT_ROWS_LEFT_SHARE, and
+# SORT_ROWS_LEFT_FLOOR more, to NumPy; with more it is NumPy's whole (the
+# constants of the same names in sort_rows.c).
+SORT_ROWS_LEFT_SHARE = 8
+SORT_ROWS_LEFT_FLOOR = 64
+# Rows of the matrices that put the number of rows left to NumPy either side
+# of the limit.
+SORT_ROWS_ROUND_ROWS = 1000
+# Widths of the sweep: every width the loops take, and one past.
+SORT_ROWS_COLS = tuple(range(1, SORT_ROWS_MAX_COLS + 2))
+# Row counts of the sweep: one, either side of the argsort loop's four lanes,
+# and a count per width above the size from which the lock is released.
+SORT_ROWS_ROWS = (1, 3, 4, 5, 9)
+# Element types the loops sort, and others that must stay NumPy's.
+SORT_ROWS_TYPES = ("f64", "i64")
+SORT_ROWS_NEIGHBOURS = ("f32", "i32", "u64")
+# Shapes of the sweep over spellings and layouts: narrow, the widest taken,
+# and one past it.
+SORT_ROWS_LAYOUT_SHAPES = ((9, 3), (100, 7), (100, 16), (100, 17))
+# Smallest and one past the largest whole number of the matrices of ties.
+SORT_ROWS_TIE_RANGE = (-2, 3)
+# Every how many rows the float matrix of ties holds NaNs.
+SORT_ROWS_NAN_EVERY = 3
+# NaNs of other signs and payloads than np.nan: a sort that copied a NaN it
+# had not been given, or moved one of them past another, would change bits.
+SORT_ROWS_NAN_BITS = (0xFFF8000000000000, 0x7FF8000000000123, 0xFFF4000000000001)
+# The label ending of the matrix layout of the one-dimensional sweeps.
+_ROWS_LAYOUT = "layout=rows"
+# Spellings of the one-dimensional argsort sweep that the rows loop takes on
+# a matrix of COLUMNS columns: every kind and spelling it knows.
+_ARGSORT_ROWS_TAKEN = frozenset({
+    "x.argsort(kind='stable')", "np.argsort(x, kind='mergesort')", "x.argsort(stable=True)",
+    "np.argsort(x, stable=True)", "x.argsort(-1, 'stable')", "x.argsort(kind=None, stable=True)", "x.argsort()",
+    "np.argsort(x)", "x.argsort(kind='quicksort')", "x.argsort(kind='heapsort')", "x.argsort(stable=False)",
+    "x.argsort(stable=None)", "x.argsort(1, 'stable')",
+})
+
+
+def _sort_rows_matrix(dtype: str, rows: int, cols: int) -> np.ndarray:
+    """Return random elements of `dtype` as a C-ordered matrix of `rows` by `cols`."""
+    return values(dtype, rows * cols, arg="m").reshape(rows, cols).copy()
+
+
+def _sort_rows_ties(dtype: str, rows: int, cols: int, specials: bool = True) -> np.ndarray:
+    """Return a matrix of a few whole numbers, in which most rows hold equal elements.
+
+    Args:
+        dtype: Element type as a spec name.
+        rows: Row count.
+        cols: Elements per row.
+        specials: For float64, give the zeros random signs, put a NaN of
+            another kind (np.nan, its negative, NaNs with payloads) into
+            every SORT_ROWS_NAN_EVERY-th row, and infinities into some rows:
+            rows whose order NumPy decides. For int64, put the extremes into
+            some rows.
+
+    Returns:
+        The matrix. The same arguments always give the same matrix.
+    """
+    rng = np.random.default_rng(SEED)
+    m = rng.integers(*SORT_ROWS_TIE_RANGE, size=(rows, cols)).astype(np_dtype(dtype))
+    if not specials:
+        return m
+    if dtype == "f64":
+        m[m == 0] = np.where(rng.random(int((m == 0).sum())) < 0.5, -0.0, 0.0)
+        nans = np.array(SORT_ROWS_NAN_BITS, np.uint64).view(np.float64)
+        for r in range(0, rows, SORT_ROWS_NAN_EVERY):
+            m[r, rng.integers(0, cols)] = np.nan
+            m[r, rng.integers(0, cols)] = nans[r % len(nans)]
+        m[1::4, 0] = np.inf
+        m[2::4, -1] = -np.inf
+    else:
+        m[1::4, 0] = np.iinfo(np.int64).max
+        m[2::4, -1] = np.iinfo(np.int64).min
+    return m
+
+
+def _sort_rows_undecided_rows(dtype: str, left: int) -> np.ndarray:
+    """Return SORT_ROWS_ROUND_ROWS random rows of six, of which `left`, spread out, hold rows the loop leaves.
+
+    For float64 each such row holds both zeros and a NaN; for int64 it holds
+    a tie, which the argsort loop leaves to NumPy under kind="heapsort" and,
+    off ARM64, under the default kind.
+    """
+    m = _sort_rows_matrix(dtype, SORT_ROWS_ROUND_ROWS, 6)
+    rows = np.linspace(0, SORT_ROWS_ROUND_ROWS - 1, left).astype(int)
+    if dtype == "f64":
+        m[rows, :3] = (-0.0, 0.0, np.nan)
+    else:
+        m[rows, 1] = m[rows, 0]
+    return m
+
+
+def _sort_rows_binary(dtype: str, cols: int) -> np.ndarray:
+    """Return every row of `cols` zeros and ones, 2 ** cols rows: a network that sorts these sorts every row."""
+    return ((np.arange(1 << cols)[:, None] >> np.arange(cols)) & 1).astype(np_dtype(dtype))
+
+
+def _sort_in_place(m, **kwargs):
+    """Call `m.sort(**kwargs)` and return `m` with what the call returned."""
+    returned = m.sort(**kwargs)
+    return returned, m
+
+
+def _sort_rows_spellings(operation: str) -> tuple[tuple[tuple[str, Callable], ...], tuple[tuple[str, Callable], ...]]:
+    """Return the spellings of a sort along the rows that the rows loops take, and those that must not.
+
+    Args:
+        operation: "sort" or "argsort".
+
+    Returns:
+        (taking, never): each a tuple of (text, call). The first two of the
+        taking spellings are the ones the sweep over every value runs.
+    """
+    if operation == "sort":
+        taking = (
+            ("np.sort(m, axis=1)", lambda m: np.sort(m, axis=1)),
+            ("m.sort(axis=1)", lambda m: _sort_in_place(m, axis=1)),
+            ("np.sort(m)", np.sort),
+            ("np.sort(m, -1)", lambda m: np.sort(m, -1)),
+            ("np.sort(a=m, axis=1)", lambda m: np.sort(a=m, axis=1)),
+            ("np.sort(m, axis=1, kind=None, order=None)", lambda m: np.sort(m, axis=1, kind=None, order=None)),
+            ("np.sort(m, axis=1, kind='quicksort')", lambda m: np.sort(m, axis=1, kind="quicksort")),
+            ("np.sort(m, axis=-1, kind='stable')", lambda m: np.sort(m, axis=-1, kind="stable")),
+            ("np.sort(m, 1, 'mergesort')", lambda m: np.sort(m, 1, "mergesort")),
+            ("np.sort(m, axis=1, kind='heapsort')", lambda m: np.sort(m, axis=1, kind="heapsort")),
+            ("np.sort(m, axis=1, stable=True)", lambda m: np.sort(m, axis=1, stable=True)),
+            ("np.sort(m, axis=1, stable=False)", lambda m: np.sort(m, axis=1, stable=False)),
+            ("m.sort()", _sort_in_place),
+            ("m.sort(-1, 'stable')", lambda m: (m.sort(-1, "stable"), m)),
+            ("m.sort(axis=1, kind='heapsort')", lambda m: _sort_in_place(m, axis=1, kind="heapsort")),
+            ("m.sort(stable=True)", lambda m: _sort_in_place(m, stable=True)),
+        )
+        never = (
+            ("np.sort(m, axis=0)", lambda m: np.sort(m, axis=0)),
+            ("np.sort(m, axis=None)", lambda m: np.sort(m, axis=None)),
+            ("np.sort(m, axis=np.int64(1))", lambda m: np.sort(m, axis=np.int64(1))),
+            ("np.sort(m, axis=1, kind='Stable')", lambda m: np.sort(m, axis=1, kind="Stable")),
+            ("np.sort(m, axis=1, kind='q')", lambda m: np.sort(m, axis=1, kind="q")),
+            ("np.sort(m, axis=1, kind='stable', stable=True)", lambda m: np.sort(m, axis=1, kind="stable", stable=True)),
+            ("np.sort(m, axis=1, order='f0')", lambda m: np.sort(m, axis=1, order="f0")),
+            ("m.sort(axis=0)", lambda m: _sort_in_place(m, axis=0)),
+            ("m.sort(axis=True)", lambda m: _sort_in_place(m, axis=True)),
+            ("m.sort(axis=1, stable=1)", lambda m: _sort_in_place(m, axis=1, stable=1)),
+            ("m.sort(axis=1, bogus=1)", lambda m: _sort_in_place(m, axis=1, bogus=1)),
+        )
+        return taking, never
+    taking = (
+        ("np.argsort(m, axis=1)", lambda m: np.argsort(m, axis=1)),
+        ("m.argsort(axis=1)", lambda m: m.argsort(axis=1)),
+        ("np.argsort(m)", np.argsort),
+        ("m.argsort()", lambda m: m.argsort()),
+        ("m.argsort(-1)", lambda m: m.argsort(-1)),
+        ("np.argsort(a=m, axis=1)", lambda m: np.argsort(a=m, axis=1)),
+        ("np.argsort(m, axis=1, kind='quicksort')", lambda m: np.argsort(m, axis=1, kind="quicksort")),
+        ("np.argsort(m, axis=1, kind='stable')", lambda m: np.argsort(m, axis=1, kind="stable")),
+        ("np.argsort(m, kind='mergesort', axis=1)", lambda m: np.argsort(m, kind="mergesort", axis=1)),
+        ("np.argsort(m, axis=1, kind='heapsort')", lambda m: np.argsort(m, axis=1, kind="heapsort")),
+        ("np.argsort(m, axis=1, stable=True)", lambda m: np.argsort(m, axis=1, stable=True)),
+        ("m.argsort(axis=1, stable=False)", lambda m: m.argsort(axis=1, stable=False)),
+        ("m.argsort(1, 'stable', None)", lambda m: m.argsort(1, "stable", None)),
+    )
+    never = (
+        ("np.argsort(m, axis=0)", lambda m: np.argsort(m, axis=0)),
+        ("np.argsort(m, axis=None)", lambda m: np.argsort(m, axis=None)),
+        ("m.argsort(axis=np.int64(1))", lambda m: m.argsort(axis=np.int64(1))),
+        ("m.argsort(axis=1, kind='Stable')", lambda m: m.argsort(axis=1, kind="Stable")),
+        ("m.argsort(axis=1, kind='h')", lambda m: m.argsort(axis=1, kind="h")),
+        ("m.argsort(axis=1, kind='stable', stable=True)", lambda m: m.argsort(axis=1, kind="stable", stable=True)),
+        ("m.argsort(axis=1, order='f0')", lambda m: m.argsort(axis=1, order="f0")),
+        ("m.argsort(axis=1, descending=True)", lambda m: m.argsort(axis=1, descending=True)),
+        ("m.argsort(axis=2)", lambda m: m.argsort(axis=2)),
+        ("m.argsort(axis=1, bogus=1)", lambda m: m.argsort(axis=1, bogus=1)),
+    )
+    return taking, never
+
+
+def _sort_rows_expect(operation: str, dtype: str, rows: int, cols: int) -> str | None:
+    """Return the loop that takes a sort along the rows of a plain C-ordered matrix, or None.
+
+    Args:
+        operation: "sort" or "argsort".
+        dtype: Element type as a spec name.
+        rows: Row count; a matrix of none is NumPy's.
+        cols: Elements per row; more than SORT_ROWS_MAX_COLS, or none, is NumPy's.
+
+    Returns:
+        The name the binding counts the call under.
+    """
+    if dtype in SORT_ROWS_TYPES and rows > 0 and 1 <= cols <= SORT_ROWS_MAX_COLS:
+        return f"{operation}_rows_{dtype}"
+    return None
+
+
+# Ways a matrix can be laid out or wrapped, built from a C-ordered one, and
+# whether the rows loops take it: True, False, or ANY where NumPy's np.sort
+# makes a C-ordered copy first and calls its method, which the loop then
+# takes, or a wrapper's own method decides.
+_SORT_ROWS_LAYOUTS: tuple[tuple[str, Callable[[np.ndarray], object], bool | str], ...] = (
+    ("contiguous", np.copy, True),
+    ("fortran", np.asfortranarray, ANY),
+    ("strided rows", lambda m: np.repeat(m, 2, axis=0)[::2], ANY),
+    ("strided columns", lambda m: np.repeat(m, 2, axis=1)[:, ::2], ANY),
+    ("transposed", lambda m: np.ascontiguousarray(m.T).T, ANY),
+    ("misaligned", lambda m: _misaligned(m.ravel()).reshape(m.shape), ANY),
+    ("byteswapped", _byteswapped, False),
+    ("subclass", lambda m: m.copy().view(_Subclass), False),
+    ("memmap", _memmap, ANY),
+    ("matrix", np.asmatrix, ANY),
+    ("masked_array", lambda m: np.ma.array(m.copy()), ANY),
+    ("list", lambda m: m.tolist(), ANY),
+)
+
+
+def _sort_rows_kind(text: str) -> str:
+    """Return the kind a spelling asks for: "stable", "heap" or "quick" (NumPy's default)."""
+    if "heapsort" in text:
+        return "heap"
+    if "stable=False" in text:
+        return "quick"
+    return "stable" if any(word in text for word in ("'stable'", "mergesort", "stable=True")) else "quick"
+
+
+def _sort_rows_undecided(operation: str, kind: str, m: np.ndarray) -> int:
+    """Count the rows of `m` that the binding's rows loop hands to NumPy (see sort_rows.c).
+
+    Args:
+        operation: "sort" or "argsort".
+        kind: What _sort_rows_kind says of the spelling.
+        m: The matrix, two-dimensional.
+
+    Returns:
+        For np.sort, the float64 rows holding a NaN or zeros of both signs.
+        For np.argsort, the rows holding two equal elements (NaNs are equal
+        to each other) when the loop's stable order may not be NumPy's: the
+        heapsort kind, and the default kind off ARM64.
+    """
+    if operation == "sort":
+        # A row of one element is itself: the loop copies it and asks nothing.
+        if m.dtype.kind != "f" or m.shape[1] < 2:
+            return 0
+        bits = m.view(np.uint64)
+        both_zeros = (bits == np.uint64(1 << 63)).any(axis=1) & (bits == 0).any(axis=1)
+        return int((np.isnan(m).any(axis=1) | both_zeros).sum())
+    if kind == "stable" or (kind == "quick" and ON_ARM64):
+        return 0
+    s = np.sort(m, axis=1)
+    equal = (s[:, 1:] == s[:, :-1])
+    if m.dtype.kind == "f":
+        equal |= np.isnan(s[:, 1:]) & np.isnan(s[:, :-1])
+    return int(equal.any(axis=1).sum())
+
+
+def _sort_rows_case(operation: str, label: str, maker: Callable[[], object], call: Callable,
+                    expect: str | None) -> Case:
+    """Return one case of a sort along rows, its one argument built by `maker`.
+
+    Where `expect` names a rows loop and the argument is a matrix, the loop
+    takes the call only if it hands no more than one row in
+    SORT_ROWS_LEFT_SHARE, and SORT_ROWS_LEFT_FLOOR more, to NumPy; with more
+    the whole call is NumPy's, and the expectation says so.
+    """
+    if expect not in (None, ANY):
+        m = maker()
+        if isinstance(m, np.ndarray) and m.ndim == 2:
+            limit = len(m) // SORT_ROWS_LEFT_SHARE + SORT_ROWS_LEFT_FLOOR
+            if _sort_rows_undecided(operation, _sort_rows_kind(label), m) > limit:
+                expect = None
+    return Case(operation, label, partial(_made, maker), call, expect)
+
+
+def _sort_rows_value_cases(operation: str) -> Iterator[Case]:
+    """Yield every value class of both element types at every width and row count, for the two main spellings.
+
+    Args:
+        operation: "sort" or "argsort".
+
+    Yields:
+        The cases.
+    """
+    taking, _ = _sort_rows_spellings(operation)
+    for dtype in SORT_ROWS_TYPES:
+        for cols in SORT_ROWS_COLS:
+            for rows in (*SORT_ROWS_ROWS, _any_large_rows(cols)):
+                expect = _sort_rows_expect(operation, dtype, rows, cols)
+                # NumPy's own float np.sort of rows of 17 or more is not
+                # repeatable on ARM64 where a row holds zeros of both signs:
+                # its Highway sort draws random pivots. Such rows are compared
+                # only where NumPy answers the same twice.
+                unrepeatable = operation == "sort" and dtype == "f64" and cols > SORT_ROWS_MAX_COLS
+                for _, cls, label, maker in value_arrays(dtype, (rows * cols,), arg="m"):
+                    if unrepeatable and cls == "zeros":
+                        continue
+                    shape = f"{rows}x{cols} {label.split(' ', 1)[1]}"
+                    for text, call in taking[:2]:
+                        yield _sort_rows_case(operation, f"{text} {dtype} {shape}", partial(_any_matrix, maker, cols),
+                                              call, expect)
+                for text, call in taking:
+                    for specials in (False,) if unrepeatable else (True, False):
+                        name = "ties, NaNs, signed zeros, infinities" if specials else "ties"
+                        yield _sort_rows_case(operation, f"{text} {dtype} {rows}x{cols} {name}",
+                                              partial(_sort_rows_ties, dtype, rows, cols, specials), call, expect)
+            if 2 <= cols <= SORT_ROWS_MAX_COLS:
+                # Every row of zeros and ones: the proof of the network for this width.
+                for text, call in taking[:2]:
+                    yield _sort_rows_case(operation, f"{text} {dtype} every row of {cols} zeros and ones",
+                                          partial(_sort_rows_binary, dtype, cols), call,
+                                          _sort_rows_expect(operation, dtype, 1 << cols, cols))
+
+
+def _sort_rows_layout_cases(operation: str) -> Iterator[Case]:
+    """Yield every spelling, every layout and other element types and shapes, at a few shapes.
+
+    Args:
+        operation: "sort" or "argsort".
+
+    Yields:
+        The cases.
+    """
+    taking, never = _sort_rows_spellings(operation)
+    for dtype in SORT_ROWS_TYPES:
+        for rows, cols in SORT_ROWS_LAYOUT_SHAPES:
+            shape = f"{rows}x{cols}"
+            expect = _sort_rows_expect(operation, dtype, rows, cols)
+            matrix = partial(_sort_rows_matrix, dtype, rows, cols)
+            for text, call in never:
+                yield _sort_rows_case(operation, f"{text} {dtype} {shape}", matrix, call, None)
+            for layout, build, takes in _SORT_ROWS_LAYOUTS:
+                laid_out = partial(_argext_laid_out, build, dtype, rows, cols)
+                layout_expect = expect if takes is True else (None if takes is False or expect is None else ANY)
+                for text, call in taking[:2]:
+                    yield _sort_rows_case(operation, f"{text} {dtype} {shape} layout={layout}", laid_out, call,
+                                          layout_expect)
+            for text, call in taking[:2]:
+                readonly = partial(_argext_laid_out, _readonly, dtype, rows, cols)
+                # np.sort copies a read-only matrix and m.sort raises on it;
+                # an argsort only reads it.
+                readonly_expect = None if text.startswith("m.sort") else expect
+                yield _sort_rows_case(operation, f"{text} {dtype} {shape} layout=readonly", readonly, call,
+                                      readonly_expect)
+                cube = partial(lambda r, c: _sort_rows_matrix(dtype, r, c).reshape(r, 1, c), rows, cols)
+                yield _sort_rows_case(operation, f"{text} {dtype} {shape} as 3-D", cube, call, None)
+                longlong = partial(lambda r, c: _sort_rows_matrix("i64", r, c).astype(np.longlong), rows, cols)
+                if dtype == "i64":
+                    yield _sort_rows_case(operation, f"{text} longlong {shape}", longlong, call, expect)
+    for other in SORT_ROWS_NEIGHBOURS:
+        for text, call in taking[:2]:
+            yield _sort_rows_case(operation, f"{text} {other} 9x3", partial(_sort_rows_matrix, other, 9, 3), call, None)
+    for dtype in SORT_ROWS_TYPES:
+        for text, call in taking[:2]:
+            for rows, cols in ((3, 0), (0, 3), (0, 0)):
+                yield _sort_rows_case(operation, f"{text} {dtype} {rows}x{cols}",
+                                      partial(_sort_rows_matrix, dtype, rows, cols), call, None)
+            # Ties, NaNs and zeros of both signs in most rows: a float sort, and
+            # an argsort that leaves ties to NumPy, is NumPy's whole.
+            yield _sort_rows_case(operation, f"{text} {dtype} 1000x6 ties in every row",
+                                  partial(_sort_rows_ties, dtype, 1000, 6), call,
+                                  _sort_rows_expect(operation, dtype, 1000, 6))
+        # Either side of the most rows a call may leave to NumPy, 189 of 1000.
+        limit = SORT_ROWS_ROUND_ROWS // SORT_ROWS_LEFT_SHARE + SORT_ROWS_LEFT_FLOOR
+        for left in (limit, limit + 1):
+            for text, call in taking:
+                yield _sort_rows_case(operation, f"{text} {dtype} {SORT_ROWS_ROUND_ROWS}x6, {left} rows undecided",
+                                      partial(_sort_rows_undecided_rows, dtype, left), call,
+                                      _sort_rows_expect(operation, dtype, SORT_ROWS_ROUND_ROWS, 6))
+
+
+def sort_rows_cases(operation: str) -> Iterator[Case]:
+    """Yield the cases of a sort along the last axis of a matrix of a few columns.
+
+    The function hook of np.sort and the method hooks of sort and argsort
+    take a plain, C-ordered, aligned, two-dimensional float64 or int64 array
+    with 1 to SORT_ROWS_MAX_COLS columns and at least one row, `axis` 1 or -1
+    as a Python int or absent, `order` absent or None and any kind NumPy
+    names in full; see the binding's sort_rows.c. Rows whose order NumPy
+    decides go to NumPy inside the call, so every case of those is compared
+    bit for bit like the rest.
+
+    Args:
+        operation: "sort" or "argsort".
+
+    Yields:
+        The cases.
+    """
+    yield from _sort_rows_value_cases(operation)
+    yield from _sort_rows_layout_cases(operation)
 
 
 # ------------------------------------------------------------------ ufunc lane
@@ -9156,6 +9557,7 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "remainder": remainder_cases,
     **{f"bn.{function}": partial(bottleneck_cases, function) for function in BN_FUNCTIONS},
     "argsort": argsort_cases,
+    "sort": partial(sort_rows_cases, "sort"),
     "ufunc": ufunc_cases,
 }
 

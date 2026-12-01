@@ -169,6 +169,13 @@ PROBE_FACTOR = 3
 # elements, which a sort that is not stable would put in another order.
 PROBE_SORT_STEP = 617
 PROBE_SORT_TIES = 4
+# Columns of the matrix the short-row sort probes sort along its rows: one of
+# the widths the loops take.
+PROBE_SORT_ROWS_COLS = 10
+# Every how many rows of the float64 short-row probe matrix a group of five
+# rows places zeros of both signs and a NaN, each in its own way (see
+# _sort_rows_matrix): few enough rows that the loop keeps the call.
+PROBE_SORT_ROWS_EVERY = 20
 
 # The float sum probes add the values ((i * PROBE_SORT_STEP) mod
 # PROBE_SUM_N - PROBE_SUM_N // 2) / PROBE_SUM_DIVISOR + PROBE_SUM_OFFSET.
@@ -1093,6 +1100,51 @@ def _argsort(dtype: type) -> np.ndarray:
     return np.argsort(np.array(values, dtype), kind="stable")
 
 
+def _sort_rows_matrix(dtype: type) -> np.ndarray:
+    """Return the matrix the short-row sort probes sort: PROBE_SORT_ROWS_COLS columns of shuffled values with ties.
+
+    Each row holds the values ((PROBE_SORT_STEP * i) mod PROBE_N) //
+    PROBE_SORT_TIES for its stretch of i, so most rows hold equal elements,
+    whose order a sort that is not NumPy's would change. For float64 four
+    rows in every PROBE_SORT_ROWS_EVERY hold zeros of both signs, at
+    both ends and in both orders, and a fifth a NaN: rows whose order NumPy
+    decides, and which a sorting network would put in another order.
+
+    Args:
+        dtype: Element type of the matrix.
+
+    Returns:
+        A new C-ordered matrix.
+    """
+    values = [(PROBE_SORT_STEP * i % PROBE_N) // PROBE_SORT_TIES for i in range(PROBE_N)]
+    rows = PROBE_N // PROBE_SORT_ROWS_COLS
+    m = np.array(values[: rows * PROBE_SORT_ROWS_COLS], dtype).reshape(rows, PROBE_SORT_ROWS_COLS)
+    if dtype == np.float64:
+        m[0::PROBE_SORT_ROWS_EVERY, :2] = (-0.0, 0.0)
+        m[1::PROBE_SORT_ROWS_EVERY, :2] = (0.0, -0.0)
+        m[2::PROBE_SORT_ROWS_EVERY, [0, -1]] = (-0.0, 0.0)
+        m[3::PROBE_SORT_ROWS_EVERY, [0, -1]] = (0.0, -0.0)
+        m[4::PROBE_SORT_ROWS_EVERY, 1] = np.nan
+    return m
+
+
+def _sort_rows_function() -> np.ndarray:
+    """Probe the function hook: `np.sort(m, axis=1)` on the float64 probe matrix."""
+    return np.sort(_sort_rows_matrix(np.float64), axis=1)
+
+
+def _sort_rows_method(dtype: type) -> np.ndarray:
+    """Probe the method hook: `m.sort(axis=1)` in place, returning the matrix it sorted."""
+    m = _sort_rows_matrix(dtype)
+    m.sort(axis=1)
+    return m
+
+
+def _argsort_rows(dtype: type) -> np.ndarray:
+    """Probe the method hook: `np.argsort(m, axis=1)` of the default kind, whose order of ties must be NumPy's."""
+    return np.argsort(_sort_rows_matrix(dtype), axis=1)
+
+
 # Element count of the ufunc lane's probes: far below every threshold of the lane.
 LANE_PROBE_N = 16
 # Rows and columns of the matrix the lane's row probe subtracts a row from.
@@ -1271,6 +1323,7 @@ HOOKS: tuple[Hook, ...] = (
     Hook("function.around", FUNCTION, (Probe("round_f64", partial(_round_with, np.around)),)),
     Hook("function.median", FUNCTION, (Probe("median_f64", _median),)),
     Hook("function.unique", FUNCTION, (Probe("unique_i64", _unique),)),
+    Hook("function.sort", FUNCTION, (Probe("sort_rows_f64", _sort_rows_function),)),
     Hook("method.astype", METHOD, (Probe("cast_u8_f32", _astype),)),
     Hook("method.sum", METHOD, (
         Probe("sum_u8", _sum_method),
@@ -1342,6 +1395,12 @@ HOOKS: tuple[Hook, ...] = (
         Probe("argsort_f64", partial(_argsort, np.float64)),
         Probe("argsort_i64", partial(_argsort, np.int64)),
         Probe("argsort_u64", partial(_argsort, np.uint64)),
+        Probe("argsort_rows_f64", partial(_argsort_rows, np.float64)),
+        Probe("argsort_rows_i64", partial(_argsort_rows, np.int64)),
+    )),
+    Hook("method.sort", METHOD, (
+        Probe("sort_rows_f64", partial(_sort_rows_method, np.float64)),
+        Probe("sort_rows_i64", partial(_sort_rows_method, np.int64)),
     )),
     Hook("index.get", INDEXING, (
         Probe("compress_f32", partial(_compress, np.float32)),
@@ -1471,6 +1530,12 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("argsort_f64", "np.argsort, stable", "float64", "argsort", ("method.argsort",)),
     KernelInfo("argsort_i64", "np.argsort, stable", "int64", "argsort", ("method.argsort",)),
     KernelInfo("argsort_u64", "np.argsort, stable", "uint64", "argsort", ("method.argsort",)),
+    # Loops built into the binding: sorts along the rows of a matrix of 1 to
+    # 16 columns, np.sort(m, axis=1), m.sort(axis=1) and np.argsort(m, axis=1).
+    KernelInfo("argsort_rows_f64", "argsort(axis=1)", "float64", "argsort", ("method.argsort",), builtin=True),
+    KernelInfo("argsort_rows_i64", "argsort(axis=1)", "int64", "argsort", ("method.argsort",), builtin=True),
+    KernelInfo("sort_rows_f64", "sort(axis=1)", "float64", "sort", ("function.sort", "method.sort"), builtin=True),
+    KernelInfo("sort_rows_i64", "sort(axis=1)", "int64", "sort", ("function.sort", "method.sort"), builtin=True),
     # A loop built into the binding, for short arrays.
     KernelInfo("round_f64", "np.round", "float64", "round", ("function.round", "function.around", "method.round"),
                builtin=True),
