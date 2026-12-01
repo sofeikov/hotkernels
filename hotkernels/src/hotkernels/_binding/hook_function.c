@@ -1397,7 +1397,7 @@ static PyObject *run_clip(PyArrayObject *x, hk_kernel kernel, double lo, double 
 // clip loop computes it for integers. Compiled for the kernels' level, where
 // the compiler makes it a compare and a blend per four elements; for any
 // x86-64 it would leave it a scalar loop, since SSE2 has no 64-bit compare.
-static HK_TARGET_KERNEL_LEVEL void clip_i64_loop(const int64_t *restrict x, int64_t *restrict out, size_t n,
+static HK_TARGET_KERNEL_LEVEL void clip_i64_loop(const hk_any_i64 *restrict x, int64_t *restrict out, size_t n,
                                                  int64_t lo, int64_t hi) {
     for (size_t i = 0; i < n; i++) {
         const int64_t raised = x[i] < lo ? lo : x[i];
