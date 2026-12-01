@@ -136,6 +136,8 @@ PROBE_RUN = 16
 # put a NaN: about every other run of PROBE_RUN holds one, so that both a NaN
 # result and a maximum or minimum are checked.
 PROBE_PROPAGATING_NAN_STRIDE = 37
+# The names platform.machine() gives x86-64 under Linux and macOS.
+X86_64_MACHINES = ("x86_64", "AMD64")
 
 # Columns of the matrix the argmax(axis=1) probes search: narrower than the
 # rows the binding gives to the kernels, so its own loop takes them.
@@ -773,7 +775,8 @@ def _reduceat(ufunc: np.ufunc, dtype: type) -> np.ndarray:
     PROBE_STRIDE-th position for `np.fmax` and `np.fmin`, where every run
     still holds numbers, so no result is a NaN; and at every
     PROBE_PROPAGATING_NAN_STRIDE-th for `np.maximum` and `np.minimum`, where
-    a run that holds one gives a NaN and the others a number. The last start is repeated, which
+    a run that holds one gives a NaN and the others a number (on ARM64 only:
+    on x86-64 such a call is NumPy's, and their probe holds no NaN). The last start is repeated, which
     gives the first of the two the single element at that start, as NumPy
     does when a start is not below the next. A kernel that handled a NaN the
     other ufunc's way, took the wrong one of maximum and minimum, or reduced
@@ -788,9 +791,14 @@ def _reduceat(ufunc: np.ufunc, dtype: type) -> np.ndarray:
         What the call returned.
     """
     values = _running_max_probe()
-    stride = PROBE_PROPAGATING_NAN_STRIDE if ufunc in (np.maximum, np.minimum) else PROBE_STRIDE
-    for i in range(stride, PROBE_N, stride):
-        values[i] = float("nan")
+    propagating = ufunc in (np.maximum, np.minimum)
+    # On x86-64 the binding leaves a NaN result of np.maximum and np.minimum
+    # to NumPy, whose NaN there is its own (any_nan_f64 in hook_method.c), so
+    # a NaN in their probe would be a call the kernel must not take.
+    if not (propagating and platform.machine() in X86_64_MACHINES):
+        stride = PROBE_PROPAGATING_NAN_STRIDE if propagating else PROBE_STRIDE
+        for i in range(stride, PROBE_N, stride):
+            values[i] = float("nan")
     starts = list(range(0, PROBE_N, PROBE_RUN))
     starts.insert(-1, starts[-1])
     return ufunc.reduceat(np.array(values, dtype), np.array(starts, np.intp))
