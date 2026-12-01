@@ -20,6 +20,7 @@ import math
 import operator
 import platform
 import tempfile
+import warnings
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -1730,6 +1731,972 @@ def median_cases() -> Iterator[Case]:
                            partial(_built, dtype, n, variant), spelling.call, expect)
 
 
+# -------------------------------------------------- nanmean, nanvar, nanstd
+
+# Element type (spec name) -> the kernel that serves np.nanmean, and the one
+# that serves np.nanvar and np.nanstd.
+NANMEAN_KERNELS = {"f64": "nanmean_f64"}
+NANVAR_KERNELS = {"f64": "nanvar_f64"}
+# Element types neither has a kernel for: float32, and an integer type, whose
+# nan functions are np.mean, np.var and np.std.
+NAN_NEIGHBOURS = ("f32", "i64")
+# Sizes of the sweeps over NaN densities and over the values of ddof: either
+# side of NumPy's blocks of 8 and 128 elements and of its first splits, and
+# either side of the size from which the hook releases the interpreter lock.
+NAN_BLOCK_SIZES = (1, 2, 7, 8, 9, 15, 16, 17, 127, 128, 129, 135, 136, 137, 255, 256, 257, 1023, 1024, 1025,
+                   8191, 8192, 8193, 100003)
+# Shares of NaN in the density sweep: none, a few, half, nearly all, all.
+NAN_DENSITIES = (0.0, 0.01, 0.5, 0.99, 1.0)
+# Values of ddof given by keyword: NumPy's default, the sample variance, more
+# than one, a negative one, and the largest the binding takes, which leaves no
+# degree of freedom; one beyond it, and a float, a NumPy integer and a bool,
+# which are NumPy's.
+NAN_DDOFS_TAKEN = (0, 1, 2, -1)
+NAN_DDOF_LIMIT = 1 << 32
+# Small arrays at the edges of what the kernels take, as (label, values).
+NAN_EDGES = (
+    ("one NaN", (np.nan,)),
+    ("one -0.0", (-0.0,)),
+    ("-0.0 and NaN", (-0.0, np.nan)),
+    ("nine -0.0 and a NaN", (-0.0,) * 9 + (np.nan,)),
+    ("-0.0 and 0.0", (-0.0, 0.0)),
+    ("inf", (np.inf, 1.0, np.nan)),
+    ("inf and -inf", (np.inf, -np.inf, np.nan)),
+    ("the largest twice: the sum overflows", (_DBL_MAX, _DBL_MAX, np.nan)),
+    ("the largest and its negative: a square overflows", (_DBL_MAX, -_DBL_MAX)),
+    ("the smallest subnormal and NaN", (_DBL_TRUE_MIN, np.nan)),
+    ("the smallest subnormal and 0: the mean underflows", (_DBL_TRUE_MIN, 0.0)),
+    ("two smallest normals and a NaN", (_DBL_MIN, _DBL_MIN, np.nan)),
+    ("1e-200 and 2e-200: the squares underflow", (1e-200, 2e-200)),
+)
+
+
+def _nan_spec_classes(kernel: str) -> dict[str, Callable]:
+    """Return the value classes a nan kernel's spec gives its input, by name."""
+    return dict(spec(kernel).args[0].classes)
+
+
+def _nan_expect(kernel: str, call: Callable, x: object) -> str | None:
+    """Say whether the binding takes a call of np.nanmean, np.nanvar or np.nanstd on an array it accepts.
+
+    The binding takes the call when the kernel's result is finite and its
+    arithmetic raised none of the flags NumPy reports. The kernel makes
+    NumPy's operations, except that it compares a signalling NaN where NumPy's
+    isnan does not, and it divides 0 by 0 for the mean of no element where
+    NumPy does so under np.errstate(invalid="ignore"). So it is NumPy's own
+    call, run with every floating-point error raised and every warning an
+    error, that says whether the arithmetic raises.
+
+    Args:
+        kernel: The kernel that would take the call.
+        call: Makes the call on the array.
+        x: The array, which the binding accepts by its type and layout.
+
+    Returns:
+        `kernel`, or None when the call is NumPy's.
+    """
+    a = np.asarray(x, dtype=np.float64).ravel()
+    bits = a.view(np.uint64)
+    signalling = np.isnan(a) & ((bits & np.uint64(1 << 51)) == 0)
+    if signalling.any() or np.isnan(a).all():
+        return None
+    try:
+        with warnings.catch_warnings(), np.errstate(all="raise"):
+            warnings.simplefilter("error", RuntimeWarning)
+            result = call(x)
+    except (FloatingPointError, RuntimeWarning):
+        return None
+    return kernel if np.isfinite(result) else None
+
+
+def _nan_dense(n: int, share: float) -> np.ndarray:
+    """Build random float64 values with a share of them NaN, at random places.
+
+    Args:
+        n: Element count.
+        share: Share of the elements that are NaN, from 0 to 1.
+
+    Returns:
+        A contiguous array; the same arguments always give the same array.
+    """
+    x = values("f64", n)
+    x[np.random.default_rng(SEED).random(n) < share] = np.nan
+    return x
+
+
+def _nan_shaped(build: Callable[[np.ndarray], np.ndarray], shape: tuple[int, ...], maker: Callable[[], np.ndarray]) -> np.ndarray:
+    """Return an array of a maker's values reshaped and laid out by `build`."""
+    return build(maker().reshape(shape))
+
+
+def _nanmean_out(x):
+    """Call `np.nanmean(x, out=o)` into a new zero-dimensional float64 array and return it."""
+    return np.nanmean(x, out=np.empty((), np.float64))
+
+
+def _nanvar_out(function: Callable, x):
+    """Call `function(x, out=o)` into a new zero-dimensional float64 array and return it."""
+    return function(x, out=np.empty((), np.float64))
+
+
+def _nanvar_mean(function: Callable, x):
+    """Call `function(x, mean=m)` with NumPy's own mean, kept as an array of the same dimensions."""
+    return function(x, mean=np.nanmean(x, keepdims=True))
+
+
+def _nan_where(function: Callable, x):
+    """Call `function(x, where=w)` with a mask that is True everywhere."""
+    return function(x, where=np.ones(np.shape(x), bool))
+
+
+def _nan_errstate(setting: str, call: Callable, x):
+    """Make a call with every floating-point error set to `setting`.
+
+    Args:
+        setting: A value np.errstate takes, such as "raise" or "warn".
+        call: Makes the call on the array.
+        x: The array.
+
+    Returns:
+        What the call returned.
+    """
+    with np.errstate(all=setting):
+        return call(x)
+
+
+def _nan_spellings(function: Callable) -> tuple[Spelling, ...]:
+    """Return the ways of writing a call of np.nanmean, np.nanvar or np.nanstd that the sweeps over layouts make.
+
+    Args:
+        function: np.nanmean, np.nanvar or np.nanstd.
+
+    Returns:
+        The spellings, those the kernel takes first.
+    """
+    name = f"np.{function.__name__}"
+    variance = function is not np.nanmean
+    spellings = [
+        Spelling(f"{name}(x)", function),
+        Spelling(f"{name}(a=x)", lambda x: function(a=x), sweep_values=False),
+        Spelling(f"{name}(x, None)", lambda x: function(x, None), sweep_values=False),
+        Spelling(f"{name}(x, axis=None)", lambda x: function(x, axis=None), sweep_values=False),
+        Spelling(f"{name}(x, axis=0)", lambda x: function(x, axis=0), any_shape=False, sweep_values=False),
+        Spelling(f"{name}(x, axis=-1)", lambda x: function(x, axis=-1), any_shape=False, sweep_values=False),
+        Spelling(f"{name}(x, dtype=None, out=None)", lambda x: function(x, dtype=None, out=None), sweep_values=False),
+        Spelling(f"{name}(x, keepdims=False)", lambda x: function(x, keepdims=False), sweep_values=False),
+        Spelling(f"{name}(x, axis=1)", lambda x: function(x, axis=1), NEVER),
+        Spelling(f"{name}(x, axis=np.int64(0))", lambda x: function(x, axis=np.int64(0)), NEVER),
+        Spelling(f"{name}(x, axis=(0,))", lambda x: function(x, axis=(0,)), NEVER),
+        Spelling(f"{name}(x, dtype=np.float64)", lambda x: function(x, dtype=np.float64), NEVER),
+        Spelling(f"{name}(x, dtype=np.float32)", lambda x: function(x, dtype=np.float32), NEVER),
+        Spelling(f"{name}(x, out=o)", partial(_nanvar_out, function), NEVER),
+        Spelling(f"{name}(x, keepdims=True)", lambda x: function(x, keepdims=True), NEVER),
+        Spelling(f"{name}(x, where=w)", partial(_nan_where, function), NEVER),
+        Spelling(f"{name}(x, where=True)", lambda x: function(x, where=True), NEVER),
+        Spelling(f"{name}(x, bogus=1)", lambda x: function(x, bogus=1), NEVER),
+    ]
+    if variance:
+        spellings[1:1] = [
+            Spelling(f"{name}(x, ddof=1)", lambda x: function(x, ddof=1)),
+            Spelling(f"{name}(x, None, None, None, 1, False)", lambda x: function(x, None, None, None, 1, False),
+                     sweep_values=False),
+        ]
+        spellings += [
+            Spelling(f"{name}(x, ddof=1.0)", lambda x: function(x, ddof=1.0), NEVER),
+            Spelling(f"{name}(x, ddof=np.int64(1))", lambda x: function(x, ddof=np.int64(1)), NEVER),
+            Spelling(f"{name}(x, ddof=True)", lambda x: function(x, ddof=True), NEVER),
+            Spelling(f"{name}(x, ddof={NAN_DDOF_LIMIT + 1})", lambda x: function(x, ddof=NAN_DDOF_LIMIT + 1), NEVER),
+            Spelling(f"{name}(x, correction=1)", lambda x: function(x, correction=1), NEVER),
+            Spelling(f"{name}(x, mean=m)", partial(_nanvar_mean, function), NEVER),
+        ]
+    else:
+        spellings.insert(1, Spelling(f"{name}(x, None, None, None, False)", lambda x: function(x, None, None, None, False),
+                                     sweep_values=False))
+    return tuple(spellings)
+
+
+# Layouts (VARIANTS by name) the nan hooks take: exactly an ndarray in native
+# byte order, C- or F-contiguous, aligned or not, of any number of dimensions.
+NAN_TAKEN_LAYOUTS = frozenset({"contiguous", "misaligned", "readonly", "rows", "fortran_rows", "zero_d"})
+
+
+def _nan_layout_expect(kernel: str | None, spelling: Spelling, variant: Variant, x: object) -> str | None:
+    """Say whether the binding takes a call on an array of one of VARIANTS.
+
+    Args:
+        kernel: The kernel for the array's element type, or None.
+        spelling: How the call is written.
+        variant: How the array is laid out.
+        x: The array as built.
+
+    Returns:
+        The kernel name, None, or ANY.
+    """
+    if kernel is None or spelling.kind == NEVER:
+        return None
+    if not variant.predictable:
+        return ANY
+    if variant.name not in NAN_TAKEN_LAYOUTS or np.size(x) == 0:
+        return None
+    if variant.dims != 1 and not spelling.any_shape:
+        return None
+    return _nan_expect(kernel, spelling.call, x)
+
+
+def nan_cases(function: Callable) -> Iterator[Case]:
+    """Yield the cases of np.nanmean, or of np.nanvar or np.nanstd.
+
+    The function hook takes a float64 ndarray in native byte order, C- or
+    F-contiguous, of at least one element, with axis absent or None (or 0 or
+    -1 for one dimension), dtype and out absent or None, keepdims unset or
+    False, where (and for the variance mean and correction) unset, and ddof a
+    Python int; when the kernel's result is finite and its arithmetic raised
+    nothing NumPy reports. See hook_function.c.
+
+    Args:
+        function: np.nanmean, np.nanvar or np.nanstd. The cases of the last
+            two are counted under nanvar.
+    """
+    mean = function is np.nanmean
+    operation, kernel = ("nanmean", "nanmean_f64") if mean else ("nanvar", "nanvar_f64")
+    name = f"np.{function.__name__}"
+    calls = [(f"{name}(x)", function)]
+    if not mean:
+        calls.append((f"{name}(x, ddof=1)", lambda x: function(x, ddof=1)))
+    # Every value class of the judge and of the kernel's spec, at every size.
+    own = _nan_spec_classes(kernel)
+    for text, call in calls:
+        for n, _, label, maker in value_arrays("f64"):
+            yield Case(operation, f"{text} f64 {label}", partial(_made, maker), call, _nan_expect(kernel, call, maker()))
+        for n in VALUE_SIZES:
+            for cls, make in own.items():
+                maker = partial(make, values("f64", n))
+                yield Case(operation, f"{text} f64 n={n} x={cls}", partial(_made, maker), call,
+                           _nan_expect(kernel, call, maker()))
+    # NaN densities at the sizes where NumPy's order changes, in one
+    # dimension and as C- and F-ordered matrices and a C-ordered cube.
+    for n, share in itertools.product(NAN_BLOCK_SIZES, NAN_DENSITIES):
+        maker = partial(_nan_dense, n, share)
+        for text, call in calls:
+            yield Case(operation, f"{text} f64 n={n} NaN share {share}", partial(_made, maker), call,
+                       _nan_expect(kernel, call, maker()))
+        if n % 4 == 0:
+            for layout, build, shape in (("C matrix", np.ascontiguousarray, (-1, 4)),
+                                         ("F matrix", np.asfortranarray, (-1, 4)),
+                                         ("C cube", np.ascontiguousarray, (-1, 2, 2))):
+                shaped = partial(_nan_shaped, build, shape, maker)
+                yield Case(operation, f"{name}(x) f64 n={n} {layout} NaN share {share}", partial(_made, shaped),
+                           function, _nan_expect(kernel, function, shaped()))
+    # Values of ddof, the largest taken among them.
+    if not mean:
+        for n, ddof in itertools.product(FEW_SIZES, (*NAN_DDOFS_TAKEN, NAN_DDOF_LIMIT, -NAN_DDOF_LIMIT)):
+            call = partial(lambda d, x: function(x, ddof=d), ddof)
+            maker = partial(_nan_dense, n, 0.5)
+            yield Case(operation, f"{name}(x, ddof={ddof}) f64 n={n} NaN share 0.5", partial(_made, maker), call,
+                       _nan_expect(kernel, call, maker()))
+        # As many numbers as ddof, and one more.
+        for count in (1, 2, 3):
+            x = np.array([1.5] * count + [np.nan] * 3)
+            for ddof in (count - 1, count):
+                call = partial(lambda d, x: function(x, ddof=d), ddof)
+                yield Case(operation, f"{name}(x, ddof={ddof}) f64 {count} numbers and 3 NaN", partial(_made, x.copy),
+                           call, _nan_expect(kernel, call, x))
+        # Every element NaN and a negative ddof: NumPy answers 0 with no
+        # warning, after a mean of 0 / 0 the kernel raises invalid for.
+        x = np.full(9, np.nan)
+        call = partial(lambda d, x: function(x, ddof=d), -1)
+        yield Case(operation, f"{name}(x, ddof=-1) f64 every element NaN", partial(_made, x.copy), call, None)
+    # Signed zeros, infinities, overflow and underflow, and each under every
+    # setting of np.errstate.
+    for label, numbers in NAN_EDGES:
+        x = np.array(numbers, np.float64)
+        for text, call in calls:
+            expect = _nan_expect(kernel, call, x)
+            yield Case(operation, f"{text} f64 {label}", partial(_made, x.copy), call, expect)
+            for setting in ("raise", "warn", "ignore"):
+                yield Case(operation, f"np.errstate(all={setting!r}) {text} f64 {label}", partial(_made, x.copy),
+                           partial(_nan_errstate, setting, call), expect)
+    for n in (1, 2, 16, 1000, 100003):
+        for text, call in calls:
+            yield Case(operation, f"{text} f64 n={n} x=signalling and negative NaNs",
+                       partial(_made, partial(unusual_nans, "f64", n)), call, None)
+    # Every spelling on every layout, for float64 and its neighbours.
+    kernels = NANMEAN_KERNELS if mean else NANVAR_KERNELS
+    for dtype in (*kernels, *NAN_NEIGHBOURS):
+        own_kernel = kernels.get(dtype)
+        for n, spelling in itertools.product(LAYOUT_SIZES, _nan_spellings(function)):
+            for variant in variants_for(dtype, n):
+                maker = partial(_nan_layout_values, dtype, n, variant)
+                yield Case(operation, f"{spelling.text} {dtype} n={n} layout={variant.name}", maker, spelling.call,
+                           _nan_layout_expect(own_kernel, spelling, variant, maker()[0]))
+        for spelling in _nan_spellings(function):
+            yield Case(operation, f"{spelling.text} {dtype} n=0", partial(_built, dtype, 0, CONTIGUOUS),
+                       spelling.call, None)
+
+
+def _nan_layout_values(dtype: str, n: int, variant: Variant) -> tuple:
+    """Build the one argument of a layout case: values with a NaN in five, from the third, for a float type, in a variant."""
+    x = values(dtype, n)
+    if x.dtype.kind == "f":
+        x[2::5] = np.nan
+    return (variant.build(x),)
+
+
+def nanvar_cases() -> Iterator[Case]:
+    """Yield the cases of np.nanvar and np.nanstd, which the nanvar_f64 kernel serves."""
+    yield from nan_cases(np.nanvar)
+    yield from nan_cases(np.nanstd)
+
+
+# ------------------------------------------------- quantile and percentile
+
+# Most quantiles one call may ask for and still be answered by the binding
+# (QUANTILE_MAX_COUNT in hook_function.c).
+QUANTILE_MAX_COUNT = 4096
+# Sizes of the sweep over values: one and two elements, either side of a
+# block of eight, of the 64 candidates that are sorted rather than counted, of
+# the 4,096 elements from which the selection counts into eight sets, and of
+# the count from which the binding releases the interpreter lock.
+QUANTILE_SIZES = (1, 2, 3, 7, 8, 9, 16, 17, 63, 64, 65, 100, 1000, 4095, 4096, 4097, 8191, 8192, 8193, 20000)
+# The quantiles of the sweep over values, as (label, q of np.quantile, q of
+# np.percentile): one in the middle and one between elements, the deciles
+# with both ends, a list, whole numbers (np.quantile then takes elements
+# without arithmetic), both ends as floats, and a negative zero, whose
+# virtual index -0.0 NumPy carries into the weight.
+QUANTILE_SWEEP: tuple[tuple[str, object, object], ...] = (
+    ("one", 0.5, 50),
+    ("a third", 1 / 3, 100 / 3),
+    ("deciles", np.linspace(0, 1, 11), np.linspace(0, 100, 11)),
+    ("a list", [0.25, 0.75], [25.0, 75.0]),
+    ("whole numbers", [0, 1], [0, 100]),
+    ("0.0", 0.0, 0.0),
+    ("1.0", 1.0, 100.0),
+    ("-0.0", -0.0, -0.0),
+)
+# The quantiles of the large arrays, as for QUANTILE_SWEEP.
+QUANTILE_LARGE: tuple[tuple[str, object, object], ...] = (
+    ("one", 0.5, 50),
+    ("deciles", np.linspace(0, 1, 11), np.linspace(0, 100, 11)),
+    ("1% and 99%", [0.01, 0.99], [1, 99]),
+)
+# Element count of the array the forms of q are tried on, above
+# HK_NOGIL_MIN_N, and of the short and single-element ones beside it.
+QUANTILE_FORM_SIZES = (1, 16, 20000)
+# Standard deviation of the noise added to sorted normal values for the
+# arrays nearly in order (issue 231), and the step of the smooth curve.
+QUANTILE_NEARLY_NOISE = 0.01
+QUANTILE_CURVE_STEP = 0.001
+# Element count of the arrays of pandas' shape, (1, n) and its transpose.
+QUANTILE_PANDAS_N = 20000
+
+
+def _quantile_q_values(q: object, percent: bool) -> tuple[list[float], bool] | None:
+    """Read q as the binding reads it (quantile_read in hook_function.c).
+
+    Args:
+        q: The quantiles as the call gives them.
+        percent: True for np.percentile, whose q is in hundredths.
+
+    Returns:
+        The quantiles, divided by 100 for np.percentile, and whether
+        np.quantile was given whole numbers only; None when the binding
+        leaves the call to NumPy for its q.
+    """
+    whole_max = 100 if percent else 1
+    array = type(q) is np.ndarray
+    if type(q) in (list, tuple):
+        items = list(q)
+    elif array:
+        if (q.dtype != np.float64 or not q.dtype.isnative or q.ndim > 1 or not q.flags.c_contiguous):
+            return None
+        items = [float(v) for v in q.ravel()]
+    else:
+        items = [q]
+    if not 1 <= len(items) <= QUANTILE_MAX_COUNT:
+        return None
+    numbers = []
+    all_whole = not array
+    for item in items:
+        if type(item) in (float, np.float64):
+            given, whole = float(item), False
+        elif type(item) is int and 0 <= item <= whole_max:
+            given, whole = float(item), True
+        else:
+            return None
+        all_whole &= whole
+        value = given / 100.0 if percent else given
+        if math.isnan(value) or not 0.0 <= value <= 1.0:
+            return None
+        # A quotient of the smallest normal number may have been tiny before rounding.
+        if given != 0.0 and (abs(value) <= _DBL_MIN if percent else abs(value) < _DBL_MIN):
+            return None
+        numbers.append(value)
+    return numbers, all_whole and not percent
+
+
+def _add_raises(a: np.float64, b: np.float64, result: np.float64) -> bool:
+    """Mirror quantile_add_raises: a NaN, or an infinity from two finite numbers."""
+    return bool(np.isnan(result) or (np.isinf(result) and np.isfinite(a) and np.isfinite(b)))
+
+
+def _multiply_raises(a: np.float64, b: np.float64, result: np.float64) -> bool:
+    """Mirror quantile_multiply_raises: as _add_raises, or a tiny product of two non-zero finite factors."""
+    if np.isnan(result):
+        return True
+    if np.isinf(result):
+        return bool(np.isfinite(a) and np.isfinite(b))
+    return bool(a != 0 and b != 0 and abs(result) <= _DBL_MIN)
+
+
+def _lerp_raises(a: np.float64, b: np.float64, t: np.float64) -> bool:
+    """Say whether NumPy's `_lerp(a, b, t)` raises a flag the binding leaves to NumPy (quantile_lerp).
+
+    Args:
+        a: The element below.
+        b: The element above.
+        t: The weight.
+
+    Returns:
+        True when one of the operations NumPy makes raises, or, for a
+        product, may raise, a flag NumPy reports.
+    """
+    with np.errstate(all="ignore"):
+        difference = b - a
+        if _add_raises(b, a, difference):
+            return True
+        low = difference * t
+        if _multiply_raises(difference, t, low) or _add_raises(a, low, a + low):
+            return True
+        rest = np.float64(1.0) - t
+        high = difference * rest
+        if _multiply_raises(difference, rest, high):
+            return True
+        return bool(t >= 0.5 and _add_raises(b, high, b - high))
+
+
+def _has_both_zeros(x: np.ndarray) -> bool:
+    """Say whether a float64 array holds a zero of each sign."""
+    bits = np.ascontiguousarray(x).view(np.uint64)
+    return bool((bits == 0).any() and (bits == np.uint64(1 << 63)).any())
+
+
+def _quantile_expect(x: np.ndarray, q: object, percent: bool) -> str | None:
+    """Say whether the binding takes np.quantile or np.percentile of a plain float64 array.
+
+    Args:
+        x: The array, exactly an ndarray, C-contiguous, as the call receives it.
+        q: The quantiles as the call gives them.
+        percent: True for np.percentile.
+
+    Returns:
+        "quantile_f64" or "percentile_f64" when the array has 1 to
+        MEDIAN_F64_MAX_N elements and no NaN, q is one the binding reads, the
+        interpolation between the neighbours of every quantile raises nothing
+        NumPy reports, and no neighbour is a zero when the array holds zeros
+        of both signs; else None.
+    """
+    n = x.size
+    read = _quantile_q_values(q, percent)
+    if not 1 <= n <= MEDIAN_F64_MAX_N or read is None or np.isnan(x).any():
+        return None
+    numbers, whole = read
+    ordered = np.sort(x.ravel())
+    last = np.float64(n - 1)
+    zero = False
+    with np.errstate(all="ignore"):
+        for value in numbers:
+            if whole:
+                zero |= bool(ordered[0 if value == 0 else n - 1] == 0)
+                continue
+            virtual = last * np.float64(value)
+            if virtual >= last:
+                low = high = n - 1
+                previous = np.float64(-1.0)
+            else:
+                low = int(np.floor(virtual))
+                high = low + 1
+                previous = np.float64(low)
+            a, b = ordered[low], ordered[high]
+            zero |= bool(a == 0 or b == 0)
+            if _lerp_raises(a, b, virtual - previous):
+                return None
+    if zero and _has_both_zeros(x):
+        return None
+    return "percentile_f64" if percent else "quantile_f64"
+
+
+def _quantile_call(percent: bool, q: object, x, **keywords):
+    """Call np.percentile(x, q, **keywords) or np.quantile(x, q, **keywords).
+
+    Args:
+        percent: True for np.percentile.
+        q: The quantiles.
+        x: The array.
+        keywords: Further arguments, by keyword.
+
+    Returns:
+        The result.
+    """
+    return (np.percentile if percent else np.quantile)(x, q, **keywords)
+
+
+def _quantile_errstate(setting: str, percent: bool, q: object, x):
+    """Call `_quantile_call(percent, q, x)` with every floating-point error set to `setting`.
+
+    Args:
+        setting: A value np.errstate takes, such as "raise" or "warn".
+        percent: True for np.percentile.
+        q: The quantiles.
+        x: The array.
+
+    Returns:
+        The result.
+    """
+    with np.errstate(all=setting):
+        return _quantile_call(percent, q, x)
+
+
+def _quantile_out(percent: bool, q: object, x):
+    """Call np.quantile or np.percentile with `out`, a new float64 array of the result's shape, and return it."""
+    out = np.empty(np.shape(q), np.float64)
+    return (np.percentile if percent else np.quantile)(x, q, out=out)
+
+
+def _nearly_ordered(rng: np.random.Generator, n: int) -> np.ndarray:
+    """Return sorted normal values with a little noise added: nearly in order, as issue 231 measured.
+
+    Args:
+        rng: Source of the values.
+        n: Element count.
+
+    Returns:
+        A float64 array of `n` elements.
+    """
+    return np.sort(rng.standard_normal(n)) + rng.normal(0.0, QUANTILE_NEARLY_NOISE, n)
+
+
+# The large arrays of the quantile cases: those of the median, and three more
+# shapes, data nearly in order, a smooth curve and a skewed distribution.
+QUANTILE_LARGE_ARRAYS: tuple[tuple[str, Callable[[np.random.Generator, int], np.ndarray]], ...] = (
+    *MEDIAN_LARGE_ARRAYS,
+    ("ascending plus normal(0, 0.01): nearly in order", _nearly_ordered),
+    ("sin(0.001 i): a smooth curve", lambda rng, n: np.sin(QUANTILE_CURVE_STEP * np.arange(n))),
+    ("lognormal", lambda rng, n: rng.lognormal(3.0, 1.0, n)),
+)
+
+# Small arrays and quantiles that probe each guard and the cases on either
+# side of it, as (label, values, q of np.quantile, whether the binding takes
+# it). A neighbour that is a zero beside zeros of both signs goes to NumPy;
+# an infinite neighbour makes b - a or a product invalid or infinite, which
+# NumPy warns of; a difference that overflows, a product that is tiny, and a
+# quantile that is tiny but not zero go to NumPy too. Each is tried as
+# np.percentile too, with q times 100.
+QUANTILE_GUARDS: tuple[tuple[str, tuple[float, ...], float, bool], ...] = (
+    ("-0.0 and 1 at 0.0: the weight 0.0 makes it 0.0", (-0.0, 1.0), 0.0, True),
+    ("-0.0 and 1 at -0.0: the weight -0.0 keeps it -0.0", (-0.0, 1.0), -0.0, True),
+    ("two -0.0 at 1.0: the end makes it 0.0", (-0.0, -0.0), 1.0, True),
+    ("0.0 and -0.0 at 0.5", (0.0, -0.0), 0.5, False),
+    ("-1, -0.0, 0.0, 1 at 0.5", (-1.0, -0.0, 0.0, 1.0), 0.5, False),
+    ("-1, -0.0, 0.0, 1 at 1.0, away from the zeros", (-1.0, -0.0, 0.0, 1.0), 1.0, True),
+    ("-0.0 away from the neighbours", (-0.0, 1.0, 2.0, 3.0, 4.0), 0.5, True),
+    ("1 and inf at 1.0", (1.0, np.inf), 1.0, False),
+    ("1 and inf at 0.0", (1.0, np.inf), 0.0, False),
+    ("1 and inf at 0.5", (1.0, np.inf), 0.5, False),
+    ("1, 2 and inf at 0.25, away from it", (1.0, 2.0, np.inf), 0.25, True),
+    ("-inf, -inf and 5 at 0.0", (-np.inf, -np.inf, 5.0), 0.0, False),
+    ("inf alone", (np.inf,), 0.5, False),
+    ("5 alone", (5.0,), 0.5, True),
+    ("5 alone at 1.0", (5.0,), 1.0, True),
+    ("the largest and its negative at 0.5: b - a overflows", (-_DBL_MAX, _DBL_MAX), 0.5, False),
+    ("the largest twice", (_DBL_MAX, _DBL_MAX), 0.5, True),
+    ("0 and the smallest subnormal: a product that underflows", (0.0, _DBL_TRUE_MIN), 0.5, False),
+    ("0 and the smallest normal: a tiny product, left to NumPy though exact", (0.0, _DBL_MIN), 0.5, False),
+    ("0 and four times the smallest normal", (0.0, 4 * _DBL_MIN), 0.5, True),
+    ("q the smallest subnormal", (1.0, 2.0, 3.0), _DBL_TRUE_MIN, False),
+    ("q the smallest normal", (1.0, 2.0, 3.0), _DBL_MIN, True),
+    ("q just below 1", (1.0, 2.0, 3.0), 1 - 2 ** -53, True),
+    ("q above 1", (1.0, 2.0, 3.0), 1.5, False),
+    ("q below 0", (1.0, 2.0, 3.0), -0.1, False),
+    ("q a NaN", (1.0, 2.0, 3.0), math.nan, False),
+    ("a NaN", (1.0, np.nan, 2.0), 0.5, False),
+    ("only NaN", (np.nan,), 0.5, False),
+)
+
+
+def _quantile_value_cases(percent: bool) -> Iterator[Case]:
+    """Yield every value class at QUANTILE_SIZES with every quantile of QUANTILE_SWEEP."""
+    name = "percentile" if percent else "quantile"
+    for n, _, label, maker in value_arrays("f64", QUANTILE_SIZES):
+        x = maker()
+        for text, q_fraction, q_percent in QUANTILE_SWEEP:
+            q = q_percent if percent else q_fraction
+            yield Case(name, f"np.{name}(x, {text}) f64 {label}", partial(_made, maker),
+                       partial(_quantile_call, percent, q), _quantile_expect(x, q, percent))
+
+
+def _quantile_large_cases(percent: bool) -> Iterator[Case]:
+    """Yield the large arrays at both of MEDIAN_LARGE_SIZES, and the image sizes of the median cases."""
+    name = "percentile" if percent else "quantile"
+    for (label, maker), n in itertools.product(QUANTILE_LARGE_ARRAYS, MEDIAN_LARGE_SIZES):
+        make = partial(_median_large, maker, n)
+        x = make()
+        for text, q_fraction, q_percent in QUANTILE_LARGE:
+            q = q_percent if percent else q_fraction
+            expect = _quantile_expect(x, q, percent)
+            yield Case(name, f"np.{name}(x, {text}) f64 n={n} x={label}", partial(_made, make),
+                       partial(_quantile_call, percent, q), expect)
+            if expect is None:
+                yield Case(name, f"np.errstate(all='raise') np.{name}(x, {text}) f64 n={n} x={label}",
+                           partial(_made, make), partial(_quantile_errstate, "raise", percent, q), None)
+    for n in MEDIAN_IMAGE_SIZES:
+        for label, maker in (("normal", dict(MEDIAN_LARGE_ARRAYS)["normal"]), ("a sky with stars", _sky),
+                             ("nearly in order", _nearly_ordered)):
+            make = partial(_median_large, maker, n)
+            q = QUANTILE_LARGE[1][2] if percent else QUANTILE_LARGE[1][1]
+            yield Case(name, f"np.{name}(x, deciles) f64 n={n} x={label}", partial(_made, make),
+                       partial(_quantile_call, percent, q), _quantile_expect(make(), q, percent))
+        side = math.isqrt(n)
+        if side * side == n:
+            square = partial(_median_large, _sky, n, (side, side))
+            q = QUANTILE_LARGE[0][2] if percent else QUANTILE_LARGE[0][1]
+            yield Case(name, f"np.{name}(x, one) f64 {side} x {side} x=a sky with stars", partial(_made, square),
+                       partial(_quantile_call, percent, q), _quantile_expect(square(), q, percent))
+
+
+def _quantile_guard_cases(percent: bool) -> Iterator[Case]:
+    """Yield QUANTILE_GUARDS, plainly and under every error setting, and NaNs of unusual bits."""
+    name = "percentile" if percent else "quantile"
+    kernel = f"{name}_f64"
+    for label, numbers, q_fraction, taken in QUANTILE_GUARDS:
+        q = q_fraction * 100 if percent else q_fraction
+        x = np.array(numbers, np.float64)
+        make = partial(_made, x.copy)
+        # A hundredth of q times 100 need not be q again, so np.percentile's
+        # expectation is worked out from the rules rather than stated.
+        expect = _quantile_expect(x, q, True) if percent else kernel if taken else None
+        yield Case(name, f"np.{name}(x, q) f64 {label}", make, partial(_quantile_call, percent, q), expect)
+        for setting in ("raise", "warn", "ignore"):
+            yield Case(name, f"np.errstate(all={setting!r}) np.{name}(x, q) f64 {label}", make,
+                       partial(_quantile_errstate, setting, percent, q), expect)
+    if percent:
+        # A percentage that is not tiny but whose hundredth is.
+        x = np.array((1.0, 2.0, 3.0))
+        yield Case(name, "np.percentile(x, 1e-307) f64: a hundredth that underflows", partial(_made, x.copy),
+                   partial(_quantile_call, True, 1e-307), None)
+    for n in (1, 16, 1000, MEDIAN_LARGE_SIZES[0]):
+        yield Case(name, f"np.{name}(x, deciles) f64 n={n} x=signalling and negative NaNs",
+                   partial(_made, partial(unusual_nans, "f64", n)),
+                   partial(_quantile_call, percent, QUANTILE_LARGE[1][2] if percent else QUANTILE_LARGE[1][1]), None)
+
+
+def _quantile_forms(percent: bool) -> tuple[tuple[str, object, str], ...]:
+    """Return the forms of q tried on one array, as (label, q, TAKES or NEVER).
+
+    Args:
+        percent: True for np.percentile, whose quantiles are in hundredths.
+
+    Returns:
+        The forms. Those the binding reads take the call whenever the values
+        allow; the others are NumPy's whatever the values.
+    """
+    scale = 100 if percent else 1
+    many = [scale * i / (QUANTILE_MAX_COUNT - 1) for i in range(QUANTILE_MAX_COUNT)]
+    return (
+        ("a Python float", 0.3 * scale, TAKES),
+        ("a Python int", scale, TAKES),
+        ("np.float64", np.float64(0.3 * scale), TAKES),
+        ("a zero-dimensional float64 array", np.array(0.3 * scale), TAKES),
+        ("a float64 array", np.linspace(0, scale, 11), TAKES),
+        ("a float64 array of one", np.array([0.3 * scale]), TAKES),
+        ("a list of floats", [0.1 * scale, 0.9 * scale], TAKES),
+        ("a tuple of floats", (0.1 * scale, 0.9 * scale), TAKES),
+        ("a list of ints", [0, scale], TAKES),
+        ("a list of ints and a float", [0, 0.5 * scale, scale], TAKES),
+        ("a list of np.float64", [np.float64(0.25 * scale), np.float64(0.75 * scale)], TAKES),
+        (f"{QUANTILE_MAX_COUNT} quantiles", many, TAKES),
+        (f"{QUANTILE_MAX_COUNT + 1} quantiles", [*many, scale], NEVER),
+        ("an empty list", [], NEVER),
+        ("an int64 array", np.array([0, scale]), NEVER),
+        ("a float32 array", np.array([0.25 * scale, 0.75 * scale], np.float32), NEVER),
+        ("a two-dimensional array", np.array([[0.25 * scale], [0.75 * scale]]), NEVER),
+        ("a strided array", np.linspace(0, scale, 22)[::2], NEVER),
+        ("a byte-swapped array", np.linspace(0, scale, 11).astype(">f8"), NEVER),
+        ("a list of np.int64", [np.int64(0), np.int64(scale)], NEVER),
+        ("a bool", True, NEVER),
+        ("np.int64", np.int64(scale), NEVER),
+        ("np.float32", np.float32(0.5 * scale), NEVER),
+        ("a float above the range", 1.5 * scale, NEVER),
+        ("a NaN", math.nan, NEVER),
+        ("a nested list", [[0.5 * scale]], NEVER),
+    )
+
+
+def _quantile_form_cases(percent: bool) -> Iterator[Case]:
+    """Yield every form of q on random arrays of QUANTILE_FORM_SIZES."""
+    name = "percentile" if percent else "quantile"
+    for n in QUANTILE_FORM_SIZES:
+        maker = partial(values, "f64", n)
+        for label, q, kind in _quantile_forms(percent):
+            expect = _quantile_expect(maker(), q, percent) if kind == TAKES else None
+            yield Case(name, f"np.{name}(x, q) f64 n={n} q={label}", partial(_made, maker),
+                       partial(_quantile_call, percent, q), expect)
+
+
+def _quantile_spellings(percent: bool) -> tuple[Spelling, ...]:
+    """Return the ways of writing the call the layouts are tried with, for np.quantile or np.percentile.
+
+    Args:
+        percent: True for np.percentile.
+
+    Returns:
+        The spellings, each with q the deciles in its units.
+    """
+    function = np.percentile if percent else np.quantile
+    name = function.__name__
+    q = np.linspace(0, 100 if percent else 1, 11)
+    return (
+        Spelling(f"np.{name}(x, q)", lambda x: function(x, q), min_n=1),
+        Spelling(f"np.{name}(x, q, None)", lambda x: function(x, q, None), min_n=1),
+        Spelling(f"np.{name}(x, q, axis=None)", lambda x: function(x, q, axis=None), min_n=1),
+        Spelling(f"np.{name}(x, q, method='linear')", lambda x: function(x, q, method="linear"), min_n=1),
+        Spelling(f"np.{name}(x, q, axis=None, method='linear')",
+                 lambda x: function(x, q, axis=None, method="linear"), min_n=1),
+        # An axis is taken only when every other axis has length 1.
+        Spelling(f"np.{name}(x, q, axis=-1)", lambda x: function(x, q, axis=-1), min_n=1, any_shape=False),
+        Spelling(f"np.{name}(x, q, 0)", lambda x: function(x, q, 0), min_n=1, any_shape=False),
+        Spelling(f"np.{name}(a=x, q=q)", lambda x: function(a=x, q=q), NEVER),
+        Spelling(f"np.{name}(x, q=q)", lambda x: function(x, q=q), NEVER),
+        Spelling(f"np.{name}(x, q, None, None)", lambda x: function(x, q, None, None), NEVER),
+        Spelling(f"np.{name}(x, q, out=o)", partial(_quantile_out, percent, q), NEVER),
+        Spelling(f"np.{name}(x, q, overwrite_input=False)", lambda x: function(x, q, overwrite_input=False), NEVER),
+        Spelling(f"np.{name}(x, q, overwrite_input=True)", lambda x: function(x, q, overwrite_input=True), NEVER),
+        Spelling(f"np.{name}(x, q, keepdims=False)", lambda x: function(x, q, keepdims=False), NEVER),
+        Spelling(f"np.{name}(x, q, keepdims=True)", lambda x: function(x, q, keepdims=True), NEVER),
+        Spelling(f"np.{name}(x, q, weights=None)", lambda x: function(x, q, weights=None), NEVER),
+        Spelling(f"np.{name}(x, q, method='lower')", lambda x: function(x, q, method="lower"), NEVER),
+        Spelling(f"np.{name}(x, q, method='nearest')", lambda x: function(x, q, method="nearest"), NEVER),
+        Spelling(f"np.{name}(x, q, method='median_unbiased')", lambda x: function(x, q, method="median_unbiased"),
+                 NEVER),
+        Spelling(f"np.{name}(x, q, method=np.str_('linear'))", lambda x: function(x, q, method=np.str_("linear")),
+                 NEVER),
+        Spelling(f"np.{name}(x, q, axis=(0,))", lambda x: function(x, q, axis=(0,)), NEVER),
+        Spelling(f"np.{name}(x, q, axis=np.int64(0))", lambda x: function(x, q, axis=np.int64(0)), NEVER),
+        Spelling(f"np.nan{name}(x, q)", lambda x: getattr(np, f"nan{name}")(x, q), NEVER),
+    )
+
+
+def _quantile_layout_cases(percent: bool) -> Iterator[Case]:
+    """Yield every spelling over every layout, for float64 and the element types beside it."""
+    name = "percentile" if percent else "quantile"
+    kernel = f"{name}_f64"
+    q = np.linspace(0, 100 if percent else 1, 11)
+    for dtype in ("f64", *MEDIAN_NEIGHBOURS):
+        for n, spelling in itertools.product((0, *LAYOUT_SIZES), _quantile_spellings(percent)):
+            for variant in variants_for(dtype, n):
+                expect = expectation(kernel if dtype == "f64" else None, spelling, variant, n)
+                if expect == kernel:
+                    expect = _quantile_expect(_built(dtype, n, variant)[0], q, percent)
+                yield Case(name, f"{spelling.text} {dtype} n={n} layout={variant.name}",
+                           partial(_built, dtype, n, variant), spelling.call, expect)
+
+
+def _pandas_shaped(shape: tuple[int, ...]) -> np.ndarray:
+    """Return random float64 values of QUANTILE_PANDAS_N elements in the given shape."""
+    return values("f64", QUANTILE_PANDAS_N).reshape(shape)
+
+
+def _quantile_axis_cases(percent: bool) -> Iterator[Case]:
+    """Yield an axis named on arrays where every other axis has length 1, as pandas calls it, and where not.
+
+    pandas' Series.quantile and pd.qcut call np.quantile(values, q, axis=1,
+    method='linear') on a block of shape (1, n).
+    """
+    name = "percentile" if percent else "quantile"
+    kernel = f"{name}_f64"
+    n = QUANTILE_PANDAS_N
+    deciles = np.linspace(0, 100 if percent else 1, 11)
+    one = 50 if percent else 0.5
+    shapes = (
+        ((1, n), 1, True), ((1, n), -1, True), ((n, 1), 0, True), ((1, n, 1), 1, True), ((1, 1, n), 2, True),
+        ((n, 1), 1, False), ((2, n // 2), 1, False), ((1, n), 0, False), ((1, n), 2, False),
+    )
+    for (shape, axis, taken), (text, q) in itertools.product(shapes, (("deciles", deciles), ("one", one))):
+        make = partial(_pandas_shaped, shape)
+        expect = kernel if taken else None
+        yield Case(name, f"np.{name}(x, {text}, axis={axis}, method='linear') f64 shape={shape}",
+                   partial(_made, make), partial(_quantile_call, percent, q, axis=axis, method="linear"), expect)
+    if not percent:
+        # Whole numbers: NumPy takes the elements, shaped as the axes say.
+        for whole in ([0, 1], 1):
+            yield Case(name, f"np.quantile(x, {whole}, axis=1) f64 shape=(1, {n})",
+                       partial(_made, partial(_pandas_shaped, (1, n))), partial(_quantile_call, False, whole, axis=1),
+                       kernel)
+
+
+def quantile_cases(percent: bool = False) -> Iterator[Case]:
+    """Yield the cases of `np.quantile`, or of `np.percentile` for `percent`.
+
+    The function hook answers np.quantile(x, q) and np.percentile(x, q) by the
+    default method, 'linear', on a plain contiguous float64 array of any shape
+    with at least one element and no NaN, with q a number, a float64 array of
+    at most one dimension or a list or tuple of numbers; axis None, or naming
+    an axis when every other has length 1; method 'linear' by keyword, or
+    absent. A call whose interpolation raises a flag NumPy reports, or that
+    has a zero for a neighbour beside zeros of both signs, is NumPy's. So is
+    every other call.
+
+    Args:
+        percent: True for np.percentile.
+    """
+    yield from _quantile_large_cases(percent)
+    yield from _quantile_value_cases(percent)
+    yield from _quantile_guard_cases(percent)
+    yield from _quantile_form_cases(percent)
+    yield from _quantile_layout_cases(percent)
+    yield from _quantile_axis_cases(percent)
+
+
+# ------------------------------------------------- bottleneck's nanmedian
+
+# NaN mixes of the large nanmedian arrays, as (label, share of the elements
+# that are NaN): a few, most, and every one.
+NANMEDIAN_NAN_SHARES = (("10% NaN", 0.1), ("90% NaN", 0.9), ("all NaN", 1.0))
+# Small arrays that probe each guard, as (label, values, whether the
+# binding takes it). A zero in the middle beside zeros of both signs is
+# bottleneck's; everything else, NaNs and infinities and sums that overflow
+# included, is answered, since bottleneck checks no flag.
+NANMEDIAN_GUARDS: tuple[tuple[str, tuple[float, ...], bool], ...] = (
+    ("one -0.0", (-0.0,), True),
+    ("-0.0 and 0.0", (-0.0, 0.0), False),
+    ("0.0, -0.0 and NaN", (0.0, -0.0, np.nan), False),
+    ("-1, -0.0, 0.0, 1 and NaN", (-1.0, -0.0, 0.0, 1.0, np.nan), False),
+    ("-0.0 away from the middle, and NaN", (-0.0, 1.0, 2.0, np.nan, 3.0), True),
+    ("one NaN", (np.nan,), True),
+    ("two NaN", (np.nan, np.nan), True),
+    ("NaN before the numbers", (np.nan, 1.0, 2.0), True),
+    ("inf and -inf", (np.inf, -np.inf), True),
+    ("the largest twice: a sum that overflows", (_DBL_MAX, _DBL_MAX), True),
+    ("0 and the smallest subnormal: a half that underflows", (0.0, _DBL_TRUE_MIN), True),
+)
+
+
+def _nanmedian_expect(x: np.ndarray) -> str | None:
+    """Say whether the binding takes bn.nanmedian of a plain contiguous float64 array.
+
+    Args:
+        x: The array, as the call receives it.
+
+    Returns:
+        "nanmedian_f64" when the array has 1 to MEDIAN_F64_MAX_N elements and
+        the middle numbers, NaNs left out, are not a zero beside zeros of both
+        signs; else None.
+    """
+    if not 1 <= x.size <= MEDIAN_F64_MAX_N:
+        return None
+    numbers = np.sort(x.ravel()[~np.isnan(x.ravel())])
+    m = numbers.size
+    if m and (numbers[(m - 1) // 2] == 0 or numbers[m // 2] == 0) and _has_both_zeros(x):
+        return None
+    return "nanmedian_f64"
+
+
+def _with_nans(maker: Callable[[np.random.Generator, int], np.ndarray], share: float,
+               rng: np.random.Generator, n: int) -> np.ndarray:
+    """Return a large array with a share of its elements set to NaN.
+
+    Args:
+        maker: The array's maker.
+        share: Share of the elements that become NaN.
+        rng: Source of the values and of where the NaNs go.
+        n: Element count.
+
+    Returns:
+        A float64 array.
+    """
+    x = np.asarray(maker(rng, n), np.float64).copy()
+    x[rng.random(n) < share] = np.nan
+    return x
+
+
+def _nanmedian_call(x, *args, **keywords):
+    """Call bottleneck's nanmedian, looked up at call time."""
+    return _bn("nanmedian")(x, *args, **keywords)
+
+
+def _nanmedian_spellings() -> tuple[Spelling, ...]:
+    """Return the ways of writing bn.nanmedian the layouts are tried with."""
+    return (
+        Spelling("bn.nanmedian(x)", _nanmedian_call, min_n=1),
+        Spelling("bn.nanmedian(x, None)", lambda x: _nanmedian_call(x, None), min_n=1),
+        Spelling("bn.nanmedian(x, axis=None)", lambda x: _nanmedian_call(x, axis=None), min_n=1),
+        Spelling("bn.nanmedian(a=x)", lambda x: _bn("nanmedian")(a=x), min_n=1),
+        Spelling("bn.nanmedian(a=x, axis=None)", lambda x: _bn("nanmedian")(a=x, axis=None), min_n=1),
+        Spelling("bn.nanmedian(x, 0)", lambda x: _nanmedian_call(x, 0), NEVER),
+        Spelling("bn.nanmedian(x, axis=-1)", lambda x: _nanmedian_call(x, axis=-1), NEVER),
+        Spelling("bn.nanmedian(x, axis=np.int64(0))", lambda x: _nanmedian_call(x, axis=np.int64(0)), NEVER),
+        Spelling("bn.nanmedian(x, None, 1)", lambda x: _nanmedian_call(x, None, 1), NEVER),
+        Spelling("bn.nanmedian(x, ddof=1)", lambda x: _nanmedian_call(x, ddof=1), NEVER),
+        Spelling("bn.nanmean(x)", lambda x: _bn("nanmean")(x), NEVER),
+        Spelling("np.nanmedian(x)", np.nanmedian, NEVER),
+    )
+
+
+def nanmedian_cases() -> Iterator[Case]:
+    """Yield the cases of bottleneck's nanmedian.
+
+    The bottleneck hook answers bn.nanmedian(a) and bn.nanmedian(a, axis=None),
+    `a` by position or keyword, on a plain contiguous float64 array of any
+    shape with at least one element, NaNs left out as bottleneck leaves them
+    out, unless the middle numbers are a zero beside zeros of both signs.
+    Every other call is bottleneck's. bottleneck must be installed; it is a
+    dependency of the development environment.
+    """
+    import bottleneck  # noqa: F401  Imported before install(), as most programs do.
+
+    operation = "bn.nanmedian"
+    for (label, maker), n in itertools.product(QUANTILE_LARGE_ARRAYS, MEDIAN_LARGE_SIZES):
+        make = partial(_median_large, maker, n)
+        yield Case(operation, f"bn.nanmedian(x) f64 n={n} x={label}", partial(_made, make), _nanmedian_call,
+                   _nanmedian_expect(make()))
+    for (text, share), n in itertools.product(NANMEDIAN_NAN_SHARES, MEDIAN_LARGE_SIZES):
+        for label in ("normal", "ascending", "ten whole numbers"):
+            maker = dict(MEDIAN_LARGE_ARRAYS)[label]
+            make = partial(_median_large, partial(_with_nans, maker, share), n)
+            yield Case(operation, f"bn.nanmedian(x) f64 n={n} x={label}, {text}", partial(_made, make),
+                       _nanmedian_call, _nanmedian_expect(make()))
+    for n in MEDIAN_IMAGE_SIZES:
+        normal = dict(MEDIAN_LARGE_ARRAYS)["normal"]
+        for label, maker in (("a sky with stars", _sky), ("normal, 10% NaN", partial(_with_nans, normal, 0.1))):
+            make = partial(_median_large, maker, n)
+            yield Case(operation, f"bn.nanmedian(x) f64 n={n} x={label}", partial(_made, make), _nanmedian_call,
+                       _nanmedian_expect(make()))
+        side = math.isqrt(n)
+        if side * side == n:
+            square = partial(_median_large, _sky, n, (side, side))
+            yield Case(operation, f"bn.nanmedian(x, axis=None) f64 {side} x {side} x=a sky with stars",
+                       partial(_made, square), lambda x: _nanmedian_call(x, axis=None), _nanmedian_expect(square()))
+    for n, _, label, maker in value_arrays("f64", QUANTILE_SIZES):
+        yield Case(operation, f"bn.nanmedian(x) f64 {label}", partial(_made, maker), _nanmedian_call,
+                   _nanmedian_expect(maker()))
+    for label, numbers, taken in NANMEDIAN_GUARDS:
+        x = np.array(numbers, np.float64)
+        yield Case(operation, f"bn.nanmedian(x) f64 {label}", partial(_made, x.copy), _nanmedian_call,
+                   "nanmedian_f64" if taken else None)
+    for n in (1, 2, 16, 65, MEDIAN_LARGE_SIZES[0]):
+        make = partial(unusual_nans, "f64", n)
+        yield Case(operation, f"bn.nanmedian(x) f64 n={n} x=signalling and negative NaNs", partial(_made, make),
+                   _nanmedian_call, _nanmedian_expect(make()))
+    for dtype in ("f64", *MEDIAN_NEIGHBOURS):
+        kernel = "nanmedian_f64" if dtype == "f64" else None
+        for n, spelling in itertools.product((0, *LAYOUT_SIZES), _nanmedian_spellings()):
+            for variant in variants_for(dtype, n):
+                expect = expectation(kernel, spelling, variant, n)
+                if expect == kernel and kernel is not None:
+                    expect = _nanmedian_expect(_built(dtype, n, variant)[0])
+                yield Case(operation, f"{spelling.text} {dtype} n={n} layout={variant.name}",
+                           partial(_built, dtype, n, variant), spelling.call, expect)
+
+
 def _clip3(function, lo, hi, x):
     """Call `function(x, lo, hi)`."""
     return function(x, lo, hi)
@@ -2190,6 +3157,368 @@ def maskfill_cases() -> Iterator[Case]:
     for spelling, function, _ in _ASSIGNMENTS[:3]:
         yield Case("maskfill", f"{spelling} with v=1.5 where mask is a view of x", partial(_overlapping, ORDINARY_N),
                    partial(function, 1.5), None)
+
+
+# Element types of the scatter cases, and the loop that takes each. The loops
+# move bits, so the integer types of each width go to the float loop of that
+# width. uint8 and int16 have none.
+_SCATTER_LOOPS = {"f64": "scatter_f64", "f32": "scatter_f32", "i64": "scatter_f64", "i32": "scatter_f32",
+                  "u64": "scatter_f64", "u32": "scatter_f32", "u8": None, "i16": None}
+# The element types of the sweep over sizes, kinds of index and values.
+_SCATTER_SWEPT = ("f64", "f32", "i64", "i32")
+# Target sizes of that sweep: the smallest, a few small ones, and either side
+# of the 8,192 positions from which the loops release the interpreter lock.
+SCATTER_SIZES = (1, 2, 7, 16, 100, 1000, 8191, 8192, 8193, 20000)
+# Value classes the sweep writes, by NumPy's kind letter of the element type:
+# bits a loop could lose (a NaN's payload, a negative zero, a denormal) and
+# integers at their extremes.
+_SCATTER_CLASSES = {"f": ("random", "nan_some", "denormal", "neg_zero_at"), "i": ("random", "extremes")}
+# A position beyond every target of the cases, and the most negative int64.
+SCATTER_HUGE = 2**62
+SCATTER_MOST_NEGATIVE = -(2**63)
+
+
+def _scatter_rng(n: int, label: str) -> np.random.Generator:
+    """Return a generator that gives the same positions for one size and one kind of index every time.
+
+    Args:
+        n: Size of the target.
+        label: The kind of index, which varies the stream.
+
+    Returns:
+        A seeded generator.
+    """
+    return np.random.default_rng([SEED, n, sum(map(ord, label))])
+
+
+def _drawn_positions(label: str, n: int, m: int) -> np.ndarray:
+    """Return m positions from 0 to n - 1 drawn with repeats, as np.intp.
+
+    Args:
+        label: The kind of index, which varies the stream.
+        n: Size of the target.
+        m: Number of positions.
+
+    Returns:
+        The index.
+    """
+    return _scatter_rng(n, label).integers(0, n, m).astype(np.intp)
+
+
+# Kinds of index whose every position is in range, as (label, maker of the
+# positions for a target of n elements): in order, back to front, shuffled,
+# drawn with repeats, all at one place (only the last write may stay), fewer
+# and more positions than elements, and none.
+_GOOD_INDICES: tuple[tuple[str, Callable[[int], np.ndarray]], ...] = (
+    ("idx in order", lambda n: np.arange(n, dtype=np.intp)),
+    ("idx back to front", lambda n: np.arange(n, dtype=np.intp)[::-1].copy()),
+    ("idx shuffled", lambda n: _scatter_rng(n, "shuffled").permutation(n).astype(np.intp)),
+    ("idx with repeats", lambda n: _drawn_positions("repeats", n, n)),
+    ("idx all one position", lambda n: np.full(n, n // 2, np.intp)),
+    ("idx fewer than n", lambda n: _drawn_positions("fewer", n, max(n // 3, 1))),
+    ("idx more than n", lambda n: _drawn_positions("more", n, 2 * n + 1)),
+    ("idx empty", lambda n: np.empty(0, np.intp)),
+)
+
+
+def _repeats_index(n: int) -> np.ndarray:
+    """Return the ordinary index of the layout cases: n positions drawn with repeats."""
+    return _drawn_positions("repeats", n, n)
+
+
+def _with_position(n: int, at: int, position: int) -> np.ndarray:
+    """Return the positions 0 to n - 1 in order with one of them replaced.
+
+    Args:
+        n: Size of the target and of the index.
+        at: Which element of the index to replace.
+        position: What to put there.
+
+    Returns:
+        The np.intp index.
+    """
+    index = np.arange(n, dtype=np.intp)
+    index[at] = position
+    return index
+
+
+def _bad_indices(n: int) -> Iterator[tuple[str, Callable[[], np.ndarray], bool]]:
+    """Yield the indices of n positions of which one is negative or out of range: first, in the middle and last.
+
+    NumPy wraps a negative position and refuses one out of range, so every
+    one of these is NumPy's.
+
+    Args:
+        n: Size of the target and of the index.
+
+    Yields:
+        (label, maker of the index, whether the bad position is far out of
+        range). NumPy's np.put with mode='wrap' brings a position into range
+        by adding or subtracting the array's length once per step, which for
+        2**62 or -2**63 on a short array does not finish in any useful time,
+        so such an index is not given to that spelling.
+    """
+    for text, position in (("-1", -1), (f"-{n}", -n), (str(n), n), ("2**62", SCATTER_HUGE),
+                           ("-2**63", SCATTER_MOST_NEGATIVE)):
+        far = abs(position) > n
+        for at in sorted({0, n // 2, n - 1}):
+            yield f"idx[{at}] = {text}", partial(_with_position, n, at, position), far
+
+
+def _assign_at(x, index, value):
+    """Run `x[index] = value` and return `x`."""
+    x[index] = value
+    return x
+
+
+def _put_function(x, index, value):
+    """Run `np.put(x, index, value)` and return `x`."""
+    np.put(x, index, value)
+    return x
+
+
+def _put_method(x, index, value):
+    """Run `x.put(index, value)` and return `x`."""
+    x.put(index, value)
+    return x
+
+
+def _put_keywords(x, index, value):
+    """Run `x.put(indices=index, values=value, mode='raise')` and return `x`."""
+    x.put(indices=index, values=value, mode="raise")
+    return x
+
+
+def _put_clip(x, index, value):
+    """Run `np.put(x, index, value, mode='clip')` and return `x`."""
+    np.put(x, index, value, mode="clip")
+    return x
+
+
+def _put_wrap(x, index, value):
+    """Run `np.put(x, index, value, mode='wrap')` and return `x`."""
+    np.put(x, index, value, mode="wrap")
+    return x
+
+
+def _put_mode_number(x, index, value):
+    """Run `x.put(index, value, 0)`, a mode given as a number, and return `x`."""
+    x.put(index, value, 0)
+    return x
+
+
+# The ways to write a scatter: as text, the function that makes it, and
+# whether it reads its arrays in C order whatever their shapes (np.put) or
+# needs all three one-dimensional (`x[idx] = v`). In range, every mode of
+# np.put writes the same.
+_SCATTERS: tuple[tuple[str, Callable, bool], ...] = (
+    ("x[idx] = v", _assign_at, False),
+    ("np.put(x, idx, v)", _put_function, True),
+    ("x.put(idx, v)", _put_method, True),
+    ("x.put(indices=idx, values=v, mode='raise')", _put_keywords, True),
+    ("np.put(x, idx, v, mode='clip')", _put_clip, True),
+    ("np.put(x, idx, v, mode='wrap')", _put_wrap, True),
+)
+# The two spellings of the sweep: one through each hook.
+_SWEPT_SCATTERS = _SCATTERS[:2]
+
+
+def _scatter_arguments(target: Callable[[], object], index: Callable[[], object],
+                       value: Callable[[int], object]) -> tuple:
+    """Build a target, an index and what to write.
+
+    Args:
+        target: Builds the target.
+        index: Builds the index.
+        value: Builds the values for an index of the given number of
+            elements, or returns a scalar.
+
+    Returns:
+        (target, index, values).
+    """
+    positions = index()
+    return (target(), positions, value(int(np.size(positions))))
+
+
+def _scatter_values(dtype: str, cls: str = judge_cases.RANDOM) -> Callable[[int], np.ndarray]:
+    """Return a maker of m values of a value class, with the class's special element in the middle.
+
+    A positional class has no place for its element in no values, so for
+    m = 0 the maker builds random ones: an empty array either way.
+
+    Args:
+        dtype: Element type, as a spec name.
+        cls: Value class.
+
+    Returns:
+        The maker, taking m.
+    """
+    return lambda m: values(dtype, m, cls if m else judge_cases.RANDOM, m // 2, arg="v")
+
+
+def _scatter_sweep_cases() -> Iterator[Case]:
+    """Yield `x[idx] = v` and `np.put` at every size, with every kind of index in range and every value class,
+    and every spelling with one position negative or out of range."""
+    for dtype in _SCATTER_SWEPT:
+        loop = _SCATTER_LOOPS[dtype]
+        for n in SCATTER_SIZES:
+            target = partial(values, dtype, n)
+            for index_label, index_maker in _GOOD_INDICES:
+                for cls in _SCATTER_CLASSES[np_dtype(dtype).kind]:
+                    make = partial(_scatter_arguments, target, partial(index_maker, n), _scatter_values(dtype, cls))
+                    for spelling, function, _ in _SWEPT_SCATTERS:
+                        yield Case("scatter", f"{spelling} {dtype} n={n} {index_label} v={cls}", make, function, loop)
+            for index_label, index_maker, far in _bad_indices(n):
+                make = partial(_scatter_arguments, target, index_maker, _scatter_values(dtype))
+                for spelling, function, _ in _SCATTERS:
+                    if far and function is _put_wrap:
+                        continue
+                    yield Case("scatter", f"{spelling} {dtype} n={n} {index_label}", make, function, None)
+
+
+def _scatter_scalar(value: object, m: int) -> object:
+    """Return `value`, whatever the number of positions `m`: the maker of a scalar to write."""
+    return value
+
+
+def _scatter_scalar_cases() -> Iterator[Case]:
+    """Yield `x[idx] = s` and `np.put(x, idx, s)` with every scalar the masked-assignment cases write.
+
+    The loops take the scalars the maskfill kernels take, by the same
+    conversions, and none for the unsigned types.
+    """
+    for dtype, loop in _SCATTER_LOOPS.items():
+        for n in (16, 20000):
+            for text, value, taken in _FILL_VALUES:
+                make = partial(_scatter_arguments, partial(values, dtype, n), partial(_repeats_index, n),
+                               partial(_scatter_scalar, value))
+                for spelling, function, _ in _SWEPT_SCATTERS:
+                    yield Case("scatter", f"{spelling} with v={text} {dtype} n={n}", make, function,
+                               loop if dtype in taken else None)
+
+
+def _overlapping_values(n: int) -> tuple:
+    """Build a float64 target, an index, and values that are the target's own first elements."""
+    x = values("f64", n)
+    return (x, np.arange(1, n // 2 + 1, dtype=np.intp), x[: n // 2])
+
+
+def _overlapping_index(n: int) -> tuple:
+    """Build an int64 target whose first half is the index, and values to write through it.
+
+    Every position of the index is in range, so the call is NumPy's only for
+    sharing memory with the target.
+    """
+    x = np.arange(n, dtype=np.int64)[::-1].copy()
+    return (x, x[: n // 2], np.arange(n // 2, dtype=np.int64) + n)
+
+
+def _layout_expectation(loop: str | None, variant: Variant, flat: bool, writes: bool) -> str | None:
+    """Say whether a scatter loop takes a call with one array in a variant and the others plain.
+
+    Args:
+        loop: The loop for the target's element type, or None.
+        variant: How the one array is laid out.
+        flat: Whether the spelling is np.put's, which takes two dimensions.
+        writes: Whether the array is the target, which must be writable.
+
+    Returns:
+        The loop, None, or ANY for a wrapper whose own methods decide.
+    """
+    if loop and not variant.predictable:
+        return ANY
+    takes = (variant.plain and variant.name != _MISALIGNED.name and (variant.dims == 1 or flat)
+             and (variant.writeable or not writes))
+    return loop if takes else None
+
+
+def _scatter_type_layout_cases(dtype: str, loop: str | None) -> Iterator[Case]:
+    """Yield the layout, kind, element-type and shape cases of one element type of the target.
+
+    A function of its own so that the makers below close over this type's
+    arrays, not over the last type of a loop.
+
+    Args:
+        dtype: Element type of the target, as a spec name.
+        loop: The loop that takes it, or None.
+
+    Yields:
+        The cases.
+    """
+    n = ORDINARY_N
+    rows = n // COLUMNS
+    same = partial(values, dtype, n)
+    plain_index = partial(_repeats_index, n)
+    plain_values = _scatter_values(dtype)
+    for spelling, function, flat in _SCATTERS:
+        # The target in every layout and kind, written at positions in range of its rows too.
+        for variant in variants_for(dtype, n):
+            if variant.name == "list":
+                continue
+            make = partial(_scatter_arguments, partial(_variant_of, dtype, n, variant, "x"),
+                           partial(_repeats_index, rows), plain_values)
+            yield Case("scatter", f"{spelling} {dtype} x={variant.name}", make, function,
+                       _layout_expectation(loop, variant, flat, True))
+        # The index in every layout and kind.
+        for variant in variants_for("i64", n):
+            make = partial(_scatter_arguments, same, lambda variant=variant: variant.build(plain_index()),
+                           plain_values)
+            yield Case("scatter", f"{spelling} {dtype} idx={variant.name}", make, function,
+                       _layout_expectation(loop, variant, flat, False))
+        # The values in every layout and kind. n is a multiple of
+        # COLUMNS, so the rows variant keeps every value.
+        for variant in variants_for(dtype, n):
+            make = partial(_scatter_arguments, same, plain_index,
+                           lambda m, variant=variant: variant.build(plain_values(m)))
+            yield Case("scatter", f"{spelling} {dtype} v={variant.name}", make, function,
+                       _layout_expectation(loop, variant, flat, False))
+        # Indices of other integer types, which NumPy converts.
+        for index_dtype in ("i32", "u64", "i16", "u8"):
+            make = partial(_scatter_arguments, same,
+                           lambda index_dtype=index_dtype: plain_index().astype(np_dtype(index_dtype)) % 128,
+                           plain_values)
+            yield Case("scatter", f"{spelling} {dtype} idx={index_dtype}", make, function, None)
+        # Values of another element type, which NumPy converts, and of
+        # another number, which NumPy broadcasts, repeats, cuts short or
+        # refuses.
+        other = "f32" if dtype == "f64" else "f64"
+        make = partial(_scatter_arguments, same, plain_index, _scatter_values(other))
+        yield Case("scatter", f"{spelling} {dtype} v={other}", make, function, None)
+        for text, count in (("one value", lambda m: 1), ("half as many values", lambda m: m // 2),
+                            ("one value more", lambda m: m + 1), ("no values", lambda m: 0)):
+            make = partial(_scatter_arguments, same, plain_index,
+                           lambda m, count=count: plain_values(count(m)))
+            yield Case("scatter", f"{spelling} {dtype} {text}", make, function, None)
+        # All three two-dimensional, which np.put reads in C order.
+        make = lambda: (same().reshape(-1, COLUMNS), plain_index().reshape(-1, COLUMNS),
+                        plain_values(n).reshape(-1, COLUMNS))
+        yield Case("scatter", f"{spelling} {dtype} all two-dimensional", make, function, loop if flat else None)
+        # An empty target.
+        make = lambda: (np.empty(0, np_dtype(dtype)), np.empty(0, np.intp), np.empty(0, np_dtype(dtype)))
+        yield Case("scatter", f"{spelling} {dtype} x empty, idx empty", make, function, loop)
+        make = lambda: (np.empty(0, np_dtype(dtype)), np.zeros(1, np.intp), plain_values(1))
+        yield Case("scatter", f"{spelling} {dtype} x empty, idx [0]", make, function, None)
+
+
+def _scatter_layout_cases() -> Iterator[Case]:
+    """Yield the cases about the layout, kind, element type and shape of the target, the index and the values."""
+    for dtype, loop in _SCATTER_LOOPS.items():
+        yield from _scatter_type_layout_cases(dtype, loop)
+    for spelling, function, _ in _SCATTERS:
+        yield Case("scatter", f"{spelling} f64 v is a view of x", partial(_overlapping_values, ORDINARY_N), function,
+                   None)
+        yield Case("scatter", f"{spelling} i64 idx is a view of x", partial(_overlapping_index, ORDINARY_N), function,
+                   None)
+    yield Case("scatter", "x.put(idx, v, 0), the mode as a number",
+               partial(_scatter_arguments, partial(values, "f64", ORDINARY_N), partial(_repeats_index, ORDINARY_N),
+                       _scatter_values("f64")), _put_mode_number, None)
+
+
+def scatter_cases() -> Iterator[Case]:
+    """Yield the cases of `x[idx] = v`, `np.put(x, idx, v)` and `x.put(idx, v)`."""
+    yield from _scatter_sweep_cases()
+    yield from _scatter_scalar_cases()
+    yield from _scatter_layout_cases()
 
 
 # The kernel that takes np.nonzero on a C-ordered boolean matrix.
@@ -9606,6 +10935,354 @@ def ufunc_cases() -> Iterator[Case]:
 
 
 
+# ------------------------------------------------------------------ gather
+
+# The gather loop by element type, as a spec name: it moves bytes, so every
+# integer and float type of a width counts under that width's loop.
+_TAKE_LOOPS = {"f64": "take_64", "i64": "take_64", "u64": "take_64",
+               "f32": "take_32", "i32": "take_32", "u32": "take_32"}
+# Element types the gather loop leaves to NumPy: narrower ones, wider ones,
+# and types of four or eight bytes that are not integers or floats.
+_TAKE_DECLINED_TYPES = ("i8", "u8", "bool", "i16", "u16", "float16", "longdouble", "complex64",
+                        "complex128", "datetime64[s]", "timedelta64[ms]", "object", "U2")
+# Value classes of the array in the sweep over sizes: data whose bit patterns
+# a loop that computed on its elements would change.
+_TAKE_VALUE_CLASSES = {"f64": ("random", "nan_some"), "f32": ("random", "nan_some"), "i64": ("random", "extremes"),
+                       "u64": ("random", "extremes"), "i32": ("random", "extremes"), "u32": ("random", "extremes")}
+# Sizes of the sweep over values: every size of the value sweep would repeat
+# what these show, a loop with no thresholds on the element count but the
+# interpreter lock's.
+_TAKE_SIZES = (1, 2, 3, 7, 8, 9, 16, 17, 100, 1000, 8193, 20000)
+# Widths of the rows of the matrices taken by row, in elements. With 4- and
+# 8-byte elements they reach every size the loop copies differently: one
+# element, 8, 12, 16, 20 to 28, 32, and more than 32 bytes, rows with a
+# prefetch from 65 bytes, and rows copied by memcpy from 96 when the index
+# ascends.
+_TAKE_WIDTHS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24, 32, 33, 64)
+# Rows of those matrices: above the size from which the loop releases the
+# interpreter lock for the narrow ones, and more than the rows fetched ahead.
+_TAKE_ROWS = 300
+# The SALib call of the issue: a vector of 32,768 float64 taken by a table of
+# 32,768 x 100 positions, `A[r]`.
+_TAKE_TABLE = (32768, 100)
+
+
+def _take_index(kind: str, rows: int, count: int) -> np.ndarray:
+    """Build an np.intp index of positions in range.
+
+    Args:
+        kind: "random" (repeats, any order), "sorted" (the same, ascending),
+            "descending", "same" (one position throughout), "ends" (the first
+            and the last position in turn), or "permutation".
+        rows: Number of positions to choose from, at least 1.
+        count: Number of indices.
+
+    Returns:
+        A contiguous one-dimensional np.intp array.
+    """
+    rng = np.random.default_rng(SEED + count)
+    if kind == "same":
+        return np.full(count, rows // 2, np.intp)
+    if kind == "ends":
+        return np.where(np.arange(count) % 2 == 0, 0, rows - 1).astype(np.intp)
+    if kind == "permutation":
+        return rng.permutation(np.arange(count) % rows).astype(np.intp)
+    index = rng.integers(0, rows, count).astype(np.intp)
+    if kind == "sorted":
+        index.sort()
+    elif kind == "descending":
+        index = np.sort(index)[::-1].copy()
+    return index
+
+
+# How many indices each sweep case has, as a function of the rows: as many, one,
+# and more than twice as many.
+_TAKE_COUNTS = (("as many", lambda rows: rows), ("one", lambda rows: 1), ("2n + 1", lambda rows: 2 * rows + 1))
+# Kinds of index in the sweeps.
+_TAKE_INDEX_KINDS = ("random", "sorted", "descending", "same", "ends", "permutation")
+
+
+def _take_vector(dtype: str, n: int, cls: str, kind: str, count: int) -> tuple:
+    """Build a one-dimensional array from a value class and an index into it."""
+    return (values(dtype, n, cls), _take_index(kind, n, count))
+
+
+def _take_matrix(dtype: str, rows: int, width: int, kind: str, order: str = "C") -> tuple:
+    """Build a matrix of `rows` rows of `width` and an index of as many of its rows.
+
+    Args:
+        dtype: Element type, as a spec name.
+        rows: Rows of the matrix.
+        width: Elements of a row.
+        kind: Kind of index, as for _take_index.
+        order: "C" or "F", the matrix's layout.
+
+    Returns:
+        (matrix, index).
+    """
+    matrix = np.asarray(values(dtype, rows * width).reshape(rows, width), order=order)
+    return (matrix, _take_index(kind, rows, rows))
+
+
+def _take_with_bad_index(dtype: str, n: int, value: int, where: str, kind: str = "random") -> tuple:
+    """Build an array and an index of it with one index out of range or negative.
+
+    Args:
+        dtype: Element type, as a spec name.
+        n: Element count of the array.
+        value: The index put in, such as -1 or n.
+        where: "first", "middle" or "last": where it is put.
+        kind: Kind of the other indices, as for _take_index.
+
+    Returns:
+        (array, index).
+    """
+    index = _take_index(kind, n, n)
+    index[{"first": 0, "middle": n // 2, "last": n - 1}[where]] = value
+    return (values(dtype, n), index)
+
+
+def _take_rows_with_bad_index(rows: int, width: int, value: int, where: str, kind: str) -> tuple:
+    """As _take_with_bad_index, for a float64 matrix of `rows` rows of `width`."""
+    matrix, index = _take_matrix("f64", rows, width, kind)
+    index[{"first": 0, "middle": rows // 2, "last": rows - 1}[where]] = value
+    return (matrix, index)
+
+
+def _take_typed_array(dtype: str, n: int) -> tuple:
+    """Build an array of a NumPy type the loop declines, and an index of it.
+
+    Args:
+        dtype: A NumPy type name, such as "complex64" or "object".
+        n: Element count.
+
+    Returns:
+        (array, index).
+    """
+    numbers = values("f64", n) * 100
+    if dtype == "object":
+        array = np.array([float(v) for v in numbers], dtype=object)
+    elif dtype == "U2":
+        array = np.array([str(int(v) % 100) for v in numbers], dtype="U2")
+    elif dtype.startswith(("datetime64", "timedelta64")):
+        array = numbers.astype(np.int64).astype(dtype)
+    elif dtype in DTYPES_BY_SPEC_NAME:
+        array = values(dtype, n)
+    else:
+        array = numbers.astype(dtype)
+    return (array, _take_index("random", n, n))
+
+
+# The spec names of element types, which `values` builds from the judge's classes.
+DTYPES_BY_SPEC_NAME = ("i8", "u8", "bool", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64")
+
+
+def _take_index_typed(dtype: str, n: int) -> tuple:
+    """Build a float64 array and an index of it held in another type: `dtype`, a NumPy type name."""
+    index = _take_index("random", min(n, 100), n)
+    return (values("f64", n), index.astype(dtype))
+
+
+def _take_index_variant(dtype: str, n: int, variant: Variant) -> tuple:
+    """Build an array of `n` elements of `dtype` and an index of it in a variant's layout or kind."""
+    return (values(dtype, n), variant.build(_take_index("random", n // COLUMNS or 1, n)))
+
+
+def _take_array_variant(dtype: str, n: int, variant: Variant) -> tuple:
+    """Build an array in a variant's layout or kind, and an index in range for its rows and its flat elements."""
+    return (variant.build(values(dtype, n)), _take_index("random", max(n // COLUMNS, 1), n))
+
+
+def _take_into(a, index):
+    """Run `np.take(a, index, out=o)` into an array of the right shape and type, and return `o`."""
+    out = np.empty(np.shape(index), np.asarray(a).dtype)
+    return np.take(a, index, out=out)
+
+
+def _take_table() -> tuple:
+    """Build the SALib call's vector and its table of positions."""
+    rows, columns = _TAKE_TABLE
+    rng = np.random.default_rng(SEED)
+    return (rng.random(rows), rng.integers(0, rows, (rows, columns)))
+
+
+# The ways of writing a gather, and whether the loop takes a plain call. The
+# function forms reach the method through np.take's Python code, which turns
+# a list into an array first, so they normalise.
+_TAKE_SPELLINGS = (
+    Spelling("a[idx]", lambda a, index: a[index]),
+    Spelling("np.take(a, idx)", lambda a, index: np.take(a, index), normalises=True),
+    Spelling("a.take(idx)", lambda a, index: a.take(index)),
+    Spelling("np.take(a, idx, axis=0)", lambda a, index: np.take(a, index, axis=0), normalises=True),
+    Spelling("np.take(a, indices=idx, axis=None, out=None, mode='raise')",
+             lambda a, index: np.take(a, indices=index, axis=None, out=None, mode="raise"), normalises=True),
+    Spelling("a.take(idx, 0, None, 'raise')", lambda a, index: a.take(index, 0, None, "raise")),
+    Spelling("a[idx][:3]", lambda a, index: a[index][:3]),
+)
+# Spellings of a one-dimensional call that the loop must leave to NumPy.
+_TAKE_NEVER = (
+    Spelling("np.take(a, idx, mode='wrap')", lambda a, index: np.take(a, index, mode="wrap"), NEVER),
+    Spelling("np.take(a, idx, mode='clip')", lambda a, index: np.take(a, index, mode="clip"), NEVER),
+    Spelling("np.take(a, idx, mode=None)", lambda a, index: np.take(a, index, mode=None), NEVER),
+    Spelling("np.take(a, idx, out=o)", _take_into, NEVER),
+    Spelling("np.take(a, idx, axis=np.int64(0))", lambda a, index: np.take(a, index, axis=np.int64(0)), NEVER),
+    Spelling("np.take(a, idx, axis=1)", lambda a, index: np.take(a, index, axis=1), NEVER),
+    Spelling("a[idx,]", lambda a, index: a[index,], NEVER),
+    Spelling("a[idx.tolist()]", lambda a, index: a[np.asarray(index).tolist()], NEVER),
+    Spelling("np.take(a, idx.tolist())", lambda a, index: np.take(a, np.asarray(index).tolist()), NEVER),
+)
+
+
+def _take_value_cases() -> Iterator[Case]:
+    """Yield every element type the loop takes, at every size of the sweep, with every kind and count of index."""
+    for dtype, loop in _TAKE_LOOPS.items():
+        for n in _TAKE_SIZES:
+            for cls in _TAKE_VALUE_CLASSES[dtype]:
+                for kind in _TAKE_INDEX_KINDS:
+                    for count_label, count in _TAKE_COUNTS:
+                        make = partial(_take_vector, dtype, n, cls, kind, count(n))
+                        label = f"{dtype} n={n} a={cls} idx={kind}, {count_label}"
+                        yield Case("take", f"a[idx] {label}", make, _TAKE_SPELLINGS[0].call, loop)
+                        yield Case("take", f"np.take(a, idx) {label}", make, _TAKE_SPELLINGS[1].call, loop)
+
+
+def _take_row_cases() -> Iterator[Case]:
+    """Yield the rows of matrices of every width the loop copies differently, of 4- and 8-byte elements, by every spelling and kind of index."""
+    rows_spellings = (
+        ("m[idx]", lambda m, index: m[index], True),
+        ("np.take(m, idx, axis=0)", lambda m, index: np.take(m, index, axis=0), True),
+        ("m.take(idx, axis=-2)", lambda m, index: m.take(index, axis=-2), True),
+        ("np.take(m, idx)", lambda m, index: np.take(m, index), True),
+        ("np.take(m, idx, axis=1)", lambda m, index: np.take(m, index % m.shape[1], axis=1), False),
+        ("np.take(m, idx, axis=-1)", lambda m, index: np.take(m, index % m.shape[1], axis=-1), False),
+        ("m[idx, :]", lambda m, index: m[index, :], False),
+        ("m[idx2d]", lambda m, index: m[index.reshape(-1, 3)] if index.size % 3 == 0 else m[index.reshape(1, -1)],
+         True),
+    )
+    for dtype in ("f64", "f32", "i32", "u64"):
+        loop = _TAKE_LOOPS[dtype]
+        for width in _TAKE_WIDTHS:
+            for kind in _TAKE_INDEX_KINDS:
+                make = partial(_take_matrix, dtype, _TAKE_ROWS, width, kind)
+                for text, call, takes in rows_spellings:
+                    yield Case("take", f"{text} {dtype} {_TAKE_ROWS} x {width} idx={kind}", make, call,
+                               loop if takes else None)
+            fortran = partial(_take_matrix, dtype, _TAKE_ROWS, width, "random", "F")
+            # A Fortran-ordered matrix of one column is C-ordered too.
+            yield Case("take", f"m[idx] {dtype} {_TAKE_ROWS} x {width} Fortran order", fortran,
+                       lambda m, index: m[index], loop if width == 1 else None)
+    # More dimensions: a cube by its first axis, and with a two-dimensional index.
+    cube = lambda: (values("f64", ORDINARY_N).reshape(CUBE_SHAPE), _take_index("random", ORDINARY_N // 20, 30))
+    yield Case("take", "m[idx] f64 cube", cube, lambda m, index: m[index], "take_64")
+    yield Case("take", "m[idx2d] f64 cube", cube, lambda m, index: m[index.reshape(5, 6)], "take_64")
+    yield Case("take", "np.take(m, idx, axis=0) f64 cube", cube, lambda m, index: np.take(m, index, axis=0), "take_64")
+    yield Case("take", "np.take(m, idx, axis=-3) f64 cube", cube, lambda m, index: np.take(m, index, axis=-3),
+               "take_64")
+    yield Case("take", "np.take(m, idx, axis=-2) f64 cube", cube,
+               lambda m, index: np.take(m, index % 5, axis=-2), None)
+    yield Case("take", "np.take(m, idx, axis=3) f64 cube", cube, lambda m, index: np.take(m, index, axis=3), None)
+    # Rows of no elements, and a matrix of no rows.
+    yield Case("take", "m[idx] f64 300 x 0", lambda: (np.zeros((_TAKE_ROWS, 0)), _take_index("random", _TAKE_ROWS, 10)),
+               lambda m, index: m[index], None)
+    yield Case("take", "m[idx] f64 0 x 2, idx of one", lambda: (np.zeros((0, COLUMNS)), np.zeros(1, np.intp)),
+               lambda m, index: m[index], None)
+    # The SALib call, at its size: above the lock's threshold many times over.
+    yield Case("take", "A[r] f64 SALib table", _take_table, lambda a, index: a[index], "take_64")
+    yield Case("take", "np.take(A, r) f64 SALib table", _take_table, lambda a, index: np.take(a, index), "take_64")
+
+
+def _take_bad_index_cases() -> Iterator[Case]:
+    """Yield the calls with an index NumPy wraps or rejects: none is the loop's.
+
+    Negative indices NumPy wraps once; one at -n - 1 or below, or at n or
+    above, makes it raise IndexError. Each is put first, in the middle and
+    last, so that the loop meets it before it has copied anything, halfway,
+    and after it has copied every other element; on wide rows, sorted, it
+    meets it in the loop that calls memcpy, and otherwise among the rows it
+    prefetches.
+    """
+    for dtype in ("f64", "f32"):
+        for n in (1, 16, 1000, 20000):
+            for value in dict.fromkeys((-1, -n, -n - 1, n, n + 1, 2**62, -2**63)):
+                for where in ("first", "middle", "last"):
+                    make = partial(_take_with_bad_index, dtype, n, value, where)
+                    for spelling in _TAKE_SPELLINGS[:4]:
+                        yield Case("take", f"{spelling.text} {dtype} n={n} idx {value} {where}", make,
+                                   spelling.call, None)
+    for width in (2, 12, 64):
+        for kind in ("random", "sorted"):
+            for value in (-1, _TAKE_ROWS):
+                for where in ("first", "middle", "last"):
+                    make = partial(_take_rows_with_bad_index, _TAKE_ROWS, width, value, where, kind)
+                    yield Case("take", f"m[idx] f64 {_TAKE_ROWS} x {width} idx={kind} {value} {where}", make,
+                               lambda m, index: m[index], None)
+                    yield Case("take", f"np.take(m, idx, axis=0) f64 {_TAKE_ROWS} x {width} idx={kind} {value} {where}",
+                               make, lambda m, index: np.take(m, index, axis=0), None)
+    # An index into an empty array is out of range; an empty index is NumPy's.
+    empties = (
+        ("empty array, empty idx", lambda: (np.zeros(0), np.zeros(0, np.intp))),
+        ("empty array, idx of one", lambda: (np.zeros(0), np.zeros(1, np.intp))),
+        ("n=100, empty idx", lambda: (values("f64", 100), np.zeros(0, np.intp))),
+        ("n=100, empty idx of two dimensions", lambda: (values("f64", 100), np.zeros((3, 0), np.intp))),
+    )
+    for text, make in empties:
+        for spelling in _TAKE_SPELLINGS[:4]:
+            yield Case("take", f"{spelling.text} f64 {text}", make, spelling.call, None)
+
+
+def _take_layout_cases() -> Iterator[Case]:
+    """Yield every layout and kind of the array and of the index, every spelling, and the types the loop declines."""
+    for dtype in ("f64", "f32", "i64", "u32"):
+        loop = _TAKE_LOOPS[dtype]
+        for n in (0, *LAYOUT_SIZES):
+            for spelling in (*_TAKE_SPELLINGS, *_TAKE_NEVER):
+                for variant in variants_for(dtype, n):
+                    expect = expectation(loop, spelling, variant, n)
+                    # The index of an empty array is empty, and NumPy's.
+                    if n == 0 and expect == loop:
+                        expect = None
+                    yield Case("take", f"{spelling.text} {dtype} n={n} a={variant.name}",
+                               partial(_take_array_variant, dtype, n, variant), spelling.call, expect)
+                if n == 0:
+                    continue
+                for variant in variants_for("i64", n):
+                    # The index must be plain, aligned and of at least one dimension.
+                    plain = variant.plain and variant.name != "misaligned"
+                    if variant.name == "list" or spelling.kind == NEVER:
+                        expect = None
+                    elif not variant.predictable:
+                        expect = ANY
+                    else:
+                        expect = loop if plain else None
+                    yield Case("take", f"{spelling.text} {dtype} n={n} idx={variant.name}",
+                               partial(_take_index_variant, dtype, n, variant), spelling.call, expect)
+    for dtype in _TAKE_DECLINED_TYPES:
+        # long double is a float of 8 bytes on macOS on ARM64, which the loop
+        # takes, and of 16 on x86-64, which it does not.
+        expect = "take_64" if dtype == "longdouble" and np.dtype(dtype).itemsize == 8 else None
+        for spelling in _TAKE_SPELLINGS[:4]:
+            yield Case("take", f"{spelling.text} {dtype} n=1000", partial(_take_typed_array, dtype, ORDINARY_N),
+                       spelling.call, expect)
+    for dtype in ("int32", "int16", "int8", "uint8", "uint32", "uint64", "longlong", "float64", "bool", "object"):
+        for spelling in _TAKE_SPELLINGS[:4]:
+            yield Case("take", f"{spelling.text} f64 n=1000 idx {dtype}", partial(_take_index_typed, dtype, ORDINARY_N),
+                       spelling.call, None)
+    # The index is the array itself, and the array a view of the index.
+    own = lambda: (np.arange(ORDINARY_N, dtype=np.intp)[::-1].copy(),)
+    yield Case("take", "a[a] i64", own, lambda a: a[a], "take_64")
+    yield Case("take", "np.take(a, a) i64", own, lambda a: np.take(a, a), "take_64")
+    yield Case("take", "a[idx] f64 view of idx", lambda: (_take_index("random", ORDINARY_N, ORDINARY_N),),
+               lambda index: index.view(np.float64)[index], "take_64")
+
+
+def take_cases() -> Iterator[Case]:
+    """Yield the cases of gathering by an integer index: `a[idx]`, `np.take(a, idx)` and `a.take(idx)`."""
+    yield from _take_value_cases()
+    yield from _take_row_cases()
+    yield from _take_bad_index_cases()
+    yield from _take_layout_cases()
+
+
 # Every operation that has a hook, with its exact cases.
 OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "argmax": partial(argext_cases, "argmax"),
@@ -9613,6 +11290,7 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "clip": clip_cases,
     "compress": compress_cases,
     "maskfill": maskfill_cases,
+    "scatter": scatter_cases,
     "nonzero": nonzero_cases,
     "cumsum": partial(cumsum_cases, False),
     "astype": astype_cases,
@@ -9629,14 +11307,20 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "any": any_cases,
     "round": round_cases,
     "median": median_cases,
+    "nanmean": partial(nan_cases, np.nanmean),
+    "nanvar": nanvar_cases,
+    "quantile": quantile_cases,
+    "percentile": partial(quantile_cases, True),
     "unique": unique_cases,
     "inplace": inplace_cases,
     "compare": compare_cases,
     "remainder": remainder_cases,
     **{f"bn.{function}": partial(bottleneck_cases, function) for function in BN_FUNCTIONS},
+    "bn.nanmedian": nanmedian_cases,
     "argsort": argsort_cases,
     "sort": partial(sort_rows_cases, "sort"),
     "ufunc": ufunc_cases,
+    "take": take_cases,
 }
 
 # Operations that have kernels which are not bit-identical to NumPy, with the

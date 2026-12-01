@@ -30,7 +30,7 @@
 
 // The methods that are hooked, as indices into `methods`.
 enum { M_ASTYPE, M_SUM, M_NONZERO, M_CUMSUM, M_SEARCHSORTED, M_ARGMAX, M_ARGMIN, M_CLIP, M_ACCUMULATE, M_REDUCEAT,
-       M_ANY, M_ROUND, M_ARGSORT, M_SORT, M_COUNT };
+       M_ANY, M_ROUND, M_ARGSORT, M_SORT, M_TAKE, M_PUT, M_COUNT };
 
 // The type whose method table holds a hooked method. The ufunc type is reached
 // through NumPy's table of pointers, which is filled only when the module is
@@ -2469,6 +2469,94 @@ static PyObject *method_sort(PyObject *self, PyObject *const *args, Py_ssize_t n
     return ((hk_fast_keywords)(void (*)(void))methods[M_SORT].original)(self, args, nargs, kwnames);
 }
 
+// -------------------------------------------------------------------- take
+
+// a.take(indices, axis=None, out=None, mode='raise'). np.take(a, indices)
+// calls this method with every argument by name, so both arrive here. The
+// gather loop takes the call (see hk_try_take) when `axis` is absent or
+// None, which reads the array flattened in C order, or names the first axis
+// as a Python int (0, or -ndim), which takes whole rows; `out` is absent or
+// None; and `mode` is absent or the string 'raise', under which NumPy wraps
+// a negative index and raises for one out of range, as with a[idx]. 'wrap'
+// and 'clip' are NumPy's, and so is None, which NumPy also reads as 'raise'.
+static HK_NOINLINE PyObject *try_take(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    enum { INDICES, AXIS, OUT, MODE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"indices", "axis", "out", "mode"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) return NULL;
+    if (bound[INDICES] == NULL || !hk_is_absent(bound[OUT])) return NULL;
+    if (bound[MODE] != NULL && !(PyUnicode_CheckExact(bound[MODE]) && hk_text_is(bound[MODE], "raise"))) return NULL;
+    PyObject *axis = bound[AXIS];
+    if (hk_is_absent(axis)) return hk_try_take(self, bound[INDICES], true);
+    if (!PyLong_CheckExact(axis)) return NULL;
+    int overflow = 0;
+    const long value = PyLong_AsLongAndOverflow(axis, &overflow);
+    const long dims = PyArray_NDIM((PyArrayObject *)self);
+    if (overflow != 0 || (value != 0 && value != -dims)) return NULL;
+    return hk_try_take(self, bound[INDICES], false);
+}
+
+// Every call on a plain array that is not taken is counted as left to NumPy.
+static PyObject *method_take(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    if (hk_is_plain_array(self)) {
+        PyObject *result = try_take(self, args, nargs, kwnames);
+        if (result != NULL) return result;
+        hk_pass(HK_OP_TAKE);
+    }
+    return ((hk_fast_keywords)(void (*)(void))methods[M_TAKE].original)(self, args, nargs, kwnames);
+}
+
+// --------------------------------------------------------------------- put
+
+// The values np.put's `mode` may have for the loop to take the call: absent,
+// or one of NumPy's three names. They differ only for a position out of
+// range, and hk_try_scatter leaves any such call to NumPy.
+static bool put_mode_is_plain(PyObject *mode) {
+    if (mode == NULL) return true;
+    if (!PyUnicode_CheckExact(mode)) return false;
+    return hk_text_is(mode, "raise") || hk_text_is(mode, "wrap") || hk_text_is(mode, "clip");
+}
+
+// The work of method_put on a plain array: the arguments are NumPy's,
+// `indices`, `values` and `mode`, by position or by keyword. Returns true
+// when the scatter loop did the call, and false, with nothing written and no
+// exception set, for a call that is NumPy's, including one NumPy would
+// reject.
+static HK_NOINLINE bool try_put(PyObject *self, PyObject *args, PyObject *kwargs) {
+    enum { INDICES, VALUES, MODE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"indices", "values", "mode"};
+    const Py_ssize_t positional = PyTuple_GET_SIZE(args);
+    if (positional > PARAMETERS) return false;
+    PyObject *bound[PARAMETERS] = {NULL, NULL, NULL};
+    for (Py_ssize_t i = 0; i < positional; i++) bound[i] = PyTuple_GET_ITEM(args, i);
+    if (kwargs != NULL) {
+        PyObject *key, *value;
+        Py_ssize_t position = 0;
+        while (PyDict_Next(kwargs, &position, &key, &value)) {
+            Py_ssize_t i = 0;
+            while (i < PARAMETERS && !(PyUnicode_CheckExact(key) && hk_text_is(key, names[i]))) i++;
+            if (i == PARAMETERS || bound[i] != NULL) return false;
+            bound[i] = value;
+        }
+    }
+    if (bound[INDICES] == NULL || bound[VALUES] == NULL || !put_mode_is_plain(bound[MODE])) return false;
+    return hk_try_scatter(self, bound[INDICES], bound[VALUES], true);
+}
+
+// a.put(indices, values, mode) on a plain array. np.put(a, ind, v, mode)
+// calls the method, with `mode` as a keyword. NumPy reads the target, the
+// positions and the values in C order whatever their shapes, so the loop
+// takes C-ordered arrays of any number of dimensions here. A call on a plain
+// array that is not taken is counted. NumPy's put returns None.
+// Called with a tuple and a dictionary (METH_VARARGS | METH_KEYWORDS).
+static PyObject *method_put(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (hk_is_plain_array(self)) {
+        if (try_put(self, args, kwargs)) Py_RETURN_NONE;
+        hk_pass(HK_OP_SCATTER);
+    }
+    return ((PyCFunctionWithKeywords)(void (*)(void))methods[M_PUT].original)(self, args, kwargs);
+}
+
 // ----------------------------------------------------------------- the hook
 
 // Shorthand for one entry of `methods`: the method `name` of type `owner`,
@@ -2494,6 +2582,8 @@ static hk_method methods[M_COUNT] = {
     [M_ROUND] = HK_METHOD("round", OWNER_NDARRAY, NULL, METH_VARARGS | METH_KEYWORDS, method_round),
     [M_ARGSORT] = HK_METHOD("argsort", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_argsort),
     [M_SORT] = HK_METHOD("sort", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_sort),
+    [M_TAKE] = HK_METHOD("take", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_take),
+    [M_PUT] = HK_METHOD("put", OWNER_NDARRAY, NULL, METH_VARARGS | METH_KEYWORDS, method_put),
 };
 
 // The type object of `owner`, and its name for messages.
@@ -2555,5 +2645,7 @@ hk_hook hk_method_hooks[] = {
     {"method.round", method_apply, method_remove, M_ROUND, false},
     {"method.argsort", method_apply, method_remove, M_ARGSORT, false},
     {"method.sort", method_apply, method_remove, M_SORT, false},
+    {"method.take", method_apply, method_remove, M_TAKE, false},
+    {"method.put", method_apply, method_remove, M_PUT, false},
     {NULL, NULL, NULL, 0, false},
 };

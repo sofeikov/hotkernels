@@ -31,6 +31,7 @@ The kernels exist for two architectures: ARM64, and x86-64 on Linux, written aft
 - **`sum_f64`, its sibling on float64:** 1.31x over naive C and 10.6x over NumPy across the judge's sizes, no size slower than the C, recorded `--unlocked` on a quiet machine. Beyond the first-level cache it was slower than the C until the walk stopped mispredicting. See [`np.sum` on floats](#npsum-on-floats-in-numpys-order).
 - **`where_f32` was added for `np.where(c, a, b)` on float32** ([issue 233](https://github.com/sofeikov/hotkernels/issues/233)): 3.15x over naive C and 9.62x over NumPy across the judge's sizes and both distributions, bit-identical, recorded `--unlocked` on a busy machine (load average 9 to 11). Its rows follow `where_f64`'s. On x86-64 it ships as its naive C, untimed. The same change lets `where_f64` take an int64 array beside a Python int. See [`np.where` on float32, and int64 beside a Python int](#npwhere-on-float32-and-int64-beside-a-python-int).
 - **Six siblings of the fmax kernels were added** ([issue 235](https://github.com/sofeikov/hotkernels/issues/235)): `fmin_reduce_f64`, `maximum_reduce_f64`, `minimum_reduce_f64`, `fmax_reduce_f32` and `fmin_reduce_f32` behind `np.fmin.reduceat`, `np.maximum.reduceat`, `np.minimum.reduceat` and the float32 `np.fmax.reduceat` and `np.fmin.reduceat`, and `cummax_f64` behind `np.maximum.accumulate` on float64. Each is its sibling's ARM64 kernel with the instruction changed, bit-identical on the sibling's domain: 21x, 26x, 25x, 38x and 39x over their naive C on random data, and `cummax_f64` 14.8x, all `--unlocked` on a busy machine. They ship as their C on x86-64. See [The siblings](#the-siblings-of-the-fmax-kernels).
+- **`nanmean_f64` and `nanvar_f64` were added for `np.nanmean`, `np.nanvar` and `np.nanstd` on float64** ([issue 214](https://github.com/sofeikov/hotkernels/issues/214)): NumPy's result bit for bit, by making the operations NumPy makes on its NaN-free copy, in its pairwise order, on the input itself. 1.79x and 2.26x over naive C and 26.4x and 30.1x over NumPy across the judge's sizes, `--unlocked`, on a busy machine. See [NumPy's NaN-aware mean and variance](#numpys-nan-aware-mean-and-variance).
 - **Three kernels are a different algorithm, not NumPy's loop made faster:** `argsort_f64`, `argsort_i64` and `argsort_u64`, a stable `argsort` by radix sort where NumPy merges. They ship as C: 13x to 18x faster than NumPy at a million elements on keys that differ in all their bits, 65x to 78x on small integers. A merge sort in C only ties NumPy, and the one hot loop of the radix sort, written by hand, tied the compiler's. See [Stable `argsort`](#stable-argsort).
 - **The survey's prediction for the "C kernels" was wrong.** It expected assembly to tie the compiler on `clip`, `astype`, `np.sum` on `uint8` and `count_nonzero`, because clang vectorises those loops. Tried, assembly beat the C on five of the six: by 5.9x on `sum_u8`, by 1.3x to 1.4x on the counts, and by 1.36x to 1.38x on `clip` for bounds that allow its fast path. A vectorised loop is not necessarily a good one.
 - **Three results are narrower than their headline number.** `isin_i64` is fast only for test values that lie close together, and the two `clip` kernels only for some bounds and, with a lower bound of zero, only for data without negative zeros. Each is set out below.
@@ -900,6 +901,16 @@ Each has its own kernel there, written separately: [`np.sum` on float32](#npsum-
 - **`nanmean_all_f64` and `nanstd_all_f64` ship as their C on ARM64,** and every kernel of these forms on x86-64. Over every element there is one chain of additions in bottleneck's order and nothing to run beside it: the C keeps the NaN test off the chain (`fcmp`, `fcsel`, `fadd`) and runs at 0.9 ns per element, three cycles, the latency of `fadd`; `nanstd`'s two chains take 2.3 ns, three cycles for `fadd` and four for `fmadd`. Assembly for `nanmean_all_f64` was 1.01x of the C and was not kept. bottleneck's own loop has its branch on the chain and takes about 1.65 ns per element, so 1.6x is the whole of what an exact kernel can give.
 - **Figures (ARM64), the new forms,** from Python, best of 15 calls on the Apple M1 Pro at a load average of 13 to 26, against bottleneck's own call. Along the rows of 4,789 × 252: `nanmean` 8.10x (1.614 ms to 0.199 ms), `nanstd` with `ddof=1` 8.86x (3.917 ms to 0.442 ms), `nanmin` 10.3x (1.363 ms to 0.132 ms), `nanmax` 8.96x. Over 1,048,576 elements: `nanmin` 12.2x (1.402 ms to 0.115 ms), `nanmax` 12.7x, `nanmean` 1.68x (1.733 ms to 1.030 ms), `nanstd` 1.61x (3.850 ms to 2.396 ms); over 5,040 elements, `nanmin` and `nanmax` 14.7x and `nanmean` and `nanstd` 1.66x and 1.60x; `nanstd` of a 1,024 × 1,024 image, Astropy's call, 1.58x. Through pandas 3.1.1 on a frame of 252 rows and 4,789 columns: `df.std()` 4.150 ms to 0.627 ms (6.62x), `df.min()` 1.381 ms to 0.156 ms (8.83x), with identical results.
 
+### NumPy's NaN-aware mean and variance
+
+`nanmean_f64` and `nanvar_f64` serve `np.nanmean`, `np.nanvar` and `np.nanstd` on a whole contiguous float64 array ([issue 214](https://github.com/sofeikov/hotkernels/issues/214)). The order NumPy computes in, what the binding takes and the measurements are in [nanmean-design.md](nanmean-design.md).
+
+- **The oracle is NumPy.** NumPy copies the array with +0.0 over every NaN and sums the copy with `np.sum`: `0 + pairwise(copy)` in the order of `sum_f64`, then divides by the count of the numbers. `np.nanvar` subtracts the mean, writes +0.0 over the NaNs' places again, squares (two roundings, never fused), sums the squares the same way and divides by `count - ddof`; `np.nanstd` is its square root. The zeros are added in the NaNs' places, so they are part of the order. Every input is in the domain: no NaN of the input reaches an operation, so every NaN the arithmetic makes is the processor's default one, as NumPy's is.
+- **Technique (ARM64).** `sum_f64`'s first version: NumPy's tree walked with an explicit stack below `sp`, one leaf at a time. A NaN is masked to +0.0 by `fcmeq` of a vector with itself and `and`; the masks, -1 as integers, are subtracted from counters. That is sixteen vector instructions per eight elements, four cycles on the M1 Pro's four vector pipes, more than the three cycles of one addition's latency, so leaves side by side would gain little here. In `nanvar_f64`'s second walk a finite mean makes `x - mean` NaN exactly where `x` is, and `fmaxnm` of the square with +0.0 turns that NaN into +0.0 and leaves every other square: one instruction in place of the mask's two, 1.095x by `judge compare`. A mean that is not finite keeps the masks. The logs are `kernels/nanmean_f64/arm64/attempts.md` and `kernels/nanvar_f64/arm64/attempts.md`.
+- **Figures (ARM64),** `uv run judge run <kernel> --unlocked` at load averages of 86 and 88 (other agents running), not recorded: `nanmean_f64` 1.79x [1.79 – 1.80] over the naive C and 26.4x over NumPy across the eleven sizes, 729.7 ns at 4,096 and 193.8 µs at 1,048,576; `nanvar_f64` 2.26x [2.25 – 2.27] and 30.1x, 1.5 µs and 390.0 µs. From Python (`uv run delivery time`, load average 93), with a tenth of the elements NaN: `np.nanmean(x)` 43.4 ns at 16 elements, 763 ns at 4,096 and 190 µs at 1,048,576; `np.nanstd(x)` 61.9 ns, 1.5 µs and 387 µs. Against NumPy's figures on a quieter machine in issue 214 (5.35 µs, 9.18 µs and 796 µs; 12.5 µs, 21.4 µs and 2,123 µs) that is about 120x, 12x and 4.2x for `np.nanmean`, and 200x, 14x and 5.5x for `np.nanstd`.
+- **Technique (x86-64).** The naive C ships: NumPy's recursion with a NaN read as +0.0, which the compiler vectorises within a leaf. Not timed on x86-64.
+- **Where the room is.** In `nanmean_f64` and the first walk of `nanvar_f64` the count costs four of the sixteen instructions; every way of folding a mask into a count takes one instruction per mask. Beyond the caches the first walk is near the memory's speed.
+
 ### Stable `argsort`
 
 Kernels from [sort-design.md](sort-design.md), which took them from the applications study: half of a scikit-learn metrics run is `np.argsort(scores, kind="stable")`.
@@ -946,6 +957,48 @@ Not a kernel. `a + b` on 16 float64 elements is about 250 ns from Python and the
 | `m - row`, 4 columns | float64 | 3.75x | 1.50x |
 
 Above 16,384 elements the call is NumPy's; at a million elements every one of these is within 0.4% of NumPy. A call the lane declines costs 3 to 4 ns more. What is left of a small call is about 125 ns, of which 83 ns is NumPy allocating and freeing the result and about 20 ns Python reaching the ufunc. On whole programs the gain is what their small elementwise calls cost them: shap's explainers 4% to 10%, where NumPy has a quarter to a third of the time. x86-64 is not measured.
+
+### Gathering by an integer index: a loop of the binding's
+
+Not a kernel. `a[idx]`, `np.take(a, idx)` and `np.take(a, idx, axis=0)` with an int64 index, on integers and floats of 4 or 8 bytes, are served by a loop of the binding's own that copies each row in pieces of a fixed size, prefetches wide rows and checks each index as it reads it ([gather-design.md](gather-design.md)). The result is NumPy's by construction: bytes are only moved. What it saves is NumPy's indexing machinery, which copies through a loop that does not know the row's size, and `np.take`'s `memmove` per element. `uv run delivery time --only take` on the Apple M1 Pro, load average 54; `m` has four columns:
+
+| Statement | Data | 16 | 4,096 | 1,048,576 |
+|---|---|---|---|---|
+| `a[idx]` | float64, sorted index | 1.23x | 1.81x | 1.60x |
+| `a[idx]` | float64, random index | 1.25x | 1.73x | 1.75x |
+| `a[idx]` | float32, random index | 1.26x | 1.75x | 1.07x |
+| `np.take(a, idx)` | float64, random index | 1.36x | 4.31x | 5.86x |
+| `m[idx]` | float64, random index | 4.94x | 13.28x | 12.53x |
+| `np.take(m, idx, axis=0)` | float64, random index | 1.27x | 4.33x | 5.03x |
+
+Rows of two to eight float64 gain 6x to 13x on `m[idx]`; SALib's `A[r]`, a vector of 32,768 taken by a table of 32,768 x 100, 1.43x. Level: float32 with a random index at a million, and `np.take(m, idx, axis=0)` on sorted rows of 96 bytes or more, which NumPy and the loop both copy with `memcpy`. x86-64 is not measured.
+
+### Scattering by an integer index: `out[idx] = v` and `np.put`
+
+Not a kernel ([issue 232](https://github.com/sofeikov/hotkernels/issues/232)). Writing through an int64 index goes through NumPy's general indexing machinery even for a one-dimensional array, and `np.put` through a slower loop of its own. Measured first on the Apple M1 Pro with plain C loops called through `ctypes`, 1,048,576 elements and as many positions, best of 41 calls, load average 61 to 80 (CI runners and other sessions on the machine):
+
+| Statement | Positions | NumPy, float64 | C: check, then write | C: check alone |
+|---|---|---|---|---|
+| `out[idx] = v` | in order | 1.11 ms | 0.56 ms | 0.14 ms |
+| `out[idx] = v` | shuffled | 1.51 ms | 1.16 ms | 0.13 ms |
+| `out[idx] = 1.0` | in order | 1.08 ms | 0.46 ms | |
+| `np.put(out, idx, v)` | in order | 2.33 ms | 0.56 ms | |
+| `a.copy()`, for reference | | 0.20 ms | | |
+
+float32 gave the same picture, and `np.put` on float32 takes NumPy 4.0 ms. A copy of the target is 0.20 ms, so writing into a copy and copying it back, the other way not to write before every position is known to be good, costs more than reading the index first (0.13 ms): the binding reads the index whole, then writes. A third design, testing each position as it is written, would write before it knows, and is not allowed. The write loop tests each position again all the same, at no measurable cost on a shuffled index and under a tenth on one in order, because the lock is released around it and another thread may change the index in between; a position out of range then stops the loop and sends the call to NumPy. No assembly was tried: the write loop is two loads and a store per position, and in order it runs at 0.4 ns per position, near the store rate; shuffled, both NumPy and the loop wait on memory.
+
+So the binding has two loops of its own, `scatter_f64` and `scatter_f32`, which move 8- and 4-byte elements as bits and so serve float64, int64 and uint64, and float32, int32 and uint32 ([delivery-design.md](delivery-design.md#which-hook-serves-which-kernel)). `uv run delivery time --only scatter` on the Apple M1 Pro, load average 10.8 to 11.7, two runs:
+
+| Statement | Elements | 16 | 4,096 | 1,048,576 |
+|---|---|---|---|---|
+| `x[idx] = v`, positions in order | float64 | 1.88x | 2.85x | 1.87x to 2.08x |
+| `x[idx] = v`, shuffled | float64 | 1.87x | 2.12x | 1.16x to 1.37x |
+| `x[idx] = 1.0`, in order | float64 | 4.05x | 2.41x | 2.34x to 2.42x |
+| `np.put(x, idx, v)`, in order | float64 | 1.62x | 4.95x | 4.51x to 4.72x |
+| `x[idx] = v`, shuffled | float32 | 1.88x | 2.34x | 1.35x |
+| `x[idx] = v`, in order | int64 | 1.88x | 2.65x | 2.10x to 2.16x |
+
+The price is paid by a call with a negative or out-of-range position, which the binding leaves to NumPy after reading the index up to the block of 256 positions that holds it. With the bad position last, at a million positions, NumPy's 1.19 to 1.22 ms became 1.35 to 1.50 ms (14% and 23% more in two runs); with it first the cost is a few nanoseconds. x86-64 is not measured.
 
 ## Where the result is narrower than the number
 
@@ -1007,6 +1060,8 @@ These are constraints on the binding, collected from the kernels. The last colum
 | `cumfmax_f64` | No element of `x` is a negative zero, and its NaNs are of one bit pattern. The binding leaves any other `x` to NumPy: the sign of a zero running maximum among zeros of both signs differs between NumPy's x86-64 and ARM64 builds (seen in CI on Apple Silicon), and the x86-64 kernel reproduces the x86-64 one. The ARM64 kernel needs the guard too: with zeros of both signs 1,035 of 3,000 arrays differ from NumPy on this machine (its flat and rising tests take `-0.0` and `+0.0` as equal), and with NaNs of several patterns 371 of 3,000, the all-NaN prefix taking a later element's NaN where NumPy keeps `x[0]`'s | Every architecture: the spec declares it, and its `prepare` makes the judge's zeros `+0.0` |
 | `cumfmax_f64` | On ARM64, an output that is not a multiple of 16 bytes makes the kernel up to 1.7x slower in the first-level cache (0.155 against 0.088 to 0.099 ns per element at 4,096). The binding allocates the output with NumPy's allocator, which gives a multiple of 16 bytes | ARM64 |
 | `cumfmax_f64` | On ARM64 the binding's read for signalling NaNs, negative zeros and NaN patterns takes about 0.074 ns per element on an array with no NaN, and 0.22 with 5% NaN, against the kernel's 0.11 to 0.14: from Python the call is 18.5x faster than NumPy at 4,096 elements. It was 0.35 as a plain C loop, and the call 7.5x | ARM64 |
+| `nanmean_f64`, `nanvar_f64` | Raise the invalid-operation flag for a signalling NaN (the quiet comparison that finds NaNs), and whatever flags their arithmetic raises: invalid for a mean of no number, overflow, underflow. NumPy's `isnan` raises nothing for a signalling NaN and its division of no number runs under `np.errstate(invalid="ignore")`. The binding clears the four flags NumPy reports before the kernel and leaves any call that raised one to NumPy | Every architecture |
+| `nanvar_f64` | Reads the array twice, once for the mean and once for the squares. A thread that writes the array in between changes the answer, as it can change NumPy's, which reads the array with the lock released too; nothing outside the array is read | Every architecture |
 | `nanstd_cols_f64`, `nanstd_rows_f64`, `nanstd_all_f64` | The result is bottleneck's only for a bottleneck that rounds the square and add as the platform's reference does: fused on ARM64, not on x86-64. The self-test of `install()` compares the kernel with the bottleneck in use and leaves the hook off if they differ | Every architecture: the reference declares it per platform |
 | `nanmin_cols_f64`, `nanmax_cols_f64` | Reads FPSR, and writes it when the caller left the invalid-operation flag set (cleared during the call, set again on return): flags are only ever added, as with `clip_*` | ARM64 |
 | `nanmean_cols_f64`, `nanstd_cols_f64`, `nanmin_cols_f64`, `nanmax_cols_f64` | `cols` and `step` at least 1; rows may overlap. The binding derives `n` from the matrix as `(rows - 1) * step + cols`, so the kernel reads exactly the matrix's elements | Every architecture: the specs declare it |
