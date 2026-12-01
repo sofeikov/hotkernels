@@ -30,7 +30,7 @@
 
 // The methods that are hooked, as indices into `methods`.
 enum { M_ASTYPE, M_SUM, M_NONZERO, M_CUMSUM, M_SEARCHSORTED, M_ARGMAX, M_ARGMIN, M_CLIP, M_ACCUMULATE, M_REDUCEAT,
-       M_ANY, M_ROUND, M_ARGSORT, M_COUNT };
+       M_ANY, M_ROUND, M_ARGSORT, M_PUT, M_COUNT };
 
 // The type whose method table holds a hooked method. The ufunc type is reached
 // through NumPy's table of pointers, which is filled only when the module is
@@ -2223,6 +2223,57 @@ static PyObject *method_argsort(PyObject *self, PyObject *const *args, Py_ssize_
     return ((hk_fast_keywords)(void (*)(void))methods[M_ARGSORT].original)(self, args, nargs, kwnames);
 }
 
+// --------------------------------------------------------------------- put
+
+// The values np.put's `mode` may have for the loop to take the call: absent,
+// or one of NumPy's three names. They differ only for a position out of
+// range, and hk_try_scatter leaves any such call to NumPy.
+static bool put_mode_is_plain(PyObject *mode) {
+    if (mode == NULL) return true;
+    if (!PyUnicode_CheckExact(mode)) return false;
+    return hk_text_is(mode, "raise") || hk_text_is(mode, "wrap") || hk_text_is(mode, "clip");
+}
+
+// The work of method_put on a plain array: the arguments are NumPy's,
+// `indices`, `values` and `mode`, by position or by keyword. Returns true
+// when the scatter loop did the call, and false, with nothing written and no
+// exception set, for a call that is NumPy's, including one NumPy would
+// reject.
+static HK_NOINLINE bool try_put(PyObject *self, PyObject *args, PyObject *kwargs) {
+    enum { INDICES, VALUES, MODE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"indices", "values", "mode"};
+    const Py_ssize_t positional = PyTuple_GET_SIZE(args);
+    if (positional > PARAMETERS) return false;
+    PyObject *bound[PARAMETERS] = {NULL, NULL, NULL};
+    for (Py_ssize_t i = 0; i < positional; i++) bound[i] = PyTuple_GET_ITEM(args, i);
+    if (kwargs != NULL) {
+        PyObject *key, *value;
+        Py_ssize_t position = 0;
+        while (PyDict_Next(kwargs, &position, &key, &value)) {
+            Py_ssize_t i = 0;
+            while (i < PARAMETERS && !(PyUnicode_CheckExact(key) && hk_text_is(key, names[i]))) i++;
+            if (i == PARAMETERS || bound[i] != NULL) return false;
+            bound[i] = value;
+        }
+    }
+    if (bound[INDICES] == NULL || bound[VALUES] == NULL || !put_mode_is_plain(bound[MODE])) return false;
+    return hk_try_scatter(self, bound[INDICES], bound[VALUES], true);
+}
+
+// a.put(indices, values, mode) on a plain array. np.put(a, ind, v, mode)
+// calls the method, with `mode` as a keyword. NumPy reads the target, the
+// positions and the values in C order whatever their shapes, so the loop
+// takes C-ordered arrays of any number of dimensions here. A call on a plain
+// array that is not taken is counted. NumPy's put returns None.
+// Called with a tuple and a dictionary (METH_VARARGS | METH_KEYWORDS).
+static PyObject *method_put(PyObject *self, PyObject *args, PyObject *kwargs) {
+    if (hk_is_plain_array(self)) {
+        if (try_put(self, args, kwargs)) Py_RETURN_NONE;
+        hk_pass(HK_OP_SCATTER);
+    }
+    return ((PyCFunctionWithKeywords)(void (*)(void))methods[M_PUT].original)(self, args, kwargs);
+}
+
 // ----------------------------------------------------------------- the hook
 
 // Shorthand for one entry of `methods`: the method `name` of type `owner`,
@@ -2247,6 +2298,7 @@ static hk_method methods[M_COUNT] = {
     [M_ANY] = HK_METHOD("any", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_any),
     [M_ROUND] = HK_METHOD("round", OWNER_NDARRAY, NULL, METH_VARARGS | METH_KEYWORDS, method_round),
     [M_ARGSORT] = HK_METHOD("argsort", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_argsort),
+    [M_PUT] = HK_METHOD("put", OWNER_NDARRAY, NULL, METH_VARARGS | METH_KEYWORDS, method_put),
 };
 
 // The type object of `owner`, and its name for messages.
@@ -2307,5 +2359,6 @@ hk_hook hk_method_hooks[] = {
     {"method.any", method_apply, method_remove, M_ANY, false},
     {"method.round", method_apply, method_remove, M_ROUND, false},
     {"method.argsort", method_apply, method_remove, M_ARGSORT, false},
+    {"method.put", method_apply, method_remove, M_PUT, false},
     {NULL, NULL, NULL, 0, false},
 };

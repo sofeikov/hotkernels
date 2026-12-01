@@ -173,10 +173,216 @@ static HK_NOINLINE int set_by_mask(PyObject *self, PyObject *index, PyObject *va
     return original_set(self, index, value);
 }
 
+// ----------------------------------------------------------------- scatter
+//
+// `out[idx] = v` and np.put go through NumPy's general indexing machinery,
+// which costs about three copies of the same bytes for an index in order.
+// No kernel from `kernels/` serves them: the loops below are plain C, two
+// passes over the index. The first reads every position and finds whether
+// all are in range, the second writes. Writing nothing before the whole index
+// is known to be good leaves a call with a negative position (which NumPy
+// wraps) or one out of range (which NumPy refuses, writing nothing for
+// `out[idx] = v`) to NumPy as it came. Measured on the Apple M1 Pro at
+// 1,048,576 float64 elements, the first pass costs 0.13 ms, two thirds of a
+// copy of the target, which is what writing into a copy and copying it back
+// would cost at least. See docs/kernel-findings.md, "Scattering by an
+// integer index".
+
+// Positions scatter_in_range tests between two looks at its answer: 2 KB of
+// index.
+#define SCATTER_CHECK_BLOCK 256
+
+// True when every one of the `m` positions at `index` is from 0 to n - 1.
+// A negative position is a huge number as unsigned, so one comparison
+// covers both ends. Within a block there is no early exit, so that the OR of
+// the comparisons is a loop the compiler turns into vector code; after each
+// block it stops at the first that holds a position out of range, so that a
+// call left to NumPy for its first positions costs it next to nothing.
+static bool scatter_in_range(const npy_intp *index, size_t m, size_t n) {
+    for (size_t start = 0; start < m; start += SCATTER_CHECK_BLOCK) {
+        const size_t stop = m - start < SCATTER_CHECK_BLOCK ? m : start + SCATTER_CHECK_BLOCK;
+        uint64_t outside = 0;
+        for (size_t i = start; i < stop; i++) outside |= (uint64_t)index[i] >= (uint64_t)n;
+        if (outside != 0) return false;
+    }
+    return true;
+}
+
+// The write passes, in the index's order, so that of repeated positions the
+// last write stays. Each returns how many positions it wrote. The test of
+// every position against `n` is made again here: the lock is released around
+// them, and another Python thread may change the index after
+// scatter_in_range read it. The loop then stops at the first position out of
+// range, having written the ones before it, and the call goes to NumPy, which
+// writes again from the index as it then is. Without such a thread it never
+// stops early, and it costs at most a tenth more than a loop without the test
+// (Apple M1 Pro).
+static size_t scatter_8(uint64_t *restrict out, size_t n, const npy_intp *restrict index,
+                        const uint64_t *restrict values, size_t m) {
+    size_t i = 0;
+    for (; i < m; i++) {
+        const uint64_t position = (uint64_t)index[i];
+        if (position >= n) break;
+        out[position] = values[i];
+    }
+    return i;
+}
+
+static size_t scatter_4(uint32_t *restrict out, size_t n, const npy_intp *restrict index,
+                        const uint32_t *restrict values, size_t m) {
+    size_t i = 0;
+    for (; i < m; i++) {
+        const uint64_t position = (uint64_t)index[i];
+        if (position >= n) break;
+        out[position] = values[i];
+    }
+    return i;
+}
+
+// As scatter_8 and scatter_4, writing one value at every position.
+static size_t fill_8(uint64_t *restrict out, size_t n, const npy_intp *restrict index, uint64_t value, size_t m) {
+    size_t i = 0;
+    for (; i < m; i++) {
+        const uint64_t position = (uint64_t)index[i];
+        if (position >= n) break;
+        out[position] = value;
+    }
+    return i;
+}
+
+static size_t fill_4(uint32_t *restrict out, size_t n, const npy_intp *restrict index, uint32_t value, size_t m) {
+    size_t i = 0;
+    for (; i < m; i++) {
+        const uint64_t position = (uint64_t)index[i];
+        if (position >= n) break;
+        out[position] = value;
+    }
+    return i;
+}
+
+// The width in bytes of an element of NumPy type `type_num` that the scatter
+// loops move, or 0 for a type they do not take. They copy bits, so every
+// type of one width goes to the same loop. NPY_INT64 and NPY_UINT64 are the
+// types np.int64 and np.uint64 have; np.longlong and np.ulonglong, of the
+// same width, have other numbers and are NumPy's.
+static size_t scatter_width(int type_num) {
+    switch (type_num) {
+    case NPY_DOUBLE: case NPY_INT64: case NPY_UINT64: return sizeof(uint64_t);
+    case NPY_FLOAT: case NPY_INT32: case NPY_UINT32: return sizeof(uint32_t);
+    default: return 0;
+    }
+}
+
+// True when `obj` is a plain ndarray of type `type_num` the scatter loops can
+// read or write as a flat run: native byte order, C-ordered, aligned, and
+// one-dimensional unless `flat`. Alignment is required so that the loops can
+// be plain C over elements of their own type.
+static bool scatter_layout(PyObject *obj, int type_num, bool flat) {
+    if (!hk_is_flat(obj, type_num)) return false;
+    PyArrayObject *a = (PyArrayObject *)obj;
+    return (flat || PyArray_NDIM(a) == 1) && PyArray_ISALIGNED(a);
+}
+
+// The bits a scalar `value` is stored as in an array of type `type_num`, for
+// the scalars hk_try_maskfill takes and by the same conversions. Returns
+// false, with no exception set, for any other: those are NumPy's, as are all
+// scalars for the unsigned types.
+static bool scatter_scalar(int type_num, PyObject *value, uint64_t *bits8, uint32_t *bits4) {
+    switch (type_num) {
+    case NPY_DOUBLE: {
+        double v;
+        if (!hk_as_double(value, &v)) return false;
+        memcpy(bits8, &v, sizeof *bits8);
+        return true;
+    }
+    case NPY_INT64: {
+        int64_t v;
+        if (!hk_as_int64(value, &v)) return false;
+        memcpy(bits8, &v, sizeof *bits8);
+        return true;
+    }
+    case NPY_FLOAT: {
+        float v;
+        if (!hk_as_float32(value, &v)) return false;
+        memcpy(bits4, &v, sizeof *bits4);
+        return true;
+    }
+    case NPY_INT32: {
+        int32_t v;
+        if (!hk_as_int32(value, &v)) return false;
+        memcpy(bits4, &v, sizeof *bits4);
+        return true;
+    }
+    default: return false;
+    }
+}
+
+// See binding.h. The interpreter lock is released for HK_NOGIL_MIN_N
+// positions or more, as NumPy releases it around its own loop; see the
+// write passes above for what that requires of them.
+HK_NOINLINE bool hk_try_scatter(PyObject *target, PyObject *index, PyObject *value, bool flat) {
+    if (!hk_is_plain_array(target) || !scatter_layout(index, NPY_INTP, flat)) return false;
+    PyArrayObject *out = (PyArrayObject *)target, *positions = (PyArrayObject *)index;
+    const int type_num = PyArray_TYPE(out);
+    const size_t width = scatter_width(type_num);
+    if (width == 0 || !scatter_layout(target, type_num, flat) || !PyArray_ISWRITEABLE(out)) return false;
+    const size_t n = (size_t)PyArray_SIZE(out), m = (size_t)PyArray_SIZE(positions);
+    char *data = PyArray_DATA(out);
+    // NumPy reads an index or a value array that shares memory with the
+    // target as it was before the call; the loops would read what they had
+    // written.
+    if (!hk_disjoint(data, n * width, PyArray_DATA(positions), m * sizeof(npy_intp))) return false;
+    const char *source = NULL;
+    uint64_t bits8 = 0;
+    uint32_t bits4 = 0;
+    if (hk_is_plain_array(value)) {
+        PyArrayObject *v = (PyArrayObject *)value;
+        if (!scatter_layout(value, type_num, flat) || (size_t)PyArray_SIZE(v) != m) return false;
+        source = PyArray_DATA(v);
+        if (!hk_disjoint(data, n * width, source, m * width)) return false;
+    } else if (!scatter_scalar(type_num, value, &bits8, &bits4)) {
+        return false;
+    }
+    const npy_intp *at = PyArray_DATA(positions);
+    size_t written = 0;
+    {
+        HK_BEGIN_NOGIL(m)
+        if (scatter_in_range(at, m, n)) {
+            if (width == sizeof(uint64_t)) {
+                written = source != NULL ? scatter_8((uint64_t *)data, n, at, (const uint64_t *)source, m)
+                                         : fill_8((uint64_t *)data, n, at, bits8, m);
+            } else {
+                written = source != NULL ? scatter_4((uint32_t *)data, n, at, (const uint32_t *)source, m)
+                                         : fill_4((uint32_t *)data, n, at, bits4, m);
+            }
+        }
+        HK_END_NOGIL
+    }
+    // An empty index is in range and writes nothing: the call is done.
+    if (written != m) return false;
+    hk_take(width == sizeof(uint64_t) ? HK_SCATTER_F64 : HK_SCATTER_F32);
+    return true;
+}
+
+// `a[idx] = v` with an np.intp array as the index: take the loop if the call
+// meets its conditions, and count it and pass it on if not.
+static HK_NOINLINE int set_by_position(PyObject *self, PyObject *index, PyObject *value) {
+    if (hk_is_plain_array(self)) {
+        if (hk_try_scatter(self, index, value, false)) return 0;
+        hk_pass(HK_OP_SCATTER);
+    }
+    return original_set(self, index, value);
+}
+
 // The hooked `a[i] = v`. A NULL value is `del a[i]`, which is NumPy's to
-// refuse. Anything but a boolean array index leaves at once.
+// refuse. Anything but a boolean or an np.intp array index leaves after the
+// same one comparison as before: an int, a slice and a tuple are not arrays.
 static int index_set(PyObject *self, PyObject *index, PyObject *value) {
-    if (value != NULL && is_mask(index)) return set_by_mask(self, index, value);
+    if (value != NULL && hk_is_plain_array(index)) {
+        const int type_num = PyArray_TYPE((PyArrayObject *)index);
+        if (type_num == NPY_BOOL) return set_by_mask(self, index, value);
+        if (type_num == NPY_INTP) return set_by_position(self, index, value);
+    }
     return original_set(self, index, value);
 }
 

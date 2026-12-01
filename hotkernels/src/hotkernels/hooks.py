@@ -96,6 +96,11 @@ PROBE_BYTE = 7
 PROBE_FILL = 2.5
 # Value the masked-assignment probe writes into an integer array.
 PROBE_INT_FILL = 7
+# Step between neighbouring positions of the scatter probes, which wrap at
+# half of PROBE_N. It shares no factor with PROBE_N // 2, so every position of
+# the first half is written twice, out of order, and the second write must
+# stay.
+PROBE_SCATTER_STEP = 7
 
 # Length of the runs the reduceat probe cuts its array into: the length the
 # kernel was timed for.
@@ -524,6 +529,45 @@ def _maskfill(assign: Callable[[np.ndarray, np.ndarray, object], None], dtype: t
     """
     x = _selection_values(dtype)
     assign(x, _stride_mask(), fill)
+    return x
+
+
+def _scatter_positions() -> np.ndarray:
+    """Return the np.intp positions the scatter probes write: each of the first PROBE_N // 2 twice, out of order."""
+    return np.arange(PROBE_N, dtype=np.intp) * PROBE_SCATTER_STEP % (PROBE_N // 2)
+
+
+def _assign_at(x: np.ndarray, positions: np.ndarray, value: object) -> None:
+    """Run `x[positions] = value`."""
+    x[positions] = value
+
+
+def _put(x: np.ndarray, positions: np.ndarray, value: object) -> None:
+    """Run `np.put(x, positions, value)`."""
+    np.put(x, positions, value)
+
+
+def _scatter(assign: Callable[[np.ndarray, np.ndarray, object], None], dtype: type = np.float64,
+             fill: object = None) -> np.ndarray:
+    """Probe a write through an integer index: `x[idx] = v` or `np.put(x, idx, v)`.
+
+    The values are the selection probes' array back to front, all different
+    and with -0.0 last, so a loop that kept the first of two writes to one
+    position, or lost the sign of a zero, fails.
+
+    Args:
+        assign: Writes its third argument into its first at the positions in
+            its second, in place.
+        dtype: Element type of the target and of the values.
+        fill: A scalar to write instead of the array of values, of a kind the
+            binding takes for `dtype`; None writes the array.
+
+    Returns:
+        The target afterwards.
+    """
+    x = _selection_values(dtype)
+    value = _selection_values(dtype)[::-1].copy() if fill is None else fill
+    assign(x, _scatter_positions(), value)
     return x
 
 
@@ -1193,6 +1237,10 @@ HOOKS: tuple[Hook, ...] = (
         Probe("compress_u8", partial(_compress, np.bool_)),
         Probe("compress_i16", partial(_compress, np.int16)),
     )),
+    Hook("method.put", METHOD, (
+        Probe("scatter_f64", partial(_scatter, _put)),
+        Probe("scatter_f32", partial(_scatter, _put, np.float32)),
+    )),
     Hook("index.set", INDEXING, (
         Probe("maskfill_f64", partial(_maskfill, _assign)),
         Probe("maskfill_f32", partial(_maskfill, _assign, np.float32)),
@@ -1200,6 +1248,11 @@ HOOKS: tuple[Hook, ...] = (
         # float32 one.
         Probe("maskfill_f64", partial(_maskfill, _assign, np.int64, PROBE_INT_FILL)),
         Probe("maskfill_f32", partial(_maskfill, _assign, np.int32, PROBE_INT_FILL)),
+        Probe("scatter_f64", partial(_scatter, _assign_at)),
+        Probe("scatter_f32", partial(_scatter, _assign_at, np.float32)),
+        # The loops move bits as well, and take a scalar.
+        Probe("scatter_f64", partial(_scatter, _assign_at, np.int64, PROBE_INT_FILL)),
+        Probe("scatter_f32", partial(_scatter, _assign_at, np.float32, PROBE_FILL)),
     )),
     # bottleneck's functions, applied only when bottleneck is imported.
     *(Hook(f"bottleneck.{function}", BOTTLENECK,
@@ -1250,6 +1303,11 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("compress_i16", "x[mask]", "int16", "compress", COMPRESS_HOOKS),
     KernelInfo("maskfill_f32", "x[mask] = v", "float32", "maskfill", ("index.set", "function.putmask", "function.copyto")),
     KernelInfo("maskfill_f64", "x[mask] = v", "float64", "maskfill", ("index.set", "function.putmask", "function.copyto")),
+    # Loops built into the binding: writes through an integer index, x[idx] =
+    # v and np.put. Each moves bits, so each also counts the integer types of
+    # its width.
+    KernelInfo("scatter_f32", "x[idx] = v", "float32", "scatter", ("index.set", "method.put"), builtin=True),
+    KernelInfo("scatter_f64", "x[idx] = v", "float64", "scatter", ("index.set", "method.put"), builtin=True),
     KernelInfo("nonzero_bool", "np.nonzero", "bool", "nonzero", ("method.nonzero", "function.where")),
     # The same call on a C-ordered matrix.
     KernelInfo("nonzero_2d_bool", "np.nonzero, matrix", "bool", "nonzero", ("method.nonzero", "function.where")),

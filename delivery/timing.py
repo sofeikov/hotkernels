@@ -655,6 +655,47 @@ def _set_element(x: np.ndarray) -> None:
     x[3] = 1.0
 
 
+# The kinds of index of the timed scatters: every position once, in order,
+# or shuffled, as a table is filled through a permutation.
+IN_ORDER, SHUFFLED = "in order", "shuffled"
+
+
+def _scatter(dtype: type, order: str, n: int, last: int | None = None) -> tuple:
+    """Build a target of n elements, an np.intp index of every position once, and n values.
+
+    Args:
+        dtype: Element type of the target and the values.
+        order: IN_ORDER or SHUFFLED.
+        n: Element count.
+        last: A position to put last in the index instead of the one there,
+            or None. -1 makes the call one the binding leaves to NumPy only
+            after reading the whole index.
+
+    Returns:
+        (x, idx, v).
+    """
+    rng = _rng(n)
+    index = np.arange(n, dtype=np.intp) if order == IN_ORDER else rng.permutation(n).astype(np.intp)
+    if last is not None:
+        index[-1] = last
+    return (np.zeros(n, dtype), index, rng.standard_normal(n).astype(dtype))
+
+
+def _assign_at(x: np.ndarray, index: np.ndarray, v: object) -> None:
+    """Run `x[index] = v`. Running it twice changes nothing more."""
+    x[index] = v
+
+
+def _fill_at(x: np.ndarray, index: np.ndarray, v: np.ndarray) -> None:
+    """Run `x[index] = 1.0`, ignoring the values built for it."""
+    x[index] = 1.0
+
+
+def _put(x: np.ndarray, index: np.ndarray, v: np.ndarray) -> None:
+    """Run `np.put(x, index, v)`. Running it twice changes nothing more."""
+    np.put(x, index, v)
+
+
 # Statements a kernel takes: at least one per installed kernel.
 TAKEN: tuple[Timed, ...] = (
     Timed("argmax", "np.argmax(x)", "float32", partial(_floats, np.float32), np.argmax, "argmax_f32"),
@@ -720,6 +761,12 @@ TAKEN: tuple[Timed, ...] = (
     Timed("compress", "x[mask]", "float64, two-dimensional, half selected", partial(_masked_rows, np.float64, HALF), lambda x, m: x[m], "compress_f64"),
     Timed("maskfill", "np.putmask(x, mask, 0.0)", "float64, half selected", partial(_masked, np.float64, HALF), partial(_putmask, 0.0), "maskfill_f64"),
     Timed("maskfill", "np.copyto(x, 0.0, where=mask)", "float64, half selected", partial(_masked, np.float64, HALF), partial(_copyto, 0.0), "maskfill_f64"),
+    Timed("scatter", "x[idx] = v", "float64, idx in order", partial(_scatter, np.float64, IN_ORDER), _assign_at, "scatter_f64"),
+    Timed("scatter", "x[idx] = v", "float64, idx shuffled", partial(_scatter, np.float64, SHUFFLED), _assign_at, "scatter_f64"),
+    Timed("scatter", "x[idx] = 1.0", "float64, idx in order", partial(_scatter, np.float64, IN_ORDER), _fill_at, "scatter_f64"),
+    Timed("scatter", "np.put(x, idx, v)", "float64, idx in order", partial(_scatter, np.float64, IN_ORDER), _put, "scatter_f64"),
+    Timed("scatter", "x[idx] = v", "float32, idx shuffled", partial(_scatter, np.float32, SHUFFLED), _assign_at, "scatter_f32"),
+    Timed("scatter", "x[idx] = v", "int64, idx in order", partial(_scatter, np.int64, IN_ORDER), _assign_at, "scatter_f64"),
     Timed("nonzero", "np.nonzero(mask)", "bool, half selected", partial(_mask, HALF), np.nonzero, "nonzero_bool"),
     Timed("nonzero", "np.nonzero(mask)", "bool, few selected", partial(_mask, FEW), np.nonzero, "nonzero_bool"),
     Timed("nonzero", "np.where(mask)", "bool, half selected", partial(_mask, HALF), np.where, "nonzero_bool"),
@@ -875,6 +922,8 @@ LEFT: tuple[Timed, ...] = (
     Timed("maskfill", "x[mask] = 0.0", "float32, value an np.float64", partial(_masked, np.float32, HALF),
           partial(_assign, np.float64(0.0)), None),
     Timed("maskfill", "np.copyto(x, 0.0)", "float64", partial(_floats, np.float64), lambda x: np.copyto(x, 0.0), None),
+    Timed("scatter", "x[idx] = v", "float64, idx in order but its last -1", partial(_scatter, np.float64, IN_ORDER, last=-1), _assign_at, None),
+    Timed("scatter", "x[idx] = v", "float16, idx in order", partial(_scatter, np.float16, IN_ORDER), _assign_at, None),
     Timed("where", "np.where(mask, 1.0, 0.0)", "bool, half selected", partial(_mask, HALF), lambda m: np.where(m, 1.0, 0.0), None),
     Timed("where", "np.where(mask, a, b)", "float32, half true", partial(_selected, np.float32, HALF), np.where, None),
     Timed("argsort", "np.argsort(x)", "float64, the default kind", partial(_floats, np.float64), np.argsort, None),

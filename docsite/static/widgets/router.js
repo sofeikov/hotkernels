@@ -34,7 +34,7 @@ const SIZES = [16, 1048576];
 const HOOKS = {
   function: { name: "Function hook", pointer: "The call pointer inside the NumPy function object, the one CPython calls it through, was changed. The function is still the same object, so names imported before install() reach the hook too." },
   method: { name: "Method hook", pointer: "The C function pointer in the method's entry of its type's method table was changed. Every way of calling the method, a bound method saved earlier included, reads it at the time of the call." },
-  index: { name: "Indexing hook", pointer: "One of the two pointers behind a[i] and a[i] = v in ndarray's type was changed. Every index operation passes it; one whose index is not a boolean array leaves after one comparison." },
+  index: { name: "Indexing hook", pointer: "One of the two pointers behind a[i] and a[i] = v in ndarray's type was changed. Every index operation passes it; one whose index is not an array leaves after one comparison, and an array index goes on only if it holds booleans or, for a[i] = v, np.intp positions." },
   slot: { name: "Type-slot hook", pointer: "The argmax or argmin entry in the element type's own table of functions was changed." },
   loop: { name: "Inner-loop hook", pointer: "The ufunc's loop for this element type was replaced, through the interface NumPy provides for it." },
   ufunc: { name: "Ufunc call hook", pointer: "The call pointer inside each of NumPy's ufunc objects was changed. ndarray's operators, a + b and a > 0 among them, call through it too." },
@@ -72,6 +72,12 @@ const MASK_TYPE_TEXT = "elements are float64, int64, float32, int32, int16, uint
 const FILL_TYPES = [T("float64 or int64", kernel("maskfill_f64")), T("float32 or int32", kernel("maskfill_f32")), OTHER];
 const FILL_TYPE_TEXT = "elements are float64, int64, float32 or int32: the maskfill kernels move them as 8- and 4-byte patterns";
 const FILL_VALUE = "v is a value it takes for x's type: a Python float or int for float64; for int64 and int32 a Python int in range or the array's own scalar type (see Get started)";
+const SCATTER_TYPES = [T("float64, int64 or uint64", builtin("scatter_f64", "in the index's order")), T("float32, int32 or uint32", builtin("scatter_f32", "in the index's order")), OTHER];
+const SCATTER_TYPE_TEXT = "elements are float64, int64, uint64, float32, int32 or uint32: the binding's scatter loops move them as 8- and 4-byte patterns";
+const SCATTER_INDEX = { label: "Positions", options: [{ label: "all in range", ok: true }, { label: "one negative", ok: false }, { label: "one past the end", ok: false }],
+  check: "every position is from 0 to the length of x less one (the whole index is read before anything is written; NumPy wraps a negative one and refuses one past the end)" };
+const SCATTER_DETOUR = "about 1 ns, and with a position out of range the read of the index up to it";
+const SCATTER_GIVEN = "the index is a plain, aligned np.intp (int64) array in C order, and v an array of x's exact type with one value per position, or a number x[mask] = v takes for x's type (not for the unsigned types); none of the three shares memory with another";
 const LANE_GIVEN = ["no keyword but out, which is the first input itself or an array clear of the inputs"];
 
 function check(label, ok) {
@@ -108,7 +114,7 @@ function slotStage(via, rows = false) {
 }
 
 // The families, as groups of the statement list.
-const FIND = "Finding", CLIP = "Clipping, rounding, median", MASKS = "Masks", COUNT = "Sums and counts",
+const FIND = "Finding", CLIP = "Clipping, rounding, median", MASKS = "Masks", PLACE = "Writing by position", COUNT = "Sums and counts",
   SEARCH = "Searching and sorting", ACC = "Accumulating", ELEM = "Elementwise", BN = "bottleneck";
 
 // One entry per statement.
@@ -220,6 +226,19 @@ const STATEMENTS = [
     family: MASKS, code: "np.putmask(x, mask, v)", array: "x", types: FILL_TYPES, typeText: FILL_TYPE_TEXT,
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["mask is a plain contiguous boolean ndarray with as many elements as x", FILL_VALUE, "x is writable and does not share memory with mask", MASK_CLEAN] }) },
+    ],
+  },
+  { // hook_index.c set_by_position and hk_try_scatter.
+    family: PLACE, code: "x[idx] = v", array: "x", detour: SCATTER_DETOUR, types: SCATTER_TYPES, typeText: SCATTER_TYPE_TEXT, extra: SCATTER_INDEX,
+    path: [
+      { hook: "index", checks: (c) => common(c, { layout: "x, idx and v are one-dimensional, in C order and aligned to their element size", given: [SCATTER_GIVEN, "x is writable"] }) },
+    ],
+  },
+  { // hook_method.c method_put and try_put, sharing hook_index.c hk_try_scatter; np.put calls the method.
+    family: PLACE, code: "np.put(x, idx, v)", array: "x", detour: SCATTER_DETOUR, types: SCATTER_TYPES, typeText: SCATTER_TYPE_TEXT, extra: SCATTER_INDEX,
+    path: [
+      { hook: "method", via: "np.put(x, idx, v) is a Python function that calls x.put(idx, v, mode=mode).",
+        checks: (c) => common(c, { layout: "x, idx and v are in C order and aligned to their element size, of any shape (put reads them flat)", given: [SCATTER_GIVEN, "mode left out, or 'raise', 'wrap' or 'clip', which differ only for a position out of range", "x is writable"] }) },
     ],
   },
   { // hook_function.c call_where; np.where calls NumPy's C nonzero directly, not the method.
