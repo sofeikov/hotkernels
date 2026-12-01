@@ -9880,12 +9880,26 @@ def _argsort_nan_in_order(n: int, where: str) -> tuple:
     return (x,)
 
 
-def _argsort_order_cases(dtype: str, kernel: str) -> Iterator[Case]:
-    """Yield the cases either side of the binding's tests for input in order."""
+def _argsort_order_cases(dtype: str, kernel: str, operation: str = "argsort",
+                         text: str = "x.argsort(kind='stable')", call: Callable = _stable) -> Iterator[Case]:
+    """Yield the cases either side of the binding's tests for input in order.
+
+    Args:
+        dtype: Element type as a spec name.
+        kernel: The name the binding counts a taken call under.
+        operation: The operation the cases belong to.
+        text: The call as text, for labels.
+        call: Makes the call on the one array: a stable argsort, a stable
+            sort of values, or a lexsort by the one key. All three look at
+            the order of the array the same way.
+
+    Yields:
+        The cases.
+    """
     for n in ARGSORT_ORDER_SIZES:
         def case(label: str, make: Callable[[], tuple], expect: str | None) -> Case:
-            """Build one stable-argsort case on an array made for the order tests."""
-            return Case("argsort", f"x.argsort(kind='stable') {dtype} n={n} {label}", make, _stable, expect)
+            """Build one case on an array made for the order tests."""
+            return Case(operation, f"{text} {dtype} n={n} {label}", make, call, expect)
         yield case("sorted", lambda n=n: (_argsort_sorted(dtype, n),), kernel)
         yield case("strictly descending", lambda n=n: (_argsort_sorted(dtype, n)[::-1].copy(),), kernel)
         yield case("descending with ties", partial(_argsort_descending_ties, dtype, n), kernel)
@@ -9952,8 +9966,6 @@ def argsort_cases() -> Iterator[Case]:
         Spelling("x.argsort(stable=True, descending=True)", lambda x: x.argsort(stable=True, descending=True), NEVER),
         Spelling("x.argsort(-1, 'stable', None, True)", lambda x: x.argsort(-1, "stable", None, True), NEVER),
         Spelling("x.argsort(kind='stable', kinds='stable')", lambda x: x.argsort(kind="stable", kinds="stable"), NEVER),
-        Spelling("np.sort(x, kind='stable')", lambda x: np.sort(x, kind="stable"), NEVER),
-        Spelling("np.lexsort((x,))", lambda x: np.lexsort((x,)), NEVER),
         # np.unique sorts a flattened copy stably when asked for the first index of each value.
         Spelling("np.unique(x, return_index=True)", lambda x: np.unique(x, return_index=True), MAYBE,
                  normalises=True),
@@ -10403,6 +10415,433 @@ def sort_rows_cases(operation: str) -> Iterator[Case]:
     """
     yield from _sort_rows_value_cases(operation)
     yield from _sort_rows_layout_cases(operation)
+
+
+# ------------------------------------------- stable sorts of one-dimensional values
+
+# Element type (spec name) -> the name the binding counts a stable sort of a
+# one-dimensional array's values under: the argsort kernel of the type,
+# counted apart (sort_stable.c).
+SORT_STABLE_KERNELS = {"f64": "sort_stable_f64", "i64": "sort_stable_i64", "u64": "sort_stable_u64"}
+# Element count from which the kernels take it: SORT_STABLE_MIN_N in sort_stable.c.
+SORT_STABLE_MIN_N = 256
+# NaNs of four bit patterns: NumPy's, and the three of the short-row sorts.
+# Each is equal to the others for NumPy's comparison, so a stable sort keeps
+# them in their order; a sort that rebuilt an element from its key, or moved
+# one NaN past another, would change bits.
+SORT_STABLE_NAN_BITS = (0x7FF8000000000000, *SORT_ROWS_NAN_BITS)
+# Spellings of the one-dimensional sweep that the rows loop takes on the
+# matrix layout, a matrix of COLUMNS columns sorted along its last axis.
+_SORT_STABLE_ROWS_TAKEN = frozenset({
+    "np.sort(x, kind='stable')", "x.sort(kind='stable')", "np.sort(x, kind='mergesort')", "np.sort(x, stable=True)",
+    "np.sort(x, -1, 'stable')", "np.sort(x, kind='stable', order=None, stable=None)", "np.sort(a=x, kind='stable')",
+    "x.sort(stable=True)", "x.sort(-1, 'mergesort')", "x.sort(kind=None, stable=True)", "np.sort(x)", "x.sort()",
+    "np.sort(x, kind='quicksort')", "np.sort(x, kind='heapsort')", "x.sort(kind='heapsort')",
+    "np.sort(x, stable=False)", "x.sort(stable=None)", "x.sort(1, 'stable')",
+})
+# The spelling that sorts a flattened copy, which is one-dimensional whatever
+# the argument's shape.
+_SORT_STABLE_FLAT = "np.sort(x, axis=None, kind='stable')"
+# Columns of the matrices sorted flattened and along their first axis, two
+# sorts the rows loop does not take.
+SORT_STABLE_MATRIX_COLS = 7
+
+
+def _sort_stable(x):
+    """Return `np.sort(x, kind="stable")`."""
+    return np.sort(x, kind="stable")
+
+
+def _sort_stable_in_place(x):
+    """Call `x.sort(kind="stable")` and return `x` with what the call returned."""
+    return _sort_in_place(x, kind="stable")
+
+
+def _sort_stable_spellings() -> tuple[Spelling, ...]:
+    """Return the spellings of a stable sort of a one-dimensional array's values, and of calls that must stay NumPy's.
+
+    The function hook of np.sort takes a plain array of any step; NumPy's
+    np.sort copies anything else into one and calls the copy's method, which
+    the method hook takes, so a spelling of np.sort normalises. The method
+    sorts in place and takes a writeable plain array whose elements do not
+    overlap.
+    """
+    taken = dict(min_n=SORT_STABLE_MIN_N, any_shape=False)
+    function = dict(normalises=True, **taken)
+    return (
+        Spelling("np.sort(x, kind='stable')", _sort_stable, **function),
+        Spelling("x.sort(kind='stable')", _sort_stable_in_place, **taken),
+        Spelling("np.sort(x, kind='mergesort')", lambda x: np.sort(x, kind="mergesort"), sweep_values=False,
+                 **function),
+        Spelling("np.sort(x, stable=True)", lambda x: np.sort(x, stable=True), sweep_values=False, **function),
+        Spelling("np.sort(x, axis=0, kind='stable')", lambda x: np.sort(x, axis=0, kind="stable"),
+                 sweep_values=False, **function),
+        Spelling("np.sort(x, -1, 'stable')", lambda x: np.sort(x, -1, "stable"), sweep_values=False, **function),
+        Spelling("np.sort(x, kind='stable', order=None, stable=None)",
+                 lambda x: np.sort(x, kind="stable", order=None, stable=None), sweep_values=False, **function),
+        Spelling("np.sort(a=x, kind='stable')", lambda x: np.sort(a=x, kind="stable"), sweep_values=False,
+                 **function),
+        Spelling(_SORT_STABLE_FLAT, lambda x: np.sort(x, axis=None, kind="stable"), sweep_values=False, **function),
+        Spelling("x.sort(stable=True)", lambda x: _sort_in_place(x, stable=True), sweep_values=False, **taken),
+        Spelling("x.sort(-1, 'mergesort')", lambda x: (x.sort(-1, "mergesort"), x), sweep_values=False, **taken),
+        Spelling("x.sort(axis=0, kind='stable', order=None, stable=None)",
+                 lambda x: _sort_in_place(x, axis=0, kind="stable", order=None, stable=None), sweep_values=False,
+                 **taken),
+        Spelling("x.sort(kind=None, stable=True)", lambda x: _sort_in_place(x, kind=None, stable=True),
+                 sweep_values=False, **taken),
+        Spelling("np.sort(x)", np.sort, NEVER),
+        Spelling("x.sort()", _sort_in_place, NEVER),
+        Spelling("np.sort(x, kind='quicksort')", lambda x: np.sort(x, kind="quicksort"), NEVER),
+        Spelling("np.sort(x, kind='heapsort')", lambda x: np.sort(x, kind="heapsort"), NEVER),
+        Spelling("x.sort(kind='heapsort')", lambda x: _sort_in_place(x, kind="heapsort"), NEVER),
+        # NumPy reads the first letter only; the hooks take its two full names.
+        Spelling("np.sort(x, kind='Stable')", lambda x: np.sort(x, kind="Stable"), NEVER),
+        Spelling("x.sort(kind='m')", lambda x: _sort_in_place(x, kind="m"), NEVER),
+        Spelling("np.sort(x, stable=False)", lambda x: np.sort(x, stable=False), NEVER),
+        Spelling("x.sort(stable=None)", lambda x: _sort_in_place(x, stable=None), NEVER),
+        Spelling("np.sort(x, kind='stable', stable=True)", lambda x: np.sort(x, kind="stable", stable=True), NEVER),
+        Spelling("np.sort(x, kind='stable', order='f0')", lambda x: np.sort(x, kind="stable", order="f0"), NEVER),
+        Spelling("np.sort(x, axis=np.int64(0), kind='stable')", lambda x: np.sort(x, axis=np.int64(0), kind="stable"),
+                 NEVER),
+        Spelling("x.sort(1, 'stable')", lambda x: (x.sort(1, "stable"), x), NEVER),
+        Spelling("x.sort(kind='stable', descending=False)", lambda x: _sort_in_place(x, kind="stable", descending=False),
+                 NEVER),
+        Spelling("x.sort(stable=True, descending=True)", lambda x: _sort_in_place(x, stable=True, descending=True),
+                 NEVER),
+    )
+
+
+def _sort_stable_sweep() -> Iterator[Case]:
+    """Yield the sweeps of unary_cases over values and layouts, with what the layouts it cannot judge expect.
+
+    - The matrix layout of COLUMNS columns is short rows: the rows loop takes
+      a sort along the last axis under any kind it knows, for float64 and
+      int64. A sort of the flattened copy is one-dimensional and the kernel's.
+    - A view with a step, or a reversed one, is a plain array to the hooks:
+      np.sort copies it and the method sorts it in place.
+    - A read-only array is NumPy's to sort in place, which raises.
+    """
+    spellings = _sort_stable_spellings()
+    by_text = {spelling.text: spelling for spelling in spellings}
+    for case in unary_cases("sort", SORT_STABLE_KERNELS, ARGSORT_NEIGHBOURS, spellings, empty_takes=False):
+        layout = case.label.rsplit(" ", 1)[-1]
+        if not layout.startswith("layout="):
+            yield case
+            continue
+        text, dtype, size, _layout = case.label.rsplit(" ", 3)
+        elements = int(size.removeprefix("n="))
+        takes = by_text[text].kind == TAKES and dtype in SORT_STABLE_KERNELS
+        if layout == _ROWS_LAYOUT:
+            if text == _SORT_STABLE_FLAT and takes:
+                flat = elements // COLUMNS * COLUMNS
+                yield replace(case, expect=SORT_STABLE_KERNELS[dtype] if flat >= SORT_STABLE_MIN_N else None)
+            elif dtype in SORT_ROWS_TYPES and text in _SORT_STABLE_ROWS_TAKEN:
+                yield replace(case, expect=f"sort_rows_{dtype}")
+            else:
+                yield case
+        elif layout in _STEPPED_LAYOUTS and takes:
+            yield replace(case, expect=SORT_STABLE_KERNELS[dtype] if elements >= SORT_STABLE_MIN_N else None)
+        elif layout == "layout=readonly" and text.startswith("x.sort"):
+            yield replace(case, expect=None)
+        elif layout == _MASKED_LAYOUT:
+            # A masked array's own sort argsorts the filled data and takes it.
+            yield replace(case, expect=ANY)
+        else:
+            yield case
+
+
+def _sort_stable_specials(n: int) -> tuple:
+    """Build shuffled float64 of a few values, zeros of both signs, and NaNs of SORT_STABLE_NAN_BITS."""
+    (x,) = _argsort_ties("f64", n, True)
+    bits = x.view(np.uint64)
+    nans = np.flatnonzero(np.isnan(x))
+    for k, pattern in enumerate(SORT_STABLE_NAN_BITS):
+        bits[nans[k::len(SORT_STABLE_NAN_BITS)]] = pattern
+    return (x,)
+
+
+def _sort_stable_sorted_specials(n: int) -> tuple:
+    """Build ascending float64 whose zeros have both signs in no order, ending in NaNs of SORT_STABLE_NAN_BITS.
+
+    Equal elements of different bits are in order for NumPy's comparison, so
+    the binding answers the array as it is, which a stable sort keeps.
+    """
+    x = np.round(np.linspace(-3, 3, n))
+    zeros = np.flatnonzero(x == 0)
+    x[zeros] = np.where(np.random.default_rng(SEED).random(len(zeros)) < 0.5, -0.0, 0.0)
+    tail = n // ARGSORT_NAN_TAIL
+    bits = x.view(np.uint64)
+    for k, pattern in enumerate(SORT_STABLE_NAN_BITS):
+        bits[n - tail + k::len(SORT_STABLE_NAN_BITS)] = pattern
+    return (x,)
+
+
+def _sort_stable_descending_zeros(n: int) -> tuple:
+    """Build strictly descending float64 but for 0.0 followed by -0.0, which are equal: not strictly descending."""
+    x = np.arange(n // 2, n // 2 - n, -1, dtype=np.float64)
+    zero = int(np.flatnonzero(x == 0)[0])
+    x = np.insert(x, zero + 1, -0.0)[:n]
+    return (x,)
+
+
+def _zero_step(n: int) -> tuple:
+    """Build a writeable view of one float64 element repeated `n` times: a step of zero."""
+    base = np.array([1.5])
+    return (np.lib.stride_tricks.as_strided(base, shape=(n,), strides=(0,), writeable=True),)
+
+
+def _sort_stable_cases() -> Iterator[Case]:
+    """Yield the cases of a stable sort of a one-dimensional array's values.
+
+    np.sort(x, kind='stable') and x.sort(kind='stable'), with `kind`
+    'mergesort' or `stable=True` too, on a plain one-dimensional float64,
+    int64 or uint64 array of at least SORT_STABLE_MIN_N elements that is not
+    nearly in order; see the binding's sort_stable.c. Every case is compared
+    bit for bit, so the signs of zeros and the payloads of NaNs are checked.
+    """
+    yield from _sort_stable_sweep()
+    yield from unusual_nan_cases("sort", {"f64": "sort_stable_f64"}, "np.sort(x, kind='stable')", _sort_stable,
+                                 min_n=SORT_STABLE_MIN_N)
+    for dtype, kernel in SORT_STABLE_KERNELS.items():
+        yield from _argsort_order_cases(dtype, kernel, "sort", "np.sort(x, kind='stable')", _sort_stable)
+        yield from _argsort_order_cases(dtype, kernel, "sort", "x.sort(kind='stable')", _sort_stable_in_place)
+    for n in ARGSORT_ORDER_SIZES:
+        for text, call in (("np.sort(x, kind='stable')", _sort_stable), ("x.sort(kind='stable')", _sort_stable_in_place)):
+            yield Case("sort", f"{text} f64 n={n} zeros of both signs and NaNs of four kinds, shuffled",
+                       partial(_sort_stable_specials, n), call, "sort_stable_f64")
+            yield Case("sort", f"{text} f64 n={n} sorted, zeros of both signs, NaNs of four kinds last",
+                       partial(_sort_stable_sorted_specials, n), call, "sort_stable_f64")
+            yield Case("sort", f"{text} f64 n={n} sorted, a NaN in the middle",
+                       partial(_argsort_nan_in_order, n, "middle"), call, None)
+            yield Case("sort", f"{text} f64 n={n} descending, 0.0 then -0.0",
+                       partial(_sort_stable_descending_zeros, n), call, None)
+            yield Case("sort", f"{text} longlong n={n}", lambda n=n: (values("i64", n).astype(np.longlong),), call,
+                       "sort_stable_i64")
+            yield Case("sort", f"{text} ulonglong n={n}", lambda n=n: (values("u64", n).astype(np.ulonglong),), call,
+                       "sort_stable_u64")
+            # Times order like integers but for NaT, which sorts last: not the integer kernel's.
+            yield Case("sort", f"{text} datetime64 n={n}", lambda n=n: (values("i64", n).view("datetime64[ns]"),),
+                       call, None)
+        yield Case("sort", f"np.sort(np.flip(x), kind='stable') f64 n={n}", lambda n=n: (values("f64", n),),
+                   lambda x: np.sort(np.flip(x), kind="stable"), "sort_stable_f64")
+        yield Case("sort", f"x[::-{ARGSORT_VIEW_STEP}].sort(kind='stable') i64 n={n}",
+                   lambda n=n: (values("i64", ARGSORT_VIEW_STEP * n),),
+                   lambda x: (x[::-ARGSORT_VIEW_STEP].sort(kind="stable"), x), "sort_stable_i64")
+        yield Case("sort", f"x.sort(kind='stable') f64 n={n} a step of zero", partial(_zero_step, n),
+                   _sort_stable_in_place, None)
+        # A matrix flattened by NumPy, and sorted along a long first axis.
+        cols = SORT_STABLE_MATRIX_COLS
+        yield Case("sort", f"np.sort(m, axis=None, kind='stable') f64 {n}x{cols}",
+                   lambda n=n: (values("f64", n * cols).reshape(n, cols),),
+                   lambda m: np.sort(m, axis=None, kind="stable"), "sort_stable_f64")
+        yield Case("sort", f"np.sort(m, axis=0, kind='stable') f64 {n}x{cols}",
+                   lambda n=n: (values("f64", n * cols).reshape(n, cols),),
+                   lambda m: np.sort(m, axis=0, kind="stable"), None)
+
+
+def sort_cases() -> Iterator[Case]:
+    """Yield the cases of np.sort and x.sort: short rows of a matrix, and stable sorts of one-dimensional arrays."""
+    yield from sort_rows_cases("sort")
+    yield from _sort_stable_cases()
+
+
+# ----------------------------------------------------------------- lexsort
+
+# Element type (spec name) -> the name the binding counts a key of np.lexsort
+# under: the argsort kernel of the type, reached through its type slot.
+LEXSORT_KERNELS = {"f64": "lexsort_f64", "i64": "lexsort_i64", "u64": "lexsort_u64"}
+# Element count from which they take a key: LEXSORT_MIN_N in sort_stable.c.
+LEXSORT_MIN_N = 256
+# Element types of keys whose slot is not hooked.
+LEXSORT_NEIGHBOURS = ("f32", "i32", "u8", "bool")
+# Sizes of the sweeps of key types and layouts: either side of the limit, an
+# ordinary size, and one sorted by a kernel with more than one digit pass.
+LEXSORT_SIZES = (2, 255, LEXSORT_MIN_N, 1000, 20000)
+# Keys of the multi-dimensional cases: how many keys, and the length of each
+# run sorted along the other axis.
+LEXSORT_KEYS = 3
+LEXSORT_RUNS = 4
+
+
+def _lexsort_ties(dtype: str, n: int, arg: str = "t") -> np.ndarray:
+    """Build `n` elements of `dtype` drawn from ARGSORT_TIE_VALUES values: a key whose ties a later key decides.
+
+    Args:
+        dtype: Element type as a spec name.
+        n: Element count.
+        arg: Name of the key. Different names give different data, and the
+            same name the same data.
+
+    Returns:
+        A contiguous one-dimensional array.
+    """
+    rng = np.random.default_rng([SEED, *arg.encode()])
+    return rng.integers(0, ARGSORT_TIE_VALUES, n).astype(np_dtype(dtype))
+
+
+def _lexsort_shuffled_pair(n: int, sign: int, swaps: int = 0) -> tuple:
+    """Build int64 keys (x, t) such that `t`, read in the order a sort by `x` leaves, is in order or reversed.
+
+    Args:
+        n: Element count.
+        sign: 1 for `t` equal to `x`, so that the indices np.lexsort hands
+            the second key's function, not in order themselves, point at
+            keys in ascending order; -1 for `t` equal to `-x`, strictly
+            descending in that order.
+        swaps: Pairs of neighbouring elements of `t` to exchange, in that
+            order, so that it is only nearly in order.
+
+    Returns:
+        The two keys.
+    """
+    x = np.random.default_rng(SEED).permutation(n).astype(np.int64)
+    t = sign * x
+    order = np.argsort(x)
+    for k in np.linspace(1, n - 2, swaps).astype(int):
+        t[order[k]], t[order[k + 1]] = t[order[k + 1]], t[order[k]]
+    return x, t
+
+
+def _lexsort_one(x):
+    """Return `np.lexsort((x,))`."""
+    return np.lexsort((x,))
+
+
+def _lexsort_two(x, t):
+    """Return `np.lexsort((x, t))`: sorted by `t`, ties by `x`."""
+    return np.lexsort((x, t))
+
+
+def _lexsort_expect(dtypes: tuple[str, ...], n: int) -> str | None:
+    """Return the kernel expected to take a key of np.lexsort on shuffled keys of these types, or None.
+
+    Args:
+        dtypes: The keys' element types as spec names, as np.lexsort is given them.
+        n: The length each key is sorted along.
+
+    Returns:
+        The name of the first key's type that has a kernel, when the keys
+        are long enough for it.
+    """
+    served = [dtype for dtype in dtypes if dtype in LEXSORT_KERNELS]
+    return LEXSORT_KERNELS[served[0]] if served and n >= LEXSORT_MIN_N else None
+
+
+def _lexsort_value_cases() -> Iterator[Case]:
+    """Yield every value class of each element type at every size, as the only key and as the first of two."""
+    for dtype, kernel in LEXSORT_KERNELS.items():
+        for n, _cls, label, maker in value_arrays(dtype):
+            expect = kernel if n >= LEXSORT_MIN_N else None
+            yield Case("lexsort", f"np.lexsort((x,)) {dtype} {label}", partial(_made, maker), _lexsort_one, expect)
+            # Sorted by a key of ties first, so this key's indices come out of order.
+            yield Case("lexsort", f"np.lexsort((x, t)) {dtype} {label}",
+                       lambda maker=maker, n=n, dtype=dtype: (maker(), _lexsort_ties(dtype, n)), _lexsort_two, expect)
+
+
+# Ways a key can be laid out or wrapped before np.lexsort converts it, and
+# whether the slot then takes it: np.lexsort copies any key that is not
+# contiguous, aligned and in native order into a buffer of its own, and
+# reads the element type's table, whatever the wrapper. A list of Python
+# numbers becomes an array of NumPy's choosing.
+_LEXSORT_LAYOUTS: tuple[tuple[str, Callable[[np.ndarray], object], bool | str], ...] = (
+    ("contiguous", np.copy, True),
+    ("strided", _strided, True),
+    ("reversed", _reversed, True),
+    ("misaligned", _misaligned, True),
+    ("readonly", _readonly, True),
+    ("byteswapped", _byteswapped, True),
+    ("subclass", lambda a: a.copy().view(_Subclass), True),
+    ("memmap", _memmap, True),
+    ("masked_array", lambda a: np.ma.array(a.copy()), True),
+    ("list", lambda a: a.tolist(), ANY),
+)
+
+
+def _lexsort_layout_cases() -> Iterator[Case]:
+    """Yield every layout of a key, keys of other types and of mixed types, and keys of every size."""
+    for dtype in (*LEXSORT_KERNELS, *LEXSORT_NEIGHBOURS):
+        for n in LEXSORT_SIZES:
+            for layout, build, takes in _LEXSORT_LAYOUTS:
+                expect = ANY if takes == ANY else _lexsort_expect((dtype,), n)
+                yield Case("lexsort", f"np.lexsort((x, t)) {dtype} n={n} layout={layout}",
+                           lambda build=build, n=n, dtype=dtype: (build(values(dtype, n)), build(_lexsort_ties(dtype, n))),
+                           _lexsort_two, expect)
+        for n in (0, 1):
+            yield Case("lexsort", f"np.lexsort((x,)) {dtype} n={n}", lambda n=n, dtype=dtype: (values(dtype, n),),
+                       _lexsort_one, None)
+    every = (*LEXSORT_KERNELS, *LEXSORT_NEIGHBOURS)
+    for first, second in itertools.product(every, every):
+        if first == second:
+            continue
+        for n in (LEXSORT_MIN_N - 1, ORDINARY_N):
+            yield Case("lexsort", f"np.lexsort((x, t)) x={first} t={second} n={n}",
+                       lambda first=first, second=second, n=n: (values(first, n), _lexsort_ties(second, n)),
+                       _lexsort_two, _lexsort_expect((first, second), n))
+    for n in ARGSORT_ORDER_SIZES:
+        yield Case("lexsort", f"np.lexsort((x, t)) longlong n={n}",
+                   lambda n=n: (values("i64", n).astype(np.longlong), _lexsort_ties("i64", n).astype(np.longlong)),
+                   _lexsort_two, "lexsort_i64")
+        yield Case("lexsort", f"np.lexsort((x, t)) ulonglong n={n}",
+                   lambda n=n: (values("u64", n).astype(np.ulonglong), _lexsort_ties("u64", n).astype(np.ulonglong)),
+                   _lexsort_two, "lexsort_u64")
+        # Times order like integers but for NaT, which sorts last: not the integer kernel's.
+        yield Case("lexsort", f"np.lexsort((x,)) datetime64 n={n}",
+                   lambda n=n: (values("i64", n).view("datetime64[ns]"),), _lexsort_one, None)
+
+
+def _lexsort_shape_cases() -> Iterator[Case]:
+    """Yield keys of two dimensions, sorted along either axis, and a matrix whose rows are the keys."""
+    for dtype, kernel in LEXSORT_KERNELS.items():
+        for n in (LEXSORT_MIN_N - 1, ORDINARY_N):
+            expect = kernel if n >= LEXSORT_MIN_N else None
+            keys = partial(lambda d, k: tuple(_lexsort_ties(d, k, f"k{i}") for i in range(LEXSORT_KEYS)), dtype, n)
+            yield Case("lexsort", f"np.lexsort(m) {dtype} {LEXSORT_KEYS}x{n}", lambda keys=keys: (np.stack(keys()),),
+                       np.lexsort, expect)
+            yield Case("lexsort", f"np.lexsort((a, b)) {dtype} {LEXSORT_RUNS}x{n}, along the last axis",
+                       lambda d=dtype, n=n: (values(d, LEXSORT_RUNS * n).reshape(LEXSORT_RUNS, n),
+                                            _lexsort_ties(d, LEXSORT_RUNS * n).reshape(LEXSORT_RUNS, n)),
+                       _lexsort_two, expect)
+            yield Case("lexsort", f"np.lexsort((a, b), axis=0) {dtype} {n}x{LEXSORT_RUNS}",
+                       lambda d=dtype, n=n: (values(d, LEXSORT_RUNS * n).reshape(n, LEXSORT_RUNS),
+                                            _lexsort_ties(d, LEXSORT_RUNS * n).reshape(n, LEXSORT_RUNS)),
+                       lambda a, b: np.lexsort((a, b), axis=0), expect)
+
+
+def _lexsort_special_cases() -> Iterator[Case]:
+    """Yield keys in order and nearly in order, and float keys of zeros of both signs and NaNs of four kinds."""
+    for dtype, kernel in LEXSORT_KERNELS.items():
+        yield from _argsort_order_cases(dtype, kernel, "lexsort", "np.lexsort((x,))", _lexsort_one)
+    for n in ARGSORT_ORDER_SIZES:
+        yield Case("lexsort", f"np.lexsort((x,)) f64 n={n} zeros of both signs and NaNs of four kinds, shuffled",
+                   partial(_sort_stable_specials, n), _lexsort_one, "lexsort_f64")
+        yield Case("lexsort", f"np.lexsort((t, x)) f64 n={n} x of zeros of both signs and NaNs of four kinds",
+                   lambda n=n: (_lexsort_ties("f64", n), _sort_stable_specials(n)[0]), _lexsort_two, "lexsort_f64")
+        yield Case("lexsort", f"np.lexsort((x, t)) f64 n={n} x sorted, zeros of both signs, NaNs last",
+                   lambda n=n: (_sort_stable_sorted_specials(n)[0], _lexsort_ties("f64", n)), _lexsort_two,
+                   "lexsort_f64")
+        # A first key that leaves the second in order, in strictly descending
+        # order, and nearly in either, which the second key's function then
+        # leaves to NumPy with indices that are not in order.
+        for sign, name in ((1, "t = x"), (-1, "t = -x")):
+            for swaps in (0, 1, ARGSORT_FALL_LIMIT, ARGSORT_FALL_LIMIT + 1):
+                yield Case("lexsort", f"np.lexsort((x, t)) i64 n={n} {name}, {swaps} neighbours of t swapped",
+                           partial(_lexsort_shuffled_pair, n, sign, swaps), _lexsort_two, "lexsort_i64")
+
+
+def lexsort_cases() -> Iterator[Case]:
+    """Yield the cases of `np.lexsort`.
+
+    np.lexsort sorts by each key in turn, last key last, through the stable
+    argsort function of the key's element type, which the binding's type-slot
+    hooks replace for float64, int64 and uint64 (and C's long long and
+    unsigned long long); see sort_stable.c. A key is taken from
+    LEXSORT_MIN_N elements unless it is nearly in order in the order the keys
+    before it left.
+    """
+    yield from _lexsort_value_cases()
+    yield from _lexsort_layout_cases()
+    yield from _lexsort_shape_cases()
+    yield from _lexsort_special_cases()
 
 
 # ------------------------------------------------------------------ ufunc lane
@@ -11360,7 +11799,8 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     **{f"bn.{function}": partial(bottleneck_cases, function) for function in BN_FUNCTIONS},
     "bn.nanmedian": nanmedian_cases,
     "argsort": argsort_cases,
-    "sort": partial(sort_rows_cases, "sort"),
+    "sort": sort_cases,
+    "lexsort": lexsort_cases,
     "ufunc": ufunc_cases,
     "take": take_cases,
 }

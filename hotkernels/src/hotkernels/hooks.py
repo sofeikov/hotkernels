@@ -174,6 +174,13 @@ PROBE_FACTOR = 3
 # elements, which a sort that is not stable would put in another order.
 PROBE_SORT_STEP = 617
 PROBE_SORT_TIES = 4
+# The NaNs of the float64 stable-sort probes, as bit patterns of float64:
+# NumPy's NaN, and a negative one with a payload. A stable sort keeps them in
+# their order, bits and all.
+PROBE_SORT_NANS = (0x7FF8000000000000, 0xFFF8000000000123)
+# The second key of the lexsort probes groups the probe's values this many
+# to a group, so each of its values is held by many elements.
+PROBE_LEXSORT_GROUP = 50
 # Columns of the matrix the short-row sort probes sort along its rows: one of
 # the widths the loops take.
 PROBE_SORT_ROWS_COLS = 10
@@ -270,6 +277,13 @@ class KernelInfo:
     # binding that is not C of its own, or None for C: "NumPy" for the ufunc
     # lane, which calls NumPy's own loops.
     implementation: str | None = None
+    # For a row that is not a kernel of its own but another NumPy call a
+    # kernel serves, the name of that kernel, as in `kernels/`: the stable
+    # np.sort and np.lexsort rows, served by the argsort kernels. The binding
+    # counts such calls apart, under this row's `name`; the report takes the
+    # row's implementation and result from that kernel and does not count the
+    # row among the kernels. None for every other row.
+    served_by: str | None = None
 
 
 def describe(value: object) -> tuple:
@@ -1315,6 +1329,63 @@ def _argsort(dtype: type) -> np.ndarray:
     return np.argsort(np.array(values, dtype), kind="stable")
 
 
+def _stable_sort_values(dtype: type) -> np.ndarray:
+    """Return the array the stable sort and lexsort probes sort: the argsort probe's values, with ties.
+
+    For float64 the group of zeros alternates between -0.0 and 0.0, and the
+    largest group holds NaNs of the two bit patterns PROBE_SORT_NANS: equal
+    elements of different bits, which a sort that rebuilt its elements from
+    their keys, or that was not stable, would change.
+
+    Args:
+        dtype: Element type of the array.
+
+    Returns:
+        A new one-dimensional array of PROBE_N elements.
+    """
+    groups = np.array([(PROBE_SORT_STEP * i % PROBE_N) // PROBE_SORT_TIES for i in range(PROBE_N)])
+    x = groups.astype(dtype)
+    if dtype == np.float64:
+        zeros = np.flatnonzero(groups == 0)
+        x[zeros[::2]] = -0.0
+        bits = x.view(np.uint64)
+        nans = np.flatnonzero(groups == groups.max())
+        for k, pattern in enumerate(PROBE_SORT_NANS):
+            bits[nans[k::len(PROBE_SORT_NANS)]] = pattern
+    return x
+
+
+def _sort_stable_function() -> np.ndarray:
+    """Probe the function hook: `np.sort(x, kind="stable")` on the float64 stable-sort probe array."""
+    return np.sort(_stable_sort_values(np.float64), kind="stable")
+
+
+def _sort_stable_method(dtype: type) -> np.ndarray:
+    """Probe the method hook: `x.sort(kind="stable")` in place, returning the array it sorted."""
+    x = _stable_sort_values(dtype)
+    x.sort(kind="stable")
+    return x
+
+
+def _lexsort(dtype: type) -> np.ndarray:
+    """Probe the type slot: `np.lexsort((x, y))` with both keys of `dtype`.
+
+    `x` is the stable-sort probe array and `y` its values in coarser groups
+    of PROBE_LEXSORT_GROUP, so the second key's ties are decided by the
+    first: the slot is called twice, the second time with indices that are
+    not in order.
+
+    Args:
+        dtype: Element type of both keys.
+
+    Returns:
+        What the call returned.
+    """
+    x = _stable_sort_values(dtype)
+    y = (np.arange(PROBE_N) * PROBE_SORT_STEP % PROBE_N // PROBE_LEXSORT_GROUP).astype(dtype)
+    return np.lexsort((x, y))
+
+
 def _sort_rows_matrix(dtype: type) -> np.ndarray:
     """Return the matrix the short-row sort probes sort: PROBE_SORT_ROWS_COLS columns of shuffled values with ties.
 
@@ -1501,6 +1572,13 @@ HOOKS: tuple[Hook, ...] = (
     Hook("slot.argmax.f64", TYPE_SLOT, (Probe("argmax_f64", partial(_argext_method, np.float64, "argmax", 1.0)),)),
     Hook("slot.argmin.f32", TYPE_SLOT, (Probe("argmin_f32", partial(_argext_method, np.float32, "argmin", -1.0)),)),
     Hook("slot.argmin.f64", TYPE_SLOT, (Probe("argmin_f64", partial(_argext_method, np.float64, "argmin", -1.0)),)),
+    # The stable kind's argsort entry of each 64-bit type, which np.lexsort
+    # calls once per key. C's long and long long are two types with a table each.
+    Hook("slot.argsort.f64", TYPE_SLOT, (Probe("lexsort_f64", partial(_lexsort, np.float64)),)),
+    Hook("slot.argsort.i64", TYPE_SLOT, (Probe("lexsort_i64", partial(_lexsort, np.int64)),)),
+    Hook("slot.argsort.u64", TYPE_SLOT, (Probe("lexsort_u64", partial(_lexsort, np.uint64)),)),
+    Hook("slot.argsort.longlong", TYPE_SLOT, (Probe("lexsort_i64", partial(_lexsort, np.longlong)),)),
+    Hook("slot.argsort.ulonglong", TYPE_SLOT, (Probe("lexsort_u64", partial(_lexsort, np.ulonglong)),)),
     Hook("loop.clip.f32", INNER_LOOP, (Probe("clip_f32", partial(_clip, np.float32)),)),
     Hook("loop.clip.f64", INNER_LOOP, (Probe("clip_f64", partial(_clip, np.float64)),)),
     *((
@@ -1594,7 +1672,10 @@ HOOKS: tuple[Hook, ...] = (
     Hook("function.percentile", FUNCTION, (Probe("percentile_f64", _percentile),)),
     Hook("function.unique", FUNCTION, (Probe("unique_i64", _unique), Probe("unique_counts_i64", _unique_counts),
                                        Probe("unique_inverse_i64", _unique_inverse))),
-    Hook("function.sort", FUNCTION, (Probe("sort_rows_f64", _sort_rows_function),)),
+    Hook("function.sort", FUNCTION, (
+        Probe("sort_rows_f64", _sort_rows_function),
+        Probe("sort_stable_f64", _sort_stable_function),
+    )),
     Hook("function.nanmean", FUNCTION, (Probe("nanmean_f64", _nanmean),)),
     Hook("function.nanvar", FUNCTION, (Probe("nanvar_f64", partial(_nanvar, np.nanvar)),)),
     Hook("function.nanstd", FUNCTION, (Probe("nanvar_f64", partial(_nanvar, np.nanstd)),)),
@@ -1675,6 +1756,9 @@ HOOKS: tuple[Hook, ...] = (
     Hook("method.sort", METHOD, (
         Probe("sort_rows_f64", partial(_sort_rows_method, np.float64)),
         Probe("sort_rows_i64", partial(_sort_rows_method, np.int64)),
+        Probe("sort_stable_f64", partial(_sort_stable_method, np.float64)),
+        Probe("sort_stable_i64", partial(_sort_stable_method, np.int64)),
+        Probe("sort_stable_u64", partial(_sort_stable_method, np.uint64)),
     )),
     Hook("method.take", METHOD, (
         Probe("take_32", partial(_take_method, np.float32)),
@@ -1846,6 +1930,17 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("argsort_rows_i64", "argsort(axis=1)", "int64", "argsort", ("method.argsort",), builtin=True),
     KernelInfo("sort_rows_f64", "sort(axis=1)", "float64", "sort", ("function.sort", "method.sort"), builtin=True),
     KernelInfo("sort_rows_i64", "sort(axis=1)", "int64", "sort", ("function.sort", "method.sort"), builtin=True),
+    # The argsort kernels serving two other calls, counted apart: a stable
+    # sort of a one-dimensional array's values (np.sort(x, kind='stable') and
+    # x.sort(kind='stable')), and each key of np.lexsort, counted once per key.
+    *(KernelInfo(f"sort_stable_{suffix}", "np.sort, stable", elements, "sort", ("function.sort", "method.sort"),
+                 served_by=f"argsort_{suffix}")
+      for suffix, elements in (("f64", "float64"), ("i64", "int64"), ("u64", "uint64"))),
+    KernelInfo("lexsort_f64", "np.lexsort", "float64", "lexsort", ("slot.argsort.f64",), served_by="argsort_f64"),
+    KernelInfo("lexsort_i64", "np.lexsort", "int64", "lexsort", ("slot.argsort.i64", "slot.argsort.longlong"),
+               served_by="argsort_i64"),
+    KernelInfo("lexsort_u64", "np.lexsort", "uint64", "lexsort", ("slot.argsort.u64", "slot.argsort.ulonglong"),
+               served_by="argsort_u64"),
     # A loop built into the binding, for short arrays.
     KernelInfo("round_f64", "np.round", "float64", "round", ("function.round", "function.around", "method.round"),
                builtin=True),

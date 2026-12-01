@@ -406,6 +406,19 @@ Each kernel's `x86_64/attempts.md` has every attempt, the judge's tables and wha
 - **The right side** is `searchsorted_right_f64`: this kernel with every `a[i] < key` turned into `a[i] <= key`, and the length of the array stored for a NaN needle where the left side searches for the first NaN. Nothing else differs, and from Python the two sides take the same time (2.23 ms and 2.22 ms for a million needles against 1,000 elements). Its rows in the table above are not comparable with the left side's against naive C: clang compiles the right side's reference with a branch per probe and the left side's without one, so the two baselines differ, by most where the judge's inputs are unpredictable.
 - **Needles that equal an element are generated at every size.** They are the only input on which the two sides differ. The judge draws needles from the array, sorted and with repeated values, at every size it checks and in every scalar set ([judge-design.md](judge-design.md#values-drawn-from-another-argument)). Before it did, they came only from inputs of up to 5,000 elements, and a mutation run showed that a wrong comparison on the path for 1,048,576 elements or more passed the judge, for either side; the same mutations now fail it. `delivery check` searches arrays of 1,048,576 and 1,048,579 elements for needles drawn from the array as well, from Python. `interp_f64` draws its queries from its sample points the same way, up to the 65,537 points it is checked at.
 - **Not verified by the judge:** `interp_f64` is checked up to 65,537 sample points (the NumPy oracle is too slow beyond), so its path from 1,048,576 was compared with the reference outside the judge, without guard pages. Neither kernel is run on unsorted input by the judge, where the result is as meaningless as NumPy's and the kernel is required only to stay inside its buffers. That holds by construction, and a one-off run of 2,952 calls against guard pages found no fault ([issue 40](https://github.com/sofeikov/hotkernels/issues/40) asks the judge to check it).
+- **`interp` with `x` in order is still faster than NumPy here.** With `x` sorted NumPy does not search: it starts from the previous query's interval. On x86-64 that made it faster than the kernel at a million queries against 50,000 sample points ([issue 237](https://github.com/sofeikov/hotkernels/issues/237)). On the Apple M1 Pro it does not. From Python, `x` uniform over evenly spaced `xp`, all float64 and contiguous, best of 25 and of 41 single calls in two runs, NumPy 2.5.5, CPython 3.13, load average 13 to 26:
+
+  | `x` | `xp` | `x` | NumPy | hotkernels | |
+  |---|---|---|---|---|---|
+  | 1,048,576 | 52,428 | sorted | 4.56 – 4.77 ms | 4.12 – 4.21 ms | 1.10x – 1.13x |
+  | 1,048,576 | 52,428 | random | 129 – 135 ms | 7.34 – 7.84 ms | 16.5x – 18.4x |
+  | 1,048,576 | 1,048,576 | sorted | 15.2 – 15.6 ms | 5.49 – 5.70 ms | 2.74x – 2.77x |
+  | 1,048,576 | 1,048 | sorted | 4.01 – 4.28 ms | 3.17 – 3.22 ms | 1.27x – 1.33x |
+  | 16,384 | 819 | sorted | 0.072 – 0.074 ms | 0.047 – 0.048 ms | 1.55x – 1.56x |
+  | 16,384 | 16,384 | sorted | 0.229 ms | 0.062 ms | 3.70x – 3.72x |
+  | 16,384 | 16 | sorted | 0.066 ms | 0.038 ms | 1.72x – 1.73x |
+
+  Random `x` is 9.8x to 43x at every shape. Every result was bit-identical to NumPy's. The ratio the issue reported, about 20 queries per sample point at a million queries, is the narrowest: NumPy takes about 4.4 ns per query, against 3.0 on the x86-64 machine, and the kernel about 4.0, against 7.0 to 7.5 with `x` random: in order, consecutive searches probe the same elements, which stay in cache. So no ordered-`x` path is taken on this architecture, and the binding is unchanged. The judge cannot decide one either way: `spec.py` times 64 and 1,000 random queries drawn partly from `xp`, never `x` in order at this ratio.
 
 #### On x86-64
 
@@ -916,7 +929,7 @@ Each has its own kernel there, written separately: [`np.sum` on float32](#npsum-
 
 ### Stable `argsort`
 
-Kernels from [sort-design.md](sort-design.md), which took them from the applications study: half of a scikit-learn metrics run is `np.argsort(scores, kind="stable")`.
+Kernels from [sort-design.md](sort-design.md), which took them from the applications study: half of a scikit-learn metrics run is `np.argsort(scores, kind="stable")`. The binding also serves `np.sort(x, kind="stable")` with them, by moving the elements through their answer, and each key of `np.lexsort`, by sorting the key gathered through the order the keys before it left ([sort-design.md](sort-design.md#stable-sorts-that-reach-no-argsort)); the kernels are unchanged for it.
 
 #### The operation
 

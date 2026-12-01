@@ -167,7 +167,7 @@ class LazyCallable:
     """
 
     # Slots, so that the C core can read them where it stands in for `__call__`.
-    __slots__ = ("_function", "_strict", "_source")
+    __slots__ = ("_function", "_strict", "_source", "_facts")
 
     def __init__(self, function: Callable[..., Any], strict: bool) -> None:
         """Wrap one callable.
@@ -180,6 +180,9 @@ class LazyCallable:
         self._strict = strict
         # The function as a reader would name it, for a recording.
         self._source = f"np.{getattr(function, '__name__', 'function')}"
+        # What the C core's road found out about the function, which sets of the layer hold it, kept for its next
+        # call; None until the first. Python does not read it.
+        self._facts: int | None = None
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Call the NumPy function with lazy arrays in place of `ndarray`s.

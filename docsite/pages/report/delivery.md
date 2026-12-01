@@ -46,7 +46,7 @@ flowchart TD
   hu -.->|"where the lane does not apply"| wrap
   inner --> wrap["a ufunc's<br/>machinery"]
   wrap --> hl["<b>Inner-loop hook</b><br/>the ufunc's loop for one element type"]
-  inner --> hs["<b>Type-slot hook</b><br/>the argmax / argmin routine<br/>an element type carries"]
+  inner --> hs["<b>Type-slot hook</b><br/>the argmax / argmin and stable argsort<br/>routines an element type carries"]
 
   class hf,hm,hi,hl,hs,hu hot
 ```
@@ -54,7 +54,7 @@ flowchart TD
 | Hook | What is changed | Does the owner offer this for the purpose? |
 |---|---|---|
 | **Inner loop** | A ufunc's loop for one element type | Yes: a public C API exists for exactly this |
-| **Type slot** | The `argmax` and `argmin` entries each element type holds | The accessor is public; writing through it is not a documented use |
+| **Type slot** | The `argmax` and `argmin` entries each element type holds, and its stable `argsort` entry | The accessor is public; writing through it is not a documented use |
 | **Function** | The call pointer inside a NumPy function object | No |
 | **Method** | The C function pointer in `ndarray`'s method table, and in the ufunc type's for `accumulate` and `reduceat` | No |
 | **Indexing** | The two pointers behind `a[i]` and `a[i] = v` in `ndarray`'s type | No |
@@ -83,7 +83,7 @@ The flags matter. A method declared `METH_FASTCALL | METH_KEYWORDS` is called wi
 
 **Indexing hook** (`hook_index.c`). CPython runs `a[i]` by calling a pointer in the type of `a`, `tp_as_mapping->mp_subscript`, and `a[i] = v` by calling its neighbour, `mp_ass_subscript`. For `ndarray` both point into NumPy, and the binding replaces the two in `ndarray`'s type object itself. CPython reads them from the type on every index operation and keeps nothing derived from them, so nothing has to be told of the change. `PyType_Modified`, the usual call after a type is changed, is deliberately not made: it would throw away the type's cache of attribute lookups, and CPython stops keeping that cache for a type modified a thousand times. Every index operation on every plain array now passes through the hook, so its first test is the only one most calls see: is the index an exact `ndarray`? For `x[3]` or `x[1:5]` it fails at once, and the call goes to NumPy ([What a detour costs](#what-a-detour-costs)). An array index is then told apart by its element type: booleans go on to the mask kernels; `np.intp` positions to the gather loop for `a[idx]` and to the scatter loop for `x[idx] = v`; anything else to NumPy. `operator.getitem(x, mask)` reaches the hook as the syntax does. `x.__getitem__(mask)`, written out, does not: that attribute is a wrapper CPython made when NumPy created the type, and it holds NumPy's original function and calls it directly.
 
-**Type-slot hook** (`hook_slot.c`). NumPy keeps, for each element type, a table of C functions, `PyArray_ArrFuncs`, which the binding reaches through the type's descriptor (`PyDataType_GetArrFuncs`). Its `argmax` and `argmin` entries are where every route to `argmax` ends: `np.argmax(x)`, `x.argmax()`, `axis=` (one call per row or column) and `np.nanargmax`. NumPy calls the entry with one contiguous run of elements in native byte order, having copied the data first if the array was laid out any other way, so the hook checks nothing but the length. The binding replaces the float32 and float64 entries.
+**Type-slot hook** (`hook_slot.c`). NumPy keeps, for each element type, a table of C functions, `PyArray_ArrFuncs`, which the binding reaches through the type's descriptor (`PyDataType_GetArrFuncs`). Its `argmax` and `argmin` entries are where every route to `argmax` ends: `np.argmax(x)`, `x.argmax()`, `axis=` (one call per row or column) and `np.nanargmax`. NumPy calls the entry with one contiguous run of elements in native byte order, having copied the data first if the array was laid out any other way, so the hook checks nothing but the length. The binding replaces the float32 and float64 entries. The same table holds an `argsort` entry per sort kind, and the stable kind's is where `np.lexsort` sorts each key: NumPy hands it the key's elements, contiguous and native as before, and an array of indices to sort stably by the elements they point at, `0, 1, 2, ...` for the first key and the order the keys before it left for each later one. NumPy 2.5 sorts `np.argsort` and `np.sort` through method objects of its own and reads that entry for `np.lexsort` alone. The binding replaces it for float64 and the 64-bit integers, five types counting C's `long` and `long long` apart, with the `argsort` kernels ([the design](https://github.com/sofeikov/hotkernels/blob/main/docs/sort-design.md#nplexsort)).
 
 **Inner-loop hook** (`hook_loop.c`). A ufunc holds, for each combination of element types it supports, a C loop that NumPy calls with a pointer per operand, an element count, and a step in bytes per operand. `PyUFunc_ReplaceLoopBySignature`, in NumPy's C API for exactly this, swaps the loop for one combination and returns the old one. The binding replaces the float32 and float64 loops of `clip`, and on Apple Silicon the float64 and float32 loops of `subtract` and `add`, the float64 loops of `multiply`, `divide` and `remainder`, and the loops of the six comparisons, `less`, `less_equal`, `greater`, `greater_equal`, `equal` and `not_equal`, for two float64 inputs and a bool output. A comparison's signature is not one type throughout, so each hooked loop names the type of its inputs and of its output. When NumPy calls a loop it has already converted the arguments, settled the element type and allocated the output, so the hook sees memory only: a strided operand shows up as a step that is not the element size, and goes to NumPy's loop.
 
@@ -125,6 +125,9 @@ A call passed on by one hook can meet another below it, and the deeper hook make
 | `np.argsort(x, kind="stable")`, `x.argsort(kind="stable")` | Method | The `argsort` kernels |
 | `np.sort(m, axis=1)` | Function; if it passes the call on, NumPy copies `m` and calls the copy's `sort`: method | Loops of the binding's, `sort_rows_f64` and `sort_rows_i64`, for rows of 1 to 16 elements |
 | `m.sort(axis=1)`; `np.argsort(m, axis=1)`, `m.argsort(axis=1)` | Method | The same loops; `argsort_rows_f64` and `argsort_rows_i64` |
+| `np.sort(x, kind="stable")` on a one-dimensional `x` | Function; if it passes the call on, NumPy copies `x` and calls the copy's `sort`: method | The `argsort` kernels, the elements moved through their answer; counted as `sort_stable_f64` and the like |
+| `x.sort(kind="stable")`; `np.sort(m, axis=None, kind="stable")`, which NumPy flattens into a copy first | Method | The same |
+| `np.lexsort(keys)` | Type slot, once per key | The `argsort` kernels, on each key gathered through the order the keys before it left; counted as `lexsort_f64` and the like |
 | `np.maximum.accumulate(x)`, `np.fmax.accumulate(x)`, `np.fmax.reduceat(x, starts)`, `np.fmin.reduceat(x, starts)`, `np.maximum.reduceat(x, starts)`, `np.minimum.reduceat(x, starts)` | Method of the ufunc type | `cummax_i64`, `cummax_f64`, `cumfmax_f64`, `fmax_reduce_f64`, `fmax_reduce_f32`, `fmin_reduce_f64`, `fmin_reduce_f32`, `maximum_reduce_f64`, `minimum_reduce_f64` |
 | `a.cumsum(axis=0)`, `a.cumprod(axis=0)`, `np.add.accumulate(a)` and the rest down the columns of a matrix | Method: `cumsum`'s, or the ufunc type's `accumulate` | Loops of the binding's, `cumsum_rows_f64` and three more |
 | `a + b`, `a * 2.0`, `a > 0`, `-a`, `np.exp(a)`, `x += y`, every NumPy ufunc with one or two inputs | Ufunc call | NumPy's own inner loop, called directly |
@@ -254,6 +257,7 @@ NumPy releases Python's interpreter lock around long loops so that other threads
 - **Function, method, indexing and bottleneck hooks**: release the lock above 8,192 elements, as a kernel is a pure function touching no Python object.
 - **Ufunc call hook**: releases the lock around NumPy's loop above 500 elements, the threshold NumPy itself uses. A loop that needs the Python API is not taken at all.
 - **Type slot (`argmax`)**: runs where NumPy's loop ran, without the lock. It used to take the lock back, while the kernels, which read the array twice, were not safe against a concurrent writer. Both looks are bounded now, on both architectures.
+- **Type slot (`argsort`, for `np.lexsort`)**: runs without the lock too, which NumPy released around the sorts. It gathers each key into memory of its own before the kernel reads it, so a thread writing the key meanwhile cannot send the kernel outside its buffers.
 - **Scattering**, `x[idx] = v` and `np.put`, releases the lock above 8,192 positions too, and so tests each position again as it writes it: another thread could change the index after it was read whole. A position out of range then stops the loop and sends the call to NumPy; nothing is ever written outside the array.
 - **Masked assignment**, the exception, written as `x[mask] = v`, `np.putmask` or `np.copyto(..., where=mask)`: keeps the lock, because the kernel [rewrites unselected elements]([[ root ]]report/selection/#masked-assignment-write-what-you-did-not-change) with their own bits. That blocks other Python threads for about 180 µs per million elements. The float32 and int32 kernel writes only the selected elements, and keeps the lock all the same, so that the four element types behave alike.
 
@@ -305,7 +309,7 @@ The judge proves a kernel right as a native function. It says nothing about the 
 | Spellings | Positional, keyword, `out=`, `axis=`, method and function forms |
 | Values | The judge's value classes: NaN, infinities, signed zeros, ties |
 
-That is **615,300 calls over the 34 hooked NumPy operations and bottleneck's five functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
+That is **626,568 calls over the 35 hooked NumPy operations and bottleneck's five functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
 
 **Each case also states whether a kernel should have run**, and the counters are checked against it. Without that, a check that quietly stopped matching would pass every comparison, since NumPy's fallback is always right, while delivering nothing.
 
