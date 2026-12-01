@@ -107,6 +107,10 @@ ROUND_F64_MAX_N = 4096
 # Decimals of the timed np.round: the commonest in the program the second
 # shortlist came from.
 DECIMALS = 2
+# The quantiles of the timed np.quantile, the deciles pd.qcut asks for
+# without their ends, and the percentage of the timed np.percentile.
+DECILES = np.linspace(0.1, 0.9, 9)
+MIDDLE_PERCENT = 50
 # The element count a statement on one number is timed at: it takes one
 # number whatever the count, and is shown at 1.
 ONE_NUMBER = (1,)
@@ -697,6 +701,10 @@ TAKEN: tuple[Timed, ...] = (
     Timed("inplace", "np.divide(w, b, out=w)", "float64", _floats_and_near_one, _divide_out, DIVIDE_IN_PLACE_F64,
           min_n=INPLACE_MIN_N_F64),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
+    Timed("quantile", "np.quantile(x, deciles)", "float64", partial(_floats, np.float64),
+          lambda x: np.quantile(x, DECILES), "quantile_f64"),
+    Timed("percentile", "np.percentile(x, 50)", "float64", partial(_floats, np.float64),
+          lambda x: np.percentile(x, MIDDLE_PERCENT), "percentile_f64"),
     Timed("compress", "x[mask]", "float32, half selected", partial(_masked, np.float32, HALF), lambda x, m: x[m], "compress_f32"),
     Timed("compress", "x[mask]", "float64, half selected", partial(_masked, np.float64, HALF), lambda x, m: x[m], "compress_f64"),
     Timed("compress", "x[mask]", "float64, few selected", partial(_masked, np.float64, FEW), lambda x, m: x[m], "compress_f64"),

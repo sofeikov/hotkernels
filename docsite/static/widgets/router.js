@@ -108,7 +108,7 @@ function slotStage(via, rows = false) {
 }
 
 // The families, as groups of the statement list.
-const FIND = "Finding", CLIP = "Clipping, rounding, median", MASKS = "Masks", COUNT = "Sums and counts",
+const FIND = "Finding", CLIP = "Clipping, rounding, median, quantiles", MASKS = "Masks", COUNT = "Sums and counts",
   SEARCH = "Searching and sorting", ACC = "Accumulating", ELEM = "Elementwise", BN = "bottleneck";
 
 // One entry per statement.
@@ -196,6 +196,30 @@ const STATEMENTS = [
     extra: { label: "Values", options: [{ label: "no NaN", ok: true }, { label: "a NaN", ok: false }], check: "x holds no NaN (it is read once to check)" },
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["the array alone, or with axis=None", "no zero median beside a negative zero, and no overflow in the mean of the two middle elements"] }) },
+    ],
+  },
+  { // hook_function.c call_quantile and try_quantile.
+    family: CLIP, code: "np.quantile(x, q)", array: "x",
+    types: [T("float64", builtin("quantile_f64")), OTHER],
+    typeText: "elements are float64",
+    extra: { label: "Values", options: [{ label: "no NaN", ok: true }, { label: "a NaN", ok: false }], check: "x holds no NaN (it is read once to check)" },
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: [
+        "q is a number, a float64 array of at most one dimension, or a list or tuple of numbers, each from 0 to 1",
+        "axis is None, or names an axis when every other axis has length 1 (pandas' (1, n) blocks); method, if given, is 'linear'; no other argument",
+        "no infinity, overflow or tiny product in the interpolation, and no zero neighbour beside zeros of both signs: otherwise NumPy computes the call and warns"] }) },
+    ],
+  },
+  { // hook_function.c call_percentile and try_quantile.
+    family: CLIP, code: "np.percentile(x, q)", array: "x",
+    types: [T("float64", builtin("percentile_f64")), OTHER],
+    typeText: "elements are float64",
+    extra: { label: "Values", options: [{ label: "no NaN", ok: true }, { label: "a NaN", ok: false }], check: "x holds no NaN (it is read once to check)" },
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: [
+        "q is a number, a float64 array of at most one dimension, or a list or tuple of numbers, each from 0 to 100",
+        "axis is None, or names an axis when every other axis has length 1; method, if given, is 'linear'; no other argument",
+        "no infinity, overflow or tiny product in the interpolation, and no zero neighbour beside zeros of both signs: otherwise NumPy computes the call and warns"] }) },
     ],
   },
   { // hook_index.c get_by_mask and hk_try_compress.
@@ -502,6 +526,14 @@ const STATEMENTS = [
         given: ["axis is a Python int, by position or by name, and there is no other argument", "bottleneck was imported, before install() or after it"] }) },
     ],
   },
+  { // hook_bottleneck.c call_nanmedian and hook_function.c hk_nanmedian_f64.
+    family: BN, code: "bn.nanmedian(a)", array: "a", fallback: "bottleneck",
+    types: [T("float64", builtin("nanmedian_f64")), OTHER], typeText: "elements are float64",
+    path: [
+      { hook: "bottleneck", checks: (c) => common(c, { layout: "a is contiguous (any shape)",
+        given: ["axis is left out or None, by position or by name, and there is no other argument", "NaNs are left out, as bottleneck leaves them out; no zero in the middle beside zeros of both signs", "bottleneck was imported, before install() or after it"] }) },
+    ],
+  },
 ];
 
 export const css = `
@@ -581,7 +613,9 @@ function drawServe(step) {
   if (step.kind === "builtin") {
     return h("div", { class: "rt-box rt-out kernel" },
       h("div", { class: "title" }, "Loop built into hotkernels: ", h("code", {}, step.name), ` (C${how})`),
-      h("p", {}, "Plain C inside the binding, not one of the judged kernels. delivery check compares it with NumPy like the rest of the binding: the result is NumPy's, bit for bit."));
+      h("p", {}, step.bottleneck
+        ? "Plain C inside the binding, not one of the judged kernels. delivery check compares it with bottleneck: the result is bottleneck's own, bit for bit."
+        : "Plain C inside the binding, not one of the judged kernels. delivery check compares it with NumPy like the rest of the binding: the result is NumPy's, bit for bit."));
   }
   const exact = step.bottleneck
     ? "The result is bottleneck's own, bit for bit."

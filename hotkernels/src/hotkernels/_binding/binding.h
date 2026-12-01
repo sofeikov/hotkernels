@@ -74,7 +74,7 @@ typedef enum {
     // Served through bottleneck's functions, not NumPy's (hook_bottleneck.c).
     HK_NANMEAN_COLS_F64, HK_NANSTD_COLS_F64, HK_NANMIN_COLS_F64, HK_NANMAX_COLS_F64,
     // Built into the binding.
-    HK_CLIP_I64, HK_ROUND_F64, HK_MEDIAN_F64,
+    HK_CLIP_I64, HK_ROUND_F64, HK_MEDIAN_F64, HK_QUANTILE_F64, HK_PERCENTILE_F64, HK_NANMEDIAN_F64,
     HK_CUMSUM_ROWS_F64, HK_CUMPROD_ROWS_F64, HK_CUMMAX_ROWS_F64, HK_CUMFMAX_ROWS_F64,
     HK_ARGMAX_ROWS_F32, HK_ARGMAX_ROWS_F64, HK_ARGMIN_ROWS_F32, HK_ARGMIN_ROWS_F64,
     HK_ADD_INPLACE_F64, HK_SUBTRACT_INPLACE_F64, HK_ADD_INPLACE_F32, HK_SUBTRACT_INPLACE_F32,
@@ -93,10 +93,10 @@ typedef enum {
     HK_OP_ARGMAX, HK_OP_ARGMIN, HK_OP_CLIP, HK_OP_COMPRESS, HK_OP_MASKFILL,
     HK_OP_NONZERO, HK_OP_CUMSUM, HK_OP_ASTYPE, HK_OP_SUM, HK_OP_COUNT_NONZERO,
     HK_OP_HISTOGRAM, HK_OP_BINCOUNT, HK_OP_ISIN, HK_OP_SEARCHSORTED, HK_OP_INTERP,
-    HK_OP_WHERE, HK_OP_ACCUMULATE, HK_OP_REDUCEAT, HK_OP_ANY, HK_OP_ROUND, HK_OP_MEDIAN,
+    HK_OP_WHERE, HK_OP_ACCUMULATE, HK_OP_REDUCEAT, HK_OP_ANY, HK_OP_ROUND, HK_OP_MEDIAN, HK_OP_QUANTILE, HK_OP_PERCENTILE,
     HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC,
     // bottleneck's functions: a call counted here was left to bottleneck.
-    HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX,
+    HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX, HK_OP_BN_NANMEDIAN,
     HK_OPERATION_COUNT
 } hk_operation;
 
@@ -694,6 +694,15 @@ PyObject *hk_try_round(PyObject *array, PyObject *decimals);
 // zero-dimensional float64 array, as the np.float64 NumPy returns for either,
 // with the loop and the conditions of hk_try_round. In hook_method.c.
 PyObject *hk_try_round_number(double value, PyObject *decimals);
+
+// bottleneck's nanmedian of all `n` doubles at `data`, NaNs left out, into
+// `median`: the bits bottleneck returns, by the selection of np.median, with
+// the interpreter lock released from HK_NOGIL_MIN_N elements. NaN, as
+// bottleneck's, when every element is a NaN. False, with nothing set, for a
+// call that is bottleneck's: n of 0 or of 2^32 or more, no memory for the
+// selection, or a zero in the middle when the numbers hold zeros of both
+// signs. In hook_function.c.
+bool hk_nanmedian_f64(const double *data, size_t n, double *median);
 
 // Set the elements of `x` where `mask` is True to `value`, in place: the
 // maskfill kernels. `x` is contiguous and writable, and `mask` a contiguous

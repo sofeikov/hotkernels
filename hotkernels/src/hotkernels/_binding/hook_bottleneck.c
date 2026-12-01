@@ -1,13 +1,13 @@
 // Bottleneck hook: the call pointer inside bottleneck's own function objects.
 //
-// bottleneck's `nanmean`, `nanstd`, `nanmin` and `nanmax` are C functions of
-// the module `bottleneck.reduce`, objects of CPython's type
+// bottleneck's `nanmean`, `nanstd`, `nanmin`, `nanmax` and `nanmedian` are C
+// functions of the module `bottleneck.reduce`, objects of CPython's type
 // `builtin_function_or_method`. Libraries hold on to these objects: empyrical
 // wraps them in closures when it is imported, pandas' nanops looks them up
 // once. CPython calls such an object through a pointer inside it, at the
 // offset its type publishes as `tp_vectorcall_offset`, as it calls NumPy's
 // functions; this is the function hook of hook_function.c on an object of
-// another library. bottleneck defines the four with METH_VARARGS |
+// another library. bottleneck defines the five with METH_VARARGS |
 // METH_KEYWORDS, for which the pointer is NULL and CPython calls the type's
 // `tp_call` with a tuple and a dictionary. Setting the pointer sends every
 // call of the object to the wrapper below, however the object was found.
@@ -28,14 +28,14 @@
 
 // The module that defines the functions. Looked up in sys.modules, never imported.
 #define BOTTLENECK_REDUCE "bottleneck.reduce"
-// The calling convention bottleneck 1.3 to 1.6 define the four functions
+// The calling convention bottleneck 1.3 to 1.6 define the five functions
 // with. Another one means a bottleneck this hook was not written for.
 #define BOTTLENECK_FLAGS (METH_VARARGS | METH_KEYWORDS)
 // Bytes of one float64.
 #define F64_BYTES 8
 
 // The hooked functions, as indices into `functions`.
-enum { B_NANMEAN, B_NANSTD, B_NANMIN, B_NANMAX, B_COUNT };
+enum { B_NANMEAN, B_NANSTD, B_NANMIN, B_NANMAX, B_NANMEDIAN, B_COUNT };
 
 // A kernel of the column form: reduce each column of the matrix whose element
 // (i, j) is a[i * step + j]. See kernels/nanmean_cols_f64/spec.py.
@@ -55,12 +55,14 @@ static PyObject *call_nanmean(HK_VECTORCALL_PARAMETERS);
 static PyObject *call_nanstd(HK_VECTORCALL_PARAMETERS);
 static PyObject *call_nanmin(HK_VECTORCALL_PARAMETERS);
 static PyObject *call_nanmax(HK_VECTORCALL_PARAMETERS);
+static PyObject *call_nanmedian(HK_VECTORCALL_PARAMETERS);
 
 static bn_function functions[B_COUNT] = {
     [B_NANMEAN] = {"nanmean", call_nanmean, NULL},
     [B_NANSTD] = {"nanstd", call_nanstd, NULL},
     [B_NANMIN] = {"nanmin", call_nanmin, NULL},
     [B_NANMAX] = {"nanmax", call_nanmax, NULL},
+    [B_NANMEDIAN] = {"nanmedian", call_nanmedian, NULL},
 };
 
 // ------------------------------------------------------------- passing on
@@ -195,8 +197,31 @@ static HK_NOINLINE PyObject *try_nanstd(PyObject *const *args, Py_ssize_t nargs,
     return (PyObject *)result;
 }
 
-// The four wrappers: a kernel if the call is one, bottleneck otherwise. Every
-// call not taken is counted.
+// The result of `nanmedian` over every element, bn.nanmedian(a) and
+// bn.nanmedian(a, axis=None), as the Python float bottleneck returns, or NULL
+// with no exception set when the call is bottleneck's. `a` must be exactly
+// an ndarray of float64 in native byte order, C-contiguous, of any number of
+// dimensions and at least one element. See hk_nanmedian_f64.
+static HK_NOINLINE PyObject *try_nanmedian(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    PyObject *bound[PARAMETERS];
+    // Two parameters, a and axis: a third is bottleneck's to reject.
+    if (!hk_bind_arguments(args, nargs, kwnames, PARAMETER_NAMES, P_DDOF, P_DDOF, bound)) return NULL;
+    if (bound[P_A] == NULL || !hk_is_flat(bound[P_A], NPY_DOUBLE)) return NULL;
+    if (bound[P_AXIS] != NULL && bound[P_AXIS] != Py_None) return NULL;
+    PyArrayObject *a = (PyArrayObject *)bound[P_A];
+    double median;
+    if (!hk_nanmedian_f64(PyArray_DATA(a), (size_t)PyArray_SIZE(a), &median)) return NULL;
+    PyObject *result = PyFloat_FromDouble(median);
+    if (result == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    hk_take(HK_NANMEDIAN_F64);
+    return result;
+}
+
+// The five wrappers: a kernel or the binding's own loop if the call is one,
+// bottleneck otherwise. Every call not taken is counted.
 static PyObject *call_nanmean(HK_VECTORCALL_PARAMETERS) {
     PyObject *result = try_cols(args, PyVectorcall_NARGS(nargsf), kwnames, nanmean_cols_f64, HK_NANMEAN_COLS_F64);
     if (result != NULL) return result;
@@ -222,6 +247,13 @@ static PyObject *call_nanmax(HK_VECTORCALL_PARAMETERS) {
     PyObject *result = try_cols(args, PyVectorcall_NARGS(nargsf), kwnames, nanmax_cols_f64, HK_NANMAX_COLS_F64);
     if (result != NULL) return result;
     hk_pass(HK_OP_BN_NANMAX);
+    return pass_on(callable, args, nargsf, kwnames);
+}
+
+static PyObject *call_nanmedian(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = try_nanmedian(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_BN_NANMEDIAN);
     return pass_on(callable, args, nargsf, kwnames);
 }
 
@@ -287,5 +319,6 @@ hk_hook hk_bottleneck_hooks[] = {
     {"bottleneck.nanstd", bottleneck_apply, bottleneck_remove, B_NANSTD, false},
     {"bottleneck.nanmin", bottleneck_apply, bottleneck_remove, B_NANMIN, false},
     {"bottleneck.nanmax", bottleneck_apply, bottleneck_remove, B_NANMAX, false},
+    {"bottleneck.nanmedian", bottleneck_apply, bottleneck_remove, B_NANMEDIAN, false},
     {NULL, NULL, NULL, 0, false},
 };

@@ -28,7 +28,7 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     // Served through bottleneck's functions.
     "nanmean_cols_f64", "nanstd_cols_f64", "nanmin_cols_f64", "nanmax_cols_f64",
     // Built into the binding.
-    "clip_i64", "round_f64", "median_f64",
+    "clip_i64", "round_f64", "median_f64", "quantile_f64", "percentile_f64", "nanmedian_f64",
     "cumsum_rows_f64", "cumprod_rows_f64", "cummax_rows_f64", "cumfmax_rows_f64",
     "argmax_rows_f32", "argmax_rows_f64", "argmin_rows_f32", "argmin_rows_f64",
     "add_inplace_f64", "subtract_inplace_f64", "add_inplace_f32", "subtract_inplace_f32",
@@ -42,9 +42,9 @@ static const char *const HK_OPERATION_NAMES[HK_OPERATION_COUNT] = {
     "argmax", "argmin", "clip", "compress", "maskfill",
     "nonzero", "cumsum", "astype", "sum", "count_nonzero",
     "histogram", "bincount", "isin", "searchsorted", "interp",
-    "where", "accumulate", "reduceat", "any", "round", "median",
+    "where", "accumulate", "reduceat", "any", "round", "median", "quantile", "percentile",
     "unique", "argsort", "ufunc",
-    "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax",
+    "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax", "bn.nanmedian",
 };
 
 // Every table of hooks, in the order hooks are listed to Python: deepest first.
