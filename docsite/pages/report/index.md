@@ -28,7 +28,7 @@ flowchart TD
   kernels["<b>68 kernels</b><br/>ARM64 NEON and x86-64 AVX2,<br/>assembly where it beats the C"]
   fused["<b>81 fused kernels</b><br/>the lazy layer's prototype,<br/>not in the package"]
   binding["<b>Binding</b><br/>seven kinds of hook, into NumPy and bottleneck"]
-  check["<b>Delivery check</b><br/>609,768 calls with and without,<br/>plus NumPy's own test suite"]
+  check["<b>Delivery check</b><br/>626,568 calls with and without,<br/>plus NumPy's own test suite"]
   user["<b>Your code</b><br/>import hotkernels; hotkernels.install()"]
 
   survey -->|"shortlist: where NumPy is behind"| spec
