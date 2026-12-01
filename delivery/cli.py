@@ -24,6 +24,7 @@ from . import history as H
 from .gradient_step import study as G
 from . import guard_pages as GP
 from . import numpy_suite
+from . import sanitize as S
 from . import timing as T
 from . import workload_timing as W
 from . import workloads as WL
@@ -122,6 +123,32 @@ def check(
                             total_cases=sum(s.cases for s in summaries),
                             total_taken=sum(s.taken for s in summaries), total_failures=failures).rstrip("\n"))
     raise typer.Exit(EXIT_OK if failures == 0 else EXIT_FAILED)
+
+
+@app.command()
+def sanitize(
+    only: Optional[str] = typer.Option(None, help="Run one operation, for example `clip`."),
+    case: Optional[str] = typer.Option(None, help="Run only cases whose label contains this text."),
+    jobs: int = typer.Option(os.cpu_count() or 1, min=1,
+                             help="Worker processes. Default: one per core. 1 runs everything in one process."),
+) -> None:
+    """Build hotkernels with AddressSanitizer and UndefinedBehaviorSanitizer and run `delivery check` on it.
+
+    The build goes into an environment of its own, build/sanitize; the
+    project's environment keeps its plain build. See delivery/sanitize.py.
+
+    Args:
+        only: Operation to restrict the run to.
+        case: Text a case's label must contain.
+        jobs: Number of worker processes of the check.
+    """
+    python = S.build()
+    arguments = ["check", "--jobs", str(jobs)]
+    if only is not None:
+        arguments += ["--only", only]
+    if case is not None:
+        arguments += ["--case", case]
+    raise typer.Exit(EXIT_OK if S.run_check(python, arguments) == 0 else EXIT_FAILED)
 
 
 # Turns a processor name into a file name. In history.py, so that the lazy layer's timing tool names its files alike.
