@@ -128,12 +128,20 @@ ROWS_SPREAD = 0.01
 # Element count from which the argsort kernels take a stable argsort: the
 # binding's limit (ARGSORT_MIN_N in hook_method.c).
 ARGSORT_MIN_N = 256
+# Element counts from which the argsort kernels take a stable sort of values
+# and a key of np.lexsort (SORT_STABLE_MIN_N and LEXSORT_MIN_N in sort_stable.c).
+SORT_STABLE_MIN_N = 256
+LEXSORT_MIN_N = 256
 # The share of a sorted array that the "nearly sorted" timing shuffles at its
 # end: few enough that the binding leaves the call to NumPy's timsort.
 ARGSORT_SHUFFLED_SHARE = 100
 # Length of the sorted array in the search statements that hold it fixed while
 # the number of needles grows: the shape of a lookup in a small table.
 SMALL_TABLE = 1000
+# Length of the sorted array in the search statements over bin edges, as
+# np.digitize and pd.cut search them: short enough that on ARM64 the binding
+# counts rather than searches (docs/search-edges-design.md).
+BIN_EDGES = 6
 
 
 @dataclass(frozen=True)
@@ -277,6 +285,18 @@ def _nearly_sorted_floats(n: int) -> tuple:
 def _stable_argsort(x: np.ndarray) -> np.ndarray:
     """Call `np.argsort(x, kind='stable')`."""
     return np.argsort(x, kind="stable")
+
+
+def _stable_sort(x: np.ndarray) -> np.ndarray:
+    """Call `np.sort(x, kind='stable')`."""
+    return np.sort(x, kind="stable")
+
+
+def _lexsort_keys(n: int) -> tuple:
+    """Build the keys of the timed two-key np.lexsort: normally distributed float64, then int64 of ten values."""
+    (x,) = _floats(np.float64, n)
+    (y,) = _ints(np.int64, n)
+    return x, y
 
 
 def _spread_ints(n: int) -> tuple:
@@ -725,6 +745,11 @@ DECAY, DIVISOR, NEAR_ONE = 0.999, 1.001, 1e-6
 # built: ARM64 only. Elsewhere the statements are timed as calls left to NumPy.
 LESS_F64 = "less_f64" if ON_ARM64 else None
 EQUAL_F64 = "equal_f64" if ON_ARM64 else None
+# The counts of the binding that take a search of a short sorted array, where
+# they are built: ARM64 only. Elsewhere the kernels take those statements.
+EDGES_F64 = "searchsorted_edges_f64" if ON_ARM64 else "searchsorted_right_f64"
+EDGES_F32 = "searchsorted_edges_f32" if ON_ARM64 else "searchsorted_f32"
+EDGES_I64 = "searchsorted_edges_i64" if ON_ARM64 else "searchsorted_right_i64"
 # The number the comparisons with a number compare with: the middle of the
 # timed values' range, so that half the answers are True.
 THRESHOLD = 0.0
@@ -956,6 +981,12 @@ TAKEN: tuple[Timed, ...] = (
           np.bincount, "bincount_i64"),
     *(Timed("unique", "np.unique(x)", f"int64, {classes} values", partial(_labels, classes), np.unique, "unique_i64")
       for classes in UNIQUE_LABELS),
+    *(Timed("unique", "np.unique(x, return_counts=True)", f"int64, {classes} values", partial(_labels, classes),
+            partial(np.unique, return_counts=True), "unique_counts_i64")
+      for classes in UNIQUE_LABELS),
+    *(Timed("unique", "np.unique(x, return_inverse=True)", f"int64, {classes} values", partial(_labels, classes),
+            partial(np.unique, return_inverse=True), "unique_inverse_i64")
+      for classes in UNIQUE_LABELS),
     Timed("isin", "np.isin(x, eight_values)", "int64, values close together", _narrow_ints, lambda x: np.isin(x, ISIN_TEST), "isin_i64"),
     Timed("isin", "np.isin(x, eight_values)", "int32, values close together", partial(_narrow_ints, dtype=np.int32),
           lambda x: np.isin(x, ISIN_TEST), "isin_i32"),
@@ -964,6 +995,9 @@ TAKEN: tuple[Timed, ...] = (
     Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float64, as many needles as elements", partial(_search, None), _search_right, "searchsorted_right_f64"),
     Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float64, 1,000 elements", partial(_search, SMALL_TABLE), _search_right, "searchsorted_right_f64"),
     Timed("searchsorted", "np.digitize(x, bins)", "float64, 1,000 bin edges", partial(_search, SMALL_TABLE), _digitize, "searchsorted_right_f64"),
+    Timed("searchsorted", "np.digitize(x, bins)", f"float64, {BIN_EDGES} bin edges", partial(_search, BIN_EDGES), _digitize, EDGES_F64),
+    Timed("searchsorted", "np.searchsorted(a, v)", f"float32, {BIN_EDGES} elements", partial(_f32_search, BIN_EDGES), np.searchsorted, EDGES_F32),
+    Timed("searchsorted", "np.searchsorted(a, v, side='right')", f"int64, {BIN_EDGES} elements", partial(_int_search, BIN_EDGES), _search_right, EDGES_I64),
     Timed("searchsorted", "np.searchsorted(a, v)", "float64, float32 needles, as many needles as elements",
           partial(_search_f32_needles, None), np.searchsorted, "searchsorted_f64"),
     Timed("searchsorted", "np.searchsorted(a, v)", "float64, float32 needles, 1,000 elements",
@@ -995,6 +1029,21 @@ TAKEN: tuple[Timed, ...] = (
     Timed("argsort", "np.argsort(np.flip(x), kind='stable')", "float64, a reversed view",
           partial(_floats, np.float64), lambda x: np.argsort(np.flip(x), kind="stable"), "argsort_f64",
           min_n=ARGSORT_MIN_N),
+    # The argsort kernels serving a stable sort of values and np.lexsort.
+    Timed("sort", "np.sort(x, kind='stable')", "float64", partial(_floats, np.float64), _stable_sort,
+          "sort_stable_f64", min_n=SORT_STABLE_MIN_N),
+    Timed("sort", "np.sort(x, kind='stable')", "int64, the whole range", _spread_ints, _stable_sort,
+          "sort_stable_i64", min_n=SORT_STABLE_MIN_N),
+    Timed("sort", "np.sort(x, kind='stable')", "uint64, the whole range", _unsigned, _stable_sort,
+          "sort_stable_u64", min_n=SORT_STABLE_MIN_N),
+    # In place, on a fresh copy each time: the copy is timed on both sides.
+    Timed("sort", "x.copy().sort(kind='stable')", "float64", partial(_floats, np.float64),
+          lambda x: x.copy().sort(kind="stable"), "sort_stable_f64", min_n=SORT_STABLE_MIN_N),
+    Timed("lexsort", "np.lexsort((x,))", "float64", partial(_floats, np.float64), lambda x: np.lexsort((x,)),
+          "lexsort_f64", min_n=LEXSORT_MIN_N),
+    # The issue's example: rows ordered by a key of ten values, ties by a float.
+    Timed("lexsort", "np.lexsort((x, y))", "float64, then int64 of ten values", _lexsort_keys,
+          lambda x, y: np.lexsort((x, y)), "lexsort_i64", min_n=LEXSORT_MIN_N),
     # Gathering by an integer index: a loop of the binding's, at every size.
     *(Timed("take", "a[idx]", f"{np.dtype(dtype).name}, {order} index", partial(_gathered, dtype, order),
             lambda a, index: a[index], loop)
@@ -1081,6 +1130,8 @@ LEFT: tuple[Timed, ...] = (
     Timed("argsort", "np.argsort(x, kind='stable')", "float64, nearly sorted",
           _nearly_sorted_floats, _stable_argsort, None),
     Timed("argsort", "np.argsort(x, kind='stable')", "float32", partial(_floats, np.float32), _stable_argsort, None),
+    Timed("sort", "np.sort(x, kind='stable')", "float64, nearly sorted", _nearly_sorted_floats, _stable_sort, None),
+    Timed("sort", "np.sort(x)", "float64, the default kind", partial(_floats, np.float64), np.sort, None),
     Timed("ufunc", "a + b", "float64, strided", _strided_pair, np.add, None),
     Timed("ufunc", "a + b", "float16", lambda n: tuple(a.astype(np.float16) for a in _two_floats(n)), np.add, None),
 )

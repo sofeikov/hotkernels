@@ -53,7 +53,9 @@
 // for gathering by an integer index, where NumPy's loop does not know the
 // size of a row; for writes through an integer index, where NumPy's general
 // indexing machinery is most of a call's cost; and,
-// on ARM64, for float64 adds and subtracts in place, where what decides the
+// on ARM64, for searches of a sorted array of a few elements, where the
+// kernels' binary search is a few unpredictable branches per needle, for
+// float64 adds and subtracts in place, where what decides the
 // speed is which core's cache holds the output, for float64 comparisons,
 // whose NumPy loop is slower than memory, and for float64 `x % c` with a
 // number for c, where NumPy's loop calls the C library's fmod once per
@@ -74,12 +76,17 @@ typedef enum {
     HK_WHERE_F64, HK_CUMMAX_I64, HK_CUMFMAX_F64, HK_FMAX_REDUCE_F64, HK_ANY_ROWS_BOOL,
     HK_BINCOUNT_I16, HK_BINCOUNT_I64, HK_UNIQUE_I64,
     HK_ARGSORT_F64, HK_ARGSORT_I64, HK_ARGSORT_U64,
+    // The argsort kernels again, counted apart for the other calls they
+    // serve: np.sort(x, kind='stable') and each key of np.lexsort (sort_stable.c).
+    HK_SORT_STABLE_F64, HK_SORT_STABLE_I64, HK_SORT_STABLE_U64,
+    HK_LEXSORT_F64, HK_LEXSORT_I64, HK_LEXSORT_U64,
     HK_SEARCHSORTED_I64, HK_SEARCHSORTED_RIGHT_I64, HK_ANY_COLS_BOOL, HK_SUM_F32,
     HK_NONZERO_2D_BOOL, HK_SUM_F64, HK_ISIN_I32, HK_COMPRESS_U8, HK_COMPRESS_I16, HK_WHERE_F32,
     HK_SEARCHSORTED_F32, HK_SEARCHSORTED_RIGHT_F32,
     HK_FMIN_REDUCE_F64, HK_MAXIMUM_REDUCE_F64, HK_MINIMUM_REDUCE_F64, HK_FMAX_REDUCE_F32, HK_FMIN_REDUCE_F32,
     HK_CUMMAX_F64,
     HK_NANMEAN_F64, HK_NANVAR_F64,
+    HK_UNIQUE_COUNTS_I64, HK_UNIQUE_INVERSE_I64,
     // Served through bottleneck's functions, not NumPy's (hook_bottleneck.c).
     HK_NANMEAN_COLS_F64, HK_NANSTD_COLS_F64, HK_NANMIN_COLS_F64, HK_NANMAX_COLS_F64,
     HK_NANMEAN_ROWS_F64, HK_NANSTD_ROWS_F64, HK_NANMIN_ROWS_F64, HK_NANMAX_ROWS_F64,
@@ -100,6 +107,9 @@ typedef enum {
     // uint64). In hook_index.c.
     HK_TAKE_32, HK_TAKE_64,
     HK_SCATTER_F64, HK_SCATTER_F32,
+    // np.searchsorted on a sorted array of a few elements, such as bin
+    // edges, answered by counting on ARM64, both sides (hook_method.c).
+    HK_SEARCH_EDGES_F64, HK_SEARCH_EDGES_F32, HK_SEARCH_EDGES_I64,
     // Not a loop of the binding's own: NumPy's inner loops, called directly
     // for elementwise ufunc calls on small arrays (hook_ufunc.c).
     HK_UFUNC_LANE,
@@ -114,7 +124,7 @@ typedef enum {
     HK_OP_NONZERO, HK_OP_CUMSUM, HK_OP_ASTYPE, HK_OP_SUM, HK_OP_COUNT_NONZERO,
     HK_OP_HISTOGRAM, HK_OP_BINCOUNT, HK_OP_ISIN, HK_OP_SEARCHSORTED, HK_OP_INTERP,
     HK_OP_WHERE, HK_OP_ACCUMULATE, HK_OP_REDUCEAT, HK_OP_ANY, HK_OP_ROUND, HK_OP_MEDIAN, HK_OP_QUANTILE, HK_OP_PERCENTILE,
-    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_TAKE, HK_OP_NANMEAN, HK_OP_NANVAR, HK_OP_SCATTER,
+    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_TAKE, HK_OP_NANMEAN, HK_OP_NANVAR, HK_OP_SCATTER, HK_OP_LEXSORT,
     // bottleneck's functions: a call counted here was left to bottleneck.
     HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX, HK_OP_BN_NANMEDIAN,
     HK_OPERATION_COUNT
@@ -200,6 +210,23 @@ extern bool hk_inexact;
 // Largest scratch buffer, in bytes, a hook keeps on the stack. Above it the
 // buffer comes from malloc.
 #define HK_STACK_SCRATCH_BYTES 2048
+
+// Elements that may sit at any address. NumPy allows an array whose elements
+// are not aligned to their size (a view at an odd byte offset), and most
+// hooks take one, as the kernels accept any address. In C a load or store
+// through a `double *` that is not aligned to 8 bytes is undefined, and so is
+// a memcpy from one: a compiler may assume the alignment, as GCC does when it
+// steps a loop to an aligned address before its vector loads, and on x86-64
+// such a load faults. A pointer to one of these types tells the compiler the
+// alignment is one byte, so a loop over a NumPy array's data reads through
+// it. On ARM64 and x86-64 the loads are the same instructions either way.
+// UndefinedBehaviorSanitizer found the loops that did not (issue 274).
+typedef double hk_any_f64 __attribute__((aligned(1)));
+typedef float hk_any_f32 __attribute__((aligned(1)));
+typedef int64_t hk_any_i64 __attribute__((aligned(1)));
+typedef uint64_t hk_any_u64 __attribute__((aligned(1)));
+typedef int16_t hk_any_i16 __attribute__((aligned(1)));
+typedef npy_intp hk_any_intp __attribute__((aligned(1)));
 
 // The ndarray type. NumPy's headers reach it through a table of pointers; it
 // is kept here so that the test made on every hooked call is one comparison.
@@ -295,7 +322,7 @@ static inline bool hk_mask_is_clean(const uint8_t *mask, size_t n) {
 // True when any of the `n` doubles at `values` is a NaN. A NaN is the only
 // value that differs from itself, and OR-ing the comparisons leaves a loop the
 // compiler turns into vector code: about 0.13 ns per element.
-static inline bool hk_has_nan(const double *values, size_t n) {
+static inline bool hk_has_nan(const hk_any_f64 *values, size_t n) {
     bool seen = false;
     for (size_t i = 0; i < n; i++) seen |= values[i] != values[i];
     return seen;
@@ -353,7 +380,7 @@ HK_TARGET_KERNEL_LEVEL bool hk_mask_count_clean(const uint8_t *mask, size_t n, s
 // gather them: of the high 32-bit words of four elements, then of the high
 // halves of those. Three instructions per eight elements, where a test of the
 // whole 64 bits takes at least two per two.
-static inline void hk_top_halves(const double *x, uint16x8_t top[4]) {
+static inline void hk_top_halves(const hk_any_f64 *x, uint16x8_t top[4]) {
     for (int k = 0; k < 4; k++) {
         const uint32x4_t a = vreinterpretq_u32_f64(vld1q_f64(x + 8 * k));
         const uint32x4_t b = vreinterpretq_u32_f64(vld1q_f64(x + 8 * k + 2));
@@ -365,7 +392,7 @@ static inline void hk_top_halves(const double *x, uint16x8_t top[4]) {
 
 // The test of every element, the loop of the x86-64 version below: true when
 // one of the `n` doubles at `values` is a signalling NaN.
-static inline bool hk_signalling_nan_scan(const double *values, size_t n) {
+static inline bool hk_signalling_nan_scan(const hk_any_f64 *values, size_t n) {
     // The quiet bit of a NaN.
     const uint64_t quiet = 0x0008000000000000ULL;
     uint64_t clear = 0;
@@ -385,7 +412,7 @@ static inline bool hk_signalling_nan_scan(const double *values, size_t n) {
 // takes exactly those, wrapping, below 0x10. A quiet NaN gives 0x10 to 0x1e,
 // and every number but an infinity more. Integer instructions only: no
 // floating-point flag is raised here.
-static inline bool hk_block_may_signal(const double *x) {
+static inline bool hk_block_may_signal(const hk_any_f64 *x) {
     // Added to the shifted top halfword: wraps the range of a signalling NaN
     // and an infinity to the bottom.
     const uint16x8_t bias = vdupq_n_u16(0x20);
@@ -408,7 +435,7 @@ static inline bool hk_block_may_signal(const double *x) {
 // and every signalling NaN is in a block it tests. About 0.062 ns per element
 // in the first-level cache, where the test of every element took 0.156, and
 // 0.097 from the second-level cache, where it took 0.156 (Apple M1 Pro).
-static inline bool hk_has_signalling_nan(const double *values, size_t n) {
+static inline bool hk_has_signalling_nan(const hk_any_f64 *values, size_t n) {
     if (n < HK_GUARD_BLOCK) return hk_signalling_nan_scan(values, n);
     for (size_t i = 0;; i += HK_GUARD_BLOCK) {
         if (i > n - HK_GUARD_BLOCK) i = n - HK_GUARD_BLOCK;
@@ -418,7 +445,7 @@ static inline bool hk_has_signalling_nan(const double *values, size_t n) {
 }
 
 #else
-static inline HK_TARGET_KERNEL_LEVEL bool hk_has_signalling_nan(const double *values, size_t n) {
+static inline HK_TARGET_KERNEL_LEVEL bool hk_has_signalling_nan(const hk_any_f64 *values, size_t n) {
     // The quiet bit of a NaN.
     const uint64_t quiet = 0x0008000000000000ULL;
     uint64_t clear = 0;
@@ -689,6 +716,96 @@ int hk_try_sort_rows_in_place(PyObject *array, NPY_SORTKIND kind);
 // array, and for a matrix with more than one such row in eight (and 64
 // more). In sort_rows.c.
 PyObject *hk_try_argsort_rows(PyObject *array, NPY_SORTKIND kind);
+
+// ------------------------------------- stable sorts of 64-bit keys (sort_stable.c)
+
+// The element types the argsort kernels sort: float64, and the 64-bit
+// integers. C's `long` and `long long` are two NumPy types each, and both are
+// 64 bits on the platforms the kernels are built for.
+typedef enum { HK_KEYS_F64, HK_KEYS_I64, HK_KEYS_U64, HK_KEYS_NONE } hk_sort_keys;
+
+// Which kernel sorts elements of NumPy type `type_num`, or HK_KEYS_NONE.
+// Datetimes, whose NaT sorts last, are HK_KEYS_NONE.
+hk_sort_keys hk_sort_keys_of(int type_num);
+
+// Below this many elements np.sort(x, kind='stable') is left to NumPy, which
+// sorts short arrays by insertion. From Python (Apple M1 Pro, NumPy 2.5.5,
+// load average about 14) int64 of the whole range took 1.5 times NumPy's time
+// with the kernel at 64 and 96 elements, 0.89x at 128, level at 160, and
+// 1.11x faster at 192 and 1.4x at 256; float64 was faster from 64 elements.
+// The limit is the argsort's (ARGSORT_MIN_N in hook_method.c). The hooks of
+// np.sort and x.sort test it before they read any argument, so that a short
+// array of the default kind, the common call, passes them at the cost of a
+// few comparisons.
+#define HK_SORT_STABLE_MIN_N 256
+
+// What a look at the order of the keys means for a stable sort of them.
+typedef enum {
+    // The kernel sorts them.
+    HK_STABLE_SORT,
+    // In ascending order: the answer is the keys as they are.
+    HK_STABLE_ASCENDING,
+    // In strictly descending order: no two are equal, and the answer is the
+    // keys in reverse.
+    HK_STABLE_DESCENDING,
+    // Nearly in order one way or the other: NumPy's timsort is quicker.
+    HK_STABLE_LEAVE,
+} hk_stable_plan;
+
+// Look at the order of the `n` contiguous, aligned keys at `data`. An array
+// is tested for descending order only when it is not in ascending order, so
+// one whose elements are all equal is ascending.
+hk_stable_plan hk_stable_look(hk_sort_keys keys, const void *data, npy_intp n);
+
+// True when the kernels are defined for `n` elements (below 2^26).
+bool hk_stable_fits(npy_intp n);
+
+// The memory of one stable sort of `n` keys: four words per element, the
+// keys in the first n and the kernel's output after them. NULL when it cannot
+// be had. Freed with free().
+uint64_t *hk_stable_memory(npy_intp n);
+
+// Copy the `n` elements of a one-dimensional array of 8-byte elements, which
+// lie `stride` bytes apart from `data`, to `copy`. An element may sit at an
+// address that is not a multiple of 8, so each is moved as bytes.
+void hk_stable_copy(uint64_t *copy, const char *data, npy_intp stride, npy_intp n);
+
+// Run the argsort kernel on the `n` keys at the start of `memory`, from
+// hk_stable_memory. Returns where the indices that sort them stably are, in
+// the same memory. Needs no interpreter lock.
+const int64_t *hk_stable_argsort(hk_sort_keys keys, uint64_t *memory, npy_intp n);
+
+// True when the arguments of a sort or argsort of a one-dimensional array,
+// as bound (NULL when not given), ask for a stable sort along its only axis
+// and for nothing else: `axis` absent or the Python int -1 or 0; `order`
+// absent or None; `kind` the string 'stable' or 'mergesort', NumPy's two
+// names for its stable sort, with `stable` absent or None, or `kind` absent
+// or None and `stable` True. NumPy reads only the first letter of `kind`, so
+// 'Stable' and 'm' are stable sorts too; they are rare spellings and are left
+// to it, as is every combination it rejects.
+bool hk_stable_kind(PyObject *axis, PyObject *kind, PyObject *order, PyObject *stable);
+
+// np.sort(x, kind='stable') of a plain one-dimensional array `x` in native
+// byte order whose elements the kernels sort, of any step: the new array
+// NumPy returns, its elements gathered from a copy through the kernel's
+// indices. NULL, with no exception set, when the call is NumPy's: fewer than
+// HK_SORT_STABLE_MIN_N elements, or no memory. An array nearly in order is
+// sorted here by NumPy's own sort, on the copy NumPy's np.sort would make,
+// and counted as left to NumPy.
+PyObject *hk_try_sort_stable(PyArrayObject *x, hk_sort_keys keys);
+
+// x.sort(kind='stable') in place, for the arrays of hk_try_sort_stable that
+// can be written and whose elements do not overlap. Returns 1 when done and
+// 0 when the call is NumPy's, with `x` unchanged.
+int hk_try_sort_stable_in_place(PyArrayObject *x, hk_sort_keys keys);
+
+// One key of np.lexsort: sort the `n` indices `tosort` stably by the keys
+// they point at in the `n` contiguous, aligned, native keys at `v`, as the
+// element type's argsort function for the stable kind does. Returns false,
+// with `tosort` unchanged, when the call is NumPy's: too few or too many
+// elements, no memory, or keys nearly in order. Called with the interpreter
+// lock released; touches no Python object.
+bool hk_lexsort_key(hk_sort_keys keys, const void *v, npy_intp *tosort, npy_intp n);
 
 // The array NumPy's clip returns for `array` clamped to the bounds `lo` and
 // `hi`, as given by the caller: the clip kernels, or for int64 the binding's

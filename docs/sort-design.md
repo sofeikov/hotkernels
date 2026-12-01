@@ -14,6 +14,7 @@ Every figure here is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5, on a
 - **One method hook, on `ndarray.argsort`.** NumPy 2.5 no longer sorts through the per-type function table the `argmax` kernels are hooked into, so the hook is on the method, which `np.argsort` calls.
 - **One addition to the judge's spec format**: an output buffer whose capacity is a multiple of `n`, so that a kernel can be lent working memory in proportion to its input.
 - **What it is worth.** The four `argsort` calls of `sklearn_metrics` are half of that application, and it runs 1.87x faster with them served: 998 ms to 533 ms, where it gained 3% before.
+- **Two more stable sorts reach the same kernels** since [issue 208](https://github.com/sofeikov/hotkernels/issues/208): `np.sort(x, kind='stable')` and `x.sort(kind='stable')`, by moving the elements through the kernel's answer, and `np.lexsort`, through the type slot it still reads. Both are exact by construction. See [Stable sorts that reach no `argsort`](#stable-sorts-that-reach-no-argsort).
 
 ## What was measured
 
@@ -131,7 +132,7 @@ A run long enough for NumPy to win covers nearly the whole array, so it contains
 1. **Sort, then verify there were no ties**, and hand the call to NumPy if there were. Exact, and a loss of the radix sort's time (about 8% of NumPy's) on every array with ties that a cheap test beforehand does not catch.
 2. **Under `install(inexact=True)`**, without verification. The kernel is then exact for one kind and inexact for another, which `report()` has no way to say.
 
-Both are in [issue 207](https://github.com/sofeikov/hotkernels/issues/207). `np.sort(x, kind='stable')` and `np.lexsort`, which still reads the type's table and passes an index array that is not in order, are in [issue 208](https://github.com/sofeikov/hotkernels/issues/208), and the rows of two that `trimesh` sorts in [issue 209](https://github.com/sofeikov/hotkernels/issues/209).
+Both are in [issue 207](https://github.com/sofeikov/hotkernels/issues/207). `np.sort(x, kind='stable')` and `np.lexsort`, which still reads the type's table and passes an index array that is not in order, were [issue 208](https://github.com/sofeikov/hotkernels/issues/208) and are served since ([below](#stable-sorts-that-reach-no-argsort)), and the rows of two that `trimesh` sorts were [issue 209](https://github.com/sofeikov/hotkernels/issues/209) ([short-row-sort-design.md](short-row-sort-design.md)).
 
 ## Exit criterion
 
@@ -207,6 +208,77 @@ Not done, and owed:
 Tried and not kept, in `kernels/argsort_f64/arm64/attempts.md`: the scatter loop of a pass in assembly, which tied the compiler's (1.00x to 1.03x), and ranking the sign and exponent bits of a float to narrow the window, which made data of one sign 5% to 19% slower for a gain of 5% to 11% on some sizes of data of both.
 
 Not built: a sort for 17 to 255 elements. The kernel sorts 16 or fewer by insertion and is 16 times faster than a NumPy call there, but the binding does not take arrays under 256, and between the two sizes the kernel has nothing NumPy's insertion sort lacks.
+
+## Stable sorts that reach no `argsort`
+
+[Issue 208](https://github.com/sofeikov/hotkernels/issues/208), built after the kernels: two stable sorts of the same keys that never call `ndarray.argsort`, served by the same kernels. Neither showed in the applications' profiles; both are what the kernels serve next. The issue measured NumPy at 113 ms for `np.sort(x, kind='stable')` of a million float64 and 275 ms for `np.lexsort((x, y))` of a million float64 and int64 keys.
+
+### A stable sort of values
+
+`np.sort(x, kind='stable')` copies `x` (`asanyarray(a).copy(order="K")`) and calls the copy's `sort` method; `x.sort(kind='stable')` is that method on `x` itself. Both end in NumPy's timsort of the values.
+
+A sort of values needs no index, but the index is the simple way to be exact. Equal keys stand for different bits in two cases, `-0.0` and `+0.0`, and NaNs of different signs and payloads, and a stable sort leaves each such group in its original order. So the binding does not turn sorted keys back into elements. It sorts the keys' indices with the kernel, as for `np.argsort`, and moves each element, as its own 64 bits, from its copy of the array to the place the indices give it: `out[k] = copy[order[k]]`. NumPy's answer is the elements in the stable order; the stable order has one right answer, which the kernel returns ([Keys](#keys)); so the result is NumPy's bit for bit, zeros and NaNs included, without a test for either. The other way the issue named, sorting the keys alone after checking that the array holds one zero and one NaN pattern, would save the indices' memory traffic but needs a second sort of the keys or a check that is itself a pass over the array, and is exact only for the arrays it accepts.
+
+The hooks are the two the short-row sorts added ([short-row-sort-design.md](short-row-sort-design.md#which-hooks)), extended for one dimension rather than joined by others:
+
+- **The function hook of `np.sort`** takes a plain one-dimensional array of float64, int64 or uint64 in native byte order, of any step, with at least `HK_SORT_STABLE_MIN_N` (256) elements and the stable arguments of the `argsort` ([The hook](#the-hook)): `kind` `'stable'` or `'mergesort'`, or `stable=True`; `axis` absent, -1 or 0; no `order` or `descending`. It makes the result array itself, with the argument's type descriptor, as NumPy's copy would have it, and so saves NumPy's copy and its Python wrapper. The array is looked at for order as the `argsort` looks ([Input that is already in order](#input-that-is-already-in-order)): one in order is copied as it is, one in strictly descending order (no two elements equal) is copied reversed, and one nearly in order is copied and sorted by NumPy's own `PyArray_Sort`, which the method would have called, and counted as left to NumPy; the look is not made twice.
+- **The method hook of `sort`** sorts in place, on the same conditions, an array that is writeable and whose step is at least an element in magnitude; a step of zero or of less than an element, which `np.lib.stride_tricks` can make writeable, is NumPy's. An array in order is left as it is; one nearly in order is NumPy's. It also serves what the function hook passes on: `np.sort(m, axis=None, kind='stable')`, which NumPy flattens into a copy, and `np.sort(a=x, kind='stable')`, which the function hook does not read.
+- **Both test the length before they read an argument.** A short array of the default kind is the commonest `np.sort`, and the first build, which bound the arguments first, cost it 7% at 16 elements (40 ns); testing the length first leaves it within 2%.
+- **Counting.** The calls are the `argsort` kernels', counted apart as `sort_stable_f64`, `sort_stable_i64` and `sort_stable_u64` under the operation `sort`. `report()` shows them as rows `np.sort, stable`, with the kernel's implementation and result, and does not count them among the kernels (`served_by` in `hooks.KernelInfo`).
+
+The memory is the `argsort`'s: four words per element, the copy and the kernel's output, freed before the call returns.
+
+The threshold is the `argsort`'s. From Python (load average about 14), int64 of the whole range took the kernel 1.5 times NumPy's time at 64 and 96 elements, 0.89x at 128, level at 160, 1.11x faster at 192 and 1.4x at 256; float64 was faster from 64 elements (1.36x).
+
+### `np.lexsort`
+
+`np.lexsort(keys)` is NumPy's C code (`PyArray_LexSort`). It sorts by each key in turn, the first key first and the last, the primary one, last, each time through the element type's argsort function for the stable kind, `PyArray_ArrFuncs.argsort[NPY_STABLESORT]`, which it reads from the type's table on every NumPy the package supports. It calls the function as `argsort(v, tosort, n, array)`: `v` the key's `n` elements, contiguous, aligned and in native byte order (a key that is not is copied, and swapped, into a buffer first); `tosort` an array of `n` indices, `0, 1, 2, ...` for the first key and, for each later key, the order the keys before it left. The function sorts `tosort` stably by `v[tosort[k]]`. A key of two or more dimensions is sorted one run along the axis at a time, a call per run. NumPy releases the interpreter lock around all of it for these types.
+
+The hook is a type-slot hook, as `argmax` has, on that entry of float64, `long`, `unsigned long`, `long long` and `unsigned long long`: five hooks, `slot.argsort.f64`, `.i64`, `.u64`, `.longlong` and `.ulonglong`, since C's `long` and `long long` are two NumPy types with a table each. For a call of at least `LEXSORT_MIN_N` (256) elements the slot:
+
+1. gathers the keys in the order of `tosort` into its own memory, `g[k] = v[tosort[k]]`, noting whether `tosort` is `0, 1, 2, ...`;
+2. looks at the order of `g` as the `argsort` does: in order, `tosort` stays as it is; strictly descending, it is reversed; nearly in order, the call goes to NumPy's own function with `tosort` untouched, counted as left to NumPy;
+3. otherwise runs the kernel on `g`, and writes `tosort[k] = tosort_before[p[k]]`, where `p` is the kernel's answer and `tosort_before` a copy of the indices as they came, kept in the place the gathered keys held. For the first key `tosort_before[i]` is `i`, and `p` is written as it is.
+
+The stable sort of the indices `tosort` by the keys they point at is the stable argsort of the gathered keys `g`, read back through `tosort`: both put `tosort[j]` before `tosort[k]` exactly when `g[j] < g[k]`, or `g[j] == g[k]` and `j < k`. NumPy's function compares with the same order the kernel's keys encode (`a < b`, with NaN after every number and equal to every NaN), and a stable sort has one answer, so each key's indices, and so the whole result, are NumPy's. This holds whatever `tosort` holds, not only for the permutations `np.lexsort` passes, as long as each index is below `n`, which NumPy's own function assumes too.
+
+The slot runs without the interpreter lock and touches no Python object; the gather is the copy the kernel needs anyway, so a thread writing a key meanwhile cannot send the kernel outside its buffers. A key is counted once per call of the slot, under `lexsort_f64`, `lexsort_i64` or `lexsort_u64` and the operation `lexsort`: `np.lexsort((x, y))` counts twice. That is the one call not counted as written. Counting it once would need a function hook on `np.lexsort` to mark the call, as the `argmax` method does for its slot ([argmax-rows-design.md](argmax-rows-design.md#counting)), for no gain in what the report says about speed.
+
+On NumPy 2.3, the oldest the package installs on, the same entry is also where `PyArray_ArgSort` sorts, so there the slot takes the stable argsorts the method hook leaves (along the first axis of a matrix, for example) and counts them under `lexsort`. Its answer is the same stable sort, so the result is NumPy's there too. On 2.4 and later `np.argsort` and `np.sort` sort through method objects of NumPy's own (`NPY_DT_SLOTS(dtype)->argsort_meth`) and never reach the slot.
+
+The threshold, measured as above: `np.lexsort((x,))` of float64 took the kernel up to 1.6 times NumPy's time below 128 elements, was level at 192 and 1.4x faster at 256.
+
+### Tests
+
+`delivery check` has 28,190 cases for `sort` (the short rows' and these; 17,314 taken) and 4,966 for `lexsort` (2,401 taken), all bit for bit, and the whole check, 626,568 cases, passes:
+
+- **Values.** Every value class of the judge at every size of the sweep, for float64, int64 and uint64, through `np.sort(x, kind='stable')` and `x.sort(kind='stable')`, and through `np.lexsort((x,))` and `np.lexsort((x, t))` with `t` a key of five values, so that the second key's indices arrive out of order. Signalling and negative NaNs for float64.
+- **Order.** The `argsort`'s cases either side of the look (sorted, strictly descending, descending with ties, a few values, eight and nine falls or rises, shuffled stretches at either end), for each element type and each of the three calls. For `np.lexsort`, a second key that the first leaves in order, in strictly descending order, and with one, eight and nine neighbours swapped, which sends it to NumPy's function with indices out of order.
+- **Zeros and NaNs.** Shuffled float64 of a few values, zeros of both signs and NaNs of four bit patterns; sorted float64 whose zeros have both signs in no order and whose last eighth is NaNs of four patterns (answered as they are, without a sort); a descending array with `0.0` then `-0.0`, which is not strictly descending and goes to NumPy. As a key of `np.lexsort`, first and second.
+- **Spellings and layouts.** Every spelling of the stable kinds, and the default kind, `'quicksort'`, `'heapsort'`, `'Stable'`, `'m'`, `stable=False`, `kind` with `stable`, `order=`, `descending=`, an `np.int64` axis and axis 1, which must stay NumPy's; strided, reversed, misaligned, read-only (`np.sort` takes it, `x.sort` must not), byte-swapped, subclass, masked array, memory map, list, zero-dimensional and two-column layouts (which the short-row loops take); a step of zero in place; `long long` and `unsigned long long`; datetimes, whose NaT is not the integer kernel's; float32, int32, uint8 and bool. For `np.lexsort`, every layout of both keys, every pair of key types among seven, keys of two dimensions along either axis and a matrix whose rows are the keys, and keys of 0, 1, 2, 255 and 256 elements.
+
+Two rules were broken on purpose. With the gather of `np.sort` writing `+0.0` for every `-0.0`, `install()` refused the function hook of `np.sort` (its probe holds zeros of both signs), and with the hook applied by hand, past that test, the sorted arrays holding both zeros differed from NumPy's. With `np.lexsort`'s indices read back as if every key were the first, `install()` refused all five slot hooks and `delivery check` failed 2,383 of the `lexsort` cases.
+
+### Measured
+
+`uv run delivery time --only sort` and `--only lexsort` on the Apple M1 Pro, NumPy 2.5.5, while other work ran (load average 7.3 to 8.6), so the ratios are what to read:
+
+| Statement | Data | 4,096 elements | 1,048,576 |
+|---|---|---|---|
+| `np.sort(x, kind='stable')` | float64, normal | 6.76x | 9.82x (121 ms to 12.3 ms) |
+| `np.sort(x, kind='stable')` | int64, the whole range | 4.18x | 5.31x (57.9 ms to 10.9 ms) |
+| `np.sort(x, kind='stable')` | uint64, the whole range | 4.25x | 5.03x |
+| `x.copy().sort(kind='stable')` | float64, normal | 6.63x | 9.26x |
+| `np.lexsort((x,))` | float64, normal | 6.16x | 12.6x (135 ms to 10.7 ms) |
+| `np.lexsort((x, y))` | float64, then int64 of ten values | 7.74x | 23.8x (354 ms to 14.9 ms) |
+| `np.sort(x, kind='stable')` | float64, nearly sorted: left to NumPy | 1.1% slower | 3.3% slower |
+| `np.sort(x)` | float64, the default kind: left to NumPy | level | level |
+
+At 16 elements every statement is NumPy's and within 2% of it. NumPy's stable sort of int64 values takes half the time of its float64 one, so the gain there is smaller. A stable `np.sort` of a million float64 takes 12.3 ms where the `argsort` took 9.6 ms ([Status](#status)): most of the difference is the move of the elements through the indices, reads in random order over 8 MB. `np.lexsort((x, y))` gains most, because NumPy's second key is a timsort of indices through an index array, and the kernel's is a gather and a radix sort.
+
+On NumPy 2.3.0, where the slot also serves stable argsorts, the `sort`, `lexsort` and `argsort` cases of `delivery check` pass as well (`uv run --with numpy==2.3.0 delivery check --only lexsort`, and the same for the other two).
+
+Not done: x86-64 timings. The code is the same C and is built and checked there by continuous integration.
 
 ## Documents that change
 

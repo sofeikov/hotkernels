@@ -284,12 +284,13 @@ HK_NOINLINE HK_TARGET_KERNEL_LEVEL bool hk_mask_count_clean(const uint8_t *mask,
     uint64_t seen = 0;
     size_t total = 0;
     const size_t words = n / sizeof(uint64_t);
+    // The mask's bytes eight at a time, from any address (binding.h).
+    const hk_any_u64 *eights = (const hk_any_u64 *)mask;
     for (size_t word = 0; word < words;) {
         const size_t round = words - word < MASK_WORDS_PER_LANE_SUM ? words - word : MASK_WORDS_PER_LANE_SUM;
         uint64_t lanes = 0;
         for (size_t k = 0; k < round; k++) {
-            uint64_t bytes;
-            memcpy(&bytes, mask + (word + k) * sizeof(uint64_t), sizeof bytes);
+            const uint64_t bytes = eights[word + k];
             lanes += bytes;
             seen |= bytes;
         }

@@ -21,6 +21,10 @@ const LANE_MAX_N = 16384;
 const SHORT_LOOP_MAX_N = 4096;
 // Fewest elements the stable argsort kernels take (ARGSORT_MIN_N in hook_method.c).
 const ARGSORT_MIN_N = 256;
+// Fewest elements a stable sort of values and a key of np.lexsort take
+// (HK_SORT_STABLE_MIN_N in binding.h, LEXSORT_MIN_N in sort_stable.c).
+const SORT_STABLE_MIN_N = 256;
+const LEXSORT_MIN_N = 256;
 // Most columns the short-row sorts take (SORT_ROWS_MAX_COLS in sort_rows.c).
 const SORT_ROWS_MAX_COLS = 16;
 // Fewest elements the in-place loops take, and their size,
@@ -37,7 +41,7 @@ const HOOKS = {
   function: { name: "Function hook", pointer: "The call pointer inside the NumPy function object, the one CPython calls it through, was changed. The function is still the same object, so names imported before install() reach the hook too." },
   method: { name: "Method hook", pointer: "The C function pointer in the method's entry of its type's method table was changed. Every way of calling the method, a bound method saved earlier included, reads it at the time of the call." },
   index: { name: "Indexing hook", pointer: "One of the two pointers behind a[i] and a[i] = v in ndarray's type was changed. Every index operation passes it; one whose index is not an array leaves after one comparison, and an array index goes on only if it holds booleans or np.intp positions." },
-  slot: { name: "Type-slot hook", pointer: "The argmax or argmin entry in the element type's own table of functions was changed." },
+  slot: { name: "Type-slot hook", pointer: "An entry in the element type's own table of functions was changed: argmax, argmin, or the stable kind's argsort, which np.lexsort calls." },
   loop: { name: "Inner-loop hook", pointer: "The ufunc's loop for this element type was replaced, through the interface NumPy provides for it." },
   ufunc: { name: "Ufunc call hook", pointer: "The call pointer inside each of NumPy's ufunc objects was changed. ndarray's operators, a + b and a > 0 among them, call through it too." },
   bottleneck: { name: "bottleneck hook", pointer: "The call pointer inside bottleneck's function object was set. bottleneck leaves it empty, and CPython then calls the function another way, which is where a call the hook does not take goes." },
@@ -53,6 +57,7 @@ const C_KERNELS = {
   searchsorted_f32: "x86-64", searchsorted_right_f32: "x86-64",
   fmin_reduce_f64: "x86-64", maximum_reduce_f64: "x86-64", minimum_reduce_f64: "x86-64",
   fmax_reduce_f32: "x86-64", fmin_reduce_f32: "x86-64", cummax_f64: "x86-64",
+  unique_counts_i64: "x86-64", unique_inverse_i64: "x86-64",
 };
 
 // What can serve a call.
@@ -91,6 +96,12 @@ const LANE_GIVEN = ["no keyword but out, which is the first input itself or an a
 const SORT_ROWS_GIVEN = [
   "axis left out, or the number 1 or -1; no order; kind left out or one of NumPy's four names in full, or stable=True or False",
   "a float64 row holding a NaN or zeros of both signs is sorted by NumPy inside the call: the order of those is its own",
+];
+const STABLE_KIND = { label: "Sort kind", options: [{ label: "kind=\"stable\"", ok: true }, { label: "the default kind", ok: false }], check: "the sort is stable: kind is \"stable\" or \"mergesort\", or stable=True. The default kind's order of equal elements is NumPy's quicksort's" };
+const STABLE_SORT_HOW = "the elements moved through its answer, each as its own bits";
+const STABLE_SORT_GIVEN = [
+  "no order or descending; axis left out, 0 or -1; for x.sort in place, x is writable",
+  "the memory it borrows, 32 bytes an element, can be had; an array already sorted, or in strictly descending order, is answered without sorting, and one nearly in order is NumPy's",
 ];
 const TAKE_TYPES = [
   T("float64, int64 or uint64", builtin("take_64", "rows copied in pieces of a fixed size")),
@@ -185,6 +196,7 @@ const FIND = "Finding", CLIP = "Clipping, rounding, median, quantiles", MASKS = 
 //   path       the hooks the call meets, in order; each is
 //                hook     a key of HOOKS
 //                via      what NumPy does between the previous hook and this one
+//                viaTitle the title of that box, when not the default
 //                applies  whether this hook is there for the chosen type (default: always)
 //                checks   the checks it makes, from the call
 //                serve    what serves the call when every check holds (default: the type's)
@@ -487,6 +499,22 @@ const STATEMENTS = [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x has at least one element, of any shape or layout: one that is not contiguous is copied first", given: ["no return_index, return_inverse or return_counts; no axis; sorted left at True"] }) },
     ],
   },
+  { // hook_function.c unique_with_parts: the counts kernel, then a table of ranks and the inverse kernel.
+    family: COUNT, code: "np.unique(x, return_inverse=True)", array: "x", anyLayout: true,
+    types: [T("int64", kernel("unique_inverse_i64", "after unique_counts_i64 has counted the range")), OTHER], typeText: "elements are int64",
+    extra: { label: "Values", options: [{ label: "labels, close together", ok: true }, { label: "far apart", ok: false }], check: "the largest element minus the smallest is under 256 or under the element count (x is read once to check)" },
+    path: [
+      { hook: "function", skips: true, note: "scikit-learn's LabelEncoder().fit_transform(y), and np.unique_inverse(x) and np.unique_all(x), make this call.", checks: (c) => common(c, { layout: "x has at least one element, of any shape or layout: one that is not contiguous is copied first; the inverse has x's shape", given: ["return_index, return_inverse and return_counts each True or False; no axis; sorted left at True"] }) },
+    ],
+  },
+  { // hook_function.c unique_with_parts: the counts kernel alone.
+    family: COUNT, code: "np.unique(x, return_counts=True)", array: "x", anyLayout: true,
+    types: [T("int64", kernel("unique_counts_i64")), OTHER], typeText: "elements are int64",
+    extra: { label: "Values", options: [{ label: "labels, close together", ok: true }, { label: "far apart", ok: false }], check: "the largest element minus the smallest is under 256 or under the element count (x is read once to check)" },
+    path: [
+      { hook: "function", skips: true, note: "np.unique_counts(x) makes this call.", checks: (c) => common(c, { layout: "x has at least one element, of any shape or layout: one that is not contiguous is copied first", given: ["return_index, return_inverse and return_counts each True or False; no axis; sorted left at True"] }) },
+    ],
+  },
   { // hook_method.c method_astype.
     family: COUNT, code: "x.astype(np.float32)", array: "x",
     types: [T("uint8", kernel("cast_u8_f32")), OTHER], typeText: "elements are uint8",
@@ -513,6 +541,29 @@ const STATEMENTS = [
         serve: (c) => kernel(c.extra.right ? c.type.right : c.type.k) },
     ],
   },
+  { // hook_method.c search_taker and run_search: on ARM64 a short sorted array is counted, not searched
+    // (SEARCH_EDGES_MAX_F64, _F32 and _I64; docs/search-edges-design.md).
+    family: SEARCH, code: "np.digitize(x, bins)", array: "bins", sizes: false,
+    types: [
+      T("float64", null, { k: "searchsorted_right_f64", edges: "searchsorted_edges_f64" }),
+      T("float32", null, { k: "searchsorted_right_f32", edges: "searchsorted_edges_f32" }),
+      T("int64", null, { k: "searchsorted_right_i64", edges: "searchsorted_edges_i64" }), OTHER,
+    ],
+    typeText: "bins and x are float64, float32 or int64, of one type (float64 bins also take float32 x)",
+    extra: { label: "Bins", options: [
+      { label: "6 edges, Apple Silicon", ok: true, short: true, arm: true },
+      { label: "6 edges, x86-64", ok: true, short: true },
+      { label: "1,000 edges", ok: true },
+    ] },
+    path: [
+      { hook: "method", via: "np.digitize(x, bins) checks that the bins increase, then calls np.searchsorted(bins, x, side='right'), which calls bins.searchsorted(x, side='right'). right=True searches the left side.",
+        checks: (c) => common(c, { layout: "bins is one-dimensional and contiguous", given: ["x is an array of the bins' element type, of any shape; no sorter"] }),
+        // Up to 15 float64, 10 float32 or 12 int64 edges on Apple Silicon: a count of the edges below each value.
+        serve: (c) => (c.extra.short && c.extra.arm
+          ? builtin(c.type.edges, "the edges below each value counted, two or four values at a time, with no branch")
+          : kernel(c.type.k)) },
+    ],
+  },
   { // hook_function.c try_interp.
     family: SEARCH, code: "np.interp(x, xp, fp)", array: "x",
     types: [T("float64", kernel("interp_f64")), OTHER], typeText: "x, xp and fp are float64",
@@ -531,6 +582,39 @@ const STATEMENTS = [
         checks: (c) => common(c, { layout: "x is one-dimensional; it need not be contiguous: a view with a step is copied first",
           size: { text: `at least ${ARGSORT_MIN_N} elements`, ok: (n) => n >= ARGSORT_MIN_N },
           given: ["no order or descending; axis left out, 0 or -1", "the memory it borrows, 32 bytes an element, can be had; an array already sorted is answered without sorting"] }) },
+    ],
+  },
+  { // hook_function.c call_sort, hook_method.c method_sort; the sort itself in sort_stable.c.
+    family: SEARCH, code: "np.sort(x, kind=\"stable\")", array: "x", anyLayout: true,
+    types: [T("float64", kernel("argsort_f64", STABLE_SORT_HOW)), T("int64", kernel("argsort_i64", STABLE_SORT_HOW)),
+      T("uint64", kernel("argsort_u64", STABLE_SORT_HOW)), OTHER],
+    typeText: "elements are float64, int64 or uint64",
+    extra: STABLE_KIND,
+    path: [
+      { hook: "function", skips: true,
+        checks: (c) => common(c, { layout: "x is one-dimensional; it need not be contiguous: a view with a step is copied first",
+          size: { text: `at least ${SORT_STABLE_MIN_N} elements (tested first)`, ok: (n) => n >= SORT_STABLE_MIN_N },
+          given: STABLE_SORT_GIVEN }) },
+      { hook: "method", via: "The hook passes the call on. NumPy's np.sort copies x and calls the copy's sort method, which x.sort(kind=\"stable\") calls in place.",
+        checks: (c) => common(c, { layout: "the copy is one-dimensional",
+          size: { text: `at least ${SORT_STABLE_MIN_N} elements (tested first)`, ok: (n) => n >= SORT_STABLE_MIN_N },
+          given: STABLE_SORT_GIVEN }) },
+    ],
+  },
+  { // hook_slot.c, the stable kind's argsort entry of each 64-bit type; the sort of a key in sort_stable.c.
+    family: SEARCH, code: "np.lexsort((x, y))", array: "x", anyLayout: true,
+    types: [T("float64", kernel("argsort_f64", "once per key")), T("int64", kernel("argsort_i64", "once per key")),
+      T("uint64", kernel("argsort_u64", "once per key")), OTHER],
+    typeText: "the key's elements are float64, int64 or uint64; each key is looked at on its own, so y may be of another type",
+    path: [
+      { hook: "slot", note: "NumPy calls this entry with the key as one contiguous run in native order, having copied it first if it was laid out any other way, and with the indices to sort by it: 0, 1, 2, ... for the first key, the order the keys before it left for each later one. The key's class no longer matters here.",
+        viaTitle: "NumPy's own code", via: "np.lexsort is NumPy's C code. It converts each key to an array and calls the stable argsort entry of the key's element type once per key, x first, y last, with the interpreter lock released.",
+        checks: (c) => [
+          check(c.statement.typeText, c.typeOk),
+          check(`at least ${LEXSORT_MIN_N} elements along the axis`, c.n >= LEXSORT_MIN_N),
+          check("the key, read in the order the keys before it left, is not nearly in order already: NumPy's timsort is quicker there", true),
+          check("the memory it borrows, 32 bytes an element, can be had", true),
+        ] },
     ],
   },
   { // hook_function.c call_sort, hook_method.c method_sort; the loops and their rules in sort_rows.c.
@@ -811,7 +895,7 @@ function route(statement, state) {
   const steps = [{ box: "statement", code: statement.code }];
   for (const [i, stage] of statement.path.entries()) {
     if (stage.applies && !stage.applies(c)) continue;
-    if (stage.via) steps.push({ box: "wrapper", title: i === 0 ? "NumPy's Python wrapper" : "NumPy's own code", text: stage.via });
+    if (stage.via) steps.push({ box: "wrapper", title: stage.viaTitle || (i === 0 ? "NumPy's Python wrapper" : "NumPy's own code"), text: stage.via });
     const checks = stage.checks(c);
     steps.push({ box: "hook", hook: stage.hook, checks, note: stage.note });
     if (checks.every((x) => x.ok)) {

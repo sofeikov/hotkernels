@@ -23,6 +23,7 @@ import warnings
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
 import numpy as np
@@ -31,6 +32,7 @@ import hotkernels
 from hotkernels.environment import BINDING_MODULE
 from hotkernels.hooks import BOTTLENECK_HOOKS, FUNCTION, HOOKS, KERNELS, METHOD
 
+from . import guard_pages as G
 from .cases import ANY, INEXACT_OPERATIONS, OPERATIONS, Case
 
 log = logging.getLogger(__name__)
@@ -670,7 +672,8 @@ def _merge(parts: list[Summary]) -> Summary:
     return Summary(parts[0].operation, sum(p.cases for p in parts), sum(p.taken for p in parts), failures)
 
 
-def run_parallel(operations: dict, inexact_operations: dict, keep: CaseFilter, jobs: int) -> Iterator[Summary]:
+def run_parallel(operations: dict, inexact_operations: dict, keep: CaseFilter, jobs: int,
+                 guard_pages: Path | None = None) -> Iterator[Summary]:
     """Run every operation in worker processes, each split into shares.
 
     Each share installs and uninstalls hotkernels in its own process, as
@@ -683,6 +686,8 @@ def run_parallel(operations: dict, inexact_operations: dict, keep: CaseFilter, j
         inexact_operations: The same for cases run under install(inexact=True).
         keep: Says which cases to run.
         jobs: Number of worker processes, at least 1.
+        guard_pages: The guard-page allocator's module (guard_pages.build), which
+            each worker installs before it runs a case; None for NumPy's own.
 
     Yields:
         One summary per operation that had at least one case to run, in the
@@ -695,7 +700,9 @@ def run_parallel(operations: dict, inexact_operations: dict, keep: CaseFilter, j
             for operation in table]
     parts: dict[tuple[str, bool], list[Summary | None]] = {key: [None] * SHARDS_PER_OPERATION for key in work}
     context = multiprocessing.get_context(START_METHOD)
-    with ProcessPoolExecutor(max_workers=jobs, mp_context=context) as pool:
+    initializer, initargs = (G.install, (guard_pages,)) if guard_pages is not None else (None, ())
+    with ProcessPoolExecutor(max_workers=jobs, mp_context=context, initializer=initializer,
+                             initargs=initargs) as pool:
         # Every operation's first share before any operation's second, so the
         # operations finish in a spread and the progress lines come steadily.
         futures = {pool.submit(run_shard, operation, inexact, shard, SHARDS_PER_OPERATION, keep): (operation, inexact, shard)
