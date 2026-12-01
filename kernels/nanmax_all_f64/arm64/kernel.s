@@ -19,7 +19,7 @@
 //             last element.
 //   n == 1    the element against -inf, in d0.
 //
-// The lanes are combined by `fminnm`: none holds a NaN, so that is the
+// The lanes are combined by `fmaxnm`: none holds a NaN, so that is the
 // largest value, whatever the sign of a zero. Then:
 //   zero   the result is the last zero of the array, found from the end.
 //   -inf   every element is -inf or NaN: -inf if one is a number, else NaN

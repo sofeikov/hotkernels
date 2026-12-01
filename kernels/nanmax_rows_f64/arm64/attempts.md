@@ -9,3 +9,11 @@ Attempt 1 is the naive C. The attempts after it are assembly, on the Apple M1 Pr
 - **compare:** n/a (first version)
 - **Kept:** yes
 - **Notes:** the reference the assembly is judged against.
+
+## 2. Assembly: each row by bottleneck's test in vectors, then the sign of a zero
+
+- **Idea:** each row on its own, by one of three loops chosen once per call by the width: from 16 columns, eight accumulators of two lanes with `fcmle` and `bit` per vector, the leftover elements one more block ending at the row's last element; from 2 columns, one accumulator over pairs, the last pair ending at the row's end; one column, a copy with NaN for NaN. The lanes hold no NaN and are combined by value; a zero result then takes the sign of the row's last zero, found from its end, and the starting infinity becomes NaN when the row holds no number.
+- **check:** pass
+- **compare:** n/a (first assembly). `run` at a load average of 58 to 90: 2.47x [2.47 – 2.47] over the naive C across the three timed sets: default (37 columns) 1.67x, rows of 4 5.48x, rows of 252 1.65x (1.04x from 4,194,304 elements, where both wait on memory).
+- **Kept:** yes
+- **Notes:** rows of 4 gain most: the naive C's eight lanes are all leftover there and run one element at a time. With the output 16 bytes behind the input the speed is the same.
