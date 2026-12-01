@@ -21,6 +21,9 @@
 // chosen once per call (all but the first need n < 2^32, so that no 32-bit
 // counter can overflow; bins below is span):
 //
+//   two values     span <= 2 and n >= SMALL_MIN_N: no table. Each element
+//                  is compared in NEON with lo and lo + 1, and the matches
+//                  added up in vector accumulators.
 //   one table      counts itself, cleared 64 bytes per step; each element
 //                  tested on its own.
 //   pair table     bins <= 64 and n >= PAIRS_MIN_N. Two elements per
@@ -58,6 +61,11 @@
 // It is taken from this many elements, where clearing and adding up the
 // pair table is repaid.
 .set PAIRS_MIN_N, 8192
+// The NEON path is for at most this many values, compared one by one with
+// each element, and from this many elements.
+.set SMALL_SPAN, 2
+.set SMALL_MIN_N, 16
+
 // The pair table: PAIR_CODES rows of PAIR_CODES 32-bit counters, 16 KB.
 // Row a1, column a0 counts the pairs (a0, a1). Above it, PAIR_CODES 32-bit
 // row totals.
@@ -222,6 +230,12 @@ _unique_counts_i64:
     // bins, so that the paths below are that kernel's with a subtraction.
     fmov    d31, x3
     mov     x3, x4
+    // At most two values: compared in NEON, from SMALL_MIN_N elements.
+    cmp     x3, #SMALL_SPAN
+    b.hi    1f
+    cmp     x2, #SMALL_MIN_N
+    b.hs    Lsmall
+1:
     // Every path but the single table needs n < 2^32.
     mov     x15, #0                 // 1 for the pair path
     lsr     x4, x2, #32
@@ -331,6 +345,63 @@ Lone:
     b.ne    Lone
 Ldone:
     ret
+
+    // ---- At most two values ----------------------------------------------
+    // Eight elements per step, as four vectors of two, each compared with lo
+    // and with lo + 1. A match is -1, subtracted from the vector's own
+    // accumulator of the value: v16 to v19 count lo, v20 to v23 lo + 1, so
+    // no accumulator waits for another within a step. The count of lo + 1
+    // is stored only when span is 2. The 0 to 7 elements past the last step
+    // are counted one at a time into the counters stored.
+Lsmall:
+    fmov    x10, d31                // lo, also for the tail
+    add     x11, x10, #1
+    dup     v24.2d, x10
+    dup     v25.2d, x11
+    movi    v16.2d, #0
+    movi    v17.2d, #0
+    movi    v18.2d, #0
+    movi    v19.2d, #0
+    movi    v20.2d, #0
+    movi    v21.2d, #0
+    movi    v22.2d, #0
+    movi    v23.2d, #0
+    subs    x2, x2, #8              // at least SMALL_MIN_N elements
+Lsmall8:
+    ldp     q0, q1, [x0]
+    ldp     q2, q3, [x0, #32]
+    add     x0, x0, #64
+    cmeq    v4.2d, v0.2d, v24.2d
+    cmeq    v5.2d, v1.2d, v24.2d
+    cmeq    v6.2d, v2.2d, v24.2d
+    cmeq    v7.2d, v3.2d, v24.2d
+    cmeq    v0.2d, v0.2d, v25.2d
+    cmeq    v1.2d, v1.2d, v25.2d
+    cmeq    v2.2d, v2.2d, v25.2d
+    cmeq    v3.2d, v3.2d, v25.2d
+    sub     v16.2d, v16.2d, v4.2d
+    sub     v17.2d, v17.2d, v5.2d
+    sub     v18.2d, v18.2d, v6.2d
+    sub     v19.2d, v19.2d, v7.2d
+    sub     v20.2d, v20.2d, v0.2d
+    sub     v21.2d, v21.2d, v1.2d
+    sub     v22.2d, v22.2d, v2.2d
+    sub     v23.2d, v23.2d, v3.2d
+    subs    x2, x2, #8
+    b.hs    Lsmall8
+    add     v16.2d, v16.2d, v17.2d
+    add     v18.2d, v18.2d, v19.2d
+    add     v20.2d, v20.2d, v21.2d
+    add     v22.2d, v22.2d, v23.2d
+    add     v16.2d, v16.2d, v18.2d
+    add     v20.2d, v20.2d, v22.2d
+    addp    d16, v16.2d
+    addp    d20, v20.2d
+    str     d16, [x1]
+    cmp     x3, #2
+    b.lo    Ltail
+    str     d20, [x1, #8]
+    b       Ltail                   // 0 to 7 elements left, into counts
 
     // ---- Four tables ------------------------------------------------------
     // Element k of each group of four is counted in table k, 32-bit counters

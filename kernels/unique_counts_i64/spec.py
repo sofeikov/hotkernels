@@ -32,11 +32,12 @@ SPAN = 10
 INT64_MIN = int(np.iinfo(DTYPE).min)
 INT64_MAX = int(np.iinfo(DTYPE).max)
 
-# Further ranges. The judge checks every one and times `byte_span`.
+# Further ranges. The judge checks every one and times `binary`, the range
+# the binding passes for labels 0 and 1, and `byte_span`.
 SCALAR_SETS = [
     # One value only, and the two values of binary labels.
     ScalarSet("one_value", {"span": 1}),
-    ScalarSet("binary", {"span": 2}),
+    ScalarSet("binary", {"span": 2}, timed=True),
     # A range below zero and across it: labels -1 and 1 and their neighbours.
     ScalarSet("negative", {"lo": -8, "span": 11}),
     # The largest range the binding keeps on its stack: 256 values, 2 KB.
