@@ -550,21 +550,22 @@ static hk_kernel search_taker(hk_kernel kernel, size_t n) {
 // from the kernels, not the same one; the count reads only the array's n
 // elements and writes only the needles' outputs whatever the data.
 //
-// Elements and needles are not required to be aligned: the elements are
-// copied out by memcpy, and NEON's loads take any address on ARM64.
+// Elements and needles are not required to be aligned: both are read
+// through the one-byte-aligned types of binding.h (hk_any_f64 and the rest),
+// and NEON's loads take any address on ARM64.
 
 // The count of a float64 search: `a` holds n sorted elements, n at most
 // SEARCH_EDGES_MAX_F64, `v` the needles, and `out` gets one position per
 // needle. `right` is a constant at each call, so each side compiles to a
 // loop of its own.
-static inline __attribute__((always_inline)) void search_edges_f64_side(const double *a, const double *v,
+static inline __attribute__((always_inline)) void search_edges_f64_side(const hk_any_f64 *a, const hk_any_f64 *v,
                                                                         int64_t *out, size_t n, size_t needles,
                                                                         bool right) {
     // The elements before the first NaN, copied into registers' reach.
     double edges[SEARCH_EDGES_MAX_F64];
     size_t m = 0;
     for (; m < n; m++) {
-        memcpy(&edges[m], a + m, sizeof(double));
+        edges[m] = a[m];
         if (edges[m] != edges[m]) break;
     }
     // What a NaN needle adds on the right side: the NaN elements.
@@ -595,8 +596,7 @@ static inline __attribute__((always_inline)) void search_edges_f64_side(const do
         for (int k = 0; k < 4; k++) vst1q_s64(out + j + 2 * k, count[k]);
     }
     for (; j < needles; j++) {
-        double x;
-        memcpy(&x, v + j, sizeof x);
+        const double x = v[j];
         int64_t count = (int64_t)m;
         for (size_t i = 0; i < m; i++) count -= right ? edges[i] > x : edges[i] >= x;
         out[j] = x != x ? count + nan_extra : count;
@@ -607,12 +607,12 @@ static inline __attribute__((always_inline)) void search_edges_f64_side(const do
 // elements and needles and n at most SEARCH_EDGES_MAX_F32. The counts are
 // kept in 32-bit lanes, four needles to a vector, and widened as they are
 // stored.
-static inline __attribute__((always_inline)) void search_edges_f32_side(const float *a, const float *v, int64_t *out,
+static inline __attribute__((always_inline)) void search_edges_f32_side(const hk_any_f32 *a, const hk_any_f32 *v, int64_t *out,
                                                                         size_t n, size_t needles, bool right) {
     float edges[SEARCH_EDGES_MAX_F32];
     size_t m = 0;
     for (; m < n; m++) {
-        memcpy(&edges[m], a + m, sizeof(float));
+        edges[m] = a[m];
         if (edges[m] != edges[m]) break;
     }
     const int32_t nan_extra = right ? (int32_t)(n - m) : 0;
@@ -643,8 +643,7 @@ static inline __attribute__((always_inline)) void search_edges_f32_side(const fl
         }
     }
     for (; j < needles; j++) {
-        float x;
-        memcpy(&x, v + j, sizeof x);
+        const float x = v[j];
         int64_t count = (int64_t)m;
         for (size_t i = 0; i < m; i++) count -= right ? edges[i] > x : edges[i] >= x;
         out[j] = x != x ? count + nan_extra : count;
@@ -653,11 +652,11 @@ static inline __attribute__((always_inline)) void search_edges_f32_side(const fl
 
 // The count of an int64 search, as search_edges_f64_side with int64
 // elements and needles, n at most SEARCH_EDGES_MAX_I64, and no NaN.
-static inline __attribute__((always_inline)) void search_edges_i64_side(const int64_t *a, const int64_t *v,
+static inline __attribute__((always_inline)) void search_edges_i64_side(const hk_any_i64 *a, const hk_any_i64 *v,
                                                                         int64_t *out, size_t n, size_t needles,
                                                                         bool right) {
     int64_t edges[SEARCH_EDGES_MAX_I64];
-    memcpy(edges, a, n * sizeof(int64_t));
+    for (size_t i = 0; i < n; i++) edges[i] = a[i];
     const int64x2_t start = vdupq_n_s64((int64_t)n);
     size_t j = 0;
     for (; j + SEARCH_EDGES_STEP_64 <= needles; j += SEARCH_EDGES_STEP_64) {
@@ -676,8 +675,7 @@ static inline __attribute__((always_inline)) void search_edges_i64_side(const in
         for (int k = 0; k < 4; k++) vst1q_s64(out + j + 2 * k, count[k]);
     }
     for (; j < needles; j++) {
-        int64_t x;
-        memcpy(&x, v + j, sizeof x);
+        const int64_t x = v[j];
         int64_t count = (int64_t)n;
         for (size_t i = 0; i < n; i++) count -= right ? edges[i] > x : edges[i] >= x;
         out[j] = count;
@@ -1121,7 +1119,7 @@ static hk_kernel accumulate_kernel(PyObject *ufunc, PyObject *array) {
 //
 // About 0.074 ns per element with no NaN, where the loop took 0.350, and
 // 0.24 with 5% of the elements NaN (Apple M1 Pro, first-level cache).
-static bool fmax_accumulate_left_to_numpy(const double *values, size_t n) {
+static bool fmax_accumulate_left_to_numpy(const hk_any_f64 *values, size_t n) {
     // The quiet bit of a NaN, the top bit of the fraction.
     const uint64_t quiet = 0x0008000000000000ULL;
     // The sign bit alone: the pattern of -0.0.
@@ -1183,7 +1181,7 @@ static bool fmax_accumulate_left_to_numpy(const double *values, size_t n) {
 }
 
 #else
-static HK_TARGET_KERNEL_LEVEL bool fmax_accumulate_left_to_numpy(const double *values, size_t n) {
+static HK_TARGET_KERNEL_LEVEL bool fmax_accumulate_left_to_numpy(const hk_any_f64 *values, size_t n) {
     // The quiet bit of a NaN, the top bit of the fraction.
     const uint64_t quiet = 0x0008000000000000ULL;
     // The sign bit alone: the pattern of -0.0.
@@ -1628,7 +1626,7 @@ static HK_NOINLINE PyObject *try_cumsum_rows(PyObject *self, PyObject *args, PyO
 // to at least `upto`, which is above it: a block of REDUCEAT_CHECK_BLOCK
 // elements, or more if `upto` is further, and never past `n`. Returns false
 // when a signalling NaN was found, and advances `*checked` otherwise.
-static bool check_ahead(const double *x, uint64_t n, uint64_t upto, uint64_t *checked) {
+static bool check_ahead(const hk_any_f64 *x, uint64_t n, uint64_t upto, uint64_t *checked) {
     uint64_t to = upto - *checked < REDUCEAT_CHECK_BLOCK ? *checked + REDUCEAT_CHECK_BLOCK : upto;
     if (to > n) to = n;
     if (hk_has_signalling_nan(x + *checked, (size_t)(to - *checked))) return false;
@@ -1637,7 +1635,9 @@ static bool check_ahead(const double *x, uint64_t n, uint64_t upto, uint64_t *ch
 }
 
 // A reduceat kernel on float64: the reduction of the `n` elements at `x`, n
-// at least 1.
+// at least 1. The kernels are assembly and read any address, so the runs of
+// an array whose elements are not aligned are passed to them as they are,
+// cast to the kernel's type (see hk_any_f64).
 typedef double (*reduce_f64_kernel)(const double *x, size_t n);
 
 // Every run of ufunc.reduceat(x, indices), into `out`, one element per
@@ -1665,7 +1665,7 @@ typedef double (*reduce_f64_kernel)(const double *x, size_t n);
 // the only call besides the kernel is the check, once per block of
 // elements. The loop runs once per run of perhaps 16 elements, where the
 // kernel takes about 1.5 ns.
-static bool runs_f64(reduce_f64_kernel reduce, const double *x, uint64_t n, const npy_intp *indices, size_t m,
+static bool runs_f64(reduce_f64_kernel reduce, const hk_any_f64 *x, uint64_t n, const hk_any_intp *indices, size_t m,
                      double *out) {
     uint64_t checked = 0;
     uint64_t start = (uint64_t)indices[0];
@@ -1676,11 +1676,11 @@ static bool runs_f64(reduce_f64_kernel reduce, const double *x, uint64_t n, cons
         // One past the last element the run reads.
         const uint64_t last = end > start + 1 ? end : start + 1;
         if (last > checked && !check_ahead(x, n, last, &checked)) return false;
-        out[i] = end > start + 1 ? reduce(x + start, (size_t)(end - start)) : x[start];
+        out[i] = end > start + 1 ? reduce((const double *)(x + start), (size_t)(end - start)) : x[start];
         start = end;
     }
     if (n > checked && !check_ahead(x, n, n, &checked)) return false;
-    out[m - 1] = n > start + 1 ? reduce(x + start, (size_t)(n - start)) : x[start];
+    out[m - 1] = n > start + 1 ? reduce((const double *)(x + start), (size_t)(n - start)) : x[start];
     return true;
 }
 
@@ -1690,7 +1690,7 @@ static bool runs_f64(reduce_f64_kernel reduce, const double *x, uint64_t n, cons
 // both architectures, with masks as wide as an element so that the compiler
 // makes vector code of it; the NaN compare is the quiet kind, as in the
 // float64 version.
-static HK_TARGET_KERNEL_LEVEL bool has_signalling_nan_f32(const float *values, size_t n) {
+static HK_TARGET_KERNEL_LEVEL bool has_signalling_nan_f32(const hk_any_f32 *values, size_t n) {
     // The quiet bit of a NaN.
     const uint32_t quiet = 0x00400000U;
     uint32_t clear = 0;
@@ -1703,7 +1703,7 @@ static HK_TARGET_KERNEL_LEVEL bool has_signalling_nan_f32(const float *values, s
     return (clear & quiet) != 0;
 }
 
-static bool check_ahead_f32(const float *x, uint64_t n, uint64_t upto, uint64_t *checked) {
+static bool check_ahead_f32(const hk_any_f32 *x, uint64_t n, uint64_t upto, uint64_t *checked) {
     uint64_t to = upto - *checked < REDUCEAT_CHECK_BLOCK ? *checked + REDUCEAT_CHECK_BLOCK : upto;
     if (to > n) to = n;
     if (has_signalling_nan_f32(x + *checked, (size_t)(to - *checked))) return false;
@@ -1714,7 +1714,7 @@ static bool check_ahead_f32(const float *x, uint64_t n, uint64_t upto, uint64_t 
 // A reduceat kernel on float32, as reduce_f64_kernel.
 typedef float (*reduce_f32_kernel)(const float *x, size_t n);
 
-static bool runs_f32(reduce_f32_kernel reduce, const float *x, uint64_t n, const npy_intp *indices, size_t m,
+static bool runs_f32(reduce_f32_kernel reduce, const hk_any_f32 *x, uint64_t n, const hk_any_intp *indices, size_t m,
                      float *out) {
     uint64_t checked = 0;
     uint64_t start = (uint64_t)indices[0];
@@ -1724,11 +1724,11 @@ static bool runs_f32(reduce_f32_kernel reduce, const float *x, uint64_t n, const
         if (end >= n) return false;
         const uint64_t last = end > start + 1 ? end : start + 1;
         if (last > checked && !check_ahead_f32(x, n, last, &checked)) return false;
-        out[i] = end > start + 1 ? reduce(x + start, (size_t)(end - start)) : x[start];
+        out[i] = end > start + 1 ? reduce((const float *)(x + start), (size_t)(end - start)) : x[start];
         start = end;
     }
     if (n > checked && !check_ahead_f32(x, n, n, &checked)) return false;
-    out[m - 1] = n > start + 1 ? reduce(x + start, (size_t)(n - start)) : x[start];
+    out[m - 1] = n > start + 1 ? reduce((const float *)(x + start), (size_t)(n - start)) : x[start];
     return true;
 }
 
@@ -1745,7 +1745,7 @@ static bool runs_f32(reduce_f32_kernel reduce, const float *x, uint64_t n, const
 // ends at n and overlaps the one before it; fewer than 16 elements are tested
 // one at a time. About 0.078 ns per element, where the plain loop took 0.117
 // (Apple M1 Pro, first-level cache).
-static bool has_negative_zero(const double *values, size_t n) {
+static bool has_negative_zero(const hk_any_f64 *values, size_t n) {
     // The pattern of -0.0.
     const uint64_t negative_zero = 0x8000000000000000ULL;
     if (n < NEGATIVE_ZERO_STEP) {
@@ -1774,7 +1774,7 @@ static bool has_negative_zero(const double *values, size_t n) {
 }
 
 #else
-static HK_TARGET_KERNEL_LEVEL bool has_negative_zero(const double *values, size_t n) {
+static HK_TARGET_KERNEL_LEVEL bool has_negative_zero(const hk_any_f64 *values, size_t n) {
     // The pattern of -0.0.
     const uint64_t negative_zero = 0x8000000000000000ULL;
     // A 64-bit mask, as wide as an element: with a bool the compiler leaves
@@ -1793,7 +1793,7 @@ static HK_TARGET_KERNEL_LEVEL bool has_negative_zero(const double *values, size_
 // same bit pattern. A NaN is found as in hk_has_signalling_nan; `set` gathers
 // the bits set in some NaN and `clear` the bits clear in some NaN, and the
 // NaNs all have one pattern exactly when no bit is in both.
-static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed(const double *values, size_t n) {
+static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed(const hk_any_f64 *values, size_t n) {
     // Clears the sign bit.
     const uint64_t magnitude = 0x7fffffffffffffffULL;
     // The pattern of infinity, which the magnitude of every NaN is above.
@@ -1812,7 +1812,7 @@ static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed(const double *values, size_t n
 // The float32 versions of has_negative_zero and nans_are_mixed, written as
 // the x86-64 versions of the float64 ones: one loop with no branch, masks as
 // wide as an element. The pattern of -0.0 is the sign bit alone.
-static HK_TARGET_KERNEL_LEVEL bool has_negative_zero_f32(const float *values, size_t n) {
+static HK_TARGET_KERNEL_LEVEL bool has_negative_zero_f32(const hk_any_f32 *values, size_t n) {
     // The pattern of -0.0.
     const uint32_t negative_zero = 0x80000000U;
     uint32_t seen = 0;
@@ -1824,7 +1824,7 @@ static HK_TARGET_KERNEL_LEVEL bool has_negative_zero_f32(const float *values, si
     return seen != 0;
 }
 
-static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed_f32(const float *values, size_t n) {
+static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed_f32(const hk_any_f32 *values, size_t n) {
     // Clears the sign bit.
     const uint32_t magnitude = 0x7fffffffU;
     // The pattern of infinity, which the magnitude of every NaN is above.
@@ -1858,7 +1858,7 @@ static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed_f32(const float *values, size_
 // The results are read first, which is short: one per run. `x` is read again
 // only when a result is a zero or a NaN. The comparisons raise no flag for a
 // quiet NaN, and `out` holds no other kind.
-static bool runs_ambiguous_f64(const double *x, size_t n, const double *out, size_t m) {
+static bool runs_ambiguous_f64(const hk_any_f64 *x, size_t n, const double *out, size_t m) {
     bool zero = false, nan = false;
     for (size_t i = 0; i < m; i++) {
         zero |= out[i] == 0.0;
@@ -1867,7 +1867,7 @@ static bool runs_ambiguous_f64(const double *x, size_t n, const double *out, siz
     return (zero && has_negative_zero(x, n)) || (nan && nans_are_mixed(x, n));
 }
 
-static bool runs_ambiguous_f32(const float *x, size_t n, const float *out, size_t m) {
+static bool runs_ambiguous_f32(const hk_any_f32 *x, size_t n, const float *out, size_t m) {
     bool zero = false, nan = false;
     for (size_t i = 0; i < m; i++) {
         zero |= out[i] == 0.0f;
@@ -1957,20 +1957,20 @@ static HK_NOINLINE PyObject *try_reduceat(PyObject *ufunc, PyObject *const *args
         PyErr_Clear();
         return NULL;
     }
-    const npy_intp *starts = PyArray_DATA(indices);
+    const hk_any_intp *starts = PyArray_DATA(indices);
     void *out = PyArray_DATA((PyArrayObject *)result);
     // True when the kernel's results stand and the call is taken.
     bool taken = false;
     {
         HK_BEGIN_NOGIL(n)
         if (kernel == HK_FMAX_REDUCE_F32 || kernel == HK_FMIN_REDUCE_F32) {
-            const float *data = PyArray_DATA(x);
+            const hk_any_f32 *data = PyArray_DATA(x);
             const reduce_f32_kernel reduce = kernel == HK_FMAX_REDUCE_F32 ? fmax_reduce_f32 : fmin_reduce_f32;
             taken = runs_f32(reduce, data, (uint64_t)n, starts, (size_t)m, out);
             hk_clear_float_flags();
             taken = taken && !runs_ambiguous_f32(data, (size_t)n, out, (size_t)m);
         } else {
-            const double *data = PyArray_DATA(x);
+            const hk_any_f64 *data = PyArray_DATA(x);
             taken = runs_f64(reduce_f64_of(kernel), data, (uint64_t)n, starts, (size_t)m, out);
             hk_clear_float_flags();
             taken = taken && !runs_ambiguous_f64(data, (size_t)n, out, (size_t)m);
@@ -2217,7 +2217,7 @@ static bool round_decimals(PyObject *decimals, long *value) {
 // would give. Compiled for the kernels' level, where rint is one vroundpd
 // per four elements; for any x86-64 it is a call into the C library per
 // element, since SSE2 has no rounding instruction.
-static HK_TARGET_KERNEL_LEVEL void round_loop(const double *restrict x, double *restrict out, size_t n,
+static HK_TARGET_KERNEL_LEVEL void round_loop(const hk_any_f64 *restrict x, double *restrict out, size_t n,
                                               double scale) {
     if (scale == 1.0) {
         for (size_t i = 0; i < n; i++) out[i] = rint(x[i]);
@@ -2230,7 +2230,7 @@ static HK_TARGET_KERNEL_LEVEL void round_loop(const double *restrict x, double *
 // round_loop, between clearing the floating-point flags and reading them.
 // Returns false if a flag NumPy reports was raised: `out` is then not to be
 // used. The flags are left clear either way.
-static bool round_values(const double *x, double *out, size_t n, long places) {
+static bool round_values(const hk_any_f64 *x, double *out, size_t n, long places) {
     hk_clear_float_flags();
     round_loop(x, out, n, ROUND_POWERS[places]);
     const bool raised = hk_float_flags_reported();
@@ -2326,152 +2326,9 @@ static PyObject *method_round(PyObject *self, PyObject *args, PyObject *kwargs) 
 // 1.6 times as long on keys that differ in all 64 bits.
 #define ARGSORT_MIN_N 256
 
-// The argsort kernels are defined below this many elements (their header
-// comments say why).
-#define ARGSORT_MAX_N ((npy_intp)1 << 26)
-
-// Words of memory a call needs per element: a copy of the keys, and the
-// kernel's output of three words, of which the first is the result.
-#define ARGSORT_WORDS_PER_ELEMENT 4
-
-// NumPy sorts stably with timsort, which takes time in proportion to the
-// disorder of its input and is far quicker than the kernel on input that is
-// nearly in order: a million sorted float64 take it 1 ms where the kernel
-// takes 7. Merging is what it is slow at: two sorted halves of a million
-// already take it as long as the kernel takes on random elements. So the
-// call is looked at before the kernel gets it (argsort_order_*), in terms of
-// falls: places where an element is less than the one before it.
-//
-// - No fall at all: the array is sorted and the answer is 0, 1, 2, ..., which
-//   the hook writes itself.
-// - At most ARGSORT_FALL_LIMIT falls: sorted but for a few elements. NumPy's.
-// - One run, from one fall to the next, that leaves out fewer than one
-//   element in ARGSORT_RUN_REMAINDER: a sorted array with a few new elements
-//   appended, for example. NumPy's. Such a run starts in the first
-//   n / ARGSORT_RUN_REMAINDER elements, so only the run that begins at the
-//   last fall in that stretch is measured.
-//
-// The same three, mirrored, for an array in strictly descending order, which
-// timsort reverses: no element that is not a fall gives n-1, ..., 1, 0.
-//
-// On shuffled data the count passes the limit within a few dozen elements
-// and the run that is measured ends at once, so the look costs a few hundred
-// comparisons. On ordered data it is one pass over the array a block at a
-// time, which the compiler turns into vector compares.
-#define ARGSORT_FALL_LIMIT 8
-#define ARGSORT_RUN_REMAINDER 32
-
-// Elements compared at a time when looking for the next fall.
-#define ARGSORT_SCAN_BLOCK 64
-
-// What a look at the order of an array found.
-typedef enum {
-    // Not in any order worth leaving to NumPy: the kernel's.
-    ARGSORT_SHUFFLED,
-    // No fall at all: the answer is known.
-    ARGSORT_IN_ORDER,
-    // Nearly in order: NumPy's.
-    ARGSORT_NEARLY_IN_ORDER,
-} argsort_order;
-
-// NumPy's order of two elements: true when `a` sorts before `b`. For floats
-// a NaN sorts after every number and is not before another NaN.
-#define ARGSORT_LESS_INT(a, b) ((a) < (b))
-#define ARGSORT_LESS_FLOAT(a, b) (((a) < (b)) | (((b) != (b)) & ((a) == (a))))
-
-// Defines `next_function`, the first index from `k` up to `n` whose element
-// breaks the run after the one before it (or `n`), and `order_function`, the
-// look described above. `BREAKS(a, b)` says whether `b`, coming right after
-// `a`, breaks a run: `b` sorts before `a` for ascending runs, and does not
-// for strictly descending ones. `KEEPS(a, b)` is one comparison that is true
-// only when `b` does not break the run; a block is passed over when it holds
-// for every pair in it. For floats it is false whenever a NaN is involved,
-// so a block with a NaN gets the exact test: on the Apple M1 Pro a million
-// sorted float64 are passed over in 0.16 ms this way and in 0.25 ms by the
-// exact test alone.
-#define ARGSORT_ORDER_TEST(next_function, order_function, c_type, BREAKS, KEEPS)                \
-    static npy_intp next_function(const c_type *x, npy_intp k, npy_intp n) {                    \
-        while (k + ARGSORT_SCAN_BLOCK <= n) {                                                   \
-            unsigned kept = 1;                                                                  \
-            for (int j = 0; j < ARGSORT_SCAN_BLOCK; j++) kept &= (unsigned)KEEPS(x[k + j - 1], x[k + j]); \
-            if (!kept) {                                                                        \
-                unsigned any = 0;                                                               \
-                for (int j = 0; j < ARGSORT_SCAN_BLOCK; j++) any |= (unsigned)BREAKS(x[k + j - 1], x[k + j]); \
-                if (any) break;                                                                 \
-            }                                                                                   \
-            k += ARGSORT_SCAN_BLOCK;                                                            \
-        }                                                                                       \
-        while (k < n && !BREAKS(x[k - 1], x[k])) k++;                                           \
-        return k;                                                                               \
-    }                                                                                           \
-    static argsort_order order_function(const c_type *x, npy_intp n) {                          \
-        const npy_intp enough = n - n / ARGSORT_RUN_REMAINDER, head = n - enough;               \
-        npy_intp falls = 0, start = 0, longest = 0;                                             \
-        for (;;) {                                                                              \
-            const npy_intp fall = next_function(x, start + 1, n);                               \
-            if (fall - start > longest) longest = fall - start;                                 \
-            if (fall == n) return falls == 0 ? ARGSORT_IN_ORDER : ARGSORT_NEARLY_IN_ORDER;      \
-            start = fall;                                                                       \
-            if (++falls > ARGSORT_FALL_LIMIT) break;                                            \
-        }                                                                                       \
-        if (longest >= enough) return ARGSORT_NEARLY_IN_ORDER;                                  \
-        if (start > head) return ARGSORT_SHUFFLED;                                              \
-        /* The last fall at or before `head`, found from `head` downwards. */                   \
-        npy_intp last = head;                                                                   \
-        while (last > start && !BREAKS(x[last - 1], x[last])) last--;                           \
-        const npy_intp end = next_function(x, head + 1, n);                                     \
-        return end - last >= enough ? ARGSORT_NEARLY_IN_ORDER : ARGSORT_SHUFFLED;               \
-    }
-
-#define ARGSORT_FALLS_INT(a, b) ARGSORT_LESS_INT(b, a)
-#define ARGSORT_FALLS_FLOAT(a, b) ARGSORT_LESS_FLOAT(b, a)
-#define ARGSORT_RISES_INT(a, b) (!ARGSORT_LESS_INT(b, a))
-#define ARGSORT_RISES_FLOAT(a, b) (!ARGSORT_LESS_FLOAT(b, a))
-#define ARGSORT_NOT_BELOW(a, b) ((b) >= (a))
-#define ARGSORT_BELOW(a, b) ((b) < (a))
-
-ARGSORT_ORDER_TEST(argsort_next_fall_f64, argsort_ascending_f64, double, ARGSORT_FALLS_FLOAT, ARGSORT_NOT_BELOW)
-ARGSORT_ORDER_TEST(argsort_next_rise_f64, argsort_descending_f64, double, ARGSORT_RISES_FLOAT, ARGSORT_BELOW)
-ARGSORT_ORDER_TEST(argsort_next_fall_i64, argsort_ascending_i64, int64_t, ARGSORT_FALLS_INT, ARGSORT_NOT_BELOW)
-ARGSORT_ORDER_TEST(argsort_next_rise_i64, argsort_descending_i64, int64_t, ARGSORT_RISES_INT, ARGSORT_BELOW)
-ARGSORT_ORDER_TEST(argsort_next_fall_u64, argsort_ascending_u64, uint64_t, ARGSORT_FALLS_INT, ARGSORT_NOT_BELOW)
-ARGSORT_ORDER_TEST(argsort_next_rise_u64, argsort_descending_u64, uint64_t, ARGSORT_RISES_INT, ARGSORT_BELOW)
-
-// The element types with an argsort kernel.
-typedef enum { ARGSORT_F64, ARGSORT_I64, ARGSORT_U64, ARGSORT_NONE } argsort_keys;
-
-// Which kernel sorts the elements of `self`: float64, or a 64-bit integer
-// type. C's `long` and `long long` are two NumPy types and both are 64 bits
-// on the platforms the kernels are built for. Everything else, datetimes
-// with their NaT included, is ARGSORT_NONE.
-static inline argsort_keys argsort_key_type(PyArrayObject *self) {
-    switch (PyArray_TYPE(self)) {
-    case NPY_DOUBLE: return ARGSORT_F64;
-#if NPY_SIZEOF_LONG == 8
-    case NPY_LONG: return ARGSORT_I64;
-    case NPY_ULONG: return ARGSORT_U64;
-#endif
-#if NPY_SIZEOF_LONGLONG == 8
-    case NPY_LONGLONG: return ARGSORT_I64;
-    case NPY_ULONGLONG: return ARGSORT_U64;
-#endif
-    default: return ARGSORT_NONE;
-    }
-}
-
 // True when the arguments of an argsort call ask for a stable sort along the
-// only axis of a one-dimensional array and for nothing else:
-//
-// - `axis` absent, or the Python int -1 or 0;
-// - `order` absent or None;
-// - `kind` the string 'stable' or 'mergesort', NumPy's two names for its
-//   stable sort, with `stable` absent or None; or `kind` absent or None and
-//   `stable` True;
-// - `descending`, which NumPy 2.4 added, absent.
-//
-// NumPy reads only the first letter of `kind`, so 'Stable' and 'm' are
-// stable sorts too; they are rare spellings and are left to it, as is every
-// combination it rejects (`kind` and `stable` together).
+// only axis of a one-dimensional array and for nothing else (hk_stable_kind),
+// with `descending`, which NumPy 2.4 added, absent.
 static HK_NOINLINE bool argsort_arguments_are_stable(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     enum { AXIS, KIND, ORDER, STABLE, DESCENDING, PARAMETERS };
     static const char *const names[PARAMETERS] = {"axis", "kind", "order", "stable", "descending"};
@@ -2479,77 +2336,20 @@ static HK_NOINLINE bool argsort_arguments_are_stable(PyObject *const *args, Py_s
     enum { POSITIONAL = 3 };
     PyObject *bound[PARAMETERS];
     if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, POSITIONAL, bound)) return false;
-    if (bound[DESCENDING] != NULL || !hk_is_absent(bound[ORDER])) return false;
-    if (bound[AXIS] != NULL) {
-        if (!PyLong_CheckExact(bound[AXIS])) return false;
-        int overflow = 0;
-        const long axis = PyLong_AsLongAndOverflow(bound[AXIS], &overflow);
-        if (overflow != 0 || (axis != -1 && axis != 0)) return false;
-    }
-    PyObject *kind = bound[KIND], *stable = bound[STABLE];
-    if (hk_is_absent(kind)) return stable == Py_True;
-    if (!hk_is_absent(stable) || !PyUnicode_CheckExact(kind)) return false;
-    return hk_text_is(kind, "stable") || hk_text_is(kind, "mergesort");
-}
-
-// What the look at an array's order means for the call.
-typedef enum {
-    // The kernel sorts it.
-    ARGSORT_SORT,
-    // In ascending order: the answer is 0, 1, 2, ...
-    ARGSORT_ASCENDING,
-    // In strictly descending order: the answer is n-1, ..., 1, 0.
-    ARGSORT_DESCENDING,
-    // Nearly in order one way or the other: NumPy's.
-    ARGSORT_LEAVE,
-} argsort_plan;
-
-// Look at the order of the `n` contiguous elements at `data`; see
-// ARGSORT_FALL_LIMIT. An array is tested for descending order only when it
-// is not in ascending order, so one whose elements are all equal is ascending.
-static argsort_plan argsort_look(argsort_keys keys, const void *data, npy_intp n) {
-    const argsort_order ascending = keys == ARGSORT_F64   ? argsort_ascending_f64(data, n)
-                                    : keys == ARGSORT_I64 ? argsort_ascending_i64(data, n)
-                                                          : argsort_ascending_u64(data, n);
-    if (ascending == ARGSORT_IN_ORDER) return ARGSORT_ASCENDING;
-    if (ascending == ARGSORT_NEARLY_IN_ORDER) return ARGSORT_LEAVE;
-    const argsort_order descending = keys == ARGSORT_F64   ? argsort_descending_f64(data, n)
-                                     : keys == ARGSORT_I64 ? argsort_descending_i64(data, n)
-                                                           : argsort_descending_u64(data, n);
-    if (descending == ARGSORT_IN_ORDER) return ARGSORT_DESCENDING;
-    return descending == ARGSORT_NEARLY_IN_ORDER ? ARGSORT_LEAVE : ARGSORT_SORT;
-}
-
-// The memory of one call: ARGSORT_WORDS_PER_ELEMENT words per element, or
-// NULL when it cannot be had.
-static uint64_t *argsort_memory(npy_intp n) {
-    return malloc((size_t)n * ARGSORT_WORDS_PER_ELEMENT * sizeof(uint64_t));
-}
-
-// Copy the `n` elements of a one-dimensional array of 8-byte elements, which
-// lie `stride` bytes apart from `data`, to `copy`. An element may sit at an
-// address that is not a multiple of 8, so each is moved as bytes.
-static void argsort_copy(uint64_t *copy, const char *data, npy_intp stride, npy_intp n) {
-    if (stride == (npy_intp)sizeof(uint64_t)) {
-        memcpy(copy, data, (size_t)n * sizeof(uint64_t));
-        return;
-    }
-    for (npy_intp i = 0; i < n; i++) memcpy(&copy[i], data + i * stride, sizeof(uint64_t));
+    if (bound[DESCENDING] != NULL) return false;
+    return hk_stable_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE]);
 }
 
 // x.argsort(kind='stable') for a one-dimensional float64, int64 or uint64
-// array: the argsort kernels. np.argsort(x, kind=...) calls the method, as do
-// np.unique(x, return_index=True) and scikit-learn's ranking metrics.
+// array: the argsort kernels (sort_stable.c). np.argsort(x, kind=...) calls
+// the method, as do np.unique(x, return_index=True) and scikit-learn's
+// ranking metrics.
 //
-// The kernel reads its input three times and sizes its buckets from the first
-// reading, so it must not see the array change in between: it would write
-// outside its buffers. It is therefore given a copy, made here with the
-// interpreter lock held, and sorts the copy with the lock released. The copy
-// costs about a fiftieth of the sort.
-//
-// Because the kernel sorts a copy, the array need not be contiguous: a view
-// with a step, or a reversed one, is copied element by element. NumPy copies
-// such an array before it sorts it too. scikit-learn's metrics sort
+// The kernel sorts a copy, made here with the interpreter lock held, and
+// sorts it with the lock released. The copy costs about a fiftieth of the
+// sort. Because of the copy the array need not be contiguous: a view with a
+// step, or a reversed one, is copied element by element. NumPy copies such
+// an array before it sorts it too. scikit-learn's metrics sort
 // `np.flip(scores)`, a reversed view, so this is the call that matters there.
 // A contiguous array is looked at for order where it lies, before any memory
 // is asked for; any other is copied first and the copy looked at.
@@ -2557,25 +2357,25 @@ static void argsort_copy(uint64_t *copy, const char *data, npy_intp stride, npy_
 // The kernel's output is scratch: three words per element, of which the first
 // n are the result. It is a buffer of the binding's own, and the result is
 // copied out of it.
-static HK_NOINLINE PyObject *try_argsort(PyObject *self, argsort_keys keys, PyObject *const *args, Py_ssize_t nargs,
+static HK_NOINLINE PyObject *try_argsort(PyObject *self, hk_sort_keys keys, PyObject *const *args, Py_ssize_t nargs,
                                          PyObject *kwnames) {
     PyArrayObject *x = (PyArrayObject *)self;
     npy_intp n = PyArray_SIZE(x);
-    if (n < ARGSORT_MIN_N || n >= ARGSORT_MAX_N) return NULL;
+    if (n < ARGSORT_MIN_N || !hk_stable_fits(n)) return NULL;
     if (!argsort_arguments_are_stable(args, nargs, kwnames)) return NULL;
     const char *data = PyArray_BYTES(x);
     const npy_intp stride = PyArray_STRIDES(x)[0];
     const bool in_place = stride == (npy_intp)sizeof(uint64_t) && PyArray_ISALIGNED(x);
-    const hk_kernel kernel = keys == ARGSORT_F64 ? HK_ARGSORT_F64 : keys == ARGSORT_I64 ? HK_ARGSORT_I64 : HK_ARGSORT_U64;
+    const hk_kernel kernel = keys == HK_KEYS_F64 ? HK_ARGSORT_F64 : keys == HK_KEYS_I64 ? HK_ARGSORT_I64 : HK_ARGSORT_U64;
 
     uint64_t *memory = NULL;
     if (!in_place) {
-        memory = argsort_memory(n);
+        memory = hk_stable_memory(n);
         if (memory == NULL) return NULL;
-        argsort_copy(memory, data, stride, n);
+        hk_stable_copy(memory, data, stride, n);
     }
-    const argsort_plan plan = argsort_look(keys, in_place ? (const void *)data : (const void *)memory, n);
-    PyObject *result = plan == ARGSORT_LEAVE ? NULL : PyArray_SimpleNew(1, &n, NPY_INTP);
+    const hk_stable_plan plan = hk_stable_look(keys, in_place ? (const void *)data : (const void *)memory, n);
+    PyObject *result = plan == HK_STABLE_LEAVE ? NULL : PyArray_SimpleNew(1, &n, NPY_INTP);
     if (result == NULL) {
         // Left to NumPy, or no memory for the result, which is NumPy's to report.
         PyErr_Clear();
@@ -2583,26 +2383,22 @@ static HK_NOINLINE PyObject *try_argsort(PyObject *self, argsort_keys keys, PyOb
         return NULL;
     }
     npy_intp *indices = PyArray_DATA((PyArrayObject *)result);
-    if (plan == ARGSORT_ASCENDING) {
+    if (plan == HK_STABLE_ASCENDING) {
         for (npy_intp i = 0; i < n; i++) indices[i] = i;
-    } else if (plan == ARGSORT_DESCENDING) {
+    } else if (plan == HK_STABLE_DESCENDING) {
         // No two elements are equal, so the reversed order is the only sorted one.
         for (npy_intp i = 0; i < n; i++) indices[i] = n - 1 - i;
     } else {
         if (memory == NULL) {
-            memory = argsort_memory(n);
+            memory = hk_stable_memory(n);
             if (memory == NULL) {
                 Py_DECREF(result);
                 return NULL;
             }
-            argsort_copy(memory, data, stride, n);
+            hk_stable_copy(memory, data, stride, n);
         }
-        const uint64_t *copy = memory;
-        int64_t *out = (int64_t *)(memory + n);
         HK_BEGIN_NOGIL(n)
-        if (keys == ARGSORT_F64) argsort_f64((const double *)copy, out, (size_t)n);
-        else if (keys == ARGSORT_I64) argsort_i64((const int64_t *)copy, out, (size_t)n);
-        else argsort_u64(copy, out, (size_t)n);
+        const int64_t *out = hk_stable_argsort(keys, memory, n);
         memcpy(indices, out, (size_t)n * sizeof(int64_t));
         HK_END_NOGIL
     }
@@ -2642,8 +2438,8 @@ static HK_NOINLINE PyObject *try_argsort_rows(PyObject *self, PyObject *const *a
 static PyObject *method_argsort(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     if (hk_is_plain_array(self)) {
         PyArrayObject *x = (PyArrayObject *)self;
-        const argsort_keys keys = argsort_key_type(x);
-        if (keys != ARGSORT_NONE) {
+        const hk_sort_keys keys = hk_sort_keys_of(PyArray_TYPE(x));
+        if (keys != HK_KEYS_NONE) {
             if (PyArray_NDIM(x) == 1 && PyArray_ISNOTSWAPPED(x)) {
                 PyObject *result = try_argsort(self, keys, args, nargs, kwnames);
                 if (result != NULL) return result;
@@ -2669,16 +2465,43 @@ static HK_NOINLINE PyObject *try_sort_rows(PyObject *self, PyObject *const *args
     Py_RETURN_NONE;
 }
 
+// x.sort(kind='stable') in place on a one-dimensional array: the argsort
+// kernels, through hk_try_sort_stable_in_place (sort_stable.c). The
+// parameters are axis, kind and order and, by keyword only, stable; anything
+// else is NumPy's. np.sort(x, kind='stable') arrives here on NumPy's copy
+// when the function hook does not take it, as does np.sort(m, axis=None,
+// kind='stable'), which NumPy flattens into a copy first.
+static HK_NOINLINE PyObject *try_sort_stable(PyObject *self, hk_sort_keys keys, PyObject *const *args,
+                                             Py_ssize_t nargs, PyObject *kwnames) {
+    enum { AXIS, KIND, ORDER, STABLE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"axis", "kind", "order", "stable"};
+    // `stable` is keyword-only.
+    enum { POSITIONAL = 3 };
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, POSITIONAL, bound)) return NULL;
+    if (!hk_stable_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE])) return NULL;
+    if (!hk_try_sort_stable_in_place((PyArrayObject *)self, keys)) return NULL;
+    Py_RETURN_NONE;
+}
+
 // A call on an array of another element type than float64 and the 64-bit
-// integers goes on uncounted; one on such an array that is not taken (one
-// dimension, more than 16 columns, a layout or argument the loops do not
-// take) is counted, once, here.
+// integers goes on uncounted; one on such an array that is not taken (the
+// default kind of a one-dimensional array, more than 16 columns, a layout or
+// argument the loops and kernels do not take, an array nearly in order) is
+// counted, once, here.
 static PyObject *method_sort(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     if (hk_is_plain_array(self)) {
         PyArrayObject *x = (PyArrayObject *)self;
-        const argsort_keys keys = argsort_key_type(x);
-        if (keys == ARGSORT_F64 || keys == ARGSORT_I64) {
-            if (PyArray_NDIM(x) == 2) {
+        const hk_sort_keys keys = hk_sort_keys_of(PyArray_TYPE(x));
+        if (keys != HK_KEYS_NONE) {
+            if (PyArray_NDIM(x) == 1) {
+                // A short array, the common call of the default kind, is
+                // passed on before its arguments are read.
+                PyObject *result = PyArray_SIZE(x) >= HK_SORT_STABLE_MIN_N && PyArray_ISNOTSWAPPED(x)
+                                       ? try_sort_stable(self, keys, args, nargs, kwnames)
+                                       : NULL;
+                if (result != NULL) return result;
+            } else if (PyArray_NDIM(x) == 2 && keys != HK_KEYS_U64) {
                 PyObject *result = try_sort_rows(self, args, nargs, kwnames);
                 if (result != NULL) return result;
             }

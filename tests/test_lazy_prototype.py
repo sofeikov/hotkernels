@@ -9,6 +9,7 @@ from __future__ import annotations
 import gc
 import logging
 import sys
+import tracemalloc
 import warnings
 
 import numpy
@@ -1101,6 +1102,82 @@ def test_memory_is_not_lent_where_something_still_reads_it():
     assert same(data, x.gather())
 
 
+def test_memory_the_user_can_reach_is_never_lent():
+    """An array handed in, one gather() handed out and a view of it keep their contents; the results are NumPy's."""
+    rng = numpy.random.default_rng(SEED)
+    data = rng.standard_normal(LENDING)
+    kept = data.copy()
+    before = lent()
+    handed_in = lazy.negative(lazy.asarray(data))
+    assert same(-kept, handed_in.gather()) and same(kept, data) and lent() == before
+    doubled = lazy.asarray(data) * 2
+    following = doubled + 1
+    held = doubled.gather()
+    every_other = held[::2]
+    shown = held.copy()
+    del doubled
+    before = lent()
+    assert same(kept * 2 + 1, following.gather()) and lent() == before
+    assert same(shown, held) and same(shown[::2], every_other) and same(kept, data)
+    converted = lazy.asarray(data) * 3
+    after = converted - 1
+    as_ndarray = numpy.asarray(converted)
+    del converted
+    before = lent()
+    assert same(kept * 3 - 1, after.gather()) and same(kept * 3, as_ndarray) and lent() == before
+
+
+# How many calls the tests of what a computation holds chain one after another.
+CHAINED = 10
+
+
+def peak_bytes(result: LazyArray) -> tuple[numpy.ndarray, int]:
+    """Gather a lazy array and measure the most memory allocated at once while it was computed.
+
+    Args:
+        result: A pending lazy array.
+
+    Returns:
+        (its value, the largest number of bytes allocated at once during the gather, as `tracemalloc` counts
+        them; NumPy reports the memory of its arrays to it).
+    """
+    gc.collect()
+    tracemalloc.start()
+    try:
+        value = result.gather()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return value, peak
+
+
+def test_a_value_is_let_go_when_its_last_reader_has_been_computed():
+    """A chain of calls holds one or two intermediates at a time, as the eager program does, not one per call."""
+    data = numpy.random.default_rng(SEED).standard_normal(LENDING)
+
+    def totals(np, x):
+        """Running totals of running totals: each call makes a new array, which nothing can lend."""
+        x = np.asarray(x)
+        for _ in range(CHAINED):
+            x = np.cumsum(x)
+        return x
+
+    def scaled(np, x):
+        """Element by element: after the first call each writes into the memory of the one before."""
+        x = np.asarray(x)
+        for _ in range(CHAINED):
+            x = x * 1.5 + 0.25
+        return x
+
+    for program, most in ((totals, 2), (scaled, 1)):
+        result = program(lazy, data)
+        assert result._node.pending
+        got, peak = peak_bytes(result)
+        assert same(program(numpy, data), got), program.__name__
+        # Each call's result and the operand it reads, or with lending the one array; far from CHAINED arrays.
+        assert peak < (most + 0.5) * data.nbytes, (program.__name__, peak / data.nbytes)
+
+
 def test_large_arrays_of_positions_are_not_walked_for_a_shape(monkeypatch):
     """x[r] with r of many positions gets NumPy's shape, layout and error without NumPy walking r, for every way of writing it."""
     rng = numpy.random.default_rng(SEED)
@@ -1115,6 +1192,8 @@ def test_large_arrays_of_positions_are_not_walked_for_a_shape(monkeypatch):
         "arrays apart round a new axis": (many, None, many), "arrays that broadcast": (slice(None), many, many[:1]),
         "eight-bit positions": (many.astype(numpy.int8),), "negative positions": (-many - 1,),
         "unsigned positions": (many.astype(numpy.uint16),), "three dimensions": (many.reshape(4, 16, 80),),
+        "big-endian positions": many.astype(">i8"), "negative 32-bit positions": (-many - 1).astype(numpy.int32),
+        "positions of both signs": numpy.where(many == 2, -1, many),
     }
     walked = []
     full = rules.index_stand_in
@@ -1128,6 +1207,9 @@ def test_large_arrays_of_positions_are_not_walked_for_a_shape(monkeypatch):
         "out of bounds": numpy.where(many == 3, 40, many), "below the bounds": numpy.where(many == 3, -41, many),
         "on another axis": (slice(None), many + 5), "of shapes that do not broadcast": (many, many[:, :3]),
         "too many": (many, many, many, many), "of floats": many.astype(float),
+        "big-endian, out of bounds": numpy.where(many == 3, 40, many).astype(">i8"),
+        "of both signs, out of bounds": numpy.where(many == 3, 40, -many),
+        "unsigned, out of bounds": numpy.where(many == 3, 40, many).astype(numpy.uint8),
     }
     for name, index in refused.items():
         expected = raised(lambda: plain[index])

@@ -774,7 +774,7 @@ typedef uint64_t bincount_u64x4 __attribute__((vector_size(32)));
 // maximum (umax) per eight; fewer than 64 are read one at a time. About
 // 0.014 ns per element in the first-level cache, where the x86-64 code took
 // 0.023 (Apple M1 Pro).
-static uint64_t bincount_top_i16(const int16_t *x, size_t n) {
+static uint64_t bincount_top_i16(const hk_any_i16 *x, size_t n) {
     const size_t step = BINCOUNT_NEON_STEP_BYTES / sizeof(int16_t);
     uint16_t largest = 0;
     if (n < step) {
@@ -804,7 +804,7 @@ static uint64_t bincount_top_i16(const int16_t *x, size_t n) {
 // meets rarely, the elements are read again one at a time. A step is 16
 // elements; fewer are read one at a time. About 0.059 ns per element in the
 // first-level cache (Apple M1 Pro).
-static uint64_t bincount_top_i64(const int64_t *x, size_t n) {
+static uint64_t bincount_top_i64(const hk_any_i64 *x, size_t n) {
     const size_t step = BINCOUNT_NEON_STEP_BYTES / sizeof(int64_t);
     if (n >= step) {
         uint32x4_t top[BINCOUNT_NEON_VECTORS];
@@ -835,7 +835,7 @@ static uint64_t bincount_top_i64(const int64_t *x, size_t n) {
 // No branch on the data. The vectors are loaded with memcpy, which the
 // compiler turns into unaligned loads, and the maximum is a compare and a
 // select, which it turns into vpmaxuw.
-static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i16(const int16_t *x, size_t n) {
+static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i16(const hk_any_i16 *x, size_t n) {
     const size_t step = BINCOUNT_SCAN_STEP_BYTES / sizeof(int16_t);
     bincount_u16x16 top[BINCOUNT_SCAN_VECTORS] = {{0}};
     size_t i = 0;
@@ -860,7 +860,7 @@ static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i16(const int16_t *x, size_t
 // As bincount_top_i16 for int64 elements: a negative one reads as 2^63 or
 // more. AVX2 has no 64-bit maximum: the compiler makes a signed compare of
 // the elements with their top bit flipped, and a blend.
-static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i64(const int64_t *x, size_t n) {
+static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i64(const hk_any_i64 *x, size_t n) {
     const size_t step = BINCOUNT_SCAN_STEP_BYTES / sizeof(int64_t);
     bincount_u64x4 top[BINCOUNT_SCAN_VECTORS] = {{0}};
     size_t i = 0;
@@ -1397,7 +1397,7 @@ static PyObject *run_clip(PyArrayObject *x, hk_kernel kernel, double lo, double 
 // clip loop computes it for integers. Compiled for the kernels' level, where
 // the compiler makes it a compare and a blend per four elements; for any
 // x86-64 it would leave it a scalar loop, since SSE2 has no 64-bit compare.
-static HK_TARGET_KERNEL_LEVEL void clip_i64_loop(const int64_t *restrict x, int64_t *restrict out, size_t n,
+static HK_TARGET_KERNEL_LEVEL void clip_i64_loop(const hk_any_i64 *restrict x, int64_t *restrict out, size_t n,
                                                  int64_t lo, int64_t hi) {
     for (size_t i = 0; i < n; i++) {
         const int64_t raised = x[i] < lo ? lo : x[i];
@@ -1926,7 +1926,7 @@ static inline HK_TARGET_KERNEL_LEVEL median_i64xv median_signed_keys(median_i64x
 // no order that is within the first step, and the rest of the scan is the
 // minimum and maximum alone. The last step ends at n and overlaps the one
 // before it, which none of this minds.
-static HK_TARGET_KERNEL_LEVEL bool median_scan(const uint64_t *x, size_t n, median_range *range, bool *in_order,
+static HK_TARGET_KERNEL_LEVEL bool median_scan(const hk_any_u64 *x, size_t n, median_range *range, bool *in_order,
                                                bool *ascending) {
     int64_t first;
     memcpy(&first, x, sizeof first);
@@ -2038,7 +2038,7 @@ static HK_TARGET_KERNEL_LEVEL void median_key_range(const uint64_t *x, size_t n,
 typedef struct {
     // The elements. The array's need not be aligned, so they are read with
     // memcpy, which the compiler turns into plain loads.
-    const uint64_t *elements;
+    const hk_any_u64 *elements;
     // How many.
     size_t count;
     // Whether they are the array's bits rather than keys.
@@ -2283,7 +2283,7 @@ static median_outcome median_select_set(median_source source, median_range range
 // copied gives MEDIAN_CHANGED. Memory: MEDIAN_WAYS * MEDIAN_DIGITS counters,
 // 64 KB, and a buffer as long as the digit that holds the middle, at most
 // eight bytes an element.
-static median_outcome median_select(const uint64_t *x, size_t n, size_t ranks[2], uint64_t keys[2]) {
+static median_outcome median_select(const hk_any_u64 *x, size_t n, size_t ranks[2], uint64_t keys[2]) {
     median_range range;
     bool in_order, ascending;
     if (!median_scan(x, n, &range, &in_order, &ascending)) return MEDIAN_HAS_NAN;
@@ -2333,7 +2333,7 @@ static bool median_raises(double low, double high, double sum, double median) {
 }
 
 // True when one of the `n` doubles at `v` is a negative zero.
-static bool median_has_negative_zero(const double *v, size_t n) {
+static bool median_has_negative_zero(const hk_any_f64 *v, size_t n) {
     for (size_t i = 0; i < n; i++) {
         if (v[i] == 0.0 && signbit(v[i])) return true;
     }
@@ -2346,7 +2346,7 @@ static bool median_has_negative_zero(const double *v, size_t n) {
 // signalling NaN raises the invalid flag in the test; the call is then
 // NumPy's, whose ufuncs clear the flags before they compute. The lock stays
 // held, as the array is short.
-static bool median_middle_by_sort(const double *data, size_t n, double middle[2]) {
+static bool median_middle_by_sort(const hk_any_f64 *data, size_t n, double middle[2]) {
     if (hk_has_nan(data, n)) return false;
     double sorted[MEDIAN_F64_SORT_MAX_N];
     memcpy(sorted, data, n * sizeof sorted[0]);
@@ -2362,12 +2362,12 @@ static bool median_middle_by_sort(const double *data, size_t n, double middle[2]
 // not copied first, and the interpreter lock is released from
 // HK_NOGIL_MIN_N elements: median_select stays inside its own buffers
 // whatever another thread writes to the array meanwhile.
-static bool median_middle_by_select(const double *data, size_t n, double middle[2]) {
+static bool median_middle_by_select(const hk_any_f64 *data, size_t n, double middle[2]) {
     size_t ranks[2] = {(n - 1) / 2, n / 2};
     uint64_t keys[2];
     median_outcome outcome;
     HK_BEGIN_NOGIL(n)
-    outcome = median_select((const uint64_t *)data, n, ranks, keys);
+    outcome = median_select((const hk_any_u64 *)data, n, ranks, keys);
     HK_END_NOGIL
     if (outcome != MEDIAN_SELECTED) return false;
     middle[0] = median_value(keys[0]);
@@ -2382,7 +2382,7 @@ static HK_NOINLINE PyObject *try_median(PyArrayObject *x) {
     const npy_intp n = PyArray_SIZE(x);
     // NumPy warns and answers NaN for an empty array.
     if (n < 1 || n > MEDIAN_F64_MAX_N) return NULL;
-    const double *data = PyArray_DATA(x);
+    const hk_any_f64 *data = PyArray_DATA(x);
     double middle[2];
     const bool found = n <= MEDIAN_F64_SORT_MAX_N ? median_middle_by_sort(data, (size_t)n, middle)
                                                   : median_middle_by_select(data, (size_t)n, middle);
@@ -2684,7 +2684,7 @@ static median_outcome quantile_select_set(median_source source, median_range ran
 // range, and whether the array is in order, when each rank is read from its
 // place. Then quantile_select_set. Memory: 72 KB of work space, and buffers
 // as long as the digits that hold the ranks.
-static median_outcome quantile_select(const uint64_t *x, size_t n, const size_t *ranks, size_t count,
+static median_outcome quantile_select(const hk_any_u64 *x, size_t n, const size_t *ranks, size_t count,
                                       uint64_t *keys) {
     median_range range;
     bool in_order, ascending;
@@ -2706,7 +2706,7 @@ static median_outcome quantile_select(const uint64_t *x, size_t n, const size_t 
 
 // True when the `n` doubles at `x` include a zero of each sign. Integer
 // operations only.
-static bool quantile_has_both_zeros(const uint64_t *x, size_t n) {
+static bool quantile_has_both_zeros(const hk_any_u64 *x, size_t n) {
     bool plus = false, minus = false;
     for (size_t i = 0; i < n; i++) {
         uint64_t bits;
@@ -2967,7 +2967,7 @@ static bool quantile_values_with(const double *data, size_t n, const quantile_q 
     }
     median_outcome outcome;
     HK_BEGIN_NOGIL(n)
-    outcome = quantile_select((const uint64_t *)data, n, ranks, distinct, keys);
+    outcome = quantile_select((const hk_any_u64 *)data, n, ranks, distinct, keys);
     HK_END_NOGIL
     if (outcome != MEDIAN_SELECTED) return false;
     bool zero = false, raises = false;
@@ -2982,7 +2982,7 @@ static bool quantile_values_with(const double *data, size_t n, const quantile_q 
     // loops leave clear; a call passed on leaves the flags to NumPy, whose
     // ufuncs clear them before they compute.
     hk_clear_float_flags();
-    return !raises && !(zero && quantile_has_both_zeros((const uint64_t *)data, n));
+    return !raises && !(zero && quantile_has_both_zeros((const hk_any_u64 *)data, n));
 }
 
 // np.quantile(x, q) or, for `percent`, np.percentile(x, q), with the
@@ -3069,7 +3069,7 @@ static PyObject *call_percentile(HK_VECTORCALL_PARAMETERS) {
 // `out`, which holds n, leaving out the NaNs, and return how many there are.
 // Each key is written to the next free place, which advances only past a
 // number: no branch on the elements, and no write past the element read.
-static HK_TARGET_KERNEL_LEVEL size_t nanmedian_numbers(const uint64_t *x, size_t n, uint64_t *out) {
+static HK_TARGET_KERNEL_LEVEL size_t nanmedian_numbers(const hk_any_u64 *x, size_t n, uint64_t *out) {
     size_t kept = 0;
     for (size_t i = 0; i < n; i++) {
         uint64_t bits;
@@ -3085,7 +3085,7 @@ static HK_TARGET_KERNEL_LEVEL size_t nanmedian_numbers(const uint64_t *x, size_t
 // `x`, which hold a NaN, into `keys`, and their count into `count`: a copy of
 // the numbers' keys, and median_select_set over it. A count of 0 leaves
 // `keys` unset.
-static median_outcome nanmedian_select(const uint64_t *x, size_t n, size_t *count, uint64_t keys[2]) {
+static median_outcome nanmedian_select(const hk_any_u64 *x, size_t n, size_t *count, uint64_t keys[2]) {
     uint64_t *numbers = malloc(n * sizeof *numbers);
     if (numbers == NULL) return MEDIAN_NO_MEMORY;
     const size_t m = nanmedian_numbers(x, n, numbers);
@@ -3110,8 +3110,8 @@ bool hk_nanmedian_f64(const double *data, size_t n, double *median) {
     size_t count = n;
     median_outcome outcome;
     HK_BEGIN_NOGIL(n)
-    outcome = median_select((const uint64_t *)data, n, ranks, keys);
-    if (outcome == MEDIAN_HAS_NAN) outcome = nanmedian_select((const uint64_t *)data, n, &count, keys);
+    outcome = median_select((const hk_any_u64 *)data, n, ranks, keys);
+    if (outcome == MEDIAN_HAS_NAN) outcome = nanmedian_select((const hk_any_u64 *)data, n, &count, keys);
     HK_END_NOGIL
     if (outcome != MEDIAN_SELECTED) return false;
     if (count == 0) {
@@ -3120,7 +3120,7 @@ bool hk_nanmedian_f64(const double *data, size_t n, double *median) {
         return true;
     }
     const double lower = median_value(keys[0]), upper = median_value(keys[1]);
-    if ((lower == 0.0 || upper == 0.0) && quantile_has_both_zeros((const uint64_t *)data, n)) return false;
+    if ((lower == 0.0 || upper == 0.0) && quantile_has_both_zeros((const hk_any_u64 *)data, n)) return false;
     // bottleneck's arithmetic, in its order: the upper middle element plus
     // the largest below it, times 0.5. It raises flags as it pleases and
     // checks none; they are cleared, as the binding leaves them.
@@ -3161,7 +3161,7 @@ typedef int64_t unique_i64xv __attribute__((vector_size(UNIQUE_SCAN_VECTOR_BYTES
 // mind; fewer elements than a step are read one at a time. The vectors are
 // loaded with memcpy, which the compiler turns into unaligned loads, and a
 // lane is chosen with a mask, which it turns into a select (bsl, vpblendvb).
-static HK_TARGET_KERNEL_LEVEL void unique_range(const int64_t *x, size_t n, int64_t *smallest, int64_t *largest) {
+static HK_TARGET_KERNEL_LEVEL void unique_range(const hk_any_i64 *x, size_t n, int64_t *smallest, int64_t *largest) {
     int64_t lo = x[0], hi = x[0];
     if (n >= UNIQUE_SCAN_STEP) {
         unique_i64xv low[UNIQUE_SCAN_VECTORS], high[UNIQUE_SCAN_VECTORS];
@@ -3196,6 +3196,26 @@ static HK_TARGET_KERNEL_LEVEL void unique_range(const int64_t *x, size_t n, int6
     *largest = hi;
 }
 
+// Reads the `n` int64 elements at `x`, n >= 1, for their smallest and
+// largest, with the lock released from HK_NOGIL_MIN_N elements. True when the
+// range between them is narrow (UNIQUE_FREE_SPAN): then `smallest` is the
+// first value of the range and `span` its number of values.
+static bool unique_narrow_range(const hk_any_i64 *x, npy_intp n, int64_t *smallest, npy_intp *span) {
+    int64_t largest;
+    {
+        HK_BEGIN_NOGIL(n)
+        unique_range(x, (size_t)n, smallest, &largest);
+        HK_END_NOGIL
+    }
+    // The width of the range less one, in unsigned arithmetic, where it
+    // cannot overflow: at most 2^64 - 1.
+    const uint64_t width = (uint64_t)largest - (uint64_t)*smallest;
+    const npy_intp limit = n > UNIQUE_FREE_SPAN ? n : UNIQUE_FREE_SPAN;
+    if (width >= (uint64_t)limit) return false;
+    *span = (npy_intp)width + 1;
+    return true;
+}
+
 // np.unique(x) for an int64 array `x`, of any shape and at least one element,
 // C-contiguous: the unique_i64 kernel. Returns a new reference, or NULL with
 // no exception set for a call that is NumPy's.
@@ -3216,19 +3236,10 @@ static HK_TARGET_KERNEL_LEVEL void unique_range(const int64_t *x, size_t n, int6
 // found, never make the kernel write outside its buffer.
 static HK_NOINLINE PyObject *unique_values(PyArrayObject *x) {
     const npy_intp n = PyArray_SIZE(x);
-    const int64_t *data = PyArray_DATA(x);
-    int64_t smallest, largest;
-    {
-        HK_BEGIN_NOGIL(n)
-        unique_range(data, (size_t)n, &smallest, &largest);
-        HK_END_NOGIL
-    }
-    // The width of the range less one, in unsigned arithmetic, where it
-    // cannot overflow: at most 2^64 - 1.
-    const uint64_t width = (uint64_t)largest - (uint64_t)smallest;
-    const npy_intp limit = n > UNIQUE_FREE_SPAN ? n : UNIQUE_FREE_SPAN;
-    if (width >= (uint64_t)limit) return NULL;
-    const npy_intp span = (npy_intp)width + 1;
+    const hk_any_i64 *data = PyArray_DATA(x);
+    int64_t smallest;
+    npy_intp span;
+    if (!unique_narrow_range(data, n, &smallest, &span)) return NULL;
 
     int64_t on_stack[UNIQUE_FREE_SPAN];
     int64_t *table = span <= UNIQUE_FREE_SPAN ? on_stack : malloc((size_t)span * sizeof(int64_t));
@@ -3236,7 +3247,8 @@ static HK_NOINLINE PyObject *unique_values(PyArrayObject *x) {
     npy_intp count;
     {
         HK_BEGIN_NOGIL(n)
-        count = (npy_intp)unique_i64(data, table, (size_t)n, smallest, (size_t)span);
+        // The kernel is assembly and reads any address (see hk_any_i64).
+        count = (npy_intp)unique_i64((const int64_t *)data, table, (size_t)n, smallest, (size_t)span);
         HK_END_NOGIL
     }
     PyObject *result = PyArray_SimpleNew(1, &count, PyArray_TYPE(x));
@@ -3250,18 +3262,167 @@ static HK_NOINLINE PyObject *unique_values(PyArrayObject *x) {
     return result;
 }
 
-// True when a flag of np.unique was not given or is False itself. Anything
-// else, 0 and None included, is NumPy's to interpret.
-static inline bool unique_flag_off(PyObject *flag) {
-    return flag == NULL || flag == Py_False;
+// The parts of np.unique's answer a call asks for beyond the distinct values,
+// by its flags return_index, return_inverse and return_counts.
+typedef struct {
+    // return_index=True: the first index of each distinct value.
+    bool index;
+    // return_inverse=True: each element's place among the distinct values.
+    bool inverse;
+    // return_counts=True: how many times each distinct value occurs.
+    bool counts;
+} unique_parts;
+
+// The index of the first element of each of the `count` distinct values, into
+// `first`: each element of the `n` at `x` in turn is given its rank by `rank`
+// (entry x - lo; -1 for a value absent), until every rank has been seen. A
+// loop of the binding's own rather than a kernel: on labels it stops after a
+// few elements, once each class has appeared, and reads the whole array only
+// when a value first appears at its end. Each element is tested against the
+// range and its rank against -1, so a thread that wrote the array since the
+// counts were taken can leave an entry at -1, never make the loop read or
+// write outside its buffers.
+static void unique_first(const hk_any_i64 *x, npy_intp n, const int64_t *rank, int64_t lo, npy_intp span,
+                         npy_intp *first, npy_intp count) {
+    for (npy_intp r = 0; r < count; r++) first[r] = -1;
+    npy_intp seen = 0;
+    for (npy_intp i = 0; i < n && seen < count; i++) {
+        const uint64_t offset = (uint64_t)x[i] - (uint64_t)lo;
+        if (offset >= (uint64_t)span) continue;
+        const int64_t r = rank[offset];
+        if (r >= 0 && first[r] < 0) {
+            first[r] = i;
+            seen++;
+        }
+    }
 }
 
-// np.unique(ar) for an int64 ndarray `ar` of at least one dimension and one
-// element, with return_index, return_inverse and return_counts absent or
-// False, axis absent or None, equal_nan absent or a bool (it means nothing
-// for integers), and sorted absent or True. The parameters are those of NumPy
-// 2.3 to 2.5: five by position, equal_nan and sorted by keyword only.
-// sorted=False is NumPy's: its order is that of NumPy's hash set.
+// Drops the references to the arrays of a tuple np.unique did not get to
+// return, any of which may be NULL, and clears the error a failed allocation
+// set: the call is then NumPy's.
+static void unique_drop(PyObject *values, PyObject *index, PyObject *inverse, PyObject *counts) {
+    Py_XDECREF(values);
+    Py_XDECREF(index);
+    Py_XDECREF(inverse);
+    Py_XDECREF(counts);
+    PyErr_Clear();
+}
+
+// np.unique(x, return_index=..., return_inverse=..., return_counts=...) for an
+// int64 array `x`, of any shape and at least one element, C-contiguous, with
+// at least one part asked for: the unique_counts_i64 kernel, and
+// unique_inverse_i64 for an inverse. Returns a new reference to the tuple
+// NumPy returns, or NULL with no exception set for a call that is NumPy's.
+//
+// For an integer array every NumPy release from 2.3 answers with a tuple: the
+// distinct values in ascending order, of the array's element type, then the
+// parts asked for, in the order index, inverse, counts. Each part is an
+// array of np.intp; the index and the counts have one element per distinct
+// value, and the inverse has the array's shape (_unique1d reshapes it to
+// `inverse_shape`, the shape of `ar`, when axis is None). The index is the
+// first occurrence: NumPy sorts with a stable mergesort when it is asked for.
+//
+// After the scan, a narrow range is counted by the kernel into a buffer of
+// one counter per value of the range, on the stack up to UNIQUE_FREE_SPAN
+// values. The counters that are not zero give the distinct values and their
+// counts; the buffer is then turned into the table of ranks that the inverse
+// kernel and the first-index loop read: each value's place among the
+// distinct ones, -1 for a value absent. np.intp is int64 on both platforms
+// the kernels are built for, so the kernels write the parts in place.
+//
+// The lock is released for the scan and the kernels from HK_NOGIL_MIN_N
+// elements. The kernels ignore elements outside the range they are given,
+// and the inverse kernel writes -1 for them, so a thread that writes the
+// array between the reads can change the answer, never make a kernel read or
+// write outside its buffers.
+static HK_NOINLINE PyObject *unique_with_parts(PyArrayObject *x, unique_parts parts) {
+    _Static_assert(sizeof(npy_intp) == sizeof(int64_t), "the kernels write np.intp as int64");
+    const npy_intp n = PyArray_SIZE(x);
+    const hk_any_i64 *data = PyArray_DATA(x);
+    int64_t lo;
+    npy_intp span;
+    if (!unique_narrow_range(data, n, &lo, &span)) return NULL;
+
+    int64_t on_stack[UNIQUE_FREE_SPAN];
+    int64_t *table = span <= UNIQUE_FREE_SPAN ? on_stack : malloc((size_t)span * sizeof(int64_t));
+    if (table == NULL) return NULL;
+    {
+        HK_BEGIN_NOGIL(n)
+        unique_counts_i64((const int64_t *)data, table, (size_t)n, lo, (size_t)span);
+        HK_END_NOGIL
+    }
+    npy_intp count = 0;
+    for (npy_intp j = 0; j < span; j++) count += table[j] != 0;
+
+    // The tuple's arrays: the values, then the parts asked for.
+    PyObject *values = PyArray_SimpleNew(1, &count, PyArray_TYPE(x));
+    PyObject *index = parts.index ? PyArray_SimpleNew(1, &count, NPY_INTP) : NULL;
+    PyObject *inverse = parts.inverse ? PyArray_SimpleNew(PyArray_NDIM(x), PyArray_DIMS(x), NPY_INTP) : NULL;
+    PyObject *counts = parts.counts ? PyArray_SimpleNew(1, &count, NPY_INTP) : NULL;
+    if (values == NULL || (parts.index && index == NULL) || (parts.inverse && inverse == NULL) ||
+        (parts.counts && counts == NULL)) {
+        if (table != on_stack) free(table);
+        unique_drop(values, index, inverse, counts);
+        return NULL;
+    }
+
+    // The values present and their counts, in ascending order, and the ranks.
+    int64_t *value_out = PyArray_DATA((PyArrayObject *)values);
+    npy_intp *count_out = counts != NULL ? PyArray_DATA((PyArrayObject *)counts) : NULL;
+    npy_intp rank = 0;
+    for (npy_intp j = 0; j < span; j++) {
+        if (table[j] == 0) {
+            table[j] = -1;
+            continue;
+        }
+        value_out[rank] = (int64_t)((uint64_t)lo + (uint64_t)j);
+        if (count_out != NULL) count_out[rank] = (npy_intp)table[j];
+        table[j] = rank++;
+    }
+    if (inverse != NULL || index != NULL) {
+        HK_BEGIN_NOGIL(n)
+        if (inverse != NULL) {
+            unique_inverse_i64((const int64_t *)data, table, PyArray_DATA((PyArrayObject *)inverse), (size_t)n, lo,
+                               (size_t)span);
+        }
+        if (index != NULL) unique_first(data, n, table, lo, span, PyArray_DATA((PyArrayObject *)index), count);
+        HK_END_NOGIL
+    }
+    if (table != on_stack) free(table);
+
+    PyObject *result = PyTuple_New(1 + parts.index + parts.inverse + parts.counts);
+    if (result == NULL) {
+        unique_drop(values, index, inverse, counts);
+        return NULL;
+    }
+    // PyTuple_SET_ITEM steals each reference.
+    Py_ssize_t slot = 0;
+    PyTuple_SET_ITEM(result, slot++, values);
+    if (index != NULL) PyTuple_SET_ITEM(result, slot++, index);
+    if (inverse != NULL) PyTuple_SET_ITEM(result, slot++, inverse);
+    if (counts != NULL) PyTuple_SET_ITEM(result, slot++, counts);
+    hk_take(HK_UNIQUE_COUNTS_I64);
+    if (inverse != NULL) hk_take(HK_UNIQUE_INVERSE_I64);
+    return result;
+}
+
+// Reads a flag of np.unique into `on`. True when it was not given or is True
+// or False itself; anything else, 0 and None included, is NumPy's to
+// interpret.
+static inline bool unique_flag(PyObject *flag, bool *on) {
+    *on = flag == Py_True;
+    return flag == NULL || flag == Py_False || flag == Py_True;
+}
+
+// np.unique(ar, ...) for an int64 ndarray `ar` of at least one dimension and
+// one element, with return_index, return_inverse and return_counts each
+// absent, True or False, axis absent or None, equal_nan absent or a bool (it
+// means nothing for integers), and sorted absent or True. The parameters are
+// those of NumPy 2.3 to 2.5: five by position, equal_nan and sorted by
+// keyword only. sorted=False is NumPy's: for the plain call its order is that
+// of NumPy's hash set. np.unique_counts, np.unique_inverse and np.unique_all
+// call np.unique by name with flags of True and False, so they arrive here
+// too and build their named tuples from what is returned.
 //
 // An array of any layout is taken: one that is not C-contiguous is copied in
 // C order first, as NumPy's own flatten() copies every array.
@@ -3280,19 +3441,22 @@ static HK_NOINLINE PyObject *try_unique(PyObject *const *args, Py_ssize_t nargs,
     if (PyArray_TYPE(x) != NPY_INT64 || !PyArray_ISNOTSWAPPED(x) || PyArray_NDIM(x) < 1 || PyArray_SIZE(x) < 1) {
         return NULL;
     }
-    if (!unique_flag_off(bound[RETURN_INDEX]) || !unique_flag_off(bound[RETURN_INVERSE]) ||
-        !unique_flag_off(bound[RETURN_COUNTS]) || !hk_is_absent(bound[AXIS])) {
+    unique_parts parts;
+    if (!unique_flag(bound[RETURN_INDEX], &parts.index) || !unique_flag(bound[RETURN_INVERSE], &parts.inverse) ||
+        !unique_flag(bound[RETURN_COUNTS], &parts.counts) || !hk_is_absent(bound[AXIS])) {
         return NULL;
     }
     if (bound[EQUAL_NAN] != NULL && !PyBool_Check(bound[EQUAL_NAN])) return NULL;
     if (bound[SORTED] != NULL && bound[SORTED] != Py_True) return NULL;
-    if (PyArray_IS_C_CONTIGUOUS(x)) return unique_values(x);
+    const bool plain = !parts.index && !parts.inverse && !parts.counts;
+    if (PyArray_IS_C_CONTIGUOUS(x)) return plain ? unique_values(x) : unique_with_parts(x, parts);
+    // The copy keeps the array's shape, which the inverse takes.
     PyObject *copy = PyArray_NewCopy(x, NPY_CORDER);
     if (copy == NULL) {
         PyErr_Clear();
         return NULL;
     }
-    PyObject *result = unique_values((PyArrayObject *)copy);
+    PyObject *result = plain ? unique_values((PyArrayObject *)copy) : unique_with_parts((PyArrayObject *)copy, parts);
     Py_DECREF(copy);
     return result;
 }
@@ -3309,13 +3473,16 @@ static PyObject *call_unique(HK_VECTORCALL_PARAMETERS) {
 // -------------------------------------------------------------------- sort
 
 // np.sort(m, axis=1) on a matrix of a few columns: the rows sorted into a new
-// matrix (hk_try_sort_rows), in one pass from the caller's array. NumPy's own
-// np.sort copies the array and calls the copy's sort method, which the method
-// hook would also take; this saves the copy and the Python wrapper. The
-// parameters are a, axis, kind, order and, by keyword only, stable; `axis`
-// absent is NumPy's default, -1. Anything else, `descending` among it, goes
-// to NumPy uncounted: NumPy's wrapper reaches the method hook, which counts
-// it there once.
+// matrix (hk_try_sort_rows), in one pass from the caller's array; and
+// np.sort(x, kind='stable') on a one-dimensional float64, int64 or uint64
+// array: the argsort kernels (hk_try_sort_stable), with the elements gathered
+// from the binding's copy into the result. NumPy's own np.sort copies the
+// array and calls the copy's sort method, which the method hook would also
+// take; this saves the copy and the Python wrapper. The parameters are a,
+// axis, kind, order and, by keyword only, stable; `axis` absent is NumPy's
+// default, -1. Anything else, `descending` among it, goes to NumPy
+// uncounted: NumPy's wrapper reaches the method hook, which counts it there
+// once.
 static HK_NOINLINE PyObject *try_sort(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     enum { A, AXIS, KIND, ORDER, STABLE, PARAMETERS };
     static const char *const names[PARAMETERS] = {"a", "axis", "kind", "order", "stable"};
@@ -3323,18 +3490,30 @@ static HK_NOINLINE PyObject *try_sort(PyObject *const *args, Py_ssize_t nargs, P
     enum { POSITIONAL = 4 };
     PyObject *bound[PARAMETERS];
     if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, POSITIONAL, bound)) return NULL;
-    NPY_SORTKIND kind;
-    if (bound[A] == NULL || !hk_sort_rows_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE], &kind)) {
-        return NULL;
+    if (bound[A] == NULL) return NULL;
+    PyArrayObject *a = (PyArrayObject *)bound[A];
+    if (PyArray_NDIM(a) == 1) {
+        const hk_sort_keys keys = hk_sort_keys_of(PyArray_TYPE(a));
+        if (keys == HK_KEYS_NONE || !PyArray_ISNOTSWAPPED(a) ||
+            !hk_stable_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE])) {
+            return NULL;
+        }
+        return hk_try_sort_stable(a, keys);
     }
+    NPY_SORTKIND kind;
+    if (!hk_sort_rows_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE], &kind)) return NULL;
     return hk_try_sort_rows(bound[A], kind);
 }
 
 // The array is tested before the arguments are bound: a call on anything but
-// a plain two-dimensional array goes on at the first test.
+// a plain two-dimensional array, or a plain one-dimensional one long enough
+// for the kernels, goes on at the first tests.
 static PyObject *call_sort(HK_VECTORCALL_PARAMETERS) {
     const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
-    if (nargs >= 1 && hk_is_plain_array(args[0]) && PyArray_NDIM((PyArrayObject *)args[0]) == 2) {
+    if (nargs >= 1 && hk_is_plain_array(args[0]) &&
+        (PyArray_NDIM((PyArrayObject *)args[0]) == 2 ||
+         (PyArray_NDIM((PyArrayObject *)args[0]) == 1 &&
+          PyArray_SIZE((PyArrayObject *)args[0]) >= HK_SORT_STABLE_MIN_N))) {
         PyObject *result = try_sort(args, nargs, kwnames);
         if (result != NULL) return result;
     }

@@ -22,6 +22,7 @@ import gc
 import itertools
 import platform
 import subprocess
+import tracemalloc
 import warnings
 from typing import Any, Iterator
 
@@ -320,6 +321,31 @@ def test_a_layout_the_kernels_do_not_read_is_left_to_numpy():
     for expected, got in cases:
         assert laid_the_same(expected, got.gather())
     assert calls() == 0 and fuse.STATS.declined == len(cases)
+
+
+def test_a_fused_run_lets_go_of_each_value_when_its_last_reader_has_been_computed():
+    """Running totals left to NumPy between kernel calls hold one or two arrays at a time, not one per call."""
+    (data,) = arrays(1, (100_000,))
+    steps = 10
+
+    def program(np: Any, x: Any) -> Any:
+        """A running total, then arithmetic a kernel computes, ten times over."""
+        x = np.asarray(x)
+        for _ in range(steps):
+            x = np.cumsum(x) * 1.5 + 0.25
+        return x
+
+    result = program(lazy, data)
+    gc.collect()
+    tracemalloc.start()
+    try:
+        got = result.gather()
+        # NumPy reports the memory of its arrays to `tracemalloc`; the kernels' results are NumPy's arrays.
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert same(program(numpy, data), got) and calls() > 0
+    assert peak < 2.5 * data.nbytes, peak / data.nbytes
 
 
 def laid_the_same(expected: numpy.ndarray, got: Any) -> bool:

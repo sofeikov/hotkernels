@@ -1,4 +1,6 @@
-// Type-slot hook: the `argmax` and `argmin` functions a NumPy type holds.
+// Type-slot hook: the `argmax` and `argmin` functions a NumPy type holds,
+// and its `argsort` function for the stable kind, which np.lexsort calls
+// (below, after the argmax slots).
 //
 // NumPy keeps, per element type, a table of C functions (PyArray_ArrFuncs).
 // Every route to argmax ends in its `argmax` entry: `np.argmax(x)`,
@@ -101,10 +103,104 @@ static int slot_remove(int index) {
     return 1;
 }
 
+// ------------------------------------------------------------ argsort slots
+//
+// The same table holds, per element type, an `argsort` function for each sort
+// kind. NumPy 2.5 sorts through method objects of its own and reads the
+// stable kind's entry in one place only: np.lexsort, once for each key,
+// last key last (see docs/sort-design.md). It hands the function the key's
+// elements, `n` contiguous, aligned and in native byte order (copied first
+// when the key was not), and an array of `n` indices that the function sorts
+// stably by the elements they point at. For the first key the indices are
+// 0, 1, 2, ...; for every later one they are the order the keys before it
+// left. hk_lexsort_key does that with the argsort kernels.
+//
+// NumPy 2.3 also reads the entry for every stable argsort, so there the hook
+// takes the stable argsorts the method hook does not (along an axis of a
+// matrix, for example), and counts them here.
+//
+// np.lexsort releases the interpreter lock around the sorts for these types,
+// and the function runs without it. A key that is not taken goes to NumPy's
+// own function, counted as left to NumPy once per key, as the kernel is
+// counted once per key it sorts by.
+
+// One hooked argsort slot.
+typedef struct {
+    // NumPy type number of the element type whose table is changed.
+    int type_num;
+    // The binding's function for this slot.
+    PyArray_ArgSortFunc *wrapper;
+    // NumPy's own function, kept while the hook is applied.
+    PyArray_ArgSortFunc *original;
+} hk_argsort_slot;
+
+static hk_argsort_slot argsort_slots[5];
+
+#define HK_ARGSORT_SLOT_FUNCTION(function, index, keys, kernel_id)                       \
+    static int function(void *v, npy_intp *tosort, npy_intp n, void *array) {           \
+        if (!hk_lexsort_key(keys, v, tosort, n)) {                                       \
+            hk_pass(HK_OP_LEXSORT);                                                      \
+            return argsort_slots[index].original(v, tosort, n, array);                   \
+        }                                                                                \
+        hk_take(kernel_id);                                                              \
+        return 0;                                                                        \
+    }
+
+HK_ARGSORT_SLOT_FUNCTION(slot_argsort_f64, 0, HK_KEYS_F64, HK_LEXSORT_F64)
+HK_ARGSORT_SLOT_FUNCTION(slot_argsort_long, 1, HK_KEYS_I64, HK_LEXSORT_I64)
+HK_ARGSORT_SLOT_FUNCTION(slot_argsort_ulong, 2, HK_KEYS_U64, HK_LEXSORT_U64)
+HK_ARGSORT_SLOT_FUNCTION(slot_argsort_longlong, 3, HK_KEYS_I64, HK_LEXSORT_I64)
+HK_ARGSORT_SLOT_FUNCTION(slot_argsort_ulonglong, 4, HK_KEYS_U64, HK_LEXSORT_U64)
+
+// C's `long` and `long long` are two NumPy types, each with its own table;
+// both are 64 bits on the platforms the binding is built for.
+_Static_assert(NPY_SIZEOF_LONG == 8 && NPY_SIZEOF_LONGLONG == 8, "the argsort kernels sort 64-bit integers");
+
+static hk_argsort_slot argsort_slots[5] = {
+    {NPY_DOUBLE, slot_argsort_f64, NULL},
+    {NPY_LONG, slot_argsort_long, NULL},
+    {NPY_ULONG, slot_argsort_ulong, NULL},
+    {NPY_LONGLONG, slot_argsort_longlong, NULL},
+    {NPY_ULONGLONG, slot_argsort_ulonglong, NULL},
+};
+
+// Return the address of the stable kind's argsort entry for argsort slot `index`.
+static PyArray_ArgSortFunc **argsort_slot_entry(int index) {
+    PyArray_Descr *descr = PyArray_DescrFromType(argsort_slots[index].type_num);
+    PyArray_ArrFuncs *functions = PyDataType_GetArrFuncs(descr);
+    Py_DECREF(descr);
+    return &functions->argsort[NPY_STABLESORT];
+}
+
+// Point the argsort slot at the binding. See hk_hook.apply.
+static int argsort_slot_apply(int index) {
+    PyArray_ArgSortFunc **entry = argsort_slot_entry(index);
+    if (*entry == NULL) {
+        PyErr_SetString(PyExc_RuntimeError, "the NumPy type has no stable argsort function");
+        return -1;
+    }
+    argsort_slots[index].original = *entry;
+    *entry = argsort_slots[index].wrapper;
+    return 0;
+}
+
+// Put NumPy's argsort function back. See hk_hook.remove.
+static int argsort_slot_remove(int index) {
+    PyArray_ArgSortFunc **entry = argsort_slot_entry(index);
+    if (*entry != argsort_slots[index].wrapper) return 0;
+    *entry = argsort_slots[index].original;
+    return 1;
+}
+
 hk_hook hk_slot_hooks[] = {
     {"slot.argmax.f32", slot_apply, slot_remove, 0, false},
     {"slot.argmax.f64", slot_apply, slot_remove, 1, false},
     {"slot.argmin.f32", slot_apply, slot_remove, 2, false},
     {"slot.argmin.f64", slot_apply, slot_remove, 3, false},
+    {"slot.argsort.f64", argsort_slot_apply, argsort_slot_remove, 0, false},
+    {"slot.argsort.i64", argsort_slot_apply, argsort_slot_remove, 1, false},
+    {"slot.argsort.u64", argsort_slot_apply, argsort_slot_remove, 2, false},
+    {"slot.argsort.longlong", argsort_slot_apply, argsort_slot_remove, 3, false},
+    {"slot.argsort.ulonglong", argsort_slot_apply, argsort_slot_remove, 4, false},
     {NULL, NULL, NULL, 0, false},
 };
