@@ -17,6 +17,7 @@ This design gives each equation a name and one record, checks every record the s
 - **A law that changes an instruction or a pass over memory names its limit.** A law that computes the same instruction NumPy does needs none. This is the one thing deforestation in GHC lacks and the layer has, and the registry makes it a rule. See [Limits](#limits).
 - **No speed is expected from this.** What any further fusion could remove is under half a percent of the run for twenty-one of the corpus's twenty-six programs ([lazy-fusion-design.md](lazy-fusion-design.md#how-far-any-fusion-could-go)). What this gives is one place where the layer's claim to NumPy's bits is stated and checked, and a way to add a law without touching three files.
 - **Rewriting a tree is designed and not built.** Three new equations had NumPy's bits on the M1 Pro. The one that could gain time, a division by a power of two made as a product, would be the first law to compute another instruction than NumPy's, and whether the layer may do that is the user's decision. See [Laws on a whole tree](#laws-on-a-whole-tree) and [Open](#open).
+- **Seven laws the literature has and the layer does not were tried, and none is kept.** A tool counts what each could take of thirty-seven programs at most: two occur in none, four are under 5% of one program, and the one worth building, an intermediate read twice computed inside the expression that reads it, was built, gave NumPy's bits and ran slower on all three programs it applied to. See [The seven, tried](#the-seven-tried).
 - **A loop generated for each expression is not proposed.** It is what stream fusion would be here, and it was measured: slower than the kernels' programs on the equation of state, level elsewhere. See [What is not proposed](#what-is-not-proposed).
 
 ## What deforestation is, and what of it applies
@@ -296,7 +297,7 @@ None of the three is proposed. Whether a program of the corpus writes any of the
 
 ## Laws the theory has and the layer does not
 
-The laws above are the ones the layer needed. The literature has more, and this is the answer to which of them would be worth having, by the theory alone. None is built and none was measured, so each is a candidate for the rule of [Limits](#limits): its check, its share of the corpus, and a timing.
+The laws above are the ones the layer needed. The literature has more, and this is the answer to which of them would be worth having, by the theory alone. Each was then put through the rule of [Limits](#limits), its check, its share of the programs' time and a timing, and none is kept: [The seven, tried](#the-seven-tried).
 
 | Law | In the literature | Here | The bits | What it needs |
 |---|---|---|---|---|
@@ -309,6 +310,82 @@ The laws above are the ones the layer needed. The literature has more, and this 
 | **A selection made first.** `np.where(c, f(a), f(b)) = f(np.where(c, a, b))` | True of any function that is applied to one element at a time | One call of `f` in place of two | The values are NumPy's; the warnings are not, as above | The same condition |
 
 Three laws of the theory are false in floating point and belong with the rejected ones: a sum of sums regrouped, `sum(a + b) = sum(a) + sum(b)`; a factor taken out of a sum, `s * sum(x) = sum(s * x)`; and any other of the promotion laws that let a reduction be split and regrouped [[18]](#ref-18). They are what makes fusion of reductions powerful on integers and unusable here.
+
+## The seven, tried
+
+Each of the seven laws above was taken through the rule of [Limits](#limits): its check, its share of the programs' time, and a timing of the layer with it where the share warranted building it. One was built and timed. None is kept. Everything here is from an Apple M1 Pro with NumPy 2.5.5, and the programs are the twenty-seven of the corpus and the ten of other codebases, at their large size.
+
+### What each could take at most
+
+[`programs/candidates.py`](../prototypes/lazy/programs/candidates.py) runs each program lazily, one node at a time with every call timed, and looks at the nodes of each computation for the shape each law applies to. The time NumPy spends on the passes a law would fuse or leave out is counted under the law. It is a ceiling: the whole of each such pass, as if removing it cost nothing.
+
+`uv run --group apps --group workloads --group codebases python -m prototypes.lazy.programs.candidates --size large`, and the same with `--program codebases`:
+
+| Law | Where it is met most, as a share of the program's computing time | In how many of the 37 programs it is over 1% |
+|---|---|---|
+| Two readers of one producer | `veros_eos` 24.4%, the particle filter 7.9%, `hdiff` 5.6%, `veros_tke` 4.3%, Black-Scholes 4.1%, the transformer block 3.9%, Astropy's models 3.3% | 11 |
+| A constant array is a number | prysm's Zernike polynomials 4.7%, the recurrent network 1.8%, the fractal flame 1.2% | 3 |
+| An index is a producer | The particle filter 0.6% | 0 |
+| Only what is asked for is computed | Matplotlib's hillshade 3.2%, the perceptron 1.4% | 2 |
+| A map into a scan | Nowhere | 0 |
+| A fold along an axis | SALib's Sobol analysis 4.7% | 1 |
+| A selection made first | Nowhere | 0 |
+
+- **Two of the seven occur in no program.** No program takes a running total of an expression, and none selects between two results of one function.
+- **Four have a ceiling under 5% of one program.** A ceiling is not a gain: a constant read as a number saves the reading of one of an operation's two arrays, not the operation.
+- **One is worth building by this table,** a producer with two readers.
+
+### Whether each would give NumPy's bits
+
+Each equation was run in plain NumPy on arrays of 1 to 100,000 elements, a tenth of them zeros of both signs, infinities, NaN, the largest numbers and denormals, and compared bit for bit. The script is not in the repository.
+
+| Law | What was compared | Result |
+|---|---|---|
+| A constant array is a number | `a * np.full(n, s)`, `a + np.full(n, s)` and `np.full(n, s) / a` with the same on the number `s`, at six values of `s` | The same bits, 48 of 48 |
+| An index is a producer | `np.arange(n) * dx` and `np.arange(n) + a` with the index made a float one at a time; `np.linspace` with `np.arange(n) * step + start` and its last element set to the stop | The same bits. `np.linspace` is that formula, on the lengths tried |
+| Only what is asked for is computed | `(a + b * a)[i]` with `a[i] + b[i] * a[i]`, for positions, a mask and a slice with a step | The same bits. The warnings differ: `(a * 10.0)[1]` warns of an overflow at another element, and `a[1] * 10.0` does not |
+| A map into a scan | `np.cumsum(a * b)` with the products added one at a time from the left | The same bits |
+| A fold along an axis | `x.sum(axis=0)` with the rows added in turn; `x.sum(axis=-1)` with each row's own `sum()`, and with each row added from the left | Along axis 0, the rows added in turn. Along the last axis, each row's own sum, which is pairwise: adding from the left differs for rows of 200 and more |
+| A selection made first | `np.where(c, np.sqrt(a), np.sqrt(b))` with `np.sqrt(np.where(c, a, b))`, and the same for a product | The same bits. The warnings differ, as above |
+
+So all six equations hold for the values, and two of them only where nothing is reported under the line's `np.errstate`, as the table of the section above said.
+
+### Two readers of one producer, built and timed
+
+It was built as a pass in Python after the expressions are read, so for both readers.
+
+- **What it did.** An expression that reads an array made by another expression, or by one operation, of the same shape, more than once and with no other reader, took the other inside it: its term under each place it was read. The tree is then no tree, and the tiling and the program were made to take that: a tile that several tiles read was written once, into a buffer kept until the last step that reads it.
+- **What it needed beside.** A count of the nodes read twice and held by nothing, taken before the expressions are read. A bound on the tree's length along its paths, since whatever walks a tree walks a shared term once for each reader. And a rule that a shared term a NumPy call reads stays an array.
+- **It was right.** The whole of `tests/` passed with it on, with both readers and the corpus's programs, but for one test that counts kernel calls, which had one more.
+
+Fused under `hotkernels.install()`, the law off and on in turn, the quickest of 21 runs, milliseconds:
+
+| Program | Off | On | On, only where every array lies in one run | Intermediates put inside |
+|---|---|---|---|---|
+| `veros_eos` | 74.2 | 80.2, 0.93x | 79.3, 0.94x | 14 |
+| `veros_tke` | 86.5 | 97.7, 0.89x | 87.3, with 2 of the 9 | 9 |
+| `hdiff` | 29.7 | 38.3, 0.78x | 29.8, with none | 2 |
+
+- **On the equation of state the computing is 3% sooner and the run 7% later.** Computing takes 71.6 ms where it took 73.7 ms. The pass takes 7 ms a run, in Python, and unlike a plan it is not remembered by the shape of what it read.
+- **On slices it loses.** The two stencil programs read slices of grids, which are walked a row at a time or gathered. A longer program makes each such walk longer, and the pass saved less than that cost. Limited to arrays that lie in one run, the law leaves them as they were, and then applies to one program.
+- **It costs every program.** Counting the nodes read twice is a walk of the computation in Python, where the readers' own count is in C: planning the cavity flow went from 2.8 ms to 4.7 ms a run, with nothing to share.
+- **The ceiling was far from the gain.** 24% of the equation of state's time is in passes that write an array read twice, and fusing the ones the pass could reach took 3% off its computing. The ceiling counts the whole of each such pass, of which only the writing of the array and the reading of it back are saved; it counts an intermediate that two expressions read, which would need a program with two results and was not tried; and the particle filter's 7.9% is one array whose second reader is a matrix product, for which it has to be an array.
+
+It is not in the code, as nothing is that was built on this layer and did not gain ([lazy-fusion-design.md](lazy-fusion-design.md#what-was-built-on-it-and-did-not-gain)). What would make it worth having, the count handed over by the C core and the pass remembered, is [issue 389](https://github.com/sofeikov/hotkernels/issues/389); by the figures above it would then be worth about 3% of one program.
+
+### Kept or discarded
+
+| Law | Verdict | Why |
+|---|---|---|
+| Two readers of one producer | Discarded as built; parked in issue 389 | Built, right, and slower on all three programs it applied to. With its cost taken out, 3% of one program |
+| A constant array is a number | Discarded, not built | At most 4.7% of one program as a ceiling, and half of that at best: `x * np.full(n, s)` takes 2.05 times `x * s` on a million elements and 0.88 times on 4,096, where both are in the cache. It needs the layer to know that an array is still constant after every write into it |
+| An index is a producer | Discarded, not built | Under 1% of any program. It needs kernels that count |
+| Only what is asked for is computed | Discarded, not built | Over 1% of two programs, and usable only where nothing is reported, since NumPy's warnings are for every element |
+| A map into a scan | Discarded, not built | No program writes it |
+| A fold along an axis | Discarded, not built | One program, 4.7% as a ceiling. NumPy's order along the last axis is pairwise for each row, so it would need a kernel that walks NumPy's tree for every row |
+| A selection made first | Discarded, not built | No program writes it, and NumPy's warnings are for both results |
+
+The tool stays, since it is what says whether a law is worth writing, and it is what a new program would be run through first.
 
 ## What is not proposed
 

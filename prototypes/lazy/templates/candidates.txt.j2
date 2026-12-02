@@ -1,0 +1,24 @@
+{# What `python -m prototypes.lazy.programs.candidates` prints: for each program, the most each law the layer does not have could take of its computing time. #}
+{% set name_width = 18 %}
+{% set cell_width = 15 %}
+What each law the layer does not have could take at most ({{ size }} size; milliseconds, and share of the program's computing time)
+
+{{ "program".ljust(name_width) }} {{ "%9s"|format("ms") }}{% for candidate in candidates %} {{ candidate.rjust(cell_width) }}{% endfor %}
+
+{% for each in found %}
+{{ each.name.ljust(name_width) }} {{ "%9.1f"|format(each.total_ns / ns_per_ms) }}{% for candidate in candidates %} {{ ("%.2f %4.1f%%"|format(each.stakes[candidate].ns / ns_per_ms, each.share(candidate))).rjust(cell_width) }}{% endfor %}
+
+{% endfor %}
+
+A ceiling: the whole time of every pass a law could fuse or leave out, as if doing so cost nothing.
+
+Where each law was met most
+{% for candidate in candidates %}
+
+{{ candidate }}
+{% for place, ns in places[candidate] %}
+  {{ "%8.2f ms  %s"|format(ns / ns_per_ms, place) }}
+{% else %}
+  nowhere
+{% endfor %}
+{% endfor %}

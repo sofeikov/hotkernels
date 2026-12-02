@@ -34,6 +34,7 @@ import pytest
 
 from judge import cases
 from prototypes.lazy import LazyArray, array, evaluate, fuse, get_lazy, laws
+from prototypes.lazy.programs import candidates, corpus
 
 # Seed of every random array in these tests.
 SEED = 0
@@ -464,6 +465,45 @@ def test_a_record_that_cannot_be_checked_is_refused():
         laws._checked((sided, laws.Law(name="again", kind=laws.Kind.READING, statement="", condition="",
                                        written=sided.written, computed=sided.computed, arrays=2,
                                        table=sided.table, entries=sided.entries, unlimited=sided.unlimited)))
+
+
+# The shape of the arrays of the program below: rows longer than the layer adds from the left.
+MINED_SHAPE = (40, 50)
+
+
+def _every_candidate(np: Any, inputs: tuple) -> tuple:
+    """Write one line for each law the layer does not have, as a program of the corpus is written.
+
+    Args:
+        np: The `numpy` module or a stand-in for it.
+        inputs: Four arrays of `MINED_SHAPE`.
+
+    Returns:
+        The seven results, in the order of `candidates.Candidate`.
+    """
+    a, b, c, d = (np.asarray(each) for each in inputs)
+    product = a * b
+    twice = (product + c) * (product - d)
+    constant = a * np.full(MINED_SHAPE, 0.5) + b
+    index = np.arange(MINED_SHAPE[-1]) * 0.1 + a
+    demand = (a + b * c)[3]
+    scan = np.cumsum(a * b + c, axis=1)
+    fold = np.sum(a * b + c, axis=0)
+    select = np.where(a > 0, np.sqrt(np.abs(b) + 1.0), np.sqrt(np.abs(c) + 1.0))
+    return twice, constant, index, demand, scan, fold, select
+
+
+def test_the_miner_of_candidates_meets_each_law_where_a_program_writes_its_shape():
+    """`programs/candidates.py` counts a pass under each law the layer does not have, in a program with all seven."""
+    rng = numpy.random.default_rng(SEED)
+    program = corpus.Program("every_candidate", "one line for each law", "tests/test_lazy_laws.py",
+                             lambda size: tuple(rng.standard_normal(MINED_SHAPE) for _ in range(4)), _every_candidate,
+                             {corpus.SMALL: "40 x 50", corpus.LARGE: "40 x 50"})
+    found = candidates.stakes_of(program, corpus.SMALL)
+    assert {candidate: stake.count for candidate, stake in found.stakes.items()} == dict.fromkeys(candidates.Candidate, 1)
+    assert all(0.0 < found.share(candidate) < 100.0 for candidate in candidates.Candidate)
+    text = candidates.render([found], corpus.SMALL)
+    assert all(candidate in text for candidate in candidates.Candidate)
 
 
 def test_the_listing_names_every_law():

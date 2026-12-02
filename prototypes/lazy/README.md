@@ -46,7 +46,7 @@ Try it from the repository's root with `uv run python`.
 | [_fused.c](_fused.c), [build_fused.py](build_fused.py) | The run of an expression's kernel calls, block by block, on arrays of any shape, in C, and the command that builds it with the kernels |
 | [kernels/](kernels) | The fused kernels, one directory each, checked by the judge as the kernels of `kernels/` are |
 | [make_kernel.py](make_kernel.py) | Writes a kernel from the name of its shape: the spec, the C reference, and the NEON and AVX2 assembly |
-| [programs/](programs) | A linear regression and a transformer block, each run both ways by the tests; a regression that gathers as it goes; `pages.py`, which writes the page of all three; and `build_time.py`, which times how long their graphs take to write. For fusion: `corpus.py`, twenty-seven programs that run with NumPy or with the stand-in (all but `monitor`, which gathers as it goes, run both ways and are timed), three of them copied into `vendor/` and the rest the examples here and the applications and workloads of `delivery/`; `mine.py`, which ranks the shapes of expression in them; `fusion_time.py`, which times each four ways; and `limit.py`, which measures what part of each program's time no fusion could remove, what the fused run leaves above it by kind of operation, and what the calls NumPy still makes in the fused run could at most lose. `codebases.py`, ten more programs that are the NumPy code of other projects (Matplotlib, pvlib, scikit-image, scikit-learn, SALib, prysm, Astropy, python_speech_features, and two copied into `vendor/`), which the same tools run by name |
+| [programs/](programs) | A linear regression and a transformer block, each run both ways by the tests; a regression that gathers as it goes; `pages.py`, which writes the page of all three; and `build_time.py`, which times how long their graphs take to write. For fusion: `corpus.py`, twenty-seven programs that run with NumPy or with the stand-in (all but `monitor`, which gathers as it goes, run both ways and are timed), three of them copied into `vendor/` and the rest the examples here and the applications and workloads of `delivery/`; `mine.py`, which ranks the shapes of expression in them; `candidates.py`, which counts for each law the layer does not have the time of the passes it could remove; `fusion_time.py`, which times each four ways; and `limit.py`, which measures what part of each program's time no fusion could remove, what the fused run leaves above it by kind of operation, and what the calls NumPy still makes in the fused run could at most lose. `codebases.py`, ten more programs that are the NumPy code of other projects (Matplotlib, pvlib, scikit-image, scikit-learn, SALib, prysm, Astropy, python_speech_features, and two copied into `vendor/`), which the same tools run by name |
 
 ## Looking at its graphs
 
@@ -120,7 +120,7 @@ fuse.disable()
 
 - **Every equation fusion relies on is a named law,** in [laws.py](laws.py): that `x ** 2` is one multiplication, that the operands of a sum may change places, that an intermediate read once need not be written. `fuse.laws_of(node)` names the laws a node is read by, and `uv run python -m prototypes.lazy.laws` lists them all with which hold on this machine. The equations that would not give NumPy's bits are records there too ([docs/lazy-laws-design.md](../../docs/lazy-laws-design.md)).
 
-Four tools, needing `--group apps --group workloads` for the programs that call a library:
+Five tools, needing `--group apps --group workloads` for the programs that call a library:
 
 ```bash
 uv run --group apps --group workloads python -m prototypes.lazy.programs.mine --size large          # which shapes occur, and what they cost
@@ -129,6 +129,7 @@ uv run --group apps --group workloads python -m prototypes.lazy.programs.fusion_
 uv run --group apps --group workloads python -m prototypes.lazy.programs.limit --size large         # each program: what no fusion could remove, what is left, and what of the fused run could still go
 uv run python -m prototypes.lazy.make_kernel "sub(V0,mul(S0,V1))"                                   # write the kernel of a shape
 uv run python -m prototypes.lazy.laws                                                               # the laws of fusion, and which hold on this machine
+uv run --group apps --group workloads python -m prototypes.lazy.programs.candidates --size large    # what each law the layer does not have could take of each program, at most
 uv run --group apps --group codebases python -m prototypes.lazy.programs.fusion_time --program codebases   # the ten programs of other codebases
 ```
 
