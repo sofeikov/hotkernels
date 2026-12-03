@@ -39,12 +39,24 @@
 # in a counter that is never added. The 32-bit counters cannot overflow:
 # the window is for n below 2^32.
 #
-# The window is base 0 when span <= WINDOW. Otherwise the first SAMPLE_W
-# elements are read: if all are inside the range and less than WINDOW
-# apart, the window is centred on them (base is the smallest less half the
-# values of the window they leave free), moved up to 0 or down to
-# span - WINDOW if it is past either, so that it starts and ends inside the
-# range and still holds them all. Otherwise no window.
+# The narrow window, of NARROW values, is the first accumulator alone: five
+# vector instructions per four elements where the wide window takes eight.
+# A chunk that misses it is counted again in the wide window, which holds
+# the narrow one (and, with a range above WINDOW, four values either side of
+# it where the range allows: the narrow counters are added to counts first,
+# since base moves), and the rest of the array goes on in the wide window.
+# When lo + base is 0, as for labels from zero, e is the element itself,
+# and a copy of each loop without the subtraction is taken.
+#
+# Placing the window. When span <= WINDOW base is 0, and the window is the
+# narrow one if the first SAMPLE_W elements are all below lo + NARROW, the
+# wide one otherwise. With a wider range the first SAMPLE_W elements are
+# read: if all are inside the range and less than WINDOW apart, the window
+# is centred on them (base is the smallest less half the values of the
+# window they leave free), moved up to 0 or down to span less its values if
+# it is past either, so that it starts and ends inside the range and still
+# holds them all; it is the narrow window for a sample less than
+# NARROW_SAMPLE apart. Otherwise no window.
 #
 # Without the window, one counter is loaded, incremented and stored per
 # element, and an element that repeats the one before it has to wait for

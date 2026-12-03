@@ -34,7 +34,7 @@ What the compiler does with `naive.c` (clang 21, `-O3 -march=native`): `memset`,
 - **check:** pass
 - **compare:** significantly slower, 0.997x [0.995 – 0.999]
 - **Kept:** no
-- **Notes:** the 16 elements with the range of 256 gained, 1.22x and 1.08x (17.1 ns against 20.5 for binary labels), and 64 and 256 elements lost more, 0.87x to 0.95x: the string store leaves the counters in a state the window's first stores to them, at the end, pay for.
+- **Notes:** the 16 elements with the range of 256 gained, 1.22x and 1.08x (17.1 ns against 20.5 for binary labels), and 64 and 256 elements lost more, 0.87x to 0.95x, for a reason not looked into.
 
 ## 5. Place the window on 16 elements, centred on them
 
