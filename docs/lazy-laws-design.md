@@ -17,6 +17,7 @@ This design gives each equation a name and one record, checks every record the s
 - **A law that changes an instruction or a pass over memory names its limit.** A law that computes the same instruction NumPy does needs none. This is the one thing deforestation in GHC lacks and the layer has, and the registry makes it a rule. See [Limits](#limits).
 - **No speed is expected from this.** What any further fusion could remove is under half a percent of the run for twenty-one of the corpus's twenty-six programs ([lazy-fusion-design.md](lazy-fusion-design.md#how-far-any-fusion-could-go)). What this gives is one place where the layer's claim to NumPy's bits is stated and checked, and a way to add a law without touching three files.
 - **Rewriting a tree is designed and not built.** Three new equations had NumPy's bits on the M1 Pro. The one that could gain time, a division by a power of two made as a product, would be the first law to compute another instruction than NumPy's, and whether the layer may do that is the user's decision. See [Laws on a whole tree](#laws-on-a-whole-tree) and [Open](#open).
+- **Seven laws the literature has and the layer does not were tried, and none is applied.** A tool counts what each could take of thirty-seven programs at most: two occur in none, four are under 5% of one program, and the one worth building, an intermediate read twice computed inside the expression that reads it, was built, gave NumPy's bits and ran slower on all three programs it applied to. Each is a record of the registry all the same, held to NumPy's bits, and the one that was built is in the code, switched off and tested switched on. See [The seven, tried](#the-seven-tried).
 - **A loop generated for each expression is not proposed.** It is what stream fusion would be here, and it was measured: slower than the kernels' programs on the equation of state, level elsewhere. See [What is not proposed](#what-is-not-proposed).
 
 ## What deforestation is, and what of it applies
@@ -161,11 +162,12 @@ One module, [`prototypes/lazy/laws.py`](../prototypes/lazy/laws.py), that import
 ```python
 @dataclass(frozen=True)
 class Law:
-    """One equation the layer computes by, or one it must not: what a program writes, and what is computed for it."""
+    """One equation the layer computes by, one it could, or one it must not: what a program writes, and what is
+    computed for it."""
 
     # The law's name, as tests, listings and the documentation give it.
     name: str
-    # Whether it is a law the layer applies, and of which kind, or an equation it must not.
+    # Whether it is a law the layer applies, and of which kind, one it does not apply, or an equation it must not.
     kind: Kind
     # The law in one line, for the listing.
     statement: str
@@ -192,8 +194,15 @@ class Law:
     # Operands on which the two sides differ: for a rejected equation, and for a law that holds on one
     # architecture, where it is what shows on the other.
     counterexample: Counterexample | None = None
-    # The programs of a fusion law.
+    # The programs of a fusion law, and of a candidate that would be one: for the candidate, `fused` says whether
+    # the law applies to the program when its switch is on.
     programs: tuple[Program, ...] = ()
+    # The switch of `fuse.py` that has the layer apply a candidate that is built. None for every other record.
+    switch: Switch | None = None
+    # Operands on which the left side raises a floating-point flag and the right side none, as a counterexample
+    # is written: for a candidate whose values are NumPy's and whose warnings are not, which could be applied
+    # only where nothing is reported.
+    flagged: Counterexample | None = None
 ```
 
 ```python
@@ -204,7 +213,7 @@ Law(name="scale-radians", kind=Kind.READING,
     table=Table.SCALED, entries=((np.radians, RADIANS),), unlimited=SAME_INSTRUCTION),
 ```
 
-- **What a record may be is an enumeration,** not a string: its `Kind`, the `Architecture`s it holds on, the `Table` it gives entries to and the `Limit`s it names. Each is a string enumeration whose values are made from its members' names, so nothing is written twice; a limit's name is the name of its constant in `fuse.py`, and a table's the name of the table there.
+- **What a record may be is an enumeration,** not a string: its `Kind`, the `Architecture`s it holds on, the `Table` it gives entries to, the `Limit`s it names and the `Switch` that turns it on. Each is a string enumeration whose values are made from its members' names, so nothing is written twice; a limit's name is the name of its constant in `fuse.py`, and a table's the name of the table there.
 - **The two sides are NumPy expressions,** as a kernel's oracle is one. The pattern is not written down a second time: run on lazy arrays, each side writes a graph, and its shape is its pattern, read as a kernel's is ([lazy-fusion-design.md](lazy-fusion-design.md#the-library)).
 - **Each side has a second operation,** `+ y` in the record above. One operation by itself is NumPy's call, so with it alone the layer would compute nothing of a law. With a second, a kernel computes what the law reads, and the check is of the kernel's bits.
 - **The readers' tables are built from the records.** `fuse.SCALED` is `laws.mapping(laws.Table.SCALED)`, and the same for `IN_PLACE`; `SQUARE_EXPONENTS` and `WHOLE_SCALARS` are `laws.members` of their tables, and `COMMUTATIVE` is the pattern's names of the ufuncs the laws give. Each keeps its name and its form, and each was compared with what it was before, entry for entry and in order. `_Finder` reads them as before, and `find_setup` hands the C core the same dictionaries, so nothing the core does changes and the tests that hold the two readers to each other stand as they are.
@@ -214,11 +223,12 @@ Law(name="scale-radians", kind=Kind.READING,
 - **A law of the tables above may be several records.** `scale` is four, one for each of NumPy's names, `square` is one for the exponent 2 and one for 2.0, `operator-write` is one for each operator, `commute` one for each operation, and the walks one for each walk: thirteen reading records, five matching ones and thirteen fusion ones, each checked by itself.
 - **`holds_on` replaces the test of the machine's name** that `COMMUTATIVE` was built with. The laws for `max` and `min` hold on ARM64 alone, and on x86-64 the same records are checked as laws that are not applied. On a machine that is neither architecture no law holds, as no kernel exists there.
 - **A fusion law has programs in place of sides.** Both sides of `map-map` are the same NumPy expression; what differs is how it is computed. Its record holds programs the layer fuses, and one for each way the condition can fail: the intermediate read twice, the intermediate held by a name, an operand of another shape. A `Program` has its lines as a function, the shapes it is run at, and whether the layer computes it with kernels.
+- **A law that is true and not applied is a record too,** of the kind `candidate`. It has two sides, or programs and the switch of `fuse.py` that applies it, and no table, limit or counterexample, since nothing computes by it. The seven of [The seven, tried](#the-seven-tried) are such records, under the names `programs/candidates.py` measures them by.
 - **A new law of a form the readers have is one record.** Another ufunc that is one multiplication by a constant, say. A law of a new form needs both readers changed, as before.
 
 ## How a law is checked
 
-One test module, `tests/test_lazy_laws.py`, with one parametrised case for each record, checked against the architecture it runs on. CI runs `pytest tests` on x86-64 alone, so on ARM64 the module is held when the tests are run on such a machine ([Open](#open)).
+One test module, `tests/test_lazy_laws.py`, with one parametrised case for each record, checked against the architecture it runs on. CI runs `pytest tests` on x86-64, and its Apple Silicon job runs this module by itself.
 
 ```mermaid
 flowchart LR
@@ -235,6 +245,7 @@ flowchart LR
 | Fusion | The layer's run of each of the record's programs has NumPy's bits, on ordinary and on special values, at every length around a step of eight and a block of 4,096 or at the program's own shapes. `fuse.STATS` says nodes were fused for a program the layer fuses, and that none was for a program whose condition fails |
 | Rejected | 1. **The counterexample still is one:** the two sides differ on it in plain NumPy. 2. **The layer does not apply it:** its run of `written` on the counterexample has the bits of `written`, which are not `computed`'s |
 | A law on an architecture outside `holds_on` | As a rejected one, and its two sides are read as two patterns |
+| Candidate | 1. **The equation is true:** its two sides give the same bits in plain NumPy, on the same operands as a law's. Nothing of the layer is asked. 2. **Where its warnings are not NumPy's, they still are not:** on the record's `flagged` operands the left side raises a flag and the right side none, with the same values. 3. **One that is built is right both ways:** each of its programs has NumPy's bits through the layer with its switch off and on, and `fuse.STATS` says the law was applied only with the switch on, to the programs its condition holds in |
 
 - **The operands are the judge's.** Every float64 value class of [`judge/cases.py`](../judge/cases.py) at every length to 65, each array of a case of another class, and arrays that hold between them every tuple of ten special values. A number is tried as zero of both signs, a huge and a tiny value, both infinities and a NaN, as `make_kernel.py` tries a kernel's numbers.
 - **The operands would have caught every rejected equation.** Each of the eleven with two sides in NumPy, tried as if it were a law, differs on 128 to 998 of these cases.
@@ -296,7 +307,7 @@ None of the three is proposed. Whether a program of the corpus writes any of the
 
 ## Laws the theory has and the layer does not
 
-The laws above are the ones the layer needed. The literature has more, and this is the answer to which of them would be worth having, by the theory alone. None is built and none was measured, so each is a candidate for the rule of [Limits](#limits): its check, its share of the corpus, and a timing.
+The laws above are the ones the layer needed. The literature has more, and this is the answer to which of them would be worth having, by the theory alone. Each was then put through the rule of [Limits](#limits), its check, its share of the programs' time and a timing, and none is applied: [The seven, tried](#the-seven-tried).
 
 | Law | In the literature | Here | The bits | What it needs |
 |---|---|---|---|---|
@@ -309,6 +320,104 @@ The laws above are the ones the layer needed. The literature has more, and this 
 | **A selection made first.** `np.where(c, f(a), f(b)) = f(np.where(c, a, b))` | True of any function that is applied to one element at a time | One call of `f` in place of two | The values are NumPy's; the warnings are not, as above | The same condition |
 
 Three laws of the theory are false in floating point and belong with the rejected ones: a sum of sums regrouped, `sum(a + b) = sum(a) + sum(b)`; a factor taken out of a sum, `s * sum(x) = sum(s * x)`; and any other of the promotion laws that let a reduction be split and regrouped [[18]](#ref-18). They are what makes fusion of reductions powerful on integers and unusable here.
+
+## The seven, tried
+
+Each of the seven laws above was taken through the rule of [Limits](#limits): its check, its share of the programs' time, and a timing of the layer with it where the share warranted building it. One was built and timed. None is applied. Everything here is from an Apple M1 Pro with NumPy 2.5.5, and the programs are the twenty-seven of the corpus and the ten of other codebases, at their large size.
+
+### What each could take at most
+
+[`programs/candidates.py`](../prototypes/lazy/programs/candidates.py) runs each program lazily, one node at a time with every call timed, and looks at the nodes of each computation for the shape each law applies to. The time NumPy spends on the passes a law would fuse or leave out is counted under the law. It is a ceiling: the whole of each such pass, as if removing it cost nothing.
+
+`uv run --group apps --group workloads --group codebases python -m prototypes.lazy.programs.candidates --size large`, and the same with `--program codebases`:
+
+| Law | Where it is met most, as a share of the program's computing time | In how many of the 37 programs it is over 1% |
+|---|---|---|
+| Two readers of one producer | `veros_eos` 24.4%, the particle filter 7.9%, `hdiff` 5.6%, `veros_tke` 4.3%, Black-Scholes 4.1%, the transformer block 3.9%, Astropy's models 3.3% | 11 |
+| A constant array is a number | prysm's Zernike polynomials 4.7%, the recurrent network 1.8%, the fractal flame 1.2% | 3 |
+| An index is a producer | The particle filter 0.6% | 0 |
+| Only what is asked for is computed | Matplotlib's hillshade 3.2%, the perceptron 1.4% | 2 |
+| A map into a scan | Nowhere | 0 |
+| A fold along an axis | SALib's Sobol analysis 4.7% | 1 |
+| A selection made first | Nowhere | 0 |
+
+- **Two of the seven occur in no program.** No program takes a running total of an expression, and none selects between two results of one function.
+- **Four have a ceiling under 5% of one program.** A ceiling is not a gain: a constant read as a number saves the reading of one of an operation's two arrays, not the operation.
+- **One is worth building by this table,** a producer with two readers.
+
+### Whether each would give NumPy's bits
+
+Each equation was run in plain NumPy on arrays of 1 to 100,000 elements, a tenth of them zeros of both signs, infinities, NaN, the largest numbers and denormals, and compared bit for bit. That was a script outside the repository; what it found is now held by the records of [What is kept](#what-is-kept-and-what-would-bring-a-law-back), on the operands every law is held on.
+
+| Law | What was compared | Result |
+|---|---|---|
+| A constant array is a number | `a * np.full(n, s)`, `a + np.full(n, s)` and `np.full(n, s) / a` with the same on the number `s`, at six values of `s` | The same bits, 48 of 48 |
+| An index is a producer | `np.arange(n) * dx` and `np.arange(n) + a` with the index made a float one at a time; `np.linspace` with `np.arange(n) * step + start` and its last element set to the stop | The same bits. `np.linspace` is that formula, on the lengths tried |
+| Only what is asked for is computed | `(a + b * a)[i]` with `a[i] + b[i] * a[i]`, for positions, a mask and a slice with a step | The same bits. The warnings differ: `(a * 10.0)[1]` warns of an overflow at another element, and `a[1] * 10.0` does not |
+| A map into a scan | `np.cumsum(a * b)` with the products added one at a time from the left | The same bits |
+| A fold along an axis | `x.sum(axis=0)` with the rows added in turn; `x.sum(axis=-1)` with each row's own `sum()`, and with each row added from the left | Along axis 0, the rows added in turn. Along the last axis, each row's own sum, which is pairwise: adding from the left differs for rows of 200 and more |
+| A selection made first | `np.where(c, np.sqrt(a), np.sqrt(b))` with `np.sqrt(np.where(c, a, b))`, and the same for a product | The same bits. The warnings differ, as above |
+
+So all six equations hold for the values, and two of them only where nothing is reported under the line's `np.errstate`, as the table of the section above said.
+
+### Two readers of one producer, built and timed
+
+It was built as a pass in Python after the expressions are read, so for both readers.
+
+- **What it did.** An expression that reads an array made by another expression, or by one operation, of the same shape, more than once and with no other reader, took the other inside it: its term under each place it was read. The tree is then no tree, and the tiling and the program were made to take that: a tile that several tiles read was written once, into a buffer kept until the last step that reads it.
+- **What it needed beside.** A count of the nodes read twice and held by nothing, taken before the expressions are read. A bound on the tree's length along its paths, since whatever walks a tree walks a shared term once for each reader. And a rule that a shared term a NumPy call reads stays an array.
+- **It was right.** The whole of `tests/` passed with it on, with both readers and the corpus's programs. Applied to slices as well, one test that counts kernel calls had one more.
+
+Fused under `hotkernels.install()`, the law off and on in turn, the quickest of 21 runs, milliseconds:
+
+| Program | Off | On | On, only where every array lies in one run | Intermediates put inside |
+|---|---|---|---|---|
+| `veros_eos` | 74.2 | 80.2, 0.93x | 79.3, 0.94x | 14 |
+| `veros_tke` | 86.5 | 97.7, 0.89x | 87.3, with 2 of the 9 | 9 |
+| `hdiff` | 29.7 | 38.3, 0.78x | 29.8, with none | 2 |
+
+- **On the equation of state the computing is 3% sooner and the run 7% later.** Computing takes 71.6 ms where it took 73.7 ms. The pass takes 7 ms a run, in Python, and unlike a plan it is not remembered by the shape of what it read.
+- **On slices it loses.** The two stencil programs read slices of grids, which are walked a row at a time or gathered. A longer program makes each such walk longer, and the pass saved less than that cost. Limited to arrays that lie in one run, the law leaves them as they were, and then applies to one program.
+- **It costs every program.** Counting the nodes read twice is a walk of the computation in Python, where the readers' own count is in C: planning the cavity flow went from 2.8 ms to 4.7 ms a run, with nothing to share.
+- **The ceiling was far from the gain.** 24% of the equation of state's time is in passes that write an array read twice, and fusing the ones the pass could reach took 3% off its computing. The ceiling counts the whole of each such pass, of which only the writing of the array and the reading of it back are saved; it counts an intermediate that two expressions read, which would need a program with two results and was not tried; and the particle filter's 7.9% is one array whose second reader is a matrix product, for which it has to be an array.
+
+It is in the code and switched off: `fuse.SHARE`, with `fuse.SHARE_IN_ONE_RUN` for the limit of the third column. With the switch off the count of nodes read twice is not taken, so a program pays nothing for it. What would make it worth having, the count handed over by the C core and the pass remembered, is [issue 389](https://github.com/sofeikov/hotkernels/issues/389); by the figures above it would then be worth about 3% of one program.
+
+### Applied or not
+
+No law of the seven is applied. "Not built" below is a law that has its record and no code.
+
+| Law | Verdict | Why |
+|---|---|---|
+| Two readers of one producer | Built, switched off; parked in issue 389 | Built, right, and slower on all three programs it applied to. With its cost taken out, 3% of one program |
+| A constant array is a number | Not built | At most 4.7% of one program as a ceiling, and half of that at best: `x * np.full(n, s)` takes 2.05 times `x * s` on a million elements and 0.88 times on 4,096, where both are in the cache. It needs the layer to know that an array is still constant after every write into it |
+| An index is a producer | Not built | Under 1% of any program. It needs kernels that count |
+| Only what is asked for is computed | Not built | Over 1% of two programs, and usable only where nothing is reported, since NumPy's warnings are for every element |
+| A map into a scan | Not built | No program writes it |
+| A fold along an axis | Not built | One program, 4.7% as a ceiling. NumPy's order along the last axis is pairwise for each row, so it would need a kernel that walks NumPy's tree for every row |
+| A selection made first | Not built | No program writes it, and NumPy's warnings are for both results |
+
+The tool stays, since it is what says whether a law is worth writing, and it is what a new program would be run through first.
+
+### What is kept, and what would bring a law back
+
+Thirty-seven programs do not show that a law is useless. Two of the seven are met in none of them, which says nothing of a program that is not among them, and none was measured on x86-64. So what was learned is kept where it is checked, and a law is one step from being built when a program asks for it.
+
+| Kept | Where | What holds it |
+|---|---|---|
+| Each of the seven equations | A record of the kind `candidate` in [`laws.py`](../prototypes/lazy/laws.py), under the name the tool gives the law | Its two sides have the same bits in NumPy on the operands every law is held on, on both architectures in CI |
+| That two of them change what NumPy warns of | The `flagged` operands of `on-demand` and `select-first` | The side the program wrote raises a flag there, and the side the law would compute raises none |
+| The law that was built | `fuse.SHARE`, off | Its record's programs, run with the switch off and on; and CI runs every test of the layer with it on, `pytest tests/test_lazy_*.py --two-readers` |
+| How to find a law's shape in a program | [`programs/candidates.py`](../prototypes/lazy/programs/candidates.py) | A test with one line for each law |
+
+What is not kept is the code of the six that were not built. For a constant array that is a reading law in both readers. For an index, a scan and a fold along an axis it is new kernels, written and judged on each architecture.
+
+What would bring a law back:
+
+- **A program in which the tool gives a law 10% of the computing time.** That is where a law is built and timed, and not where it gains: the one ceiling that was followed to a timing, 24% of the equation of state, came to 3% of its computing. The figure is a choice, and it is the first thing to change if it proves wrong either way.
+- **For two readers, the planner's work moving out of Python.** The 7 ms that cost it the equation of state are the pass, not the law ([issue 389](https://github.com/sofeikov/hotkernels/issues/389)).
+- **A program with two results.** That is the half of two readers that was not built: an intermediate that two expressions read. It is part of every figure of the law's row in the table of ceilings.
+- **x86-64.** The ceilings and the timings are the M1 Pro's. The tool run there may give other shares.
 
 ## What is not proposed
 
@@ -323,7 +432,7 @@ The registry, its tests, `fuse.laws_of` and the listing are built as designed ab
 - **A fifteenth law was found by writing the records.** `x * x` on one array is read as the square, by a line of `_Finder._operation` and its twin in the C core. It is the record `square-product`, with no table.
 - **A rejected equation is held by the layer's bits and not by its patterns.** The design had the two sides write graphs of different patterns. A multiply-add has no NumPy expression to write a graph with, and a division by a number is one operation, which is no expression. What holds for every rejected record is that the layer's run of the left side has the left side's bits where the right side's differ.
 - **The multiply-add is run after all.** Its right side is computed in exact arithmetic and rounded once, which is what the instruction does.
-- **The maximum on x86-64 is not a rejected record.** It is the counterexample of `commute-max`, and `commute-min` has its own. So there are twelve rejected records, and forty-three records in all.
+- **The maximum on x86-64 is not a rejected record.** It is the counterexample of `commute-max`, and `commute-min` has its own. So there are twelve rejected records, and forty-three records of laws applied and equations rejected.
 - **`laws.applied(node)` is `fuse.laws_of(node)`.** Naming a node's laws needs the readers' functions, and the registry imports nothing of the layer.
 - **The walks are a record each,** seven of them, where the design had one record for all. Each has programs that take that walk and, where its condition can fail, one in which it does. One operation by itself is a kernel's call with no node inside it, so what the tests read is that a kernel was called at all.
 - **CI's Apple Silicon job runs the laws' tests,** since two of the laws hold on ARM64 alone and `pytest tests` runs on x86-64.
@@ -331,6 +440,7 @@ The registry, its tests, `fuse.laws_of` and the listing are built as designed ab
 - **A program of several kernels is not run on a handful of elements.** On fewer than sixteen the module leaves it to NumPy, which is a limit and no failure. The check of a reading law therefore holds that kernels computed some of its cases, and the program of `blocks` starts at 64 elements.
 - **The counters of `fuse.STATS` were not renamed.**
 - **`fuse.py`'s closed sets of names are enumerations too:** `Op` for the operations of a pattern, `LeafKind` for what a leaf reads, `Result` for what an expression gives and `Overwrite` for how a result gets into an array written into. Each is a string enumeration, so a member is the word it was: a pattern's text, a kernel's name and `make_kernel.py` read as before, and the C core is handed the same objects in the same places and changes in one comment. What is left as plain strings is what is not a closed set of this module's: the kinds and names of nodes, which `rules.py` and `array.py` give and the C core compares as exact strings; the names of laws, programs and kernels; and the two names the counters give `_fused.row_sums`.
+- **The seven laws that were tried are records, and one is code.** The design had the registry hold what the layer applies and what it must not. It now has a third kind, `candidate`, for a law that is true and not applied: seven records, fifty in all. The law of two readers was first taken out of the code when it ran slower; it is back, behind `fuse.SHARE`, which is off, and `pytest --two-readers` runs the layer's tests with it on. A record's `switch` and `flagged` operands, and the enumeration `Switch`, came with them.
 - **Arrays the layer owns.** The tests give each side copies made with the stand-in's `array`, as a program's own arrays are. A write into memory the program handed in is made at once, and no law about writes would have been tried.
 
 No release note is needed: the prototype is not in the package.

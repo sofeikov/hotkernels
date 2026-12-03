@@ -7,7 +7,10 @@ equation: what the program wrote has the bits of what the kernel computes.
 A `Law` is one such equation with a name, its two sides as NumPy
 expressions, the condition it holds under, the architectures it holds on
 and the limits that say when applying it pays. An equation that is false is
-a record too (`Kind.REJECTED`), with operands on which its sides differ.
+a record too (`Kind.REJECTED`), with operands on which its sides differ. So
+is a law of the literature that is true and that the layer does not apply
+(`Kind.CANDIDATE`): its equation is held to NumPy's bits as a law's is, so
+that what is known of it is kept, and nothing computes by it.
 
 Three kinds of law are applied:
 
@@ -55,6 +58,8 @@ class Kind(enum.StrEnum):
     FUSION = enum.auto()
     # An equation that would not give NumPy's bits.
     REJECTED = enum.auto()
+    # A law that gives NumPy's bits and is not applied: tried, and not worth its cost on the programs measured.
+    CANDIDATE = enum.auto()
 
 
 # The kinds the layer applies.
@@ -90,6 +95,14 @@ class Table(enum.StrEnum):
     COMMUTATIVE = enum.auto()
     # NumPy's scalar types that are a number to a kernel by their float.
     WHOLE_SCALARS = enum.auto()
+
+
+class Switch(enum.StrEnum):
+    """A switch of `fuse.py` that turns on a law that is built and not applied. A member's name is the switch's
+    name there."""
+
+    # An intermediate read more than once is computed inside the one expression that reads it.
+    SHARE = enum.auto()
 
 
 class Limit(enum.StrEnum):
@@ -194,11 +207,12 @@ Counterexample = tuple[tuple[float, ...] | float, ...]
 
 @dataclass(frozen=True)
 class Law:
-    """One equation the layer computes by, or one it must not: what a program writes, and what is computed for it."""
+    """One equation the layer computes by, one it could, or one it must not: what a program writes, and what is
+    computed for it."""
 
     # The law's name, as tests, listings and the documentation give it.
     name: str
-    # Whether it is a law the layer applies, and of which kind, or an equation it must not.
+    # Whether it is a law the layer applies, and of which kind, one it does not apply, or an equation it must not.
     kind: Kind
     # The law in one line, for the listing.
     statement: str
@@ -225,8 +239,15 @@ class Law:
     # Operands on which the two sides differ, arrays as tuples of floats and then numbers: for a rejected
     # equation, and for a law that holds on one architecture, where it is what shows on the other.
     counterexample: Counterexample | None = None
-    # The programs of a fusion law.
+    # The programs of a fusion law, and of a candidate that would be one: for the candidate, `fused` says whether
+    # the law applies to the program when its switch is on.
     programs: tuple[Program, ...] = ()
+    # The switch of `fuse.py` that has the layer apply a candidate that is built. None for every other record.
+    switch: Switch | None = None
+    # Operands on which the left side raises a floating-point flag and the right side none, as a counterexample
+    # is written: for a candidate whose values are NumPy's and whose warnings are not, which could be applied
+    # only where nothing is reported.
+    flagged: Counterexample | None = None
 
 
 class ReadByCode(enum.StrEnum):
@@ -341,6 +362,62 @@ def _cut_rows(x: Any, y: Any, z: Any) -> Any:
     """
     left, right = (slice(1, -1), slice(1, -1), slice(None, -1)), (slice(1, -1), slice(1, -1), slice(1, None))
     return (x[left] - y[right]) * z[left] + 0.25 * x[right]
+
+
+def _shared(a: Any, b: Any, s: float) -> Any:
+    """Write a product that one expression reads twice.
+
+    Args:
+        a, b: Arrays of one shape.
+        s: A number.
+
+    Returns:
+        The expression. Nothing but it reads the product, so the product can be computed inside it.
+    """
+    product = s * b
+    return (a + product) * (a - product)
+
+
+def _shared_and_held(a: Any, b: Any, s: float) -> tuple[Any, Any]:
+    """Write a product that one expression reads twice and the program keeps.
+
+    Args:
+        a, b: Arrays of one shape.
+        s: A number.
+
+    Returns:
+        The expression and the product, which has to be an array for the program.
+    """
+    product = s * b
+    return (a + product) * (a - product), product
+
+
+def _rows(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Build a table of two dimensions out of two arrays of one: five results of them, a row each.
+
+    Args:
+        a, b: Arrays of one length.
+
+    Returns:
+        The table, of five rows of that length.
+    """
+    return np.stack([a * b, a + b, a - b, b - a, a * a])
+
+
+def _added_from_the_left(values: np.ndarray) -> np.ndarray:
+    """Add the entries of an array along its first axis one at a time, keeping every partial sum.
+
+    Args:
+        values: A float64 array of one dimension or more.
+
+    Returns:
+        An array of its shape: entry `i` is entries 0 to `i` added in that order, each sum rounded as it is made.
+    """
+    totals = np.empty_like(values)
+    totals[0] = values[0]
+    for place in range(1, len(values)):
+        totals[place] = totals[place - 1] + values[place]
+    return totals
 
 
 def _in_place(apply: Callable[[Any, Any], Any]) -> Callable[[Any, Any, float], Any]:
@@ -582,6 +659,53 @@ LAWS: tuple[Law, ...] = (
             Program("two tables in one run", lambda t, o: t * o, 2, 0, ((SHORT_TABLE, SHORT_TABLE),), False),
         )),
 
+    # ---- The laws of the literature that are true and not applied (docs/lazy-laws-design.md, "The seven, tried").
+    # Their names are those of `programs/candidates.py`, which measures what each could take of a program. ----
+    Law(name="two-readers", kind=Kind.CANDIDATE,
+        statement="an intermediate read twice by one expression is computed inside it",
+        condition="every reader in the one expression; nothing else holds the intermediate; one shape",
+        switch=Switch.SHARE,
+        programs=(
+            Program("a product one expression reads twice", _shared, 2, 1,
+                    tuple(((length,),) * 2 for length in AROUND_BLOCKS), True),
+            Program("a product read twice that the program keeps", _shared_and_held, 2, 1,
+                    tuple(((length,),) * 2 for length in AROUND_BLOCKS), False),
+            Program("a product two expressions read", _read_twice, 2, 1,
+                    tuple(((length,),) * 2 for length in AROUND_BLOCKS), False),
+        )),
+    Law(name="constant-array", kind=Kind.CANDIDATE,
+        statement="an array of one value beside an array is that value",
+        condition="float64; every element of the array still the value it was made with",
+        written=lambda a, s: (a * np.full(a.shape, s), a + np.full(a.shape, s), np.full(a.shape, s) / a),
+        computed=lambda a, s: (a * s, a + s, s / a), arrays=1, numbers=1),
+    Law(name="index-producer", kind=Kind.CANDIDATE,
+        statement="np.arange(n) beside a float64 array is a count kept in float64",
+        condition="fewer than 2 ** 53 elements, so that every index is a float64 exactly",
+        written=lambda a, s: np.arange(len(a)) * s + a,
+        computed=lambda a, s: np.arange(len(a), dtype=np.float64) * s + a, arrays=1, numbers=1),
+    Law(name="on-demand", kind=Kind.CANDIDATE,
+        statement="f(x)[i] is f(x[i]): only the elements asked for are computed",
+        condition="every operation element by element; nothing reported under the line's np.errstate",
+        written=lambda a, b: (a + b * a)[1::3], computed=lambda a, b: a[1::3] + b[1::3] * a[1::3], arrays=2,
+        # Three values, so that repeated they overflow at every third element and the slice asks for none of those.
+        flagged=((1e308, 1.0, 1.0), (10.0, 1.0, 1.0))),
+    Law(name="map-scan", kind=Kind.CANDIDATE,
+        statement="np.cumsum of an expression adds its elements from the left, one at a time",
+        condition="float64; one dimension",
+        written=lambda a, b: np.cumsum(a * b), computed=lambda a, b: _added_from_the_left(a * b), arrays=2),
+    Law(name="axis-fold", kind=Kind.CANDIDATE,
+        statement="a sum along the first axis adds the rows in turn; along the last, it is each row's own sum",
+        condition="float64; the last axis is added pairwise from eight elements, as a whole array is",
+        written=lambda a, b: (np.sum(_rows(a, b), axis=0), np.sum(_rows(a, b), axis=-1)),
+        computed=lambda a, b: (_added_from_the_left(_rows(a, b))[-1],
+                               np.array([np.sum(row) for row in _rows(a, b)])), arrays=2),
+    Law(name="select-first", kind=Kind.CANDIDATE,
+        statement="np.where(c, f(a), f(b)) is f(np.where(c, a, b))",
+        condition="f applied to one element at a time; nothing reported under the line's np.errstate",
+        written=lambda a, b, c: np.where(a > 0.0, np.sqrt(b), np.sqrt(c)),
+        computed=lambda a, b, c: np.sqrt(np.where(a > 0.0, b, c)), arrays=3,
+        flagged=((1.0,), (1.0,), (-1.0,))),
+
     # ---- The equations the layer must not apply. ----
     Law(name="contract", kind=Kind.REJECTED, holds_on=frozenset(),
         statement="a * b + c as one multiply-add",
@@ -758,6 +882,10 @@ def _refuse(law: Law) -> str | None:
     """
     if bool(law.entries) != (law.table is not None):
         return "a table needs entries, and entries a table"
+    if law.kind is not Kind.CANDIDATE and (law.switch is not None or law.flagged is not None):
+        return "only a candidate has a switch, or operands on which its sides' flags differ"
+    if law.kind is Kind.CANDIDATE:
+        return _refuse_candidate(law)
     if law.kind is Kind.FUSION:
         if not law.programs or not any(program.fused for program in law.programs):
             return "a fusion law needs a program the layer fuses"
@@ -775,6 +903,30 @@ def _refuse(law: Law) -> str | None:
         return "a law that holds on one architecture needs what shows on the other"
     if bool(law.limits) == bool(law.unlimited):
         return "it needs limits, or the reason it has none, and not both"
+    return None
+
+
+def _refuse_candidate(law: Law) -> str | None:
+    """Say what the record of a law that is not applied lacks.
+
+    Args:
+        law: A record of `Kind.CANDIDATE`.
+
+    Returns:
+        The reason it cannot be checked, or None for a record that can.
+    """
+    if law.table is not None or law.limits or law.unlimited or law.counterexample is not None:
+        return "a candidate gives no table an entry, and has no limit and no counterexample: nothing applies it"
+    if law.programs:
+        if law.written is not None or law.computed is not None:
+            return "a candidate has programs or sides, and not both"
+        if law.switch is None or not any(program.fused for program in law.programs):
+            return "a candidate with programs is built: it needs its switch, and a program it applies to"
+        return None
+    if law.switch is not None:
+        return "a candidate with a switch needs the programs the switch is tried on"
+    if law.written is None or law.computed is None or not law.arrays:
+        return "it needs both sides, and an array for them to read"
     return None
 
 
