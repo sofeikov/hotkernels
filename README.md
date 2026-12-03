@@ -182,14 +182,14 @@ The judge times each kernel as a native function, against NumPy and against the 
 | `np.argmax(x)`, `np.argmin(x)` | float32 | 8.82x, 8.86x | 26.6x, 26.7x | 9.57x, 9.17x | 1.90x, 1.90x |
 | `np.clip(x, lo, hi)` | float32 | 7.62x – 11.0x | 1.00x – 1.44x | 3.83x – 5.38x | 0.65x – 6.39x |
 | `x[mask] = value` | float64 | 7.48x – 21.4x | 4.64x – 19.0x | 11.1x – 23.6x | 7.30x – 18.4x |
-| `np.searchsorted(a, v, side='right')` | float32 | 7.06x | 13.7x | — | — |
+| `np.searchsorted(a, v, side='right')` | float32 | 7.06x | 13.7x | — | 9.32x |
 | `np.searchsorted(a, v, side='right')` | float64 | 6.89x | 12.8x | 1.46x | 6.58x |
 | `np.argmax(x)`, `np.argmin(x)` | float64 | 6.86x, 7.10x | 12.7x, 13.2x | 7.76x, 7.46x | 1.72x, 1.87x |
 | `np.bincount(x)` | uint8 | 6.74x | 1.31x | 6.78x | 4.18x |
 | `np.searchsorted(a, v)` | float64 | 6.40x | 8.83x | 1.48x | 6.19x |
 | `np.bincount(x)` | int16 | 6.39x – 13.2x | 1.71x – 7.13x | — | 3.53x – 6.07x |
 | `np.nonzero(mask)` | bool | 5.15x – 19.2x | 2.47x – 8.08x | 3.71x – 21.6x | 3.16x – 19.8x |
-| `np.searchsorted(a, v)` | float32 | 5.11x | 6.72x | — | — |
+| `np.searchsorted(a, v)` | float32 | 5.11x | 6.72x | — | 9.18x |
 | `np.bincount(x)` | int64 | 4.97x – 8.96x | 1.25x – 3.52x | — | 2.32x – 3.75x |
 | `np.count_nonzero(x)` | float64 | 3.79x | 1.28x | 3.44x | 4.36x |
 | `np.clip(x, lo, hi)` | float64 | 3.78x – 5.06x | 1.01x – 1.35x | 1.92x – 2.69x | 0.70x – 1.23x |
@@ -239,7 +239,7 @@ Apple M1 Pro and Apple M4 Max with Apple clang 21, Intel Core i5-14600KF on Linu
 - **The judge** (`judge/`): checks a kernel for correctness and memory safety, and reports how fast it is. It runs on macOS ARM64 and on Linux x86-64.
 - **Fixture kernels** (`judge/fixtures/`): `argmax_f32`, `compress_f32`, `compress_scratch_f32`, `tally_u8` and `rank_u8`, used to test the judge itself, each with an ARM64 and an x86-64 version.
 - **The survey** (`survey/`): measures NumPy against naive C per operation, to decide which kernels are worth writing. It runs on macOS ARM64 and on Linux x86-64. Recorded results for both are in `survey/results/`.
-- **Kernels** (`kernels/`): 70 kernels for 25 NumPy operations and four functions of bottleneck, each with a spec, a naive C reference and, where assembly beats the C, an assembly version per architecture: 58 for ARM64 and 42 for x86-64. Each kernel's `attempts.md` lists every optimisation tried, kept or not.
+- **Kernels** (`kernels/`): 70 kernels for 25 NumPy operations and four functions of bottleneck, each with a spec, a naive C reference and, where assembly beats the C, an assembly version per architecture: 58 for ARM64 and 44 for x86-64. Each kernel's `attempts.md` lists every optimisation tried, kept or not.
 - **The package** (`hotkernels/`): what a user installs. A C extension points NumPy at the kernels, and `install()`, `uninstall()`, `enabled()` and `report()` control it. `install()` installs the 56 kernels that return NumPy's result bit for bit, and the 12 that return bottleneck's for its `nanmean`, `nanstd`, `nanmin` and `nanmax` once bottleneck is imported (pandas and empyrical call them instead of NumPy's), beside loops of its own such as the selection that serves `np.median`, `np.quantile`, `np.percentile` and bottleneck's `nanmedian`; `install(inexact=True)` the other two.
 - **The delivery tool** (`delivery/`): tests and times the package from Python. Recorded timings are in `delivery/results/`.
 - **The lazy layer with fusion, a prototype** (`prototypes/lazy/`): `get_lazy()` gives a stand-in for the `numpy` module whose arrays write NumPy calls down as a graph ([docs/lazy-design.md](docs/lazy-design.md)), and with `fuse.enable()` an expression on float64 arrays in that graph is computed by fused kernels in one pass, block by block, with NumPy's bits, while `hotkernels.install()` serves the calls it cannot fuse ([docs/lazy-fusion-design.md](docs/lazy-fusion-design.md)). Eighty-one fused kernels in `prototypes/lazy/kernels/`, checked by the judge as the package's kernels are: fifteen written by hand and sixty-six by `prototypes/lazy/make_kernel.py` from the names of their shapes. All eighty-one are NEON assembly on ARM64; on x86-64 three are AVX2 assembly and the other seventy-eight their compiled C. Twenty-seven programs in `prototypes/lazy/programs/corpus.py`, twenty-six of them timed, and ten from other codebases in `codebases.py`, with the tools that time them, mine them for shapes and measure what fusion could still take. Tested in `tests/test_lazy_*.py`. None of it is part of the package.
