@@ -9,7 +9,7 @@ Every figure here is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5 while
 - **`np.nanmean`, `np.nanvar` and `np.nanstd` are Python code** that copies the array with +0.0 over every NaN, counts the numbers, sums the copy with `np.sum`, divides, and for the variance subtracts the mean, squares and sums again. Two kernels make the same operations without the copy: `nanmean_f64`, and `nanvar_f64`, whose square root the binding takes for `np.nanstd`.
 - **The result is NumPy's bit for bit,** NaN, infinities and signed zeros included, on every input: no NaN of the input reaches an operation, so every NaN the arithmetic makes is the processor's default one, made as NumPy's arithmetic makes it. The order is shown from NumPy's source, by an emulation in Python, by the judge with NumPy as the oracle, and by a differential test ([The order](#the-order)).
 - **Served:** a float64 `ndarray` in native byte order, C- or F-contiguous, of any shape, aligned or not, with at least one element; `axis` left out or `None`, or 0 or -1 for one dimension; `ddof` a Python int; no `dtype`, `out`, `keepdims=True`, `where`, `mean` or `correction`. **Left to NumPy,** which answers and warns as before: every element NaN, no degree of freedom, a result that is not finite, and any floating-point flag NumPy reports raised by the kernel (an underflow; a signalling NaN, which the kernel's comparison flags and NumPy's `isnan` does not).
-- **ARM64 assembly; x86-64 ships the naive C.** The judge finds the ARM64 kernels 1.79x (`nanmean_f64`) and 2.26x (`nanvar_f64`, after its second attempt) faster than the naive C across its sizes.
+- **Assembly on both architectures.** The judge finds the ARM64 kernels 1.79x (`nanmean_f64`) and 2.26x (`nanvar_f64`, after its second attempt) faster than the naive C across its sizes, and the x86-64 kernels 2.15x and 2.54x on the Intel Core i5-14600KF.
 - **From Python** `np.nanmean` is about 4x faster than NumPy at a million elements, 12x at 4,096 and 120x at 16; `np.nanstd` and `np.nanvar` about 5.5x, 14x and 200x, against NumPy's figures on a quiet machine. Measured on a busy one, where NumPy's copies suffer more, the ratios at a million elements read 12x to 18x ([Measurements](#measurements)).
 - **Left for later:** the axis forms (`axis=-1` of a C-ordered matrix falls out of the same order a row at a time; `axis=0` does not), `dtype=`, `keepdims=True` and float32.
 
@@ -59,6 +59,22 @@ On ARM64 both walk NumPy's tree with an explicit stack below `sp`, one leaf at a
 
 The logs are `kernels/nanmean_f64/arm64/attempts.md` and `kernels/nanvar_f64/arm64/attempts.md`.
 
+### x86-64
+
+On x86-64 both walk the tree the same way, with `sum_f64`'s x86-64 stack and without its pairs, quads and rotations: on the Intel Core i5-14600KF leaves in pairs were not faster for `nanmean_f64` (0.993x), since four vector instructions a vector of four (`vcmpunordpd`, `vandnpd`, `vpsubq` into NaN counters, `vaddpd`) take longer than an addition's latency. A leaf adds two blocks of eight a step, and from 1,048,576 elements runs a copy of its loop that prefetches 2 KB ahead (1.15x to 1.20x from 4,194,304 elements).
+
+`fmaxnm`'s trick does not carry over: `vmaxpd` turns a NaN into `+0.0` in one instruction too, but it raises the invalid-operation flag for a quiet NaN, and the binding hands such a call back to NumPy. The judge does not see flags; `delivery check` failed every `np.nanvar` case with it. So the second walk of `nanvar_f64` with a finite mean masks with `vcmpunordpd` of the square instead, which raises nothing for a quiet NaN, and folds the load into `vsubpd` by subtracting `x` from the mean (the square is the same). An array the first walk found no NaN in skips the mask: `vsubpd`, `vmulpd`, `vaddpd`, 1.15x over the masked walk by `judge compare`.
+
+| | `nanmean_f64` | `nanvar_f64` |
+|---|---|---|
+| vs naive C, the judge's eleven sizes | 2.15x [2.14 – 2.16] | 2.54x [2.53 – 2.55] |
+| at 4,096 | 461.3 ns, 2.27x | 546.7 ns, 3.30x |
+| at 1,048,576 | 166.2 µs, 2.16x | 277.1 µs, 1.99x |
+| vs NumPy, from the judge | 48.6x | 45.7x |
+| load average | 10.4 | 8.8 |
+
+The judge's arrays have no NaNs, so `nanvar_f64`'s figures are those of its unmasked second walk. The logs are `kernels/nanmean_f64/x86_64/attempts.md` and `kernels/nanvar_f64/x86_64/attempts.md`.
+
 ## Measurements
 
 `uv run delivery time --only nanmean` and `--only nanvar`, normally distributed float64 with a tenth of the elements NaN at random places, the best of nine alternating batches each side. Two runs each, at load averages of 93 to 111 (the machine was in use by other agents); the two agree within 4% for hotkernels and within a third for NumPy, whose call, with its copies, suffers more from the load. The second run:
@@ -78,11 +94,10 @@ The logs are `kernels/nanmean_f64/arm64/attempts.md` and `kernels/nanvar_f64/arm
 | | 4,096 | 26.2 µs | 1.54 µs | 17.0x |
 | | 1,048,576 | 5.69 ms | 383 µs | 14.9x |
 
-NumPy's figures at a million elements are about three times those issue 214 measured on a quieter machine (796 µs for `np.nanmean`, 2,123 µs for `np.nanstd`), while the kernels' are the judge's: against the issue's NumPy figures the calls are 4.2x (`np.nanmean`) and 5.5x (`np.nanstd`) faster at a million elements, about 12x and 14x at 4,096 and 120x to 200x at 16. Those are the figures the user pages quote. `np.nanstd(x, ddof=1)` at 16 elements pays for the keyword and the timing harness's `lambda`. A float32 call, left to NumPy, cost -4% to +13% in these runs, within the noise of the load.
+NumPy's figures at a million elements are about three times those issue 214 measured on a quieter machine (796 µs for `np.nanmean`, 2,123 µs for `np.nanstd`), while the kernels' are the judge's: against the issue's NumPy figures the calls are 4.2x (`np.nanmean`) and 5.5x (`np.nanstd`) faster at a million elements, about 12x and 14x at 4,096 and 120x to 200x at 16. Those are the figures the user pages quote. On the Intel Core i5-14600KF, by `uv run delivery time` at a load average of about 9 with a tenth of the elements NaN, `np.nanmean(x)` is 122x faster than NumPy at 16 elements, 27x at 4,096 and 20x at 1,048,576 (38 ns, 333 ns and 126 µs), and `np.nanstd(x)` 244x, 30x and 20x (46.3 ns, 716 ns and 249 µs); NumPy's copies cost more there, 2.56 ms and 4.92 ms at a million elements. `np.nanstd(x, ddof=1)` at 16 elements pays for the keyword and the timing harness's `lambda`. A float32 call, left to NumPy, cost -4% to +13% in these runs, within the noise of the load.
 
 ## Left open
 
 - **Along an axis.** `np.nanmean(m, axis=-1)` on a C-ordered matrix sums each row from +0.0 in NumPy's pairwise order, so it is the kernel once per row and a division per row, with the warnings per row. `axis=0` of a C-ordered matrix adds the rows one after another per column, another order, and needs kernels of its own.
 - **`dtype=np.float64`, `keepdims=True`, `out=`.** Each changes only the type or shape of the result, not the arithmetic, and is NumPy's for now.
 - **float32**, whose sum NumPy makes in float32 in the same order (`sum_f32`).
-- **x86-64 assembly.** The naive C ships there; it has not been timed on the Intel Core i5-14600KF.

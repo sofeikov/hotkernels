@@ -28,7 +28,7 @@ from typing import Callable, Iterator
 
 import numpy as np
 
-from hotkernels.hooks import ON_ARM64
+from hotkernels.hooks import HAS_INPLACE_LOOPS, ON_ARM64
 from judge import cases as judge_cases
 from judge.spec import DEFAULT_SCALARS, Kernel, load_spec, np_dtype
 
@@ -5386,26 +5386,30 @@ INT_NEEDLE_CLASSES = ("random", "small", "equal", "extremes")
 # Mirrors INTERP_MAX_POINTS_PER_QUERY in the binding: with more sample points
 # than this per query, np.interp is left to NumPy.
 INTERP_MAX_POINTS_PER_QUERY = 64
-# Mirrors SEARCH_EDGES_MAX_F64, _F32 and _I64 in the binding: on ARM64 a
-# search of a sorted array of at most this many elements is answered by the
-# count over a short array named beside it, for either side, rather than by
-# the kernel.
+# Mirrors SEARCH_EDGES_MAX_F64, _F32 and _I64 in the binding, which differ by
+# architecture: float64, float32 and int64 up to 15, 10 and 12 elements on
+# ARM64, and up to 20, 24 and 10 on x86-64.
+SEARCH_EDGES_MAX = (15, 10, 12) if ON_ARM64 else (20, 24, 10)
+# A search of a sorted array of at most the element type's limit is answered
+# by the count over a short array named beside it, for either side, rather
+# than by the kernel.
 SEARCH_EDGES = {
-    "searchsorted_f64": ("searchsorted_edges_f64", 15),
-    "searchsorted_right_f64": ("searchsorted_edges_f64", 15),
-    "searchsorted_f32": ("searchsorted_edges_f32", 10),
-    "searchsorted_right_f32": ("searchsorted_edges_f32", 10),
-    "searchsorted_i64": ("searchsorted_edges_i64", 12),
-    "searchsorted_right_i64": ("searchsorted_edges_i64", 12),
+    "searchsorted_f64": ("searchsorted_edges_f64", SEARCH_EDGES_MAX[0]),
+    "searchsorted_right_f64": ("searchsorted_edges_f64", SEARCH_EDGES_MAX[0]),
+    "searchsorted_f32": ("searchsorted_edges_f32", SEARCH_EDGES_MAX[1]),
+    "searchsorted_right_f32": ("searchsorted_edges_f32", SEARCH_EDGES_MAX[1]),
+    "searchsorted_i64": ("searchsorted_edges_i64", SEARCH_EDGES_MAX[2]),
+    "searchsorted_right_i64": ("searchsorted_edges_i64", SEARCH_EDGES_MAX[2]),
 }
 # Lengths of the sorted array for the cases of the counts over a short array:
-# every length up to 17, which passes each element type's limit, and longer
-# ones up to 64, which the kernels take.
-EDGE_TABLE_SIZES = (*range(18), 20, 24, 32, 48, 64)
-# Numbers of needles for those cases: either side of the 8 needles the
-# float64 and int64 counts take at once and the 16 of the float32 count, and
-# many with some left over.
-EDGE_NEEDLE_COUNTS = (1, 7, 8, 9, 15, 16, 17, 100)
+# every length up to 17, which passes each element type's limit on ARM64,
+# either side of the x86-64 limits of 20 and 24, and longer ones up to 64,
+# which the kernels take.
+EDGE_TABLE_SIZES = (*range(18), 20, 21, 24, 25, 32, 48, 64)
+# Numbers of needles for those cases: either side of the needles the counts
+# take at once (8 for float64 and int64 and 16 for float32 on ARM64, 16 and
+# 32 on x86-64), and many with some left over.
+EDGE_NEEDLE_COUNTS = (1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 100)
 # (value class of the sorted array, value class of the needles) for a float
 # search over a short array. "nan_tail" is an array whose last third is NaN,
 # as a sorted array with NaNs is; "hits" are needles drawn from the array, so
@@ -5563,10 +5567,10 @@ def _search_taker(kernel: str | None, n: int) -> str | None:
         n: Element count of the sorted array.
 
     Returns:
-        On ARM64, the count over a short array (SEARCH_EDGES) when `kernel`
-        is a search kernel and n is at most its limit; otherwise `kernel`.
+        The count over a short array (SEARCH_EDGES) when `kernel` is a
+        search kernel and n is at most its limit; otherwise `kernel`.
     """
-    if ON_ARM64 and kernel in SEARCH_EDGES and n <= SEARCH_EDGES[kernel][1]:
+    if kernel in SEARCH_EDGES and n <= SEARCH_EDGES[kernel][1]:
         return SEARCH_EDGES[kernel][0]
     return kernel
 
@@ -8606,8 +8610,9 @@ def unique_cases() -> Iterator[Case]:
 # ---------------------------------------------------------------- inplace
 
 # The binding's loops for adds, subtracts, multiplies and divides whose
-# output is their first input, on ARM64 (hook_loop.c), by operation and
-# element type. Elsewhere they are not built and every call is NumPy's.
+# output is their first input, on ARM64 and x86-64 (hook_loop.c), by
+# operation and element type. Elsewhere they are not built and every call is
+# NumPy's.
 INPLACE_KERNELS = {
     ("add", "f64"): "add_inplace_f64", ("subtract", "f64"): "subtract_inplace_f64",
     ("add", "f32"): "add_inplace_f32", ("subtract", "f32"): "subtract_inplace_f32",
@@ -8719,7 +8724,7 @@ def _inplace_expect(operation: str, dtype: str, n: int) -> str | None:
         type the operation's loops do not take, or when the array has fewer
         elements than the type's INPLACE_MIN_N.
     """
-    if not ON_ARM64 or dtype not in INPLACE_TYPES[operation] or n < INPLACE_MIN_N[dtype]:
+    if not HAS_INPLACE_LOOPS or dtype not in INPLACE_TYPES[operation] or n < INPLACE_MIN_N[dtype]:
         return None
     return INPLACE_KERNELS[operation, dtype]
 
@@ -9587,9 +9592,9 @@ def compare_cases() -> Iterator[Case]:
         yield from _compare_misc_cases(name)
 # ---------------------------------------------------------------- remainder
 
-# The binding's loop for float64 `x % c` with a number for c, on ARM64
-# (hook_loop.c, remainder_f64.h). Elsewhere it is not built.
-REMAINDER_KERNEL = "remainder_f64" if ON_ARM64 else None
+# The binding's loop for float64 `x % c` with a number for c, on ARM64 and
+# x86-64 (hook_loop.c, remainder_f64.h). Elsewhere it is not built.
+REMAINDER_KERNEL = "remainder_f64" if ON_ARM64 or platform.machine() in X86_64_MACHINES else None
 # The divisors every value class is tried with at every size: an angle in
 # degrees, the fractional part, 2 pi, a full turn, and negative divisors,
 # which the loop serves by symmetry.
@@ -9839,13 +9844,13 @@ REMAINDER_SPELLINGS = (
 def remainder_cases() -> Iterator[Case]:
     """Yield the cases of `x % c` on arrays.
 
-    On ARM64 the binding's loop takes a float64 call whose dividend and output
-    step by one element, whose divisor is one finite, nonzero number, and
-    whose output is the dividend or shares no byte with it or the divisor:
-    `x % 180.0`, `np.remainder(x, c)`, `np.mod(x, c)`, `x %= c`. A zero,
-    infinite or NaN divisor, an array of divisors, strided operands, other
-    element types and other ufuncs are NumPy's. Elsewhere every call is
-    NumPy's.
+    On ARM64 and x86-64 the binding's loop takes a float64 call whose
+    dividend and output step by one element, whose divisor is one finite,
+    nonzero number, and whose output is the dividend or shares no byte with
+    it or the divisor: `x % 180.0`, `np.remainder(x, c)`, `np.mod(x, c)`,
+    `x %= c`. A zero, infinite or NaN divisor, an array of divisors, strided
+    operands, other element types and other ufuncs are NumPy's. On other
+    architectures every call is NumPy's.
     """
     yield from _remainder_value_cases()
     yield from _remainder_edge_cases()
