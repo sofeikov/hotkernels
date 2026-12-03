@@ -55,6 +55,15 @@
     vpor        \r, \r, \t
 .endm
 
+# out vector \o = x - lo, or -1 outside the range, for the x vector in \x,
+# which is kept. Uses \t.
+.macro IDENTITY2 x, o, t
+    vpsubq      \t, \x, ymm14
+    vpsubq      \o, \x, ymm15
+    vpcmpgtq    \t, \t, ymm12
+    vpor        \o, \o, \t
+.endm
+
 # out vector \g = table[x - lo], or -1 outside the range, for the x vector in
 # \r. Uses \m.
 .macro LOOKUP r, m, g
@@ -124,24 +133,38 @@ unique_inverse_i64:
     lea         r11, [rdx + rcx * 8 - VBYTES]
     sub         rcx, STEP
     jb          .Lid_rest
-.p2align 4
-.Lid_loop:
     vmovdqu     ymm0, [rdi]
     vmovdqu     ymm1, [rdi + VBYTES]
     vmovdqu     ymm2, [rdi + 2 * VBYTES]
     vmovdqu     ymm3, [rdi + 3 * VBYTES]
-    IDENTITY    ymm0, ymm4
-    IDENTITY    ymm1, ymm5
-    IDENTITY    ymm2, ymm6
-    IDENTITY    ymm3, ymm7
-    vmovdqu     [rdx], ymm0
-    vmovdqu     [rdx + VBYTES], ymm1
-    vmovdqu     [rdx + 2 * VBYTES], ymm2
-    vmovdqu     [rdx + 3 * VBYTES], ymm3
+.p2align 4
+.Lid_loop:
+    # ymm0 to ymm3 hold this step's elements; the next step's are loaded
+    # before this step's results are stored.
+    IDENTITY2   ymm0, ymm4, ymm8
+    IDENTITY2   ymm1, ymm5, ymm9
+    IDENTITY2   ymm2, ymm6, ymm10
+    IDENTITY2   ymm3, ymm7, ymm11
+    sub         rcx, STEP
+    jb          .Lid_end
+    vmovdqu     ymm0, [rdi + STEP_BYTES]
+    vmovdqu     ymm1, [rdi + STEP_BYTES + VBYTES]
+    vmovdqu     ymm2, [rdi + STEP_BYTES + 2 * VBYTES]
+    vmovdqu     ymm3, [rdi + STEP_BYTES + 3 * VBYTES]
+    vmovdqu     [rdx], ymm4
+    vmovdqu     [rdx + VBYTES], ymm5
+    vmovdqu     [rdx + 2 * VBYTES], ymm6
+    vmovdqu     [rdx + 3 * VBYTES], ymm7
     add         rdi, STEP_BYTES
     add         rdx, STEP_BYTES
-    sub         rcx, STEP
-    jae         .Lid_loop
+    jmp         .Lid_loop
+.Lid_end:
+    vmovdqu     [rdx], ymm4
+    vmovdqu     [rdx + VBYTES], ymm5
+    vmovdqu     [rdx + 2 * VBYTES], ymm6
+    vmovdqu     [rdx + 3 * VBYTES], ymm7
+    add         rdi, STEP_BYTES
+    add         rdx, STEP_BYTES
 .Lid_rest:
     add         rcx, STEP - LANES
     js          .Lid_last
