@@ -57,3 +57,11 @@ All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first
 - **compare:** significantly faster, 1.066x [1.060 – 1.072]
 - **Kept:** yes
 - **Notes:** largest where the searches are short: 1.20x at 16 elements with 64 needles, 1.08x at 4,096, 1.04x at 1,048,576; with 1,000 needles 1.15x at 16 and 1.02x at 1,048,576.
+
+## 8. The third step without a gather
+
+- **Idea:** the third probe is one of four elements, also known before the sweep: three `vblendvps` by the two masks before it pick it.
+- **check:** pass
+- **compare:** significantly faster, 1.030x [1.024 – 1.035]
+- **Kept:** yes
+- **Notes:** 1.04x with 64 needles from 1,024 to 1,048,576 elements and 1.09x at 16; 1.01x to 1.02x with 1,000 needles. A fourth step this way would take seven blends for one gather; not tried.

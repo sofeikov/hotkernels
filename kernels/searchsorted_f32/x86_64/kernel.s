@@ -29,9 +29,9 @@
 # chunk is done its positions are widened to 64-bit answers in place, from
 # the end of the chunk down, so that no store reaches a position not yet read.
 #
-# The first two steps need no gather: every search probes the same element
-# first, and one of two elements second, chosen by the first compare
-# (`vblendvps`).
+# The first three steps need no gather: every search probes the same element
+# first, one of two elements second and one of four third, all known before
+# the sweep and chosen with the masks of the compares before (`vblendvps`).
 #
 # A NaN needle. NumPy orders NaN after everything and equal to itself, so its
 # answer is the index of the first NaN of a, or n. The compare above is false
@@ -125,7 +125,7 @@ searchsorted_f32:
     mov     r11, [rsp - 16]
     cmp     r11, r10
     cmova   r11, r10                    # this chunk's bytes of v
-    # The first two steps need no gather: every search probes a[h1 - 1]
+    # The first three steps need no gather: every search probes a[h1 - 1]
     # first, and then a[h2 - 1] or a[h1 + h2 - 1], chosen by the first
     # compare.
     mov     r9, rcx
@@ -140,6 +140,8 @@ searchsorted_f32:
     sub     r9, rax
     vbroadcastss ymm13, dword ptr [rdi + rax * 4 - 4]
     vbroadcastss ymm14, dword ptr [rbx + rax * 4]
+    test    r9, r9
+    jnz     .Lthree
     xor     ebx, ebx
 .Lfirst2:
     vmovups ymm4, [rsi + rbx]
@@ -155,6 +157,47 @@ searchsorted_f32:
     add     rbx, 32
     cmp     rbx, r11
     jb      .Lfirst2
+    jmp     .Lwide                      # n is 2 or 3: no step is left
+    # And the third probe is one of four elements, a[h3 - 1], a[h2 + h3 - 1],
+    # a[h1 + h3 - 1] or a[h1 + h2 + h3 - 1], chosen by the two compares
+    # before it.
+.Lthree:
+    mov     [rsp - 40], r10
+    mov     [rsp - 48], r11
+    lea     r10, [rdi + rax * 4 - 4]    # &a[h2 - 1]
+    lea     rax, [rbx + rax * 4]        # &a[h1 + h2 - 1]
+    lea     r11, [r9 + 1]
+    shr     r11, 1                      # h3
+    sub     r9, r11
+    vmovd   xmm7, r11d
+    vpbroadcastd ymm7, xmm7
+    vbroadcastss ymm2, dword ptr [rdi + r11 * 4 - 4]
+    vbroadcastss ymm3, dword ptr [r10 + r11 * 4]
+    vbroadcastss ymm5, dword ptr [rbx + r11 * 4]
+    vbroadcastss ymm6, dword ptr [rax + r11 * 4]
+    mov     r10, [rsp - 40]
+    mov     r11, [rsp - 48]
+    xor     ebx, ebx
+.Lfirst3:
+    vmovups ymm4, [rsi + rbx]
+    vcmpunordps ymm11, ymm4, ymm4
+    vorps   ymm15, ymm15, ymm11
+    vcmpltps ymm11, ymm10, ymm4         # first compare
+    vblendvps ymm1, ymm13, ymm14, ymm11
+    vcmpltps ymm1, ymm1, ymm4           # second
+    vblendvps ymm0, ymm2, ymm3, ymm1
+    vblendvps ymm9, ymm5, ymm6, ymm1
+    vblendvps ymm0, ymm0, ymm9, ymm11
+    vcmpltps ymm0, ymm0, ymm4           # third
+    vpand   ymm11, ymm11, ymm8
+    vpand   ymm1, ymm1, ymm12
+    vpand   ymm0, ymm0, ymm7
+    vpaddd  ymm11, ymm11, ymm1
+    vpaddd  ymm11, ymm11, ymm0
+    vmovdqu [rdx + rbx], ymm11
+    add     rbx, 32
+    cmp     rbx, r11
+    jb      .Lfirst3
     test    r9, r9
     jz      .Lwide
     jmp     .Lstep
@@ -215,7 +258,7 @@ searchsorted_f32:
     test    rbx, rbx
     jnz     .Llastprobe
     jmp     .Lnext
-    # n <= 3: the steps without a gather were all; the same widening, without
+    # n <= 7: the steps without a gather were all; the same widening, without
     # a probe.
 .Lwide:
     mov     rbx, r11
