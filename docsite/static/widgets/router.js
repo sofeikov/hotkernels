@@ -579,8 +579,8 @@ const STATEMENTS = [
         serve: (c) => kernel(c.extra.right ? c.type.right : c.type.k) },
     ],
   },
-  { // hook_method.c search_taker and run_search: on ARM64 a short sorted array is counted, not searched
-    // (SEARCH_EDGES_MAX_F64, _F32 and _I64; docs/search-edges-design.md).
+  { // hook_method.c search_taker and run_search: a short sorted array is counted, not searched
+    // (SEARCH_EDGES_MAX_F64, _F32 and _I64, which differ by architecture; docs/search-edges-design.md).
     family: SEARCH, code: "np.digitize(x, bins)", array: "bins", sizes: false,
     types: [
       T("float64", null, { k: "searchsorted_right_f64", edges: "searchsorted_edges_f64" }),
@@ -589,16 +589,16 @@ const STATEMENTS = [
     ],
     typeText: "bins and x are float64, float32 or int64, of one type (float64 bins also take float32 x)",
     extra: { label: "Bins", options: [
-      { label: "6 edges, Apple Silicon", ok: true, short: true, arm: true },
-      { label: "6 edges, x86-64", ok: true, short: true },
+      { label: "6 edges", ok: true, short: true },
       { label: "1,000 edges", ok: true },
     ] },
     path: [
       { hook: "method", via: "np.digitize(x, bins) checks that the bins increase, then calls np.searchsorted(bins, x, side='right'), which calls bins.searchsorted(x, side='right'). right=True searches the left side.",
         checks: (c) => common(c, { layout: "bins is one-dimensional and contiguous", given: ["x is an array of the bins' element type, of any shape; no sorter"] }),
-        // Up to 15 float64, 10 float32 or 12 int64 edges on Apple Silicon: a count of the edges below each value.
-        serve: (c) => (c.extra.short && c.extra.arm
-          ? builtin(c.type.edges, "the edges below each value counted, two or four values at a time, with no branch")
+        // Up to 15 float64, 10 float32 or 12 int64 edges on Apple Silicon, and 20, 24 or 10 on x86-64:
+        // a count of the edges below each value.
+        serve: (c) => (c.extra.short
+          ? builtin(c.type.edges, "the edges below each value counted, several values at a time, with no branch")
           : kernel(c.type.k)) },
     ],
   },
