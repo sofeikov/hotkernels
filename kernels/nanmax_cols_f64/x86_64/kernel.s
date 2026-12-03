@@ -9,23 +9,37 @@
 #
 # bottleneck starts each column at -inf and replaces it with each element v,
 # in row order, for which v >= extreme. A NaN never compares; among equal
-# elements the last wins, which decides the sign of a zero. Here the same
-# test is made in the same order, `vcmppd` (GE_OQ) and `vblendvpd`, so the
-# results are bottleneck's bits. There is no "found" flag: a column that ends
-# at -inf is read again at the end, and given NaN, the positive quiet NaN, if
-# it holds no number.
+# elements the last wins, which decides the sign of a zero. The kernel makes
+# two passes, the second only when the first's results say so.
+#
+# The fast pass takes each column's maximum with one `vmaxpd` per vector of
+# four columns, from -inf: acc = v > acc ? v : acc. `vmaxpd` returns its
+# second operand when either is a NaN, so with v first a NaN, quiet or
+# signalling, leaves acc as it was. That is bottleneck's value, so its bits,
+# except where they can differ:
+#   +-0.0  equal elements keep the first, where bottleneck keeps the last,
+#          and +0.0 and -0.0 are equal.
+#   -inf   the column held -inf and otherwise only NaN (the answer), or
+#          nothing but NaN (bottleneck's NaN).
+# If any result is one of these, the exact pass runs every block of columns
+# that has one again, from -inf over all the rows: `vcmppd` (GE_OQ, v >=
+# extreme) and `vblendvpd`, bottleneck's test in its order, so its bits.
+# There is no "found" flag: a column the exact pass leaves at -inf is read
+# again at the end, and given NaN, the positive quiet NaN, if it holds no
+# number.
 #
 # Columns are taken in blocks of W = 32, 16, 8, 4, 2 or 1, the largest that
 # is not wider than the matrix, chosen once per call: W / 4 accumulators of
 # four columns, ymm0 up (xmm0 for 2, its low lane for 1). Blocks start at
 # column 0, W, 2W, ...; the columns left over are one more block that ends at
 # the last column and overlaps the one before. Doing a column twice over the
-# same rows gives the same bits, so the overlap is harmless.
+# same rows gives the same bits in either pass, so the overlap is harmless.
 #
-# The rows are taken in tiles of about TILE_BYTES, so that a matrix wider
-# than one block is read from memory once: for each tile, each block starts
-# from out (from -inf in the first tile), runs over the tile's rows in order
-# and is stored back to out.
+# The fast pass takes the rows in tiles of about TILE_BYTES, so that a matrix
+# wider than one block is read from memory once: for each tile, each block
+# starts from out (from -inf in the first tile), runs over the tile's rows in
+# order and is stored back to out. The exact pass takes all the rows as one
+# tile.
 #
 # Registers: rdi the tile's first row, rsi out, rcx cols, r8 bytes from row to
 # row, rdx rows from the tile on, r11 rows in the tile, rax the block's first
@@ -40,7 +54,8 @@
 .set TILE_ROWS, -8
 .set A_START, -16
 .set ROWS, -24
-# vcmppd predicate: greater than or equal, ordered, quiet.
+# vcmppd predicates: equal, and greater than or equal; ordered, quiet.
+.set EQ_OQ, 0x00
 .set GE_OQ, 0x1d
 
 .section .rodata
@@ -52,84 +67,47 @@
 
 .text
 
-# One vector of a row: v = the element, t = (v >= acc), acc = t ? v : acc.
+# One vector of a row in the exact pass: t = (v >= acc), acc = t ? v : acc.
 .macro XROW ld, v, t, acc, off
     \ld     \v, [r10 + \off]
     vcmppd  \t, \v, \acc, GE_OQ
     vblendvpd \acc, \acc, \v, \t
 .endm
 
-# ---- The rows of one tile, in blocks of W columns.
-#      ld: the load of one accumulator; r: the vector registers' prefix.
-.macro PATH W, K, ld, r
-.Ltile\W:
-    mov     r11, [rsp + TILE_ROWS]
-    cmp     r11, rdx
-    cmova   r11, rdx                    # rows in this tile
-    xor     eax, eax
-.Lblock\W:
-    lea     r10, [rax + \W]
-    cmp     r10, rcx
-    jbe     1f
-    mov     rax, rcx                    # the last block ends at the last column
-    sub     rax, \W
-1:
-    lea     r10, [rsi + rax * 8]
-    cmp     rdi, [rsp + A_START]
-    je      2f
-    \ld     \r\()0, [r10]
-    .if \K > 1
-    \ld     \r\()1, [r10 + 32]
-    .endif
-    .if \K > 2
-    \ld     \r\()2, [r10 + 64]
-    \ld     \r\()3, [r10 + 96]
-    .endif
-    .if \K > 4
-    \ld     \r\()4, [r10 + 128]
-    \ld     \r\()5, [r10 + 160]
-    \ld     \r\()6, [r10 + 192]
-    \ld     \r\()7, [r10 + 224]
-    .endif
-    jmp     3f
-2:  # the first tile: from -inf
-    vbroadcastsd ymm0, [rip + .Lneginf]
-    .irp k, 1, 2, 3, 4, 5, 6, 7
-    .if \k < \K
-    vmovapd ymm\k, ymm0
-    .endif
-    .endr
-3:
-    lea     r10, [rdi + rax * 8]
-    mov     r9, r11
-.p2align 4
-.Lrow\W:
+# The same in the fast pass: acc = v > acc ? v : acc, and acc for a NaN v.
+.macro FROW ld, v, t, acc, off
+    \ld     \v, [r10 + \off]
+    vmaxpd  \acc, \v, \acc
+.endm
+
+# The accumulators of a block of W columns from out at r10.
+.macro ACCLOAD W
     .if \W >= 4
-    XROW vmovupd, ymm8, ymm9, ymm0, 0
+    vmovupd ymm0, [r10]
     .endif
     .if \W >= 8
-    XROW vmovupd, ymm10, ymm11, ymm1, 32
+    vmovupd ymm1, [r10 + 32]
     .endif
     .if \W >= 16
-    XROW vmovupd, ymm12, ymm13, ymm2, 64
-    XROW vmovupd, ymm14, ymm15, ymm3, 96
+    vmovupd ymm2, [r10 + 64]
+    vmovupd ymm3, [r10 + 96]
     .endif
     .if \W >= 32
-    XROW vmovupd, ymm8, ymm9, ymm4, 128
-    XROW vmovupd, ymm10, ymm11, ymm5, 160
-    XROW vmovupd, ymm12, ymm13, ymm6, 192
-    XROW vmovupd, ymm14, ymm15, ymm7, 224
+    vmovupd ymm4, [r10 + 128]
+    vmovupd ymm5, [r10 + 160]
+    vmovupd ymm6, [r10 + 192]
+    vmovupd ymm7, [r10 + 224]
     .endif
     .if \W == 2
-    XROW vmovupd, xmm8, xmm9, xmm0, 0
+    vmovupd xmm0, [r10]
     .endif
     .if \W == 1
-    XROW vmovsd, xmm8, xmm9, xmm0, 0
+    vmovsd  xmm0, [r10]
     .endif
-    add     r10, r8
-    dec     r9
-    jnz     .Lrow\W
-    lea     r10, [rsi + rax * 8]
+.endm
+
+# The accumulators of a block of W columns to out at r10.
+.macro ACCSTORE W
     .if \W >= 4
     vmovupd [r10], ymm0
     .endif
@@ -152,14 +130,141 @@
     .if \W == 1
     vmovsd  [r10], xmm0
     .endif
+.endm
+
+# Every accumulator of a block of W columns at -inf.
+.macro ACCINIT W
+    vbroadcastsd ymm0, [rip + .Lneginf]
+    .irp k, 1, 2, 3, 4, 5, 6, 7
+    .if \k < \W / 4
+    vmovapd ymm\k, ymm0
+    .endif
+    .endr
+.endm
+
+# One row of a block of W columns at r10, with the row macro `row`.
+.macro ROW W, row
+    .if \W >= 4
+    \row vmovupd, ymm8, ymm9, ymm0, 0
+    .endif
+    .if \W >= 8
+    \row vmovupd, ymm10, ymm11, ymm1, 32
+    .endif
+    .if \W >= 16
+    \row vmovupd, ymm12, ymm13, ymm2, 64
+    \row vmovupd, ymm14, ymm15, ymm3, 96
+    .endif
+    .if \W >= 32
+    \row vmovupd, ymm8, ymm9, ymm4, 128
+    \row vmovupd, ymm10, ymm11, ymm5, 160
+    \row vmovupd, ymm12, ymm13, ymm6, 192
+    \row vmovupd, ymm14, ymm15, ymm7, 224
+    .endif
+    .if \W == 2
+    \row vmovupd, xmm8, xmm9, xmm0, 0
+    .endif
+    .if \W == 1
+    \row vmovsd, xmm8, xmm9, xmm0, 0
+    .endif
+.endm
+
+# rax = the first column of the block at rax, moved back to end at the last
+# column if it would pass it.
+.macro BLOCKSTART W
+    lea     r10, [rax + \W]
+    cmp     r10, rcx
+    jbe     1f
+    mov     rax, rcx
+    sub     rax, \W
+1:
+.endm
+
+# Jump to \prefix\W for the block width of the matrix.
+.macro DISPATCH prefix
+    cmp     rcx, 32
+    jae     \prefix\()32
+    cmp     rcx, 16
+    jae     \prefix\()16
+    cmp     rcx, 8
+    jae     \prefix\()8
+    cmp     rcx, 4
+    jae     \prefix\()4
+    cmp     rcx, 2
+    jae     \prefix\()2
+    jmp     \prefix\()1
+.endm
+
+# ---- The fast pass, in blocks of W columns, tile by tile.
+.macro FAST W
+.Lftile\W:
+    mov     r11, [rsp + TILE_ROWS]
+    cmp     r11, rdx
+    cmova   r11, rdx                    # rows in this tile
+    xor     eax, eax
+.Lfblock\W:
+    BLOCKSTART \W
+    lea     r10, [rsi + rax * 8]
+    cmp     rdi, [rsp + A_START]
+    je      2f
+    ACCLOAD \W
+    jmp     3f
+2:  # the first tile: from -inf
+    ACCINIT \W
+3:
+    lea     r10, [rdi + rax * 8]
+    mov     r9, r11
+.p2align 4
+.Lfrow\W:
+    ROW \W, FROW
+    add     r10, r8
+    dec     r9
+    jnz     .Lfrow\W
+    lea     r10, [rsi + rax * 8]
+    ACCSTORE \W
     add     rax, \W
     cmp     rax, rcx
-    jb      .Lblock\W
+    jb      .Lfblock\W
     mov     r10, r11
     imul    r10, r8
     add     rdi, r10                    # the next tile
     sub     rdx, r11
-    jnz     .Ltile\W
+    jnz     .Lftile\W
+    jmp     .Lcheck
+.endm
+
+# ---- The exact pass, in blocks of W columns, over all the rows of each
+#      block whose fast results hold a zero or -inf.
+.macro EXACT W
+.Leblock\W:
+    BLOCKSTART \W
+    lea     r10, [rsi + rax * 8]
+    mov     r9d, \W
+4:
+    mov     r11, [r10]
+    cmp     r11, [rip + .Lneginf]
+    je      5f
+    add     r11, r11                    # 0 for either zero
+    jz      5f
+    add     r10, 8
+    dec     r9d
+    jnz     4b
+    jmp     6f                          # the fast results are right
+5:
+    ACCINIT \W
+    lea     r10, [rdi + rax * 8]
+    mov     r9, rdx
+.p2align 4
+.Lerow\W:
+    ROW \W, XROW
+    add     r10, r8
+    dec     r9
+    jnz     .Lerow\W
+    lea     r10, [rsi + rax * 8]
+    ACCSTORE \W
+6:
+    add     rax, \W
+    cmp     rax, rcx
+    jb      .Leblock\W
     jmp     .Lfixup
 .endm
 
@@ -195,29 +300,62 @@ nanmax_cols_f64:
     cmovb   rax, r9
     mov     [rsp + TILE_ROWS], rax
 .Lwidth:
-    cmp     rcx, 32
-    jae     .Ltile32
-    cmp     rcx, 16
-    jae     .Ltile16
-    cmp     rcx, 8
-    jae     .Ltile8
-    cmp     rcx, 4
-    jae     .Ltile4
-    cmp     rcx, 2
-    jae     .Ltile2
-    jmp     .Ltile1
+    DISPATCH .Lftile
 
-    PATH 32, 8, vmovupd, ymm
-    PATH 16, 4, vmovupd, ymm
-    PATH 8, 2, vmovupd, ymm
-    PATH 4, 1, vmovupd, ymm
-    PATH 2, 1, vmovupd, xmm
-    PATH 1, 1, vmovsd, xmm
+    FAST 32
+    FAST 16
+    FAST 8
+    FAST 4
+    FAST 2
+    FAST 1
+
+    # ---- Does any fast result hold a zero or -inf?
+.Lcheck:
+    cmp     rcx, 4
+    jb      .Lcheckscalar
+    vxorpd  xmm1, xmm1, xmm1
+    vbroadcastsd ymm2, [rip + .Lneginf]
+    xor     eax, eax
+.Lcheckvec:
+    BLOCKSTART 4
+    vmovupd ymm0, [rsi + rax * 8]
+    vcmppd  ymm3, ymm0, ymm1, EQ_OQ
+    vcmppd  ymm4, ymm0, ymm2, EQ_OQ
+    vorpd   ymm3, ymm3, ymm4
+    vtestpd ymm3, ymm3
+    jnz     .Lredo
+    add     rax, 4
+    cmp     rax, rcx
+    jb      .Lcheckvec
+    jmp     .Ldone
+.Lcheckscalar:
+    xor     eax, eax
+.Lcheckone:
+    mov     r11, [rsi + rax * 8]
+    cmp     r11, [rip + .Lneginf]
+    je      .Lredo
+    add     r11, r11                    # 0 for either zero
+    jz      .Lredo
+    inc     rax
+    cmp     rax, rcx
+    jb      .Lcheckone
+    jmp     .Ldone
+
+.Lredo:
+    mov     rdi, [rsp + A_START]
+    mov     rdx, [rsp + ROWS]
+    xor     eax, eax
+    DISPATCH .Leblock
+
+    EXACT 32
+    EXACT 16
+    EXACT 8
+    EXACT 4
+    EXACT 2
+    EXACT 1
 
     # ---- A column at -inf holds no number but -inf: NaN if none at all.
 .Lfixup:
-    mov     rdi, [rsp + A_START]
-    mov     rdx, [rsp + ROWS]
     mov     r11, [rip + .Lneginf]
     xor     eax, eax
 .Lfix:
@@ -238,6 +376,7 @@ nanmax_cols_f64:
     inc     rax
     cmp     rax, rcx
     jb      .Lfix
+.Ldone:
     mov     rax, rcx
     vzeroupper
     ret
