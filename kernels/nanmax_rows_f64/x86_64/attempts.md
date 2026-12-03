@@ -17,3 +17,11 @@ Attempt 1 is the naive C. The attempts after it are assembly, on the Intel Core 
 - **compare:** n/a (first assembly). `run` at a load average of 5.8: 4.00x [3.98 – 4.03] over the naive C across the three timed sets. Default (37 columns) 2.47x (3.07x at 1,024, 3.79x at 65,536, 1.64x at 16,777,216); rows of 4 10.5x (16x from 256 to 65,536 elements: 0.11 ns per element against 1.7); rows of 252 2.47x (6.1x from 256 to 4,096, 1.4x from 1,048,576, where both wait on memory). Under one row (16 and 64 elements at 252 columns) 0.83x, 1.1 ns against 0.9.
 - **Kept:** yes
 - **Notes:** with the output 16 bytes behind the input the speed is the same (1.01x overall in `run`'s second table). Rows of 252 run at about 42 cycles per row, near the two `vmaxpd` per cycle the 63 vectors of a row need.
+
+## 3. Four rows at a time up to 63 columns
+
+- **Idea:** take rows of 32 to 63 columns, the default set's 37 among them, four at a time as well: each row as its first 32 and last 32 elements, sixteen vectors into four maxima, then the four rows reduced and tested together as for narrower rows. A row at a time had eight maxima to set up, combine and reduce across lanes, and a scalar test, for 37 elements.
+- **check:** pass
+- **compare:** significantly faster, 1.016x [1.014 – 1.018], at a load average of 6.4
+- **Kept:** yes
+- **Notes:** all of it in the default set: 1.24x at 1,024 (77.5 ns to 62.4) and 1.28x at 4,096, nothing from 65,536; 0.86x at 256 (16.8 ns to 19.5), which is six rows, taken as two groups of four overlapping by two. Rows of 4 and 252 unchanged.

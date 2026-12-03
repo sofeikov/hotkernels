@@ -20,15 +20,16 @@
 # the earlier: only a zero differs, and a zero is fixed after.
 #
 # The way through is chosen once per call, from the width:
-#   4..31 columns, four rows or more: four rows at a time. Each row is taken
-#       as two, four or eight vectors, the first and the last 4, 8 or 16
-#       elements of the row, into one vector of maxima; the four vectors are
+#   4..63 columns, four rows or more: four rows at a time. Each row is taken
+#       as two, four, eight or sixteen vectors, the first and the last 4, 8,
+#       16 or 32 elements of the row, into one vector of maxima; the four
+#       vectors are
 #       reduced together into one vector of the four rows' results, stored
 #       at once. When the rows do not divide by four the last four rows are
 #       taken again, overlapping results already written with the same
 #       values.
 #   any other width, or fewer than four rows: a row at a time. From 32
-#       columns eight maxima over blocks of 32 elements, the elements left
+#       columns (64 with four rows or more) eight maxima over blocks of 32 elements, the elements left
 #       after the blocks one more block ending at the row's last element;
 #       under 4 columns one element at a time; between, as above.
 # Every result is then tested: a zero is replaced by the row's last zero,
@@ -49,12 +50,13 @@
 # Bytes of one element, and of the eight vectors of a block.
 .set ELEM, 8
 .set BLOCK, 256
-# Row widths in bytes at which the way through changes: 4, 8, 16 and 32
+# Row widths in bytes at which the way through changes: 4, 8, 16, 32 and 64
 # columns.
 .set W4, 32
 .set W8, 64
 .set W16, 128
 .set W32, 256
+.set W64, 512
 # Red-zone slots below rsp: the number of rows, returned at the end, and n's
 # register while the fix-up borrows it.
 .set ROWS_SLOT, -8
@@ -132,6 +134,38 @@
     vmaxpd  ymm4, ymm4, ymm5
     vmaxpd  ymm6, ymm6, ymm7
     vmaxpd  \d, ymm4, ymm6
+.endm
+
+# As ROW4, 32..63 columns: the first 32 elements and the last 32, four
+# vectors at a time into four maxima. ymm4 to ymm11 are scratch.
+.macro ROW32 d, p
+    vmovupd ymm4, [\p]
+    vmovupd ymm5, [\p + 32]
+    vmovupd ymm6, [\p + 64]
+    vmovupd ymm7, [\p + 96]
+    vmaxpd  ymm4, ymm4, ymm15
+    vmaxpd  ymm5, ymm5, ymm15
+    vmaxpd  ymm6, ymm6, ymm15
+    vmaxpd  ymm7, ymm7, ymm15
+    TAKE4   \p+128, \p+160, \p+192, \p+224
+    TAKE4   \p+rcx-256, \p+rcx-224, \p+rcx-192, \p+rcx-160
+    TAKE4   \p+rcx-128, \p+rcx-96, \p+rcx-64, \p+rcx-32
+    vmaxpd  ymm4, ymm4, ymm5
+    vmaxpd  ymm6, ymm6, ymm7
+    vmaxpd  \d, ymm4, ymm6
+.endm
+
+# Four vectors at the addresses \a to \d into the maxima ymm4 to ymm7,
+# through ymm8 to ymm11.
+.macro TAKE4 a, b, c, d
+    vmovupd ymm8, [\a]
+    vmovupd ymm9, [\b]
+    vmovupd ymm10, [\c]
+    vmovupd ymm11, [\d]
+    vmaxpd  ymm4, ymm8, ymm4
+    vmaxpd  ymm5, ymm9, ymm5
+    vmaxpd  ymm6, ymm10, ymm6
+    vmaxpd  ymm7, ymm11, ymm7
 .endm
 
 # Four rows at a time, each by the macro \row, from the row at rdi; their
@@ -217,11 +251,14 @@ nanmax_rows_f64:
     jb      .Lg8
     cmp     rcx, W32
     jb      .Lg16
+    cmp     rcx, W64
+    jb      .Lg32
     jmp     .Lrow
 
     GROUP   .Lg4, ROW4
     GROUP   .Lg8, ROW8
     GROUP   .Lg16, ROW16
+    GROUP   .Lg32, ROW32
 
     # A row at a time: the row from rdi to r10 into xmm0.
 .p2align 4
