@@ -48,6 +48,9 @@ import { h, seg, stat, loadData, fmtN } from "./util.js";
 
 // The kinds of record, as the registry's `Kind` names them.
 const READING = "reading", MATCHING = "matching", FUSION = "fusion", REJECTED = "rejected";
+// The kinds of record the layer applies. A record of another kind, a rejected equation or a law that is true
+// and not applied (a candidate), is never a step of an example.
+const APPLIED_KINDS = new Set([READING, MATCHING, FUSION]);
 // The two groups of the picker.
 const GROUP_APPLIED = "applied", GROUP_REJECTED = "rejected";
 // How the figure writes an architecture's name.
@@ -325,7 +328,7 @@ export default async function mount(el) {
   // A law the figure names and the registry no longer has is a figure that is out of date: say so, loudly.
   for (const [key, example] of Object.entries(APPLIED)) {
     for (const name of example.steps.flatMap((step) => step.laws)) {
-      if (!byName.has(name) || byName.get(name).kind === REJECTED) throw new Error(`fuselaws: ${key} names ${name}, which is no law the layer applies`);
+      if (!byName.has(name) || !APPLIED_KINDS.has(byName.get(name).kind)) throw new Error(`fuselaws: ${key} names ${name}, which is no law the layer applies`);
     }
   }
 

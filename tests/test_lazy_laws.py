@@ -11,6 +11,10 @@ what the layer computes for it. These tests hold each one, by its kind:
 - A rejected equation, and a law on an architecture it does not hold on: its
   two sides still differ on its counterexample, and the layer gives the left
   side's bits there.
+- A candidate, a law that is true and not applied: its two sides have the
+  same bits in plain NumPy, and where its warnings are not NumPy's, the
+  operands that show it still do. The one that is built is run with its
+  switch off and on: NumPy's bits both ways, and applied only when on.
 
 The operands are the judge's value classes at every length to 65, every
 tuple of the special values, and every number at the values where an
@@ -34,6 +38,7 @@ import pytest
 
 from judge import cases
 from prototypes.lazy import LazyArray, array, evaluate, fuse, get_lazy, laws
+from prototypes.lazy.programs import candidates, corpus
 
 # Seed of every random array in these tests.
 SEED = 0
@@ -64,6 +69,12 @@ REPEATS = 17
 SIDED = [law.name for law in laws.LAWS if law.kind in (laws.Kind.READING, laws.Kind.MATCHING)]
 FUSION = [law.name for law in laws.LAWS if law.kind is laws.Kind.FUSION]
 WITH_COUNTEREXAMPLE = [law.name for law in laws.LAWS if law.counterexample is not None]
+CANDIDATES = [law.name for law in laws.LAWS if law.kind is laws.Kind.CANDIDATE]
+CANDIDATES_SIDED = [name for name in CANDIDATES if laws.by_name(name).written is not None]
+CANDIDATES_BUILT = [name for name in CANDIDATES if laws.by_name(name).switch is not None]
+CANDIDATES_FLAGGED = [name for name in CANDIDATES if laws.by_name(name).flagged is not None]
+# The floating-point flags a side of a candidate may raise, each made an error to see which side raises one.
+RAISED = {"over": "raise", "invalid": "raise", "divide": "raise"}
 
 lazy = get_lazy()
 
@@ -280,16 +291,17 @@ def laws_named(side: Callable[..., Any], law: laws.Law) -> set[str]:
     return before | {name for node in todo for name in fuse.laws_of(node)}
 
 
-def counterexample(law: laws.Law) -> tuple[list[numpy.ndarray], list[float]]:
+def counterexample(law: laws.Law, flags: bool = False) -> tuple[list[numpy.ndarray], list[float]]:
     """Build the operands on which a law's two sides differ.
 
     Args:
-        law: A record with a counterexample.
+        law: A record with a counterexample, or with operands on which its sides' flags differ.
+        flags: Whether to build the second of those and not the first.
 
     Returns:
         (arrays, numbers), each array its values repeated `REPEATS` times.
     """
-    values = law.counterexample
+    values = law.flagged if flags else law.counterexample
     arrays = [numpy.tile(numpy.array(one, dtype=numpy.float64), REPEATS) for one in values[:law.arrays]]
     return arrays, list(values[law.arrays:])
 
@@ -345,6 +357,86 @@ def test_the_two_sides_of_a_law_have_the_same_bits_in_numpy(name: str):
     for arrays, numbers in operands(law, range(1, LONGEST + 1)):
         assert same(plain(law.written, arrays, numbers), plain(law.computed, arrays, numbers)), (
             name, len(arrays[0]), numbers)
+
+
+@pytest.mark.parametrize("name", CANDIDATES_SIDED)
+def test_the_two_sides_of_a_candidate_have_the_same_bits_in_numpy(name: str):
+    """A law that is not applied is true all the same: its two sides are one result in NumPy, on either architecture.
+
+    Nothing of the layer is asked: it does not compute by the law. What is kept is that the equation holds, so
+    that building the law starts from there.
+    """
+    law = laws.by_name(name)
+    for arrays, numbers in operands(law, range(1, LONGEST + 1)):
+        assert same(plain(law.written, arrays, numbers), plain(law.computed, arrays, numbers)), (
+            name, len(arrays[0]), numbers)
+
+
+def raises_a_flag(side: Callable[..., Any], arrays: list[numpy.ndarray], numbers: list[float]) -> bool:
+    """Say whether one side of a law raises a floating-point flag in plain NumPy.
+
+    Args:
+        side: The function.
+        arrays: Its arrays.
+        numbers: Its numbers.
+
+    Returns:
+        True when NumPy reports an overflow, an invalid operation or a division by zero while computing it.
+    """
+    with numpy.errstate(**RAISED):
+        try:
+            plain(side, arrays, numbers)
+        except FloatingPointError:
+            return True
+    return False
+
+
+@pytest.mark.parametrize("name", CANDIDATES_FLAGGED)
+def test_a_candidate_whose_warnings_are_not_numpys_still_differs_in_them(name: str):
+    """What the program wrote warns, what the law would compute does not, and the values are the same.
+
+    This is why such a law could be applied only where nothing is reported. If the two sides have come to
+    warn alike, the condition on the record is to be looked at again.
+    """
+    law = laws.by_name(name)
+    arrays, numbers = counterexample(law, flags=True)
+    assert same(plain(law.written, arrays, numbers), plain(law.computed, arrays, numbers))
+    assert raises_a_flag(law.written, arrays, numbers) and not raises_a_flag(law.computed, arrays, numbers)
+
+
+@pytest.mark.parametrize("name", CANDIDATES_BUILT)
+def test_a_candidate_that_is_built_is_numpys_and_is_applied_only_when_switched_on(name: str):
+    """Each program of a built candidate has NumPy's bits with its switch off and on, and the law is applied only
+    when it is on, to the programs its condition holds in."""
+    law = laws.by_name(name)
+    before = getattr(fuse, law.switch.name)
+    try:
+        for switched in (False, True):
+            setattr(fuse, law.switch.name, switched)
+            for program in law.programs:
+                for shapes in shapes_of(program):
+                    for special in (False, True):
+                        arrays = program_arrays(program, shapes, special)
+                        numbers = list(NUMBERS[:program.numbers])
+                        fuse.STATS.reset()
+                        got = through_the_layer(program.run, arrays, numbers)
+                        assert same(plain(program.run, arrays, numbers), got), (program.name, shapes, special)
+                        assert (fuse.STATS.shared > 0) == (switched and program.fused), (program.name, shapes, switched)
+                        assert fuse.STATS.flagged == 0
+    finally:
+        setattr(fuse, law.switch.name, before)
+
+
+def test_a_candidate_is_off_unless_the_tests_were_asked_to_turn_it_on(request: pytest.FixtureRequest):
+    """Every switch of a built candidate exists in `fuse.py`, and is off in a run of the tests that did not ask for it."""
+    for switch in laws.Switch:
+        assert getattr(fuse, switch.name) is bool(request.config.getoption("--two-readers")), switch
+
+
+def test_the_candidates_are_the_laws_the_miner_measures():
+    """`programs/candidates.py` measures what each candidate could take, under the name its record has."""
+    assert sorted(CANDIDATES) == sorted(candidates.Candidate)
+    assert not any(laws.holds_here(laws.by_name(name)) for name in CANDIDATES)
 
 
 @pytest.mark.parametrize("name", SIDED)
@@ -458,12 +550,65 @@ def test_a_record_that_cannot_be_checked_is_refused():
                          arrays=2, unlimited=laws.SAME_INSTRUCTION)):
         with pytest.raises(laws.BadLaw):
             laws._checked((bad,))
+    built = laws.by_name("two-readers")
+    for bad in (laws.Law(name="one-sided", kind=laws.Kind.CANDIDATE, statement="", condition="",
+                         written=sided.written, arrays=2),
+                laws.Law(name="with-a-limit", kind=laws.Kind.CANDIDATE, statement="", condition="",
+                         written=sided.written, computed=sided.computed, arrays=2, limits=fusion.limits),
+                laws.Law(name="built-with-no-switch", kind=laws.Kind.CANDIDATE, statement="", condition="",
+                         programs=built.programs),
+                laws.Law(name="a-switch-with-no-program", kind=laws.Kind.CANDIDATE, statement="", condition="",
+                         written=sided.written, computed=sided.computed, arrays=2, switch=laws.Switch.SHARE),
+                laws.Law(name="a-law-with-a-switch", kind=laws.Kind.READING, statement="", condition="",
+                         written=sided.written, computed=sided.computed, arrays=2, unlimited=laws.SAME_INSTRUCTION,
+                         switch=laws.Switch.SHARE)):
+        with pytest.raises(laws.BadLaw):
+            laws._checked((bad,))
     with pytest.raises(laws.BadLaw):
         laws._checked((known, known))
     with pytest.raises(laws.BadLaw):
         laws._checked((sided, laws.Law(name="again", kind=laws.Kind.READING, statement="", condition="",
                                        written=sided.written, computed=sided.computed, arrays=2,
                                        table=sided.table, entries=sided.entries, unlimited=sided.unlimited)))
+
+
+# The shape of the arrays of the program below: rows longer than the layer adds from the left.
+MINED_SHAPE = (40, 50)
+
+
+def _every_candidate(np: Any, inputs: tuple) -> tuple:
+    """Write one line for each law the layer does not have, as a program of the corpus is written.
+
+    Args:
+        np: The `numpy` module or a stand-in for it.
+        inputs: Four arrays of `MINED_SHAPE`.
+
+    Returns:
+        The seven results, in the order of `candidates.Candidate`.
+    """
+    a, b, c, d = (np.asarray(each) for each in inputs)
+    product = a * b
+    twice = (product + c) * (product - d)
+    constant = a * np.full(MINED_SHAPE, 0.5) + b
+    index = np.arange(MINED_SHAPE[-1]) * 0.1 + a
+    demand = (a + b * c)[3]
+    scan = np.cumsum(a * b + c, axis=1)
+    fold = np.sum(a * b + c, axis=0)
+    select = np.where(a > 0, np.sqrt(np.abs(b) + 1.0), np.sqrt(np.abs(c) + 1.0))
+    return twice, constant, index, demand, scan, fold, select
+
+
+def test_the_miner_of_candidates_meets_each_law_where_a_program_writes_its_shape():
+    """`programs/candidates.py` counts a pass under each law the layer does not have, in a program with all seven."""
+    rng = numpy.random.default_rng(SEED)
+    program = corpus.Program("every_candidate", "one line for each law", "tests/test_lazy_laws.py",
+                             lambda size: tuple(rng.standard_normal(MINED_SHAPE) for _ in range(4)), _every_candidate,
+                             {corpus.SMALL: "40 x 50", corpus.LARGE: "40 x 50"})
+    found = candidates.stakes_of(program, corpus.SMALL)
+    assert {candidate: stake.count for candidate, stake in found.stakes.items()} == dict.fromkeys(candidates.Candidate, 1)
+    assert all(0.0 < found.share(candidate) < 100.0 for candidate in candidates.Candidate)
+    text = candidates.render([found], corpus.SMALL)
+    assert all(candidate in text for candidate in candidates.Candidate)
 
 
 def test_the_listing_names_every_law():
