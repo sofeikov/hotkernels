@@ -273,8 +273,11 @@
 .type nanmax_cols_f64, @function
 .p2align 4
 nanmax_cols_f64:
+    xor     eax, eax
     cmp     rdx, rcx
-    jb      .Lnorows
+    jae     .Lrows
+    ret                                 # no rows: return 0, write nothing
+.Lrows:
     mov     [rsp + A_START], rdi
     mov     rax, rdx
     sub     rax, rcx
@@ -379,9 +382,6 @@ nanmax_cols_f64:
 .Ldone:
     mov     rax, rcx
     vzeroupper
-    ret
-.Lnorows:
-    xor     eax, eax
     ret
 .size nanmax_cols_f64, .-nanmax_cols_f64
 
