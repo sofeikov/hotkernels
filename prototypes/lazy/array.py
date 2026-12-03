@@ -40,7 +40,7 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 43
+CORE_VERSION = 44
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -2564,6 +2564,7 @@ def use_core(core: Any) -> None:
     if _core is not None:
         at_once_below(0)
         call_loops(None)
+        quick_numbers(False)
         _core.enable(False)
     _core = None
     if core is None or getattr(core, "VERSION", None) != CORE_VERSION:
@@ -2691,6 +2692,39 @@ def call_loops(ufuncs: frozenset | None) -> None:
 def loop_count() -> int:
     """Return how many calls the C core made by their loop (`call_loops`), since the core was loaded."""
     return _core.loop_count() if _core is not None else 0
+
+
+def quick_numbers(on: bool, bare: bool = False) -> None:
+    """Have the C core read and write single elements, and add and compare numbers, itself; or stop it doing so.
+
+    A loop that goes through an array an element at a time is made of
+    `v = a[i, j]`, `v + w` and `a[i, j] = v`. For a float64 or bool array
+    and an index of one whole number for each dimension the core works out
+    the element's address and reads or writes it; for two numbers that are
+    doubles it does the arithmetic and the comparison in C. The values are
+    NumPy's scalars as before. Arithmetic NumPy might report on (a result
+    that is not finite or is smaller than the smallest normal number) is
+    left to NumPy's scalar, and so is everything on other types. Only for
+    calls made at once (`at_once_below`), and only by the C core.
+
+    With `bare`, a number those roads make is handed to the program as
+    NumPy's scalar, which is what the eager program has there, and not
+    inside a lazy array: the number is known, nothing can wait on it, and
+    the next operator on it is NumPy's own. A number read from a strict
+    array stays inside a lazy array, as does every number while a
+    recording is being made.
+
+    Args:
+        on: Whether the core takes those roads. False is how the layer starts.
+        bare: Whether the numbers they make are handed over as NumPy's scalars.
+    """
+    if _core is not None:
+        _core.quick_numbers(on, bare)
+
+
+def quick_counts() -> tuple[int, int, int]:
+    """Return how many elements the C core read, how many it wrote, and how many numbers it made (`quick_numbers`)."""
+    return _core.quick_counts() if _core is not None else (0, 0, 0)
 
 
 def at_once_counts() -> tuple[int, int]:

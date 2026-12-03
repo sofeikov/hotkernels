@@ -45,11 +45,13 @@
 /* The value a NumPy scalar holds, and the processor's floating-point flags, for a call made by its loop. */
 #include <numpy/arrayscalars.h>
 #include <fenv.h>
+#include <float.h>
+#include <math.h>
 #include <string.h>
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 43
+#define CORE_VERSION 44
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
@@ -155,6 +157,8 @@ static int enabled = 0;
 static Py_ssize_t small_limit = 0;
 /* How many calls and writes were made at once that way, for the tools that measure a program. */
 static long long made_at_once = 0, written_at_once = 0;
+/* Whether single elements and numbers take this file's own roads: `quick_numbers(on)`. See `element_read`. */
+static int numbers_quick = 0;
 /* Calls that wrote into the memory of an operand nothing else read, since the module was loaded: `lent_count()`. */
 static long long lent = 0;
 /* The callables a fused kernel can make, and the element type it makes them on: `array.at_once_below` is given
@@ -635,6 +639,17 @@ value_of(PyObject *lazy, int *strict)
         }
         *strict = *strict || PyTuple_GET_ITEM(seen, 1) == Py_True;
         return Py_NewRef(held);
+    }
+    if (held != NULL && SLOT(lazy, lazy_at[L_STEPS]) == empty_tuple) {
+        /* A whole array on its cell, which is what `node_of` finds first: the cell's node, with nothing called. */
+        PyObject *whole = SLOT(held, cell_at[C_NODE]);
+        if (whole != NULL && Py_TYPE(whole) == Node) {
+            if (!has_value(whole)) {
+                return Miss;
+            }
+            *strict = *strict || SLOT(whole, node_at[N_STRICT]) == Py_True;
+            return Py_NewRef(SLOT(whole, node_at[N_VALUE]));
+        }
     }
     PyObject *node = node_of(lazy);
     if (node == NULL) {
@@ -2810,6 +2825,29 @@ memory_now(PyObject *target, PyObject **held)
     return view;
 }
 
+/* `memory_now` for the array a loop writes an element of on every turn: a whole array, not a view, on a cell
+ * whose node has its value. What `writable_as` asks of the node is asked of the value here, which says the same
+ * (`value_admissible` is `rules._admissible` for an array that exists) without the node's number being looked up.
+ * A new reference with `*held` the node; NULL, with no error, for any other array, which `memory_now` decides. */
+static PyObject *
+whole_memory(PyObject *target, PyObject **held)
+{
+    PyObject *cell = SLOT(target, lazy_at[L_HELD]);
+    if (!numbers_quick || cell == NULL || Py_TYPE(cell) != Cell || SLOT(target, lazy_at[L_STEPS]) != empty_tuple) {
+        return NULL;
+    }
+    PyObject *node = SLOT(cell, cell_at[C_NODE]);
+    if (node == NULL || Py_TYPE(node) != Node || !has_value(node)) {
+        return NULL;
+    }
+    PyObject *value = SLOT(node, node_at[N_VALUE]);
+    if (Py_TYPE(value) != Ndarray || PyArray_NDIM((PyArrayObject *)value) == 0 || !value_admissible(value)) {
+        return NULL;
+    }
+    *held = node;
+    return Py_NewRef(value);
+}
+
 /* Note that an array written into at once has been given something of a strict array, and is strict from now on.
  * `held` is what `memory_now` gave. 0, or -1 with an error set. */
 static int
@@ -2843,7 +2881,7 @@ in_place_now(PyObject *target, PyObject *other, PyObject *apply)
     }
     int strict = 0;
     PyObject *alone = SLOT(target, lazy_at[L_HELD]);
-    if (alone != NULL && PyObject_TypeCheck(alone, Generic)) {
+    if (alone != NULL && (Py_TYPE(alone) == &PyDoubleArrType_Type || PyObject_TypeCheck(alone, Generic))) {
         /* A number that holds its value alone: `s += v` makes a new number. */
         PyObject *ufunc = PyDict_GetItemWithError(in_place_ufuncs, apply);
         if (ufunc == NULL) {
@@ -3355,6 +3393,393 @@ is_admissible(PyObject *node)
     return 1;
 }
 
+/* ---- One element read, one written, and arithmetic on two numbers (docs/lazy-replay-design.md, stage 3). A loop
+ * that goes through an array an element at a time makes three kinds of statement, `v = a[i, j]`, `v + w` and
+ * `a[i, j] = v`, and NumPy's own way of each is most of what it costs: finding out what kind of index a tuple is,
+ * and which of the scalar types' operators applies, for eight bytes read, added or written. Where the array is
+ * float64 or bool and the index is a whole number for each dimension, the element's address is worked out here;
+ * where both operands are numbers that are doubles, the arithmetic is C's. The values are NumPy's own scalar
+ * objects as before, so nothing else in the layer can tell. Whatever is not exactly that is NumPy's to make, and so
+ * is any arithmetic whose result NumPy might have something to say about. ---- */
+
+/* How many elements were read, how many written, and how many results of arithmetic and comparison were made that
+ * way since the module was loaded: `quick_counts()`. */
+static long long elements_read = 0, elements_written = 0, numbers_made = 0;
+/* NumPy's own `dtype` objects for float64 and bool: an array is taken when its `dtype` is one of them, which says
+ * native byte order and no metadata in one comparison. */
+static PyArray_Descr *float64_dtype, *bool_dtype;
+/* The largest whole number every double up to it holds exactly, 2 ** 53: a Python `int` is a double to these roads
+ * only when it is no larger, so that its conversion is NumPy's whatever the rounding. */
+#define WHOLE_AS_DOUBLE 9007199254740992LL
+/* NumPy's flag for an array a write into warns about (`NPY_ARRAY_WARN_ON_WRITE`, which its public headers do not
+ * name): the diagonal some old calls give. A write into one is NumPy's to make, with its warning. */
+#define WARNS_ON_WRITE 0x80000000u
+
+/* Where along one dimension a whole number of the program points: `*place`, counted from the end when negative.
+ * 0 for anything that is not a Python `int`, a `bool` included, and for one outside the dimension, which is NumPy's
+ * to raise for. */
+static int
+place_along(PyObject *item, npy_intp length, npy_intp *place)
+{
+    if (!PyLong_CheckExact(item)) {
+        return 0;
+    }
+    Py_ssize_t at;
+#if PY_VERSION_HEX >= 0x030C0000
+    if (PyUnstable_Long_IsCompact((PyLongObject *)item)) {
+        at = PyUnstable_Long_CompactValue((PyLongObject *)item); /* One digit: no call, and no error to look for. */
+    } else
+#endif
+    {
+        at = PyLong_AsSsize_t(item);
+        if (at == -1 && PyErr_Occurred()) {
+            PyErr_Clear();
+            return 0;
+        }
+    }
+    if (at < 0) {
+        at += length;
+    }
+    if (at < 0 || at >= length) {
+        return 0;
+    }
+    *place = at;
+    return 1;
+}
+
+/* The address of the one element an index names: a whole number for an array of one dimension, or a tuple of as
+ * many whole numbers as the array has dimensions. NULL, with no error, for any other index. */
+static char *
+element_at(PyArrayObject *memory, PyObject *index)
+{
+    int dimensions = PyArray_NDIM(memory);
+    char *at = PyArray_BYTES(memory);
+    npy_intp place;
+    if (PyTuple_CheckExact(index)) {
+        if (PyTuple_GET_SIZE(index) != dimensions) {
+            return NULL;
+        }
+        for (int axis = 0; axis < dimensions; axis++) {
+            if (!place_along(PyTuple_GET_ITEM(index, axis), PyArray_DIMS(memory)[axis], &place)) {
+                return NULL;
+            }
+            at += place * PyArray_STRIDES(memory)[axis];
+        }
+        return at;
+    }
+    if (dimensions != 1 || !place_along(index, PyArray_DIMS(memory)[0], &place)) {
+        return NULL;
+    }
+    return at + place * PyArray_STRIDES(memory)[0];
+}
+
+/* `memory[index]` for one element of a float64 or bool array: NumPy's scalar of that element, as its own indexing
+ * gives. A new reference, `Miss` for an array or an index that is NumPy's, or NULL when memory ran out. */
+static PyObject *
+element_read(PyObject *memory, PyObject *index)
+{
+    if (!numbers_quick || Py_TYPE(memory) != Ndarray) {
+        return Miss;
+    }
+    PyArrayObject *array = (PyArrayObject *)memory;
+    PyArray_Descr *dtype = PyArray_DESCR(array);
+    if ((dtype != float64_dtype && dtype != bool_dtype) || !PyArray_CHKFLAGS(array, NPY_ARRAY_ALIGNED)) {
+        return Miss;
+    }
+    char *at = element_at(array, index);
+    if (at == NULL) {
+        return Miss;
+    }
+    elements_read++;
+    if (dtype == bool_dtype) {
+        PyArrayScalar_RETURN_BOOL_FROM_LONG(*(npy_bool *)at);
+    }
+    PyObject *made = PyArrayScalar_New(Double);
+    if (made != NULL) {
+        PyArrayScalar_ASSIGN(made, Double, *(double *)at);
+    }
+    return made;
+}
+
+/* A number as a double: NumPy's float64, a Python `float`, or a Python `int` a double holds exactly. Returns 2 for
+ * the first, 1 for the others, 0 for anything else. */
+static int
+number_as_double(PyObject *number, double *held)
+{
+    if (Py_TYPE(number) == &PyDoubleArrType_Type) {
+        *held = PyArrayScalar_VAL(number, Double);
+        return 2;
+    }
+    if (PyFloat_CheckExact(number)) {
+        *held = PyFloat_AS_DOUBLE(number);
+        return 1;
+    }
+    if (PyLong_CheckExact(number)) {
+        int overflow = 0;
+        long long whole = PyLong_AsLongLongAndOverflow(number, &overflow);
+        if (overflow != 0 || whole > WHOLE_AS_DOUBLE || whole < -WHOLE_AS_DOUBLE) {
+            return 0;
+        }
+        *held = (double)whole;
+        return 1;
+    }
+    return 0;
+}
+
+/* A number as a truth value: NumPy's bool, 2, or Python's, 1; 0 for anything else. */
+static int
+number_as_bool(PyObject *number, int *held)
+{
+    if (Py_TYPE(number) == &PyBoolArrType_Type) {
+        *held = PyArrayScalar_VAL(number, Bool) != 0;
+        return 2;
+    }
+    if (PyBool_Check(number)) {
+        *held = number == Py_True;
+        return 1;
+    }
+    return 0;
+}
+
+/* `memory[index] = value` for one element of a float64 or bool array and a number of the same kind: a float64
+ * element takes a float64, a Python `float` or a whole number a double holds; a bool element takes NumPy's bool or
+ * Python's. `value` is a number as the program has it, or a lazy array, whose value it is then, with `*strict` set
+ * when that array is strict. Returns 1 when the element was written, 0 for a write that is NumPy's to make, -1
+ * with an error set. */
+static int
+element_write(PyObject *memory, PyObject *index, PyObject *value, int *strict)
+{
+    if (!numbers_quick || Py_TYPE(memory) != Ndarray) {
+        return 0;
+    }
+    PyArrayObject *array = (PyArrayObject *)memory;
+    PyArray_Descr *dtype = PyArray_DESCR(array);
+    if ((dtype != float64_dtype && dtype != bool_dtype)
+        || ((unsigned int)PyArray_FLAGS(array) & (NPY_ARRAY_ALIGNED | NPY_ARRAY_WRITEABLE | WARNS_ON_WRITE))
+            != (NPY_ARRAY_ALIGNED | NPY_ARRAY_WRITEABLE)) {
+        return 0;
+    }
+    char *at = element_at(array, index);
+    if (at == NULL) {
+        return 0;
+    }
+    PyObject *number = value, *owned = NULL;
+    int from_strict = 0;
+    if (Py_TYPE(value) == Lazy) {
+        owned = value_of(value, &from_strict);
+        if (owned == NULL) {
+            return -1;
+        }
+        if (owned == Miss) {
+            return 0;
+        }
+        number = owned;
+    }
+    int written = 0;
+    if (dtype == float64_dtype) {
+        double held;
+        if (number_as_double(number, &held)) {
+            *(double *)at = held;
+            written = 1;
+        }
+    } else {
+        int held;
+        if (number_as_bool(number, &held)) {
+            *(npy_bool *)at = (npy_bool)held;
+            written = 1;
+        }
+    }
+    Py_XDECREF(owned);
+    if (written) {
+        elements_written++;
+        *strict = *strict || from_strict;
+    }
+    return written;
+}
+
+/* The operators these roads make of two numbers, by the numbers of `QUICK_BINARY`. */
+enum { N_ADD = 0, N_SUBTRACT = 1, N_MULTIPLY = 2, N_TRUE_DIVIDE = 3, N_AND = 7, N_OR = 8, N_XOR = 9 };
+
+/* `left <operator> right` for two numbers, one of them at least NumPy's: float64 arithmetic in C, with NumPy's
+ * float64 for the result, or `&`, `|`, `^` on truth values, with NumPy's bool. The arithmetic is NumPy's own
+ * (its scalar's operator is the same C operator on the same two doubles) wherever NumPy says nothing about it;
+ * it reports overflow, division by zero, an invalid operation and underflow, by a warning or an error that
+ * `np.errstate` chooses, so a result that is not finite, or is smaller than the smallest normal number, is left to
+ * it. That leaves a little more than it must: an infinity among the operands, and a difference that is exactly a
+ * denormal. A zero is NumPy's unless it is a sum or a difference, which is exact, or has a zero behind it.
+ *
+ * A new reference, `Miss` for what the scalar's operator is to make, or NULL when memory ran out. */
+static PyObject *
+number_quick(int which, PyObject *left, PyObject *right)
+{
+    if (!numbers_quick) {
+        return Miss;
+    }
+    if (which >= N_AND) {
+        int first, second;
+        int one = number_as_bool(left, &first), other = one ? number_as_bool(right, &second) : 0;
+        if (!one || !other || one + other < 3) {
+            return Miss;
+        }
+        numbers_made++;
+        PyArrayScalar_RETURN_BOOL_FROM_LONG(which == N_AND ? (first & second) : which == N_OR ? (first | second) : (first ^ second));
+    }
+    if (which > N_TRUE_DIVIDE) {
+        return Miss;
+    }
+    double first, second, result;
+    int one = number_as_double(left, &first), other = one ? number_as_double(right, &second) : 0;
+    if (!one || !other || one + other < 3) {
+        return Miss;
+    }
+    switch (which) {
+    case N_ADD:
+        result = first + second;
+        break;
+    case N_SUBTRACT:
+        result = first - second;
+        break;
+    case N_MULTIPLY:
+        result = first * second;
+        break;
+    default:
+        result = first / second;
+        break;
+    }
+    if (!isfinite(result)) {
+        return Miss;
+    }
+    if (fabs(result) < DBL_MIN) {
+        if (result != 0.0 || (which == N_MULTIPLY && first != 0.0 && second != 0.0)
+            || (which == N_TRUE_DIVIDE && first != 0.0)) {
+            return Miss;
+        }
+    }
+    PyObject *made = PyArrayScalar_New(Double);
+    if (made != NULL) {
+        PyArrayScalar_ASSIGN(made, Double, result);
+        numbers_made++;
+    }
+    return made;
+}
+
+/* `left <comparison> right` for two numbers that are doubles, one at least NumPy's float64: NumPy's bool. With
+ * a NaN on either side it is NumPy's scalar that answers. `operation` is Python's number for the comparison. A new
+ * reference, or `Miss`. */
+static PyObject *
+number_compared(PyObject *left, PyObject *right, int operation)
+{
+    if (!numbers_quick) {
+        return Miss;
+    }
+    double first, second;
+    int one = number_as_double(left, &first), other = one ? number_as_double(right, &second) : 0;
+    if (!one || !other || one + other < 3 || first != first || second != second) {
+        return Miss;
+    }
+    int answer;
+    switch (operation) {
+    case Py_LT:
+        answer = first < second;
+        break;
+    case Py_LE:
+        answer = first <= second;
+        break;
+    case Py_EQ:
+        answer = first == second;
+        break;
+    case Py_NE:
+        answer = first != second;
+        break;
+    case Py_GT:
+        answer = first > second;
+        break;
+    case Py_GE:
+        answer = first >= second;
+        break;
+    default:
+        return Miss;
+    }
+    numbers_made++;
+    PyArrayScalar_RETURN_BOOL_FROM_LONG(answer);
+}
+
+static PyObject *lazy_of_value(PyObject *value, PyObject *source, PyObject *kind, PyObject *strict);
+
+static int is_observed(void);
+
+/* Whether a number these roads made is handed to the program as it is, NumPy's own scalar, and not inside a lazy
+ * array: `quick_numbers(on, bare)`. */
+static int numbers_bare = 0;
+
+/* A number one of these roads made, as the program gets it. The eager program has NumPy's scalar there, and the
+ * number is known, so with `numbers_bare` it is handed over as that scalar: nothing waits on it, and the next
+ * operator on it is NumPy's own with no call of the layer's. A number read from a strict array, which is to give
+ * no value before `gather()`, stays inside a lazy array, and so does every number while something observes the
+ * layer, which is told of each. Steals `value`; `source` is what an observer is told made it. */
+static PyObject *
+number_handed(PyObject *value, PyObject *source, int strict)
+{
+    if (numbers_bare && !strict) {
+        int observed = is_observed();
+        if (observed < 0) {
+            Py_DECREF(value);
+            return NULL;
+        }
+        if (!observed) {
+            return value;
+        }
+    }
+    return lazy_of_value(value, source, at_once_kind, strict ? Py_True : Py_False);
+}
+
+/* The number an operand of an operator is, when these roads can take it without asking anything: NumPy's float64
+ * or bool that a lazy array holds alone, or a number as the program has it. Borrowed, and good until the next call
+ * into Python; NULL for anything else, a lazy array on a cell among them, which `numbers_of` then looks at.
+ * `*lazies` counts the lazy arrays, and `*strict` is set when one of them is strict. */
+static PyObject *
+number_held(PyObject *operand, int *lazies, int *strict)
+{
+    if (Py_TYPE(operand) != Lazy) {
+        return operand;
+    }
+    PyObject *held = SLOT(operand, lazy_at[L_HELD]);
+    if (held == NULL || (Py_TYPE(held) != &PyDoubleArrType_Type && Py_TYPE(held) != &PyBoolArrType_Type)) {
+        return NULL;
+    }
+    PyObject *seen = SLOT(operand, lazy_at[L_SEEN]);
+    if (seen == NULL || !PyTuple_CheckExact(seen) || PyTuple_GET_SIZE(seen) != 2) {
+        return NULL;
+    }
+    *strict = *strict || PyTuple_GET_ITEM(seen, 1) == Py_True;
+    (*lazies)++;
+    return held;
+}
+
+/* An operator on two operands made by `number_quick`, or a comparison by `number_compared` when `operation` is
+ * not negative, for operands `number_held` takes: the whole of `quick_binary` for `v + w` on two elements, with
+ * nothing asked of either but its type. Returns the result as the layer hands it on, a lazy array that holds the
+ * scalar; `Miss` when the operands or the result are for the ordinary road; NULL with an error. */
+static PyObject *
+numbers_now(int which, int operation, PyObject *left, PyObject *right)
+{
+    if (!numbers_quick) {
+        return Miss;
+    }
+    int lazies = 0, strict = 0;
+    PyObject *first = number_held(left, &lazies, &strict);
+    PyObject *second = first != NULL ? number_held(right, &lazies, &strict) : NULL;
+    if (second == NULL || lazies == 0) {
+        return Miss;
+    }
+    PyObject *value = operation >= 0 ? number_compared(first, second, operation) : number_quick(which, first, second);
+    if (value == NULL || value == Miss) {
+        return value;
+    }
+    made_at_once++;
+    return number_handed(value, s_array, strict);
+}
+
 /* `x[index]` on an array that has its values, made now: NumPy's own indexing of the array, where the program wrote
  * it. A view is a lazy array on the same cell with one more step, as a deferred view is; a number or a selection is
  * an array of its own. Returns a new lazy array, `Miss` for what the other roads decide, or NULL. */
@@ -3379,6 +3804,16 @@ item_now(PyObject *target, PyObject *index, PyFrameObject *frame)
     if (Py_TYPE(memory) != Ndarray || !value_admissible(memory)) {
         goto done;
     }
+    value = element_read(memory, index);
+    if (value == NULL) {
+        goto fail;
+    }
+    if (value != Miss) {
+        result = number_handed(value, s_getitem, strict);
+        value = NULL; /* Stolen. */
+        goto done;
+    }
+    value = NULL;
     settled = index_now(index, &basic, &plain, &strict);
     if (settled == NULL) {
         goto fail;
@@ -3548,12 +3983,27 @@ set_now(PyObject *target, PyObject *index, PyObject *value)
         return Miss;
     }
     PyObject *held = NULL;
-    PyObject *view = memory_now(target, &held);
+    PyObject *view = whole_memory(target, &held);
+    if (view == NULL) {
+        view = memory_now(target, &held);
+    }
     if (view == NULL || view == Miss) {
         return view;
     }
     PyObject *result = Miss, *settled = NULL, *assigned = NULL;
     int basic = 1, plain = 1, strict = 0;
+    int element = element_write(view, index, value, &strict);
+    if (element < 0) {
+        goto fail;
+    }
+    if (element) {
+        written_at_once++;
+        if (strict && strict_now(target, held) < 0) {
+            goto fail;
+        }
+        result = Py_NewRef(Py_None);
+        goto done;
+    }
     settled = index_now(index, &basic, &plain, &strict);
     if (settled == NULL) {
         goto fail;
@@ -5323,6 +5773,10 @@ number_in_place(PyObject *ufunc, PyObject *target, PyObject *other)
         }
         PyObject *pair[2] = {target, other}, *values[2], *held[2];
         int strict = 0;
+        PyObject *quick = numbers_now(which, -1, target, other);
+        if (quick != Miss) {
+            return quick;
+        }
         int numbers = numbers_of(pair, 2, values, held, &strict);
         if (numbers < 0) {
             return NULL;
@@ -5330,7 +5784,10 @@ number_in_place(PyObject *ufunc, PyObject *target, PyObject *other)
         if (!numbers) {
             return Miss;
         }
-        PyObject *value = NUMBER_BINARY[which](values[0], values[1]);
+        PyObject *value = number_quick(which, values[0], values[1]);
+        if (value == Miss) {
+            value = NUMBER_BINARY[which](values[0], values[1]);
+        }
         Py_XDECREF(held[0]);
         Py_XDECREF(held[1]);
         return number_made(value, strict);
@@ -5345,12 +5802,19 @@ quick_binary(int which, PyObject *left, PyObject *right)
         PyObject *pair[2] = {left, right}, *values[2], *held[2];
         int strict = 0;
         forget_declined();
+        PyObject *quick = numbers_now(which, -1, left, right);
+        if (quick != Miss) {
+            return quick;
+        }
         int numbers = numbers_of(pair, 2, values, held, &strict);
         if (numbers < 0) {
             return NULL;
         }
         if (numbers) {
-            PyObject *value = NUMBER_BINARY[which](values[0], values[1]);
+            PyObject *value = number_quick(which, values[0], values[1]);
+            if (value == Miss) {
+                value = NUMBER_BINARY[which](values[0], values[1]);
+            }
             Py_XDECREF(held[0]);
             Py_XDECREF(held[1]);
             return number_made(value, strict);
@@ -5467,12 +5931,19 @@ quick_compare(PyObject *left, PyObject *right, int operation)
         PyObject *pair[2] = {left, right}, *values[2], *held[2];
         int strict = 0;
         forget_declined();
+        PyObject *quick = numbers_now(0, operation, left, right);
+        if (quick != Miss) {
+            return quick;
+        }
         int numbers = numbers_of(pair, 2, values, held, &strict);
         if (numbers < 0) {
             return NULL;
         }
         if (numbers) {
-            PyObject *value = PyObject_RichCompare(values[0], values[1], operation);
+            PyObject *value = number_compared(values[0], values[1], operation);
+            if (value == Miss) {
+                value = PyObject_RichCompare(values[0], values[1], operation);
+            }
             Py_XDECREF(held[0]);
             Py_XDECREF(held[1]);
             return number_made(value, strict);
@@ -7216,6 +7687,28 @@ module_fusible(PyObject *module, PyObject *const *args, Py_ssize_t count)
     Py_RETURN_NONE;
 }
 
+/* `quick_numbers(on, bare=False)`: have single elements read and written, and numbers added and compared, by this
+ * file's own roads (`element_read`, `element_write`, `number_quick`), or by NumPy's as before; and with `bare`,
+ * have the numbers those roads make handed to the program as NumPy's scalars (`number_handed`). */
+static PyObject *
+module_quick_numbers(PyObject *module, PyObject *args)
+{
+    int taken = 0, bare = 0;
+    if (!PyArg_ParseTuple(args, "p|p", &taken, &bare)) {
+        return NULL;
+    }
+    numbers_quick = taken;
+    numbers_bare = taken && bare;
+    Py_RETURN_NONE;
+}
+
+/* `quick_counts()`: (elements read, elements written, numbers made) by those roads since the module was loaded. */
+static PyObject *
+module_quick_counts(PyObject *module, PyObject *ignored)
+{
+    return Py_BuildValue("(LLL)", elements_read, elements_written, numbers_made);
+}
+
 /* `at_once_counts()`: (calls made at once because they were small, writes made at once in place), since the module
  * was loaded. */
 /* `by_loop(ufuncs, square)`: name the ufuncs whose loop the core calls itself on small arrays, with `np.square` for
@@ -7727,6 +8220,10 @@ static PyMethodDef methods[] = {
      "Make a write at once, in place, when nothing is pending and at_once_below is set. True when it was made."},
     {"fusible", (PyCFunction)(void (*)(void))module_fusible, METH_FASTCALL,
      "Name the callables a kernel can make and their element type: a large call that is none of them is made at once."},
+    {"quick_numbers", module_quick_numbers, METH_VARARGS,
+     "Have single elements and numbers read, written and added by the core's own roads, or by NumPy's."},
+    {"quick_counts", module_quick_counts, METH_NOARGS,
+     "(elements read, elements written, numbers made) by the core's own roads since the module was loaded."},
     {"at_once_counts", module_at_once_counts, METH_NOARGS, "(calls, writes) made at once since the module was loaded."},
     {"by_loop", (PyCFunction)(void (*)(void))module_by_loop, METH_FASTCALL,
      "Name the ufuncs whose loop the core calls itself on small arrays, and np.square; None twice for none."},
@@ -7761,6 +8258,12 @@ PyInit__core(void)
     import_array();
     PyObject *module = PyModule_Create(&definition);
     if (module == NULL) {
+        return NULL;
+    }
+    float64_dtype = PyArray_DescrFromType(NPY_DOUBLE); /* Both kept for the life of the process. */
+    bool_dtype = PyArray_DescrFromType(NPY_BOOL);
+    if (float64_dtype == NULL || bool_dtype == NULL) {
+        Py_DECREF(module);
         return NULL;
     }
     for (int each = 0; each < LOOP_TYPES; each++) {
