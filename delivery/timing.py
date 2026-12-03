@@ -26,7 +26,7 @@ import numpy as np
 
 import hotkernels
 from hotkernels.environment import BINDING_MODULE
-from hotkernels.hooks import ON_ARM64
+from hotkernels.hooks import ON_ARM64, SEARCH_EDGES_MAX_F32, SEARCH_EDGES_MAX_F64, SEARCH_EDGES_MAX_I64
 
 from judge import cores
 from judge.cli import machine
@@ -139,8 +139,8 @@ ARGSORT_SHUFFLED_SHARE = 100
 # the number of needles grows: the shape of a lookup in a small table.
 SMALL_TABLE = 1000
 # Length of the sorted array in the search statements over bin edges, as
-# np.digitize and pd.cut search them: short enough that on ARM64 the binding
-# counts rather than searches (docs/search-edges-design.md).
+# np.digitize and pd.cut search them: short enough that the binding counts
+# rather than searches (docs/search-edges-design.md).
 BIN_EDGES = 6
 
 
@@ -172,9 +172,17 @@ class Timed:
     # Element counts to time the statement at, when they are not SIZES: for a
     # shape that a workload has and the usual sizes do not.
     sizes: tuple[int, ...] | None = None
+    # A loop of the binding's own that takes the call in place of `kernel` up
+    # to `short_max_n` elements, or None: the count over a short sorted array
+    # takes a search whose sorted array is that short.
+    short_kernel: str | None = None
+    # Largest element count at which `short_kernel` takes the call.
+    short_max_n: int = 0
 
     def kernel_at(self, n: int) -> str | None:
         """Return the kernel that takes the call at `n` elements, or None."""
+        if self.short_kernel is not None and n <= self.short_max_n:
+            return self.short_kernel
         below_limit = self.max_n is None or n <= self.max_n
         return self.kernel if n >= self.min_n and below_limit else None
 
@@ -745,11 +753,16 @@ DECAY, DIVISOR, NEAR_ONE = 0.999, 1.001, 1e-6
 # built: ARM64 only. Elsewhere the statements are timed as calls left to NumPy.
 LESS_F64 = "less_f64" if ON_ARM64 else None
 EQUAL_F64 = "equal_f64" if ON_ARM64 else None
-# The counts of the binding that take a search of a short sorted array, where
-# they are built: ARM64 only. Elsewhere the kernels take those statements.
-EDGES_F64 = "searchsorted_edges_f64" if ON_ARM64 else "searchsorted_right_f64"
-EDGES_F32 = "searchsorted_edges_f32" if ON_ARM64 else "searchsorted_f32"
-EDGES_I64 = "searchsorted_edges_i64" if ON_ARM64 else "searchsorted_right_i64"
+# The counts of the binding that take a search of a short sorted array, on
+# both architectures, and what they take when a statement's sorted array is
+# as long as its element count: up to the element type's limit, which
+# differs by architecture (docs/search-edges-design.md).
+EDGES_F64 = "searchsorted_edges_f64"
+EDGES_F32 = "searchsorted_edges_f32"
+EDGES_I64 = "searchsorted_edges_i64"
+SHORT_F64 = {"short_kernel": EDGES_F64, "short_max_n": SEARCH_EDGES_MAX_F64}
+SHORT_F32 = {"short_kernel": EDGES_F32, "short_max_n": SEARCH_EDGES_MAX_F32}
+SHORT_I64 = {"short_kernel": EDGES_I64, "short_max_n": SEARCH_EDGES_MAX_I64}
 # The number the comparisons with a number compare with: the middle of the
 # timed values' range, so that half the answers are True.
 THRESHOLD = 0.0
@@ -1025,24 +1038,24 @@ TAKEN: tuple[Timed, ...] = (
     Timed("isin", "np.isin(x, eight_values)", "int64, values close together", _narrow_ints, lambda x: np.isin(x, ISIN_TEST), "isin_i64"),
     Timed("isin", "np.isin(x, eight_values)", "int32, values close together", partial(_narrow_ints, dtype=np.int32),
           lambda x: np.isin(x, ISIN_TEST), "isin_i32"),
-    Timed("searchsorted", "np.searchsorted(a, v)", "float64, as many needles as elements", partial(_search, None), np.searchsorted, "searchsorted_f64"),
+    Timed("searchsorted", "np.searchsorted(a, v)", "float64, as many needles as elements", partial(_search, None), np.searchsorted, "searchsorted_f64", **SHORT_F64),
     Timed("searchsorted", "np.searchsorted(a, v)", "float64, 1,000 elements", partial(_search, SMALL_TABLE), np.searchsorted, "searchsorted_f64"),
-    Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float64, as many needles as elements", partial(_search, None), _search_right, "searchsorted_right_f64"),
+    Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float64, as many needles as elements", partial(_search, None), _search_right, "searchsorted_right_f64", **SHORT_F64),
     Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float64, 1,000 elements", partial(_search, SMALL_TABLE), _search_right, "searchsorted_right_f64"),
     Timed("searchsorted", "np.digitize(x, bins)", "float64, 1,000 bin edges", partial(_search, SMALL_TABLE), _digitize, "searchsorted_right_f64"),
     Timed("searchsorted", "np.digitize(x, bins)", f"float64, {BIN_EDGES} bin edges", partial(_search, BIN_EDGES), _digitize, EDGES_F64),
     Timed("searchsorted", "np.searchsorted(a, v)", f"float32, {BIN_EDGES} elements", partial(_f32_search, BIN_EDGES), np.searchsorted, EDGES_F32),
     Timed("searchsorted", "np.searchsorted(a, v, side='right')", f"int64, {BIN_EDGES} elements", partial(_int_search, BIN_EDGES), _search_right, EDGES_I64),
     Timed("searchsorted", "np.searchsorted(a, v)", "float64, float32 needles, as many needles as elements",
-          partial(_search_f32_needles, None), np.searchsorted, "searchsorted_f64"),
+          partial(_search_f32_needles, None), np.searchsorted, "searchsorted_f64", **SHORT_F64),
     Timed("searchsorted", "np.searchsorted(a, v)", "float64, float32 needles, 1,000 elements",
           partial(_search_f32_needles, SMALL_TABLE), np.searchsorted, "searchsorted_f64"),
-    Timed("searchsorted", "np.searchsorted(a, v)", "float32, as many needles as elements", partial(_f32_search, None), np.searchsorted, "searchsorted_f32"),
+    Timed("searchsorted", "np.searchsorted(a, v)", "float32, as many needles as elements", partial(_f32_search, None), np.searchsorted, "searchsorted_f32", **SHORT_F32),
     Timed("searchsorted", "np.searchsorted(a, v)", "float32, 1,000 elements", partial(_f32_search, SMALL_TABLE), np.searchsorted, "searchsorted_f32"),
-    Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float32, as many needles as elements", partial(_f32_search, None), _search_right, "searchsorted_right_f32"),
+    Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float32, as many needles as elements", partial(_f32_search, None), _search_right, "searchsorted_right_f32", **SHORT_F32),
     Timed("searchsorted", "np.searchsorted(a, f)", "int64, one np.int64 needle", _int_search_one, np.searchsorted, "searchsorted_i64"),
     Timed("searchsorted", "np.searchsorted(a, f, side='right')", "int64, one np.int64 needle", _int_search_one, _search_right, "searchsorted_right_i64"),
-    Timed("searchsorted", "np.searchsorted(a, v)", "int64, as many needles as elements", partial(_int_search, None), np.searchsorted, "searchsorted_i64"),
+    Timed("searchsorted", "np.searchsorted(a, v)", "int64, as many needles as elements", partial(_int_search, None), np.searchsorted, "searchsorted_i64", **SHORT_I64),
     Timed("searchsorted", "np.searchsorted(a, v)", "int64, 1,000 elements", partial(_int_search, SMALL_TABLE), np.searchsorted, "searchsorted_i64"),
     Timed("searchsorted", "np.searchsorted(a, v, side='right')", "int64, as many needles as elements", partial(_int_search, None), _search_right, "searchsorted_right_i64"),
     Timed("searchsorted", "np.searchsorted(a, v, side='right')", "int64, 1,000 elements", partial(_int_search, SMALL_TABLE), _search_right, "searchsorted_right_i64"),

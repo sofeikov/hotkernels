@@ -213,12 +213,15 @@ PROBE_SUM_ROWS_ZEROS_EVERY = 5
 # from PROBE_N so that a kernel which confused its two lengths would fail.
 PROBE_TABLE_N = 37
 # Element count of the sorted array the probes of the counts over a short
-# array look in, on ARM64: few enough for every element type's count
-# (SEARCH_EDGES_MAX_F64, _F32 and _I64 in hook_method.c). The float probes
-# make the last element a NaN.
+# array look in: few enough for every element type's count on either
+# architecture (SEARCH_EDGES_MAX_F64, _F32 and _I64 in hook_method.c). The
+# float probes make the last element a NaN.
 PROBE_EDGES_N = 7
-# Why the counts over a short sorted array are not installed on another architecture.
-SEARCH_EDGES_ARM64_ONLY = "ARM64 only: see docs/search-edges-design.md"
+# The longest sorted array of float64, float32 and int64 that the binding
+# counts rather than searches, as SEARCH_EDGES_MAX_F64, _F32 and _I64 in
+# hook_method.c, which were measured on each architecture: an Apple M1 Pro
+# and an Intel Core i5-14600KF. Shown in the report.
+SEARCH_EDGES_MAX_F64, SEARCH_EDGES_MAX_F32, SEARCH_EDGES_MAX_I64 = (15, 10, 12) if ON_ARM64 else (20, 24, 10)
 
 
 @dataclass(frozen=True)
@@ -1820,11 +1823,9 @@ HOOKS: tuple[Hook, ...] = (
         Probe("searchsorted_right_i64", partial(_searchsorted_i64, "right")),
         Probe("searchsorted_f32", partial(_searchsorted_f32, "left")),
         Probe("searchsorted_right_f32", partial(_searchsorted_f32, "right")),
-        *((
-            Probe("searchsorted_edges_f64", partial(_search_edges, np.float64)),
-            Probe("searchsorted_edges_f32", partial(_search_edges, np.float32)),
-            Probe("searchsorted_edges_i64", partial(_search_edges, np.int64)),
-        ) if ON_ARM64 else ()),
+        Probe("searchsorted_edges_f64", partial(_search_edges, np.float64)),
+        Probe("searchsorted_edges_f32", partial(_search_edges, np.float32)),
+        Probe("searchsorted_edges_i64", partial(_search_edges, np.int64)),
     )),
     Hook("method.argmax", METHOD, (
         Probe("argmax_f32", partial(_argext_small_method, np.float32, "argmax", 1.0)),
@@ -2022,15 +2023,16 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("searchsorted_right_f32", "  side='right'", "float32", "searchsorted", ("method.searchsorted",)),
     KernelInfo("searchsorted_i64", "np.searchsorted", "int64", "searchsorted", ("method.searchsorted",)),
     KernelInfo("searchsorted_right_i64", "  side='right'", "int64", "searchsorted", ("method.searchsorted",)),
-    # Loops built into the binding, on ARM64: a search of a sorted array of a
-    # few elements, such as bin edges, counts the elements below each needle.
-    # Each serves both sides, and the float64 one float32 needles too.
-    KernelInfo("searchsorted_edges_f64", "searchsorted <= 15", "float64", "searchsorted", ("method.searchsorted",),
-               unbound_reason=None if ON_ARM64 else SEARCH_EDGES_ARM64_ONLY, builtin=True),
-    KernelInfo("searchsorted_edges_f32", "searchsorted <= 10", "float32", "searchsorted", ("method.searchsorted",),
-               unbound_reason=None if ON_ARM64 else SEARCH_EDGES_ARM64_ONLY, builtin=True),
-    KernelInfo("searchsorted_edges_i64", "searchsorted <= 12", "int64", "searchsorted", ("method.searchsorted",),
-               unbound_reason=None if ON_ARM64 else SEARCH_EDGES_ARM64_ONLY, builtin=True),
+    # Loops built into the binding: a search of a sorted array of a few
+    # elements, such as bin edges, counts the elements below each needle.
+    # Each serves both sides, and the float64 one float32 needles too. The
+    # limits differ by architecture (SEARCH_EDGES_MAX_F64 and the others).
+    KernelInfo("searchsorted_edges_f64", f"searchsorted <= {SEARCH_EDGES_MAX_F64}", "float64", "searchsorted",
+               ("method.searchsorted",), builtin=True),
+    KernelInfo("searchsorted_edges_f32", f"searchsorted <= {SEARCH_EDGES_MAX_F32}", "float32", "searchsorted",
+               ("method.searchsorted",), builtin=True),
+    KernelInfo("searchsorted_edges_i64", f"searchsorted <= {SEARCH_EDGES_MAX_I64}", "int64", "searchsorted",
+               ("method.searchsorted",), builtin=True),
     KernelInfo("interp_f64", "np.interp", "float64", "interp", ("function.interp",)),
     KernelInfo("where_f32", "np.where(c, a, b)", "float32", "where", ("function.where",)),
     KernelInfo("where_f64", "np.where(c, a, b)", "float64", "where", ("function.where",)),
