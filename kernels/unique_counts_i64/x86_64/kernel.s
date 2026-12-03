@@ -66,6 +66,9 @@
 
 # Values in the window: two accumulators of eight byte counters per lane.
 .set WINDOW, 16
+# Values in the narrow window: one accumulator, for a range of at most this
+# many values or a sample less than this many apart.
+.set NARROW, 8
 # The window is for this many elements and more.
 .set WINDOW_MIN_N, 64
 # Elements read to place the window when span > WINDOW.
@@ -124,6 +127,34 @@
     vpsubq   \e, \e, ymm13
     vpsllvq  \t, ymm14, \e
     vpaddq   ymm11, ymm11, \t
+.endm
+
+# Count the four elements at [rdi + \offset] in the byte counters of the
+# narrow window. Uses \e and \t.
+.macro NARROW_VECTOR offset, e, t
+    vmovdqu  \e, [rdi + \offset]
+    vpsubq   \e, \e, ymm15
+    vpor     ymm12, ymm12, \e
+    vpsllq   \e, \e, 3
+    vpsllvq  \t, ymm14, \e
+    vpaddq   ymm10, ymm10, \t
+.endm
+
+# Start a chunk: r11 = its vectors, CHUNK or the even number of whole
+# vectors left; rdx = the elements after it; rcx = its first element. To
+# .Lwindowend when fewer than eight elements are left.
+.macro CHUNK_START
+    mov     r11d, CHUNK
+    mov     rcx, rdx
+    shr     rcx, 3
+    jz      .Lwindowend
+    add     rcx, rcx
+    cmp     rcx, r11
+    cmovb   r11, rcx
+    mov     rcx, r11
+    shl     rcx, 2
+    sub     rdx, rcx
+    mov     rcx, rdi
 .endm
 
 # Add the bytes of \bytes to the 32-bit counters \low (its bytes 0..3 of
@@ -190,8 +221,14 @@ unique_counts_i64:
     shr     rax, 32
     jnz     .Lsingle
     xor     r10d, r10d                  # base
+    xor     r11d, r11d                  # the narrow window: 0, the wide one
     cmp     r9, WINDOW
-    jbe     .Lwindow
+    ja      .Lplacing
+    cmp     r9, NARROW
+    seta    r11b
+    xor     r11d, 1
+    jmp     .Lwindow
+.Lplacing:
     # Place the window on the first SAMPLE_W elements: their smallest and
     # largest differences, rax and r11.
     mov     rax, -1
@@ -214,17 +251,26 @@ unique_counts_i64:
     cmp     rcx, WINDOW
     jae     .Lsingle                    # wider than the window
     # Centre the sample in the window: base = smallest - half the slack,
-    # at least 0 and at most span - WINDOW.
+    # at least 0 and at most span - the window's values. The narrow window
+    # when the sample fits it.
+    mov     r11d, WINDOW
+    cmp     rcx, NARROW
+    jae     .Lcentre
+    mov     r11d, NARROW
+.Lcentre:
     neg     rcx
-    add     rcx, WINDOW - 1             # the slack
+    lea     rcx, [rcx + r11 - 1]        # the slack
     shr     rcx, 1
     mov     r10, rax
     sub     r10, rcx
     mov     ecx, 0
     cmovb   r10, rcx
-    lea     rcx, [r9 - WINDOW]
+    mov     rcx, r9
+    sub     rcx, r11
     cmp     r10, rcx
     cmova   r10, rcx
+    shr     r11d, 4
+    xor     r11d, 1                     # 1 for the narrow window
 
 .Lwindow:
     lea     rax, [r8 + r10]
@@ -237,20 +283,10 @@ unique_counts_i64:
     vpxor   xmm7, xmm7, xmm7
     vpxor   xmm8, xmm8, xmm8
     vpxor   xmm9, xmm9, xmm9
+    test    r11d, r11d
+    jnz     .Lchunk8
 .Lchunk:
-    # Vectors in this chunk: CHUNK, or the even number of whole vectors
-    # left. rdx counts the elements after the chunk.
-    mov     r11d, CHUNK
-    mov     rcx, rdx
-    shr     rcx, 3
-    jz      .Lwindowend                 # fewer than eight elements left
-    add     rcx, rcx
-    cmp     rcx, r11
-    cmovb   r11, rcx
-    mov     rcx, r11
-    shl     rcx, 2
-    sub     rdx, rcx
-    mov     rcx, rdi                    # the chunk's first element
+    CHUNK_START
     vpxor   xmm10, xmm10, xmm10
     vpxor   xmm11, xmm11, xmm11
     vpxor   xmm12, xmm12, xmm12
@@ -265,6 +301,60 @@ unique_counts_i64:
     jnz     .Lmissed
     FLUSH   ymm10, ymm6, ymm7
     FLUSH   ymm11, ymm8, ymm9
+    jmp     .Lchunk
+
+.Lchunk8:                               # the narrow window
+    CHUNK_START
+    vpxor   xmm10, xmm10, xmm10
+    vpxor   xmm12, xmm12, xmm12
+.p2align 4
+.Lnarrowstep:
+    NARROW_VECTOR 0, ymm0, ymm1
+    NARROW_VECTOR 32, ymm2, ymm3
+    add     rdi, 64
+    sub     r11d, 2
+    jnz     .Lnarrowstep
+    vptest  ymm12, [rip + .Lnotnarrow]
+    jnz     .Lmissed8
+    FLUSH   ymm10, ymm6, ymm7
+    jmp     .Lchunk8
+
+.Lmissed8:
+    # An element of the chunk is outside the narrow window: count the
+    # chunk again, and the rest, in the wide window, which holds the
+    # narrow one and four values either side of it where the range allows.
+    mov     r11, rdi
+    sub     r11, rcx
+    shr     r11, 3                      # the chunk's elements
+    add     rdx, r11
+    mov     rdi, rcx
+    cmp     r9, WINDOW
+    jbe     .Lchunk                     # base 0 for both
+    # The wide window moves base: add the narrow one's eight counters to
+    # counts[base..base+7], all inside the range since base <= span - NARROW,
+    # and clear them.
+    vextracti128 xmm0, ymm6, 1
+    vpaddd  xmm0, xmm0, xmm6
+    vpmovzxdq ymm0, xmm0
+    vpaddq  ymm0, ymm0, [rsi + r10 * 8]
+    vmovdqu [rsi + r10 * 8], ymm0
+    vextracti128 xmm0, ymm7, 1
+    vpaddd  xmm0, xmm0, xmm7
+    vpmovzxdq ymm0, xmm0
+    vpaddq  ymm0, ymm0, [rsi + r10 * 8 + 32]
+    vmovdqu [rsi + r10 * 8 + 32], ymm0
+    vpxor   xmm6, xmm6, xmm6
+    vpxor   xmm7, xmm7, xmm7
+    sub     r10, (WINDOW - NARROW) / 2
+    mov     ecx, 0
+    cmovb   r10, rcx
+    mov     rcx, r9
+    sub     rcx, WINDOW
+    cmp     r10, rcx
+    cmova   r10, rcx
+    lea     rax, [r8 + r10]
+    vmovq   xmm15, rax
+    vpbroadcastq ymm15, xmm15
     jmp     .Lchunk
 
 .Lmissed:
@@ -418,5 +508,8 @@ unique_counts_i64:
 # The bits of an e that is not in the window, 16 and up.
 .Lnotwindow:
     .quad -WINDOW, -WINDOW, -WINDOW, -WINDOW
+# The same for the narrow window, 8 and up.
+.Lnotnarrow:
+    .quad -NARROW, -NARROW, -NARROW, -NARROW
 
 .section .note.GNU-stack,"",@progbits

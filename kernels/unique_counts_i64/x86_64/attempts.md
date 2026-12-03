@@ -43,3 +43,11 @@ What the compiler does with `naive.c` (clang 21, `-O3 -march=native`): `memset`,
 - **compare:** significantly faster, 1.008x [1.006 – 1.010]
 - **Kept:** yes
 - **Notes:** all of it on the range of 256: 1.18x and 1.20x at 64 elements (30 ns against 36), 1.12x and 1.21x at 256; the other cases unchanged.
+
+## 6. A narrow window of eight values, one accumulator
+
+- **Idea:** binary labels need only the first accumulator: a window of eight values is five vector instructions per four elements where sixteen take eight. The narrow window is taken when `span <= 8` (base 0) or when the sample is less than eight apart (centred in eight). A first try that gave the rest of the array to the one-counter path when a chunk missed the narrow window lost badly where the wide one would have held: 0.41x at 4,096 elements for ten classes with the range of two (values 8 and 9 outside the range, inside the wide window), 0.46x for ten classes with the range of 256 when the sixteen sampled elements happened to be less than eight apart; `compare` 0.875x [0.873 – 0.876]. Kept form: a chunk that misses the narrow window is counted again in the wide one, which holds it and four values either side where the range allows (for a range above 16 the narrow counters are first added to `counts`, since base moves), and only a miss of the wide window leaves the window paths.
+- **check:** pass. Outside the judge, the 20,000 random calls again, with an eighth shape of data that is three values for a stretch and twelve after it (narrow, then wide), none wrong; the first version of the move to the wide window, which kept the narrow counters while moving base, failed there and was fixed.
+- **compare:** significantly faster, 1.072x [1.065 – 1.079]
+- **Kept:** yes
+- **Notes:** binary labels with the ranges of two and of 256: 1.56x to 1.62x at 4,096 and 65,536 elements (339 ns at 4,096, 0.083 ns per element), 1.36x and 1.15x at 64. Binary labels with the default range of ten unchanged: their sample is 1 apart, but the range is above eight and not above sixteen, so base is 0 and the wide window is used. Costs: ten classes with the range of two 0.68x and 0.63x at 64 and 256 elements (one chunk, counted twice), 0.96x at 4,096; ten classes with the range of 256 0.95x at 4,096, from samples less than eight apart.
