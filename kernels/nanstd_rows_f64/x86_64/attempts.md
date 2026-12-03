@@ -17,3 +17,11 @@ Attempt 1 is the naive C. The attempts after it are assembly, on the Intel Core 
 - **compare:** n/a (first assembly). `run` at a load average of 5.6: 2.79x [2.78 – 2.79] over the naive C across the six timed tables. Random values: default (37 columns) 2.85x (3.2x at 4,096, 1.65x at 16,777,216), rows of 4 3.30x, rows of 252 2.55x (10.7x at 256, one row; 3.3x at 4,096). With a NaN in one element of 1,000: 2.60x, 3.24x and 2.31x.
 - **Kept:** yes
 - **Notes:** rows of 4 wait on the divider: two `vdivpd` and a `vsqrtpd` for every four rows. With the output 16 bytes behind the input the speed is the same at every size but 1,048,576, where it was 1.37x faster than with the output clear (1.08x overall in `run`'s second table), which is the noise of the memory-bound sizes.
+
+## 3. The second pass without the test for rows that hold no NaN
+
+- **Idea:** the first pass's counts say whether any of a group's rows holds a NaN: each is still cols if not. Then the second pass needs no test and no mask, `vsubpd`, `vmulpd`, `vaddpd` per column vector, two vector instructions fewer of six on the three vector ports; a group with a NaN takes the tested pass as before.
+- **check:** pass
+- **compare:** significantly faster, 1.059x [1.057 – 1.060]
+- **Kept:** yes
+- **Notes:** random values 1.12x to 1.22x at 37 and 252 columns from 256 elements on, 1.04x at 4 columns, which waits on the divider; with a NaN in one element of 1,000, where a group of eight rows of 252 nearly always holds one, 1.0x to 1.1x.

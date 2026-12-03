@@ -43,8 +43,10 @@
 # followed by another exact one, until a block holds none. The columns left
 # after the fours are always taken exactly.
 #
-# The second pass always tests: per column vector `vcmpunordpd`, `vsubpd` of
-# the means (ymm12, ymm13), `vandnpd`, `vmulpd` and `vaddpd`.
+# The second pass tests only when a row of the group holds a NaN, which the
+# counts show: per column vector `vcmpunordpd`, `vsubpd` of the means (ymm12,
+# ymm13), `vandnpd`, `vmulpd` and `vaddpd`; otherwise the `vsubpd`, `vmulpd`
+# and `vaddpd` alone.
 #
 # No division is by zero: the mean divides by the count made at least 1 (a
 # row with a count of 0 has nothing for the mean to be subtracted from), and
@@ -92,7 +94,8 @@
 
 # The column vector \v, of four rows, into the sums \s. \mode 0: the first
 # pass without the test; 1: the first pass with it, \c the counts, less one
-# for each NaN; 2: the second pass, \c the means. \m is scratch.
+# for each NaN; 2: the second pass, \c the means; 3: the second pass without
+# the test, for rows with no NaN. \m is scratch.
 .macro ACC mode, s, c, v, m
 .if \mode == 0
     vaddpd  \s, \s, \v
@@ -101,10 +104,14 @@
     vandnpd \v, \m, \v
     vaddpd  \s, \s, \v
     vpaddq  \c, \c, \m
-.else
+.elseif \mode == 2
     vcmpunordpd \m, \v, \v
     vsubpd  \v, \v, \c
     vandnpd \v, \m, \v
+    vmulpd  \v, \v, \v
+    vaddpd  \s, \s, \v
+.else
+    vsubpd  \v, \v, \c
     vmulpd  \v, \v, \v
     vaddpd  \s, \s, \v
 .endif
@@ -299,6 +306,28 @@
     lea     r9, [rdi + r8 * 4]
 .endif
     mov     r11, rdi
+    # Without the test when no row of the group holds a NaN: every count
+    # is still cols.
+    vpbroadcastq ymm4, [rsp + COLS_SLOT]
+    vpcmpeqq ymm5, ymm1, ymm4
+.if \sets == 2
+    vpcmpeqq ymm6, ymm3, ymm4
+    vpand   ymm5, ymm5, ymm6
+.endif
+    vmovmskpd edx, ymm5
+    cmp     edx, 0xf
+    jne     \name\()_tested
+    cmp     r11, rax
+    jae     \name\()_left3
+.p2align 4
+\name\()_untested:
+    COLUMNS 3, \sets, ymm12, ymm13
+    cmp     r11, rax
+    jb      \name\()_untested
+\name\()_left3:
+    LEFTOVER \name\()_left3, 3, \sets, ymm12, ymm13
+    jmp     \name\()_stds
+\name\()_tested:
     cmp     r11, rax
     jae     \name\()_left2
 .p2align 4
@@ -308,6 +337,7 @@
     jb      \name\()_second
 \name\()_left2:
     LEFTOVER \name\()_left2, 2, \sets, ymm12, ymm13
+\name\()_stds:
 
     STDS    ymm0, ymm1
     vmovupd [rsi], ymm0
