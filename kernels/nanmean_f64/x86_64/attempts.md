@@ -49,3 +49,11 @@ All runs on the Intel Core i5-14600KF (performance core), Linux, native. The ker
 - **compare:** significantly faster, 1.032x [1.027 – 1.037]
 - **Kept:** yes
 - **Notes:** load average 9.4. 0.98x to 1.00x up to 262,144 (n.s. at most sizes), 1.08x at 1,048,576, 1.20x at 4,194,304 (1.04 ms), 1.15x at 16,777,216 (5.57 ms).
+
+## 7. Two blocks a step in the leaf loop without the prefetch
+
+- **Idea:** halve the loop's own instructions and give the out-of-order core two blocks' loads at once; a leaf with an odd number of blocks adds one block alone first. The running sums are the same two registers, so the order of the additions is unchanged.
+- **check:** pass
+- **compare:** significantly faster, 1.037x [1.034 – 1.039]
+- **Kept:** yes
+- **Notes:** load average 5.2. 1.00x to 1.02x up to 16,384, 1.16x at 65,536 and 1.18x at 262,144 (23.2 us), where the array is in the second-level cache; n.s. from 1,048,576, where the prefetching loop runs. At 4,096: 294.1 ns, about 1.5 cycles a vector of four.
