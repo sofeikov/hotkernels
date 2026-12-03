@@ -2,7 +2,7 @@
 
 This began as a proposal, written before the code, for [issue 192](https://github.com/sofeikov/hotkernels/issues/192), and is now implemented in the same branch. It answers the issue's three questions with measurements and says what was built. Where the building departed from the proposal, [What changed in the building](#what-changed-in-the-building) says so, and [Status](#status) holds the result against the exit criterion. The rest of the text stands as proposed.
 
-Every figure here is ARM64's, measured on an Apple M1 Pro with CPython 3.12.7, NumPy 2.5.5, bottleneck 1.6.1, empyrical-reloaded 0.7.3 and pandas 3.1.1, at a load average of 2.1 to 2.7 with other work running. No x86-64 figure has been taken.
+Every figure here is ARM64's, measured on an Apple M1 Pro with CPython 3.12.7, NumPy 2.5.5, bottleneck 1.6.1, empyrical-reloaded 0.7.3 and pandas 3.1.1, at a load average of 2.1 to 2.7 with other work running, except the x86-64 figures of [On x86-64](#on-x86-64).
 
 ## Summary
 
@@ -90,9 +90,31 @@ Left to bottleneck: a strided or reversed one-dimensional array, `axis=None` on 
 | pandas `df.std()`, 252 rows × 4,789 columns | 4.150 ms | 0.627 ms | 6.62x |
 | pandas `df.min()`, the same frame | 1.381 ms | 0.156 ms | 8.83x |
 
-`nanmean` and `nanstd` over every element gain what [Question 1](#question-1-are-nan-aware-reductions-worth-a-kernel) said they could: one chain of additions, at the latency of an add, against bottleneck's chain with its NaN branch on it. Their ARM64 kernels are the naive C, which is already at that latency; assembly for `nanmean_all_f64` was no faster and was not kept. The other six have ARM64 assembly, and x86-64 ships the naive C for all eight. The kernels' logs and [kernel-findings.md](kernel-findings.md#bottlenecks-nan-aware-reductions) have the details.
+`nanmean` and `nanstd` over every element gain what [Question 1](#question-1-are-nan-aware-reductions-worth-a-kernel) said they could: one chain of additions, at the latency of an add, against bottleneck's chain with its NaN branch on it. Their ARM64 kernels are the naive C, which is already at that latency; assembly for `nanmean_all_f64` was no faster and was not kept. The other six have ARM64 assembly. All eight have x86-64 assembly: see [On x86-64](#on-x86-64). The kernels' logs and [kernel-findings.md](kernel-findings.md#bottlenecks-nan-aware-reductions) have the details.
 
 `report()` shows each function's two new kernels as rows indented under its column row, `axis=-1` and `axis=None`. The probes of each hook now also reduce the probe matrix's transpose along axis 1 and each of its columns as a one-dimensional array, so a bottleneck that rounds `nanstd` the other way still fails the probe in every form.
+
+### On x86-64
+
+The eight kernels were written on the M1 Pro and have x86-64 assembly of their own, written on an Intel Core i5-14600KF. From Python, best of 15 calls, at a load average of 2 to 5, CPython 3.13.15, NumPy 2.5.5, bottleneck 1.6.1 and pandas 3.1.1, against bottleneck's own call, with identical results:
+
+| Call | bottleneck | hotkernels | Faster by |
+|---|---|---|---|
+| `bn.nanmean(m, axis=1)`, 4,789 × 252 | 0.399 ms | 0.112 ms | 3.56x |
+| `bn.nanstd(m, axis=1, ddof=1)`, the same | 0.903 ms | 0.214 ms | 4.21x |
+| `bn.nanmin(m, axis=1)`, the same | 0.613 ms | 0.143 ms | 4.30x |
+| `bn.nanmax(m, axis=1)`, the same | 0.612 ms | 0.113 ms | 5.40x |
+| `bn.nanmin(x)`, 1,048,576 | 0.301 ms | 0.093 ms | 3.25x |
+| `bn.nanmax(x)`, 1,048,576 | 0.301 ms | 0.093 ms | 3.25x |
+| `bn.nanmin(x)`, 5,040 | 1.6 µs | 0.2 µs | 6.64x |
+| `bn.nanmean(x)`, 1,048,576 | 0.396 ms | 0.396 ms | 1.00x |
+| `bn.nanstd(x, ddof=1)`, 1,048,576 | 0.792 ms | 0.793 ms | 1.00x |
+| `bn.nanmean(x)`, 5,040 | 2.0 µs | 2.0 µs | 1.02x |
+| `bn.nanstd(img)`, 1,024 × 1,024 | 0.792 ms | 0.794 ms | 1.00x |
+| pandas `df.std()`, 252 rows × 4,789 columns | 0.928 ms | 0.268 ms | 3.47x |
+| pandas `df.min()`, the same frame | 0.636 ms | 0.146 ms | 4.36x |
+
+bottleneck itself is faster here than on the M1 Pro, so the rows gain about half as much. `nanmean` and `nanstd` over every element gain nothing over bottleneck on this processor, with or without NaN: an add takes two cycles, and bottleneck's loop, its NaN branch predicted, already runs at that chain's latency, 0.38 ns per element, which is all an exact kernel can do. Their assembly is kept because it is faster than the C it replaces, which branches on each element's NaN test: 2.4x at 16 elements, and 1.4x to 1.6x at a million elements with one NaN in 1,000, where that branch mispredicts (`judge run`, in the kernels' logs).
 
 ## What the application calls
 
