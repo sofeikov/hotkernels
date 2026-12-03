@@ -29,7 +29,9 @@
 # chunk is done its positions are widened to 64-bit answers in place, from
 # the end of the chunk down, so that no store reaches a position not yet read.
 #
-# The first step needs no gather: every search probes the same element.
+# The first two steps need no gather: every search probes the same element
+# first, and one of two elements second, chosen by the first compare
+# (`vblendvps`).
 #
 # A NaN needle. NumPy orders NaN after everything and equal to itself, so its
 # answer is the index of the first NaN of a, or n. The compare above is false
@@ -123,10 +125,40 @@ searchsorted_f32:
     mov     r11, [rsp - 16]
     cmp     r11, r10
     cmova   r11, r10                    # this chunk's bytes of v
-    # The first step: every search probes a[half - 1].
+    # The first two steps need no gather: every search probes a[h1 - 1]
+    # first, and then a[h2 - 1] or a[h1 + h2 - 1], chosen by the first
+    # compare.
     mov     r9, rcx
     HALVE
     vbroadcastss ymm10, dword ptr [rax]
+    jz      .Lfirst1                    # n == 1: one step only
+    mov     rbx, rax                    # &a[h1 - 1]
+    lea     rax, [r9 + 1]
+    shr     rax, 1                      # h2
+    vmovd   xmm12, eax
+    vpbroadcastd ymm12, xmm12
+    sub     r9, rax
+    vbroadcastss ymm13, dword ptr [rdi + rax * 4 - 4]
+    vbroadcastss ymm14, dword ptr [rbx + rax * 4]
+    xor     ebx, ebx
+.Lfirst2:
+    vmovups ymm4, [rsi + rbx]
+    vcmpunordps ymm11, ymm4, ymm4
+    vorps   ymm15, ymm15, ymm11
+    vcmpltps ymm11, ymm10, ymm4
+    vblendvps ymm1, ymm13, ymm14, ymm11
+    vcmpltps ymm1, ymm1, ymm4
+    vpand   ymm11, ymm11, ymm8
+    vpand   ymm1, ymm1, ymm12
+    vpaddd  ymm11, ymm11, ymm1
+    vmovdqu [rdx + rbx], ymm11
+    add     rbx, 32
+    cmp     rbx, r11
+    jb      .Lfirst2
+    test    r9, r9
+    jz      .Lwide
+    jmp     .Lstep
+.Lfirst1:
     xor     ebx, ebx
 .Lfirst:
     vmovups ymm4, [rsi + rbx]
@@ -183,7 +215,8 @@ searchsorted_f32:
     test    rbx, rbx
     jnz     .Llastprobe
     jmp     .Lnext
-    # n == 1: the first step was the last; the same widening, without a probe.
+    # n <= 3: the steps without a gather were all; the same widening, without
+    # a probe.
 .Lwide:
     mov     rbx, r11
 .Lwiden:

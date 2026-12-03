@@ -49,3 +49,11 @@ All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first
 - **compare:** significantly faster, 1.008x [1.006 – 1.010]
 - **Kept:** yes
 - **Notes:** 1.02x to 1.03x with 1,000 needles at most sizes; 0.98x to 0.99x with 64 needles at 1,024 and 4,096 elements.
+
+## 7. The second step without a gather
+
+- **Idea:** after the first step every search's second probe is one of two elements, a[h2 - 1] or a[h1 + h2 - 1], both known before the sweep: one `vblendvps` by the first compare's mask picks it. The idea of the ARM64 kernel's first sweep.
+- **check:** pass
+- **compare:** significantly faster, 1.066x [1.060 – 1.072]
+- **Kept:** yes
+- **Notes:** largest where the searches are short: 1.20x at 16 elements with 64 needles, 1.08x at 4,096, 1.04x at 1,048,576; with 1,000 needles 1.15x at 16 and 1.02x at 1,048,576.
