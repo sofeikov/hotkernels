@@ -7,7 +7,9 @@ NumPy's result bit for bit, and to its warnings word for word:
   (`array.call_loops`);
 - one element read or written, and arithmetic and comparisons on two
   numbers, made by the C core itself, with the numbers handed to the program
-  as NumPy's scalars (`array.quick_numbers`).
+  as NumPy's scalars (`array.quick_numbers`);
+- a view of a part of an array made directly, a part updated in place by a
+  ufunc's loop, and a part assigned to where it already is, left there.
 
 The roads are the C core's, so the tests of them are skipped without it; each
 runs once with the package's kernels installed and once without, since
@@ -485,16 +487,16 @@ def test_elements_and_numbers_take_the_cores_own_roads(quick: bool):
     """What the roads are for takes them: the counts go up by what the statements read, wrote and made."""
     grid = lazy.asarray(numpy.arange(12.0).reshape(3, 4) + 1)
     marks = lazy.asarray(numpy.ones((3, 4), bool))
-    read, written, made = array.quick_counts()
+    read, written, made = array.quick_counts()[:3]
     value = grid[1, 2]
     grid[1, 3] = value + grid[0, 0]
     grid[2, 2] /= 4.0
     marks[1, 1] &= grid[0, 1] <= value
     # Handed over as NumPy's scalars, the numbers are added and compared by NumPy with nothing of the layer's called.
-    assert array.quick_counts() == (read + 5, written + 3, made + (0 if quick else 4))
+    assert array.quick_counts()[:3] == (read + 5, written + 3, made + (0 if quick else 4))
     assert same(array.gather(grid)[0][1:, 2:], numpy.array([[7.0, 8.0], [2.75, 12.0]]))
     assert array.gather(marks)[0].all()
-    read, written, made = array.quick_counts()
+    read, written, made = array.quick_counts()[:3]
     with numpy.errstate(all="ignore"):
         array.gather(grid[1, 2] * 1e308 * 1e308, grid[0, 0] - numpy.float64("inf"), grid[0, 0] * 1e-320)
     assert array.quick_counts()[2] == made
@@ -542,3 +544,162 @@ def test_a_number_handed_over_still_joins_a_graph(quick: bool):
         array.at_once_below(EVERYTHING)
     expected = plain[3] + plain[4]
     assert same(expected * (plain * 2), got[0]) and same(plain * 2 - expected, got[1])
+
+
+# ---- Parts of an array: views, a part assigned to itself, and a part updated in place by its loop. ----
+
+# The indices a part of a 6 × 7 array is asked for by: whole numbers and slices, with steps and from either end,
+# and what names no view of that kind or lies outside the array.
+PART_INDICES = ((2, slice(1, -1)), (slice(None, 4), 3), (slice(1, None), slice(None, None, 2)), slice(2, None), 3, -1,
+                (slice(None, None, -1), 0), (0, slice(5, 1, -2)), (slice(4, 2), slice(None)), (5, slice(-3, None)),
+                (slice(None),), (slice(10, 20), 1), (-6, slice(None, -7)), (6, slice(None)), (0, slice(None, None, 0)),
+                (Ellipsis, 1), (None, 2), (slice(numpy.int64(1), 3), 2), ([1, 2], slice(None)), (1, 2, slice(None)),
+                (True, slice(None)))
+# The shape of the arrays those indices are for.
+PART_SHAPE = (6, 7)
+# What a row is updated by: rows of its length, laid out in every way, and numbers.
+UPDATE_NUMBERS = (2.0, -0.5, 3, 0, 1e308, 5e-324, numpy.float64(1.5), numpy.inf, numpy.nan, 2 ** 60, 1j, True)
+
+
+def part_arrays() -> dict[str, numpy.ndarray]:
+    """Make the arrays parts are taken of: float64 and bool, whole, with steps, transposed, read-only, and other types."""
+    rng = numpy.random.default_rng(SEED)
+    floats = rng.standard_normal(PART_SHAPE)
+    wide = rng.standard_normal((PART_SHAPE[0] * 2, PART_SHAPE[1] * 2))
+    frozen = floats.copy()
+    frozen.flags.writeable = False
+    return {"float64": floats, "bool": floats > 0, "with steps": wide[::2, ::-2], "transposed": wide[:7, :6].T,
+            "read-only": frozen, "complex128": floats + 1j, "int64": numpy.arange(42).reshape(PART_SHAPE)}
+
+
+def described(value: Any) -> tuple:
+    """Say everything about an array that a view could differ in: type, shape, steps, flags, and whose memory it is."""
+    value = numpy.asarray(value)
+    flags = value.flags
+    return (value.dtype, value.shape, value.strides, flags.c_contiguous, flags.f_contiguous, flags.writeable,
+            flags.aligned, flags.owndata, value.base is None, value.tobytes())
+
+
+def test_a_part_read_is_numpys_view(quick: bool):
+    """`a[i, 1:-1]` and its like are NumPy's view, laid out and flagged as NumPy's, or raise NumPy's error."""
+    for name, plain in part_arrays().items():
+        held = lazy.asarray(plain)
+        for index in PART_INDICES:
+            theirs, ours = told(lambda: plain[index]), told(lambda: held[index])
+            assert tell_same(theirs, ours), (name, index, theirs, ours)
+            if theirs[1] is not None and isinstance(theirs[1], numpy.ndarray):
+                got = array.gather(held[index])[0]
+                assert described(plain[index]) == described(got), (name, index)
+                assert numpy.shares_memory(got, plain) == numpy.shares_memory(plain[index], plain), (name, index)
+    line = numpy.linspace(0.0, 1.0, 9)
+    for index in (slice(2, 7), slice(None, None, -2), slice(8, 2), (slice(1, None),), slice(None, None, 0)):
+        theirs, ours = told(lambda: line[index]), told(lambda: lazy.asarray(line)[index])
+        assert tell_same(theirs, ours), (index, theirs, ours)
+
+
+def test_a_view_of_a_view_is_written_through_to_the_array(quick: bool):
+    """A part of a part shares the array's memory: what is written through it is in the array, as with NumPy."""
+    plain = numpy.arange(42.0).reshape(PART_SHAPE)
+
+    def through(np: Any, grid: Any) -> Any:
+        """Write into an array through views of views, and read it through others."""
+        row = grid[2, 1:-1]
+        inner = row[1:4]
+        inner[0] = -1.0
+        inner += grid[3, 2:5]
+        row[::2] *= 2.0
+        column = grid[1:, 3]
+        column[1:3] -= row[:2]
+        return grid, row + 0.0, column.sum()
+
+    expected = through(numpy, plain.copy())
+    got = array.gather(*through(lazy, lazy.asarray(plain.copy())))
+    for theirs, ours in zip(expected, got):
+        assert same(theirs, ours)
+
+
+def test_a_part_updated_in_place_is_numpys(quick: bool):
+    """`row += other`, `row *= s` and their like leave what NumPy leaves, with its warnings, for every kind of operand."""
+    rng = numpy.random.default_rng(SEED)
+    for dtype in LOOP_TYPES + (numpy.int64,):
+        grid = (rng.standard_normal(PART_SHAPE) * 3).astype(dtype)
+        grid[0, :4] = (0.0, numpy.inf, numpy.nan, -0.0) if dtype is not numpy.int64 else (0, 1, 2, 3)
+        updates = {"+=": lambda x, y: x.__iadd__(y), "-=": lambda x, y: x.__isub__(y), "*=": lambda x, y: x.__imul__(y),
+                   "/=": lambda x, y: x.__itruediv__(y)}
+        parts = {"a row": lambda a: a[2, 1:-1], "the whole": lambda a: a, "a column": lambda a: a[1:, 3],
+                 "a row backwards": lambda a: a[3, ::-1], "every other": lambda a: a[4, ::2]}
+        for part_name, part in parts.items():
+            def beside(grid_row: int) -> Callable[[Any], Any]:
+                """Give what takes, of an array, an operand of the part's shape: a row's start, or the whole array."""
+                return lambda a: a[grid_row, :part(a).size] if part(a).ndim == 1 else a + 0
+
+            operands = {"itself": part, "the first row": beside(0), "a row that may overlap": beside(2),
+                        "of float32": lambda a: numpy.asarray(beside(1)(numpy.asarray(a))).astype(numpy.float32)}
+            others = [(name, make) for name, make in operands.items()] + [(repr(number), number) for number in UPDATE_NUMBERS]
+            for sign, update in updates.items():
+                for other_name, other in others:
+                    def run(np: Any, target: Any) -> Any:
+                        """Update one part of an array by one operand and give the array back."""
+                        update(part(target), other(target) if callable(other) else other)
+                        return target
+
+                    theirs = told(lambda: run(numpy, grid.copy()))
+                    ours = told(lambda: run(lazy, lazy.asarray(grid.copy())))
+                    assert tell_same(theirs, ours), (dtype, part_name, sign, other_name, theirs, ours)
+
+
+def test_an_update_that_raises_is_numpys(quick: bool):
+    """Under `np.errstate(divide="raise")` an update in place raises NumPy's error and leaves what NumPy leaves."""
+    plain = numpy.array([[1.0, 0.0, -1.0, 4.0], [2.0, 2.0, 0.0, 1.0]])
+
+    def divided(np: Any, grid: Any) -> tuple:
+        """Divide one row by another that holds a zero, and say what was raised and what the array then holds."""
+        try:
+            with numpy.errstate(divide="raise", invalid="raise"):
+                grid[1, :] /= grid[0, :]
+        except FloatingPointError as error:
+            return str(error), grid
+        return None, grid
+
+    theirs = divided(numpy, plain.copy())
+    ours = divided(lazy, lazy.asarray(plain.copy()))
+    assert theirs[0] == ours[0] and theirs[0] is not None
+    assert same(theirs[1], array.gather(ours[1])[0])
+
+
+def test_parts_take_the_cores_own_roads(quick: bool):
+    """A view, an update of it, and its assignment to where it is are each made by the core, and counted."""
+    grid = lazy.asarray(numpy.arange(42.0).reshape(PART_SHAPE))
+    before = array.quick_counts()
+    grid[2, 1:-1] += grid[3, 1:-1]
+    grid[1:, 0] *= 0.5
+    after = array.quick_counts()
+    assert [now - then for now, then in zip(after[3:], before[3:])] == [3, 2, 2]
+    plain = numpy.arange(42.0).reshape(PART_SHAPE)
+    plain[2, 1:-1] += plain[3, 1:-1]
+    plain[1:, 0] *= 0.5
+    assert same(plain, array.gather(grid)[0])
+    before = array.quick_counts()
+    grid[2, 1:-1] = grid[3, 1:-1]  # Another part: NumPy's copy.
+    grid[1, 2:] += grid[1, :-2]  # The operand overlaps the part: NumPy's update, and the part then left where it is.
+    assert array.quick_counts()[4:] == (before[4] + 1, before[5])
+    plain[2, 1:-1] = plain[3, 1:-1]
+    plain[1, 2:] += plain[1, :-2]
+    assert same(plain, array.gather(grid)[0])
+
+
+def test_a_number_from_a_call_made_at_once_is_numpys_scalar(quick: bool):
+    """`x.sum()` is NumPy's float64 when numbers are handed over, and `np.sqrt` of it is NumPy's square root."""
+    plain = numpy.linspace(0.5, 3.0, 11)
+    held = lazy.asarray(plain)
+    total = (held ** 2).sum()
+    assert (type(total) is numpy.float64) == quick
+    for number in (plain.sum(), numpy.float64(0.0), numpy.float64(-0.0), numpy.float64(2.0), numpy.float64(5e-324),
+                   numpy.float64(-1.0), numpy.float64(numpy.inf), numpy.float64(numpy.nan), 2.0, 4, numpy.float32(2.0)):
+        theirs, ours = told(lambda: numpy.sqrt(number)), told(lambda: lazy.sqrt(number))
+        assert tell_same(theirs, ours), (number, theirs, ours)
+    theirs = told(lambda: numpy.sqrt((plain ** 2).sum()))
+    ours = told(lambda: lazy.sqrt((held ** 2).sum()))
+    assert tell_same(theirs, ours)
+    strict = get_lazy(strict=True).asarray(plain)
+    assert isinstance(strict.sum(), LazyArray)

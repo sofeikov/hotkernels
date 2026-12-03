@@ -40,7 +40,7 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 44
+CORE_VERSION = 45
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -2707,11 +2707,14 @@ def quick_numbers(on: bool, bare: bool = False) -> None:
     left to NumPy's scalar, and so is everything on other types. Only for
     calls made at once (`at_once_below`), and only by the C core.
 
-    With `bare`, a number those roads make is handed to the program as
-    NumPy's scalar, which is what the eager program has there, and not
-    inside a lazy array: the number is known, nothing can wait on it, and
-    the next operator on it is NumPy's own. A number read from a strict
-    array stays inside a lazy array, as does every number while a
+    With `bare`, a float64 or a bool that is known, one those roads make
+    or one a call made at once gives (`x.sum()`, `x @ y`), is handed to the
+    program as NumPy's scalar, which is what the eager program has there,
+    and not inside a lazy array: nothing can wait on it, and the next
+    operator on it is NumPy's own. A ufunc called on such numbers alone is
+    then called as the eager program calls it, and `np.sqrt` of one number
+    that is not negative is the processor's square root. A number of a
+    strict array stays inside a lazy array, as does every number while a
     recording is being made.
 
     Args:
@@ -2719,12 +2722,18 @@ def quick_numbers(on: bool, bare: bool = False) -> None:
         bare: Whether the numbers they make are handed over as NumPy's scalars.
     """
     if _core is not None:
-        _core.quick_numbers(on, bare)
+        _core.quick_numbers(on, bare, np.sqrt)
 
 
-def quick_counts() -> tuple[int, int, int]:
-    """Return how many elements the C core read, how many it wrote, and how many numbers it made (`quick_numbers`)."""
-    return _core.quick_counts() if _core is not None else (0, 0, 0)
+def quick_counts() -> tuple[int, int, int, int, int, int]:
+    """Return what the C core made by its own roads (`quick_numbers`) since it was loaded.
+
+    Returns:
+        (elements read, elements written, numbers made, parts of an array
+        read as views, parts assigned to themselves and left as they were,
+        parts updated in place by a ufunc's loop).
+    """
+    return _core.quick_counts() if _core is not None else (0, 0, 0, 0, 0, 0)
 
 
 def at_once_counts() -> tuple[int, int]:
