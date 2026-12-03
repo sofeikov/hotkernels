@@ -1,11 +1,19 @@
 # searchsorted_f32 attempts (x86-64)
 
-There is no `kernel.s` beside this log: on x86-64 the kernel ships as its naive C. No assembly has been tried, and no x86-64 figure has been taken: the kernel was written on an Apple M1 Pro, where its assembly is ([its log](../arm64/attempts.md)). The one attempt is the C itself.
+All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first-level and 2 MB second-level cache per core, 24 MB third-level cache shared), Linux, locked, pinned to one performance core by the judge. The kernel was first written on an Apple M1 Pro ([its log](../arm64/attempts.md)); the x86-64 assembly starts from this processor's `searchsorted_f64` ([its log](../../searchsorted_f64/x86_64/attempts.md)).
 
 ## 1. The naive C: one search at a time
 
 - **Idea:** `naive.c`, a binary search per needle with NumPy's ordering of floats, as the float64 kernel's reference.
 - **check:** not run on x86-64 here; the C passes `judge check` on ARM64 (226,574 cases), and the Linux CI job runs `delivery check`, which calls it through the binding
 - **compare:** n/a (first version)
+- **Kept:** shipped until attempt 2
+- **Notes:** no figure was taken then. Timed by attempt 2's `run`: with 64 needles 490 ns at 4,096 elements and 3.0 us at 16,777,216; with 1,000 needles 33 us at 1,024 and 373 us at 16,777,216.
+
+## 2. The float64 kernel's plan, eight searches to a `vgatherdps`, 32-bit positions
+
+- **Idea:** the x86-64 `searchsorted_f64` with float32: up to 64 searches in step (512 from 524,288 elements, 2 MB), their positions kept in `out`. A float32 position fits 32 bits, so a vector holds eight searches and one `vgatherdps` makes eight probes, where the float64 kernel's `vgatherqpd` makes four: half the loads, compares, adds and stores per search. The positions of a chunk are packed into the first half of its part of `out` and widened to 64-bit answers in place when the chunk is done, from its end down, so that no store lands on a position not yet read (`vpmovzxdq`). Four to seven needles are one vector in registers, the first four and the last four; a count that is not a multiple of eight ends with one such vector over its last eight needles. An `a` of 2^31 elements or more, whose positions would not fit the gather's signed 32-bit indices, and fewer than four needles take one search at a time. `vgatherdps` is fast on this processor and slow on some others.
+- **check:** pass (226,574 cases)
+- **compare:** n/a (first assembly; `compare` needs a `kernel.s` at HEAD). `run`: 6.66x [6.61 – 6.69] over naive C overall (64 needles 4.04x, 1,000 needles 11.0x), 9.40x over NumPy.
 - **Kept:** yes
-- **Notes:** no figure. The x86-64 assembly of `searchsorted_f64` (positions kept in `out`, `vgatherqpd` four searches at a time) is the obvious starting point, with eight searches to a `vgatherdps` and 32-bit positions.
+- **Notes:** with 1,000 needles 1.6 us at 1,024 elements (20.7x) and 44.8 us at 16,777,216 (8.31x); with 64 needles 118 ns at 4,096 and 1.9 us at 16,777,216 (1.60x). Output 16 bytes behind its input: 0.99x overall, 0.84x at 4,096 (140 ns against 117 ns), 0.89x at 4,194,304, 1.18x at 1,048,576; the positions are stored where they were loaded, a step before, so the stall is small.
