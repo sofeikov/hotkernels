@@ -54,6 +54,8 @@ ARM64_MACHINES = ("arm64", "aarch64")
 # subtract, multiply and divide loops and the float64 comparison loops. They
 # are not built for other architectures.
 ON_ARM64 = platform.machine() in ARM64_MACHINES
+# The names platform.machine() gives x86-64 under Linux and macOS.
+X86_64_MACHINES = ("x86_64", "AMD64")
 # The operation of the in-place loops. The binding does not count the calls
 # they leave to NumPy, since every float64 and float32 add and subtract and
 # every float64 multiply and divide reaches them, so the report leaves that
@@ -70,8 +72,10 @@ PROBE_INPLACE_STEP = 0.375
 # Like the in-place loops, the binding does not count the calls it leaves to
 # NumPy: every float64 remainder reaches the hook.
 REMAINDER = "remainder"
+# Whether the binding has the float64 remainder loop: on ARM64 and on x86-64.
+HAS_REMAINDER_LOOP = ON_ARM64 or platform.machine() in X86_64_MACHINES
 # Why the remainder loop is not installed on another architecture.
-REMAINDER_ARM64_ONLY = "ARM64 only: see docs/remainder-design.md"
+REMAINDER_NOT_BUILT = "ARM64 and x86-64 only: see docs/remainder-design.md"
 # The divisors of the remainder probe: an angle in degrees, the fractional
 # part, a negative divisor, and 2 pi, which takes a division where the others
 # are powers of two or not.
@@ -141,8 +145,6 @@ PROBE_RUN = 16
 # put a NaN: about every other run of PROBE_RUN holds one, so that both a NaN
 # result and a maximum or minimum are checked.
 PROBE_PROPAGATING_NAN_STRIDE = 37
-# The names platform.machine() gives x86-64 under Linux and macOS.
-X86_64_MACHINES = ("x86_64", "AMD64")
 
 # Columns of the matrix the argmax(axis=1) probes search: narrower than the
 # rows the binding gives to the kernels, so its own loop takes them.
@@ -1705,8 +1707,8 @@ HOOKS: tuple[Hook, ...] = (
              (Probe("divide_inplace_f64", partial(_inplace, np.float64, operator.itruediv)),)),
         *(Hook(f"loop.{name}.f64", INNER_LOOP, (Probe(f"{name}_f64", partial(_compare, getattr(np, name))),))
           for name in COMPARE_OPERATORS),
-        Hook("loop.remainder.f64", INNER_LOOP, (Probe("remainder_f64", _remainder),)),
     ) if ON_ARM64 else ()),
+    *((Hook("loop.remainder.f64", INNER_LOOP, (Probe("remainder_f64", _remainder),)),) if HAS_REMAINDER_LOOP else ()),
     Hook("function.argmax", FUNCTION, (
         Probe("argmax_f32", partial(_argext_function, np.float32, np.argmax, 1.0)),
         Probe("argmax_f64", partial(_argext_function, np.float64, np.argmax, 1.0)),
@@ -2107,9 +2109,10 @@ KERNELS: tuple[KernelInfo, ...] = (
     *(KernelInfo(f"{name}_f64", f"x {symbol} y", "float64", COMPARE, (f"loop.{name}.f64",),
                  unbound_reason=None if ON_ARM64 else COMPARE_ARM64_ONLY, builtin=True)
       for name, symbol in COMPARE_OPERATORS.items()),
-    # A loop built into the binding for Python's modulo by a number, on ARM64.
+    # A loop built into the binding for Python's modulo by a number, on ARM64
+    # and x86-64.
     KernelInfo("remainder_f64", "x % c", "float64", REMAINDER, ("loop.remainder.f64",),
-               unbound_reason=None if ON_ARM64 else REMAINDER_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_REMAINDER_LOOP else REMAINDER_NOT_BUILT, builtin=True),
     # NumPy's own inner loops, called directly by the ufunc lane for
     # elementwise calls on small arrays: `a + b`, `a > 0`, `np.exp(a)`.
     KernelInfo("ufunc_lane", "elementwise ufuncs", "numeric", "ufunc", ("ufunc.call",), builtin=True,

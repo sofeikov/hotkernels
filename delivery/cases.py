@@ -9591,9 +9591,9 @@ def compare_cases() -> Iterator[Case]:
         yield from _compare_misc_cases(name)
 # ---------------------------------------------------------------- remainder
 
-# The binding's loop for float64 `x % c` with a number for c, on ARM64
-# (hook_loop.c, remainder_f64.h). Elsewhere it is not built.
-REMAINDER_KERNEL = "remainder_f64" if ON_ARM64 else None
+# The binding's loop for float64 `x % c` with a number for c, on ARM64 and
+# x86-64 (hook_loop.c, remainder_f64.h). Elsewhere it is not built.
+REMAINDER_KERNEL = "remainder_f64" if ON_ARM64 or platform.machine() in X86_64_MACHINES else None
 # The divisors every value class is tried with at every size: an angle in
 # degrees, the fractional part, 2 pi, a full turn, and negative divisors,
 # which the loop serves by symmetry.
@@ -9843,13 +9843,13 @@ REMAINDER_SPELLINGS = (
 def remainder_cases() -> Iterator[Case]:
     """Yield the cases of `x % c` on arrays.
 
-    On ARM64 the binding's loop takes a float64 call whose dividend and output
-    step by one element, whose divisor is one finite, nonzero number, and
-    whose output is the dividend or shares no byte with it or the divisor:
-    `x % 180.0`, `np.remainder(x, c)`, `np.mod(x, c)`, `x %= c`. A zero,
-    infinite or NaN divisor, an array of divisors, strided operands, other
-    element types and other ufuncs are NumPy's. Elsewhere every call is
-    NumPy's.
+    On ARM64 and x86-64 the binding's loop takes a float64 call whose
+    dividend and output step by one element, whose divisor is one finite,
+    nonzero number, and whose output is the dividend or shares no byte with
+    it or the divisor: `x % 180.0`, `np.remainder(x, c)`, `np.mod(x, c)`,
+    `x %= c`. A zero, infinite or NaN divisor, an array of divisors, strided
+    operands, other element types and other ufuncs are NumPy's. On other
+    architectures every call is NumPy's.
     """
     yield from _remainder_value_cases()
     yield from _remainder_edge_cases()
