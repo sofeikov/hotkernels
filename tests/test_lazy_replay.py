@@ -4,7 +4,10 @@ Each road makes what NumPy would make by a shorter way, so each is held to
 NumPy's result bit for bit, and to its warnings word for word:
 
 - a small call of a ufunc made by the loop NumPy would run for it
-  (`array.call_loops`).
+  (`array.call_loops`);
+- one element read or written, and arithmetic and comparisons on two
+  numbers, made by the C core itself, with the numbers handed to the program
+  as NumPy's scalars (`array.quick_numbers`).
 
 The roads are the C core's, so the tests of them are skipped without it; each
 runs once with the package's kernels installed and once without, since
@@ -20,7 +23,7 @@ import numpy
 import pytest
 
 import hotkernels
-from prototypes.lazy import array, fuse, get_lazy
+from prototypes.lazy import LazyArray, NotGathered, array, fuse, get_lazy, record_graphs
 from prototypes.lazy.programs import corpus, loops
 
 lazy = get_lazy()
@@ -289,3 +292,253 @@ def test_a_loop_program_gives_numpys_results_as_it_is_run_for_speed(name: str):
     for theirs, ours in zip(expected, got):
         assert same(theirs, ours)
 
+
+# ---- Single elements and numbers (`array.quick_numbers`). ----
+
+# The numbers an element is combined with and written from: the EDGES as NumPy's float64, as Python's floats, and
+# whole numbers, truth values and other types of both, which are NumPy's to make of what it will.
+ELEMENT_NUMBERS = tuple(numpy.float64(edge) for edge in EDGES) + (2.5, -0.0, float("inf"), float("nan"), 1e-320, 3, 0, -7,
+                                                                  2 ** 60, True, False, numpy.True_, numpy.False_,
+                                                                  numpy.float32(1.5), numpy.int64(3), 1j)
+# The indices an element of a 4 × 5 array is asked for by: whole numbers from either end, and what is not one element
+# or not inside the array.
+ELEMENT_INDICES = ((0, 0), (3, 4), (-1, -1), (-4, -5), (2, -3), (4, 0), (0, 5), (-5, 0), (1,), 1, (1, 2, 3), (True, 1),
+                   (numpy.int64(1), 2), (slice(None), 1), (1, None))
+# The shape of the arrays those indices are for.
+ELEMENT_SHAPE = (4, 5)
+
+
+@pytest.fixture(params=((False, False), (False, True), (True, True)), ids=("plain-held", "plain-bare", "installed-bare"))
+def quick(request: pytest.FixtureRequest) -> Iterator[bool]:
+    """Have calls made at once, and elements and numbers by the core's own roads.
+
+    Run with the numbers those roads make held in lazy arrays and handed
+    over as NumPy's scalars, and with the package's kernels installed.
+    Skipped without the C core, which has those roads.
+
+    Yields:
+        Whether numbers are handed over as NumPy's scalars.
+    """
+    if not array.core_in_use():
+        pytest.skip("elements and numbers are the C core's only")
+    install, bare = request.param
+    was_enabled = hotkernels.enabled()
+    if install and not was_enabled:
+        hotkernels.install()
+    array.at_once_below(EVERYTHING)
+    array.call_loops(array.BY_LOOP)
+    array.quick_numbers(True, bare)
+    try:
+        yield bare
+    finally:
+        array.quick_numbers(False)
+        array.call_loops(None)
+        array.at_once_below(NOTHING)
+        if install and not was_enabled:
+            hotkernels.uninstall()
+
+
+def told(call: Callable[[], Any]) -> tuple:
+    """Run a call as `outcome` does, and say the result's Python type as well.
+
+    Args:
+        call: The call, of no argument.
+
+    Returns:
+        (the type of the result once gathered, then what `outcome` gives).
+    """
+    kinds = []
+
+    def noted() -> Any:
+        """Make the call and note the type of what it gave, a lazy result's once gathered."""
+        result = call()
+        if isinstance(result, array.LazyArray):
+            result = array.gather(result)[0]
+        kinds.append(type(result))
+        return result
+
+    return (kinds, *outcome(noted))
+
+
+def tell_same(theirs: tuple, ours: tuple) -> bool:
+    """Say whether two results of `told` are one: the same Python type, bits, error and warnings."""
+    return theirs[0] == ours[0] and agree(theirs[1:], ours[1:])
+
+
+def element_arrays() -> dict[str, numpy.ndarray]:
+    """Make the arrays elements are read from and written to: float64 and bool, whole and as views with steps."""
+    rng = numpy.random.default_rng(SEED)
+    floats = rng.standard_normal(ELEMENT_SHAPE)
+    floats[0, :3] = (numpy.nan, numpy.inf, -0.0)
+    wide = rng.standard_normal((ELEMENT_SHAPE[0] * 2, ELEMENT_SHAPE[1] * 2))
+    return {"float64": floats, "bool": floats > 0, "a view with steps": wide[::2, ::-2], "transposed": wide[:5, :4].T,
+            "int64": numpy.arange(20).reshape(ELEMENT_SHAPE), "float32": floats.astype(numpy.float32)}
+
+
+def test_an_element_read_is_numpys(quick: bool):
+    """`a[i, j]` gives NumPy's scalar or raises NumPy's error, for every array and index."""
+    for name, plain in element_arrays().items():
+        ours_array = lazy.asarray(plain)
+        for index in ELEMENT_INDICES:
+            theirs, ours = told(lambda: plain[index]), told(lambda: ours_array[index])
+            assert tell_same(theirs, ours), (name, index, theirs, ours)
+    line = numpy.linspace(0.0, 1.0, 7)
+    for index in (0, 6, -1, -7, 7, -8, (3,), True):
+        theirs, ours = told(lambda: line[index]), told(lambda: lazy.asarray(line)[index])
+        assert tell_same(theirs, ours), (index, theirs, ours)
+
+
+def test_arithmetic_on_numbers_is_numpys(quick: bool):
+    """Every operator on an element and a number gives NumPy's scalar, its type, its warnings and its errors."""
+    operators = {"+": lambda x, y: x + y, "-": lambda x, y: x - y, "*": lambda x, y: x * y, "/": lambda x, y: x / y,
+                 "<": lambda x, y: x < y, "<=": lambda x, y: x <= y, ">": lambda x, y: x > y, ">=": lambda x, y: x >= y,
+                 "==": lambda x, y: x == y, "!=": lambda x, y: x != y, "&": lambda x, y: x & y, "|": lambda x, y: x | y,
+                 "^": lambda x, y: x ^ y, "//": lambda x, y: x // y, "%": lambda x, y: x % y}
+    for kind in (numpy.float64, numpy.bool_):
+        elements = numpy.array([kind(number) for number in ELEMENT_NUMBERS if isinstance(number, (kind, float))][:14])
+        held = lazy.asarray(elements)
+        for place in range(len(elements)):
+            for other in ELEMENT_NUMBERS:
+                for sign, operator in operators.items():
+                    for swap in (False, True):
+                        if swap and isinstance(other, complex) and sign in ("==", "!="):
+                            # Python's complex answers these itself for NumPy's float64, which is a `float`, and
+                            # not for a lazy array: so it was before these roads, and it is nothing of theirs.
+                            continue
+
+                        def call(source: Any) -> Any:
+                            """Apply the operator to an element of `source` and the number, in the order `swap` says."""
+                            first = source[place]
+                            return operator(other, first) if swap else operator(first, other)
+
+                        theirs, ours = told(lambda: call(elements)), told(lambda: call(held))
+                        assert tell_same(theirs, ours), (kind, elements[place], other, sign, swap, theirs, ours)
+
+
+def test_two_elements_combine_as_numpys(quick: bool):
+    """An operator on two elements read from arrays gives NumPy's scalar: both operands are the layer's then."""
+    plain = numpy.array(EDGES + (2.5, -3.0, 1e-200, 1e200, 4.9e-324))
+    held = lazy.asarray(plain)
+    flags, held_flags = plain > 0, lazy.asarray(plain > 0)
+    arithmetic = (lambda x, y: x + y, lambda x, y: x - y, lambda x, y: x * y, lambda x, y: x / y, lambda x, y: x < y,
+                  lambda x, y: x <= y, lambda x, y: x == y, lambda x, y: x != y, lambda x, y: x > y, lambda x, y: x >= y)
+    logic = (lambda x, y: x & y, lambda x, y: x | y, lambda x, y: x ^ y, lambda x, y: x + y, lambda x, y: x == y)
+    for first in range(len(plain)):
+        for second in range(len(plain)):
+            for number, operator in enumerate(arithmetic):
+                theirs = told(lambda: operator(plain[first], plain[second]))
+                ours = told(lambda: operator(held[first], held[second]))
+                assert tell_same(theirs, ours), (plain[first], plain[second], number, theirs, ours)
+            for number, operator in enumerate(logic):
+                theirs = told(lambda: operator(flags[first], flags[second]))
+                ours = told(lambda: operator(held_flags[first], held_flags[second]))
+                assert tell_same(theirs, ours), (first, second, number, theirs, ours)
+
+
+def test_an_element_written_is_numpys(quick: bool):
+    """`a[i, j] = v` leaves the array NumPy leaves, or raises NumPy's error, for every array, index and number."""
+    for name, plain in element_arrays().items():
+        for index in ELEMENT_INDICES:
+            for number in ELEMENT_NUMBERS:
+                theirs_array = plain.copy()
+                ours_array = lazy.asarray(plain.copy())
+
+                def write(target: Any) -> Any:
+                    """Write the number at the index and give the array back."""
+                    target[index] = number
+                    return target
+
+                theirs, ours = told(lambda: write(theirs_array)), told(lambda: write(ours_array))
+                assert theirs[2] == ours[2] and theirs[3] == ours[3], (name, index, number, theirs, ours)
+                assert same(theirs_array, array.gather(ours_array)[0]), (name, index, number)
+
+
+def test_an_element_updated_in_place_is_numpys(quick: bool):
+    """`a[i, j] += a[i, j - 1]`, `a[i, j] /= 9.0` and `r[p] &= c` leave what NumPy leaves, through views as well."""
+    rng = numpy.random.default_rng(SEED)
+    plain = rng.standard_normal((6, 7))
+    plain[2, 3] = 0.0
+
+    def sweep(np: Any, grid: Any) -> Any:
+        """Update a grid an element at a time, as the Gauss-Seidel stencil does, and through a row and a column."""
+        marks = np.ones(grid.shape, bool)
+        for i in range(1, grid.shape[0] - 1):
+            row = grid[i]
+            column = grid[:, i]
+            for j in range(1, grid.shape[1] - 1):
+                grid[i, j] += grid[i, j - 1]
+                grid[i, j] /= 9.0
+                row[j] -= grid[i - 1, -j] * 2
+                column[-1] *= row[j]
+                marks[i, j] &= (grid[i, j] <= grid[i - 1, j])
+                marks[i, -j] |= marks[i, j] ^ True
+                grid[i, j] /= grid[2, 3]
+        return grid, marks
+
+    theirs, ours = told(lambda: sweep(numpy, plain.copy())), told(lambda: array.gather(*sweep(lazy, lazy.asarray(plain.copy()))))
+    assert theirs[2] == ours[2] and theirs[3] == ours[3]
+    for mine, yours in zip(theirs[1], ours[1]):
+        assert same(mine, yours)
+
+
+def test_elements_and_numbers_take_the_cores_own_roads(quick: bool):
+    """What the roads are for takes them: the counts go up by what the statements read, wrote and made."""
+    grid = lazy.asarray(numpy.arange(12.0).reshape(3, 4) + 1)
+    marks = lazy.asarray(numpy.ones((3, 4), bool))
+    read, written, made = array.quick_counts()
+    value = grid[1, 2]
+    grid[1, 3] = value + grid[0, 0]
+    grid[2, 2] /= 4.0
+    marks[1, 1] &= grid[0, 1] <= value
+    # Handed over as NumPy's scalars, the numbers are added and compared by NumPy with nothing of the layer's called.
+    assert array.quick_counts() == (read + 5, written + 3, made + (0 if quick else 4))
+    assert same(array.gather(grid)[0][1:, 2:], numpy.array([[7.0, 8.0], [2.75, 12.0]]))
+    assert array.gather(marks)[0].all()
+    read, written, made = array.quick_counts()
+    with numpy.errstate(all="ignore"):
+        array.gather(grid[1, 2] * 1e308 * 1e308, grid[0, 0] - numpy.float64("inf"), grid[0, 0] * 1e-320)
+    assert array.quick_counts()[2] == made
+
+
+def test_a_number_is_handed_over_as_numpys_scalar_unless_it_must_wait(quick: bool):
+    """A known number is NumPy's own scalar; one of a strict array, or made while recording, stays a lazy array."""
+    plain = numpy.arange(12.0).reshape(3, 4) + 0.5
+    held = lazy.asarray(plain)
+    element, total = held[1, 2], held[1, 2] + held[0, 0]
+    if quick:
+        assert type(element) is numpy.float64 and type(total) is numpy.float64
+        assert type(held[1, 2] < held[0, 0]) is numpy.bool_
+    else:
+        assert isinstance(element, LazyArray) and isinstance(total, LazyArray)
+    assert same(plain[1, 2], array.gather(element)[0]) and same(plain[1, 2] + plain[0, 0], array.gather(total)[0])
+    strict = get_lazy(strict=True).asarray(plain)
+    refusing = strict[1, 2]
+    assert isinstance(refusing, LazyArray) and isinstance(refusing * 2.0, LazyArray)
+    with pytest.raises(NotGathered):
+        float(refusing)
+    into = lazy.asarray(plain.copy())
+    into[0, 0] = refusing  # An element written from something strict makes the array strict.
+    with pytest.raises(NotGathered):
+        numpy.asarray(into)
+    assert same(plain[1, 2], into.gather()[0, 0])
+    with record_graphs() as recording:
+        recorded = held[2, 3] * 3.0
+        assert isinstance(recorded, LazyArray)
+    assert same(plain[2, 3] * 3.0, array.gather(recorded)[0]) and recording is not None
+
+
+def test_a_number_handed_over_still_joins_a_graph(quick: bool):
+    """NumPy's scalar beside a lazy array that waits is an operand of its node like any number of the program's."""
+    plain = numpy.linspace(0.0, 1.0, 9)
+    small = lazy.asarray(plain)
+    scale = small[3] + small[4]
+    array.at_once_below(NOTHING)  # Everything waits from here on.
+    try:
+        waiting = lazy.asarray(plain * 2)
+        first, second = scale * waiting, waiting - scale
+        assert isinstance(first, LazyArray) and isinstance(second, LazyArray)
+        got = array.gather(first, second)
+    finally:
+        array.at_once_below(EVERYTHING)
+    expected = plain[3] + plain[4]
+    assert same(expected * (plain * 2), got[0]) and same(plain * 2 - expected, got[1])
