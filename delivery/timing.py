@@ -26,7 +26,7 @@ import numpy as np
 
 import hotkernels
 from hotkernels.environment import BINDING_MODULE
-from hotkernels.hooks import ON_ARM64
+from hotkernels.hooks import HAS_INPLACE_LOOPS, ON_ARM64
 
 from judge import cores
 from judge.cli import machine
@@ -723,17 +723,17 @@ def _divide_out(w: np.ndarray, b: np.ndarray) -> None:
 
 
 # The loops of the binding that take float64 and float32 adds and subtracts
-# in place, where they are built: ARM64 only. Elsewhere the statements are
+# in place, where they are built: ARM64 and x86-64. Elsewhere the statements are
 # timed as calls left to NumPy, and so they are below the fewest elements the
 # loops take (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
 INPLACE_MIN_N_F64 = 131072
 INPLACE_MIN_N_F32 = 65536
-SUBTRACT_IN_PLACE_F64 = "subtract_inplace_f64" if ON_ARM64 else None
-ADD_IN_PLACE_F64 = "add_inplace_f64" if ON_ARM64 else None
-SUBTRACT_IN_PLACE_F32 = "subtract_inplace_f32" if ON_ARM64 else None
-ADD_IN_PLACE_F32 = "add_inplace_f32" if ON_ARM64 else None
-MULTIPLY_IN_PLACE_F64 = "multiply_inplace_f64" if ON_ARM64 else None
-DIVIDE_IN_PLACE_F64 = "divide_inplace_f64" if ON_ARM64 else None
+SUBTRACT_IN_PLACE_F64 = "subtract_inplace_f64" if HAS_INPLACE_LOOPS else None
+ADD_IN_PLACE_F64 = "add_inplace_f64" if HAS_INPLACE_LOOPS else None
+SUBTRACT_IN_PLACE_F32 = "subtract_inplace_f32" if HAS_INPLACE_LOOPS else None
+ADD_IN_PLACE_F32 = "add_inplace_f32" if HAS_INPLACE_LOOPS else None
+MULTIPLY_IN_PLACE_F64 = "multiply_inplace_f64" if HAS_INPLACE_LOOPS else None
+DIVIDE_IN_PLACE_F64 = "divide_inplace_f64" if HAS_INPLACE_LOOPS else None
 # The factor and the divisor of the in-place multiply and divide by a number,
 # and how far from one the factors of the multiply by an array are: close
 # enough to one that the values stay the same size however often a statement
