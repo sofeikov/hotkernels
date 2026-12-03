@@ -2,7 +2,7 @@
 
 The kernel was written on an Apple M1 Pro and shipped on x86-64 as its naive C (attempt 1). From attempt 2 it is assembly. Runs from attempt 2 on an Intel Core i5-14600KF (Raptor Lake, performance core), Linux, locked against `main`. Up to three judges were running on other cores at the same time (load average 6 to 8), so figures from about a million elements up are noisy; the ratios at 4,096 and 65,536 are the ones to read.
 
-What the compiler does with `naive.c` (gcc, `-O3`): a load, a subtraction, a compare, a load of the entry and a store per element, no vector code: 0.215 ns per element at 4,096 elements (882 ns) and 0.22 at 65,536, on every table.
+What the compiler does with `naive.c` (clang, `-O3 -march=native`): a load, a subtraction, a compare, a load of the entry and a store per element, no vector code: 0.215 ns per element at 4,096 elements (882 ns) and 0.22 at 65,536, on every table.
 
 ## 1. The naive C: one lookup per element
 
