@@ -1600,6 +1600,9 @@ LIBRARY_VECTORS: dict[int, int] = {}
 # node (`array.at_once_below`). The same count as MIN_ELEMENTS: below it nothing is planned, so a node would only
 # cost its writing and its computing. Read by `enable`.
 AT_ONCE_BELOW = MIN_ELEMENTS
+# Whether a small element-by-element call is made by the loop NumPy would run for it (`array.call_loops`;
+# docs/lazy-replay-design.md, stage 1). Read by `enable`; False is for measuring what it gives.
+CALL_LOOPS = True
 # Lines of the program remembered at most as ones whose kernel raised an exception NumPy reports.
 FLAGGED_LIMIT = 4096
 # The floating-point exceptions `_fused` reports, by the name `np.errstate` has for each. Filled by `enable`.
@@ -3334,6 +3337,7 @@ def enable(install: bool = True) -> bool:
     evaluate.planner = plan
     array.assign_rows = assign_rows
     array.at_once_below(AT_ONCE_BELOW, _WAITS[0], FLOAT64, _WAITS[1])
+    array.call_loops(array.BY_LOOP if CALL_LOOPS else None)
     if install and not _installed_here:
         _install_package()
     return True
@@ -3348,6 +3352,7 @@ def disable() -> None:
     evaluate.planner = None
     array.assign_rows = None
     array.at_once_below(0)
+    array.call_loops(None)
     if _installed_here:
         import hotkernels
         hotkernels.uninstall()

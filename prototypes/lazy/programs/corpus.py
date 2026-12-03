@@ -590,10 +590,11 @@ def by_name(names: list[str] | None = None) -> list[Program]:
 
     Args:
         names: The names wanted, or None for every program of the corpus. A name may also be one of the ten
-            programs of `codebases.py`, which are not in the corpus, or `codebases` for all ten.
+            programs of `codebases.py` or of the four loops of `loops.py`, which are not in the corpus, or
+            `codebases` for all ten, or `loops` for all four.
 
     Returns:
-        The programs, in the corpus's order, those of `codebases.py` after them.
+        The programs, in the corpus's order, those of `codebases.py` and then those of `loops.py` after them.
 
     Raises:
         KeyError: For a name that is not a program's.
@@ -601,12 +602,15 @@ def by_name(names: list[str] | None = None) -> list[Program]:
     everything = programs()
     if not names:
         return everything
-    # Imported here: `codebases` is built on this module.
-    from prototypes.lazy.programs import codebases
-    more = codebases.programs()
-    wanted = {program.name for program in more} if codebases.SET in names else set()
-    wanted.update(name for name in names if name != codebases.SET)
-    everything += more
+    # Imported here: both are built on this module.
+    from prototypes.lazy.programs import codebases, loops
+    wanted: set[str] = set()
+    for collection in (codebases, loops):
+        more = collection.programs()
+        if collection.SET in names:
+            wanted.update(program.name for program in more)
+        everything += more
+    wanted.update(name for name in names if name not in (codebases.SET, loops.SET))
     known = {program.name for program in everything}
     for name in wanted:
         if name not in known:
