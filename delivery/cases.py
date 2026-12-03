@@ -28,7 +28,7 @@ from typing import Callable, Iterator
 
 import numpy as np
 
-from hotkernels.hooks import ON_ARM64
+from hotkernels.hooks import HAS_INPLACE_LOOPS, ON_ARM64
 from judge import cases as judge_cases
 from judge.spec import DEFAULT_SCALARS, Kernel, load_spec, np_dtype
 
@@ -8610,8 +8610,9 @@ def unique_cases() -> Iterator[Case]:
 # ---------------------------------------------------------------- inplace
 
 # The binding's loops for adds, subtracts, multiplies and divides whose
-# output is their first input, on ARM64 (hook_loop.c), by operation and
-# element type. Elsewhere they are not built and every call is NumPy's.
+# output is their first input, on ARM64 and x86-64 (hook_loop.c), by
+# operation and element type. Elsewhere they are not built and every call is
+# NumPy's.
 INPLACE_KERNELS = {
     ("add", "f64"): "add_inplace_f64", ("subtract", "f64"): "subtract_inplace_f64",
     ("add", "f32"): "add_inplace_f32", ("subtract", "f32"): "subtract_inplace_f32",
@@ -8723,7 +8724,7 @@ def _inplace_expect(operation: str, dtype: str, n: int) -> str | None:
         type the operation's loops do not take, or when the array has fewer
         elements than the type's INPLACE_MIN_N.
     """
-    if not ON_ARM64 or dtype not in INPLACE_TYPES[operation] or n < INPLACE_MIN_N[dtype]:
+    if not HAS_INPLACE_LOOPS or dtype not in INPLACE_TYPES[operation] or n < INPLACE_MIN_N[dtype]:
         return None
     return INPLACE_KERNELS[operation, dtype]
 

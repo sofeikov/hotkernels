@@ -50,9 +50,8 @@ BOTTLENECK_PROBE_SEED = 192
 
 # Names platform.machine() gives an ARM64 processor: arm64 on macOS, aarch64 on Linux.
 ARM64_MACHINES = ("arm64", "aarch64")
-# Whether this is an ARM64 machine, where the binding has the in-place add,
-# subtract, multiply and divide loops and the float64 comparison loops. They
-# are not built for other architectures.
+# Whether this is an ARM64 machine, where the binding has the float64
+# comparison loops. They are not built for other architectures.
 ON_ARM64 = platform.machine() in ARM64_MACHINES
 # The names platform.machine() gives x86-64 under Linux and macOS.
 X86_64_MACHINES = ("x86_64", "AMD64")
@@ -61,8 +60,10 @@ X86_64_MACHINES = ("x86_64", "AMD64")
 # every float64 multiply and divide reaches them, so the report leaves that
 # column blank for them.
 INPLACE = "inplace"
+# Whether the binding has the in-place loops: on ARM64 and on x86-64.
+HAS_INPLACE_LOOPS = ON_ARM64 or platform.machine() in X86_64_MACHINES
 # Why the in-place loops are not installed on another architecture.
-INPLACE_ARM64_ONLY = "ARM64 only: see docs/gradient-step-findings.md"
+INPLACE_NOT_BUILT = "ARM64 and x86-64 only: see docs/gradient-step-findings.md"
 # Element count of the in-place probes, by element type: the fewest the loops
 # take (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
 PROBE_INPLACE_N = {np.float64: 131072, np.float32: 65536}
@@ -1705,6 +1706,8 @@ HOOKS: tuple[Hook, ...] = (
              (Probe("multiply_inplace_f64", partial(_inplace, np.float64, operator.imul)),)),
         Hook("loop.divide.f64", INNER_LOOP,
              (Probe("divide_inplace_f64", partial(_inplace, np.float64, operator.itruediv)),)),
+    ) if HAS_INPLACE_LOOPS else ()),
+    *((
         *(Hook(f"loop.{name}.f64", INNER_LOOP, (Probe(f"{name}_f64", partial(_compare, getattr(np, name))),))
           for name in COMPARE_OPERATORS),
     ) if ON_ARM64 else ()),
@@ -2091,19 +2094,19 @@ KERNELS: tuple[KernelInfo, ...] = (
     # The same selection, for the default method, 'linear'.
     KernelInfo("quantile_f64", "np.quantile", "float64", "quantile", ("function.quantile",), builtin=True),
     KernelInfo("percentile_f64", "np.percentile", "float64", "percentile", ("function.percentile",), builtin=True),
-    # Loops built into the binding for adds, subtracts, multiplies and divides in place, on ARM64.
+    # Loops built into the binding for adds, subtracts, multiplies and divides in place, on ARM64 and x86-64.
     KernelInfo("add_inplace_f64", "x += y", "float64", INPLACE, ("loop.add.f64",),
-               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_INPLACE_LOOPS else INPLACE_NOT_BUILT, builtin=True),
     KernelInfo("subtract_inplace_f64", "x -= y", "float64", INPLACE, ("loop.subtract.f64",),
-               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_INPLACE_LOOPS else INPLACE_NOT_BUILT, builtin=True),
     KernelInfo("add_inplace_f32", "x += y", "float32", INPLACE, ("loop.add.f32",),
-               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_INPLACE_LOOPS else INPLACE_NOT_BUILT, builtin=True),
     KernelInfo("subtract_inplace_f32", "x -= y", "float32", INPLACE, ("loop.subtract.f32",),
-               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_INPLACE_LOOPS else INPLACE_NOT_BUILT, builtin=True),
     KernelInfo("multiply_inplace_f64", "x *= y", "float64", INPLACE, ("loop.multiply.f64",),
-               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_INPLACE_LOOPS else INPLACE_NOT_BUILT, builtin=True),
     KernelInfo("divide_inplace_f64", "x /= y", "float64", INPLACE, ("loop.divide.f64",),
-               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_INPLACE_LOOPS else INPLACE_NOT_BUILT, builtin=True),
     # Loops built into the binding for the comparisons of float64, on ARM64:
     # against an array or a number, `x < y` and `x < 0.5`.
     *(KernelInfo(f"{name}_f64", f"x {symbol} y", "float64", COMPARE, (f"loop.{name}.f64",),
