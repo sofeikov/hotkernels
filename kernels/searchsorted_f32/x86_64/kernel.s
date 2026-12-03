@@ -19,7 +19,7 @@
 # last) compares false and is never passed, which is right for every needle
 # that is not NaN.
 #
-# The float64 kernel's plan with 32-bit positions: up to 64 searches run in
+# The float64 kernel's plan with 32-bit positions: up to 128 searches run in
 # step, and up to 512 when a does not fit the second-level cache, eight to a
 # vector. Their positions live in the chunk's own part of out as 32-bit
 # values, packed in the first half of it (out has eight bytes per needle),
@@ -42,7 +42,7 @@
 #   0        nothing
 #   1..3     one search at a time, in general registers
 #   4..7     one vector in registers: the first four needles and the last four
-#   8..      chunks of up to 64 or 512 in step, eight per vector; then, if the
+#   8..      chunks of up to 128 or 512 in step, eight per vector; then, if the
 #            count is not a multiple of eight, one more vector in registers
 #            that ends with the last needle and overlaps the one before it
 # An empty a, and an a of 2^31 elements or more, whose positions do not fit
@@ -58,8 +58,8 @@
 # pointer). ymm8 half in every lane, ymm9 the gather's mask, ymm15 collects
 # "this needle is a NaN".
 
-# Needles per chunk, in bytes of v: 64 while a fits the second-level cache.
-.set CHUNK_BYTES, 256
+# Needles per chunk, in bytes of v: 128 while a fits the second-level cache.
+.set CHUNK_BYTES, 512
 # From this many elements a no longer does (2 MB), and the chunk is larger.
 .set LARGE_N, 524288
 # Needles per chunk for such an a: 512.

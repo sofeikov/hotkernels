@@ -17,3 +17,11 @@ All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first
 - **compare:** n/a (first assembly; `compare` needs a `kernel.s` at HEAD). `run`: 6.66x [6.61 – 6.69] over naive C overall (64 needles 4.04x, 1,000 needles 11.0x), 9.40x over NumPy.
 - **Kept:** yes
 - **Notes:** with 1,000 needles 1.6 us at 1,024 elements (20.7x) and 44.8 us at 16,777,216 (8.31x); with 64 needles 118 ns at 4,096 and 1.9 us at 16,777,216 (1.60x). Output 16 bytes behind its input: 0.99x overall, 0.84x at 4,096 (140 ns against 117 ns), 0.89x at 4,194,304, 1.18x at 1,048,576; the positions are stored where they were loaded, a step before, so the stall is small.
+
+## 3. 128 searches in step while `a` fits the second-level cache
+
+- **Idea:** with eight searches to a vector, a chunk of 64 needles has only eight gathers in flight per step, half what the float64 kernel has. 128 needles give sixteen.
+- **check:** pass
+- **compare:** significantly faster, 1.063x [1.059 – 1.066]
+- **Kept:** yes
+- **Notes:** only calls with more than 64 needles change. With 1,000: 1.14x to 1.28x from 16 to 16,384 elements, 1.08x at 262,144, nothing from 1,048,576 up, where the chunk is already 512.
