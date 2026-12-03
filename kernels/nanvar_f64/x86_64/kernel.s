@@ -39,7 +39,9 @@
 # raised a flag NumPy does not raise back to NumPy. A mean that is not
 # finite (an infinity in x, or no numbers at all) takes the masked second
 # walk: `x - mean`, the square, and the mask of x's NaNs. The test for a
-# finite mean is on its bits, so it raises nothing either.
+# finite mean is on its bits, so it raises nothing either. An array without
+# NaNs (the first walk counted none) with a finite mean needs no mask at
+# all: `vsubpd`, `vmulpd`, `vaddpd`, three instructions a vector.
 #
 # From PREFETCH_MIN elements (8 MB, beyond the second-level cache) a leaf
 # runs a copy of its loop that prefetches AHEAD bytes ahead. A prefetch
@@ -106,6 +108,26 @@
     vcmpunordsd xmm4, xmm2, xmm2
     vandnpd xmm2, xmm4, xmm2
     vpsubq  ymm15, ymm15, ymm4
+    vaddsd  xmm0, xmm0, xmm2
+    add     rdx, 8
+    dec     eax
+    jnz     .Ltail\@
+.endm
+
+# Second walk, finite mean and no NaN in x: (mean - x)^2.
+.macro BLOCK_SQ_PLAIN a, b, p
+    vsubpd  ymm2, ymm9, [\p]
+    vsubpd  ymm3, ymm9, [\p + 32]
+    vmulpd  ymm2, ymm2, ymm2
+    vmulpd  ymm3, ymm3, ymm3
+    vaddpd  \a, \a, ymm2
+    vaddpd  \b, \b, ymm3
+.endm
+
+.macro TAIL_SQ_PLAIN
+.Ltail\@:
+    vsubsd  xmm2, xmm9, [rdx]
+    vmulsd  xmm2, xmm2, xmm2
     vaddsd  xmm0, xmm0, xmm2
     add     rdx, 8
     dec     eax
@@ -290,11 +312,18 @@ nanvar_f64:
     sub     rsp, FRAME_BYTES
     WALK    BLOCK_SUM, TAIL_SUM
     MEAN
+    mov     rdx, rax                    # the count of numbers
     vmovq   rax, xmm0
     add     rax, rax                    # the mean's bits without the sign
     mov     rcx, INF_BITS_SHIFTED
     cmp     rax, rcx
     jae     .Lnot_finite                # an infinity or a NaN
+    cmp     rdx, rsi
+    jne     .Lsome_nan
+    WALK    BLOCK_SQ_PLAIN, TAIL_SQ_PLAIN
+    add     rsp, FRAME_BYTES
+    jmp     .Lfinish
+.Lsome_nan:
     WALK    BLOCK_SQ, TAIL_SQ
     add     rsp, FRAME_BYTES
     jmp     .Lfinish

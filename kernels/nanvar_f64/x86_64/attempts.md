@@ -41,3 +41,11 @@ All runs on the Intel Core i5-14600KF (performance core), Linux, native. The ker
 - **compare:** significantly slower, 0.931x [0.928 – 0.935]
 - **Kept:** yes, as a fix: the kernel at HEAD was not usable by the binding.
 - **Notes:** load average 7.4. 0.89x at 4,096 (657.9 ns), 1.00x from 1,048,576. `judge run` after it: 2.11x [2.09 – 2.14] over the naive C.
+
+## 6. No mask in the second walk for an array without NaNs
+
+- **Idea:** the first walk counts the NaNs. With none, and a finite mean, no square is NaN, so the second walk is `vsubpd` (load folded), `vmulpd`, `vaddpd`: three vector instructions a vector. An array with NaNs keeps attempt 5's walk. The judge's timed arrays have no NaNs, so the figures are this path's; `np.nanvar` on an array with NaNs runs at attempt 5's speed.
+- **check:** pass
+- **compare:** significantly faster, 1.152x [1.149 – 1.155]
+- **Kept:** yes
+- **Notes:** load average 4.3. 1.16x at 16, 1.42x at 64, 1.25x at 4,096 (529.2 ns), 1.13x at 65,536, 1.00x to 1.02x from 1,048,576, where memory sets the pace.
