@@ -42,6 +42,13 @@
 # right, and the stack popped again. The stack holds at most one entry per
 # level of the tree, fewer than STACK_ENTRIES (see sum_f64).
 #
+# From PREFETCH_MIN elements (8 MB, beyond the second-level cache) a leaf
+# runs a copy of its loop that prefetches AHEAD bytes ahead: 1.15x to 1.20x
+# from 4,194,304 elements. Below that the prefetch costs more than it
+# brings, so the two loops are separate, each aligned to 32 bytes (unaligned,
+# the added branch moved the loop and cost a fifth at small sizes).
+# A prefetch past the end of the buffer reads nothing and cannot fault.
+#
 # Every load is inside the buffer: a leaf's blocks end at its own end and
 # the leftover elements are loaded one at a time.
 #
@@ -57,6 +64,10 @@
 .set LEAF_MAX, 128
 # Elements of a block: the eight running sums of a leaf.
 .set LANES, 8
+# From this many elements (8 MB, beyond the second-level cache) a leaf
+# prefetches AHEAD bytes ahead of its loads.
+.set PREFETCH_MIN, 1048576
+.set AHEAD, 2048
 
 .text
 
@@ -85,6 +96,9 @@
     and     rax, -LANES
     lea     rdx, [r8 + rax*8]           # end of the whole blocks
     mov     rcx, r8
+    cmp     rsi, PREFETCH_MIN
+    jae     .Lleaf_pf\@
+    .p2align 5
 .Lleaf_loop\@:
     vmovupd ymm2, [rcx]
     vmovupd ymm3, [rcx + 32]
@@ -99,6 +113,24 @@
     add     rcx, 64
     cmp     rcx, rdx
     jb      .Lleaf_loop\@
+    jmp     .Lleaf_combine\@
+    .p2align 5
+.Lleaf_pf\@:
+    prefetcht0 [rcx + AHEAD]
+    vmovupd ymm2, [rcx]
+    vmovupd ymm3, [rcx + 32]
+    vcmpunordpd ymm4, ymm2, ymm2
+    vcmpunordpd ymm5, ymm3, ymm3
+    vandnpd ymm2, ymm4, ymm2
+    vandnpd ymm3, ymm5, ymm3
+    vpsubq  ymm14, ymm14, ymm4
+    vpsubq  ymm15, ymm15, ymm5
+    vaddpd  ymm0, ymm0, ymm2
+    vaddpd  ymm1, ymm1, ymm3
+    add     rcx, 64
+    cmp     rcx, rdx
+    jb      .Lleaf_pf\@
+.Lleaf_combine\@:
     vhaddpd ymm0, ymm0, ymm1            # r0+r1, r4+r5, r2+r3, r6+r7
     vextractf128 xmm1, ymm0, 1
     vaddpd  xmm0, xmm0, xmm1            # (r0+r1)+(r2+r3), (r4+r5)+(r6+r7)

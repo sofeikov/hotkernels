@@ -17,3 +17,35 @@ All runs on the Intel Core i5-14600KF (performance core), Linux, native. The ker
 - **compare:** n/a (first assembly; `compare --against HEAD` has no `kernel.s` at HEAD to time)
 - **Kept:** yes
 - **Notes:** `judge run`, load average 6.4: 1.89x [1.88 – 1.90] over the naive C overall, 1.48x at 16, 2.27x at 4,096 (310.8 ns), 1.50x at 1,048,576 (182.4 us), 1.77x at 16,777,216 (6.43 ms); 43.2x over NumPy. At 4,096 that is about 1.6 cycles a vector of four, against the 1.33 of four instructions on three ports.
+
+## 3. Leaves in pairs, side by side
+
+- **Idea:** `sum_f64`'s pair: a node whose two halves are leaves summed in one loop with four running sums, half the steps of the walk, the shorter leaf padded with a block of +0.0 (no NaN, so the count is untouched).
+- **check:** pass
+- **compare:** no significant difference, 0.993x [0.977 – 1.010]
+- **Kept:** no
+- **Notes:** load average 5.7. 0.94x to 1.06x by size. One leaf at a time is not held back by its chains of additions here: four vector instructions a vector take 1.33 cycles, and two chains have a block each 2.67 cycles.
+
+## 4. `prefetcht0` 2 KB ahead in every leaf
+
+- **Idea:** from memory the kernel reads about 22 GB/s; `sum_f64` gained from prefetching.
+- **check:** pass
+- **compare:** significantly slower, 0.885x [0.859 – 0.911]
+- **Kept:** no
+- **Notes:** load average 11. 1.11x and 1.16x at 16,777,216 and 4,194,304, but 0.76x to 0.90x up to 262,144.
+
+## 5. The prefetch only from 1,048,576 elements, in a second copy of the leaf loop
+
+- **Idea:** attempt 4 where it helps only; the leaf picks its loop on n.
+- **check:** pass
+- **compare:** significantly slower, 0.900x [0.868 – 0.934]
+- **Kept:** no
+- **Notes:** load average 11. 1.11x to 1.14x from 1,048,576, and still 0.79x to 0.91x below, where the new loop never runs: the branch moved the old loop.
+
+## 6. Attempt 5 with both loops aligned to 32 bytes
+
+- **Idea:** `.p2align 5` before each leaf loop, to take the placement out of attempt 5.
+- **check:** pass
+- **compare:** significantly faster, 1.032x [1.027 – 1.037]
+- **Kept:** yes
+- **Notes:** load average 9.4. 0.98x to 1.00x up to 262,144 (n.s. at most sizes), 1.08x at 1,048,576, 1.20x at 4,194,304 (1.04 ms), 1.15x at 16,777,216 (5.57 ms).
