@@ -1,6 +1,6 @@
 # nanvar_f64 attempts (x86-64)
 
-There is no `kernel.s` beside this log: on x86-64 the kernel ships as its naive C. No assembly has been tried, and no x86-64 figure has been taken: the kernel was written on an Apple M1 Pro. The one attempt is the C itself.
+All runs on the Intel Core i5-14600KF (performance core), Linux, native. The kernel was first written on an Apple M1 Pro and shipped on x86-64 as its naive C (attempt 1); the assembly from attempt 2 on is `nanmean_f64`'s x86-64 kernel walked twice (`kernels/nanmean_f64/x86_64/`), with the ARM64 kernel's second attempt (`kernels/nanvar_f64/arm64/attempts.md`) for the second walk. Other agents ran judges on the machine at the same time, so the load average is given with each figure.
 
 ## 1. The naive C: two walks of NumPy's pairwise tree, a NaN read as +0.0
 
@@ -8,4 +8,12 @@ There is no `kernel.s` beside this log: on x86-64 the kernel ships as its naive 
 - **check:** not run on x86-64 here; `delivery check` in the Linux CI job compares the hooked `np.nanvar` and `np.nanstd` with NumPy's
 - **compare:** n/a (first version)
 - **Kept:** yes
-- **Notes:** no figure.
+- **Notes:** no figure when it was written. In `uv run judge run nanvar_f64` with attempt 2, load average 10.7: 12.8 ns at 16, 1.8 us at 4,096, 550.0 us at 1,048,576, 18.84 ms at 16,777,216.
+
+## 2. Assembly: nanmean_f64's walk twice, the second without masks for a finite mean
+
+- **Idea:** the first walk is `nanmean_f64`'s kernel (attempt 6 there: one leaf at a time, `vcmpunordpd`, `vandnpd`, `vpsubq` into NaN counters, `vaddpd`; a prefetching copy of the leaf loop from 1,048,576 elements; both loops aligned to 32 bytes). The second walk, with a finite mean, is `vsubpd` of the vector from the mean with the load folded in, `vmulpd`, `vmaxpd` with +0.0 (which returns its second operand for a NaN, so a NaN's square becomes +0.0 and every other square stays), `vaddpd`: four vector instructions, no mask. `mean - x` squares to the same bits as `x - mean`. A mean that is not finite takes a masked second walk.
+- **check:** pass
+- **compare:** n/a (first assembly; `compare --against HEAD` has no `kernel.s` at HEAD to time)
+- **Kept:** yes
+- **Notes:** `judge run`, load average 10.7: 2.26x [2.25 – 2.28] over the naive C overall, 1.85x at 16, 2.93x at 4,096 (616.1 ns), 1.89x at 1,048,576 (290.9 us), 1.80x at 16,777,216 (10.45 ms); 40.4x over NumPy.
