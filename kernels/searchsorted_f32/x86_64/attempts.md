@@ -25,3 +25,19 @@ All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first
 - **compare:** significantly faster, 1.063x [1.059 – 1.066]
 - **Kept:** yes
 - **Notes:** only calls with more than 64 needles change. With 1,000: 1.14x to 1.28x from 16 to 16,384 elements, 1.08x at 262,144, nothing from 1,048,576 up, where the chunk is already 512.
+
+## 4. 256 searches in step while `a` fits the second-level cache
+
+- **Idea:** more gathers in flight again.
+- **check:** pass
+- **compare:** significantly slower, 0.994x [0.991 – 0.998]
+- **Kept:** no
+- **Notes:** 0.96x to 0.98x with 1,000 needles from 256 to 262,144 elements; 128 is where the gathers in flight stop paying for the longer walk over the positions.
+
+## 5. 1,024 searches in step when `a` does not fit the second-level cache
+
+- **Idea:** when the probes miss the caches, more searches in step are more misses in flight. 1,024 in place of 512.
+- **check:** pass
+- **compare:** significantly faster, 1.008x [1.007 – 1.009]
+- **Kept:** yes
+- **Notes:** with 1,000 needles (now one chunk) 1.04x at 1,048,576, 1.02x at 4,194,304, 1.10x at 16,777,216; nothing else changes.

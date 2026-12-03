@@ -20,7 +20,7 @@
 # that is not NaN.
 #
 # The float64 kernel's plan with 32-bit positions: up to 128 searches run in
-# step, and up to 512 when a does not fit the second-level cache, eight to a
+# step, and up to 1,024 when a does not fit the second-level cache, eight to a
 # vector. Their positions live in the chunk's own part of out as 32-bit
 # values, packed in the first half of it (out has eight bytes per needle),
 # and their needles stay in v. A step is, per eight searches, a load of the
@@ -42,7 +42,7 @@
 #   0        nothing
 #   1..3     one search at a time, in general registers
 #   4..7     one vector in registers: the first four needles and the last four
-#   8..      chunks of up to 128 or 512 in step, eight per vector; then, if the
+#   8..      chunks of up to 128 or 1,024 in step, eight per vector; then, if the
 #            count is not a multiple of eight, one more vector in registers
 #            that ends with the last needle and overlaps the one before it
 # An empty a, and an a of 2^31 elements or more, whose positions do not fit
@@ -62,8 +62,8 @@
 .set CHUNK_BYTES, 512
 # From this many elements a no longer does (2 MB), and the chunk is larger.
 .set LARGE_N, 524288
-# Needles per chunk for such an a: 512.
-.set LARGE_CHUNK_BYTES, 2048
+# Needles per chunk for such an a: 1,024.
+.set LARGE_CHUNK_BYTES, 4096
 # The largest n whose positions fit a signed 32-bit gather index.
 .set MAX_N, 0x7fffffff
 
