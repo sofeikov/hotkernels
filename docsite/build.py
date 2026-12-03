@@ -190,6 +190,8 @@ def collect_data(md) -> dict:
         "python_x86_64": {"meta": python_x86_64["meta"], "at_size": D.python_at(python_x86_64, D.X86_64_SIZE)},
         # The workloads' recorded runs over time, from the data branch.
         "history": D.history(partial(render_inline, md)),
+        # The laws of the lazy layer's fusion, from its registry.
+        "laws": D.laws(),
     }
 
 

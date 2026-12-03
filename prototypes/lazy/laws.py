@@ -28,6 +28,11 @@ so nothing is in one of them without a law. `tests/test_lazy_laws.py` holds
 every record to NumPy the same way. This module imports nothing of the
 layer: a record says what is true of NumPy, and the layer is held to it.
 
+The site reads the records too. Its build (`docsite/data.py`, `laws`) writes
+each one's name, kind, statement, condition and limits for the figure of the
+fusion chapter, runs the two sides of every counterexample, and names the
+operands as `written` names its parameters.
+
 The design is docs/lazy-laws-design.md.
 """
 from __future__ import annotations
