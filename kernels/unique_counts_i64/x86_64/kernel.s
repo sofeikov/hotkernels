@@ -41,8 +41,10 @@
 #
 # The window is base 0 when span <= WINDOW. Otherwise the first SAMPLE_W
 # elements are read: if all are inside the range and less than WINDOW
-# apart, base is the smallest of them, moved down to span - WINDOW if it is
-# above, so that the window ends inside the range. Otherwise no window.
+# apart, the window is centred on them (base is the smallest less half the
+# values of the window they leave free), moved up to 0 or down to
+# span - WINDOW if it is past either, so that it starts and ends inside the
+# range and still holds them all. Otherwise no window.
 #
 # Without the window, one counter is loaded, incremented and stored per
 # element, and an element that repeats the one before it has to wait for
@@ -67,7 +69,7 @@
 # The window is for this many elements and more.
 .set WINDOW_MIN_N, 64
 # Elements read to place the window when span > WINDOW.
-.set SAMPLE_W, 32
+.set SAMPLE_W, 16
 # Vectors of four elements per chunk: below 256, so that no byte counter
 # overflows, and even, since the loop takes two vectors per step.
 .set CHUNK, 64
@@ -211,9 +213,18 @@ unique_counts_i64:
     sub     rcx, rax
     cmp     rcx, WINDOW
     jae     .Lsingle                    # wider than the window
-    lea     r10, [r9 - WINDOW]
-    cmp     rax, r10
-    cmovb   r10, rax                    # base = min(smallest, span - WINDOW)
+    # Centre the sample in the window: base = smallest - half the slack,
+    # at least 0 and at most span - WINDOW.
+    neg     rcx
+    add     rcx, WINDOW - 1             # the slack
+    shr     rcx, 1
+    mov     r10, rax
+    sub     r10, rcx
+    mov     ecx, 0
+    cmovb   r10, rcx
+    lea     rcx, [r9 - WINDOW]
+    cmp     r10, rcx
+    cmova   r10, rcx
 
 .Lwindow:
     lea     rax, [r8 + r10]

@@ -19,3 +19,27 @@ What the compiler does with `naive.c` (clang 21, `-O3 -march=native`): `memset`,
 - **compare:** n/a (first assembly). `run`: 2.32x [2.28 – 2.35] over the naive C across the six timed cases, 26.4x over NumPy; load average 5.5, rising during the run.
 - **Kept:** yes
 - **Notes:** binary labels, every range: 4.4x to 4.9x from 256 to 65,536 elements (546 to 578 ns at 4,096, 0.135 ns per element, against 2.7 µs), 1.6x to 2.1x from 1,048,576 up, where the input comes from memory. Ten classes: 1.9x to 2.9x from 256 to 65,536 (555 ns at 4,096 against 1.3 µs); with a range of two, which ignores eight in ten elements, the first chunk misses the window and the rest takes the one-counter path, 1.7x at 4,096 and 8.6x at 65,536, where the C stalls on the counters of the two values. At 16 elements with the range of 256, 0.76x and 0.83x (20.8 against 15.9 ns, 36.8 against 30.5): clearing 2 KB of counters with two unaligned 32-byte stores per step is slower than `memset`. With the output 16 bytes behind the input: 1.00x and 1.01x of the placement apart at 4,096 and 65,536.
+
+## 3. Clear the counters two stores to a cache line
+
+- **Idea:** with the range of 256, 16 elements take 20.8 ns against the C's 15.9, most of it clearing 2 KB of counters. Two 32-byte stores to the same cache line go in one cycle, to two lines in two, and `counts` is not aligned: store the first 64 bytes unaligned, then whole lines from the first line boundary, then the last 64 bytes.
+- **check:** pass
+- **compare:** significantly slower, 0.993x [0.990 – 0.996]
+- **Kept:** no
+- **Notes:** 16 elements with the range of 256 unchanged inside wide intervals (0.98x and 1.06x, n.s.); 64 elements 0.94x and 0.95x.
+
+## 4. Clear 2 KB and more with `rep stosb`
+
+- **Idea:** what `memset` does at that size: `rep stosb` from 256 counters (2 KB) rather than 512, where the kernel took `rep stosq` from.
+- **check:** pass
+- **compare:** significantly slower, 0.997x [0.995 – 0.999]
+- **Kept:** no
+- **Notes:** the 16 elements with the range of 256 gained, 1.22x and 1.08x (17.1 ns against 20.5 for binary labels), and 64 and 256 elements lost more, 0.87x to 0.95x: the string store leaves the counters in a state the window's first stores to them, at the end, pay for.
+
+## 5. Place the window on 16 elements, centred on them
+
+- **Idea:** with the range of 256, the window is placed by finding the smallest and largest of the first 32 elements with `cmov`, two chains of 32 dependent steps, about 64 cycles at 64 elements. Read 16 instead, and centre the window on them (the smallest less half the free values of the window, kept inside 0 .. span - 16) rather than starting it at the smallest, so that a value of the data the sample happened not to hold still falls inside it: ten classes from a sample whose smallest is 1 used to start the window above 0, and the first chunk with a 0 dropped the window for the rest of the array.
+- **check:** pass. Outside the judge, the 20,000 random calls of attempt 2 again, none wrong.
+- **compare:** significantly faster, 1.008x [1.006 – 1.010]
+- **Kept:** yes
+- **Notes:** all of it on the range of 256: 1.18x and 1.20x at 64 elements (30 ns against 36), 1.12x and 1.21x at 256; the other cases unchanged.
