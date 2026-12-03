@@ -5386,26 +5386,30 @@ INT_NEEDLE_CLASSES = ("random", "small", "equal", "extremes")
 # Mirrors INTERP_MAX_POINTS_PER_QUERY in the binding: with more sample points
 # than this per query, np.interp is left to NumPy.
 INTERP_MAX_POINTS_PER_QUERY = 64
-# Mirrors SEARCH_EDGES_MAX_F64, _F32 and _I64 in the binding: on ARM64 a
-# search of a sorted array of at most this many elements is answered by the
-# count over a short array named beside it, for either side, rather than by
-# the kernel.
+# Mirrors SEARCH_EDGES_MAX_F64, _F32 and _I64 in the binding, which differ by
+# architecture: float64, float32 and int64 up to 15, 10 and 12 elements on
+# ARM64, and up to 20, 24 and 10 on x86-64.
+SEARCH_EDGES_MAX = (15, 10, 12) if ON_ARM64 else (20, 24, 10)
+# A search of a sorted array of at most the element type's limit is answered
+# by the count over a short array named beside it, for either side, rather
+# than by the kernel.
 SEARCH_EDGES = {
-    "searchsorted_f64": ("searchsorted_edges_f64", 15),
-    "searchsorted_right_f64": ("searchsorted_edges_f64", 15),
-    "searchsorted_f32": ("searchsorted_edges_f32", 10),
-    "searchsorted_right_f32": ("searchsorted_edges_f32", 10),
-    "searchsorted_i64": ("searchsorted_edges_i64", 12),
-    "searchsorted_right_i64": ("searchsorted_edges_i64", 12),
+    "searchsorted_f64": ("searchsorted_edges_f64", SEARCH_EDGES_MAX[0]),
+    "searchsorted_right_f64": ("searchsorted_edges_f64", SEARCH_EDGES_MAX[0]),
+    "searchsorted_f32": ("searchsorted_edges_f32", SEARCH_EDGES_MAX[1]),
+    "searchsorted_right_f32": ("searchsorted_edges_f32", SEARCH_EDGES_MAX[1]),
+    "searchsorted_i64": ("searchsorted_edges_i64", SEARCH_EDGES_MAX[2]),
+    "searchsorted_right_i64": ("searchsorted_edges_i64", SEARCH_EDGES_MAX[2]),
 }
 # Lengths of the sorted array for the cases of the counts over a short array:
-# every length up to 17, which passes each element type's limit, and longer
-# ones up to 64, which the kernels take.
-EDGE_TABLE_SIZES = (*range(18), 20, 24, 32, 48, 64)
-# Numbers of needles for those cases: either side of the 8 needles the
-# float64 and int64 counts take at once and the 16 of the float32 count, and
-# many with some left over.
-EDGE_NEEDLE_COUNTS = (1, 7, 8, 9, 15, 16, 17, 100)
+# every length up to 17, which passes each element type's limit on ARM64,
+# either side of the x86-64 limits of 20 and 24, and longer ones up to 64,
+# which the kernels take.
+EDGE_TABLE_SIZES = (*range(18), 20, 21, 24, 25, 32, 48, 64)
+# Numbers of needles for those cases: either side of the needles the counts
+# take at once (8 for float64 and int64 and 16 for float32 on ARM64, 16 and
+# 32 on x86-64), and many with some left over.
+EDGE_NEEDLE_COUNTS = (1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 100)
 # (value class of the sorted array, value class of the needles) for a float
 # search over a short array. "nan_tail" is an array whose last third is NaN,
 # as a sorted array with NaNs is; "hits" are needles drawn from the array, so
@@ -5563,10 +5567,10 @@ def _search_taker(kernel: str | None, n: int) -> str | None:
         n: Element count of the sorted array.
 
     Returns:
-        On ARM64, the count over a short array (SEARCH_EDGES) when `kernel`
-        is a search kernel and n is at most its limit; otherwise `kernel`.
+        The count over a short array (SEARCH_EDGES) when `kernel` is a
+        search kernel and n is at most its limit; otherwise `kernel`.
     """
-    if ON_ARM64 and kernel in SEARCH_EDGES and n <= SEARCH_EDGES[kernel][1]:
+    if kernel in SEARCH_EDGES and n <= SEARCH_EDGES[kernel][1]:
         return SEARCH_EDGES[kernel][0]
     return kernel
 

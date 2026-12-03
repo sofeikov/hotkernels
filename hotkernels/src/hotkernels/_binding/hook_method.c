@@ -28,6 +28,10 @@
 // only when the flags are the ones its wrapper was written for.
 #include "binding.h"
 
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
 // The methods that are hooked, as indices into `methods`.
 enum { M_ASTYPE, M_SUM, M_NONZERO, M_CUMSUM, M_SEARCHSORTED, M_ARGMAX, M_ARGMIN, M_CLIP, M_ACCUMULATE, M_REDUCEAT,
        M_ANY, M_ROUND, M_ARGSORT, M_SORT, M_TAKE, M_PUT, M_COUNT };
@@ -588,18 +592,20 @@ static hk_kernel search_kernel(PyArrayObject *a, PyObject *side) {
     return HK_KERNEL_COUNT;
 }
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
 // A search of a short sorted array, such as the bin edges np.digitize and
-// pd.cut search, is answered on ARM64 by counting, for each needle, the
-// elements below it: a compare and an add per element for two or four
-// needles at once, and no branch. The kernels' binary search over so few
-// elements is a few branches per needle that the processor cannot predict.
-// See docs/search-edges-design.md.
+// pd.cut search, is answered by counting, for each needle, the elements
+// below it: a compare and an add per element for several needles at once,
+// and no branch. The kernels' search over so few elements is, on ARM64, a
+// few branches per needle that the processor cannot predict, and on x86-64
+// a gather for four needles at each step. See docs/search-edges-design.md.
 //
-// The longest sorted array the count takes, by element type, measured on an
-// Apple M1 Pro: up to these the count is faster than the kernel with a
+// The longest sorted array the count takes, by element type, measured on
+// each architecture: up to these the count is faster than the kernel with a
 // million needles, above them slower. float64 also covers float32 needles,
 // which are converted to float64 first.
+#if defined(__aarch64__)
+// Measured on an Apple M1 Pro.
 #define SEARCH_EDGES_MAX_F64 15
 #define SEARCH_EDGES_MAX_F32 10
 #define SEARCH_EDGES_MAX_I64 12
@@ -607,13 +613,23 @@ static hk_kernel search_kernel(PyArrayObject *a, PyObject *side) {
 // of four float32 elements.
 #define SEARCH_EDGES_STEP_64 8
 #define SEARCH_EDGES_STEP_32 16
+#else
+// Measured on an Intel Core i5-14600KF.
+#define SEARCH_EDGES_MAX_F64 20
+#define SEARCH_EDGES_MAX_F32 24
+#define SEARCH_EDGES_MAX_I64 10
+// Needles counted at once: four vectors of four float64 or int64 elements,
+// or of eight float32 elements.
+#define SEARCH_EDGES_STEP_64 16
+#define SEARCH_EDGES_STEP_32 32
+#endif
 #endif
 
 // The counter of the search that answers a call of `kernel` on a sorted
-// array of n elements: on ARM64 the count over a short array (above) when n
-// is short enough for the element type, otherwise `kernel` itself.
+// array of n elements: the count over a short array (above) when n is short
+// enough for the element type, otherwise `kernel` itself.
 static hk_kernel search_taker(hk_kernel kernel, size_t n) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
     switch (kernel) {
     case HK_SEARCHSORTED_F64:
     case HK_SEARCHSORTED_RIGHT_F64: return n <= SEARCH_EDGES_MAX_F64 ? HK_SEARCH_EDGES_F64 : kernel;
@@ -779,10 +795,155 @@ static inline __attribute__((always_inline)) void search_edges_i64_side(const hk
     }
 }
 
+#elif defined(__x86_64__)
+// The same counts in AVX2, for the reason given in the ARM64 block above
+// ("Why the count is NumPy's answer"), which holds for both. The compares
+// are quiet (_CMP_GE_OQ and the like): false for a NaN operand, -0.0 equal
+// to +0.0, and a true one is all ones, -1. Elements and needles are read
+// with unaligned loads. These functions are compiled for AVX2, as the
+// kernels are, and inlined into run_search_edges, which is compiled for it
+// too (HK_TARGET_KERNEL_LEVEL).
+
+// The count of a float64 search: `a` holds n sorted elements, n at most
+// SEARCH_EDGES_MAX_F64, `v` the needles, and `out` gets one position per
+// needle. Sixteen needles at once, four vectors of four. `right` is a
+// constant at each call, so each side compiles to a loop of its own.
+static inline __attribute__((always_inline)) HK_TARGET_KERNEL_LEVEL void search_edges_f64_side(
+    const hk_any_f64 *a, const hk_any_f64 *v, int64_t *out, size_t n, size_t needles, bool right) {
+    // The elements before the first NaN, copied into registers' reach.
+    double edges[SEARCH_EDGES_MAX_F64];
+    size_t m = 0;
+    for (; m < n; m++) {
+        edges[m] = a[m];
+        if (edges[m] != edges[m]) break;
+    }
+    // What a NaN needle adds on the right side: the NaN elements.
+    const int64_t nan_extra = right ? (int64_t)(n - m) : 0;
+    const __m256i start = _mm256_set1_epi64x((int64_t)m), extra = _mm256_set1_epi64x(nan_extra);
+    size_t j = 0;
+    for (; j + SEARCH_EDGES_STEP_64 <= needles; j += SEARCH_EDGES_STEP_64) {
+        __m256d x[4];
+        __m256i count[4];
+        for (int k = 0; k < 4; k++) {
+            x[k] = _mm256_loadu_pd((const double *)(v + j + 4 * k));
+            count[k] = start;
+        }
+        for (size_t i = 0; i < m; i++) {
+            const __m256d e = _mm256_set1_pd(edges[i]);
+            for (int k = 0; k < 4; k++) {
+                const __m256d above = right ? _mm256_cmp_pd(e, x[k], _CMP_GT_OQ) : _mm256_cmp_pd(e, x[k], _CMP_GE_OQ);
+                count[k] = _mm256_add_epi64(count[k], _mm256_castpd_si256(above));
+            }
+        }
+        if (nan_extra != 0) {
+            // A needle equal to itself is not a NaN: those lanes add nothing.
+            for (int k = 0; k < 4; k++) {
+                const __m256i number = _mm256_castpd_si256(_mm256_cmp_pd(x[k], x[k], _CMP_EQ_OQ));
+                count[k] = _mm256_add_epi64(count[k], _mm256_andnot_si256(number, extra));
+            }
+        }
+        for (int k = 0; k < 4; k++) _mm256_storeu_si256((__m256i *)(out + j + 4 * k), count[k]);
+    }
+    for (; j < needles; j++) {
+        const double x = v[j];
+        int64_t count = (int64_t)m;
+        for (size_t i = 0; i < m; i++) count -= right ? edges[i] > x : edges[i] >= x;
+        out[j] = x != x ? count + nan_extra : count;
+    }
+}
+
+// The count of a float32 search, as search_edges_f64_side with float32
+// elements and needles and n at most SEARCH_EDGES_MAX_F32. Thirty-two
+// needles at once, four vectors of eight, counted in 32-bit lanes and
+// widened as they are stored.
+static inline __attribute__((always_inline)) HK_TARGET_KERNEL_LEVEL void search_edges_f32_side(
+    const hk_any_f32 *a, const hk_any_f32 *v, int64_t *out, size_t n, size_t needles, bool right) {
+    float edges[SEARCH_EDGES_MAX_F32];
+    size_t m = 0;
+    for (; m < n; m++) {
+        edges[m] = a[m];
+        if (edges[m] != edges[m]) break;
+    }
+    const int32_t nan_extra = right ? (int32_t)(n - m) : 0;
+    const __m256i start = _mm256_set1_epi32((int32_t)m), extra = _mm256_set1_epi32(nan_extra);
+    size_t j = 0;
+    for (; j + SEARCH_EDGES_STEP_32 <= needles; j += SEARCH_EDGES_STEP_32) {
+        __m256 x[4];
+        __m256i count[4];
+        for (int k = 0; k < 4; k++) {
+            x[k] = _mm256_loadu_ps((const float *)(v + j + 8 * k));
+            count[k] = start;
+        }
+        for (size_t i = 0; i < m; i++) {
+            const __m256 e = _mm256_set1_ps(edges[i]);
+            for (int k = 0; k < 4; k++) {
+                const __m256 above = right ? _mm256_cmp_ps(e, x[k], _CMP_GT_OQ) : _mm256_cmp_ps(e, x[k], _CMP_GE_OQ);
+                count[k] = _mm256_add_epi32(count[k], _mm256_castps_si256(above));
+            }
+        }
+        if (nan_extra != 0) {
+            for (int k = 0; k < 4; k++) {
+                const __m256i number = _mm256_castps_si256(_mm256_cmp_ps(x[k], x[k], _CMP_EQ_OQ));
+                count[k] = _mm256_add_epi32(count[k], _mm256_andnot_si256(number, extra));
+            }
+        }
+        for (int k = 0; k < 4; k++) {
+            const __m128i low = _mm256_castsi256_si128(count[k]), high = _mm256_extracti128_si256(count[k], 1);
+            _mm256_storeu_si256((__m256i *)(out + j + 8 * k), _mm256_cvtepi32_epi64(low));
+            _mm256_storeu_si256((__m256i *)(out + j + 8 * k + 4), _mm256_cvtepi32_epi64(high));
+        }
+    }
+    for (; j < needles; j++) {
+        const float x = v[j];
+        int64_t count = (int64_t)m;
+        for (size_t i = 0; i < m; i++) count -= right ? edges[i] > x : edges[i] >= x;
+        out[j] = x != x ? count + nan_extra : count;
+    }
+}
+
+// The count of an int64 search, as search_edges_f64_side with int64
+// elements and needles, n at most SEARCH_EDGES_MAX_I64, and no NaN. AVX2
+// compares int64 only for "greater than": the left side counts the elements
+// below the needle up from 0, and the right side the elements above it down
+// from n.
+static inline __attribute__((always_inline)) HK_TARGET_KERNEL_LEVEL void search_edges_i64_side(
+    const hk_any_i64 *a, const hk_any_i64 *v, int64_t *out, size_t n, size_t needles, bool right) {
+    int64_t edges[SEARCH_EDGES_MAX_I64];
+    for (size_t i = 0; i < n; i++) edges[i] = a[i];
+    const __m256i start = _mm256_set1_epi64x(right ? (int64_t)n : 0);
+    size_t j = 0;
+    for (; j + SEARCH_EDGES_STEP_64 <= needles; j += SEARCH_EDGES_STEP_64) {
+        __m256i x[4], count[4];
+        for (int k = 0; k < 4; k++) {
+            x[k] = _mm256_loadu_si256((const __m256i *)(v + j + 4 * k));
+            count[k] = start;
+        }
+        for (size_t i = 0; i < n; i++) {
+            const __m256i e = _mm256_set1_epi64x(edges[i]);
+            for (int k = 0; k < 4; k++) {
+                // A true compare is -1: the right side adds it for an element
+                // above the needle, the left side subtracts it for one below.
+                count[k] = right ? _mm256_add_epi64(count[k], _mm256_cmpgt_epi64(e, x[k]))
+                                 : _mm256_sub_epi64(count[k], _mm256_cmpgt_epi64(x[k], e));
+            }
+        }
+        for (int k = 0; k < 4; k++) _mm256_storeu_si256((__m256i *)(out + j + 4 * k), count[k]);
+    }
+    for (; j < needles; j++) {
+        const int64_t x = v[j];
+        int64_t count = (int64_t)n;
+        for (size_t i = 0; i < n; i++) count -= right ? edges[i] > x : edges[i] >= x;
+        out[j] = count;
+    }
+}
+#endif
+
+#if defined(__aarch64__) || defined(__x86_64__)
 // Run the count for one call of `kernel`, which search_taker gave a count
-// for: the element type and the side are the kernel's.
-static void run_search_edges(hk_kernel kernel, const void *a, const void *v, int64_t *out, size_t n,
-                             size_t needles) {
+// for: the element type and the side are the kernel's. On x86-64 compiled
+// for AVX2, as the counts it inlines.
+static HK_TARGET_KERNEL_LEVEL void run_search_edges(hk_kernel kernel, const void *a, const void *v, int64_t *out,
+                                                    size_t n, size_t needles) {
     switch (kernel) {
     case HK_SEARCHSORTED_F64: search_edges_f64_side(a, v, out, n, needles, false); break;
     case HK_SEARCHSORTED_RIGHT_F64: search_edges_f64_side(a, v, out, n, needles, true); break;
@@ -797,9 +958,9 @@ static void run_search_edges(hk_kernel kernel, const void *a, const void *v, int
 // Run one of the six search kernels, which have one signature but for the
 // element type: `a` holds n sorted elements and `v` the needles, both of the
 // kernel's element type (float64, float32 or int64); `out` gets one position
-// per needle. On ARM64 a short array is counted instead (search_taker).
+// per needle. A short array is counted instead (search_taker).
 static void run_search(hk_kernel kernel, const void *a, const void *v, int64_t *out, size_t n, size_t needles) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
     if (search_taker(kernel, n) != kernel) {
         run_search_edges(kernel, a, v, out, n, needles);
         return;
@@ -927,7 +1088,7 @@ static PyObject *searchsorted_f32_needles(PyArrayObject *a, PyArrayObject *v, hk
 // right=True, and on a reversed view, which is not contiguous and is passed
 // on, when its bins decrease.
 //
-// On ARM64 a short `a`, up to SEARCH_EDGES_MAX_F64, _F32 or _I64 elements by
+// A short `a`, up to SEARCH_EDGES_MAX_F64, _F32 or _I64 elements by
 // type, is counted rather than searched, and the call is counted under the
 // count's counter (search_taker), whatever the needles' form.
 //
