@@ -51,7 +51,7 @@ const HOOKS = {
 const C_KERNELS = {
   cast_u8_f32: "ARM64", compress_i16: "ARM64", compress_u8: "ARM64", isin_i32: "ARM64", maskfill_f32: "ARM64",
   argsort_f64: "both", argsort_i64: "both", argsort_u64: "both",
-  nanmean_cols_f64: "both", nanstd_cols_f64: "both", nanmin_cols_f64: "x86-64", nanmax_cols_f64: "x86-64",
+  nanmean_cols_f64: "both", nanstd_cols_f64: "both",
   nanmean_rows_f64: "x86-64", nanstd_rows_f64: "x86-64", nanmin_rows_f64: "x86-64", nanmax_rows_f64: "x86-64",
   nanmean_all_f64: "both", nanstd_all_f64: "both", nanmin_all_f64: "x86-64", nanmax_all_f64: "x86-64",
   searchsorted_f32: "x86-64", searchsorted_right_f32: "x86-64",
