@@ -20,15 +20,15 @@
 // there run at one speed whatever the size, slower than memory. See
 // docs/elementwise-arm64-findings.md and below.
 //
-// On ARM64 the loop of `remainder` on float64 is hooked too, for a number as
-// the divisor: `x % 180.0`, `np.remainder(x, c)`, `np.mod(x, c)`. NumPy's loop
-// calls the C library's fmod for each element; the binding's finds the same
-// bits with a division and a fused multiply-add on two elements at a time,
-// and raises the same floating-point flags (remainder_f64.h,
-// docs/remainder-design.md).
+// On ARM64 and x86-64 the loop of `remainder` on float64 is hooked too, for a
+// number as the divisor: `x % 180.0`, `np.remainder(x, c)`, `np.mod(x, c)`.
+// NumPy's loop calls the C library's fmod for each element; the binding's
+// finds the same bits with a division and a fused multiply-add on two
+// elements at a time on ARM64 and four on x86-64, and raises the same
+// floating-point flags (remainder_f64.h, docs/remainder-design.md).
 #include "binding.h"
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
 #include "remainder_f64.h"
 #endif
 
@@ -503,7 +503,11 @@ HK_COMPARE_LOOP(greater_equal, vector_greater_equal, one_greater_equal, false, L
 HK_COMPARE_LOOP(equal, vector_equal, one_equal, false, LOOP_EQUAL_F64, HK_EQUAL_F64)
 HK_COMPARE_LOOP(not_equal, vector_equal, one_not_equal, true, LOOP_NOT_EQUAL_F64, HK_NOT_EQUAL_F64)
 
+#endif
+
 // ---------------------------------------------------------------- remainder
+
+#if defined(__aarch64__) || defined(__x86_64__)
 
 // The bits of a double other than its sign, and those of infinity.
 #define REMAINDER_MAGNITUDE 0x7fffffffffffffffULL
@@ -542,6 +546,13 @@ static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp
     loops[LOOP_REMAINDER_F64].original(args, dimensions, steps, data);
 }
 
+#define LOOP_REMAINDER_F64_WRAPPER loop_remainder_f64
+#else
+// Not installed on other architectures: see docs/remainder-design.md.
+#define LOOP_REMAINDER_F64_WRAPPER NULL
+#endif
+
+#if defined(__aarch64__)
 #define LOOP_ADD_F64_WRAPPER loop_add_f64
 #define LOOP_SUBTRACT_F64_WRAPPER loop_subtract_f64
 #define LOOP_ADD_F32_WRAPPER loop_add_f32
@@ -554,7 +565,6 @@ static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp
 #define LOOP_GREATER_EQUAL_F64_WRAPPER greater_equal_loop
 #define LOOP_EQUAL_F64_WRAPPER equal_loop
 #define LOOP_NOT_EQUAL_F64_WRAPPER not_equal_loop
-#define LOOP_REMAINDER_F64_WRAPPER loop_remainder_f64
 #else
 // Not installed on other architectures: see docs/gradient-step-findings.md,
 // and for the comparisons docs/elementwise-arm64-findings.md (on x86-64
@@ -571,8 +581,6 @@ static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp
 #define LOOP_GREATER_EQUAL_F64_WRAPPER NULL
 #define LOOP_EQUAL_F64_WRAPPER NULL
 #define LOOP_NOT_EQUAL_F64_WRAPPER NULL
-// Not installed on other architectures: see docs/remainder-design.md.
-#define LOOP_REMAINDER_F64_WRAPPER NULL
 #endif
 
 static hk_loop loops[LOOP_COUNT] = {
@@ -660,6 +668,8 @@ hk_hook hk_loop_hooks[] = {
     {"loop.greater_equal.f64", loop_apply, loop_remove, LOOP_GREATER_EQUAL_F64, false},
     {"loop.equal.f64", loop_apply, loop_remove, LOOP_EQUAL_F64, false},
     {"loop.not_equal.f64", loop_apply, loop_remove, LOOP_NOT_EQUAL_F64, false},
+#endif
+#if defined(__aarch64__) || defined(__x86_64__)
     {"loop.remainder.f64", loop_apply, loop_remove, LOOP_REMAINDER_F64, false},
 #endif
     {NULL, NULL, NULL, 0, false},
