@@ -78,7 +78,7 @@ The design of the two is in [docs/lazy-recording-design.md](../../docs/lazy-reco
 uv run python -m prototypes.lazy.build_core
 ```
 
-Compiles `_core.c` with clang into this directory; it needs NumPy's headers, which the installed NumPy brings. The layer takes the core when it is there and gives the same results without it, only slower: every graph is then written and read by Python, and no call is made at once. `prototypes.lazy.array.core_in_use()` says which. Build it again after changing `_core.c`.
+Compiles `_core.c` with clang into this directory; it needs the headers of NumPy 2.0 or later, which the installed NumPy brings. The layer takes the core when it is there and gives the same results without it, only slower: every graph is then written and read by Python, and no call is made at once. `prototypes.lazy.array.core_in_use()` says which. Build it again after changing `_core.c`.
 
 ## Timing it
 

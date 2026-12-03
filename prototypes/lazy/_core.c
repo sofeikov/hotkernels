@@ -2912,7 +2912,8 @@ in_place_now(PyObject *target, PyObject *other, PyObject *apply)
             return operand;
         }
     } else if (PyFloat_CheckExact(other) || PyLong_CheckExact(other) || PyBool_Check(other) || PyComplex_CheckExact(other)
-               || Py_TYPE(other) == Ndarray) {
+               || Py_TYPE(other) == Ndarray || Py_TYPE(other) == &PyDoubleArrType_Type || Py_TYPE(other) == &PyBoolArrType_Type) {
+        /* NumPy's float64 or bool among them: a number the program has, its own or one handed over to it. */
         operand = Py_NewRef(other);
     } else {
         return Miss;
