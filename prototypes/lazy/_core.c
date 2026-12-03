@@ -5655,7 +5655,7 @@ operation_of(PyObject *node, PyObject **name, PyObject ***items, Py_ssize_t *cou
     return 0;
 }
 
-/* `fuse._leaf_kind(arg, shape)`: `fuse.VECTOR` or `fuse.SCALAR` (borrowed), or `Miss` for None. */
+/* `fuse._leaf_kind(arg, shape)`: `fuse.LeafKind.VECTOR` or `fuse.LeafKind.SCALAR` (borrowed), or `Miss` for None. */
 static PyObject *
 leaf_kind(PyObject *arg, PyObject *shape)
 {

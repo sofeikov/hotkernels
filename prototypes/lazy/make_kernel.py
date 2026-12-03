@@ -430,7 +430,7 @@ def _needs(pattern: fuse.Pattern) -> int:
         more is computed first.
     """
     if not pattern.op:
-        return 1 if pattern.kind == fuse.VECTOR else 0
+        return 1 if pattern.kind == fuse.LeafKind.VECTOR else 0
     needs = sorted((_needs(part) for part in pattern.parts), reverse=True)
     return max(max(needs), 1) if len(needs) == 1 or needs[0] != needs[1] else needs[0] + 1
 
@@ -450,7 +450,7 @@ def _compute(pattern: fuse.Pattern, loop: _Loop) -> tuple[tuple[int, ...], bool]
         CannotWrite: For an operation without a rule here.
     """
     if not pattern.op:
-        if pattern.kind == fuse.VECTOR:
+        if pattern.kind == fuse.LeafKind.VECTOR:
             return loop.load(pattern.place), True
         return loop.number(pattern.place), False
     if loop.arity(pattern.op) != len(pattern.parts):
@@ -464,7 +464,7 @@ def _compute(pattern: fuse.Pattern, loop: _Loop) -> tuple[tuple[int, ...], bool]
     own = [registers for registers, writable in held if writable]
     target = own[0] if own else loop.registers.take()
     read = [registers for registers, _ in held]
-    loop.operate(pattern.op, target, read * 2 if pattern.op == fuse.SQUARE else read)
+    loop.operate(pattern.op, target, read * 2 if pattern.op == fuse.Op.SQ else read)
     for registers in own[1:]:
         loop.registers.give_back(registers)
     return target, True
@@ -483,7 +483,7 @@ def _written(pattern: fuse.Pattern, form: str, names: list[str], numbers: list[s
         The expression, in brackets unless it is one operand.
     """
     if not pattern.op:
-        return names[pattern.place] if pattern.kind == fuse.VECTOR else numbers[pattern.place]
+        return names[pattern.place] if pattern.kind == fuse.LeafKind.VECTOR else numbers[pattern.place]
     parts = (_written(part, form, names, numbers) for part in pattern.parts)
     if pattern.op not in OPERATIONS:
         return X86_ONLY_FORMS[pattern.op].format(*parts)
@@ -509,12 +509,12 @@ def name_of(shape: str) -> str:
     """
     words = []
     for word in shape.replace("(", ",").replace(")", "").split(","):
-        words.append(word[0].lower() if word[0] in (fuse.VECTOR, fuse.SCALAR) and word[1:].isdigit() else word)
+        words.append(word[0].lower() if word[0] in (fuse.LeafKind.VECTOR, fuse.LeafKind.SCALAR) and word[1:].isdigit() else word)
     return PREFIX + "_".join(words) + SUFFIX
 
 
-def _count(pattern: fuse.Pattern, kind: str) -> int:
-    """Count the leaves of one kind in a tree, or its operations for an empty kind."""
+def _count(pattern: fuse.Pattern, kind: fuse.LeafKind | None) -> int:
+    """Count the leaves of one kind in a tree, or its operations for no kind."""
     if not pattern.op:
         return int(pattern.kind == kind)
     return int(not kind) + sum(_count(part, kind) for part in pattern.parts)
@@ -534,7 +534,7 @@ def write(shape: str, force: bool = False) -> Path | None:
         CannotWrite: For a shape this tool writes no kernel for.
     """
     pattern = fuse.parse(shape)
-    arrays, numbers, operations = _count(pattern, fuse.VECTOR), _count(pattern, fuse.SCALAR), _count(pattern, "")
+    arrays, numbers, operations = _count(pattern, fuse.LeafKind.VECTOR), _count(pattern, fuse.LeafKind.SCALAR), _count(pattern, None)
     if not operations or not arrays:
         raise CannotWrite("a shape has an operation and reads an array")
     if arrays > MOST_ARRAYS or numbers > len(NUMBER_DEFAULTS):

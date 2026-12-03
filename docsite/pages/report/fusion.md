@@ -214,6 +214,23 @@ The first hazard is the one a compiler creates without being asked. A **fused mu
 
 Draw random numbers in the figure and keep count: the two differ on ordinary inputs, not only on contrived ones. A kernel that differed from NumPy on some inputs would make a program's results depend on whether it ran lazily, which is the one thing the layer promises they do not.
 
+### Every equation has a name
+
+Each time the layer computes a line with a kernel it relies on an equation: what the program wrote has the bits of what the kernel computes. Each of those equations is a **law**, one record of a registry, [prototypes/lazy/laws.py](repo:prototypes/lazy/laws.py), with a name, a statement and the condition it holds under. There are three kinds:
+
+- A **reading** law says that a call the program wrote is one operation of a pattern: `x ** 2` is one multiplication.
+- A **matching** law says that two trees are one pattern: the operands of a sum may be in either order.
+- A **fusion** law says that a result need not be written to memory: an intermediate read once is computed element by element with what reads it.
+
+The equations that would *not* give NumPy's bits are records in the same registry, [[ data.laws.records | selectattr("kind", "equalto", "rejected") | list | length ]] of them, each with operands on which its two sides differ, and the first three hazards of the table above are among them. One test holds every record the same way: a law's two sides to the same bits in NumPy, the layer to computing it with kernels, and a rejected equation's two sides to differing still ([docs/lazy-laws-design.md](repo:docs/lazy-laws-design.md) has the design, and the argument for each law). A third group of records, [[ data.laws.records | selectattr("kind", "equalto", "candidate") | list | length ]] of them, are laws that are true and that the layer does not apply, because applying them did not pay on the programs measured; each is held to NumPy's bits all the same, and the figure leaves them out. Pick a line and see the passes NumPy makes for it beside the layer's one, and the laws that take the one to the other; or pick an equation the layer must not apply and see the operands that tell its two sides apart:
+
+<figure class="widget">
+<div data-widget="fuselaws" data-example="scaled"></div>
+<figcaption>A line as NumPy computes it, one pass over memory for each call, and as the layer does; the laws by which the two are the same, each with its statement, and its condition and limits on request; and for an equation the layer must not apply, operands on which its two sides differ, with the bits of each side. The laws, their statements, conditions, limits and counterexamples are read from the registry when the site is built, and the two sides of a counterexample are computed then, by NumPy. What the layer does with each line was recorded by running it on the prototype, on an Apple M1 Pro. The passes are counted, not timed.</figcaption>
+</figure>
+
+Four of the rejected equations differ only in the sign of a NaN. A negation flips the sign of a NaN, so the program itself makes a second kind of NaN from one, and then the order of the operands shows. The first of the four, `a + (-b) = a - b`, is the one the compiler applied to the reference of [the one shape the judge refused](#sixty-six-written-from-the-names-of-their-shapes).
+
 ### A sum adds in NumPy's order
 
 `(x ** 2).sum()` is the pattern `sum(sq(V0))`: the square and the sum in one pass, with no array of squares. A sum has an order, and NumPy's is not left to right. For a contiguous array it adds **pairwise**: eight running sums over blocks of up to 128 elements, combined in a fixed tree whose shape depends on the length ([kernels/sum_f64/spec.py](repo:kernels/sum_f64/spec.py) has the rules). Floating-point addition is not associative, so a sum in any other order is another number.

@@ -5,16 +5,28 @@ measurement is parsed out of the file that records it: the kernels' attempts
 logs, the results tables in the README and in docs/kernel-findings.md, and the
 recorded Python timings. A file whose layout has changed fails the build
 instead of producing a page with holes in it.
+
+The laws of the lazy layer's fusion are read the same way, from the registry
+itself, `prototypes/lazy/laws.py`: each record's name, statement and
+condition as it is written there, and for an equation the layer must not
+apply, its two sides run on the registry's own operands.
 """
 from __future__ import annotations
 
+import importlib
+import inspect
 import json
 import logging
+import platform
 import re
 from pathlib import Path
 from typing import Callable
 
+import numpy as np
+
 from delivery import history as H
+from prototypes.lazy import fuse
+from prototypes.lazy import laws as L
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +40,8 @@ PYTHON_TIMINGS_X86_64 = ROOT / "delivery" / "results" / "intel-r-core-tm-i5-1460
 # fetched from GitHub, then a local branch of the same name, for a build on a
 # machine that records runs and has not pushed them.
 HISTORY_REFS = (H.DEFAULT_REF, H.DATA_BRANCH)
+# The registry of the lazy layer's fusion laws, which `laws` reads.
+LAWS_REGISTRY = ROOT / "prototypes" / "lazy" / "laws.py"
 
 # The architectures kernels are written for, by the name of their directory
 # under kernels/<name>/. Each holds that architecture's kernel.s and attempts.md.
@@ -71,6 +85,13 @@ _README_HEADER = "| NumPy call | Elements | M1 Pro: vs NumPy |"
 _NOT_SIGNIFICANT = "n.s."
 # Sizes of the four single-size columns of the findings table, in order.
 FINDINGS_SIZES = [16, 4096, 1048576, 16777216]
+
+# How often a counterexample's values are repeated in the arrays its two sides are run on, as
+# tests/test_lazy_laws.py repeats them: past a block of NumPy's loops and into the elements left over, so that the
+# sides are compared whichever of its loops NumPy runs.
+_COUNTEREXAMPLE_REPEATS = 17
+# The bit of a float64 that holds its sign, and the hexadecimal digits its 64 bits are written with.
+_SIGN_BIT, _FLOAT64_HEX_DIGITS = 63, 16
 
 
 def _verdict(number: int, compare: str) -> str:
@@ -542,4 +563,102 @@ def history(inline: Callable[[str], str]) -> dict:
         "series": [_history_series(s, ids) for s in series if s.groups],
         "changes": _changes(H.changes(runs), inline),
         "fusion": _fusion(fusion_runs, machines, inline),
+    }
+
+
+def _float64(values: np.ndarray, place: int = 0) -> dict:
+    """Describe one float64 so that a figure can show its value and its bits.
+
+    JSON has no NaN, no infinity and no sign for a NaN, so the value is text
+    and the bits are text beside it.
+
+    Args:
+        values: A float64 array.
+        place: Which of its elements.
+
+    Returns:
+        `text`, the shortest decimal that reads back as the value, as Python
+        prints it, with "-nan" for a NaN whose sign bit is set; and `bits`,
+        its 64 bits as sixteen hexadecimal digits, the sign first.
+    """
+    bits = int(values.view(np.uint64)[place])
+    value = float(values[place])
+    text = ("-nan" if bits >> _SIGN_BIT else "nan") if np.isnan(value) else repr(value)
+    return {"text": text, "bits": f"{bits:0{_FLOAT64_HEX_DIGITS}x}"}
+
+
+def _counterexample(law: L.Law) -> dict | None:
+    """Run the two sides of a record on the operands the registry gives as its counterexample.
+
+    Args:
+        law: A record of the registry.
+
+    Returns:
+        None for a record with no counterexample. Otherwise `operands`, each
+        with the `name` the record's left side gives it and its `value`;
+        `written` and `computed`, what NumPy on this machine gives for the
+        two sides; and `differ`, whether their bits differ. A law that
+        holds on one architecture has a counterexample that shows on the
+        other, so its sides may agree here.
+
+    Raises:
+        ValueError: When the sides of an equation the layer must not apply
+            have the same bits here: the page would show a difference that
+            is not there.
+    """
+    if law.counterexample is None:
+        return None
+    names = list(inspect.signature(law.written).parameters)
+    # The registry gives an array as a tuple of its values and a number as one float; each is an array here.
+    given = [np.array(one if place < law.arrays else [one], dtype=np.float64)
+             for place, one in enumerate(law.counterexample)]
+    if any(len(one) != 1 for one in given):
+        raise ValueError(f"{law.name}: a counterexample of several elements; the figure shows one")
+    arrays = [np.tile(one, _COUNTEREXAMPLE_REPEATS) for one in given[:law.arrays]]
+    numbers = [float(one[0]) for one in given[law.arrays:]]
+    # An operand of a counterexample overflows or divides by zero on purpose; the warning is not the finding.
+    with np.errstate(all="ignore"):
+        written = np.asarray(law.written(*(one.copy() for one in arrays), *numbers), dtype=np.float64)
+        computed = np.asarray(law.computed(*(one.copy() for one in arrays), *numbers), dtype=np.float64)
+    apart = np.flatnonzero(written.view(np.uint64) != computed.view(np.uint64))
+    if law.kind is L.Kind.REJECTED and not len(apart):
+        raise ValueError(f"{law.name}: the two sides have the same bits on its counterexample")
+    place = int(apart[0]) if len(apart) else 0
+    return {
+        "operands": [{"name": name, "value": _float64(one)} for name, one in zip(names, given)],
+        "written": _float64(written, place),
+        "computed": _float64(computed, place),
+        "differ": bool(len(apart)),
+    }
+
+
+def laws() -> dict:
+    """The laws the lazy layer's fusion computes by and the equations it must not apply, from the registry.
+
+    Returns:
+        `numpy` and `architecture`: the NumPy and the machine the build ran
+        on, which computed the counterexamples. `records`: one entry for
+        each record of `prototypes/lazy/laws.py`, in its order, with the
+        `name`, `kind`, `statement` and `condition` written there; `holds_on`,
+        the architectures it holds on; `limits`, each constant of `fuse.py`
+        that says when applying it pays, by `name` and `value`; `unlimited`,
+        why it needs none; and `counterexample`, as `_counterexample` gives it.
+    """
+    # `docsite serve` builds again in one process when the registry changes, and has to read what it now says.
+    importlib.reload(L)
+    here = L.architecture()
+    return {
+        "numpy": np.__version__,
+        "architecture": here.value if here is not None else platform.machine().lower(),
+        "records": [{
+            "name": str(law.name),
+            "kind": law.kind.value,
+            "statement": law.statement,
+            "condition": law.condition,
+            "holds_on": sorted(architecture.value for architecture in law.holds_on),
+            # A limit's name is the name of its constant in `fuse.py`.
+            "limits": [{"name": limit.name, "value": getattr(fuse, limit.name)} for limit in law.limits],
+            "unlimited": law.unlimited,
+            "counterexample": _counterexample(law),
+        } for law in L.LAWS],
     }

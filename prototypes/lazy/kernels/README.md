@@ -84,3 +84,5 @@ So every spec's domain is inputs whose NaNs all have the bits of this processor'
 3. Otherwise write `spec.py` with the expression as its oracle, and `naive.c`. `uv run judge check <name> --unlocked` must pass on the C before any assembly is written.
 4. Write `arm64/kernel.s`, and `attempts.md` as for any kernel, then `uv run python -m prototypes.lazy.make_kernel --arch x86_64 <name>` for the x86-64 loop of an elementwise kernel ([AGENTS.md](../../../AGENTS.md#writing-or-tuning-a-kernel)). Load every array of a block before the block is stored.
 5. `uv run python -m prototypes.lazy.build_fused`, then `uv run --group dev pytest tests/test_lazy_fusion.py`, whose table of expected patterns gains a line for a kernel written by hand.
+
+A kernel is for a shape of operations a pattern already has. A NumPy call that is to be read as one of them, as `np.radians(x)` is read as a multiplication, is a law and not a kernel: a record in [`laws.py`](../laws.py), which `tests/test_lazy_laws.py` then holds to NumPy ([docs/lazy-laws-design.md](../../../docs/lazy-laws-design.md)).

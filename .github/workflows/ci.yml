@@ -77,6 +77,12 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       # Shared runners are too noisy to time anything, so the speed fixture is skipped.
       - run: uv run judge selftest --no-speed
+      # The laws of the lazy layer's fusion, on this architecture. `pytest tests`
+      # runs on x86-64 only (judge-linux), and two of the laws hold on ARM64
+      # alone: that the operands of np.maximum and of np.minimum may change
+      # places. Builds the fused kernels and the layer's C core. See
+      # docs/lazy-laws-design.md.
+      - run: uv run --group dev pytest tests/test_lazy_laws.py
       # The one kernel whose reference C differs by architecture: NumPy's ARM64
       # build fuses the last multiply and add of np.interp and its x86-64 build
       # does not. Checked on each platform, reference and assembly, against the
@@ -155,6 +161,11 @@ jobs:
       # `delivery apps` and the parsing of the Linux profile. And the tests of
       # the self-test install() runs. They time nothing.
       - run: uv run --group dev pytest tests
+      # The lazy layer's tests again with its one law that is built and switched
+      # off, an intermediate read twice computed inside the expression that
+      # reads it, switched on: code nothing runs stops being right unseen. See
+      # "The seven, tried" in docs/lazy-laws-design.md.
+      - run: uv run --group dev pytest tests/test_lazy_*.py --two-readers
 
   # The binding's memory safety, which the other jobs check only by results
   # (issue 274). On the hosted x86-64 runner, beside the others.
