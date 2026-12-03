@@ -26,17 +26,20 @@
 # and the count, a NaN masked to +0.0 by `vcmpunordpd` and `vandnpd` and
 # the masks subtracted from two counters of NaNs; then for the squares.
 #
-# The second walk, with a finite mean, has no masks. `mean - x` is NaN
-# exactly where x is (an infinite x gives an infinity), and so is its
-# square; every other square is +0.0 or more. `vmaxpd s, zero` returns its
-# second operand when the first is NaN and when both are zeros, so it turns
-# the NaNs into +0.0 and leaves every other square as it is: `vsubpd` with
-# the load folded in, `vmulpd`, `vmaxpd`, `vaddpd`, four instructions a
-# vector of four. `mean - x` rather than `x - mean`: the two are each
-# other's negation exactly (rounding to nearest is symmetric, and x == mean
-# gives +0.0 both ways), so their squares are equal. A mean that is not
+# The second walk, with a finite mean, takes the mask from the square
+# rather than from x, so that the load folds into the subtraction: `mean -
+# x` is NaN exactly where x is (an infinite x gives an infinity), and so is
+# its square. `vsubpd` with the load folded in, `vmulpd`, `vcmpunordpd` and
+# `vandnpd` of the square, `vaddpd`: five vector instructions a vector of
+# four. `mean - x` rather than `x - mean`: the two are each other's negation
+# exactly (rounding to nearest is symmetric, and x == mean gives +0.0 both
+# ways), so their squares are equal. `vmaxpd` with +0.0 would turn the NaNs
+# into +0.0 in one instruction, as `fmaxnm` does on ARM64, but it raises the
+# invalid-operation flag for a quiet NaN, and the binding hands a call that
+# raised a flag NumPy does not raise back to NumPy. A mean that is not
 # finite (an infinity in x, or no numbers at all) takes the masked second
-# walk: `x - mean`, the square, and the mask of x's NaNs.
+# walk: `x - mean`, the square, and the mask of x's NaNs. The test for a
+# finite mean is on its bits, so it raises nothing either.
 #
 # From PREFETCH_MIN elements (8 MB, beyond the second-level cache) a leaf
 # runs a copy of its loop that prefetches AHEAD bytes ahead. A prefetch
@@ -50,8 +53,7 @@
 # Registers: rdi x and rsi n throughout, r8 address and r9 length
 # (elements) of the current node, r10 the top of the node stack (it grows
 # up from rsp), r11 ddof and then count - ddof, ymm14 and ymm15 the NaN
-# counters of the first walk, ymm9 the mean in every lane and ymm8 +0.0 in
-# the second. A node's sum comes back in xmm0.
+# counters of the first walk, ymm9 the mean in every lane in the second. A node's sum comes back in xmm0.
 
 # Entries in the node stack: one per level of the tree, see sum_f64.
 .set STACK_ENTRIES, 64
@@ -65,6 +67,9 @@
 # prefetches AHEAD bytes ahead of its loads.
 .set PREFETCH_MIN, 1048576
 .set AHEAD, 2048
+# The bits of +infinity shifted left by one: a double whose bits without the
+# sign, shifted so, are below this is finite.
+.set INF_BITS_SHIFTED, 0xffe0000000000000
 
 .section .rodata
 .p2align 3
@@ -107,14 +112,16 @@
     jnz     .Ltail\@
 .endm
 
-# Second walk, finite mean: max((mean - x)^2, +0.0).
+# Second walk, finite mean: (mean - x)^2, +0.0 where that is NaN.
 .macro BLOCK_SQ a, b, p
     vsubpd  ymm2, ymm9, [\p]
     vsubpd  ymm3, ymm9, [\p + 32]
     vmulpd  ymm2, ymm2, ymm2
     vmulpd  ymm3, ymm3, ymm3
-    vmaxpd  ymm2, ymm2, ymm8
-    vmaxpd  ymm3, ymm3, ymm8
+    vcmpunordpd ymm4, ymm2, ymm2
+    vcmpunordpd ymm5, ymm3, ymm3
+    vandnpd ymm2, ymm4, ymm2
+    vandnpd ymm3, ymm5, ymm3
     vaddpd  \a, \a, ymm2
     vaddpd  \b, \b, ymm3
 .endm
@@ -123,7 +130,8 @@
 .Ltail\@:
     vsubsd  xmm2, xmm9, [rdx]
     vmulsd  xmm2, xmm2, xmm2
-    vmaxsd  xmm2, xmm2, xmm8
+    vcmpunordsd xmm4, xmm2, xmm2
+    vandnpd xmm2, xmm4, xmm2
     vaddsd  xmm0, xmm0, xmm2
     add     rdx, 8
     dec     eax
@@ -250,10 +258,10 @@
 .endm
 
 # The mean from the sum in xmm0 and the NaN counters: the mean in every
-# lane of ymm9, +0.0 in ymm8, count - ddof in r11. Uses rax, ymm0 to ymm2.
+# lane of ymm9, count - ddof in r11. Uses rax, ymm0 to ymm2.
 .macro MEAN
-    vxorpd  xmm8, xmm8, xmm8
-    vaddsd  xmm0, xmm0, xmm8            # 0.0 + pairwise: a zero becomes +0.0
+    vxorpd  xmm1, xmm1, xmm1
+    vaddsd  xmm0, xmm0, xmm1            # 0.0 + pairwise: a zero becomes +0.0
     vpaddq  ymm14, ymm14, ymm15
     vextracti128 xmm1, ymm14, 1
     vpaddq  xmm1, xmm1, xmm14
@@ -282,9 +290,11 @@ nanvar_f64:
     sub     rsp, FRAME_BYTES
     WALK    BLOCK_SUM, TAIL_SUM
     MEAN
-    vsubsd  xmm1, xmm0, xmm0            # NaN unless the mean is finite
-    vucomisd xmm1, xmm1
-    jp      .Lnot_finite
+    vmovq   rax, xmm0
+    add     rax, rax                    # the mean's bits without the sign
+    mov     rcx, INF_BITS_SHIFTED
+    cmp     rax, rcx
+    jae     .Lnot_finite                # an infinity or a NaN
     WALK    BLOCK_SQ, TAIL_SQ
     add     rsp, FRAME_BYTES
     jmp     .Lfinish

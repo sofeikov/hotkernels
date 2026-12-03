@@ -33,3 +33,11 @@ All runs on the Intel Core i5-14600KF (performance core), Linux, native. The ker
 - **compare:** significantly faster, 1.059x [1.025 – 1.095]
 - **Kept:** yes
 - **Notes:** load average 3.2. 1.02x to 1.08x up to 16,384, 1.16x at 65,536 and 262,144 (47.1 us), where the array is in the second-level cache; 1.00x from 1,048,576, where the prefetching loop runs. At 4,096: 597.6 ns, about 1.5 cycles a vector of four in each walk.
+
+## 5. The second walk's NaNs masked by a quiet compare of the square, not by `vmaxpd`
+
+- **Idea:** a fix. `uv run delivery check` failed every `np.nanvar` and `np.nanstd` case, and the hooks removed themselves at install: `vmaxpd` raises the invalid-operation flag when an operand is a quiet NaN (`fmaxnm` on ARM64 does not), and the binding hands a call that raised a flag NumPy does not raise back to NumPy, so the self-test saw NumPy answer. The judge does not look at the flags. The finite walk now takes `vcmpunordpd` of the square with itself and `vandnpd`, five vector instructions a vector, the load still folded into `vsubpd`; the test for a finite mean is on its bits instead of `vsubsd` of the mean from itself, which raised invalid for an infinite mean.
+- **check:** pass; `uv run delivery check --only nanvar`: 12,920 cases, 0 failed, the kernel took 4,846
+- **compare:** significantly slower, 0.931x [0.928 – 0.935]
+- **Kept:** yes, as a fix: the kernel at HEAD was not usable by the binding.
+- **Notes:** load average 7.4. 0.89x at 4,096 (657.9 ns), 1.00x from 1,048,576. `judge run` after it: 2.11x [2.09 – 2.14] over the naive C.
