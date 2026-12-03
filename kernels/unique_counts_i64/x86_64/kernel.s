@@ -69,6 +69,11 @@
 # Values in the narrow window: one accumulator, for a range of at most this
 # many values or a sample less than this many apart.
 .set NARROW, 8
+# With a range above WINDOW, the narrow window is taken for a sample less
+# than this many apart, which leaves it two values free either side: ten
+# classes are less than eight apart in one sample of sixteen in thirteen,
+# and would miss it.
+.set NARROW_SAMPLE, 4
 # The window is for this many elements and more.
 .set WINDOW_MIN_N, 64
 # Elements read to place the window when span > WINDOW.
@@ -224,9 +229,23 @@ unique_counts_i64:
     xor     r11d, r11d                  # the narrow window: 0, the wide one
     cmp     r9, WINDOW
     ja      .Lplacing
-    cmp     r9, NARROW
-    seta    r11b
-    xor     r11d, 1
+    # Base 0. The narrow window if the differences of the first SAMPLE_W
+    # elements are all below NARROW: their or is.
+    vmovq   xmm0, r8
+    vpbroadcastq ymm0, xmm0
+    vmovdqu ymm1, [rdi]
+    vmovdqu ymm2, [rdi + 32]
+    vmovdqu ymm3, [rdi + 64]
+    vmovdqu ymm4, [rdi + 96]
+    vpsubq  ymm1, ymm1, ymm0
+    vpsubq  ymm2, ymm2, ymm0
+    vpsubq  ymm3, ymm3, ymm0
+    vpsubq  ymm4, ymm4, ymm0
+    vpor    ymm1, ymm1, ymm2
+    vpor    ymm3, ymm3, ymm4
+    vpor    ymm1, ymm1, ymm3
+    vptest  ymm1, [rip + .Lnotnarrow]
+    setz    r11b
     jmp     .Lwindow
 .Lplacing:
     # Place the window on the first SAMPLE_W elements: their smallest and
@@ -254,7 +273,7 @@ unique_counts_i64:
     # at least 0 and at most span - the window's values. The narrow window
     # when the sample fits it.
     mov     r11d, WINDOW
-    cmp     rcx, NARROW
+    cmp     rcx, NARROW_SAMPLE
     jae     .Lcentre
     mov     r11d, NARROW
 .Lcentre:

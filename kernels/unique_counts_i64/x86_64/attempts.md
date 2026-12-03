@@ -51,3 +51,11 @@ What the compiler does with `naive.c` (clang 21, `-O3 -march=native`): `memset`,
 - **compare:** significantly faster, 1.072x [1.065 – 1.079]
 - **Kept:** yes
 - **Notes:** binary labels with the ranges of two and of 256: 1.56x to 1.62x at 4,096 and 65,536 elements (339 ns at 4,096, 0.083 ns per element), 1.36x and 1.15x at 64. Binary labels with the default range of ten unchanged: their sample is 1 apart, but the range is above eight and not above sixteen, so base is 0 and the wide window is used. Costs: ten classes with the range of two 0.68x and 0.63x at 64 and 256 elements (one chunk, counted twice), 0.96x at 4,096; ten classes with the range of 256 0.95x at 4,096, from samples less than eight apart.
+
+## 7. Choose the narrow window from the data, not from the range
+
+- **Idea:** with a range of at most sixteen the narrow window was chosen by `span <= 8`, so binary labels with the default range of ten took the wide one, and ten classes with the range of two took the narrow one and missed it. Choose it instead when the differences of the first sixteen elements are all below eight: their or is, four subtractions, three ors and a `vptest`. With a wider range, take the narrow window only for a sample less than four apart, not eight: ten classes are less than eight apart in about one sample of sixteen in thirteen, and those calls missed the narrow window.
+- **check:** pass. Outside the judge, the 20,000 random calls again, none wrong.
+- **compare:** significantly faster, 1.060x [1.057 – 1.064]
+- **Kept:** yes
+- **Notes:** binary labels with the range of ten 1.62x at 4,096 and 65,536 elements (342 ns against 553), 1.40x at 256; ten classes with the range of two 1.39x and 1.44x at 64 and 256 elements, the cost of attempt 6 there gone; ten classes with the range of 256 1.04x from 16 to 4,096. Ten classes with the range of ten 0.94x and 0.91x at 64 and 256 elements (13.8 ns against 12.9, 41.6 against 37.4): the sample's test is new work for them and changes nothing.
