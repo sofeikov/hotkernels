@@ -53,7 +53,6 @@ const C_KERNELS = {
   argsort_f64: "both", argsort_i64: "both", argsort_u64: "both",
   nanmean_cols_f64: "both", nanstd_cols_f64: "both",
   nanmean_all_f64: "ARM64", nanstd_all_f64: "ARM64",
-  searchsorted_f32: "x86-64", searchsorted_right_f32: "x86-64",
 };
 
 // What can serve a call.
