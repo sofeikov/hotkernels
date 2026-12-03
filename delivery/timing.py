@@ -26,7 +26,7 @@ import numpy as np
 
 import hotkernels
 from hotkernels.environment import BINDING_MODULE
-from hotkernels.hooks import HAS_INPLACE_LOOPS, ON_ARM64
+from hotkernels.hooks import HAS_INPLACE_LOOPS, HAS_REMAINDER_LOOP, ON_ARM64
 
 from judge import cores
 from judge.cli import machine
@@ -774,6 +774,32 @@ def _equal(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     return x == y
 
 
+# The binding's loop for float64 `x % c` with a number for c, where it is
+# built: ARM64 and x86-64.
+REMAINDER_F64 = "remainder_f64" if HAS_REMAINDER_LOOP else None
+# Standard deviation of the timed dividends, as in docs/remainder-design.md:
+# angles in degrees over several turns, coordinates with a fractional part.
+REMAINDER_SPREAD = 1000.0
+# The divisors of the timed remainders: an angle in degrees, which takes a
+# division, and the fractional part, a power of two the loop multiplies by.
+DEGREES, UNIT = 180.0, 1.0
+
+
+def _spread_floats(n: int) -> tuple:
+    """Build n normally distributed float64 values with a standard deviation of REMAINDER_SPREAD."""
+    return (_rng(n).standard_normal(n) * REMAINDER_SPREAD,)
+
+
+def _modulo_degrees(x: np.ndarray) -> np.ndarray:
+    """Run `x % 180.0`."""
+    return x % DEGREES
+
+
+def _modulo_unit(x: np.ndarray) -> np.ndarray:
+    """Run `x % 1.0`."""
+    return x % UNIT
+
+
 def _set_element(x: np.ndarray) -> None:
     """Run `x[3] = 1.0`."""
     x[3] = 1.0
@@ -893,6 +919,8 @@ TAKEN: tuple[Timed, ...] = (
           sizes=COMPARE_SIZES),
     Timed("compare", "x < y", "float64", _two_floats, _less, LESS_F64, sizes=COMPARE_SIZES),
     Timed("compare", "x == y", "float64", _two_floats, _equal, EQUAL_F64, sizes=COMPARE_SIZES),
+    Timed("remainder", "x % 180.0", "float64", _spread_floats, _modulo_degrees, REMAINDER_F64),
+    Timed("remainder", "x % 1.0", "float64", _spread_floats, _modulo_unit, REMAINDER_F64),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
     Timed("nanargmax", "np.nanargmax(x)", "float64", partial(_floats, np.float64), np.nanargmax, "nanargmax_f64",
           sizes=NANARGMAX_SIZES),
