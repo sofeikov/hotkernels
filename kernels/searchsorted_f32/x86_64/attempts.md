@@ -41,3 +41,11 @@ All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first
 - **compare:** significantly faster, 1.008x [1.007 – 1.009]
 - **Kept:** yes
 - **Notes:** with 1,000 needles (now one chunk) 1.04x at 1,048,576, 1.02x at 4,194,304, 1.10x at 16,777,216; nothing else changes.
+
+## 6. The widening done by the last step
+
+- **Idea:** the pass that widens a chunk's positions to 64-bit answers reads and writes the chunk once more. The last step goes from the top of the chunk down instead and stores the answers itself.
+- **check:** pass
+- **compare:** significantly faster, 1.008x [1.006 – 1.010]
+- **Kept:** yes
+- **Notes:** 1.02x to 1.03x with 1,000 needles at most sizes; 0.98x to 0.99x with 64 needles at 1,024 and 4,096 elements.

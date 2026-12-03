@@ -81,7 +81,8 @@
 .endm
 
 # The start of a step: half into rax and ymm8, len reduced, and rax turned
-# into the address of a[half - 1].
+# into the address of a[half - 1]. Leaves the zero flag set when this is the
+# last step.
 .macro HALVE
     lea     rax, [r9 + 1]
     shr     rax, 1
@@ -141,6 +142,7 @@ searchsorted_f32:
     jz      .Lwide
 .Lstep:
     HALVE
+    jz      .Llast                      # flags from the sub in HALVE: len is now 0
     xor     ebx, ebx
 .p2align 5
 .Lprobe:
@@ -155,12 +157,33 @@ searchsorted_f32:
     add     rbx, 32
     cmp     rbx, r11
     jb      .Lprobe
-    test    r9, r9
-    jnz     .Lstep
-    # The 32-bit positions at rdx .. rdx + r11 become 64-bit answers at
-    # rdx .. rdx + 2 * r11, from the top down: the pair of stores for the
-    # positions at rbx lands at 2 * rbx and above, past every position still
-    # to be read, and the pair at 0 is stored after it is loaded.
+    jmp     .Lstep
+    # The last step goes from the top of the chunk down and stores 64-bit
+    # answers: the 32-bit positions at rdx .. rdx + r11 become answers at
+    # rdx .. rdx + 2 * r11. The pair of stores for the positions at rbx lands
+    # at 2 * rbx and above, past every position still to be read, and the
+    # pair at 0 is stored after it is loaded.
+.Llast:
+    mov     rbx, r11
+.p2align 5
+.Llastprobe:
+    sub     rbx, 32
+    vmovdqu ymm0, [rdx + rbx]
+    vpcmpeqd ymm9, ymm9, ymm9
+    vpxor   xmm10, xmm10, xmm10
+    vgatherdps ymm10, [rax + ymm0 * 4], ymm9
+    vcmpltps ymm10, ymm10, [rsi + rbx]
+    vpand   ymm10, ymm10, ymm8
+    vpaddd  ymm0, ymm0, ymm10
+    vextracti128 xmm1, ymm0, 1
+    vpmovzxdq ymm0, xmm0
+    vpmovzxdq ymm1, xmm1
+    vmovdqu [rdx + rbx * 2], ymm0
+    vmovdqu [rdx + rbx * 2 + 32], ymm1
+    test    rbx, rbx
+    jnz     .Llastprobe
+    jmp     .Lnext
+    # n == 1: the first step was the last; the same widening, without a probe.
 .Lwide:
     mov     rbx, r11
 .Lwiden:
@@ -170,6 +193,7 @@ searchsorted_f32:
     vmovdqu [rdx + rbx * 2 + 32], ymm0
     vmovdqu [rdx + rbx * 2], ymm1
     jnz     .Lwiden                     # flags from the sub
+.Lnext:
     add     rsi, r11
     lea     rdx, [rdx + r11 * 2]
     sub     r10, r11
