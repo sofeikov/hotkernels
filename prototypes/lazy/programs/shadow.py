@@ -174,6 +174,9 @@ def ask(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict) -> 
     if kind in (rules.SCAN, rules.VIEW):
         shape = sizes._asked(kind, operation, args, kwargs, operands)
         return shape, shaperules.Known(args[0].dtype.name) if kind == rules.VIEW and shape is not None else None
+    if kind == rules.STACK:
+        types = [_type_of(operand) for operand in operands]
+        return sizes._asked(kind, operation, args, kwargs, operands), shaperules.result_type(*types)
     return None, None
 
 

@@ -36,7 +36,9 @@ except ImportError:  # The package is not installed: nothing is answered here.
 MASK_NAME = "k"
 # The kinds of call answered here, as `rules.py` names them. They are written again and not imported: `rules`
 # imports this module.
-ELEMENTWISE, VIEW, SCAN = "elementwise", "view", "scan"
+ELEMENTWISE, VIEW, SCAN, STACK = "elementwise", "view", "scan", "stack"
+# The axis `np.dstack` puts arrays of two dimensions side by side along.
+STACKED_AXIS = 2
 # The keywords `np.reshape` names its new shape by. `newshape` is NumPy's older name for `shape`.
 RESHAPE_KEYWORDS = ("shape", "newshape")
 
@@ -157,6 +159,9 @@ def _asked(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict, 
         if len(args) > 2 or set(kwargs) - {"axis"}:
             return None
         return shaperules.cumulative(shapes[0], args[1] if len(args) > 1 else kwargs.get("axis"))
+    if kind == STACK:
+        # Arrays of two dimensions each, as `rules._kind` has seen: `np.dstack` is then `np.stack` along a new last axis.
+        return shaperules.stack(shapes, axis=STACKED_AXIS)
     if kind != VIEW:
         return None
     viewed = shapes[0]

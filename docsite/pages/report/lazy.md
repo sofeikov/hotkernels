@@ -110,6 +110,7 @@ The deferred set is narrow in kinds and wide in count:
 | Matrix product | `@`, `np.matmul`, `np.dot` of one or two dimensions |
 | Reductions | `sum`, `mean`, `max`, `min`, `prod`, `var`, `std`, `any`, `all`, `argmax`, `argmin`, `np.nanargmax`, `np.count_nonzero`, with an axis and `keepdims` |
 | Running totals and searches | `np.cumsum`, `np.cumprod`, `np.searchsorted` |
+| Arrays side by side | `np.dstack` of arrays of two dimensions |
 | Views | `x.T`, `reshape`, `ravel`, `np.transpose`, `np.swapaxes`, `np.expand_dims`, `np.squeeze`, slicing, `x.view()` and `x.view(type(x))` |
 | Indexing by arrays | `x[rows]`, `x[rows, columns]`, `x[mask]`, also with an index that is itself pending: `x[np.argmax(w)]`, `x[speed > limit]` |
 | Ordering and positions | `np.partition`, `np.nonzero`, `np.flatnonzero`, `np.argwhere` |

@@ -129,6 +129,8 @@ DEFERRED_KINDS = frozenset("biufc")
 # Python types that count as a number written in the program.
 PYTHON_NUMBERS = (bool, int, float, complex)
 
+# How many dimensions each array of a deferred `np.dstack` has.
+STACKED_DIMENSIONS = 2
 # The kinds of deferred operation.
 ELEMENTWISE, MATRIX_PRODUCT, REDUCTION, VIEW, INDEXING = "elementwise", "matmul", "reduction", "view", "indexing"
 # The kind of a call in ORDERINGS.
@@ -137,6 +139,8 @@ ORDERING = "ordering"
 NONZERO = "nonzero"
 # The kinds of the calls in SCANS and in SEARCHES.
 SCAN, SEARCH = "scan", "search"
+# The kind of a call of `stack_last`: arrays of two dimensions side by side along a new last axis.
+STACK = "stack"
 # The kind of a node that is a write into an array: a copy of what the array
 # held, with the write made into it. Not planned here; `array.py` makes it.
 WRITE = "write"
@@ -208,6 +212,25 @@ TYPE_MEMORY_LIMIT = 4096
 # The shapes and element types that allow deferring, by their number: what
 # `_admissible` says of an operand, remembered.
 _admissible_specs: dict[int, bool] = {}
+
+
+def stack_last(*arrays: Any) -> np.ndarray:
+    """Put arrays of two dimensions side by side along a new last axis: `np.dstack`, with an argument for each array.
+
+    `np.dstack((a, b))` takes its arrays in one sequence, and a node's
+    operands are its arguments, so the call is written this way to be
+    deferred (`array._defer_dstack`).
+
+    Args:
+        *arrays: The arrays, of one shape.
+
+    Returns:
+        What `np.dstack(arrays)` returns: a new array with one more axis, as long as there are arrays.
+
+    Raises:
+        ValueError: NumPy's, for arrays of different shapes.
+    """
+    return np.dstack(arrays)
 
 
 def _forget_plans() -> None:
@@ -814,6 +837,10 @@ def _kind(operation: Callable[..., Any], args: tuple, kwargs: dict) -> str | Non
         return MATRIX_PRODUCT if arrays and all(len(arg.shape) in DOT_DIMENSIONS for arg in args) else None
     if operation in COPIES:
         return ELEMENTWISE if len(args) == 1 and not kwargs and isinstance(args[0], Node) else None
+    if operation is stack_last:
+        # Of two dimensions each: `np.dstack` gives an array of fewer a first axis of length one.
+        arrays = bool(args) and not kwargs and all(isinstance(arg, Node) or type(arg) is np.ndarray for arg in args)
+        return STACK if arrays and all(len(arg.shape) == STACKED_DIMENSIONS for arg in args) else None
     if isinstance(operation, np.ufunc):
         if kwargs or len(args) != operation.nin or not _all_operands(args):
             return None  # where=, dtype=, casting= and the like are NumPy's to handle now.
@@ -1045,7 +1072,8 @@ def _holds_for_any_length(kind: str, operation: Callable[..., Any], args: tuple,
         of that axis (`x[mask][:5]` has five elements or fewer), for an
         index of arrays, for a partition, whose `kth` is checked against
         the length, and for the positions of what is not zero, whose mark
-        is made for an operand of a known shape. Where this is False the
+        is made for an operand of a known shape, and for a stack, whose
+        arrays must be of one shape. Where this is False the
         call may still be deferred by the shape's formula (`_plan_by_formulas`).
     """
     if kind in (ELEMENTWISE, MATRIX_PRODUCT, REDUCTION, SCAN, SEARCH):
@@ -1161,14 +1189,14 @@ def _array_operands(kind: str, operation: Callable[..., Any], args: tuple) -> tu
         args: Its positional arguments.
 
     Returns:
-        Every argument for an element-by-element call or a matrix product;
+        Every argument for an element-by-element call, a matrix product or a stack;
         the first two for a search; the first alone for a reduction, a
         running total, a view, a rounding or a cast. They come first among
         the arguments, whatever the call.
     """
     if kind == SEARCH:
         return args[:2]
-    return args if kind in (ELEMENTWISE, MATRIX_PRODUCT) and operation not in ONE_OPERAND else args[:1]
+    return args if kind in (ELEMENTWISE, MATRIX_PRODUCT, STACK) and operation not in ONE_OPERAND else args[:1]
 
 
 def _admissible(operand: Any) -> bool:
@@ -1271,6 +1299,26 @@ def _reduced_shape(operation: Callable[..., Any], args: tuple, kwargs: dict) -> 
     if kwargs.get("keepdims", False):
         return tuple(1 if position in reduced else length for position, length in enumerate(shape))
     return tuple(length for position, length in enumerate(shape) if position not in reduced)
+
+
+def _stacked_shape(operation: Callable[..., Any], args: tuple, kwargs: dict) -> tuple[int, ...]:
+    """Shape of arrays side by side along a new last axis: theirs, and then how many they are.
+
+    Args:
+        operation: `stack_last`. Not used.
+        args: The arrays, of two dimensions each.
+        kwargs: Empty.
+
+    Returns:
+        The shape of the result.
+
+    Raises:
+        ValueError: For arrays of different shapes; NumPy's own exception is raised by the caller.
+    """
+    shape = _shape(args[0])
+    if any(_shape(arg) != shape for arg in args):
+        raise ValueError("the arrays are not of one shape")
+    return shape + (len(args),)
 
 
 def _scanned_shape(operation: Callable[..., Any], args: tuple, kwargs: dict) -> tuple[int, ...]:
@@ -1564,7 +1612,7 @@ def index_stand_in(item: Any) -> Any:
 # The rule that gives the shape of each kind.
 _SHAPE_RULES = {ELEMENTWISE: _elementwise_shape, MATRIX_PRODUCT: _matmul_shape,
                 REDUCTION: _reduced_shape, VIEW: _view_shape, INDEXING: _indexed_shape, ORDERING: _ordered_shape,
-                NONZERO: _nonzero_shape, SCAN: _scanned_shape, SEARCH: _searched_shape}
+                NONZERO: _nonzero_shape, SCAN: _scanned_shape, SEARCH: _searched_shape, STACK: _stacked_shape}
 
 
 def _element_type(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict) -> np.dtype:

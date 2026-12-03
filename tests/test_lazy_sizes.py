@@ -133,6 +133,33 @@ def test_two_masks_in_one_shape_are_deferred():
             assert same(program(plain), got.gather()), (name, first, second)
 
 
+def test_selections_of_one_mask_side_by_side_are_deferred():
+    """np.dstack of two selections by one mask is a node: one name proves them of one shape. Of two masks it is NumPy's."""
+    x, plain = arrays()
+    for threshold in (NOTHING, one_row_threshold(plain), SOME, EVERYTHING):
+        def chosen(a):
+            """The mask of one program: written once, so that its selections share a length."""
+            return a[:, 0] > threshold
+        cases = {
+            "two selections": lambda np, a, m: np.dstack((a[m], a[m] * 2)),
+            "summed along the new axis": lambda np, a, m: np.sum(np.dstack((a[m], a[m])) * 0.5, 2),
+            "of a new shape": lambda np, a, m: np.dstack((a[m].reshape(-1, 1), a[m].reshape(-1, 1))),
+        }
+        for name, program in cases.items():
+            got = program(lazy, x, chosen(x))
+            assert got._node.pending, name
+            assert same(program(numpy, plain, chosen(plain)), got.gather()), (name, threshold)
+    def of_two_masks(np, a):
+        """Selections of two masks, which have one shape only if the masks select as many."""
+        return np.dstack((a[a[:, 0] > SOME], a[a[:, 1] > SOME]))
+    assert str(raised(lambda: of_two_masks(lazy, x))) == str(raised(lambda: of_two_masks(numpy, plain)))
+    def of_two_equal_masks(np, a):
+        """Selections of two masks that select the same rows: NumPy's call, made at once, and right."""
+        return np.dstack((a[a[:, 0] > SOME], a[a[:, 0] * 2 > SOME]))
+    got = of_two_equal_masks(lazy, x)
+    assert not got._node.pending and same(of_two_equal_masks(numpy, plain), got.gather())
+
+
 def test_what_depends_on_the_length_is_still_left_to_numpy():
     """Where no shape holds for every length, the call is made at once and the result or the exception is NumPy's."""
     x, plain = arrays()

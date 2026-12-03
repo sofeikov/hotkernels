@@ -1,16 +1,18 @@
 # Shapes as formulas in the lazy layer
 
-This is a design for the prototype of the lazy layer ([lazy-design.md](lazy-design.md), [lazy-fusion-design.md](lazy-fusion-design.md), [`prototypes/lazy/`](../prototypes/lazy)). It asks what the layer can gain from [shaperules](https://github.com/sofeikov/shaperules), a library that holds NumPy's shape and element-type rules and answers them for sizes that are integers or formulas over names. The first part is built: a length that is not known has a formula, in [`sizes.py`](../prototypes/lazy/sizes.py), and the tool that holds the two projects to each other, [`shadow.py`](../prototypes/lazy/programs/shadow.py). The rest is designed and not built. Nothing here is in the package.
+This is a design for the prototype of the lazy layer ([lazy-design.md](lazy-design.md), [lazy-fusion-design.md](lazy-fusion-design.md), [`prototypes/lazy/`](../prototypes/lazy)). It asks what the layer can gain from [shaperules](https://github.com/sofeikov/shaperules), a library that holds NumPy's shape and element-type rules and answers them for sizes that are integers or formulas over names. Two parts are built: a length that is not known has a formula, in [`sizes.py`](../prototypes/lazy/sizes.py), with the tool that holds the two projects to each other, [`shadow.py`](../prototypes/lazy/programs/shadow.py); and `np.dstack` is deferred, so that a sum of a product with it reads the stacked arrays themselves. The rest is designed and not built. Nothing here is in the package.
 
-The layer works out the shape and element type of every call it defers. It does so with rules of its own and with NumPy: a probe for the element type, a ghost for the error ([`rules.py`](../prototypes/lazy/rules.py)). shaperules names the layer as its intended run-time client. This document measures what that would give, describes the one part that was worth building first, and designs two more that wait on shaperules.
+The layer works out the shape and element type of every call it defers. It does so with rules of its own and with NumPy: a probe for the element type, a ghost for the error ([`rules.py`](../prototypes/lazy/rules.py)). shaperules names the layer as its intended run-time client. This document measures what that would give, describes the parts that were worth building, and designs two more that wait on shaperules.
 
 ## Summary
 
-- **shaperules agrees with the layer wherever it has a rule.** Thirty-nine programs were run with every first-time question of `rules._plan` also asked of shaperules 0.5.1: 3,089 shapes and 3,048 element types, and no disagreement. See [What was measured](#what-was-measured).
-- **It is not proposed in place of the probe and the ghost.** A question costs 1.4 to 5.8 µs there and 0.3 to 0.8 µs by the layer's present route, and all the first-time questions of the thirty-nine programs together cost 30 ms. There is nothing to gain and something to lose. See [What is not proposed](#what-is-not-proposed).
+- **shaperules agrees with the layer wherever it has a rule.** Thirty-nine programs were run with every first-time question of `rules._plan` also asked of shaperules 0.5.1: 3,094 shapes and 3,053 element types, and no disagreement. See [What was measured](#what-was-measured).
+- **It is not proposed in place of the probe and the ghost.** A question costs 1.4 to 5.8 µs there and 0.3 to 0.8 µs by the layer's present route, and all the first-time questions of the thirty-nine programs together cost 35 ms. There is nothing to gain and something to lose. See [What is not proposed](#what-is-not-proposed).
 - **What it has and NumPy has not is a size that is not an integer.** NumPy answers for the shapes it is handed. shaperules answers for `k`, `3*k` and `n - k`, and says whether the answer holds for every value of the names.
 - **Built: a length that is not known has a formula.** It was an integer stand-in that could not be multiplied and could not occur twice in a shape. Now `x[mask].ravel()`, a reshape with `-1`, a running total of every element and a table of two selections are deferred, with NumPy's result for any number selected. shaperules is asked only for the calls the present rules give up on, which are few, so its speed does not matter. Fusion still declines such shapes, and that stays so. See [A length that is not known is a name](#a-length-that-is-not-known-has-a-formula).
 - **Measured and not built: fusing an expression on what one mask selected.** The names prove that the selections have one length, which is the condition a kernel needs. But half or more of such an expression's time is the selections, which the package's kernel already makes; a prototype in C that packs inside the block ran at 0.75x to 1.38x of NumPy with the package installed; and the pattern is 159 expressions in 2,585 files of thirteen libraries. See [An expression on what a mask selected](#an-expression-on-what-a-mask-selected).
+- **Built: `np.dstack` is a node, and a sum of a product with it is one pass.** The tool's list of calls the layer does not defer, weighed by what each costs, had one that fusion could take: `np.sum(np.dstack((a, b)) * g, 2)`, the dot product of two-vectors at each pixel that perlin-numpy writes twenty times. Deferred, the stack need never be written: the pass reads `a` and `b` where they are. That line is 1.8 to 2.6 times as fast as the layer had it, with NumPy's bits. See [Arrays side by side, summed along the new axis](#arrays-side-by-side-summed-along-the-new-axis).
+- **Looked for and not found: anything else.** Memory planned from shapes is not measurable on macOS, and no other call the layer makes at once would let fusion take more if it waited. See [What else was looked for](#what-else-was-looked-for).
 - **Designed and not built: what a program will fuse to, found without running it.** With the shapes of a function's arguments given as formulas, the layer's own graph can be written with no values in it and read by the reader of expressions. See [Fusion before the run](#fusion-before-the-run).
 - **Waiting on shaperules: the layout of a pending array.** The layer guesses it today. See [Layout at plan time](#layout-at-plan-time).
 - **The kernels of the package gain nothing from this.** A hook is handed arrays that exist; a branch on `n` costs less than any proof.
@@ -41,7 +43,7 @@ uv run --group apps --group workloads --group codebases --group dev python -m pr
 uv run --group apps --group workloads --group codebases --group dev python -m prototypes.lazy.programs.shadow --program codebases
 ```
 
-[`shadow.py`](../prototypes/lazy/programs/shadow.py) wraps `rules._plan`. For each call the layer is asked to plan, its answer is kept and the same question is put to shaperules 0.5.1. The programs are the twenty-nine of the corpus and the ten of `codebases.py`, at the small size, each set in a run of its own. They are run in Python without the C core, which answers the first call of a ufunc, a reduction or a view function itself and would hide those from the tool. The two runs asked 3,812 first-time questions; the rest were remembered.
+[`shadow.py`](../prototypes/lazy/programs/shadow.py) wraps `rules._plan`. For each call the layer is asked to plan, its answer is kept and the same question is put to shaperules 0.5.1. The programs are the twenty-nine of the corpus and the ten of `codebases.py`, at the small size, each set in a run of its own. They are run in Python without the C core, which answers the first call of a ufunc, a reduction or a view function itself and would hide those from the tool. The two runs asked 3,797 first-time questions; the rest were remembered.
 
 | Kind of call | Deferred | Shape: rule, and agreed | Element type: rule, and agreed |
 |---|---|---|---|
@@ -51,16 +53,17 @@ uv run --group apps --group workloads --group codebases --group dev python -m pr
 | Matrix product, `@` | 20 | 20 | 0 |
 | Matrix product, `np.dot` | 18 | 0 | 0 |
 | Running total | 3 | 3 | not asked |
+| `np.dstack` | 5 | 5 | 5 |
 | Indexing by arrays | 397 | 0 | 0 |
 | `np.searchsorted` | 4 | 0 | 0 |
 | `np.flatnonzero` | 1 | 0 | 0 |
-| All | 3,509 | 3,089 | 3,048 |
+| All | 3,514 | 3,094 | 3,053 |
 
 No answer of shaperules differed from the layer's. Of the eighteen element-by-element calls without an element type, sixteen were `np.copy`, `np.round` and `astype`, whose type needs no rule, and two were ufuncs of SciPy (`erf`, `xlogy`).
 
-The other 303 questions were calls the layer does not defer. By how often they were asked, in the corpus: `np.zeros_like` 80, `np.bincount` 13, `np.broadcast_arrays` 10, `np.histogram` and `np.interp` 4 each. In the ten codebases: `np.pad` 40, `np.ptp` 33, `np.clip` 29, `np.average` 25, `np.dstack` 20, `np.std` 9, `np.concatenate` 6.
+The other 283 questions were calls the layer does not defer. By how often they were asked, in the corpus: `np.zeros_like` 80, `np.bincount` 13, `np.broadcast_arrays` 10, `np.histogram` and `np.interp` 4 each. In the ten codebases: `np.pad` 40, `np.ptp` 33, `np.clip` 29, `np.average` 25, `np.std` 9, `np.concatenate` 6. `np.dstack` was among them, asked about 20 times, until [it was deferred](#arrays-side-by-side-summed-along-the-new-axis).
 
-Fourteen of the 3,509 deferred calls had an operand with a length that is not known. The programs hold almost none that compute on what a mask selected.
+Fourteen of the 3,514 deferred calls had an operand with a length that is not known. The programs hold almost none that compute on what a mask selected.
 
 ### What a question costs
 
@@ -75,7 +78,7 @@ Best of five runs of 20,000 calls:
 | Shape of a matrix product | 5.0 µs | |
 | Broadcast `(n, 500)` with `(n, 1)`, `n` a name | 7.3 µs | none |
 
-Over the two runs, the layer's route took 30 ms for the 3,812 questions and shaperules 42 ms for the 3,089 it had a rule for.
+Over the two runs, the layer's route took 35 ms for the 3,797 questions and shaperules 45 ms for the 3,094 it had a rule for.
 
 ### A masked expression today
 
@@ -94,11 +97,11 @@ With the mask pending the three selections have a length that is not known and f
 **shaperules in place of the probe and the ghost.** It would remove a call to NumPy from each first-time question, and it is the use its own documentation sketches. The figures are against it:
 
 - A question costs four to seven times what the layer's route costs.
-- The questions are asked once each. Everything they cost in thirty-nine programs is 30 ms.
+- The questions are asked once each. Everything they cost in thirty-nine programs is 35 ms.
 - A node is written in 1.4 to 2.5 µs in Python and 0.3 to 0.7 µs with the C core ([`prototypes/lazy/README.md`](../prototypes/lazy/README.md)). One broadcast by shaperules costs more than the node.
 - The ghost gives NumPy's own exception with NumPy's message. A `Refused` gives the class and a message of shaperules' own.
 
-A faster shaperules ([issue 9](https://github.com/sofeikov/shaperules/issues/9)) would make this harmless and would still gain nothing, since the 30 ms are the most there is to remove.
+A faster shaperules ([issue 9](https://github.com/sofeikov/shaperules/issues/9)) would make this harmless and would still gain nothing, since the 35 ms are the most there is to remove.
 
 **shaperules for the package's kernels.** A hook of `hotkernels/` is called with arrays that exist. Which kernel takes them is a comparison of integers.
 
@@ -122,7 +125,7 @@ A stand-in keeps its place in `Node.shape`, which stays a tuple of integers: the
 
 - **Each stand-in is a size of shaperules.** The stand-in of a mask is a name, `k` and the mask's node number. [`sizes.py`](../prototypes/lazy/sizes.py) writes a shape that way, asks the rule of shaperules that stands for the call, and writes the answer back.
 - **A formula has a stand-in of its own.** When the answer has a size that is not an integer and not one mask's name, such as `3*k` for `x[m].ravel()` on rows of three, `graph.derived_length` gives it an integer above those of the masks and keeps the formula beside it. Two results with the same formula get the same integer, so NumPy's arithmetic and the layer's comparisons of shapes go on treating equal lengths as equal.
-- **shaperules is asked only where the present rules give up.** `rules._plan` is as it was for a call whose shape its rules and NumPy's arithmetic carry. Where they do not (`_holds_for_any_length` says no, the rule raises on the stand-ins, or the shape it gives stands for nothing), `_plan_by_formulas` asks. In the two runs above that is at most 14 calls of 3,509, so the cost of a question does not enter.
+- **shaperules is asked only where the present rules give up.** `rules._plan` is as it was for a call whose shape its rules and NumPy's arithmetic carry. Where they do not (`_holds_for_any_length` says no, the rule raises on the stand-ins, or the shape it gives stands for nothing), `_plan_by_formulas` asks. In the two runs above that is at most 14 calls of 3,514, so the cost of a question does not enter.
 - **Only a proof is acted on.** `Known`: the call is deferred with that shape. `Unknown` and `Refused`: the call is made at once, as before, so that NumPy answers or raises its own exception with its own message. `likely` is never read.
 - **When a node is computed its shape becomes the real one,** as before. Nothing is substituted: each node that held a stand-in gets the shape of its value.
 - **An answer for a formula is not remembered for another.** The memory of plans keeps an answer for a mask's stand-in under a placeholder, since it holds for any length. An answer for `k + 2` may hold for that formula alone, so a call that brings a formula's stand-in is worked out each time.
@@ -228,11 +231,118 @@ The first is the design above. It gains only where half or more is selected and 
 | in scikit-learn, Matplotlib | 3, 1 | 2, 1 |
 | in the other six | 0 | 0 |
 
-Of the 159, 40 call a function or raise to a power other than two (`np.log`, `np.expm1`), which no kernel of the layer computes. 55 divide by a selection, `x[nonzero] / y[nonzero]`: the mask is there to keep the division from the zeros, which is the case the quicker loop cannot serve. 64 are arithmetic alone. And the thirty-nine programs the layer is measured on hold fourteen calls on a length that is not known, in 3,509.
+Of the 159, 40 call a function or raise to a power other than two (`np.log`, `np.expm1`), which no kernel of the layer computes. 55 divide by a selection, `x[nonzero] / y[nonzero]`: the mask is there to keep the division from the zeros, which is the case the quicker loop cannot serve. 64 are arithmetic alone. And the thirty-nine programs the layer is measured on hold fourteen calls on a length that is not known, in 3,514.
 
 **So it is not built.** The gain is at most 1.4x of one line, for half or more selected, on arrays past the cache, in a pattern that is rare where it was looked for, and the line loses a quarter where little is selected. No record is added to `laws.py`, since nothing of it is in the code. What would bring it back is a program whose time is in such lines.
 
-One thing of it is left to take, and is filed as [issue 402](https://github.com/sofeikov/hotkernels/issues/402): with the mask pending the line runs at 0.84x to 1.09x, and with the mask computed before, at 0.91x to 1.20x ([A masked expression today](#a-masked-expression-today)), because the expression is planned while its leaves have no length. Planning it after the selections are computed would close that.
+### The gap that is left
+
+One thing of it is left to take, and is filed as [issue 402](https://github.com/sofeikov/hotkernels/issues/402). The same line is slower when its mask is pending than when the mask was computed before the line was written. From [A masked expression today](#a-masked-expression-today), against NumPy without the layer:
+
+| Selected | Mask computed before | Mask pending | What the pending mask costs |
+|---|---|---|---|
+| 10% | 3.18 ms, 0.98x | 3.68 ms, 0.84x | 0.50 ms |
+| 50% | 5.96 ms, 0.91x | 6.42 ms, 0.85x | 0.46 ms |
+| 90% | 6.63 ms, 1.20x | 7.29 ms, 1.09x | 0.66 ms |
+
+**Why.** A computation is planned once, before its first node is computed (`evaluate.compute` asks `planner(todo)` and then walks the nodes). With the mask pending, the three selections have a stand-in for a length when that plan is made, and the reader of expressions passes over a node whose shape is not known (`read_expression` of `_core.c`, `_Finder.expression` of `fuse.py`). So the arithmetic after the selections is computed call by call, with a temporary for each. With the mask computed before, the selections have their lengths when the line is planned, and the arithmetic is one fused expression.
+
+**What would close it.** Plan again once the selections of a computation have their values: the nodes that read them have real shapes from then on. The plan is made by `fuse.plan` in Python and walked by the loop of the C core (`run_nodes`), which takes the plan's groups and inner nodes when it starts, so a second plan in the middle of a walk changes both.
+
+**Why it is parked.** It is half a millisecond of a line of three to seven, in a pattern the thirty-nine programs hold fourteen calls of in 3,514. The formulas of the part that is built do not close it either: they say that the three selections have one length, which is what the plan would need to fuse them before the mask is computed, but a fused loop over a length that is not known needs the kernel [What was found](#what-was-found) measured, and that is not built.
+
+## Arrays side by side, summed along the new axis
+
+Built. This part is not about a length that is not known. It came out of the same tool, by another column of it.
+
+### How it was found
+
+[`shadow.py`](../prototypes/lazy/programs/shadow.py) lists the calls the layer does not defer. A call that is not deferred ends whatever expression its operands were, and fusion cannot reach across it. So each function of that list was timed in the thirty-nine programs run eagerly with plain NumPy at the large size, on an Apple M1 Pro, to see which costs enough to matter and what reads its result:
+
+| Program | The call | Its share of the program | What reads the result |
+|---|---|---|---|
+| `sklearn_metrics` | `np.unique` | 26% | Not arithmetic |
+| `trimesh_mesh` | `np.unique` | 20% | Not arithmetic |
+| `salib_sobol` | `np.ptp` | 9.6%, 32 ms | A division by it: one value for a column |
+| `perlin_noise` | `np.dstack` | 6.6%, 73 ms in 25 calls | A product, then a sum along the new axis |
+| `speech_mfcc` | `np.tile` | 4.4% | An index |
+| `mpl_hillshade` | `np.gradient` | 4.2% | Arithmetic, on what a stencil would give |
+| `dlfs_convnet` | `np.pad` | 1.6% | A loop of slices |
+| Any | `np.concatenate` | 1.2% at most | |
+
+`np.unique`, `np.histogram`, `np.interp` and `np.bincount` are not operations on elements in place and are no part of an expression. `np.dstack` is the one whose result is read by arithmetic the layer already fuses, and the stack is then written only to be read once.
+
+### The line
+
+perlin-numpy writes the dot product of two two-vectors at each pixel as
+
+```python
+n10 = np.sum(np.dstack((grid[:,:,0]-1, grid[:,:,1])) * g10, 2)
+```
+
+four times an octave. `np.dstack` writes its arrays side by side into a new array of `(rows, columns, 2)`, the product writes another, and the sum reads it. The layer made the sum and the product one pass since [a sum along a short last axis](lazy-codebases-findings.md#a-sum-along-a-short-last-axis) was built; the stack was NumPy's call, made at once.
+
+### The law
+
+`np.dstack((c0, c1, ...))[i, j, k]` is `ck[i, j]`: that is what the function is. So the product's element `[i, j, k]` is `ck[i, j] * g[i, j, k]`, one multiplication of the same two operands whether `ck[i, j]` is read from the stack or from `ck`. The order of the additions is that of `row-fold`: NumPy adds a row of two to seven from left to right, starting from 0.0.
+
+```
+np.sum(np.dstack((c0, c1)) * g, 2)[i, j] == (0.0 + c0[i, j] * g[i, j, 0]) + c1[i, j] * g[i, j, 1]
+```
+
+It is the record `stack-fold` of [`laws.py`](../prototypes/lazy/laws.py), held as the others are. Its conditions:
+
+- **Two to seven arrays,** each of float64 and of two dimensions. From eight NumPy adds in pairs, as for `row-fold`.
+- **Each array and the other side of the product are walked in C order.** NumPy lays out the stack, the product and the sum by how their operands lie, and a result laid out otherwise is another result to whatever reads it next. Arrays that are not, such as two transposes, are left to NumPy's three calls.
+- **The stack is read by the product alone,** and the program holds no lazy array of it. One that is read twice, or held, is computed as NumPy computes it, and the sum adds the product's rows as before.
+- **The product multiplies in the order written.** Of two NaNs with different bits a multiplication returns its first operand's, so `stack * g` and `g * stack` are two loops. On ARM64 a test holds both to NumPy. On x86-64 which of two NaNs a result has is not specified, for the layer's kernels as for NumPy's own loops ([kernels/README.md](../prototypes/lazy/kernels/README.md#what-is-not-specified)).
+- **A floating-point exception NumPy would report drops the pass,** as everywhere in the layer: the three calls are then NumPy's, which warn at the line or raise.
+
+It names no limit of its own, for the reason `row-fold` gives: the bound of two to seven is a condition of its truth.
+
+### What is built
+
+- **`np.dstack` of arrays of two dimensions and one shape is a node.** Its arrays arrive in one sequence, and a node reads its operands as its arguments, so the node calls `rules.stack_last`, which takes an argument for each array and makes NumPy's call. Its kind is `rules.STACK`, its shape the arrays' and then their count, its element type NumPy's for a probe of each. Arrays of other than two dimensions, where `np.dstack` adds a first axis, are NumPy's call, made at once, and so is anything but a tuple or a list.
+- **It waits under fusion.** With `fuse.enable()` a call no kernel could make is made at once whatever its size. `np.dstack` is now among the calls that wait.
+- **The planner looks through the product to the stack.** `fuse._stacked_side` finds a side of the product a sum along rows adds that is a pending stack; `_StackedRowSum` puts the stack and the product inside the sum's group; `_fused.stacked_row_sums` walks the arrays where they are, at any strides. The arrays themselves are computed before it, by whatever the layer computes them with: `grid[:,:,0] - 1` is one kernel call.
+- **`fuse.STACKED` switches it off,** and the tests run it both ways.
+
+**What the formulas add.** For lengths that are known the shape rule is a comparison of tuples and asks nothing of shaperules. For a length that is not known it is asked, as in the first part: `np.dstack((a[m], b[m]))` is a node of shape `(k, 3, 2)` because the two selections carry one name, and of two masks it is NumPy's call, which raises unless they select as many. shaperules' `stack` proved all five first-time questions of the programs, and the tool now holds it to the layer.
+
+### What it gives
+
+On an Apple M1 Pro. One line on arrays of 2,048 × 2,048, the quickest of nine runs, every way with NumPy's bits:
+
+| The line | NumPy | NumPy, `install()` | The layer, the law off | The layer |
+|---|---|---|---|---|
+| `np.sum(np.dstack((x, y)) * g, 2)` | 33.6 ms | 9.9 ms | 7.35 ms | 2.78 ms |
+| `np.sum(np.dstack((x - 1, y)) * g, 2)` | 35.1 ms | 11.2 ms | 8.62 ms | 4.85 ms |
+
+`x` and `y` are the two columns of one array of `(2048, 2048, 2)`, as the program has them, and `g` a slice of a larger one. The second line's `x - 1` is a kernel call of 1.7 ms and an array of its own, which the pass then reads.
+
+The program, `perlin_noise` of `codebases.py` at the large size, an image of 2,048 × 2,048 in five octaves, by `fusion_time`, the quickest of seven rounds, the ways timed in turn:
+
+| | NumPy | Eager under `install()` | Fused | Against NumPy | Against `install()` | New arrays written, the stacks counted |
+|---|---|---|---|---|---|---|
+| Before, `np.dstack` at once | 1,111.5 ms | 410.2 ms | 315.7 ms | 3.52x | 1.30x | 3,020 MB |
+| `np.dstack` a node, `stack-fold` | 1,150.8 ms | 442.0 ms | 250.3 ms | 4.60x | 1.77x | 1,678 MB |
+
+The fused run is 65 ms shorter: twenty stacks of 67 MB not written, and twenty products read from where their operands are. No other program of the thirty-nine calls `np.dstack`. It has not been measured on x86-64 ([issue 412](https://github.com/sofeikov/hotkernels/issues/412)).
+
+### What it does not take
+
+- **An expression in a column.** `x - 1` above is computed into an array before the pass. Computed inside it, the second line would be one loop; a prototype of that loop in C took 2.4 ms where the layer now takes 4.85. Fifteen of the program's twenty lines have such a column. Filed as [issue 412](https://github.com/sofeikov/hotkernels/issues/412).
+- **`np.stack(..., axis=-1)`, `np.column_stack`, `np.concatenate`.** The same law with other shapes. No program of the thirty-nine sums a product with one of them, so none is deferred.
+- **A sum of the stack with no product,** `np.sum(np.dstack((a, b)), 2)`, which is `(0.0 + a) + b`.
+- **A stack of selections.** It is a node, and the sum along its rows is NumPy's: fusion declines a length that is not known, here as everywhere.
+
+## What else was looked for
+
+Two more things were measured for this document, and neither is proposed.
+
+**Memory planned from shapes.** With every shape of a graph known before it is computed, the layer could hand a node the memory of an operand that nothing reads again, or one buffer for every temporary of a size ([issue 326](https://github.com/sofeikov/hotkernels/issues/326)). On the M1 Pro under macOS, `a + b` on float64 arrays of 0.25 MB to 32 MB into memory NumPy allocates for the call takes the same time as into memory held from the call before: 1.00x at every size. The system allocator returns the pages a freed array had, already mapped. Where a new array costs page faults is Linux with glibc, which is what issue 326 measured, and it is that machine's to decide.
+
+**The other calls made at once.** The table of [How it was found](#how-it-was-found) is all of them above 1% of a program. Beside `np.dstack`, `np.ptp` in `salib_sobol` is the only one arithmetic reads, and it gives one number for a column: deferring it would join two expressions that a reduction separates either way.
 
 ## Fusion before the run
 
@@ -284,6 +394,7 @@ Filed there, each with the figures above:
 
 - **The shadow is a tool and a test.** `prototypes/lazy/programs/shadow.py` prints the tables of [Every question, asked twice](#every-question-asked-twice). A test runs it at the small size on the programs of the corpus that need no library and fails on any answer of shaperules that differs from the layer's. It holds the two projects to each other on real programs, which neither's own tests do.
 - **Each call that became deferred is held to NumPy,** in [`tests/test_lazy_sizes.py`](../tests/test_lazy_sizes.py): the lines are run with the stand-in and with `numpy`, for masks that select nothing, one row, some and all, and the arrays and the exceptions compared.
+- **The stacked sum is held to NumPy's bits and layout,** in [`tests/test_lazy_fusion.py`](../tests/test_lazy_fusion.py): one to nine arrays side by side, on either side of the product, with NaNs, infinities and signed zeros among them; columns of a larger array, slices that step, results of the same computation and plain `ndarray`s; arrays out of C order, which are left to NumPy; two NaNs of different bits multiplied in both orders, on ARM64; an overflow, warned of at the line and raised; and the law switched off. `np.dstack` as a node is held in [`tests/test_lazy_prototype.py`](../tests/test_lazy_prototype.py), with a write into an array after it was stacked, and the record `stack-fold` by [`tests/test_lazy_laws.py`](../tests/test_lazy_laws.py).
 - **Sixty random programs** of views, new shapes, running totals and arithmetic on what a mask selected, each compared with NumPy after the gather.
 - **The random programs of `tests/test_lazy_building.py`,** which are written with and without the layer's memories and compared node by node, now meet formulas, and write each by its text with a place for each mask.
 
@@ -295,7 +406,8 @@ Filed there, each with the figures above:
 - **A forgotten formula leaves a length, not nothing.** See [What is built](#what-is-built).
 - **A call NumPy's arithmetic refused for the size of its stand-ins is deferred.** A sum of two selections about 2**23 wide was made at once for some masks and not for others, because the product of the stand-in and the width passes NumPy's limit on sizes for some node numbers. The formula has no such limit. `tests/test_lazy_building.py` held the old answer and now holds the new one.
 - **The second part was measured before it was built, and is not built.** The design left it open whether programs exist that it serves. [What was found](#what-was-found) answers that, with what a prototype of it gains.
-- **The figures of this document were taken again with the tool,** in Python without the C core. They are a little larger than those the requirements filed in shaperules quote, which came from one run of thirty-seven programs.
+- **A second part was built that the design did not have.** [Arrays side by side, summed along the new axis](#arrays-side-by-side-summed-along-the-new-axis) came from the tool's list of calls that are not deferred, after the masked expression was measured and set aside. It needs shaperules only for a stack of selections.
+- **The figures of this document were taken again with the tool,** in Python without the C core. They are a little larger than those the requirements filed in shaperules quote, which came from one run of thirty-seven programs, and were taken once more when `np.dstack` became a node.
 
 ## Open
 
