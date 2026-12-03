@@ -42,10 +42,14 @@
 #include <numpy/arrayobject.h>
 /* And the structure of a ufunc, for the number of inputs it takes. */
 #include <numpy/ufuncobject.h>
+/* The value a NumPy scalar holds, and the processor's floating-point flags, for a call made by its loop. */
+#include <numpy/arrayscalars.h>
+#include <fenv.h>
+#include <string.h>
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 42
+#define CORE_VERSION 43
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
@@ -3712,6 +3716,265 @@ small_pending(PyObject *operand, int *strict)
     return value_of(operand, strict);
 }
 
+/* ---- A small call made by its loop (docs/lazy-replay-design.md, stage 1). Most of what NumPy's call of `a + b`
+ * on sixteen elements costs is NumPy finding the loop to run, the same loop on every turn of a program's loop. A
+ * ufunc keeps its loops in a table of its own with the element types each takes, and for operands that are all of
+ * one built-in type NumPy runs the first loop of the table whose inputs they can be given without loss. So for the
+ * ufuncs the layer names (`array.BY_LOOP`), on arrays of one type and one shape, the core finds that loop the same
+ * way and calls it on the operands' memory. The result has NumPy's bits because the loop is NumPy's, read from the
+ * table at each call: `hotkernels.install()` replaces loops in that table (`PyUFunc_ReplaceLoopBySignature`), so an
+ * installed kernel is what is called.
+ *
+ * The package does the same for a call that reaches a ufunc (`docs/ufunc-lane-design.md`), on float64 and float32
+ * and the whole-number types, in C order. Under `hotkernels.install()` this section therefore gains nothing on
+ * those: what it adds is complex128, which the package declines, and a column or another run of one dimension with
+ * a step, and it is what a later stage calls a loop through without making the ufunc's call at all. ---- */
+
+/* The ufuncs whose loop the core may call itself: `array.BY_LOOP`, or NULL for none. */
+static PyObject *loop_ufuncs = NULL;
+/* `np.square`, which is what NumPy's operator makes of `x ** 2` for a Python whole number 2; NULL for not given. */
+static PyObject *numpy_square = NULL;
+/* How many calls were made by their loop since the module was loaded: `loop_count()`. */
+static long long made_by_loop = 0;
+/* The element types a loop is called on, and NumPy's own `dtype` object for each: an array is taken only when its
+ * `dtype` is that object, which says native byte order and no metadata in one comparison. */
+enum { LOOP_FLOAT64, LOOP_COMPLEX128, LOOP_FLOAT32, LOOP_TYPES };
+static const int LOOP_TYPE_NUMBERS[LOOP_TYPES] = {NPY_DOUBLE, NPY_CDOUBLE, NPY_FLOAT};
+static PyArray_Descr *loop_dtypes[LOOP_TYPES];
+/* The largest whole number every double up to it holds exactly, 2 ** 53: a Python `int` beside an array is given
+ * to the loop as a double only when it is no larger, so that the conversion is NumPy's whatever its rounding. */
+#define EXACT_WHOLE 9007199254740992LL
+/* Where a ufunc's loop for one element type is in its table, as found once. */
+typedef struct {
+    PyObject *ufunc; /* Borrowed: `loop_ufuncs` holds it, and the table is emptied when that set is replaced. */
+    int type_number; /* NumPy's number of the operands' type. */
+    int place;       /* The loop's row in `PyUFuncObject.functions`, or -1 for a call that is NumPy's to make. */
+    int result;      /* NumPy's number of the result's type. */
+} LoopAnswer;
+#define LOOP_SLOT_BITS 9
+#define LOOP_SLOTS (1 << LOOP_SLOT_BITS)
+/* 2 ** 64 over the golden ratio, the multiplier of Fibonacci hashing: it spreads addresses that differ in a few
+ * bits over the high bits the slot is taken from. */
+#define LOOP_MIX 0x9E3779B97F4A7C15ULL
+/* How many slots are tried for an answer before the first is overwritten. */
+#define LOOP_PROBES 4
+static LoopAnswer loop_answers[LOOP_SLOTS];
+
+static PyObject *power_call;
+
+/* The row of a ufunc's table that NumPy runs for inputs all of one built-in type, or -1 when the core is not to
+ * call it: a ufunc that is not on the layer's list, one with more than two inputs or one output, one over
+ * sub-arrays, or a type the first fitting loop would cast. `*result` is set to the type of the loop's output.
+ *
+ * NumPy's own search (`PyUFunc_DefaultLegacyInnerLoopSelector` after the type resolver) is by the types it
+ * resolved, which for inputs of one type is that type for each input; walking the table for the first row every
+ * input can be cast to safely, and taking it only when no cast is needed, finds the same row and declines where a
+ * resolver would have promoted. */
+static int
+loop_place(PyUFuncObject *ufunc, int type_number, int *result)
+{
+    /* Ufunc objects sit a multiple of a page apart often enough that their low address bits collide, and two
+     * ufuncs of one statement sharing a slot would each be looked up afresh on every call: the address is mixed
+     * (Fibonacci hashing) and a few slots on from its place are tried before one is overwritten. */
+    size_t home = (size_t)((((uint64_t)(uintptr_t)ufunc + (uint64_t)type_number) * LOOP_MIX) >> (64 - LOOP_SLOT_BITS));
+    LoopAnswer *answer = &loop_answers[home];
+    for (int probe = 0; probe < LOOP_PROBES; probe++) {
+        LoopAnswer *tried = &loop_answers[(home + (size_t)probe) & (LOOP_SLOTS - 1)];
+        if (tried->ufunc == NULL || (tried->ufunc == (PyObject *)ufunc && tried->type_number == type_number)) {
+            answer = tried;
+            break;
+        }
+    }
+    if (answer->ufunc != (PyObject *)ufunc || answer->type_number != type_number) {
+        int place = -1, made = -1;
+        int listed = PySet_Contains(loop_ufuncs, (PyObject *)ufunc);
+        if (listed < 0) {
+            PyErr_Clear(); /* A callable that cannot be looked up is not on the list. */
+        }
+        if (listed == 1 && ufunc->nout == 1 && ufunc->nin >= 1 && ufunc->nin <= 2 && !ufunc->core_enabled
+            && ufunc->functions != NULL && ufunc->types != NULL) {
+            int operands = ufunc->nin + 1;
+            for (int row = 0; row < ufunc->ntypes; row++) {
+                const char *row_types = ufunc->types + row * operands;
+                int fits = 1, exact = 1;
+                for (int input = 0; input < ufunc->nin; input++) {
+                    fits = fits && PyArray_CanCastSafely(type_number, row_types[input]);
+                    exact = exact && row_types[input] == type_number;
+                }
+                if (fits) {
+                    if (exact) {
+                        place = row;
+                        made = row_types[ufunc->nin];
+                    }
+                    break; /* The first row that fits is NumPy's choice, whether or not it is the core's to call. */
+                }
+            }
+        }
+        answer->ufunc = (PyObject *)ufunc;
+        answer->type_number = type_number;
+        answer->place = place;
+        answer->result = made;
+    }
+    *result = answer->result;
+    return answer->place;
+}
+
+/* A number written beside an array, as the loop's type: one double, or two for a complex type. Returns 1 with
+ * `held` filled, or 0 for a number NumPy has to convert itself: one of another type than the arrays', a whole
+ * number a double does not hold exactly, anything beside float32, whose result NumPy decides from the value. */
+static int
+loop_number(PyObject *number, int type_number, double *held)
+{
+    held[1] = 0.0;
+    if (type_number == NPY_FLOAT) {
+        return 0;
+    }
+    if (PyFloat_CheckExact(number)) {
+        held[0] = PyFloat_AS_DOUBLE(number);
+        return 1;
+    }
+    if (PyLong_CheckExact(number)) {
+        int overflow = 0;
+        long long whole = PyLong_AsLongLongAndOverflow(number, &overflow);
+        if (overflow != 0 || whole > EXACT_WHOLE || whole < -EXACT_WHOLE) {
+            return 0;
+        }
+        held[0] = (double)whole;
+        return 1;
+    }
+    if (Py_TYPE(number) == &PyDoubleArrType_Type) {
+        held[0] = PyArrayScalar_VAL(number, Double);
+        return 1;
+    }
+    if (type_number == NPY_CDOUBLE && PyComplex_CheckExact(number)) {
+        held[0] = PyComplex_RealAsDouble(number);
+        held[1] = PyComplex_ImagAsDouble(number);
+        return 1;
+    }
+    if (type_number == NPY_CDOUBLE && Py_TYPE(number) == &PyCDoubleArrType_Type) {
+        memcpy(held, &PyArrayScalar_VAL(number, CDouble), 2 * sizeof(double));
+        return 1;
+    }
+    return 0;
+}
+
+/* A small element-by-element call made by the loop NumPy would run for it. `values` are the operands as
+ * `ufunc_on` settled them: `ndarray`s and numbers. Taken when the callable is a ufunc of `loop_ufuncs`, or
+ * `operator.pow` with the Python whole number 2, which NumPy's operator makes as `np.square`; every array is
+ * C-contiguous and aligned, of one of the three types with NumPy's own `dtype` object, of one shape with a
+ * dimension, each either in C order or of one dimension with whatever step; and at most one operand is a number
+ * the loop's type holds (`loop_number`). Those are the operands NumPy walks as one run, calling the loop once with
+ * the count of elements, each array's step, and a step of zero for a number, into new memory in C order: which is
+ * what is done here.
+ *
+ * The processor's floating-point flags are cleared before the loop and read after. With overflow, division by
+ * zero, an invalid operation or underflow raised, the result is dropped and the call is NumPy's to make again:
+ * the warning or the error, its words and its line are then NumPy's, under whatever `np.errstate` is in effect.
+ *
+ * Returns the new array, `Miss` for a call that is NumPy's to make, or NULL when memory ran out. */
+static PyObject *
+made_by_its_loop(PyObject *callable, PyObject *const *values, Py_ssize_t count)
+{
+    if (loop_ufuncs == NULL) {
+        return Miss;
+    }
+    PyUFuncObject *ufunc;
+    if (Py_TYPE(callable) == Ufunc) {
+        ufunc = (PyUFuncObject *)callable;
+    } else if (callable == power_call && power_call != NULL && numpy_square != NULL && count == 2
+               && PyLong_CheckExact(values[1]) && Py_TYPE(values[0]) == Ndarray) {
+        int overflow = 0;
+        if (PyLong_AsLongAndOverflow(values[1], &overflow) != 2 || overflow != 0) {
+            return Miss;
+        }
+        ufunc = (PyUFuncObject *)numpy_square;
+        count = 1;
+    } else {
+        return Miss;
+    }
+    if (ufunc->nin != count) {
+        return Miss;
+    }
+    PyArrayObject *first = NULL;
+    int type_number = -1, numbers = 0;
+    for (Py_ssize_t place = 0; place < count; place++) {
+        if (Py_TYPE(values[place]) != Ndarray) {
+            numbers++;
+            continue;
+        }
+        PyArrayObject *array = (PyArrayObject *)values[place];
+        /* One run of elements a fixed step apart: memory in C order, or one dimension with any step, which is a
+         * column of a matrix or every other element of a row. NumPy calls the loop once for either. */
+        if (!PyArray_CHKFLAGS(array, NPY_ARRAY_ALIGNED)
+            || !(PyArray_CHKFLAGS(array, NPY_ARRAY_C_CONTIGUOUS) || PyArray_NDIM(array) == 1)) {
+            return Miss;
+        }
+        if (first == NULL) {
+            for (int each = 0; each < LOOP_TYPES; each++) {
+                if (PyArray_DESCR(array) == loop_dtypes[each]) {
+                    type_number = LOOP_TYPE_NUMBERS[each];
+                }
+            }
+            if (type_number < 0 || PyArray_NDIM(array) < 1 || PyArray_SIZE(array) < 1) {
+                return Miss;
+            }
+            first = array;
+        } else if (PyArray_DESCR(array) != PyArray_DESCR(first) || PyArray_NDIM(array) != PyArray_NDIM(first)
+                   || memcmp(PyArray_DIMS(array), PyArray_DIMS(first), (size_t)PyArray_NDIM(first) * sizeof(npy_intp)) != 0) {
+            return Miss;
+        }
+    }
+    if (first == NULL || numbers > 1) {
+        return Miss;
+    }
+    double number[2];
+    for (Py_ssize_t place = 0; place < count; place++) {
+        if (Py_TYPE(values[place]) != Ndarray && !loop_number(values[place], type_number, number)) {
+            return Miss;
+        }
+    }
+    int result_type;
+    int row = loop_place(ufunc, type_number, &result_type);
+    if (row < 0) {
+        return Miss;
+    }
+    PyArray_Descr *result_dtype = PyArray_DescrFromType(result_type);
+    if (result_dtype == NULL) {
+        return NULL;
+    }
+    /* Steals the reference to `result_dtype`. */
+    PyArrayObject *made = (PyArrayObject *)PyArray_NewFromDescr(&PyArray_Type, result_dtype, PyArray_NDIM(first),
+                                                                PyArray_DIMS(first), NULL, NULL, 0, NULL);
+    if (made == NULL) {
+        return NULL;
+    }
+    /* What a loop is given: where each operand starts, inputs first; how many elements; the bytes from one
+     * element of each operand to the next. */
+    char *starts[3];
+    npy_intp steps[3], elements = PyArray_SIZE(first);
+    for (Py_ssize_t place = 0; place < count; place++) {
+        if (Py_TYPE(values[place]) == Ndarray) {
+            PyArrayObject *array = (PyArrayObject *)values[place];
+            starts[place] = PyArray_BYTES(array);
+            steps[place] = PyArray_NDIM(array) == 1 ? PyArray_STRIDES(array)[0] : PyArray_ITEMSIZE(array);
+        } else {
+            starts[place] = (char *)number;
+            steps[place] = 0;
+        }
+    }
+    starts[count] = PyArray_BYTES(made);
+    steps[count] = PyArray_ITEMSIZE(made);
+    feclearexcept(FE_ALL_EXCEPT);
+    ufunc->functions[row](starts, &elements, steps, ufunc->data != NULL ? ufunc->data[row] : NULL);
+    if (fetestexcept(FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INVALID)) {
+        feclearexcept(FE_ALL_EXCEPT);
+        Py_DECREF(made);
+        return Miss;
+    }
+    made_by_loop++;
+    return (PyObject *)made;
+}
+
 /* A ufunc called now on operands that have their values (`small_limit`): NumPy's own call, with no rule asked
  * and nothing made but the lazy array that holds the result. Taken when every operand is a lazy array with a value,
  * or a small one still pending, which is computed first (`small_pending`), or a plain `ndarray`, or a Python
@@ -3810,7 +4073,10 @@ ufunc_on(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int opera
             }
         }
     }
-    PyObject *value = PyObject_Vectorcall(ufunc, values, (size_t)count, NULL);
+    PyObject *value = large ? Miss : made_by_its_loop(ufunc, values, count);
+    if (value == Miss) {
+        value = PyObject_Vectorcall(ufunc, values, (size_t)count, NULL);
+    }
     if (value == NULL) {
         result = NULL;
         goto done;
@@ -6952,6 +7218,28 @@ module_fusible(PyObject *module, PyObject *const *args, Py_ssize_t count)
 
 /* `at_once_counts()`: (calls made at once because they were small, writes made at once in place), since the module
  * was loaded. */
+/* `by_loop(ufuncs, square)`: name the ufuncs whose loop the core calls itself on small arrays, with `np.square` for
+ * `x ** 2`; or None twice for none. What was found of a ufunc's table is forgotten. */
+static PyObject *
+module_by_loop(PyObject *module, PyObject *const *args, Py_ssize_t count)
+{
+    if (count != 2 || (args[0] != Py_None && (!PyFrozenSet_CheckExact(args[0]) || Py_TYPE(args[1]) != Ufunc))) {
+        PyErr_SetString(PyExc_TypeError, "by_loop(ufuncs, square) takes a frozenset of ufuncs and np.square, or None twice");
+        return NULL;
+    }
+    memset(loop_answers, 0, sizeof(loop_answers));
+    Py_XSETREF(loop_ufuncs, args[0] == Py_None ? NULL : Py_NewRef(args[0]));
+    Py_XSETREF(numpy_square, args[0] == Py_None ? NULL : Py_NewRef(args[1]));
+    Py_RETURN_NONE;
+}
+
+/* `loop_count()`: how many calls were made by their loop since the module was loaded. */
+static PyObject *
+module_loop_count(PyObject *module, PyObject *ignored)
+{
+    return PyLong_FromLongLong(made_by_loop);
+}
+
 static PyObject *
 module_at_once_counts(PyObject *module, PyObject *ignored)
 {
@@ -7440,6 +7728,9 @@ static PyMethodDef methods[] = {
     {"fusible", (PyCFunction)(void (*)(void))module_fusible, METH_FASTCALL,
      "Name the callables a kernel can make and their element type: a large call that is none of them is made at once."},
     {"at_once_counts", module_at_once_counts, METH_NOARGS, "(calls, writes) made at once since the module was loaded."},
+    {"by_loop", (PyCFunction)(void (*)(void))module_by_loop, METH_FASTCALL,
+     "Name the ufuncs whose loop the core calls itself on small arrays, and np.square; None twice for none."},
+    {"loop_count", module_loop_count, METH_NOARGS, "Calls made by their loop since the module was loaded."},
     {"lent_count", module_lent_count, METH_NOARGS, "Calls that wrote into an operand's memory since the module was loaded."},
     {"small_reads", module_small_reads, METH_O,
      "Be told the function that computes a lazy array's node, for a small call that reads a pending one; None for none."},
@@ -7471,6 +7762,13 @@ PyInit__core(void)
     PyObject *module = PyModule_Create(&definition);
     if (module == NULL) {
         return NULL;
+    }
+    for (int each = 0; each < LOOP_TYPES; each++) {
+        loop_dtypes[each] = PyArray_DescrFromType(LOOP_TYPE_NUMBERS[each]); /* Kept for the life of the process. */
+        if (loop_dtypes[each] == NULL) {
+            Py_DECREF(module);
+            return NULL;
+        }
     }
     Miss = PyObject_CallNoArgs((PyObject *)&PyBaseObject_Type);
     zero = PyLong_FromLong(0);
