@@ -8,7 +8,7 @@ It is written for someone who has used NumPy for years, is comfortable with the 
 - **The gains come from four ideas**, not from cleverness with instructions: do several elements per step, keep steps independent of each other, never let a branch depend on the data, and respect the caches. [Chapter 2]([[ root ]]report/machine/).
 - **Correctness is decided by a program.** A judge compares each kernel with NumPy on thousands of generated inputs (18,081 for `argmax`), with every buffer placed against memory the process may not touch, and decides with a bootstrap test whether a change made it faster. [Chapter 3]([[ root ]]report/judge/).
 - **The kernels were written by coding agents in a loop** against that judge: [[ data.attempts.total ]] logged attempts across 70 kernels, of which [[ data.attempts.kept ]] were kept and [[ data.attempts.reverted ]] thrown away. [Chapter 4]([[ root ]]report/loop/).
-- **Assembly beat the compiler for 56 of the 68 kernels on ARM64 and 50 on x86-64**; the others ship as their C. On the M1 Pro all 44 kernels measured there beat NumPy at every size measured. [Chapters 5]([[ root ]]report/selection/) and [6]([[ root ]]report/arithmetic/).
+- **Assembly beat the compiler for 58 of the 70 kernels on ARM64 and 57 on x86-64**; the others ship as their C. On the M1 Pro all 44 kernels measured there beat NumPy at every size measured. [Chapters 5]([[ root ]]report/selection/) and [6]([[ root ]]report/arithmetic/).
 - **They reach unmodified code** by changing a handful of function pointers inside NumPy. A call no kernel takes costs about a nanosecond more. [Chapter 7]([[ root ]]report/delivery/).
 - **Several results are narrower than their headline**, and the judge has blind spots. [Chapter 8]([[ root ]]report/results/).
 - **Every kernel exists for x86-64 with AVX2 as well**, written against the same specs and the same judge. On an Intel Core i5-14600KF NumPy already has vector loops for `argmax`, `clip` and `astype`, so those gain less; where NumPy is still scalar the gains are of the same kind as on ARM64. [Chapter 9]([[ root ]]report/x86-64/).
@@ -28,7 +28,7 @@ flowchart TD
   kernels["<b>68 kernels</b><br/>ARM64 NEON and x86-64 AVX2,<br/>assembly where it beats the C"]
   fused["<b>81 fused kernels</b><br/>the lazy layer's prototype,<br/>not in the package"]
   binding["<b>Binding</b><br/>seven kinds of hook, into NumPy and bottleneck"]
-  check["<b>Delivery check</b><br/>664,297 calls with and without,<br/>plus NumPy's own test suite"]
+  check["<b>Delivery check</b><br/>673,761 calls with and without,<br/>plus NumPy's own test suite"]
   user["<b>Your code</b><br/>import hotkernels; hotkernels.install()"]
 
   survey -->|"shortlist: where NumPy is behind"| spec
