@@ -9,8 +9,8 @@ The layer works out the shape and element type of every call it defers. It does 
 - **shaperules agrees with the layer wherever it has a rule.** Thirty-nine programs were run with every first-time question of `rules._plan` also asked of shaperules 0.5.1: 3,089 shapes and 3,048 element types, and no disagreement. See [What was measured](#what-was-measured).
 - **It is not proposed in place of the probe and the ghost.** A question costs 1.4 to 5.8 µs there and 0.3 to 0.8 µs by the layer's present route, and all the first-time questions of the thirty-nine programs together cost 30 ms. There is nothing to gain and something to lose. See [What is not proposed](#what-is-not-proposed).
 - **What it has and NumPy has not is a size that is not an integer.** NumPy answers for the shapes it is handed. shaperules answers for `k`, `3*k` and `n - k`, and says whether the answer holds for every value of the names.
-- **Built: a length that is not known has a formula.** It was an integer stand-in that could not be multiplied and could not occur twice in a shape. Now `x[mask].ravel()`, a reshape with `-1`, a running total of every element and a table of two selections are deferred, with NumPy's result for any number selected. shaperules is asked only for the calls the present rules give up on, which are few, so its speed does not matter. Fusion still declines such shapes; that is the next part. See [A length that is not known is a name](#a-length-that-is-not-known-has-a-formula).
-- **Then, if programs are found that need it: an expression on what one mask selected is fused.** `a[m] * 0.5 + b[m] * c[m]` with the mask pending runs at 0.84x to 1.09x of NumPy today. The names prove that the three selections have one length, which is the condition a kernel needs. Whether it gains is not known; the measurements here bound it loosely. See [An expression on what a mask selected](#an-expression-on-what-a-mask-selected).
+- **Built: a length that is not known has a formula.** It was an integer stand-in that could not be multiplied and could not occur twice in a shape. Now `x[mask].ravel()`, a reshape with `-1`, a running total of every element and a table of two selections are deferred, with NumPy's result for any number selected. shaperules is asked only for the calls the present rules give up on, which are few, so its speed does not matter. Fusion still declines such shapes, and that stays so. See [A length that is not known is a name](#a-length-that-is-not-known-has-a-formula).
+- **Measured and not built: fusing an expression on what one mask selected.** The names prove that the selections have one length, which is the condition a kernel needs. But half or more of such an expression's time is the selections, which the package's kernel already makes; a prototype in C that packs inside the block ran at 0.75x to 1.38x of NumPy with the package installed; and the pattern is 159 expressions in 2,585 files of thirteen libraries. See [An expression on what a mask selected](#an-expression-on-what-a-mask-selected).
 - **Designed and not built: what a program will fuse to, found without running it.** With the shapes of a function's arguments given as formulas, the layer's own graph can be written with no values in it and read by the reader of expressions. See [Fusion before the run](#fusion-before-the-run).
 - **Waiting on shaperules: the layout of a pending array.** The layer guesses it today. See [Layout at plan time](#layout-at-plan-time).
 - **The kernels of the package gain nothing from this.** A hook is handed arrays that exist; a branch on `n` costs less than any proof.
@@ -159,7 +159,7 @@ shaperules is pure Python and installs nothing else. It is in the `dev` group of
 
 ## An expression on what a mask selected
 
-This part is not built, and is built only if programs are found that it serves ([Open](#open)).
+This part was designed, then measured, and is not built: [What was found](#what-was-found).
 
 ### The law
 
@@ -189,6 +189,50 @@ What this saves is the three arrays of `k` elements that NumPy writes and reads 
 ### The limit
 
 It is a law that changes the passes over memory, so by the rule of [lazy-laws-design.md](lazy-laws-design.md#limits) its record names a limit, found by measurement: the number of leaves, the size, and perhaps the share selected, below which the layer leaves the expression to NumPy. The table above suggests the gain grows with the share selected. If no limit makes it faster on the programs it applies to, the record stays in `laws.py` as true and not applied, as seven do now.
+
+### What was found
+
+Three things were measured before building it, on an Apple M1 Pro. Each is against it.
+
+**Where the time is.** `a[m] * 0.5 + b[m] * c[m]` at 4,000,000 elements with `hotkernels.install()` in effect, as the layer runs, quickest of nine runs:
+
+| Selected | The whole line | Three selections | The arithmetic | The arithmetic fused | The line with its arithmetic fused |
+|---|---|---|---|---|---|
+| 10% | 3.09 ms | 2.65 ms | 0.36 ms | 0.40 ms | 0.99x |
+| 50% | 5.38 ms | 4.05 ms | 2.11 ms | 1.75 ms | 1.06x |
+| 90% | 8.10 ms | 4.09 ms | 3.73 ms | 3.33 ms | 1.05x |
+
+Half to six sevenths of the line is the three selections, which the package's kernel for `x[mask]` makes: plain NumPy takes 20.7, 59.2 and 26.5 ms for the same line. Fusing what comes after them is worth at most 6% of the line. To gain more, a kernel has to select faster than three calls of that kernel do.
+
+**A prototype that does.** Two loops in C, built with `clang -O3`, each a block of 4,096 elements at a time, each with NumPy's bits, against NumPy with the package installed:
+
+| Selected | Pack the three leaves in one walk of the mask, then compute | Compute every element, keep the selected |
+|---|---|---|
+| 10%, 4,000,000 elements | 0.75x | 0.75x |
+| 50% | 1.22x | 1.31x |
+| 90% | 1.38x | 2.00x |
+| 10%, 100,000 elements | 0.54x | 0.60x |
+| 50% | 0.98x | 1.18x |
+| 90% | 1.07x | 1.63x |
+
+The first is the design above. It gains only where half or more is selected and the arrays are past the cache, and loses below that, where the package's kernel skips what a sparse mask leaves out. The second is quicker and is not the layer's to use as it stands: it computes the elements the mask leaves out, and their floating-point exceptions are not the program's. A kernel written by hand would do better than the compiler's loop at packing; the selections' share of the line says by how much at most.
+
+**How often it is written.** Every Python file outside the tests of thirteen installed libraries (NumPy, SciPy, pandas, Matplotlib, scikit-image, scikit-learn, Astropy, pvlib, trimesh, SALib, prysm, empyrical, python_speech_features) was read for an arithmetic expression with two or more different arrays indexed by one mask: a name assigned from a comparison or a logical operation in the same function, a name with "mask" in it, or a comparison written in the index.
+
+| | Expressions | Files |
+|---|---|---|
+| Read | | 2,585 |
+| Found | 159 | 47 |
+| in SciPy | 108 | 28 |
+| in Astropy, trimesh, pvlib, scikit-image | 14, 13, 11, 9 | 4, 4, 2, 6 |
+| in scikit-learn, Matplotlib | 3, 1 | 2, 1 |
+| in the other six | 0 | 0 |
+
+Of the 159, 40 call a function or raise to a power other than two (`np.log`, `np.expm1`), which no kernel of the layer computes. 55 divide by a selection, `x[nonzero] / y[nonzero]`: the mask is there to keep the division from the zeros, which is the case the quicker loop cannot serve. 64 are arithmetic alone. And the thirty-nine programs the layer is measured on hold fourteen calls on a length that is not known, in 3,509.
+
+**So it is not built.** The gain is at most 1.4x of one line, for half or more selected, on arrays past the cache, in a pattern that is rare where it was looked for, and the line loses a quarter where little is selected. No record is added to `laws.py`, since nothing of it is in the code. What would bring it back is a program whose time is in such lines.
+
+One thing of it is left to take, and is filed as [issue 402](https://github.com/sofeikov/hotkernels/issues/402): with the mask pending the line runs at 0.84x to 1.09x, and with the mask computed before, at 0.91x to 1.20x ([A masked expression today](#a-masked-expression-today)), because the expression is planned while its leaves have no length. Planning it after the selections are computed would close that.
 
 ## Fusion before the run
 
@@ -242,7 +286,6 @@ Filed there, each with the figures above:
 - **Each call that became deferred is held to NumPy,** in [`tests/test_lazy_sizes.py`](../tests/test_lazy_sizes.py): the lines are run with the stand-in and with `numpy`, for masks that select nothing, one row, some and all, and the arrays and the exceptions compared.
 - **Sixty random programs** of views, new shapes, running totals and arithmetic on what a mask selected, each compared with NumPy after the gather.
 - **The random programs of `tests/test_lazy_building.py`,** which are written with and without the layer's memories and compared node by node, now meet formulas, and write each by its text with a place for each mask.
-- **Not built yet:** the law of the masked expression as a record of `laws.py`, and its timing with `fusion_time` on programs added to the corpus for it.
 
 ## What changed in the building
 
@@ -251,13 +294,10 @@ Filed there, each with the figures above:
 - **A mask's name is made from its node number,** not with `sr.fresh`, so that the name of a stand-in can be written again from the integer alone, with no table for the masks.
 - **A forgotten formula leaves a length, not nothing.** See [What is built](#what-is-built).
 - **A call NumPy's arithmetic refused for the size of its stand-ins is deferred.** A sum of two selections about 2**23 wide was made at once for some masks and not for others, because the product of the stand-in and the width passes NumPy's limit on sizes for some node numbers. The formula has no such limit. `tests/test_lazy_building.py` held the old answer and now holds the new one.
+- **The second part was measured before it was built, and is not built.** The design left it open whether programs exist that it serves. [What was found](#what-was-found) answers that, with what a prototype of it gains.
 - **The figures of this document were taken again with the tool,** in Python without the C core. They are a little larger than those the requirements filed in shaperules quote, which came from one run of thirty-seven programs.
 
 ## Open
-
-> **Open.** Are there programs that compute on what a pending mask selected?
->
-> The thirty-nine programs have fourteen such calls in 3,509. Before the second part is built, programs that filter and then compute are looked for in the libraries `codebases.py` already draws on and added to the corpus. If none is found in code of other projects, the second part is not built and the first stands as the removal of those restrictions.
 
 > **Open.** Should `np.concatenate` be deferred?
 >
