@@ -1,65 +1,65 @@
-# Trace and replay in the lazy layer: what a small call costs, and what a loop can be
+# Loops on small arrays in the lazy layer: trace and replay, and what was built in its place
 
-This is a design for the prototype of the lazy layer ([lazy-design.md](lazy-design.md), [lazy-fusion-design.md](lazy-fusion-design.md), [`prototypes/lazy/`](../prototypes/lazy)). Nothing here is in the package, and nothing here is built yet: the stages below are built in pull requests stacked on this one, and each brings its figures back to this document.
+This is a design for the prototype of the lazy layer ([lazy-design.md](lazy-design.md), [lazy-fusion-design.md](lazy-fusion-design.md), [`prototypes/lazy/`](../prototypes/lazy)), and the account of building it. Nothing here is in the package. It was written as a proposal for trace and replay with the loop's index lifted, and built in pull requests stacked on it; the measurements taken on the way changed what was worth building, and [What changed in the building](#what-changed-in-the-building) says how.
 
-Fusion gains where a program is expressions on large arrays. Where a program is a loop on small arrays or on single elements, the fused run is behind the eager program with the same kernels, at 0.43x in the worst case ([lazy-fusion-design.md](lazy-fusion-design.md#small-arrays-the-graph-costs-more-than-the-program)). This design is about those programs. It asks what a small call costs and who is paid for it, and proposes three things in order: a small call made by the loop NumPy would run, without NumPy's way to it; small calls that wait on a tape and are replayed together, so that an intermediate nobody holds is never an array; and a number kept as a number. It then says what lifting a loop's index would take, and what it could give.
+Fusion gains where a program is expressions on large arrays. Where a program is a loop on small arrays or on single elements, the fused run was behind the eager program with the same kernels, at 0.48x in the worst case ([lazy-fusion-design.md](lazy-fusion-design.md#small-arrays-the-graph-costs-more-than-the-program)). This design is about those programs.
 
 ## Summary
 
-- **A program on small arrays writes no graph, so there is no graph to remember.** With fusion on, a call that gives fewer than 32,768 elements is made at once by the C core. What such a program is behind by is not the cost of writing nodes: it is NumPy's own call, which the layer makes for every operation, and a lazy array around each result. See [Where the time goes](#where-the-time-goes).
-- **NumPy's call on sixteen elements is 259 ns, of which the arithmetic is under 20.** About 145 ns is NumPy finding the loop to run and 80 ns is the new array. The interpreter's call into C is 20 ns. Those three are what any design can take from, in that order of difficulty.
-- **Stage 1: a small call is made by its loop.** For an element-by-element ufunc on arrays of one element type, the loop NumPy would run is in the ufunc's own table. The core finds it once and calls it on the operands' memory. The result has NumPy's bits because it is NumPy's loop, or the kernel `hotkernels.install()` put in its place. Measured on a throwaway module: 163 ns for NumPy's 259. See [A call made by its loop](#stage-1-a-call-made-by-its-loop).
-- **Stage 2: small calls wait on a tape and are replayed together.** The trace is a tape of steps, each one loop and where its operands are. It is replayed when a value is needed or a write is made. A result nobody holds by then was never an array: it is a buffer the next step reads. Estimated at 85 ns a step for today's 291. See [The tape](#stage-2-the-tape).
-- **Whatever the tape cannot do exactly, it gives back as nodes.** A step that raises a floating-point flag, a strict array, a recording: the steps not yet replayed become the nodes the layer would have written, with their lines and their error settings, and the layer's existing rules compute them. The tape adds no rule about a value, a warning or an error.
-- **Stage 3: a number is a number.** One element of a float64 array is held as a C double's worth of object, and arithmetic on two such numbers is the processor's, checked for the cases NumPy warns about. This is what a loop over single elements needs; the tape does nothing for it. See [Numbers](#stage-3-numbers).
-- **Lifting a loop's index into one C loop cannot be done from where the layer stands.** The interpreter runs the loop and calls the layer once for every operation of every turn; nothing the layer does when called makes the next call not happen. The floor is the interpreter's call, about 20 ns an operation. Past it the layer would have to run the loop itself, which means reading the function's source. What that would give is measured first and decided on the figure. See [Lifting the index](#lifting-the-index).
-- **Polyhedral compilation is not the next step, and may never be one.** It reorders a loop nest that is already compiled. The loss here is that the loop is interpreted. See [Related work](#related-work).
+- **A program on small arrays writes no graph, so there is no graph to remember.** With fusion on, a call that gives fewer than 32,768 elements is made at once by the C core. What such a program was behind by is not the cost of writing nodes: it is the layer's own way to NumPy's call for every operation, NumPy's way to its loop, and a lazy array around each result. See [Where the time goes](#where-the-time-goes).
+- **A trace has nothing to replay faster than the program already runs,** once each operation is cheap. What a tape of small calls could still take is the array made for a result nobody keeps: about 45 ns of a 140 ns call on 16 elements, and a tape would spend part of that on itself. It was not built. See [The tape](#the-tape-proposed-and-not-built).
+- **What was built is the operations themselves, made by the shortest road that is still NumPy's answer,** in three pull requests:
+  1. a small call of a ufunc made by the loop NumPy would run for it;
+  2. one element read and written by the core, arithmetic on two numbers in C, and a number that is known handed to the program as NumPy's own scalar;
+  3. a row taken as a view, updated in place by its loop, and left where it is when it is assigned to itself.
+- **The four loop programs went from between 0.48x and 0.78x of the eager program with the kernels to between 1.02x and 1.08x,** and `make_decision` from 0.72x to 1.13x. The recurrent network went from 0.84x to 0.91x, and the perceptron stayed at 0.83x. See [What it gave](#what-it-gave).
+- **Every road gives NumPy's bits, types, warnings and errors,** because each either calls NumPy's own loop or does one IEEE operation NumPy also does, and gives the call back to NumPy wherever NumPy might have something to say. 71 new tests hold them to that, with the package's kernels installed and without. One cost came with them: a number handed over as NumPy's scalar and written on the left of a lazy array, `s * row`, takes NumPy's long way round, 427 ns for 181.
+- **The package already makes a float64 call by its loop.** `hotkernels.install()` puts a road of its own in front of every ufunc ([ufunc-lane-design.md](ufunc-lane-design.md)), so the first of the three gains only where that road declines: complex128, and columns. The proposal's cost model was measured without the package installed, and was wrong by that much. See [What changed in the building](#what-changed-in-the-building).
+- **Lifting a loop's index into one C loop cannot be done from where the layer stands.** The interpreter runs the loop and calls the layer once for every operation of every turn. The Gauss-Seidel statement pair costs 57 ns a turn on a Python list of Python floats, with no NumPy at all, 281 ns through the layer and 312 ns in NumPy; a loop in C would take a few. See [Lifting the index](#lifting-the-index).
+- **Polyhedral compilation is not the next step.** It reorders a loop nest that is already compiled. The loss here was that each operation of an interpreted loop cost too much. See [Related work](#related-work).
 
 ## Where the time goes
 
 ### No graph on small arrays
 
-With `fuse.enable()`, "what is small is done as the program writes it" ([lazy-fusion-design.md](lazy-fusion-design.md#as-the-graph-is-built)): a call that gives fewer than 32,768 elements, on arrays that have their values, is NumPy's call, there and then, and its result is a lazy array that holds the value. No node is written, nothing is planned, and nothing is computed later. That was decided because a node costs about a microsecond through its life and NumPy's whole call on a hundred elements a third of one.
+With `fuse.enable()`, "what is small is done as the program writes it" ([lazy-fusion-design.md](lazy-fusion-design.md#as-the-graph-is-built)): a call that gives fewer than 32,768 elements, on arrays that have their values, is made there and then, and its result is a lazy array that holds the value. No node is written, nothing is planned, and nothing is computed later. That was decided because a node costs about a microsecond through its life and NumPy's whole call on a hundred elements a third of one.
 
 So the first idea one has for a loop, to remember the graph of its body and not write it again on the next turn, has nothing to work on. The fused run of `make_decision`, of the recurrent network or of the Gauss-Seidel stencil is the eager program with a lazy array around each value.
 
 ### What one small call is made of
 
-Timed on the Apple M1 Pro, a loop of 200,000 calls, the quickest of 7, on two float64 arrays of 16 elements. Other work ran on the machine (load averages of 14 to 18), so read the differences and not the last digit.
+Timed on the Apple M1 Pro, a loop of 200,000 calls, the quickest of 7, on float64 arrays of 16 elements, with load averages near 3. The loop itself, 11 ns a turn, is in every figure.
 
-| | ns a call |
-|---|---|
-| The interpreter calling a C function that does nothing | 20 |
-| The same, and a new array of 16 elements made and freed | 100 |
-| The same, and `add`'s float64 loop called on the two arrays, with the floating-point flags cleared before and read after | 163 |
-| `np.add(a, b)` | 259 |
-| `a + b` on two lazy arrays, today ([lazy-fusion-design.md](lazy-fusion-design.md#as-the-graph-is-built)) | 291 |
+| ns a call | NumPy, nothing installed | NumPy under `hotkernels.install()` | Lazy, the call NumPy's | Lazy, the call by its loop |
+|---|---|---|---|---|
+| `a + b` | 267 | 140 | 175 | 159 |
+| `a * 2.0` | 434 | 149 | 164 | 150 |
+| `(a + b) * a - b` | 831 | 420 | 551 | 489 |
+| `np.tanh(a)` | 292 | 205 | 272 | 261 |
+| `abs(z - s) ** 2`, complex128 | 1,000 | 848 | 973 | 490 |
 
-At 1,000 elements the direct call is 328 ns for NumPy's 497, and at 8,000 it is 1,657 ns for 1,901: the difference stays near 100 to 250 ns while the arithmetic grows, so what follows matters below a few thousand elements and not above.
+The two lazy columns are under `install()`. The first column was taken at a load of 6.
 
-- **About 145 ns of NumPy's call is the way to the loop:** parsing the arguments, finding the element types, choosing the loop, deciding how to walk the operands, reading the error settings. For two contiguous arrays of one type and one shape every one of those answers is the same on every turn of a loop.
-- **About 80 ns is the result:** an `ndarray` object and its memory, made and, for an intermediate, freed one call later.
-- **About 20 ns is the interpreter's call into C,** and under 20 ns is the arithmetic.
-- **The layer adds 15 to 116 ns to NumPy's call** ([what a call made at once costs](lazy-fusion-design.md#what-a-call-made-at-once-costs)), which is all that issue 310 could work on. It is the smaller part.
-
-A number costs less to begin with: NumPy reads `a[3]` in 48 ns and adds two of its scalars in 51 ns, against 79 ns and 98 ns on lazy arrays.
+- **Under `install()` NumPy's own call is already short.** The package's ufunc lane ([ufunc-lane-design.md](ufunc-lane-design.md)) takes a call of a ufunc on plain arrays of one shape, or an array and a number, up to 16,384 elements, and calls NumPy's inner loop itself: 140 ns for NumPy's 267. The layer is always run with the package installed, so 140 ns is what it is measured against.
+- **The lazy layer added about 35 ns to it,** for looking at the operands and for the lazy array around the result, and up to 130 ns on a statement of three operators.
+- **What is left in a call of 150 ns** was profiled on a sum of two rows of 38 elements: 40% is the new array for the result, 28% was the C library's two calls that clear and read the floating-point flags, 5% is the arithmetic, and the rest is the interpreter and the layer.
+- **The lane declines complex128 and anything not in C order.** A column of a matrix, `a[:, k]`, has a step between its elements, and went NumPy's long way.
 
 ### What the programs behind are made of
 
-Counted with every call a node, on the corpus's large size:
-
-| Program | A turn of its loop | Fused against the eager program with the kernels |
+| Program | A turn of its loop | Fused against the eager program with the kernels, before |
 |---|---|---|
-| `make_decision` | `np.argmin(abs(E[i] - symbols) ** 2)` and one element stored: three operations on 32 complex numbers, none of whose results the program holds; a reduction; two elements | 0.72x |
-| `char_rnn` | Matrix products, sums, `tanh` and `exp` on 100 to 10,000 elements, and in-place updates | 0.87x |
-| `perceptron` | Matrix products and arithmetic on 8,000 elements | 0.94x |
-| `seidel_2d` ([issue 298](https://github.com/sofeikov/hotkernels/issues/298)) | `A[i, j] += A[i, j - 1]; A[i, j] /= 9.0`: four elements read, two operators on numbers, two elements written | 0.43x to 0.48x |
-| `syrk` | A row scaled in place, then for each column a product of a number and a column added to the row | 0.59x to 0.61x |
-| `local_maxima` | One element compared with one neighbour, and a boolean written | 0.74x to 0.75x |
+| `make_decision` | `np.argmin(abs(E[i] - symbols) ** 2)` and one element stored: three operations on 32 complex numbers, a reduction, two elements | 0.72x |
+| `char_rnn` | Matrix products, sums, `tanh` and `exp` on 100 to 10,000 elements, and in-place updates | 0.84x |
+| `perceptron` | Matrix products and arithmetic on 8,000 elements | 0.82x |
+| `seidel_2d` ([issue 298](https://github.com/sofeikov/hotkernels/issues/298)) | `A[i, j] += A[i, j - 1]; A[i, j] /= 9.0`: four elements read, two operators on numbers, two elements written | 0.48x |
+| `syrk` | A row scaled in place, then for each column a product of a number and a column added to the row | 0.61x |
+| `local_maxima` | One element compared with one neighbour, and a boolean written | 0.78x |
+| `wdist` | A difference and a quotient of columns, a square, a sum and a square root | 0.72x |
 
-And at each corpus program's small size nine programs are behind the eager program with the kernels, at 0.72x to 0.94x ([lazy-fusion-design.md](lazy-fusion-design.md#small-sizes)), by the same cost.
+The last four are a collection of their own, [`prototypes/lazy/programs/loops.py`](../prototypes/lazy/programs/loops.py), written after the programs of issue 298: the first two after NPBench [[6]](#ref-6), the other two after numpy-benchmarks. The timing tools run them by name, or all four as `loops`.
 
-Three kinds of work are in that table: arithmetic on small arrays whose results are read once and dropped; arithmetic on numbers taken out of arrays; and calls that are not element by element (a matrix product, a reduction, a selection). The three stages are for the first, the first again, and the second. The third kind is left where it is.
+Three kinds of statement are in that table: arithmetic on small arrays, rows and columns; arithmetic on numbers taken out of arrays; and calls that are not element by element (a matrix product, a reduction, a selection). The three things built are for the first, the second, and the first again where it writes. The third kind is left where it is.
 
 ## What "trace and replay" means here
 
@@ -68,114 +68,124 @@ A tracing compiler [[1]](#ref-1) [[2]](#ref-2) watches a loop run once, records 
 - **The layer does not run the loop.** It is a library the interpreter calls. It sees `a + b` when the interpreter reaches it, and has no say over whether the interpreter reaches the next operation. A tracing compiler replaces the interpreter for the length of the trace; the layer cannot.
 - **The layer generates no code,** and this design does not change that. What it has in place of a compiler is loops that already exist: NumPy's own for each ufunc and element type, and the kernels of `hotkernels` where they are installed.
 
-What is left of the idea is what this design builds.
+What is left of the idea is three things.
 
-- **The trace** is the list of small calls the program made since the last time a value was needed, written down as loops and operands and not made. It is the tape of [stage 2](#stage-2-the-tape).
-- **Replay** is running that list, in order, by calling each loop.
-- **A guard** is what makes a remembered answer safe to use again. Stage 1's is the oldest kind there is, the inline cache [[3]](#ref-3): the answer to "which loop does this call run" is kept with the question's key, the ufunc and the element type of its operands, and CPython's own interpreter does the same for its bytecodes [[4]](#ref-4).
+- **The trace** would be the list of small calls the program made since the last time a value was needed, written down as loops and operands and not made: [the tape](#the-tape-proposed-and-not-built).
+- **Replay** would be running that list, in order, by calling each loop.
+- **A guard** is what makes a remembered answer safe to use again. The one that was built is the oldest kind there is, the inline cache [[3]](#ref-3): the answer to "which loop does this call run" is kept with the question's key, the ufunc and the element type of its operands, and CPython's own interpreter does the same for its bytecodes [[4]](#ref-4).
 
-## Stage 1: a call made by its loop
+## What was built
 
-### What is taken
+All of it is in the C core ([`_core.c`](../prototypes/lazy/_core.c)), is in effect only for calls made at once, and is switched on by `fuse.enable()`. Each part has a switch of its own for measuring: `fuse.CALL_LOOPS`, `fuse.QUICK_NUMBERS`, `fuse.BARE_NUMBERS`.
 
-A call the core would make at once today ([`ufunc_on`](../prototypes/lazy/_core.c)), when all of this holds:
+### A small call made by its loop
 
-| | |
-|---|---|
-| The callable | A ufunc on a list in the core, with one output: the arithmetic operators, the comparisons, `negative`, `absolute`, `square`, `sqrt`, `reciprocal`, `maximum`, `minimum`, `exp`, `log`, `tanh` and the others that are element by element. A ufunc not on the list is NumPy's call as before |
-| The operands | Arrays of one element type among float64, complex128 and float32, in native byte order, aligned, C-contiguous, of one shape with at least one dimension; and at most one number in place of an array: a Python `float`, a Python `int` a double holds exactly, a Python `complex` beside complex128, or a NumPy scalar of the arrays' type. A number beside float32 is left to NumPy, whose rule for it reads the value |
-| The result | Fewer than 32,768 elements, as for any call made at once |
-| The layer | Nothing observes it, as for the other quick roads |
+- **What is taken.** A ufunc of `array.BY_LOOP`, 62 element-by-element ufuncs of one output, and the operators that stand for them; `x ** 2` with the Python whole number 2, which NumPy's operator makes as `np.square`. Operands: arrays of one shape and one type, float64, complex128 or float32, each in C order or of one dimension with whatever step; and at most one number the loop's type holds exactly (a Python `float`, a whole number up to 2⁵³, NumPy's float64, a complex number beside complex128; nothing beside float32, whose result NumPy decides from the value).
+- **How the loop is found.** A ufunc keeps its loops in a table of its own with the element types each takes (`PyUFuncObject.functions` and `.types`). For inputs all of one built-in type NumPy runs the first row every input can be cast to safely; the core walks the table for that row and takes it only when no cast is needed, which declines where NumPy would have promoted. The row is remembered by ufunc and type. The function is read from the table at each call, so a kernel that `hotkernels.install()` put there (`PyUFunc_ReplaceLoopBySignature`) is what is called, and one put there later is too.
+- **How it is called.** As NumPy calls it for such operands: once, with the count of elements, each array's step, and a step of zero for a number, into a new array in C order.
+- **Floating-point exceptions.** The flags are read after the loop. If overflow, division by zero, an invalid operation or underflow is raised, the result is dropped and NumPy makes the call again: the warning or the error, its words and its line are then NumPy's, under whatever `np.errstate` is in effect. On ARM64 the flags are read from their register by one instruction, and are not cleared first: a flag something else left costs one call given to NumPy for nothing.
+- **What it gave.** Under `install()`, nothing on float64 in C order, where the package's lane was already doing it (159 ns for 175 through the layer, against the lane's own 140). On complex128, 490 ns for 973. On columns of 70 elements, `a[:, i] - a[:, j]` went from 612 ns to 476 ns, for NumPy's 484 ns.
 
-Everything else goes where it goes today.
+### Elements and numbers
 
-### How the loop is found, and why it is NumPy's answer
+- **An element is read by the core.** `a[i, j]` on a float64 or bool array, for an index of one Python whole number for each dimension, is an address worked out, a bounds check, and the element made into NumPy's scalar. A negative index counts from the end. Any other index, an index outside the array (which NumPy raises for), and any other element type are NumPy's.
+- **An element is written by the core.** `a[i, j] = v` the same way, for a float64 element and a float64, a Python `float` or a whole number a double holds; and for a bool element and NumPy's bool or Python's. The array must be writeable.
+- **Arithmetic on two numbers is C's.** `+`, `-`, `*`, `/` and the six comparisons on two doubles, one at least NumPy's float64, and `&`, `|`, `^` on two truth values. NumPy's scalar does the same one IEEE operation on the same two doubles, so the bits are its bits. NumPy also reports overflow, division by zero, an invalid operation and underflow, so a result that is not finite, or is smaller than the smallest normal number without being an exact zero, is left to NumPy's scalar, and so is a comparison with a NaN. That leaves a little more than it must, and never less.
+- **A number that is known is handed over as NumPy's scalar.** An element read, the result of arithmetic on numbers, and a float64 or bool that a call made at once gives (`x.sum()`, `x @ y`) reach the program as `np.float64` or `np.bool_`, not inside a lazy array. That is what the eager program has there. The number is known, so nothing can wait on it, and the next operator on it is NumPy's own, with no call of the layer's at all. A number of a strict array, which is to give no value before `gather()`, stays a lazy array; so does every number while a recording is made, which is told of each.
+- **Why that is right now and was not before.** Handing out an element as NumPy's scalar was tried and reverted ([lazy-fusion-design.md](lazy-fusion-design.md#what-a-call-made-at-once-costs)): it took the stencil from 0.43x to 0.56x and `make_decision` from 0.72x to 0.61x, because `E[i] - symbols`, a NumPy scalar's operator with a lazy array, goes NumPy's long way round through `__array_ufunc__`. Here only float64 and bool are handed over, so `make_decision`, whose elements are complex, is as it was; and with the elements read and written by the core the stencil goes to 1.08x and not 0.56x. The long way round is still there for a float64 beside a lazy array: on a row of 38 elements `s * row` with `s` handed over costs 427 ns, where it cost 181 ns with `s` in a lazy array and costs NumPy 179 ns; `row * s` is 162 ns either way, as is a Python `float` on either side. Of the 427 ns, a ufunc called on a NumPy scalar and an object whose `__array_ufunc__` returns at once takes 201 ns, and the scalar's operator 76 ns before it gets there; neither is the layer's. Every program measured gains more from the numbers than it loses there (the rank update's statement has such a product in it and went from 0.62x to 1.03x of NumPy's), and a program that writes the array first loses nothing. It is in [Open questions](#open-questions).
+- **`np.sqrt` of one number** that is not negative and is finite is the processor's square root, which is correctly rounded and so is NumPy's. A ufunc called through the stand-in on NumPy scalars alone is called as the eager program calls it, and its scalar result leaves as it is, without a call into Python to say so.
 
-A ufunc keeps its loops in a table of its own, with the element types each takes (`PyUFuncObject.functions` and `.types`). For operands that are all of one built-in type NumPy runs the first loop of the table whose inputs those operands can be given without loss, and the core finds it the same way: the first entry each input can be safely cast to, taken only if its inputs are then exactly the operands' type. If the first such entry would cast, the call is NumPy's. The answer is kept by ufunc and element type.
+### Rows
 
-- **It is the loop NumPy calls, at the address NumPy reads it from.** `hotkernels.install()` replaces loops through `PyUFunc_ReplaceLoopBySignature`, which writes into the same table ([`hook_loop.c`](../hotkernels/src/hotkernels/_binding/hook_loop.c)). The core reads the table at each call, so an installed kernel is what it calls, and `uninstall()` is seen at once. What is remembered is where in the table the loop is, not the loop.
-- **It is called as NumPy calls it for these operands.** For arrays NumPy can walk as one run it calls the loop once with the count of elements and each operand's step, and a step of zero for a number. The conditions above are the ones under which NumPy does that. The result is new memory in C order, as NumPy's is for operands in C order.
-- **A number is given as NumPy gives it:** converted to the loop's type and read with a step of zero. A Python `float` beside float64 or complex128 converts exactly.
+- **A view is made directly.** `a[i, 1:-1]`, `a[:n, k]`, `a[2:]`: an index of Python whole numbers and slices into a float64 or bool array. The core works out where the part starts, its lengths and its steps, and makes NumPy's view of it with NumPy's own constructor and the array as its base. What it leaves out is NumPy finding out what kind of index it was given. The view has the flags NumPy gives it, which a test compares one by one.
+- **A row is updated in place by its loop.** `row += other`, `row -= other`, `row *= s`, `row /= s`, on what the first road takes, with the row as first operand and as output. Taken only when the operand's memory is the row's own, element for element, or no part of it: NumPy copies an operand that overlaps the output in any other way, and that is left to it.
+- **What the loop raised is reported by NumPy's function.** Nothing can be made again once the row is written over, so the flags are cleared before the loop, read after, and given to `PyUFunc_GiveFloatingpointErrors` under the ufunc's name: a warning, an error or nothing, as `np.errstate` has it, with NumPy's words. The package's lane does the same ([ufunc-lane-design.md](ufunc-lane-design.md#what-changed-in-the-building)). It is in NumPy's C API from 2.0, which the core now needs.
+- **A row assigned to where it is copies nothing.** `a[i, 1:-1] += v` is three statements to the interpreter: take the row, update it, and assign it back to `a[i, 1:-1]`. The last is the row copied onto itself, which NumPy makes by way of a second array because the two overlap; the eager program pays for it too. The core sees that what is assigned is the very part the index names, the same memory laid out the same way, and does nothing.
 
-### Floating-point exceptions
+## What it gave
 
-The core clears the processor's flags before the loop and reads them after. If overflow, division by zero, an invalid operation or underflow is raised, the result is dropped and NumPy's call is made on the same operands: the warning or the error, its words and its line are NumPy's, under whatever `np.errstate` is in effect. That is what a fused kernel does already ([lazy-fusion-design.md](lazy-fusion-design.md#floating-point-exceptions)). A comparison of a NaN raises a flag NumPy does not report; it is computed twice and reported by neither.
+### Statements
 
-### What it should give
+Each statement in a loop of 200,000, the quickest of 7 loops, in ns a turn with the loop's own 11 ns in it, under `hotkernels.install()`, on the Apple M1 Pro at a load of 4.7. "Before" is the layer with the three switches off; the next three columns add a call by its loop, then elements, numbers and rows with a number still held in a lazy array, then the number handed over.
 
-163 ns for 259 on sixteen elements, before the lazy array: a small call that is today 12% dearer than NumPy's would be a quarter cheaper. `make_decision` has three such calls a turn of about 1,400 ns.
+| Statement | NumPy | Before | By its loop | Elements, numbers, rows | A number handed over | Against NumPy, before | now |
+|---|---|---|---|---|---|---|---|
+| `A[i, j]` | 65 | 106 | 110 | 72 | 60 | 0.62x | 1.09x |
+| `x + y`, two float64 numbers | 33 | 94 | 92 | 59 | 34 | 0.35x | 0.95x |
+| `x / 9.0` | 37 | 89 | 90 | 55 | 37 | 0.42x | 1.00x |
+| `x <= y` | 22 | 70 | 69 | 46 | 22 | 0.31x | 0.99x |
+| `A[i, j] = x` | 57 | 91 | 92 | 55 | 50 | 0.63x | 1.14x |
+| `A[i, j] += A[i, j - 1]` | 178 | 372 | 388 | 224 | 169 | 0.48x | 1.05x |
+| `A[i, j] /= 9.0` | 126 | 262 | 259 | 162 | 121 | 0.48x | 1.04x |
+| `D[pos]`, four dimensions, the index a tuple | 72 | 111 | 114 | 69 | 57 | 0.65x | 1.26x |
+| `R[pos] &= (D[nb] <= x)` | 187 | 392 | 398 | 208 | 131 | 0.48x | 1.42x |
+| `A[i - 1, :-2]`, a view of 38 elements | 99 | 139 | 141 | 119 | 118 | 0.71x | 0.84x |
+| `A[i - 1, :-2] + A[i - 1, 1:-1]` | 354 | 492 | 459 | 412 | 411 | 0.72x | 0.86x |
+| `A[i, 1:-1] += v` | 256 | 362 | 360 | 236 | 237 | 0.71x | 1.08x |
+| `C[i, :i + 1] *= 1.0` | 260 | 359 | 358 | 205 | 203 | 0.73x | 1.29x |
+| `C[i, :i + 1] += alpha * F[i, k] * F[:i + 1, k]` | 934 | 1,519 | 1,190 | 968 | 908 | 0.62x | 1.03x |
+| `W[:, i] - W[:, j]`, columns of 70 | 484 | 612 | 476 | 418 | 405 | 0.79x | 1.19x |
+| `np.sqrt((d ** 2).sum())`, 70 elements | 300 | 536 | 476 | 408 | 363 | 0.56x | 0.83x |
 
-## Stage 2: the tape
+- **A statement on numbers alone is now the eager program's,** within what a run moves by: there is no lazy array in it.
+- **The layer is ahead of NumPy where it skips something NumPy does:** the copy of a row onto itself, the long way to a column's loop, working out what kind of index a tuple of whole numbers is.
+- **It is behind on three:** making a view (NumPy's own constructor is most of the 118 ns, and the lazy array around the view the rest), a sum of two views, which is two of those, and the statement with a reduction in it, which is not made by its loop and costs the layer 63 ns more than NumPy.
 
-### What it is
+### Programs
 
-A call stage 1 would make is, with the tape, written down and not made.
+The fused run against the eager program under `hotkernels.install()`, at the large size, the quickest of 5 runs with the ways in turn, on the Apple M1 Pro. The columns are the stack: before, and after each of the three pull requests. The last was taken at a load of 4.6, the others at loads of 3 to 6.
 
-- **A step** is the loop's place in its ufunc's table, the element count, and where each operand is: an array that has its values, by a reference to the `ndarray`; a number, by its value; or the result of an earlier step, by that step's number.
-- **The result is a lazy array that holds a slot of the tape** where today it holds a value. Its shape and element type are known, as a lazy array's always are.
-- **The tape is one array of steps in the core,** a few hundred long. It is not a graph: a step has no object, and nothing but the handles the program holds refers into it.
+| Program | Before | A call by its loop | Elements and numbers | Rows | Against plain NumPy, at the end |
+|---|---|---|---|---|---|
+| `seidel_2d` | 0.48x | 0.49x | 1.05x | 1.08x | 1.09x |
+| `syrk` | 0.61x | 0.61x | 0.83x | 1.02x | 1.17x |
+| `local_maxima` | 0.78x | 0.78x | 1.09x | 1.08x | 1.07x |
+| `wdist` | 0.72x | 0.74x | 0.89x | 1.08x | 1.51x |
+| `make_decision` | 0.72x | 1.03x | 1.05x | 1.13x | 1.89x |
+| `char_rnn` | 0.84x | 0.87x | 0.87x | 0.91x | 1.03x |
+| `perceptron` | 0.82x | 0.78x | 0.83x | 0.83x | 1.24x |
 
-### When it is replayed
+- **The five programs that are loops of small operations are ahead of the eager program,** by 2% to 13%. That is not fusion: nothing is fused in them. It is the copy and the lookups the roads leave out.
+- **The recurrent network gained a little and the perceptron nothing.** Their time is in matrix products, reductions and `tanh` on a few thousand elements, where the layer adds a lazy array and a method call to each and no road here applies. The perceptron's 26.5 ms fused is all calls made at once, for the eager program's 22.0 ms; see [Open questions](#open-questions).
+- **In milliseconds:** the stencil 40.4 ms fused for 43.7 ms eager, the rank update 19.2 for 19.6, the maxima 91.5 for 98.5, the distances 4.08 for 4.41, `make_decision` 78.0 for 88.0.
 
-Before anything else happens. The tape is replayed, in order and to its end, when
+### The rest of the corpus
 
-- a value on it is needed, by anything: a call that is not a step, `float()`, an index, a truth test, `gather()`, a view;
-- **any write is made through the layer,** to any array, or any call is made that the layer does not know to be free of writes;
-- a lazy array that has its values is handed out as an `ndarray`;
-- the error settings change, a recording starts, or the tape is full.
+The 28 programs of the corpus were timed whole before and after, at the large size. Apart from the three above, none moved by more than a run does: the largest changes either way were the regression, 1.19x to 1.25x, and the horizontal diffusion, 2.13x to 2.08x, on runs taken at different loads. One program read as slower, the example at 0.96x for 1.21x; timed again with the three switches off and on in turn it is 0.96x either way, and the earlier 1.21x was one slow eager run. A program on large arrays makes few small calls, and the roads are not on its path.
 
-One function is the way to a lazy array's value in the core (`value_of`), and one property in Python (`LazyArray._cell`). Both replay the tape before they answer. So do the roads that write. The only code that reads memory with the tape not empty is a step being written down, and a step only reads.
+## The tape, proposed and not built
 
-- **So every write the program makes finds the memory as the eager program would have it,** and every step reads what the eager program would have read, with one exception that the layer already has: an `ndarray` the program holds, written directly and not through the layer, between a step being written and the tape being replayed ([what differs from NumPy](lazy-design.md#what-differs-from-numpy), the third point). Today that difference does not exist for small arrays under fusion, since they are computed on the line. With the tape it does, until the next replay. It is the price of this stage.
+### What it was to be
 
-### What is never an array
+A small call would be written down and not made: a step of a tape, holding the loop's place in its ufunc's table, the element count and where each operand is. The result would be a lazy array that holds a slot of the tape. The tape would be replayed, in order and to its end, before any value on it was needed, before any write made through the layer, and before the error settings changed. On replay a step's result would go to a new array if a lazy array still held its slot, and to a buffer of the tape's own if nothing did: `abs(E[i] - symbols) ** 2` is three steps whose first two results the interpreter drops at once, and no array would be made for them. A step that raised a floating-point flag, a strict array or a recording would turn the steps not yet replayed into the nodes the layer would have written, for its existing rules to compute.
 
-When the tape is replayed, each step's result goes to one of two places.
+### Why it was not built
 
-- **A new array,** if a lazy array still holds the slot. The array is the lazy array's value from then on, exactly as if the call had been made at once.
-- **A buffer of the tape's own,** if nothing does. `abs(E[i] - symbols) ** 2` is three steps whose first two results the interpreter dropped as soon as the next step was written: they are read once, from the buffer, and no `ndarray` is made for them.
-
-A slot is a small object the lazy array refers to and the tape refers to. Whether anything holds it is its count of references, which CPython keeps exactly. A count that is too high costs an array and never a value.
-
-### What the tape gives back
-
-The tape is the quick road of something the layer already defines: a deferred call is a node ([lazy-design.md](lazy-design.md#the-node)), and the node's rules say what its value, its warning, its error and its line are. Wherever the tape cannot be sure it is giving exactly that, the steps not yet replayed are made into those nodes, and the layer goes on as if it had written them in the first place.
-
-- **A step that raises a floating-point flag.** Its result is dropped, and it and every step after it become nodes, with the line each was written on and the error settings each was written under. `evaluate` computes them when they are needed: the warning names the line that wrote the operation, an error under `np.errstate(over="raise")` is raised by the gather that needs it and stays raised, and a later step that reads a failed one fails with it. All of that is `evaluate`'s today.
-- **A strict array, a recording, a tool that meters calls.** The same.
-
-For that the tape keeps, with each step, the code object and the instruction the program was at, and with the whole tape the error settings it was written under: a change of settings replays the tape first.
-
-### What it should give
-
-A step written down is the interpreter's call, a look at the operands, a slot, a lazy array and the line: estimated at 70 ns. Replayed, it is the loop and a look at the flags: about 15 ns. Against 291 ns today for a result nobody holds, and against 195 ns after stage 1. A result that is held still costs its array, 80 ns.
-
-### What it does not take
-
-A reduction, a matrix product, a selection, an index by arrays, a write: each replays the tape and is made as today. A reduction is not a step because NumPy's sum adds in pairs over blocks whose size depends on how the array is walked, and the loop called once is not sure to add in the same order.
-
-## Stage 3: numbers
-
-`A[i, j]` of a float64 array that has its values is today a lazy array that holds an `np.float64`, and `x + y` on two such is the NumPy scalar's own operator, called on the two objects. Handing out the `np.float64` itself was tried and reverted ([lazy-fusion-design.md](lazy-fusion-design.md#what-a-call-made-at-once-costs)): a NumPy scalar beside a lazy array is NumPy's road, 250 ns longer.
-
-- **The lazy array holds a Python `float`** in place of the `np.float64`. It is the same eight bytes, made from a list the interpreter keeps where NumPy's scalar is allocated, and it is still inside a lazy array: the type of `A[i, j]` does not change.
-- **It becomes an `np.float64` when something asks for the value.** A Python `float` and an `np.float64` are not the same to NumPy: beside a float32 array the first gives float32 and the second float64. So the value the layer hands on, to NumPy or to a node, is always the `np.float64`, made at that moment.
-- **Arithmetic on two such numbers is the processor's.** `+`, `-`, `*` and `/` on two doubles give the bits NumPy's scalar gives, since both are one IEEE operation. Where NumPy would warn, the scalar's own operator is called on two `np.float64` objects, and the warning is NumPy's: a result that is not finite, or one below the smallest normal number from a product or a quotient.
-- **An element is read and written without NumPy.** `A[i, j]` with two Python integers on a two-dimensional float64 array is a bounds check and a load; `A[i, j] = x` with such a number is a store. Anything else about the index is NumPy's, as today.
-
-The Gauss-Seidel stencil's inner statement is seven calls from the interpreter: four elements read, two operators, and two stores (a third store is the one Python makes after `/=`, which the core already answers without work). The estimate is 35 to 45 ns each for NumPy's 40 to 51 and today's 56 to 98.
+- **What it could save is one thing: the array of a result nobody keeps.** Replaying a call later is not faster than making it now; the loop called is the same. Measured on float64 under `install()`: `a + b` into a new array costs the layer 162 ns on 16 elements and 177 ns on 100, and the same sum into an array that exists, `c += b`, 88 ns and 100 ns. So a result that needs no array is worth 75 ns at most, and less than that by whatever a step costs to write, keep and replay. In `(a + b) * a - b`, 506 ns, two of the three results are dropped: 150 ns of 506 at the very best.
+- **It would bring back a difference the layer does not have for small arrays.** A step reads its operands when the tape is replayed, not when it is written. An `ndarray` the program holds and writes directly, between the two, would be read after the write ([what differs from NumPy](lazy-design.md#what-differs-from-numpy), the third point). Under fusion small arrays are computed on the line today, and that difference does not exist for them.
+- **It needs every road to a value to replay first.** One function in the core and one property in Python are the way to a lazy array's value, but some twenty places in the core read the slot a value is held in directly. Each would have to learn of a third kind of thing held there. The roads built here add no kind of value: an element is NumPy's scalar and a row is NumPy's view, as before.
+- **The saving has a cheaper form,** which is in [Open questions](#open-questions): writing the next result into the memory of an operand that is about to be dropped.
 
 ## Lifting the index
 
 ### What it would be
 
-The body of `for j in range(1, N - 1): A[i, j] += A[i, j - 1]; A[i, j] /= 9.0` is the same seven operations on every turn, with `j` one larger. Lifted, it is one loop in C over `j`. That loop takes a few nanoseconds a turn where the interpreted one takes several hundred: it is where a compiler for NumPy code gets a hundredfold [[5]](#ref-5).
+The body of `for j in range(1, N - 1): A[i, j] += A[i, j - 1]; A[i, j] /= 9.0` is the same operations on every turn, with `j` one larger. Lifted, it is one loop in C over `j`. That loop takes a few nanoseconds a turn where the interpreted one takes a few hundred: it is where a compiler for NumPy code gets a hundredfold [[5]](#ref-5).
 
 ### Why the layer cannot do it
 
-**The interpreter makes seven calls into the layer on every turn whatever the layer does.** The layer could recognise the body after two turns, see that each index is the loop's variable plus a constant, and know exactly what the remaining turns will ask. It still cannot make them not be asked. It could answer each call more cheaply, by checking that it is the call it expected and doing nothing else, and compute all the turns in one loop of its own at the end. But the calls are the cost: 20 ns each for the interpreter to get into C and back, and about as much again to hand back a lazy array, against a few nanoseconds for the arithmetic. With stage 3 a turn is already within a small factor of that floor, and with stage 2 a step is.
+**The interpreter makes its calls into the layer on every turn whatever the layer does.** The layer could recognise the body after two turns, see that each index is the loop's variable plus a constant, and know exactly what the remaining turns will ask. It still cannot make them not be asked. It could answer each call more cheaply and compute all the turns in one loop of its own at the end; but the calls are the cost.
 
-So lifting, from where the layer stands, can take what replaying a tape costs per step, about 15 ns, and no more. **It is measured before anything is built:** once stages 2 and 3 are in, the time spent replaying is counted for each loop program, and that share is the most that lifting could remove. If it is under a tenth of any program's run, lifting is not built, and this section says so with the figures.
+**So the floor is the interpreter's own loop.** One turn of the stencil's inner loop, the two statements above, timed on the Apple M1 Pro at a load of 4.7:
+
+| The two statements on | ns a turn |
+|---|---|
+| Nothing: the `for` alone | 5 |
+| A Python list of Python floats, `L[j] += L[j - 1]; L[j] /= 9.0` | 57 |
+| The layer's array, as built here | 281 |
+| NumPy's array | 312 |
+
+The second row is what the interpreter needs for two subscripts read, two written and two operators with no library under them at all: a layer that answered every call in no time would be there, a fifth of where it is. The layer was at 0.48x of NumPy on this loop and is now ahead of it; what is left between 281 ns and 57 ns is NumPy's scalar made for each element and the calls into the core, and none of it is the index. A loop in C would do the turn in a few nanoseconds, the time of one addition and one division that wait on each other; that was not measured here. That gain is on the far side of the interpreter.
 
 ### What it would take to go past the floor
 
@@ -187,41 +197,42 @@ The layer would have to run the loop. Three ways, none proposed here:
 
 ## Related work
 
-- **Tracing compilers** [[1]](#ref-1) [[2]](#ref-2) are where the words come from, and [What "trace and replay" means here](#what-trace-and-replay-means-here) says what of them carries over: the record and the guard, not the compiled code and not the control of the loop.
-- **Inline caches** [[3]](#ref-3) [[4]](#ref-4) are stage 1: the answer to a dynamic question kept at the place that asks it, with the key that makes it valid.
-- **Polyhedral compilation** [[7]](#ref-7) models a nest of loops whose bounds and subscripts are affine in the loop variables as integer points in a polyhedron, and finds reorderings that keep every dependence: interchange, skewing, tiling, fusion of loops, parallel execution. Five of the programs of issue 298 are PolyBench kernels as NPBench carries them [[6]](#ref-6), so the question is fair. It is the third of three steps, and the layer is at the first: the loop has to be captured, then run without the interpreter, and only then is its order worth changing. A legal reordering keeps each element's operations in their order, so it would keep NumPy's bits, reductions apart; that is in its favour if the layer ever runs loops.
+- **Tracing compilers** [[1]](#ref-1) [[2]](#ref-2) are where the words come from, and [What "trace and replay" means here](#what-trace-and-replay-means-here) says what of them carries over: the guard, and not the record, the compiled code or the control of the loop.
+- **Inline caches** [[3]](#ref-3) [[4]](#ref-4) are the first road: the answer to a dynamic question kept at the place that asks it, with the key that makes it valid.
+- **Polyhedral compilation** [[7]](#ref-7) models a nest of loops whose bounds and subscripts are affine in the loop variables as integer points in a polyhedron, and finds reorderings that keep every dependence: interchange, skewing, tiling, fusion of loops, parallel execution. Two of the loop programs are PolyBench kernels as NPBench carries them [[6]](#ref-6), so the question is fair. It is the third of three steps, and the layer is at the first: the loop has to be captured, then run without the interpreter, and only then is its order worth changing. A legal reordering keeps each element's operations in their order, so it would keep NumPy's bits, reductions apart; that is in its favour if the layer ever runs loops.
 - **To go further** one would study how a tracing compiler decides where a trace starts and how it leaves one [[1]](#ref-1), and Pluto's cost model for tiling [[7]](#ref-7).
 
-## What is measured, and what is kept
+## What is measured, and what was kept
 
-- **The programs.** The corpus at both sizes ([`corpus.py`](../prototypes/lazy/programs/corpus.py)), the ten programs of other codebases, and a new collection of loops, `prototypes/lazy/programs/loops.py`, written after the programs of issue 298 that the fused run is furthest behind on: the Gauss-Seidel stencil, the symmetric rank update, the search for local maxima and the weighted distance. The timing tools run them by name.
-- **The figure a stage is judged by** is the fused run under `hotkernels.install()` against the program on plain NumPy, with the eager program under `install()` beside it, the ways in turn, on native hardware, with the load said.
-- **A stage is kept** if every test of the layer passes with it, every program gives the eager program's bits, no program of the corpus at its large size is slower by more than a run moves, and the programs it is for are faster. Otherwise it is reverted and this document says what was found.
-- **Each stage has a test of its own exactness:** every ufunc and element type on its list against NumPy's call, bit for bit, on random values and on NaN, infinities, signed zeros and denormals, with the warnings compared; and for the tape, the same programs with the tape and without.
+- **The programs.** The corpus at its large size ([`corpus.py`](../prototypes/lazy/programs/corpus.py)) and the four programs of `loops.py`.
+- **The figure a road is judged by** is the fused run under `hotkernels.install()` against the eager program under `install()`, with the program on plain NumPy beside it, the ways in turn, the quickest of 5 runs, on the Apple M1 Pro, with the load said. The machine also runs this repository's CI, so a figure taken at a load above 5 is said to be.
+- **A road was kept** if every test of the layer passed with it, every program gave the eager program's bits, and the statements it is for were faster.
+- **Each road has tests of its own exactness,** 71 in [`tests/test_lazy_replay.py`](../tests/test_lazy_replay.py), run with the package's kernels installed and without, each against what NumPy gives for the same line, bit for bit and type for type, with the warnings compared under `np.errstate(all="warn")` and the errors under `all="raise"`: every ufunc of `array.BY_LOOP` on float64, complex128 and float32 and on two types it declines, on arrays, columns, and each of eleven numbers, with NaN, infinities, signed zeros, a denormal and the largest number among the elements; an element read and written by fifteen kinds of index; every operator on a number at each of those values with each of twenty-eight others; a view by twenty-one kinds of index, with its flags and its steps; the four updates in place with arrays, with parts that overlap the row, and with twelve numbers; and the four loop programs.
 
-## The stages as pull requests
+## What changed in the building
 
-| | Builds | Stacked on |
-|---|---|---|
-| 1 | This document | `main` |
-| 2 | Stage 1, the loop programs and their place in the timing tools | 1 |
-| 3 | Stage 2 | 2 |
-| 4 | Stage 3 | 3 |
+- **The cost model.** The proposal measured NumPy's `a + b` on 16 elements at 259 ns, with nothing installed and the machine loaded, and expected the first road to take a third of it. Under `install()`, which is how the layer runs, the package's lane has NumPy's call at 140 ns by the same means. The first road was kept for what the lane declines.
+- **The order.** The proposal had a call by its loop, then the tape, then numbers. Numbers came second, because two of the four loop programs are nothing else, and the profile of `x + y` on two numbers showed nearly all of it in the layer's road to NumPy's scalar operator and almost none in the addition.
+- **A number is NumPy's scalar, not a Python `float` inside a lazy array.** The proposal kept the lazy array and changed what it held. Measured, the lazy array itself was most of what was left: an element read cost 72 ns with it and 60 without, an addition 59 ns and 34. So the number is handed over, with the two exceptions [Elements and numbers](#elements-and-numbers) gives.
+- **The tape was not built,** for the reasons under [The tape](#the-tape-proposed-and-not-built).
+- **Rows were not in the proposal.** A view, an update in place and the assignment of a row to itself came from profiling the two row programs after the first two roads: the statement `C[i, :i + 1] += alpha * A[i, k] * A[:i + 1, k]` went from 0.62x of NumPy's to 1.03x with them.
+- **A cache that two ufuncs shared.** The table that remembers a ufunc's loop was first indexed by the low bits of the ufunc's address, and `np.add` and `np.multiply` fell in one slot: a statement that used both looked each up afresh on every call, 150 ns. It is indexed by a mixed address now and tries four slots.
+- **Two older differences from NumPy were found by the new tests and are not of these roads:** `x ** y` with a lazy number on the right warns of "power" where NumPy's scalar warns of "scalar power", and `1j == x` for a lazy float64 number gives NumPy's bool where Python's complex gives its own. They are in [issue 407](https://github.com/sofeikov/hotkernels/issues/407).
 
-Each brings its figures and what it changed of this design back to this document, in a section "What changed in the building".
+## Considered and not built
 
-## Considered and not proposed
-
-- **Remembering a turn's steps and checking the next turn against them.** A step's answers (which loop, what shape) come from the operands in a few nanoseconds once stage 1 keeps the loop by ufunc and type; there is little left for a memory of the turn to save. It would be needed for lifting, and is not built without it.
-- **Fusing a tape's steps into one pass,** as kernels do for large arrays. On 32 elements every operand is in the first-level cache and a pass costs a few nanoseconds. Between a few thousand elements and the limit of 32,768 it may gain, and [Open questions](#open-questions) has it.
-- **A write as a step.** `x += y` and `x[i] = v` on the tape would let a whole loop body wait. A write is where the layer's rules are longest ([lazy-design.md](lazy-design.md#writes)): who else sees the memory, which views are alive. The tape stays out of that by replaying before every write.
-- **Reductions as steps,** for the reason given under [What it does not take](#what-it-does-not-take).
+- **Remembering a turn's steps and checking the next turn against them.** A step's answers (which loop, what shape) come from the operands in a few nanoseconds once the loop is kept by ufunc and type; there is little left for a memory of the turn to save.
+- **Fusing a statement's steps into one pass,** as kernels do for large arrays. On 38 elements every operand is in the first-level cache and the arithmetic is 5% of a call.
+- **A subclass of `np.float64` for a number handed over,** whose operators would look for a lazy array on the other side first, to spare NumPy's long way round. It would change the type the program sees, and NumPy's own arithmetic on a subclass of its scalar takes a longer road.
+- **Reductions by their loop.** NumPy's sum adds in pairs over blocks whose size depends on how the array is walked, and the loop called once is not sure to add in the same order.
 
 ## Open questions
 
-- **Whether the tape's steps on arrays of a few thousand elements should be handed to the kernel programs.** Fusion stops at 32,768 elements because a computation costs about 6 µs whatever is in it. A tape's replay costs nothing to start. What a kernel program over a tape's steps would cost and gain between 2,000 and 32,768 elements is not known.
-- **Whether a difference the layer has for large arrays should exist for small ones.** The tape reads an `ndarray` when it is replayed, not when the step is written. [lazy-design.md](lazy-design.md#open-questions) already asks whether inputs should be copied instead.
-- **Reductions.** `x.sum()` ends most expressions on small arrays. What it would take to call NumPy's loop for a sum in NumPy's order is not looked at.
+- **The array of a result nobody keeps** ([issue 403](https://github.com/sofeikov/hotkernels/issues/403)). In `(a + b) * a - b` the first sum is dropped as soon as the product is made, and the product could be written into its memory. NumPy does this itself for arrays of 256 KB and more, by walking the C call stack to be sure it was called by the interpreter and by nothing else that could hold the operand. The layer would need the same proof: a reference count of one is not enough, since an array held by a C extension or as an element of an object array has that count too. Worth up to 75 ns of each 160 ns.
+- **A NumPy scalar on the left of a lazy array** ([issue 404](https://github.com/sofeikov/hotkernels/issues/404)): 427 ns for 181. Whether anything short of another type for the number shortens it is not known.
+- **The programs still behind** ([issue 405](https://github.com/sofeikov/hotkernels/issues/405)): the perceptron at 0.83x and the recurrent network at 0.91x, on matrix products, reductions and methods of arrays of a few thousand elements; a view at 0.84x of NumPy's; a reduction of a small array.
+- **Other processors.** Every figure here is from the Apple M1 Pro. On x86-64 the flags are read through the C library, which was 28% of a small call on ARM64 before it was replaced there; the tests pass through that code on any machine, and it has been timed on none ([issue 406](https://github.com/sofeikov/hotkernels/issues/406)).
+- **A decorator that compiles a function's loops** is the one road past the interpreter's floor, and is a design of its own.
 
 ## References
 
@@ -232,5 +243,5 @@ Numbered in the order they are first cited. The authors, title, year and pages o
 3. <a id="ref-3"></a>L. P. Deutsch and A. M. Schiffman. 1984. Efficient implementation of the Smalltalk-80 system. In *Principles of Programming Languages (POPL '84)*, 297–302. <https://doi.org/10.1145/800017.800542>. The inline cache: the answer to a dynamic lookup kept where the call is made.
 4. <a id="ref-4"></a>S. Brunthaler. 2010. Inline caching meets quickening. In *ECOOP 2010 – Object-Oriented Programming*, Lecture Notes in Computer Science, 429–451. <https://doi.org/10.1007/978-3-642-14107-2_21>. Inline caches in an interpreter that generates no code, by rewriting an instruction to a specialised one; CPython's interpreter does this now.
 5. <a id="ref-5"></a>S. K. Lam, A. Pitrou and S. Seibert. 2015. Numba: a LLVM-based Python JIT compiler. In *Proceedings of the Second Workshop on the LLVM Compiler Infrastructure in HPC*, 1–6. <https://doi.org/10.1145/2833157.2833162>. A function's loops compiled from its bytecode, on a decorator.
-6. <a id="ref-6"></a>A. N. Ziogas, T. Ben-Nun, T. Schneider and T. Hoefler. 2021. NPBench: a benchmarking suite for high-performance NumPy. In *International Conference on Supercomputing (ICS '21)*, 63–74. <https://doi.org/10.1145/3447818.3460360>. The suite several of the loop programs come from, and what compilers for NumPy code gain on them.
+6. <a id="ref-6"></a>A. N. Ziogas, T. Ben-Nun, T. Schneider and T. Hoefler. 2021. NPBench: a benchmarking suite for high-performance NumPy. In *International Conference on Supercomputing (ICS '21)*, 63–74. <https://doi.org/10.1145/3447818.3460360>. The suite two of the loop programs come from, and what compilers for NumPy code gain on them.
 7. <a id="ref-7"></a>U. Bondhugula, A. Hartono, J. Ramanujam and P. Sadayappan. 2008. A practical automatic polyhedral parallelizer and locality optimizer. In *Programming Language Design and Implementation (PLDI '08)*, 101–113. <https://doi.org/10.1145/1375581.1375595>. Pluto: affine loop nests reordered and tiled under a cost model.
