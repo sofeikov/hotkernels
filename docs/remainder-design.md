@@ -1,6 +1,6 @@
 # `x % c` on float64: NumPy's bits without fmod
 
-This answers [issue 222](https://github.com/sofeikov/hotkernels/issues/222). Python's modulo by a number, `x % 180.0`, `x % 1.0`, `(e + np.pi) % (2 * np.pi) - np.pi`, is how programs wrap angles and take the fractional part of coordinates: 15% of `perlin_noise` and 2% of `pvlib_solar` in the lazy layer's study of other projects' code. NumPy computes it one element at a time through the C library's `fmod`. On ARM64 the binding now replaces the inner loop of `remainder` on float64 with one that gives the same bits and raises the same floating-point flags, with two elements per instruction.
+This answers [issue 222](https://github.com/sofeikov/hotkernels/issues/222). Python's modulo by a number, `x % 180.0`, `x % 1.0`, `(e + np.pi) % (2 * np.pi) - np.pi`, is how programs wrap angles and take the fractional part of coordinates: 15% of `perlin_noise` and 2% of `pvlib_solar` in the lazy layer's study of other projects' code. NumPy computes it one element at a time through the C library's `fmod`. On ARM64 and x86-64 the binding now replaces the inner loop of `remainder` on float64 with one that gives the same bits and raises the same floating-point flags, with two elements per instruction on ARM64 and four on x86-64.
 
 ## What NumPy computes
 
@@ -84,7 +84,11 @@ Everything else is NumPy's: an array of divisors, strided or reversed operands, 
 
 ## x86-64
 
-Not built there. NumPy's x86-64 loop is the same scalar C, but compiled by GCC for Linux wheels, where `IS_ARM64_CLANG` is 0, so a NaN goes through `npy_divmod`, and whether GCC computes the discarded quotient, and so which flags `1e300 % 1e-300` raises, was not established. The loop would also need an AVX2 version. ARM64 only, until both are measured.
+Built there too, as an AVX2 and FMA version of the same loop: the same steps on four elements per instruction, in blocks of sixteen, and the same proof. A negation is a flip of the sign bit; the rounding to an integer is `vroundpd` toward zero with the precision exception suppressed; `x - t * |c|` is one `vfnmadd`; and `vblendvpd`, which reads only the sign bit of `r`, chooses between `|c|` and `+0` to add. AVX2 has no unsigned 64-bit compare, so the test on the bits of `|x|` flips the sign bit of both sides of a signed one. Like the binding's other AVX2 code these functions are compiled for the x86-64-v3 level that `install()` requires, and the rest of the binding for any x86-64.
+
+**NumPy's code is not the same there.** NumPy's x86-64 loop is the same scalar C, built with GCC for the Linux wheels, where `IS_ARM64_CLANG` is 0, so a NaN goes through `npy_divmod`, and GCC drops the quotient that `npy_remainder` throws away. On NumPy 2.3.0 and 2.5.5, Intel Core i5-14600KF, `1e300 % 1e-300` raises no flag, where the quotient overflows, nor does `1e-310 % 1e10` under `np.errstate(under="warn")`, where it underflows; `inf % 3.0` and `5.0 % 0.0` raise invalid, from the C library's `fmod`; a NaN dividend gives its own bits back for either sign of the divisor. What is left of `npy_remainder` is `fmod` and the sign fix, and that is what the copy of NumPy's code for x86-64, `hk_remainder_numpy` in `remainder_f64.h`, computes. The fast path is unchanged by this: for a taken element neither NumPy's code nor the loop raises a flag NumPy reports (above), with or without the quotient.
+
+**The pragma.** GCC, which builds the binding on Linux unless `CC` names clang, does not implement `#pragma STDC FENV_ACCESS` and warns of it, so the pragma is given to clang only. GCC's default `-ftrapping-math` already keeps it from computing a floating-point operation before the test that guards it, and on x86-64 there is no discarded quotient to keep. `delivery check` passes on this machine with the binding built by GCC and by clang.
 
 ## Checked
 
@@ -105,3 +109,16 @@ Measured from Python on the Apple M1 Pro, NumPy 2.5.5, best of repeated calls, p
 | `(e + np.pi) % (2 * np.pi) - np.pi` | 1,048,576 | 32,772.5 µs | 1,157.4 µs | 28.3x |
 
 `x` and `e` are normal with a standard deviation of 1,000; load averages 18.6 before and 18.1 after. NumPy's time per element depends on the quotient, since the C library's `fmod` on Apple Silicon takes longer the more bits the quotient has: 20 to 34 ns here, 17 ns for `x % 1.0` on values between -4 and 4, where the loop took 704 µs for 1,048,576 elements against NumPy's 18,127 µs (25.7x, load 19.2). The loop's own time does not depend on it: about 0.7 ns per element with a division and a little less with the multiplication by 1, its third term in `(e + np.pi) % (2 * np.pi) - np.pi` being NumPy's own add and subtract. Issue 222's 3.7 ns per element for NumPy was measured on an Intel Core i5-14600KF, whose C library's `fmod` is faster.
+
+On x86-64, measured from Python on the Intel Core i5-14600KF, NumPy 2.5.5, best of seven runs of ten calls, plain against installed, the binding built by GCC, load average 3 to 6 from other work on the machine:
+
+| Statement | Elements | NumPy | Installed | Faster |
+|---|---|---|---|---|
+| `x % 180.0` | 100,000 | 1,100.3 µs | 39.3 µs | 28.0x |
+| `x % 1.0` | 100,000 | 1,106.0 µs | 26.7 µs | 41.5x |
+| `(e + np.pi) % (2 * np.pi) - np.pi` | 100,000 | 1,143.5 µs | 73.1 µs | 15.6x |
+| `x % 180.0` | 1,048,576 | 11,747.7 µs | 414.0 µs | 28.4x |
+| `x % 1.0` | 1,048,576 | 11,657.2 µs | 289.4 µs | 40.3x |
+| `(e + np.pi) % (2 * np.pi) - np.pi` | 1,048,576 | 13,046.0 µs | 1,054.6 µs | 12.4x |
+
+NumPy takes about 11 ns per element there whatever the divisor. The loop takes about 0.4 ns with a division, held by `vdivpd`, and less with the multiplication by 1; the angle wrap gains less because its add and subtract are NumPy's own. `uv run delivery time --only remainder` gives 3.4x at 16 elements, 14.9x and 20.8x at 4,096, and 27.7x and 19.2x at 1,048,576 for `x % 180.0` and `x % 1.0`. Built by clang the loop was a little slower, 25.2x and 27.2x at 100,000.

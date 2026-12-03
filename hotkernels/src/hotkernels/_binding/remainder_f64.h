@@ -1,5 +1,5 @@
 // Python's modulo of float64 elements by one float64 number, bit for bit
-// and flag for flag what NumPy's `remainder` loop gives on ARM64: `x % c`,
+// and flag for flag what NumPy's `remainder` loop gives: `x % c`,
 // `np.remainder(x, c)`, `np.mod(x, c)`. See docs/remainder-design.md for the
 // proof that the fast path is exact.
 //
@@ -7,28 +7,38 @@
 // npy_remainder for each element (numpy/_core/src/npymath/
 // npy_math_internal.h.src, the same from NumPy 2.3 to 2.5): the C library's
 // fmod, a division whose quotient it throws away, and a sign fix. About 3.7
-// ns per element on the Apple M1 Pro. The loop here finds fmod with one
-// division, one rounding to an integer and one fused multiply-add, two
-// elements per instruction, and makes NumPy's sign fix with the same add.
-// Every element the proof does not cover goes through hk_remainder_numpy, a
-// copy of NumPy's code, which calls the same fmod.
+// ns per element on the Apple M1 Pro and 11 ns on the Intel Core i5-14600KF.
+// The loop here finds fmod with one division, one rounding to an integer and
+// one fused multiply-add, two elements per instruction on ARM64 (NEON) and
+// four on x86-64 (AVX2 and FMA), and makes NumPy's sign fix with the same
+// add. Every element the proof does not cover goes through
+// hk_remainder_numpy, a copy of NumPy's code for the platform, which calls
+// the same fmod.
 //
 // This file has no Python in it, so that the loop can be compiled and tested
-// on its own. It is included by hook_loop.c on ARM64 only.
+// on its own. It is included by hook_loop.c on ARM64 and x86-64.
 #ifndef HOTKERNELS_REMAINDER_F64_H
 #define HOTKERNELS_REMAINDER_F64_H
 
+#if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-// Elements of one block of the loop: four NEON registers of two. A block
-// with one element the fast path does not cover goes through NumPy's code
-// whole.
+// Elements of one block of the loop: four NEON registers of two on ARM64,
+// four AVX registers of four on x86-64. A block with one element the fast
+// path does not cover goes through NumPy's code whole.
+#if defined(__x86_64__)
+#define HK_REMAINDER_BLOCK 16
+#else
 #define HK_REMAINDER_BLOCK 8
+#endif
 // The bits of a double other than its sign.
 #define HK_REMAINDER_MAGNITUDE 0x7fffffffffffffffULL
 // The fraction bits of a double.
@@ -47,9 +57,21 @@
 // Powers of two below this have a reciprocal that is a normal double.
 #define HK_REMAINDER_LARGEST_RECIPROCAL 0x1p1023
 
+// `#pragma STDC FENV_ACCESS ON` for the function it opens. GCC, which builds
+// the binding on Linux unless CC names clang, does not implement the pragma
+// and warns of it; under its default -ftrapping-math it already neither
+// computes a floating-point operation before the test that guards it nor, on
+// x86-64, has a discarded quotient to keep (hk_remainder_numpy below).
+#if defined(__clang__)
+#define HK_REMAINDER_FENV_ACCESS _Pragma("STDC FENV_ACCESS ON")
+#else
+#define HK_REMAINDER_FENV_ACCESS
+#endif
+
 // Keeps the value of a double alive, so that the compiler makes the
 // operations that compute it, with the floating-point flags they raise, even
 // though nothing reads it.
+#if defined(__aarch64__)
 #define HK_KEEP_DOUBLE(value) __asm__ volatile("" : : "w"(value))
 
 // NumPy's npy_remainder(a, b) for float64 on ARM64 with clang, which is how
@@ -68,7 +90,7 @@
 // does not, and from dropping the quotient nothing reads. Noinline: the
 // pragma's strict semantics would otherwise reach the loop that calls it.
 __attribute__((noinline)) static double hk_remainder_numpy(double a, double b) {
-#pragma STDC FENV_ACCESS ON
+    HK_REMAINDER_FENV_ACCESS
     if (b == 0.0 || isnan(a) || isnan(b)) return fmod(a, b);
     double mod = fmod(a, b);
     // a - mod should be very nearly an integer multiple of b.
@@ -93,6 +115,31 @@ __attribute__((noinline)) static double hk_remainder_numpy(double a, double b) {
     HK_KEEP_DOUBLE(floordiv);
     return mod;
 }
+#else
+// NumPy's npy_remainder(a, b) for float64 on x86-64 Linux, as NumPy's wheels
+// for it are built, with GCC: the same operations, so the same result and
+// the same floating-point flags. There IS_ARM64_CLANG is 0, so only a zero b
+// returns fmod at once and a NaN goes through npy_divmod, and the build
+// drops the quotient npy_remainder throws away: NumPy 2.5.5 raises no flag
+// for 1e300 % 1e-300, whose quotient overflows, nor for 1e-310 % 1e10 under
+// np.errstate(under="warn"), whose quotient underflows (Intel Core
+// i5-14600KF). What is left is fmod and the sign fix. `isless` compares
+// without raising the invalid flag for a quiet NaN, as NumPy's does.
+//
+// FENV_ACCESS and noinline as on ARM64: the sign fix is made only when the
+// test asks for it, since `mod + b` may overflow or be inexact.
+__attribute__((noinline)) static double hk_remainder_numpy(double a, double b) {
+    HK_REMAINDER_FENV_ACCESS
+    if (b == 0.0) return fmod(a, b);
+    double mod = fmod(a, b);
+    if (mod != 0.0) {
+        if (isless(b, 0.0) != isless(mod, 0.0)) mod += b;
+    } else {
+        mod = copysign(0.0, b);
+    }
+    return mod;
+}
+#endif
 
 // What the fast path needs to know about the divisor, worked out once per
 // call.
@@ -134,7 +181,7 @@ static inline uint64_t hk_remainder_bits(double v) {
 // elements to NumPy's code). Between the bounds the quotient |x / c| is at
 // least 2^-1022, so it does not underflow, and below 2^52.
 __attribute__((noinline)) static hk_remainder_divisor hk_remainder_prepare(double c) {
-#pragma STDC FENV_ACCESS ON
+    HK_REMAINDER_FENV_ACCESS
     hk_remainder_divisor d;
     const double magnitude = fabs(c);
     const double limit = magnitude < HK_REMAINDER_LARGEST_SCALED ? magnitude * HK_REMAINDER_QUOTIENT_LIMIT : INFINITY;
@@ -151,6 +198,10 @@ __attribute__((noinline)) static hk_remainder_divisor hk_remainder_prepare(doubl
     d.reciprocal = d.by_reciprocal ? 1.0 / magnitude : 0.0;
     return d;
 }
+
+#if defined(__aarch64__)
+// ARM64 has one level of the instruction set and needs no attribute.
+#define HK_REMAINDER_TARGET
 
 // All ones in each lane whose element the fast path takes: a magnitude of
 // zero, or one from `low` up to the limit. Integer instructions only, so a
@@ -226,10 +277,94 @@ static inline __attribute__((always_inline)) void hk_remainder_run(const double 
     }
 }
 
+#elif defined(__x86_64__)
+// The loop on x86-64 uses AVX2 and FMA, both of the x86-64-v3 level that
+// install() requires (binding.h, HK_TARGET_KERNEL_LEVEL), while the rest of
+// the binding is compiled for any x86-64. Every function below carries the
+// attribute, and hk_remainder_f64 is not inlined into its caller.
+#define HK_REMAINDER_TARGET __attribute__((target("avx2,fma")))
+// The sign bit of a 64-bit lane: x ^ HK_REMAINDER_SIGN compared as signed is
+// x compared as unsigned, which AVX2 has no instruction for.
+#define HK_REMAINDER_SIGN 0x8000000000000000ULL
+
+// All ones in each lane whose element the fast path takes: a magnitude of
+// zero, or one from `low` up to the limit. `span_signed` is the span with its
+// sign bit flipped, so that the signed compare is the unsigned test of the
+// ARM64 loop: bits minus `low` below `span`. Integer instructions only, so a
+// NaN raises no flag here; a NaN's or an infinity's bits are above the
+// limit's.
+static inline HK_REMAINDER_TARGET __m256i hk_remainder_takes(__m256d x, __m256i low, __m256i span_signed) {
+    const __m256i magnitude =
+        _mm256_and_si256(_mm256_castpd_si256(x), _mm256_set1_epi64x((long long)HK_REMAINDER_MAGNITUDE));
+    const __m256i offset =
+        _mm256_xor_si256(_mm256_sub_epi64(magnitude, low), _mm256_set1_epi64x((long long)HK_REMAINDER_SIGN));
+    return _mm256_or_si256(_mm256_cmpgt_epi64(span_signed, offset),
+                           _mm256_cmpeq_epi64(magnitude, _mm256_setzero_si256()));
+}
+
+// Python's x % c for four elements the fast path takes, with |c| in
+// `divisor`, for either sign of c: the ARM64 loop's steps, with the same
+// proof (the ARM64 hk_remainder_lanes, docs/remainder-design.md). Lanes
+// the fast path does not take are replaced by zero first. A negation is a
+// flip of the sign bit, as ARM64's fneg. The rounding to an integer is
+// toward zero with the precision exception suppressed, as ARM64's frintz;
+// _mm256_fnmadd_pd is x - t * |c| rounded once. The sign bit of r chooses
+// between |c| and +0 to add (vblendvpd reads only the sign bit), so r >= 0
+// gets +0, which leaves it as it is and cannot overflow.
+static inline __attribute__((always_inline)) HK_REMAINDER_TARGET __m256d hk_remainder_lanes(
+    __m256d x, __m256i takes, __m256d divisor, __m256d reciprocal, bool negative, bool by_reciprocal) {
+    const __m256d sign = _mm256_set1_pd(-0.0);
+    __m256d safe = _mm256_and_pd(x, _mm256_castsi256_pd(takes));
+    if (negative) safe = _mm256_xor_pd(safe, sign);
+    const __m256d q = by_reciprocal ? _mm256_mul_pd(safe, reciprocal) : _mm256_div_pd(safe, divisor);
+    const __m256d t = _mm256_round_pd(q, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    const __m256d r = _mm256_fnmadd_pd(t, divisor, safe);
+    const __m256d result = _mm256_add_pd(r, _mm256_blendv_pd(_mm256_setzero_pd(), divisor, r));
+    return negative ? _mm256_xor_pd(result, sign) : result;
+}
+
+// out[i] = x[i] % c for i < n, by blocks of HK_REMAINDER_BLOCK, as the ARM64
+// loop above. `negative` and `by_reciprocal` are d's, constants at each call
+// so that the compiler makes a loop for each. `out` is `x` or shares no byte
+// with it: each block is read whole before it is written.
+static inline __attribute__((always_inline)) HK_REMAINDER_TARGET void hk_remainder_run(
+    const double *x, double *out, size_t n, double c, const hk_remainder_divisor *d, bool negative,
+    bool by_reciprocal) {
+    const __m256d divisor = _mm256_set1_pd(d->divisor), reciprocal = _mm256_set1_pd(d->reciprocal);
+    const __m256i low = _mm256_set1_epi64x((long long)d->low);
+    const __m256i span_signed = _mm256_set1_epi64x((long long)(d->span ^ HK_REMAINDER_SIGN));
+    size_t i = 0;
+    for (; i + HK_REMAINDER_BLOCK <= n; i += HK_REMAINDER_BLOCK) {
+        const __m256d x0 = _mm256_loadu_pd(x + i), x1 = _mm256_loadu_pd(x + i + 4);
+        const __m256d x2 = _mm256_loadu_pd(x + i + 8), x3 = _mm256_loadu_pd(x + i + 12);
+        const __m256i t0 = hk_remainder_takes(x0, low, span_signed), t1 = hk_remainder_takes(x1, low, span_signed);
+        const __m256i t2 = hk_remainder_takes(x2, low, span_signed), t3 = hk_remainder_takes(x3, low, span_signed);
+        // Each lane is all ones or zero; the four sign bits are all set only
+        // when every lane of every register is taken.
+        const __m256i all = _mm256_and_si256(_mm256_and_si256(t0, t1), _mm256_and_si256(t2, t3));
+        if (_mm256_movemask_pd(_mm256_castsi256_pd(all)) != 0xf) {
+            for (size_t j = i; j < i + HK_REMAINDER_BLOCK; j++) out[j] = hk_remainder_numpy(x[j], c);
+            continue;
+        }
+        _mm256_storeu_pd(out + i, hk_remainder_lanes(x0, t0, divisor, reciprocal, negative, by_reciprocal));
+        _mm256_storeu_pd(out + i + 4, hk_remainder_lanes(x1, t1, divisor, reciprocal, negative, by_reciprocal));
+        _mm256_storeu_pd(out + i + 8, hk_remainder_lanes(x2, t2, divisor, reciprocal, negative, by_reciprocal));
+        _mm256_storeu_pd(out + i + 12, hk_remainder_lanes(x3, t3, divisor, reciprocal, negative, by_reciprocal));
+    }
+    for (; i < n; i++) {
+        const __m256d v = _mm256_set1_pd(x[i]);
+        const __m256i takes = hk_remainder_takes(v, low, span_signed);
+        out[i] = _mm256_movemask_pd(_mm256_castsi256_pd(takes)) == 0
+                     ? hk_remainder_numpy(x[i], c)
+                     : _mm256_cvtsd_f64(hk_remainder_lanes(v, takes, divisor, reciprocal, negative, by_reciprocal));
+    }
+}
+#endif
+
 // out[i] = x[i] % c for i < n, as NumPy's float64 remainder loop computes it,
 // with the same floating-point flags. c is finite and not zero; `out` is `x`
 // or shares no byte with it.
-static void hk_remainder_f64(const double *x, double *out, size_t n, double c) {
+static HK_REMAINDER_TARGET void hk_remainder_f64(const double *x, double *out, size_t n, double c) {
     const hk_remainder_divisor d = hk_remainder_prepare(c);
     if (d.negative) {
         if (d.by_reciprocal) hk_remainder_run(x, out, n, c, &d, true, true);
