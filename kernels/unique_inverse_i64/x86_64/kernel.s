@@ -27,7 +27,12 @@
 #              the -1 the destination starts with.
 #
 # Both paths do VECS vectors of four per step, all loaded before any is
-# stored, and then one vector at a time; the last vector ends exactly at n
+# stored, and then one vector at a time. The identity path loads the next
+# step's vectors before it stores this step's: with the output 16 bytes
+# behind the input within a page, the store to out[i] has the low twelve
+# bits of x[i + 2], and a load after it of that address waits for it. The
+# gather path has no registers for a second step, and waits longer on its
+# gathers than on that. The last vector ends exactly at n
 # and overlaps the one before, writing the same values again. Fewer than
 # four elements go one at a time with no branch: cmov to entry 0, which
 # exists since span >= 1, and cmov of -1 after the load.

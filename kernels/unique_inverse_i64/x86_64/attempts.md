@@ -27,3 +27,7 @@ What the compiler does with `naive.c` (clang, `-O3 -march=native`): a load, a su
 - **compare:** significantly slower, 0.999x [0.999 – 0.999]: level, every case within 1.00x and 1.03x. The change is aimed at the table `compare` does not see, so `run` judges it.
 - **Kept:** yes
 - **Notes:** `run`, output 16 bytes behind the input: 1.03x and 1.05x of the placement apart at 4,096 and 65,536 elements (505 ns, 8.1 µs), 1.11x [1.10 – 1.12] overall, from 0.99x n.s. after attempt 2 with 0.80x at 4,096. The main table unchanged: 1.20x [1.19 – 1.20] over the naive C overall.
+
+## Where it stands
+
+Locked `judge run --record` after attempt 3, load average 4.4 to 5.4 with other judges running: 1.17x [1.16 – 1.17] over the naive C across the six timed cases and 66.1x over NumPy. The identity table 1.33x to 1.79x at 4,096 and 65,536 elements, the gather 1.17x to 1.23x. From 1,048,576 elements 0.77x to 1.05x inside wide intervals: both read and write memory at its speed, and a benchmark outside the judge with the buffers warm, pinned to one core, had the kernel at 304 to 322 µs against the C's 357 to 366 at 1,048,576 ten classes, and level at 262,144. With the output 16 bytes behind the input: 1.05x [1.04 – 1.05] of the placement apart overall.
