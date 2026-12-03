@@ -11,7 +11,11 @@ many elements of an array are not zero. The shape of `x[mask]` and of
 `np.flatnonzero(a)` has a stand-in there (`graph.unknown_length`), and so has
 what is computed from it. Such an operand is deferred only where the result's
 shape does not depend on the real length, and an error the real length would
-cause is raised when the graph is computed, not on the line.
+cause is raised when the graph is computed, not on the line. Where the
+result's length is a formula of such a length, as the three times as many
+elements of `x[mask].ravel()` on rows of three, the shaperules package works
+the shape out when it is installed (`sizes.py`), and the formula gets a
+stand-in of its own; without it such a call is made at once.
 
 Three devices do the work:
 
@@ -54,7 +58,7 @@ from typing import Any, Callable, NamedTuple
 import numpy as np
 from numpy.lib.array_utils import normalize_axis_tuple
 
-from . import graph
+from . import graph, sizes
 from .graph import Node
 
 # Reductions that are deferred, as functions. `np.amax` and `np.amin` are
@@ -288,7 +292,9 @@ def _plan_marked(operation: Callable[..., Any], args: tuple, kwargs: dict) -> Si
         if signature is not None:
             # With the placeholders of this call's stand-ins. A stand-in the call did not bring is not expected; the answer is then not kept.
             shape = tuple(marks.get(length, length) for length in signature.shape)
-            if graph.is_known(shape):
+            # An answer for a formula's stand-in may hold for that formula alone: a length of `k + 2` is never
+            # one, and what a mask selects may be. So it is not kept for whatever stand-in comes next.
+            if graph.is_known(shape) and not any(length >= graph.DERIVED_FLOOR for length in marks):
                 _remember(key, Signature(shape, signature.dtype, signature.kind))
         return signature
     if not marks:
@@ -653,17 +659,44 @@ def _plan(operation: Callable[..., Any], args: tuple, kwargs: dict) -> Signature
             return None
         unknown = unknown or not graph.is_known(operand.shape)
     if unknown and not _holds_for_any_length(kind, operation, args, kwargs):
-        return None
+        return _plan_by_formulas(kind, operation, args, kwargs)
     try:
         shape = _SHAPE_RULES[kind](operation, args, kwargs)
     except Exception:
         if unknown:
-            return None  # The real length may be one the call is right for: NumPy decides, at once.
+            # The real length may be one the call is right for, or the stand-ins more than NumPy can multiply.
+            return _plan_by_formulas(kind, operation, args, kwargs)
         if kind in (INDEXING, ORDERING):
             raise  # The rule asked NumPy itself; the exception is NumPy's.
         _let_numpy_raise(operation, args, kwargs)
         return None  # NumPy accepts what the rule refused: the rule is wrong, so do not defer.
-    if shape is None or not _is_sound(shape):
+    if shape is None:
+        return None
+    if not _is_sound(shape):
+        return _plan_by_formulas(kind, operation, args, kwargs) if unknown else None
+    return Signature(shape, _element_type(kind, operation, args, kwargs), kind)
+
+
+def _plan_by_formulas(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict) -> Signature | None:
+    """Answer a call on a length that is not known which the rules here could not, from the shape's formula.
+
+    Args:
+        kind: The call's kind.
+        operation: The NumPy callable.
+        args: Its positional arguments, one of them with a length that is not known.
+        kwargs: Its keyword arguments.
+
+    Returns:
+        The signature when `sizes.shape_of_call` proves a shape that holds
+        whatever the length turns out to be: `x[mask].ravel()`, a new shape
+        with `-1`, two selections broadcast along different axes. None
+        otherwise, and the call is made at once.
+
+    Raises:
+        Exception: Whatever NumPy raises for these element types.
+    """
+    shape = sizes.shape_of_call(kind, operation, args, kwargs, _array_operands(kind, operation, args))
+    if shape is None:
         return None
     return Signature(shape, _element_type(kind, operation, args, kwargs), kind)
 
@@ -1012,7 +1045,8 @@ def _holds_for_any_length(kind: str, operation: Callable[..., Any], args: tuple,
         of that axis (`x[mask][:5]` has five elements or fewer), for an
         index of arrays, for a partition, whose `kth` is checked against
         the length, and for the positions of what is not zero, whose mark
-        is made for an operand of a known shape.
+        is made for an operand of a known shape. Where this is False the
+        call may still be deferred by the shape's formula (`_plan_by_formulas`).
     """
     if kind in (ELEMENTWISE, MATRIX_PRODUCT, REDUCTION, SCAN, SEARCH):
         return True
@@ -1059,16 +1093,12 @@ def _is_sound(shape: tuple[int, ...]) -> bool:
         shape: The shape of a result.
 
     Returns:
-        False when it has two lengths that are not known, whose stand-ins
-        NumPy cannot multiply, or a length that came out of arithmetic on a
+        False when it has a length that came out of arithmetic on a
         stand-in and stands for nothing.
     """
-    unknown = 0
     for length in shape:
-        if length >= graph.UNKNOWN_FLOOR:
-            unknown += 1
-            if unknown > 1 or not graph.is_issued(length):
-                return False
+        if length >= graph.UNKNOWN_FLOOR and not graph.is_issued(length):
+            return False
     return True
 
 

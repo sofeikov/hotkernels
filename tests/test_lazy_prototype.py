@@ -1272,8 +1272,7 @@ def test_what_depends_on_the_length_is_left_to_numpy():
     cases = {
         "part of the selection": (x[x > 0][:4], data[data > 0][:4]),
         "one element of it": (x[x > 0][0], data[data > 0][0]),
-        "a new shape": (x[x > 0].reshape(-1, 1), data[data > 0].reshape(-1, 1)),
-        "its elements in one dimension": (x[x > 0].ravel(), data[data > 0].ravel()),
+        "a new shape in another order": (lazy.reshape(x[x > 0], (-1, 1), order="F"), numpy.reshape(data[data > 0], (-1, 1), order="F")),
         "all of it against an array": (x[x > -99] + numpy.arange(30.0), data + numpy.arange(30.0)),
         "an array made like it": (numpy.zeros_like(x[x > 0]), numpy.zeros_like(data[data > 0])),
     }

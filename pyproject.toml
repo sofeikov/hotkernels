@@ -54,6 +54,7 @@ codebases = [
 dev = [
     "hypothesis>=6.100",
     "pytest>=8.0",
+    "shaperules>=0.5.1",
 ]
 # What `uv run --group workloads delivery workloads` needs: the libraries whose
 # functions are timed as workloads. Pinned by uv.lock; updated by hand.
