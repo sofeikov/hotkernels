@@ -41,7 +41,8 @@
 # From PREFETCH_MIN elements (8 MB, beyond the second-level cache) a leaf
 # runs a copy of its loop that prefetches AHEAD bytes ahead. A prefetch
 # past the end of the buffer reads nothing and cannot fault. Each leaf loop
-# is aligned to 32 bytes.
+# is aligned to 32 bytes. The loop without the prefetch adds two blocks a
+# step, after one block alone for an odd number.
 #
 # Every load is inside the buffer: a leaf's blocks end at its own end and
 # the leftover elements are loaded one at a time.
@@ -170,10 +171,17 @@
     mov     rcx, r8
     cmp     rsi, PREFETCH_MIN
     jae     .Lleaf_pf\@
+    test    eax, LANES                  # an odd number of blocks: one first
+    jz      .Lleaf_loop\@
+    \block  ymm0, ymm1, rcx
+    add     rcx, 64
+    cmp     rcx, rdx
+    jae     .Lleaf_combine\@
     .p2align 5
 .Lleaf_loop\@:
     \block  ymm0, ymm1, rcx
-    add     rcx, 64
+    \block  ymm0, ymm1, rcx+64
+    add     rcx, 128
     cmp     rcx, rdx
     jb      .Lleaf_loop\@
     jmp     .Lleaf_combine\@

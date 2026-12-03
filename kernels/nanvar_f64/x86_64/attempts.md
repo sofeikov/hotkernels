@@ -17,3 +17,19 @@ All runs on the Intel Core i5-14600KF (performance core), Linux, native. The ker
 - **compare:** n/a (first assembly; `compare --against HEAD` has no `kernel.s` at HEAD to time)
 - **Kept:** yes
 - **Notes:** `judge run`, load average 10.7: 2.26x [2.25 – 2.28] over the naive C overall, 1.85x at 16, 2.93x at 4,096 (616.1 ns), 1.89x at 1,048,576 (290.9 us), 1.80x at 16,777,216 (10.45 ms); 40.4x over NumPy.
+
+## 3. One of the second walk's two additions as `vfmadd231pd` with 1.0
+
+- **Idea:** `sum_f64`'s attempt 6: `s + q * 1.0` rounded once is the addition `s + q`, and runs on the multiply ports instead of the adders, which the second walk's `vsubpd` and `vaddpd` share.
+- **check:** pass
+- **compare:** no significant difference, 0.996x [0.985 – 1.007]
+- **Kept:** no
+- **Notes:** load average 6.5. 0.97x to 1.02x by size.
+
+## 4. Two blocks a step in the leaf loop without the prefetch, both walks
+
+- **Idea:** `nanmean_f64`'s attempt 7: two blocks a step into the same two running sums, after one block alone for an odd number.
+- **check:** pass
+- **compare:** significantly faster, 1.059x [1.025 – 1.095]
+- **Kept:** yes
+- **Notes:** load average 3.2. 1.02x to 1.08x up to 16,384, 1.16x at 65,536 and 262,144 (47.1 us), where the array is in the second-level cache; 1.00x from 1,048,576, where the prefetching loop runs. At 4,096: 597.6 ns, about 1.5 cycles a vector of four in each walk.
