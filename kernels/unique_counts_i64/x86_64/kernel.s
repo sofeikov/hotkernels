@@ -101,6 +101,54 @@
 # Registers through the counting: rdi = x, rsi = counts, rdx = elements
 # left, r8 = lo, r9 = span.
 
+# The chunk loops of the wide and the narrow window, at \chunk; with \sub
+# 0 for lo + base = 0, where e is the element itself and needs no
+# subtraction.
+.macro WIDE_LOOP chunk, sub
+\chunk:
+    CHUNK_START
+    vpxor   xmm10, xmm10, xmm10
+    vpxor   xmm11, xmm11, xmm11
+    vpxor   xmm12, xmm12, xmm12
+.p2align 4
+1:
+    WINDOW_VECTOR 0, ymm0, ymm1, \sub
+    WINDOW_VECTOR 32, ymm2, ymm3, \sub
+    add     rdi, 64
+    sub     r11d, 2
+    jnz     1b
+    vptest  ymm12, [rip + .Lnotwindow]
+    jnz     .Lmissed
+    FLUSH   ymm10, ymm6, ymm7
+    FLUSH   ymm11, ymm8, ymm9
+    jmp     \chunk
+.endm
+
+.macro NARROW_LOOP chunk, sub
+\chunk:
+    CHUNK_START
+    vpxor   xmm10, xmm10, xmm10
+    vpxor   xmm12, xmm12, xmm12
+.p2align 4
+1:
+    NARROW_VECTOR 0, ymm0, ymm1, \sub
+    NARROW_VECTOR 32, ymm2, ymm3, \sub
+    add     rdi, 64
+    sub     r11d, 2
+    jnz     1b
+    vptest  ymm12, [rip + .Lnotnarrow]
+    jnz     .Lmissed8
+    FLUSH   ymm10, ymm6, ymm7
+    jmp     \chunk
+.endm
+
+# To the wide window's loop, the one for lo + base = 0 if it is (rax).
+.macro TO_WIDE
+    test    rax, rax
+    jz      .Lchunkz
+    jmp     .Lchunk
+.endm
+
 # Count the element at [rdi + \offset] in the table at \table: subtract lo,
 # test against span, increment its counter.
 .macro COUNT_ELEMENT offset, table=rsi
@@ -122,9 +170,11 @@
 #                 128-bit half
 # Count the four elements at [rdi + \offset] in the byte counters. Uses
 # \e and \t.
-.macro WINDOW_VECTOR offset, e, t
+.macro WINDOW_VECTOR offset, e, t, sub
     vmovdqu  \e, [rdi + \offset]
+.if \sub
     vpsubq   \e, \e, ymm15
+.endif
     vpor     ymm12, ymm12, \e
     vpsllq   \e, \e, 3
     vpsllvq  \t, ymm14, \e
@@ -136,9 +186,11 @@
 
 # Count the four elements at [rdi + \offset] in the byte counters of the
 # narrow window. Uses \e and \t.
-.macro NARROW_VECTOR offset, e, t
+.macro NARROW_VECTOR offset, e, t, sub
     vmovdqu  \e, [rdi + \offset]
+.if \sub
     vpsubq   \e, \e, ymm15
+.endif
     vpor     ymm12, ymm12, \e
     vpsllq   \e, \e, 3
     vpsllvq  \t, ymm14, \e
@@ -303,40 +355,17 @@ unique_counts_i64:
     vpxor   xmm8, xmm8, xmm8
     vpxor   xmm9, xmm9, xmm9
     test    r11d, r11d
-    jnz     .Lchunk8
-.Lchunk:
-    CHUNK_START
-    vpxor   xmm10, xmm10, xmm10
-    vpxor   xmm11, xmm11, xmm11
-    vpxor   xmm12, xmm12, xmm12
-.p2align 4
-.Lwindowstep:
-    WINDOW_VECTOR 0, ymm0, ymm1
-    WINDOW_VECTOR 32, ymm2, ymm3
-    add     rdi, 64
-    sub     r11d, 2
-    jnz     .Lwindowstep
-    vptest  ymm12, [rip + .Lnotwindow]
-    jnz     .Lmissed
-    FLUSH   ymm10, ymm6, ymm7
-    FLUSH   ymm11, ymm8, ymm9
-    jmp     .Lchunk
-
-.Lchunk8:                               # the narrow window
-    CHUNK_START
-    vpxor   xmm10, xmm10, xmm10
-    vpxor   xmm12, xmm12, xmm12
-.p2align 4
-.Lnarrowstep:
-    NARROW_VECTOR 0, ymm0, ymm1
-    NARROW_VECTOR 32, ymm2, ymm3
-    add     rdi, 64
-    sub     r11d, 2
-    jnz     .Lnarrowstep
-    vptest  ymm12, [rip + .Lnotnarrow]
-    jnz     .Lmissed8
-    FLUSH   ymm10, ymm6, ymm7
+    jnz     .Lnarrow
+    TO_WIDE
+.Lnarrow:
+    test    rax, rax
+    jz      .Lchunk8z
     jmp     .Lchunk8
+
+    WIDE_LOOP .Lchunk, 1
+    WIDE_LOOP .Lchunkz, 0
+    NARROW_LOOP .Lchunk8, 1
+    NARROW_LOOP .Lchunk8z, 0
 
 .Lmissed8:
     # An element of the chunk is outside the narrow window: count the
@@ -347,8 +376,11 @@ unique_counts_i64:
     shr     r11, 3                      # the chunk's elements
     add     rdx, r11
     mov     rdi, rcx
+    lea     rax, [r8 + r10]
     cmp     r9, WINDOW
-    jbe     .Lchunk                     # base 0 for both
+    ja      .Lmove
+    TO_WIDE                             # base 0 for both
+.Lmove:
     # The wide window moves base: add the narrow one's eight counters to
     # counts[base..base+7], all inside the range since base <= span - NARROW,
     # and clear them.
@@ -374,7 +406,7 @@ unique_counts_i64:
     lea     rax, [r8 + r10]
     vmovq   xmm15, rax
     vpbroadcastq ymm15, xmm15
-    jmp     .Lchunk
+    TO_WIDE
 
 .Lmissed:
     # An element of the chunk is outside the window: count the chunk again

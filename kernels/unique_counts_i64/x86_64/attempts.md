@@ -59,3 +59,11 @@ What the compiler does with `naive.c` (clang 21, `-O3 -march=native`): `memset`,
 - **compare:** significantly faster, 1.060x [1.057 – 1.064]
 - **Kept:** yes
 - **Notes:** binary labels with the range of ten 1.62x at 4,096 and 65,536 elements (342 ns against 553), 1.40x at 256; ten classes with the range of two 1.39x and 1.44x at 64 and 256 elements, the cost of attempt 6 there gone; ten classes with the range of 256 1.04x from 16 to 4,096. Ten classes with the range of ten 0.94x and 0.91x at 64 and 256 elements (13.8 ns against 12.9, 41.6 against 37.4): the sample's test is new work for them and changes nothing.
+
+## 8. No subtraction when the window starts at 0
+
+- **Idea:** labels from zero (binary labels 0 and 1, classes 0 to 9) reach the kernel with `lo = 0`, and the window then starts at 0: e is the element itself. A copy of each window's loop without the subtraction, chosen when `lo + base` is 0 (on entry, and again when a narrow window gives way to the wide one): seven vector instructions per four elements in the wide window and four in the narrow one, where both loops are bound by the three vector ports.
+- **check:** pass. Outside the judge, the 20,000 random calls again with `lo = 0` in a third of them, none wrong.
+- **compare:** significantly faster, 1.030x [1.026 – 1.033]
+- **Kept:** yes
+- **Notes:** ten classes from 0, 1.10x to 1.11x at 4,096 and 65,536 elements (502 ns at 4,096 against 555, 0.123 ns per element); binary labels from 0 1.12x and 1.19x at 4,096 (285 to 310 ns, 0.07 ns per element) but 0.92x and 0.93x at 65,536 (6.3 µs against 5.8), where the input comes from the second-level cache and the shorter loop does not gain from it. The range of 256 (`lo = -8`) unchanged.
