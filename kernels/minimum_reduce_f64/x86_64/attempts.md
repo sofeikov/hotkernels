@@ -1,6 +1,6 @@
 # minimum_reduce_f64 attempts (x86-64)
 
-There is no `kernel.s` beside this log: on x86-64 the kernel ships as its naive C. No assembly has been tried, and no x86-64 figure has been taken: the kernel was written on an Apple M1 Pro ([issue 235](https://github.com/sofeikov/hotkernels/issues/235)), and x86-64 assembly that could not be run there was not written. `fmax_reduce_f64` has x86-64 assembly to start from.
+The kernel is `kernel.s` beside this log, written on the Intel Core i5-14600KF. Entry 1 is the naive C it shipped as before, written on an Apple M1 Pro ([issue 235](https://github.com/sofeikov/hotkernels/issues/235)) without an x86-64 figure.
 
 ## 1. The naive C
 
@@ -9,3 +9,11 @@ There is no `kernel.s` beside this log: on x86-64 the kernel ships as its naive 
 - **compare:** n/a (first version)
 - **Kept:** yes
 - **Notes:** no figure.
+
+## 2. Vectors: the NaN-ignoring loop of `fmin_reduce_f64`, and a test for a NaN in every block
+
+- **Idea:** `vminpd m, v, m` ignores a NaN at one instruction per vector, as in the x86-64 `fmin_reduce_f64`, and beside it each pair of vectors gets one `vcmpunordpd`, or-ed over the block and tested with `vptest`: at the first block that holds a NaN the kernel stops and finds the first NaN again from x, a vector at a time. Within the domain every NaN has one bit pattern, so that NaN is the result. Same paths by n as `fmin_reduce_f64`.
+- **check:** pass
+- **compare:** n/a (first assembly). `run`: 16: 4.94x, 1,024: 11.4x, 65,536: 11.5x, 1,048,576: 3.79x, 16,777,216: 2.07x; overall 6.41x [6.34 – 6.51] over naive C on `random`; on `some_nan` 2.08x [2.07 – 2.08], where both stop at the first NaN, some twenty elements in.
+- **Kept:** yes
+- **Notes:** at 1,024 elements the kernel takes 81 ns where `fmin_reduce_f64` takes 29: the test costs more than its share of the ports suggests.
