@@ -51,11 +51,9 @@ const HOOKS = {
 const C_KERNELS = {
   cast_u8_f32: "ARM64", compress_i16: "ARM64", compress_u8: "ARM64", isin_i32: "ARM64", maskfill_f32: "ARM64",
   argsort_f64: "both", argsort_i64: "both", argsort_u64: "both",
-  nanmean_cols_f64: "both", nanstd_cols_f64: "both", nanmin_cols_f64: "x86-64", nanmax_cols_f64: "x86-64",
-  nanmean_rows_f64: "x86-64", nanstd_rows_f64: "x86-64", nanmin_rows_f64: "x86-64", nanmax_rows_f64: "x86-64",
-  nanmean_all_f64: "both", nanstd_all_f64: "both", nanmin_all_f64: "x86-64", nanmax_all_f64: "x86-64",
+  nanmean_cols_f64: "both", nanstd_cols_f64: "both",
+  nanmean_all_f64: "ARM64", nanstd_all_f64: "ARM64",
   searchsorted_f32: "x86-64", searchsorted_right_f32: "x86-64",
-  unique_counts_i64: "x86-64", unique_inverse_i64: "x86-64",
 };
 
 // What can serve a call.
@@ -577,8 +575,8 @@ const STATEMENTS = [
         serve: (c) => kernel(c.extra.right ? c.type.right : c.type.k) },
     ],
   },
-  { // hook_method.c search_taker and run_search: on ARM64 a short sorted array is counted, not searched
-    // (SEARCH_EDGES_MAX_F64, _F32 and _I64; docs/search-edges-design.md).
+  { // hook_method.c search_taker and run_search: a short sorted array is counted, not searched
+    // (SEARCH_EDGES_MAX_F64, _F32 and _I64, which differ by architecture; docs/search-edges-design.md).
     family: SEARCH, code: "np.digitize(x, bins)", array: "bins", sizes: false,
     types: [
       T("float64", null, { k: "searchsorted_right_f64", edges: "searchsorted_edges_f64" }),
@@ -587,16 +585,16 @@ const STATEMENTS = [
     ],
     typeText: "bins and x are float64, float32 or int64, of one type (float64 bins also take float32 x)",
     extra: { label: "Bins", options: [
-      { label: "6 edges, Apple Silicon", ok: true, short: true, arm: true },
-      { label: "6 edges, x86-64", ok: true, short: true },
+      { label: "6 edges", ok: true, short: true },
       { label: "1,000 edges", ok: true },
     ] },
     path: [
       { hook: "method", via: "np.digitize(x, bins) checks that the bins increase, then calls np.searchsorted(bins, x, side='right'), which calls bins.searchsorted(x, side='right'). right=True searches the left side.",
         checks: (c) => common(c, { layout: "bins is one-dimensional and contiguous", given: ["x is an array of the bins' element type, of any shape; no sorter"] }),
-        // Up to 15 float64, 10 float32 or 12 int64 edges on Apple Silicon: a count of the edges below each value.
-        serve: (c) => (c.extra.short && c.extra.arm
-          ? builtin(c.type.edges, "the edges below each value counted, two or four values at a time, with no branch")
+        // Up to 15 float64, 10 float32 or 12 int64 edges on Apple Silicon, and 20, 24 or 10 on x86-64:
+        // a count of the edges below each value.
+        serve: (c) => (c.extra.short
+          ? builtin(c.type.edges, "the edges below each value counted, several values at a time, with no branch")
           : kernel(c.type.k)) },
     ],
   },
@@ -767,11 +765,10 @@ const STATEMENTS = [
         given: ["the number is a Python float or int, or a NumPy number of a's type, and converts to a's type exactly", ...LANE_GIVEN] }) },
     ],
   },
-  { // hook_ufunc.c call_lane; below it hook_loop.c, the in-place subtract loops, ARM64 only.
+  { // hook_ufunc.c call_lane; below it hook_loop.c, the in-place subtract loops, ARM64 and x86-64.
     family: ELEM, code: "w -= b", array: "w", plainText: "w and b are exactly ndarrays, not subclasses", detour: "3 to 4 ns",
     types: [T("float64", LANE, { inplace: "subtract_inplace_f64" }), T("float32", LANE, { inplace: "subtract_inplace_f32" }), OTHER],
     typeText: "w and b share an element type the lane takes: here float64 or float32",
-    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
     path: [
       { hook: "ufunc", checks: (c) => common(c, { layout: "w and b are contiguous and of one shape",
         size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
@@ -782,16 +779,14 @@ const STATEMENTS = [
           check(`w, b and the output step by ${INPLACE_BYTES[c.type.label]} bytes: contiguous`, c.layoutOk),
           check("the output is w itself, the first input", true),
           check(`at least ${INPLACE_MIN_N[c.type.label].toLocaleString("en-US")} elements (${INPLACE_MIN_TEXT[c.type.label]})`, c.n >= INPLACE_MIN_N[c.type.label]),
-          check("an Apple Silicon machine: on x86-64 the loop is not built", Boolean(c.extra.arm)),
         ],
         serve: (c) => builtin(c.type.inplace, "prefetching the output for a store") },
     ],
   },
-  { // hook_ufunc.c call_lane; below it hook_loop.c, the in-place multiply loop with a number, ARM64 only.
+  { // hook_ufunc.c call_lane; below it hook_loop.c, the in-place multiply loop with a number, ARM64 and x86-64.
     family: ELEM, code: "w *= 0.9", array: "w", detour: "3 to 4 ns",
     types: [T("float64", LANE, { inplace: "multiply_inplace_f64" }), T("float32", LANE), OTHER],
     typeText: "NumPy's loop needs no conversion of w: float64 and float32 multiply by a Python float as they are",
-    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
     path: [
       { hook: "ufunc", checks: (c) => common(c, { layout: "w is contiguous (any shape)",
         size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
@@ -803,7 +798,6 @@ const STATEMENTS = [
           check("the output is w itself, the first input", true),
           check("the number steps by zero bytes and is not inside w", true),
           check(`at least ${INPLACE_MIN_N.float64.toLocaleString("en-US")} elements (1 MB)`, c.n >= INPLACE_MIN_N.float64),
-          check("an Apple Silicon machine: on x86-64 the loop is not built", Boolean(c.extra.arm)),
         ],
         serve: (c) => builtin(c.type.inplace, "prefetching the output for a store") },
     ],
@@ -816,17 +810,16 @@ const STATEMENTS = [
     LANE_GIVEN,
     "NumPy runs its less ufunc, which calls its loop for two float64 inputs and a bool output.",
     ["x and y step by 8 bytes along the loop, or one of them by zero (a row or column broadcast along it)"]),
-  { // hook_ufunc.c call_lane; below it hook_loop.c loop_remainder_f64, ARM64 only (docs/remainder-design.md).
+  { // hook_ufunc.c call_lane; below it hook_loop.c loop_remainder_f64, ARM64 and x86-64 (docs/remainder-design.md).
     family: ELEM, code: "x % 180.0", array: "x", detour: "3 to 4 ns",
     types: [T("float64", LANE, { remainder: "remainder_f64" }), T("float32", LANE), OTHER],
     typeText: "NumPy's loop needs no conversion of x: float64 and float32 take a Python float as they are",
-    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
     path: [
       { hook: "ufunc", checks: (c) => common(c, { layout: "x is contiguous (any shape)",
         size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
         given: ["the number is a Python float or int, or a NumPy number of x's type, and converts to x's type exactly", ...LANE_GIVEN] }),
-        // On Apple Silicon the loop the lane calls for float64 is the binding's own.
-        serve: (c) => (c.type.remainder && c.extra.arm
+        // The loop the lane calls for float64 is the binding's own.
+        serve: (c) => (c.type.remainder
           ? builtin(c.type.remainder, "called by the lane as NumPy's float64 remainder loop")
           : LANE) },
       { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.remainder),
@@ -835,9 +828,8 @@ const STATEMENTS = [
           check("x and the output step by 8 bytes: contiguous", c.layoutOk),
           check("the number steps by zero bytes, is finite and not zero, and is not inside the output", true),
           check("the output is x itself, or shares no memory with it", true),
-          check("an Apple Silicon machine: on x86-64 the loop is not built", Boolean(c.extra.arm)),
         ],
-        serve: (c) => builtin(c.type.remainder, "a division and a fused multiply-add for two elements at a time") },
+        serve: (c) => builtin(c.type.remainder, "a division and a fused multiply-add for two elements at a time on Apple Silicon, four on x86-64") },
     ],
   },
   { // hook_bottleneck.c call_nanmean and the column kernels.

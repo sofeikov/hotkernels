@@ -50,17 +50,20 @@ BOTTLENECK_PROBE_SEED = 192
 
 # Names platform.machine() gives an ARM64 processor: arm64 on macOS, aarch64 on Linux.
 ARM64_MACHINES = ("arm64", "aarch64")
-# Whether this is an ARM64 machine, where the binding has the in-place add,
-# subtract, multiply and divide loops and the float64 comparison loops. They
-# are not built for other architectures.
+# Whether this is an ARM64 machine, where the binding has the float64
+# comparison loops. They are not built for other architectures.
 ON_ARM64 = platform.machine() in ARM64_MACHINES
+# The names platform.machine() gives x86-64 under Linux and macOS.
+X86_64_MACHINES = ("x86_64", "AMD64")
 # The operation of the in-place loops. The binding does not count the calls
 # they leave to NumPy, since every float64 and float32 add and subtract and
 # every float64 multiply and divide reaches them, so the report leaves that
 # column blank for them.
 INPLACE = "inplace"
+# Whether the binding has the in-place loops: on ARM64 and on x86-64.
+HAS_INPLACE_LOOPS = ON_ARM64 or platform.machine() in X86_64_MACHINES
 # Why the in-place loops are not installed on another architecture.
-INPLACE_ARM64_ONLY = "ARM64 only: see docs/gradient-step-findings.md"
+INPLACE_NOT_BUILT = "ARM64 and x86-64 only: see docs/gradient-step-findings.md"
 # Element count of the in-place probes, by element type: the fewest the loops
 # take (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
 PROBE_INPLACE_N = {np.float64: 131072, np.float32: 65536}
@@ -70,8 +73,10 @@ PROBE_INPLACE_STEP = 0.375
 # Like the in-place loops, the binding does not count the calls it leaves to
 # NumPy: every float64 remainder reaches the hook.
 REMAINDER = "remainder"
+# Whether the binding has the float64 remainder loop: on ARM64 and on x86-64.
+HAS_REMAINDER_LOOP = ON_ARM64 or platform.machine() in X86_64_MACHINES
 # Why the remainder loop is not installed on another architecture.
-REMAINDER_ARM64_ONLY = "ARM64 only: see docs/remainder-design.md"
+REMAINDER_NOT_BUILT = "ARM64 and x86-64 only: see docs/remainder-design.md"
 # The divisors of the remainder probe: an angle in degrees, the fractional
 # part, a negative divisor, and 2 pi, which takes a division where the others
 # are powers of two or not.
@@ -141,8 +146,6 @@ PROBE_RUN = 16
 # put a NaN: about every other run of PROBE_RUN holds one, so that both a NaN
 # result and a maximum or minimum are checked.
 PROBE_PROPAGATING_NAN_STRIDE = 37
-# The names platform.machine() gives x86-64 under Linux and macOS.
-X86_64_MACHINES = ("x86_64", "AMD64")
 
 # Columns of the matrix the argmax(axis=1) probes search: narrower than the
 # rows the binding gives to the kernels, so its own loop takes them.
@@ -213,12 +216,15 @@ PROBE_SUM_ROWS_ZEROS_EVERY = 5
 # from PROBE_N so that a kernel which confused its two lengths would fail.
 PROBE_TABLE_N = 37
 # Element count of the sorted array the probes of the counts over a short
-# array look in, on ARM64: few enough for every element type's count
-# (SEARCH_EDGES_MAX_F64, _F32 and _I64 in hook_method.c). The float probes
-# make the last element a NaN.
+# array look in: few enough for every element type's count on either
+# architecture (SEARCH_EDGES_MAX_F64, _F32 and _I64 in hook_method.c). The
+# float probes make the last element a NaN.
 PROBE_EDGES_N = 7
-# Why the counts over a short sorted array are not installed on another architecture.
-SEARCH_EDGES_ARM64_ONLY = "ARM64 only: see docs/search-edges-design.md"
+# The longest sorted array of float64, float32 and int64 that the binding
+# counts rather than searches, as SEARCH_EDGES_MAX_F64, _F32 and _I64 in
+# hook_method.c, which were measured on each architecture: an Apple M1 Pro
+# and an Intel Core i5-14600KF. Shown in the report.
+SEARCH_EDGES_MAX_F64, SEARCH_EDGES_MAX_F32, SEARCH_EDGES_MAX_I64 = (15, 10, 12) if ON_ARM64 else (20, 24, 10)
 
 
 @dataclass(frozen=True)
@@ -1700,10 +1706,12 @@ HOOKS: tuple[Hook, ...] = (
              (Probe("multiply_inplace_f64", partial(_inplace, np.float64, operator.imul)),)),
         Hook("loop.divide.f64", INNER_LOOP,
              (Probe("divide_inplace_f64", partial(_inplace, np.float64, operator.itruediv)),)),
+    ) if HAS_INPLACE_LOOPS else ()),
+    *((
         *(Hook(f"loop.{name}.f64", INNER_LOOP, (Probe(f"{name}_f64", partial(_compare, getattr(np, name))),))
           for name in COMPARE_OPERATORS),
-        Hook("loop.remainder.f64", INNER_LOOP, (Probe("remainder_f64", _remainder),)),
     ) if ON_ARM64 else ()),
+    *((Hook("loop.remainder.f64", INNER_LOOP, (Probe("remainder_f64", _remainder),)),) if HAS_REMAINDER_LOOP else ()),
     Hook("function.argmax", FUNCTION, (
         Probe("argmax_f32", partial(_argext_function, np.float32, np.argmax, 1.0)),
         Probe("argmax_f64", partial(_argext_function, np.float64, np.argmax, 1.0)),
@@ -1820,11 +1828,9 @@ HOOKS: tuple[Hook, ...] = (
         Probe("searchsorted_right_i64", partial(_searchsorted_i64, "right")),
         Probe("searchsorted_f32", partial(_searchsorted_f32, "left")),
         Probe("searchsorted_right_f32", partial(_searchsorted_f32, "right")),
-        *((
-            Probe("searchsorted_edges_f64", partial(_search_edges, np.float64)),
-            Probe("searchsorted_edges_f32", partial(_search_edges, np.float32)),
-            Probe("searchsorted_edges_i64", partial(_search_edges, np.int64)),
-        ) if ON_ARM64 else ()),
+        Probe("searchsorted_edges_f64", partial(_search_edges, np.float64)),
+        Probe("searchsorted_edges_f32", partial(_search_edges, np.float32)),
+        Probe("searchsorted_edges_i64", partial(_search_edges, np.int64)),
     )),
     Hook("method.argmax", METHOD, (
         Probe("argmax_f32", partial(_argext_small_method, np.float32, "argmax", 1.0)),
@@ -2022,15 +2028,16 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("searchsorted_right_f32", "  side='right'", "float32", "searchsorted", ("method.searchsorted",)),
     KernelInfo("searchsorted_i64", "np.searchsorted", "int64", "searchsorted", ("method.searchsorted",)),
     KernelInfo("searchsorted_right_i64", "  side='right'", "int64", "searchsorted", ("method.searchsorted",)),
-    # Loops built into the binding, on ARM64: a search of a sorted array of a
-    # few elements, such as bin edges, counts the elements below each needle.
-    # Each serves both sides, and the float64 one float32 needles too.
-    KernelInfo("searchsorted_edges_f64", "searchsorted <= 15", "float64", "searchsorted", ("method.searchsorted",),
-               unbound_reason=None if ON_ARM64 else SEARCH_EDGES_ARM64_ONLY, builtin=True),
-    KernelInfo("searchsorted_edges_f32", "searchsorted <= 10", "float32", "searchsorted", ("method.searchsorted",),
-               unbound_reason=None if ON_ARM64 else SEARCH_EDGES_ARM64_ONLY, builtin=True),
-    KernelInfo("searchsorted_edges_i64", "searchsorted <= 12", "int64", "searchsorted", ("method.searchsorted",),
-               unbound_reason=None if ON_ARM64 else SEARCH_EDGES_ARM64_ONLY, builtin=True),
+    # Loops built into the binding: a search of a sorted array of a few
+    # elements, such as bin edges, counts the elements below each needle.
+    # Each serves both sides, and the float64 one float32 needles too. The
+    # limits differ by architecture (SEARCH_EDGES_MAX_F64 and the others).
+    KernelInfo("searchsorted_edges_f64", f"searchsorted <= {SEARCH_EDGES_MAX_F64}", "float64", "searchsorted",
+               ("method.searchsorted",), builtin=True),
+    KernelInfo("searchsorted_edges_f32", f"searchsorted <= {SEARCH_EDGES_MAX_F32}", "float32", "searchsorted",
+               ("method.searchsorted",), builtin=True),
+    KernelInfo("searchsorted_edges_i64", f"searchsorted <= {SEARCH_EDGES_MAX_I64}", "int64", "searchsorted",
+               ("method.searchsorted",), builtin=True),
     KernelInfo("interp_f64", "np.interp", "float64", "interp", ("function.interp",)),
     KernelInfo("where_f32", "np.where(c, a, b)", "float32", "where", ("function.where",)),
     KernelInfo("where_f64", "np.where(c, a, b)", "float64", "where", ("function.where",)),
@@ -2087,27 +2094,28 @@ KERNELS: tuple[KernelInfo, ...] = (
     # The same selection, for the default method, 'linear'.
     KernelInfo("quantile_f64", "np.quantile", "float64", "quantile", ("function.quantile",), builtin=True),
     KernelInfo("percentile_f64", "np.percentile", "float64", "percentile", ("function.percentile",), builtin=True),
-    # Loops built into the binding for adds, subtracts, multiplies and divides in place, on ARM64.
+    # Loops built into the binding for adds, subtracts, multiplies and divides in place, on ARM64 and x86-64.
     KernelInfo("add_inplace_f64", "x += y", "float64", INPLACE, ("loop.add.f64",),
-               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_INPLACE_LOOPS else INPLACE_NOT_BUILT, builtin=True),
     KernelInfo("subtract_inplace_f64", "x -= y", "float64", INPLACE, ("loop.subtract.f64",),
-               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_INPLACE_LOOPS else INPLACE_NOT_BUILT, builtin=True),
     KernelInfo("add_inplace_f32", "x += y", "float32", INPLACE, ("loop.add.f32",),
-               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_INPLACE_LOOPS else INPLACE_NOT_BUILT, builtin=True),
     KernelInfo("subtract_inplace_f32", "x -= y", "float32", INPLACE, ("loop.subtract.f32",),
-               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_INPLACE_LOOPS else INPLACE_NOT_BUILT, builtin=True),
     KernelInfo("multiply_inplace_f64", "x *= y", "float64", INPLACE, ("loop.multiply.f64",),
-               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_INPLACE_LOOPS else INPLACE_NOT_BUILT, builtin=True),
     KernelInfo("divide_inplace_f64", "x /= y", "float64", INPLACE, ("loop.divide.f64",),
-               unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_INPLACE_LOOPS else INPLACE_NOT_BUILT, builtin=True),
     # Loops built into the binding for the comparisons of float64, on ARM64:
     # against an array or a number, `x < y` and `x < 0.5`.
     *(KernelInfo(f"{name}_f64", f"x {symbol} y", "float64", COMPARE, (f"loop.{name}.f64",),
                  unbound_reason=None if ON_ARM64 else COMPARE_ARM64_ONLY, builtin=True)
       for name, symbol in COMPARE_OPERATORS.items()),
-    # A loop built into the binding for Python's modulo by a number, on ARM64.
+    # A loop built into the binding for Python's modulo by a number, on ARM64
+    # and x86-64.
     KernelInfo("remainder_f64", "x % c", "float64", REMAINDER, ("loop.remainder.f64",),
-               unbound_reason=None if ON_ARM64 else REMAINDER_ARM64_ONLY, builtin=True),
+               unbound_reason=None if HAS_REMAINDER_LOOP else REMAINDER_NOT_BUILT, builtin=True),
     # NumPy's own inner loops, called directly by the ufunc lane for
     # elementwise calls on small arrays: `a + b`, `a > 0`, `np.exp(a)`.
     KernelInfo("ufunc_lane", "elementwise ufuncs", "numeric", "ufunc", ("ufunc.call",), builtin=True,
