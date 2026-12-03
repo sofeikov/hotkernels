@@ -26,7 +26,13 @@ import numpy as np
 
 import hotkernels
 from hotkernels.environment import BINDING_MODULE
-from hotkernels.hooks import ON_ARM64
+from hotkernels.hooks import (
+    HAS_REMAINDER_LOOP,
+    ON_ARM64,
+    SEARCH_EDGES_MAX_F32,
+    SEARCH_EDGES_MAX_F64,
+    SEARCH_EDGES_MAX_I64,
+)
 
 from judge import cores
 from judge.cli import machine
@@ -104,9 +110,16 @@ INT_LO, INT_HI = 2, 7
 # size timed.
 CLIP_I64_MAX_N = 4096
 ROUND_F64_MAX_N = 4096
+# Share of the elements of the timed np.nanmean, np.nanvar and np.nanstd that
+# are NaN: missing values in a series.
+NAN_TIMED_SHARE = 0.1
 # Decimals of the timed np.round: the commonest in the program the second
 # shortlist came from.
 DECIMALS = 2
+# The quantiles of the timed np.quantile, the deciles pd.qcut asks for
+# without their ends, and the percentage of the timed np.percentile.
+DECILES = np.linspace(0.1, 0.9, 9)
+MIDDLE_PERCENT = 50
 # The element count a statement on one number is timed at: it takes one
 # number whatever the count, and is shown at 1.
 ONE_NUMBER = (1,)
@@ -121,12 +134,20 @@ ROWS_SPREAD = 0.01
 # Element count from which the argsort kernels take a stable argsort: the
 # binding's limit (ARGSORT_MIN_N in hook_method.c).
 ARGSORT_MIN_N = 256
+# Element counts from which the argsort kernels take a stable sort of values
+# and a key of np.lexsort (SORT_STABLE_MIN_N and LEXSORT_MIN_N in sort_stable.c).
+SORT_STABLE_MIN_N = 256
+LEXSORT_MIN_N = 256
 # The share of a sorted array that the "nearly sorted" timing shuffles at its
 # end: few enough that the binding leaves the call to NumPy's timsort.
 ARGSORT_SHUFFLED_SHARE = 100
 # Length of the sorted array in the search statements that hold it fixed while
 # the number of needles grows: the shape of a lookup in a small table.
 SMALL_TABLE = 1000
+# Length of the sorted array in the search statements over bin edges, as
+# np.digitize and pd.cut search them: short enough that the binding counts
+# rather than searches (docs/search-edges-design.md).
+BIN_EDGES = 6
 
 
 @dataclass(frozen=True)
@@ -157,9 +178,17 @@ class Timed:
     # Element counts to time the statement at, when they are not SIZES: for a
     # shape that a workload has and the usual sizes do not.
     sizes: tuple[int, ...] | None = None
+    # A loop of the binding's own that takes the call in place of `kernel` up
+    # to `short_max_n` elements, or None: the count over a short sorted array
+    # takes a search whose sorted array is that short.
+    short_kernel: str | None = None
+    # Largest element count at which `short_kernel` takes the call.
+    short_max_n: int = 0
 
     def kernel_at(self, n: int) -> str | None:
         """Return the kernel that takes the call at `n` elements, or None."""
+        if self.short_kernel is not None and n <= self.short_max_n:
+            return self.short_kernel
         below_limit = self.max_n is None or n <= self.max_n
         return self.kernel if n >= self.min_n and below_limit else None
 
@@ -192,6 +221,33 @@ class Measurement:
     def extra_ns(self) -> float:
         """Return what hotkernels adds to the call, in nanoseconds."""
         return self.hotkernels_ns - self.numpy_ns
+
+
+# Elements of a row in the gather statements on a matrix: the vertices of
+# trimesh and the particles of a filter have two to four.
+GATHER_COLUMNS = 4
+
+
+def _gathered(dtype: type, order: str, n: int, columns: int = 1) -> tuple:
+    """Build an array and an np.intp index of as many of its rows, for `a[idx]` and `np.take`.
+
+    Args:
+        dtype: Element type of the array.
+        order: "sorted" or "random": the order of the index, which repeats rows.
+        n: Element count asked for; the array has `n // columns` rows, at least one.
+        columns: Elements per row; 1 builds a one-dimensional array.
+
+    Returns:
+        (array, index).
+    """
+    rows = max(n // columns, 1)
+    rng = _rng(n)
+    values = rng.standard_normal(rows * columns).astype(dtype)
+    array = values if columns == 1 else values.reshape(rows, columns)
+    index = rng.integers(0, rows, rows).astype(np.intp)
+    if order == "sorted":
+        index.sort()
+    return array, index
 
 
 def _rng(n: int) -> np.random.Generator:
@@ -245,24 +301,37 @@ def _stable_argsort(x: np.ndarray) -> np.ndarray:
     return np.argsort(x, kind="stable")
 
 
+def _stable_sort(x: np.ndarray) -> np.ndarray:
+    """Call `np.sort(x, kind='stable')`."""
+    return np.sort(x, kind="stable")
+
+
+def _lexsort_keys(n: int) -> tuple:
+    """Build the keys of the timed two-key np.lexsort: normally distributed float64, then int64 of ten values."""
+    (x,) = _floats(np.float64, n)
+    (y,) = _ints(np.int64, n)
+    return x, y
+
+
 def _spread_ints(n: int) -> tuple:
     """Build int64 values drawn from the whole range of the type, so that a new maximum is rare after the start."""
     info = np.iinfo(np.int64)
     return (_rng(n).integers(info.min, info.max, n, dtype=np.int64, endpoint=True),)
 
 
-def _runs(n: int, nan: float) -> tuple:
-    """Build normally distributed float64 values and the starts of runs of REDUCEAT_RUN elements.
+def _runs(n: int, nan: float, dtype: type = np.float64) -> tuple:
+    """Build normally distributed float values and the starts of runs of REDUCEAT_RUN elements.
 
     Args:
         n: Element count.
         nan: Share of the elements that are NaN, all of one bit pattern.
+        dtype: np.float64 or np.float32.
 
     Returns:
         (values, starts), the starts an int64 array beginning at 0.
     """
     rng = _rng(n)
-    x = rng.standard_normal(n)
+    x = rng.standard_normal(n).astype(dtype)
     x[rng.random(n) < nan] = np.nan
     return x, np.arange(0, n, REDUCEAT_RUN, dtype=np.int64)
 
@@ -330,6 +399,20 @@ def _selected(dtype: type, share: float, n: int) -> tuple:
     """Build a mask that is True for `share` of its elements and two arrays of floats to select from."""
     rng = _rng(n)
     return (rng.random(n) < share, rng.standard_normal(n).astype(dtype), rng.standard_normal(n).astype(dtype))
+
+
+def _selected_codes(share: float, n: int) -> tuple:
+    """Build a mask that is True for `share` of its elements and an int64 array of codes to select from.
+
+    Args:
+        share: Probability that an element of the mask is True, from 0 to 1.
+        n: Element count of each array.
+
+    Returns:
+        (mask, codes): the codes are row numbers in a random order.
+    """
+    rng = _rng(n)
+    return (rng.random(n) < share, rng.permutation(n).astype(np.int64))
 
 
 def _fortran_matrix(share: float, n: int) -> tuple:
@@ -424,6 +507,20 @@ def _search_f32_needles(table: int | None, n: int) -> tuple:
     """
     a, v = _search(table, n)
     return (a, v.astype(np.float32))
+
+
+def _f32_search(table: int | None, n: int) -> tuple:
+    """Build a sorted float32 array and `n` float32 needles for `np.searchsorted`.
+
+    Args:
+        table: Length of the sorted array, or None for as many elements as needles.
+        n: Number of needles.
+
+    Returns:
+        (sorted array, needles), both float32.
+    """
+    a, v = _search(table, n)
+    return (a.astype(np.float32), v.astype(np.float32))
 
 
 def _int_search(table: int | None, n: int) -> tuple:
@@ -605,6 +702,14 @@ def _subtract_scalar(w: np.ndarray) -> None:
     w -= HI
 
 
+def _floats_with_nans(n: int) -> tuple:
+    """Build normally distributed float64 values with a share NAN_TIMED_SHARE of them NaN, at random places."""
+    rng = _rng(n)
+    x = rng.standard_normal(n)
+    x[rng.random(n) < NAN_TIMED_SHARE] = np.nan
+    return (x,)
+
+
 def _floats_and_near_one(n: int) -> tuple:
     """Build float64 values and as many factors within a millionth of one, so that `w *= b` keeps w's size."""
     rng = _rng(n)
@@ -650,9 +755,142 @@ DIVIDE_IN_PLACE_F64 = "divide_inplace_f64" if ON_ARM64 else None
 DECAY, DIVISOR, NEAR_ONE = 0.999, 1.001, 1e-6
 
 
+# The loops of the binding that take float64 comparisons, where they are
+# built: ARM64 only. Elsewhere the statements are timed as calls left to NumPy.
+LESS_F64 = "less_f64" if ON_ARM64 else None
+EQUAL_F64 = "equal_f64" if ON_ARM64 else None
+# The counts of the binding that take a search of a short sorted array, on
+# both architectures, and what they take when a statement's sorted array is
+# as long as its element count: up to the element type's limit, which
+# differs by architecture (docs/search-edges-design.md).
+EDGES_F64 = "searchsorted_edges_f64"
+EDGES_F32 = "searchsorted_edges_f32"
+EDGES_I64 = "searchsorted_edges_i64"
+SHORT_F64 = {"short_kernel": EDGES_F64, "short_max_n": SEARCH_EDGES_MAX_F64}
+SHORT_F32 = {"short_kernel": EDGES_F32, "short_max_n": SEARCH_EDGES_MAX_F32}
+SHORT_I64 = {"short_kernel": EDGES_I64, "short_max_n": SEARCH_EDGES_MAX_I64}
+# The number the comparisons with a number compare with: the middle of the
+# timed values' range, so that half the answers are True.
+THRESHOLD = 0.0
+# Element counts the comparisons are timed at: in the second-level cache, in
+# the system cache, and beyond every cache. The issue that asked for them
+# measured NumPy at these (docs/elementwise-arm64-findings.md).
+COMPARE_SIZES = (65_536, 1_048_576, 16_777_216)
+
+
+def _less_than_number(x: np.ndarray) -> np.ndarray:
+    """Run `x < 0.0`."""
+    return x < THRESHOLD
+
+
+def _less(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Run `x < y`."""
+    return x < y
+
+
+def _equal(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Run `x == y`."""
+    return x == y
+
+
+# The binding's loop for float64 `x % c` with a number for c, where it is
+# built: ARM64 and x86-64.
+REMAINDER_F64 = "remainder_f64" if HAS_REMAINDER_LOOP else None
+# Standard deviation of the timed dividends, as in docs/remainder-design.md:
+# angles in degrees over several turns, coordinates with a fractional part.
+REMAINDER_SPREAD = 1000.0
+# The divisors of the timed remainders: an angle in degrees, which takes a
+# division, and the fractional part, a power of two the loop multiplies by.
+DEGREES, UNIT = 180.0, 1.0
+
+
+def _spread_floats(n: int) -> tuple:
+    """Build n normally distributed float64 values with a standard deviation of REMAINDER_SPREAD."""
+    return (_rng(n).standard_normal(n) * REMAINDER_SPREAD,)
+
+
+def _modulo_degrees(x: np.ndarray) -> np.ndarray:
+    """Run `x % 180.0`."""
+    return x % DEGREES
+
+
+def _modulo_unit(x: np.ndarray) -> np.ndarray:
+    """Run `x % 1.0`."""
+    return x % UNIT
+
+
 def _set_element(x: np.ndarray) -> None:
     """Run `x[3] = 1.0`."""
     x[3] = 1.0
+
+
+# The kinds of index of the timed scatters: every position once, in order,
+# or shuffled, as a table is filled through a permutation.
+IN_ORDER, SHUFFLED = "in order", "shuffled"
+
+
+def _scatter(dtype: type, order: str, n: int, last: int | None = None) -> tuple:
+    """Build a target of n elements, an np.intp index of every position once, and n values.
+
+    Args:
+        dtype: Element type of the target and the values.
+        order: IN_ORDER or SHUFFLED.
+        n: Element count.
+        last: A position to put last in the index instead of the one there,
+            or None. -1 makes the call one the binding leaves to NumPy only
+            after reading the whole index.
+
+    Returns:
+        (x, idx, v).
+    """
+    rng = _rng(n)
+    index = np.arange(n, dtype=np.intp) if order == IN_ORDER else rng.permutation(n).astype(np.intp)
+    if last is not None:
+        index[-1] = last
+    return (np.zeros(n, dtype), index, rng.standard_normal(n).astype(dtype))
+
+
+def _assign_at(x: np.ndarray, index: np.ndarray, v: object) -> None:
+    """Run `x[index] = v`. Running it twice changes nothing more."""
+    x[index] = v
+
+
+def _fill_at(x: np.ndarray, index: np.ndarray, v: np.ndarray) -> None:
+    """Run `x[index] = 1.0`, ignoring the values built for it."""
+    x[index] = 1.0
+
+
+def _put(x: np.ndarray, index: np.ndarray, v: np.ndarray) -> None:
+    """Run `np.put(x, index, v)`. Running it twice changes nothing more."""
+    np.put(x, index, v)
+
+
+# The sizes of the calls of issue 278, from a program that draws a football
+# team's lineup, with 1,024 and 1,048,576 elements beside each: np.nanargmax
+# on 2 float64, np.mean on 10, np.flatnonzero on a mask of 24, np.ix_ of a
+# list of 17 (and one of IX_COLUMNS).
+NANARGMAX_SIZES = (2, 1024, 1_048_576)
+MEAN_SIZES = (10, 1024, 1_048_576)
+FLATNONZERO_SIZES = (24, 1024, 1_048_576)
+IX_SIZES = (17, 1024, 1_048_576)
+IX_COLUMNS = 11
+
+
+def _floats_with_nan(n: int) -> tuple:
+    """Build normally distributed float64 with a NaN in the middle: np.nanargmax's call left to NumPy."""
+    (x,) = _floats(np.float64, n)
+    x[n // 2] = np.nan
+    return (x,)
+
+
+def _ix_lists(n: int) -> tuple:
+    """Build the arguments of the timed np.ix_: a list of `n` Python ints and one of IX_COLUMNS."""
+    return (list(range(n)), list(range(IX_COLUMNS)))
+
+
+def _ix_mask_list(n: int) -> tuple:
+    """Build the arguments of np.ix_ left to NumPy: a list of `n` bools, a mask, and a list of IX_COLUMNS ints."""
+    return ((_rng(n).random(n) < HALF).tolist(), list(range(IX_COLUMNS)))
 
 
 # Statements a kernel takes: at least one per installed kernel.
@@ -696,7 +934,29 @@ TAKEN: tuple[Timed, ...] = (
           min_n=INPLACE_MIN_N_F64),
     Timed("inplace", "np.divide(w, b, out=w)", "float64", _floats_and_near_one, _divide_out, DIVIDE_IN_PLACE_F64,
           min_n=INPLACE_MIN_N_F64),
+    Timed("compare", "x < 0.0", "float64", partial(_floats, np.float64), _less_than_number, LESS_F64,
+          sizes=COMPARE_SIZES),
+    Timed("compare", "x < y", "float64", _two_floats, _less, LESS_F64, sizes=COMPARE_SIZES),
+    Timed("compare", "x == y", "float64", _two_floats, _equal, EQUAL_F64, sizes=COMPARE_SIZES),
+    Timed("remainder", "x % 180.0", "float64", _spread_floats, _modulo_degrees, REMAINDER_F64),
+    Timed("remainder", "x % 1.0", "float64", _spread_floats, _modulo_unit, REMAINDER_F64),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
+    Timed("nanargmax", "np.nanargmax(x)", "float64", partial(_floats, np.float64), np.nanargmax, "nanargmax_f64",
+          sizes=NANARGMAX_SIZES),
+    Timed("mean", "np.mean(x)", "float64", partial(_floats, np.float64), np.mean, "mean_f64", sizes=MEAN_SIZES),
+    Timed("flatnonzero", "np.flatnonzero(m)", "bool, half True", partial(_mask, HALF), np.flatnonzero,
+          "flatnonzero_bool", sizes=FLATNONZERO_SIZES),
+    Timed("ix_", "np.ix_(rows, cols)", f"lists of n and {IX_COLUMNS} Python ints", _ix_lists, np.ix_, "ix_i64",
+          sizes=IX_SIZES),
+    Timed("nanmean", "np.nanmean(x)", "float64, 10% NaN", _floats_with_nans, np.nanmean, "nanmean_f64"),
+    Timed("nanvar", "np.nanvar(x)", "float64, 10% NaN", _floats_with_nans, np.nanvar, "nanvar_f64"),
+    Timed("nanvar", "np.nanstd(x)", "float64, 10% NaN", _floats_with_nans, np.nanstd, "nanvar_f64"),
+    Timed("nanvar", "np.nanstd(x, ddof=1)", "float64, 10% NaN", _floats_with_nans,
+          lambda x: np.nanstd(x, ddof=1), "nanvar_f64"),
+    Timed("quantile", "np.quantile(x, deciles)", "float64", partial(_floats, np.float64),
+          lambda x: np.quantile(x, DECILES), "quantile_f64"),
+    Timed("percentile", "np.percentile(x, 50)", "float64", partial(_floats, np.float64),
+          lambda x: np.percentile(x, MIDDLE_PERCENT), "percentile_f64"),
     Timed("compress", "x[mask]", "float32, half selected", partial(_masked, np.float32, HALF), lambda x, m: x[m], "compress_f32"),
     Timed("compress", "x[mask]", "float64, half selected", partial(_masked, np.float64, HALF), lambda x, m: x[m], "compress_f64"),
     Timed("compress", "x[mask]", "float64, few selected", partial(_masked, np.float64, FEW), lambda x, m: x[m], "compress_f64"),
@@ -720,6 +980,12 @@ TAKEN: tuple[Timed, ...] = (
     Timed("compress", "x[mask]", "float64, two-dimensional, half selected", partial(_masked_rows, np.float64, HALF), lambda x, m: x[m], "compress_f64"),
     Timed("maskfill", "np.putmask(x, mask, 0.0)", "float64, half selected", partial(_masked, np.float64, HALF), partial(_putmask, 0.0), "maskfill_f64"),
     Timed("maskfill", "np.copyto(x, 0.0, where=mask)", "float64, half selected", partial(_masked, np.float64, HALF), partial(_copyto, 0.0), "maskfill_f64"),
+    Timed("scatter", "x[idx] = v", "float64, idx in order", partial(_scatter, np.float64, IN_ORDER), _assign_at, "scatter_f64"),
+    Timed("scatter", "x[idx] = v", "float64, idx shuffled", partial(_scatter, np.float64, SHUFFLED), _assign_at, "scatter_f64"),
+    Timed("scatter", "x[idx] = 1.0", "float64, idx in order", partial(_scatter, np.float64, IN_ORDER), _fill_at, "scatter_f64"),
+    Timed("scatter", "np.put(x, idx, v)", "float64, idx in order", partial(_scatter, np.float64, IN_ORDER), _put, "scatter_f64"),
+    Timed("scatter", "x[idx] = v", "float32, idx shuffled", partial(_scatter, np.float32, SHUFFLED), _assign_at, "scatter_f32"),
+    Timed("scatter", "x[idx] = v", "int64, idx in order", partial(_scatter, np.int64, IN_ORDER), _assign_at, "scatter_f64"),
     Timed("nonzero", "np.nonzero(mask)", "bool, half selected", partial(_mask, HALF), np.nonzero, "nonzero_bool"),
     Timed("nonzero", "np.nonzero(mask)", "bool, few selected", partial(_mask, FEW), np.nonzero, "nonzero_bool"),
     Timed("nonzero", "np.where(mask)", "bool, half selected", partial(_mask, HALF), np.where, "nonzero_bool"),
@@ -736,8 +1002,16 @@ TAKEN: tuple[Timed, ...] = (
     Timed("where", "np.where(mask, a, b)", "float64, half true", partial(_selected, np.float64, HALF), np.where, "where_f64"),
     Timed("where", "np.where(mask, a, np.nan)", "float64, mostly true", partial(_selected, np.float64, MOSTLY),
           lambda m, a, b: np.where(m, a, np.nan), "where_f64"),
+    Timed("where", "np.where(mask, codes, -1)", "int64, half true", partial(_selected_codes, HALF),
+          lambda m, codes: np.where(m, codes, -1), "where_f64"),
+    Timed("where", "np.where(mask, a, b)", "float32, half true", partial(_selected, np.float32, HALF), np.where,
+          "where_f32"),
+    Timed("where", "np.where(mask, a, 0.0)", "float32, half true", partial(_selected, np.float32, HALF),
+          lambda m, a, b: np.where(m, a, 0.0), "where_f32"),
     Timed("cumsum", "np.cumsum(x)", "int64", partial(_ints, np.int64), np.cumsum, "cumsum_i64"),
     Timed("accumulate", "np.maximum.accumulate(x)", "int64", _spread_ints, np.maximum.accumulate, "cummax_i64"),
+    Timed("accumulate", "np.maximum.accumulate(x)", "float64", partial(_floats, np.float64), np.maximum.accumulate,
+          "cummax_f64"),
     Timed("accumulate", "np.fmax.accumulate(x)", "float64", partial(_floats, np.float64), np.fmax.accumulate,
           "cumfmax_f64"),
     Timed("accumulate", "np.fmax.accumulate(a, axis=0)", "float64 matrix", _window,
@@ -749,6 +1023,16 @@ TAKEN: tuple[Timed, ...] = (
     Timed("cumsum", "a.cumsum(axis=0)", "float64 matrix", _window, lambda a: a.cumsum(axis=0), "cumsum_rows_f64"),
     Timed("reduceat", "np.fmax.reduceat(x, starts)", f"float64, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
           partial(_runs, nan=REDUCEAT_NAN), np.fmax.reduceat, "fmax_reduce_f64"),
+    Timed("reduceat", "np.fmin.reduceat(x, starts)", f"float64, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
+          partial(_runs, nan=REDUCEAT_NAN), np.fmin.reduceat, "fmin_reduce_f64"),
+    Timed("reduceat", "np.fmax.reduceat(x, starts)", f"float32, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
+          partial(_runs, nan=REDUCEAT_NAN, dtype=np.float32), np.fmax.reduceat, "fmax_reduce_f32"),
+    Timed("reduceat", "np.fmin.reduceat(x, starts)", f"float32, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
+          partial(_runs, nan=REDUCEAT_NAN, dtype=np.float32), np.fmin.reduceat, "fmin_reduce_f32"),
+    Timed("reduceat", "np.maximum.reduceat(x, starts)", f"float64, runs of {REDUCEAT_RUN}",
+          partial(_runs, nan=0.0), np.maximum.reduceat, "maximum_reduce_f64"),
+    Timed("reduceat", "np.minimum.reduceat(x, starts)", f"float64, runs of {REDUCEAT_RUN}",
+          partial(_runs, nan=0.0), np.minimum.reduceat, "minimum_reduce_f64"),
     Timed("cumsum", "np.cumsum(mask)", "bool, half selected", partial(_mask, HALF), np.cumsum, "cumsum_bool"),
     Timed("any", "m.any(axis=1)", f"bool, {ANY_COLUMNS} columns, few True", partial(_matrix, FEW),
           lambda m: m.any(axis=1), "any_rows_bool"),
@@ -779,21 +1063,33 @@ TAKEN: tuple[Timed, ...] = (
           np.bincount, "bincount_i64"),
     *(Timed("unique", "np.unique(x)", f"int64, {classes} values", partial(_labels, classes), np.unique, "unique_i64")
       for classes in UNIQUE_LABELS),
+    *(Timed("unique", "np.unique(x, return_counts=True)", f"int64, {classes} values", partial(_labels, classes),
+            partial(np.unique, return_counts=True), "unique_counts_i64")
+      for classes in UNIQUE_LABELS),
+    *(Timed("unique", "np.unique(x, return_inverse=True)", f"int64, {classes} values", partial(_labels, classes),
+            partial(np.unique, return_inverse=True), "unique_inverse_i64")
+      for classes in UNIQUE_LABELS),
     Timed("isin", "np.isin(x, eight_values)", "int64, values close together", _narrow_ints, lambda x: np.isin(x, ISIN_TEST), "isin_i64"),
     Timed("isin", "np.isin(x, eight_values)", "int32, values close together", partial(_narrow_ints, dtype=np.int32),
           lambda x: np.isin(x, ISIN_TEST), "isin_i32"),
-    Timed("searchsorted", "np.searchsorted(a, v)", "float64, as many needles as elements", partial(_search, None), np.searchsorted, "searchsorted_f64"),
+    Timed("searchsorted", "np.searchsorted(a, v)", "float64, as many needles as elements", partial(_search, None), np.searchsorted, "searchsorted_f64", **SHORT_F64),
     Timed("searchsorted", "np.searchsorted(a, v)", "float64, 1,000 elements", partial(_search, SMALL_TABLE), np.searchsorted, "searchsorted_f64"),
-    Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float64, as many needles as elements", partial(_search, None), _search_right, "searchsorted_right_f64"),
+    Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float64, as many needles as elements", partial(_search, None), _search_right, "searchsorted_right_f64", **SHORT_F64),
     Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float64, 1,000 elements", partial(_search, SMALL_TABLE), _search_right, "searchsorted_right_f64"),
     Timed("searchsorted", "np.digitize(x, bins)", "float64, 1,000 bin edges", partial(_search, SMALL_TABLE), _digitize, "searchsorted_right_f64"),
+    Timed("searchsorted", "np.digitize(x, bins)", f"float64, {BIN_EDGES} bin edges", partial(_search, BIN_EDGES), _digitize, EDGES_F64),
+    Timed("searchsorted", "np.searchsorted(a, v)", f"float32, {BIN_EDGES} elements", partial(_f32_search, BIN_EDGES), np.searchsorted, EDGES_F32),
+    Timed("searchsorted", "np.searchsorted(a, v, side='right')", f"int64, {BIN_EDGES} elements", partial(_int_search, BIN_EDGES), _search_right, EDGES_I64),
     Timed("searchsorted", "np.searchsorted(a, v)", "float64, float32 needles, as many needles as elements",
-          partial(_search_f32_needles, None), np.searchsorted, "searchsorted_f64"),
+          partial(_search_f32_needles, None), np.searchsorted, "searchsorted_f64", **SHORT_F64),
     Timed("searchsorted", "np.searchsorted(a, v)", "float64, float32 needles, 1,000 elements",
           partial(_search_f32_needles, SMALL_TABLE), np.searchsorted, "searchsorted_f64"),
+    Timed("searchsorted", "np.searchsorted(a, v)", "float32, as many needles as elements", partial(_f32_search, None), np.searchsorted, "searchsorted_f32", **SHORT_F32),
+    Timed("searchsorted", "np.searchsorted(a, v)", "float32, 1,000 elements", partial(_f32_search, SMALL_TABLE), np.searchsorted, "searchsorted_f32"),
+    Timed("searchsorted", "np.searchsorted(a, v, side='right')", "float32, as many needles as elements", partial(_f32_search, None), _search_right, "searchsorted_right_f32", **SHORT_F32),
     Timed("searchsorted", "np.searchsorted(a, f)", "int64, one np.int64 needle", _int_search_one, np.searchsorted, "searchsorted_i64"),
     Timed("searchsorted", "np.searchsorted(a, f, side='right')", "int64, one np.int64 needle", _int_search_one, _search_right, "searchsorted_right_i64"),
-    Timed("searchsorted", "np.searchsorted(a, v)", "int64, as many needles as elements", partial(_int_search, None), np.searchsorted, "searchsorted_i64"),
+    Timed("searchsorted", "np.searchsorted(a, v)", "int64, as many needles as elements", partial(_int_search, None), np.searchsorted, "searchsorted_i64", **SHORT_I64),
     Timed("searchsorted", "np.searchsorted(a, v)", "int64, 1,000 elements", partial(_int_search, SMALL_TABLE), np.searchsorted, "searchsorted_i64"),
     Timed("searchsorted", "np.searchsorted(a, v, side='right')", "int64, as many needles as elements", partial(_int_search, None), _search_right, "searchsorted_right_i64"),
     Timed("searchsorted", "np.searchsorted(a, v, side='right')", "int64, 1,000 elements", partial(_int_search, SMALL_TABLE), _search_right, "searchsorted_right_i64"),
@@ -815,6 +1111,34 @@ TAKEN: tuple[Timed, ...] = (
     Timed("argsort", "np.argsort(np.flip(x), kind='stable')", "float64, a reversed view",
           partial(_floats, np.float64), lambda x: np.argsort(np.flip(x), kind="stable"), "argsort_f64",
           min_n=ARGSORT_MIN_N),
+    # The argsort kernels serving a stable sort of values and np.lexsort.
+    Timed("sort", "np.sort(x, kind='stable')", "float64", partial(_floats, np.float64), _stable_sort,
+          "sort_stable_f64", min_n=SORT_STABLE_MIN_N),
+    Timed("sort", "np.sort(x, kind='stable')", "int64, the whole range", _spread_ints, _stable_sort,
+          "sort_stable_i64", min_n=SORT_STABLE_MIN_N),
+    Timed("sort", "np.sort(x, kind='stable')", "uint64, the whole range", _unsigned, _stable_sort,
+          "sort_stable_u64", min_n=SORT_STABLE_MIN_N),
+    # In place, on a fresh copy each time: the copy is timed on both sides.
+    Timed("sort", "x.copy().sort(kind='stable')", "float64", partial(_floats, np.float64),
+          lambda x: x.copy().sort(kind="stable"), "sort_stable_f64", min_n=SORT_STABLE_MIN_N),
+    Timed("lexsort", "np.lexsort((x,))", "float64", partial(_floats, np.float64), lambda x: np.lexsort((x,)),
+          "lexsort_f64", min_n=LEXSORT_MIN_N),
+    # The issue's example: rows ordered by a key of ten values, ties by a float.
+    Timed("lexsort", "np.lexsort((x, y))", "float64, then int64 of ten values", _lexsort_keys,
+          lambda x, y: np.lexsort((x, y)), "lexsort_i64", min_n=LEXSORT_MIN_N),
+    # Gathering by an integer index: a loop of the binding's, at every size.
+    *(Timed("take", "a[idx]", f"{np.dtype(dtype).name}, {order} index", partial(_gathered, dtype, order),
+            lambda a, index: a[index], loop)
+      for dtype, loop in ((np.float64, "take_64"), (np.float32, "take_32")) for order in ("sorted", "random")),
+    *(Timed("take", "np.take(a, idx)", f"float64, {order} index", partial(_gathered, np.float64, order),
+            np.take, "take_64")
+      for order in ("sorted", "random")),
+    *(Timed("take", "m[idx]", f"float64, {GATHER_COLUMNS} columns, {order} index",
+            partial(_gathered, np.float64, order, columns=GATHER_COLUMNS), lambda m, index: m[index], "take_64")
+      for order in ("sorted", "random")),
+    Timed("take", "np.take(m, idx, axis=0)", f"float64, {GATHER_COLUMNS} columns, random index",
+          partial(_gathered, np.float64, "random", columns=GATHER_COLUMNS),
+          lambda m, index: np.take(m, index, axis=0), "take_64"),
     # The ufunc lane: NumPy's own loops without NumPy's call path, up to
     # LANE_MAX_ELEMENTS; above it the statements are measured as left to NumPy.
     Timed("ufunc", "a + b", "float64", _two_floats, np.add, "ufunc_lane", max_n=LANE_MAX_ELEMENTS),
@@ -841,18 +1165,28 @@ LEFT: tuple[Timed, ...] = (
     Timed("clip", "np.clip(x, -0.5, None)", "float64", partial(_floats, np.float64), lambda x: np.clip(x, LO, None), None),
     Timed("round", "np.round(x, 2)", "float32", partial(_floats, np.float32), lambda x: np.round(x, DECIMALS), None),
     Timed("median", "np.median(x)", "float32", partial(_floats, np.float32), np.median, None),
+    Timed("nanmean", "np.nanmean(x)", "float32", partial(_floats, np.float32), np.nanmean, None),
+    Timed("nanargmax", "np.nanargmax(x)", "float64, one NaN", _floats_with_nan, np.nanargmax, None,
+          sizes=NANARGMAX_SIZES),
+    Timed("mean", "np.mean(x)", "float32", partial(_floats, np.float32), np.mean, None, sizes=MEAN_SIZES),
+    Timed("flatnonzero", "np.flatnonzero(x)", "int64", partial(_ints, np.int64), np.flatnonzero, None,
+          sizes=FLATNONZERO_SIZES),
+    Timed("ix_", "np.ix_(mask, cols)", "a list of bools", _ix_mask_list, np.ix_, None, sizes=IX_SIZES),
+    Timed("nanvar", "np.nanstd(x)", "float32", partial(_floats, np.float32), np.nanstd, None),
     Timed("inplace", "a + b", "float64", _two_floats, np.add, None),
     Timed("inplace", "w -= 0.5", "float64", partial(_floats, np.float64), _subtract_scalar, None),
     Timed("inplace", "a + b", "float32", _two_float32s, np.add, None),
     Timed("inplace", "a * b", "float64", _two_floats, np.multiply, None),
     Timed("inplace", "a / b", "float64", _floats_and_near_one, np.divide, None),
+    Timed("compare", "x[::2] < 0.0", "float64, strided", partial(_floats, np.float64),
+          lambda x: x[::2] < THRESHOLD, None),
     Timed("astype", "x.astype(np.float64)", "uint8", _bytes, lambda x: x.astype(np.float64), None),
     Timed("sum", "np.sum(x)", "int64", partial(_ints, np.int64), np.sum, None),
     Timed("sum", "np.sum(x[::2])", "float32, strided", partial(_floats, np.float32), lambda x: np.sum(x[::2]), None),
     Timed("count_nonzero", "np.count_nonzero(x)", "int32", partial(_ints, np.int32), np.count_nonzero, None),
     Timed("cumsum", "np.cumsum(x)", "float64, exact kernels only", partial(_floats, np.float64), np.cumsum, None),
     Timed("accumulate", "np.add.accumulate(x)", "int64", partial(_ints, np.int64), np.add.accumulate, None),
-    Timed("accumulate", "np.maximum.accumulate(x)", "float64", partial(_floats, np.float64), np.maximum.accumulate,
+    Timed("accumulate", "np.minimum.accumulate(x)", "float64", partial(_floats, np.float64), np.minimum.accumulate,
           None),
     Timed("any", "m.any()", "bool, one-dimensional", partial(_mask, HALF), lambda m: m.any(), None),
     Timed("any", "m.any(axis=0, keepdims=True)", f"bool, {ANY_COLUMNS} columns", partial(_matrix, FEW),
@@ -875,12 +1209,17 @@ LEFT: tuple[Timed, ...] = (
     Timed("maskfill", "x[mask] = 0.0", "float32, value an np.float64", partial(_masked, np.float32, HALF),
           partial(_assign, np.float64(0.0)), None),
     Timed("maskfill", "np.copyto(x, 0.0)", "float64", partial(_floats, np.float64), lambda x: np.copyto(x, 0.0), None),
+    Timed("scatter", "x[idx] = v", "float64, idx in order but its last -1", partial(_scatter, np.float64, IN_ORDER, last=-1), _assign_at, None),
+    Timed("scatter", "x[idx] = v", "float16, idx in order", partial(_scatter, np.float16, IN_ORDER), _assign_at, None),
     Timed("where", "np.where(mask, 1.0, 0.0)", "bool, half selected", partial(_mask, HALF), lambda m: np.where(m, 1.0, 0.0), None),
-    Timed("where", "np.where(mask, a, b)", "float32, half true", partial(_selected, np.float32, HALF), np.where, None),
+    Timed("where", "np.where(mask, a, np.float64(0.0))", "float32, half true", partial(_selected, np.float32, HALF),
+          lambda m, a, b: np.where(m, a, np.float64(0.0)), None),
     Timed("argsort", "np.argsort(x)", "float64, the default kind", partial(_floats, np.float64), np.argsort, None),
     Timed("argsort", "np.argsort(x, kind='stable')", "float64, nearly sorted",
           _nearly_sorted_floats, _stable_argsort, None),
     Timed("argsort", "np.argsort(x, kind='stable')", "float32", partial(_floats, np.float32), _stable_argsort, None),
+    Timed("sort", "np.sort(x, kind='stable')", "float64, nearly sorted", _nearly_sorted_floats, _stable_sort, None),
+    Timed("sort", "np.sort(x)", "float64, the default kind", partial(_floats, np.float64), np.sort, None),
     Timed("ufunc", "a + b", "float64, strided", _strided_pair, np.add, None),
     Timed("ufunc", "a + b", "float16", lambda n: tuple(a.astype(np.float16) for a in _two_floats(n)), np.add, None),
 )

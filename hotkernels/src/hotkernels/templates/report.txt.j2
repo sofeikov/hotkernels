@@ -31,8 +31,17 @@ many rows NumPy splits it into. On the bn.* rows, calls to bottleneck's
 functions, "Left to NumPy" counts calls left to bottleneck.
 {% set uncounted = report.kernels | selectattr("installed") | selectattr("uncounted") | list %}
 {% if uncounted %}
-It is not counted for {% for kernel in uncounted %}{{ kernel.numpy_call }}{{ " and " if loop.revindex == 2 else (", " if not loop.last else "") }}{% endfor %}, since every add and
-subtract of float64 arrays passes their hook.
+It is not counted for {% for kernel in uncounted %}{{ kernel.numpy_call }}{{ " and " if loop.revindex == 2 else (", " if not loop.last else "") }}{% endfor %}, since every
+call of their operation on their element type passes their hook.
+{% endif %}
+{% set served = report.kernels | selectattr("served_by") | list %}
+{% if served %}
+{% set callers = served | map(attribute="numpy_call") | unique | list %}
+{% set servers = served | map(attribute="served_by") | unique | list %}
+The {% for call in callers %}"{{ call }}"{{ " and " if loop.revindex == 2 else (", " if not loop.last else "") }}{% endfor %} rows are the
+{% for name in servers %}{{ name }}{{ " and " if loop.revindex == 2 else (", " if not loop.last else "") }}{% endfor %} kernels serving other calls.
+They are counted apart, and not on the first line; np.lexsort counts once
+per key it sorts by.
 {% endif %}
 {% set lanes = report.kernels | selectattr("builtin") | selectattr("implementation", "equalto", "NumPy") | list %}
 {% set builtins = report.kernels | selectattr("builtin") | rejectattr("implementation", "equalto", "NumPy") | list %}

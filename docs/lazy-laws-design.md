@@ -345,6 +345,8 @@ Each of the seven laws above was taken through the rule of [Limits](#limits): it
 - **Four have a ceiling under 5% of one program.** A ceiling is not a gain: a constant read as a number saves the reading of one of an operation's two arrays, not the operation.
 - **One is worth building by this table,** a producer with two readers.
 
+The corpus has gained two loops of stencils since the table was taken, `gray_scott` and `wave`. The tool run on those two alone, on the M1 Pro, finds one law in one of them: two readers of one producer, 4.9% of `gray_scott` as a ceiling, and nothing in `wave`. They are not in the counts of the table.
+
 ### Whether each would give NumPy's bits
 
 Each equation was run in plain NumPy on arrays of 1 to 100,000 elements, a tenth of them zeros of both signs, infinities, NaN, the largest numbers and denormals, and compared bit for bit. That was a script outside the repository; what it found is now held by the records of [What is kept](#what-is-kept-and-what-would-bring-a-law-back), on the operands every law is held on.

@@ -33,13 +33,14 @@ The tool is [prototypes/lazy/programs/fusion_time.py](repo:prototypes/lazy/progr
 uv run --group apps --group workloads python -m prototypes.lazy.programs.fusion_time --size large --plain
 ```
 
-## Twenty-seven programs, twenty-six timed
+## Twenty-nine programs, twenty-eight timed
 
-The corpus, in [prototypes/lazy/programs/corpus.py](repo:prototypes/lazy/programs/corpus.py), is every program this repository times with and without `hotkernels.install()`, and six more added for this work. Each runs with `import numpy as np` or with the stand-in, and nothing else in it changes. Twenty-six of the twenty-seven run eagerly as well and are timed four ways; `monitor` calls `gather()` itself, so it runs with the stand-in only, and the timing tools pass over it.
+The corpus, in [prototypes/lazy/programs/corpus.py](repo:prototypes/lazy/programs/corpus.py), is every program this repository times with and without `hotkernels.install()`, and eight more added for this work. Each runs with `import numpy as np` or with the stand-in, and nothing else in it changes. Twenty-eight of the twenty-nine run eagerly as well and are timed four ways; `monitor` calls `gather()` itself, so it runs with the stand-in only, and the timing tools pass over it. The two simulations were added last, to set the limit below which nothing is fused ([below](#what-is-open-in-the-layer-and-is-not-fusion)); the tables and the figure of this chapter were taken before, and have the other twenty-six.
 
 | Programs | What they are | From |
 |---|---|---|
 | `regression`, `monitor`, `attention` | A linear regression, the same recording its loss as it goes, a transformer block in float32 | Examples written for the lazy layer |
+| `gray_scott`, `wave` | The Gray-Scott model of reaction and diffusion on 256 × 256 cells, the wave equation on a grid of 200 × 200: every array they compute has 65,536 or 39,204 elements | Written for the lazy layer after published code: Nicolas Rougier's *From Python to Numpy*, and Hans Petter Langtangen and Svein Linge's *Finite Difference Computing with PDEs* |
 | `perceptron`, `char_rnn`, `particle_filter`, `veros_eos`, `veros_isoneutral`, `veros_tke` | A two-layer perceptron, Karpathy's `min-char-rnn.py`, a bootstrap particle filter, three routines of the Veros ocean model | The four applications in `delivery/apps/` that are NumPy code |
 | `cavity_flow`, `hdiff`, `black_scholes` | A lid-driven cavity flow and a weather model's horizontal diffusion from npbench, Black-Scholes from dpbench | Published benchmarks, copied unchanged into [vendor/](repo:prototypes/lazy/programs/vendor/README.md) |
 | `trimesh_mesh`, `sklearn_metrics`, `empyrical_stats`, `skimage_pipeline`, `pandas_sales`, `astropy_timeseries` | Six programs that are calls into a library | The other six applications in `delivery/apps/` |
@@ -109,7 +110,7 @@ Before whole programs, the first fourteen kernels written by hand were timed alo
 
 ## Every program, four ways
 
-Here are the four ways side by side, for every program, against plain NumPy.
+Here are the four ways side by side, for every program, against plain NumPy. The same programs are timed every night, and [Over time]([[ root ]]report/history/#the-lazy-layer-run-by-run) draws them run by run.
 
 <figure class="widget">
 <div data-widget="fusiontimes" data-size="large" data-program="cavity_flow"></div>
@@ -314,6 +315,25 @@ That is a statement about one corpus on one machine, and it is weaker than it so
   - *The set of pending nodes kept the table of its largest moment,* so that after one graph of 44,000 nodes each later write walked 131,072 empty places: the Game of Life took 8.8 ms after another program's graph and 3.1 ms by itself.
 - **What is left behind NumPy there is a loop over single elements.** The Gauss-Seidel stencil updates one element at a time and runs at 0.45x; the search for local maxima at 0.73x; the symmetric rank update, on rows of 1 to 200 elements, at 0.70x. A lazy array around a number costs 60 to 100 ns an operation where NumPy's scalar costs 35 to 60 ns. The other seventeen are within 10% of NumPy or ahead, and five of those are further behind the eager program with the kernels, since what the kernels gain on rows of a hundred elements is about what the lazy arrays cost.
 
+### What a call made at once costs, lowered where it could be
+
+[Issue 310](https://github.com/sofeikov/hotkernels/issues/310) tried what could make a call on a small array cheaper, one change at a time, kept only if it lowered the cost, passed every test of the layer and gave NumPy's bits. Three changes were kept. What a function called through the stand-in is (which of the layer's sets hold it) is found once and kept on it, so `np.argmin(s)` costs 95 ns over NumPy's call where it cost 120. An index of numbers written in the program is handed to NumPy as the program wrote it, so `A[i, j] += A[i, j - 1]` costs 184 ns over NumPy where it cost 270. And `np.where(c, a, b)` on small arrays is NumPy's call on the values, 145 ns over where it was 590.
+
+One change was measured and not kept: handing out `a[i, j]` as NumPy's own scalar, not a lazy array around it. The Gauss-Seidel stencil went to 0.56x of the eager program, but `make_decision` fell to 0.61x, because a NumPy scalar beside a lazy array takes NumPy's road through `__array_ufunc__`, 250 ns more, and nothing in a layer that patches nothing can shorten it.
+
+Taken again, fused against the eager program with the same kernels, the quickest of 5 rounds in turn with each build, at load averages of 8.5 to 13.7 on the M1 Pro:
+
+| Program | Arrays | Eager, installed | Fused before | Fused now | Before | Now |
+|---|---|---|---|---|---|---|
+| `make_decision` | 32 elements | 89.7 ms | 125.2 ms | 121.5 ms | 0.72x | 0.74x |
+| `char_rnn` | 100 to 10,000 | 29.0 ms | 33.0 ms | 33.2 ms | 0.88x | 0.87x |
+| `perceptron` | 8,000 | 21.8 ms | 26.4 ms | 27.1 ms | 0.82x | 0.80x |
+| `seidel_2d` | single elements | 40.2 ms | 95.7 ms | 83.8 ms | 0.42x | 0.48x |
+| `syrk` | rows of 1 to 200 | 19.4 ms | 33.4 ms | 32.8 ms | 0.58x | 0.59x |
+| `local_maxima` | single elements | 11.2 ms | 15.6 ms | 14.9 ms | 0.72x | 0.75x |
+
+The recurrent network and the perceptron are where they were, within what a run moves by. What is left is a lazy array for every result, 30 to 50 ns an operation, and two calls of the recurrent network that still go through Python, about 1 ms of the 4 ms it is behind by. [The design](repo:docs/lazy-fusion-design.md#what-a-call-made-at-once-costs) has the figures.
+
 ### Another processor
 
 Everything above was measured on an Apple M1 Pro. The same was run on x86-64, an Intel Core i5-14600KF under Linux with NumPy 2.5.5, and the details are in [the design's section](repo:docs/lazy-fusion-design.md#another-processor). The figures here are of the second take of its tables: the four ways timed in turn, on one performance core with one BLAS thread, while other work ran on the machine.
@@ -341,12 +361,13 @@ Ten more programs were run, on x86-64 and then on the Apple M1 Pro, each the Num
 
 - **What handing a lazy array to a library costs.** scikit-learn is 2% slower with lazy arrays handed in, with the kernels installed, and the time is not in the layer: the library takes a longer road for an array type it does not know. scikit-image fails on one. Whether a program whose work is a library's should lose anything is open.
 - **More of NumPy in the deferred set.** The workloads make calls the layer does not defer: `np.histogram`, `np.bincount`, `np.interp`, `np.isin`, `np.unique`, `np.stack`, `x.astype(...)`, `np.clip` without `out=`. None sits inside an expression the kernels could take, but for `np.clip`, which is a maximum and a minimum, and a cast, which is a kernel nobody wrote.
-- **The limit below which a call is made at once.** 32,768 elements is in the middle of a range, 16,384 to 65,536, over which no program of the corpus runs 1% differently, and only two programs have arrays near it. Timed by itself, `(a + b) * a` on 40,000 elements takes 22.9 µs fused for NumPy's 17.7 µs, and is ahead from about 70,000: a computation costs about 6 µs whatever is in it.
+- **The limit below which a call is made at once.** It stays at 32,768, set by the two loops of stencils added to the corpus for it. Raised to 65,536, it would leave the wave equation, whose arrays have 39,204 elements, to NumPy's calls made at once: 0.96x of NumPy where it is 1.38x fused. Raised to 131,072, it would do the same to the Gray-Scott model on 65,536 elements, 1.00x where it is 1.41x. At 16,384 and at 32,768 both are within 1%. Timed by itself, `(a + b) * a` on 40,000 elements is slower fused than NumPy's, and is ahead only from about 70,000: a computation costs about 6 µs whatever is in it. An expression of several operations pays that back well below 70,000 elements. What is open is below the limit. The same loops on grids of 24,000 to 32,767 elements gain 1.16x to 1.39x with the limit lower, and no program of the corpus has its arrays there.
 - **Reductions along an axis, and a sum of a longer expression.** `sum(sq(V0))` is a kernel of its own; a sum of a longer expression computes the expression into an array first, because NumPy's order of addition is over the whole array, not over blocks. `np.max(np.abs(e))` is left to NumPy, and so is `np.sum(e ** 2, axis=-1)` unless the last axis has two to seven elements. The tool finds 6 ms removable in the regression's reductions, and under 2 ms in any other program on large arrays.
 
-What is parked is in four issues:
+- **What a call made at once costs,** which is what the programs on small arrays are behind by. [Issue 310](https://github.com/sofeikov/hotkernels/issues/310) lowered what it could without changing what the layer promises ([above](#what-a-call-made-at-once-costs-lowered-where-it-could-be)); what is left is a lazy array for each result, NumPy's own road for a NumPy scalar beside a lazy array, and two calls of the recurrent network that go through Python.
+
+What is parked is in three issues:
 
 - [Issue 309](https://github.com/sofeikov/hotkernels/issues/309): whether the limits set on the M1 Pro should move on x86-64.
-- [Issue 310](https://github.com/sofeikov/hotkernels/issues/310): what a call on a small array costs through a lazy array, and what could lower it.
 - [Issue 311](https://github.com/sofeikov/hotkernels/issues/311): the size at which a short expression is worth fusing.
 - [Issue 312](https://github.com/sofeikov/hotkernels/issues/312): the graph page showing what was fused: which operations a program of kernels made together, and which were given up.

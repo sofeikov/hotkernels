@@ -29,6 +29,10 @@ APPS = "applications"
 SORT = "argsort"
 # Calls a second program in use left to NumPy: docs/coverage-gaps-arm64.md.
 GAPS = "coverage gaps"
+# NumPy's plain elementwise loops and the copies that are their floor (issue 239).
+ELEMENTWISE = "elementwise loops"
+# Sorting along the short rows of a tall matrix (issue 209).
+SHORT_ROWS = "short-row sort"
 
 # Mask densities measured: the worst case for a branch predictor, and a sparse mask.
 DENSITIES = (0.5, 0.05)
@@ -57,6 +61,13 @@ UNIQUE_TABLE = 64
 # Elements of output the argsort candidates have per element of input: the
 # result, and the working memory of the C sorts (see survey/naive.c).
 ARGSORT_OUT_PER_ELEMENT = 5
+# Widths of the short-row sorts: the rows of two of trimesh's edges, of ten of
+# scikit-learn's top-k scores, of six and seven of a rolling median's windows,
+# and those in between (issue 209).
+SHORT_ROW_WIDTHS = (2, 3, 4, 5, 6, 7, 8, 10)
+# Widths at which the insertion sort NumPy runs on each row is measured as
+# well, without NumPy's call per row.
+SHORT_ROW_INSERTION_WIDTHS = (2, 6, 10)
 # Coverage gaps: the columns of the mask reduced down its columns, the rows of
 # the one reduced over a few long rows, and the columns of the mask whose True
 # elements are located. The shapes the program had were about 30 by 31 and 30
@@ -64,6 +75,17 @@ ARGSORT_OUT_PER_ELEMENT = 5
 ANY_COLUMNS = 31
 ANY_ROWS = 30
 NONZERO_COLUMNS = 22
+# Elementwise loops: int64 operands small enough that a product stays exact
+# (NumPy and the C both wrap, so this only keeps the values readable), the
+# scalar each comparison is made against, and the operations of each kind.
+MUL_I64_RANGE = 1 << 20
+SCALAR_I64 = "0"
+SCALAR_F64 = "0.5"
+ARITH_I64 = (("add", "x + y"), ("sub", "x - y"), ("mul", "x * y"), ("max", "np.maximum(x, y)"),
+             ("min", "np.minimum(x, y)"))
+ARITH_FLOAT = (("add", "x + y"), ("mul", "x * y"), ("div", "x / y"))
+COMPARISONS = (("lt", "<"), ("le", "<="), ("eq", "=="), ("ne", "!="))
+
 # Relative tolerances for kernels whose NumPy counterpart orders floating-point
 # operations differently (pairwise sums, fused multiply-add).
 RTOL_F32_SUM = 1e-2
@@ -548,6 +570,36 @@ def _argsort() -> list[Cand]:
     return cands
 
 
+def _short_rows() -> list[Cand]:
+    """np.sort and np.argsort along the rows of a matrix of a few columns, by a sorting network per width.
+
+    The float data is random, so no row holds a NaN or two equal elements:
+    every correct sort, stable or not, gives NumPy's answer. The C sorts all
+    rows in one call; NumPy calls its sort once per row.
+
+    Returns:
+        The candidates of this group, in measuring order.
+    """
+    cands = []
+    for cols in SHORT_ROW_WIDTHS:
+        rows = f"max(n // {cols}, 1)"
+        shape = f"({rows}, {cols})"
+        draw = {"f64": f"rng.random({shape})", "i64": f"rng.integers(-(1 << 40), 1 << 40, {shape})"}
+        args = ("ptr(m)", "ptr(out)", "len(m)", str(cols))
+        for t in ("f64", "i64"):
+            cands.append(Cand(f"sort_rows_{t} {cols} columns", SHORT_ROWS, "np.sort(m, axis=1)", f"sort_rows_{t}",
+                              "ppii", {"m": draw[t], "out": "np.empty_like(m)"}, args, "out", "np.sort(m, axis=1)",
+                              out="out", alloc=True, work="m.size"))
+            cands.append(Cand(f"argsort_rows_{t} {cols} columns", SHORT_ROWS, "np.argsort(m, axis=1)",
+                              f"argsort_rows_{t}", "ppii", {"m": draw[t], "out": "np.empty(m.shape, np.int64)"},
+                              args, "out", "np.argsort(m, axis=1)", out="out", alloc=True, work="m.size"))
+        if cols in SHORT_ROW_INSERTION_WIDTHS:
+            cands.append(Cand(f"sort_rows_f64 {cols} columns (insertion)", SHORT_ROWS, "np.sort(m, axis=1)",
+                              "sort_rows_insertion_f64", "ppii", {"m": draw["f64"], "out": "np.empty_like(m)"},
+                              args, "out", "np.sort(m, axis=1)", out="out", alloc=True, work="m.size"))
+    return cands
+
+
 def _coverage_gaps() -> list[Cand]:
     """The calls of docs/coverage-gaps-arm64.md that had no survey row.
 
@@ -604,6 +656,60 @@ def _coverage_gaps() -> list[Cand]:
     return cands
 
 
+def _elementwise_loops() -> list[Cand]:
+    """NumPy's plain elementwise loops, each against naive C and a copy of the same bytes (issue 239).
+
+    A binary operation reads two arrays and writes one, so twice the time of
+    a copy is the floor it can reach. The copies are their own candidates,
+    `x.copy()` against a C copy, so that the floor is measured on the same
+    run.
+
+    Returns:
+        The candidates of this group, in measuring order.
+    """
+    cands = []
+    for t, size in (("f64", 8), ("f32", 4)):
+        cands.append(Cand(f"ew copy_{t} (floor)", ELEMENTWISE, "x.copy()", f"ew_copy_{t}", "ppi",
+                          {"x": _RANDOM[t], "out": f"np.empty(n, {_DTYPE[t]})"}, ("ptr(x)", "ptr(out)", "n"),
+                          "out", "x", out="out", alloc=True))
+    cands.append(Cand("ew copy_bool (floor)", ELEMENTWISE, "m.copy()", "ew_copy_u8", "ppi",
+                      {"m": "rng.random(n) < 0.5", "out": "np.empty(n, bool)"}, ("ptr(m)", "ptr(out)", "n"),
+                      "out", "m", out="out", alloc=True))
+    for op, stmt in ARITH_I64:
+        x = f"rng.integers(-{MUL_I64_RANGE}, {MUL_I64_RANGE}, n)" if op == "mul" else _RANDOM["i64"]
+        cands.append(Cand(f"ew {op}_i64 {stmt}", ELEMENTWISE, stmt, f"ew_{op}_i64", "pppi",
+                          {"x": x, "y": x, "out": "np.empty(n, np.int64)"},
+                          ("ptr(x)", "ptr(y)", "ptr(out)", "n"), "out", stmt, out="out", alloc=True))
+    for t in ("f64", "f32"):
+        for op, stmt in ARITH_FLOAT:
+            cands.append(Cand(f"ew {op}_{t} {stmt}", ELEMENTWISE, stmt, f"ew_{op}_{t}", "pppi",
+                              {"x": _RANDOM[t], "y": _RANDOM[t], "out": f"np.empty(n, {_DTYPE[t]})"},
+                              ("ptr(x)", "ptr(y)", "ptr(out)", "n"), "out", stmt, out="out", alloc=True))
+    for t, scalar, kind in (("i64", SCALAR_I64, "i"), ("f64", SCALAR_F64, "d")):
+        values = "rng.integers(-4, 4, n)" if t == "i64" else "np.round(rng.random(n), 1)"
+        for op, sign in COMPARISONS:
+            stmt = f"x {sign} y"
+            cands.append(Cand(f"ew {op}_{t} {stmt}", ELEMENTWISE, stmt, f"ew_{op}_{t}", "pppi",
+                              {"x": values, "y": values, "out": "np.empty(n, bool)"},
+                              ("ptr(x)", "ptr(y)", "ptr(out)", "n"), "out", stmt, out="out", alloc=True))
+            stmt = f"x {sign} {scalar}"
+            cands.append(Cand(f"ew {op}_{t} {stmt}", ELEMENTWISE, stmt, f"ew_{op}_{t}_scalar", f"p{kind}pi",
+                              {"x": values, "out": "np.empty(n, bool)"},
+                              ("ptr(x)", scalar, "ptr(out)", "n"), "out", stmt, out="out", alloc=True))
+    for t in ("f64", "f32"):
+        with_nan = f"np.where(rng.random(n) < {NAN_SHARE}, np.nan, {_RANDOM[t]}).astype({_DTYPE[t]})"
+        cands.append(Cand(f"ew isnan_{t}", ELEMENTWISE, "np.isnan(x)", f"ew_isnan_{t}", "ppi",
+                          {"x": with_nan, "out": "np.empty(n, bool)"}, ("ptr(x)", "ptr(out)", "n"),
+                          "out", "np.isnan(x)", out="out", alloc=True))
+    masks = {"a": "rng.random(n) < 0.5", "b": "rng.random(n) < 0.5", "out": "np.empty(n, bool)"}
+    for op, stmt in (("and", "a & b"), ("or", "a | b")):
+        cands.append(Cand(f"ew {op}_bool {stmt}", ELEMENTWISE, stmt, f"ew_{op}_bool", "pppi", masks,
+                          ("ptr(a)", "ptr(b)", "ptr(out)", "n"), "out", stmt, out="out", alloc=True))
+    cands.append(Cand("ew not_bool ~a", ELEMENTWISE, "~a", "ew_not_bool", "ppi", masks,
+                      ("ptr(a)", "ptr(out)", "n"), "out", "~a", out="out", alloc=True))
+    return cands
+
+
 def candidates() -> list[Cand]:
     """List every candidate the survey measures.
 
@@ -612,5 +718,5 @@ def candidates() -> list[Cand]:
     """
     groups = (_argmax, _controls, _mask_selection, _counting, _nonzero, _accumulations, _searching,
               _clip, _any_all, _indexing, _membership_and_binning, _elementwise, _stepped_slices,
-              _second_shortlist, _applications, _argsort, _coverage_gaps)
+              _second_shortlist, _applications, _argsort, _coverage_gaps, _elementwise_loops, _short_rows)
     return [cand for group in groups for cand in group()]

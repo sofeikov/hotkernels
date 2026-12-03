@@ -89,10 +89,12 @@ jobs:
       # NumPy of that platform. `--unlocked` because CI checks what the pull
       # request holds, a changed reference included; the lock is for kernel runs.
       - run: uv run judge check interp_f64 --unlocked
-      # The same for nanstd_cols_f64, whose reference fuses its square and add
-      # on ARM64 and not on x86-64, as bottleneck's builds do. Its oracle is
-      # the bottleneck installed on the platform.
+      # The same for the nanstd kernels, whose references fuse their square
+      # and add on ARM64 and not on x86-64, as bottleneck's builds do. Their
+      # oracle is the bottleneck installed on the platform.
       - run: uv run judge check nanstd_cols_f64 --unlocked
+      - run: uv run judge check nanstd_rows_f64 --unlocked
+      - run: uv run judge check nanstd_all_f64 --unlocked
       # Every hooked NumPy call, with and without hotkernels installed, on the
       # NumPy in uv.lock.
       - run: uv run delivery check --jobs "$DELIVERY_JOBS"
@@ -146,8 +148,10 @@ jobs:
       - run: uv run judge selftest --no-speed
       # As in the macOS job: the reference of interp_f64 differs by architecture.
       - run: uv run judge check interp_f64 --unlocked
-      # As in the macOS job: nanstd_cols_f64 against this platform's bottleneck.
+      # As in the macOS job: the nanstd kernels against this platform's bottleneck.
       - run: uv run judge check nanstd_cols_f64 --unlocked
+      - run: uv run judge check nanstd_rows_f64 --unlocked
+      - run: uv run judge check nanstd_all_f64 --unlocked
       # Every hooked NumPy call, with and without hotkernels installed, on the
       # NumPy in uv.lock, with the x86-64 kernels.
       - run: uv run delivery check
@@ -162,3 +166,23 @@ jobs:
       # reads it, switched on: code nothing runs stops being right unseen. See
       # "The seven, tried" in docs/lazy-laws-design.md.
       - run: uv run --group dev pytest tests/test_lazy_*.py --two-readers
+
+  # The binding's memory safety, which the other jobs check only by results
+  # (issue 274). On the hosted x86-64 runner, beside the others.
+  binding-memory:
+    needs: scope
+    if: needs.scope.outputs.tests == 'true'
+    runs-on: ubuntu-latest # x86-64, with GCC and its sanitizer runtimes
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      # Every array the cases make ends at an inaccessible page, as the
+      # judge's buffers do: a kernel, assembly or C, or a loop of the binding
+      # that reads or writes one byte past an array crashes its worker.
+      - run: uv run delivery check --guard-pages
+      # The binding and the C kernels built with AddressSanitizer and
+      # UndefinedBehaviorSanitizer, into build/sanitize, and every case run on
+      # that build: an access outside any buffer the C code owns or is given,
+      # its own scratch on the stack and from malloc included, or undefined
+      # behaviour, stops the run with the sanitizer's report.
+      - run: uv run delivery sanitize

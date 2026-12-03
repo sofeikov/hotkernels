@@ -1,5 +1,7 @@
-// The twenty-six programs of the corpus that run eagerly, each run four ways.
-// (The corpus has twenty-seven; monitor runs with the stand-in only.)
+// The twenty-six programs of the corpus that run eagerly, each run four ways, as
+// timed before gray_scott and wave were added for issue 311. (The corpus has
+// twenty-nine; monitor runs with the stand-in only, and the two loops of
+// stencils are timed in docs/lazy-fusion-design.md, "Planning".)
 //
 // One row per program. The filled dot is the fused run with hotkernels
 // installed, against the program on plain NumPy: the figure the lazy layer is

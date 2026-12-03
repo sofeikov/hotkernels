@@ -15,6 +15,7 @@ untouched.
 """
 from __future__ import annotations
 
+import math
 import operator
 import platform
 import sys
@@ -50,9 +51,11 @@ BOTTLENECK_PROBE_SEED = 192
 # Names platform.machine() gives an ARM64 processor: arm64 on macOS, aarch64 on Linux.
 ARM64_MACHINES = ("arm64", "aarch64")
 # Whether this is an ARM64 machine, where the binding has the in-place add,
-# subtract, multiply and divide loops. They are not built for other
-# architectures.
+# subtract, multiply and divide loops and the float64 comparison loops. They
+# are not built for other architectures.
 ON_ARM64 = platform.machine() in ARM64_MACHINES
+# The names platform.machine() gives x86-64 under Linux and macOS.
+X86_64_MACHINES = ("x86_64", "AMD64")
 # The operation of the in-place loops. The binding does not count the calls
 # they leave to NumPy, since every float64 and float32 add and subtract and
 # every float64 multiply and divide reaches them, so the report leaves that
@@ -65,6 +68,39 @@ INPLACE_ARM64_ONLY = "ARM64 only: see docs/gradient-step-findings.md"
 PROBE_INPLACE_N = {np.float64: 131072, np.float32: 65536}
 # Value the in-place probes add to or subtract from each element.
 PROBE_INPLACE_STEP = 0.375
+# The operation of the float64 remainder loop, `x % c` with a number for c.
+# Like the in-place loops, the binding does not count the calls it leaves to
+# NumPy: every float64 remainder reaches the hook.
+REMAINDER = "remainder"
+# Whether the binding has the float64 remainder loop: on ARM64 and on x86-64.
+HAS_REMAINDER_LOOP = ON_ARM64 or platform.machine() in X86_64_MACHINES
+# Why the remainder loop is not installed on another architecture.
+REMAINDER_NOT_BUILT = "ARM64 and x86-64 only: see docs/remainder-design.md"
+# The divisors of the remainder probe: an angle in degrees, the fractional
+# part, a negative divisor, and 2 pi, which takes a division where the others
+# are powers of two or not.
+PROBE_REMAINDER_DIVISORS = (180.0, 1.0, -2.5, 2 * math.pi)
+# The probe's dividends are (i - PROBE_N / 2) * PROBE_REMAINDER_STEP: both
+# signs, zero, and exact multiples of some divisors.
+PROBE_REMAINDER_STEP = 0.625
+
+# The operation of the float64 comparison loops, as the binding counts the
+# calls they leave to NumPy.
+COMPARE = "compare"
+# Why the comparison loops are not installed on another architecture.
+COMPARE_ARM64_ONLY = "ARM64 only: see docs/elementwise-arm64-findings.md"
+# The comparison loops, by ufunc name: the operator a user writes for each.
+COMPARE_OPERATORS = {
+    "less": "<", "less_equal": "<=", "greater": ">", "greater_equal": ">=", "equal": "==", "not_equal": "!=",
+}
+# Values the comparison probes place among their elements: zeros of both
+# signs, the infinities, NumPy's NaN, a signalling NaN and a negative NaN with
+# a payload, as bit patterns of float64, and the number they compare with.
+PROBE_COMPARE_SPECIALS = (
+    0x0000000000000000, 0x8000000000000000, 0x7FF0000000000000, 0xFFF0000000000000,
+    0x7FF8000000000000, 0x7FF4000000000001, 0xFFF8000000000123,
+)
+PROBE_COMPARE_NUMBER = 0.5
 
 # Element count of a probe array. Large enough for every size threshold in
 # the binding, small enough that install() stays fast.
@@ -96,10 +132,19 @@ PROBE_BYTE = 7
 PROBE_FILL = 2.5
 # Value the masked-assignment probe writes into an integer array.
 PROBE_INT_FILL = 7
+# Step between neighbouring positions of the scatter probes, which wrap at
+# half of PROBE_N. It shares no factor with PROBE_N // 2, so every position of
+# the first half is written twice, out of order, and the second write must
+# stay.
+PROBE_SCATTER_STEP = 7
 
 # Length of the runs the reduceat probe cuts its array into: the length the
 # kernel was timed for.
 PROBE_RUN = 16
+# Every how many elements the reduceat probes of np.maximum and np.minimum
+# put a NaN: about every other run of PROBE_RUN holds one, so that both a NaN
+# result and a maximum or minimum are checked.
+PROBE_PROPAGATING_NAN_STRIDE = 37
 
 # Columns of the matrix the argmax(axis=1) probes search: narrower than the
 # rows the binding gives to the kernels, so its own loop takes them.
@@ -131,6 +176,20 @@ PROBE_FACTOR = 3
 # elements, which a sort that is not stable would put in another order.
 PROBE_SORT_STEP = 617
 PROBE_SORT_TIES = 4
+# The NaNs of the float64 stable-sort probes, as bit patterns of float64:
+# NumPy's NaN, and a negative one with a payload. A stable sort keeps them in
+# their order, bits and all.
+PROBE_SORT_NANS = (0x7FF8000000000000, 0xFFF8000000000123)
+# The second key of the lexsort probes groups the probe's values this many
+# to a group, so each of its values is held by many elements.
+PROBE_LEXSORT_GROUP = 50
+# Columns of the matrix the short-row sort probes sort along its rows: one of
+# the widths the loops take.
+PROBE_SORT_ROWS_COLS = 10
+# Every how many rows of the float64 short-row probe matrix a group of five
+# rows places zeros of both signs and a NaN, each in its own way (see
+# _sort_rows_matrix): few enough rows that the loop keeps the call.
+PROBE_SORT_ROWS_EVERY = 20
 
 # The float sum probes add the values ((i * PROBE_SORT_STEP) mod
 # PROBE_SUM_N - PROBE_SUM_N // 2) / PROBE_SUM_DIVISOR + PROBE_SUM_OFFSET.
@@ -145,10 +204,26 @@ PROBE_SORT_TIES = 4
 PROBE_SUM_N = 1003
 PROBE_SUM_DIVISOR = 7
 PROBE_SUM_OFFSET = 0.1
+# Every how many elements the nanmean, nanvar and nanstd probes hold a NaN:
+# not a divisor of 8, so the NaNs move across the lanes of NumPy's running sums.
+PROBE_NAN_EVERY = 5
+# Every how many rows the probe of the sum along rows holds a row of negative
+# zeros.
+PROBE_SUM_ROWS_ZEROS_EVERY = 5
 
 # Element count of the sorted array the search probes look in. It differs
 # from PROBE_N so that a kernel which confused its two lengths would fail.
 PROBE_TABLE_N = 37
+# Element count of the sorted array the probes of the counts over a short
+# array look in: few enough for every element type's count on either
+# architecture (SEARCH_EDGES_MAX_F64, _F32 and _I64 in hook_method.c). The
+# float probes make the last element a NaN.
+PROBE_EDGES_N = 7
+# The longest sorted array of float64, float32 and int64 that the binding
+# counts rather than searches, as SEARCH_EDGES_MAX_F64, _F32 and _I64 in
+# hook_method.c, which were measured on each architecture: an Apple M1 Pro
+# and an Intel Core i5-14600KF. Shown in the report.
+SEARCH_EDGES_MAX_F64, SEARCH_EDGES_MAX_F32, SEARCH_EDGES_MAX_I64 = (15, 10, 12) if ON_ARM64 else (20, 24, 10)
 
 
 @dataclass(frozen=True)
@@ -204,15 +279,25 @@ class KernelInfo:
     # Why the kernel has no hook, or None when it has one.
     unbound_reason: str | None = None
     # True for a loop built into the binding, for calls on short arrays or
-    # for accumulations along the first axis of a matrix, or for in-place adds
-    # and subtracts, which is plain C in the hook files and not a kernel from
-    # `kernels/`: the judge never sees it, and `report()` shows it as exact C
-    # and does not count it among the kernels.
+    # for accumulations along the first axis of a matrix, or for in-place adds,
+    # subtracts, multiplies and divides and float64 comparisons, which is plain C
+    # in the hook files and not a kernel from `kernels/`: the judge never sees
+    # it, and `report()` shows it as exact C and does not count it among the
+    # kernels.
     builtin: bool = False
     # What `report()` shows in its Kernel column for a row built into the
     # binding that is not C of its own, or None for C: "NumPy" for the ufunc
     # lane, which calls NumPy's own loops.
     implementation: str | None = None
+    # For a row that is not a kernel of its own but another NumPy call a
+    # kernel serves, the name of that kernel, as in `kernels/`: the stable
+    # np.sort and np.lexsort rows, served by the argsort kernels, and the
+    # np.nanargmax, np.mean and np.flatnonzero rows, served by argmax, sum
+    # and nonzero kernels. The binding
+    # counts such calls apart, under this row's `name`; the report takes the
+    # row's implementation and result from that kernel and does not count the
+    # row among the kernels. None for every other row.
+    served_by: str | None = None
 
 
 def describe(value: object) -> tuple:
@@ -387,6 +472,61 @@ def _inplace(dtype: type, in_place: Callable[[np.ndarray, np.ndarray], np.ndarra
     return in_place(w, b) is w, w
 
 
+def _compare_operands(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return two float64 arrays of `n` elements for the comparison probes.
+
+    The first holds the values (i mod 7) / 4 - 0.75, which meet the probe's
+    number and each other; the second is the first turned around. Every
+    PROBE_COMPARE_SPECIALS value is placed in both, at different positions,
+    so each meets a number, itself and another special value.
+
+    Args:
+        n: Element count, at least twice the number of special values.
+
+    Returns:
+        (x, y).
+    """
+    x = (np.arange(n) % 7) / 4.0 - 0.75
+    y = x[::-1].copy()
+    specials = np.array(PROBE_COMPARE_SPECIALS, dtype=np.uint64).view(np.float64)
+    x[1:1 + 2 * len(specials):2] = specials
+    y[1:1 + 2 * len(specials):2] = specials
+    y[2:2 + len(specials)] = specials
+    return x, y
+
+
+def _compare(ufunc: np.ufunc) -> tuple[np.ndarray, ...]:
+    """Probe a comparison loop: an array against an array, against a number on either side, and under errstate.
+
+    Each call is made on PROBE_N elements and on SMALL_PROBE_N, below the
+    loop's step of 16 and above it. The last calls run under
+    np.errstate(invalid="raise") on arrays with NaNs, where NumPy neither
+    warns nor raises.
+
+    Args:
+        ufunc: np.less, np.less_equal, np.greater, np.greater_equal, np.equal
+            or np.not_equal.
+
+    Returns:
+        The results, in order.
+    """
+    results = []
+    for n in (PROBE_N, SMALL_PROBE_N):
+        x, y = _compare_operands(n)
+        results += [ufunc(x, y), ufunc(x, PROBE_COMPARE_NUMBER), ufunc(PROBE_COMPARE_NUMBER, x)]
+        with np.errstate(all="raise"):
+            results += [ufunc(x, y), ufunc(x, np.nan)]
+    return tuple(results)
+def _remainder() -> list[np.ndarray]:
+    """Probe the float64 remainder loop: `x % c` on PROBE_N values of both signs for each of PROBE_REMAINDER_DIVISORS.
+
+    Returns:
+        One result per divisor.
+    """
+    x = (np.arange(PROBE_N, dtype=np.float64) - PROBE_N // 2) * PROBE_REMAINDER_STEP
+    return [x % divisor for divisor in PROBE_REMAINDER_DIVISORS]
+
+
 def _clip_i64_with(clip: Callable[[np.ndarray, int, int], np.ndarray]) -> np.ndarray:
     """Probe the int64 path of a clip hook: SMALL_PROBE_N values around zero clamped to PROBE_INT_BOUNDS.
 
@@ -447,6 +587,183 @@ def _median() -> list:
         x = order * 0.5
         answers.append(np.median(x, axis=None) if n % 2 == 0 else np.median(x))
     return answers
+
+
+def _nan_values() -> np.ndarray:
+    """Return the array the nanmean, nanvar and nanstd probes reduce: _sum_float's float64 values with NaNs.
+
+    Every PROBE_NAN_EVERY-th element is a NaN, so the NaNs fall on both
+    sides of the boundaries of NumPy's blocks of 8 and 128 elements. The mean
+    and the variance in NumPy's order, with zeros added in the NaNs' places,
+    differ from those of a sum that skips the NaNs' places, adds one element
+    after another, splits at n / 2 not rounded to a multiple of 8 or has
+    leaves of 256 elements, so a kernel that adds in any of those orders fails.
+    """
+    steps = (np.arange(PROBE_SUM_N) * PROBE_SORT_STEP) % PROBE_SUM_N - PROBE_SUM_N // 2
+    x = steps / PROBE_SUM_DIVISOR + PROBE_SUM_OFFSET
+    x[::PROBE_NAN_EVERY] = np.nan
+    return x
+
+
+def _nanmean() -> list:
+    """Probe the function hook: `np.nanmean(x)` and `np.nanmean(x, axis=0)` on _nan_values.
+
+    Returns:
+        The two means.
+    """
+    x = _nan_values()
+    return [np.nanmean(x), np.nanmean(x, axis=0)]
+
+
+def _nanvar(call: Callable) -> list:
+    """Probe the function hook of `np.nanvar` or `np.nanstd`: on _nan_values, with ddof 0 and 1.
+
+    Args:
+        call: np.nanvar or np.nanstd.
+
+    Returns:
+        The two results.
+    """
+    x = _nan_values()
+    return [call(x), call(x, ddof=1)]
+
+
+# Index of the NaN the nanargmax probe places before its largest element,
+# which is at SMALL_PROBE_INDEX: np.argmax would answer this index.
+PROBE_NAN_INDEX = 3
+# Shape of the matrix the mean and flatnonzero probes reshape their first
+# PROBE_N elements into: PROBE_ROWS rows.
+PROBE_MATRIX_SHAPE = (PROBE_ROWS, PROBE_N // PROBE_ROWS)
+# The sequences the ix_ probe builds its open mesh from: a list of Python
+# ints out of order, a tuple, and a one-dimensional int32 array.
+PROBE_IX_LIST = [5, 0, 3, 3, 1]
+PROBE_IX_TUPLE = (2, 4)
+PROBE_IX_ARRAY_N = 3
+
+
+def _nanargmax(dtype: type) -> list:
+    """Probe the function hook: `np.nanargmax(x)` on a short array, alone and after a NaN.
+
+    The first array has its largest element at SMALL_PROBE_INDEX and again
+    after it, so the first of two equal largest must win. The second has a
+    NaN before it as well: NumPy answers SMALL_PROBE_INDEX, where np.argmax
+    would answer the NaN's index, so a hook that took the call fails.
+
+    Args:
+        dtype: np.float32 or np.float64.
+
+    Returns:
+        The two indices.
+    """
+    x = _marked(dtype, SMALL_PROBE_N, SMALL_PROBE_INDEX, 1.0)
+    x[-1] = 1.0
+    gapped = x.copy()
+    gapped[PROBE_NAN_INDEX] = np.nan
+    return [np.nanargmax(x), np.nanargmax(gapped)]
+
+
+def _mean() -> list:
+    """Probe the function hook: `np.mean(x)` on floats whose sum depends on the order of the additions.
+
+    The values are _sum_float's, whole and as a matrix of their first
+    PROBE_N, which NumPy sums as one run of its buffer.
+
+    Returns:
+        The two means.
+    """
+    steps = (np.arange(PROBE_SUM_N) * PROBE_SORT_STEP) % PROBE_SUM_N - PROBE_SUM_N // 2
+    x = steps / PROBE_SUM_DIVISOR + PROBE_SUM_OFFSET
+    return [np.mean(x), np.mean(x[:PROBE_N].reshape(PROBE_MATRIX_SHAPE))]
+
+
+def _flatnonzero() -> list:
+    """Probe the function hook: `np.flatnonzero(mask)` on the stride mask, flat and as a matrix.
+
+    Returns:
+        The two index arrays.
+    """
+    mask = _stride_mask()
+    return [np.flatnonzero(mask), np.flatnonzero(mask.reshape(PROBE_MATRIX_SHAPE))]
+
+
+def _ix() -> list:
+    """Probe the function hook: `np.ix_` of a list, a tuple and an int32 array.
+
+    The answer carries each array's strides and whether it is a view, which
+    a caller can see and `describe` does not compare.
+
+    Returns:
+        The tuple of arrays, their strides, and whether each has a base.
+    """
+    mesh = np.ix_(PROBE_IX_LIST, PROBE_IX_TUPLE, np.arange(PROBE_IX_ARRAY_N, dtype=np.int32))
+    return [mesh, [a.strides for a in mesh], [a.base is not None for a in mesh]]
+
+
+# The quantiles the quantile probes ask for, as fractions: a single one, and
+# the deciles and both ends, which fall in many digits of the selection.
+PROBE_QUANTILE = 0.3
+PROBE_QUANTILES = tuple(i / 10 for i in range(11))
+# The percentile probes' percentages: a single whole number, which NumPy
+# divides by 100, and quartiles beside the ends.
+PROBE_PERCENTILE = 50
+PROBE_PERCENTILES = (0, 25, 50, 75, 100)
+# Every how many elements the probe of bottleneck's nanmedian holds a NaN.
+PROBE_NANMEDIAN_NAN_EVERY = 7
+
+
+def _shuffled_halves(n: int) -> np.ndarray:
+    """Return the halves of 1 to n, shuffled by PROBE_SORT_STEP, which has no factor in common with PROBE_N or PROBE_N - 1.
+
+    Args:
+        n: Element count.
+
+    Returns:
+        A float64 array of `n` distinct elements, in no order, so that the
+        selection by bits serves it rather than the shortcut for an array in
+        order.
+    """
+    return (np.arange(n) * PROBE_SORT_STEP % n + 1) * 0.5
+
+
+def _quantile() -> list:
+    """Probe the function hook: `np.quantile` of shuffled halves, one quantile and the deciles.
+
+    One quantile of PROBE_N elements, and the deciles and both ends of
+    PROBE_N - 1, which lie between two elements, so a call that took the
+    wrong neighbour or did not interpolate as NumPy's `_lerp` does fails.
+
+    Returns:
+        The two results.
+    """
+    return [np.quantile(_shuffled_halves(PROBE_N), PROBE_QUANTILE),
+            np.quantile(_shuffled_halves(PROBE_N - 1), list(PROBE_QUANTILES))]
+
+
+def _percentile() -> list:
+    """Probe the function hook: `np.percentile` of shuffled halves, a whole percentage and quartiles.
+
+    Returns:
+        The two results.
+    """
+    return [np.percentile(_shuffled_halves(PROBE_N), PROBE_PERCENTILE),
+            np.percentile(_shuffled_halves(PROBE_N - 1), list(PROBE_PERCENTILES))]
+
+
+def _bn_nanmedian() -> list:
+    """Probe the bottleneck hook: `bn.nanmedian` of shuffled halves, even and odd, and with NaNs.
+
+    bottleneck is in sys.modules when this runs. The array with a NaN every
+    PROBE_NANMEDIAN_NAN_EVERY elements reaches the selection over the numbers
+    alone, which a NaN counted among them would move off the middle.
+
+    Returns:
+        The three medians, Python floats.
+    """
+    nanmedian = sys.modules[BOTTLENECK_MODULE].nanmedian
+    gapped = _shuffled_halves(PROBE_N)
+    gapped[::PROBE_NANMEDIAN_NAN_EVERY] = np.nan
+    return [nanmedian(_shuffled_halves(PROBE_N)), nanmedian(_shuffled_halves(PROBE_N - 1), axis=None),
+            nanmedian(gapped)]
 
 
 def _stride_mask() -> np.ndarray:
@@ -524,6 +841,45 @@ def _maskfill(assign: Callable[[np.ndarray, np.ndarray, object], None], dtype: t
     return x
 
 
+def _scatter_positions() -> np.ndarray:
+    """Return the np.intp positions the scatter probes write: each of the first PROBE_N // 2 twice, out of order."""
+    return np.arange(PROBE_N, dtype=np.intp) * PROBE_SCATTER_STEP % (PROBE_N // 2)
+
+
+def _assign_at(x: np.ndarray, positions: np.ndarray, value: object) -> None:
+    """Run `x[positions] = value`."""
+    x[positions] = value
+
+
+def _put(x: np.ndarray, positions: np.ndarray, value: object) -> None:
+    """Run `np.put(x, positions, value)`."""
+    np.put(x, positions, value)
+
+
+def _scatter(assign: Callable[[np.ndarray, np.ndarray, object], None], dtype: type = np.float64,
+             fill: object = None) -> np.ndarray:
+    """Probe a write through an integer index: `x[idx] = v` or `np.put(x, idx, v)`.
+
+    The values are the selection probes' array back to front, all different
+    and with -0.0 last, so a loop that kept the first of two writes to one
+    position, or lost the sign of a zero, fails.
+
+    Args:
+        assign: Writes its third argument into its first at the positions in
+            its second, in place.
+        dtype: Element type of the target and of the values.
+        fill: A scalar to write instead of the array of values, of a kind the
+            binding takes for `dtype`; None writes the array.
+
+    Returns:
+        The target afterwards.
+    """
+    x = _selection_values(dtype)
+    value = _selection_values(dtype)[::-1].copy() if fill is None else fill
+    assign(x, _scatter_positions(), value)
+    return x
+
+
 def _nonzero_method(mask: np.ndarray) -> tuple:
     """Return `mask.nonzero()`."""
     return mask.nonzero()
@@ -553,17 +909,20 @@ def _nonzero_2d(function: Callable[[np.ndarray], tuple]) -> tuple:
     return function(_stride_mask().reshape(PROBE_ROWS, -1))
 
 
-def _where() -> np.ndarray:
-    """Probe the function hook: `np.where(mask, a, b)` on float64, with a mask True at every PROBE_STRIDE-th position.
+def _where(dtype: type = np.float64) -> np.ndarray:
+    """Probe the function hook: `np.where(mask, a, b)`, with a mask True at every PROBE_STRIDE-th position.
 
     The two arrays differ at every position, so an element taken from the
     wrong one fails the probe. The first element of `a`, which is taken, and
     the second of `b`, which is taken too, are -0.0.
 
+    Args:
+        dtype: Element type of `a` and `b`: np.float64 or np.float32.
+
     Returns:
         What the call returned.
     """
-    a = np.arange(PROBE_N, dtype=np.float64)
+    a = np.arange(PROBE_N, dtype=dtype)
     b = -a - 1.0
     a[0] = -0.0
     b[1] = -0.0
@@ -614,6 +973,18 @@ def _cumfmax() -> np.ndarray:
     return np.fmax.accumulate(np.array(values, np.float64))
 
 
+def _cummax_f64() -> np.ndarray:
+    """Probe the ufunc method hook: `np.maximum.accumulate(x)` on float64 with one NaN, in the middle.
+
+    The output is the running maximum before the NaN and the NaN from it on.
+    A kernel that skipped the NaN, as `np.fmax` does, or let the running
+    maximum through after it, fails.
+    """
+    values = _running_max_probe()
+    values[PROBE_N // 2] = float("nan")
+    return np.maximum.accumulate(np.array(values, np.float64))
+
+
 def _rows_probe(call: Callable[[np.ndarray], np.ndarray], values: list[float]) -> np.ndarray:
     """Probe a row loop: an accumulation along the first axis of a PROBE_ROWS-row float64 matrix.
 
@@ -656,21 +1027,40 @@ def _rows_cumfmax() -> np.ndarray:
     return _rows_probe(np.fmax.accumulate, values)
 
 
-def _fmax_reduceat() -> np.ndarray:
-    """Probe the ufunc method hook: `np.fmax.reduceat(x, starts)` on float64, in runs of PROBE_RUN.
+def _reduceat(ufunc: np.ufunc, dtype: type) -> np.ndarray:
+    """Probe the ufunc method hook: `ufunc.reduceat(x, starts)`, in runs of PROBE_RUN.
 
     The values are those of the running-maximum probes, with a NaN at every
-    PROBE_STRIDE-th position; every run holds numbers, so no result is a NaN.
-    The last start is repeated, which gives the first of the two the single
-    element at that start, as NumPy does when a start is not below the next.
-    A kernel that let a NaN through, or reduced the wrong elements, fails.
+    PROBE_STRIDE-th position for `np.fmax` and `np.fmin`, where every run
+    still holds numbers, so no result is a NaN; and at every
+    PROBE_PROPAGATING_NAN_STRIDE-th for `np.maximum` and `np.minimum`, where
+    a run that holds one gives a NaN and the others a number (on ARM64 only:
+    on x86-64 such a call is NumPy's, and their probe holds no NaN). The last start is repeated, which
+    gives the first of the two the single element at that start, as NumPy
+    does when a start is not below the next. A kernel that handled a NaN the
+    other ufunc's way, took the wrong one of maximum and minimum, or reduced
+    the wrong elements, fails.
+
+    Args:
+        ufunc: `np.fmax`, `np.fmin`, `np.maximum` or `np.minimum`.
+        dtype: `np.float64`, or `np.float32` for `np.fmax` and `np.fmin`.
+            Every probe value is exact in both.
+
+    Returns:
+        What the call returned.
     """
     values = _running_max_probe()
-    for i in range(PROBE_STRIDE, PROBE_N, PROBE_STRIDE):
-        values[i] = float("nan")
+    propagating = ufunc in (np.maximum, np.minimum)
+    # On x86-64 the binding leaves a NaN result of np.maximum and np.minimum
+    # to NumPy, whose NaN there is its own (any_nan_f64 in hook_method.c), so
+    # a NaN in their probe would be a call the kernel must not take.
+    if not (propagating and platform.machine() in X86_64_MACHINES):
+        stride = PROBE_PROPAGATING_NAN_STRIDE if propagating else PROBE_STRIDE
+        for i in range(stride, PROBE_N, stride):
+            values[i] = float("nan")
     starts = list(range(0, PROBE_N, PROBE_RUN))
     starts.insert(-1, starts[-1])
-    return np.fmax.reduceat(np.array(values, np.float64), np.array(starts, np.intp))
+    return ufunc.reduceat(np.array(values, dtype), np.array(starts, np.intp))
 
 
 def _any_rows(reduce: Callable[[np.ndarray], np.ndarray]) -> np.ndarray:
@@ -770,6 +1160,30 @@ def _sum_method_of(x: np.ndarray) -> object:
     return x.sum()
 
 
+def _sum_rows(dtype: type, call: Callable[[np.ndarray], np.ndarray]) -> np.ndarray:
+    """Probe `np.sum(m, axis=-1)` or `m.sum(axis=-1)` on short rows whose sums depend on the order of the additions.
+
+    Row r is (1, h, h) with h half the spacing of the element type at 1, or
+    all negative zeros when r is a multiple of PROBE_SUM_ROWS_ZEROS_EVERY.
+    From the left, 1 + h rounds back to 1 twice and the row sums to 1;
+    adding h + h first gives the next value above 1. NumPy's sum of negative
+    zeros is +0.0, and a loop that started from -0.0 or from the first
+    element would keep the sign.
+
+    Args:
+        dtype: np.float32 or np.float64.
+        call: Makes the call on the matrix.
+
+    Returns:
+        What the call returned.
+    """
+    half_step = np.finfo(dtype).eps / 2
+    row = np.array([1.0, half_step, half_step], dtype)
+    m = np.tile(row, (PROBE_N // row.size, 1))
+    m[::PROBE_SUM_ROWS_ZEROS_EVERY] = -0.0
+    return call(m)
+
+
 def _count_nonzero(dtype: type) -> object:
     """Probe the function hook: `np.count_nonzero(x)` on the stride mask as `dtype`."""
     return np.count_nonzero(_stride_mask().astype(dtype))
@@ -804,6 +1218,27 @@ def _unique() -> np.ndarray:
     of the range, or lost the sign, or did not sort, fails.
     """
     return np.unique(np.resize(np.array([7, -3, 0], np.int64), PROBE_N))
+
+
+def _unique_counts() -> tuple:
+    """Probe the function hook: `np.unique(x, return_counts=True)` on PROBE_N int64 values with gaps.
+
+    The elements are -3, 0 and 7 in an order that gives each a different
+    count, so a kernel that counted in the wrong place, or wrote a count for
+    a value that is absent, fails.
+    """
+    return np.unique(np.resize(np.array([7, -3, 0, 7, 0, 7], np.int64), PROBE_N), return_counts=True)
+
+
+def _unique_inverse() -> tuple:
+    """Probe the function hook: `np.unique` with every flag on a matrix of PROBE_N int64 values with gaps.
+
+    The inverse has the matrix's shape and numbers -3, 0 and 7 as 0, 1 and
+    2; the first index of each is a different place, so a kernel that numbered
+    the range rather than the values present, or lost the shape, fails.
+    """
+    x = np.resize(np.array([0, 7, 0, -3], np.int64), PROBE_N).reshape(PROBE_ROWS, -1)
+    return np.unique(x, return_index=True, return_inverse=True, return_counts=True)
 
 
 def _isin(dtype: type = np.int64) -> np.ndarray:
@@ -857,6 +1292,52 @@ def _searchsorted_i64(side: str) -> np.ndarray:
     return np.searchsorted(table, np.arange(PROBE_N, dtype=np.int64) % PROBE_TABLE_N, side=side)
 
 
+def _searchsorted_f32(side: str) -> list:
+    """Probe the method hook: `np.searchsorted` on float32 for needles that are elements.
+
+    Every needle equals one element, so the two sides differ by one at each of
+    them: a call that reached the kernel of the other side fails. The needles
+    are searched as a float32 array and as one `np.float32`.
+
+    Args:
+        side: The `side` argument of the call, 'left' or 'right'.
+
+    Returns:
+        What the calls returned.
+    """
+    table = np.arange(PROBE_TABLE_N, dtype=np.float32)
+    needles = (np.arange(PROBE_N) % PROBE_TABLE_N).astype(np.float32)
+    return [np.searchsorted(table, needles, side=side), np.searchsorted(table, needles[PROBE_INDEX], side=side)]
+
+
+def _search_edges(dtype: type) -> list:
+    """Probe the count over a short sorted array: `np.searchsorted` on both sides, and `np.digitize`.
+
+    The array holds PROBE_EDGES_N whole numbers, the last of them a NaN for
+    a float type. The needles cycle through every element, halfway between
+    two, a NaN for a float type, and the numbers beyond both ends, so the
+    two sides differ at every element and a NaN element changes the right
+    side's answer for a NaN needle.
+
+    Args:
+        dtype: Element type of the array and the needles: np.float64,
+            np.float32 or np.int64.
+
+    Returns:
+        What the calls returned.
+    """
+    table = np.arange(PROBE_EDGES_N, dtype=dtype)
+    steps = np.arange(PROBE_N) % (2 * PROBE_EDGES_N + 4) - 2
+    if dtype == np.int64:
+        needles = steps.astype(np.int64)
+    else:
+        table[-1] = np.nan
+        needles = (steps / 2).astype(dtype)
+        needles[::PROBE_EDGES_N] = np.nan
+    return [np.searchsorted(table, needles), np.searchsorted(table, needles, side="right"),
+            np.digitize(needles, table), np.digitize(needles, table, right=True)]
+
+
 def _interp() -> np.ndarray:
     """Probe the function hook: `np.interp` through points on the line y = 2x."""
     points = np.arange(PROBE_TABLE_N, dtype=np.float64)
@@ -904,6 +1385,47 @@ def _bottleneck(function: str) -> list:
     return [call(a, axis=0, **keywords) for a in (x, windows)]
 
 
+def _bottleneck_rows(function: str) -> list:
+    """Probe a bottleneck hook along the contiguous axis: axis 1 of the probe matrix transposed, in two layouts.
+
+    The layouts are C order, whose rows are the probe matrix's columns with
+    their special values, and a view of overlapping rows. Otherwise as
+    `_bottleneck`.
+
+    Args:
+        function: "nanmean", "nanstd", "nanmin" or "nanmax"; nanstd is called
+            with ddof=1, as pandas calls it.
+
+    Returns:
+        The two results.
+    """
+    call = getattr(sys.modules[BOTTLENECK_MODULE], function)
+    keywords = {"ddof": 1} if function == "nanstd" else {}
+    x = np.ascontiguousarray(_bottleneck_probe_matrix().T)
+    windows = np.lib.stride_tricks.as_strided(x.ravel(), (x.size - x.shape[1] + 1, x.shape[1]), (8, 8))
+    return [call(a, axis=1, **keywords) for a in (x, windows)]
+
+
+def _bottleneck_all(function: str) -> list:
+    """Probe a bottleneck hook over every element: each column of the probe matrix as a one-dimensional array, then the whole matrix.
+
+    The columns carry the special values one at a time: all NaN, zeros of
+    each sign last, infinities among NaN. Otherwise as `_bottleneck`.
+
+    Args:
+        function: "nanmean", "nanstd", "nanmin" or "nanmax"; nanstd is called
+            with ddof=1, as pandas calls it.
+
+    Returns:
+        The results, Python floats.
+    """
+    call = getattr(sys.modules[BOTTLENECK_MODULE], function)
+    keywords = {"ddof": 1} if function == "nanstd" else {}
+    x = _bottleneck_probe_matrix()
+    columns = [call(np.ascontiguousarray(x[:, j]), **keywords) for j in range(x.shape[1])]
+    return columns + [call(x, axis=None, **keywords)]
+
+
 def _argsort(dtype: type) -> np.ndarray:
     """Probe the method hook: `np.argsort(x, kind="stable")` on shuffled values with ties.
 
@@ -918,6 +1440,161 @@ def _argsort(dtype: type) -> np.ndarray:
     """
     values = [(PROBE_SORT_STEP * i % PROBE_N) // PROBE_SORT_TIES for i in range(PROBE_N)]
     return np.argsort(np.array(values, dtype), kind="stable")
+
+
+def _stable_sort_values(dtype: type) -> np.ndarray:
+    """Return the array the stable sort and lexsort probes sort: the argsort probe's values, with ties.
+
+    For float64 the group of zeros alternates between -0.0 and 0.0, and the
+    largest group holds NaNs of the two bit patterns PROBE_SORT_NANS: equal
+    elements of different bits, which a sort that rebuilt its elements from
+    their keys, or that was not stable, would change.
+
+    Args:
+        dtype: Element type of the array.
+
+    Returns:
+        A new one-dimensional array of PROBE_N elements.
+    """
+    groups = np.array([(PROBE_SORT_STEP * i % PROBE_N) // PROBE_SORT_TIES for i in range(PROBE_N)])
+    x = groups.astype(dtype)
+    if dtype == np.float64:
+        zeros = np.flatnonzero(groups == 0)
+        x[zeros[::2]] = -0.0
+        bits = x.view(np.uint64)
+        nans = np.flatnonzero(groups == groups.max())
+        for k, pattern in enumerate(PROBE_SORT_NANS):
+            bits[nans[k::len(PROBE_SORT_NANS)]] = pattern
+    return x
+
+
+def _sort_stable_function() -> np.ndarray:
+    """Probe the function hook: `np.sort(x, kind="stable")` on the float64 stable-sort probe array."""
+    return np.sort(_stable_sort_values(np.float64), kind="stable")
+
+
+def _sort_stable_method(dtype: type) -> np.ndarray:
+    """Probe the method hook: `x.sort(kind="stable")` in place, returning the array it sorted."""
+    x = _stable_sort_values(dtype)
+    x.sort(kind="stable")
+    return x
+
+
+def _lexsort(dtype: type) -> np.ndarray:
+    """Probe the type slot: `np.lexsort((x, y))` with both keys of `dtype`.
+
+    `x` is the stable-sort probe array and `y` its values in coarser groups
+    of PROBE_LEXSORT_GROUP, so the second key's ties are decided by the
+    first: the slot is called twice, the second time with indices that are
+    not in order.
+
+    Args:
+        dtype: Element type of both keys.
+
+    Returns:
+        What the call returned.
+    """
+    x = _stable_sort_values(dtype)
+    y = (np.arange(PROBE_N) * PROBE_SORT_STEP % PROBE_N // PROBE_LEXSORT_GROUP).astype(dtype)
+    return np.lexsort((x, y))
+
+
+def _sort_rows_matrix(dtype: type) -> np.ndarray:
+    """Return the matrix the short-row sort probes sort: PROBE_SORT_ROWS_COLS columns of shuffled values with ties.
+
+    Each row holds the values ((PROBE_SORT_STEP * i) mod PROBE_N) //
+    PROBE_SORT_TIES for its stretch of i, so most rows hold equal elements,
+    whose order a sort that is not NumPy's would change. For float64 four
+    rows in every PROBE_SORT_ROWS_EVERY hold zeros of both signs, at
+    both ends and in both orders, and a fifth a NaN: rows whose order NumPy
+    decides, and which a sorting network would put in another order.
+
+    Args:
+        dtype: Element type of the matrix.
+
+    Returns:
+        A new C-ordered matrix.
+    """
+    values = [(PROBE_SORT_STEP * i % PROBE_N) // PROBE_SORT_TIES for i in range(PROBE_N)]
+    rows = PROBE_N // PROBE_SORT_ROWS_COLS
+    m = np.array(values[: rows * PROBE_SORT_ROWS_COLS], dtype).reshape(rows, PROBE_SORT_ROWS_COLS)
+    if dtype == np.float64:
+        m[0::PROBE_SORT_ROWS_EVERY, :2] = (-0.0, 0.0)
+        m[1::PROBE_SORT_ROWS_EVERY, :2] = (0.0, -0.0)
+        m[2::PROBE_SORT_ROWS_EVERY, [0, -1]] = (-0.0, 0.0)
+        m[3::PROBE_SORT_ROWS_EVERY, [0, -1]] = (0.0, -0.0)
+        m[4::PROBE_SORT_ROWS_EVERY, 1] = np.nan
+    return m
+
+
+def _sort_rows_function() -> np.ndarray:
+    """Probe the function hook: `np.sort(m, axis=1)` on the float64 probe matrix."""
+    return np.sort(_sort_rows_matrix(np.float64), axis=1)
+
+
+def _sort_rows_method(dtype: type) -> np.ndarray:
+    """Probe the method hook: `m.sort(axis=1)` in place, returning the matrix it sorted."""
+    m = _sort_rows_matrix(dtype)
+    m.sort(axis=1)
+    return m
+
+
+def _argsort_rows(dtype: type) -> np.ndarray:
+    """Probe the method hook: `np.argsort(m, axis=1)` of the default kind, whose order of ties must be NumPy's."""
+    return np.argsort(_sort_rows_matrix(dtype), axis=1)
+# Columns of the matrix whose rows the gather probes take: three float64 are
+# 24 bytes, a row the loop copies in two pieces that overlap, and three
+# float32 are 12.
+PROBE_TAKE_COLS = 3
+
+
+def _take_values(dtype: type) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return what the gather probes index: an array, a matrix, and an index for each.
+
+    The array is _selection_values (a negative zero, then whole numbers),
+    and the matrix the same values in rows of PROBE_TAKE_COLS. Each index
+    holds every position once, shuffled by PROBE_SORT_STEP, with its first
+    and last position among them, in a two-dimensional index for the array
+    and a one-dimensional one for the matrix.
+
+    Args:
+        dtype: Element type of the array and the matrix.
+
+    Returns:
+        (array, index of the array, matrix, index of the matrix's rows).
+    """
+    x = _selection_values(dtype)
+    rows = PROBE_N // PROBE_TAKE_COLS
+    m = x[: rows * PROBE_TAKE_COLS].reshape(rows, PROBE_TAKE_COLS)
+    flat_index = (np.arange(PROBE_N, dtype=np.intp) * PROBE_SORT_STEP % PROBE_N).reshape(-1, PROBE_TAKE_COLS + 1)
+    row_index = np.arange(rows, dtype=np.intp) * PROBE_SORT_STEP % rows
+    return x, flat_index, m, row_index
+
+
+def _take_index(dtype: type) -> tuple[np.ndarray, np.ndarray]:
+    """Probe the indexing hook: `x[idx]` with a two-dimensional index, and `m[idx]` on rows.
+
+    Args:
+        dtype: Element type of the probe arrays.
+
+    Returns:
+        What the two calls returned.
+    """
+    x, flat_index, m, row_index = _take_values(dtype)
+    return x[flat_index], m[row_index]
+
+
+def _take_method(dtype: type) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Probe the method hook: `np.take(x, idx)`, `x.take(idx)` and `np.take(m, idx, axis=0)`.
+
+    Args:
+        dtype: Element type of the probe arrays.
+
+    Returns:
+        What the three calls returned.
+    """
+    x, flat_index, m, row_index = _take_values(dtype)
+    return np.take(x, flat_index), x.take(flat_index), np.take(m, row_index, axis=0)
 
 
 # Element count of the ufunc lane's probes: far below every threshold of the lane.
@@ -1008,6 +1685,13 @@ HOOKS: tuple[Hook, ...] = (
     Hook("slot.argmax.f64", TYPE_SLOT, (Probe("argmax_f64", partial(_argext_method, np.float64, "argmax", 1.0)),)),
     Hook("slot.argmin.f32", TYPE_SLOT, (Probe("argmin_f32", partial(_argext_method, np.float32, "argmin", -1.0)),)),
     Hook("slot.argmin.f64", TYPE_SLOT, (Probe("argmin_f64", partial(_argext_method, np.float64, "argmin", -1.0)),)),
+    # The stable kind's argsort entry of each 64-bit type, which np.lexsort
+    # calls once per key. C's long and long long are two types with a table each.
+    Hook("slot.argsort.f64", TYPE_SLOT, (Probe("lexsort_f64", partial(_lexsort, np.float64)),)),
+    Hook("slot.argsort.i64", TYPE_SLOT, (Probe("lexsort_i64", partial(_lexsort, np.int64)),)),
+    Hook("slot.argsort.u64", TYPE_SLOT, (Probe("lexsort_u64", partial(_lexsort, np.uint64)),)),
+    Hook("slot.argsort.longlong", TYPE_SLOT, (Probe("lexsort_i64", partial(_lexsort, np.longlong)),)),
+    Hook("slot.argsort.ulonglong", TYPE_SLOT, (Probe("lexsort_u64", partial(_lexsort, np.ulonglong)),)),
     Hook("loop.clip.f32", INNER_LOOP, (Probe("clip_f32", partial(_clip, np.float32)),)),
     Hook("loop.clip.f64", INNER_LOOP, (Probe("clip_f64", partial(_clip, np.float64)),)),
     *((
@@ -1021,7 +1705,10 @@ HOOKS: tuple[Hook, ...] = (
              (Probe("multiply_inplace_f64", partial(_inplace, np.float64, operator.imul)),)),
         Hook("loop.divide.f64", INNER_LOOP,
              (Probe("divide_inplace_f64", partial(_inplace, np.float64, operator.itruediv)),)),
+        *(Hook(f"loop.{name}.f64", INNER_LOOP, (Probe(f"{name}_f64", partial(_compare, getattr(np, name))),))
+          for name in COMPARE_OPERATORS),
     ) if ON_ARM64 else ()),
+    *((Hook("loop.remainder.f64", INNER_LOOP, (Probe("remainder_f64", _remainder),)),) if HAS_REMAINDER_LOOP else ()),
     Hook("function.argmax", FUNCTION, (
         Probe("argmax_f32", partial(_argext_function, np.float32, np.argmax, 1.0)),
         Probe("argmax_f64", partial(_argext_function, np.float64, np.argmax, 1.0)),
@@ -1042,6 +1729,8 @@ HOOKS: tuple[Hook, ...] = (
         Probe("sum_u8", _sum_function),
         Probe("sum_f32", partial(_sum_float, np.float32, np.sum)),
         Probe("sum_f64", partial(_sum_float, np.float64, np.sum)),
+        Probe("sum_rows_f64", partial(_sum_rows, np.float64, lambda m: np.sum(m, axis=-1))),
+        Probe("sum_rows_f32", partial(_sum_rows, np.float32, lambda m: np.sum(m, axis=-1))),
     )),
     Hook("function.histogram", FUNCTION, (Probe("histogram_f64", _histogram),)),
     Hook("function.bincount", FUNCTION, (
@@ -1078,6 +1767,7 @@ HOOKS: tuple[Hook, ...] = (
         Probe("nonzero_bool", partial(_nonzero, np.where)),
         Probe("nonzero_2d_bool", partial(_nonzero_2d, np.where)),
         Probe("where_f64", _where),
+        Probe("where_f32", partial(_where, np.float32)),
     )),
     Hook("function.clip", FUNCTION, (
         Probe("clip_f32", partial(_clip, np.float32)),
@@ -1091,12 +1781,31 @@ HOOKS: tuple[Hook, ...] = (
     Hook("function.round", FUNCTION, (Probe("round_f64", partial(_round_with, np.round)),)),
     Hook("function.around", FUNCTION, (Probe("round_f64", partial(_round_with, np.around)),)),
     Hook("function.median", FUNCTION, (Probe("median_f64", _median),)),
-    Hook("function.unique", FUNCTION, (Probe("unique_i64", _unique),)),
+    Hook("function.quantile", FUNCTION, (Probe("quantile_f64", _quantile),)),
+    Hook("function.percentile", FUNCTION, (Probe("percentile_f64", _percentile),)),
+    Hook("function.unique", FUNCTION, (Probe("unique_i64", _unique), Probe("unique_counts_i64", _unique_counts),
+                                       Probe("unique_inverse_i64", _unique_inverse))),
+    Hook("function.sort", FUNCTION, (
+        Probe("sort_rows_f64", _sort_rows_function),
+        Probe("sort_stable_f64", _sort_stable_function),
+    )),
+    Hook("function.nanmean", FUNCTION, (Probe("nanmean_f64", _nanmean),)),
+    Hook("function.nanvar", FUNCTION, (Probe("nanvar_f64", partial(_nanvar, np.nanvar)),)),
+    Hook("function.nanstd", FUNCTION, (Probe("nanvar_f64", partial(_nanvar, np.nanstd)),)),
+    Hook("function.nanargmax", FUNCTION, (
+        Probe("nanargmax_f32", partial(_nanargmax, np.float32)),
+        Probe("nanargmax_f64", partial(_nanargmax, np.float64)),
+    )),
+    Hook("function.mean", FUNCTION, (Probe("mean_f64", _mean),)),
+    Hook("function.flatnonzero", FUNCTION, (Probe("flatnonzero_bool", _flatnonzero),)),
+    Hook("function.ix_", FUNCTION, (Probe("ix_i64", _ix),)),
     Hook("method.astype", METHOD, (Probe("cast_u8_f32", _astype),)),
     Hook("method.sum", METHOD, (
         Probe("sum_u8", _sum_method),
         Probe("sum_f32", partial(_sum_float, np.float32, _sum_method_of)),
         Probe("sum_f64", partial(_sum_float, np.float64, _sum_method_of)),
+        Probe("sum_rows_f64", partial(_sum_rows, np.float64, lambda m: m.sum(axis=-1))),
+        Probe("sum_rows_f32", partial(_sum_rows, np.float32, lambda m: m.sum(axis=-1))),
     )),
     Hook("method.nonzero", METHOD, (
         Probe("nonzero_bool", partial(_nonzero, _nonzero_method)),
@@ -1114,6 +1823,11 @@ HOOKS: tuple[Hook, ...] = (
         Probe("searchsorted_right_f64", _searchsorted_right),
         Probe("searchsorted_i64", partial(_searchsorted_i64, "left")),
         Probe("searchsorted_right_i64", partial(_searchsorted_i64, "right")),
+        Probe("searchsorted_f32", partial(_searchsorted_f32, "left")),
+        Probe("searchsorted_right_f32", partial(_searchsorted_f32, "right")),
+        Probe("searchsorted_edges_f64", partial(_search_edges, np.float64)),
+        Probe("searchsorted_edges_f32", partial(_search_edges, np.float32)),
+        Probe("searchsorted_edges_i64", partial(_search_edges, np.int64)),
     )),
     Hook("method.argmax", METHOD, (
         Probe("argmax_f32", partial(_argext_small_method, np.float32, "argmax", 1.0)),
@@ -1136,12 +1850,20 @@ HOOKS: tuple[Hook, ...] = (
         Probe("cummax_i64", partial(_cummax, np.maximum)),
         Probe("cummax_i64", partial(_cummax, np.fmax)),
         Probe("cumfmax_f64", _cumfmax),
+        Probe("cummax_f64", _cummax_f64),
         Probe("cumsum_rows_f64", partial(_rows_cumsum, np.add.accumulate)),
         Probe("cumprod_rows_f64", _rows_cumprod),
         Probe("cummax_rows_f64", _rows_cummax),
         Probe("cumfmax_rows_f64", _rows_cumfmax),
     )),
-    Hook("ufunc.reduceat", METHOD, (Probe("fmax_reduce_f64", _fmax_reduceat),)),
+    Hook("ufunc.reduceat", METHOD, (
+        Probe("fmax_reduce_f64", partial(_reduceat, np.fmax, np.float64)),
+        Probe("fmin_reduce_f64", partial(_reduceat, np.fmin, np.float64)),
+        Probe("maximum_reduce_f64", partial(_reduceat, np.maximum, np.float64)),
+        Probe("minimum_reduce_f64", partial(_reduceat, np.minimum, np.float64)),
+        Probe("fmax_reduce_f32", partial(_reduceat, np.fmax, np.float32)),
+        Probe("fmin_reduce_f32", partial(_reduceat, np.fmin, np.float32)),
+    )),
     Hook("method.any", METHOD, (
         Probe("any_rows_bool", partial(_any_rows, _any_method)),
         Probe("any_cols_bool", partial(_any_cols, _any_cols_method)),
@@ -1151,8 +1873,23 @@ HOOKS: tuple[Hook, ...] = (
         Probe("argsort_f64", partial(_argsort, np.float64)),
         Probe("argsort_i64", partial(_argsort, np.int64)),
         Probe("argsort_u64", partial(_argsort, np.uint64)),
+        Probe("argsort_rows_f64", partial(_argsort_rows, np.float64)),
+        Probe("argsort_rows_i64", partial(_argsort_rows, np.int64)),
+    )),
+    Hook("method.sort", METHOD, (
+        Probe("sort_rows_f64", partial(_sort_rows_method, np.float64)),
+        Probe("sort_rows_i64", partial(_sort_rows_method, np.int64)),
+        Probe("sort_stable_f64", partial(_sort_stable_method, np.float64)),
+        Probe("sort_stable_i64", partial(_sort_stable_method, np.int64)),
+        Probe("sort_stable_u64", partial(_sort_stable_method, np.uint64)),
+    )),
+    Hook("method.take", METHOD, (
+        Probe("take_32", partial(_take_method, np.float32)),
+        Probe("take_64", partial(_take_method, np.float64)),
     )),
     Hook("index.get", INDEXING, (
+        Probe("take_32", partial(_take_index, np.float32)),
+        Probe("take_64", partial(_take_index, np.float64)),
         Probe("compress_f32", partial(_compress, np.float32)),
         Probe("compress_f64", partial(_compress, np.float64)),
         # The kernels move bits, so int32 goes to the float32 one.
@@ -1162,6 +1899,10 @@ HOOKS: tuple[Hook, ...] = (
         Probe("compress_u8", partial(_compress, np.bool_)),
         Probe("compress_i16", partial(_compress, np.int16)),
     )),
+    Hook("method.put", METHOD, (
+        Probe("scatter_f64", partial(_scatter, _put)),
+        Probe("scatter_f32", partial(_scatter, _put, np.float32)),
+    )),
     Hook("index.set", INDEXING, (
         Probe("maskfill_f64", partial(_maskfill, _assign)),
         Probe("maskfill_f32", partial(_maskfill, _assign, np.float32)),
@@ -1169,12 +1910,20 @@ HOOKS: tuple[Hook, ...] = (
         # float32 one.
         Probe("maskfill_f64", partial(_maskfill, _assign, np.int64, PROBE_INT_FILL)),
         Probe("maskfill_f32", partial(_maskfill, _assign, np.int32, PROBE_INT_FILL)),
+        Probe("scatter_f64", partial(_scatter, _assign_at)),
+        Probe("scatter_f32", partial(_scatter, _assign_at, np.float32)),
+        # The loops move bits as well, and take a scalar.
+        Probe("scatter_f64", partial(_scatter, _assign_at, np.int64, PROBE_INT_FILL)),
+        Probe("scatter_f32", partial(_scatter, _assign_at, np.float32, PROBE_FILL)),
     )),
     # bottleneck's functions, applied only when bottleneck is imported.
     *(Hook(f"bottleneck.{function}", BOTTLENECK,
-           (Probe(f"{function}_cols_f64", partial(_bottleneck, function)),),
+           (Probe(f"{function}_cols_f64", partial(_bottleneck, function)),
+            Probe(f"{function}_rows_f64", partial(_bottleneck_rows, function)),
+            Probe(f"{function}_all_f64", partial(_bottleneck_all, function))),
            module=BOTTLENECK_MODULE)
       for function in ("nanmean", "nanstd", "nanmin", "nanmax")),
+    Hook("bottleneck.nanmedian", BOTTLENECK, (Probe("nanmedian_f64", _bn_nanmedian),), module=BOTTLENECK_MODULE),
     # The ufunc lane, last: the inner-loop hooks above can change which loop
     # NumPy hands it.
     Hook("ufunc.call", UFUNC, (
@@ -1203,6 +1952,11 @@ KERNELS: tuple[KernelInfo, ...] = (
     # kernels above.
     KernelInfo("argmax_rows_f32", "argmax(axis=1)", "float32", "argmax", ("function.argmax", "method.argmax"), builtin=True),
     KernelInfo("argmax_rows_f64", "argmax(axis=1)", "float64", "argmax", ("function.argmax", "method.argmax"), builtin=True),
+    # The argmax kernels serving np.nanargmax on an array without NaN, counted apart.
+    KernelInfo("nanargmax_f32", "np.nanargmax", "float32", "nanargmax", ("function.nanargmax",),
+               served_by="argmax_f32"),
+    KernelInfo("nanargmax_f64", "np.nanargmax", "float64", "nanargmax", ("function.nanargmax",),
+               served_by="argmax_f64"),
     KernelInfo("argmin_f32", "np.argmin", "float32", "argmin", ("slot.argmin.f32", "function.argmin", "method.argmin")),
     KernelInfo("argmin_f64", "np.argmin", "float64", "argmin", ("slot.argmin.f64", "function.argmin", "method.argmin")),
     KernelInfo("argmin_rows_f32", "argmin(axis=1)", "float32", "argmin", ("function.argmin", "method.argmin"), builtin=True),
@@ -1217,11 +1971,24 @@ KERNELS: tuple[KernelInfo, ...] = (
     # and uint16.
     KernelInfo("compress_u8", "x[mask]", "uint8", "compress", COMPRESS_HOOKS),
     KernelInfo("compress_i16", "x[mask]", "int16", "compress", COMPRESS_HOOKS),
+    # A loop built into the binding: gathering by an integer index, a[idx] and
+    # np.take, on any integer or float type of the width, whole rows of a
+    # matrix included.
+    KernelInfo("take_32", "a[idx], np.take", "32-bit", "take", ("index.get", "method.take"), builtin=True),
+    KernelInfo("take_64", "a[idx], np.take", "64-bit", "take", ("index.get", "method.take"), builtin=True),
     KernelInfo("maskfill_f32", "x[mask] = v", "float32", "maskfill", ("index.set", "function.putmask", "function.copyto")),
     KernelInfo("maskfill_f64", "x[mask] = v", "float64", "maskfill", ("index.set", "function.putmask", "function.copyto")),
+    # Loops built into the binding: writes through an integer index, x[idx] =
+    # v and np.put. Each moves bits, so each also counts the integer types of
+    # its width.
+    KernelInfo("scatter_f32", "x[idx] = v", "float32", "scatter", ("index.set", "method.put"), builtin=True),
+    KernelInfo("scatter_f64", "x[idx] = v", "float64", "scatter", ("index.set", "method.put"), builtin=True),
     KernelInfo("nonzero_bool", "np.nonzero", "bool", "nonzero", ("method.nonzero", "function.where")),
     # The same call on a C-ordered matrix.
     KernelInfo("nonzero_2d_bool", "np.nonzero, matrix", "bool", "nonzero", ("method.nonzero", "function.where")),
+    # The nonzero kernel serving np.flatnonzero, counted apart.
+    KernelInfo("flatnonzero_bool", "np.flatnonzero", "bool", "flatnonzero", ("function.flatnonzero",),
+               served_by="nonzero_bool"),
     KernelInfo("cumsum_i64", "np.cumsum", "int64", "cumsum", ("method.cumsum",)),
     KernelInfo("cumsum_f32", "np.cumsum", "float32", "cumsum", ("method.cumsum",)),
     KernelInfo("cumsum_f64", "np.cumsum", "float64", "cumsum", ("method.cumsum",)),
@@ -1233,6 +2000,15 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("sum_u8", "np.sum", "uint8", "sum", ("function.sum", "method.sum")),
     KernelInfo("sum_f32", "np.sum", "float32", "sum", ("function.sum", "method.sum")),
     KernelInfo("sum_f64", "np.sum", "float64", "sum", ("function.sum", "method.sum")),
+    # Loops built into the binding: the sum along a last axis of 1 to 7
+    # elements, np.sum(x, axis=-1) and x.sum(axis=-1).
+    KernelInfo("sum_rows_f32", "np.sum(x, axis=-1)", "float32", "sum", ("function.sum", "method.sum"), builtin=True),
+    KernelInfo("sum_rows_f64", "np.sum(x, axis=-1)", "float64", "sum", ("function.sum", "method.sum"), builtin=True),
+    # The sum kernel serving np.mean, which divides its sum by the count, counted apart.
+    KernelInfo("mean_f64", "np.mean", "float64", "mean", ("function.mean",), served_by="sum_f64"),
+    KernelInfo("nanmean_f64", "np.nanmean", "float64", "nanmean", ("function.nanmean",)),
+    # np.nanstd is the square root of np.nanvar, taken by the binding.
+    KernelInfo("nanvar_f64", "np.nanvar, nanstd", "float64", "nanvar", ("function.nanvar", "function.nanstd")),
     KernelInfo("count_nonzero_i64", "np.count_nonzero", "int64", "count_nonzero", ("function.count_nonzero",)),
     KernelInfo("count_nonzero_f64", "np.count_nonzero", "float64", "count_nonzero", ("function.count_nonzero",)),
     KernelInfo("histogram_f64", "np.histogram", "float64", "histogram", ("function.histogram",)),
@@ -1245,12 +2021,26 @@ KERNELS: tuple[KernelInfo, ...] = (
     # Indented under the row above: the same call with one argument more, in a
     # column the report keeps to 19 characters.
     KernelInfo("searchsorted_right_f64", "  side='right'", "float64", "searchsorted", ("method.searchsorted",)),
+    KernelInfo("searchsorted_f32", "np.searchsorted", "float32", "searchsorted", ("method.searchsorted",)),
+    KernelInfo("searchsorted_right_f32", "  side='right'", "float32", "searchsorted", ("method.searchsorted",)),
     KernelInfo("searchsorted_i64", "np.searchsorted", "int64", "searchsorted", ("method.searchsorted",)),
     KernelInfo("searchsorted_right_i64", "  side='right'", "int64", "searchsorted", ("method.searchsorted",)),
+    # Loops built into the binding: a search of a sorted array of a few
+    # elements, such as bin edges, counts the elements below each needle.
+    # Each serves both sides, and the float64 one float32 needles too. The
+    # limits differ by architecture (SEARCH_EDGES_MAX_F64 and the others).
+    KernelInfo("searchsorted_edges_f64", f"searchsorted <= {SEARCH_EDGES_MAX_F64}", "float64", "searchsorted",
+               ("method.searchsorted",), builtin=True),
+    KernelInfo("searchsorted_edges_f32", f"searchsorted <= {SEARCH_EDGES_MAX_F32}", "float32", "searchsorted",
+               ("method.searchsorted",), builtin=True),
+    KernelInfo("searchsorted_edges_i64", f"searchsorted <= {SEARCH_EDGES_MAX_I64}", "int64", "searchsorted",
+               ("method.searchsorted",), builtin=True),
     KernelInfo("interp_f64", "np.interp", "float64", "interp", ("function.interp",)),
+    KernelInfo("where_f32", "np.where(c, a, b)", "float32", "where", ("function.where",)),
     KernelInfo("where_f64", "np.where(c, a, b)", "float64", "where", ("function.where",)),
     # np.maximum.accumulate does not fit the report's column of 19 characters.
     KernelInfo("cummax_i64", "maximum.accumulate", "int64", "accumulate", ("ufunc.accumulate",)),
+    KernelInfo("cummax_f64", "maximum.accumulate", "float64", "accumulate", ("ufunc.accumulate",)),
     KernelInfo("cumfmax_f64", "fmax.accumulate", "float64", "accumulate", ("ufunc.accumulate",)),
     # Loops built into the binding: accumulations down the columns of a matrix.
     KernelInfo("cumprod_rows_f64", "np.cumprod axis=0", "float64", "accumulate", ("ufunc.accumulate",),
@@ -1260,17 +2050,47 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("cumfmax_rows_f64", "fmax.acc axis=0", "float64", "accumulate", ("ufunc.accumulate",),
                builtin=True),
     KernelInfo("fmax_reduce_f64", "fmax.reduceat", "float64", "reduceat", ("ufunc.reduceat",)),
+    KernelInfo("fmax_reduce_f32", "fmax.reduceat", "float32", "reduceat", ("ufunc.reduceat",)),
+    KernelInfo("fmin_reduce_f64", "fmin.reduceat", "float64", "reduceat", ("ufunc.reduceat",)),
+    KernelInfo("fmin_reduce_f32", "fmin.reduceat", "float32", "reduceat", ("ufunc.reduceat",)),
+    KernelInfo("maximum_reduce_f64", "maximum.reduceat", "float64", "reduceat", ("ufunc.reduceat",)),
+    KernelInfo("minimum_reduce_f64", "minimum.reduceat", "float64", "reduceat", ("ufunc.reduceat",)),
     KernelInfo("any_rows_bool", "m.any(axis=1)", "bool", "any", ("method.any", "function.any")),
     KernelInfo("any_cols_bool", "m.any(axis=0)", "bool", "any", ("method.any", "function.any")),
     KernelInfo("unique_i64", "np.unique", "int64", "unique", ("function.unique",)),
+    # Indented under the row above: the same call asking for counts, an
+    # inverse or first indices. The counts are taken for each of them; the
+    # inverse kernel runs as well when the inverse is asked for.
+    KernelInfo("unique_counts_i64", "  counts, inverse", "int64", "unique", ("function.unique",)),
+    KernelInfo("unique_inverse_i64", "  return_inverse", "int64", "unique", ("function.unique",)),
     # The stable kinds only: kind='stable', kind='mergesort' and stable=True.
     KernelInfo("argsort_f64", "np.argsort, stable", "float64", "argsort", ("method.argsort",)),
     KernelInfo("argsort_i64", "np.argsort, stable", "int64", "argsort", ("method.argsort",)),
     KernelInfo("argsort_u64", "np.argsort, stable", "uint64", "argsort", ("method.argsort",)),
+    # Loops built into the binding: sorts along the rows of a matrix of 1 to
+    # 16 columns, np.sort(m, axis=1), m.sort(axis=1) and np.argsort(m, axis=1).
+    KernelInfo("argsort_rows_f64", "argsort(axis=1)", "float64", "argsort", ("method.argsort",), builtin=True),
+    KernelInfo("argsort_rows_i64", "argsort(axis=1)", "int64", "argsort", ("method.argsort",), builtin=True),
+    KernelInfo("sort_rows_f64", "sort(axis=1)", "float64", "sort", ("function.sort", "method.sort"), builtin=True),
+    KernelInfo("sort_rows_i64", "sort(axis=1)", "int64", "sort", ("function.sort", "method.sort"), builtin=True),
+    # The argsort kernels serving two other calls, counted apart: a stable
+    # sort of a one-dimensional array's values (np.sort(x, kind='stable') and
+    # x.sort(kind='stable')), and each key of np.lexsort, counted once per key.
+    *(KernelInfo(f"sort_stable_{suffix}", "np.sort, stable", elements, "sort", ("function.sort", "method.sort"),
+                 served_by=f"argsort_{suffix}")
+      for suffix, elements in (("f64", "float64"), ("i64", "int64"), ("u64", "uint64"))),
+    KernelInfo("lexsort_f64", "np.lexsort", "float64", "lexsort", ("slot.argsort.f64",), served_by="argsort_f64"),
+    KernelInfo("lexsort_i64", "np.lexsort", "int64", "lexsort", ("slot.argsort.i64", "slot.argsort.longlong"),
+               served_by="argsort_i64"),
+    KernelInfo("lexsort_u64", "np.lexsort", "uint64", "lexsort", ("slot.argsort.u64", "slot.argsort.ulonglong"),
+               served_by="argsort_u64"),
     # A loop built into the binding, for short arrays.
     KernelInfo("round_f64", "np.round", "float64", "round", ("function.round", "function.around", "method.round"),
                builtin=True),
     KernelInfo("median_f64", "np.median", "float64", "median", ("function.median",), builtin=True),
+    # The same selection, for the default method, 'linear'.
+    KernelInfo("quantile_f64", "np.quantile", "float64", "quantile", ("function.quantile",), builtin=True),
+    KernelInfo("percentile_f64", "np.percentile", "float64", "percentile", ("function.percentile",), builtin=True),
     # Loops built into the binding for adds, subtracts, multiplies and divides in place, on ARM64.
     KernelInfo("add_inplace_f64", "x += y", "float64", INPLACE, ("loop.add.f64",),
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
@@ -1284,12 +2104,31 @@ KERNELS: tuple[KernelInfo, ...] = (
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
     KernelInfo("divide_inplace_f64", "x /= y", "float64", INPLACE, ("loop.divide.f64",),
                unbound_reason=None if ON_ARM64 else INPLACE_ARM64_ONLY, builtin=True),
+    # Loops built into the binding for the comparisons of float64, on ARM64:
+    # against an array or a number, `x < y` and `x < 0.5`.
+    *(KernelInfo(f"{name}_f64", f"x {symbol} y", "float64", COMPARE, (f"loop.{name}.f64",),
+                 unbound_reason=None if ON_ARM64 else COMPARE_ARM64_ONLY, builtin=True)
+      for name, symbol in COMPARE_OPERATORS.items()),
+    # A loop built into the binding for Python's modulo by a number, on ARM64
+    # and x86-64.
+    KernelInfo("remainder_f64", "x % c", "float64", REMAINDER, ("loop.remainder.f64",),
+               unbound_reason=None if HAS_REMAINDER_LOOP else REMAINDER_NOT_BUILT, builtin=True),
     # NumPy's own inner loops, called directly by the ufunc lane for
     # elementwise calls on small arrays: `a + b`, `a > 0`, `np.exp(a)`.
     KernelInfo("ufunc_lane", "elementwise ufuncs", "numeric", "ufunc", ("ufunc.call",), builtin=True,
                implementation=NUMPY_LOOPS),
+    # A loop built into the binding: the open mesh of np.ix_ from lists of
+    # Python ints and integer arrays.
+    KernelInfo("ix_i64", "np.ix_", "int64", "ix_", ("function.ix_",), builtin=True),
     # Calls a library sends to bottleneck rather than NumPy: `bn.nanmean(a,
-    # axis=0)` on a matrix whose rows' elements are adjacent.
-    *(KernelInfo(f"{function}_cols_f64", f"bn.{function}", "float64", f"bn.{function}", (f"bottleneck.{function}",))
-      for function in ("nanmean", "nanstd", "nanmin", "nanmax")),
+    # axis=0)` on a matrix whose rows' elements are adjacent, then indented
+    # under it the same function along the contiguous axis (`axis=-1` of a
+    # C-ordered matrix, which pandas sends for a DataFrame) and over every
+    # element of contiguous data (`axis=None`, or a one-dimensional array).
+    *(KernelInfo(f"{function}_{form}_f64", call, "float64", f"bn.{function}", (f"bottleneck.{function}",))
+      for function in ("nanmean", "nanstd", "nanmin", "nanmax")
+      for form, call in (("cols", f"bn.{function}"), ("rows", "  axis=-1"), ("all", "  axis=None"))),
+    # The selection of np.median over the numbers among all the elements:
+    # `bn.nanmedian(a)`, as Astropy's sigma clipping calls it.
+    KernelInfo("nanmedian_f64", "bn.nanmedian", "float64", "bn.nanmedian", ("bottleneck.nanmedian",), builtin=True),
 )

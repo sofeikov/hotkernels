@@ -23,17 +23,34 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "where_f64", "cummax_i64", "cumfmax_f64", "fmax_reduce_f64", "any_rows_bool",
     "bincount_i16", "bincount_i64", "unique_i64",
     "argsort_f64", "argsort_i64", "argsort_u64",
+    "sort_stable_f64", "sort_stable_i64", "sort_stable_u64",
+    "lexsort_f64", "lexsort_i64", "lexsort_u64",
     "searchsorted_i64", "searchsorted_right_i64", "any_cols_bool", "sum_f32",
-    "nonzero_2d_bool", "sum_f64", "isin_i32", "compress_u8", "compress_i16",
+    "nonzero_2d_bool", "sum_f64", "isin_i32", "compress_u8", "compress_i16", "where_f32",
+    "searchsorted_f32", "searchsorted_right_f32",
+    "fmin_reduce_f64", "maximum_reduce_f64", "minimum_reduce_f64", "fmax_reduce_f32", "fmin_reduce_f32",
+    "cummax_f64",
+    "nanmean_f64", "nanvar_f64",
+    "unique_counts_i64", "unique_inverse_i64",
     // Served through bottleneck's functions.
     "nanmean_cols_f64", "nanstd_cols_f64", "nanmin_cols_f64", "nanmax_cols_f64",
+    "nanmean_rows_f64", "nanstd_rows_f64", "nanmin_rows_f64", "nanmax_rows_f64",
+    "nanmean_all_f64", "nanstd_all_f64", "nanmin_all_f64", "nanmax_all_f64",
     // Built into the binding.
-    "clip_i64", "round_f64", "median_f64",
+    "clip_i64", "round_f64", "median_f64", "quantile_f64", "percentile_f64", "nanmedian_f64",
     "cumsum_rows_f64", "cumprod_rows_f64", "cummax_rows_f64", "cumfmax_rows_f64",
     "argmax_rows_f32", "argmax_rows_f64", "argmin_rows_f32", "argmin_rows_f64",
+    "sort_rows_f64", "sort_rows_i64", "argsort_rows_f64", "argsort_rows_i64",
     "add_inplace_f64", "subtract_inplace_f64", "add_inplace_f32", "subtract_inplace_f32",
     "multiply_inplace_f64", "divide_inplace_f64",
+    "less_f64", "less_equal_f64", "greater_f64", "greater_equal_f64", "equal_f64", "not_equal_f64",
+    "sum_rows_f64", "sum_rows_f32",
+    "remainder_f64",
+    "take_32", "take_64",
+    "scatter_f64", "scatter_f32",
+    "searchsorted_edges_f64", "searchsorted_edges_f32", "searchsorted_edges_i64",
     "ufunc_lane",
+    "nanargmax_f32", "nanargmax_f64", "mean_f64", "flatnonzero_bool", "ix_i64",
 };
 
 // Operation names, in the order of hk_operation.
@@ -41,9 +58,10 @@ static const char *const HK_OPERATION_NAMES[HK_OPERATION_COUNT] = {
     "argmax", "argmin", "clip", "compress", "maskfill",
     "nonzero", "cumsum", "astype", "sum", "count_nonzero",
     "histogram", "bincount", "isin", "searchsorted", "interp",
-    "where", "accumulate", "reduceat", "any", "round", "median",
-    "unique", "argsort", "ufunc",
-    "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax",
+    "where", "accumulate", "reduceat", "any", "round", "median", "quantile", "percentile",
+    "unique", "argsort", "ufunc", "compare", "sort", "take", "nanmean", "nanvar", "scatter", "lexsort",
+    "nanargmax", "mean", "flatnonzero", "ix_",
+    "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax", "bn.nanmedian",
 };
 
 // Every table of hooks, in the order hooks are listed to Python: deepest first.

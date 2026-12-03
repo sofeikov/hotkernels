@@ -97,7 +97,7 @@ Not bit-identical, by necessity ([chapter 6]([[ root ]]report/arithmetic/#floats
 
 ### The mask kernels: weakest between the densities that are timed
 
-Timed at 5% and 50% selected. Near 10% the switch between the sparse and dense plans mispredicts, and `nonzero_bool` measured about 2.8 times its 5% cost per element there. From Python, `x[mask]` and `np.nonzero` keep roughly two thirds of the kernel's speed, because of the buffer, the copy and the mask scan.
+Timed at 5% and 50% selected. Near 10% the switch between the sparse and dense plans mispredicts, and `nonzero_bool` measured about 2.8 times its 5% cost per element there. From Python, `x[mask]` on float64 keeps the kernel's speed, and on float32 nine tenths of it with half the elements selected and about five sixths with few, the rest being the scan that checks and counts the mask; `np.nonzero` keeps about three quarters with half selected and two thirds with few, as it also adds an offset to half its indices ([chapter 7]([[ root ]]report/delivery/#scratch-output-and-the-cost-of-allocation)).
 
 ### `x[mask] = v`: writes elements it does not change
 

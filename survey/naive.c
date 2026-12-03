@@ -667,6 +667,118 @@ ARGSORT_RADIX(argsort_radix_f64, f64, sort_key_f64)
 ARGSORT_RADIX(argsort_radix_i64, i64, sort_key_i64)
 ARGSORT_RADIX(argsort_radix_u64, uint64_t, sort_key_u64)
 
+// ---------------------------------------------------------------- short rows
+// np.sort(m, axis=1) and np.argsort(m, axis=1) on a C-ordered matrix of a few
+// columns (issue 209). NumPy calls its sort once per row; the C sorts every
+// row in one call. np.sort two ways: the insertion sort NumPy itself runs on
+// an argsort row this short, and a sorting network, a fixed list of
+// compare-exchanges per width, which has no branch to mispredict. The
+// networks were checked by the 0-1 principle on every input of zeros and
+// ones; those for 2 to 8 and 10 columns are the shortest known. np.argsort by
+// counting (ARGSORT_ROW_NET).
+
+static const unsigned char NET2[][2] = {{0, 1}};
+static const unsigned char NET3[][2] = {{0, 2}, {0, 1}, {1, 2}};
+static const unsigned char NET4[][2] = {{0, 2}, {1, 3}, {0, 1}, {2, 3}, {1, 2}};
+static const unsigned char NET5[][2] = {{0, 3}, {1, 4}, {0, 2}, {1, 3}, {0, 1}, {2, 4}, {1, 2}, {3, 4}, {2, 3}};
+static const unsigned char NET6[][2] = {{0, 5}, {1, 3}, {2, 4}, {1, 2}, {3, 4}, {0, 3},
+                                        {2, 5}, {0, 1}, {2, 3}, {4, 5}, {1, 2}, {3, 4}};
+static const unsigned char NET7[][2] = {{0, 6}, {2, 3}, {4, 5}, {0, 2}, {1, 4}, {3, 6}, {0, 1}, {2, 5},
+                                        {3, 4}, {1, 2}, {4, 6}, {2, 3}, {4, 5}, {1, 2}, {3, 4}, {5, 6}};
+static const unsigned char NET8[][2] = {{0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6},
+                                        {3, 7}, {0, 1}, {2, 3}, {4, 5}, {6, 7}, {2, 4}, {3, 5},
+                                        {1, 4}, {3, 6}, {1, 2}, {3, 4}, {5, 6}};
+static const unsigned char NET10[][2] = {{0, 8}, {1, 9}, {2, 7}, {3, 5}, {4, 6}, {0, 2}, {1, 4}, {5, 8},
+                                         {7, 9}, {0, 3}, {2, 4}, {5, 7}, {6, 9}, {0, 1}, {3, 6}, {8, 9},
+                                         {1, 5}, {2, 3}, {4, 8}, {6, 7}, {1, 2}, {3, 5}, {4, 6}, {7, 8},
+                                         {2, 3}, {4, 5}, {6, 7}, {3, 4}, {5, 6}};
+
+// One row of W elements, sorted by the network NET##W. The comparator moves
+// the smaller to the lower position; the compiler unrolls the list and keeps
+// the row in registers, so each compare-exchange is a compare and two selects.
+// Random float data has no NaN and no zero of either sign, so every correct
+// sort gives NumPy's row.
+#define SORT_ROW_NET(name, T, W)                                               \
+    static inline void name(const T *x, T *y) {                                \
+        T v[W];                                                                \
+        for (int i = 0; i < W; i++) v[i] = x[i];                               \
+        _Pragma("clang loop unroll(full)")                                     \
+        for (unsigned k = 0; k < sizeof NET##W / sizeof NET##W[0]; k++) {      \
+            const int a = NET##W[k][0], b = NET##W[k][1];                      \
+            const int swap = v[b] < v[a];                                      \
+            const T lo = swap ? v[b] : v[a], hi = swap ? v[a] : v[b];          \
+            v[a] = lo;                                                         \
+            v[b] = hi;                                                         \
+        }                                                                      \
+        for (int i = 0; i < W; i++) y[i] = v[i];                               \
+    }
+
+// One row's stable argsort, by counting: the place of element i is the
+// number of elements that sort before it, those with a smaller key and those
+// with an equal key and a smaller index. The key orders as NumPy does
+// (sort_key_*), so equal elements keep their order: what NumPy's insertion
+// sort gives on a row of 16 elements or fewer, and its stable sort on any
+// row. Every pair is compared once, with no branch; a sorting network that
+// compared (key, index) pairs took three times as long on rows of ten.
+#define ARGSORT_ROW_NET(name, T, W, KEY)                                       \
+    static inline void name(const T *x, i64 *y) {                              \
+        uint64_t key[W];                                                       \
+        i64 place[W];                                                          \
+        for (int i = 0; i < W; i++) { key[i] = KEY(x[i]); place[i] = 0; }      \
+        _Pragma("clang loop unroll(full)")                                     \
+        for (int i = 1; i < W; i++) {                                          \
+            _Pragma("clang loop unroll(full)")                                 \
+            for (int j = 0; j < i; j++) {                                      \
+                const int before = key[j] <= key[i];                           \
+                place[i] += before;                                            \
+                place[j] += !before;                                           \
+            }                                                                  \
+        }                                                                      \
+        for (int i = 0; i < W; i++) y[place[i]] = i;                           \
+    }
+
+#define SHORT_ROW_WIDTHS(X, ...) \
+    X(2, __VA_ARGS__) X(3, __VA_ARGS__) X(4, __VA_ARGS__) X(5, __VA_ARGS__) \
+    X(6, __VA_ARGS__) X(7, __VA_ARGS__) X(8, __VA_ARGS__) X(10, __VA_ARGS__)
+#define DEFINE_SORT_ROW(W, T, tag) SORT_ROW_NET(sort_row_##tag##_##W, T, W)
+#define DEFINE_ARGSORT_ROW(W, T, tag) ARGSORT_ROW_NET(argsort_row_##tag##_##W, T, W, sort_key_##tag)
+SHORT_ROW_WIDTHS(DEFINE_SORT_ROW, f64, f64)
+SHORT_ROW_WIDTHS(DEFINE_SORT_ROW, i64, i64)
+SHORT_ROW_WIDTHS(DEFINE_ARGSORT_ROW, f64, f64)
+SHORT_ROW_WIDTHS(DEFINE_ARGSORT_ROW, i64, i64)
+
+// Every row of `rows` rows of `cols` columns through the row function of its
+// width. Returns -1 for a width without a network.
+#define ROWS_CASE(W, row, step_out)                                            \
+    case W: for (i64 r = 0; r < rows; r++) row##_##W(m + r * W, out + r * W); return 0;
+#define SORT_ROWS(name, T, OUT_T, row)                                         \
+    NOINLINE i64 name(const T *m, OUT_T *out, i64 rows, i64 cols) {            \
+        switch (cols) { SHORT_ROW_WIDTHS(ROWS_CASE, row, 0) default: return -1; } \
+    }                                                                          \
+    BENCH_OUT(name, OUT_T, (const T *m, OUT_T *out0, i64 rows, i64 cols, i64 fresh, i64 reps), (m, out, rows, cols))
+
+SORT_ROWS(sort_rows_f64, f64, f64, sort_row_f64)
+SORT_ROWS(sort_rows_i64, i64, i64, sort_row_i64)
+SORT_ROWS(argsort_rows_f64, f64, i64, argsort_row_f64)
+SORT_ROWS(argsort_rows_i64, i64, i64, argsort_row_i64)
+
+// The insertion sort NumPy runs on each short row, without the call per row:
+// an element moves down while it is less than the one before it.
+NOINLINE i64 sort_rows_insertion_f64(const f64 *m, f64 *out, i64 rows, i64 cols) {
+    for (i64 r = 0; r < rows; r++) {
+        const f64 *x = m + r * cols;
+        f64 *y = out + r * cols;
+        for (i64 i = 0; i < cols; i++) {
+            const f64 v = x[i];
+            i64 j = i;
+            while (j > 0 && v < y[j - 1]) { y[j] = y[j - 1]; j--; }
+            y[j] = v;
+        }
+    }
+    return 0;
+}
+BENCH_OUT(sort_rows_insertion_f64, f64, (const f64 *m, f64 *out0, i64 rows, i64 cols, i64 fresh, i64 reps), (m, out, rows, cols))
+
 // ---------------------------------------------------------------- coverage gaps
 // Candidates from the calls of a second program in use: docs/coverage-gaps-arm64.md.
 
@@ -749,3 +861,74 @@ NOINLINE i64 nonzero_2d_bool(const u8 *m, i64 *out, i64 rows, i64 cols) {
 BENCH_OUT(nonzero_2d_bool, i64, (const u8 *m, i64 *out0, i64 rows, i64 cols, i64 fresh, i64 reps), (m, out, rows, cols))
 
 CAST(cast_i16_i64, i16, i64)
+
+// ================================================================ elementwise loops (issue 239)
+// NumPy's plain elementwise loops, to see whether each runs at the speed of
+// memory on this processor. Each is the loop a compiler is given; the copies
+// below are the floor: a binary operation reads two arrays and writes one.
+
+// out[i] = x[i] OP y[i], two arrays in, one out.
+#define ELEMENTWISE2(name, T, OUT_T, EXPR)                                     \
+    NOINLINE i64 name(const T *x, const T *y, OUT_T *out, i64 n) {             \
+        for (i64 i = 0; i < n; i++) out[i] = (OUT_T)(EXPR);                    \
+        return 0;                                                              \
+    }                                                                          \
+    BENCH_OUT(name, OUT_T, (const T *x, const T *y, OUT_T *out0, i64 n, i64 fresh, i64 reps), (x, y, out, n))
+
+// out[i] = x[i] OP c, an array and a scalar.
+#define ELEMENTWISE_SCALAR(name, T, OUT_T, EXPR)                               \
+    NOINLINE i64 name(const T *x, T c, OUT_T *out, i64 n) {                    \
+        for (i64 i = 0; i < n; i++) out[i] = (OUT_T)(EXPR);                    \
+        return 0;                                                              \
+    }                                                                          \
+    BENCH_OUT(name, OUT_T, (const T *x, T c, OUT_T *out0, i64 n, i64 fresh, i64 reps), (x, c, out, n))
+
+// out[i] = f(x[i]), one array in, one out.
+#define ELEMENTWISE1(name, T, OUT_T, EXPR)                                     \
+    NOINLINE i64 name(const T *x, OUT_T *out, i64 n) {                         \
+        for (i64 i = 0; i < n; i++) out[i] = (OUT_T)(EXPR);                    \
+        return 0;                                                              \
+    }                                                                          \
+    BENCH_OUT(name, OUT_T, (const T *x, OUT_T *out0, i64 n, i64 fresh, i64 reps), (x, out, n))
+
+// Signed overflow is undefined in C and wraps in NumPy, so int64 arithmetic
+// is done on the unsigned type.
+ELEMENTWISE2(ew_add_i64, i64, i64, (uint64_t)x[i] + (uint64_t)y[i])
+ELEMENTWISE2(ew_sub_i64, i64, i64, (uint64_t)x[i] - (uint64_t)y[i])
+ELEMENTWISE2(ew_mul_i64, i64, i64, (uint64_t)x[i] * (uint64_t)y[i])
+ELEMENTWISE2(ew_max_i64, i64, i64, x[i] > y[i] ? x[i] : y[i])
+ELEMENTWISE2(ew_min_i64, i64, i64, x[i] < y[i] ? x[i] : y[i])
+ELEMENTWISE2(ew_add_f64, f64, f64, x[i] + y[i])
+ELEMENTWISE2(ew_mul_f64, f64, f64, x[i] * y[i])
+ELEMENTWISE2(ew_div_f64, f64, f64, x[i] / y[i])
+ELEMENTWISE2(ew_add_f32, f32, f32, x[i] + y[i])
+ELEMENTWISE2(ew_mul_f32, f32, f32, x[i] * y[i])
+ELEMENTWISE2(ew_div_f32, f32, f32, x[i] / y[i])
+
+ELEMENTWISE2(ew_lt_i64, i64, u8, x[i] < y[i])
+ELEMENTWISE2(ew_le_i64, i64, u8, x[i] <= y[i])
+ELEMENTWISE2(ew_eq_i64, i64, u8, x[i] == y[i])
+ELEMENTWISE2(ew_ne_i64, i64, u8, x[i] != y[i])
+ELEMENTWISE2(ew_lt_f64, f64, u8, x[i] < y[i])
+ELEMENTWISE2(ew_le_f64, f64, u8, x[i] <= y[i])
+ELEMENTWISE2(ew_eq_f64, f64, u8, x[i] == y[i])
+ELEMENTWISE2(ew_ne_f64, f64, u8, x[i] != y[i])
+ELEMENTWISE_SCALAR(ew_lt_i64_scalar, i64, u8, x[i] < c)
+ELEMENTWISE_SCALAR(ew_le_i64_scalar, i64, u8, x[i] <= c)
+ELEMENTWISE_SCALAR(ew_eq_i64_scalar, i64, u8, x[i] == c)
+ELEMENTWISE_SCALAR(ew_ne_i64_scalar, i64, u8, x[i] != c)
+ELEMENTWISE_SCALAR(ew_lt_f64_scalar, f64, u8, x[i] < c)
+ELEMENTWISE_SCALAR(ew_le_f64_scalar, f64, u8, x[i] <= c)
+ELEMENTWISE_SCALAR(ew_eq_f64_scalar, f64, u8, x[i] == c)
+ELEMENTWISE_SCALAR(ew_ne_f64_scalar, f64, u8, x[i] != c)
+
+ELEMENTWISE1(ew_isnan_f64, f64, u8, x[i] != x[i])
+ELEMENTWISE1(ew_isnan_f32, f32, u8, x[i] != x[i])
+ELEMENTWISE2(ew_and_bool, u8, u8, x[i] & y[i])
+ELEMENTWISE2(ew_or_bool, u8, u8, x[i] | y[i])
+ELEMENTWISE1(ew_not_bool, u8, u8, !x[i])
+
+// The floor: a copy of the same bytes, 8, 4 and 1 per element.
+ELEMENTWISE1(ew_copy_f64, f64, f64, x[i])
+ELEMENTWISE1(ew_copy_f32, f32, f32, x[i])
+ELEMENTWISE1(ew_copy_u8, u8, u8, x[i])

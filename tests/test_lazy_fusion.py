@@ -22,6 +22,7 @@ import gc
 import itertools
 import platform
 import subprocess
+import tracemalloc
 import warnings
 from typing import Any, Iterator
 
@@ -320,6 +321,31 @@ def test_a_layout_the_kernels_do_not_read_is_left_to_numpy():
     for expected, got in cases:
         assert laid_the_same(expected, got.gather())
     assert calls() == 0 and fuse.STATS.declined == len(cases)
+
+
+def test_a_fused_run_lets_go_of_each_value_when_its_last_reader_has_been_computed():
+    """Running totals left to NumPy between kernel calls hold one or two arrays at a time, not one per call."""
+    (data,) = arrays(1, (100_000,))
+    steps = 10
+
+    def program(np: Any, x: Any) -> Any:
+        """A running total, then arithmetic a kernel computes, ten times over."""
+        x = np.asarray(x)
+        for _ in range(steps):
+            x = np.cumsum(x) * 1.5 + 0.25
+        return x
+
+    result = program(lazy, data)
+    gc.collect()
+    tracemalloc.start()
+    try:
+        got = result.gather()
+        # NumPy reports the memory of its arrays to `tracemalloc`; the kernels' results are NumPy's arrays.
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert same(program(numpy, data), got) and calls() > 0
+    assert peak < 2.5 * data.nbytes, peak / data.nbytes
 
 
 def laid_the_same(expected: numpy.ndarray, got: Any) -> bool:
@@ -1482,6 +1508,22 @@ def test_an_expression_seen_before_is_planned_from_what_was_remembered(monkeypat
         got = gathered(lambda: (lazy.asarray(a) - 0.5 * lazy.asarray(b)) * (lazy.asarray(c) + lazy.asarray(a)) / 3.0)
         assert same((a - 0.5 * b) * (c + a) / 3.0, got)
     assert len(covered) == 1 and len(fuse._RECIPES) == 1 and fuse.STATS.tiled == 3
+
+
+def test_a_number_written_twice_is_not_remembered_as_one_for_an_expression_with_two():
+    """One object at two places of an expression is one number of its program; a later expression may have two there.
+
+    `2 * a + 2 * b` reads the interned `2` once. `3 * a + 2 * b` has the same
+    shape, and is planned after it (the newest expression first): computed
+    with the first one's program it was `2 * a + 2 * b`. The wave equation's
+    first step was, beside a later step, until issue 311.
+    """
+    a, b = arrays(2, (300,))
+    fuse._RECIPES.clear()
+    first, second = lazy.asarray(a), lazy.asarray(b)
+    three, two = 3 * first + 2 * second, 2 * first + 2 * second
+    got = array.gather(three, two)
+    assert same(3 * a + 2 * b, got[0]) and same(2 * a + 2 * b, got[1])
 
 
 @pytest.mark.parametrize("shape", make_kernel.SHAPES)

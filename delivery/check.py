@@ -23,6 +23,7 @@ import warnings
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
 import numpy as np
@@ -31,6 +32,7 @@ import hotkernels
 from hotkernels.environment import BINDING_MODULE
 from hotkernels.hooks import BOTTLENECK_HOOKS, FUNCTION, HOOKS, KERNELS, METHOD
 
+from . import guard_pages as G
 from .cases import ANY, INEXACT_OPERATIONS, OPERATIONS, Case
 
 log = logging.getLogger(__name__)
@@ -365,7 +367,7 @@ _DIRECT_CLIP_N = 16
 
 
 # bottleneck's functions whose call pointers hotkernels changes.
-_BOTTLENECK_FUNCTIONS = ("nanmean", "nanstd", "nanmin", "nanmax")
+_BOTTLENECK_FUNCTIONS = ("nanmean", "nanstd", "nanmin", "nanmax", "nanmedian")
 
 # Run in a fresh interpreter: install() must not import bottleneck, and an
 # import after it must be served, with bottleneck's own answer, and stop being
@@ -386,18 +388,18 @@ print("ok")
 """
 
 # Run in a fresh interpreter: a `bottleneck.reduce` whose functions are not
-# what the hook was written for (here Python functions) must leave the four
+# what the hook was written for (here Python functions) must leave the five
 # hooks off, say so in report(), and keep the functions working. Prints "ok".
 _FOREIGN_LAYOUT_PROGRAM = """
 import sys, types, hotkernels
 fake = types.ModuleType("bottleneck.reduce")
-for name in ("nanmean", "nanstd", "nanmin", "nanmax"):
+for name in ("nanmean", "nanstd", "nanmin", "nanmax", "nanmedian"):
     setattr(fake, name, lambda a, axis=None, ddof=0: "bottleneck's own")
 sys.modules["bottleneck.reduce"] = fake
 hotkernels.install()
 report = hotkernels.report()
 assert report.installed, "install() did not install the rest"
-assert sum("bottleneck" in p for p in report.problems) == 4, report.problems
+assert sum("bottleneck" in p for p in report.problems) == 5, report.problems
 assert fake.nanmean(None, axis=0) == "bottleneck's own"
 print("ok")
 """
@@ -482,9 +484,9 @@ def _clip_direct_path(binding) -> bool:
 
 
 # Shapes for the checks that one Python call of argmax counts once in
-# report(), however many times NumPy calls the type slot for it: rows of
-# three, which the slot passes on one by one, and columns of 1,000, which the
-# slot takes one by one with `axis=0`.
+# report(), however many times NumPy calls the type slot for it: short rows
+# of a three-dimensional array, which the rows hook leaves to NumPy and the
+# slot takes one by one, and columns of 1,000, which it takes with `axis=0`.
 _COUNTED_ROWS_SHAPE = (300, 3, 2)
 _COUNTED_COLUMNS_SHAPE = (1000, 4)
 
@@ -541,8 +543,8 @@ def installation_checks() -> Summary:
     checks.append(("report() renders when installed", "installed" in str(hotkernels.report())))
     checks.append(("np.clip and x.clip reach the kernels without the clip loop", _clip_direct_path(binding)))
     rows = np.ones(_COUNTED_ROWS_SHAPE)
-    checks.append(("one np.argmax over many short rows counts once as left to NumPy",
-                   _counted_once(binding, lambda: np.argmax(rows, axis=-1), 1)))
+    checks.append(("one np.argmax over many short rows counts once as a kernel call",
+                   _counted_once(binding, lambda: np.argmax(rows, axis=-1), 0)))
     columns = np.ones(_COUNTED_COLUMNS_SHAPE)
     checks.append(("one x.argmax(axis=0) over many long columns counts once as a kernel call",
                    _counted_once(binding, lambda: columns.argmax(axis=0), 0)))
@@ -670,7 +672,8 @@ def _merge(parts: list[Summary]) -> Summary:
     return Summary(parts[0].operation, sum(p.cases for p in parts), sum(p.taken for p in parts), failures)
 
 
-def run_parallel(operations: dict, inexact_operations: dict, keep: CaseFilter, jobs: int) -> Iterator[Summary]:
+def run_parallel(operations: dict, inexact_operations: dict, keep: CaseFilter, jobs: int,
+                 guard_pages: Path | None = None) -> Iterator[Summary]:
     """Run every operation in worker processes, each split into shares.
 
     Each share installs and uninstalls hotkernels in its own process, as
@@ -683,6 +686,8 @@ def run_parallel(operations: dict, inexact_operations: dict, keep: CaseFilter, j
         inexact_operations: The same for cases run under install(inexact=True).
         keep: Says which cases to run.
         jobs: Number of worker processes, at least 1.
+        guard_pages: The guard-page allocator's module (guard_pages.build), which
+            each worker installs before it runs a case; None for NumPy's own.
 
     Yields:
         One summary per operation that had at least one case to run, in the
@@ -695,7 +700,9 @@ def run_parallel(operations: dict, inexact_operations: dict, keep: CaseFilter, j
             for operation in table]
     parts: dict[tuple[str, bool], list[Summary | None]] = {key: [None] * SHARDS_PER_OPERATION for key in work}
     context = multiprocessing.get_context(START_METHOD)
-    with ProcessPoolExecutor(max_workers=jobs, mp_context=context) as pool:
+    initializer, initargs = (G.install, (guard_pages,)) if guard_pages is not None else (None, ())
+    with ProcessPoolExecutor(max_workers=jobs, mp_context=context, initializer=initializer,
+                             initargs=initargs) as pool:
         # Every operation's first share before any operation's second, so the
         # operations finish in a spread and the progress lines come steadily.
         futures = {pool.submit(run_shard, operation, inexact, shard, SHARDS_PER_OPERATION, keep): (operation, inexact, shard)

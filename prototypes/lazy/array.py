@@ -40,7 +40,7 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 41
+CORE_VERSION = 42
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -69,10 +69,12 @@ OUT = "out"
 # The kinds of parameter that can be given by position. A parameter after `*args` cannot.
 POSITIONAL_KINDS = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
 # Functions that give one new array or number, which never shares memory with an argument, whatever they are
-# given. With small calls made at once (`at_once_below`) the C core calls one of these on small arrays that have
-# their values without asking the rules: the result is an array of its own either way.
+# given; `np.where` of one argument gives a tuple of such arrays, which the core makes lazy as the stand-in does. With
+# small calls made at once (`at_once_below`) the C core calls one of these on small arrays that have their values
+# without asking the rules: the result is an array of its own either way. `np.where(c, a, b)` on small arrays went
+# to the rules in Python for it, 0.6 µs over NumPy's call where these take about 0.1.
 FRESH_FUNCTIONS = frozenset({np.dot, np.matmul, np.sum, np.mean, np.max, np.min, np.prod, np.std, np.var, np.argmax,
-                             np.argmin, np.copy, np.cumsum, np.any, np.all, np.outer})
+                             np.argmin, np.copy, np.cumsum, np.any, np.all, np.outer, np.where})
 # Functions the rules have no rule for, so that a call of one is never a node, and which give one new array or
 # number that shares no memory with an argument when they are called without `out=`. A call of one is made at
 # once on gathered operands (`_at_once`) and counted as outside the deferred set. With small calls made at once

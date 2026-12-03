@@ -67,6 +67,11 @@ class KernelReport:
     # True when the binding does not count the calls of the kernel's
     # operation that it leaves to NumPy.
     uncounted: bool = False
+    # For a row of another NumPy call that a kernel serves (the stable np.sort,
+    # np.lexsort, np.nanargmax, np.mean and np.flatnonzero rows), that
+    # kernel's name; such a row is not one of the
+    # kernels the report's first line counts. None for every other row.
+    served_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -90,13 +95,13 @@ class Report:
 
     @property
     def installed_count(self) -> int:
-        """Return how many kernels calls can reach now, leaving out the loops built into the binding."""
-        return sum(1 for kernel in self.kernels if kernel.installed and not kernel.builtin)
+        """Return how many kernels calls can reach now, leaving out loops built into the binding and served-by rows."""
+        return sum(1 for kernel in self.kernels if kernel.installed and not kernel.builtin and not kernel.served_by)
 
     @property
     def kernel_count(self) -> int:
-        """Return how many kernels there are, leaving out the loops built into the binding."""
-        return sum(1 for kernel in self.kernels if not kernel.builtin)
+        """Return how many kernels there are, leaving out loops built into the binding and served-by rows."""
+        return sum(1 for kernel in self.kernels if not kernel.builtin and not kernel.served_by)
 
     def __str__(self) -> str:
         """Render the report as a table."""
@@ -174,7 +179,7 @@ def build(version: str, installed: bool, unsupported: str | None, inexact: bool,
         # NumPy's own loop for the ufunc lane, and bit-identical to NumPy,
         # which `delivery check` holds it to.
         builtin = {"implementation": info.implementation or BUILTIN_IMPLEMENTATION}
-        entry = builtin if info.builtin else table.get(info.name, {})
+        entry = builtin if info.builtin else table.get(info.served_by or info.name, {})
         exact = entry.get("exact", True)
         hooks_applied = any(hook in applied_hooks for hook in info.hooks)
         note = _note(info, exact, installed, inexact, hooks_applied, pending or {})
@@ -191,6 +196,7 @@ def build(version: str, installed: bool, unsupported: str | None, inexact: bool,
             calls=taken.get(info.name, 0),
             left_to_numpy=passed.get(info.operation) if first_of_operation else None,
             builtin=info.builtin,
+            served_by=info.served_by,
             uncounted=info.operation is not None and bool(passed) and info.operation not in passed,
         ))
     return Report(version, installed, unsupported, inexact, numpy_version, tuple(rows), problems)
