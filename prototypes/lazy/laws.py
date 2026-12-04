@@ -172,6 +172,8 @@ TALL, WIDE = (40, 33), (33, 40)
 SHORT_TABLE, SHORT_ROW_ALONE, LONG_TABLE, LONG_ROW_ALONE = (500, 4), (4,), (500, 16), (16,)
 # Rows a sum along the last axis adds from left to right, and the shortest it adds pairwise.
 SHORT_ROWS, PAIRWISE_ROW = (2, 3, 4, 5, 6, 7), 8
+# The shape of each array that is put side by side with another before a sum along the last axis.
+SIDE_BY_SIDE = (30, 40)
 # How many rows the arrays of a sum along the last axis have.
 ROWS = 40
 # Rows long enough that one operation on them is NumPy's call: `fuse.SHORT_ROW` is 16.
@@ -577,6 +579,20 @@ LAWS: tuple[Law, ...] = (
                     tuple(((ROWS, width), (ROWS, width)) for width in SHORT_ROWS), True),
             Program("dot products of rows of eight", lambda a, b: np.sum(a * b, axis=-1), 2, 0,
                     (((ROWS, PAIRWISE_ROW), (ROWS, PAIRWISE_ROW)),), False),
+        )),
+    Law(name="stack-fold", kind=Kind.FUSION,
+        statement="a sum along the last axis of a product with arrays put side by side reads each array where it is",
+        condition="two to seven float64 arrays of two dimensions, each walked in C order, as is the other side of "
+                  "the product",
+        unlimited="its bound of two to seven arrays is the bound of row-fold, where NumPy's order of addition "
+                  "changes: a condition of its truth",
+        programs=(
+            Program("dot products with two arrays side by side", lambda a, b, g: np.sum(np.dstack((a, b)) * g, 2),
+                    3, 0, ((SIDE_BY_SIDE, SIDE_BY_SIDE, (*SIDE_BY_SIDE, 2)),), True),
+            Program("a mean of them, the arrays on the right", lambda a, b, g: np.mean(g * np.dstack((a, b - 1.0)), -1),
+                    3, 0, ((SIDE_BY_SIDE, SIDE_BY_SIDE, (*SIDE_BY_SIDE, 2)),), True),
+            Program("arrays turned, which are not walked in C order", lambda a, b, g: np.sum(np.dstack((a.T, b.T)) * g, 2),
+                    3, 0, ((SIDE_BY_SIDE[::-1], SIDE_BY_SIDE[::-1], (*SIDE_BY_SIDE, 2)),), False),
         )),
     Law(name="store-map", kind=Kind.FUSION,
         statement="an expression assigned to part of an array is computed straight into the part",

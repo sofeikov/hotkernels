@@ -80,6 +80,15 @@ UNKNOWN_FLOOR = 2 ** 40
 # Node numbers stay below this, so a stand-in is below the floor plus this.
 # Twice a stand-in, which a reshape could produce, is not: it stands for nothing.
 UNKNOWN_SPAN = 2 ** 32
+# A length worked out from one that is not known, three times what a mask selects for one, has a stand-in of
+# its own from here up, with its formula kept in `_formulas`. Those end below twice the floor, which is the least
+# that NumPy's arithmetic on two stand-ins can give, so an integer that such arithmetic produced is never one.
+DERIVED_FLOOR = UNKNOWN_FLOOR + UNKNOWN_SPAN
+DERIVED_CEILING = 2 * UNKNOWN_FLOOR
+# Formulas kept at most. When there are more, all are forgotten. A stand-in whose formula is gone is still a
+# length equal to itself and to no other, since no integer is given out twice, and the rules go on treating it
+# so; what is lost is what only its formula could prove, and such a call is made at once.
+FORMULA_MEMORY_LIMIT = 4096
 # What a length that is not known is written as, for a reader.
 UNKNOWN_TEXT = "?"
 
@@ -434,7 +443,7 @@ def is_known(shape: tuple[int, ...]) -> bool:
 
 
 def is_issued(length: int) -> bool:
-    """Say whether an integer is a stand-in that `unknown_length` gives.
+    """Say whether an integer is a stand-in that `unknown_length` or `derived_length` gave.
 
     Args:
         length: A length at or above UNKNOWN_FLOOR.
@@ -442,7 +451,53 @@ def is_issued(length: int) -> bool:
     Returns:
         False for an integer that arithmetic on a stand-in produced, which stands for nothing.
     """
-    return UNKNOWN_FLOOR <= length < UNKNOWN_FLOOR + UNKNOWN_SPAN
+    return UNKNOWN_FLOOR <= length < _derived_given[0]
+
+
+# One more than the last stand-in `derived_length` gave, in a list so that it is changed in place. It only
+# grows, so no integer stands for two formulas in turn.
+_derived_given = [DERIVED_FLOOR]
+# The formula of each stand-in `derived_length` gave, and the stand-in of each formula. A formula is whatever
+# `sizes.py` hands in: a size of the shaperules package, which this module does not read, only compares and hashes.
+_formulas: dict[int, Any] = {}
+_derived: dict[Any, int] = {}
+
+
+def derived_length(formula: Any) -> int | None:
+    """Return the stand-in for a length that is a formula over lengths that are not known.
+
+    Args:
+        formula: The formula, in a form that is equal and hashes alike for equal formulas.
+
+    Returns:
+        An integer from DERIVED_FLOOR up: the same one each time for the same
+        formula while it is remembered, and a different one for every other.
+        None when the stand-ins have run out, which a process does not reach.
+    """
+    found = _derived.get(formula)
+    if found is None:
+        if len(_formulas) >= FORMULA_MEMORY_LIMIT:
+            _formulas.clear()
+            _derived.clear()
+        found = _derived_given[0]
+        if found >= DERIVED_CEILING:
+            return None
+        _derived_given[0] = found + 1
+        _formulas[found] = formula
+        _derived[formula] = found
+    return found
+
+
+def formula_of(length: int) -> Any | None:
+    """Return the formula a stand-in of `derived_length` stands for.
+
+    Args:
+        length: A length at or above DERIVED_FLOOR.
+
+    Returns:
+        The formula, or None when the integer is no such stand-in or its formula was forgotten.
+    """
+    return _formulas.get(length)
 
 
 def shown(shape: tuple[int, ...]) -> tuple[int | None, ...]:

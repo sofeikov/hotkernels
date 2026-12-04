@@ -110,6 +110,7 @@ The deferred set is narrow in kinds and wide in count:
 | Matrix product | `@`, `np.matmul`, `np.dot` of one or two dimensions |
 | Reductions | `sum`, `mean`, `max`, `min`, `prod`, `var`, `std`, `any`, `all`, `argmax`, `argmin`, `np.nanargmax`, `np.count_nonzero`, with an axis and `keepdims` |
 | Running totals and searches | `np.cumsum`, `np.cumprod`, `np.searchsorted` |
+| Arrays side by side | `np.dstack` of arrays of two dimensions |
 | Views | `x.T`, `reshape`, `ravel`, `np.transpose`, `np.swapaxes`, `np.expand_dims`, `np.squeeze`, slicing, `x.view()` and `x.view(type(x))` |
 | Indexing by arrays | `x[rows]`, `x[rows, columns]`, `x[mask]`, also with an index that is itself pending: `x[np.argmax(w)]`, `x[speed > limit]` |
 | Ordering and positions | `np.partition`, `np.nonzero`, `np.flatnonzero`, `np.argwhere` |
@@ -125,7 +126,7 @@ The layer has to know what NumPy would make of a call before anything is compute
 - **An error is NumPy's, raised on the line.** If the shapes do not fit, the real call is made on those stand-ins, and NumPy raises its own exception with its own message before it reads a byte: `x + numpy.arange(4.0)` on a (4, 3) array fails with *operands could not be broadcast together with shapes (4,3) (4,)*, on that line, as it would eagerly.
 - **When in doubt, do not defer.** A call the rules do not recognise in every detail is made at once. The layer never guesses a shape or a type.
 
-One length cannot be known: how many elements a mask selects. `particles[speed > limit]` has as many rows as the mask has true values, which is a value. The selection is deferred anyway, and its shape carries a mark, `(?, 4)`. Whatever is computed from it stays deferred wherever the result's shape does not depend on that number: arithmetic with a number, a mean along that axis, a matrix product, an assignment back through the same mask. Where NumPy's answer does depend on it, as in the first five rows `x[mask][:5]`, the call is made at once. Asking for the length, with `len()` or `.shape`, is asking for a value, and computes the selection.
+One length cannot be known: how many elements a mask selects. `particles[speed > limit]` has as many rows as the mask has true values, which is a value. The selection is deferred anyway, and its shape carries a mark, `(?, 4)`. Whatever is computed from it stays deferred wherever the result's shape does not depend on that number: arithmetic with a number, a mean along that axis, a matrix product, an assignment back through the same mask. Where NumPy's answer does depend on it, as in the first five rows `x[mask][:5]`, the call is made at once. Where the result's length is a formula of it, as the three times as many elements of `x[mask].ravel()` on rows of three, the prototype defers the call when the `shaperules` package is installed, which works such shapes out as formulas. Asking for the length, with `len()` or `.shape`, is asking for a value, and computes the selection.
 
 Making every such selection at once was the simpler design, and it keeps every shape known and every shape error on its line. It was measured and not taken: a program that selects by a mask inside its loop then computes at every step, and the particle filter and k-means of the programs below had graphs a few lines long.
 
@@ -432,7 +433,7 @@ The graph carries one more thing a hook cannot have: facts it would otherwise re
 The design lists its open questions, and the prototype picks one answer for each so that it is defined. Among them:
 
 - **Should an `ndarray` be copied when a pending expression first reads it?** Holding it by reference costs nothing and leaves the third of the six things to remember; copying removes it at the price of a copy each time an expression meets the array.
-- **What carries a length that is not known?** The prototype uses an integer larger than any array can be, so that NumPy's own shape arithmetic works on it unchanged, and keeps it away from anything that would allocate by it. A type of its own is the sound form.
+- **What carries a length that is not known?** The prototype uses an integer larger than any array can be, so that NumPy's own shape arithmetic works on it unchanged, and keeps it away from anything that would allocate by it. A length that is a formula of it has an integer of its own, with the formula kept beside it. A type of its own is the sound form.
 - **How wide should the deferred set be?** It covers both of the design's example programs with no call made at once. The ten programs asked for `np.stack` and `np.concatenate` next; each costs a rule for its shape.
 - **Should the C core ship in the package**, built with the binding's C and in the wheels, with the Python as its definition and fallback?
 - **What one recorded graph is.** One per computation, as above, shows where a program was cut. The connected pieces of everything a block wrote would show its structure instead. Both can be had from the same records; the question is which the page opens on.

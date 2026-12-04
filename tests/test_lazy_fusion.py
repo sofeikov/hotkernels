@@ -2337,7 +2337,167 @@ def test_the_noise_programs_dot_products_are_one_pass():
         n10 = np.sum(np.dstack((grid[:, :, 0] - 1, grid[:, :, 1])) * gradients[8:, :-8], 2)
         return n00 * 0.25 + n10
     assert laid_the_same(ramps(numpy, grid, gradients), ramps(lazy, lazy.asarray(grid), lazy.asarray(gradients)).gather())
-    assert fuse.STATS.calls.get(fuse.ROW_SUMS_OF_PRODUCTS, 0) == 2
+    assert fuse.STATS.calls.get(fuse.STACKED_ROW_SUMS, 0) == 2 and row_sums_made() == 0
+
+
+# How many arrays are put side by side in the tests of a sum of a product with them: from 2 to 7 it is
+# `_fused.stacked_row_sums`, at 1, 8 and 9 NumPy's.
+STACKED_COUNTS = tuple(range(1, 10))
+# The shapes of the arrays put side by side: one element, one row, one column, and more than a block of 4,096.
+STACKED_SHAPES = ((1, 1), (1, 7), (5, 1), (30, 40), (70, 90))
+
+
+def stacked_sums_made() -> int:
+    """Return how many sums `_fused.stacked_row_sums` has made since the test began."""
+    return fuse.STATS.calls.get(fuse.STACKED_ROW_SUMS, 0)
+
+
+@pytest.mark.parametrize("count", STACKED_COUNTS)
+@pytest.mark.parametrize("special", (False, True))
+def test_a_sum_of_a_product_with_arrays_side_by_side_is_numpys_for_every_count(count: int, special: bool):
+    """`np.sum(np.dstack((a, b, ...)) * g, 2)` and the mean, the stack on either side of the product, give NumPy's
+    bits and NumPy's layout; for two arrays to seven by one pass over the arrays themselves."""
+    spellings = (
+        lambda np, columns, g: np.sum(np.dstack(columns) * g, 2),
+        lambda np, columns, g: np.sum(g * np.dstack(columns), -1),
+        lambda np, columns, g: (np.dstack(list(columns)) * g).sum(axis=(2,)),
+        lambda np, columns, g: np.sum(np.dstack(columns) * g, axis=-1, keepdims=True),
+        lambda np, columns, g: np.mean(g * np.dstack(columns), 2),
+        lambda np, columns, g: (np.dstack(columns) * g).mean(axis=-1, keepdims=True),
+    )
+    for shape in STACKED_SHAPES:
+        *columns, g = arrays(count, shape, special) + arrays(1, (*shape, count), special)
+        for spelling in spellings:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                expected = spelling(numpy, tuple(columns), g)
+                got = spelling(lazy, tuple(lazy.asarray(column) for column in columns), lazy.asarray(g)).gather()
+            assert laid_the_same(expected, got), (shape, count)
+    made = len(STACKED_SHAPES) * len(spellings) if fuse.SHORTEST_SUMMED_ROW <= count <= fuse.LONGEST_SUMMED_ROW else 0
+    if not special:
+        assert stacked_sums_made() == made
+
+
+def test_arrays_side_by_side_may_be_parts_of_arrays_results_and_plain_arrays():
+    """The arrays put side by side may be columns of a larger array, slices that step, results of the same
+    computation, the same array twice and `ndarray`s; the other side of the product a slice. One pass each."""
+    a, b = arrays(2, (40, 50, 6))
+    c, d = arrays(2, (40, 50))
+    cases = (
+        lambda np, a, b, c, d: np.sum(np.dstack((a[:, :, 0], a[:, :, 5])) * b[:, :, 2:4], 2),
+        lambda np, a, b, c, d: np.sum(np.dstack((a[:, :, 0] - 1, a[:, :, 1], c * d)) * b[:, :, ::2], 2),
+        lambda np, a, b, c, d: np.sum(np.dstack((c[::2, 1:49:3], d[1::2, :48:3])) * b[:20, :16, 4:], 2),
+        lambda np, a, b, c, d: np.sum(b[:, :, :3] * np.dstack((c, c, numpy.asarray(d))), 2),
+        lambda np, a, b, c, d: np.mean(np.dstack((c[:, :1], d[:, 49:])) * b[:, 7:8, 1:3], 2),
+        lambda np, a, b, c, d: np.sum(np.dstack((c + d, c - d)) * (b[:, :, :2] + 1.0), 2),
+    )
+    for write in cases:
+        expected = write(numpy, a, b, c, d)
+        got = write(lazy, *(lazy.asarray(each) for each in (a, b, c, d))).gather()
+        assert laid_the_same(expected, got)
+    assert stacked_sums_made() == len(cases) and row_sums_made() == 0
+
+
+def test_arrays_side_by_side_out_of_order_are_left_to_numpy():
+    """Where an array put side by side, or the other side of the product, is not walked in C order, the pass is
+    not made: the results and their layout are NumPy's."""
+    a, b = arrays(2, (40, 30))
+    (g,) = arrays(1, (40, 30, 2))
+    (h,) = arrays(1, (30, 40, 2))
+    cases = (
+        lambda np, a, b, g, h: np.sum(np.dstack((a.T, b.T)) * h, 2),
+        lambda np, a, b, g, h: np.sum(np.dstack((a[::-1], b)) * g, 2),
+        lambda np, a, b, g, h: np.sum(np.dstack((a, b[:, ::-1])) * g, 2),
+        lambda np, a, b, g, h: np.sum(np.dstack((a, b)) * h.transpose(1, 0, 2), 2),
+        lambda np, a, b, g, h: np.sum(np.dstack((a, b)) * g[:, :, ::-1], 2),
+    )
+    for write in cases:
+        expected = write(numpy, a, b, g, h)
+        got = write(lazy, *(lazy.asarray(each) for each in (a, b, g, h))).gather()
+        assert laid_the_same(expected, got)
+    assert stacked_sums_made() == 0
+
+
+def test_what_a_sum_of_arrays_side_by_side_does_not_take_is_numpys():
+    """A stack the program holds, one read twice, a sum of the stack with no product, a square of it, a sum along
+    another axis, `np.max`, and arrays that are not float64: NumPy's bits, and no pass over the arrays."""
+    a, b = arrays(2, (30, 40))
+    (g,) = arrays(1, (30, 40, 2))
+    la, lb, lg = lazy.asarray(a), lazy.asarray(b), lazy.asarray(g)
+    held = lazy.dstack((la, lb))
+    total = lazy.sum(held * lg, 2)
+    assert laid_the_same(numpy.sum(numpy.dstack((a, b)) * g, 2), total.gather()) and same(numpy.dstack((a, b)), held.gather())
+    def twice(np: Any, a: Any, b: Any, g: Any) -> Any:
+        """A stack two products read."""
+        stack = np.dstack((a, b))
+        return np.sum(stack * g, 2) + np.sum(stack * stack, 2)
+    cases = (
+        twice,
+        lambda np, a, b, g: np.sum(np.dstack((a, b)), 2),
+        lambda np, a, b, g: np.sum(np.dstack((a, b)) * g, 0),
+        lambda np, a, b, g: np.sum(np.dstack((a, b)) * g),
+        lambda np, a, b, g: np.max(np.dstack((a, b)) * g, 2),
+        lambda np, a, b, g: np.sum(np.dstack((a, b)) + g, 2),
+        lambda np, a, b, g: np.sum(np.dstack((a.astype(np.float32), b.astype(np.float32))) * g, 2),
+        lambda np, a, b, g: np.sum(np.dstack((a, b)) * 2.0, 2),
+    )
+    for write in cases:
+        assert laid_the_same(numpy.asarray(write(numpy, a, b, g)), numpy.asarray(write(lazy, la, lb, lg).gather()))
+    assert stacked_sums_made() == 0
+
+
+@pytest.mark.skipif(platform.machine() not in ARM64_MACHINES,
+                    reason="which of two NaNs a product has is not NumPy's to say on x86-64: prototypes/lazy/kernels/README.md")
+def test_a_product_of_two_not_a_numbers_with_arrays_side_by_side_is_numpys():
+    """A product of two NaNs has the bits of one of them, by the side it is on: the pass multiplies in the order
+    the program wrote, so on ARM64 each result has the bits NumPy's has."""
+    marked = numpy.array([0x7FF8000000000123, 0xFFF8000000000456, 0x7FF0000000000789], numpy.uint64).view(numpy.float64)
+    a, b = numpy.tile(marked, (20, 3)), numpy.tile(marked[::-1], (20, 3))
+    g = numpy.dstack((numpy.tile(numpy.roll(marked, 1), (20, 3)), numpy.full((20, 9), 0.0)))
+    for write in (lambda np, a, b, g: np.sum(np.dstack((a, b)) * g, 2), lambda np, a, b, g: np.sum(g * np.dstack((a, b)), 2)):
+        with numpy.errstate(all="ignore"):
+            expected = write(numpy, a, b, g)
+            got = write(lazy, lazy.asarray(a), lazy.asarray(b), lazy.asarray(g)).gather()
+        assert laid_the_same(expected, got)
+    assert stacked_sums_made() == 2
+
+
+def test_an_exception_of_a_sum_of_arrays_side_by_side_is_numpys():
+    """An overflow in the products drops the pass, and NumPy's calls warn on the line, or raise; ignored, the pass
+    is made."""
+    huge, g = numpy.full((30, 40), 1e200), numpy.full((30, 40, 2), 1e200)
+    def write(np: Any, x: Any, g: Any) -> Any:
+        """The sum, on one line."""
+        return np.sum(np.dstack((x, x)) * g, 2)
+    with warnings.catch_warnings(record=True) as expected:
+        warnings.simplefilter("always")
+        wanted = write(numpy, huge, g)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got = write(lazy, lazy.asarray(huge), lazy.asarray(g)).gather()
+    assert same(wanted, got) and expected
+    assert [str(warning.message) for warning in caught] == [str(warning.message) for warning in expected]
+    assert fuse.STATS.flagged == 1 and stacked_sums_made() == 0
+    fuse._flagged.clear()
+    with numpy.errstate(over="raise"):
+        pending = write(lazy, lazy.asarray(huge), lazy.asarray(g))
+    with pytest.raises(FloatingPointError, match="overflow encountered in multiply"):
+        pending.gather()
+    fuse._flagged.clear()  # The three are written on one line, which the one before leaves to NumPy.
+    with numpy.errstate(over="ignore"):
+        wanted = write(numpy, huge, g)
+        pending = write(lazy, lazy.asarray(huge), lazy.asarray(g))
+    assert same(wanted, pending.gather()) and stacked_sums_made() == 1
+
+
+def test_a_sum_of_arrays_side_by_side_is_numpys_with_the_law_off(monkeypatch: pytest.MonkeyPatch):
+    """With `fuse.STACKED` off the stack is NumPy's call and the sum adds the product's rows, as it did."""
+    monkeypatch.setattr(fuse, "STACKED", False)
+    a, b = arrays(2, (30, 40))
+    (g,) = arrays(1, (30, 40, 2))
+    got = lazy.sum(lazy.dstack((lazy.asarray(a), lazy.asarray(b))) * lazy.asarray(g), 2).gather()
+    assert laid_the_same(numpy.sum(numpy.dstack((a, b)) * g, 2), got)
+    assert stacked_sums_made() == 0 and fuse.STATS.calls.get(fuse.ROW_SUMS_OF_PRODUCTS, 0) == 1
 
 
 @pytest.mark.parametrize("name", [program.name for program in corpus.programs() + codebases.programs() if program.eager])

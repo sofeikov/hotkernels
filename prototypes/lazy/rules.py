@@ -11,7 +11,11 @@ many elements of an array are not zero. The shape of `x[mask]` and of
 `np.flatnonzero(a)` has a stand-in there (`graph.unknown_length`), and so has
 what is computed from it. Such an operand is deferred only where the result's
 shape does not depend on the real length, and an error the real length would
-cause is raised when the graph is computed, not on the line.
+cause is raised when the graph is computed, not on the line. Where the
+result's length is a formula of such a length, as the three times as many
+elements of `x[mask].ravel()` on rows of three, the shaperules package works
+the shape out when it is installed (`sizes.py`), and the formula gets a
+stand-in of its own; without it such a call is made at once.
 
 Three devices do the work:
 
@@ -54,7 +58,7 @@ from typing import Any, Callable, NamedTuple
 import numpy as np
 from numpy.lib.array_utils import normalize_axis_tuple
 
-from . import graph
+from . import graph, sizes
 from .graph import Node
 
 # Reductions that are deferred, as functions. `np.amax` and `np.amin` are
@@ -125,6 +129,8 @@ DEFERRED_KINDS = frozenset("biufc")
 # Python types that count as a number written in the program.
 PYTHON_NUMBERS = (bool, int, float, complex)
 
+# How many dimensions each array of a deferred `np.dstack` has.
+STACKED_DIMENSIONS = 2
 # The kinds of deferred operation.
 ELEMENTWISE, MATRIX_PRODUCT, REDUCTION, VIEW, INDEXING = "elementwise", "matmul", "reduction", "view", "indexing"
 # The kind of a call in ORDERINGS.
@@ -133,6 +139,8 @@ ORDERING = "ordering"
 NONZERO = "nonzero"
 # The kinds of the calls in SCANS and in SEARCHES.
 SCAN, SEARCH = "scan", "search"
+# The kind of a call of `stack_last`: arrays of two dimensions side by side along a new last axis.
+STACK = "stack"
 # The kind of a node that is a write into an array: a copy of what the array
 # held, with the write made into it. Not planned here; `array.py` makes it.
 WRITE = "write"
@@ -204,6 +212,25 @@ TYPE_MEMORY_LIMIT = 4096
 # The shapes and element types that allow deferring, by their number: what
 # `_admissible` says of an operand, remembered.
 _admissible_specs: dict[int, bool] = {}
+
+
+def stack_last(*arrays: Any) -> np.ndarray:
+    """Put arrays of two dimensions side by side along a new last axis: `np.dstack`, with an argument for each array.
+
+    `np.dstack((a, b))` takes its arrays in one sequence, and a node's
+    operands are its arguments, so the call is written this way to be
+    deferred (`array._defer_dstack`).
+
+    Args:
+        *arrays: The arrays, of one shape.
+
+    Returns:
+        What `np.dstack(arrays)` returns: a new array with one more axis, as long as there are arrays.
+
+    Raises:
+        ValueError: NumPy's, for arrays of different shapes.
+    """
+    return np.dstack(arrays)
 
 
 def _forget_plans() -> None:
@@ -288,7 +315,9 @@ def _plan_marked(operation: Callable[..., Any], args: tuple, kwargs: dict) -> Si
         if signature is not None:
             # With the placeholders of this call's stand-ins. A stand-in the call did not bring is not expected; the answer is then not kept.
             shape = tuple(marks.get(length, length) for length in signature.shape)
-            if graph.is_known(shape):
+            # An answer for a formula's stand-in may hold for that formula alone: a length of `k + 2` is never
+            # one, and what a mask selects may be. So it is not kept for whatever stand-in comes next.
+            if graph.is_known(shape) and not any(length >= graph.DERIVED_FLOOR for length in marks):
                 _remember(key, Signature(shape, signature.dtype, signature.kind))
         return signature
     if not marks:
@@ -653,17 +682,44 @@ def _plan(operation: Callable[..., Any], args: tuple, kwargs: dict) -> Signature
             return None
         unknown = unknown or not graph.is_known(operand.shape)
     if unknown and not _holds_for_any_length(kind, operation, args, kwargs):
-        return None
+        return _plan_by_formulas(kind, operation, args, kwargs)
     try:
         shape = _SHAPE_RULES[kind](operation, args, kwargs)
     except Exception:
         if unknown:
-            return None  # The real length may be one the call is right for: NumPy decides, at once.
+            # The real length may be one the call is right for, or the stand-ins more than NumPy can multiply.
+            return _plan_by_formulas(kind, operation, args, kwargs)
         if kind in (INDEXING, ORDERING):
             raise  # The rule asked NumPy itself; the exception is NumPy's.
         _let_numpy_raise(operation, args, kwargs)
         return None  # NumPy accepts what the rule refused: the rule is wrong, so do not defer.
-    if shape is None or not _is_sound(shape):
+    if shape is None:
+        return None
+    if not _is_sound(shape):
+        return _plan_by_formulas(kind, operation, args, kwargs) if unknown else None
+    return Signature(shape, _element_type(kind, operation, args, kwargs), kind)
+
+
+def _plan_by_formulas(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict) -> Signature | None:
+    """Answer a call on a length that is not known which the rules here could not, from the shape's formula.
+
+    Args:
+        kind: The call's kind.
+        operation: The NumPy callable.
+        args: Its positional arguments, one of them with a length that is not known.
+        kwargs: Its keyword arguments.
+
+    Returns:
+        The signature when `sizes.shape_of_call` proves a shape that holds
+        whatever the length turns out to be: `x[mask].ravel()`, a new shape
+        with `-1`, two selections broadcast along different axes. None
+        otherwise, and the call is made at once.
+
+    Raises:
+        Exception: Whatever NumPy raises for these element types.
+    """
+    shape = sizes.shape_of_call(kind, operation, args, kwargs, _array_operands(kind, operation, args))
+    if shape is None:
         return None
     return Signature(shape, _element_type(kind, operation, args, kwargs), kind)
 
@@ -781,6 +837,10 @@ def _kind(operation: Callable[..., Any], args: tuple, kwargs: dict) -> str | Non
         return MATRIX_PRODUCT if arrays and all(len(arg.shape) in DOT_DIMENSIONS for arg in args) else None
     if operation in COPIES:
         return ELEMENTWISE if len(args) == 1 and not kwargs and isinstance(args[0], Node) else None
+    if operation is stack_last:
+        # Of two dimensions each: `np.dstack` gives an array of fewer a first axis of length one.
+        arrays = bool(args) and not kwargs and all(isinstance(arg, Node) or type(arg) is np.ndarray for arg in args)
+        return STACK if arrays and all(len(arg.shape) == STACKED_DIMENSIONS for arg in args) else None
     if isinstance(operation, np.ufunc):
         if kwargs or len(args) != operation.nin or not _all_operands(args):
             return None  # where=, dtype=, casting= and the like are NumPy's to handle now.
@@ -1012,7 +1072,9 @@ def _holds_for_any_length(kind: str, operation: Callable[..., Any], args: tuple,
         of that axis (`x[mask][:5]` has five elements or fewer), for an
         index of arrays, for a partition, whose `kth` is checked against
         the length, and for the positions of what is not zero, whose mark
-        is made for an operand of a known shape.
+        is made for an operand of a known shape, and for a stack, whose
+        arrays must be of one shape. Where this is False the
+        call may still be deferred by the shape's formula (`_plan_by_formulas`).
     """
     if kind in (ELEMENTWISE, MATRIX_PRODUCT, REDUCTION, SCAN, SEARCH):
         return True
@@ -1059,16 +1121,12 @@ def _is_sound(shape: tuple[int, ...]) -> bool:
         shape: The shape of a result.
 
     Returns:
-        False when it has two lengths that are not known, whose stand-ins
-        NumPy cannot multiply, or a length that came out of arithmetic on a
+        False when it has a length that came out of arithmetic on a
         stand-in and stands for nothing.
     """
-    unknown = 0
     for length in shape:
-        if length >= graph.UNKNOWN_FLOOR:
-            unknown += 1
-            if unknown > 1 or not graph.is_issued(length):
-                return False
+        if length >= graph.UNKNOWN_FLOOR and not graph.is_issued(length):
+            return False
     return True
 
 
@@ -1131,14 +1189,14 @@ def _array_operands(kind: str, operation: Callable[..., Any], args: tuple) -> tu
         args: Its positional arguments.
 
     Returns:
-        Every argument for an element-by-element call or a matrix product;
+        Every argument for an element-by-element call, a matrix product or a stack;
         the first two for a search; the first alone for a reduction, a
         running total, a view, a rounding or a cast. They come first among
         the arguments, whatever the call.
     """
     if kind == SEARCH:
         return args[:2]
-    return args if kind in (ELEMENTWISE, MATRIX_PRODUCT) and operation not in ONE_OPERAND else args[:1]
+    return args if kind in (ELEMENTWISE, MATRIX_PRODUCT, STACK) and operation not in ONE_OPERAND else args[:1]
 
 
 def _admissible(operand: Any) -> bool:
@@ -1241,6 +1299,26 @@ def _reduced_shape(operation: Callable[..., Any], args: tuple, kwargs: dict) -> 
     if kwargs.get("keepdims", False):
         return tuple(1 if position in reduced else length for position, length in enumerate(shape))
     return tuple(length for position, length in enumerate(shape) if position not in reduced)
+
+
+def _stacked_shape(operation: Callable[..., Any], args: tuple, kwargs: dict) -> tuple[int, ...]:
+    """Shape of arrays side by side along a new last axis: theirs, and then how many they are.
+
+    Args:
+        operation: `stack_last`. Not used.
+        args: The arrays, of two dimensions each.
+        kwargs: Empty.
+
+    Returns:
+        The shape of the result.
+
+    Raises:
+        ValueError: For arrays of different shapes; NumPy's own exception is raised by the caller.
+    """
+    shape = _shape(args[0])
+    if any(_shape(arg) != shape for arg in args):
+        raise ValueError("the arrays are not of one shape")
+    return shape + (len(args),)
 
 
 def _scanned_shape(operation: Callable[..., Any], args: tuple, kwargs: dict) -> tuple[int, ...]:
@@ -1534,7 +1612,7 @@ def index_stand_in(item: Any) -> Any:
 # The rule that gives the shape of each kind.
 _SHAPE_RULES = {ELEMENTWISE: _elementwise_shape, MATRIX_PRODUCT: _matmul_shape,
                 REDUCTION: _reduced_shape, VIEW: _view_shape, INDEXING: _indexed_shape, ORDERING: _ordered_shape,
-                NONZERO: _nonzero_shape, SCAN: _scanned_shape, SEARCH: _searched_shape}
+                NONZERO: _nonzero_shape, SCAN: _scanned_shape, SEARCH: _searched_shape, STACK: _stacked_shape}
 
 
 def _element_type(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict) -> np.dtype:

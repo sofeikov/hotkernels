@@ -2122,8 +2122,148 @@ fused_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count)
     return PyLong_FromLong(raised);
 }
 
+/* The sums of `rows` rows of `width` products into `to`: the k-th element of a row is at `columns[k]` in an array of
+ * its own, which moves by `steps[k]` bytes from one row to the next, and is multiplied by the k-th element of the row
+ * at `pb`, which moves by `sb` from one row to the next and by `eb` from one element to the next. `first` says which
+ * side of the product the columns' element is on, as the program wrote it. Each sum starts from 0.0 and adds its
+ * rounded products from left to right, as `sum_rows` does. Inlined with a constant `width`. */
+static inline __attribute__((always_inline)) void
+sum_stacked_rows(double *to, const char *const *columns, const npy_intp *steps, const char *pb, npy_intp rows,
+                 int width, npy_intp sb, npy_intp eb, int first)
+{
+    const char *at[LONGEST_SUMMED_ROW];
+    for (int each = 0; each < width; each++) {
+        at[each] = columns[each];
+    }
+    for (npy_intp row = 0; row < rows; row++) {
+        double total = 0.0;
+        for (int each = 0; each < width; each++) {
+            double stacked = *(const double *)at[each], other = *(const double *)(pb + each * eb);
+            double product = first ? stacked * other : other * stacked;
+            total += product;
+            at[each] += steps[each];
+        }
+        to[row] = total;
+        pb += sb;
+    }
+}
+
+/* What `sum_stacked_rows` gives for rows of two, where each column's elements are adjacent and so are the other
+ * operand's: a loop of constant strides, which the compiler turns into vectors. The arithmetic of each row is the
+ * same two rounded products and two rounded additions. */
+static void
+sum_stacked_pairs(double *to, const double *c0, const double *c1, const double *other, npy_intp rows, int first)
+{
+    if (first) {
+        for (npy_intp row = 0; row < rows; row++) {
+            double total = 0.0;
+            double product = c0[row] * other[2 * row];
+            total += product;
+            product = c1[row] * other[2 * row + 1];
+            total += product;
+            to[row] = total;
+        }
+        return;
+    }
+    for (npy_intp row = 0; row < rows; row++) {
+        double total = 0.0;
+        double product = other[2 * row] * c0[row];
+        total += product;
+        product = other[2 * row + 1] * c1[row];
+        total += product;
+        to[row] = total;
+    }
+}
+
+/* `stacked_row_sums(out, columns, other, first, count)`: the sum along the last axis of `np.dstack(columns) * other`,
+ * or of `other * np.dstack(columns)` when `first` is 0, into `out`, with no array of the columns side by side and
+ * none of products; and each sum divided by `count` after, unless it is 0. `columns` is a tuple of 2 to
+ * LONGEST_SUMMED_ROW float64 arrays of two dimensions and one shape, at any strides; `other` is a float64 array of
+ * that shape with one more axis, as long as there are columns; `out` is a C-contiguous float64 array of as many
+ * elements as a column has. Returns the exceptions raised, or DECLINED for arrays it does not take. */
+static PyObject *
+fused_stacked_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count)
+{
+    if (count != 5 || !PyArray_CheckExact(args[0]) || !PyTuple_CheckExact(args[1]) || !PyArray_CheckExact(args[2])
+        || !PyLong_CheckExact(args[3]) || !PyLong_CheckExact(args[4])) {
+        PyErr_SetString(PyExc_TypeError, "stacked_row_sums(out, columns, other, first, count)");
+        return NULL;
+    }
+    long first = PyLong_AsLong(args[3]), divisor = PyLong_AsLong(args[4]);
+    if ((first == -1 || divisor == -1) && PyErr_Occurred()) {
+        return NULL;
+    }
+    PyArrayObject *out = (PyArrayObject *)args[0], *other = (PyArrayObject *)args[2];
+    Py_ssize_t stacked = PyTuple_GET_SIZE(args[1]);
+    if (stacked < 2 || stacked > LONGEST_SUMMED_ROW || PyArray_TYPE(other) != NPY_DOUBLE || !PyArray_ISALIGNED(other)
+        || PyArray_NDIM(other) != 3 || PyArray_DIMS(other)[2] != stacked || PyArray_TYPE(out) != NPY_DOUBLE
+        || !PyArray_IS_C_CONTIGUOUS(out) || !PyArray_ISWRITEABLE(out) || PyArray_SIZE(out) * stacked != PyArray_SIZE(other)) {
+        return PyLong_FromLong(DECLINED);
+    }
+    int width = (int)stacked;
+    const npy_intp *shape = PyArray_DIMS(other), *sb = PyArray_STRIDES(other);
+    const char *columns[LONGEST_SUMMED_ROW];
+    npy_intp steps[LONGEST_SUMMED_ROW], lines[LONGEST_SUMMED_ROW];
+    int adjacent = width == 2 && sb[2] == sizeof(double) && sb[1] == 2 * sizeof(double);
+    for (int each = 0; each < width; each++) {
+        PyObject *item = PyTuple_GET_ITEM(args[1], each);
+        if (!PyArray_CheckExact(item)) {
+            return PyLong_FromLong(DECLINED);
+        }
+        PyArrayObject *column = (PyArrayObject *)item;
+        if (PyArray_TYPE(column) != NPY_DOUBLE || !PyArray_ISALIGNED(column) || PyArray_NDIM(column) != 2
+            || PyArray_DIMS(column)[0] != shape[0] || PyArray_DIMS(column)[1] != shape[1]) {
+            return PyLong_FromLong(DECLINED);
+        }
+        columns[each] = PyArray_BYTES(column);
+        lines[each] = PyArray_STRIDES(column)[0];
+        steps[each] = PyArray_STRIDES(column)[1];
+        adjacent = adjacent && steps[each] == sizeof(double);
+    }
+    if (PyArray_SIZE(out) == 0) {
+        return PyLong_FromLong(0);
+    }
+    const char *pb = PyArray_BYTES(other);
+    double *to = (double *)PyArray_BYTES(out);
+    npy_intp rows = shape[1];
+    feclearexcept(FE_ALL_EXCEPT);
+    for (npy_intp line = 0; line < shape[0]; line++) {
+        if (adjacent) {
+            sum_stacked_pairs(to, (const double *)columns[0], (const double *)columns[1], (const double *)pb, rows,
+                              (int)first);
+        } else {
+            switch (width) {
+            case 2: sum_stacked_rows(to, columns, steps, pb, rows, 2, sb[1], sb[2], (int)first); break;
+            case 3: sum_stacked_rows(to, columns, steps, pb, rows, 3, sb[1], sb[2], (int)first); break;
+            case 4: sum_stacked_rows(to, columns, steps, pb, rows, 4, sb[1], sb[2], (int)first); break;
+            case 5: sum_stacked_rows(to, columns, steps, pb, rows, 5, sb[1], sb[2], (int)first); break;
+            case 6: sum_stacked_rows(to, columns, steps, pb, rows, 6, sb[1], sb[2], (int)first); break;
+            default: sum_stacked_rows(to, columns, steps, pb, rows, 7, sb[1], sb[2], (int)first); break;
+            }
+        }
+        to += rows;
+        pb += sb[0];
+        for (int each = 0; each < width; each++) {
+            columns[each] += lines[each];
+        }
+    }
+    if (divisor != 0) {
+        double by = (double)divisor, *sums = (double *)PyArray_BYTES(out);
+        for (npy_intp each = 0; each < PyArray_SIZE(out); each++) {
+            sums[each] /= by;
+        }
+    }
+    int raised = fetestexcept(REPORTED);
+    if (raised) {
+        feclearexcept(FE_ALL_EXCEPT);
+    }
+    return PyLong_FromLong(raised);
+}
+
 static PyMethodDef methods[] = {
-    {"assign", (PyCFunction)(void (*)(void))fused_assign, METH_FASTCALL,
+    {"stacked_row_sums", (PyCFunction)(void (*)(void))fused_stacked_row_sums, METH_FASTCALL,
+     "stacked_row_sums(out, columns, other, first, count) -> the exceptions raised, or DECLINED"},
+    {"assign",(PyCFunction)(void (*)(void))fused_assign, METH_FASTCALL,
      "assign(part, values) -> whether the rows of `values` were copied into `part`"},
     {"elementwise", (PyCFunction)(void (*)(void))fused_elementwise, METH_FASTCALL,
      "elementwise(kernel, operands, out) -> the exceptions raised, or DECLINED"},

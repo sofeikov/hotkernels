@@ -12,6 +12,7 @@ remembered. Run with `uv run --group dev pytest tests/test_lazy_building.py`.
 from __future__ import annotations
 
 import gc
+import re
 import operator
 import random
 import warnings
@@ -20,7 +21,7 @@ from typing import Any, Callable
 import numpy
 import pytest
 
-from prototypes.lazy import LazyArray, NotGathered, array, get_lazy, graph, rules
+from prototypes.lazy import LazyArray, NotGathered, array, get_lazy, graph, rules, sizes
 from prototypes.lazy.programs import regression
 
 # Seed of every random array and every random program in these tests.
@@ -518,7 +519,11 @@ def test_an_answer_that_could_depend_on_the_mask_is_not_remembered():
     rules._plans.clear()
     for node in (fits, does_not, fits, does_not):
         assert outcome(lambda: rules.plan(numpy.add, (node, node), {})) == outcome(lambda: rules._plan(numpy.add, (node, node), {}))
-    assert rules.plan(numpy.add, (fits, fits), {}) is not None and rules.plan(numpy.add, (does_not, does_not), {}) is None
+    assert rules.plan(numpy.add, (fits, fits), {}) is not None
+    # What NumPy's arithmetic refuses, the shape's formula answers where the shaperules package is installed: the
+    # sum has its operands' shape whatever the mask selects. Without the package the call is made at once.
+    refused = rules.plan(numpy.add, (does_not, does_not), {})
+    assert refused.shape == does_not.shape if sizes.available() else refused is None
     if array.core_in_use():
         # The C core finds a remembered answer by the same rule, and so finds none here either.
         assert all(array._core.plan(numpy.add, (node, node), {}) is array._core.MISS for node in (fits, does_not))
@@ -905,9 +910,30 @@ class Heard:
             shape: A node's shape.
 
         Returns:
-            The same lengths, with ("?", place) for one that is not known.
+            The same lengths, with ("?", place) for one that is not known,
+            and ("?", formula) for one that is a formula of such lengths,
+            the formula written with a place for each mask.
         """
-        return tuple(length if length < graph.UNKNOWN_FLOOR else ("?", self.place(length - graph.UNKNOWN_FLOOR)) for length in shape)
+        return tuple(length if length < graph.UNKNOWN_FLOOR else ("?", self.unknown(length)) for length in shape)
+
+    def unknown(self, length: int) -> int | str:
+        """Write a stand-in so that two runs of one program write it alike.
+
+        Args:
+            length: A stand-in for a length that is not known.
+
+        Returns:
+            The place of the mask's node for the stand-in of what a mask
+            selects. For the stand-in of a formula, which is a different
+            integer on every run, the formula's text with each mask's node
+            number replaced by its place.
+        """
+        if length < graph.DERIVED_FLOOR:
+            return self.place(length - graph.UNKNOWN_FLOOR)
+        import shaperules
+
+        text = shaperules.fmt(graph.formula_of(length))
+        return re.sub(rf"{sizes.MASK_NAME}(\d+)", lambda found: f"<{self.place(int(found.group(1)))}>", text)
 
     def argument(self, argument: Any) -> Any:
         """Describe one argument of a node.

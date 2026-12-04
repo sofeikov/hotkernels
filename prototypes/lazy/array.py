@@ -91,7 +91,7 @@ UNKNOWN_LENGTH = -1
 # The types `_lazies_in` looks inside.
 COLLECTIONS = (list, tuple, dict)
 # NumPy functions `__array_function__` answers by a road of their own, before it tries to defer.
-HANDLED_APART = frozenset(SHAPE_QUESTIONS) | SHAPED_LIKE | WRITING_FUNCTIONS | {np.nonzero}
+HANDLED_APART = frozenset(SHAPE_QUESTIONS) | SHAPED_LIKE | WRITING_FUNCTIONS | {np.nonzero, np.dstack}
 # Element-by-element writes found to fit, remembered at most, before the memory is emptied.
 FIT_MEMORY_LIMIT = 4096
 # What a lazy array that holds its value alone keeps where a view keeps what it has seen: the kind and the
@@ -614,6 +614,29 @@ def _part(operation: Callable[..., Any], place: int) -> Callable[..., Any]:
         """Make the call and take the item."""
         return operation(*args, **kwargs)[place]
     return call
+
+
+def _defer_dstack(args: tuple, kwargs: dict) -> "LazyArray | None":
+    """Add `np.dstack((a, b, ...))` to the graph if the rules allow it.
+
+    The arrays of the call are in one sequence, and a node reads its
+    operands as its arguments, so the node calls `rules.stack_last`, which
+    takes an argument for each array and makes NumPy's call.
+
+    Args:
+        args: The positional arguments as written: the one sequence of arrays.
+        kwargs: The keyword arguments as written.
+
+    Returns:
+        A pending lazy array for a tuple or a list of arrays of two
+        dimensions and one shape, or None when the call has to be made at once.
+
+    Raises:
+        Exception: NumPy's own, when the shapes or types are wrong.
+    """
+    if len(args) != 1 or kwargs or type(args[0]) not in (tuple, list):
+        return None
+    return _try_defer(rules.stack_last, np.dstack.__name__, tuple(args[0]), {})
 
 
 def _defer_nonzero(operation: Callable[..., Any], name: str, args: tuple,
@@ -2240,6 +2263,9 @@ class LazyArray:
         if func is np.nonzero and not kwargs:
             parts = _defer_nonzero(func, func.__name__, args)
             return parts if parts is not None else _at_once(func, call, args, kwargs)
+        if func is np.dstack:
+            stacked = _defer_dstack(args, kwargs)
+            return stacked if stacked is not None else _at_once(func, call, args, kwargs)
         deferred = _try_defer(func, func.__name__, args, kwargs)
         return deferred if deferred is not None else _at_once(func, call, args, kwargs)
 
