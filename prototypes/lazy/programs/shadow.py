@@ -59,6 +59,11 @@ NS_PER_MS = 1e6
 app = typer.Typer(add_completion=False)
 
 
+# The rule of shaperules for each call that gives the positions of what is not zero. `np.nonzero` gives a tuple of
+# arrays of one shape; the layer's answer for it, and shaperules', is the shape of each.
+NONZERO_RULES = {np.flatnonzero: shaperules.flatnonzero, np.argwhere: shaperules.argwhere, np.nonzero: shaperules.nonzero}
+
+
 @dataclass
 class Shadow:
     """What asking both found, over the programs run."""
@@ -117,9 +122,61 @@ def _type_of(operand: Any) -> Any:
         operand: A node, an `ndarray`, a NumPy scalar or a Python number.
 
     Returns:
-        The type of a Python number, which NumPy promotes by other rules than an array's; otherwise the name of the element type.
+        A Python number itself, which NumPy promotes by its value and by other rules than an array's; otherwise the name of the element type.
     """
-    return type(operand) if isinstance(operand, rules.PYTHON_NUMBERS) else operand.dtype.name
+    # `np.float64` is a subclass of `float`, and is typed as an array is: by its element type.
+    return operand if type(operand) in rules.PYTHON_NUMBERS else operand.dtype.name
+
+
+def _index_item(item: Any) -> Any:
+    """Write one item of an index as shaperules reads one.
+
+    Args:
+        item: An integer, a slice, `None`, `...`, or an array, a list or a node of positions or of booleans.
+
+    Returns:
+        A `Mask` for booleans, whose length is the count of an array that
+        has its values and the mask's own name for a pending one; an
+        `IntArray` for positions; anything else as it is.
+    """
+    if isinstance(item, list):
+        item = np.asarray(item)
+    if not isinstance(item, (graph.Node, np.ndarray)):
+        return item
+    shape = sizes._sizes(tuple(item.shape))
+    if item.dtype.kind != "b":
+        return shaperules.IntArray(shape)
+    pending = isinstance(item, graph.Node) and item.pending
+    return shaperules.Mask(shape, sizes.size_of(graph.unknown_length(item)) if pending else int(np.count_nonzero(_value(item))))
+
+
+def _value(item: Any) -> np.ndarray:
+    """Return the values of an array or of a node that has them."""
+    return item.value if isinstance(item, graph.Node) else item
+
+
+def _ufunc_name(operation: np.ufunc) -> str:
+    """Return the name shaperules knows a ufunc by, registering one that is not NumPy's.
+
+    Args:
+        operation: The ufunc.
+
+    Returns:
+        Its name in NumPy, or its module and name, such as `scipy.special.erf`, with its table registered.
+    """
+    name = operation.__name__
+    if getattr(np, name, None) is operation:
+        return name
+    dotted = f"{getattr(operation, '__module__', None) or OUTSIDE}.{name}"
+    if dotted not in _registered:
+        shaperules.dtypes.register_ufunc(dotted, shaperules.dtypes.ufunc_table(operation), replace=True)
+        _registered.add(dotted)
+    return dotted
+
+
+# The module a ufunc outside NumPy is registered under when it names none, and the names registered so far.
+OUTSIDE = "outside"
+_registered: set[str] = set()
 
 
 def _shapes(operands: tuple) -> list:
@@ -155,14 +212,22 @@ def ask(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict) -> 
     if kind == rules.ELEMENTWISE:
         shape = shaperules.broadcast(*shapes)
         if isinstance(operation, np.ufunc):
-            return shape, shaperules.ufunc_dtype(name, *(_type_of(operand) for operand in operands))
+            return shape, shaperules.ufunc_dtype(_ufunc_name(operation), *(_type_of(operand) for operand in operands))
         if operation is np.where:
             return shape, shaperules.result_type(_type_of(args[1]), _type_of(args[2]))
         return shape, None  # A copy, a rounding, a cast: the element type is the operand's or the one asked for.
     if kind == rules.MATRIX_PRODUCT:
-        if operation is not np.matmul:
-            return None, None
-        return shaperules.matmul(*shapes), shaperules.ufunc_dtype(name, *(_type_of(operand) for operand in operands))
+        rule = shaperules.matmul if operation is np.matmul else shaperules.dot
+        return rule(*shapes), shaperules.product_dtype(name, *(_type_of(operand) for operand in operands))
+    if kind == rules.INDEXING:
+        index = args[1]
+        key = tuple(_index_item(item) for item in index) if isinstance(index, tuple) else _index_item(index)
+        return shaperules.index(shapes[0], key), shaperules.Known(args[0].dtype.name)
+    if kind == rules.SEARCH:
+        return shaperules.searchsorted(*shapes), None
+    if kind == rules.NONZERO and operation in NONZERO_RULES:
+        counted = shaperules.Mask(shapes[0], sizes.size_of(graph.unknown_length(args[0])))
+        return NONZERO_RULES[operation](counted), None
     if kind == rules.REDUCTION:
         name = REDUCTION_NAMES.get(name, name)
         if name not in shaperules.reduce_shape_names():

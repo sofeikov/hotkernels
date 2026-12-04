@@ -272,6 +272,9 @@ def test_shaperules_and_the_layer_agree_on_the_programs_of_the_corpus():
     found = shadow.shadow(programs, corpus.SMALL)
     assert found.differences == []
     assert found.ruled > 0 and found.of(rules.ELEMENTWISE, shadow.SHAPE, shadow.AGREED) > 0
+    # shaperules 0.6.0 has a rule for every kind of call the layer defers here but the running totals' element type.
+    assert found.of(rules.INDEXING, shadow.SHAPE, shadow.AGREED) > 0
+    assert all(found.of(kind, shadow.SHAPE, shadow.NO_RULE) == 0 for kind in found.kinds)
     assert "Answers that differ: 0" in shadow.render(found, corpus.SMALL)
 
 
