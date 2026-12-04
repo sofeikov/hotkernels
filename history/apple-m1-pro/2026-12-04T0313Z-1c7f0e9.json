@@ -1,0 +1,859 @@
+{
+  "meta": {
+    "cpu": "Apple M1 Pro",
+    "pinned_cpu": null,
+    "os": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "numpy": "2.5.5",
+    "python": "3.13.18",
+    "git": "1c7f0e9",
+    "load_average": 1.96,
+    "libraries": {
+      "numpy": "2.5.5",
+      "pandas": "3.1.1",
+      "scikit-image": "0.26.0",
+      "scikit-learn": "1.9.1",
+      "scipy": "1.18.1"
+    },
+    "commit": "1c7f0e9a7c8037779315552c25cfeec391dd2013",
+    "commit_date": "2026-12-03T21:10:32Z",
+    "recorded_at": "2026-12-04T03:13:50+00:00",
+    "dirty": false,
+    "sizes": [
+      "M",
+      "L"
+    ],
+    "hotkernels": "0.4.0",
+    "source": "nightly",
+    "load_average_end": 3.83
+  },
+  "rows": [
+    {
+      "workload": "flame",
+      "title": "Fractal flame: chaos game over four transforms, log-density tone mapping",
+      "ours": true,
+      "size": "M",
+      "identical": true,
+      "numpy_ns": 140480000,
+      "hotkernels_ns": 79238709,
+      "rounds": 6,
+      "counts": [
+        {
+          "numpy_call": "np.clip",
+          "elements": "float64",
+          "calls": 2,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x[mask]",
+          "elements": "float64",
+          "calls": 557,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x[mask] = v",
+          "elements": "float32",
+          "calls": 0,
+          "left_to_numpy": 481
+        },
+        {
+          "numpy_call": "x[mask] = v",
+          "elements": "float64",
+          "calls": 320,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "np.cumsum",
+          "elements": "int64",
+          "calls": 0,
+          "left_to_numpy": 40
+        },
+        {
+          "numpy_call": "x.astype(float32)",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 53
+        },
+        {
+          "numpy_call": "np.sum",
+          "elements": "float64",
+          "calls": 40,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "np.bincount",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 50
+        },
+        {
+          "numpy_call": "searchsorted <= 15",
+          "elements": "float64",
+          "calls": 40,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "np.interp",
+          "elements": "float64",
+          "calls": 3,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x += y",
+          "elements": "float64",
+          "calls": 25,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x /= y",
+          "elements": "float64",
+          "calls": 1,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x < y",
+          "elements": "float64",
+          "calls": 40,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x > y",
+          "elements": "float64",
+          "calls": 1,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 5416,
+          "left_to_numpy": 757
+        }
+      ],
+      "requires": [],
+      "speedup": 1.7728708830932618
+    },
+    {
+      "workload": "flame",
+      "title": "Fractal flame: chaos game over four transforms, log-density tone mapping",
+      "ours": true,
+      "size": "L",
+      "identical": true,
+      "numpy_ns": 1466629875,
+      "hotkernels_ns": 852078375,
+      "rounds": 3,
+      "counts": [
+        {
+          "numpy_call": "np.clip",
+          "elements": "float64",
+          "calls": 2,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x[mask]",
+          "elements": "float64",
+          "calls": 557,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x[mask] = v",
+          "elements": "float32",
+          "calls": 0,
+          "left_to_numpy": 481
+        },
+        {
+          "numpy_call": "x[mask] = v",
+          "elements": "float64",
+          "calls": 320,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "np.cumsum",
+          "elements": "int64",
+          "calls": 0,
+          "left_to_numpy": 40
+        },
+        {
+          "numpy_call": "x.astype(float32)",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 53
+        },
+        {
+          "numpy_call": "np.sum",
+          "elements": "float64",
+          "calls": 40,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "np.bincount",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 50
+        },
+        {
+          "numpy_call": "searchsorted <= 15",
+          "elements": "float64",
+          "calls": 40,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "np.interp",
+          "elements": "float64",
+          "calls": 3,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x += y",
+          "elements": "float64",
+          "calls": 305,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x *= y",
+          "elements": "float64",
+          "calls": 50,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x /= y",
+          "elements": "float64",
+          "calls": 92,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x < y",
+          "elements": "float64",
+          "calls": 40,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x > y",
+          "elements": "float64",
+          "calls": 1,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 136,
+          "left_to_numpy": 6037
+        }
+      ],
+      "requires": [],
+      "speedup": 1.721238231166235
+    },
+    {
+      "workload": "azimint_naive",
+      "title": "NPBench azimint_naive: mean intensity per radial bin, one mask per bin",
+      "ours": false,
+      "size": "M",
+      "identical": true,
+      "numpy_ns": 170163500,
+      "hotkernels_ns": 61340041,
+      "rounds": 6,
+      "counts": [
+        {
+          "numpy_call": "x[mask]",
+          "elements": "float64",
+          "calls": 1000,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x < y",
+          "elements": "float64",
+          "calls": 1000,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x <= y",
+          "elements": "float64",
+          "calls": 1000,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 0,
+          "left_to_numpy": 3000
+        }
+      ],
+      "requires": [],
+      "speedup": 2.7741015041056136
+    },
+    {
+      "workload": "azimint_naive",
+      "title": "NPBench azimint_naive: mean intensity per radial bin, one mask per bin",
+      "ours": false,
+      "size": "L",
+      "identical": true,
+      "numpy_ns": 1876508166,
+      "hotkernels_ns": 1043544792,
+      "rounds": 3,
+      "counts": [
+        {
+          "numpy_call": "x[mask]",
+          "elements": "float64",
+          "calls": 1000,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x < y",
+          "elements": "float64",
+          "calls": 1000,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x <= y",
+          "elements": "float64",
+          "calls": 1000,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 0,
+          "left_to_numpy": 3000
+        }
+      ],
+      "requires": [],
+      "speedup": 1.7982056739544343
+    },
+    {
+      "workload": "azimint_hist",
+      "title": "NPBench azimint_hist: mean intensity per radial bin, by two histograms",
+      "ours": false,
+      "size": "M",
+      "identical": true,
+      "numpy_ns": 121820166,
+      "hotkernels_ns": 58270709,
+      "rounds": 8,
+      "counts": [
+        {
+          "numpy_call": "x[mask]",
+          "elements": "float64",
+          "calls": 459,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "a[idx], np.take",
+          "elements": "64-bit",
+          "calls": 306,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x[mask] = v",
+          "elements": "float32",
+          "calls": 0,
+          "left_to_numpy": 459
+        },
+        {
+          "numpy_call": "x.astype(float32)",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 461
+        },
+        {
+          "numpy_call": "np.histogram",
+          "elements": "float64",
+          "calls": 1,
+          "left_to_numpy": 1
+        },
+        {
+          "numpy_call": "np.bincount",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 153
+        },
+        {
+          "numpy_call": "x < y",
+          "elements": "float64",
+          "calls": 153,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x <= y",
+          "elements": "float64",
+          "calls": 153,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x >= y",
+          "elements": "float64",
+          "calls": 307,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 157,
+          "left_to_numpy": 2302
+        }
+      ],
+      "requires": [],
+      "speedup": 2.090590076739928
+    },
+    {
+      "workload": "azimint_hist",
+      "title": "NPBench azimint_hist: mean intensity per radial bin, by two histograms",
+      "ours": false,
+      "size": "L",
+      "identical": true,
+      "numpy_ns": 1217254875,
+      "hotkernels_ns": 581257500,
+      "rounds": 3,
+      "counts": [
+        {
+          "numpy_call": "x[mask]",
+          "elements": "float64",
+          "calls": 4578,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "a[idx], np.take",
+          "elements": "64-bit",
+          "calls": 3052,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x[mask] = v",
+          "elements": "float32",
+          "calls": 0,
+          "left_to_numpy": 4578
+        },
+        {
+          "numpy_call": "x.astype(float32)",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 4580
+        },
+        {
+          "numpy_call": "np.histogram",
+          "elements": "float64",
+          "calls": 1,
+          "left_to_numpy": 1
+        },
+        {
+          "numpy_call": "np.bincount",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 1526
+        },
+        {
+          "numpy_call": "x < y",
+          "elements": "float64",
+          "calls": 1526,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x <= y",
+          "elements": "float64",
+          "calls": 1526,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x >= y",
+          "elements": "float64",
+          "calls": 3053,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 1530,
+          "left_to_numpy": 22897
+        }
+      ],
+      "requires": [],
+      "speedup": 2.094174913872079
+    },
+    {
+      "workload": "mandelbrot1",
+      "title": "NPBench mandelbrot1: escape-time Mandelbrot set, masks over the whole grid",
+      "ours": false,
+      "size": "M",
+      "identical": true,
+      "numpy_ns": 148784708,
+      "hotkernels_ns": 133823958,
+      "rounds": 7,
+      "counts": [
+        {
+          "numpy_call": "x[mask]",
+          "elements": "float32",
+          "calls": 0,
+          "left_to_numpy": 300
+        },
+        {
+          "numpy_call": "x[mask] = v",
+          "elements": "float32",
+          "calls": 0,
+          "left_to_numpy": 150
+        },
+        {
+          "numpy_call": "x[mask] = v",
+          "elements": "float64",
+          "calls": 151,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x.astype(float32)",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 2
+        },
+        {
+          "numpy_call": "x < y",
+          "elements": "float64",
+          "calls": 150,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 2,
+          "left_to_numpy": 607
+        }
+      ],
+      "requires": [],
+      "speedup": 1.1117942573481499
+    },
+    {
+      "workload": "mandelbrot1",
+      "title": "NPBench mandelbrot1: escape-time Mandelbrot set, masks over the whole grid",
+      "ours": false,
+      "size": "L",
+      "identical": true,
+      "numpy_ns": 1613879625,
+      "hotkernels_ns": 1484947750,
+      "rounds": 3,
+      "counts": [
+        {
+          "numpy_call": "x[mask]",
+          "elements": "float32",
+          "calls": 0,
+          "left_to_numpy": 300
+        },
+        {
+          "numpy_call": "x[mask] = v",
+          "elements": "float32",
+          "calls": 0,
+          "left_to_numpy": 150
+        },
+        {
+          "numpy_call": "x[mask] = v",
+          "elements": "float64",
+          "calls": 151,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x.astype(float32)",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 2
+        },
+        {
+          "numpy_call": "x < y",
+          "elements": "float64",
+          "calls": 150,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 2,
+          "left_to_numpy": 607
+        }
+      ],
+      "requires": [],
+      "speedup": 1.0868258664320007
+    },
+    {
+      "workload": "mandelbrot2",
+      "title": "NPBench mandelbrot2: escape-time Mandelbrot set, escaped points dropped",
+      "ours": false,
+      "size": "M",
+      "identical": true,
+      "numpy_ns": 161608542,
+      "hotkernels_ns": 136010208,
+      "rounds": 6,
+      "counts": [
+        {
+          "numpy_call": "x[mask]",
+          "elements": "float32",
+          "calls": 0,
+          "left_to_numpy": 240
+        },
+        {
+          "numpy_call": "x[mask]",
+          "elements": "float64",
+          "calls": 480,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "a[idx], np.take",
+          "elements": "64-bit",
+          "calls": 2,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x.astype(float32)",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 2
+        },
+        {
+          "numpy_call": "x > y",
+          "elements": "float64",
+          "calls": 80,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 2,
+          "left_to_numpy": 410
+        }
+      ],
+      "requires": [],
+      "speedup": 1.188208917377731
+    },
+    {
+      "workload": "mandelbrot2",
+      "title": "NPBench mandelbrot2: escape-time Mandelbrot set, escaped points dropped",
+      "ours": false,
+      "size": "L",
+      "identical": true,
+      "numpy_ns": 1665462667,
+      "hotkernels_ns": 1474742167,
+      "rounds": 3,
+      "counts": [
+        {
+          "numpy_call": "x[mask]",
+          "elements": "float32",
+          "calls": 0,
+          "left_to_numpy": 240
+        },
+        {
+          "numpy_call": "x[mask]",
+          "elements": "float64",
+          "calls": 480,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "a[idx], np.take",
+          "elements": "64-bit",
+          "calls": 2,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x.astype(float32)",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 2
+        },
+        {
+          "numpy_call": "x > y",
+          "elements": "float64",
+          "calls": 80,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 2,
+          "left_to_numpy": 410
+        }
+      ],
+      "requires": [],
+      "speedup": 1.1293246401084291
+    },
+    {
+      "workload": "make_decision",
+      "title": "numpy-benchmarks make_decision: nearest of 32 symbols for each sample, by np.argmin",
+      "ours": false,
+      "size": "M",
+      "identical": true,
+      "numpy_ns": 141719750,
+      "hotkernels_ns": 84838833,
+      "rounds": 7,
+      "counts": [
+        {
+          "numpy_call": "np.argmin",
+          "elements": "float64",
+          "calls": 81920,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 81920,
+          "left_to_numpy": 163840
+        }
+      ],
+      "requires": [],
+      "speedup": 1.6704585033601298
+    },
+    {
+      "workload": "make_decision",
+      "title": "numpy-benchmarks make_decision: nearest of 32 symbols for each sample, by np.argmin",
+      "ours": false,
+      "size": "L",
+      "identical": true,
+      "numpy_ns": 1418608500,
+      "hotkernels_ns": 849875833,
+      "rounds": 3,
+      "counts": [
+        {
+          "numpy_call": "np.argmin",
+          "elements": "float64",
+          "calls": 819200,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 819200,
+          "left_to_numpy": 1638400
+        }
+      ],
+      "requires": [],
+      "speedup": 1.6691950105139652
+    },
+    {
+      "workload": "pandas_filter",
+      "title": "pandas: s[s > 0] on a float64 Series",
+      "ours": false,
+      "size": "M",
+      "identical": true,
+      "numpy_ns": 174723667,
+      "hotkernels_ns": 24075333,
+      "rounds": 6,
+      "counts": [
+        {
+          "numpy_call": "x[mask]",
+          "elements": "float64",
+          "calls": 1,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "np.flatnonzero",
+          "elements": "bool",
+          "calls": 1,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x.astype(float32)",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 1
+        },
+        {
+          "numpy_call": "x > y",
+          "elements": "float64",
+          "calls": 1,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 0,
+          "left_to_numpy": 1
+        }
+      ],
+      "requires": [
+        "pandas"
+      ],
+      "speedup": 7.257372805601484
+    },
+    {
+      "workload": "equalize_hist",
+      "title": "scikit-image: exposure.equalize_hist on a float64 image",
+      "ours": false,
+      "size": "M",
+      "identical": true,
+      "numpy_ns": 141320292,
+      "hotkernels_ns": 126290333,
+      "rounds": 7,
+      "counts": [
+        {
+          "numpy_call": "np.cumsum",
+          "elements": "int64",
+          "calls": 1,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x.astype(float32)",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 3
+        },
+        {
+          "numpy_call": "np.histogram",
+          "elements": "float64",
+          "calls": 1,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "np.interp",
+          "elements": "float64",
+          "calls": 0,
+          "left_to_numpy": 1
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 3,
+          "left_to_numpy": 3
+        }
+      ],
+      "requires": [
+        "scikit-image"
+      ],
+      "speedup": 1.119011159785286
+    },
+    {
+      "workload": "equalize_hist",
+      "title": "scikit-image: exposure.equalize_hist on a float64 image",
+      "ours": false,
+      "size": "L",
+      "identical": true,
+      "numpy_ns": 1428133542,
+      "hotkernels_ns": 1276318125,
+      "rounds": 3,
+      "counts": [
+        {
+          "numpy_call": "np.cumsum",
+          "elements": "int64",
+          "calls": 1,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "x.astype(float32)",
+          "elements": "uint8",
+          "calls": 0,
+          "left_to_numpy": 3
+        },
+        {
+          "numpy_call": "np.histogram",
+          "elements": "float64",
+          "calls": 1,
+          "left_to_numpy": 0
+        },
+        {
+          "numpy_call": "np.interp",
+          "elements": "float64",
+          "calls": 0,
+          "left_to_numpy": 1
+        },
+        {
+          "numpy_call": "elementwise ufuncs",
+          "elements": "numeric",
+          "calls": 3,
+          "left_to_numpy": 3
+        }
+      ],
+      "requires": [
+        "scikit-image"
+      ],
+      "speedup": 1.1189479441107208
+    }
+  ]
+}
