@@ -1795,7 +1795,7 @@ first_ufunc(PyObject *ufunc, PyObject *unwrapped, PyObject *key)
     if (!product) {
         shape = broadcast(items, sizes, count);
     } else if (count == 2 && sizes[0] > 0 && sizes[1] > 0) {
-        /* `rules._matmul_shape`: an operand of one dimension is a row on the left and a column on the right, and
+        /* The rule of `np.matmul`, which `sizes.py` asks of shaperules: an operand of one dimension is a row on the left and a column on the right, and
          * that dimension is dropped; the inner sizes agree; the leading dimensions broadcast. */
         Py_ssize_t left = sizes[0], right = sizes[1];
         PyObject *inner = right > 1 ? items[1][right - 2] : items[1][0];
@@ -1863,8 +1863,8 @@ fail:
 }
 
 /* The answer for the first call of a view function or a reduction on one node, as `rules._plan` works it out.
- * For a view, NumPy is asked for the shape as `rules._view_shape` asks it, on an array of an element type of no
- * size. For a reduction the shape is the rule of `rules._reduced_shape`, and the element type is asked of
+ * For a view, NumPy is asked for the shape, on an array of an element type of no size. For a reduction the shape
+ * is the rule of a reduction, which `sizes.py` asks of shaperules, and the element type is asked of
  * `rules._element_type`, which makes NumPy's call on an array of one element. `Miss` wherever `rules._plan` would
  * decline or let NumPy raise, and for whatever is written in a way this function does not read: an axis that is
  * not an `int` or a tuple of them, `keepdims` that is not a `bool`. */
@@ -1960,7 +1960,7 @@ first_function(PyObject *rule, PyObject *unwrapped, PyObject *kwargs, PyObject *
             return Miss;
         }
     }
-    /* `rules._reduced_shape`: without the reduced axes, or with them at length one. */
+    /* The rule of a reduction: without the reduced axes, or with them at length one. */
     char reduced[64] = {0};
     if (dimensions > 64) {
         return Miss;

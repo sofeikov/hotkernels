@@ -2255,6 +2255,8 @@ SHORTEST_SUMMED_ROW, LONGEST_SUMMED_ROW = 2, 7
 ROW_PRODUCTS = frozenset({Op.MUL, Op.SQ})
 # The name the counters give `_fused.row_sums`, with a product and without.
 ROW_SUMS_OF_PRODUCTS, ROW_SUMS = "row_sums(mul)", "row_sums"
+# The name they give `_fused.stacked_row_sums`: a product one of whose sides is arrays put side by side.
+STACKED_ROW_SUMS = "row_sums(mul of dstack)"
 
 
 def _summed_along_short_rows(node: Node) -> bool:
@@ -2290,7 +2292,7 @@ def _summed_along_short_rows(node: Node) -> bool:
     return along == (len(shape) - 1,)
 
 
-def _short_row_sums(todo: list[Node]) -> list[tuple[Node, Node | None]]:
+def _short_row_sums(todo: list[Node]) -> list[tuple[Node, Node | None, Node | None]]:
     """Find the sums along rows of a few elements in one computation, and the product each may be made with.
 
     A function of its own so that no name of it refers to a product when
@@ -2301,11 +2303,13 @@ def _short_row_sums(todo: list[Node]) -> list[tuple[Node, Node | None]]:
         todo: The pending nodes about to be computed. The caller's one list of them.
 
     Returns:
-        (the sum or mean, the product it adds) for each, where the product
-        is a pending `a * b` or `a * a` of two float64 arrays of its shape,
-        computed here, that nothing but the sum reads and the program
-        holds no lazy array of; None for the product where there is none,
-        and the sum then adds the array it reads once that has its value.
+        (the sum or mean, the product it adds, the stack the product reads)
+        for each, where the product is a pending `a * b` or `a * a` of two
+        float64 arrays of its shape, computed here, that nothing but the
+        sum reads and the program holds no lazy array of; None for the
+        product where there is none, and the sum then adds the array it
+        reads once that has its value. The stack is a side of the product
+        that `_stacked_side` says is read column by column, or None.
     """
     sums = [node for node in todo if node.kind == rules.REDUCTION and _summed_along_short_rows(node)]
     if not sums:
@@ -2326,9 +2330,35 @@ def _short_row_sums(todo: list[Node]) -> list[tuple[Node, Node | None]]:
                     type(arg) in (Node, np.ndarray) and arg.dtype == FLOAT64 and tuple(arg.shape) == reduced.shape
                     and _may_be_in_c_order(arg) for arg in read[1]):
                 product = reduced
+        stack = None if product is None else _stacked_side(operation_of(product), taking, uses, held)
         if product is not None or _may_be_in_c_order(reduced):
-            found.append((total, product))
+            found.append((total, product, stack))
     return found
+
+
+def _stacked_side(read: tuple, taking: set[int], uses: dict[int, int], held: set[int]) -> Node | None:
+    """Find the side of a product that is arrays put side by side, which a sum along rows may read column by column.
+
+    Args:
+        read: What `operation_of` gives for the product: its name and its operands.
+        taking: The numbers of the nodes of the computation.
+        uses: How many nodes of the computation read each node, by its number.
+        held: The numbers of the nodes the program holds a lazy array of.
+
+    Returns:
+        The first operand of `a * b` that is a pending `np.dstack` of
+        float64 arrays, computed here, that nothing but the product reads
+        and the program holds no lazy array of. None when neither is, and
+        for `a * a`.
+    """
+    if not STACKED or read[0] != Op.MUL:
+        return None
+    for arg in read[1]:
+        if type(arg) is Node and arg.operation is rules.stack_last and arg.number in taking \
+                and uses.get(arg.number) == 1 and arg.number not in held and all(
+                    column.dtype == FLOAT64 and _may_be_in_c_order(column) for column in arg.args):
+            return arg
+    return None
 
 
 def _may_be_in_c_order(arg: Node | np.ndarray) -> bool:
@@ -2447,15 +2477,96 @@ class _RowSum:
         return True
 
 
-def _plan_row_sum(total: Node, product: Node | None, planned: Plan) -> None:
+class _StackedRowSum:
+    """A sum or a mean along the last axis of a product with arrays put side by side: one pass over the arrays.
+
+    `np.sum(np.dstack((a, b)) * g, 2)` writes `a` and `b` side by side,
+    then the products, then adds each row of two. The k-th element of a row
+    of the stack is the element of the k-th array, so
+    `_fused.stacked_row_sums` reads it there: there is no array of the
+    columns side by side and none of products. Each product is rounded and
+    each row added from left to right from 0.0, as `_RowSum` does.
+    """
+
+    __slots__ = ("sources", "members", "target", "watched", "mean", "first")
+
+    def __init__(self, columns: list, other: Node | np.ndarray, members: list[Node], watched: int, mean: bool,
+                 first: bool) -> None:
+        """Remember one planned sum.
+
+        Args:
+            columns: The arrays that were put side by side, in their order: nodes or `ndarray`s of two dimensions.
+            other: The other side of the product: a node or an `ndarray` with one more axis.
+            members: The stack and the product, oldest first.
+            watched: The floating-point exceptions NumPy would report for these nodes, as `_fused`'s bits.
+            mean: Whether the node is a mean, each sum divided by the row's length.
+            first: Whether the stack is the left side of the product.
+        """
+        self.sources, self.members, self.watched, self.mean, self.first = columns + [other], members, watched, mean, first
+        # Nothing is written into part of an array here; `Plan.members` clears it with the rest.
+        self.target = None
+
+    def run(self, node: Node) -> bool:
+        """Compute the sum's node by one pass over the columns and the other side of the product.
+
+        Args:
+            node: The pending sum or mean.
+
+        Returns:
+            True when the node has its value. False when it does not, for
+            the reasons `_RowSum.run` gives; the stack, the product and the
+            sum are then NumPy's calls.
+        """
+        if node.origin in _flagged:
+            return False
+        values = []
+        for source in self.sources:
+            if type(source) is Node:
+                if source.operation is not None or source.failure is not None:
+                    return False
+                source = source.value
+            if type(source) is not np.ndarray or not _in_c_order(source):
+                STATS.declined += 1
+                return False
+            values.append(source)
+        columns = tuple(values[:-1])
+        # In the shape the node has, with `keepdims` or without: an array of its own memory, as NumPy's is.
+        sums = np.empty(node.shape)
+        raised = _fused.stacked_row_sums(sums, columns, values[-1], int(self.first), len(columns) if self.mean else 0)
+        if raised == _fused.DECLINED:
+            STATS.declined += 1
+            return False
+        if raised & self.watched:
+            STATS.flagged += 1
+            _leave_to_numpy(node.origin)
+            return False
+        node.value = sums
+        graph.settle(node)
+        STATS.calls[STACKED_ROW_SUMS] = STATS.calls.get(STACKED_ROW_SUMS, 0) + 1
+        STATS.fused_nodes += len(self.members)
+        self.sources, self.members = (), ()
+        return True
+
+
+def _plan_row_sum(total: Node, product: Node | None, stack: Node | None, planned: Plan) -> None:
     """Plan a sum along rows of a few elements as one pass, with its product inside when it has one.
 
     Args:
         total: The sum or mean.
         product: The `a * b` or `a * a` it adds, computed inside; None to add the array it reads.
+        stack: The side of the product that is arrays put side by side, read column by column and computed
+            inside as well; None when the product has none.
         planned: The computation's plan, which gains the group.
     """
     watched = _watched_under(total.errstate)
+    if stack is not None:
+        first, second = operation_of(product)[1]
+        watched |= _watched_under(product.errstate)
+        planned.inner.add(product.number)
+        planned.inner.add(stack.number)
+        planned.groups[total.number] = _StackedRowSum(list(stack.args), second if first is stack else first,
+                                                      [stack, product], watched, total.name == Op.MEAN, first is stack)
+        return
     if product is None:
         sources, members = [total.args[0]], []
     else:
@@ -2491,8 +2602,8 @@ def plan(todo: list[Node]) -> Plan | None:
     if shared:
         expressions, several = _share(expressions, shared)
     planned = Plan()
-    for total, product in row_sums:
-        _plan_row_sum(total, product, planned)
+    for total, product, stack in row_sums:
+        _plan_row_sum(total, product, stack, planned)
     for expression in expressions:
         if expression.root.number in planned.inner:
             continue  # A product a sum along rows makes.
@@ -2502,6 +2613,9 @@ def plan(todo: list[Node]) -> Plan | None:
     return planned if planned.groups or planned.inner else None
 
 
+# Whether a sum along rows of a product with arrays put side by side reads the arrays themselves: the law
+# `stack-fold` of `laws.py`.
+STACKED = True
 # Whether an intermediate that is read more than once, all of its readers inside one expression, is computed inside
 # that expression: the law `two-readers` of `laws.py`, which is built and not applied. Off: on the M1 Pro it was
 # slower on every program it applied to (docs/lazy-laws-design.md, "The seven, tried"). The tests turn it on
@@ -3338,7 +3452,8 @@ def enable(install: bool = True) -> bool:
         _BY_TOP.update(index(LIBRARY))
         # What may wait for a kernel: the arithmetic a kernel makes, on float64, and the comparisons a kernel
         # selects by. Everything else on arrays that have their values is made at once, whatever its size.
-        _WAITS = (frozenset(ARITHMETIC) | frozenset(UNARY) | frozenset(SCALED) | {operator.pow, np.power},
+        # `np.dstack` waits too: a sum along rows of a product with it reads its arrays themselves (`_StackedRowSum`).
+        _WAITS = (frozenset(ARITHMETIC) | frozenset(UNARY) | frozenset(SCALED) | {operator.pow, np.power, rules.stack_last},
                   comparisons_selected_by(LIBRARY))
     evaluate.planner = plan
     array.assign_rows = assign_rows
