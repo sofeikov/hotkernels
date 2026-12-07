@@ -10,6 +10,7 @@ rerun from the text the judge prints.
 """
 from __future__ import annotations
 
+import itertools
 import zlib
 from dataclasses import dataclass
 from typing import Callable, Iterator
@@ -924,6 +925,100 @@ def fixed_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
                     for c2 in arg_classes(second)[0]:
                         yield _case(ins, n, ARRANGEMENTS[n % 2], seed, scalars,
                                     {first.name: (c1, 0), second.name: (c2, 0)})
+
+
+def large_sizes(k: Kernel) -> list[int]:
+    """Return the element counts above the spec's `check_max_n` at which large cases are compared.
+
+    Args:
+        k: The kernel's spec.
+
+    Returns:
+        The sizes of `sizes` above the cap, without the exact powers of two
+        above LARGE_MIN_N: the two neighbours of such a power lie either side
+        of a path boundary there, as in the thin sweep of a scalar set.
+        Ascending; empty for a spec without `large_checks`.
+    """
+    if not k.large_checks or k.check_max_n is None:
+        return []
+    return [n for n in sizes(k.min_n) if n > k.check_max_n and not (n > LARGE_MIN_N and n % 2 == 0)]
+
+
+def _small_input_cases(k: Kernel, n: int, seed: int, scalars: str) -> Iterator[Case]:
+    """Yield every value class of each input whose length does not follow `n`, the other inputs random.
+
+    Such an input is sized by a scalar or fixed, so its arrays stay small at
+    any `n`, and it is what a large-array path handles element by element:
+    `interp`'s queries, a search's needles. Out of range, NaN, infinite and
+    repeated values in it reach the path only this way above LARGE_MIN_N,
+    where the sweep keeps one class per argument.
+
+    Args:
+        k: The kernel's spec.
+        n: Element count.
+        seed: Seed of the cases' random data.
+        scalars: Name of the scalar set the cases use.
+
+    Returns:
+        An iterator over the cases: every plain class, and every positional
+        class at the first, middle and last index of the input's own length,
+        one memory arrangement per case, alternating between the two that
+        put the buffers flush against a guard page.
+    """
+    scalar_values = k.scalar_values(scalars)
+    arrangements = ARRANGEMENTS[:2]
+    emitted = 0
+    for a in k.ins:
+        if a.len == SIZE_N:
+            continue
+        plain, positional = arg_classes(a)
+        count = element_count(a, n, scalars=scalar_values)
+        chosen = [(cls, 0) for cls in plain] + [(cls, p) for cls in positional for p in _positions(count, thin=True)]
+        for cls, p in chosen:
+            yield _case(k.ins, n, arrangements[emitted % len(arrangements)], seed, scalars, {a.name: (cls, p)})
+            emitted += 1
+
+
+def large_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = ()) -> Iterator[Case]:
+    """Yield the compared cases above `check_max_n` of a spec with `large_checks`.
+
+    At each size of `large_sizes`, in every scalar set, the default one
+    and the run's drawn ones included, the thin sweep a further scalar set gets at that size: up to
+    LARGE_MIN_N every value class with one memory arrangement per case and
+    three indices per positional class; above it each input's `random`
+    class and any class of the spec's `exact_on`, with the other inputs
+    random, and each drawn argument taking its drawn class against the
+    source's repeated values and against a random source. In the default
+    set and every timed one, each input whose length does not follow `n`
+    also gets every value class (_small_input_cases). They are ordinary
+    cases, compared with the oracle and rerun by their description like any
+    other. A case that two sweeps give alike is yielded once.
+
+    Args:
+        k: The kernel's spec.
+        seed: Seed of the cases' random data.
+        drawn: Names of the scalar sets drawn for this run (`drawn_set_names`).
+            A large-array path takes the scalars as the small one does, so a
+            combination that only a draw reaches is compared there too. They
+            are never timed, so they get the thin sweep alone.
+
+    Returns:
+        An iterator over the cases, size by size, every scalar set of one size
+        before the next size; empty for a spec without `large_checks`.
+    """
+    for n in large_sizes(k):
+        for scalars in [*k.scalar_set_names, *drawn]:
+            sweeps = [_single_argument_cases(k, n, seed, scalars, thin=True),
+                      _drawn_cases(k, n, seed, scalars, thin=True)]
+            if scalars in k.timed_scalar_sets:
+                sweeps.append(_small_input_cases(k, n, seed, scalars))
+            # Above LARGE_MIN_N each input's own case is the all-random one,
+            # so the inputs give the same case several times over.
+            seen = set()
+            for case in itertools.chain(*sweeps):
+                if case not in seen:
+                    seen.add(case)
+                    yield case
 
 
 def check_exact_classes(k: Kernel) -> None:

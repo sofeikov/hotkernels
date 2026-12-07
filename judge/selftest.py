@@ -12,6 +12,7 @@ thread, the timing buffers and the slow variant, run after the threads.
 """
 from __future__ import annotations
 
+import itertools
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -25,8 +26,8 @@ from . import bench as B
 from . import placement as P
 from .build import ARCH, ARM64, X86_64
 from .cases import (DRAWN_SET_COUNT, EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, RANDOM,
-                    TIE_DISTINCT_VALUES, Case, build_inputs, fixed_cases, make, repeated_class, sizes,
-                    unprepared_cases, unprepared_sizes)
+                    TIE_DISTINCT_VALUES, Case, build_inputs, fixed_cases, large_cases, large_sizes, make,
+                    repeated_class, sizes, unprepared_cases, unprepared_sizes)
 from .check import KERNEL, LINT, NAIVE, CheckResult, build_all, check
 from .draws import float_range, log_uniform_int
 from .render import render
@@ -75,6 +76,10 @@ EXPECT = {
         # reads past the end of the array on some unsorted data. Caught only
         # if the input declared `unprepared` is really tried without `prepare`.
         "trusts_order": MEMORY_SAFETY,
+        # Wrong from 1,048,576 elements on, far above the spec's check_max_n
+        # and the largest fresh case. Caught only if the spec's large_checks
+        # really compares cases above the cap.
+        "large_path": WRONG_RESULT,
     },
     # A kernel compared within a tolerance: cumsum_f32's spec. The broken
     # variant leaves one element out of the sum above 65,536 elements, where
@@ -314,7 +319,7 @@ def _missing_drawn_cases(name: str) -> list[str]:
     """Find the sizes and scalar sets at which a fixture lacks the drawn cases it is promised.
 
     At every size the fixture is checked at, in every scalar set, there must
-    be a case in which each argument with `draws_from` takes its drawn class
+    be a case, among the fixed cases and, above `check_max_n`, the large ones, in which each argument with `draws_from` takes its drawn class
     while the source takes its class of repeated values; the drawn array must
     hold only elements of the source as the kernel receives it, and the
     source must repeat values wherever it has more elements than that class
@@ -328,13 +333,13 @@ def _missing_drawn_cases(name: str) -> list[str]:
         Empty when nothing does.
     """
     k = load_spec(FIXTURES / name)
-    cases = list(fixed_cases(k))
+    cases = list(itertools.chain(fixed_cases(k), large_cases(k)))
     found = []
     for a in (a for a in k.ins if a.draws_from):
         source = next(s for s in k.ins if s.name == a.draws_from)
         repeated = repeated_class(source.dtype)
         wanted = {(a.name, drawn_class(a)), (source.name, repeated)}
-        for n in sizes(k.min_n, k.check_max_n):
+        for n in sizes(k.min_n, k.check_max_n) + large_sizes(k):
             for scalars in k.scalar_set_names:
                 match = [c for c in cases if c.n == n and c.scalars == scalars
                          and wanted <= {(arg, cls) for arg, cls, _p in c.picks}]
@@ -436,11 +441,13 @@ def _exact_sum_outcomes() -> Iterator[Outcome]:
                   found[0] if found else "whole, nonzero, every sum exact, at every size")
 
 
-def _draw_spec(draw) -> Kernel:
+def _draw_spec(draw, **fields) -> Kernel:
     """Build a spec with one bucket count that sizes its output, drawn by `draw`.
 
     Args:
         draw: The spec's `draw_scalars`, valid or not.
+        **fields: Further fields of the spec, such as `check_max_n` and
+            `large_checks`.
 
     Returns:
         The spec, if the format accepts it.
@@ -454,8 +461,14 @@ def _draw_spec(draw) -> Kernel:
         args=[In("x", "u8"), Out("counts", "i64", capacity="nbuckets"), Size("n"), Scalar("nbuckets", "usize", 1)],
         oracle=lambda x, nbuckets: np.zeros(nbuckets, np.int64),
         draw_scalars=draw,
+        **fields,
     )
 
+
+# The probe spec with `large_checks`: its bucket counts, drawn log-uniformly
+# between these, and its `check_max_n`, below which only the fixed cases run.
+_LARGE_PROBE_BUCKETS = (1, 64)
+_LARGE_PROBE_MAX_N = 1025
 
 # Functions that draw outside what the judge can pass, by what is wrong with
 # them: each must make the spec format refuse the spec.
@@ -473,7 +486,7 @@ def _missing_drawn_sweeps(name: str, seed: int) -> list[str]:
     The sets drawn from one seed must come out the same from a spec loaded
     afresh, which is what lets `--case` rerun one; two seeds must draw
     different sets; and at every size of the thinner sweep, every drawn set
-    must have cases.
+    must have cases, above `check_max_n` too in a spec with `large_checks`.
 
     Args:
         name: A fixture kernel whose spec has `draw_scalars`.
@@ -494,6 +507,13 @@ def _missing_drawn_sweeps(name: str, seed: int) -> list[str]:
     # The thinner sweep leaves out the powers of two above LARGE_MIN_N, as for a listed set.
     thin = [n for n in sizes(k.min_n, k.check_max_n) if n <= LARGE_MIN_N or n % 2]
     found += [f"no case at n={n:,}, scalars={s}" for n in thin for s in drawn if (n, s) not in swept]
+    # A spec with `large_checks` compares its drawn sets above the cap as well.
+    large = _draw_spec(lambda rng: {"nbuckets": log_uniform_int(rng, *_LARGE_PROBE_BUCKETS)},
+                       check_max_n=_LARGE_PROBE_MAX_N, large_checks=True)
+    drawn = large.drawn_set_names(seed, DRAWN_SET_COUNT)
+    swept = {(c.n, c.scalars) for c in large_cases(large, drawn=drawn)}
+    found += [f"no large case at n={n:,}, scalars={s}" for n in large_sizes(large) for s in drawn
+              if (n, s) not in swept]
     return found
 
 
@@ -501,7 +521,7 @@ def _draw_format_outcomes() -> Iterator[Outcome]:
     """Check that drawn scalar sets are reproducible and swept, and that a bad `draw_scalars` is refused."""
     found = _missing_drawn_sweeps(DRAWN_SETS_KERNEL, _DRAWN_SETS_SEED)
     yield Outcome(f"{DRAWN_SETS_KERNEL} (drawn sets)", not found,
-                  found[0] if found else "the same from their names, new per seed, swept at every size")
+                  found[0] if found else "the same from their names, new per seed, swept at every size, large ones included")
     accepted = []
     for what, draw in _BAD_DRAWS.items():
         try:

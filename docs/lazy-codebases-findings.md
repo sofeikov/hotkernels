@@ -918,6 +918,14 @@ The ten programs, the nine issues built and the corpus, on an Apple M1 Pro under
 - **What the programs spend their time in on ARM64 is NumPy's.** Sampled over a minute of the fused and eager runs of six of the ten (perlin-numpy, SALib, the perceptron, the convolutional network, prysm and the hill shading), 65% of the time is in NumPy's own module: its strided copies, `fmod`, the remainder, a boolean assignment and clearing the floating-point flags, among the calls the layer makes at once. The fused kernels are 2.3% and the C core that writes the graph under 0.1%. The time the timing tool counts as building a graph is the program's own calls to NumPy, not the layer's walk, so no change to the core of the nine issues can gain on this machine what that column shows.
 - **The corpus shows no loss that is the layer's** ([the design's tables, taken again in turn](lazy-fusion-design.md#the-tables-taken-again-in-turn)): the cavity flow 2.80x, the horizontal diffusion 2.34x, the equation of state 1.68x, the particle filter 1.43x, as the M1 Pro's first tables had them, within 4%.
 
+### The stack a sum reads
+
+Built later, for [lazy-shapes-design.md](lazy-shapes-design.md#arrays-side-by-side-summed-along-the-new-axis), on the Apple M1 Pro.
+
+- **`np.dstack` was among the calls made at once,** 20 times in `perlin_noise`: each of its dot products, `np.sum(np.dstack((x, y)) * g, 2)`, wrote the two arrays side by side into 67 MB before the pass that multiplies and adds read them.
+- **It is a node now, and the pass reads the two arrays where they are.** The line is 1.8 to 2.6 times as fast as it was in the layer, with NumPy's bits; the law is the record `stack-fold`.
+- **`perlin_noise` is 250 ms fused where it was 316 ms,** at the large size, the quickest of seven rounds: 4.60x of plain NumPy from 3.52x, and 1.77x of the eager program under `install()` from 1.30x. The figures of the sections above are of their own rounds and are not taken again. On x86-64 it is not measured ([issue 412](https://github.com/sofeikov/hotkernels/issues/412)).
+
 ## What is open
 
 Each of these is a measurement above and a decision not taken here, with the issue it is parked in.

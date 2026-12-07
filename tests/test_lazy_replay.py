@@ -817,6 +817,45 @@ def test_an_operator_on_numbers_is_numpys_scalar_operator(number_road: str):
                                                              swap, theirs, ours)
 
 
+# How many times the C core is taken away and put back before `x[i]` is read: CPython 3.13 gives a class a thousand
+# version tags, and the class is given a new one about once each time.
+CORE_CHANGES = 1000
+# How many times an instruction runs before CPython specialises it, at least.
+WARMED = 100
+
+
+def element_of(x: Any) -> Any:
+    """Read the first element of an array: the `x[i]` the interpreter specialises."""
+    return x[0]
+
+
+def test_an_element_read_takes_the_cores_road_after_the_class_changed_often():
+    """`x[i]` that ran while the Python method stood is the core's road once the core is back: NumPy's scalar.
+
+    The interpreter calls a Python `__getitem__` from a cache it keeps on
+    the class, and a class changed often enough no longer empties it
+    (`array._unspecialise`). Issue 427: the read gave a lazy array.
+    """
+    if not array.core_in_use():
+        pytest.skip("the road is the C core's")
+    core = array._core
+    held = lazy.asarray(numpy.array([1.5, 2.5]))
+    for _ in range(CORE_CHANGES):
+        array.use_core(None)
+        array.use_core(core)
+    array.use_core(None)
+    for _ in range(WARMED):
+        element_of(held)
+    array.use_core(core)
+    array.at_once_below(EVERYTHING)
+    array.quick_numbers(True, True)
+    try:
+        assert type(element_of(held)) is numpy.float64
+    finally:
+        array.quick_numbers(False)
+        array.at_once_below(NOTHING)
+
+
 def test_two_numbers_of_the_layer_combine_as_numpys_scalars(number_road: str):
     """An operator on two numbers of the layer's, read or computed, is NumPy's scalar operator too."""
     plain = numpy.array([1e200, 0.0, -2.0, numpy.inf])

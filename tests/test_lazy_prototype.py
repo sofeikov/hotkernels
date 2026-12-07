@@ -1272,14 +1272,63 @@ def test_what_depends_on_the_length_is_left_to_numpy():
     cases = {
         "part of the selection": (x[x > 0][:4], data[data > 0][:4]),
         "one element of it": (x[x > 0][0], data[data > 0][0]),
-        "a new shape": (x[x > 0].reshape(-1, 1), data[data > 0].reshape(-1, 1)),
-        "its elements in one dimension": (x[x > 0].ravel(), data[data > 0].ravel()),
         "all of it against an array": (x[x > -99] + numpy.arange(30.0), data + numpy.arange(30.0)),
         "an array made like it": (numpy.zeros_like(x[x > 0]), numpy.zeros_like(data[data > 0])),
     }
     for name, (got, expected) in cases.items():
         assert not got._node.pending and same(expected, got.gather()), name
     assert str(raised(lambda: x[x > 0] + x[x < 0])) == str(raised(lambda: data[data > 0] + data[data < 0]))
+
+
+def test_arrays_side_by_side_are_a_node():
+    """np.dstack of arrays of two dimensions and one shape computes nothing, and is NumPy's array when gathered."""
+    data = numpy.random.default_rng(SEED).standard_normal((6, 5))
+    whole = numpy.arange(30).reshape(6, 5)
+    x = lazy.asarray(data) + 0
+    cases = {
+        "two": lambda np, a: np.dstack((a, a * 2)),
+        "a list of three, one of them an ndarray": lambda np, a: np.dstack([a, data, a - 1]),
+        "one": lambda np, a: np.dstack((a,)),
+        "whole numbers beside fractions": lambda np, a: np.dstack((a, whole)),
+        "float32 beside float32": lambda np, a: np.dstack((a.astype(np.float32), a.astype(np.float32))),
+        "parts of an array": lambda np, a: np.dstack((a[::2, 1:], a[1::2, :4])),
+        "read by arithmetic": lambda np, a: np.dstack((a, a)) * 2 + np.dstack((a, a + 1)),
+    }
+    for name, program in cases.items():
+        got = program(lazy, x)
+        assert got._node.pending, name
+        assert same(program(numpy, data + 0), got.gather()), name
+
+
+def test_arrays_side_by_side_hold_what_the_arrays_held_when_it_was_written():
+    """A write into one of the arrays after np.dstack does not change the stack, as it does not in NumPy."""
+    def program(np, data):
+        """Stack, then write into what was stacked."""
+        a = np.array(data)
+        stacked = np.dstack((a, a * 2))
+        a[0] = 99.0
+        a += 1
+        return stacked, a
+    data = numpy.random.default_rng(SEED).standard_normal((6, 5))
+    for got, expected in zip(program(lazy, data), program(numpy, data)):
+        assert same(expected, got.gather())
+
+
+def test_what_np_dstack_makes_at_once_is_numpys():
+    """Arrays of other than two dimensions, a sequence that is no tuple or list, and wrong shapes are NumPy's call."""
+    data = numpy.random.default_rng(SEED).standard_normal((6, 5))
+    x = lazy.asarray(data) + 0
+    cases = {
+        "of one dimension": lambda np, a: np.dstack((a[0], a[1])),
+        "of three": lambda np, a: np.dstack((a[:, :, None], a[:, :, None])),
+        "of two and of three": lambda np, a: np.dstack((a, a[:, :, None])),
+        "a number among them": lambda np, a: np.dstack((a[:1, :1], 2.0)),
+    }
+    for name, program in cases.items():
+        got = program(lazy, x)
+        assert not got._node.pending and same(program(numpy, data + 0), got.gather()), name
+    for wrong in (lambda np, a: np.dstack((a, a[:5])), lambda np, a: np.dstack((a, a[:, :4])), lambda np, a: np.dstack(())):
+        assert str(raised(lambda: wrong(lazy, x))) == str(raised(lambda: wrong(numpy, data)))
 
 
 def test_an_assignment_through_a_pending_mask_is_a_node():
