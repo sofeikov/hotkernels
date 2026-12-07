@@ -153,9 +153,9 @@ Which element types and arguments each one takes is in [the table of Get started
 
 A hook has one job: decide, very quickly, whether this exact call is one a kernel handles. The binding follows a rule that makes the decision easy to reason about:
 
-> The binding never converts an argument and never raises an error of its own. A call either meets a kernel's conditions exactly as it stands, or goes to NumPy with the caller's own arguments.
+> The binding never converts an argument, except exactly as NumPy's own code for the call converts it, and never raises an error of its own. A call either meets a kernel's conditions exactly as it stands, or goes to NumPy with the caller's own arguments.
 
-So there is no "close enough". An array of float32 where the kernel wants float64 is not converted; it goes to NumPy. An unusual keyword is not interpreted; it goes to NumPy. Every error message and warning a user ever sees is NumPy's own, because every call that could produce one was passed along untouched. The conditions, shared by the function, method, indexing, ufunc call and bottleneck hooks:
+So there is no "close enough". An array of float32 where the kernel wants float64 is not converted; it goes to NumPy. There is one exception, and it is NumPy's own: `np.interp` converts all three of its arguments to float64 before it does anything else, so the binding makes that same conversion, with the same NumPy function, and gives the kernel exactly the float64 values NumPy's loop would have read. Integer positions with float32 samples, the usual resampling call, are served that way ([interp-types-design.md](https://github.com/sofeikov/hotkernels/blob/main/docs/interp-types-design.md)). An unusual keyword is not interpreted; it goes to NumPy. Every error message and warning a user ever sees is NumPy's own, because every call that could produce one was passed along untouched. The conditions, shared by the function, method, indexing, ufunc call and bottleneck hooks:
 
 - The array's type is exactly `ndarray`, not a subclass.
 - Its element type is exactly the kernel's, in native byte order.
@@ -327,7 +327,7 @@ The judge proves a kernel right as a native function. It says nothing about the 
 | Spellings | Positional, keyword, `out=`, `axis=`, method and function forms |
 | Values | The judge's value classes: NaN, infinities, signed zeros, ties |
 
-That is **673,761 calls over the 39 hooked NumPy operations and bottleneck's five functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
+That is **674,015 calls over the 39 hooked NumPy operations and bottleneck's five functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 100,657, are elementwise ufunc calls for the ufunc call hook.
 
 **Each case also states whether a kernel should have run**, and the counters are checked against it. Without that, a check that quietly stopped matching would pass every comparison, since NumPy's fallback is always right, while delivering nothing.
 

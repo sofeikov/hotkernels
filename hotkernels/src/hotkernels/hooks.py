@@ -1346,6 +1346,18 @@ def _interp() -> np.ndarray:
     return np.interp(queries, points, 2.0 * points)
 
 
+def _interp_converted() -> np.ndarray:
+    """Probe the function hook's conversion: `np.interp` of float32 queries, one a NaN, through int32 points.
+
+    The values at the points are float32, so all three arguments are
+    converted to float64 before the kernel sees them, as NumPy converts them.
+    """
+    points = np.arange(PROBE_TABLE_N, dtype=np.int32)
+    queries = ((np.arange(PROBE_N) % (PROBE_TABLE_N - 1)) + 0.5).astype(np.float32)
+    queries[PROBE_TABLE_N] = np.nan
+    return np.interp(queries, points, (2 * points).astype(np.float32))
+
+
 def _bottleneck_probe_matrix() -> np.ndarray:
     """Return the matrix the bottleneck probes reduce: random values with every special value bottleneck treats apart.
 
@@ -1745,7 +1757,7 @@ HOOKS: tuple[Hook, ...] = (
         Probe("isin_i64", _isin),
         Probe("isin_i32", partial(_isin, np.int32)),
     )),
-    Hook("function.interp", FUNCTION, (Probe("interp_f64", _interp),)),
+    Hook("function.interp", FUNCTION, (Probe("interp_f64", _interp), Probe("interp_f64", _interp_converted))),
     Hook("function.compress", FUNCTION, (
         Probe("compress_f32", partial(_compress_function, np.float32, np.compress)),
         Probe("compress_f64", partial(_compress_function, np.float64, np.compress)),
