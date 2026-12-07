@@ -62,9 +62,14 @@ The limit of 64 sample points per query stays as it was set for the NaN pass. Co
 
 The conversion is the cost NumPy pays itself, so the call is faster by what the kernel saves on the float64 copies. Measured from Python on the Apple M1 Pro, `xp` of 50,000 sorted integer positions, `fp` float32, sorted queries, each figure the best of 41 single calls with plain NumPy and with hotkernels installed, alternating:
 
-TIMINGS
+| `x` and `xp` | Queries | NumPy | hotkernels | Faster |
+|---|---|---|---|---|
+| int64 | 160,000 | 1.29 ms | 0.73 ms | 1.78x |
+| int32 | 160,000 | 1.29 ms | 0.73 ms | 1.78x |
+| int64 | 1,048,576 | 5.14 ms | 4.57 ms | 1.12x |
+| int32 | 1,048,576 | 5.13 ms | 4.57 ms | 1.12x |
 
-The figures were taken while two other sessions ran benchmarks on the same machine (load average LOAD), so they are rough; the ratios held across repeated runs.
+The figures were taken while two other sessions ran benchmarks on the same machine (load average 26 to 37; a second run at 58 to 62 gave the same figures within 2%), so they are rough; the ratios held across repeated runs.
 
 ## What it does not do
 
