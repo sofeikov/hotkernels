@@ -181,7 +181,7 @@ These are the only kernels whose advantage *grows* at the largest sizes, because
 **What limits it.** In cache, the instruction count is not the limit; *which elements get probed* is. A variant in which every search probed the same elements ran 1.25x to 1.33x faster with identical instructions. Beyond the cache, the limit is the number of cache and address-translation misses, which the kernel overlaps but cannot reduce.
 
 ::: note Two lengths
-These kernels were first written with one length for the sorted array and the needles. That was enough to develop and judge them and not enough to serve a real call, where the two lengths differ, so for a while they were complete and not installed. They now take the two lengths separately. The length of the sorted array chooses the path; a call with fewer needles than a path handles at once takes a narrower one, down to one needle at a time. `interp_f64` is only checked by the judge up to 65,537 sample points, because NumPy's `interp` is too slow to act as an oracle beyond that; its large-array path was compared with the reference separately.
+These kernels were first written with one length for the sorted array and the needles. That was enough to develop and judge them and not enough to serve a real call, where the two lengths differ, so for a while they were complete and not installed. They now take the two lengths separately. The length of the sorted array chooses the path; a call with fewer needles than a path handles at once takes a narrower one, down to one needle at a time. `interp_f64` gets the judge's full sweep of cases up to 65,537 sample points, and a thinner one above that, up to 4,194,305, which reaches its large-array paths.
 :::
 
 ::: note The right side

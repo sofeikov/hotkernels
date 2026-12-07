@@ -68,9 +68,16 @@ KERNEL = Kernel(
     ],
     oracle=oracle,
     min_n=1,  # np.interp raises when the sample points are empty
-    # np.interp takes seconds per call on millions of points, and there are
-    # three inputs to vary, so correctness stops at 65,537 sample points.
+    # The full sweep stops at 65,537 sample points. Above that its cases cost
+    # what building and placing arrays of millions of elements costs, in nine
+    # scalar sets, and would double the time of the check. np.interp itself
+    # is fast there (0.2 ms on four million points and 64 queries).
     check_max_n=CHECK_MAX_N,
+    # Above the cap, a thin compared sweep: random and drawn queries at
+    # every size either side of a power of two up to 4,194,305, in every
+    # scalar set, which covers the paths from 262,144 (x86-64) and 1,048,576
+    # (arm64) sample points.
+    large_checks=True,
     scalar_sets=[ScalarSet(name, {"queries": count}) for name, count in BOUNDARY_QUERIES.items()]
     + [ScalarSet("many", {"queries": MANY_QUERIES}, timed=True)],
 )

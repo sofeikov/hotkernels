@@ -12,6 +12,7 @@ thread, the timing buffers and the slow variant, run after the threads.
 """
 from __future__ import annotations
 
+import itertools
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -25,7 +26,8 @@ from . import bench as B
 from . import placement as P
 from .build import ARCH, ARM64, X86_64
 from .cases import (EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, RANDOM, TIE_DISTINCT_VALUES, build_inputs,
-                    fixed_cases, make, repeated_class, sizes, unprepared_cases, unprepared_sizes)
+                    fixed_cases, large_cases, large_sizes, make, repeated_class, sizes, unprepared_cases,
+                    unprepared_sizes)
 from .check import KERNEL, LINT, NAIVE, CheckResult, build_all, check
 from .render import render
 from .spec import (EDGES_CLASS, USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size, Times, drawn_class,
@@ -73,6 +75,10 @@ EXPECT = {
         # reads past the end of the array on some unsorted data. Caught only
         # if the input declared `unprepared` is really tried without `prepare`.
         "trusts_order": MEMORY_SAFETY,
+        # Wrong from 1,048,576 elements on, far above the spec's check_max_n
+        # and the largest fresh case. Caught only if the spec's large_checks
+        # really compares cases above the cap.
+        "large_path": WRONG_RESULT,
     },
     # A kernel compared within a tolerance: cumsum_f32's spec. The broken
     # variant leaves one element out of the sum above 65,536 elements, where
@@ -269,7 +275,7 @@ def _missing_drawn_cases(name: str) -> list[str]:
     """Find the sizes and scalar sets at which a fixture lacks the drawn cases it is promised.
 
     At every size the fixture is checked at, in every scalar set, there must
-    be a case in which each argument with `draws_from` takes its drawn class
+    be a case, among the fixed cases and, above `check_max_n`, the large ones, in which each argument with `draws_from` takes its drawn class
     while the source takes its class of repeated values; the drawn array must
     hold only elements of the source as the kernel receives it, and the
     source must repeat values wherever it has more elements than that class
@@ -283,13 +289,13 @@ def _missing_drawn_cases(name: str) -> list[str]:
         Empty when nothing does.
     """
     k = load_spec(FIXTURES / name)
-    cases = list(fixed_cases(k))
+    cases = list(itertools.chain(fixed_cases(k), large_cases(k)))
     found = []
     for a in (a for a in k.ins if a.draws_from):
         source = next(s for s in k.ins if s.name == a.draws_from)
         repeated = repeated_class(source.dtype)
         wanted = {(a.name, drawn_class(a)), (source.name, repeated)}
-        for n in sizes(k.min_n, k.check_max_n):
+        for n in sizes(k.min_n, k.check_max_n) + large_sizes(k):
             for scalars in k.scalar_set_names:
                 match = [c for c in cases if c.n == n and c.scalars == scalars
                          and wanted <= {(arg, cls) for arg, cls, _p in c.picks}]

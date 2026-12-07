@@ -16,8 +16,8 @@ NEEDLES = 3
 MORE_NEEDLES = 7
 ONE_NEEDLE = 1
 NO_NEEDLES = 0
-# The kernel compares every needle with every element, so the sweep stops
-# here: one past a power of two, and still thousands of cases.
+# The kernel compares every needle with every element, so the full sweep
+# stops here: one past a power of two, and still thousands of cases.
 CHECK_MAX_N = 1025
 
 
@@ -43,6 +43,9 @@ KERNEL = Kernel(
     ],
     oracle=oracle,
     check_max_n=CHECK_MAX_N,
+    # Above the cap, a thin compared sweep up to 4,194,305 elements: the
+    # selftest has a variant that is wrong from 1,048,576 elements on only.
+    large_checks=True,
     scalar_sets=[
         ScalarSet("more", {"needles": MORE_NEEDLES}),
         ScalarSet("one", {"needles": ONE_NEEDLE}),
