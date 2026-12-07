@@ -34,7 +34,17 @@ def _sample_points(values):
     the sample points does not: the result then depends on which elements the
     search happens to probe, so NaNs are replaced by zero before sorting.
     """
-    return np.sort(np.where(np.isnan(values), 0.0, values))
+    return np.sort(_without_nan(values))
+
+
+def _without_nan(values):
+    """Make an array a caller can pass as `xp` unchecked: NaNs replaced by zero, order kept.
+
+    NumPy does not check that the sample points are increasing, and neither
+    does the binding. It does read them for NaN and sends such a call to NumPy,
+    so a kernel never sees one.
+    """
+    return np.where(np.isnan(values), 0.0, values)
 
 
 KERNEL = Kernel(
@@ -45,7 +55,9 @@ KERNEL = Kernel(
         # on a repeated one, is where the search's comparison decides which
         # value is returned, and random data never gives one.
         In("x", "f64", len="queries", draws_from="xp"),
-        In("xp", "f64", prepare=_sample_points),
+        # Also tried unsorted: the kernel must stay inside its buffers on
+        # sample points that are not increasing, whatever it returns.
+        In("xp", "f64", prepare=_sample_points, unprepared=_without_nan),
         In("fp", "f64"),
         Out("out", "f64", capacity="queries"),
         # The number of sample points: the length of xp and of fp. It selects

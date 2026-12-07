@@ -179,9 +179,31 @@ Every `float64` add and subtract in a program reaches the hook. One that is not 
 
 The two loops are counted, as `add_inplace_f64` and `subtract_inplace_f64`, and shown by `report()` as loops built into the binding, marked `C` and left out of the count of kernels. Calls left to NumPy are not counted: every `float64` add and subtract in a program reaches the hook, and nearly all are not the calls the loop is for, so a count would bury the report's other rows. The column is blank for these two rows.
 
-### Other architectures
+### x86-64
 
-The loop is not installed on x86-64. The effect it removes was found on the Apple M1 Pro with Accelerate, and no x86-64 machine was at hand to see whether a threaded BLAS leaves the same cost there. The question is recorded as [issue 204](https://github.com/sofeikov/hotkernels/issues/204).
+The design was for ARM64, where the effect was found, and left x86-64 to [issue 204](https://github.com/sofeikov/hotkernels/issues/204). It was measured afterwards, on an Intel Core i5-14600KF (six performance and eight efficiency cores) with NumPy 2.5.5 and the OpenBLAS of its Linux wheel, and the loops are built there too. Every figure below is that machine's, taken from Python while other agents ran on it (load average 8 to 14), each the median of five alternating rounds of the median of 40 calls (200 alone).
+
+**OpenBLAS leaves the same cost, smaller.** `x @ w` with `x` 128 × 784 runs on several threads, and NumPy's `w -= b` afterwards takes about four times as long as alone; Accelerate's was sixteen times (784 µs against 49 µs). A loop that prefetches each 64-byte line of `w` for a store (`prefetchw`) 4,096 bytes ahead removes it: in a first C study, 200 µs became 54.5 µs against 53.6 µs alone, the same with the prefetch 1,024 or 16,384 bytes ahead, while the same loop without a prefetch took 108 µs and one that prefetched the whole array before starting 78 µs. Through the hooks:
+
+| Statement | Matrix | After `x @ w`, NumPy | With the loop | Faster |
+|---|---|---|---|---|
+| `w -= b` | 784 × 256 float64 | 198.1 µs | 52.1 µs | 3.80x |
+| `w += b` | 784 × 256 float64 | 198.6 µs | 52.2 µs | 3.81x |
+| `w *= 0.999` | 784 × 256 float64 | 91.5 µs | 32.7 µs | 2.80x |
+| `w /= 1.001` | 784 × 256 float64 | 88.8 µs | 81.9 µs | 1.08x |
+| `w -= b` | 784 × 1,024 float64 | 432.2 µs | 259.6 µs | 1.67x |
+| `w *= 0.999` | 784 × 1,024 float64 | 284.9 µs | 133.2 µs | 2.14x |
+| `w -= b` | 784 × 1,024 float32 | 360.0 µs | 207.8 µs | 1.73x |
+| `w += b` | 784 × 1,024 float32 | 355.2 µs | 112.9 µs | 3.15x |
+| `w -= b` | 256 × 256 float32 | 11.7 µs | 6.6 µs | 1.76x |
+
+The division gains least because it is held by `vdivpd` rather than by memory. Single figures moved by up to half between runs on the busy machine; the ratio was above one in each of five runs for the add, subtract and multiply.
+
+**Alone it is NumPy's speed.** With nothing before each call, from 0.99x to 1.13x of NumPy at 131,072, 262,144 and 1,048,576 float64 elements and 1.01x to 1.11x at 65,536, 131,072 and 1,048,576 float32 elements, and 1.00x to 1.02x in `uv run delivery time --only inplace`. The minimum sizes are ARM64's. OpenBLAS threads a product by a 256 × 256 float64 matrix, 65,536 elements, below the float64 minimum, and a C study of the loop there found 24 µs against 15 µs; lowering the minimum on x86-64 alone is left for a later change.
+
+**NumPy's order of operands is not the same throughout.** On x86-64 NumPy's AVX2 loop for these operations, built by GCC, takes blocks of 64 bytes with `w` first, and the elements after the last whole block with `b` first for an add or a multiply, the operands swapped by the compiler; `w *= s` takes `s` first everywhere. An add or a multiply of two NaNs returns the first operand's payload, so a loop with `w` first everywhere gave a different NaN at up to seven float64 or fifteen float32 elements at the end of the array, and everywhere for `w *= s` with a NaN for `s`. The x86-64 loops make NumPy's choice at each element, with each operation written as one instruction in inline assembly so that the compiler cannot swap it. Found by filling both operands with NaNs of different payloads, on NumPy 2.3.0 and 2.5.5; a subtraction and a division cannot be swapped and take `w` first everywhere.
+
+**The instructions.** AVX2 for the arithmetic, of the x86-64-v3 level `install()` requires, and `prefetchw`, which every processor of the level runs: from Broadwell and Excavator on as a prefetch, on Haswell as a no-op. `delivery check` holds the loops to NumPy bit for bit there as on ARM64.
 
 ### What is not proposed
 
@@ -308,5 +330,5 @@ The study's code is in `delivery/gradient_step/`: `study.py` makes the measureme
 ## Limits
 
 - **A machine that was not idle.** The figures were taken at a load average of 2 to 4.5, with other agents measuring on the same machine. Each table alternates the ways it compares, so its ratios hold; its absolute times are a little high.
-- **One machine.** The effect belongs to a processor with several cores sharing work through their caches and to a BLAS that threads; the M1 Pro has two clusters of performance cores, and which cores Accelerate's threads ran on was not observed. Another Apple processor, another BLAS or x86-64 may show it more, less or not at all.
+- **One machine of each architecture.** The effect belongs to a processor with several cores sharing work through their caches and to a BLAS that threads; the M1 Pro has two clusters of performance cores, and which cores Accelerate's threads ran on was not observed. Another Apple processor or another BLAS may show it more, less or not at all; the Intel Core i5-14600KF with OpenBLAS showed it smaller ([x86-64](#x86-64)).
 - **Two applications.** `mlp_train` was written for the applications study in the usual way of such a loop. How often other programs update an array in place right after a threaded product has read it is not known.

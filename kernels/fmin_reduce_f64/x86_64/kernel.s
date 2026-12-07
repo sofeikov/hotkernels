@@ -1,0 +1,231 @@
+.intel_syntax noprefix
+# double fmin_reduce_f64(const double *x, size_t n);
+#
+# rdi = x, rsi = n (at least 1). Returns the smallest element that is
+# not a NaN, and a NaN only if every element is one: np.fmin.reduce(x).
+#
+# The elements are taken in any order, some of them twice. That gives
+# NumPy's bits only within the spec's domain, which the caller guarantees:
+# no -0.0 beside a zero minimum, NaNs of one bit pattern, and no signaling
+# NaN. Outside it the binding leaves the call to NumPy.
+#
+# `vminpd m, v, m` is "v if v < m, otherwise m": m when v is a NaN. With
+# the running minima m starting at plus infinity, a NaN is ignored at one
+# instruction per vector, and m is never a NaN.
+# The result is plus infinity when every element is a NaN or
+# plus infinity; the array is then gone through again for a number
+# (.Lidentity), and without one the result is x[0], the one NaN pattern.
+#
+# Paths, by n:
+#   1               x[0]
+#   2..3            the first two elements and the last two, 16-byte loads
+#   4..16           four vectors: the first, the last, and two between
+#                   them, which may repeat the outer ones
+#   17..127         blocks of four vectors into four running values;
+#                   the last block ends with the array and overlaps the
+#                   one before it
+#   128..           blocks of eight vectors into eight, the same way; the
+#                   blocks between the first and the last start at
+#                   multiples of 32 bytes
+
+# From this many elements the kernel keeps eight running values. Setting
+# them up and merging them is a dozen instructions.
+.set WIDE_MIN_N, 128
+
+.section .rodata
+.p2align 5
+# Plus infinity in every lane.
+.Lident:
+    .quad 0x7ff0000000000000, 0x7ff0000000000000, 0x7ff0000000000000, 0x7ff0000000000000
+
+# Four vectors at \p into the running values ymm0, ymm7, ymm8 and ymm9.
+.macro QUICK p
+    vmovupd ymm1, [\p]
+    vmovupd ymm2, [\p + 32]
+    vmovupd ymm3, [\p + 64]
+    vmovupd ymm5, [\p + 96]
+    vminpd  ymm0, ymm1, ymm0
+    vminpd  ymm7, ymm2, ymm7
+    vminpd  ymm8, ymm3, ymm8
+    vminpd  ymm9, ymm5, ymm9
+.endm
+
+# Eight vectors at \p: as QUICK, the second four into ymm11 to ymm14.
+.macro WIDE p
+    vmovupd ymm1, [\p]
+    vmovupd ymm2, [\p + 32]
+    vmovupd ymm3, [\p + 64]
+    vmovupd ymm5, [\p + 96]
+    vminpd  ymm0, ymm1, ymm0
+    vminpd  ymm7, ymm2, ymm7
+    vminpd  ymm8, ymm3, ymm8
+    vminpd  ymm9, ymm5, ymm9
+    vmovupd ymm1, [\p + 128]
+    vmovupd ymm2, [\p + 160]
+    vmovupd ymm3, [\p + 192]
+    vmovupd ymm5, [\p + 224]
+    vminpd  ymm11, ymm1, ymm11
+    vminpd  ymm12, ymm2, ymm12
+    vminpd  ymm13, ymm3, ymm13
+    vminpd  ymm14, ymm5, ymm14
+.endm
+
+.text
+.globl fmin_reduce_f64
+.type fmin_reduce_f64, @function
+.p2align 4
+fmin_reduce_f64:
+    cmp     rsi, 4
+    jb      .Lsmall
+    vmovapd ymm4, [rip + .Lident]      # plus infinity in every lane
+    cmp     rsi, 16
+    ja      .Lblocks
+    # ---- 4 to 16 elements: the first vector, the last, and between
+    #      them the second and the one before the last, or the nearest of
+    #      the two outer ones again.
+    lea     rax, [rsi * 8 - 32]         # where the last vector starts
+    mov     edx, 32
+    cmp     rax, rdx
+    cmovb   rdx, rax                    # the second vector: 32 bytes in, or the last
+    mov     rcx, rax
+    sub     rcx, rdx                    # the third: as far before the last
+    vmovupd ymm1, [rdi]
+    vmovupd ymm2, [rdi + rdx]
+    vmovupd ymm3, [rdi + rcx]
+    vmovupd ymm5, [rdi + rax]
+    vminpd  ymm0, ymm1, ymm4            # plus infinity for a NaN
+    vminpd  ymm2, ymm2, ymm4
+    vminpd  ymm0, ymm3, ymm0            # the value so far for a NaN
+    vminpd  ymm2, ymm5, ymm2
+    vminpd  ymm0, ymm0, ymm2
+    # ---- ymm0 = 4 running values, none a NaN.
+.Lfinish:
+    vextractf128 xmm1, ymm0, 1
+    vminpd  xmm0, xmm0, xmm1
+    vunpckhpd xmm1, xmm0, xmm0
+    vminsd  xmm0, xmm0, xmm1
+    vucomisd xmm0, xmm4
+    je      .Lidentity                  # perhaps every element is a NaN
+    vzeroupper
+    ret
+
+    # ---- From 17 elements: blocks of four vectors into four running
+    #      values, the last block ending with the array.
+.Lblocks:
+    cmp     rsi, WIDE_MIN_N
+    jae     .Lwide
+    lea     rdx, [rdi + rsi * 8 - 128]  # the last block
+    vmovapd ymm0, ymm4
+    vmovapd ymm7, ymm4
+    vmovapd ymm8, ymm4
+    vmovapd ymm9, ymm4
+    mov     rax, rdi
+.p2align 4
+.Lblock:
+    QUICK rax
+    add     rax, 128
+    cmp     rax, rdx
+    jb      .Lblock
+    QUICK rdx
+.Lmerge:
+    vminpd  ymm0, ymm0, ymm7
+    vminpd  ymm8, ymm8, ymm9
+    vminpd  ymm0, ymm0, ymm8
+    jmp     .Lfinish
+
+    # ---- From WIDE_MIN_N elements: blocks of eight vectors into eight
+    #      running values, the last block ending with the array.
+.Lwide:
+    lea     rdx, [rdi + rsi * 8 - 256]  # the last block
+    vmovapd ymm0, ymm4
+    vmovapd ymm7, ymm4
+    vmovapd ymm8, ymm4
+    vmovapd ymm9, ymm4
+    vmovapd ymm11, ymm4
+    vmovapd ymm12, ymm4
+    vmovapd ymm13, ymm4
+    vmovapd ymm14, ymm4
+    WIDE rdi
+    # The blocks after it start at a multiple of 32 bytes, the first of them
+    # inside the first block, so that no load of the loop straddles two
+    # cache lines. An x that is not at a multiple of 8 has no such boundary
+    # between elements, and its blocks follow the first one directly.
+    lea     rax, [rdi + 256]
+    mov     ecx, eax
+    and     ecx, 31
+    xor     r8d, r8d
+    test    cl, 7
+    cmovnz  ecx, r8d
+    sub     rax, rcx
+    cmp     rax, rdx
+    jae     .Lwidelast
+.p2align 4
+.Lwideblock:
+    WIDE rax
+    add     rax, 256
+    cmp     rax, rdx
+    jb      .Lwideblock
+.Lwidelast:
+    WIDE rdx
+    vminpd  ymm0, ymm0, ymm11
+    vminpd  ymm7, ymm7, ymm12
+    vminpd  ymm8, ymm8, ymm13
+    vminpd  ymm9, ymm9, ymm14
+    jmp     .Lmerge
+
+    # ---- 1 to 3 elements.
+.Lsmall:
+    cmp     rsi, 1
+    je      .Lone
+    vmovapd xmm4, [rip + .Lident]
+    # 2 to 3: the first 2 and the last 2, as 16-byte loads.
+    vmovupd xmm1, [rdi]
+    vmovupd xmm2, [rdi + rsi * 8 - 16]
+    vminpd  xmm1, xmm1, xmm4            # plus infinity for a NaN
+    vminpd  xmm0, xmm2, xmm1            # the first for a NaN
+    vunpckhpd xmm1, xmm0, xmm0
+    vminsd  xmm0, xmm0, xmm1
+    vucomisd xmm0, xmm4
+    je      .Lidentity
+    ret
+.Lone:
+    vmovsd  xmm0, qword ptr [rdi]
+    ret
+
+    # ---- The result is plus infinity: right if one element is a number.
+    #      If every element is a NaN, they are of one pattern and the result
+    #      is x[0]. From 4 elements the array is gone through again a
+    #      vector at a time, the last vector ending with the array.
+.Lidentity:
+    cmp     rsi, 4
+    jb      .Lscansmall
+    lea     rdx, [rdi + rsi * 8 - 32]
+    vcmpordpd ymm1, ymm4, [rdx]         # set in the lanes that hold a number
+    mov     rax, rdi
+.Lscan:
+    vcmpordpd ymm2, ymm4, [rax]
+    vorpd   ymm1, ymm1, ymm2
+    add     rax, 32
+    cmp     rax, rdx
+    jb      .Lscan
+    vmovmskpd eax, ymm1
+    vzeroupper
+    test    eax, eax
+    jnz     .Lreturn                    # a number: plus infinity stands
+    jmp     .Lallnan
+.Lscansmall:
+    xor     eax, eax
+.Lscanone:
+    vmovsd  xmm1, qword ptr [rdi + rax * 8]
+    vucomisd xmm1, xmm1
+    jnp     .Lreturn                    # a number: plus infinity stands
+    inc     rax
+    cmp     rax, rsi
+    jb      .Lscanone
+.Lallnan:
+    vmovsd  xmm0, qword ptr [rdi]
+.Lreturn:
+    ret
+.size fmin_reduce_f64, .-fmin_reduce_f64
+
+.section .note.GNU-stack,"",@progbits

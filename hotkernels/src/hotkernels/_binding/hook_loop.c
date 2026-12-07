@@ -7,11 +7,12 @@
 // through `steps`, the distance in bytes between consecutive elements of each
 // operand. A scalar bound has a step of zero.
 //
-// On ARM64 the loops of `add` and `subtract` on float64 and float32, and of
-// `multiply` and `divide` on float64, are hooked too, for the calls that
-// write their result over their first input: `w -= b`, `w += b`, `w *= 0.9`,
-// `w /= s`, and the in-place operation NumPy substitutes for `t + b` when `t`
-// is a temporary. See docs/gradient-step-findings.md and below.
+// On ARM64 and x86-64 the loops of `add` and `subtract` on float64 and
+// float32, and of `multiply` and `divide` on float64, are hooked too, for
+// the calls that write their result over their first input: `w -= b`,
+// `w += b`, `w *= 0.9`, `w /= s`, and the in-place operation NumPy
+// substitutes for `t + b` when `t` is a temporary. See
+// docs/gradient-step-findings.md and below.
 //
 // Also on ARM64, the `dd->?` loops of the six comparisons, `less`,
 // `less_equal`, `greater`, `greater_equal`, `equal` and `not_equal`, are
@@ -30,6 +31,10 @@
 
 #if defined(__aarch64__) || defined(__x86_64__)
 #include "remainder_f64.h"
+#endif
+
+#if defined(__x86_64__)
+#include <immintrin.h>
 #endif
 
 // Operands of the clip loop, in the order NumPy passes them.
@@ -114,7 +119,7 @@ HK_CLIP_LOOP(loop_clip_f64, LOOP_CLIP_F64, clip_f64, HK_CLIP_F64, double)
 
 // ------------------------------- in-place add, subtract, multiply, divide
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
 
 // After Accelerate has multiplied by a matrix on several threads, the
 // matrix's cache lines sit in other cores' caches. NumPy's loop then takes
@@ -134,6 +139,16 @@ HK_CLIP_LOOP(loop_clip_f64, LOOP_CLIP_F64, clip_f64, HK_CLIP_F64, double)
 // zeros and the floating-point flags NumPy turns into warnings are the
 // same. A prefetch is a hint, and no prefetch names an address past the end
 // of the output.
+//
+// On x86-64 OpenBLAS leaves the same cost after a product it threads: on the
+// Intel Core i5-14600KF `w -= b` on a 784 x 256 float64 matrix took 200 to
+// 210 us after `x @ w` against 45 to 55 us without it, and a loop that
+// prefetches each 64-byte line for a store (`prefetchw`) 4,096 bytes ahead
+// took 55 us after the product and as long as NumPy's without. The x86-64
+// loops below are that loop, with NumPy's order of operands on x86-64, which
+// is not the same throughout (see there).
+
+#if defined(__aarch64__)
 
 // Bytes in one cache line of the Apple M1: one step of the loop.
 #define INPLACE_LINE 128
@@ -243,6 +258,132 @@ HK_INPLACE_SCALAR(multiply_scalar_inplace_f64, double, float64x2_t, vld1q_f64, v
 HK_INPLACE_SCALAR(divide_scalar_inplace_f64, double, float64x2_t, vld1q_f64, vst1q_f64, vdupq_n_f64,
                   vdivq_f64, divide_one_f64)
 
+#elif defined(__x86_64__)
+
+// Bytes in one cache line: one step of the loop. It is also the block of
+// NumPy's own AVX2 loop for these operations, two registers: 8 float64 or
+// 16 float32 elements.
+#define INPLACE_LINE 64
+// Bytes in one AVX register.
+#define INPLACE_REGISTER 32
+// How far ahead of its loads the loop prefetches the output for a store, in
+// bytes, as on ARM64: 1,024, 4,096 and 16,384 were as fast after a threaded
+// product on the Intel Core i5-14600KF (54.5 to 55.3 us, 784 x 256 float64).
+#define INPLACE_AHEAD 4096
+// The fewest float64 and float32 elements the hook takes, as on ARM64. See
+// docs/gradient-step-findings.md, "x86-64", for the figures at and below
+// them on the Intel Core i5-14600KF.
+#define INPLACE_MIN_N_F64 131072
+#define INPLACE_MIN_N_F32 65536
+
+// The loops use AVX2, of the x86-64-v3 level install() requires (binding.h,
+// HK_TARGET_KERNEL_LEVEL), and `prefetchw`, which __builtin_prefetch makes
+// of a prefetch for a store only with PRFCHW enabled. Every processor of the
+// level has PRFCHW from Broadwell and Excavator on; Haswell runs the
+// instruction as a no-op, which leaves the loop correct and as fast as
+// NumPy's.
+#define HK_INPLACE_TARGET __attribute__((target("avx2,prfchw")))
+
+// Defines `name(a, b)`, which returns `a OP b` by the one AVX instruction
+// `insn`, whose result is NaN with a's payload when both are NaN (the first
+// source operand's). Written in C, the compiler may swap the operands of an
+// add or a multiply, which it takes to be the same operation; NumPy's own
+// loop, built by GCC, does exactly that in places, and the loops below must
+// make the same choice NumPy made at each element, so the order is fixed
+// here. In the AT&T syntax the compiler emits, `insn %2, %1, %0` is
+// %0 = %1 OP %2, and "x" is an SSE or AVX register.
+#define HK_OP(name, c_type, insn)                                                             \
+    static inline HK_INPLACE_TARGET c_type name(c_type a, c_type b) {                         \
+        c_type r;                                                                             \
+        __asm__(insn " %2, %1, %0" : "=x"(r) : "x"(a), "x"(b));                               \
+        return r;                                                                             \
+    }
+
+HK_OP(add_one_f64, double, "vaddsd")
+HK_OP(subtract_one_f64, double, "vsubsd")
+HK_OP(multiply_one_f64, double, "vmulsd")
+HK_OP(divide_one_f64, double, "vdivsd")
+HK_OP(add_one_f32, float, "vaddss")
+HK_OP(subtract_one_f32, float, "vsubss")
+HK_OP(add_vector_f64, __m256d, "vaddpd")
+HK_OP(subtract_vector_f64, __m256d, "vsubpd")
+HK_OP(multiply_vector_f64, __m256d, "vmulpd")
+HK_OP(divide_vector_f64, __m256d, "vdivpd")
+HK_OP(add_vector_f32, __m256, "vaddps")
+HK_OP(subtract_vector_f32, __m256, "vsubps")
+
+// NumPy's order of operands on x86-64, found by giving both operands NaNs of
+// different payloads (NumPy 2.3.0 and 2.5.5, Linux wheels, Intel Core
+// i5-14600KF). In place on an array of at least 65,536 elements, NumPy's
+// AVX2 loop takes blocks of 64 bytes with w first, and the elements after
+// the last whole block b first for an add or a multiply, which GCC swapped;
+// for `w *= s` with a number it takes s first everywhere. A subtraction and
+// a division cannot be swapped and take w first everywhere. These are the
+// functions for the elements after the last whole line, and for `w *= s`.
+static inline HK_INPLACE_TARGET double add_tail_f64(double w, double b) { return add_one_f64(b, w); }
+static inline HK_INPLACE_TARGET float add_tail_f32(float w, float b) { return add_one_f32(b, w); }
+static inline HK_INPLACE_TARGET double multiply_tail_f64(double w, double b) { return multiply_one_f64(b, w); }
+static inline HK_INPLACE_TARGET __m256d multiply_scalar_vector_f64(__m256d w, __m256d s) {
+    return multiply_vector_f64(s, w);
+}
+
+// Defines `function(w, b, n)`, which sets w[i] = w[i] OP b[i] for i < n on
+// elements of `c_type`: one 64-byte line of w per step, prefetched for a
+// store INPLACE_AHEAD bytes ahead. `vector` is the operation on a register
+// of lanes, with w's first; `tail` the one on an element after the last
+// whole line, in NumPy's order (above); `load` and `store` move a register.
+#define HK_INPLACE(function, c_type, load, store, vector, tail)                               \
+    static HK_INPLACE_TARGET void function(c_type *w, const c_type *b, size_t n) {            \
+        const size_t line = INPLACE_LINE / sizeof(c_type);                                    \
+        const size_t lanes = INPLACE_REGISTER / sizeof(c_type);                               \
+        const size_t ahead = INPLACE_AHEAD / sizeof(c_type);                                  \
+        const size_t prefetched = n > ahead ? n - ahead : 0;                                  \
+        size_t i = 0;                                                                         \
+        for (; i + line <= n; i += line) {                                                    \
+            if (i < prefetched) __builtin_prefetch(w + i + ahead, 1, 3);                      \
+            for (size_t j = 0; j < line; j += lanes)                                          \
+                store(w + i + j, vector(load(w + i + j), load(b + i + j)));                   \
+        }                                                                                     \
+        for (; i < n; i++) w[i] = tail(w[i], b[i]);                                           \
+    }
+
+HK_INPLACE(add_inplace_f64, double, _mm256_loadu_pd, _mm256_storeu_pd, add_vector_f64, add_tail_f64)
+HK_INPLACE(subtract_inplace_f64, double, _mm256_loadu_pd, _mm256_storeu_pd, subtract_vector_f64,
+           subtract_one_f64)
+HK_INPLACE(add_inplace_f32, float, _mm256_loadu_ps, _mm256_storeu_ps, add_vector_f32, add_tail_f32)
+HK_INPLACE(subtract_inplace_f32, float, _mm256_loadu_ps, _mm256_storeu_ps, subtract_vector_f32,
+           subtract_one_f32)
+HK_INPLACE(multiply_inplace_f64, double, _mm256_loadu_pd, _mm256_storeu_pd, multiply_vector_f64,
+           multiply_tail_f64)
+HK_INPLACE(divide_inplace_f64, double, _mm256_loadu_pd, _mm256_storeu_pd, divide_vector_f64, divide_one_f64)
+
+// Defines `function(w, s, n)`, which sets w[i] = w[i] OP s for i < n: the
+// same loop with a number for its second operand, `w *= 0.9`. `vector` and
+// `one` take w's element first and the number second, and put them in
+// NumPy's order themselves.
+#define HK_INPLACE_SCALAR(function, c_type, vector_type, load, store, dup, vector, one)       \
+    static HK_INPLACE_TARGET void function(c_type *w, c_type s, size_t n) {                   \
+        const size_t line = INPLACE_LINE / sizeof(c_type);                                    \
+        const size_t lanes = INPLACE_REGISTER / sizeof(c_type);                               \
+        const size_t ahead = INPLACE_AHEAD / sizeof(c_type);                                  \
+        const size_t prefetched = n > ahead ? n - ahead : 0;                                  \
+        const vector_type every = dup(s);                                                     \
+        size_t i = 0;                                                                         \
+        for (; i + line <= n; i += line) {                                                    \
+            if (i < prefetched) __builtin_prefetch(w + i + ahead, 1, 3);                      \
+            for (size_t j = 0; j < line; j += lanes)                                          \
+                store(w + i + j, vector(load(w + i + j), every));                             \
+        }                                                                                     \
+        for (; i < n; i++) w[i] = one(w[i], s);                                               \
+    }
+
+HK_INPLACE_SCALAR(multiply_scalar_inplace_f64, double, __m256d, _mm256_loadu_pd, _mm256_storeu_pd, _mm256_set1_pd,
+                  multiply_scalar_vector_f64, multiply_tail_f64)
+HK_INPLACE_SCALAR(divide_scalar_inplace_f64, double, __m256d, _mm256_loadu_pd, _mm256_storeu_pd, _mm256_set1_pd,
+                  divide_vector_f64, divide_one_f64)
+
+#endif
+
 // What an in-place loop can take of a call: nothing, a second operand that
 // is an array, or one that is a single number.
 typedef enum { INPLACE_NONE, INPLACE_ARRAY, INPLACE_SCALAR } inplace_form;
@@ -324,7 +465,11 @@ HK_INPLACE_SCALAR_LOOP(loop_multiply_f64, LOOP_MULTIPLY_F64, multiply_inplace_f6
 HK_INPLACE_SCALAR_LOOP(loop_divide_f64, LOOP_DIVIDE_F64, divide_inplace_f64, divide_scalar_inplace_f64,
                        HK_DIVIDE_INPLACE_F64, double, INPLACE_MIN_N_F64)
 
+#endif
+
 // ------------------------------------------------------ float64 comparisons
+
+#if defined(__aarch64__)
 
 // NumPy's loops for the float64 comparisons take about 0.34 ns per element on
 // the Apple M1 Pro at every size, in the caches and beyond them, against an
@@ -553,12 +698,6 @@ static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp
 #endif
 
 #if defined(__aarch64__)
-#define LOOP_ADD_F64_WRAPPER loop_add_f64
-#define LOOP_SUBTRACT_F64_WRAPPER loop_subtract_f64
-#define LOOP_ADD_F32_WRAPPER loop_add_f32
-#define LOOP_SUBTRACT_F32_WRAPPER loop_subtract_f32
-#define LOOP_MULTIPLY_F64_WRAPPER loop_multiply_f64
-#define LOOP_DIVIDE_F64_WRAPPER loop_divide_f64
 #define LOOP_LESS_F64_WRAPPER less_loop
 #define LOOP_LESS_EQUAL_F64_WRAPPER less_equal_loop
 #define LOOP_GREATER_F64_WRAPPER greater_loop
@@ -566,21 +705,31 @@ static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp
 #define LOOP_EQUAL_F64_WRAPPER equal_loop
 #define LOOP_NOT_EQUAL_F64_WRAPPER not_equal_loop
 #else
-// Not installed on other architectures: see docs/gradient-step-findings.md,
-// and for the comparisons docs/elementwise-arm64-findings.md (on x86-64
-// NumPy's comparison loops already run at the speed of memory).
-#define LOOP_ADD_F64_WRAPPER NULL
-#define LOOP_SUBTRACT_F64_WRAPPER NULL
-#define LOOP_ADD_F32_WRAPPER NULL
-#define LOOP_SUBTRACT_F32_WRAPPER NULL
-#define LOOP_MULTIPLY_F64_WRAPPER NULL
-#define LOOP_DIVIDE_F64_WRAPPER NULL
+// Not installed on other architectures: see docs/elementwise-arm64-findings.md
+// (on x86-64 NumPy's comparison loops already run at the speed of memory).
 #define LOOP_LESS_F64_WRAPPER NULL
 #define LOOP_LESS_EQUAL_F64_WRAPPER NULL
 #define LOOP_GREATER_F64_WRAPPER NULL
 #define LOOP_GREATER_EQUAL_F64_WRAPPER NULL
 #define LOOP_EQUAL_F64_WRAPPER NULL
 #define LOOP_NOT_EQUAL_F64_WRAPPER NULL
+#endif
+
+#if defined(__aarch64__) || defined(__x86_64__)
+#define LOOP_ADD_F64_WRAPPER loop_add_f64
+#define LOOP_SUBTRACT_F64_WRAPPER loop_subtract_f64
+#define LOOP_ADD_F32_WRAPPER loop_add_f32
+#define LOOP_SUBTRACT_F32_WRAPPER loop_subtract_f32
+#define LOOP_MULTIPLY_F64_WRAPPER loop_multiply_f64
+#define LOOP_DIVIDE_F64_WRAPPER loop_divide_f64
+#else
+// Not installed on other architectures: see docs/gradient-step-findings.md.
+#define LOOP_ADD_F64_WRAPPER NULL
+#define LOOP_SUBTRACT_F64_WRAPPER NULL
+#define LOOP_ADD_F32_WRAPPER NULL
+#define LOOP_SUBTRACT_F32_WRAPPER NULL
+#define LOOP_MULTIPLY_F64_WRAPPER NULL
+#define LOOP_DIVIDE_F64_WRAPPER NULL
 #endif
 
 static hk_loop loops[LOOP_COUNT] = {
@@ -655,13 +804,15 @@ static int loop_remove(int index) {
 hk_hook hk_loop_hooks[] = {
     {"loop.clip.f32", loop_apply, loop_remove, LOOP_CLIP_F32, false},
     {"loop.clip.f64", loop_apply, loop_remove, LOOP_CLIP_F64, false},
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
     {"loop.add.f64", loop_apply, loop_remove, LOOP_ADD_F64, false},
     {"loop.subtract.f64", loop_apply, loop_remove, LOOP_SUBTRACT_F64, false},
     {"loop.add.f32", loop_apply, loop_remove, LOOP_ADD_F32, false},
     {"loop.subtract.f32", loop_apply, loop_remove, LOOP_SUBTRACT_F32, false},
     {"loop.multiply.f64", loop_apply, loop_remove, LOOP_MULTIPLY_F64, false},
     {"loop.divide.f64", loop_apply, loop_remove, LOOP_DIVIDE_F64, false},
+#endif
+#if defined(__aarch64__)
     {"loop.less.f64", loop_apply, loop_remove, LOOP_LESS_F64, false},
     {"loop.less_equal.f64", loop_apply, loop_remove, LOOP_LESS_EQUAL_F64, false},
     {"loop.greater.f64", loop_apply, loop_remove, LOOP_GREATER_F64, false},

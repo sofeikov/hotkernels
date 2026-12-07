@@ -76,9 +76,11 @@ A vector kernel has more ways to be wrong than a scalar loop. It can be right fo
 | **Position** | For lengths up to 65, the one interesting element (the maximum, a NaN, a lone negative zero, the only `True`) is placed at *every* index in turn; for longer arrays at the start, middle and end | A kernel that is right except in one lane of one vector |
 | **Placement in memory** | Five arrangements per case: flush against the end of accessible memory, flush against the start, and three deliberately misaligned | Reads and writes outside the buffer; hidden reliance on alignment |
 | **Scalars** | Every combination of scalar arguments the spec lists, such as twelve pairs of bounds for `clip` | A path chosen by a scalar that the default value never takes |
+| **Edges** | For a kernel whose answer changes at values the scalars give, such as a histogram's bin edges or `clip`'s bounds: data on those values and up to four floating-point steps either side, in every scalar set | A wrong rule for an element on or next to an edge, which random data almost never reaches |
+| **Outside the domain** | For an input a caller can send outside what the spec prepares, such as an unsorted array to a search: the data as generated, at every length up to 17 and either side of each power of two, checked for memory safety and not compared | A kernel that stays inside its buffers only because the data are sorted |
 | **Fresh cases** | 400 more, from a new random seed on every run; the seed is printed | A kernel fitted to the fixed cases |
 
-For `argmax_f32` that comes to 18,081 cases, and they run in about five seconds. The naive C reference is put through the same cases: if the reference were wrong, every speed comparison against it would be meaningless.
+For `argmax_f32` that comes to 20,696 cases, and they run in about five seconds. The naive C reference is put through the same cases: if the reference were wrong, every speed comparison against it would be meaningless.
 
 ## Memory safety, by construction
 
@@ -125,7 +127,9 @@ The standard error bound for summing in any order scales with the number of term
 
 $$\lvert s_i - \hat{s}_i \rvert \;\le\; 4\,\operatorname{ulp}\!\Big( (i+1) \sum_{j \le i} \lvert x_j \rvert \Big),$$
 
-where $\hat{s}_i$ is NumPy's value. NaNs and infinities get no tolerance at all: they must appear in exactly the positions where NumPy has them. The bound is the honest one, and it has a cost the project records openly: for float32 arrays beyond some tens of thousands of elements it grows wide enough that the check would no longer notice a single skipped element. Small sizes, where every length and alignment is tried, are unaffected.
+where $\hat{s}_i$ is NumPy's value. NaNs and infinities get no tolerance at all: they must appear in exactly the positions where NumPy has them. The bound is the honest one, and it has a cost: for float32 arrays from about 16,384 elements it grows wide enough that, on random data, the check would no longer notice a single skipped element.
+
+So the judge also feeds the sums data on which order costs nothing: whole numbers small enough that every sum of them, in any order, is exact (below $2^{24}$ for float32). Every correct kernel gives NumPy's bits there, and the spec asks for an exact comparison on that class, at every size up to four million elements. A running sum that drops one element anywhere fails it.
 
 ## When it fails
 
@@ -210,6 +214,8 @@ A test suite that has never failed proves little. So the judge ships with delibe
 | Writes to an input | memory safety |
 | Hard-codes the default value of a scalar argument | wrong result, in another scalar set |
 | Reads one byte past an input whose length is a scalar argument | memory safety |
+| Is right on a sorted array and reads past its end when it is not sorted | memory safety, on unsorted input |
+| Leaves one element out of a large float32 running sum, within the tolerance | wrong result, on whole numbers compared exactly |
 | Overwrites a register it must preserve | calling convention |
 | Uses the register the platform reserves | lint |
 | Is correct but slower than naive C | reported as significantly slower |
@@ -222,9 +228,12 @@ The judge was designed around two toy kernels and then met twenty real ones. Eac
 
 - **Scalar sets.** The first version tested one value per scalar argument. For `clip` that meant one pair of bounds, which exercised one of the kernel's three paths and hid the fact that the reference loop disagreed with NumPy for reversed bounds. A spec now lists named combinations (twelve for `clip`, sixteen bin counts and ranges for `histogram`), each checked on kernel and reference alike.
 - **A scale for tolerances**, as described above, after a correct regrouped `cumsum` failed by millions of ulps of a cancelled result.
+- **Exact data for a tolerance.** The scaled bound let a float32 running sum with one element missing pass from about 16,384 elements, as fuzzing outside the judge showed. Whole numbers whose every sum is exact are now compared bit for bit, at every size.
+- **Data on the scalars' edges.** Nothing placed elements on a histogram's bin edges or next to `clip`'s bounds, and a `histogram` bug for ranges at the top of float64 passed every case. A spec can now say where its edges are; the judge places data on them and a few steps either side in every scalar set, and the old kernel fails on four elements.
 - **A lone negative zero** as a value class, after a `clip` kernel whose repair path stored nothing was found to pass every case, because no case reached that path and then continued.
 - **Inputs that must be sorted**, fixed-size buffers, buffers sized by a scalar, and buffers modified in place.
 - **Values drawn from another argument.** A search answers differently on its two sides only for a needle equal to an element, and random needles never equal one. Such needles came only from small inputs, and a search that compared the wrong way on its path for arrays of a million elements or more passed every case. A spec can now say that the needles are drawn from the array; the judge then draws them, from an array with repeated values, at every size and with every needle count.
+- **Inputs outside the domain.** A search's spec sorts its array, so the judge ran the search kernels on sorted data only. A caller can pass an unsorted one, which NumPy does not check, and the kernel must then stay inside its buffers whatever it returns. That held by construction and by a one-off run outside the judge. A spec can now say that an input is also to be tried without being sorted; the judge then runs the kernel on it as generated, at every size where it changes path and with every needle count, and checks memory safety and the registers, not the result.
 - **A second length.** `np.searchsorted(a, v)` has two lengths that have nothing to do with each other, and the judge had one. The first search kernels were therefore written and judged with as many needles as elements, a shape no real call has, and could not be installed. An input may now take its length from a scalar argument, and the spec lists the needle counts that matter: none, one, and the counts either side of every group width the kernel works in.
 
 It still has blind spots: scalar combinations nobody listed, input densities between the ones it times, a single repeated input at large sizes. They are listed with their consequences in [chapter 8]([[ root ]]report/results/#what-the-judge-does-not-see), because a tool like this is only trustworthy if you know where it is not looking.

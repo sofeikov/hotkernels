@@ -51,13 +51,8 @@ const HOOKS = {
 const C_KERNELS = {
   cast_u8_f32: "ARM64", compress_i16: "ARM64", compress_u8: "ARM64", isin_i32: "ARM64", maskfill_f32: "ARM64",
   argsort_f64: "both", argsort_i64: "both", argsort_u64: "both",
-  nanmean_cols_f64: "both", nanstd_cols_f64: "both", nanmin_cols_f64: "x86-64", nanmax_cols_f64: "x86-64",
-  nanmean_rows_f64: "x86-64", nanstd_rows_f64: "x86-64", nanmin_rows_f64: "x86-64", nanmax_rows_f64: "x86-64",
-  nanmean_all_f64: "both", nanstd_all_f64: "both", nanmin_all_f64: "x86-64", nanmax_all_f64: "x86-64",
-  searchsorted_f32: "x86-64", searchsorted_right_f32: "x86-64",
-  fmin_reduce_f64: "x86-64", maximum_reduce_f64: "x86-64", minimum_reduce_f64: "x86-64",
-  fmax_reduce_f32: "x86-64", fmin_reduce_f32: "x86-64", cummax_f64: "x86-64",
-  unique_counts_i64: "x86-64", unique_inverse_i64: "x86-64",
+  nanmean_cols_f64: "both", nanstd_cols_f64: "both",
+  nanmean_all_f64: "ARM64", nanstd_all_f64: "ARM64",
 };
 
 // What can serve a call.
@@ -602,9 +597,12 @@ const STATEMENTS = [
           : kernel(c.type.k)) },
     ],
   },
-  { // hook_function.c try_interp.
+  { // hook_function.c try_interp; interp_operand and interp_as_f64 for the conversion.
     family: SEARCH, code: "np.interp(x, xp, fp)", array: "x",
-    types: [T("float64", kernel("interp_f64")), OTHER], typeText: "x, xp and fp are float64",
+    types: [T("float64", kernel("interp_f64")),
+      T("an integer, float32 or float16", kernel("interp_f64", "after converting to float64 with NumPy's own function, as np.interp itself does")),
+      T("bool, complex or long double", null)],
+    typeText: "x, xp and fp are each float64, or an integer, float32 or float16 array that NumPy's np.interp converts to float64 before interpolating: the binding converts it the same way, and the three need not share a type",
     extra: { label: "Sample points", options: [{ label: "up to 64 per query", ok: true }, { label: "more than 64 per query", ok: false }], check: "at most 64 sample points per query, and none of them NaN (xp is read once to check)" },
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x, xp and fp are contiguous; xp and fp are one-dimensional and the same length", given: ["no left, right or period"] }) },
@@ -769,11 +767,10 @@ const STATEMENTS = [
         given: ["the number is a Python float or int, or a NumPy number of a's type, and converts to a's type exactly", ...LANE_GIVEN] }) },
     ],
   },
-  { // hook_ufunc.c call_lane; below it hook_loop.c, the in-place subtract loops, ARM64 only.
+  { // hook_ufunc.c call_lane; below it hook_loop.c, the in-place subtract loops, ARM64 and x86-64.
     family: ELEM, code: "w -= b", array: "w", plainText: "w and b are exactly ndarrays, not subclasses", detour: "3 to 4 ns",
     types: [T("float64", LANE, { inplace: "subtract_inplace_f64" }), T("float32", LANE, { inplace: "subtract_inplace_f32" }), OTHER],
     typeText: "w and b share an element type the lane takes: here float64 or float32",
-    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
     path: [
       { hook: "ufunc", checks: (c) => common(c, { layout: "w and b are contiguous and of one shape",
         size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
@@ -784,16 +781,14 @@ const STATEMENTS = [
           check(`w, b and the output step by ${INPLACE_BYTES[c.type.label]} bytes: contiguous`, c.layoutOk),
           check("the output is w itself, the first input", true),
           check(`at least ${INPLACE_MIN_N[c.type.label].toLocaleString("en-US")} elements (${INPLACE_MIN_TEXT[c.type.label]})`, c.n >= INPLACE_MIN_N[c.type.label]),
-          check("an Apple Silicon machine: on x86-64 the loop is not built", Boolean(c.extra.arm)),
         ],
         serve: (c) => builtin(c.type.inplace, "prefetching the output for a store") },
     ],
   },
-  { // hook_ufunc.c call_lane; below it hook_loop.c, the in-place multiply loop with a number, ARM64 only.
+  { // hook_ufunc.c call_lane; below it hook_loop.c, the in-place multiply loop with a number, ARM64 and x86-64.
     family: ELEM, code: "w *= 0.9", array: "w", detour: "3 to 4 ns",
     types: [T("float64", LANE, { inplace: "multiply_inplace_f64" }), T("float32", LANE), OTHER],
     typeText: "NumPy's loop needs no conversion of w: float64 and float32 multiply by a Python float as they are",
-    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
     path: [
       { hook: "ufunc", checks: (c) => common(c, { layout: "w is contiguous (any shape)",
         size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
@@ -805,7 +800,6 @@ const STATEMENTS = [
           check("the output is w itself, the first input", true),
           check("the number steps by zero bytes and is not inside w", true),
           check(`at least ${INPLACE_MIN_N.float64.toLocaleString("en-US")} elements (1 MB)`, c.n >= INPLACE_MIN_N.float64),
-          check("an Apple Silicon machine: on x86-64 the loop is not built", Boolean(c.extra.arm)),
         ],
         serve: (c) => builtin(c.type.inplace, "prefetching the output for a store") },
     ],

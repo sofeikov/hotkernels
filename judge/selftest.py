@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Callable, Iterator
@@ -24,10 +24,12 @@ import numpy as np
 from . import bench as B
 from . import placement as P
 from .build import ARCH, ARM64, X86_64
-from .cases import TIE_DISTINCT_VALUES, build_inputs, fixed_cases, repeated_class, sizes
+from .cases import (EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, RANDOM, TIE_DISTINCT_VALUES, build_inputs,
+                    fixed_cases, make, repeated_class, sizes, unprepared_cases, unprepared_sizes)
 from .check import KERNEL, LINT, NAIVE, CheckResult, build_all, check
 from .render import render
-from .spec import USED_RETURN, In, Kernel, Out, Size, Times, drawn_class, element_count, load_spec
+from .spec import (EDGES_CLASS, USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size, Times, drawn_class,
+                   element_count, load_spec, np_dtype)
 from .worker import CALLING_CONVENTION, MEMORY_SAFETY, WRONG_RESULT
 
 log = logging.getLogger(__name__)
@@ -67,6 +69,17 @@ EXPECT = {
     "rank_u8": {
         "needle_overread": MEMORY_SAFETY,
         "fixed_count": WRONG_RESULT,
+        # Right on sorted data, which is all the ordinary cases give it, and
+        # reads past the end of the array on some unsorted data. Caught only
+        # if the input declared `unprepared` is really tried without `prepare`.
+        "trusts_order": MEMORY_SAFETY,
+    },
+    # A kernel compared within a tolerance: cumsum_f32's spec. The broken
+    # variant leaves one element out of the sum above 65,536 elements, where
+    # the float32 tolerance is wider than that element on random data. Caught
+    # only if the class the spec compares exactly on is tried at those sizes.
+    "running_sum_f32": {
+        "drops_element": WRONG_RESULT,
     },
 }
 # Broken variants that exist for one architecture only, because the rule they
@@ -99,6 +112,36 @@ STABILITY_KERNEL = "argmax_f32"
 
 # The fixture with an argument drawn from another, whose cases are inspected.
 DRAWN_KERNEL = "rank_u8"
+# The fixture with an input that is also tried without its `prepare`, whose
+# cases are inspected, and the size from which its random array, as generated,
+# is expected to be out of order: sixteen random bytes come out sorted fewer
+# than once in 10**13 tries.
+UNPREPARED_KERNEL = "rank_u8"
+_UNSORTED_FROM_N = 16
+
+# The float types whose `exact_sum` class is inspected, and the seed it is made with.
+_EXACT_SUM_TYPES = ("f32", "f64")
+_EXACT_SUM_SEED = 1
+
+# The spec the `edges` class is inspected on: a histogram, whose edges are
+# many, in ranges of every scale up to the top of float64. Its sizes stop
+# here: the class is not tried above LARGE_MIN_N, and a few thousand elements
+# reach every edge of the largest table.
+_EDGES_BINS, _EDGES_LO, _EDGES_HI = 50, -3.0, 3.0
+_EDGES_MAX_N = 4097
+_FLOAT64_MAX = float(np.finfo(np.float64).max)
+_EDGES_SETS = [
+    ScalarSet("one_bin", {"nbins": 1}),
+    ScalarSet("prime_bins", {"nbins": 997, "lo": -2.5, "hi": 3.5}),
+    ScalarSet("tiny_range", {"nbins": 20, "lo": -1e-3, "hi": 1e-3}),
+    ScalarSet("denormal_range", {"nbins": 5, "lo": -1e-310, "hi": 1e-310}),
+    ScalarSet("top_of_range", {"nbins": 1000, "lo": _FLOAT64_MAX - 1e298, "hi": _FLOAT64_MAX}),
+]
+# From this many elements an array of the class is expected to hold a value on
+# an edge and values on both sides of one: each element is on an edge with
+# probability 1 / (2 * EDGE_STEPS + 1), so 200 miss all of them about once in
+# 10**10 tries.
+_EDGES_FULL_FROM_N = 200
 
 # The step for a capacity given as a multiple of n (spec.Times): the factor it
 # is sized with, the element counts it is sized at, and factors the format
@@ -270,6 +313,171 @@ def _drawn_outcomes() -> Iterator[Outcome]:
                   found[0] if found else "drawn from repeated values at every size and scalar set")
 
 
+def _missing_unprepared_cases(name: str) -> list[str]:
+    """Find the sizes and scalar sets at which a fixture lacks the unprepared cases it is promised.
+
+    At every size of `unprepared_sizes`, in every scalar set, each input
+    declared `unprepared` must have a case that names it, and in the case of
+    its random class from _UNSORTED_FROM_N elements up the array must reach
+    the kernel out of order, while the same case without the field gives it
+    sorted.
+
+    Args:
+        name: A fixture kernel whose `prepare` sorts an input declared `unprepared=True`.
+
+    Returns:
+        One description per size, scalar set and argument that falls short.
+        Empty when nothing does.
+    """
+    k = load_spec(FIXTURES / name)
+    cases = list(unprepared_cases(k))
+    found = []
+    for a in k.unprepared_ins:
+        for n in unprepared_sizes(k.min_n):
+            for scalars in k.scalar_set_names:
+                where = f"{a.name} at n={n:,}, scalars={scalars}"
+                match = [c for c in cases if c.n == n and c.scalars == scalars and c.unprepared == a.name
+                         and (a.name, RANDOM, 0) in c.picks]
+                if not match:
+                    found.append(f"{where}: no unprepared case")
+                    continue
+                if n < _UNSORTED_FROM_N:
+                    continue
+                raw = build_inputs(k, match[0])[a.name]
+                prepared = build_inputs(k, replace(match[0], unprepared=None))[a.name]
+                if (np.diff(raw.astype(np.int64)) >= 0).all():
+                    found.append(f"{where}: the unprepared array is sorted")
+                if not (np.diff(prepared.astype(np.int64)) >= 0).all():
+                    found.append(f"{where}: the prepared array is not sorted")
+    return found
+
+
+def _unprepared_outcomes() -> Iterator[Outcome]:
+    """Check that an input declared `unprepared` is tried without `prepare` where promised."""
+    found = _missing_unprepared_cases(UNPREPARED_KERNEL)
+    yield Outcome(f"{UNPREPARED_KERNEL} (unprepared cases)", not found,
+                  found[0] if found else "unsorted at every size and scalar set")
+
+
+def _exact_sum_flaws(dtype_name: str) -> list[str]:
+    """Find the sizes at which the `exact_sum` class breaks its promise for one float type.
+
+    At every size the judge checks or draws fresh cases at, the array must
+    hold nonzero whole numbers whose magnitudes add up to no more than
+    2**digits of the type, so that every sum of its elements is exact.
+
+    Args:
+        dtype_name: `f32` or `f64`.
+
+    Returns:
+        One description per size that falls short; empty when none does.
+    """
+    digits = np.finfo(np_dtype(dtype_name)).nmant + 1
+    found = []
+    for n in sorted(set(sizes(0)) | {FRESH_LARGE_MAX_N}):
+        x = make(dtype_name, EXACT_SUM, 0, n, _EXACT_SUM_SEED, "x", np.empty(0))
+        whole = x.astype(np.float64)
+        if (whole == 0).any() or (whole != np.round(whole)).any():
+            found.append(f"{dtype_name} at n={n:,}: an element that is zero or not whole")
+        elif np.abs(whole).sum() > 2.0**digits:
+            found.append(f"{dtype_name} at n={n:,}: magnitudes add up past 2**{digits}")
+    return found
+
+
+def _exact_sum_outcomes() -> Iterator[Outcome]:
+    """Check that the `exact_sum` class keeps every sum exact at every size."""
+    found = [flaw for dtype_name in _EXACT_SUM_TYPES for flaw in _exact_sum_flaws(dtype_name)]
+    yield Outcome("exact_sum (values)", not found,
+                  found[0] if found else "whole, nonzero, every sum exact, at every size")
+
+
+def _histogram_edges(nbins, lo, hi) -> np.ndarray:
+    """The bin edges NumPy computes for a histogram: the `edges` of the probe spec.
+
+    Args:
+        nbins: Bin count.
+        lo: Lower end of the range.
+        hi: Upper end of the range.
+
+    Returns:
+        The nbins + 1 edges.
+    """
+    return np.histogram_bin_edges(np.empty(0), bins=nbins, range=(lo, hi))
+
+
+def _edges_spec() -> Kernel:
+    """Build the spec the `edges` class is inspected on: a histogram with edges declared."""
+    return Kernel(
+        name="edges_probe",
+        returns="void",
+        args=[In("x", "f64", edges=_histogram_edges), Out("counts", "i64", capacity="nbins"), Size("n"),
+              Scalar("nbins", "usize", _EDGES_BINS), Scalar("lo", "f64", _EDGES_LO), Scalar("hi", "f64", _EDGES_HI)],
+        oracle=lambda x, nbins, lo, hi: np.histogram(x, bins=nbins, range=(lo, hi))[0],
+        check_max_n=_EDGES_MAX_N,
+        scalar_sets=_EDGES_SETS,
+    )
+
+
+def _ordered(values: np.ndarray) -> np.ndarray:
+    """Map float64 values to integers that count floating-point steps.
+
+    Args:
+        values: Float64 values, none of them NaN.
+
+    Returns:
+        One int64 per value, such that two values n steps apart differ by n,
+        and both zeros map to 0.
+    """
+    bits = values.view(np.int64)
+    # A negative float has the sign bit set: its magnitude's bits, negated.
+    return np.where(bits < 0, -(bits & np.int64(0x7FFFFFFFFFFFFFFF)), bits)
+
+
+def _missing_edge_values(k: Kernel) -> list[str]:
+    """Find the sizes and scalar sets at which a spec's `edges` class falls short.
+
+    At every size up to LARGE_MIN_N, in every scalar set, there must be a
+    case of the class. Every element of its array must lie within EDGE_STEPS
+    floating-point steps of an edge the scalars give, and from
+    _EDGES_FULL_FROM_N elements the array must hold a value on an edge and
+    values on both sides of one.
+
+    Args:
+        k: A spec with one input that has `edges`.
+
+    Returns:
+        One description per size and scalar set that falls short. Empty when
+        nothing does.
+    """
+    cases = list(fixed_cases(k))
+    a = next(a for a in k.ins if a.edges is not None)
+    found = []
+    for n in sizes(k.min_n, min(k.check_max_n, LARGE_MIN_N)):
+        for scalars in k.scalar_set_names:
+            where = f"{a.name} at n={n:,}, scalars={scalars}"
+            match = [c for c in cases if c.n == n and c.scalars == scalars and (a.name, EDGES_CLASS, 0) in c.picks]
+            if not match:
+                found.append(f"{where}: no case of the edges class")
+                continue
+            values = build_inputs(k, match[0])[a.name]
+            edges = _ordered(np.asarray(a.edges(*k.oracle_scalars(scalars)), np.float64))
+            offsets = _ordered(values)[:, None] - edges[None, :]
+            nearest = offsets[np.arange(len(values)), np.abs(offsets).argmin(axis=1)] if n else offsets
+            if (np.abs(nearest) > EDGE_STEPS).any():
+                found.append(f"{where}: a value more than {EDGE_STEPS} steps from every edge")
+            elif n >= _EDGES_FULL_FROM_N and not ((nearest == 0).any() and (nearest < 0).any()
+                                                    and (nearest > 0).any()):
+                found.append(f"{where}: no value on an edge, or none on one side")
+    return found
+
+
+def _edges_outcomes() -> Iterator[Outcome]:
+    """Check that the `edges` class places values on and next to the edges in every scalar set."""
+    found = _missing_edge_values(_edges_spec())
+    yield Outcome("edges (values)", not found,
+                  found[0] if found else f"within {EDGE_STEPS} steps of an edge, at every size and scalar set")
+
+
 def _times_spec(factor) -> Kernel:
     """Build a spec whose output has `factor` elements per element of input.
 
@@ -393,7 +601,8 @@ def _outcomes(speed: bool) -> list[Outcome]:
     with ThreadPoolExecutor(max_workers=len(groups)) as pool:
         futures = [pool.submit(_run_steps, steps) for steps in groups]
         # Neither builds a library: they read specs and make inputs.
-        unbuilt = [*_drawn_outcomes(), *_times_outcomes()]
+        unbuilt = [*_drawn_outcomes(), *_unprepared_outcomes(), *_times_outcomes(), *_exact_sum_outcomes(),
+                   *_edges_outcomes()]
         fixtures = [outcome for future in futures for step in future.result() for outcome in step]
     return fixtures + unbuilt + list(_placement_outcomes()) + _slow(speed)
 

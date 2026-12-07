@@ -28,7 +28,7 @@ from typing import Callable, Iterator
 
 import numpy as np
 
-from hotkernels.hooks import ON_ARM64
+from hotkernels.hooks import HAS_INPLACE_LOOPS, ON_ARM64
 from judge import cases as judge_cases
 from judge.spec import DEFAULT_SCALARS, Kernel, load_spec, np_dtype
 
@@ -4847,7 +4847,9 @@ def histogram_cases() -> Iterator[Case]:
         for _, _, label, maker in value_arrays("f64", sizes):
             yield Case("histogram", f"np.histogram(x, {bins}, ({lo!r}, {hi!r})) {label}", partial(_made, maker),
                        lambda x, bins=bins, lo=lo, hi=hi: np.histogram(x, bins, (lo, hi)), kernel)
-    finite = ("random", "equal", "asc", "desc", "ties", "zeros", "denormal")
+    # The classes whose values are all finite: random, sorted, repeated or
+    # tiny data, and whole numbers small enough that every sum is exact.
+    finite = ("random", "equal", "asc", "desc", "ties", "zeros", "denormal", "exact_sum")
     for n in FEW_SIZES:
         for cls in judge_cases.classes("f64")[0]:
             # Without a range NumPy uses the data's minimum and maximum. It
@@ -6280,11 +6282,11 @@ def interp_cases() -> Iterator[Case]:
         ("np.interp(x[:0], xp, fp)", lambda x, xp, fp: np.interp(x[:0], xp, fp), None),
         ("np.interp(x, xp, fp[:-1])", lambda x, xp, fp: np.interp(x, xp, fp[:-1]), None),
         ("np.interp(x, xp[:0], fp[:0])", lambda x, xp, fp: np.interp(x, xp[:0], fp[:0]), None),
-        ("np.interp(x, xp, fp.astype(np.float32))", lambda x, xp, fp: np.interp(x, xp, fp.astype(np.float32)), None),
+        ("np.interp(x, xp, fp.astype(np.float32))", lambda x, xp, fp: np.interp(x, xp, fp.astype(np.float32)), kernel),
         ("np.interp(x, xp, fp.astype(np.complex128))", lambda x, xp, fp: np.interp(x, xp, fp.astype(np.complex128)), None),
-        ("np.interp(x, xp.astype(np.float32), fp)", lambda x, xp, fp: np.interp(x, xp.astype(np.float32), fp), None),
-        ("np.interp(x.astype(np.float32), xp, fp)", lambda x, xp, fp: np.interp(x.astype(np.float32), xp, fp), None),
-        ("np.interp(x.astype(np.int64), xp, fp)", lambda x, xp, fp: np.interp(x.astype(np.int64), xp, fp), None),
+        ("np.interp(x, xp.astype(np.float32), fp)", lambda x, xp, fp: np.interp(x, xp.astype(np.float32), fp), kernel),
+        ("np.interp(x.astype(np.float32), xp, fp)", lambda x, xp, fp: np.interp(x.astype(np.float32), xp, fp), kernel),
+        ("np.interp(x.astype(np.int64), xp, fp)", lambda x, xp, fp: np.interp(x.astype(np.int64), xp, fp), kernel),
         ("np.interp(x, xp, xp)", lambda x, xp, fp: np.interp(x, xp, xp), kernel),
         ("np.interp(xp, xp, fp)", lambda x, xp, fp: np.interp(xp, xp, fp), kernel),
     )
@@ -6307,6 +6309,194 @@ def interp_cases() -> Iterator[Case]:
                                variant.build(_table(size)) if which == "xp" else _table(size),
                                variant.build(values("f64", size, arg="fp")) if which == "fp" else values("f64", size, arg="fp")),
                            np.interp, expect)
+
+    yield from _interp_type_cases()
+
+
+# Element types of np.interp's arguments that the binding converts to float64,
+# as NumPy's own np.interp does, and gives to the kernel: every integer type
+# and the floats narrower than float64.
+INTERP_CONVERTED_TYPES = (np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64,
+                          np.float16, np.float32)
+# Element types np.interp is left to NumPy with, for every argument: booleans,
+# long doubles (on ARM64 macOS the same width as float64, still a type of its
+# own) and objects. Complex values are tried as `fp` only, the one argument
+# NumPy accepts them for.
+INTERP_LEFT_TYPES = (np.bool_, np.longdouble, object)
+# (sample points, queries) the element types are tried at: one point; two, the
+# least with a segment; groups of 16 and 64 queries with a leftover; and more
+# points than queries, which still has few enough per query to be taken.
+INTERP_TYPE_SHAPES = ((1, 17), (2, 65), (17, 1000), (ORDINARY_N, 63), (4097, 1000))
+# Largest magnitude of an integer the typed interp cases draw: the range of the
+# narrowest type that holds it, so that every value of the type can appear.
+INTERP_INT_SPAN = 1 << 20
+# Lowest power of two from which an int64 has neighbours float64 cannot tell
+# apart: from 2^53, some converted values round to the same float64.
+FLOAT64_EXACT_INT_LIMIT = 1 << 53
+
+
+def _interp_integers(dtype: type, count: int, arg: str, sort: bool) -> np.ndarray:
+    """Draw integers of one type across as much of its range as INTERP_INT_SPAN allows.
+
+    Args:
+        dtype: An integer NumPy type.
+        count: Number of integers.
+        arg: Argument name, which gives each argument data of its own.
+        sort: True for sample points, which are sorted.
+
+    Returns:
+        A contiguous one-dimensional array of `dtype`.
+    """
+    info = np.iinfo(dtype)
+    low, high = max(int(info.min), -INTERP_INT_SPAN), min(int(info.max), INTERP_INT_SPAN)
+    drawn = np.random.default_rng([SEED, count, sum(map(ord, arg))]).integers(low, high, count, endpoint=True)
+    return (np.sort(drawn) if sort else drawn).astype(dtype)
+
+
+def _interp_typed(dtype: type, arg: str, count: int, cls: str, points: np.ndarray | None) -> np.ndarray:
+    """Build one argument of a typed interp case.
+
+    Args:
+        dtype: Element type of the argument: an integer type or a float type.
+        arg: Which argument: "x", "xp" or "fp".
+        count: Element count.
+        cls: Value class of a float argument; ignored for an integer one.
+        points: For "x" of the class "hits", the sample points to draw from.
+
+    Returns:
+        A contiguous one-dimensional array of `dtype`; sample points sorted.
+    """
+    if points is not None and cls == "hits":
+        return _hits(points.astype(dtype), count)
+    if np.issubdtype(dtype, np.integer):
+        return _interp_integers(dtype, count, arg, sort=arg == "xp")
+    # Values beyond the narrower float's range become infinities, as intended
+    # for the extreme classes; the cast's warning about it is not a failure.
+    with np.errstate(over="ignore"):
+        made = values("f64", count, cls, arg=arg).astype(dtype)
+    return np.sort(made) if arg == "xp" else made
+
+
+def _interp_typed_arguments(n: int, count: int, types: tuple, classes: tuple) -> tuple:
+    """Build the queries, sample points and values of an interp case with given element types.
+
+    Args:
+        n: Number of sample points.
+        count: Number of queries.
+        types: Element types of (x, xp, fp).
+        classes: Value classes of (x, xp, fp) for the float ones; "hits" for
+            queries drawn from the sample points.
+
+    Returns:
+        (x, xp, fp).
+    """
+    xp = _interp_typed(types[1], "xp", n, classes[1], None)
+    x = _interp_typed(types[0], "x", count, classes[0], xp)
+    return x, xp, _interp_typed(types[2], "fp", n, classes[2], None)
+
+
+def _interp_beyond_exact(n: int, count: int, dtype: type) -> tuple:
+    """Build an interp call whose integer sample points and queries are beyond 2^53.
+
+    Consecutive integers there convert to the same float64, so the converted
+    sample points have ties, and queries on them are exact hits.
+
+    Args:
+        n: Number of sample points.
+        count: Number of queries.
+        dtype: np.int64 or np.uint64.
+
+    Returns:
+        (x, xp, fp): x and xp of `dtype`, fp float32.
+    """
+    start = np.iinfo(dtype).max - 4 * n if dtype == np.uint64 else FLOAT64_EXACT_INT_LIMIT * 3
+    xp = (np.arange(n, dtype=np.uint64) * 3 + np.uint64(start)).astype(dtype)
+    x = _hits(xp, count)
+    fp = values("f64", n, arg="fp").astype(np.float32)
+    return x, xp, fp
+
+
+def _interp_float_nan_points(n: int, count: int, position: int) -> tuple:
+    """Build an interp call of float32 sample points with a NaN at `position`, int32 queries and float32 values."""
+    x, xp, fp = _interp_typed_arguments(n, count, (np.int32, np.float32, np.float32), ("random",) * 3)
+    xp[position] = np.nan
+    return x, xp, fp
+
+
+def _interp_type_cases() -> Iterator[Case]:
+    """Yield the cases of `interp` whose arguments are not all float64.
+
+    The binding converts integers, float16 and float32 to float64 as NumPy
+    does and gives the call to the kernel; other types, and arrays it could
+    not hand the kernel as they stand, go to NumPy.
+    """
+    kernel = "interp_f64"
+    f64 = np.float64
+    arguments = ("x", "xp", "fp")
+    for n, count in INTERP_TYPE_SHAPES:
+        expect = kernel if _interp_takes(n, count) else None
+        # Each argument converted alone, the other two float64.
+        for dtype in INTERP_CONVERTED_TYPES:
+            for which, arg in enumerate(arguments):
+                types = tuple(dtype if i == which else f64 for i in range(len(arguments)))
+                yield Case("interp", f"np.interp(x, xp, fp) {arg} {np.dtype(dtype).name} n={n} queries={count}",
+                           partial(_interp_typed_arguments, n, count, types, ("random",) * 3), np.interp, expect)
+        # The shape of a resampling call: integer positions, float32 values,
+        # queries that fall between the points or on them.
+        for position_type in (np.int64, np.int32, np.uint8, np.uint32):
+            for x_class in ("random", "hits"):
+                types = (position_type, position_type, np.float32)
+                name = np.dtype(position_type).name
+                yield Case("interp", f"np.interp(x, xp, fp) x and xp {name}, fp float32 n={n} queries={count} x={x_class}",
+                           partial(_interp_typed_arguments, n, count, types, (x_class, "random", "random")), np.interp, expect)
+        # Float32 queries and values with NaNs and infinities, float32 points
+        # with ties and infinities.
+        for classes in (("nan_some", "random", "random"), ("nan_all", "random", "nan_some"), ("inf_mix", "inf_mix", "inf_mix"),
+                        ("hits", "ties", "extremes"), ("zeros", "zeros", "random")):
+            yield Case("interp", f"np.interp(x, xp, fp) float32 n={n} queries={count} x={classes[0]} xp={classes[1]} fp={classes[2]}",
+                       partial(_interp_typed_arguments, n, count, (np.float32,) * 3, classes), np.interp, expect)
+        yield Case("interp", f"np.interp(x, xp, fp) float16 n={n} queries={count} x=nan_some",
+                   partial(_interp_typed_arguments, n, count, (np.float16,) * 3, ("nan_some", "random", "random")), np.interp, expect)
+        for dtype in (np.int64, np.uint64):
+            yield Case("interp", f"np.interp(x, xp, fp) {np.dtype(dtype).name} beyond 2^53 n={n} queries={count}",
+                       partial(_interp_beyond_exact, n, count, dtype), np.interp, expect)
+
+    n, count = ORDINARY_N, SPELLING_NEEDLES
+    for position in (0, n // 2, n - 1):
+        yield Case("interp", f"np.interp(x, xp, fp) float32 xp has a NaN at {position} n={n} queries={count}",
+                   partial(_interp_float_nan_points, n, count, position), np.interp, None)
+
+    # Element types, layouts and wrappers left to NumPy.
+    issue_shape = partial(_interp_typed_arguments, n, count, (np.int64, np.int64, np.float32), ("random",) * 3)
+    for dtype in INTERP_LEFT_TYPES:
+        for which, arg in enumerate(arguments):
+            def call(x, xp, fp, dtype=dtype, which=which):
+                """Call np.interp with one argument converted to a type left to NumPy."""
+                given = [x, xp, fp]
+                given[which] = given[which].astype(dtype)
+                return np.interp(*given)
+            yield Case("interp", f"np.interp(x, xp, fp) {arg} {np.dtype(dtype).name}, others int64 and float32 n={n} queries={count}",
+                       issue_shape, call, None)
+    left = (
+        ("fp.astype(np.complex64)", lambda x, xp, fp: np.interp(x, xp, fp.astype(np.complex64))),
+        ("x byte-swapped", lambda x, xp, fp: np.interp(x.astype(x.dtype.newbyteorder()), xp, fp)),
+        ("xp byte-swapped", lambda x, xp, fp: np.interp(x, xp.astype(xp.dtype.newbyteorder()), fp)),
+        ("fp byte-swapped", lambda x, xp, fp: np.interp(x, xp, fp.astype(fp.dtype.newbyteorder()))),
+        ("x[::2]", lambda x, xp, fp: np.interp(x[::2], xp, fp)),
+        ("xp[::2], fp[::2]", lambda x, xp, fp: np.interp(x, xp[::2], fp[::2])),
+        ("x[0], a zero-dimensional int64", lambda x, xp, fp: np.interp(x[0], xp, fp)),
+        ("x as a list of ints", lambda x, xp, fp: np.interp(x.tolist(), xp, fp)),
+        ("xp as a list of ints", lambda x, xp, fp: np.interp(x, xp.tolist(), fp)),
+        ("left=0.0", lambda x, xp, fp: np.interp(x, xp, fp, left=0.0)),
+        ("period=7", lambda x, xp, fp: np.interp(x, xp, fp, period=7)),
+    )
+    for text, call in left:
+        yield Case("interp", f"np.interp(x, xp, fp) int64 x and xp, float32 fp, {text} n={n} queries={count}",
+                   issue_shape, call, None)
+    # Too many points per query: the conversion would cost more than the
+    # kernel saves.
+    yield Case("interp", "np.interp(x, xp, fp) int64 x and xp, float32 fp n=4097 queries=1",
+               partial(_interp_typed_arguments, 4097, 1, (np.int64, np.int64, np.float32), ("random",) * 3), np.interp, None)
 
 
 # ------------------------------------------------------------------- where
@@ -8610,8 +8800,9 @@ def unique_cases() -> Iterator[Case]:
 # ---------------------------------------------------------------- inplace
 
 # The binding's loops for adds, subtracts, multiplies and divides whose
-# output is their first input, on ARM64 (hook_loop.c), by operation and
-# element type. Elsewhere they are not built and every call is NumPy's.
+# output is their first input, on ARM64 and x86-64 (hook_loop.c), by
+# operation and element type. Elsewhere they are not built and every call is
+# NumPy's.
 INPLACE_KERNELS = {
     ("add", "f64"): "add_inplace_f64", ("subtract", "f64"): "subtract_inplace_f64",
     ("add", "f32"): "add_inplace_f32", ("subtract", "f32"): "subtract_inplace_f32",
@@ -8723,7 +8914,7 @@ def _inplace_expect(operation: str, dtype: str, n: int) -> str | None:
         type the operation's loops do not take, or when the array has fewer
         elements than the type's INPLACE_MIN_N.
     """
-    if not ON_ARM64 or dtype not in INPLACE_TYPES[operation] or n < INPLACE_MIN_N[dtype]:
+    if not HAS_INPLACE_LOOPS or dtype not in INPLACE_TYPES[operation] or n < INPLACE_MIN_N[dtype]:
         return None
     return INPLACE_KERNELS[operation, dtype]
 

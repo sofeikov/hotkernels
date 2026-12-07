@@ -152,7 +152,7 @@ Astropy 8.0.3 on a small survey: sigma-clipped and biweight statistics of four i
 | Median and quantiles | 32.8% of `astropy_timeseries`, 6.8% of `pandas_sales` | Yes, with a kernel: [#220](https://github.com/sofeikov/hotkernels/issues/220) |
 | Random draws | 22% of `particle_filter` | Only with a hook into `numpy.random` and an exact stream: [#223](https://github.com/sofeikov/hotkernels/issues/223) |
 | The FFT | about 24% of `astropy_timeseries` | Not bit-identically: [#227](https://github.com/sofeikov/hotkernels/issues/227) |
-| The C library's `atan2` | 9.5% of `skimage_pipeline`, 7.3% of `particle_filter` | Yes, as `hypot` was: [#221](https://github.com/sofeikov/hotkernels/issues/221) |
+| The C library's `atan2` | 9.5% of `skimage_pipeline`, 7.3% of `particle_filter` | Only exactly, by reproducing the library, as the unmerged `hypot` kernels did: [#221](https://github.com/sofeikov/hotkernels/issues/221) |
 | Sorting with the default kind | about 10% of `pandas_sales` | Yes, if the stable kernel may answer: [#207](https://github.com/sofeikov/hotkernels/issues/207) |
 | A hooked call with an argument it will not convert, or a shape its kernel is slow at | `searchsorted` from `pd.cut`, 9.0% of `pandas_sales` | Yes: [#225](https://github.com/sofeikov/hotkernels/issues/225) |
 | Gathering by index | 6.5% of `skimage_pipeline`, about 4% of `particle_filter` | Yes: [#224](https://github.com/sofeikov/hotkernels/issues/224), served since by a loop of the binding's for `a[idx]` and `np.take`, not `np.take_along_axis` ([gather-design.md](gather-design.md)) |

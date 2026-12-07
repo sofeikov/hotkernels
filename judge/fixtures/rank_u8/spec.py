@@ -1,4 +1,9 @@
-"""Fixture kernel: tests the judge on an input whose length is a scalar argument."""
+"""Fixture kernel: tests the judge on an input whose length is a scalar argument.
+
+It also tests an input that a caller may pass outside the kernel's domain:
+`a` is sorted, which makes the count below a search (`np.searchsorted(a, v)`),
+and it is tried unsorted as well, for memory safety only.
+"""
 import numpy as np
 
 from judge.spec import In, Kernel, Out, Scalar, ScalarSet, Size
@@ -17,7 +22,7 @@ CHECK_MAX_N = 1025
 
 
 def oracle(a, v, needles):
-    """For each needle, how many elements of `a` are smaller than it."""
+    """For each needle, how many elements of `a` are smaller than it: on sorted `a`, where it would be inserted."""
     return (a[None, :] < v[:, None]).sum(axis=1)
 
 
@@ -25,7 +30,10 @@ KERNEL = Kernel(
     name="rank_u8",
     returns="void",
     args=[
-        In("a", "u8"),
+        # Sorted, as a search needs, and also tried as generated: the selftest
+        # has a variant that is right on sorted data and reads past the end
+        # of `a` on some unsorted data.
+        In("a", "u8", prepare=np.sort, unprepared=True),
         # Needles drawn from the array as well: the selftest checks that the
         # judge generates them at every size and in every scalar set.
         In("v", "u8", len="needles", draws_from="a"),

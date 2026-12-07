@@ -201,7 +201,7 @@ These kernels were first written with one length for the sorted array and the ne
 :::
 
 ::: note The search on float32
-`searchsorted_f32` and `searchsorted_right_f32` are the same two searches for a sorted float32 array and float32 needles, with NumPy's ordering of floats. NumPy's float32 search is as slow as its float64 one, so the gain is the float64 kernels': on an Apple M1 Pro about 11x faster than NumPy from Python with a million needles against a million elements, and 32x against 1,000 elements. On ARM64 the needles are swept in blocks at every length, four to a vector register with 32-bit positions; the first three steps need no gather, the last three are a count over eight elements, and while the array is in the cache a sweep takes two steps. On x86-64 they ship as their C.
+`searchsorted_f32` and `searchsorted_right_f32` are the same two searches for a sorted float32 array and float32 needles, with NumPy's ordering of floats. NumPy's float32 search is as slow as its float64 one, so the gain is the float64 kernels': on an Apple M1 Pro about 11x faster than NumPy from Python with a million needles against a million elements, and 32x against 1,000 elements. On ARM64 the needles are swept in blocks at every length, four to a vector register with 32-bit positions; the first three steps need no gather, the last three are a count over eight elements, and while the array is in the cache a sweep takes two steps. On x86-64 the float64 kernels' design is kept with 32-bit positions, eight searches to a `vgatherdps`, and the same first three steps without a gather: on an Intel Core i5-14600KF 7.7x faster than NumPy from Python with a million needles against a million elements, and 39x against 1,000 elements.
 :::
 
 ::: note The search on int64

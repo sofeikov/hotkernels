@@ -117,9 +117,12 @@ The first real kernels needed more than the two fixtures do. Each addition below
 | `In("a", "f64", prepare=np.sort)` | A function applied to every generated input, for kernels defined only on some inputs. Timing inputs that a distribution supplies do not pass through it | `searchsorted` and `interp` (sorted data); `cumfmax_f64`, `fmax_reduce_f64` and their siblings `cummax_f64`, `fmin_reduce_f64`, `maximum_reduce_f64`, `minimum_reduce_f64`, `fmax_reduce_f32` and `fmin_reduce_f32` (no `-0.0` where a zero is the result: a domain that leaves out the inputs the binding sends to NumPy, where NumPy's builds disagree) |
 | `In("test", "i64", len=8, classes={"padded_3": fn})` | Value classes of one argument alone, tried next to the ones every argument of its type gets, for inputs a caller sends that the general classes do not produce. Each function takes the argument's default random array and returns the array to use. They are checked like any plain class, pairings included, and are not timed | `isin_i64` (test values padded by repeating the first, as the binding pads them) |
 | `In("v", "f64", len="needles", draws_from="a")` | One more value class, `from_a`, whose elements are elements of `a` as the kernel receives it. Tried with `a` random and with `a` holding repeated values at every size and in every scalar set. See [Values drawn from another argument](#values-drawn-from-another-argument) | `searchsorted` (needles equal to elements, at every path), `interp` (queries on sample points) |
+| `In("a", "f64", prepare=np.sort, unprepared=True)` | The input is also tried without `prepare`, in cases that check memory safety and the calling convention and do not compare the result. A function in place of `True` is applied instead of `prepare`. See [Inputs outside the domain](#inputs-outside-the-domain) | `searchsorted` (arrays that are not sorted), `interp` (sample points that are not increasing, without NaN) |
 | `InOut("x", "f64")` | A buffer the kernel modifies in place. It starts as an input and is compared in full with the oracle's result | masked assignment |
 | `Kernel(numpy=fn)` | What is timed as NumPy when that is not the oracle. An in-place oracle has to copy its input; the statement a user writes does not | masked assignment |
 | `mode={"tolerance_ulp": 4, "scale": fn}` | A tolerance measured at a magnitude the spec computes from the inputs, instead of at the size of the result. See [Comparison](#comparison) | float `cumsum` |
+| `mode={..., "exact_on": ["exact_sum"]}` | Value classes on which a tolerance kernel is compared exactly all the same, because on that data any order of its arithmetic gives NumPy's bits. They are tried at every size. See [Exact data for a tolerance](#exact-data-for-a-tolerance) | float `cumsum` (whole numbers whose every sum is exact) |
+| `In("x", "f64", edges=fn)` | One more value class, `edges`, whose elements lie on and a few steps either side of the values `fn` computes from the scalars. See [Values at the scalars' edges](#values-at-the-scalars-edges) | `histogram` (bin edges), `clip` (bounds) |
 | `Kernel(check_max_n=65537)` | Caps the sizes used for correctness, for an oracle too slow to run on millions of elements per case. Timing still uses the full sweep | `interp` |
 | No `arm64/kernel.s` | The kernel is its naive C. `check` verifies the C against NumPy and `run` reports C against NumPy | every kernel before its assembly exists, and kernels shipped as C |
 
@@ -200,6 +203,43 @@ Why a keyword and not a function in `classes`: those functions take the argument
 
 What it does not give: a needle equal to `a[p - 1]` when the array has no repeated values comes up only by chance, at about one needle in `n`. The first step of a search is checked on ties through the `ties` source, not through random data.
 
+### Inputs outside the domain
+
+`prepare` keeps a kernel's inputs inside the domain where its answer is defined: `np.sort` for a search. Some callers leave that domain with nothing to stop them. NumPy documents `np.searchsorted` and `np.interp` for sorted input and does not check it, and neither does the binding, since a check would cost a pass over the array on every call ([two-sizes-design.md](two-sizes-design.md#inputs-outside-the-kernels-contracts)). On an unsorted array the result is meaningless, NumPy's included, but the kernel must still stay inside its buffers. The judge used to run these kernels on sorted data only, so that was held by construction and by a one-off run outside it ([issue 40](https://github.com/sofeikov/kernel-arena/issues/40)).
+
+A spec says that an input is also to be tried without its `prepare`:
+
+```python
+args=[In("a", "f64", prepare=np.sort, unprepared=True), In("v", "f64", len="needles", draws_from="a"), ...]
+```
+
+- **`True` passes the generated data as it is. A function is applied in place of `prepare`**, for the part of the domain the binding does enforce. `interp_f64` declares `unprepared=_without_nan`: its sample points are left in the order they were generated, with their NaNs replaced, because the binding reads them for NaN and sends such a call to NumPy, and a kernel never sees one.
+- **The cases come after the fixed ones and before the fresh ones**, and name the argument: `n=16 arr=end seed=1 unprepared=a a=desc v=random`. `--case` reruns one, as any other.
+- **Sizes:** every size up to 17, and every power of two from 32 to about four million with one less and one more; above 65,536 only the two neighbours, one below the power and one above it. These are the sizes where the search kernels change path: 16, 64, 65,536, 262,144, 524,288 and 1,048,576 elements. `check_max_n` does not apply, because what it spares, the oracle, is not run.
+- **In every scalar set**, so with every needle count the spec lists.
+- **Values:** every plain value class of the argument's type up to 65,536 elements, random above. Each class is tried twice: with the other arguments random, and with every argument that draws from this one taking its drawn class (`v=from_a`), so that some needles equal elements of the unsorted array.
+- **One memory arrangement per case,** alternating between `end` and `start`, so each kind of overrun meets a guard page.
+- **What is checked:** a read or write outside a buffer faults, a write to an input faults, the registers the kernel must preserve are compared as in every case, and an output that reports how much of it was used (`used="return"`) must report no more than its capacity and, unless it is scratch, leave the rest untouched. The output's values and the return value are not compared, and the oracle is not called.
+- **`naive.c` runs them too.** A reference that faults on an unsorted array fails as `reference`, as for any other case.
+- **Fresh cases do not include them.** The fixed ones are enough to reach every path at every boundary, and the fresh cases' job, a kernel fitted to the fixed cases, does not arise for a result nobody compares.
+
+Where it is used:
+
+| Kernel | Unprepared | Cases added | Time they take |
+|---|---|---|---|
+| `searchsorted_f64`, `searchsorted_right_f64` | `a`, as generated | 15,576 each | 2.3 s (`searchsorted_f64`) |
+| `searchsorted_f32`, `searchsorted_right_f32` | `a`, as generated | 32,450 each (25 scalar sets) | 3.6 s (`searchsorted_f32`) |
+| `searchsorted_i64`, `searchsorted_right_i64` | `a`, as generated | 10,592 each | |
+| `interp_f64` | `xp`, as generated with its NaNs replaced by zero | 11,466 | 3.6 s |
+
+The times were taken with one value class fewer for the float kernels (14,304, 29,800 and 10,530 cases), before [`exact_sum`](#exact-data-for-a-tolerance), and are those of the process that runs the kernel, on the Apple M1 Pro with a load average of 50 to 60 from other jobs; the reference runs the same cases at the same time in a process of its own. Under that load, `judge check searchsorted_f64` took 28.3 s with them and 30.2 s on `main` without them, which is to say the difference was lost in the noise.
+
+An input whose domain the binding enforces needs none of this. The specs of `cumfmax_f64` and of the maximum and minimum reductions also have a `prepare`, which leaves out a negative zero where a zero is the result; the binding sends exactly those calls to NumPy, so no kernel meets that input.
+
+Why the judge's cases and not a separate test: the one-off run that came before this checked the kernels as they were then, and nothing ran it again when a kernel changed. A case of the judge runs on every `check`, against every kernel that declares the input, with the guard pages, the read-only inputs and the register check the judge already has. Why a field of the case and not a value class: a value class says how data is made, and the unprepared runs need every class of the type made without the last step, and must also tell the worker not to compare. That is a second axis, as the scalar set is.
+
+What it does not give: a statement about the result. An unsorted array gives NumPy one meaningless answer and the kernel another, and nothing here compares them. And only an argument the spec declares is tried: an input whose domain is narrower than what callers can send, and whose spec says nothing, is still tried inside its domain alone.
+
 ### Scalar sets
 
 A scalar often chooses a path through the kernel. `clip` takes a two-operation path unless a bound is a zero of the wrong sign, and `histogram` trusts its first bin estimate only when the bin count and range pass a check at entry. A kernel tested with one value of its scalars is tested on one of those paths. The first version of the judge did that, and it hid two things in `clip` that were found by other means: the reference disagrees with NumPy for reversed and NaN bounds, and the kernel is fast for some bounds only.
@@ -228,7 +268,33 @@ KERNEL = Kernel(
 - **The reference is checked on every set too.** A `naive.c` that disagrees with NumPy for a listed combination fails as `reference`, which is how a wrong reference for some bounds would now be caught, provided the combination is listed.
 - **`timed=True`** adds a full timing sweep with that set, reported as its own table (`random, scalars=zero_lo`) and included in the overall figure. `compare` times it as well, so an edit that helps one set of scalars and hurts another shows both. Each timed set adds about half a minute to `run` and `compare`, so they should be few. The timing loop takes the scalars as arguments; they are not compiled into it.
 
-What this does not give: a combination nobody listed is still untested, and the array data does not follow the scalars. `histogram` is checked with sixteen bin counts and ranges, but the judge's data is random and seldom lands within rounding distance of a bin edge, which is where a histogram goes wrong. Evidence about edges still comes from a differential test outside the judge.
+What this does not give: a combination nobody listed is still untested. The array data used not to follow the scalars either; the next section is what does that.
+
+### Values at the scalars' edges
+
+A scalar chooses where the answer changes, not only which path computes it. `histogram` counts an element in one bin or the next by where it sits against a bin edge, and `clip` keeps an element or replaces it by where it sits against a bound. The judge's data is random and seldom lands within rounding distance of an edge: `histogram` was checked with sixteen bin counts and ranges and almost never had an element on one, and its two ranges at the top and bottom of float64 had no element inside them at all, apart from the largest magnitude on the outer edge. A review placed values on and within four steps of every edge outside the judge ([issue 11](https://github.com/sofeikov/kernel-arena/issues/11)). The judge now does it:
+
+```python
+args=[In("x", "f64", edges=bin_edges), Out("counts", "i64", capacity="nbins"), Size("n"), ...]
+
+def bin_edges(nbins, lo, hi):
+    return np.histogram_bin_edges(np.empty(0), bins=nbins, range=(lo, hi))
+```
+
+- **`edges` is a function over the scalars**, which it receives as the oracle does, and returns the values where the answer changes. For `clip` that is the two bounds; for `histogram` the edges NumPy computes, so that the data is placed where NumPy's own rule for an element on an edge decides.
+- **It gives the argument one more value class, `edges`** (`x=edges`). Each element is an edge chosen at random, rounded to the argument's type and moved by a whole number of floating-point steps from -4 to 4, so one element in nine sits on an edge exactly and the rest on either side of one. A step up from the largest finite value is an infinity, which is the value next to it.
+- **It is tried in every scalar set**, since the class is made from the set's scalars: in the full sweep of the default set and the thinner sweep of every other, at every size up to 65,537, and in fresh cases. Above that, as for any class but `random`, it is not.
+- **Only for a floating-point argument of a kernel with scalars.** A step is a floating-point step; an integer kernel's thresholds are already reached by its classes of extremes and small values.
+- A selftest step builds a histogram spec with `edges` and confirms that in every scalar set, at every size up to 4,097, there is a case of the class, that every element lies within four steps of an edge, and that from 200 elements up some lie on an edge and some on each side of one. That includes the range that ends at the largest float64.
+
+| Kernel | Edges | Cases added |
+|---|---|---|
+| `histogram_f64` | Every bin edge, in each of its 16 scalar sets | 1,813 |
+| `clip_f64`, `clip_f32` | The two bounds, in each of their 12 scalar sets | 1,433 each |
+
+What it found, with an old kernel put back: the `histogram_f64` that review caught overflowing at the top of float64 ([Values at the scalars' edges](#values-at-the-scalars-edges) is what that review asked for). Its entry check compared two products that both overflow to infinity for a range near the largest float64, and passed for ranges where its proof does not hold. The kernel as it was before the fix (commit `54bd18fe`) passes all 65,533 cases of the judge on `main`, including the `top_of_range` set added since, because the only values in that range were the largest magnitude on its outer edge. With the `edges` class it fails at the 2,260th case, `n=4 arr=start seed=1 scalars=top_of_range x=edges`: an element counted in bin 764 that belongs to the next.
+
+What it does not give: a kernel's own thresholds that do not follow from the scalars. `histogram_f64` decides from the fractional part of a bin position whether its estimate needs checking (from 2<sup>-12</sup> of a bin), and a value placed at that distance from an edge is many steps from it. And the scalar sets are still only the ones listed: a combination nobody wrote down, such as a range near the top of float64 that is wider than the one listed, is still untested. Drawing further sets at random on every run is [issue 418](https://github.com/sofeikov/kernel-arena/issues/418).
 
 ### Why a Python file
 
@@ -270,11 +336,13 @@ Every case is generated from a fixed seed, so a failure can always be reproduced
   - random data
   - all elements equal
   - sorted ascending and descending
-  - floating point: NaN, both infinities, both signed zeros, denormals
+  - floating point: NaN, both infinities, both signed zeros, denormals, and whole numbers whose every sum is exact (see [Exact data for a tolerance](#exact-data-for-a-tolerance))
+  - for an argument with `edges`: values on and next to the values where the scalars change the answer (see [Values at the scalars' edges](#values-at-the-scalars-edges))
   - integers: the minimum and maximum values
 - **Positions.** For sizes up to 65, the interesting element (the maximum, a NaN, a single negative zero, the only `True` in a mask) is placed at every possible index in turn. This catches a kernel that is right except in one lane of one vector. At larger sizes it is placed at the start, the middle and the end, which is what reaches code that only runs once a kernel is well into an array: `clip` with a zero lower bound redoes a chunk when it meets a negative zero among ordinary values, and nothing but a single one far into the array gets it there.
 - **Ties.** Duplicates of the winning value at several positions, since NumPy defines which one wins. For a search, needles equal to elements of the array, drawn from it at every size (see [Values drawn from another argument](#values-drawn-from-another-argument)).
 - **Alignment.** Each case runs with the buffers at several different offsets from an aligned address.
+- **Outside the domain.** An input that callers can send outside what `prepare` makes of it, such as an unsorted array to a search, is also tried without `prepare`, for memory safety and the calling convention only (see [Inputs outside the domain](#inputs-outside-the-domain)).
 - **Fresh random cases.** After the fixed cases, a batch generated from a new seed on every run. The seed is printed. This stops a kernel from passing by fitting the fixed cases.
 
 ### Memory safety
@@ -339,8 +407,35 @@ Assembly can corrupt its caller in ways that tests pass by luck. The judge calls
 
 - **Exact mode:** the output bytes must equal the oracle's bytes.
 - **Tolerance mode:** each value must be within the declared number of units in the last place. NaN and infinity must appear in exactly the same positions.
-- **Tolerance with a scale:** by default the unit in the last place is taken at the size of the value itself. That is wrong for a running sum: terms that cancel leave a small result carrying the rounding error of the large terms, and a reordered float `cumsum` then differs from NumPy's by millions of units of the result while being exactly as accurate. A spec can therefore supply a scale function with its tolerance, `mode={"tolerance_ulp": 4, "scale": fn}`, which returns per output element the magnitude the unit is taken at. For `cumsum` that is `(i + 1) * (|x[0]| + ... + |x[i]|)`, the standard bound on the error of adding in any order. The price is a weaker check where the bound is wide: for float32 beyond some tens of thousands of elements it no longer notices a single skipped element. Small sizes, where every length and alignment is tried, are not affected.
+- **Tolerance with a scale:** by default the unit in the last place is taken at the size of the value itself. That is wrong for a running sum: terms that cancel leave a small result carrying the rounding error of the large terms, and a reordered float `cumsum` then differs from NumPy's by millions of units of the result while being exactly as accurate. A spec can therefore supply a scale function with its tolerance, `mode={"tolerance_ulp": 4, "scale": fn}`, which returns per output element the magnitude the unit is taken at. For `cumsum` that is `(i + 1) * (|x[0]| + ... + |x[i]|)`, the standard bound on the error of adding in any order. The price is a weaker check where the bound is wide: for float32 from about 16,384 elements of random data it no longer notices a single skipped element. What closes that is the next item.
+- **Exact on exact data:** a tolerance spec can name value classes on which it is compared exactly all the same, `mode={"tolerance_ulp": 4, "scale": fn, "exact_on": ["exact_sum"]}`. See [Exact data for a tolerance](#exact-data-for-a-tolerance).
 - The return value is compared the same way as output buffers.
+
+### Exact data for a tolerance
+
+The tolerance of a running sum is as wide as the reordering it allows, and that grows with the position and the size of the terms. Fuzzing the kernels outside the judge showed how wide it gets for float32 ([issue 11](https://github.com/sofeikov/kernel-arena/issues/11)):
+
+| Elements | Allowed error at the last element | True value there | Passes with one element dropped from the sum |
+|---|---|---|---|
+| 1,024 | 0.25 | 7.3 | no |
+| 4,096 | 4 | 57.7 | no |
+| 16,384 | 64 | 22.2 | yes |
+| 1,048,576 | 262,144 | 761 | yes |
+
+An output frozen at the midpoint passed from 100,000 elements. Float64 rejects these at every size. The tolerance cannot be narrowed without rejecting correct kernels: the bound is what adding in another order can cost.
+
+The way out is data on which order costs nothing. A float type holds every whole number up to 2<sup>digits</sup> exactly, 2<sup>24</sup> for float32 and 2<sup>53</sup> for float64. If the elements are whole numbers whose magnitudes add up to no more than that, every sum of any of them, grouped and ordered in any way, is a whole number in that range, and every addition on the way is exact. Any order then gives the true sum, which is NumPy's to the bit.
+
+- **The `exact_sum` class** is that data, for every float argument: nonzero whole numbers of random sign, of magnitude at most 1,000 or 2<sup>digits</sup> / n, whichever is smaller. At four million elements float32 gets magnitudes up to 3. No element is zero, so leaving any one out changes the sum. A selftest step confirms the promise at every size the judge checks.
+- **A tolerance spec names the classes it is exact on**, `"exact_on": ["exact_sum"]` in its mode. A case is compared byte for byte when every floating-point input has one of them; in any other case the tolerance applies. A name that is not a value class of a floating-point input is refused when the cases are made.
+- **These classes are tried at every size.** Above 65,536 elements the sweep keeps one class per argument, `random`, since large arrays are slow to build; a class in `exact_on` is kept there too, in every scalar set. Those sizes are where the tolerance is widest.
+- **The spec declares it, not the judge.** Exactness on whole numbers is a property of the arithmetic: a sum has it, a mean (a division) or a product of many terms does not. The spec says what its kernel computes.
+
+`cumsum_f32` and `cumsum_f64` declare it. They are the only kernels with a tolerance. The class is a general one and so is tried on every float kernel, which costs each of them one more class at sizes up to 65,537, as any new class does, and gives the exact kernels whole-number data beyond the four values of `ties`.
+
+A fixture, `running_sum_f32`, has `cumsum_f32`'s spec and a broken variant that leaves the element at index n / 2 out of the sum above 65,536 elements. Without the exact cases it passes all 20,368 cases of the judge; with them it fails at the first size it is wrong at, `n=65537 arr=end seed=1 x=exact_sum`.
+
+What it does not give: a check of the rounding itself on data that rounds. The tolerance still decides on every other class, and a kernel that is a few units further from NumPy than it should be on random data, but exact on whole numbers, passes as before. The point is that a kernel which computes the wrong sum is caught at every size.
 
 ### Crashes
 
@@ -519,7 +614,13 @@ A fourth, `tally_u8`, covers [scalar sets](#scalar-sets). It counts elements by 
 
 A fifth, `rank_u8`, covers [a second length](#a-second-length). For each of a scalar number of needles it counts the elements of an array smaller than the needle. One broken variant reads a byte past the needles, which is caught only if that buffer is placed against the guard page by the scalar's value and not by `n`. The other handles the default number of needles whatever the scalar says.
 
+`rank_u8` also covers [inputs outside the domain](#inputs-outside-the-domain). Its array is sorted, which makes the count a search, and declared `unprepared=True`. A third broken variant is right on every sorted array and reads up to fifteen bytes past the end of an unsorted one: it skips blocks of sixteen while a block's last element is below the needle, and relies on the first of the last sixteen elements to stop it, which only order guarantees. Without the unprepared cases it passes all 18,376 others. A selftest step confirms that the fixture has an unprepared case at every size and in every scalar set, and that from sixteen elements up its random array reaches the kernel out of order, and sorted without the field.
+
 `rank_u8` also draws its needles from its array, and a selftest step confirms what [Values drawn from another argument](#values-drawn-from-another-argument) promises without running a kernel: at every size the fixture is checked at, in every scalar set, there is a case whose needles are all elements of the array as the kernel receives it, and the array holds repeated values.
+
+A sixth, `running_sum_f32`, covers [exact data for a tolerance](#exact-data-for-a-tolerance). It has `cumsum_f32`'s spec, tolerance and scale included, and adds two numbers left to right as NumPy does. Its broken variant leaves the element at index n / 2 out of the sum above 65,536 elements, where the float32 tolerance is wider than an element of random data. It passes every case but the exact ones, so it is caught only if the class the spec names in `exact_on` is tried at the large sizes and compared exactly there. A selftest step confirms that `exact_sum` keeps its promise for float32 and float64 at every size the judge checks and at the largest fresh size: nonzero whole numbers whose magnitudes add up to no more than 2<sup>digits</sup>.
+
+[Values at the scalars' edges](#values-at-the-scalars-edges) has no fixture of its own: a kernel wrong only near an edge needs a histogram's rule for edges in assembly, twice. A selftest step builds a histogram spec with `edges` and inspects the values the class gives it, as described in that section. `clip_f32`, `clip_f64` and `histogram_f64` are what run it against kernels.
 
 A capacity that is a multiple of `n` (`capacity=Times(3)`) has no fixture of its own: a selftest step builds a spec with one and confirms that the output is sized at that many elements per element at several sizes, and that a factor that is not a whole number of at least 1 is refused. The kernels that use it, the stable `argsort` kernels, are what run it against guard pages.
 
@@ -537,6 +638,8 @@ A capacity that is a multiple of `n` (`capacity=Times(3)`) has no fixture of its
 | Clears as many output elements as the default scalar value gives, when the case gives fewer | Memory safety, in a non-default scalar set |
 | Reads one byte past an input whose length is a scalar | Memory safety |
 | Handles the default number of elements of an input whose length is a scalar | Correctness, in a non-default scalar set |
+| Right on sorted input, and reads past the end of the array when it is not sorted | Memory safety, in a case without `prepare` |
+| Leaves one element out of a running sum at large sizes, within the tolerance on random data | Correctness, on data the spec compares exactly |
 | Overwrites a register it must preserve | Calling convention |
 | Uses a register the platform reserves (`x18` on ARM64) | Lint |
 | Uses an instruction outside the level (x86-64) | Lint |

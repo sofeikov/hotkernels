@@ -17,7 +17,7 @@ from typing import Callable, Iterator
 import numpy as np
 
 from .memory import ARRANGEMENTS
-from .spec import DEFAULT_SCALARS, SIZE_N, In, InOut, Kernel, drawn_class, element_count, np_dtype
+from .spec import DEFAULT_SCALARS, EDGES_CLASS, SIZE_N, In, InOut, Kernel, drawn_class, element_count, np_dtype
 
 # --- Which sizes are tested -------------------------------------------------
 
@@ -35,6 +35,25 @@ LARGE_MIN_N = 65536
 CROSS_PRODUCT_MAX_N = 4096
 # The field of a case description that names its scalar set.
 SCALARS_FIELD = "scalars"
+
+# --- Cases without `prepare` ------------------------------------------------
+
+# The field of a case description that names the argument passed without its
+# `prepare`: `unprepared=a`.
+UNPREPARED_FIELD = "unprepared"
+# Unprepared cases are tried at every size up to this, which covers the
+# leftover counts of a kernel that works in groups of up to sixteen ...
+UNPREPARED_SMALL_MAX_N = 17
+# ... and at each power of two from 2**5 to 2**MAX_POWER with one less and
+# one more, which covers the sizes where a kernel changes path (16, 64,
+# 65,536, 262,144, 524,288 and 1,048,576 for the search kernels on one
+# architecture or the other). Above LARGE_MIN_N only the two
+# neighbours are kept, as in the thinner sweep of a scalar set: one is below
+# such a size and one above it.
+UNPREPARED_MIN_POWER = 5
+# Unprepared cases alternate between these two arrangements: the buffers flush
+# against the guard page after them, then before them.
+UNPREPARED_ARRANGEMENTS = ARRANGEMENTS[:2]
 
 # --- Fresh random cases -----------------------------------------------------
 
@@ -58,8 +77,17 @@ SPIKE_VALUE = 10             # ... so one element at +/-10 clearly stands out
 BOOL_SPARSE_SHARE = 0.05     # share of True in "sparse"
 BOOL_DENSE_SHARE = 0.95      # share of True in "dense"
 EVEN_SHARE = 0.5             # a fair coin
+# The "exact_sum" class: whole numbers of at most this magnitude, or less where
+# the element count needs it. Large enough to vary, small enough that every
+# sum stays exact at the sizes the judge reaches (see _f_exact_sum).
+EXACT_SUM_MAX = 1000
+# The "edges" class: how many floating-point steps an element may lie from an
+# edge, either side. Rounding moves a computed bin position or comparison by
+# a step or two; four is the reach a review's fuzzer found enough.
+EDGE_STEPS = 4
 
 RANDOM = "random"
+EXACT_SUM = "exact_sum"
 # The class of each kind of data whose elements repeat one another, against
 # which a class drawn from that data is tried at every size: a needle equal to
 # an element inside a run of equal ones shows which side of the run a search
@@ -187,6 +215,32 @@ def _f_extremes(r):
     """The largest and smallest representable magnitudes, and zero."""
     info = np.finfo(r.dt)
     return r.rng.choice(np.array([info.max, -info.max, info.tiny, -info.tiny, 0.0], r.dt), r.n)
+
+
+@_value_class("f", EXACT_SUM)
+def _f_exact_sum(r):
+    """Nonzero whole numbers whose every sum is exactly representable.
+
+    A float type holds every whole number up to 2**digits exactly (2**24 for
+    float32, 2**53 for float64). The magnitudes here are at most that divided
+    by the element count, so the sum of any of the elements, taken in any
+    order and grouped in any way, is a whole number within that range, and
+    every addition on the way is exact. A sum, a running sum or a mean's
+    total is then the same to the bit whatever order a kernel adds in, which
+    is what lets a kernel with a tolerance be compared exactly on this data.
+    No element is zero, so leaving any one out changes the sum.
+
+    Raises:
+        ValueError: The element count exceeds 2**digits, where even ones and
+            minus ones could sum past the exact range.
+    """
+    digits = np.finfo(r.dt).nmant + 1
+    largest = min(EXACT_SUM_MAX, 2**digits // max(r.n, 1))
+    if largest < 1:
+        raise ValueError(f"exact_sum: {r.n} elements can sum past 2**{digits}")
+    magnitudes = r.rng.integers(1, largest, r.n, endpoint=True)
+    signs = np.where(r.rng.random(r.n) < EVEN_SHARE, 1, -1)
+    return (magnitudes * signs).astype(r.dt)
 
 
 @_value_class("f", "nan_at", positional=True)
@@ -374,8 +428,9 @@ def arg_classes(arg: In | InOut) -> tuple[list[str], list[str]]:
 
     Returns:
         The classes of the argument's type, with the classes the spec gives
-        this argument alone after the plain ones, and last the class drawn
-        from another argument when it has `draws_from`.
+        this argument alone after the plain ones, then EDGES_CLASS when it
+        has `edges`, and last the class drawn from another argument when it
+        has `draws_from`.
 
     Raises:
         ValueError: If one of the argument's own classes has the name of a
@@ -383,6 +438,8 @@ def arg_classes(arg: In | InOut) -> tuple[list[str], list[str]]:
     """
     plain, positional = classes(arg.dtype)
     own = list(arg.classes or {})
+    if arg.edges is not None:
+        own.append(EDGES_CLASS)
     if drawn_class(arg):
         own.append(drawn_class(arg))
     clash = sorted(set(own) & set(plain + positional))
@@ -447,16 +504,23 @@ class Case:
     picks: tuple[tuple[str, str, int], ...]
     # Which of the kernel's scalar sets supplies the scalar arguments.
     scalars: str = DEFAULT_SCALARS
+    # Name of the input argument passed without its `prepare`, or None. Such a
+    # case checks memory safety and the calling convention, and its result is
+    # not compared with the oracle.
+    unprepared: str | None = None
 
     def __str__(self) -> str:
         """Format as the text the judge prints and `--case` accepts.
 
-        The scalar set is left out when it is the default one, so a kernel
-        without scalar sets prints exactly what it always did.
+        The scalar set is left out when it is the default one, and the
+        unprepared argument when there is none, so a kernel without either
+        prints exactly what it always did.
         """
         parts = [f"n={self.n}", f"arr={self.arr}", f"seed={self.seed}"]
         if self.scalars != DEFAULT_SCALARS:
             parts.append(f"{SCALARS_FIELD}={self.scalars}")
+        if self.unprepared:
+            parts.append(f"{UNPREPARED_FIELD}={self.unprepared}")
         for arg, cls, p in self.picks:
             parts.append(f"{arg}={cls}@{p}" if cls in POSITIONAL else f"{arg}={cls}")
         return " ".join(parts)
@@ -467,11 +531,12 @@ class Case:
         fields = dict(part.split("=", 1) for part in text.split())
         n, arr, seed = int(fields.pop("n")), fields.pop("arr"), int(fields.pop("seed"))
         scalars = fields.pop(SCALARS_FIELD, DEFAULT_SCALARS)
+        unprepared = fields.pop(UNPREPARED_FIELD, None)
         picks = []
         for arg, value in fields.items():
             cls, _, p = value.partition("@")
             picks.append((arg, cls, int(p or 0)))
-        return Case(n, arr, seed, tuple(picks), scalars)
+        return Case(n, arr, seed, tuple(picks), scalars, unprepared)
 
 
 # First element of the key under which `build_inputs` keeps a prepared array in its cache.
@@ -509,6 +574,43 @@ def _draw(source: np.ndarray, count: int, rng: np.random.Generator,
     if source.size == 0:
         return base_arr
     return source[rng.integers(0, source.size, count)]
+
+
+def near_edges(edges, dtype_name: str, count: int, rng: np.random.Generator) -> np.ndarray:
+    """Build an array of values on and next to a kernel's edges: the `edges` class.
+
+    Args:
+        edges: The values at which the kernel's answer changes, as the spec's
+            `edges` function returned them for the case's scalars. At least one.
+        dtype_name: The argument's spec type, `f32` or `f64`. The edges are
+            rounded to it first, which is what the kernel compares with.
+        count: Element count of the array to build.
+        rng: Random generator seeded from the case description.
+
+    Returns:
+        `count` elements, each an edge chosen at random, moved by a whole
+        number of floating-point steps drawn from -EDGE_STEPS to EDGE_STEPS:
+        one element in 2 * EDGE_STEPS + 1 sits on an edge exactly.
+
+    Raises:
+        ValueError: `edges` is empty.
+    """
+    dt = np_dtype(dtype_name)
+    # An edge beyond the type's range rounds to an infinity, whose neighbour
+    # towards zero is the largest finite value: still a value next to it.
+    with np.errstate(over="ignore"):
+        points = np.asarray(edges, dtype=np.float64).ravel().astype(dt)
+    if points.size == 0:
+        raise ValueError("edges: the spec's function returned no values")
+    values = points[rng.integers(0, points.size, count)]
+    steps = rng.integers(-EDGE_STEPS, EDGE_STEPS, count, endpoint=True)
+    up, down = dt.type(np.inf), dt.type(-np.inf)
+    # A step up from the largest finite value is an infinity, the value next to it.
+    with np.errstate(over="ignore"):
+        for step in range(1, EDGE_STEPS + 1):
+            values = np.where(steps >= step, np.nextafter(values, up), values)
+            values = np.where(steps <= -step, np.nextafter(values, down), values)
+    return values.astype(dt)
 
 
 def build_inputs(k: Kernel, case: Case, cache: dict | None = None) -> dict[str, np.ndarray]:
@@ -550,8 +652,13 @@ def build_inputs(k: Kernel, case: Case, cache: dict | None = None) -> dict[str, 
         # buffer of a fixed length may be shorter than that.
         p = p % count if count else 0
         # A drawn argument depends on its source's class too, so only the
-        # arrays of the others are kept.
-        keep = cache is not None and a.prepare is not None and not a.draws_from
+        # arrays of the others are kept. An unprepared array costs nothing to
+        # make again, and must not be taken for the prepared one. Values on
+        # the edges depend on the scalar set, which the key does not name.
+        unprepared = case.unprepared == a.name
+        on_edges = cls == EDGES_CLASS and a.edges is not None
+        keep = (cache is not None and a.prepare is not None and not a.draws_from and not unprepared
+                and not on_edges)
         kept_key = (_PREPARED, a.name, cls, p, count, case.seed)
         if keep and kept_key in cache:
             inputs[a.name] = cache[kept_key]
@@ -559,33 +666,44 @@ def build_inputs(k: Kernel, case: Case, cache: dict | None = None) -> dict[str, 
         if cls == drawn_class(a):
             rng = np.random.default_rng([case.seed, count, _crc(a.name), _crc(cls)])
             made = _draw(inputs[a.draws_from], count, rng, base_arr)
+        elif on_edges:
+            rng = np.random.default_rng([case.seed, count, _crc(a.name), _crc(cls)])
+            edges = a.edges(*k.oracle_scalars(case.scalars))
+            made = near_edges(edges, a.dtype, count, rng)
         elif a.classes and cls in a.classes:
             # A class the spec gives this argument alone: built from the
             # argument's default random array by the spec's own function.
             made = a.classes[cls](base_arr)
         else:
             made = make(a.dtype, cls, p, count, case.seed, a.name, base_arr)
-        inputs[a.name] = finish_input(a, made)
+        inputs[a.name] = finish_input(a, made, unprepared)
         if keep:
             cache[kept_key] = inputs[a.name]
     return {a.name: inputs[a.name] for a in k.ins}
 
 
-def finish_input(arg: In | InOut, values: np.ndarray) -> np.ndarray:
+def finish_input(arg: In | InOut, values: np.ndarray, unprepared: bool = False) -> np.ndarray:
     """Give an input array the layout and order its argument requires.
 
     Args:
         arg: The argument the array is for.
         values: The array as generated.
+        unprepared: Leave out the argument's `prepare`, for a case that
+            checks memory safety only. The argument's `unprepared` function
+            is applied instead when it is one.
 
     Returns:
         A contiguous array of the argument's type, passed through the
-        argument's `prepare` function when the spec gives one.
+        argument's `prepare` function when the spec gives one, or through
+        what replaces it when `unprepared`.
     """
     array = np.ascontiguousarray(values, np_dtype(arg.dtype))
-    if arg.prepare is None:
+    prepare = arg.prepare
+    if unprepared:
+        prepare = arg.unprepared if callable(arg.unprepared) else None
+    if prepare is None:
         return array
-    return np.ascontiguousarray(arg.prepare(array), np_dtype(arg.dtype))
+    return np.ascontiguousarray(prepare(array), np_dtype(arg.dtype))
 
 
 def default_input(arg: In | InOut, n: int, seed: int,
@@ -667,7 +785,11 @@ def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: boo
         plain, positional = arg_classes(a)
         if large:
             # Keep one class of each sort; large arrays are slow to generate.
-            plain, positional = plain[:1], positional[:1]
+            # A class the spec compares exactly on is kept as well: a
+            # tolerance is widest at the largest sizes, and there that class
+            # is the only one that can tell a wrong sum from a reordered one.
+            exact = [cls for cls in plain[1:] if cls in k.exact_classes]
+            plain, positional = plain[:1] + exact, positional[:1]
         if large and thin:
             positional = []
         for cls in plain:
@@ -757,11 +879,17 @@ def fixed_cases(k: Kernel, seed: int = 1) -> Iterator[Case]:
     scalar set, against the source's class of repeated values.
     A scalar chooses a path through the kernel; what has to be shown is that
     each path handles every size and every kind of value, not that it does so
-    at every index a second time.
+    at every index a second time. Above LARGE_MIN_N, where each argument keeps
+    its first class only, the classes of the spec's `exact_on` are kept too.
 
     The cases come size by size, every scalar set of one size before the next
     size, so that the arrays of a size are generated once and shared.
+
+    Raises:
+        ValueError: A class of the spec's `exact_on` is not a plain value
+            class of any floating-point input.
     """
+    check_exact_classes(k)
     ins = k.ins
     for n in sizes(k.min_n, k.check_max_n):
         for scalars in k.scalar_set_names:
@@ -779,6 +907,25 @@ def fixed_cases(k: Kernel, seed: int = 1) -> Iterator[Case]:
                     for c2 in arg_classes(second)[0]:
                         yield _case(ins, n, ARRANGEMENTS[n % 2], seed, scalars,
                                     {first.name: (c1, 0), second.name: (c2, 0)})
+
+
+def check_exact_classes(k: Kernel) -> None:
+    """Reject a class in the spec's `exact_on` that no floating-point input has.
+
+    The spec format cannot check this itself, since the value classes are
+    defined here.
+
+    Args:
+        k: The kernel's spec.
+
+    Raises:
+        ValueError: A name is not a plain value class of any floating-point
+            input, so no case would ever be compared exactly on it.
+    """
+    known = {cls for a in k.float_ins for cls in arg_classes(a)[0]}
+    unknown = sorted(set(k.exact_classes) - known)
+    if unknown:
+        raise ValueError(f"{k.name}: exact_on names {unknown}, which no floating-point input has as a value class")
 
 
 def _sized_by_scalar(k: Kernel) -> bool:
@@ -818,3 +965,64 @@ def fresh_cases(k: Kernel, seed: int, count: int = FRESH_CASE_COUNT) -> Iterator
         if not set_first and len(scalar_sets) > 1:
             scalars = str(rng.choice(scalar_sets))
         yield Case(n, arr, seed, tuple(picks), scalars)
+
+
+def unprepared_sizes(min_n: int) -> list[int]:
+    """Return the element counts at which unprepared cases are tried.
+
+    They do not stop at `check_max_n`, which spares a slow oracle, since the
+    oracle is not run on them.
+
+    Args:
+        min_n: Smallest count to include.
+
+    Returns:
+        Every count from `min_n` to UNPREPARED_SMALL_MAX_N, then every power
+        of two from 2**UNPREPARED_MIN_POWER with one less and one more, the
+        powers above LARGE_MIN_N left out. Ascending.
+    """
+    out = set(range(min_n, UNPREPARED_SMALL_MAX_N + 1))
+    for power in range(UNPREPARED_MIN_POWER, MAX_POWER + 1):
+        out |= {2**power - 1, 2**power + 1}
+        if 2**power <= LARGE_MIN_N:
+            out.add(2**power)
+    return sorted(s for s in out if s >= min_n)
+
+
+def unprepared_cases(k: Kernel, seed: int = 1) -> Iterator[Case]:
+    """Yield the cases in which an input declared `unprepared` skips its `prepare`.
+
+    For each size of `unprepared_sizes`, each scalar set and each such
+    argument: every plain value class of the argument, or only the first
+    above LARGE_MIN_N, each once with the other arguments random and once
+    with every argument that draws from it taking its drawn class, so that
+    needles equal elements of the unsorted array. One memory arrangement per
+    case, alternating between UNPREPARED_ARRANGEMENTS. The cases come size by
+    size, every scalar set of one size before the next size, so that the
+    arrays of a size are generated once.
+
+    Args:
+        k: The kernel's spec.
+        seed: Seed of the cases' random data.
+
+    Returns:
+        An iterator over the cases; empty for a kernel with no unprepared input.
+    """
+    ins, raw = k.ins, k.unprepared_ins
+    if not raw:
+        return
+    for n in unprepared_sizes(k.min_n):
+        for scalars in k.scalar_set_names:
+            emitted = 0
+            for a in raw:
+                plain = [cls for cls in arg_classes(a)[0] if cls != drawn_class(a)]
+                if n > LARGE_MIN_N:
+                    plain = plain[:1]
+                drawing = {d.name: (drawn_class(d), 0) for d in ins if d.draws_from == a.name}
+                for cls in plain:
+                    variants = [{a.name: (cls, 0)}] + ([{a.name: (cls, 0), **drawing}] if drawing else [])
+                    for chosen in variants:
+                        arr = UNPREPARED_ARRANGEMENTS[(emitted + n) % len(UNPREPARED_ARRANGEMENTS)]
+                        picks = _case(ins, n, arr, seed, scalars, chosen).picks
+                        yield Case(n, arr, seed, picks, scalars, a.name)
+                        emitted += 1

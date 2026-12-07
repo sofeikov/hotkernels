@@ -150,7 +150,7 @@ Apple M1 Pro, Apple M4 Max and Intel Core i5-14600KF, NumPy 2.5.5 on each. `uv r
 - **NumPy is a different opponent on x86-64.** It has AVX2 loops of its own for `argmax`, `clip` and `astype` there, so at a million elements those gain 1.0x to 1.9x there, far less than on Apple Silicon.
 - **A call no kernel takes costs under a nanosecond more**, or a percent or so where a hook has to read its arguments. On the M1 Pro `x[3]` takes 66.7 ns on plain NumPy and 66.6 ns with hotkernels installed; `np.clip(x, -0.5, None)` takes 1.02 µs and 1.04 µs.
 - **`np.searchsorted` and `np.interp` are timed with as many needles as elements**, and `np.digitize` with 1,000 bin edges. With a sorted array of 1,000 elements and a million needles `np.searchsorted` is 27x faster on either side on the M1 Pro and `np.interp` 19x; on the i5-14600KF they are 4.9x, 4.8x on the right side, and 3.6x. On float32 arrays and needles, which NumPy searches as slowly as float64, the M1 Pro is 11x faster than NumPy with a million needles against a million elements and 32x against 1,000, from `delivery time` on a busy machine and not yet in the table above.
-- **Checked from Python.** 673,761 calls on each architecture, to NumPy and to bottleneck, give the same result, exceptions and warnings with hotkernels as without, and NumPy's own test suite gives the same outcome for each of its 47,234 tests.
+- **Checked from Python.** 682,518 calls on each architecture, to NumPy and to bottleneck, give the same result, exceptions and warnings with hotkernels as without, and NumPy's own test suite gives the same outcome for each of its 47,234 tests.
 
 ### The kernels as native functions
 
@@ -160,7 +160,7 @@ The judge times each kernel as a native function, against NumPy and against the 
 
 | NumPy call | Elements | M1 Pro: vs NumPy | M1 Pro: vs `clang -O3` | M4 Max: vs NumPy | i5-14600KF: vs NumPy |
 |---|---|---|---|---|---|
-| `np.unique(x, return_inverse=True)`, labels | int64 | 61.5x – 249x | 1.34x – 1.71x | — | — |
+| `np.unique(x, return_inverse=True)`, labels | int64 | 61.5x – 249x | 1.34x – 1.71x | — | 16.5x – 24.3x |
 | `m.any(axis=0)`, rows of 31 | bool | 40.5x | 18.0x | — | 37.5x |
 | `np.cumsum(x)` | float32 | 29.0x | 7.83x | 20.1x | 13.3x |
 | `np.unique(x)`, labels | int64 | 25.4x – 40.0x | 0.98x – 1.57x | — | 70.4x – 83.2x |
@@ -182,14 +182,14 @@ The judge times each kernel as a native function, against NumPy and against the 
 | `np.argmax(x)`, `np.argmin(x)` | float32 | 8.82x, 8.86x | 26.6x, 26.7x | 9.57x, 9.17x | 1.90x, 1.90x |
 | `np.clip(x, lo, hi)` | float32 | 7.62x – 11.0x | 1.00x – 1.44x | 3.83x – 5.38x | 0.65x – 6.39x |
 | `x[mask] = value` | float64 | 7.48x – 21.4x | 4.64x – 19.0x | 11.1x – 23.6x | 7.30x – 18.4x |
-| `np.searchsorted(a, v, side='right')` | float32 | 7.06x | 13.7x | — | — |
+| `np.searchsorted(a, v, side='right')` | float32 | 7.06x | 13.7x | — | 9.32x |
 | `np.searchsorted(a, v, side='right')` | float64 | 6.89x | 12.8x | 1.46x | 6.58x |
 | `np.argmax(x)`, `np.argmin(x)` | float64 | 6.86x, 7.10x | 12.7x, 13.2x | 7.76x, 7.46x | 1.72x, 1.87x |
 | `np.bincount(x)` | uint8 | 6.74x | 1.31x | 6.78x | 4.18x |
 | `np.searchsorted(a, v)` | float64 | 6.40x | 8.83x | 1.48x | 6.19x |
 | `np.bincount(x)` | int16 | 6.39x – 13.2x | 1.71x – 7.13x | — | 3.53x – 6.07x |
 | `np.nonzero(mask)` | bool | 5.15x – 19.2x | 2.47x – 8.08x | 3.71x – 21.6x | 3.16x – 19.8x |
-| `np.searchsorted(a, v)` | float32 | 5.11x | 6.72x | — | — |
+| `np.searchsorted(a, v)` | float32 | 5.11x | 6.72x | — | 9.18x |
 | `np.bincount(x)` | int64 | 4.97x – 8.96x | 1.25x – 3.52x | — | 2.32x – 3.75x |
 | `np.count_nonzero(x)` | float64 | 3.79x | 1.28x | 3.44x | 4.36x |
 | `np.clip(x, lo, hi)` | float64 | 3.78x – 5.06x | 1.01x – 1.35x | 1.92x – 2.69x | 0.70x – 1.23x |
@@ -197,7 +197,7 @@ The judge times each kernel as a native function, against NumPy and against the 
 | `np.count_nonzero(x)` | int64 | 3.25x | 1.03x | 3.36x | 1.26x |
 | `np.sum(x)` | float32 | 3.22x | 1.64x | — | 1.79x |
 | `x.astype(np.float32)` | uint8 | 2.68x | ships as the C | 4.41x | 1.05x |
-| `np.unique(x, return_counts=True)`, labels | int64 | 2.60x – 22.5x | 1.40x – 10.8x | — | — |
+| `np.unique(x, return_counts=True)`, labels | int64 | 2.60x – 22.5x | 1.40x – 10.8x | — | 5.58x – 6.96x |
 | `np.sum(x)` | float64 | 1.86x | 1.10x | — | 1.56x |
 | `np.isin(x, test)` | int64 | 1.83x – 75.6x | 1.00x – 5.34x | 1.57x – 68.2x | 3.78x – 39.8x |
 | `np.searchsorted(a, v, side='right')` | int64 | 1.76x | 5.06x | — | 1.48x |
@@ -214,7 +214,7 @@ Apple M1 Pro and Apple M4 Max with Apple clang 21, Intel Core i5-14600KF on Linu
 - **On the M1 Pro all 46 kernels measured there are faster than NumPy at every size measured.** At a million elements the low end of the row is above 5x for 32 of the 44.
 - **A range covers the cases a kernel is timed in:** 5% and 50% of the elements selected for the mask kernels, test values close together or far apart for `isin`, several pairs of bounds and kinds of data for `clip`, few and many True for `any`, codes spread over 64 or 1,000 counters or four values for `bincount`, random, rising and 5% NaN data for the running maxima, half or 95% of the condition True for `np.where`, 2 or 10 distinct values in a range of 10 or 256 for `np.unique` (and a range of 2 for its counts, and seven of ten values for its inverse), and for `argsort` keys that differ in all their bits at the low end and values below 1,000 at the high end. `np.searchsorted` and `np.interp` are shown with 1,000 needles.
 - **The second column is the one that says whether assembly was worth writing.** A kernel keeps its assembly only if the judge finds it significantly faster than the compiled C; "ships as the C" marks one that did not, on ARM64. The same comparison on x86-64, over all sizes, is in [docs/kernel-findings.md](docs/kernel-findings.md#x86-64).
-- **A dash in an M1 Pro cell** is a kernel that has assembly on x86-64 only and ships as its C on ARM64, where the judge has not timed it. **A dash in an M4 Max cell** is a kernel added after that machine's run. The stable `argsort` kernels are one C source for both architectures and appear here for the M1 Pro only. `unique_counts_i64` and `unique_inverse_i64` have assembly on ARM64 only and ship as their C on x86-64, where they have not been timed.
+- **A dash in an M1 Pro cell** is a kernel that has assembly on x86-64 only and ships as its C on ARM64, where the judge has not timed it. **A dash in an M4 Max cell** is a kernel added after that machine's run. The stable `argsort` kernels are one C source for both architectures and appear here for the M1 Pro only.
 - **NumPy is a different opponent on x86-64**, with vector loops of its own for several of these calls, and memory is the ceiling sooner, so the two architectures' figures are not expected to agree. `np.clip` shows both: at this size on the i5-14600KF single runs differ by up to 20%, and in the recorded run the float32 kernel is level with NumPy for bounds of (-0.5, 0.5) on random data, behind it on rounded data and ahead of it on data with a few negative zeros. Across sizes it is 1.7x faster at 65,536 elements and 2.0x at 16,777,216 ([docs/kernel-findings.md](docs/kernel-findings.md#sum-count_nonzero-clip-astype)).
 - **On the M4 Max most figures are within 15% of the M1 Pro's.** Lower: `np.clip` by about half on both types, `np.searchsorted` from 6.40x to 1.48x, float32 `np.cumsum` from 29.0x to 20.1x. For `np.clip` and `np.searchsorted` the lead over the C is about the same on both machines, so NumPy is what got faster there; why has not been established.
 - **How the runs were taken.** On the M1 Pro the `np.searchsorted`, `np.interp` and `np.clip` rows on float32 and float64 are each the mean of ten runs on a machine that was not fully quiet (load average about 3); the other rows are single runs, and the rows for `np.unique` (load average 22, and 7 to 18 for its counts and inverse, `--unlocked`), `argsort` (6 to 13) and `np.where` on float32 (9 to 11, `--unlocked`) were taken on a busy machine and are rough. The M4 Max runs were at 1.3 to 1.9, and the i5-14600KF's pass over its first 23 kernels at 0.5 to 1.2; its `np.where` on float32 row was taken at 10.4 and is rough. Some runs were made `--unlocked`, because the kernel's spec arrived in the same pull request as its assembly; each report says so. The x86-64 figures are the ones in [docs/kernel-findings.md](docs/kernel-findings.md#x86-64), with the reports supplying the cases its table does not list.
@@ -239,7 +239,7 @@ Apple M1 Pro and Apple M4 Max with Apple clang 21, Intel Core i5-14600KF on Linu
 - **The judge** (`judge/`): checks a kernel for correctness and memory safety, and reports how fast it is. It runs on macOS ARM64 and on Linux x86-64.
 - **Fixture kernels** (`judge/fixtures/`): `argmax_f32`, `compress_f32`, `compress_scratch_f32`, `tally_u8` and `rank_u8`, used to test the judge itself, each with an ARM64 and an x86-64 version.
 - **The survey** (`survey/`): measures NumPy against naive C per operation, to decide which kernels are worth writing. It runs on macOS ARM64 and on Linux x86-64. Recorded results for both are in `survey/results/`.
-- **Kernels** (`kernels/`): 70 kernels for 25 NumPy operations and four functions of bottleneck, each with a spec, a naive C reference and, where assembly beats the C, an assembly version per architecture: 58 for ARM64 and 43 for x86-64. Each kernel's `attempts.md` lists every optimisation tried, kept or not.
+- **Kernels** (`kernels/`): 70 kernels for 25 NumPy operations and four functions of bottleneck, each with a spec, a naive C reference and, where assembly beats the C, an assembly version per architecture: 58 for ARM64 and 65 for x86-64. Each kernel's `attempts.md` lists every optimisation tried, kept or not.
 - **The package** (`hotkernels/`): what a user installs. A C extension points NumPy at the kernels, and `install()`, `uninstall()`, `enabled()` and `report()` control it. `install()` installs the 56 kernels that return NumPy's result bit for bit, and the 12 that return bottleneck's for its `nanmean`, `nanstd`, `nanmin` and `nanmax` once bottleneck is imported (pandas and empyrical call them instead of NumPy's), beside loops of its own such as the selection that serves `np.median`, `np.quantile`, `np.percentile` and bottleneck's `nanmedian`; `install(inexact=True)` the other two.
 - **The delivery tool** (`delivery/`): tests and times the package from Python. Recorded timings are in `delivery/results/`.
 - **The lazy layer with fusion, a prototype** (`prototypes/lazy/`): `get_lazy()` gives a stand-in for the `numpy` module whose arrays write NumPy calls down as a graph ([docs/lazy-design.md](docs/lazy-design.md)), and with `fuse.enable()` an expression on float64 arrays in that graph is computed by fused kernels in one pass, block by block, with NumPy's bits, while `hotkernels.install()` serves the calls it cannot fuse ([docs/lazy-fusion-design.md](docs/lazy-fusion-design.md)). Eighty-one fused kernels in `prototypes/lazy/kernels/`, checked by the judge as the package's kernels are: fifteen written by hand and sixty-six by `prototypes/lazy/make_kernel.py` from the names of their shapes. All eighty-one are NEON assembly on ARM64; on x86-64 three are AVX2 assembly and the other seventy-eight their compiled C. Twenty-seven programs in `prototypes/lazy/programs/corpus.py`, twenty-six of them timed, and ten from other codebases in `codebases.py`, with the tools that time them, mine them for shapes and measure what fusion could still take. Tested in `tests/test_lazy_*.py`. None of it is part of the package.
@@ -431,6 +431,7 @@ The tag starts the release workflow, which builds and tests the wheels and waits
 - [docs/fmax-references-design.md](docs/fmax-references-design.md): a proposal for references that let the `fmax` kernels have ARM64 assembly where NumPy's builds differ
 - [docs/polars-design.md](docs/polars-design.md): a proposal on whether the kernels can serve Polars as well, and what a probe found
 - [docs/two-sizes-design.md](docs/two-sizes-design.md): a second length for `np.searchsorted` and `np.interp`, so their kernels can serve real calls
+- [docs/interp-types-design.md](docs/interp-types-design.md): `np.interp` on integers, float32 and float16, converted to float64 as NumPy converts them, and the one exception to the rule that the binding never converts an argument
 - [docs/release-design.md](docs/release-design.md): how a release is made and published, and who can publish
 - [docs/numpy-tests-ci-design.md](docs/numpy-tests-ci-design.md): NumPy's own test suite run with hotkernels installed, in CI and before every release
 - [docs/x86-64-design.md](docs/x86-64-design.md): the second architecture: what to target, what changes, and how the kernels are carried over

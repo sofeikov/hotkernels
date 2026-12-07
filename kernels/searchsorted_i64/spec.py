@@ -36,7 +36,10 @@ KERNEL = Kernel(
         # The integer value classes, sorted: runs of equal elements (`small`,
         # `equal`), and the type's minimum and maximum at the ends
         # (`extremes`, `min_at`, `max_at`).
-        In("a", "i64", prepare=np.sort),
+        # NumPy does not check that a is sorted, and neither does the binding,
+        # so it is also tried as generated: the kernel must stay inside its
+        # buffers whatever it returns.
+        In("a", "i64", prepare=np.sort, unprepared=True),
         # Drawn from `a` as well as random: a needle equal to an element is
         # where the two sides of the search differ, and random data never
         # gives one. The other classes give needles below and above every
