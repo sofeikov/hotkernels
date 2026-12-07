@@ -597,9 +597,12 @@ const STATEMENTS = [
           : kernel(c.type.k)) },
     ],
   },
-  { // hook_function.c try_interp.
+  { // hook_function.c try_interp; interp_operand and interp_as_f64 for the conversion.
     family: SEARCH, code: "np.interp(x, xp, fp)", array: "x",
-    types: [T("float64", kernel("interp_f64")), OTHER], typeText: "x, xp and fp are float64",
+    types: [T("float64", kernel("interp_f64")),
+      T("an integer, float32 or float16", kernel("interp_f64", "after converting to float64 with NumPy's own function, as np.interp itself does")),
+      T("bool, complex or long double", null)],
+    typeText: "x, xp and fp are each float64, or an integer, float32 or float16 array that NumPy's np.interp converts to float64 before interpolating: the binding converts it the same way, and the three need not share a type",
     extra: { label: "Sample points", options: [{ label: "up to 64 per query", ok: true }, { label: "more than 64 per query", ok: false }], check: "at most 64 sample points per query, and none of them NaN (xp is read once to check)" },
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x, xp and fp are contiguous; xp and fp are one-dimensional and the same length", given: ["no left, right or period"] }) },

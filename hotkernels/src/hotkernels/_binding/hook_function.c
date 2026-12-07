@@ -67,7 +67,9 @@ static hk_function functions[F_COUNT];
 // sample points are read once for NaN before the kernel sees them, at about
 // 0.13 ns each, and NumPy spends at least 30 ns on a query. At 64 sample
 // points per query the pass costs under a third of what NumPy would have
-// spent; with fewer queries than that it would be most of the call.
+// spent; with fewer queries than that it would be most of the call. Sample
+// points and values that are not float64 are converted first, a pass of about
+// the same cost, which NumPy makes too.
 #define INTERP_MAX_POINTS_PER_QUERY 64
 // Bytes of the buffer np.where spreads a scalar over, and so of each call of
 // the kernel when one side is a scalar: the largest buffer kept on the stack.
@@ -1083,58 +1085,109 @@ static PyObject *call_isin(HK_VECTORCALL_PARAMETERS) {
 
 // ------------------------------------------------------------------ interp
 
-// np.interp(x, xp, fp) for a contiguous float64 array of queries and two
-// one-dimensional contiguous float64 arrays of sample points, with `left`,
-// `right` and `period` left alone. The result has the shape of `x`.
+// True when `obj` is an argument np.interp takes the kernel for: exactly an
+// ndarray, not a subclass, in native byte order, laid out as one C-contiguous
+// run with at least one dimension, of float64 or of a type whose values
+// NumPy's own np.interp converts to float64 before it interpolates and the
+// binding converts the same way (interp_as_f64): float32, float16, or an
+// integer of any width and sign. Booleans, complex values (with which
+// np.interp interpolates complex numbers), long doubles and objects are left
+// to NumPy. See docs/interp-types-design.md.
+static inline bool interp_operand(PyObject *obj) {
+    if (!hk_is_plain_array(obj)) return false;
+    PyArrayObject *a = (PyArrayObject *)obj;
+    const int type = PyArray_TYPE(a);
+    const bool converted = type == NPY_DOUBLE || type == NPY_FLOAT || type == NPY_HALF || PyTypeNum_ISINTEGER(type);
+    return converted && PyArray_ISNOTSWAPPED(a) && PyArray_NDIM(a) >= 1 && PyArray_IS_C_CONTIGUOUS(a);
+}
+
+// `array`, an argument interp_operand accepted, as float64. A float64 array
+// is returned itself, with a new reference, and is not copied even when it is
+// not aligned: the kernel does not need it to be. Any other is converted by
+// the very call np.interp's C code makes on it, arr_interp in NumPy's
+// compiled_base.c: PyArray_ContiguousFromAny(array, NPY_DOUBLE, ...), which
+// runs NumPy's cast loop for its element type. So the kernel reads the same
+// float64 values NumPy's own loop would, an int64 beyond 2^53 rounded as
+// NumPy rounds it. Returns a new reference, or NULL with no exception set
+// when the copy cannot be made; NumPy then raises its own error.
+static PyArrayObject *interp_as_f64(PyObject *array) {
+    if (PyArray_TYPE((PyArrayObject *)array) == NPY_DOUBLE) {
+        Py_INCREF(array);
+        return (PyArrayObject *)array;
+    }
+    PyObject *copy = PyArray_ContiguousFromAny(array, NPY_DOUBLE, 0, 0);
+    if (copy == NULL) PyErr_Clear();
+    return (PyArrayObject *)copy;
+}
+
+// np.interp(x, xp, fp) for a contiguous array of queries and two
+// one-dimensional contiguous arrays of sample points, each of float64 or of a
+// type interp_operand names, with `left`, `right` and `period` left alone.
+// The result is float64 with the shape of `x`. Arguments that are not float64
+// are converted first, as NumPy converts them (interp_as_f64): an exception to
+// the rule that the binding never converts an argument, which allows it here
+// because NumPy makes the same conversion before anything else.
 //
 // The kernel requires sample points without a NaN. With one at xp[0] it reads
 // before the start of xp and fp, and with one anywhere it returns something
 // other than NumPy, whose own answer then depends on which elements its
-// search happens to probe (issue 9). So xp is read once first, and a NaN
-// sends the call to NumPy. That pass is only worth making when there are
-// enough queries to pay for it; see INTERP_MAX_POINTS_PER_QUERY.
+// search happens to probe (issue 9). So float sample points are read once
+// first, and a NaN sends the call to NumPy; integers hold no NaN and are not
+// read. That pass, and the conversion of sample points that are not float64,
+// are only worth making when there are enough queries to pay for them; see
+// INTERP_MAX_POINTS_PER_QUERY.
 //
 // Sample points that are not increasing are not detected. NumPy does not
 // detect them either; both give a meaningless result, not the same one, and
 // the kernel stays inside its buffers whatever the data.
 static HK_NOINLINE PyObject *try_interp(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    // X, XP and FP come first: they also index `arrays` below.
     enum { X, XP, FP, LEFT, RIGHT, PERIOD, PARAMETERS };
+    enum { ARRAYS = FP + 1 };
     static const char *const names[PARAMETERS] = {"x", "xp", "fp", "left", "right", "period"};
     PyObject *bound[PARAMETERS];
     if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) return NULL;
     if (bound[X] == NULL || bound[XP] == NULL || bound[FP] == NULL) return NULL;
     if (!hk_is_absent(bound[LEFT]) || !hk_is_absent(bound[RIGHT]) || !hk_is_absent(bound[PERIOD])) return NULL;
-    if (!hk_is_flat(bound[X], NPY_DOUBLE) || !hk_is_flat_1d(bound[XP], NPY_DOUBLE) ||
-        !hk_is_flat_1d(bound[FP], NPY_DOUBLE)) return NULL;
+    if (!interp_operand(bound[X]) || !interp_operand(bound[XP]) || !interp_operand(bound[FP])) return NULL;
+    if (PyArray_NDIM((PyArrayObject *)bound[XP]) != 1 || PyArray_NDIM((PyArrayObject *)bound[FP]) != 1) return NULL;
 
-    PyArrayObject *x = (PyArrayObject *)bound[X];
-    PyArrayObject *xp = (PyArrayObject *)bound[XP];
-    const npy_intp queries = PyArray_SIZE(x);
-    const npy_intp points = PyArray_SIZE(xp);
+    const npy_intp queries = PyArray_SIZE((PyArrayObject *)bound[X]);
+    const npy_intp points = PyArray_SIZE((PyArrayObject *)bound[XP]);
     // NumPy raises on empty sample points and on lengths that differ.
     if (points < 1 || points != PyArray_SIZE((PyArrayObject *)bound[FP])) return NULL;
     if (points / INTERP_MAX_POINTS_PER_QUERY > queries) return NULL;
+    const bool may_hold_nan = PyTypeNum_ISFLOAT(PyArray_TYPE((PyArrayObject *)bound[XP]));
 
-    PyObject *result = PyArray_SimpleNew(PyArray_NDIM(x), PyArray_DIMS(x), NPY_DOUBLE);
+    // x, xp and fp as float64, each a new reference.
+    PyArrayObject *arrays[ARRAYS] = {NULL};
+    PyObject *result = NULL;
+    for (int i = 0; i < ARRAYS; i++) {
+        arrays[i] = interp_as_f64(bound[i]);
+        if (arrays[i] == NULL) goto done;
+    }
+    result = PyArray_SimpleNew(PyArray_NDIM(arrays[X]), PyArray_DIMS(arrays[X]), NPY_DOUBLE);
     if (result == NULL) {
         PyErr_Clear();
-        return NULL;
+        goto done;
     }
     bool clean;
     {
         HK_BEGIN_NOGIL(queries)
-        clean = !hk_has_nan(PyArray_DATA(xp), (size_t)points);
+        clean = !may_hold_nan || !hk_has_nan(PyArray_DATA(arrays[XP]), (size_t)points);
         if (clean) {
-            interp_f64(PyArray_DATA(x), PyArray_DATA(xp), PyArray_DATA((PyArrayObject *)bound[FP]),
+            interp_f64(PyArray_DATA(arrays[X]), PyArray_DATA(arrays[XP]), PyArray_DATA(arrays[FP]),
                        PyArray_DATA((PyArrayObject *)result), (size_t)points, (size_t)queries);
         }
         HK_END_NOGIL
     }
-    if (!clean) {
-        Py_DECREF(result);
-        return NULL;
+    if (clean) {
+        hk_take(HK_INTERP_F64);
+    } else {
+        Py_CLEAR(result);
     }
-    hk_take(HK_INTERP_F64);
+done:
+    for (int i = 0; i < ARRAYS; i++) Py_XDECREF(arrays[i]);
     return result;
 }
 

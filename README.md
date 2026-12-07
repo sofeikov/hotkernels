@@ -150,7 +150,7 @@ Apple M1 Pro, Apple M4 Max and Intel Core i5-14600KF, NumPy 2.5.5 on each. `uv r
 - **NumPy is a different opponent on x86-64.** It has AVX2 loops of its own for `argmax`, `clip` and `astype` there, so at a million elements those gain 1.0x to 1.9x there, far less than on Apple Silicon.
 - **A call no kernel takes costs under a nanosecond more**, or a percent or so where a hook has to read its arguments. On the M1 Pro `x[3]` takes 66.7 ns on plain NumPy and 66.6 ns with hotkernels installed; `np.clip(x, -0.5, None)` takes 1.02 µs and 1.04 µs.
 - **`np.searchsorted` and `np.interp` are timed with as many needles as elements**, and `np.digitize` with 1,000 bin edges. With a sorted array of 1,000 elements and a million needles `np.searchsorted` is 27x faster on either side on the M1 Pro and `np.interp` 19x; on the i5-14600KF they are 4.9x, 4.8x on the right side, and 3.6x. On float32 arrays and needles, which NumPy searches as slowly as float64, the M1 Pro is 11x faster than NumPy with a million needles against a million elements and 32x against 1,000, from `delivery time` on a busy machine and not yet in the table above.
-- **Checked from Python.** 673,761 calls on each architecture, to NumPy and to bottleneck, give the same result, exceptions and warnings with hotkernels as without, and NumPy's own test suite gives the same outcome for each of its 47,234 tests.
+- **Checked from Python.** 674,015 calls on each architecture, to NumPy and to bottleneck, give the same result, exceptions and warnings with hotkernels as without, and NumPy's own test suite gives the same outcome for each of its 47,234 tests.
 
 ### The kernels as native functions
 
@@ -431,6 +431,7 @@ The tag starts the release workflow, which builds and tests the wheels and waits
 - [docs/fmax-references-design.md](docs/fmax-references-design.md): a proposal for references that let the `fmax` kernels have ARM64 assembly where NumPy's builds differ
 - [docs/polars-design.md](docs/polars-design.md): a proposal on whether the kernels can serve Polars as well, and what a probe found
 - [docs/two-sizes-design.md](docs/two-sizes-design.md): a second length for `np.searchsorted` and `np.interp`, so their kernels can serve real calls
+- [docs/interp-types-design.md](docs/interp-types-design.md): `np.interp` on integers, float32 and float16, converted to float64 as NumPy converts them, and the one exception to the rule that the binding never converts an argument
 - [docs/release-design.md](docs/release-design.md): how a release is made and published, and who can publish
 - [docs/numpy-tests-ci-design.md](docs/numpy-tests-ci-design.md): NumPy's own test suite run with hotkernels installed, in CI and before every release
 - [docs/x86-64-design.md](docs/x86-64-design.md): the second architecture: what to target, what changes, and how the kernels are carried over
