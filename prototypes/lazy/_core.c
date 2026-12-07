@@ -54,7 +54,7 @@
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 45
+#define CORE_VERSION 46
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
@@ -145,6 +145,9 @@ static PyObject *plans;              /* `rules._plans` */
 static PyObject *admissible;         /* `rules._admissible_specs` */
 static PyObject *python_caller;      /* `graph.caller` */
 static PyObject *python_errstate;    /* `graph.errstate` */
+static PyObject *indexing_kind;      /* `rules.INDEXING` */
+static PyObject *search_kind;        /* `rules.SEARCH` */
+static PyObject *operator_functions; /* `array.OPERATOR_FUNCTIONS` */
 static PyObject *view_kind;          /* `rules.VIEW` */
 static PyObject *sure_views;         /* `rules.SURE_VIEWS` */
 static PyObject *fractional_scalars; /* `rules._FRACTIONAL_SCALARS` */
@@ -5018,6 +5021,67 @@ count_at_once(PyObject *call)
     return 0;
 }
 
+static int same_text(PyObject *first, PyObject *second);
+
+/* Whether a lazy array is a number to NumPy: what `array._is_number` says of its node, for a node without
+ * dimensions. A value is a number when it is NumPy's scalar or Python's; a pending node is one when its call
+ * gives a scalar for operands without dimensions: a ufunc or an operator, a reduction, a product, an index, a
+ * search, or one element read. 1, 0, or -1 with an error set. */
+static int
+lazy_number(PyObject *lazy)
+{
+    PyObject *node = node_of(lazy);
+    if (node == NULL) {
+        return -1;
+    }
+    int number = 0;
+    if (Py_TYPE(node) != Node || !PyTuple_CheckExact(SLOT(node, node_at[N_SHAPE]))
+        || PyTuple_GET_SIZE(SLOT(node, node_at[N_SHAPE])) != 0) {
+        goto done;
+    }
+    PyObject *operation = SLOT(node, node_at[N_OPERATION]);
+    if (operation == Py_None) {
+        PyObject *value = SLOT(node, node_at[N_VALUE]);
+        number = PyObject_TypeCheck(value, Generic) || PyFloat_Check(value) || PyLong_Check(value) || PyComplex_Check(value);
+        goto done;
+    }
+    if (PyObject_TypeCheck(operation, Ufunc)) {
+        number = 1;
+        goto done;
+    }
+    number = PySet_Contains(operator_functions, operation);
+    if (number < 0) {
+        PyErr_Clear(); /* A callable that cannot be looked up is none of them. */
+        number = 0;
+    }
+    if (!number) {
+        PyObject *kind = SLOT(node, node_at[N_KIND]);
+        number = same_text(kind, reduction_kind) || same_text(kind, matrix_kind) || same_text(kind, indexing_kind)
+                 || same_text(kind, search_kind) || (same_text(kind, view_kind) && operation == getitem);
+    }
+done:
+    Py_DECREF(node);
+    return number;
+}
+
+/* Whether a binary operator's operands are two numbers, which NumPy's scalars combine by their own operator:
+ * what `array._number_operands` says. The lazy array is the one whose method the operator called; the other
+ * operand is a number when it is Python's, NumPy's scalar, or a lazy number. An `ndarray` or anything else is
+ * answered without a look at the lazy array. 1, 0, or -1 with an error set. */
+static int
+on_numbers(PyObject *lazy, PyObject *other)
+{
+    int other_lazy = PyObject_TypeCheck(other, Lazy);
+    if (!other_lazy && !(PyFloat_Check(other) || PyLong_Check(other) || PyComplex_Check(other) || PyObject_TypeCheck(other, Generic))) {
+        return 0;
+    }
+    int numbers = lazy_number(lazy);
+    if (numbers == 1 && other_lazy) {
+        numbers = lazy_number(other);
+    }
+    return numbers;
+}
+
 /* ---- A road: what stands on `LazyArray` where a method stood, takes the calls it can, and hands the others
  * to the method. ---- */
 
@@ -5041,6 +5105,8 @@ typedef struct {
     PyObject *ruled_as;  /* For a reduction, the NumPy function whose rule gives the shape and element type. For an
                             in-place operator, what makes the write into the copy. */
     int reflected;       /* For a binary operator: whether the lazy array is on the right. */
+    PyObject *numbers;   /* For a binary operator: the function of `operator` its node calls on two numbers, as
+                            NumPy's scalars make it (`array.NUMBER_OPERATORS`); NULL for `@`, which has none. */
 } Road;
 
 /* Whether an argument is a value written in the program that holds no array: a number, a string, None, a type
@@ -5602,13 +5668,30 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
     }
     switch (road->kind) {
     case BINARY:
-    case UNARY:
+    case UNARY: {
         if (named || count != (road->kind == BINARY ? 2 : 1)) {
             goto python;
         }
+        /* `ruled_as` is the ufunc whose rule the call has, for an operator that is not its ufunc alone: `x ** e`,
+         * and any operator on two numbers, which NumPy's scalars make by their own operator. */
+        PyObject *operation = road->operation, *ruled_as = road->ruled_as == Py_None ? NULL : road->ruled_as;
+        int numbers = 0;
+        if (road->kind == BINARY && road->numbers != NULL) {
+            numbers = on_numbers(args[0], args[1]);
+            if (numbers < 0) {
+                goto fail;
+            }
+            if (numbers && road->reflected && PyComplex_CheckExact(args[1])) {
+                goto python; /* `1j + x`, which Python's complex may answer with a number of its own. */
+            }
+            if (numbers) {
+                ruled_as = ruled_as == NULL ? operation : ruled_as;
+                operation = road->numbers;
+            }
+        }
         if (small_limit != 0) {
             PyObject *pair[2] = {road->reflected ? args[count - 1] : args[0], road->reflected ? args[0] : args[count - 1]};
-            result = ufunc_now(road->operation, pair, count, 1);
+            result = ufunc_now(operation, pair, count, 1);
             if (result != Miss) {
                 break;
             }
@@ -5621,10 +5704,15 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
         if (operands == NULL || kwargs == NULL) {
             goto fail;
         }
-        /* `ruled_as` is the ufunc whose rule the call has, for an operator that is not its ufunc alone: `x ** e`. */
-        result = try_defer(road->operation, road->name, operands, kwargs,
-                           road->ruled_as == Py_None ? NULL : road->ruled_as, frame);
+        result = try_defer(operation, road->name, operands, kwargs, ruled_as, frame);
+        if (result == NULL && numbers && PyErr_ExceptionMatches(PyExc_TypeError)) {
+            /* The ufunc's rule refuses the types, where NumPy's scalar raises in words of its own: Python's
+             * method makes the call at once (`array._on_numbers`). */
+            PyErr_Clear();
+            result = Miss;
+        }
         break;
+    }
     case ARRAY_UFUNC:
         /* (self, ufunc, method, *inputs). `out=` alone is a write; any other keyword sends it to Python. */
         if (count < 3 || !PyUnicode_CheckExact(args[2]) || PyUnicode_Compare(args[2], s_call) != 0) {
@@ -5845,16 +5933,17 @@ fail:
     return NULL;
 }
 
-/* `Road(kind, fallback, operation=None, name=None, ruled_as=None, reflected=False)`. */
+/* `Road(kind, fallback, operation=None, name=None, ruled_as=None, reflected=False, numbers=None)`. */
 static int
 road_init(PyObject *self, PyObject *args, PyObject *kwds)
 {
-    static char *names[] = {"kind", "fallback", "operation", "name", "ruled_as", "reflected", NULL};
+    static char *names[] = {"kind", "fallback", "operation", "name", "ruled_as", "reflected", "numbers", NULL};
     Road *road = (Road *)self;
     const char *kind;
-    PyObject *fallback, *operation = Py_None, *name = Py_None, *ruled_as = NULL;
+    PyObject *fallback, *operation = Py_None, *name = Py_None, *ruled_as = NULL, *numbers_made_by = NULL;
     int reflected = 0;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "sO|OOOp", names, &kind, &fallback, &operation, &name, &ruled_as, &reflected)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "sO|OOOpO", names, &kind, &fallback, &operation, &name, &ruled_as, &reflected,
+                                     &numbers_made_by)) {
         return -1;
     }
     road->kind = -1;
@@ -5870,11 +5959,15 @@ road_init(PyObject *self, PyObject *args, PyObject *kwds)
     if (ruled_as == Py_None) {
         ruled_as = NULL;
     }
+    if (numbers_made_by == Py_None) {
+        numbers_made_by = NULL;
+    }
     Py_XSETREF(road->fallback, Py_NewRef(fallback));
     Py_XSETREF(road->operation, Py_NewRef(operation));
     Py_XSETREF(road->name, Py_NewRef(name));
     Py_XSETREF(road->ruled_as, Py_XNewRef(ruled_as));
     road->reflected = reflected;
+    Py_XSETREF(road->numbers, Py_XNewRef(numbers_made_by));
     road->vectorcall = road_call;
     return 0;
 }
@@ -5887,6 +5980,7 @@ road_dealloc(PyObject *self)
     Py_XDECREF(road->operation);
     Py_XDECREF(road->name);
     Py_XDECREF(road->ruled_as);
+    Py_XDECREF(road->numbers);
     Py_TYPE(self)->tp_free(self);
 }
 
@@ -7834,6 +7928,8 @@ module_setup(PyObject *module, PyObject *args, PyObject *given)
         || take(given, "origins", &PyDict_Type, &origins) || take(given, "specs", &PyDict_Type, &specs)
         || take(given, "plans", &PyDict_Type, &plans) || take(given, "admissible", &PyDict_Type, &admissible)
         || take(given, "caller", NULL, &python_caller) || take(given, "errstate", NULL, &python_errstate)
+        || take(given, "indexing_kind", &PyUnicode_Type, &indexing_kind) || take(given, "search_kind", &PyUnicode_Type, &search_kind)
+        || take(given, "operator_functions", &PyFrozenSet_Type, &operator_functions)
         || take(given, "view_kind", &PyUnicode_Type, &view_kind) || take(given, "sure_views", &PyFrozenSet_Type, &sure_views)
         || take(given, "fractional_scalars", &PyFrozenSet_Type, &fractional_scalars)
         || take(given, "nonzeros", &PyFrozenSet_Type, &nonzeros) || take(given, "getitem", NULL, &getitem)
