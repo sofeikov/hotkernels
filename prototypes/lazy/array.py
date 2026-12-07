@@ -27,7 +27,7 @@ import sys
 import warnings
 import weakref
 from dataclasses import dataclass
-from types import FrameType
+from types import FrameType, FunctionType
 from typing import Any, Callable, Iterator
 
 import numpy as np
@@ -42,7 +42,7 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 46
+CORE_VERSION = 47
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -147,10 +147,31 @@ OBJECT_KIND = "O"
 # strictness its node is to have, once something asks for the node. One tuple for each pair, made here once, so
 # that such an array is one object and nothing else. In the order the C core reads them: by kind, then strictness.
 VALUED = tuple((kind, strict) for kind in ("", graph.AT_ONCE) for strict in (False, True))
-# The ufunc behind each in-place function of the `operator` module that `LazyArray` has a method for: what
-# `s += v` is for a number, into which nothing is written.
+# The ufunc behind each in-place function of the `operator` module that `x op= y` on an array is NumPy's ufunc
+# for, with `out=x`: what `s += v` is for a number, into which nothing is written, and the loop the C core may make
+# the write by. `**=` is not among them: `ndarray.__ipow__` squares for an exponent of 2, as `**` does
+# (`_binary`), so it is not made by the loop of `np.power`, which IN_PLACE_OPERATORS gives as its rule alone.
+# `@=` is not element by element (`_in_place_at_once`).
 IN_PLACE_UFUNCS = {operator.iadd: np.add, operator.isub: np.subtract, operator.imul: np.multiply,
-                   operator.itruediv: np.true_divide}
+                   operator.itruediv: np.true_divide, operator.ifloordiv: np.floor_divide,
+                   operator.imod: np.remainder, operator.iand: np.bitwise_and, operator.ior: np.bitwise_or,
+                   operator.ixor: np.bitwise_xor, operator.ilshift: np.left_shift,
+                   operator.irshift: np.right_shift}
+# Every in-place operator `ndarray` has that is deferred as a write: by its method's name, the function of the
+# `operator` module, the operator as the node and the log name it, and the ufunc that gives its rule.
+IN_PLACE_OPERATORS = {
+    "__iadd__": (operator.iadd, "x += y", np.add), "__isub__": (operator.isub, "x -= y", np.subtract),
+    "__imul__": (operator.imul, "x *= y", np.multiply), "__itruediv__": (operator.itruediv, "x /= y", np.true_divide),
+    "__ifloordiv__": (operator.ifloordiv, "x //= y", np.floor_divide),
+    "__imod__": (operator.imod, "x %= y", np.remainder), "__ipow__": (operator.ipow, "x **= y", np.power),
+    "__iand__": (operator.iand, "x &= y", np.bitwise_and), "__ior__": (operator.ior, "x |= y", np.bitwise_or),
+    "__ixor__": (operator.ixor, "x ^= y", np.bitwise_xor),
+    "__ilshift__": (operator.ilshift, "x <<= y", np.left_shift),
+    "__irshift__": (operator.irshift, "x >>= y", np.right_shift)}
+# What `divmod(x, y)` is called in the counters and the log.
+DIVMOD_CALL = "divmod"
+# What `x @= y` is called: the one in-place operator of `ndarray` that is made at once (`_in_place_at_once`).
+MATMUL_IN_PLACE = "x @= y"
 # The function of the `operator` module for the ufunc of each binary operator: what a node calls when both operands
 # are numbers. NumPy makes `x / y` on two scalars by the scalar's own operator, not by the ufunc: its warnings say
 # "scalar divide" where the ufunc's say "divide", and a Python complex on the left answers itself, so `1j + x` is
@@ -158,7 +179,8 @@ IN_PLACE_UFUNCS = {operator.iadd: np.add, operator.isub: np.subtract, operator.i
 NUMBER_OPERATORS = {np.add: operator.add, np.subtract: operator.sub, np.multiply: operator.mul,
                     np.true_divide: operator.truediv, np.floor_divide: operator.floordiv, np.remainder: operator.mod,
                     np.power: operator.pow, np.bitwise_and: operator.and_, np.bitwise_or: operator.or_,
-                    np.bitwise_xor: operator.xor, np.less: operator.lt, np.less_equal: operator.le,
+                    np.bitwise_xor: operator.xor, np.left_shift: operator.lshift,
+                    np.right_shift: operator.rshift, np.less: operator.lt, np.less_equal: operator.le,
                     np.greater: operator.gt, np.greater_equal: operator.ge, np.equal: operator.eq,
                     np.not_equal: operator.ne}
 # Those functions, as a node's operation: each gives a number when its operands have no dimensions (`_is_number`).
@@ -1312,7 +1334,8 @@ def _binary(ufunc: np.ufunc, reflected: bool = False, written: Callable[..., Any
     return apply
 
 
-def _on_numbers(operation: Callable[..., Any], ufunc: np.ufunc, args: tuple, frame: FrameType) -> Any:
+def _on_numbers(operation: Callable[..., Any], ufunc: np.ufunc, args: tuple, frame: FrameType,
+                written: Callable[..., Any] | None = None) -> Any:
     """Defer an operator on two numbers as NumPy's scalars make it, or make it at once.
 
     The node calls the scalar's operator, under the ufunc's rule. Where that
@@ -1325,6 +1348,9 @@ def _on_numbers(operation: Callable[..., Any], ufunc: np.ufunc, args: tuple, fra
         ufunc: The ufunc the operator stands for, whose rule gives the shape and element type.
         args: The two operands, in the order written.
         frame: The frame that called the operator.
+        written: What the call made at once calls, when the program wrote another function than `operation`:
+            `operator.ifloordiv` for `s //= v`. A NumPy scalar has no in-place method, so Python makes it by
+            the binary operator, with the same value; but its error names the operator written, `//=`.
 
     Returns:
         A pending lazy array, or the result made at once.
@@ -1335,7 +1361,7 @@ def _on_numbers(operation: Callable[..., Any], ufunc: np.ufunc, args: tuple, fra
     except TypeError:
         deferred = None
     # Not `deferred or ...`: a truth test of a lazy array would compute it.
-    return deferred if deferred is not None else _at_once(operation, f"np.{name}", args, {})
+    return deferred if deferred is not None else _at_once(written or operation, f"np.{name}", args, {})
 
 
 def _number_operands(lazy: "LazyArray", other: Any) -> bool:
@@ -2053,7 +2079,7 @@ def _in_place(apply: Callable[[Any, Any], Any], symbol: str, ufunc: np.ufunc) ->
         if node.shape == () and _is_number(node):
             # A number gets a new one, made by the scalar's operator when the operand is a number too (`_binary`).
             if _number_operands(self, other):
-                return _on_numbers(NUMBER_OPERATORS[ufunc], ufunc, (self, other), sys._getframe(1))
+                return _on_numbers(NUMBER_OPERATORS[ufunc], ufunc, (self, other), sys._getframe(1), apply)
             return _defer_or_call(ufunc, ufunc.__name__, f"np.{ufunc.__name__}", (self, other), sys._getframe(1))
         if _may_defer_write(self) and _fits_elementwise(apply, self, (other,)):
             _defer_write(self, symbol, perform, (other,), sys._getframe(1))
@@ -2069,13 +2095,84 @@ def _in_place(apply: Callable[[Any, Any], Any], symbol: str, ufunc: np.ufunc) ->
             if type(result) is np.ndarray and result.shape == node.value.shape and result.dtype == node.value.dtype:
                 assign_rows(node.value, result)
                 return self
-        evaluate.compute_pending(trigger)
-        evaluate.compute([self._node], trigger)
-        value = self._node.value
-        result = apply(value, _valued(other))
-        return self if result is value else LazyArray(graph.leaf(result, symbol, graph.AT_ONCE, self._node.strict))
+        return _in_place_now(apply, symbol, self, other, trigger)
     write.road = ("inplace", apply, symbol, perform)
     return write
+
+
+def _in_place_now(apply: Callable[[Any, Any], Any], symbol: str, target: "LazyArray", other: Any,
+                  trigger: Trigger) -> "LazyArray":
+    """Make an in-place operator at once: everything pending first, then NumPy's operator on the memory.
+
+    Args:
+        apply: The function of the `operator` module, such as `operator.iadd`.
+        symbol: The operator as written, for the result's node when it is a new array.
+        target: The lazy array the operator is written on.
+        other: The operator's right-hand side.
+        trigger: What the computing is logged as.
+
+    Returns:
+        `target` itself when NumPy wrote into its memory, so every name for
+        it reads the new contents; a new lazy array when NumPy gave a new
+        value instead, as for a number, whose `s op= v` is `s = s op v`.
+
+    Raises:
+        Exception: NumPy's, for operands the operator does not take.
+    """
+    evaluate.compute_pending(trigger)
+    evaluate.compute([target._node], trigger)
+    value = target._node.value
+    result = apply(value, _valued(other))
+    return target if result is value else LazyArray(graph.leaf(result, symbol, graph.AT_ONCE, target._node.strict))
+
+
+def _in_place_at_once(apply: Callable[[Any, Any], Any], symbol: str) -> Callable[..., Any]:
+    """Build the method for an in-place operator that is never deferred: `@=`.
+
+    `x @= y` is not element by element: each element written reads a row
+    of what `x` held, so the write is no update of each element by its own
+    old value, which is what a deferred write is (`_fits_elementwise`). It
+    is made as a write that cannot wait is: everything pending is computed
+    and NumPy's operator writes into the array's memory, with NumPy's error
+    for operands of the wrong shape.
+
+    Args:
+        apply: The function of the `operator` module, `operator.imatmul`.
+        symbol: The operator as written, for the counters and the log.
+
+    Returns:
+        The method. It returns the array itself, written into, or what NumPy
+        gave for a number, which it does not write into: NumPy's scalars
+        have no `@=` and raise its `TypeError`.
+    """
+    def write(self, other):
+        """Apply the in-place operator at once, with NumPy's meaning."""
+        graph.fallback(graph.WRITE, symbol)
+        return _in_place_now(apply, symbol, self, other, Trigger(graph.WRITE, symbol))
+    return write
+
+
+def _divmod(reflected: bool = False) -> Callable[..., Any]:
+    """Build the method for `divmod()`, which is made at once.
+
+    `divmod(x, y)` is `np.divmod`, a ufunc of two outputs, and the deferred
+    set holds ufuncs of one (docs/lazy-design.md, "The deferred set"). It is
+    not written as `x // y` and `x % y` either: NumPy's warnings for it name
+    `divmod`, and on two numbers it is the scalar's own `divmod`. So it is
+    made at once, on the values, by Python's `divmod` as the program wrote it.
+
+    Args:
+        reflected: True for the method Python calls when the lazy array is on the right.
+
+    Returns:
+        A method that gives the quotient and the remainder as a tuple of two
+        lazy arrays that have their values.
+    """
+    def apply(self, other):
+        """Make `divmod` on the two operands at once, in the order written."""
+        args = (other, self) if reflected else (self, other)
+        return _at_once(divmod, DIVMOD_CALL, args, {})
+    return apply
 
 
 def _write_out(function: Callable[..., Any], call: str, args: tuple, target: Any) -> bool:
@@ -2865,10 +2962,22 @@ class LazyArray:
     __eq__, __ne__ = _binary(np.equal), _binary(np.not_equal)
     __neg__, __pos__ = _unary(np.negative), _unary(np.positive)
     __abs__, __invert__ = _unary(np.absolute), _unary(np.invert)
-    __iadd__ = _in_place(operator.iadd, "x += y", IN_PLACE_UFUNCS[operator.iadd])
-    __isub__ = _in_place(operator.isub, "x -= y", IN_PLACE_UFUNCS[operator.isub])
-    __imul__ = _in_place(operator.imul, "x *= y", IN_PLACE_UFUNCS[operator.imul])
-    __itruediv__ = _in_place(operator.itruediv, "x /= y", IN_PLACE_UFUNCS[operator.itruediv])
+    __lshift__, __rlshift__ = _binary(np.left_shift), _binary(np.left_shift, reflected=True)
+    __rshift__, __rrshift__ = _binary(np.right_shift), _binary(np.right_shift, reflected=True)
+    __divmod__, __rdivmod__ = _divmod(), _divmod(reflected=True)
+    __iadd__ = _in_place(*IN_PLACE_OPERATORS["__iadd__"])
+    __isub__ = _in_place(*IN_PLACE_OPERATORS["__isub__"])
+    __imul__ = _in_place(*IN_PLACE_OPERATORS["__imul__"])
+    __itruediv__ = _in_place(*IN_PLACE_OPERATORS["__itruediv__"])
+    __ifloordiv__ = _in_place(*IN_PLACE_OPERATORS["__ifloordiv__"])
+    __imod__ = _in_place(*IN_PLACE_OPERATORS["__imod__"])
+    __ipow__ = _in_place(*IN_PLACE_OPERATORS["__ipow__"])
+    __iand__ = _in_place(*IN_PLACE_OPERATORS["__iand__"])
+    __ior__ = _in_place(*IN_PLACE_OPERATORS["__ior__"])
+    __ixor__ = _in_place(*IN_PLACE_OPERATORS["__ixor__"])
+    __ilshift__ = _in_place(*IN_PLACE_OPERATORS["__ilshift__"])
+    __irshift__ = _in_place(*IN_PLACE_OPERATORS["__irshift__"])
+    __imatmul__ = _in_place_at_once(operator.imatmul, MATMUL_IN_PLACE)
 
 
 # The roads the C core can stand on, beside the operators and reductions that say so where they are made.
@@ -2934,6 +3043,30 @@ def _set_up(core: Any) -> None:
                deferred_kinds="".join(sorted(rules.DEFERRED_KINDS)), out_places=_out_places)
 
 
+def _unspecialise(method: Callable[..., Any]) -> None:
+    """Have the interpreter stop calling a Python method that a road of the C core has replaced on its class.
+
+    CPython specialises `x[i]` on a class whose `__getitem__` is a Python
+    function: the instruction calls the function directly, from
+    a cache on the class that is checked against the function's version. A
+    change to the class empties that cache, but only while the class has a
+    version tag of its own, and a class is given a limited number of them:
+    one that has been changed often enough (a thousand times on 3.13), as
+    `LazyArray` is when the core is put in place and taken away again and
+    again, keeps the cache through every later change. `x[i]` would then go on calling the Python method
+    where the core's road stands, which answers rightly but not as quickly,
+    and with a number inside a lazy array where the road hands over NumPy's
+    scalar. Setting the function's code gives it a new version, which the
+    cache no longer matches, so the instruction asks the class again.
+
+    Args:
+        method: The method the road stands in for: a Python function, or
+            anything else, which is left as it is.
+    """
+    if isinstance(method, FunctionType):
+        method.__code__ = method.__code__
+
+
 def use_core(core: Any) -> None:
     """Take the C core for writing nodes, or put it away.
 
@@ -2977,12 +3110,14 @@ def use_core(core: Any) -> None:
         if road is not None:
             _stood_in_for[name] = method
             setattr(LazyArray, name, core.Road(road[0], method, *road[1:]))
+            _unspecialise(method)
     for owner in (namespace.LazyCallable, namespace.LazyNumPy):
         for name, method in list(vars(owner).items()):
             road = getattr(method, "road", None)
             if road is not None:
                 _stood_in_for_elsewhere.append((owner, name, method))
                 setattr(owner, name, core.Road(road[0], method, *road[1:]))
+                _unspecialise(method)
     # `x.T` is a property, which carries no attribute of its own: `np.transpose(x)`, deferred.
     _stood_in_for["T"] = transposed = vars(LazyArray)["T"]
     LazyArray.T = core.Road("attribute", transposed.fget, np.transpose, "transpose")

@@ -54,7 +54,7 @@
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 46
+#define CORE_VERSION 47
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
@@ -2902,6 +2902,12 @@ in_place_now(PyObject *target, PyObject *other, PyObject *apply)
         /* `s += v` on a NumPy scalar is `s = s + v`, the scalar's own operator: 35 ns in the eager program. The
          * ufunc on two numbers, which this was, is a call of 600 ns. */
         PyObject *made = number_in_place(ufunc, target, other);
+        if (made == NULL && PyErr_ExceptionMatches(PyExc_TypeError)) {
+            /* Types the scalar's operator does not take: Python's error names the operator written, `//=`, where
+             * the scalar's names `//`. Nothing was computed, so `array._in_place` raises it in those words. */
+            PyErr_Clear();
+            return Miss;
+        }
         if (made != Miss) {
             return made;
         }
