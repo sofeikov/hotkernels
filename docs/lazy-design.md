@@ -360,19 +360,51 @@ A node is computed once. Its value is kept while the program holds the lazy arra
 
 ### What is computed without `gather()`
 
-| What the program does | What it gets | What is computed first |
-|---|---|---|
-| `float(x)`, `int(x)`, `complex(x)` | A Python number | `x` |
-| `if x > 0:`, `while`, `and`, `or`, `not`, `bool(x)` | A truth value | `x` |
-| `range(n)` | An integer | `n` |
-| `f"{x:.3f}"` | The value, formatted. `f"{x}"` is the description and computes nothing | `x` |
-| `v in x` | A truth value | `x` |
-| `x.tolist()`, `x.item()`, `np.allclose(x, y)`, `np.array_equal(x, y)` | NumPy's plain Python value | The call's operands |
-| `np.asarray(x)`, `np.array(x)` with the real module, `plt.plot(x)`, `rng.permutation(x)`, `a[i] = x` and `a[x]` on a plain `a` | NumPy is given an `ndarray` | Everything pending |
-| `a += x`, `np.multiply(x, 2, out=a)`, `np.copyto(a, x)` with a plain `a` | NumPy writes `x`'s values into `a` | Everything pending |
-| `x.flat`, `x.real`, `x.data`, `x.ctypes` | The attribute of the computed array | Everything pending |
-| `for row in x:`, `list(x)` | Lazy views of the first dimension, `x[0]`, `x[1]`, ...; of one dimension that has its values, its elements, each with its value | Nothing: no value is needed |
-| `memoryview(x)`, a function that takes a buffer | `TypeError` | Nothing: a lazy array has no buffer |
+Every road by which a value can leave a lazy array, found as [Where the list comes from](#where-the-list-comes-from) says. "Raises" in the last column means `NotGathered`, raised before anything is computed or written, also when the array has its values; "As lenient" means a strict array does the same as any other.
+
+| What the program does | What it gets | What is computed first | A strict array |
+|---|---|---|---|
+| *Python's conversions* | | | |
+| `float(x)`, `int(x)`, `complex(x)`, `math.floor(x)`, `math.ceil(x)`, `"%f" % x` | A Python number. `math.floor` and `math.ceil` go through `float()`, as they do for NumPy's scalars | `x` | Raises |
+| `round(x)`, `round(x, n)`, `math.trunc(x)` | What NumPy's scalar answers: `round(np.float64)` is an `int`, `round(np.float32, 1)` an `np.float32`, `math.trunc(np.float32)` NumPy's `TypeError` | `x` | Raises |
+| The same of an array with a dimension | NumPy's `TypeError`: `ndarray` defines neither `__round__` nor `__trunc__` | Nothing | As lenient |
+| `if x > 0:`, `while`, `and`, `or`, `not`, `bool(x)` | A truth value | `x` | Raises |
+| `range(n)`, `a[n]` on a list, `operator.index(n)` | An integer | `n` | Raises |
+| `operator.index(x)` of an array with a dimension | NumPy's `TypeError`, which no value changes | Nothing | As lenient |
+| `f"{x:.3f}"` | The value, formatted. `f"{x}"`, `str(x)` and `repr(x)` are the description and compute nothing | `x` | Raises |
+| `v in x` | A truth value | `x` | Raises |
+| `for row in x:`, `list(x)`, `reversed(x)`, `len(x)` | Lazy views of the first dimension, `x[0]`, `x[1]`, ...; of one dimension that has its values, its elements, each with its value | Nothing: no value is needed | As lenient |
+| `hash(x)`, `del x[i]` | A `TypeError`, as for an `ndarray`; NumPy's `ValueError` | Nothing | As lenient |
+| *NumPy's protocols* | | | |
+| `np.asarray(x)`, `np.array(x)` with the real module, `plt.plot(x)`, `rng.permutation(x)`, `a[i] = x` and `a[x]` on a plain `a`: `__array__` | NumPy is given an `ndarray` | Everything pending | Raises |
+| `a += x`, `np.multiply(x, 2, out=a)`, `np.copyto(a, x)`, `np.put_along_axis(a, i, x, 0)` with a plain `a` | NumPy writes `x`'s values into `a` | Everything pending | Raises |
+| `np.from_dlpack(x)`, and any library's `from_dlpack`: `__dlpack__` | An array of that library on the same memory | Everything pending | Raises |
+| `x.__dlpack_device__()`, `x.device` | The CPU, as for every `ndarray` | Nothing | As lenient |
+| `__array_interface__`, `__array_struct__` | `AttributeError`, so NumPy goes on to `__array__` | Nothing | As lenient |
+| `np.dtype(x)`, which reads `x.dtype` | The element type | Nothing | As lenient |
+| `memoryview(x)`, `f.write(x)`, `np.frombuffer(x)`, a function that takes a buffer | `TypeError`: a lazy array has no buffer ([What differs from NumPy](#what-differs-from-numpy), item 8) | Nothing | As lenient |
+| `bytes(x)`, `bytearray(x)` | With no buffer, Python reads `x` as a sequence of integers (item 8): each element of one dimension through `operator.index`, which computes it; `TypeError` for an array of more dimensions | One dimension: `x`. More: nothing | One dimension: raises. More: as lenient |
+| `x.__array_namespace__()` | `AttributeError` (item 8) | Nothing | As lenient |
+| *Attributes of `ndarray` that are not methods* | | | |
+| `x.shape`, `x.dtype`, `x.ndim`, `x.size`, `x.itemsize`, `x.nbytes`, `x.T` | Known without values, but a length a pending mask decides ([A length that depends on values](#a-length-that-depends-on-values)) | Nothing | As lenient |
+| `x.flat`, `x.real`, `x.imag`, `x.mT`, `x.data`, `x.ctypes`, `x.base`, `x.flags`, `x.strides` | The attribute of the computed array | Everything pending | Raises |
+| *Methods of `ndarray` whose answer is not an array* | | | |
+| `x.tolist()`, `x.item()`, `x.tobytes()`, `x.dumps()` | NumPy's Python value | `x` and the call's other lazy arguments | Raises |
+| `x.tofile(f)`, `x.dump(f)` | The values written to the file | `x` | Raises, and nothing is written |
+| `x.setflags(write=False)` | NumPy's change to the computed array, which holds for later writes: `x[0] = 1` then raises NumPy's `ValueError` on its line | Everything pending, as for a write made at once | As lenient |
+| `x.sort()`, `x.fill(v)` and the other methods that write | See [Writes](#writes) | Everything pending | As lenient |
+| `x._set_shape(...)` and every other name that starts with an underscore | `AttributeError` | Nothing | As lenient |
+| `x.is_integer()`, `x.as_integer_ratio()`, `x.hex()`, `x.bit_count()`, `x.numerator` of an array without dimensions: what NumPy's scalar has and `ndarray` lacks | NumPy's scalar's answer | `x` | Raises |
+| *NumPy functions whose answer is not an array* | | | |
+| `np.allclose`, `np.array_equal`, `np.array_equiv`, `np.array2string`, `np.array_repr`, `np.array_str`, `np.shares_memory`, `np.may_share_memory` | NumPy's Python value | The call's lazy arguments | Raises |
+| `np.save`, `np.savez`, `np.savez_compressed`, `np.savetxt` | The values written to the file | The call's lazy arguments | Raises, and nothing is written |
+| `np.result_type`, `np.can_cast`, `np.common_type`, `np.iscomplexobj`, `np.isrealobj`, `np.einsum_path`, `np.shape`, `np.ndim`, `np.size` | NumPy's answer, from the shape and the element type | Nothing | As lenient |
+| Any other call made at once that answers with a Python value: `np.linalg.matrix_rank` of a vector, `np.min_scalar_type` | NumPy's Python value | The call's operands, as for every call made at once | Raises, once the operands are computed |
+| *Copying and serialising* | | | |
+| `copy.copy(x)`, `copy.deepcopy(x)` | A new lazy array; a write into either never reaches the other. `np.copy(x)`, which keeps the layout as `ndarray.__copy__` does. Of an array of objects, NumPy's deep copy, made at once | Nothing; for objects, `x` | As lenient |
+| `pickle.dumps(x)`, `pickle.dump(x, f)`, and what is built on them: `multiprocessing`, `joblib`, `shelve` | NumPy's pickle of the values. `pickle.loads` gives a lazy array that has them | `x`; from protocol 5, which can hand NumPy's memory to a buffer callback, everything pending | Raises |
+| `x.__getstate__()` | None, as for an `ndarray`: the layer's own state is a graph, not the array | Nothing | As lenient |
+| `sys.getsizeof(x)` | The size of the lazy array, not of its values (item 8) | Nothing | As lenient |
 
 Two rules decide how much is computed.
 
@@ -380,6 +412,18 @@ Two rules decide how much is computed.
 - **An array handed out, or an `ndarray` about to be written: everything pending.** Whoever receives an `ndarray` may write into it, and `a[i] = x` on a plain `a` reaches a lazy array the same way `np.asarray(x)` does. A pending operation may still read the memory that is about to change. Once nothing is pending, the program is in the state the eager program would be in, and whatever happens next is NumPy's. It is the rule for a write that is made at once ([Writes](#writes)), applied wherever memory changes hands, and it is never more work than eager NumPy had done by that line.
 
 **What continues from an array that left is plain NumPy.** `np.asarray(x)` is an `ndarray`; what a library computes from it is computed at once and is not in any graph, until a result meets a lazy array again. The program is right. It may be less lazy than it looks, which is what the log is for.
+
+#### Where the list comes from
+
+The table is read from the sources of the installed NumPy, 2.5.5, and of Python, not from memory, and the layer's lists of NumPy's functions and methods are held to NumPy by `tests/test_lazy_roads.py`.
+
+- **What NumPy asks an object that is not an `ndarray`.** Every name NumPy looks up on an object is interned once, in `numpy/_core/src/multiarray/npy_static_data.c`: `__array__`, `__array_function__`, `__array_ufunc__`, `__array_struct__`, `__array_interface__`, `__array_priority__`, `__array_wrap__`, `__array_finalize__`, `__numpy_dtype__`, and `__dlpack__`, which only `np.from_dlpack` asks for (`dlpack.c`). How NumPy turns an object into an array is `_array_from_array_like` in `ctors.c`: the buffer protocol first, and an error from it is cleared without a word; then `__array_struct__`, then `__array_interface__`, then `__array__`. `np.dtype(obj)` reads `__numpy_dtype__` and then `dtype` (`descriptor.c`). A lazy array answers `__array__`, `__array_function__`, `__array_ufunc__`, `__dlpack__` and `dtype`, and none of the others.
+- **Every attribute of `ndarray` that is not a method,** from `getset.c` and `dir(np.ndarray)`: one row each in the table above.
+- **Every method of `ndarray` whose answer is not an array,** from the method table in `methods.c` and `array_api_standard.c`, each called. `VALUE_METHODS`, `WRITING_METHODS` and `MEMORY_METHODS` in `array.py` hold them, and a test calls every method of `ndarray` that takes no argument and fails if one gives neither an array nor a number and is on no list.
+- **Every NumPy function whose answer is not an array.** Each function NumPy hands to `__array_function__`, in `numpy`, `numpy.linalg` and `numpy.fft`, was called on small arrays, and those that answered None or a Python value were kept: the writers of [Writes](#writes), the senders of `array.SENDING_FUNCTIONS`, and the questions of `array.TYPE_QUESTIONS`. A test does the same calls and fails on a function that is on no list. A function whose first parameter is a file is a sender by that alone.
+- **What Python asks an object for,** from the special methods `float` and NumPy's scalars define beyond `ndarray`'s (`__round__`, `__trunc__`, `__floor__`, `__ceil__`), and from the installed `copy.py`, `copyreg.py` and `pickle.py`: `__copy__`, `__deepcopy__`, `__reduce_ex__`, `__reduce__`, `__getstate__`, `__getnewargs__`. The buffer protocol is `__buffer__` from Python 3.12 (PEP 688).
+
+The search found eleven roads that were wrong, now as the table says: `copy.copy(x)` shared the original's contents, so a write into the copy reached the original; pickling wrote the pending graph and the arrays it read, without a word and past a strict array; `np.save` and the other writers of files, `x.tofile` and `x.dump` wrote the values of a strict array; `x.tolist()` and the other methods that give Python data computed a strict array before refusing; `np.put_along_axis` into a plain `ndarray` wrote lazy values without computing what read that `ndarray`; `x._set_shape` reached the computed array behind the layer; `x.setflags(write=False)` was lost on a later deferred write; `round(x)` and `math.trunc(x)` of a lazy number, and the methods of NumPy's scalars, raised where NumPy answers; `operator.index(x)` of an array with a dimension computed it before NumPy's refusal; the questions of `TYPE_QUESTIONS` computed their arguments, and a strict array refused them; `x.device` did too.
 
 ### Why it computes instead of raising
 
@@ -397,7 +441,7 @@ What it costs:
 
 `hotkernels.get_lazy(strict=True)` gives a stand-in whose arrays raise `NotGathered` wherever the table above computes. Iteration and `print(x)` need no value and work as before.
 
-- **It is how an unnoticed road to the memory is found.** NumPy asks an object for `__array_interface__` and `__array_struct__` before it calls `__array__`. A lazy array that answered those, for instance by passing unknown attributes on to the computed array, would hand over its memory without the layer hearing of it: no log line, and nothing pending computed first. With computing on the spot the results still look right whenever the array happens to be computed already, so nothing shows. On a strict array every known road raises, so a road nobody thought of is the one that does not, and a test finds it. The layer's own tests run strict for this reason, and a lazy array passes on methods only, never a double-underscore name ([What an unknown attribute gets](#what-an-unknown-attribute-gets)).
+- **It is how an unnoticed road to the memory is found.** NumPy asks an object for `__array_interface__` and `__array_struct__` before it calls `__array__`. A lazy array that answered those, for instance by passing unknown attributes on to the computed array, would hand over its memory without the layer hearing of it: no log line, and nothing pending computed first. With computing on the spot the results still look right whenever the array happens to be computed already, so nothing shows. On a strict array every known road raises, so a road nobody thought of is the one that does not, and a test finds it. The layer's own tests run strict for this reason, and a lazy array passes on methods only, never a name that starts with an underscore ([What an unknown attribute gets](#what-an-unknown-attribute-gets)). `tests/test_lazy_roads.py` takes every road of [What is computed without `gather()`](#what-is-computed-without-gather) with a pending strict array and checks that nothing was computed or written.
 - **It is for a hot path that must not compute by accident.** Code that has been made lazy on purpose can say that a value needed without `gather()` is a mistake there.
 - **Strictness belongs to the array, not to the process.** What is computed from a strict array is strict, in whatever file and beside whatever other array. A program can be strict in one part and not in another, and nothing global is switched.
 - **A strict array raises even when it is already computed.** No work would be hidden in that case, but the program would then behave differently depending on whether something had been gathered earlier.
@@ -454,7 +498,7 @@ With fusion switched on a write costs less again: an expression assigned to part
 
 ### What differs from NumPy
 
-A user has to know seven things.
+A user has to know eight things.
 
 1. **A value needed without `gather()` is computed where it is needed,** and what continues from an array that left is plain NumPy. The program is right and may be less lazy than it looks; the log and a recording say where. See [What is computed without `gather()`](#what-is-computed-without-gather).
 2. **A lazy array is not an `ndarray`.** `isinstance(x, np.ndarray)` is False. See [Types](#types-what-changes-for-the-user).
@@ -476,6 +520,7 @@ A user has to know seven things.
    - **A NumPy scalar on the left of an operator with a lazy number,** `np.float64(2) ** x`, is handed by NumPy's scalar to the ufunc: the layer is called as for `np.power(np.float64(2), x)` written out, which NumPy answers by the ufunc. The values and the types are NumPy's; a warning's words, and the words of a `TypeError` for types the operator does not take (`np.complex128(1j) // x`), are the ufunc's: "power" where NumPy's scalar says "scalar power". Where small calls are made at once with the C core's roads for numbers ([lazy-replay-design.md](lazy-replay-design.md#elements-and-numbers)), it is the other way round for the four operators those roads make: `np.float64(1) / x` is NumPy's, and `np.divide(x, 0)` written out warns of "scalar divide".
 
    For a number of a strict array, which hands nothing out, `1j + x` stays a lazy array: it says complex128, and its value, gathered, is Python's complex.
+8. **Some roads to the memory are closed.** A lazy array has no buffer: `memoryview(x)`, `f.write(x)`, `np.frombuffer(x)`, `struct.unpack_from(fmt, x)`, a Cython function taking `double[:]` and every other reader of the buffer protocol raise `TypeError`, and `bytes(x)` reads `x` as a sequence of integers, where NumPy gives the raw bytes; pass `x.gather()`. It answers neither `__array_namespace__` nor `__setstate__`, so a library that looks for the array API takes it for something else, which is usually to ask NumPy for an array. `sys.getsizeof(x)` is the size of the lazy array, not of its values. Why the buffer and the namespace stay closed is in the [open questions](#open-questions).
 
 ## With `hotkernels.install()`
 
@@ -817,7 +862,7 @@ Every node without a value is in one list, held weakly. It is a set of weak refe
 - **An in-place operator made at once on rows of a few elements is made as an expression and an assignment,** when a planner is set: NumPy's in-place loop is called for each row of an array that does not lie in one run, and the planner's module makes `view + other` by one loop over the rows and assigns its rows by another ([lazy-fusion-design.md](lazy-fusion-design.md#as-the-graph-is-built)). The array, and every view of its memory, holds what NumPy's operator would have left.
 - **A view the layer keeps no record of makes a write happen at once.** While small calls are made at once, a view of an array that has its values holds NumPy's view alone ([The C core](#the-c-core)). A deferred write is computed into a copy when anything still refers to the array's memory, which such a view does, so the view would go on showing what the array held. A write into an array that has its values is therefore made at once, where every view sees it, when the array's memory is another array's (it is such a view itself) or when anything but its node refers to its `ndarray`. NumPy's view holds a reference to the array it is a view of and CPython counts references exactly, so no such view is missed. A view on a cell and an `ndarray` the program holds count too: the write is then made at once where it could have waited, which costs time and changes no value. The rule holds from the first time the switch is set, since a view outlives the limit it was taken under.
 
-**Which writes are deferred:** the in-place operators `+= -= *= /=`; `x[index] = v`, also through an index that holds lazy arrays still pending: arrays of integers, or one mask, or positions whose number is not known, when what is assigned is a number or was made from a selection by the same mask or the same positions; an index the layer would not defer a read through is not deferred for a write either; a ufunc with `out=x`; `np.clip(..., out=x)`; `np.round(..., out=x)` and `np.around(..., out=x)`. **Which are made at once whatever the array:** `np.copyto`, `np.putmask`, `np.place`, `np.put`, `np.fill_diagonal`, `ufunc.at`, and the methods `sort`, `fill`, `put`, `partition`, `resize`, `itemset`, `setfield` and `byteswap`. A NumPy function that writes into an argument and is on neither list would be made at once without the pending work being computed first; the lists have to be checked against NumPy as part of the build.
+**Which writes are deferred:** the in-place operators `+= -= *= /=`; `x[index] = v`, also through an index that holds lazy arrays still pending: arrays of integers, or one mask, or positions whose number is not known, when what is assigned is a number or was made from a selection by the same mask or the same positions; an index the layer would not defer a read through is not deferred for a write either; a ufunc with `out=x`; `np.clip(..., out=x)`; `np.round(..., out=x)` and `np.around(..., out=x)`. **Which are made at once whatever the array:** `np.copyto`, `np.putmask`, `np.place`, `np.put`, `np.fill_diagonal`, `np.put_along_axis`, `ufunc.at`, and the methods `sort`, `fill`, `put`, `partition`, `resize`, `itemset`, `setfield` and `byteswap`. A NumPy function that writes into an argument and is on neither list would be made at once without the pending work being computed first. The functions are checked against NumPy by a test: every function NumPy hands to `__array_function__` that answers None is a writer or sends its values to a file ([Where the list comes from](#where-the-list-comes-from)); `np.put_along_axis` was missing until that test.
 
 **A call that names its output is a write, however it names it.** `out` may be given by keyword or by position, to a function or to a method of the array: `np.sum(x, 0, None, y)` and `x.sum(0, None, y)` write into `y` as `np.sum(x, 0, out=y)` does. Where a function or a method takes `out` by position is read from its signature, once for each (`array._out_place`). A ufunc needs none of this: NumPy hands it `out` by keyword however it was written. A function with its output as its last argument by position is the call with `out=`, and is deferred where that one is (`np.clip(x, lo, hi, y)`, `np.round(x, 2, y)`). Every other such call, the methods among them (`x.sum(axis=0, out=y)`, `x.cumsum(out=y)`, `x.clip(0, 1, out=y)`, `x.dot(v, y)`), is made at once after everything pending is computed, so an expression written before it reads what the output held. A function whose signature Python cannot read is taken to name its output by keyword or not at all.
 
@@ -827,10 +872,10 @@ One lock guards every evaluation. Lazy arrays can be used from several threads; 
 
 Every road by which a value can leave a lazy array without `gather()` goes through one function. It is given what asked (`float()`, `Conversion to an ndarray`, `np.add`), whether an array is handed out, and the nodes whose values are needed.
 
-- **For a strict array it raises `NotGathered`** and computes nothing.
+- **For a strict array it raises `NotGathered`** and computes nothing. The one exception is the last net below: a call made at once has computed its operands, as every call made at once does, before its answer turns out to be a Python value.
 - **Otherwise it counts and logs,** then computes: everything pending first if an array is handed out or an `ndarray` is about to be written, and then the nodes asked for. The computation is told what triggered it, so a recording has it as a graph of kind `needed`.
 - **A number, a truth value or a string asked of arrays that have their values is given without counting or logging.** Nothing is computed for it, so no graph is cut and a recording gains no graph. An array handed out is counted whether or not it has its values: what continues from it is plain NumPy.
-- **The roads are:** the conversions Python asks an object for (`__float__`, `__int__`, `__complex__`, `__bool__`, `__index__`, `__contains__`, and `__format__` with a specification); `__array__`, which is how NumPy and every library built on it ask; a ufunc or a function whose `out` or target is a plain `ndarray`; an attribute of `ndarray` that is not a method; and a call made at once whose answer is a plain Python value.
+- **The roads are:** the conversions Python asks an object for (`__float__`, `__int__`, `__complex__`, `__bool__`, `__index__`, `__contains__`, `__round__`, `__trunc__`, and `__format__` with a specification); `__array__`, which is how NumPy and every library built on it ask, and `__dlpack__`; pickling (`__reduce_ex__`); a ufunc or a function whose `out` or target is a plain `ndarray`; an attribute of `ndarray` that is not a method; a method of `ndarray` or a function of NumPy that gives the values as Python data or writes them to a file (`array.VALUE_METHODS`, `array.SENDING_FUNCTIONS`), refused before anything is computed; and, as the last net, any other call made at once whose answer turns out to be a plain Python value. The whole list, with where each came from, is the table of [What is computed without `gather()`](#what-is-computed-without-gather).
 - **It is told to the log, to the summary and to a recording** ([What the layer says](#what-the-layer-says)).
 - **`np.isscalar(x)` of the stand-in is the last of those** for a lazy array without dimensions: the answer is NumPy's for the value, so the value is computed. Of an array with a dimension the shape answers, and nothing is computed.
 - **Iteration is not one of the roads.** `for row in x:` gives `x[0]`, `x[1]`, and so on, each a deferred view: the length is the shape's, and no value is needed unless a mask decides that length. Over one dimension of an array that has its values each is an element read on the spot ([The deferred set](#the-deferred-set)), which is still a lazy array.
@@ -884,8 +929,10 @@ All of this is for a person reading a run, and each part has its lever: which lo
 
 A lazy array answers a method it does not define with `ndarray`'s, made at once: `x.clip(0, 1)`, `x.argsort()`, `x.repeat(2)`. `x.view(...)` is a method it defines, for the sake of `x.view(type(x))` ([What a library asks a lazy array](#what-a-library-asks-a-lazy-array)); with an element type it is made at once like these. Two limits keep that from becoming a way out:
 
-- **No double-underscore name is passed on.** `__array_interface__` and `__array_struct__` would hand NumPy the memory behind the layer's back; see [Strict arrays](#strict-arrays).
+- **No name that starts with an underscore is passed on.** `__array_interface__` and `__array_struct__` would hand NumPy the memory behind the layer's back; see [Strict arrays](#strict-arrays). `ndarray._set_shape` and `_set_dtype` would change the computed array without the layer knowing.
 - **An attribute that is not a method is the values themselves:** `x.flat`, `x.real`, `x.data`. The array is computed, with everything else pending, and the attribute of the result is returned; a strict array raises.
+- **A method that gives the values as Python data or writes them to a file** (`x.tolist()`, `x.item()`, `x.tobytes()`, `x.dumps()`, `x.tofile(f)`, `x.dump(f)`) computes the array and no more, and a strict array raises before anything is computed or written. `x.setflags(...)` is made after everything pending, as a write, and the array's memory is known outside from then on, so that a write into an array made read-only is refused on its line.
+- **An array without dimensions also answers what NumPy's scalar of its element type has and `ndarray` lacks:** `x.is_integer()`, `x.as_integer_ratio()`, `x.hex()`, `x.bit_count()`, `x.numerator`, each computed as `x.item()` is.
 
 ### What a library asks a lazy array
 
@@ -1037,15 +1084,24 @@ y.gather()               # by reference: [10., 2., 4.]      copied when met: [0.
 - *A warning the first time, as Python's `warnings` would give:* seen without setting up logging, and noise for a program that means what it does.
 - What further loggers should exist under the same name, for time or memory, is not designed.
 
+**Should a lazy array export a buffer?**
+
+- *No* (the prototype): `memoryview(x)` and every reader of a buffer raise `TypeError`. NumPy asks for the buffer before it asks for `__array__` and clears whatever error the buffer raised (`ctors.c`, `_array_from_array_like`). A lazy array that exported one would have every conversion of NumPy's, `np.asarray(x)` with the real module and every library's, go through it: a different array, whose base is a `memoryview`; a read-only array for a number, where `np.asarray(np.float64(1))` is writeable; an element type the buffer cannot carry, `datetime64` among them, failing once and then counted a second time through `__array__`. A `__buffer__` that only raised, for a message that says to call `gather()`, would cost an exception in every such conversion and would make `isinstance(x, collections.abc.Buffer)` true of something that is not one. Python 3.11, which the package supports, cannot define the protocol in Python at all.
+- *Yes, computed and handed out like `np.asarray(x)`:* `memoryview(x)`, `f.write(x)` and `hashlib.sha256(x)` would work as they do for an `ndarray`, at the price of the differences above in NumPy's own conversions.
+
+**Should a lazy array answer `__array_namespace__`?**
+
+- *No* (the prototype): libraries that support the array API (`array_api_compat`, SciPy and scikit-learn with it switched on) take a lazy array for an unknown object; most then ask NumPy for an array, which is the road of `__array__`.
+- *Yes, with the stand-in:* such a library would compute with the layer, lazily. The stand-in answers the names NumPy has and is not checked against the array API standard, whose functions differ from NumPy's in places.
+
 **The graph tools** have their open questions in their own documents: [recording](lazy-recording-design.md#open-questions) and [the page](lazy-graph-page-design.md#open-questions).
 
 ## Not examined
 
 - **Other array types as operands.** A masked array, an `np.matrix` or a pandas Series beside a lazy array is made at once by this design; which of the two types NumPy lets decide such a call was not probed.
-- **The list of calls that write.** It was written from memory of NumPy's API, not checked against it.
-- **Other roads to the memory.** The buffer protocol and `__dlpack__` are not defined by the prototype, so for every lazy array, strict or not, `memoryview(x)` raises a `TypeError` and `np.from_dlpack(x)` an `AttributeError` that names `__dlpack__`. Whether anything else reaches values was not searched for systematically: pickling, `copy.copy` and `np.save` were not looked at. [Issue 270](https://github.com/sofeikov/hotkernels/issues/270) is that search.
+- **The list of calls that write, beyond NumPy's own functions.** NumPy's functions are checked against NumPy ([Where the list comes from](#where-the-list-comes-from)); a generator's `shuffle`, `ufunc.at` and the methods that write were not searched for the same way.
+- **Other libraries' protocols.** The roads were searched in NumPy's and Python's sources ([Where the list comes from](#where-the-list-comes-from)). A library may ask an object for a protocol of its own, `__cuda_array_interface__`, `__arrow_c_array__`, `__torch_function__`; a lazy array answers none of them, and which libraries then go on to `__array__` was not checked. Code that reads the layer's private attributes reaches its graph, as it would any object's insides.
 - **A codebase that uses other libraries, in this document.** The ten programs above use NumPy alone. Lazy arrays handed to other libraries are in the ten programs of [lazy-codebases-findings.md](lazy-codebases-findings.md), which run code of Matplotlib, pvlib, scikit-image, scikit-learn, SALib, prysm, Astropy and python_speech_features on the stand-in's arrays, and in the programs of fusion's corpus that call pandas, scikit-learn, scikit-image, Astropy, trimesh and empyrical ([lazy-fusion-design.md](lazy-fusion-design.md#the-corpus)).
-- **Pickling and copying a lazy array.** Not tried.
 - **`install(inexact=True)` and the bottleneck hooks with the layer.** Only the default `install()` was run.
 - **The other architecture, in this document.** The measurements of this document were taken on ARM64 macOS. The layer's Python is the same everywhere, and its C core is portable C, built and run on ARM64 macOS and on x86-64 Linux, where the programs of [lazy-codebases-findings.md](lazy-codebases-findings.md) were timed with the layer's nodes written by it; fusion on x86-64 is in [lazy-fusion-design.md](lazy-fusion-design.md#another-processor). Which kernel takes which call differs by platform, and the test of the kernels makes no assumption about it.
 - **A stub file for the stand-in.** Whether one makes `np.` complete in an editor was not tried.
