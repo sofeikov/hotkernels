@@ -78,6 +78,20 @@ RESERVED_NAMES = ("n", "arr", "seed", "scalars", "unprepared")
 DRAWN_PREFIX = "from_"
 # Name of the value class an argument with `edges` gets.
 EDGES_CLASS = "edges"
+# A scalar set drawn by the spec's `draw_scalars` is named by this word, the
+# seed of the run and its number among the run's draws, joined by
+# DRAWN_SET_SEPARATOR: `drawn:8812345:2`. A listed set's name is a plain
+# identifier, so it can never be read as one.
+DRAWN_SET_PREFIX = "drawn"
+DRAWN_SET_SEPARATOR = ":"
+# How many scalar sets the spec's `draw_scalars` is asked for when the spec is
+# loaded, from a fixed seed, to reject a function that draws outside what the
+# judge can pass before any case runs.
+DRAW_PROBES = 64
+# Seed of the draws made when the spec is loaded.
+DRAW_PROBE_SEED = 0
+# Range of each integer scalar type: the values a drawn set may give it.
+INTEGER_RANGES = {"usize": (0, 2**64 - 1), "i64": (-(2**63), 2**63 - 1)}
 
 
 @dataclass(frozen=True)
@@ -92,6 +106,42 @@ class Times:
 
     # Elements the buffer has for each element the Size argument counts. At least 1.
     factor: int
+
+
+def drawn_set_name(seed: int, index: int) -> str:
+    """Return the name of one scalar set drawn by a spec's `draw_scalars`.
+
+    Args:
+        seed: The seed of the run's fresh cases, which the draw is made from.
+        index: Which of the run's draws this is, from 0.
+
+    Returns:
+        `drawn:<seed>:<index>`, the name a case description gives the set and
+        from which `Kernel.scalar_values` draws it again.
+    """
+    return DRAWN_SET_SEPARATOR.join((DRAWN_SET_PREFIX, str(seed), str(index)))
+
+
+def parse_drawn_set(set_name: str) -> tuple[int, int] | None:
+    """Read the seed and index out of the name of a drawn scalar set.
+
+    Args:
+        set_name: The name of any scalar set.
+
+    Returns:
+        (seed, index) for a name made by `drawn_set_name`, otherwise None.
+
+    Raises:
+        ValueError: The name starts as a drawn set's does and is not one.
+    """
+    prefix, _, rest = set_name.partition(DRAWN_SET_SEPARATOR)
+    if prefix != DRAWN_SET_PREFIX:
+        return None
+    seed, _, index = rest.partition(DRAWN_SET_SEPARATOR)
+    if not (seed.isdigit() and index.isdigit()):
+        raise ValueError(f"{set_name!r} is not the name of a drawn scalar set; "
+                         f"those are {DRAWN_SET_PREFIX}:<seed>:<index>")
+    return int(seed), int(index)
 
 
 def drawn_class(arg) -> str | None:
@@ -230,8 +280,8 @@ class Scalar:
     """A scalar argument: a bound, a bin count, a fill value.
 
     A scalar has no value classes. It takes its `value` in the default scalar
-    set, and whatever the kernel's `scalar_sets` give it in the others. The
-    kernel is tested for those combinations and no others.
+    set, whatever the kernel's `scalar_sets` give it in the listed others,
+    and, when the spec has `draw_scalars`, whatever that draws on each run.
     """
 
     # Argument name, as used in the C prototype and passed to the oracle.
@@ -339,6 +389,18 @@ class Kernel:
     # the default one made of every Scalar's own `value`. Without them a kernel
     # with scalars is verified for a single combination only.
     scalar_sets: list[ScalarSet] = field(default_factory=list)
+    # A function that draws one more combination of scalar values at random:
+    # fn(rng) -> {scalar name: value}, from a NumPy Generator. The judge draws
+    # a few on every run, from the seed of the fresh cases, and checks each as
+    # it checks a listed set, so that a combination nobody wrote down is
+    # tried too. It must stay inside the kernel's domain (`lo < hi`, at least
+    # one bin, as the kernel's docstring defines it), and should reach the
+    # extremes of it on purpose. A scalar it leaves out keeps its default.
+    # Drawn sets are never timed.
+    draw_scalars: Callable | None = None
+    # The drawn sets resolved so far, by name: drawing again gives the same
+    # values, and a case asks for its set's values several times.
+    _drawn: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Reject specs the judge cannot handle, with a message naming the kernel."""
@@ -355,6 +417,7 @@ class Kernel:
         self._check_scalar_sets()
         self._check_multiples()
         self._check_scalar_sizes()
+        self._check_draw_scalars()
         self._check_draws()
         self._check_unprepared()
         if len(self.outs) > 1:
@@ -433,10 +496,25 @@ class Kernel:
             if declared not in integer_scalars:
                 raise ValueError(f"{self.name}: {what} of {a.name} is {declared!r}, "
                                  "which is not an integer Scalar argument")
-            for set_name in self.scalar_set_names:
-                if self.scalar_values(set_name)[declared] < 0:
-                    raise ValueError(f"{self.name}: scalar set {set_name!r} makes {declared} negative, "
-                                     f"and it is the {what} of {a.name}")
+        for set_name in self.scalar_set_names:
+            self._check_sizes_of(set_name, self.scalar_values(set_name))
+
+    def _check_sizes_of(self, set_name: str, values: dict[str, int | float]) -> None:
+        """Reject a scalar set that makes the length or capacity of a buffer negative.
+
+        Args:
+            set_name: The set's name, for the message.
+            values: The value of every scalar in the set.
+
+        Raises:
+            ValueError: A buffer sized by a scalar would have fewer than no elements.
+        """
+        for a in self.buffers:
+            declared = a.capacity if isinstance(a, Out) else a.len
+            if isinstance(declared, str) and declared != SIZE_N and values[declared] < 0:
+                what = "capacity" if isinstance(a, Out) else "length"
+                raise ValueError(f"{self.name}: scalar set {set_name!r} makes {declared} negative, "
+                                 f"and it is the {what} of {a.name}")
 
     def _check_draws(self) -> None:
         """Reject an argument that draws from something it cannot draw from.
@@ -495,6 +573,66 @@ class Kernel:
                 raise ValueError(f"{self.name}: scalar set {name!r} gives values for "
                                  f"{unknown}, which are not Scalar arguments")
 
+    def _check_draw_scalars(self) -> None:
+        """Reject a `draw_scalars` that is not a function, or that draws a set the judge cannot pass.
+
+        The function is asked for DRAW_PROBES sets from a fixed seed, and each
+        goes through the checks every drawn set does (`_drawn_values`), so a
+        spec that draws an unknown scalar or a negative count fails when it
+        is loaded rather than in the middle of a run.
+        """
+        if self.draw_scalars is None:
+            return
+        if not callable(self.draw_scalars):
+            raise ValueError(f"{self.name}: draw_scalars must be a function, not {self.draw_scalars!r}")
+        if not self.scalars:
+            raise ValueError(f"{self.name}: draw_scalars is given, but the kernel has no scalars")
+        for index in range(DRAW_PROBES):
+            self.scalar_values(drawn_set_name(DRAW_PROBE_SEED, index))
+        self._drawn.clear()
+
+    def _drawn_values(self, seed: int, index: int) -> dict[str, int | float]:
+        """Draw one scalar set with the spec's `draw_scalars`, and check what it gives.
+
+        Args:
+            seed: The seed of the run the set belongs to.
+            index: Which of the run's draws it is.
+
+        Returns:
+            Scalar argument name -> value, for the scalars the function drew:
+            a Python int for an integer scalar and a Python float for a
+            floating-point one, an f32 rounded to float32 so that the oracle,
+            the edges and the kernel all receive the same number.
+
+        Raises:
+            ValueError: The kernel has no `draw_scalars`, or the function
+                drew a scalar the kernel does not have, a value that is not a
+                number of the scalar's type, or a negative buffer size.
+        """
+        if self.draw_scalars is None:
+            raise ValueError(f"{self.name}: a drawn scalar set was asked for, but the spec has no draw_scalars")
+        drawn = self.draw_scalars(np.random.default_rng([seed, index]))
+        by_name = {a.name: a for a in self.scalars}
+        unknown = sorted(set(drawn) - set(by_name))
+        if unknown:
+            raise ValueError(f"{self.name}: draw_scalars gave values for {unknown}, which are not Scalar arguments")
+        values = {}
+        for name, value in drawn.items():
+            dtype = by_name[name].dtype
+            if dtype in FLOAT_SCALARS:
+                value = float(value)
+                if dtype == "f32":
+                    with np.errstate(over="ignore"):
+                        value = float(np.float32(value))
+            else:
+                low, high = INTEGER_RANGES[dtype]
+                if isinstance(value, (float, np.floating)) or int(value) != value or not low <= int(value) <= high:
+                    raise ValueError(f"{self.name}: draw_scalars gave {name} = {value!r}, "
+                                     f"which is not a whole number in [{low}, {high}]")
+                value = int(value)
+            values[name] = value
+        return values
+
     @property
     def scalars(self) -> list[Scalar]:
         """The Scalar arguments, in argument order."""
@@ -502,7 +640,7 @@ class Kernel:
 
     @property
     def scalar_set_names(self) -> list[str]:
-        """The names of every scalar set that is checked: the default one first."""
+        """The names of every listed scalar set, the default one first; the drawn ones are not among them."""
         return [DEFAULT_SCALARS] + [scalar_set.name for scalar_set in self.scalar_sets]
 
     @property
@@ -510,19 +648,46 @@ class Kernel:
         """The names of the scalar sets that are timed: the default one first."""
         return [DEFAULT_SCALARS] + [s.name for s in self.scalar_sets if s.timed]
 
+    def drawn_set_names(self, seed: int, count: int) -> list[str]:
+        """Return the names of the scalar sets a run draws, or none when the spec cannot draw.
+
+        Args:
+            seed: The seed of the run's fresh cases.
+            count: How many sets to draw.
+
+        Returns:
+            `count` names made by `drawn_set_name`, or an empty list for a
+            spec without `draw_scalars`.
+        """
+        if self.draw_scalars is None:
+            return []
+        return [drawn_set_name(seed, index) for index in range(count)]
+
     def scalar_values(self, set_name: str = DEFAULT_SCALARS) -> dict[str, int | float]:
         """Return the value of every Scalar argument in one scalar set.
 
         Args:
-            set_name: DEFAULT_SCALARS, or the name of one of `scalar_sets`.
+            set_name: DEFAULT_SCALARS, the name of one of `scalar_sets`, or the
+                name of a drawn set (`drawn:<seed>:<index>`), which is drawn
+                again from its seed and index.
 
         Returns:
             Scalar argument name -> value, in argument order. Empty for a
             kernel without scalars.
+
+        Raises:
+            ValueError: There is no such set, or a drawn set breaks a rule of
+                `_drawn_values` or of the buffer sizes.
         """
         values = {a.name: a.value for a in self.scalars}
         if set_name == DEFAULT_SCALARS:
             return values
+        drawn = parse_drawn_set(set_name)
+        if drawn is not None:
+            if set_name not in self._drawn:
+                self._drawn[set_name] = values | self._drawn_values(*drawn)
+                self._check_sizes_of(set_name, self._drawn[set_name])
+            return dict(self._drawn[set_name])
         for scalar_set in self.scalar_sets:
             if scalar_set.name == set_name:
                 return values | scalar_set.values
@@ -533,7 +698,8 @@ class Kernel:
         """Return the scalar values of one set as the oracle receives them.
 
         Args:
-            set_name: DEFAULT_SCALARS, or the name of one of `scalar_sets`.
+            set_name: DEFAULT_SCALARS, the name of one of `scalar_sets`, or
+                the name of a drawn set.
 
         Returns:
             One value per Scalar, in argument order: a Python int for an

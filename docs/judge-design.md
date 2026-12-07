@@ -109,6 +109,7 @@ The first real kernels needed more than the two fixtures do. Each addition below
 |---|---|---|
 | `Scalar("lo", "f64", -0.5)` | A scalar argument and its default value. Integers go in the integer argument registers and floats in the floating-point ones. The oracle receives the scalars after the arrays: `oracle(x, lo, hi)` | `clip` (bounds), `histogram` (bin count and range), masked assignment (the value) |
 | `Kernel(scalar_sets=[ScalarSet("zero_lo", {"lo": 0.0, "hi": 1.0})])` | Further combinations of scalar values to check, and optionally time. See [Scalar sets](#scalar-sets) | `clip`, `histogram`, masked assignment |
+| `Kernel(draw_scalars=fn)` | A function that draws one combination of scalar values inside the kernel's domain from a random generator. The judge draws four on every run, from the fresh seed, and checks each as it checks a listed set. See [Drawn scalar sets](#drawn-scalar-sets) | every kernel with scalars |
 | `In("test", "i64", len=8)` | An input whose length is fixed and does not follow `n` | `isin` (the set of test values) |
 | `In("v", "f64", len="needles")` | An input whose length is the value of an integer scalar, so a kernel can have two lengths that vary independently. See [A second length](#a-second-length) | `searchsorted` (the needles), `interp` (the queries) |
 | `Out("counts", "i64", capacity=256)` | An output whose size is fixed | `bincount` |
@@ -128,7 +129,7 @@ The first real kernels needed more than the two fixtures do. Each addition below
 
 Two limits follow from these and are deliberate:
 
-- **A scalar is tested with the values the spec lists and no others.** The judge has value classes for arrays and none for scalars. A kernel's behaviour for a combination that is not in the default set or in `scalar_sets` is not verified.
+- **A scalar is tested with the values the spec lists and those its `draw_scalars` draws.** The judge has value classes for arrays and none for scalars. A combination that is in neither is verified only as often as a run happens to draw one near it: four draws a run, inside the domain the spec's function knows of.
 - **An in-place buffer is timed on its own output.** After the first repeat the kernel sees the result of the previous one. That is only a fair timing for operations that give the same result when applied twice, which masked assignment is.
 
 ### A second length
@@ -268,7 +269,7 @@ KERNEL = Kernel(
 - **The reference is checked on every set too.** A `naive.c` that disagrees with NumPy for a listed combination fails as `reference`, which is how a wrong reference for some bounds would now be caught, provided the combination is listed.
 - **`timed=True`** adds a full timing sweep with that set, reported as its own table (`random, scalars=zero_lo`) and included in the overall figure. `compare` times it as well, so an edit that helps one set of scalars and hurts another shows both. Each timed set adds about half a minute to `run` and `compare`, so they should be few. The timing loop takes the scalars as arguments; they are not compiled into it.
 
-What this does not give: a combination nobody listed is still untested. The array data used not to follow the scalars either; the next section is what does that.
+What this does not give on its own: a combination nobody listed. [Drawn scalar sets](#drawn-scalar-sets) are what reach those. The array data used not to follow the scalars either; the next section is what does that.
 
 ### Values at the scalars' edges
 
@@ -283,9 +284,9 @@ def bin_edges(nbins, lo, hi):
 
 - **`edges` is a function over the scalars**, which it receives as the oracle does, and returns the values where the answer changes. For `clip` that is the two bounds; for `histogram` the edges NumPy computes, so that the data is placed where NumPy's own rule for an element on an edge decides.
 - **It gives the argument one more value class, `edges`** (`x=edges`). Each element is an edge chosen at random, rounded to the argument's type and moved by a whole number of floating-point steps from -4 to 4, so one element in nine sits on an edge exactly and the rest on either side of one. A step up from the largest finite value is an infinity, which is the value next to it.
-- **It is tried in every scalar set**, since the class is made from the set's scalars: in the full sweep of the default set and the thinner sweep of every other, at every size up to 65,537, and in fresh cases. Above that, as for any class but `random`, it is not.
+- **It is tried in every scalar set**, since the class is made from the set's scalars: in the full sweep of the default set and the thinner sweep of every other, the drawn ones included, at every size up to 65,537, and in fresh cases. Above that, as for any class but `random`, it is not.
 - **Only for a floating-point argument of a kernel with scalars.** A step is a floating-point step; an integer kernel's thresholds are already reached by its classes of extremes and small values.
-- A selftest step builds a histogram spec with `edges` and confirms that in every scalar set, at every size up to 4,097, there is a case of the class, that every element lies within four steps of an edge, and that from 200 elements up some lie on an edge and some on each side of one. That includes the range that ends at the largest float64.
+- A selftest step builds a histogram spec with `edges` and confirms that in every scalar set, at every size up to 4,097, there is a case of the class, that every element lies within four steps of an edge, and that from 200 elements up some lie on an edge and, where the edges are more than eight steps apart, some on each side of one. Edges closer than that, as a drawn range a few steps wide has, leave no value between them that is nearer to neither. That includes the range that ends at the largest float64, and four sets the spec draws from a fixed seed.
 
 | Kernel | Edges | Cases added |
 |---|---|---|
@@ -294,7 +295,77 @@ def bin_edges(nbins, lo, hi):
 
 What it found, with an old kernel put back: the `histogram_f64` that review caught overflowing at the top of float64 ([Values at the scalars' edges](#values-at-the-scalars-edges) is what that review asked for). Its entry check compared two products that both overflow to infinity for a range near the largest float64, and passed for ranges where its proof does not hold. The kernel as it was before the fix (commit `54bd18fe`) passes all 65,533 cases of the judge on `main`, including the `top_of_range` set added since, because the only values in that range were the largest magnitude on its outer edge. With the `edges` class it fails at the 2,260th case, `n=4 arr=start seed=1 scalars=top_of_range x=edges`: an element counted in bin 764 that belongs to the next.
 
-What it does not give: a kernel's own thresholds that do not follow from the scalars. `histogram_f64` decides from the fractional part of a bin position whether its estimate needs checking (from 2<sup>-12</sup> of a bin), and a value placed at that distance from an edge is many steps from it. And the scalar sets are still only the ones listed: a combination nobody wrote down, such as a range near the top of float64 that is wider than the one listed, is still untested. Drawing further sets at random on every run is [issue 418](https://github.com/sofeikov/kernel-arena/issues/418).
+What it does not give: a kernel's own thresholds that do not follow from the scalars. `histogram_f64` decides from the fractional part of a bin position whether its estimate needs checking (from 2<sup>-12</sup> of a bin), and a value placed at that distance from an edge is many steps from it. And on its own it gives the scalar sets that are listed: a combination nobody wrote down, such as a range near the top of float64 that is wider than the one listed, needs the next section.
+
+### Drawn scalar sets
+
+A list of scalar sets covers the combinations its author thought of. The `histogram_f64` overflow needed a range near the largest float64: `huge_range`, `(-1e300, 1e300)` with 33 bins, does not reach it, and it was found in review by drawing ranges at random, in under three minutes ([issue 418](https://github.com/sofeikov/kernel-arena/issues/418)). The judge now draws as well:
+
+```python
+DRAWN_BINS = (1, 10_000)
+
+def draw_scalars(rng):
+    lo, hi = float_range(rng, np.float64)
+    nbins = log_uniform_int(rng, *DRAWN_BINS)
+    while nbins > 1 and not (np.diff(np.linspace(lo, hi, nbins + 1)) > 0).all():
+        nbins //= 2
+    return {"nbins": nbins, "lo": lo, "hi": hi}
+
+KERNEL = Kernel(..., scalar_sets=SCALAR_SETS, draw_scalars=draw_scalars)
+```
+
+- **The spec draws, the judge decides how many.** `draw_scalars(rng)` takes a NumPy `Generator` and returns one combination, as a listed set gives one: a dict of scalar values, where a scalar left out keeps its default. It knows the kernel's domain and stays inside it, as a listed set must: `lo < hi` and a finite width, a bin count whose edges are strictly increasing, `lo <= hi` and no NaN for `clip`, a `ddof` bottleneck accepts. The domain is the one the binding sends; NumPy raises or warns on the rest, and the call is NumPy's.
+- **Four sets a run, from the fresh seed.** Set `i` of a run is drawn from `default_rng([seed, i])`, so the same seed draws the same sets. They are new on every run, as the fresh cases are, and the seed `check` prints reproduces them.
+- **A case names its set by its seed and number:** `n=17 arr=end seed=1 scalars=drawn:1946560108:2 x=edges`. `--case` draws it again from the name, and the case runs exactly as it did. A listed set's name is a plain identifier, so it cannot be taken for one.
+- **Each drawn set is checked as a listed one is:** the thinner sweep at every size, after the listed sets of each size, so that the arrays of a size serve both; the `edges` class, the drawn needles and the unprepared cases where the spec declares them; and a share of the fresh cases, which draw their set from the listed and drawn ones together. The reference is checked on them too, so a `naive.c` that disagrees with NumPy for a drawn combination fails as `reference`.
+- **Drawn sets are never timed.** A timing table belongs to a set that is the same on every run, and `compare` compares two runs.
+- **The extremes on purpose.** `judge/draws.py` holds what the specs' functions are made of: counts whose scale is uniform from one to many thousands (`log_uniform_int`), so that 1 is as likely as 1,000; floats whose bits are random, every binade as likely as any other, and a quarter of the time a special value, a signed zero, an infinity, the largest finite or the smallest denormal (`any_float`); and finite ranges of seven kinds (`float_range`): near zero, between two random values, at the top or bottom of the type from a few hundred steps wide to as wide as the value itself, across zero up to half the largest value either side, among the denormals, and a few steps wide anywhere.
+- **A draw is checked before it is used.** The format draws 64 sets from a fixed seed when the spec is loaded and refuses the spec if one names an unknown scalar, gives an integer scalar a value that is not a whole number of its type, or makes a buffer negative. An `f32` scalar is rounded to float32 when it is drawn, so that the oracle, the edges and the kernel receive one number.
+
+Every kernel whose spec has scalars draws them:
+
+| Kernels | What is drawn |
+|---|---|
+| `histogram_f64` | A range of any of the seven kinds, and from 1 to 10,000 bins, halved until the edges are strictly increasing |
+| `clip_f32`, `clip_f64` | Two bounds of any value but NaN, in order, a zero of random sign 15% of the time; or an ordinary range; equal bounds one time in ten. `lo` may be +0.0 with `hi` -0.0, which the binding sends |
+| `maskfill_f32`, `maskfill_f64` | Any value of the type, `np.nan` among the specials |
+| `bincount_i16`, `bincount_i64` | From 1 to 131,072 counters |
+| `unique_i64`, `unique_counts_i64`, `unique_inverse_i64` | A span from 1 to 131,072 and a start near zero, near either end of int64, or anywhere; a range that wraps past the largest int64 only where the kernel defines one |
+| the six `searchsorted` kernels, `interp_f64` | From 0 to 5,000 needles or queries |
+| `any_cols_bool` | From 1 to 5,000 columns |
+| `any_rows_bool`, `nonzero_2d_bool` | From 1 to 2<sup>40</sup> columns, most of them more than an array the judge makes has |
+| `nanmax`, `nanmin`, `nanmean` and `nanstd`, each `_rows_f64` and `_cols_f64` | A width (up to 4,096 for a kernel with one result per column, 2<sup>20</sup> otherwise) and a row step: rows that touch, rows with a gap of up to 1,000, rows that overlap (each element in at most 128 rows, which bounds the work of a call), or a step so long that one row fits. For `nanstd`, a `ddof` of either sign up to the size of a C int |
+| `nanstd_all_f64` | A `ddof` of either sign up to the size of a C int, all bottleneck takes |
+| `nanvar_f64` | A `ddof` of either sign up to 2<sup>32</sup>, all the binding takes |
+
+The fused kernels of the lazy layer (`prototypes/lazy/kernels/`) have scalars too, and do not draw yet: their specs are written by `prototypes/lazy/make_kernel.py`, and that is a change of its own.
+
+What it costs, on the Apple M1 Pro: four thin sweeps per kernel, each as large as a listed set's, and a few seconds. The times are those of `judge check --unlocked`, four kernels at a time, against `origin/main` without drawn sets, the drawn runs averaged over four seeds. Every one of the four runs passed on all 30 kernels.
+
+| Kernel | Cases on `main` | Cases with drawn sets (one run) | Seconds on `main` | Seconds with drawn sets |
+|---|---|---|---|---|
+| `histogram_f64` | 69,159 | 81,963 | 18 | 20 |
+| `clip_f32`, `clip_f64` | 56,355 | 69,159 | 8, 9 | 10, 10 |
+| `maskfill_f32`, `maskfill_f64` | 54,835 | 71,823 | 11, 12 | 13, 14 |
+| `bincount_i16`, `bincount_i64` | 16,425, 17,288 | 22,509, 23,752 | 4, 4 | 5, 6 |
+| `unique_i64`, `unique_counts_i64`, `unique_inverse_i64` | 21,573, 24,995, 48,802 | 28,417, 31,839, 61,398 | 6, 6, 11 | 7, 8, 15 |
+| `searchsorted_f64`, `searchsorted_right_f64` | 166,033 | 197,105 | 24, 25 | 27, 35 |
+| `searchsorted_f32`, `searchsorted_right_f32` | 266,352 | 297,424 | 29, 30 | 32, 39 |
+| `searchsorted_i64`, `searchsorted_right_i64` | 74,036 | 86,154 | 14, 18 | 20, 22 |
+| `interp_f64` | 171,933 | 211,567 | 23 | 29 |
+| `any_cols_bool`, `any_rows_bool` | 40,357, 27,806 | 44,921, 32,370 | 6, 6 | 6, 6 |
+| `nonzero_2d_bool` | 28,947 | 33,511 | 7 | 8 |
+| `nanmax`, `nanmin`, `nanmean` `_rows_f64` | 166,738 | 179,162 | 35 to 38 | 36 to 38 |
+| `nanmax`, `nanmin`, `nanmean` `_cols_f64` | 163,632 | 176,056 | 39 to 44 | 42 to 43 |
+| `nanstd_rows_f64`, `nanstd_cols_f64` | 179,162, 176,056 | 191,586, 188,480 | 59, 71 | 62, 78 |
+| `nanstd_all_f64`, `nanvar_f64` | 33,072, 36,867 | 45,448, 51,123 | 6, 6 | 7, 8 |
+| All 30 | | | 648 | 729 |
+
+The case count of a drawn run changes from run to run where a scalar sizes a buffer, since a positional class is tried at every index of a buffer of up to 65 elements.
+
+What it finds, with an old kernel put back: the `histogram_f64` from before the overflow fix (commit `54bd18fe`), checked against its spec with the two listed sets at the ends of float64, `top_of_range` and `bottom_of_range`, taken out, so that only a drawn set can reach the overflow. It failed in 3 of 40 runs, each on a range that starts at or just above the most negative float64 and is 10<sup>298</sup> to 10<sup>299</sup> wide, with 1,213 to 5,557 bins, and each on the `edges` class: `n=10 arr=mid1 seed=1 scalars=drawn:63352:2 x=edges`, 5,557 bins from -1.797693134862199e308, an element counted in bin 861 that belongs to the next. A run takes 14 seconds, so repeated checks find it in about three minutes, as the review's random search did; a single check, about one time in thirteen. The kernel of today passes all four runs of every changed spec. No drawn set has found a fault in any current kernel on ARM64.
+
+What it does not give: a combination is tried only when a run draws it, so a rare one is found over many runs, not on each. A drawn set gets the thinner sweep, not the full one. And the draws reach the domain the spec's function knows of: a combination outside it, such as a reversed pair of bounds the binding does not send, is no more tried than before.
 
 ### Why a Python file
 
@@ -612,6 +683,8 @@ A third fixture, `compress_scratch_f32`, covers [scratch output](#scratch-output
 
 A fourth, `tally_u8`, covers [scalar sets](#scalar-sets). It counts elements by their remainder modulo a scalar bucket count, which also sizes its output. Both of its broken variants are correct for the default bucket count and wrong for another, so they are caught only if the other sets are really run and the output is really sized by the scalar of the case.
 
+`tally_u8` also covers [drawn scalar sets](#drawn-scalar-sets). Its spec lists 5, 16 and 24 buckets and draws a count from 1 to 1,024. A third broken variant clears at most 32 buckets, which is right for every listed count and wrong for any larger one, so it is caught only in a drawn set: the four sets of a run all stay at 32 or below about once in a million runs. Its selftest step also reruns the failing case with `--case` and requires the same failure, in the same words. Another step, which runs no kernel, confirms that the sets drawn from one seed come out the same from the spec loaded afresh, that another seed draws others, and that every drawn set has cases at every size of the thinner sweep; and that the format refuses a `draw_scalars` that names an unknown scalar, draws a negative or fractional count, or is not a function.
+
 A fifth, `rank_u8`, covers [a second length](#a-second-length). For each of a scalar number of needles it counts the elements of an array smaller than the needle. One broken variant reads a byte past the needles, which is caught only if that buffer is placed against the guard page by the scalar's value and not by `n`. The other handles the default number of needles whatever the scalar says.
 
 `rank_u8` also covers [inputs outside the domain](#inputs-outside-the-domain). Its array is sorted, which makes the count a search, and declared `unprepared=True`. A third broken variant is right on every sorted array and reads up to fifteen bytes past the end of an unsorted one: it skips blocks of sixteen while a block's last element is below the needle, and relies on the first of the last sixteen elements to stop it, which only order guarantees. Without the unprepared cases it passes all 18,376 others. A selftest step confirms that the fixture has an unprepared case at every size and in every scalar set, and that from sixteen elements up its random array reaches the kernel out of order, and sorted without the field.
@@ -638,6 +711,7 @@ A capacity that is a multiple of `n` (`capacity=Times(3)`) has no fixture of its
 | Clears as many output elements as the default scalar value gives, when the case gives fewer | Memory safety, in a non-default scalar set |
 | Reads one byte past an input whose length is a scalar | Memory safety |
 | Handles the default number of elements of an input whose length is a scalar | Correctness, in a non-default scalar set |
+| Clears at most 32 elements of an output sized by a scalar, more than any listed set gives | Correctness, in a drawn scalar set |
 | Right on sorted input, and reads past the end of the array when it is not sorted | Memory safety, in a case without `prepare` |
 | Leaves one element out of a running sum at large sizes, within the tolerance on random data | Correctness, on data the spec compares exactly |
 | Overwrites a register it must preserve | Calling convention |

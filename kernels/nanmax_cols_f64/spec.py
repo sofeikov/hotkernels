@@ -19,6 +19,7 @@ See docs/bottleneck-design.md.
 import numpy as np
 from numpy.lib.stride_tricks import as_strided
 
+from judge.draws import matrix_layout
 from judge.spec import USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size
 
 # Bytes of one element.
@@ -93,6 +94,23 @@ def numpy_call(a, cols, step):
     return np.empty(0) if view is None else np.nanmax(view, axis=0)
 
 
+# The widest row a drawn set takes: the width is also the number of results,
+# so it stays a size a table can be.
+DRAWN_MAX_COLS = 4096
+
+
+def draw_scalars(rng):
+    """Draw a width and a row step at random: rows that touch, with gaps, overlapping, or one row only.
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"cols": width, "step": row step}.
+    """
+    return matrix_layout(rng, DRAWN_MAX_COLS)
+
+
 KERNEL = Kernel(
     name="nanmax_cols_f64",
     returns="usize",  # cols when there is a row, else 0: the results written
@@ -106,4 +124,5 @@ KERNEL = Kernel(
     oracle=oracle,
     numpy=numpy_call,
     scalar_sets=scalar_sets(),
+    draw_scalars=draw_scalars,
 )

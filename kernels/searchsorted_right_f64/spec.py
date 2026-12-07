@@ -6,6 +6,7 @@ equal element, and for a NaN needle, which goes after everything: its answer is 
 """
 import numpy as np
 
+from judge.draws import log_uniform_int
 from judge.spec import In, Kernel, Out, Scalar, ScalarSet, Size
 
 # Needles in the default scalar set: one full group of the widest path that
@@ -28,6 +29,22 @@ BOUNDARY_NEEDLES = {
 def oracle(a, v, needles):
     """For each needle, the last index at which it could be inserted to keep `a` sorted."""
     return np.searchsorted(a, v, side="right")
+
+
+# Needle counts a drawn set takes, by scale: none to five times the timed set's.
+DRAWN_NEEDLES = (0, 5000)
+
+
+def draw_scalars(rng):
+    """Draw a number of needles at random, by scale from none to DRAWN_NEEDLES[1].
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"needles": count}.
+    """
+    return {"needles": log_uniform_int(rng, *DRAWN_NEEDLES)}
 
 
 KERNEL = Kernel(
@@ -53,4 +70,5 @@ KERNEL = Kernel(
     oracle=oracle,
     scalar_sets=[ScalarSet(name, {"needles": count}) for name, count in BOUNDARY_NEEDLES.items()]
     + [ScalarSet("many", {"needles": MANY_NEEDLES}, timed=True)],
+    draw_scalars=draw_scalars,
 )

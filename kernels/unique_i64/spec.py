@@ -22,6 +22,7 @@ The kernel is defined for every `span` from 1 up within that limit.
 """
 import numpy as np
 
+from judge.draws import int_anywhere, log_uniform_int
 from judge.spec import In, Kernel, Out, Scalar, ScalarSet, Size, USED_RETURN
 
 # Element type of the labels.
@@ -144,6 +145,25 @@ def _ten_classes(rng, n):
     return {"x": rng.integers(0, CLASS_VALUES, n).astype(DTYPE)}
 
 
+# Spans a drawn set takes, by scale: up to twice the widest listed.
+DRAWN_SPAN = (1, 2**17)
+
+
+def draw_scalars(rng):
+    """Draw a range at random: a start near zero, near either end of int64 or anywhere, and a span by scale.
+
+    The range ends at the largest int64 at the latest, as the kernel's domain requires.
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"lo": start, "span": number of values}.
+    """
+    span = log_uniform_int(rng, *DRAWN_SPAN)
+    return {"lo": int_anywhere(rng, INT64_MIN, INT64_MAX - (span - 1)), "span": span}
+
+
 KERNEL = Kernel(
     name="unique_i64",
     returns="usize",
@@ -158,4 +178,5 @@ KERNEL = Kernel(
     numpy=unique,
     scalar_sets=SCALAR_SETS,
     distributions={"binary": _binary, "ten_classes": _ten_classes},
+    draw_scalars=draw_scalars,
 )

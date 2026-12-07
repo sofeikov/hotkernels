@@ -24,6 +24,7 @@ architecture's bottleneck. See docs/bottleneck-design.md.
 """
 import numpy as np
 
+from judge.draws import signed_log_uniform_int
 from judge.spec import In, Kernel, Scalar, ScalarSet, Size
 
 # Degrees of freedom of the default set: pandas', the sample deviation.
@@ -93,6 +94,22 @@ def _some_nan(rng, n):
     return {"a": a}
 
 
+# The values of ddof a drawn set takes: any C int, which is what bottleneck accepts.
+DRAWN_DDOF = (-(2**31), 2**31 - 1)
+
+
+def draw_scalars(rng):
+    """Draw a ddof at random: any C int, by scale and of either sign.
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"ddof": delta degrees of freedom}.
+    """
+    return {"ddof": signed_log_uniform_int(rng, *DRAWN_DDOF)}
+
+
 KERNEL = Kernel(
     name="nanstd_all_f64",
     returns="f64",
@@ -103,4 +120,5 @@ KERNEL = Kernel(
     min_n=1,
     distributions={"random": _random, "some_nan": _some_nan},
     scalar_sets=scalar_sets(),
+    draw_scalars=draw_scalars,
 )

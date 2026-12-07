@@ -12,6 +12,7 @@ The kernel is defined for every `bins` from 1 up.
 """
 import numpy as np
 
+from judge.draws import log_uniform_int
 from judge.spec import In, Kernel, Out, Scalar, ScalarSet, Size
 
 # Element type of the codes.
@@ -104,6 +105,22 @@ def _few_values(rng, n):
     return {"x": rng.integers(0, FEW_VALUES, n).astype(DTYPE)}
 
 
+# Counter counts a drawn set takes, by scale: up to twice the largest listed.
+DRAWN_BINS = (1, 2**17)
+
+
+def draw_scalars(rng):
+    """Draw a counter count at random, by scale from one to DRAWN_BINS[1].
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"bins": count}.
+    """
+    return {"bins": log_uniform_int(rng, *DRAWN_BINS)}
+
+
 KERNEL = Kernel(
     name="bincount_i16",
     returns="void",
@@ -117,4 +134,5 @@ KERNEL = Kernel(
     numpy=bincount,
     scalar_sets=SCALAR_SETS,
     distributions={"uniform": _uniform, "few_values": _few_values},
+    draw_scalars=draw_scalars,
 )

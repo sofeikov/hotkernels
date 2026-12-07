@@ -11,7 +11,7 @@ bound) and `naive.c` does not, so whatever calls the kernel must send such
 calls to NumPy.
 
 The judge checks the pairs of bounds in SCALAR_SETS as well as the default pair,
-each with data on and a few steps either side of the two bounds (`x=edges`),
+and a few pairs it draws at random on every run (`draw_scalars`), each with data on and a few steps either side of the two bounds (`x=edges`),
 and times the default pair and `zero_lo`, each on the three kinds of data in
 DISTRIBUTIONS. Negative zeros are among them because a zero lower bound is the one
 case where NumPy's result depends on the sign of a zero element, and a kernel
@@ -19,6 +19,7 @@ that is fast for such a bound has to do something about them.
 """
 import numpy as np
 
+from judge.draws import any_float, float_range
 from judge.spec import In, Kernel, Out, Scalar, ScalarSet, Size
 
 LO, HI = -0.5, 0.5
@@ -94,6 +95,46 @@ def bounds(lo, hi):
     return [lo, hi]
 
 
+# Shares of the drawn sets: bounds that are an ordinary finite range, and,
+# of the rest, bounds made equal. The others are two values of any kind,
+# infinities and denormals included, in order.
+DRAWN_RANGE_SHARE = 0.3
+DRAWN_EQUAL_SHARE = 0.1
+# Share of the bounds of a drawn set replaced by a zero of random sign, since a
+# zero bound is the one case where NumPy's result depends on the sign of a zero.
+DRAWN_ZERO_SHARE = 0.15
+
+
+def _bound(rng):
+    """Draw one bound: a signed zero DRAWN_ZERO_SHARE of the time, otherwise any f64 that is not NaN."""
+    if rng.random() < DRAWN_ZERO_SHARE:
+        return -0.0 if rng.random() < 0.5 else 0.0
+    return any_float(rng, np.float64)
+
+
+def draw_scalars(rng):
+    """Draw a pair of bounds at random, inside the kernel's domain: `lo <= hi`, neither NaN.
+
+    Two zeros of different signs count as equal, and stay in the order they
+    were drawn in, so `lo` may be +0.0 with `hi` -0.0, which the binding sends
+    as it sends any other pair that is not reversed.
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"lo": lower bound, "hi": upper bound}, each exact in f64.
+    """
+    if rng.random() < DRAWN_RANGE_SHARE:
+        lo, hi = float_range(rng, np.float64)
+        return {"lo": lo, "hi": hi}
+    lo = _bound(rng)
+    hi = lo if rng.random() < DRAWN_EQUAL_SHARE else _bound(rng)
+    if hi < lo:
+        lo, hi = hi, lo
+    return {"lo": lo, "hi": hi}
+
+
 KERNEL = Kernel(
     name="clip_f64",
     returns="void",
@@ -101,5 +142,6 @@ KERNEL = Kernel(
           Scalar("hi", "f64", HI)],
     oracle=oracle,
     scalar_sets=SCALAR_SETS,
+    draw_scalars=draw_scalars,
     distributions=DISTRIBUTIONS,
 )
