@@ -35,9 +35,17 @@ A kernel with two lengths that vary independently, such as a sorted array and th
 
 Random needles never equal an element of a random array, and a search answers differently for a needle that does. Declare `In("v", "f64", len="needles", draws_from="a")` and the judge also fills `v` with elements of `a` as the kernel receives it (`v=from_a` in a case description), at every size and in every scalar set, from an `a` with repeated values as well as a random one. The source must be another input of the same element type. `kernels/searchsorted_f64/spec.py` and `kernels/interp_f64/spec.py` are working examples; the design is in [docs/judge-design.md](../docs/judge-design.md#values-drawn-from-another-argument).
 
+## Values at the scalars' edges
+
+A kernel whose answer changes at values the scalars give, such as a histogram's bin edges or `clip`'s bounds, goes wrong within rounding distance of them, and random data seldom lands there. Declare `In("x", "f64", edges=fn)`, where `fn` takes the scalars as the oracle does and returns those values, and the judge also fills `x` with values on them and up to four floating-point steps either side (`x=edges` in a case description), in every scalar set. Return the values the kernel really compares with: for a histogram, the edges NumPy computes (`np.histogram_bin_edges`), not ones of your own. `kernels/histogram_f64/spec.py` and `kernels/clip_f64/spec.py` are working examples; the design is in [docs/judge-design.md](../docs/judge-design.md#values-at-the-scalars-edges).
+
 ## Inputs outside the domain
 
 `prepare=np.sort` keeps a search's array sorted, but a caller can pass an unsorted one: NumPy does not check, and neither does the binding. The kernel must then stay inside its buffers, whatever it returns. Declare `In("a", "f64", prepare=np.sort, unprepared=True)` and the judge also runs the kernel on the array as generated (`unprepared=a` in a case description), at every size where a kernel is likely to change path and in every scalar set, checking memory safety and the calling convention and not the result. Give a function instead of `True` when the binding screens part of the domain: it is applied in place of `prepare`. `kernels/searchsorted_f64/spec.py` and `kernels/interp_f64/spec.py` are working examples; the design is in [docs/judge-design.md](../docs/judge-design.md#inputs-outside-the-domain).
+
+## A tolerance, and data it does not need
+
+A kernel that regroups floating-point arithmetic, such as a running sum, is compared within a tolerance: `mode={"tolerance_ulp": 4, "scale": fn}`. The tolerance grows with the size of the problem, and at large sizes it can be wider than the error of a wrong answer. Where some data makes every order of the arithmetic exact, name its value class in `"exact_on"` and the judge compares the kernel exactly on it, at every size: `exact_sum`, whole numbers whose every sum is exact, for a sum. A mean or a product is not exact on it, so name only what holds for your kernel. `kernels/cumsum_f32/spec.py` is a working example; the design is in [docs/judge-design.md](../docs/judge-design.md#exact-data-for-a-tolerance).
 
 ## Scratch output
 

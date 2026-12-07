@@ -38,11 +38,17 @@ RETURNS: dict[str, str] = {name: c for name, (_, c) in DTYPES.items()} | {
 }
 
 EXACT = "exact"
-# Keys of a tolerance mode: the allowed error in units in the last place, and
-# an optional function giving the magnitude that unit is taken at.
+# Keys of a tolerance mode: the allowed error in units in the last place, an
+# optional function giving the magnitude that unit is taken at, and optional
+# names of value classes on which the output is compared exactly all the same.
 TOLERANCE_ULP = "tolerance_ulp"
 TOLERANCE_SCALE = "scale"
-_MODE_KEYS = {TOLERANCE_ULP, TOLERANCE_SCALE}
+TOLERANCE_EXACT_ON = "exact_on"
+_MODE_KEYS = {TOLERANCE_ULP, TOLERANCE_SCALE, TOLERANCE_EXACT_ON}
+# Spec type names of the floating-point element types: the inputs whose value
+# classes decide whether a case of a tolerance kernel is compared exactly, and
+# the only ones that can have `edges`.
+FLOAT_DTYPES = ("f32", "f64")
 USED_RETURN = "return"
 USED_CAPACITY = "capacity"
 
@@ -70,6 +76,8 @@ RESERVED_NAMES = ("n", "arr", "seed", "scalars", "unprepared")
 # Start of the name of the value class an argument with `draws_from` gets:
 # `from_a` for one drawn from the argument `a`.
 DRAWN_PREFIX = "from_"
+# Name of the value class an argument with `edges` gets.
+EDGES_CLASS = "edges"
 
 
 @dataclass(frozen=True)
@@ -147,6 +155,14 @@ class In:
     # replaced, since the binding sends a NaN among them to NumPy. It takes the
     # array and returns one of the same length. Needs `prepare`.
     unprepared: bool | Callable = False
+    # The values at which the kernel's answer changes with its scalars: clip's
+    # bounds, a histogram's bin edges. A function over the scalar values as
+    # the oracle receives them (`edges(nbins, lo, hi)`), returning the values
+    # as an array. It gives this argument one more value class, EDGES_CLASS
+    # (`x=edges`), whose elements lie on those values and a few steps either
+    # side, in every scalar set. Only for a floating-point argument of a
+    # kernel with scalars.
+    edges: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +214,7 @@ class InOut:
     classes = None
     draws_from = None
     unprepared = False
+    edges = None
 
 
 @dataclass(frozen=True)
@@ -297,7 +314,13 @@ class Kernel:
     # "scale": a function over the same arguments as the oracle that returns, per
     # output element, the magnitude the unit is taken at. A running sum needs
     # that: its rounding error is bounded by the sizes of the terms, not by
-    # the size of a result that may have cancelled to almost nothing.
+    # the size of a result that may have cancelled to almost nothing. The dict
+    # may also have "exact_on": names of value classes on which the output is
+    # compared byte for byte all the same, because on that data every order of
+    # the kernel's arithmetic gives NumPy's bits (`exact_sum` for a sum). A
+    # case is compared exactly when every floating-point input has one of
+    # them. The judge tries these classes at every size, since the tolerance
+    # is widest at the largest.
     mode: str | dict = EXACT
     # Smallest element count the kernel is ever called with.
     min_n: int = 0
@@ -343,9 +366,39 @@ class Kernel:
                              "that is filled completely has no unreported part")
         if self.mode != EXACT and self.tolerance_ulp is None:
             raise ValueError(f"{self.name}: mode must be 'exact' or {{'tolerance_ulp': k}}, "
-                             "optionally with 'scale': fn")
+                             "optionally with 'scale': fn and 'exact_on': [classes]")
         if isinstance(self.mode, dict) and set(self.mode) - _MODE_KEYS:
             raise ValueError(f"{self.name}: unknown keys in mode: {sorted(set(self.mode) - _MODE_KEYS)}")
+        self._check_exact_on()
+        self._check_edges()
+
+    def _check_exact_on(self) -> None:
+        """Reject an `exact_on` that is not a list of class names, or that no input could use.
+
+        Whether each name is a value class of a floating-point input is
+        checked where the classes are known, when the cases are made.
+        """
+        names = self.mode.get(TOLERANCE_EXACT_ON, ()) if isinstance(self.mode, dict) else ()
+        if isinstance(names, str) or not all(isinstance(name, str) for name in names):
+            raise ValueError(f"{self.name}: exact_on must be a list of value class names, not {names!r}")
+        if names and not self.float_ins:
+            raise ValueError(f"{self.name}: exact_on names value classes, but no input is floating-point")
+
+    def _check_edges(self) -> None:
+        """Reject `edges` on an input that is not floating-point, or of a kernel without scalars.
+
+        The class places values a few floating-point steps from each edge,
+        and the edges are computed from the scalars.
+        """
+        for a in self.ins:
+            if a.edges is None:
+                continue
+            if a.dtype not in FLOAT_DTYPES:
+                raise ValueError(f"{self.name}: {a.name} has edges, but is {a.dtype}, not floating-point")
+            if not callable(a.edges):
+                raise ValueError(f"{self.name}: edges of {a.name} must be a function, not {a.edges!r}")
+            if not self.scalars:
+                raise ValueError(f"{self.name}: {a.name} has edges, but the kernel has no scalars to compute them from")
 
     def _check_multiples(self) -> None:
         """Reject a Times size anywhere but on an Out, and one that is not a positive whole number.
@@ -556,6 +609,35 @@ class Kernel:
         if isinstance(self.mode, dict):
             return self.mode.get(TOLERANCE_SCALE)
         return None
+
+    @property
+    def float_ins(self) -> list[In | InOut]:
+        """The inputs of a floating-point type, in argument order."""
+        return [a for a in self.ins if a.dtype in FLOAT_DTYPES]
+
+    @property
+    def exact_classes(self) -> tuple[str, ...]:
+        """The value classes on which a tolerance kernel is compared exactly; empty if none."""
+        if isinstance(self.mode, dict):
+            return tuple(self.mode.get(TOLERANCE_EXACT_ON, ()))
+        return ()
+
+    def allowed_ulp(self, classes: dict[str, str]) -> int | None:
+        """Return the tolerance one case is compared with.
+
+        Args:
+            classes: The value class of each input argument in the case, by
+                argument name. An argument left out counts as random.
+
+        Returns:
+            The spec's tolerance in units in the last place, or None for an
+            exact comparison: in exact mode, and in tolerance mode when every
+            floating-point input has one of the classes of `exact_on`.
+        """
+        exact = self.exact_classes
+        if exact and all(classes.get(a.name) in exact for a in self.float_ins):
+            return None
+        return self.tolerance_ulp
 
 
 def load_spec(kernel_dir: Path) -> Kernel:

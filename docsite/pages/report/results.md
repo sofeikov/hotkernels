@@ -114,11 +114,11 @@ The judge is the reason any of this can be trusted, so its blind spots are the m
 | Blind spot | What it hid, or could hide |
 |---|---|
 | **Scalar combinations nobody listed** | The `clip` reference disagreeing with NumPy for reversed bounds; `clip`'s dependence on its bounds; the `histogram` overflow bug at the top of the float64 range, which no listed range was near |
-| **Data that follows the scalars** | Nothing places elements on a histogram's bin edges, the only place a histogram goes wrong. That evidence comes from separate differential tests |
+| **A kernel's own thresholds** | The judge places data on a histogram's bin edges and next to them, but not at the distance from an edge where the `histogram` kernel's fast path starts checking; that evidence comes from separate differential tests |
 | **One input per size from 4,096 elements up** | A branch predictor memorises a repeated input, so branchy code looks faster than it is up to about 16,384 elements. This understates the masked-assignment kernel at those sizes, and hides the mask kernels' own mispredictions |
 | **Densities and distributions between the ones timed** | The mask kernels near 10% density; `bincount` on all-equal bytes, which runs at 2.1 ns per byte below 8,192 elements |
 | **Paths behind a size cap** | `interp`'s large-array path: NumPy's `interp` is too slow to act as an oracle beyond 65,537 elements, so that path was compared with the reference outside the judge, without guard pages |
-| **A tolerance that widens with size** | For float32 `cumsum` beyond some tens of thousands of elements, the bound is wide enough that a single skipped element would pass |
+| **A tolerance that widens with size** | For float32 `cumsum` from about 16,384 elements, the bound on random data is wide enough that a single skipped element would pass. Whole numbers whose sums are exact are compared bit for bit at every size, so a wrong sum is caught there; the rounding of a right one is held to the bound only |
 | **Inputs outside what a spec can express** | Mask bytes other than 0 or 1; an output that is the input; a concurrent writer. All found when the kernels met real calls, and all screened by the binding |
 | **Prefetch addresses** | Two kernels issue prefetch hints up to 256 KB past the end of very large arrays. A prefetch never faults and reads nothing, so this is safe, and invisible |
 
