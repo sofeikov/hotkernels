@@ -19,7 +19,9 @@ strict stand-in raises `NotGathered` there instead.
 """
 from __future__ import annotations
 
+import copy
 import inspect
+import math
 import operator
 import sys
 import warnings
@@ -47,10 +49,40 @@ SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
 # NumPy functions that make a new array from the shape and element type of
 # their first argument and from nothing else of it. They need no value.
 SHAPED_LIKE = frozenset({np.zeros_like, np.ones_like, np.empty_like, np.full_like})
-# NumPy functions that write into their first argument.
-WRITING_FUNCTIONS = frozenset({np.copyto, np.putmask, np.place, np.put, np.fill_diagonal})
+# NumPy functions that write into their first argument. With the functions of SENDING_FUNCTIONS they are every
+# function NumPy dispatches to `__array_function__` that answers None (docs/lazy-design.md, "Every road out").
+WRITING_FUNCTIONS = frozenset({np.copyto, np.putmask, np.place, np.put, np.fill_diagonal, np.put_along_axis})
 # Methods of `ndarray` that write into the array they are called on.
 WRITING_METHODS = frozenset({"sort", "fill", "put", "partition", "resize", "itemset", "setfield", "byteswap"})
+# Methods of `ndarray` that give the values as Python data, or send them out of the program, and return nothing
+# NumPy could make an array of: a value leaves by each. With `__reduce__`, `__reduce_ex__`, the conversions
+# and the methods that write, they are the methods of `ndarray` whose answer is not an array (`methods.c`).
+VALUE_METHODS = frozenset({"tolist", "item", "tobytes", "dumps", "tofile", "dump"})
+# Methods of `ndarray` that change what NumPy says of the array's memory, not its values. Made on the computed array
+# after everything pending, like a write, and the memory is known outside the layer from then on.
+MEMORY_METHODS = frozenset({"setflags"})
+# NumPy functions that give the values of their array arguments as Python data, or write them to a file. Found by
+# calling every function NumPy dispatches to `__array_function__` and keeping those whose answer is a Python value
+# or None and that do not write into an argument (docs/lazy-design.md, "Every road out").
+SENDING_FUNCTIONS = frozenset({np.save, np.savez, np.savez_compressed, np.savetxt, np.allclose, np.array_equal,
+                               np.array_equiv, np.array2string, np.array_repr, np.array_str, np.may_share_memory,
+                               np.shares_memory})
+# NumPy functions whose answer about an array follows from its shape and element type alone. They are asked of
+# arrays of no memory with the same shape and element type (`rules.ghost`), and no value is computed.
+TYPE_QUESTIONS = frozenset({np.result_type, np.can_cast, np.common_type, np.iscomplexobj, np.isrealobj,
+                            np.einsum_path})
+# What pickling a lazy array is called in the log, and what `pickle.loads` makes it from.
+PICKLING = "Pickling"
+UNPICKLED = "pickle.loads"
+# The first protocol of pickle that hands the memory of an `ndarray` to a buffer callback instead of copying it.
+OUT_OF_BAND_PROTOCOL = 5
+# The protocol `__reduce__` stands for: `__reduce_ex__` of protocol 2, in-band, as `ndarray.__reduce__` is.
+REDUCE_PROTOCOL = 2
+# What DLPack's export is called in the log.
+DLPACK = "DLPack export (np.from_dlpack and the like)"
+# What NumPy's `ndarray` says of its device, to DLPack and to the array API: every array is on the CPU.
+DLPACK_DEVICE = np.empty(0).__dlpack_device__()
+DEVICE = np.empty(0).device
 # The one ufunc method that writes into its first argument.
 WRITING_UFUNC_METHOD = "at"
 # `ndarray.view(dtype, type)`: its two parameters by name, in the order they are given by position.
@@ -105,9 +137,12 @@ UNKNOWN_LENGTH = -1
 # The types `_lazies_in` looks inside.
 COLLECTIONS = (list, tuple, dict)
 # NumPy functions `__array_function__` answers by a road of their own, before it tries to defer.
-HANDLED_APART = frozenset(SHAPE_QUESTIONS) | SHAPED_LIKE | WRITING_FUNCTIONS | {np.nonzero}
+HANDLED_APART = (frozenset(SHAPE_QUESTIONS) | SHAPED_LIKE | WRITING_FUNCTIONS | SENDING_FUNCTIONS | TYPE_QUESTIONS
+                 | {np.nonzero})
 # Element-by-element writes found to fit, remembered at most, before the memory is emptied.
 FIT_MEMORY_LIMIT = 4096
+# The kind of NumPy's element type for Python objects, whose deep copy copies each element.
+OBJECT_KIND = "O"
 # What a lazy array that holds its value alone keeps where a view keeps what it has seen: the kind and the
 # strictness its node is to have, once something asks for the node. One tuple for each pair, made here once, so
 # that such an array is one object and nothing else. In the order the C core reads them: by kind, then strictness.
@@ -1070,7 +1105,8 @@ def _method(name: str) -> Callable[..., Any]:
     return call
 
 
-def _leaving(what: str, convert: Callable[..., Any], everything: bool = False) -> Callable[..., Any]:
+def _leaving(what: str, convert: Callable[..., Any], everything: bool = False,
+             shaped: str | None = None) -> Callable[..., Any]:
     """Build a method through which values leave without `gather()`.
 
     Args:
@@ -1078,6 +1114,10 @@ def _leaving(what: str, convert: Callable[..., Any], everything: bool = False) -
         convert: Turns the computed value, and any further arguments of the
             method, into what was asked for.
         everything: True when the array itself is handed out; see `_hand_out`.
+        shaped: NumPy's words when it refuses the conversion for any array
+            with a dimension, whatever its values (`operator.index`,
+            `round`): such an array then raises that `TypeError` with
+            nothing computed, strict or not. None when the values decide.
 
     Returns:
         A method that computes the array, says so in the log, and returns
@@ -1085,13 +1125,137 @@ def _leaving(what: str, convert: Callable[..., Any], everything: bool = False) -
     """
     def leave(self, *args, **kwargs):
         """Give what was asked for, computing first; refuse for a strict array."""
+        if shaped is not None and self._node.shape:
+            raise TypeError(shaped)
         _hand_out(what, self._node.strict, everything, [self._node],
                   f"{what} needs the values of a lazy array: call .gather() first")
         if everything:
             self._expose()
         return convert(self._node.value, *args, **kwargs)
+    # The C core's road converts an array that has its value with `convert` itself, which raises the same
+    # `TypeError` for an array with a dimension, so it needs no word of `shaped`.
     leave.road = ("leave", convert, what, everything)
     return leave
+
+
+def _numpy_refusal(call: Callable[..., Any], *args: Any) -> str:
+    """Return the words of the `TypeError` a call raises, so that the layer raises NumPy's own.
+
+    Args:
+        call: A conversion NumPy refuses for the arguments.
+        *args: The arguments, arrays of no size.
+
+    Returns:
+        The exception's message.
+
+    Raises:
+        AssertionError: When the call does not raise; the installed NumPy
+            then answers it, and the layer would be wrong to refuse.
+    """
+    try:
+        call(*args)
+    except (TypeError, ValueError) as error:
+        return str(error)
+    raise AssertionError(f"{call} no longer refuses {args}")
+
+
+def _deleted(target: np.ndarray) -> None:
+    """Delete an element of an array, as `del a[0]` does: NumPy refuses.
+
+    Args:
+        target: An array with at least one element.
+    """
+    del target[0]
+
+
+# NumPy's words for an array with a dimension used as an index, rounded and truncated, and for `del a[i]`.
+INDEX_REFUSAL = _numpy_refusal(operator.index, np.zeros(0, np.intp))
+ROUND_REFUSAL = _numpy_refusal(round, np.zeros(0))
+TRUNC_REFUSAL = _numpy_refusal(math.trunc, np.zeros(0))
+DELETE_REFUSAL = _numpy_refusal(_deleted, np.zeros(1))
+
+
+def _rounded(value: Any, *args: Any) -> Any:
+    """Answer `round(x)` and `round(x, n)` for a computed value: NumPy's scalar's own `__round__`.
+
+    Args:
+        value: The computed value.
+        *args: The number of digits, when one is given.
+
+    Returns:
+        What `round` gives for the value.
+    """
+    return round(value, *args)
+
+
+def _dlpack(value: Any, *args: Any, **kwargs: Any) -> Any:
+    """Answer DLPack's `__dlpack__` for a computed value: NumPy's export of its memory.
+
+    Args:
+        value: The computed `ndarray`. A NumPy scalar has no export and raises NumPy's `AttributeError`.
+        *args: What the consumer passed by position.
+        **kwargs: What it passed by keyword (`stream`, `max_version`, `dl_device`, `copy`).
+
+    Returns:
+        The capsule NumPy makes, which shares the array's memory.
+    """
+    return value.__dlpack__(*args, **kwargs)
+
+
+def _unpickled(value: Any) -> "LazyArray":
+    """Make the lazy array that `pickle.loads` gives for a pickled lazy array.
+
+    Args:
+        value: The `ndarray` or NumPy scalar the pickle held.
+
+    Returns:
+        A lazy array that has that value. Its memory counts as known outside
+        the layer when the array does not own it: with protocol 5 its memory
+        can be a buffer the program passed to `pickle.loads`.
+    """
+    exposed = isinstance(value, np.ndarray) and value.base is not None
+    return LazyArray(graph.leaf(value, UNPICKLED, exposed=exposed))
+
+
+def _send(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict) -> Any:
+    """Make a call that gives the values as Python data or sends them out of the program.
+
+    `x.tolist()`, `np.allclose(x, y)`, `np.save(f, x)`: nothing that leaves
+    can be written through, so the arrays asked are computed and no more.
+
+    Args:
+        operation: The callable, made on the computed values.
+        name: The call's name, for the log, the counters and messages.
+        args: Positional arguments, possibly holding lazy arrays.
+        kwargs: Keyword arguments, possibly holding lazy arrays.
+
+    Returns:
+        What the call returns, as it is.
+
+    Raises:
+        NotGathered: When a strict array is among the arguments; nothing is computed and the call is not made.
+    """
+    _hand_out(name, _strict(args, kwargs), False, [lazy._node for lazy in _lazies_in((args, kwargs))],
+              f"{name} hands out the values of a lazy array: call .gather() on it first")
+    return operation(*_valued(args), **_valued(kwargs))
+
+
+def _ghosted(obj: Any) -> Any:
+    """Replace every lazy array in an argument by an array of no memory with its shape and element type.
+
+    Args:
+        obj: An argument, or a list, tuple or dict of arguments.
+
+    Returns:
+        The same structure with `rules.ghost` arrays where lazy arrays were.
+    """
+    if isinstance(obj, LazyArray):
+        return rules.ghost(obj._node)
+    if isinstance(obj, dict):
+        return {key: _ghosted(item) for key, item in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_ghosted(item) for item in obj)
+    return obj
 
 
 def _as_array(value: Any, dtype: Any = None, copy: bool | None = None) -> np.ndarray:
@@ -2180,11 +2344,104 @@ class LazyArray:
     __int__ = _leaving("int()", int)
     __complex__ = _leaving("complex()", complex)
     __bool__ = _leaving("A truth test (if, while, and, or, not)", bool)
-    __index__ = _leaving("Use as an index or in range()", operator.index)
+    __index__ = _leaving("Use as an index or in range()", operator.index, shaped=INDEX_REFUSAL)
+    # NumPy's scalars answer `round` and `math.trunc`, its arrays do not; `math.floor` and `math.ceil` go through
+    # `__float__` for both, so they need no method here.
+    __round__ = _leaving("round()", _rounded, shaped=ROUND_REFUSAL)
+    __trunc__ = _leaving("math.trunc()", math.trunc, shaped=TRUNC_REFUSAL)
     __contains__ = _leaving("The in operator", operator.contains)
     # np.asarray(x), ndarray[i] = x, and every library that asks NumPy for an
     # array. The receiver holds the array and may write: everything pending first.
     __array__ = _leaving("Conversion to an ndarray", _as_array, everything=True)
+    # np.from_dlpack(x) and other libraries' from_dlpack: the receiver shares the memory, so everything pending first.
+    __dlpack__ = _leaving(DLPACK, _dlpack, everything=True)
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        """Say where the array lives, as DLPack asks before it asks for the memory: the CPU, as for every `ndarray`."""
+        return DLPACK_DEVICE
+
+    @property
+    def device(self) -> str:
+        """The device of the array API: "cpu", as for every `ndarray`. Nothing is computed."""
+        return DEVICE
+
+    def __delitem__(self, index: Any) -> None:
+        """Refuse `del x[i]` with NumPy's `ValueError`: an array's elements cannot be deleted.
+
+        Args:
+            index: The index given.
+
+        Raises:
+            ValueError: Always.
+        """
+        raise ValueError(DELETE_REFUSAL)
+
+    # ---- Copying and pickling.
+
+    def __copy__(self) -> "LazyArray":
+        """Answer `copy.copy(x)` as `ndarray.__copy__` does: a copy that keeps the layout, deferred.
+
+        Returns:
+            A new array of its own, which a write into either never reaches
+            the other: `np.copy(x)`, deferred, which keeps the layout as
+            `ndarray.__copy__` does; for an array without dimensions
+            `x.copy()`, which keeps a NumPy scalar a scalar.
+        """
+        return np.copy(self) if self._node.shape else self.copy()
+
+    def __deepcopy__(self, memo: dict) -> "LazyArray":
+        """Answer `copy.deepcopy(x)` as `ndarray.__deepcopy__` does.
+
+        Args:
+            memo: What `copy.deepcopy` has copied so far, by identity.
+
+        Returns:
+            For an array of numbers, the same as `copy.copy(x)`. For an array
+            of objects, NumPy's deep copy of each element, made at once.
+        """
+        if self._node.dtype.kind != OBJECT_KIND:
+            return self.__copy__()
+        return _at_once(lambda value: copy.deepcopy(value, memo), "copy.deepcopy", (self,), {})
+
+    def __reduce_ex__(self, protocol: int) -> tuple:
+        """Pickle the values: `pickle.loads` gives a lazy array that has them.
+
+        Args:
+            protocol: The pickle protocol. From protocol 5 on, NumPy may hand
+                its memory to a buffer callback instead of copying it, so
+                everything pending is computed first, as for `np.asarray(x)`;
+                before it, the array is copied and only it is computed.
+
+        Returns:
+            `(_unpickled, (value,))`, the value an `ndarray` or a NumPy scalar
+            pickled by NumPy.
+
+        Raises:
+            NotGathered: For a strict array: the values would leave without `gather()`.
+        """
+        everything = protocol >= OUT_OF_BAND_PROTOCOL
+        _hand_out(PICKLING, self._node.strict, everything, [self._node],
+                  f"{PICKLING} needs the values of a lazy array: call .gather() first")
+        if everything:
+            self._expose()
+        return _unpickled, (self._node.value,)
+
+    def __reduce__(self) -> tuple:
+        """Pickle the values as `__reduce_ex__` does for protocol 2, as `ndarray.__reduce__` gives them in-band.
+
+        Returns:
+            What `__reduce_ex__` returns.
+        """
+        return self.__reduce_ex__(REDUCE_PROTOCOL)
+
+    def __getstate__(self) -> None:
+        """Give no state, as `ndarray` gives none: the layer's own state is a graph, not the array.
+
+        Returns:
+            None. Pickling and copying use `__reduce_ex__`, `__copy__` and
+            `__deepcopy__`, and none of them asks for this.
+        """
+        return None
 
     def __iter__(self) -> Iterator["LazyArray"]:
         """Iterate over the first dimension. No value is needed: each item is a lazy view.
@@ -2230,21 +2487,32 @@ class LazyArray:
             For a method of `ndarray`, a function that makes the call at once
             on the gathered array; after computing everything pending, if the
             method writes into the array or into an output the call names
-            (`x.cumsum(out=y)`, `x.clip(0, 1, y)`).
+            (`x.cumsum(out=y)`, `x.clip(0, 1, y)`). For a method that gives the
+            values as Python data or sends them out (`x.tolist()`,
+            `x.tofile(f)`), a function that computes the array and no more,
+            and refuses for a strict array before computing. For an array
+            without dimensions, an attribute NumPy's scalar of its element
+            type has and `ndarray` lacks (`x.is_integer()`, `x.numerator`)
+            is answered the same way.
 
         Raises:
-            AttributeError: For a name `ndarray` lacks, and for every
-                double-underscore name. NumPy looks for `__array_interface__`
-                and `__array_struct__` before it calls `__array__`; answering
-                those would hand it the memory without the layer noticing.
+            AttributeError: For a name `ndarray` lacks, and for every name
+                that starts with an underscore. NumPy looks for
+                `__array_interface__` and `__array_struct__` before it calls
+                `__array__`; answering those would hand it the memory without
+                the layer noticing, and `ndarray._set_shape` would change the
+                computed array behind it.
             NotGathered: On a strict array, for an attribute that is not a
                 method (`x.flat`, `x.real`, `x.data`): those are the values
                 themselves. Otherwise the array is computed, with everything
                 else pending, and the attribute of the result is returned.
         """
-        if name.startswith("__"):
-            raise AttributeError(name)
-        attribute = getattr(np.ndarray, name)
+        if name.startswith("_"):
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+        try:
+            attribute = getattr(np.ndarray, name)
+        except AttributeError:
+            return self._scalar_attribute(name)
         if not callable(attribute):
             what = f"The attribute .{name}"
             _hand_out(what, self._node.strict, True, [self._node], f"{what} needs the values of a lazy array: call .gather() first")
@@ -2253,8 +2521,56 @@ class LazyArray:
         method, call = _method(name), f"ndarray.{name}"
         if name in WRITING_METHODS:
             return lambda *args, **kwargs: _write(method, call, (self,) + args, kwargs, (self,))
+        if name in VALUE_METHODS:
+            return lambda *args, **kwargs: _send(method, call, (self,) + args, kwargs)
+        if name in MEMORY_METHODS:
+            return lambda *args, **kwargs: self._set_memory(method, call, args, kwargs)
         place = _out_place(attribute)
         return lambda *args, **kwargs: _method_at_once(method, call, place, (self,) + args, kwargs)
+
+    def _scalar_attribute(self, name: str) -> Any:
+        """Answer an attribute that NumPy's scalars have and `ndarray` lacks, for an array without dimensions.
+
+        Args:
+            name: The attribute asked for.
+
+        Returns:
+            For a method (`is_integer`, `as_integer_ratio`, `hex`,
+            `bit_count`), a function that computes the array, as `_send`
+            does, and calls it on the value. For any other attribute
+            (`numerator`), the value's attribute, computed the same way.
+
+        Raises:
+            AttributeError: For an array with a dimension or of objects, and
+                for a name the scalar type lacks too.
+            NotGathered: For a strict array, with nothing computed.
+        """
+        node = self._node
+        owner = node.dtype.type
+        if node.shape or node.dtype.kind == OBJECT_KIND or not hasattr(owner, name):
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+        call = f"{owner.__name__}.{name}"
+        if callable(getattr(owner, name)):
+            method = _method(name)
+            return lambda *args, **kwargs: _send(method, call, (self,) + args, kwargs)
+        return _send(getattr, call, (self, name), {})
+
+    def _set_memory(self, method: Callable[..., Any], call: str, args: tuple, kwargs: dict) -> None:
+        """Make a call that changes what NumPy says of the array's memory: `x.setflags(write=False)`.
+
+        It is made as a write is made at once, after everything pending, and
+        the memory is known outside the layer from then on, so a later write
+        into the array is made at once too, where NumPy refuses it if the
+        array was made read-only.
+
+        Args:
+            method: The function that calls the method on the computed array.
+            call: The call's name, for the counters and the log.
+            args: The method's positional arguments.
+            kwargs: Its keyword arguments.
+        """
+        _write(method, call, (self,) + args, kwargs, (self,))
+        self._expose()
 
     # ---- NumPy's two protocols.
 
@@ -2315,6 +2631,11 @@ class LazyArray:
         call = f"np.{func.__name__}"
         if func in SHAPE_QUESTIONS and len(args) == 1 and not kwargs and isinstance(args[0], LazyArray):
             return getattr(args[0], SHAPE_QUESTIONS[func])
+        if func in SENDING_FUNCTIONS:
+            return _send(func, call, args, kwargs)
+        if func in TYPE_QUESTIONS and all(graph.is_known(lazy._node.shape) for lazy in _lazies_in((args, kwargs))):
+            # The answer follows from shapes and element types, which are known: asked of arrays of no memory.
+            return func(*_ghosted(args), **_ghosted(kwargs))
         if target is not None:
             args, kwargs = _out_by_keyword(place, args, kwargs)
             if func in OUT_FUNCTIONS and set(kwargs) == {"out"} and _write_out(func, func.__name__, args, target):
