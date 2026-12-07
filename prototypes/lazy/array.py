@@ -40,7 +40,7 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 45
+CORE_VERSION = 46
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -116,6 +116,22 @@ VALUED = tuple((kind, strict) for kind in ("", graph.AT_ONCE) for strict in (Fal
 # `s += v` is for a number, into which nothing is written.
 IN_PLACE_UFUNCS = {operator.iadd: np.add, operator.isub: np.subtract, operator.imul: np.multiply,
                    operator.itruediv: np.true_divide}
+# The function of the `operator` module for the ufunc of each binary operator: what a node calls when both operands
+# are numbers. NumPy makes `x / y` on two scalars by the scalar's own operator, not by the ufunc: its warnings say
+# "scalar divide" where the ufunc's say "divide", and a Python complex on the left answers itself, so `1j + x` is
+# Python's `complex` for NumPy's float64, which is a `float`. The ufunc still gives the rule (`_binary`).
+NUMBER_OPERATORS = {np.add: operator.add, np.subtract: operator.sub, np.multiply: operator.mul,
+                    np.true_divide: operator.truediv, np.floor_divide: operator.floordiv, np.remainder: operator.mod,
+                    np.power: operator.pow, np.bitwise_and: operator.and_, np.bitwise_or: operator.or_,
+                    np.bitwise_xor: operator.xor, np.less: operator.lt, np.less_equal: operator.le,
+                    np.greater: operator.gt, np.greater_equal: operator.ge, np.equal: operator.eq,
+                    np.not_equal: operator.ne}
+# Those functions, as a node's operation: each gives a number when its operands have no dimensions (`_is_number`).
+OPERATOR_FUNCTIONS = frozenset(NUMBER_OPERATORS.values())
+# What an operand written in the program is when it is a number: Python's, and NumPy's scalars.
+PLAIN_NUMBERS = (int, float, complex, np.generic)
+# The element type whose scalar is a Python `float`, which Python's complex combines with itself (`_binary`).
+PYTHON_FLOAT = np.dtype(np.float64)
 
 # Where each callable a call is made with takes `out` by position, counted from 0 with the array a method is
 # called on as the first: `np.sum` and `ndarray.sum` at 3, `np.dot` at 2; None for one that takes no `out` by
@@ -1106,20 +1122,78 @@ def _binary(ufunc: np.ufunc, reflected: bool = False, written: Callable[..., Any
             call the program wrote. The ufunc still gives the rule: the shape and the element type are its.
 
     Returns:
-        A method that defers the call, or makes it at once when it cannot be deferred.
+        A method that defers the call, or makes it at once when it cannot be deferred. On two numbers
+        (`_number_operands`) the node calls the operator of `NUMBER_OPERATORS`, as NumPy's scalars do.
     """
     name = ufunc.__name__
     call = f"np.{name}"
     operation, ruled_as = (ufunc, None) if written is None else (written, ufunc)
+    # None where the ufunc stands for no operator of Python's: `@`.
+    on_numbers = NUMBER_OPERATORS.get(ufunc)
 
     def apply(self, other):
         """Defer the operator's call on the two operands, in the order written."""
         args = (other, self) if reflected else (self, other)
+        if on_numbers is not None and _number_operands(self, other):
+            if reflected and type(other) is complex and self.dtype == PYTHON_FLOAT and not _strict(self):
+                # `1j + x`: Python's complex answers for NumPy's float64, which is a `float`, before NumPy is
+                # asked, and gives Python's complex. That is no array a lazy one could stand for: a node would
+                # say complex128, where Python's complex combines with an array as a number of the program's.
+                return _at_once(on_numbers, call, args, {})
+            return _on_numbers(on_numbers, ufunc, args, sys._getframe(1))
         deferred = _try_defer(operation, name, args, {}, ruled_as, sys._getframe(1))
         # Not `deferred or ...`: a truth test of a lazy array would compute it.
         return deferred if deferred is not None else _at_once(operation, call, args, {})
-    apply.road = ("binary", operation, name, ruled_as, reflected)
+    apply.road = ("binary", operation, name, ruled_as, reflected, on_numbers)
     return apply
+
+
+def _on_numbers(operation: Callable[..., Any], ufunc: np.ufunc, args: tuple, frame: FrameType) -> Any:
+    """Defer an operator on two numbers as NumPy's scalars make it, or make it at once.
+
+    The node calls the scalar's operator, under the ufunc's rule. Where that
+    rule refuses the operands' types, NumPy's scalar raises an error of its
+    own, in other words (`np.complex128(1j) // 2.0`): the call is made at
+    once, on the values, for that error.
+
+    Args:
+        operation: The function of `operator` (`NUMBER_OPERATORS`).
+        ufunc: The ufunc the operator stands for, whose rule gives the shape and element type.
+        args: The two operands, in the order written.
+        frame: The frame that called the operator.
+
+    Returns:
+        A pending lazy array, or the result made at once.
+    """
+    name = ufunc.__name__
+    try:
+        deferred = _try_defer(operation, name, args, {}, ufunc, frame)
+    except TypeError:
+        deferred = None
+    # Not `deferred or ...`: a truth test of a lazy array would compute it.
+    return deferred if deferred is not None else _at_once(operation, f"np.{name}", args, {})
+
+
+def _number_operands(lazy: "LazyArray", other: Any) -> bool:
+    """Say whether an operator's two operands are numbers, for which NumPy uses the scalar's own operator.
+
+    Args:
+        lazy: The lazy array whose method the operator called.
+        other: The other operand, on whichever side it was written.
+
+    Returns:
+        True when the lazy array is a number (`_is_number`) and the other is
+        one too: Python's, NumPy's scalar, or a lazy number. False for an
+        array, which NumPy's operator hands to the ufunc, without dimensions
+        or not.
+    """
+    node = lazy._node
+    if node.shape != () or not _is_number(node):
+        return False
+    if isinstance(other, LazyArray):
+        theirs = other._node
+        return theirs.shape == () and _is_number(theirs)
+    return isinstance(other, PLAIN_NUMBERS)
 
 
 def _unary(ufunc: np.ufunc) -> Callable[..., Any]:
@@ -1208,14 +1282,15 @@ def _is_number(node: Node) -> bool:
         node: A node of shape ().
 
     Returns:
-        True for the result of a ufunc, a reduction, a product, an index or
+        True for the result of a ufunc or an operator, a reduction, a product, an index or
         a search for one value: NumPy returns a scalar for those, and `s += v` on a scalar makes a
         new scalar and changes nothing that exists. False for what may be an
         array without dimensions, such as `np.zeros(())`, which is written in place.
     """
     if not node.pending:
-        return isinstance(node.value, np.generic)
-    return (isinstance(node.operation, np.ufunc)
+        # Python's own number too: the value of `1j + x`, which NumPy's float64 leaves to Python's complex.
+        return isinstance(node.value, PLAIN_NUMBERS)
+    return (isinstance(node.operation, np.ufunc) or node.operation in OPERATOR_FUNCTIONS
             or node.kind in (rules.REDUCTION, rules.MATRIX_PRODUCT, rules.INDEXING, rules.SEARCH)
             or (node.kind == rules.VIEW and node.operation is operator.getitem))
 
@@ -1812,6 +1887,9 @@ def _in_place(apply: Callable[[Any, Any], Any], symbol: str, ufunc: np.ufunc) ->
         """Apply the in-place operator with NumPy's meaning."""
         node = self._node
         if node.shape == () and _is_number(node):
+            # A number gets a new one, made by the scalar's operator when the operand is a number too (`_binary`).
+            if _number_operands(self, other):
+                return _on_numbers(NUMBER_OPERATORS[ufunc], ufunc, (self, other), sys._getframe(1))
             return _defer_or_call(ufunc, ufunc.__name__, f"np.{ufunc.__name__}", (self, other), sys._getframe(1))
         if _may_defer_write(self) and _fits_elementwise(apply, self, (other,)):
             _defer_write(self, symbol, perform, (other,), sys._getframe(1))
@@ -2519,7 +2597,7 @@ def _set_up(core: Any) -> None:
     core.setup(Node=Node, LazyArray=LazyArray, Cell=_Cell, Step=_Step, ufunc=np.ufunc, ndarray=np.ndarray,
                graph_names=vars(graph), rules_names=vars(rules), numbers=graph._numbers, pending=graph._pending,
                forget=graph._forget, counts=graph.COUNTS, origins=graph._origins, specs=graph._specs, plans=rules._plans,
-               admissible=rules._admissible_specs, caller=graph.caller, errstate=graph.errstate, view_kind=rules.VIEW,
+               admissible=rules._admissible_specs, caller=graph.caller, errstate=graph.errstate, view_kind=rules.VIEW, indexing_kind=rules.INDEXING, search_kind=rules.SEARCH, operator_functions=OPERATOR_FUNCTIONS,
                sure_views=rules.SURE_VIEWS, fractional_scalars=rules._FRACTIONAL_SCALARS, nonzeros=rules.NONZEROS,
                getitem=operator.getitem, count_nonzero=np.count_nonzero, unknown_floor=graph.UNKNOWN_FLOOR, Select=_Select,
                slots=tuple(_Slot(place) for place in range(SLOTS_MADE)), Write=_Write, Assign=_Assign, Into=_Into, AssignThrough=_AssignThrough,

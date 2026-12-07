@@ -227,7 +227,7 @@ Where that shows in a program:
 | A library that takes an array: pandas, matplotlib | It asks NumPy for an array and gets an `ndarray`, computed on the spot | None |
 | Code that reads memory directly: Cython's `double[:]`, `memoryview(x)` | `TypeError`: a lazy array has no buffer to give | Pass `x.gather()` |
 
-A program that is partly lazy has six things to know, and the design lists them all:
+A program that is partly lazy has seven things to know, and the design lists them all:
 
 1. **A value needed without `gather()` is computed where it is needed,** and what continues from an array that left is plain NumPy. Right, and perhaps less lazy than it looks; the log says where.
 2. **A lazy array is not an `ndarray`**, as in the table.
@@ -241,9 +241,10 @@ A program that is partly lazy has six things to know, and the design lists them 
    ```
 
    Writes made through a lazy array are safe, by the rule for writes; a write made directly to the `ndarray` is not seen by the layer. Gather before such a write. Whether inputs should be copied instead is the first of the design's [open questions](#what-is-not-settled).
-4. **Warnings and errors that depend on values come at the gather.** They are NumPy's warnings with NumPy's words, and each names the file and line that wrote the operation, not the line that gathered. `np.errstate` is remembered with each node, so `r = a / b` written under `np.errstate(divide="ignore")` stays silent wherever `r` is gathered.
+4. **Warnings and errors that depend on values come at the gather.** They are NumPy's warnings with NumPy's words but for the spellings of the seventh, and each names the file and line that wrote the operation, not the line that gathered. `np.errstate` is remembered with each node, so `r = a / b` written under `np.errstate(divide="ignore")` stays silent wherever `r` is gathered.
 5. **An operation that failed stays failed.** Under `np.errstate(over="raise")` the exception is raised by the first gather that needs the operation, with a note naming its line, and again by any later one.
 6. **The work happens at the gather,** so that is where time passes, memory is taken, and `KeyboardInterrupt` lands.
+7. **Two spellings that reach the layer as one call are answered as one.** An operator on numbers is the NumPy scalar's own, with its type and its warnings' words, but in two cases NumPy or Python answers before the layer is asked. `1j == x`, with `x` a lazy float64 number, is NumPy's `bool_` where NumPy gives Python's `bool`, because Python's complex then asks the layer as for `x == 1j`. A NumPy scalar on the left, `np.float64(2) ** x`, reaches the layer as `np.power(np.float64(2), x)` written out, and a warning it raises has the ufunc's words: "power" where NumPy's scalar says "scalar power". The values are NumPy's in both.
 
 ## The same answer, bit for bit
 
@@ -431,7 +432,7 @@ The graph carries one more thing a hook cannot have: facts it would otherwise re
 
 The design lists its open questions, and the prototype picks one answer for each so that it is defined. Among them:
 
-- **Should an `ndarray` be copied when a pending expression first reads it?** Holding it by reference costs nothing and leaves the third of the six things to remember; copying removes it at the price of a copy each time an expression meets the array.
+- **Should an `ndarray` be copied when a pending expression first reads it?** Holding it by reference costs nothing and leaves the third of the seven things to remember; copying removes it at the price of a copy each time an expression meets the array.
 - **What carries a length that is not known?** The prototype uses an integer larger than any array can be, so that NumPy's own shape arithmetic works on it unchanged, and keeps it away from anything that would allocate by it. A type of its own is the sound form.
 - **How wide should the deferred set be?** It covers both of the design's example programs with no call made at once. The ten programs asked for `np.stack` and `np.concatenate` next; each costs a rule for its shape.
 - **Should the C core ship in the package**, built with the binding's C and in the wheels, with the Python as its definition and fallback?

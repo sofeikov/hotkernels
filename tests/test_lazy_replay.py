@@ -18,6 +18,7 @@ road of its own in front of NumPy's call.
 """
 from __future__ import annotations
 
+import operator
 import warnings
 from typing import Any, Callable, Iterator
 
@@ -703,3 +704,176 @@ def test_a_number_from_a_call_made_at_once_is_numpys_scalar(quick: bool):
     assert tell_same(theirs, ours)
     strict = get_lazy(strict=True).asarray(plain)
     assert isinstance(strict.sum(), LazyArray)
+
+
+# ---- Operators on numbers, on every road: the scalar's own operator, as NumPy's scalars have it. ----
+
+# The operators written between a number of the layer's and a number of the program's.
+NUMBER_OPERATORS = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv,
+                    "//": operator.floordiv, "%": operator.mod, "**": operator.pow, "==": operator.eq,
+                    "!=": operator.ne, "<": operator.lt, ">=": operator.ge, "&": operator.and_}
+# The numbers of the program's on either side: Python's, whole and not, large enough to overflow, and complex.
+PROGRAM_NUMBERS = (1e200, -0.5, 0.0, 2, 0, True, 1j, 1e200 + 1j)
+# The arrays the layer's numbers are read from, by element type: with a zero to divide by and a number to overflow.
+NUMBER_SOURCES = {"float64": numpy.array([1e200, 0.0, -2.0]), "int64": numpy.array([3, 0]),
+                  "bool": numpy.array([True, False]), "float32": numpy.array([1.5, 0.0], dtype=numpy.float32),
+                  "complex128": numpy.array([1e200 + 1j, 0j])}
+# How the layer's number is had: from a lazy array, from a strict one, and while graphs are recorded.
+NUMBER_MAKINGS = ("lazy", "strict", "recorded")
+
+
+@pytest.fixture(params=("graph", "quick", "fused-held", "fused-bare"))
+def number_road(request: pytest.FixtureRequest) -> Iterator[str]:
+    """Put the layer on one of the roads an operator on numbers can take, for the length of a test.
+
+    "graph" writes every operator as a node, computed at the gather;
+    "quick" makes small calls at once, with numbers held in lazy arrays;
+    the fused roads are `fuse.enable()`, with numbers held and handed over.
+    The quick road is the C core's, and the fused ones need the fused
+    kernels built: each is skipped where it is not there.
+
+    Yields:
+        The road's name.
+    """
+    road = request.param
+    if road == "quick":
+        if not array.core_in_use():
+            pytest.skip("elements and numbers are the C core's only")
+        array.at_once_below(EVERYTHING)
+        array.call_loops(array.BY_LOOP)
+        array.quick_numbers(True, False)
+    bare = fuse.BARE_NUMBERS
+    if road.startswith("fused"):
+        fuse.BARE_NUMBERS = road == "fused-bare"
+        if not fuse.enable():
+            fuse.BARE_NUMBERS = bare
+            pytest.skip("the fused kernels are not built")
+    try:
+        yield road
+    finally:
+        if road.startswith("fused"):
+            fuse.disable()
+            fuse.BARE_NUMBERS = bare
+        elif road == "quick":
+            array.quick_numbers(False)
+            array.call_loops(None)
+            array.at_once_below(NOTHING)
+
+
+def operated(source: Any, place: int, other: Any, sign: str, swap: bool, making: str) -> Callable[[], Any]:
+    """Make the call of an operator on an element of `source` and a number, as `making` says it is had.
+
+    Args:
+        source: The array, NumPy's or the layer's.
+        place: The element's index.
+        other: The program's number.
+        sign: The operator, a key of NUMBER_OPERATORS.
+        swap: True to write the program's number on the left.
+        making: One of NUMBER_MAKINGS; "recorded" makes the call inside `record_graphs()`.
+
+    Returns:
+        A call of no argument, for `told`.
+    """
+    function = NUMBER_OPERATORS[sign]
+
+    def call() -> Any:
+        """Read the element and apply the operator, in the order `swap` says."""
+        element = source[place]
+        return function(other, element) if swap else function(element, other)
+
+    def recorded() -> Any:
+        """Make the call while graphs are recorded."""
+        with record_graphs():
+            return call()
+
+    return recorded if making == "recorded" and not isinstance(source, numpy.ndarray) else call
+
+
+def test_an_operator_on_numbers_is_numpys_scalar_operator(number_road: str):
+    """An operator between a number of the layer's and one of the program's is NumPy's scalar operator.
+
+    The same type, bits, error and warnings, in NumPy's words: `1e200 ** x`
+    warns of "scalar power" and `1 / x` of "scalar divide", which the ufunc
+    would call "power" and "divide"; `1j + x` on a float64 is Python's
+    complex, as Python's complex answers it before NumPy is asked. On every
+    road, for a number of a strict array, and while graphs are recorded.
+    """
+    strict_lazy = get_lazy(strict=True)
+    for making in NUMBER_MAKINGS:
+        maker = strict_lazy if making == "strict" else lazy
+        for kind, plain in NUMBER_SOURCES.items():
+            held = maker.asarray(plain)
+            for place in range(len(plain)):
+                for other in PROGRAM_NUMBERS:
+                    for sign in NUMBER_OPERATORS:
+                        for swap in (False, True):
+                            if swap and isinstance(other, complex) and sign in ("==", "!=") and kind == "float64":
+                                # Python's complex answers `1j == x` itself for NumPy's float64, which is a `float`;
+                                # the layer is asked as for `x == 1j` (docs/lazy-design.md, "What differs from NumPy").
+                                continue
+                            theirs = told(operated(plain, place, other, sign, swap, making))
+                            ours = told(operated(held, place, other, sign, swap, making))
+                            assert tell_same(theirs, ours), (number_road, making, kind, plain[place], other, sign,
+                                                             swap, theirs, ours)
+
+
+def test_two_numbers_of_the_layer_combine_as_numpys_scalars(number_road: str):
+    """An operator on two numbers of the layer's, read or computed, is NumPy's scalar operator too."""
+    plain = numpy.array([1e200, 0.0, -2.0, numpy.inf])
+    held = lazy.asarray(plain)
+    for first in range(len(plain)):
+        for second in range(len(plain)):
+            for sign, function in NUMBER_OPERATORS.items():
+                if sign == "&":
+                    continue
+                theirs = told(lambda: function(plain[first] * 2.0, plain[second]))
+                ours = told(lambda: function(held[first] * 2.0, held[second]))
+                assert tell_same(theirs, ours), (number_road, plain[first], plain[second], sign, theirs, ours)
+
+
+def test_an_operator_on_a_number_without_dimensions_or_an_array_stays_the_ufuncs(number_road: str):
+    """An array without dimensions is no number: `1e200 ** a` warns as NumPy's ufunc does, of "power"."""
+    for plain in (numpy.array(1e200), numpy.array([1e200, 0.0])):
+        held = lazy.asarray(plain)
+        for function in (lambda a: 1e200 ** a, lambda a: a * 1e200, lambda a: 1 / (a * 0.0), lambda a: 1j + a):
+            theirs, ours = told(lambda: function(plain)), told(lambda: function(held))
+            assert tell_same(theirs, ours), (number_road, plain, theirs, ours)
+
+
+def test_a_complex_compared_with_a_float64_number_is_numpys_bool(number_road: str):
+    """`1j == x` is Python's bool in NumPy and NumPy's in the layer, of the same value.
+
+    Python's complex answers the comparison itself for NumPy's float64,
+    which is a `float`, and for a lazy array asks it, which is then asked as
+    for `x == 1j`. Listed in docs/lazy-design.md under "What differs from NumPy".
+    """
+    plain = numpy.array([1e200, 0.0])
+    held = lazy.asarray(plain)
+    for place in range(len(plain)):
+        element = held[place]
+        # A number handed over is NumPy's float64, which Python's complex answers for, as it does in NumPy.
+        kind = numpy.bool_ if isinstance(element, LazyArray) else bool
+        for function in (operator.eq, operator.ne):
+            theirs = function(1j, plain[place])
+            ours = function(1j, element)
+            ours = array.gather(ours)[0] if isinstance(ours, LazyArray) else ours
+            assert type(theirs) is bool and type(ours) is kind and theirs == ours
+
+
+def test_a_python_complex_with_a_float64_number_is_pythons_complex(number_road: str):
+    """`1j + x` on a float64 number is Python's complex, and combines with an array as a number of the program's.
+
+    Python's complex answers it before NumPy is asked, so it is no array a
+    lazy one could stand for: the layer makes the call on the line, and
+    `(1j + x) * z` of a complex64 `z` is complex64, as NumPy has it.
+    """
+    plain = numpy.array([2.5, -3.0])  # Not zero: `1j / 0.0` is Python's ZeroDivisionError, which the test above holds.
+    held = lazy.asarray(plain)
+    wide = numpy.arange(4, dtype=numpy.complex64)
+    for place in range(len(plain)):
+        for function in (operator.add, operator.sub, operator.mul, operator.truediv, operator.pow):
+            theirs, ours = told(lambda: function(1j, plain[place])), told(lambda: function(1j, held[place]))
+            assert tell_same(theirs, ours) and theirs[0] == [complex], (number_road, plain[place], function, ours)
+            theirs = told(lambda: function(1j, plain[place]) * wide)
+            ours = told(lambda: function(1j, held[place]) * lazy.asarray(wide))
+            assert tell_same(theirs, ours), (number_road, plain[place], function, theirs, ours)
