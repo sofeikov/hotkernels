@@ -123,7 +123,8 @@ The first real kernels needed more than the two fixtures do. Each addition below
 | `mode={"tolerance_ulp": 4, "scale": fn}` | A tolerance measured at a magnitude the spec computes from the inputs, instead of at the size of the result. See [Comparison](#comparison) | float `cumsum` |
 | `mode={..., "exact_on": ["exact_sum"]}` | Value classes on which a tolerance kernel is compared exactly all the same, because on that data any order of its arithmetic gives NumPy's bits. They are tried at every size. See [Exact data for a tolerance](#exact-data-for-a-tolerance) | float `cumsum` (whole numbers whose every sum is exact) |
 | `In("x", "f64", edges=fn)` | One more value class, `edges`, whose elements lie on and a few steps either side of the values `fn` computes from the scalars. See [Values at the scalars' edges](#values-at-the-scalars-edges) | `histogram` (bin edges), `clip` (bounds) |
-| `Kernel(check_max_n=65537)` | Caps the sizes used for correctness, for an oracle too slow to run on millions of elements per case. Timing still uses the full sweep | `interp` |
+| `Kernel(check_max_n=65537)` | Caps the sizes of the full sweep of cases, for a kernel whose full sweep at millions of elements costs too much, or whose oracle does. Timing still uses the full sweep | `interp` |
+| `Kernel(check_max_n=65537, large_checks=True)` | Above the cap, a thin sweep of compared cases up to the judge's largest size: random data, the drawn cases, and every class of the inputs whose length does not follow `n`. See [Above the size cap](#above-the-size-cap) | `interp` (its paths from 262,144 and 1,048,576 sample points) |
 | No `arm64/kernel.s` | The kernel is its naive C. `check` verifies the C against NumPy and `run` reports C against NumPy | every kernel before its assembly exists, and kernels shipped as C |
 
 Two limits follow from these and are deliberate:
@@ -295,6 +296,39 @@ def bin_edges(nbins, lo, hi):
 What it found, with an old kernel put back: the `histogram_f64` that review caught overflowing at the top of float64 ([Values at the scalars' edges](#values-at-the-scalars-edges) is what that review asked for). Its entry check compared two products that both overflow to infinity for a range near the largest float64, and passed for ranges where its proof does not hold. The kernel as it was before the fix (commit `54bd18fe`) passes all 65,533 cases of the judge on `main`, including the `top_of_range` set added since, because the only values in that range were the largest magnitude on its outer edge. With the `edges` class it fails at the 2,260th case, `n=4 arr=start seed=1 scalars=top_of_range x=edges`: an element counted in bin 764 that belongs to the next.
 
 What it does not give: a kernel's own thresholds that do not follow from the scalars. `histogram_f64` decides from the fractional part of a bin position whether its estimate needs checking (from 2<sup>-12</sup> of a bin), and a value placed at that distance from an edge is many steps from it. And the scalar sets are still only the ones listed: a combination nobody wrote down, such as a range near the top of float64 that is wider than the one listed, is still untested. Drawing further sets at random on every run is [issue 418](https://github.com/sofeikov/kernel-arena/issues/418).
+
+### Above the size cap
+
+`check_max_n` stops the full sweep of cases at a size the spec gives. `interp_f64` stops at 65,537 sample points, and its kernels change path above that: from 262,144 points with 512 queries or more on x86-64, from 1,048,576 on arm64. Those paths were compared with the reference outside the judge, once each, without guard pages. Its unprepared cases reach 4,194,305 points, but compare nothing ([issue 421](https://github.com/sofeikov/kernel-arena/issues/421)).
+
+The cap was put there because `np.interp` was thought too slow to be the oracle at millions of points. It is not. Measured on the Apple M1 Pro, it takes 0.18 ms on 1,048,576 sample points and 0.16 ms on 4,194,304, with 64 queries, and 1.4 ms and 1.9 ms with 1,000. What costs is building, sorting and placing arrays of millions of elements, about 0.2 s for four million, over the many cases of the full sweep in nine scalar sets. Without the cap the check runs 1,848 more cases and took 29.0 s instead of 15.2 s, in consecutive runs at a load average of about 3.
+
+A spec can ask for a thin sweep of compared cases above its cap:
+
+```python
+KERNEL = Kernel(..., check_max_n=65537, large_checks=True)
+```
+
+- **Sizes:** every size of the full sweep above the cap, less the exact powers of two above 65,536, up to 4,194,305. Above 65,536 that leaves one less and one more than each power of two, which lie either side of every path boundary at a power of two, as in the thinner sweep of a scalar set.
+- **In every scalar set, the default one included,** the thinner sweep a further set gets at that size. Above 65,536 that is each input's `random` class and any class of the spec's `exact_on`, with the other inputs random, and each drawn argument taking its drawn class against the source's repeated values and against a random source: for `interp_f64`, random queries and queries on sample points, single and repeated.
+- **In the default set and every timed one,** each input whose length does not follow `n` also gets every value class, and every positional class at its first, middle and last index. Such an input is sized by a scalar or fixed, so it costs nothing to vary at any `n`, and it is what a large-array path handles one element at a time: queries outside the sample points, NaN and infinite ones reach `interp_f64`'s large paths only this way, since random data never leaves the range of millions of sample points. The timed sets are the ones a spec marks as taking a path of their own: `interp_f64`'s `many` is the one with 1,000 queries, which takes x86-64's chunks of 512.
+- **One memory arrangement per case,** as in the thinner sweep. A case two sweeps give alike is run once.
+- **They are ordinary cases.** They come after the fixed cases and before the unprepared ones, are compared with the oracle, and are rerun from their description with `--case` like any other: `n=1048577 arr=start seed=1 a=random v=random`. The description has no field for them, because nothing about a case says it is above the cap but its size.
+- **`naive.c` runs them too,** so the reference is compared with NumPy above the cap as well.
+- **It needs `check_max_n`.** Without a cap every size is compared already, and the spec is refused.
+
+Where it is used:
+
+| Kernel | Cap | Cases added | Time they take |
+|---|---|---|---|
+| `interp_f64` | 65,537 sample points | 1,222 | `judge check` from 22.0 s to 25.1 s at a load average of 4; from 27.6–28.9 s to 34.9–36.0 s in three alternating pairs at 15 to 19 |
+| `rank_u8` (fixture) | 1,025 elements | 2,021 | |
+
+Only `interp_f64` among the real kernels has a cap. The fixture `rank_u8` has one because its oracle compares every needle with every element; its broken variant `large_path` counts one too many from 1,048,576 elements on, as a large-array path that gives a wrong value would. Without these cases it passes all 21,024 cases of the judge, the fresh ones included, since they stop at 5,000 elements; with them it fails at `n=1048577 arr=start seed=1 a=random v=random`.
+
+Why NumPy and not `naive.c` above the cap, the issue's other option: the oracle is not what the cap spares, so nothing is saved by replacing it, and a reference compared with NumPy only below the cap would move the gap rather than close it. The worker also runs one library per process; comparing two in one would be machinery of its own. Why not simply remove `interp_f64`'s cap: the full sweep above it is the same random data in more arrangements and positional classes in the arrays of sample points, which choose nothing in the path, at twice the time of the check. The thin sweep keeps what reaches the paths.
+
+What it does not give: classes other than `random` for the inputs that follow `n`. Repeated, infinite or extreme sample points are tried up to the cap and, as `ties` against drawn queries, above it; a large-array path wrong only on infinite sample points is still caught by nothing above 65,537. And the further scalar sets that are not timed get the thin sweep only: `interp_f64`'s sets of 15, 17 and 63 queries meet NaN queries in its large paths only by fresh cases, which do not reach them.
 
 ### Why a Python file
 
@@ -614,9 +648,11 @@ A fourth, `tally_u8`, covers [scalar sets](#scalar-sets). It counts elements by 
 
 A fifth, `rank_u8`, covers [a second length](#a-second-length). For each of a scalar number of needles it counts the elements of an array smaller than the needle. One broken variant reads a byte past the needles, which is caught only if that buffer is placed against the guard page by the scalar's value and not by `n`. The other handles the default number of needles whatever the scalar says.
 
-`rank_u8` also covers [inputs outside the domain](#inputs-outside-the-domain). Its array is sorted, which makes the count a search, and declared `unprepared=True`. A third broken variant is right on every sorted array and reads up to fifteen bytes past the end of an unsorted one: it skips blocks of sixteen while a block's last element is below the needle, and relies on the first of the last sixteen elements to stop it, which only order guarantees. Without the unprepared cases it passes all 18,376 others. A selftest step confirms that the fixture has an unprepared case at every size and in every scalar set, and that from sixteen elements up its random array reaches the kernel out of order, and sorted without the field.
+`rank_u8` also covers [inputs outside the domain](#inputs-outside-the-domain). Its array is sorted, which makes the count a search, and declared `unprepared=True`. A third broken variant is right on every sorted array and reads up to fifteen bytes past the end of an unsorted one: it skips blocks of sixteen while a block's last element is below the needle, and relies on the first of the last sixteen elements to stop it, which only order guarantees. Without the unprepared cases it passes all 20,397 others. A selftest step confirms that the fixture has an unprepared case at every size and in every scalar set, and that from sixteen elements up its random array reaches the kernel out of order, and sorted without the field.
 
-`rank_u8` also draws its needles from its array, and a selftest step confirms what [Values drawn from another argument](#values-drawn-from-another-argument) promises without running a kernel: at every size the fixture is checked at, in every scalar set, there is a case whose needles are all elements of the array as the kernel receives it, and the array holds repeated values.
+`rank_u8` also draws its needles from its array, and a selftest step confirms what [Values drawn from another argument](#values-drawn-from-another-argument) promises without running a kernel: at every size the fixture is checked at, in every scalar set, there is a case whose needles are all elements of the array as the kernel receives it, and the array holds repeated values. Above its cap that includes the sizes of its large cases.
+
+`rank_u8` also covers [the size cap](#above-the-size-cap). Its full sweep stops at 1,025 elements, and it declares `large_checks=True`. A fourth broken variant counts one too many from 1,048,576 elements on. Without the large cases it passes all 21,024 others: the full sweep, the unprepared cases, which compare nothing, and the fresh cases, which stop at 5,000 elements. It is caught only if the large cases are really compared.
 
 A sixth, `running_sum_f32`, covers [exact data for a tolerance](#exact-data-for-a-tolerance). It has `cumsum_f32`'s spec, tolerance and scale included, and adds two numbers left to right as NumPy does. Its broken variant leaves the element at index n / 2 out of the sum above 65,536 elements, where the float32 tolerance is wider than an element of random data. It passes every case but the exact ones, so it is caught only if the class the spec names in `exact_on` is tried at the large sizes and compared exactly there. A selftest step confirms that `exact_sum` keeps its promise for float32 and float64 at every size the judge checks and at the largest fresh size: nonzero whole numbers whose magnitudes add up to no more than 2<sup>digits</sup>.
 
@@ -640,6 +676,7 @@ A capacity that is a multiple of `n` (`capacity=Times(3)`) has no fixture of its
 | Handles the default number of elements of an input whose length is a scalar | Correctness, in a non-default scalar set |
 | Right on sorted input, and reads past the end of the array when it is not sorted | Memory safety, in a case without `prepare` |
 | Leaves one element out of a running sum at large sizes, within the tolerance on random data | Correctness, on data the spec compares exactly |
+| Gives a wrong value from 1,048,576 elements on, above the size cap | Correctness, in a case above the cap |
 | Overwrites a register it must preserve | Calling convention |
 | Uses a register the platform reserves (`x18` on ARM64) | Lint |
 | Uses an instruction outside the level (x86-64) | Lint |

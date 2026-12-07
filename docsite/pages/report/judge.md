@@ -77,6 +77,7 @@ A vector kernel has more ways to be wrong than a scalar loop. It can be right fo
 | **Placement in memory** | Five arrangements per case: flush against the end of accessible memory, flush against the start, and three deliberately misaligned | Reads and writes outside the buffer; hidden reliance on alignment |
 | **Scalars** | Every combination of scalar arguments the spec lists, such as twelve pairs of bounds for `clip` | A path chosen by a scalar that the default value never takes |
 | **Edges** | For a kernel whose answer changes at values the scalars give, such as a histogram's bin edges or `clip`'s bounds: data on those values and up to four floating-point steps either side, in every scalar set | A wrong rule for an element on or next to an edge, which random data almost never reaches |
+| **Above a size cap** | For a kernel whose full sweep stops at a size, such as `interp` at 65,537 sample points: a thin sweep above it, either side of each power of two up to 4,194,305, compared as any other case | A large-array path that gives a wrong value |
 | **Outside the domain** | For an input a caller can send outside what the spec prepares, such as an unsorted array to a search: the data as generated, at every length up to 17 and either side of each power of two, checked for memory safety and not compared | A kernel that stays inside its buffers only because the data are sorted |
 | **Fresh cases** | 400 more, from a new random seed on every run; the seed is printed | A kernel fitted to the fixed cases |
 

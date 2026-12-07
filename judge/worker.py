@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 import typer
 
-from .cases import Case, build_inputs, fixed_cases, fresh_cases, unprepared_cases
+from .cases import Case, build_inputs, fixed_cases, fresh_cases, large_cases, unprepared_cases
 from .build import ARCH, ARM64, X86_64
 from .memory import ArenaPool
 from .spec import (FLOAT_SCALARS, USED_RETURN, In, InOut, Kernel, Scalar, Size, element_count,
@@ -421,7 +421,7 @@ def run(
     progress_fd = os.open(progress, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
     runner = Runner(k, fn, ctypes.CDLL(str(harness)), progress_fd)
 
-    cases = [Case.parse(case)] if case else itertools.chain(fixed_cases(k), unprepared_cases(k),
+    cases = [Case.parse(case)] if case else itertools.chain(fixed_cases(k), large_cases(k), unprepared_cases(k),
                                                             fresh_cases(k, fresh_seed))
     outcome = {"ok": True}
     count = 0

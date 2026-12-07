@@ -328,6 +328,13 @@ class Kernel:
     # range. For kernels whose NumPy oracle is too slow to run on millions of
     # elements once per case. Timing always uses the full sweep.
     check_max_n: int | None = None
+    # Above `check_max_n`, still compare the kernel with the oracle on a thin
+    # sweep: at the sizes the full sweep would reach, less the exact powers of
+    # two above 65,536, in every scalar set, one random case per input and the
+    # drawn cases, one memory arrangement each. For a cap that spares the time
+    # of the full sweep rather than an oracle that cannot run at all. Needs
+    # `check_max_n`.
+    large_checks: bool = False
     # Named input distributions used for timing: name -> fn(rng, n) -> {arg: array}.
     # When absent, timing uses uniformly random inputs.
     distributions: dict[str, Callable] | None = None
@@ -357,6 +364,9 @@ class Kernel:
         self._check_scalar_sizes()
         self._check_draws()
         self._check_unprepared()
+        if self.large_checks and self.check_max_n is None:
+            raise ValueError(f"{self.name}: large_checks=True needs check_max_n; "
+                             "without a cap every size is already compared")
         if len(self.outs) > 1:
             raise ValueError(f"{self.name}: at most one Out or InOut argument is supported")
         if self.out and self.out.used == USED_RETURN and self.returns != "usize":
