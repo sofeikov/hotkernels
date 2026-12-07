@@ -35,6 +35,10 @@ A kernel with two lengths that vary independently, such as a sorted array and th
 
 Random needles never equal an element of a random array, and a search answers differently for a needle that does. Declare `In("v", "f64", len="needles", draws_from="a")` and the judge also fills `v` with elements of `a` as the kernel receives it (`v=from_a` in a case description), at every size and in every scalar set, from an `a` with repeated values as well as a random one. The source must be another input of the same element type. `kernels/searchsorted_f64/spec.py` and `kernels/interp_f64/spec.py` are working examples; the design is in [docs/judge-design.md](../docs/judge-design.md#values-drawn-from-another-argument).
 
+## Inputs outside the domain
+
+`prepare=np.sort` keeps a search's array sorted, but a caller can pass an unsorted one: NumPy does not check, and neither does the binding. The kernel must then stay inside its buffers, whatever it returns. Declare `In("a", "f64", prepare=np.sort, unprepared=True)` and the judge also runs the kernel on the array as generated (`unprepared=a` in a case description), at every size where a kernel is likely to change path and in every scalar set, checking memory safety and the calling convention and not the result. Give a function instead of `True` when the binding screens part of the domain: it is applied in place of `prepare`. `kernels/searchsorted_f64/spec.py` and `kernels/interp_f64/spec.py` are working examples; the design is in [docs/judge-design.md](../docs/judge-design.md#inputs-outside-the-domain).
+
 ## Scratch output
 
 By default a kernel may write only the output elements it reports. Declaring an output as `Out(..., used=USED_RETURN, scratch=True)` lets the kernel and `naive.c` write anywhere inside the buffer's capacity; only the reported elements are compared with NumPy. Use it when the fast way to produce variable-length output stores more than it keeps, as mask selection does. `judge/fixtures/compress_scratch_f32/` is a working example.

@@ -58,7 +58,7 @@ Not done, and owed: every judge run here was made with `--unlocked`, because the
 |---|---|
 | A locked re-run of both kernels on a quiet machine, a recorded `delivery time`, and the README's chart | [38](https://github.com/sofeikov/hotkernels/issues/38) |
 | A path for fewer than 64 needles against an array of 64 or more, which go one at a time | [39](https://github.com/sofeikov/hotkernels/issues/39) |
-| A judge check that the search kernels stay inside their buffers on unsorted input | [40](https://github.com/sofeikov/hotkernels/issues/40) |
+| A judge check that the search kernels stay inside their buffers on unsorted input | [40](https://github.com/sofeikov/hotkernels/issues/40), done since: [judge-design.md](judge-design.md#inputs-outside-the-domain) |
 | `side='right'` for `np.searchsorted`, which `np.digitize` asks for by default | [41](https://github.com/sofeikov/hotkernels/issues/41), done since: [searchsorted-right-design.md](searchsorted-right-design.md) |
 
 ## What is wrong today
@@ -221,7 +221,7 @@ A function hook on `np.interp`. The kernel takes `np.interp(x, xp, fp)` when:
 
 `searchsorted` needs no pass: a NaN in `a` is ordered last by NumPy and by the kernel, and the judge checks it.
 
-**The last row is not verified by the judge.** The specs sort their input, so the judge never runs these kernels on unsorted data. The bound is by construction (the search adds to an index only amounts that keep it inside `[0, n]`). A value class that skips `prepare` and checks memory safety only would close this; it is filed as [issue 40](https://github.com/sofeikov/hotkernels/issues/40) and is not part of this work. Outside the judge, the built kernels were run 2,952 times on unsorted arrays (random, descending, with NaNs, with infinities; lengths from 0 to 1,048,577; 0 to 1,000 needles) with every buffer against a guard page at its end and at its start: no fault, and every index `searchsorted_f64` returned was inside `[0, n]`.
+**The last row is verified by the judge.** The bound is by construction: the search adds to an index only amounts that keep it inside `[0, n]`. The specs sort their input, and for a while the judge ran these kernels on sorted data only, so the evidence was a one-off run outside it: 2,952 calls on unsorted arrays (random, descending, with NaNs, with infinities; lengths from 0 to 1,048,577; 0 to 1,000 needles) with every buffer against a guard page at its end and at its start, which found no fault. Since [issue 40](https://github.com/sofeikov/hotkernels/issues/40) the specs declare the array `unprepared`, and every `judge check` also runs the kernels on it as generated, at every size where they change path and with every needle count, for memory safety and the calling convention ([judge-design.md](judge-design.md#inputs-outside-the-domain)). `interp_f64`'s sample points are tried the same way, with their NaNs replaced, since the binding screens those out.
 
 ### Threads
 

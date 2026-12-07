@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 import typer
 
-from .cases import Case, build_inputs, fixed_cases, fresh_cases
+from .cases import Case, build_inputs, fixed_cases, fresh_cases, unprepared_cases
 from .build import ARCH, ARM64, X86_64
 from .memory import ArenaPool
 from .spec import (FLOAT_SCALARS, USED_RETURN, In, InOut, Kernel, Scalar, Size, element_count,
@@ -171,15 +171,22 @@ class Runner:
         self.wrapper.restype = None
 
     def run(self, case: Case) -> dict | None:
-        """Run one case. Returns None if the kernel behaved, or a failure description."""
+        """Run one case. Returns None if the kernel behaved, or a failure description.
+
+        A case with an unprepared input is run without the oracle: the
+        kernel's result is not defined there, and only what it does to memory
+        and to its caller's registers is checked.
+        """
         k = self.k
         if case.n != self.cache_n:
             self.cache, self.cache_n = {}, case.n
         inputs = build_inputs(k, case, self.cache)
         scalars = k.scalar_values(case.scalars)
-        oracle_args = [inputs[a.name] for a in k.ins] + k.oracle_scalars(case.scalars)
-        expected = k.oracle(*oracle_args)
-        scale = k.tolerance_scale(*oracle_args) if k.tolerance_scale else None
+        expected = scale = None
+        if not case.unprepared:
+            oracle_args = [inputs[a.name] for a in k.ins] + k.oracle_scalars(case.scalars)
+            expected = k.oracle(*oracle_args)
+            scale = k.tolerance_scale(*oracle_args) if k.tolerance_scale else None
 
         int_args, float_args, out_addr, out_bytes, read_only = self._place_arguments(case, inputs, scalars)
         result = WrapperResult()
@@ -196,9 +203,11 @@ class Runner:
             return self._failure(CALLING_CONVENTION, f"did not preserve {', '.join(changed)}", case)
 
         returned = self._decode_return(result)
+        capacity = element_count(k.out, case.n, capacity=True, scalars=scalars) if k.out else 0
+        if case.unprepared:
+            return self._check_unprepared(case, returned, out_addr, out_bytes, capacity)
         if k.out is None:
             return self._check_return_value(case, returned, expected, scale)
-        capacity = element_count(k.out, case.n, capacity=True, scalars=scalars)
         return self._check_output(case, returned, expected, scale, out_addr, out_bytes, capacity)
 
     def _place_arguments(self, case: Case, inputs: dict, scalars: dict) -> tuple:
@@ -348,6 +357,41 @@ class Runner:
                                  f"wrote past the {used} used elements of {out.name}", case)
         return None
 
+    def _check_unprepared(self, case: Case, returned, out_addr: int, out_bytes: int,
+                          capacity: int) -> dict | None:
+        """Check what can be checked of a case whose result is not defined.
+
+        A read or write outside a buffer has already faulted, and a changed
+        register has been reported. What is left is an output that reports
+        how much of it was used: the count may be anything up to the
+        capacity, since a caller copies that many elements out, and nothing
+        past it may be written unless the buffer is scratch.
+
+        Args:
+            case: The case that was run, for the failure message.
+            returned: The decoded return value.
+            out_addr: Address of the output buffer, 0 when there is none.
+            out_bytes: Size of the output buffer in bytes.
+            capacity: How many elements the output buffer holds in this case.
+
+        Returns:
+            None when the kernel behaved, otherwise a failure description.
+        """
+        out = self.k.out
+        if out is None or out.used != USED_RETURN:
+            return None
+        if returned > capacity:
+            return self._failure(MEMORY_SAFETY, f"reported {returned} elements of {out.name}, "
+                                 f"which holds {capacity}", case)
+        if out.scratch:
+            return None
+        raw = ctypes.string_at(out_addr, out_bytes) if out_bytes else b""
+        untouched = raw[returned * np_dtype(out.dtype).itemsize:]
+        if untouched.count(_FILL_BYTE) != len(untouched):
+            return self._failure(MEMORY_SAFETY,
+                                 f"wrote past the {returned} used elements of {out.name}", case)
+        return None
+
     @staticmethod
     def _failure(category: str, message: str, case: Case, **extra) -> dict:
         """Build the failure description sent back to the parent."""
@@ -371,7 +415,8 @@ def run(
     progress_fd = os.open(progress, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
     runner = Runner(k, fn, ctypes.CDLL(str(harness)), progress_fd)
 
-    cases = [Case.parse(case)] if case else itertools.chain(fixed_cases(k), fresh_cases(k, fresh_seed))
+    cases = [Case.parse(case)] if case else itertools.chain(fixed_cases(k), unprepared_cases(k),
+                                                            fresh_cases(k, fresh_seed))
     outcome = {"ok": True}
     count = 0
     for count, current in enumerate(cases, start=1):
