@@ -1600,6 +1600,15 @@ LIBRARY_VECTORS: dict[int, int] = {}
 # node (`array.at_once_below`). The same count as MIN_ELEMENTS: below it nothing is planned, so a node would only
 # cost its writing and its computing. Read by `enable`.
 AT_ONCE_BELOW = MIN_ELEMENTS
+# Whether a small element-by-element call is made by the loop NumPy would run for it (`array.call_loops`;
+# docs/lazy-replay-design.md, stage 1). Read by `enable`; False is for measuring what it gives.
+CALL_LOOPS = True
+# Whether single elements are read and written, and numbers added and compared, by the C core's own roads
+# (`array.quick_numbers`; docs/lazy-replay-design.md, stage 3). Read by `enable`; False is for measuring.
+QUICK_NUMBERS = True
+# Whether a number those roads make is handed to the program as NumPy's own scalar and not inside a lazy array.
+# Read by `enable`; False is for measuring.
+BARE_NUMBERS = True
 # Lines of the program remembered at most as ones whose kernel raised an exception NumPy reports.
 FLAGGED_LIMIT = 4096
 # The floating-point exceptions `_fused` reports, by the name `np.errstate` has for each. Filled by `enable`.
@@ -3334,6 +3343,8 @@ def enable(install: bool = True) -> bool:
     evaluate.planner = plan
     array.assign_rows = assign_rows
     array.at_once_below(AT_ONCE_BELOW, _WAITS[0], FLOAT64, _WAITS[1])
+    array.call_loops(array.BY_LOOP if CALL_LOOPS else None)
+    array.quick_numbers(QUICK_NUMBERS, BARE_NUMBERS)
     if install and not _installed_here:
         _install_package()
     return True
@@ -3348,6 +3359,8 @@ def disable() -> None:
     evaluate.planner = None
     array.assign_rows = None
     array.at_once_below(0)
+    array.call_loops(None)
+    array.quick_numbers(False)
     if _installed_here:
         import hotkernels
         hotkernels.uninstall()

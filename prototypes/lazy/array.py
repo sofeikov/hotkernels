@@ -40,7 +40,7 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 42
+CORE_VERSION = 45
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -80,6 +80,20 @@ FRESH_FUNCTIONS = frozenset({np.dot, np.matmul, np.sum, np.mean, np.max, np.min,
 # once on gathered operands (`_at_once`) and counted as outside the deferred set. With small calls made at once
 # (`at_once_below`) the C core makes it, on arrays of any size that have their values, where the stand-in is called.
 NEVER_DEFERRED = frozenset({np.clip, np.average})
+# Element-by-element ufuncs of one output whose loop the C core calls itself for a small call, without NumPy's way to
+# it (`call_loops`; docs/lazy-replay-design.md, stage 1). The core takes one only on arrays of one shape, in C order
+# or of one dimension, of one of three element types, and only where the ufunc's table has a loop for exactly that
+# type; every other call of these is NumPy's as before. A test holds each of them, on each type, to NumPy's call bit for bit.
+BY_LOOP = frozenset({
+    np.add, np.subtract, np.multiply, np.true_divide, np.floor_divide, np.remainder, np.fmod, np.power,
+    np.negative, np.positive, np.absolute, np.fabs, np.square, np.sqrt, np.cbrt, np.reciprocal, np.sign,
+    np.conjugate, np.maximum, np.minimum, np.fmax, np.fmin, np.hypot, np.arctan2, np.copysign,
+    np.exp, np.exp2, np.expm1, np.log, np.log2, np.log10, np.log1p,
+    np.sin, np.cos, np.tan, np.arcsin, np.arccos, np.arctan, np.sinh, np.cosh, np.tanh, np.arcsinh, np.arccosh, np.arctanh,
+    np.floor, np.ceil, np.trunc, np.rint,
+    np.less, np.less_equal, np.greater, np.greater_equal, np.equal, np.not_equal,
+    np.logical_and, np.logical_or, np.logical_xor, np.logical_not, np.isnan, np.isinf, np.isfinite, np.signbit,
+})
 # What a recording calls an element read from an array that has its values, where it is an input of a later graph.
 ELEMENT_SOURCE = "x[index]"
 # The layout a write's copy of an array is given: the array's own, as far as NumPy can keep it. A write that
@@ -2549,6 +2563,8 @@ def use_core(core: Any) -> None:
     graph.release = None
     if _core is not None:
         at_once_below(0)
+        call_loops(None)
+        quick_numbers(False)
         _core.enable(False)
     _core = None
     if core is None or getattr(core, "VERSION", None) != CORE_VERSION:
@@ -2645,6 +2661,79 @@ def views_stand_alone(alive: bool) -> None:
     _views_stand_alone = alive
     if _core is not None:
         _core.views_alone(alive)
+
+
+def call_loops(ufuncs: frozenset | None) -> None:
+    """Have the C core make a small call of these ufuncs by the loop NumPy would run, or stop it doing so.
+
+    A ufunc keeps its loops in a table of its own, and for arrays of one
+    built-in type and one shape, each in C order or of one dimension,
+    NumPy calls one of them once. The core finds that loop the same way
+    and calls it on the arrays' memory, which leaves out the part of
+    NumPy's call that is the same on every turn of a program's loop. The
+    bits are NumPy's because the loop is, and it is read from the table
+    at each call, so a kernel `hotkernels.install()` put there is what is
+    called. A call that raises a floating-point flag is made again by
+    NumPy, whose warning or error it then is. Only calls made at once are
+    made this way (`at_once_below`), and only by the C core.
+
+    Under `hotkernels.install()` the package makes a ufunc's call the same
+    way for float64, float32 and whole numbers in C order
+    (docs/ufunc-lane-design.md), so there this gains only what the package
+    declines: complex128, and columns and other runs with a step.
+
+    Args:
+        ufuncs: The ufuncs, `BY_LOOP` for all the layer names; None for none, which is how the layer starts.
+    """
+    if _core is not None:
+        _core.by_loop(ufuncs, np.square if ufuncs is not None else None)
+
+
+def loop_count() -> int:
+    """Return how many calls the C core made by their loop (`call_loops`), since the core was loaded."""
+    return _core.loop_count() if _core is not None else 0
+
+
+def quick_numbers(on: bool, bare: bool = False) -> None:
+    """Have the C core read and write single elements, and add and compare numbers, itself; or stop it doing so.
+
+    A loop that goes through an array an element at a time is made of
+    `v = a[i, j]`, `v + w` and `a[i, j] = v`. For a float64 or bool array
+    and an index of one whole number for each dimension the core works out
+    the element's address and reads or writes it; for two numbers that are
+    doubles it does the arithmetic and the comparison in C. The values are
+    NumPy's scalars as before. Arithmetic NumPy might report on (a result
+    that is not finite or is smaller than the smallest normal number) is
+    left to NumPy's scalar, and so is everything on other types. Only for
+    calls made at once (`at_once_below`), and only by the C core.
+
+    With `bare`, a float64 or a bool that is known, one those roads make
+    or one a call made at once gives (`x.sum()`, `x @ y`), is handed to the
+    program as NumPy's scalar, which is what the eager program has there,
+    and not inside a lazy array: nothing can wait on it, and the next
+    operator on it is NumPy's own. A ufunc called on such numbers alone is
+    then called as the eager program calls it, and `np.sqrt` of one number
+    that is not negative is the processor's square root. A number of a
+    strict array stays inside a lazy array, as does every number while a
+    recording is being made.
+
+    Args:
+        on: Whether the core takes those roads. False is how the layer starts.
+        bare: Whether the numbers they make are handed over as NumPy's scalars.
+    """
+    if _core is not None:
+        _core.quick_numbers(on, bare, np.sqrt)
+
+
+def quick_counts() -> tuple[int, int, int, int, int, int]:
+    """Return what the C core made by its own roads (`quick_numbers`) since it was loaded.
+
+    Returns:
+        (elements read, elements written, numbers made, parts of an array
+        read as views, parts assigned to themselves and left as they were,
+        parts updated in place by a ufunc's loop).
+    """
+    return _core.quick_counts() if _core is not None else (0, 0, 0, 0, 0, 0)
 
 
 def at_once_counts() -> tuple[int, int]:
