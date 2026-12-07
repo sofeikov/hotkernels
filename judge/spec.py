@@ -64,8 +64,9 @@ SIZE_N = "n"
 # exists, is always checked and is always timed.
 DEFAULT_SCALARS = "default"
 # Words a case description uses for its own fields (`n=4 arr=end seed=1
-# scalars=wide x=random`), which an argument or a scalar set must not be named.
-RESERVED_NAMES = ("n", "arr", "seed", "scalars")
+# scalars=wide unprepared=a x=random`), which an argument or a scalar set must
+# not be named.
+RESERVED_NAMES = ("n", "arr", "seed", "scalars", "unprepared")
 # Start of the name of the value class an argument with `draws_from` gets:
 # `from_a` for one drawn from the argument `a`.
 DRAWN_PREFIX = "from_"
@@ -135,6 +136,17 @@ class In:
     # elements of the source as the kernel receives it. The source has the
     # same element type and does not itself draw from another argument.
     draws_from: str | None = None
+    # Also try this argument without `prepare`, in cases that check memory
+    # safety and the calling convention and do not compare the result. For an
+    # input a caller can send outside the kernel's domain with nothing to stop
+    # it: NumPy does not check that `np.searchsorted`'s array is sorted, and
+    # neither does the binding, so the kernel must stay inside its buffers on
+    # unsorted data, whatever it returns. True passes the generated data as it
+    # is. A function is applied in place of `prepare`, for the part of the
+    # domain the binding does enforce: interp's sample points with their NaNs
+    # replaced, since the binding sends a NaN among them to NumPy. It takes the
+    # array and returns one of the same length. Needs `prepare`.
+    unprepared: bool | Callable = False
 
 
 @dataclass(frozen=True)
@@ -185,6 +197,7 @@ class InOut:
     prepare = None
     classes = None
     draws_from = None
+    unprepared = False
 
 
 @dataclass(frozen=True)
@@ -320,6 +333,7 @@ class Kernel:
         self._check_multiples()
         self._check_scalar_sizes()
         self._check_draws()
+        self._check_unprepared()
         if len(self.outs) > 1:
             raise ValueError(f"{self.name}: at most one Out or InOut argument is supported")
         if self.out and self.out.used == USED_RETURN and self.returns != "usize":
@@ -392,6 +406,26 @@ class Kernel:
             if source.draws_from:
                 raise ValueError(f"{self.name}: {a.name} draws from {source.name}, "
                                  "which itself draws from another argument")
+
+    def _check_unprepared(self) -> None:
+        """Reject `unprepared` on an input without `prepare`, and a value that is neither True nor a function.
+
+        Without `prepare` every case already passes the data as generated,
+        so the flag would add nothing but cases.
+        """
+        for a in self.ins:
+            if a.unprepared is False:
+                continue
+            if a.prepare is None:
+                raise ValueError(f"{self.name}: {a.name} is tried unprepared, but has no prepare")
+            if a.unprepared is not True and not callable(a.unprepared):
+                raise ValueError(f"{self.name}: unprepared of {a.name} must be True or a function, "
+                                 f"not {a.unprepared!r}")
+
+    @property
+    def unprepared_ins(self) -> list[In]:
+        """The inputs that are also tried without their `prepare`, in argument order."""
+        return [a for a in self.ins if a.unprepared is not False]
 
     def _check_scalar_sets(self) -> None:
         """Reject scalar sets with a bad name or a value for an unknown scalar."""

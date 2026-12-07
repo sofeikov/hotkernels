@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Callable, Iterator
@@ -24,7 +24,8 @@ import numpy as np
 from . import bench as B
 from . import placement as P
 from .build import ARCH, ARM64, X86_64
-from .cases import TIE_DISTINCT_VALUES, build_inputs, fixed_cases, repeated_class, sizes
+from .cases import (RANDOM, TIE_DISTINCT_VALUES, build_inputs, fixed_cases, repeated_class, sizes, unprepared_cases,
+                    unprepared_sizes)
 from .check import KERNEL, LINT, NAIVE, CheckResult, build_all, check
 from .render import render
 from .spec import USED_RETURN, In, Kernel, Out, Size, Times, drawn_class, element_count, load_spec
@@ -67,6 +68,10 @@ EXPECT = {
     "rank_u8": {
         "needle_overread": MEMORY_SAFETY,
         "fixed_count": WRONG_RESULT,
+        # Right on sorted data, which is all the ordinary cases give it, and
+        # reads past the end of the array on some unsorted data. Caught only
+        # if the input declared `unprepared` is really tried without `prepare`.
+        "trusts_order": MEMORY_SAFETY,
     },
 }
 # Broken variants that exist for one architecture only, because the rule they
@@ -99,6 +104,12 @@ STABILITY_KERNEL = "argmax_f32"
 
 # The fixture with an argument drawn from another, whose cases are inspected.
 DRAWN_KERNEL = "rank_u8"
+# The fixture with an input that is also tried without its `prepare`, whose
+# cases are inspected, and the size from which its random array, as generated,
+# is expected to be out of order: sixteen random bytes come out sorted fewer
+# than once in 10**13 tries.
+UNPREPARED_KERNEL = "rank_u8"
+_UNSORTED_FROM_N = 16
 
 # The step for a capacity given as a multiple of n (spec.Times): the factor it
 # is sized with, the element counts it is sized at, and factors the format
@@ -270,6 +281,52 @@ def _drawn_outcomes() -> Iterator[Outcome]:
                   found[0] if found else "drawn from repeated values at every size and scalar set")
 
 
+def _missing_unprepared_cases(name: str) -> list[str]:
+    """Find the sizes and scalar sets at which a fixture lacks the unprepared cases it is promised.
+
+    At every size of `unprepared_sizes`, in every scalar set, each input
+    declared `unprepared` must have a case that names it, and in the case of
+    its random class from _UNSORTED_FROM_N elements up the array must reach
+    the kernel out of order, while the same case without the field gives it
+    sorted.
+
+    Args:
+        name: A fixture kernel whose `prepare` sorts an input declared `unprepared=True`.
+
+    Returns:
+        One description per size, scalar set and argument that falls short.
+        Empty when nothing does.
+    """
+    k = load_spec(FIXTURES / name)
+    cases = list(unprepared_cases(k))
+    found = []
+    for a in k.unprepared_ins:
+        for n in unprepared_sizes(k.min_n):
+            for scalars in k.scalar_set_names:
+                where = f"{a.name} at n={n:,}, scalars={scalars}"
+                match = [c for c in cases if c.n == n and c.scalars == scalars and c.unprepared == a.name
+                         and (a.name, RANDOM, 0) in c.picks]
+                if not match:
+                    found.append(f"{where}: no unprepared case")
+                    continue
+                if n < _UNSORTED_FROM_N:
+                    continue
+                raw = build_inputs(k, match[0])[a.name]
+                prepared = build_inputs(k, replace(match[0], unprepared=None))[a.name]
+                if (np.diff(raw.astype(np.int64)) >= 0).all():
+                    found.append(f"{where}: the unprepared array is sorted")
+                if not (np.diff(prepared.astype(np.int64)) >= 0).all():
+                    found.append(f"{where}: the prepared array is not sorted")
+    return found
+
+
+def _unprepared_outcomes() -> Iterator[Outcome]:
+    """Check that an input declared `unprepared` is tried without `prepare` where promised."""
+    found = _missing_unprepared_cases(UNPREPARED_KERNEL)
+    yield Outcome(f"{UNPREPARED_KERNEL} (unprepared cases)", not found,
+                  found[0] if found else "unsorted at every size and scalar set")
+
+
 def _times_spec(factor) -> Kernel:
     """Build a spec whose output has `factor` elements per element of input.
 
@@ -393,7 +450,7 @@ def _outcomes(speed: bool) -> list[Outcome]:
     with ThreadPoolExecutor(max_workers=len(groups)) as pool:
         futures = [pool.submit(_run_steps, steps) for steps in groups]
         # Neither builds a library: they read specs and make inputs.
-        unbuilt = [*_drawn_outcomes(), *_times_outcomes()]
+        unbuilt = [*_drawn_outcomes(), *_unprepared_outcomes(), *_times_outcomes()]
         fixtures = [outcome for future in futures for step in future.result() for outcome in step]
     return fixtures + unbuilt + list(_placement_outcomes()) + _slow(speed)
 

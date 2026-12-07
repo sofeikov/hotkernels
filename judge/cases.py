@@ -36,6 +36,25 @@ CROSS_PRODUCT_MAX_N = 4096
 # The field of a case description that names its scalar set.
 SCALARS_FIELD = "scalars"
 
+# --- Cases without `prepare` ------------------------------------------------
+
+# The field of a case description that names the argument passed without its
+# `prepare`: `unprepared=a`.
+UNPREPARED_FIELD = "unprepared"
+# Unprepared cases are tried at every size up to this, which covers the
+# leftover counts of a kernel that works in groups of up to sixteen ...
+UNPREPARED_SMALL_MAX_N = 17
+# ... and at each power of two from 2**5 to 2**MAX_POWER with one less and
+# one more, which covers the sizes where a kernel changes path (16, 64,
+# 65,536, 262,144, 524,288 and 1,048,576 for the search kernels on one
+# architecture or the other). Above LARGE_MIN_N only the two
+# neighbours are kept, as in the thinner sweep of a scalar set: one is below
+# such a size and one above it.
+UNPREPARED_MIN_POWER = 5
+# Unprepared cases alternate between these two arrangements: the buffers flush
+# against the guard page after them, then before them.
+UNPREPARED_ARRANGEMENTS = ARRANGEMENTS[:2]
+
 # --- Fresh random cases -----------------------------------------------------
 
 # How many extra cases are generated from a new seed on every run.
@@ -447,16 +466,23 @@ class Case:
     picks: tuple[tuple[str, str, int], ...]
     # Which of the kernel's scalar sets supplies the scalar arguments.
     scalars: str = DEFAULT_SCALARS
+    # Name of the input argument passed without its `prepare`, or None. Such a
+    # case checks memory safety and the calling convention, and its result is
+    # not compared with the oracle.
+    unprepared: str | None = None
 
     def __str__(self) -> str:
         """Format as the text the judge prints and `--case` accepts.
 
-        The scalar set is left out when it is the default one, so a kernel
-        without scalar sets prints exactly what it always did.
+        The scalar set is left out when it is the default one, and the
+        unprepared argument when there is none, so a kernel without either
+        prints exactly what it always did.
         """
         parts = [f"n={self.n}", f"arr={self.arr}", f"seed={self.seed}"]
         if self.scalars != DEFAULT_SCALARS:
             parts.append(f"{SCALARS_FIELD}={self.scalars}")
+        if self.unprepared:
+            parts.append(f"{UNPREPARED_FIELD}={self.unprepared}")
         for arg, cls, p in self.picks:
             parts.append(f"{arg}={cls}@{p}" if cls in POSITIONAL else f"{arg}={cls}")
         return " ".join(parts)
@@ -467,11 +493,12 @@ class Case:
         fields = dict(part.split("=", 1) for part in text.split())
         n, arr, seed = int(fields.pop("n")), fields.pop("arr"), int(fields.pop("seed"))
         scalars = fields.pop(SCALARS_FIELD, DEFAULT_SCALARS)
+        unprepared = fields.pop(UNPREPARED_FIELD, None)
         picks = []
         for arg, value in fields.items():
             cls, _, p = value.partition("@")
             picks.append((arg, cls, int(p or 0)))
-        return Case(n, arr, seed, tuple(picks), scalars)
+        return Case(n, arr, seed, tuple(picks), scalars, unprepared)
 
 
 # First element of the key under which `build_inputs` keeps a prepared array in its cache.
@@ -550,8 +577,10 @@ def build_inputs(k: Kernel, case: Case, cache: dict | None = None) -> dict[str, 
         # buffer of a fixed length may be shorter than that.
         p = p % count if count else 0
         # A drawn argument depends on its source's class too, so only the
-        # arrays of the others are kept.
-        keep = cache is not None and a.prepare is not None and not a.draws_from
+        # arrays of the others are kept. An unprepared array costs nothing to
+        # make again, and must not be taken for the prepared one.
+        unprepared = case.unprepared == a.name
+        keep = cache is not None and a.prepare is not None and not a.draws_from and not unprepared
         kept_key = (_PREPARED, a.name, cls, p, count, case.seed)
         if keep and kept_key in cache:
             inputs[a.name] = cache[kept_key]
@@ -565,27 +594,34 @@ def build_inputs(k: Kernel, case: Case, cache: dict | None = None) -> dict[str, 
             made = a.classes[cls](base_arr)
         else:
             made = make(a.dtype, cls, p, count, case.seed, a.name, base_arr)
-        inputs[a.name] = finish_input(a, made)
+        inputs[a.name] = finish_input(a, made, unprepared)
         if keep:
             cache[kept_key] = inputs[a.name]
     return {a.name: inputs[a.name] for a in k.ins}
 
 
-def finish_input(arg: In | InOut, values: np.ndarray) -> np.ndarray:
+def finish_input(arg: In | InOut, values: np.ndarray, unprepared: bool = False) -> np.ndarray:
     """Give an input array the layout and order its argument requires.
 
     Args:
         arg: The argument the array is for.
         values: The array as generated.
+        unprepared: Leave out the argument's `prepare`, for a case that
+            checks memory safety only. The argument's `unprepared` function
+            is applied instead when it is one.
 
     Returns:
         A contiguous array of the argument's type, passed through the
-        argument's `prepare` function when the spec gives one.
+        argument's `prepare` function when the spec gives one, or through
+        what replaces it when `unprepared`.
     """
     array = np.ascontiguousarray(values, np_dtype(arg.dtype))
-    if arg.prepare is None:
+    prepare = arg.prepare
+    if unprepared:
+        prepare = arg.unprepared if callable(arg.unprepared) else None
+    if prepare is None:
         return array
-    return np.ascontiguousarray(arg.prepare(array), np_dtype(arg.dtype))
+    return np.ascontiguousarray(prepare(array), np_dtype(arg.dtype))
 
 
 def default_input(arg: In | InOut, n: int, seed: int,
@@ -818,3 +854,64 @@ def fresh_cases(k: Kernel, seed: int, count: int = FRESH_CASE_COUNT) -> Iterator
         if not set_first and len(scalar_sets) > 1:
             scalars = str(rng.choice(scalar_sets))
         yield Case(n, arr, seed, tuple(picks), scalars)
+
+
+def unprepared_sizes(min_n: int) -> list[int]:
+    """Return the element counts at which unprepared cases are tried.
+
+    They do not stop at `check_max_n`, which spares a slow oracle, since the
+    oracle is not run on them.
+
+    Args:
+        min_n: Smallest count to include.
+
+    Returns:
+        Every count from `min_n` to UNPREPARED_SMALL_MAX_N, then every power
+        of two from 2**UNPREPARED_MIN_POWER with one less and one more, the
+        powers above LARGE_MIN_N left out. Ascending.
+    """
+    out = set(range(min_n, UNPREPARED_SMALL_MAX_N + 1))
+    for power in range(UNPREPARED_MIN_POWER, MAX_POWER + 1):
+        out |= {2**power - 1, 2**power + 1}
+        if 2**power <= LARGE_MIN_N:
+            out.add(2**power)
+    return sorted(s for s in out if s >= min_n)
+
+
+def unprepared_cases(k: Kernel, seed: int = 1) -> Iterator[Case]:
+    """Yield the cases in which an input declared `unprepared` skips its `prepare`.
+
+    For each size of `unprepared_sizes`, each scalar set and each such
+    argument: every plain value class of the argument, or only the first
+    above LARGE_MIN_N, each once with the other arguments random and once
+    with every argument that draws from it taking its drawn class, so that
+    needles equal elements of the unsorted array. One memory arrangement per
+    case, alternating between UNPREPARED_ARRANGEMENTS. The cases come size by
+    size, every scalar set of one size before the next size, so that the
+    arrays of a size are generated once.
+
+    Args:
+        k: The kernel's spec.
+        seed: Seed of the cases' random data.
+
+    Returns:
+        An iterator over the cases; empty for a kernel with no unprepared input.
+    """
+    ins, raw = k.ins, k.unprepared_ins
+    if not raw:
+        return
+    for n in unprepared_sizes(k.min_n):
+        for scalars in k.scalar_set_names:
+            emitted = 0
+            for a in raw:
+                plain = [cls for cls in arg_classes(a)[0] if cls != drawn_class(a)]
+                if n > LARGE_MIN_N:
+                    plain = plain[:1]
+                drawing = {d.name: (drawn_class(d), 0) for d in ins if d.draws_from == a.name}
+                for cls in plain:
+                    variants = [{a.name: (cls, 0)}] + ([{a.name: (cls, 0), **drawing}] if drawing else [])
+                    for chosen in variants:
+                        arr = UNPREPARED_ARRANGEMENTS[(emitted + n) % len(UNPREPARED_ARRANGEMENTS)]
+                        picks = _case(ins, n, arr, seed, scalars, chosen).picks
+                        yield Case(n, arr, seed, picks, scalars, a.name)
+                        emitted += 1

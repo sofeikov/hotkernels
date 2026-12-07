@@ -117,6 +117,7 @@ The first real kernels needed more than the two fixtures do. Each addition below
 | `In("a", "f64", prepare=np.sort)` | A function applied to every generated input, for kernels defined only on some inputs. Timing inputs that a distribution supplies do not pass through it | `searchsorted` and `interp` (sorted data); `cumfmax_f64`, `fmax_reduce_f64` and their siblings `cummax_f64`, `fmin_reduce_f64`, `maximum_reduce_f64`, `minimum_reduce_f64`, `fmax_reduce_f32` and `fmin_reduce_f32` (no `-0.0` where a zero is the result: a domain that leaves out the inputs the binding sends to NumPy, where NumPy's builds disagree) |
 | `In("test", "i64", len=8, classes={"padded_3": fn})` | Value classes of one argument alone, tried next to the ones every argument of its type gets, for inputs a caller sends that the general classes do not produce. Each function takes the argument's default random array and returns the array to use. They are checked like any plain class, pairings included, and are not timed | `isin_i64` (test values padded by repeating the first, as the binding pads them) |
 | `In("v", "f64", len="needles", draws_from="a")` | One more value class, `from_a`, whose elements are elements of `a` as the kernel receives it. Tried with `a` random and with `a` holding repeated values at every size and in every scalar set. See [Values drawn from another argument](#values-drawn-from-another-argument) | `searchsorted` (needles equal to elements, at every path), `interp` (queries on sample points) |
+| `In("a", "f64", prepare=np.sort, unprepared=True)` | The input is also tried without `prepare`, in cases that check memory safety and the calling convention and do not compare the result. A function in place of `True` is applied instead of `prepare`. See [Inputs outside the domain](#inputs-outside-the-domain) | `searchsorted` (arrays that are not sorted), `interp` (sample points that are not increasing, without NaN) |
 | `InOut("x", "f64")` | A buffer the kernel modifies in place. It starts as an input and is compared in full with the oracle's result | masked assignment |
 | `Kernel(numpy=fn)` | What is timed as NumPy when that is not the oracle. An in-place oracle has to copy its input; the statement a user writes does not | masked assignment |
 | `mode={"tolerance_ulp": 4, "scale": fn}` | A tolerance measured at a magnitude the spec computes from the inputs, instead of at the size of the result. See [Comparison](#comparison) | float `cumsum` |
@@ -200,6 +201,43 @@ Why a keyword and not a function in `classes`: those functions take the argument
 
 What it does not give: a needle equal to `a[p - 1]` when the array has no repeated values comes up only by chance, at about one needle in `n`. The first step of a search is checked on ties through the `ties` source, not through random data.
 
+### Inputs outside the domain
+
+`prepare` keeps a kernel's inputs inside the domain where its answer is defined: `np.sort` for a search. Some callers leave that domain with nothing to stop them. NumPy documents `np.searchsorted` and `np.interp` for sorted input and does not check it, and neither does the binding, since a check would cost a pass over the array on every call ([two-sizes-design.md](two-sizes-design.md#inputs-outside-the-kernels-contracts)). On an unsorted array the result is meaningless, NumPy's included, but the kernel must still stay inside its buffers. The judge used to run these kernels on sorted data only, so that was held by construction and by a one-off run outside it ([issue 40](https://github.com/sofeikov/kernel-arena/issues/40)).
+
+A spec says that an input is also to be tried without its `prepare`:
+
+```python
+args=[In("a", "f64", prepare=np.sort, unprepared=True), In("v", "f64", len="needles", draws_from="a"), ...]
+```
+
+- **`True` passes the generated data as it is. A function is applied in place of `prepare`**, for the part of the domain the binding does enforce. `interp_f64` declares `unprepared=_without_nan`: its sample points are left in the order they were generated, with their NaNs replaced, because the binding reads them for NaN and sends such a call to NumPy, and a kernel never sees one.
+- **The cases come after the fixed ones and before the fresh ones**, and name the argument: `n=16 arr=end seed=1 unprepared=a a=desc v=random`. `--case` reruns one, as any other.
+- **Sizes:** every size up to 17, and every power of two from 32 to about four million with one less and one more; above 65,536 only the two neighbours, one below the power and one above it. These are the sizes where the search kernels change path: 16, 64, 65,536, 262,144, 524,288 and 1,048,576 elements. `check_max_n` does not apply, because what it spares, the oracle, is not run.
+- **In every scalar set**, so with every needle count the spec lists.
+- **Values:** every plain value class of the argument's type up to 65,536 elements, random above. Each class is tried twice: with the other arguments random, and with every argument that draws from this one taking its drawn class (`v=from_a`), so that some needles equal elements of the unsorted array.
+- **One memory arrangement per case,** alternating between `end` and `start`, so each kind of overrun meets a guard page.
+- **What is checked:** a read or write outside a buffer faults, a write to an input faults, the registers the kernel must preserve are compared as in every case, and an output that reports how much of it was used (`used="return"`) must report no more than its capacity and, unless it is scratch, leave the rest untouched. The output's values and the return value are not compared, and the oracle is not called.
+- **`naive.c` runs them too.** A reference that faults on an unsorted array fails as `reference`, as for any other case.
+- **Fresh cases do not include them.** The fixed ones are enough to reach every path at every boundary, and the fresh cases' job, a kernel fitted to the fixed cases, does not arise for a result nobody compares.
+
+Where it is used:
+
+| Kernel | Unprepared | Cases added | Time they take |
+|---|---|---|---|
+| `searchsorted_f64`, `searchsorted_right_f64` | `a`, as generated | 14,304 each | 2.3 s (`searchsorted_f64`) |
+| `searchsorted_f32`, `searchsorted_right_f32` | `a`, as generated | 29,800 each (25 scalar sets) | 3.6 s (`searchsorted_f32`) |
+| `searchsorted_i64`, `searchsorted_right_i64` | `a`, as generated | 10,592 each | |
+| `interp_f64` | `xp`, as generated with its NaNs replaced by zero | 10,530 | 3.6 s |
+
+The times are those of the process that runs the kernel, on the Apple M1 Pro with a load average of 50 to 60 from other jobs; the reference runs the same cases at the same time in a process of its own. Under that load, `judge check searchsorted_f64` took 28.3 s with them and 30.2 s on `main` without them, which is to say the difference was lost in the noise.
+
+An input whose domain the binding enforces needs none of this. The specs of `cumfmax_f64` and of the maximum and minimum reductions also have a `prepare`, which leaves out a negative zero where a zero is the result; the binding sends exactly those calls to NumPy, so no kernel meets that input.
+
+Why the judge's cases and not a separate test: the one-off run that came before this checked the kernels as they were then, and nothing ran it again when a kernel changed. A case of the judge runs on every `check`, against every kernel that declares the input, with the guard pages, the read-only inputs and the register check the judge already has. Why a field of the case and not a value class: a value class says how data is made, and the unprepared runs need every class of the type made without the last step, and must also tell the worker not to compare. That is a second axis, as the scalar set is.
+
+What it does not give: a statement about the result. An unsorted array gives NumPy one meaningless answer and the kernel another, and nothing here compares them. And only an argument the spec declares is tried: an input whose domain is narrower than what callers can send, and whose spec says nothing, is still tried inside its domain alone.
+
 ### Scalar sets
 
 A scalar often chooses a path through the kernel. `clip` takes a two-operation path unless a bound is a zero of the wrong sign, and `histogram` trusts its first bin estimate only when the bin count and range pass a check at entry. A kernel tested with one value of its scalars is tested on one of those paths. The first version of the judge did that, and it hid two things in `clip` that were found by other means: the reference disagrees with NumPy for reversed and NaN bounds, and the kernel is fast for some bounds only.
@@ -275,6 +313,7 @@ Every case is generated from a fixed seed, so a failure can always be reproduced
 - **Positions.** For sizes up to 65, the interesting element (the maximum, a NaN, a single negative zero, the only `True` in a mask) is placed at every possible index in turn. This catches a kernel that is right except in one lane of one vector. At larger sizes it is placed at the start, the middle and the end, which is what reaches code that only runs once a kernel is well into an array: `clip` with a zero lower bound redoes a chunk when it meets a negative zero among ordinary values, and nothing but a single one far into the array gets it there.
 - **Ties.** Duplicates of the winning value at several positions, since NumPy defines which one wins. For a search, needles equal to elements of the array, drawn from it at every size (see [Values drawn from another argument](#values-drawn-from-another-argument)).
 - **Alignment.** Each case runs with the buffers at several different offsets from an aligned address.
+- **Outside the domain.** An input that callers can send outside what `prepare` makes of it, such as an unsorted array to a search, is also tried without `prepare`, for memory safety and the calling convention only (see [Inputs outside the domain](#inputs-outside-the-domain)).
 - **Fresh random cases.** After the fixed cases, a batch generated from a new seed on every run. The seed is printed. This stops a kernel from passing by fitting the fixed cases.
 
 ### Memory safety
@@ -519,6 +558,8 @@ A fourth, `tally_u8`, covers [scalar sets](#scalar-sets). It counts elements by 
 
 A fifth, `rank_u8`, covers [a second length](#a-second-length). For each of a scalar number of needles it counts the elements of an array smaller than the needle. One broken variant reads a byte past the needles, which is caught only if that buffer is placed against the guard page by the scalar's value and not by `n`. The other handles the default number of needles whatever the scalar says.
 
+`rank_u8` also covers [inputs outside the domain](#inputs-outside-the-domain). Its array is sorted, which makes the count a search, and declared `unprepared=True`. A third broken variant is right on every sorted array and reads up to fifteen bytes past the end of an unsorted one: it skips blocks of sixteen while a block's last element is below the needle, and relies on the first of the last sixteen elements to stop it, which only order guarantees. Without the unprepared cases it passes all 18,376 others. A selftest step confirms that the fixture has an unprepared case at every size and in every scalar set, and that from sixteen elements up its random array reaches the kernel out of order, and sorted without the field.
+
 `rank_u8` also draws its needles from its array, and a selftest step confirms what [Values drawn from another argument](#values-drawn-from-another-argument) promises without running a kernel: at every size the fixture is checked at, in every scalar set, there is a case whose needles are all elements of the array as the kernel receives it, and the array holds repeated values.
 
 A capacity that is a multiple of `n` (`capacity=Times(3)`) has no fixture of its own: a selftest step builds a spec with one and confirms that the output is sized at that many elements per element at several sizes, and that a factor that is not a whole number of at least 1 is refused. The kernels that use it, the stable `argsort` kernels, are what run it against guard pages.
@@ -537,6 +578,7 @@ A capacity that is a multiple of `n` (`capacity=Times(3)`) has no fixture of its
 | Clears as many output elements as the default scalar value gives, when the case gives fewer | Memory safety, in a non-default scalar set |
 | Reads one byte past an input whose length is a scalar | Memory safety |
 | Handles the default number of elements of an input whose length is a scalar | Correctness, in a non-default scalar set |
+| Right on sorted input, and reads past the end of the array when it is not sorted | Memory safety, in a case without `prepare` |
 | Overwrites a register it must preserve | Calling convention |
 | Uses a register the platform reserves (`x18` on ARM64) | Lint |
 | Uses an instruction outside the level (x86-64) | Lint |

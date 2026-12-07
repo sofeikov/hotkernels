@@ -42,7 +42,10 @@ KERNEL = Kernel(
     args=[
         # NumPy sorts NaN last and searches with the same ordering, so a sorted
         # array may end in NaNs and the answer is still unique.
-        In("a", "f32", prepare=np.sort),
+        # NumPy does not check that a is sorted, and neither does the binding,
+        # so it is also tried as generated: the kernel must stay inside its
+        # buffers whatever it returns.
+        In("a", "f32", prepare=np.sort, unprepared=True),
         # Drawn from `a` as well as random: a needle equal to an element is
         # where the two sides of the search differ, and random data never
         # gives one.
