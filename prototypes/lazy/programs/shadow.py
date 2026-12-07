@@ -1,14 +1,17 @@
-"""Ask the shaperules package every question the layer answers about a call, and compare.
+"""Ask the shaperules package the questions the layer answers without it, and compare.
 
-    uv run --group apps --group workloads --group dev python -m prototypes.lazy.programs.shadow
+    uv run --group apps --group workloads python -m prototypes.lazy.programs.shadow
 
 Each program of `corpus.py` is run with the lazy stand-in while `rules._plan`
-is wrapped. Whenever the layer works out the shape and element type of a
-call it defers, the rule of shaperules that stands for the call is asked the
-same question, and the two answers are compared. The report counts, by kind
-of call, where shaperules has a rule and agrees, where its answer differs,
-and where it has no rule; it lists the calls the layer does not defer, and
-times both ways of answering.
+is wrapped. The layer takes most shapes from shaperules (`sizes.py`). The
+rest it works out itself: the element type of every call, from NumPy, and
+the shape of an index of arrays and of the positions of what is not zero.
+Whenever the layer answers one of those for a call it defers, the rule of
+shaperules that stands for the call is asked the same question, and the two
+answers are compared. The report counts, by kind of call, where shaperules
+has a rule and agrees, where its answer differs, and where it has no rule;
+it lists the calls the layer does not defer, and times both ways of
+answering.
 
 A difference is a defect of one of the two: both claim NumPy's answer. The
 tests run this on the programs that need no library and fail on any.
@@ -22,7 +25,6 @@ seen. The design is docs/lazy-shapes-design.md.
 from __future__ import annotations
 
 import logging
-import operator
 import time
 import warnings
 from contextlib import contextmanager
@@ -74,7 +76,7 @@ class Shadow:
     differences: list[tuple[str, str, str, str]] = field(default_factory=list)
     # How often each call the layer does not defer was asked about, by the call's name.
     not_deferred: dict[str, int] = field(default_factory=dict)
-    # Calls that reached `_plan`, and those among them that shaperules had a shape rule for.
+    # Calls that reached `_plan`, and those among them that shaperules had a rule for.
     questions: int = 0
     ruled: int = 0
     # Nanoseconds the layer took for all the questions, and shaperules for those it had a rule for.
@@ -114,6 +116,17 @@ class Shadow:
         """The kinds of call met, in the order of their names."""
         return sorted({kind for kind, _, _ in self.counts})
 
+    def compared(self, what: str) -> list[str]:
+        """Return the kinds of call whose answers to one question were compared, in the order of their names.
+
+        Args:
+            what: SHAPE or ELEMENT_TYPE.
+
+        Returns:
+            The kinds.
+        """
+        return sorted({kind for kind, asked, _ in self.counts if asked == what})
+
 
 def _type_of(operand: Any) -> Any:
     """Write an operand's element type as shaperules reads one.
@@ -143,7 +156,7 @@ def _index_item(item: Any) -> Any:
         item = np.asarray(item)
     if not isinstance(item, (graph.Node, np.ndarray)):
         return item
-    shape = sizes._sizes(tuple(item.shape))
+    shape = sizes._sizes(item)
     if item.dtype.kind != "b":
         return shaperules.IntArray(shape)
     pending = isinstance(item, graph.Node) and item.pending
@@ -179,20 +192,8 @@ OUTSIDE = "outside"
 _registered: set[str] = set()
 
 
-def _shapes(operands: tuple) -> list:
-    """Write the shapes of a call's operands as shapes of shaperules.
-
-    Args:
-        operands: Nodes, arrays and numbers.
-
-    Returns:
-        One shape each, with a name for a length that is not known.
-    """
-    return [sizes._operand_sizes(operand) for operand in operands]
-
-
 def ask(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict) -> tuple[Any, Any]:
-    """Ask shaperules for the shape and the element type of a call.
+    """Ask shaperules what the layer works out without it about a call.
 
     Args:
         kind: The call's kind, as `rules.py` names it.
@@ -201,48 +202,35 @@ def ask(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict) -> 
         kwargs: Its keyword arguments.
 
     Returns:
-        (the answer for the shape, the answer for the element type). Either
-        is None where shaperules has no rule that stands for the call.
+        (the answer for the shape, the answer for the element type). The
+        shape is asked only of the kinds whose shape the layer works out
+        itself; either is None where shaperules has no rule that stands for
+        the call, or the shape is shaperules' own.
     """
     name = getattr(operation, "__name__", "")
     operands = rules._array_operands(kind, operation, args)
-    shapes = _shapes(operands)
-    if any(shape is None for shape in shapes):
-        return None, None
-    if kind == rules.ELEMENTWISE:
-        shape = shaperules.broadcast(*shapes)
-        if isinstance(operation, np.ufunc):
-            return shape, shaperules.ufunc_dtype(_ufunc_name(operation), *(_type_of(operand) for operand in operands))
-        if operation is np.where:
-            return shape, shaperules.result_type(_type_of(args[1]), _type_of(args[2]))
-        return shape, None  # A copy, a rounding, a cast: the element type is the operand's or the one asked for.
-    if kind == rules.MATRIX_PRODUCT:
-        rule = shaperules.matmul if operation is np.matmul else shaperules.dot
-        return rule(*shapes), shaperules.product_dtype(name, *(_type_of(operand) for operand in operands))
+    types = [_type_of(operand) for operand in operands]
     if kind == rules.INDEXING:
         index = args[1]
         key = tuple(_index_item(item) for item in index) if isinstance(index, tuple) else _index_item(index)
-        return shaperules.index(shapes[0], key), shaperules.Known(args[0].dtype.name)
-    if kind == rules.SEARCH:
-        return shaperules.searchsorted(*shapes), None
-    if kind == rules.NONZERO and operation in NONZERO_RULES:
-        counted = shaperules.Mask(shapes[0], sizes.size_of(graph.unknown_length(args[0])))
+        return shaperules.index(sizes._sizes(args[0]), key), shaperules.Known(args[0].dtype.name)
+    if kind == rules.NONZERO:
+        counted = shaperules.Mask(sizes._sizes(args[0]), sizes.size_of(graph.unknown_length(args[0])))
         return NONZERO_RULES[operation](counted), None
+    if kind == rules.ELEMENTWISE and isinstance(operation, np.ufunc):
+        return None, shaperules.ufunc_dtype(_ufunc_name(operation), *types)
+    if kind == rules.ELEMENTWISE and operation is np.where:
+        return None, shaperules.result_type(*types[1:])
+    if kind == rules.MATRIX_PRODUCT:
+        return None, shaperules.product_dtype(name, *types)
     if kind == rules.REDUCTION:
         name = REDUCTION_NAMES.get(name, name)
-        if name not in shaperules.reduce_shape_names():
-            return None, None
-        axis = args[1] if len(args) > 1 else kwargs.get("axis")
-        shape = shaperules.reduce_shape(name, shapes[0], axis, bool(kwargs.get("keepdims", False)))
-        known = name in shaperules.dtypes.reduction_names()
-        return shape, shaperules.reduce_dtype(name, _type_of(args[0])) if known else None
-    if kind in (rules.SCAN, rules.VIEW):
-        shape = sizes._asked(kind, operation, args, kwargs, operands)
-        return shape, shaperules.Known(args[0].dtype.name) if kind == rules.VIEW and shape is not None else None
+        return None, shaperules.reduce_dtype(name, types[0]) if name in shaperules.dtypes.reduction_names() else None
+    if kind == rules.VIEW:
+        return None, shaperules.Known(args[0].dtype.name)
     if kind == rules.STACK:
-        types = [_type_of(operand) for operand in operands]
-        return sizes._asked(kind, operation, args, kwargs, operands), shaperules.result_type(*types)
-    return None, None
+        return None, shaperules.result_type(*types)
+    return None, None  # A copy, a rounding, a cast: the element type is the operand's or the one asked for.
 
 
 def verdict(answer: Any, expected: Any) -> str:
@@ -281,11 +269,13 @@ def _compare(found: Shadow, kind: str, operation: Callable[..., Any], args: tupl
     except (TypeError, ValueError):
         shape, element_type = None, None  # An argument no rule reads.
     spent = time.perf_counter_ns() - started
-    if shape is not None:
+    if shape is not None or element_type is not None:
         found.ruled += 1
         found.shaperules_ns += spent
-    expected = {SHAPE: sizes._sizes(signature.shape), ELEMENT_TYPE: signature.dtype.name}
+    expected = {SHAPE: sizes._sizes(signature), ELEMENT_TYPE: signature.dtype.name}
     for what, answer in ((SHAPE, shape), (ELEMENT_TYPE, element_type)):
+        if what == SHAPE and kind not in rules._OWN_RULES:
+            continue  # The shape is shaperules' own.
         result = verdict(answer, expected[what])
         found.count(kind, what, result)
         if result == DIFFERS:

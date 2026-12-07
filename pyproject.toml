@@ -16,6 +16,8 @@ dependencies = [
     "numpy>=2.0",
     "packaging>=24.0",
     "pygments>=2.17",
+    # The lazy layer's prototype, prototypes/lazy/, takes the shape of each call it defers from shaperules.
+    "shaperules>=0.9.0",
     "towncrier>=24.8",
     "typer>=0.29.1",
 ]
@@ -54,7 +56,6 @@ codebases = [
 dev = [
     "hypothesis>=6.100",
     "pytest>=8.0",
-    "shaperules>=0.6.0",
 ]
 # What `uv run --group workloads delivery workloads` needs: the libraries whose
 # functions are timed as workloads. Pinned by uv.lock; updated by hand.

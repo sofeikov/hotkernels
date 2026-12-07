@@ -3,7 +3,9 @@
 A call on what a pending mask selected is deferred where the shaperules
 package proves its shape for every number the mask may select, and every
 result is compared with what the same lines give with the real `numpy`
-module. Run with `uv run --group dev pytest tests/test_lazy_sizes.py`.
+module. Run with `uv run --group dev pytest tests/test_lazy_sizes.py`. The
+shaperules package is a dependency of the repository's tools, so nothing
+here is skipped.
 """
 from __future__ import annotations
 
@@ -22,9 +24,6 @@ NOTHING, SOME, EVERYTHING = 99.0, 0.0, -99.0
 PROGRAMS, STEPS = 60, 5
 
 lazy = get_lazy()
-
-pytestmark = pytest.mark.skipif(not sizes.available(), reason="the shaperules package is not installed")
-
 
 def same(expected, got) -> bool:
     """Say whether two results are the same in type, element type, shape and bits.
@@ -99,12 +98,12 @@ def test_a_new_shape_of_what_a_mask_selects_is_deferred():
 
 
 def test_the_function_and_its_keyword_are_deferred_too():
-    """np.reshape(x[mask], shape=(-1,)) is the method's call; with an order it is NumPy's, at once."""
+    """np.reshape(x[mask], shape=(-1,)) is the method's call; an order does not change the shape, and is deferred too."""
     x, plain = arrays()
     got = lazy.reshape(x[x[:, 0] > SOME], shape=(-1,))
     assert got._node.pending and same(numpy.reshape(plain[plain[:, 0] > SOME], shape=(-1,)), got.gather())
-    ordered = lazy.reshape(x[x[:, 0] > SOME], (-1,), order="F")
-    assert not ordered._node.pending and same(numpy.reshape(plain[plain[:, 0] > SOME], (-1,), order="F"), ordered.gather())
+    ordered = lazy.reshape(x[x[:, 0] > SOME], (-1, 1), order="F")
+    assert ordered._node.pending and same(numpy.reshape(plain[plain[:, 0] > SOME], (-1, 1), order="F"), ordered.gather())
 
 
 def test_two_selections_of_one_mask_have_one_length_in_any_shape():
@@ -194,7 +193,9 @@ def test_a_formula_has_one_stand_in_and_a_forgotten_one_is_still_a_length():
     pending = x[x[:, 0] > SOME].ravel()
     graph._formulas.clear()
     graph._derived.clear()
-    assert graph.is_issued(first) and sizes.size_of(first) is None
+    lost = sizes.size_of(first)
+    assert graph.is_issued(first) and shaperules.forms.as_name(lost) == f"{sizes.LOST_NAME}{first - graph.DERIVED_FLOOR}"
+    assert sizes.length_of(lost) == first
     # Equal to itself still, so arithmetic on it is a node; back to rows of three needs the formula, and is made at once.
     doubled = pending * 2 + pending
     assert doubled._node.pending and doubled._node.shape == pending._node.shape
@@ -211,15 +212,6 @@ def test_an_answer_for_a_formula_is_not_remembered_for_another():
     rules._plans.clear()
     assert (flat * 2)._node.pending and (flat * 2)._node.pending
     assert not rules._plans
-
-
-def test_without_shaperules_the_calls_are_made_at_once(monkeypatch: pytest.MonkeyPatch):
-    """With the package missing nothing is answered here, and the layer does what it did: NumPy's call, at once."""
-    monkeypatch.setattr(sizes, "shaperules", None)
-    x, plain = arrays()
-    assert not sizes.available()
-    flat = x[x[:, 0] > SOME].ravel()
-    assert not flat._node.pending and same(plain[plain[:, 0] > SOME].ravel(), flat.gather())
 
 
 def step(rng: numpy.random.Generator, value, np):
@@ -265,16 +257,17 @@ def test_random_programs_on_what_masks_select_are_numpys():
 
 
 def test_shaperules_and_the_layer_agree_on_the_programs_of_the_corpus():
-    """Every shape and element type shaperules proves for a call of the corpus is the one the layer works out."""
+    """Every shape and element type shaperules proves for a call of the corpus, of those the layer works out itself, is the layer's."""
     from prototypes.lazy.programs import corpus, shadow
 
     programs = [program for program in corpus.programs() if not program.requires]
     found = shadow.shadow(programs, corpus.SMALL)
     assert found.differences == []
-    assert found.ruled > 0 and found.of(rules.ELEMENTWISE, shadow.SHAPE, shadow.AGREED) > 0
-    # shaperules 0.6.0 has a rule for every kind of call the layer defers here but the running totals' element type.
+    assert found.ruled > 0 and found.of(rules.ELEMENTWISE, shadow.ELEMENT_TYPE, shadow.AGREED) > 0
+    # shaperules has a rule for the shape of every index of arrays the layer defers here.
     assert found.of(rules.INDEXING, shadow.SHAPE, shadow.AGREED) > 0
     assert all(found.of(kind, shadow.SHAPE, shadow.NO_RULE) == 0 for kind in found.kinds)
+    assert found.of(rules.ELEMENTWISE, shadow.SHAPE, shadow.AGREED) == 0  # Not compared: shaperules' own.
     assert "Answers that differ: 0" in shadow.render(found, corpus.SMALL)
 
 

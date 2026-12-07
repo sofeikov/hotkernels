@@ -1,52 +1,67 @@
-"""Shapes with a length that is not known, worked out as formulas by the shaperules package.
+"""The shape of a deferred call, worked out by the rules of the shaperules package.
 
-`rules.py` stands a length that is not known in as an integer, and its rules
-and NumPy's arithmetic carry that integer where the result has it unchanged.
-They cannot where the result's length is a formula of it: `x[mask].ravel()`
-on rows of three has three times what the mask selects. This module answers
-those calls. It writes each stand-in as a size of shaperules, a name for what
-a mask selects, asks the rule of shaperules that stands for the call, and
-writes the answer back as stand-ins, with a new one for each formula
-(`graph.derived_length`).
+`rules.py` decides which calls are deferred and asks NumPy for the element
+type of each. The shape of an element-by-element call, a matrix product, a
+reduction, a running total, a search, a stack and a view comes from here:
+each length of each operand is written as a size of shaperules, the rule of
+shaperules that stands for the call is asked, and its answer is written back
+as lengths. Indexing by arrays, a partition and the positions of what is not
+zero keep rules of their own in `rules.py`, which depend on the index's
+values or give a length that is not known.
 
-Only a proof is acted on. shaperules answers `Known` when the shape is the
-result's for every value the names can take, and anything else is answered
-here with None: the call is then made at once, as it was before, and NumPy
-raises its own exception where it raises.
+A length that is not known, how many elements a pending mask selects, is an
+integer stand-in in a node's shape (`graph.unknown_length`). Here it is a
+name, `k` and the mask's node number, so that the rules carry it:
+`x[mask].ravel()` on rows of three has `3*k` elements, and that formula gets
+an integer stand-in of its own (`graph.derived_length`). A stand-in whose
+formula was forgotten is a name of its own, `f` and its place after the
+floor of formulas: a length equal to itself and to no other.
 
-shaperules is optional. Without it every answer here is None, and the layer
-does what it did without this module. The design is
-docs/lazy-shapes-design.md.
+Only a proof is acted on. shaperules answers `Known` with the result's shape
+for every value the names can take, `Refused` for a call NumPy raises for
+whatever they are, and `Unknown` where the answer depends on them. A
+reduction is asked for its shape alone, without whether it needs an element:
+`np.max(x[mask])` is deferred, and NumPy's error for an empty selection is
+raised when the graph is computed. The design is docs/lazy-shapes-design.md.
 """
 from __future__ import annotations
 
+import inspect
 import operator
 from typing import Any, Callable
 
 import numpy as np
+import shaperules
 
 from . import graph
 
-try:
-    import shaperules
-except ImportError:  # The package is not installed: nothing is answered here.
-    shaperules = None
-
 # What the name of the length a mask selects begins with, before the mask's node number: "k12".
 MASK_NAME = "k"
+# What the name of a stand-in whose formula was forgotten begins with, before its place after `graph.DERIVED_FLOOR`.
+LOST_NAME = "f"
 # The kinds of call answered here, as `rules.py` names them. They are written again and not imported: `rules`
 # imports this module.
-ELEMENTWISE, VIEW, SCAN, STACK = "elementwise", "view", "scan", "stack"
-# The keywords `np.reshape` names its new shape by. `newshape` is NumPy's older name for `shape`.
+ELEMENTWISE, MATRIX_PRODUCT, REDUCTION, SCAN, SEARCH, STACK, VIEW = (
+    "elementwise", "matmul", "reduction", "scan", "search", "stack", "view")
+KINDS = frozenset({ELEMENTWISE, MATRIX_PRODUCT, REDUCTION, SCAN, SEARCH, STACK, VIEW})
+# What `shape_of_call` answers for a call that is NumPy's to answer: shaperules proved that NumPy raises, or no rule
+# reads an argument as written. The caller has NumPy raise its own exception, or makes the call at once.
+REFUSED = "refused"
+# The rule of shaperules for each view function, called with the view's shape and the function's other arguments
+# as the function names them. `np.reshape` and `np.ravel` are read apart: their other arguments choose an order
+# or refuse a copy, which does not change the shape.
+VIEW_RULES = {np.transpose: shaperules.transpose, np.swapaxes: shaperules.swapaxes,
+              np.expand_dims: shaperules.expand_dims, np.squeeze: shaperules.squeeze}
+# The keywords `np.reshape` names its new shape by. `newshape` is the name NumPy 2.0 to 2.3 also take.
 RESHAPE_KEYWORDS = ("shape", "newshape")
+# The arguments that are axes, by the name NumPy gives them, in the view functions of VIEW_RULES.
+AXIS_NAMES = frozenset({"axes", "axis", "axis1", "axis2"})
+
+# The signature of each view function, read once.
+_signatures: dict[Callable[..., Any], inspect.Signature] = {}
 
 
-def available() -> bool:
-    """Say whether shaperules is installed, so that this module answers anything."""
-    return shaperules is not None
-
-
-def size_of(length: int) -> Any | None:
+def size_of(length: int) -> Any:
     """Write one length of a node's shape as a size of shaperules.
 
     Args:
@@ -55,14 +70,15 @@ def size_of(length: int) -> Any | None:
     Returns:
         The integer itself for a length that is known; a name for the
         stand-in of what a mask selects, the same name for the same mask;
-        the formula of a stand-in `graph.derived_length` gave. None for an
-        integer that stands for nothing.
+        the formula of a stand-in `graph.derived_length` gave; a name of its
+        own for one whose formula was forgotten.
     """
     if length < graph.UNKNOWN_FLOOR:
         return length
     if length < graph.DERIVED_FLOOR:
         return shaperules.sym(f"{MASK_NAME}{length - graph.UNKNOWN_FLOOR}")
-    return graph.formula_of(length)
+    formula = graph.formula_of(length)
+    return shaperules.sym(f"{LOST_NAME}{length - graph.DERIVED_FLOOR}") if formula is None else formula
 
 
 def length_of(size: Any) -> int | None:
@@ -72,120 +88,124 @@ def length_of(size: Any) -> int | None:
         size: An integer, a formula, or shaperules' size about which nothing is known.
 
     Returns:
-        The integer for an integer below the stand-ins; the mask's own
-        stand-in for a formula that is one mask's name and nothing more; a
-        stand-in of its own for any other formula. None for a size that is
-        not known at all, and for an integer too large to be a length here.
+        The integer for an integer below the stand-ins; the stand-in a name
+        of `size_of` was written for; a stand-in of its own for any other
+        formula. None for a size that is not known at all, and for an
+        integer too large to be a length here.
     """
     if isinstance(size, int):
         return size if size < graph.UNKNOWN_FLOOR else None
     if isinstance(size, shaperules.AnyDim):
         return None
     name = shaperules.forms.as_name(size)
-    if name is not None and name.startswith(MASK_NAME) and name[len(MASK_NAME):].isdigit():
-        return graph.UNKNOWN_FLOOR + int(name[len(MASK_NAME):])
+    if name is not None and name[1:].isdigit():
+        if name[0] == MASK_NAME:
+            return graph.UNKNOWN_FLOOR + int(name[1:])
+        if name[0] == LOST_NAME:
+            return graph.DERIVED_FLOOR + int(name[1:])
     return graph.derived_length(size)
 
 
-def _sizes(shape: tuple[int, ...]) -> tuple | None:
-    """Write a node's shape as a shape of shaperules.
-
-    Args:
-        shape: The shape, with stand-ins.
-
-    Returns:
-        One size per length, or None when a length stands for nothing.
-    """
-    sizes = tuple(size_of(length) for length in shape)
-    return None if any(size is None for size in sizes) else sizes
-
-
-def _operand_sizes(operand: Any) -> tuple | None:
+def _sizes(operand: Any) -> tuple:
     """Write an operand's shape as a shape of shaperules.
 
     Args:
         operand: A node, an `ndarray`, a NumPy scalar or a Python number.
 
     Returns:
-        The shape; the empty tuple for a number; None when a length stands for nothing.
+        One size per length; the empty tuple for a number.
     """
-    shape = getattr(operand, "shape", ())
-    return _sizes(shape)
+    return tuple(size_of(length) for length in getattr(operand, "shape", ()))
 
 
-def _new_shape(args: tuple, kwargs: dict) -> Any | None:
-    """Read the shape a call of `np.reshape` asks for.
+def _axis(axis: Any) -> Any:
+    """Write an axis argument with Python integers, as shaperules reads one.
+
+    shaperules 0.9.0 does not read an axis that is a NumPy integer, which
+    NumPy reads with `operator.index` (sofeikov/shaperules#65).
 
     Args:
-        args: The operand, then the new shape if it was given by position.
-        kwargs: The call's keywords.
+        axis: None, an integer of any kind, or a sequence of them.
 
     Returns:
-        The new shape as written, or None when the call carries anything
-        else: `order=` and `copy=` choose another arrangement or refuse a
-        copy, and are NumPy's to handle.
+        The same axes, each a Python `int`; anything else as it is, for the rule to refuse.
     """
-    if len(args) == 2 and not kwargs:
-        return args[1]
-    if len(args) == 1 and len(kwargs) == 1:
-        for keyword in RESHAPE_KEYWORDS:
-            if keyword in kwargs:
-                return kwargs[keyword]
-    return None
+    if axis is None or isinstance(axis, (bool, int)):
+        return axis
+    if hasattr(axis, "__index__"):
+        return operator.index(axis)
+    if isinstance(axis, (tuple, list)):
+        return tuple(_axis(each) for each in axis)
+    return axis
 
 
-def _asked(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict, operands: tuple) -> Any | None:
+def _view(operation: Callable[..., Any], viewed: tuple, args: tuple, kwargs: dict) -> Any:
+    """Ask the rule of shaperules for a view.
+
+    Args:
+        operation: The view function, or `operator.getitem` for a basic index.
+        viewed: The shape of the array viewed.
+        args: The view's positional arguments, the array first.
+        kwargs: Its keyword arguments.
+
+    Returns:
+        shaperules' answer.
+
+    Raises:
+        TypeError: For arguments the function does not take.
+    """
+    if operation is operator.getitem:
+        return shaperules.index(viewed, args[1])
+    if operation is np.ravel:
+        return shaperules.reshape(viewed, (-1,))
+    signature = _signatures.get(operation)
+    if signature is None:
+        signature = _signatures[operation] = inspect.signature(operation)
+    named = dict(list(signature.bind(*args, **kwargs).arguments.items())[1:])
+    if operation is np.reshape:
+        return shaperules.reshape(viewed, next(named[key] for key in RESHAPE_KEYWORDS if named.get(key) is not None))
+    return VIEW_RULES[operation](viewed, *(_axis(value) if key in AXIS_NAMES else value for key, value in named.items()))
+
+
+def _asked(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict, operands: tuple) -> Any:
     """Ask shaperules the rule that stands for a call.
 
     Args:
-        kind: The call's kind, as `rules.py` names it.
+        kind: The call's kind, one of KINDS.
         operation: The NumPy callable.
         args: Its positional arguments, with a node for each lazy operand.
-        kwargs: Its keyword arguments.
+        kwargs: Its keyword arguments, those `rules.py` lets the kind carry.
         operands: The arguments that are arrays or numbers, as `rules._array_operands` gives them.
 
     Returns:
-        shaperules' answer, or None for a call no rule here stands for.
+        shaperules' answer.
+
+    Raises:
+        TypeError: For an argument no rule reads.
+        ValueError: The same.
     """
-    shapes = [_operand_sizes(operand) for operand in operands]
-    if any(shape is None for shape in shapes):
-        return None
+    shapes = [_sizes(operand) for operand in operands]
     if kind == ELEMENTWISE:
         return shaperules.broadcast(*shapes)
-    if kind == SCAN:
-        if len(args) > 2 or set(kwargs) - {"axis"}:
-            return None
-        return shaperules.cumulative(shapes[0], args[1] if len(args) > 1 else kwargs.get("axis"))
+    if kind == MATRIX_PRODUCT:
+        return (shaperules.matmul if operation is np.matmul else shaperules.dot)(*shapes)
     if kind == STACK:
         return shaperules.dstack(shapes)
-    if kind != VIEW:
-        return None
-    viewed = shapes[0]
-    if operation is np.ravel:
-        return shaperules.reshape(viewed, (-1,)) if len(args) == 1 and not kwargs else None
-    if operation is np.reshape:
-        asked = _new_shape(args, kwargs)
-        return None if asked is None else shaperules.reshape(viewed, asked)
-    if operation is operator.getitem:
-        return shaperules.index(viewed, args[1])
-    if kwargs:
-        return None  # An axis by keyword: left to the rules of `rules.py`, which defer what does not depend on the length.
-    if operation is np.transpose:
-        return shaperules.transpose(viewed, *args[1:]) if len(args) <= 2 else None
-    if operation is np.swapaxes:
-        return shaperules.swapaxes(viewed, *args[1:]) if len(args) == 3 else None
-    if operation is np.expand_dims:
-        return shaperules.expand_dims(viewed, args[1]) if len(args) == 2 else None
-    if operation is np.squeeze:
-        return shaperules.squeeze(viewed, *args[1:]) if len(args) <= 2 else None
-    return None
+    if kind == SEARCH:
+        return shaperules.searchsorted(*shapes)
+    if kind == VIEW:
+        return _view(operation, shapes[0], args, kwargs)
+    axis = _axis(args[1] if len(args) > 1 else kwargs.get("axis"))
+    if kind == SCAN:
+        return shaperules.cumulative(shapes[0], axis)
+    return shaperules.reduce(shapes[0], axis, bool(kwargs.get("keepdims", False)))
 
 
-def shape_of_call(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict, operands: tuple) -> tuple[int, ...] | None:
-    """Work out the shape of a call on an operand with a length that is not known, where it is the same for every such length.
+def shape_of_call(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict, operands: tuple) -> tuple[int, ...] | str | None:
+    """Work out the shape of a call, where it is the same for every length that is not known.
 
     Args:
-        kind: The call's kind, as `rules.py` names it.
+        kind: The call's kind, one of KINDS.
         operation: The NumPy callable.
         args: Its positional arguments, with a node for each lazy operand.
         kwargs: Its keyword arguments.
@@ -193,16 +213,18 @@ def shape_of_call(kind: str, operation: Callable[..., Any], args: tuple, kwargs:
 
     Returns:
         The shape of the result, with a stand-in for each length that is
-        not known. None when shaperules is not installed, when it has no
-        rule for the call, and when its answer is not a proof: the call's
-        shape then depends on the length, or NumPy raises.
+        not known. REFUSED when shaperules proves that NumPy raises, and
+        for an argument no rule reads, such as an axis that is not a whole
+        number. None when the shape depends on a length that is not known:
+        the call is then made at once, and NumPy raises its own exception
+        where it raises.
     """
-    if shaperules is None:
-        return None
     try:
         answer = _asked(kind, operation, args, kwargs, operands)
     except (TypeError, ValueError):
-        return None  # An argument no rule reads, such as an index that is not a basic one: NumPy's to handle.
+        return REFUSED
+    if isinstance(answer, shaperules.Refused):
+        return REFUSED
     if not isinstance(answer, shaperules.Known):
         return None
     lengths = tuple(length_of(size) for size in answer.value)

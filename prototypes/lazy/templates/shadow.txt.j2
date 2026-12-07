@@ -1,9 +1,10 @@
-{# What `python -m prototypes.lazy.programs.shadow` prints: how the answers of the shaperules package compare with the layer's, call by call. #}
+{# What `python -m prototypes.lazy.programs.shadow` prints: how the answers of the shaperules package compare with those the layer works out without it, call by call. #}
 {% set kind_width = 14 %}
 {% set cell_width = 16 %}
 The layer's answers and those of shaperules {{ version }} ({{ size }} size, {{ found.programs|length }} programs)
 
-{{ found.questions }} calls were asked about for the first time. shaperules had a shape rule for {{ found.ruled }}.
+{{ found.questions }} calls were asked about for the first time. shaperules had a rule for {{ found.ruled }}.
+The shape is compared for the kinds whose shape the layer works out itself; the others' is shaperules' own.
 {{ found.unknown_lengths }} deferred calls had an operand with a length that is not known.
 The layer took {{ "%.1f"|format(found.layer_ns / ns_per_ms) }} ms for all of them, shaperules {{ "%.1f"|format(found.shaperules_ns / ns_per_ms) }} ms for those it had a rule for.
 {% for what in whats %}
@@ -11,7 +12,7 @@ The layer took {{ "%.1f"|format(found.layer_ns / ns_per_ms) }} ms for all of the
 {{ what }}
 {{ "kind".ljust(kind_width) }}{% for each in verdicts %}{{ each.rjust(cell_width) }}{% endfor %}
 
-{% for kind in found.kinds %}
+{% for kind in found.compared(what) %}
 {{ kind.ljust(kind_width) }}{% for each in verdicts %}{{ (found.of(kind, what, each)|string).rjust(cell_width) }}{% endfor %}
 
 {% endfor %}

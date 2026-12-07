@@ -1,15 +1,16 @@
 # Shapes as formulas in the lazy layer
 
-This is a design for the prototype of the lazy layer ([lazy-design.md](lazy-design.md), [lazy-fusion-design.md](lazy-fusion-design.md), [`prototypes/lazy/`](../prototypes/lazy)). It asks what the layer can gain from [shaperules](https://github.com/sofeikov/shaperules), a library that holds NumPy's shape and element-type rules and answers them for sizes that are integers or formulas over names. Two parts are built: a length that is not known has a formula, in [`sizes.py`](../prototypes/lazy/sizes.py), with the tool that holds the two projects to each other, [`shadow.py`](../prototypes/lazy/programs/shadow.py); and `np.dstack` is deferred, so that a sum of a product with it reads the stacked arrays themselves. The rest is designed and not built. Nothing here is in the package.
+This is a design for the prototype of the lazy layer ([lazy-design.md](lazy-design.md), [lazy-fusion-design.md](lazy-fusion-design.md), [`prototypes/lazy/`](../prototypes/lazy)). It asks what the layer can gain from [shaperules](https://github.com/sofeikov/shaperules), a library that holds NumPy's shape and element-type rules and answers them for sizes that are integers or formulas over names. Three parts are built: a length that is not known has a formula, in [`sizes.py`](../prototypes/lazy/sizes.py), with the tool that holds the two projects to each other, [`shadow.py`](../prototypes/lazy/programs/shadow.py); `np.dstack` is deferred, so that a sum of a product with it reads the stacked arrays themselves; and, with shaperules 0.9.0, the layer takes the shape of the calls it defers from shaperules instead of from rules of its own. The rest is designed and not built. Nothing here is in the package.
 
-The layer works out the shape and element type of every call it defers. It does so with rules of its own and with NumPy: a probe for the element type, a ghost for the error ([`rules.py`](../prototypes/lazy/rules.py)). shaperules names the layer as its intended run-time client. This document measures what that would give, describes the parts that were worth building, and designs two more. It was written against shaperules 0.5.1; [shaperules 0.6.0](#shaperules-060) answers every requirement it filed there, and what that changes is in its own section.
+The layer works out the shape and element type of every call it defers. It does so with rules of its own and with NumPy: a probe for the element type, a ghost for the error ([`rules.py`](../prototypes/lazy/rules.py)). shaperules names the layer as its intended run-time client. This document measures what that would give, describes the parts that were worth building, and designs two more. It was written against shaperules 0.5.1; [shaperules 0.6.0](#shaperules-060) answers every requirement it filed there, and what that changes is in its own section. [shaperules 0.9.0](#shaperules-090-the-shapes-are-shaperules) is where the layer's own shape rules were given up for those of shaperules.
 
 ## Summary
 
 - **shaperules agrees with the layer wherever it has a rule.** Thirty-nine programs were run with every first-time question of `rules._plan` also asked of shaperules: with 0.5.1 it proved 3,094 shapes and 3,053 element types of 3,514 deferred calls, and with 0.6.0 every shape and 3,490 element types. No answer differed. See [What was measured](#what-was-measured).
 - **It is not proposed in place of the probe and the ghost.** In 0.5.1 a question cost 1.4 to 5.8 µs there and 0.3 to 0.8 µs by the layer's present route; in 0.6.0 most cost what the layer's route does. But all the first-time questions of the thirty-nine programs together cost 35 ms, so there is still nothing to gain. See [What is not proposed](#what-is-not-proposed).
+- **Built with 0.9.0: the shapes are shaperules'.** The shape of every call of seven kinds the layer defers, element by element, matrix products, reductions, running totals, searches, stacks and views, comes from shaperules. The rules of the layer's own for those kinds, and the three functions that decided when a stand-in could be trusted, are gone: 272 lines of `rules.py`. The same calls are deferred, kind for kind, in the twenty-nine programs. What is gained is one set of shape rules, which shaperules is extending to torch and JAX. The element type still comes from NumPy. See [shaperules 0.9.0](#shaperules-090-the-shapes-are-shaperules).
 - **What it has and NumPy has not is a size that is not an integer.** NumPy answers for the shapes it is handed. shaperules answers for `k`, `3*k` and `n - k`, and says whether the answer holds for every value of the names.
-- **Built: a length that is not known has a formula.** It was an integer stand-in that could not be multiplied and could not occur twice in a shape. Now `x[mask].ravel()`, a reshape with `-1`, a running total of every element and a table of two selections are deferred, with NumPy's result for any number selected. shaperules is asked only for the calls the present rules give up on, which are few, so its speed does not matter. Fusion still declines such shapes, and that stays so. See [A length that is not known is a name](#a-length-that-is-not-known-has-a-formula).
+- **Built: a length that is not known has a formula.** It was an integer stand-in that could not be multiplied and could not occur twice in a shape. Now `x[mask].ravel()`, a reshape with `-1`, a running total of every element and a table of two selections are deferred, with NumPy's result for any number selected. As first built, shaperules was asked only for the calls the present rules gave up on; since 0.9.0 it is asked for every shape of the seven kinds. Fusion still declines such shapes, and that stays so. See [A length that is not known is a name](#a-length-that-is-not-known-has-a-formula).
 - **Measured and not built: fusing an expression on what one mask selected.** The names prove that the selections have one length, which is the condition a kernel needs. But half or more of such an expression's time is the selections, which the package's kernel already makes; a prototype in C that packs inside the block ran at 0.75x to 1.38x of NumPy with the package installed; and the pattern is 159 expressions in 2,585 files of thirteen libraries. See [An expression on what a mask selected](#an-expression-on-what-a-mask-selected).
 - **Built: `np.dstack` is a node, and a sum of a product with it is one pass.** The tool's list of calls the layer does not defer, weighed by what each costs, had one that fusion could take: `np.sum(np.dstack((a, b)) * g, 2)`, the dot product of two-vectors at each pixel that perlin-numpy writes twenty times. Deferred, the stack need never be written: the pass reads `a` and `b` where they are. That line is 1.8 to 2.6 times as fast as the layer had it, with NumPy's bits. See [Arrays side by side, summed along the new axis](#arrays-side-by-side-summed-along-the-new-axis).
 - **Looked for and not found: anything else.** Memory planned from shapes is not measurable on macOS, and no other call the layer makes at once would let fusion take more if it waited. See [What else was looked for](#what-else-was-looked-for).
@@ -96,7 +97,7 @@ With the mask pending the three selections have a length that is not known and f
 
 ## What is not proposed
 
-**shaperules in place of the probe and the ghost.** It would remove a call to NumPy from each first-time question, and it is the use its own documentation sketches. The figures are against it:
+**shaperules in place of the probe and the ghost.** It would remove a call to NumPy from each first-time question, and it is the use its own documentation sketches. The figures are against it. Since 0.9.0 the layer's own shape rules are shaperules' ([shaperules 0.9.0](#shaperules-090-the-shapes-are-shaperules)), for another reason than speed; the probe, which gives the element type, and the ghost, which gives NumPy's exception, stay, for the reasons below:
 
 - In 0.5.1 a question cost four to seven times what the layer's route costs. In 0.6.0 one on integer shapes costs about the same.
 - The questions are asked once each. Everything they cost in thirty-nine programs is 35 ms.
@@ -127,13 +128,13 @@ A stand-in keeps its place in `Node.shape`, which stays a tuple of integers: the
 
 - **Each stand-in is a size of shaperules.** The stand-in of a mask is a name, `k` and the mask's node number. [`sizes.py`](../prototypes/lazy/sizes.py) writes a shape that way, asks the rule of shaperules that stands for the call, and writes the answer back.
 - **A formula has a stand-in of its own.** When the answer has a size that is not an integer and not one mask's name, such as `3*k` for `x[m].ravel()` on rows of three, `graph.derived_length` gives it an integer above those of the masks and keeps the formula beside it. Two results with the same formula get the same integer, so NumPy's arithmetic and the layer's comparisons of shapes go on treating equal lengths as equal.
-- **shaperules is asked only where the present rules give up.** `rules._plan` is as it was for a call whose shape its rules and NumPy's arithmetic carry. Where they do not (`_holds_for_any_length` says no, the rule raises on the stand-ins, or the shape it gives stands for nothing), `_plan_by_formulas` asks. In the two runs above that is at most 14 calls of 3,514, so the cost of a question does not enter.
+- **shaperules was asked only where the present rules gave up.** `rules._plan` was as it had been for a call whose shape its rules and NumPy's arithmetic carried. Where they did not (`_holds_for_any_length` said no, the rule raised on the stand-ins, or the shape it gave stood for nothing), `_plan_by_formulas` asked. In the two runs above that was at most 14 calls of 3,514. Since 0.9.0 shaperules is asked first and alone, and those three functions are gone: [shaperules 0.9.0](#shaperules-090-the-shapes-are-shaperules).
 - **Only a proof is acted on.** `Known`: the call is deferred with that shape. `Unknown` and `Refused`: the call is made at once, as before, so that NumPy answers or raises its own exception with its own message. `likely` is never read.
 - **When a node is computed its shape becomes the real one,** as before. Nothing is substituted: each node that held a stand-in gets the shape of its value.
 - **An answer for a formula is not remembered for another.** The memory of plans keeps an answer for a mask's stand-in under a placeholder, since it holds for any length. An answer for `k + 2` may hold for that formula alone, so a call that brings a formula's stand-in is worked out each time.
-- **At most 4,096 formulas are kept.** Past that all are forgotten. A stand-in whose formula is gone is still a length equal to itself and to no other, since no integer is given out twice, and the rules go on treating it so. What only its formula could prove is lost, and such a call is made at once.
+- **At most 4,096 formulas are kept.** Past that all are forgotten. A stand-in whose formula is gone is still a length equal to itself and to no other, since no integer is given out twice: `sizes.py` writes it as a name of its own, `f` and its place among the stand-ins. What only its formula could prove is lost, and such a call is made at once.
 
-`_is_sound` no longer turns down a shape with two stand-ins.
+`_is_sound` no longer turned down a shape with two stand-ins; since 0.9.0 it is gone.
 
 ### What became deferred
 
@@ -155,12 +156,12 @@ Two arrays made from one mask's selection by the same formula have one stand-in,
 - `x[m].ravel()[:4]` and `x[m].ravel()[0]`. The first has four elements only when there are that many, and the second raises when there are none; shaperules answers `Unknown` to both, rightly. shaperules 0.6.0 proves both for a name stated to be large enough ([issue 11](https://github.com/sofeikov/shaperules/issues/11)), but the layer has no such fact to state: how many a pending mask selects is what is not known.
 - `np.squeeze(x[m])` without an axis: the length may be 1.
 - `x[m].reshape(-1, 2)` on rows of three, which NumPy accepts only for an even number of rows, and `x[m].ravel() + x[m2].ravel()`: NumPy raises, with its message.
-- A reshape with `order=` or `copy=`.
+- A reshape with `order=` or `copy=`, until 0.9.0. Neither changes the shape, and the rule of shaperules is asked for the shape alone, so such a reshape is deferred now, as it was for lengths that are known.
 - `np.concatenate([x[m], x[~m]])`. shaperules 0.6.0 gives `x[~m]` the length `n - k` itself and proves `(n,)`, but the layer has no rule for `np.concatenate`, and its `~m` is a mask of its own with a stand-in of its own. See [Open](#open).
 
 ### The dependency
 
-shaperules is pure Python and installs nothing else. Version 0.6.0 or later is in the `dev` group of `pyproject.toml`, so the tests run with it. `sizes.py` imports it if it is there; without it every answer of the module is None and the layer does what it did. A test runs that way too. The `hotkernels` package is not touched.
+shaperules is pure Python and installs nothing else. Version 0.9.0 or later is a dependency of the repository's tools in `pyproject.toml`, since the layer takes its shapes from it ([shaperules 0.9.0](#shaperules-090-the-shapes-are-shaperules)). Until then it was optional, in the `dev` group, and without it the layer did what it had done. The `hotkernels` package is not touched.
 
 ## An expression on what a mask selected
 
@@ -309,7 +310,7 @@ It names no limit of its own, for the reason `row-fold` gives: the bound of two 
 - **The planner looks through the product to the stack.** `fuse._stacked_side` finds a side of the product a sum along rows adds that is a pending stack; `_StackedRowSum` puts the stack and the product inside the sum's group; `_fused.stacked_row_sums` walks the arrays where they are, at any strides. The arrays themselves are computed before it, by whatever the layer computes them with: `grid[:,:,0] - 1` is one kernel call.
 - **`fuse.STACKED` switches it off,** and the tests run it both ways.
 
-**What the formulas add.** For lengths that are known the shape rule is a comparison of tuples and asks nothing of shaperules. For a length that is not known it is asked, as in the first part: `np.dstack((a[m], b[m]))` is a node of shape `(k, 3, 2)` because the two selections carry one name, and of two masks it is NumPy's call, which raises unless they select as many. shaperules' `stack` proved all five first-time questions of the programs, and the tool now holds it to the layer.
+**What the formulas add.** As first built, for lengths that are known the shape rule was a comparison of tuples, and shaperules was asked only for a length that is not known; since 0.9.0 its rule `dstack` gives every stack's shape. For a length that is not known: `np.dstack((a[m], b[m]))` is a node of shape `(k, 3, 2)` because the two selections carry one name, and of two masks it is NumPy's call, which raises unless they select as many. shaperules' `stack` proved all five first-time questions of the programs, and the tool now holds it to the layer.
 
 ### What it gives
 
@@ -400,9 +401,54 @@ Each requirement below was filed in shaperules with the figures of this document
 
 So 0.6.0 completes the check: every shape the layer works out in the thirty-nine programs is now proven by a second, independent set of rules. It changes no figure of the layer's speed, because what it adds is answers the layer already had or questions about lengths the layer does not know at run time.
 
+## shaperules 0.9.0: the shapes are shaperules'
+
+Built. Until 0.9.0 the layer worked out every shape with rules of its own and asked shaperules only where those gave up on a length that is not known. Since 0.9.0 it asks shaperules first, and for everything it has a rule for.
+
+### Why now
+
+The layer's own rules were NumPy's rules written again, and the probe and the ghost are NumPy's calls. Neither carries over to another library. shaperules is being extended to torch and JAX ([issue 31](https://github.com/sofeikov/shaperules/issues/31)): 0.9.0 measures where they differ from NumPy and lays down the contract a library fills in, with NumPy's profile as the first, though no rule reads the profile yet. A layer whose shapes are shaperules' answers gets those libraries' shapes from the same calls once it does. Keeping a second set of rules beside it would be keeping NumPy's twice.
+
+### What is built
+
+- **`sizes.shape_of_call` gives the shape of every call of seven kinds:** element by element (`broadcast`), the matrix products (`matmul`, `dot`), the reductions (`reduce`), the running totals (`cumulative`), the searches (`searchsorted`), the stacks (`dstack`) and the views (`index` for a basic index, `reshape`, `transpose`, `swapaxes`, `expand_dims`, `squeeze`). A view's arguments are read by the NumPy function's own signature, so an axis or a shape given by keyword is the rule's argument of the same name.
+- **Every length of every operand is a size of shaperules:** an integer, a mask's name, a formula, or the name of a formula forgotten. The answer is written back the same way, so a length that is known and one that is not take one road.
+- **What shaperules answers is acted on as before.** `Known`: the call is deferred with that shape. `Refused`, or arguments no rule reads (an axis that is a float): where every length is known, the call is made on ghosts so that NumPy raises its own exception with its own message, and made at once if NumPy accepts it. `Unknown`: made at once.
+- **A reduction is asked for its shape alone.** shaperules' `reduce` without `needs_elements` proves `()` for `np.max(x[mask])`, which the layer defers and whose error for an empty selection it raises when the graph is computed. `reduce_shape("max", ...)` would answer `Unknown`, and the call would be made at once. This is what [The present rules stay in front](#what-changed-in-the-building) kept the old rules for.
+- **Three kinds keep a rule of the layer's.** An index of arrays: its shape needs what its positions are, which are values, checked against the bounds, with a path of its own for large tables. A partition: shaperules has no rule for it ([issue 66](https://github.com/sofeikov/shaperules/issues/66)). The positions of what is not zero: their length is a stand-in the layer makes. With an operand whose length is not known, the three are made at once, as they were.
+- **The plain index of every call keeps `rules.basic_shape`.** It is asked on every call, not once, since the index differs on every turn of a loop. It takes 0.16 µs for `x[3]` and 0.55 µs for `x[1:-1, :]` on `(1000, 500)` where shaperules' `index` takes 0.61 µs and 0.86 µs, on an Apple M1 Pro.
+- **The C core keeps its rules** for the first call of a ufunc, a reduction and a view, written in C beside the Python. A test holds what it answers to what `rules._plan` answers, which is now shaperules'.
+- **An axis given as a NumPy integer is converted** with `operator.index` before it is handed over: shaperules 0.9.0 does not read one, and refuses `argmax` with one where NumPy accepts it ([issue 65](https://github.com/sofeikov/shaperules/issues/65)). The conversion goes when that is fixed.
+
+### What is gone
+
+From `rules.py`, 272 of its 1,810 lines: the rules `_elementwise_shape`, `_matmul_shape`, `_reduced_shape`, `_scanned_shape`, `_searched_shape`, `_stacked_shape` and `_view_shape`, and the three functions that decided when the stand-ins could be relied on and when to ask shaperules instead, `_holds_for_any_length`, `_takes_whole` and `_is_sound`, with `_plan_by_formulas`. From `sizes.py`, the switch that made shaperules optional, and the test that ran without it. In all the code and tests have 501 lines fewer and 233 more.
+
+### What it gives
+
+The tool was run on the twenty-nine programs of the corpus at the small size, in Python without the C core, before and after, both on shaperules 0.9.0:
+
+| Kind of call | Deferred before | After |
+|---|---|---|
+| Element by element | 2,074 | 2,074 |
+| Indexing by arrays | 297 | 297 |
+| Reduction | 61 | 61 |
+| Matrix product | 26 | 26 |
+| View | 22 | 22 |
+| Running total | 3 | 3 |
+| Search | 1 | 1 |
+| Positions of what is not zero | 1 | 1 |
+
+Of the 2,607 first-time questions, the same calls were deferred, kind for kind, and the same eleven functions were not. `rules._plan` took 42.1 ms for all of them before and 32.1 ms after, one run each, on an Apple M1 Pro. One thing more is deferred: a reshape of what a mask selected with `order=` or `copy=`, whose shape neither changes.
+
+### What it does not take
+
+- **The element type.** It still comes from NumPy: from NumPy's resolver for a ufunc, which the C core asks as well, and from a probe otherwise. shaperules answers 2,470 of the 2,485 deferred calls' element types and agrees on all of them; the rest are a copy, a rounding and a cast, whose type is the operand's or the one asked for, and the running totals, searches and positions, which the tool does not ask of it. Its tables describe NumPy 2.1 and later, and the resolver is the NumPy that is installed. For torch and JAX the element type would have to come from shaperules as well, once its rules read the library they answer for.
+- **The ghost.** A `Refused` names the exception NumPy raises but not NumPy's message, so the ghost still makes NumPy raise.
+
 ## How it is checked
 
-- **The shadow is a tool and a test.** `prototypes/lazy/programs/shadow.py` prints the tables of [Every question, asked twice](#every-question-asked-twice). A test runs it at the small size on the programs of the corpus that need no library and fails on any answer of shaperules that differs from the layer's. It holds the two projects to each other on real programs, which neither's own tests do.
+- **The shadow is a tool and a test.** `prototypes/lazy/programs/shadow.py` printed the tables of [Every question, asked twice](#every-question-asked-twice). Since 0.9.0 the shapes it would compare are mostly shaperules' own, so it compares what the layer still works out without it: the element type of every call, and the shape of an index of arrays and of the positions of what is not zero. A test runs it at the small size on the programs of the corpus that need no library and fails on any answer of shaperules that differs from the layer's. It holds the two projects to each other on real programs, which neither's own tests do.
 - **Each call that became deferred is held to NumPy,** in [`tests/test_lazy_sizes.py`](../tests/test_lazy_sizes.py): the lines are run with the stand-in and with `numpy`, for masks that select nothing, one row, some and all, and the arrays and the exceptions compared.
 - **The stacked sum is held to NumPy's bits and layout,** in [`tests/test_lazy_fusion.py`](../tests/test_lazy_fusion.py): one to nine arrays side by side, on either side of the product, with NaNs, infinities and signed zeros among them; columns of a larger array, slices that step, results of the same computation and plain `ndarray`s; arrays out of C order, which are left to NumPy; two NaNs of different bits multiplied in both orders, on ARM64; an overflow, warned of at the line and raised; and the law switched off. `np.dstack` as a node is held in [`tests/test_lazy_prototype.py`](../tests/test_lazy_prototype.py), with a write into an array after it was stacked, and the record `stack-fold` by [`tests/test_lazy_laws.py`](../tests/test_lazy_laws.py).
 - **Sixty random programs** of views, new shapes, running totals and arithmetic on what a mask selected, each compared with NumPy after the gather.
@@ -410,7 +456,7 @@ So 0.6.0 completes the check: every shape the layer works out in the thirty-nine
 
 ## What changed in the building
 
-- **The present rules stay in front.** The design had `_holds_for_any_length` replaced by what shaperules answers `Known` for. The layer defers calls shaperules cannot prove, such as `np.max(x[mask])`, whose error for an empty selection it raises when the graph is computed. Asking shaperules first would have made those calls at once. So shaperules is asked only where the present rules give up, and nothing that was deferred stopped being so.
+- **The present rules stayed in front, until 0.9.0.** The design had `_holds_for_any_length` replaced by what shaperules answers `Known` for. The layer defers calls shaperules cannot prove, such as `np.max(x[mask])`, whose error for an empty selection it raises when the graph is computed. Asking shaperules first would have made those calls at once. So shaperules was asked only where the present rules gave up, and nothing that was deferred stopped being so. With 0.9.0 shaperules is asked first after all: a reduction is asked of `reduce`, which proves the shape alone, and no call stopped being deferred ([shaperules 0.9.0](#shaperules-090-the-shapes-are-shaperules)).
 - **Nothing is substituted when a mask is computed.** The design had `sr.substitute_shape` turn formulas into integers. Each node already takes the shape of its value when it is computed, and that serves a formula as it serves a mask's stand-in.
 - **A mask's name is made from its node number,** not with `sr.fresh`, so that the name of a stand-in can be written again from the integer alone, with no table for the masks.
 - **A forgotten formula leaves a length, not nothing.** See [What is built](#what-is-built).
@@ -418,6 +464,7 @@ So 0.6.0 completes the check: every shape the layer works out in the thirty-nine
 - **The second part was measured before it was built, and is not built.** The design left it open whether programs exist that it serves. [What was found](#what-was-found) answers that, with what a prototype of it gains.
 - **A second part was built that the design did not have.** [Arrays side by side, summed along the new axis](#arrays-side-by-side-summed-along-the-new-axis) came from the tool's list of calls that are not deferred, after the masked expression was measured and set aside. It needs shaperules only for a stack of selections.
 - **The layer moved to shaperules 0.6.0.** Its formulas are one kind now, and `sizes.py` reads a mask's name with `forms.as_name`. The tool asks the rules 0.6.0 added (indexing by arrays, the products, `np.searchsorted`, the positions of what is not zero, ufuncs outside NumPy), and hands a NumPy scalar by its element type, since `np.float64` is a subclass of `float` and 0.6.0 reads a Python number by its value. The figures for 0.5.1 are kept beside those for 0.6.0.
+- **The layer moved to shaperules 0.9.0, and its shape rules to shaperules.** That was not in the design, which kept the layer's own rules in front; [shaperules 0.9.0](#shaperules-090-the-shapes-are-shaperules) says why it changed and what it measured.
 - **The figures of this document were taken again with the tool,** in Python without the C core. They are a little larger than those the requirements filed in shaperules quote, which came from one run of thirty-seven programs, and were taken once more when `np.dstack` became a node.
 
 ## Open

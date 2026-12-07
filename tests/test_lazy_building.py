@@ -495,11 +495,11 @@ def test_the_rules_are_asked_once_about_a_call(monkeypatch):
         stop = lazy.asarray(numpy.int64(2))
         graph.COUNTS.reset()
         before = counted.calls
-        # Part of a length that is not known: declined, and made at once. To decline it the rules compare the slice
-        # with `:`, which compares the lazy `stop` with None, which NumPy answers at once.
+        # Part of a length that is not known: declined, and made at once. shaperules reads the lazy `stop` as an
+        # integer, by the value it holds, so no other call is made to answer.
         part = chosen[:stop]
-        # Two questions: the index, and the comparison made while answering it. Each once.
-        assert counted.calls == before + 2 and graph.COUNTS.at_once == {"np.equal": 1, "x[index]": 1}
+        # One question, the index, asked once.
+        assert counted.calls == before + 1 and graph.COUNTS.at_once == {"x[index]": 1}
         assert part.gather().tobytes() == data[data[:, 0] > 7][:2].tobytes()
 
 
@@ -520,10 +520,9 @@ def test_an_answer_that_could_depend_on_the_mask_is_not_remembered():
     for node in (fits, does_not, fits, does_not):
         assert outcome(lambda: rules.plan(numpy.add, (node, node), {})) == outcome(lambda: rules._plan(numpy.add, (node, node), {}))
     assert rules.plan(numpy.add, (fits, fits), {}) is not None
-    # What NumPy's arithmetic refuses, the shape's formula answers where the shaperules package is installed: the
-    # sum has its operands' shape whatever the mask selects. Without the package the call is made at once.
-    refused = rules.plan(numpy.add, (does_not, does_not), {})
-    assert refused.shape == does_not.shape if sizes.available() else refused is None
+    # What NumPy's arithmetic refuses, the shape's formula answers: the sum has its operands' shape whatever the mask
+    # selects.
+    assert rules.plan(numpy.add, (does_not, does_not), {}).shape == does_not.shape
     if array.core_in_use():
         # The C core finds a remembered answer by the same rule, and so finds none here either.
         assert all(array._core.plan(numpy.add, (node, node), {}) is array._core.MISS for node in (fits, does_not))
