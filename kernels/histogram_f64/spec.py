@@ -3,7 +3,8 @@
 The default bin count and range are chosen so that the bin width is not exactly
 representable, which exercises NumPy's rule for values that fall on or near a
 bin edge. SCALAR_SETS adds other bin counts and ranges, which the judge checks
-but does not time.
+but does not time. In each of them the judge also places data on every bin edge
+and a few steps either side of it (`x=edges`), where a histogram goes wrong.
 
 The kernel is defined for a finite range with lo < hi and at least one bin.
 """
@@ -46,10 +47,9 @@ SCALAR_SETS = [
     # Narrow ranges at the two ends of float64, where max(|lo|, |hi|) * nbins
     # overflows. A kernel that decides how to count from such a product has to
     # notice the overflow. The only values the judge generates inside these
-    # ranges are the largest magnitudes themselves, which sit on the outer
-    # edge, so these sets check that nothing else is counted and that the
-    # outer bin is right. They do not check the bins in between: that needs
-    # data placed inside the range.
+    # ranges in the general value classes are the largest magnitudes
+    # themselves, which sit on the outer edge; the bins in between get data
+    # from the `edges` class, which places it on and next to every edge.
     ScalarSet("top_of_range", {"nbins": 1000, "lo": FLOAT_MAX - EDGE_WIDTH, "hi": FLOAT_MAX}),
     ScalarSet("bottom_of_range", {"nbins": 1000, "lo": -FLOAT_MAX, "hi": -FLOAT_MAX + EDGE_WIDTH}),
 ]
@@ -60,11 +60,25 @@ def oracle(x, nbins, lo, hi):
     return np.histogram(x, bins=nbins, range=(lo, hi))[0]
 
 
+def bin_edges(nbins, lo, hi):
+    """The bin edges NumPy computes, around which the judge places values of `x`.
+
+    Args:
+        nbins: Bin count.
+        lo: Lower end of the range.
+        hi: Upper end of the range.
+
+    Returns:
+        The nbins + 1 edges, as `np.histogram` computes them for this range.
+    """
+    return np.histogram_bin_edges(np.empty(0), bins=nbins, range=(lo, hi))
+
+
 KERNEL = Kernel(
     name="histogram_f64",
     returns="void",
     args=[
-        In("x", "f64"),
+        In("x", "f64", edges=bin_edges),
         Out("counts", "i64", capacity="nbins"),
         Size("n"),
         Scalar("nbins", "usize", BINS),

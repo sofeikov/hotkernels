@@ -7,11 +7,14 @@ only for a call without `out`, which writes into a new array.
 
 A fast running sum adds the elements in a different order from NumPy, which
 rounds differently, so the output is compared with a tolerance. NaN and
-infinity must still appear exactly where NumPy has them.
+infinity must still appear exactly where NumPy has them. On the `exact_sum`
+class, small whole numbers whose every partial sum is exact, any order of
+additions gives NumPy's bits, and the output is compared exactly: the one
+check that still sees a wrong sum where the tolerance is wide.
 """
 import numpy as np
 
-from judge.spec import TOLERANCE_SCALE, TOLERANCE_ULP, In, Kernel, Out, Size
+from judge.spec import TOLERANCE_EXACT_ON, TOLERANCE_SCALE, TOLERANCE_ULP, In, Kernel, Out, Size
 
 # Allowed difference from NumPy, in units in the last place of `error_scale`.
 # Adding the first i + 1 elements in any order is off from their true sum by at
@@ -20,6 +23,12 @@ from judge.spec import TOLERANCE_SCALE, TOLERANCE_ULP, In, Kernel, Out, Size
 # the last place of a value v is at least v * e/2, so two units of the scale
 # cover it; four leave room for the terms of the bound left out here.
 ALLOWED_ULP = 4
+# The value classes on which any order of additions gives NumPy's bits, so the
+# output is compared exactly. The tolerance of element i grows with
+# (i + 1) * (|x[0]| + ... + |x[i]|): for float32 from about 16,384 elements of
+# random data it is wider than an element, and a sum that left one out would
+# pass. The judge tries these classes at every size for that reason.
+EXACT_CLASSES = ("exact_sum",)
 
 
 def oracle(x):
@@ -47,5 +56,5 @@ KERNEL = Kernel(
     returns="void",
     args=[In("x", "f32"), Out("out", "f32"), Size("n")],
     oracle=oracle,
-    mode={TOLERANCE_ULP: ALLOWED_ULP, TOLERANCE_SCALE: error_scale},
+    mode={TOLERANCE_ULP: ALLOWED_ULP, TOLERANCE_SCALE: error_scale, TOLERANCE_EXACT_ON: EXACT_CLASSES},
 )

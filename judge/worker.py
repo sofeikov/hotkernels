@@ -183,6 +183,8 @@ class Runner:
         inputs = build_inputs(k, case, self.cache)
         scalars = k.scalar_values(case.scalars)
         expected = scale = None
+        # A tolerance kernel is compared exactly on data the spec names.
+        ulp = k.allowed_ulp({arg: cls for arg, cls, _p in case.picks})
         if not case.unprepared:
             oracle_args = [inputs[a.name] for a in k.ins] + k.oracle_scalars(case.scalars)
             expected = k.oracle(*oracle_args)
@@ -207,8 +209,8 @@ class Runner:
         if case.unprepared:
             return self._check_unprepared(case, returned, out_addr, out_bytes, capacity)
         if k.out is None:
-            return self._check_return_value(case, returned, expected, scale)
-        return self._check_output(case, returned, expected, scale, out_addr, out_bytes, capacity)
+            return self._check_return_value(case, returned, expected, ulp, scale)
+        return self._check_output(case, returned, expected, ulp, scale, out_addr, out_bytes, capacity)
 
     def _place_arguments(self, case: Case, inputs: dict, scalars: dict) -> tuple:
         """Copy inputs into guarded memory and build the kernel's argument list.
@@ -280,13 +282,15 @@ class Runner:
             return np.float64(struct.unpack("<d", raw)[0])
         return None  # void
 
-    def _check_return_value(self, case: Case, returned, expected, scale) -> dict | None:
+    def _check_return_value(self, case: Case, returned, expected, ulp: int | None, scale) -> dict | None:
         """Compare the return value of a kernel that has no output buffer.
 
         Args:
             case: The case that was run, for the failure message.
             returned: The decoded return value.
             expected: The oracle's answer.
+            ulp: The tolerance this case is compared with, in units in the
+                last place, or None to compare exactly.
             scale: The spec's tolerance scale for this case, or None.
 
         Returns:
@@ -295,7 +299,7 @@ class Runner:
         k = self.k
         if k.returns in _FLOAT_RETURNS:
             want = np.asarray(expected, dtype=returned.dtype)
-            ok = bool(_matches(np.asarray(returned), want, k.tolerance_ulp, scale).all())
+            ok = bool(_matches(np.asarray(returned), want, ulp, scale).all())
         else:
             want = bool(expected) if k.returns == "bool" else int(expected)
             ok = returned == want
@@ -304,7 +308,7 @@ class Runner:
         return self._failure(WRONG_RESULT, "wrong return value", case,
                              expected=_show(want), got=_show(returned))
 
-    def _check_output(self, case: Case, returned, expected, scale,
+    def _check_output(self, case: Case, returned, expected, ulp: int | None, scale,
                       out_addr: int, out_bytes: int, capacity: int) -> dict | None:
         """Compare what the kernel wrote to its output buffer with the oracle.
 
@@ -319,6 +323,8 @@ class Runner:
             returned: The decoded return value, which is the element count
                 when the output reports how much of it was used.
             expected: The oracle's answer.
+            ulp: The tolerance this case is compared with, in units in the
+                last place, or None to compare exactly.
             scale: The spec's tolerance scale for this case, one magnitude per
                 expected element, or None.
             out_addr: Address of the output buffer.
@@ -328,7 +334,7 @@ class Runner:
         Returns:
             None when the output is accepted, otherwise a failure description.
         """
-        k, out = self.k, self.k.out
+        out = self.k.out
         dt = np_dtype(out.dtype)
         want = np.ascontiguousarray(np.asarray(expected), dtype=dt).ravel()
         used = capacity
@@ -344,7 +350,7 @@ class Runner:
         got = np.frombuffer(raw, dtype=dt)
         if scale is not None:
             scale = np.asarray(scale).ravel()
-        matches = _matches(got[:used], want, k.tolerance_ulp, scale)
+        matches = _matches(got[:used], want, ulp, scale)
         if not matches.all():
             i = int(np.argmin(matches))  # first mismatch
             return self._failure(WRONG_RESULT, f"wrong value in {out.name}[{i}]", case,

@@ -164,6 +164,8 @@ Only the first failure is shown. The case line says how the input was built:
   - `start`: the buffer starts exactly after one.
   - `mid1` to `mid3`: deliberately misaligned.
 - `x=nan_at@1` means argument `x` is random data with a NaN at index 1. Other value classes are named the same way (`max_at`, `neg_zero_at`, `ties`, `denormal`, `all_true`, and so on); see `judge/cases.py`.
+- `x=edges` means the elements of `x` lie on, or up to four floating-point steps from, the values where the scalars change the answer: a histogram's bin edges, `clip`'s bounds. The spec declares which values those are.
+- `x=exact_sum` is whole numbers whose every sum is exact, so any order of additions gives NumPy's bits. A kernel that has a tolerance is compared exactly on it when its spec says so (`exact_on`), at every size.
 - `v=from_a` means the elements of `v` were drawn from `a` as the kernel received it, so some of them equal elements of `a`: the needles of a search, where a tie decides the answer. The spec declares which argument may be drawn from which.
 - `unprepared=a`, when present, means `a` was passed without the `prepare` its spec gives it: for a search, unsorted. Such a case checks only that the kernel stays inside its buffers and preserves the registers it must; its result is not compared. The spec declares which inputs are tried this way.
 - `scalars=zero_lo`, when present, names the set of scalar arguments the call was made with. The sets and their values are listed in the kernel's `spec.py`; without the field the scalars had their default values. A kernel must be right for every set, and `compare` times every set marked `timed`.
