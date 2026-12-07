@@ -4847,7 +4847,9 @@ def histogram_cases() -> Iterator[Case]:
         for _, _, label, maker in value_arrays("f64", sizes):
             yield Case("histogram", f"np.histogram(x, {bins}, ({lo!r}, {hi!r})) {label}", partial(_made, maker),
                        lambda x, bins=bins, lo=lo, hi=hi: np.histogram(x, bins, (lo, hi)), kernel)
-    finite = ("random", "equal", "asc", "desc", "ties", "zeros", "denormal")
+    # The classes whose values are all finite: random, sorted, repeated or
+    # tiny data, and whole numbers small enough that every sum is exact.
+    finite = ("random", "equal", "asc", "desc", "ties", "zeros", "denormal", "exact_sum")
     for n in FEW_SIZES:
         for cls in judge_cases.classes("f64")[0]:
             # Without a range NumPy uses the data's minimum and maximum. It
