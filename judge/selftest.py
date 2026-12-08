@@ -47,6 +47,10 @@ EXPECT = {
         "ignore_nan": WRONG_RESULT,
         "last_tie": WRONG_RESULT,
         "aligned_only": WRONG_RESULT,
+        # Rebuilds its pointer from a 16-byte boundary and whole elements,
+        # right wherever x is a multiple of 4. Caught only by the `odd`
+        # arrangement, which starts a buffer of 4-byte elements at an odd byte.
+        "element_aligned": WRONG_RESULT,
         # Takes the last of tied maxima from 1,048,576 elements on. Caught
         # only if a class other than `random` and the first positional one
         # is tried above LARGE_MIN_N, which the rotation of classes does.

@@ -163,6 +163,7 @@ Only the first failure is shown. The case line says how the input was built:
   - `end`: the buffer ends exactly at an inaccessible page.
   - `start`: the buffer starts exactly after one.
   - `mid1` to `mid3`: deliberately misaligned.
+  - `odd`: the buffer starts at an odd byte, so no element is aligned to its size, as in a NumPy view at an odd byte offset. It ends one byte before an inaccessible page.
 - `x=nan_at@1` means argument `x` is random data with a NaN at index 1. Other value classes are named the same way (`max_at`, `neg_zero_at`, `ties`, `denormal`, `all_true`, and so on); see `judge/cases.py`.
 - `x=edges` means the elements of `x` lie on, or up to four floating-point steps from, the values where the scalars change the answer: a histogram's bin edges, `clip`'s bounds. The spec declares which values those are.
 - `x=exact_sum` is whole numbers whose every sum is exact, so any order of additions gives NumPy's bits. A kernel that has a tolerance is compared exactly on it when its spec says so (`exact_on`), at every size.
