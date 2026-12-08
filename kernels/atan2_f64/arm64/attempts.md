@@ -28,6 +28,13 @@ The kernel must give the bits of macOS's C library `atan2`, which NumPy's loop c
 - **Kept:** yes
 - **Notes:** the loop is bound by latency as much as by the vector units: a shorter chain helps although the instruction count grew by two (constants loaded).
 
+## 4. Three instructions fewer per vector before the rotations
+
+- **Idea:** `hi` and `lo` start as `pi` or 0 by an `and` of `x`'s sign mask with `pi`'s halves, loaded as whole vectors, instead of an `and` with 1.0 and two `fmul`. The tie is `fcmeq` of `|y|` and `|x|`, which is false for a NaN, so the separate test for a NaN `|y|` and its `orr` go: a NaN in either argument makes `u` a NaN, whose bits are outside the range the vector path takes, and a tie can no longer hide it. `fcmeq` raises invalid only for a signalling NaN, as `fmax` beside it already does, and such a vector goes to the scalar routine, which raises the library's flags itself. 241 instructions for four elements.
+- **check:** pass, 62,419 cases.
+- **compare:** significantly faster: 1.03x [1.00 – 1.06] at load 82, then 1.016x [1.013 – 1.018] at load 39 to 56; 1.01x to 1.02x at every size.
+- **Kept:** yes
+
 ## What to try next
 
 - **Two vectors per iteration.** One iteration is a long chain: two divisions, the double-double polynomial, the final sums. Interleaving two independent vectors would let one's divisions overlap the other's polynomial. This is what would make the kernel faster than the library on data whose branches the library predicts, such as `particle_filter`'s bearings, where both take about 7 ns an element.
