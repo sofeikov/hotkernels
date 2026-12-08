@@ -60,6 +60,9 @@ UNPREPARED_ARRANGEMENTS = ARRANGEMENTS[:2]
 
 # How many extra cases are generated from a new seed on every run.
 FRESH_CASE_COUNT = 400
+# How many scalar sets a spec's `draw_scalars` draws from that seed on every
+# run. Each gets the thinner sweep of a listed set, so each costs as much.
+DRAWN_SET_COUNT = 4
 # Most fresh cases are small; a share of them are larger.
 FRESH_SMALL_MAX_N = 300
 FRESH_LARGE_MAX_N = 5000
@@ -865,8 +868,8 @@ def _drawn_cases(k: Kernel, n: int, seed: int, scalars: str, thin: bool) -> Iter
                         {source.name: (cls, 0), a.name: (drawn_class(a), 0)})
 
 
-def fixed_cases(k: Kernel, seed: int = 1) -> Iterator[Case]:
-    """Yield the fixed set of cases, identical on every run.
+def fixed_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = ()) -> Iterator[Case]:
+    """Yield the fixed set of cases, identical on every run, and the sweeps of a run's drawn scalar sets.
 
     For each size and each input argument, every value class is tried while the
     other arguments hold random data. Kernels with two inputs also get every
@@ -883,8 +886,22 @@ def fixed_cases(k: Kernel, seed: int = 1) -> Iterator[Case]:
     at every index a second time. Above LARGE_MIN_N, where each argument keeps
     its first class only, the classes of the spec's `exact_on` are kept too.
 
+    The scalar sets the run drew (`drawn`) get the thinner sweep as well,
+    after the listed sets of each size. Their cases share the listed sets'
+    seed of data, so the arrays of a size serve them too; only their scalar
+    values are new.
+
     The cases come size by size, every scalar set of one size before the next
     size, so that the arrays of a size are generated once and shared.
+
+    Args:
+        k: The kernel's spec.
+        seed: Seed of the cases' random data.
+        drawn: Names of the scalar sets drawn for this run, from
+            `Kernel.drawn_set_names`. Empty for the fixed cases alone.
+
+    Returns:
+        An iterator over the cases.
 
     Raises:
         ValueError: A class of the spec's `exact_on` is not a plain value
@@ -893,7 +910,7 @@ def fixed_cases(k: Kernel, seed: int = 1) -> Iterator[Case]:
     check_exact_classes(k)
     ins = k.ins
     for n in sizes(k.min_n, k.check_max_n):
-        for scalars in k.scalar_set_names:
+        for scalars in [*k.scalar_set_names, *drawn]:
             thin = scalars != DEFAULT_SCALARS
             if thin and n > LARGE_MIN_N and n % 2 == 0:
                 # Large sizes come in threes: a power of two, one less and one
@@ -962,11 +979,11 @@ def _small_input_cases(k: Kernel, n: int, seed: int, scalars: str) -> Iterator[C
             emitted += 1
 
 
-def large_cases(k: Kernel, seed: int = 1) -> Iterator[Case]:
+def large_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = ()) -> Iterator[Case]:
     """Yield the compared cases above `check_max_n` of a spec with `large_checks`.
 
     At each size of `large_sizes`, in every scalar set, the default one
-    included, the thin sweep a further scalar set gets at that size: up to
+    and the run's drawn ones included, the thin sweep a further scalar set gets at that size: up to
     LARGE_MIN_N every value class with one memory arrangement per case and
     three indices per positional class; above it each input's `random`
     class and any class of the spec's `exact_on`, with the other inputs
@@ -980,13 +997,17 @@ def large_cases(k: Kernel, seed: int = 1) -> Iterator[Case]:
     Args:
         k: The kernel's spec.
         seed: Seed of the cases' random data.
+        drawn: Names of the scalar sets drawn for this run (`drawn_set_names`).
+            A large-array path takes the scalars as the small one does, so a
+            combination that only a draw reaches is compared there too. They
+            are never timed, so they get the thin sweep alone.
 
     Returns:
         An iterator over the cases, size by size, every scalar set of one size
         before the next size; empty for a spec without `large_checks`.
     """
     for n in large_sizes(k):
-        for scalars in k.scalar_set_names:
+        for scalars in [*k.scalar_set_names, *drawn]:
             sweeps = [_single_argument_cases(k, n, seed, scalars, thin=True),
                       _drawn_cases(k, n, seed, scalars, thin=True)]
             if scalars in k.timed_scalar_sets:
@@ -1024,14 +1045,25 @@ def _sized_by_scalar(k: Kernel) -> bool:
     return any(isinstance(a.len, str) and a.len != SIZE_N for a in k.ins)
 
 
-def fresh_cases(k: Kernel, seed: int, count: int = FRESH_CASE_COUNT) -> Iterator[Case]:
+def fresh_cases(k: Kernel, seed: int, count: int = FRESH_CASE_COUNT,
+                drawn: list[str] | tuple[str, ...] = ()) -> Iterator[Case]:
     """Yield random cases from a seed that changes on every run.
 
     These stop a kernel from passing merely by fitting the fixed cases. Each
-    one draws its scalar set at random from all the kernel has.
+    one draws its scalar set at random from all the kernel has: the listed
+    ones and those drawn for the run.
+
+    Args:
+        k: The kernel's spec.
+        seed: The run's fresh seed, which the cases' data is made from.
+        count: How many cases to yield.
+        drawn: Names of the scalar sets drawn for this run.
+
+    Returns:
+        An iterator over the cases.
     """
     rng = np.random.default_rng(seed)
-    scalar_sets = k.scalar_set_names
+    scalar_sets = [*k.scalar_set_names, *drawn]
     # An input sized by a scalar needs the scalar set before its value class
     # can be drawn. Every other kernel draws the set last, as it always did,
     # so its fresh cases are the ones the same seed always gave.
@@ -1080,10 +1112,11 @@ def unprepared_sizes(min_n: int) -> list[int]:
     return sorted(s for s in out if s >= min_n)
 
 
-def unprepared_cases(k: Kernel, seed: int = 1) -> Iterator[Case]:
+def unprepared_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = ()) -> Iterator[Case]:
     """Yield the cases in which an input declared `unprepared` skips its `prepare`.
 
-    For each size of `unprepared_sizes`, each scalar set and each such
+    For each size of `unprepared_sizes`, each scalar set (the drawn ones of
+    the run included) and each such
     argument: every plain value class of the argument, or only the first
     above LARGE_MIN_N, each once with the other arguments random and once
     with every argument that draws from it taking its drawn class, so that
@@ -1095,6 +1128,8 @@ def unprepared_cases(k: Kernel, seed: int = 1) -> Iterator[Case]:
     Args:
         k: The kernel's spec.
         seed: Seed of the cases' random data.
+        drawn: Names of the scalar sets drawn for this run, tried after the
+            listed ones at each size.
 
     Returns:
         An iterator over the cases; empty for a kernel with no unprepared input.
@@ -1103,7 +1138,7 @@ def unprepared_cases(k: Kernel, seed: int = 1) -> Iterator[Case]:
     if not raw:
         return
     for n in unprepared_sizes(k.min_n):
-        for scalars in k.scalar_set_names:
+        for scalars in [*k.scalar_set_names, *drawn]:
             emitted = 0
             for a in raw:
                 plain = [cls for cls in arg_classes(a)[0] if cls != drawn_class(a)]

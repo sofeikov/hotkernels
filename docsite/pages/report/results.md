@@ -105,7 +105,7 @@ Identical results, but unselected elements in dense regions are stored back with
 
 ### Scalar arguments: verified for the values listed, and no others
 
-`clip` is checked with twelve pairs of bounds; `histogram` with sixteen bin counts and ranges; masked assignment with six values. The judge has value classes for arrays and none for scalars. A combination nobody listed is untested.
+`clip` is checked with twelve pairs of bounds; `histogram` with sixteen bin counts and ranges; masked assignment with six values. Beside them every run draws four more combinations at random, from the ordinary to the extremes of each scalar's type. The judge has value classes for arrays and none for scalars, so a combination nobody listed is tried only when a run draws it, or one near enough.
 
 ## What the judge does not see
 
@@ -113,7 +113,7 @@ The judge is the reason any of this can be trusted, so its blind spots are the m
 
 | Blind spot | What it hid, or could hide |
 |---|---|
-| **Scalar combinations nobody listed** | The `clip` reference disagreeing with NumPy for reversed bounds; `clip`'s dependence on its bounds; the `histogram` overflow bug at the top of the float64 range, which no listed range was near |
+| **Scalar combinations nobody listed** | The `clip` reference disagreeing with NumPy for reversed bounds; `clip`'s dependence on its bounds; the `histogram` overflow bug at the top of the float64 range, which no listed range was near. Every run now draws four combinations inside each kernel's domain, so a combination like that is found over runs, though not on each; one outside the domain the spec's draw knows of, such as reversed bounds, is still not tried |
 | **A kernel's own thresholds** | The judge places data on a histogram's bin edges and next to them, but not at the distance from an edge where the `histogram` kernel's fast path starts checking; that evidence comes from separate differential tests |
 | **One input per size from 4,096 elements up** | A branch predictor memorises a repeated input, so branchy code looks faster than it is up to about 16,384 elements. This understates the masked-assignment kernel at those sizes, and hides the mask kernels' own mispredictions |
 | **Densities and distributions between the ones timed** | The mask kernels near 10% density; `bincount` on all-equal bytes, which runs at 2.1 ns per byte below 8,192 elements |

@@ -20,8 +20,9 @@ binding takes with one correctly rounded `sqrt`. For a float64 array
    quiet NaN `np.nan` (NumPy then warns "Degrees of freedom <= 0").
 
 The zeros are added in place of the NaNs in both sums: they are part of the
-order. The judge gives `ddof` as values from -1 to more than any count it
-makes; `count - ddof` never overflows for those.
+order. The judge gives `ddof` the values from -1 to more than any count it
+makes in its scalar sets, and draws others of either sign up to 2**32 in
+magnitude, all the binding passes; `count - ddof` never overflows for those.
 
 Every input is in the domain. No NaN of the input reaches an operation, so
 every NaN the arithmetic makes is the processor's default NaN, made as
@@ -37,6 +38,7 @@ import warnings
 
 import numpy as np
 
+from judge.draws import signed_log_uniform_int
 from judge.spec import In, Kernel, Scalar, ScalarSet, Size
 
 # The value classes pick from tables with the default random array. Scaled by
@@ -131,6 +133,23 @@ def oracle(x, ddof):
         return np.nanvar(x, ddof=int(ddof))
 
 
+# The values of ddof a drawn set takes: the binding passes those up to 2**32 in
+# magnitude, for which `count - ddof` is exact in int64 and in a double.
+DRAWN_DDOF = (-(2**32), 2**32)
+
+
+def draw_scalars(rng):
+    """Draw a ddof at random, by scale and of either sign, up to DRAWN_DDOF in magnitude.
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"ddof": delta degrees of freedom}.
+    """
+    return {"ddof": signed_log_uniform_int(rng, *DRAWN_DDOF)}
+
+
 KERNEL = Kernel(
     name="nanvar_f64",
     returns="f64",
@@ -138,4 +157,5 @@ KERNEL = Kernel(
     oracle=oracle,
     min_n=1,
     scalar_sets=scalar_sets(),
+    draw_scalars=draw_scalars,
 )

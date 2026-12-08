@@ -5,11 +5,17 @@ representable, which exercises NumPy's rule for values that fall on or near a
 bin edge. SCALAR_SETS adds other bin counts and ranges, which the judge checks
 but does not time. In each of them the judge also places data on every bin edge
 and a few steps either side of it (`x=edges`), where a histogram goes wrong.
+On every run the judge also draws a few bin counts and ranges at random
+(`draw_scalars`), from the ordinary to the ends of float64, and checks those.
 
 The kernel is defined for a finite range with lo < hi and at least one bin.
+The binding sends it nothing else, and of that only a range whose width
+`hi - lo` is finite and whose bin edges, as NumPy computes them, are strictly
+increasing: NumPy raises on the rest. The drawn sets keep to that.
 """
 import numpy as np
 
+from judge.draws import float_range, log_uniform_int
 from judge.spec import In, Kernel, Out, Scalar, ScalarSet, Size
 
 BINS = 50
@@ -74,6 +80,34 @@ def bin_edges(nbins, lo, hi):
     return np.histogram_bin_edges(np.empty(0), bins=nbins, range=(lo, hi))
 
 
+# Bin counts a drawn set takes, by scale: from one to more than any listed set has.
+DRAWN_BINS = (1, 10_000)
+
+
+def draw_scalars(rng):
+    """Draw a bin count and a range at random, inside the domain the binding sends.
+
+    The range is any of `float_range`'s kinds: ordinary, anywhere, at the top
+    or bottom of float64, across zero up to half the largest value, among
+    the denormals, or a few steps wide. A bin count whose edges would not be
+    strictly increasing in that range is halved until they are; one bin
+    always is.
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"nbins": count, "lo": lower end, "hi": upper end}.
+    """
+    lo, hi = float_range(rng, np.float64)
+    nbins = log_uniform_int(rng, *DRAWN_BINS)
+    # The edges as np.histogram makes them, which raises where they are not
+    # strictly increasing; the binding tests them the same way.
+    while nbins > 1 and not (np.diff(np.linspace(lo, hi, nbins + 1)) > 0).all():
+        nbins //= 2
+    return {"nbins": nbins, "lo": lo, "hi": hi}
+
+
 KERNEL = Kernel(
     name="histogram_f64",
     returns="void",
@@ -87,4 +121,5 @@ KERNEL = Kernel(
     ],
     oracle=oracle,
     scalar_sets=SCALAR_SETS,
+    draw_scalars=draw_scalars,
 )

@@ -29,6 +29,7 @@ a sparse and a dense share of True.
 """
 import numpy as np
 
+from judge.draws import log_uniform_int
 from judge.spec import USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size, Times
 
 # Row width in the default scalar set: the matrices the kernel was asked for
@@ -109,6 +110,23 @@ def _filled(share):
     return make
 
 
+# Row widths a drawn set takes, by scale: from one to far more than any array
+# the judge makes, where every element is in row 0.
+DRAWN_WIDTH = (1, 2**40)
+
+
+def draw_scalars(rng):
+    """Draw a row width at random, by scale from one to DRAWN_WIDTH[1].
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"width": width}.
+    """
+    return {"width": log_uniform_int(rng, *DRAWN_WIDTH)}
+
+
 KERNEL = Kernel(
     name="nonzero_2d_bool",
     returns="usize",  # number of int64 written: two per True element
@@ -123,4 +141,5 @@ KERNEL = Kernel(
     numpy=numpy_call,
     scalar_sets=_scalar_sets(),
     distributions={"sparse": _filled(SPARSE_SHARE), "dense": _filled(DENSE_SHARE)},
+    draw_scalars=draw_scalars,
 )

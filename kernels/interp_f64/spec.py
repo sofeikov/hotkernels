@@ -1,6 +1,7 @@
 """Linear interpolation: `np.interp(x, xp, fp)` for n sample points and any number of queries."""
 import numpy as np
 
+from judge.draws import log_uniform_int
 from judge.spec import In, Kernel, Out, Scalar, ScalarSet, Size
 
 # One past a power of two, so the block boundary just below it is still tested.
@@ -47,6 +48,22 @@ def _without_nan(values):
     return np.where(np.isnan(values), 0.0, values)
 
 
+# Query counts a drawn set takes, by scale: none to five times the timed set's.
+DRAWN_QUERIES = (0, 5000)
+
+
+def draw_scalars(rng):
+    """Draw a number of queries at random, by scale from none to DRAWN_QUERIES[1].
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"queries": count}.
+    """
+    return {"queries": log_uniform_int(rng, *DRAWN_QUERIES)}
+
+
 KERNEL = Kernel(
     name="interp_f64",
     returns="void",
@@ -80,4 +97,5 @@ KERNEL = Kernel(
     large_checks=True,
     scalar_sets=[ScalarSet(name, {"queries": count}) for name, count in BOUNDARY_QUERIES.items()]
     + [ScalarSet("many", {"queries": MANY_QUERIES}, timed=True)],
+    draw_scalars=draw_scalars,
 )

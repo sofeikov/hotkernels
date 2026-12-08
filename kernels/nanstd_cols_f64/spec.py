@@ -25,6 +25,7 @@ against that architecture's bottleneck. See docs/bottleneck-design.md.
 import numpy as np
 from numpy.lib.stride_tricks import as_strided
 
+from judge.draws import matrix_layout, signed_log_uniform_int
 from judge.spec import USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size
 
 # Bytes of one element.
@@ -107,6 +108,26 @@ def numpy_call(a, cols, step, ddof):
     return np.empty(0) if view is None else np.nanstd(view, axis=0, ddof=ddof)
 
 
+# The widest row a drawn set takes: the width is also the number of results,
+# so it stays a size a table can be.
+DRAWN_MAX_COLS = 4096
+# The values of ddof a drawn set takes: any C int, which is what bottleneck
+# accepts, by scale and of either sign.
+DRAWN_DDOF = (-(2**31), 2**31 - 1)
+
+
+def draw_scalars(rng):
+    """Draw a width, a row step and a ddof at random: rows that touch, with gaps, overlapping, or one row only.
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"cols": width, "step": row step, "ddof": delta degrees of freedom}.
+    """
+    return matrix_layout(rng, DRAWN_MAX_COLS) | {"ddof": signed_log_uniform_int(rng, *DRAWN_DDOF)}
+
+
 KERNEL = Kernel(
     name="nanstd_cols_f64",
     returns="usize",  # cols when there is a row, else 0: the results written
@@ -121,4 +142,5 @@ KERNEL = Kernel(
     oracle=oracle,
     numpy=numpy_call,
     scalar_sets=scalar_sets(),
+    draw_scalars=draw_scalars,
 )

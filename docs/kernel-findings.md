@@ -36,7 +36,7 @@ The kernels exist for two architectures: ARM64, and x86-64 on Linux, written aft
 - **Three kernels are a different algorithm, not NumPy's loop made faster:** `argsort_f64`, `argsort_i64` and `argsort_u64`, a stable `argsort` by radix sort where NumPy merges. They ship as C: 13x to 18x faster than NumPy at a million elements on keys that differ in all their bits, 65x to 78x on small integers. A merge sort in C only ties NumPy, and the one hot loop of the radix sort, written by hand, tied the compiler's. See [Stable `argsort`](#stable-argsort).
 - **The survey's prediction for the "C kernels" was wrong.** It expected assembly to tie the compiler on `clip`, `astype`, `np.sum` on `uint8` and `count_nonzero`, because clang vectorises those loops. Tried, assembly beat the C on five of the six: by 5.9x on `sum_u8`, by 1.3x to 1.4x on the counts, and by 1.36x to 1.38x on `clip` for bounds that allow its fast path. A vectorised loop is not necessarily a good one.
 - **Three results are narrower than their headline number.** `isin_i64` is fast only for test values that lie close together, and the two `clip` kernels only for some bounds and, with a lower bound of zero, only for data without negative zeros. Each is set out below.
-- **The judge has blind spots that mattered.** It tested one value per scalar argument and, from 4,096 elements up, repeats one input per size. Both hid things that were found by other means. The first is now closed: a spec lists several combinations of scalar values, and the `clip`, `histogram` and masked-assignment kernels are checked with them.
+- **The judge has blind spots that mattered.** It tested one value per scalar argument and, from 4,096 elements up, repeats one input per size. Both hid things that were found by other means. The first is now closed: a spec lists several combinations of scalar values, and draws four more at random on every run, and every kernel with scalars is checked with both.
 
 | Kernel | Input | vs naive C | at 16 | at 4,096 | at 1,048,576 | at 16,777,216 | vs NumPy | at 1,048,576 |
 |---|---|---|---|---|---|---|---|---|
@@ -1211,6 +1211,7 @@ Decided since the first version of this document:
 
 - **`histogram_f64` takes the faster path.** 1.30x more, relying on an error-bound proof instead of performing NumPy's corrections on every element. It was adopted once the judge could test other bin counts and ranges. *ARM64. The proof is rechecked before an x86-64 kernel relies on it.*
 - **The judge has scalar sets.** Several combinations of scalar values per spec, checked on kernel and reference alike and optionally timed. *Every architecture.*
+- **The judge draws scalar sets at random as well.** Four combinations a run, inside each kernel's domain, checked as the listed ones are and never timed ([judge design](judge-design.md#drawn-scalar-sets)). *Every architecture.*
 - **`clip` has a path for a zero lower bound**, timed by the judge on data with and without negative zeros. *ARM64.*
 
 Still open:

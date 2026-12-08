@@ -5,6 +5,7 @@ NaN sorts after everything and equals itself, and -0.0 equals 0.0.
 """
 import numpy as np
 
+from judge.draws import log_uniform_int
 from judge.spec import In, Kernel, Out, Scalar, ScalarSet, Size
 
 # Needles in the default scalar set: one full group of the widest path that
@@ -34,6 +35,22 @@ def oracle(a, v, needles):
     return np.searchsorted(a, v)
 
 
+# Needle counts a drawn set takes, by scale: none to five times the timed set's.
+DRAWN_NEEDLES = (0, 5000)
+
+
+def draw_scalars(rng):
+    """Draw a number of needles at random, by scale from none to DRAWN_NEEDLES[1].
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"needles": count}.
+    """
+    return {"needles": log_uniform_int(rng, *DRAWN_NEEDLES)}
+
+
 KERNEL = Kernel(
     name="searchsorted_f32",
     returns="void",
@@ -57,4 +74,5 @@ KERNEL = Kernel(
     oracle=oracle,
     scalar_sets=[ScalarSet(name, {"needles": count}) for name, count in BOUNDARY_NEEDLES.items()]
     + [ScalarSet("many", {"needles": MANY_NEEDLES}, timed=True)],
+    draw_scalars=draw_scalars,
 )

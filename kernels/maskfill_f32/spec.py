@@ -4,9 +4,12 @@ Every mask byte is 0 or 1. NumPy takes any non-zero byte of a boolean array
 as True; a caller that may hold other bytes checks for them before the call,
 and the binding sends such a mask to NumPy.
 
-The judge checks the values in SCALAR_SETS as well as the default one, and times
-the default.
+The judge checks the values in SCALAR_SETS as well as the default one, and a
+few it draws at random on every run (`draw_scalars`), and times the default.
 """
+import numpy as np
+
+from judge.draws import any_float
 from judge.spec import In, InOut, Kernel, Scalar, ScalarSet, Size
 
 VALUE = 0.0
@@ -25,6 +28,18 @@ SCALAR_SETS = [
 # Share of mask elements that are True in each timing distribution.
 HALF_SELECTED = 0.5
 FEW_SELECTED = 0.05
+
+
+def draw_scalars(rng):
+    """Draw a value to assign at random: any f32, of every magnitude, or a special one, `np.nan` included.
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"value": value}, exact in f32.
+    """
+    return {"value": any_float(rng, np.float32, nan=True)}
 
 
 def oracle(x, mask, value):
@@ -54,5 +69,6 @@ KERNEL = Kernel(
     oracle=oracle,
     numpy=assign,
     scalar_sets=SCALAR_SETS,
+    draw_scalars=draw_scalars,
     distributions={"half_selected": _masked(HALF_SELECTED), "few_selected": _masked(FEW_SELECTED)},
 )

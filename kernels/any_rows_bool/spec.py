@@ -13,6 +13,7 @@ The judge sweeps `n` for each width in SCALAR_SETS, so no rows, one row and a
 partial last row are covered at every width. It times the default width and
 the sets marked `timed`.
 """
+from judge.draws import log_uniform_int
 from judge.spec import USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size
 
 # Row width in the default scalar set: the shape the kernel was asked for, and
@@ -71,6 +72,23 @@ def _filled(share):
     return make
 
 
+# Row widths a drawn set takes, by scale: from one to far more than any array
+# the judge makes, where there are no rows.
+DRAWN_COLS = (1, 2**40)
+
+
+def draw_scalars(rng):
+    """Draw a row width at random, by scale from one to DRAWN_COLS[1].
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"cols": width}.
+    """
+    return {"cols": log_uniform_int(rng, *DRAWN_COLS)}
+
+
 KERNEL = Kernel(
     name="any_rows_bool",
     returns="usize",  # number of rows, which is the number of results written
@@ -83,4 +101,5 @@ KERNEL = Kernel(
     oracle=oracle,
     scalar_sets=_scalar_sets(),
     distributions={"sparse": _filled(SPARSE_SHARE), "dense": _filled(DENSE_SHARE)},
+    draw_scalars=draw_scalars,
 )

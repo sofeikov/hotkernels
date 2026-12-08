@@ -25,13 +25,14 @@ import numpy as np
 from . import bench as B
 from . import placement as P
 from .build import ARCH, ARM64, X86_64
-from .cases import (EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, RANDOM, TIE_DISTINCT_VALUES, build_inputs,
-                    fixed_cases, large_cases, large_sizes, make, repeated_class, sizes, unprepared_cases,
-                    unprepared_sizes)
+from .cases import (DRAWN_SET_COUNT, EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, RANDOM,
+                    TIE_DISTINCT_VALUES, Case, build_inputs, fixed_cases, large_cases, large_sizes, make,
+                    repeated_class, sizes, unprepared_cases, unprepared_sizes)
 from .check import KERNEL, LINT, NAIVE, CheckResult, build_all, check
+from .draws import float_range, log_uniform_int
 from .render import render
 from .spec import (EDGES_CLASS, USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size, Times, drawn_class,
-                   element_count, load_spec, np_dtype)
+                   element_count, load_spec, np_dtype, parse_drawn_set)
 from .worker import CALLING_CONVENTION, MEMORY_SAFETY, WRONG_RESULT
 
 log = logging.getLogger(__name__)
@@ -88,6 +89,14 @@ EXPECT = {
         "drops_element": WRONG_RESULT,
     },
 }
+# A broken variant caught only by a scalar set the spec does not list: it clears
+# at most 32 buckets of `tally_u8`'s table, which is right for every listed
+# bucket count and wrong for the larger ones its `draw_scalars` gives. Its step
+# also reruns the failing case with `--case` and expects the same failure, so
+# it is not in EXPECT.
+DRAWN_SETS_KERNEL, DRAWN_SETS_VARIANT = "tally_u8", "clears_32_buckets"
+# The seed the drawn sets are inspected with, without running a kernel.
+_DRAWN_SETS_SEED = 418
 # Broken variants that exist for one architecture only, because the rule they
 # break does: architecture -> fixture kernel -> variant -> failure category.
 _ARCH_EXPECT = {
@@ -136,6 +145,10 @@ _EXACT_SUM_SEED = 1
 _EDGES_BINS, _EDGES_LO, _EDGES_HI = 50, -3.0, 3.0
 _EDGES_MAX_N = 4097
 _FLOAT64_MAX = float(np.finfo(np.float64).max)
+# Bin counts the probe's drawn sets take, by scale.
+_EDGES_DRAWN_BINS = (1, 10_000)
+# The seed of the drawn sets the `edges` class is inspected in.
+_EDGES_DRAWN_SEED = 11
 _EDGES_SETS = [
     ScalarSet("one_bin", {"nbins": 1}),
     ScalarSet("prime_bins", {"nbins": 997, "lo": -2.5, "hi": 3.5}),
@@ -199,6 +212,37 @@ def _broken_outcome(name: str, variant: str, expected: str) -> Outcome:
     if caught_correctly:
         return Outcome(label, True, f"caught as {_describe_failure(result)}")
     return Outcome(label, False, f"caught as {_describe_failure(result)}, expected {expected}")
+
+
+def _drawn_sets_outcomes(name: str, variant: str) -> list[Outcome]:
+    """Check that a variant wrong only outside the listed scalar sets is caught in a drawn one, and reruns.
+
+    Args:
+        name: The fixture kernel, whose spec has `draw_scalars`.
+        variant: A broken variant that is right for every listed scalar set.
+
+    Returns:
+        Two outcomes: whether the check caught the variant as a wrong
+        result in a drawn scalar set, and whether `--case` with the failing
+        case's description gave the same failure again.
+    """
+    label = f"{name}/{variant}"
+    asm, tag = _variant_path(name, variant), f"broken-{variant}"
+    result = check(FIXTURES / name, asm=asm, tag=tag)
+    if result.ok:
+        return [Outcome(label, False, f"was NOT caught (expected: {WRONG_RESULT} in a drawn scalar set)"),
+                Outcome(f"{label} (--case)", False, "nothing to rerun")]
+    f = result.failure
+    drawn = parse_drawn_set(Case.parse(f.case).scalars) is not None if f.case else False
+    caught = f.category == WRONG_RESULT and f.who == KERNEL and drawn
+    first = Outcome(label, caught, f"caught as {_describe_failure(result)} [{f.case}]" if caught
+                    else f"caught as {_describe_failure(result)} [{f.case}], expected {WRONG_RESULT} in a drawn set")
+    again = check(FIXTURES / name, asm=asm, tag=tag, case=f.case).failure
+    same = again is not None and (again.category, again.message, again.details, again.case) == (
+        f.category, f.message, f.details, f.case)
+    rerun = Outcome(f"{label} (--case)", same, "the drawn case fails again, identically" if same
+                    else f"rerun gave {again.category + ': ' + again.message if again else 'a pass'}")
+    return [first, rerun]
 
 
 def _slow_outcomes(speed: bool) -> Iterator[Outcome]:
@@ -397,6 +441,98 @@ def _exact_sum_outcomes() -> Iterator[Outcome]:
                   found[0] if found else "whole, nonzero, every sum exact, at every size")
 
 
+def _draw_spec(draw, **fields) -> Kernel:
+    """Build a spec with one bucket count that sizes its output, drawn by `draw`.
+
+    Args:
+        draw: The spec's `draw_scalars`, valid or not.
+        **fields: Further fields of the spec, such as `check_max_n` and
+            `large_checks`.
+
+    Returns:
+        The spec, if the format accepts it.
+
+    Raises:
+        ValueError: The format rejects the function or what it draws.
+    """
+    return Kernel(
+        name="draw_probe",
+        returns="void",
+        args=[In("x", "u8"), Out("counts", "i64", capacity="nbuckets"), Size("n"), Scalar("nbuckets", "usize", 1)],
+        oracle=lambda x, nbuckets: np.zeros(nbuckets, np.int64),
+        draw_scalars=draw,
+        **fields,
+    )
+
+
+# The probe spec with `large_checks`: its bucket counts, drawn log-uniformly
+# between these, and its `check_max_n`, below which only the fixed cases run.
+_LARGE_PROBE_BUCKETS = (1, 64)
+_LARGE_PROBE_MAX_N = 1025
+
+# Functions that draw outside what the judge can pass, by what is wrong with
+# them: each must make the spec format refuse the spec.
+_BAD_DRAWS = {
+    "an unknown scalar": lambda rng: {"nbins": 3},
+    "a negative count": lambda rng: {"nbuckets": -1},
+    "a fraction": lambda rng: {"nbuckets": 2.5},
+    "not a function": 5,
+}
+
+
+def _missing_drawn_sweeps(name: str, seed: int) -> list[str]:
+    """Find where a fixture's drawn scalar sets fall short of what the judge promises for them.
+
+    The sets drawn from one seed must come out the same from a spec loaded
+    afresh, which is what lets `--case` rerun one; two seeds must draw
+    different sets; and at every size of the thinner sweep, every drawn set
+    must have cases, above `check_max_n` too in a spec with `large_checks`.
+
+    Args:
+        name: A fixture kernel whose spec has `draw_scalars`.
+        seed: The fresh seed to draw with.
+
+    Returns:
+        One description per shortfall; empty when there is none.
+    """
+    k, again = load_spec(FIXTURES / name), load_spec(FIXTURES / name)
+    drawn = k.drawn_set_names(seed, DRAWN_SET_COUNT)
+    found = []
+    if [k.scalar_values(s) for s in drawn] != [again.scalar_values(s) for s in drawn]:
+        found.append("a drawn set gives other values when its spec is loaded again")
+    other = k.drawn_set_names(seed + 1, DRAWN_SET_COUNT)
+    if [k.scalar_values(s) for s in drawn] == [k.scalar_values(s) for s in other]:
+        found.append("two seeds draw the same sets")
+    swept = {(c.n, c.scalars) for c in fixed_cases(k, drawn=drawn)}
+    # The thinner sweep leaves out the powers of two above LARGE_MIN_N, as for a listed set.
+    thin = [n for n in sizes(k.min_n, k.check_max_n) if n <= LARGE_MIN_N or n % 2]
+    found += [f"no case at n={n:,}, scalars={s}" for n in thin for s in drawn if (n, s) not in swept]
+    # A spec with `large_checks` compares its drawn sets above the cap as well.
+    large = _draw_spec(lambda rng: {"nbuckets": log_uniform_int(rng, *_LARGE_PROBE_BUCKETS)},
+                       check_max_n=_LARGE_PROBE_MAX_N, large_checks=True)
+    drawn = large.drawn_set_names(seed, DRAWN_SET_COUNT)
+    swept = {(c.n, c.scalars) for c in large_cases(large, drawn=drawn)}
+    found += [f"no large case at n={n:,}, scalars={s}" for n in large_sizes(large) for s in drawn
+              if (n, s) not in swept]
+    return found
+
+
+def _draw_format_outcomes() -> Iterator[Outcome]:
+    """Check that drawn scalar sets are reproducible and swept, and that a bad `draw_scalars` is refused."""
+    found = _missing_drawn_sweeps(DRAWN_SETS_KERNEL, _DRAWN_SETS_SEED)
+    yield Outcome(f"{DRAWN_SETS_KERNEL} (drawn sets)", not found,
+                  found[0] if found else "the same from their names, new per seed, swept at every size, large ones included")
+    accepted = []
+    for what, draw in _BAD_DRAWS.items():
+        try:
+            _draw_spec(draw)
+        except ValueError:
+            continue
+        accepted.append(what)
+    yield Outcome("draw_scalars (bad draws)", not accepted,
+                  f"accepted {accepted[0]}" if accepted else "a draw the judge cannot pass is refused when the spec loads")
+
+
 def _histogram_edges(nbins, lo, hi) -> np.ndarray:
     """The bin edges NumPy computes for a histogram: the `edges` of the probe spec.
 
@@ -411,8 +547,25 @@ def _histogram_edges(nbins, lo, hi) -> np.ndarray:
     return np.histogram_bin_edges(np.empty(0), bins=nbins, range=(lo, hi))
 
 
+def _draw_histogram(rng) -> dict:
+    """Draw a bin count and a range for the probe spec, as `histogram_f64`'s spec draws them.
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"nbins": count, "lo": lower end, "hi": upper end}: a finite range of
+        any of `float_range`'s kinds, with edges strictly increasing.
+    """
+    lo, hi = float_range(rng, np.float64)
+    nbins = log_uniform_int(rng, *_EDGES_DRAWN_BINS)
+    while nbins > 1 and not (np.diff(np.linspace(lo, hi, nbins + 1)) > 0).all():
+        nbins //= 2
+    return {"nbins": nbins, "lo": lo, "hi": hi}
+
+
 def _edges_spec() -> Kernel:
-    """Build the spec the `edges` class is inspected on: a histogram with edges declared."""
+    """Build the spec the `edges` class is inspected on: a histogram with edges declared, and drawn sets."""
     return Kernel(
         name="edges_probe",
         returns="void",
@@ -421,6 +574,7 @@ def _edges_spec() -> Kernel:
         oracle=lambda x, nbins, lo, hi: np.histogram(x, bins=nbins, range=(lo, hi))[0],
         check_max_n=_EDGES_MAX_N,
         scalar_sets=_EDGES_SETS,
+        draw_scalars=_draw_histogram,
     )
 
 
@@ -439,14 +593,29 @@ def _ordered(values: np.ndarray) -> np.ndarray:
     return np.where(bits < 0, -(bits & np.int64(0x7FFFFFFFFFFFFFFF)), bits)
 
 
+def _apart(edges: np.ndarray) -> bool:
+    """Return whether every two edges are more than 2 * EDGE_STEPS floating-point steps apart.
+
+    Args:
+        edges: The edges, ascending, as `_ordered` maps them.
+
+    Returns:
+        True when no value within EDGE_STEPS of one edge is within EDGE_STEPS of another.
+    """
+    return edges.size < 2 or bool(np.diff(edges).min() > 2 * EDGE_STEPS)
+
+
 def _missing_edge_values(k: Kernel) -> list[str]:
     """Find the sizes and scalar sets at which a spec's `edges` class falls short.
 
-    At every size up to LARGE_MIN_N, in every scalar set, there must be a
-    case of the class. Every element of its array must lie within EDGE_STEPS
-    floating-point steps of an edge the scalars give, and from
-    _EDGES_FULL_FROM_N elements the array must hold a value on an edge and
-    values on both sides of one.
+    At every size up to LARGE_MIN_N, in every scalar set, the listed ones and
+    those drawn from _EDGES_DRAWN_SEED, there must be a case of the class.
+    Every element of its array must lie within EDGE_STEPS floating-point
+    steps of an edge the scalars give, and from _EDGES_FULL_FROM_N elements
+    the array must hold a value on an edge, and values on both sides of one
+    where the edges are more than 2 * EDGE_STEPS steps apart. Edges closer
+    than that, as a drawn range a few steps wide gives, leave no value
+    between them that is nearer to neither.
 
     Args:
         k: A spec with one input that has `edges`.
@@ -455,11 +624,12 @@ def _missing_edge_values(k: Kernel) -> list[str]:
         One description per size and scalar set that falls short. Empty when
         nothing does.
     """
-    cases = list(fixed_cases(k))
+    drawn = k.drawn_set_names(_EDGES_DRAWN_SEED, DRAWN_SET_COUNT)
+    cases = list(fixed_cases(k, drawn=drawn))
     a = next(a for a in k.ins if a.edges is not None)
     found = []
     for n in sizes(k.min_n, min(k.check_max_n, LARGE_MIN_N)):
-        for scalars in k.scalar_set_names:
+        for scalars in [*k.scalar_set_names, *drawn]:
             where = f"{a.name} at n={n:,}, scalars={scalars}"
             match = [c for c in cases if c.n == n and c.scalars == scalars and (a.name, EDGES_CLASS, 0) in c.picks]
             if not match:
@@ -471,9 +641,10 @@ def _missing_edge_values(k: Kernel) -> list[str]:
             nearest = offsets[np.arange(len(values)), np.abs(offsets).argmin(axis=1)] if n else offsets
             if (np.abs(nearest) > EDGE_STEPS).any():
                 found.append(f"{where}: a value more than {EDGE_STEPS} steps from every edge")
-            elif n >= _EDGES_FULL_FROM_N and not ((nearest == 0).any() and (nearest < 0).any()
-                                                    and (nearest > 0).any()):
-                found.append(f"{where}: no value on an edge, or none on one side")
+            elif n >= _EDGES_FULL_FROM_N and not (nearest == 0).any():
+                found.append(f"{where}: no value on an edge")
+            elif n >= _EDGES_FULL_FROM_N and _apart(edges) and not ((nearest < 0).any() and (nearest > 0).any()):
+                found.append(f"{where}: no value on one side of an edge")
     return found
 
 
@@ -481,7 +652,8 @@ def _edges_outcomes() -> Iterator[Outcome]:
     """Check that the `edges` class places values on and next to the edges in every scalar set."""
     found = _missing_edge_values(_edges_spec())
     yield Outcome("edges (values)", not found,
-                  found[0] if found else f"within {EDGE_STEPS} steps of an edge, at every size and scalar set")
+                  found[0] if found else f"within {EDGE_STEPS} steps of an edge, at every size and scalar set, "
+                  "drawn ones included")
 
 
 def _times_spec(factor) -> Kernel:
@@ -604,11 +776,14 @@ def _outcomes(speed: bool) -> list[Outcome]:
         spec format and the timing buffers, then the slow variant.
     """
     groups = [_fixture_steps(name, variants) for name, variants in _expected().items()]
+    # The drawn-set variant runs in its fixture's thread, after the others.
+    groups[list(_expected()).index(DRAWN_SETS_KERNEL)].append(
+        partial(_drawn_sets_outcomes, DRAWN_SETS_KERNEL, DRAWN_SETS_VARIANT))
     with ThreadPoolExecutor(max_workers=len(groups)) as pool:
         futures = [pool.submit(_run_steps, steps) for steps in groups]
         # Neither builds a library: they read specs and make inputs.
         unbuilt = [*_drawn_outcomes(), *_unprepared_outcomes(), *_times_outcomes(), *_exact_sum_outcomes(),
-                   *_edges_outcomes()]
+                   *_edges_outcomes(), *_draw_format_outcomes()]
         fixtures = [outcome for future in futures for step in future.result() for outcome in step]
     return fixtures + unbuilt + list(_placement_outcomes()) + _slow(speed)
 
