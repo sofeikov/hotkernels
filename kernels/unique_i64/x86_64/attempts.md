@@ -120,3 +120,18 @@ From Python, `uv run delivery time --only unique` at a load average of 2.4 to 2.
 Two rows are slower than the naive C: 100 evenly spread values at 256 elements, by 6%, and sorted labels at 256 elements, one of each value, by 24% (3% at 1,024). Both are a failed chunk or two before the kernel gives the window up. Spread labels are otherwise a store each, at the speed of the table alone, which is 1.2x to 1.3x over the C from 4,096 elements. A set of two 64-bit words would take 65 to 128 values in about half that time, by attempt 5's arithmetic (six instructions per four elements), but `compare` has no input that would show it, so it was not built.
 
 No `pext`, `pdep`, gather or masked store is used. `prefetcht0` is (attempt 9).
+
+## Under the spec of issue 241
+
+[Issue 241](https://github.com/sofeikov/hotkernels/issues/241) gave `byte_span` two distributions of its own, timed with it alone: `spread`, labels uniform over all 256 values of its range, and `spread_sorted`, the same in ascending order. Both used to be the benchmark of my own above. No attempt was made on the kernel: neither shows a path slower than the naive C beyond the noise of the run.
+
+`uv run judge run unique_i64 --unlocked` (unlocked only because the spec changed in the same pull request), at a load average of 3.1 with other judges running, so the 1,048,576 column of every table, binary labels included, is noise (0.66x to 0.91x there, 1.3x to 1.5x on each side of it):
+
+| Labels, range of 256 | 16 | 256 | 1,024 | 4,096 | 65,536 | 16,777,216 | overall |
+|---|---|---|---|---|---|---|---|
+| `spread` | 5.12x | 1.37x | 1.23x | 1.06x | 1.13x | 1.06x | 1.32x [1.31 – 1.36] |
+| `spread_sorted` | 5.28x | 1.13x | 0.94x | 1.37x | 2.39x | 1.35x | 1.61x [1.57 – 1.63] |
+
+Over the naive C. Spread labels take 0.29 ns per element from 16,384 to 262,144: a byte store each once the window is given up, at the speed of the table, as the benchmark found. Sorted labels lose 6% at 1,024 elements, where the window moves every few chunks, and gain from 4,096 up, where it holds for longer stretches. Against NumPy, 25x to 113x on spread labels.
+
+Now that `compare` sees these inputs, attempt 4 (sixteen elements tested before their stores) and the set of two 64-bit words for 65 to 128 values can be judged. The second needs a timed range of 100 or 128 as well, which the issue left for whoever builds it.

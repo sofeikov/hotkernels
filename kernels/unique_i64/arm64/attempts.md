@@ -21,3 +21,7 @@ What the naive C costs here (Apple clang, `-O3`): about 0.24 ns per element from
 - **compare:** significantly faster, 1.100x [1.098 – 1.102]
 - **Kept:** yes
 - **Notes:** 1.19x to 1.25x on both distributions with the default range from 1,024 elements up (155 µs against 193 µs at a million, about 0.15 ns per element); unchanged with a range of 256, which takes the byte table.
+
+## Under the spec of issue 241
+
+[Issue 241](https://github.com/sofeikov/hotkernels/issues/241) gave `byte_span` two distributions of its own, timed with it alone: labels uniform over all 256 values of its range, and the same in ascending order. Not timed on ARM64: the spec was changed on an x86-64 machine. This kernel has no window, so both are a byte store per element into its table, as the naive C's loop is, and both should be close to level with the C; a run on Apple Silicon is what will say. The x86-64 window (a 64-value set in front of the table, given up when the chunks keep failing) is the idea to try here against them.

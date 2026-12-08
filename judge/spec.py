@@ -317,6 +317,14 @@ class ScalarSet:
     # on its edges or the one drawn from another argument. Needs `timed`, and
     # a spec without `distributions`, which supply every timing input.
     timed_classes: dict[str, str] = field(default_factory=dict)
+    # Further named input distributions, timed with this set alone: name ->
+    # fn(rng, n) -> {arg: array}, as the kernel's `distributions`. For inputs
+    # that are valid only with these scalars, such as labels spread over the
+    # whole of a range of 256 values that the default range of ten does not
+    # hold (unique_i64). The kernel's own distributions are timed with this
+    # set too. Needs `timed`, and a spec with `distributions`, whose names
+    # these must not repeat.
+    timed_distributions: dict[str, Callable] = field(default_factory=dict)
 
 
 def element_count(arg: In | Out | InOut, n: int, capacity: bool = False,
@@ -592,6 +600,34 @@ class Kernel:
                 raise ValueError(f"{self.name}: scalar set {name!r} gives values for "
                                  f"{unknown}, which are not Scalar arguments")
             self._check_timed_classes(scalar_set)
+            self._check_timed_distributions(scalar_set)
+
+    def _check_timed_distributions(self, scalar_set: ScalarSet) -> None:
+        """Reject a set's own distributions on a set that is not timed, beside no kernel distributions, or by a name in use.
+
+        Args:
+            scalar_set: One of the spec's listed scalar sets.
+        """
+        if not scalar_set.timed_distributions:
+            return
+        name = scalar_set.name
+        if not scalar_set.timed:
+            raise ValueError(f"{self.name}: scalar set {name!r} gives timed_distributions but is not timed")
+        if not self.distributions:
+            raise ValueError(f"{self.name}: scalar set {name!r} gives timed_distributions, but the spec "
+                             "has no distributions of its own")
+        taken = set(self.distributions)
+        for other in self.scalar_sets:
+            if other is scalar_set:
+                break
+            taken |= set(other.timed_distributions)
+        clash = sorted(set(scalar_set.timed_distributions) & taken)
+        if clash:
+            raise ValueError(f"{self.name}: scalar set {name!r} names distributions {clash}, "
+                             "which are already in use")
+        for dist, make in scalar_set.timed_distributions.items():
+            if not callable(make):
+                raise ValueError(f"{self.name}: distribution {dist!r} of scalar set {name!r} is not a function")
 
     def _check_timed_classes(self, scalar_set: ScalarSet) -> None:
         """Reject `timed_classes` on a set that is not timed, for an argument that is not an input, or beside `distributions`.
@@ -690,6 +726,44 @@ class Kernel:
     def timed_scalar_sets(self) -> list[str]:
         """The names of the scalar sets that are timed: the default one first."""
         return [DEFAULT_SCALARS] + [s.name for s in self.scalar_sets if s.timed]
+
+    def timed_tables(self, default_distribution: str) -> list[tuple[str, str]]:
+        """Return every timing table: the pairs of an input distribution and a scalar set that are timed.
+
+        Args:
+            default_distribution: The name the timing gives its random inputs
+                when the spec has no `distributions`.
+
+        Returns:
+            (distribution, scalar set) pairs: each of the kernel's
+            distributions with every timed set, in that order, then each
+            timed set's own distributions with that set alone.
+        """
+        dists = list(self.distributions) if self.distributions else [default_distribution]
+        tables = [(dist, scalars) for dist in dists for scalars in self.timed_scalar_sets]
+        for scalar_set in self.scalar_sets:
+            if scalar_set.timed:
+                tables += [(dist, scalar_set.name) for dist in scalar_set.timed_distributions]
+        return tables
+
+    def distribution(self, dist: str, set_name: str = DEFAULT_SCALARS) -> Callable | None:
+        """Return the function that makes one named distribution's timing inputs.
+
+        Args:
+            dist: The distribution's name.
+            set_name: The scalar set it is timed with, whose own
+                `timed_distributions` are looked in after the kernel's.
+
+        Returns:
+            fn(rng, n) -> {arg: array}, or None when neither the kernel nor
+            the set names the distribution, whose inputs are then random.
+        """
+        if self.distributions and dist in self.distributions:
+            return self.distributions[dist]
+        for scalar_set in self.scalar_sets:
+            if scalar_set.name == set_name:
+                return scalar_set.timed_distributions.get(dist)
+        return None
 
     def timed_classes(self, set_name: str = DEFAULT_SCALARS) -> dict[str, str]:
         """Return the value class each input takes when one scalar set is timed.
