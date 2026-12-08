@@ -12,12 +12,20 @@ QUERIES = 64
 # Queries in the second timed set: several groups and a leftover in both
 # paths (1,000 leaves 8 over groups of 16 and 40 over 64).
 MANY_QUERIES = 1000
+# Queries in the third timed set: fewer than the narrowest group, sixteen.
+# Both group paths need a full group, so on arm64 a call with 15 queries is
+# done one query at a time (Lslow) at every size of the sweep, and the two sets
+# above never reach that path. On x86-64 it is three vectors of four and the
+# last four again. 15 is the most queries that path takes, so it is the count
+# where a faster way of handling a few queries shows most.
+FEW_QUERIES = 15
 # The kernel handles 16 or 64 queries at once and covers leftovers by redoing
 # the last full group, so the counts either side of each width are the ones
-# that matter. Set name -> number of queries.
+# that matter. Set name -> number of queries. 15 is the timed set "k15"
+# below.
 BOUNDARY_QUERIES = {
     "none": 0, "one": 1,
-    "k15": 15, "k16": 16, "k17": 17,
+    "k16": 16, "k17": 17,
     "k63": 63, "k65": 65,
 }
 
@@ -96,6 +104,7 @@ KERNEL = Kernel(
     # (arm64) sample points.
     large_checks=True,
     scalar_sets=[ScalarSet(name, {"queries": count}) for name, count in BOUNDARY_QUERIES.items()]
-    + [ScalarSet("many", {"queries": MANY_QUERIES}, timed=True)],
+    + [ScalarSet("k15", {"queries": FEW_QUERIES}, timed=True),
+       ScalarSet("many", {"queries": MANY_QUERIES}, timed=True)],
     draw_scalars=draw_scalars,
 )

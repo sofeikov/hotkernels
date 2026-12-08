@@ -10,12 +10,20 @@ NEEDLES = 64
 # Needles in the second timed set: several groups and a leftover in every
 # path (1,000 leaves 8 over groups of 16, 40 over 64 and 104 over 128).
 MANY_NEEDLES = 1000
+# Needles in the third timed set: fewer than the narrowest group, sixteen.
+# Every path needs a full group, so on arm64 a call with 15 needles is done one
+# needle at a time (Lsmall) at every size of the sweep, and the two sets above
+# never reach that path. On x86-64 it is three vectors of four and the last
+# four again. 15 is the most needles that path takes, so it is the count where
+# a faster way of searching a few needles shows most.
+FEW_NEEDLES = 15
 # The kernel searches for 16, 64 or 128 needles at once and handles leftovers
 # by redoing the last full group, so the counts either side of each width are
-# the ones that matter. Set name -> number of needles.
+# the ones that matter. Set name -> number of needles. 15 is the timed set
+# "k15" below.
 BOUNDARY_NEEDLES = {
     "none": 0, "one": 1,
-    "k15": 15, "k16": 16, "k17": 17,
+    "k16": 16, "k17": 17,
     "k63": 63, "k65": 65,
     "k127": 127, "k128": 128, "k129": 129,
 }
@@ -64,6 +72,7 @@ KERNEL = Kernel(
     ],
     oracle=oracle,
     scalar_sets=[ScalarSet(name, {"needles": count}) for name, count in BOUNDARY_NEEDLES.items()]
-    + [ScalarSet("many", {"needles": MANY_NEEDLES}, timed=True)],
+    + [ScalarSet("k15", {"needles": FEW_NEEDLES}, timed=True),
+       ScalarSet("many", {"needles": MANY_NEEDLES}, timed=True)],
     draw_scalars=draw_scalars,
 )
