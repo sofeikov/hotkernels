@@ -13,8 +13,8 @@ The issue left three questions open. They were settled by measuring before the d
 - **`with hotkernels.profile() as p:`** records the block; `p.save("numpy-usage.json")` writes it, `print(p)` shows it. `python -m hotkernels --profile FILE script.py` does both for a whole script.
 - **Calls are seen with `sys.monitoring`** ([PEP 669](#ref-1)), on Python 3.12 and later. It is the only one of the three ways that sees ufunc calls, NumPy's functions written in C and the methods of arrays, and it lets the profiler switch off, for good, every call site whose call is not NumPy's, so the rest of the program runs at its own speed. Neither it nor the others sees operators and indexing, `a + b` and `x[mask]`: those are no calls to Python.
 - **The binding says why it left a call.** Every place in its source where a hook declines a call is written `HK_DECLINE(...)`, which, while a profile runs, notes its file and line. A call left to NumPy is reported with the places it declined at and the condition written there, such as `try_interp: points / INTERP_MAX_POINTS_PER_QUERY > queries`. This covers operators and indexing too, since the binding sees them.
-- **When no profile runs, that costs nothing measurable.** One relaxed load and an untaken branch on paths that already return or count: [What it costs the binding](#what-it-costs-the-binding).
-- **A watched call costs about a microsecond more**; a call that is not NumPy's costs nothing more once its site is switched off: [What the profiler costs](#what-the-profiler-costs).
+- **When no profile runs, that costs nothing measurable.** One relaxed load and an untaken branch on paths that already return or count; the binding before and after differ by less than the noise, under 1.5% either way: [What it costs the binding](#what-it-costs-the-binding).
+- **A watched call costs 1.0 to 1.2 µs more**; a call that is not NumPy's costs nothing more once its site is switched off, against 0.2 to 0.7 µs more under `sys.setprofile` or without the switch: [What the profiler costs](#what-the-profiler-costs).
 - **On Python 3.11** there is no `sys.monitoring`, and the profile holds only what the binding records: the hooked calls, kernels taken, and why the rest were left. It says so.
 - **The file holds no array values, no file name and no name from the user's code**, so it can be attached as it is.
 
@@ -98,7 +98,7 @@ Calls made inside NumPy are not the program's: `np.median` calls `np.partition` 
 
 ### Every decline is a place
 
-A hook declines a call by returning `NULL` or `false` from the function that tried a kernel, and then counts it with `hk_pass(op)` and calls NumPy. Before this change there were 284 `return NULL;` and 162 `return false;` in the hook files. Each is now `HK_DECLINE(NULL)` or `HK_DECLINE(false)`:
+A hook declines a call by returning `NULL` or `false` from the function that tried a kernel, and then counts it with `hk_pass(op)` and calls NumPy. Before this change there were 273 `return NULL;` and 150 `return false;` in the hook files. Each is now `HK_DECLINE(NULL)` or `HK_DECLINE(false)`:
 
 ```c
 #define HK_DECLINE(value)                                                   \
@@ -122,7 +122,7 @@ A line number means nothing without the source of the release, so the build writ
 "1159": {"function": "try_interp", "condition": "points / INTERP_MAX_POINTS_PER_QUERY > queries"}
 ```
 
-A condition is the binding's test as written. One that joins several parts with `||` says that at least one of them held, not which; the function's name and the file and line are enough to find it in the source of the release the profile names. Of the 446 declines, 20 stand under no `if` of their own, such as the last line of a helper that declines; their function says what failed.
+A condition is the binding's test as written. One that joins several parts with `||` says that at least one of them held, not which; the function's name and the file and line are enough to find it in the source of the release the profile names. Of the 473 places in the table, 423 declines and 50 counts, 56 stand under no `if` of their own, such as the last line of a helper that declines or a hook's count after its own test; their function says what failed.
 
 ### Which call a place belongs to
 
@@ -132,21 +132,42 @@ Calls left to NumPy are also added, whoever made them, to a table of the process
 
 ### What it costs the binding
 
-Measured on the fallback and kernel paths with profiling off, the binding before this change against the binding after it, in alternating processes. Each figure is the quickest of 15 rounds of 20,000 calls, less the cost of the loop.
+Measured on the fallback and kernel paths with profiling off, the binding before this change against the binding after it, each loaded into its own process, the two alternating. In each process a figure is the quickest of 15 rounds of 20,000 calls, less the cost of the empty loop. Apple M1 Pro, CPython 3.13.12, NumPy 2.5.5, `install()` in force, at a load average of 27 to 47 (the machine is shared and was never quiet). Median of six rounds, with the lowest and highest round:
 
-TIMING-TABLE-BINDING
+| Call | Path | Before | After | Difference |
+|---|---|---|---|---|
+| `np.sum(x)`, int32, 16 elements | left to NumPy | 1,237 ns (1,205-1,312) | 1,251 ns (1,221-1,269) | +14 ns |
+| `np.cumsum(x[::2])`, float64, 32 | left to NumPy | 892 ns (882-943) | 892 ns (875-913) | 0 ns |
+| `np.interp(x, xp, fp)`, 1 query, 300 points | left to NumPy | 571 ns (550-591) | 586 ns (552-610) | +15 ns |
+| `np.argmax(x[::2])`, float64, 32 | left to NumPy | 779 ns (770-786) | 775 ns (754-798) | -4 ns |
+| `c[mask]`, complex128, 64 | left to NumPy | 398 ns (381-410) | 392 ns (387-408) | -6 ns |
+| `np.cumsum(x)`, int64, 16 | kernel | 398 ns (389-417) | 396 ns (389-404) | -1 ns |
+| `x + y`, float64, 64 | ufunc lane | 140 ns (134-144) | 136 ns (134-143) | -4 ns |
+| `x[mask]`, float64, 64 | kernel | 116 ns (111-117) | 117 ns (112-119) | +2 ns |
+
+The two rows that came out 14 and 15 ns slower were timed again, in 16 alternating rounds at a load average of 17 to 23: `np.sum` 1,277 ns before and 1,282 after (lowest rounds 1,249 and 1,236), `np.interp` 566 and 566 (550 and 555), `np.argmax` beside them 772 and 780 (726 and 725). The differences change sign from run to run and are under 1.5% of the call: no cost the measurement can resolve. What the change adds is one load and one branch per decline the call goes through, a handful per call, which would be a few nanoseconds at most.
 
 That answers the issue's third question: the binding records why it left a call, and when no profile runs, the fallback path costs what it did.
 
 ## What the profiler costs
 
-Per call, with and without a profile running, in the same process type and on the same arrays; hotkernels installed.
+Per call, with and without a profile running, on the same arrays; hotkernels installed. Each figure is the median over six processes of the quickest of 15 rounds of 20,000 calls, less the empty loop; same machine and load as above. `sys.setprofile` and wrapping are the probe's own watchers, which record less (wrapping sees no method, `setprofile` no ufunc call), so they are a floor for those ways rather than a like-for-like.
 
-TIMING-TABLE-PROFILER
+| Call | No profile | `profile()` | `profile()` without `DISABLE` | `sys.setprofile` | Wrapping `numpy.*` |
+|---|---|---|---|---|---|
+| `np.cumsum(x)`, int64, 16, kernel | 402 ns | 1,573 ns | 3,021 ns | 2,624 ns | 776 ns |
+| `np.add(x, y)`, float64, 64 | 146 ns | 1,299 ns | 1,346 ns | 159 ns (not seen) | 506 ns |
+| `x.sum()`, float64, 64 | 36 ns | 1,136 ns | 1,178 ns | 406 ns | 37 ns (not seen) |
+| `np.concatenate((x, y))`, no hook | 417 ns | 1,465 ns | 1,513 ns | 1,111 ns | 735 ns |
+| `x + y`, operator | 140 ns | 148 ns | 155 ns | 131 ns | 140 ns |
+| `f(x)`, a Python function of the program's | 17 ns | 16 ns | 473 ns | 242 ns | 17 ns |
+| `len(x)` | 8 ns | 7 ns | 720 ns | 278 ns | 8 ns |
 
-A watched call costs about a microsecond more: two callbacks into Python, the description of the first argument, and two calls into the binding. That is more than the call itself on a small array, so the times in a profile of a program dominated by small calls are inflated, by about that much per call; their ranking by count is not. Code that is not NumPy's runs at its own speed once its sites are switched off.
+Switching sites off is what makes the profiler usable on a whole program: without it a call of the program's own Python function costs 28 times as much and `len(x)` 90 times, which `sys.setprofile` cannot avoid either.
 
-The description of the argument was the largest part at first. `dtype.name` takes NumPy about a microsecond to make, so the watcher keeps the dtype object and the bit length of the element count, and names and buckets them when the profile ends. A `threading.local` read costs several times a dictionary keyed by `threading.get_ident()`, which holds the per-thread stacks instead.
+A watched call costs 1.0 to 1.2 µs more: two callbacks into Python, the description of the first argument, and two calls into the binding. That is more than the call itself on a small array, so the times in a profile of a program dominated by small calls are inflated, by about that much per call; their ranking by count is not. Code that is not NumPy's runs at its own speed once its sites are switched off.
+
+The description of the argument was the largest part at first. `dtype.name` took NumPy 1.1 µs to make on this machine at the time, more than the rest of the description, so the watcher keeps the dtype object and the bit length of the element count, and names and buckets them when the profile ends. A `threading.local` read costs several times a dictionary keyed by `threading.get_ident()`, which holds the per-thread stacks instead.
 
 ## What is in the file
 
@@ -161,7 +182,7 @@ The package supports Python 3.11, which has no `sys.monitoring`. `sys.setprofile
 - **The first argument only.** Keywords and later arguments are not recorded for calls that reach no hook. For hooked calls the condition names them.
 - **Sites judged by their first call.** See above.
 - **Calls made from compiled code are not seen.** A library whose Cython or C code calls NumPy's C API, as pandas does in places, makes no call Python reports. Its hooked calls are in the binding's table.
-- **Times include the profiler's share**, about a microsecond per watched call.
+- **Times include the profiler's share**, 1.0 to 1.2 µs per watched call.
 - **Threads.** Calls are watched on every thread. The binding's trails, open calls and outcomes are per thread. Two threads counting the same kernel at once can lose one count, as `report()` can ([delivery-design.md](delivery-design.md#counting)).
 - **`install()` inside the block** starts the kernels' counts again; install before the profile.
 - **One profile at a time.** A second `profile()` while one runs raises `RuntimeError`. The profiler takes the first `sys.monitoring` tool identifier no other tool holds, trying the two Python leaves unnamed first, so it runs beside a debugger, coverage, or `cProfile`.
@@ -169,7 +190,7 @@ The package supports Python 3.11, which has no `sys.monitoring`. `sys.setprofile
 
 ## Related work
 
-The profiler is built on [PEP 669](#ref-1), whose aim is monitoring cheap enough to leave on: events can be switched off per place, and a tool pays only for the events it keeps. The design follows that: everything that is not NumPy's is switched off at its first call.
+The profiler is built on [PEP 669](#ref-1), whose aim is monitoring at low cost: events can be switched off per place, and a tool pays only for the events it keeps. The design follows that: everything that is not NumPy's is switched off at its first call.
 
 General profilers, `cProfile` among them, answer where a program's time goes by function. They do not answer the question here, which is what NumPy was asked to do: element types, sizes and layouts, and why a call missed a kernel. The usage counts of [python-api-inspect](https://github.com/scientific-python/python-api-inspect), considered in [workloads-design.md](workloads-design.md#considered-and-not-proposed), count calls in published code statically and have no arguments at all.
 
