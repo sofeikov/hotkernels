@@ -109,6 +109,8 @@ The switch between the two plans is itself a branch, and near 10% density it is 
 
 The project decided that this is acceptable for an array the caller owns, which is the normal case, and made the binding hold the interpreter lock while this kernel runs, so no other Python thread can write the array in between.
 
+**x86-64 has the store that avoids it.** `vmaskmovpd` stores the value to the lanes a mask selects and leaves the others alone, without loading them. The x86-64 kernel uses it for every dense block, so it writes nothing the source did not, and there the binding releases the interpreter lock as it does for other kernels. It is faster than the blend there too: 1.17x to 1.47x from 64 to 16,384 elements with half selected, once its stores start on a 32-byte boundary, and level beyond the caches, where a prefetch asks for the lines the stores are about to need. NEON has no such store, so the ARM64 kernel keeps the blend and the lock.
+
 **Sparse masks avoid it entirely.** When a block of sixteen has at most one or two selected elements in each half, the kernel loads nothing: it computes the addresses of the selected elements from the mask word and stores `v` there directly. Unselected elements are not touched. A dense mask pays for one density test per 64 blocks; a sparse mask never blends.
 
 **What it achieves.** 7.19x over naive C overall with half selected, and 19.0x at a million elements, where it is 21.4x faster than NumPy.

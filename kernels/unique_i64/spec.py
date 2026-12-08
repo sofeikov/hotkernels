@@ -37,15 +37,39 @@ SPAN = 10
 INT64_MIN = int(np.iinfo(DTYPE).min)
 INT64_MAX = int(np.iinfo(DTYPE).max)
 
-# Further ranges. The judge checks every one and times `byte_span`.
+# The largest range the binding keeps on its stack: 256 values, 2 KB, from
+# a start below zero.
+BYTE_LO = -8
+BYTE_SPAN = 256
+
+
+def _spread(rng, n):
+    """Timing input: labels uniform over the whole of `byte_span`'s range of 256 values.
+
+    How a caller reaches a range of 65 to 256 values: the binding passes the
+    smallest and largest element, so the range is that wide because the
+    labels are spread over it (100 classes, byte values, sparse label sets).
+    """
+    return {"x": rng.integers(BYTE_LO, BYTE_LO + BYTE_SPAN, n).astype(DTYPE)}
+
+
+def _spread_sorted(rng, n):
+    """Timing input: the labels of `_spread` in ascending order, as class labels often arrive."""
+    return {"x": np.sort(rng.integers(BYTE_LO, BYTE_LO + BYTE_SPAN, n)).astype(DTYPE)}
+
+
+# Further ranges. The judge checks every one and times `byte_span`, with the
+# kernel's distributions and with labels spread over the whole of its range,
+# which only that range holds.
 SCALAR_SETS = [
     # One value only, and the two values of binary labels.
     ScalarSet("one_value", {"span": 1}),
     ScalarSet("binary", {"span": 2}),
     # A range below zero and across it.
     ScalarSet("negative", {"lo": -8, "span": 11}),
-    # The largest range the binding keeps on its stack: 256 values, 2 KB.
-    ScalarSet("byte_span", {"lo": -8, "span": 256}, timed=True),
+    # The largest range the binding keeps on its stack.
+    ScalarSet("byte_span", {"lo": BYTE_LO, "span": BYTE_SPAN}, timed=True,
+              timed_distributions={"spread": _spread, "spread_sorted": _spread_sorted}),
     # A range the size of a large array: 512 KB of table.
     ScalarSet("wide", {"lo": -8, "span": 65536}),
     # Ranges at both ends of int64. The second ends at the largest int64,
