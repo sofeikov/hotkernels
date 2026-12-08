@@ -19,8 +19,8 @@ formula gets a stand-in of its own.
 Three devices do the work:
 
 - The shape comes from the rules of shaperules (`sizes.py`), and for an
-  index of arrays, a partition and the positions of what is not zero, from a
-  rule of this module.
+  index of arrays and the positions of what is not zero, from a rule of this
+  module.
 - The element type comes from NumPy: the real call is made on stand-ins with
   one element per dimension (a probe), with Python numbers exactly as
   written, so promotion cannot disagree with NumPy's.
@@ -57,7 +57,6 @@ import warnings
 from typing import Any, Callable, NamedTuple
 
 import numpy as np
-from numpy.lib.array_utils import normalize_axis_tuple
 
 from . import graph, sizes
 from .graph import Node
@@ -117,9 +116,6 @@ ORDERING_DEFAULTS = {"kind": "introselect", "order": None}
 NONZEROS = frozenset({np.nonzero, np.flatnonzero, np.argwhere})
 # Functions that give their one argument again, as a new array.
 COPIES = frozenset({np.copy})
-# `np.dot` is deferred for operands of these numbers of dimensions, where it
-# is the matrix product. With more, `np.dot` and `@` are different operations.
-DOT_DIMENSIONS = (1, 2)
 # An element type of no size. An array of it takes no memory whatever its
 # shape, so indexing one by arrays gives NumPy's shape and NumPy's errors for
 # nothing; see `_indexed_shape`.
@@ -808,7 +804,7 @@ def _kind(operation: Callable[..., Any], args: tuple, kwargs: dict) -> str | Non
     """
     if operation is np.dot:
         arrays = len(args) == 2 and not kwargs and all(isinstance(arg, (Node, np.ndarray)) for arg in args)
-        return MATRIX_PRODUCT if arrays and all(len(arg.shape) in DOT_DIMENSIONS for arg in args) else None
+        return MATRIX_PRODUCT if arrays else None
     if operation in COPIES:
         return ELEMENTWISE if len(args) == 1 and not kwargs and isinstance(args[0], Node) else None
     if operation is stack_last:
@@ -935,10 +931,10 @@ def _is_plain_ordering(args: tuple, kwargs: dict) -> bool:
         numbers written in the program (`kth` may be a list or tuple of
         them, the axis may be None), and `kind=` and `order=` absent or at
         NumPy's default. Whether `kth` and the axis fit the array, and
-        whether each was given exactly once, is not checked here: the shape
-        rule asks NumPy, which raises its own error. Anything else is made at
-        once: a `kth` that is an array or has to be computed, another
-        `kind=`, an `order=`.
+        whether each was given exactly once, is not checked here:
+        shaperules answers that, and NumPy raises its own error where it
+        refuses. Anything else is made at once: a `kth` that is an array or
+        has to be computed, another `kind=`, an `order=`.
     """
     if not args or len(args) > 3 or not isinstance(args[0], Node):
         return False
@@ -1108,30 +1104,6 @@ def _admissible(operand: Any) -> bool:
     if isinstance(operand, PYTHON_NUMBERS):
         return True
     return operand.dtype.kind in DEFERRED_KINDS and 0 not in operand.shape
-
-
-def _ordered_shape(operation: Callable[..., Any], args: tuple, kwargs: dict) -> tuple[int, ...]:
-    """Shape of a partition: NumPy's own answer, on an array of no size.
-
-    Args:
-        operation: `np.partition`.
-        args: The node, then `kth` and the axis as written.
-        kwargs: Keyword arguments as written.
-
-    Returns:
-        The shape NumPy gives: the operand's, or its elements in one
-        dimension for `axis=None`. The result is a new array, so the
-        stand-in has an element type of no size and takes no memory, as for
-        indexing by arrays. NumPy checks `kth` and the axis before it moves
-        anything, and then still walks the elements, which costs a few
-        nanoseconds each when they have no size.
-
-    Raises:
-        Exception: NumPy's, for a `kth` out of bounds, an axis the array
-            lacks, a `kth` that is not a whole number, or an argument given
-            twice or not at all.
-    """
-    return operation(np.empty(args[0].shape, NO_SIZE), *args[1:], **kwargs).shape
 
 
 def _nonzero_shape(operation: Callable[..., Any], args: tuple, kwargs: dict) -> tuple[int, ...]:
@@ -1338,9 +1310,9 @@ def index_stand_in(item: Any) -> Any:
 
 
 # The rule that gives the shape of each kind shaperules has no rule for (`sizes.py` answers the others): what an
-# index of arrays selects, checked against the bounds; a partition, whose `kth` is checked against the length; the
-# positions of what is not zero, whose length is a stand-in of the layer's own.
-_OWN_RULES = {INDEXING: _indexed_shape, ORDERING: _ordered_shape, NONZERO: _nonzero_shape}
+# index of arrays selects, checked against the bounds; the positions of what is not zero, whose length is a
+# stand-in of the layer's own.
+_OWN_RULES = {INDEXING: _indexed_shape, NONZERO: _nonzero_shape}
 
 
 def _element_type(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict) -> np.dtype:

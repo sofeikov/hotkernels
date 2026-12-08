@@ -49,6 +49,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator
 
 import numpy as np
+import shaperules
 
 from . import array, evaluate, graph, laws, rules
 from .graph import Node
@@ -2286,8 +2287,9 @@ def _summed_along_short_rows(node: Node) -> bool:
     if axis is None:
         return False
     try:
-        along = rules.normalize_axis_tuple(axis, len(shape))
-    except (TypeError, ValueError):
+        # A tuple of axes, or a `Refused` for an axis the array lacks or one named twice.
+        along = shaperules.normalize_axes(axis, len(shape))
+    except TypeError:
         return False
     return along == (len(shape) - 1,)
 
