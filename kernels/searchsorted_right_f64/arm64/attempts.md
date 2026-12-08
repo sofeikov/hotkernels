@@ -142,3 +142,56 @@ replace the indicative and single-pass figures above wherever they are quoted.
 |---|---|---|---|---|
 | 64 needles | 6.16x [6.03 – 6.28] | 4.00x [3.25 – 4.29] | 5.37x [5.25 – 5.53] | 2.37x [1.98 – 2.68] |
 | 1,000 needles | 16.9x [16.8 – 17.1] | 12.8x [11.8 – 13.3] | 10.1x [9.84 – 10.2] | 6.89x [6.33 – 7.19] |
+
+## A run on fewer needles than a group ([issue 39](https://github.com/sofeikov/hotkernels/issues/39))
+
+Locked, on `main` at f1be8fd1 (the spec checks 2 to 7 needles since
+[issue 67](https://github.com/sofeikov/hotkernels/issues/67) and times 15 since
+[issue 65](https://github.com/sofeikov/hotkernels/issues/65)), Apple M1 Pro.
+The machine was busy with other sessions and the CI runner throughout.
+
+## 2. Eight needles at once below a group, ported from `searchsorted_f64`
+
+- **Idea:** the few-needle path of `searchsorted_f64` (its attempts 12 and 14,
+  kept in its attempt 15) in place of the one-at-a-time `Lsmall`: eight
+  branchless searches with `fcmp` + `csel`, bases in x5-x12, keys in d0-d7, the
+  step size shared; groups of eight with the leftovers covered by redoing the
+  last eight; one to seven needles padded to eight by loading the last needle
+  again, only the real results stored. A NaN needle, an empty array, and one
+  needle against an array of 1,048,576 or more go to the one-at-a-time search
+  (`Lfew_scalar`, then `Lscalar`), as on the left. The only change from the
+  left kernel's code is the 16 `csel` that decide a step, `mi` (`a[i] < key`)
+  turned to `ls` (`a[i] <= key`); `ls` is false when the compare is unordered,
+  so a NaN at the end of `a` never counts, as in the rest of this kernel.
+- **check:** pass, 244,255 cases (with the needle counts 2 to 7, every lane
+  count of the padded group)
+- **compare:** significantly faster, 1.105x [1.098 – 1.112]. Default set (64
+  needles) and `many` unchanged, 1.00x and n.s. at every size but one (0.99x
+  at 64 elements with 1,000 needles, 0.99x [0.98 – 1.00]). `k15`, overall
+  1.34x [1.31 – 1.37]:
+
+  | n | old | new | speedup |
+  |---|---|---|---|
+  | 16 | 74.1 ns | 36.7 ns | 2.02x |
+  | 64 | 98.4 ns | 49.3 ns | 2.01x |
+  | 256 | 122.1 ns | 64.8 ns | 1.89x |
+  | 1,024 | 143.9 ns | 78.9 ns | 1.84x |
+  | 4,096 | 173.3 ns | 94.5 ns | 1.82x |
+  | 16,384 | 198.6 ns | 108.5 ns | 1.83x |
+  | 65,536 | 218.3 ns | 185.8 ns | 1.16x |
+  | 262,144 | 249.0 ns | 238.1 ns | 1.04x |
+  | 1,048,576 | 289.6 ns | 329.7 ns | 0.89x |
+  | 4,194,304 | 305.8 ns | 373.6 ns | 0.81x [0.57 – 1.15] n.s. |
+  | 16,777,216 | 334.1 ns | 549.3 ns | 0.63x [0.59 – 0.68] |
+
+  One-minute load 49.7 at the end (27.3 over five minutes); the load at the
+  start was not recorded. The figures are indicative.
+- **Kept:** yes
+- **Notes:** the same figures as the left kernel's attempt 15 within a few
+  per cent at every size, losses from 1,048,576 included. Those losses have
+  the left kernel's explanation: from 4,096 elements the judge times one input,
+  so every call searches the same 15 needles and the one-at-a-time search's
+  branches are learnt and its probes stay in the cache; with fresh needles on
+  every call a harness outside the judge measured the eight-lane search 3.4x
+  to 6.1x faster there on the left side. Sending 2 to 15 needles against a
+  large array back to the branchy search was not tried here either.
