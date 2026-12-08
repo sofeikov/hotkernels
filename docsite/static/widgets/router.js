@@ -33,6 +33,10 @@ const INPLACE_MIN_N = { float64: 131072, float32: 65536 };
 const INPLACE_MIN_TEXT = { float64: "1 MB", float32: "256 KB" };
 // Bytes per element of the types the in-place loops take.
 const INPLACE_BYTES = { float64: 8, float32: 4 };
+// Most bytes of x an in-place np.clip is clipped through the binding's buffer
+// on x86-64 (CLIP_IN_PLACE_MAX_BYTES in hook_function.c), and that in elements.
+const CLIP_IN_PLACE_MAX_BYTES = 2097152;
+const CLIP_IN_PLACE_MAX_N = { float64: 262144, float32: 524288 };
 // The two array sizes the reader can choose between.
 const SIZES = [16, 1048576];
 
@@ -116,6 +120,15 @@ const TAKE_EXTRA = {
 
 function check(label, ok) {
   return { label, ok };
+}
+
+// The in-place clip's size check: on x86-64 the binding clips x in place
+// through a buffer only up to CLIP_IN_PLACE_MAX_BYTES (hook_function.c), above
+// which the copy makes it slower than NumPy's own loop. Apple Silicon has no limit.
+function clipInPlaceSize(c) {
+  const bytes = INPLACE_BYTES[c.type.label] || INPLACE_BYTES.float64;
+  return check(`on x86-64, at most 2 MB of x: ${CLIP_IN_PLACE_MAX_N.float64.toLocaleString("en-US")} float64 or ${CLIP_IN_PLACE_MAX_N.float32.toLocaleString("en-US")} float32 elements. Above that the copy through the binding's buffer makes the call slower than NumPy's own loop`,
+    Boolean(c.extra && c.extra.arm) || c.n * bytes <= CLIP_IN_PLACE_MAX_BYTES);
 }
 
 // The checks most hooks make, in the order they make them. `c` is the call
@@ -263,6 +276,25 @@ const STATEMENTS = [
           check("both bounds are scalars, not arrays", true),
           check(c.statement.extra.check, c.extra.ok),
           check("the output is clear of x, or is x itself, which is clipped through a buffer of the binding's", true),
+        ] },
+    ],
+  },
+  { // hook_function.c hk_try_clip and hk_clip_in_place; hook_method.c method_clip; below them hook_loop.c HK_CLIP_LOOP.
+    // On x86-64 the in-place path takes at most CLIP_IN_PLACE_MAX_BYTES of x (docs/clip-in-place-design.md).
+    family: CLIP, code: "np.clip(x, lo, hi, out=x)", array: "x",
+    types: [T("float32", kernel("clip_f32"), { loop: true }), T("float64", kernel("clip_f64"), { loop: true }), OTHER],
+    typeText: "elements are float32 or float64: an in-place int64 clip is NumPy's",
+    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
+    path: [
+      { hook: "function", skips: true,
+        checks: (c) => [...common(c, { layout: "x is contiguous (any shape)", given: ["lo and hi are Python numbers, or NumPy scalars of x's own type, with lo <= hi", "out is x itself, and x is writable; no dtype, casting or where"] }), clipInPlaceSize(c)] },
+      { hook: "loop", note: LOOP_NOTE, applies: (c) => c.type.loop === true,
+        via: "The hook passes the call on. np.clip calls x.clip, whose method hook makes the same checks and passes it on too. NumPy then runs the clip ufunc: it settles the element type and describes the memory layout before it calls the loop.",
+        checks: (c) => [
+          check("x and the output are contiguous: the step between elements is the element size", c.layoutOk),
+          check("both bounds are scalars, not arrays, with lo <= hi", true),
+          check("the output is x itself", true),
+          clipInPlaceSize(c),
         ] },
     ],
   },
