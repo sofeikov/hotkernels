@@ -101,7 +101,7 @@ Timed at 5% and 50% selected. Near 10% the switch between the sparse and dense p
 
 ### `x[mask] = v`: writes elements it does not change
 
-Identical results, but unselected elements in dense regions are stored back with their own bits. The array must be writable throughout. The binding holds the interpreter lock during the kernel so that no other Python thread can write in between.
+Identical results, but on ARM64 unselected elements in dense regions are stored back with their own bits. The array must be writable throughout. The binding holds the interpreter lock during the kernel so that no other Python thread can write in between. The x86-64 kernel writes only the selected elements, with masked stores, and runs without the lock above 8,192 elements.
 
 ### Scalar arguments: verified for the values listed, and no others
 
@@ -143,7 +143,7 @@ Three choices were made provisionally, each with a recommendation the implementa
 
 | Question | Why it is a question | Current answer |
 |---|---|---|
-| May masked assignment rewrite unselected elements? | It is the whole of the gain on dense masks, and it is observable by a concurrent writer | Yes, with the interpreter lock held |
+| May masked assignment rewrite unselected elements? | It is the whole of the gain on dense masks, and it is observable by a concurrent writer | Yes on ARM64, with the interpreter lock held. On x86-64 it no longer arises: the kernel never writes them |
 | May `clip` read and write the floating-point status register? | Without it the kernel is the compare-and-select loop, which ties the compiler in cache. It is more than "a pure function over its buffers" suggests | Yes, as a stated exception; flags are only ever added |
 | Should float `cumsum` test for overflow once per block instead of four times? | About 12% faster from 256 to 16,384 elements. The proof that infinities land where NumPy has them would no longer hold near the largest finite value | No |
 

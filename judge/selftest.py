@@ -189,6 +189,23 @@ _BAD_TIMED_CLASSES = {
     "a positional class": ({"x": sorted(POSITIONAL)[0]}, True),
 }
 
+# The probe spec of `timed_distributions`: the kernel's own distribution, the
+# timed set with one of its own, that distribution's name, the value every
+# element of its input has, and the element count it is built at.
+_SET_DIST_KERNEL = "own"
+_SET_DIST_SET = "wide"
+_SET_DIST_NAME = "spread"
+_SET_DIST_VALUE = 7.0
+_SET_DIST_N = 100
+# Fields of a scalar set the spec format must refuse, by what is wrong with
+# them: (whether the set is timed, whether the kernel has distributions, the
+# set's own distributions' names).
+_BAD_SET_DISTRIBUTIONS = {
+    "a set that is not timed": (False, True, [_SET_DIST_NAME]),
+    "a kernel without distributions": (True, False, [_SET_DIST_NAME]),
+    "a name the kernel's distributions use": (True, True, [_SET_DIST_KERNEL]),
+}
+
 
 @dataclass
 class Outcome:
@@ -824,6 +841,72 @@ def _timed_classes_outcomes() -> Iterator[Outcome]:
                   f"accepted {accepted[0]}" if accepted else "a class the timing cannot build is refused")
 
 
+def _filled(value: float):
+    """Return a distribution whose input `x` holds one value only.
+
+    Args:
+        value: The value of every element.
+
+    Returns:
+        fn(rng, n) -> {"x": array}, as a spec's distributions are.
+    """
+    def make(rng, n):
+        """Build the input: n elements, every one `value`."""
+        return {"x": np.full(n, value)}
+    return make
+
+
+def _set_distribution_spec(timed: bool = True, own: bool = True,
+                           names: tuple[str, ...] | list[str] = (_SET_DIST_NAME,)) -> Kernel:
+    """Build a spec with one more scalar set that has distributions of its own.
+
+    Args:
+        timed: Whether that set is timed.
+        own: Whether the kernel has distributions of its own.
+        names: The names of the set's own distributions.
+
+    Returns:
+        The spec, if the format accepts it.
+
+    Raises:
+        ValueError: The format rejects the set.
+    """
+    return Kernel(
+        name="set_distribution_probe",
+        returns="void",
+        args=[In("x", "f64"), Out("out", "f64"), Size("n"), Scalar("lo", "f64", 0.0)],
+        oracle=lambda x, lo: x,
+        distributions={_SET_DIST_KERNEL: _filled(0.0)} if own else None,
+        scalar_sets=[ScalarSet(_SET_DIST_SET, {"lo": 1.0}, timed=timed,
+                               timed_distributions={name: _filled(_SET_DIST_VALUE) for name in names})],
+    )
+
+
+def _set_distributions_outcomes() -> Iterator[Outcome]:
+    """Check that a set's own distributions are timed with that set alone, and that a bad one is refused."""
+    k = _set_distribution_spec()
+    expected = [(_SET_DIST_KERNEL, DEFAULT_SCALARS), (_SET_DIST_KERNEL, _SET_DIST_SET), (_SET_DIST_NAME, _SET_DIST_SET)]
+    tables = k.timed_tables(B.DEFAULT_DISTRIBUTION)
+    made = B._inputs(k, _SET_DIST_NAME, _SET_DIST_N, 0, k.scalar_values(_SET_DIST_SET), {}, _SET_DIST_SET)
+    found = []
+    if tables != expected:
+        found.append(f"the tables are {tables}")
+    if not np.all(made["x"] == _SET_DIST_VALUE):
+        found.append("the set's distribution did not make its inputs")
+    yield Outcome("timed_distributions (tables)", not found,
+                  found[0] if found else "a set's own distribution is timed with that set alone, "
+                  "and the kernel's with every timed set")
+    accepted = []
+    for what, (timed, own, names) in _BAD_SET_DISTRIBUTIONS.items():
+        try:
+            _set_distribution_spec(timed, own, names)
+        except ValueError:
+            continue
+        accepted.append(what)
+    yield Outcome("timed_distributions (bad sets)", not accepted,
+                  f"accepted {accepted[0]}" if accepted else "a set's distributions the timing cannot use are refused")
+
+
 def _expected() -> dict[str, dict[str, str]]:
     """Return every broken variant this architecture has.
 
@@ -912,7 +995,7 @@ def _outcomes(speed: bool) -> list[Outcome]:
         # Neither builds a library: they read specs and make inputs.
         unbuilt = [*_drawn_outcomes(), *_unprepared_outcomes(), *_times_outcomes(), *_exact_sum_outcomes(),
                    *_edges_outcomes(), *_draw_format_outcomes(), *_large_classes_outcomes(),
-                   *_timed_classes_outcomes()]
+                   *_timed_classes_outcomes(), *_set_distributions_outcomes()]
         fixtures = [outcome for future in futures for step in future.result() for outcome in step]
     return fixtures + unbuilt + list(_placement_outcomes()) + _slow(speed)
 

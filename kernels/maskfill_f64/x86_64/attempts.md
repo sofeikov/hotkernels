@@ -52,67 +52,110 @@ What the compiler does with `naive.c` (`clang -O3 -march=native`): a branch per 
 - **Kept:** no
 - **Notes:** half_selected 1.05x (1.21x at 65,536, 1.06x at 1,024, nothing at 4,096 or 1,048,576), few_selected 0.97x (0.82x at 64, 0.90x at 256): the sparse path has no load to align and pays for the head.
 
+## 7. The masked store, adopted ([issue 70](https://github.com/sofeikov/hotkernels/issues/70))
+
+- **Idea:** attempt 3, now that a person has decided to take it: unselected elements are never written, so the caller's constraint of decision 1 in `docs/kernel-findings.md` does not hold on x86-64. Dense blocks take their lane masks from the table of attempt 5, so a group is one load of the table and one `vmaskmovpd`, with no load of x. The sparse block is kept: it writes only selected elements already. Groups of four after the blocks take `vpmovzxbq`, `vpcmpgtq` with zero and `vmaskmovpd`, and the last 1 to 3 elements of an array of four or more one masked store that ends at the end of x and overlaps the group before it. **Masked stores (`vmaskmovpd`) are used**: fast on this core, reported slow on some AMD processors (open issue 4 of the design), untested there.
+- **check:** pass
+- **compare:** significantly faster, 1.052x [1.048 – 1.055]
+- **Kept:** yes
+- **Notes:** half_selected 1.20x to 1.38x up to 4,096, then 0.84x at 16,384, 0.97x at 65,536, 0.80x at 262,144 and 0.88x to 0.94x from 1,048,576. few_selected 1.40x at 16 (the overlapping store in place of the scalar loop), level elsewhere.
+
+## 8. Bring the masked stores to a 32-byte boundary
+
+- **Idea:** the judge's x starts 16 bytes into a cache line, so every second masked store straddles two lines. One masked store does the first four elements, then x and mask move on by up to three elements to a 32-byte boundary of x, as `maskfill_f32` does. Attempt 6 rejected this for the blend; a masked store that straddles lines costs more than a plain one.
+- **check:** pass
+- **compare:** significantly faster, 1.018x [1.007 – 1.030]
+- **Kept:** yes
+- **Notes:** half_selected 1.44x at 16,384, 1.29x at 262,144, 1.14x at 1,048,576, 1.26x at 4,096, 0.93x at 256. few_selected 0.74x to 0.92x from 16 to 256 elements, which pay for the extra store and gain nothing, since the sparse block has no vector store to align.
+
+## 9. Skip the alignment below 1,024 elements
+
+- **Idea:** take back attempt 8's loss on short arrays with few selected.
+- **check:** pass
+- **compare:** no significant difference, 1.006x [0.997 – 1.015]
+- **Kept:** no
+- **Notes:** few_selected 1.23x at 64, but half_selected 0.90x at 16 and nothing anywhere else.
+
+## 10. Prefetch the lines of x ahead of each dense block
+
+- **Idea:** with no load of x, nothing asks for its lines before the masked stores need them (attempt 3's suspicion). Four `prefetcht0` per dense block, 1,024 bytes ahead.
+- **check:** pass
+- **compare:** no significant difference, 1.001x [0.997 – 1.004]
+- **Kept:** no
+- **Notes:** half_selected 1.11x at 4,194,304 and 1.12x at 16,777,216, 1.05x from 16,384 to 262,144, but 0.92x to 0.97x up to 4,096, where the lines are already in the first-level cache.
+
+## 11. Prefetch only while 256 or more blocks are left
+
+- **Idea:** attempt 10, with the prefetches skipped once fewer than 256 blocks (8,192 elements) remain. An array of up to 8,192 elements never prefetches, and the lines asked for are always inside x.
+- **check:** pass
+- **compare:** significantly faster, 1.002x [1.000 – 1.004]
+- **Kept:** yes, by the rule, though the overall gain is at the edge of the interval
+- **Notes:** half_selected 1.10x at 4,194,304 and 1.11x at 16,777,216, 1.04x to 1.05x at 65,536 and 262,144: the loss at large sizes that attempts 3 and 7 had is gone. 0.95x to 0.96x at 1,024 and 4,096 and 0.91x at 16, which never prefetch: the compare and branch per dense block. few_selected level.
+
 ## Where it stands
 
-Final `judge run`:
+Final `judge run`, after attempt 11 (load average 1.3, with other judges running on other cores):
 
 `half_selected`:
 
 | n | kernel | naive C | speedup [95%] | NumPy | speedup [95%] |
 |---|---|---|---|---|---|
-| 16 | 3.4 ns | 6.8 ns | 2.01x [1.99 – 2.02] | 313.7 ns | 92.3x [91.7 – 93.0] |
-| 64 | 7.3 ns | 22.5 ns | 3.10x [3.09 – 3.11] | 358.5 ns | 49.4x [49.3 – 49.4] |
-| 256 | 26.2 ns | 84.1 ns | 3.21x [3.20 – 3.21] | 540.6 ns | 20.6x [20.6 – 20.6] |
-| 1,024 | 100.9 ns | 333.4 ns | 3.30x [3.30 – 3.31] | 1.3 us | 13.3x [13.3 – 13.4] |
-| 4,096 | 369.1 ns | 1.3 us | 3.55x [3.55 – 3.55] | 4.3 us | 11.6x [11.6 – 11.7] |
-| 16,384 | 2.0 us | 5.9 us | 2.97x [2.96 – 2.99] | 40.5 us | 20.4x [20.4 – 20.4] |
-| 65,536 | 6.3 us | 156.9 us | 24.7x [24.7 – 24.8] | 195.3 us | 30.8x [30.7 – 30.8] |
-| 262,144 | 34.9 us | 657.5 us | 18.8x [18.8 – 18.9] | 798.8 us | 22.9x [22.9 – 23.0] |
-| 1,048,576 | 174.5 us | 2.66 ms | 15.2x [15.0 – 15.5] | 3.21 ms | 18.4x [18.2 – 18.7] |
-| 4,194,304 | 1.26 ms | 10.66 ms | 8.48x [8.41 – 8.55] | 12.89 ms | 10.2x [10.2 – 10.3] |
-| 16,777,216 | 6.31 ms | 42.64 ms | 6.76x [6.74 – 6.79] | 51.89 ms | 8.23x [8.20 – 8.26] |
-| overall |  |  | 5.87x [5.86 – 5.88] |  | 20.9x [20.8 – 20.9] |
+| 16 | 2.8 ns | 7.0 ns | 2.49x [2.48 – 2.49] | 314.8 ns | 112x [112 – 112] |
+| 64 | 6.6 ns | 22.4 ns | 3.40x [3.40 – 3.41] | 359.4 ns | 54.7x [54.60 – 54.71] |
+| 256 | 20.9 ns | 85.7 ns | 4.09x [4.09 – 4.10] | 539.2 ns | 25.8x [25.74 – 25.80] |
+| 1,024 | 77.3 ns | 337.2 ns | 4.36x [4.35 – 4.37] | 1.3 us | 17.4x [17.34 – 17.46] |
+| 4,096 | 285.3 ns | 1.3 us | 4.60x [4.56 – 4.64] | 4.3 us | 15.0x [14.92 – 15.16] |
+| 16,384 | 1.6 us | 5.9 us | 3.65x [3.62 – 3.67] | 40.5 us | 25.0x [24.97 – 25.02] |
+| 65,536 | 6.3 us | 157.0 us | 24.8x [24.76 – 24.83] | 195.3 us | 30.8x [30.78 – 30.89] |
+| 262,144 | 32.2 us | 659.8 us | 20.5x [20.41 – 20.56] | 797.0 us | 24.7x [24.66 – 24.82] |
+| 1,048,576 | 171.5 us | 2.66 ms | 15.5x [15.43 – 15.51] | 3.22 ms | 18.8x [18.69 – 18.78] |
+| 4,194,304 | 1.50 ms | 10.67 ms | 7.12x [7.04 – 7.33] | 12.85 ms | 8.59x [8.49 – 8.84] |
+| 16,777,216 | 7.17 ms | 42.72 ms | 5.96x [5.92 – 5.98] | 51.74 ms | 7.21x [7.16 – 7.23] |
+| overall |  |  | 6.48x [6.47 – 6.50] |  | 22.9x [22.87 – 22.97] |
 
 `few_selected`:
 
 | n | kernel | naive C | speedup [95%] | NumPy | speedup [95%] |
 |---|---|---|---|---|---|
-| 16 | 3.3 ns | 3.7 ns | 1.10x [1.08 – 1.12] | 259.0 ns | 77.5x [77.2 – 77.7] |
-| 64 | 3.6 ns | 9.4 ns | 2.61x [2.60 – 2.62] | 305.2 ns | 84.8x [84.8 – 84.9] |
-| 256 | 11.1 ns | 30.6 ns | 2.74x [2.72 – 2.75] | 352.3 ns | 31.6x [31.6 – 31.6] |
-| 1,024 | 37.7 ns | 122.5 ns | 3.25x [3.25 – 3.26] | 593.3 ns | 15.7x [15.7 – 15.8] |
-| 4,096 | 216.1 ns | 469.1 ns | 2.17x [2.17 – 2.17] | 1.4 us | 6.60x [6.58 – 6.61] |
-| 16,384 | 808.8 ns | 2.0 us | 2.41x [2.41 – 2.42] | 4.6 us | 5.73x [5.73 – 5.73] |
-| 65,536 | 3.0 us | 7.9 us | 2.67x [2.65 – 2.69] | 32.5 us | 11.0x [10.9 – 11.1] |
-| 262,144 | 12.6 us | 99.7 us | 7.88x [7.84 – 7.93] | 183.3 us | 14.5x [14.4 – 14.5] |
-| 1,048,576 | 103.0 us | 451.6 us | 4.38x [4.38 – 4.39] | 752.8 us | 7.31x [7.29 – 7.32] |
-| 4,194,304 | 739.1 us | 1.82 ms | 2.46x [2.45 – 2.47] | 3.06 ms | 4.13x [4.12 – 4.15] |
-| 16,777,216 | 4.42 ms | 7.25 ms | 1.64x [1.64 – 1.64] | 12.30 ms | 2.78x [2.78 – 2.79] |
-| overall |  |  | 2.67x [2.67 – 2.68] |  | 12.9x [12.9 – 12.9] |
+| 16 | 2.8 ns | 4.0 ns | 1.40x [1.39 – 1.41] | 259.2 ns | 91.3x [91.28 – 91.35] |
+| 64 | 4.3 ns | 9.5 ns | 2.23x [2.23 – 2.24] | 305.4 ns | 71.7x [71.70 – 71.78] |
+| 256 | 12.7 ns | 32.0 ns | 2.52x [2.48 – 2.53] | 353.3 ns | 27.8x [27.80 – 27.83] |
+| 1,024 | 41.5 ns | 119.1 ns | 2.87x [2.84 – 2.93] | 592.3 ns | 14.3x [14.28 – 14.30] |
+| 4,096 | 149.5 ns | 476.9 ns | 3.19x [3.17 – 3.22] | 1.4 us | 9.48x [9.47 – 9.49] |
+| 16,384 | 857.1 ns | 2.0 us | 2.31x [2.30 – 2.31] | 4.6 us | 5.31x [5.31 – 5.31] |
+| 65,536 | 3.1 us | 7.8 us | 2.52x [2.51 – 2.53] | 32.0 us | 10.3x [10.22 – 10.34] |
+| 262,144 | 13.8 us | 100.0 us | 7.27x [7.23 – 7.30] | 182.3 us | 13.2x [13.20 – 13.30] |
+| 1,048,576 | 104.4 us | 451.8 us | 4.33x [4.32 – 4.33] | 752.4 us | 7.21x [7.19 – 7.22] |
+| 4,194,304 | 806.5 us | 1.83 ms | 2.27x [2.25 – 2.29] | 3.08 ms | 3.82x [3.78 – 3.84] |
+| 16,777,216 | 4.97 ms | 7.47 ms | 1.50x [1.48 – 1.52] | 12.41 ms | 2.50x [2.46 – 2.52] |
+| overall |  |  | 2.65x [2.64 – 2.66] |  | 12.6x [12.54 – 12.58] |
 
-All distributions: 3.96x [3.95 – 3.97] over naive C, 16.4x [16.4 – 16.4] over NumPy
+All distributions: 4.14x [4.14 – 4.15] over naive C, 17.0x [16.94 – 16.98] over NumPy.
+
+Against the blend of attempt 5, the kernel before issue 70 (`uv run judge compare maskfill_f64 --against a71e579`): significantly faster, 1.052x [1.028 – 1.077]; half_selected 1.15x (1.17x to 1.47x from 64 to 16,384, level from 65,536 up), few_selected 0.96x (0.73x at 64, where the head of attempt 8 is not paid back, level from 16,384 up). The intervals of that run are wide: two other judges ran on other cores.
 
 The kernel writes no buffer other than x, so the judge has no close-placement table for it.
 
 What holds it:
 
-- **half_selected: 0.09 to 0.12 ns per element up to 65,536,** about two cycles per four elements, and 0.13 to 0.17 at 262,144 and 1,048,576. Knock-out variants in a micro-benchmark at 1,024 elements (no store, no load of x, no widening of the mask) each ran at 1.6 to 2.0 cycles, so no single part is the limit. The naive C is so far behind here (a mispredicted branch every second element) that the speedup over it is 15x to 25x from 65,536 to 1,048,576. Below that the naive C's branch is predicted from the repeated timing inputs, and the speedup is 2x to 4x.
-- **few_selected:** the sparse block, 0.035 to 0.05 ns per element up to 262,144, 2x to 8x over the naive C from 64 elements up.
-- **16,777,216:** memory. Every line of x is read and written back with half selected.
+- **It never writes an element the mask does not select,** in any path: masked stores in dense blocks and groups, single stores in sparse blocks. So on x86-64 the caller's constraint of decision 1 in `docs/kernel-findings.md` does not hold, and the binding runs it without the interpreter lock above its size threshold.
+- **half_selected: one table load and one masked store per four elements,** 0.07 ns per element from 1,024 to 4,096, 0.10 at 16,384 to 65,536. From 4,194,304 up it is memory, as the blend was: the prefetch of attempt 11 keeps it level with the blend there.
+- **few_selected:** the sparse block, unchanged.
 
 The candidates the design lists for this kernel (`docs/x86-64-design.md`):
 
 | Candidate | Outcome |
 |---|---|
-| `vmaskmovpd` stores only the selected elements | Measured, not kept (attempt 3): 1.6x faster up to 4,096 elements with half selected, 0.86x at 65,536 and 1,048,576. It removes the rewrite caveat, so the decision is a person's |
-| The same load, blend and store | Kept (attempts 1 and 5), with the lane mask from a table |
-| Masked loads and stores for leftover elements | Not tried: open issue 3 of the design. The last 1 to 3 elements take a scalar loop |
-| Non-temporal stores | Not tried: the kernel stores to the buffer it has just read |
-| Alignment of data | Rejected (attempt 6) |
+| `vmaskmovpd` stores only the selected elements | Kept (attempts 7, 8 and 11), after a person's decision in issue 70. First measured in attempt 3 |
+| The same load, blend and store | Kept until issue 70 (attempts 1 and 5); replaced by the masked store |
+| Masked loads and stores for leftover elements | The last 1 to 3 elements of an array of four or more by one masked store that overlaps the group before it (attempt 7); below four elements a scalar loop, since the mask bytes past n may not be read |
+| Non-temporal stores | Not tried: a masked non-temporal store does not exist in AVX2 |
+| Alignment of data | Rejected for the blend (attempt 6), kept for the masked store (attempt 8) |
 | Alignment of code | The block loop starts on a 64-byte boundary. Not varied |
+| Prefetch ahead of the stores | Kept for arrays of more than 8,192 elements (attempt 11) |
 | An output just behind the input | Does not apply: one buffer |
-| Instructions slow on other x86-64 processors | None in the kept kernel. Attempt 3's `vmaskmovpd` is one |
+| Instructions slow on other x86-64 processors | `vmaskmovpd` |
 
-Left untried: a prefetch of the store's lines for attempt 3; a second sparse tier for blocks with five to eight selected elements (the judge times 5% and 50%, so `compare` could not see it).
+Left untried: a second sparse tier for blocks with five to eight selected elements (the judge times 5% and 50%, so `compare` could not see it); `prefetchw`, which asks for the line in the state a store needs, is outside x86-64-v3 as the judge assembles it.
 
-Found here and worth trying on ARM64: nothing new; the store-only sparse block is the ARM64 kernel's own attempt 7.
+Found here and worth trying on ARM64: nothing that removes the ARM64 caveat. ARM64 has no masked store in NEON; the rewrite stays there.

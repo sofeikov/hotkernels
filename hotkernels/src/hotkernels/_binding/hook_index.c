@@ -526,11 +526,16 @@ static PyObject *index_get(PyObject *self, PyObject *index) {
 // The maskfill kernels. See binding.h. Shared with the function hooks for
 // np.putmask and np.copyto.
 //
-// maskfill_f64 rewrites elements the mask does not select with their own
-// bits. The interpreter lock stays held throughout, so no other Python thread
-// can write one of them in between and have its write undone. maskfill_f32
-// does not rewrite them on either architecture; it keeps the lock as well, so
-// that the four element types behave alike.
+// On ARM64 maskfill_f64 rewrites elements the mask does not select with their
+// own bits. There the interpreter lock stays held throughout, so no other
+// Python thread can write one of them in between and have its write undone;
+// maskfill_f32, which does not rewrite them, keeps the lock as well, so that
+// the four element types behave alike. On x86-64 neither kernel writes an
+// element the mask does not select (both store with masked stores), so the
+// lock is released above HK_NOGIL_MIN_N elements, as the other hooks do. The
+// mask was found clean with the lock held; a thread that changes it meanwhile
+// cannot send the kernels outside x, since on x86-64 they take any byte that
+// is not zero as True.
 //
 // The kernels move bits and never compute with them, so int64 goes to the
 // float64 kernel and int32 to the float32 one, each with the value's bits.
@@ -566,8 +571,14 @@ HK_NOINLINE bool hk_try_maskfill(PyObject *array, PyObject *selector, PyObject *
     // A boolean view of x's own memory would be read while it is written.
     if (!hk_disjoint(PyArray_DATA(x), (size_t)n * element, PyArray_DATA(mask), (size_t)n)) HK_DECLINE(false);
     if (!hk_mask_is_clean(PyArray_DATA(mask), (size_t)n)) HK_DECLINE(false);
+#if defined(__x86_64__)
+    HK_BEGIN_NOGIL(n)
+#endif
     if (kernel == HK_MASKFILL_F64) maskfill_f64(PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, fill.f64);
     else maskfill_f32(PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, fill.f32);
+#if defined(__x86_64__)
+    HK_END_NOGIL
+#endif
     hk_take(kernel);
     return true;
 }

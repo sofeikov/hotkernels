@@ -195,7 +195,7 @@ The lock is released for the scan, the kernels and the loop from 8,192 elements.
 - **`return_counts`, `return_inverse`, `return_index`.** Out of scope here, since no call in the application asks for them; recorded as [issue 200](https://github.com/sofeikov/hotkernels/issues/200) and built since: [Counts, an inverse and first indices](#counts-an-inverse-and-first-indices).
 - **Other element types.** Labels from Python lists are `int64` on both platforms; `int32` and `uint8` labels can follow with kernels of their own.
 - **`sorted=False` and `np.unique_values`.** Their order is NumPy's hash set's.
-- **Labels spread over 65 or more values, on x86-64.** The x86-64 kernel's window takes ten neighbouring values in a range of 256, which is all the spec times; spread labels are a store each ([issue 241](https://github.com/sofeikov/hotkernels/issues/241)).
+- **Labels spread over 65 or more values, on x86-64.** The x86-64 kernel's window takes ten neighbouring values in a range of 256; spread labels are a store each. Since [issue 241](https://github.com/sofeikov/hotkernels/issues/241) the spec times them (labels uniform over the range of 256, and sorted), and the kernel is 1.32x and 1.61x over the naive C on them. A faster path for 65 to 128 values, a set of two 64-bit words, is not built.
 
 ## What changed in the building
 
