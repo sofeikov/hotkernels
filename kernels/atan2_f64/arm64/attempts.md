@@ -35,6 +35,21 @@ The kernel must give the bits of macOS's C library `atan2`, which NumPy's loop c
 - **compare:** significantly faster: 1.03x [1.00 – 1.06] at load 82, then 1.016x [1.013 – 1.018] at load 39 to 56; 1.01x to 1.02x at every size.
 - **Kept:** yes
 
+## 5. Vector B a few instructions behind A
+
+- **Idea:** in each block of the iteration (before the rotations, each rotation, the exponent test, the series) start B four instructions after A, so that the two vectors do not reach the same unit, the divider above all, in the same cycle.
+- **check:** pass, 62,419 cases.
+- **compare:** significantly slower, 0.990x [0.989 – 0.991]. Load 47 to 60.
+- **Kept:** no
+- **Notes:** the core reorders within a window far larger than four instructions; the static order only lengthens B's chain.
+
+## 6. `s v` before the far-apart mask
+
+- **Idea:** `sv = s v` was computed after `v` was masked to 0 where the exponents are more than 30 apart, so the `fmul` waited for the exponent test. Multiply first and mask `sv` instead: the product of `v` and ±1 raises nothing, the two differ only in the sign of a zero in a lane whose result is `lo + hi`, and the multiply runs beside the test, about four cycles off the chain before the first division.
+- **check:** pass, 62,419 cases.
+- **compare:** significantly faster, 1.007x [1.005 – 1.008]. Load 26 to 46.
+- **Kept:** yes
+
 ## What to try next
 
 - **Two vectors per iteration.** One iteration is a long chain: two divisions, the double-double polynomial, the final sums. Interleaving two independent vectors would let one's divisions overlap the other's polynomial. This is what would make the kernel faster than the library on data whose branches the library predicts, such as `particle_filter`'s bearings, where both take about 7 ns an element.

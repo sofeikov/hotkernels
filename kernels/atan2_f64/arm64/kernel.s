@@ -205,6 +205,8 @@ Lquad:
     fmla v20.2d, v7.2d, v2.d[1]
     fmla v5.2d, v18.2d, v2.d[1]
     ldr q2, [x9, #288]
+    fmul v21.2d, v21.2d, v1.2d
+    fmul v22.2d, v22.2d, v0.2d
     ushr v18.2d, v28.2d, #52
     ushr v7.2d, v17.2d, #52
     ushr v8.2d, v1.2d, #52
@@ -213,96 +215,94 @@ Lquad:
     sub v30.2d, v7.2d, v30.2d
     cmhi v8.2d, v8.2d, v2.2d
     cmhi v2.2d, v30.2d, v2.2d
-    cmeq v30.2d, v1.2d, #0
-    cmeq v7.2d, v0.2d, #0
-    bic v30.16b, v8.16b, v30.16b
-    bic v7.16b, v2.16b, v7.16b
-    orr v30.16b, v24.16b, v30.16b
-    orr v7.16b, v30.16b, v7.16b
-    bic v1.16b, v1.16b, v8.16b
-    bic v0.16b, v0.16b, v2.16b
-    fmul v1.2d, v21.2d, v1.2d
-    fmul v0.2d, v22.2d, v0.2d
-    ldp q22, q21, [x9, #128]
+    cmeq v1.2d, v1.2d, #0
+    cmeq v0.2d, v0.2d, #0
+    bic v1.16b, v8.16b, v1.16b
+    bic v0.16b, v2.16b, v0.16b
+    orr v1.16b, v24.16b, v1.16b
+    orr v0.16b, v1.16b, v0.16b
+    bic v21.16b, v21.16b, v8.16b
+    bic v22.16b, v22.16b, v2.16b
+    ldp q1, q24, [x9, #128]
     ldr q30, [x9, #160]
-    ldr q24, [x9, #208]
-    fdiv v18.2d, v1.2d, v28.2d
-    fdiv v26.2d, v0.2d, v17.2d
+    ldr q7, [x9, #208]
+    fdiv v18.2d, v21.2d, v28.2d
+    fdiv v26.2d, v22.2d, v17.2d
     fmul v16.2d, v18.2d, v18.2d
     fmul v23.2d, v26.2d, v26.2d
-    fmls v1.2d, v18.2d, v28.2d
-    fmls v0.2d, v26.2d, v17.2d
-    fmls v1.2d, v27.2d, v18.2d
-    fmls v0.2d, v9.2d, v26.2d
-    fdiv v28.2d, v1.2d, v28.2d
-    fdiv v17.2d, v0.2d, v17.2d
-    fmul v0.2d, v16.2d, v3.d[1]
+    fmls v21.2d, v18.2d, v28.2d
+    fmls v22.2d, v26.2d, v17.2d
+    fmls v21.2d, v27.2d, v18.2d
+    fmls v22.2d, v9.2d, v26.2d
+    fdiv v28.2d, v21.2d, v28.2d
+    fdiv v17.2d, v22.2d, v17.2d
+    fmul v22.2d, v16.2d, v3.d[1]
     fmul v3.2d, v23.2d, v3.d[1]
-    fadd v1.2d, v0.2d, v31.2d
+    fadd v21.2d, v22.2d, v31.2d
     fadd v9.2d, v3.2d, v31.2d
-    fsub v27.2d, v31.2d, v1.2d
+    fsub v27.2d, v31.2d, v21.2d
     fsub v25.2d, v31.2d, v9.2d
-    fadd v27.2d, v0.2d, v27.2d
+    fadd v27.2d, v22.2d, v27.2d
     fadd v25.2d, v3.2d, v25.2d
-    fadd v27.2d, v27.2d, v24.2d
-    fadd v24.2d, v25.2d, v24.2d
-    fmul v25.2d, v18.2d, v1.2d
+    fadd v27.2d, v27.2d, v7.2d
+    fadd v7.2d, v25.2d, v7.2d
+    fmul v25.2d, v18.2d, v21.2d
     fmul v3.2d, v26.2d, v9.2d
-    fneg v0.2d, v25.2d
+    fneg v22.2d, v25.2d
     fneg v29.2d, v3.2d
-    fmla v0.2d, v18.2d, v1.2d
+    fmla v22.2d, v18.2d, v21.2d
     fmla v29.2d, v26.2d, v9.2d
-    fmla v0.2d, v18.2d, v27.2d
-    fmla v29.2d, v26.2d, v24.2d
-    fmla v0.2d, v28.2d, v1.2d
+    fmla v22.2d, v18.2d, v27.2d
+    fmla v29.2d, v26.2d, v7.2d
+    fmla v22.2d, v28.2d, v21.2d
     fmla v29.2d, v17.2d, v9.2d
-    fmul v18.2d, v18.2d, v22.d[0]
-    fmul v22.2d, v26.2d, v22.d[0]
-    fadd v26.2d, v16.2d, v21.2d
-    fadd v21.2d, v23.2d, v21.2d
+    fmul v18.2d, v18.2d, v1.d[0]
+    fmul v1.2d, v26.2d, v1.d[0]
+    fadd v26.2d, v16.2d, v24.2d
+    fadd v24.2d, v23.2d, v24.2d
     fadd v9.2d, v16.2d, v30.2d
     fadd v30.2d, v23.2d, v30.2d
-    ldp q17, q1, [x9, #176]
-    ldp q28, q24, [x9, #176]
+    ldp q17, q21, [x9, #176]
+    ldp q28, q7, [x9, #176]
     fmla v17.2d, v26.2d, v16.2d
-    fmla v28.2d, v21.2d, v23.2d
-    fmla v1.2d, v9.2d, v16.2d
-    fmla v24.2d, v30.2d, v23.2d
+    fmla v28.2d, v24.2d, v23.2d
+    fmla v21.2d, v9.2d, v16.2d
+    fmla v7.2d, v30.2d, v23.2d
     fmul v17.2d, v17.2d, v16.2d
     fmul v28.2d, v28.2d, v23.2d
-    fmul v16.2d, v1.2d, v16.2d
-    fmul v23.2d, v24.2d, v23.2d
+    fmul v16.2d, v21.2d, v16.2d
+    fmul v23.2d, v7.2d, v23.2d
     fmul v16.2d, v18.2d, v16.2d
-    fmul v23.2d, v22.2d, v23.2d
+    fmul v23.2d, v1.2d, v23.2d
     fmul v17.2d, v16.2d, v17.2d
     fmul v28.2d, v23.2d, v28.2d
     fadd v23.2d, v19.2d, v25.2d
     fadd v16.2d, v4.2d, v3.2d
-    fsub v22.2d, v19.2d, v23.2d
+    fsub v1.2d, v19.2d, v23.2d
     fsub v18.2d, v4.2d, v16.2d
-    fadd v22.2d, v25.2d, v22.2d
+    fadd v1.2d, v25.2d, v1.2d
     fadd v18.2d, v3.2d, v18.2d
     fadd v17.2d, v20.2d, v17.2d
     fadd v28.2d, v5.2d, v28.2d
-    fadd v0.2d, v17.2d, v0.2d
+    fadd v22.2d, v17.2d, v22.2d
     fadd v29.2d, v28.2d, v29.2d
-    fadd v0.2d, v22.2d, v0.2d
+    fadd v22.2d, v1.2d, v22.2d
     fadd v29.2d, v18.2d, v29.2d
-    fadd v0.2d, v23.2d, v0.2d
+    fadd v22.2d, v23.2d, v22.2d
     fadd v29.2d, v16.2d, v29.2d
     fadd v19.2d, v20.2d, v19.2d
     fadd v4.2d, v5.2d, v4.2d
-    bit v0.16b, v19.16b, v8.16b
+    bit v22.16b, v19.16b, v8.16b
     bit v29.16b, v4.16b, v2.16b
     ldp q2, q4, [x0, #-32]
     ushr v2.2d, v2.2d, #63
     ushr v4.2d, v4.2d, #63
-    sli v0.2d, v2.2d, #63
+    sli v22.2d, v2.2d, #63
     sli v29.2d, v4.2d, #63
-    addp d7, v7.2d
-    fmov x10, d7
+    addp d0, v0.2d
+    fmov x10, d0
     cbnz x10, Lslow_quad
-    stp q0, q29, [x2], #32
+    stp q22, q29, [x2], #32
     sub     x3, x3, #4
     b       Lquad
 
