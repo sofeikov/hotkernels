@@ -184,8 +184,8 @@ The machine was busy with other sessions and the CI runner throughout.
   | 4,194,304 | 305.8 ns | 373.6 ns | 0.81x [0.57 – 1.15] n.s. |
   | 16,777,216 | 334.1 ns | 549.3 ns | 0.63x [0.59 – 0.68] |
 
-  One-minute load 49.7 at the end (27.3 over five minutes); the run had waited
-  for a quieter machine and did not get one.
+  One-minute load 49.7 at the end (27.3 over five minutes); the load at the
+  start was not recorded. The figures are indicative.
 - **Kept:** yes
 - **Notes:** the same figures as the left kernel's attempt 15 within a few
   per cent at every size, losses from 1,048,576 included. Those losses have
