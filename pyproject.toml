@@ -17,7 +17,7 @@ dependencies = [
     "packaging>=24.0",
     "pygments>=2.17",
     # The lazy layer's prototype, prototypes/lazy/, takes the shape of each call it defers from shaperules.
-    "shaperules>=0.9.0",
+    "shaperules>=0.10.0",
     "towncrier>=24.8",
     "typer>=0.29.1",
 ]

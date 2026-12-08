@@ -2,10 +2,10 @@
 
 `rules.py` decides which calls are deferred and asks NumPy for the element
 type of each. The shape of an element-by-element call, a matrix product, a
-reduction, a running total, a search, a stack and a view comes from here:
-each length of each operand is written as a size of shaperules, the rule of
-shaperules that stands for the call is asked, and its answer is written back
-as lengths. Indexing by arrays, a partition and the positions of what is not
+reduction, a running total, a search, a stack, a partition and a view comes
+from here: each length of each operand is written as a size of shaperules,
+the rule of shaperules that stands for the call is asked, and its answer is
+written back as lengths. Indexing by arrays and the positions of what is not
 zero keep rules of their own in `rules.py`, which depend on the index's
 values or give a length that is not known.
 
@@ -41,21 +41,24 @@ MASK_NAME = "k"
 LOST_NAME = "f"
 # The kinds of call answered here, as `rules.py` names them. They are written again and not imported: `rules`
 # imports this module.
-ELEMENTWISE, MATRIX_PRODUCT, REDUCTION, SCAN, SEARCH, STACK, VIEW = (
-    "elementwise", "matmul", "reduction", "scan", "search", "stack", "view")
-KINDS = frozenset({ELEMENTWISE, MATRIX_PRODUCT, REDUCTION, SCAN, SEARCH, STACK, VIEW})
+ELEMENTWISE, MATRIX_PRODUCT, ORDERING, REDUCTION, SCAN, SEARCH, STACK, VIEW = (
+    "elementwise", "matmul", "ordering", "reduction", "scan", "search", "stack", "view")
+KINDS = frozenset({ELEMENTWISE, MATRIX_PRODUCT, ORDERING, REDUCTION, SCAN, SEARCH, STACK, VIEW})
 # What `shape_of_call` answers for a call that is NumPy's to answer: shaperules proved that NumPy raises, or no rule
 # reads an argument as written. The caller has NumPy raise its own exception, or makes the call at once.
 REFUSED = "refused"
-# The rule of shaperules for each view function, called with the view's shape and the function's other arguments
-# as the function names them. `np.reshape` and `np.ravel` are read apart: their other arguments choose an order
-# or refuse a copy, which does not change the shape.
-VIEW_RULES = {np.transpose: shaperules.transpose, np.swapaxes: shaperules.swapaxes,
-              np.expand_dims: shaperules.expand_dims, np.squeeze: shaperules.squeeze}
+# The rule of shaperules for each matrix product.
+PRODUCT_RULES = {np.matmul: shaperules.matmul, np.dot: shaperules.dot}
+# The rule of shaperules for each view function and for the partition, called with the operand's shape and the
+# function's other arguments, which shaperules names as NumPy does. `np.reshape` and `np.ravel` are read apart:
+# their other arguments choose an order or refuse a copy, which does not change the shape.
+NAMED_RULES = {np.transpose: shaperules.transpose, np.swapaxes: shaperules.swapaxes,
+               np.expand_dims: shaperules.expand_dims, np.squeeze: shaperules.squeeze, np.partition: shaperules.partition}
+# The arguments of a function of NAMED_RULES that choose how its result is made and not its shape: a partition's
+# `kind=` and `order=`, which `rules.py` defers at NumPy's defaults only.
+NOT_SHAPES = frozenset({"kind", "order"})
 # The keywords `np.reshape` names its new shape by. `newshape` is the name NumPy 2.0 to 2.3 also take.
 RESHAPE_KEYWORDS = ("shape", "newshape")
-# The arguments that are axes, by the name NumPy gives them, in the view functions of VIEW_RULES.
-AXIS_NAMES = frozenset({"axes", "axis", "axis1", "axis2"})
 
 # The signature of each view function, read once.
 _signatures: dict[Callable[..., Any], inspect.Signature] = {}
@@ -118,34 +121,13 @@ def _sizes(operand: Any) -> tuple:
     return tuple(size_of(length) for length in getattr(operand, "shape", ()))
 
 
-def _axis(axis: Any) -> Any:
-    """Write an axis argument with Python integers, as shaperules reads one.
-
-    shaperules 0.9.0 does not read an axis that is a NumPy integer, which
-    NumPy reads with `operator.index` (sofeikov/shaperules#65).
+def _named(operation: Callable[..., Any], operand: tuple, args: tuple, kwargs: dict) -> Any:
+    """Ask the rule of shaperules for a view or a partition, whose other arguments it reads by name.
 
     Args:
-        axis: None, an integer of any kind, or a sequence of them.
-
-    Returns:
-        The same axes, each a Python `int`; anything else as it is, for the rule to refuse.
-    """
-    if axis is None or isinstance(axis, (bool, int)):
-        return axis
-    if hasattr(axis, "__index__"):
-        return operator.index(axis)
-    if isinstance(axis, (tuple, list)):
-        return tuple(_axis(each) for each in axis)
-    return axis
-
-
-def _view(operation: Callable[..., Any], viewed: tuple, args: tuple, kwargs: dict) -> Any:
-    """Ask the rule of shaperules for a view.
-
-    Args:
-        operation: The view function, or `operator.getitem` for a basic index.
-        viewed: The shape of the array viewed.
-        args: The view's positional arguments, the array first.
+        operation: The view function, `operator.getitem` for a basic index, or `np.partition`.
+        operand: The shape of the array viewed or partitioned.
+        args: The call's positional arguments, the array first.
         kwargs: Its keyword arguments.
 
     Returns:
@@ -155,16 +137,16 @@ def _view(operation: Callable[..., Any], viewed: tuple, args: tuple, kwargs: dic
         TypeError: For arguments the function does not take.
     """
     if operation is operator.getitem:
-        return shaperules.index(viewed, args[1])
+        return shaperules.index(operand, args[1])
     if operation is np.ravel:
-        return shaperules.reshape(viewed, (-1,))
+        return shaperules.reshape(operand, (-1,))
     signature = _signatures.get(operation)
     if signature is None:
         signature = _signatures[operation] = inspect.signature(operation)
     named = dict(list(signature.bind(*args, **kwargs).arguments.items())[1:])
     if operation is np.reshape:
-        return shaperules.reshape(viewed, next(named[key] for key in RESHAPE_KEYWORDS if named.get(key) is not None))
-    return VIEW_RULES[operation](viewed, *(_axis(value) if key in AXIS_NAMES else value for key, value in named.items()))
+        return shaperules.reshape(operand, next(named[key] for key in RESHAPE_KEYWORDS if named.get(key) is not None))
+    return NAMED_RULES[operation](operand, **{key: value for key, value in named.items() if key not in NOT_SHAPES})
 
 
 def _asked(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict, operands: tuple) -> Any:
@@ -188,14 +170,14 @@ def _asked(kind: str, operation: Callable[..., Any], args: tuple, kwargs: dict, 
     if kind == ELEMENTWISE:
         return shaperules.broadcast(*shapes)
     if kind == MATRIX_PRODUCT:
-        return (shaperules.matmul if operation is np.matmul else shaperules.dot)(*shapes)
+        return PRODUCT_RULES[operation](*shapes)
     if kind == STACK:
         return shaperules.dstack(shapes)
     if kind == SEARCH:
         return shaperules.searchsorted(*shapes)
-    if kind == VIEW:
-        return _view(operation, shapes[0], args, kwargs)
-    axis = _axis(args[1] if len(args) > 1 else kwargs.get("axis"))
+    if kind in (VIEW, ORDERING):
+        return _named(operation, shapes[0], args, kwargs)
+    axis = args[1] if len(args) > 1 else kwargs.get("axis")
     if kind == SCAN:
         return shaperules.cumulative(shapes[0], axis)
     return shaperules.reduce(shapes[0], axis, bool(kwargs.get("keepdims", False)))

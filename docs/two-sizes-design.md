@@ -52,12 +52,13 @@ Not done, and owed: every judge run here was made with `--unlocked`, because the
 | `np.interp` takes the kernel for fewer than 2^32 sample points | No upper limit | The kernel already sends a longer table down its one-at-a-time path |
 | The needle of `searchsorted` may be a Python float | Or a Python int that a double holds exactly | `np.searchsorted(a, 3)` is as common, and NumPy converts the int the same way |
 | Nothing about what a call costs when it is passed on | Keyword names are compared in place instead of through a library call | `side='right'` and `left=` reach the hooks' argument matching before being passed on, which cost about 35 ns per call. It is now 10 to 25 ns, on calls of 300 ns and up. A call rejected by its element type still costs under 2 ns |
+| 64 and 1,000 needles timed | 15 needles timed as well (`k15`) | Neither of the two reaches the one-at-a-time path: 64 is a full group at every length of `a`. A faster path for a few needles passed `check` and could not be kept, since `compare` saw nothing ([issue 65](https://github.com/sofeikov/kernel-arena/issues/65)). The third sweep adds about as much to `compare` and `run` as each of the other two |
 | Check time not discussed | `judge check searchsorted_f64` takes 22 seconds, down from about two minutes, with three times the cases | Reusing prepared inputs, which the proposal introduced to keep the scalar sets affordable, removed most of what the check cost before |
 
 | Left for later | Issue |
 |---|---|
 | A locked re-run of both kernels on a quiet machine, a recorded `delivery time`, and the README's chart | [38](https://github.com/sofeikov/hotkernels/issues/38) |
-| A path for fewer than 64 needles against an array of 64 or more, which go one at a time | [39](https://github.com/sofeikov/hotkernels/issues/39) |
+| A path for fewer than 64 needles against an array of 64 or more, which go one at a time | [39](https://github.com/sofeikov/hotkernels/issues/39), done since on ARM64 for `searchsorted_f64` and `interp_f64`: eight at a time ([kernel-findings.md](kernel-findings.md)); `searchsorted_right_f64` still one at a time |
 | A judge check that the search kernels stay inside their buffers on unsorted input | [40](https://github.com/sofeikov/hotkernels/issues/40), done since: [judge-design.md](judge-design.md#inputs-outside-the-domain) |
 | `side='right'` for `np.searchsorted`, which `np.digitize` asks for by default | [41](https://github.com/sofeikov/hotkernels/issues/41), done since: [searchsorted-right-design.md](searchsorted-right-design.md) |
 
@@ -139,7 +140,8 @@ void searchsorted_f64(const double *a, const double *v, int64_t *out, size_t n, 
 |---|---|---|
 | default | 64 | One full group of the widest path that works in cache. Full sweep; timed |
 | `none`, `one` | 0, 1 | The empty call, and a single needle |
-| `k15`, `k16`, `k17` | 15, 16, 17 | Either side of the first group width, and one leftover |
+| `k15` | 15 | Fewer than the first group width, so one needle at a time at every length of `a` on ARM64. Timed |
+| `k16`, `k17` | 16, 17 | The first group width, and one leftover |
 | `k63`, `k65` | 63, 65 | Either side of the second |
 | `k127`, `k128`, `k129` | 127, 128, 129 | Either side of the third |
 | `many` | 1,000 | Several groups and a leftover in every path (1,000 leaves 8, 40 and 104). Timed |
@@ -156,12 +158,13 @@ void interp_f64(const double *x, const double *xp, const double *fp, double *out
 |---|---|---|
 | default | 64 | One full group. Full sweep; timed |
 | `none`, `one` | 0, 1 | |
-| `k15`, `k16`, `k17`, `k63`, `k65` | | Either side of both group widths |
+| `k15` | 15 | Fewer than one group, so one query at a time at every `n` on ARM64. Timed |
+| `k16`, `k17`, `k63`, `k65` | | Either side of both group widths |
 | `many` | 1,000 | Timed |
 
 ### What is timed
 
-Each kernel is timed twice across the sweep of `n`: 64 needles and 1,000 needles per call. `compare` therefore measures both, and a change that speeds one up at the other's expense shows as such.
+Each kernel is timed three times across the sweep of `n`: 15, 64 and 1,000 needles per call. `compare` therefore measures all three, and a change that speeds one up at another's expense shows as such. 64 is one full group and 1,000 is several groups and a leftover, in every path; 15 is fewer than any group, which on ARM64 sends every call down the one-at-a-time path at every length of `a`. Without it no timed call reached that path, and `compare` reported exactly 1.000x for a change to it however much faster it was ([issue 65](https://github.com/sofeikov/kernel-arena/issues/65)).
 
 The figures published so far (8.84x and 22.7x over NumPy "at 1,048,576 elements") were taken with both lengths equal to a million. That shape is no longer timed. The findings and the README are re-measured in the new shape and say which two numbers a figure was taken at.
 

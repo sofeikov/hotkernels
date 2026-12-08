@@ -869,7 +869,6 @@ def test_other_numpy_calls_are_made_at_once_and_stay_lazy():
         "argsort": (numpy.argsort(-x), numpy.argsort(-data)),
         "ravel in another order": ((x * 2).reshape(5, 10).ravel(order="F"), (data * 2).reshape(5, 10).ravel(order="F")),
         "concatenate": (numpy.concatenate([x, data]), numpy.concatenate([data, data])),
-        "dot of three dimensions": (numpy.dot(x.reshape(2, 5, 5), x.reshape(2, 5, 5)), numpy.dot(data.reshape(2, 5, 5), data.reshape(2, 5, 5))),
         "sort": (numpy.sort(x), numpy.sort(data)),
     }
     for name, (got, expected) in cases.items():
@@ -918,15 +917,18 @@ def test_running_totals_and_searches_are_deferred():
 
 
 def test_dot_and_copy_are_deferred():
-    """np.dot of vectors and matrices is deferred as the matrix product it is; so is a copy, which stays a copy."""
+    """np.dot is deferred, of vectors and matrices, of more dimensions and of a number; so is a copy, which stays a copy."""
     data = numpy.random.default_rng(SEED).standard_normal((4, 6))
     x = lazy.asarray(data)
+    cube, plain_cube = x.reshape(2, 2, 6), data.reshape(2, 2, 6)
     cases = {
         "matrix by matrix": (numpy.dot(x, x.T), numpy.dot(data, data.T)),
         "matrix by vector": (numpy.dot(x, x[0]), numpy.dot(data, data[0])),
         "vector by vector": (numpy.dot(x[0], x[1]), numpy.dot(data[0], data[1])),
         "plain by lazy": (numpy.dot(data.T, x), numpy.dot(data.T, data)),
         "method": (x.dot(x.T), data.dot(data.T)),
+        "three dimensions": (numpy.dot(cube, plain_cube.transpose(0, 2, 1)), numpy.dot(plain_cube, plain_cube.transpose(0, 2, 1))),
+        "a number of no dimensions": (numpy.dot(x.sum(), x), numpy.dot(data.sum(), data)),
         "copy": (numpy.copy(x), numpy.copy(data)),
         "copy, method": (x.copy(), data.copy()),
     }
@@ -937,6 +939,7 @@ def test_dot_and_copy_are_deferred():
     assert graph.COUNTS.at_once == {}
     assert x.copy().gather() is not data and x.gather() is data
     assert str(raised(lambda: numpy.dot(x, x))) == str(raised(lambda: numpy.dot(data, data)))
+    assert str(raised(lambda: numpy.dot(cube, cube))) == str(raised(lambda: numpy.dot(plain_cube, plain_cube)))
 
 
 def test_rounding_is_deferred():
@@ -1787,10 +1790,14 @@ def test_partition_is_deferred():
     assert deferred and graph.COUNTS.at_once == {"ndarray.partition": 1}
     expected = program(numpy, data)
     assert same(expected[0], a.gather()) and same(expected[1], parted.gather())
-    at_once = {"what a mask selects": (numpy.partition(x[x[:, 0] > -9], 1), numpy.partition(plain, 1)),
+    at_once = {"along the axis a mask selects": (numpy.partition(x[x[:, 0] > -9], 1, axis=0), numpy.partition(plain, 1, axis=0)),
                "a kth to be computed": (numpy.partition(x, lazy.arange(3)[1]), numpy.partition(plain, 1))}
     for name, (got, expected) in at_once.items():
         assert not got._node.pending and same(expected, got.gather()), name
+    graph.COUNTS.reset()
+    rows = numpy.partition(x[x[:, 0] > 0], 1)  # Along the rows, whose length is known: deferred.
+    assert rows._node.pending and graph.COUNTS.at_once == {} and graph.COUNTS.needed == {}
+    assert same(numpy.partition(plain[plain[:, 0] > 0], 1), rows.gather())
 
 
 def kernel_calls(hotkernels) -> dict[str, int]:

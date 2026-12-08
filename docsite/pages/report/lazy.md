@@ -107,7 +107,7 @@ The deferred set is narrow in kinds and wide in count:
 | Kind | Examples |
 |---|---|
 | Element by element | every ufunc with one output, the operators, `np.where(c, a, b)`, `np.round`, `x.astype(t)`, `np.copy` |
-| Matrix product | `@`, `np.matmul`, `np.dot` of one or two dimensions |
+| Matrix product | `@`, `np.matmul`, `np.dot` of arrays |
 | Reductions | `sum`, `mean`, `max`, `min`, `prod`, `var`, `std`, `any`, `all`, `argmax`, `argmin`, `np.nanargmax`, `np.count_nonzero`, with an axis and `keepdims` |
 | Running totals and searches | `np.cumsum`, `np.cumprod`, `np.searchsorted` |
 | Arrays side by side | `np.dstack` of arrays of two dimensions |
