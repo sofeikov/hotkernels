@@ -4,50 +4,63 @@
 # rdi = x, rsi = mask, rdx = n, xmm0 = value. Writes value to x[i] wherever
 # mask[i] is not zero. x is read and modified in place.
 #
-# Four elements at a time: `vpmovsxbq` widens four mask bytes to four 64-bit
-# lanes, a compare with zero turns them into a lane mask, and the four
-# elements are loaded, blended with the value and stored back. An element
-# that is not selected is rewritten with its own bits, which the spec allows
-# for a buffer that is read and written in place. The value's bits are copied
-# and never computed with, so a NaN, a signed zero or a denormal arrives
-# unchanged. A mask byte is true when it is not zero, whatever its value.
+# Four elements at a time: the four mask bits give a lane mask, all ones in
+# the lanes whose element is selected, and `vmaskmovpd` stores the value to
+# those lanes only. No element of x is loaded, and an element the mask does
+# not select is never written. The value's bits are copied and never computed
+# with, so a NaN, a signed zero or a denormal arrives unchanged. A mask byte
+# is true when it is not zero, whatever its value.
 #
-# A block of 32 with at most SPARSE_MAX selected elements is not blended.
-# `tzcnt` and `blsr` take the positions out of its mask word, and the value
-# is stored to each: no element is loaded, and a cache line with no selected
-# element is not touched at all.
+# A block of 32 with at most SPARSE_MAX selected elements takes no masked
+# store. `tzcnt` and `blsr` take the positions out of its mask word, and the
+# value is stored to each: a cache line with no selected element is not
+# touched at all.
+#
+# So no path writes an element the mask does not select, and the caller need
+# not own x exclusively: another thread may write the unselected elements
+# meanwhile. (The ARM64 kernel rewrites them with their own bits.)
+#
+# x is first brought to a 32-byte boundary, so that no masked store
+# straddles two cache lines, and in a long array each dense block prefetches
+# the lines PREFETCH_AHEAD bytes ahead, since nothing else loads them before
+# the stores.
 #
 # Paths, by what is left:
+#   first       one masked store of the first four elements, then up to
+#               three of them are skipped to reach the boundary
 #   32 or more  blocks of 32: one mask word, then four single stores or eight
-#               blends
-#   4..31       one blend per 4
-#   1..3        one element at a time, with a branch
+#               masked stores
+#   after them  one masked store per 4, then one for the last four elements,
+#               which overlaps the ones before it
+#   n of 1..3   one element at a time, with a branch
 
-# A block with more selected elements than this is blended.
+# A block with more selected elements than this takes masked stores.
 .set SPARSE_MAX, 4
 
-# Blend the four elements at x + \xoff by the four mask bytes at mask + \moff.
-# ymm0 = the value in every lane, ymm1 = zeros.
-.macro BLEND moff, xoff
-    vpmovsxbq ymm2, dword ptr [rsi + \moff]
-    vpcmpeqq ymm2, ymm2, ymm1           # all ones where the element stays
-    vpand   ymm3, ymm2, [rdi + \xoff]
-    vpandn  ymm2, ymm2, ymm0
-    vpor    ymm3, ymm3, ymm2
-    vmovdqu [rdi + \xoff], ymm3
+# How far ahead of a dense block its lines are prefetched, in bytes.
+.set PREFETCH_AHEAD, 1024
+
+# Dense blocks prefetch while at least this many blocks are left: the lines
+# they ask for are then inside x, and a short array, whose lines are already
+# in a cache, pays nothing for them.
+.set PREFETCH_BLOCKS, 256
+
+# Store the value to the four elements at x + \xoff selected by the four mask
+# bytes at mask + \moff. ymm0 = the value in every lane, ymm1 = zeros.
+.macro FILL moff, xoff
+    vpmovzxbq ymm2, dword ptr [rsi + \moff]
+    vpcmpgtq ymm2, ymm2, ymm1           # all ones where the element is selected
+    vmaskmovpd [rdi + \xoff], ymm2, ymm0
 .endm
 
 # The same for a group of a dense block, whose mask bits are already in a
 # general register: the lane mask comes from a table of 16 entries indexed
 # by the group's four bits, all ones in the lanes that are selected. That is
-# one load, where widening the mask bytes takes two vector instructions on a
-# core with three ports for them. r8 = the group's bits times 32.
-.macro BLENDTABLE xoff
+# one load, where widening the mask bytes takes two vector instructions.
+# r8 = the group's bits times 32.
+.macro FILLTABLE xoff
     vmovdqa ymm2, [r11 + r8]
-    vpandn  ymm3, ymm2, [rdi + \xoff]
-    vpand   ymm2, ymm2, ymm0
-    vpor    ymm3, ymm3, ymm2
-    vmovdqu [rdi + \xoff], ymm3
+    vmaskmovpd [rdi + \xoff], ymm2, ymm0
 .endm
 
 .section .rodata
@@ -70,6 +83,19 @@ maskfill_f64:
     jb      .Ltail
     vbroadcastsd ymm0, xmm0
     vpxor   xmm1, xmm1, xmm1
+    # The first four elements, then x moves on to a 32-byte boundary, so
+    # that no masked store of the loops straddles two cache lines. The
+    # elements skipped are among the four just done. An x that is not 8-byte
+    # aligned cannot reach the boundary and moves on by whole elements
+    # regardless.
+    FILL    0, 0
+    mov     eax, edi
+    neg     eax
+    and     eax, 31
+    shr     eax, 3                      # elements to the boundary, 0..3
+    add     rsi, rax
+    lea     rdi, [rdi + rax * 8]
+    sub     rdx, rax
     mov     rcx, rdx
     shr     rcx, 5                      # blocks of 32
     jz      .Lgroups
@@ -82,7 +108,7 @@ maskfill_f64:
     popcnt  r8d, eax
     cmp     r8d, SPARSE_MAX
     ja      .Ldense
-    # Sparse block: a fixed SPARSE_MAX stores and no load. `tzcnt` sets the
+    # Sparse block: a fixed SPARSE_MAX single stores. `tzcnt` sets the
     # carry flag when no bit is left. The store then goes where the one
     # before it went, writing the value to a selected element a second time,
     # or, in a block with no bit at all, to the eight bytes below the stack
@@ -114,32 +140,39 @@ maskfill_f64:
     jmp     .Lgroups
 .p2align 4
 .Ldense:
+    cmp     rcx, PREFETCH_BLOCKS
+    jb      .Lnear
+    prefetcht0 [rdi + PREFETCH_AHEAD]
+    prefetcht0 [rdi + PREFETCH_AHEAD + 64]
+    prefetcht0 [rdi + PREFETCH_AHEAD + 128]
+    prefetcht0 [rdi + PREFETCH_AHEAD + 192]
+.Lnear:
     lea     r11, [rip + .Llanes]
     shl     rax, 5                      # a table entry is 32 bytes
     mov     r8d, eax
     and     r8d, 0x1e0
-    BLENDTABLE 0
+    FILLTABLE 0
     rorx    r8, rax, 4
     and     r8d, 0x1e0
-    BLENDTABLE 32
+    FILLTABLE 32
     rorx    r8, rax, 8
     and     r8d, 0x1e0
-    BLENDTABLE 64
+    FILLTABLE 64
     rorx    r8, rax, 12
     and     r8d, 0x1e0
-    BLENDTABLE 96
+    FILLTABLE 96
     rorx    r8, rax, 16
     and     r8d, 0x1e0
-    BLENDTABLE 128
+    FILLTABLE 128
     rorx    r8, rax, 20
     and     r8d, 0x1e0
-    BLENDTABLE 160
+    FILLTABLE 160
     rorx    r8, rax, 24
     and     r8d, 0x1e0
-    BLENDTABLE 192
+    FILLTABLE 192
     rorx    r8, rax, 28
     and     r8d, 0x1e0
-    BLENDTABLE 224
+    FILLTABLE 224
     add     rsi, 32
     add     rdi, 256
     dec     rcx
@@ -147,23 +180,32 @@ maskfill_f64:
 
 .Lgroups:
     and     edx, 31
+    jz      .Lend
+    # n is at least 4 here, so the last four mask bytes and elements are
+    # inside the buffers whatever is left.
+    lea     r8, [rsi + rdx - 4]         # the last four mask bytes
+    lea     r9, [rdi + rdx * 8 - 32]    # the last four elements
     cmp     edx, 4
-    jb      .Ltailv
+    jb      .Llast
 .Lgroup:
-    BLEND   0, 0
+    FILL    0, 0
     add     rsi, 4
     add     rdi, 32
     sub     edx, 4
     cmp     edx, 4
     jae     .Lgroup
-.Ltailv:
-    vmovq   rax, xmm0                   # the value's bits
+.Llast:
+    # The last four elements, some of them already done: storing the value
+    # to a selected element a second time changes nothing.
+    vpmovzxbq ymm2, dword ptr [r8]
+    vpcmpgtq ymm2, ymm2, ymm1
+    vmaskmovpd [r9], ymm2, ymm0
+.Lend:
     vzeroupper
-    jmp     .Ltailbits
+    ret
 
 .Ltail:
-    vmovq   rax, xmm0
-.Ltailbits:
+    vmovq   rax, xmm0                   # the value's bits
     test    edx, edx
     jz      .Ldone
 .Lone:

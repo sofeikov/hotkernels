@@ -30,6 +30,7 @@ from hotkernels.hooks import (
     HAS_ATAN2_LOOP,
     HAS_INPLACE_LOOPS,
     HAS_REMAINDER_LOOP,
+    NONZERO_1D,
     ON_ARM64,
     SEARCH_EDGES_MAX_F32,
     SEARCH_EDGES_MAX_F64,
@@ -1015,9 +1016,9 @@ TAKEN: tuple[Timed, ...] = (
     Timed("scatter", "np.put(x, idx, v)", "float64, idx in order", partial(_scatter, np.float64, IN_ORDER), _put, "scatter_f64"),
     Timed("scatter", "x[idx] = v", "float32, idx shuffled", partial(_scatter, np.float32, SHUFFLED), _assign_at, "scatter_f32"),
     Timed("scatter", "x[idx] = v", "int64, idx in order", partial(_scatter, np.int64, IN_ORDER), _assign_at, "scatter_f64"),
-    Timed("nonzero", "np.nonzero(mask)", "bool, half selected", partial(_mask, HALF), np.nonzero, "nonzero_bool"),
-    Timed("nonzero", "np.nonzero(mask)", "bool, few selected", partial(_mask, FEW), np.nonzero, "nonzero_bool"),
-    Timed("nonzero", "np.where(mask)", "bool, half selected", partial(_mask, HALF), np.where, "nonzero_bool"),
+    Timed("nonzero", "np.nonzero(mask)", "bool, half selected", partial(_mask, HALF), np.nonzero, NONZERO_1D),
+    Timed("nonzero", "np.nonzero(mask)", "bool, few selected", partial(_mask, FEW), np.nonzero, NONZERO_1D),
+    Timed("nonzero", "np.where(mask)", "bool, half selected", partial(_mask, HALF), np.where, NONZERO_1D),
     *(Timed("nonzero", "np.nonzero(m)", f"bool, {ANY_COLUMNS} columns, {name}", partial(_matrix, share), np.nonzero,
             "nonzero_2d_bool", sizes=sizes)
       for sizes in ((NONZERO_ROWS * ANY_COLUMNS,), None)

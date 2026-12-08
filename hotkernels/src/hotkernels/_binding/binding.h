@@ -89,6 +89,9 @@ typedef enum {
     HK_UNIQUE_COUNTS_I64, HK_UNIQUE_INVERSE_I64,
     // np.arctan2 on float64, ARM64 and x86-64 (hook_loop.c).
     HK_ATAN2_F64,
+    // One-dimensional np.nonzero on ARM64, in place of HK_NONZERO_BOOL, which
+    // serves it on x86-64 (hook_method.c).
+    HK_NONZERO_FROM_BOOL,
     // Served through bottleneck's functions, not NumPy's (hook_bottleneck.c).
     HK_NANMEAN_COLS_F64, HK_NANSTD_COLS_F64, HK_NANMIN_COLS_F64, HK_NANMAX_COLS_F64,
     HK_NANMEAN_ROWS_F64, HK_NANSTD_ROWS_F64, HK_NANMIN_ROWS_F64, HK_NANMAX_ROWS_F64,
@@ -448,8 +451,9 @@ static inline bool hk_has_nan(const hk_any_f64 *values, size_t n) {
 // True when every one of the `n` bytes at `mask` is 0 or 1, as
 // hk_mask_is_clean, with their sum, which is then the number of True
 // elements, put in `*count`: the size of the result of a selection, counted
-// in the pass that checks the mask. About 16 µs for a million bytes on the
-// Apple M1 Pro, against 13 µs for the check alone. In hook_index.c.
+// in the pass that checks the mask. About 12 µs for a million bytes on the
+// Apple M1 Pro, in NEON; the C it replaced took 16 µs, and the check alone
+// 13 µs. In hook_index.c.
 HK_TARGET_KERNEL_LEVEL bool hk_mask_count_clean(const uint8_t *mask, size_t n, size_t *count);
 
 // True when any of the `n` doubles at `values` is a signalling NaN: a NaN

@@ -9,35 +9,45 @@
 // results. docs/atan2-design.md gives the library's algorithm step by step and
 // how this was checked against it.
 //
-// Two elements are one vector. Every element is computed with |y| and gets y's
-// sign bit by one eor at the end: the library's result is odd in y, bit for
-// bit, in round to nearest. Each step of the library is computed for both
+// Two elements are one vector, and the main loop takes two independent
+// vectors, A and B, four elements, per iteration, each instruction of A beside
+// the same instruction of B, so that two chains of divisions and polynomial
+// are in flight at once. Every element is computed with |y| and gets y's sign
+// bit at the end: the library's result is odd in y, bit for bit, in round to
+// nearest, and its result for |y| has a clear sign bit. Each step of the library is computed for both
 // lanes and masked to +0 in a lane where the library would not take it: hi,
 // lo and ul are never -0 once y >= 0, so adding a masked +0 leaves them
 // unchanged. A lane ends in one of three ways:
 //   - the series, where the exponents of u = max(|x|, |y|) and v = min are at
 //     most 30 apart;
 //   - lo + hi, for a tie |x| == |y| or where v ends at 0 (y = 0, x = 0);
-//   - the scalar routine, for both lanes of the vector, where an element is a
-//     NaN, has u outside [2^-511, 2^512) and is not a tie, or has exponents
-//     more than 30 apart with v not 0. Those lanes run the vector path on
-//     u = 1, v = 0, so it raises no flag for them.
-// The vector's two results are stored only once the test has passed, so out
-// may be y or x. The last element of an odd n goes to the scalar routine too.
+//   - the scalar routine, for every lane of the iteration, where an element
+//     is a NaN, has u outside [2^-511, 2^512) and is not a tie, or has
+//     exponents more than 30 apart with v not 0. Those lanes run the vector
+//     path on u = 1, v = 0, so it raises no flag for them.
+// The results are stored only once the test has passed, so out may be y or x.
+// The last two or three elements go through one iteration of a loop of one
+// vector, the library's steps as the main loop's with fourteen constants in
+// registers, and the last element of an odd n to the scalar routine.
 //
 // Comparisons of magnitudes are integer compares on the bits, which raise
 // nothing, and the masked rotations see operands far from the limits of the
 // format, so the vector path raises exactly the flags the library raises for
-// the same elements.
+// the same elements. In the main loop each rotation's u k and v k, with k a
+// power of 2, are u's and v's bits less an exponent, exact where the rotation
+// applies, and the library's fma with k is the fadd or fsub of that product,
+// which rounds once as the fma does.
 //
 // When FPCR is not round to nearest or flushes denormals (RMode, FZ), every
 // element goes to the scalar routine, which is the library's own instructions
 // and so is right under any mode.
 //
-// The loop needs every vector register: d8 to d15 are saved below sp on entry
-// and restored before the tail. Fourteen constants stay in registers; Q0, Q1,
-// R0, R1 and C1 lo are loaded in each iteration into the registers their
-// polynomial accumulates in. The scalar routine, Lscalar, computes x7
+// d8 to d15 are saved below sp on entry and restored before the tail. The main
+// loop keeps 1.0 in v31 and loads every other constant in the iteration that
+// uses it, once for both vectors; its registers were allocated by a script
+// that interleaves A and B. The one-vector loop needs every vector register:
+// fourteen constants stay in registers, and Q0, Q1, R0, R1 and C1 lo are
+// loaded into the registers their polynomial accumulates in. The scalar routine, Lscalar, computes x7
 // elements from x0 and x1 into x2; it is entered with b and returns through
 // x16, which adr set, so the kernel calls no function.
 
@@ -56,6 +66,279 @@ _atan2_f64:
     stp     d10, d11, [sp, #16]
     stp     d12, d13, [sp, #32]
     stp     d14, d15, [sp, #48]
+    fmov    v31.2d, #1.0                // 1.0, for the four-element loop
+
+// Four elements, two independent vectors A and B, per iteration.
+Lquad:
+    cmp     x3, #4
+    b.lo    Lpair
+    // y and x of vectors A and B; constants are loaded where they are
+    // used, once for both vectors
+    ldp     q0, q1, [x0], #32
+    ldp     q2, q3, [x1], #32
+    ldp     q4, q5, [x9, #336]
+    ldp     q6, q7, [x9, #16]
+    ldr     q16, [x9, #256]
+    // |y|, |x|; hi, lo = pi or 0; s = -1 or 1; u, v; the swap and the tie;
+    // u = 1, v = 0 where u is out of range or a tie; slow where out of
+    // range and not a tie (a NaN is out of range)
+    fabs    v0.2d, v0.2d
+    fabs    v1.2d, v1.2d
+    cmlt    v17.2d, v2.2d, #0
+    cmlt    v18.2d, v3.2d, #0
+    fabs    v2.2d, v2.2d
+    fabs    v3.2d, v3.2d
+    and     v19.16b, v17.16b, v4.16b
+    and     v4.16b, v18.16b, v4.16b
+    and     v20.16b, v17.16b, v5.16b
+    and     v5.16b, v18.16b, v5.16b
+    shl     v17.2d, v17.2d, #63
+    shl     v18.2d, v18.2d, #63
+    orr     v17.16b, v17.16b, v31.16b
+    orr     v18.16b, v18.16b, v31.16b
+    cmhi    v21.2d, v0.2d, v2.2d
+    cmhi    v22.2d, v1.2d, v3.2d
+    fcmeq   v23.2d, v0.2d, v2.2d
+    fcmeq   v24.2d, v1.2d, v3.2d
+    fmax    v25.2d, v2.2d, v0.2d
+    fmax    v26.2d, v3.2d, v1.2d
+    fmin    v2.2d, v2.2d, v0.2d
+    fmin    v3.2d, v3.2d, v1.2d
+    and     v27.16b, v17.16b, v21.16b
+    and     v28.16b, v18.16b, v22.16b
+    fmla    v19.2d, v27.2d, v6.d[0]
+    fmla    v4.2d, v28.2d, v6.d[0]
+    fmla    v20.2d, v27.2d, v6.d[1]
+    fmla    v5.2d, v28.2d, v6.d[1]
+    shl     v21.2d, v21.2d, #63
+    shl     v22.2d, v22.2d, #63
+    eor     v21.16b, v17.16b, v21.16b
+    eor     v22.16b, v18.16b, v22.16b
+    cmeq    v0.2d, v0.2d, #0
+    cmeq    v1.2d, v1.2d, #0
+    bic     v0.16b, v23.16b, v0.16b
+    bic     v1.16b, v24.16b, v1.16b
+    and     v0.16b, v21.16b, v0.16b
+    and     v1.16b, v22.16b, v1.16b
+    fmla    v19.2d, v0.2d, v7.d[0]
+    fmla    v4.2d, v1.2d, v7.d[0]
+    fmla    v20.2d, v0.2d, v7.d[1]
+    fmla    v5.2d, v1.2d, v7.d[1]
+    sub     v7.2d, v25.2d, v16.2d
+    sub     v16.2d, v26.2d, v16.2d
+    cmhs    v7.2d, v7.2d, v31.2d
+    cmhs    v16.2d, v16.2d, v31.2d
+    orr     v1.16b, v7.16b, v23.16b
+    orr     v0.16b, v16.16b, v24.16b
+    bic     v23.16b, v7.16b, v23.16b
+    bic     v24.16b, v16.16b, v24.16b
+    bit     v25.16b, v31.16b, v1.16b
+    bit     v26.16b, v31.16b, v0.16b
+    bic     v1.16b, v2.16b, v1.16b
+    bic     v0.16b, v3.16b, v0.16b
+    orr     v24.16b, v23.16b, v24.16b
+    ldr     q23, [x9, #48]
+    ldp     q3, q2, [x9, #288]
+    ldr     q16, [x9, #320]
+    // rotation by atan(1/2) where v >= u/2; u k and v k on the bits
+    sub     v7.2d, v25.2d, v3.2d
+    sub     v18.2d, v26.2d, v3.2d
+    cmhs    v17.2d, v1.2d, v7.2d
+    cmhs    v6.2d, v0.2d, v18.2d
+    sub     v28.2d, v1.2d, v3.2d
+    sub     v3.2d, v0.2d, v3.2d
+    and     v7.16b, v7.16b, v17.16b
+    and     v18.16b, v18.16b, v6.16b
+    and     v28.16b, v28.16b, v17.16b
+    and     v3.16b, v3.16b, v6.16b
+    and     v17.16b, v21.16b, v17.16b
+    and     v6.16b, v22.16b, v6.16b
+    fadd    v27.2d, v25.2d, v28.2d
+    fadd    v29.2d, v26.2d, v3.2d
+    fsub    v7.2d, v1.2d, v7.2d
+    fsub    v18.2d, v0.2d, v18.2d
+    fsub    v25.2d, v25.2d, v27.2d
+    fsub    v26.2d, v26.2d, v29.2d
+    fadd    v28.2d, v25.2d, v28.2d
+    fadd    v3.2d, v26.2d, v3.2d
+    fmla    v19.2d, v17.2d, v23.d[0]
+    fmla    v4.2d, v6.2d, v23.d[0]
+    fmla    v20.2d, v17.2d, v23.d[1]
+    fmla    v5.2d, v6.2d, v23.d[1]
+    ldr     q23, [x9, #64]
+    // by atan(1/4) where v >= u/4
+    sub     v6.2d, v27.2d, v2.2d
+    sub     v17.2d, v29.2d, v2.2d
+    cmhs    v26.2d, v7.2d, v6.2d
+    cmhs    v25.2d, v18.2d, v17.2d
+    sub     v0.2d, v7.2d, v2.2d
+    sub     v2.2d, v18.2d, v2.2d
+    and     v6.16b, v6.16b, v26.16b
+    and     v17.16b, v17.16b, v25.16b
+    and     v0.16b, v0.16b, v26.16b
+    and     v2.16b, v2.16b, v25.16b
+    and     v26.16b, v21.16b, v26.16b
+    and     v25.16b, v22.16b, v25.16b
+    fadd    v1.2d, v27.2d, v0.2d
+    fadd    v30.2d, v29.2d, v2.2d
+    fsub    v6.2d, v7.2d, v6.2d
+    fsub    v17.2d, v18.2d, v17.2d
+    fsub    v27.2d, v27.2d, v1.2d
+    fsub    v29.2d, v29.2d, v30.2d
+    fadd    v0.2d, v27.2d, v0.2d
+    fadd    v2.2d, v29.2d, v2.2d
+    fadd    v0.2d, v28.2d, v0.2d
+    fadd    v2.2d, v3.2d, v2.2d
+    fmla    v19.2d, v26.2d, v23.d[0]
+    fmla    v4.2d, v25.2d, v23.d[0]
+    fmla    v20.2d, v26.2d, v23.d[1]
+    fmla    v5.2d, v25.2d, v23.d[1]
+    ldr     q23, [x9, #80]
+    // by atan(1/8) where v >= u/8
+    sub     v25.2d, v1.2d, v16.2d
+    sub     v26.2d, v30.2d, v16.2d
+    cmhs    v3.2d, v6.2d, v25.2d
+    cmhs    v28.2d, v17.2d, v26.2d
+    sub     v29.2d, v6.2d, v16.2d
+    sub     v16.2d, v17.2d, v16.2d
+    and     v25.16b, v25.16b, v3.16b
+    and     v26.16b, v26.16b, v28.16b
+    and     v29.16b, v29.16b, v3.16b
+    and     v16.16b, v16.16b, v28.16b
+    and     v3.16b, v21.16b, v3.16b
+    and     v28.16b, v22.16b, v28.16b
+    fadd    v27.2d, v1.2d, v29.2d
+    fadd    v18.2d, v30.2d, v16.2d
+    fsub    v25.2d, v6.2d, v25.2d
+    fsub    v26.2d, v17.2d, v26.2d
+    fsub    v1.2d, v1.2d, v27.2d
+    fsub    v30.2d, v30.2d, v18.2d
+    fadd    v29.2d, v1.2d, v29.2d
+    fadd    v16.2d, v30.2d, v16.2d
+    fadd    v29.2d, v0.2d, v29.2d
+    fadd    v16.2d, v2.2d, v16.2d
+    fmla    v19.2d, v3.2d, v23.d[0]
+    fmla    v4.2d, v28.2d, v23.d[0]
+    fmla    v20.2d, v3.2d, v23.d[1]
+    fmla    v5.2d, v28.2d, v23.d[1]
+    ldr     q23, [x9, #272]
+    // sv = s v; exponents more than 30 apart: not the series, sv = 0
+    // there, and slow unless v is 0
+    fmul    v21.2d, v21.2d, v25.2d
+    fmul    v22.2d, v22.2d, v26.2d
+    ushr    v28.2d, v27.2d, #52
+    ushr    v3.2d, v18.2d, #52
+    ushr    v2.2d, v25.2d, #52
+    ushr    v0.2d, v26.2d, #52
+    sub     v2.2d, v28.2d, v2.2d
+    sub     v0.2d, v3.2d, v0.2d
+    cmhi    v2.2d, v2.2d, v23.2d
+    cmhi    v23.2d, v0.2d, v23.2d
+    cmeq    v25.2d, v25.2d, #0
+    cmeq    v26.2d, v26.2d, #0
+    bic     v25.16b, v2.16b, v25.16b
+    bic     v26.16b, v23.16b, v26.16b
+    orr     v25.16b, v24.16b, v25.16b
+    orr     v26.16b, v25.16b, v26.16b
+    bic     v21.16b, v21.16b, v2.16b
+    bic     v22.16b, v22.16b, v23.16b
+    ldp     q25, q24, [x9, #112]
+    ldr     q0, [x9, #144]
+    ldr     q3, [x9, #160]
+    ldr     q28, [x9, #208]
+    // the series, in the library's order; lo + hi where far apart
+    fdiv    v30.2d, v21.2d, v27.2d
+    fdiv    v1.2d, v22.2d, v18.2d
+    fmul    v17.2d, v30.2d, v30.2d
+    fmul    v6.2d, v1.2d, v1.2d
+    fmls    v21.2d, v30.2d, v27.2d
+    fmls    v22.2d, v1.2d, v18.2d
+    fmls    v21.2d, v29.2d, v30.2d
+    fmls    v22.2d, v16.2d, v1.2d
+    fdiv    v27.2d, v21.2d, v27.2d
+    fdiv    v18.2d, v22.2d, v18.2d
+    fmul    v22.2d, v17.2d, v25.d[1]
+    fmul    v25.2d, v6.2d, v25.d[1]
+    fadd    v21.2d, v22.2d, v31.2d
+    fadd    v16.2d, v25.2d, v31.2d
+    fsub    v29.2d, v31.2d, v21.2d
+    fsub    v7.2d, v31.2d, v16.2d
+    fadd    v29.2d, v22.2d, v29.2d
+    fadd    v7.2d, v25.2d, v7.2d
+    fadd    v29.2d, v29.2d, v28.2d
+    fadd    v28.2d, v7.2d, v28.2d
+    fmul    v7.2d, v30.2d, v21.2d
+    fmul    v25.2d, v1.2d, v16.2d
+    fneg    v22.2d, v7.2d
+    fneg    v8.2d, v25.2d
+    fmla    v22.2d, v30.2d, v21.2d
+    fmla    v8.2d, v1.2d, v16.2d
+    fmla    v22.2d, v30.2d, v29.2d
+    fmla    v8.2d, v1.2d, v28.2d
+    fmla    v22.2d, v27.2d, v21.2d
+    fmla    v8.2d, v18.2d, v16.2d
+    fmul    v30.2d, v30.2d, v24.d[0]
+    fmul    v24.2d, v1.2d, v24.d[0]
+    fadd    v1.2d, v17.2d, v0.2d
+    fadd    v0.2d, v6.2d, v0.2d
+    fadd    v16.2d, v17.2d, v3.2d
+    fadd    v3.2d, v6.2d, v3.2d
+    ldp     q18, q21, [x9, #176]
+    ldp     q27, q28, [x9, #176]
+    fmla    v18.2d, v1.2d, v17.2d
+    fmla    v27.2d, v0.2d, v6.2d
+    fmla    v21.2d, v16.2d, v17.2d
+    fmla    v28.2d, v3.2d, v6.2d
+    fmul    v18.2d, v18.2d, v17.2d
+    fmul    v27.2d, v27.2d, v6.2d
+    fmul    v17.2d, v21.2d, v17.2d
+    fmul    v6.2d, v28.2d, v6.2d
+    fmul    v17.2d, v30.2d, v17.2d
+    fmul    v6.2d, v24.2d, v6.2d
+    fmul    v18.2d, v17.2d, v18.2d
+    fmul    v27.2d, v6.2d, v27.2d
+    fadd    v6.2d, v19.2d, v7.2d
+    fadd    v17.2d, v4.2d, v25.2d
+    fsub    v24.2d, v19.2d, v6.2d
+    fsub    v30.2d, v4.2d, v17.2d
+    fadd    v24.2d, v7.2d, v24.2d
+    fadd    v30.2d, v25.2d, v30.2d
+    fadd    v18.2d, v20.2d, v18.2d
+    fadd    v27.2d, v5.2d, v27.2d
+    fadd    v22.2d, v18.2d, v22.2d
+    fadd    v8.2d, v27.2d, v8.2d
+    fadd    v22.2d, v24.2d, v22.2d
+    fadd    v8.2d, v30.2d, v8.2d
+    fadd    v22.2d, v6.2d, v22.2d
+    fadd    v8.2d, v17.2d, v8.2d
+    fadd    v19.2d, v20.2d, v19.2d
+    fadd    v4.2d, v5.2d, v4.2d
+    bit     v22.16b, v19.16b, v2.16b
+    bit     v8.16b, v4.16b, v23.16b
+    // y's sign, from y loaded again: the results for |y| have a clear
+    // sign bit
+    ldp     q23, q4, [x0, #-32]
+    ushr    v23.2d, v23.2d, #63
+    ushr    v4.2d, v4.2d, #63
+    sli     v22.2d, v23.2d, #63
+    sli     v8.2d, v4.2d, #63
+    // a slow lane in either vector: all four to the scalar routine
+    addp    d26, v26.2d
+    fmov    x10, d26
+    cbnz    x10, Lslow_quad
+    stp     q22, q8, [x2], #32
+    sub     x3, x3, #4
+    b       Lquad
+
+Lslow_quad:
+    sub     x0, x0, #32
+    sub     x1, x1, #32
+    mov     x7, #4
+    adr     x16, Lquad
+    b       Lscalar
+
+// The last two or three elements: one vector, then the scalar routine.
+Lpair:
     movz    x10, #0x8000, lsl #48
     dup     v8.2d, x10                  // sign bit
     fmov    v9.2d, #1.0                 // 1.0
@@ -452,3 +735,11 @@ Lconst:
     .quad   0xbc4027f9f7e28f03, 0xbc4027f9f7e28f03    // 208: C1 lo, C1 lo
     .quad   0xc000bd56e27c9fd4, 0x3feb594d97787601    // 224: Q0, Q1
     .quad   0x3ffaf261ae1512b6, 0x3ff9e459e5bf3b17    // 240: R0, R1
+    // The four-element loop's, each in both lanes.
+    .quad   0x2000000000000000, 0x2000000000000000    // 256: 2^-511, as bits
+    .quad   30, 30                                    // 272: 30
+    .quad   0x0010000000000000, 0x0010000000000000    // 288: 2^52, one off an exponent
+    .quad   0x0020000000000000, 0x0020000000000000    // 304: two off
+    .quad   0x0030000000000000, 0x0030000000000000    // 320: three off
+    .quad   0x400921fb54440000, 0x400921fb54440000    // 336: pi hi
+    .quad   0x3d968c234c4c6629, 0x3d968c234c4c6629    // 352: pi lo
