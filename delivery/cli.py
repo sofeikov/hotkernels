@@ -522,14 +522,17 @@ def apps(
         log.error("%d GitHub Actions runs are unfinished (`gh run list`). They share this machine and would "
                   "inflate the profile's shares. Wait for them, or pass --allow-busy.", unfinished)
         raise typer.Exit(EXIT_FAILED)
-    sampler = None
+    sampler, reason = None, ""
     if profile:
         sampler, reason = P.find_sampler()
         if sampler is None:
             log.info("no profile: %s. Times and counts only.", reason)
+    # `no_profile` is why a profile that was asked for could not be taken, so
+    # that the record says so rather than leaving it out without a word.
     meta = T.describe_machine() | {"set": set_name, "libraries": A.library_versions(),
                                    "unfinished_ci_runs": unfinished,
-                                   "sampler": sampler.description if sampler else None}
+                                   "sampler": sampler.description if sampler else None,
+                                   "no_profile": reason if profile and sampler is None else None}
     if record and meta["load_average"] > BUSY_LOAD:
         log.warning("load average %s: the times will be marked rough", meta["load_average"])
     names = [name for name in applications.SETS[set_name] if only in (None, name)]
