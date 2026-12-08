@@ -141,3 +141,20 @@ The kernel lost to the naive C at every size. The judge repeats the same 15 quer
 - **compare:** significantly faster, 1.018x [1.016 – 1.019]; every set 1.02x overall, from 1.06x at 16 sample points down to level from 1,048,576, where the misses of the search dominate.
 - **Kept:** yes
 - **Notes:** the last four queries of a count that is not a multiple of four, in the chunked path, keep their four gathers: no timed set has such a count there.
+
+## 4. The fallbacks behind a branch, the three overrides as one blend
+
+- **Idea:** left untried by attempt 1. After the first expression the values ran through five blends and three compares in a row: the second expression where the first is a NaN, `fp[j]` where that is still a NaN and `fp[j] == fp[j+1]`, then `fp[j]`, `fp[j+1]` and `v` for naive.c's earlier cases. The fallbacks are needed only where the first expression is a NaN, which ordinary data never gives, so they now sit behind a branch on `vptest` of that mask, predicted not taken. The last three blends become one: the value they would leave, `v` where `v` is a NaN, else `fp[j+1]` where `lo == n`, else `fp[j]`, is chosen before the expression is done, and one blend puts it where `v == xp[j]`, `lo == 0` (which a NaN query has) or `lo == n`. Same results in the same order of precedence; one blend left on the chain after the expression in place of five.
+- **check:** pass, 212,181 cases (an infinite `fp` gives the NaN that takes the branch, and the judge's cases include it)
+- **compare:** significantly faster, 1.062x [1.060 – 1.063]; the default set 1.06x, `k15` 1.05x, `many` 1.07x, each from about 1.15x at 16 sample points to level at 16,777,216.
+
+  | n | old | new | speedup |
+  |---|---|---|---|
+  | 16, `k15` | 40.4 ns | 36.0 ns | 1.12x |
+  | 1,024, `k15` | 78.0 ns | 73.7 ns | 1.06x |
+  | 1,048,576, `k15` | 225.0 ns | 220.7 ns | 1.02x |
+  | 16, `many` | 1.9 us | 1.6 us | 1.16x |
+  | 1,024, `many` | 2.9 us | 2.7 us | 1.10x |
+
+- **Kept:** yes
+- **Notes:** the last four queries of the chunked path keep the old tail; no timed set reaches them.

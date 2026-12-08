@@ -33,17 +33,19 @@
 # points <= v, and 0 for a NaN query. Every probe is inside xp whatever the
 # data.
 #
-# The values then take lo, as naive.c's cases, without a branch:
+# The values then take lo, as naive.c's cases:
 #   - j = lo - 1, moved into 0 .. n-2 when lo is 0 or n, so that xp[j],
-#     xp[j+1], fp[j] and fp[j+1] can all be gathered;
-#   - both of naive.c's expressions are computed, with a real `vdivpd`, and
-#     the second replaces the first where the first is a NaN, then fp[j]
-#     replaces that where it is still a NaN and fp[j] == fp[j+1];
-#   - fp[j] where v == xp[j] or lo == 0 (v < xp[0], with j moved to 0);
-#   - fp[j+1] where lo == n (v >= xp[n-1], with j moved to n-2);
-#   - v where v is a NaN.
-# Each later line overrides the earlier ones, which is naive.c's order of
-# tests read backwards.
+#     xp[j+1], fp[j] and fp[j+1] can all be loaded, as two adjacent pairs;
+#   - naive.c's first expression is computed, with a real `vdivpd`; only if
+#     it is a NaN in some lane (a branch, almost never taken) is the second
+#     computed and put where the first is a NaN, then fp[j] where that is
+#     still a NaN and fp[j] == fp[j+1];
+#   - all of that is replaced, where v == xp[j], lo == 0 (v < xp[0], or v is
+#     a NaN) or lo == n (v >= xp[n-1]), by one value chosen beforehand: v
+#     where v is a NaN, else fp[j+1] where lo == n (j was moved to n-2), else
+#     fp[j].
+# This is naive.c's order of tests read backwards, each later case
+# overriding the earlier ones, with the last three folded into one blend.
 #
 # A count that is not a multiple of four: the last four queries are done
 # first, as one vector in registers, and their values are kept below the
@@ -110,21 +112,29 @@
     vsubpd  ymm12, ymm4, ymm5
     vmulpd  ymm12, ymm12, ymm11
     vaddpd  ymm12, ymm12, ymm7          # slope * (v - xp[j]) + fp[j], rounded twice
-    vsubpd  ymm0, ymm4, ymm6
-    vmulpd  ymm0, ymm0, ymm11
-    vaddpd  ymm0, ymm0, ymm10           # slope * (v - xp[j+1]) + fp[j+1]
-    vcmpunordpd ymm3, ymm12, ymm12
-    vblendvpd ymm0, ymm12, ymm0, ymm3   # the second form where the first is a NaN
-    vcmpunordpd ymm3, ymm0, ymm0
-    vcmpeqpd ymm11, ymm7, ymm10
-    vandpd  ymm3, ymm3, ymm11
-    vblendvpd ymm0, ymm0, ymm7, ymm3    # still a NaN and fp[j] == fp[j+1]: fp[j]
-    vcmpeqpd ymm3, ymm5, ymm4
-    vorpd   ymm3, ymm3, ymm1
-    vblendvpd ymm0, ymm0, ymm7, ymm3    # v == xp[j], or v < xp[0]: fp[j]
-    vblendvpd ymm0, ymm0, ymm10, ymm2   # v >= xp[n-1]: fp[n-1]
-    vcmpunordpd ymm3, ymm4, ymm4
-    vblendvpd ymm0, ymm0, ymm4, ymm3    # a NaN query gives that NaN
+    # The value where one of naive.c's earlier cases decides, and where:
+    # v when v is a NaN, else fp[j+1] when lo == n, else fp[j]; taken where
+    # v == xp[j], lo == 0 (which a NaN query has) or lo == n.
+    vblendvpd ymm3, ymm7, ymm10, ymm2
+    vcmpunordpd ymm9, ymm4, ymm4
+    vblendvpd ymm3, ymm3, ymm4, ymm9
+    vcmpeqpd ymm9, ymm5, ymm4
+    vorpd   ymm9, ymm9, ymm1
+    vorpd   ymm9, ymm9, ymm2
+    # The fallbacks, only if the first expression gave a NaN somewhere.
+    vcmpunordpd ymm0, ymm12, ymm12
+    vptest  ymm0, ymm0
+    jz      1f
+    vsubpd  ymm5, ymm4, ymm6
+    vmulpd  ymm5, ymm5, ymm11
+    vaddpd  ymm5, ymm5, ymm10           # slope * (v - xp[j+1]) + fp[j+1]
+    vblendvpd ymm12, ymm12, ymm5, ymm0  # the second form where the first is a NaN
+    vcmpunordpd ymm0, ymm12, ymm12
+    vcmpeqpd ymm5, ymm7, ymm10
+    vandpd  ymm0, ymm0, ymm5
+    vblendvpd ymm12, ymm12, ymm7, ymm0  # still a NaN and fp[j] == fp[j+1]: fp[j]
+1:
+    vblendvpd ymm0, ymm12, ymm3, ymm9
 .endm
 
 # One step of the search for the four queries in \key, positions in \lo:
