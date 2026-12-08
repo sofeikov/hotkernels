@@ -27,6 +27,7 @@ import numpy as np
 import hotkernels
 from hotkernels.environment import BINDING_MODULE
 from hotkernels.hooks import (
+    HAS_ATAN2_LOOP,
     HAS_INPLACE_LOOPS,
     HAS_REMAINDER_LOOP,
     ON_ARM64,
@@ -820,8 +821,11 @@ def _modulo_unit(x: np.ndarray) -> np.ndarray:
     return x % UNIT
 
 
-# The kernel of float64 `np.arctan2(y, x)`, where its loop is built: ARM64.
-ATAN2_F64 = "atan2_f64" if ON_ARM64 else None
+# The kernel of float64 `np.arctan2(y, x)`, where its loop is built: ARM64 and
+# x86-64. Timing it where install() leaves the loop out, because the C
+# library's atan2 gives other bits (docs/atan2-design.md), stops with "not
+# routed as expected".
+ATAN2_F64 = "atan2_f64" if HAS_ATAN2_LOOP else None
 
 
 def _gradients(n: int) -> tuple:

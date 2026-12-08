@@ -834,31 +834,35 @@ const STATEMENTS = [
         serve: (c) => builtin(c.type.remainder, "a division and a fused multiply-add for two elements at a time on Apple Silicon, four on x86-64") },
     ],
   },
-  { // hook_ufunc.c call_lane; below it hook_loop.c loop_arctan2_f64, ARM64 only (docs/atan2-design.md).
+  { // hook_ufunc.c call_lane; below it hook_loop.c loop_arctan2_f64, ARM64 and x86-64 (docs/atan2-design.md).
     family: ELEM, code: "np.arctan2(y, x)", array: "y", plainText: "x and y are exactly ndarrays, not subclasses",
     detour: "3 to 4 ns",
     // The lane takes contiguous operands only; the loop below it takes any steps.
     layouts: [{ label: "contiguous", ok: true }, { label: "columns, m[:, 1]", ok: false }],
     types: [T("float64", LANE, { atan2: "atan2_f64" }), T("float32", LANE), OTHER],
     typeText: "y and x share an element type the lane takes: here float64 or float32",
-    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
+    // Which C library's atan2 NumPy calls decides whether install() keeps the
+    // loop: the kernel is that library's atan2, and the probe compares them.
+    extra: { label: "Machine", options: [
+      { label: "Apple Silicon", ok: true, arm: true, lib: "macOS's atan2, two elements at a time" },
+      { label: "x86-64, glibc 2.34 to 2.43", ok: true, lib: "glibc's atan2, four elements at a time" },
+      { label: "x86-64, AVX-512 or another glibc", ok: true }] },
     path: [
       { hook: "ufunc", checks: (c) => common(c, { layout: "y and x are contiguous and of one shape, or one is a row of the other",
         size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
         given: LANE_GIVEN }),
-        // On Apple Silicon the loop the lane calls for float64 is the binding's own.
-        serve: (c) => (c.type.atan2 && c.extra.arm ? kernel(c.type.atan2, "called by the lane as NumPy's float64 arctan2 loop") : LANE) },
+        // Where install() kept it, the loop the lane calls for float64 is the binding's own.
+        serve: (c) => (c.type.atan2 && c.extra.lib ? kernel(c.type.atan2, "called by the lane as NumPy's float64 arctan2 loop") : LANE) },
       { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.atan2),
         via: "The lane passes the call on. NumPy runs its arctan2 ufunc, which calls its loop for float64.",
         checks: (c) => [
           check("the output does not step by zero (the accumulator of np.arctan2.reduce does)", true),
           check("the output is y or x itself, or shares no memory with them", true),
-          check("an Apple Silicon machine: the kernel is macOS's atan2 bit for bit, and on x86-64, where NumPy calls another library, the loop is not built", Boolean(c.extra.arm)),
-          check("install() found the kernel equal to the C library on its sample", true),
+          check("install() found the kernel equal to np.arctan2 on its sample: the kernel is macOS's atan2 or glibc's bit for bit, and on a processor with AVX-512 NumPy calls its own vector atan2 instead", Boolean(c.extra.lib)),
         ],
         serve: (c) => kernel(c.type.atan2, c.layoutOk
-          ? "macOS's atan2, two elements at a time"
-          : "macOS's atan2, two elements at a time, on blocks of 256 gathered from the columns") },
+          ? c.extra.lib
+          : `${c.extra.lib}, on blocks of 256 gathered from the columns`) },
     ],
   },
   { // hook_bottleneck.c call_nanmean and the column kernels.

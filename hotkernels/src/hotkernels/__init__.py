@@ -62,6 +62,9 @@ class _State:
     unsupported: str | None = None
     # One line per hook that could not be installed or removed cleanly.
     problems: list[str] = field(default_factory=list)
+    # Hook name -> why it is not in place, for a hook install() left out
+    # because the C library here computes its function differently.
+    other_library: dict[str, str] = field(default_factory=dict)
 
 
 # The one installation state of the process, and the lock that guards it.
@@ -138,7 +141,8 @@ def _probe_passes(binding, probe: Probe, expected: tuple | None) -> bool:
     return answer is not None and answer == expected and binding.counters()[0][probe.kernel] > before
 
 
-def _apply(binding, hook: Hook, inexact: bool, expected: tuple[tuple | None, ...]) -> str | None:
+def _apply(binding, hook: Hook, inexact: bool, expected: tuple[tuple | None, ...],
+           other_library: dict[str, str] | None = None) -> str | None:
     """Apply one hook and keep it only if every probe passes.
 
     Args:
@@ -148,10 +152,15 @@ def _apply(binding, hook: Hook, inexact: bool, expected: tuple[tuple | None, ...
             asked for. Their probes are skipped otherwise.
         expected: The answers of the hook's probes before it was applied,
             from `_expected` with the same `inexact`.
+        other_library: Where to record a hook left out because its probe
+            found the C library computing differently (`Hook.other_library`),
+            by hook name. When None, such a hook's failed probe is a problem
+            like any other.
 
     Returns:
-        None when the hook is in place, otherwise a line saying why it is not.
-        NumPy is as it was in that case.
+        None when the hook is in place or was recorded in `other_library`,
+        otherwise a line saying why it is not. NumPy is as it was unless the
+        hook is in place.
     """
     try:
         binding.apply(hook.name)
@@ -160,11 +169,14 @@ def _apply(binding, hook: Hook, inexact: bool, expected: tuple[tuple | None, ...
     for probe, answer in zip(_active_probes(hook, inexact), expected):
         if not _probe_passes(binding, probe, answer):
             binding.remove(hook.name)
+            if hook.other_library and other_library is not None:
+                other_library[hook.name] = hook.other_library
+                return None
             return f"{hook.name}: removed again, its self-test for {probe.kernel} failed"
     return None
 
 
-def _apply_all(binding, hooks: list[Hook], inexact: bool) -> list[str]:
+def _apply_all(binding, hooks: list[Hook], inexact: bool, other_library: dict[str, str] | None = None) -> list[str]:
     """Apply hooks in order, each proved by its probes against the answers given before any of them was applied.
 
     The probes all run first, with none of `hooks` applied, so each hook is
@@ -174,12 +186,14 @@ def _apply_all(binding, hooks: list[Hook], inexact: bool) -> list[str]:
         binding: The extension module.
         hooks: The hooks, none of them applied.
         inexact: As for `_apply`.
+        other_library: As for `_apply`.
 
     Returns:
-        One line per hook that is not in place.
+        One line per hook that is not in place, leaving out those recorded in
+        `other_library`.
     """
     expected = [_expected(hook, inexact) for hook in hooks]
-    problems = (_apply(binding, hook, inexact, answers) for hook, answers in zip(hooks, expected))
+    problems = (_apply(binding, hook, inexact, answers, other_library) for hook, answers in zip(hooks, expected))
     return [problem for problem in problems if problem]
 
 
@@ -363,16 +377,21 @@ def install(inexact: bool = False, bottleneck: bool = True) -> None:
         _remove_all(binding)
         _drop_finder()
         binding.set_inexact(inexact)
-        problems = _apply_all(binding, [hook for hook in HOOKS if hook.module is None], inexact)
+        other_library: dict[str, str] = {}
+        problems = _apply_all(binding, [hook for hook in HOOKS if hook.module is None], inexact, other_library)
         if bottleneck and BOTTLENECK_MODULE in sys.modules:
             problems += _apply_bottleneck(binding)
         elif bottleneck:
             _add_finder()
         binding.reset_counters()
-        _state = _State(installed=True, inexact=inexact, bottleneck=bottleneck, problems=problems)
+        _state = _State(installed=True, inexact=inexact, bottleneck=bottleneck, problems=problems,
+                        other_library=other_library)
         for problem in problems:
             log.warning("hotkernels: %s", problem)
-        log.info("hotkernels installed: %d of %d hooks", len(HOOKS) - len(problems), len(HOOKS))
+        for name, reason in other_library.items():
+            log.info("hotkernels: %s %s", name, reason)
+        log.info("hotkernels installed: %d of %d hooks",
+                 len(HOOKS) - len(problems) - len(other_library), len(HOOKS))
 
 
 def uninstall() -> None:
@@ -479,17 +498,20 @@ def profile() -> Profile:
 
 
 def _pending_hooks() -> dict[str, str]:
-    """Say why each hook in bottleneck that is not applied is not, when that is by design.
+    """Say why each hook that is not applied by design is not.
 
     Returns:
-        Hook name -> the reason, for the hooks left out by
-        `install(bottleneck=False)` or waiting for bottleneck to be imported.
-        A hook that failed is not here: install() lists it as a problem.
+        Hook name -> the reason, for the hooks in bottleneck left out by
+        `install(bottleneck=False)` or waiting for bottleneck to be imported,
+        and for the hooks install() left out because the C library here
+        computes their function differently. A hook that failed is not here:
+        install() lists it as a problem.
     """
     if not _state.installed:
         return {}
+    pending = dict(_state.other_library)
     if not _state.bottleneck:
-        return dict.fromkeys(BOTTLENECK_HOOKS, _report.LEFT_OUT)
-    if _finder is not None:
-        return dict.fromkeys(BOTTLENECK_HOOKS, _report.WAITING)
-    return {}
+        pending.update(dict.fromkeys(BOTTLENECK_HOOKS, _report.LEFT_OUT))
+    elif _finder is not None:
+        pending.update(dict.fromkeys(BOTTLENECK_HOOKS, _report.WAITING))
+    return pending

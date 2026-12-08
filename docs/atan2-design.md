@@ -1,8 +1,8 @@
-# `np.arctan2` on float64: macOS's atan2, two elements at a time
+# `np.arctan2` on float64: the C library's atan2, several elements at a time
 
 This answers [issue 221](https://github.com/sofeikov/hotkernels/issues/221) on ARM64. `np.arctan2(y, x)` on float64 calls the C library's `atan2` once per element, 25 ns each on an Apple M1 Pro, against 1.9 ns for `np.hypot` and 5.9 ns for `np.exp` on the same data. That is 9.1% of `skimage_pipeline` (`skimage.feature.hog` takes the angle of every pixel's gradient) and 6.4% of `particle_filter` (the bearing of every particle) in the profiles the issue quotes, and 9.5% and 7.3% in the record of the second applications study ([applications-second-findings.md](applications-second-findings.md)).
 
-The kernel `atan2_f64` computes the `atan2` of macOS's C library, operation for operation, on two elements per instruction, and raises the same floating-point flags. A binding loop replaces NumPy's inner loop of `arctan2` on float64 with it, on ARM64 only, and `install()` keeps that loop only after comparing it with NumPy's own on the machine.
+The kernel `atan2_f64` computes the `atan2` of macOS's C library, operation for operation, on two elements per instruction, and raises the same floating-point flags. A binding loop replaces NumPy's inner loop of `arctan2` on float64 with it, and `install()` keeps that loop only after comparing it with NumPy's own on the machine. On x86-64 the kernel computes glibc's `atan2` instead, four elements per instruction ([x86-64](#x86-64-glibcs-atan2-four-elements-at-a-time)): on an Intel Core i5-14600KF 6.8x faster than NumPy at a million random points and 4.1x on the gradients of an image (judge).
 
 On an Apple M1 Pro the kernel takes 6.5 ns an element whatever the data, against 25 ns for the library on random points and 20 ns on the gradients of an image: about 4.1x and 3.3x faster than NumPy at a million elements (judge), and 4.1x to 4.2x from Python. `skimage_pipeline` spends 27 ms in `np.arctan2` instead of 108 ms, about 7% of the run. `particle_filter` gains nothing: its points all lie in one direction, the library's branches are predicted, and the library takes 7 ns an element there, as fast as the kernel ([Speed](#speed)).
 
@@ -99,7 +99,7 @@ Fourteen constants stay in registers across the loop, in `v8` to `v15` and `v18`
 
 The probe is a guard against a library that computes differently, and catches that on its few thousand points, on the scalar path too. A change that alters one result in a million is beyond any probe a call to `install()` can afford; the judge and the whole-range comparison above are what show the kernel exact.
 
-**`delivery check`** runs `np.arctan2` with and without hotkernels on every value class of either argument against random data at every size of the sweep, every pair of classes at 1, 7 and 64 elements, every ordered pair of 32 edge values, points of every magnitude, points beside the path ratios at five magnitudes and signalling NaNs, each under `np.errstate(all=...)` set to raise, warn and ignore, and every spelling on every layout, `np.arctan2.reduce` and `np.arctan2.accumulate` included: **8,339 cases, 6,311 of them taken by the kernel, 0 differ** in results, exceptions or warnings. The whole `delivery check` is 690,857 cases, all passed.
+**`delivery check`** runs `np.arctan2` with and without hotkernels on every value class of either argument against random data at every size of the sweep, every pair of classes at 1, 7 and 64 elements, every ordered pair of 38 edge values, points of every magnitude, points beside the path ratios of both libraries at seven magnitudes and signalling NaNs, each under `np.errstate(all=...)` set to raise, warn and ignore, and every spelling on every layout, `np.arctan2.reduce` and `np.arctan2.accumulate` included: **8,345 cases, 0 differ** in results, exceptions or warnings; on x86-64, 6,317 of them are taken by the kernel. The whole `delivery check` is 690,863 cases, all passed.
 
 ## Where it is exact, and the guard
 
@@ -111,11 +111,56 @@ On ARM64 the inner loop of `arctan2` for `dd->d` is replaced through `PyUFunc_Re
 
 NumPy keeps an output that overlaps an input in part, as `np.arctan2.accumulate` makes (its `y` is the output one element behind), and the accumulator of a one-dimensional `np.arctan2.reduce`, which steps by zero and is each next element's `y`. Over the rows of a matrix, `np.arctan2.reduce` hands the loop a whole row as both output and `y`, which the kernel takes. float32 has a loop of its own, which is NumPy's. Integer operands reach the loop once NumPy has converted them. Calls left to NumPy are not counted, as for `remainder`: every float64 `arctan2` reaches the hook.
 
-The hook is not built on x86-64: the kernel reproduces macOS's library, and there NumPy calls glibc's `atan2` or SVML's. The kernel ships there as its naive C, which nothing calls.
+On x86-64 the same loop is built, over the x86-64 kernel, which reproduces glibc's `atan2`. Where `np.arctan2` gives other bits on the probe's points, as with another glibc or SVML, `install()` leaves the loop off without counting it a failure: `report()` gives the reason as the kernel's note, and `report().problems` stays empty.
 
-## Not done: x86-64
+## x86-64: glibc's atan2, four elements at a time
 
-An x86-64 kernel would have to reproduce glibc's `atan2` (`sysdeps/ieee754/dbl-64/e_atan2.c`), whose algorithm has changed between versions, on processors without AVX-512, where NumPy calls glibc. On processors with AVX-512, NumPy calls SVML's vector `atan2`, which is not glibc's, so a kernel there would have to reproduce SVML instead, or leave those machines alone. The `hypot` kernel for x86-64 ([#158](https://github.com/sofeikov/hotkernels/pull/158)) matched glibc 2.43 and failed its `install()` probe on GitHub's runners and in the manylinux image; the same is to be expected here. It is left as a follow-up: [issue 437](https://github.com/sofeikov/hotkernels/issues/437).
+This answers [issue 437](https://github.com/sofeikov/hotkernels/issues/437). On x86-64 NumPy's float64 loop calls glibc's `atan2` on a processor without AVX-512, and its own vector `atan2` (SVML) on one with it. The x86-64 kernel reproduces glibc's, the version on this machine, and leaves SVML's machines to NumPy: there `install()`'s probe finds other bits and keeps the call NumPy's.
+
+### What glibc computes
+
+`__ieee754_atan2` of `sysdeps/ieee754/dbl-64/e_atan2.c` [[1]](#ref-1), from IBM's Accurate Mathematical Library, whose functions were written to Ziv's method of a fast path backed by slower, more precise ones [[2]](#ref-2). By 2.34 glibc had removed the slower paths; since then `atan2` is the fast path alone, and its source, its table `uatan.tbl` and its constants in `atnat2.h` are the same from 2.34 to 2.43 but for the copyright line. 2.28 and 2.31, which have the multi-precision fallback, compute differently.
+
+With `ax = |x|`, `ay = |y|`:
+
+1. **Special cases.** A NaN returns `x + y` (y a NaN: `y + y`). `y = ±0` gives `±0` or `±pi` by `x`'s sign bit; `x = ±0` gives `±pi/2`; infinities give multiples of `pi/4`. Exponent fields 57 or more apart give `±pi/2` when `y` is the larger, `±pi` when `x` is the larger and negative, and `ay / ax`, with care for underflow, when it is positive.
+2. **Scaling.** Magnitudes below `2^-500` or from `2^500` are multiplied by `2^500` or `2^-500`.
+3. **The quotient.** `num` and `den` are the smaller and the larger of `ay` and `ax`, `u = num / den`, and `du` is its low part: with `v = u den` and `vv = fma(u, den, -v)`, `du = ((num - v) - vv) / den`.
+4. **Four cases** by `x`'s sign and which of `ax`, `ay` is larger: `atan(u)`, `pi/2 - atan(u)`, `pi/2 + atan(u)`, `pi - atan(u)`, each summed with `pi/2`'s and `pi`'s low parts (`hpi1`, `opi1`) and `du` in its own order.
+5. **Two paths in each.** For `u < 1/16` an odd polynomial in `u` of degree 13. Otherwise the row `i = round(256 u) - 16` of the 241-row table `cij`: `c0` close to `u`, `c1 = atan(c0)`, and five coefficients of the Taylor series about `c0`, evaluated at `u - c0` with `du` folded in. Case (i) forms `(u - c0) + du` with its exact rounding error (`EADD` of `dla.h`, Dekker's sum [[3]](#ref-3)); the others ignore the error.
+6. **The sign.** `copysign(z, y)`.
+
+Which operations are fused is not in the source. glibc builds `e_atan2.c` a second time with `-mfma -mavx2` (`e_atan2-fma.c`) and picks that variant on a processor with both, through an indirect function: GCC fused a product and a sum wherever it could. The fused operations were read from the disassembly of that variant in this machine's `libm.so.6` (glibc 2.43, Ubuntu 2.43-2ubuntu2.7, GCC 15.2): for example the series' last step is `fma(u v2, P, du) + u` in case (i) and `(u v2) P` then three sums in the others; the table's polynomial in case (i) is `fma(v, c2, fma(dv, c2, P3 v v)) + c1`.
+
+**Checked against the library.** A C model of the vector path's operations per element, against glibc's `atan2`, on 17.5 million points the vector path takes: 0 differ.
+
+### The kernel
+
+Four elements per 256-bit vector. The exponent fields of `y` and `x` say, on their bits, whether all four are on the main path: both from `2^-500` up to `2^500` and at most 56 apart. Then every lane computes both paths, the series and the table, and keeps the one glibc takes; and the four cases are one sequence of operations through three exact per-lane values:
+
+- `s`, the sign by which `u` and its terms are added, applied as an exclusive or of the sign bit, which is what glibc's `a - b` computes;
+- `m = 0, 1, 1, 2` in the four cases, so that `C = m pi/2` and `C1 = m hpi1` give 0, `pi/2` or `pi` and their low parts, exactly, since `pi` and its low part are twice `pi/2`'s;
+- case (i), which adds `du` inside its last fused operation where the others add it later, takes `C = C1 = 0` and that fused `du`; its sum of zeros then gives glibc's bits.
+
+The table's case (i) keeps its own order and is chosen by a blend. Its `EADD` takes the error in one of two orders by which operand is larger; the kernel computes it without the branch, as the 2Sum algorithm does [[4]](#ref-4), which is the same exact error. The row index is `round(256 max(u, 1/16)) - 16`, from `2^52 + 256 u`, which rounds as glibc's own conversion does. Each lane's row offset is read back from the red zone into a general register, and the seven coefficients are loaded as pairs, two lanes' pairs in one register, and unpacked into one coefficient for four lanes: faster on this processor than seven gathers ([attempts.md](../kernels/atan2_f64/x86_64/attempts.md), attempts 2 and 5).
+
+A lane glibc answers with a constant takes operands on which the main path computes that constant: `(|y|, |x|) = (0, 1)` for `y = 0`, and for a negative `x` 57 or more binary orders above `y`, where the result is 0 or `pi` by `x`'s sign; `(1, 0)` for `x = 0`, and for `y` 57 or more orders above `x`, `pi/2`. Images give a zero gradient in nearly every vector, and these stay on the vector path. Any other lane, a NaN, an infinity, a magnitude glibc scales or a quotient that may underflow, sends the four elements to the scalar routine before anything is computed. That routine is glibc's `__ieee754_atan2_fma` transcribed instruction for instruction from the disassembly, entered with a jump and left with `jmp r11`, so the kernel calls no function. The last `n % 4` elements go there too, and so does every element when MXCSR is not round to nearest with every exception masked.
+
+**Flags.** The main path's operands stay between `2^-1000` and `2^1000`, so it raises only inexact, which NumPy does not report, as glibc's does there. The scalar routine is glibc's instructions, flags and all.
+
+**The constants and the table are glibc's**, copied into the kernel from `uatan.tbl` and `atnat2.h`, and the scalar routine is glibc's compiled code. glibc is under the LGPL 2.1 or later, and this repository under MIT: whether that copy needs a notice or a different arrangement is a question for the maintainer, raised with the pull request.
+
+### How it was checked on x86-64
+
+**The kernel against the library**, by a program outside the repository that links `kernel.o` with `-lm` and compares bits and the four flags NumPy reports, call by call: arrays of 0 to 4,099 elements at offsets of 0 and 8 bytes, a third of the calls with `out` equal to `y` and a third equal to `x`, with twelve classes of point mixed element by element or one or two classes per call (standard normal, image gradients, random bit patterns, every exponent, ratios a few units in the last place from 1/16, `(k + 1/2)/256`, `k/256` and 1, exponents 52 to 61 apart, magnitudes beside `2^-500` and `2^500`, small whole numbers, eighteen special values against each other and against normal values). Over the attempts, more than a billion elements: **0 differ in bits, 0 calls differ in a reported flag.**
+
+**The judge**, with the spec and the naive C unchanged, compares the kernel with `np.arctan2`, which here is glibc: **62,419 cases, all passed.** The spec's `pairs` class places points beside the ratios where macOS's library changes path, not glibc's (1/16 and the edges between rows of the table); the harness above covers those.
+
+**`install()`'s probe** now also places points beside 1/16, 16.5/256 and 255.5/256, and its magnitudes above `2^505` and below `2^-505` are past glibc's scaling thresholds as well as macOS's.
+
+### Where it is exact on x86-64
+
+The kernel is glibc 2.43's `atan2` as GCC 15.2 compiled it for Ubuntu, on a processor with FMA and AVX2 and without AVX-512. The source is the same from glibc 2.34 to 2.43, so any of those versions gives the same bits if its compiler fused the same operations, which the probe checks. glibc 2.28 (the manylinux_2_28 image) and 2.31 compute differently, and so does SVML, which NumPy calls on a processor with AVX-512. Wherever `np.arctan2` gives other bits on the probe's points, `install()` leaves the hook off and `report()` says so in the kernel's note; it is not a failure, and nothing is logged as a warning.
 
 ## Relation to `hypot`
 
@@ -169,3 +214,30 @@ The columns at 16 elements are the case above: one array repeated, which the lib
 | `particle_filter` | 100 | 10,000,000 | 70.3 to 71.6 ms | 69.5 to 70.5 ms | No change |
 
 `skimage.feature.hog` takes the angle of every pixel's gradient, whose directions are as varied as the image. The particle filter's particles all lie near one target, in nearly one direction from the sensor, so the library predicts every branch and costs 7 ns an element there; the kernel's 6.5 plus the gather are the same. The issue's share holds, 70 ms of a 940 ms run is 7.4%, but its estimate assumed the 25 ns measured on random data. A kernel that beat the library on predictable data would have to be faster than 6.5 ns an element: two vectors per iteration, so that one's divisions overlap the other's polynomial, is the obvious attempt, left as [issue 438](https://github.com/sofeikov/hotkernels/issues/438).
+
+### Speed on x86-64
+
+Measured on an Intel Core i5-14600KF, Linux, glibc 2.43, NumPy 2.5.5, load average 1.5 to 2.4. **`judge run`**, the kernel against the naive C loop, which calls glibc, and against `np.arctan2`:
+
+| Elements | Random: kernel | naive C | NumPy | Gradients: kernel | naive C | NumPy |
+|---|---|---|---|---|---|---|
+| 16 | 41 ns | 131 ns (3.2x) | 416 ns | 54 ns | 102 ns (1.9x) | 379 ns |
+| 1,024 | 2.4 µs | 13.8 µs (5.8x) | 15.1 µs | 3.2 µs | 12.0 µs (3.7x) | 12.1 µs |
+| 65,536 | 155 µs | 1.08 ms (7.0x) | 1.07 ms | 218 µs | 1.07 ms (4.9x) | 970 µs |
+| 1,048,576 | 2.55 ms | 17.5 ms (6.8x) | 17.3 ms | 3.74 ms | 17.1 ms (4.6x) | 15.5 ms |
+| 16,777,216 | 40.2 ms | 278 ms (6.9x) | 285 ms | 57.1 ms | 274 ms (4.8x) | 258 ms |
+
+Over every size, 6.01x [6.00 – 6.02] faster than the naive C and 7.12x [7.11 – 7.13] than NumPy on random points, 4.01x and 4.45x on gradients. With the output 16 bytes behind the input it is 0.98x of the clear placement overall, 0.94x at a million elements.
+
+The kernel takes 2.4 ns an element on random points and 3.6 on gradients, whose vectors nearly all hold a zero and take the extra step that gives such lanes their operands. glibc takes 16 to 17 ns on either, against macOS's 20 to 25 on the M1 Pro. The six attempts in [attempts.md](../kernels/atan2_f64/x86_64/attempts.md) took the kernel from 2.9 ns to 2.4 on random points: the loop is bound by its vector instructions on three ports, and every gain was an instruction removed (the table's rows loaded as pairs instead of gathered, the row offsets read back from memory instead of extracted, blends replaced).
+
+## References
+
+<a id="ref-1"></a>[1] The GNU C Library, `sysdeps/ieee754/dbl-64/e_atan2.c`, with `uatan.tbl`, `atnat2.h` and `dla.h` beside it, version 2.43. <https://sourceware.org/git/?p=glibc.git;a=blob;f=sysdeps/ieee754/dbl-64/e_atan2.c;hb=refs/tags/glibc-2.43>. The function the x86-64 kernel reproduces; read for the algorithm, its constants and its table, and compared across versions 2.28 to 2.43.
+
+<a id="ref-2"></a>[2] A. Ziv, 1991. Fast evaluation of elementary mathematical functions with correctly rounded last bit. *ACM Transactions on Mathematical Software* 17(3), 410–423. <https://doi.org/10.1145/114697.116813>. The method of IBM's Accurate Mathematical Library, from which glibc's `atan2` comes: a fast path checked and backed by more precise ones, of which glibc now keeps only the fast path.
+
+<a id="ref-3"></a>[3] T. J. Dekker, 1971. A floating-point technique for extending the available precision. *Numerische Mathematik* 18(3), 224–242. <https://doi.org/10.1007/BF01397083>. The exact sum of two doubles ordered by magnitude, which glibc's `EADD` is.
+
+<a id="ref-4"></a>[4] J.-M. Muller, N. Brunie, F. de Dinechin, C.-P. Jeannerod, M. Joldes, V. Lefèvre, G. Melquiond, N. Revol and S. Torres, 2018. *Handbook of Floating-Point Arithmetic*. Springer International Publishing. <https://doi.org/10.1007/978-3-319-76526-6>. The exact sum without the ordering (2Sum), which gives the same error as Dekker's, and why both are exact; the place to start for the error-free transformations either kernel uses.
+

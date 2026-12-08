@@ -87,7 +87,7 @@ typedef enum {
     HK_CUMMAX_F64,
     HK_NANMEAN_F64, HK_NANVAR_F64,
     HK_UNIQUE_COUNTS_I64, HK_UNIQUE_INVERSE_I64,
-    // np.arctan2 on float64, ARM64 only (hook_loop.c).
+    // np.arctan2 on float64, ARM64 and x86-64 (hook_loop.c).
     HK_ATAN2_F64,
     // Served through bottleneck's functions, not NumPy's (hook_bottleneck.c).
     HK_NANMEAN_COLS_F64, HK_NANSTD_COLS_F64, HK_NANMIN_COLS_F64, HK_NANMAX_COLS_F64,

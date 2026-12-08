@@ -167,7 +167,9 @@ def build(version: str, installed: bool, unsupported: str | None, inexact: bool,
             operation the binding does not count is absent.
         problems: One line per hook that failed.
         pending: Hook name -> why it is not applied, for the hooks in
-            bottleneck when they are left out or wait for its import.
+            bottleneck when they are left out or wait for its import, and
+            for those left out because the C library here computes their
+            function differently.
 
     Returns:
         The report.

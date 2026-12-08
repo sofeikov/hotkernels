@@ -28,12 +28,15 @@
 // elements at a time on ARM64 and four on x86-64, and raises the same
 // floating-point flags (remainder_f64.h, docs/remainder-design.md).
 //
-// On ARM64 the loop of `arctan2` on float64 is hooked too: `np.arctan2(y, x)`.
-// NumPy's loop calls the C library's atan2 for each element; the kernel
-// atan2_f64 computes the atan2 of macOS's C library, operation for operation,
-// two elements at a time, and raises the same floating-point flags. It is
+// On ARM64 and x86-64 the loop of `arctan2` on float64 is hooked too:
+// `np.arctan2(y, x)`. NumPy's loop calls the C library's atan2 for each
+// element; the kernel atan2_f64 computes the atan2 of macOS's C library on
+// ARM64, two elements at a time, and glibc's on x86-64, four at a time,
+// operation for operation, and raises the same floating-point flags. It is
 // exact only beside that library, so install() compares the two on the
-// machine before it keeps the hook (hooks.py, docs/atan2-design.md).
+// machine before it keeps the hook, and leaves it out where they differ
+// (hooks.py, docs/atan2-design.md). On x86-64 processors with AVX-512 NumPy
+// calls its own vector atan2 (SVML) instead, which the same comparison finds.
 #include "binding.h"
 
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -711,7 +714,7 @@ static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp
 
 // ------------------------------------------------------------------ arctan2
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
 
 // Operands of the arctan2 loop, in the order NumPy passes them: y, x, out.
 enum { ARCTAN2_Y, ARCTAN2_X, ARCTAN2_OUT };
@@ -819,7 +822,7 @@ static void loop_arctan2_f64(char **args, npy_intp const *dimensions, npy_intp c
 #define LOOP_ARCTAN2_F64_WRAPPER loop_arctan2_f64
 #else
 // Not installed on other architectures: the kernel reproduces macOS's C
-// library, and x86-64 has no kernel of its own yet (docs/atan2-design.md).
+// library on ARM64 and glibc's on x86-64 (docs/atan2-design.md).
 #define LOOP_ARCTAN2_F64_WRAPPER NULL
 #endif
 
@@ -950,7 +953,7 @@ hk_hook hk_loop_hooks[] = {
 #if defined(__aarch64__) || defined(__x86_64__)
     {"loop.remainder.f64", loop_apply, loop_remove, LOOP_REMAINDER_F64, false},
 #endif
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
     {"loop.arctan2.f64", loop_apply, loop_remove, LOOP_ARCTAN2_F64, false},
 #endif
     {NULL, NULL, NULL, 0, false},

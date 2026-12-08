@@ -166,3 +166,39 @@ def test_install_leaves_the_hook_off(binding, monkeypatch) -> None:
     assert not binding.applied(COUNT_NONZERO_HOOK)
     assert binding.applied("function.sum")
     assert type(np.count_nonzero(np.ones(4))) is np.intp
+
+
+# The hook whose probe decides whether the C library's atan2 is the one its
+# kernel computes.
+ATAN2_HOOK = "loop.arctan2.f64"
+
+
+@pytest.mark.skipif(not hooks.HAS_ATAN2_LOOP, reason="no arctan2 loop on this architecture")
+def test_other_library_is_left_out_quietly(binding, monkeypatch) -> None:
+    """install() leaves the arctan2 hook off where atan2 gives other bits, and says so as a note, not a problem."""
+    real = hotkernels._expected
+
+    def other_atan2(hook: hooks.Hook, inexact: bool) -> tuple:
+        """Answer as `_expected` does, but the arctan2 probe as a C library one unit in the last place away would.
+
+        Args:
+            hook: The hook, not applied.
+            inexact: As for `_expected`.
+
+        Returns:
+            The descriptions of the probes' answers.
+        """
+        if hook.name != ATAN2_HOOK:
+            return real(hook, inexact)
+        answers = [np.array(answer, copy=True) for answer in hook.probes[0].call()]
+        answers[0][0] = np.nextafter(answers[0][0], np.inf)
+        return (hooks.describe(answers),)
+
+    monkeypatch.setattr(hotkernels, "_expected", other_atan2)
+    hotkernels.install(bottleneck=False)
+    assert hotkernels._state.problems == []
+    assert not binding.applied(ATAN2_HOOK)
+    assert binding.applied("function.sum")
+    row = next(kernel for kernel in hotkernels.report().kernels if kernel.name == "atan2_f64")
+    assert not row.installed
+    assert row.note == hooks.ATAN2_OTHER_LIBRARY

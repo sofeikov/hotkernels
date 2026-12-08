@@ -22,13 +22,14 @@ import platform
 import tempfile
 import warnings
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Callable, Iterator
 
 import numpy as np
 
-from hotkernels.hooks import ATAN2, HAS_INPLACE_LOOPS, ON_ARM64
+import hotkernels
+from hotkernels.hooks import ATAN2, HAS_ATAN2_LOOP, HAS_INPLACE_LOOPS, ON_ARM64
 from judge import cases as judge_cases
 from judge.spec import DEFAULT_SCALARS, Kernel, load_spec, np_dtype
 
@@ -10128,9 +10129,34 @@ def _remainder_layout_cases() -> Iterator[Case]:
 
 # ------------------------------------------------------------------ arctan2
 
-# The kernel of float64 `np.arctan2(y, x)`, on ARM64 (hook_loop.c). Elsewhere
-# the loop is not built.
-ATAN2_KERNEL = "atan2_f64" if ON_ARM64 else None
+
+
+@cache
+def _atan2_kernel() -> str | None:
+    """Say whether install() keeps the float64 `np.arctan2(y, x)` loop here, by installing hotkernels and asking.
+
+    The kernel computes one C library's atan2, and install() keeps the loop
+    only where NumPy's float64 arctan2 gives the same bits: macOS's on ARM64,
+    glibc's of the versions docs/atan2-design.md names on x86-64. Elsewhere
+    the loop is not built. hotkernels is left uninstalled.
+
+    Returns:
+        "atan2_f64" where the loop is kept, None otherwise.
+    """
+    if not HAS_ATAN2_LOOP:
+        return None
+    hotkernels.install(bottleneck=False)
+    try:
+        kept = any(row.installed for row in hotkernels.report().kernels if row.name == ATAN2_KERNEL_NAME)
+    finally:
+        hotkernels.uninstall()
+    return ATAN2_KERNEL_NAME if kept else None
+
+
+# The kernel of float64 `np.arctan2(y, x)`.
+ATAN2_KERNEL_NAME = "atan2_f64"
+# The kernel where install() keeps the loop here, else None (`_atan2_kernel`).
+ATAN2_KERNEL = _atan2_kernel()
 # Element counts of the value sweep that crosses every value class of y with
 # every one of x: one element, an odd count that leaves the kernel a last
 # element of its own, and a few vectors.
@@ -10138,14 +10164,16 @@ ATAN2_CROSS_SIZES = (1, 7, 64)
 # Values every pair of which the edge cases try: zeros of both signs,
 # infinities, NaNs (quiet, signalling, negative with a payload), denormals,
 # the smallest normal, the largest double, the bounds of the kernel's vector
-# path (2^-511 and 2^512) and their neighbours, ordinary numbers of both
-# signs, and numbers whose ratios are where the C library's atan2 changes
-# path: 1/8, 1/4, 1/2, 1, 6/7, 3/4.
+# path and their neighbours (2^-511 and 2^512 on ARM64, 2^-500 and 2^500 on
+# x86-64), ordinary numbers of both signs, and numbers whose ratios are where
+# the C library's atan2 changes path: 1/8, 1/4, 1/2, 1, 6/7, 3/4 for macOS's,
+# 1/16 for glibc's.
 ATAN2_EDGE_VALUES = (
     0.0, -0.0, np.inf, -np.inf, np.nan, np.uint64(0x7FF4000000000001).view(np.float64),
     np.uint64(0xFFF8000000000123).view(np.float64), 5e-324, -5e-324, 2.0**-1022, -(2.0**-1022),
     np.finfo(np.float64).max, -np.finfo(np.float64).max, 2.0**-511, 2.0**-512, 2.0**512, 2.0**511,
     1e-300, 1e300, 1.0, -1.0, 0.5, 0.25, 0.125, 8.0, 6.0, 7.0, 3.0, 4.0, -2.0, 0.1, -0.3,
+    2.0**-500, 2.0**-501, 2.0**500, 2.0**501, 0.0625, 16.0,
 )
 # Element count of the cases spread over every magnitude, and of the cases
 # placed beside the ratios where the algorithm changes path.
@@ -10154,7 +10182,8 @@ ATAN2_SPREAD_N = 4096
 ATAN2_EXPONENTS = (-1074, 1023)
 # Ratios of y to x beside which the path cases place their points, and how
 # many units in the last place either side they go.
-ATAN2_RATIOS = (1.0, 0.5, 0.25, 0.125, 2.0, 4.0, 8.0, 6.0 / 7.0, 0.75, 0.4, 1.0 / 3.0)
+ATAN2_RATIOS = (1.0, 0.5, 0.25, 0.125, 2.0, 4.0, 8.0, 6.0 / 7.0, 0.75, 0.4, 1.0 / 3.0,
+                1.0 / 16.0, 33.0 / 512.0, 511.0 / 512.0)
 ATAN2_ULPS = 4
 # Element counts of the timed sizes, compared as wholes.
 ATAN2_LARGE_SIZES = (100000, 1048576)
@@ -10345,12 +10374,13 @@ ATAN2_SPELLINGS = (
 def atan2_cases() -> Iterator[Case]:
     """Yield the cases of `np.arctan2(y, x)`.
 
-    On ARM64 the kernel takes a float64 call whose output does not step by
-    zero and is y, is x, or shares no byte with either: contiguous operands
+    Where install() keeps the loop (`_atan2_kernel`), the kernel takes a
+    float64 call whose output does not step by zero and is y, is x, or shares
+    no byte with either: contiguous operands
     directly, strided ones and a number for y or x gathered in blocks. An
     output that overlaps an input in part, the accumulator of
-    np.arctan2.reduce, other element types and other ufuncs are NumPy's. On
-    other architectures every call is NumPy's.
+    np.arctan2.reduce, other element types and other ufuncs are NumPy's.
+    Elsewhere every call is NumPy's.
     """
     yield from _atan2_value_cases()
     yield from _atan2_edge_cases()
@@ -10385,7 +10415,7 @@ def _atan2_edge_cases() -> Iterator[Case]:
     """
     makers = [("every pair of edge values", _atan2_edges), (f"every magnitude n={ATAN2_SPREAD_N}", _atan2_spread)]
     makers += [(f"beside the path ratios at 2^{e} n={ATAN2_SPREAD_N}", partial(_atan2_paths, e))
-               for e in (0, -30, 40, -511, 511)]
+               for e in (0, -30, 40, -511, 511, -500, 500)]
     makers.append(("signalling and negative NaNs n=1000",
                    partial(_atan2_pair, partial(unusual_nans, "f64", 1000), partial(values, "f64", 1000, arg="x"))))
     for label, make in makers:

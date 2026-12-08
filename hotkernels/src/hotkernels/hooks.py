@@ -107,22 +107,32 @@ PROBE_COMPARE_NUMBER = 0.5
 # binding does not count the calls it leaves to NumPy: every float64 arctan2
 # reaches the hook.
 ATAN2 = "arctan2"
+# Whether the binding has the float64 arctan2 loop: on ARM64 and on x86-64.
+HAS_ATAN2_LOOP = ON_ARM64 or platform.machine() in X86_64_MACHINES
 # Why the arctan2 loop is not installed on another architecture.
-ATAN2_ARM64_ONLY = "ARM64 only: see docs/atan2-design.md"
+ATAN2_NOT_BUILT = "ARM64 and x86-64 only: see docs/atan2-design.md"
+# Why it is not installed where the C library's atan2 is not the one the
+# kernel computes: another version of macOS's or of glibc's, another C
+# library, or NumPy's own vector atan2 (SVML), which NumPy calls on x86-64
+# processors with AVX-512. The probe finds that out; it is not a failure.
+ATAN2_OTHER_LIBRARY = "not installed: atan2 here gives other bits than the kernel, see docs/atan2-design.md"
 # Points of the arctan2 probe: atan2_f64 reproduces one C library's atan2, so
 # this probe is what decides whether the hook may stay. Its pairs come in
 # blocks of PROBE_ATAN2_BLOCK, drawn with PROBE_ATAN2_SEED.
 PROBE_ATAN2_BLOCK = 1024
 PROBE_ATAN2_SEED = 221
 # Ratios of y to x at which the library's atan2 changes path, and how many
-# units in the last place either side of them the probe goes: a tie, the
-# rotations by atan(1/2), atan(1/4) and atan(1/8) and their reciprocals, and
-# ratios that rotate onto one of those (docs/atan2-design.md).
-PROBE_ATAN2_RATIOS = (1.0, 0.5, 0.25, 0.125, 2.0, 4.0, 8.0, 6.0 / 7.0, 0.75, 0.4, 1.0 / 3.0)
+# units in the last place either side of them the probe goes. macOS's: a tie,
+# the rotations by atan(1/2), atan(1/4) and atan(1/8) and their reciprocals,
+# and ratios that rotate onto one of those. glibc's: 1/16, where its series
+# gives way to its table, and the first and last edges between rows of the
+# table, 16.5/256 and 255.5/256 (docs/atan2-design.md).
+PROBE_ATAN2_RATIOS = (1.0, 0.5, 0.25, 0.125, 2.0, 4.0, 8.0, 6.0 / 7.0, 0.75, 0.4, 1.0 / 3.0,
+                      1.0 / 16.0, 33.0 / 512.0, 511.0 / 512.0)
 PROBE_ATAN2_ULPS = 4
 # Powers of two the probe's magnitudes are drawn between: ordinary ones, and
-# those past the bounds of the kernel's vector path, 2^-511 and 2^512, where
-# the library scales its operands. No ratio is under 2^-1000, so that no
+# those past the bounds of the kernel's vector path, where the library scales
+# its operands: 2^-511 and 2^512 on ARM64, 2^-500 and 2^500 on x86-64. No ratio is under 2^-1000, so that no
 # result is a denormal: the probe raises no floating-point flag, whatever
 # np.errstate says.
 PROBE_ATAN2_SPREAD = (-200, 200)
@@ -292,6 +302,12 @@ class Hook:
     # hook in NumPy. Such a hook is applied only while the module is in
     # sys.modules.
     module: str | None = None
+    # For a hook whose kernel reproduces a function of the C library, which
+    # C libraries compute differently, what report() says on the kernel's row
+    # where this machine's library is not that one; None for every other
+    # hook. A failed probe of such a hook means the library differs, not that
+    # anything is broken: install() leaves the hook out and lists no problem.
+    other_library: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1830,7 +1846,8 @@ HOOKS: tuple[Hook, ...] = (
           for name in COMPARE_OPERATORS),
     ) if ON_ARM64 else ()),
     *((Hook("loop.remainder.f64", INNER_LOOP, (Probe("remainder_f64", _remainder),)),) if HAS_REMAINDER_LOOP else ()),
-    *((Hook("loop.arctan2.f64", INNER_LOOP, (Probe("atan2_f64", _arctan2),)),) if ON_ARM64 else ()),
+    *((Hook("loop.arctan2.f64", INNER_LOOP, (Probe("atan2_f64", _arctan2),), other_library=ATAN2_OTHER_LIBRARY),)
+      if HAS_ATAN2_LOOP else ()),
     Hook("function.argmax", FUNCTION, (
         Probe("argmax_f32", partial(_argext_function, np.float32, np.argmax, 1.0)),
         Probe("argmax_f64", partial(_argext_function, np.float64, np.argmax, 1.0)),
@@ -2185,10 +2202,11 @@ KERNELS: tuple[KernelInfo, ...] = (
     # inverse kernel runs as well when the inverse is asked for.
     KernelInfo("unique_counts_i64", "  counts, inverse", "int64", "unique", ("function.unique",)),
     KernelInfo("unique_inverse_i64", "  return_inverse", "int64", "unique", ("function.unique",)),
-    # The C library's atan2 as macOS computes it, on ARM64; install() keeps it
-    # only where the C library gives the same bits (docs/atan2-design.md).
+    # The C library's atan2 as macOS computes it on ARM64 and as glibc does on
+    # x86-64; install() keeps it only where np.arctan2 gives the same bits
+    # (docs/atan2-design.md).
     KernelInfo("atan2_f64", "np.arctan2", "float64", ATAN2, ("loop.arctan2.f64",),
-               unbound_reason=None if ON_ARM64 else ATAN2_ARM64_ONLY),
+               unbound_reason=None if HAS_ATAN2_LOOP else ATAN2_NOT_BUILT),
     # The stable kinds only: kind='stable', kind='mergesort' and stable=True.
     KernelInfo("argsort_f64", "np.argsort, stable", "float64", "argsort", ("method.argsort",)),
     KernelInfo("argsort_i64", "np.argsort, stable", "int64", "argsort", ("method.argsort",)),
