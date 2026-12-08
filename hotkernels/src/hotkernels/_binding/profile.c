@@ -19,22 +19,18 @@
 //   hook the call itself reached, ahead of any that NumPy reached while
 //   serving it.
 //
+// A hook that hands a call on to NumPy's own code (hk_pass_through), where a
+// ufunc loop's hook may still take it, sets its trail aside until NumPy
+// returns, and counts the call as left only if no hook further in counted it.
+//
 // None of this runs when no profile does: the hooks test `hk_profiling` and
 // go on.
 #include "binding.h"
 
-// Places kept per call: the last ones before the call was counted, which are
+// Places a trail keeps: the last ones before the call was counted, which are
 // the conditions that decided it. A hook that tries two kernels in turn
 // declines twice or more; four holds the two declines of each of two tries.
 #define TRAIL_LENGTH 4
-// Watched calls open at once on one thread: a call inside a call happens
-// only where NumPy calls back into Python code that calls NumPy again. Deeper
-// ones are not given outcomes.
-#define WATCHED_DEPTH 32
-// Entries of the table of calls left to NumPy: one per operation and trail a
-// program reaches, with room to spare. A pass that finds the table full is
-// counted in `overflow` instead.
-#define PASS_TABLE_SIZE 1024
 
 // One place in the binding's source: a file's name and a line.
 typedef struct {
@@ -50,6 +46,19 @@ typedef struct {
     int length;
     hk_site sites[TRAIL_LENGTH];
 } hk_trail;
+
+// Watched calls open at once on one thread: a call inside a call happens
+// only where NumPy calls back into Python code that calls NumPy again. Deeper
+// ones are not given outcomes.
+#define WATCHED_DEPTH 32
+// Calls handed on to NumPy's code at once on one thread (hk_pass_through):
+// one, unless NumPy calls back into Python code that calls NumPy again.
+// Deeper ones are left with no places but the count's.
+#define HANDED_ON_DEPTH 8
+// Entries of the table of calls left to NumPy: one per operation and trail a
+// program reaches, with room to spare. A pass that finds the table full is
+// counted in `overflow` instead.
+#define PASS_TABLE_SIZE 1024
 
 // What a watched call came to.
 typedef struct {
@@ -74,6 +83,14 @@ typedef struct {
     // innermost last.
     int open;
     hk_outcome watched[WATCHED_DEPTH];
+    // Calls counted on the thread, taken or left, while a profile runs: a
+    // hook that handed a call on learns from it whether one further in
+    // counted the call.
+    uint64_t outcomes;
+    // Calls handed on to NumPy's code and not yet back (hk_pass_through),
+    // and the trails of the first HANDED_ON_DEPTH, set aside until they are.
+    int handed_on;
+    hk_trail set_aside[HANDED_ON_DEPTH];
 } hk_thread_record;
 
 // One entry of the table of calls left to NumPy.
@@ -109,6 +126,10 @@ void hk_note_decline(const char *file, int line) {
     hk_thread_record *record = &thread_record;
     record->ring[record->noted % TRAIL_LENGTH] = (hk_site){base_name(file), line};
     record->noted++;
+}
+
+void hk_note_leave(const char *file, int line) {
+    if (thread_record.handed_on > 0) hk_note_decline(file, line);
 }
 
 // Take the places of the call under way off the thread, oldest first, and start a new trail.
@@ -169,6 +190,7 @@ static void count_pass(hk_operation op, const hk_trail *trail) {
 
 void hk_profile_take(hk_kernel k) {
     hk_thread_record *record = &thread_record;
+    record->outcomes++;
     const hk_trail trail = end_trail(record);
     give_outcome(record, true, (int)k, &trail);
 }
@@ -178,9 +200,35 @@ void hk_profile_pass(hk_operation op, const char *file, int line) {
     // A hook whose own test left the call before any HK_DECLINE ran is known
     // by the place it counted the call.
     if (record->noted == 0) hk_note_decline(file, line);
+    record->outcomes++;
     const hk_trail trail = end_trail(record);
     give_outcome(record, false, (int)op, &trail);
     count_pass(op, &trail);
+}
+
+uint64_t hk_profile_hand_over(void) {
+    hk_thread_record *record = &thread_record;
+    const hk_trail trail = end_trail(record);
+    if (record->handed_on >= 0 && record->handed_on < HANDED_ON_DEPTH) record->set_aside[record->handed_on] = trail;
+    record->handed_on++;
+    return record->outcomes;
+}
+
+void hk_profile_handed_back(uint64_t outcomes, hk_operation op, const char *file, int line) {
+    hk_thread_record *record = &thread_record;
+    record->handed_on--;
+    // A hook further in counted the call: its outcome is the call's, and the
+    // places noted before the call was handed on only routed it there.
+    if (record->outcomes != outcomes) return;
+    // No hook further in counted it: its trail is the places noted before it
+    // was handed on, then any a loop's hook noted when it left the call.
+    const hk_trail further_in = end_trail(record);
+    if (record->handed_on >= 0 && record->handed_on < HANDED_ON_DEPTH) {
+        const hk_trail *before = &record->set_aside[record->handed_on];
+        for (int i = 0; i < before->length; i++) hk_note_decline(before->sites[i].file, before->sites[i].line);
+    }
+    for (int i = 0; i < further_in.length; i++) hk_note_decline(further_in.sites[i].file, further_in.sites[i].line);
+    hk_profile_pass(op, file, line);
 }
 
 // A trail as a tuple of (file, line) pairs.

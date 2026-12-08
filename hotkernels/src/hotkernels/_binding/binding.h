@@ -165,7 +165,9 @@ static inline void hk_count(_Atomic uint64_t *counter) {
 // HK_DECLINE(false), which notes its file and line in a short trail of the
 // calling thread before it returns. hk_take and hk_pass then hand the trail to
 // profile.c and start a new one; hk_pass adds its own place when the trail is
-// empty.
+// empty. A hook that hands a call on to NumPy's code, where a ufunc loop's hook
+// may still take it, counts it with hk_pass_through instead, and a loop's
+// hook that leaves a call without counting it notes the place with HK_LEAVE.
 //
 // When no profile runs, each of these costs one load of `hk_profiling` and a
 // branch that is not taken, on paths that already return or count: under a
@@ -191,8 +193,11 @@ extern _Atomic bool hk_profiling;
 
 // Out of line, in profile.c.
 void hk_note_decline(const char *file, int line);
+void hk_note_leave(const char *file, int line);
 void hk_profile_take(hk_kernel k);
 void hk_profile_pass(hk_operation op, const char *file, int line);
+uint64_t hk_profile_hand_over(void);
+void hk_profile_handed_back(uint64_t outcomes, hk_operation op, const char *file, int line);
 
 // The module's functions for the profiler, in profile.c; module.c lists them.
 PyObject *hk_binding_set_profiling(PyObject *module, PyObject *flag);
@@ -230,6 +235,33 @@ static inline void hk_pass_at(hk_operation op, const char *file, int line) {
 // macro, so that a profile learns where: a hook whose own test sends a call to
 // NumPy before any HK_DECLINE has run is known by the place of its hk_pass.
 #define hk_pass(op) hk_pass_at((op), HK_FILE_NAME, __LINE__)
+
+// Count a call to operation `op` as left to NumPy and hand it on, as `call`,
+// an expression that makes NumPy's call; the value is `call`'s. NumPy's code
+// may reach a hook further in, a ufunc loop's, that takes the call or leaves
+// it with a reason of its own. While a profile runs, that hook's outcome is
+// the call's, and this hook's trail and place are recorded only when no hook
+// further in counted the call. report() counts the pass as hk_pass does. A
+// statement expression, which clang and GCC both have.
+#define hk_pass_through(op, call)                                                         \
+    ({                                                                                    \
+        hk_count(&hk_passed[op]);                                                         \
+        const bool hk_watching_ = HK_PROFILING();                                         \
+        const uint64_t hk_outcomes_ = hk_watching_ ? hk_profile_hand_over() : 0;          \
+        __typeof__(call) hk_result_ = (call);                                             \
+        if (hk_watching_) hk_profile_handed_back(hk_outcomes_, (op), HK_FILE_NAME, __LINE__); \
+        hk_result_;                                                                       \
+    })
+
+// Note, while a profile runs, that a ufunc loop's hook leaves a call to NumPy
+// here without counting it. The hook that handed the call on to NumPy counts
+// it (hk_pass_through), and the place noted here ends that call's trail. A
+// call no hook handed on, such as np.arctan2.reduce, is counted by none, and
+// its place is not noted, so that it does not join the next call's trail.
+#define HK_LEAVE()                                                              \
+    do {                                                                        \
+        if (HK_PROFILING()) hk_note_leave(HK_FILE_NAME, __LINE__);              \
+    } while (0)
 
 // One Python call of argmax or argmin that NumPy may split into many calls of
 // the type slot, one per row. The method hook sets `active` before it hands

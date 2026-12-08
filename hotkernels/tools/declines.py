@@ -5,14 +5,16 @@ A hook of the binding leaves a call to NumPy by returning through
 While `hotkernels.profile()` runs, each such return notes its file and line,
 and so does a count that no decline came before; the profile reports them. A line
 number means nothing to a reader without the source of the release, so this
-script reads the binding's sources and writes, for every `HK_DECLINE` and
-`hk_pass`, the function it is in and the condition it stands under, as written:
+script reads the binding's sources and writes, for every `HK_DECLINE`,
+`hk_pass`, `hk_pass_through` and `HK_LEAVE`, the function it is in and the condition it stands under, as written:
 
     {"hook_function.c": {"1157": {"function": "try_interp",
                                   "condition": "points / INTERP_MAX_POINTS_PER_QUERY > queries"}}}
 
 The condition is the `if` the return belongs to: on its own line
 (`if (n < 1) HK_DECLINE(NULL);`), or the `if` whose block the return is in.
+An `HK_LEAVE`, on the line after the `if` block in which a loop's hook takes
+a call, stands under that `if`'s condition negated: `!(n > 0 && ...)`.
 A return under no `if` of its own, such as the last line of a helper that
 declines, gets an empty condition: the function's name then says where it is.
 
@@ -38,7 +40,11 @@ log = logging.getLogger(__name__)
 # profile by the place of its `hk_pass`.
 DECLINE = "HK_DECLINE("
 PASS = "hk_pass("
-PLACES = (DECLINE, PASS)
+# A count of a call handed on to NumPy's code, where a ufunc loop's hook may
+# still take it, and the place where such a hook leaves a call.
+PASS_THROUGH = "hk_pass_through("
+LEAVE = "HK_LEAVE("
+PLACES = (DECLINE, PASS, PASS_THROUGH, LEAVE)
 # The start of a function's definition: a line at the left margin with one
 # word or more, a type and its qualifiers, before the function's name.
 DEFINITION = re.compile(r"^(?:[A-Za-z_]\w*[\s*]+)+([A-Za-z_]\w*)\s*\(")
@@ -118,9 +124,11 @@ def _condition(lines: list[str], index: int) -> str:
         its own within LOOK_BACK lines.
     """
     here = _clean(lines[index])
-    place = DECLINE if DECLINE in here else PASS
+    place = next(place for place in PLACES if place in here)
     if IF_START.search(here.split(place)[0]):
         return _condition_text(here)
+    if place == LEAVE:
+        return _not_taken(lines, index)
     # A decline alone on its line is in a block: find the line that opens it,
     # then the `if` that block belongs to, which may span lines above it.
     for opener in range(index - 1, max(index - LOOK_BACK, -1), -1):
@@ -135,6 +143,51 @@ def _condition(lines: list[str], index: int) -> str:
             if _clean(lines[start]).endswith((";", "}")) and start != opener:
                 return ""
         return ""
+    return ""
+
+
+def _indent(line: str) -> int:
+    """Count the spaces a line starts with.
+
+    Args:
+        line: One line of a source file.
+
+    Returns:
+        The number of leading spaces.
+    """
+    return len(line) - len(line.lstrip(" "))
+
+
+def _not_taken(lines: list[str], index: int) -> str:
+    """Find the condition under which a loop's hook reaches its HK_LEAVE.
+
+    A loop's hook takes a call inside an `if` block that ends in a return,
+    and leaves it on the line after the block: the call is left when that
+    `if`'s condition did not hold.
+
+    Args:
+        lines: The file's lines.
+        index: The index in `lines` of the line with HK_LEAVE.
+
+    Returns:
+        `!(condition)` of the `if` whose block ends just above, at the same
+        indentation; empty when there is none within LOOK_BACK lines.
+    """
+    above = index - 1
+    while above >= 0 and not _clean(lines[above]):
+        above -= 1
+    if above < 0 or _clean(lines[above]) != "}" or _indent(lines[above]) != _indent(lines[index]):
+        return ""
+    for start in range(above - 1, max(above - 4 * LOOK_BACK, -1), -1):
+        if _indent(lines[start]) != _indent(lines[index]) or not _clean(lines[start]):
+            continue
+        if not IF_START.search(_clean(lines[start])):
+            return ""
+        opener = start
+        while not _clean(lines[opener]).endswith("{"):
+            opener += 1
+        condition = _condition_text(" ".join(_clean(line) for line in lines[start:opener + 1]))
+        return f"!({condition})" if condition else ""
     return ""
 
 

@@ -122,11 +122,19 @@ A line number means nothing without the source of the release, so the build writ
 "1159": {"function": "try_interp", "condition": "points / INTERP_MAX_POINTS_PER_QUERY > queries"}
 ```
 
-A condition is the binding's test as written. One that joins several parts with `||` says that at least one of them held, not which; the function's name and the file and line are enough to find it in the source of the release the profile names. Of the 473 places in the table, 423 declines and 50 counts, 56 stand under no `if` of their own, such as the last line of a helper that declines or a hook's count after its own test; their function says what failed.
+A condition is the binding's test as written. One that joins several parts with `||` says that at least one of them held, not which; the function's name and the file and line are enough to find it in the source of the release the profile names. Of the 476 places in the table, 423 declines, 50 counts and 3 places where a ufunc loop's hook leaves a call (below), 56 stand under no `if` of their own, such as the last line of a helper that declines or a hook's count after its own test; their function says what failed. A place inside a macro's definition, such as the count of the `np.clip` loop's hook, would report the line the macro is used on and is not in the table; the report gives its file and line without a condition.
 
 ### Which call a place belongs to
 
 The watcher of Python calls and the binding are joined by a stack of watched calls per thread, kept in the binding. Before a watched call the profiler opens one (`profile_mark()`); the first call a hook counts after that, taken or left, is given to every open call that has none yet; when the call returns the profiler closes it (`profile_outcome()`) and gets that first outcome. The first is the hook the call itself reached: `np.histogram(x, 20, weights=w)` is left to NumPy by its own hook, after which NumPy runs `np.bincount`, comparisons and `x[mask]`, some of them through kernels. A ring of recent outcomes, tried first, lost the first one on exactly that call: NumPy's histogram counted more than the ring held.
+
+### A call handed on to a loop's hook
+
+A ufunc call can meet two hooks. The ufunc lane (`hook_ufunc.c`) sees the call first; when it declines, it hands the call to NumPy, and NumPy's loop for the element type may itself be hooked (`hook_loop.c`): `np.arctan2` and `np.remainder` on `float64`, `np.clip`, comparisons, `w -= b`. The lane declines any call longer than it takes, so every large `np.arctan2(y, x)` reaches the arctan2 loop's hook this way, and its kernel runs. Had the lane counted its pass as `hk_pass` does, the call's first outcome would have been "left to NumPy", and a profile would have said so of every call that `atan2_f64` served.
+
+The lane counts with `hk_pass_through(op, call)` instead. While a profile runs, it sets its trail aside and notes the thread's count of outcomes, makes NumPy's call, and when that returns looks at the count again. If a hook further in counted the call, taken or left, that outcome is the call's and the lane's places, which only routed it, are dropped. If none did, the call is left with the lane's places and then whatever a loop's hook noted. `report()` counts the lane's pass either way, as before.
+
+A loop's hook that leaves a call without counting it, as the arctan2 and remainder hooks do (every call of the type reaches them, so a count would say nothing), notes its place with `HK_LEAVE()`. Its condition in the table is the negation of the `if` whose block takes the call, just above: `!(n > 0 && out_step != 0 && ...)`. The place is noted only inside a call a hook has handed on. `np.arctan2.reduce(x)` reaches the loop's hook past no other, so nothing counts it, and a place noted then would join the trail of the next call the thread makes. The in-place loops' hooks (`w -= b`) are macros and note nothing; a call they leave shows the lane's places only.
 
 Calls left to NumPy are also added, whoever made them, to a table of the process: one entry per operation and trail, with a count, under a spin lock, since some hooks run without the interpreter lock. That table is where `x[mask]` and `a + b` come from.
 
@@ -196,7 +204,7 @@ General profilers, `cProfile` among them, answer where a program's time goes by 
 
 ## What changed in the building
 
-This document was written with the code, and describes what was built. Two things were tried and replaced during the building, and are described above where they matter: a ring of recent outcomes, which lost the first outcome of calls that make many hooked calls inside NumPy, and passes with no place, which `hk_pass` now gives its own.
+This document was written with the code, and describes what was built. Three things were tried and replaced during the building, and are described above where they matter: a ring of recent outcomes, which lost the first outcome of calls that make many hooked calls inside NumPy; passes with no place, which `hk_pass` now gives its own; and the lane's pass counted as final, which reported every large `np.arctan2` call as left to NumPy once the arctan2 loop's hook was added, and which `hk_pass_through` replaced.
 
 ## References
 

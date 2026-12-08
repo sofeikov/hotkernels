@@ -674,7 +674,7 @@ HK_COMPARE_LOOP(not_equal, vector_equal, one_not_equal, true, LOOP_NOT_EQUAL_F64
 // strided operand, a divisor that is zero, infinite or NaN (NumPy's code
 // for those is the C library's fmod, with its flags), and operands that
 // overlap. Calls left to NumPy are not counted: every float64 remainder
-// reaches the hook.
+// reaches the hook. HK_LEAVE notes for a profile where they were left.
 static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data) {
     const npy_intp n = dimensions[0];
     const npy_intp size = (npy_intp)sizeof(double);
@@ -695,7 +695,11 @@ static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp
             hk_take(HK_REMAINDER_F64);
             return;
         }
+        HK_LEAVE();
+        loops[LOOP_REMAINDER_F64].original(args, dimensions, steps, data);
+        return;
     }
+    HK_LEAVE();
     loops[LOOP_REMAINDER_F64].original(args, dimensions, steps, data);
 }
 
@@ -787,6 +791,7 @@ static void arctan2_blocks(char **args, npy_intp n, npy_intp const *steps) {
 // through arctan2_blocks. An output that steps by zero is the accumulator of
 // np.arctan2.reduce, where each result is the next element's y, and is NumPy's.
 // Calls left to NumPy are not counted: every float64 arctan2 reaches the hook.
+// HK_LEAVE notes for a profile where they were left.
 //
 // The kernel raises the floating-point flags the C library raises for the
 // same elements, no more and no fewer (docs/atan2-design.md), so NumPy's
@@ -807,6 +812,7 @@ static void loop_arctan2_f64(char **args, npy_intp const *dimensions, npy_intp c
         hk_take(HK_ATAN2_F64);
         return;
     }
+    HK_LEAVE();
     loops[LOOP_ARCTAN2_F64].original(args, dimensions, steps, data);
 }
 

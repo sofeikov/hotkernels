@@ -31,9 +31,15 @@ needs_monitoring = pytest.mark.skipif(not WATCHES, reason="this Python has no sy
 
 # The binding's sources, which the build-time table of declines is read from.
 BINDING_DIR = Path(__file__).resolve().parent.parent / "hotkernels" / "src" / "hotkernels" / "_binding"
-# A decline or a count left to NumPy, as written in the binding's sources,
-# outside a macro's definition.
-PLACE = re.compile(r"HK_DECLINE\(|hk_pass\(")
+# A decline, a count left to NumPy, or a loop's hook leaving a call, as
+# written in the binding's sources, outside a macro's definition.
+PLACE = re.compile(r"HK_DECLINE\(|hk_pass\(|hk_pass_through\(|HK_LEAVE\(")
+# Elements of the arctan2 and remainder calls below: more than the ufunc lane
+# takes (LANE_MAX_ELEMENTS in hook_ufunc.c), so the lane hands them on to
+# NumPy, whose loop is hooked.
+LOOP_ELEMENTS = 1 << 16
+# Columns of the matrix whose column is the strided operand.
+LOOP_COLUMNS = 8
 # np.interp's kernel takes at most this many sample points per query
 # (INTERP_MAX_POINTS_PER_QUERY in hook_function.c); the test exceeds it.
 INTERP_POINTS = 300
@@ -237,6 +243,51 @@ def test_a_call_is_given_its_own_hook_and_not_one_numpy_reached_inside_it(instal
     [row] = _rows(profile, "np.histogram")
     assert row.outcome == usage.LEFT
     assert row.served_by == "histogram"
+
+
+@needs_binding
+@needs_monitoring
+def test_a_ufunc_call_the_lane_hands_on_is_given_the_outcome_of_the_loop_hook(installed):
+    """np.arctan2 and np.remainder go past the ufunc lane to their loops' hooks, which decide them.
+
+    The lane declines a large call and hands it on to NumPy, whose loop is
+    hooked on Apple Silicon. A call the loop's kernel takes, contiguous or
+    strided, is taken; one the loop leaves names the loop's condition, after
+    the lane's.
+    """
+    rng = np.random.default_rng(2)
+    y, x = rng.standard_normal(LOOP_ELEMENTS), rng.standard_normal(LOOP_ELEMENTS)
+    matrix = rng.standard_normal((LOOP_ELEMENTS, LOOP_COLUMNS))
+    with hotkernels.profile() as profile:
+        np.arctan2(y, x)
+        np.arctan2(matrix[:, 1], matrix[:, 2])
+        np.remainder(y, 3.0)
+        np.remainder(y, 0.0)
+    if not {"atan2_f64", "remainder_f64"} <= set(profile.usage.kernel_calls):
+        pytest.skip("np.arctan2 and np.remainder have no loop hook here")
+    arctan2 = _rows(profile, "np.arctan2")
+    assert {row.argument.layout for row in arctan2} == {usage.C_ORDER, usage.STRIDED}
+    assert all(row.outcome == usage.TAKEN and row.served_by == "atan2_f64" for row in arctan2)
+    by_outcome = {row.outcome: row for row in _rows(profile, "np.remainder")}
+    assert by_outcome[usage.TAKEN].served_by == "remainder_f64"
+    left = by_outcome[usage.LEFT].declined_at
+    assert [site.file for site in left] == ["hook_ufunc.c", "hook_loop.c"]
+    assert left[-1].function == "loop_remainder_f64" and left[-1].condition.startswith("!(")
+    [entry] = profile.usage.left_to_numpy
+    assert entry.calls == 1 and entry.declined_at == left
+
+
+@needs_binding
+def test_a_call_no_hook_counts_leaves_nothing_for_the_next(installed):
+    """np.arctan2.reduce reaches the loop's hook past no other: what it notes does not join the next call's trail."""
+    values = np.random.default_rng(3).standard_normal(LOOP_ELEMENTS)
+    xp = np.linspace(0.0, 1.0, INTERP_POINTS)
+    with hotkernels.profile() as profile:
+        np.arctan2.reduce(values)
+        np.interp(np.array([0.5]), xp, xp)
+    [left] = profile.usage.left_to_numpy
+    assert left.operation == "interp"
+    assert all(site.file == "hook_function.c" for site in left.declined_at)
 
 
 @needs_monitoring

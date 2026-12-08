@@ -712,8 +712,9 @@ static PyObject *call_lane(HK_VECTORCALL_PARAMETERS) {
     hk_take(HK_UFUNC_LANE);
     return (PyObject *)out;
 pass:
-    hk_pass(HK_OP_UFUNC);
-    return lane_original(callable, args, nargsf, kwnames);
+    // NumPy's call may reach a loop's hook (hook_loop.c), which can still
+    // take it: a profile gives the call that hook's outcome.
+    return hk_pass_through(HK_OP_UFUNC, lane_original(callable, args, nargsf, kwnames));
 }
 
 // ---------------------------------------------------------------- the hook
