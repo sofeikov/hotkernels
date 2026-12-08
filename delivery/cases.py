@@ -28,7 +28,7 @@ from typing import Callable, Iterator
 
 import numpy as np
 
-from hotkernels.hooks import ATAN2, HAS_INPLACE_LOOPS, ON_ARM64
+from hotkernels.hooks import ATAN2, HAS_INPLACE_LOOPS, NONZERO_1D, ON_ARM64
 from judge import cases as judge_cases
 from judge.spec import DEFAULT_SCALARS, Kernel, load_spec, np_dtype
 
@@ -3019,6 +3019,12 @@ SELECTION_BLOCK_SIZES = (2047, 2048, 2049, 4095, 4096, 4097, 6143, 6145, 20003)
 # True before the rest is False: selections that fill the result from one end,
 # so that the blocks that run on the stack are the first or the last ones.
 SELECTION_SPLITS = (0.25, 0.5, 0.9)
+# Shares of True in the random masks of the nonzero cases around the pieces:
+# a few True, where each piece leaves room nearly as large as itself and the
+# pieces are many, and half, where the room halves from piece to piece.
+NONZERO_RANDOM_SHARES = (0.001, 0.05, 0.5)
+# Scales a share to a whole number, for the seed of its random mask.
+NONZERO_SHARE_SCALE = 1000
 
 
 def _split_mask(n: int, share: float, first: bool) -> np.ndarray:
@@ -3952,7 +3958,7 @@ def nonzero_cases() -> Iterator[Case]:
     # matrix, which goes to a kernel of its own.
     matrix_labels = {f"{spelling.text} bool n={n} layout=rows" for spelling in taking for n in LAYOUT_SIZES}
     # The kernel is not called for an empty mask's sake: it takes it and returns nothing.
-    for case in unary_cases("nonzero", {"bool": "nonzero_bool"}, ("u8", "f64", "i64"), spellings):
+    for case in unary_cases("nonzero", {"bool": NONZERO_1D}, ("u8", "f64", "i64"), spellings):
         yield replace(case, expect=NONZERO_2D) if case.label in matrix_labels else case
     for n in LAYOUT_SIZES:
         for byte in BAD_MASK_BYTES:
@@ -3963,15 +3969,32 @@ def nonzero_cases() -> Iterator[Case]:
     yield from nonzero_2d_cases()
 
 
-def _nonzero_block_cases() -> Iterator[Case]:
-    """Yield the cases of `np.nonzero(mask)` around the binding's blocks.
+def _random_share_mask(n: int, share: float) -> np.ndarray:
+    """Return a random mask of `n` elements of which about `share` are True.
 
-    The binding counts the mask, gives the kernel as many of its first bytes
-    as there are True ones, straight into the result, and the rest in blocks,
-    whose indices it offsets by the block's start. These masks put the True
-    elements at one end, so that the first call covers a short or a long part
-    of the mask, and each element count is around a block's edge. A mask with
-    one bad byte, first, last or in its middle, is NumPy's.
+    Args:
+        n: Element count.
+        share: Probability that an element is True.
+
+    Returns:
+        The boolean array, the same on every run for the same arguments.
+    """
+    rng = np.random.default_rng([SEED, n, int(share * NONZERO_SHARE_SCALE)])
+    return rng.random(n) < share
+
+
+def _nonzero_block_cases() -> Iterator[Case]:
+    """Yield the cases of `np.nonzero(mask)` around the binding's pieces.
+
+    The binding counts the mask and gives the kernel as many of its bytes at a
+    time as the result has room for, straight into the result, and pieces of
+    a block through a buffer on the stack once less room is left; on x86-64
+    each piece's indices are then offset by its start (NONZERO_BLOCK in
+    hook_method.c). The split masks put the True elements at one end, so that
+    the first piece covers a short or a long part of the mask; the random ones
+    make a run of pieces that shrink as the room does. Each element count is
+    around a block's edge. A mask with one bad byte, first, last or in its
+    middle, is NumPy's.
 
     Yields:
         The cases.
@@ -3980,7 +4003,10 @@ def _nonzero_block_cases() -> Iterator[Case]:
         for share in SELECTION_SPLITS:
             for first in (False, True):
                 yield Case("nonzero", f"np.nonzero(mask) n={n} first {share} of mask {first}",
-                           partial(_made, partial(_split_mask, n, share, first)), np.nonzero, "nonzero_bool")
+                           partial(_made, partial(_split_mask, n, share, first)), np.nonzero, NONZERO_1D)
+        for share in NONZERO_RANDOM_SHARES:
+            yield Case("nonzero", f"np.nonzero(mask) n={n} random, {share} True",
+                       partial(_made, partial(_random_share_mask, n, share)), np.nonzero, NONZERO_1D)
         for position in (0, n // 2, n - 1):
             yield Case("nonzero", f"np.nonzero(mask) n={n} mask byte {position} is {BAD_MASK_BYTES[0]}",
                        partial(_made, partial(_mask_with_bad_byte, n, position)), np.nonzero, None)

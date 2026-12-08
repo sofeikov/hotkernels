@@ -248,8 +248,8 @@ static inline bool is_integer_array(PyObject *index) {
 // result and is overwritten by the next block. Near the end, where the
 // result has less room than a block, the block runs on a buffer on the
 // stack and its selected elements are copied in: fewer elements in all than
-// a block holds. The count costs a little more than the check alone did
-// (16 µs against 13 µs for a million bytes). An array of at most
+// a block holds. The count costs no more than the check alone did: 12 µs a
+// million bytes on ARM64 in NEON, against 13 µs (issue 20). An array of at most
 // HK_STACK_SCRATCH_BYTES is selected as before, on a buffer on the stack.
 //
 // Another thread may write to the mask while the lock is released. If the
@@ -275,6 +275,58 @@ static inline bool is_integer_array(PyObject *index) {
 #define MASK_SUM_LANES_16 0x0001000100010001ULL
 // The shift that brings the top 16 bits of a word down.
 #define MASK_TOP_16_SHIFT 48
+
+#if defined(__aarch64__)
+
+// Mask bytes the ARM64 pass reads at a time: four 16-byte vectors.
+#define MASK_STEP 64
+// Steps whose bytes each byte lane of the four sums can take, 0 or 1 per
+// step, before it could reach 256 and has to be emptied into the total.
+#define MASK_STEPS_PER_LANE_SUM 255
+
+// See binding.h. Each step loads 64 mask bytes as four vectors, adds each
+// into its own vector of 16 byte lanes, which count the True bytes of their
+// lane, and keeps the largest byte seen in a fifth. The lanes are widened and
+// added into the total every MASK_STEPS_PER_LANE_SUM steps, before one can
+// reach 256; a dirty mask may wrap them, and is refused all the same. Eight
+// vector instructions per 64 bytes: 12 µs for a million bytes on the Apple
+// M1 Pro, where the same loop on 64-bit words in C, which the compiler
+// turns into vectors of two words, took 16 µs (issue 20).
+HK_NOINLINE bool hk_mask_count_clean(const uint8_t *mask, size_t n, size_t *count) {
+    uint8x16_t largest = vdupq_n_u8(0);
+    uint64_t total = 0;
+    size_t i = 0;
+    while (n - i >= MASK_STEP) {
+        size_t steps = (n - i) / MASK_STEP;
+        if (steps > MASK_STEPS_PER_LANE_SUM) steps = MASK_STEPS_PER_LANE_SUM;
+        uint8x16_t lanes0 = vdupq_n_u8(0), lanes1 = lanes0, lanes2 = lanes0, lanes3 = lanes0;
+        for (size_t step = 0; step < steps; step++, i += MASK_STEP) {
+            const uint8x16x4_t bytes = vld1q_u8_x4(mask + i);
+            lanes0 = vaddq_u8(lanes0, bytes.val[0]);
+            lanes1 = vaddq_u8(lanes1, bytes.val[1]);
+            lanes2 = vaddq_u8(lanes2, bytes.val[2]);
+            lanes3 = vaddq_u8(lanes3, bytes.val[3]);
+            const uint8x16_t any = vorrq_u8(vorrq_u8(bytes.val[0], bytes.val[1]), vorrq_u8(bytes.val[2], bytes.val[3]));
+            largest = vmaxq_u8(largest, any);
+        }
+        // Each byte lane is at most 255; pairs of them in 16-bit lanes, four
+        // vectors' worth, at most 2,040 each.
+        uint16x8_t wide = vpaddlq_u8(lanes0);
+        wide = vpadalq_u8(wide, lanes1);
+        wide = vpadalq_u8(wide, lanes2);
+        wide = vpadalq_u8(wide, lanes3);
+        total += vaddlvq_u16(wide);
+    }
+    uint8_t seen = vmaxvq_u8(largest);
+    for (; i < n; i++) {
+        seen |= mask[i];
+        total += mask[i];
+    }
+    *count = (size_t)total;
+    return seen <= 1;
+}
+
+#else
 
 // See binding.h. The bytes are read as 64-bit words, which the compiler
 // vectorises: each word is added into a word whose eight byte lanes count
@@ -307,6 +359,8 @@ HK_NOINLINE HK_TARGET_KERNEL_LEVEL bool hk_mask_count_clean(const uint8_t *mask,
     *count = total;
     return (seen & ~MASK_LOW_BITS) == 0;
 }
+
+#endif
 
 // The compress kernel `kernel` on `n` elements of `x` under `mask`, into
 // `out`, which has room for `n` elements. Returns the count it selected.

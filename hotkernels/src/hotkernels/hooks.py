@@ -109,6 +109,18 @@ PROBE_COMPARE_NUMBER = 0.5
 ATAN2 = "arctan2"
 # Why the arctan2 loop is not installed on another architecture.
 ATAN2_ARM64_ONLY = "ARM64 only: see docs/atan2-design.md"
+
+# The kernel that serves np.nonzero on a one-dimensional mask, and
+# np.flatnonzero. On ARM64 it is nonzero_from_bool, which writes the indices
+# of a piece of the mask counted from the piece's start, so the binding runs
+# it into the result in pieces with no second pass; on x86-64 that kernel is
+# only its C reference so far, and nonzero_bool serves the call.
+NONZERO_1D = "nonzero_from_bool" if ON_ARM64 else "nonzero_bool"
+# Why the other of the two is not installed.
+NONZERO_BOOL_NOT_ON_ARM64 = "on ARM64 nonzero_from_bool serves it: see docs/nonzero-from-design.md"
+NONZERO_FROM_ARM64_ONLY = "ARM64 only so far: see docs/nonzero-from-design.md"
+# The hooks that deliver the one-dimensional nonzero kernel.
+NONZERO_HOOKS = ("method.nonzero", "function.where")
 # Points of the arctan2 probe: atan2_f64 reproduces one C library's atan2, so
 # this probe is what decides whether the hook may stay. Its pairs come in
 # blocks of PROBE_ATAN2_BLOCK, drawn with PROBE_ATAN2_SEED.
@@ -1886,7 +1898,7 @@ HOOKS: tuple[Hook, ...] = (
         Probe("maskfill_f32", partial(_maskfill, _copyto, np.float32)),
     )),
     Hook("function.where", FUNCTION, (
-        Probe("nonzero_bool", partial(_nonzero, np.where)),
+        Probe(NONZERO_1D, partial(_nonzero, np.where)),
         Probe("nonzero_2d_bool", partial(_nonzero_2d, np.where)),
         Probe("where_f64", _where),
         Probe("where_f32", partial(_where, np.float32)),
@@ -1930,7 +1942,7 @@ HOOKS: tuple[Hook, ...] = (
         Probe("sum_rows_f32", partial(_sum_rows, np.float32, lambda m: m.sum(axis=-1))),
     )),
     Hook("method.nonzero", METHOD, (
-        Probe("nonzero_bool", partial(_nonzero, _nonzero_method)),
+        Probe(NONZERO_1D, partial(_nonzero, _nonzero_method)),
         Probe("nonzero_2d_bool", partial(_nonzero_2d, _nonzero_method)),
     )),
     Hook("method.cumsum", METHOD, (
@@ -2105,12 +2117,17 @@ KERNELS: tuple[KernelInfo, ...] = (
     # its width.
     KernelInfo("scatter_f32", "x[idx] = v", "float32", "scatter", ("index.set", "method.put"), builtin=True),
     KernelInfo("scatter_f64", "x[idx] = v", "float64", "scatter", ("index.set", "method.put"), builtin=True),
-    KernelInfo("nonzero_bool", "np.nonzero", "bool", "nonzero", ("method.nonzero", "function.where")),
+    # One-dimensional nonzero: one of these two serves it, by architecture
+    # (NONZERO_1D).
+    KernelInfo("nonzero_bool", "np.nonzero", "bool", "nonzero", () if ON_ARM64 else NONZERO_HOOKS,
+               unbound_reason=NONZERO_BOOL_NOT_ON_ARM64 if ON_ARM64 else None),
+    KernelInfo("nonzero_from_bool", "np.nonzero", "bool", "nonzero", NONZERO_HOOKS if ON_ARM64 else (),
+               unbound_reason=None if ON_ARM64 else NONZERO_FROM_ARM64_ONLY),
     # The same call on a C-ordered matrix.
-    KernelInfo("nonzero_2d_bool", "np.nonzero, matrix", "bool", "nonzero", ("method.nonzero", "function.where")),
+    KernelInfo("nonzero_2d_bool", "np.nonzero, matrix", "bool", "nonzero", NONZERO_HOOKS),
     # The nonzero kernel serving np.flatnonzero, counted apart.
     KernelInfo("flatnonzero_bool", "np.flatnonzero", "bool", "flatnonzero", ("function.flatnonzero",),
-               served_by="nonzero_bool"),
+               served_by=NONZERO_1D),
     KernelInfo("cumsum_i64", "np.cumsum", "int64", "cumsum", ("method.cumsum",)),
     KernelInfo("cumsum_f32", "np.cumsum", "float32", "cumsum", ("method.cumsum",)),
     KernelInfo("cumsum_f64", "np.cumsum", "float64", "cumsum", ("method.cumsum",)),
