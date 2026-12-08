@@ -58,7 +58,7 @@ Not done, and owed: every judge run here was made with `--unlocked`, because the
 | Left for later | Issue |
 |---|---|
 | A locked re-run of both kernels on a quiet machine, a recorded `delivery time`, and the README's chart | [38](https://github.com/sofeikov/hotkernels/issues/38) |
-| A path for fewer than 64 needles against an array of 64 or more, which go one at a time | [39](https://github.com/sofeikov/hotkernels/issues/39) |
+| A path for fewer than 64 needles against an array of 64 or more, which go one at a time | [39](https://github.com/sofeikov/hotkernels/issues/39), done since on ARM64 for `searchsorted_f64` and `interp_f64`: eight at a time ([kernel-findings.md](kernel-findings.md)); `searchsorted_right_f64` still one at a time |
 | A judge check that the search kernels stay inside their buffers on unsorted input | [40](https://github.com/sofeikov/hotkernels/issues/40), done since: [judge-design.md](judge-design.md#inputs-outside-the-domain) |
 | `side='right'` for `np.searchsorted`, which `np.digitize` asks for by default | [41](https://github.com/sofeikov/hotkernels/issues/41), done since: [searchsorted-right-design.md](searchsorted-right-design.md) |
 
