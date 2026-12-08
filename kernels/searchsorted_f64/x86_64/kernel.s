@@ -226,6 +226,8 @@ searchsorted_f64:
     vcmpunordpd ymm15, ymm4, ymm5
     vcmpunordpd ymm14, ymm6, ymm7
     vorpd   ymm15, ymm15, ymm14
+    cmp     rcx, 4
+    jae     .Lsmall3
     vpxor   xmm0, xmm0, xmm0
     vpxor   xmm1, xmm1, xmm1
     vpxor   xmm2, xmm2, xmm2
@@ -272,6 +274,123 @@ searchsorted_f64:
     test    eax, eax
     jnz     .Lfixnan
     ret
+
+    # ---- The first three steps of four to sixteen searches, when n >= 4,
+    #      without a gather. Their probes are seven known elements: a[h1-1]
+    #      in the first step; a[h2-1] or a[h1+h2-1] in the second, as the
+    #      first went (m1); a[h3-1], a[h2+h3-1], a[h1+h3-1] or
+    #      a[h1+h2+h3-1] in the third, as the first two went (m1, m2). Each
+    #      needle is compared with all seven at once and the blends pick
+    #      the compares the search would have made, so the answer is the
+    #      same for any data, sorted or not, and nothing waits for a gather.
+    #      Then lo = (m1 & h1) + (m2 & h2) + (m3 & h3). The halves are kept
+    #      as vectors below the stack pointer, the needles are read from v.
+.Lsmall3:
+    mov     r9, rcx
+    lea     r10, [r9 + 1]
+    shr     r10, 1                      # h1
+    sub     r9, r10
+    lea     r11, [r9 + 1]
+    shr     r11, 1                      # h2
+    sub     r9, r11
+    lea     rax, [r9 + 1]
+    shr     rax, 1                      # h3
+    sub     r9, rax                     # len after three steps
+    vmovq   xmm0, r10
+    vpbroadcastq ymm0, xmm0
+    vmovdqu [rsp - 56], ymm0
+    vmovq   xmm0, r11
+    vpbroadcastq ymm0, xmm0
+    vmovdqu [rsp - 88], ymm0
+    vmovq   xmm0, rax
+    vpbroadcastq ymm0, xmm0
+    vmovdqu [rsp - 120], ymm0
+    lea     r10, [rdi + r10 * 8]        # a + h1
+    shl     r11, 3                      # h2, in bytes
+    shl     rax, 3                      # h3, in bytes
+    vbroadcastsd ymm8, qword ptr [r10 - 8]          # a[h1-1]
+    vbroadcastsd ymm9, qword ptr [rdi + r11 - 8]    # a[h2-1]
+    vbroadcastsd ymm10, qword ptr [r10 + r11 - 8]   # a[h1+h2-1]
+    vbroadcastsd ymm11, qword ptr [rdi + rax - 8]   # a[h3-1]
+    vbroadcastsd ymm13, qword ptr [r10 + rax - 8]   # a[h1+h3-1]
+    add     r10, r11                    # a + h1 + h2
+    add     r11, rdi                    # a + h2
+    vbroadcastsd ymm12, qword ptr [r11 + rax - 8]   # a[h2+h3-1]
+    vbroadcastsd ymm14, qword ptr [r10 + rax - 8]   # a[h1+h2+h3-1]
+    mov     r10, [rsp - 8]
+    mov     r11, [rsp - 16]
+    mov     rax, [rsp - 24]
+    vcmpltpd ymm4, ymm8, [rsi]            # m1
+    vcmpltpd ymm5, ymm9, [rsi]
+    vcmpltpd ymm6, ymm10, [rsi]
+    vblendvpd ymm5, ymm5, ymm6, ymm4    # m2
+    vcmpltpd ymm6, ymm11, [rsi]
+    vcmpltpd ymm7, ymm12, [rsi]
+    vblendvpd ymm6, ymm6, ymm7, ymm5
+    vcmpltpd ymm7, ymm13, [rsi]
+    vcmpltpd ymm0, ymm14, [rsi]
+    vblendvpd ymm7, ymm7, ymm0, ymm5
+    vblendvpd ymm6, ymm6, ymm7, ymm4    # m3
+    vpand   ymm0, ymm4, [rsp - 56]
+    vpand   ymm5, ymm5, [rsp - 88]
+    vpand   ymm6, ymm6, [rsp - 120]
+    vpaddq  ymm0, ymm0, ymm5
+    vpaddq  ymm0, ymm0, ymm6
+    vcmpltpd ymm4, ymm8, [rsi + r10]            # m1
+    vcmpltpd ymm5, ymm9, [rsi + r10]
+    vcmpltpd ymm6, ymm10, [rsi + r10]
+    vblendvpd ymm5, ymm5, ymm6, ymm4    # m2
+    vcmpltpd ymm6, ymm11, [rsi + r10]
+    vcmpltpd ymm7, ymm12, [rsi + r10]
+    vblendvpd ymm6, ymm6, ymm7, ymm5
+    vcmpltpd ymm7, ymm13, [rsi + r10]
+    vcmpltpd ymm1, ymm14, [rsi + r10]
+    vblendvpd ymm7, ymm7, ymm1, ymm5
+    vblendvpd ymm6, ymm6, ymm7, ymm4    # m3
+    vpand   ymm1, ymm4, [rsp - 56]
+    vpand   ymm5, ymm5, [rsp - 88]
+    vpand   ymm6, ymm6, [rsp - 120]
+    vpaddq  ymm1, ymm1, ymm5
+    vpaddq  ymm1, ymm1, ymm6
+    vcmpltpd ymm4, ymm8, [rsi + r11]            # m1
+    vcmpltpd ymm5, ymm9, [rsi + r11]
+    vcmpltpd ymm6, ymm10, [rsi + r11]
+    vblendvpd ymm5, ymm5, ymm6, ymm4    # m2
+    vcmpltpd ymm6, ymm11, [rsi + r11]
+    vcmpltpd ymm7, ymm12, [rsi + r11]
+    vblendvpd ymm6, ymm6, ymm7, ymm5
+    vcmpltpd ymm7, ymm13, [rsi + r11]
+    vcmpltpd ymm2, ymm14, [rsi + r11]
+    vblendvpd ymm7, ymm7, ymm2, ymm5
+    vblendvpd ymm6, ymm6, ymm7, ymm4    # m3
+    vpand   ymm2, ymm4, [rsp - 56]
+    vpand   ymm5, ymm5, [rsp - 88]
+    vpand   ymm6, ymm6, [rsp - 120]
+    vpaddq  ymm2, ymm2, ymm5
+    vpaddq  ymm2, ymm2, ymm6
+    vcmpltpd ymm4, ymm8, [rsi + rax]            # m1
+    vcmpltpd ymm5, ymm9, [rsi + rax]
+    vcmpltpd ymm6, ymm10, [rsi + rax]
+    vblendvpd ymm5, ymm5, ymm6, ymm4    # m2
+    vcmpltpd ymm6, ymm11, [rsi + rax]
+    vcmpltpd ymm7, ymm12, [rsi + rax]
+    vblendvpd ymm6, ymm6, ymm7, ymm5
+    vcmpltpd ymm7, ymm13, [rsi + rax]
+    vcmpltpd ymm3, ymm14, [rsi + rax]
+    vblendvpd ymm7, ymm7, ymm3, ymm5
+    vblendvpd ymm6, ymm6, ymm7, ymm4    # m3
+    vpand   ymm3, ymm4, [rsp - 56]
+    vpand   ymm5, ymm5, [rsp - 88]
+    vpand   ymm6, ymm6, [rsp - 120]
+    vpaddq  ymm3, ymm3, ymm5
+    vpaddq  ymm3, ymm3, ymm6
+    vmovupd ymm4, [rsi]
+    vmovupd ymm5, [rsi + r10]
+    vmovupd ymm6, [rsi + r11]
+    vmovupd ymm7, [rsi + rax]
+    test    r9, r9
+    jnz     .Lsmallstep
+    jmp     .Lsmallstore
 
     # ---- One to three needles, one search at a time. No 256-bit register is
     #      written here.

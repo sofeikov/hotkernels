@@ -152,3 +152,29 @@ The kernel lost to the naive C from 4,096 elements up. The judge's timing pool h
 
 - **Kept:** yes
 - **Notes:** at 1,024 elements, 52.3 ns is 11 steps of about 28 cycles, the gather chain. With the repeated needles the naive C is still faster from 262,144 up (231 ns there).
+
+## 5. Eight searches in step in general registers, twice for more than eight
+
+- **Idea:** a branch-free step in general registers is `vucomisd` of the needle with the probe in memory and a `cmov` of the position, a chain of about nine cycles against about 26 for a gather. Four to sixteen needles as two passes of eight interleaved searches (the first pass needles `min(j, needles - 1)`, the second the last eight), positions kept as addresses of `a[lo]` in eight general registers (`rbx`, `rbp`, `r12` to `r14` saved below the stack pointer).
+- **check:** pass, 196,586 cases
+- **compare:** significantly slower, 0.887x [0.883 – 0.890]; `k15` 0.70x, from 0.41x at 16 elements to 0.86x at 1,048,576.
+- **Kept:** no
+- **Notes:** measured outside the judge (a loop of calls on the same needles, pinned): eight searches take about 20 cycles a step, not nine, and the same with the half kept in bytes so that neither the address nor the `lea` is scaled. A loop of independent `vucomisd` from memory, each followed by a `cmova`, runs one pair per 1.8 cycles on this processor (`vucomisd` alone, one per cycle): the scalar compare has one port and its flags have to reach the `cmov`. Eight scalar searches therefore cost about 15 cycles of throughput a step, where one gather does four searches every 2.2. The calls the judge times are independent, and the processor overlaps one with the next, so throughput counts as well as the chain.
+
+## 6. The first three steps of four to sixteen searches without a gather
+
+- **Idea:** the probes of the first three steps are seven known elements: `a[h1-1]`; then `a[h2-1]` or `a[h1+h2-1]` as the first step went; then one of `a[h3-1]`, `a[h2+h3-1]`, `a[h1+h3-1]`, `a[h1+h2+h3-1]` as the first two went. Every needle is compared with all seven at once, and `vblendvpd` picks the compares the search would have made (`m2 = m1 ? f : e`, `m3` from two levels), so the answer is the sequential search's for any data, sorted or not; then `lo = (m1 & h1) + (m2 & h2) + (m3 & h3)`. Two gather steps, about 26 cycles each, become compares that wait for nothing and three blends. Taken from n = 4, the first size with three steps; the seven broadcasts take seven registers, so the halves are kept as vectors below the stack pointer and the needles are read from `v` as memory operands.
+- **check:** pass, 199,253 cases
+- **compare:** significantly faster, 1.032x [1.029 – 1.035]; `k15` 1.10x [1.10 – 1.10], from 1.06x at 4,096 elements to 1.17x at 64; the default and `many` sets 1.00x. (The judge reported a load average of 2.9: the processor was 94% idle, the figure carried the judge's own checks.)
+
+  | n | old | new | speedup |
+  |---|---|---|---|
+  | 16 | 16.6 ns | 15.5 ns | 1.08x |
+  | 64 | 29.9 ns | 25.8 ns | 1.17x |
+  | 1,024 | 52.3 ns | 48.9 ns | 1.07x |
+  | 65,536 | 116.4 ns | 105.2 ns | 1.11x |
+  | 1,048,576 | 221.2 ns | 191.6 ns | 1.15x |
+  | 16,777,216 | 348.7 ns | 319.8 ns | 1.07x |
+
+- **Kept:** yes
+- **Notes:** about 3.5 ns a call saved, as expected for two gather steps; less than the 58 cycles of chain that were taken out, because consecutive calls overlap.
