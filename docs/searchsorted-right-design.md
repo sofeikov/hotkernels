@@ -129,7 +129,7 @@ def oracle(a, v, needles):
 void searchsorted_right_f64(const double *a, const double *v, int64_t *out, size_t n, size_t needles);
 ```
 
-`n` is the length of `a` and the swept `Size`; `needles` is a scalar that sizes `v` and `out`. The scalar sets are the same twelve: the code paths and group widths are the same, so the counts that matter are the same. The default (64 needles) and `many` (1,000) are timed.
+`n` is the length of `a` and the swept `Size`; `needles` is a scalar that sizes `v` and `out`. The scalar sets are the same twelve: the code paths and group widths are the same, so the counts that matter are the same. The default (64 needles), `k15` (15) and `many` (1,000) are timed; `k15` is the one that reaches the path for fewer needles than a group ([two-sizes-design.md](two-sizes-design.md#what-is-timed)).
 
 `naive.c` is the same binary search with `less(key, a[mid])` deciding the step.
 

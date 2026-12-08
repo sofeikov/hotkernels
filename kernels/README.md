@@ -31,7 +31,7 @@ Give the spec a `draw_scalars(rng)` as well, which draws one combination at rand
 
 ## A second length
 
-A kernel with two lengths that vary independently, such as a sorted array and the needles searched for in it, declares one of them as its `Size` and the other as an integer `Scalar` that sizes a buffer: `In("v", "f64", len="needles")`, `Out("out", "i64", capacity="needles")`, `Scalar("needles", "usize", 64)`. Make the `Size` the length that selects the kernel's code path, because it is the one swept exhaustively and timed across sizes. List in `scalar_sets` every value of the other length that matters: zero, one, and the counts either side of each group width the kernel works in. `kernels/searchsorted_f64/spec.py` is a working example; the design is in [docs/judge-design.md](../docs/judge-design.md#a-second-length).
+A kernel with two lengths that vary independently, such as a sorted array and the needles searched for in it, declares one of them as its `Size` and the other as an integer `Scalar` that sizes a buffer: `In("v", "f64", len="needles")`, `Out("out", "i64", capacity="needles")`, `Scalar("needles", "usize", 64)`. Make the `Size` the length that selects the kernel's code path, because it is the one swept exhaustively and timed across sizes. List in `scalar_sets` every value of the other length that matters: zero, one, and the counts either side of each group width the kernel works in. Mark timed one count for each kind of path it chooses, fewer than a group among them: a path no timed set reaches is one `compare` cannot see. `kernels/searchsorted_f64/spec.py` is a working example; the design is in [docs/judge-design.md](../docs/judge-design.md#a-second-length).
 
 ## Values drawn from another argument
 
