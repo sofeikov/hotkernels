@@ -64,6 +64,19 @@ maskfill_f64:
     jb      .Ltail
     vbroadcastsd ymm0, xmm0
     vpxor   xmm1, xmm1, xmm1
+    # The first four elements, then x moves on to a 32-byte boundary, so
+    # that no masked store of the loops straddles two cache lines. The
+    # elements skipped are among the four just done. An x that is not 8-byte
+    # aligned cannot reach the boundary and moves on by whole elements
+    # regardless.
+    FILL    0, 0
+    mov     eax, edi
+    neg     eax
+    and     eax, 31
+    shr     eax, 3                      # elements to the boundary, 0..3
+    add     rsi, rax
+    lea     rdi, [rdi + rax * 8]
+    sub     rdx, rax
     mov     rcx, rdx
     shr     rcx, 5                      # blocks of 32
     jz      .Lgroups
