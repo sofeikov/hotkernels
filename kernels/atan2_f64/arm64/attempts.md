@@ -20,6 +20,14 @@ The kernel must give the bits of macOS's C library `atan2`, which NumPy's loop c
 - **Kept:** yes
 - **Notes:** 5.8 ns an element at 1,024, from 6.5.
 
+## 3. The rotations' test on the bits
+
+- **Idea:** each rotation tests `v >= u k` with an `fmul` and an `fcmge`, four and three cycles in the chain of every element. `k` is 2^-1, 2^-2 or 2^-3 and `u` is normal there (in [2^-511, 2^512), or 1), so `u k` is `u`'s bits less 1, 2 or 3 times 2^52, exactly, and with `v >= 0` the comparison is `cmhs` on the bits: two integer operations of two cycles each, which raise nothing, as the `fcmge` on these operands did not.
+- **check:** pass, 62,419 cases.
+- **compare:** significantly faster, 1.04x [1.04 – 1.04], at every size of both distributions. Load 15.
+- **Kept:** yes
+- **Notes:** the loop is bound by latency as much as by the vector units: a shorter chain helps although the instruction count grew by two (constants loaded).
+
 ## What to try next
 
 - **Two vectors per iteration.** One iteration is a long chain: two divisions, the double-double polynomial, the final sums. Interleaving two independent vectors would let one's divisions overlap the other's polynomial. This is what would make the kernel faster than the library on data whose branches the library predicts, such as `particle_filter`'s bearings, where both take about 7 ns an element.
