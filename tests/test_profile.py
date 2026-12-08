@@ -284,7 +284,7 @@ def test_the_saved_file_is_plain_data_without_paths(tmp_path):
     text = out.read_text()
     saved = json.loads(text)
     assert saved["format"] == usage.FORMAT_VERSION
-    assert saved["calls"][0]["name"] == "np.sort"
+    assert {call["name"] for call in saved["calls"]} == {"np.sort", "np.arange"}
     assert str(Path.home()) not in text and str(Path.cwd()) not in text and __file__ not in text
 
 
