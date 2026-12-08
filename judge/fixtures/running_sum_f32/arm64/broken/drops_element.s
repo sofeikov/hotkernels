@@ -1,4 +1,4 @@
-// BROKEN ON PURPOSE: above 65,536 elements, leaves the element at index n / 2
+// BROKEN ON PURPOSE: above 65,536 elements, leaves the element at index n / 2 + 1
 // out of the sum, so every output from there on is short by that element.
 // Right at every size the judge tries every value class at. Above it, the
 // float32 tolerance of a running sum is wider than one element of random
@@ -11,7 +11,8 @@ _running_sum_f32:
     mov     x5, #65536
     cmp     x2, x5
     b.ls    Lstart
-    sub     x4, x2, x2, lsr #1      // n - n / 2: left when index n / 2 is reached
+    sub     x4, x2, x2, lsr #1      // n - n / 2 ...
+    sub     x4, x4, #1              // ... - 1: left when index n / 2 + 1 is reached
 Lstart:
     cbz     x2, Ldone
     ldr     s0, [x0], #4            // the first element, stored as it is

@@ -32,6 +32,13 @@ MIN_POWER = 7
 MAX_POWER = 22
 # Arrays larger than this are slow to generate, so they get fewer cases.
 LARGE_MIN_N = 65536
+# Sizes far from any power of two, tested as well, so that a path that starts
+# at a large size meets a count whose leftovers and search depth are not those
+# of a power: one between each two sizes at which the search kernels change
+# path on one architecture or the other (65,536, 262,144, 524,288 and
+# 1,048,576), and two above the last. Their remainders modulo 64 are 3, 37,
+# 49, 32 and 1.
+OFF_POWER_SIZES = (200_003, 400_037, 777_777, 1_500_000, 3_000_001)
 # Kernels with two inputs get every pairing of value classes up to this size.
 CROSS_PRODUCT_MAX_N = 4096
 # The field of a case description that names its scalar set.
@@ -731,7 +738,7 @@ def default_input(arg: In | InOut, n: int, seed: int,
 # --- Enumerating cases ------------------------------------------------------
 
 def sizes(min_n: int, max_n: int | None = None) -> list[int]:
-    """Return the element counts to test: every small size, then powers of two with neighbours.
+    """Return the element counts to test: every small size, then powers of two with neighbours, and OFF_POWER_SIZES.
 
     Args:
         min_n: Smallest count to include.
@@ -740,10 +747,97 @@ def sizes(min_n: int, max_n: int | None = None) -> list[int]:
     Returns:
         The counts, ascending.
     """
-    out = set(range(min_n, EXHAUSTIVE_MAX_N + 1))
+    out = set(range(min_n, EXHAUSTIVE_MAX_N + 1)) | set(OFF_POWER_SIZES)
     for power in range(MIN_POWER, MAX_POWER + 1):
         out |= {2**power - 1, 2**power, 2**power + 1}
     return sorted(s for s in out if s >= min_n and (max_n is None or s <= max_n))
+
+
+def is_large_power(n: int) -> bool:
+    """Return whether a size is a power of two above LARGE_MIN_N.
+
+    The thinner sweeps leave these sizes out: generating arrays is most of
+    what a large size costs, and the power's two neighbours, which the sweeps
+    keep, lie either side of any path boundary at the power.
+
+    Args:
+        n: An element count.
+
+    Returns:
+        True for 131,072, 262,144 and the other powers above LARGE_MIN_N.
+    """
+    return n > LARGE_MIN_N and n & (n - 1) == 0
+
+
+def large_turn(n: int) -> int:
+    """Return the turn of a size above LARGE_MIN_N in the rotation of value classes.
+
+    Above LARGE_MIN_N each argument keeps few classes, and more of its
+    classes are taken in turn at each size, so that every class meets a
+    large size (see _single_argument_cases). The turn counts the sizes the
+    thinner sweeps keep there, LARGE_TURNS of them, so that a scalar set
+    meets every class of a list no longer than that. A power of two takes
+    the turn of the size after it.
+
+    Args:
+        n: An element count above LARGE_MIN_N.
+
+    Returns:
+        How many sizes of the thinner sweep lie above LARGE_MIN_N and below `n`.
+    """
+    return sum(1 for s in sizes(LARGE_MIN_N + 1, n - 1) if not is_large_power(s))
+
+
+# How many turns the rotation of classes above LARGE_MIN_N has: the sizes
+# there that the thinner sweeps keep, the neighbours of each power of two and
+# OFF_POWER_SIZES.
+LARGE_TURNS = sum(1 for s in sizes(LARGE_MIN_N + 1) if not is_large_power(s))
+
+
+def _thin_pick(plain: list[str], positional: list[str], turn: int, set_index: int,
+               turns: int) -> tuple[list[str], list[str]]:
+    """Return the one class a further scalar set adds for an argument at a size above LARGE_MIN_N.
+
+    The plain and the positional classes rotate as one list. Where that list
+    is no longer than the sweep's turns, every set takes the same class at a size,
+    so an array prepared for one serves the others, and each set meets every
+    class. Where it is longer by k classes, the sets take turns among k + 1
+    starting points, one place apart, so that each misses k classes, the
+    sets between them meet every class, and a size prepares no more than
+    k + 1 arrays of the argument for all its sets.
+
+    Args:
+        plain: The argument's plain classes that take turns.
+        positional: Its positional classes.
+        turn: The size's turn, from `large_turn`.
+        set_index: The scalar set's position among the sets of the sweep,
+            the default one 0.
+        turns: How many turns the sweep has: LARGE_TURNS, or fewer above a
+            spec's `check_max_n`.
+
+    Returns:
+        (plain, positional): one of them holds the class, the other is empty.
+    """
+    pool = plain + positional
+    if not pool:
+        return [], []
+    surplus = len(pool) - turns
+    shift = set_index % (surplus + 1) if surplus > 0 else 0
+    cls = pool[(turn + shift) % len(pool)]
+    return ([], [cls]) if cls in positional else ([cls], [])
+
+
+def _in_turn(pool: list[str], turn: int) -> list[str]:
+    """Return the class of a list whose turn it is, alone in a list.
+
+    Args:
+        pool: The classes to rotate through, in their usual order.
+        turn: The size's turn, from `large_turn`.
+
+    Returns:
+        One class, or none when the pool is empty.
+    """
+    return [pool[turn % len(pool)]] if pool else []
 
 
 def _positions(n: int, thin: bool = False) -> list[int]:
@@ -759,12 +853,11 @@ def _positions(n: int, thin: bool = False) -> list[int]:
     """
     if n <= EXHAUSTIVE_MAX_N and not thin:
         return list(range(n))
-    if n > LARGE_MIN_N:
-        return [0, n - 1]
     return sorted({0, n // 2, n - 1}) if n else []
 
 
-def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: bool) -> Iterator[Case]:
+def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: bool,
+                           set_index: int = 0, turn_from: int = 0, turns: int = LARGE_TURNS) -> Iterator[Case]:
     """Yield the cases of one size in which one argument at a time leaves random data.
 
     Args:
@@ -774,9 +867,23 @@ def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: boo
         scalars: Name of the scalar set the cases use.
         thin: Yield the reduced sweep: one arrangement per case instead of
             every one, and three indices per positional class.
+        set_index: The scalar set's position among the sets of the sweep,
+            which shifts the turns of an argument with more classes than
+            LARGE_TURNS (_thin_pick).
+        turn_from: The turn of the first size above LARGE_MIN_N the sweep
+            runs, so that a sweep that starts higher up, above a spec's
+            `check_max_n`, still begins its rotation with the first class.
+        turns: How many turns the sweep has above LARGE_MIN_N (_thin_pick).
 
     Returns:
-        An iterator over the cases.
+        An iterator over the cases. Above LARGE_MIN_N, where large arrays
+        are slow to generate, each argument keeps `random` and the classes
+        of the spec's `exact_on`. The full sweep adds the plain class whose
+        turn it is at this size (`large_turn`), and its first positional
+        class and the positional class whose turn it is, each at the first,
+        middle and last index: every class meets a large size there. The
+        thinner sweep adds one class, plain or positional (_thin_pick), a
+        positional one at the middle index.
     """
     ins = k.ins
     exhaustive, large = n <= EXHAUSTIVE_MAX_N, n > LARGE_MIN_N
@@ -784,18 +891,23 @@ def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: boo
     # against each guard page.
     arrangements = ARRANGEMENTS if exhaustive else ARRANGEMENTS[:2]
     scalar_values = k.scalar_values(scalars)
+    turn = large_turn(n) - turn_from if large else 0
     emitted = 0
     for a in ins:
         plain, positional = arg_classes(a)
         if large:
-            # Keep one class of each sort; large arrays are slow to generate.
-            # A class the spec compares exactly on is kept as well: a
-            # tolerance is widest at the largest sizes, and there that class
-            # is the only one that can tell a wrong sum from a reordered one.
+            # A class the spec compares exactly on is kept: a tolerance is
+            # widest at the largest sizes, and there that class is the only
+            # one that can tell a wrong sum from a reordered one. A drawn
+            # class is left to _drawn_cases, which tries it at every size.
             exact = [cls for cls in plain[1:] if cls in k.exact_classes]
-            plain, positional = plain[:1] + exact, positional[:1]
-        if large and thin:
-            positional = []
+            others = [cls for cls in plain[1:] if cls not in exact and cls != drawn_class(a)]
+            if thin:
+                extra, positional = _thin_pick(others, positional, turn, set_index, turns)
+            else:
+                extra = _in_turn(others, turn)
+                positional = list(dict.fromkeys(positional[:1] + _in_turn(positional, turn)))
+            plain = plain[:1] + exact + extra
         for cls in plain:
             # The thin sweep rotates through the arrangements instead of trying all.
             chosen = [arrangements[(emitted + n) % len(arrangements)]] if thin else arrangements
@@ -805,11 +917,14 @@ def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: boo
         # The interesting element is placed by the buffer's own length, which
         # is not `n` for a buffer sized by a scalar or by a fixed number.
         count = element_count(a, n, scalars=scalar_values)
+        # The thinner sweep places it in the middle only at a large size: what
+        # no other case reaches there is a path well into the array.
+        places = ([count // 2] if count else []) if large and thin else _positions(count, thin)
         for cls in positional:
-            for i, p in enumerate(_positions(count, thin)):
+            for i, p in enumerate(places):
                 # Rotate through arrangements so each index meets several.
                 arr = arrangements[(p + n) % len(arrangements)] if exhaustive \
-                    else arrangements[i % len(arrangements)]
+                    else arrangements[(i + turn) % len(arrangements)]
                 yield _case(ins, n, arr, seed, scalars, {a.name: (cls, p)})
 
 
@@ -840,7 +955,7 @@ def _drawn_cases(k: Kernel, n: int, seed: int, scalars: str, thin: bool) -> Iter
     pairings with every class of the source. These cases add the source's
     class of repeated values at every size and in every scalar set, and the
     random source above LARGE_MIN_N, where the single-argument sweep keeps
-    only the first class of each argument.
+    a few classes of each argument and never the drawn one.
 
     Args:
         k: The kernel's spec.
@@ -877,14 +992,16 @@ def fixed_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
 
     That full sweep runs with the default scalar values. Every further scalar
     set gets a thinner one: the same value classes at the same sizes (less the
-    exact powers of two above 65,536), but one memory arrangement per case,
+    exact powers of two above LARGE_MIN_N), but one memory arrangement per case,
     three indices per positional class, and no pairings.
     An argument drawn from another is also tried, at every size and in every
     scalar set, against the source's class of repeated values.
     A scalar chooses a path through the kernel; what has to be shown is that
     each path handles every size and every kind of value, not that it does so
-    at every index a second time. Above LARGE_MIN_N, where each argument keeps
-    its first class only, the classes of the spec's `exact_on` are kept too.
+    at every index a second time. Above LARGE_MIN_N each argument keeps
+    `random`, the classes of the spec's `exact_on`, and classes taken in
+    turn: a plain and a positional one in the full sweep, one of either in
+    the thinner (see _single_argument_cases).
 
     The scalar sets the run drew (`drawn`) get the thinner sweep as well,
     after the listed sets of each size. Their cases share the listed sets'
@@ -909,15 +1026,18 @@ def fixed_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
     """
     check_exact_classes(k)
     ins = k.ins
+    # A spec's `check_max_n` can leave the rotation of classes fewer turns.
+    turns = sum(1 for n in sizes(k.min_n, k.check_max_n) if n > LARGE_MIN_N and not is_large_power(n))
     for n in sizes(k.min_n, k.check_max_n):
-        for scalars in [*k.scalar_set_names, *drawn]:
+        for set_index, scalars in enumerate([*k.scalar_set_names, *drawn]):
             thin = scalars != DEFAULT_SCALARS
-            if thin and n > LARGE_MIN_N and n % 2 == 0:
-                # Large sizes come in threes: a power of two, one less and one
-                # more. Generating them is most of what a scalar set costs, so
-                # the thin sweep keeps the two odd ones, which leave a tail.
+            if thin and is_large_power(n):
+                # Large sizes near a power of two come in threes: the power,
+                # one less and one more. Generating them is most of what a
+                # scalar set costs, so the thin sweep keeps the two
+                # neighbours, which leave a tail.
                 continue
-            yield from _single_argument_cases(k, n, seed, scalars, thin)
+            yield from _single_argument_cases(k, n, seed, scalars, thin, set_index, turns=turns)
             yield from _drawn_cases(k, n, seed, scalars, thin)
             if len(ins) == 2 and n <= CROSS_PRODUCT_MAX_N and not thin:
                 first, second = ins
@@ -935,13 +1055,13 @@ def large_sizes(k: Kernel) -> list[int]:
 
     Returns:
         The sizes of `sizes` above the cap, without the exact powers of two
-        above LARGE_MIN_N: the two neighbours of such a power lie either side
-        of a path boundary there, as in the thin sweep of a scalar set.
-        Ascending; empty for a spec without `large_checks`.
+        above LARGE_MIN_N (`is_large_power`): the two neighbours of such a
+        power lie either side of a path boundary there, as in the thin sweep
+        of a scalar set. Ascending; empty for a spec without `large_checks`.
     """
     if not k.large_checks or k.check_max_n is None:
         return []
-    return [n for n in sizes(k.min_n) if n > k.check_max_n and not (n > LARGE_MIN_N and n % 2 == 0)]
+    return [n for n in sizes(k.min_n) if n > k.check_max_n and not is_large_power(n)]
 
 
 def _small_input_cases(k: Kernel, n: int, seed: int, scalars: str) -> Iterator[Case]:
@@ -951,7 +1071,7 @@ def _small_input_cases(k: Kernel, n: int, seed: int, scalars: str) -> Iterator[C
     any `n`, and it is what a large-array path handles element by element:
     `interp`'s queries, a search's needles. Out of range, NaN, infinite and
     repeated values in it reach the path only this way above LARGE_MIN_N,
-    where the sweep keeps one class per argument.
+    where the sweep keeps a few classes per argument, taken in turn.
 
     Args:
         k: The kernel's spec.
@@ -986,8 +1106,9 @@ def large_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
     and the run's drawn ones included, the thin sweep a further scalar set gets at that size: up to
     LARGE_MIN_N every value class with one memory arrangement per case and
     three indices per positional class; above it each input's `random`
-    class and any class of the spec's `exact_on`, with the other inputs
-    random, and each drawn argument taking its drawn class against the
+    class, any class of the spec's `exact_on` and the one class whose turn
+    it is (_thin_pick), a positional one at the middle index,
+    with the other inputs random, and each drawn argument taking its drawn class against the
     source's repeated values and against a random source. In the default
     set and every timed one, each input whose length does not follow `n`
     also gets every value class (_small_input_cases). They are ordinary
@@ -1006,9 +1127,13 @@ def large_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
         An iterator over the cases, size by size, every scalar set of one size
         before the next size; empty for a spec without `large_checks`.
     """
+    # The rotation of classes starts at the first size above the cap, and has as many turns as sizes there.
+    above = [large_turn(n) for n in large_sizes(k) if n > LARGE_MIN_N]
+    turn_from, turns = min(above, default=0), len(above)
     for n in large_sizes(k):
-        for scalars in [*k.scalar_set_names, *drawn]:
-            sweeps = [_single_argument_cases(k, n, seed, scalars, thin=True),
+        for set_index, scalars in enumerate([*k.scalar_set_names, *drawn]):
+            sweeps = [_single_argument_cases(k, n, seed, scalars, thin=True, set_index=set_index,
+                                             turn_from=turn_from, turns=turns),
                       _drawn_cases(k, n, seed, scalars, thin=True)]
             if scalars in k.timed_scalar_sets:
                 sweeps.append(_small_input_cases(k, n, seed, scalars))
@@ -1102,9 +1227,9 @@ def unprepared_sizes(min_n: int) -> list[int]:
     Returns:
         Every count from `min_n` to UNPREPARED_SMALL_MAX_N, then every power
         of two from 2**UNPREPARED_MIN_POWER with one less and one more, the
-        powers above LARGE_MIN_N left out. Ascending.
+        powers above LARGE_MIN_N left out, and OFF_POWER_SIZES. Ascending.
     """
-    out = set(range(min_n, UNPREPARED_SMALL_MAX_N + 1))
+    out = set(range(min_n, UNPREPARED_SMALL_MAX_N + 1)) | set(OFF_POWER_SIZES)
     for power in range(UNPREPARED_MIN_POWER, MAX_POWER + 1):
         out |= {2**power - 1, 2**power + 1}
         if 2**power <= LARGE_MIN_N:
