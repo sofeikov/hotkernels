@@ -369,3 +369,42 @@ learn them), median of 31 samples of 2,000 calls. They are indicative only.
 
 The same change applies to `searchsorted_right_f64` with `mi` turned to `ls`
 in each `csel` (`a[i] <= key`), and its spec has the same two timed sets.
+
+## 15. Attempts 12 and 14, judged on the timed 15-needle set
+
+- **Idea:** the kernel of attempts 12 and 14 unchanged, judged now that the
+  spec times 15 needles (`k15`,
+  [issue 65](https://github.com/sofeikov/kernel-arena/issues/65)), which takes
+  the few-needle path at every size from 16. Locked, on `main` at 38a5f558,
+  Apple M1 Pro, one-minute load 3.6 at the start and 3.5 at the end.
+- **check:** pass, 197,105 cases (the drawn needle counts now include 2 to 14,
+  the padded short groups)
+- **compare:** significantly faster, 1.108x [1.099 – 1.116]. Default set
+  (64 needles) and `many` unchanged, 1.00x at every size. `k15`, overall
+  1.36x [1.33 – 1.39]:
+
+  | n | old | new | speedup |
+  |---|---|---|---|
+  | 16 | 71.2 ns | 35.2 ns | 2.02x |
+  | 64 | 94.5 ns | 48.0 ns | 1.95x |
+  | 1,024 | 138.1 ns | 75.4 ns | 1.83x |
+  | 16,384 | 189.8 ns | 103.8 ns | 1.83x |
+  | 65,536 | 209.5 ns | 178.9 ns | 1.17x |
+  | 262,144 | 238.0 ns | 218.2 ns | 1.08x |
+  | 1,048,576 | 267.1 ns | 284.3 ns | 0.91x |
+  | 4,194,304 | 290.4 ns | 330.4 ns | 0.88x |
+  | 16,777,216 | 325.2 ns | 539.8 ns | 0.65x [0.55 – 0.78] |
+
+- **Kept:** yes
+- **Notes:** the judge's gain is smaller than the local harness's (3.4x to
+  10x for 15 needles), and from 1,048,576 elements it is a loss where the
+  harness showed 3.4x to 6.1x. The difference is the input: from that size
+  the judge's timing pool holds one input (`_pool_size` in `judge/bench.py`),
+  so every call searches the same 15 needles. The branchy search then has
+  its 360 or so branches predicted and its probes' cache lines warm, about
+  22 ns a needle at 16,777,216, where a fresh needle there costs about
+  580 ns (attempt 12's table). The branchless search waits for each probe
+  whatever the predictor knows. The harness, with fresh needles every call,
+  is closer to a caller that searches new values each time; sending 2 to 15
+  needles against a large array back to the branchy search would win the
+  judge's rows and lose that caller's, so it was not tried.
