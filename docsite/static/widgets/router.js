@@ -67,6 +67,9 @@ const OTHER = T("another type", null);
 
 // Wording shared by several statements.
 const MASK_CLEAN = "every mask byte is 0 or 1 (the mask is read once to check)";
+// One-dimensional nonzero: nonzero_from_bool on ARM64, nonzero_bool on x86-64
+// until the first has a kernel there (docs/nonzero-from-design.md).
+const NONZERO_1D_HOW = "on ARM64; on x86-64 nonzero_bool, with each piece's indices offset after it";
 const NONZERO_LAYOUT = "mask is contiguous and one-dimensional, or a C-ordered matrix (served by nonzero_2d_bool)";
 const SKIPPED = "Skipped: the hook answered before it ran. On a small array the wrapper is most of the cost of the call.";
 const SLOT_NOTE = "NumPy calls this entry with one contiguous run of elements, having copied the data first if the array was strided. The array's class no longer matters here.";
@@ -367,14 +370,14 @@ const STATEMENTS = [
   },
   { // hook_function.c call_where; np.where calls NumPy's C nonzero directly, not the method.
     family: MASKS, code: "np.where(mask)", array: "mask",
-    types: [T("bool", kernel("nonzero_bool")), OTHER], typeText: "elements are bool",
+    types: [T("bool", kernel("nonzero_from_bool", NONZERO_1D_HOW)), OTHER], typeText: "elements are bool",
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: NONZERO_LAYOUT, given: ["mask is the only argument", MASK_CLEAN] }) },
     ],
   },
   { // hook_method.c method_nonzero; np.nonzero calls the method.
     family: MASKS, code: "np.nonzero(mask)", array: "mask",
-    types: [T("bool", kernel("nonzero_bool")), OTHER], typeText: "elements are bool",
+    types: [T("bool", kernel("nonzero_from_bool", NONZERO_1D_HOW)), OTHER], typeText: "elements are bool",
     path: [
       { hook: "method", via: "np.nonzero(mask) is a Python function that calls mask.nonzero(); np.argwhere calls np.nonzero.",
         checks: (c) => common(c, { layout: NONZERO_LAYOUT, given: ["no arguments reach the method", MASK_CLEAN] }) },
@@ -382,7 +385,7 @@ const STATEMENTS = [
   },
   { // hook_function.c call_flatnonzero and hook_method.c hk_try_flatnonzero.
     family: MASKS, code: "np.flatnonzero(mask)", array: "mask",
-    types: [T("bool", kernel("nonzero_bool", "counted as flatnonzero_bool")), OTHER], typeText: "elements are bool",
+    types: [T("bool", kernel("nonzero_from_bool", `${NONZERO_1D_HOW}; counted as flatnonzero_bool`)), OTHER], typeText: "elements are bool",
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask is in C order, of any shape: its ravel is the same bytes", given: ["mask is the only argument", MASK_CLEAN] }) },
     ],

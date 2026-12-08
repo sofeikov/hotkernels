@@ -248,8 +248,8 @@ static inline bool is_integer_array(PyObject *index) {
 // result and is overwritten by the next block. Near the end, where the
 // result has less room than a block, the block runs on a buffer on the
 // stack and its selected elements are copied in: fewer elements in all than
-// a block holds. The count costs a little more than the check alone did
-// (16 µs against 13 µs for a million bytes). An array of at most
+// a block holds. The count costs no more than the check alone did: 12 µs a
+// million bytes on ARM64 in NEON, against 13 µs (issue 20). An array of at most
 // HK_STACK_SCRATCH_BYTES is selected as before, on a buffer on the stack.
 //
 // Another thread may write to the mask while the lock is released. If the
