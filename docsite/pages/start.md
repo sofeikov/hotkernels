@@ -32,6 +32,7 @@ To work on the kernels themselves, clone the repository and run `uv sync`; the j
 python -m hotkernels my_script.py --its --own --arguments
 python -m hotkernels -m pytest            # a module, as python -m runs it
 python -m hotkernels --report my_script.py  # print report() to standard error at the end
+python -m hotkernels --profile numpy-usage.json my_script.py  # save a profile of its NumPy calls
 ```
 
 `--inexact` installs the kernels that are not bit-identical to NumPy as well.
@@ -62,6 +63,7 @@ That is the whole interface:
 | `hotkernels.uninstall()` | Puts every pointer back |
 | `with hotkernels.enabled():` | Installs for the duration of a block, and on leaving it puts hotkernels back as the block found it. Takes `inexact` and `bottleneck` as `install()` does |
 | `hotkernels.report()` | What is installed, and how often each kernel ran |
+| `with hotkernels.profile() as p:` | Records which NumPy calls the block makes and what hotkernels did with each; `p.save(path)` writes it to attach to an issue. See [Tell us what your code calls](#tell-us-what-your-code-calls) |
 
 Importing the package changes nothing; only `install()` does. Calling it twice with the same arguments is harmless, and so is `uninstall()` without `install()`. Calling it with other arguments, `install(inexact=True)` after `install()` for instance, takes every hook out and puts them all back with the new arguments, and the counts in `report()` start again. So does `enabled()` with arguments that differ from the installation in force; `with hotkernels.enabled(inexact=True):` inside an `install()` turns the inexact kernels on for the block only.
 
@@ -97,6 +99,38 @@ np.sum             uint8    assembly  exact                        1            
 Both columns count the calls you wrote. `np.argmax(m, axis=1)` is one call, however many rows NumPy splits it into, whether a kernel took its rows or NumPy did. The rows marked C are loops built into hotkernels rather than kernels; the first line does not count them among the kernels. Nor does it count the row `elementwise ufuncs`, marked NumPy: NumPy's own loops, which hotkernels calls directly for small elementwise calls (see [Things worth knowing](#things-worth-knowing)). Its "Left to NumPy" counts every other ufunc call that reached the hook, including the ones NumPy's own Python functions make inside your calls. The rows `np.sort, stable` and `np.lexsort` are the stable `argsort` kernels serving those two calls, counted apart from `np.argsort` and not counted again among the kernels; so are `np.nanargmax`, `np.mean` and `np.flatnonzero`, the `argmax`, `sum` and `nonzero` kernels serving those calls. `np.lexsort` is the one call counted once per key it sorts by, since each key is a sort of its own.
 
 `report()` returns a `hotkernels.Report`, which printing renders as the table. Its fields can be read too: `installed`, `inexact`, `unsupported` (why `install()` did nothing, or `None`), `version`, `numpy_version`, `problems` (one line per hook not in place), and `kernels`, one entry per row, with the same columns as fields: `name`, `numpy_call`, `elements`, `implementation`, `result`, `installed`, `note`, `calls` and `left_to_numpy`, and `served_by`, which names the kernel behind a row like `np.sort, stable` and is `None` on every other row. A test that must know a kernel ran can compare `calls` before and after.
+
+## Tell us what your code calls
+
+`report()` counts the calls that reached a hook. To see every NumPy call your code makes, and why hotkernels left the ones it did not serve, profile it:
+
+```python
+hotkernels.install()
+with hotkernels.profile() as p:
+    run_my_code()
+p.save("numpy-usage.json")
+print(p)
+```
+
+```text
+     Calls      Time  NumPy call              Called from   First argument                    hotkernels
+        10   10.0 ms  np.histogram            your code     float64 65,536-262,143 C 1-d      left to NumPy
+                        at hook_function.c:698 try_histogram: !hk_is_absent(bound[DENSITY]) || !hk_is_absent(bound[WEIGHTS])
+        10    1.9 ms  np.cumsum               your code     float64 16,384-65,535 strided 1-d left to NumPy
+                        at hook_method.c:572 method_cumsum
+        10  230.3 us  np.cumsum               your code     int64 65,536-262,143 C 1-d        kernel cumsum_i64
+...
+```
+
+Each row is one NumPy function, method or ufunc, called from your code or from an installed library (named by its package, `pandas` or `skimage`), with a first argument of one element type, size range and layout, and what became of the calls: a kernel took them, or hotkernels left them to NumPy and here is the test they failed, as written in its source. A second table lists every call hotkernels left to NumPy, those it sees but Python does not report as calls among them: `x[mask]`, `x[idx] = v`, `a + b`. The saved file is that, as JSON. It holds no array values, no file names and nothing named in your own code, so it can be attached to an issue as it is; such files tell us which kernels are worth writing next.
+
+Things to know:
+
+- **It does not install hotkernels.** Call `install()` first, or the profile says only which NumPy calls were made. `python -m hotkernels --profile FILE script.py` installs, runs the script, saves the profile and prints it to standard error.
+- **Only the first argument is described.** A keyword such as `axis=` or `weights=` is not recorded, except where it is the reason hotkernels left a call: the condition then names it.
+- **A watched call costs about a microsecond more**, which the times include; code that is not NumPy's runs at its usual speed. Calls NumPy makes inside your call, as `np.median` makes `np.partition`, are part of your call's time, not rows of their own.
+- **Calls are watched with `sys.monitoring`, which came in Python 3.12.** On 3.11 the profile holds only the calls hotkernels sees, and says so.
+- **One profile runs at a time;** a second one inside it raises `RuntimeError`. It records every thread.
 
 ## What gets faster
 

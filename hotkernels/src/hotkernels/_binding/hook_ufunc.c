@@ -171,9 +171,9 @@ static inline int numpy_scalar_type(PyObject *obj) {
 // type the lane takes and with at most LANE_MAX_ELEMENTS elements.
 static inline bool lane_array_fits(PyArrayObject *array) {
     const int needed = NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_ALIGNED;
-    if ((PyArray_FLAGS(array) & needed) != needed || PyArray_NDIM(array) < 1) return false;
+    if ((PyArray_FLAGS(array) & needed) != needed || PyArray_NDIM(array) < 1) HK_DECLINE(false);
     const npy_intp n = PyArray_SIZE(array);
-    if (n < 1 || n > LANE_MAX_ELEMENTS) return false;
+    if (n < 1 || n > LANE_MAX_ELEMENTS) HK_DECLINE(false);
     return lane_type(PyArray_TYPE(array)) && PyArray_ISNBO(PyArray_DESCR(array)->byteorder);
 }
 
@@ -214,39 +214,39 @@ static bool python_int_as(PyObject *obj, int type_num, char *buffer) {
     const long long v = PyLong_AsLongLongAndOverflow(obj, &overflow);
     if (overflow != 0 || (v == -1 && PyErr_Occurred())) {
         PyErr_Clear();
-        return false;
+        HK_DECLINE(false);
     }
     switch (type_num) {
     case NPY_DOUBLE:
-        if (v > (1LL << DBL_MANT_DIG) || v < -(1LL << DBL_MANT_DIG)) return false;
+        if (v > (1LL << DBL_MANT_DIG) || v < -(1LL << DBL_MANT_DIG)) HK_DECLINE(false);
         *(double *)buffer = (double)v;
         return true;
     case NPY_FLOAT:
-        if (v > (1LL << FLT_MANT_DIG) || v < -(1LL << FLT_MANT_DIG)) return false;
+        if (v > (1LL << FLT_MANT_DIG) || v < -(1LL << FLT_MANT_DIG)) HK_DECLINE(false);
         *(float *)buffer = (float)v;
         return true;
     case NPY_BYTE:
-        if (v < INT8_MIN || v > INT8_MAX) return false;
+        if (v < INT8_MIN || v > INT8_MAX) HK_DECLINE(false);
         *(int8_t *)buffer = (int8_t)v;
         return true;
     case NPY_UBYTE:
-        if (v < 0 || v > UINT8_MAX) return false;
+        if (v < 0 || v > UINT8_MAX) HK_DECLINE(false);
         *(uint8_t *)buffer = (uint8_t)v;
         return true;
     case NPY_SHORT:
-        if (v < INT16_MIN || v > INT16_MAX) return false;
+        if (v < INT16_MIN || v > INT16_MAX) HK_DECLINE(false);
         *(int16_t *)buffer = (int16_t)v;
         return true;
     case NPY_USHORT:
-        if (v < 0 || v > UINT16_MAX) return false;
+        if (v < 0 || v > UINT16_MAX) HK_DECLINE(false);
         *(uint16_t *)buffer = (uint16_t)v;
         return true;
     case NPY_INT:
-        if (v < INT32_MIN || v > INT32_MAX) return false;
+        if (v < INT32_MIN || v > INT32_MAX) HK_DECLINE(false);
         *(int32_t *)buffer = (int32_t)v;
         return true;
     case NPY_UINT:
-        if (v < 0 || v > (long long)UINT32_MAX) return false;
+        if (v < 0 || v > (long long)UINT32_MAX) HK_DECLINE(false);
         *(uint32_t *)buffer = (uint32_t)v;
         return true;
     case NPY_LONG:
@@ -256,11 +256,11 @@ static bool python_int_as(PyObject *obj, int type_num, char *buffer) {
         return true;
     case NPY_ULONG:
     case NPY_ULONGLONG:
-        if (v < 0) return false;
+        if (v < 0) HK_DECLINE(false);
         *(uint64_t *)buffer = (uint64_t)v;
         return true;
     default:
-        return false;
+        HK_DECLINE(false);
     }
 }
 
@@ -279,11 +279,11 @@ static bool number_as(PyObject *obj, int kind, int type_num, char *buffer) {
         }
         if (type_num == NPY_FLOAT) {
             const float f = (float)v;
-            if (isinf(f) && !isinf(v)) return false;
+            if (isinf(f) && !isinf(v)) HK_DECLINE(false);
             *(float *)buffer = f;
             return true;
         }
-        return false;
+        HK_DECLINE(false);
     }
     if (kind == KIND_PYTHON_INT) return python_int_as(obj, type_num, buffer);
     // A NumPy number, whose loop is of its own type: its value is copied as
@@ -323,7 +323,7 @@ static lane_entry *lane_find(PyObject *ufunc, int kind0, int kind1) {
         if (entry->ufunc == ufunc && entry->kind0 == kind0 && entry->kind1 == kind1) return entry;
     }
     lane_entry *evicted = &lane_table[first];
-    if (evicted->state == LANE_RESOLVING) return NULL;
+    if (evicted->state == LANE_RESOLVING) HK_DECLINE(NULL);
     lane_release(evicted);
     return evicted;
 }
@@ -362,13 +362,13 @@ static bool resolved_fits(PyObject *types, int nin, const int *kinds, lane_entry
     for (int i = 0; i < nin; i++) {
         PyArray_Descr *descr = (PyArray_Descr *)PyTuple_GET_ITEM(types, i);
         if (!PyArray_DescrCheck((PyObject *)descr) || !lane_type(descr->type_num) ||
-            !PyArray_ISNBO(descr->byteorder)) return false;
+            !PyArray_ISNBO(descr->byteorder)) HK_DECLINE(false);
         if (kinds[i] == KIND_PYTHON_FLOAT || kinds[i] == KIND_PYTHON_INT) {
-            if (descr->type_num == NPY_BOOL) return false;
+            if (descr->type_num == NPY_BOOL) HK_DECLINE(false);
             entry->scalar_type = descr->type_num;
         } else {
             const int own = is_array_kind(kinds[i]) ? kinds[i] : kinds[i] - KIND_NUMPY_SCALAR;
-            if (descr->type_num != own) return false;
+            if (descr->type_num != own) HK_DECLINE(false);
             if (!is_array_kind(kinds[i])) entry->scalar_type = own;
         }
     }
@@ -530,7 +530,7 @@ static PyObject *given_output(PyObject *callable, PyObject *const *args, Py_ssiz
         for (int i = 0; i < LANE_POSITIONAL_DEPRECATED; i++) {
             if (callable == positional_deprecated[i]) {
                 *declined = true;
-                return NULL;
+                HK_DECLINE(NULL);
             }
         }
         out = args[nin];
@@ -540,18 +540,18 @@ static PyObject *given_output(PyObject *callable, PyObject *const *args, Py_ssiz
         if (PyTuple_GET_SIZE(kwnames) != 1 || nargs != nin ||
             !hk_text_is(PyTuple_GET_ITEM(kwnames, 0), "out")) {
             *declined = true;
-            return NULL;
+            HK_DECLINE(NULL);
         }
         out = args[nargs];
         if (PyTuple_CheckExact(out)) {
             if (PyTuple_GET_SIZE(out) != 1) {
                 *declined = true;
-                return NULL;
+                HK_DECLINE(NULL);
             }
             out = PyTuple_GET_ITEM(out, 0);
         }
     }
-    if (out == NULL || out == Py_None) return NULL;
+    if (out == NULL || out == Py_None) HK_DECLINE(NULL);
     if (!lane_array(out) || !PyArray_ISWRITEABLE((PyArrayObject *)out)) *declined = true;
     return out;
 }
@@ -669,7 +669,7 @@ static PyObject *call_lane(HK_VECTORCALL_PARAMETERS) {
                                                     NULL, 0, NULL);
         if (out == NULL) {
             if (rows != stack_rows) PyMem_Free(rows);
-            return NULL;
+            HK_DECLINE(NULL);
         }
     } else {
         Py_INCREF(out);
@@ -695,7 +695,7 @@ static PyObject *call_lane(HK_VECTORCALL_PARAMETERS) {
         // keeps what the loop wrote, as NumPy's would.
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "a ufunc loop failed without an error");
         Py_DECREF(out);
-        return NULL;
+        HK_DECLINE(NULL);
     }
     if (test_flags) {
         const int raised = lane_float_errors();
@@ -705,15 +705,16 @@ static PyObject *call_lane(HK_VECTORCALL_PARAMETERS) {
             // np.errstate says, with the ufunc's name in the message.
             if (PyUFunc_GiveFloatingpointErrors(ufunc->name ? ufunc->name : "<unnamed>", raised) < 0) {
                 Py_DECREF(out);
-                return NULL;
+                HK_DECLINE(NULL);
             }
         }
     }
     hk_take(HK_UFUNC_LANE);
     return (PyObject *)out;
 pass:
-    hk_pass(HK_OP_UFUNC);
-    return lane_original(callable, args, nargsf, kwnames);
+    // NumPy's call may reach a loop's hook (hook_loop.c), which can still
+    // take it: a profile gives the call that hook's outcome.
+    return hk_pass_through(HK_OP_UFUNC, lane_original(callable, args, nargsf, kwnames));
 }
 
 // ---------------------------------------------------------------- the hook
@@ -722,7 +723,7 @@ pass:
 // core dimensions, and NumPy's own call function. Another call function
 // means someone else has changed the ufunc, and it is left alone.
 static bool lane_ufunc(PyObject *obj, vectorcallfunc original) {
-    if (Py_TYPE(obj) != &PyUFunc_Type) return false;
+    if (Py_TYPE(obj) != &PyUFunc_Type) HK_DECLINE(false);
     PyUFuncObject *ufunc = (PyUFuncObject *)obj;
     return (ufunc->nin == 1 || ufunc->nin == 2) && ufunc->nout == 1 && !ufunc->core_enabled &&
            ufunc->vectorcall == original;

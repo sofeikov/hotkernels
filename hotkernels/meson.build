@@ -17,10 +17,11 @@ source = 'src' / package
 
 py.install_sources(
   [source / '__init__.py', source / '__main__.py', source / 'environment.py', source / 'hooks.py',
-   source / 'report.py'],
+   source / 'usage.py', source / 'report.py'],
   subdir: package,
 )
-py.install_sources([source / 'templates' / 'report.txt.j2'], subdir: package / 'templates')
+py.install_sources([source / 'templates' / 'usage.txt.j2', source / 'templates' / 'report.txt.j2'],
+                   subdir: package / 'templates')
 
 # The kernels are assembly for two platforms: ARM64 on macOS and x86-64 on
 # Linux. `kernel_arch` is the name of a platform's directory under
@@ -100,7 +101,7 @@ if kernel_arch != ''
     [binding / 'module.c', binding / 'hook_slot.c', binding / 'hook_loop.c',
      binding / 'hook_function.c', binding / 'hook_method.c', binding / 'hook_index.c',
      binding / 'hook_bottleneck.c', binding / 'hook_ufunc.c', binding / 'sort_rows.c',
-     binding / 'sort_stable.c'] + asm_sources,
+     binding / 'sort_stable.c', binding / 'profile.c'] + asm_sources,
     include_directories: include_directories(numpy_include, is_system: true),
     c_args: ['-O3', '-I' + kernel_set],
     override_options: ['c_std=c11', 'warning_level=2'],
@@ -109,4 +110,18 @@ if kernel_arch != ''
     install: true,
   )
   install_data(kernel_set / 'kernels.json', install_dir: py.get_install_dir() / package)
+
+  # Where each hook declines a call, by file and line, with the condition as
+  # written: what hotkernels.profile() shows for a call left to NumPy. Read
+  # from the hooks' sources, which a source distribution carries.
+  decline_sources = files(binding / 'hook_bottleneck.c', binding / 'hook_function.c', binding / 'hook_index.c',
+                          binding / 'hook_loop.c', binding / 'hook_method.c', binding / 'hook_slot.c',
+                          binding / 'hook_ufunc.c', binding / 'sort_rows.c', binding / 'sort_stable.c')
+  custom_target('declines',
+    input: decline_sources,
+    output: 'declines.json',
+    command: [py, files('tools/declines.py'), '@OUTPUT@', '@INPUT@'],
+    install: true,
+    install_dir: py.get_install_dir() / package,
+  )
 endif
