@@ -2216,6 +2216,42 @@ static hk_kernel reduceat_kernel(PyObject *ufunc, PyObject *array) {
     return HK_KERNEL_COUNT;
 }
 
+// Which calls are long-run calls that NumPy answers faster, by architecture
+// (issue 176). The binding reads the whole array for signalling NaNs and the
+// kernel reads it again, where NumPy's loop reads it once at about the
+// kernel's speed: what the binding gains is NumPy's cost per run, so long
+// runs of a large array lose.
+#if defined(__aarch64__)
+// Measured on an Apple M1 Pro with `ufunc.reduceat(x, starts)` on regular
+// runs, for np.fmax, np.fmin, np.maximum and np.minimum on float64 and np.fmax
+// on float32, with and without 5% NaN, NumPy against hotkernels, best of nine
+// alternating batches (load average about 250, so the margins are kept wide).
+// Up to REDUCEAT_ANY_RUN_MAX_N elements every run length was faster than
+// NumPy: 1.19x for one run of 2,048 float32 elements, 1.7x for one run of
+// 1,024. Above it, runs averaging REDUCEAT_MAX_MEAN_RUN elements or fewer were
+// 1.09x or more faster at every size from 4,096 to 1,048,576 elements; runs
+// of 120 were 0.97x to 1.00x from 32,768 elements on float64, runs of 256 0.70x
+// to 0.98x from 8,192, and runs of 4,096 0.47x to 0.94x from 4,096.
+#define REDUCEAT_ANY_RUN_MAX_N 2048
+#define REDUCEAT_MAX_MEAN_RUN 96
+#endif
+
+// True when ufunc.reduceat on `n` elements and `m` starts, m at least 1, is
+// one NumPy answers faster: above REDUCEAT_ANY_RUN_MAX_N elements, runs of
+// more than REDUCEAT_MAX_MEAN_RUN elements on average, n // m as integers. On
+// x86-64 no call is: there the binding's read costs about 0.05 ns per element
+// and runs were level with NumPy at 512 and 0.8x at 4,096 elements in
+// 262,144, but the crossover by size and by ufunc has not been measured.
+static bool reduceat_runs_too_long(npy_intp n, npy_intp m) {
+#if defined(__aarch64__)
+    return n > REDUCEAT_ANY_RUN_MAX_N && n / m > REDUCEAT_MAX_MEAN_RUN;
+#else
+    (void)n;
+    (void)m;
+    return false;
+#endif
+}
+
 // The function of a float64 reduceat kernel.
 static reduce_f64_kernel reduce_f64_of(hk_kernel kernel) {
     switch (kernel) {
@@ -2234,7 +2270,8 @@ static reduce_f64_kernel reduce_f64_of(hk_kernel kernel) {
 // and `out` absent or None. The parameters are NumPy's, which takes all five
 // by position or by keyword. Indices of another type, and lists, are NumPy's
 // to convert. The result is a new array of the input's type with one element
-// per index.
+// per index. On ARM64 a call of long runs on a large array is NumPy's before
+// anything is read (reduceat_runs_too_long): NumPy answers it faster.
 //
 // Three guards, all of which send the whole call to NumPy: a signalling NaN
 // anywhere in `x`, looked for as the runs go (runs_f64, runs_f32); and, after
@@ -2264,6 +2301,7 @@ static HK_NOINLINE PyObject *try_reduceat(PyObject *ufunc, PyObject *const *args
     const npy_intp n = PyArray_SIZE(x);
     npy_intp m = PyArray_SIZE(indices);
     if (n < 1 || m < 1) HK_DECLINE(NULL);
+    if (reduceat_runs_too_long(n, m)) HK_DECLINE(NULL);
     PyObject *result = PyArray_SimpleNew(1, &m, PyArray_TYPE(x));
     if (result == NULL) {
         PyErr_Clear();

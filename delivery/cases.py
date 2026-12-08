@@ -28,7 +28,14 @@ from typing import Callable, Iterator
 
 import numpy as np
 
-from hotkernels.hooks import ATAN2, HAS_INPLACE_LOOPS, NONZERO_1D, ON_ARM64
+from hotkernels.hooks import (
+    ATAN2,
+    HAS_INPLACE_LOOPS,
+    NONZERO_1D,
+    ON_ARM64,
+    REDUCEAT_ANY_RUN_MAX_N,
+    REDUCEAT_MAX_MEAN_RUN,
+)
 from judge import cases as judge_cases
 from judge.spec import DEFAULT_SCALARS, Kernel, load_spec, np_dtype
 
@@ -7630,7 +7637,8 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax
 
     It is the binding's rule written again in NumPy, so that the sweep over
     the value classes checks both ways of every guard: no index outside
-    [0, n); no signalling NaN; and the call is left to NumPy when the array
+    [0, n); on ARM64, not runs longer than REDUCEAT_MAX_MEAN_RUN on average
+    above REDUCEAT_ANY_RUN_MAX_N elements; no signalling NaN; and the call is left to NumPy when the array
     holds a negative zero and a result is a zero, or holds NaNs of more than
     one bit pattern and a result is a NaN; and, on x86-64, when a result of
     np.maximum or np.minimum is a NaN. The rule is otherwise the same for
@@ -7646,6 +7654,9 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax
     """
     n = len(x)
     if n == 0 or len(starts) == 0 or starts.min() < 0 or starts.max() >= n:
+        return False
+    # On ARM64, long runs of a large array are NumPy's (reduceat_runs_too_long).
+    if REDUCEAT_MAX_MEAN_RUN is not None and n > REDUCEAT_ANY_RUN_MAX_N and n // len(starts) > REDUCEAT_MAX_MEAN_RUN:
         return False
     unsigned, sign, magnitude, infinity, quiet = _FLOAT_BITS[x.dtype.itemsize]
     bits = x.view(unsigned)
@@ -7926,7 +7937,44 @@ def reduceat_cases() -> Iterator[Case]:
                                  nan_some, partial(_regular_starts, _REDUCEAT_RUN, n),
                                  partial(_invalid_flag_after, ufunc.reduceat), ufunc=ufunc)
     yield from _reduceat_guard_cases()
+    yield from _reduceat_long_run_cases()
     yield from _reduceat_layout_cases()
+
+
+# The ARM64 bounds of hook_method.c, written out rather than read from the
+# binding, so that a change to them fails these cases until they change too:
+# REDUCEAT_MAX_MEAN_RUN, the longest mean run taken above
+# REDUCEAT_ANY_RUN_MAX_N elements, up to which every run length is taken.
+_ARM64_MAX_MEAN_RUN = 96
+_ARM64_ANY_RUN_MAX_N = 2048
+# Runs of each regular start of the cases either side of the mean-run bound,
+# and how many runs: enough that the array is above _ARM64_ANY_RUN_MAX_N.
+_REDUCEAT_BOUND_RUNS = (_ARM64_MAX_MEAN_RUN, _ARM64_MAX_MEAN_RUN + 1)
+_REDUCEAT_BOUND_COUNT = 50
+# Element counts of one run either side of REDUCEAT_ANY_RUN_MAX_N, up to which
+# every run length is taken on ARM64.
+_REDUCEAT_ONE_RUN_SIZES = (_ARM64_ANY_RUN_MAX_N, _ARM64_ANY_RUN_MAX_N + 1)
+
+
+def _reduceat_long_run_cases() -> Iterator[Case]:
+    """Yield the calls either side of the ARM64 bound on long runs, with the expectation stated.
+
+    On ARM64 the binding leaves a call to NumPy above 2,048 elements when
+    its runs average more than 96 elements (n // len(starts)); runs of exactly
+    96 and one run of 2,048 elements are taken, runs of 97 and one run of 2,049
+    are not. On x86-64 every one is taken.
+    """
+    for (ufunc, dtype), kernel in _REDUCEAT_KERNELS.items():
+        name = f"np.{ufunc.__name__}.reduceat(x, s) {dtype}"
+        for run in _REDUCEAT_BOUND_RUNS:
+            n = run * _REDUCEAT_BOUND_COUNT
+            taken = not ON_ARM64 or run <= _ARM64_MAX_MEAN_RUN
+            yield _reduceat_case(f"{name} n={n} s=runs of {run}", partial(values, dtype, n),
+                                 partial(_regular_starts, run, n), expect=kernel if taken else None, ufunc=ufunc)
+        for n in _REDUCEAT_ONE_RUN_SIZES:
+            taken = not ON_ARM64 or n <= _ARM64_ANY_RUN_MAX_N
+            yield _reduceat_case(f"{name} n={n} s=[0]", partial(values, dtype, n), partial(_fixed_starts, (0,)),
+                                 expect=kernel if taken else None, ufunc=ufunc)
 
 
 # ------------------------------------------------------------------- any

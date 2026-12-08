@@ -271,6 +271,12 @@ PROBE_EDGES_N = 7
 # hook_method.c, which were measured on each architecture: an Apple M1 Pro
 # and an Intel Core i5-14600KF. Shown in the report.
 SEARCH_EDGES_MAX_F64, SEARCH_EDGES_MAX_F32, SEARCH_EDGES_MAX_I64 = (15, 10, 12) if ON_ARM64 else (20, 24, 10)
+# The reduceat calls the binding leaves to NumPy because NumPy answers them
+# faster, as REDUCEAT_ANY_RUN_MAX_N and REDUCEAT_MAX_MEAN_RUN in
+# hook_method.c, measured on an Apple M1 Pro: above REDUCEAT_ANY_RUN_MAX_N
+# elements, n // len(starts) above REDUCEAT_MAX_MEAN_RUN. None on x86-64,
+# where every run length is taken.
+REDUCEAT_ANY_RUN_MAX_N, REDUCEAT_MAX_MEAN_RUN = (2048, 96) if ON_ARM64 else (None, None)
 
 
 @dataclass(frozen=True)
