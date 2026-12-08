@@ -718,8 +718,8 @@ def finish_input(arg: In | InOut, values: np.ndarray, unprepared: bool = False) 
 
 
 def default_input(arg: In | InOut, n: int, seed: int,
-                  scalars: dict[str, int | float] | None = None) -> np.ndarray:
-    """Build the default random array for an argument, as used for timing.
+                  scalars: dict[str, int | float] | None = None, cls: str = RANDOM) -> np.ndarray:
+    """Build the array for an argument as used for timing: random data, or one plain value class of it.
 
     Args:
         arg: The argument the array is for.
@@ -727,12 +727,20 @@ def default_input(arg: In | InOut, n: int, seed: int,
         seed: Seed of the random data.
         scalars: The scalar values of the call, by argument name. Needed only
             for an argument whose length is given by a Scalar.
+        cls: The value class to build, from a timed scalar set's
+            `timed_classes`: a plain class of the argument's type. RANDOM
+            for the default random data.
 
     Returns:
-        Random data of the argument's length, prepared as the spec asks.
+        Data of the argument's length in the class asked for, prepared as the
+        spec asks: the array a checked case with this class, size and seed
+        is given.
     """
     count = element_count(arg, n, scalars=scalars)
-    return finish_input(arg, base(arg.dtype, count, seed, arg.name))
+    made = base(arg.dtype, count, seed, arg.name)
+    if cls != RANDOM:
+        made = make(arg.dtype, cls, 0, count, seed, arg.name, made)
+    return finish_input(arg, made)
 
 
 # --- Enumerating cases ------------------------------------------------------
@@ -1025,6 +1033,7 @@ def fixed_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
             class of any floating-point input.
     """
     check_exact_classes(k)
+    check_timed_classes(k)
     ins = k.ins
     # A spec's `check_max_n` can leave the rotation of classes fewer turns.
     turns = sum(1 for n in sizes(k.min_n, k.check_max_n) if n > LARGE_MIN_N and not is_large_power(n))
@@ -1144,6 +1153,28 @@ def large_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
                 if case not in seen:
                     seen.add(case)
                     yield case
+
+
+def check_timed_classes(k: Kernel) -> None:
+    """Reject a class in a scalar set's `timed_classes` that is not a plain class of its argument's type.
+
+    The spec format checks the rest of `timed_classes` itself; the value
+    classes are defined here.
+
+    Args:
+        k: The kernel's spec.
+
+    Raises:
+        ValueError: A class is unknown, positional (it needs an index the
+            timing does not give), or of another type.
+    """
+    ins = {a.name: a for a in k.ins}
+    for scalar_set in k.scalar_sets:
+        for name, cls in scalar_set.timed_classes.items():
+            plain = classes(ins[name].dtype)[0]
+            if cls not in plain:
+                raise ValueError(f"{k.name}: scalar set {scalar_set.name!r} times {name} as {cls!r}, "
+                                 f"which is not a plain value class of {ins[name].dtype}")
 
 
 def check_exact_classes(k: Kernel) -> None:

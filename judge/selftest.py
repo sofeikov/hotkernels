@@ -27,8 +27,8 @@ from . import placement as P
 from .build import ARCH, ARM64, X86_64
 from .cases import (DRAWN_SET_COUNT, EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, LARGE_TURNS,
                     OFF_POWER_SIZES, POSITIONAL, RANDOM, TIE_DISTINCT_VALUES, Case, arg_classes, build_inputs,
-                    fixed_cases, is_large_power, large_cases, large_sizes, make, repeated_class, sizes,
-                    unprepared_cases, unprepared_sizes)
+                    check_timed_classes, fixed_cases, is_large_power, large_cases, large_sizes, make,
+                    repeated_class, sizes, unprepared_cases, unprepared_sizes)
 from .check import KERNEL, LINT, NAIVE, CheckResult, build_all, check
 from .draws import float_range, log_uniform_int
 from .render import render
@@ -173,6 +173,21 @@ _EDGES_FULL_FROM_N = 200
 _TIMES_FACTOR = 3
 _TIMES_SIZES = [0, 1, 17, 4096]
 _TIMES_BAD_FACTORS = [0, -1, 1.5, True]
+
+# The probe spec of `timed_classes`: its queries' count in both its sets, the
+# sample points it is timed at, and the scalar set that times them in order.
+_TIMED_CLASS_QUERIES = 257
+_TIMED_CLASS_N = 100
+_TIMED_CLASS_SET = "ordered"
+# Fields of a scalar set the spec format must refuse, by what is wrong with
+# them, each with the `timed_classes` it gives. The class must be checked when
+# the cases are made, the rest when the spec loads.
+_BAD_TIMED_CLASSES = {
+    "a set that is not timed": ({"x": "asc"}, False),
+    "an argument that is not an input": ({"out": "asc"}, True),
+    "an unknown class": ({"x": "sideways"}, True),
+    "a positional class": ({"x": sorted(POSITIONAL)[0]}, True),
+}
 
 
 @dataclass
@@ -756,6 +771,59 @@ def _times_outcomes() -> Iterator[Outcome]:
                   f"accepted {accepted}" if accepted else "a factor that is not a whole number of at least 1 is refused")
 
 
+def _timed_class_spec(timed_classes: dict[str, str], timed: bool = True) -> Kernel:
+    """Build a spec with queries sized by a scalar and one more scalar set that times them in a class.
+
+    Args:
+        timed_classes: The `timed_classes` of the further set, valid or not.
+        timed: Whether that set is timed.
+
+    Returns:
+        The spec, if the format accepts it.
+
+    Raises:
+        ValueError: The format rejects the set.
+    """
+    return Kernel(
+        name="timed_class_probe",
+        returns="void",
+        args=[In("x", "f64", len="queries"), In("xp", "f64", prepare=np.sort),
+              Out("out", "f64", capacity="queries"), Size("n"),
+              Scalar("queries", "usize", _TIMED_CLASS_QUERIES)],
+        oracle=lambda x, xp, queries: x,
+        scalar_sets=[ScalarSet(_TIMED_CLASS_SET, {}, timed=timed, timed_classes=timed_classes)],
+    )
+
+
+def _timed_classes_outcomes() -> Iterator[Outcome]:
+    """Check that a set's `timed_classes` reaches its timing inputs alone, and that a bad one is refused."""
+    k = _timed_class_spec({"x": "asc"})
+    plain = B._inputs(k, B.DEFAULT_DISTRIBUTION, _TIMED_CLASS_N, 0, k.scalar_values(), k.timed_classes())
+    ordered = B._inputs(k, B.DEFAULT_DISTRIBUTION, _TIMED_CLASS_N, 0, k.scalar_values(_TIMED_CLASS_SET),
+                        k.timed_classes(_TIMED_CLASS_SET))
+    checked = build_inputs(k, Case(_TIMED_CLASS_N, "end", 0, (("x", "asc", 0), ("xp", RANDOM, 0)),
+                                   _TIMED_CLASS_SET))
+    found = []
+    if not np.array_equal(ordered["x"], checked["x"]):
+        found.append("the timed queries differ from the checked case of their class")
+    if np.all(np.diff(plain["x"]) >= 0):
+        found.append("the default set's queries are in order too")
+    if not np.array_equal(ordered["xp"], plain["xp"]):
+        found.append("an input the set does not name changed")
+    yield Outcome("timed_classes (inputs)", not found,
+                  found[0] if found else "the named input is timed in its class, as its checked case has it; "
+                  "the rest stay random")
+    accepted = []
+    for what, (given, timed) in _BAD_TIMED_CLASSES.items():
+        try:
+            check_timed_classes(_timed_class_spec(given, timed))
+        except ValueError:
+            continue
+        accepted.append(what)
+    yield Outcome("timed_classes (bad sets)", not accepted,
+                  f"accepted {accepted[0]}" if accepted else "a class the timing cannot build is refused")
+
+
 def _expected() -> dict[str, dict[str, str]]:
     """Return every broken variant this architecture has.
 
@@ -843,7 +911,8 @@ def _outcomes(speed: bool) -> list[Outcome]:
         futures = [pool.submit(_run_steps, steps) for steps in groups]
         # Neither builds a library: they read specs and make inputs.
         unbuilt = [*_drawn_outcomes(), *_unprepared_outcomes(), *_times_outcomes(), *_exact_sum_outcomes(),
-                   *_edges_outcomes(), *_draw_format_outcomes(), *_large_classes_outcomes()]
+                   *_edges_outcomes(), *_draw_format_outcomes(), *_large_classes_outcomes(),
+                   *_timed_classes_outcomes()]
         fixtures = [outcome for future in futures for step in future.result() for outcome in step]
     return fixtures + unbuilt + list(_placement_outcomes()) + _slow(speed)
 

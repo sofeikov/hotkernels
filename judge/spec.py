@@ -308,6 +308,15 @@ class ScalarSet:
     # True to time the kernel with these values as well as check it. Each
     # timed set adds a full timing sweep, so keep them few.
     timed: bool = False
+    # Input argument name -> the value class its timing inputs take in this
+    # set, for a caller who passes something other than random data with
+    # these scalars: interp's queries in order, `{"x": "asc"}`. An input left
+    # out is random, as in every other timed set. It changes the timing only;
+    # the check tries every class in every set already. A plain value class
+    # of the argument's type (judge/cases.py), not one of its own, the class
+    # on its edges or the one drawn from another argument. Needs `timed`, and
+    # a spec without `distributions`, which supply every timing input.
+    timed_classes: dict[str, str] = field(default_factory=dict)
 
 
 def element_count(arg: In | Out | InOut, n: int, capacity: bool = False,
@@ -582,6 +591,30 @@ class Kernel:
             if unknown:
                 raise ValueError(f"{self.name}: scalar set {name!r} gives values for "
                                  f"{unknown}, which are not Scalar arguments")
+            self._check_timed_classes(scalar_set)
+
+    def _check_timed_classes(self, scalar_set: ScalarSet) -> None:
+        """Reject `timed_classes` on a set that is not timed, for an argument that is not an input, or beside `distributions`.
+
+        Whether each class exists for its argument's type is checked by
+        `cases.check_timed_classes`, since the value classes are defined there.
+
+        Args:
+            scalar_set: One of the spec's listed scalar sets.
+        """
+        if not scalar_set.timed_classes:
+            return
+        name = scalar_set.name
+        if not scalar_set.timed:
+            raise ValueError(f"{self.name}: scalar set {name!r} gives timed_classes but is not timed")
+        if self.distributions:
+            raise ValueError(f"{self.name}: scalar set {name!r} gives timed_classes, but the spec's "
+                             "distributions supply every timing input")
+        inputs = {a.name for a in self.ins}
+        unknown = sorted(set(scalar_set.timed_classes) - inputs)
+        if unknown:
+            raise ValueError(f"{self.name}: scalar set {name!r} gives timed_classes for "
+                             f"{unknown}, which are not input arguments")
 
     def _check_draw_scalars(self) -> None:
         """Reject a `draw_scalars` that is not a function, or that draws a set the judge cannot pass.
@@ -657,6 +690,23 @@ class Kernel:
     def timed_scalar_sets(self) -> list[str]:
         """The names of the scalar sets that are timed: the default one first."""
         return [DEFAULT_SCALARS] + [s.name for s in self.scalar_sets if s.timed]
+
+    def timed_classes(self, set_name: str = DEFAULT_SCALARS) -> dict[str, str]:
+        """Return the value class each input takes when one scalar set is timed.
+
+        Args:
+            set_name: The name of a scalar set: the default one, a listed one
+                or a drawn one.
+
+        Returns:
+            Input argument name -> value class, for the inputs the set's
+            `timed_classes` gives; empty for the default set, a drawn set and
+            a set that gives none, whose inputs are all random.
+        """
+        for scalar_set in self.scalar_sets:
+            if scalar_set.name == set_name:
+                return dict(scalar_set.timed_classes)
+        return {}
 
     def drawn_set_names(self, seed: int, count: int) -> list[str]:
         """Return the names of the scalar sets a run draws, or none when the spec cannot draw.
