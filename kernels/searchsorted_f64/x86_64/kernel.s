@@ -43,7 +43,9 @@
 # Paths, by the number of needles:
 #   0        nothing
 #   1..3     one search at a time, in general registers
-#   4..      chunks of up to 64 or 512 in step, four per vector; then, if the count
+#   4..16    four vectors in registers, searched together (.Lsmall); from
+#            n = 4 their first three steps take no gather (.Lsmall3)
+#   17..     chunks of up to 64 or 512 in step, four per vector; then, if the count
 #            is not a multiple of four, one more vector that ends with the
 #            last needle and overlaps the one before it
 #

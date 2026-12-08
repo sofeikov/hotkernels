@@ -52,6 +52,12 @@
 # stack pointer until every chunk is done, because the chunks overwrite lo
 # with values as they go. One to three queries take a scalar copy of naive.c.
 #
+# Four to sixteen queries (.Lsmall) take neither chunks nor out as working
+# storage: four vectors in registers, from min(4i, queries - 4), are searched
+# together, from n = 4 with their first three steps compared against the seven
+# elements those probes can be in place of gathers (as in searchsorted_f64),
+# and then valued one vector at a time.
+#
 # `vgatherqpd` is fast on this processor and slow on some others (older AMD,
 # and Intel processors that carry the gather mitigation).
 #
