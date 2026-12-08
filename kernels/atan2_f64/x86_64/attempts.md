@@ -45,3 +45,11 @@ Besides the judge, a program outside the repository (a C harness linked with `ke
 - **compare:** significantly faster, 1.070x [1.070 – 1.071]; random 1.06x, gradients 1.08x, the same at every size.
 - **Kept:** yes
 - **Notes:** the outside timing loop: random 2.39 ns an element against 2.57, gradients 3.24 against 3.53. The harness: 646 million elements in two million calls, 0 differ.
+
+## 6. The table's exact sum without its branch
+
+- **Idea:** case (i) of the table path forms `v = (u - c0) + du` with its rounding error, by glibc's `EADD`: Dekker's sum, whose order depends on which operand is the larger, so the kernel computed both orders and blended (two `and`, a compare, four sums and a `vblendvpd`). Both orders give the exact error of the rounded sum, and so does the sum without a branch (2Sum: `bb = v - t3`, `(t3 - (v - bb)) + (du - bb)`), which is the same number in five operations. Where the error is zero the sign of the zero may differ, which cannot reach the result: it is multiplied by `c2` and added to terms that end in `c1`, which is not zero.
+- **check:** pass
+- **compare:** significantly faster, 1.045x [1.045 – 1.045]; random 1.05x, gradients 1.04x.
+- **Kept:** yes
+- **Notes:** the outside timing loop: random 2.27 ns an element against 2.39, gradients 3.12 against 3.24. The harness: 323 million elements in a million calls, 0 differ.

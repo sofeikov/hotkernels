@@ -192,14 +192,15 @@ atan2_f64:
     vmovupd YMMWORD PTR [rsp - 64], ymm15
     vsubpd  ymm11, ymm2, ymm11                      # t3 = u - c0
     vaddpd  ymm12, ymm11, ymm3                      # v = t3 + du
-    vandpd  ymm13, ymm11, YMMWORD PTR [rip + .LVabs]
-    vandpd  ymm14, ymm3, YMMWORD PTR [rip + .LVabs]
-    vcmpltpd ymm13, ymm14, ymm13                    # |du| < |t3|
-    vsubpd  ymm14, ymm11, ymm12
-    vaddpd  ymm14, ymm14, ymm3                      # (t3 - v) + du
-    vsubpd  ymm2, ymm3, ymm12
-    vaddpd  ymm2, ymm2, ymm11                       # (du - v) + t3
-    vblendvpd ymm11, ymm2, ymm14, ymm13             # dv
+    # dv, the rounding error of v. glibc's EADD takes it in one of two orders
+    # by which of t3 and du is the larger; both give the exact error, and so
+    # does the sum without a branch, the same number (a zero's sign aside,
+    # which cannot reach z: c1 is added last and is not zero).
+    vsubpd  ymm13, ymm12, ymm11                     # bb = v - t3
+    vsubpd  ymm14, ymm12, ymm13                     # v - bb
+    vsubpd  ymm14, ymm11, ymm14                     # t3 - (v - bb)
+    vsubpd  ymm13, ymm3, ymm13                      # du - bb
+    vaddpd  ymm11, ymm14, ymm13                     # dv
     vmovupd xmm13, XMMWORD PTR [rax + rbx*8 + 48]
     vinsertf128 ymm13, ymm13, XMMWORD PTR [rax + r11*8 + 48], 1
     vmovupd xmm14, XMMWORD PTR [rax + rbp*8 + 48]
