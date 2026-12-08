@@ -12,6 +12,14 @@ The kernel must give the bits of macOS's C library `atan2`, which NumPy's loop c
 - **Kept:** yes
 - **Notes:** besides the judge, a program outside the repository assembled this file beside the library's `atan2` and compared bits and reported flags on 129 million elements of every class, at offsets of 0 and 8 bytes, a third with `out` equal to `y`: 0 differ. At 16 elements the judge times the same points repeatedly and the library's branch predictor learns them; with a different matrix on every call, from Python, the binding is 1.45x faster at 8 elements and 1.78x at 16. Close placement (output 16 bytes behind the input): 1.00x of the clear placement at every size.
 
+## 2. Two vectors per iteration, in lockstep
+
+- **Idea:** a loop of four elements, two independent vectors A and B, each instruction of A followed by the same instruction of B, so that two chains are in flight within the window the core can reorder. Registers: only 1.0 stays in a register (`v31`); every other constant is loaded in the iteration where it is used, once for both vectors (the loads go to the load units, not the vector ones). `y`'s sign is no longer kept through the iteration: `y` is loaded again before the store and its sign put on the result with `ushr` and `sli` (the result for `|y|` has a clear sign bit). The sign-bit constant is gone too: `s` and its negation take the sign from a mask with `shl #63`. One slow-lane test for both vectors, so a slow lane sends four elements to the scalar routine. Registers allocated by a script that interleaves the two vectors and runs a linear scan: 24 at the peak, 245 instructions for four elements against 262 for two iterations of the old loop. The old loop takes the last two or three elements.
+- **check:** pass, 62,419 cases.
+- **compare:** significantly faster, 1.12x [1.10 – 1.14]; 1.12x at every size from 64 up on both distributions, 1.09x at 16 on gradients. Load 26 rising to 50 during the run.
+- **Kept:** yes
+- **Notes:** 5.8 ns an element at 1,024, from 6.5.
+
 ## What to try next
 
 - **Two vectors per iteration.** One iteration is a long chain: two divisions, the double-double polynomial, the final sums. Interleaving two independent vectors would let one's divisions overlap the other's polynomial. This is what would make the kernel faster than the library on data whose branches the library predicts, such as `particle_filter`'s bearings, where both take about 7 ns an element.
