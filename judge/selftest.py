@@ -25,14 +25,15 @@ import numpy as np
 from . import bench as B
 from . import placement as P
 from .build import ARCH, ARM64, X86_64
-from .cases import (DRAWN_SET_COUNT, EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, RANDOM,
-                    TIE_DISTINCT_VALUES, Case, build_inputs, fixed_cases, large_cases, large_sizes, make,
-                    repeated_class, sizes, unprepared_cases, unprepared_sizes)
+from .cases import (DRAWN_SET_COUNT, EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, LARGE_TURNS,
+                    OFF_POWER_SIZES, POSITIONAL, RANDOM, TIE_DISTINCT_VALUES, Case, arg_classes, build_inputs,
+                    fixed_cases, is_large_power, large_cases, large_sizes, make, repeated_class, sizes,
+                    unprepared_cases, unprepared_sizes)
 from .check import KERNEL, LINT, NAIVE, CheckResult, build_all, check
 from .draws import float_range, log_uniform_int
 from .render import render
-from .spec import (EDGES_CLASS, USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size, Times, drawn_class,
-                   element_count, load_spec, np_dtype, parse_drawn_set)
+from .spec import (DEFAULT_SCALARS, EDGES_CLASS, USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size, Times,
+                   drawn_class, element_count, load_spec, np_dtype, parse_drawn_set)
 from .worker import CALLING_CONVENTION, MEMORY_SAFETY, WRONG_RESULT
 
 log = logging.getLogger(__name__)
@@ -46,6 +47,10 @@ EXPECT = {
         "ignore_nan": WRONG_RESULT,
         "last_tie": WRONG_RESULT,
         "aligned_only": WRONG_RESULT,
+        # Takes the last of tied maxima from 1,048,576 elements on. Caught
+        # only if a class other than `random` and the first positional one
+        # is tried above LARGE_MIN_N, which the rotation of classes does.
+        "last_tie_large": WRONG_RESULT,
         "overread": MEMORY_SAFETY,
         "clobber_register": CALLING_CONVENTION,
     },
@@ -505,7 +510,7 @@ def _missing_drawn_sweeps(name: str, seed: int) -> list[str]:
         found.append("two seeds draw the same sets")
     swept = {(c.n, c.scalars) for c in fixed_cases(k, drawn=drawn)}
     # The thinner sweep leaves out the powers of two above LARGE_MIN_N, as for a listed set.
-    thin = [n for n in sizes(k.min_n, k.check_max_n) if n <= LARGE_MIN_N or n % 2]
+    thin = [n for n in sizes(k.min_n, k.check_max_n) if not is_large_power(n)]
     found += [f"no case at n={n:,}, scalars={s}" for n in thin for s in drawn if (n, s) not in swept]
     # A spec with `large_checks` compares its drawn sets above the cap as well.
     large = _draw_spec(lambda rng: {"nbuckets": log_uniform_int(rng, *_LARGE_PROBE_BUCKETS)},
@@ -656,6 +661,61 @@ def _edges_outcomes() -> Iterator[Outcome]:
                   "drawn ones included")
 
 
+def _missing_large_classes(k: Kernel, drawn: list[str]) -> list[str]:
+    """Find where the cases above LARGE_MIN_N fall short of what the judge promises for them.
+
+    The default set must meet every value class of every input but a drawn
+    one at a size above LARGE_MIN_N, with every positional class in the
+    middle of one. Each further set, the drawn ones included, must meet
+    every class too, or all but as many as the input has beyond
+    LARGE_TURNS; and the further sets between them must meet every class,
+    positional ones in the middle. Every size of OFF_POWER_SIZES must have
+    cases in every set.
+
+    Args:
+        k: A spec without `check_max_n`, so that its fixed cases reach every size.
+        drawn: Names of the drawn sets to inspect as well.
+
+    Returns:
+        One description per shortfall; empty when there is none.
+    """
+    large = [c for c in fixed_cases(k, drawn=drawn) if c.n > LARGE_MIN_N]
+    met = {(c.scalars, arg, cls) for c in large for arg, cls, _ in c.picks}
+    middle = {(c.scalars, arg, cls) for c in large for arg, cls, p in c.picks if cls in POSITIONAL and p == c.n // 2}
+    sized = {(c.scalars, c.n) for c in large}
+    further = [s for s in [*k.scalar_set_names, *drawn] if s != DEFAULT_SCALARS]
+    found = []
+    for a in k.ins:
+        plain, positional = arg_classes(a)
+        turning = [cls for cls in plain[1:] + positional if cls != drawn_class(a)]
+        found += [f"{a.name}={cls} never above {LARGE_MIN_N:,} in the default set"
+                  for cls in turning if (DEFAULT_SCALARS, a.name, cls) not in met]
+        found += [f"{a.name}={cls} never in the middle above {LARGE_MIN_N:,} in the default set"
+                  for cls in positional if (DEFAULT_SCALARS, a.name, cls) not in middle]
+        allowed = max(0, len(turning) - LARGE_TURNS)
+        for scalars in further:
+            missed = [cls for cls in turning if (scalars, a.name, cls) not in met]
+            if len(missed) > allowed:
+                found.append(f"{a.name}={missed[0]} never above {LARGE_MIN_N:,}, scalars={scalars}")
+        if further:
+            found += [f"{a.name}={cls} above {LARGE_MIN_N:,} in no further set" for cls in turning
+                      if not any((s, a.name, cls) in met for s in further)]
+            found += [f"{a.name}={cls} in the middle above {LARGE_MIN_N:,} in no further set" for cls in positional
+                      if not any((s, a.name, cls) in middle for s in further)]
+    found += [f"no case at n={n:,}, scalars={s}" for s in [*k.scalar_set_names, *drawn] for n in OFF_POWER_SIZES
+              if (s, n) not in sized]
+    return found
+
+
+def _large_classes_outcomes() -> Iterator[Outcome]:
+    """Check that every value class, in the middle too, and every size far from a power of two meet the large sizes."""
+    k = replace(_edges_spec(), check_max_n=None)
+    found = _missing_large_classes(k, k.drawn_set_names(_EDGES_DRAWN_SEED, DRAWN_SET_COUNT))
+    yield Outcome("large sizes (classes)", not found,
+                  found[0] if found else f"every class above {LARGE_MIN_N:,} in the default set and across the "
+                  "others, positional ones in the middle, at sizes far from a power of two too")
+
+
 def _times_spec(factor) -> Kernel:
     """Build a spec whose output has `factor` elements per element of input.
 
@@ -783,7 +843,7 @@ def _outcomes(speed: bool) -> list[Outcome]:
         futures = [pool.submit(_run_steps, steps) for steps in groups]
         # Neither builds a library: they read specs and make inputs.
         unbuilt = [*_drawn_outcomes(), *_unprepared_outcomes(), *_times_outcomes(), *_exact_sum_outcomes(),
-                   *_edges_outcomes(), *_draw_format_outcomes()]
+                   *_edges_outcomes(), *_draw_format_outcomes(), *_large_classes_outcomes()]
         fixtures = [outcome for future in futures for step in future.result() for outcome in step]
     return fixtures + unbuilt + list(_placement_outcomes()) + _slow(speed)
 

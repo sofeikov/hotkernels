@@ -47,7 +47,7 @@ A kernel whose answer changes at values the scalars give, such as a histogram's 
 
 ## A size cap
 
-`check_max_n=65537` stops the full sweep of cases at that size, for a kernel whose full sweep at millions of elements costs too much. Timing still covers every size. A path that starts above the cap is then not compared at all, so add `large_checks=True`: the judge also compares a thin sweep above the cap, either side of each power of two up to 4,194,305 elements, in every scalar set, the drawn ones included, with random data, the drawn cases, and every class of the inputs whose length is a scalar. They are ordinary cases with a size above the cap. `kernels/interp_f64/spec.py` is a working example; the design is in [docs/judge-design.md](../docs/judge-design.md#above-the-size-cap).
+`check_max_n=65537` stops the full sweep of cases at that size, for a kernel whose full sweep at millions of elements costs too much. Timing still covers every size. A path that starts above the cap is then not compared at all, so add `large_checks=True`: the judge also compares a thin sweep above the cap, either side of each power of two up to 4,194,305 elements and at five sizes far from a power, in every scalar set, the drawn ones included, with random data and one more class in turn at each size, the drawn cases, and every class of the inputs whose length is a scalar. They are ordinary cases with a size above the cap. `kernels/interp_f64/spec.py` is a working example; the design is in [docs/judge-design.md](../docs/judge-design.md#above-the-size-cap).
 
 ## A tolerance, and data it does not need
 
