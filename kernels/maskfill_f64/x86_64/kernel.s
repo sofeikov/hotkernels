@@ -26,6 +26,14 @@
 # A block with more selected elements than this is blended.
 .set SPARSE_MAX, 4
 
+# How far ahead of a dense block its lines are prefetched, in bytes.
+.set PREFETCH_AHEAD, 1024
+
+# Dense blocks prefetch while at least this many blocks are left: the lines
+# they ask for are then inside x, and a short array, whose lines are already
+# in a cache, pays nothing for them.
+.set PREFETCH_BLOCKS, 256
+
 # Store the value to the four elements at x + \xoff selected by the four mask
 # bytes at mask + \moff. ymm0 = the value in every lane, ymm1 = zeros.
 .macro FILL moff, xoff
@@ -121,6 +129,13 @@ maskfill_f64:
     jmp     .Lgroups
 .p2align 4
 .Ldense:
+    cmp     rcx, PREFETCH_BLOCKS
+    jb      .Lnear
+    prefetcht0 [rdi + PREFETCH_AHEAD]
+    prefetcht0 [rdi + PREFETCH_AHEAD + 64]
+    prefetcht0 [rdi + PREFETCH_AHEAD + 128]
+    prefetcht0 [rdi + PREFETCH_AHEAD + 192]
+.Lnear:
     lea     r11, [rip + .Llanes]
     shl     rax, 5                      # a table entry is 32 bytes
     mov     r8d, eax
