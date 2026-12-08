@@ -28,7 +28,9 @@ What the compiler does with `naive.c` (`clang -O3 -march=native`): one search at
 - **Kept:** yes
 - **Notes:** only calls with more than 64 needles can change. With 1,000: 1.83x at 1,048,576, 1.52x at 4,194,304, 1.44x at 16,777,216, nothing below. Tried first as one chunk size for every n: 256 needles gave 1.72x, 1.50x and 1.31x at those three sizes and 0.97x at 262,144; 1,024 gave 1.89x, 1.43x and 1.55x, and 0.92x and 0.89x at 16,384 and 65,536, where the positions of a thousand searches are walked for every step. Both were 1.12x on the 1,000-needle table. So 64 below the threshold and 512 above it.
 
-## Where it stands
+## Where it stood after attempt 3
+
+The state before the work on few needles (attempts 4 to 8), kept as it was written; the section at the end of this log replaces it.
 
 Final `judge run`:
 
@@ -193,3 +195,38 @@ The kernel lost to the naive C from 4,096 elements up. The judge's timing pool h
 - **compare:** no significant difference, 0.999x [0.995 – 1.002]; `k15` 1.00x overall: 1.03x from 16,384 to 262,144 elements, 0.93x to 0.95x at 16 and 64, level from 1,048,576.
 - **Kept:** no
 - **Notes:** the step saved is paid for in setting up: eight scalar loads and inserts for the candidates, six stores of the frame and their reloads, and two `vpermps` and a blend a vector, about as much as the gather they replace once the calls overlap.
+
+## Where it stands
+
+Eight attempts; 4 and 6 were kept after the first three. Final `judge run --record`, locked, on 8 December 2026 at a load average of 2.1 (the processor otherwise idle; the judge flagged the run as noisy for the load average). The report is `results/searchsorted_f64/x86_64-intel-r-core-tm-i5-14600kf.json`.
+
+`random, scalars=k15`:
+
+| n | kernel | naive C | speedup [95%] | NumPy | speedup [95%] |
+|---|---|---|---|---|---|
+| 16 | 15.4 ns | 47.8 ns | 3.11x [3.11 – 3.11] | 585.5 ns | 38.1x [38.03 – 38.12] |
+| 64 | 25.5 ns | 64.6 ns | 2.53x [2.53 – 2.53] | 611.7 ns | 24.0x [23.93 – 24.00] |
+| 256 | 35.9 ns | 77.3 ns | 2.15x [2.15 – 2.15] | 620.4 ns | 17.3x [17.27 – 17.28] |
+| 1,024 | 48.8 ns | 95.1 ns | 1.95x [1.95 – 1.95] | 632.0 ns | 13.0x [12.95 – 12.96] |
+| 4,096 | 62.8 ns | 115.2 ns | 1.83x [1.83 – 1.83] | 643.0 ns | 10.2x [10.24 – 10.25] |
+| 16,384 | 82.0 ns | 144.7 ns | 1.76x [1.76 – 1.77] | 688.1 ns | 8.39x [8.39 – 8.40] |
+| 65,536 | 105.3 ns | 184.8 ns | 1.75x [1.75 – 1.75] | 698.7 ns | 6.63x [6.63 – 6.64] |
+| 262,144 | 133.4 ns | 231.4 ns | 1.73x [1.73 – 1.73] | 745.8 ns | 5.59x [5.59 – 5.59] |
+| 1,048,576 | 191.2 ns | 258.5 ns | 1.35x [1.35 – 1.35] | 775.4 ns | 4.06x [4.05 – 4.06] |
+| 4,194,304 | 245.3 ns | 314.5 ns | 1.28x [1.28 – 1.28] | 839.6 ns | 3.42x [3.42 – 3.42] |
+| 16,777,216 | 318.5 ns | 386.6 ns | 1.21x [1.19 – 1.22] | 897.9 ns | 2.82x [2.77 – 2.83] |
+| overall | | | 1.81x [1.81 – 1.81] | | 8.83x [8.82 – 8.83] |
+
+The other two sets run the code they ran after attempt 3 (`compare` gave 1.00x at every size for both): 64 needles 3.55x [3.53 – 3.58] over the naive C and 6.41x [6.37 – 6.46] over NumPy; 1,000 needles 9.80x [9.75 – 9.87] and 9.73x [9.71 – 9.75]. All three: 3.98x [3.97 – 3.99] over the naive C, 8.20x [8.18 – 8.22] over NumPy. With 1,000 needles at 1,048,576 elements this run reads 14.3 us, 5.42x over NumPy, where attempt 3's read 12.6 us and `compare` 13.1 us for both versions: the spread between single runs at that size. With the output 16 bytes behind the needles, 1.03x overall: no stall.
+
+What holds the few needles: the gather chain, about 26 cycles a step, now paid once for all of them, and from the fourth step on. With the same 15 needles on every call, the naive C's branches are learnt and it stays close: 1.21x to 1.35x over it from 1,048,576 elements, 1.73x to 1.83x from 4,096 to 262,144.
+
+**What differs from the ARM64 kernel for a caller.**
+
+- **Fewer than a group's worth of needles:** one to three are searched one at a time, with no padded group; four to sixteen are four vectors in registers, the last starting at `needles - 4`, so a count below sixteen searches some needles twice. Seventeen and more go through the chunks. The judge times 15 (`k15`), which takes the register path at every size.
+- **Unsorted input:** the result is meaningless, as on ARM64, and the kernel stays inside its buffers by construction: `lo + len <= n` holds at every step for any data, and the gather-free first steps pick the same probes the steps would have made.
+- **`out` is used as working storage** during the call when there are more than sixteen needles: an element holds the search's current position until its last step.
+
+Left untried: the probe loop unrolled; a prefetch of both possible next probes; two vectors in place of four for four to eight needles, and a padded vector for one to three, which no timed set reaches, so `compare` could not see them; sending few needles against a large array to a branchy search, which would win the judge's rows from 1,048,576 because the needles repeat, and lose to fresh needles.
+
+Found here and worth trying on ARM64: the first three steps of a few searches as compares with the seven elements their probes can be, picked by blends, in place of three dependent loads.

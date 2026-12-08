@@ -18,7 +18,9 @@ What the compiler does with the corrected `naive.c` (`clang -O3 -march=native`):
 - **Kept:** yes
 - **Notes:** with 1,000 queries: 3.1 ns per query against 1,024 sample points, 14 ns against 1,048,576, 58 ns against 16,777,216. With 64 queries against 16,777,216 sample points the kernel is slower than NumPy (0.75x): the judge repeats the same 64 queries, so NumPy's branches are learnt and its probes are in the cache (see the `searchsorted_f64` log).
 
-## Where it stands
+## Where it stood after attempt 1
+
+The state before attempts 2 to 4, kept as it was written; the section at the end of this log replaces it.
 
 Final `judge run`, locked, on `main` after the correction to the reference was merged (157,062 cases pass). The unlocked run it replaces read 4.57x over naive C and 6.96x over NumPy overall.
 
@@ -158,3 +160,56 @@ The kernel lost to the naive C at every size. The judge repeats the same 15 quer
 
 - **Kept:** yes
 - **Notes:** the last four queries of the chunked path keep the old tail; no timed set reaches them.
+
+## Where it stands
+
+Four attempts, all kept. Final `judge run --record`, locked, on 8 December 2026 at a load average of 2.2 (the processor otherwise idle; the judge flagged the run as noisy for the load average). The report is `results/interp_f64/x86_64-intel-r-core-tm-i5-14600kf.json`.
+
+`random, scalars=k15`:
+
+| n | kernel | naive C | speedup [95%] | NumPy | speedup [95%] |
+|---|---|---|---|---|---|
+| 16 | 35.5 ns | 50.0 ns | 1.41x [1.41 – 1.41] | 571.7 ns | 16.1x [16.07 – 16.10] |
+| 64 | 49.6 ns | 69.2 ns | 1.40x [1.40 – 1.40] | 605.3 ns | 12.2x [12.19 – 12.23] |
+| 256 | 64.7 ns | 85.9 ns | 1.33x [1.33 – 1.33] | 636.4 ns | 9.84x [9.83 – 9.85] |
+| 1,024 | 73.8 ns | 97.2 ns | 1.32x [1.32 – 1.32] | 648.4 ns | 8.79x [8.79 – 8.80] |
+| 4,096 | 86.8 ns | 113.5 ns | 1.31x [1.31 – 1.31] | 652.0 ns | 7.51x [7.50 – 7.51] |
+| 16,384 | 108.6 ns | 141.3 ns | 1.30x [1.30 – 1.30] | 686.5 ns | 6.32x [6.32 – 6.34] |
+| 65,536 | 134.4 ns | 178.7 ns | 1.33x [1.33 – 1.33] | 745.0 ns | 5.54x [5.54 – 5.56] |
+| 262,144 | 162.5 ns | 226.4 ns | 1.39x [1.39 – 1.40] | 786.6 ns | 4.84x [4.83 – 4.85] |
+| 1,048,576 | 217.0 ns | 236.9 ns | 1.09x [1.09 – 1.09] | 775.1 ns | 3.57x [3.57 – 3.57] |
+| 4,194,304 | 274.0 ns | 289.4 ns | 1.06x [1.05 – 1.06] | 802.0 ns | 2.93x [2.91 – 2.93] |
+| 16,777,216 | 355.9 ns | 371.3 ns | 1.04x [1.03 – 1.06] | 836.0 ns | 2.35x [2.33 – 2.39] |
+| overall | | | 1.26x [1.26 – 1.27] | | 6.21x [6.21 – 6.22] |
+
+`random`:
+
+| n | kernel | naive C | speedup [95%] | NumPy | speedup [95%] |
+|---|---|---|---|---|---|
+| 16 | 107.3 ns | 713.6 ns | 6.65x [6.56 – 6.75] | 1.3 us | 11.7x [11.65 – 11.75] |
+| 64 | 131.5 ns | 1.2 us | 9.26x [9.24 – 9.28] | 2.0 us | 14.9x [14.86 – 14.92] |
+| 256 | 158.4 ns | 543.8 ns | 3.43x [3.38 – 3.48] | 1.9 us | 12.1x [12.04 – 12.12] |
+| 1,024 | 172.9 ns | 428.2 ns | 2.48x [2.47 – 2.48] | 1.2 us | 6.78x [6.78 – 6.79] |
+| 4,096 | 188.0 ns | 490.9 ns | 2.61x [2.61 – 2.61] | 1.3 us | 6.83x [6.82 – 6.83] |
+| 16,384 | 245.6 ns | 640.8 ns | 2.61x [2.61 – 2.61] | 1.5 us | 6.30x [6.30 – 6.31] |
+| 65,536 | 314.7 ns | 830.3 ns | 2.64x [2.64 – 2.64] | 1.8 us | 5.62x [5.62 – 5.62] |
+| 262,144 | 392.3 ns | 1.0 us | 2.66x [2.66 – 2.66] | 2.0 us | 5.06x [5.05 – 5.06] |
+| 1,048,576 | 622.9 ns | 1.1 us | 1.78x [1.77 – 1.78] | 2.0 us | 3.20x [3.19 – 3.21] |
+| 4,194,304 | 1.0 us | 1.5 us | 1.51x [1.43 – 1.55] | 2.1 us | 2.10x [2.04 – 2.16] |
+| 16,777,216 | 2.7 us | 3.9 us | 1.44x [1.42 – 1.49] | 2.3 us | 0.83x [0.83 – 0.87] |
+| overall | | | 2.84x [2.82 – 2.85] | | 5.33x [5.31 – 5.35] |
+
+`random, scalars=many`: 9.47x [9.45 – 9.49] over the naive C, 11.4x [11.39 – 11.45] over NumPy (attempt 1: 8.02x and 9.63x); 11.7x over NumPy at 1,048,576. All three sets: 3.24x [3.23 – 3.24] over the naive C, 7.23x [7.22 – 7.24] over NumPy.
+
+With the output 16 bytes behind the queries (64 queries), against the same kernel with the output clear: 1.01x overall, 0.98x to 1.08x at every size, where attempt 1 read 0.90x. Nothing was aimed at it; the values phase of attempts 3 and 4 is shorter, which leaves less time for a store to `out` to be taken for a store to the queries.
+
+What holds it: the search, as in `searchsorted_f64`; the values cost two pair loads per array and query, the division, and one blend after it.
+
+**What differs from the ARM64 kernel for a caller.**
+
+- **The rounding of the last step** is the platform's NumPy's: two roundings here, one on ARM64. Results on the two architectures can differ in the last bit, as NumPy's own do.
+- **Few queries:** one to three are done one at a time, with no padded group; four to sixteen are four vectors in registers, the last starting at `queries - 4`. Seventeen and more go through the chunks.
+- **No limit of 2^32 sample points:** positions are 64-bit throughout.
+- **`out` is working storage during the call** when there are more than sixteen queries, and the sample points must hold no NaN, as on ARM64.
+
+Left untried: the last four queries of the chunked path still use four gathers and the old blends, since no timed set has a count there that is not a multiple of four; a padded vector for one to three queries, which no timed set reaches.
