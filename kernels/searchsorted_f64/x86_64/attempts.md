@@ -113,3 +113,42 @@ The candidates the design lists for this family (`docs/x86-64-design.md`):
 Left untried: the first two or three steps without a gather (their probes are one of two, then four, known elements); the probe loop unrolled; a prefetch of both possible next probes.
 
 Found here and worth trying on ARM64: nothing that carries over; the ARM64 kernel already chooses its group width by the size of `a`.
+
+## Few needles: the timed 15-needle set
+
+Issue 431 made the spec time 15 needles (`k15`). Before these attempts that call went through the general path: one chunk of three vectors whose positions live in `out`, then the last four needles again as one vector in registers, each searched to the end in turn. The `k15` table of `judge run` on the kernel as it stood after attempt 3 (locked, `main` at d888bcd):
+
+| n | kernel | naive C | speedup [95%] | NumPy | speedup [95%] |
+|---|---|---|---|---|---|
+| 16 | 30.0 ns | 47.4 ns | 1.58x [1.58 – 1.59] | 572.1 ns | 19.1x [19.09 – 19.11] |
+| 64 | 53.9 ns | 63.6 ns | 1.18x [1.18 – 1.18] | 598.7 ns | 11.1x [11.10 – 11.11] |
+| 256 | 68.1 ns | 77.1 ns | 1.13x [1.13 – 1.13] | 616.9 ns | 9.06x [9.05 – 9.07] |
+| 1,024 | 87.4 ns | 95.1 ns | 1.09x [1.09 – 1.09] | 629.1 ns | 7.20x [7.19 – 7.20] |
+| 4,096 | 116.6 ns | 115.2 ns | 0.99x [0.99 – 0.99] | 638.9 ns | 5.48x [5.48 – 5.48] |
+| 16,384 | 153.0 ns | 144.6 ns | 0.94x [0.94 – 0.95] | 688.4 ns | 4.50x [4.50 – 4.50] |
+| 65,536 | 196.0 ns | 184.0 ns | 0.94x [0.94 – 0.94] | 698.4 ns | 3.56x [3.56 – 3.56] |
+| 262,144 | 360.3 ns | 231.2 ns | 0.64x [0.64 – 0.64] | 741.5 ns | 2.06x [2.06 – 2.06] |
+| 1,048,576 | 326.1 ns | 260.7 ns | 0.80x [0.80 – 0.80] | 772.4 ns | 2.37x [2.37 – 2.37] |
+| 4,194,304 | 426.1 ns | 315.7 ns | 0.74x [0.74 – 0.74] | 832.4 ns | 1.95x [1.95 – 1.95] |
+| 16,777,216 | 544.3 ns | 383.0 ns | 0.70x [0.70 – 0.71] | 895.1 ns | 1.64x [1.64 – 1.65] |
+| overall | | | 0.95x [0.94 – 0.95] | | 4.59x [4.59 – 4.59] |
+
+The kernel lost to the naive C from 4,096 elements up. The judge's timing pool holds one input from that size (`_pool_size` in `judge/bench.py`), so the same 15 needles are searched every call, the naive C's branches are learnt, and a predicted branch lets its next probe load start before the compare is done: its step is bound by throughput. A branch-free step waits for its probe, about 26 cycles with a gather (gather, compare, mask, add), and the old path paid that chain twice, once for the chunk of twelve and once for the last four, and a further store and load per step for the twelve.
+
+## 4. Four to sixteen needles: four vectors in registers, searched together
+
+- **Idea:** one pass in place of two. Vector i holds the needles from `min(4i, needles - 4)`, so the four vectors cover any count from 4 to 16, and a count below 16 repeats some needles, whose answers are stored twice with the same value. Positions stay in registers (no store and load per step), the four gathers of a step are independent, and the chain is paid once. The first step is a broadcast, as in the chunked path. NaN needles go to `.Lfixnan` as before.
+- **check:** pass, 199,918 cases
+- **compare:** significantly faster, 1.190x [1.187 – 1.193]. The judge warned of a load average of 4.0: the one-minute figure was still falling from a job that had ended a minute before, and the processor was 94% idle at the start. `k15` 1.69x [1.68 – 1.70], from 1.48x at 1,048,576 to 1.85x at 16; the default and `many` sets 1.00x.
+
+  | n | old | new | speedup |
+  |---|---|---|---|
+  | 16 | 30.5 ns | 16.4 ns | 1.85x |
+  | 1,024 | 87.5 ns | 52.3 ns | 1.67x |
+  | 65,536 | 194.9 ns | 116.3 ns | 1.68x |
+  | 262,144 | 247.5 ns | 146.0 ns | 1.69x |
+  | 1,048,576 | 329.3 ns | 220.6 ns | 1.48x |
+  | 16,777,216 | 545.7 ns | 349.7 ns | 1.56x |
+
+- **Kept:** yes
+- **Notes:** at 1,024 elements, 52.3 ns is 11 steps of about 28 cycles, the gather chain. With the repeated needles the naive C is still faster from 262,144 up (231 ns there).

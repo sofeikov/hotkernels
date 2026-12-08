@@ -64,6 +64,8 @@
 # about 1.5x faster than 64 from a million elements up, and 1,024 is 10%
 # slower than 64 when a is in the second-level cache.
 .set LARGE_CHUNK_BYTES, 4096
+# Up to this many needles are searched in registers, four vectors at once.
+.set SMALL_MAX, 16
 
 # One step for the four searches in \lo against the needles in \key. A gather
 # clears its mask register, and it merges into its destination, which is
@@ -98,6 +100,8 @@ searchsorted_f64:
     jz      .Lreturn
     cmp     r8, 4
     jb      .Lfew
+    cmp     r8, SMALL_MAX
+    jbe     .Lsmall
     mov     [rsp - 8], rbx
     mov     eax, CHUNK_BYTES
     mov     r9d, LARGE_CHUNK_BYTES
@@ -195,6 +199,78 @@ searchsorted_f64:
     test    eax, eax
     jnz     .Lfixnan
 .Lreturn:
+    ret
+
+    # ---- Four to sixteen needles: four vectors in registers, searched
+    #      together. Vector i holds the needles from min(4i, needles - 4), so
+    #      a count below sixteen repeats some needles, and their answers are
+    #      stored twice with the same value.
+.Lsmall:
+    lea     r10, [r8 * 8 - 32]          # offset of the last vector
+    mov     eax, 32
+    cmp     r10, rax
+    cmovb   rax, r10
+    mov     r9d, 64
+    cmp     r10, r9
+    cmovb   r9, r10
+    mov     r11d, 96
+    cmp     r10, r11
+    cmovb   r11, r10
+    vmovupd ymm4, [rsi]
+    vmovupd ymm5, [rsi + rax]
+    vmovupd ymm6, [rsi + r9]
+    vmovupd ymm7, [rsi + r11]
+    mov     [rsp - 8], rax
+    mov     [rsp - 16], r9
+    mov     [rsp - 24], r11
+    vcmpunordpd ymm15, ymm4, ymm5
+    vcmpunordpd ymm14, ymm6, ymm7
+    vorpd   ymm15, ymm15, ymm14
+    vpxor   xmm0, xmm0, xmm0
+    vpxor   xmm1, xmm1, xmm1
+    vpxor   xmm2, xmm2, xmm2
+    vpxor   xmm3, xmm3, xmm3
+    mov     r9, rcx
+    test    r9, r9
+    jz      .Lsmallstore
+    # The first step: every search probes a[half - 1].
+    HALVE
+    vbroadcastsd ymm10, qword ptr [rax]
+    vcmpltpd ymm0, ymm10, ymm4
+    vcmpltpd ymm1, ymm10, ymm5
+    vcmpltpd ymm2, ymm10, ymm6
+    vcmpltpd ymm3, ymm10, ymm7
+    vpand   ymm0, ymm0, ymm8
+    vpand   ymm1, ymm1, ymm8
+    vpand   ymm2, ymm2, ymm8
+    vpand   ymm3, ymm3, ymm8
+    test    r9, r9
+    jz      .Lsmallstore
+.p2align 4
+.Lsmallstep:
+    HALVE
+    vpxor   xmm10, xmm10, xmm10
+    vpxor   xmm11, xmm11, xmm11
+    vpxor   xmm12, xmm12, xmm12
+    vpxor   xmm13, xmm13, xmm13
+    PROBE   ymm0, ymm4, ymm10
+    PROBE   ymm1, ymm5, ymm11
+    PROBE   ymm2, ymm6, ymm12
+    PROBE   ymm3, ymm7, ymm13
+    test    r9, r9
+    jnz     .Lsmallstep
+.Lsmallstore:
+    mov     rax, [rsp - 8]
+    mov     r9, [rsp - 16]
+    mov     r11, [rsp - 24]
+    vmovdqu [rdx], ymm0
+    vmovdqu [rdx + rax], ymm1
+    vmovdqu [rdx + r9], ymm2
+    vmovdqu [rdx + r11], ymm3
+    vmovmskpd eax, ymm15
+    vzeroupper
+    test    eax, eax
+    jnz     .Lfixnan
     ret
 
     # ---- One to three needles, one search at a time. No 256-bit register is
