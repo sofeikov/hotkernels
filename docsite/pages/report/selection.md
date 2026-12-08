@@ -167,6 +167,8 @@ The kernel picks its batch by the size of the array: sixteen needles at a time b
 
 **`interp`** runs the same search and then the interpolation arithmetic for two queries per vector, with a real division and a fused multiply-add, which is what NumPy's own build uses. Bit-identical interpolation has many special cases (a query exactly on a sample point, a NaN, infinities). The kernel does not handle them in the fast path: it computes the general formula for everyone, and any group whose result contains a NaN is redone by a line-by-line copy of the reference.
 
+**Queries in order** need no search at all. Resampling a signal onto a grid passes `x` sorted, and then each query's interval is the previous query's or one a little further on. With at least three queries per sample point and the first five in order, the kernel walks `xp` instead: it keeps the interval of the previous query and moves it forward while the next sample point is not above the query. A query that falls below its interval, or a NaN, means `x` was not in order after all, and the rest of the call goes back to the search. From five queries per point, four queries that all lie in one interval are interpolated together, with that interval's slope computed once and no division or gather per query. NumPy has a fast case for sorted queries too: it starts each search from the previous query's interval. With 20,000 queries in order the kernel is 6.2x to 7.1x faster than NumPy from 16 to 1,024 sample points on the Apple M1 Pro, where it was 1.6x before, and with a million against 52,428 points, from Python, 2.8x where it was 1.1x.
+
 **What it achieves.**
 
 | Kernel | Over naive C, all sizes | at 1,048,576 | at 16,777,216 | Over NumPy at 1M |
