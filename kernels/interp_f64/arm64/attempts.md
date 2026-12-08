@@ -334,3 +334,39 @@ Not tried, and why:
   bases, the step, the pass count, the probe pointer, a scratch, the group,
   out, the last group, xp, fp and n). Moving state to vector registers, as
   the group paths do, is what those paths already are.
+
+## 13. Attempts 9 to 12, judged on the timed 15-query set
+
+- **Idea:** the kernel of attempts 9 to 12 unchanged, judged now that the
+  spec times 15 queries (`k15`,
+  [issue 65](https://github.com/sofeikov/kernel-arena/issues/65)), which takes
+  the few-query path at every size from 16. Locked, on `main` at 38a5f558,
+  Apple M1 Pro, one-minute load 4.7 at the start and 4.1 at the end (the
+  machine is shared; the threshold for this run was 8).
+- **check:** pass, 216,666 cases. The drawn query counts now include 2 to 14,
+  so the four-lane path and the padded group of eight are run by the judge
+  (issue 67's concern).
+- **compare:** significantly faster, 1.116x [1.093 – 1.140]. Default set
+  (64 queries) and `many` unchanged, 1.00x at every size. `k15`, overall
+  1.39x [1.30 – 1.48]:
+
+  | n | old | new | speedup |
+  |---|---|---|---|
+  | 16 | 81.1 ns | 52.3 ns | 1.55x |
+  | 64 | 108.7 ns | 67.8 ns | 1.81x [1.28 – 2.58] |
+  | 1,024 | 153.3 ns | 96.4 ns | 1.59x |
+  | 16,384 | 201.1 ns | 124.1 ns | 1.62x |
+  | 65,536 | 216.5 ns | 165.6 ns | 1.32x |
+  | 262,144 | 241.9 ns | 214.3 ns | 1.12x |
+  | 1,048,576 | 263.9 ns | 284.2 ns | 0.95x [0.89 – 1.00] n.s. |
+  | 4,194,304 | 492.0 ns | 316.5 ns | 1.50x [1.01 – 2.23] |
+  | 16,777,216 | 325.8 ns | 372.9 ns | 0.99x [0.65 – 1.51] n.s. |
+
+- **Kept:** yes
+- **Notes:** as in `searchsorted_f64` (its attempt 15), the judge's gain is
+  smaller than the local harness's (5.4x to 8.2x for 15 queries) and gone from
+  1,048,576 points: at those sizes the timing pool holds one input, so every
+  call interpolates the same 15 queries and the branchy `Lslow` has its
+  branches predicted and its probes cached, about 22 ns a query at
+  16,777,216. The intervals there are wide at this load. With fresh queries
+  every call the harness measured 3.3x to 5.4x at those sizes.
