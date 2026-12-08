@@ -12,10 +12,10 @@ QUERIES = 64
 # Queries in the second timed set: several groups and a leftover in both
 # paths (1,000 leaves 8 over groups of 16 and 40 over 64).
 MANY_QUERIES = 1000
-# Queries in the third timed set: fewer than the narrowest group, sixteen.
-# Both group paths need a full group, so on arm64 a call with 15 queries is
-# done one query at a time (Lslow) at every size of the sweep, and the two sets
-# above never reach that path. On x86-64 it is three vectors of four and the
+# Queries in the third timed set: fewer than the narrowest group of the main
+# paths, sixteen, so the two sets above never reach the path that takes them.
+# On arm64 that path handles eight queries at once and covers the seven left
+# over by redoing the last eight; on x86-64 it is three vectors of four and the
 # last four again. 15 is the most queries that path takes, so it is the count
 # where a faster way of handling a few queries shows most.
 FEW_QUERIES = 15
@@ -33,10 +33,18 @@ FEW_QUERIES = 15
 ORDERED_QUERIES = 20000
 # The kernel handles 16 or 64 queries at once and covers leftovers by redoing
 # the last full group, so the counts either side of each width are the ones
-# that matter. Set name -> number of queries. 15 is the timed set "k15"
-# below.
+# that matter. Below sixteen a group is narrower. On arm64 two to four queries
+# have a copy of their own, four lanes wide, and five to seven a group of
+# eight; a group of fewer is padded by repeating the last query and only the
+# real results are stored. On x86-64 it is vectors of four, with three or
+# fewer done one at a time. Every count from 2 to 7 is checked, so each lane
+# count of a padded group and a single vector of four is called (16 calls whole
+# groups of eight); a store to the wrong lane in one of them is invisible
+# otherwise. They are checked, not timed. Set name -> number of queries. 15 is
+# the timed set "k15" below.
 BOUNDARY_QUERIES = {
     "none": 0, "one": 1,
+    "k2": 2, "k3": 3, "k4": 4, "k5": 5, "k6": 6, "k7": 7,
     "k16": 16, "k17": 17,
     "k63": 63, "k65": 65,
 }

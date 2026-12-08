@@ -15,19 +15,28 @@ NEEDLES = 64
 # Needles in the second timed set: several groups and a leftover in every
 # path (1,000 leaves 8 over groups of 16, 40 over 64 and 104 over 128).
 MANY_NEEDLES = 1000
-# Needles in the third timed set: fewer than the narrowest group, sixteen.
-# Every path needs a full group, so on arm64 a call with 15 needles is done one
-# needle at a time (Lsmall) at every size of the sweep, and the two sets above
-# never reach that path. On x86-64 it is three vectors of four and the last
-# four again. 15 is the most needles that path takes, so it is the count where
-# a faster way of searching a few needles shows most.
+# Needles in the third timed set: fewer than the narrowest group of the main
+# paths, sixteen, so the two sets above never reach the path that takes them.
+# On x86-64 that is three vectors of four and the last four again. On arm64
+# it is the narrow path described in the kernel's header: one needle at a
+# time, or eight at once with the seven left over covered by redoing the last
+# eight, as in searchsorted_f64. 15 is the most needles that path takes, so it
+# is the count where a faster way of searching a few needles shows most.
 FEW_NEEDLES = 15
 # The kernel searches for 16, 64 or 128 needles at once and handles leftovers
 # by redoing the last full group, so the counts either side of each width are
-# the ones that matter. Set name -> number of needles. 15 is the timed set
-# "k15" below.
+# the ones that matter. Below sixteen a group is narrower: vectors of four on
+# x86-64, with three or fewer done one at a time; on arm64 a group of eight
+# where the kernel searches several needles at once, as searchsorted_f64
+# does, a group of fewer padded by repeating the last needle with only the
+# real results stored. Every count from 2 to 7 is checked, so each lane count
+# of a padded group and a single vector of four is called (16 calls whole
+# groups of eight); a store to the wrong lane in one of them is invisible
+# otherwise. They are checked, not timed. Set name -> number of needles. 15 is
+# the timed set "k15" below.
 BOUNDARY_NEEDLES = {
     "none": 0, "one": 1,
+    "k2": 2, "k3": 3, "k4": 4, "k5": 5, "k6": 6, "k7": 7,
     "k16": 16, "k17": 17,
     "k63": 63, "k65": 65,
     "k127": 127, "k128": 128, "k129": 129,
