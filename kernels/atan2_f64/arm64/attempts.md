@@ -50,6 +50,14 @@ The kernel must give the bits of macOS's C library `atan2`, which NumPy's loop c
 - **compare:** significantly faster, 1.007x [1.005 – 1.008]. Load 26 to 46.
 - **Kept:** yes
 
+## 7. The rotations' multiply-adds as adds
+
+- **Idea:** where a rotation applies, `u k` and `v k` are exact and are `u`'s and `v`'s bits less `sh` times 2^52 (`v >= u k >= 2^-514` there, so `v k` is normal too). Each of the library's `fma` with `k` is then the `fadd` or `fsub` of that exact product, which rounds once as the `fma` does: `u' = u + (v k)_m`, `e = (u - u') + (v k)_m`, `v = v - (u k)_m`. Where the step does not apply the masked products are +0, as `v_m` and `u_m` were. No `mov` of `u` before the `fma`, and no `k` constants; the same 241 instructions.
+- **check:** pass, 62,419 cases.
+- **compare:** significantly faster, 1.004x [1.003 – 1.005]. Load 51 to 105.
+- **Kept:** yes
+- **Notes:** a fraction of a percent; the loop is now close to the vector units' throughput, about 58 cycles of 232 vector instructions for four elements at four a cycle, against about 68 measured.
+
 ## What to try next
 
 - **Two vectors per iteration.** One iteration is a long chain: two divisions, the double-double polynomial, the final sums. Interleaving two independent vectors would let one's divisions overlap the other's polynomial. This is what would make the kernel faster than the library on data whose branches the library predicts, such as `particle_filter`'s bearings, where both take about 7 ns an element.
