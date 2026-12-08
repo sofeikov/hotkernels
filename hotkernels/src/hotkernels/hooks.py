@@ -103,6 +103,40 @@ PROBE_COMPARE_SPECIALS = (
 )
 PROBE_COMPARE_NUMBER = 0.5
 
+# The operation of the float64 arctan2 loop. Like the remainder loop, the
+# binding does not count the calls it leaves to NumPy: every float64 arctan2
+# reaches the hook.
+ATAN2 = "arctan2"
+# Why the arctan2 loop is not installed on another architecture.
+ATAN2_ARM64_ONLY = "ARM64 only: see docs/atan2-design.md"
+# Points of the arctan2 probe: atan2_f64 reproduces one C library's atan2, so
+# this probe is what decides whether the hook may stay. Its pairs come in
+# blocks of PROBE_ATAN2_BLOCK, drawn with PROBE_ATAN2_SEED.
+PROBE_ATAN2_BLOCK = 1024
+PROBE_ATAN2_SEED = 221
+# Ratios of y to x at which the library's atan2 changes path, and how many
+# units in the last place either side of them the probe goes: a tie, the
+# rotations by atan(1/2), atan(1/4) and atan(1/8) and their reciprocals, and
+# ratios that rotate onto one of those (docs/atan2-design.md).
+PROBE_ATAN2_RATIOS = (1.0, 0.5, 0.25, 0.125, 2.0, 4.0, 8.0, 6.0 / 7.0, 0.75, 0.4, 1.0 / 3.0)
+PROBE_ATAN2_ULPS = 4
+# Powers of two the probe's magnitudes are drawn between: ordinary ones, and
+# those past the bounds of the kernel's vector path, 2^-511 and 2^512, where
+# the library scales its operands. No ratio is under 2^-1000, so that no
+# result is a denormal: the probe raises no floating-point flag, whatever
+# np.errstate says.
+PROBE_ATAN2_SPREAD = (-200, 200)
+PROBE_ATAN2_LARGE = (505, 1000)
+PROBE_ATAN2_SMALL = (-1000, -505)
+# Values every block of special points pairs with each other: zeros of both
+# signs, the infinities, a quiet NaN with a payload and the sign bit set
+# (atan2 returns y + x for a NaN, which keeps one of the operands), and
+# ordinary numbers of both signs, as bit patterns of float64.
+PROBE_ATAN2_SPECIALS = (
+    0x0000000000000000, 0x8000000000000000, 0x7FF0000000000000, 0xFFF0000000000000,
+    0xFFF8000000001234, 0x7FF8000000000000, 0x3FF0000000000000, 0xBFF8000000000000,
+)
+
 # Element count of a probe array. Large enough for every size threshold in
 # the binding, small enough that install() stays fast.
 PROBE_N = 1000
@@ -526,6 +560,78 @@ def _remainder() -> list[np.ndarray]:
     """
     x = (np.arange(PROBE_N, dtype=np.float64) - PROBE_N // 2) * PROBE_REMAINDER_STEP
     return [x % divisor for divisor in PROBE_REMAINDER_DIVISORS]
+
+
+def _atan2_spread(rng: np.random.Generator, bounds: tuple[int, int], count: int) -> np.ndarray:
+    """Return values of either sign whose exponents are drawn between two powers of two.
+
+    Args:
+        rng: The generator to draw with.
+        bounds: The smallest and largest power of two of a magnitude.
+        count: Number of values.
+
+    Returns:
+        A float64 array of `count` values.
+    """
+    signs = rng.choice([-1.0, 1.0], count)
+    return np.ldexp(signs * rng.uniform(0.5, 1.0, count), rng.integers(bounds[0], bounds[1] + 1, count))
+
+
+def _atan2_operands() -> tuple[np.ndarray, np.ndarray]:
+    """Return the points (x, y) the arctan2 probe takes, as arrays y and x.
+
+    One block of PROBE_ATAN2_BLOCK pairs for each of: standard normal values,
+    the commonest input and the one on which C libraries' atan2 disagree most;
+    y a few units in the last place from x times each of PROBE_ATAN2_RATIOS,
+    where the algorithm changes path; magnitudes spread over 2^-200 to 2^200;
+    small whole numbers, the gradients of an image, with zeros and ties;
+    magnitudes above 2^505 and below 2^-505, either side of the kernel's
+    bounds; and every pair of PROBE_ATAN2_SPECIALS, repeated, in order. The
+    normal block comes first, on its own, so that the kernel computes it on
+    its vector path; the other blocks but the specials are shuffled together,
+    so that it meets them beside each other too.
+
+    Returns:
+        (y, x): float64 arrays of equal length.
+    """
+    rng = np.random.default_rng(PROBE_ATAN2_SEED)
+    k = PROBE_ATAN2_BLOCK
+    normal = (rng.standard_normal(k), rng.standard_normal(k))
+    base = _atan2_spread(rng, (-20, 20), k)
+    near = base * rng.choice(PROBE_ATAN2_RATIOS, k)
+    near = (near.view(np.int64) + rng.integers(-PROBE_ATAN2_ULPS, PROBE_ATAN2_ULPS + 1, k)).view(np.float64)
+    ratios = (near * rng.choice([-1.0, 1.0], k), base)
+    spread = (_atan2_spread(rng, PROBE_ATAN2_SPREAD, k), _atan2_spread(rng, PROBE_ATAN2_SPREAD, k))
+    whole = (rng.integers(-4, 5, k).astype(np.float64), rng.integers(-4, 5, k).astype(np.float64))
+    large = (_atan2_spread(rng, PROBE_ATAN2_LARGE, k), _atan2_spread(rng, PROBE_ATAN2_LARGE, k))
+    small = (_atan2_spread(rng, PROBE_ATAN2_SMALL, k), _atan2_spread(rng, PROBE_ATAN2_SMALL, k))
+    mixed = (_atan2_spread(rng, PROBE_ATAN2_LARGE, k), _atan2_spread(rng, PROBE_ATAN2_SPREAD, k))
+    blocks = (ratios, spread, whole, large, small, mixed)
+    order = rng.permutation(len(blocks) * k)
+    specials = np.array(PROBE_ATAN2_SPECIALS, dtype=np.uint64).view(np.float64)
+    special_y = np.repeat(specials, len(specials))
+    special_x = np.tile(specials, len(specials))
+    y = np.concatenate([normal[0], np.concatenate([b[0] for b in blocks])[order], special_y])
+    x = np.concatenate([normal[1], np.concatenate([b[1] for b in blocks])[order], special_x])
+    return y, x
+
+
+def _arctan2() -> list[np.ndarray]:
+    """Probe the float64 arctan2 loop: np.arctan2(y, x) on the points of `_atan2_operands`, strided, and in place.
+
+    The kernel computes one C library's atan2 and NumPy calls whatever C
+    library it runs beside, so this probe is what decides whether the hook
+    may stay: install() compares its results, NaN payloads included, with
+    those of NumPy's own loop. The strided call and the call with a number
+    for x reach the hook's gathering path, which the contiguous calls do not.
+
+    Returns:
+        The results of `np.arctan2(y, x)`, of every other element of y
+        against the elements of x between them, of y reversed against 1.0,
+        and of `np.arctan2(y, x, out=y)`, in that order.
+    """
+    y, x = _atan2_operands()
+    return [np.arctan2(y, x), np.arctan2(y[::2], x[1::2]), np.arctan2(y[::-1], 1.0), np.arctan2(y, x, out=y)]
 
 
 def _clip_i64_with(clip: Callable[[np.ndarray, int, int], np.ndarray]) -> np.ndarray:
@@ -1724,6 +1830,7 @@ HOOKS: tuple[Hook, ...] = (
           for name in COMPARE_OPERATORS),
     ) if ON_ARM64 else ()),
     *((Hook("loop.remainder.f64", INNER_LOOP, (Probe("remainder_f64", _remainder),)),) if HAS_REMAINDER_LOOP else ()),
+    *((Hook("loop.arctan2.f64", INNER_LOOP, (Probe("atan2_f64", _arctan2),)),) if ON_ARM64 else ()),
     Hook("function.argmax", FUNCTION, (
         Probe("argmax_f32", partial(_argext_function, np.float32, np.argmax, 1.0)),
         Probe("argmax_f64", partial(_argext_function, np.float64, np.argmax, 1.0)),
@@ -2078,6 +2185,10 @@ KERNELS: tuple[KernelInfo, ...] = (
     # inverse kernel runs as well when the inverse is asked for.
     KernelInfo("unique_counts_i64", "  counts, inverse", "int64", "unique", ("function.unique",)),
     KernelInfo("unique_inverse_i64", "  return_inverse", "int64", "unique", ("function.unique",)),
+    # The C library's atan2 as macOS computes it, on ARM64; install() keeps it
+    # only where the C library gives the same bits (docs/atan2-design.md).
+    KernelInfo("atan2_f64", "np.arctan2", "float64", ATAN2, ("loop.arctan2.f64",),
+               unbound_reason=None if ON_ARM64 else ATAN2_ARM64_ONLY),
     # The stable kinds only: kind='stable', kind='mergesort' and stable=True.
     KernelInfo("argsort_f64", "np.argsort, stable", "float64", "argsort", ("method.argsort",)),
     KernelInfo("argsort_i64", "np.argsort, stable", "int64", "argsort", ("method.argsort",)),

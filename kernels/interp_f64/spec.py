@@ -19,6 +19,18 @@ MANY_QUERIES = 1000
 # last four again. 15 is the most queries that path takes, so it is the count
 # where a faster way of handling a few queries shows most.
 FEW_QUERIES = 15
+# Queries in the fourth timed set, which times them in order (the `asc`
+# class): a signal resampled onto a grid, or a gap in one filled, passes
+# increasing positions. NumPy then starts each search from the previous
+# query's interval, and is fast. Twenty queries per sample point at 1,024
+# points, the ratio of a million queries against 50,000 points (issue #237);
+# the sweep of sample points takes it from 1,250 per point down to one per
+# 839 (16 to 16,777,216 points). The class sorts the random queries, so they
+# follow the sample points' own distribution: about as many in each interval.
+# Kept to tens of thousands: the set is checked like any other, and each
+# of its cases builds and interpolates this many queries. Not a whole number
+# of groups of 64, so the leftover path is timed in order too.
+ORDERED_QUERIES = 20000
 # The kernel handles 16 or 64 queries at once and covers leftovers by redoing
 # the last full group, so the counts either side of each width are the ones
 # that matter. Set name -> number of queries. 15 is the timed set "k15"
@@ -105,6 +117,7 @@ KERNEL = Kernel(
     large_checks=True,
     scalar_sets=[ScalarSet(name, {"queries": count}) for name, count in BOUNDARY_QUERIES.items()]
     + [ScalarSet("k15", {"queries": FEW_QUERIES}, timed=True),
-       ScalarSet("many", {"queries": MANY_QUERIES}, timed=True)],
+       ScalarSet("many", {"queries": MANY_QUERIES}, timed=True),
+       ScalarSet("ordered", {"queries": ORDERED_QUERIES}, timed=True, timed_classes={"x": "asc"})],
     draw_scalars=draw_scalars,
 )

@@ -820,6 +820,26 @@ def _modulo_unit(x: np.ndarray) -> np.ndarray:
     return x % UNIT
 
 
+# The kernel of float64 `np.arctan2(y, x)`, where its loop is built: ARM64.
+ATAN2_F64 = "atan2_f64" if ON_ARM64 else None
+
+
+def _gradients(n: int) -> tuple:
+    """Build n pairs of gradients of an 8-bit image scaled to [0, 1], as skimage's hog takes the angle of."""
+    rng = _rng(n)
+    return (rng.integers(-255, 256, n) / 255.0, rng.integers(-255, 256, n) / 255.0)
+
+
+# Columns of the particle matrix in a particle filter: x, y, and two velocities.
+PARTICLE_COLUMNS = 4
+
+
+def _particle_columns(n: int) -> tuple:
+    """Build the second and first columns of an n by PARTICLE_COLUMNS float64 matrix, each a step of 32 bytes."""
+    m = _rng(n).standard_normal((n, PARTICLE_COLUMNS))
+    return m[:, 1], m[:, 0]
+
+
 def _set_element(x: np.ndarray) -> None:
     """Run `x[3] = 1.0`."""
     x[3] = 1.0
@@ -941,6 +961,10 @@ TAKEN: tuple[Timed, ...] = (
     Timed("compare", "x == y", "float64", _two_floats, _equal, EQUAL_F64, sizes=COMPARE_SIZES),
     Timed("remainder", "x % 180.0", "float64", _spread_floats, _modulo_degrees, REMAINDER_F64),
     Timed("remainder", "x % 1.0", "float64", _spread_floats, _modulo_unit, REMAINDER_F64),
+    Timed("arctan2", "np.arctan2(y, x)", "float64", _two_floats, np.arctan2, ATAN2_F64),
+    Timed("arctan2", "np.arctan2(y, x)", "float64, image gradients", _gradients, np.arctan2, ATAN2_F64),
+    Timed("arctan2", "np.arctan2(m[:, 1], m[:, 0])", "float64, columns of a matrix", _particle_columns, np.arctan2,
+          ATAN2_F64),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
     Timed("nanargmax", "np.nanargmax(x)", "float64", partial(_floats, np.float64), np.nanargmax, "nanargmax_f64",
           sizes=NANARGMAX_SIZES),
