@@ -398,13 +398,14 @@ in each `csel` (`a[i] <= key`), and its spec has the same two timed sets.
 - **Kept:** yes
 - **Notes:** the judge's gain is smaller than the local harness's (3.4x to
   10x for 15 needles), and from 1,048,576 elements it is a loss where the
-  harness showed 3.4x to 6.1x. The difference is the input: from that size
-  the judge's timing pool holds one input (`_pool_size` in `judge/bench.py`),
-  so every call searches the same 15 needles. The branchy search then has
-  its 360 or so branches predicted and its probes' cache lines warm, about
-  22 ns a needle at 16,777,216, where a fresh needle there costs about
-  580 ns (attempt 12's table). The branchless search waits for each probe
-  whatever the predictor knows. The harness, with fresh needles every call,
-  is closer to a caller that searches new values each time; sending 2 to 15
-  needles against a large array back to the branchy search would win the
-  judge's rows and lose that caller's, so it was not tried.
+  harness showed 3.4x to 6.1x. The inputs differ: from 4,096 elements the
+  judge's timing pool holds one input (`_pool_size` in `judge/bench.py`:
+  4,096 elements in all), so every call searches the same 15 needles, and
+  the branchy search's branches can be learnt and its probes' cache lines
+  stay warm: about 22 ns a needle at 16,777,216, where a fresh needle there
+  costs about 580 ns (attempt 12's table). The harness gives fresh needles
+  every call. Why the repeated needles favour the branchy search only from
+  1,048,576, and not from 4,096 where they repeat as well, was not looked
+  into. A caller that searches new values each time is the harness's case,
+  so sending 2 to 15 needles against a large array back to the branchy
+  search, which would win the judge's rows from 1,048,576, was not tried.

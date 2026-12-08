@@ -365,8 +365,9 @@ Not tried, and why:
 - **Kept:** yes
 - **Notes:** as in `searchsorted_f64` (its attempt 15), the judge's gain is
   smaller than the local harness's (5.4x to 8.2x for 15 queries) and gone from
-  1,048,576 points: at those sizes the timing pool holds one input, so every
-  call interpolates the same 15 queries and the branchy `Lslow` has its
-  branches predicted and its probes cached, about 22 ns a query at
-  16,777,216. The intervals there are wide at this load. With fresh queries
-  every call the harness measured 3.3x to 5.4x at those sizes.
+  1,048,576 points, where the intervals are also wide at this load. From
+  4,096 points the timing pool holds one input, so every call interpolates
+  the same 15 queries, which lets the branchy `Lslow` learn its branches and
+  keep its probes cached (about 22 ns a query at 16,777,216); the harness
+  gives fresh queries every call and measured 3.3x to 5.4x from 1,048,576.
+  Why the gap closes only from 1,048,576 was not looked into.
