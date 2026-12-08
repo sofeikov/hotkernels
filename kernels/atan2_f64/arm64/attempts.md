@@ -1,8 +1,8 @@
 # atan2_f64 attempts (arm64)
 
-All runs on an Apple M1 Pro (performance cores), macOS 27.2.1, with `--unlocked`, since the kernel is new. The machine was busy: the one-minute load average was 23 to 40 during the timings, so the intervals below are tighter than the machine's state deserves.
+All runs on an Apple M1 Pro (performance cores), macOS 27.2.1; attempt 1 with `--unlocked`, since the kernel was new, the later ones locked. The machine was busy: the one-minute load average during each timing is given with it, and the intervals are tighter than the machine's state deserves.
 
-The kernel must give the bits of macOS's C library `atan2`, which NumPy's loop calls, so it is the library's algorithm, read from its instructions, computed on two elements at a time (`docs/atan2-design.md`). Its time is 6.2 to 6.5 ns an element at every size and on every kind of data. The library's ranges from about 6 ns, where its branches are predicted (the same few points timed over and over, or points all in one direction), to 25 ns on random points.
+The kernel must give the bits of macOS's C library `atan2`, which NumPy's loop calls, so it is the library's algorithm, read from its instructions, computed on two elements at a time (`docs/atan2-design.md`). Its time is 5.2 to 5.4 ns an element at every size and on every kind of data since attempt 7, 6.2 to 6.5 before attempt 2. The library's ranges from about 6 ns, where its branches are predicted (the same few points timed over and over, or points all in one direction), to 25 ns on random points.
 
 ## 1. Baseline: the library's steps for both lanes, masked; a scalar transcription for the rest
 
@@ -60,5 +60,8 @@ The kernel must give the bits of macOS's C library `atan2`, which NumPy's loop c
 
 ## What to try next
 
-- **Two vectors per iteration.** One iteration is a long chain: two divisions, the double-double polynomial, the final sums. Interleaving two independent vectors would let one's divisions overlap the other's polynomial. This is what would make the kernel faster than the library on data whose branches the library predicts, such as `particle_filter`'s bearings, where both take about 7 ns an element.
-- **Fewer reloads.** `Q0`, `Q1`, `R0`, `R1` and `C1 lo` are loaded in every iteration because the loop has no free register for them; with two vectors per iteration the pressure is worse, so the polynomial's order of operations, which must stay the library's, decides what can be kept.
+The run that made attempts 2 to 7 (issue 438) ended at 1.19x [1.191 – 1.195] over attempt 1 by `compare` against `main`, at load 17 to 57, with the last attempts each worth under 1%. What is left:
+
+- **Fewer vector instructions.** The loop is near the vector units' throughput (232 vector instructions, about 58 cycles of the 68 measured for four elements), so only fewer instructions would help much. The candidates are small: `fneg` and `fmla` for `t p - tp` (two, where the library has one `fnmsub`, which has no vector form), the three masks of each rotation, the two instructions that put `y`'s sign on the result.
+- **Three vectors per iteration.** Two vectors peak at 24 registers; a third would need about 35, so it would need constants or intermediate values moved through memory, and the loop is no longer bound by latency alone.
+- **Not worth repeating:** starting B a few instructions behind A (attempt 5, slower).

@@ -4,7 +4,7 @@ This answers [issue 221](https://github.com/sofeikov/hotkernels/issues/221) on A
 
 The kernel `atan2_f64` computes the `atan2` of macOS's C library, operation for operation, on two elements per instruction, and raises the same floating-point flags. A binding loop replaces NumPy's inner loop of `arctan2` on float64 with it, on ARM64 only, and `install()` keeps that loop only after comparing it with NumPy's own on the machine.
 
-On an Apple M1 Pro the kernel takes 6.5 ns an element whatever the data, against 25 ns for the library on random points and 20 ns on the gradients of an image: about 4.1x and 3.3x faster than NumPy at a million elements (judge), and 4.1x to 4.2x from Python. `skimage_pipeline` spends 27 ms in `np.arctan2` instead of 108 ms, about 7% of the run. `particle_filter` gains nothing: its points all lie in one direction, the library's branches are predicted, and the library takes 7 ns an element there, as fast as the kernel ([Speed](#speed)).
+On an Apple M1 Pro the kernel takes 5.2 to 5.4 ns an element whatever the data, against 26 ns for the library on random points and 20 ns on the gradients of an image: about 4.9x and 3.9x faster than NumPy at a million elements (judge), and 4.9x to 5.0x from Python. `skimage_pipeline` spends 27 ms in `np.arctan2` instead of 108 ms, about 7% of the run. `particle_filter` gains little: its points all lie in one direction, the library's branches are predicted and it takes 7 ns an element there, against about 6 for the kernel with the gather of a column, so the run's 71 ms of `np.arctan2` become 61 ([Speed](#speed)).
 
 ## What NumPy computes
 
@@ -76,9 +76,20 @@ NumPy reports four flags: invalid, divide by zero, overflow and underflow. The k
 
 So the binding needs no second pass over a call that raised a flag, unlike the `hypot` kernel of [#158](https://github.com/sofeikov/hotkernels/pull/158), whose x86-64 path raised one the library did not. NumPy turns the kernel's flags into warnings as it would the library's.
 
+### Two vectors per iteration
+
+One vector's computation is some 120 instructions that mostly wait on one another, two divisions among them, and on its own it leaves the vector units idle while it waits. The main loop therefore takes two independent vectors, four elements, per iteration, each instruction of one beside the same instruction of the other, so that two chains are in flight at once ([issue 438](https://github.com/sofeikov/hotkernels/issues/438)). It differs from one vector's loop in four ways, none of which changes a result:
+
+- **Registers.** Two vectors need twice the registers, so the loop keeps only 1.0 in a register and loads every other constant in the iteration that uses it, once for both vectors; loads go to the load units, which the loop leaves mostly idle. `y`'s sign is not carried through the iteration: `y` is loaded again before the store, and its sign bit is inserted into the result, whose sign bit is clear since the result for `|y|` lies in [+0, pi]. A script interleaves the two vectors and allocates the registers: 24 at the peak, of `v0` to `v31`, for 241 instructions.
+- **The rotations on the bits.** `k` is 2^-1, 2^-2 or 2^-3, and where a rotation applies `u` is normal and `v >= u k >= 2^-514`, so `u k` and `v k` are exact, and are `u`'s and `v`'s bits less 1, 2 or 3 times 2^52. The test `v >= u k` is then an integer comparison on the bits, and each of the library's multiply-adds with `k` is an addition of the exact product, which rounds once as the multiply-add does: `u' = u + (v k)_m`, `e = (u - u') + (v k)_m`, `v = v - (u k)_m`, with the products masked to +0 where the step does not apply.
+- **Fewer operations before the rotations.** `hi` and `lo` start as `pi`'s halves masked by `x`'s sign. The tie is a floating-point comparison of `|y|` and `|x|`, false for a NaN, so a NaN can no longer hide behind a tie and needs no test of its own: it makes `u` a NaN, whose bits are outside the range the vector path takes. That comparison raises invalid only for a signalling NaN, as `fmax` beside it does, and the iteration then goes to the scalar routine, which raises the library's flags.
+- **One test for both vectors.** A lane the vector path does not cover sends all four elements to the scalar routine.
+
+The last two or three elements go through the one-vector loop of the first version, the last of an odd `n` to the scalar routine.
+
 ### Registers and constants
 
-Fourteen constants stay in registers across the loop, in `v8` to `v15` and `v18` to `v23`; `d8` to `d15` are saved on the stack on entry and restored before the tail, since the loop needs every vector register. Pairs of constants used by one multiply-add each (`pi`, `pi/2`, `pi/4`, the three `atan(k)`, the three `k` and `C1_hi`, `C2`) sit in the two halves of one register and are used by element. The polynomial's `Q0`, `Q1`, `R0`, `R1` and `C1_lo` are loaded from memory in every iteration, into the registers their sums accumulate into.
+In the one-vector loop, which the main loop leaves the last two or three elements, fourteen constants stay in registers, in `v8` to `v15` and `v18` to `v23`; `d8` to `d15` are saved on the stack on entry and restored before the tail, since that loop needs every vector register. Pairs of constants used by one multiply-add each (`pi`, `pi/2`, `pi/4`, the three `atan(k)`, the three `k` and `C1_hi`, `C2`) sit in the two halves of one register and are used by element. The polynomial's `Q0`, `Q1`, `R0`, `R1` and `C1_lo` are loaded from memory in every iteration, into the registers their sums accumulate into.
 
 ## How it was checked
 
@@ -123,22 +134,22 @@ Decision 1 of the second shortlist settled `np.hypot` as not built, for three re
 
 ## Speed
 
-Measured on an Apple M1 Pro with other work running: the one-minute load average was 23 to 40 throughout, after it had stayed above 40 for hours. The intervals of `judge run` are narrow; the figures from Python are rough.
+Measured on an Apple M1 Pro with other work running: the one-minute load average was 17 to 84 during these timings. The intervals of `judge run` are narrow; the figures from Python are rough.
 
 **`judge run`**, the kernel against the naive C loop, which calls the library, and against `np.arctan2`:
 
 | Elements | Random: kernel | naive C | NumPy | Gradients: kernel | naive C | NumPy |
 |---|---|---|---|---|---|---|
-| 16 | 96 ns | 99 ns (1.03x) | 385 ns | 95 ns | 90 ns (0.95x) | 377 ns |
-| 64 | 395 ns | 1.14 µs (2.9x) | 1.53 µs | 399 ns | 881 ns (2.2x) | 1.16 µs |
-| 1,024 | 6.3 µs | 18.6 µs (3.0x) | 21.6 µs | 6.3 µs | 14.9 µs (2.4x) | 14.2 µs |
-| 65,536 | 404 µs | 1.64 ms (4.1x) | 1.64 ms | 407 µs | 1.32 ms (3.2x) | 1.32 ms |
-| 1,048,576 | 6.49 ms | 26.5 ms (4.1x) | 26.6 ms | 6.57 ms | 21.4 ms (3.3x) | 21.7 ms |
-| 16,777,216 | 106 ms | 430 ms (4.1x) | 434 ms | 108 ms | 346 ms (3.2x) | 347 ms |
+| 16 | 84 ns | 102 ns (1.21x) | 433 ns | 85 ns | 95 ns (1.11x) | 426 ns |
+| 64 | 333 ns | 1.27 µs (3.8x) | 1.68 µs | 333 ns | 904 ns (2.7x) | 1.29 µs |
+| 1,024 | 5.3 µs | 19.4 µs (3.7x) | 22.6 µs | 5.3 µs | 14.8 µs (2.8x) | 14.6 µs |
+| 65,536 | 338 µs | 1.66 ms (4.9x) | 1.67 ms | 341 µs | 1.32 ms (3.9x) | 1.33 ms |
+| 1,048,576 | 5.48 ms | 26.9 ms (4.9x) | 27.0 ms | 5.44 ms | 21.1 ms (3.9x) | 21.2 ms |
+| 16,777,216 | 89.9 ms | 436 ms (4.9x) | 439 ms | 88.4 ms | 345 ms (3.9x) | 344 ms |
 
-Over every size, 2.85x [2.84 – 2.86] faster than the naive C and 3.40x [3.38 – 3.40] than NumPy. With the output 16 bytes behind the input it is 1.00x of the clear placement at every size.
+Over every size, 3.44x [3.43 – 3.45] faster than the naive C and 4.18x [4.16 – 4.19] than NumPy. With the output 16 bytes behind the input it is 1.00x of the clear placement at every size.
 
-The kernel's time is the same, 6.2 to 6.5 ns an element, at every size and on both kinds of data: it computes every step for every element. The library's varies, 6 to 25 ns, with how well its branches are predicted: which octant, whether a rotation applies, which path. At 16 elements the judge times the same 16 points over and over, the predictor learns them, and the library ties the kernel. With different points on every call, as a program has, the binding is faster at every size: on two columns of an (n, 4) matrix, a new matrix for each of 4,096 calls, from Python:
+The kernel's time is the same, 5.2 to 5.4 ns an element, at every size and on both kinds of data: it computes every step for every element. The library's varies, 6 to 26 ns, with how well its branches are predicted: which octant, whether a rotation applies, which path. At 16 elements the judge times the same 16 points over and over, the predictor learns them, and the library comes within 1.1x to 1.2x of the kernel. With different points on every call, as a program has, the binding is faster at every size: on two columns of an (n, 4) matrix, a new matrix for each of 4,096 calls, from Python, timed with the first, one-vector loop at 6.5 ns an element:
 
 | Elements | NumPy | hotkernels | |
 |---|---|---|---|
@@ -151,13 +162,13 @@ The kernel's time is the same, 6.2 to 6.5 ns an element, at every size and on bo
 
 | Statement | Elements | NumPy | hotkernels | |
 |---|---|---|---|---|
-| `np.arctan2(y, x)`, standard normal | 16 | 322 ns | 201 ns | 1.60x |
-| | 4,096 | 79.1 µs | 26.2 µs | 3.02x |
-| | 1,048,576 | 27.7 ms | 6.7 ms | 4.13x |
-| `np.arctan2(y, x)`, image gradients | 1,048,576 | 28.7 ms | 6.85 ms | 4.20x |
-| `np.arctan2(m[:, 1], m[:, 0])`, columns | 16 | 316 ns | 340 ns | 0.93x |
-| | 4,096 | 79.9 µs | 28.5 µs | 2.81x |
-| | 1,048,576 | 26.7 ms | 7.22 ms | 3.69x |
+| `np.arctan2(y, x)`, standard normal | 16 | 349 ns | 222 ns | 1.57x |
+| | 4,096 | 78.9 µs | 21.6 µs | 3.65x |
+| | 1,048,576 | 27.3 ms | 5.56 ms | 4.91x |
+| `np.arctan2(y, x)`, image gradients | 1,048,576 | 27.8 ms | 5.53 ms | 5.02x |
+| `np.arctan2(m[:, 1], m[:, 0])`, columns | 16 | 341 ns | 351 ns | 0.97x |
+| | 4,096 | 76.6 µs | 23.8 µs | 3.21x |
+| | 1,048,576 | 27.3 ms | 6.2 ms | 4.41x |
 
 The columns at 16 elements are the case above: one array repeated, which the library's predictor learns, and the gather on top of a tie.
 
@@ -165,7 +176,9 @@ The columns at 16 elements are the case above: one array repeated, which the lib
 
 | Application | Calls | Elements | NumPy | hotkernels | The run |
 |---|---|---|---|---|---|
-| `skimage_pipeline` | 4 | 4,194,304 | 106 to 110 ms | 27 ms | 1,250 to 1,540 ms without, 1,050 to 1,060 ms with; the arctan2 saving is about 80 ms of it |
-| `particle_filter` | 100 | 10,000,000 | 70.3 to 71.6 ms | 69.5 to 70.5 ms | No change |
+| `skimage_pipeline` | 4 | 4,194,304 | 106 to 110 ms | 27 ms, with the one-vector loop | 1,250 to 1,540 ms without, 1,050 to 1,060 ms with; the arctan2 saving is about 80 ms of it |
+| `particle_filter` | 100 | 10,000,000 | 70.0 to 72.6 ms | 59.1 to 63.1 ms; 69.2 to 70.8 ms with the one-vector loop | 946 to 988 ms without, 791 to 803 ms with, the same as before: the 10 ms are within the run's spread |
 
-`skimage.feature.hog` takes the angle of every pixel's gradient, whose directions are as varied as the image. The particle filter's particles all lie near one target, in nearly one direction from the sensor, so the library predicts every branch and costs 7 ns an element there; the kernel's 6.5 plus the gather are the same. The issue's share holds, 70 ms of a 940 ms run is 7.4%, but its estimate assumed the 25 ns measured on random data. A kernel that beat the library on predictable data would have to be faster than 6.5 ns an element: two vectors per iteration, so that one's divisions overlap the other's polynomial, is the obvious attempt, left as [issue 438](https://github.com/sofeikov/hotkernels/issues/438).
+`skimage.feature.hog` takes the angle of every pixel's gradient, whose directions are as varied as the image. The particle filter's particles all lie near one target, in nearly one direction from the sensor, so the library predicts every branch and costs 7 ns an element there, a little more than the kernel's 5.3 ns and the gather of the column, about 6 in all. The issue's share holds, 70 ms of a 950 ms run is 7.4%, but its estimate assumed the 25 ns measured on random data.
+
+**Two vectors per iteration** ([issue 438](https://github.com/sofeikov/hotkernels/issues/438)) took the kernel from 6.2 to 6.5 ns an element to 5.2 to 5.4: `judge compare` against the one-vector loop gives 1.19x [1.191 – 1.195], 1.15x at 16 elements and 1.19x to 1.20x from 64 up on both kinds of data. Most of it is the interleaving itself (1.12x); the rotations' test on the bits added 1.04x, the shorter front 1.016x, and two smaller changes less than 1% each (`kernels/atan2_f64/arm64/attempts.md`). The loop is now near the vector units' throughput: 232 vector instructions for four elements take 58 cycles at four a cycle, against about 68 measured. Starting the second vector a few instructions behind the first was slower. What is left on predictable data is small: at 7 ns for the library and 6 for the kernel with its gather, `particle_filter` gains 10 ms of its 950.
