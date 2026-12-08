@@ -27,6 +27,13 @@
 // finds the same bits with a division and a fused multiply-add on two
 // elements at a time on ARM64 and four on x86-64, and raises the same
 // floating-point flags (remainder_f64.h, docs/remainder-design.md).
+//
+// On ARM64 the loop of `arctan2` on float64 is hooked too: `np.arctan2(y, x)`.
+// NumPy's loop calls the C library's atan2 for each element; the kernel
+// atan2_f64 computes the atan2 of macOS's C library, operation for operation,
+// two elements at a time, and raises the same floating-point flags. It is
+// exact only beside that library, so install() compares the two on the
+// machine before it keeps the hook (hooks.py, docs/atan2-design.md).
 #include "binding.h"
 
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -72,6 +79,7 @@ enum {
     LOOP_LESS_F64, LOOP_LESS_EQUAL_F64, LOOP_GREATER_F64, LOOP_GREATER_EQUAL_F64, LOOP_EQUAL_F64,
     LOOP_NOT_EQUAL_F64,
     LOOP_REMAINDER_F64,
+    LOOP_ARCTAN2_F64,
     LOOP_COUNT
 };
 
@@ -697,6 +705,118 @@ static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp
 #define LOOP_REMAINDER_F64_WRAPPER NULL
 #endif
 
+// ------------------------------------------------------------------ arctan2
+
+#if defined(__aarch64__)
+
+// Operands of the arctan2 loop, in the order NumPy passes them: y, x, out.
+enum { ARCTAN2_Y, ARCTAN2_X, ARCTAN2_OUT };
+
+// Elements of each strided operand gathered for one call of the kernel: three
+// blocks of this many doubles, 6 KB, on the stack. The kernel costs about
+// 6.5 ns an element and the gather well under one, so the block only has to be
+// long enough to keep the kernel's two-element loop busy.
+#define ARCTAN2_BLOCK 256
+
+// The lowest address a strided operand of `n` elements reaches: its first
+// element, or its last when it steps backwards.
+static inline const char *arctan2_lowest(const char *p, npy_intp n, npy_intp step) {
+    return step < 0 ? p + (n - 1) * step : p;
+}
+
+// The bytes a strided operand of `n` elements spans, from its lowest element to
+// the end of its highest.
+static inline size_t arctan2_span(npy_intp n, npy_intp step) {
+    const npy_intp stride = step < 0 ? -step : step;
+    return (size_t)((n - 1) * stride) + sizeof(double);
+}
+
+// True when input `in` is safe beside the output for the kernel run block by
+// block: it is the output itself, the same address and the same step, so each
+// element is read before its own result is stored over it; or the bytes it
+// spans and the bytes the output spans do not meet. Any other overlap, such as
+// the one np.arctan2.accumulate makes (y one element behind the output), is
+// NumPy's.
+static bool arctan2_input_clear(const char *in, npy_intp in_step, const char *out, npy_intp out_step, npy_intp n) {
+    if (in == out && in_step == out_step) return true;
+    return hk_disjoint(arctan2_lowest(in, n, in_step), arctan2_span(n, in_step),
+                       arctan2_lowest(out, n, out_step), arctan2_span(n, out_step));
+}
+
+// The `m` elements of an operand as a contiguous run: the operand itself when
+// it steps by one element, otherwise a copy in `block`. A step of zero (a number
+// broadcast along the loop) fills the block with that number. memcpy reads
+// an element whatever its alignment; for a double it is one load.
+static const double *arctan2_gather(const char *p, npy_intp step, npy_intp m, double *block) {
+    if (step == (npy_intp)sizeof(double)) return (const double *)p;
+    for (npy_intp i = 0; i < m; i++) memcpy(&block[i], p + i * step, sizeof(double));
+    return block;
+}
+
+// The kernel over operands that do not all step by one element: blocks of
+// ARCTAN2_BLOCK elements gathered from y and x, the results stored into the
+// output directly when it steps by one element and scattered otherwise. Each
+// element's result depends on its own y and x alone, so the blocks give what
+// one pass would, and what NumPy's loop gives element by element.
+static void arctan2_blocks(char **args, npy_intp n, npy_intp const *steps) {
+    double y_block[ARCTAN2_BLOCK], x_block[ARCTAN2_BLOCK], out_block[ARCTAN2_BLOCK];
+    const char *y = args[ARCTAN2_Y], *x = args[ARCTAN2_X];
+    char *out = args[ARCTAN2_OUT];
+    const bool out_contiguous = steps[ARCTAN2_OUT] == (npy_intp)sizeof(double);
+    for (npy_intp done = 0; done < n;) {
+        const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
+        const double *yp = arctan2_gather(y, steps[ARCTAN2_Y], m, y_block);
+        const double *xp = arctan2_gather(x, steps[ARCTAN2_X], m, x_block);
+        double *op = out_contiguous ? (double *)out : out_block;
+        atan2_f64(yp, xp, op, (size_t)m);
+        if (!out_contiguous)
+            for (npy_intp i = 0; i < m; i++) memcpy(out + i * steps[ARCTAN2_OUT], &out_block[i], sizeof(double));
+        y += m * steps[ARCTAN2_Y];
+        x += m * steps[ARCTAN2_X];
+        out += m * steps[ARCTAN2_OUT];
+        done += m;
+    }
+}
+
+// The hook's loop for float64 arctan2. It takes a call whose output does not
+// step by zero and where y and x are each the output itself or share no byte
+// with it. When all three step by one element the kernel runs over them
+// directly; it loads both inputs of an element before it stores its result,
+// so an output that is exactly an input is safe. Otherwise, a column of a
+// matrix, a reversed view, a number broadcast along the loop, the operands go
+// through arctan2_blocks. An output that steps by zero is the accumulator of
+// np.arctan2.reduce, where each result is the next element's y, and is NumPy's.
+// Calls left to NumPy are not counted: every float64 arctan2 reaches the hook.
+//
+// The kernel raises the floating-point flags the C library raises for the
+// same elements, no more and no fewer (docs/atan2-design.md), so NumPy's
+// warnings and np.errstate behave as with its own loop, and the flags are
+// left as the kernel set them.
+static void loop_arctan2_f64(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data) {
+    const npy_intp n = dimensions[0];
+    const npy_intp size = (npy_intp)sizeof(double);
+    const npy_intp out_step = steps[ARCTAN2_OUT];
+    char *out = args[ARCTAN2_OUT];
+    if (n > 0 && out_step != 0 &&
+        arctan2_input_clear(args[ARCTAN2_Y], steps[ARCTAN2_Y], out, out_step, n) &&
+        arctan2_input_clear(args[ARCTAN2_X], steps[ARCTAN2_X], out, out_step, n)) {
+        if (steps[ARCTAN2_Y] == size && steps[ARCTAN2_X] == size && out_step == size)
+            atan2_f64((const double *)args[ARCTAN2_Y], (const double *)args[ARCTAN2_X], (double *)out, (size_t)n);
+        else
+            arctan2_blocks(args, n, steps);
+        hk_take(HK_ATAN2_F64);
+        return;
+    }
+    loops[LOOP_ARCTAN2_F64].original(args, dimensions, steps, data);
+}
+
+#define LOOP_ARCTAN2_F64_WRAPPER loop_arctan2_f64
+#else
+// Not installed on other architectures: the kernel reproduces macOS's C
+// library, and x86-64 has no kernel of its own yet (docs/atan2-design.md).
+#define LOOP_ARCTAN2_F64_WRAPPER NULL
+#endif
+
 #if defined(__aarch64__)
 #define LOOP_LESS_F64_WRAPPER less_loop
 #define LOOP_LESS_EQUAL_F64_WRAPPER less_equal_loop
@@ -749,6 +869,7 @@ static hk_loop loops[LOOP_COUNT] = {
     [LOOP_EQUAL_F64] = {"equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_EQUAL_F64_WRAPPER, NULL},
     [LOOP_NOT_EQUAL_F64] = {"not_equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_NOT_EQUAL_F64_WRAPPER, NULL},
     [LOOP_REMAINDER_F64] = {"remainder", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_REMAINDER_F64_WRAPPER, NULL},
+    [LOOP_ARCTAN2_F64] = {"arctan2", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_ARCTAN2_F64_WRAPPER, NULL},
 };
 
 // Return the ufunc numpy._core.umath.<name> as a new reference, or NULL with
@@ -822,6 +943,9 @@ hk_hook hk_loop_hooks[] = {
 #endif
 #if defined(__aarch64__) || defined(__x86_64__)
     {"loop.remainder.f64", loop_apply, loop_remove, LOOP_REMAINDER_F64, false},
+#endif
+#if defined(__aarch64__)
+    {"loop.arctan2.f64", loop_apply, loop_remove, LOOP_ARCTAN2_F64, false},
 #endif
     {NULL, NULL, NULL, 0, false},
 };
