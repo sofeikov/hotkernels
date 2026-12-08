@@ -37,3 +37,11 @@ Besides the judge, a program outside the repository (a C harness linked with `ke
 - **compare:** significantly faster, 1.043x [1.042 – 1.044]; random 1.00x, gradients 1.09x.
 - **Kept:** yes
 - **Notes:** the outside timing loop: gradients 3.54 ns an element against 3.84, random unchanged at 2.57. The harness: 32 million elements, 0 differ.
+
+## 5. Row offsets through the red zone, and x's sign as a mask
+
+- **Idea:** llvm-mca (`-mcpu=alderlake`) puts the loop at about 40 cycles a vector on each of ports 0, 1 and 5, with nothing else close: it is bound by its vector instructions, so the lever is fewer of them. Taking the four row offsets out of a vector register costs seven (`vmovq` twice, `vpextrq` twice at two each, `vextracti128`); a store to the red zone and four scalar loads cost none, the loads using the load ports, and the store forwards to them. Two `vblendvpd` on x's sign (case (i)'s mask, and the 1 that x < 0 adds to m) become one `vpcmpgtq` and an `and` each.
+- **check:** pass
+- **compare:** significantly faster, 1.070x [1.070 – 1.071]; random 1.06x, gradients 1.08x, the same at every size.
+- **Kept:** yes
+- **Notes:** the outside timing loop: random 2.39 ns an element against 2.57, gradients 3.24 against 3.53. The harness: 646 million elements in two million calls, 0 differ.

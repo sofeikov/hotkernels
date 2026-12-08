@@ -72,11 +72,12 @@
 # returns with jmp r11, so the kernel calls no function. The loop's
 # registers wait in the red zone, [rsp - 48] to [rsp - 8], meanwhile.
 #
-# The vector path keeps the series' result at [rsp - 96] and the table's c1
-# at [rsp - 64], also in the red zone, while a vector is computed. rbx, rbp and r12 hold row offsets; they are pushed on
-# entry and popped before the return. The constants
-# and cij are glibc's (IBM Accurate Mathematical Library, uatan.tbl and
-# atnat2.h).
+# The vector path keeps, in the red zone while a vector is computed, the
+# lanes' row offsets at [rsp - 128] (read back into rbx, rbp, r11 and r12,
+# which costs no vector port where extracting them would), the series' result
+# at [rsp - 96] and the table's c1 at [rsp - 64]. rbx, rbp and r12 are pushed
+# on entry and popped before the return. The constants and cij are glibc's
+# (IBM Accurate Mathematical Library, uatan.tbl and atnat2.h).
     .text
     .globl  atan2_f64
     .type   atan2_f64, @function
@@ -125,8 +126,9 @@ atan2_f64:
     vcmpltpd ymm7, ymm2, ymm3                       # g: ay < ax
     vcmpltpd ymm8, ymm3, ymm2                       # l: ax < ay
     vblendvpd ymm8, ymm7, ymm8, ymm1                # q = x < 0 ? l : g, cases (i) and (iii)
-    vxorpd  ymm9, ymm9, ymm9
-    vblendvpd ymm7, ymm7, ymm9, ymm1                # ci = x < 0 ? 0 : g, case (i)
+    vpxor   ymm9, ymm9, ymm9
+    vpcmpgtq ymm9, ymm9, ymm1                       # xm: x < 0
+    vandnpd ymm7, ymm9, ymm7                        # ci = x < 0 ? 0 : g, case (i)
     vdivpd  ymm2, ymm6, ymm5                        # u = num / den
     vmulpd  ymm3, ymm2, ymm5                        # v = u * den
     vmovapd ymm0, ymm3
@@ -135,7 +137,7 @@ atan2_f64:
     vsubpd  ymm6, ymm6, ymm0                        # (num - v) - vv
     vdivpd  ymm3, ymm6, ymm5                        # du
     vmovapd ymm10, YMMWORD PTR [rip + .LVone]
-    vblendvpd ymm5, ymm9, ymm10, ymm1               # x < 0 ? 1 : 0
+    vandpd  ymm5, ymm9, ymm10                       # x < 0 ? 1 : 0
     vandnpd ymm6, ymm8, ymm10                       # q ? 0 : 1
     vaddpd  ymm5, ymm5, ymm6                        # m: 0 (i), 1 (ii), 1 (iii), 2 (iv)
     vmulpd  ymm6, ymm5, YMMWORD PTR [rip + .LVhpi]   # C = m * hpi
@@ -173,11 +175,12 @@ atan2_f64:
     vpsllq  ymm10, ymm9, 3
     vpsubq  ymm9, ymm10, ymm9                           # 7 i
     lea     rax, [rip + .Lcij]
-    vmovq   rbx, xmm9                               # 7 i of each lane
-    vpextrq rbp, xmm9, 1
-    vextracti128 xmm10, ymm9, 1
-    vmovq   r11, xmm10
-    vpextrq r12, xmm10, 1
+    # 7 i of each lane, through the red zone: loads cost no vector port.
+    vmovdqu YMMWORD PTR [rsp - 128], ymm9
+    mov     rbx, QWORD PTR [rsp - 128]
+    mov     rbp, QWORD PTR [rsp - 120]
+    mov     r11, QWORD PTR [rsp - 112]
+    mov     r12, QWORD PTR [rsp - 104]
     # The rows' pairs of coefficients: lanes 0 and 2 in one register, 1 and
     # 3 in another, then unpacked into one coefficient for each lane.
     vmovupd xmm13, XMMWORD PTR [rax + rbx*8]
