@@ -13,3 +13,11 @@ Besides the judge, a program outside the repository (a C harness linked with `ke
 - **compare:** n/a (first version). `run` (load average 4 to 12 during it): 4.00x [4.00 – 4.01] over naive C overall, 4.52x [4.51 – 4.53] over NumPy. Random: 5.7x over NumPy from 16,384 elements up (3.02 ms against 16.9 ms at 1,048,576). Gradients of an 8-bit image: 2.9x to 3.4x (4.77 ms against 15.2 ms at 1,048,576).
 - **Kept:** yes
 - **Notes:** the harness: 128,623,628 elements, 0 differ in bits, 0 calls differ in a reported flag. The kernel takes 2.9 ns an element on random points and 4.5 on gradients, whose vectors nearly all hold a zero and take the special-lane block. Close placement (output 16 bytes behind the input): 0.98x of the clear placement overall, 0.91x at 16,384.
+
+## 2. The table's rows loaded as pairs instead of gathered
+
+- **Idea:** knock-out variants with a timing loop outside the judge (1,024 standard normal points, repeated) showed where the time goes: with plain loads in place of the seven `vgatherqpd` the kernel took 1.99 ns an element instead of 2.72; with both divisions replaced by a multiply, 2.58. So the gathers cost about 15 cycles a vector, the divider little. Each lane's row offset goes to a general register (`vmovq`, `vpextrq`, `vextracti128`), and each pair of coefficients is two 16-byte loads joined by `vinsertf128` per two lanes, then `vunpcklpd` and `vunpckhpd`: sixteen loads, eight inserts and seven unpacks for the seven coefficients. rbx, rbp and r12 hold the offsets, pushed and popped; `c1` waits in the red zone.
+- **check:** pass
+- **compare:** significantly faster, 1.047x [1.044 – 1.050]; random 1.05x, gradients 1.04x.
+- **Kept:** yes
+- **Notes:** the outside timing loop: 2.55 ns an element against 2.72. The harness: 9.5 million elements, 0 differ.

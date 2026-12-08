@@ -36,9 +36,12 @@
 #     multiply-add where the others add it later, takes C = C1 = 0 and that
 #     fused du, and its sum of zeros then gives glibc's zz + u bit for bit.
 # The table path's case (i) has its own exact sum (EADD) and order, computed
-# beside the others' and chosen by blend. The table's rows are gathered
-# (vgatherqpd, seven per vector) at round(256 max(u, 1/16)) - 16, which
-# 2^52 + 256 u, exact, rounds as glibc does.
+# beside the others' and chosen by blend. The table's row of each lane is
+# i = round(256 max(u, 1/16)) - 16, which 2^52 + 256 u, exact, rounds as glibc
+# does; its seven coefficients are loaded as pairs, two lanes' pairs in one
+# register (vinsertf128), and unpacked into one coefficient for four lanes.
+# The table has one quad more than glibc's, read beside row 240's last
+# coefficient and never used.
 #
 # A vector off the main path is computed with 1.0 for those lanes, so that no
 # operation sees a zero, a NaN or an infinity, and then its lanes are sorted:
@@ -66,8 +69,10 @@
 # returns with jmp r11, so the kernel calls no function. The loop's
 # registers wait in the red zone, [rsp - 48] to [rsp - 8], meanwhile.
 #
-# The vector path keeps notmain at [rsp - 128] and the series' result at
-# [rsp - 96], also in the red zone, while a vector is computed. The constants
+# The vector path keeps notmain at [rsp - 128], the series' result at
+# [rsp - 96] and the table's c1 at [rsp - 64], also in the red zone, while a
+# vector is computed. rbx, rbp and r12 hold row offsets; they are pushed on
+# entry and popped before the return. The constants
 # and cij are glibc's (IBM Accurate Mathematical Library, uatan.tbl and
 # atnat2.h).
     .text
@@ -75,6 +80,9 @@
     .type   atan2_f64, @function
     .p2align 4
 atan2_f64:
+    push    rbx
+    push    rbp
+    push    r12
     # rdi = y, rsi = x, rdx = out, rcx = n. r8 = next element, r9 = end of
     # the vector part.
     xor     r8d, r8d
@@ -164,8 +172,20 @@ atan2_f64:
     vpsllq  ymm10, ymm9, 3
     vpsubq  ymm9, ymm10, ymm9                           # 7 i
     lea     rax, [rip + .Lcij]
-    vpcmpeqq ymm10, ymm10, ymm10
-    vgatherqpd ymm11, QWORD PTR [rax + ymm9*8], ymm10   # c0
+    vmovq   rbx, xmm9                               # 7 i of each lane
+    vpextrq rbp, xmm9, 1
+    vextracti128 xmm10, ymm9, 1
+    vmovq   r11, xmm10
+    vpextrq r12, xmm10, 1
+    # The rows' pairs of coefficients: lanes 0 and 2 in one register, 1 and
+    # 3 in another, then unpacked into one coefficient for each lane.
+    vmovupd xmm13, XMMWORD PTR [rax + rbx*8]
+    vinsertf128 ymm13, ymm13, XMMWORD PTR [rax + r11*8], 1
+    vmovupd xmm14, XMMWORD PTR [rax + rbp*8]
+    vinsertf128 ymm14, ymm14, XMMWORD PTR [rax + r12*8], 1
+    vunpcklpd ymm11, ymm13, ymm14                   # c0
+    vunpckhpd ymm15, ymm13, ymm14                   # c1
+    vmovupd YMMWORD PTR [rsp - 64], ymm15
     vsubpd  ymm11, ymm2, ymm11                      # t3 = u - c0
     vaddpd  ymm12, ymm11, ymm3                      # v = t3 + du
     vandpd  ymm13, ymm11, YMMWORD PTR [rip + .LVabs]
@@ -176,21 +196,27 @@ atan2_f64:
     vsubpd  ymm2, ymm3, ymm12
     vaddpd  ymm2, ymm2, ymm11                       # (du - v) + t3
     vblendvpd ymm11, ymm2, ymm14, ymm13             # dv
-    vpcmpeqq ymm10, ymm10, ymm10
-    vgatherqpd ymm13, QWORD PTR [rax + ymm9*8 + 48], ymm10  # c6
-    vpcmpeqq ymm10, ymm10, ymm10
-    vgatherqpd ymm14, QWORD PTR [rax + ymm9*8 + 40], ymm10  # c5
+    vmovupd xmm13, XMMWORD PTR [rax + rbx*8 + 48]
+    vinsertf128 ymm13, ymm13, XMMWORD PTR [rax + r11*8 + 48], 1
+    vmovupd xmm14, XMMWORD PTR [rax + rbp*8 + 48]
+    vinsertf128 ymm14, ymm14, XMMWORD PTR [rax + r12*8 + 48], 1
+    vunpcklpd ymm13, ymm13, ymm14                   # c6
+    vmovupd xmm14, XMMWORD PTR [rax + rbx*8 + 32]
+    vinsertf128 ymm14, ymm14, XMMWORD PTR [rax + r11*8 + 32], 1
+    vmovupd xmm15, XMMWORD PTR [rax + rbp*8 + 32]
+    vinsertf128 ymm15, ymm15, XMMWORD PTR [rax + r12*8 + 32], 1
+    vunpckhpd ymm10, ymm14, ymm15                   # c5
+    vunpcklpd ymm14, ymm14, ymm15                   # c4
+    vfmadd213pd ymm13, ymm12, ymm10
     vfmadd213pd ymm13, ymm12, ymm14
-    vpcmpeqq ymm10, ymm10, ymm10
-    vgatherqpd ymm14, QWORD PTR [rax + ymm9*8 + 32], ymm10  # c4
-    vfmadd213pd ymm13, ymm12, ymm14
-    vpcmpeqq ymm10, ymm10, ymm10
-    vgatherqpd ymm14, QWORD PTR [rax + ymm9*8 + 24], ymm10  # c3
-    vfmadd213pd ymm13, ymm12, ymm14                 # P3
-    vpcmpeqq ymm10, ymm10, ymm10
-    vgatherqpd ymm14, QWORD PTR [rax + ymm9*8 + 16], ymm10  # c2
-    vpcmpeqq ymm10, ymm10, ymm10
-    vgatherqpd ymm15, QWORD PTR [rax + ymm9*8 + 8], ymm10   # c1
+    vmovupd xmm14, XMMWORD PTR [rax + rbx*8 + 16]
+    vinsertf128 ymm14, ymm14, XMMWORD PTR [rax + r11*8 + 16], 1
+    vmovupd xmm15, XMMWORD PTR [rax + rbp*8 + 16]
+    vinsertf128 ymm15, ymm15, XMMWORD PTR [rax + r12*8 + 16], 1
+    vunpckhpd ymm10, ymm14, ymm15                   # c3
+    vunpcklpd ymm14, ymm14, ymm15                   # c2
+    vfmadd213pd ymm13, ymm12, ymm10                 # P3
+    vmovupd ymm15, YMMWORD PTR [rsp - 64]           # c1
     # Case (i).
     vmulpd  ymm0, ymm12, ymm12
     vmulpd  ymm0, ymm13, ymm0                       # Q = P3 (v v)
@@ -266,6 +292,9 @@ atan2_f64:
     mov     r10, rcx
     cmp     r8, r10
     jb      .Lsrange
+    pop     r12
+    pop     rbp
+    pop     rbx
     vzeroupper
     ret
 
@@ -1178,5 +1207,6 @@ atan2_f64:
     .quad 0x3fefc001aa76c0b9, 0x3fe901dc15d66d80, 0x3fe0201f28d9b4aa, 0xbfd01ffea98d4c38, 0x3fb55452089780f8, 0x3f5050b57f35c5bb, 0xbf9a9c9fe19247af    # row 238
     .quad 0x3fefdffe39a592ca, 0x3fe911f26d88a780, 0x3fe01008e40c6538, 0xbfd01000d31688de, 0x3fb55514e32f1816, 0x3f402a154e1628d2, 0xbf9a1a5ff4faf5a0    # row 239
     .quad 0x3feff8018e92d1b0, 0x3fe91dfb9bb4bf00, 0x3fe003ffb884c5a9, 0xbfd003ff3876a954, 0x3fb555515539ddfb, 0x3f2007e77b95e6c2, 0xbf99b9a718a3ba58    # row 240
+    .quad 0                                    # read beside row 240's c6, unused
 
     .section .note.GNU-stack,"",@progbits
