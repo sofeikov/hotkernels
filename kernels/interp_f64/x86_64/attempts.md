@@ -145,7 +145,7 @@ The kernel lost to the naive C at every size. The judge repeats the same 15 quer
 ## 4. The fallbacks behind a branch, the three overrides as one blend
 
 - **Idea:** left untried by attempt 1. After the first expression the values ran through five blends and three compares in a row: the second expression where the first is a NaN, `fp[j]` where that is still a NaN and `fp[j] == fp[j+1]`, then `fp[j]`, `fp[j+1]` and `v` for naive.c's earlier cases. The fallbacks are needed only where the first expression is a NaN, which ordinary data never gives, so they now sit behind a branch on `vptest` of that mask, predicted not taken. The last three blends become one: the value they would leave, `v` where `v` is a NaN, else `fp[j+1]` where `lo == n`, else `fp[j]`, is chosen before the expression is done, and one blend puts it where `v == xp[j]`, `lo == 0` (which a NaN query has) or `lo == n`. Same results in the same order of precedence; one blend left on the chain after the expression in place of five.
-- **check:** pass, 212,181 cases (an infinite `fp` gives the NaN that takes the branch, and the judge's cases include it)
+- **check:** pass, 212,181 cases. The branch is taken where `fp` has infinities next to each other or of both signs (`inf - inf`); the judge gives `fp` such values (`inf_mix`, `posinf_at`). Checked outside the judge as well: 3,000 calls against `np.interp` with a fifth of `fp` infinite, 2,945 of which take the branch, all equal to NumPy's results.
 - **compare:** significantly faster, 1.062x [1.060 – 1.063]; the default set 1.06x, `k15` 1.05x, `many` 1.07x, each from about 1.15x at 16 sample points to level at 16,777,216.
 
   | n | old | new | speedup |
