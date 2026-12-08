@@ -1,0 +1,18 @@
+# atan2_f64 attempts (arm64)
+
+All runs on an Apple M1 Pro (performance cores), macOS 27.2.1, with `--unlocked`, since the kernel is new. The machine was busy: the one-minute load average was 23 to 40 during the timings, so the intervals below are tighter than the machine's state deserves.
+
+The kernel must give the bits of macOS's C library `atan2`, which NumPy's loop calls, so it is the library's algorithm, read from its instructions, computed on two elements at a time (`docs/atan2-design.md`). Its time is 6.2 to 6.5 ns an element at every size and on every kind of data. The library's ranges from about 6 ns, where its branches are predicted (the same few points timed over and over, or points all in one direction), to 25 ns on random points.
+
+## 1. Baseline: the library's steps for both lanes, masked; a scalar transcription for the rest
+
+- **Idea:** compute every step of the library for both lanes of a vector with `|y|`, masking a step to +0 in a lane where the library would not take it, and put y's sign back with `eor`. Lanes whose result is `lo + hi` (ties, `v` = 0) stay on the vector path. Lanes the vector path does not cover (NaN; `u` outside [2^-511, 2^512) unless a tie; exponents more than 30 apart with `v` not 0) send both elements of the vector to a scalar routine that is the library's 187 instructions transcribed, entered with `b` and left with `br x16`. Comparisons of magnitudes on the bits as integers, so no spurious flag. FPCR not round to nearest, or flushing denormals: everything to the scalar routine. `d8` to `d15` saved below `sp`; fourteen constants in registers.
+- **check:** pass, 62,419 cases.
+- **compare:** n/a (first version). `run`: 2.85x [2.84 – 2.86] over naive C overall, 3.40x [3.38 – 3.40] over NumPy. Random: 1.03x at 16, 2.9x at 64, 3.0x at 1,024, 4.1x from 65,536 up (6.49 ms against 26.5 ms at 1,048,576). Gradients of an 8-bit image: 0.95x at 16, 2.2x to 2.4x from 64 to 4,096, 3.2x to 3.3x from 16,384 up.
+- **Kept:** yes
+- **Notes:** besides the judge, a program outside the repository assembled this file beside the library's `atan2` and compared bits and reported flags on 129 million elements of every class, at offsets of 0 and 8 bytes, a third with `out` equal to `y`: 0 differ. At 16 elements the judge times the same points repeatedly and the library's branch predictor learns them; with a different matrix on every call, from Python, the binding is 1.45x faster at 8 elements and 1.78x at 16. Close placement (output 16 bytes behind the input): 1.00x of the clear placement at every size.
+
+## What to try next
+
+- **Two vectors per iteration.** One iteration is a long chain: two divisions, the double-double polynomial, the final sums. Interleaving two independent vectors would let one's divisions overlap the other's polynomial. This is what would make the kernel faster than the library on data whose branches the library predicts, such as `particle_filter`'s bearings, where both take about 7 ns an element.
+- **Fewer reloads.** `Q0`, `Q1`, `R0`, `R1` and `C1 lo` are loaded in every iteration because the loop has no free register for them; with two vectors per iteration the pressure is worse, so the polynomial's order of operations, which must stay the library's, decides what can be kept.

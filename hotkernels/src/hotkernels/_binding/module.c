@@ -32,6 +32,7 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "cummax_f64",
     "nanmean_f64", "nanvar_f64",
     "unique_counts_i64", "unique_inverse_i64",
+    "atan2_f64",
     // Served through bottleneck's functions.
     "nanmean_cols_f64", "nanstd_cols_f64", "nanmin_cols_f64", "nanmax_cols_f64",
     "nanmean_rows_f64", "nanstd_rows_f64", "nanmin_rows_f64", "nanmax_rows_f64",
