@@ -419,3 +419,48 @@ waiting 20 minutes, at the load given.
   first five queries costs a random call nothing measurable and lets random
   data into ordered mode once in 120 calls, where the first query walks and
   the second leaves.
+
+## 15. Ordered queries: four at a time in one interval, no gather
+
+- **Idea:** in ordered mode stage 2 also changes. The current interval's
+  `xp[j]`, `xp[j+1]`, `fp[j]`, `fp[j+1]` and slope are loaded once, in both
+  lanes. Four queries that all lie in `[lo, hi)` are interpolated as stage 2
+  does, two per vector, with no index stored, no gather and no division. Any
+  other four go one at a time: the walk, then the same arithmetic in scalar
+  registers, the slope recomputed when `j` moves. A NaN fma result sends that
+  group once through the search and stage 2 (mode 2 in `d30`), and ordered
+  mode resumes after it. The choices `!(t > 0)` and `v >= xp[j+1]` are stage
+  2's, so the result is the same bit for bit.
+- **check:** pass, 227,553 cases
+- **compare:** significantly faster, 1.075x [1.074 – 1.077], load 12.7 at the
+  start and 68.2 at the end. `ordered` 1.34x [1.33 – 1.34]: 2.18x at 16
+  points, 2.58x at 64, 2.61x at 256, 2.16x at 1,024, but 0.76x [0.72 – 0.80]
+  at 4,096. The other three sets 1.00x at every size.
+- **Kept:** yes
+- **Notes:** at 4,096 points there are about five queries per interval, so
+  most groups of four straddle a boundary and go one at a time, which is
+  slower than attempt 14's walk feeding the vector stage 2.
+
+  The same NaN path is not reached by the judge: with the branch that sends a
+  group with a NaN fma result back through the search replaced by a plain
+  branch to the next group, `check` still passes (227,554 cases). The local
+  harness catches it at once (227 of 8,000 calls wrong), for example 100
+  sorted queries against 16 sample points with `xp[0] = -inf`. The judge's
+  sweep varies one input at a time, so queries in order never meet infinite
+  sample points or values in the same case.
+
+  Measured locally only, not submitted, against this attempt or the one it
+  grew from (ordered set, 20,000 queries):
+
+  | Variant | 16 | 64 | 256 | 1,024 | 4,096 |
+  |---|---|---|---|---|---|
+  | Both stages one query at a time, slope per interval, against attempt 14 | 0.93x | 1.03x | 1.04x | 1.06x | 1.08x |
+  | Blocks of eight instead of four (as above, against attempt 14) | 2.14x | 2.45x | 2.42x | 1.90x | 0.88x |
+  | Blocks of four, against blocks of eight | 1.00x | 0.99x | 1.05x | 1.18x | 1.47x |
+  | Blocks of two, against blocks of four | 0.96x | 0.94x | 0.90x | 0.86x | 1.43x |
+  | Two NaN accumulators instead of one, against blocks of four | 0.99x | 1.00x | 1.01x | 1.01x | 0.93x |
+  | Without the `v >= xp[j+1]` choice in the blocks (`hi` = `xp[n-1]` there at `j = m`), against blocks of four | 0.85x | 1.09x | 1.12x | 1.08x | 0.85x |
+
+  The last one loses at 16 points because the queries above the last sample
+  point, about one in seventeen there, all go one at a time; at 4,096 these
+  local figures moved by up to 1.5x between runs at loads of 15 to 50.
