@@ -8,7 +8,7 @@ Against the [exit criterion](#exit-criterion):
 
 | Criterion | Result |
 |---|---|
-| `delivery check` passes | Met on ARM64: 176,447 cases, none failing; `clip` has 42,738, 25,452 of them taken by a kernel. Calling the kernel directly with `out == x` in place of the buffer fails 286 of the in-place cases, so the cases see issue 7. x86-64, with the 2 MB limit: 691,253 cases on the Intel Core i5-14600KF, none failing; `clip` has 43,701, 26,213 of them taken by a kernel |
+| `delivery check` passes | Met on ARM64: 176,447 cases, none failing; `clip` has 42,738, 25,452 of them taken by a kernel. Calling the kernel directly with `out == x` in place of the buffer fails 286 of the in-place cases, so the cases see issue 7. x86-64, with the 2 MB limit: 691,280 cases on the Intel Core i5-14600KF, none failing; `clip` has 43,701, 26,213 of them taken by a kernel |
 | NumPy's own tests agree | Met for `-k clip`: 186 tests, same outcome with and without hotkernels |
 | Several times faster than NumPy at the issue's shapes, not slower at a million elements | Met on ARM64; table below. On x86-64 met only with a size limit: through the buffer the call was 0.88x to 0.98x of NumPy's speed at a million elements, so arrays above 2 MB are left to NumPy (the x86-64 table below) |
 | `min_char_rnn`'s clip calls are taken | Met: all 1,500, none left to NumPy (before: 1,500 left). The run is 1.01x to 1.02x over NumPy, against 0.99x recorded before; the clip was about 4% of the program |
