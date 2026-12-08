@@ -28,7 +28,7 @@ from typing import Callable, Iterator
 
 import numpy as np
 
-from hotkernels.hooks import HAS_INPLACE_LOOPS, ON_ARM64
+from hotkernels.hooks import ATAN2, HAS_INPLACE_LOOPS, ON_ARM64
 from judge import cases as judge_cases
 from judge.spec import DEFAULT_SCALARS, Kernel, load_spec, np_dtype
 
@@ -10126,6 +10126,327 @@ def _remainder_layout_cases() -> Iterator[Case]:
                                partial(_built, dtype, n, variant), call, expect)
 
 
+# ------------------------------------------------------------------ arctan2
+
+# The kernel of float64 `np.arctan2(y, x)`, on ARM64 (hook_loop.c). Elsewhere
+# the loop is not built.
+ATAN2_KERNEL = "atan2_f64" if ON_ARM64 else None
+# Element counts of the value sweep that crosses every value class of y with
+# every one of x: one element, an odd count that leaves the kernel a last
+# element of its own, and a few vectors.
+ATAN2_CROSS_SIZES = (1, 7, 64)
+# Values every pair of which the edge cases try: zeros of both signs,
+# infinities, NaNs (quiet, signalling, negative with a payload), denormals,
+# the smallest normal, the largest double, the bounds of the kernel's vector
+# path (2^-511 and 2^512) and their neighbours, ordinary numbers of both
+# signs, and numbers whose ratios are where the C library's atan2 changes
+# path: 1/8, 1/4, 1/2, 1, 6/7, 3/4.
+ATAN2_EDGE_VALUES = (
+    0.0, -0.0, np.inf, -np.inf, np.nan, np.uint64(0x7FF4000000000001).view(np.float64),
+    np.uint64(0xFFF8000000000123).view(np.float64), 5e-324, -5e-324, 2.0**-1022, -(2.0**-1022),
+    np.finfo(np.float64).max, -np.finfo(np.float64).max, 2.0**-511, 2.0**-512, 2.0**512, 2.0**511,
+    1e-300, 1e300, 1.0, -1.0, 0.5, 0.25, 0.125, 8.0, 6.0, 7.0, 3.0, 4.0, -2.0, 0.1, -0.3,
+)
+# Element count of the cases spread over every magnitude, and of the cases
+# placed beside the ratios where the algorithm changes path.
+ATAN2_SPREAD_N = 4096
+# Exponent range of the values spread over every magnitude.
+ATAN2_EXPONENTS = (-1074, 1023)
+# Ratios of y to x beside which the path cases place their points, and how
+# many units in the last place either side they go.
+ATAN2_RATIOS = (1.0, 0.5, 0.25, 0.125, 2.0, 4.0, 8.0, 6.0 / 7.0, 0.75, 0.4, 1.0 / 3.0)
+ATAN2_ULPS = 4
+# Element counts of the timed sizes, compared as wholes.
+ATAN2_LARGE_SIZES = (100000, 1048576)
+# Element types the layouts and spellings are swept on: only float64 is
+# served. Integers are converted to float64 first.
+ATAN2_SWEPT_TYPES = ("f64", "f32", "i64")
+# Layouts on which a plain call must be taken: NumPy hands the loop the
+# arrays' own memory, contiguous or strided, which the hook takes either way.
+# On the others (misaligned, byte-swapped, a list, a masked array, a 0-d
+# array) NumPy may copy or convert first, or the call may fail to broadcast;
+# into a read-only array an `out=` spelling is an error.
+ATAN2_TAKEN_LAYOUTS = ("contiguous", "strided", "reversed", "memmap", "subclass", "rows", "fortran_rows")
+# The number of the spellings that pass a number for y or for x.
+ATAN2_NUMBER = 0.5
+
+
+def _atan2_rng(label: str) -> np.random.Generator:
+    """Return a generator seeded from SEED and `label`, so that each maker's data is fixed and its own."""
+    return np.random.default_rng([SEED, *b"atan2", *label.encode()])
+
+
+def _atan2_pair(make_y: Callable[[], np.ndarray], make_x: Callable[[], np.ndarray]) -> tuple:
+    """Build the two arguments of a case, y and x, from one maker each."""
+    return make_y(), make_x()
+
+
+def _atan2_edges() -> tuple:
+    """Build every ordered pair of ATAN2_EDGE_VALUES, then the same pairs shuffled.
+
+    In order, each value meets every other at a fixed place in a vector of
+    the kernel; shuffled, it meets them beside other kinds of pair.
+    """
+    edges = np.array(ATAN2_EDGE_VALUES, dtype=np.float64)
+    y, x = np.repeat(edges, len(edges)), np.tile(edges, len(edges))
+    order = _atan2_rng("edges").permutation(len(y))
+    return np.concatenate([y, y[order]]), np.concatenate([x, x[order]])
+
+
+def _atan2_spread() -> tuple:
+    """Build ATAN2_SPREAD_N points whose coordinates have either sign and any exponent."""
+    rng = _atan2_rng("spread")
+    lo, hi = ATAN2_EXPONENTS
+
+    def one() -> np.ndarray:
+        """Return one coordinate per point."""
+        return np.ldexp(rng.uniform(1.0, 2.0, ATAN2_SPREAD_N), rng.integers(lo, hi, ATAN2_SPREAD_N, endpoint=True)) \
+            * rng.choice([-1.0, 1.0], ATAN2_SPREAD_N)
+
+    return one(), one()
+
+
+def _atan2_paths(exponent: int) -> tuple:
+    """Build ATAN2_SPREAD_N points beside the ratios where the C library's atan2 changes path.
+
+    Args:
+        exponent: Power of two around which x lies.
+
+    Returns:
+        (y, x), each y[i] within ATAN2_ULPS units in the last place of x[i]
+        times one of ATAN2_RATIOS, either sign on either.
+    """
+    rng = _atan2_rng(f"paths {exponent}")
+    n = ATAN2_SPREAD_N
+    x = np.ldexp(rng.uniform(0.5, 1.0, n), exponent + rng.integers(-2, 3, n))
+    y = x * rng.choice(ATAN2_RATIOS, n)
+    y = (y.view(np.int64) + rng.integers(-ATAN2_ULPS, ATAN2_ULPS + 1, n)).view(np.float64)
+    return y * rng.choice([-1.0, 1.0], n), x * rng.choice([-1.0, 1.0], n)
+
+
+def _atan2_gradients(n: int) -> tuple:
+    """Build `n` gradients of an 8-bit image scaled to [0, 1]: many zeros and many ties, as skimage's hog meets."""
+    rng = _atan2_rng(f"gradients {n}")
+    return rng.integers(-255, 256, n) / 255.0, rng.integers(-255, 256, n) / 255.0
+
+
+def _atan2_normal(n: int) -> tuple:
+    """Build `n` points with standard normal coordinates."""
+    rng = _atan2_rng(f"normal {n}")
+    return rng.standard_normal(n), rng.standard_normal(n)
+
+
+def _atan2(y, x):
+    """Call `np.arctan2(y, x)`."""
+    return np.arctan2(y, x)
+
+
+def _atan2_errstate(setting: str, y, x):
+    """Call `np.arctan2(y, x)` with every floating-point error set to `setting`.
+
+    Args:
+        setting: A value np.errstate takes: "raise", "warn" or "ignore".
+        y: The ordinates.
+        x: The abscissae.
+
+    Returns:
+        What np.arctan2 returns.
+    """
+    with np.errstate(all=setting):
+        return np.arctan2(y, x)
+
+
+def _atan2_out_y(y, x):
+    """Call `np.arctan2(y, x, out=y)`, and return what it returns and y."""
+    return np.arctan2(y, x, out=y), y
+
+
+def _atan2_out_x(y, x):
+    """Call `np.arctan2(y, x, out=x)`, and return what it returns and x."""
+    return np.arctan2(y, x, out=x), x
+
+
+def _atan2_out_other(y, x):
+    """Call `np.arctan2(y, x, out=out)` into a new array of the result's shape and type."""
+    out = np.empty(np.broadcast(np.asarray(y), np.asarray(x)).shape, np.result_type(np.asarray(y), np.asarray(x), 1.0))
+    return np.arctan2(y, x, out=out), out
+
+
+def _atan2_same(y, x):
+    """Call `np.arctan2(y, y)`: one array as both operands."""
+    return np.arctan2(y, y)
+
+
+def _atan2_number_x(y, x):
+    """Call `np.arctan2(y, 0.5)`: x is a number, which the loop sees as a step of zero."""
+    return np.arctan2(y, ATAN2_NUMBER)
+
+
+def _atan2_number_y(y, x):
+    """Call `np.arctan2(0.5, x)`: y is a number, which the loop sees as a step of zero."""
+    return np.arctan2(ATAN2_NUMBER, x)
+
+
+def _atan2_shifted_out(y, x):
+    """Call `np.arctan2(y[1:], x[1:], out=y[:-1])`: the output overlaps y one element behind it."""
+    a = np.asarray(y)
+    if a.ndim != 1 or a.size < 2:
+        return np.arctan2(y, x)
+    return np.arctan2(a[1:], np.asarray(x)[1:], out=a[:-1]), a
+
+
+def _atan2_where(y, x):
+    """Call `np.arctan2(y, x, out=zeros, where=mask)`, every third element masked."""
+    shape = np.broadcast(np.asarray(y), np.asarray(x)).shape
+    mask = (np.arange(int(np.prod(shape))) % 3 != 0).reshape(shape)
+    out = np.zeros(shape, np.result_type(np.asarray(y), np.asarray(x), 1.0))
+    return np.arctan2(y, x, out=out, where=mask)
+
+
+def _atan2_reduce(y, x):
+    """Call `np.arctan2.reduce(y)`.
+
+    Over one dimension the loop's output steps by zero and is its y, each
+    result the next element's y, which is NumPy's. Over the rows of a matrix
+    the output is a whole row and exactly the loop's y, which the kernel
+    takes, a row at a time.
+    """
+    return np.arctan2.reduce(y)
+
+
+def _atan2_accumulate(y, x):
+    """Call `np.arctan2.accumulate(y)`: the loop's y is its output one element behind, which is NumPy's."""
+    return np.arctan2.accumulate(y)
+
+
+def _atan2_degrees(y, x):
+    """Call `np.rad2deg(np.arctan2(y, x)) % 180`, as skimage's hog does."""
+    return np.rad2deg(np.arctan2(y, x)) % 180
+
+
+# The spellings of the layout sweep: label, call, and whether the loop TAKES
+# a plain float64 call, NEVER does, or MAYBE does.
+ATAN2_SPELLINGS = (
+    ("np.arctan2(y, x)", _atan2, TAKES),
+    ("np.arctan2(y, x, out=y)", _atan2_out_y, TAKES),
+    ("np.arctan2(y, x, out=x)", _atan2_out_x, TAKES),
+    ("np.arctan2(y, x, out=out)", _atan2_out_other, TAKES),
+    ("np.arctan2(y, y)", _atan2_same, TAKES),
+    ("np.rad2deg(np.arctan2(y, x)) % 180", _atan2_degrees, TAKES),
+    ("np.arctan2(y, 0.5)", _atan2_number_x, TAKES),
+    ("np.arctan2(0.5, x)", _atan2_number_y, TAKES),
+    ("np.arctan2(y[1:], x[1:], out=y[:-1])", _atan2_shifted_out, MAYBE),
+    ("np.arctan2(y, x, where=mask)", _atan2_where, MAYBE),
+    ("np.arctan2.reduce(y)", _atan2_reduce, MAYBE),
+    ("np.arctan2.accumulate(y)", _atan2_accumulate, NEVER),
+)
+
+
+def atan2_cases() -> Iterator[Case]:
+    """Yield the cases of `np.arctan2(y, x)`.
+
+    On ARM64 the kernel takes a float64 call whose output does not step by
+    zero and is y, is x, or shares no byte with either: contiguous operands
+    directly, strided ones and a number for y or x gathered in blocks. An
+    output that overlaps an input in part, the accumulator of
+    np.arctan2.reduce, other element types and other ufuncs are NumPy's. On
+    other architectures every call is NumPy's.
+    """
+    yield from _atan2_value_cases()
+    yield from _atan2_edge_cases()
+    yield from _atan2_layout_cases()
+
+
+def _atan2_value_cases() -> Iterator[Case]:
+    """Yield every float64 value class of y beside random x, and of x beside random y, at every size; then every pair of classes at ATAN2_CROSS_SIZES."""
+    random_y = {n: partial(values, "f64", n, arg="y") for n in VALUE_SIZES}
+    random_x = {n: partial(values, "f64", n, arg="x") for n in VALUE_SIZES}
+    for n, _cls, label, make in value_arrays("f64", arg="y"):
+        yield Case(ATAN2, f"np.arctan2(y, x) f64 {label} x=random", partial(_atan2_pair, make, random_x[n]), _atan2,
+                   ATAN2_KERNEL)
+    for n, _cls, label, make in value_arrays("f64", arg="x"):
+        yield Case(ATAN2, f"np.arctan2(y, x) f64 {label} y=random", partial(_atan2_pair, random_y[n], make), _atan2,
+                   ATAN2_KERNEL)
+    for (n, _cy, label_y, make_y), (m, _cx, label_x, make_x) in itertools.product(
+            value_arrays("f64", ATAN2_CROSS_SIZES, "y"), value_arrays("f64", ATAN2_CROSS_SIZES, "x")):
+        if n == m:
+            yield Case(ATAN2, f"np.arctan2(y, x) f64 {label_y} {label_x.split(' ', 1)[1]}",
+                       partial(_atan2_pair, make_y, make_x), _atan2, ATAN2_KERNEL)
+
+
+def _atan2_edge_cases() -> Iterator[Case]:
+    """Yield the cases built to reach every path of the C library's atan2 and every flag it raises.
+
+    Every pair of ATAN2_EDGE_VALUES, points of every magnitude, points beside
+    the ratios where the algorithm changes path at ordinary magnitudes and at
+    the bounds of the kernel's vector path, and signalling and negative NaNs,
+    each under np.errstate set to raise, warn and ignore; then the timed
+    sizes.
+    """
+    makers = [("every pair of edge values", _atan2_edges), (f"every magnitude n={ATAN2_SPREAD_N}", _atan2_spread)]
+    makers += [(f"beside the path ratios at 2^{e} n={ATAN2_SPREAD_N}", partial(_atan2_paths, e))
+               for e in (0, -30, 40, -511, 511)]
+    makers.append(("signalling and negative NaNs n=1000",
+                   partial(_atan2_pair, partial(unusual_nans, "f64", 1000), partial(values, "f64", 1000, arg="x"))))
+    for label, make in makers:
+        for setting in ("raise", "warn", "ignore"):
+            yield Case(ATAN2, f"np.errstate(all={setting!r}) np.arctan2(y, x) f64 {label}", make,
+                       partial(_atan2_errstate, setting), ATAN2_KERNEL)
+    for n in ATAN2_LARGE_SIZES:
+        yield Case(ATAN2, f"np.arctan2(y, x) f64 n={n} normal", partial(_atan2_normal, n), _atan2, ATAN2_KERNEL)
+        yield Case(ATAN2, f"np.rad2deg(np.arctan2(y, x)) % 180 f64 n={n} gradients", partial(_atan2_gradients, n),
+                   _atan2_degrees, ATAN2_KERNEL)
+
+
+def _atan2_layout_expect(dtype: str, n: int, kind: str, y_variant: Variant, x_variant: Variant) -> str | None:
+    """Say whether the loop takes one case of the layout sweep.
+
+    Args:
+        dtype: One of ATAN2_SWEPT_TYPES.
+        n: Element count.
+        kind: TAKES, NEVER or MAYBE, for plain float64 arrays.
+        y_variant: The layout of y.
+        x_variant: The layout of x.
+
+    Returns:
+        The kernel's name for a plain float64 call it takes; ANY where NumPy
+        decides (another layout, a spelling that MAYBE takes, integers that
+        NumPy converts to float64 first); None otherwise, and wherever the
+        loop is not built.
+    """
+    if ATAN2_KERNEL is None or kind == NEVER or n == 0:
+        return None
+    if dtype == "f64":
+        taken = kind == TAKES and {y_variant.name, x_variant.name} <= set(ATAN2_TAKEN_LAYOUTS) \
+            and y_variant.dims == x_variant.dims
+        return ATAN2_KERNEL if taken else ANY
+    if dtype == "f32":
+        return ANY if "list" in (y_variant.name, x_variant.name) else None
+    return ANY
+
+
+def _atan2_layout_cases() -> Iterator[Case]:
+    """Yield every spelling with y and then x in every layout, the other contiguous, for every swept type, empty and at the layout sizes."""
+    for dtype in ATAN2_SWEPT_TYPES:
+        for n in (0, *LAYOUT_SIZES):
+            for text, call, kind in ATAN2_SPELLINGS:
+                for variant in variants_for(dtype, n):
+                    pairs = (("y", variant, CONTIGUOUS), ("x", CONTIGUOUS, variant))
+                    if variant.dims > 1:
+                        # Both in the same two-dimensional layout, so that they broadcast.
+                        pairs = (("both", variant, variant),)
+                    for which, y_variant, x_variant in pairs:
+                        make = partial(_atan2_pair, partial(_atan2_built, dtype, n, y_variant, "y"),
+                                       partial(_atan2_built, dtype, n, x_variant, "x"))
+                        yield Case(ATAN2, f"{text} {dtype} n={n} {which} layout={variant.name}", make, call,
+                                   _atan2_layout_expect(dtype, n, kind, y_variant, x_variant))
+
+
+def _atan2_built(dtype: str, n: int, variant: Variant, arg: str) -> object:
+    """Build one operand of a layout case: random values of `dtype` in a variant."""
+    return variant.build(values(dtype, n, arg=arg))
+
+
 # --- bottleneck's nanmean, nanstd, nanmin and nanmax -----------------------
 
 # The four functions served through bottleneck, each an operation of its own.
@@ -12783,6 +13104,7 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "inplace": inplace_cases,
     "compare": compare_cases,
     "remainder": remainder_cases,
+    "arctan2": atan2_cases,
     **{f"bn.{function}": partial(bottleneck_cases, function) for function in BN_FUNCTIONS},
     "bn.nanmedian": nanmedian_cases,
     "argsort": argsort_cases,
