@@ -8,9 +8,9 @@ Against the [exit criterion](#exit-criterion):
 
 | Criterion | Result |
 |---|---|
-| `delivery check` passes | Met on ARM64: 176,447 cases, none failing; `clip` has 42,738, 25,452 of them taken by a kernel. Calling the kernel directly with `out == x` in place of the buffer fails 286 of the in-place cases, so the cases see issue 7. x86-64: CI |
+| `delivery check` passes | Met on ARM64: 176,447 cases, none failing; `clip` has 42,738, 25,452 of them taken by a kernel. Calling the kernel directly with `out == x` in place of the buffer fails 286 of the in-place cases, so the cases see issue 7. x86-64, with the 2 MB limit: 691,253 cases on the Intel Core i5-14600KF, none failing; `clip` has 43,701, 26,213 of them taken by a kernel |
 | NumPy's own tests agree | Met for `-k clip`: 186 tests, same outcome with and without hotkernels |
-| Several times faster than NumPy at the issue's shapes, not slower at a million elements | Met; table below |
+| Several times faster than NumPy at the issue's shapes, not slower at a million elements | Met on ARM64; table below. On x86-64 met only with a size limit: through the buffer the call was 0.88x to 0.98x of NumPy's speed at a million elements, so arrays above 2 MB are left to NumPy (the x86-64 table below) |
 | `min_char_rnn`'s clip calls are taken | Met: all 1,500, none left to NumPy (before: 1,500 left). The run is 1.01x to 1.02x over NumPy, against 0.99x recorded before; the clip was about 4% of the program |
 
 From Python, with paired, alternating batches, the best of nine each way. Taken while other jobs ran on the machine (load average 4.0 to 4.5), so the figures are rough; the ratios are what to read.
@@ -27,13 +27,26 @@ From Python, with paired, alternating batches, the best of nine each way. Taken 
 
 For comparison, `np.clip(x, -5, 5)` into a new array, float64: 1.34 µs at 100 x 100 and 135 µs at a million elements. The copy costs the in-place call about 0.85 µs and 125 µs there; at 100 x 1 the in-place call is the faster of the two, since it allocates nothing. `delivery time --only clip` gives the same picture at its sizes: `np.clip(x, -0.5, 0.5, out=x)` on float64 14.8x at 16 elements, 3.7x at 4,096 and 2.5x at 1,048,576; `x.clip(-0.5, 0.5, out=x)` on float32 11.5x, 6.5x and 4.7x.
 
-x86-64 was not measured: there is no such machine here. There NumPy's own clip loop is vectorised, and the gain without `out` at a million elements is close to none, so in place it may be slower than NumPy at large sizes by about the cost of the copy. On small arrays the call path skipped is the same on both.
+**x86-64** ([issue 198](https://github.com/sofeikov/hotkernels/issues/198)). Measured on the Intel Core i5-14600KF from Python, by `delivery time`'s method (best of nine alternating batches, the timing thread pinned to a performance core), on a quiet machine at a load average of 0.84, before the limit below was added. Each column is how many times faster than NumPy the statement is with hotkernels installed:
+
+| Elements | Bytes, float64 | `np.clip(x, -0.5, 0.5, out=x)`, float64 | `x.clip(-0.5, 0.5, out=x)`, float64 | `np.clip(x, -0.5, 0.5, out=x)`, float32 | `x.clip(-0.5, 0.5, out=x)`, float32 | `np.clip(x, -0.5, 0.5)`, float64, a new array |
+|---|---|---|---|---|---|---|
+| 4,096 | 32 KB | 3.24x | 2.87x | 5.44x | 3.91x | 2.80x |
+| 65,536 | 512 KB | 1.39x | 1.12x | 1.36x | 1.39x | 1.42x |
+| 262,144 | 2 MB | 1.08x | 1.12x | 1.33x | 1.09x | 1.05x |
+| 524,288 | 4 MB | 0.89x | 0.94x | 1.09x | 1.02x | 1.04x |
+| 1,048,576 | 8 MB | 0.88x | 0.93x | 0.98x | 0.93x | 1.07x |
+| 4,194,304 | 32 MB | 0.85x | 0.90x | 0.99x | 0.94x | 1.00x |
+| 16,777,216 | 128 MB | 0.75x | 0.84x | 0.75x | 0.83x | 1.10x |
+
+By the size of the array in bytes, both element types agree: up to 2 MB, the size of the core's second-level cache, the in-place call is faster than NumPy (float32 at 2 MB is the 524,288 row: 1.09x and 1.02x); from 4 MB it is slower, by up to a quarter at 16,777,216 elements. NumPy's own clip loop is vectorised on x86-64, so once the array no longer fits in that cache the extra copy through the buffer costs more than skipping NumPy's call path saves. A clip into a new array is never slower than NumPy at these sizes. So on x86-64 the binding clips in place only arrays of up to 2 MB, and leaves larger ones to NumPy; see [What changed in the building](#what-changed-in-the-building). In `delivery time`'s own run the in-place rows at a million elements were 1.01x on float64 and 0.96x to 1.00x on float32: the table above is the finer sweep, at more sizes, and its one-sided result at 16 million elements is what decides.
 
 ## What changed in the building
 
 - **The copy goes the other way.** Proposed: the kernel clips a run into the buffer, then the buffer is copied over the run. Built: the run is copied into the buffer, and the kernel clips the buffer back over the run. The ARM64 kernels load with `ldnp`, a non-temporal hint, so the run the kernel had just read was not kept in the cache for the copy that wrote it: at a million float64 elements the proposed order took 295 µs and the built one 252 µs, and at 100 x 100 2.65 µs against 2.14 µs.
 - **The run is 4 KB.** Measured with the built order: 2 KB and 4 KB level, 8 KB 5% to 10% slower, and from 16 KB a million float64 elements took 1.2 ms or more, twice NumPy's time, the C library's copy of that size apparently leaving the cache. A float64 run is 512 elements and a float32 run 1,024, above every threshold of the kernels' fast paths. The buffer is 4 KB of stack, beside the 2 KB other hooks keep there.
 - **One element through the loop.** Given `out`, NumPy hands the clip loop a step other than the element size for a single element, and the loop hook leaves such a call to NumPy, as it did before. Only a one-element in-place clip whose bounds the function hook declines (a float32 denormal bound, say) is affected; `delivery check` states it.
+- **A size limit on x86-64.** Not proposed, since x86-64 could not be measured when this was written. On the Intel Core i5-14600KF an in-place clip through the buffer is faster than NumPy up to 2 MB of array and slower from 4 MB ([table above](#status)), so there the function, method and loop hooks take an in-place clip only of an array of up to 2 MB (`CLIP_IN_PLACE_MAX_BYTES` in `hook_function.c`): 262,144 float64 or 524,288 float32 elements. A larger array is clipped by NumPy, at NumPy's speed. Apple Silicon has no limit: there the call is 2.5x faster than NumPy at a million float64 elements. `delivery check` has cases at the limit and one element above it, through each of the three hooks. Calling the x86-64 kernels on the array itself, which [the section on the kernels](#why-the-kernels-are-wrong-in-place) argues is probably right, would save the copy at every size; it needs the judge to check the kernels in place first, and is not done here.
 - **Flags.** As proposed, cleared once after the last run. A run with a NaN leaves the invalid flag set, so the next run's kernel finds it set and takes its slower path for a stale flag; on NaN-free data nothing changes.
 
 
