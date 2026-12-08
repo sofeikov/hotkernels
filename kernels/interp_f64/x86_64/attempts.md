@@ -96,3 +96,40 @@ The candidates the design lists for this family (`docs/x86-64-design.md`):
 - **`out` is working storage during the call,** and the sample points must hold no NaN, as on ARM64.
 
 Left untried: the two `xp` values and the two `fp` values of a query loaded as pairs in place of four gathers; skipping the second expression, which is only needed when the first is a NaN.
+
+## Few queries: the timed 15-query set
+
+Issue 431 made the spec time 15 queries (`k15`). Before attempt 2 that call took the general path: the last four queries first, searched and valued in registers, then one chunk of three vectors whose positions live in `out`, each searched to the end in turn. The `k15` table of `judge run` on the kernel of attempt 1 (locked, `main` at d888bcd):
+
+| n | kernel | naive C | speedup [95%] | NumPy | speedup [95%] |
+|---|---|---|---|---|---|
+| 16 | 62.9 ns | 49.1 ns | 0.78x [0.78 – 0.78] | 560.0 ns | 8.90x [8.89 – 8.90] |
+| 64 | 83.7 ns | 67.9 ns | 0.81x [0.81 – 0.81] | 596.3 ns | 7.13x [7.12 – 7.13] |
+| 256 | 102.6 ns | 84.6 ns | 0.82x [0.82 – 0.82] | 623.4 ns | 6.08x [6.07 – 6.08] |
+| 1,024 | 117.2 ns | 97.1 ns | 0.83x [0.83 – 0.83] | 649.4 ns | 5.54x [5.54 – 5.54] |
+| 4,096 | 147.8 ns | 114.7 ns | 0.78x [0.78 – 0.78] | 653.8 ns | 4.42x [4.42 – 4.43] |
+| 16,384 | 196.0 ns | 141.3 ns | 0.72x [0.72 – 0.72] | 692.6 ns | 3.53x [3.53 – 3.54] |
+| 65,536 | 246.5 ns | 175.3 ns | 0.71x [0.71 – 0.71] | 743.8 ns | 3.02x [3.02 – 3.02] |
+| 262,144 | 310.2 ns | 222.4 ns | 0.72x [0.72 – 0.72] | 777.4 ns | 2.51x [2.50 – 2.51] |
+| 1,048,576 | 395.7 ns | 242.0 ns | 0.61x [0.61 – 0.61] | 776.6 ns | 1.96x [1.96 – 1.97] |
+| 4,194,304 | 545.0 ns | 293.2 ns | 0.54x [0.54 – 0.54] | 809.2 ns | 1.48x [1.48 – 1.49] |
+| 16,777,216 | 648.0 ns | 370.6 ns | 0.57x [0.57 – 0.57] | 838.5 ns | 1.29x [1.29 – 1.30] |
+| overall | | | 0.71x [0.71 – 0.71] | | 3.50x [3.49 – 3.50] |
+The kernel lost to the naive C at every size. The judge repeats the same 15 queries (one input in the timing pool from 4,096 elements), so the naive C's branches are learnt; the kernel paid the gather chain of a search step, about 26 cycles, twice over, and a store and a load of the positions per step for twelve of the queries. See attempts 4 to 6 of the `searchsorted_f64` log, which met the same table first.
+
+## 2. Four to sixteen queries in registers, the first three steps without a gather
+
+- **Idea:** what `searchsorted_f64` kept in its attempts 4 and 6, with this kernel's `<=`. Vector i holds the queries from `min(4i, queries - 4)`; the four are searched together with their positions in registers. From n = 4 the first three steps compare every query with the seven elements their probes can be (`xp[h1-1]`; `xp[h2-1]`, `xp[h1+h2-1]`; four for the third step) and blends pick the compares the search would have made, so the result is the sequential search's for any data; n = 2 and 3 take a broadcast step and gathers. Then the values, vector by vector, with the same code as the chunked path (now a macro): the positions of vectors 1 to 3 wait below the stack pointer, so a store of one vector's values, which may overlap the next vector, never overwrites a position still to be read. A query in two vectors gets the same value twice.
+- **check:** pass, 217,466 cases
+- **compare:** significantly faster, 1.185x [1.183 – 1.188]; `k15` 1.67x [1.66 – 1.68], from 1.48x at 1,024 sample points to 1.88x at 4,194,304; the default and `many` sets 1.00x. (Load average 2.1 by the judge; the processor was otherwise idle.)
+
+  | n | old | new | speedup |
+  |---|---|---|---|
+  | 16 | 64.0 ns | 42.8 ns | 1.49x |
+  | 1,024 | 117.3 ns | 79.4 ns | 1.48x |
+  | 65,536 | 250.5 ns | 140.0 ns | 1.79x |
+  | 262,144 | 311.9 ns | 168.4 ns | 1.86x |
+  | 1,048,576 | 402.2 ns | 226.2 ns | 1.79x |
+  | 16,777,216 | 648.3 ns | 356.5 ns | 1.83x |
+
+- **Kept:** yes
