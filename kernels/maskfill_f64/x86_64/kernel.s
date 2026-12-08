@@ -16,14 +16,25 @@
 # value is stored to each: a cache line with no selected element is not
 # touched at all.
 #
+# So no path writes an element the mask does not select, and the caller need
+# not own x exclusively: another thread may write the unselected elements
+# meanwhile. (The ARM64 kernel rewrites them with their own bits.)
+#
+# x is first brought to a 32-byte boundary, so that no masked store
+# straddles two cache lines, and in a long array each dense block prefetches
+# the lines PREFETCH_AHEAD bytes ahead, since nothing else loads them before
+# the stores.
+#
 # Paths, by what is left:
+#   first       one masked store of the first four elements, then up to
+#               three of them are skipped to reach the boundary
 #   32 or more  blocks of 32: one mask word, then four single stores or eight
 #               masked stores
 #   after them  one masked store per 4, then one for the last four elements,
 #               which overlaps the ones before it
 #   n of 1..3   one element at a time, with a branch
 
-# A block with more selected elements than this is blended.
+# A block with more selected elements than this takes masked stores.
 .set SPARSE_MAX, 4
 
 # How far ahead of a dense block its lines are prefetched, in bytes.
