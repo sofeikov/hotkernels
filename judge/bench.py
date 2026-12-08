@@ -127,7 +127,7 @@ def _pool_size(elements: int) -> int:
 
 
 def _inputs(k: Kernel, dist: str, n: int, seed: int,
-            scalars: dict[str, int | float]) -> dict[str, np.ndarray]:
+            scalars: dict[str, int | float], classes: dict[str, str] | None = None) -> dict[str, np.ndarray]:
     """Build one set of timing inputs, from the spec's distribution or random data.
 
     Args:
@@ -137,6 +137,9 @@ def _inputs(k: Kernel, dist: str, n: int, seed: int,
         seed: Seed of the random data.
         scalars: The scalar values of the call, by argument name. They give
             the length of any input sized by a Scalar.
+        classes: Input argument name -> the value class it takes instead of
+            random data: the timed scalar set's `timed_classes`. Never given
+            with a distribution, which the spec format forbids.
 
     Returns:
         One contiguous array per input argument, by argument name.
@@ -145,7 +148,8 @@ def _inputs(k: Kernel, dist: str, n: int, seed: int,
         rng = np.random.default_rng([seed, n, cases._crc(dist)])
         made = k.distributions[dist](rng, n)
         return {a.name: np.ascontiguousarray(made[a.name], np_dtype(a.dtype)) for a in k.ins}
-    return {a.name: cases.default_input(a, n, seed, scalars) for a in k.ins}
+    classes = classes or {}
+    return {a.name: cases.default_input(a, n, seed, scalars, classes.get(a.name, cases.RANDOM)) for a in k.ins}
 
 
 class Harness:
@@ -302,7 +306,7 @@ def _timing_setup(k: Kernel, harness: Harness, contenders: dict[str, int | None]
     # A scalar can make a buffer longer than `n`; the pool is sized by the
     # largest, so that all of it still fits the fastest cache.
     npool = _pool_size(k.largest_buffer(n, scalars))
-    pool = [_inputs(k, dist, n, seed, scalar_values) for seed in range(npool)]
+    pool = [_inputs(k, dist, n, seed, scalar_values, k.timed_classes(scalars)) for seed in range(npool)]
     outs = _placed_outputs(k, pool, n, scalar_values, placement)
     native_scalars = [scalar_values[a.name] for a in k.scalars]
 
