@@ -55,7 +55,9 @@
 // rest of the call: that group and the following ones take the search. A NaN
 // fma result sends one group through the search and stage 2, and ordered
 // mode resumes after it. Over the whole call j walks at most m steps, a
-// third of a step per query at most.
+// third of a step per query at most. With fewer than five queries per point
+// most groups of four straddle an interval, so there stage 1 alone walks
+// (Lwk), storing jc, and stage 2 follows as for a search.
 //
 // Registers:
 //   x1 xp, x2 fp, x4 n, x5 queries (on entry), x3 group size in bytes,
@@ -64,8 +66,8 @@
 //   x10 h, x17 &a[h - 1], x16 passes left, x0 and x5-x8 scratch
 //   v0-v7, v16-v23 bases (stage 1), v24-v26 scratch,
 //   v27 a[p - 1] (both lanes), v28 m - p (four lanes), v31 h (four lanes),
-//   d29 j between ordered groups, d30 mode: 0 search, 1 ordered, 2 one
-//   group by search then ordered
+//   d29 j between ordered groups, d30 mode: 0 search, 1 ordered in blocks,
+//   2 one group by search then 1, 3 ordered by the walk alone
 .text
 .globl _interp_f64
 .p2align 2
@@ -101,7 +103,12 @@ Lgroups:
     and     x6, x6, x7
     cmn     x6, #1
     b.ne    Lgroups_setup           // some pair out of order, or a NaN
-    mov     x6, #1
+    mov     x6, #1                  // blocks of four in one interval
+    add     x7, x4, x4, lsl #2      // 5n
+    cmp     x7, x5
+    b.ls    Lgroups_mode
+    mov     x6, #3                  // fewer than 5 per point: walk, then stage 2
+Lgroups_mode:
     fmov    d30, x6
 Lgroups_setup:
     mov     x11, x5                 // queries; x5 is scratch from here
@@ -679,6 +686,8 @@ Lagain:
     cbz     x8, Lsearch
     cmp     x8, #1
     b.eq    Lord
+    cmp     x8, #3
+    b.eq    Lwk
     mov     x8, #1                  // one group by search, then ordered again
     fmov    d30, x8
 Lsearch:
@@ -687,6 +696,63 @@ Lsearch:
     b       Lg16
 Ldone:
     ret
+
+    // Walk mode: stage 1 alone by walking the sample points, for 3 to 5
+    // queries per point, where most groups of four straddle an interval.
+    // j = the count of a[i] <= v for the previous query, kept in d29
+    // between groups; the query belongs to j while lo = a[j-1] <= v < a[j]
+    // = hi. jc goes to out, and stage 2 (Lp2) follows as for a search.
+    // x10 j, x16 m, x17 a - 8, x5 query, x6 out, x7 end; d1 lo, d2 hi
+Lwk:
+    fmov    x10, d29
+    sub     x16, x4, #2             // m
+    sub     x17, x14, #8
+    mov     x5, x9
+    add     x6, x9, x12
+    add     x7, x9, x3
+    mov     x8, #0xfff0000000000000
+    fmov    d1, x8                  // -inf
+    mov     x8, #0x7ff0000000000000
+    fmov    d2, x8                  // +inf
+    cbz     x10, Lwk_lo
+    ldr     d1, [x17, x10, lsl #3]  // a[j - 1]
+Lwk_lo:
+    cmp     x10, x16
+    b.hs    Lwk_q
+    ldr     d2, [x14, x10, lsl #3]  // a[j]
+Lwk_q:
+    ldr     d0, [x5], #8
+    fcmp    d0, d2
+    b.ge    Lwk_adv                // v >= hi: walk on
+    fcmp    d0, d1
+    b.lt    Lwk_bail               // v < lo, or NaN
+Lwk_store:
+    str     x10, [x6], #8
+    cmp     x5, x7
+    b.lo    Lwk_q
+    fmov    d29, x10
+    mov     x5, x9
+    add     x6, x9, x12
+    lsr     x7, x3, #3
+    b       Lp2
+Lwk_adv:
+    cmp     x10, x16
+    b.hs    Lwk_store              // j = m: every count is m
+    add     x10, x10, #1
+    fmov    d1, d2                  // lo = old hi <= v
+    cmp     x10, x16
+    b.hs    Lwk_inf
+    ldr     d2, [x14, x10, lsl #3]
+    fcmp    d0, d2
+    b.ge    Lwk_adv
+    b       Lwk_store
+Lwk_inf:
+    mov     x8, #0x7ff0000000000000
+    fmov    d2, x8
+    b       Lwk_store
+Lwk_bail:
+    fmov    d30, xzr
+    b       Lagain
 
     // Ordered mode: both stages, walking the sample points. j = the count
     // of a[i] <= v for the previous query, kept in d29 between groups. A

@@ -464,3 +464,38 @@ waiting 20 minutes, at the load given.
   The last one loses at 16 points because the queries above the last sample
   point, about one in seventeen there, all go one at a time; at 4,096 these
   local figures moved by up to 1.5x between runs at loads of 15 to 50.
+
+## 16. Three to five queries per point: the walk alone, then stage 2
+
+- **Idea:** attempts 14 and 15 side by side, chosen by the number of
+  queries per point: from five, attempt 15's groups of four in one interval;
+  from three to five, attempt 14's walk, which stores `jc` for the vector
+  stage 2. `d30` holds the mode, 3 for the walk.
+- **check:** pass, 227,553 cases
+- **compare:** significantly faster, 1.005x [1.002 – 1.008], load 7.5 at the
+  start and 41.1 at the end; borderline, so run again: 1.006x [1.005 – 1.008],
+  load 7.5 and 10.8. `ordered` 1.02x and 1.03x overall: 1.21x and 1.20x at
+  4,096 points (about five queries per point, 59.8 to 48.4 µs), every other
+  size level except 1,024 at 1.13x in the second run only. The other three
+  sets 1.00x.
+- **Kept:** yes
+- **Notes:** the crossover between the two modes was measured locally at
+  loads of 50 to 90, where the groups of four varied by up to 1.5x from run
+  to run at the same ratio and the walk did not: the walk was ahead at 4 to
+  5 queries per point and behind from 6, at 5.5 either way. Five it is.
+
+## Not tried, or left
+
+- **Fewer misses in the walk below three queries per point.** Below three,
+  most queries move `j` and the branch that does it mispredicts; the search
+  is used there. A branchless step (`j += a[j] <= v`, repeated) puts a load
+  and a compare on the chain of every query; at ten queries per point the
+  branch is right nine times in ten.
+- **The `v >= xp[j+1]` choice out of the groups of four** (in the table of
+  attempt 15): 8% to 12% locally from 64 to 1,024 points, lost at 16 points
+  unless the queries above the last sample point get a block path of their
+  own. Small against the noise of this machine's `compare`.
+- **A guess from the previous interval, as NumPy does,** for ratios below
+  three: each query would still search, from a closer start. Not tried.
+- **x86-64:** not attempted here; this run is on the Apple M1 Pro only. The
+  issue's own figures are from x86-64, where NumPy was faster than the kernel.
