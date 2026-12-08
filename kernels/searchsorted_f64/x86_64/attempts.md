@@ -178,3 +178,18 @@ The kernel lost to the naive C from 4,096 elements up. The judge's timing pool h
 
 - **Kept:** yes
 - **Notes:** about 3.5 ns a call saved, as expected for two gather steps; less than the 58 cycles of chain that were taken out, because consecutive calls overlap.
+
+## 7. No zeroing of the gathers' destinations in the register loop
+
+- **Idea:** a gather merges into its destination, which makes the destination an input; the four `vpxor` that clear it before each gather of attempt 4's loop were there so that no gather waits for an earlier one. Here the destination is the previous step's compare result, ready before the new positions are, so the zeroing buys nothing on the chain and costs four slots a step in the reorder buffer, which bounds how much of the next call overlaps.
+- **check:** pass, 199,253 cases
+- **compare:** no significant difference, 1.000x [0.999 – 1.001]; `k15` 1.00x at every size.
+- **Kept:** no
+
+## 8. The fourth step without a gather as well, by `vpermps`
+
+- **Idea:** attempt 6 for one more step. The fourth probe is one of eight elements, by the outcomes of the first three. They are put in two vectors of four (the first step's outcome clear, and set), each in the order `2*m2 + m3`; `vpermps` picks the probe from each with indices built from the masks, `(m2 & 4) + (m3 & 2) + (0, 1)` in each 64-bit lane, and a blend by `m1` chooses. The two vectors and four halves do not fit the 128 bytes below the stack pointer, so the path moves `rsp` down by 232 bytes and back. Taken from n = 8; 4 to 7 keep attempt 6's three steps.
+- **check:** pass, 199,918 cases (the first version failed with `SIGSEGV`: it stored the frame with aligned moves, and `rsp` is only 16-byte aligned)
+- **compare:** no significant difference, 0.999x [0.995 – 1.002]; `k15` 1.00x overall: 1.03x from 16,384 to 262,144 elements, 0.93x to 0.95x at 16 and 64, level from 1,048,576.
+- **Kept:** no
+- **Notes:** the step saved is paid for in setting up: eight scalar loads and inserts for the candidates, six stores of the frame and their reloads, and two `vpermps` and a blend a vector, about as much as the gather they replace once the calls overlap.
