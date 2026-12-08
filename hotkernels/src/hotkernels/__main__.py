@@ -1,7 +1,10 @@
 """`python -m hotkernels`: run a script or a module with hotkernels installed.
 
-    python -m hotkernels [--inexact] [--report] script.py [args ...]
-    python -m hotkernels [--inexact] [--report] -m module [args ...]
+    python -m hotkernels [--inexact] [--report] [--profile FILE] script.py [args ...]
+    python -m hotkernels [--inexact] [--report] [--profile FILE] -m module [args ...]
+
+`--profile FILE` runs it inside `hotkernels.profile()` and saves the profile
+to FILE when it ends, as JSON to attach to an issue.
 
 The script runs as `python script.py` would run it, as `__main__`, with its
 own arguments in `sys.argv` and its directory first on `sys.path`, so it needs
@@ -14,6 +17,7 @@ the options, everything is passed to the script untouched.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import runpy
@@ -25,6 +29,7 @@ import hotkernels
 # The command's options.
 INEXACT = "--inexact"
 REPORT = "--report"
+PROFILE = "--profile"
 MODULE = "-m"
 HELP = ("-h", "--help")
 # Ends the options, for a script whose name starts with a dash.
@@ -34,14 +39,16 @@ END_OF_OPTIONS = "--"
 USAGE_ERROR = 2
 
 USAGE = """\
-usage: python -m hotkernels [--inexact] [--report] script.py [args ...]
-       python -m hotkernels [--inexact] [--report] -m module [args ...]
+usage: python -m hotkernels [--inexact] [--report] [--profile FILE] script.py [args ...]
+       python -m hotkernels [--inexact] [--report] [--profile FILE] -m module [args ...]
 
 Runs the script or module as python would, with hotkernels.install() in
 effect, and exits with its status.
 
-  --inexact   also install the kernels that are not bit-identical to NumPy
-  --report    print hotkernels.report() to standard error when it ends"""
+  --inexact        also install the kernels that are not bit-identical to NumPy
+  --report         print hotkernels.report() to standard error when it ends
+  --profile FILE   record the NumPy calls it makes with hotkernels.profile(),
+                   save them to FILE as JSON and print them to standard error"""
 
 # The command's logger. Not `__name__`: run with -m, that is "__main__", the
 # same logger as a user's script that calls logging.getLogger(__name__).
@@ -62,6 +69,8 @@ class Invocation:
     inexact: bool
     # Whether to print the report when the script ends.
     report: bool
+    # Where to save a profile of the script's NumPy calls, or None for no profile.
+    profile: str | None
     # The script's path, or the module's name when `is_module` is set.
     target: str
     # Whether `target` is a module to run as `python -m` would.
@@ -80,6 +89,7 @@ def parse(argv: list[str]) -> Invocation | None:
         What to run, or None when help was asked for.
     """
     inexact = report = False
+    profile = None
     position = 0
     while position < len(argv):
         arg = argv[position]
@@ -89,13 +99,18 @@ def parse(argv: list[str]) -> Invocation | None:
             inexact = True
         elif arg == REPORT:
             report = True
+        elif arg == PROFILE:
+            if position + 1 == len(argv):
+                raise UsageError("--profile needs a file to save the profile to")
+            position += 1
+            profile = argv[position]
         elif arg == MODULE:
             if position + 1 == len(argv):
                 raise UsageError("-m needs a module name")
-            return Invocation(inexact, report, argv[position + 1], True, argv[position + 2:])
+            return Invocation(inexact, report, profile, argv[position + 1], True, argv[position + 2:])
         elif arg.startswith(MODULE) and not arg.startswith("--"):
             # Python's own -mmodule spelling, with no space.
-            return Invocation(inexact, report, arg[len(MODULE):], True, argv[position + 1:])
+            return Invocation(inexact, report, profile, arg[len(MODULE):], True, argv[position + 1:])
         elif arg == END_OF_OPTIONS:
             position += 1
             break
@@ -106,32 +121,47 @@ def parse(argv: list[str]) -> Invocation | None:
         position += 1
     if position == len(argv):
         raise UsageError("no script or module to run")
-    return Invocation(inexact, report, argv[position], False, argv[position + 1:])
+    return Invocation(inexact, report, profile, argv[position], False, argv[position + 1:])
 
 
 def run(invocation: Invocation) -> None:
-    """Install hotkernels and run the script or module.
+    """Install hotkernels and run the script or module, inside a profile when one is asked for.
 
     A `SystemExit` from the script passes through, so its exit status is the
-    command's.
+    command's. The profile is saved and the report printed however the
+    script ends.
 
     Args:
         invocation: What to run.
     """
     hotkernels.install(inexact=invocation.inexact)
     sys.argv = [invocation.target, *invocation.args]
+    profile = hotkernels.profile() if invocation.profile is not None else contextlib.nullcontext()
     try:
-        if invocation.is_module:
-            # run_module replaces sys.argv[0] with the module's file, as `python -m` does.
-            runpy.run_module(invocation.target, run_name="__main__", alter_sys=True)
-        else:
-            # `python script.py` puts the script's directory first on the path;
-            # under `python -m` that place holds the working directory instead.
-            sys.path[0] = os.path.dirname(os.path.abspath(invocation.target))
-            runpy.run_path(invocation.target, run_name="__main__")
+        with profile:
+            _run_target(invocation)
     finally:
+        if invocation.profile is not None:
+            profile.save(invocation.profile)
+            log.info("%s\n\nSaved to %s", profile, invocation.profile)
         if invocation.report:
             log.info("%s", hotkernels.report())
+
+
+def _run_target(invocation: Invocation) -> None:
+    """Run the script or module as `python` would.
+
+    Args:
+        invocation: What to run; `sys.argv` is already set for it.
+    """
+    if invocation.is_module:
+        # run_module replaces sys.argv[0] with the module's file, as `python -m` does.
+        runpy.run_module(invocation.target, run_name="__main__", alter_sys=True)
+    else:
+        # `python script.py` puts the script's directory first on the path;
+        # under `python -m` that place holds the working directory instead.
+        sys.path[0] = os.path.dirname(os.path.abspath(invocation.target))
+        runpy.run_path(invocation.target, run_name="__main__")
 
 
 def _configure_logging() -> None:

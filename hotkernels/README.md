@@ -43,12 +43,24 @@ hotkernels.uninstall()          # NumPy is exactly as it was
 - `hotkernels.install(bottleneck=False)` leaves bottleneck's functions alone.
 - `with hotkernels.enabled():` installs for the duration of a block, and puts hotkernels back as it found it when the block ends; it takes the same arguments as `install()`.
 
+## Telling us what your code calls
+
+```python
+with hotkernels.profile() as p:
+    run_my_code()
+p.save("numpy-usage.json")     # attach it to an issue
+print(p)                        # or read it here
+```
+
+For each NumPy function, method and ufunc your code calls: how often, how long it took, the element type, size range and memory layout of its first argument, and whether a kernel took it. For each call hotkernels saw and left to NumPy, `x[mask]` and `a + b` included, the condition it did not meet, as written in hotkernels' source. The file holds no array values, no file names and no names from your code. Call `install()` first, or it records NumPy's calls alone. On Python 3.11, which lacks `sys.monitoring`, it records only the calls hotkernels sees.
+
 ## Without changing your code
 
 ```bash
 python -m hotkernels my_script.py --its --own --arguments
 python -m hotkernels -m pytest
 python -m hotkernels --report my_script.py   # print report() to standard error at the end
+python -m hotkernels --profile numpy-usage.json my_script.py   # save a profile of its NumPy calls
 ```
 
 Documentation, the full results and how the kernels are made: [sofeikov.github.io/hotkernels](https://sofeikov.github.io/hotkernels/) and [github.com/sofeikov/hotkernels](https://github.com/sofeikov/hotkernels).

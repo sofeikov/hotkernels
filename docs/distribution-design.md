@@ -62,8 +62,8 @@ A release workflow job on Linux on ARM64 builds the source distribution into a w
 ## `python -m hotkernels`
 
 ```
-python -m hotkernels [--inexact] [--report] script.py [args ...]
-python -m hotkernels [--inexact] [--report] -m module [args ...]
+python -m hotkernels [--inexact] [--report] [--profile FILE] script.py [args ...]
+python -m hotkernels [--inexact] [--report] [--profile FILE] -m module [args ...]
 ```
 
 It calls `install()`, then runs the script or module as `python` would: as `__main__`, with `sys.argv` set to the script and its arguments, and with the script's directory first on `sys.path`. Its exit status is the script's.
@@ -72,8 +72,9 @@ It calls `install()`, then runs the script or module as `python` would: as `__ma
 |---|---|
 | `--inexact` | `install(inexact=True)` |
 | `--report` | Print `report()` to standard error when the script ends, however it ends |
+| `--profile FILE` | Run the script inside `hotkernels.profile()`, and when it ends, however it ends, save the profile to FILE and print it to standard error ([profile-design.md](profile-design.md)). Added later |
 
-**Read by hand, not with `typer`.** The repository's rule is that command lines use `typer`. That would make `typer` and its dependencies (`click`, `rich` and others) a dependency of every installation of a package whose point is one line and no friction. The command has two flags and then passes everything else through untouched, which `typer` is not shaped for in any case. AGENTS.md gets the exception: code that ships in the package reads `sys.argv` itself and stays free of command-line dependencies; development tools still use `typer`.
+**Read by hand, not with `typer`.** The repository's rule is that command lines use `typer`. That would make `typer` and its dependencies (`click`, `rich` and others) a dependency of every installation of a package whose point is one line and no friction. The command has three options and then passes everything else through untouched, which `typer` is not shaped for in any case. AGENTS.md gets the exception: code that ships in the package reads `sys.argv` itself and stays free of command-line dependencies; development tools still use `typer`.
 
 **Output goes through `logging`**, on a logger of the package's own with its own handler on standard error. The root logger is the user's program's, which is running in the same process, so the command does not configure it.
 

@@ -100,6 +100,7 @@ The whole interface:
 | `hotkernels.uninstall()` | Removes every hook. NumPy is exactly as it was |
 | `with hotkernels.enabled():` | `install()` on entry, with the arguments given; on exit hotkernels is as the block found it: `uninstall()` if the block did the installing, otherwise `install()` with the arguments in force before the block |
 | `hotkernels.report()` | Returns what is installed and how often each kernel ran. Printing it gives a table |
+| `with hotkernels.profile() as p:` | Records the NumPy calls the block makes and why each hooked call no kernel took was left to NumPy; `p.save(path)` writes it as JSON to attach to an issue. Added later: [profile-design.md](profile-design.md) |
 
 Rules:
 
@@ -442,6 +443,8 @@ From Python on the Apple M1 Pro, at a million elements, `uv run delivery time` a
 ### Counting
 
 Each hook adds one to a per-kernel counter when it takes a kernel and to a per-operation counter when it passes the call on. `report()` reads them. The type slot of `argmax` and `argmin` is called once per row when NumPy splits a call with `axis=`; while the method hook waits for such a call, the slot records what it did in a mark kept per thread, and the method hook counts the whole call once, under the kernel the slot took or as left to NumPy ([argmax-rows-design.md](argmax-rows-design.md#counting)). The `argsort` slot is counted once per call of the slot: `np.lexsort` counts once per key it sorts by, and once more per run when it sorts keys of two or more dimensions. The stable `np.sort` and `np.lexsort` are served by the `argsort` kernels and counted under names of their own (`sort_stable_f64`, `lexsort_f64` and the like), which `report()` shows as rows of their own, not counted among the kernels. Inner loops run with the lock released, so the counters are atomic objects; see [What changed in the building](#what-changed-in-the-building) for how they are updated.
+
+While `hotkernels.profile()` runs, counting also records why: each place a hook declines a call notes its file and line, and `hk_take` and `hk_pass` hand those places on with the count. When no profile runs this is one load of a flag and a branch not taken. See [profile-design.md](profile-design.md).
 
 ### Installing and uninstalling
 

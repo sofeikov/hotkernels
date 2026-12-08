@@ -755,7 +755,7 @@ static hk_loop loops[LOOP_COUNT] = {
 // an exception set.
 static PyObject *get_ufunc(const char *name) {
     PyObject *umath = PyImport_ImportModule("numpy._core.umath");
-    if (umath == NULL) return NULL;
+    if (umath == NULL) HK_DECLINE(NULL);
     PyObject *ufunc = PyObject_GetAttrString(umath, name);
     Py_DECREF(umath);
     return ufunc;
