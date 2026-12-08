@@ -72,26 +72,38 @@
 
 # The value of four queries (naive.c's cases, read backwards, see above): the
 # positions lo in ymm0 and the queries in ymm4, the answer left in ymm0. Uses
-# ymm1-ymm3, ymm5-ymm12, and the constants ymm13 (zeros), ymm14 (minus ones)
-# and ymm15 (n).
-.macro VALUE
+# ymm1-ymm3, ymm5-ymm12, the general registers \ga and \gb, and the
+# constants ymm13 (zeros), ymm14 (minus ones) and ymm15 (n). j lies in
+# 0 .. n-2, so the pairs at j are inside xp and fp.
+.macro VALUE ga, gb
     vpcmpeqq ymm1, ymm0, ymm13          # lo == 0: v < xp[0], or v is a NaN
     vpcmpeqq ymm2, ymm0, ymm15          # lo == n: v >= xp[n-1]
     vpaddq  ymm3, ymm0, ymm14
     vpsubq  ymm3, ymm3, ymm1
     vpaddq  ymm3, ymm3, ymm2            # j = lo - 1, kept inside 0 .. n-2
-    vpcmpeqd ymm9, ymm9, ymm9
-    vpxor   xmm5, xmm5, xmm5
-    vgatherqpd ymm5, [rsi + ymm3 * 8], ymm9
-    vpcmpeqd ymm9, ymm9, ymm9
-    vpxor   xmm6, xmm6, xmm6
-    vgatherqpd ymm6, [rsi + ymm3 * 8 + 8], ymm9
-    vpcmpeqd ymm9, ymm9, ymm9
-    vpxor   xmm7, xmm7, xmm7
-    vgatherqpd ymm7, [rdx + ymm3 * 8], ymm9
-    vpcmpeqd ymm9, ymm9, ymm9
-    vpxor   xmm10, xmm10, xmm10
-    vgatherqpd ymm10, [rdx + ymm3 * 8 + 8], ymm9
+    # xp[j], xp[j+1] and fp[j], fp[j+1] as 16-byte pairs, by the four j
+    # taken into general registers, then turned into vectors: pairs 0 and 2
+    # in one register, 1 and 3 in another, and the unpacks take the low and
+    # the high element of each.
+    vmovq   \ga, xmm3
+    vpextrq \gb, xmm3, 1
+    vextracti128 xmm9, ymm3, 1
+    vmovupd xmm5, [rsi + \ga * 8]
+    vmovupd xmm7, [rdx + \ga * 8]
+    vmovupd xmm6, [rsi + \gb * 8]
+    vmovupd xmm10, [rdx + \gb * 8]
+    vmovq   \ga, xmm9
+    vpextrq \gb, xmm9, 1
+    vinsertf128 ymm5, ymm5, [rsi + \ga * 8], 1
+    vinsertf128 ymm7, ymm7, [rdx + \ga * 8], 1
+    vinsertf128 ymm6, ymm6, [rsi + \gb * 8], 1
+    vinsertf128 ymm10, ymm10, [rdx + \gb * 8], 1
+    vunpckhpd ymm12, ymm5, ymm6
+    vunpcklpd ymm5, ymm5, ymm6          # xp[j]
+    vmovapd ymm6, ymm12                 # xp[j+1]
+    vunpckhpd ymm11, ymm7, ymm10
+    vunpcklpd ymm7, ymm7, ymm10         # fp[j]
+    vmovapd ymm10, ymm11                # fp[j+1]
     vsubpd  ymm11, ymm10, ymm7
     vsubpd  ymm12, ymm6, ymm5
     vdivpd  ymm11, ymm11, ymm12         # slope
@@ -281,7 +293,7 @@ interp_f64:
 .Lvalue:
     vmovdqu ymm0, [rcx + rbx]
     vmovupd ymm4, [rdi + rbx]
-    VALUE
+    VALUE   rax, r12
     vmovupd [rcx + rbx], ymm0
     add     rbx, 32
     cmp     rbx, r11
@@ -475,22 +487,22 @@ interp_f64:
     vpcmpeqd ymm14, ymm14, ymm14
     vmovq   xmm15, r8
     vpbroadcastq ymm15, xmm15
-    VALUE
+    VALUE   r9, r10
     vmovupd [rcx], ymm0
     mov     rax, [rsp - 8]
     vmovdqu ymm0, [rsp -56]
     vmovupd ymm4, [rdi + rax]
-    VALUE
+    VALUE   r9, r10
     vmovupd [rcx + rax], ymm0
     mov     rax, [rsp - 16]
     vmovdqu ymm0, [rsp -88]
     vmovupd ymm4, [rdi + rax]
-    VALUE
+    VALUE   r9, r10
     vmovupd [rcx + rax], ymm0
     mov     rax, [rsp - 24]
     vmovdqu ymm0, [rsp -120]
     vmovupd ymm4, [rdi + rax]
-    VALUE
+    VALUE   r9, r10
     vmovupd [rcx + rax], ymm0
     vzeroupper
     ret

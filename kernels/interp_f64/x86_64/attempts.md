@@ -133,3 +133,11 @@ The kernel lost to the naive C at every size. The judge repeats the same 15 quer
   | 16,777,216 | 648.3 ns | 356.5 ns | 1.83x |
 
 - **Kept:** yes
+
+## 3. The values' four elements loaded as pairs in place of four gathers
+
+- **Idea:** left untried by attempt 1. `xp[j]` and `xp[j+1]` are adjacent, and so are `fp[j]` and `fp[j+1]`: the four `j` of a vector are taken into two general registers (`vmovq`, `vpextrq`, `vextracti128`), each pair is one 16-byte load, pairs 0 and 2 go into one register and 1 and 3 into another (`vinsertf128` from memory), and `vunpcklpd`/`vunpckhpd` give the four vectors. Eight loads and four inserts in place of four gathers of about seven micro-ops each, and a shorter chain to the division. `j` lies in `0 .. n-2`, so every pair is inside the arrays. Used in both value paths, through the macro.
+- **check:** pass, 216,150 cases
+- **compare:** significantly faster, 1.018x [1.016 – 1.019]; every set 1.02x overall, from 1.06x at 16 sample points down to level from 1,048,576, where the misses of the search dominate.
+- **Kept:** yes
+- **Notes:** the last four queries of a count that is not a multiple of four, in the chunked path, keep their four gathers: no timed set has such a count there.
