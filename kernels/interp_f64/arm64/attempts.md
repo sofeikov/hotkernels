@@ -454,7 +454,7 @@ waiting 20 minutes, at the load given.
 
   | Variant | 16 | 64 | 256 | 1,024 | 4,096 |
   |---|---|---|---|---|---|
-  | Both stages one query at a time, slope per interval, against attempt 14 | 0.93x | 1.03x | 1.04x | 1.06x | 1.08x |
+  | Both stages one query at a time, slope per interval, against attempt 14 | 0.93x | 1.03x | 1.04x | 1.00x | 1.04x |
   | Blocks of eight instead of four (as above, against attempt 14) | 2.14x | 2.45x | 2.42x | 1.90x | 0.88x |
   | Blocks of four, against blocks of eight | 1.00x | 0.99x | 1.05x | 1.18x | 1.47x |
   | Blocks of two, against blocks of four | 0.96x | 0.94x | 0.90x | 0.86x | 1.43x |
