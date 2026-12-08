@@ -53,3 +53,9 @@ Besides the judge, a program outside the repository (a C harness linked with `ke
 - **compare:** significantly faster, 1.045x [1.045 – 1.045]; random 1.05x, gradients 1.04x.
 - **Kept:** yes
 - **Notes:** the outside timing loop: random 2.27 ns an element against 2.39, gradients 3.12 against 3.24. The harness: 323 million elements in a million calls, 0 differ.
+
+## The run recorded
+
+`uv run judge run atan2_f64 --record` after attempt 6, load average 1.5 to 2.4: 6.01x [6.00 – 6.02] over naive C and 7.12x [7.11 – 7.13] over NumPy on random points, 4.01x [4.00 – 4.01] and 4.45x [4.44 – 4.45] on image gradients. At 1,048,576 elements: random 2.55 ms against 17.28 ms for NumPy (6.77x), gradients 3.74 ms against 15.48 ms (4.14x).
+
+With the output 16 bytes behind the input: 0.98x [0.98 – 0.99] of the clear placement overall, from 0.94x at 1,048,576 elements to 1.05x at 262,144. The loop loads `y` and `x` at the top and stores at the bottom of some 150 instructions, so a store waits on nothing a later load needs; the 6% at a million is within what the large sizes vary by from run to run here. Not pursued.
