@@ -21,3 +21,11 @@ Besides the judge, a program outside the repository (a C harness linked with `ke
 - **compare:** significantly faster, 1.047x [1.044 – 1.050]; random 1.05x, gradients 1.04x.
 - **Kept:** yes
 - **Notes:** the outside timing loop: 2.55 ns an element against 2.72. The harness: 9.5 million elements, 0 differ.
+
+## 3. Skip the series when no lane needs it, and the table when no lane needs it
+
+- **Idea:** about 85% of vectors of standard normal points have u >= 1/16 in all four lanes; branch on `vmovmskpd` of u < 1/16 around the series (and around the table when all four lanes take the series), saving some twenty operations on those vectors.
+- **check:** pass
+- **compare:** significantly faster overall, 1.061x [1.056 – 1.065], but not where it matters: random 1.11x up to 16,384 elements and 0.94x from 262,144 up; gradients 1.14x small, 1.02x large.
+- **Kept:** no
+- **Notes:** the gain is the branch predictor learning the judge's repeated small arrays. On a large array, or on new data each call, the branch is mispredicted on about one vector in six and costs more than it saves. Rejected despite the overall figure.
