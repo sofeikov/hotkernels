@@ -43,13 +43,22 @@
 // covered by one more group that ends exactly at the last query and
 // recomputes a few results.
 //
+// Ordered queries (Lord). With at least three queries per sample point and
+// the first five in increasing order, stage 1 walks xp instead of searching:
+// j, the count for the previous query, only moves forward, and a query v
+// keeps it while a[j-1] <= v < a[j] (-inf at j = 0, +inf at j = m), which is
+// exactly the condition for jc = j. Stage 2 is unchanged. A query below that
+// interval, or a NaN, ends ordered mode for the rest of the call. Over the
+// whole call j walks at most m steps, a third of a step per query at most.
+//
 // Registers:
 //   x1 xp, x2 fp, x4 n, x5 queries (on entry), x3 group size in bytes,
 //   x9 group's queries,
 //   x11 last group's queries, x12 out - x, x13 p/2, x14 a = xp + 1, x15 k,
 //   x10 h, x17 &a[h - 1], x16 passes left, x0 and x5-x8 scratch
 //   v0-v7, v16-v23 bases (stage 1), v24-v26 scratch,
-//   v27 a[p - 1] (both lanes), v28 m - p (four lanes), v31 h (four lanes)
+//   v27 a[p - 1] (both lanes), v28 m - p (four lanes), v31 h (four lanes),
+//   d29 j between ordered groups, d30 1 in ordered mode
 .text
 .globl _interp_f64
 .p2align 2
@@ -68,6 +77,26 @@ _interp_f64:
     cmp     x5, #64
     b.lo    Lfew                    // too few queries for a group of 64
 Lgroups:
+    // Ordered mode: three queries per sample point, and the first five in order.
+    fmov    d30, xzr                // not ordered
+    fmov    d29, xzr                // j = 0
+    add     x6, x4, x4, lsl #1      // 3n
+    cmp     x6, x5
+    b.hi    Lgroups_setup           // fewer than 3 queries per point: search
+    ldp     q0, q1, [x0]            // x[0..3]
+    ldr     q2, [x0, #8]            // x[1..2]
+    ldr     q3, [x0, #24]           // x[3..4]
+    fcmge   v2.2d, v2.2d, v0.2d
+    fcmge   v3.2d, v3.2d, v1.2d
+    and     v2.16b, v2.16b, v3.16b
+    fmov    x6, d2
+    mov     x7, v2.d[1]
+    and     x6, x6, x7
+    cmn     x6, #1
+    b.ne    Lgroups_setup           // some pair out of order, or a NaN
+    mov     x6, #1
+    fmov    d30, x6
+Lgroups_setup:
     mov     x11, x5                 // queries; x5 is scratch from here
     sub     x5, x4, #2              // m
     clz     x15, x5
@@ -89,12 +118,12 @@ Lgroups:
     mov     x3, #512
     sub     x8, x11, #64
     add     x11, x0, x8, lsl #3     // first query of the last full group
-    b       Lg64
+    b       Lagain
 Lsetup16:
     mov     x3, #128
     sub     x8, x11, #16
     add     x11, x0, x8, lsl #3     // first query of the last full group
-    b       Lg16
+    b       Lagain
 
 Lg64:                               // stage 1 for 64 queries at x9
     ldp     q24, q25, [x9, #0]
@@ -639,11 +668,68 @@ Lp2_next:
     b.eq    Ldone
     mov     x9, x11                 // leftovers: redo the last group's worth
 Lagain:
+    fmov    x8, d30
+    cbnz    x8, Lord
     cmp     x3, #512
     b.eq    Lg64
     b       Lg16
 Ldone:
     ret
+
+    // Ordered mode: stage 1 by walking the sample points. j = the count of
+    // a[i] <= v for the previous query, kept in d29 between groups; the
+    // current query belongs to j while lo = a[j-1] <= v < a[j] = hi.
+    // x10 j, x16 m, x17 a - 8, x5 query, x6 out, x7 end; d1 lo, d2 hi
+Lord:
+    fmov    x10, d29
+    sub     x16, x4, #2             // m
+    sub     x17, x14, #8
+    mov     x5, x9
+    add     x6, x9, x12
+    add     x7, x9, x3
+    mov     x8, #0xfff0000000000000
+    fmov    d1, x8                  // -inf
+    mov     x8, #0x7ff0000000000000
+    fmov    d2, x8                  // +inf
+    cbz     x10, Lord_lo
+    ldr     d1, [x17, x10, lsl #3]  // a[j - 1]
+Lord_lo:
+    cmp     x10, x16
+    b.hs    Lord_q
+    ldr     d2, [x14, x10, lsl #3]  // a[j]
+Lord_q:
+    ldr     d0, [x5], #8
+    fcmp    d0, d2
+    b.ge    Lord_adv                // v >= hi: walk on
+    fcmp    d0, d1
+    b.lt    Lord_bail               // v < lo, or NaN
+Lord_store:
+    str     x10, [x6], #8
+    cmp     x5, x7
+    b.lo    Lord_q
+    fmov    d29, x10
+    mov     x5, x9
+    add     x6, x9, x12
+    lsr     x7, x3, #3
+    b       Lp2
+Lord_adv:
+    cmp     x10, x16
+    b.hs    Lord_store              // j = m: every count is m
+    add     x10, x10, #1
+    fmov    d1, d2                  // lo = old hi <= v
+    cmp     x10, x16
+    b.hs    Lord_inf
+    ldr     d2, [x14, x10, lsl #3]
+    fcmp    d0, d2
+    b.ge    Lord_adv
+    b       Lord_store
+Lord_inf:
+    mov     x8, #0x7ff0000000000000
+    fmov    d2, x8
+    b       Lord_store
+Lord_bail:
+    fmov    d30, xzr
+    b       Lagain
 
     // ---- Fewer queries than a group: eight at once, in general registers.
     // Taken by every call with fewer queries than its group (fewer than 16,

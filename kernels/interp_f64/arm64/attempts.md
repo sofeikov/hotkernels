@@ -371,3 +371,51 @@ Not tried, and why:
   keep its probes cached (about 22 ns a query at 16,777,216); the harness
   gives fresh queries every call and measured 3.3x to 5.4x from 1,048,576.
   Why the gap closes only from 1,048,576 was not looked into.
+
+## Queries in order (issue 237)
+
+[Issue 237](https://github.com/sofeikov/kernel-arena/issues/237): with `x`
+sorted, NumPy's `binary_search_with_guess` starts from the previous query's
+interval, and on x86-64 it was faster than this kernel at a million queries
+against 50,000 sample points. The spec now times 20,000 queries in order
+(`ordered`, the `asc` class): 1,250 per sample point at 16 down to one per
+839 at 16,777,216. Before this run, on the Apple M1 Pro, the kernel was 1.6x
+NumPy there at 16 to 1,024 points, against 21x with random queries.
+
+Each attempt was also checked outside the judge, before it was submitted,
+against `np.interp` bit for bit: 8,000 calls of 1 to 20,000 queries against 1
+to 5,000 points, sorted, sorted with NaN, infinities and values outside the
+range, sorted with every sample point repeated, drawn from the sample points,
+and random, with repeated and infinite sample points and infinite values.
+That harness also gave the local timings quoted (best of seven, through
+ctypes, so about 0.6 µs of call overhead in every figure).
+
+Locked, on `main` at d4547300 and the commits after it. The machine was far
+busier than the brief's threshold of 8 throughout; each `compare` ran after
+waiting 20 minutes, at the load given.
+
+## 14. Ordered queries: walk xp instead of searching
+
+- **Idea:** with at least three queries per sample point and `x[0] <= ... <=
+  x[4]`, stage 1 walks: `j` (the count for the previous query) moves forward
+  while `a[j] <= v`, and a query keeps `j` while `a[j-1] <= v < a[j]`, which
+  is exactly the condition for `jc = j`, so no order is assumed that is not
+  checked. A query below the interval, or a NaN, sends the rest of the call
+  to the search. `j` lives in `d29` across stage 2, the mode in `d30`. Stage 2
+  is the existing vector code. With three queries per point, `j` walks at
+  most a third of a step per query over the call.
+- **check:** pass, 229,535 cases
+- **compare:** significantly faster, 1.050x [1.047 – 1.052], load 56.6 at the
+  start and 68.3 at the end. `ordered` 1.22x [1.21 – 1.23]: 1.73x at 16
+  points, 1.44x at 64, 1.60x at 256, 1.72x at 1,024, 1.28x at 4,096, 1.00x
+  from 16,384 (fewer than three queries per point). The other three sets
+  1.00x at every size.
+- **Kept:** yes
+- **Notes:** the threshold of three queries per point is where the walk
+  stops paying, measured locally with the walk taken at every ratio: 1.72x
+  at 10 per point, 1.54x at 6.7, 1.39x at 4, 1.32x at 3.3, 1.12x at 2.9,
+  1.05x at 2.5, 0.96x at 2, 0.61x at 1.5, 0.46x at 1. Below three, most
+  queries move `j`, and the branch that does it mispredicts. The test of the
+  first five queries costs a random call nothing measurable and lets random
+  data into ordered mode once in 120 calls, where the first query walks and
+  the second leaves.
