@@ -29,3 +29,11 @@ Besides the judge, a program outside the repository (a C harness linked with `ke
 - **compare:** significantly faster overall, 1.061x [1.056 – 1.065], but not where it matters: random 1.11x up to 16,384 elements and 0.94x from 262,144 up; gradients 1.14x small, 1.02x large.
 - **Kept:** no
 - **Notes:** the gain is the branch predictor learning the judge's repeated small arrays. On a large array, or on new data each call, the branch is mispredicted on about one vector in six and costs more than it saves. Rejected despite the overall figure.
+
+## 4. Constant lanes as operands of the main path instead of a block of their own
+
+- **Idea:** a lane glibc answers with a constant (y = 0; x = 0; exponents 57 or more apart, but for x > 0 with y the smaller) went through the main path on (1, 1) and then a block that reloaded y and x, sorted the lanes again and blended the constants in. Instead, give such a lane operands on which the main path computes the constant itself: (|y|, |x|) = (0, 1) gives 0 or pi by x's sign bit, (1, 0) gives pi/2. With u = 0 the series leaves C + C1, which rounds to C (C1 is below half a unit in the last place of C), and the four cases choose C by x's sign as glibc's tests do; (0, 0), both zero, becomes (0, 1). The lanes are sorted once, before the main path, and a lane that is none of these sends the vector to the scalar routine before any arithmetic. The image gradients put a zero in nearly every vector.
+- **check:** pass
+- **compare:** significantly faster, 1.043x [1.042 – 1.044]; random 1.00x, gradients 1.09x.
+- **Kept:** yes
+- **Notes:** the outside timing loop: gradients 3.54 ns an element against 3.84, random unchanged at 2.57. The harness: 32 million elements, 0 differ.

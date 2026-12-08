@@ -43,12 +43,15 @@
 # The table has one quad more than glibc's, read beside row 240's last
 # coefficient and never used.
 #
-# A vector off the main path is computed with 1.0 for those lanes, so that no
-# operation sees a zero, a NaN or an infinity, and then its lanes are sorted:
-# y = 0 takes 0 or pi by x's sign; x = 0, or y's exponent 57 or more above x's,
-# pi/2; x's 57 or more above y's with x < 0, pi. Any other lane (a NaN, an
+# A vector with a lane off the main path has its lanes sorted first. A lane
+# glibc answers with a constant is given operands on which the main path
+# gives that constant, exactly: (|y|, |x|) = (0, 1) for y = 0, where the
+# result is 0 or pi by x's sign bit, and for x < 0 with x's exponent 57 or
+# more above y's, pi; (1, 0) for x = 0, and for y's exponent 57 or more above
+# x's, pi/2. (With u = 0 the series leaves C + C1, whose sum rounds to C, and
+# the cases pick C by x's sign as glibc's tests do.) Any other lane (a NaN, an
 # infinity, a magnitude glibc scales, or a quotient that may underflow) sends
-# the four elements to the scalar routine.
+# the four elements to the scalar routine before anything is computed.
 #
 # The vector's results are stored only after that test, so out may be y or x.
 # The last n % 4 elements go to the scalar routine, and so does every element
@@ -69,9 +72,8 @@
 # returns with jmp r11, so the kernel calls no function. The loop's
 # registers wait in the red zone, [rsp - 48] to [rsp - 8], meanwhile.
 #
-# The vector path keeps notmain at [rsp - 128], the series' result at
-# [rsp - 96] and the table's c1 at [rsp - 64], also in the red zone, while a
-# vector is computed. rbx, rbp and r12 hold row offsets; they are pushed on
+# The vector path keeps the series' result at [rsp - 96] and the table's c1
+# at [rsp - 64], also in the red zone, while a vector is computed. rbx, rbp and r12 hold row offsets; they are pushed on
 # entry and popped before the return. The constants
 # and cij are glibc's (IBM Accurate Mathematical Library, uatan.tbl and
 # atnat2.h).
@@ -115,7 +117,6 @@ atan2_f64:
     vpcmpgtq ymm4, ymm7, ymm4                       # one below 2^-500 or zero
     vpor    ymm4, ymm4, ymm6
     vpor    ymm4, ymm4, ymm5                        # not on the main path
-    xor     r10d, r10d
     vptest  ymm4, ymm4
     jnz     .Lsanitize
 .Lmain:
@@ -232,9 +233,6 @@ atan2_f64:
     vaddpd  ymm13, ymm13, ymm15                     # zo
     vblendvpd ymm0, ymm13, ymm0, ymm7
     vblendvpd ymm0, ymm0, YMMWORD PTR [rsp - 96], ymm4
-    test    r10d, r10d
-    jnz     .Lspecial
-.Lstore:
     vmovupd ymm1, YMMWORD PTR [rdi + r8*8]
     vandpd  ymm1, ymm1, YMMWORD PTR [rip + .LVsign]
     vorpd   ymm0, ymm0, ymm1                        # y's sign
@@ -243,47 +241,38 @@ atan2_f64:
     jmp     .Lvloop
 
 .Lsanitize:
-    vmovdqu YMMWORD PTR [rsp - 128], ymm4
-    vblendvpd ymm2, ymm2, YMMWORD PTR [rip + .LVone], ymm4
-    vblendvpd ymm3, ymm3, YMMWORD PTR [rip + .LVone], ymm4
-    mov     r10d, 1
-    jmp     .Lmain
-
-.Lspecial:
-    vmovupd ymm1, YMMWORD PTR [rsi + r8*8]
-    vmovupd ymm2, YMMWORD PTR [rdi + r8*8]
-    vandpd  ymm3, ymm1, YMMWORD PTR [rip + .LVabs]
-    vandpd  ymm2, ymm2, YMMWORD PTR [rip + .LVabs]
+    # Lanes off the main path. Those glibc answers with a constant are given
+    # operands on which the main path gives that constant: (0, 1), for y = 0
+    # (0 or pi by x's sign) and for x < 0 with x's exponent 57 or more above
+    # y's (pi); (1, 0), for x = 0 and for y's exponent 57 or more above x's
+    # (pi/2). Any other lane sends the vector to the scalar routine.
     vpxor   ymm9, ymm9, ymm9
-    vpcmpeqq ymm4, ymm2, ymm9                       # y = 0
-    vpcmpeqq ymm5, ymm3, ymm9                       # x = 0
-    vpsrlq  ymm6, ymm2, 52
-    vpsrlq  ymm7, ymm3, 52
-    vpsubq  ymm8, ymm6, ymm7                        # de
-    vpmaxud ymm6, ymm6, ymm7
-    vpcmpeqq ymm6, ymm6, YMMWORD PTR [rip + .LV2047] # infinity or NaN
-    vmovdqa ymm7, YMMWORD PTR [rip + .LVm56]
-    vpcmpgtq ymm7, ymm7, ymm8                       # de <= -57
-    vpcmpgtq ymm8, ymm8, YMMWORD PTR [rip + .LV56]   # de >= 57
-    vpor    ymm10, ymm4, ymm5                       # a zero
-    vpor    ymm11, ymm7, ymm8
-    vpor    ymm11, ymm11, ymm10                     # takes a constant
-    vmovdqu ymm12, YMMWORD PTR [rsp - 128]
-    vpandn  ymm12, ymm11, ymm12                     # would be scaled
-    vpor    ymm12, ymm12, ymm6
-    vpandn  ymm13, ymm10, ymm7
-    vpcmpgtq ymm14, ymm9, ymm1                      # x < 0
-    vpandn  ymm13, ymm14, ymm13                     # de <= -57, x > 0: a division
-    vpor    ymm12, ymm12, ymm13
-    vptest  ymm12, ymm12
+    vpcmpeqq ymm5, ymm2, ymm9                       # y = 0
+    vpcmpeqq ymm6, ymm3, ymm9                       # x = 0
+    vpsrlq  ymm7, ymm2, 52
+    vpsrlq  ymm8, ymm3, 52
+    vpsubq  ymm10, ymm7, ymm8                       # de
+    vpmaxud ymm7, ymm7, ymm8
+    vpcmpeqq ymm7, ymm7, YMMWORD PTR [rip + .LV2047] # an infinity or a NaN
+    vpcmpgtq ymm8, ymm10, YMMWORD PTR [rip + .LV56] # de >= 57
+    vmovdqa ymm11, YMMWORD PTR [rip + .LVm56]
+    vpcmpgtq ymm10, ymm11, ymm10                    # de <= -57
+    vpcmpgtq ymm11, ymm9, ymm1                      # x < 0
+    vpand   ymm10, ymm10, ymm11
+    vpor    ymm10, ymm10, ymm5                      # takes (0, 1)
+    vpor    ymm6, ymm6, ymm8
+    vpandn  ymm6, ymm5, ymm6                        # takes (1, 0)
+    vpor    ymm11, ymm10, ymm6
+    vpandn  ymm4, ymm11, ymm4                       # neither
+    vpor    ymm4, ymm4, ymm7
+    vptest  ymm4, ymm4
     jnz     .Lvfallback
-    vmovapd ymm13, YMMWORD PTR [rip + .LVpi]
-    vblendvpd ymm14, ymm9, ymm13, ymm1              # y = 0: x < 0 ? pi : 0
-    vmovapd ymm15, YMMWORD PTR [rip + .LVhpi]
-    vblendvpd ymm15, ymm15, ymm13, ymm7             # de <= -57 ? pi : pi/2
-    vblendvpd ymm15, ymm15, ymm14, ymm4
-    vblendvpd ymm0, ymm0, ymm15, ymm11
-    jmp     .Lstore
+    vmovapd ymm11, YMMWORD PTR [rip + .LVone]
+    vblendvpd ymm2, ymm2, ymm11, ymm6
+    vblendvpd ymm2, ymm2, ymm9, ymm10               # ay
+    vblendvpd ymm3, ymm3, ymm9, ymm6
+    vblendvpd ymm3, ymm3, ymm11, ymm10              # ax
+    jmp     .Lmain
 
 .Lvfallback:
     lea     r10, [r8 + 4]
