@@ -41,13 +41,44 @@ SHARED_SUFFIX = ".dylib" if _MACH_O else ".so"
 # What the object format puts in front of a C function's name.
 SYMBOL_PREFIX = "_" if _MACH_O else ""
 
-# Tune for the processor the judge is running on.
-_NATIVE_FLAG = "-mcpu=native" if ARCH == ARM64 else "-march=native"
-# ELF code that goes into a shared library has to be position-independent.
-# Mach-O code always is, so macOS gets no extra flag.
-_PIC_FLAGS = [] if _MACH_O else ["-fPIC"]
+# The flag that tunes C for the processor the judge is running on, by
+# architecture; any other architecture gets the x86-64 spelling.
+NATIVE_FLAGS = {ARM64: "-mcpu=native", X86_64: "-march=native"}
+_OTHER_NATIVE_FLAG = "-march=native"
+# What C needs on each object format besides. ELF code that goes into a shared
+# library has to be position-independent; Mach-O code always is. A frame larger
+# than a page must be lowered a page at a time, touching each page, so that it
+# cannot step over the guard page at the end of a thread's stack (the stack
+# rule, docs/stack-probe-design.md). Clang for Linux lowers a large frame in
+# one step unless given -fstack-clash-protection. Apple's clang probes such a
+# frame by default, by calling ___chkstk_darwin, and ignores that flag.
+_MACH_O_C_FLAGS: list[str] = []
+_ELF_C_FLAGS = ["-fPIC", "-fstack-clash-protection"]
+
+
+def c_flags(arch: str, mach_o: bool) -> list[str]:
+    """Return the flags the judge compiles C with on a system.
+
+    The package compiles its C kernels with the same flags (see
+    hotkernels/tools/generate.py), so this also answers for a system other
+    than the one running.
+
+    Args:
+        arch: The processor's architecture, as the judge names it ("arm64",
+            "x86_64").
+        mach_o: True for macOS, which writes Mach-O objects; False for Linux,
+            which writes ELF.
+
+    Returns:
+        The flags, tuning for the processor of the machine that compiles.
+    """
+    native = NATIVE_FLAGS.get(arch, _OTHER_NATIVE_FLAG)
+    system = _MACH_O_C_FLAGS if mach_o else _ELF_C_FLAGS
+    return ["-O3", native, "-std=c11", "-Wall", *system]
+
+
 # The naive reference is always built with exactly these flags.
-C_FLAGS = ["-O3", _NATIVE_FLAG, "-std=c11", "-Wall", *_PIC_FLAGS]
+C_FLAGS = c_flags(ARCH, _MACH_O)
 # An ELF library is marked as needing an executable stack unless every object
 # in it says otherwise, and current Linux refuses to load one that is. Kernels
 # must say so themselves (checked in _elf_issues); this covers the harness.

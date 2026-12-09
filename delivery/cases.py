@@ -15,6 +15,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import ctypes.util
+import importlib
 import itertools
 import math
 import operator
@@ -5877,6 +5878,234 @@ def searchsorted_cases() -> Iterator[Case]:
     yield from searchsorted_float32_cases()
     yield from searchsorted_int_cases()
     yield from searchsorted_edge_cases()
+    yield from searchsorted_index_cases()
+
+
+# The module of the pandas cases, imported when a case is built rather than
+# with this file, so that every other command keeps its start-up time.
+PANDAS = "pandas"
+# Length of the sorted array in the cases of a pandas Index as the needles
+# that the search kernels take: longer than any count over a short array.
+INDEX_TABLE_N = 1000
+# Bins of the pd.cut cases and quantiles of the pd.qcut ones: the shapes of
+# a histogram of six bins and of quartiles.
+CUT_BINS = 6
+QCUT_QUANTILES = 4
+
+
+def _pandas():
+    """Import pandas and return it; see PANDAS."""
+    return importlib.import_module(PANDAS)
+
+
+def _copying_array(values: np.ndarray):
+    """Return an object whose `__array__` gives a fresh copy of `values` on every call.
+
+    Args:
+        values: The values it stands for.
+
+    Returns:
+        An instance of a class that is not pandas', which the binding must
+        leave to NumPy whatever its `__array__` returns.
+    """
+
+    class CopyingArray:
+        """Stands for an array and copies it on every conversion."""
+
+        def __array__(self, dtype=None, copy=None):
+            """Return a new copy of the values, of `dtype` if one is asked for.
+
+            Args:
+                dtype: The element type NumPy asks for, or None.
+                copy: NumPy 2's request: ignored, a copy is always made.
+
+            Returns:
+                A new ndarray.
+            """
+            return np.array(values, dtype=dtype, copy=True)
+
+        def __len__(self) -> int:
+            """Return the number of values."""
+            return len(values)
+
+        def __repr__(self) -> str:
+            """Return the values' own text: the check compares arguments by their repr, which must not hold an address."""
+            return f"CopyingArray({values!r})"
+
+    return CopyingArray()
+
+
+def _index_subclass(values: np.ndarray, copying: bool):
+    """Return a subclass of pandas' Index holding `values`.
+
+    Args:
+        values: Float64 values.
+        copying: Whether the subclass's `__array__` returns a copy of its
+            values rather than the ndarray it holds.
+
+    Returns:
+        An instance of a subclass of pandas.Index, which the binding must
+        leave to NumPy: its `__array__` is not pandas' own. It is built with
+        `_simple_new`, since `OwnIndex(values)` returns a plain pandas.Index.
+    """
+    pd = _pandas()
+
+    class OwnIndex(pd.Index):
+        """A subclass of pandas.Index, with pandas' `__array__` or one that copies."""
+
+        def __array__(self, dtype=None, copy=None):
+            """Return the values: a copy if the subclass copies, else as pandas returns them.
+
+            Args:
+                dtype: The element type NumPy asks for, or None.
+                copy: NumPy 2's request, passed on to pandas.
+
+            Returns:
+                An ndarray of the values.
+            """
+            if copying:
+                return np.array(self._data, dtype=dtype, copy=True)
+            return super().__array__(dtype, copy)
+
+    return OwnIndex._simple_new(values)
+
+
+def _index_arguments(n: int, table_class: str, count: int, needle_class: str, wrap: Callable) -> tuple:
+    """Build a sorted float64 array and needles wrapped as a pandas Index or another object.
+
+    Args:
+        n: Length of the sorted array.
+        table_class: Value class of the sorted array.
+        count: Number of needles.
+        needle_class: Value class of the needles, or "hits".
+        wrap: Makes the needles' object from a float64 ndarray of them.
+
+    Returns:
+        (sorted array, wrapped needles).
+    """
+    table, needles = _search_arguments(n, table_class, count, needle_class)
+    return table, wrap(needles)
+
+
+def _index_of(values: np.ndarray):
+    """Return `pd.Index(values)`: a pandas Index holding a contiguous copy of the values."""
+    return _pandas().Index(values)
+
+
+def _index_view(values: np.ndarray):
+    """Return `pd.Index(values[::2], copy=False)`: an Index over a strided view, as pd.cut makes of a strided array."""
+    return _pandas().Index(values[::2], copy=False)
+
+
+def _index_as(dtype: type) -> Callable:
+    """Return a wrapper that makes a pandas Index of the needles converted to `dtype`."""
+    return lambda values: _pandas().Index(values.astype(dtype))
+
+
+def _series_of(values: np.ndarray):
+    """Return `pd.Series(values)`, whose `__array__` the binding does not read."""
+    return _pandas().Series(values)
+
+
+def _cut(x: np.ndarray, **keywords) -> tuple:
+    """Call `pd.cut(x, CUT_BINS, labels=False, retbins=True, ...)`, which searches the edges for an Index of x.
+
+    Args:
+        x: The data.
+        **keywords: Further keywords of pd.cut, such as `right`.
+
+    Returns:
+        (bin numbers, edges), two ndarrays, which compare exactly.
+    """
+    return _pandas().cut(x, CUT_BINS, labels=False, retbins=True, **keywords)
+
+
+def _qcut(x: np.ndarray) -> tuple:
+    """Call `pd.qcut(x, QCUT_QUANTILES, labels=False, retbins=True)`.
+
+    Args:
+        x: The data.
+
+    Returns:
+        (quantile numbers, edges), two ndarrays, which compare exactly.
+    """
+    return _pandas().qcut(x, QCUT_QUANTILES, labels=False, retbins=True)
+
+
+def _cut_data(count: int, cls: str, strided: bool = False) -> tuple:
+    """Build the float64 data of a pd.cut or pd.qcut case.
+
+    Args:
+        count: Number of values.
+        cls: Value class.
+        strided: Whether to pass every other value of twice as many, a view
+            pandas wraps in an Index without a copy.
+
+    Returns:
+        A one-element tuple of the data.
+    """
+    if strided:
+        return (values("f64", 2 * count, cls, arg="x")[::2],)
+    return (values("f64", count, cls, arg="x"),)
+
+
+def searchsorted_index_cases() -> Iterator[Case]:
+    """Yield the cases of a pandas Index as the needles of a float64 search, and of what must not be taken as one.
+
+    A pandas Index of contiguous float64 is searched as the ndarray it
+    holds, on either side and through pd.cut and pd.qcut, which pass one.
+    Every other object goes to NumPy: an Index of another element type or
+    over a strided view, a subclass of Index whether its `__array__` copies
+    or not, an object of another library whose `__array__` copies, a
+    Series, and an Index against a float32 or int64 sorted array.
+    """
+    sides = (
+        ("a.searchsorted(pd.Index(v))", lambda a, v: a.searchsorted(v), "searchsorted_f64"),
+        ("a.searchsorted(pd.Index(v), side='right')", lambda a, v: a.searchsorted(v, side="right"), "searchsorted_right_f64"),
+        ("np.searchsorted(a, pd.Index(v))", np.searchsorted, "searchsorted_f64"),
+    )
+    pairs = (("random", "random"), ("random", "hits"), ("random", "nan_some"), ("nan_some", "hits"), ("zeros", "zeros"))
+    for (text, call, kernel), n, count, (table_class, needle_class) in itertools.product(
+            sides, (EDGE_SPELLING_N, INDEX_TABLE_N), (1, SPELLING_NEEDLES), pairs):
+        yield Case("searchsorted", f"{text} a={table_class} n={n} v={needle_class} needles={count}",
+                   partial(_index_arguments, n, table_class, count, needle_class, _index_of), call,
+                   _search_taker(kernel, n))
+
+    # What must go to NumPy, against both lengths of the sorted array.
+    refused = (
+        ("pd.Index(v.astype(np.float32))", _index_as(np.float32)),
+        ("pd.Index(v.astype(np.int64))", _index_as(np.int64)),
+        ("pd.Index(v.astype(object))", _index_as(object)),
+        ("pd.Index(v[::2], copy=False)", _index_view),
+        ("OwnIndex(v), a subclass", partial(_index_subclass, copying=False)),
+        ("CopyingIndex(v), a subclass whose __array__ copies", partial(_index_subclass, copying=True)),
+        ("CopyingArray(v), whose __array__ copies", _copying_array),
+        ("pd.Series(v)", _series_of),
+    )
+    for (label, wrap), n in itertools.product(refused, (EDGE_SPELLING_N, INDEX_TABLE_N)):
+        yield Case("searchsorted", f"a.searchsorted({label}, side='right') n={n} needles={SPELLING_NEEDLES}",
+                   partial(_index_arguments, n, "random", SPELLING_NEEDLES, "random", wrap),
+                   lambda a, v: a.searchsorted(v, side="right"), None)
+    for name in ("f32", "i64"):
+        yield Case("searchsorted", f"a.searchsorted(pd.Index(v)) a={name} n={INDEX_TABLE_N}",
+                   lambda name=name: (_table(INDEX_TABLE_N, dtype=name), _index_of(values("f64", SPELLING_NEEDLES, arg="v"))),
+                   lambda a, v: a.searchsorted(v), None)
+
+    # pd.cut and pd.qcut, which search a few edges for an Index of the data.
+    calls = (
+        ("pd.cut(x, 6, labels=False, retbins=True)", _cut),
+        ("pd.cut(x, 6, right=False, labels=False, retbins=True)", partial(_cut, right=False)),
+        ("pd.qcut(x, 4, labels=False, retbins=True)", _qcut),
+    )
+    for (text, call), count, cls in itertools.product(calls, (1, ORDINARY_N), ("random", "nan_some", "ties")):
+        # One value, or values with ties, can give pd.qcut repeated quantiles,
+        # and it raises before it searches; both runs raise alike.
+        raises = count == 1 or (call is _qcut and cls == "ties")
+        yield Case("searchsorted", f"{text} x={cls} n={count}", partial(_cut_data, count, cls), call,
+                   ANY if raises else "searchsorted_edges_f64")
+    for text, call in calls:
+        yield Case("searchsorted", f"{text} x=strided n={ORDINARY_N}", partial(_cut_data, ORDINARY_N, "random", True),
+                   call, None)
 
 
 # Element types of the searches over a short array: (name in the case
