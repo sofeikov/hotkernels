@@ -847,7 +847,8 @@ PyObject *hk_try_argsort_rows(PyObject *array, NPY_SORTKIND kind);
 // datetime64 and timedelta64 of any unit, for np.argsort only: 64-bit
 // integers but for NaT, the int64 minimum, which NumPy sorts after every
 // time. The int64 kernel sorts them on the key `x - 1`, wrapping, which
-// turns NaT into the int64 maximum and keeps the order of every other value
+// turns NaT into the int64 maximum and keeps the order of every other value;
+// the kernel is given NaT one above the largest time's key instead
 // (hk_stable_argsort; docs/sort-design.md, "Times").
 typedef enum { HK_KEYS_F64, HK_KEYS_I64, HK_KEYS_U64, HK_KEYS_TIME, HK_KEYS_NONE } hk_sort_keys;
 

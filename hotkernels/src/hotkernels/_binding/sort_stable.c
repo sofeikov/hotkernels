@@ -175,9 +175,29 @@ STABLE_ORDER_TEST(stable_next_rise_u64, stable_descending_u64, uint64_t, STABLE_
 STABLE_ORDER_TEST(stable_next_fall_time, stable_ascending_time, int64_t, STABLE_FALLS_TIME, STABLE_NOT_BELOW_TIME)
 STABLE_ORDER_TEST(stable_next_rise_time, stable_descending_time, int64_t, STABLE_RISES_TIME, STABLE_BELOW_TIME)
 
-// Turn the `n` times at `x` into their keys, in place.
+// Turn the `n` times at `x` into the keys the int64 kernel sorts, in place.
+// The kernel sorts only the bits in which the keys differ, and NaT's key,
+// the int64 maximum, differs from a column of times in all 64: one NaT among
+// a million timedelta64[s] made the sort take three times as long. So a NaT
+// is given the key one above the largest time's instead, which is above
+// every time's and keeps the window of the times. The keys are still one to
+// one with the times of the array, so equal keys are equal times. Two passes
+// when there is a NaT, one otherwise; neither has a branch per element.
 static void time_keys(uint64_t *x, npy_intp n) {
-    for (npy_intp i = 0; i < n; i++) x[i] -= 1u;
+    int64_t top = INT64_MIN;
+    npy_intp nats = 0;
+    for (npy_intp i = 0; i < n; i++) {
+        const int64_t key = TIME_KEY(x[i]);
+        const bool nat = key == INT64_MAX;
+        x[i] = (uint64_t)key;
+        nats += nat;
+        top = !nat && key > top ? key : top;
+    }
+    if (nats == 0) return;
+    // The largest time's key is at most INT64_MAX - 1, so this does not wrap.
+    // With every element NaT, `top` is the minimum and the keys all equal.
+    const uint64_t nat_key = (uint64_t)top + 1u;
+    for (npy_intp i = 0; i < n; i++) x[i] = x[i] == (uint64_t)INT64_MAX ? nat_key : x[i];
 }
 
 hk_sort_keys hk_sort_keys_of(int type_num) {

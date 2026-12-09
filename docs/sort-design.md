@@ -291,21 +291,23 @@ A time is an int64 count of its unit, and two times order as their counts do, wi
 
 **The time less one, wrapping**, read as int64. For every time from the int64 minimum plus one to the maximum it is the time less one, from the minimum to the maximum less one, in the same order. NaT, the minimum, wraps to the maximum, after all of them.
 
-| Time | Its bits, as int64 | Key |
-|---|---|---|
-| NaT | -2^63 | 2^63 - 1 |
-| The earliest time | -2^63 + 1 | -2^63 |
-| Zero | 0 | -1 |
-| The latest time | 2^63 - 1 | 2^63 - 2 |
+| Time | Its bits, as int64 | Key | Key given to the kernel |
+|---|---|---|---|
+| NaT | -2^63 | 2^63 - 1 | The largest time's key plus one |
+| The earliest time | -2^63 + 1 | -2^63 | -2^63 |
+| Zero | 0 | -1 | -1 |
+| The latest time | 2^63 - 1 | 2^63 - 2 | 2^63 - 2 |
 
-The map is one to one, so two keys are equal exactly when the times are, NaT with NaT, and one key is less than another exactly when NumPy sorts its time first. That is all [Keys](#keys) asks of a key: the int64 kernel's stable sort of the keys is NumPy's stable sort of the times, NaTs in the order they came, and where no two times are equal it is the only sorted order, NumPy's quicksort's included ([argsort-default-design.md](argsort-default-design.md#why-the-answer-is-numpys)).
+The map is one to one, so two keys are equal exactly when the times are, NaT with NaT, and one key is less than another exactly when NumPy sorts its time first. The look at order and the tests for ties use these keys.
+
+**The kernel is given NaT one above the largest time.** It sorts only the bits in which its keys differ ([The sort](#the-sort)), and a key of 2^63 - 1 among the times of a column differs from them in their highest bits too: with it, one NaT among a million `datetime64[ns]` of a year made the stable sort take 9.59 ms where the same times without a NaT took 7.10, and with the key above the largest time it takes 7.53 ms, as without (the first two figures from one run, the third from the run of the table below). So when the binding turns its copy into keys it also finds the largest time's key, and if there was a NaT gives every NaT that key plus one, which cannot wrap, since the largest time's key is at most 2^63 - 2. It is above every time's key of the array and the same for every NaT, so the keys are still one to one with the array's times and in their order. That is all [Keys](#keys) asks of a key: the int64 kernel's stable sort of the keys is NumPy's stable sort of the times, NaTs in the order they came, and where no two times are equal it is the only sorted order, NumPy's quicksort's included ([argsort-default-design.md](argsort-default-design.md#why-the-answer-is-numpys)).
 
 The issue named two other ways. **NaT to the int64 maximum**, every other time as it is, needs a test that the maximum is not a time of the array, and another way for an array where it is; the subtraction moves every time by one and needs neither. **A fourth kernel**, with its own spec, reference and log, would sort the same keys after the same subtraction; the judge has nothing to add to a key the binding computes in one pass. Keys for the uint64 kernel, the time plus 2^63 - 1, would do as well; int64 was chosen because the times' bits are int64 and the probe and the counters say so.
 
 ### Where it is applied
 
 - **The look at order** compares the keys of neighbours as it goes, on the times where they lie: a contiguous array is looked at without a copy, as int64 is. A sorted array whose NaTs are at the end is answered `0, 1, 2, ...`. One whose NaT is first, sorted as int64 but one fall from sorted as times, is nearly in order and NumPy's; one in strictly descending order with NaT first is answered in reverse.
-- **The kernel** sorts the binding's copy, which is turned into keys in place just before: one subtraction per element.
+- **The kernel** sorts the binding's copy, which is turned into keys in place just before: one subtraction and one maximum per element, and where there is a NaT a second pass that gives it its key.
 - **The tests for ties** of the default kind compare bits: the sample the times' own, the test after the sort the keys'. Either is one to one with the times, so two NaTs are a tie, and an array with more than one NaT is NumPy's.
 
 Nothing else changes: the same spellings, layouts and limits as int64, one dimension in native byte order and of any step, from 256 elements. `np.sort` and `np.lexsort` of times stay NumPy's, as do `argsort(axis=1)` of a matrix of times. `report()` counts the calls on rows of their own, `np.argsort, stable` and `np.argsort` for `datetime64` and for `timedelta64`, served by `argsort_i64`; the column of element types is three characters wider for them.
@@ -322,7 +324,35 @@ NumPy sorts times as fast as int64, so the int64 limits hold and there is no lim
 | 65,536 | 3.31, 3.54, 3.55 ms | 4.11, 4.66, 4.66 ms |
 | 1,048,576 | 68.9, 73.7, 74.3 ms | 155, 148, 149 ms |
 
-TIMES_MEASURED
+### Times, measured
+
+From Python, each call on another array of a pool (as many arrays as fit in 64 MB, up to 256), the minimum of nine rounds alternating NumPy and hotkernels, load average 8 at the start and 21 to 45 at the end. The times are distinct times of a year, shuffled, in nanoseconds or seconds; "int64, the same times" is the `datetime64[ns]` row's array as int64, for the cost of the keys.
+
+Stable kind, `np.argsort(x, kind="stable")`:
+
+| Data | 256 | 1,024 | 4,096 | 65,536 | 1,048,576 |
+|---|---|---|---|---|---|
+| `datetime64[ns]`, no NaT | 2.09x | 4.24x | 6.83x | 11.7x | 19.2x (148 ms to 7.72 ms) |
+| `datetime64[ns]`, one NaT | 2.07x | 4.18x | 6.66x | 11.5x | 18.2x (137 ms to 7.53 ms) |
+| `datetime64[ns]`, one NaT in a hundred | 2.04x | 4.16x | 6.59x | 11.6x | 17.1x |
+| `timedelta64[s]`, no NaT | 2.97x | 6.10x | 9.94x | 18.1x | 24.1x (121 ms to 5.01 ms) |
+| `timedelta64[s]`, one NaT | 2.95x | 6.04x | 9.71x | 17.4x | 24.5x |
+| int64, the same times | 2.11x | 4.36x | 6.98x | 12.3x | 20.1x (129 ms to 6.44 ms) |
+
+Default kind, `np.argsort(x)`:
+
+| Data | 256 | 1,024 | 4,096 | 65,536 | 1,048,576 |
+|---|---|---|---|---|---|
+| `datetime64[ns]`, no NaT | 1.90x | 3.51x | 5.40x | 7.92x | 8.52x (77.9 ms to 9.15 ms) |
+| `datetime64[ns]`, one NaT | 1.89x | 3.41x | 5.36x | 7.87x | 8.48x |
+| `timedelta64[s]`, one NaT: at a million, seconds of a year repeat, and the call is NumPy's | 2.67x | 4.72x | 7.63x | 6.75x | 0.94x |
+| `datetime64[s]`, sorted, NaT last: answered without a sort; at a million, NumPy's for the same reason | 1.44x | 2.02x | 3.99x | 5.22x | 0.98x |
+| `datetime64[ns]`, one NaT in a hundred: NumPy's, the NaTs found by the sample | 0.93x | 0.96x | 0.99x | 1.00x | 1.00x |
+| int64, the same times | 1.98x | 3.61x | 5.98x | 8.75x | 9.25x (75.2 ms to 8.13 ms) |
+
+The keys cost the times about a tenth against int64 at the larger sizes (7.72 ms against 6.44 ms stable, 9.15 against 8.13 default, at a million); NumPy sorts times slower than int64 by about as much, so the ratios are close to int64's. A tie found after the sort costs the sort's time, as for int64 ([argsort-default-design.md](argsort-default-design.md#measured)).
+
+x86-64 was not measured. The code is the same C, built and checked there by continuous integration; NumPy's sorts are faster there ([argsort-default-design.md](argsort-default-design.md#other-platforms)), and the gain will be smaller.
 
 ### Tests
 

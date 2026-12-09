@@ -132,8 +132,8 @@ const OTHER = T("another type", null);
 // Wording shared by several statements.
 const MASK_CLEAN = "every mask byte is 0 or 1 (the mask is read once to check)";
 // How the int64 argsort kernel serves times (sort_stable.c, "times"): NaT is
-// the int64 minimum and sorts last, which the time less one, wrapping, does.
-const TIME_HOW = "on each time less one, which turns NaT, sorted last, into the largest int64";
+// the int64 minimum and sorts last, which the keys the kernel is given do.
+const TIME_HOW = "on keys that keep the times' order and put NaT after the latest of them";
 // One-dimensional nonzero: nonzero_from_bool on ARM64, nonzero_bool on x86-64
 // until the first has a kernel there (docs/nonzero-from-design.md).
 const NONZERO_1D_HOW = "on ARM64; on x86-64 nonzero_bool, with each piece's indices offset after it";
