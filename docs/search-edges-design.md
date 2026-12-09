@@ -45,6 +45,8 @@ The right side and float32 needles against float64 give the same picture; sorted
 
 The limits are `SEARCH_EDGES_MAX_F64`, `_F32` and `_I64` in `hook_method.c`. Every needle count is counted, one needle included: below eight needles the loop is a few compares per needle, less than the search's branches.
 
+Measured again on a pool of arrays and needles, each call on the next ([pool-timing-design.md](pool-timing-design.md#the-count-over-a-short-sorted-array), [issue 464](https://github.com/sofeikov/hotkernels/issues/464)), with 1,024 and 65,536 needles: the count is level or faster up to these limits and slower at the next length measured (0.96x float64 at 16 elements, 0.92x float32 at 12, 0.86x int64 at 14), and the kernels take the same time on a pool as on one set of needles. The limits stand.
+
 ## What is served
 
 The count sits inside `run_search` in the method hook of `searchsorted`, in front of the kernels, so it serves every call the search kernels take, with an array short enough: `np.searchsorted(a, v)` and `a.searchsorted(v)` on either side, a contiguous array of needles of any shape or one number, float32 needles against float64, and `np.digitize(x, bins)` with either `right=`, which calls `np.searchsorted`, increasing bins or decreasing ones (whose reversed view is the contiguous array). Each call is counted under `searchsorted_edges_f64`, `searchsorted_edges_f32` or `searchsorted_edges_i64`, loops built into the binding, which `report()` lists as `searchsorted <= 15`, `<= 10` and `<= 12`.

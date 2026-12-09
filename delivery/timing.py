@@ -17,6 +17,7 @@ import os
 import platform
 import subprocess
 import time
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -28,16 +29,21 @@ import hotkernels
 from hotkernels.environment import BINDING_MODULE
 from hotkernels.hooks import (
     ANY_ROWS_ANY_WIDTH_MAX_N,
+    ARGSORT_DEFAULT_MIN_N,
+    ARGSORT_DEFAULT_SPREAD_MIN_N,
+    ARGSORT_MIN_N,
     CAST_F64_F32_MAX_N,
     CAST_I16_I64_MAX_N,
     HAS_INPLACE_LOOPS,
     HAS_REMAINDER_LOOP,
+    LEXSORT_MIN_N,
     NONZERO_1D,
     ON_ARM64,
     REDUCEAT_ANY_RUN_MAX_N,
     SEARCH_EDGES_MAX_F32,
     SEARCH_EDGES_MAX_F64,
     SEARCH_EDGES_MAX_I64,
+    SORT_STABLE_MIN_N,
     SUM_I64_MAX_N,
 )
 
@@ -67,6 +73,22 @@ MIN_CALLS = 3
 MAX_CALLS = 200_000
 # Seed of all timing data.
 SEED = 7
+# Operations whose statements are timed on a pool of arrays, each call on
+# another array, rather than on one array over and over. Each runs a routine
+# of NumPy's that branches on the data (a sort, a binary search, a
+# selection), and on one array repeated the branch predictor learns that
+# array: np.argsort of 256 float64 took NumPy 2.6 us on one array and 9.1 us
+# on a pool, on the Apple M1 Pro (docs/pool-timing-design.md). A program
+# rarely sorts the same array twice.
+POOLED_OPERATIONS = frozenset({"argsort", "sort", "lexsort", "searchsorted", "interp", "median", "quantile",
+                               "percentile", "unique"})
+# Most bytes the arguments of one pool take, and most arrays in a pool: 1,024
+# arrays up to 8,192 float64, fewer above, and 8 of a million. NumPy's
+# argsort of 64 float64 took 1.05 us on one array, 2.07 us on a pool of 256
+# and 2.17 us on pools of 1,024 and 4,096: the predictor still learns a
+# little of 256 short arrays, and nothing more of more than 1,024.
+POOL_BYTES = 64 << 20
+POOL_MAX = 1024
 # The most elements a result may have for the ufunc lane: LANE_MAX_ELEMENTS in hook_ufunc.c.
 LANE_MAX_ELEMENTS = 16384
 # Columns of the two-dimensional arrays timed. Every timed size is a multiple of it.
@@ -156,12 +178,14 @@ ROWS_WINDOW = 256
 # near 1 as daily returns plus one are.
 ROWS_SPREAD = 0.01
 
-# Element count from which the argsort kernels take a stable argsort: the
-# binding's limit (ARGSORT_MIN_N in hook_method.c).
-ARGSORT_MIN_N = 256
-# Element count from which they take an argsort of the default kind with no
-# two equal elements (ARGSORT_DEFAULT_MIN_N in hook_method.c).
-ARGSORT_DEFAULT_MIN_N = 256
+# The element counts from which the argsort kernels take a stable argsort,
+# the default kind, a stable sort of values and a key of np.lexsort differ by
+# architecture: ARGSORT_MIN_N, ARGSORT_DEFAULT_MIN_N, SORT_STABLE_MIN_N and
+# LEXSORT_MIN_N from hotkernels.hooks. So does the count from which the
+# default kind takes an array nearly in order whose stray elements belong far
+# away, ARGSORT_DEFAULT_SPREAD_MIN_N, None where it never does; NEVER stands
+# for that as a statement's min_n.
+NEVER = 1 << 62
 # The counters of an argsort of the default kind that the kernels take: on
 # ARM64 only. On x86-64 the binding leaves every one to NumPy, whose vector
 # argsort is faster there (argsort_default_taken in hook_method.c), and the
@@ -173,12 +197,9 @@ ARGSORT_DEFAULT_DATETIME, ARGSORT_DEFAULT_TIMEDELTA = (
 # The times of the time argsorts: a year in nanoseconds, from 2026-01-01.
 TIME_SPAN = 365 * 24 * 3600 * 10**9
 TIME_START = 1767225600 * 10**9
-# Element counts from which the argsort kernels take a stable sort of values
-# and a key of np.lexsort (SORT_STABLE_MIN_N and LEXSORT_MIN_N in sort_stable.c).
-SORT_STABLE_MIN_N = 256
-LEXSORT_MIN_N = 256
-# The share of a sorted array that the "nearly sorted" timing shuffles at its
-# end: few enough that the binding leaves the call to NumPy's timsort.
+# The share of a sorted array that the "nearly sorted" timings put out of
+# order at its end: few enough that the binding counts the array nearly in
+# order, which the stable kinds leave to NumPy's timsort.
 ARGSORT_SHUFFLED_SHARE = 100
 # Length of the sorted array in the search statements that hold it fixed while
 # the number of needles grows: the shape of a lookup in a small table.
@@ -224,6 +245,11 @@ class Timed:
     # Largest element count at which `short_kernel` takes the call.
     short_max_n: int = 0
 
+    @property
+    def pooled(self) -> bool:
+        """Return whether the statement is timed on a pool of arrays (POOLED_OPERATIONS)."""
+        return self.operation in POOLED_OPERATIONS
+
     def kernel_at(self, n: int) -> str | None:
         """Return the kernel that takes the call at `n` elements, or None."""
         if self.short_kernel is not None and n <= self.short_max_n:
@@ -250,6 +276,9 @@ class Measurement:
     numpy_ns: float
     # Best time per call with hotkernels installed, in nanoseconds.
     hotkernels_ns: float
+    # Arrays the calls were spread over, each call on the next: 1 for a
+    # statement timed on one array over and over (Timed.pooled).
+    pool: int = 1
 
     @property
     def speedup(self) -> float:
@@ -289,9 +318,35 @@ def _gathered(dtype: type, order: str, n: int, columns: int = 1) -> tuple:
     return array, index
 
 
+# Which array of a pool is being built: 0 for the first, the array a
+# statement not timed on a pool is timed on, and 1 and up for the others.
+# Set by _drawn around a call of a Timed.make, which reaches it through _rng,
+# so that every builder of data makes the other arrays of a pool unchanged.
+_DRAW: ContextVar[int] = ContextVar("draw", default=0)
+
+
 def _rng(n: int) -> np.random.Generator:
-    """Return the generator for timing data of one size."""
-    return np.random.default_rng([SEED, n])
+    """Return the generator for timing data of one size, and of the array of a pool being built (_DRAW)."""
+    draw = _DRAW.get()
+    return np.random.default_rng([SEED, n] if draw == 0 else [SEED, n, draw])
+
+
+def _drawn(make: Callable[[int], tuple], n: int, draw: int) -> tuple:
+    """Build the arguments of one array of a pool.
+
+    Args:
+        make: The statement's builder of arguments, Timed.make.
+        n: Element count.
+        draw: Which array of the pool: 0 is the one `make(n)` builds alone.
+
+    Returns:
+        The arguments, built from a seed of their own.
+    """
+    token = _DRAW.set(draw)
+    try:
+        return make(n)
+    finally:
+        _DRAW.reset(token)
 
 
 def _floats(dtype: type, n: int) -> tuple:
@@ -328,10 +383,27 @@ def _sorted_floats(n: int) -> tuple:
 
 
 def _nearly_sorted_floats(n: int) -> tuple:
-    """Build sorted float64 values whose last one in ARGSORT_SHUFFLED_SHARE is in random order."""
+    """Build sorted float64 values whose last one in ARGSORT_SHUFFLED_SHARE is replaced by random values.
+
+    The new values belong all over the sorted part: the default kind's
+    quicksort is slow on such an array, and ARM64 takes it from
+    ARGSORT_DEFAULT_SPREAD_MIN_N elements.
+    """
     (x,) = _sorted_floats(n)
     tail = max(n // ARGSORT_SHUFFLED_SHARE, 2)
     x[n - tail:] = _rng(n + 1).standard_normal(tail)
+    return (x,)
+
+
+def _tail_shuffled_floats(n: int) -> tuple:
+    """Build sorted float64 values whose last one in ARGSORT_SHUFFLED_SHARE is shuffled among itself.
+
+    Every element belongs near where it is: the default kind's quicksort is
+    quick on such an array, and it is left to NumPy at every size.
+    """
+    (x,) = _sorted_floats(n)
+    tail = max(n // ARGSORT_SHUFFLED_SHARE, 2)
+    x[n - tail:] = _rng(n + 1).permutation(x[n - tail:])
     return (x,)
 
 
@@ -1240,6 +1312,10 @@ TAKEN: tuple[Timed, ...] = (
           min_n=ARGSORT_DEFAULT_MIN_N),
     Timed("argsort", "np.argsort(x)", "float64, already sorted", _sorted_floats, np.argsort, ARGSORT_DEFAULT_F64,
           min_n=ARGSORT_DEFAULT_MIN_N),
+    # Nearly in order, with stray elements that belong far away: NumPy's
+    # quicksort is slow there, and ARM64 takes it from a size.
+    Timed("argsort", "np.argsort(x)", "float64, nearly sorted, the last hundredth random", _nearly_sorted_floats,
+          np.argsort, ARGSORT_DEFAULT_F64, min_n=ARGSORT_DEFAULT_SPREAD_MIN_N or NEVER),
     # datetime64 and timedelta64, by the int64 kernel on keys that put NaT last.
     Timed("argsort", "np.argsort(x, kind='stable')", "datetime64[ns], one NaT", partial(_times, "datetime64[ns]"),
           _stable_argsort, "argsort_datetime", min_n=ARGSORT_MIN_N),
@@ -1355,7 +1431,8 @@ LEFT: tuple[Timed, ...] = (
     Timed("argsort", "np.argsort(x)", "int64, ten values", partial(_ints, np.int64), np.argsort, None),
     Timed("argsort", "np.argsort(x)", "int64, each value twice", _each_twice, np.argsort, None),
     Timed("argsort", "np.argsort(x)", "float64, one late tie", _late_tie, np.argsort, None),
-    Timed("argsort", "np.argsort(x)", "float64, nearly sorted", _nearly_sorted_floats, np.argsort, None),
+    Timed("argsort", "np.argsort(x)", "float64, nearly sorted, the last hundredth shuffled", _tail_shuffled_floats,
+          np.argsort, None),
     Timed("argsort", "np.argsort(x, kind='stable')", "float64, nearly sorted",
           _nearly_sorted_floats, _stable_argsort, None),
     Timed("argsort", "np.argsort(x, kind='stable')", "float32", partial(_floats, np.float32), _stable_argsort, None),
@@ -1366,20 +1443,58 @@ LEFT: tuple[Timed, ...] = (
 )
 
 
-def _batch(call: Callable, arguments: tuple, calls: int) -> float:
-    """Time `calls` calls and return nanoseconds per call."""
+def _arguments_bytes(arguments: tuple) -> int:
+    """Return the bytes of the arrays among a statement's arguments; other arguments count nothing."""
+    return sum(argument.nbytes for argument in arguments if isinstance(argument, np.ndarray))
+
+
+def build_pool(entry: Timed, n: int) -> list[tuple]:
+    """Build the arguments a statement is timed on.
+
+    Args:
+        entry: The statement.
+        n: Element count.
+
+    Returns:
+        One argument tuple for a statement timed on one array. For one timed
+        on a pool (Timed.pooled), as many as fit in POOL_BYTES, at most
+        POOL_MAX, each of other data of the same kind: the first is the one
+        the statement alone would be timed on.
+    """
+    first = entry.make(n)
+    if not entry.pooled:
+        return [first]
+    count = min(POOL_MAX, max(POOL_BYTES // max(_arguments_bytes(first), 1), 1))
+    return [first, *(_drawn(entry.make, n, draw) for draw in range(1, count))]
+
+
+def _sequence(pool: list[tuple], calls: int) -> list[tuple]:
+    """Return the arguments of `calls` calls, going round the pool: each call on the next array."""
+    return [pool[index % len(pool)] for index in range(calls)]
+
+
+def _batch(call: Callable, sequence: list[tuple]) -> float:
+    """Make one call per argument tuple of `sequence` and return nanoseconds per call."""
     clock = time.perf_counter_ns
-    repeats = range(calls)
     start = clock()
-    for _ in repeats:
+    for arguments in sequence:
         call(*arguments)
-    return (clock() - start) / calls
+    return (clock() - start) / len(sequence)
 
 
-def _calls_per_batch(call: Callable, arguments: tuple) -> int:
-    """Choose how many calls make a batch of about TARGET_BATCH_NS."""
-    call(*arguments)
-    once = max(_batch(call, arguments, 1), 1.0)
+def _calls_per_batch(call: Callable, pool: list[tuple]) -> int:
+    """Choose how many calls make a batch of about TARGET_BATCH_NS.
+
+    Args:
+        call: The statement.
+        pool: Its arguments, one tuple per array (build_pool).
+
+    Returns:
+        The number of calls, from the time of one call on each array of the
+        pool after one untimed call, within MIN_CALLS and MAX_CALLS.
+    """
+    call(*pool[0])
+    once = max(_batch(call, pool), 1.0)
     return int(min(max(TARGET_BATCH_NS / once, MIN_CALLS), MAX_CALLS))
 
 
@@ -1407,6 +1522,9 @@ def _kernel_ran(entry: Timed, arguments: tuple, kernel: str | None) -> bool:
 def measure(entry: Timed, n: int) -> Measurement:
     """Time one statement at one size, alternating plain NumPy and hotkernels.
 
+    A statement of POOLED_OPERATIONS is timed on a pool of arrays, each call
+    on the next (build_pool); every other one on one array over and over.
+
     Args:
         entry: The statement.
         n: Element count.
@@ -1415,27 +1533,30 @@ def measure(entry: Timed, n: int) -> Measurement:
         The best time of each side over ROUNDS alternating batches.
 
     Raises:
-        RuntimeError: If the call was not routed as the entry says, in which
-            case the timing would describe something else.
+        RuntimeError: If the call was not routed as the entry says, on any
+            array of the pool, in which case the timing would describe
+            something else.
     """
-    arguments = entry.make(n)
+    pool = build_pool(entry, n)
     kernel = entry.kernel_at(n)
     hotkernels.uninstall()
-    calls = _calls_per_batch(entry.call, arguments)
+    calls = _calls_per_batch(entry.call, pool)
+    timed = _sequence(pool, calls)
     # At least one untimed call, so the first timed call never follows a switch.
-    warmup = max(int(calls * WARMUP_SHARE), 1)
+    warmup = _sequence(pool, max(int(calls * WARMUP_SHARE), 1))
     plain, installed = [], []
-    for _ in range(ROUNDS):
+    for round_number in range(ROUNDS):
         hotkernels.uninstall()
-        _batch(entry.call, arguments, warmup)
-        plain.append(_batch(entry.call, arguments, calls))
+        _batch(entry.call, warmup)
+        plain.append(_batch(entry.call, timed))
         hotkernels.install(inexact=entry.inexact)
-        if not _kernel_ran(entry, arguments, kernel):
+        # Every array of the pool once, then the first in every round.
+        if not all(_kernel_ran(entry, arguments, kernel) for arguments in (pool if round_number == 0 else pool[:1])):
             raise RuntimeError(f"{entry.statement} ({entry.data}, n={n}) was not routed as expected")
-        _batch(entry.call, arguments, warmup)
-        installed.append(_batch(entry.call, arguments, calls))
+        _batch(entry.call, warmup)
+        installed.append(_batch(entry.call, timed))
     hotkernels.uninstall()
-    return Measurement(entry.operation, entry.statement, entry.data, kernel, n, min(plain), min(installed))
+    return Measurement(entry.operation, entry.statement, entry.data, kernel, n, min(plain), min(installed), len(pool))
 
 
 def run(entries: Iterable[Timed], sizes: tuple[int, ...] = SIZES) -> list[Measurement]:

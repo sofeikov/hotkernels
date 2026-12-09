@@ -46,10 +46,17 @@
 #define STABLE_WORDS_PER_ELEMENT 4
 
 // Below this many elements a key of np.lexsort is left to NumPy's timsort.
-// Measured as above, np.lexsort((x,)) of float64 took up to 1.6 times NumPy's
-// time with the kernel below 128 elements, was level at 192 and 1.4x faster
-// at 256.
+// From Python on the Apple M1 Pro, each call on another array of the same
+// kind, np.lexsort((x,)) of float64 took the kernel 0.95x of NumPy's time at
+// 96 elements and was 1.22x faster at 128 and 2.03x at 256; on one array
+// sorted over and over, where the branch predictor learns NumPy's timsort,
+// it had looked level only at 192 (docs/pool-timing-design.md). x86-64 was
+// not measured and keeps 256.
+#if defined(__aarch64__)
+#define LEXSORT_MIN_N 128
+#else
 #define LEXSORT_MIN_N 256
+#endif
 
 // ------------------------------------------------------- the look at order
 
@@ -77,6 +84,11 @@
 // and the run that is measured ends at once, so the look costs a few hundred
 // comparisons. On ordered data it is one pass over the array a block at a
 // time, which the compiler turns into vector compares.
+//
+// The look also gives the long run it found, for the default kind of
+// argsort, whose NumPy sort is a quicksort and not a timsort: quick where
+// the elements outside the run belong near where they are, and slow where
+// they belong far inside it (stable_spread_*).
 #define STABLE_FALL_LIMIT 8
 #define STABLE_RUN_REMAINDER 32
 
@@ -92,6 +104,14 @@ typedef enum {
     // Nearly in order: NumPy's.
     STABLE_NEARLY_IN_ORDER,
 } stable_order;
+
+// The long run an array nearly in order was found to be, from `start` up to
+// `end`, exclusive. Both are zero when the array was found nearly in order by
+// its few falls (at most STABLE_FALL_LIMIT), or not nearly in order at all.
+typedef struct {
+    npy_intp start;
+    npy_intp end;
+} stable_run;
 
 // NumPy's order of two elements: true when `a` sorts before `b`. For floats
 // a NaN sorts after every number and is not before another NaN.
@@ -123,23 +143,34 @@ typedef enum {
         while (k < n && !BREAKS(x[k - 1], x[k])) k++;                                           \
         return k;                                                                               \
     }                                                                                           \
-    static stable_order order_function(const c_type *x, npy_intp n) {                           \
+    static stable_order order_function(const c_type *x, npy_intp n, stable_run *run) {          \
         const npy_intp enough = n - n / STABLE_RUN_REMAINDER, head = n - enough;                \
-        npy_intp falls = 0, start = 0, longest = 0;                                             \
+        npy_intp falls = 0, start = 0, longest = 0, longest_start = 0;                          \
+        run->start = run->end = 0;                                                              \
         for (;;) {                                                                              \
             const npy_intp fall = next_function(x, start + 1, n);                               \
-            if (fall - start > longest) longest = fall - start;                                 \
+            if (fall - start > longest) {                                                       \
+                longest = fall - start;                                                         \
+                longest_start = start;                                                          \
+            }                                                                                   \
             if (fall == n) return falls == 0 ? STABLE_IN_ORDER : STABLE_NEARLY_IN_ORDER;        \
             start = fall;                                                                       \
             if (++falls > STABLE_FALL_LIMIT) break;                                             \
         }                                                                                       \
-        if (longest >= enough) return STABLE_NEARLY_IN_ORDER;                                   \
+        if (longest >= enough) {                                                                \
+            run->start = longest_start;                                                         \
+            run->end = longest_start + longest;                                                 \
+            return STABLE_NEARLY_IN_ORDER;                                                      \
+        }                                                                                       \
         if (start > head) return STABLE_SHUFFLED;                                               \
         /* The last fall at or before `head`, found from `head` downwards. */                   \
         npy_intp last = head;                                                                   \
         while (last > start && !BREAKS(x[last - 1], x[last])) last--;                           \
         const npy_intp end = next_function(x, head + 1, n);                                     \
-        return end - last >= enough ? STABLE_NEARLY_IN_ORDER : STABLE_SHUFFLED;                 \
+        if (end - last < enough) return STABLE_SHUFFLED;                                        \
+        run->start = last;                                                                      \
+        run->end = end;                                                                         \
+        return STABLE_NEARLY_IN_ORDER;                                                          \
     }
 
 #define STABLE_FALLS_INT(a, b) STABLE_LESS_INT(b, a)
@@ -155,6 +186,34 @@ STABLE_ORDER_TEST(stable_next_fall_i64, stable_ascending_i64, int64_t, STABLE_FA
 STABLE_ORDER_TEST(stable_next_rise_i64, stable_descending_i64, int64_t, STABLE_RISES_INT, STABLE_BELOW)
 STABLE_ORDER_TEST(stable_next_fall_u64, stable_ascending_u64, uint64_t, STABLE_FALLS_INT, STABLE_NOT_BELOW)
 STABLE_ORDER_TEST(stable_next_rise_u64, stable_descending_u64, uint64_t, STABLE_RISES_INT, STABLE_BELOW)
+
+// Defines `spread_function`: whether an element outside the long run `run`
+// of an array nearly in order belongs far inside it, past the run's middle
+// element: an element before the run that sorts after the middle one, or one
+// after the run that sorts before it (the other way round for a descending
+// run). NumPy's quicksort is slow on such an array and quick on one whose
+// stray elements belong near where they are: sorted float64 whose last
+// hundredth is random took it 20 ms at a million elements, the same with the
+// last hundredth shuffled among itself 8.9 ms, where the kernel takes 12 ms
+// on either (docs/argsort-default-design.md). One pass over the elements
+// outside the run, at most n / STABLE_RUN_REMAINDER of them, without a
+// branch on their values.
+#define STABLE_SPREAD_TEST(spread_function, c_type, LESS)                                       \
+    static bool spread_function(const c_type *x, npy_intp n, stable_run run, bool descending) { \
+        const c_type middle = x[run.start + (run.end - run.start) / 2];                         \
+        unsigned far = 0;                                                                       \
+        for (npy_intp i = 0; i < run.start; i++) {                                              \
+            far |= (unsigned)(descending ? LESS(x[i], middle) : LESS(middle, x[i]));            \
+        }                                                                                       \
+        for (npy_intp i = run.end; i < n; i++) {                                                \
+            far |= (unsigned)(descending ? LESS(middle, x[i]) : LESS(x[i], middle));            \
+        }                                                                                       \
+        return far != 0;                                                                        \
+    }
+
+STABLE_SPREAD_TEST(stable_spread_f64, double, STABLE_LESS_FLOAT)
+STABLE_SPREAD_TEST(stable_spread_i64, int64_t, STABLE_LESS_INT)
+STABLE_SPREAD_TEST(stable_spread_u64, uint64_t, STABLE_LESS_INT)
 
 // ------------------------------------------------------------------ times
 
@@ -200,6 +259,11 @@ static void time_keys(uint64_t *x, npy_intp n) {
     for (npy_intp i = 0; i < n; i++) x[i] = x[i] == (uint64_t)INT64_MAX ? nat_key : x[i];
 }
 
+// NumPy's order of two times: `a` sorts before `b` when its key is lower.
+#define STABLE_LESS_TIME(a, b) (TIME_KEY(a) < TIME_KEY(b))
+
+STABLE_SPREAD_TEST(stable_spread_time, int64_t, STABLE_LESS_TIME)
+
 hk_sort_keys hk_sort_keys_of(int type_num) {
     switch (type_num) {
     case NPY_DOUBLE: return HK_KEYS_F64;
@@ -219,19 +283,36 @@ hk_sort_keys hk_argsort_keys_of(int type_num) {
     return type_num == NPY_DATETIME || type_num == NPY_TIMEDELTA ? HK_KEYS_TIME : hk_sort_keys_of(type_num);
 }
 
+hk_stable_plan hk_stable_look_spread(hk_sort_keys keys, const void *data, npy_intp n, bool *spread) {
+    stable_run run;
+    *spread = false;
+    const stable_order ascending = keys == HK_KEYS_F64    ? stable_ascending_f64(data, n, &run)
+                                   : keys == HK_KEYS_I64  ? stable_ascending_i64(data, n, &run)
+                                   : keys == HK_KEYS_TIME ? stable_ascending_time(data, n, &run)
+                                                          : stable_ascending_u64(data, n, &run);
+    bool descending = false;
+    stable_order order = ascending;
+    if (ascending == STABLE_SHUFFLED) {
+        descending = true;
+        order = keys == HK_KEYS_F64    ? stable_descending_f64(data, n, &run)
+                : keys == HK_KEYS_I64  ? stable_descending_i64(data, n, &run)
+                : keys == HK_KEYS_TIME ? stable_descending_time(data, n, &run)
+                                       : stable_descending_u64(data, n, &run);
+    }
+    if (order == STABLE_SHUFFLED) return HK_STABLE_SORT;
+    if (order == STABLE_IN_ORDER) return descending ? HK_STABLE_DESCENDING : HK_STABLE_ASCENDING;
+    if (run.end > run.start) {
+        *spread = keys == HK_KEYS_F64    ? stable_spread_f64(data, n, run, descending)
+                  : keys == HK_KEYS_I64  ? stable_spread_i64(data, n, run, descending)
+                  : keys == HK_KEYS_TIME ? stable_spread_time(data, n, run, descending)
+                                         : stable_spread_u64(data, n, run, descending);
+    }
+    return HK_STABLE_LEAVE;
+}
+
 hk_stable_plan hk_stable_look(hk_sort_keys keys, const void *data, npy_intp n) {
-    const stable_order ascending = keys == HK_KEYS_F64    ? stable_ascending_f64(data, n)
-                                   : keys == HK_KEYS_I64  ? stable_ascending_i64(data, n)
-                                   : keys == HK_KEYS_TIME ? stable_ascending_time(data, n)
-                                                          : stable_ascending_u64(data, n);
-    if (ascending == STABLE_IN_ORDER) return HK_STABLE_ASCENDING;
-    if (ascending == STABLE_NEARLY_IN_ORDER) return HK_STABLE_LEAVE;
-    const stable_order descending = keys == HK_KEYS_F64    ? stable_descending_f64(data, n)
-                                    : keys == HK_KEYS_I64  ? stable_descending_i64(data, n)
-                                    : keys == HK_KEYS_TIME ? stable_descending_time(data, n)
-                                                           : stable_descending_u64(data, n);
-    if (descending == STABLE_IN_ORDER) return HK_STABLE_DESCENDING;
-    return descending == STABLE_NEARLY_IN_ORDER ? HK_STABLE_LEAVE : HK_STABLE_SORT;
+    bool spread;
+    return hk_stable_look_spread(keys, data, n, &spread);
 }
 
 bool hk_stable_fits(npy_intp n) {

@@ -1935,15 +1935,18 @@ static PyObject *call_around(HK_VECTORCALL_PARAMETERS) {
 // bits: see median_select and docs/median-large-design.md.
 
 // Most elements of a float64 array whose median is found by sorting a copy,
-// and the length of the buffer on the stack they are copied to: 512 bytes.
-// The sort takes time in the square of the count; the selection takes about
-// 0.6 us however short the array, for its counters. Measured from Python on
-// the Apple M1 Pro on normally distributed values, the call took 0.17 us by
-// the sort at 32 elements, 0.46 at 64, 1.4 at 96 and 2.2 at 128, and 0.6 by
-// the selection at 129. (When the sort served up to 128 elements, on the
-// Intel Core i5-14600KF np.median(x) was 47x faster than NumPy at 16
-// elements and 13x at 64.)
-#define MEDIAN_F64_SORT_MAX_N 64
+// and the length of the buffer on the stack they are copied to: 384 bytes.
+// The sort takes time in the square of the count, and branches on every
+// comparison; the selection takes about 0.8 us however short the array, for
+// its counters. Measured from Python on the Apple M1 Pro on normally
+// distributed values, each call on another array, the call took 0.43 us by
+// the sort at 32 elements, 0.69 at 48, 0.87 at 56 and 1.02 at 64, and 0.79 by
+// the selection at 48 and 0.84 at 64. On one array called over and over the
+// branch predictor learns the sort's comparisons, and it had taken 0.46 us at
+// 64 (docs/median-large-design.md). (When the sort served up to 128
+// elements, on the Intel Core i5-14600KF np.median(x) was 47x faster than
+// NumPy at 16 elements and 13x at 64.)
+#define MEDIAN_F64_SORT_MAX_N 48
 
 // Most elements of a float64 array whose median the binding takes: the
 // selection's counters are 32 bits wide. A larger array is NumPy's.

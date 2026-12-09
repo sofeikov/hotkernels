@@ -31,14 +31,19 @@ import numpy as np
 from hotkernels.hooks import (
     ANY_ROWS_ANY_WIDTH_MAX_N,
     ANY_ROWS_MAX_COLS,
+    ARGSORT_DEFAULT_MIN_N,
+    ARGSORT_DEFAULT_SPREAD_MIN_N,
+    ARGSORT_MIN_N,
     ATAN2,
     CAST_F64_F32_MAX_N,
     CAST_I16_I64_MAX_N,
     HAS_INPLACE_LOOPS,
+    LEXSORT_MIN_N,
     NONZERO_1D,
     ON_ARM64,
     REDUCEAT_ANY_RUN_MAX_N,
     REDUCEAT_MAX_MEAN_RUN,
+    SORT_STABLE_MIN_N,
     SUM_I64_MAX_N,
 )
 from judge import cases as judge_cases
@@ -1362,7 +1367,7 @@ def round_cases() -> Iterator[Case]:
 # MEDIAN_F64_SORT_MAX_N in hook_function.c. Above it the middle elements are
 # selected by their bits, up to MEDIAN_F64_MAX_N elements (the selection's
 # counters are 32 bits wide), which no case reaches.
-MEDIAN_F64_SORT_MAX_N = 64
+MEDIAN_F64_SORT_MAX_N = 48
 MEDIAN_F64_MAX_N = 2**32 - 1
 # Sizes of the sweep over values: every size of the general sweep, every size
 # from 1 to 9 for the odd and even cases, and the neighbours of the size at
@@ -11117,18 +11122,23 @@ def bottleneck_cases(function: str) -> Iterator[Case]:
 
 # ----------------------------------------------------------------- argsort
 
-# The binding's limits for a stable argsort (hook_method.c): the element count
-# from which the kernels take it, how many elements out of order still leave
-# an array to NumPy, and the share of an array one run may leave out and
-# still leave it to NumPy.
-ARGSORT_MIN_N = 256
+# The binding's limits for a stable argsort (sort_stable.c): how many
+# elements out of order still leave an array to NumPy, and the share of an
+# array one run may leave out and still leave it to NumPy. The element counts
+# from which the kernels take a stable argsort and the default kind,
+# ARGSORT_MIN_N and ARGSORT_DEFAULT_MIN_N, differ by architecture and come
+# from hotkernels.hooks.
 ARGSORT_FALL_LIMIT = 8
-# The element count from which the default kind is taken, when no two
-# elements are equal (ARGSORT_DEFAULT_MIN_N in hook_method.c), and the number
-# of elements the binding's test for ties looks at before the sort
+# The number of elements the binding's test for ties looks at before the sort
 # (HK_TIE_SAMPLE in binding.h): up to it the test sees every element.
-ARGSORT_DEFAULT_MIN_N = 256
 ARGSORT_TIE_SAMPLE = 1024
+# The element count from which ARM64 takes an argsort of the default kind of
+# an array nearly in order whose stray elements belong far inside its long
+# run (ARGSORT_DEFAULT_SPREAD_MIN_N in hook_method.c; x86-64 never takes one),
+# and the sizes of the cases built around it: either side of it, and one
+# sorted with the interpreter lock released.
+_ARM64_ARGSORT_SPREAD_MIN_N = 4096
+ARGSORT_SPREAD_SIZES = (_ARM64_ARGSORT_SPREAD_MIN_N - 1, _ARM64_ARGSORT_SPREAD_MIN_N, 100003)
 # Element type (spec name) -> the counter of the default kind's calls.
 ARGSORT_DEFAULT_KERNELS = {"f64": "argsort_default_f64", "i64": "argsort_default_i64", "u64": "argsort_default_u64"}
 # Whether the default kind is taken at all: on ARM64 only. On x86-64 every
@@ -11290,6 +11300,114 @@ def _default(x):
     return x.argsort()
 
 
+# How a stray element of the default kind's spread cases relates to the
+# middle element of the long run: every stray element spread over the whole
+# range, one belonging just past the middle (the binding's test finds it far),
+# or one just short of it (near). The rest of the stray stretch is the
+# elements of that end shuffled among themselves, which belong near.
+_SPREAD_REACHES = ("spread over the whole range", "one just past the middle", "one just short of the middle")
+
+
+def _argsort_spread(dtype: str, n: int, at_start: bool, descending: bool, reach: str) -> tuple:
+    """Build a sorted array, one end of which holds stray elements, for the default kind's spread test.
+
+    The array is `_argsort_sorted`, ascending or strictly descending, with its
+    first or last n // (2 * ARGSORT_RUN_REMAINDER) elements out of place:
+    short enough that the rest is one long run, the binding's "nearly in
+    order". Every value is distinct: the sorted values are multiples of
+    ARGSORT_VALUE_STEP apart, and a stray value is one of them plus or minus
+    one. A stray element that belongs past the run's middle element (before
+    it in the run's order for one after the run, after it for one before)
+    makes the binding's look call the array spread (hk_stable_look_spread).
+
+    Args:
+        dtype: Element type as a spec name.
+        n: Element count.
+        at_start: Put the stray elements before the run instead of after it.
+        descending: Make the run strictly descending.
+        reach: One of _SPREAD_REACHES.
+
+    Returns:
+        The one argument of the call.
+    """
+    rng = np.random.default_rng(SEED)
+    x = _argsort_sorted(dtype, n)
+    if descending:
+        x = x[::-1].copy()
+    stray = n // (2 * ARGSORT_RUN_REMAINDER)
+    run = slice(stray, n) if at_start else slice(0, n - stray)
+    ends = x[:stray] if at_start else x[n - stray:]
+    middle = x[run][(n - stray) // 2]
+    if reach == _SPREAD_REACHES[0]:
+        # Values from all over the run, each moved one up: none equal to another.
+        picked = x[run][rng.permutation(n - stray)[:stray]]
+        stretch = picked + np.ones(1, x.dtype)
+    else:
+        # A stray element belongs past the middle when it is above the middle
+        # element for a stray end the run's order puts below it (the start of
+        # an ascending run, the end of a descending one), and below it for
+        # the other end. The one value placed next to the run also breaks the
+        # run there, so that the run is exactly the rest.
+        low_end = at_start != descending
+        above = low_end == (reach == _SPREAD_REACHES[1])
+        one = np.ones(1, x.dtype)
+        value = middle + one if above else middle - one
+        stretch = rng.permutation(ends)
+        stretch[-1 if at_start else 0] = value[0]
+    return (np.concatenate([stretch, x[run]] if at_start else [x[run], stretch]).astype(x.dtype),)
+
+
+def _argsort_spread_time(time: str, n: int, at_start: bool, descending: bool, reach: str) -> tuple:
+    """Build `_argsort_spread`'s int64 array as times, for the spread test on time keys.
+
+    The int64 values are small multiples of ARGSORT_VALUE_STEP, none of them
+    NaT, so the times order as the integers do.
+
+    Args:
+        time: The time type with its unit, such as "datetime64[ns]".
+        n: Element count.
+        at_start: Put the stray elements before the run instead of after it.
+        descending: Make the run strictly descending.
+        reach: One of _SPREAD_REACHES.
+
+    Returns:
+        The one argument of the call.
+    """
+    (x,) = _argsort_spread("i64", n, at_start, descending, reach)
+    return (x.view(time),)
+
+
+def _argsort_spread_cases(dtype: str, kernel: str | None, time: str | None = None) -> Iterator[Case]:
+    """Yield the default kind's cases of arrays nearly in order, either side of the spread test.
+
+    An array nearly in order is NumPy's, except on ARM64 from
+    ARGSORT_DEFAULT_SPREAD_MIN_N elements when a stray element belongs past
+    the middle of its long run, where NumPy's quicksort is slower than the
+    kernel.
+
+    Args:
+        dtype: Element type as a spec name; "i64" for times.
+        kernel: The name the binding counts a taken call under, None where
+            the default kind is never taken.
+        time: For times, the time type with its unit, such as
+            "datetime64[ns]", that the int64 array is viewed as; None for
+            the array's own type.
+
+    Yields:
+        The cases.
+    """
+    for n, at_start, descending, reach in itertools.product(ARGSORT_SPREAD_SIZES, (False, True), (False, True),
+                                                            _SPREAD_REACHES):
+        far = reach != _SPREAD_REACHES[2]
+        taken = (far and kernel is not None and ARGSORT_DEFAULT_SPREAD_MIN_N is not None
+                 and n >= ARGSORT_DEFAULT_SPREAD_MIN_N)
+        place = ("start" if at_start else "end") + (", descending" if descending else "")
+        make = (partial(_argsort_spread, dtype, n, at_start, descending, reach) if time is None
+                else partial(_argsort_spread_time, time, n, at_start, descending, reach))
+        yield Case("argsort", f"x.argsort() {time or dtype} n={n} sorted but the {place} stray, {reach}",
+                   make, _default, kernel if taken else None)
+
+
 def _argsort_has_ties(x: np.ndarray) -> bool:
     """Say whether two elements of `x` are equal as NumPy's sort compares them.
 
@@ -11444,6 +11562,7 @@ def argsort_default_cases() -> Iterator[Case]:
             expect = ANY if taken_here and not _argsort_has_ties(x) else None
             yield Case("argsort", f"x.argsort() {dtype} {label}", partial(_made, maker), _default, expect)
         yield from _argsort_order_cases(dtype, kernel, text="x.argsort()", call=_default, ties_taken=False)
+        yield from _argsort_spread_cases(dtype, kernel)
         for n in (ARGSORT_DEFAULT_MIN_N - 1, *ARGSORT_TIE_SIZES):
             taken = kernel if n >= ARGSORT_DEFAULT_MIN_N and kernel else None
             yield Case("argsort", f"x.argsort() {dtype} n={n} distinct",
@@ -11609,7 +11728,9 @@ def argsort_time_cases() -> Iterator[Case]:
     (docs/sort-design.md, "Times"): the stable kinds, and on ARM64 the default
     kind when no two times are equal, two NaTs among them. Every layout of
     ARGSORT_TIME_LAYOUTS for every unit of both types, and at every size of
-    ARGSORT_TIME_SIZES for two units; then other spellings and layouts.
+    ARGSORT_TIME_SIZES for two units; the default kind's arrays nearly in
+    order either side of its spread test, for the same two units; then other
+    spellings and layouts.
     """
     for dtype, name in ARGSORT_TIME_TYPES.items():
         for unit in ARGSORT_TIME_UNITS:
@@ -11624,6 +11745,9 @@ def argsort_time_cases() -> Iterator[Case]:
         n, time = ARGSORT_TIME_N, f"{dtype}[ns]"
         stable_kernel = f"argsort_{name}"
         default_kernel = f"argsort_default_{name}" if ARGSORT_DEFAULT_TAKEN else None
+        # Nearly in order: the spread test compares the times' keys.
+        for unit in ARGSORT_TIME_SIZE_UNITS:
+            yield from _argsort_spread_cases("i64", default_kernel, time=f"{dtype}[{unit}]")
 
         def made(layout: str = "NaT beside the latest time", time: str = time) -> tuple:
             """Build the case's array of times."""
@@ -12151,8 +12275,8 @@ def sort_rows_cases(operation: str) -> Iterator[Case]:
 # one-dimensional array's values under: the argsort kernel of the type,
 # counted apart (sort_stable.c).
 SORT_STABLE_KERNELS = {"f64": "sort_stable_f64", "i64": "sort_stable_i64", "u64": "sort_stable_u64"}
-# Element count from which the kernels take it: SORT_STABLE_MIN_N in sort_stable.c.
-SORT_STABLE_MIN_N = 256
+# The element count from which the kernels take it, HK_SORT_STABLE_MIN_N in
+# binding.h, differs by architecture: SORT_STABLE_MIN_N from hotkernels.hooks.
 # NaNs of four bit patterns: NumPy's, and the three of the short-row sorts.
 # Each is equal to the others for NumPy's comparison, so a stable sort keeps
 # them in their order; a sort that rebuilt an element from its key, or moved
@@ -12378,13 +12502,13 @@ def sort_cases() -> Iterator[Case]:
 # Element type (spec name) -> the name the binding counts a key of np.lexsort
 # under: the argsort kernel of the type, reached through its type slot.
 LEXSORT_KERNELS = {"f64": "lexsort_f64", "i64": "lexsort_i64", "u64": "lexsort_u64"}
-# Element count from which they take a key: LEXSORT_MIN_N in sort_stable.c.
-LEXSORT_MIN_N = 256
+# The element count from which they take a key, LEXSORT_MIN_N in
+# sort_stable.c, differs by architecture: LEXSORT_MIN_N from hotkernels.hooks.
 # Element types of keys whose slot is not hooked.
 LEXSORT_NEIGHBOURS = ("f32", "i32", "u8", "bool")
 # Sizes of the sweeps of key types and layouts: either side of the limit, an
 # ordinary size, and one sorted by a kernel with more than one digit pass.
-LEXSORT_SIZES = (2, 255, LEXSORT_MIN_N, 1000, 20000)
+LEXSORT_SIZES = (2, LEXSORT_MIN_N - 1, LEXSORT_MIN_N, 1000, 20000)
 # Keys of the multi-dimensional cases: how many keys, and the length of each
 # run sorted along the other axis.
 LEXSORT_KEYS = 3

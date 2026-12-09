@@ -36,17 +36,29 @@ const archLimit = (prefix, max, rest) => ({
   text: `${prefix}at most ${max.arm.toLocaleString("en-US")} elements on Apple Silicon and ${max.x86.toLocaleString("en-US")} on x86-64; ${rest}`,
   ok: (n) => n <= Math.min(max.arm, max.x86),
 });
-// Fewest elements the stable argsort kernels take (ARGSORT_MIN_N in hook_method.c).
-const ARGSORT_MIN_N = 256;
+// Fewest elements the stable argsort kernels take (ARGSORT_MIN_N in
+// hook_method.c), by architecture; the figure's two sizes fall on the same
+// side of both.
+const ARGSORT_MIN_N = { arm: 128, x86: 256 };
 // Fewest elements an argsort of the default kind is taken at
-// (ARGSORT_DEFAULT_MIN_N in hook_method.c), and how many elements the test
+// (ARGSORT_DEFAULT_MIN_N in hook_method.c; on x86-64 none is taken, and its
+// value there is unused), and how many elements the test
 // for ties looks at before the sort (HK_TIE_SAMPLE in binding.h).
-const ARGSORT_DEFAULT_MIN_N = 256;
+const ARGSORT_DEFAULT_MIN_N = { arm: 128, x86: 256 };
 const TIE_SAMPLE = 1024;
+// Fewest elements from which the default kind on Apple Silicon takes an array
+// nearly in order whose stray elements belong far from where they are
+// (ARGSORT_DEFAULT_SPREAD_MIN_N in hook_method.c); x86-64 never does.
+const ARGSORT_DEFAULT_SPREAD_MIN_N = 4096;
 // Fewest elements a stable sort of values and a key of np.lexsort take
 // (HK_SORT_STABLE_MIN_N in binding.h, LEXSORT_MIN_N in sort_stable.c).
-const SORT_STABLE_MIN_N = 256;
-const LEXSORT_MIN_N = 256;
+const SORT_STABLE_MIN_N = { arm: 128, x86: 256 };
+const LEXSORT_MIN_N = { arm: 128, x86: 256 };
+// The text of a lower limit that differs by architecture, and whether n is within it on both.
+const archMin = (min, rest = "") => ({
+  text: `at least ${min.arm.toLocaleString("en-US")} elements on Apple Silicon and ${min.x86.toLocaleString("en-US")} on x86-64${rest}`,
+  ok: (n) => n >= Math.max(min.arm, min.x86),
+});
 // Most columns the short-row sorts take (SORT_ROWS_MAX_COLS in sort_rows.c).
 const SORT_ROWS_MAX_COLS = 16;
 // Fewest elements the in-place loops take, and their size,
@@ -734,7 +746,7 @@ const STATEMENTS = [
     path: [
       { hook: "method", via: "np.argsort(x, kind=...) is a Python function that calls x.argsort(kind=...).",
         checks: (c) => common(c, { layout: "x is one-dimensional; it need not be contiguous: a view with a step is copied first",
-          size: { text: `at least ${ARGSORT_MIN_N} elements`, ok: (n) => n >= ARGSORT_MIN_N },
+          size: archMin(ARGSORT_MIN_N),
           given: ["no order or descending; axis left out, 0 or -1", "the memory it borrows, 32 bytes an element, can be had; an array already sorted is answered without sorting"] }) },
     ],
   },
@@ -753,9 +765,11 @@ const STATEMENTS = [
     path: [
       { hook: "method", via: "np.argsort(x) is a Python function that calls x.argsort(); pandas calls x.argsort(kind=\"quicksort\").",
         checks: (c) => common(c, { layout: "x is one-dimensional; it need not be contiguous: a view with a step is copied first",
-          size: { text: `at least ${ARGSORT_DEFAULT_MIN_N} elements`, ok: (n) => n >= ARGSORT_DEFAULT_MIN_N },
+          // Taken on Apple Silicon only, so only its bound there is stated.
+          size: { text: `at least ${ARGSORT_DEFAULT_MIN_N.arm.toLocaleString("en-US")} elements`,
+            ok: (n) => n >= ARGSORT_DEFAULT_MIN_N.arm },
           given: ["kind left out, None or \"quicksort\", or stable=False; no order or descending; axis left out, 0 or -1",
-            "the memory it borrows, 32 bytes an element, can be had; an array already sorted is answered without sorting, and one nearly in order is NumPy's"] }) },
+            `the memory it borrows, 32 bytes an element, can be had; an array already sorted is answered without sorting, and one nearly in order is NumPy's, except from ${ARGSORT_DEFAULT_SPREAD_MIN_N.toLocaleString("en-US")} elements when some of its stray elements belong far from where they are: NumPy's quicksort is slow on those`] }) },
     ],
   },
   { // hook_function.c call_sort, hook_method.c method_sort; the sort itself in sort_stable.c.
@@ -767,11 +781,11 @@ const STATEMENTS = [
     path: [
       { hook: "function", skips: true,
         checks: (c) => common(c, { layout: "x is one-dimensional; it need not be contiguous: a view with a step is copied first",
-          size: { text: `at least ${SORT_STABLE_MIN_N} elements (tested first)`, ok: (n) => n >= SORT_STABLE_MIN_N },
+          size: archMin(SORT_STABLE_MIN_N, " (tested first)"),
           given: STABLE_SORT_GIVEN }) },
       { hook: "method", via: "The hook passes the call on. NumPy's np.sort copies x and calls the copy's sort method, which x.sort(kind=\"stable\") calls in place.",
         checks: (c) => common(c, { layout: "the copy is one-dimensional",
-          size: { text: `at least ${SORT_STABLE_MIN_N} elements (tested first)`, ok: (n) => n >= SORT_STABLE_MIN_N },
+          size: archMin(SORT_STABLE_MIN_N, " (tested first)"),
           given: STABLE_SORT_GIVEN }) },
     ],
   },
@@ -785,7 +799,7 @@ const STATEMENTS = [
         viaTitle: "NumPy's own code", via: "np.lexsort is NumPy's C code. It converts each key to an array and calls the stable argsort entry of the key's element type once per key, x first, y last, with the interpreter lock released.",
         checks: (c) => [
           check(c.statement.typeText, c.typeOk),
-          check(`at least ${LEXSORT_MIN_N} elements along the axis`, c.n >= LEXSORT_MIN_N),
+          check(`${archMin(LEXSORT_MIN_N).text}, along the axis`, archMin(LEXSORT_MIN_N).ok(c.n)),
           check("the key, read in the order the keys before it left, is not nearly in order already: NumPy's timsort is quicker there", true),
           check("the memory it borrows, 32 bytes an element, can be had", true),
         ] },
