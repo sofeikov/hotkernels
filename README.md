@@ -173,7 +173,7 @@ The judge times each kernel as a native function, against NumPy and against the 
 | `np.sum(x)` | uint8 | 15.7x | 5.07x | 14.0x | 42.1x |
 | `np.fmax.accumulate(x)` | float64 | 15.4x – 18.2x | 11.2x – 13.1x | — | 4.85x – 7.00x |
 | `np.argsort(x, kind="stable")` | uint64 | 14.7x – 78.0x | ships as the C | — | — |
-| `m.any(axis=1)`, rows of 22 | bool | 14.7x – 39.0x | 8.64x – 8.68x | — | 50.8x – 57.1x |
+| `m.any(axis=1)`, rows of 22 | bool | 14.7x – 39.0x | 8.64x – 8.68x | — | 57.8x – 64.7x |
 | `np.argsort(x, kind="stable")` | float64 | 13.4x – 17.6x | ships as the C | — | — |
 | `np.cumsum(mask)` | bool | 12.9x | 2.06x | — | 11.9x |
 | `np.cumsum(x)` | int64 | 12.5x | 1.95x | 11.2x | 5.34x |
