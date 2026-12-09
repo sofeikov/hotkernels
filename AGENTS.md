@@ -10,6 +10,7 @@ This file is for coding agents. The first half applies to any work here; the sec
 - Run everything through `uv`: `uv run judge <command>`. There is no other setup.
 - `uv run judge selftest` must pass before any change to `judge/` is proposed.
 - `uv run delivery check` must pass before any change to `hotkernels/` or to a kernel that is installed is proposed. It runs every hooked NumPy call with and without hotkernels and compares them.
+- `uv run delivery copies` must pass before any change to `hotkernels/`, a kernel that is installed, or a document that describes them is proposed. It compares the hand-kept copies of which call takes which kernel with `hooks.py` and the binding's C, in about a second; CI runs it on every change. See [Documentation moves with the change](#documentation-moves-with-the-change).
 - Timings are only meaningful on native hardware. Never report numbers taken under emulation.
 - A pull request that changes what a user of the package gets leaves a release note. See [Release notes](#release-notes).
 - READMEs describe the present state only: what exists and how to use it. No phases, status, roadmap or development history. Plans belong in `docs/`, and history belongs in git. When a change makes a README inaccurate, update it in the same change.
@@ -36,6 +37,8 @@ The documentation and the explanations written for users are part of the change,
 | What `report()` prints | The sample output in `docsite/pages/start.md` |
 | An interactive figure's subject: anything a figure in `docsite/static/widgets/` encodes, which its header comment names | The figure itself. Open the page after `uv run docsite serve` and try the controls, on a narrow window as well, and the Play button where there is one |
 | The tools: a command added, renamed or removed | The "Using ..." section of `README.md` |
+
+**Part of this is checked.** `uv run delivery copies` reads the kernel names, element types, counts and limits of `router.js`, the hook table of `docs/delivery-design.md`, the lists of `start.md` and `hotkernels/README.md`, the binding's name lists and the limits copied into `hooks.py`, `delivery/cases.py` and `delivery/timing.py`, and compares them with `KERNELS` and `HOOKS` in `hooks.py` and the binding's `#define`s. A binding pull request that adds a kernel, an element type or a limit and forgets a copy fails it, and each line of its output names the copy to change. A new limit, or a new copy of one, is added to `LIMITS` in `delivery/copies.py`. Prose conditions, the README's element types and the other documents in the table are not checked: search for them as above. What it checks is in "Copies of the binding's rules" in `docs/delivery-design.md`.
 
 **Design documents.** A design in `docs/` is written before the code. When the building departs from it, say so in the document in the same pull request (a "What changed in the building" section, as in `docs/delivery-design.md`), and resolve what it listed as open. Do not leave a design that describes something other than what was built.
 

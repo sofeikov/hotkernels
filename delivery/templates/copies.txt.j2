@@ -1,0 +1,24 @@
+{# The result of `delivery copies`: each drift under its copy, or what agreed. #}
+{% if total == 0 %}
+The copies agree with hooks.py and the binding's C:
+{% for copy, what in checks %}
+  {{ copy }}: {{ what }}
+{% endfor %}
+
+RESULT: pass
+{% else %}
+{% for copy, drifts in by_copy.items() %}
+{{ copy }}
+{% for drift in drifts %}
+  {{ ("line " ~ drift.line ~ ": ") if drift.line else "" }}{{ drift.message }}
+{% endfor %}
+
+{% endfor %}
+Each line names the copy to change and what hotkernels/src/hotkernels/hooks.py
+or the binding's C says. If a binding change is meant, bring the copy in line
+with it. If the copy is right and the check misreads it, change
+delivery/copies.py (LIMITS, or how a copy is read) and say why in the pull
+request. See "Copies of the binding's rules" in docs/delivery-design.md.
+
+RESULT: FAIL, {{ total }} drift{{ "s" if total != 1 else "" }}
+{% endif %}

@@ -59,6 +59,20 @@ jobs:
           echo "$count changed paths"
           .github/scripts/ci-scope.sh <<< "$files" | tee -a "$GITHUB_OUTPUT"
 
+  # The hand-kept copies of which NumPy call takes which kernel (router.js,
+  # the hook table of docs/delivery-design.md, start.md, the package README,
+  # the binding's name lists, the limits copied into Python) against hooks.py
+  # and the binding's C. It reads files only, in about a second, and runs on
+  # every change, documentation alone included, since a document is half of
+  # what it compares: it does not wait for `scope`. See "Copies of the
+  # binding's rules" in docs/delivery-design.md.
+  copies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv run delivery copies
+
   # The maintainer's Mac when it is online, a hosted macOS runner otherwise.
   runner:
     uses: ./.github/workflows/pick-runner.yml
@@ -158,8 +172,9 @@ jobs:
       # NumPy's own test suite, both ways, as in the macOS job.
       - run: uv run delivery numpy-tests
       # The tests of the delivery tool's own code: the sizes and records of
-      # `delivery apps` and the parsing of the Linux profile. And the tests of
-      # the self-test install() runs. They time nothing.
+      # `delivery apps`, the parsing of the Linux profile, and `delivery
+      # copies` with each copy broken in turn. And the tests of the self-test
+      # install() runs. They time nothing.
       - run: uv run --group dev pytest tests
       # The lazy layer's tests again with its one law that is built and switched
       # off, an intermediate read twice computed inside the expression that

@@ -10,7 +10,11 @@
 // and of the table "Which hook serves which kernel" in docs/delivery-design.md.
 // Each entry of STATEMENTS names the code its conditions come from. When the
 // binding changes what a call needs or where it goes, this file changes with
-// it (AGENTS.md, "Documentation moves with the change").
+// it (AGENTS.md, "Documentation moves with the change"). `uv run delivery
+// copies` checks the kernels it names, the element types it offers for each
+// operation, C_KERNELS and every numeric constant against hooks.py and the
+// binding's C; a new constant names its #define in LIMITS of
+// delivery/copies.py.
 
 import { h, seg } from "./util.js";
 

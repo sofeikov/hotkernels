@@ -19,6 +19,7 @@ from . import app_profile as P
 from . import app_timing as A
 from . import apps as applications
 from . import check as C
+from . import copies as CP
 from . import demo as D
 from . import history as H
 from .gradient_step import study as G
@@ -210,6 +211,21 @@ def demo() -> None:
     outcome = D.run()
     log.info("%s", render("demo.txt.j2", demo=outcome).rstrip("\n"))
     raise typer.Exit(EXIT_OK if outcome.identical and outcome.speedup > 1 else EXIT_FAILED)
+
+
+@app.command()
+def copies() -> None:
+    """Check that the hand-kept copies of which call takes which kernel agree with hooks.py and the binding's C.
+
+    Reads the files only: nothing is built or run. See "Copies of the
+    binding's rules" in docs/delivery-design.md.
+    """
+    drifts = CP.find_drifts()
+    by_copy: dict[str, list] = {}
+    for drift in drifts:
+        by_copy.setdefault(drift.copy, []).append(drift)
+    log.info("%s", render("copies.txt.j2", by_copy=by_copy, total=len(drifts), checks=CP.CHECKED).rstrip("\n"))
+    raise typer.Exit(EXIT_OK if not drifts else EXIT_FAILED)
 
 
 def _workload_cases(only: Optional[str], sizes: tuple[str, ...]) -> tuple[list, list, list]:

@@ -114,7 +114,7 @@ typedef enum {
     HK_SCATTER_F64, HK_SCATTER_F32,
     // np.searchsorted on a sorted array of a few elements, such as bin
     // edges, answered by counting on ARM64, both sides (hook_method.c).
-    HK_SEARCH_EDGES_F64, HK_SEARCH_EDGES_F32, HK_SEARCH_EDGES_I64,
+    HK_SEARCHSORTED_EDGES_F64, HK_SEARCHSORTED_EDGES_F32, HK_SEARCHSORTED_EDGES_I64,
     // Not a loop of the binding's own: NumPy's inner loops, called directly
     // for elementwise ufunc calls on small arrays (hook_ufunc.c).
     HK_UFUNC_LANE,
