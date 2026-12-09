@@ -6,7 +6,7 @@ A kernel that keeps tables on the stack moves its stack pointer down by the whol
 
 - **The rule.** A kernel never leaves its stack pointer more than 4,096 bytes below the lowest stack address it has touched, and never touches the stack more than 4,096 bytes below it. The caller's stack pointer counts as touched. A frame larger than a page is therefore lowered a page at a time, with a load or store into each page before the next.
 - **It is checked on the assembled object.** The judge disassembles the kernel and follows the stack pointer along every path from the entry, so macros and assembler constants are already expanded. A break fails `check` as `lint`, like a call or a reserved register.
-- **It flagged four kernels on each architecture:** `bincount_u8`, `bincount_i16`, `bincount_i64` and `unique_counts_i64`. The ARM64 ones are fixed here, with a store per page. The x86-64 ones are left to the x86-64 machine.
+- **It flagged four kernels on each architecture:** `bincount_u8`, `bincount_i16`, `bincount_i64` and `unique_counts_i64`. The ARM64 ones were fixed with the rule, with a store per page; the x86-64 ones afterwards, on the x86-64 machine, the same way ([#453](https://github.com/sofeikov/hotkernels/issues/453)).
 - **A change a lint rule requires is kept without being faster.** It must pass `check`, and `compare --against HEAD` must not find it significantly slower. `compare` times against a `HEAD` that fails the new rule, with a warning.
 
 ## The problem
@@ -96,17 +96,34 @@ The one rule in `AGENTS.md` keeps a kernel change only if `compare` finds it sig
 
 ## The kernels
 
-| Kernel | ARM64, before | ARM64, after | x86-64 |
-|---|---|---|---|
-| `bincount_u8` | 4,096 + 16 bytes in two steps, no store between | A store into the page before the 16 bytes | 8,200 bytes in one step: flagged |
-| `bincount_i16`, `bincount_i64` | Pair tables 32,768 + 256 bytes, four and eight tables by an amount in a register | Pair tables in eight probed pages, then the 256 bytes of row totals; table frames rounded up to whole pages and probed | Second table 12,296 bytes and pair table 16,648 bytes in one step: flagged |
-| `unique_counts_i64` | As `bincount_i64` | As `bincount_i64` | Second table 12,296 bytes in one step, and the window's totals stored in the red zone below it: flagged |
+| Kernel | ARM64, before | ARM64, after | x86-64, before | x86-64, after |
+|---|---|---|---|---|
+| `bincount_u8` | 4,096 + 16 bytes in two steps, no store between | A store into the page before the 16 bytes | 8,200 bytes in one step: flagged | Two probed pages, then 8 bytes |
+| `bincount_i16`, `bincount_i64` | Pair tables 32,768 + 256 bytes, four and eight tables by an amount in a register | Pair tables in eight probed pages, then the 256 bytes of row totals; table frames rounded up to whole pages and probed | Second table 12,296 bytes and pair table 16,648 bytes in one step: flagged | Second table in three probed pages, then 8 bytes; pair table in four, then 264 bytes |
+| `unique_counts_i64` | As `bincount_i64` | As `bincount_i64` | Second table 12,296 bytes in one step: flagged. The window's totals in the red zone, 64 bytes below a stack pointer that has not moved, pass | Second table as `bincount_i64`'s |
 
-No other kernel, fixture or fused prototype kernel breaks the rule on either architecture. The x86-64 sources were checked here by assembling them with clang for `x86_64-linux-gnu` and disassembling them with llvm-objdump in Intel syntax; the judge on Linux uses GNU `as` and GNU objdump, so the x86-64 kernels will fail `check` there until they are fixed. That is left to the x86-64 machine, where they can be timed.
+No other kernel, fixture or fused prototype kernel breaks the rule on either architecture. The x86-64 sources were first checked on the Mac by assembling them with clang for `x86_64-linux-gnu` and disassembling them with llvm-objdump in Intel syntax. On the x86-64 machine, with GNU `as` and GNU objdump, `judge check` flagged the same four kernels and passed the other 68.
+
+On x86-64 each frame is lowered by a constant, so the kernels use a macro written out with `.rept` rather than a loop:
+
+```asm
+.set STACK_PAGE, 4096
+
+.macro LOWER_STACK bytes
+.rept (\bytes) / STACK_PAGE
+    sub     rsp, STACK_PAGE
+    mov     qword ptr [rsp], 0
+.endr
+.if (\bytes) % STACK_PAGE
+    sub     rsp, (\bytes) % STACK_PAGE
+.endif
+.endm
+```
+
+GNU `as`, which the judge uses, and clang, which builds the Linux wheels, assemble it to the same instructions. On the Intel Core i5-14600KF, `compare --against HEAD` found no significant difference for `bincount_u8` (1.000x [1.000 – 1.001]), `bincount_i16` (1.000x [0.999 – 1.000]) and `unique_counts_i64` (1.000x [0.999 – 1.001]), and 1.001x [1.001 – 1.002] for `bincount_i64`, which is noise: two to four stores on paths that clear kilobytes of tables.
 
 ## Follow-ups
 
-- **The x86-64 kernels** ([#453](https://github.com/sofeikov/hotkernels/issues/453)). The four above, fixed on the x86-64 machine the same way and timed there.
 - **C kernels with large frames** ([#454](https://github.com/sofeikov/hotkernels/issues/454)). Build the C kernels with `-fstack-clash-protection` on Linux, in the judge and in the package, or find that the compiler already probes.
 
 ## References

@@ -2290,10 +2290,14 @@ static bool runs_ambiguous_f32(const hk_any_f32 *x, size_t n, const float *out, 
 }
 
 // True when one of the `m` results at `out` is NaN. On x86-64, NumPy's
-// np.maximum and np.minimum give a NaN of their own for a run that holds
-// one, not the element's bits, which the kernels return as the ARM64 build of
-// NumPy does (shown by CI's Linux runner on NaNs of one pattern, with and
-// without a payload). There a NaN result sends the call to NumPy.
+// np.maximum and np.minimum give a NaN of their own, 0x7ff8000000000000, for
+// a run with a NaN among the elements their vector loop reads, and the first
+// NaN's bits for one among the leftovers after it: with NumPy 2.5.5's AVX2
+// loop, x[0] and the next 4 * ((n - 1) // 4) elements are read by the vector
+// loop, and its AVX-512 loop has eight lanes (docs/nan-patterns-design.md,
+// "Results on x86-64"). The kernels return the first NaN's bits, as the ARM64
+// build of NumPy does. There a NaN result sends the call to NumPy, and the
+// specs of the two kernels hold only the default NaN on x86-64.
 static bool any_nan_f64(const double *out, size_t m) {
     bool nan = false;
     for (size_t i = 0; i < m; i++) nan |= out[i] != out[i];

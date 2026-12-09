@@ -68,6 +68,14 @@ What the compiler does with `naive.c` (clang 21, `-O3 -march=native`): `memset`,
 - **Kept:** yes
 - **Notes:** ten classes from 0, 1.10x to 1.11x at 4,096 and 65,536 elements (502 ns at 4,096 against 555, 0.123 ns per element); binary labels from 0 1.12x and 1.19x at 4,096 (285 to 310 ns, 0.07 ns per element) but 0.92x and 0.93x at 65,536 (6.3 µs against 5.8), where the input comes from the second-level cache and the shorter loop does not gain from it. The range of 256 (`lo = -8`) unchanged.
 
+## 9. Lower the stack a page at a time
+
+- **Idea:** `bincount_i64`'s second table, taken over in attempt 1, lowered the stack by 12,296 bytes in one step, which the stack rule (docs/stack-probe-design.md, issue 453) fails. It is now lowered by a `LOWER_STACK` macro, as in `bincount_i64` attempt 4: three steps of a page, each followed by a store of zero at the new stack pointer, then 8 bytes. The window's totals stay in the red zone, 64 bytes below a stack pointer that has not moved, which the rule allows.
+- **check:** pass, 33,722 cases
+- **compare:** no significant difference, 1.000x [0.999 – 1.001]
+- **Kept:** yes: the stack rule requires it, and the exemption for a change a lint rule requires keeps it when `check` passes and `compare` is not significantly slower
+- **Notes:** three stores on a path taken from 8,192 elements on data that repeats, which clears its table anyway. `compare` timed against a `HEAD` that fails the rule, with the judge's warning. One-minute load average about 2.4, with a second agent's Python timings running.
+
 ## Where it stands
 
 Locked `judge run --record`, load average 4.4 to 6.4 with other judges running: 2.64x [2.63 – 2.66] over the naive C across the six timed cases and 29.0x over NumPy. Binary labels 5.6x to 8.8x over the C at 4,096 elements (308 to 542 ns) and 3.4x to 3.7x at 1,048,576; ten classes 1.9x to 2.4x at 4,096, 0.95x to 3.1x at 1,048,576 inside wide intervals. At 16 elements 0.87x to 1.15x: with the range of 256, 2 KB of counters to clear. With the output 16 bytes behind the input the table reads 0.99x n.s. of the placement apart overall, 0.93x at 4,096 and 0.72x at 65,536 binary labels (6.4 µs against 4.6): the kernel writes `counts` only when it clears them and at the end, so a stall on stores cannot be the cause; the main table had the same call at 8.6 µs in the same run, and figures at this size moved by that much between runs on the loaded machine. Not looked into further.

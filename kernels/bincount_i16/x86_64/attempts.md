@@ -52,6 +52,14 @@ What the compiler does with `naive.c` (`clang -O3 -march=native`, clang 21.1.8):
 - **Kept:** yes
 - **Notes:** four distinct values with 1,000 counters 1.36x to 1.42x from 16,384 up, as in attempt 5; uniform codes with 1,000 counters 0.99x to 1.02x; the two tables with 64 counters 1.00x. The sample is the first 256 elements, so data that changes character after them gets the path that suits its start: both paths are right on any data, and the worse choice costs what attempt 5's figures show, a tenth on data that does not repeat and four tenths on data that does. Where the one-in-eight line should be was not measured: only uniform codes over 64 values and over 4 were timed.
 
+## 7. Lower the stack a page at a time
+
+- **Idea:** the pair path lowered the stack by 16,648 bytes and the second table by 12,296, each in one step. The pair table was cleared from the top down, so its stores went down in order, but through a register index, which the stack rule (docs/stack-probe-design.md, issue 453) does not follow; the second table's first store could land up to 12 KB below the caller's stack pointer. Both frames are now lowered by a `LOWER_STACK` macro: four steps of a page for the pair path and three for the second table, each followed by a store of zero at the new stack pointer, then the remainder (264 and 8 bytes).
+- **check:** pass, 23,980 cases
+- **compare:** no significant difference, 1.000x [0.999 – 1.000]
+- **Kept:** yes: the stack rule requires it, and the exemption for a change a lint rule requires keeps it when `check` passes and `compare` is not significantly slower
+- **Notes:** three or four stores on paths taken from 8,192 elements, which clear their tables anyway. `compare` timed against a `HEAD` that fails the rule, with the judge's warning. One-minute load average about 2.4, with a second agent's Python timings running.
+
 ## Where it stands
 
 Final `judge run` (unlocked): 1.26x [1.26 – 1.26] over the naive C across the four tables, 6.83x over NumPy. By table: uniform codes 1.23x with 64 counters and 1.04x with 1,000; four distinct values 1.61x with 64 counters and 1.22x with 1,000. `NumPy*` is the call from Python, `np.bincount(x, minlength=bins)`, with its per-call overhead.
@@ -148,7 +156,7 @@ Output buffer 16 bytes behind its input, counted within a memory page:
 
 What a caller should know:
 
-- **Stack.** The pair path uses 16.6 KB below the stack pointer and the second table 12.3 KB, against the 8.2 KB `bincount_u8` uses. The pair table is cleared from the top down, so the stack is touched in the order it grows. The second table is not: it starts up to a page above the stack pointer and only the counters in use are cleared, so the first store can land up to 12 KB below the caller's frame, as `bincount_u8`'s lands 8 KB below.
+- **Stack.** The pair path uses 16.6 KB below the stack pointer and the second table 12.3 KB, against the 8.2 KB `bincount_u8` uses. Each frame is lowered a page at a time with a store into each page (attempt 7), so no store passes over the guard page at the end of a thread's stack.
 - **Elements outside `[0, bins)`** are ignored on every path, but the pair path is slow on them: 0.70x of the C when most groups of four hold one (attempt 3). A binding that only sends calls NumPy would accept never sends any.
 - **n of 2^32 or more** with at most 64 counters takes the single table or the second table, whose counters are 64 bits. That branch was not run: it needs 8 GB of input.
 - No `pext`, `pdep`, gather or masked store is used. `popcnt` is, in the sample that chooses the second table.
