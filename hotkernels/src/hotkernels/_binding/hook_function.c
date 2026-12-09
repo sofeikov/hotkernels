@@ -435,7 +435,8 @@ static HK_NOINLINE PyObject *try_sum_f64(PyArrayObject *a) {
 // fast as the processor loads (docs/coverage-gaps-design.md). What a short
 // call costs is NumPy's call path, so the function and method hooks run the
 // loop themselves, up to SUM_I64_MAX_N elements; above it the call goes on to
-// NumPy, uncounted, as every int64 sum was before.
+// NumPy, uncounted, as every int64 sum was before. The limit differs by
+// architecture.
 //
 // NumPy adds int64 in int64 and wraps on overflow, silently: the sum is the
 // sum modulo 2^64 whatever the order of the additions, so the loop's order,
@@ -443,13 +444,19 @@ static HK_NOINLINE PyObject *try_sum_f64(PyArrayObject *a) {
 // array is taken, of any shape, aligned or not, empty included (NumPy's sum
 // of none is 0).
 
-// Most elements of an int64 array the binding's loop sums. Measured from
-// Python on the Apple M1 Pro (docs/coverage-gaps-design.md, "Short-array
-// loops"): the largest power of two at which `np.sum(x)` and `x.sum()` were
-// both still at least 1.5x faster than NumPy (issue 99's rule): 3.5x and 2.0x
-// at 4,096, and at 8,192 `x.sum()` 1.47x with the lock released there. Below
-// HK_NOGIL_MIN_N, so the lock is never released.
+// Most elements of an int64 array the binding's loop sums: the largest power
+// of two at which `np.sum(x)` and `x.sum()` were both still at least 1.5x
+// faster than NumPy from Python (issue 99's rule), measured on each
+// architecture (docs/coverage-gaps-design.md, "Short-array loops").
+#if defined(__aarch64__)
+// Apple M1 Pro: 3.5x and 2.0x at 4,096, and at 8,192 `x.sum()` 1.47x with the
+// lock released there. Below HK_NOGIL_MIN_N, so the lock is never released.
 #define SUM_I64_MAX_N 4096
+#else
+// Intel Core i5-14600KF: 1.69x and 1.55x at 65,536, with the lock released
+// from HK_NOGIL_MIN_N, and 1.18x and 1.13x at 131,072.
+#define SUM_I64_MAX_N 65536
+#endif
 
 // The sum of the `n` elements at `x`, modulo 2^64, as NumPy's add reduction
 // on int64 gives it. Added as unsigned integers, whose overflow is defined
@@ -466,7 +473,12 @@ static HK_TARGET_KERNEL_LEVEL int64_t sum_i64_loop(const hk_any_i64 *x, size_t n
 static HK_NOINLINE PyObject *try_sum_i64(PyArrayObject *a) {
     const npy_intp n = PyArray_SIZE(a);
     if (n > SUM_I64_MAX_N) HK_DECLINE(NULL);
-    int64_t total = sum_i64_loop(PyArray_DATA(a), (size_t)n);
+    int64_t total;
+    {
+        HK_BEGIN_NOGIL(n)
+        total = sum_i64_loop(PyArray_DATA(a), (size_t)n);
+        HK_END_NOGIL
+    }
     PyObject *result = hk_scalar(NPY_INT64, &total);
     if (result != NULL) hk_take(HK_SUM_I64);
     return result;

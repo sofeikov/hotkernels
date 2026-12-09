@@ -291,10 +291,10 @@ REDUCEAT_ANY_RUN_MAX_N, REDUCEAT_MAX_MEAN_RUN = (2048, 96) if ON_ARM64 else (Non
 # above which the call is NumPy's: np.sum and x.sum() on int64 (SUM_I64_MAX_N
 # in hook_function.c), and x.astype(np.float32) on float64 and
 # x.astype(np.int64) on int16 (CAST_F64_F32_MAX_N and CAST_I16_I64_MAX_N in
-# hook_method.c). Measured from Python on an Apple M1 Pro; the same limits are
-# compiled on x86-64, where they were not measured.
-SUM_I64_MAX_N = 4096
-CAST_F64_F32_MAX_N = 1024
+# hook_method.c). Measured from Python on each architecture, an Apple M1 Pro
+# and an Intel Core i5-14600KF; the int16 cast's is the same on both.
+SUM_I64_MAX_N = 4096 if ON_ARM64 else 65536
+CAST_F64_F32_MAX_N = 1024 if ON_ARM64 else 131072
 CAST_I16_I64_MAX_N = 1024
 
 

@@ -131,7 +131,7 @@ static bool names_int64(PyObject *dtype) {
 // (docs/coverage-gaps-design.md). What a short call costs is NumPy's call
 // path, so the method hook runs the loop itself, up to CAST_F64_F32_MAX_N or
 // CAST_I16_I64_MAX_N elements; above it the call goes on to NumPy, uncounted,
-// as every such cast was before.
+// as every such cast was before. The float64 limit differs by architecture.
 //
 // int16 to int64 widens with the sign and is exact. float64 to float32
 // rounds to nearest, ties to even, by the same conversion instruction
@@ -144,15 +144,25 @@ static bool names_int64(PyObject *dtype) {
 // raises one is passed on, for NumPy to cast again and warn.
 
 // Most elements of a float64 array the binding's loop casts to float32, and
-// of an int16 array it casts to int64. Measured from Python on the Apple M1
-// Pro (docs/coverage-gaps-design.md, "Short-array loops"): the largest power
-// of two at which `x.astype(...)` was still at least 1.5x faster than NumPy
-// (issue 99's rule): 1.6x and 1.5x at 1,024, 1.45x and 1.33x at 2,048. The
-// gain is smaller than the sum's, since a cast's result is a new array, which
-// costs the binding as much to allocate as it costs NumPy. Below
+// of an int16 array it casts to int64: the largest power of two at which
+// `x.astype(...)` was still at least 1.5x faster than NumPy from Python
+// (issue 99's rule), measured on each architecture
+// (docs/coverage-gaps-design.md, "Short-array loops"). The gain is smaller
+// than the sum's, since a cast's result is a new array, which costs the
+// binding as much to allocate as it costs NumPy.
+#if defined(__aarch64__)
+// Apple M1 Pro: 1.6x and 1.5x at 1,024, 1.45x and 1.33x at 2,048. Below
 // HK_NOGIL_MIN_N, so the lock is never released.
 #define CAST_F64_F32_MAX_N 1024
 #define CAST_I16_I64_MAX_N 1024
+#else
+// Intel Core i5-14600KF: the float64 cast 1.77x to 1.88x at 131,072, with
+// the lock released from HK_NOGIL_MIN_N, and 1.03x to 1.08x at 262,144;
+// NumPy's own loop for it is slower than the compiled one up to there. The
+// int16 cast 1.68x at 1,024 and 1.44x at 2,048, below HK_NOGIL_MIN_N.
+#define CAST_F64_F32_MAX_N 131072
+#define CAST_I16_I64_MAX_N 1024
+#endif
 
 // out[i] = (float)x[i] for the `n` elements at `x`, in the current rounding
 // mode. Compiled for the kernels' level, as NumPy's loop is vectorised.
@@ -194,7 +204,11 @@ static HK_NOINLINE PyObject *try_astype_f64_f32(PyArrayObject *x) {
     PyObject *result = new_cast_result(x, NPY_FLOAT);
     if (result == NULL) HK_DECLINE(NULL);
     hk_clear_reported_float_flags();
-    cast_f64_f32_loop(PyArray_DATA(x), PyArray_DATA((PyArrayObject *)result), (size_t)n);
+    {
+        HK_BEGIN_NOGIL(n)
+        cast_f64_f32_loop(PyArray_DATA(x), PyArray_DATA((PyArrayObject *)result), (size_t)n);
+        HK_END_NOGIL
+    }
     if (hk_float_flags_reported()) {
         hk_clear_reported_float_flags();
         Py_DECREF(result);
