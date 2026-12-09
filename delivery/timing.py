@@ -168,6 +168,11 @@ ARGSORT_DEFAULT_MIN_N = 256
 # statements are timed as calls left to NumPy.
 ARGSORT_DEFAULT_F64, ARGSORT_DEFAULT_I64, ARGSORT_DEFAULT_U64 = (
     ("argsort_default_f64", "argsort_default_i64", "argsort_default_u64") if ON_ARM64 else (None, None, None))
+ARGSORT_DEFAULT_DATETIME, ARGSORT_DEFAULT_TIMEDELTA = (
+    ("argsort_default_datetime", "argsort_default_timedelta") if ON_ARM64 else (None, None))
+# The times of the time argsorts: a year in nanoseconds, from 2026-01-01.
+TIME_SPAN = 365 * 24 * 3600 * 10**9
+TIME_START = 1767225600 * 10**9
 # Element counts from which the argsort kernels take a stable sort of values
 # and a key of np.lexsort (SORT_STABLE_MIN_N and LEXSORT_MIN_N in sort_stable.c).
 SORT_STABLE_MIN_N = 256
@@ -333,6 +338,22 @@ def _nearly_sorted_floats(n: int) -> tuple:
 def _unique_ids(n: int) -> tuple:
     """Build int64 identifiers, each once, in random order: a table's keys."""
     return (_rng(n).permutation(n).astype(np.int64),)
+
+
+def _times(dtype: str, n: int) -> tuple:
+    """Build distinct times over a year, shuffled, one of them NaT, as a column of timestamps holds them.
+
+    Args:
+        dtype: "datetime64[ns]" or another time type with its unit.
+        n: Element count.
+
+    Returns:
+        The one argument.
+    """
+    rng = _rng(n)
+    x = (rng.permutation(n) * (TIME_SPAN // n) + TIME_START).astype(np.int64)
+    x[rng.integers(n)] = np.iinfo(np.int64).min
+    return (x.view(dtype),)
 
 
 def _late_tie(n: int) -> tuple:
@@ -1219,6 +1240,13 @@ TAKEN: tuple[Timed, ...] = (
           min_n=ARGSORT_DEFAULT_MIN_N),
     Timed("argsort", "np.argsort(x)", "float64, already sorted", _sorted_floats, np.argsort, ARGSORT_DEFAULT_F64,
           min_n=ARGSORT_DEFAULT_MIN_N),
+    # datetime64 and timedelta64, by the int64 kernel on keys that put NaT last.
+    Timed("argsort", "np.argsort(x, kind='stable')", "datetime64[ns], one NaT", partial(_times, "datetime64[ns]"),
+          _stable_argsort, "argsort_datetime", min_n=ARGSORT_MIN_N),
+    Timed("argsort", "x.argsort(kind='quicksort')", "datetime64[ns], one NaT", partial(_times, "datetime64[ns]"),
+          _quicksort_argsort, ARGSORT_DEFAULT_DATETIME, min_n=ARGSORT_DEFAULT_MIN_N),
+    Timed("argsort", "np.argsort(x)", "timedelta64[s], one NaT", partial(_times, "timedelta64[s]"), np.argsort,
+          ARGSORT_DEFAULT_TIMEDELTA, min_n=ARGSORT_DEFAULT_MIN_N),
     # The argsort kernels serving a stable sort of values and np.lexsort.
     Timed("sort", "np.sort(x, kind='stable')", "float64", partial(_floats, np.float64), _stable_sort,
           "sort_stable_f64", min_n=SORT_STABLE_MIN_N),

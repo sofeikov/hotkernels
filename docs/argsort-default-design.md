@@ -12,7 +12,7 @@ Every figure is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5 while othe
 - **What it gives,** from Python, each call on another array: 1.7x to 4.1x faster than NumPy at 256 elements, 4.8x to 12x at 4,096 and 7.2x to 7.7x at a million (92 ms to 12.6 ms for float64). The test after the sort costs a fifth to a third of the sort at a million elements; without it the gain there would be 8.9x to 9.7x.
 - **What a tie costs.** Data of few values is found by the sample and runs level with NumPy, within 8%. Ties the sample misses, such as one late tie among unique keys or every value held twice in a large array, pay the stable sort and the test before NumPy sorts: 10% to 21% slower than NumPy.
 - **On x86-64 the call stays NumPy's.** There NumPy sorts with x86-simd-sort, which is faster than the kernel on float64 at every size, and a tie found after the sort costs up to twice NumPy's time; see [Other platforms](#other-platforms).
-- **Spellings taken:** `x.argsort()` and `np.argsort(x)` with no `kind` or `kind=None`, with `stable` absent, None or False; and `kind="quicksort"`, the name pandas passes, with `stable` absent or None. The same element types, layouts and limit as the stable kinds: one-dimensional float64, int64 or uint64, any step, from 256 elements. `report()` counts them on rows of their own, `np.argsort` for each of float64, int64 and uint64, served by the `argsort` kernels.
+- **Spellings taken:** `x.argsort()` and `np.argsort(x)` with no `kind` or `kind=None`, with `stable` absent, None or False; and `kind="quicksort"`, the name pandas passes, with `stable` absent or None. The same element types, layouts and limit as the stable kinds: one-dimensional float64, int64 or uint64, any step, from 256 elements, and since [issue 465](https://github.com/sofeikov/hotkernels/issues/465) datetime64 and timedelta64, two NaTs counting as a tie ([sort-design.md](sort-design.md#times-datetime64-and-timedelta64)). `report()` counts them on rows of their own, `np.argsort` for each of float64, int64 and uint64, served by the `argsort` kernels.
 
 ## Why the answer is NumPy's
 
@@ -152,7 +152,6 @@ At 16 elements every statement is NumPy's and within 2% of it. The 7% on ten val
 
 ## Not done
 
-- **`datetime64` and `timedelta64`.** pandas' `sort_values` on times sorts `datetime64`, which none of the stable kernels take, because NaT sorts last where the integer kernel would put it first ([issue 465](https://github.com/sofeikov/hotkernels/issues/465)).
 - **Nearly sorted arrays of the default kind,** [issue 466](https://github.com/sofeikov/hotkernels/issues/466), above.
 
 ## Documents that change
