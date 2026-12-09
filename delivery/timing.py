@@ -31,6 +31,7 @@ from hotkernels.hooks import (
     HAS_REMAINDER_LOOP,
     NONZERO_1D,
     ON_ARM64,
+    REDUCEAT_ANY_RUN_MAX_N,
     SEARCH_EDGES_MAX_F32,
     SEARCH_EDGES_MAX_F64,
     SEARCH_EDGES_MAX_I64,
@@ -103,6 +104,11 @@ UNIQUE_WIDE = 1 << 40
 # elements that are NaN.
 REDUCEAT_RUN = 16
 REDUCEAT_NAN = 0.05
+# Length of the long runs of a second timed np.fmax.reduceat: long enough
+# that on ARM64 the binding leaves the call to NumPy above
+# REDUCEAT_ANY_RUN_MAX_N elements, where NumPy is faster
+# (reduceat_runs_too_long in hook_method.c). A shorter array is one run.
+REDUCEAT_LONG_RUN = 4096
 # Bounds of the timed np.clip on int64: Python ints inside the range of the
 # small integers it clips, so that elements on both sides change.
 INT_LO, INT_HI = 2, 7
@@ -326,13 +332,14 @@ def _spread_ints(n: int) -> tuple:
     return (_rng(n).integers(info.min, info.max, n, dtype=np.int64, endpoint=True),)
 
 
-def _runs(n: int, nan: float, dtype: type = np.float64) -> tuple:
-    """Build normally distributed float values and the starts of runs of REDUCEAT_RUN elements.
+def _runs(n: int, nan: float, dtype: type = np.float64, run: int = REDUCEAT_RUN) -> tuple:
+    """Build normally distributed float values and the starts of runs of `run` elements.
 
     Args:
         n: Element count.
         nan: Share of the elements that are NaN, all of one bit pattern.
         dtype: np.float64 or np.float32.
+        run: Elements per run, at least 1; the last run may be shorter.
 
     Returns:
         (values, starts), the starts an int64 array beginning at 0.
@@ -340,7 +347,7 @@ def _runs(n: int, nan: float, dtype: type = np.float64) -> tuple:
     rng = _rng(n)
     x = rng.standard_normal(n).astype(dtype)
     x[rng.random(n) < nan] = np.nan
-    return x, np.arange(0, n, REDUCEAT_RUN, dtype=np.int64)
+    return x, np.arange(0, n, run, dtype=np.int64)
 
 
 def _codes(dtype: type, n: int) -> tuple:
@@ -1056,6 +1063,9 @@ TAKEN: tuple[Timed, ...] = (
     Timed("cumsum", "a.cumsum(axis=0)", "float64 matrix", _window, lambda a: a.cumsum(axis=0), "cumsum_rows_f64"),
     Timed("reduceat", "np.fmax.reduceat(x, starts)", f"float64, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
           partial(_runs, nan=REDUCEAT_NAN), np.fmax.reduceat, "fmax_reduce_f64"),
+    Timed("reduceat", "np.fmax.reduceat(x, starts)", f"float64, runs of {REDUCEAT_LONG_RUN:,}, {REDUCEAT_NAN:.0%} NaN",
+          partial(_runs, nan=REDUCEAT_NAN, run=REDUCEAT_LONG_RUN), np.fmax.reduceat, "fmax_reduce_f64",
+          max_n=REDUCEAT_ANY_RUN_MAX_N),
     Timed("reduceat", "np.fmin.reduceat(x, starts)", f"float64, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
           partial(_runs, nan=REDUCEAT_NAN), np.fmin.reduceat, "fmin_reduce_f64"),
     Timed("reduceat", "np.fmax.reduceat(x, starts)", f"float32, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
