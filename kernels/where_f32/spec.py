@@ -5,11 +5,12 @@ as true; a caller that may hold such bytes checks for them before the call.
 
 The elements are moved and never computed with: each output element has the
 bits of the element of `a` or of `b` it was taken from, so a NaN keeps its
-payload and a zero its sign.
+payload and a zero its sign. The judge holds it to that with NaNs of a
+payload, negative NaNs and signalling NaNs in `a` and `b` (`nan_patterns`).
 """
 import numpy as np
 
-from judge.spec import In, Kernel, Out, Size
+from judge.spec import NAN_PATTERNS, In, Kernel, Out, Size
 
 # Share of the condition's elements that are True in each timing distribution.
 HALF_TRUE = 0.5
@@ -51,7 +52,8 @@ def _conditioned(fraction):
 KERNEL = Kernel(
     name="where_f32",
     returns="void",
-    args=[In("c", "bool"), In("a", "f32"), In("b", "f32"), Out("out", "f32"), Size("n")],
+    args=[In("c", "bool"), In("a", "f32", nan_patterns=NAN_PATTERNS), In("b", "f32", nan_patterns=NAN_PATTERNS),
+          Out("out", "f32"), Size("n")],
     oracle=oracle,
     distributions={"half_true": _conditioned(HALF_TRUE), "mostly_true": _conditioned(MOSTLY_TRUE)},
 )

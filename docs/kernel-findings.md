@@ -279,6 +279,15 @@ Columns as in the ARM64 table: "vs naive C" and "vs NumPy" are geometric means o
 
 The two fixtures needed nothing beyond arrays and a size. The real kernels needed scalar arguments, several combinations of values for them, fixed-size buffers and buffers sized by a scalar, buffers modified in place, inputs that must be sorted, kernels without assembly, and a tolerance measured at a scale other than the result. These are described in [judge-design.md](judge-design.md#what-a-spec-can-express). All of them change the judge; its selftest passes with them.
 
+### NaNs of several bit patterns
+
+Until [issue 419](https://github.com/sofeikov/hotkernels/issues/419) every NaN the judge made was `np.nan`, so the kernels whose designs claim NumPy's bits on other NaNs had never been tested on one. Sixteen specs now opt into the NaN pattern classes ([nan-patterns-design.md](nan-patterns-design.md)): `clip`, `where`, `compress` and masked assignment, on float32 and float64, with a payload, a negative NaN and a signalling NaN; `cummax_f64`, `cumfmax_f64`, `maximum_reduce_f64`, `minimum_reduce_f64` and the four `fmax`/`fmin` reductions with the first two, which is their domain.
+
+- **On ARM64 every claim holds** (Apple M1 Pro, NumPy 2.5.5). All sixteen pass `judge check` on all their patterns, kernel and naive C alike.
+- **`clip` keeps a signalling NaN.** NumPy's `np.clip` returns every NaN with its input's bits, signalling ones unquieted, and so do both ARM64 kernels: a signalling NaN raises the invalid flag, and the fast path then redoes the array on the exact one, which moves the NaN as it is. This is the mechanism [clip-in-place-design.md](clip-in-place-design.md) describes, now under test out of place.
+- **The maxima carry a NaN's payload and sign.** A running maximum carries the first NaN forward bit for bit, and an all-NaN reduction returns that NaN, on the kernels and in NumPy's ARM64 build alike.
+- **x86-64 was not run.** Whether the x86-64 kernels of the sixteen keep the bits is for a `judge check` of each on that machine to show; the command is in [nan-patterns-design.md](nan-patterns-design.md#results-on-arm64).
+
 ## Results by family
 
 ### `argmax` and `argmin` on floats

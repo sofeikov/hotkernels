@@ -1,5 +1,10 @@
-"""Fixture kernel: tests the judge on a kernel that writes variable-length output."""
-from judge.spec import USED_RETURN, In, Kernel, Out, Size
+"""Fixture kernel: tests the judge on a kernel that writes variable-length output.
+
+It also moves NaNs of every pattern the judge has (`nan_patterns`), so that
+two broken variants that are right on `np.nan` and wrong on other NaNs show
+those classes are really tried and compared bit for bit.
+"""
+from judge.spec import NAN_PATTERNS, USED_RETURN, In, Kernel, Out, Size
 
 # Share of mask elements that are True in each timing distribution.
 HALF_SELECTED = 0.5
@@ -23,7 +28,7 @@ KERNEL = Kernel(
     name="compress_f32",
     returns="usize",  # number of elements written
     args=[
-        In("x", "f32"),
+        In("x", "f32", nan_patterns=NAN_PATTERNS),
         In("mask", "bool"),
         Out("out", "f32", used=USED_RETURN),
         Size("n"),

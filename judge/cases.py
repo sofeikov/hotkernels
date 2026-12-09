@@ -18,7 +18,8 @@ from typing import Callable, Iterator
 import numpy as np
 
 from .memory import ARRANGEMENTS, ODD
-from .spec import DEFAULT_SCALARS, EDGES_CLASS, SIZE_N, In, InOut, Kernel, drawn_class, element_count, np_dtype
+from .spec import (DEFAULT_SCALARS, EDGES_CLASS, NAN_NEGATIVE, NAN_PATTERNS, NAN_PAYLOAD, NAN_SIGNALLING, SIZE_N,
+                   In, InOut, Kernel, drawn_class, element_count, np_dtype)
 
 # --- Which sizes are tested -------------------------------------------------
 
@@ -122,11 +123,28 @@ class _Recipe:
     base: np.ndarray
 
 
+# The NaN pattern classes (`nan_patterns` in a spec): the name of a pattern's
+# scattered class is NAN_CLASS_PREFIX + pattern + NAN_SOME_SUFFIX, and of its
+# positional class NAN_CLASS_PREFIX + pattern + NAN_AT_SUFFIX:
+# `nan_payload_some`, `nan_payload_at`.
+NAN_CLASS_PREFIX = "nan_"
+NAN_SOME_SUFFIX = "_some"
+NAN_AT_SUFFIX = "_at"
+# Unsigned integer type of each float width, to write a NaN's bits without
+# passing them through a floating-point register, which would quiet a
+# signalling NaN (a float32 one converted to float64 and back, for one).
+_BITS_TYPE = {4: np.uint32, 8: np.uint64}
+
+
 # Value classes, keyed by (kind, class name), in definition order.
 # kind is "f" for floats, "b" for booleans, "i" for integers.
 _MAKERS: dict[tuple[str, str], Callable[[_Recipe], np.ndarray]] = {}
 # Names of the classes that place one interesting element at a chosen index.
 POSITIONAL: set[str] = set()
+# The classes an argument gets only when its spec opts into them, by name:
+# the NaN pattern classes, each mapped to its pattern. `classes` leaves them
+# out; `arg_classes` adds those of the argument's `nan_patterns`.
+OPT_IN: dict[str, str] = {}
 
 
 def _value_class(kind: str, name: str, positional: bool = False):
@@ -308,6 +326,102 @@ def _f_neg_zero_at(r):
     return _with_value_at(r, -0.0)
 
 
+# --- NaN pattern classes, which a spec opts into ----------------------------
+
+def nan_bits(dt: np.dtype, pattern: str, rng: np.random.Generator) -> int:
+    """Return the bits of one NaN of a pattern, as an unsigned integer of the type's width.
+
+    IEEE 754 binary formats: a NaN has every exponent bit set and a nonzero
+    significand; the significand's top bit set makes it quiet, clear makes it
+    signalling. The rest of the significand is the payload.
+
+    Args:
+        dt: float32 or float64.
+        pattern: One of NAN_PATTERNS.
+        rng: Generator the payload is drawn from.
+
+    Returns:
+        For NAN_PAYLOAD a positive quiet NaN with a payload drawn at random,
+        never zero; for NAN_NEGATIVE the quiet NaN `-np.nan`, sign set and no
+        payload; for NAN_SIGNALLING a positive signalling NaN with a payload
+        drawn at random, never zero, since a zero one would be an infinity.
+
+    Raises:
+        ValueError: `pattern` is not one of NAN_PATTERNS.
+    """
+    info = np.finfo(dt)
+    width = dt.itemsize * 8
+    exponent = ((1 << info.nexp) - 1) << info.nmant
+    quiet = 1 << (info.nmant - 1)
+    payload = int(rng.integers(1, quiet))
+    if pattern == NAN_PAYLOAD:
+        return exponent | quiet | payload
+    if pattern == NAN_NEGATIVE:
+        return (1 << (width - 1)) | exponent | quiet
+    if pattern == NAN_SIGNALLING:
+        return exponent | payload
+    raise ValueError(f"unknown NaN pattern {pattern!r}")
+
+
+def _with_nan_bits(r: _Recipe, pattern: str, where: np.ndarray | int) -> np.ndarray:
+    """Return a copy of the base array with NaNs of one pattern at some indices.
+
+    Every NaN placed has the same bits, drawn once from the case's generator,
+    so an array never holds two NaN patterns: a kernel whose domain is "one
+    NaN pattern" (the running and reduced maxima) can opt in too.
+
+    Args:
+        r: The class's recipe.
+        pattern: One of NAN_PATTERNS.
+        where: A boolean mask or an index: where the NaNs go.
+
+    Returns:
+        The new array. The bits are written through an unsigned view, so a
+        signalling NaN stays signalling.
+    """
+    a = r.base.copy()
+    a.view(_BITS_TYPE[r.dt.itemsize])[where] = nan_bits(r.dt, pattern, r.rng)
+    return a
+
+
+def _nan_pattern_classes(pattern: str) -> None:
+    """Register the scattered and the positional class of one NaN pattern, as opt-in classes.
+
+    Args:
+        pattern: One of NAN_PATTERNS.
+    """
+    some, at = nan_pattern_classes(pattern)
+
+    def scattered(r):
+        """Random values with NaNs of the pattern scattered through them, as `nan_some` places np.nan."""
+        return _with_nan_bits(r, pattern, r.rng.random(r.n) < NAN_SHARE)
+
+    def placed(r):
+        """Random values with a single NaN of the pattern at index p."""
+        return _with_nan_bits(r, pattern, r.p)
+
+    _value_class("f", some)(scattered)
+    _value_class("f", at, positional=True)(placed)
+    OPT_IN[some] = OPT_IN[at] = pattern
+
+
+def nan_pattern_classes(pattern: str) -> tuple[str, str]:
+    """Return the names of a NaN pattern's two classes.
+
+    Args:
+        pattern: One of NAN_PATTERNS.
+
+    Returns:
+        (scattered, positional): `nan_<pattern>_some` and `nan_<pattern>_at`.
+    """
+    stem = NAN_CLASS_PREFIX + pattern
+    return stem + NAN_SOME_SUFFIX, stem + NAN_AT_SUFFIX
+
+
+for _pattern in NAN_PATTERNS:
+    _nan_pattern_classes(_pattern)
+
+
 # --- Boolean value classes --------------------------------------------------
 
 @_value_class("b", RANDOM)
@@ -425,9 +539,13 @@ def _kind(dtype: np.dtype) -> str:
 
 
 def classes(dtype_name: str) -> tuple[list[str], list[str]]:
-    """Return the (plain, positional) value-class names for a spec type."""
+    """Return the (plain, positional) value-class names every argument of a spec type gets.
+
+    The opt-in classes (OPT_IN) are left out: `arg_classes` adds them to
+    an argument whose spec asks for them.
+    """
     kind = _kind(np_dtype(dtype_name))
-    names = [name for (k, name) in _MAKERS if k == kind]
+    names = [name for (k, name) in _MAKERS if k == kind and name not in OPT_IN]
     return ([n for n in names if n not in POSITIONAL], [n for n in names if n in POSITIONAL])
 
 
@@ -438,22 +556,28 @@ def arg_classes(arg: In | InOut) -> tuple[list[str], list[str]]:
         arg: The input argument.
 
     Returns:
-        The classes of the argument's type, with the classes the spec gives
-        this argument alone after the plain ones, then EDGES_CLASS when it
-        has `edges`, and last the class drawn from another argument when it
-        has `draws_from`.
+        The classes of the argument's type, with the scattered class of each
+        of its `nan_patterns` after the plain ones, then the classes the spec
+        gives this argument alone, then EDGES_CLASS when it has `edges`, and
+        last the class drawn from another argument when it has `draws_from`.
+        The positional class of each of its `nan_patterns` comes after the
+        type's positional classes.
 
     Raises:
         ValueError: If one of the argument's own classes has the name of a
             class of its type, which would make a case description ambiguous.
     """
     plain, positional = classes(arg.dtype)
+    for pattern in arg.nan_patterns:
+        some, at = nan_pattern_classes(pattern)
+        plain.append(some)
+        positional.append(at)
     own = list(arg.classes or {})
     if arg.edges is not None:
         own.append(EDGES_CLASS)
     if drawn_class(arg):
         own.append(drawn_class(arg))
-    clash = sorted(set(own) & set(plain + positional))
+    clash = sorted(set(own) & (set(plain + positional) | set(OPT_IN)))
     if clash:
         raise ValueError(f"argument {arg.name!r}: value class {clash[0]!r} already exists for {arg.dtype}")
     return plain + own, positional

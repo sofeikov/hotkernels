@@ -3,8 +3,12 @@
 Every mask byte is 0 or 1. NumPy takes any non-zero byte of a boolean array
 as True; a caller that may hold other bytes checks for them before the call,
 and the binding sends such a mask to NumPy.
+
+The elements are moved and never computed with, so each has the bits it had
+in `x`. The judge holds it to that with NaNs of a payload, negative NaNs and
+signalling NaNs in `x` (`nan_patterns`).
 """
-from judge.spec import USED_RETURN, In, Kernel, Out, Size
+from judge.spec import NAN_PATTERNS, USED_RETURN, In, Kernel, Out, Size
 
 # Share of mask elements that are True in each timing distribution.
 HALF_SELECTED = 0.5
@@ -28,7 +32,7 @@ KERNEL = Kernel(
     name="compress_f64",
     returns="usize",  # number of elements written
     args=[
-        In("x", "f64"),
+        In("x", "f64", nan_patterns=NAN_PATTERNS),
         In("mask", "bool"),
         # Scratch: the kernel may store more than it keeps, anywhere inside the
         # n-element capacity. Only the returned count of elements is compared.

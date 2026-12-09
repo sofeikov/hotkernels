@@ -78,6 +78,16 @@ RESERVED_NAMES = ("n", "arr", "seed", "scalars", "unprepared")
 DRAWN_PREFIX = "from_"
 # Name of the value class an argument with `edges` gets.
 EDGES_CLASS = "edges"
+# The NaN bit patterns a floating-point input can opt into with
+# `nan_patterns`, beyond the one NaN every input meets (`np.nan`: positive,
+# quiet, no payload). Each gives the argument two value classes, defined in
+# `judge/cases.py`: a quiet NaN with a nonzero payload ...
+NAN_PAYLOAD = "payload"
+# ... a quiet NaN with its sign bit set and no payload ...
+NAN_NEGATIVE = "negative"
+# ... and a signalling NaN: the quiet bit clear and a nonzero payload.
+NAN_SIGNALLING = "signalling"
+NAN_PATTERNS = (NAN_PAYLOAD, NAN_NEGATIVE, NAN_SIGNALLING)
 # A scalar set drawn by the spec's `draw_scalars` is named by this word, the
 # seed of the run and its number among the run's draws, joined by
 # DRAWN_SET_SEPARATOR: `drawn:8812345:2`. A listed set's name is a plain
@@ -213,6 +223,14 @@ class In:
     # side, in every scalar set. Only for a floating-point argument of a
     # kernel with scalars.
     edges: Callable | None = None
+    # NaN bit patterns this argument is also tried with: names from
+    # NAN_PATTERNS. Each gives it a scattered class and a positional one
+    # (`x=nan_signalling_some`, `x=nan_signalling_at@3`), in which every NaN
+    # has that one pattern. For a kernel whose design claims NumPy's bits on
+    # such NaNs: the output is compared byte for byte as on any other class,
+    # so a kernel that is right on them only as numbers fails. Only for a
+    # floating-point argument. See docs/nan-patterns-design.md.
+    nan_patterns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -253,6 +271,8 @@ class InOut:
     name: str
     # Element type: a key of DTYPES.
     dtype: str
+    # NaN bit patterns this buffer is also tried with, as for an In.
+    nan_patterns: tuple[str, ...] = ()
     # An in-place buffer always has as many elements as the Size argument says,
     # is filled completely, and is never scratch. These mirror the fields of In
     # and Out so the judge can treat it as either.
@@ -461,6 +481,7 @@ class Kernel:
             raise ValueError(f"{self.name}: unknown keys in mode: {sorted(set(self.mode) - _MODE_KEYS)}")
         self._check_exact_on()
         self._check_edges()
+        self._check_nan_patterns()
 
     def _check_exact_on(self) -> None:
         """Reject an `exact_on` that is not a list of class names, or that no input could use.
@@ -489,6 +510,18 @@ class Kernel:
                 raise ValueError(f"{self.name}: edges of {a.name} must be a function, not {a.edges!r}")
             if not self.scalars:
                 raise ValueError(f"{self.name}: {a.name} has edges, but the kernel has no scalars to compute them from")
+
+    def _check_nan_patterns(self) -> None:
+        """Reject `nan_patterns` that is not a tuple of names from NAN_PATTERNS, or on an input that is not floating-point."""
+        for a in self.ins:
+            patterns = a.nan_patterns
+            if not patterns:
+                continue
+            if a.dtype not in FLOAT_DTYPES:
+                raise ValueError(f"{self.name}: {a.name} has nan_patterns, but is {a.dtype}, not floating-point")
+            if not isinstance(patterns, tuple) or set(patterns) - set(NAN_PATTERNS) or len(set(patterns)) != len(patterns):
+                raise ValueError(f"{self.name}: nan_patterns of {a.name} must be a tuple of distinct names "
+                                 f"from {NAN_PATTERNS}, not {patterns!r}")
 
     def _check_multiples(self) -> None:
         """Reject a Times size anywhere but on an Out, and one that is not a positive whole number.

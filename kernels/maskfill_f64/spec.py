@@ -6,11 +6,14 @@ and the binding sends such a mask to NumPy.
 
 The judge checks the values in SCALAR_SETS as well as the default one, and a
 few it draws at random on every run (`draw_scalars`), and times the default.
+
+The elements the mask leaves keep their bits. The judge holds it to that with
+NaNs of a payload, negative NaNs and signalling NaNs in `x` (`nan_patterns`).
 """
 import numpy as np
 
 from judge.draws import any_float
-from judge.spec import In, InOut, Kernel, Scalar, ScalarSet, Size
+from judge.spec import NAN_PATTERNS, In, InOut, Kernel, Scalar, ScalarSet, Size
 
 VALUE = 0.0
 
@@ -64,7 +67,8 @@ def _masked(fraction):
 KERNEL = Kernel(
     name="maskfill_f64",
     returns="void",
-    args=[InOut("x", "f64"), In("mask", "bool"), Size("n"), Scalar("value", "f64", VALUE)],
+    args=[InOut("x", "f64", nan_patterns=NAN_PATTERNS), In("mask", "bool"), Size("n"),
+          Scalar("value", "f64", VALUE)],
     oracle=oracle,
     numpy=assign,
     scalar_sets=SCALAR_SETS,
