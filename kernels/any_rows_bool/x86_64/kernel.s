@@ -134,6 +134,40 @@
     vmovq   [\dst], xmm0
 .endm
 
+# Rows of 16 to 32, rdi at row k of a block of 32: row k in the low half of
+# ymm\v and row k + 16 in the high half, each as its first 16 bytes or'ed
+# with its last 16, which overlap. r10 = cols - 16, r11 = 16 cols, rax = r11
+# + r10. rdi moves to the next row.
+.macro ROWPAIR v, t
+    vmovdqu xmm\v, [rdi]
+    vinserti128 ymm\v, ymm\v, [rdi + r11], 1
+    vmovdqu xmm\t, [rdi + r10]
+    vinserti128 ymm\t, ymm\t, [rdi + rax], 1
+    vpor    ymm\v, ymm\v, ymm\t
+    add     rdi, rcx
+.endm
+
+# Eight rows from rdi, and the eight 16 rows on, to one 16-bit lane each in
+# ymm\r, rows k in the low half and k + 16 in the high half, by three levels
+# of signed packs as for rows of eight. a to f are scratch.
+.macro EIGHT_PAIRS r, a, b, c, d, e
+    ROWPAIR \r, \a
+    ROWPAIR \a, \b
+    vpackssdw ymm\r, ymm\r, ymm\a
+    ROWPAIR \a, \b
+    ROWPAIR \b, \c
+    vpackssdw ymm\a, ymm\a, ymm\b
+    vpackssdw ymm\r, ymm\r, ymm\a
+    ROWPAIR \a, \b
+    ROWPAIR \b, \c
+    vpackssdw ymm\a, ymm\a, ymm\b
+    ROWPAIR \b, \c
+    ROWPAIR \c, \d
+    vpackssdw ymm\b, ymm\b, ymm\c
+    vpackssdw ymm\a, ymm\a, ymm\b
+    vpackssdw ymm\r, ymm\r, ymm\a
+.endm
+
 .text
 .globl any_rows_bool
 .type any_rows_bool, @function
@@ -153,6 +187,13 @@ any_rows_bool:
     ja      .Lwide
     cmp     rdx, VEC
     jb      .Lsmall
+    cmp     rcx, 16
+    jb      .Lmask_rows
+    mov     rax, rcx
+    shl     rax, 5                      # 32 rows
+    cmp     rdx, rax
+    jae     .Lblock16
+.Lmask_rows:
     lea     rax, [rip + .Lrow_end]
     sub     rax, rcx
     vmovdqu ymm0, [rax]                 # the first cols bytes set
@@ -387,6 +428,39 @@ any_rows_bool:
     jnz     .Leight_single
     vzeroupper
     ret
+
+.Lblock16:
+    # Rows of 16 to 32, at least 32 of them: blocks of 32 rows, each row
+    # reduced to 16 bytes, two rows to a register, and the sixteen registers
+    # narrowed to one by signed packs. The rows left under a block take the
+    # path of one `vptest` per row.
+    lea     r10, [rcx - 16]             # where a row's last 16 bytes start
+    mov     r11, rcx
+    shl     r11, 4                      # 16 rows
+    lea     rax, [r11 + r10]
+    mov     rdx, r9
+    sub     rdx, r11
+    sub     rdx, r11                    # the last place a block can start
+    vpcmpeqd ymm5, ymm5, ymm5
+    vpabsb  ymm5, ymm5                  # 1 in every byte
+.p2align 6
+.Lblock16_loop:
+    EIGHT_PAIRS 0, 1, 2, 3, 4, 6
+    EIGHT_PAIRS 7, 8, 9, 10, 11, 12
+    vpacksswb ymm0, ymm0, ymm7
+    vpminub ymm0, ymm0, ymm5
+    vmovdqu [rsi], ymm0
+    add     rdi, r11                    # past the rows of the high halves
+    add     rsi, 32
+    cmp     rdi, rdx
+    jbe     .Lblock16_loop
+    mov     rdx, r9
+    sub     rdx, rdi                    # elements left
+    cmp     rdx, rcx
+    jb      .Ldone
+    cmp     rdx, VEC
+    jb      .Lsmall
+    jmp     .Lmask_rows
 
 .Lone:
     # Rows of one: each result is the element itself, so out is a copy of m.
