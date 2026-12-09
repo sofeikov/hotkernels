@@ -253,3 +253,18 @@ at 16,777,216.
   5.2x at 4,096 elements (154 ns to 29.5 ns), 2.95x at 1,048,576, 1.67x at 16,777,216; nothing
   else moved. Load average 7.7 to 11.
 - **Kept:** yes
+
+## 18. Rows above 128: 128 bytes per step
+
+- **Idea:** with 64 bytes per step, a sparse row of 1,000 (3% True) holds no True in its first
+  step 14% of the time, and the exit branch mispredicts; all-False rows take sixteen steps and
+  their branches. 128 bytes per step (four `ldp`, seven `orr`, one `umaxp`), the last 128 ending
+  at the row's end.
+- **check:** pass
+- **compare:** significantly slower, 0.971x [0.970 – 0.972]; all-False rows of 1,000 1.12x at
+  4,096 elements and level beyond, but sparse rows 0.83x and dense 0.77x over their tables,
+  0.56x dense at 1,048,576 (2.0 µs to 3.6 µs). Load average 6.5 to 7.
+- **Kept:** no
+- **Notes:** a row of 1,000 rarely starts on a 128-byte line (the M1 Pro's line), so its first
+  128 bytes touch two lines where its first 64 touch one half of the time. Rows with a True are
+  bound by fetching the lines a row's first step touches, not by the step's instructions.
