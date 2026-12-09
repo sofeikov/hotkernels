@@ -268,3 +268,14 @@ at 16,777,216.
 - **Notes:** a row of 1,000 rarely starts on a 128-byte line (the M1 Pro's line), so its first
   128 bytes touch two lines where its first 64 touch one half of the time. Rows with a True are
   bound by fetching the lines a row's first step touches, not by the step's instructions.
+
+## 19. Rows above 128: prefetch the first step of the row eight ahead
+
+- **Idea:** attempt 18 showed rows holding a True bound by fetching the lines of their first
+  step. Two `prfm pldl1keep` per row, at the start and at byte 63 of the row eight rows on.
+- **check:** pass
+- **compare:** significantly slower, 0.986x [0.985 – 0.988]; rows of 1,000 1.04x to 1.12x at
+  1,048,576 and 16,777,216 elements, but 0.83x at 4,096 (4.9 ns to 5.9 ns for four rows, whose
+  prefetches all land past the matrix) and 0.76x to 0.91x at 262,144, where the lines are
+  already in the second-level cache. Load average 5 to 5.7.
+- **Kept:** no
