@@ -225,3 +225,31 @@ throughout, with other kernel runs in progress.
   2.02x / 2.17x and 1.54x / 1.45x. Width 100: 4.5x / 3.4x on every share (attempt 15: 5.2x / 3.2x
   sparse, 4.8x / 4.4x dense). The lowest figure of the two widths rises from 1.05x to 1.50x.
   From Python at 1,048,576 elements width 65 is 2.6x to 8.6x faster than NumPy, 100 2.1x to 7.1x.
+
+## Widths 1, 8 and 1,000 timed
+
+From here the spec times widths 1, 8 and 1,000 as well as 22, 4 and 64, and rows of 1,000 with
+no True as well as sparse and dense ([issue 166](https://github.com/sofeikov/hotkernels/issues/166)),
+a spec change approved by the user and made with `--unlocked`. The attempts below follow the one
+rule again, each run `--unlocked` because the spec differs from `main` until it merges.
+
+`judge run` before attempt 17, at a load average of 7 rising to 40 (another session timing), so
+noisy: the kernel loses to the naive C at none of the new widths. Over the naive C, sparse /
+dense: rows of 1 26.6x / 26.3x (27.8x and 27.3x at 1,048,576 elements); rows of 8 3.15x / 3.15x
+(3.7x from 1,024 elements up); rows of 1,000 4.24x / 4.68x, and 1.06x with no True, where there
+is no exit and both read every byte. Against NumPy from the judge, every width is ahead at every
+size, rows of 1 by 1.58x to 1.87x from 262,144 elements and rows of 1,000 with no True by 1.09x
+at 16,777,216.
+
+## 17. Rows of 8: three levels of `umaxp` per sixteen rows
+
+- **Idea:** rows of 8 took the general-register path of attempt 14, two 8-byte loads per row
+  (the same 8 bytes twice), a compare, a `cset` and a one-byte store per row. As rows of 4 do,
+  128 bytes are sixteen rows of 8, and seven `umaxp` in three levels leave one byte per row, in
+  order, for one 16-byte store; the rows left under a block are one more block ending at the
+  last row. Under sixteen rows the general-register path stays.
+- **check:** pass
+- **compare:** significantly faster, 1.176x [1.174 – 1.178]; rows of 8 2.86x over each table,
+  5.2x at 4,096 elements (154 ns to 29.5 ns), 2.95x at 1,048,576, 1.67x at 16,777,216; nothing
+  else moved. Load average 7.7 to 11.
+- **Kept:** yes
