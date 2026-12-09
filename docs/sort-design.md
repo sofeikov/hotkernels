@@ -9,7 +9,7 @@ Every figure here is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5, on a
 ## Summary
 
 - **A stable `argsort` of 64-bit keys by radix sort is exact and about ten to twenty times faster than NumPy's.** NumPy sorts float64, int64 and uint64 stably with timsort: 120 ms for a million random float64. A least-significant-digit radix sort that carries each element's index with its key takes 7 ms, and returns the same array in every case, ties, NaNs and zeros of both signs included.
-- **Stable is the kind that can be exact.** A stable sort has one right answer. The default kind is not stable, and which of two equal elements NumPy's quicksort puts first depends on its partitioning; no other algorithm reproduces that. So the kernels serve `kind='stable'`, `kind='mergesort'` and `stable=True`, and the default kind stays NumPy's. See [The default kind](#the-default-kind).
+- **Stable is the kind that can be exact.** A stable sort has one right answer. The default kind is not stable, and which of two equal elements NumPy's quicksort puts first depends on its partitioning; no other algorithm reproduces that. So the kernels serve `kind='stable'`, `kind='mergesort'` and `stable=True`, and this proposal left the default kind to NumPy. See [The default kind](#the-default-kind): it is served since where no two elements are equal, by [argsort-default-design.md](argsort-default-design.md).
 - **Three kernels, `argsort_f64`, `argsort_i64` and `argsort_u64`, as C.** The gain is the algorithm, and the loops that carry it are bound by memory, not by instructions. They ship as their C on both architectures, as `cast_u8_f32` does on ARM64.
 - **One method hook, on `ndarray.argsort`.** NumPy 2.5 no longer sorts through the per-type function table the `argmax` kernels are hooked into, so the hook is on the method, which `np.argsort` calls.
 - **One addition to the judge's spec format**: an output buffer whose capacity is a multiple of `n`, so that a kernel can be lent working memory in proportion to its input.
@@ -127,12 +127,12 @@ A run long enough for NumPy to win covers nearly the whole array, so it contains
 
 ### The default kind
 
-`np.argsort(x)` with no `kind` is the common spelling, and it is not served. On an array with no two equal elements every correct sort returns the same permutation, so the kernel's answer would be NumPy's; with ties it is a correct sort and not NumPy's permutation. Two ways to serve it exist and neither is in this proposal:
+`np.argsort(x)` with no `kind` is the common spelling, and this proposal did not serve it. On an array with no two equal elements every correct sort returns the same permutation, so the kernel's answer would be NumPy's; with ties it is a correct sort and not NumPy's permutation. Two ways to serve it exist and neither is in this proposal:
 
 1. **Sort, then verify there were no ties**, and hand the call to NumPy if there were. Exact, and a loss of the radix sort's time (about 8% of NumPy's) on every array with ties that a cheap test beforehand does not catch.
 2. **Under `install(inexact=True)`**, without verification. The kernel is then exact for one kind and inexact for another, which `report()` has no way to say.
 
-Both are in [issue 207](https://github.com/sofeikov/hotkernels/issues/207). `np.sort(x, kind='stable')` and `np.lexsort`, which still reads the type's table and passes an index array that is not in order, were [issue 208](https://github.com/sofeikov/hotkernels/issues/208) and are served since ([below](#stable-sorts-that-reach-no-argsort)), and the rows of two that `trimesh` sorts were [issue 209](https://github.com/sofeikov/hotkernels/issues/209) ([short-row-sort-design.md](short-row-sort-design.md)).
+Both are in [issue 207](https://github.com/sofeikov/hotkernels/issues/207). The first was chosen and is built: [argsort-default-design.md](argsort-default-design.md). `np.sort(x, kind='stable')` and `np.lexsort`, which still reads the type's table and passes an index array that is not in order, were [issue 208](https://github.com/sofeikov/hotkernels/issues/208) and are served since ([below](#stable-sorts-that-reach-no-argsort)), and the rows of two that `trimesh` sorts were [issue 209](https://github.com/sofeikov/hotkernels/issues/209) ([short-row-sort-design.md](short-row-sort-design.md)).
 
 ## Exit criterion
 

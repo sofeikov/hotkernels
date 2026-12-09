@@ -2304,10 +2304,14 @@ static bool runs_ambiguous_f32(const hk_any_f32 *x, size_t n, const float *out, 
 }
 
 // True when one of the `m` results at `out` is NaN. On x86-64, NumPy's
-// np.maximum and np.minimum give a NaN of their own for a run that holds
-// one, not the element's bits, which the kernels return as the ARM64 build of
-// NumPy does (shown by CI's Linux runner on NaNs of one pattern, with and
-// without a payload). There a NaN result sends the call to NumPy.
+// np.maximum and np.minimum give a NaN of their own, 0x7ff8000000000000, for
+// a run with a NaN among the elements their vector loop reads, and the first
+// NaN's bits for one among the leftovers after it: with NumPy 2.5.5's AVX2
+// loop, x[0] and the next 4 * ((n - 1) // 4) elements are read by the vector
+// loop, and its AVX-512 loop has eight lanes (docs/nan-patterns-design.md,
+// "Results on x86-64"). The kernels return the first NaN's bits, as the ARM64
+// build of NumPy does. There a NaN result sends the call to NumPy, and the
+// specs of the two kernels hold only the default NaN on x86-64.
 static bool any_nan_f64(const double *out, size_t m) {
     bool nan = false;
     for (size_t i = 0; i < m; i++) nan |= out[i] != out[i];
@@ -2828,24 +2832,53 @@ static PyObject *method_round(PyObject *self, PyObject *args, PyObject *kwargs) 
 // 1.6 times as long on keys that differ in all 64 bits.
 #define ARGSORT_MIN_N 256
 
-// True when the arguments of an argsort call ask for a stable sort along the
-// only axis of a one-dimensional array and for nothing else (hk_stable_kind),
-// with `descending`, which NumPy 2.4 added, absent.
-static HK_NOINLINE bool argsort_arguments_are_stable(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+// Below this many elements an argsort of the default kind is left to NumPy.
+// From Python (Apple M1 Pro), each call on another array of the same kind,
+// the kernel with its tests for ties was level with NumPy's quicksort at 128
+// elements, 1.3x faster at 192 and 1.6x at 256, and took up to 2.4 times as
+// long below 96. On one array sorted over and over NumPy looks much faster
+// below a few thousand elements: the branch predictor learns that array's
+// quicksort. See docs/argsort-default-design.md.
+#define ARGSORT_DEFAULT_MIN_N 256
+
+// What the arguments of a one-dimensional argsort ask for.
+typedef enum {
+    // Anything the hook does not take: NumPy's.
+    ARGSORT_OTHER,
+    // A stable sort (hk_stable_kind).
+    ARGSORT_STABLE,
+    // The default kind (hk_default_kind).
+    ARGSORT_DEFAULT,
+} argsort_kind;
+
+// The sort the arguments of an argsort call ask for along the only axis of a
+// one-dimensional array, with `descending`, which NumPy 2.4 added, absent.
+static HK_NOINLINE argsort_kind argsort_arguments(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     enum { AXIS, KIND, ORDER, STABLE, DESCENDING, PARAMETERS };
     static const char *const names[PARAMETERS] = {"axis", "kind", "order", "stable", "descending"};
     // `stable` and `descending` are keyword-only.
     enum { POSITIONAL = 3 };
     PyObject *bound[PARAMETERS];
-    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, POSITIONAL, bound)) HK_DECLINE(false);
-    if (bound[DESCENDING] != NULL) HK_DECLINE(false);
-    return hk_stable_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE]);
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, POSITIONAL, bound)) HK_DECLINE(ARGSORT_OTHER);
+    if (bound[DESCENDING] != NULL) HK_DECLINE(ARGSORT_OTHER);
+    if (hk_stable_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE])) return ARGSORT_STABLE;
+    if (hk_default_kind(bound[AXIS], bound[KIND], bound[ORDER], bound[STABLE])) return ARGSORT_DEFAULT;
+    HK_DECLINE(ARGSORT_OTHER);
 }
 
 // x.argsort(kind='stable') for a one-dimensional float64, int64 or uint64
 // array: the argsort kernels (sort_stable.c). np.argsort(x, kind=...) calls
 // the method, as do np.unique(x, return_index=True) and scikit-learn's
 // ranking metrics.
+//
+// x.argsort() of the default kind, and kind='quicksort', which pandas
+// passes, too, when no two elements are equal: there is then one sorted
+// order, and the stable sort's is it. Equal elements are found twice
+// (hk_stable_sample_ties, hk_stable_sorted_ties): in a sample before the
+// sort, which catches data of few values at the cost of a microsecond, and
+// in the sorted order after it, where they lie side by side. Either sends
+// the call to NumPy, the second after the sort's time is spent. See
+// docs/argsort-default-design.md.
 //
 // The kernel sorts a copy, made here with the interpreter lock held, and
 // sorts it with the lock released. The copy costs about a fiftieth of the
@@ -2864,11 +2897,17 @@ static HK_NOINLINE PyObject *try_argsort(PyObject *self, hk_sort_keys keys, PyOb
     PyArrayObject *x = (PyArrayObject *)self;
     npy_intp n = PyArray_SIZE(x);
     if (n < ARGSORT_MIN_N || !hk_stable_fits(n)) HK_DECLINE(NULL);
-    if (!argsort_arguments_are_stable(args, nargs, kwnames)) HK_DECLINE(NULL);
+    const argsort_kind kind = argsort_arguments(args, nargs, kwnames);
+    if (kind == ARGSORT_OTHER || (kind == ARGSORT_DEFAULT && n < ARGSORT_DEFAULT_MIN_N)) HK_DECLINE(NULL);
+    const bool watch_ties = kind == ARGSORT_DEFAULT;
     const char *data = PyArray_BYTES(x);
     const npy_intp stride = PyArray_STRIDES(x)[0];
     const bool in_place = stride == (npy_intp)sizeof(uint64_t) && PyArray_ISALIGNED(x);
-    const hk_kernel kernel = keys == HK_KEYS_F64 ? HK_ARGSORT_F64 : keys == HK_KEYS_I64 ? HK_ARGSORT_I64 : HK_ARGSORT_U64;
+    static const hk_kernel kernels[2][3] = {
+        {HK_ARGSORT_F64, HK_ARGSORT_I64, HK_ARGSORT_U64},
+        {HK_ARGSORT_DEFAULT_F64, HK_ARGSORT_DEFAULT_I64, HK_ARGSORT_DEFAULT_U64},
+    };
+    const hk_kernel kernel = kernels[watch_ties][keys];
 
     uint64_t *memory = NULL;
     if (!in_place) {
@@ -2876,7 +2915,16 @@ static HK_NOINLINE PyObject *try_argsort(PyObject *self, hk_sort_keys keys, PyOb
         if (memory == NULL) HK_DECLINE(NULL);
         hk_stable_copy(memory, data, stride, n);
     }
-    const hk_stable_plan plan = hk_stable_look(keys, in_place ? (const void *)data : (const void *)memory, n);
+    const void *keys_at = in_place ? (const void *)data : (const void *)memory;
+    // A sample with two equal elements: the call is NumPy's before the sort,
+    // and before the look at order, which on data of few values costs more
+    // than the sample.
+    hk_stable_plan plan = watch_ties && hk_stable_sample_ties(keys, keys_at, n) ? HK_STABLE_LEAVE
+                                                                               : hk_stable_look(keys, keys_at, n);
+    // In ascending order, the equal elements are neighbours where they lie.
+    if (watch_ties && plan == HK_STABLE_ASCENDING && hk_stable_sorted_ties(keys, keys_at, NULL, n)) {
+        plan = HK_STABLE_LEAVE;
+    }
     PyObject *result = plan == HK_STABLE_LEAVE ? NULL : PyArray_SimpleNew(1, &n, NPY_INTP);
     if (result == NULL) {
         // Left to NumPy, or no memory for the result, which is NumPy's to report.
@@ -2899,10 +2947,18 @@ static HK_NOINLINE PyObject *try_argsort(PyObject *self, hk_sort_keys keys, PyOb
             }
             hk_stable_copy(memory, data, stride, n);
         }
+        bool tied = false;
         HK_BEGIN_NOGIL(n)
         const int64_t *out = hk_stable_argsort(keys, memory, n);
-        memcpy(indices, out, (size_t)n * sizeof(int64_t));
+        tied = watch_ties && hk_stable_sorted_ties(keys, memory, out, n);
+        if (!tied) memcpy(indices, out, (size_t)n * sizeof(int64_t));
         HK_END_NOGIL
+        if (tied) {
+            // Two equal elements: their order is NumPy's quicksort's.
+            free(memory);
+            Py_DECREF(result);
+            HK_DECLINE(NULL);
+        }
     }
     free(memory);
     hk_take(kernel);
@@ -2935,8 +2991,9 @@ static HK_NOINLINE PyObject *try_argsort_rows(PyObject *self, PyObject *const *a
 
 // The array's type is tested before the arguments are looked at. A call on
 // an element type without a kernel goes on uncounted; one on a type that has
-// a kernel and is not taken (the default kind of a one-dimensional array, a
-// wide matrix, a short or nearly sorted array) is counted.
+// a kernel and is not taken (a one-dimensional array of the default kind with
+// two equal elements, a wide matrix, a short or nearly sorted array) is
+// counted.
 static PyObject *method_argsort(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     if (hk_is_plain_array(self)) {
         PyArrayObject *x = (PyArrayObject *)self;

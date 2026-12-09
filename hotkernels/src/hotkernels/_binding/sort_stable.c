@@ -1,6 +1,8 @@
 // Stable sorts of one-dimensional arrays of 64-bit keys by the argsort
 // kernels: np.argsort(x, kind='stable'), np.sort(x, kind='stable') and its
-// in-place form x.sort(kind='stable'), and each key of np.lexsort. Not a hook
+// in-place form x.sort(kind='stable'), and each key of np.lexsort; and
+// np.argsort(x) of the default kind where no two elements are equal, the
+// test for which is here too ("ties" below). Not a hook
 // of its own: the work that the method hooks of argsort and sort
 // (hook_method.c), the function hook of np.sort (hook_function.c) and the
 // type-slot hooks of argsort (hook_slot.c) share. See docs/sort-design.md.
@@ -205,17 +207,145 @@ const int64_t *hk_stable_argsort(hk_sort_keys keys, uint64_t *memory, npy_intp n
     return out;
 }
 
+// True when `axis`, as bound, is the only axis of a one-dimensional array:
+// absent, or the Python int -1 or 0. None, which flattens, is NumPy's.
+static bool stable_only_axis(PyObject *axis) {
+    if (axis == NULL) return true;
+    if (!PyLong_CheckExact(axis)) return false;
+    int overflow = 0;
+    const long value = PyLong_AsLongAndOverflow(axis, &overflow);
+    return overflow == 0 && (value == -1 || value == 0);
+}
+
 bool hk_stable_kind(PyObject *axis, PyObject *kind, PyObject *order, PyObject *stable) {
-    if (!hk_is_absent(order)) return false;
-    if (axis != NULL) {
-        if (!PyLong_CheckExact(axis)) return false;
-        int overflow = 0;
-        const long value = PyLong_AsLongAndOverflow(axis, &overflow);
-        if (overflow != 0 || (value != -1 && value != 0)) return false;
-    }
+    if (!hk_is_absent(order) || !stable_only_axis(axis)) return false;
     if (hk_is_absent(kind)) return stable == Py_True;
     if (!hk_is_absent(stable) || !PyUnicode_CheckExact(kind)) return false;
     return hk_text_is(kind, "stable") || hk_text_is(kind, "mergesort");
+}
+
+bool hk_default_kind(PyObject *axis, PyObject *kind, PyObject *order, PyObject *stable) {
+    if (!hk_is_absent(order) || !stable_only_axis(axis)) return false;
+    if (hk_is_absent(kind)) return hk_is_absent(stable) || stable == Py_False;
+    // NumPy raises when both are given.
+    if (!hk_is_absent(stable) || !PyUnicode_CheckExact(kind)) return false;
+    return hk_text_is(kind, "quicksort");
+}
+
+// ------------------------------------------------------------------- ties
+
+// Whether an argsort of the default kind has ties (hk_stable_sample_ties and
+// hk_stable_sorted_ties). Two elements are tied when each has the key of the
+// other: for the integers the key is the element itself, for float64 the
+// kernels' key (sort_key in kernels/argsort_f64/naive.c), equal for -0.0 and
+// 0.0 and for every NaN, and otherwise as different as the values.
+
+// The bits of a float64: the sign, and the magnitude of the infinities, above
+// which every magnitude is a NaN's.
+#define TIE_SIGN 0x8000000000000000ull
+#define TIE_INF_BITS 0x7ff0000000000000ull
+
+// The key of the float64 whose bits are `bits`, as the kernel sorts it: a
+// number's magnitude above or below the middle of the range, by its sign,
+// and the largest key for every NaN. Written without a branch: the sign of
+// random data is a coin toss, and a branch on it is mispredicted every other
+// element. All ones in `negative` for a negative number turns m into -m,
+// and 2^63 - m is 2^63 + (-m) modulo 2^64.
+static inline uint64_t tie_key_f64(uint64_t bits) {
+    const uint64_t magnitude = bits & ~TIE_SIGN;
+    const uint64_t negative = (uint64_t)((int64_t)bits >> 63);
+    const uint64_t key = TIE_SIGN + ((magnitude ^ negative) - negative);
+    return magnitude > TIE_INF_BITS ? ~0ull : key;
+}
+
+// The key of an integer is its bits.
+static inline uint64_t tie_key_int(uint64_t bits) {
+    return bits;
+}
+
+// Slots of the table the sample is hashed into: at most 2^TIE_TABLE_BITS,
+// and for a sample of fewer than HK_TIE_SAMPLE elements the least power of
+// two at least twice the sample, so that a short array clears less of it
+// (16 KB took about a microsecond, as long as the rest of the test). A slot
+// keeps the last key hashed to it, so two keys that share a slot can hide a
+// tie between a third and one of them; the test after the sort still finds
+// it.
+#define TIE_TABLE_BITS 11
+#define TIE_TABLE_SLOTS (1u << TIE_TABLE_BITS)
+_Static_assert(TIE_TABLE_SLOTS >= 2 * HK_TIE_SAMPLE, "the tie table must be at least twice the sample");
+
+// Fibonacci hashing's multiplier, 2^64 divided by the golden ratio: the top
+// bits of key * TIE_HASH spread keys that differ only in their
+// low bits, or only in their high ones, over the table.
+#define TIE_HASH 0x9e3779b97f4a7c15ull
+
+// Defines `function`, hk_stable_sample_ties for one kind of key. Each sampled
+// key is compared with the one its slot holds and then put there, without a
+// branch: a table that probed for a free slot mispredicted on random keys and
+// cost several microseconds at 2,048 elements (docs/argsort-default-design.md).
+// Every slot starts as all ones, the key of a NaN and the bits of -1, so an
+// all-ones key is not compared with the table; it is counted, and two of
+// them are a tie.
+#define TIE_SAMPLE_TEST(function, KEY)                                                         \
+    static bool function(const uint64_t *x, npy_intp n) {                                      \
+        uint64_t table[TIE_TABLE_SLOTS];                                                       \
+        const npy_intp count = n < HK_TIE_SAMPLE ? n : HK_TIE_SAMPLE;                          \
+        /* The table's size in bits: 2^bits >= 2 * count. */                                  \
+        const int bits = 65 - __builtin_clzll((unsigned long long)count - 1);                  \
+        memset(table, 0xff, sizeof table[0] << bits);                                          \
+        /* Places `step` apart from the start; every place when n <= the sample. */            \
+        const npy_intp step = n / count;                                                       \
+        uint64_t tied = 0, all_ones = 0;                                                       \
+        for (npy_intp s = 0; s < count; s++) {                                                 \
+            const uint64_t key = KEY(x[s * step]);                                             \
+            const uint32_t slot = (uint32_t)((key * TIE_HASH) >> (64 - bits));                 \
+            all_ones += key == ~0ull;                                                          \
+            tied |= (table[slot] == key) & (key != ~0ull);                                     \
+            table[slot] = key;                                                                 \
+        }                                                                                      \
+        return tied || all_ones > 1;                                                           \
+    }
+TIE_SAMPLE_TEST(sample_ties_f64, tie_key_f64)
+TIE_SAMPLE_TEST(sample_ties_int, tie_key_int)
+
+bool hk_stable_sample_ties(hk_sort_keys keys, const void *data, npy_intp n) {
+    // One element has no tie, and the table's size needs two.
+    if (n < 2) return false;
+    return keys == HK_KEYS_F64 ? sample_ties_f64(data, n) : sample_ties_int(data, n);
+}
+
+// Neighbours compared at a time before the search for a tie may stop: the
+// compares of a block are one chain of ORs, with no branch in it.
+#define TIE_BLOCK 256
+
+// Defines `function`, hk_stable_sorted_ties for one kind of key and one way of
+// reading the sorted keys: AT(i) is the bits of the element at sorted place i.
+#define TIE_SORTED_TEST(function, KEY, AT)                                                     \
+    static bool function(const uint64_t *x, const int64_t *order, npy_intp n) {                \
+        (void)order;                                                                           \
+        uint64_t previous = KEY(AT(0));                                                        \
+        for (npy_intp i = 1; i < n;) {                                                         \
+            const npy_intp end = n - i < TIE_BLOCK ? n : i + TIE_BLOCK;                        \
+            uint64_t tied = 0;                                                                 \
+            for (; i < end; i++) {                                                             \
+                const uint64_t key = KEY(AT(i));                                               \
+                tied |= key == previous;                                                       \
+                previous = key;                                                                \
+            }                                                                                  \
+            if (tied) return true;                                                             \
+        }                                                                                      \
+        return false;                                                                          \
+    }
+#define TIE_IN_ORDER(i) x[order[i]]
+#define TIE_AS_THEY_LIE(i) x[i]
+TIE_SORTED_TEST(sorted_ties_f64, tie_key_f64, TIE_IN_ORDER)
+TIE_SORTED_TEST(sorted_ties_int, tie_key_int, TIE_IN_ORDER)
+TIE_SORTED_TEST(lying_ties_f64, tie_key_f64, TIE_AS_THEY_LIE)
+TIE_SORTED_TEST(lying_ties_int, tie_key_int, TIE_AS_THEY_LIE)
+
+bool hk_stable_sorted_ties(hk_sort_keys keys, const void *data, const int64_t *order, npy_intp n) {
+    if (order == NULL) return keys == HK_KEYS_F64 ? lying_ties_f64(data, NULL, n) : lying_ties_int(data, NULL, n);
+    return keys == HK_KEYS_F64 ? sorted_ties_f64(data, order, n) : sorted_ties_int(data, order, n);
 }
 
 // ------------------------------------------------------------------ np.sort

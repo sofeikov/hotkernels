@@ -128,6 +128,7 @@ A call passed on by one hook can meet another below it, and the deeper hook make
 | `x.astype(np.int64)` from int16, on arrays of up to 1,024 elements | Method | A loop of the binding's, `cast_i16_i64` |
 | `np.searchsorted(a, v)`, `a.searchsorted(v)`, `np.digitize(x, bins)` | Method | The `searchsorted` kernels, one per side for each of float64, float32 and int64; for an array of at most 15 float64, 10 float32 or 12 int64 elements on Apple Silicon, or 20, 24 or 10 on x86-64, such as bin edges, loops of the binding's, `searchsorted_edges_f64`, `_f32` and `_i64`, which count the elements below each needle |
 | `np.argsort(x, kind="stable")`, `x.argsort(kind="stable")` | Method | The `argsort` kernels |
+| `np.argsort(x)`, `x.argsort()`, `x.argsort(kind="quicksort")`, when no two elements of `x` are equal | Method | The `argsort` kernels; counted as `argsort_default_f64` and the like |
 | `np.sort(m, axis=1)` | Function; if it passes the call on, NumPy copies `m` and calls the copy's `sort`: method | Loops of the binding's, `sort_rows_f64` and `sort_rows_i64`, for rows of 1 to 16 elements |
 | `m.sort(axis=1)`; `np.argsort(m, axis=1)`, `m.argsort(axis=1)` | Method | The same loops; `argsort_rows_f64` and `argsort_rows_i64` |
 | `np.sort(x, kind="stable")` on a one-dimensional `x` | Function; if it passes the call on, NumPy copies `x` and calls the copy's `sort`: method | The `argsort` kernels, the elements moved through their answer; counted as `sort_stable_f64` and the like |
@@ -335,7 +336,7 @@ The judge proves a kernel right as a native function. It says nothing about the 
 | Spellings | Positional, keyword, `out=`, `axis=`, method and function forms |
 | Values | The judge's value classes: NaN, infinities, signed zeros, ties |
 
-That is **701,861 calls over the 40 hooked NumPy operations and bottleneck's five functions** on ARM64, and 702,008 on x86-64, where two of the binding's short-array loops take larger arrays and are checked either side of their limits (96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 102,317, are elementwise ufunc calls for the ufunc call hook.
+That is **704,955 calls over the 40 hooked NumPy operations and bottleneck's five functions** on ARM64, and 705,102 on x86-64, where two of the binding's short-array loops take larger arrays and are checked either side of their limits (96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 102,317, are elementwise ufunc calls for the ufunc call hook.
 
 **Each case also states whether a kernel should have run**, and the counters are checked against it. Without that, a check that quietly stopped matching would pass every comparison, since NumPy's fallback is always right, while delivering nothing.
 

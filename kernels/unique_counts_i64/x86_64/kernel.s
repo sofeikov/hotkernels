@@ -238,6 +238,25 @@
     vpaddd     \high, \high, ymm2
 .endm
 
+# A frame larger than a page is lowered a page at a time, with a store into
+# each page before the next is taken, so that no frame steps over the guard
+# page at the end of a thread's stack, however little stack is left: the
+# judge's stack rule, docs/stack-probe-design.md.
+.set STACK_PAGE, 4096
+
+# Lower the stack pointer by \bytes, a constant: a page at a time with a
+# store into each page, then by the remainder of less than a page, which the
+# store before it keeps within a page of touched stack.
+.macro LOWER_STACK bytes
+.rept (\bytes) / STACK_PAGE
+    sub     rsp, STACK_PAGE
+    mov     qword ptr [rsp], 0
+.endr
+.if (\bytes) % STACK_PAGE
+    sub     rsp, (\bytes) % STACK_PAGE
+.endif
+.endm
+
 .text
 .globl unique_counts_i64
 .type unique_counts_i64, @function
@@ -512,7 +531,7 @@ unique_counts_i64:
     ret
 
 .Ltwotables:
-    sub     rsp, SECOND_FRAME
+    LOWER_STACK SECOND_FRAME
     lea     r10, [rsi + PAGE / 2]
     sub     r10, rsp
     and     r10, PAGE - 1
