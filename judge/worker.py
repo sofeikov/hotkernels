@@ -89,7 +89,19 @@ app = typer.Typer(add_completion=False)
 
 
 def _show(value) -> str:
-    """Format a value for a failure message, unwrapping NumPy scalars."""
+    """Format a value for a failure message, unwrapping NumPy scalars.
+
+    Args:
+        value: A Python or NumPy scalar, or a 0-d array.
+
+    Returns:
+        Its repr. A floating-point NaN is followed by its bits in hex, since
+        NaNs of different sign, payload or quietness all print as `nan`, and
+        the bits are what the comparison found different.
+    """
+    if isinstance(value, (np.floating, np.ndarray)) and value.dtype.kind == "f" and np.isnan(value):
+        bits = np.asarray(value).view(f"u{value.dtype.itemsize}").item()
+        return f"nan (0x{bits:0{2 * value.dtype.itemsize}x})"
     return repr(value.item() if isinstance(value, np.generic) else value)
 
 
@@ -274,12 +286,13 @@ class Runner:
             if is_signed and value >> (bits - 1):
                 value -= 1 << bits  # reinterpret the top bit as the sign
             return bool(value) if returns == "bool" else value
+        # The bits are reinterpreted, never converted: a float32 that went
+        # through a Python float would come back quiet if it was a
+        # signalling NaN.
         if returns == "f32":
-            raw = struct.pack("<I", result[_RESULT_FLOAT_BITS] & _F32_BITS_MASK)
-            return np.float32(struct.unpack("<f", raw)[0])
+            return np.uint32(result[_RESULT_FLOAT_BITS] & _F32_BITS_MASK).view(np.float32)
         if returns == "f64":
-            raw = struct.pack("<Q", result[_RESULT_FLOAT_BITS])
-            return np.float64(struct.unpack("<d", raw)[0])
+            return np.uint64(result[_RESULT_FLOAT_BITS]).view(np.float64)
         return None  # void
 
     def _check_return_value(self, case: Case, returned, expected, ulp: int | None, scale) -> dict | None:

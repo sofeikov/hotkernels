@@ -93,7 +93,7 @@ def _no_negative_zero_at_a_zero_maximum(x):
     return np.where(x == 0, 0.0, x) if np.fmax.reduce(x) == 0 else x   # fmax_reduce_f64
 ```
 
-The NaN half needs no generated change: the judge makes one NaN pattern only. The spec states it all the same, as it states the signalling NaN today, so a later value class with payloads cannot reach these kernels unnoticed. Both distributions of both kernels supply their own inputs, which `prepare` does not touch, so every timed input is byte for byte what it was. On these domains `naive.c` as it stands is right on both architectures (the last column of the first table), so it need not change, and it stays the baseline of the x86-64 figures. The `n == 2` paragraph of `cumfmax_f64` and the lane description of `fmax_reduce_f64` stop being needed to fix any result; they can stay as notes on what NumPy's x86-64 build does outside the domain.
+The NaN half needs no generated change: the judge makes one NaN pattern only. The spec states it all the same, as it states the signalling NaN today, so a later value class with payloads cannot reach these kernels unnoticed. (That class now exists, and these specs opt into it with one pattern to an array, inside the domain: [nan-patterns-design.md](nan-patterns-design.md).) Both distributions of both kernels supply their own inputs, which `prepare` does not touch, so every timed input is byte for byte what it was. On these domains `naive.c` as it stands is right on both architectures (the last column of the first table), so it need not change, and it stays the baseline of the x86-64 figures. The `n == 2` paragraph of `cumfmax_f64` and the lane description of `fmax_reduce_f64` stop being needed to fix any result; they can stay as notes on what NumPy's x86-64 build does outside the domain.
 
 What it costs: the judge stops checking behaviour that the binding never relies on, so a guard that is loosened later must come with a spec change, and the two are kept in step by hand. The case descriptions keep their class names (`x=zeros`) for inputs that `prepare` changed, as `x=desc` already names a sorted array for the search kernels. The spec change re-locks both kernels; their x86-64 assembly handles a superset of the new domain, so `judge check` should pass there unchanged, which has to be confirmed on the x86-64 machine. Their simpler paths (the `vmaxpd` against minus infinity, the fallback to NumPy's four lanes in `fmax_reduce_f64`, the `n == 2` path in `cumfmax_f64`) become removable, by a later kernel run under the one rule, not by this change.
 
@@ -118,7 +118,7 @@ The spec change alters nothing a caller can observe, so its pull request takes t
 - The ARM64 assembly of either kernel ([issue 122](https://github.com/sofeikov/hotkernels/issues/122), [issue 127](https://github.com/sofeikov/hotkernels/issues/127)).
 - Any change to the binding's guards, on either architecture.
 - Simplifying the x86-64 kernels or `naive.c` to the narrowed domain.
-- A judge value class with NaNs of several bit patterns, which no kernel needs today.
+- A judge value class with NaNs of several bit patterns, which no kernel needs today. Since built, as classes a spec opts into ([nan-patterns-design.md](nan-patterns-design.md)); these kernels take the payload and negative patterns, one to an array, and no signalling NaN.
 - Running `judge check` on Apple Silicon in CI, which would have caught this.
 
 ## Decisions still open

@@ -19,6 +19,12 @@ const LANE_MAX_N = 16384;
 // Most elements the binding's int64 clip and float64 round loops take
 // (CLIP_I64_MAX_N in hook_function.c, ROUND_F64_MAX_N in hook_method.c).
 const SHORT_LOOP_MAX_N = 4096;
+// Most elements the binding's int64 sum loop and its float64-to-float32 and
+// int16-to-int64 cast loops take (SUM_I64_MAX_N in hook_function.c,
+// CAST_F64_F32_MAX_N and CAST_I16_I64_MAX_N in hook_method.c).
+const SUM_I64_MAX_N = 4096;
+const CAST_F64_F32_MAX_N = 1024;
+const CAST_I16_I64_MAX_N = 1024;
 // Fewest elements the stable argsort kernels take (ARGSORT_MIN_N in hook_method.c).
 const ARGSORT_MIN_N = 256;
 // Fewest elements a stable sort of values and a key of np.lexsort take
@@ -39,6 +45,24 @@ const CLIP_IN_PLACE_MAX_BYTES = 2097152;
 const CLIP_IN_PLACE_MAX_N = { float64: 262144, float32: 524288 };
 // The two array sizes the reader can choose between.
 const SIZES = [16, 1048576];
+// On Apple Silicon the reduceat hook leaves long runs of a large array to
+// NumPy, which answers them faster: above REDUCEAT_ANY_RUN_MAX_N elements,
+// runs averaging more than REDUCEAT_MAX_MEAN_RUN (hook_method.c,
+// reduceat_runs_too_long). x86-64 takes every run length.
+const REDUCEAT_ANY_RUN_MAX_N = 2048;
+const REDUCEAT_MAX_MEAN_RUN = 96;
+// The reduceat statements' extra question: how long the runs are, and on which machine.
+const REDUCEAT_RUNS = { label: "Runs", options: [
+  { label: "16 elements", ok: true },
+  { label: "4,096 elements, Apple Silicon", ok: true, long: true, arm: true },
+  { label: "4,096 elements, x86-64", ok: true, long: true },
+] };
+
+// The reduceat hook's check of the run length, which the array's size decides with the runs.
+function reduceatRunCheck(c) {
+  const declined = Boolean(c.extra.long && c.extra.arm) && c.n > REDUCEAT_ANY_RUN_MAX_N;
+  return check(`on Apple Silicon, x has at most ${REDUCEAT_ANY_RUN_MAX_N.toLocaleString("en-US")} elements or its runs average at most ${REDUCEAT_MAX_MEAN_RUN} (len(x) // len(starts)): longer runs of a larger array NumPy answers faster, since the array is read twice here`, !declined);
+}
 
 // The kinds of hook, as report() and hooks.py name them, and what each one changed.
 const HOOKS = {
@@ -451,9 +475,10 @@ const STATEMENTS = [
       T("bool", kernel("sum_u8"), { given: ["every byte is 0 or 1 (x is read once to check)"] }),
       T("float32", kernel("sum_f32"), { layout: "x is one-dimensional, contiguous, and aligned to 4 bytes", given: ["the sum is finite: otherwise the kernel's result is dropped and NumPy computes it and warns"] }),
       T("float64", kernel("sum_f64"), { layout: "x is one-dimensional, contiguous, and aligned to 8 bytes", given: ["the sum is finite: otherwise the kernel's result is dropped and NumPy computes it and warns"] }),
+      T("int64", builtin("sum_i64", "wraps around on overflow, as NumPy's does"), { limit: { text: `int64: at most ${SUM_I64_MAX_N.toLocaleString("en-US")} elements; above that the loop gains less than 1.5x and NumPy sums it`, ok: (n) => n <= SUM_I64_MAX_N } }),
       OTHER,
     ],
-    typeText: "elements are uint8, bool, float32 or float64",
+    typeText: "elements are uint8, bool, float32 or float64, or int64 for the binding's own loop",
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["only the array is passed: no axis, dtype, out, keepdims, initial or where"] }) },
     ],
@@ -583,11 +608,28 @@ const STATEMENTS = [
       { hook: "function", skips: true, note: "np.unique_counts(x) makes this call.", checks: (c) => common(c, { layout: "x has at least one element, of any shape or layout: one that is not contiguous is copied first", given: ["return_index, return_inverse and return_counts each True or False; no axis; sorted left at True"] }) },
     ],
   },
-  { // hook_method.c method_astype.
+  { // hook_method.c method_astype and try_astype.
     family: COUNT, code: "x.astype(np.float32)", array: "x",
-    types: [T("uint8", kernel("cast_u8_f32")), OTHER], typeText: "elements are uint8",
+    types: [
+      T("uint8", kernel("cast_u8_f32")),
+      T("float64", builtin("cast_f64_f32"), { limit: { text: `float64: at most ${CAST_F64_F32_MAX_N.toLocaleString("en-US")} elements; above that the loop gains less than 1.5x and NumPy casts it`, ok: (n) => n <= CAST_F64_F32_MAX_N },
+        given: ["the cast raises no flag NumPy reports (a value beyond float32's range, one too small for it, a signalling NaN): otherwise the result is dropped and NumPy casts and warns"] }),
+      OTHER,
+    ],
+    typeText: "elements are uint8, or float64 for the binding's own loop",
     path: [
       { hook: "method", checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["float32 is the only argument, as np.float32, its dtype, \"float32\" or \"f4\""] }) },
+    ],
+  },
+  { // hook_method.c method_astype and try_astype.
+    family: COUNT, code: "x.astype(np.int64)", array: "x",
+    types: [
+      T("int16", builtin("cast_i16_i64"), { limit: { text: `at most ${CAST_I16_I64_MAX_N.toLocaleString("en-US")} elements; above that the loop gains less than 1.5x and NumPy casts it`, ok: (n) => n <= CAST_I16_I64_MAX_N } }),
+      OTHER,
+    ],
+    typeText: "elements are int16",
+    path: [
+      { hook: "method", checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["int64 is the only argument, as np.int64 (which is np.intp), its dtype, \"int64\" or \"i8\"; Python's int is not taken"] }) },
     ],
   },
   { // hook_function.c try_isin, isin_test_values.
@@ -747,39 +789,39 @@ const STATEMENTS = [
     ],
   },
   { // hook_method.c method_reduceat, the ufunc type's method.
-    family: ACC, code: "np.fmax.reduceat(x, starts)", array: "x",
+    family: ACC, code: "np.fmax.reduceat(x, starts)", array: "x", extra: REDUCEAT_RUNS,
     types: [T("float64", kernel("fmax_reduce_f64", "once per run")), T("float32", kernel("fmax_reduce_f32", "once per run")), OTHER], typeText: "elements are float64 or float32",
     path: [
       { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.fmax from the others by the object it is called on.",
-        checks: (c) => common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
-          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run is all NaN while x holds NaNs of two bit patterns (read after the runs)"] }) },
+        checks: (c) => [...common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run is all NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
     ],
   },
   { // hook_method.c method_reduceat, the ufunc type's method.
-    family: ACC, code: "np.fmin.reduceat(x, starts)", array: "x",
+    family: ACC, code: "np.fmin.reduceat(x, starts)", array: "x", extra: REDUCEAT_RUNS,
     types: [T("float64", kernel("fmin_reduce_f64", "once per run")), T("float32", kernel("fmin_reduce_f32", "once per run")), OTHER], typeText: "elements are float64 or float32",
     path: [
       { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.fmin from the others by the object it is called on.",
-        checks: (c) => common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
-          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run is all NaN while x holds NaNs of two bit patterns (read after the runs)"] }) },
+        checks: (c) => [...common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run is all NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
     ],
   },
   { // hook_method.c method_reduceat, the ufunc type's method.
-    family: ACC, code: "np.maximum.reduceat(x, starts)", array: "x",
+    family: ACC, code: "np.maximum.reduceat(x, starts)", array: "x", extra: REDUCEAT_RUNS,
     types: [T("float64", kernel("maximum_reduce_f64", "once per run")), OTHER], typeText: "elements are float64",
     path: [
       { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.maximum from the others by the object it is called on.",
-        checks: (c) => common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
-          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }) },
+        checks: (c) => [...common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
     ],
   },
   { // hook_method.c method_reduceat, the ufunc type's method.
-    family: ACC, code: "np.minimum.reduceat(x, starts)", array: "x",
+    family: ACC, code: "np.minimum.reduceat(x, starts)", array: "x", extra: REDUCEAT_RUNS,
     types: [T("float64", kernel("minimum_reduce_f64", "once per run")), OTHER], typeText: "elements are float64",
     path: [
       { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.minimum from the others by the object it is called on.",
-        checks: (c) => common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
-          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }) },
+        checks: (c) => [...common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
     ],
   },
   { // hook_ufunc.c call_lane.

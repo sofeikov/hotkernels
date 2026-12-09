@@ -30,11 +30,19 @@ static inline double add_square(double d, double sum) {
 #endif
 }
 
+// a may sit at any byte address: NumPy allows an array whose elements are not
+// aligned to their size (a view at an odd byte offset), and the binding passes
+// one on. C leaves an access through a misaligned `double *` undefined, and a
+// compiler may assume the alignment, so it is read through a type aligned to
+// one byte. The machine code is the same on ARM64 and x86-64.
+typedef double any_f64 __attribute__((aligned(1)));
+
 double nanstd_all_f64(const double *a, size_t n, int64_t ddof) {
+    const any_f64 *as = (const any_f64 *)a;
     double sum = 0.0;
     int64_t count = 0;
     for (size_t i = 0; i < n; i++) {
-        double v = a[i];
+        double v = as[i];
         int present = v == v;
         sum += present ? v : 0.0;
         count += present;
@@ -43,7 +51,7 @@ double nanstd_all_f64(const double *a, size_t n, int64_t ddof) {
     double mean = sum / (double)count;
     sum = 0.0;
     for (size_t i = 0; i < n; i++) {
-        double v = a[i];
+        double v = as[i];
         double d = v == v ? v - mean : 0.0;
         sum = add_square(d, sum);
     }

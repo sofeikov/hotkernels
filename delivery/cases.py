@@ -29,7 +29,18 @@ from typing import Callable, Iterator
 import numpy as np
 
 import hotkernels
-from hotkernels.hooks import ATAN2, HAS_ATAN2_LOOP, HAS_INPLACE_LOOPS, NONZERO_1D, ON_ARM64
+from hotkernels.hooks import (
+    ATAN2,
+    CAST_F64_F32_MAX_N,
+    CAST_I16_I64_MAX_N,
+    HAS_ATAN2_LOOP,
+    HAS_INPLACE_LOOPS,
+    NONZERO_1D,
+    ON_ARM64,
+    REDUCEAT_ANY_RUN_MAX_N,
+    REDUCEAT_MAX_MEAN_RUN,
+    SUM_I64_MAX_N,
+)
 from judge import cases as judge_cases
 from judge.spec import DEFAULT_SCALARS, Kernel, load_spec, np_dtype
 
@@ -4370,22 +4381,174 @@ def cumsum_cases(inexact: bool) -> Iterator[Case]:
         yield from _cumsum_out_cases()
 
 
+# The spellings of a cast to float32. The method hook takes the type alone,
+# by position, in the four spellings that name native float32.
+_ASTYPE_F32_SPELLINGS = (
+    Spelling("x.astype(np.float32)", lambda x: x.astype(np.float32)),
+    Spelling("x.astype('float32')", lambda x: x.astype("float32")),
+    Spelling("x.astype('f4')", lambda x: x.astype("f4")),
+    Spelling("x.astype(np.dtype('float32'))", lambda x: x.astype(np.dtype("float32"))),
+    Spelling("x.astype(dtype=np.float32)", lambda x: x.astype(dtype=np.float32), NEVER),
+    Spelling("x.astype(np.float32, copy=False)", lambda x: x.astype(np.float32, copy=False), NEVER),
+    Spelling("x.astype(np.float32, order='F')", lambda x: x.astype(np.float32, order="F"), NEVER),
+    Spelling("x.astype(np.float64)", lambda x: x.astype(np.float64), NEVER),
+    Spelling("x.astype('>f4')", lambda x: x.astype(">f4"), NEVER),
+    Spelling("x.astype(float)", lambda x: x.astype(float), NEVER),
+    Spelling("np.asarray(x, dtype=np.float32)", lambda x: np.asarray(x, dtype=np.float32), NEVER),
+)
+# The spellings of a cast to int64: the same four, naming native int64, of
+# which `np.intp` is the type itself. Python's `int` is NumPy's int64 too, but
+# not by the type object the hook compares, and `np.longlong` is a type of its
+# own; both stay with NumPy.
+_ASTYPE_I64_SPELLINGS = (
+    Spelling("x.astype(np.int64)", lambda x: x.astype(np.int64)),
+    Spelling("x.astype('int64')", lambda x: x.astype("int64")),
+    Spelling("x.astype('i8')", lambda x: x.astype("i8")),
+    Spelling("x.astype(np.dtype('int64'))", lambda x: x.astype(np.dtype("int64"))),
+    Spelling("x.astype(np.intp)", lambda x: x.astype(np.intp)),
+    Spelling("x.astype(dtype=np.int64)", lambda x: x.astype(dtype=np.int64), NEVER),
+    Spelling("x.astype(np.int64, copy=False)", lambda x: x.astype(np.int64, copy=False), NEVER),
+    Spelling("x.astype(np.int64, order='F')", lambda x: x.astype(np.int64, order="F"), NEVER),
+    Spelling("x.astype(np.int32)", lambda x: x.astype(np.int32), NEVER),
+    Spelling("x.astype('>i8')", lambda x: x.astype(">i8"), NEVER),
+    Spelling("x.astype(int)", lambda x: x.astype(int), NEVER),
+    Spelling("x.astype(np.longlong)", lambda x: x.astype(np.longlong), NEVER),
+    Spelling("x.astype(np.float32)", lambda x: x.astype(np.float32), NEVER),
+    Spelling("np.asarray(x, dtype=np.int64)", lambda x: np.asarray(x, dtype=np.int64), NEVER),
+)
+# The largest float32, and float32's smallest normal value, as float64.
+_F32_MAX = float(np.finfo(np.float32).max)
+_F32_TINY = float(np.finfo(np.float32).tiny)
+# Element counts of the arrays of special values of the float64 cast: a few,
+# and the loop's limit and one above it.
+CAST_SPECIAL_SIZES = (1, 3, 16, 100, CAST_F64_F32_MAX_N, CAST_F64_F32_MAX_N + 1)
+
+
+def _flagless(cast: Callable[[np.ndarray], np.ndarray], x: np.ndarray) -> bool:
+    """Say whether NumPy makes a cast without raising a flag it reports.
+
+    Args:
+        cast: Makes the cast.
+        x: The array.
+
+    Returns:
+        False when NumPy's cast overflows, underflows or meets a signalling
+        NaN: the binding then leaves the call to NumPy, which warns.
+    """
+    try:
+        with np.errstate(all="raise"):
+            cast(x)
+    except FloatingPointError:
+        return False
+    return True
+
+
+def _f32_midpoints(n: int) -> np.ndarray:
+    """Return `n` float64 values each exactly halfway between two neighbouring float32 values.
+
+    A cast rounds each to the one of the two whose last bit is zero.
+    """
+    low = values("f32", n)
+    high = np.nextafter(low, np.float32(np.inf))
+    return (low.astype(np.float64) + high.astype(np.float64)) / 2
+
+
+# Float64 values a cast to float32 treats apart, by kind, each array repeating
+# its values to its length: zeros and infinities; float32's largest value and
+# values that round to it; values that round beyond it, of both signs; values
+# that are float32 subnormals exactly; values too small for float32, which
+# round with the underflow flag; and float64's smallest subnormal.
+CAST_SPECIAL_VALUES = {
+    "zeros and infinities": (0.0, -0.0, np.inf, -np.inf, 1.0),
+    "largest float32": (_F32_MAX, -_F32_MAX, float(np.nextafter(_F32_MAX, np.inf)), 3.4028235e38),
+    "overflows": (1.0, 3.4028236e38),
+    "overflows negative": (-1e39, 2.0),
+    "subnormal float32": (_F32_TINY / 2, -_F32_TINY / 4, float(np.float32(1e-45)), 0.5),
+    "underflows": (_F32_TINY / 3, 1.0),
+    "float64 subnormal": (5e-324, 0.25),
+}
+# Float64 NaNs, by kind, as bit patterns: quiet NaNs of both signs whose
+# payloads have bits float32 keeps (the upper 22 of the 51) and bits it drops,
+# and a signalling NaN, for which the cast raises the invalid flag.
+CAST_SPECIAL_BITS = {
+    "quiet NaNs with payloads": (0x7FF8000000000000, 0xFFF8000000000123, 0x7FFC0000F0000001,
+                                 0xFFFFFFFFFFFFFFFF, 0x7FF8000020000000),
+    "signalling NaN": (0x7FF8000000000000, 0x7FF4000000000001),
+}
+# The kind of float64 values that lie halfway between two float32 values
+# (_f32_midpoints).
+CAST_MIDPOINTS = "midpoints"
+
+
+def _cast_specials(kind: str, n: int) -> np.ndarray:
+    """Return `n` float64 values of one kind of interest to a cast to float32.
+
+    Args:
+        kind: A key of CAST_SPECIAL_VALUES or CAST_SPECIAL_BITS, or CAST_MIDPOINTS.
+        n: Element count.
+
+    Returns:
+        A contiguous float64 array.
+    """
+    if kind == CAST_MIDPOINTS:
+        return _f32_midpoints(n)
+    if kind in CAST_SPECIAL_BITS:
+        return np.resize(np.array(CAST_SPECIAL_BITS[kind], np.uint64), n).view(np.float64)
+    return np.resize(np.array(CAST_SPECIAL_VALUES[kind], np.float64), n)
+
+
+def _short_cast_cases(dtype: str, kernel: str, max_n: int, spellings: tuple[Spelling, ...],
+                      neighbours: tuple[str, ...], cast: Callable[[np.ndarray], np.ndarray]) -> Iterator[Case]:
+    """Yield the cases of a cast that a loop of the binding's own takes on short arrays.
+
+    The method hook takes a contiguous array of `dtype` of at most `max_n`
+    elements, empty included, whose cast raises no flag NumPy reports. A
+    larger array, every other layout and element type, and every other
+    spelling are NumPy's.
+
+    Args:
+        dtype: The element type the loop casts from, as a spec name.
+        kernel: The loop's name.
+        max_n: The loop's limit.
+        spellings: The ways of writing the cast; the first, one the loop
+            takes, is swept over every value class.
+        neighbours: Element types the loop leaves to NumPy.
+        cast: Makes the cast the loop takes, to state the expectation.
+    """
+    sizes = tuple(sorted({*VALUE_SIZES, max_n - 1, max_n, max_n + 1}))
+    swept = spellings[0]
+    for n, _, label, maker in value_arrays(dtype, sizes):
+        expect = kernel if n <= max_n and _flagless(cast, maker()) else None
+        yield Case("astype", f"{swept.text} {dtype} {label}", partial(_made, maker), swept.call, expect)
+    layout_sizes = (0, *LAYOUT_SIZES, max_n, max_n + 1)
+    for current in (dtype, *neighbours):
+        own = kernel if current == dtype else None
+        for n, spelling in itertools.product(layout_sizes, spellings):
+            for variant in variants_for(current, n):
+                expect = expectation(own, spelling, variant, n)
+                # The two-dimensional layouts hold the whole rows of n elements.
+                size = n // COLUMNS * COLUMNS if variant.dims == 2 else n
+                if expect == own and own is not None and size > max_n:
+                    expect = None
+                yield Case("astype", f"{spelling.text} {current} n={n} layout={variant.name}",
+                           partial(_built, current, n, variant), spelling.call, expect)
+
+
 def astype_cases() -> Iterator[Case]:
-    """Yield the cases of `astype` from uint8 to float32."""
-    spellings = (
-        Spelling("x.astype(np.float32)", lambda x: x.astype(np.float32)),
-        Spelling("x.astype('float32')", lambda x: x.astype("float32")),
-        Spelling("x.astype('f4')", lambda x: x.astype("f4")),
-        Spelling("x.astype(np.dtype('float32'))", lambda x: x.astype(np.dtype("float32"))),
-        Spelling("x.astype(dtype=np.float32)", lambda x: x.astype(dtype=np.float32), NEVER),
-        Spelling("x.astype(np.float32, copy=False)", lambda x: x.astype(np.float32, copy=False), NEVER),
-        Spelling("x.astype(np.float32, order='F')", lambda x: x.astype(np.float32, order="F"), NEVER),
-        Spelling("x.astype(np.float64)", lambda x: x.astype(np.float64), NEVER),
-        Spelling("x.astype('>f4')", lambda x: x.astype(">f4"), NEVER),
-        Spelling("x.astype(float)", lambda x: x.astype(float), NEVER),
-        Spelling("np.asarray(x, dtype=np.float32)", lambda x: np.asarray(x, dtype=np.float32), NEVER),
-    )
-    yield from unary_cases("astype", {"u8": "cast_u8_f32"}, ("i8", "bool", "u16", "f64"), spellings)
+    """Yield the cases of `astype`: uint8 to float32 by a kernel, and float64 to
+    float32 and int16 to int64 by loops of the binding's own on short arrays."""
+    yield from unary_cases("astype", {"u8": "cast_u8_f32"}, ("i8", "bool", "u16"), _ASTYPE_F32_SPELLINGS)
+    to_f32 = _ASTYPE_F32_SPELLINGS[0].call
+    yield from _short_cast_cases("f64", "cast_f64_f32", CAST_F64_F32_MAX_N, _ASTYPE_F32_SPELLINGS, ("f32",), to_f32)
+    kinds = (*CAST_SPECIAL_VALUES, *CAST_SPECIAL_BITS, CAST_MIDPOINTS)
+    for kind, n in itertools.product(kinds, CAST_SPECIAL_SIZES):
+        maker = partial(_cast_specials, kind, n)
+        expect = "cast_f64_f32" if n <= CAST_F64_F32_MAX_N and _flagless(to_f32, maker()) else None
+        for spelling in _ASTYPE_F32_SPELLINGS[:2]:
+            yield Case("astype", f"{spelling.text} f64 n={n} x={kind}", partial(_made, maker), spelling.call, expect)
+    to_i64 = _ASTYPE_I64_SPELLINGS[0].call
+    yield from _short_cast_cases("i16", "cast_i16_i64", CAST_I16_I64_MAX_N, _ASTYPE_I64_SPELLINGS,
+                                 ("u16", "i8", "i32"), to_i64)
 
 
 def _late_bad_mask(n: int, byte: int) -> np.ndarray:
@@ -4512,6 +4675,71 @@ def _float_sum_cases() -> Iterator[Case]:
                     yield Case("sum", f"{spelling.text} {dtype} n={n} x={cls} flags after",
                                partial(_made, partial(values, dtype, n, cls)),
                                partial(_float_flags_after, spelling.call), kernel)
+
+
+# ------------------------------------------------------------ sum on int64
+
+# Element types beside int64 that the int64 sum's loop leaves to NumPy.
+SUM_I64_NEIGHBOURS = ("u64", "i32")
+# Element counts of the int64 arrays whose sums wrap around: a few, and the
+# loop's limit and one above it.
+SUM_I64_WRAP_SIZES = (1, 2, 3, 16, 100, SUM_I64_MAX_N, SUM_I64_MAX_N + 1)
+# The int64 values of the wrapping arrays, repeated to their length: the
+# extremes of int64 and values near them, whose running sum passes an end of
+# the range, in both directions.
+SUM_I64_WRAP_PATTERNS = {
+    "largest": (I64_MAX,),
+    "smallest": (I64_MIN,),
+    "extremes alternating": (I64_MAX, I64_MIN, I64_MAX, -1),
+    "near the ends": (I64_MAX - 3, 7, I64_MIN + 2, -9, 2**62),
+}
+
+
+def _sum_i64_expect(n: int) -> str | None:
+    """Return the loop a plain contiguous int64 sum of `n` elements should take."""
+    return "sum_i64" if n <= SUM_I64_MAX_N else None
+
+
+def _wrapping(pattern: tuple[int, ...], n: int) -> np.ndarray:
+    """Return `n` int64 values repeating `pattern`."""
+    return np.resize(np.array(pattern, np.int64), n)
+
+
+def _int64_sum_cases() -> Iterator[Case]:
+    """Yield the cases of `sum` on int64.
+
+    The function and method hooks run the binding's own loop for
+    `np.sum(x)` and `x.sum()` alone on a contiguous int64 array of any shape
+    with at most SUM_I64_MAX_N elements, empty and misaligned included. The
+    sum wraps around on overflow, silently, as NumPy's does. Every other
+    spelling, layout and element type, and a larger array, are NumPy's.
+    """
+    spellings = (
+        Spelling("np.sum(x)", np.sum),
+        Spelling("x.sum()", lambda x: x.sum()),
+        *_SUM_LEFT_SPELLINGS,
+    )
+    sizes = tuple(sorted({*VALUE_SIZES, SUM_I64_MAX_N - 1, SUM_I64_MAX_N, SUM_I64_MAX_N + 1}))
+    for spelling in spellings[:2]:
+        for n, _, label, maker in value_arrays("i64", sizes):
+            yield Case("sum", f"{spelling.text} i64 {label}", partial(_made, maker), spelling.call, _sum_i64_expect(n))
+        for (name, pattern), n in itertools.product(SUM_I64_WRAP_PATTERNS.items(), SUM_I64_WRAP_SIZES):
+            yield Case("sum", f"{spelling.text} i64 n={n} x={name}", partial(_made, partial(_wrapping, pattern, n)),
+                       spelling.call, _sum_i64_expect(n))
+    layout_sizes = (0, *LAYOUT_SIZES, SUM_I64_MAX_N, SUM_I64_MAX_N + 1)
+    for dtype in ("i64", *SUM_I64_NEIGHBOURS):
+        kernel = "sum_i64" if dtype == "i64" else None
+        for n, spelling in itertools.product(layout_sizes, spellings):
+            for variant in variants_for(dtype, n):
+                expect = expectation(kernel, spelling, variant, n)
+                # The two-dimensional layouts hold the whole rows of n elements.
+                size = n // COLUMNS * COLUMNS if variant.dims == 2 else n
+                if expect == kernel and kernel is not None and size > SUM_I64_MAX_N:
+                    expect = None
+                yield Case("sum", f"{spelling.text} {dtype} n={n} layout={variant.name}",
+                           partial(_built, dtype, n, variant), spelling.call, expect)
+    for n in (1, 16, SUM_I64_MAX_N):
+        yield Case("sum", f"np.sum(x) longlong n={n}", partial(_longlong, n), np.sum, None)
 
 
 # ------------------------------------------------------ sum along short rows
@@ -4861,6 +5089,7 @@ def sum_cases() -> Iterator[Case]:
     )
     yield from unary_cases("sum", {"u8": "sum_u8", "bool": "sum_u8"}, ("i8", "u16"), spellings)
     yield from _float_sum_cases()
+    yield from _int64_sum_cases()
     yield from sum_rows_cases()
     # A mask holding a byte other than 0 or 1 counts once per element in NumPy.
     for n, byte, spelling in itertools.product(LAYOUT_SIZES, BAD_MASK_BYTES, spellings[:2]):
@@ -7663,7 +7892,8 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax
 
     It is the binding's rule written again in NumPy, so that the sweep over
     the value classes checks both ways of every guard: no index outside
-    [0, n); no signalling NaN; and the call is left to NumPy when the array
+    [0, n); on ARM64, not runs longer than REDUCEAT_MAX_MEAN_RUN on average
+    above REDUCEAT_ANY_RUN_MAX_N elements; no signalling NaN; and the call is left to NumPy when the array
     holds a negative zero and a result is a zero, or holds NaNs of more than
     one bit pattern and a result is a NaN; and, on x86-64, when a result of
     np.maximum or np.minimum is a NaN. The rule is otherwise the same for
@@ -7679,6 +7909,9 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax
     """
     n = len(x)
     if n == 0 or len(starts) == 0 or starts.min() < 0 or starts.max() >= n:
+        return False
+    # On ARM64, long runs of a large array are NumPy's (reduceat_runs_too_long).
+    if REDUCEAT_MAX_MEAN_RUN is not None and n > REDUCEAT_ANY_RUN_MAX_N and n // len(starts) > REDUCEAT_MAX_MEAN_RUN:
         return False
     unsigned, sign, magnitude, infinity, quiet = _FLOAT_BITS[x.dtype.itemsize]
     bits = x.view(unsigned)
@@ -7959,7 +8192,44 @@ def reduceat_cases() -> Iterator[Case]:
                                  nan_some, partial(_regular_starts, _REDUCEAT_RUN, n),
                                  partial(_invalid_flag_after, ufunc.reduceat), ufunc=ufunc)
     yield from _reduceat_guard_cases()
+    yield from _reduceat_long_run_cases()
     yield from _reduceat_layout_cases()
+
+
+# The ARM64 bounds of hook_method.c, written out rather than read from the
+# binding, so that a change to them fails these cases until they change too:
+# REDUCEAT_MAX_MEAN_RUN, the longest mean run taken above
+# REDUCEAT_ANY_RUN_MAX_N elements, up to which every run length is taken.
+_ARM64_MAX_MEAN_RUN = 96
+_ARM64_ANY_RUN_MAX_N = 2048
+# Runs of each regular start of the cases either side of the mean-run bound,
+# and how many runs: enough that the array is above _ARM64_ANY_RUN_MAX_N.
+_REDUCEAT_BOUND_RUNS = (_ARM64_MAX_MEAN_RUN, _ARM64_MAX_MEAN_RUN + 1)
+_REDUCEAT_BOUND_COUNT = 50
+# Element counts of one run either side of REDUCEAT_ANY_RUN_MAX_N, up to which
+# every run length is taken on ARM64.
+_REDUCEAT_ONE_RUN_SIZES = (_ARM64_ANY_RUN_MAX_N, _ARM64_ANY_RUN_MAX_N + 1)
+
+
+def _reduceat_long_run_cases() -> Iterator[Case]:
+    """Yield the calls either side of the ARM64 bound on long runs, with the expectation stated.
+
+    On ARM64 the binding leaves a call to NumPy above 2,048 elements when
+    its runs average more than 96 elements (n // len(starts)); runs of exactly
+    96 and one run of 2,048 elements are taken, runs of 97 and one run of 2,049
+    are not. On x86-64 every one is taken.
+    """
+    for (ufunc, dtype), kernel in _REDUCEAT_KERNELS.items():
+        name = f"np.{ufunc.__name__}.reduceat(x, s) {dtype}"
+        for run in _REDUCEAT_BOUND_RUNS:
+            n = run * _REDUCEAT_BOUND_COUNT
+            taken = not ON_ARM64 or run <= _ARM64_MAX_MEAN_RUN
+            yield _reduceat_case(f"{name} n={n} s=runs of {run}", partial(values, dtype, n),
+                                 partial(_regular_starts, run, n), expect=kernel if taken else None, ufunc=ufunc)
+        for n in _REDUCEAT_ONE_RUN_SIZES:
+            taken = not ON_ARM64 or n <= _ARM64_ANY_RUN_MAX_N
+            yield _reduceat_case(f"{name} n={n} s=[0]", partial(values, dtype, n), partial(_fixed_starts, (0,)),
+                                 expect=kernel if taken else None, ufunc=ufunc)
 
 
 # ------------------------------------------------------------------- any

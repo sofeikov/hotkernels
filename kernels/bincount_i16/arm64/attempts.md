@@ -107,3 +107,11 @@ What the naive C costs here (Apple clang, `-O3`): on codes uniform in [0, 64) 0.
 - **compare:** significantly faster, 1.013x [1.012 – 1.015]
 - **Kept:** yes
 - **Notes:** uniform codes with 64 counters 1.08x at 16 and 1.13x at 64; with 1,000 counters 1.03x–1.05x at 1,024 and 4,096; four values with 1,000 counters 1.06x–1.08x at 256 and 1,024. 0.99x at 256 four values with 64 counters (tables path, untouched code).
+
+## 14. Lower the stack for the tables a page at a time
+
+- **Idea:** the paths with four and eight tables lowered the stack by the tables' size, which is held in a register and can reach many pages, in one step. The stack rule (docs/stack-probe-design.md) fails that. The size is now rounded up to whole 4 KB pages and the stack lowered by a `PROBE` macro, one page per step with a store into each page. The restore adds back the rounded size.
+- **check:** pass, 22,844 cases
+- **compare:** no significant difference, 0.989x [0.970 – 1.009]
+- **Kept:** yes: the stack rule requires it, and the exemption for a change a lint rule requires keeps it when `check` passes and `compare` is not significantly slower
+- **Notes:** the timed paths run as fast as before, because one store per page costs nothing beside the clearing of the tables. `check` and `compare` ran with `--unlocked`, because this change also adds the rule to the judge and the judge then differs from `main`. The version at `HEAD` fails the new rule and was timed all the same. The 1-minute load average was 219 at the start and 151 at the end during `compare`, after a 20-minute wait for it to fall below 8, so the interval is wider than on a quiet machine.

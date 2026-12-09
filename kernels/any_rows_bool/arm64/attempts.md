@@ -225,3 +225,109 @@ throughout, with other kernel runs in progress.
   2.02x / 2.17x and 1.54x / 1.45x. Width 100: 4.5x / 3.4x on every share (attempt 15: 5.2x / 3.2x
   sparse, 4.8x / 4.4x dense). The lowest figure of the two widths rises from 1.05x to 1.50x.
   From Python at 1,048,576 elements width 65 is 2.6x to 8.6x faster than NumPy, 100 2.1x to 7.1x.
+
+## Widths 1, 8 and 1,000 timed
+
+From here the spec times widths 1, 8 and 1,000 as well as 22, 4 and 64, and rows of 1,000 with
+no True as well as sparse and dense ([issue 166](https://github.com/sofeikov/hotkernels/issues/166)),
+a spec change approved by the user and made with `--unlocked`. The attempts below follow the one
+rule again, each run `--unlocked` because the spec differs from `main` until it merges.
+
+`judge run` before attempt 17, at a load average of 7 rising to 40 (another session timing), so
+noisy: the kernel loses to the naive C at none of the new widths. Over the naive C, sparse /
+dense: rows of 1 26.6x / 26.3x (27.8x and 27.3x at 1,048,576 elements); rows of 8 3.15x / 3.15x
+(3.7x from 1,024 elements up); rows of 1,000 4.24x / 4.68x, and 1.06x with no True, where there
+is no exit and both read every byte. Against NumPy from the judge, every width is ahead at every
+size, rows of 1 by 1.58x to 1.87x from 262,144 elements and rows of 1,000 with no True by 1.09x
+at 16,777,216.
+
+## 17. Rows of 8: three levels of `umaxp` per sixteen rows
+
+- **Idea:** rows of 8 took the general-register path of attempt 14, two 8-byte loads per row
+  (the same 8 bytes twice), a compare, a `cset` and a one-byte store per row. As rows of 4 do,
+  128 bytes are sixteen rows of 8, and seven `umaxp` in three levels leave one byte per row, in
+  order, for one 16-byte store; the rows left under a block are one more block ending at the
+  last row. Under sixteen rows the general-register path stays.
+- **check:** pass
+- **compare:** significantly faster, 1.176x [1.174 – 1.178]; rows of 8 2.86x over each table,
+  5.2x at 4,096 elements (154 ns to 29.5 ns), 2.95x at 1,048,576, 1.67x at 16,777,216; nothing
+  else moved. Load average 7.7 to 11.
+- **Kept:** yes
+
+## 18. Rows above 128: 128 bytes per step
+
+- **Idea:** with 64 bytes per step, a sparse row of 1,000 (3% True) holds no True in its first
+  step 14% of the time, and the exit branch mispredicts; all-False rows take sixteen steps and
+  their branches. 128 bytes per step (four `ldp`, seven `orr`, one `umaxp`), the last 128 ending
+  at the row's end.
+- **check:** pass
+- **compare:** significantly slower, 0.971x [0.970 – 0.972]; all-False rows of 1,000 1.12x at
+  4,096 elements and level beyond, but sparse rows 0.83x and dense 0.77x over their tables,
+  0.56x dense at 1,048,576 (2.0 µs to 3.6 µs). Load average 6.5 to 7.
+- **Kept:** no
+- **Notes:** a row of 1,000 rarely starts on a 128-byte line (the M1 Pro's line), so its first
+  128 bytes touch two lines where its first 64 touch one half of the time. Rows with a True are
+  bound by fetching the lines a row's first step touches, not by the step's instructions.
+
+## 19. Rows above 128: prefetch the first step of the row eight ahead
+
+- **Idea:** attempt 18 showed rows holding a True bound by fetching the lines of their first
+  step. Two `prfm pldl1keep` per row, at the start and at byte 63 of the row eight rows on.
+- **check:** pass
+- **compare:** significantly slower, 0.986x [0.985 – 0.988]; rows of 1,000 1.04x to 1.12x at
+  1,048,576 and 16,777,216 elements, but 0.83x at 4,096 (4.9 ns to 5.9 ns for four rows, whose
+  prefetches all land past the matrix) and 0.76x to 0.91x at 262,144, where the lines are
+  already in the second-level cache. Load average 5 to 5.7.
+- **Kept:** no
+
+## 20. Rows above 128: the first step without a test of the position, its exit falling through
+
+- **Idea:** a row holding a True ended at its first step through a `cmp` and `b.hs` of the
+  position, a `mov` of the position, the step, a `mov w9, #1` and a jump to the store: about 20
+  instructions and two taken branches a row. A row is longer than 128, so its first step is
+  always whole: it is done at the row's start with no test, and a row whose first step holds a
+  True stores a 1 kept in a register and goes on to the next row by falling through. Only a row
+  without one goes on to the loop of steps.
+- **check:** pass
+- **compare:** significantly faster, 1.023x [1.022 – 1.024]; rows of 1,000 sparse 1.13x and
+  dense 1.17x over their tables, 1.36x to 1.47x from 4,096 to 262,144 elements (sparse 254 ns to
+  185 ns at 262,144), level at 1,048,576 where fetching each row's first lines limits it; 1.15x
+  sparse at 16,777,216; all False level. Load average 4.7 to 12.
+- **Kept:** yes
+
+## 21. Rows above 128: after the first 64 bytes, 128 bytes per step
+
+- **Idea:** attempt 18 without its cost: the first step stays 64 bytes, so a row holding a True
+  still touches the lines it did, and only the steps after it, which all-False rows take, are
+  128 bytes (four `ldp`, seven `orr`), the last 128 ending at the row's end.
+- **check:** pass
+- **compare:** no significant difference, 0.992x [0.985 – 1.000]; all-False rows of 1,000
+  1.06x at 4,096 elements but 0.97x at 262,144 and 1,048,576, sparse 0.95x over its table.
+  Load average 7.6.
+- **Kept:** no
+
+## 22. Rows of 8 above 8 MB: non-temporal loads
+
+- **Idea:** what attempt 9 did for rows of 4: the block loop of attempt 17 again with `ldnp`,
+  taken from 8,388,608 elements.
+- **check:** pass
+- **compare:** no significant difference, 1.001x [1.000 – 1.002], twice: rows of 8 1.13x and
+  1.14x at 16,777,216 elements in the first run (load average 5.5 rising to 55), 1.18x and 1.19x
+  in the second (load average 93 to 107, run after twenty minutes' wait), every other size
+  level. One size of eleven in two tables of thirteen does not move the geometric mean.
+- **Kept:** no
+- **Notes:** a real gain at that size, for whoever times rows of 8 above the second-level
+  cache.
+
+## 23. Rows of 1: 64 bytes per step
+
+- **Idea:** the copy of attempt 13 moves 32 bytes per step, one `ldp` and one `stp`; two of each
+  per step, the loads ahead of the stores, and at most two 32-byte copies before the last 32.
+- **check:** pass
+- **compare:** significantly slower, 0.996x [0.995 – 0.997]; rows of 1 0.98x over their tables:
+  1.17x at 256 elements but 0.75x at 64 (2.0 ns to 2.7 ns, the 32 bytes before the last now
+  behind two tests) and 0.93x to 0.96x at 1,024 and 4,096; level from 16,384. Load average 50
+  rising to 172.
+- **Kept:** no
+- **Notes:** at 4,096 elements the copy moves about 23 bytes a cycle each way, near the store
+  limit; more bytes per step do not help it.

@@ -120,11 +120,12 @@ A call passed on by one hook can meet another below it, and the deeper hook make
 | `np.nonzero(m)`, `m.nonzero()`, `np.argwhere(m)` | Method | `nonzero_from_bool` on ARM64 and `nonzero_bool` on x86-64; `nonzero_2d_bool` |
 | `np.where(mask)`, `np.where(mask, a, b)` | Function | The `nonzero` kernels; `where_f64`, `where_f32` |
 | `m.any(axis=1)`, `m.any(axis=0)`; `np.any(m, axis=...)` | Method; function | `any_rows_bool`, `any_cols_bool` |
-| `np.sum(x)`; `x.sum()` | Function; method | The `sum` kernels |
+| `np.sum(x)`; `x.sum()` | Function; method | The `sum` kernels; on int64 arrays of up to 4,096 elements a loop of the binding's, `sum_i64` |
 | `np.sum(x, axis=-1)`; `x.sum(axis=-1)` on rows of 1 to 7 float32 or float64 elements | Function; method | Loops of the binding's, `sum_rows_f64` and `sum_rows_f32` |
 | `np.count_nonzero`, `np.bincount`, `np.histogram`, `np.isin`, `np.interp`, `np.unique` | Function | Each its own kernels |
 | `np.cumsum(x)`, `x.cumsum()`, and with `out=` an array clear of `x` or, on int64, `x` itself | Method | The `cumsum` kernels |
-| `x.astype(np.float32)` | Method | `cast_u8_f32` |
+| `x.astype(np.float32)` | Method | `cast_u8_f32`; from float64, on arrays of up to 1,024 elements, a loop of the binding's, `cast_f64_f32` |
+| `x.astype(np.int64)` from int16, on arrays of up to 1,024 elements | Method | A loop of the binding's, `cast_i16_i64` |
 | `np.searchsorted(a, v)`, `a.searchsorted(v)`, `np.digitize(x, bins)` | Method | The `searchsorted` kernels, one per side for each of float64, float32 and int64; for an array of at most 15 float64, 10 float32 or 12 int64 elements on Apple Silicon, or 20, 24 or 10 on x86-64, such as bin edges, loops of the binding's, `searchsorted_edges_f64`, `_f32` and `_i64`, which count the elements below each needle |
 | `np.argsort(x, kind="stable")`, `x.argsort(kind="stable")` | Method | The `argsort` kernels |
 | `np.sort(m, axis=1)` | Function; if it passes the call on, NumPy copies `m` and calls the copy's `sort`: method | Loops of the binding's, `sort_rows_f64` and `sort_rows_i64`, for rows of 1 to 16 elements |
@@ -178,7 +179,7 @@ The indexing hook sits on *every* index operation on *every* array in the proces
 | `x[1:5]` | 88.8 ns | 89.4 ns | +0.6 ns |
 | `x.astype(np.float64)`, uint8, 16 elements | 198 ns | 201 ns | +3 ns |
 | `np.clip(x[::2], -0.5, 0.5)`, 16 elements | 1.24 µs | 1.26 µs | within noise |
-| `np.sum(x)`, int64, 16 elements | 1.08 µs | 1.08 µs | within noise |
+| `np.sum(x)`, int32, 16 elements | 1.24 µs | 1.25 µs | +1% |
 
 **About a nanosecond.** The ufunc call hook's detour is longer, 3 to 4 ns, because its first tests look at every operand; it is paid on calls of 250 ns and more. Getting there took the same kind of measured iteration as the kernels, and three findings from it are instructive:
 
@@ -334,7 +335,7 @@ The judge proves a kernel right as a native function. It says nothing about the 
 | Spellings | Positional, keyword, `out=`, `axis=`, method and function forms |
 | Values | The judge's value classes: NaN, infinities, signed zeros, ties |
 
-That is **691,286 calls over the 40 hooked NumPy operations and bottleneck's five functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 102,317, are elementwise ufunc calls for the ufunc call hook.
+That is **701,855 calls over the 40 hooked NumPy operations and bottleneck's five functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 102,317, are elementwise ufunc calls for the ufunc call hook.
 
 **Each case also states whether a kernel should have run**, and the counters are checked against it. Without that, a check that quietly stopped matching would pass every comparison, since NumPy's fallback is always right, while delivering nothing.
 
@@ -347,7 +348,7 @@ The test earned its keep while it was being written. It found two defects in the
 - **With guard pages**, as the judge runs a kernel. `delivery check --guard-pages` replaces NumPy's allocator for array data (NumPy allows it: NEP 49) with one that ends every array exactly at an inaccessible page. A kernel, assembly or C, or a loop of the binding that touches one byte past an array crashes the run. This is the one test that catches a wrong length handed to a correct assembly kernel.
 - **Under AddressSanitizer and UndefinedBehaviorSanitizer.** `delivery sanitize` builds the binding and the kernels that ship as C with both, and runs every case on that build. They see every buffer the C code touches, including the binding's own scratch memory, which the guard pages do not, and the rest of what C leaves undefined. They do not see inside the assembly.
 
-The first sanitizer run found no access outside a buffer. It found loads of misaligned elements, in 13 loops of the binding: NumPy allows an array at an odd byte offset, most hooks take one since the kernels read any address, and the loops read it through a `double *`, which C leaves undefined and a compiler may turn into vector loads that need the alignment. None gave a wrong answer; the loops now say the alignment is one byte, and the ARM64 machine code is unchanged. Seven kernels that ship as C read such arrays the same way. The judge never places a buffer at an odd byte, so whether a kernel must accept one is the kernels' to decide; until then the sanitizer lets that one finding pass in them. A run with guard pages on the Apple M1 Pro found no access past an array.
+The first sanitizer run found no access outside a buffer. It found loads of misaligned elements, in 13 loops of the binding: NumPy allows an array at an odd byte offset, most hooks take one since the kernels read any address, and the loops read it through a `double *`, which C leaves undefined and a compiler may turn into vector loads that need the alignment. None gave a wrong answer; the loops now say the alignment is one byte, and the ARM64 machine code is unchanged. Seven kernels that ship as C read such arrays the same way; they too now read through a type aligned to one byte, with the same machine code, and the judge places every kernel's buffers at an odd byte as well, so each kernel's contract covers such an array. The sanitizer lets no finding pass. A run with guard pages on the Apple M1 Pro found no access past an array.
 
 ::: note What this test does not cover
 The guard pages sit after each array, not before it, and do not cover the binding's own buffers; the sanitizers cover those for the C code but not for an assembly kernel writing into them. A thread that changes an array while a kernel reads it is not tested.

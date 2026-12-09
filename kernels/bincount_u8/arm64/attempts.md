@@ -79,6 +79,14 @@ agents were timing other kernels on the same machine, so timings are noisier tha
 - **Kept:** no
 - **Notes:** more loads make it slower, more unrolling does nothing. Each element needs one counter load and one counter store whatever the loop shape, and the stores alone cost about 4 cycles per 8 elements at two per cycle. I found no way to count uniformly random bytes with fewer than one store per element that stays in the L1 cache (see attempt 4), so I stopped here.
 
+## 10. Touch the tables' page before lowering the stack further
+
+- **Idea:** the large path lowers the stack by 4 KB for its tables, then by 16 bytes more, before its first store. The stack rule (docs/stack-probe-design.md) fails the second step: the stack pointer is then 4,112 bytes below the last address touched. One `str xzr, [sp]` after the first step touches the tables' page.
+- **check:** pass, 7,396 cases
+- **compare:** no significant difference, 1.000x [0.999 – 1.001]
+- **Kept:** yes: the stack rule requires it, and the exemption for a change a lint rule requires keeps it when `check` passes and `compare` is not significantly slower
+- **Notes:** the timed paths run as fast as before, because one store per page costs nothing beside the clearing of the tables. `check` and `compare` ran with `--unlocked`, because this change also adds the rule to the judge and the judge then differs from `main`. The version at `HEAD` fails the new rule and was timed all the same. The 1-minute load average was 330 at the start and 314 at the end during `compare`, after a 20-minute wait for it to fall below 8, so the interval is wider than on a quiet machine.
+
 ## Not tried
 
 - 16-bit counters in the stack tables (2 KB instead of 4 KB to zero, flushed every 262,128 bytes): would save about 20 ns per call on the large path, under 0.6% at 16,384 and less above. Too small to measure against the noise on a shared machine.

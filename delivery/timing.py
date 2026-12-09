@@ -27,14 +27,18 @@ import numpy as np
 import hotkernels
 from hotkernels.environment import BINDING_MODULE
 from hotkernels.hooks import (
+    CAST_F64_F32_MAX_N,
+    CAST_I16_I64_MAX_N,
     HAS_ATAN2_LOOP,
     HAS_INPLACE_LOOPS,
     HAS_REMAINDER_LOOP,
     NONZERO_1D,
     ON_ARM64,
+    REDUCEAT_ANY_RUN_MAX_N,
     SEARCH_EDGES_MAX_F32,
     SEARCH_EDGES_MAX_F64,
     SEARCH_EDGES_MAX_I64,
+    SUM_I64_MAX_N,
 )
 
 from judge import cores
@@ -104,13 +108,19 @@ UNIQUE_WIDE = 1 << 40
 # elements that are NaN.
 REDUCEAT_RUN = 16
 REDUCEAT_NAN = 0.05
+# Length of the long runs of a second timed np.fmax.reduceat: long enough
+# that on ARM64 the binding leaves the call to NumPy above
+# REDUCEAT_ANY_RUN_MAX_N elements, where NumPy is faster
+# (reduceat_runs_too_long in hook_method.c). A shorter array is one run.
+REDUCEAT_LONG_RUN = 4096
 # Bounds of the timed np.clip on int64: Python ints inside the range of the
 # small integers it clips, so that elements on both sides change.
 INT_LO, INT_HI = 2, 7
 # Largest element count each loop built into the binding for short arrays
 # takes: its limit in the binding (CLIP_I64_MAX_N in hook_function.c,
-# ROUND_F64_MAX_N in hook_method.c). The median loop takes arrays of every
-# size timed.
+# ROUND_F64_MAX_N in hook_method.c; the int64 sum's and the two casts' are
+# imported from hotkernels.hooks). The median loop takes arrays of every size
+# timed.
 CLIP_I64_MAX_N = 4096
 ROUND_F64_MAX_N = 4096
 # Largest float64 and float32 array an in-place clip takes through the
@@ -327,13 +337,14 @@ def _spread_ints(n: int) -> tuple:
     return (_rng(n).integers(info.min, info.max, n, dtype=np.int64, endpoint=True),)
 
 
-def _runs(n: int, nan: float, dtype: type = np.float64) -> tuple:
-    """Build normally distributed float values and the starts of runs of REDUCEAT_RUN elements.
+def _runs(n: int, nan: float, dtype: type = np.float64, run: int = REDUCEAT_RUN) -> tuple:
+    """Build normally distributed float values and the starts of runs of `run` elements.
 
     Args:
         n: Element count.
         nan: Share of the elements that are NaN, all of one bit pattern.
         dtype: np.float64 or np.float32.
+        run: Elements per run, at least 1; the last run may be shorter.
 
     Returns:
         (values, starts), the starts an int64 array beginning at 0.
@@ -341,7 +352,7 @@ def _runs(n: int, nan: float, dtype: type = np.float64) -> tuple:
     rng = _rng(n)
     x = rng.standard_normal(n).astype(dtype)
     x[rng.random(n) < nan] = np.nan
-    return x, np.arange(0, n, REDUCEAT_RUN, dtype=np.int64)
+    return x, np.arange(0, n, run, dtype=np.int64)
 
 
 def _codes(dtype: type, n: int) -> tuple:
@@ -1060,6 +1071,9 @@ TAKEN: tuple[Timed, ...] = (
     Timed("cumsum", "a.cumsum(axis=0)", "float64 matrix", _window, lambda a: a.cumsum(axis=0), "cumsum_rows_f64"),
     Timed("reduceat", "np.fmax.reduceat(x, starts)", f"float64, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
           partial(_runs, nan=REDUCEAT_NAN), np.fmax.reduceat, "fmax_reduce_f64"),
+    Timed("reduceat", "np.fmax.reduceat(x, starts)", f"float64, runs of {REDUCEAT_LONG_RUN:,}, {REDUCEAT_NAN:.0%} NaN",
+          partial(_runs, nan=REDUCEAT_NAN, run=REDUCEAT_LONG_RUN), np.fmax.reduceat, "fmax_reduce_f64",
+          max_n=REDUCEAT_ANY_RUN_MAX_N),
     Timed("reduceat", "np.fmin.reduceat(x, starts)", f"float64, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
           partial(_runs, nan=REDUCEAT_NAN), np.fmin.reduceat, "fmin_reduce_f64"),
     Timed("reduceat", "np.fmax.reduceat(x, starts)", f"float32, runs of {REDUCEAT_RUN}, {REDUCEAT_NAN:.0%} NaN",
@@ -1082,6 +1096,10 @@ TAKEN: tuple[Timed, ...] = (
     Timed("cumsum", "np.cumsum(x)", "float32", partial(_floats, np.float32), np.cumsum, "cumsum_f32", inexact=True),
     Timed("cumsum", "np.cumsum(x)", "float64", partial(_floats, np.float64), np.cumsum, "cumsum_f64", inexact=True),
     Timed("astype", "x.astype(np.float32)", "uint8", _bytes, lambda x: x.astype(np.float32), "cast_u8_f32"),
+    Timed("astype", "x.astype(np.float32)", "float64", partial(_floats, np.float64), lambda x: x.astype(np.float32),
+          "cast_f64_f32", max_n=CAST_F64_F32_MAX_N),
+    Timed("astype", "x.astype(np.int64)", "int16", partial(_ints, np.int16), lambda x: x.astype(np.int64),
+          "cast_i16_i64", max_n=CAST_I16_I64_MAX_N),
     Timed("sum", "np.sum(x)", "uint8", _bytes, np.sum, "sum_u8"),
     Timed("sum", "x.sum()", "uint8", _bytes, lambda x: x.sum(), "sum_u8"),
     Timed("sum", "np.sum(mask)", "bool, half selected", partial(_mask, HALF), np.sum, "sum_u8"),
@@ -1090,6 +1108,8 @@ TAKEN: tuple[Timed, ...] = (
     Timed("sum", "x.sum()", "float32", partial(_floats, np.float32), lambda x: x.sum(), "sum_f32"),
     Timed("sum", "np.sum(x)", "float64", partial(_floats, np.float64), np.sum, "sum_f64"),
     Timed("sum", "x.sum()", "float64", partial(_floats, np.float64), lambda x: x.sum(), "sum_f64"),
+    Timed("sum", "np.sum(x)", "int64", partial(_ints, np.int64), np.sum, "sum_i64", max_n=SUM_I64_MAX_N),
+    Timed("sum", "x.sum()", "int64", partial(_ints, np.int64), lambda x: x.sum(), "sum_i64", max_n=SUM_I64_MAX_N),
     Timed("count_nonzero", "np.count_nonzero(x)", "int64", partial(_ints, np.int64), np.count_nonzero, "count_nonzero_i64"),
     Timed("count_nonzero", "np.count_nonzero(x)", "float64", partial(_ints, np.float64), np.count_nonzero, "count_nonzero_f64"),
     Timed("histogram", "np.histogram(x, 50, (-3.0, 3.0))", "float64", partial(_floats, np.float64), lambda x: np.histogram(x, BINS, RANGE), "histogram_f64"),
@@ -1218,7 +1238,7 @@ LEFT: tuple[Timed, ...] = (
     Timed("compare", "x[::2] < 0.0", "float64, strided", partial(_floats, np.float64),
           lambda x: x[::2] < THRESHOLD, None),
     Timed("astype", "x.astype(np.float64)", "uint8", _bytes, lambda x: x.astype(np.float64), None),
-    Timed("sum", "np.sum(x)", "int64", partial(_ints, np.int64), np.sum, None),
+    Timed("sum", "np.sum(x)", "int32", partial(_ints, np.int32), np.sum, None),
     Timed("sum", "np.sum(x[::2])", "float32, strided", partial(_floats, np.float32), lambda x: np.sum(x[::2]), None),
     Timed("count_nonzero", "np.count_nonzero(x)", "int32", partial(_ints, np.int32), np.count_nonzero, None),
     Timed("cumsum", "np.cumsum(x)", "float64, exact kernels only", partial(_floats, np.float64), np.cumsum, None),

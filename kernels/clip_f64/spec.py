@@ -16,11 +16,16 @@ and times the default pair and `zero_lo`, each on the three kinds of data in
 DISTRIBUTIONS. Negative zeros are among them because a zero lower bound is the one
 case where NumPy's result depends on the sign of a zero element, and a kernel
 that is fast for such a bound has to do something about them.
+
+A NaN element comes out as it went in, bits and all, as NumPy's clip leaves
+it: a payload, a sign and a signalling NaN's quiet bit. The judge tries `x`
+with each (`nan_patterns`). A signalling NaN is what the ARM64 kernels' fast
+paths watch the floating-point status register for.
 """
 import numpy as np
 
 from judge.draws import any_float, float_range
-from judge.spec import In, Kernel, Out, Scalar, ScalarSet, Size
+from judge.spec import NAN_PATTERNS, In, Kernel, Out, Scalar, ScalarSet, Size
 
 LO, HI = -0.5, 0.5
 
@@ -138,8 +143,8 @@ def draw_scalars(rng):
 KERNEL = Kernel(
     name="clip_f64",
     returns="void",
-    args=[In("x", "f64", edges=bounds), Out("out", "f64"), Size("n"), Scalar("lo", "f64", LO),
-          Scalar("hi", "f64", HI)],
+    args=[In("x", "f64", edges=bounds, nan_patterns=NAN_PATTERNS), Out("out", "f64"), Size("n"),
+          Scalar("lo", "f64", LO), Scalar("hi", "f64", HI)],
     oracle=oracle,
     scalar_sets=SCALAR_SETS,
     draw_scalars=draw_scalars,

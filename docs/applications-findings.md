@@ -8,7 +8,7 @@ Five more programs, chosen after this study and run with no kernel written for t
 
 - **After the gaps were served, four of five run 1.27x to 3.5x faster at the size first recorded,** with every result bit for bit the same: `sklearn_metrics` 3.48x, `empyrical_stats` 3.52x, `mlp_train` 2.20x and `trimesh_mesh` 1.27x. `min_char_rnn` gained 3%. At the other size each gains the same or less, except `empyrical_stats`, whose longer series gain more (3.93x). See [The second record](#the-second-record-after-the-gaps-at-two-sizes).
 
-- **On x86-64, on an Intel Core i5-14600KF, the five run 1.02x to 3.73x faster at their larger size,** results identical: `sklearn_metrics` 3.73x, `empyrical_stats` 2.33x, `trimesh_mesh` 1.30x, `mlp_train` 1.29x and `min_char_rnn` 1.02x (1.17x at its small size). Times and counts only: `perf` was not allowed to sample on that machine. See [x86-64](#x86-64-the-five-on-the-intel-core-i5-14600kf).
+- **On x86-64, on an Intel Core i5-14600KF, the five run 1.02x to 3.61x faster at their larger size,** results identical: `sklearn_metrics` 3.61x, `empyrical_stats` 1.96x, `trimesh_mesh` 1.31x, `mlp_train` 1.17x and `min_char_rnn` 1.02x (1.16x at its small size). The profile says why two gain less than on the M1 Pro: `mlp_train`'s plain run is mostly OpenBLAS, with none of the slow in-place update that hotkernels removes on Apple Silicon, and bottleneck is under a third of `empyrical_stats` there against nearly half on the M1 Pro. See [x86-64](#x86-64-the-five-on-the-intel-core-i5-14600kf).
 
 The first record, before that work:
 
@@ -62,28 +62,48 @@ What the two sizes and the quiet machine say:
 
 ## x86-64: the five on the Intel Core i5-14600KF
 
-Intel Core i5-14600KF, Linux, CPython 3.13.15, NumPy 2.5.5, hotkernels at `1b487e5` (`main` after 0.4.0, with the in-place `np.clip` limit of [#198](https://github.com/sofeikov/hotkernels/issues/198)). Taken with `uv run --group apps delivery apps --profile --record --allow-busy` at a load average of 0.70, with no other timing running on the machine. `--allow-busy` because this machine runs no CI: the six GitHub Actions runs unfinished at the time ran on GitHub's runners and the Mac. Seven alternating rounds of each side, the best of each; with `install()` the results were identical on every row, and with `install(inexact=True)` too. The record is [delivery/results/intel-r-core-tm-i5-14600kf-apps.md](../delivery/results/intel-r-core-tm-i5-14600kf-apps.md).
+Intel Core i5-14600KF, Linux 7.0, CPython 3.13.15, NumPy 2.5.5 with OpenBLAS, hotkernels at `e683297` (`main` after 0.4.0). Taken with `uv run --group apps delivery apps --profile --record --allow-busy` at a load average of 0.73, with no GitHub Actions run unfinished and nothing else timing on the machine, the child pinned to CPU 10, a performance core; `--allow-busy` only because this machine runs no CI. Seven alternating rounds of each side, the best of each; with `install()` and with `install(inexact=True)` the results were identical on every row. The record is [delivery/results/intel-r-core-tm-i5-14600kf-apps.md](../delivery/results/intel-r-core-tm-i5-14600kf-apps.md).
 
-**No profile.** `kernel.perf_event_paranoid` is 4 on this machine, which forbids an unprivileged user to sample with `perf`, so the command recorded times and counts only and wrote why into the record. Where the time goes on x86-64, the shares by class that [#205](https://github.com/sofeikov/hotkernels/issues/205) asks for and their comparison with ARM64's, waits for a run after `sudo sysctl kernel.perf_event_paranoid=2` (user space only) or 1 (the kernel too).
+**The profile is of user space only.** At `kernel.perf_event_paranoid` 2 a user who is not root samples `cpu-clock:u`, so the kernel's own time, page faults and `clear_page` above all, is missing from "Memory and system", which here holds only the C library's `memmove` and `memset`. The M1 Pro's `sample` counts the kernel's frames, so that class is not comparable between the two; the others are.
 
 | Application | Size | NumPy | `install()` | Faster by | M1 Pro, the second record |
 |---|---|---|---|---|---|
-| `mlp_train` | small | 42.0 ms | 34.7 ms | 1.21x | 1.24x |
-| `mlp_train` | large | 257.1 ms | 199.9 ms | 1.29x | 2.20x |
-| `min_char_rnn` | small | 200.5 ms | 171.3 ms | 1.17x | 1.03x |
-| `min_char_rnn` | large | 1363.4 ms | 1333.0 ms | 1.02x | 1.00x |
-| `trimesh_mesh` | small | 9.3 ms | 7.3 ms | 1.27x | 1.20x |
-| `trimesh_mesh` | large | 148.7 ms | 114.7 ms | 1.30x | 1.27x |
-| `sklearn_metrics` | small | 52.2 ms | 16.8 ms | 3.11x | 2.52x |
-| `sklearn_metrics` | large | 1053.1 ms | 282.0 ms | 3.73x | 3.48x |
-| `empyrical_stats` | small | 755.9 ms | 326.7 ms | 2.31x | 3.52x |
-| `empyrical_stats` | large | 1024.5 ms | 439.0 ms | 2.33x | 3.93x |
+| `mlp_train` | small | 40.1 ms | 32.3 ms | 1.24x | 1.24x |
+| `mlp_train` | large | 215.6 ms | 184.1 ms | 1.17x | 2.20x |
+| `min_char_rnn` | small | 198.4 ms | 170.9 ms | 1.16x | 1.03x |
+| `min_char_rnn` | large | 1324.5 ms | 1298.1 ms | 1.02x | 1.00x |
+| `trimesh_mesh` | small | 9.0 ms | 7.1 ms | 1.27x | 1.20x |
+| `trimesh_mesh` | large | 143.9 ms | 109.6 ms | 1.31x | 1.27x |
+| `sklearn_metrics` | small | 51.4 ms | 16.2 ms | 3.17x | 2.52x |
+| `sklearn_metrics` | large | 1043.0 ms | 288.8 ms | 3.61x | 3.48x |
+| `empyrical_stats` | small | 722.5 ms | 316.0 ms | 2.29x | 3.52x |
+| `empyrical_stats` | large | 1000.5 ms | 511.7 ms | 1.96x | 3.93x |
 
-The M1 Pro column is from the second record above, at `ccd37d1`, before 0.4.0 added the path for elementwise calls on small arrays and several kernels; so the two columns differ by the package as well as the machine, and the call counts of the two records are not comparable. What the times alone say:
+The M1 Pro column is from the second record above, at `ccd37d1`, before 0.4.0 added the path for elementwise calls on small arrays and several kernels; so the two columns differ by the package as well as the machine.
 
-- **Three of five gain as much on x86-64 or more.** `sklearn_metrics` gains 3.73x on a million predictions (3.48x on the M1 Pro), `trimesh_mesh` 1.30x (1.27x), and `min_char_rnn` 1.17x at its small size, where the M1 Pro record had 1.03x; of the 144,903 calls hotkernels takes in that application, 143,403 are elementwise calls on small arrays, which skip NumPy's call path since 0.4.0, and 1,500 its in-place gradient clip.
-- **`mlp_train` gains 1.29x on the large network, where the M1 Pro gains 2.20x.** On the M1 Pro most of that was the in-place update after Accelerate's multithreaded matrix product, which the binding's in-place loops remove ([gradient-step-findings.md](gradient-step-findings.md)); elsewhere those loops run at NumPy's speed. Whether OpenBLAS leaves the same cost on x86-64, and what the 1.29x is made of, the profile would say.
-- **`empyrical_stats` gains 2.31x to 2.33x, where the M1 Pro gains 3.52x to 3.93x.** Plain NumPy and bottleneck are faster here: 1,024.5 ms against 1,303.5 ms at the large size. Which of the calls make the difference, the profile would say.
+**Two records on this machine disagree on two rows.** A record without the profile, taken the day before at `1b487e5` and a load of 0.70, gave `mlp_train` large 1.29x (257.1 ms and 199.9 ms) and `empyrical_stats` large 2.33x (1,024.5 ms and 439.0 ms). The installed `empyrical_stats` is 510 to 514 ms in every run since, at `e683297` and at `1b487e5` alike, so no change to the package made it slower; what did is not known. The other eight rows' speedups agree within 4%.
+
+Where the time goes, plain NumPy and after `install()`, as shares of the samples of working threads; the M1 Pro's, from the second record, in brackets:
+
+| Application | Size | NumPy, plain | NumPy, installed | hotkernels, installed | BLAS, plain | BLAS, installed | Other compiled code, plain | Python, installed |
+|---|---|---|---|---|---|---|---|---|
+| `mlp_train` | small | 34.3% (60.2%) | 21.5% (40.7%) | 5.9% (0.9%) | 52.2% (16.6%) | 62.2% (29.4%) | 0.0% (0.0%) | 4.8% (2.7%) |
+| `mlp_train` | large | 21.3% (76.0%) | 12.3% (15.3%) | 7.4% (10.7%) | 73.3% (19.1%) | 76.8% (52.6%) | 0.0% (0.0%) | 0.8% (0.7%) |
+| `min_char_rnn` | small | 43.5% (41.8%) | 36.7% (42.0%) | 2.6% (0.8%) | 22.1% (29.0%) | 27.2% (28.4%) | 0.0% (0.0%) | 17.6% (9.1%) |
+| `min_char_rnn` | large | 37.9% (39.0%) | 35.1% (38.0%) | 1.1% (0.5%) | 30.5% (29.5%) | 32.0% (26.3%) | 0.0% (0.0%) | 3.8% (1.5%) |
+| `trimesh_mesh` | small | 66.9% (75.4%) | 58.6% (66.6%) | 5.5% (4.3%) | 0.3% (0.2%) | 0.4% (0.2%) | 0.9% (0.7%) | 18.0% (11.8%) |
+| `trimesh_mesh` | large | 74.3% (76.2%) | 63.9% (71.6%) | 7.0% (5.4%) | 0.4% (0.4%) | 0.2% (1.1%) | 0.5% (0.4%) | 7.9% (6.6%) |
+| `sklearn_metrics` | small | 81.4% (84.9%) | 27.3% (48.5%) | 21.7% (17.3%) | 0.0% (0.0%) | 0.0% (0.0%) | 0.2% (0.3%) | 43.5% (22.3%) |
+| `sklearn_metrics` | large | 94.0% (96.0%) | 44.7% (65.7%) | 42.2% (23.8%) | 0.0% (0.0%) | 0.0% (0.0%) | 0.5% (0.3%) | 4.4% (2.1%) |
+| `empyrical_stats` | small | 51.4% (49.7%) | 33.4% (33.0%) | 43.1% (47.7%) | 0.0% (0.0%) | 0.0% (0.0%) | 30.7% (45.5%) | 18.5% (8.9%) |
+| `empyrical_stats` | large | 64.6% (51.5%) | 39.9% (34.7%) | 53.5% (54.9%) | 0.0% (0.0%) | 0.0% (0.1%) | 27.8% (44.9%) | 3.2% (2.6%) |
+
+The classes hold on x86-64's names: OpenBLAS's `dgemm_kernel_HASWELL` and `dgemv_kernel_4x4` are the BLAS, `libm`'s `__fmax` and `atan2` the maths library, the binding's own loops (`argsort_f64`, `take_any_rows`, `fmax_row`, `nanstd_cols_f64`) hotkernels, and bottleneck's `reduce` module the "Other compiled code"; besides bottleneck, nothing larger than 2% is left in that class in any row. What the shares say:
+
+- **`mlp_train`: OpenBLAS is most of the plain run, and there is no slow update to remove.** On the M1 Pro the plain large network was 76.0% NumPy, 54.6% of it `DOUBLE_subtract`, the in-place update reading `w` after Accelerate's multithreaded product; hotkernels' in-place loops removed it, hence 2.20x. On x86-64 the plain run is 73.3% BLAS (`dgemm_kernel_HASWELL` 68.0%) and the update costs what it should: `DOUBLE_subtract_X86_V3` is 2.3%. What `install()` takes is the masked assignment (`array_assign_boolean_subscript`, 4.0% of the plain run and 10.8% of the small network's), the row gather of each batch (now `take_any_rows`) and the update itself, small shares of a run the BLAS dominates, so 1.17x to 1.24x.
+- **`empyrical_stats`: bottleneck is a smaller share on x86-64, so serving it is worth less.** bottleneck's functions are 27.8% to 30.7% of the plain run here, against 45% on the M1 Pro; NumPy's AVX2 `multiply` and `fmax` loops are most of the rest (22.8% and 22.5% at the large size). After `install()` hotkernels' share is about the same on both machines (43% to 54%), and what is left is NumPy's `divide` and `subtract` (16.1% and 14.9% at the large size), which no kernel takes. Hence 1.96x to 2.29x against 3.52x to 3.93x.
+- **`sklearn_metrics`: hotkernels does more of the work here.** After `install()` it is 42.2% of the large run (23.8% on the M1 Pro), `argsort_f64` (15.1%) and the gather `take_any_rows` (9.2%) above all, and NumPy's share falls from 94.0% to 44.7% (96.0% to 65.7%). At the small size the Python interpreter is 43.5% of the installed run (22.3%): as on the M1 Pro, the cost of the calls stays as the arrays shrink, and here it is the larger share.
+- **`min_char_rnn` and `trimesh_mesh` look alike on both machines.** In `min_char_rnn` the time is NumPy's `DOUBLE_add` (the gradient accumulation `dW += np.dot(...)`, 24.0% at the large size), `memset` (23.3%, the `np.zeros` of each step's gradients and one-hot inputs) and OpenBLAS's `dgemv`; the elementwise calls on small arrays, served since 0.4.0, are what makes the small size 1.16x here. In `trimesh_mesh` NumPy's float64 `binsearch` (10.4% at the large size) is gone after `install()`, and NumPy's AVX2 sort of `uint64` (`argsort_n_vec`, 4.6%), the default kind, is the largest NumPy function left ([#207](https://github.com/sofeikov/hotkernels/issues/207)).
 
 ## Results
 
@@ -259,7 +279,7 @@ empyrical-reloaded 0.7.3: twelve statistics, alpha and beta, cumulative returns,
 ## Limits
 
 - **A busy machine.** The first run started at a load average of 18.5. The speedups come from alternating runs and their medians agree with their minima, so the ratios hold. It was supposed here that functions bound by memory were inflated by the load, `DOUBLE_subtract` in `mlp_train` above all; the second record, at 2.95 with no CI run, found it at 54.6%, so that share was not the load's. The second record is still on a desktop in use, not an idle machine ([#51](https://github.com/sofeikov/hotkernels/issues/51)).
-- **One machine per architecture, and one profile.** On x86-64 NumPy has vector loops it lacks on ARM64. The five have been timed on an x86-64 machine ([x86-64](#x86-64-the-five-on-the-intel-core-i5-14600kf)), but `perf` was not allowed to sample there, so where their time goes has been profiled on the M1 Pro alone ([#205](https://github.com/sofeikov/hotkernels/issues/205)).
+- **One machine per architecture.** On x86-64 NumPy has vector loops it lacks on ARM64. The five have been timed and profiled on one x86-64 machine ([x86-64](#x86-64-the-five-on-the-intel-core-i5-14600kf)), in user space only, so the kernel's time is missing from its "Memory and system".
 - **One size each, in the first record.** It ran `min_char_rnn` and `empyrical_stats` at the small size and the other three at the large. The second record has both sizes of each (see [applications-design.md](applications-design.md#two-sizes)).
 - **Five programs.** They were chosen by field before any was timed, and the list was not changed by the results. They are still five. Dense linear algebra, image processing and pandas-heavy code are represented by one program or by none.
 - **Estimates of what a missing kernel is worth** assume the rest of the program is unchanged and take the kernel's speed from a stand-in measured in Python, not from a kernel.

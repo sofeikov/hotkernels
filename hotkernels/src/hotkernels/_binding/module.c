@@ -53,6 +53,7 @@ const char *const hk_kernel_names[HK_KERNEL_COUNT] = {
     "searchsorted_edges_f64", "searchsorted_edges_f32", "searchsorted_edges_i64",
     "ufunc_lane",
     "nanargmax_f32", "nanargmax_f64", "mean_f64", "flatnonzero_bool", "ix_i64",
+    "sum_i64", "cast_f64_f32", "cast_i16_i64",
 };
 
 // Operation names, in the order of hk_operation.
