@@ -214,6 +214,17 @@ LIMITS: tuple[Limit, ...] = (
                    Mirror(TIMING_PY, "ARGSORT_MIN_N")),
           quotes=(Quote(START_MD, "np.argsort(x, kind"), Quote(DESIGN_MD, "`argsort`, stable"),
                   Quote(PACKAGE_README))),
+    # The default kind's own bound. start.md's row for it says "as for the
+    # stable argsort" and quotes no number of its own.
+    Limit("ARGSORT_DEFAULT_MIN_N",
+          mirrors=(Mirror(ROUTER_JS, "ARGSORT_DEFAULT_MIN_N"), Mirror(CASES_PY, "ARGSORT_DEFAULT_MIN_N"),
+                   Mirror(TIMING_PY, "ARGSORT_DEFAULT_MIN_N")),
+          quotes=(Quote(DESIGN_MD, "`argsort`, stable"), Quote(PACKAGE_README))),
+    # Not a bound on the call but the size of the sample the default kind's
+    # test for ties looks at. The figure states it and the cases are built
+    # around it, so it is checked like a limit.
+    Limit("HK_TIE_SAMPLE",
+          mirrors=(Mirror(ROUTER_JS, "TIE_SAMPLE"), Mirror(CASES_PY, "ARGSORT_TIE_SAMPLE"))),
     Limit("HK_SORT_STABLE_MIN_N",
           mirrors=(Mirror(ROUTER_JS, "SORT_STABLE_MIN_N"), Mirror(CASES_PY, "SORT_STABLE_MIN_N"),
                    Mirror(TIMING_PY, "SORT_STABLE_MIN_N")),
