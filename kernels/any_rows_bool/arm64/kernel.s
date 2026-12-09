@@ -398,10 +398,27 @@ Lgeneric:
     // at the first step that holds a True: its four vectors are or'ed, one
     // `umaxp` halves them to 8 bytes, and those go to a general register to
     // test. The last 64 bytes end at the row's end and overlap the step
-    // before.
+    // before. A row is longer than 64, so its first step needs no test of
+    // the position; a row that ends there, as most rows holding a True do,
+    // stores the 1 in w13 and goes on to the next row without a jump.
     sub     x7, x3, #64                 // where a row's last 64 bytes start
+    mov     w13, #1
 Llong_row:
-    mov     x6, x0
+    ldp     q0, q1, [x0]
+    ldp     q2, q3, [x0, #32]
+    orr     v0.16b, v0.16b, v1.16b
+    orr     v2.16b, v2.16b, v3.16b
+    orr     v0.16b, v0.16b, v2.16b
+    umaxp   v0.16b, v0.16b, v0.16b
+    fmov    x9, d0
+    cbz     x9, Llong_more
+    strb    w13, [x1], #1
+    add     x0, x0, x3
+    subs    x4, x4, #1
+    b.ne    Llong_row
+    b       Ldone
+Llong_more:                             // no True in the first 64 bytes
+    add     x6, x0, #64
     add     x10, x0, x7
 Llong_step:
     cmp     x6, x10

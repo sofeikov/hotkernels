@@ -279,3 +279,18 @@ at 16,777,216.
   prefetches all land past the matrix) and 0.76x to 0.91x at 262,144, where the lines are
   already in the second-level cache. Load average 5 to 5.7.
 - **Kept:** no
+
+## 20. Rows above 128: the first step without a test of the position, its exit falling through
+
+- **Idea:** a row holding a True ended at its first step through a `cmp` and `b.hs` of the
+  position, a `mov` of the position, the step, a `mov w9, #1` and a jump to the store: about 20
+  instructions and two taken branches a row. A row is longer than 128, so its first step is
+  always whole: it is done at the row's start with no test, and a row whose first step holds a
+  True stores a 1 kept in a register and goes on to the next row by falling through. Only a row
+  without one goes on to the loop of steps.
+- **check:** pass
+- **compare:** significantly faster, 1.023x [1.022 – 1.024]; rows of 1,000 sparse 1.13x and
+  dense 1.17x over their tables, 1.36x to 1.47x from 4,096 to 262,144 elements (sparse 254 ns to
+  185 ns at 262,144), level at 1,048,576 where fetching each row's first lines limits it; 1.15x
+  sparse at 16,777,216; all False level. Load average 4.7 to 12.
+- **Kept:** yes
