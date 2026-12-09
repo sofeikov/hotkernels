@@ -294,3 +294,14 @@ at 16,777,216.
   185 ns at 262,144), level at 1,048,576 where fetching each row's first lines limits it; 1.15x
   sparse at 16,777,216; all False level. Load average 4.7 to 12.
 - **Kept:** yes
+
+## 21. Rows above 128: after the first 64 bytes, 128 bytes per step
+
+- **Idea:** attempt 18 without its cost: the first step stays 64 bytes, so a row holding a True
+  still touches the lines it did, and only the steps after it, which all-False rows take, are
+  128 bytes (four `ldp`, seven `orr`), the last 128 ending at the row's end.
+- **check:** pass
+- **compare:** no significant difference, 0.992x [0.985 – 1.000]; all-False rows of 1,000
+  1.06x at 4,096 elements but 0.97x at 262,144 and 1,048,576, sparse 0.95x over its table.
+  Load average 7.6.
+- **Kept:** no
