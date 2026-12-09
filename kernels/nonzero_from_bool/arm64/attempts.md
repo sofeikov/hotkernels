@@ -1,5 +1,7 @@
 # nonzero_from_bool attempts (arm64)
 
+Siblings (see [Families](../../README.md#families)): `nonzero_bool` (the same with a start index). After a kept change, check whether it carries to each.
+
 All judge commands in this run were passed `--unlocked`, because the spec is not on `main` yet. Other sessions were running on the same machine throughout (load average about 57 during `run`).
 
 ## 1. nonzero_bool's kernel, with the first index taken from x3

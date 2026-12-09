@@ -1,5 +1,7 @@
 # argmax_f64 attempts (x86_64)
 
+Siblings (see [Families](../../README.md#families)): `argmin_f64` (the other direction); `argmax_f32` (the other element width). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF, Linux, locked, pinned to one performance core by the judge. This kernel is generated from the same source as `argmax_f32`, whose log has the reasoning, the candidates and what differs from ARM64 for a caller. Here: `vmaxpd`, 32 elements per block, four per vector.
 
 ## 1. Block reduction with one rare branch, then the position from the remembered block

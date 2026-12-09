@@ -1,5 +1,7 @@
 # argmin_f32 attempts (x86_64)
 
+Siblings (see [Families](../../README.md#families)): `argmax_f32` (the other direction); `argmin_f64` (the other element width). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF, Linux, locked, pinned to one performance core by the judge. This kernel is generated from the same source as `argmax_f32`, whose log has the reasoning, the candidates and what differs from ARM64 for a caller. Here: `vminps` and "M is larger than a lane", 64 elements per block.
 
 ## 1. Block reduction with one rare branch, then the position from the remembered block

@@ -1,5 +1,7 @@
 # searchsorted_right_i64 attempts (x86_64)
 
+Siblings (see [Families](../../README.md#families)): `searchsorted_i64` (the other side). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF, Linux, pinned to one performance core by the judge. Every run is `--unlocked`: the spec and the reference came in the same pull request as the kernel and were not on `main` to lock against. This kernel and `searchsorted_i64` are generated from one source and differ in the compare and the conditional move; each attempt was made on both and judged on each. The reasoning and the measurements behind an attempt are in [that kernel's log](../../searchsorted_i64/x86_64/attempts.md), under the same number.
 
 ## 1. Baseline: the left kernel with `<=` for `<`

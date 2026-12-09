@@ -1,5 +1,7 @@
 # clip_f64 attempts (x86_64)
 
+Siblings (see [Families](../../README.md#families)): `clip_f32` (the other element width). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF, Linux, locked, pinned to one performance core by the judge. This kernel is generated from the same source as `clip_f32`, whose log has the reasoning, the candidates, the test outside the judge (3,936 runs for this kernel too, no mismatch) and the question for a person about the caller's constraints. Here: `vmaxpd` and `vminpd`, four elements per vector.
 
 ## 1. `vmaxpd` then `vminpd` with the bound first; aligned stores; loads a block ahead

@@ -1,5 +1,7 @@
 # argmax_f32 attempts (x86_64)
 
+Siblings (see [Families](../../README.md#families)): `argmin_f32` (the other direction); `argmax_f64` (the other element width). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first-level and 2 MB second-level cache per core), Linux, locked, pinned to one performance core by the judge. The four kernels of this family (`argmax` and `argmin`, `float32` and `float64`) are generated from one source and were written together; this log has the reasoning, and the other three have their tables.
 
 **The opponent.** On ARM64 it was a scalar loop in NumPy. Here NumPy has an AVX2 loop: 0.083 ns per `float32` at 1,048,576 and 0.163 ns per `float64`. The compiler does not vectorise `naive.c` (`clang -O3 -march=native`): the comparison and the two early exits stay a scalar chain of 0.77 ns per element. So the column to read is NumPy's.

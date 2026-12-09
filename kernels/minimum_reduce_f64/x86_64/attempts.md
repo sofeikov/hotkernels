@@ -1,5 +1,7 @@
 # minimum_reduce_f64 attempts (x86-64)
 
+Siblings (see [Families](../../README.md#families)): `maximum_reduce_f64` (the other direction). After a kept change, check whether it carries to each.
+
 The kernel is `kernel.s` beside this log, written on the Intel Core i5-14600KF. Entry 1 is the naive C it shipped as before, written on an Apple M1 Pro ([issue 235](https://github.com/sofeikov/hotkernels/issues/235)) without an x86-64 figure.
 
 ## 1. The naive C

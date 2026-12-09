@@ -1,5 +1,7 @@
 # cumsum_f64 attempts (x86_64)
 
+Siblings (see [Families](../../README.md#families)): `cumsum_f32` (the other element width). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first-level and 2 MB second-level cache per core, 24 MB third-level cache shared), Linux, locked, pinned to one performance core by the judge. Read with the `cumsum_i64` log, where the regrouping and its ceiling on this machine were worked out: beyond the first-level cache a plain copy takes 0.115 ns per `float64`, and no running sum can be faster.
 
 What the compiler does with `naive.c` (`clang -O3 -march=native`): the scalar chain, one `vaddsd` per element at two cycles each: 0.38 ns per element from 1,024 to 1,048,576. NumPy takes 1.7 ns per element at 1,048,576.

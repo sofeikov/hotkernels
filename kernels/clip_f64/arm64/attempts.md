@@ -1,5 +1,7 @@
 # clip_f64 attempts (arm64)
 
+Siblings (see [Families](../../README.md#families)): `clip_f32` (the other element width). After a kept change, check whether it carries to each.
+
 The design was worked out on `clip_f32` first; see `kernels/clip_f32/attempts.md` for the experiments behind each step. The entries here are the same steps measured again for float64.
 
 ## 1. Compare and select, 8 elements per iteration, overlapping tail

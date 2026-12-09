@@ -1,5 +1,7 @@
 # searchsorted_f64 attempts (arm64)
 
+Siblings (see [Families](../../README.md#families)): `searchsorted_right_f64` (the other side). After a kept change, check whether it carries to each.
+
 All judge commands in this log were run with `--unlocked` (the spec is not on
 `main` yet), while other agents were timing other kernels on the same machine.
 

@@ -1,5 +1,7 @@
 # nanmax_cols_f64 attempts (arm64)
 
+Siblings (see [Families](../../README.md#families)): `nanmin_cols_f64` (the other direction). After a kept change, check whether it carries to each.
+
 Attempt 1 is the naive C, which shipped on ARM64 until the assembly beside this log ([issue 212](https://github.com/sofeikov/hotkernels/issues/212)). It carries 32 columns at once, a row at a time, which keeps bottleneck's order within each column and lets clang make vector code of the row: three operations per vector (compare, select, and an OR for the "found" flag).
 
 Attempts 2 on are assembly, all on the Apple M1 Pro (macOS), native, with other jobs on the machine: the load average is given with each figure. The kernel is [nanmin_cols_f64's](../../nanmin_cols_f64/arm64/attempts.md) with every comparison reversed, and was tuned there: its log has the attempts that led to it, the rejected ones included. Here the first version and the last were judged again: a fast pass of one `fmaxnm` per vector, and an exact pass (`fcmge` and `bit`, bottleneck's test) for the few results `fmaxnm` cannot give.

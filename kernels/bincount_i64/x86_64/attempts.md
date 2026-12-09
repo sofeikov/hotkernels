@@ -1,5 +1,7 @@
 # bincount_i64 attempts (x86_64)
 
+Siblings (see [Families](../../README.md#families)): `bincount_i16` (the other element type). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first-level and 2 MB second-level cache per core, 24 MB third-level cache shared), Linux, pinned to one performance core by the judge. The runs are `--unlocked`: `spec.py` and `naive.c` are new in the same pull request and not on `main` yet. Neither was changed after the first line of assembly was written. Other judges were running on other cores of the machine at times, so sizes from 1,048,576 elements up are noisier than usual.
 
 This kernel was written straight after `bincount_i16`, whose log beside its `kernel.s` has the reasoning and the dead ends; the attempts here are that kernel's kept ones, redone for 8-byte elements and judged again.

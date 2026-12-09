@@ -1,5 +1,7 @@
 # nanmin_cols_f64 attempts (x86-64)
 
+Siblings (see [Families](../../README.md#families)): `nanmax_cols_f64` (the other direction). After a kept change, check whether it carries to each.
+
 Attempt 1 is the naive C, which shipped on x86-64 until the assembly beside this log ([issue 212](https://github.com/sofeikov/hotkernels/issues/212)). The assembly is [nanmax_cols_f64's](../../nanmax_cols_f64/x86_64/attempts.md) with every comparison reversed: `vminpd` for `vmaxpd`, +inf for -inf, v <= extreme for v >= extreme. The reasoning, the alternatives and their figures are in that log; this one records the reversed kernel's own figures, on the Intel Core i5-14600KF (Linux), native, with other judges running (load average 5 to 11).
 
 ## 1. The naive C: 32 columns at a time, a row at a time

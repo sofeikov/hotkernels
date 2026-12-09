@@ -1,5 +1,7 @@
 # nanmax_cols_f64 attempts (x86-64)
 
+Siblings (see [Families](../../README.md#families)): `nanmin_cols_f64` (the other direction). After a kept change, check whether it carries to each.
+
 Attempt 1 is the naive C, which shipped on x86-64 until the assembly beside this log ([issue 212](https://github.com/sofeikov/hotkernels/issues/212)). Attempts 2 on are assembly, on the Intel Core i5-14600KF (Linux), native, with other judges running on the machine (load average 4 to 11). The idea is the ARM64 kernel's ([arm64/attempts.md](../arm64/attempts.md)): a fast pass of one maximum per vector, and an exact pass for the few results it cannot answer. The instructions are this processor's, and the fast pass has one exception fewer than on ARM64: `vmaxpd` does not quieten a signalling NaN, it returns its second operand.
 
 ## 1. The naive C: 32 columns at a time, a row at a time

@@ -1,5 +1,7 @@
 # clip_f32 attempts (x86_64)
 
+Siblings (see [Families](../../README.md#families)): `clip_f64` (the other element width). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first-level and 2 MB second-level cache per core, 24 MB third-level cache shared), Linux, locked, pinned to one performance core by the judge. `clip_f32` and `clip_f64` are generated from one source and were written together; this log has the reasoning.
 
 **The opponent and the baseline.** NumPy has an AVX2 loop for `clip` here: 0.096 ns per `float32` at 65,536. The compiler vectorises `naive.c` (`clang -O3 -march=native`), but not into the two instructions the design expected: it emits `vminps`, a `vcmpltps` and a `vblendvps` per vector, and `vblendvps` runs once per cycle on this processor. 0.044 ns per element at 1,024, 0.069 at 65,536.
