@@ -7900,9 +7900,9 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax
     [0, n); not runs longer than REDUCEAT_MAX_MEAN_RUN on average above
     REDUCEAT_ANY_RUN_MAX_N elements, each architecture's own; no signalling NaN; and the call is left to NumPy when the array
     holds a negative zero and a result is a zero, or holds NaNs of more than
-    one bit pattern and a result is a NaN; and, on x86-64, when a result of
-    np.maximum or np.minimum is a NaN. The rule is otherwise the same for
-    every ufunc and element type with a kernel.
+    one bit pattern and a result is a NaN; and, on x86-64, when the array of
+    np.maximum or np.minimum holds a NaN of any kind. The rule is otherwise
+    the same for every ufunc and element type with a kernel.
 
     Args:
         x: The array, contiguous float64 or float32, one-dimensional.
@@ -7923,14 +7923,15 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax
     nan = (bits & unsigned(magnitude)) > unsigned(infinity)
     if (nan & ((bits & unsigned(quiet)) == 0)).any():
         return False
+    # On x86-64 NumPy's np.maximum and np.minimum give a NaN of their own, so
+    # their call is left to NumPy there at the first NaN the binding reads,
+    # and every element is read (reduceat_declines_nan).
+    if platform.machine() in X86_64_MACHINES and ufunc in (np.maximum, np.minimum) and nan.any():
+        return False
     # The values of the results do not depend on which bits a run returns,
     # so NumPy's own call says which are zeros and NaNs.
     result = ufunc.reduceat(x, starts)
     if (bits == unsigned(sign)).any() and (result == 0).any():
-        return False
-    # On x86-64 NumPy's np.maximum and np.minimum give a NaN of their own,
-    # so a NaN result of theirs is left to NumPy there (any_nan_f64).
-    if platform.machine() in X86_64_MACHINES and ufunc in (np.maximum, np.minimum) and np.isnan(result).any():
         return False
     return not (len(np.unique(bits[nan])) > 1 and np.isnan(result).any())
 
@@ -8168,8 +8169,73 @@ def _reduceat_layout_cases() -> Iterator[Case]:
                              partial(starts, 0), expect=None)
 
 
+# The ufuncs and element types whose loop the binding replaces on some
+# architecture (hook_loop.c), so that their reduceat passes the runs to
+# NumPy's own loop (try_reduceat_loop), uncounted. np.arctan2 is hooked on
+# ARM64 only, and is NumPy's own reduceat elsewhere; the cases are the same.
+_REDUCEAT_LOOP_UFUNCS: tuple[tuple[np.ufunc, str], ...] = (
+    (np.add, "f64"), (np.subtract, "f64"), (np.add, "f32"), (np.subtract, "f32"),
+    (np.multiply, "f64"), (np.divide, "f64"), (np.remainder, "f64"), (np.arctan2, "f64"),
+)
+
+
+# The starts the value classes are tried with for those ufuncs: runs of 16,
+# and starts that go back, which make runs of one element. Every kind of
+# starts is tried on random values.
+_REDUCEAT_LOOP_STARTS: tuple[tuple[str, Callable[[int], object]], ...] = (
+    ("runs of 16", partial(_regular_starts, _REDUCEAT_RUN)),
+    ("decreasing", _decreasing_starts),
+)
+
+
+def _with_zeros(dtype: str, n: int) -> np.ndarray:
+    """Return random values of `dtype` with every third element a zero, of either sign, so that a division by them raises."""
+    x = values(dtype, n).copy()
+    x[::3] = 0.0
+    x[1::6] = -0.0
+    return x
+
+
+def _reduceat_raising(ufunc: np.ufunc, x: np.ndarray, starts: np.ndarray) -> np.ndarray:
+    """Return `ufunc.reduceat(x, starts)` with every floating-point exception NumPy reports raised as an error."""
+    with np.errstate(all="raise"):
+        return ufunc.reduceat(x, starts)
+
+
+def _reduceat_loop_cases() -> Iterator[Case]:
+    """Yield the cases of the ufuncs whose reduceat runs NumPy's own loop through the binding, each uncounted.
+
+    Every value class at a few sizes on runs of 16 and on starts that go
+    back, which puts NaNs, infinities and zeros in runs and so raises the
+    flags NumPy warns of; random values with every kind of starts; zeros of both signs, which a division or a remainder by them makes
+    raise divide by zero or invalid, with NumPy's warnings and, under
+    np.errstate(all="raise"), its errors; a misaligned array, which NumPy
+    copies before its loop; and the starts NumPy refuses.
+    """
+    for ufunc, dtype in _REDUCEAT_LOOP_UFUNCS:
+        name = f"np.{ufunc.__name__}.reduceat(x, s) {dtype}"
+        for n, _, label, maker in value_arrays(dtype, FEW_SIZES):
+            for text, starts in _REDUCEAT_LOOP_STARTS:
+                yield _reduceat_case(f"{name} {label} s={text}", maker, partial(starts, n), expect=None, ufunc=ufunc)
+        for n in FEW_SIZES:
+            regular = partial(_regular_starts, _REDUCEAT_RUN, n)
+            for text, starts in _REDUCEAT_STARTS:
+                yield _reduceat_case(f"{name} n={n} s={text}", partial(values, dtype, n), partial(starts, n),
+                                     expect=None, ufunc=ufunc)
+            zeros = partial(_with_zeros, dtype, n)
+            yield _reduceat_case(f"{name} n={n} x=zeros of both signs s=runs of 16", zeros, regular,
+                                 expect=None, ufunc=ufunc)
+            yield _reduceat_case(f"{name} n={n} x=zeros of both signs s=runs of 16 errstate=raise", zeros, regular,
+                                 partial(_reduceat_raising, ufunc), expect=None, ufunc=ufunc)
+            yield _reduceat_case(f"{name} n={n} x layout=misaligned s=runs of 16",
+                                 partial(_variant_of, dtype, n, _MISALIGNED, "x"), regular, expect=None, ufunc=ufunc)
+            for text, starts in _REDUCEAT_FOREIGN_STARTS:
+                yield _reduceat_case(f"{name} n={n} s={text}", partial(values, dtype, n), partial(starts, n),
+                                     expect=None, ufunc=ufunc)
+
+
 def reduceat_cases() -> Iterator[Case]:
-    """Yield the cases of `np.fmax.reduceat`, `np.fmin.reduceat`, `np.maximum.reduceat` and `np.minimum.reduceat`.
+    """Yield the cases of `np.fmax.reduceat`, `np.fmin.reduceat`, `np.maximum.reduceat`, `np.minimum.reduceat` and the ufuncs whose loop is hooked.
 
     A kernel takes a plain one-dimensional array of its element type (float64
     for all four ufuncs, float32 for np.fmax and np.fmin) and plain
@@ -8197,6 +8263,7 @@ def reduceat_cases() -> Iterator[Case]:
                                  nan_some, partial(_regular_starts, _REDUCEAT_RUN, n),
                                  partial(_invalid_flag_after, ufunc.reduceat), ufunc=ufunc)
     yield from _reduceat_guard_cases()
+    yield from _reduceat_loop_cases()
     yield from _reduceat_long_run_cases()
     yield from _reduceat_layout_cases()
 

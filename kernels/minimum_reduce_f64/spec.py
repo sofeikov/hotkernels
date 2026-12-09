@@ -27,10 +27,11 @@ every other call to NumPy (the guards of the reduceat hook in
   leftovers after it: with NumPy 2.5.5's AVX2 loop, the default NaN when one
   of x[0] and the next 4 * ((n - 1) // 4) elements is a NaN (n at least 2).
   Its loop for AVX-512 machines reads eight lanes, so the line moves with the
-  machine. The binding sends every call whose result holds a NaN to NumPy on
-  x86-64 (`any_nan_f64` in `hotkernels/src/hotkernels/_binding/hook_method.c`),
-  so the kernel's NaN bits never reach a caller there, and on the default NaN
-  every rule gives the same bits.
+  machine. The binding sends every call whose array holds a NaN to NumPy on
+  x86-64 (`reduceat_declines_nan` in
+  `hotkernels/src/hotkernels/_binding/hook_method.c`), so the kernel's NaN
+  bits never reach a caller there, and on the default NaN every rule gives the
+  same bits.
 
 `x` is passed through `_domain` before every call the judge checks, which
 makes every `-0.0` a `+0.0` when the minimum is a zero, and on x86-64 every NaN

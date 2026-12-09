@@ -34,6 +34,12 @@
 // two elements at a time, and raises the same floating-point flags. It is
 // exact only beside that library, so install() compares the two on the
 // machine before it keeps the hook (hooks.py, docs/atan2-design.md).
+//
+// A replaced loop costs about 0.6 ns on every call it passes on to NumPy's,
+// which only ufunc.reduceat notices: it calls the loop once per run. So the
+// reduceat method hook asks hk_replaced_loop for NumPy's own loop of a ufunc
+// whose loop is replaced here, and calls it directly (hook_method.c,
+// try_reduceat_loop; issue 471).
 #include "binding.h"
 
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -69,6 +75,15 @@ typedef struct {
     PyUFuncGenericFunction wrapper;
     // NumPy's own loop, kept while the hook is applied.
     PyUFuncGenericFunction original;
+    // The ufunc, a reference held while the hook is applied and NULL
+    // otherwise: what hk_replaced_loop matches a ufunc against.
+    PyObject *object;
+    // Which of the ufunc's loops this is: the index of its signature in
+    // `types`, and of the loop in `functions` and of its data in `data`.
+    int slot;
+    // The data NumPy passes the loop, the ufunc's data[slot]: NULL for most
+    // loops, and the C function a generic loop such as PyUFunc_dd_d calls.
+    void *data;
 } hk_loop;
 
 // Indices of the loops in `loops`.
@@ -908,18 +923,51 @@ static int swap_loop(int index, PyUFuncGenericFunction replacement, PyUFuncGener
     return 0;
 }
 
-// Point the loop at the binding. See hk_hook.apply.
+// The index of entry `index`'s signature among the loops of `ufunc`, as
+// PyUFunc_ReplaceLoopBySignature finds it: `types` holds `nargs` type
+// numbers per loop, inputs then outputs. Returns -1 when there is none.
+static int find_slot(PyUFuncObject *ufunc, int index) {
+    const hk_loop *loop = &loops[index];
+    if (ufunc->nargs != loop->operands) return -1;
+    for (int i = 0; i < ufunc->ntypes; i++) {
+        const char *types = ufunc->types + (size_t)i * (size_t)ufunc->nargs;
+        bool same = types[loop->operands - 1] == loop->out_type_num;
+        for (int j = 0; j < loop->operands - 1; j++) same = same && types[j] == loop->type_num;
+        if (same) return i;
+    }
+    return -1;
+}
+
+// Point the loop at the binding. See hk_hook.apply. The ufunc and the loop's
+// slot and data are kept for hk_replaced_loop; a loop whose slot is not
+// found is still replaced, and hk_replaced_loop never names it.
 static int loop_apply(int index) {
-    if (loops[index].wrapper == NULL) {
-        PyErr_Format(PyExc_RuntimeError, "the %s loop is not built for this architecture", loops[index].ufunc);
+    hk_loop *loop = &loops[index];
+    if (loop->wrapper == NULL) {
+        PyErr_Format(PyExc_RuntimeError, "the %s loop is not built for this architecture", loop->ufunc);
         return -1;
     }
-    return swap_loop(index, loops[index].wrapper, &loops[index].original);
+    if (swap_loop(index, loop->wrapper, &loop->original) != 0) return -1;
+    PyObject *ufunc = get_ufunc(loop->ufunc);
+    if (ufunc == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    const int slot = find_slot((PyUFuncObject *)ufunc, index);
+    if (slot < 0) {
+        Py_DECREF(ufunc);
+        return 0;
+    }
+    loop->slot = slot;
+    loop->data = ((PyUFuncObject *)ufunc)->data[slot];
+    loop->object = ufunc;
+    return 0;
 }
 
 // Put NumPy's loop back. See hk_hook.remove. If something else replaced the
 // loop after the binding did, its loop is put back and left in place.
 static int loop_remove(int index) {
+    Py_CLEAR(loops[index].object);
     PyUFuncGenericFunction found = NULL, ignored = NULL;
     if (swap_loop(index, loops[index].original, &found) != 0) {
         PyErr_Clear();
@@ -928,6 +976,22 @@ static int loop_remove(int index) {
     if (found == loops[index].wrapper) return 1;
     if (swap_loop(index, found, &ignored) != 0) PyErr_Clear();
     return 0;
+}
+
+// See binding.h. The binding's loop must still be the ufunc's: a loop that
+// something else put in its place after the binding's is not passed over.
+bool hk_replaced_loop(PyObject *ufunc, int type_num, PyUFuncGenericFunction *loop, void **data) {
+    for (int i = 0; i < LOOP_COUNT; i++) {
+        const hk_loop *entry = &loops[i];
+        if (entry->object != ufunc || entry->operands != BINARY_OPERANDS || entry->type_num != type_num ||
+            entry->out_type_num != type_num)
+            continue;
+        if (((PyUFuncObject *)ufunc)->functions[entry->slot] != entry->wrapper) return false;
+        *loop = entry->original;
+        *data = entry->data;
+        return true;
+    }
+    return false;
 }
 
 hk_hook hk_loop_hooks[] = {

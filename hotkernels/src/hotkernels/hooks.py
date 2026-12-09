@@ -1225,9 +1225,10 @@ def _reduceat(ufunc: np.ufunc, dtype: type) -> np.ndarray:
     """
     values = _running_max_probe()
     propagating = ufunc in (np.maximum, np.minimum)
-    # On x86-64 the binding leaves a NaN result of np.maximum and np.minimum
-    # to NumPy, whose NaN there is its own (any_nan_f64 in hook_method.c), so
-    # a NaN in their probe would be a call the kernel must not take.
+    # On x86-64 the binding leaves np.maximum and np.minimum on an array with
+    # a NaN to NumPy, whose NaN there is its own (reduceat_declines_nan in
+    # hook_method.c), so a NaN in their probe would be a call the kernel must
+    # not take.
     if not (propagating and platform.machine() in X86_64_MACHINES):
         stride = PROBE_PROPAGATING_NAN_STRIDE if propagating else PROBE_STRIDE
         for i in range(stride, PROBE_N, stride):

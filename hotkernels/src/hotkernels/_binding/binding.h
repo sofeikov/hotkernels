@@ -1176,6 +1176,15 @@ typedef struct {
     bool applied;
 } hk_hook;
 
+// NumPy's own loop of the binary ufunc `ufunc` for two operands of NumPy type
+// `type_num` and a result of the same type, and the data NumPy passes it,
+// when the binding's loop hook has replaced that loop and is still in place:
+// np.add and np.subtract on float64 and float32, np.multiply, np.divide and
+// np.remainder on float64, and np.arctan2 on float64 on ARM64, where each is
+// hooked. Returns false, with nothing set, otherwise. Called with the
+// interpreter lock held. In hook_loop.c.
+bool hk_replaced_loop(PyObject *ufunc, int type_num, PyUFuncGenericFunction *loop, void **data);
+
 // The hooks of each kind, each array ended by an entry with a NULL name.
 extern hk_hook hk_slot_hooks[];
 extern hk_hook hk_loop_hooks[];

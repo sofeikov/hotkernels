@@ -2049,14 +2049,45 @@ static HK_NOINLINE PyObject *try_cumsum_rows(PyObject *self, PyObject *args, PyO
 // element array was 0.6x of NumPy (Intel Core i5-14600KF).
 #define REDUCEAT_CHECK_BLOCK 2048
 
+// Elements read at a time by has_nan_early: a multiple of the vector width
+// on both architectures, small enough that data with a NaN among its first
+// elements is left to NumPy after a few of them are read, and large enough
+// that the test after each group costs little beside the group.
+#define REDUCEAT_NAN_STEP 64
+
+// True when one of the `n` doubles at `x` is a NaN, n at most
+// REDUCEAT_NAN_STEP. The mask of each comparison is as wide as an element and
+// OR-ed into one word, as in hk_has_signalling_nan, so that the compiler
+// makes vector code of the loop; a bool OR-ed instead was not, and took
+// 0.3 ns per element (Intel Core i5-14600KF).
+static inline HK_TARGET_KERNEL_LEVEL bool group_has_nan(const hk_any_f64 *x, size_t n) {
+    uint64_t nan = 0;
+    for (size_t i = 0; i < n; i++) nan |= x[i] != x[i] ? ~0ULL : 0;
+    return nan != 0;
+}
+
+// True when any of the `n` doubles at `x` is a NaN, read REDUCEAT_NAN_STEP at
+// a time and stopping after the first group that holds one. Compiled for the
+// kernels' level, as hk_has_signalling_nan is, so that the comparisons are
+// four elements wide on x86-64.
+static HK_TARGET_KERNEL_LEVEL bool has_nan_early(const hk_any_f64 *x, size_t n) {
+    size_t i = 0;
+    for (; i + REDUCEAT_NAN_STEP <= n; i += REDUCEAT_NAN_STEP) {
+        if (group_has_nan(x + i, REDUCEAT_NAN_STEP)) return true;
+    }
+    return group_has_nan(x + i, n - i);
+}
+
 // Read `x` for signalling NaNs from `*checked`, up to which it has been read,
 // to at least `upto`, which is above it: a block of REDUCEAT_CHECK_BLOCK
-// elements, or more if `upto` is further, and never past `n`. Returns false
-// when a signalling NaN was found, and advances `*checked` otherwise.
-static bool check_ahead(const hk_any_f64 *x, uint64_t n, uint64_t upto, uint64_t *checked) {
+// elements, or more if `upto` is further, and never past `n`. With
+// `any_nan`, NaNs of every kind are looked for instead. Returns false when
+// one was found, and advances `*checked` otherwise.
+static bool check_ahead(const hk_any_f64 *x, uint64_t n, uint64_t upto, uint64_t *checked, bool any_nan) {
     uint64_t to = upto - *checked < REDUCEAT_CHECK_BLOCK ? *checked + REDUCEAT_CHECK_BLOCK : upto;
     if (to > n) to = n;
-    if (hk_has_signalling_nan(x + *checked, (size_t)(to - *checked))) HK_DECLINE(false);
+    const size_t count = (size_t)(to - *checked);
+    if (any_nan ? has_nan_early(x + *checked, count) : hk_has_signalling_nan(x + *checked, count)) HK_DECLINE(false);
     *checked = to;
     return true;
 }
@@ -2087,14 +2118,20 @@ typedef double (*reduce_f64_kernel)(const double *x, size_t n);
 // answers one with a quiet NaN, where the kernel would skip it, and which
 // NaN np.maximum returns for one depends on NumPy's build.
 //
+// With `any_nan`, a NaN of any kind sends the call to NumPy, as soon as the
+// block that holds it is read: for np.maximum and np.minimum on x86-64, whose
+// NaN results are NumPy's there (try_reduceat). Every element of `x` is in
+// some block, so a call that keeps its results had no NaN anywhere.
+// `checked` elements from the start have been read already, for whatever
+// the call looks for (try_reduceat), and are not read again.
+//
 // Returns false at the first index outside [0, n), whose call is NumPy's (it
-// raises IndexError), and when `x` holds a signalling NaN. Inside the loop
-// the only call besides the kernel is the check, once per block of
-// elements. The loop runs once per run of perhaps 16 elements, where the
-// kernel takes about 1.5 ns.
+// raises IndexError), and when `x` holds a signalling NaN, or with `any_nan`
+// any NaN. Inside the loop the only call besides the kernel is the check,
+// once per block of elements. The loop runs once per run of perhaps 16
+// elements, where the kernel takes about 1.5 ns.
 static bool runs_f64(reduce_f64_kernel reduce, const hk_any_f64 *x, uint64_t n, const hk_any_intp *indices, size_t m,
-                     double *out) {
-    uint64_t checked = 0;
+                     double *out, bool any_nan, uint64_t checked) {
     uint64_t start = (uint64_t)indices[0];
     if (start >= n) HK_DECLINE(false);
     for (size_t i = 0; i + 1 < m; i++) {
@@ -2102,11 +2139,11 @@ static bool runs_f64(reduce_f64_kernel reduce, const hk_any_f64 *x, uint64_t n, 
         if (end >= n) HK_DECLINE(false);
         // One past the last element the run reads.
         const uint64_t last = end > start + 1 ? end : start + 1;
-        if (last > checked && !check_ahead(x, n, last, &checked)) HK_DECLINE(false);
+        if (last > checked && !check_ahead(x, n, last, &checked, any_nan)) HK_DECLINE(false);
         out[i] = end > start + 1 ? reduce((const double *)(x + start), (size_t)(end - start)) : x[start];
         start = end;
     }
-    if (n > checked && !check_ahead(x, n, n, &checked)) HK_DECLINE(false);
+    if (n > checked && !check_ahead(x, n, n, &checked, any_nan)) HK_DECLINE(false);
     out[m - 1] = n > start + 1 ? reduce((const double *)(x + start), (size_t)(n - start)) : x[start];
     return true;
 }
@@ -2303,19 +2340,26 @@ static bool runs_ambiguous_f32(const hk_any_f32 *x, size_t n, const float *out, 
     return (zero && has_negative_zero_f32(x, n)) || (nan && nans_are_mixed_f32(x, n));
 }
 
-// True when one of the `m` results at `out` is NaN. On x86-64, NumPy's
+// True when np.maximum.reduceat or np.minimum.reduceat, `kernel` being
+// their kernel, is NumPy's for any NaN in the array. On x86-64, NumPy's
 // np.maximum and np.minimum give a NaN of their own, 0x7ff8000000000000, for
 // a run with a NaN among the elements their vector loop reads, and the first
 // NaN's bits for one among the leftovers after it: with NumPy 2.5.5's AVX2
 // loop, x[0] and the next 4 * ((n - 1) // 4) elements are read by the vector
 // loop, and its AVX-512 loop has eight lanes (docs/nan-patterns-design.md,
 // "Results on x86-64"). The kernels return the first NaN's bits, as the ARM64
-// build of NumPy does. There a NaN result sends the call to NumPy, and the
-// specs of the two kernels hold only the default NaN on x86-64.
-static bool any_nan_f64(const double *out, size_t m) {
-    bool nan = false;
-    for (size_t i = 0; i < m; i++) nan |= out[i] != out[i];
-    return nan;
+// build of NumPy does, and the specs of the two kernels hold only the default
+// NaN on x86-64. A NaN in the array sends the call to NumPy as soon as it is
+// read (runs_f64): sending it after the runs, at a NaN result, did the work
+// twice, and with 5% NaN made the calls 0.32x to 0.90x of NumPy's speed
+// (issue 470, Intel Core i5-14600KF).
+static bool reduceat_declines_nan(hk_kernel kernel) {
+#if defined(__x86_64__)
+    return kernel == HK_MAXIMUM_REDUCE_F64 || kernel == HK_MINIMUM_REDUCE_F64;
+#else
+    (void)kernel;
+    return false;
+#endif
 }
 
 // `ufunc` is one of np.fmax, np.fmin, np.maximum and np.minimum: the kernel
@@ -2365,8 +2409,7 @@ static hk_kernel reduceat_kernel(PyObject *ufunc, PyObject *array) {
 // at 1,048,576, and runs of 4,096 0.67x. The slowest were np.maximum and
 // np.minimum without NaN, whose AVX2 loop in NumPy is the fastest; float32 and
 // data with NaN gained more. np.maximum and np.minimum on data with NaN are
-// not helped by this bound: a NaN result of theirs is NumPy's on x86-64
-// whatever the runs (any_nan_f64).
+// NumPy's on x86-64 whatever the runs (reduceat_declines_nan).
 #define REDUCEAT_ANY_RUN_MAX_N 4096
 #define REDUCEAT_MAX_MEAN_RUN 128
 #endif
@@ -2400,11 +2443,11 @@ static reduce_f64_kernel reduce_f64_of(hk_kernel kernel) {
 // is read (reduceat_runs_too_long): NumPy answers it faster.
 //
 // Three guards, all of which send the whole call to NumPy: a signalling NaN
-// anywhere in `x`, looked for as the runs go (runs_f64, runs_f32); and, after
-// the runs, a zero result when `x` holds a negative zero, and a NaN result
-// when its NaNs are of more than one pattern (runs_ambiguous_f64,
-// runs_ambiguous_f32); and on x86-64 a NaN result of np.maximum or np.minimum
-// (any_nan_f64). A kernel's vmaxpd sets the invalid-operation flag for
+// anywhere in `x`, looked for as the runs go (runs_f64, runs_f32), and on
+// x86-64 any NaN for np.maximum and np.minimum (reduceat_declines_nan); and,
+// after the runs, a zero result when `x` holds a negative zero, and a NaN
+// result when its NaNs are of more than one pattern (runs_ambiguous_f64,
+// runs_ambiguous_f32). A kernel's vmaxpd sets the invalid-operation flag for
 // every NaN operand, quiet ones included, and NumPy's own loop leaves no flag
 // behind, so the flags are cleared after the kernel (hk_clear_float_flags),
 // as after the clip kernels.
@@ -2428,6 +2471,12 @@ static HK_NOINLINE PyObject *try_reduceat(PyObject *ufunc, PyObject *const *args
     npy_intp m = PyArray_SIZE(indices);
     if (n < 1 || m < 1) HK_DECLINE(NULL);
     if (reduceat_runs_too_long(n, m)) HK_DECLINE(NULL);
+    // For np.maximum and np.minimum on x86-64, the first block is read for
+    // NaNs before the result is allocated, so that data with a NaN early,
+    // the usual kind, goes to NumPy for the cost of reading a few elements.
+    const bool any_nan = reduceat_declines_nan(kernel);
+    const uint64_t prechecked = any_nan ? (uint64_t)(n < REDUCEAT_CHECK_BLOCK ? n : REDUCEAT_CHECK_BLOCK) : 0;
+    if (any_nan && has_nan_early(PyArray_DATA(x), (size_t)prechecked)) HK_DECLINE(NULL);
     PyObject *result = PyArray_SimpleNew(1, &m, PyArray_TYPE(x));
     if (result == NULL) {
         PyErr_Clear();
@@ -2447,14 +2496,9 @@ static HK_NOINLINE PyObject *try_reduceat(PyObject *ufunc, PyObject *const *args
             taken = taken && !runs_ambiguous_f32(data, (size_t)n, out, (size_t)m);
         } else {
             const hk_any_f64 *data = PyArray_DATA(x);
-            taken = runs_f64(reduce_f64_of(kernel), data, (uint64_t)n, starts, (size_t)m, out);
+            taken = runs_f64(reduce_f64_of(kernel), data, (uint64_t)n, starts, (size_t)m, out, any_nan, prechecked);
             hk_clear_float_flags();
             taken = taken && !runs_ambiguous_f64(data, (size_t)n, out, (size_t)m);
-#if defined(__x86_64__)
-            if (kernel == HK_MAXIMUM_REDUCE_F64 || kernel == HK_MINIMUM_REDUCE_F64) {
-                taken = taken && !any_nan_f64(out, (size_t)m);
-            }
-#endif
         }
         HK_END_NOGIL
     }
@@ -2466,15 +2510,124 @@ static HK_NOINLINE PyObject *try_reduceat(PyObject *ufunc, PyObject *const *args
     return result;
 }
 
-// Every ufunc's reduceat arrives here. Any ufunc but np.fmax, np.fmin,
-// np.maximum and np.minimum goes straight on after four pointer comparisons,
-// uncounted: no kernel serves it. A call to one of the four that is not
-// taken is counted.
+// Every run of ufunc.reduceat(x, indices) by NumPy's own loop `loop` of the
+// ufunc, `data` its data, into `out`, one element of `size` bytes per index:
+// what NumPy's PyUFunc_Reduceat does for a one-dimensional aligned array and
+// no `out` (NumPy 2.5.5, numpy/_core/src/umath/ufunc_object.c). For run i,
+// ending at indices[i + 1] or at n for the last, the run's first element is
+// copied into out[i], and when the run has two or more elements the loop is
+// called once on the rest, with out[i] as its first input and its output,
+// stepping by zero: the loop's reduction, NumPy's own arithmetic in NumPy's
+// order. The indices are read and tested once each, as in runs_f64.
+//
+// Returns false at the first index outside [0, n), whose call is NumPy's (it
+// raises IndexError).
+static bool runs_by_loop(PyUFuncGenericFunction loop, void *data, const char *x, uint64_t n, npy_intp size,
+                         const hk_any_intp *indices, size_t m, char *out) {
+    // The steps of the loop's operands: the accumulator, the elements, the
+    // accumulator again.
+    npy_intp steps[3] = {0, size, 0};
+    uint64_t start = (uint64_t)indices[0];
+    if (start >= n) HK_DECLINE(false);
+    for (size_t i = 0; i < m; i++) {
+        const uint64_t end = i + 1 < m ? (uint64_t)indices[i + 1] : n;
+        if (i + 1 < m && end >= n) HK_DECLINE(false);
+        char *accumulator = out + (size_t)i * (size_t)size;
+        const char *first = x + (size_t)start * (size_t)size;
+        memcpy(accumulator, first, (size_t)size);
+        if (end > start + 1) {
+            char *operands[3] = {accumulator, (char *)(first + size), accumulator};
+            npy_intp count = (npy_intp)(end - start - 1);
+            loop(operands, &count, steps, data);
+        }
+        start = end;
+    }
+    return true;
+}
+
+// ufunc.reduceat(x, indices) for a ufunc whose loop for x's element type the
+// binding has replaced with an in-place loop of its own (hook_loop.c,
+// hk_replaced_loop): np.add.reduceat and the rest on float64. NumPy's
+// reduceat calls the loop once per run, and through the binding's loop each
+// call cost about 0.6 ns more, which made np.add.reduceat on float64 runs of
+// 16 7% to 9% slower than without hotkernels from 4,096 elements (issue 471,
+// Intel Core i5-14600KF). Here the runs are passed to NumPy's own loop
+// directly (runs_by_loop), which gives NumPy's bits, and the call is not
+// counted: no kernel serves it.
+//
+// The call is the one try_reduceat takes, on a one-dimensional contiguous
+// array that is also aligned, as NumPy's own loops expect: `indices` a
+// one-dimensional contiguous array of np.intp, `axis` the first, `dtype` and
+// `out` absent or None. A call whose loop raised a floating-point exception
+// NumPy reports (invalid operation, divide by zero, overflow, underflow) is
+// NumPy's to make again, so that it warns or raises as np.errstate says. The
+// flags are cleared before the runs, as NumPy clears them, and read with
+// fetestexcept, which on x86-64 reads the x87 status too: a loop may call
+// the C library, as np.remainder's calls fmod.
+static HK_NOINLINE PyObject *try_reduceat_loop(PyObject *ufunc, PyObject *const *args, Py_ssize_t nargs,
+                                               PyObject *kwnames) {
+    enum { ARRAY, INDICES, AXIS, DTYPE, OUT, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"array", "indices", "axis", "dtype", "out"};
+    PyUFuncGenericFunction loop = NULL;
+    void *data = NULL;
+    // The array is nearly always the first positional argument, and most
+    // calls are decided by it before the arguments are matched.
+    if (nargs >= 1 && (!hk_is_plain_array(args[0]) ||
+                       !hk_replaced_loop(ufunc, PyArray_TYPE((PyArrayObject *)args[0]), &loop, &data))) {
+        HK_DECLINE(NULL);
+    }
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) HK_DECLINE(NULL);
+    if (bound[ARRAY] == NULL || bound[INDICES] == NULL || !hk_is_plain_array(bound[ARRAY])) HK_DECLINE(NULL);
+    PyArrayObject *x = (PyArrayObject *)bound[ARRAY];
+    const int type_num = PyArray_TYPE(x);
+    if (!hk_replaced_loop(ufunc, type_num, &loop, &data)) HK_DECLINE(NULL);
+    if (!hk_is_flat_1d(bound[ARRAY], type_num) || !PyArray_ISALIGNED(x) ||
+        !hk_is_flat_1d(bound[INDICES], NPY_INTP) || !accumulate_axis_is_first(bound[AXIS]) ||
+        !hk_is_absent(bound[DTYPE]) || !hk_is_absent(bound[OUT])) {
+        HK_DECLINE(NULL);
+    }
+    PyArrayObject *indices = (PyArrayObject *)bound[INDICES];
+    const npy_intp n = PyArray_SIZE(x);
+    npy_intp m = PyArray_SIZE(indices);
+    if (n < 1 || m < 1) HK_DECLINE(NULL);
+    PyObject *result = PyArray_SimpleNew(1, &m, type_num);
+    if (result == NULL) {
+        PyErr_Clear();
+        HK_DECLINE(NULL);
+    }
+    bool taken = false;
+    {
+        HK_BEGIN_NOGIL(n)
+        hk_clear_reported_float_flags();
+        taken = runs_by_loop(loop, data, PyArray_DATA(x), (uint64_t)n, PyArray_ITEMSIZE(x),
+                             PyArray_DATA(indices), (size_t)m, PyArray_DATA((PyArrayObject *)result));
+        if (fetestexcept(HK_REPORTED_EXCEPTIONS) != 0) {
+            feclearexcept(HK_REPORTED_EXCEPTIONS);
+            taken = false;
+        }
+        HK_END_NOGIL
+    }
+    if (!taken) {
+        Py_DECREF(result);
+        HK_DECLINE(NULL);
+    }
+    return result;
+}
+
+// Every ufunc's reduceat arrives here. np.fmax, np.fmin, np.maximum and
+// np.minimum go to their kernels (try_reduceat), and a call to one of them
+// that is not taken is counted. A ufunc whose loop the binding has replaced
+// has its runs passed to NumPy's own loop (try_reduceat_loop), uncounted.
+// Any other ufunc goes straight on, uncounted: no kernel serves it.
 static PyObject *method_reduceat(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     if (self == fmax_ufunc || self == fmin_ufunc || self == maximum_ufunc || self == minimum_ufunc) {
         PyObject *result = try_reduceat(self, args, nargs, kwnames);
         if (result != NULL) return result;
         hk_pass(HK_OP_REDUCEAT);
+    } else {
+        PyObject *result = try_reduceat_loop(self, args, nargs, kwnames);
+        if (result != NULL) return result;
     }
     return ((hk_fast_keywords)(void (*)(void))methods[M_REDUCEAT].original)(self, args, nargs, kwnames);
 }
