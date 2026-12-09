@@ -287,6 +287,12 @@ SEARCH_EDGES_MAX_F64, SEARCH_EDGES_MAX_F32, SEARCH_EDGES_MAX_I64 = (15, 10, 12) 
 # elements, n // len(starts) above REDUCEAT_MAX_MEAN_RUN. None on x86-64,
 # where every run length is taken.
 REDUCEAT_ANY_RUN_MAX_N, REDUCEAT_MAX_MEAN_RUN = (2048, 96) if ON_ARM64 else (None, None)
+# The m.any(axis=1) calls the binding leaves to NumPy because NumPy, stopping
+# at each row's first True, answers them faster, as ANY_ROWS_ANY_WIDTH_MAX_N
+# and ANY_ROWS_MAX_COLS in hook_method.c, measured on an Apple M1 Pro: above
+# ANY_ROWS_ANY_WIDTH_MAX_N elements, rows longer than ANY_ROWS_MAX_COLS. None
+# on x86-64, where every width is taken.
+ANY_ROWS_ANY_WIDTH_MAX_N, ANY_ROWS_MAX_COLS = (32768, 320) if ON_ARM64 else (None, None)
 # The most elements of the arrays the binding's own short-array loops take,
 # above which the call is NumPy's: np.sum and x.sum() on int64 (SUM_I64_MAX_N
 # in hook_function.c), and x.astype(np.float32) on float64 and

@@ -29,6 +29,8 @@ from typing import Callable, Iterator
 import numpy as np
 
 from hotkernels.hooks import (
+    ANY_ROWS_ANY_WIDTH_MAX_N,
+    ANY_ROWS_MAX_COLS,
     ATAN2,
     CAST_F64_F32_MAX_N,
     CAST_I16_I64_MAX_N,
@@ -8270,6 +8272,23 @@ ANY_COLS_LAYOUT_SHAPES = ((3, 7), (30, 31), (1000, 22))
 ANY_COLS_BAD_SHAPES = ((1, 1), (1, 31), (3, 7), (5, 4), (30, 31), (2, 32), (7, 33), (3, 100), (4, 300), (2000, 22))
 
 
+def _any_rows_kernel(rows: int, cols: int) -> str | None:
+    """Return what takes m.any(axis=1) on a clean C-ordered boolean matrix of `rows` by `cols`.
+
+    Args:
+        rows: Row count, at least 0.
+        cols: Elements per row, at least 1.
+
+    Returns:
+        "any_rows_bool", or None for a matrix the binding leaves to NumPy on
+        ARM64: more than ANY_ROWS_ANY_WIDTH_MAX_N elements in rows longer than
+        ANY_ROWS_MAX_COLS (any_rows_too_long in hook_method.c).
+    """
+    if ANY_ROWS_MAX_COLS is not None and cols > ANY_ROWS_MAX_COLS and rows * cols > ANY_ROWS_ANY_WIDTH_MAX_N:
+        return None
+    return "any_rows_bool"
+
+
 def _any_large_rows(cols: int) -> int:
     """Return the fewest rows of `cols` elements that the binding runs without the interpreter lock."""
     return NOGIL_MIN_N // cols + 1
@@ -8417,13 +8436,13 @@ def _any_value_cases() -> Iterator[Case]:
     """
     for cols in ANY_COLS:
         for rows in (*ANY_ROWS, _any_large_rows(cols)):
+            expect = _any_rows_kernel(rows, cols)
             for _, _, label, maker in value_arrays("bool", (rows * cols,), arg="m"):
                 shape = f"{rows}x{cols} {label.split(' ', 1)[1]}"
                 for text, call in _ANY_TAKING[:2]:
-                    yield _any_case(f"{text} bool {shape}", partial(_any_matrix, maker, cols), call,
-                                    "any_rows_bool")
+                    yield _any_case(f"{text} bool {shape}", partial(_any_matrix, maker, cols), call, expect)
             yield _any_case(f"m.any(axis=1) bool {rows}x{cols} some rows", partial(_any_sparse, rows, cols),
-                            _ANY_TAKING[0][1], "any_rows_bool")
+                            _ANY_TAKING[0][1], expect)
         for text, call in _ANY_TAKING[:2]:
             yield _any_case(f"{text} bool 0x{cols}", partial(_any_random, 0, cols), call, "any_rows_bool")
 
@@ -8451,6 +8470,44 @@ def _any_layout_cases() -> Iterator[Case]:
         for rows in (0, 3):
             yield _any_case(f"{text} bool {rows}x0", partial(_any_random, rows, 0), call, None)
         yield _any_case(f"{text} bool 0x0", partial(_any_random, 0, 0), call, None)
+
+
+# The ARM64 bounds of any_rows_too_long in hook_method.c, written out rather
+# than read from the binding, so that a change to them fails these cases
+# until they change too: ANY_ROWS_MAX_COLS, the longest rows taken above
+# ANY_ROWS_ANY_WIDTH_MAX_N elements, up to which every width is taken.
+_ARM64_ANY_ROWS_MAX_COLS = 320
+_ARM64_ANY_ROWS_ANY_WIDTH_MAX_N = 32768
+# Row widths either side of the width bound, with enough rows that the matrix
+# is above _ARM64_ANY_ROWS_ANY_WIDTH_MAX_N elements.
+_ANY_BOUND_COLS = (_ARM64_ANY_ROWS_MAX_COLS, _ARM64_ANY_ROWS_MAX_COLS + 1)
+# Shapes either side of the size bound, in rows longer than the width bound:
+# one row of exactly _ARM64_ANY_ROWS_ANY_WIDTH_MAX_N elements and one of one
+# more, and rows of 512, of which 64 make exactly that many elements and 65
+# a row more.
+_ANY_BOUND_SHAPES = (
+    (1, _ARM64_ANY_ROWS_ANY_WIDTH_MAX_N),
+    (1, _ARM64_ANY_ROWS_ANY_WIDTH_MAX_N + 1),
+    (_ARM64_ANY_ROWS_ANY_WIDTH_MAX_N // 512, 512),
+    (_ARM64_ANY_ROWS_ANY_WIDTH_MAX_N // 512 + 1, 512),
+)
+
+
+def _any_bound_cases() -> Iterator[Case]:
+    """Yield the matrices either side of the ARM64 bound on long rows, with the expectation stated.
+
+    On ARM64 the binding leaves m.any(axis=1) to NumPy above 32,768
+    elements in rows longer than 320: 103 rows of 320 and one row of 32,768
+    elements (or 64 rows of 512) are taken, 103 rows of 321 and one row of
+    32,769 (or 65 rows of 512) are not. On x86-64 every one is taken. Each
+    matrix has some rows with a True and others with none.
+    """
+    shapes = [(_ARM64_ANY_ROWS_ANY_WIDTH_MAX_N // cols + 1, cols) for cols in _ANY_BOUND_COLS]
+    for rows, cols in (*shapes, *_ANY_BOUND_SHAPES):
+        long = cols > _ARM64_ANY_ROWS_MAX_COLS and rows * cols > _ARM64_ANY_ROWS_ANY_WIDTH_MAX_N
+        expect = None if ON_ARM64 and long else "any_rows_bool"
+        for text, call in _ANY_TAKING[:2]:
+            yield _any_case(f"{text} bool {rows}x{cols} some rows", partial(_any_sparse, rows, cols), call, expect)
 
 
 def _any_bad_byte_cases() -> Iterator[Case]:
@@ -8630,6 +8687,7 @@ def any_cases() -> Iterator[Case]:
     """
     yield from _any_value_cases()
     yield from _any_layout_cases()
+    yield from _any_bound_cases()
     yield from _any_bad_byte_cases()
     yield from _any_cols_value_cases()
     yield from _any_cols_layout_cases()
