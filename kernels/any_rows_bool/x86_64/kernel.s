@@ -10,6 +10,7 @@
 # is how far out has advanced.
 #
 # Paths, by cols, chosen once at entry:
+#   1        the result is the matrix: a copy, 128 bytes per step.
 #   4        a row is a 32-bit lane. 32 rows per block: four vectors of m are
 #            narrowed to one of out by three packs. The rows left under a
 #            block are done by one more block that ends at the last row; under
@@ -90,6 +91,8 @@ any_rows_bool:
     jb      .Lno_rows
     cmp     rcx, 4
     je      .Lfour
+    cmp     rcx, 1
+    je      .Lone
     lea     r9, [rdi + rdx]             # end of m
     cmp     rcx, VEC
     ja      .Lwide
@@ -269,6 +272,99 @@ any_rows_bool:
     dec     rdx
     jnz     .Lfour_single
     vzeroupper
+    ret
+
+.Lone:
+    # Rows of one: each result is the element itself, so out is a copy of m.
+    # 128 bytes per step, loaded before they are stored; the last 128 end at
+    # the end of m and overlap the step before. Under 128 bytes, two or four
+    # loads that start at the start and end at the end.
+    mov     rax, rdx
+    cmp     rdx, 4 * VEC
+    jb      .Lone_short
+    lea     r9, [rdi + rdx - 4 * VEC]   # the last 128 bytes of m
+    lea     r10, [rsi + rdx - 4 * VEC]  # and of out
+.p2align 4
+.Lone_step:
+    vmovdqu ymm0, [rdi]
+    vmovdqu ymm1, [rdi + VEC]
+    vmovdqu ymm2, [rdi + 2 * VEC]
+    vmovdqu ymm3, [rdi + 3 * VEC]
+    vmovdqu [rsi], ymm0
+    vmovdqu [rsi + VEC], ymm1
+    vmovdqu [rsi + 2 * VEC], ymm2
+    vmovdqu [rsi + 3 * VEC], ymm3
+    add     rdi, 4 * VEC
+    add     rsi, 4 * VEC
+    cmp     rdi, r9
+    jb      .Lone_step
+    vmovdqu ymm0, [r9]
+    vmovdqu ymm1, [r9 + VEC]
+    vmovdqu ymm2, [r9 + 2 * VEC]
+    vmovdqu ymm3, [r9 + 3 * VEC]
+    vmovdqu [r10], ymm0
+    vmovdqu [r10 + VEC], ymm1
+    vmovdqu [r10 + 2 * VEC], ymm2
+    vmovdqu [r10 + 3 * VEC], ymm3
+    vzeroupper
+    ret
+.Lone_short:
+    cmp     rdx, 2 * VEC
+    jb      .Lone_64
+    vmovdqu ymm0, [rdi]
+    vmovdqu ymm1, [rdi + VEC]
+    vmovdqu ymm2, [rdi + rdx - 2 * VEC]
+    vmovdqu ymm3, [rdi + rdx - VEC]
+    vmovdqu [rsi], ymm0
+    vmovdqu [rsi + VEC], ymm1
+    vmovdqu [rsi + rdx - 2 * VEC], ymm2
+    vmovdqu [rsi + rdx - VEC], ymm3
+    vzeroupper
+    ret
+.Lone_64:
+    cmp     rdx, VEC
+    jb      .Lone_32
+    vmovdqu ymm0, [rdi]
+    vmovdqu ymm1, [rdi + rdx - VEC]
+    vmovdqu [rsi], ymm0
+    vmovdqu [rsi + rdx - VEC], ymm1
+    vzeroupper
+    ret
+.Lone_32:
+    cmp     rdx, 16
+    jb      .Lone_16
+    vmovdqu xmm0, [rdi]
+    vmovdqu xmm1, [rdi + rdx - 16]
+    vmovdqu [rsi], xmm0
+    vmovdqu [rsi + rdx - 16], xmm1
+    ret
+.Lone_16:
+    cmp     rdx, 8
+    jb      .Lone_8
+    mov     r8, [rdi]
+    mov     r9, [rdi + rdx - 8]
+    mov     [rsi], r8
+    mov     [rsi + rdx - 8], r9
+    ret
+.Lone_8:
+    cmp     rdx, 4
+    jb      .Lone_4
+    mov     r8d, [rdi]
+    mov     r9d, [rdi + rdx - 4]
+    mov     [rsi], r8d
+    mov     [rsi + rdx - 4], r9d
+    ret
+.Lone_4:
+    cmp     rdx, 2
+    jb      .Lone_2
+    movzx   r8d, word ptr [rdi]
+    movzx   r9d, word ptr [rdi + rdx - 2]
+    mov     [rsi], r8w
+    mov     [rsi + rdx - 2], r9w
+    ret
+.Lone_2:
+    movzx   r8d, byte ptr [rdi]
+    mov     [rsi], r8b
     ret
 
 .Lwide:

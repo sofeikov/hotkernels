@@ -209,3 +209,11 @@ Where it lost:
 - **compare:** significantly faster, 1.257x [1.254 – 1.260]
 - **Kept:** yes
 - **Notes:** rows of 1,000, sparse: 4.22x, 3.2x at 1,024 elements, 10.6x at 65,536 (515 ns to 48 ns), 15.0x at 262,144, 8.7x at 1,048,576, 4.2x at 16,777,216. Dense: 4.94x, up to 17.2x at 262,144. All False: 0.94x, 0.85x from 65,536 to 262,144: each 64 bytes is now a `vptest` and two branches, where the old loop was one `vpor` per 32 bytes with nothing else in its way. The other widths unchanged. Load average 2.5.
+
+## 12. Rows of 1: a copy
+
+- **Idea:** with one element per row each result is the element, so `out` is `m`. 128 bytes per step, four loads before four stores, the last 128 ending at the end of `m` and overlapping the step before; under 128 bytes, two or four loads from the start and the end (32-, 16-, 8-, 4-, 2-byte and a single byte). Chosen at entry by `cols` = 1.
+- **check:** pass
+- **compare:** significantly faster, 1.532x [1.509 – 1.555]
+- **Kept:** yes
+- **Notes:** rows of 1: 15.0x (sparse) and 16.3x (dense). 4.3x at 16 elements (8.2 ns to 2.1), 39x to 40x at 1,024, 29x to 55x at 4,096, 16x at 1,048,576, 3.5x to 3.9x at 16,777,216. The other tables 0.98x to 1.05x, which is the machine: the load average was 7.0 and the reference loop moved 6.4% during the run. A byte of `m` other than 0 and 1 is now copied as it is on this path, where it used to be written as 1; the spec rules such bytes out, and the binding reads the matrix for them before the call.
