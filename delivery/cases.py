@@ -5928,6 +5928,10 @@ def _copying_array(values: np.ndarray):
             """Return the number of values."""
             return len(values)
 
+        def __repr__(self) -> str:
+            """Return the values' own text: the check compares arguments by their repr, which must not hold an address."""
+            return f"CopyingArray({values!r})"
+
     return CopyingArray()
 
 

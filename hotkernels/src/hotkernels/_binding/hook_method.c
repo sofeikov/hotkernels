@@ -1260,25 +1260,46 @@ static PyObject *searchsorted_f32_needles(PyArrayObject *a, PyArrayObject *v, hk
 // NumPy's protocol for an object that gives an array.
 #define ARRAY_PROTOCOL "__array__"
 
+// The names above as interned strings, made on first use and kept for the
+// life of the process: a lookup by an interned string skips building and
+// hashing a new one, which was most of the cost of declining an Index.
+static PyObject *pandas_module_name, *pandas_index_name, *pandas_index_data_name, *array_protocol_name;
+
+// Make the interned names. Returns false, with no exception set, if one
+// cannot be made; the call is then declined.
+static bool index_names_ready(void) {
+    if (array_protocol_name != NULL) return true;
+    pandas_module_name = PyUnicode_InternFromString(PANDAS_MODULE);
+    pandas_index_name = PyUnicode_InternFromString(PANDAS_INDEX);
+    pandas_index_data_name = PyUnicode_InternFromString(PANDAS_INDEX_DATA);
+    // Made last: index_names_ready tests it, so every name exists once it does.
+    if (pandas_module_name != NULL && pandas_index_name != NULL && pandas_index_data_name != NULL) {
+        array_protocol_name = PyUnicode_InternFromString(ARRAY_PROTOCOL);
+    }
+    if (array_protocol_name == NULL) {
+        PyErr_Clear();
+        return false;
+    }
+    return true;
+}
+
 // True when `obj` is exactly pandas.Index, not a subclass, whose
 // `__array__` could be anyone's code. A type defined in Python has its bare
 // name as tp_name, so comparing it first keeps every other object off the
 // lookup of the module. Any error of the lookup is cleared and answers false.
 static bool is_pandas_index(PyObject *obj) {
-    if (strcmp(Py_TYPE(obj)->tp_name, PANDAS_INDEX) != 0) return false;
-    PyObject *name = PyUnicode_FromString(PANDAS_MODULE);
-    if (name == NULL) {
-        PyErr_Clear();
-        return false;
-    }
-    // A module in sys.modules, or NULL: this never imports one.
-    PyObject *pandas = PyImport_GetModule(name);
-    Py_DECREF(name);
+    if (strcmp(Py_TYPE(obj)->tp_name, PANDAS_INDEX) != 0 || !index_names_ready()) return false;
+    // The module in sys.modules, a borrowed reference, or NULL: this never
+    // imports one. A plain lookup, not PyImport_GetModule, which also asks the
+    // module whether it is still being imported; pandas half imported has no
+    // Index yet, and the lookup of the attribute below then fails.
+    PyObject *pandas = PyDict_GetItemWithError(PyImport_GetModuleDict(), pandas_module_name);
     if (pandas == NULL) {
         PyErr_Clear();
         return false;
     }
-    PyObject *index = PyObject_GetAttrString(pandas, PANDAS_INDEX);
+    Py_INCREF(pandas);
+    PyObject *index = PyObject_GetAttr(pandas, pandas_index_name);
     Py_DECREF(pandas);
     if (index == NULL) {
         PyErr_Clear();
@@ -1303,7 +1324,7 @@ static bool is_pandas_index(PyObject *obj) {
 // cleared and the call declined: NumPy calls it again and raises it.
 static PyObject *index_needles(PyObject *obj) {
     if (!is_pandas_index(obj)) return NULL;
-    PyObject *data = PyObject_GetAttrString(obj, PANDAS_INDEX_DATA);
+    PyObject *data = PyObject_GetAttr(obj, pandas_index_data_name);
     if (data == NULL) {
         PyErr_Clear();
         HK_DECLINE(NULL);
@@ -1312,7 +1333,7 @@ static PyObject *index_needles(PyObject *obj) {
         Py_DECREF(data);
         HK_DECLINE(NULL);
     }
-    PyObject *array = PyObject_CallMethod(obj, ARRAY_PROTOCOL, NULL);
+    PyObject *array = PyObject_CallMethodNoArgs(obj, array_protocol_name);
     if (array == NULL) {
         PyErr_Clear();
         Py_DECREF(data);
