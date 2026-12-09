@@ -729,6 +729,7 @@ const STATEMENTS = [
   { // hook_method.c try_searchsorted and index_needles: a pandas Index of float64 as the needles is
     // searched as the ndarray it holds (docs/searchsorted-index-design.md). pd.qcut takes the same path.
     family: SEARCH, code: "pd.cut(x, 6)", array: "x", sizes: false,
+    detour: "about 30 to 90 ns, measured on an Apple M1 Pro: the lookups of pandas, its Index and the Index's values",
     plainText: "x is an ndarray, not a subclass of one, or a Series or a list: pandas keeps a subclass as the Index's values, which the binding does not take",
     types: [T("float64", null, { k: "searchsorted_right_f64", edges: "searchsorted_edges_f64" }), OTHER],
     typeText: "x is float64: the edges pandas computes are float64, and an Index of any other type is NumPy's to convert",
