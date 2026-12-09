@@ -248,6 +248,15 @@ LIMITS: tuple[Limit, ...] = (
     Limit("REDUCEAT_MAX_MEAN_RUN", machines=(ARM64,),
           mirrors=(Mirror(ROUTER_JS, "REDUCEAT_MAX_MEAN_RUN"), Mirror(HOOKS_PY, "REDUCEAT_MAX_MEAN_RUN")),
           quotes=(Quote(START_MD, "np.fmax.reduceat("), Quote(PACKAGE_README))),
+    # The long rows of a large matrix an ARM64 m.any(axis=1) leaves to NumPy; x86-64 has none.
+    Limit("ANY_ROWS_ANY_WIDTH_MAX_N", machines=(ARM64,),
+          mirrors=(Mirror(ROUTER_JS, "ANY_ROWS_ANY_WIDTH_MAX_N"), Mirror(HOOKS_PY, "ANY_ROWS_ANY_WIDTH_MAX_N"),
+                   Mirror(CASES_PY, "_ARM64_ANY_ROWS_ANY_WIDTH_MAX_N")),
+          quotes=(Quote(START_MD, "m.any(axis=1)"), Quote(DESIGN_MD, "m.any(axis=1)"), Quote(PACKAGE_README))),
+    Limit("ANY_ROWS_MAX_COLS", machines=(ARM64,),
+          mirrors=(Mirror(ROUTER_JS, "ANY_ROWS_MAX_COLS"), Mirror(HOOKS_PY, "ANY_ROWS_MAX_COLS"),
+                   Mirror(CASES_PY, "_ARM64_ANY_ROWS_MAX_COLS")),
+          quotes=(Quote(START_MD, "m.any(axis=1)"), Quote(DESIGN_MD, "m.any(axis=1)"), Quote(PACKAGE_README))),
     # The searches answered by counting differ by architecture: each
     # architecture's hooks.py holds its own, and the documents quote ARM64's.
     *(Limit(f"SEARCH_EDGES_MAX_{suffix}", machines=(machine,), mirrors=(Mirror(HOOKS_PY, f"SEARCH_EDGES_MAX_{suffix}"),),
