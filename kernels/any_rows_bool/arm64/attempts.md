@@ -305,3 +305,16 @@ at 16,777,216.
   1.06x at 4,096 elements but 0.97x at 262,144 and 1,048,576, sparse 0.95x over its table.
   Load average 7.6.
 - **Kept:** no
+
+## 22. Rows of 8 above 8 MB: non-temporal loads
+
+- **Idea:** what attempt 9 did for rows of 4: the block loop of attempt 17 again with `ldnp`,
+  taken from 8,388,608 elements.
+- **check:** pass
+- **compare:** no significant difference, 1.001x [1.000 – 1.002], twice: rows of 8 1.13x and
+  1.14x at 16,777,216 elements in the first run (load average 5.5 rising to 55), 1.18x and 1.19x
+  in the second (load average 93 to 107, run after twenty minutes' wait), every other size
+  level. One size of eleven in two tables of thirteen does not move the geometric mean.
+- **Kept:** no
+- **Notes:** a real gain at that size, for whoever times rows of 8 above the second-level
+  cache.
