@@ -27,6 +27,7 @@ import numpy as np
 import hotkernels
 from hotkernels.environment import BINDING_MODULE
 from hotkernels.hooks import (
+    ANY_ROWS_ANY_WIDTH_MAX_N,
     CAST_F64_F32_MAX_N,
     CAST_I16_I64_MAX_N,
     HAS_INPLACE_LOOPS,
@@ -73,6 +74,13 @@ TIMED_COLUMNS = 4
 # Columns of the timed boolean matrices of any(axis=1): the width its kernel
 # was timed for by the judge.
 ANY_COLUMNS = 22
+# Columns of the two timed any(axis=1) matrices either side of the ARM64
+# bound on long rows (any_rows_too_long in hook_method.c): rows of 320, the
+# longest taken at every size there (ANY_ROWS_MAX_COLS), and rows of 1,000,
+# which are taken only up to ANY_ROWS_ANY_WIDTH_MAX_N elements there because
+# NumPy, stopping at each row's first True, is faster above it.
+ANY_BOUND_COLUMNS = 320
+ANY_LONG_COLUMNS = 1000
 # Columns of the timed boolean matrices of any(axis=0): the width of the
 # masks its kernel was asked for.
 ANY_COLS_COLUMNS = 31
@@ -1085,6 +1093,11 @@ TAKEN: tuple[Timed, ...] = (
           lambda m: m.any(axis=1), "any_rows_bool"),
     Timed("any", "np.any(m, axis=1)", f"bool, {ANY_COLUMNS} columns, few True", partial(_matrix, FEW),
           lambda m: np.any(m, axis=1), "any_rows_bool"),
+    Timed("any", "m.any(axis=1)", f"bool, {ANY_BOUND_COLUMNS} columns, few True",
+          partial(_matrix, FEW, columns=ANY_BOUND_COLUMNS), lambda m: m.any(axis=1), "any_rows_bool"),
+    Timed("any", "m.any(axis=1)", f"bool, {ANY_LONG_COLUMNS:,} columns, few True",
+          partial(_matrix, FEW, columns=ANY_LONG_COLUMNS), lambda m: m.any(axis=1), "any_rows_bool",
+          max_n=ANY_ROWS_ANY_WIDTH_MAX_N),
     Timed("any", "m.any(axis=0)", f"bool, {ANY_COLS_COLUMNS} columns, few True",
           partial(_matrix, FEW, columns=ANY_COLS_COLUMNS), lambda m: m.any(axis=0), "any_cols_bool"),
     Timed("any", "np.any(m, axis=0)", f"bool, {ANY_COLS_COLUMNS} columns, few True",
