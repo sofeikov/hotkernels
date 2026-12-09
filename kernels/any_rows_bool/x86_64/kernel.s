@@ -18,6 +18,11 @@
 #            narrowed to one of out by three packs. The rows left under a
 #            block are done by one more block that ends at the last row; under
 #            32 rows the same in steps of eight, under eight one at a time.
+#   16..32   with 32 rows or more: blocks of 32 rows. Each row becomes 16
+#            bytes, its first 16 or'ed with its last 16; rows k and k + 16
+#            share a register, and the sixteen registers are narrowed to one
+#            of out by fifteen packs. The rows left under a block take the
+#            path below.
 #   1..32    one 32-byte load at the row's start and `vptest` against a
 #            vector whose first cols bytes are set, then `setnz` to out: eight
 #            rows per step, then four, then one. A row that starts in the
@@ -32,12 +37,14 @@
 #            ending at the row's end; rows of up to 128 the first 64 and the
 #            last 64.
 #
-# A byte of m that is neither 0 nor 1 counts as true on every path but one:
-# with n under 32 and cols other than 4 the bits are gathered by shifting the
-# bytes themselves, which is right only for 0 and 1.
+# A byte of m that is neither 0 nor 1 counts as true on every path but two:
+# rows of 1 copy it as it is, and with n under 32 and cols other than 1, 4
+# and 8 the bits are gathered by shifting the bytes themselves, which is
+# right only for 0 and 1.
 #
-# One `vptest` and one `setnz` per row is the limit of the first path:
-# `vptest` needs port 0, and `setnz` and the loop's branch port 0 or 6.
+# One `vptest` and one `setnz` per row is the limit of the `vptest` path:
+# `vptest` needs port 0, and `setnz` and the loop's branch port 0 or 6. The
+# packs of the paths of 4, 8 and 16..32 run on port 5 alone.
 
 .section .rodata
 .p2align 6

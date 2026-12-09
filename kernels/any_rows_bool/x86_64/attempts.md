@@ -257,3 +257,41 @@ Where it lost:
 - **compare:** significantly slower, 0.997x [0.996 – 0.998]
 - **Kept:** no
 - **Notes:** 1,024 elements, 46 rows, went from 11.0 ns to 16.8 (0.66x); 16,384 0.95x. A block of 32 rows costs about 7 ns and 14 rows of `vptest` about 4: one block for the rows left is worth it only above about 26 of them, and the division comes on top.
+
+## Where it stands
+
+Final `uv run judge run any_rows_bool --record`, locked, at a load average of 1.7 to 5.6 with another agent's judges on other cores: 7.71x [7.70 – 7.73] over the naive C over all thirteen tables, 87.4x over NumPy, where attempt 10's kernel was 3.16x and 36.0x against the same tables. No table, and no size, is slower than the naive C or than NumPy.
+
+| table | over naive C [95%] | at 4,096 | at 1,048,576 | over NumPy | NumPy at 1,048,576 |
+|---|---|---|---|---|---|
+| rows of 22, sparse / dense | 5.59x / 5.50x | 7.90x / 7.87x | 7.05x / 7.00x | 103x / 89.5x | 64.7x / 57.8x |
+| rows of 4, sparse / dense | 17.4x / 17.1x | 33.2x / 33.1x | 22.9x / 22.3x | 300x / 351x | 290x / 395x |
+| rows of 64, sparse / dense | 3.53x / 3.66x | 4.70x / 4.73x | 4.30x / 4.28x | 71.0x / 63.1x | 33.0x / 23.4x |
+| rows of 1, sparse / dense | 28.4x / 27.2x | 50.9x / 101x | 24.1x / 22.5x | 18.3x / 16.6x | 1.40x / 1.35x |
+| rows of 8, sparse / dense | 10.8x / 10.8x | 19.5x / 20.4x | 14.4x / 14.4x | 231x / 251x | 179x / 231x |
+| rows of 1,000, sparse | 4.90x | 6.12x | 9.11x | 82.5x | 15.5x |
+| rows of 1,000, dense | 5.62x | 6.02x | 11.4x | 95.0x | 19.4x |
+| rows of 1,000, all False | 1.16x | 1.14x | 1.14x | 28.6x | 4.43x |
+
+Output 16 bytes behind the input (rows of 22, sparse): 1.00x to 1.01x up to 1,048,576 elements, 1.05x [1.05 – 1.05] over the table; at 16,777,216 the close placement was 1.39x faster than the output clear, as in the run of attempt 10.
+
+What limits it now:
+
+- **Rows of 22** take about 1.2 cycles a row in blocks of 32 (attempt 16), against an estimate of 0.7 from the ports. Fifteen packs per block on port 5 and 64 loads, a fifth of them across a cache line at this width; fewer than 32 rows, and the 1 to 31 rows after the last block, still take one `vptest` and one `setnz` a row. At 64 and 256 elements the path is 2.6 ns and 4.6 ns, 0.2 ns more than attempt 10's: two more tests on the way in.
+- **Rows of 8 and of 4** run at about 0.25 and 0.12 cycles a row in the first-level cache: seven and three packs per 32 rows on port 5, and sixteen and eight loads.
+- **Rows of 1** are a copy: from 65,536 elements the copy runs at the speed of the cache the matrix is in.
+- **Rows of 1,000** that hold a True stop at their first 64 bytes nearly always, and take 1.1 ns a row at 4,096 elements; past the second-level cache each row costs the fetch of its first line. All False, the 128-byte steps run 1.14x over the C's loop, which reads every byte as well.
+- **Rows of 64** were not touched: 3.5x to 3.7x over the C, with one load of every row across a cache line when the row does not start at a multiple of 32.
+
+What a caller must know:
+
+- `cols` is at least 1. `out` has room for `n / cols` bytes and does not overlap `m`.
+- Every byte of `m` is 0 or 1. A byte above 1 counts as true on every path but two: rows of 1 copy it as it is, so a 2 is written as 2; and with fewer than 32 elements and a width other than 1, 4 and 8 the bits are gathered by shifting the bytes, and a byte above 1 spills into the bits of the rows beside it. The paths of 4, 8 and 16 to 32 narrow with signed saturation, which never makes a non-zero value zero, and write 1. The binding reads the matrix for such bytes before the call and sends it to NumPy.
+- `pext`, `pdep`, gathers and masked stores are not used.
+
+Not tried:
+
+- Rows of 16 to 32 with each row loaded once, 32 bytes masked to the row: the two halves of a register then hold the two parts of one row, and the packs would need twice as many levels, or a permute per two rows.
+- Narrow widths other than 1, 4 and 8 (2, 3, 5 to 7, 9 to 15) still take the `vptest` path at about 1.4 cycles a row; the judge checks them and times none.
+- Rows of 64 as rows of 16 to 32 are done: each row reduced to 32 bytes, its first 32 or'ed with its last 32, and packed.
+- Prefetching the first step of long rows ahead, which the ARM64 kernel found worth 1.04x to 1.12x from 1,048,576 elements and slower below.
