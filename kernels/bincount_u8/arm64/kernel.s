@@ -165,7 +165,11 @@ Ldone:
 
     // ---- Large path -------------------------------------------------------
 Lbig:
+    // The frame is a page and 16 bytes: touch the page before lowering sp
+    // past it, so the frame never steps over a guard page (the judge's
+    // stack rule, docs/stack-probe-design.md).
     sub     sp, sp, #TABLES
+    str     xzr, [sp]
     sub     sp, sp, #16
     mov     x17, x2                 // elements not yet assigned to a chunk
     str     xzr, [sp, #FLUSHED]

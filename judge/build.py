@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .render import render
 from .spec import DTYPES, RETURNS, SCALARS, In, InOut, Kernel, Out, Scalar, Size
+from .stack import parse_disassembly, stack_issues
 
 ROOT = Path(__file__).resolve().parent.parent
 C_DIR = Path(__file__).resolve().parent / "c"
@@ -86,6 +87,10 @@ _ELF_WRITABLE = "W"
 _HEXADECIMAL = 16
 # The empty section by which an ELF object says it does not need an executable stack.
 _ELF_STACK_NOTE = ".note.GNU-stack"
+# How the stack rule disassembles a kernel: every instruction without its bytes.
+# llvm-objdump on macOS prints ARM64 in the syntax the kernels are written in;
+# GNU objdump on Linux is told to print x86-64 in Intel syntax, as they are.
+_DISASSEMBLE = ["objdump", "-d", "--no-show-raw-insn", *([] if _MACH_O else ["-M", "intel"])]
 
 
 class BuildError(Exception):
@@ -211,11 +216,25 @@ def _elf_issues(obj: Path) -> list[str]:
     return issues
 
 
+def _stack_issues(k: Kernel, obj: Path) -> list[str]:
+    """Check that a kernel lowers its stack pointer a page at a time, touching each page.
+
+    Args:
+        k: The kernel's spec.
+        obj: The assembled object file.
+
+    Returns:
+        One sentence per instruction that breaks the stack rule (see stack.py).
+    """
+    instructions, entry = parse_disassembly(_run([*_DISASSEMBLE, obj]), f"{SYMBOL_PREFIX}{k.name}", ARCH)
+    return stack_issues(instructions, entry, ARCH)
+
+
 def _object_issues(k: Kernel, obj: Path) -> list[str]:
     """Check an assembled object file against the rules a kernel must obey.
 
     A kernel must export exactly one symbol (itself), need nothing from outside,
-    and contain no writable data.
+    contain no writable data, and keep to the stack rule.
 
     Args:
         k: The kernel's spec.
@@ -226,10 +245,10 @@ def _object_issues(k: Kernel, obj: Path) -> list[str]:
     """
     issues = _symbol_issues(k, obj)
     if not _MACH_O:
-        return issues + _elf_issues(obj)
-    if _WRITABLE_SEGMENT_MARKER in _run(["otool", "-l", obj]):
+        issues += _elf_issues(obj)
+    elif _WRITABLE_SEGMENT_MARKER in _run(["otool", "-l", obj]):
         issues.append("declares writable data")
-    return issues
+    return issues + _stack_issues(k, obj)
 
 
 def _level_issues(src: Path) -> list[str]:
@@ -282,20 +301,30 @@ def _assemble(src: Path, obj: Path) -> list[str]:
     return _level_issues(src)
 
 
-def build_asm(k: Kernel, src: Path, tag: str = "kernel") -> tuple[Path | None, list[str]]:
+def build_asm(k: Kernel, src: Path, tag: str = "kernel",
+              enforce: bool = True) -> tuple[Path | None, list[str]]:
     """Assemble a kernel into a shared library.
 
-    `tag` names the output files, so several versions of one kernel can be built
-    side by side. Returns (library, issues). When the object breaks a rule the
-    library is not linked and is returned as None.
+    Args:
+        k: The kernel's spec.
+        src: The kernel's assembly source.
+        tag: Names the output files, so several versions of one kernel can be
+            built side by side.
+        enforce: When True, a kernel that breaks a rule is not linked. When
+            False it is linked all the same, as `compare` does for the version
+            it times against, which may predate a rule.
+
+    Returns:
+        (library, issues): the shared library, or None when the object breaks a
+        rule and `enforce` is set; and one sentence per broken rule.
     """
     d = _build_dir(k)
     obj, library = d / f"{tag}.o", d / f"{tag}{SHARED_SUFFIX}"
     issues = _assemble(src, obj) + _object_issues(k, obj)
-    if issues:
+    if issues and enforce:
         return None, issues
     _run([CC, "-shared", obj, "-o", library, *_LINK_FLAGS])
-    return library, []
+    return library, issues
 
 
 def build_naive(k: Kernel, src: Path) -> Path:
