@@ -27,8 +27,10 @@
 #            all of m are gathered a byte at a time.
 #   33..64   the row's first 32 bytes or'ed with its last 32, which overlap:
 #            four rows per step, then one.
-#   65..     32-byte chunks or'ed together, the last one ending at the row's
-#            end and overlapping the one before.
+#   65..     one row at a time, ending at the first step that holds a true
+#            element: the first 64 bytes, then 128 per step, the last 128
+#            ending at the row's end; rows of up to 128 the first 64 and the
+#            last 64.
 #
 # A byte of m that is neither 0 nor 1 counts as true on every path but one:
 # with n under 32 and cols other than 4 the bits are gathered by shifting the
@@ -531,22 +533,40 @@ any_rows_bool:
     jmp     .Ldone
 
 .Llong_row:
-    # One row at a time, 64 bytes per step, stopping at the first step that
-    # holds a true element; the last 64 bytes end at the row's end.
+    # One row at a time, stopping at the first step that holds a true
+    # element: 64 bytes first, then 128 bytes per step, the last 128 ending
+    # at the row's end and overlapping the step before. Rows of 65 to 128:
+    # the first 64 bytes and the last 64.
     lea     r10, [rcx - 2 * VEC]        # where a row's last 64 bytes start
-.Llong_next:
-    xor     eax, eax
+    lea     r11, [rcx - 4 * VEC]        # and its last 128
+    cmp     rcx, 4 * VEC
+    jbe     .Lmid_row
 .p2align 6
-.Llong_step:
-    vmovdqu ymm0, [rdi + rax]
-    vpor    ymm0, ymm0, [rdi + rax + VEC]
+.Llong_next:
+    vmovdqu ymm0, [rdi]
+    vpor    ymm0, ymm0, [rdi + VEC]
     vptest  ymm0, ymm0
     jnz     .Llong_true
-    add     rax, 2 * VEC
-    cmp     rax, r10
+    mov     eax, 2 * VEC
+    cmp     rax, r11
+    jae     .Llong_last
+.Llong_step:
+    vmovdqu ymm0, [rdi + rax]
+    vmovdqu ymm1, [rdi + rax + 2 * VEC]
+    vpor    ymm0, ymm0, [rdi + rax + VEC]
+    vpor    ymm1, ymm1, [rdi + rax + 3 * VEC]
+    vpor    ymm0, ymm0, ymm1
+    vptest  ymm0, ymm0
+    jnz     .Llong_true
+    sub     rax, -4 * VEC
+    cmp     rax, r11
     jb      .Llong_step
-    vmovdqu ymm0, [rdi + r10]
-    vpor    ymm0, ymm0, [rdi + r10 + VEC]
+.Llong_last:
+    vmovdqu ymm0, [rdi + r11]
+    vmovdqu ymm1, [rdi + r11 + 2 * VEC]
+    vpor    ymm0, ymm0, [rdi + r11 + VEC]
+    vpor    ymm1, ymm1, [rdi + r11 + 3 * VEC]
+    vpor    ymm0, ymm0, ymm1
     vptest  ymm0, ymm0
     setnz   byte ptr [rsi]
     add     rdi, rcx
@@ -560,6 +580,29 @@ any_rows_bool:
     inc     rsi
     cmp     rdi, rdx
     jbe     .Llong_next
+    jmp     .Ldone
+
+.p2align 6
+.Lmid_row:
+    vmovdqu ymm0, [rdi]
+    vpor    ymm0, ymm0, [rdi + VEC]
+    vptest  ymm0, ymm0
+    jnz     .Lmid_true
+    vmovdqu ymm0, [rdi + r10]
+    vpor    ymm0, ymm0, [rdi + r10 + VEC]
+    vptest  ymm0, ymm0
+    setnz   byte ptr [rsi]
+    add     rdi, rcx
+    inc     rsi
+    cmp     rdi, rdx
+    jbe     .Lmid_row
+    jmp     .Ldone
+.Lmid_true:
+    mov     byte ptr [rsi], 1
+    add     rdi, rcx
+    inc     rsi
+    cmp     rdi, rdx
+    jbe     .Lmid_row
     jmp     .Ldone
 
 .section .note.GNU-stack,"",@progbits

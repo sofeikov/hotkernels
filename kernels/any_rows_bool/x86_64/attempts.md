@@ -233,3 +233,11 @@ Where it lost:
 - **compare:** significantly faster, 1.013x [1.012 – 1.013]
 - **Kept:** yes
 - **Notes:** the losses of attempt 13 at 64 elements came back: rows of 22 2.7 ns to 2.2 (1.20x to 1.25x), rows of 4 2.7 to 1.9 (1.39x to 1.44x); and 16 elements of rows of 1, 4 and 8 gained 1.07x to 1.11x. Rows of 4 at 256 elements lost 0.93x (2.6 ns to 2.7), and rows of 64 at 64 elements stayed at 1.7 ns. Load average 3.0.
+
+## 15. Rows above 128: 128 bytes per step after the first 64
+
+- **Idea:** attempt 11's 64-byte steps put a `vptest` and two branches on ports 0 and 6 for every 64 bytes, which cost all-False rows 0.85x. After a first step of 64 bytes, which is all a dense row and most sparse ones need, steps of 128 bytes: four loads, three `vpor`, one `vptest` and the two branches, the last 128 ending at the row's end. Rows of 65 to 128 keep the first 64 bytes and the last 64, in a loop of their own.
+- **check:** pass
+- **compare:** significantly faster, 1.007x [1.005 – 1.009]
+- **Kept:** yes
+- **Notes:** all False 1.09x, 1.10x to 1.18x at every size from 1,024 up. Sparse 0.99x: 1.25x at 16,384, 1.04x to 1.05x at 65,536 and 262,144, 0.91x to 0.95x at 1,024 and 4,096 (4.0 ns to 4.4) and 0.88x to 0.93x from 1,048,576, where the rows that go past their first 64 bytes now fetch 128 more. Dense 1.00x. The machine was noisy: load average 3.9, and the reference loop moved 6.1% during the run.
