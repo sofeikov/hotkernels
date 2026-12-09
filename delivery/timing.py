@@ -147,6 +147,9 @@ ROWS_SPREAD = 0.01
 # Element count from which the argsort kernels take a stable argsort: the
 # binding's limit (ARGSORT_MIN_N in hook_method.c).
 ARGSORT_MIN_N = 256
+# Element count from which they take an argsort of the default kind with no
+# two equal elements (ARGSORT_DEFAULT_MIN_N in hook_method.c).
+ARGSORT_DEFAULT_MIN_N = 256
 # Element counts from which the argsort kernels take a stable sort of values
 # and a key of np.lexsort (SORT_STABLE_MIN_N and LEXSORT_MIN_N in sort_stable.c).
 SORT_STABLE_MIN_N = 256
@@ -307,6 +310,28 @@ def _nearly_sorted_floats(n: int) -> tuple:
     tail = max(n // ARGSORT_SHUFFLED_SHARE, 2)
     x[n - tail:] = _rng(n + 1).standard_normal(tail)
     return (x,)
+
+
+def _unique_ids(n: int) -> tuple:
+    """Build int64 identifiers, each once, in random order: a table's keys."""
+    return (_rng(n).permutation(n).astype(np.int64),)
+
+
+def _late_tie(n: int) -> tuple:
+    """Build normally distributed float64 whose last element equals the one in the middle: one tie, found late."""
+    (x,) = _floats(np.float64, n)
+    x[-1] = x[n // 2]
+    return (x,)
+
+
+def _each_twice(n: int) -> tuple:
+    """Build int64 values each held by two elements, in random order: ties too spread for a sample to meet."""
+    return (_rng(n).permutation(np.arange(n) // 2).astype(np.int64),)
+
+
+def _quicksort_argsort(x: np.ndarray) -> np.ndarray:
+    """Call `x.argsort(kind='quicksort')`, as pandas sorts."""
+    return x.argsort(kind="quicksort")
 
 
 def _stable_argsort(x: np.ndarray) -> np.ndarray:
@@ -1154,6 +1179,17 @@ TAKEN: tuple[Timed, ...] = (
     Timed("argsort", "np.argsort(np.flip(x), kind='stable')", "float64, a reversed view",
           partial(_floats, np.float64), lambda x: np.argsort(np.flip(x), kind="stable"), "argsort_f64",
           min_n=ARGSORT_MIN_N),
+    # The default kind, where no two elements are equal.
+    Timed("argsort", "np.argsort(x)", "float64", partial(_floats, np.float64), np.argsort, "argsort_default_f64",
+          min_n=ARGSORT_DEFAULT_MIN_N),
+    Timed("argsort", "np.argsort(x)", "int64, unique ids", _unique_ids, np.argsort, "argsort_default_i64",
+          min_n=ARGSORT_DEFAULT_MIN_N),
+    Timed("argsort", "x.argsort(kind='quicksort')", "int64, the whole range", _spread_ints, _quicksort_argsort,
+          "argsort_default_i64", min_n=ARGSORT_DEFAULT_MIN_N),
+    Timed("argsort", "np.argsort(x)", "uint64, the whole range", _unsigned, np.argsort, "argsort_default_u64",
+          min_n=ARGSORT_DEFAULT_MIN_N),
+    Timed("argsort", "np.argsort(x)", "float64, already sorted", _sorted_floats, np.argsort, "argsort_default_f64",
+          min_n=ARGSORT_DEFAULT_MIN_N),
     # The argsort kernels serving a stable sort of values and np.lexsort.
     Timed("sort", "np.sort(x, kind='stable')", "float64", partial(_floats, np.float64), _stable_sort,
           "sort_stable_f64", min_n=SORT_STABLE_MIN_N),
@@ -1257,7 +1293,12 @@ LEFT: tuple[Timed, ...] = (
     Timed("where", "np.where(mask, 1.0, 0.0)", "bool, half selected", partial(_mask, HALF), lambda m: np.where(m, 1.0, 0.0), None),
     Timed("where", "np.where(mask, a, np.float64(0.0))", "float32, half true", partial(_selected, np.float32, HALF),
           lambda m, a, b: np.where(m, a, np.float64(0.0)), None),
-    Timed("argsort", "np.argsort(x)", "float64, the default kind", partial(_floats, np.float64), np.argsort, None),
+    # The default kind with ties: found in a sample before the sort, or in the
+    # sorted order after it, which costs the sort.
+    Timed("argsort", "np.argsort(x)", "int64, ten values", partial(_ints, np.int64), np.argsort, None),
+    Timed("argsort", "np.argsort(x)", "int64, each value twice", _each_twice, np.argsort, None),
+    Timed("argsort", "np.argsort(x)", "float64, one late tie", _late_tie, np.argsort, None),
+    Timed("argsort", "np.argsort(x)", "float64, nearly sorted", _nearly_sorted_floats, np.argsort, None),
     Timed("argsort", "np.argsort(x, kind='stable')", "float64, nearly sorted",
           _nearly_sorted_floats, _stable_argsort, None),
     Timed("argsort", "np.argsort(x, kind='stable')", "float32", partial(_floats, np.float32), _stable_argsort, None),

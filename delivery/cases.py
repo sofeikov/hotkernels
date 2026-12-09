@@ -10838,6 +10838,18 @@ def bottleneck_cases(function: str) -> Iterator[Case]:
 # still leave it to NumPy.
 ARGSORT_MIN_N = 256
 ARGSORT_FALL_LIMIT = 8
+# The element count from which the default kind is taken, when no two
+# elements are equal (ARGSORT_DEFAULT_MIN_N in hook_method.c), and the number
+# of elements the binding's test for ties looks at before the sort
+# (HK_TIE_SAMPLE in binding.h): up to it the test sees every element.
+ARGSORT_DEFAULT_MIN_N = 256
+ARGSORT_TIE_SAMPLE = 1024
+# Element type (spec name) -> the counter of the default kind's calls.
+ARGSORT_DEFAULT_KERNELS = {"f64": "argsort_default_f64", "i64": "argsort_default_i64", "u64": "argsort_default_u64"}
+# Sizes of the default kind's cases of ties: the smallest array taken, the
+# largest whose every element the test before the sort sees and the next,
+# and one sorted with the interpreter lock released.
+ARGSORT_TIE_SIZES = (ARGSORT_DEFAULT_MIN_N, ARGSORT_TIE_SAMPLE, ARGSORT_TIE_SAMPLE + 1, 100003)
 ARGSORT_RUN_REMAINDER = 32
 # Element type (spec name) -> the kernel that sorts it.
 ARGSORT_KERNELS = {"f64": "argsort_f64", "i64": "argsort_i64", "u64": "argsort_u64"}
@@ -10937,7 +10949,8 @@ def _argsort_nan_in_order(n: int, where: str) -> tuple:
 
 
 def _argsort_order_cases(dtype: str, kernel: str, operation: str = "argsort",
-                         text: str = "x.argsort(kind='stable')", call: Callable = _stable) -> Iterator[Case]:
+                         text: str = "x.argsort(kind='stable')", call: Callable = _stable,
+                         ties_taken: bool = True) -> Iterator[Case]:
     """Yield the cases either side of the binding's tests for input in order.
 
     Args:
@@ -10946,8 +10959,11 @@ def _argsort_order_cases(dtype: str, kernel: str, operation: str = "argsort",
         operation: The operation the cases belong to.
         text: The call as text, for labels.
         call: Makes the call on the one array: a stable argsort, a stable
-            sort of values, or a lexsort by the one key. All three look at
-            the order of the array the same way.
+            sort of values, a lexsort by the one key, or an argsort of the
+            default kind. All of them look at the order of the array the
+            same way.
+        ties_taken: Whether an array with equal elements is taken. False for
+            the default kind, which leaves every such array to NumPy.
 
     Yields:
         The cases.
@@ -10958,8 +10974,9 @@ def _argsort_order_cases(dtype: str, kernel: str, operation: str = "argsort",
             return Case(operation, f"{text} {dtype} n={n} {label}", make, call, expect)
         yield case("sorted", lambda n=n: (_argsort_sorted(dtype, n),), kernel)
         yield case("strictly descending", lambda n=n: (_argsort_sorted(dtype, n)[::-1].copy(),), kernel)
-        yield case("descending with ties", partial(_argsort_descending_ties, dtype, n), kernel)
-        yield case("a few values", partial(_argsort_ties, dtype, n, False), kernel)
+        tied = kernel if ties_taken else None
+        yield case("descending with ties", partial(_argsort_descending_ties, dtype, n), tied)
+        yield case("a few values", partial(_argsort_ties, dtype, n, False), tied)
         for falls in (1, ARGSORT_FALL_LIMIT, ARGSORT_FALL_LIMIT + 1, 4 * ARGSORT_FALL_LIMIT):
             yield case(f"{falls} falls", partial(_argsort_with_falls, dtype, n, falls),
                        None if falls <= ARGSORT_FALL_LIMIT else kernel)
@@ -10977,6 +10994,189 @@ def _argsort_order_cases(dtype: str, kernel: str, operation: str = "argsort",
             yield case(f"sorted but {long} at the {place}",
                        partial(_argsort_with_tail, dtype, n, long, at_start, descending),
                        kernel if long > 4 * ARGSORT_FALL_LIMIT else ANY)
+
+
+def _default(x):
+    """Return `x.argsort()`, the default kind."""
+    return x.argsort()
+
+
+def _argsort_has_ties(x: np.ndarray) -> bool:
+    """Say whether two elements of `x` are equal as NumPy's sort compares them.
+
+    Neither of two equal elements sorts before the other: -0.0 and 0.0 are
+    equal, and so are any two NaNs, whatever their bits.
+
+    Args:
+        x: A one-dimensional array.
+
+    Returns:
+        True when some value is held by two elements or more.
+    """
+    if x.dtype.kind == "f":
+        nan = np.isnan(x)
+        if np.count_nonzero(nan) > 1:
+            return True
+        # np.unique sorts, and its sort holds -0.0 and 0.0 equal.
+        x = x[~nan]
+    return np.unique(x).size < x.size
+
+
+def _argsort_unique(dtype: str, n: int) -> np.ndarray:
+    """Build `n` distinct elements of `dtype`, shuffled, spread over the type's range.
+
+    Args:
+        dtype: Element type as a spec name.
+        n: Element count.
+
+    Returns:
+        The array.
+    """
+    rng = np.random.default_rng(SEED)
+    if dtype == "f64":
+        x = rng.standard_normal(n)
+    else:
+        info = np.iinfo(np_dtype(dtype))
+        x = rng.integers(info.min, info.max, n, dtype=np_dtype(dtype), endpoint=True)
+    # Random draws over 64 bits repeat with a chance of about n² / 2^65; drop any.
+    x = np.unique(x)
+    while x.size < n:
+        x = np.unique(np.concatenate([x, x[: n - x.size] + 1]))
+    return rng.permutation(x[:n])
+
+
+def _argsort_tie_at(dtype: str, n: int, where: str) -> tuple:
+    """Build distinct shuffled elements but for one pair of equal ones.
+
+    Args:
+        dtype: Element type as a spec name.
+        n: Element count.
+        where: Which pair: "smallest" or "largest" (the two that sort first
+            or last), or "first" or "last" (the element at that place of the
+            array is given the value of one elsewhere).
+
+    Returns:
+        The one argument of the call.
+    """
+    x = _argsort_unique(dtype, n)
+    order = np.argsort(x, kind="stable")
+    if where == "smallest":
+        x[order[1]] = x[order[0]]
+    elif where == "largest":
+        x[order[-2]] = x[order[-1]]
+    elif where == "first":
+        x[0] = x[n // 2]
+    else:
+        x[-1] = x[n // 2]
+    return (x,)
+
+
+def _argsort_with_specials(n: int, specials: tuple[float, ...], tie_largest: bool = False) -> tuple:
+    """Build distinct shuffled float64 with some special values put in at random places.
+
+    Args:
+        n: Element count.
+        specials: Values that replace as many elements: NaNs, zeros of either
+            sign, infinities. A NaN is given as its bits, so that NaNs of other
+            payloads can be told apart.
+        tie_largest: Make the two largest numbers equal too, so that a tie
+            lies next to the NaNs in sorted order.
+
+    Returns:
+        The one argument of the call.
+    """
+    x = _argsort_unique("f64", n)
+    places = np.random.default_rng(SEED + 1).choice(n, size=len(specials), replace=False)
+    for place, value in zip(places, specials):
+        x[place] = np.array(value, np.uint64).view(np.float64) if isinstance(value, int) else value
+    if tie_largest:
+        numbers = np.flatnonzero(~np.isnan(x))
+        order = numbers[np.argsort(x[numbers], kind="stable")]
+        x[order[-2]] = x[order[-1]]
+    return (x,)
+
+
+# Bits of NaNs for the default kind's cases: NumPy's own, and a negative one
+# with a payload. Two NaNs of any bits are equal to NumPy's sort.
+_ARGSORT_NAN = 0x7FF8000000000000
+_ARGSORT_OTHER_NAN = 0xFFF8000000000123
+# Special float64 values put among distinct numbers, by label, and whether
+# the array is then free of ties: zeros of either sign, NaNs and infinities.
+_ARGSORT_SPECIALS = {
+    "one NaN": ((_ARGSORT_NAN,), False, True),
+    "two NaNs": ((_ARGSORT_NAN, _ARGSORT_NAN), False, False),
+    "two NaNs of other bits": ((_ARGSORT_NAN, _ARGSORT_OTHER_NAN), False, False),
+    "one NaN and a tie just below it": ((_ARGSORT_NAN,), True, False),
+    "-0.0 alone": ((-0.0,), False, True),
+    "0.0 and -0.0": ((0.0, -0.0), False, False),
+    "inf and -inf": ((np.inf, -np.inf), False, True),
+    "inf twice": ((np.inf, np.inf), False, False),
+    "inf and a NaN": ((np.inf, _ARGSORT_NAN), False, True),
+}
+# Integers whose bits are all ones, the largest key the test before the sort
+# holds apart from the others: -1 for int64, the largest uint64.
+_ARGSORT_ALL_ONES = {"i64": -1, "u64": np.iinfo(np.uint64).max}
+
+
+def _argsort_all_ones(dtype: str, n: int, count: int) -> tuple:
+    """Build distinct shuffled integers, `count` of them all ones in their bits.
+
+    Args:
+        dtype: "i64" or "u64".
+        n: Element count.
+        count: How many elements hold the value whose bits are all ones.
+
+    Returns:
+        The one argument of the call.
+    """
+    x = _argsort_unique(dtype, n)
+    value = _ARGSORT_ALL_ONES[dtype]
+    x = x[x != value]
+    x = np.concatenate([x, np.full(n - x.size, x[0], x.dtype)])
+    x[:count] = value
+    return (np.random.default_rng(SEED).permutation(x),)
+
+
+def argsort_default_cases() -> Iterator[Case]:
+    """Yield the cases of `argsort` of the default kind.
+
+    The kernels take it on the arrays they take for a stable sort that have
+    no two equal elements, from ARGSORT_DEFAULT_MIN_N elements; an array with
+    a tie anywhere, found before the sort or after it, is NumPy's. Every value
+    class at every size checks that no array with a tie is taken; the cases
+    after it place one tie where each test must find it.
+    """
+    for dtype, kernel in ARGSORT_DEFAULT_KERNELS.items():
+        for n, _cls, label, maker in value_arrays(dtype):
+            x = maker()
+            expect = None if n < ARGSORT_DEFAULT_MIN_N or _argsort_has_ties(x) else ANY
+            yield Case("argsort", f"x.argsort() {dtype} {label}", partial(_made, maker), _default, expect)
+        yield from _argsort_order_cases(dtype, kernel, text="x.argsort()", call=_default, ties_taken=False)
+        for n in (ARGSORT_DEFAULT_MIN_N - 1, *ARGSORT_TIE_SIZES):
+            taken = kernel if n >= ARGSORT_DEFAULT_MIN_N else None
+            yield Case("argsort", f"x.argsort() {dtype} n={n} distinct",
+                       lambda dtype=dtype, n=n: (_argsort_unique(dtype, n),), _default, taken)
+            yield Case("argsort", f"np.argsort(x, kind='quicksort') {dtype} n={n} distinct",
+                       lambda dtype=dtype, n=n: (_argsort_unique(dtype, n),),
+                       lambda x: np.argsort(x, kind="quicksort"), taken)
+            yield Case("argsort", f"x[::-1].argsort() {dtype} n={n} distinct, reversed",
+                       lambda dtype=dtype, n=n: (_argsort_unique(dtype, n),), lambda x: x[::-1].argsort(), taken)
+            for where in ("smallest", "largest", "first", "last"):
+                yield Case("argsort", f"x.argsort() {dtype} n={n} distinct but the {where} tied",
+                           partial(_argsort_tie_at, dtype, n, where), _default, None)
+            yield Case("argsort", f"x.argsort() {dtype} n={n} all equal",
+                       lambda dtype=dtype, n=n: (np.full(n, 7, np_dtype(dtype)),), _default, None)
+            yield Case("argsort", f"x.argsort() {dtype} n={n} sorted but for one tie",
+                       lambda dtype=dtype, n=n: (np.sort(_argsort_tie_at(dtype, n, "last")[0]),), _default, None)
+            if dtype == "f64":
+                for label, (specials, tie_largest, distinct) in _ARGSORT_SPECIALS.items():
+                    yield Case("argsort", f"x.argsort() f64 n={n} {label}",
+                               partial(_argsort_with_specials, n, specials, tie_largest), _default,
+                               taken if distinct else None)
+            else:
+                for count in (1, 2):
+                    yield Case("argsort", f"x.argsort() {dtype} n={n} {count} all-ones",
+                               partial(_argsort_all_ones, dtype, n, count), _default, taken if count == 1 else None)
 
 
 def argsort_cases() -> Iterator[Case]:
@@ -10999,17 +11199,22 @@ def argsort_cases() -> Iterator[Case]:
                  lambda x: x.argsort(axis=0, kind="mergesort", order=None, stable=None), sweep_values=False, **taken),
         Spelling("x.argsort(kind=None, stable=True)", lambda x: x.argsort(kind=None, stable=True),
                  sweep_values=False, **taken),
-        Spelling("x.argsort()", lambda x: x.argsort(), NEVER),
-        Spelling("np.argsort(x)", np.argsort, NEVER),
-        Spelling("x.argsort(kind='quicksort')", lambda x: x.argsort(kind="quicksort"), NEVER),
+        # The default kind is taken when no two elements are equal, which
+        # depends on the data: argsort_default_cases says when.
+        Spelling("x.argsort()", lambda x: x.argsort(), MAYBE),
+        Spelling("np.argsort(x)", np.argsort, MAYBE, normalises=True),
+        Spelling("x.argsort(kind='quicksort')", lambda x: x.argsort(kind="quicksort"), MAYBE),
         Spelling("x.argsort(kind='heapsort')", lambda x: x.argsort(kind="heapsort"), NEVER),
         # NumPy reads the first letter only; the hook takes its two full names.
         Spelling("x.argsort(kind='Stable')", lambda x: x.argsort(kind="Stable"), NEVER),
         Spelling("x.argsort(kind='s')", lambda x: x.argsort(kind="s"), NEVER),
         Spelling("x.argsort(kind='merge')", lambda x: x.argsort(kind="merge"), NEVER),
         Spelling("x.argsort(kind='nonsense')", lambda x: x.argsort(kind="nonsense"), NEVER),
-        Spelling("x.argsort(stable=False)", lambda x: x.argsort(stable=False), NEVER),
-        Spelling("x.argsort(stable=None)", lambda x: x.argsort(stable=None), NEVER),
+        Spelling("x.argsort(stable=False)", lambda x: x.argsort(stable=False), MAYBE),
+        Spelling("x.argsort(stable=None)", lambda x: x.argsort(stable=None), MAYBE),
+        Spelling("x.argsort(kind='quicksort', stable=False)", lambda x: x.argsort(kind="quicksort", stable=False),
+                 NEVER),
+        Spelling("x.argsort(None)", lambda x: x.argsort(None), NEVER),
         Spelling("x.argsort(stable=1)", lambda x: x.argsort(stable=1), NEVER),
         Spelling("x.argsort(kind='stable', stable=True)", lambda x: x.argsort(kind="stable", stable=True), NEVER),
         Spelling("x.argsort(kind='stable', stable=False)", lambda x: x.argsort(kind="stable", stable=False), NEVER),
@@ -11056,6 +11261,7 @@ def argsort_cases() -> Iterator[Case]:
                                  min_n=ARGSORT_MIN_N)
     for dtype, kernel in ARGSORT_KERNELS.items():
         yield from _argsort_order_cases(dtype, kernel)
+    yield from argsort_default_cases()
     for n in ARGSORT_ORDER_SIZES:
         yield Case("argsort", f"x.argsort(kind='stable') f64 n={n} zeros of both signs and NaN, shuffled",
                    partial(_argsort_ties, "f64", n, True), _stable, "argsort_f64")

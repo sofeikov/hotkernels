@@ -344,7 +344,8 @@ class KernelInfo:
     implementation: str | None = None
     # For a row that is not a kernel of its own but another NumPy call a
     # kernel serves, the name of that kernel, as in `kernels/`: the stable
-    # np.sort and np.lexsort rows, served by the argsort kernels, and the
+    # np.sort, np.lexsort and default-kind np.argsort rows, served by the
+    # argsort kernels, and the
     # np.nanargmax, np.mean and np.flatnonzero rows, served by argmax, sum
     # and nonzero kernels. The binding
     # counts such calls apart, under this row's `name`; the report takes the
@@ -1579,6 +1580,22 @@ def _argsort(dtype: type) -> np.ndarray:
     return np.argsort(np.array(values, dtype), kind="stable")
 
 
+def _argsort_default(dtype: type) -> np.ndarray:
+    """Probe the method hook: `np.argsort(x)` of the default kind, and `kind="quicksort"`, on shuffled values.
+
+    No two values are equal, so the sorted order is one and NumPy's quicksort
+    returns it; the stable kernel must return the same.
+
+    Args:
+        dtype: Element type of the probe array.
+
+    Returns:
+        What the two calls returned.
+    """
+    x = np.array([PROBE_SORT_STEP * i % PROBE_N for i in range(PROBE_N)], dtype)
+    return [np.argsort(x), x.argsort(kind="quicksort")]
+
+
 def _stable_sort_values(dtype: type) -> np.ndarray:
     """Return the array the stable sort and lexsort probes sort: the argsort probe's values, with ties.
 
@@ -2013,6 +2030,9 @@ HOOKS: tuple[Hook, ...] = (
         Probe("argsort_f64", partial(_argsort, np.float64)),
         Probe("argsort_i64", partial(_argsort, np.int64)),
         Probe("argsort_u64", partial(_argsort, np.uint64)),
+        Probe("argsort_default_f64", partial(_argsort_default, np.float64)),
+        Probe("argsort_default_i64", partial(_argsort_default, np.int64)),
+        Probe("argsort_default_u64", partial(_argsort_default, np.uint64)),
         Probe("argsort_rows_f64", partial(_argsort_rows, np.float64)),
         Probe("argsort_rows_i64", partial(_argsort_rows, np.int64)),
     )),
@@ -2222,10 +2242,16 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("argsort_rows_i64", "argsort(axis=1)", "int64", "argsort", ("method.argsort",), builtin=True),
     KernelInfo("sort_rows_f64", "sort(axis=1)", "float64", "sort", ("function.sort", "method.sort"), builtin=True),
     KernelInfo("sort_rows_i64", "sort(axis=1)", "int64", "sort", ("function.sort", "method.sort"), builtin=True),
-    # The argsort kernels serving two other calls, counted apart: a stable
+    # The argsort kernels serving three other calls, counted apart: a stable
     # sort of a one-dimensional array's values (np.sort(x, kind='stable') and
-    # x.sort(kind='stable')), and each key of np.lexsort, counted once per key.
+    # x.sort(kind='stable')), np.argsort of the default kind, and each key of
+    # np.lexsort, counted once per key.
     *(KernelInfo(f"sort_stable_{suffix}", "np.sort, stable", elements, "sort", ("function.sort", "method.sort"),
+                 served_by=f"argsort_{suffix}")
+      for suffix, elements in (("f64", "float64"), ("i64", "int64"), ("u64", "uint64"))),
+    # The default kind, and kind='quicksort', of an array with no two equal
+    # elements; one with ties is NumPy's.
+    *(KernelInfo(f"argsort_default_{suffix}", "np.argsort", elements, "argsort", ("method.argsort",),
                  served_by=f"argsort_{suffix}")
       for suffix, elements in (("f64", "float64"), ("i64", "int64"), ("u64", "uint64"))),
     KernelInfo("lexsort_f64", "np.lexsort", "float64", "lexsort", ("slot.argsort.f64",), served_by="argsort_f64"),
