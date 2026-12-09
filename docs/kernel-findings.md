@@ -286,6 +286,7 @@ Until [issue 419](https://github.com/sofeikov/hotkernels/issues/419) every NaN t
 - **On ARM64 every claim holds** (Apple M1 Pro, NumPy 2.5.5). All sixteen pass `judge check` on all their patterns, kernel and naive C alike.
 - **`clip` keeps a signalling NaN.** NumPy's `np.clip` returns every NaN with its input's bits, signalling ones unquieted, and so do both ARM64 kernels: a signalling NaN raises the invalid flag, and the fast path then redoes the array on the exact one, which moves the NaN as it is. This is the mechanism [clip-in-place-design.md](clip-in-place-design.md) describes, now under test out of place.
 - **The maxima carry a NaN's payload and sign.** A running maximum carries the first NaN forward bit for bit, and an all-NaN reduction returns that NaN, on the kernels and in NumPy's ARM64 build alike.
+- **So do the 31 other kernels with a float input**, checked from copies of their specs with all three patterns on every float input and nothing committed: argmax and argmin, the stable sort, `atan2`, `count_nonzero`, `cumsum`, `histogram`, `interp`, the bottleneck and NaN-aware reductions, the searches and `sum`. They do not opt in, since their designs claim nothing about these bits ([issue 272](https://github.com/sofeikov/hotkernels/issues/272)).
 - **x86-64 was not run.** Whether the x86-64 kernels of the sixteen keep the bits is for a `judge check` of each on that machine to show; the command is in [nan-patterns-design.md](nan-patterns-design.md#results-on-arm64).
 
 ## Results by family

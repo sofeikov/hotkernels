@@ -92,6 +92,8 @@ Measured on the Apple M1 Pro, NumPy 2.5.5. `uv run judge check <kernel> --unlock
 - **NumPy keeps every pattern through `np.clip`**, signalling ones included: the oracle's output has the input's bits. So does the kernel: the invalid flag a signalling NaN raises sends `clip`'s fast path to the exact one, which copies the NaN as it is.
 - **The maxima keep the payload and the sign** on ARM64, kernels and NumPy alike: a running maximum carries the first NaN forward bit for bit, and an all-NaN reduction returns that NaN.
 
+**The kernels left out pass too.** Every other kernel with a float input, 31 of them (`argmax`, `argmin`, `argsort_f64`, `atan2_f64`, `count_nonzero_f64`, `cumsum`, `histogram_f64`, `interp_f64`, the bottleneck and NaN-aware reductions, the searches, `sum`), was checked from a copy of its directory with all three patterns on every float input, nothing of it committed. All 31 pass on ARM64, kernel and naive C: NumPy's ARM64 build and these kernels agree on every one of these NaNs. That does not make them opt in. Their designs promise nothing about these bits, which NumPy's other builds may set differently, so whether they must keep them is [issue 272](https://github.com/sofeikov/hotkernels/issues/272)'s question; the survey is evidence for it, from one machine.
+
 x86-64 was not run. The x86-64 kernels of the same sixteen have to be checked on that machine:
 
 ```bash
