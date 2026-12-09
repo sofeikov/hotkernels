@@ -18,14 +18,14 @@ np = get_lazy()    # where `import numpy as np` stood
 
 Kernels are written by coding agents iterating against a judge. The judge checks every kernel against NumPy and times it against NumPy and naive `clang -O3` C.
 
-There are 72 kernels, for 26 NumPy operations and four functions of bottleneck, on two architectures written separately against the same specs: ARM64 NEON for Apple Silicon, and x86-64 AVX2 for Linux on processors of the x86-64-v3 level. Seventy return NumPy's result, or bottleneck's, bit for bit, and `install()` installs 69 of them: one-dimensional `np.nonzero` has two kernels, of which `nonzero_from_bool` serves it on Apple Silicon and `nonzero_bool` on x86-64 ([docs/nonzero-from-design.md](docs/nonzero-from-design.md)). One of the 69, `np.arctan2`'s, reproduces the C library, macOS's on Apple Silicon and glibc's on Linux, and is installed only after `install()` has compared it with the library on the machine. The two float `np.cumsum` kernels are within a declared tolerance and are installed on request.
+There are 72 kernels, for 26 NumPy operations and four functions of bottleneck, on two architectures written separately against the same specs: ARM64 NEON for Apple Silicon, and x86-64 AVX2 for Linux on processors of the x86-64-v3 level. Seventy return NumPy's result, or bottleneck's, bit for bit, and `install()` installs 69 of them: one-dimensional `np.nonzero` has two kernels, of which `nonzero_from_bool` serves it on Apple Silicon and `nonzero_bool` on x86-64 ([docs/nonzero-from-design.md](docs/nonzero-from-design.md)). One of the 69, `np.arctan2`'s, reproduces macOS's C library and is installed on Apple Silicon only, after `install()` has compared it with that library. The two float `np.cumsum` kernels are within a declared tolerance and are installed on request.
 
 Which calls are served, on which element types and under what conditions, is in [Getting started](https://sofeikov.github.io/hotkernels/start/#what-gets-faster). How each kernel works, and where assembly could not win, is in [docs/kernel-findings.md](docs/kernel-findings.md). How the lazy layer and fusion work is in [docs/lazy-design.md](docs/lazy-design.md) and [docs/lazy-fusion-design.md](docs/lazy-fusion-design.md).
 
 ## At a glance
 
 - **`install()` on whole programs, unmodified: 1.00x to 6.00x on nineteen,** the 6.00x this repository's example at its small size on an Apple M4 Max. empyrical's risk statistics on 6 series of 50,400 daily returns run 3.93x faster and scikit-learn's classifier metrics on a million predictions 3.48x on an Apple M1 Pro; a pandas filter is 5.76x on an Apple M4 Max. Ten of the nineteen gain under 1.15x. See [Whole programs](#whole-programs).
-- **`install()` on single calls is faster still.** `x[mask]` on 1,048,576 float32 elements, half selected, is 30.0x faster from Python on the M1 Pro and 14.7x on an Intel Core i5-14600KF. See [NumPy calls from Python](#numpy-calls-from-python).
+- **`install()` on single calls is faster still.** `x[mask]` on 1,048,576 float32 elements, half selected, is 30.0x faster from Python on the M1 Pro and 18.2x on an Intel Core i5-14600KF. See [NumPy calls from Python](#numpy-calls-from-python).
 - **`install()` with fusion, against plain NumPy, on programs that are expressions on large arrays:** a lid-driven cavity flow on a grid of 401 × 401 is 2.80x faster on the M1 Pro and 3.09x on the i5-14600KF, a weather model's horizontal diffusion on 256 × 256 × 160 points 2.34x and 2.31x, an ocean model's equation of state on 204 × 204 × 26 points 1.68x and 1.69x. `install()` alone gives these three 0.97x to 1.06x. perlin-numpy's fractal noise on an image of 2,048 × 2,048 is 1.96x and 2.04x, where `install()` alone gives it 1.00x on the i5-14600KF. See [Whole programs, fused](#whole-programs-fused-prototype).
 - **Fusion adds nothing where `install()` already serves the calls.** The pandas filter on 30 million elements is 5.14x both ways on the M1 Pro, and scikit-learn's metrics are 3.56x with `install()` and 3.50x with fusion on top, timed together by the fusion tool (3.48x for `install()` in the run of the bullet above).
 - **It loses on small arrays,** where each call it makes at once costs more than NumPy's own. A decision by `np.argmin` on 81,920 samples is 1.65x with `install()` and 1.20x with fusion on the M1 Pro; Karpathy's character RNN is 0.98x of plain NumPy there and 0.97x on the i5-14600KF.
@@ -63,6 +63,7 @@ Programs run unmodified, on plain NumPy and again after `hotkernels.install()`, 
 | `astropy_timeseries` | Astropy: sigma clipping, biweight, Lomb–Scargle periodograms, Bayesian blocks | M1 Pro | 10 light curves of 5,000 points, 4 images of 1,024 × 1,024 | 1,534.9 ms | 1,529.3 ms | 1.00x |
 
 - **Apple M1 Pro rows** are ten applications at the larger of their two sizes: `uv run --group apps delivery apps --profile --record` and the same with `--set second`, the best of 7 alternating rounds, at load averages of 2.95 and 3.41, so the times are rough. At their smaller sizes the ten gain 1.00x to 3.52x. Both sizes, the calls each program makes and where its time goes are in [delivery/results/apple-m1-pro-apps.md](delivery/results/apple-m1-pro-apps.md) and [apple-m1-pro-apps-second.md](delivery/results/apple-m1-pro-apps-second.md), and what follows from them in [docs/applications-findings.md](docs/applications-findings.md) and [docs/applications-second-findings.md](docs/applications-second-findings.md).
+- **On an Intel Core i5-14600KF** the first five applications run 1.02x to 3.73x faster at their larger size (`sklearn_metrics` 3.73x, `empyrical_stats` 2.33x, `trimesh_mesh` 1.30x, `mlp_train` 1.29x, `min_char_rnn` 1.02x), results identical, from the same command at a load average of 0.70, without a profile: [delivery/results/intel-r-core-tm-i5-14600kf-apps.md](delivery/results/intel-r-core-tm-i5-14600kf-apps.md), compared with the M1 Pro in [docs/applications-findings.md](docs/applications-findings.md#x86-64-the-five-on-the-intel-core-i5-14600kf).
 - **Apple M4 Max rows** are nine workloads from `uv run --group workloads delivery workloads --record`, the best of alternating runs, at a load average of 2.12. A workload's size is set by its run time: M is about 100 ms on plain NumPy and S about 10 ms. Both sizes are in [delivery/results/apple-m4-max-workloads.md](delivery/results/apple-m4-max-workloads.md); the design is [docs/workloads-design.md](docs/workloads-design.md), and the nightly runs are drawn on the site's [Over time](https://sofeikov.github.io/hotkernels/report/history/) page.
 - **"Ours" marks a program written in this repository.** The others are libraries called as a user calls them, or published benchmarks copied unchanged. `examples/workload.py` was written to show the effect of the one line and uses eleven of the served operations; on the M1 Pro, on two million elements, it runs in 45 ms on plain NumPy and 8.4 ms with hotkernels.
 - **Ten of the nineteen gain under 1.15x.** Where their time goes instead, program by program, is in the findings documents above.
@@ -115,42 +116,42 @@ One Python statement, timed from call to result on plain NumPy and after `hotker
 
 | Statement | Elements | M1 Pro: 16 | M1 Pro: 1,048,576 | M4 Max: 1,048,576 | i5-14600KF: 16 | i5-14600KF: 1,048,576 |
 |---|---|---|---|---|---|---|
-| `np.argmax(x)` | float32 | 15.3x | 8.90x | 9.38x | 15.1x | 1.88x |
-| `x.argmax()` | float32 | 3.94x | 8.88x | 9.48x | 3.86x | 1.79x |
-| `np.clip(x, -0.5, 0.5)` | float32 | 10.4x | 7.98x | 5.39x | 7.47x | 1.04x |
-| `np.clip(x, -0.5, 0.5)` | float64 | 8.79x | 3.18x | 2.55x | 6.88x | 1.05x |
-| `x[mask]`, half selected | float32 | 2.28x | 30.0x | 28.6x | 2.50x | 14.7x |
-| `x[mask]`, half selected | float64 | 2.32x | 15.8x | 16.6x | 2.43x | 10.1x |
-| `x[mask] = 0.0`, half selected | float64 | 5.76x | 20.3x | 21.9x | 7.42x | 17.7x |
-| `np.nonzero(mask)`, few selected | bool | 1.24x | 13.5x | 13.1x | 1.23x | 12.3x |
-| `np.nonzero(m)`, rows of 22, few True | bool | 1.36x | 27.1x | — | — | 24x |
-| `np.cumsum(x)` | int64 | 1.89x | 12.3x | 11.2x | 1.96x | 5.98x |
-| `x.astype(np.float32)` | uint8 | 1.71x | 5.02x | 5.89x | 2.01x | 1.04x |
-| `np.sum(x)` | uint8 | 32.5x | 14.9x | 14.7x | 37.0x | 41.7x |
-| `np.count_nonzero(x)` | float64 | 3.47x | 3.56x | 3.34x | 3.06x | 4.28x |
-| `np.histogram(x, 50, (-3.0, 3.0))` | float64 | 6.88x | 9.35x | 8.77x | 6.18x | 7.21x |
-| `np.bincount(x)` | uint8 | 2.18x | 6.74x | 6.94x | 2.92x | 4.13x |
-| `np.isin(x, eight_values)` | int64 | 63.4x | 18.1x | 15.9x | 67.9x | 34.6x |
-| `np.searchsorted(a, v)` | float64 | 1.49x | 8.14x | 8.05x | 1.49x | 3.94x |
-| `np.searchsorted(a, v, side='right')` | float64 | 1.41x | 8.79x | 7.93x | 1.46x | 3.66x |
-| `np.digitize(x, bins)`, 1,000 bin edges | float64 | 1.12x | 26.9x | 28.0x | 1.13x | 4.76x |
-| `np.interp(x, xp, fp)` | float64 | 4.61x | 22.8x | 15.8x | 3.73x | 5.58x |
-| `np.cumsum(mask)`, half True | bool | 2.73x | 17.5x | — | 3.01x | 9.05x |
-| `np.maximum.accumulate(x)` | int64 | 2.39x | 14.2x | — | 2.63x | 5.19x |
-| `np.fmax.accumulate(x)` | float64 | 2.38x | 12.9x | — | 2.72x | 5.07x |
-| `np.fmax.reduceat(x, starts)`, runs of 16, 5% NaN | float64 | 2.77x | 3.06x | — | 2.58x | 12.0x |
-| `m.any(axis=1)`, rows of 22 | bool | 4.78x | 24.1x | — | 5.10x | 42.6x |
-| `np.bincount(x)`, codes 0 to 63 | int16 | 3.85x | 9.39x | — | 3.88x | 4.54x |
-| `np.bincount(x)`, codes 0 to 63 | int64 | 2.29x | 4.23x | — | 2.27x | 1.93x |
-| `np.where(c, a, b)`, half true | float64 | 3.89x | 1.54x | — | 4.64x | 5.92x |
+| `np.argmax(x)` | float32 | 15.3x | 8.90x | 9.38x | 15.1x | 1.31x |
+| `x.argmax()` | float32 | 3.94x | 8.88x | 9.48x | 3.80x | 1.26x |
+| `np.clip(x, -0.5, 0.5)` | float32 | 10.4x | 7.98x | 5.39x | 7.84x | 1.04x |
+| `np.clip(x, -0.5, 0.5)` | float64 | 8.79x | 3.18x | 2.55x | 6.84x | 1.06x |
+| `x[mask]`, half selected | float32 | 2.28x | 30.0x | 28.6x | 2.47x | 18.2x |
+| `x[mask]`, half selected | float64 | 2.32x | 15.8x | 16.6x | 2.43x | 9.97x |
+| `x[mask] = 0.0`, half selected | float64 | 5.76x | 20.3x | 21.9x | 7.20x | 17.7x |
+| `np.nonzero(mask)`, few selected | bool | 1.24x | 13.5x | 13.1x | 1.23x | 12.4x |
+| `np.nonzero(m)`, rows of 22, few True | bool | 1.36x | 27.1x | — | 1.50x | 23.8x |
+| `np.cumsum(x)` | int64 | 1.89x | 12.3x | 11.2x | 1.99x | 5.39x |
+| `x.astype(np.float32)` | uint8 | 1.71x | 5.02x | 5.89x | 1.90x | 1.04x |
+| `np.sum(x)` | uint8 | 32.5x | 14.9x | 14.7x | 34.9x | 49.9x |
+| `np.count_nonzero(x)` | float64 | 3.47x | 3.56x | 3.34x | 2.94x | 4.24x |
+| `np.histogram(x, 50, (-3.0, 3.0))` | float64 | 6.88x | 9.35x | 8.77x | 6.66x | 8.27x |
+| `np.bincount(x)` | uint8 | 2.18x | 6.74x | 6.94x | 2.85x | 4.13x |
+| `np.isin(x, eight_values)` | int64 | 63.4x | 18.1x | 15.9x | 68.0x | 22.9x |
+| `np.searchsorted(a, v)` | float64 | 1.49x | 8.14x | 8.05x | 1.49x | 3.65x |
+| `np.searchsorted(a, v, side='right')` | float64 | 1.41x | 8.79x | 7.93x | 1.44x | 3.66x |
+| `np.digitize(x, bins)`, 1,000 bin edges | float64 | 1.12x | 26.9x | 28.0x | 1.15x | 4.51x |
+| `np.interp(x, xp, fp)` | float64 | 4.61x | 22.8x | 15.8x | 3.67x | 5.43x |
+| `np.cumsum(mask)`, half True | bool | 2.73x | 17.5x | — | 3.01x | 9.14x |
+| `np.maximum.accumulate(x)` | int64 | 2.39x | 14.2x | — | 2.55x | 5.96x |
+| `np.fmax.accumulate(x)` | float64 | 2.38x | 12.9x | — | 2.63x | 4.75x |
+| `np.fmax.reduceat(x, starts)`, runs of 16, 5% NaN | float64 | 2.77x | 3.06x | — | 2.53x | 11.6x |
+| `m.any(axis=1)`, rows of 22 | bool | 4.78x | 24.1x | — | 5.12x | 42.0x |
+| `np.bincount(x)`, codes 0 to 63 | int16 | 3.85x | 9.39x | — | 3.92x | 4.82x |
+| `np.bincount(x)`, codes 0 to 63 | int64 | 2.29x | 4.23x | — | 2.34x | 1.96x |
+| `np.where(c, a, b)`, half true | float64 | 3.89x | 1.54x | — | 4.37x | 5.41x |
 
-Apple M1 Pro, Apple M4 Max and Intel Core i5-14600KF, NumPy 2.5.5 on each. `uv run delivery time --record`, at load averages of 1.13, 2.02 and 0.81; on the Intel machine the timing thread is pinned to a performance core. On the i5-14600KF the row for `np.nonzero(m)` on a matrix is from later runs of `uv run delivery time --only nonzero`. A dash is a statement not in that machine's recorded run. Every statement at 16, 4,096 and 1,048,576 elements, with its times, is in [delivery/results/apple-m1-pro.md](delivery/results/apple-m1-pro.md), [apple-m4-max.md](delivery/results/apple-m4-max.md) and [intel-r-core-tm-i5-14600kf.md](delivery/results/intel-r-core-tm-i5-14600kf.md).
+Apple M1 Pro, Apple M4 Max and Intel Core i5-14600KF, NumPy 2.5.5 on each. `uv run delivery time --record`, at load averages of 1.13, 2.02 and 0.74; on the Intel machine the timing thread is pinned to a performance core, and the run is of `v0.4.0` with no other timing running. On the i5-14600KF `np.argmax` and `np.argmin` at 1,048,576 elements vary from run to run: hotkernels takes 45 µs in some runs and up to 66 µs in others, while NumPy stays at 84 to 86 µs, so the same statement is 1.25x to 1.31x in the recorded run and 1.8x to 1.9x in three runs of `uv run delivery time --only argmax` just after it. A dash is a statement not in that machine's recorded run. Every statement at 16, 4,096 and 1,048,576 elements, with its times, is in [delivery/results/apple-m1-pro.md](delivery/results/apple-m1-pro.md), [apple-m4-max.md](delivery/results/apple-m4-max.md) and [intel-r-core-tm-i5-14600kf.md](delivery/results/intel-r-core-tm-i5-14600kf.md).
 
 - **At 16 elements most of the gain is NumPy's own call path being skipped, not the kernel.** `np.clip(x, -0.5, 0.5)` on 16 elements takes 1.5 µs on plain NumPy on the M1 Pro, nearly all of it NumPy's Python wrapper and ufunc machinery, and about 140 ns with hotkernels, which calls the kernel before any of that runs when the bounds are plain numbers and there is no `out`, or `out` is `x` itself.
-- **NumPy is a different opponent on x86-64.** It has AVX2 loops of its own for `argmax`, `clip` and `astype` there, so at a million elements those gain 1.0x to 1.9x there, far less than on Apple Silicon.
+- **NumPy is a different opponent on x86-64.** It has AVX2 loops of its own for `argmax`, `clip` and `astype` there, so at a million elements those gain 1.0x to 1.9x there, far less than on Apple Silicon. For the same reason `np.clip(x, lo, hi, out=x)` is clipped in place by hotkernels there only up to 2 MB of array: above that the copy it needs made it up to a quarter slower than NumPy, so the call is NumPy's.
 - **A call no kernel takes costs under a nanosecond more**, or a percent or so where a hook has to read its arguments. On the M1 Pro `x[3]` takes 66.7 ns on plain NumPy and 66.6 ns with hotkernels installed; `np.clip(x, -0.5, None)` takes 1.02 µs and 1.04 µs.
-- **`np.searchsorted` and `np.interp` are timed with as many needles as elements**, and `np.digitize` with 1,000 bin edges. With a sorted array of 1,000 elements and a million needles `np.searchsorted` is 27x faster on either side on the M1 Pro and `np.interp` 19x; on the i5-14600KF they are 4.9x, 4.8x on the right side, and 3.6x. On float32 arrays and needles, which NumPy searches as slowly as float64, the M1 Pro is 11x faster than NumPy with a million needles against a million elements and 32x against 1,000, from `delivery time` on a busy machine and not yet in the table above.
-- **Checked from Python.** 690,890 calls on each architecture, to NumPy and to bottleneck, give the same result, exceptions and warnings with hotkernels as without, and NumPy's own test suite gives the same outcome for each of its 47,234 tests.
+- **`np.searchsorted` and `np.interp` are timed with as many needles as elements**, and `np.digitize` with 1,000 bin edges. With a sorted array of 1,000 elements and a million needles `np.searchsorted` is 27x faster on either side on the M1 Pro and `np.interp` 19x; on the i5-14600KF they are 4.6x, 4.5x on the right side, and 3.7x. On float32 arrays and needles, which NumPy searches as slowly as float64, the M1 Pro is 11x faster than NumPy with a million needles against a million elements and 32x against 1,000, from `delivery time` on a busy machine and not yet in the table above.
+- **Checked from Python.** 691,286 calls on each architecture, to NumPy and to bottleneck, give the same result, exceptions and warnings with hotkernels as without, and NumPy's own test suite gives the same outcome for each of its 47,234 tests.
 
 ### The kernels as native functions
 
@@ -239,7 +240,7 @@ Apple M1 Pro and Apple M4 Max with Apple clang 21, Intel Core i5-14600KF on Linu
 - **The judge** (`judge/`): checks a kernel for correctness and memory safety, and reports how fast it is. It runs on macOS ARM64 and on Linux x86-64.
 - **Fixture kernels** (`judge/fixtures/`): `argmax_f32`, `compress_f32`, `compress_scratch_f32`, `tally_u8` and `rank_u8`, used to test the judge itself, each with an ARM64 and an x86-64 version.
 - **The survey** (`survey/`): measures NumPy against naive C per operation, to decide which kernels are worth writing. It runs on macOS ARM64 and on Linux x86-64. Recorded results for both are in `survey/results/`.
-- **Kernels** (`kernels/`): 72 kernels for 26 NumPy operations and four functions of bottleneck, each with a spec, a naive C reference and, where assembly beats the C, an assembly version per architecture: 60 for ARM64 and 66 for x86-64. Each kernel's `attempts.md` lists every optimisation tried, kept or not.
+- **Kernels** (`kernels/`): 72 kernels for 26 NumPy operations and four functions of bottleneck, each with a spec, a naive C reference and, where assembly beats the C, an assembly version per architecture: 60 for ARM64 and 65 for x86-64. Each kernel's `attempts.md` lists every optimisation tried, kept or not.
 - **The package** (`hotkernels/`): what a user installs. A C extension points NumPy at the kernels, and `install()`, `uninstall()`, `enabled()` and `report()` control it; `profile()` records which NumPy calls a program makes and why hotkernels left each one it did not serve. `install()` installs the 57 kernels that return NumPy's result bit for bit (`np.arctan2`'s on Apple Silicon only), and the 12 that return bottleneck's for its `nanmean`, `nanstd`, `nanmin` and `nanmax` once bottleneck is imported (pandas and empyrical call them instead of NumPy's), beside loops of its own such as the selection that serves `np.median`, `np.quantile`, `np.percentile` and bottleneck's `nanmedian`; `install(inexact=True)` the other two.
 - **The delivery tool** (`delivery/`): tests and times the package from Python. Recorded timings are in `delivery/results/`.
 - **The lazy layer with fusion, a prototype** (`prototypes/lazy/`): `get_lazy()` gives a stand-in for the `numpy` module whose arrays write NumPy calls down as a graph ([docs/lazy-design.md](docs/lazy-design.md)), and with `fuse.enable()` an expression on float64 arrays in that graph is computed by fused kernels in one pass, block by block, with NumPy's bits, while `hotkernels.install()` serves the calls it cannot fuse ([docs/lazy-fusion-design.md](docs/lazy-fusion-design.md)). Eighty-one fused kernels in `prototypes/lazy/kernels/`, checked by the judge as the package's kernels are: fifteen written by hand and sixty-six by `prototypes/lazy/make_kernel.py` from the names of their shapes. All eighty-one are NEON assembly on ARM64; on x86-64 three are AVX2 assembly and the other seventy-eight their compiled C. Twenty-seven programs in `prototypes/lazy/programs/corpus.py`, twenty-six of them timed, and ten from other codebases in `codebases.py`, with the tools that time them, mine them for shapes and measure what fusion could still take. Tested in `tests/test_lazy_*.py`. None of it is part of the package.

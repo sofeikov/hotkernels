@@ -1,0 +1,1306 @@
+{
+  "meta": {
+    "cpu": "Intel(R) Core(TM) i5-14600KF",
+    "pinned_cpu": 10,
+    "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+    "numpy": "2.5.5",
+    "python": "3.13.15",
+    "git": "1b487e5",
+    "load_average": 0.7,
+    "set": "first",
+    "libraries": {
+      "trimesh": "5.2.1",
+      "scikit-learn": "1.9.1",
+      "empyrical-reloaded": "0.7.3",
+      "pandas": "3.1.1",
+      "scipy": "1.18.1",
+      "scikit-image": "0.26.0",
+      "astropy": "8.0.3"
+    },
+    "unfinished_ci_runs": 6,
+    "sampler": null,
+    "no_profile": "`perf` may not sample (it said \"Failure to open any events for recording.\"); kernel.perf_event_paranoid is 4, which forbids it: `sudo sysctl kernel.perf_event_paranoid=2` lets a user sample its own processes in user space, 1 adds the kernel"
+  },
+  "rows": [
+    {
+      "timing": {
+        "name": "mlp_train",
+        "size": "small",
+        "title": "Training a two-layer perceptron by mini-batch gradient descent",
+        "source": "written for this study",
+        "data": "12,000 examples of 196 float64 inputs, 64 hidden units, batches of 128, 2 epochs",
+        "repeats": 3,
+        "numpy_ms": 42.00768733333333,
+        "hotkernels_ms": 34.71026833333333,
+        "inexact_ms": 33.29555966666667,
+        "numpy_median_ms": 43.245111666666666,
+        "hotkernels_median_ms": 35.92198033333333,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.argmax",
+            "elements": "float64",
+            "calls": 2
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "64-bit",
+            "calls": 376
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "float64",
+            "calls": 188
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 4140
+          }
+        ],
+        "left": [
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "np.sum",
+            "elements": "",
+            "calls": 940
+          },
+          {
+            "call": "np.mean",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 384
+          }
+        ]
+      },
+      "profile": null
+    },
+    {
+      "timing": {
+        "name": "mlp_train",
+        "size": "large",
+        "title": "Training a two-layer perceptron by mini-batch gradient descent",
+        "source": "written for this study",
+        "data": "12,000 examples of 784 float64 inputs, 256 hidden units, batches of 128, 2 epochs",
+        "repeats": 1,
+        "numpy_ms": 257.053925,
+        "hotkernels_ms": 199.909161,
+        "inexact_ms": 194.420954,
+        "numpy_median_ms": 265.690129,
+        "hotkernels_median_ms": 231.776694,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.argmax",
+            "elements": "float64",
+            "calls": 2
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "64-bit",
+            "calls": 376
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "float64",
+            "calls": 188
+          },
+          {
+            "call": "x += y",
+            "elements": "float64",
+            "calls": 188
+          },
+          {
+            "call": "x -= y",
+            "elements": "float64",
+            "calls": 188
+          },
+          {
+            "call": "x *= y",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 2635
+          }
+        ],
+        "left": [
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "np.sum",
+            "elements": "",
+            "calls": 940
+          },
+          {
+            "call": "np.mean",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 1889
+          }
+        ]
+      },
+      "profile": null
+    },
+    {
+      "timing": {
+        "name": "min_char_rnn",
+        "size": "small",
+        "title": "min-char-rnn.py, a character-level recurrent network",
+        "source": "https://gist.github.com/karpathy/d4dee566867f8291f086 (Andrej Karpathy), copied unchanged",
+        "data": "300 iterations, 100 hidden units, sequences of 25 characters, a vocabulary of 58",
+        "repeats": 1,
+        "numpy_ms": 200.472702,
+        "hotkernels_ms": 171.259295,
+        "inexact_ms": 171.560305,
+        "numpy_median_ms": 202.247401,
+        "hotkernels_median_ms": 173.91208,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.clip",
+            "elements": "float64",
+            "calls": 1500
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 143403
+          }
+        ],
+        "left": [
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 600
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 600
+          },
+          {
+            "call": "np.sum",
+            "elements": "",
+            "calls": 8100
+          },
+          {
+            "call": "np.searchsorted",
+            "elements": "",
+            "calls": 600
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 9301
+          }
+        ]
+      },
+      "profile": null
+    },
+    {
+      "timing": {
+        "name": "min_char_rnn",
+        "size": "large",
+        "title": "min-char-rnn.py, a character-level recurrent network",
+        "source": "https://gist.github.com/karpathy/d4dee566867f8291f086 (Andrej Karpathy), copied unchanged",
+        "data": "300 iterations, 100 hidden units, sequences of 25 characters, a vocabulary of 1,000",
+        "repeats": 1,
+        "numpy_ms": 1363.352704,
+        "hotkernels_ms": 1333.000937,
+        "inexact_ms": 1334.777548,
+        "numpy_median_ms": 1370.936842,
+        "hotkernels_median_ms": 1342.32416,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.clip",
+            "elements": "float64",
+            "calls": 1500
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 124201
+          }
+        ],
+        "left": [
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 600
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 600
+          },
+          {
+            "call": "np.sum",
+            "elements": "",
+            "calls": 8100
+          },
+          {
+            "call": "np.searchsorted",
+            "elements": "",
+            "calls": 600
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 28503
+          }
+        ]
+      },
+      "profile": null
+    },
+    {
+      "timing": {
+        "name": "trimesh_mesh",
+        "size": "small",
+        "title": "Processing a triangle mesh: build, measure, sample, section, subdivide",
+        "source": "trimesh, called as a library",
+        "data": "5,120 faces, 12,500 surface samples",
+        "repeats": 11,
+        "numpy_ms": 9.268549545454546,
+        "hotkernels_ms": 7.318882363636363,
+        "inexact_ms": 7.266866818181819,
+        "numpy_median_ms": 9.424595181818182,
+        "hotkernels_median_ms": 7.366720818181818,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.clip",
+            "elements": "float64",
+            "calls": 3
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 15
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "64-bit",
+            "calls": 16
+          },
+          {
+            "call": "x[idx] = v",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "np.nonzero",
+            "elements": "bool",
+            "calls": 9
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "bool",
+            "calls": 4
+          },
+          {
+            "call": "np.sum",
+            "elements": "uint8",
+            "calls": 1
+          },
+          {
+            "call": "np.sum",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "np.sum(x, axis=-1)",
+            "elements": "float64",
+            "calls": 2
+          },
+          {
+            "call": "np.bincount",
+            "elements": "int64",
+            "calls": 1
+          },
+          {
+            "call": "np.searchsorted",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "m.any(axis=1)",
+            "elements": "bool",
+            "calls": 1
+          },
+          {
+            "call": "np.argsort, stable",
+            "elements": "uint64",
+            "calls": 3
+          },
+          {
+            "call": "sort(axis=1)",
+            "elements": "int64",
+            "calls": 6
+          },
+          {
+            "call": "np.round",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 112
+          }
+        ],
+        "left": [
+          {
+            "call": "x[mask]",
+            "elements": "",
+            "calls": 19
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "",
+            "calls": 6
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "",
+            "calls": 9
+          },
+          {
+            "call": "x[idx] = v",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 19
+          },
+          {
+            "call": "np.sum",
+            "elements": "",
+            "calls": 5
+          },
+          {
+            "call": "np.unique",
+            "elements": "",
+            "calls": 6
+          },
+          {
+            "call": "np.argsort, stable",
+            "elements": "",
+            "calls": 4
+          },
+          {
+            "call": "np.round",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 132
+          }
+        ]
+      },
+      "profile": null
+    },
+    {
+      "timing": {
+        "name": "trimesh_mesh",
+        "size": "large",
+        "title": "Processing a triangle mesh: build, measure, sample, section, subdivide",
+        "source": "trimesh, called as a library",
+        "data": "81,920 faces, 200,000 surface samples",
+        "repeats": 1,
+        "numpy_ms": 148.72459,
+        "hotkernels_ms": 114.745238,
+        "inexact_ms": 115.365505,
+        "numpy_median_ms": 149.90266,
+        "hotkernels_median_ms": 116.136824,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.clip",
+            "elements": "float64",
+            "calls": 3
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 15
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "64-bit",
+            "calls": 16
+          },
+          {
+            "call": "x[idx] = v",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "np.nonzero",
+            "elements": "bool",
+            "calls": 9
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "bool",
+            "calls": 4
+          },
+          {
+            "call": "np.sum",
+            "elements": "uint8",
+            "calls": 1
+          },
+          {
+            "call": "np.sum",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "np.sum(x, axis=-1)",
+            "elements": "float64",
+            "calls": 2
+          },
+          {
+            "call": "np.bincount",
+            "elements": "int64",
+            "calls": 1
+          },
+          {
+            "call": "np.searchsorted",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "m.any(axis=1)",
+            "elements": "bool",
+            "calls": 1
+          },
+          {
+            "call": "np.argsort, stable",
+            "elements": "uint64",
+            "calls": 3
+          },
+          {
+            "call": "sort(axis=1)",
+            "elements": "int64",
+            "calls": 6
+          },
+          {
+            "call": "x += y",
+            "elements": "float64",
+            "calls": 10
+          },
+          {
+            "call": "x -= y",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "x *= y",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "x /= y",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 32
+          }
+        ],
+        "left": [
+          {
+            "call": "x[mask]",
+            "elements": "",
+            "calls": 19
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "",
+            "calls": 6
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "",
+            "calls": 9
+          },
+          {
+            "call": "x[idx] = v",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 19
+          },
+          {
+            "call": "np.sum",
+            "elements": "",
+            "calls": 5
+          },
+          {
+            "call": "np.unique",
+            "elements": "",
+            "calls": 6
+          },
+          {
+            "call": "np.argsort, stable",
+            "elements": "",
+            "calls": 4
+          },
+          {
+            "call": "np.round",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 213
+          }
+        ]
+      },
+      "profile": null
+    },
+    {
+      "timing": {
+        "name": "sklearn_metrics",
+        "size": "small",
+        "title": "Scoring a classifier: ROC, precision-recall, calibration, confusion matrix",
+        "source": "scikit-learn (sklearn.metrics, sklearn.calibration), called as a library",
+        "data": "50,000 binary predictions, 15,000 predictions over 10 classes",
+        "repeats": 1,
+        "numpy_ms": 52.180773,
+        "hotkernels_ms": 16.764037,
+        "inexact_ms": 16.702154,
+        "numpy_median_ms": 52.793378,
+        "hotkernels_median_ms": 16.878943,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.argmax",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 53
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "32-bit",
+            "calls": 4
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "64-bit",
+            "calls": 33
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "float64",
+            "calls": 15
+          },
+          {
+            "call": "np.nonzero",
+            "elements": "bool",
+            "calls": 2
+          },
+          {
+            "call": "np.sum",
+            "elements": "float64",
+            "calls": 9
+          },
+          {
+            "call": "np.sum(x, axis=-1)",
+            "elements": "float64",
+            "calls": 3
+          },
+          {
+            "call": "np.nanmean",
+            "elements": "float64",
+            "calls": 9
+          },
+          {
+            "call": "np.bincount",
+            "elements": "int64",
+            "calls": 16
+          },
+          {
+            "call": "searchsorted <= 20",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "searchsorted <= 10",
+            "elements": "int64",
+            "calls": 19
+          },
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "float64",
+            "calls": 2
+          },
+          {
+            "call": "np.unique",
+            "elements": "int64",
+            "calls": 67
+          },
+          {
+            "call": "np.argsort, stable",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "argsort(axis=1)",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "x *= y",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 217
+          }
+        ],
+        "left": [
+          {
+            "call": "x[mask]",
+            "elements": "",
+            "calls": 4
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "",
+            "calls": 19
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "",
+            "calls": 23
+          },
+          {
+            "call": "x[idx] = v",
+            "elements": "",
+            "calls": 19
+          },
+          {
+            "call": "np.nonzero",
+            "elements": "",
+            "calls": 4
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 7
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 49
+          },
+          {
+            "call": "np.sum",
+            "elements": "",
+            "calls": 17
+          },
+          {
+            "call": "np.bincount",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "np.isin",
+            "elements": "",
+            "calls": 3
+          },
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "m.any(axis=1)",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "sort(axis=1)",
+            "elements": "",
+            "calls": 3
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 166
+          }
+        ]
+      },
+      "profile": null
+    },
+    {
+      "timing": {
+        "name": "sklearn_metrics",
+        "size": "large",
+        "title": "Scoring a classifier: ROC, precision-recall, calibration, confusion matrix",
+        "source": "scikit-learn (sklearn.metrics, sklearn.calibration), called as a library",
+        "data": "1,000,000 binary predictions, 300,000 predictions over 10 classes",
+        "repeats": 1,
+        "numpy_ms": 1053.058936,
+        "hotkernels_ms": 282.04152,
+        "inexact_ms": 283.243704,
+        "numpy_median_ms": 1057.84504,
+        "hotkernels_median_ms": 284.008321,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.argmax",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 53
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "32-bit",
+            "calls": 4
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "64-bit",
+            "calls": 33
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "float64",
+            "calls": 15
+          },
+          {
+            "call": "np.nonzero",
+            "elements": "bool",
+            "calls": 2
+          },
+          {
+            "call": "np.sum",
+            "elements": "float64",
+            "calls": 9
+          },
+          {
+            "call": "np.sum(x, axis=-1)",
+            "elements": "float64",
+            "calls": 3
+          },
+          {
+            "call": "np.nanmean",
+            "elements": "float64",
+            "calls": 9
+          },
+          {
+            "call": "np.bincount",
+            "elements": "int64",
+            "calls": 16
+          },
+          {
+            "call": "searchsorted <= 20",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "searchsorted <= 10",
+            "elements": "int64",
+            "calls": 19
+          },
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "float64",
+            "calls": 2
+          },
+          {
+            "call": "np.unique",
+            "elements": "int64",
+            "calls": 67
+          },
+          {
+            "call": "np.argsort, stable",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "argsort(axis=1)",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "x -= y",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "x *= y",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "x /= y",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 190
+          }
+        ],
+        "left": [
+          {
+            "call": "x[mask]",
+            "elements": "",
+            "calls": 4
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "",
+            "calls": 19
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "",
+            "calls": 23
+          },
+          {
+            "call": "x[idx] = v",
+            "elements": "",
+            "calls": 19
+          },
+          {
+            "call": "np.nonzero",
+            "elements": "",
+            "calls": 4
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 7
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 49
+          },
+          {
+            "call": "np.sum",
+            "elements": "",
+            "calls": 17
+          },
+          {
+            "call": "np.bincount",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "np.isin",
+            "elements": "",
+            "calls": 3
+          },
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "m.any(axis=1)",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "sort(axis=1)",
+            "elements": "",
+            "calls": 3
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 193
+          }
+        ]
+      },
+      "profile": null
+    },
+    {
+      "timing": {
+        "name": "empyrical_stats",
+        "size": "small",
+        "title": "Risk and return statistics of daily return series",
+        "source": "empyrical-reloaded, called as a library",
+        "data": "60 series of 5,040 daily returns",
+        "repeats": 1,
+        "numpy_ms": 755.931479,
+        "hotkernels_ms": 326.666567,
+        "inexact_ms": 328.553918,
+        "numpy_median_ms": 775.684131,
+        "hotkernels_median_ms": 328.89446,
+        "identical": true,
+        "inexact_identical": false,
+        "taken": [
+          {
+            "call": "np.clip",
+            "elements": "float64",
+            "calls": 120
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 420
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "float64",
+            "calls": 240
+          },
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "float64",
+            "calls": 120
+          },
+          {
+            "call": "fmax.accumulate",
+            "elements": "float64",
+            "calls": 120
+          },
+          {
+            "call": "np.cumprod axis=0",
+            "elements": "float64",
+            "calls": 60
+          },
+          {
+            "call": "fmax.acc axis=0",
+            "elements": "float64",
+            "calls": 60
+          },
+          {
+            "call": "np.percentile",
+            "elements": "float64",
+            "calls": 180
+          },
+          {
+            "call": "x *= y",
+            "elements": "float64",
+            "calls": 60
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 3600
+          },
+          {
+            "call": "bn.nanmean",
+            "elements": "float64",
+            "calls": 240
+          },
+          {
+            "call": "  axis=None",
+            "elements": "float64",
+            "calls": 240
+          },
+          {
+            "call": "bn.nanstd",
+            "elements": "float64",
+            "calls": 60
+          },
+          {
+            "call": "  axis=None",
+            "elements": "float64",
+            "calls": 60
+          },
+          {
+            "call": "bn.nanmin",
+            "elements": "float64",
+            "calls": 120
+          },
+          {
+            "call": "  axis=None",
+            "elements": "float64",
+            "calls": 60
+          },
+          {
+            "call": "bn.nanmax",
+            "elements": "float64",
+            "calls": 60
+          },
+          {
+            "call": "  axis=None",
+            "elements": "float64",
+            "calls": 60
+          }
+        ],
+        "left": [
+          {
+            "call": "x[mask]",
+            "elements": "",
+            "calls": 300
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "",
+            "calls": 120
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "",
+            "calls": 180
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 60
+          },
+          {
+            "call": "np.mean",
+            "elements": "",
+            "calls": 120
+          },
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "",
+            "calls": 120
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 3120
+          },
+          {
+            "call": "bn.nanmean",
+            "elements": "",
+            "calls": 60
+          },
+          {
+            "call": "bn.nanstd",
+            "elements": "",
+            "calls": 60
+          },
+          {
+            "call": "bn.nanmin",
+            "elements": "",
+            "calls": 120
+          }
+        ]
+      },
+      "profile": null
+    },
+    {
+      "timing": {
+        "name": "empyrical_stats",
+        "size": "large",
+        "title": "Risk and return statistics of daily return series",
+        "source": "empyrical-reloaded, called as a library",
+        "data": "6 series of 50,400 daily returns",
+        "repeats": 1,
+        "numpy_ms": 1024.526099,
+        "hotkernels_ms": 438.989791,
+        "inexact_ms": 438.803362,
+        "numpy_median_ms": 1032.975078,
+        "hotkernels_median_ms": 441.679148,
+        "identical": true,
+        "inexact_identical": false,
+        "taken": [
+          {
+            "call": "np.clip",
+            "elements": "float64",
+            "calls": 12
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 42
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "float64",
+            "calls": 24
+          },
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "float64",
+            "calls": 12
+          },
+          {
+            "call": "fmax.accumulate",
+            "elements": "float64",
+            "calls": 12
+          },
+          {
+            "call": "np.cumprod axis=0",
+            "elements": "float64",
+            "calls": 6
+          },
+          {
+            "call": "fmax.acc axis=0",
+            "elements": "float64",
+            "calls": 6
+          },
+          {
+            "call": "np.percentile",
+            "elements": "float64",
+            "calls": 18
+          },
+          {
+            "call": "x *= y",
+            "elements": "float64",
+            "calls": 6
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 108
+          },
+          {
+            "call": "bn.nanmean",
+            "elements": "float64",
+            "calls": 24
+          },
+          {
+            "call": "  axis=None",
+            "elements": "float64",
+            "calls": 24
+          },
+          {
+            "call": "bn.nanstd",
+            "elements": "float64",
+            "calls": 6
+          },
+          {
+            "call": "  axis=None",
+            "elements": "float64",
+            "calls": 6
+          },
+          {
+            "call": "bn.nanmin",
+            "elements": "float64",
+            "calls": 12
+          },
+          {
+            "call": "  axis=None",
+            "elements": "float64",
+            "calls": 6
+          },
+          {
+            "call": "bn.nanmax",
+            "elements": "float64",
+            "calls": 6
+          },
+          {
+            "call": "  axis=None",
+            "elements": "float64",
+            "calls": 6
+          }
+        ],
+        "left": [
+          {
+            "call": "x[mask]",
+            "elements": "",
+            "calls": 30
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "",
+            "calls": 12
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "",
+            "calls": 18
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 6
+          },
+          {
+            "call": "np.mean",
+            "elements": "",
+            "calls": 12
+          },
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "",
+            "calls": 12
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 564
+          },
+          {
+            "call": "bn.nanmean",
+            "elements": "",
+            "calls": 6
+          },
+          {
+            "call": "bn.nanstd",
+            "elements": "",
+            "calls": 6
+          },
+          {
+            "call": "bn.nanmin",
+            "elements": "",
+            "calls": 12
+          }
+        ]
+      },
+      "profile": null
+    }
+  ]
+}

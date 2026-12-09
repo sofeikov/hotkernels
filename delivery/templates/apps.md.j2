@@ -12,6 +12,8 @@ Written by `uv run --group apps delivery apps{{ " --set " ~ set_name if set_name
 - **Method:** {{ rounds }} alternating rounds of each side, the best of each. A round is one run, or as many runs as last {{ "%.0f" | format(shortest_round_ms) }} ms where one is shorter; the times are of one run. Results compared bit for bit on every round.
 {% if meta.sampler is defined and meta.sampler %}
 - **Profile:** sampled with {{ meta.sampler }}.
+{% elif meta.no_profile is defined and meta.no_profile %}
+- **Profile:** none, times and counts only. {{ meta.no_profile }}.
 {% endif %}
 
 ## Times

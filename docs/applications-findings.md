@@ -8,6 +8,8 @@ Five more programs, chosen after this study and run with no kernel written for t
 
 - **After the gaps were served, four of five run 1.27x to 3.5x faster at the size first recorded,** with every result bit for bit the same: `sklearn_metrics` 3.48x, `empyrical_stats` 3.52x, `mlp_train` 2.20x and `trimesh_mesh` 1.27x. `min_char_rnn` gained 3%. At the other size each gains the same or less, except `empyrical_stats`, whose longer series gain more (3.93x). See [The second record](#the-second-record-after-the-gaps-at-two-sizes).
 
+- **On x86-64, on an Intel Core i5-14600KF, the five run 1.02x to 3.73x faster at their larger size,** results identical: `sklearn_metrics` 3.73x, `empyrical_stats` 2.33x, `trimesh_mesh` 1.30x, `mlp_train` 1.29x and `min_char_rnn` 1.02x (1.17x at its small size). Times and counts only: `perf` was not allowed to sample on that machine. See [x86-64](#x86-64-the-five-on-the-intel-core-i5-14600kf).
+
 The first record, before that work:
 
 - **Two of five got measurably faster, by 8% and 12%.** Two more gained 2% to 3%, and one did not change. No application got slower by more than the noise, and every result was the same with and without hotkernels, bit for bit.
@@ -57,6 +59,31 @@ What the two sizes and the quiet machine say:
 - **`trimesh_mesh` gains 1.20x to 1.27x at both sizes.** Three of nine `argsort` calls are taken by the stable sort; the default-kind sorts left are the largest share, `aquicksort` on `uint64` at about 10% ([#207](https://github.com/sofeikov/hotkernels/issues/207)).
 - **`sklearn_metrics` gains 3.48x on a million predictions and 2.52x on fifty thousand.** The sort and `np.unique` are taken; at the small size the Python interpreter becomes 22% of the installed run, as the arrays shrink and the cost of calls stays.
 - **`empyrical_stats` gains more on longer series:** 3.52x on twenty years and 3.93x on two hundred. The bottleneck functions are now served by hotkernels (47.7% and 54.9% of the installed run); what is left to bottleneck itself is under 2%.
+
+## x86-64: the five on the Intel Core i5-14600KF
+
+Intel Core i5-14600KF, Linux, CPython 3.13.15, NumPy 2.5.5, hotkernels at `1b487e5` (`main` after 0.4.0, with the in-place `np.clip` limit of [#198](https://github.com/sofeikov/hotkernels/issues/198)). Taken with `uv run --group apps delivery apps --profile --record --allow-busy` at a load average of 0.70, with no other timing running on the machine. `--allow-busy` because this machine runs no CI: the six GitHub Actions runs unfinished at the time ran on GitHub's runners and the Mac. Seven alternating rounds of each side, the best of each; with `install()` the results were identical on every row, and with `install(inexact=True)` too. The record is [delivery/results/intel-r-core-tm-i5-14600kf-apps.md](../delivery/results/intel-r-core-tm-i5-14600kf-apps.md).
+
+**No profile.** `kernel.perf_event_paranoid` is 4 on this machine, which forbids an unprivileged user to sample with `perf`, so the command recorded times and counts only and wrote why into the record. Where the time goes on x86-64, the shares by class that [#205](https://github.com/sofeikov/hotkernels/issues/205) asks for and their comparison with ARM64's, waits for a run after `sudo sysctl kernel.perf_event_paranoid=2` (user space only) or 1 (the kernel too).
+
+| Application | Size | NumPy | `install()` | Faster by | M1 Pro, the second record |
+|---|---|---|---|---|---|
+| `mlp_train` | small | 42.0 ms | 34.7 ms | 1.21x | 1.24x |
+| `mlp_train` | large | 257.1 ms | 199.9 ms | 1.29x | 2.20x |
+| `min_char_rnn` | small | 200.5 ms | 171.3 ms | 1.17x | 1.03x |
+| `min_char_rnn` | large | 1363.4 ms | 1333.0 ms | 1.02x | 1.00x |
+| `trimesh_mesh` | small | 9.3 ms | 7.3 ms | 1.27x | 1.20x |
+| `trimesh_mesh` | large | 148.7 ms | 114.7 ms | 1.30x | 1.27x |
+| `sklearn_metrics` | small | 52.2 ms | 16.8 ms | 3.11x | 2.52x |
+| `sklearn_metrics` | large | 1053.1 ms | 282.0 ms | 3.73x | 3.48x |
+| `empyrical_stats` | small | 755.9 ms | 326.7 ms | 2.31x | 3.52x |
+| `empyrical_stats` | large | 1024.5 ms | 439.0 ms | 2.33x | 3.93x |
+
+The M1 Pro column is from the second record above, at `ccd37d1`, before 0.4.0 added the path for elementwise calls on small arrays and several kernels; so the two columns differ by the package as well as the machine, and the call counts of the two records are not comparable. What the times alone say:
+
+- **Three of five gain as much on x86-64 or more.** `sklearn_metrics` gains 3.73x on a million predictions (3.48x on the M1 Pro), `trimesh_mesh` 1.30x (1.27x), and `min_char_rnn` 1.17x at its small size, where the M1 Pro record had 1.03x; of the 144,903 calls hotkernels takes in that application, 143,403 are elementwise calls on small arrays, which skip NumPy's call path since 0.4.0, and 1,500 its in-place gradient clip.
+- **`mlp_train` gains 1.29x on the large network, where the M1 Pro gains 2.20x.** On the M1 Pro most of that was the in-place update after Accelerate's multithreaded matrix product, which the binding's in-place loops remove ([gradient-step-findings.md](gradient-step-findings.md)); elsewhere those loops run at NumPy's speed. Whether OpenBLAS leaves the same cost on x86-64, and what the 1.29x is made of, the profile would say.
+- **`empyrical_stats` gains 2.31x to 2.33x, where the M1 Pro gains 3.52x to 3.93x.** Plain NumPy and bottleneck are faster here: 1,024.5 ms against 1,303.5 ms at the large size. Which of the calls make the difference, the profile would say.
 
 ## Results
 
@@ -232,7 +259,7 @@ empyrical-reloaded 0.7.3: twelve statistics, alpha and beta, cumulative returns,
 ## Limits
 
 - **A busy machine.** The first run started at a load average of 18.5. The speedups come from alternating runs and their medians agree with their minima, so the ratios hold. It was supposed here that functions bound by memory were inflated by the load, `DOUBLE_subtract` in `mlp_train` above all; the second record, at 2.95 with no CI run, found it at 54.6%, so that share was not the load's. The second record is still on a desktop in use, not an idle machine ([#51](https://github.com/sofeikov/hotkernels/issues/51)).
-- **One machine, one architecture.** On x86-64 NumPy has vector loops it lacks on ARM64. The profile now runs on Linux through `perf`, but it has not been run on an x86-64 machine ([#205](https://github.com/sofeikov/hotkernels/issues/205)).
+- **One machine per architecture, and one profile.** On x86-64 NumPy has vector loops it lacks on ARM64. The five have been timed on an x86-64 machine ([x86-64](#x86-64-the-five-on-the-intel-core-i5-14600kf)), but `perf` was not allowed to sample there, so where their time goes has been profiled on the M1 Pro alone ([#205](https://github.com/sofeikov/hotkernels/issues/205)).
 - **One size each, in the first record.** It ran `min_char_rnn` and `empyrical_stats` at the small size and the other three at the large. The second record has both sizes of each (see [applications-design.md](applications-design.md#two-sizes)).
 - **Five programs.** They were chosen by field before any was timed, and the list was not changed by the results. They are still five. Dense linear algebra, image processing and pandas-heavy code are represented by one program or by none.
 - **Estimates of what a missing kernel is worth** assume the rest of the program is unchanged and take the kernel's speed from a stand-in measured in Python, not from a kernel.

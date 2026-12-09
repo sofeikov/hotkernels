@@ -473,6 +473,26 @@ def argext_cases(name: str) -> Iterator[Case]:
     yield from argext_rows_cases(name)
 
 
+# The largest float64 and float32 array an in-place clip takes through the
+# binding's buffer: 2 MB on x86-64 (CLIP_IN_PLACE_MAX_BYTES in
+# hook_function.c), none on ARM64. Above it the call is NumPy's.
+CLIP_IN_PLACE_MAX_N = {"f64": 262144, "f32": 524288}
+
+
+def _clip_in_place_expect(dtype: str, kernel: str, n: int) -> str | None:
+    """Return the kernel an in-place clip of `n` elements of `dtype` should take: none above the limit on x86-64.
+
+    Args:
+        dtype: "f32" or "f64".
+        kernel: The clip kernel of that element type.
+        n: Element count.
+
+    Returns:
+        `kernel`, or None where the call is NumPy's.
+    """
+    return kernel if ON_ARM64 or n <= CLIP_IN_PLACE_MAX_N[dtype] else None
+
+
 # Shapes of the gradients the in-place clip was asked for by: issue 186, from
 # the min_char_rnn application's weights and biases.
 CLIP_GRADIENT_SHAPES = ((100, 100), (100, 60), (100, 1))
@@ -684,7 +704,8 @@ def clip_cases() -> Iterator[Case]:
     whose loop hook takes contiguous data with scalar bounds, lo <= hi, when
     the output is clear of the input or is exactly the input. An in-place
     call goes through a buffer of the binding's, in runs, so the sizes of the
-    value sweep fall on both sides of a run's end. NumPy buffers arrays that
+    value sweep fall on both sides of a run's end; on x86-64 only up to 2 MB
+    of the array (CLIP_IN_PLACE_MAX_N), so there are cases on either side. NumPy buffers arrays that
     are misaligned or in the other byte order and hands the loop contiguous
     chunks, so those may reach the kernel too. The counters do not say which of the hooks took
     a call; `installation_checks` proves the direct path on its own. int64,
@@ -709,6 +730,17 @@ def clip_cases() -> Iterator[Case]:
         for _, _, label, maker in value_arrays(dtype, FEW_SIZES):
             yield Case("clip", f"x.clip(lo, hi, out=x) {dtype} {label}", partial(_made, maker),
                        partial(_clip_method_in_place_lo_hi, default[1], default[2]), kernel)
+        # Either side of the in-place limit on x86-64: through the function
+        # hook, the method hook, and (a float32 denormal bound, which the
+        # function hook declines) the loop hook.
+        for n, _, label, maker in value_arrays(dtype, (CLIP_IN_PLACE_MAX_N[dtype], CLIP_IN_PLACE_MAX_N[dtype] + 1)):
+            expect = _clip_in_place_expect(dtype, kernel, n)
+            yield Case("clip", f"np.clip(x, -0.5, 0.5, out=x) {dtype} {label}", partial(_made, maker),
+                       partial(_clip_in_place_lo_hi, -0.5, 0.5), expect)
+            yield Case("clip", f"x.clip(-0.5, 0.5, out=x) {dtype} {label}", partial(_made, maker),
+                       partial(_clip_method_in_place_lo_hi, -0.5, 0.5), expect)
+            yield Case("clip", f"np.clip(x, -1e-40, 1e-40, out=x) {dtype} {label}", partial(_made, maker),
+                       partial(_clip_in_place_lo_hi, -1e-40, 1e-40), expect)
         yield from _clip_bound_cases(dtype, kernel, default)
         for shape, (lo, hi), unusual in itertools.product(CLIP_GRADIENT_SHAPES, CLIP_GRADIENT_BOUNDS, (False, True)):
             data = "signalling and negative NaNs" if unusual else "random"
