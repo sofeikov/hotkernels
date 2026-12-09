@@ -17,7 +17,7 @@ from typing import Callable, Iterator
 
 import numpy as np
 
-from .memory import ARRANGEMENTS
+from .memory import ARRANGEMENTS, ODD
 from .spec import DEFAULT_SCALARS, EDGES_CLASS, SIZE_N, In, InOut, Kernel, drawn_class, element_count, np_dtype
 
 # --- Which sizes are tested -------------------------------------------------
@@ -896,7 +896,8 @@ def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: boo
     ins = k.ins
     exhaustive, large = n <= EXHAUSTIVE_MAX_N, n > LARGE_MIN_N
     # Small sizes are tried in every arrangement; larger ones only flush
-    # against each guard page.
+    # against each guard page, and with every element at an odd address
+    # once per size, on random data (below).
     arrangements = ARRANGEMENTS if exhaustive else ARRANGEMENTS[:2]
     scalar_values = k.scalar_values(scalars)
     turn = large_turn(n) - turn_from if large else 0
@@ -922,6 +923,13 @@ def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: boo
             for arr in chosen:
                 yield _case(ins, n, arr, seed, scalars, {a.name: (cls, 0)})
                 emitted += 1
+            if not exhaustive and cls == RANDOM and a is ins[0]:
+                # Every argument random, every buffer at an odd byte: a path
+                # that starts at a larger size meets elements not aligned to
+                # their size. Once per size, since the case is the same
+                # whichever argument it is counted under. Not in `emitted`,
+                # so the rotation of the other cases stays as it was.
+                yield _case(ins, n, ODD, seed, scalars, {})
         # The interesting element is placed by the buffer's own length, which
         # is not `n` for a buffer sized by a scalar or by a fixed number.
         count = element_count(a, n, scalars=scalar_values)

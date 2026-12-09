@@ -266,7 +266,7 @@ KERNEL = Kernel(
 
 - **Sets, not value classes.** Scalars are rarely independent: a lower bound must not exceed the upper one, and a bin count belongs to a range. Classes drawn per scalar would mostly produce combinations outside the kernel's domain. A set names one valid combination; a scalar it leaves out keeps its default.
 - **The default set** is every `Scalar`'s own value. It always exists and gets the full sweep of cases, exactly as before, so a kernel without scalar sets runs the cases it always ran.
-- **Every further set gets a thinner sweep:** every value class at the same sizes (less the exact powers of two above 65,536), but one memory arrangement per case instead of five, three indices per positional class instead of all, and no pairings of classes. What has to be shown is that each path handles every size and every kind of value; the default sweep has already shown the rest. A set costs about 2,700 cases and under a second for a one-input kernel.
+- **Every further set gets a thinner sweep:** every value class at the same sizes (less the exact powers of two above 65,536), but one memory arrangement per case instead of six, three indices per positional class instead of all, and no pairings of classes. What has to be shown is that each path handles every size and every kind of value; the default sweep has already shown the rest. A set costs about 2,700 cases and under a second for a one-input kernel.
 - **Fresh cases** draw their set at random from all of them.
 - **A case names its set:** `n=17 arr=end seed=1 scalars=zero_lo x=zeros`. The field is left out for the default set.
 - **The reference is checked on every set too.** A `naive.c` that disagrees with NumPy for a listed combination fails as `reference`, which is how a wrong reference for some bounds would now be caught, provided the combination is listed.
@@ -480,7 +480,7 @@ Every case is generated from a fixed seed, so a failure can always be reproduced
   - integers: the minimum and maximum values
 - **Positions.** For sizes up to 65, the interesting element (the maximum, a NaN, a single negative zero, the only `True` in a mask) is placed at every possible index in turn. This catches a kernel that is right except in one lane of one vector. At larger sizes it is placed at the start, the middle and the end, which is what reaches code that only runs once a kernel is well into an array: `clip` with a zero lower bound redoes a chunk when it meets a negative zero among ordinary values, and nothing but a single one far into the array gets it there.
 - **Ties.** Duplicates of the winning value at several positions, since NumPy defines which one wins. For a search, needles equal to elements of the array, drawn from it at every size (see [Values drawn from another argument](#values-drawn-from-another-argument)).
-- **Alignment.** Each case runs with the buffers at several different offsets from an aligned address.
+- **Alignment.** Each case runs with the buffers at several different offsets from an aligned address, one of them an odd byte, where no element is aligned to its size (see [Buffers at an odd byte](#buffers-at-an-odd-byte)).
 - **Outside the domain.** An input that callers can send outside what `prepare` makes of it, such as an unsorted array to a search, is also tried without `prepare`, for memory safety and the calling convention only (see [Inputs outside the domain](#inputs-outside-the-domain)).
 - **Fresh random cases.** After the fixed cases, a batch generated from a new seed on every run. The seed is printed. This stops a kernel from passing by fitting the fixed cases.
 
@@ -493,6 +493,26 @@ Buffers are not ordinary allocations. The judge maps them so that:
 - **Writes past the used output are detected.** The unused part of an output buffer is filled with a known pattern and checked afterwards. A spec can relax this for one buffer; see [Scratch output](#scratch-output-writing-inside-the-capacity).
 
 The rule is strict: a kernel may not read outside its buffers at all.
+
+#### Buffers at an odd byte
+
+*Decided for [issue 383](https://github.com/sofeikov/hotkernels/issues/383).*
+
+A kernel takes any address. NumPy allows an array whose elements are not aligned to their size: a view at an odd byte offset of another array, `np.frombuffer(data, dtype, offset=1)`, a field of a packed structured type. Most hooks hand such an array to a kernel as it is, since the kernels read any address ([delivery-design.md](delivery-design.md#testing-the-binding)). Until this arrangement the judge never placed a buffer so: `end` and `start` put it at a page boundary less a whole number of elements, and `mid1` to `mid3` a whole number of elements past a 64-byte boundary. So no kernel's contract covered such an array, and the sanitizer run of `delivery check` found seven kernels that ship as C reading one through a `const double *` or the like, which C leaves undefined.
+
+**The arrangement.** In `odd` a buffer ends one byte before the guard page after it. The page boundary is even and a buffer of 2-, 4- or 8-byte elements has an even length, so it starts at an odd address and none of its elements is aligned to its size. Every buffer of the case, inputs and output, is placed so. A buffer of one-byte elements is aligned at any address, and `odd` is one more placement for it.
+
+**Where it is tried.** Up to 65 elements, as every other arrangement: each plain value class runs in all six, and the positional ones rotate through them index by index. Above, where the full sweep runs each case flush against each guard page alone, each size gets one more case in every scalar set: every input random, every buffer at an odd byte. A value class chooses values and a size chooses a path; the address matters to the path, and random data reaches the path a size takes. The thinner sweeps, the cases above a spec's size cap and the fresh cases take it as well; the pairings of two inputs' classes and the cases without `prepare` alternate between `end` and `start` alone. The fixed cases of `nanmean_all_f64`, one input, grow from 20,448 to 21,281, of which 3,374 are at an odd byte.
+
+**What it catches.** A kernel that relies on its elements being aligned. One that finds an element from a rounded address, one whose head loop steps whole elements to a vector boundary that an odd address never reaches, a load or store that requires alignment: on x86-64 `movaps`, `vmovaps` and `vmovdqa`, which fault at any other address; on ARM64 the exclusive and acquire-release loads and stores, which fault at any address not aligned to their size, while the ordinary loads and stores, scalar and vector, take any address in ordinary memory. A fault is a crash with `SIGSEGV` or `SIGBUS`, reported as memory safety; a misframed element is a wrong result. The selftest's `argmax_f32` variant `element_aligned` rebuilds its pointer from the 16-byte boundary below it and a whole number of elements, which is right at every address the other arrangements give and wrong at an odd one.
+
+**What it does not.** The byte left before the guard page means a read of exactly one byte past the end does not fault at `odd`; `end`, where the same kernel's leftovers are the same, catches it. A read before the start faults only in `start`, where the buffer begins at the guard page. At `odd` it begins well after the page before it, so a kernel that rounds an odd address down and reads from there is caught by the elements it then uses being wrong, not by a fault.
+
+**What it found.** On the Apple M1 Pro all 72 kernels under `kernels/` pass with it, assembly and C: nothing on ARM64 relied on its elements being aligned. The x86-64 kernels have not been run at an odd byte yet.
+
+**Why every kernel and not a spec's choice.** The binding passes such arrays to most kernels, so a kernel that cannot take one is a kernel whose hook has to decline them, and that is better known from the judge than from a user. A spec that needs aligned buffers would have to say so, and its hook would have to test for it; none does today.
+
+**C at an odd byte.** C leaves a load or a store through a pointer not aligned to its type undefined, whatever the processor does with it. The seven `naive.c` the sanitizer found, which ship as the kernel on ARM64 and two of them on x86-64 as well, now read and write their arrays through a type aligned to one byte (`typedef double any_f64 __attribute__((aligned(1)))`), as the binding's own loops do. The machine code clang makes of them with the judge's flags, for this Apple M1 Pro, for the `apple-m1` of the wheels and for x86-64-v3, is the same instruction for instruction, so nothing is timed again. The sanitizer run of `delivery check` suppresses nothing now, and it runs every kernel that ships as C on the arrays the binding hands it, so it is what finds the next such read. A `naive.c` that is only a reference keeps its plain pointers: clang makes loads of them that take any address on both architectures.
 
 #### What the strict rule costs
 
@@ -776,6 +796,7 @@ A capacity that is a multiple of `n` (`capacity=Times(3)`) has no fixture of its
 | Returns the last of several tied maxima instead of the first | Correctness |
 | Returns the last of several tied maxima from 1,048,576 elements on | Correctness, at a large size whose turn gives a class with ties |
 | Only correct when the buffer is aligned | Correctness |
+| Only correct when the buffer's elements are aligned to their size | Correctness, at an odd byte |
 | Reads one vector past the end of the input | Memory safety |
 | Writes one element past the used output | Memory safety |
 | Writes one element past the capacity of a scratch output | Memory safety |

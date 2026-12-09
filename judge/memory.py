@@ -17,13 +17,24 @@ PAGE = mmap.PAGESIZE
 #   end    ends exactly at the trailing guard page (catches reads past the end)
 #   start  starts exactly after the leading guard page (catches reads before the start)
 #   midK   starts K elements after a 64-byte boundary (deliberately misaligned)
-ARRANGEMENTS = ["end", "start", "mid1", "mid2", "mid3"]
+#   odd    ends one byte before the trailing guard page, so that a buffer of
+#          elements two or more bytes wide starts at an odd address and none
+#          of its elements is aligned to its size, as in a NumPy view at an
+#          odd byte offset (see docs/judge-design.md, "Buffers at an odd byte")
+ARRANGEMENTS = ["end", "start", "mid1", "mid2", "mid3", "odd"]
 _END, _START = "end", "start"
+# The arrangement whose elements are not aligned to their size.
+ODD = "odd"
+# Bytes the "odd" arrangement leaves between a buffer's end and the trailing
+# guard page. One is the least that makes the start odd: the page boundary is
+# even, and so is the length of a buffer of 2-, 4- or 8-byte elements. A read
+# of two bytes or more past the end still faults; one byte past does not.
+_ODD_GAP = 1
 
 # The "mid" arrangements start this many bytes into the arena, plus K elements.
 _MID_BASE_OFFSET = 64
-# Extra bytes reserved per arena so the "mid" arrangements always fit:
-# the base offset plus three of the widest (8-byte) elements, rounded up.
+# Extra bytes reserved per arena so the "mid" and "odd" arrangements always
+# fit: the base offset plus three of the widest (8-byte) elements, rounded up.
 _SLACK = 128
 
 _PROT_NONE = 0
@@ -79,6 +90,8 @@ class Arena:
             return self.hi - nbytes
         if arrangement == _START:
             return self.lo
+        if arrangement == ODD:
+            return self.hi - nbytes - _ODD_GAP
         elements = int(arrangement[len("mid"):])
         return self.lo + _MID_BASE_OFFSET + elements * itemsize
 

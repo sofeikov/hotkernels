@@ -52,12 +52,10 @@ RUNTIMES = {
 #     malloc's does, with NULL, which NumPy turns into a MemoryError, instead
 #     of stopping the process.
 ASAN_OPTIONS = "strip_env=0:detect_leaks=0:allocator_may_return_null=1"
-# UndefinedBehaviorSanitizer's file of known findings that are not the
-# binding's, each with its reason.
-SUPPRESSIONS = Path(__file__).resolve().parent / "sanitize.supp"
-# Its settings: stop at the first finding, as AddressSanitizer does, with the
-# stack that led to it.
-UBSAN_OPTIONS = f"halt_on_error=1:print_stacktrace=1:suppressions={SUPPRESSIONS}"
+# UndefinedBehaviorSanitizer's settings: stop at the first finding, as
+# AddressSanitizer does, with the stack that led to it. Nothing is suppressed:
+# every finding, in the binding or in a kernel that ships as C, stops the run.
+UBSAN_OPTIONS = "halt_on_error=1:print_stacktrace=1"
 # What starts `delivery check` in the environment's Python: the command line's
 # arguments follow it, as they follow the `delivery` script.
 CHECK_PROGRAM = "from delivery.cli import app; app(prog_name='delivery')"
