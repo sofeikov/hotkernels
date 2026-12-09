@@ -16,9 +16,11 @@ array to NumPy (the guard of `np.fmax.accumulate`, which serves both,
   quiet one made from it depends on the loop that meets it.
 
 `x` is passed through `_no_negative_zero` before every call the judge checks,
-which makes every `-0.0` a `+0.0`. The judge's value classes make one NaN
-pattern only, `np.nan`, and no signaling NaN, so the other two conditions hold
-of every generated input as it is.
+which makes every `-0.0` a `+0.0`. The judge also tries `x` with quiet NaNs
+that have a payload and with negative ones (`nan_patterns`), and holds the
+kernel to NumPy's bits on them; its value classes put one NaN pattern in an
+array and never a signaling NaN, so the other two conditions hold of every
+generated input as it is.
 
 On this domain every correct running maximum gives NumPy's output bit for
 bit, on every architecture: up to the first NaN the output is the maximum so
@@ -30,7 +32,7 @@ so `+0.0` beats `-0.0`.
 """
 import numpy as np
 
-from judge.spec import In, Kernel, Out, Size
+from judge.spec import NAN_NEGATIVE, NAN_PAYLOAD, In, Kernel, Out, Size
 
 # Where the one NaN of the `late_nan` timing distribution may fall, as a share
 # of the array: anywhere from the middle to the end.
@@ -105,7 +107,8 @@ def _late_nan(rng, n):
 KERNEL = Kernel(
     name="cummax_f64",
     returns="void",
-    args=[In("x", "f64", prepare=_no_negative_zero), Out("out", "f64"), Size("n")],
+    args=[In("x", "f64", prepare=_no_negative_zero, nan_patterns=(NAN_PAYLOAD, NAN_NEGATIVE)),
+          Out("out", "f64"), Size("n")],
     oracle=oracle,
     distributions={"random": _random, "rising": _rising, "late_nan": _late_nan},
 )
