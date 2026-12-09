@@ -132,7 +132,7 @@ A run long enough for NumPy to win covers nearly the whole array, so it contains
 1. **Sort, then verify there were no ties**, and hand the call to NumPy if there were. Exact, and a loss of the radix sort's time (about 8% of NumPy's) on every array with ties that a cheap test beforehand does not catch.
 2. **Under `install(inexact=True)`**, without verification. The kernel is then exact for one kind and inexact for another, which `report()` has no way to say.
 
-Both are in [issue 207](https://github.com/sofeikov/hotkernels/issues/207). The first was chosen and is built: [argsort-default-design.md](argsort-default-design.md). `np.sort(x, kind='stable')` and `np.lexsort`, which still reads the type's table and passes an index array that is not in order, were [issue 208](https://github.com/sofeikov/hotkernels/issues/208) and are served since ([below](#stable-sorts-that-reach-no-argsort)), and the rows of two that `trimesh` sorts were [issue 209](https://github.com/sofeikov/hotkernels/issues/209) ([short-row-sort-design.md](short-row-sort-design.md)).
+Both are in [issue 207](https://github.com/sofeikov/hotkernels/issues/207). The first was chosen and is built, on ARM64: [argsort-default-design.md](argsort-default-design.md). On x86-64 NumPy's vector sort is faster and the call stays NumPy's. `np.sort(x, kind='stable')` and `np.lexsort`, which still reads the type's table and passes an index array that is not in order, were [issue 208](https://github.com/sofeikov/hotkernels/issues/208) and are served since ([below](#stable-sorts-that-reach-no-argsort)), and the rows of two that `trimesh` sorts were [issue 209](https://github.com/sofeikov/hotkernels/issues/209) ([short-row-sort-design.md](short-row-sort-design.md)).
 
 ## Exit criterion
 
