@@ -1,5 +1,7 @@
 # nanmax_all_f64 attempts (x86-64)
 
+Siblings (see [Families](../../README.md#families)): `nanmin_all_f64` (the other direction). After a kept change, check whether it carries to each.
+
 Attempt 1 is the naive C. The attempts after it are assembly, on the Intel Core i5-14600KF (Linux), native, with other judges running on the machine: the load average is given with each figure.
 
 ## 1. The naive C: eight lanes, then the sign of a zero

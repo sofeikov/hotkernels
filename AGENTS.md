@@ -261,3 +261,5 @@ Record every attempt in `kernels/<name>/<arch>/attempts.md`, beside the `kernel.
 ```
 
 For a rejected attempt, say why in one line: failed `check` (and how), not significantly faster, or significantly slower.
+
+A kernel with siblings names them on the first lines of its log (see [Families](kernels/README.md#families)). After a kept change, check whether it carries to each sibling, and log the result there.

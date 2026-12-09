@@ -1,5 +1,7 @@
 # searchsorted_i64 attempts (x86_64)
 
+Siblings (see [Families](../../README.md#families)): `searchsorted_right_i64` (the other side). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first-level and 2 MB second-level cache per core, 24 MB third-level cache shared), Linux, pinned to one performance core by the judge. Every run is `--unlocked`: the spec and the reference came in the same pull request as the kernel and were not on `main` to lock against. They were committed before the first line of assembly and not changed after.
 
 What the compiler does with `naive.c` (`clang -O3 -march=native`): one search at a time with a branch per step. The judge times the same needles again and again, so with 64 needles the branches are learnt and the naive C takes 5 to 15 ns per needle up to 1,048,576 elements; with 1,000 needles they are not, and it takes 30 ns per needle at 1,024 elements and 139 ns at 1,048,576. NumPy's int64 search is about three times faster than its float64 search: 6.5 ns per needle at 1,024 elements and 24 ns at 1,048,576 with 1,000 needles.

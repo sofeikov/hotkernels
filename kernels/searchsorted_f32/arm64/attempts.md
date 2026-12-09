@@ -1,5 +1,7 @@
 # searchsorted_f32 attempts (arm64)
 
+Siblings (see [Families](../../README.md#families)): `searchsorted_right_f32` (the other side). After a kept change, check whether it carries to each.
+
 **Spec.** The spec and the naive C are new in this run's pull request, which also adds the binding: they were committed before the first line of assembly and not changed after. They are `searchsorted_f64`'s with float32 elements and needles, and more untimed boundary sets (either side of every power of two to 512). Because they are not on `main` to lock against, every judge command in this log was run with `--unlocked`.
 
 All runs on an Apple M1 Pro, while other agents were running and timing on the same machine: the one-minute load average is given with each figure, which are indicative.

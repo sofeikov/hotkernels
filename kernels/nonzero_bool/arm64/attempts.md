@@ -1,5 +1,7 @@
 # nonzero_bool attempts (arm64)
 
+Siblings (see [Families](../../README.md#families)): `nonzero_from_bool` (the same with a start index). After a kept change, check whether it carries to each.
+
 All judge commands in this run were passed `--unlocked`, because the spec is not on `main` yet. Other agents were timing kernels on the same machine, so intervals are wider than usual.
 
 ## 1. Scalar baseline

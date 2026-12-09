@@ -1,5 +1,7 @@
 # searchsorted_right_f64 attempts (arm64)
 
+Siblings (see [Families](../../README.md#families)): `searchsorted_f64` (the other side). After a kept change, check whether it carries to each.
+
 The right side of the search: `np.searchsorted(a, v, side='right')`. The design
 is [docs/searchsorted-right-design.md](../../docs/searchsorted-right-design.md).
 

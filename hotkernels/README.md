@@ -39,7 +39,12 @@ print(hotkernels.report())      # what is installed, and how often each kernel r
 hotkernels.uninstall()          # NumPy is exactly as it was
 ```
 
-- `hotkernels.install(inexact=True)` also installs `np.cumsum` on `float32` and `float64`, which are within a declared tolerance of NumPy rather than bit-identical.
+- `hotkernels.install(inexact=True)` also installs `np.cumsum` on `float32` and `float64`, which are within a declared tolerance of NumPy rather than bit-identical. Neighbouring outputs come from separate running sums, each with its own rounding, so three things that hold for NumPy's `cumsum` can fail, and code that relies on them should leave this off:
+  - **The running sum of non-negative data can go down.** On `float32` values uniform in [0, 1), 1% to 3% of adjacent pairs decrease at 100,000 elements (by up to 0.16), 23% at a million (by up to 5.5, near sums of 415,000) and 46% at 16 million. On `float64` such data shows none up to 16 million elements; it appears when the elements are close to the last place of the sum. `np.searchsorted(np.cumsum(p), r)` and `np.all(np.diff(c) >= 0)` assume it does not.
+  - **A running sum that should hold still can alternate.** `np.cumsum(np.array([2**24, 0.9, 0.2] + [0] * 17, np.float32))` stays at 2^24 in NumPy; the kernel alternates between 2^24 and 2^24 + 2 for the rest of the array.
+  - **`np.diff` no longer gives `x` back.** On `float32` values in [0.5, 1.5) `np.diff(np.cumsum(x))` is off from `x` by 0.28 at 100,000 elements and 10 at a million; NumPy's is within one unit in the last place.
+
+  The sums are as accurate as NumPy's on most data, up to 3x less accurate on some, such as values that grow by a constant factor of 1.7 to 10 or data whose sequential sums are exact. Arrays shorter than 20 `float32` or 32 `float64` elements are summed in NumPy's order.
 - `hotkernels.install(bottleneck=False)` leaves bottleneck's functions alone.
 - `with hotkernels.enabled():` installs for the duration of a block, and puts hotkernels back as it found it when the block ends; it takes the same arguments as `install()`.
 

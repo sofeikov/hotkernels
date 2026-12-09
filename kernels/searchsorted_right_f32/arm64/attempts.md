@@ -1,5 +1,7 @@
 # searchsorted_right_f32 attempts (arm64)
 
+Siblings (see [Families](../../README.md#families)): `searchsorted_f32` (the other side). After a kept change, check whether it carries to each.
+
 **Spec.** As for [`searchsorted_f32`](../../searchsorted_f32/arm64/attempts.md): new in this run's pull request, committed before the first line of assembly and not changed after, so every judge command in this log was run with `--unlocked`.
 
 All runs on an Apple M1 Pro, while other agents were running and timing on the same machine: the one-minute load average is given with each figure, which are indicative.

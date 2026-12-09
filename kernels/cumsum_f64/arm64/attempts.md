@@ -1,5 +1,7 @@
 # cumsum_f64 attempts (arm64)
 
+Siblings (see [Families](../../README.md#families)): `cumsum_f32` (the other element width). After a kept change, check whether it carries to each.
+
 **The spec changed after attempt 4.** Attempts 1 to 4, the screening notes
 after them and the sections "Final numbers" and "Why the exact kernel cannot
 beat the C on long arrays" were written when the spec was exact (output

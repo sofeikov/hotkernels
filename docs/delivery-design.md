@@ -664,7 +664,7 @@ The core design's, made measurable:
 |---|---|
 | Change NumPy's own objects in place (function objects, `ndarray`'s method table)? Only the inner-loop hook is an interface NumPy offers for this, and it reaches `clip` alone. With the type slot as well, 3 of the 15 operations are reached | Yes |
 | Hook indexing? It is the only way to `x[mask]` and `x[mask] = v`, and adds about 1 ns to every index operation on every array | Yes |
-| Are kernels that are not bit-identical installed by default? The float `cumsum` kernels are not monotonic for non-negative input ([issue 10](https://github.com/sofeikov/kernel-arena/issues/10)), which breaks `np.searchsorted(np.cumsum(p), r)` | No. `install()` installs exact kernels only; `install(inexact=True)` adds the rest. This replaces the core design's decision to install them and mark them in `report()` |
+| Are kernels that are not bit-identical installed by default? The float `cumsum` kernels are not monotonic for non-negative input ([issue 10](https://github.com/sofeikov/kernel-arena/issues/10)), which breaks `np.searchsorted(np.cumsum(p), r)` | No. `install()` installs exact kernels only; `install(inexact=True)` adds the rest. This replaces the core design's decision to install them and mark them in `report()`. Under `inexact=True` the behaviours are accepted and documented as they are, with their figures, in `hotkernels/README.md` and `docsite/pages/start.md` ([issue 10](https://github.com/sofeikov/kernel-arena/issues/10)) |
 
 ## Decisions still open
 

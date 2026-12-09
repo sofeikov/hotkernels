@@ -1,5 +1,7 @@
 # argmax_f32 attempts (arm64)
 
+Siblings (see [Families](../../README.md#families)): `argmin_f32` (the other direction). After a kept change, check whether it carries to each.
+
 ## 1. Scalar baseline
 
 - **Idea:** simplest correct version: one element per step, `fcmp` for NaN and for strictly greater.

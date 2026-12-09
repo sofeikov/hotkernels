@@ -1,5 +1,7 @@
 # searchsorted_right_f32 attempts (x86-64)
 
+Siblings (see [Families](../../README.md#families)): `searchsorted_f32` (the other side). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first-level and 2 MB second-level cache per core, 24 MB third-level cache shared), Linux, locked, pinned to one performance core by the judge. The kernel was first written on an Apple M1 Pro ([its log](../arm64/attempts.md)). The x86-64 assembly is the left side's, `searchsorted_f32`, with the right side's compare; that kernel's log ([here](../../searchsorted_f32/x86_64/attempts.md)) has the attempts that shaped it.
 
 ## 1. The naive C: one search at a time

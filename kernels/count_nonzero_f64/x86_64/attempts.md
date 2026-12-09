@@ -1,5 +1,7 @@
 # count_nonzero_f64 attempts (x86_64)
 
+Siblings (see [Families](../../README.md#families)): `count_nonzero_i64` (the other element type). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first-level and 2 MB second-level cache per core), Linux, locked, pinned to one performance core by the judge. The two `count_nonzero` kernels are generated from one source and were written together.
 
 What the compiler does with `naive.c` (`clang -O3 -march=native`): it vectorises the count: 0.039 ns per element at 1,024 and 0.066 at 65,536. NumPy takes 0.39 ns per element at 1,048,576.

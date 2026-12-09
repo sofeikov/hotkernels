@@ -1,5 +1,7 @@
 # bincount_i16 attempts (x86_64)
 
+Siblings (see [Families](../../README.md#families)): `bincount_i64` (the other element type). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first-level and 2 MB second-level cache per core, 24 MB third-level cache shared), Linux, pinned to one performance core by the judge. The runs are `--unlocked`: `spec.py` and `naive.c` are new in the same pull request and not on `main` yet. Neither was changed after the first line of assembly was written. Other judges were running on other cores of the machine throughout, so sizes from 1,048,576 elements up are noisier than usual.
 
 What the compiler does with `naive.c` (`clang -O3 -march=native`, clang 21.1.8): a call to `memset`, then a loop unrolled four times of a sign-extending load, a compare with `bins`, a branch and an `inc` on memory. On codes uniform in [0, 64) that is 0.20 ns per element from 4,096 to 16,384 elements, a little over one cycle, and 0.23 to 0.25 from 65,536 up. On four distinct values it is 0.37 ns per element at every size: an update of a counter waits for the previous update of the same counter to be stored and read back, and with four values that is every fourth element on average. NumPy takes 0.78 ns per element at 262,144 uniform codes (it converts the int16 to int64 and reads them for their minimum and maximum before it counts).

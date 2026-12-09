@@ -1,5 +1,7 @@
 # cumsum_f32 attempts (arm64)
 
+Siblings (see [Families](../../README.md#families)): `cumsum_f64` (the other element width). After a kept change, check whether it carries to each.
+
 **The spec changed after attempt 3.** Attempts 1 to 3, the screening notes
 after them and the section "Result and why the long-array time cannot
 improve" were written when the spec was exact (output bit-identical to adding

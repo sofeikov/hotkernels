@@ -1,5 +1,7 @@
 # nanmin_cols_f64 attempts (arm64)
 
+Siblings (see [Families](../../README.md#families)): `nanmax_cols_f64` (the other direction). After a kept change, check whether it carries to each.
+
 Attempt 1 is the naive C, which shipped on ARM64 until the assembly beside this log ([issue 212](https://github.com/sofeikov/hotkernels/issues/212)). It carries 32 columns at once, a row at a time, which keeps bottleneck's order within each column and lets clang make vector code of the row: three operations per vector (compare, select, and an OR for the "found" flag). The target the issue set was NumPy's `np.fmin.reduce` along axis 0, 1.5x faster than the C.
 
 Attempts 2 on are assembly, all on the Apple M1 Pro (macOS), native, with other jobs on the machine (other agents, CI runners): the load average is given with each figure. The kernel is a fast pass of one `fminnm` per vector, and an exact pass (`fcmge` and `bit`, bottleneck's test) for the few results `fminnm` cannot give: see the header of `kernel.s`.

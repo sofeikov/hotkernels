@@ -1,5 +1,7 @@
 # cumsum_f32 attempts (x86_64)
 
+Siblings (see [Families](../../README.md#families)): `cumsum_f64` (the other element width). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first-level and 2 MB second-level cache per core, 24 MB third-level cache shared), Linux, locked, pinned to one performance core by the judge. Read with the `cumsum_i64` and `cumsum_f64` logs: this kernel was written after both and took its structure from `cumsum_f64` as that stood after its attempt 3.
 
 What the compiler does with `naive.c` (`clang -O3 -march=native`): the scalar chain, one `vaddss` per element at two cycles each: 0.38 ns per element from 1,024 to 1,048,576. NumPy takes 1.6 ns per element at 1,048,576.
