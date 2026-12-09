@@ -249,3 +249,11 @@ Where it lost:
 - **compare:** significantly faster, 1.013x [1.011 – 1.015]
 - **Kept:** yes
 - **Notes:** rows of 22: 1.11x in both distributions. 1.25x to 1.30x at 1,024, 1.16x at 4,096 (49 ns to 42), 1.22x at 16,384, 1.12x to 1.20x above. 0.89x at 64 elements (2.2 ns to 2.5) and 0.95x at 256, which pay for two more tests on the way in. 4,096 elements are 186 rows in 42 ns, 0.23 ns or about 1.2 cycles per row, against an estimate of 0.7 from the ports: 64 loads per block, a fifth of which cross a cache line at this width, may be the rest. Rows of 1 0.98x; the other tables 1.00x. Load average 2.6, and the reference loop moved 4.9%.
+
+## 17. Rows of 16 to 32: the rows left under a block as one more block
+
+- **Idea:** in place of the `vptest` path for the 1 to 31 rows after the last block, the block that ends at the last row, as the rows of four and eight do; the count of rows left from one 32-bit `div` of the elements left, under 32 rows' worth.
+- **check:** pass
+- **compare:** significantly slower, 0.997x [0.996 – 0.998]
+- **Kept:** no
+- **Notes:** 1,024 elements, 46 rows, went from 11.0 ns to 16.8 (0.66x); 16,384 0.95x. A block of 32 rows costs about 7 ns and 14 rows of `vptest` about 4: one block for the rows left is worth it only above about 26 of them, and the division comes on top.
