@@ -235,6 +235,10 @@ KERNEL = Kernel(
     ],
     oracle=oracle,
     numpy=unique_inverse,
+    # NumPy's `np.unique(x, return_inverse=True)` takes branches that depend on the data, and on the
+    # judge's few timing inputs the processor learns them, so NumPy is timed on fresh inputs
+    # (docs/numpy-pool-design.md).
+    numpy_branches=True,
     scalar_sets=SCALAR_SETS,
     distributions={"binary": _binary, "ten_classes": _ten_classes, "gaps": _gaps},
     draw_scalars=draw_scalars,

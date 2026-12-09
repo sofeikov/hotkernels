@@ -429,6 +429,14 @@ class Kernel:
     # arguments. Needed for in-place operations, where the oracle has to copy
     # its input and the statement a user would write does not.
     numpy: Callable | None = None
+    # Whether the NumPy routine timed takes branches that depend on the
+    # values of its inputs: a comparison sort, a binary search, a selection.
+    # On the judge's small pool of inputs the processor learns those
+    # branches, and NumPy looks faster than it is on data it has not seen,
+    # so the judge times this spec's NumPy column on a pool of fresh inputs
+    # of its own (bench.numpy_pool_size). The kernel and the naive C keep the
+    # small pool.
+    numpy_branches: bool = False
     # Further combinations of scalar values to check the kernel with, beyond
     # the default one made of every Scalar's own `value`. Without them a kernel
     # with scalars is verified for a single combination only.

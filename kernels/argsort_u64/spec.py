@@ -103,5 +103,9 @@ KERNEL = Kernel(
         Size("n"),
     ],
     oracle=oracle,
+    # NumPy's `np.argsort(x, kind="stable")` takes branches that depend on the data, and on the
+    # judge's few timing inputs the processor learns them, so NumPy is timed on fresh inputs
+    # (docs/numpy-pool-design.md).
+    numpy_branches=True,
     distributions={"full_range": _full_range, "small_range": _small_range},
 )

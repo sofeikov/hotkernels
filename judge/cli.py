@@ -60,6 +60,12 @@ NUMPY_NOTE = (
     "without a binding. At small sizes the NumPy column flatters the kernel. Naive C is the "
     "honest baseline."
 )
+# Printed under the main table of a spec with `numpy_branches`.
+FRESH_NOTE = (
+    "NumPy's routine branches on the data, so its column is timed on fresh inputs, up to "
+    f"{B.FRESH_POOL_MAX:,} of them or {B.FRESH_POOL_BYTES >> 20} MB, where the other columns go round "
+    "a few that fit the fastest cache. On those few the processor would learn NumPy's branches."
+)
 
 # Where Linux describes the processor, and the field that holds its name.
 _CPUINFO = Path("/proc/cpuinfo")
@@ -225,6 +231,10 @@ def run_bench(built: Built, quick: bool, locked: bool) -> dict:
                   environment=environment(locked))
     if close:
         report["close_output"] = close
+    pools = B.numpy_pools(k, sizes)
+    if pools:
+        # Table name -> element count -> inputs NumPy was timed on.
+        report["numpy_pool"] = pools
     return report
 
 
@@ -256,6 +266,22 @@ def _close_output(k: Kernel, harness: B.Harness, subject: str, contenders: dict[
     return {**B.analyse(data, subject, baselines), "baselines": baselines, "gap_bytes": CLOSE_BYTES}
 
 
+def _bench_notes(report: dict) -> list[str]:
+    """Return the notes printed under the main timing table.
+
+    Args:
+        report: The report `run_bench` returns.
+
+    Returns:
+        The note on NumPy's column, and the one on its pool of fresh inputs
+        when the report has one (`numpy_pool`).
+    """
+    notes = [f"* {NUMPY_NOTE}"]
+    if report.get("numpy_pool"):
+        notes.append(f"  {FRESH_NOTE}")
+    return notes
+
+
 def log_bench(report: dict) -> None:
     """Log the timing table for a kernel against naive C and NumPy."""
     env = report["environment"]
@@ -263,7 +289,7 @@ def log_bench(report: dict) -> None:
              f"up to {report['samples']} samples per point")
     log.info(render("timing.txt.j2", title=title, warnings=report["warnings"], report=report,
                     kernel=report["subject"], baselines=report["baselines"], labels=_BENCH_LABELS,
-                    notes=[f"* {NUMPY_NOTE}"], verdict=None).rstrip())
+                    notes=_bench_notes(report), verdict=None).rstrip())
     close = report.get("close_output")
     if close:
         title = (f"{report['kernel']}: output buffer {close['gap_bytes']} bytes behind its input, "

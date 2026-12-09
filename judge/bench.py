@@ -83,6 +83,26 @@ _MAX_REPS = 1 << 28
 # so it still fits in the fastest cache.
 _POOL_TOTAL_ELEMENTS = 4096
 _POOL_MAX_INPUTS = 64
+# The NumPy column of a spec with `numpy_branches` is timed on a pool of its
+# own: as many inputs as fit in FRESH_POOL_BYTES, counting every input array
+# of a call, at most FRESH_POOL_MAX, and never fewer than the kernel's pool.
+# The kernel's pool begins it, and the rest are built from further seeds.
+#
+# A NumPy routine that branches on its data, called over and over on the few
+# inputs of the kernel's pool, has its branches learned by the processor: on
+# the Apple M1 Pro NumPy's x[mask] of 4,096 float64 took 1.76 times as long
+# on 256 fresh inputs as on the judge's one, and np.searchsorted of 64
+# needles into 4,096 float64 4.1 times as long (docs/numpy-pool-design.md).
+#
+# 8 MB, not `delivery time`'s 64 MB (delivery/timing.py), because the kernel
+# stays on its pool in the fastest cache and NumPy's data should not be
+# pushed much further from the core than the kernel's. On copies of the
+# kernel's pool, the same branches at the footprint of a larger pool, NumPy
+# took 0.92 to 1.20 times its time on the pool itself up to 8 MB, either way
+# and with no trend in the size; from 32 MB a binary search took 1.36 to 1.51
+# times as long, at every size. 1,024 inputs is where more stop mattering.
+FRESH_POOL_BYTES = 8 << 20
+FRESH_POOL_MAX = 1024
 
 # Resamples drawn to estimate each confidence interval.
 BOOTSTRAP_RESAMPLES = 2000
@@ -124,6 +144,45 @@ def _pool_size(elements: int) -> int:
         at least one and at most _POOL_MAX_INPUTS.
     """
     return max(1, min(_POOL_MAX_INPUTS, _POOL_TOTAL_ELEMENTS // max(elements, 1)))
+
+
+def numpy_pool_size(k: Kernel, n: int, set_name: str = DEFAULT_SCALARS) -> int:
+    """Return how many different inputs the NumPy column is timed on.
+
+    Args:
+        k: The kernel's spec.
+        n: The value of the kernel's Size argument.
+        set_name: The scalar set the calls are made with.
+
+    Returns:
+        The kernel's own pool size, unless the spec says its NumPy routine
+        branches on the data (`numpy_branches`). Then as many inputs as fit
+        in FRESH_POOL_BYTES, at most FRESH_POOL_MAX, and never fewer than the
+        kernel's pool.
+    """
+    own = _pool_size(k.largest_buffer(n, set_name))
+    if not k.numpy_branches:
+        return own
+    scalars = k.scalar_values(set_name)
+    one = sum(element_count(a, n, scalars=scalars) * np_dtype(a.dtype).itemsize for a in k.ins)
+    return max(own, min(FRESH_POOL_MAX, FRESH_POOL_BYTES // max(one, 1)))
+
+
+def numpy_pools(k: Kernel, sizes: list[int]) -> dict[str, dict[int, int]]:
+    """Return the size of the NumPy column's pool in every timing table of a spec with `numpy_branches`.
+
+    Args:
+        k: The kernel's spec.
+        sizes: Element counts timed. Those below the kernel's `min_n` are skipped.
+
+    Returns:
+        Table name (`timing_label`) -> element count -> inputs in NumPy's
+        pool. Empty for a spec whose NumPy column shares the kernel's pool.
+    """
+    if not k.numpy_branches:
+        return {}
+    return {timing_label(dist, scalars): {n: numpy_pool_size(k, n, scalars) for n in sizes if n >= k.min_n}
+            for dist, scalars in k.timed_tables(DEFAULT_DISTRIBUTION)}
 
 
 def _inputs(k: Kernel, dist: str, n: int, seed: int,
@@ -241,8 +300,9 @@ class _TimingSetup:
 
     # One function per contender: takes a repeat count, returns elapsed nanoseconds.
     runners: dict[str, Callable[[int], int]]
-    # The input and output arrays the native runners point into. Held here so
-    # they stay allocated for as long as the runners are in use.
+    # The arrays the runners use, held here so they stay allocated for as
+    # long as the runners are in use: the native runners' inputs (one dict
+    # per pool entry), their outputs, and the NumPy oracle's inputs.
     buffers: list
 
 
@@ -304,13 +364,23 @@ def _timing_setup(k: Kernel, harness: Harness, contenders: dict[str, int | None]
             allocates its own result, so this does not reach it.
 
     Returns:
-        The timing functions and the buffers they point into.
+        The timing functions and the buffers they point into. The NumPy
+        oracle goes round a pool of its own, of `numpy_pool_size` inputs,
+        whose first entries are the native contenders' pool.
     """
     scalar_values = k.scalar_values(scalars)
     # A scalar can make a buffer longer than `n`; the pool is sized by the
     # largest, so that all of it still fits the fastest cache.
     npool = _pool_size(k.largest_buffer(n, scalars))
     pool = [_inputs(k, dist, n, seed, scalar_values, k.timed_classes(scalars), scalars) for seed in range(npool)]
+    # NumPy's pool: the same, plus fresh inputs from the following seeds where
+    # the spec's NumPy routine branches on the data. Built only when NumPy is
+    # timed.
+    numpy_pool = pool
+    nnumpy = numpy_pool_size(k, n, scalars)
+    if nnumpy > npool and any(fn is None for fn in contenders.values()):
+        numpy_pool = pool + [_inputs(k, dist, n, seed, scalar_values, k.timed_classes(scalars), scalars)
+                             for seed in range(npool, nnumpy)]
     outs = _placed_outputs(k, pool, n, scalar_values, placement)
     native_scalars = [scalar_values[a.name] for a in k.scalars]
 
@@ -324,7 +394,8 @@ def _timing_setup(k: Kernel, harness: Harness, contenders: dict[str, int | None]
         addresses = [entry[a.name].ctypes.data for entry in source]
         pointer_arrays.append((ctypes.c_void_p * npool)(*addresses))
     oracle_scalars = k.oracle_scalars(scalars)
-    numpy_args = [(*(entry[a.name] for a in k.ins), *oracle_scalars) for entry in pool]
+    numpy_args = [(*(entry[a.name] for a in k.ins), *oracle_scalars) for entry in numpy_pool]
+    nargs = len(numpy_args)
 
     def native(fn: int) -> Callable[[int], int]:
         """Time a compiled function through the C timing loop."""
@@ -340,12 +411,12 @@ def _timing_setup(k: Kernel, harness: Harness, contenders: dict[str, int | None]
         for _ in range(reps):
             oracle(*numpy_args[p])
             p += 1
-            if p == npool:
+            if p == nargs:
                 p = 0
         return time.perf_counter_ns() - start
 
     runners = {name: numpy_oracle if fn is None else native(fn) for name, fn in contenders.items()}
-    return _TimingSetup(runners, [pool, outs])
+    return _TimingSetup(runners, [pool, outs, numpy_pool])
 
 
 def measure(k: Kernel, harness: Harness, contenders: dict[str, int | None],
