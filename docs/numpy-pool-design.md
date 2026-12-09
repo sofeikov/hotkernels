@@ -2,16 +2,16 @@
 
 This answers [issue 473](https://github.com/sofeikov/hotkernels/issues/473). The judge times every contender on one small pool of inputs, which keeps a kernel's data in the fastest cache. For a NumPy routine whose branches depend on the data, such as a sort, a binary search or a boolean index, the processor learns the branches of those few inputs, and NumPy then looks faster than it is on data it has not seen. [pool-timing-design.md](pool-timing-design.md#the-judge) found this while fixing the same fault in `delivery time`. Now a spec says when its NumPy routine branches on the data, and the judge times that spec's NumPy column on a pool of fresh inputs of its own. The kernel and the naive C keep the small pool. It was written with the code, in the same pull request.
 
-Every figure is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5 while other work ran on the machine (load averages of 3 to 16), so the ratios are what to read. x86-64 was not measured: [Other platforms](#other-platforms).
+Every figure is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5 while other work ran on the machine (load averages of 3 to 16 for the survey, 26 to 86 for the judge's runs before and after), so the ratios are what to read. x86-64 was not measured: [Other platforms](#other-platforms).
 
 ## Summary
 
-- **The bias reaches more than sorts and searches.** Every spec's NumPy routine was timed on the judge's pool and on 1,024 fresh inputs. Nineteen were faster on the judge's pool by more than 10% at some size: the stable `argsort` by up to 1.3x, `x[mask]` and `x[mask] = value` by up to 2.5x, `np.searchsorted` on floats by up to 3.8x, and also `np.arctan2`, `np.isin`, `m.any(axis=1)`, `np.nonzero` of a matrix and `np.unique` with its inverse. [Which specs](#which-specs) has the table.
+- **The bias reaches more than sorts and searches.** Every spec's NumPy routine was timed on the judge's pool and on 1,024 fresh inputs. For nineteen the predictor's share, learned on the judge's pool, took more than 10% off NumPy's time at some size: the stable `argsort` by up to 1.3x, `x[mask]` and `x[mask] = value` by up to 2.5x, `np.searchsorted` on floats by up to 3.8x, and also `np.arctan2`, `np.isin`, `m.any(axis=1)`, `np.nonzero` of a matrix and `np.unique` with its inverse. [Which specs](#which-specs) has the table.
 - **A spec declares it:** `Kernel(numpy_branches=True)`. The nineteen do.
 - **NumPy's pool for such a spec** holds as many inputs as fit in 8 MB, at most 1,024 and never fewer than the kernel's pool, and begins with the kernel's pool. The kernel's own timing, the naive C's, `compare` and the table of the close placement do not change.
 - **8 MB, not the 64 MB of `delivery time`.** The kernel stays in the fastest cache, and NumPy's data should not move further from the core than it must. On copies of the judge's pool, its branches at a larger pool's footprint, NumPy took 0.92 to 1.20 times its time on the pool itself up to 8 MB, either way and with no trend in the size; from 32 MB a binary search took 1.36 to 1.51 times as long at every size, for the cache alone. [The size of NumPy's pool](#the-size-of-numpys-pool).
 - **The report says so,** under the table, and the JSON gives NumPy's pool at every size.
-- **What it changes.** The judge's figures against NumPy for the nineteen fall at 16,384 elements and below, where NumPy's branches fit the predictor: [Before and after](#before-and-after). From a million elements nothing measurable moves, so the README's table of kernels, at 1,048,576 elements, stands. Results recorded before this change keep their figures; [Recorded results](#recorded-results) says how they are marked.
+- **What it changes.** NumPy's times for the nineteen rise at 65,536 elements and below, where its branches fit the predictor, and the kernels' speedups over NumPy rise with them: `searchsorted_f64` with 64 needles from 5.97x to 27.2x at 4,096 elements, `compress_f64` from 23.1x to 39.4x. [Before and after](#before-and-after) has three kernels' runs. From a million elements nothing measurable moves, so the README's table of kernels, at 1,048,576 elements, stands. Results recorded before this change keep their figures; [Recorded results](#recorded-results) says how they are marked.
 
 ## The bias, spec by spec
 
@@ -83,14 +83,56 @@ The M1 Pro's performance cores share 12 MB of second-level cache. Up to 8 MB the
 
 ## Before and after
 
-BEFORE_AFTER
+`uv run judge run <kernel> --unlocked`, once with the spec as it is here and once with `numpy_branches` taken out, one after the other, on a machine at load averages of 26 to 86 (CI and other sessions were running); the judge flagged one of the six runs as noisy. Only NumPy's column is the subject: the kernel's and the naive C's times are unchanged within that noise. NumPy's median time per call, before and after, and the kernel's speedup over NumPy:
+
+`searchsorted_f64`, 64 needles, the default table:
+
+| Elements | NumPy's pool | NumPy before | NumPy after | | vs NumPy before | vs NumPy after |
+|---|---|---|---|---|---|---|
+| 16 | 1,024 | 1.46 µs | 2.05 µs | 1.41x | 16.1x | 22.7x |
+| 256 | 1,024 | 1.29 µs | 3.73 µs | 2.89x | 9.85x | 28.4x |
+| 1,024 | 963 | 1.22 µs | 4.61 µs | 3.78x | 7.05x | 26.8x |
+| 4,096 | 252 | 1.29 µs | 5.88 µs | 4.56x | 5.97x | 27.2x |
+| 16,384 | 63 | 1.49 µs | 6.39 µs | 4.30x | 5.52x | 22.3x |
+| 65,536 | 15 | 1.62 µs | 5.24 µs | 3.23x | 2.57x | 10.7x |
+| 262,144 | 3 | 1.91 µs | 1.75 µs | 0.92x | 1.69x | 2.67x |
+| 1,048,576 | 1 | 2.14 µs | 2.07 µs | 0.97x | 1.41x | 1.88x |
+| overall | | | | | 4.57x | 9.43x |
+
+Before, NumPy took about the same time at every size, 1.2 to 2.1 µs: it was answering 64 searches it had learned. After, its time grows with the depth of the search, as a binary search's should, up to 65,536 elements; from 262,144 elements NumPy's pool is 3 inputs and then one, and nothing changes. With 15 needles NumPy's time rose 1.37x to 2.41x up to 4,096 elements and 1.64x at 16,384, and nothing from 65,536 (1.05x), the limit [above](#the-size-of-numpys-pool) describes; with 1,000 needles 1.15x to 1.76x up to 65,536. Overall against NumPy, the three tables went from 4.57x, 6.18x and 10.1x to 9.43x, 8.69x and 11.7x.
+
+`compress_f64`, `x[mask]` with half and with 5% of the mask True:
+
+| Elements | NumPy's pool | half True, NumPy before → after | | 5% True, NumPy before → after | |
+|---|---|---|---|---|---|
+| 64 | 1,024 | 0.48 → 0.61 µs | 1.27x | 0.34 → 0.36 µs | 1.05x |
+| 256 | 1,024 | 1.01 → 1.53 µs | 1.52x | 0.41 → 0.56 µs | 1.39x |
+| 1,024 | 910 | 3.17 → 5.30 µs | 1.67x | 0.78 → 1.39 µs | 1.79x |
+| 4,096 | 227 | 11.9 → 19.9 µs | 1.67x | 2.21 → 4.62 µs | 2.09x |
+| 16,384 | 56 | 70.7 → 80.1 µs | 1.13x | 9.04 → 16.4 µs | 1.82x |
+| 65,536 | 14 | 312 → 314 µs | 1.01x | 56.0 → 63.1 µs | 1.13x |
+| 1,048,576 | 1 | 5.20 → 5.09 ms | 0.98x | 0.98 → 1.00 ms | 1.02x |
+
+Against NumPy overall, 26.7x to 32.8x with half True and 15.7x to 19.7x with 5%. At 4,096 elements the kernel was 23.1x faster than NumPy before and is 39.4x now.
+
+`argsort_f64`, `np.argsort(x, kind="stable")`, against the C it ships as (it has no assembly), on uniform data, scores and normal data:
+
+| Elements | NumPy's pool | uniform, NumPy before → after | | scores | normal |
+|---|---|---|---|---|---|
+| 64 | 1,024 | 1.86 → 2.10 µs | 1.13x | 1.09x | 1.02x |
+| 256 | 1,024 | 7.13 → 9.61 µs | 1.35x | 1.30x | 1.29x |
+| 1,024 | 1,024 | 36.1 → 48.7 µs | 1.35x | 1.34x | 1.23x |
+| 4,096 | 256 | 229 → 247 µs | 1.08x | 1.04x | 1.01x |
+| 16,384 | 64 | 1.19 → 1.22 ms | 1.02x | 1.03x | 0.98x |
+
+Against NumPy overall, 9.00x to 9.61x, 9.17x to 9.88x and 7.35x to 7.75x; at 1,024 elements 4.71x to 6.31x on uniform data. From 65,536 elements single readings moved by up to 0.57x on normal data, and the C's own time moved with them (80.8 to 47.3 ms at 4,194,304), which is the load of the machine, not the pool: NumPy's pool there is 16 inputs and fewer, on which the survey found nothing.
 
 ## Recorded results
 
 The reports under `results/`, the README's table of kernels and the tables of [kernel-findings.md](kernel-findings.md) were taken before this change. They are not taken again here: as with the change to [short samples](judge-design.md#short-samples), a recording is a deliberate step taken when a kernel is run again, and a judge change marks what it makes stale rather than re-recording it.
 
 - **The README's table** compares at 1,048,576 elements, where NumPy's pool is the kernel's own for every one of the nineteen but four (`compress_u8` 4 inputs, `compress_i16` 2, `any_rows_bool` and `nonzero_2d_bool` 8), and those four read 1.00x to 1.01x on 2 and on 8 fresh inputs at that size, with the cache's share 0.99x to 1.01x. It stands.
-- **The geometric means against NumPy** in kernel-findings.md, over the eleven sizes from 16, include the small sizes, so for the nineteen they are higher than the judge now gives. That document's [How the numbers were taken](kernel-findings.md#how-the-numbers-were-taken) says so, and names them.
+- **The geometric means against NumPy** in kernel-findings.md, over the eleven sizes from 16, include the small sizes, so for the nineteen they are lower than the judge now gives: the kernels look less far ahead of NumPy there than they are. That document's [How the numbers were taken](kernel-findings.md#how-the-numbers-were-taken) says so, and names them.
 
 ## Other platforms
 
