@@ -60,13 +60,67 @@ The points the issue asked to think through, one by one.
 
 The calls the binding declined before and still declines pay for the test of the needles. An ndarray of needles, or a Python number, never reaches it: the test runs only for a float64 sorted array whose needles are not an ndarray. A list or tuple of needles costs one string comparison of its type's name. An object whose type is named `Index` costs the lookup of pandas in `sys.modules`, and a pandas `Index` that fails checks 2 or 3 the read of `_data` and the call of `__array__`.
 
-FIGURES_COST
+Measured with `timeit` on four needles, best of fifteen repeats of 20,000 calls, at a load average of 65, so these are rough. The figure is what the call costs with hotkernels installed minus what it costs on plain NumPy:
+
+| Needles | NumPy | Installed | Difference |
+|---|---:|---:|---:|
+| `pd.Index(v)`, float64, 6 edges (taken) | 726 ns | 219 ns | -507 ns |
+| `pd.Index(v)`, float64, 1,000 elements (taken) | 760 ns | 243 ns | -517 ns |
+| A list of floats | 496 ns | 547 ns | +51 ns |
+| `pd.Index(v.astype(np.float32))` | 970 ns | 1,041 ns | +72 ns |
+| `pd.Index(v[::2], copy=False)` | 883 ns | 944 ns | +60 ns |
+| A subclass of `Index` | 754 ns | 787 ns | +32 ns |
+| `pd.Series(v)` | 6,236 ns | 6,304 ns | +68 ns |
+
+A list never reached the new test before this change either, and pays only the hook's binding of the arguments and the type's name compared. A refused `Index` pays the lookup of pandas, of `pandas.Index` and of `_data`, a few tens of nanoseconds on a call NumPy takes about a microsecond over. `idx.__array__()` itself takes 70 ns. The first version looked pandas up with `PyImport_GetModule` and a new string for each name. That function also asks the module whether it is still being imported, and the version cost about 250 ns on every refused `Index`. Interned names and a plain lookup in `sys.modules` brought the cost down to the figures above.
 
 ## Measured
 
 `pd.cut` and `pd.qcut` with and without hotkernels, timed as `delivery time` times searches: each call on the next array of a pool of up to 1,024 arrays, each from its own seed, so that the processor's branch predictor does not learn one array's search ([pool-timing-design.md](pool-timing-design.md)). The best of nine alternating batches on each side. Apple M1 Pro, NumPy 2.5.5, pandas 3.1.1, normally distributed float64 data; the machine was shared, at the load average given.
 
-FIGURES_TABLE
+| Statement | Elements | NumPy | hotkernels | Faster |
+|---|---:|---:|---:|---:|
+| `a.searchsorted(pd.Index(v), side='right')`, 6 edges | 1,000 | 20.1 µs | 5.0 µs | 4.01x |
+| | 10,000 | 156 µs | 11.5 µs | 13.6x |
+| | 100,000 | 1.39 ms | 68.4 µs | 20.3x |
+| | 1,000,000 | 13.1 ms | 0.64 ms | 20.5x |
+| `pd.cut(x, 6)` | 1,000 | 236 µs | 188 µs | 1.26x |
+| | 10,000 | 396 µs | 210 µs | 1.89x |
+| | 100,000 | 1.92 ms | 0.41 ms | 4.72x |
+| | 1,000,000 | 17.3 ms | 2.75 ms | 6.29x |
+| `pd.cut(x, 6, labels=False)` | 1,000 | 52.8 µs | 35.8 µs | 1.47x |
+| | 10,000 | 203 µs | 51.3 µs | 3.95x |
+| | 100,000 | 1.64 ms | 0.20 ms | 8.27x |
+| | 1,000,000 | 16.0 ms | 1.83 ms | 8.73x |
+| `pd.qcut(x, 4)` | 1,000 | 403 µs | 312 µs | 1.29x |
+| | 10,000 | 707 µs | 364 µs | 1.94x |
+| | 100,000 | 3.36 ms | 0.83 ms | 4.06x |
+| | 1,000,000 | 31.7 ms | 5.74 ms | 5.53x |
+
+Load average 7.2 to 7.8. These were taken with the first version's lookup of pandas, about 0.2 µs slower per call than the one built (see [What it costs](#what-it-costs)), which matters only in the first row.
+
+The search alone gains what the count gains on an ndarray, 20x from 100,000 values, less the `Index`'s construction, which both sides pay. `pd.cut` and `pd.qcut` gain less, because the rest of each, the edges, the categories and the labels, is pandas' own. `labels=False`, which skips building the categories, gains most.
+
+How much of that is this change: the same statements with hotkernels installed but every `Index` refused. The Index pandas searches for was made a do-nothing subclass of `Index` (by wrapping pandas' `_bins_to_cuts`), which NumPy converts exactly as an `Index` and the binding refuses by its type, as it refused every `Index` before. Load average 30.7 to 37.4, so rough:
+
+| Statement | Elements | NumPy | Installed, `Index` refused | Faster | Installed, `Index` taken (above) |
+|---|---:|---:|---:|---:|---:|
+| `pd.cut(x, 6)` | 1,000 | 240 µs | 207 µs | 1.16x | 1.26x |
+| | 10,000 | 399 µs | 339 µs | 1.18x | 1.89x |
+| | 100,000 | 1.94 ms | 1.69 ms | 1.15x | 4.72x |
+| | 1,000,000 | 17.1 ms | 14.5 ms | 1.18x | 6.29x |
+| `pd.cut(x, 6, labels=False)` | 1,000 | 53.5 µs | 49.5 µs | 1.08x | 1.47x |
+| | 10,000 | 202 µs | 178 µs | 1.14x | 3.95x |
+| | 100,000 | 1.61 ms | 1.38 ms | 1.16x | 8.27x |
+| | 1,000,000 | 15.9 ms | 13.7 ms | 1.16x | 8.73x |
+| `pd.qcut(x, 4)` | 1,000 | 403 µs | 327 µs | 1.23x | 1.29x |
+| | 10,000 | 707 µs | 498 µs | 1.42x | 1.94x |
+| | 100,000 | 3.30 ms | 1.94 ms | 1.70x | 4.06x |
+| | 1,000,000 | 31.1 ms | 17.6 ms | 1.77x | 5.53x |
+
+Without this change the other hooks `pd.cut` reaches gave it 1.15x, and `pd.qcut`, whose quantiles go to the `np.quantile` hook, up to 1.77x. Taking the `Index` brings them to 6.3x and 5.5x at a million values. The search was most of what was left.
+
+The cost table above was measured twice, at load averages of 65 and 37. The second gave +27 ns for a list, +89 ns for a float32 `Index`, +67 ns for a strided one, +33 ns for a subclass and -39 ns for a Series, and -486 and -505 ns for the two that are taken.
 
 ## Testing
 
