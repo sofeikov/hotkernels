@@ -1241,13 +1241,102 @@ static PyObject *searchsorted_f32_needles(PyArrayObject *a, PyArrayObject *v, hk
     return result;
 }
 
+// The one argument the binding converts that is not an ndarray: a pandas
+// Index as the needles of a float64 search. pd.cut and pd.qcut call
+// `edges.searchsorted(x_idx, side=...)` with x_idx a pandas Index, whose
+// `__array__` returns the contiguous float64 ndarray it holds, `_data`,
+// itself. The exception and why it is exact are in docs/delivery-design.md
+// ("The binding never converts an argument") and
+// docs/searchsorted-index-design.md.
+//
+// The module and the type, looked up in sys.modules on each call that needs
+// them: pandas is never imported, and an object can only be a pandas Index
+// if pandas has been imported.
+#define PANDAS_MODULE "pandas"
+#define PANDAS_INDEX "Index"
+// The attribute of a pandas Index that holds its values: for one backed by
+// NumPy, the ndarray itself.
+#define PANDAS_INDEX_DATA "_data"
+// NumPy's protocol for an object that gives an array.
+#define ARRAY_PROTOCOL "__array__"
+
+// True when `obj` is exactly pandas.Index, not a subclass, whose
+// `__array__` could be anyone's code. A type defined in Python has its bare
+// name as tp_name, so comparing it first keeps every other object off the
+// lookup of the module. Any error of the lookup is cleared and answers false.
+static bool is_pandas_index(PyObject *obj) {
+    if (strcmp(Py_TYPE(obj)->tp_name, PANDAS_INDEX) != 0) return false;
+    PyObject *name = PyUnicode_FromString(PANDAS_MODULE);
+    if (name == NULL) {
+        PyErr_Clear();
+        return false;
+    }
+    // A module in sys.modules, or NULL: this never imports one.
+    PyObject *pandas = PyImport_GetModule(name);
+    Py_DECREF(name);
+    if (pandas == NULL) {
+        PyErr_Clear();
+        return false;
+    }
+    PyObject *index = PyObject_GetAttrString(pandas, PANDAS_INDEX);
+    Py_DECREF(pandas);
+    if (index == NULL) {
+        PyErr_Clear();
+        return false;
+    }
+    const bool is = (PyObject *)Py_TYPE(obj) == index;
+    Py_DECREF(index);
+    return is;
+}
+
+// The ndarray a pandas Index of float64 gives as the needles of a search, a
+// new reference, or NULL with no exception set when `obj` is anything else.
+//
+// Taken only when `obj` is exactly pandas.Index, its `_data` is a
+// one-dimensional contiguous float64 ndarray, and `obj.__array__()` returns
+// an exact contiguous float64 ndarray over the same buffer: the same first
+// element and the same length. That is the ndarray NumPy's own conversion of
+// the Index finds, with no copy made, so the kernel reads the values NumPy
+// would. `_data` is read first, so `__array__` is called only for an Index
+// that can pass; it is called with no arguments, as `np.asarray(obj)` does,
+// and pandas' own method then returns `_data` itself. Any error it raises is
+// cleared and the call declined: NumPy calls it again and raises it.
+static PyObject *index_needles(PyObject *obj) {
+    if (!is_pandas_index(obj)) return NULL;
+    PyObject *data = PyObject_GetAttrString(obj, PANDAS_INDEX_DATA);
+    if (data == NULL) {
+        PyErr_Clear();
+        HK_DECLINE(NULL);
+    }
+    if (!hk_is_flat_1d(data, NPY_DOUBLE)) {
+        Py_DECREF(data);
+        HK_DECLINE(NULL);
+    }
+    PyObject *array = PyObject_CallMethod(obj, ARRAY_PROTOCOL, NULL);
+    if (array == NULL) {
+        PyErr_Clear();
+        Py_DECREF(data);
+        HK_DECLINE(NULL);
+    }
+    const bool same = hk_is_flat_1d(array, NPY_DOUBLE) &&
+                      PyArray_DATA((PyArrayObject *)array) == PyArray_DATA((PyArrayObject *)data) &&
+                      PyArray_SIZE((PyArrayObject *)array) == PyArray_SIZE((PyArrayObject *)data);
+    Py_DECREF(data);
+    if (!same) {
+        Py_DECREF(array);
+        HK_DECLINE(NULL);
+    }
+    return array;
+}
+
 // a.searchsorted(v) for a one-dimensional contiguous float64, float32 or
 // int64 array `a` and needles of the same element type: a contiguous array of
 // any shape, whose shape the result takes, or one number (see
 // searchsorted_scalar). float32 has kernels of its own, which compare in
 // float32 as NumPy does for float32 needles: no argument is converted.
 // A float64 array also takes a contiguous float32 array of needles of any
-// shape (see searchsorted_f32_needles).
+// shape (see searchsorted_f32_needles), and a pandas Index of float64, as
+// the ndarray it holds (see index_needles).
 // `side` must be absent, 'left' or 'right'; each side has its own kernel.
 // There must be no `sorter`. Needles of another type are NumPy's: it converts
 // them and `a` to a common type by its own rules.
@@ -1276,18 +1365,27 @@ static HK_NOINLINE PyObject *try_searchsorted(PyObject *self, PyObject *const *a
     if (kernel == HK_KERNEL_COUNT) HK_DECLINE(NULL);
 
     PyObject *result;
-    if (hk_is_flat(bound[V], PyArray_TYPE(a))) {
-        PyArrayObject *v = (PyArrayObject *)bound[V];
+    // The needles as an ndarray: the argument itself, or the ndarray a pandas
+    // Index of float64 holds, `index`, a reference held until the search is
+    // done, which keeps its buffer alive while the lock is released.
+    PyObject *needles = bound[V], *index = NULL;
+    if (PyArray_TYPE(a) == NPY_DOUBLE && !PyArray_Check(needles) && (index = index_needles(needles)) != NULL) {
+        needles = index;
+    }
+    if (hk_is_flat(needles, PyArray_TYPE(a))) {
+        PyArrayObject *v = (PyArrayObject *)needles;
         result = PyArray_SimpleNew(PyArray_NDIM(v), PyArray_DIMS(v), NPY_INTP);
         if (result == NULL) {
             PyErr_Clear();
+            Py_XDECREF(index);
             HK_DECLINE(NULL);
         }
-        const npy_intp needles = PyArray_SIZE(v);
-        HK_BEGIN_NOGIL(needles)
+        const npy_intp count = PyArray_SIZE(v);
+        HK_BEGIN_NOGIL(count)
         run_search(kernel, PyArray_DATA(a), PyArray_DATA(v), PyArray_DATA((PyArrayObject *)result),
-                   (size_t)PyArray_SIZE(a), (size_t)needles);
+                   (size_t)PyArray_SIZE(a), (size_t)count);
         HK_END_NOGIL
+        Py_XDECREF(index);
     } else if (PyArray_TYPE(a) == NPY_DOUBLE && hk_is_flat(bound[V], NPY_FLOAT)) {
         result = searchsorted_f32_needles(a, (PyArrayObject *)bound[V], kernel);
         if (result == NULL) HK_DECLINE(NULL);

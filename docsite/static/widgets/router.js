@@ -726,6 +726,21 @@ const STATEMENTS = [
           : kernel(c.type.k)) },
     ],
   },
+  { // hook_method.c try_searchsorted and index_needles: a pandas Index of float64 as the needles is
+    // searched as the ndarray it holds (docs/searchsorted-index-design.md). pd.qcut takes the same path.
+    family: SEARCH, code: "pd.cut(x, 6)", array: "x", sizes: false,
+    plainText: "x is an ndarray, not a subclass of one, or a Series or a list: pandas keeps a subclass as the Index's values, which the binding does not take",
+    types: [T("float64", null, { k: "searchsorted_right_f64", edges: "searchsorted_edges_f64" }), OTHER],
+    typeText: "x is float64: the edges pandas computes are float64, and an Index of any other type is NumPy's to convert",
+    path: [
+      { hook: "method", viaTitle: "pandas' own code",
+        via: "pd.cut computes six float64 edges, makes a pandas Index of x without copying it, and calls edges.searchsorted(x_idx, side='left'), or side='right' for right=False. pd.qcut does the same with quantiles as the edges.",
+        checks: (c) => common(c, { layout: "x is contiguous: pandas wraps a strided view in the Index without a copy",
+          given: ["the edges are one-dimensional and contiguous; no sorter",
+            "x_idx is exactly a pandas Index, not a subclass, and its own __array__ returns the float64 ndarray it holds, over the same memory: no copy is made"] }),
+        serve: (c) => builtin(c.type.edges, "the edges below each value counted, several values at a time, with no branch") },
+    ],
+  },
   { // hook_function.c try_interp; interp_operand and interp_as_f64 for the conversion.
     family: SEARCH, code: "np.interp(x, xp, fp)", array: "x",
     types: [T("float64", kernel("interp_f64")),
