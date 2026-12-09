@@ -135,7 +135,7 @@
 .text
 .globl any_rows_bool
 .type any_rows_bool, @function
-.p2align 4
+.p2align 6
 any_rows_bool:
     mov     r8, rsi                     # out, to count the rows at the end
     cmp     rdx, rcx
@@ -165,7 +165,7 @@ any_rows_bool:
     mov     [rsp - 8], r9
     lea     r9, [rdi + rcx * 4]         # the fifth row of a step
     lea     rax, [rcx * 8]
-.p2align 4
+.p2align 6
 .Lrow8:
     vptest  ymm0, [rdi]
     setnz   byte ptr [rsi]
@@ -198,7 +198,7 @@ any_rows_bool:
     cmp     rdi, rax
     ja      .Lrow
     lea     rdx, [rcx * 4]
-.p2align 4
+.p2align 6
 .Lrow4:
     vptest  ymm0, [rdi]
     setnz   byte ptr [rsi]
@@ -214,6 +214,7 @@ any_rows_bool:
     jbe     .Lrow4
     cmp     rdi, r10
     ja      .Lrows_done
+.p2align 6
 .Lrow:
     vptest  ymm0, [rdi]
     setnz   byte ptr [rsi]
@@ -241,6 +242,7 @@ any_rows_bool:
     # bit i of eax is element i.
     xor     eax, eax
     mov     r11, rdx
+.p2align 6
 .Lgather:
     movzx   r10d, byte ptr [rdi + r11 - 1]
     add     eax, eax
@@ -253,6 +255,7 @@ any_rows_bool:
     mov     r10d, 1
     shlx    r10, r10, rcx
     dec     r10                         # cols low bits
+.p2align 6
 .Lbit_row:
     test    rax, r10
     setnz   byte ptr [rsi]
@@ -282,7 +285,7 @@ any_rows_bool:
     jb      .Lfour_small
     lea     r9, [rdi + rdx * 4 - 4 * FOUR_BLOCK]    # the last block of m
     lea     r10, [rsi + rdx - FOUR_BLOCK]           # and where its rows go
-.p2align 4
+.p2align 6
 .Lfour_block:
     FOUR_ROWS_32 rdi, rsi
     add     rdi, 4 * FOUR_BLOCK
@@ -303,7 +306,7 @@ any_rows_bool:
     jb      .Lfour_single
     lea     r9, [rdi + rdx * 4 - 4 * FOUR_STEP]
     lea     r10, [rsi + rdx - FOUR_STEP]
-.p2align 4
+.p2align 6
 .Lfour_step:
     FOUR_ROWS_8 rdi, rsi
     add     rdi, 4 * FOUR_STEP
@@ -316,6 +319,7 @@ any_rows_bool:
     FOUR_ROWS_8 r9, r10
     vzeroupper
     ret
+.p2align 6
 .Lfour_single:
     # 1 to 7 rows.
     cmp     dword ptr [rdi], 0
@@ -337,7 +341,7 @@ any_rows_bool:
     jb      .Leight_small
     lea     r9, [rdi + rdx * 8 - 8 * 32]    # the last block of m
     lea     r10, [rsi + rdx - 32]           # and where its rows go
-.p2align 4
+.p2align 6
 .Leight_block:
     EIGHT_ROWS_32 rdi, rsi
     add     rdi, 8 * 32
@@ -357,7 +361,7 @@ any_rows_bool:
     jb      .Leight_single
     lea     r9, [rdi + rdx * 8 - 8 * 8]
     lea     r10, [rsi + rdx - 8]
-.p2align 4
+.p2align 6
 .Leight_step:
     EIGHT_ROWS_8 rdi, rsi
     add     rdi, 8 * 8
@@ -370,6 +374,7 @@ any_rows_bool:
     EIGHT_ROWS_8 r9, r10
     vzeroupper
     ret
+.p2align 6
 .Leight_single:
     # 1 to 7 rows.
     cmp     qword ptr [rdi], 0
@@ -391,7 +396,7 @@ any_rows_bool:
     jb      .Lone_short
     lea     r9, [rdi + rdx - 4 * VEC]   # the last 128 bytes of m
     lea     r10, [rsi + rdx - 4 * VEC]  # and of out
-.p2align 4
+.p2align 6
 .Lone_step:
     vmovdqu ymm0, [rdi]
     vmovdqu ymm1, [rdi + VEC]
@@ -486,6 +491,7 @@ any_rows_bool:
     jb      .Lpair_row
     cmp     rdi, r9
     jbe     .Lpair_rows
+.p2align 6
 .Lpair_row:
     vmovdqu ymm0, [rdi]
     vpor    ymm0, ymm0, [rdi + r10]
@@ -498,7 +504,7 @@ any_rows_bool:
     jmp     .Ldone
 .Lpair_rows:
     lea     rax, [rcx * 4]
-.p2align 4
+.p2align 6
 .Lpair_row4:
     vmovdqu ymm0, [rdi]
     vpor    ymm0, ymm0, [rdi + rcx - VEC]
@@ -530,6 +536,7 @@ any_rows_bool:
     lea     r10, [rcx - 2 * VEC]        # where a row's last 64 bytes start
 .Llong_next:
     xor     eax, eax
+.p2align 6
 .Llong_step:
     vmovdqu ymm0, [rdi + rax]
     vpor    ymm0, ymm0, [rdi + rax + VEC]

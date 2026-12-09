@@ -225,3 +225,11 @@ Where it lost:
 - **compare:** significantly faster, 1.196x [1.193 – 1.198]
 - **Kept:** yes
 - **Notes:** rows of 8: 3.45x (sparse) and 3.47x (dense). 3.3x at 16 elements (6.2 ns to 1.9), 2.2x at 64, 5.5x at 1,024, 5.3x at 4,096 and 16,384 (23 ns and 91 ns), 3.9x from 65,536 to 1,048,576, 1.7x above. 4,096 elements are 512 rows in 23 ns: about 0.24 cycles per row, where the `vptest` path took 1.3. At 64 elements the other widths lost: rows of 22 2.1 ns to 2.7, rows of 4 1.9 to 2.7, rows of 64 1.5 to 1.7, and rows of 4 at 16 elements 2.7 to 2.9. Every other size of them 0.98x to 1.02x. Load average 3.1.
+
+## 14. Every loop aligned to 64 bytes
+
+- **Idea:** attempt 13 lengthened the entry by ten bytes, which moved the code after it, and the loops that lost at 64 elements were the ones that now crossed a 64-byte boundary: the single rows of the `vptest` path (0x127 to 0x13a before, 0x137 to 0x14a after) and the steps of eight rows of four (0x290 to 0x2b7 before, 0x2a0 to 0x2c7 after). Every loop, and the function, aligned to 64 bytes in place of 16.
+- **check:** pass
+- **compare:** significantly faster, 1.013x [1.012 – 1.013]
+- **Kept:** yes
+- **Notes:** the losses of attempt 13 at 64 elements came back: rows of 22 2.7 ns to 2.2 (1.20x to 1.25x), rows of 4 2.7 to 1.9 (1.39x to 1.44x); and 16 elements of rows of 1, 4 and 8 gained 1.07x to 1.11x. Rows of 4 at 256 elements lost 0.93x (2.6 ns to 2.7), and rows of 64 at 64 elements stayed at 1.7 ns. Load average 3.0.
