@@ -9,6 +9,7 @@ This is the report of the study designed in [applications-second-design.md](appl
 - **The time is somewhere hotkernels does not reach,** and the reasons are the first study's in a new order. First, compiled code that is not NumPy's: half of the pandas analysis is pandas' own hash tables and group-by loops, and over a third of the image pipeline is SciPy's filters and scikit-image's Cython. Second, NumPy's own vector loops: the ocean model is element-wise arithmetic and copies of slices, which only fusion would change. Third, calls with no kernel: the median and the quantiles, `np.arctan2`, normal random draws, the FFT, gathering rows by index.
 - **Eight gaps are new and filed,** [#220](https://github.com/sofeikov/hotkernels/issues/220) to [#227](https://github.com/sofeikov/hotkernels/issues/227); four existing issues got new evidence. The largest within reach are the median of a large array (a third of the Astropy program, [#220](https://github.com/sofeikov/hotkernels/issues/220)) and `np.arctan2` (9.5% of the image pipeline and 7.3% of the particle filter, [#221](https://github.com/sofeikov/hotkernels/issues/221)). By arithmetic on the measured shares, the two would take Astropy to about 1.3x and the image pipeline to about 1.1x. *Since then (19 November 2026):* `np.median` of a large `float64` array is served ([median-large-design.md](median-large-design.md)), and `astropy_timeseries` ran at 1.14x and 1.17x on the large size and 1.07x on the small, results identical, at a load average of about 2.
 - **The first study's kernels do not carry over by themselves.** The first set reached 1.27x to 3.5x after kernels were written for its gaps. Five programs that no kernel was written for gain 1.00x to 1.11x. That is the measure of what a user gets today from code hotkernels has not seen, and why the profile, not the survey, should choose the next kernels.
+- **On x86-64, on an Intel Core i5-14600KF, the five gain 1.02x to 1.25x at their larger size,** results identical, at a later commit that serves the median, `x % c` and gathering by index: `astropy_timeseries` 1.25x, `particle_filter` 1.18x, `skimage_pipeline` 1.10x, `pandas_sales` 1.08x, `veros_ocean` 1.02x. See [x86-64](#x86-64-the-five-on-the-intel-core-i5-14600kf).
 
 ## Results
 
@@ -163,6 +164,49 @@ Astropy 8.0.3 on a small survey: sigma-clipped and biweight statistics of four i
 
 **What this changes about the plan.** With the two gaps a kernel can close and that are worth most, the median ([#220](https://github.com/sofeikov/hotkernels/issues/220)) and `atan2` ([#221](https://github.com/sofeikov/hotkernels/issues/221)), the estimates put `astropy_timeseries` near 1.3x, `skimage_pipeline` and `particle_filter` near 1.1x. These are arithmetic on measured shares, not measurements. pandas-heavy code, the most common way NumPy is used, stays near 1.1x unless hotkernels reaches into pandas itself ([#226](https://github.com/sofeikov/hotkernels/issues/226)).
 
+## x86-64: the five on the Intel Core i5-14600KF
+
+Intel Core i5-14600KF, Linux 7.0, CPython 3.13.15, NumPy 2.5.5 with OpenBLAS, the libraries at the versions above, hotkernels at `e683297` (`main` after 0.4.0). Taken with `uv run --group apps delivery apps --set second --profile --record --allow-busy` at a load average of 0.68, with nothing else timing on the machine and the child pinned to CPU 10, a performance core; the two GitHub Actions runs unfinished ran on GitHub's runners, which is why `--allow-busy`. Seven alternating rounds of each side, the best of each; with `install()` the results were identical on every row. The record is [delivery/results/intel-r-core-tm-i5-14600kf-apps-second.md](../delivery/results/intel-r-core-tm-i5-14600kf-apps-second.md).
+
+The profile is of user space only (`perf_event_paranoid` 2), so the kernel's own time is missing from "Memory and system"; the M1 Pro's `sample` counts it, so that class is not compared below.
+
+| Application | Size | NumPy | `install()` | Faster by | M1 Pro |
+|---|---|---|---|---|---|
+| `particle_filter` | small | 20.0 ms | 16.2 ms | 1.23x | 1.08x |
+| `particle_filter` | large | 1004.5 ms | 851.9 ms | 1.18x | 1.11x |
+| `veros_ocean` | small | 41.2 ms | 40.1 ms | 1.03x | 1.00x |
+| `veros_ocean` | large | 835.7 ms | 821.8 ms | 1.02x | 1.01x |
+| `skimage_pipeline` | small | 90.4 ms | 81.2 ms | 1.11x | 1.03x |
+| `skimage_pipeline` | large | 1119.8 ms | 1022.3 ms | 1.10x | 1.02x |
+| `pandas_sales` | small | 26.8 ms | 24.8 ms | 1.08x | 1.05x |
+| `pandas_sales` | large | 438.4 ms | 405.0 ms | 1.08x | 1.07x |
+| `astropy_timeseries` | small | 174.1 ms | 152.5 ms | 1.14x | 1.00x |
+| `astropy_timeseries` | large | 1584.3 ms | 1267.5 ms | 1.25x | 1.00x |
+
+The M1 Pro column is from the record above, at `7a277a8`, before hotkernels served three of the gaps it found: the median and quantiles ([#220](https://github.com/sofeikov/hotkernels/issues/220)), `x % c` on `float64` ([#222](https://github.com/sofeikov/hotkernels/issues/222)) and gathering by index ([#224](https://github.com/sofeikov/hotkernels/issues/224)). Most of the difference between the columns is those, not the machine.
+
+Where the time goes, plain NumPy and after `install()`, as shares of the samples of working threads; the M1 Pro's in brackets:
+
+| Application | Size | NumPy, plain | NumPy, installed | hotkernels, installed | Maths library, plain | Other compiled code, plain | Other compiled code, installed | Python, installed |
+|---|---|---|---|---|---|---|---|---|
+| `particle_filter` | small | 68.4% (64.7%) | 60.2% (64.9%) | 3.7% (0.8%) | 15.6% (15.7%) | 0.0% (0.0%) | 0.0% (0.0%) | 5.3% (1.6%) |
+| `particle_filter` | large | 74.6% (73.8%) | 63.5% (68.3%) | 5.3% (2.5%) | 15.1% (13.4%) | 0.0% (0.0%) | 0.0% (0.0%) | 0.4% (0.0%) |
+| `veros_ocean` | small | 77.3% (82.5%) | 75.3% (82.2%) | 0.7% (0.4%) | 0.3% (1.1%) | 0.0% (0.0%) | 0.0% (0.0%) | 1.0% (0.3%) |
+| `veros_ocean` | large | 83.7% (81.0%) | 62.9% (75.6%) | 20.9% (6.3%) | 0.6% (1.4%) | 0.0% (0.0%) | 0.0% (0.0%) | 0.4% (0.0%) |
+| `skimage_pipeline` | small | 32.7% (32.7%) | 26.7% (30.7%) | 1.8% (0.4%) | 7.7% (11.4%) | 22.5% (27.5%) | 26.0% (27.9%) | 31.5% (19.3%) |
+| `skimage_pipeline` | large | 36.5% (34.1%) | 26.6% (32.3%) | 3.3% (0.6%) | 9.9% (12.5%) | 33.5% (37.1%) | 37.6% (37.9%) | 16.8% (10.1%) |
+| `pandas_sales` | small | 28.8% (33.6%) | 21.0% (28.3%) | 2.9% (0.7%) | 0.0% (0.3%) | 35.0% (38.7%) | 37.4% (41.2%) | 35.3% (21.8%) |
+| `pandas_sales` | large | 39.3% (41.9%) | 30.3% (37.8%) | 4.7% (0.8%) | 0.0% (0.2%) | 49.4% (49.2%) | 53.8% (52.1%) | 6.4% (4.6%) |
+| `astropy_timeseries` | small | 65.3% (64.9%) | 65.4% (65.0%) | 3.6% (0.1%) | 3.6% (4.1%) | 6.6% (10.8%) | 0.0% (11.0%) | 24.1% (12.6%) |
+| `astropy_timeseries` | large | 69.4% (67.1%) | 71.0% (66.2%) | 8.9% (0.3%) | 4.7% (3.3%) | 13.5% (22.0%) | 0.0% (22.3%) | 12.3% (3.9%) |
+
+What the shares say:
+
+- **`astropy_timeseries` gains 1.25x here and nothing on the M1 Pro: the median is now served.** On plain NumPy NumPy's `introselect` (13.7%) and bottleneck's `nanmedian_all_float64` (12.0%) are a quarter of the large run; after `install()` both are gone, taken by hotkernels' selection, and the FFT is the largest cost left (`pocketfft`, 23.7%), which no kernel takes ([#227](https://github.com/sofeikov/hotkernels/issues/227)).
+- **`particle_filter` and `skimage_pipeline` gain 1.10x to 1.23x, against 1.02x to 1.11x.** In both, `DOUBLE_remainder` (7.4% and 4.3% of the plain large runs) is gone after `install()`, and in `particle_filter` the resampling search, NumPy's `binsearch` (8.6%), too. What is left is what no hook reaches: `numpy.random`'s normal draws, 33.4% of the installed `particle_filter` with the PCG64 generator ([#223](https://github.com/sofeikov/hotkernels/issues/223)); `libm`'s `atan2` with its inlined `kernel`, 9.8% of it and 8.1% of `skimage_pipeline` ([#221](https://github.com/sofeikov/hotkernels/issues/221)); and SciPy's `ndimage` and scikit-image's Cython, 37.6% of the installed `skimage_pipeline`.
+- **`pandas_sales` gains 1.08x on both machines.** pandas' own compiled code, its hash tables, `algos` and group-by, is 49.4% of the plain large run here (49.2% on the M1 Pro) and never calls NumPy ([#226](https://github.com/sofeikov/hotkernels/issues/226)); NumPy's `binsearch` from `pd.cut`, 7.9% after `install()`, is still left to NumPy ([#225](https://github.com/sofeikov/hotkernels/issues/225)).
+- **`veros_ocean` gains 1.02x although hotkernels is a fifth of the installed run.** Its in-place loops (`multiply_inplace_f64` 9.2%, `add_inplace_f64` 5.2%) take NumPy's `x *= y` and `x += y` at NumPy's speed: the arrays are large and the loops are bound by memory on either side. The time is NumPy's AVX2 `multiply`, `tanh` and `add`, and `memmove`.
+
 ## Issues filed
 
 | Issue | Gap | Evidence |
@@ -181,7 +225,7 @@ New evidence was added to [#207](https://github.com/sofeikov/hotkernels/issues/2
 ## Limits
 
 - **A desktop in use.** This desktop hosts the project's CI runners. The record waited until `gh run list` showed no unfinished run and started at a load average of 3.41; the desktop does not go below about 2 ([#51](https://github.com/sofeikov/hotkernels/issues/51)), so the record marks its times rough. A profile run taken earlier, at load averages of 8 to 22, gave the same speedups to within 0.01x and shares within about 1.5 points of the record's; the figures in the issues come from it and from timings of single calls at those loads, and the report quotes the record.
-- **One machine, one architecture.** Nothing here ran on x86-64 ([#205](https://github.com/sofeikov/hotkernels/issues/205) covers both sets).
+- **One machine per architecture.** The five were recorded and profiled on one x86-64 machine, in user space only ([x86-64](#x86-64-the-five-on-the-intel-core-i5-14600kf)), at a later commit than the M1 Pro's record.
 - **Five programs, chosen by field** before any was timed, and not changed by the results. The four libraries are called with typical arguments, not taken from a user's code; one program is written here.
 - **Estimates of what a missing kernel is worth** assume the rest of the program is unchanged and take the kernel's speed from a stand-in or from the speed of a neighbouring function, not from a kernel.
 
