@@ -322,19 +322,34 @@ any_rows_bool:
     jmp     .Ldone
 
 .Llong_row:
-    vmovdqu ymm0, [rdi + r10]           # the last vector of the row
+    # One row at a time, 64 bytes per step, stopping at the first step that
+    # holds a true element; the last 64 bytes end at the row's end.
+    lea     r10, [rcx - 2 * VEC]        # where a row's last 64 bytes start
+.Llong_next:
     xor     eax, eax
-.Lchunk:
-    vpor    ymm0, ymm0, [rdi + rax]
-    add     rax, VEC
+.Llong_step:
+    vmovdqu ymm0, [rdi + rax]
+    vpor    ymm0, ymm0, [rdi + rax + VEC]
+    vptest  ymm0, ymm0
+    jnz     .Llong_true
+    add     rax, 2 * VEC
     cmp     rax, r10
-    jb      .Lchunk
+    jb      .Llong_step
+    vmovdqu ymm0, [rdi + r10]
+    vpor    ymm0, ymm0, [rdi + r10 + VEC]
     vptest  ymm0, ymm0
     setnz   byte ptr [rsi]
     add     rdi, rcx
     inc     rsi
     cmp     rdi, rdx
-    jbe     .Llong_row
+    jbe     .Llong_next
+    jmp     .Ldone
+.Llong_true:
+    mov     byte ptr [rsi], 1
+    add     rdi, rcx
+    inc     rsi
+    cmp     rdi, rdx
+    jbe     .Llong_next
     jmp     .Ldone
 
 .section .note.GNU-stack,"",@progbits

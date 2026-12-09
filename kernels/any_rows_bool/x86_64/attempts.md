@@ -88,7 +88,7 @@ The kernel does the same work whatever the elements are, so the two timing distr
 - **Kept:** yes
 - **Notes:** rows of 22: 1.04x in both distributions. 1.02x at 4,096 (50.1 ns to 48.9), 1.06x at 16,384, 1.12x from 65,536 to 1,048,576 (948.6 ns to 846.8 at 65,536), 1.08x above; 0.92x at 64 elements (1.9 ns to 2.1), 0.97x at 256 and 0.99x at 1,024, which pay for one more test on the way in. More than the count of instructions on the two ports predicts beyond the first-level cache, and the reason was not looked for. HEAD itself has taken 803 ns and 945 ns for 65,536 elements in different runs of `compare`, so the placement of the buffers plays a part there. The micro-benchmark was not usable for this attempt: its core was shared with another job.
 
-## Where it stands
+## Where it stood after attempt 10
 
 Final `judge run` (unlocked): 6.70x [6.69 – 6.72] over naive C over all six tables, 122x over NumPy.
 
@@ -183,3 +183,29 @@ Not tried:
 - Rows of 65 and more with more than one chunk per step of the inner loop.
 - Stores past the caches. The output is `1 / cols` of the input, so there is little to gain.
 - For rows of 64 whose loads straddle cache lines, loads brought to a multiple of 32 with the two partial vectors masked: estimated to cost more than the straddling does.
+
+## Widths 1, 8 and 1,000 timed
+
+The spec now times widths 1, 8 and 1,000 as well (pull request 459, issue 166), and the set at 1,000 adds all-False rows to the sparse and dense ones. The runs from here are locked: the spec is on `main`. A `judge run` of attempt 10's kernel against it, at a load average of 2.3 with another agent's judges on other cores: 3.16x [3.15 – 3.17] over the naive C over all thirteen tables, 36.0x over NumPy.
+
+| table | over naive C [95%] | over NumPy |
+|---|---|---|
+| rows of 1, sparse / dense | 1.83x / 1.83x | 1.22x / 1.25x |
+| rows of 8, sparse / dense | 3.00x / 2.89x | 64.7x / 68.4x |
+| rows of 1,000, sparse | 1.02x [1.01 – 1.03] | 17.1x |
+| rows of 1,000, dense | 1.09x [1.09 – 1.11] | 18.4x |
+| rows of 1,000, all False | 1.12x [1.10 – 1.13] | 27.4x |
+
+Where it lost:
+
+- **Rows of 1,000, sparse,** were slower than the C from 16,384 to 1,048,576 elements (0.81x to 0.97x): both read every row to its end, and the kernel's chain of `vpor` is no quicker than the compiler's loop.
+- **Rows of 1** lost to NumPy from 4,096 elements (0.87x, down to 0.11x at 262,144): NumPy copies the matrix, and the kernel's `vptest` and `setnz` per row take 0.27 ns per element.
+- **Rows of 8** at 16 elements, two rows, were 0.96x and 0.88x of the C (4.9 ns to 4.7 and 4.3): the bits of fewer than 32 elements are gathered a byte at a time.
+
+## 11. Rows above 64: 64 bytes per step and an exit at the first true step
+
+- **Idea:** the ARM64 kernel's attempt 15. One row at a time; each step loads 64 bytes, or's them and `vptest`s, and leaves the row at the first step that is not zero, storing 1. The last 64 bytes end at the row's end and overlap the step before. A row of 1,000 holding a true element in its first 64 bytes is one step; one with none is fifteen steps and the last.
+- **check:** pass
+- **compare:** significantly faster, 1.257x [1.254 – 1.260]
+- **Kept:** yes
+- **Notes:** rows of 1,000, sparse: 4.22x, 3.2x at 1,024 elements, 10.6x at 65,536 (515 ns to 48 ns), 15.0x at 262,144, 8.7x at 1,048,576, 4.2x at 16,777,216. Dense: 4.94x, up to 17.2x at 262,144. All False: 0.94x, 0.85x from 65,536 to 262,144: each 64 bytes is now a `vptest` and two branches, where the old loop was one `vpor` per 32 bytes with nothing else in its way. The other widths unchanged. Load average 2.5.
