@@ -1375,6 +1375,25 @@ static bool clip_bound_f32(PyObject *bound, float *value) {
 // leaving the cache. See docs/clip-in-place-design.md.
 #define CLIP_IN_PLACE_RUN_BYTES 4096
 
+// The most bytes of an array that an in-place clip takes through the buffer.
+// On x86-64 NumPy's own clip loop is vectorised, and once the array is larger
+// than the core's 2 MB second-level cache the copy costs more than skipping
+// NumPy's call path saves. Measured on the Intel Core i5-14600KF from Python
+// (issue 198): at 2 MB, 262,144 float64 or 524,288 float32 elements, the
+// in-place call is 1.02x to 1.12x faster than NumPy; at 4 MB 0.89x to 0.98x,
+// and at 16,777,216 elements 0.75x to 0.84x. On Apple Silicon the call is
+// 2.5x faster than NumPy at a million float64 elements and has no limit. See
+// docs/clip-in-place-design.md.
+#if defined(__x86_64__)
+#define CLIP_IN_PLACE_MAX_BYTES ((size_t)2 << 20)
+#else
+#define CLIP_IN_PLACE_MAX_BYTES SIZE_MAX
+#endif
+
+bool hk_clip_in_place_takes(size_t bytes) {
+    return bytes <= CLIP_IN_PLACE_MAX_BYTES;
+}
+
 void hk_clip_in_place(hk_kernel kernel, void *data, size_t n, double lo, double hi) {
     // Doubles, so that the buffer is aligned for either element type.
     double buffer[CLIP_IN_PLACE_RUN_BYTES / sizeof(double)];
@@ -1483,7 +1502,8 @@ static HK_NOINLINE PyObject *try_clip_i64(PyArrayObject *x, PyObject *lo, PyObje
 //
 // An `out` that is the array itself is clipped in place, through a buffer of
 // the binding's (hk_clip_in_place): the kernels are wrong when their output
-// is their input (issue 7). NumPy then returns that same array. A read-only
+// is their input (issue 7). NumPy then returns that same array. On x86-64 an
+// array of more than CLIP_IN_PLACE_MAX_BYTES is clipped in place by NumPy. A read-only
 // array is NumPy's, which raises, and so is an in-place int64 clip.
 HK_NOINLINE PyObject *hk_try_clip(PyObject *array, PyObject *lo, PyObject *hi, PyObject *out) {
     if (!hk_is_plain_array(array)) HK_DECLINE(NULL);
@@ -1494,6 +1514,7 @@ HK_NOINLINE PyObject *hk_try_clip(PyObject *array, PyObject *lo, PyObject *hi, P
     // never called with n = 0.
     if (PyArray_SIZE(x) < 1) HK_DECLINE(NULL);
     if (hk_is_flat(array, NPY_INT64)) return in_place ? NULL : try_clip_i64(x, lo, hi);
+    if (in_place && !hk_clip_in_place_takes((size_t)PyArray_NBYTES(x))) HK_DECLINE(NULL);
     if (hk_is_flat(array, NPY_FLOAT)) {
         float lo32, hi32;
         if (!clip_bound_f32(lo, &lo32) || !clip_bound_f32(hi, &hi32) || !islessequal(lo32, hi32)) HK_DECLINE(NULL);

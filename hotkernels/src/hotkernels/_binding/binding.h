@@ -938,6 +938,12 @@ PyObject *hk_try_clip(PyObject *array, PyObject *lo, PyObject *hi, PyObject *out
 // no interpreter lock. In hook_function.c.
 void hk_clip_in_place(hk_kernel kernel, void *data, size_t n, double lo, double hi);
 
+// Whether an in-place clip of an array of `bytes` bytes goes through
+// hk_clip_in_place: always on ARM64, and on x86-64 up to 2 MB, above which
+// NumPy's own loop is faster than the copy (CLIP_IN_PLACE_MAX_BYTES). In
+// hook_function.c.
+bool hk_clip_in_place_takes(size_t bytes);
+
 // The elements of `x` where `mask` is True, as a new one-dimensional array:
 // the compress kernels. `x` is contiguous float32, float64, int64 or int32
 // (which the float64 and float32 kernels select as bit patterns), uint8, int8

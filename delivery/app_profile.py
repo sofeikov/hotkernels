@@ -245,14 +245,14 @@ def find_sampler() -> tuple[Sampler | None, str]:
     if not refusal:
         return Sampler(PERF, event), ""
     if level is not None and level > USER_PARANOID and os.geteuid() != 0:
-        cause = (f"kernel.perf_event_paranoid is {level}, which forbids it. `sudo sysctl "
+        cause = (f"kernel.perf_event_paranoid is {level}, which forbids it: `sudo sysctl "
                  f"kernel.perf_event_paranoid={USER_PARANOID}` lets a user sample its own processes in user space, "
                  f"{KERNEL_PARANOID} adds the kernel")
     else:
         cause = (f"kernel.perf_event_paranoid is {level}, which allows it, so something else forbids "
                  "perf_event_open: in a container, its security profile (run it with --privileged, or with "
                  "--cap-add PERFMON and a seccomp profile that permits the call)")
-    return None, f"`{PERF}` may not sample: \"{refusal}\" {cause}"
+    return None, f"`{PERF}` may not sample (it said \"{refusal}\"); {cause}"
 
 
 def available() -> bool:
