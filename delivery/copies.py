@@ -183,6 +183,30 @@ class Limit:
     quotes: tuple[Quote, ...] = ()
 
 
+# The key of each architecture in router.js's objects of per-architecture
+# limits, `{ arm: 4096, x86: 65536 }`.
+ROUTER_KEYS = {ARM64: "arm", X86_64: "x86"}
+
+
+def _by_machine(macro: str, router: str, hooks: str, quotes: tuple[Quote, ...] = ()) -> tuple[Limit, ...]:
+    """A limit whose value differs by architecture, as one Limit per architecture.
+
+    Args:
+        macro: The binding's `#define`, defined once for each architecture.
+        router: The router.js object that holds both values, `{ arm: ..., x86: ... }`.
+        hooks: hooks.py's mirror of it, which holds the value of the machine it runs on.
+        quotes: Copies in documents. They quote the ARM64 value, so only the
+            ARM64 Limit checks them.
+
+    Returns:
+        One Limit for each architecture.
+    """
+    return tuple(Limit(macro, machines=(machine,),
+                       mirrors=(Mirror(ROUTER_JS, f"{router}.{ROUTER_KEYS[machine]}"), Mirror(HOOKS_PY, hooks)),
+                       quotes=quotes if machine == ARM64 else ())
+                 for machine in MACHINES)
+
+
 # The limits whose copies are checked. hooks.py's own mirrors are read as the
 # architecture each value belongs to. A limit a binding pull request adds or
 # copies into another file is added here.
@@ -197,42 +221,45 @@ LIMITS: tuple[Limit, ...] = (
           mirrors=(Mirror(ROUTER_JS, "SHORT_LOOP_MAX_N"), Mirror(CASES_PY, "ROUND_F64_MAX_N"),
                    Mirror(TIMING_PY, "ROUND_F64_MAX_N")),
           quotes=(Quote(START_MD, "np.round("), Quote(DESIGN_MD, "np.round("), Quote(PACKAGE_README))),
-    Limit("SUM_I64_MAX_N", mirrors=(Mirror(ROUTER_JS, "SUM_I64_MAX_N"), Mirror(HOOKS_PY, "SUM_I64_MAX_N")),
-          quotes=(Quote(START_MD, "np.sum(x)"), Quote(PACKAGE_README))),
-    Limit("CAST_F64_F32_MAX_N",
-          mirrors=(Mirror(ROUTER_JS, "CAST_F64_F32_MAX_N"), Mirror(HOOKS_PY, "CAST_F64_F32_MAX_N")),
-          quotes=(Quote(START_MD, "x.astype(np.float32)"), Quote(DESIGN_MD, "x.astype(np.float32)"),
-                  Quote(PACKAGE_README))),
+    *_by_machine("SUM_I64_MAX_N", "SUM_I64_MAX_N", "SUM_I64_MAX_N",
+                 quotes=(Quote(START_MD, "np.sum(x)"), Quote(PACKAGE_README))),
+    *_by_machine("CAST_F64_F32_MAX_N", "CAST_F64_F32_MAX_N", "CAST_F64_F32_MAX_N",
+                 quotes=(Quote(START_MD, "x.astype(np.float32)"), Quote(DESIGN_MD, "x.astype(np.float32)"),
+                         Quote(PACKAGE_README))),
     Limit("CAST_I16_I64_MAX_N",
           mirrors=(Mirror(ROUTER_JS, "CAST_I16_I64_MAX_N"), Mirror(HOOKS_PY, "CAST_I16_I64_MAX_N")),
           quotes=(Quote(START_MD, "x.astype(np.int64)"), Quote(DESIGN_MD, "x.astype(np.float32)"),
                   Quote(PACKAGE_README))),
     Limit("BINCOUNT_FREE_BINS", mirrors=(Mirror(CASES_PY, "BINCOUNT_FREE_BINS"),),
           quotes=(Quote(START_MD, "np.bincount("),)),
-    Limit("ARGSORT_MIN_N",
-          mirrors=(Mirror(ROUTER_JS, "ARGSORT_MIN_N"), Mirror(CASES_PY, "ARGSORT_MIN_N"),
-                   Mirror(TIMING_PY, "ARGSORT_MIN_N")),
-          quotes=(Quote(START_MD, "np.argsort(x, kind"), Quote(DESIGN_MD, "`argsort`, stable"),
-                  Quote(PACKAGE_README))),
+    # The sorts' bounds differ by architecture: 128 on ARM64, measured on a
+    # pool of arrays (docs/pool-timing-design.md), 256 on x86-64. cases.py and
+    # timing.py import them from hooks.py, which is checked as each machine.
+    *_by_machine("ARGSORT_MIN_N", "ARGSORT_MIN_N", "ARGSORT_MIN_N",
+                 quotes=(Quote(START_MD, "np.argsort(x, kind"), Quote(DESIGN_MD, "`argsort`, stable"),
+                         Quote(PACKAGE_README))),
     # The default kind's own bound. start.md's row for it says "as for the
     # stable argsort" and quotes no number of its own.
-    Limit("ARGSORT_DEFAULT_MIN_N",
-          mirrors=(Mirror(ROUTER_JS, "ARGSORT_DEFAULT_MIN_N"), Mirror(CASES_PY, "ARGSORT_DEFAULT_MIN_N"),
-                   Mirror(TIMING_PY, "ARGSORT_DEFAULT_MIN_N")),
-          quotes=(Quote(DESIGN_MD, "`argsort`, stable"), Quote(PACKAGE_README))),
+    *_by_machine("ARGSORT_DEFAULT_MIN_N", "ARGSORT_DEFAULT_MIN_N", "ARGSORT_DEFAULT_MIN_N",
+                 quotes=(Quote(DESIGN_MD, "`argsort`, stable"), Quote(PACKAGE_README))),
+    # The size from which the default kind takes an array nearly in order
+    # whose stray elements belong far from where they are; x86-64 never does.
+    Limit("ARGSORT_DEFAULT_SPREAD_MIN_N", machines=(ARM64,),
+          mirrors=(Mirror(ROUTER_JS, "ARGSORT_DEFAULT_SPREAD_MIN_N"),
+                   Mirror(HOOKS_PY, "ARGSORT_DEFAULT_SPREAD_MIN_N"),
+                   Mirror(CASES_PY, "_ARM64_ARGSORT_SPREAD_MIN_N")),
+          quotes=(Quote(START_MD, "np.argsort(x)"), Quote(PACKAGE_README))),
     # Not a bound on the call but the size of the sample the default kind's
     # test for ties looks at. The figure states it and the cases are built
     # around it, so it is checked like a limit.
     Limit("HK_TIE_SAMPLE",
           mirrors=(Mirror(ROUTER_JS, "TIE_SAMPLE"), Mirror(CASES_PY, "ARGSORT_TIE_SAMPLE"))),
-    Limit("HK_SORT_STABLE_MIN_N",
-          mirrors=(Mirror(ROUTER_JS, "SORT_STABLE_MIN_N"), Mirror(CASES_PY, "SORT_STABLE_MIN_N"),
-                   Mirror(TIMING_PY, "SORT_STABLE_MIN_N")),
-          quotes=(Quote(START_MD, "np.sort(x, kind"), Quote(DESIGN_MD, "np.sort(x, kind"))),
-    Limit("LEXSORT_MIN_N",
-          mirrors=(Mirror(ROUTER_JS, "LEXSORT_MIN_N"), Mirror(CASES_PY, "LEXSORT_MIN_N"),
-                   Mirror(TIMING_PY, "LEXSORT_MIN_N")),
-          quotes=(Quote(START_MD, "np.lexsort("), Quote(DESIGN_MD, "np.lexsort("))),
+    *_by_machine("HK_SORT_STABLE_MIN_N", "SORT_STABLE_MIN_N", "SORT_STABLE_MIN_N",
+                 quotes=(Quote(START_MD, "np.sort(x, kind"), Quote(DESIGN_MD, "np.sort(x, kind"))),
+    *_by_machine("LEXSORT_MIN_N", "LEXSORT_MIN_N", "LEXSORT_MIN_N",
+                 quotes=(Quote(START_MD, "np.lexsort("), Quote(DESIGN_MD, "np.lexsort("))),
+    # The most elements np.median sorts on the stack; above it, the selection.
+    Limit("MEDIAN_F64_SORT_MAX_N", mirrors=(Mirror(CASES_PY, "MEDIAN_F64_SORT_MAX_N"),)),
     Limit("SORT_ROWS_MAX_COLS", mirrors=(Mirror(ROUTER_JS, "SORT_ROWS_MAX_COLS"),),
           quotes=(Quote(START_MD, "np.sort(m, axis=1)"), Quote(DESIGN_MD, "np.sort(m, axis=1)"),
                   Quote(PACKAGE_README))),

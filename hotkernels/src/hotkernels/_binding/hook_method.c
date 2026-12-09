@@ -2826,20 +2826,50 @@ static PyObject *method_round(PyObject *self, PyObject *args, PyObject *kwargs) 
 // ------------------------------------------------------------------ argsort
 
 // Below this many elements a stable argsort is left to NumPy. Its timsort
-// sorts short arrays by insertion, and from Python (Apple M1 Pro) the kernel
-// was level with it at 128 elements (0.95x to 1.30x by element type), 1.2x to
-// 1.6x faster at 192 and 1.6x to 1.95x at 256; at 64 and 96 it took up to
-// 1.6 times as long on keys that differ in all 64 bits.
+// sorts short arrays by insertion. From Python on the Apple M1 Pro, each call
+// on another array of the same kind, the kernel was level with it at 96
+// elements (0.97x to 1.03x by element type), 1.16x to 1.28x faster at 128 and
+// 1.9x to 2.0x at 256; at 64 it took up to 1.25 times as long. On one array
+// sorted over and over, where the branch predictor learns that array's
+// timsort, it had looked level only at 128 to 160, and the limit was 256
+// (docs/pool-timing-design.md). x86-64 was not measured and keeps 256.
+#if defined(__aarch64__)
+#define ARGSORT_MIN_N 128
+#else
 #define ARGSORT_MIN_N 256
+#endif
 
 // Below this many elements an argsort of the default kind is left to NumPy.
-// From Python (Apple M1 Pro), each call on another array of the same kind,
-// the kernel with its tests for ties was level with NumPy's quicksort at 128
-// elements, 1.3x faster at 192 and 1.6x at 256, and took up to 2.4 times as
-// long below 96. On one array sorted over and over NumPy looks much faster
-// below a few thousand elements: the branch predictor learns that array's
-// quicksort. See docs/argsort-default-design.md.
+// From Python on the Apple M1 Pro, each call on another array of the same
+// kind, the kernel with its tests for ties was level with NumPy's quicksort
+// at 96 elements (0.96x to 0.98x), 1.16x faster at 128 and 1.7x at 256, and
+// took up to 1.2 times as long at 64. On one array sorted over and over NumPy
+// looks much faster below a few thousand elements: the branch predictor
+// learns that array's quicksort. See docs/argsort-default-design.md. x86-64,
+// where NumPy's quicksort of 64-bit keys is a vector sort, was not measured
+// and keeps 256.
+#if defined(__aarch64__)
+#define ARGSORT_DEFAULT_MIN_N 128
+#else
 #define ARGSORT_DEFAULT_MIN_N 256
+#endif
+
+// From this many elements an argsort of the default kind takes an array
+// nearly in order whose stray elements belong far from where they are
+// (hk_stable_look_spread): NumPy's quicksort is slow there. From Python on the
+// Apple M1 Pro, each call on another array of the same kind, the kernel was
+// 1.36x to 2.58x faster than NumPy at 4,096 elements and 1.66x to 2.55x at a
+// million, by element type and shape, but 0.83x to 0.88x on float64 at
+// 1,024. Arrays nearly in order whose stray elements belong near where they
+// are, or that have at most a few elements out of place, stay NumPy's at every
+// size: its quicksort is quicker on them than the kernel. See
+// docs/argsort-default-design.md. Not measured on x86-64, where NumPy's
+// quicksort of 64-bit keys is a vector sort; there it is never taken.
+#if defined(__aarch64__)
+#define ARGSORT_DEFAULT_SPREAD_MIN_N 4096
+#else
+#define ARGSORT_DEFAULT_SPREAD_MIN_N NPY_MAX_INTP
+#endif
 
 // What the arguments of a one-dimensional argsort ask for.
 typedef enum {
@@ -2919,8 +2949,13 @@ static HK_NOINLINE PyObject *try_argsort(PyObject *self, hk_sort_keys keys, PyOb
     // A sample with two equal elements: the call is NumPy's before the sort,
     // and before the look at order, which on data of few values costs more
     // than the sample.
-    hk_stable_plan plan = watch_ties && hk_stable_sample_ties(keys, keys_at, n) ? HK_STABLE_LEAVE
-                                                                               : hk_stable_look(keys, keys_at, n);
+    bool spread = false;
+    hk_stable_plan plan = watch_ties && hk_stable_sample_ties(keys, keys_at, n)
+                              ? HK_STABLE_LEAVE
+                              : hk_stable_look_spread(keys, keys_at, n, &spread);
+    // Nearly in order: NumPy's timsort is quick on every such array, its
+    // quicksort only on those whose stray elements belong near where they are.
+    if (watch_ties && plan == HK_STABLE_LEAVE && spread && n >= ARGSORT_DEFAULT_SPREAD_MIN_N) plan = HK_STABLE_SORT;
     // In ascending order, the equal elements are neighbours where they lie.
     if (watch_ties && plan == HK_STABLE_ASCENDING && hk_stable_sorted_ties(keys, keys_at, NULL, n)) {
         plan = HK_STABLE_LEAVE;

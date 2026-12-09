@@ -336,7 +336,7 @@ The judge proves a kernel right as a native function. It says nothing about the 
 | Spellings | Positional, keyword, `out=`, `axis=`, method and function forms |
 | Values | The judge's value classes: NaN, infinities, signed zeros, ties |
 
-That is **704,955 calls over the 40 hooked NumPy operations and bottleneck's five functions** on ARM64, and 705,102 on x86-64, where two of the binding's short-array loops take larger arrays and are checked either side of their limits (96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 102,317, are elementwise ufunc calls for the ufunc call hook.
+That is **705,195 calls over the 40 hooked NumPy operations and bottleneck's five functions** on ARM64, and 705,342 on x86-64, where two of the binding's short-array loops take larger arrays and are checked either side of their limits (96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 102,317, are elementwise ufunc calls for the ufunc call hook.
 
 **Each case also states whether a kernel should have run**, and the counters are checked against it. Without that, a check that quietly stopped matching would pass every comparison, since NumPy's fallback is always right, while delivering nothing.
 

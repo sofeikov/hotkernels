@@ -847,15 +847,22 @@ typedef enum { HK_KEYS_F64, HK_KEYS_I64, HK_KEYS_U64, HK_KEYS_NONE } hk_sort_key
 hk_sort_keys hk_sort_keys_of(int type_num);
 
 // Below this many elements np.sort(x, kind='stable') is left to NumPy, which
-// sorts short arrays by insertion. From Python (Apple M1 Pro, NumPy 2.5.5,
-// load average about 14) int64 of the whole range took 1.5 times NumPy's time
-// with the kernel at 64 and 96 elements, 0.89x at 128, level at 160, and
-// 1.11x faster at 192 and 1.4x at 256; float64 was faster from 64 elements.
-// The limit is the argsort's (ARGSORT_MIN_N in hook_method.c). The hooks of
+// sorts short arrays by insertion. From Python on the Apple M1 Pro, NumPy
+// 2.5.5, each call on another array of the same kind, int64 of the whole
+// range took the kernel 0.93x of NumPy's time at 96 elements and was 1.12x
+// faster at 128 and 1.72x at 256; float64 was faster from 64 elements
+// (1.32x). On one array sorted over and over, where the branch predictor
+// learns NumPy's timsort, int64 had looked level only at 160
+// (docs/pool-timing-design.md). x86-64 was not measured and keeps 256. The
+// limit is the argsort's (ARGSORT_MIN_N in hook_method.c). The hooks of
 // np.sort and x.sort test it before they read any argument, so that a short
 // array of the default kind, the common call, passes them at the cost of a
 // few comparisons.
+#if defined(__aarch64__)
+#define HK_SORT_STABLE_MIN_N 128
+#else
 #define HK_SORT_STABLE_MIN_N 256
+#endif
 
 // What a look at the order of the keys means for a stable sort of them.
 typedef enum {
@@ -874,6 +881,13 @@ typedef enum {
 // is tested for descending order only when it is not in ascending order, so
 // one whose elements are all equal is ascending.
 hk_stable_plan hk_stable_look(hk_sort_keys keys, const void *data, npy_intp n);
+
+// hk_stable_look, and for an array nearly in order (HK_STABLE_LEAVE) whether
+// it is one long run with an element outside it that belongs far inside it,
+// past the run's middle, into `spread`: NumPy's quicksort, the default kind,
+// is slow on such an array, where its timsort is quick. False for any other
+// plan, and for an array nearly in order by a few falls.
+hk_stable_plan hk_stable_look_spread(hk_sort_keys keys, const void *data, npy_intp n, bool *spread);
 
 // True when the kernels are defined for `n` elements (below 2^26).
 bool hk_stable_fits(npy_intp n);

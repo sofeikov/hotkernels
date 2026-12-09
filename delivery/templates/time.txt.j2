@@ -1,8 +1,9 @@
 {# The report of `delivery time`, for the terminal. #}
 {% macro row(m, last) %}
-{{ m.statement | ljust(50) }}{{ m.data | ljust(30) }}{{ m.n | thousands | rjust(10) }}{{ m.numpy_ns | time | rjust(11) }}{{ m.hotkernels_ns | time | rjust(11) }}{{ last | rjust(12) }}
+{{ m.statement | ljust(50) }}{{ (m.data ~ (" *" if m.pool > 1 else "")) | ljust(30) }}{{ m.n | thousands | rjust(10) }}{{ m.numpy_ns | time | rjust(11) }}{{ m.hotkernels_ns | time | rjust(11) }}{{ last | rjust(12) }}
 {% endmacro %}
 Load average when the run started: {{ meta.load_average }}{{ " (the machine was in use: treat the figures as rough)" if meta.load_average > busy_load else "" }}
+Data marked * is a pool of arrays, each call on the next: sorts, searches and selections.
 
 Calls a kernel takes
 {{ "statement" | ljust(50) }}{{ "data" | ljust(30) }}{{ "elements" | rjust(10) }}{{ "NumPy" | rjust(11) }}{{ "hotkernels" | rjust(11) }}{{ "faster by" | rjust(12) }}

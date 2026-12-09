@@ -185,7 +185,7 @@ And on short arrays, where the sort and the selection meet: normal values 11.1x 
 |---|---|---|
 | The range found by one read for the smallest and largest key | The same read also compares each element with the one before it, until it has seen a fall and a rise; an array in order, either way, has its two middle elements at its two middle places, which are read directly | Timed on the built code, data in order lost to NumPy: 0.98x on a million ascending elements and 0.57x to 0.65x on ascending whole numbers, whose first digit is only the exponent. With the test they are 1.68x and 1.69x. On data in no order the test stops within the first block, and the normal case went from 1.12 to 1.19 ms. Ascending and descending need no separate rule: for a median, the two middle places of a descending array hold the same two elements |
 | The range by keys (the design), or by comparing doubles (the probe) | By keys | Comparing doubles needs a zero at either end widened to both zeros, which on non-negative data with a zero, as an absolute deviation has, costs the first digit its resolution; and it needs a separate NaN test. The keys give the exact range and the NaN test at once, for about 0.04 ms more at a million elements |
-| The sort up to 128 elements, the limit to be timed again | Up to 64 | On the built code the selection takes about 0.6 µs at any short size; the sort took 0.46 µs at 64 elements, 1.4 µs at 96 and 2.2 µs at 128 |
+| The sort up to 128 elements, the limit to be timed again | Up to 64, and up to 48 since it was timed on a pool of arrays | On the built code the selection takes about 0.6 µs at any short size; the sort took 0.46 µs at 64 elements, 1.4 µs at 96 and 2.2 µs at 128, on one array; on a pool it is the slower from about 56 ([The sort and the selection on a pool](#the-sort-and-the-selection-on-a-pool)) |
 | The `median_f64` probe on PROBE_N and PROBE_N - 1 halves | The same values, shuffled by PROBE_SORT_STEP | Halves in descending order are in order, and would have proved the shortcut rather than the selection. A selection that dropped one from a rank fails the shuffled probe and `install()` leaves the hook off |
 | — | Two more spellings stay NumPy's and are checked: `np.median(x, None, None)` and `axis=None` with `keepdims=False` | Only `axis` may accompany the array |
 
@@ -237,6 +237,18 @@ And on short arrays, where the sort and the selection meet: normal values 11.1x 
 The first six rows, and noise from `normal(0, 0.05)` on, fail the test and are the selection as before: the differences are within the noise of a busy machine, and the largest (normal at a million, 5.99x and 6.39x) was within 1.5% in runs of fifteen rounds. With that much noise the selection was already faster than NumPy, whose pivots are no longer good. The drift's 0.85x at 4,096 elements has nothing to do with order: its values span a few binades, which the selection counts more than once.
 
 `bn.nanmedian` of an array without a NaN calls the same selection, and takes the band too: against bottleneck, on the noisy million 1.49x before and 3.04x after (1.81 ms; 1.22 ms to 0.60 ms), at 131,072 elements 1.22x and 2.51x, and at 4,096, where bottleneck was faster, 0.87x and 1.73x. `np.quantile` and `np.percentile` share the first read of the selection, not this test, and are unchanged: on this shape they were already faster than NumPy, whose partition at many ranks is slow on it ([quantile-design.md](quantile-design.md#data-nearly-in-order)).
+
+## The sort and the selection on a pool
+
+The sort of a short array is an insertion sort, which branches on every comparison, and its limit of 64 elements was measured on one array called over and over, where the branch predictor learns that array's comparisons ([pool-timing-design.md](pool-timing-design.md), [issue 464](https://github.com/sofeikov/hotkernels/issues/464)). The selection counts, and its branches do not depend on the values. Timed again from Python on a pool of 1,024 arrays, each call on the next, with the sort taken up to 128 elements in one build made for the measurement and the selection taken at every size in another (Apple M1 Pro, load average 20 to 60), the time of `np.median(x)` with hotkernels installed:
+
+| Elements | 16 | 32 | 40 | 48 | 56 | 64 | 96 | 128 |
+|---|---|---|---|---|---|---|---|---|
+| Sort, a pool | 0.22 µs | 0.43 µs | 0.57 µs | 0.69 µs | 0.87 µs | 1.02 µs | 1.86 µs | 2.95 µs |
+| Sort, one array | 0.11 µs | 0.18 µs | | 0.32 µs | | 0.46 µs | 1.21 µs | 2.32 µs |
+| Selection, a pool | 0.74 µs | 0.78 µs | | 0.79 µs | | 0.84 µs | 0.91 µs | 0.99 µs |
+
+On a pool the sort is the slower from about 56 elements, so `MEDIAN_F64_SORT_MAX_N` is 48: the sort serves 48 elements or fewer and the selection the rest. NumPy takes 6 µs to 7 µs at every size here, so either way the call is 6x to 28x faster than NumPy; the change gains 0.1 µs to 0.2 µs from 49 to 64 elements. The limit is the same on x86-64, where it was not measured: it chooses between two routines of the binding's own, and an insertion sort branches on any processor.
 
 ## x86-64
 

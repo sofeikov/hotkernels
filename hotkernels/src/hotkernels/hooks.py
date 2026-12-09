@@ -302,6 +302,19 @@ ANY_ROWS_ANY_WIDTH_MAX_N, ANY_ROWS_MAX_COLS = (32768, 320) if ON_ARM64 else (Non
 SUM_I64_MAX_N = 4096 if ON_ARM64 else 65536
 CAST_F64_F32_MAX_N = 1024 if ON_ARM64 else 131072
 CAST_I16_I64_MAX_N = 1024
+# The fewest elements from which the argsort kernels take a stable argsort, an
+# argsort of the default kind, a stable sort of values and a key of
+# np.lexsort (ARGSORT_MIN_N and ARGSORT_DEFAULT_MIN_N in hook_method.c,
+# HK_SORT_STABLE_MIN_N in binding.h, LEXSORT_MIN_N in sort_stable.c). Measured
+# from Python on an Apple M1 Pro, each call on another array
+# (docs/pool-timing-design.md); x86-64 was not measured again and keeps the
+# limits it had.
+ARGSORT_MIN_N, ARGSORT_DEFAULT_MIN_N, SORT_STABLE_MIN_N, LEXSORT_MIN_N = (128,) * 4 if ON_ARM64 else (256,) * 4
+# The fewest elements from which an argsort of the default kind takes an
+# array nearly in order whose stray elements belong far from where they are
+# (ARGSORT_DEFAULT_SPREAD_MIN_N in hook_method.c), measured on an Apple M1
+# Pro. None on x86-64, where such an array is always NumPy's.
+ARGSORT_DEFAULT_SPREAD_MIN_N = 4096 if ON_ARM64 else None
 
 
 @dataclass(frozen=True)
