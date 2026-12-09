@@ -71,6 +71,26 @@ function reduceatRunCheck(c) {
   return check(`on Apple Silicon, x has at most ${REDUCEAT_ANY_RUN_MAX_N.toLocaleString("en-US")} elements or its runs average at most ${REDUCEAT_MAX_MEAN_RUN} (len(x) // len(starts)): longer runs of a larger array NumPy answers faster, since the array is read twice here`, !declined);
 }
 
+// On Apple Silicon the any hooks leave m.any(axis=1) on a large matrix of
+// long rows to NumPy, which stops at each row's first True and answers it
+// faster: above ANY_ROWS_ANY_WIDTH_MAX_N elements, rows longer than
+// ANY_ROWS_MAX_COLS (hook_method.c, any_rows_too_long). x86-64 takes every
+// width.
+const ANY_ROWS_ANY_WIDTH_MAX_N = 32768;
+const ANY_ROWS_MAX_COLS = 320;
+// The any(axis=1) statements' extra question: how long the rows are, and on which machine.
+const ANY_ROWS_WIDTHS = { label: "Rows", options: [
+  { label: "22 elements", ok: true },
+  { label: "1,000 elements, Apple Silicon", ok: true, long: true, arm: true },
+  { label: "1,000 elements, x86-64", ok: true, long: true },
+] };
+
+// The any hooks' check of the row width, which the matrix's size decides with the width.
+function anyRowsWidthCheck(c) {
+  const declined = Boolean(c.extra.long && c.extra.arm) && c.n > ANY_ROWS_ANY_WIDTH_MAX_N;
+  return check(`on Apple Silicon, m has at most ${ANY_ROWS_ANY_WIDTH_MAX_N.toLocaleString("en-US")} elements or rows of at most ${ANY_ROWS_MAX_COLS}: NumPy, stopping at each row's first True, answers longer rows of a larger matrix faster, since every byte is read here first`, !declined);
+}
+
 // The kinds of hook, as report() and hooks.py name them, and what each one changed.
 const HOOKS = {
   function: { name: "Function hook", pointer: "The call pointer inside the NumPy function object, the one CPython calls it through, was changed. The function is still the same object, so names imported before install() reach the hook too." },
@@ -461,11 +481,11 @@ const STATEMENTS = [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask, a and b are contiguous and of one shape, of any number of dimensions", given: ["mask is a plain boolean ndarray; one of a and b may be a single number instead that keeps the result's type: a Python float or int (for int64 one that fits it, for float32 one that does not overflow it), or a NumPy scalar of the array's own type", MASK_CLEAN] }) },
     ],
   },
-  { // hook_method.c method_any and hk_try_any_rows; np.any(m, axis=1) has a function hook of its own.
-    family: MASKS, code: "m.any(axis=1)", array: "m",
+  { // hook_method.c method_any, hk_try_any_rows and any_rows_too_long; np.any(m, axis=1) has a function hook of its own.
+    family: MASKS, code: "m.any(axis=1)", array: "m", extra: ANY_ROWS_WIDTHS,
     types: [T("bool", kernel("any_rows_bool")), OTHER], typeText: "elements are bool",
     path: [
-      { hook: "method", checks: (c) => common(c, { layout: "m is two-dimensional and in C order, with at least one column", given: ["axis is the number 1 or -1, by position or by name, and no other argument", MASK_CLEAN] }) },
+      { hook: "method", checks: (c) => [...common(c, { layout: "m is two-dimensional and in C order, with at least one column", given: ["axis is the number 1 or -1, by position or by name, and no other argument", MASK_CLEAN] }), anyRowsWidthCheck(c)] },
     ],
   },
   { // hook_method.c method_any and hk_try_any_cols; the kernel takes any non-zero byte as True, as NumPy does.
