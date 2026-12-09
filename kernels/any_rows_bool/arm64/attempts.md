@@ -318,3 +318,16 @@ at 16,777,216.
 - **Kept:** no
 - **Notes:** a real gain at that size, for whoever times rows of 8 above the second-level
   cache.
+
+## 23. Rows of 1: 64 bytes per step
+
+- **Idea:** the copy of attempt 13 moves 32 bytes per step, one `ldp` and one `stp`; two of each
+  per step, the loads ahead of the stores, and at most two 32-byte copies before the last 32.
+- **check:** pass
+- **compare:** significantly slower, 0.996x [0.995 – 0.997]; rows of 1 0.98x over their tables:
+  1.17x at 256 elements but 0.75x at 64 (2.0 ns to 2.7 ns, the 32 bytes before the last now
+  behind two tests) and 0.93x to 0.96x at 1,024 and 4,096; level from 16,384. Load average 50
+  rising to 172.
+- **Kept:** no
+- **Notes:** at 4,096 elements the copy moves about 23 bytes a cycle each way, near the store
+  limit; more bytes per step do not help it.
