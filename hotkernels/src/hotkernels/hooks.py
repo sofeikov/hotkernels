@@ -103,6 +103,11 @@ PROBE_COMPARE_SPECIALS = (
 )
 PROBE_COMPARE_NUMBER = 0.5
 
+# Why np.argsort of the default kind is not taken on another architecture:
+# there NumPy's vector argsort is faster than the stable kernel, and an array
+# with a tie would be sorted twice.
+ARGSORT_DEFAULT_ARM64_ONLY = "ARM64 only: NumPy's own is faster on x86-64, see docs/argsort-default-design.md"
+
 # The operation of the float64 arctan2 loop. Like the remainder loop, the
 # binding does not count the calls it leaves to NumPy: every float64 arctan2
 # reaches the hook.
@@ -223,6 +228,11 @@ PROBE_FACTOR = 3
 # elements, which a sort that is not stable would put in another order.
 PROBE_SORT_STEP = 617
 PROBE_SORT_TIES = 4
+# NaT, the bits of the int64 minimum, which NumPy sorts after every time.
+PROBE_NAT = np.iinfo(np.int64).min
+# The time types the int64 argsort kernel serves, as the names of their rows
+# end: datetime64 and timedelta64.
+TIME_ELEMENTS = ("datetime", "timedelta")
 # The NaNs of the float64 stable-sort probes, as bit patterns of float64:
 # NumPy's NaN, and a negative one with a payload. A stable sort keeps them in
 # their order, bits and all.
@@ -283,10 +293,10 @@ PROBE_EDGES_N = 7
 SEARCH_EDGES_MAX_F64, SEARCH_EDGES_MAX_F32, SEARCH_EDGES_MAX_I64 = (15, 10, 12) if ON_ARM64 else (20, 24, 10)
 # The reduceat calls the binding leaves to NumPy because NumPy answers them
 # faster, as REDUCEAT_ANY_RUN_MAX_N and REDUCEAT_MAX_MEAN_RUN in
-# hook_method.c, measured on an Apple M1 Pro: above REDUCEAT_ANY_RUN_MAX_N
-# elements, n // len(starts) above REDUCEAT_MAX_MEAN_RUN. None on x86-64,
-# where every run length is taken.
-REDUCEAT_ANY_RUN_MAX_N, REDUCEAT_MAX_MEAN_RUN = (2048, 96) if ON_ARM64 else (None, None)
+# hook_method.c, measured on each architecture, an Apple M1 Pro and an Intel
+# Core i5-14600KF: above REDUCEAT_ANY_RUN_MAX_N elements, n // len(starts)
+# above REDUCEAT_MAX_MEAN_RUN.
+REDUCEAT_ANY_RUN_MAX_N, REDUCEAT_MAX_MEAN_RUN = (2048, 96) if ON_ARM64 else (4096, 128)
 # The m.any(axis=1) calls the binding leaves to NumPy because NumPy, stopping
 # at each row's first True, answers them faster, as ANY_ROWS_ANY_WIDTH_MAX_N
 # and ANY_ROWS_MAX_COLS in hook_method.c, measured on an Apple M1 Pro: above
@@ -1656,6 +1666,28 @@ def _argsort_default(dtype: type) -> np.ndarray:
     return [np.argsort(x), x.argsort(kind="quicksort")]
 
 
+def _argsort_time(dtype: str, kind: str | None) -> np.ndarray:
+    """Probe the method hook: `np.argsort` of datetime64 or timedelta64 with NaT among the times.
+
+    NaT is the int64 minimum and NumPy sorts it last, so an argsort that took
+    the times for plain integers would put it first. For the stable kind the
+    values come in groups of PROBE_SORT_TIES equal elements and hold several
+    NaTs, whose order a sort that is not stable would change; for the default
+    kind no two are equal, and the one NaT sits among the largest times.
+
+    Args:
+        dtype: Element type of the probe array, with its unit.
+        kind: The `kind` passed: "stable", or None for the default kind.
+
+    Returns:
+        What the call returned.
+    """
+    ties = PROBE_SORT_TIES if kind == "stable" else 1
+    values = np.array([(PROBE_SORT_STEP * i % PROBE_N) // ties for i in range(PROBE_N)], np.int64)
+    values[values == values.max()] = PROBE_NAT
+    return np.argsort(values.view(dtype), kind=kind)
+
+
 def _stable_sort_values(dtype: type) -> np.ndarray:
     """Return the array the stable sort and lexsort probes sort: the argsort probe's values, with ties.
 
@@ -2096,9 +2128,13 @@ HOOKS: tuple[Hook, ...] = (
         Probe("argsort_f64", partial(_argsort, np.float64)),
         Probe("argsort_i64", partial(_argsort, np.int64)),
         Probe("argsort_u64", partial(_argsort, np.uint64)),
-        Probe("argsort_default_f64", partial(_argsort_default, np.float64)),
-        Probe("argsort_default_i64", partial(_argsort_default, np.int64)),
-        Probe("argsort_default_u64", partial(_argsort_default, np.uint64)),
+        *((Probe("argsort_default_f64", partial(_argsort_default, np.float64)),
+           Probe("argsort_default_i64", partial(_argsort_default, np.int64)),
+           Probe("argsort_default_u64", partial(_argsort_default, np.uint64))) if ON_ARM64 else ()),
+        *(Probe(f"argsort_{elements}", partial(_argsort_time, f"{elements}64[s]", "stable"))
+          for elements in TIME_ELEMENTS),
+        *(Probe(f"argsort_default_{elements}", partial(_argsort_time, f"{elements}64[ns]", None))
+          for elements in TIME_ELEMENTS if ON_ARM64),
         Probe("argsort_rows_f64", partial(_argsort_rows, np.float64)),
         Probe("argsort_rows_i64", partial(_argsort_rows, np.int64)),
     )),
@@ -2323,10 +2359,20 @@ KERNELS: tuple[KernelInfo, ...] = (
                  served_by=f"argsort_{suffix}")
       for suffix, elements in (("f64", "float64"), ("i64", "int64"), ("u64", "uint64"))),
     # The default kind, and kind='quicksort', of an array with no two equal
-    # elements; one with ties is NumPy's.
+    # elements; one with ties is NumPy's. ARM64 only: on x86-64 NumPy's
+    # vector argsort is faster (argsort_default_taken in hook_method.c).
     *(KernelInfo(f"argsort_default_{suffix}", "np.argsort", elements, "argsort", ("method.argsort",),
-                 served_by=f"argsort_{suffix}")
+                 unbound_reason=None if ON_ARM64 else ARGSORT_DEFAULT_ARM64_ONLY, served_by=f"argsort_{suffix}")
       for suffix, elements in (("f64", "float64"), ("i64", "int64"), ("u64", "uint64"))),
+    # datetime64 and timedelta64 of any unit, NaT included, by the int64
+    # kernel on keys that put NaT last: the stable kinds, and on ARM64 the
+    # default kind without ties.
+    *(KernelInfo(f"argsort_{elements}", "np.argsort, stable", f"{elements}64", "argsort", ("method.argsort",),
+                 served_by="argsort_i64")
+      for elements in TIME_ELEMENTS),
+    *(KernelInfo(f"argsort_default_{elements}", "np.argsort", f"{elements}64", "argsort", ("method.argsort",),
+                 unbound_reason=None if ON_ARM64 else ARGSORT_DEFAULT_ARM64_ONLY, served_by="argsort_i64")
+      for elements in TIME_ELEMENTS),
     KernelInfo("lexsort_f64", "np.lexsort", "float64", "lexsort", ("slot.argsort.f64",), served_by="argsort_f64"),
     KernelInfo("lexsort_i64", "np.lexsort", "int64", "lexsort", ("slot.argsort.i64", "slot.argsort.longlong"),
                served_by="argsort_i64"),

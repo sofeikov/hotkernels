@@ -7892,8 +7892,8 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax
 
     It is the binding's rule written again in NumPy, so that the sweep over
     the value classes checks both ways of every guard: no index outside
-    [0, n); on ARM64, not runs longer than REDUCEAT_MAX_MEAN_RUN on average
-    above REDUCEAT_ANY_RUN_MAX_N elements; no signalling NaN; and the call is left to NumPy when the array
+    [0, n); not runs longer than REDUCEAT_MAX_MEAN_RUN on average above
+    REDUCEAT_ANY_RUN_MAX_N elements, each architecture's own; no signalling NaN; and the call is left to NumPy when the array
     holds a negative zero and a result is a zero, or holds NaNs of more than
     one bit pattern and a result is a NaN; and, on x86-64, when a result of
     np.maximum or np.minimum is a NaN. The rule is otherwise the same for
@@ -7910,8 +7910,8 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax
     n = len(x)
     if n == 0 or len(starts) == 0 or starts.min() < 0 or starts.max() >= n:
         return False
-    # On ARM64, long runs of a large array are NumPy's (reduceat_runs_too_long).
-    if REDUCEAT_MAX_MEAN_RUN is not None and n > REDUCEAT_ANY_RUN_MAX_N and n // len(starts) > REDUCEAT_MAX_MEAN_RUN:
+    # Long runs of a large array are NumPy's (reduceat_runs_too_long).
+    if n > REDUCEAT_ANY_RUN_MAX_N and n // len(starts) > REDUCEAT_MAX_MEAN_RUN:
         return False
     unsigned, sign, magnitude, infinity, quiet = _FLOAT_BITS[x.dtype.itemsize]
     bits = x.view(unsigned)
@@ -8196,40 +8196,46 @@ def reduceat_cases() -> Iterator[Case]:
     yield from _reduceat_layout_cases()
 
 
-# The ARM64 bounds of hook_method.c, written out rather than read from the
-# binding, so that a change to them fails these cases until they change too:
-# REDUCEAT_MAX_MEAN_RUN, the longest mean run taken above
+# The bounds of hook_method.c on each architecture, written out rather than
+# read from the binding, so that a change to them fails these cases until they
+# change too: REDUCEAT_MAX_MEAN_RUN, the longest mean run taken above
 # REDUCEAT_ANY_RUN_MAX_N elements, up to which every run length is taken.
 _ARM64_MAX_MEAN_RUN = 96
 _ARM64_ANY_RUN_MAX_N = 2048
-# Runs of each regular start of the cases either side of the mean-run bound,
-# and how many runs: enough that the array is above _ARM64_ANY_RUN_MAX_N.
-_REDUCEAT_BOUND_RUNS = (_ARM64_MAX_MEAN_RUN, _ARM64_MAX_MEAN_RUN + 1)
+_X86_64_MAX_MEAN_RUN = 128
+_X86_64_ANY_RUN_MAX_N = 4096
+# This machine's, which decide the expectations.
+_MAX_MEAN_RUN, _ANY_RUN_MAX_N = ((_ARM64_MAX_MEAN_RUN, _ARM64_ANY_RUN_MAX_N) if ON_ARM64
+                                 else (_X86_64_MAX_MEAN_RUN, _X86_64_ANY_RUN_MAX_N))
+# How many runs the cases either side of a mean-run bound have: enough that
+# the array is above either architecture's REDUCEAT_ANY_RUN_MAX_N.
 _REDUCEAT_BOUND_COUNT = 50
-# Element counts of one run either side of REDUCEAT_ANY_RUN_MAX_N, up to which
-# every run length is taken on ARM64.
-_REDUCEAT_ONE_RUN_SIZES = (_ARM64_ANY_RUN_MAX_N, _ARM64_ANY_RUN_MAX_N + 1)
 
 
 def _reduceat_long_run_cases() -> Iterator[Case]:
-    """Yield the calls either side of the ARM64 bound on long runs, with the expectation stated.
+    """Yield the calls either side of each architecture's bound on long runs, with the expectation stated.
 
-    On ARM64 the binding leaves a call to NumPy above 2,048 elements when
-    its runs average more than 96 elements (n // len(starts)); runs of exactly
-    96 and one run of 2,048 elements are taken, runs of 97 and one run of 2,049
-    are not. On x86-64 every one is taken.
+    Above REDUCEAT_ANY_RUN_MAX_N elements the binding leaves a call to NumPy
+    when its runs average more than REDUCEAT_MAX_MEAN_RUN elements
+    (n // len(starts)): on ARM64 above 2,048 elements and 96, on x86-64 above
+    4,096 and 128. The cases of both architectures run on each, so that each
+    side of the other's bound is checked too: runs of exactly the bound and
+    one more, and one run of exactly REDUCEAT_ANY_RUN_MAX_N elements and one
+    more.
     """
     for (ufunc, dtype), kernel in _REDUCEAT_KERNELS.items():
         name = f"np.{ufunc.__name__}.reduceat(x, s) {dtype}"
-        for run in _REDUCEAT_BOUND_RUNS:
-            n = run * _REDUCEAT_BOUND_COUNT
-            taken = not ON_ARM64 or run <= _ARM64_MAX_MEAN_RUN
-            yield _reduceat_case(f"{name} n={n} s=runs of {run}", partial(values, dtype, n),
-                                 partial(_regular_starts, run, n), expect=kernel if taken else None, ufunc=ufunc)
-        for n in _REDUCEAT_ONE_RUN_SIZES:
-            taken = not ON_ARM64 or n <= _ARM64_ANY_RUN_MAX_N
-            yield _reduceat_case(f"{name} n={n} s=[0]", partial(values, dtype, n), partial(_fixed_starts, (0,)),
-                                 expect=kernel if taken else None, ufunc=ufunc)
+        for bound in (_ARM64_MAX_MEAN_RUN, _X86_64_MAX_MEAN_RUN):
+            for run in (bound, bound + 1):
+                n = run * _REDUCEAT_BOUND_COUNT
+                taken = n <= _ANY_RUN_MAX_N or run <= _MAX_MEAN_RUN
+                yield _reduceat_case(f"{name} n={n} s=runs of {run}", partial(values, dtype, n),
+                                     partial(_regular_starts, run, n), expect=kernel if taken else None, ufunc=ufunc)
+        for bound in (_ARM64_ANY_RUN_MAX_N, _X86_64_ANY_RUN_MAX_N):
+            for n in (bound, bound + 1):
+                taken = n <= _ANY_RUN_MAX_N
+                yield _reduceat_case(f"{name} n={n} s=[0]", partial(values, dtype, n), partial(_fixed_starts, (0,)),
+                                     expect=kernel if taken else None, ufunc=ufunc)
 
 
 # ------------------------------------------------------------------- any
@@ -11125,6 +11131,10 @@ ARGSORT_DEFAULT_MIN_N = 256
 ARGSORT_TIE_SAMPLE = 1024
 # Element type (spec name) -> the counter of the default kind's calls.
 ARGSORT_DEFAULT_KERNELS = {"f64": "argsort_default_f64", "i64": "argsort_default_i64", "u64": "argsort_default_u64"}
+# Whether the default kind is taken at all: on ARM64 only. On x86-64 every
+# such call is NumPy's, whose vector argsort is faster there
+# (argsort_default_taken in hook_method.c).
+ARGSORT_DEFAULT_TAKEN = ON_ARM64
 # Sizes of the default kind's cases of ties: the smallest array taken, the
 # largest whose every element the test before the sort sees and the next,
 # and one sorted with the interpreter lock released.
@@ -11419,20 +11429,23 @@ def _argsort_all_ones(dtype: str, n: int, count: int) -> tuple:
 def argsort_default_cases() -> Iterator[Case]:
     """Yield the cases of `argsort` of the default kind.
 
-    The kernels take it on the arrays they take for a stable sort that have
-    no two equal elements, from ARGSORT_DEFAULT_MIN_N elements; an array with
-    a tie anywhere, found before the sort or after it, is NumPy's. Every value
-    class at every size checks that no array with a tie is taken; the cases
-    after it place one tie where each test must find it.
+    On ARM64 the kernels take it on the arrays they take for a stable sort
+    that have no two equal elements, from ARGSORT_DEFAULT_MIN_N elements; an
+    array with a tie anywhere, found before the sort or after it, is NumPy's.
+    Every value class at every size checks that no array with a tie is taken;
+    the cases after it place one tie where each test must find it. On x86-64
+    the same cases expect every call to be NumPy's.
     """
     for dtype, kernel in ARGSORT_DEFAULT_KERNELS.items():
+        kernel = kernel if ARGSORT_DEFAULT_TAKEN else None
         for n, _cls, label, maker in value_arrays(dtype):
             x = maker()
-            expect = None if n < ARGSORT_DEFAULT_MIN_N or _argsort_has_ties(x) else ANY
+            taken_here = ARGSORT_DEFAULT_TAKEN and n >= ARGSORT_DEFAULT_MIN_N
+            expect = ANY if taken_here and not _argsort_has_ties(x) else None
             yield Case("argsort", f"x.argsort() {dtype} {label}", partial(_made, maker), _default, expect)
         yield from _argsort_order_cases(dtype, kernel, text="x.argsort()", call=_default, ties_taken=False)
         for n in (ARGSORT_DEFAULT_MIN_N - 1, *ARGSORT_TIE_SIZES):
-            taken = kernel if n >= ARGSORT_DEFAULT_MIN_N else None
+            taken = kernel if n >= ARGSORT_DEFAULT_MIN_N and kernel else None
             yield Case("argsort", f"x.argsort() {dtype} n={n} distinct",
                        lambda dtype=dtype, n=n: (_argsort_unique(dtype, n),), _default, taken)
             yield Case("argsort", f"np.argsort(x, kind='quicksort') {dtype} n={n} distinct",
@@ -11456,6 +11469,182 @@ def argsort_default_cases() -> Iterator[Case]:
                 for count in (1, 2):
                     yield Case("argsort", f"x.argsort() {dtype} n={n} {count} all-ones",
                                partial(_argsort_all_ones, dtype, n, count), _default, taken if count == 1 else None)
+
+
+# The time types the argsort takes, as NumPy names them, and the name their
+# counters end in.
+ARGSORT_TIME_TYPES = {"datetime64": "datetime", "timedelta64": "timedelta"}
+# Every unit NumPy gives a time, from years to attoseconds.
+ARGSORT_TIME_UNITS = ("Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns", "ps", "fs", "as")
+# The size every unit is tried at, and the units every size is tried at.
+ARGSORT_TIME_N = 1000
+ARGSORT_TIME_SIZE_UNITS = ("ns", "s")
+# Sizes of the sweep over sizes: one below the limit, the limit, either side
+# of the sample of the test for ties, and one sorted with the interpreter
+# lock released.
+ARGSORT_TIME_SIZES = (ARGSORT_MIN_N - 1, ARGSORT_MIN_N, ARGSORT_TIE_SAMPLE, ARGSORT_TIE_SAMPLE + 1, 100003)
+# NaT's bits, the int64 minimum, which NumPy sorts after every time; and the
+# int64 maximum, the largest time, which the binding's key for NaT is.
+_NAT = np.iinfo(np.int64).min
+_LATEST = np.iinfo(np.int64).max
+# How many NaTs the cases with several hold.
+ARGSORT_NATS = 5
+
+
+def _time_distinct(n: int) -> np.ndarray:
+    """Build `n` distinct shuffled int64 over the whole range but its two ends and NaT's bits.
+
+    The cases put those three values in themselves, so the draw must not hold
+    them: three more elements are drawn than needed and any of them dropped.
+
+    Args:
+        n: Element count.
+
+    Returns:
+        The array.
+    """
+    x = _argsort_unique("i64", n + 3)
+    return x[(x > _NAT + 1) & (x < _LATEST)][:n]
+
+
+def _time_values(n: int, layout: str) -> np.ndarray:
+    """Build the bits of one time case.
+
+    Args:
+        n: Element count.
+        layout: Which case, a key of ARGSORT_TIME_LAYOUTS.
+
+    Returns:
+        The times' int64 bits.
+    """
+    rng = np.random.default_rng(SEED + 2)
+    x = _time_distinct(n)
+    if layout == "distinct":
+        pass
+    elif layout == "NaT first":
+        x[0] = _NAT
+    elif layout == "NaT last":
+        x[-1] = _NAT
+    elif layout == "NaTs":
+        x[rng.choice(n, ARGSORT_NATS, replace=False)] = _NAT
+    elif layout in ("NaT beside the latest time", "the latest and earliest times"):
+        # The int64 maximum and minimum plus one are real times, after and
+        # before every other; the first is the binding's key for NaT.
+        place = rng.choice(n, 3, replace=False)
+        x[place[0]], x[place[1]] = _LATEST, _NAT + 1
+        if layout == "NaT beside the latest time":
+            x[place[2]] = _NAT
+    elif layout == "the latest time twice and NaT":
+        x[:3] = (_LATEST, _LATEST, _NAT)
+        x = rng.permutation(x)
+    elif layout == "all NaT":
+        x[:] = _NAT
+    elif layout == "sorted, NaT last":
+        x = np.sort(x)
+        x[-1] = _NAT
+    elif layout == "sorted, NaTs last":
+        x = np.sort(x)
+        x[-ARGSORT_NATS:] = _NAT
+    elif layout == "sorted, NaT first":
+        x = np.sort(x)
+        x[0] = _NAT
+    elif layout == "descending, NaT first":
+        x = np.sort(x)[::-1].copy()
+        x[0] = _NAT
+    elif layout == "descending, NaT last":
+        x = np.sort(x)[::-1].copy()
+        x[-1] = _NAT
+    return x
+
+
+# The cases of every time argsort, by label: whether the stable kinds and the
+# default kind are taken from ARGSORT_MIN_N elements. A NaT sorts last and
+# equals another NaT, so several are ties, and an array with ties is NumPy's
+# under the default kind. The int64 maximum is a time below NaT. In the order
+# of the times an array of int64 order with NaT first is one fall from sorted,
+# and so nearly in order and NumPy's, while one with NaT last is sorted.
+ARGSORT_TIME_LAYOUTS = {
+    "distinct": (True, True),
+    "NaT first": (True, True),
+    "NaT last": (True, True),
+    "NaTs": (True, False),
+    "NaT beside the latest time": (True, True),
+    "the latest and earliest times": (True, True),
+    "the latest time twice and NaT": (True, False),
+    "all NaT": (True, False),
+    "sorted, NaT last": (True, True),
+    "sorted, NaTs last": (True, False),
+    "sorted, NaT first": (False, False),
+    "descending, NaT first": (True, True),
+    "descending, NaT last": (False, False),
+}
+
+
+def _time_case(dtype: str, unit: str, n: int, layout: str, stable: bool) -> Case:
+    """Build one argsort case of times.
+
+    Args:
+        dtype: "datetime64" or "timedelta64".
+        unit: The unit, one of ARGSORT_TIME_UNITS.
+        n: Element count.
+        layout: A key of ARGSORT_TIME_LAYOUTS.
+        stable: The stable kind if true, else the default kind.
+
+    Returns:
+        The case.
+    """
+    taken = (ARGSORT_TIME_LAYOUTS[layout][0 if stable else 1] and n >= ARGSORT_MIN_N
+             and (stable or ARGSORT_DEFAULT_TAKEN))
+    kernel = f"argsort_{'' if stable else 'default_'}{ARGSORT_TIME_TYPES[dtype]}"
+    text = "x.argsort(kind='stable')" if stable else "x.argsort()"
+    return Case("argsort", f"{text} {dtype}[{unit}] n={n} {layout}",
+                lambda: (_time_values(n, layout).view(f"{dtype}[{unit}]"),), _stable if stable else _default,
+                kernel if taken else None)
+
+
+def argsort_time_cases() -> Iterator[Case]:
+    """Yield the cases of `argsort` of datetime64 and timedelta64.
+
+    The int64 kernel takes them as it takes int64, on keys that put NaT last
+    (docs/sort-design.md, "Times"): the stable kinds, and on ARM64 the default
+    kind when no two times are equal, two NaTs among them. Every layout of
+    ARGSORT_TIME_LAYOUTS for every unit of both types, and at every size of
+    ARGSORT_TIME_SIZES for two units; then other spellings and layouts.
+    """
+    for dtype, name in ARGSORT_TIME_TYPES.items():
+        for unit in ARGSORT_TIME_UNITS:
+            for layout in ARGSORT_TIME_LAYOUTS:
+                for stable in (True, False):
+                    yield _time_case(dtype, unit, ARGSORT_TIME_N, layout, stable)
+        for unit in ARGSORT_TIME_SIZE_UNITS:
+            for n in ARGSORT_TIME_SIZES:
+                for layout in ARGSORT_TIME_LAYOUTS:
+                    for stable in (True, False):
+                        yield _time_case(dtype, unit, n, layout, stable)
+        n, time = ARGSORT_TIME_N, f"{dtype}[ns]"
+        stable_kernel = f"argsort_{name}"
+        default_kernel = f"argsort_default_{name}" if ARGSORT_DEFAULT_TAKEN else None
+
+        def made(layout: str = "NaT beside the latest time", time: str = time) -> tuple:
+            """Build the case's array of times."""
+            return (_time_values(n, layout).view(time),)
+        for text, call, kernel in (
+            ("np.argsort(x, kind='mergesort')", lambda x: np.argsort(x, kind="mergesort"), stable_kernel),
+            ("x.argsort(stable=True)", lambda x: x.argsort(stable=True), stable_kernel),
+            ("np.argsort(x)", np.argsort, default_kernel),
+            ("np.argsort(x, kind='quicksort')", lambda x: np.argsort(x, kind="quicksort"), default_kernel),
+            ("x[::-1].argsort(kind='stable')", lambda x: x[::-1].argsort(kind="stable"), stable_kernel),
+            (f"x[::{ARGSORT_VIEW_STEP}].argsort()", lambda x: x[::ARGSORT_VIEW_STEP].argsort(), default_kernel),
+            ("x.argsort(kind='heapsort')", lambda x: x.argsort(kind="heapsort"), None),
+            ("x.argsort(kind='stable', descending=False)", lambda x: x.argsort(kind="stable", descending=False), None),
+            ("x.reshape(10, -1).argsort(kind='stable')", lambda x: x.reshape(10, -1).argsort(kind="stable"), None),
+            ("x.reshape(-1, 10).argsort()", lambda x: x.reshape(-1, 10).argsort(), None),
+            # None flattens, and is NumPy's as for every element type.
+            ("np.argsort(x, axis=None, kind='stable')", lambda x: np.argsort(x, axis=None, kind="stable"), None),
+            ("x.byteswap().view(swapped).argsort(kind='stable')",
+             lambda x: x.byteswap().view(x.dtype.newbyteorder()).argsort(kind="stable"), None),
+        ):
+            yield Case("argsort", f"{text} {time} n={n} NaT beside the latest time", made, call, kernel)
 
 
 def argsort_cases() -> Iterator[Case]:
@@ -11560,9 +11749,7 @@ def argsort_cases() -> Iterator[Case]:
                    lambda n=n: (values("i64", n).astype(np.longlong),), _stable, "argsort_i64")
         yield Case("argsort", f"x.argsort(kind='stable') ulonglong n={n}",
                    lambda n=n: (values("u64", n).astype(np.ulonglong),), _stable, "argsort_u64")
-        # Times order like integers but for NaT, which sorts last: not the integer kernel's.
-        yield Case("argsort", f"x.argsort(kind='stable') datetime64 n={n}",
-                   lambda n=n: (values("i64", n).view("datetime64[ns]"),), _stable, None)
+    yield from argsort_time_cases()
     yield from sort_rows_cases("argsort")
 
 
