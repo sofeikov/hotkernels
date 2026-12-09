@@ -14,6 +14,14 @@ What the compiler does with `naive.c` (`clang -O3 -march=native`): a call to `me
 - **Kept:** yes
 - **Notes:** three things were settled on the way to this version, by `run` and not by `compare`, there being no committed version yet. **Tables from 2,048 bytes:** 0.91x to 0.96x from 2,048 to 16,384, where clearing and adding four tables costs more than they save; they pay from 65,536 (1.16x to 1.27x). **Clearing 2 KB with a loop of 32-byte stores:** 22.8 ns for a call with 16 bytes against the naive C's 12; the first increments read counters whose zeros are still in the store buffer as parts of wider stores. `rep stosq` 15.4 ns, `rep stosb` 16.8 ns; `memset` in the C library does the same job in about 10. **A byte loop below the threshold** was 5% to 13% slower than the C's unrolled loop; the eight-bytes-per-load loop is level with it.
 
+## 2. Lower the stack a page at a time
+
+- **Idea:** the four tables were set up by lowering the stack by 8,200 bytes in one step, and cleared from the bottom up, so the first store landed 8,200 bytes below the caller's stack pointer. The stack rule (docs/stack-probe-design.md, issue 453) fails that. The frame is now lowered by a `LOWER_STACK` macro: two steps of a page, each followed by a store of zero at the new stack pointer, then the last 8 bytes.
+- **check:** pass, 7,845 cases
+- **compare:** no significant difference, 1.000x [1.000 – 1.001]
+- **Kept:** yes: the stack rule requires it, and the exemption for a change a lint rule requires keeps it when `check` passes and `compare` is not significantly slower
+- **Notes:** two stores on a path taken from 32,768 bytes, which clears 8 KB of tables anyway: no timed size moved. `compare` timed against a `HEAD` that fails the rule, with the judge's warning. One-minute load average about 2.4, with a second agent's Python timings running.
+
 ## Where it stands
 
 Final `judge run`:

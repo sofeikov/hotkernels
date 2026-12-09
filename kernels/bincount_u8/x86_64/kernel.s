@@ -21,6 +21,25 @@
 # stays a multiple of 16 while it is moved.
 .set FRAME, 4 * 256 * 8 + 8
 
+# A frame larger than a page is lowered a page at a time, with a store into
+# each page before the next is taken, so that no frame steps over the guard
+# page at the end of a thread's stack, however little stack is left: the
+# judge's stack rule, docs/stack-probe-design.md.
+.set STACK_PAGE, 4096
+
+# Lower the stack pointer by \bytes, a constant: a page at a time with a
+# store into each page, then by the remainder of less than a page, which the
+# store before it keeps within a page of touched stack.
+.macro LOWER_STACK bytes
+.rept (\bytes) / STACK_PAGE
+    sub     rsp, STACK_PAGE
+    mov     qword ptr [rsp], 0
+.endr
+.if (\bytes) % STACK_PAGE
+    sub     rsp, (\bytes) % STACK_PAGE
+.endif
+.endm
+
 .text
 .globl bincount_u8
 .type bincount_u8, @function
@@ -75,7 +94,7 @@ bincount_u8:
     ret
 
 .Ltables:
-    sub     rsp, FRAME
+    LOWER_STACK FRAME
     # Clear the four tables.
     vpxor   xmm0, xmm0, xmm0
     xor     eax, eax
