@@ -132,6 +132,10 @@ typedef enum {
     // apart from the stable kinds: an array with no two equal elements has one
     // sorted order, which the stable sort is (sort_stable.c).
     HK_ARGSORT_DEFAULT_F64, HK_ARGSORT_DEFAULT_I64, HK_ARGSORT_DEFAULT_U64,
+    // The int64 argsort kernel serving np.argsort of datetime64 and
+    // timedelta64, of the stable kinds and of the default kind, on keys whose
+    // order puts NaT last (HK_KEYS_TIME).
+    HK_ARGSORT_DATETIME, HK_ARGSORT_TIMEDELTA, HK_ARGSORT_DEFAULT_DATETIME, HK_ARGSORT_DEFAULT_TIMEDELTA,
     HK_KERNEL_COUNT
 } hk_kernel;
 
@@ -839,12 +843,21 @@ PyObject *hk_try_argsort_rows(PyObject *array, NPY_SORTKIND kind);
 
 // The element types the argsort kernels sort: float64, and the 64-bit
 // integers. C's `long` and `long long` are two NumPy types each, and both are
-// 64 bits on the platforms the kernels are built for.
-typedef enum { HK_KEYS_F64, HK_KEYS_I64, HK_KEYS_U64, HK_KEYS_NONE } hk_sort_keys;
+// 64 bits on the platforms the kernels are built for. HK_KEYS_TIME is
+// datetime64 and timedelta64 of any unit, for np.argsort only: 64-bit
+// integers but for NaT, the int64 minimum, which NumPy sorts after every
+// time. The int64 kernel sorts them on the key `x - 1`, wrapping, which
+// turns NaT into the int64 maximum and keeps the order of every other value
+// (hk_stable_argsort; docs/sort-design.md, "Times").
+typedef enum { HK_KEYS_F64, HK_KEYS_I64, HK_KEYS_U64, HK_KEYS_TIME, HK_KEYS_NONE } hk_sort_keys;
 
 // Which kernel sorts elements of NumPy type `type_num`, or HK_KEYS_NONE.
-// Datetimes, whose NaT sorts last, are HK_KEYS_NONE.
+// Datetimes are HK_KEYS_NONE: only the argsort takes them.
 hk_sort_keys hk_sort_keys_of(int type_num);
+
+// hk_sort_keys_of, and HK_KEYS_TIME for datetime64 and timedelta64: the keys
+// of np.argsort.
+hk_sort_keys hk_argsort_keys_of(int type_num);
 
 // Below this many elements np.sort(x, kind='stable') is left to NumPy, which
 // sorts short arrays by insertion. From Python (Apple M1 Pro, NumPy 2.5.5,
@@ -890,7 +903,9 @@ void hk_stable_copy(uint64_t *copy, const char *data, npy_intp stride, npy_intp 
 
 // Run the argsort kernel on the `n` keys at the start of `memory`, from
 // hk_stable_memory. Returns where the indices that sort them stably are, in
-// the same memory. Needs no interpreter lock.
+// the same memory. Needs no interpreter lock. For HK_KEYS_TIME the keys are
+// first turned into the int64 kernel's, in place: the memory then holds
+// other bits, equal where the times were.
 const int64_t *hk_stable_argsort(hk_sort_keys keys, uint64_t *memory, npy_intp n);
 
 // True when the arguments of a sort or argsort of a one-dimensional array,

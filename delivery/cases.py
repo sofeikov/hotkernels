@@ -11458,6 +11458,180 @@ def argsort_default_cases() -> Iterator[Case]:
                                partial(_argsort_all_ones, dtype, n, count), _default, taken if count == 1 else None)
 
 
+# The time types the argsort takes, as NumPy names them, and the name their
+# counters end in.
+ARGSORT_TIME_TYPES = {"datetime64": "datetime", "timedelta64": "timedelta"}
+# Every unit NumPy gives a time, from years to attoseconds.
+ARGSORT_TIME_UNITS = ("Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns", "ps", "fs", "as")
+# The size every unit is tried at, and the units every size is tried at.
+ARGSORT_TIME_N = 1000
+ARGSORT_TIME_SIZE_UNITS = ("ns", "s")
+# Sizes of the sweep over sizes: one below the limit, the limit, either side
+# of the sample of the test for ties, and one sorted with the interpreter
+# lock released.
+ARGSORT_TIME_SIZES = (ARGSORT_MIN_N - 1, ARGSORT_MIN_N, ARGSORT_TIE_SAMPLE, ARGSORT_TIE_SAMPLE + 1, 100003)
+# NaT's bits, the int64 minimum, which NumPy sorts after every time; and the
+# int64 maximum, the largest time, which the binding's key for NaT is.
+_NAT = np.iinfo(np.int64).min
+_LATEST = np.iinfo(np.int64).max
+# How many NaTs the cases with several hold.
+ARGSORT_NATS = 5
+
+
+def _time_distinct(n: int) -> np.ndarray:
+    """Build `n` distinct shuffled int64 over the whole range but its two ends and NaT's bits.
+
+    The cases put those three values in themselves, so the draw must not hold
+    them: three more elements are drawn than needed and any of them dropped.
+
+    Args:
+        n: Element count.
+
+    Returns:
+        The array.
+    """
+    x = _argsort_unique("i64", n + 3)
+    return x[(x > _NAT + 1) & (x < _LATEST)][:n]
+
+
+def _time_values(n: int, layout: str) -> np.ndarray:
+    """Build the bits of one time case.
+
+    Args:
+        n: Element count.
+        layout: Which case, a key of ARGSORT_TIME_LAYOUTS.
+
+    Returns:
+        The times' int64 bits.
+    """
+    rng = np.random.default_rng(SEED + 2)
+    x = _time_distinct(n)
+    if layout == "distinct":
+        pass
+    elif layout == "NaT first":
+        x[0] = _NAT
+    elif layout == "NaT last":
+        x[-1] = _NAT
+    elif layout == "NaTs":
+        x[rng.choice(n, ARGSORT_NATS, replace=False)] = _NAT
+    elif layout in ("NaT beside the latest time", "the latest and earliest times"):
+        # The int64 maximum and minimum plus one are real times, after and
+        # before every other; the first is the binding's key for NaT.
+        place = rng.choice(n, 3, replace=False)
+        x[place[0]], x[place[1]] = _LATEST, _NAT + 1
+        if layout == "NaT beside the latest time":
+            x[place[2]] = _NAT
+    elif layout == "the latest time twice and NaT":
+        x[:3] = (_LATEST, _LATEST, _NAT)
+        x = rng.permutation(x)
+    elif layout == "all NaT":
+        x[:] = _NAT
+    elif layout == "sorted, NaT last":
+        x = np.sort(x)
+        x[-1] = _NAT
+    elif layout == "sorted, NaTs last":
+        x = np.sort(x)
+        x[-ARGSORT_NATS:] = _NAT
+    elif layout == "sorted, NaT first":
+        x = np.sort(x)
+        x[0] = _NAT
+    elif layout == "descending, NaT first":
+        x = np.sort(x)[::-1].copy()
+        x[0] = _NAT
+    elif layout == "descending, NaT last":
+        x = np.sort(x)[::-1].copy()
+        x[-1] = _NAT
+    return x
+
+
+# The cases of every time argsort, by label: whether the stable kinds and the
+# default kind are taken from ARGSORT_MIN_N elements. A NaT sorts last and
+# equals another NaT, so several are ties, and an array with ties is NumPy's
+# under the default kind. The int64 maximum is a time below NaT. In the order
+# of the times an array of int64 order with NaT first is one fall from sorted,
+# and so nearly in order and NumPy's, while one with NaT last is sorted.
+ARGSORT_TIME_LAYOUTS = {
+    "distinct": (True, True),
+    "NaT first": (True, True),
+    "NaT last": (True, True),
+    "NaTs": (True, False),
+    "NaT beside the latest time": (True, True),
+    "the latest and earliest times": (True, True),
+    "the latest time twice and NaT": (True, False),
+    "all NaT": (True, False),
+    "sorted, NaT last": (True, True),
+    "sorted, NaTs last": (True, False),
+    "sorted, NaT first": (False, False),
+    "descending, NaT first": (True, True),
+    "descending, NaT last": (False, False),
+}
+
+
+def _time_case(dtype: str, unit: str, n: int, layout: str, stable: bool) -> Case:
+    """Build one argsort case of times.
+
+    Args:
+        dtype: "datetime64" or "timedelta64".
+        unit: The unit, one of ARGSORT_TIME_UNITS.
+        n: Element count.
+        layout: A key of ARGSORT_TIME_LAYOUTS.
+        stable: The stable kind if true, else the default kind.
+
+    Returns:
+        The case.
+    """
+    taken = ARGSORT_TIME_LAYOUTS[layout][0 if stable else 1] and n >= ARGSORT_MIN_N
+    kernel = f"argsort_{'' if stable else 'default_'}{ARGSORT_TIME_TYPES[dtype]}"
+    text = "x.argsort(kind='stable')" if stable else "x.argsort()"
+    return Case("argsort", f"{text} {dtype}[{unit}] n={n} {layout}",
+                lambda: (_time_values(n, layout).view(f"{dtype}[{unit}]"),), _stable if stable else _default,
+                kernel if taken else None)
+
+
+def argsort_time_cases() -> Iterator[Case]:
+    """Yield the cases of `argsort` of datetime64 and timedelta64.
+
+    The int64 kernel takes them as it takes int64, on keys that put NaT last
+    (docs/sort-design.md, "Times"): the stable kinds, and the default kind
+    when no two times are equal, two NaTs among them. Every layout of
+    ARGSORT_TIME_LAYOUTS for every unit of both types, and at every size of
+    ARGSORT_TIME_SIZES for two units; then other spellings and layouts.
+    """
+    for dtype, name in ARGSORT_TIME_TYPES.items():
+        for unit in ARGSORT_TIME_UNITS:
+            for layout in ARGSORT_TIME_LAYOUTS:
+                for stable in (True, False):
+                    yield _time_case(dtype, unit, ARGSORT_TIME_N, layout, stable)
+        for unit in ARGSORT_TIME_SIZE_UNITS:
+            for n in ARGSORT_TIME_SIZES:
+                for layout in ARGSORT_TIME_LAYOUTS:
+                    for stable in (True, False):
+                        yield _time_case(dtype, unit, n, layout, stable)
+        n, time = ARGSORT_TIME_N, f"{dtype}[ns]"
+        stable_kernel, default_kernel = f"argsort_{name}", f"argsort_default_{name}"
+
+        def made(layout: str = "NaT beside the latest time", time: str = time) -> tuple:
+            """Build the case's array of times."""
+            return (_time_values(n, layout).view(time),)
+        for text, call, kernel in (
+            ("np.argsort(x, kind='mergesort')", lambda x: np.argsort(x, kind="mergesort"), stable_kernel),
+            ("x.argsort(stable=True)", lambda x: x.argsort(stable=True), stable_kernel),
+            ("np.argsort(x)", np.argsort, default_kernel),
+            ("np.argsort(x, kind='quicksort')", lambda x: np.argsort(x, kind="quicksort"), default_kernel),
+            ("x[::-1].argsort(kind='stable')", lambda x: x[::-1].argsort(kind="stable"), stable_kernel),
+            (f"x[::{ARGSORT_VIEW_STEP}].argsort()", lambda x: x[::ARGSORT_VIEW_STEP].argsort(), default_kernel),
+            ("x.argsort(kind='heapsort')", lambda x: x.argsort(kind="heapsort"), None),
+            ("x.argsort(kind='stable', descending=False)", lambda x: x.argsort(kind="stable", descending=False), None),
+            ("x.reshape(10, -1).argsort(kind='stable')", lambda x: x.reshape(10, -1).argsort(kind="stable"), None),
+            ("x.reshape(-1, 10).argsort()", lambda x: x.reshape(-1, 10).argsort(), None),
+            # None flattens, and is NumPy's as for every element type.
+            ("np.argsort(x, axis=None, kind='stable')", lambda x: np.argsort(x, axis=None, kind="stable"), None),
+            ("x.byteswap().view(swapped).argsort(kind='stable')",
+             lambda x: x.byteswap().view(x.dtype.newbyteorder()).argsort(kind="stable"), None),
+        ):
+            yield Case("argsort", f"{text} {time} n={n} NaT beside the latest time", made, call, kernel)
+
+
 def argsort_cases() -> Iterator[Case]:
     """Yield the cases of a stable `argsort`.
 
@@ -11560,9 +11734,7 @@ def argsort_cases() -> Iterator[Case]:
                    lambda n=n: (values("i64", n).astype(np.longlong),), _stable, "argsort_i64")
         yield Case("argsort", f"x.argsort(kind='stable') ulonglong n={n}",
                    lambda n=n: (values("u64", n).astype(np.ulonglong),), _stable, "argsort_u64")
-        # Times order like integers but for NaT, which sorts last: not the integer kernel's.
-        yield Case("argsort", f"x.argsort(kind='stable') datetime64 n={n}",
-                   lambda n=n: (values("i64", n).view("datetime64[ns]"),), _stable, None)
+    yield from argsort_time_cases()
     yield from sort_rows_cases("argsort")
 
 

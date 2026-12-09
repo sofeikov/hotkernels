@@ -131,6 +131,9 @@ const OTHER = T("another type", null);
 
 // Wording shared by several statements.
 const MASK_CLEAN = "every mask byte is 0 or 1 (the mask is read once to check)";
+// How the int64 argsort kernel serves times (sort_stable.c, "times"): NaT is
+// the int64 minimum and sorts last, which the time less one, wrapping, does.
+const TIME_HOW = "on each time less one, which turns NaT, sorted last, into the largest int64";
 // One-dimensional nonzero: nonzero_from_bool on ARM64, nonzero_bool on x86-64
 // until the first has a kernel there (docs/nonzero-from-design.md).
 const NONZERO_1D_HOW = "on ARM64; on x86-64 nonzero_bool, with each piece's indices offset after it";
@@ -723,8 +726,9 @@ const STATEMENTS = [
   },
   { // hook_method.c method_argsort; a strided view is copied element by element.
     family: SEARCH, code: "np.argsort(x, kind=\"stable\")", array: "x", anyLayout: true,
-    types: [T("float64", kernel("argsort_f64")), T("int64", kernel("argsort_i64")), T("uint64", kernel("argsort_u64")), OTHER],
-    typeText: "elements are float64, int64 or uint64",
+    types: [T("float64", kernel("argsort_f64")), T("int64", kernel("argsort_i64")), T("uint64", kernel("argsort_u64")),
+      T("datetime64", kernel("argsort_i64", TIME_HOW)), T("timedelta64", kernel("argsort_i64", TIME_HOW)), OTHER],
+    typeText: "elements are float64, int64, uint64, or datetime64 or timedelta64 of any unit",
     extra: { label: "Sort kind", options: [{ label: "kind=\"stable\"", ok: true }, { label: "kind=\"heapsort\"", ok: false }], check: "the sort is stable: kind is \"stable\" or \"mergesort\", or stable=True. The default kind is the statement np.argsort(x)" },
     path: [
       { hook: "method", via: "np.argsort(x, kind=...) is a Python function that calls x.argsort(kind=...).",
@@ -737,10 +741,12 @@ const STATEMENTS = [
     family: SEARCH, code: "np.argsort(x)", array: "x", anyLayout: true,
     types: [T("float64", kernel("argsort_f64", "the stable sort, whose order is the only one when no two elements are equal")),
       T("int64", kernel("argsort_i64", "the stable sort, whose order is the only one when no two elements are equal")),
-      T("uint64", kernel("argsort_u64", "the stable sort, whose order is the only one when no two elements are equal")), OTHER],
-    typeText: "elements are float64, int64 or uint64",
+      T("uint64", kernel("argsort_u64", "the stable sort, whose order is the only one when no two elements are equal")),
+      T("datetime64", kernel("argsort_i64", `the stable sort, ${TIME_HOW}`)),
+      T("timedelta64", kernel("argsort_i64", `the stable sort, ${TIME_HOW}`)), OTHER],
+    typeText: "elements are float64, int64, uint64, or datetime64 or timedelta64 of any unit",
     extra: { label: "Equal elements", options: [{ label: "none", ok: true }, { label: "two or more", ok: false }],
-      check: `no two elements are equal, -0.0 and 0.0 and any two NaNs counting as equal: ${TIE_SAMPLE.toLocaleString("en-US")} elements spread over x are looked at before the sort and the sorted order after it, and a tie found either way sends the call to NumPy, whose quicksort orders equal elements its own way` },
+      check: `no two elements are equal, -0.0 and 0.0, any two NaNs and any two NaTs counting as equal: ${TIE_SAMPLE.toLocaleString("en-US")} elements spread over x are looked at before the sort and the sorted order after it, and a tie found either way sends the call to NumPy, whose quicksort orders equal elements its own way` },
     path: [
       { hook: "method", via: "np.argsort(x) is a Python function that calls x.argsort(); pandas calls x.argsort(kind=\"quicksort\").",
         checks: (c) => common(c, { layout: "x is one-dimensional; it need not be contiguous: a view with a step is copied first",

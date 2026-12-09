@@ -55,6 +55,7 @@ const char *const hk_kernel_names[HK_KERNEL_COUNT] = {
     "nanargmax_f32", "nanargmax_f64", "mean_f64", "flatnonzero_bool", "ix_i64",
     "sum_i64", "cast_f64_f32", "cast_i16_i64",
     "argsort_default_f64", "argsort_default_i64", "argsort_default_u64",
+    "argsort_datetime", "argsort_timedelta", "argsort_default_datetime", "argsort_default_timedelta",
 };
 
 // Operation names, in the order of hk_operation.

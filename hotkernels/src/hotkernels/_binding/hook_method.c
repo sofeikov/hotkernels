@@ -2866,9 +2866,10 @@ static HK_NOINLINE argsort_kind argsort_arguments(PyObject *const *args, Py_ssiz
     HK_DECLINE(ARGSORT_OTHER);
 }
 
-// x.argsort(kind='stable') for a one-dimensional float64, int64 or uint64
-// array: the argsort kernels (sort_stable.c). np.argsort(x, kind=...) calls
-// the method, as do np.unique(x, return_index=True) and scikit-learn's
+// x.argsort(kind='stable') for a one-dimensional float64, int64, uint64,
+// datetime64 or timedelta64 array: the argsort kernels (sort_stable.c), for
+// the times the int64 one on keys that put NaT last (HK_KEYS_TIME).
+// np.argsort(x, kind=...) calls the method, as do np.unique(x, return_index=True) and scikit-learn's
 // ranking metrics.
 //
 // x.argsort() of the default kind, and kind='quicksort', which pandas
@@ -2903,11 +2904,14 @@ static HK_NOINLINE PyObject *try_argsort(PyObject *self, hk_sort_keys keys, PyOb
     const char *data = PyArray_BYTES(x);
     const npy_intp stride = PyArray_STRIDES(x)[0];
     const bool in_place = stride == (npy_intp)sizeof(uint64_t) && PyArray_ISALIGNED(x);
-    static const hk_kernel kernels[2][3] = {
-        {HK_ARGSORT_F64, HK_ARGSORT_I64, HK_ARGSORT_U64},
-        {HK_ARGSORT_DEFAULT_F64, HK_ARGSORT_DEFAULT_I64, HK_ARGSORT_DEFAULT_U64},
+    // The counter, by kind and keys; times are counted by their type, the
+    // last column for timedelta64.
+    static const hk_kernel kernels[2][HK_KEYS_TIME + 2] = {
+        {HK_ARGSORT_F64, HK_ARGSORT_I64, HK_ARGSORT_U64, HK_ARGSORT_DATETIME, HK_ARGSORT_TIMEDELTA},
+        {HK_ARGSORT_DEFAULT_F64, HK_ARGSORT_DEFAULT_I64, HK_ARGSORT_DEFAULT_U64, HK_ARGSORT_DEFAULT_DATETIME,
+         HK_ARGSORT_DEFAULT_TIMEDELTA},
     };
-    const hk_kernel kernel = kernels[watch_ties][keys];
+    const hk_kernel kernel = kernels[watch_ties][keys + (PyArray_TYPE(x) == NPY_TIMEDELTA)];
 
     uint64_t *memory = NULL;
     if (!in_place) {
@@ -2992,17 +2996,17 @@ static HK_NOINLINE PyObject *try_argsort_rows(PyObject *self, PyObject *const *a
 // The array's type is tested before the arguments are looked at. A call on
 // an element type without a kernel goes on uncounted; one on a type that has
 // a kernel and is not taken (a one-dimensional array of the default kind with
-// two equal elements, a wide matrix, a short or nearly sorted array) is
-// counted.
+// two equal elements, a wide matrix, any matrix of times, a short or nearly
+// sorted array) is counted. The short-row loops sort no times.
 static PyObject *method_argsort(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     if (hk_is_plain_array(self)) {
         PyArrayObject *x = (PyArrayObject *)self;
-        const hk_sort_keys keys = hk_sort_keys_of(PyArray_TYPE(x));
+        const hk_sort_keys keys = hk_argsort_keys_of(PyArray_TYPE(x));
         if (keys != HK_KEYS_NONE) {
             if (PyArray_NDIM(x) == 1 && PyArray_ISNOTSWAPPED(x)) {
                 PyObject *result = try_argsort(self, keys, args, nargs, kwnames);
                 if (result != NULL) return result;
-            } else if (PyArray_NDIM(x) == 2) {
+            } else if (PyArray_NDIM(x) == 2 && keys != HK_KEYS_TIME) {
                 PyObject *result = try_argsort_rows(self, args, nargs, kwnames);
                 if (result != NULL) return result;
             }

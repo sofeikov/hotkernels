@@ -223,6 +223,11 @@ PROBE_FACTOR = 3
 # elements, which a sort that is not stable would put in another order.
 PROBE_SORT_STEP = 617
 PROBE_SORT_TIES = 4
+# NaT, the bits of the int64 minimum, which NumPy sorts after every time.
+PROBE_NAT = np.iinfo(np.int64).min
+# The time types the int64 argsort kernel serves, as the names of their rows
+# end: datetime64 and timedelta64.
+TIME_ELEMENTS = ("datetime", "timedelta")
 # The NaNs of the float64 stable-sort probes, as bit patterns of float64:
 # NumPy's NaN, and a negative one with a payload. A stable sort keeps them in
 # their order, bits and all.
@@ -1656,6 +1661,28 @@ def _argsort_default(dtype: type) -> np.ndarray:
     return [np.argsort(x), x.argsort(kind="quicksort")]
 
 
+def _argsort_time(dtype: str, kind: str | None) -> np.ndarray:
+    """Probe the method hook: `np.argsort` of datetime64 or timedelta64 with NaT among the times.
+
+    NaT is the int64 minimum and NumPy sorts it last, so an argsort that took
+    the times for plain integers would put it first. For the stable kind the
+    values come in groups of PROBE_SORT_TIES equal elements and hold several
+    NaTs, whose order a sort that is not stable would change; for the default
+    kind no two are equal, and the one NaT sits among the largest times.
+
+    Args:
+        dtype: Element type of the probe array, with its unit.
+        kind: The `kind` passed: "stable", or None for the default kind.
+
+    Returns:
+        What the call returned.
+    """
+    ties = PROBE_SORT_TIES if kind == "stable" else 1
+    values = np.array([(PROBE_SORT_STEP * i % PROBE_N) // ties for i in range(PROBE_N)], np.int64)
+    values[values == values.max()] = PROBE_NAT
+    return np.argsort(values.view(dtype), kind=kind)
+
+
 def _stable_sort_values(dtype: type) -> np.ndarray:
     """Return the array the stable sort and lexsort probes sort: the argsort probe's values, with ties.
 
@@ -2099,6 +2126,10 @@ HOOKS: tuple[Hook, ...] = (
         Probe("argsort_default_f64", partial(_argsort_default, np.float64)),
         Probe("argsort_default_i64", partial(_argsort_default, np.int64)),
         Probe("argsort_default_u64", partial(_argsort_default, np.uint64)),
+        *(Probe(f"argsort_{elements}", partial(_argsort_time, f"{elements}64[s]", "stable"))
+          for elements in TIME_ELEMENTS),
+        *(Probe(f"argsort_default_{elements}", partial(_argsort_time, f"{elements}64[ns]", None))
+          for elements in TIME_ELEMENTS),
         Probe("argsort_rows_f64", partial(_argsort_rows, np.float64)),
         Probe("argsort_rows_i64", partial(_argsort_rows, np.int64)),
     )),
@@ -2327,6 +2358,15 @@ KERNELS: tuple[KernelInfo, ...] = (
     *(KernelInfo(f"argsort_default_{suffix}", "np.argsort", elements, "argsort", ("method.argsort",),
                  served_by=f"argsort_{suffix}")
       for suffix, elements in (("f64", "float64"), ("i64", "int64"), ("u64", "uint64"))),
+    # datetime64 and timedelta64 of any unit, NaT included, by the int64
+    # kernel on keys that put NaT last: the stable kinds, and the default
+    # kind without ties.
+    *(KernelInfo(f"argsort_{elements}", "np.argsort, stable", f"{elements}64", "argsort", ("method.argsort",),
+                 served_by="argsort_i64")
+      for elements in TIME_ELEMENTS),
+    *(KernelInfo(f"argsort_default_{elements}", "np.argsort", f"{elements}64", "argsort", ("method.argsort",),
+                 served_by="argsort_i64")
+      for elements in TIME_ELEMENTS),
     KernelInfo("lexsort_f64", "np.lexsort", "float64", "lexsort", ("slot.argsort.f64",), served_by="argsort_f64"),
     KernelInfo("lexsort_i64", "np.lexsort", "int64", "lexsort", ("slot.argsort.i64", "slot.argsort.longlong"),
                served_by="argsort_i64"),
