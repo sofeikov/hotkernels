@@ -2462,6 +2462,40 @@ static PyObject *method_reduceat(PyObject *self, PyObject *const *args, Py_ssize
 // (48 KiB on the x86-64 performance cores), as for np.sum on a mask.
 #define ANY_ROWS_BLOCK 16384
 
+// Which matrices have rows long enough that NumPy answers m.any(axis=1)
+// faster, by architecture (issue 458). NumPy's reduction stops at a row's
+// first True, so on long rows that hold one it reads little of the matrix;
+// the binding reads every byte for values other than 0 and 1 before the
+// kernel's own early exit, and on a large matrix that read costs more than
+// NumPy's cost per row saves.
+#if defined(__aarch64__)
+// Measured on an Apple M1 Pro with `m.any(axis=1)` on matrices of 3% True,
+// 50% True and all False, widths 64 to 32,768, 16,384 to 67,108,864
+// elements, best of nine alternating batches (load average 5 to 10). Up to
+// ANY_ROWS_ANY_WIDTH_MAX_N elements every width was faster than NumPy: 1.34x
+// for one row of 32,768, 1.45x for rows of 16,384. Above it rows of
+// ANY_ROWS_MAX_COLS or fewer that hold a True were 1.09x or more faster at
+// every size up to 67,108,864 elements; rows of 384 were 0.90x to 0.94x at
+// 16,777,216 with 3% True, rows of 448 0.95x at 4,194,304, rows of 512 0.79x
+// to 0.94x from 262,144, and rows of 4,096 0.90x from 65,536.
+#define ANY_ROWS_ANY_WIDTH_MAX_N 32768
+#define ANY_ROWS_MAX_COLS 320
+#endif
+
+// True when m.any(axis=1) on a matrix of `rows` rows of `cols` elements, cols
+// at least 1, is one NumPy answers faster: above ANY_ROWS_ANY_WIDTH_MAX_N
+// elements, rows longer than ANY_ROWS_MAX_COLS. On x86-64 no call is: the
+// same measurement has not been made there (issue 167).
+static bool any_rows_too_long(npy_intp rows, npy_intp cols) {
+#if defined(__aarch64__)
+    return cols > ANY_ROWS_MAX_COLS && rows * cols > ANY_ROWS_ANY_WIDTH_MAX_N;
+#else
+    (void)rows;
+    (void)cols;
+    return false;
+#endif
+}
+
 // out[r] = whether row r of the `rows` rows of `cols` bytes at `m` holds a
 // non-zero byte, block by block: each block's bytes are checked for values
 // other than 0 and 1 (hk_mask_is_clean) just before the kernel reads them
@@ -2499,7 +2533,10 @@ static HK_TARGET_KERNEL_LEVEL bool any_rows_blocks(const uint8_t *m, bool *out, 
 // as NumPy's is. The kernel needs C order and at least one column; with zero
 // columns NumPy's answer is all False and the call is NumPy's. Zero rows are
 // taken: the kernel writes nothing. The new array cannot overlap the mask,
-// which the kernel requires.
+// which the kernel requires. On ARM64 a matrix of more than 32,768 elements
+// in rows longer than 320 is NumPy's before anything is read
+// (any_rows_too_long): NumPy, stopping at each row's first True, answers it
+// faster.
 //
 // Every byte is checked to be 0 or 1 before the kernel reads it. NumPy takes
 // any non-zero byte as True, and on one of the kernel's paths (fewer than 32
@@ -2516,7 +2553,7 @@ HK_NOINLINE PyObject *hk_try_any_rows(PyObject *mask) {
     if (!PyArray_IS_C_CONTIGUOUS(m)) HK_DECLINE(NULL);
     npy_intp rows = PyArray_DIM(m, 0);
     const npy_intp cols = PyArray_DIM(m, 1);
-    if (cols < 1) HK_DECLINE(NULL);
+    if (cols < 1 || any_rows_too_long(rows, cols)) HK_DECLINE(NULL);
     PyObject *result = PyArray_SimpleNew(1, &rows, NPY_BOOL);
     if (result == NULL) {
         PyErr_Clear();
