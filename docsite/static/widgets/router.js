@@ -41,7 +41,8 @@ const archLimit = (prefix, max, rest) => ({
 // side of both.
 const ARGSORT_MIN_N = { arm: 128, x86: 256 };
 // Fewest elements an argsort of the default kind is taken at
-// (ARGSORT_DEFAULT_MIN_N in hook_method.c), and how many elements the test
+// (ARGSORT_DEFAULT_MIN_N in hook_method.c; on x86-64 none is taken, and its
+// value there is unused), and how many elements the test
 // for ties looks at before the sort (HK_TIE_SAMPLE in binding.h).
 const ARGSORT_DEFAULT_MIN_N = { arm: 128, x86: 256 };
 const TIE_SAMPLE = 1024;
@@ -72,23 +73,24 @@ const CLIP_IN_PLACE_MAX_BYTES = 2097152;
 const CLIP_IN_PLACE_MAX_N = { float64: 262144, float32: 524288 };
 // The two array sizes the reader can choose between.
 const SIZES = [16, 1048576];
-// On Apple Silicon the reduceat hook leaves long runs of a large array to
-// NumPy, which answers them faster: above REDUCEAT_ANY_RUN_MAX_N elements,
-// runs averaging more than REDUCEAT_MAX_MEAN_RUN (hook_method.c,
-// reduceat_runs_too_long). x86-64 takes every run length.
-const REDUCEAT_ANY_RUN_MAX_N = 2048;
-const REDUCEAT_MAX_MEAN_RUN = 96;
-// The reduceat statements' extra question: how long the runs are, and on which machine.
+// The reduceat hook leaves long runs of a large array to NumPy, which
+// answers them faster: above REDUCEAT_ANY_RUN_MAX_N elements, runs averaging
+// more than REDUCEAT_MAX_MEAN_RUN (hook_method.c, reduceat_runs_too_long).
+// Both differ by architecture; the figure's two sizes, 16 and 1,048,576
+// elements, fall on the same side of both.
+const REDUCEAT_ANY_RUN_MAX_N = { arm: 2048, x86: 4096 };
+const REDUCEAT_MAX_MEAN_RUN = { arm: 96, x86: 128 };
+// The reduceat statements' extra question: how long the runs are.
 const REDUCEAT_RUNS = { label: "Runs", options: [
   { label: "16 elements", ok: true },
-  { label: "4,096 elements, Apple Silicon", ok: true, long: true, arm: true },
-  { label: "4,096 elements, x86-64", ok: true, long: true },
+  { label: "4,096 elements", ok: true, long: true },
 ] };
 
 // The reduceat hook's check of the run length, which the array's size decides with the runs.
 function reduceatRunCheck(c) {
-  const declined = Boolean(c.extra.long && c.extra.arm) && c.n > REDUCEAT_ANY_RUN_MAX_N;
-  return check(`on Apple Silicon, x has at most ${REDUCEAT_ANY_RUN_MAX_N.toLocaleString("en-US")} elements or its runs average at most ${REDUCEAT_MAX_MEAN_RUN} (len(x) // len(starts)): longer runs of a larger array NumPy answers faster, since the array is read twice here`, !declined);
+  const declined = Boolean(c.extra.long) && c.n > Math.min(REDUCEAT_ANY_RUN_MAX_N.arm, REDUCEAT_ANY_RUN_MAX_N.x86);
+  const n = REDUCEAT_ANY_RUN_MAX_N, run = REDUCEAT_MAX_MEAN_RUN;
+  return check(`x has at most ${n.arm.toLocaleString("en-US")} elements or its runs average at most ${run.arm} on Apple Silicon, at most ${n.x86.toLocaleString("en-US")} elements or runs of at most ${run.x86} on x86-64 (len(x) // len(starts)): longer runs of a larger array NumPy answers faster, since the array is read twice here`, !declined);
 }
 
 // On Apple Silicon the any hooks leave m.any(axis=1) on a large matrix of
@@ -142,6 +144,9 @@ const OTHER = T("another type", null);
 
 // Wording shared by several statements.
 const MASK_CLEAN = "every mask byte is 0 or 1 (the mask is read once to check)";
+// How the int64 argsort kernel serves times (sort_stable.c, "times"): NaT is
+// the int64 minimum and sorts last, which the keys the kernel is given do.
+const TIME_HOW = "on keys that keep the times' order and put NaT after the latest of them";
 // One-dimensional nonzero: nonzero_from_bool on ARM64, nonzero_bool on x86-64
 // until the first has a kernel there (docs/nonzero-from-design.md).
 const NONZERO_1D_HOW = "on ARM64; on x86-64 nonzero_bool, with each piece's indices offset after it";
@@ -734,8 +739,9 @@ const STATEMENTS = [
   },
   { // hook_method.c method_argsort; a strided view is copied element by element.
     family: SEARCH, code: "np.argsort(x, kind=\"stable\")", array: "x", anyLayout: true,
-    types: [T("float64", kernel("argsort_f64")), T("int64", kernel("argsort_i64")), T("uint64", kernel("argsort_u64")), OTHER],
-    typeText: "elements are float64, int64 or uint64",
+    types: [T("float64", kernel("argsort_f64")), T("int64", kernel("argsort_i64")), T("uint64", kernel("argsort_u64")),
+      T("datetime64", kernel("argsort_i64", TIME_HOW)), T("timedelta64", kernel("argsort_i64", TIME_HOW)), OTHER],
+    typeText: "elements are float64, int64, uint64, or datetime64 or timedelta64 of any unit",
     extra: { label: "Sort kind", options: [{ label: "kind=\"stable\"", ok: true }, { label: "kind=\"heapsort\"", ok: false }], check: "the sort is stable: kind is \"stable\" or \"mergesort\", or stable=True. The default kind is the statement np.argsort(x)" },
     path: [
       { hook: "method", via: "np.argsort(x, kind=...) is a Python function that calls x.argsort(kind=...).",
@@ -748,16 +754,22 @@ const STATEMENTS = [
     family: SEARCH, code: "np.argsort(x)", array: "x", anyLayout: true,
     types: [T("float64", kernel("argsort_f64", "the stable sort, whose order is the only one when no two elements are equal")),
       T("int64", kernel("argsort_i64", "the stable sort, whose order is the only one when no two elements are equal")),
-      T("uint64", kernel("argsort_u64", "the stable sort, whose order is the only one when no two elements are equal")), OTHER],
-    typeText: "elements are float64, int64 or uint64",
-    extra: { label: "Equal elements", options: [{ label: "none", ok: true }, { label: "two or more", ok: false }],
-      check: `no two elements are equal, -0.0 and 0.0 and any two NaNs counting as equal: ${TIE_SAMPLE.toLocaleString("en-US")} elements spread over x are looked at before the sort and the sorted order after it, and a tie found either way sends the call to NumPy, whose quicksort orders equal elements its own way` },
+      T("uint64", kernel("argsort_u64", "the stable sort, whose order is the only one when no two elements are equal")),
+      T("datetime64", kernel("argsort_i64", `the stable sort, ${TIME_HOW}`)),
+      T("timedelta64", kernel("argsort_i64", `the stable sort, ${TIME_HOW}`)), OTHER],
+    typeText: "elements are float64, int64, uint64, or datetime64 or timedelta64 of any unit",
+    // On x86-64 every call of the default kind is NumPy's (argsort_default_taken).
+    extra: { label: "Equal elements", options: [{ label: "none, Apple Silicon", ok: true }, { label: "none, x86-64", ok: false },
+      { label: "two or more", ok: false }],
+      check: `the machine is Apple Silicon: on x86-64 NumPy's own vectorised sort is faster, and every call of the default kind is NumPy's. And no two elements are equal, -0.0 and 0.0, any two NaNs and any two NaTs counting as equal: ${TIE_SAMPLE.toLocaleString("en-US")} elements spread over x are looked at before the sort and the sorted order after it, and a tie found either way sends the call to NumPy, whose quicksort orders equal elements its own way` },
     path: [
       { hook: "method", via: "np.argsort(x) is a Python function that calls x.argsort(); pandas calls x.argsort(kind=\"quicksort\").",
         checks: (c) => common(c, { layout: "x is one-dimensional; it need not be contiguous: a view with a step is copied first",
-          size: archMin(ARGSORT_DEFAULT_MIN_N),
+          // Taken on Apple Silicon only, so only its bound there is stated.
+          size: { text: `at least ${ARGSORT_DEFAULT_MIN_N.arm.toLocaleString("en-US")} elements`,
+            ok: (n) => n >= ARGSORT_DEFAULT_MIN_N.arm },
           given: ["kind left out, None or \"quicksort\", or stable=False; no order or descending; axis left out, 0 or -1",
-            `the memory it borrows, 32 bytes an element, can be had; an array already sorted is answered without sorting, and one nearly in order is NumPy's, except on Apple Silicon from ${ARGSORT_DEFAULT_SPREAD_MIN_N.toLocaleString("en-US")} elements when some of its stray elements belong far from where they are: NumPy's quicksort is slow on those`] }) },
+            `the memory it borrows, 32 bytes an element, can be had; an array already sorted is answered without sorting, and one nearly in order is NumPy's, except from ${ARGSORT_DEFAULT_SPREAD_MIN_N.toLocaleString("en-US")} elements when some of its stray elements belong far from where they are: NumPy's quicksort is slow on those`] }) },
     ],
   },
   { // hook_function.c call_sort, hook_method.c method_sort; the sort itself in sort_stable.c.

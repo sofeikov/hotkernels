@@ -2,7 +2,7 @@
 
 This answers [issue 207](https://github.com/sofeikov/hotkernels/issues/207) with the first of its options, which the maintainer chose: serve `np.argsort(x)` of the default kind by the stable `argsort` kernels, verify that no two elements were equal, and give the call to NumPy if two were. It was written with the code, in the same pull request; [What changed in the building](#what-changed-in-the-building) says where the building departed from the first plan. It decides nothing about [issue 272](https://github.com/sofeikov/hotkernels/issues/272), the policy for results NumPy does not pin down: what this serves is NumPy's answer bit for bit, by construction.
 
-Every figure is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5 while other work ran on the machine (load averages are given with each table), so the ratios are what to read. x86-64 was not measured: [Other platforms](#other-platforms).
+Every figure is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5 while other work ran on the machine (load averages are given with each table), so the ratios are what to read, except in [Other platforms](#other-platforms): on x86-64 the call is left to NumPy, which sorts it faster there.
 
 ## Summary
 
@@ -11,7 +11,8 @@ Every figure is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5 while othe
 - **Ties are looked for twice.** Before the sort, 1,024 elements spread over the array are hashed into a small table, which finds a repeat in data of few values for about a microsecond. After the sort, each element of the sorted order is compared with the next, where equal elements lie side by side. A tie found either way sends the call to NumPy.
 - **What it gives,** from Python, each call on another array: 1.7x to 4.1x faster than NumPy at 256 elements, 4.8x to 12x at 4,096 and 7.2x to 7.7x at a million (92 ms to 12.6 ms for float64). The test after the sort costs a fifth to a third of the sort at a million elements; without it the gain there would be 8.9x to 9.7x.
 - **What a tie costs.** Data of few values is found by the sample and runs level with NumPy, within 8%. Ties the sample misses, such as one late tie among unique keys or every value held twice in a large array, pay the stable sort and the test before NumPy sorts: 10% to 21% slower than NumPy.
-- **Spellings taken:** `x.argsort()` and `np.argsort(x)` with no `kind` or `kind=None`, with `stable` absent, None or False; and `kind="quicksort"`, the name pandas passes, with `stable` absent or None. The same element types, layouts and limit as the stable kinds: one-dimensional float64, int64 or uint64, any step, from 128 elements on ARM64 and 256 on x86-64. `report()` counts them on rows of their own, `np.argsort` for each of float64, int64 and uint64, served by the `argsort` kernels.
+- **On x86-64 the call stays NumPy's.** There NumPy sorts with x86-simd-sort, which is faster than the kernel on float64 at every size, and a tie found after the sort costs up to twice NumPy's time; see [Other platforms](#other-platforms).
+- **Spellings taken:** `x.argsort()` and `np.argsort(x)` with no `kind` or `kind=None`, with `stable` absent, None or False; and `kind="quicksort"`, the name pandas passes, with `stable` absent or None. The same element types, layouts and limit as the stable kinds: one-dimensional float64, int64 or uint64, any step, from 128 elements (the stable kinds' limit on ARM64, [sort-design.md](sort-design.md#the-limit-on-a-pool)), and since [issue 465](https://github.com/sofeikov/hotkernels/issues/465) datetime64 and timedelta64, two NaTs counting as a tie ([sort-design.md](sort-design.md#times-datetime64-and-timedelta64)). `report()` counts them on rows of their own, `np.argsort` for each of float64, int64 and uint64, served by the `argsort` kernels.
 
 ## Why the answer is NumPy's
 
@@ -74,13 +75,13 @@ The kernel's time hardly depends on the shape: about 12 ms at a million float64 
 
 So the two kinds of array are told apart by one question: **does an element outside the long run belong past the run's middle element?** That is, an element before the run that sorts after the middle one, or one after the run that sorts before it (the other way round for a descending run). The look at order already finds the long run ([sort-design.md](sort-design.md#input-that-is-already-in-order)); it now returns where the run starts and ends, and one pass over the elements outside it, at most one in 32, answers the question without a branch on their values. An array found nearly in order by its few falls, with no long run, has no elements outside a run and is never spread: such an array is NumPy's at every size, which the rows of swapped pairs support.
 
-**The rule.** On ARM64 an array nearly in order whose stray elements are spread, of at least 4,096 elements (`ARGSORT_DEFAULT_SPREAD_MIN_N` in `hook_method.c`), goes to the kernel, with the tests for ties as any other: the sample before the sort and the sorted order after it. Below 4,096 the float64 shapes are 0.83x to 0.88x at 1,024 elements, and the kernel loses there; the integer shapes would gain from 1,024 but the limit is one for all three types. Arrays nearly in order whose stray elements are not spread stay NumPy's at every size, though on int64 the kernel is 1.10x to 1.34x faster from 65,536 elements: float64 and uint64 of the same shapes lose at every size, and a rule for one type and one range was not worth its cases.
+**The rule.** On ARM64 an array nearly in order whose stray elements are spread, of at least 4,096 elements (`ARGSORT_DEFAULT_SPREAD_MIN_N` in `hook_method.c`), goes to the kernel, with the tests for ties as any other: the sample before the sort and the sorted order after it. Below 4,096 the float64 shapes are 0.83x to 0.88x at 1,024 elements, and the kernel loses there; the integer shapes would gain from 1,024 but the limit is one for all three types. Arrays nearly in order whose stray elements are not spread stay NumPy's at every size, though on int64 the kernel is 1.10x to 1.34x faster from 65,536 elements: float64 and uint64 of the same shapes lose at every size, and a rule for one type and one range was not worth its cases. `datetime64` and `timedelta64`, served by the int64 kernel since [issue 465](https://github.com/sofeikov/hotkernels/issues/465), follow the same rule: their look at order and the pass over the stray elements compare the times' keys, NaT last; they were not timed apart from int64, whose figures NumPy's times follow ([sort-design.md](sort-design.md#the-limit)). On x86-64 the default kind is NumPy's at every size, so the rule never applies there.
 
 **What the arrays left to NumPy pay.** The sample, the look at order and now the pass over the elements outside the run, at most one in 32, before NumPy sorts. On the sorted float64 whose last hundredth is shuffled among itself, a pool, alternating rounds at a load average of about 50: 24.1 µs against NumPy's 21.9 µs at 4,096 elements (10% slower, about a microsecond of it the sample) and 8.92 ms against 8.81 ms at a million (1.2%).
 
-The stable kinds are unchanged: NumPy's timsort is quick on every array nearly in order. x86-64 is unchanged too (`ARGSORT_DEFAULT_SPREAD_MIN_N` is the largest `npy_intp` there): NumPy's default kind of 64-bit keys there is a vector sort, which was not measured on such arrays.
+The stable kinds are unchanged: NumPy's timsort is quick on every array nearly in order. x86-64 is unchanged too: the default kind is NumPy's there at every size ([Other platforms](#other-platforms)), and `ARGSORT_DEFAULT_SPREAD_MIN_N` is the largest `npy_intp`.
 
-`delivery check` has cases for it (`_argsort_spread_cases` in `delivery/cases.py`): sorted and descending arrays of 4,095, 4,096 and 100,003 elements with a stretch of strays at the start or the end, drawn from the whole range, or holding one element just past the run's middle or just short of it, for each element type, each expecting the kernel only when the strays are far and the array has 4,096 elements or more on ARM64. `delivery time` times the spread shape among the calls taken, "float64, nearly sorted, the last hundredth random", and the local one among the calls left to NumPy, "the last hundredth shuffled".
+`delivery check` has cases for it (`_argsort_spread_cases` in `delivery/cases.py`): sorted and descending arrays of 4,095, 4,096 and 100,003 elements with a stretch of strays at the start or the end, drawn from the whole range, or holding one element just past the run's middle or just short of it, for each element type and for `datetime64` and `timedelta64` in nanoseconds and seconds, whose look compares the times' keys ([sort-design.md](sort-design.md#times-datetime64-and-timedelta64)), each expecting the kernel only when the strays are far and the array has 4,096 elements or more on ARM64. `delivery time` times the spread shape among the calls taken, "float64, nearly sorted, the last hundredth random", and the local one among the calls left to NumPy, "the last hundredth shuffled".
 
 ### Which test, measured
 
@@ -100,7 +101,7 @@ The sample costs about a microsecond and saves the sort's time on every array of
 
 ## The limit
 
-`ARGSORT_DEFAULT_MIN_N` is 128 on ARM64 and 256 on x86-64, as for the stable kinds. It was 256 when this was built; measured again with the code as built, on a pool of 1,024 arrays ([pool-timing-design.md](pool-timing-design.md)), the kernel is 1.16x to 1.17x faster than NumPy at 128 elements and level at 96 (0.96x to 0.98x), so ARM64 takes the default kind from 128, with the stable kinds ([sort-design.md](sort-design.md#the-limit-on-a-pool) has the table). The first measurement, with the limit lowered to 16, each call on another array, with the first, probing sample (load average 44 to 87):
+`ARGSORT_DEFAULT_MIN_N` is 128 on ARM64, as for the stable kinds; on x86-64, where the default kind is never taken, it keeps the 256 it had. It was 256 when this was built; measured again with the code as built, on a pool of 1,024 arrays ([pool-timing-design.md](pool-timing-design.md)), the kernel is 1.16x to 1.17x faster than NumPy at 128 elements and level at 96 (0.96x to 0.98x), so ARM64 takes the default kind from 128, with the stable kinds ([sort-design.md](sort-design.md#the-limit-on-a-pool) has the table). The first measurement, with the limit lowered to 16, each call on another array, with the first, probing sample (load average 44 to 87):
 
 | Data | 64 | 96 | 128 | 192 | 256 | 512 |
 |---|---|---|---|---|---|---|
@@ -113,7 +114,28 @@ The sample costs about a microsecond and saves the sort's time on every array of
 
 ## Other platforms
 
-On x86-64 NumPy 2 hands 64-bit argsorts of the default kind to x86-simd-sort, with AVX-512 or AVX2, whose sorting networks order equal keys in their own way, unlike ARM64's introsort. That changes nothing here: a call with a tie is NumPy's on every platform, and without one every correct sort agrees. The code is the same C, built and checked there by continuous integration. It has not been timed on x86-64, where NumPy's vector sort is much faster than ARM64's introsort, so the gain will be smaller and the limit may need to be higher.
+On x86-64 NumPy 2 hands 64-bit argsorts of the default kind to x86-simd-sort, with AVX-512 or AVX2, whose sorting networks order equal keys in their own way, unlike ARM64's introsort. The answer would be exact there too: a call with a tie is NumPy's, and without one every correct sort agrees. But the speed is not there, and **on x86-64 the binding leaves every argsort of the default kind to NumPy**, once it has read the arguments and before it reads the array (`argsort_default_taken` in `hook_method.c`; `hotkernels.profile()` reports the decline). `report()` shows the three rows as ARM64 only.
+
+Measured after the building, from Python on an Intel Core i5-14600KF with NumPy's AVX2 sort, each call on another array as in [Measured](#measured), the minimum of nine rounds, on a quiet machine (load average under 1), NumPy's time divided by the binding's:
+
+| Data | 256 | 1,024 | 4,096 | 65,536 | 1,048,576 |
+|---|---|---|---|---|---|
+| float64, normal | 0.49x | 0.71x | 0.87x | 0.94x | 0.80x (21.1 ms to 26.2 ms) |
+| int64, unique ids from 0 | 1.50x | 2.67x | 4.01x | 1.93x | 1.32x |
+| int64, the whole range | 0.63x | 1.22x | 1.57x | 1.54x | 1.10x |
+| uint64, the whole range | 0.67x | 1.38x | 1.74x | 1.72x | 1.18x |
+| float64, already sorted | 0.88x | 0.62x | 0.85x | 1.08x | 1.08x |
+| int64, ten values: NumPy's, found by the sample | 0.90x | 0.91x | 0.91x | 0.96x | 0.98x |
+| int64, each value twice: NumPy's | 0.90x | 0.92x | 0.98x | 1.00x | 0.61x (25.2 ms to 41.3 ms) |
+| uint64, each value twice: NumPy's | 0.91x | 0.92x | 0.98x | 1.00x | 0.63x |
+| int64, one late tie: NumPy's, found after the sort | 0.90x | 0.90x | 0.81x | 0.67x | 0.58x |
+| float64, one late tie: NumPy's, found after the sort | 0.64x | 0.74x | 0.47x | 0.49x | 0.45x (21.4 ms to 47.4 ms) |
+
+- **float64 is slower than NumPy at every size.** x86-simd-sort sorts a million float64 in 21 ms, where ARM64's introsort takes 92 ms; the radix sort and its tests take 26 ms.
+- **int64 and uint64 gain from 1,024 elements, but no size range is safe.** A tie is only known after the sort, so the array that holds one pays the kernel's sort on top of NumPy's: 0.58x to 0.67x at a million elements, 0.81x at 4,096. Even the sample's microsecond costs a tenth at 256 elements. The rule for the hook is that no call is slower than NumPy, and nothing about the array before the sort tells the gaining calls from the losing ones.
+- **What would change it.** A faster radix sort on x86-64 would not remove the cost of a tie found late. An exact stable sort faster than x86-simd-sort's argsort, or a test for ties cheaper than the sort, would. Until then the stable kinds, which NumPy sorts by timsort on x86-64 too, are where the kernels gain there.
+
+With the call left to NumPy, `uv run delivery time --only argsort` on the same machine has every statement of the default kind within 2% of NumPy: +0.1% for float64 at 4,096 and 1,048,576 elements (39.2 µs, 20.8 ms), where the kernel had been 0.80x at a million, and +1.2% to +1.9% at 16, the hook's reading of the arguments.
 
 ## Measured
 
@@ -158,13 +180,12 @@ At 16 elements every statement is NumPy's and within 2% of it. The 7% on ten val
 | A sample whose table probes for a free slot, and which proves an array of up to 1,024 elements free of ties so that the test after the sort can be skipped | A table without branches that keeps the last key per slot, and the test after the sort on every sorted call | The probing table cost 5 µs to 7 µs at 2,048 random keys, its branches mispredicted; the branch-free one costs a microsecond but can miss a tie, so it can no longer prove there is none |
 | The look at order, then the sample | The sample, then the look | On data of few values the look costs more than the sample; the sample first made tied arrays of 256 elements 6% slower than NumPy instead of 12%. Already sorted arrays pay the sample first, about a microsecond |
 | The limit measured on one array, as `delivery time` measures | Measured on a pool of arrays | See [The limit](#the-limit) |
+| The same calls taken on x86-64, the limit perhaps higher | None taken on x86-64 | Measured after the building: NumPy's vector sort is faster on float64 at every size, and ties cost up to 0.45x. See [Other platforms](#other-platforms) |
 | Every array nearly in order left to NumPy | On ARM64, from 4,096 elements, one whose stray elements belong past the middle of its long run goes to the kernel ([issue 466](https://github.com/sofeikov/hotkernels/issues/466)) | NumPy's quicksort is slow on those, 1.4x to 2.6x slower than the kernel; see [Input nearly in order](#input-nearly-in-order) |
 
 ## Not done
 
-- **`datetime64` and `timedelta64`.** pandas' `sort_values` on times sorts `datetime64`, which none of the stable kernels take, because NaT sorts last where the integer kernel would put it first ([issue 465](https://github.com/sofeikov/hotkernels/issues/465)).
 - **Nearly sorted int64 whose stray elements belong near where they are,** where the kernel is 1.10x to 1.34x faster from 65,536 elements: see [Input nearly in order](#input-nearly-in-order).
-- **x86-64 timings.** See [Other platforms](#other-platforms).
 
 ## Documents that change
 

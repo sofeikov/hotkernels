@@ -2,7 +2,8 @@
 // kernels: np.argsort(x, kind='stable'), np.sort(x, kind='stable') and its
 // in-place form x.sort(kind='stable'), and each key of np.lexsort; and
 // np.argsort(x) of the default kind where no two elements are equal, the
-// test for which is here too ("ties" below). Not a hook
+// test for which is here too ("ties" below); both argsorts for datetime64
+// and timedelta64 as well ("times" below). Not a hook
 // of its own: the work that the method hooks of argsort and sort
 // (hook_method.c), the function hook of np.sort (hook_function.c) and the
 // type-slot hooks of argsort (hook_slot.c) share. See docs/sort-design.md.
@@ -214,6 +215,55 @@ STABLE_SPREAD_TEST(stable_spread_f64, double, STABLE_LESS_FLOAT)
 STABLE_SPREAD_TEST(stable_spread_i64, int64_t, STABLE_LESS_INT)
 STABLE_SPREAD_TEST(stable_spread_u64, uint64_t, STABLE_LESS_INT)
 
+// ------------------------------------------------------------------ times
+
+// datetime64 and timedelta64 are int64 in their bits, and order like them
+// but for NaT, the int64 minimum, which NumPy sorts after every time and
+// holds equal to another NaT. One less, wrapping, is a key in which they
+// order as NumPy orders them: NaT becomes the int64 maximum, and every other
+// value, from the minimum plus one up, keeps its place below it. The map is
+// one to one, so keys are equal exactly when the times are, and the tests
+// for ties may compare either. See docs/sort-design.md, "Times".
+#define TIME_KEY(a) ((int64_t)((uint64_t)(a) - 1u))
+#define STABLE_FALLS_TIME(a, b) (TIME_KEY(b) < TIME_KEY(a))
+#define STABLE_RISES_TIME(a, b) (TIME_KEY(b) >= TIME_KEY(a))
+#define STABLE_NOT_BELOW_TIME(a, b) (TIME_KEY(b) >= TIME_KEY(a))
+#define STABLE_BELOW_TIME(a, b) (TIME_KEY(b) < TIME_KEY(a))
+
+// The look at order of times, on the elements as they lie, in the keys' order.
+STABLE_ORDER_TEST(stable_next_fall_time, stable_ascending_time, int64_t, STABLE_FALLS_TIME, STABLE_NOT_BELOW_TIME)
+STABLE_ORDER_TEST(stable_next_rise_time, stable_descending_time, int64_t, STABLE_RISES_TIME, STABLE_BELOW_TIME)
+
+// Turn the `n` times at `x` into the keys the int64 kernel sorts, in place.
+// The kernel sorts only the bits in which the keys differ, and NaT's key,
+// the int64 maximum, differs from a column of times in all 64: one NaT among
+// a million timedelta64[s] made the sort take three times as long. So a NaT
+// is given the key one above the largest time's instead, which is above
+// every time's and keeps the window of the times. The keys are still one to
+// one with the times of the array, so equal keys are equal times. Two passes
+// when there is a NaT, one otherwise; neither has a branch per element.
+static void time_keys(uint64_t *x, npy_intp n) {
+    int64_t top = INT64_MIN;
+    npy_intp nats = 0;
+    for (npy_intp i = 0; i < n; i++) {
+        const int64_t key = TIME_KEY(x[i]);
+        const bool nat = key == INT64_MAX;
+        x[i] = (uint64_t)key;
+        nats += nat;
+        top = !nat && key > top ? key : top;
+    }
+    if (nats == 0) return;
+    // The largest time's key is at most INT64_MAX - 1, so this does not wrap.
+    // With every element NaT, `top` is the minimum and the keys all equal.
+    const uint64_t nat_key = (uint64_t)top + 1u;
+    for (npy_intp i = 0; i < n; i++) x[i] = x[i] == (uint64_t)INT64_MAX ? nat_key : x[i];
+}
+
+// NumPy's order of two times: `a` sorts before `b` when its key is lower.
+#define STABLE_LESS_TIME(a, b) (TIME_KEY(a) < TIME_KEY(b))
+
+STABLE_SPREAD_TEST(stable_spread_time, int64_t, STABLE_LESS_TIME)
+
 hk_sort_keys hk_sort_keys_of(int type_num) {
     switch (type_num) {
     case NPY_DOUBLE: return HK_KEYS_F64;
@@ -229,26 +279,33 @@ hk_sort_keys hk_sort_keys_of(int type_num) {
     }
 }
 
+hk_sort_keys hk_argsort_keys_of(int type_num) {
+    return type_num == NPY_DATETIME || type_num == NPY_TIMEDELTA ? HK_KEYS_TIME : hk_sort_keys_of(type_num);
+}
+
 hk_stable_plan hk_stable_look_spread(hk_sort_keys keys, const void *data, npy_intp n, bool *spread) {
     stable_run run;
     *spread = false;
-    const stable_order ascending = keys == HK_KEYS_F64   ? stable_ascending_f64(data, n, &run)
-                                   : keys == HK_KEYS_I64 ? stable_ascending_i64(data, n, &run)
-                                                         : stable_ascending_u64(data, n, &run);
+    const stable_order ascending = keys == HK_KEYS_F64    ? stable_ascending_f64(data, n, &run)
+                                   : keys == HK_KEYS_I64  ? stable_ascending_i64(data, n, &run)
+                                   : keys == HK_KEYS_TIME ? stable_ascending_time(data, n, &run)
+                                                          : stable_ascending_u64(data, n, &run);
     bool descending = false;
     stable_order order = ascending;
     if (ascending == STABLE_SHUFFLED) {
         descending = true;
-        order = keys == HK_KEYS_F64   ? stable_descending_f64(data, n, &run)
-                : keys == HK_KEYS_I64 ? stable_descending_i64(data, n, &run)
-                                      : stable_descending_u64(data, n, &run);
+        order = keys == HK_KEYS_F64    ? stable_descending_f64(data, n, &run)
+                : keys == HK_KEYS_I64  ? stable_descending_i64(data, n, &run)
+                : keys == HK_KEYS_TIME ? stable_descending_time(data, n, &run)
+                                       : stable_descending_u64(data, n, &run);
     }
     if (order == STABLE_SHUFFLED) return HK_STABLE_SORT;
     if (order == STABLE_IN_ORDER) return descending ? HK_STABLE_DESCENDING : HK_STABLE_ASCENDING;
     if (run.end > run.start) {
-        *spread = keys == HK_KEYS_F64   ? stable_spread_f64(data, n, run, descending)
-                  : keys == HK_KEYS_I64 ? stable_spread_i64(data, n, run, descending)
-                                        : stable_spread_u64(data, n, run, descending);
+        *spread = keys == HK_KEYS_F64    ? stable_spread_f64(data, n, run, descending)
+                  : keys == HK_KEYS_I64  ? stable_spread_i64(data, n, run, descending)
+                  : keys == HK_KEYS_TIME ? stable_spread_time(data, n, run, descending)
+                                         : stable_spread_u64(data, n, run, descending);
     }
     return HK_STABLE_LEAVE;
 }
@@ -276,6 +333,10 @@ void hk_stable_copy(uint64_t *copy, const char *data, npy_intp stride, npy_intp 
 
 const int64_t *hk_stable_argsort(hk_sort_keys keys, uint64_t *memory, npy_intp n) {
     int64_t *out = (int64_t *)(memory + n);
+    if (keys == HK_KEYS_TIME) {
+        time_keys(memory, n);
+        keys = HK_KEYS_I64;
+    }
     if (keys == HK_KEYS_F64) argsort_f64((const double *)memory, out, (size_t)n);
     else if (keys == HK_KEYS_I64) argsort_i64((const int64_t *)memory, out, (size_t)n);
     else argsort_u64(memory, out, (size_t)n);
@@ -311,7 +372,9 @@ bool hk_default_kind(PyObject *axis, PyObject *kind, PyObject *order, PyObject *
 
 // Whether an argsort of the default kind has ties (hk_stable_sample_ties and
 // hk_stable_sorted_ties). Two elements are tied when each has the key of the
-// other: for the integers the key is the element itself, for float64 the
+// other: for the integers and times the key is the element itself (a time's
+// sort key is one to one with it, so equal bits are equal times, two NaTs
+// among them, whether the bits compared are the time's or the key's), for float64 the
 // kernels' key (sort_key in kernels/argsort_f64/naive.c), equal for -0.0 and
 // 0.0 and for every NaN, and otherwise as different as the values.
 
