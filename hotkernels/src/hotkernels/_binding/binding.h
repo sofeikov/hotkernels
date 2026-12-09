@@ -123,6 +123,11 @@ typedef enum {
     // sum_f64 and np.flatnonzero by nonzero_bool, each counted apart from
     // the kernel's own calls; and np.ix_ by a loop of the binding's own.
     HK_NANARGMAX_F32, HK_NANARGMAX_F64, HK_MEAN_F64, HK_FLATNONZERO_BOOL, HK_IX_I64,
+    // Short-array loops of the binding's own for calls whose compiled C is
+    // already at the processor's limit, so that no kernel has anything to
+    // add: np.sum on int64 (hook_function.c), and float64 to float32 and
+    // int16 to int64 casts by astype (hook_method.c).
+    HK_SUM_I64, HK_CAST_F64_F32, HK_CAST_I16_I64,
     // The argsort kernels serving np.argsort of the default kind, counted
     // apart from the stable kinds: an array with no two equal elements has one
     // sorted order, which the stable sort is (sort_stable.c).

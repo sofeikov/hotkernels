@@ -81,42 +81,103 @@ static const char *const CUMSUM_PARAMETERS[CUMSUM_PARAMETER_COUNT] = {"axis", "d
 
 // ------------------------------------------------------------------ astype
 
-// The type `np.float32` and its dtype object, which NumPy keeps one of.
-// Fetched when the hook is applied.
+// The types `np.float32` and `np.int64` and their dtype objects, which NumPy
+// keeps one of each of. Fetched when the hook is applied.
 static PyObject *float32_type;
 static PyObject *float32_descr;
+static PyObject *int64_type;
+static PyObject *int64_descr;
 
-// Fetch the two float32 objects. See hk_method.prepare.
+// Fetch the float32 and int64 objects. See hk_method.prepare.
 static int astype_prepare(void) {
-    if (float32_descr != NULL) return 0;
+    if (float32_descr != NULL && int64_descr != NULL) return 0;
     float32_type = (PyObject *)&PyFloatArrType_Type;
-    float32_descr = (PyObject *)PyArray_DescrFromType(NPY_FLOAT);
-    return float32_descr == NULL ? -1 : 0;
+    int64_type = (PyObject *)&PyLongArrType_Type;
+    if (float32_descr == NULL) float32_descr = (PyObject *)PyArray_DescrFromType(NPY_FLOAT);
+    if (int64_descr == NULL) int64_descr = (PyObject *)PyArray_DescrFromType(NPY_INT64);
+    return float32_descr == NULL || int64_descr == NULL ? -1 : 0;
 }
 
-// True when `dtype`, the argument of astype, names native float32 in one of
-// the usual spellings: the type `np.float32`, its dtype object, or the
-// strings "float32" and "f4". The two objects are compared by identity,
-// which is the cheapest test and comes first: astype is called with a type
-// object far more often than with anything else.
-static bool names_float32(PyObject *dtype) {
-    if (dtype == float32_type || dtype == float32_descr) return true;
+// True when `dtype`, the argument of astype, is the type object `type`, the
+// dtype object `descr`, or one of the strings `name` and `code`. The objects
+// are compared by identity, which is the cheapest test and comes first:
+// astype is called with a type object far more often than with anything
+// else.
+static bool names_type(PyObject *dtype, PyObject *type, PyObject *descr, const char *name, const char *code) {
+    if (dtype == type || dtype == descr) return true;
     if (PyUnicode_CheckExact(dtype)) {
-        return PyUnicode_CompareWithASCIIString(dtype, "float32") == 0 ||
-               PyUnicode_CompareWithASCIIString(dtype, "f4") == 0;
+        return PyUnicode_CompareWithASCIIString(dtype, name) == 0 || PyUnicode_CompareWithASCIIString(dtype, code) == 0;
     }
     HK_DECLINE(false);
 }
 
-// Convert a contiguous uint8 array to float32. The result has the shape of
-// the input.
-static HK_NOINLINE PyObject *try_astype(PyObject *self) {
-    PyArrayObject *x = (PyArrayObject *)self;
-    PyObject *result = PyArray_SimpleNew(PyArray_NDIM(x), PyArray_DIMS(x), NPY_FLOAT);
-    if (result == NULL) {
-        PyErr_Clear();
-        HK_DECLINE(NULL);
-    }
+// True when `dtype` names native float32 in one of the usual spellings: the
+// type `np.float32`, its dtype object, or the strings "float32" and "f4".
+static bool names_float32(PyObject *dtype) {
+    return names_type(dtype, float32_type, float32_descr, "float32", "f4");
+}
+
+// True when `dtype` names native int64: the type `np.int64` (which is also
+// `np.intp`), its dtype object, or the strings "int64" and "i8". The int64
+// type is C's long on the platforms the binding is built for, NPY_INT64 here.
+static bool names_int64(PyObject *dtype) {
+    return names_type(dtype, int64_type, int64_descr, "int64", "i8");
+}
+
+// ---- float64 to float32 and int16 to int64, on short arrays
+//
+// No kernel serves either cast: each is one conversion instruction per
+// vector, and the compiled C below already runs at the processor's limit
+// (docs/coverage-gaps-design.md). What a short call costs is NumPy's call
+// path, so the method hook runs the loop itself, up to CAST_F64_F32_MAX_N or
+// CAST_I16_I64_MAX_N elements; above it the call goes on to NumPy, uncounted,
+// as every such cast was before.
+//
+// int16 to int64 widens with the sign and is exact. float64 to float32
+// rounds to nearest, ties to even, by the same conversion instruction
+// NumPy's loop uses, so a NaN keeps the payload bits that fit and an
+// infinity stays one. A finite value too large for float32 overflows to an
+// infinity, and NumPy warns ("overflow encountered in cast"); one too small
+// raises the underflow flag, which np.errstate can make an error; and a
+// signalling NaN raises the invalid flag. NumPy clears the four flags it
+// reports before the cast and reports any the cast raised, so a call that
+// raises one is passed on, for NumPy to cast again and warn.
+
+// Most elements of a float64 array the binding's loop casts to float32, and
+// of an int16 array it casts to int64. Measured from Python on the Apple M1
+// Pro (docs/coverage-gaps-design.md, "Short-array loops"): the largest power
+// of two at which `x.astype(...)` was still at least 1.5x faster than NumPy
+// (issue 99's rule): 1.6x and 1.5x at 1,024, 1.45x and 1.33x at 2,048. The
+// gain is smaller than the sum's, since a cast's result is a new array, which
+// costs the binding as much to allocate as it costs NumPy. Below
+// HK_NOGIL_MIN_N, so the lock is never released.
+#define CAST_F64_F32_MAX_N 1024
+#define CAST_I16_I64_MAX_N 1024
+
+// out[i] = (float)x[i] for the `n` elements at `x`, in the current rounding
+// mode. Compiled for the kernels' level, as NumPy's loop is vectorised.
+static HK_TARGET_KERNEL_LEVEL void cast_f64_f32_loop(const hk_any_f64 *restrict x, float *restrict out, size_t n) {
+    for (size_t i = 0; i < n; i++) out[i] = (float)x[i];
+}
+
+// out[i] = x[i] widened with its sign, for the `n` elements at `x`.
+static HK_TARGET_KERNEL_LEVEL void cast_i16_i64_loop(const hk_any_i16 *restrict x, int64_t *restrict out, size_t n) {
+    for (size_t i = 0; i < n; i++) out[i] = x[i];
+}
+
+// A new array of `x`'s shape and of type `type_num`, for the result of a
+// cast, or NULL with no exception set if there is no memory for it.
+static PyObject *new_cast_result(PyArrayObject *x, int type_num) {
+    PyObject *result = PyArray_SimpleNew(PyArray_NDIM(x), PyArray_DIMS(x), type_num);
+    if (result == NULL) PyErr_Clear();
+    return result;
+}
+
+// Convert a contiguous uint8 array to float32: the cast_u8_f32 kernel. The
+// result has the shape of the input.
+static HK_NOINLINE PyObject *try_astype_u8_f32(PyArrayObject *x) {
+    PyObject *result = new_cast_result(x, NPY_FLOAT);
+    if (result == NULL) HK_DECLINE(NULL);
     const npy_intp n = PyArray_SIZE(x);
     HK_BEGIN_NOGIL(n)
     cast_u8_f32(PyArray_DATA(x), PyArray_DATA((PyArrayObject *)result), (size_t)n);
@@ -125,11 +186,51 @@ static HK_NOINLINE PyObject *try_astype(PyObject *self) {
     return result;
 }
 
-// x.astype(np.float32) for a contiguous uint8 array, with every other
-// argument at its default.
+// Convert a contiguous float64 array of at most CAST_F64_F32_MAX_N elements
+// to float32. A cast that raises a flag NumPy reports is NumPy's.
+static HK_NOINLINE PyObject *try_astype_f64_f32(PyArrayObject *x) {
+    const npy_intp n = PyArray_SIZE(x);
+    if (n > CAST_F64_F32_MAX_N) HK_DECLINE(NULL);
+    PyObject *result = new_cast_result(x, NPY_FLOAT);
+    if (result == NULL) HK_DECLINE(NULL);
+    hk_clear_reported_float_flags();
+    cast_f64_f32_loop(PyArray_DATA(x), PyArray_DATA((PyArrayObject *)result), (size_t)n);
+    if (hk_float_flags_reported()) {
+        hk_clear_reported_float_flags();
+        Py_DECREF(result);
+        HK_DECLINE(NULL);
+    }
+    hk_take(HK_CAST_F64_F32);
+    return result;
+}
+
+// Convert a contiguous int16 array of at most CAST_I16_I64_MAX_N elements to
+// int64.
+static HK_NOINLINE PyObject *try_astype_i16_i64(PyArrayObject *x) {
+    const npy_intp n = PyArray_SIZE(x);
+    if (n > CAST_I16_I64_MAX_N) HK_DECLINE(NULL);
+    PyObject *result = new_cast_result(x, NPY_INT64);
+    if (result == NULL) HK_DECLINE(NULL);
+    cast_i16_i64_loop(PyArray_DATA(x), PyArray_DATA((PyArrayObject *)result), (size_t)n);
+    hk_take(HK_CAST_I16_I64);
+    return result;
+}
+
+// x.astype(t) for a contiguous array, `dtype` the one argument: uint8 to
+// float32 at any size, float64 to float32 and int16 to int64 on short arrays.
+// Returns NULL with no exception set for a call that is NumPy's.
+static HK_NOINLINE PyObject *try_astype(PyObject *self, PyObject *dtype) {
+    if (hk_is_flat(self, NPY_UINT8)) return names_float32(dtype) ? try_astype_u8_f32((PyArrayObject *)self) : NULL;
+    if (hk_is_flat(self, NPY_DOUBLE)) return names_float32(dtype) ? try_astype_f64_f32((PyArrayObject *)self) : NULL;
+    if (hk_is_flat(self, NPY_INT16)) return names_int64(dtype) ? try_astype_i16_i64((PyArrayObject *)self) : NULL;
+    HK_DECLINE(NULL);
+}
+
+// x.astype(t) with every argument but the type at its default: see
+// try_astype.
 static PyObject *method_astype(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-    if (hk_is_flat(self, NPY_UINT8) && nargs == 1 && kwnames == NULL && names_float32(args[0])) {
-        PyObject *result = try_astype(self);
+    if (nargs == 1 && kwnames == NULL) {
+        PyObject *result = try_astype(self, args[0]);
         if (result != NULL) return result;
     }
     hk_pass(HK_OP_ASTYPE);

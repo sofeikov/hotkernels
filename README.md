@@ -151,7 +151,7 @@ Apple M1 Pro, Apple M4 Max and Intel Core i5-14600KF, NumPy 2.5.5 on each. `uv r
 - **NumPy is a different opponent on x86-64.** It has AVX2 loops of its own for `argmax`, `clip` and `astype` there, so at a million elements those gain 1.0x to 1.9x there, far less than on Apple Silicon. For the same reason `np.clip(x, lo, hi, out=x)` is clipped in place by hotkernels there only up to 2 MB of array: above that the copy it needs made it up to a quarter slower than NumPy, so the call is NumPy's.
 - **A call no kernel takes costs under a nanosecond more**, or a percent or so where a hook has to read its arguments. On the M1 Pro `x[3]` takes 66.7 ns on plain NumPy and 66.6 ns with hotkernels installed; `np.clip(x, -0.5, None)` takes 1.02 µs and 1.04 µs.
 - **`np.searchsorted` and `np.interp` are timed with as many needles as elements**, and `np.digitize` with 1,000 bin edges. With a sorted array of 1,000 elements and a million needles `np.searchsorted` is 27x faster on either side on the M1 Pro and `np.interp` 19x; on the i5-14600KF they are 4.6x, 4.5x on the right side, and 3.7x. On float32 arrays and needles, which NumPy searches as slowly as float64, the M1 Pro is 11x faster than NumPy with a million needles against a million elements and 32x against 1,000, from `delivery time` on a busy machine and not yet in the table above.
-- **Checked from Python.** 694,398 calls on each architecture, to NumPy and to bottleneck, give the same result, exceptions and warnings with hotkernels as without, and NumPy's own test suite gives the same outcome for each of its 47,234 tests.
+- **Checked from Python.** 701,849 calls on each architecture, to NumPy and to bottleneck, give the same result, exceptions and warnings with hotkernels as without, and NumPy's own test suite gives the same outcome for each of its 47,234 tests.
 
 ### The kernels as native functions
 
@@ -169,11 +169,11 @@ The judge times each kernel as a native function, against NumPy and against the 
 | `np.cumsum(x)` | float64 | 20.1x | 5.48x | 17.4x | 6.09x |
 | `x[mask]` | float32 | 17.3x – 41.7x | 2.70x – 5.70x | 15.6x – 40.4x | 12.6x – 32.7x |
 | `np.argsort(x, kind="stable")` | int64 | 17.3x – 64.9x | ships as the C | — | — |
-| `np.interp(x, xp, fp)` | float64 | 16.8x | 6.40x | 16.5x | 10.6x |
+| `np.interp(x, xp, fp)` | float64 | 16.8x | 6.40x | 16.5x | 11.7x |
 | `np.sum(x)` | uint8 | 15.7x | 5.07x | 14.0x | 42.1x |
 | `np.fmax.accumulate(x)` | float64 | 15.4x – 18.2x | 11.2x – 13.1x | — | 4.85x – 7.00x |
 | `np.argsort(x, kind="stable")` | uint64 | 14.7x – 78.0x | ships as the C | — | — |
-| `m.any(axis=1)`, rows of 22 | bool | 14.6x – 38.7x | 8.68x – 8.70x | — | 50.8x – 57.1x |
+| `m.any(axis=1)`, rows of 22 | bool | 14.7x – 39.0x | 8.64x – 8.68x | — | 50.8x – 57.1x |
 | `np.argsort(x, kind="stable")` | float64 | 13.4x – 17.6x | ships as the C | — | — |
 | `np.cumsum(mask)` | bool | 12.9x | 2.06x | — | 11.9x |
 | `np.cumsum(x)` | int64 | 12.5x | 1.95x | 11.2x | 5.34x |
@@ -187,7 +187,7 @@ The judge times each kernel as a native function, against NumPy and against the 
 | `np.searchsorted(a, v, side='right')` | float64 | 6.89x | 12.8x | 1.46x | 6.58x |
 | `np.argmax(x)`, `np.argmin(x)` | float64 | 6.86x, 7.10x | 12.7x, 13.2x | 7.76x, 7.46x | 1.72x, 1.87x |
 | `np.bincount(x)` | uint8 | 6.74x | 1.31x | 6.78x | 4.18x |
-| `np.searchsorted(a, v)` | float64 | 6.40x | 8.83x | 1.48x | 6.19x |
+| `np.searchsorted(a, v)` | float64 | 6.40x | 8.83x | 1.48x | 5.42x |
 | `np.bincount(x)` | int16 | 6.39x – 13.2x | 1.71x – 7.13x | — | 3.53x – 6.07x |
 | `np.nonzero(mask)` | bool | 5.15x – 19.2x | 2.47x – 8.08x | 3.71x – 21.6x | 3.16x – 19.8x |
 | `np.searchsorted(a, v)` | float32 | 5.11x | 6.72x | — | 9.18x |
@@ -218,8 +218,8 @@ Apple M1 Pro and Apple M4 Max with Apple clang 21, Intel Core i5-14600KF on Linu
 - **A dash in an M1 Pro cell** is a kernel that has assembly on x86-64 only and ships as its C on ARM64, where the judge has not timed it. **A dash in an M4 Max cell** is a kernel added after that machine's run. The stable `argsort` kernels are one C source for both architectures and appear here for the M1 Pro only.
 - **NumPy is a different opponent on x86-64**, with vector loops of its own for several of these calls, and memory is the ceiling sooner, so the two architectures' figures are not expected to agree. `np.clip` shows both: at this size on the i5-14600KF single runs differ by up to 20%, and in the recorded run the float32 kernel is level with NumPy for bounds of (-0.5, 0.5) on random data, behind it on rounded data and ahead of it on data with a few negative zeros. Across sizes it is 1.7x faster at 65,536 elements and 2.0x at 16,777,216 ([docs/kernel-findings.md](docs/kernel-findings.md#sum-count_nonzero-clip-astype)).
 - **On the M4 Max most figures are within 15% of the M1 Pro's.** Lower: `np.clip` by about half on both types, `np.searchsorted` from 6.40x to 1.48x, float32 `np.cumsum` from 29.0x to 20.1x. For `np.clip` and `np.searchsorted` the lead over the C is about the same on both machines, so NumPy is what got faster there; why has not been established.
-- **How the runs were taken.** On the M1 Pro the `np.searchsorted`, `np.interp` and `np.clip` rows on float32 and float64 are each the mean of ten runs on a machine that was not fully quiet (load average about 3); the other rows are single runs, and the rows for `np.unique` (load average 22, and 7 to 18 for its counts and inverse, `--unlocked`), `argsort` (6 to 13) and `np.where` on float32 (9 to 11, `--unlocked`) were taken on a busy machine and are rough. The M4 Max runs were at 1.3 to 1.9, and the i5-14600KF's pass over its first 23 kernels at 0.5 to 1.2; its `np.where` on float32 row was taken at 10.4 and is rough. Some runs were made `--unlocked`, because the kernel's spec arrived in the same pull request as its assembly; each report says so. The x86-64 figures are the ones in [docs/kernel-findings.md](docs/kernel-findings.md#x86-64), with the reports supplying the cases its table does not list.
-- **Other shapes are in the findings.** `m.any(axis=1)` on rows of 4 is 141x to 278x faster than NumPy on the M1 Pro and on rows of 64 6.44x to 22.0x; `m.any(axis=0)` on rows of 8 is 99x faster, on rows of 64 19x and on rows of 256 5.1x. With 64 needles `np.searchsorted` on float64 is 2.3x faster than NumPy and `np.interp` 15.7x, and a call that short is partly NumPy's fixed cost. `np.fmax.reduceat` is timed here as one run over the whole array, where the kernel and NumPy's loop both run at the speed of the caches; on runs of 16 it is the row in the table from Python.
+- **How the runs were taken.** On the M1 Pro the `np.searchsorted`, `np.interp` and `np.clip` rows on float32 and float64 are each the mean of ten runs on a machine that was not fully quiet (load average about 3); the other rows are single runs, and the rows for `np.unique` (load average 22, and 7 to 18 for its counts and inverse, `--unlocked`), `argsort` (6 to 13) and `np.where` on float32 (9 to 11, `--unlocked`) were taken on a busy machine and are rough. The M4 Max runs were at 1.3 to 1.9, and the i5-14600KF's pass over its first 23 kernels at 0.5 to 1.2, and its later runs of `np.searchsorted` and `np.interp` on float64 at 2.1 to 2.2 with the processor otherwise idle; its `np.where` on float32 row was taken at 10.4 and is rough. Some runs were made `--unlocked`, because the kernel's spec arrived in the same pull request as its assembly; each report says so. The x86-64 figures are the ones in [docs/kernel-findings.md](docs/kernel-findings.md#x86-64), with the reports supplying the cases its table does not list.
+- **Other shapes are in the findings.** `m.any(axis=1)` on rows of 4 is 141x to 280x faster than NumPy on the M1 Pro and on rows of 64 6.47x to 22.0x; `m.any(axis=0)` on rows of 8 is 99x faster, on rows of 64 19x and on rows of 256 5.1x. With 64 needles `np.searchsorted` on float64 is 2.3x faster than NumPy and `np.interp` 15.7x, and a call that short is partly NumPy's fixed cost. `np.fmax.reduceat` is timed here as one run over the whole array, where the kernel and NumPy's loop both run at the speed of the caches; on runs of 16 it is the row in the table from Python.
 
 ### What stands behind the numbers
 
