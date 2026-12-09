@@ -14,7 +14,7 @@ Every figure here is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5, on a
 - **One method hook, on `ndarray.argsort`.** NumPy 2.5 no longer sorts through the per-type function table the `argmax` kernels are hooked into, so the hook is on the method, which `np.argsort` calls.
 - **One addition to the judge's spec format**: an output buffer whose capacity is a multiple of `n`, so that a kernel can be lent working memory in proportion to its input.
 - **What it is worth.** The four `argsort` calls of `sklearn_metrics` are half of that application, and it runs 1.87x faster with them served: 998 ms to 533 ms, where it gained 3% before.
-- **`datetime64` and `timedelta64` reach the int64 kernel** since [issue 465](https://github.com/sofeikov/hotkernels/issues/465), for both kinds of `np.argsort`, on each time less one, which puts NaT last where NumPy puts it. See [Times](#times-datetime64-and-timedelta64).
+- **`datetime64` and `timedelta64` reach the int64 kernel** since [issue 465](https://github.com/sofeikov/hotkernels/issues/465), for the stable kinds of `np.argsort` and, on ARM64, the default kind, on each time less one, which puts NaT last where NumPy puts it. See [Times](#times-datetime64-and-timedelta64).
 - **Two more stable sorts reach the same kernels** since [issue 208](https://github.com/sofeikov/hotkernels/issues/208): `np.sort(x, kind='stable')` and `x.sort(kind='stable')`, by moving the elements through the kernel's answer, and `np.lexsort`, through the type slot it still reads. Both are exact by construction. See [Stable sorts that reach no `argsort`](#stable-sorts-that-reach-no-argsort).
 
 ## What was measured
@@ -133,7 +133,7 @@ A run long enough for NumPy to win covers nearly the whole array, so it contains
 1. **Sort, then verify there were no ties**, and hand the call to NumPy if there were. Exact, and a loss of the radix sort's time (about 8% of NumPy's) on every array with ties that a cheap test beforehand does not catch.
 2. **Under `install(inexact=True)`**, without verification. The kernel is then exact for one kind and inexact for another, which `report()` has no way to say.
 
-Both are in [issue 207](https://github.com/sofeikov/hotkernels/issues/207). The first was chosen and is built: [argsort-default-design.md](argsort-default-design.md). `np.sort(x, kind='stable')` and `np.lexsort`, which still reads the type's table and passes an index array that is not in order, were [issue 208](https://github.com/sofeikov/hotkernels/issues/208) and are served since ([below](#stable-sorts-that-reach-no-argsort)), and the rows of two that `trimesh` sorts were [issue 209](https://github.com/sofeikov/hotkernels/issues/209) ([short-row-sort-design.md](short-row-sort-design.md)).
+Both are in [issue 207](https://github.com/sofeikov/hotkernels/issues/207). The first was chosen and is built, on ARM64: [argsort-default-design.md](argsort-default-design.md). On x86-64 NumPy's vector sort is faster and the call stays NumPy's. `np.sort(x, kind='stable')` and `np.lexsort`, which still reads the type's table and passes an index array that is not in order, were [issue 208](https://github.com/sofeikov/hotkernels/issues/208) and are served since ([below](#stable-sorts-that-reach-no-argsort)), and the rows of two that `trimesh` sorts were [issue 209](https://github.com/sofeikov/hotkernels/issues/209) ([short-row-sort-design.md](short-row-sort-design.md)).
 
 ## Exit criterion
 
@@ -283,7 +283,7 @@ Not done: x86-64 timings. The code is the same C and is built and checked there 
 
 ## Times: `datetime64` and `timedelta64`
 
-[Issue 465](https://github.com/sofeikov/hotkernels/issues/465), built after the default kind: `np.argsort` of one-dimensional `datetime64` and `timedelta64` arrays, of any unit, NaT included, for the stable kinds and for the default kind. pandas' `sort_values` on a time column calls `argsort(kind="quicksort")` on its `datetime64` values; in `pandas_sales` that sort was 2.5% of the native profile ([issue 207's comments](https://github.com/sofeikov/hotkernels/issues/207)).
+[Issue 465](https://github.com/sofeikov/hotkernels/issues/465), built after the default kind: `np.argsort` of one-dimensional `datetime64` and `timedelta64` arrays, of any unit, NaT included, for the stable kinds and, on ARM64, for the default kind, which on x86-64 is NumPy's for every element type ([argsort-default-design.md](argsort-default-design.md#other-platforms)). pandas' `sort_values` on a time column calls `argsort(kind="quicksort")` on its `datetime64` values; in `pandas_sales` that sort was 2.5% of the native profile ([issue 207's comments](https://github.com/sofeikov/hotkernels/issues/207)).
 
 ### The key
 
@@ -310,7 +310,7 @@ The issue named two other ways. **NaT to the int64 maximum**, every other time a
 - **The kernel** sorts the binding's copy, which is turned into keys in place just before: one subtraction and one maximum per element, and where there is a NaT a second pass that gives it its key.
 - **The tests for ties** of the default kind compare bits: the sample the times' own, the test after the sort the keys'. Either is one to one with the times, so two NaTs are a tie, and an array with more than one NaT is NumPy's.
 
-Nothing else changes: the same spellings, layouts and limits as int64, one dimension in native byte order and of any step, from 256 elements. `np.sort` and `np.lexsort` of times stay NumPy's, as do `argsort(axis=1)` of a matrix of times. `report()` counts the calls on rows of their own, `np.argsort, stable` and `np.argsort` for `datetime64` and for `timedelta64`, served by `argsort_i64`; the column of element types is three characters wider for them.
+Nothing else changes: the same spellings, layouts and limits as int64, the default kind on ARM64 only, one dimension in native byte order and of any step, from 256 elements. `np.sort` and `np.lexsort` of times stay NumPy's, as do `argsort(axis=1)` of a matrix of times. `report()` counts the calls on rows of their own, `np.argsort, stable` and `np.argsort` for `datetime64` and for `timedelta64`, served by `argsort_i64`; the column of element types is three characters wider for them.
 
 ### The limit
 
@@ -352,11 +352,11 @@ Default kind, `np.argsort(x)`:
 
 The keys cost the times about a tenth against int64 at the larger sizes (7.72 ms against 6.44 ms stable, 9.15 against 8.13 default, at a million); NumPy sorts times slower than int64 by about as much, so the ratios are close to int64's. A tie found after the sort costs the sort's time, as for int64 ([argsort-default-design.md](argsort-default-design.md#measured)).
 
-x86-64 was not measured. The code is the same C, built and checked there by continuous integration; NumPy's sorts are faster there ([argsort-default-design.md](argsort-default-design.md#other-platforms)), and the gain will be smaller.
+x86-64 was not measured. The code is the same C, built and checked there by continuous integration. There the default kind is NumPy's for times as for every type, and the stable kinds are the kernel's; NumPy's sorts are faster there ([argsort-default-design.md](argsort-default-design.md#other-platforms)), so the gain will be smaller.
 
 ### Tests
 
-`delivery check` has 1,220 cases of times among the `argsort`'s 31,732, all bit for bit, and the whole check, 706,172 cases, passes. Thirteen arrays, each for both kinds: distinct times; NaT first; NaT last; five NaTs; NaT beside the latest time, the int64 maximum, which is the key NaT is given, with the earliest time, the int64 minimum plus one, among them too; the latest and earliest times without NaT; the latest time twice with a NaT; every element NaT; sorted with one NaT last and with five; sorted with NaT first, which is one fall from sorted as times and so NumPy's; strictly descending with NaT first, answered in reverse; descending with NaT last, NumPy's. Each at 1,000 elements for every unit of both types, from years to attoseconds, and at 255, 256, 1,024, 1,025 and 100,003 elements for nanoseconds and seconds. Then other spellings and layouts: `np.argsort(x, kind='mergesort')`, `stable=True`, `kind='quicksort'`, a reversed view and one with a step, all taken; `kind='heapsort'`, `descending=`, `axis=None`, a matrix along either axis and the byte-swapped type, all NumPy's.
+`delivery check` has 1,220 cases of times among the `argsort`'s 31,732, all bit for bit, and the whole check, 706,196 cases, passes. Thirteen arrays, each for both kinds: distinct times; NaT first; NaT last; five NaTs; NaT beside the latest time, the int64 maximum, which is the key NaT is given, with the earliest time, the int64 minimum plus one, among them too; the latest and earliest times without NaT; the latest time twice with a NaT; every element NaT; sorted with one NaT last and with five; sorted with NaT first, which is one fall from sorted as times and so NumPy's; strictly descending with NaT first, answered in reverse; descending with NaT last, NumPy's. Each at 1,000 elements for every unit of both types, from years to attoseconds, and at 255, 256, 1,024, 1,025 and 100,003 elements for nanoseconds and seconds. Then other spellings and layouts: `np.argsort(x, kind='mergesort')`, `stable=True`, `kind='quicksort'`, a reversed view and one with a step, all taken; `kind='heapsort'`, `descending=`, `axis=None`, a matrix along either axis and the byte-swapped type, all NumPy's.
 
 The subtraction was left out on purpose once: `install()` refused the hook, because its probes sort `datetime64` and `timedelta64` with NaTs among the times, and every case of times the kernel should take failed as not taken.
 

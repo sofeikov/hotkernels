@@ -2353,22 +2353,29 @@ static hk_kernel reduceat_kernel(PyObject *ufunc, PyObject *array) {
 // to 0.98x from 8,192, and runs of 4,096 0.47x to 0.94x from 4,096.
 #define REDUCEAT_ANY_RUN_MAX_N 2048
 #define REDUCEAT_MAX_MEAN_RUN 96
+#else
+// Measured on an Intel Core i5-14600KF the same way, on a quiet machine (load
+// average under 1), for all six kernels: np.fmax and np.fmin on float64 and
+// float32 and np.maximum and np.minimum on float64, with and without 5% NaN,
+// regular runs of 16 to 4,096 in arrays of 1,024 to 1,048,576 elements. Up to
+// REDUCEAT_ANY_RUN_MAX_N elements every run length was 1.36x or more faster
+// than NumPy; runs of 4,096 in 8,192 elements were 0.98x to 1.09x. Above it,
+// runs averaging REDUCEAT_MAX_MEAN_RUN elements or fewer were 1.14x or more
+// faster at every size; runs of 160 were 1.07x and runs of 192 0.98x to 1.00x
+// at 1,048,576, and runs of 4,096 0.67x. The slowest were np.maximum and
+// np.minimum without NaN, whose AVX2 loop in NumPy is the fastest; float32 and
+// data with NaN gained more. np.maximum and np.minimum on data with NaN are
+// not helped by this bound: a NaN result of theirs is NumPy's on x86-64
+// whatever the runs (any_nan_f64).
+#define REDUCEAT_ANY_RUN_MAX_N 4096
+#define REDUCEAT_MAX_MEAN_RUN 128
 #endif
 
 // True when ufunc.reduceat on `n` elements and `m` starts, m at least 1, is
 // one NumPy answers faster: above REDUCEAT_ANY_RUN_MAX_N elements, runs of
-// more than REDUCEAT_MAX_MEAN_RUN elements on average, n // m as integers. On
-// x86-64 no call is: there the binding's read costs about 0.05 ns per element
-// and runs were level with NumPy at 512 and 0.8x at 4,096 elements in
-// 262,144, but the crossover by size and by ufunc has not been measured.
+// more than REDUCEAT_MAX_MEAN_RUN elements on average, n // m as integers.
 static bool reduceat_runs_too_long(npy_intp n, npy_intp m) {
-#if defined(__aarch64__)
     return n > REDUCEAT_ANY_RUN_MAX_N && n / m > REDUCEAT_MAX_MEAN_RUN;
-#else
-    (void)n;
-    (void)m;
-    return false;
-#endif
 }
 
 // The function of a float64 reduceat kernel.
@@ -2389,8 +2396,8 @@ static reduce_f64_kernel reduce_f64_of(hk_kernel kernel) {
 // and `out` absent or None. The parameters are NumPy's, which takes all five
 // by position or by keyword. Indices of another type, and lists, are NumPy's
 // to convert. The result is a new array of the input's type with one element
-// per index. On ARM64 a call of long runs on a large array is NumPy's before
-// anything is read (reduceat_runs_too_long): NumPy answers it faster.
+// per index. A call of long runs on a large array is NumPy's before anything
+// is read (reduceat_runs_too_long): NumPy answers it faster.
 //
 // Three guards, all of which send the whole call to NumPy: a signalling NaN
 // anywhere in `x`, looked for as the runs go (runs_f64, runs_f32); and, after
@@ -2841,6 +2848,26 @@ static PyObject *method_round(PyObject *self, PyObject *args, PyObject *kwargs) 
 // quicksort. See docs/argsort-default-design.md.
 #define ARGSORT_DEFAULT_MIN_N 256
 
+// Whether an argsort of the default kind on `n` elements is the kernels' to
+// try. On x86-64 none is: NumPy hands it to x86-simd-sort, whose vector
+// argsort is faster than the stable kernel on float64 at every size, and an
+// array with a tie is sorted twice there, once by the kernel and once by
+// NumPy, which nobody can rule out before sorting. From Python on an Intel
+// Core i5-14600KF, each call on another array, NumPy against hotkernels:
+// float64 0.49x at 256 elements, 0.87x at 4,096 and 0.80x at 1,048,576;
+// int64 and uint64 without ties 0.63x at 256 and 1.1x to 4.0x from 1,024,
+// but at 1,048,576 one late tie 0.58x and each value held twice 0.61x, and
+// ten values, found by the sample, 0.90x at 256. See
+// docs/argsort-default-design.md.
+static bool argsort_default_taken(npy_intp n) {
+#if defined(__aarch64__)
+    return n >= ARGSORT_DEFAULT_MIN_N;
+#else
+    (void)n;
+    return false;
+#endif
+}
+
 // What the arguments of a one-dimensional argsort ask for.
 typedef enum {
     // Anything the hook does not take: NumPy's.
@@ -2873,7 +2900,8 @@ static HK_NOINLINE argsort_kind argsort_arguments(PyObject *const *args, Py_ssiz
 // ranking metrics.
 //
 // x.argsort() of the default kind, and kind='quicksort', which pandas
-// passes, too, when no two elements are equal: there is then one sorted
+// passes, too, on ARM64 only (argsort_default_taken), when no two elements
+// are equal: there is then one sorted
 // order, and the stable sort's is it. Equal elements are found twice
 // (hk_stable_sample_ties, hk_stable_sorted_ties): in a sample before the
 // sort, which catches data of few values at the cost of a microsecond, and
@@ -2899,7 +2927,8 @@ static HK_NOINLINE PyObject *try_argsort(PyObject *self, hk_sort_keys keys, PyOb
     npy_intp n = PyArray_SIZE(x);
     if (n < ARGSORT_MIN_N || !hk_stable_fits(n)) HK_DECLINE(NULL);
     const argsort_kind kind = argsort_arguments(args, nargs, kwnames);
-    if (kind == ARGSORT_OTHER || (kind == ARGSORT_DEFAULT && n < ARGSORT_DEFAULT_MIN_N)) HK_DECLINE(NULL);
+    if (kind == ARGSORT_OTHER) HK_DECLINE(NULL);
+    if (kind == ARGSORT_DEFAULT && !argsort_default_taken(n)) HK_DECLINE(NULL);
     const bool watch_ties = kind == ARGSORT_DEFAULT;
     const char *data = PyArray_BYTES(x);
     const npy_intp stride = PyArray_STRIDES(x)[0];
