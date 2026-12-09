@@ -106,8 +106,8 @@ No other kernel, fixture or fused prototype kernel breaks the rule on either arc
 
 ## Follow-ups
 
-- **The x86-64 kernels.** The four above, fixed on the x86-64 machine the same way and timed there.
-- **C kernels with large frames.** Build the C kernels with `-fstack-clash-protection` on Linux, in the judge and in the package, or find that the compiler already probes.
+- **The x86-64 kernels** ([#453](https://github.com/sofeikov/hotkernels/issues/453)). The four above, fixed on the x86-64 machine the same way and timed there.
+- **C kernels with large frames** ([#454](https://github.com/sofeikov/hotkernels/issues/454)). Build the C kernels with `-fstack-clash-protection` on Linux, in the judge and in the package, or find that the compiler already probes.
 
 ## References
 
