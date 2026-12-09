@@ -787,11 +787,11 @@ static hk_kernel search_taker(hk_kernel kernel, size_t n) {
 #if defined(__aarch64__) || defined(__x86_64__)
     switch (kernel) {
     case HK_SEARCHSORTED_F64:
-    case HK_SEARCHSORTED_RIGHT_F64: return n <= SEARCH_EDGES_MAX_F64 ? HK_SEARCH_EDGES_F64 : kernel;
+    case HK_SEARCHSORTED_RIGHT_F64: return n <= SEARCH_EDGES_MAX_F64 ? HK_SEARCHSORTED_EDGES_F64 : kernel;
     case HK_SEARCHSORTED_F32:
-    case HK_SEARCHSORTED_RIGHT_F32: return n <= SEARCH_EDGES_MAX_F32 ? HK_SEARCH_EDGES_F32 : kernel;
+    case HK_SEARCHSORTED_RIGHT_F32: return n <= SEARCH_EDGES_MAX_F32 ? HK_SEARCHSORTED_EDGES_F32 : kernel;
     case HK_SEARCHSORTED_I64:
-    case HK_SEARCHSORTED_RIGHT_I64: return n <= SEARCH_EDGES_MAX_I64 ? HK_SEARCH_EDGES_I64 : kernel;
+    case HK_SEARCHSORTED_RIGHT_I64: return n <= SEARCH_EDGES_MAX_I64 ? HK_SEARCHSORTED_EDGES_I64 : kernel;
     default: break;
     }
 #endif

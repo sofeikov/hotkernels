@@ -15,7 +15,8 @@ set -euo pipefail
 
 # Documentation: Markdown anywhere (READMEs, attempts logs, release notes,
 # recorded results), the design documents and their images, the site and its
-# builder, and the licence. No step of ci.yml reads any of them.
+# builder, and the licence. No job that waits for this script reads any of
+# them; the `copies` job, which reads several, runs on every change.
 DOCS='(\.md$|^docs/|^docsite/|^LICENSE$)'
 # What the numpy-range job checks against other NumPy versions. It runs on
 # ARM64 macOS, where the package builds every kernel under kernels/ that has

@@ -351,6 +351,7 @@ uv run delivery check         # every hooked call, with and without hotkernels; 
 uv run delivery check --jobs 1   # the same in one process, for a crash in a kernel; about 4.5 minutes
 uv run delivery check --guard-pages   # the same with every array ending at an inaccessible page; slower, and CI runs it
 uv run delivery sanitize      # the same on a build with AddressSanitizer and UBSan, in build/sanitize; CI runs it
+uv run delivery copies        # the documents' and Python's copies of which call takes which kernel, against the binding; about a second
 uv run delivery demo          # run examples/workload.py both ways and compare
 uv run delivery time          # time statements from Python; add --record to keep the result
 uv run --group workloads delivery workloads   # library and benchmark-suite code, both ways
