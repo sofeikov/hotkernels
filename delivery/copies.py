@@ -197,12 +197,17 @@ LIMITS: tuple[Limit, ...] = (
           mirrors=(Mirror(ROUTER_JS, "SHORT_LOOP_MAX_N"), Mirror(CASES_PY, "ROUND_F64_MAX_N"),
                    Mirror(TIMING_PY, "ROUND_F64_MAX_N")),
           quotes=(Quote(START_MD, "np.round("), Quote(DESIGN_MD, "np.round("), Quote(PACKAGE_README))),
-    Limit("SUM_I64_MAX_N", mirrors=(Mirror(ROUTER_JS, "SUM_I64_MAX_N"), Mirror(HOOKS_PY, "SUM_I64_MAX_N")),
-          quotes=(Quote(START_MD, "np.sum(x)"), Quote(PACKAGE_README))),
-    Limit("CAST_F64_F32_MAX_N",
-          mirrors=(Mirror(ROUTER_JS, "CAST_F64_F32_MAX_N"), Mirror(HOOKS_PY, "CAST_F64_F32_MAX_N")),
-          quotes=(Quote(START_MD, "x.astype(np.float32)"), Quote(DESIGN_MD, "x.astype(np.float32)"),
-                  Quote(PACKAGE_README))),
+    # The int64 sum's and the float64-to-float32 cast's limits differ by
+    # architecture. The package README quotes only ARM64's.
+    *(Limit("SUM_I64_MAX_N", machines=(machine,),
+            mirrors=(Mirror(ROUTER_JS, f"SUM_I64_MAX_N.{key}"), Mirror(HOOKS_PY, "SUM_I64_MAX_N")),
+            quotes=(Quote(START_MD, "np.sum(x)"), *((Quote(PACKAGE_README),) if machine == ARM64 else ())))
+      for machine, key in ((ARM64, "arm"), (X86_64, "x86"))),
+    *(Limit("CAST_F64_F32_MAX_N", machines=(machine,),
+            mirrors=(Mirror(ROUTER_JS, f"CAST_F64_F32_MAX_N.{key}"), Mirror(HOOKS_PY, "CAST_F64_F32_MAX_N")),
+            quotes=(Quote(START_MD, "x.astype(np.float32)"), Quote(DESIGN_MD, "x.astype(np.float32)"),
+                    *((Quote(PACKAGE_README),) if machine == ARM64 else ())))
+      for machine, key in ((ARM64, "arm"), (X86_64, "x86"))),
     Limit("CAST_I16_I64_MAX_N",
           mirrors=(Mirror(ROUTER_JS, "CAST_I16_I64_MAX_N"), Mirror(HOOKS_PY, "CAST_I16_I64_MAX_N")),
           quotes=(Quote(START_MD, "x.astype(np.int64)"), Quote(DESIGN_MD, "x.astype(np.float32)"),
@@ -251,14 +256,17 @@ LIMITS: tuple[Limit, ...] = (
                    Mirror(ROUTER_JS, "CLIP_IN_PLACE_MAX_N.float32", per=4),
                    Mirror(CASES_PY, "CLIP_IN_PLACE_MAX_N[f64]", per=8),
                    Mirror(CASES_PY, "CLIP_IN_PLACE_MAX_N[f32]", per=4))),
-    # The run lengths an ARM64 reduceat leaves to NumPy; x86-64 has none.
-    Limit("REDUCEAT_ANY_RUN_MAX_N", machines=(ARM64,),
-          mirrors=(Mirror(ROUTER_JS, "REDUCEAT_ANY_RUN_MAX_N"), Mirror(HOOKS_PY, "REDUCEAT_ANY_RUN_MAX_N"),
-                   Mirror(CASES_PY, "_ARM64_ANY_RUN_MAX_N")),
-          quotes=(Quote(START_MD, "np.fmax.reduceat("), Quote(PACKAGE_README))),
-    Limit("REDUCEAT_MAX_MEAN_RUN", machines=(ARM64,),
-          mirrors=(Mirror(ROUTER_JS, "REDUCEAT_MAX_MEAN_RUN"), Mirror(HOOKS_PY, "REDUCEAT_MAX_MEAN_RUN")),
-          quotes=(Quote(START_MD, "np.fmax.reduceat("), Quote(PACKAGE_README))),
+    # The run lengths a reduceat leaves to NumPy, which differ by architecture.
+    *(Limit("REDUCEAT_ANY_RUN_MAX_N", machines=(machine,),
+            mirrors=(Mirror(ROUTER_JS, f"REDUCEAT_ANY_RUN_MAX_N.{key}"), Mirror(HOOKS_PY, "REDUCEAT_ANY_RUN_MAX_N"),
+                     Mirror(CASES_PY, f"_{prefix}_ANY_RUN_MAX_N")),
+            quotes=(Quote(START_MD, "np.fmax.reduceat("), Quote(PACKAGE_README)))
+      for machine, key, prefix in ((ARM64, "arm", "ARM64"), (X86_64, "x86", "X86_64"))),
+    *(Limit("REDUCEAT_MAX_MEAN_RUN", machines=(machine,),
+            mirrors=(Mirror(ROUTER_JS, f"REDUCEAT_MAX_MEAN_RUN.{key}"), Mirror(HOOKS_PY, "REDUCEAT_MAX_MEAN_RUN"),
+                     Mirror(CASES_PY, f"_{prefix}_MAX_MEAN_RUN")),
+            quotes=(Quote(START_MD, "np.fmax.reduceat("), Quote(PACKAGE_README)))
+      for machine, key, prefix in ((ARM64, "arm", "ARM64"), (X86_64, "x86", "X86_64"))),
     # The long rows of a large matrix an ARM64 m.any(axis=1) leaves to NumPy; x86-64 has none.
     Limit("ANY_ROWS_ANY_WIDTH_MAX_N", machines=(ARM64,),
           mirrors=(Mirror(ROUTER_JS, "ANY_ROWS_ANY_WIDTH_MAX_N"), Mirror(HOOKS_PY, "ANY_ROWS_ANY_WIDTH_MAX_N"),

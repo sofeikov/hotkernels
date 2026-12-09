@@ -2,7 +2,7 @@
 
 This answers [issue 207](https://github.com/sofeikov/hotkernels/issues/207) with the first of its options, which the maintainer chose: serve `np.argsort(x)` of the default kind by the stable `argsort` kernels, verify that no two elements were equal, and give the call to NumPy if two were. It was written with the code, in the same pull request; [What changed in the building](#what-changed-in-the-building) says where the building departed from the first plan. It decides nothing about [issue 272](https://github.com/sofeikov/hotkernels/issues/272), the policy for results NumPy does not pin down: what this serves is NumPy's answer bit for bit, by construction.
 
-Every figure is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5 while other work ran on the machine (load averages are given with each table), so the ratios are what to read. x86-64 was not measured: [Other platforms](#other-platforms).
+Every figure is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5 while other work ran on the machine (load averages are given with each table), so the ratios are what to read, except in [Other platforms](#other-platforms): on x86-64 the call is left to NumPy, which sorts it faster there.
 
 ## Summary
 
@@ -11,6 +11,7 @@ Every figure is ARM64's, measured on an Apple M1 Pro with NumPy 2.5.5 while othe
 - **Ties are looked for twice.** Before the sort, 1,024 elements spread over the array are hashed into a small table, which finds a repeat in data of few values for about a microsecond. After the sort, each element of the sorted order is compared with the next, where equal elements lie side by side. A tie found either way sends the call to NumPy.
 - **What it gives,** from Python, each call on another array: 1.7x to 4.1x faster than NumPy at 256 elements, 4.8x to 12x at 4,096 and 7.2x to 7.7x at a million (92 ms to 12.6 ms for float64). The test after the sort costs a fifth to a third of the sort at a million elements; without it the gain there would be 8.9x to 9.7x.
 - **What a tie costs.** Data of few values is found by the sample and runs level with NumPy, within 8%. Ties the sample misses, such as one late tie among unique keys or every value held twice in a large array, pay the stable sort and the test before NumPy sorts: 10% to 21% slower than NumPy.
+- **On x86-64 the call stays NumPy's.** There NumPy sorts with x86-simd-sort, which is faster than the kernel on float64 at every size, and a tie found after the sort costs up to twice NumPy's time; see [Other platforms](#other-platforms).
 - **Spellings taken:** `x.argsort()` and `np.argsort(x)` with no `kind` or `kind=None`, with `stable` absent, None or False; and `kind="quicksort"`, the name pandas passes, with `stable` absent or None. The same element types, layouts and limit as the stable kinds: one-dimensional float64, int64 or uint64, any step, from 256 elements. `report()` counts them on rows of their own, `np.argsort` for each of float64, int64 and uint64, served by the `argsort` kernels.
 
 ## Why the answer is NumPy's
@@ -81,7 +82,28 @@ The sample costs about a microsecond and saves the sort's time on every array of
 
 ## Other platforms
 
-On x86-64 NumPy 2 hands 64-bit argsorts of the default kind to x86-simd-sort, with AVX-512 or AVX2, whose sorting networks order equal keys in their own way, unlike ARM64's introsort. That changes nothing here: a call with a tie is NumPy's on every platform, and without one every correct sort agrees. The code is the same C, built and checked there by continuous integration. It has not been timed on x86-64, where NumPy's vector sort is much faster than ARM64's introsort, so the gain will be smaller and the limit may need to be higher.
+On x86-64 NumPy 2 hands 64-bit argsorts of the default kind to x86-simd-sort, with AVX-512 or AVX2, whose sorting networks order equal keys in their own way, unlike ARM64's introsort. The answer would be exact there too: a call with a tie is NumPy's, and without one every correct sort agrees. But the speed is not there, and **on x86-64 the binding leaves every argsort of the default kind to NumPy**, once it has read the arguments and before it reads the array (`argsort_default_taken` in `hook_method.c`; `hotkernels.profile()` reports the decline). `report()` shows the three rows as ARM64 only.
+
+Measured after the building, from Python on an Intel Core i5-14600KF with NumPy's AVX2 sort, each call on another array as in [Measured](#measured), the minimum of nine rounds, on a quiet machine (load average under 1), NumPy's time divided by the binding's:
+
+| Data | 256 | 1,024 | 4,096 | 65,536 | 1,048,576 |
+|---|---|---|---|---|---|
+| float64, normal | 0.49x | 0.71x | 0.87x | 0.94x | 0.80x (21.1 ms to 26.2 ms) |
+| int64, unique ids from 0 | 1.50x | 2.67x | 4.01x | 1.93x | 1.32x |
+| int64, the whole range | 0.63x | 1.22x | 1.57x | 1.54x | 1.10x |
+| uint64, the whole range | 0.67x | 1.38x | 1.74x | 1.72x | 1.18x |
+| float64, already sorted | 0.88x | 0.62x | 0.85x | 1.08x | 1.08x |
+| int64, ten values: NumPy's, found by the sample | 0.90x | 0.91x | 0.91x | 0.96x | 0.98x |
+| int64, each value twice: NumPy's | 0.90x | 0.92x | 0.98x | 1.00x | 0.61x (25.2 ms to 41.3 ms) |
+| uint64, each value twice: NumPy's | 0.91x | 0.92x | 0.98x | 1.00x | 0.63x |
+| int64, one late tie: NumPy's, found after the sort | 0.90x | 0.90x | 0.81x | 0.67x | 0.58x |
+| float64, one late tie: NumPy's, found after the sort | 0.64x | 0.74x | 0.47x | 0.49x | 0.45x (21.4 ms to 47.4 ms) |
+
+- **float64 is slower than NumPy at every size.** x86-simd-sort sorts a million float64 in 21 ms, where ARM64's introsort takes 92 ms; the radix sort and its tests take 26 ms.
+- **int64 and uint64 gain from 1,024 elements, but no size range is safe.** A tie is only known after the sort, so the array that holds one pays the kernel's sort on top of NumPy's: 0.58x to 0.67x at a million elements, 0.81x at 4,096. Even the sample's microsecond costs a tenth at 256 elements. The rule for the hook is that no call is slower than NumPy, and nothing about the array before the sort tells the gaining calls from the losing ones.
+- **What would change it.** A faster radix sort on x86-64 would not remove the cost of a tie found late. An exact stable sort faster than x86-simd-sort's argsort, or a test for ties cheaper than the sort, would. Until then the stable kinds, which NumPy sorts by timsort on x86-64 too, are where the kernels gain there.
+
+With the call left to NumPy, `uv run delivery time --only argsort` on the same machine has every statement of the default kind within 2% of NumPy: +0.1% for float64 at 4,096 and 1,048,576 elements (39.2 µs, 20.8 ms), where the kernel had been 0.80x at a million, and +1.2% to +1.9% at 16, the hook's reading of the arguments.
 
 ## Measured
 
@@ -126,12 +148,12 @@ At 16 elements every statement is NumPy's and within 2% of it. The 7% on ten val
 | A sample whose table probes for a free slot, and which proves an array of up to 1,024 elements free of ties so that the test after the sort can be skipped | A table without branches that keeps the last key per slot, and the test after the sort on every sorted call | The probing table cost 5 µs to 7 µs at 2,048 random keys, its branches mispredicted; the branch-free one costs a microsecond but can miss a tie, so it can no longer prove there is none |
 | The look at order, then the sample | The sample, then the look | On data of few values the look costs more than the sample; the sample first made tied arrays of 256 elements 6% slower than NumPy instead of 12%. Already sorted arrays pay the sample first, about a microsecond |
 | The limit measured on one array, as `delivery time` measures | Measured on a pool of arrays | See [The limit](#the-limit) |
+| The same calls taken on x86-64, the limit perhaps higher | None taken on x86-64 | Measured after the building: NumPy's vector sort is faster on float64 at every size, and ties cost up to 0.45x. See [Other platforms](#other-platforms) |
 
 ## Not done
 
 - **`datetime64` and `timedelta64`.** pandas' `sort_values` on times sorts `datetime64`, which none of the stable kernels take, because NaT sorts last where the integer kernel would put it first ([issue 465](https://github.com/sofeikov/hotkernels/issues/465)).
 - **Nearly sorted arrays of the default kind,** [issue 466](https://github.com/sofeikov/hotkernels/issues/466), above.
-- **x86-64 timings.** See [Other platforms](#other-platforms).
 
 ## Documents that change
 
