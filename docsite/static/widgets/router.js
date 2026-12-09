@@ -31,6 +31,11 @@ const CAST_F64_F32_MAX_N = 1024;
 const CAST_I16_I64_MAX_N = 1024;
 // Fewest elements the stable argsort kernels take (ARGSORT_MIN_N in hook_method.c).
 const ARGSORT_MIN_N = 256;
+// Fewest elements an argsort of the default kind is taken at
+// (ARGSORT_DEFAULT_MIN_N in hook_method.c), and how many elements the test
+// for ties looks at before the sort (HK_TIE_SAMPLE in binding.h).
+const ARGSORT_DEFAULT_MIN_N = 256;
+const TIE_SAMPLE = 1024;
 // Fewest elements a stable sort of values and a key of np.lexsort take
 // (HK_SORT_STABLE_MIN_N in binding.h, LEXSORT_MIN_N in sort_stable.c).
 const SORT_STABLE_MIN_N = 256;
@@ -713,12 +718,28 @@ const STATEMENTS = [
     family: SEARCH, code: "np.argsort(x, kind=\"stable\")", array: "x", anyLayout: true,
     types: [T("float64", kernel("argsort_f64")), T("int64", kernel("argsort_i64")), T("uint64", kernel("argsort_u64")), OTHER],
     typeText: "elements are float64, int64 or uint64",
-    extra: { label: "Sort kind", options: [{ label: "kind=\"stable\"", ok: true }, { label: "the default kind", ok: false }], check: "the sort is stable: kind is \"stable\" or \"mergesort\", or stable=True. The default kind's order of equal elements is NumPy's quicksort's" },
+    extra: { label: "Sort kind", options: [{ label: "kind=\"stable\"", ok: true }, { label: "kind=\"heapsort\"", ok: false }], check: "the sort is stable: kind is \"stable\" or \"mergesort\", or stable=True. The default kind is the statement np.argsort(x)" },
     path: [
       { hook: "method", via: "np.argsort(x, kind=...) is a Python function that calls x.argsort(kind=...).",
         checks: (c) => common(c, { layout: "x is one-dimensional; it need not be contiguous: a view with a step is copied first",
           size: { text: `at least ${ARGSORT_MIN_N} elements`, ok: (n) => n >= ARGSORT_MIN_N },
           given: ["no order or descending; axis left out, 0 or -1", "the memory it borrows, 32 bytes an element, can be had; an array already sorted is answered without sorting"] }) },
+    ],
+  },
+  { // hook_method.c method_argsort, the default kind; the tests for ties in sort_stable.c.
+    family: SEARCH, code: "np.argsort(x)", array: "x", anyLayout: true,
+    types: [T("float64", kernel("argsort_f64", "the stable sort, whose order is the only one when no two elements are equal")),
+      T("int64", kernel("argsort_i64", "the stable sort, whose order is the only one when no two elements are equal")),
+      T("uint64", kernel("argsort_u64", "the stable sort, whose order is the only one when no two elements are equal")), OTHER],
+    typeText: "elements are float64, int64 or uint64",
+    extra: { label: "Equal elements", options: [{ label: "none", ok: true }, { label: "two or more", ok: false }],
+      check: `no two elements are equal, -0.0 and 0.0 and any two NaNs counting as equal: ${TIE_SAMPLE.toLocaleString("en-US")} elements spread over x are looked at before the sort and the sorted order after it, and a tie found either way sends the call to NumPy, whose quicksort orders equal elements its own way` },
+    path: [
+      { hook: "method", via: "np.argsort(x) is a Python function that calls x.argsort(); pandas calls x.argsort(kind=\"quicksort\").",
+        checks: (c) => common(c, { layout: "x is one-dimensional; it need not be contiguous: a view with a step is copied first",
+          size: { text: `at least ${ARGSORT_DEFAULT_MIN_N} elements`, ok: (n) => n >= ARGSORT_DEFAULT_MIN_N },
+          given: ["kind left out, None or \"quicksort\", or stable=False; no order or descending; axis left out, 0 or -1",
+            "the memory it borrows, 32 bytes an element, can be had; an array already sorted is answered without sorting, and one nearly in order is NumPy's"] }) },
     ],
   },
   { // hook_function.c call_sort, hook_method.c method_sort; the sort itself in sort_stable.c.

@@ -128,6 +128,10 @@ typedef enum {
     // add: np.sum on int64 (hook_function.c), and float64 to float32 and
     // int16 to int64 casts by astype (hook_method.c).
     HK_SUM_I64, HK_CAST_F64_F32, HK_CAST_I16_I64,
+    // The argsort kernels serving np.argsort of the default kind, counted
+    // apart from the stable kinds: an array with no two equal elements has one
+    // sorted order, which the stable sort is (sort_stable.c).
+    HK_ARGSORT_DEFAULT_F64, HK_ARGSORT_DEFAULT_I64, HK_ARGSORT_DEFAULT_U64,
     HK_KERNEL_COUNT
 } hk_kernel;
 
@@ -898,6 +902,35 @@ const int64_t *hk_stable_argsort(hk_sort_keys keys, uint64_t *memory, npy_intp n
 // 'Stable' and 'm' are stable sorts too; they are rare spellings and are left
 // to it, as is every combination it rejects.
 bool hk_stable_kind(PyObject *axis, PyObject *kind, PyObject *order, PyObject *stable);
+
+// True when the arguments of an argsort of a one-dimensional array, as bound,
+// ask for NumPy's default kind along its only axis and for nothing else:
+// `axis` and `order` as for hk_stable_kind; `kind` absent or None with
+// `stable` absent, None or False, or `kind` the string 'quicksort', the name
+// pandas passes, with `stable` absent or None.
+bool hk_default_kind(PyObject *axis, PyObject *kind, PyObject *order, PyObject *stable);
+
+// The default kind is not stable, and NumPy's quicksort puts equal elements in
+// an order of its own. Where no two elements are equal there is one sorted
+// order, and the stable sort's answer is NumPy's; where two are, the call is
+// NumPy's. Equal is NumPy's equal: neither sorts before the other, so -0.0
+// and 0.0 are equal, and so are any two NaNs, whatever their signs and
+// payloads. These two say whether two elements are.
+
+// True when two of the `n` contiguous, aligned keys at `data`, sampled at
+// HK_TIE_SAMPLE places an equal step apart from the first, are equal: the call certainly
+// has ties, and is NumPy's before any sort. False says nothing for certain:
+// the test may miss a tie in the sample, and hk_stable_sorted_ties decides.
+bool hk_stable_sample_ties(hk_sort_keys keys, const void *data, npy_intp n);
+
+// Elements hk_stable_sample_ties looks at.
+#define HK_TIE_SAMPLE 1024
+
+// True when two neighbours of the sorted order are equal: the keys at `data`
+// taken in the order of the `n` indices `order` (sorted keys hold their equal
+// elements side by side), or in the order they lie when `order` is NULL.
+// Needs no interpreter lock.
+bool hk_stable_sorted_ties(hk_sort_keys keys, const void *data, const int64_t *order, npy_intp n);
 
 // np.sort(x, kind='stable') of a plain one-dimensional array `x` in native
 // byte order whose elements the kernels sort, of any step: the new array
