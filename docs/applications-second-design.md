@@ -78,7 +78,7 @@ Gaps the report finds are not served in this work. Each is an issue, to be desig
 ## Out of scope
 
 - Changing the binding or a kernel so that an application gains.
-- x86-64 hardware: [#205](https://github.com/sofeikov/hotkernels/issues/205) covers both sets.
+- x86-64 hardware, at first: both sets have since been recorded and profiled on an Intel Core i5-14600KF ([applications-second-findings.md](applications-second-findings.md#x86-64-the-five-on-the-intel-core-i5-14600kf), [#205](https://github.com/sofeikov/hotkernels/issues/205)).
 - Retaking the first set's record.
 
 ## Decisions still open

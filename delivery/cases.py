@@ -28,7 +28,17 @@ from typing import Callable, Iterator
 
 import numpy as np
 
-from hotkernels.hooks import HAS_INPLACE_LOOPS, ON_ARM64
+from hotkernels.hooks import (
+    ATAN2,
+    CAST_F64_F32_MAX_N,
+    CAST_I16_I64_MAX_N,
+    HAS_INPLACE_LOOPS,
+    NONZERO_1D,
+    ON_ARM64,
+    REDUCEAT_ANY_RUN_MAX_N,
+    REDUCEAT_MAX_MEAN_RUN,
+    SUM_I64_MAX_N,
+)
 from judge import cases as judge_cases
 from judge.spec import DEFAULT_SCALARS, Kernel, load_spec, np_dtype
 
@@ -472,6 +482,26 @@ def argext_cases(name: str) -> Iterator[Case]:
     yield from argext_rows_cases(name)
 
 
+# The largest float64 and float32 array an in-place clip takes through the
+# binding's buffer: 2 MB on x86-64 (CLIP_IN_PLACE_MAX_BYTES in
+# hook_function.c), none on ARM64. Above it the call is NumPy's.
+CLIP_IN_PLACE_MAX_N = {"f64": 262144, "f32": 524288}
+
+
+def _clip_in_place_expect(dtype: str, kernel: str, n: int) -> str | None:
+    """Return the kernel an in-place clip of `n` elements of `dtype` should take: none above the limit on x86-64.
+
+    Args:
+        dtype: "f32" or "f64".
+        kernel: The clip kernel of that element type.
+        n: Element count.
+
+    Returns:
+        `kernel`, or None where the call is NumPy's.
+    """
+    return kernel if ON_ARM64 or n <= CLIP_IN_PLACE_MAX_N[dtype] else None
+
+
 # Shapes of the gradients the in-place clip was asked for by: issue 186, from
 # the min_char_rnn application's weights and biases.
 CLIP_GRADIENT_SHAPES = ((100, 100), (100, 60), (100, 1))
@@ -683,7 +713,8 @@ def clip_cases() -> Iterator[Case]:
     whose loop hook takes contiguous data with scalar bounds, lo <= hi, when
     the output is clear of the input or is exactly the input. An in-place
     call goes through a buffer of the binding's, in runs, so the sizes of the
-    value sweep fall on both sides of a run's end. NumPy buffers arrays that
+    value sweep fall on both sides of a run's end; on x86-64 only up to 2 MB
+    of the array (CLIP_IN_PLACE_MAX_N), so there are cases on either side. NumPy buffers arrays that
     are misaligned or in the other byte order and hands the loop contiguous
     chunks, so those may reach the kernel too. The counters do not say which of the hooks took
     a call; `installation_checks` proves the direct path on its own. int64,
@@ -708,6 +739,17 @@ def clip_cases() -> Iterator[Case]:
         for _, _, label, maker in value_arrays(dtype, FEW_SIZES):
             yield Case("clip", f"x.clip(lo, hi, out=x) {dtype} {label}", partial(_made, maker),
                        partial(_clip_method_in_place_lo_hi, default[1], default[2]), kernel)
+        # Either side of the in-place limit on x86-64: through the function
+        # hook, the method hook, and (a float32 denormal bound, which the
+        # function hook declines) the loop hook.
+        for n, _, label, maker in value_arrays(dtype, (CLIP_IN_PLACE_MAX_N[dtype], CLIP_IN_PLACE_MAX_N[dtype] + 1)):
+            expect = _clip_in_place_expect(dtype, kernel, n)
+            yield Case("clip", f"np.clip(x, -0.5, 0.5, out=x) {dtype} {label}", partial(_made, maker),
+                       partial(_clip_in_place_lo_hi, -0.5, 0.5), expect)
+            yield Case("clip", f"x.clip(-0.5, 0.5, out=x) {dtype} {label}", partial(_made, maker),
+                       partial(_clip_method_in_place_lo_hi, -0.5, 0.5), expect)
+            yield Case("clip", f"np.clip(x, -1e-40, 1e-40, out=x) {dtype} {label}", partial(_made, maker),
+                       partial(_clip_in_place_lo_hi, -1e-40, 1e-40), expect)
         yield from _clip_bound_cases(dtype, kernel, default)
         for shape, (lo, hi), unusual in itertools.product(CLIP_GRADIENT_SHAPES, CLIP_GRADIENT_BOUNDS, (False, True)):
             data = "signalling and negative NaNs" if unusual else "random"
@@ -2987,6 +3029,12 @@ SELECTION_BLOCK_SIZES = (2047, 2048, 2049, 4095, 4096, 4097, 6143, 6145, 20003)
 # True before the rest is False: selections that fill the result from one end,
 # so that the blocks that run on the stack are the first or the last ones.
 SELECTION_SPLITS = (0.25, 0.5, 0.9)
+# Shares of True in the random masks of the nonzero cases around the pieces:
+# a few True, where each piece leaves room nearly as large as itself and the
+# pieces are many, and half, where the room halves from piece to piece.
+NONZERO_RANDOM_SHARES = (0.001, 0.05, 0.5)
+# Scales a share to a whole number, for the seed of its random mask.
+NONZERO_SHARE_SCALE = 1000
 
 
 def _split_mask(n: int, share: float, first: bool) -> np.ndarray:
@@ -3920,7 +3968,7 @@ def nonzero_cases() -> Iterator[Case]:
     # matrix, which goes to a kernel of its own.
     matrix_labels = {f"{spelling.text} bool n={n} layout=rows" for spelling in taking for n in LAYOUT_SIZES}
     # The kernel is not called for an empty mask's sake: it takes it and returns nothing.
-    for case in unary_cases("nonzero", {"bool": "nonzero_bool"}, ("u8", "f64", "i64"), spellings):
+    for case in unary_cases("nonzero", {"bool": NONZERO_1D}, ("u8", "f64", "i64"), spellings):
         yield replace(case, expect=NONZERO_2D) if case.label in matrix_labels else case
     for n in LAYOUT_SIZES:
         for byte in BAD_MASK_BYTES:
@@ -3931,15 +3979,32 @@ def nonzero_cases() -> Iterator[Case]:
     yield from nonzero_2d_cases()
 
 
-def _nonzero_block_cases() -> Iterator[Case]:
-    """Yield the cases of `np.nonzero(mask)` around the binding's blocks.
+def _random_share_mask(n: int, share: float) -> np.ndarray:
+    """Return a random mask of `n` elements of which about `share` are True.
 
-    The binding counts the mask, gives the kernel as many of its first bytes
-    as there are True ones, straight into the result, and the rest in blocks,
-    whose indices it offsets by the block's start. These masks put the True
-    elements at one end, so that the first call covers a short or a long part
-    of the mask, and each element count is around a block's edge. A mask with
-    one bad byte, first, last or in its middle, is NumPy's.
+    Args:
+        n: Element count.
+        share: Probability that an element is True.
+
+    Returns:
+        The boolean array, the same on every run for the same arguments.
+    """
+    rng = np.random.default_rng([SEED, n, int(share * NONZERO_SHARE_SCALE)])
+    return rng.random(n) < share
+
+
+def _nonzero_block_cases() -> Iterator[Case]:
+    """Yield the cases of `np.nonzero(mask)` around the binding's pieces.
+
+    The binding counts the mask and gives the kernel as many of its bytes at a
+    time as the result has room for, straight into the result, and pieces of
+    a block through a buffer on the stack once less room is left; on x86-64
+    each piece's indices are then offset by its start (NONZERO_BLOCK in
+    hook_method.c). The split masks put the True elements at one end, so that
+    the first piece covers a short or a long part of the mask; the random ones
+    make a run of pieces that shrink as the room does. Each element count is
+    around a block's edge. A mask with one bad byte, first, last or in its
+    middle, is NumPy's.
 
     Yields:
         The cases.
@@ -3948,7 +4013,10 @@ def _nonzero_block_cases() -> Iterator[Case]:
         for share in SELECTION_SPLITS:
             for first in (False, True):
                 yield Case("nonzero", f"np.nonzero(mask) n={n} first {share} of mask {first}",
-                           partial(_made, partial(_split_mask, n, share, first)), np.nonzero, "nonzero_bool")
+                           partial(_made, partial(_split_mask, n, share, first)), np.nonzero, NONZERO_1D)
+        for share in NONZERO_RANDOM_SHARES:
+            yield Case("nonzero", f"np.nonzero(mask) n={n} random, {share} True",
+                       partial(_made, partial(_random_share_mask, n, share)), np.nonzero, NONZERO_1D)
         for position in (0, n // 2, n - 1):
             yield Case("nonzero", f"np.nonzero(mask) n={n} mask byte {position} is {BAD_MASK_BYTES[0]}",
                        partial(_made, partial(_mask_with_bad_byte, n, position)), np.nonzero, None)
@@ -4311,22 +4379,174 @@ def cumsum_cases(inexact: bool) -> Iterator[Case]:
         yield from _cumsum_out_cases()
 
 
+# The spellings of a cast to float32. The method hook takes the type alone,
+# by position, in the four spellings that name native float32.
+_ASTYPE_F32_SPELLINGS = (
+    Spelling("x.astype(np.float32)", lambda x: x.astype(np.float32)),
+    Spelling("x.astype('float32')", lambda x: x.astype("float32")),
+    Spelling("x.astype('f4')", lambda x: x.astype("f4")),
+    Spelling("x.astype(np.dtype('float32'))", lambda x: x.astype(np.dtype("float32"))),
+    Spelling("x.astype(dtype=np.float32)", lambda x: x.astype(dtype=np.float32), NEVER),
+    Spelling("x.astype(np.float32, copy=False)", lambda x: x.astype(np.float32, copy=False), NEVER),
+    Spelling("x.astype(np.float32, order='F')", lambda x: x.astype(np.float32, order="F"), NEVER),
+    Spelling("x.astype(np.float64)", lambda x: x.astype(np.float64), NEVER),
+    Spelling("x.astype('>f4')", lambda x: x.astype(">f4"), NEVER),
+    Spelling("x.astype(float)", lambda x: x.astype(float), NEVER),
+    Spelling("np.asarray(x, dtype=np.float32)", lambda x: np.asarray(x, dtype=np.float32), NEVER),
+)
+# The spellings of a cast to int64: the same four, naming native int64, of
+# which `np.intp` is the type itself. Python's `int` is NumPy's int64 too, but
+# not by the type object the hook compares, and `np.longlong` is a type of its
+# own; both stay with NumPy.
+_ASTYPE_I64_SPELLINGS = (
+    Spelling("x.astype(np.int64)", lambda x: x.astype(np.int64)),
+    Spelling("x.astype('int64')", lambda x: x.astype("int64")),
+    Spelling("x.astype('i8')", lambda x: x.astype("i8")),
+    Spelling("x.astype(np.dtype('int64'))", lambda x: x.astype(np.dtype("int64"))),
+    Spelling("x.astype(np.intp)", lambda x: x.astype(np.intp)),
+    Spelling("x.astype(dtype=np.int64)", lambda x: x.astype(dtype=np.int64), NEVER),
+    Spelling("x.astype(np.int64, copy=False)", lambda x: x.astype(np.int64, copy=False), NEVER),
+    Spelling("x.astype(np.int64, order='F')", lambda x: x.astype(np.int64, order="F"), NEVER),
+    Spelling("x.astype(np.int32)", lambda x: x.astype(np.int32), NEVER),
+    Spelling("x.astype('>i8')", lambda x: x.astype(">i8"), NEVER),
+    Spelling("x.astype(int)", lambda x: x.astype(int), NEVER),
+    Spelling("x.astype(np.longlong)", lambda x: x.astype(np.longlong), NEVER),
+    Spelling("x.astype(np.float32)", lambda x: x.astype(np.float32), NEVER),
+    Spelling("np.asarray(x, dtype=np.int64)", lambda x: np.asarray(x, dtype=np.int64), NEVER),
+)
+# The largest float32, and float32's smallest normal value, as float64.
+_F32_MAX = float(np.finfo(np.float32).max)
+_F32_TINY = float(np.finfo(np.float32).tiny)
+# Element counts of the arrays of special values of the float64 cast: a few,
+# and the loop's limit and one above it.
+CAST_SPECIAL_SIZES = (1, 3, 16, 100, CAST_F64_F32_MAX_N, CAST_F64_F32_MAX_N + 1)
+
+
+def _flagless(cast: Callable[[np.ndarray], np.ndarray], x: np.ndarray) -> bool:
+    """Say whether NumPy makes a cast without raising a flag it reports.
+
+    Args:
+        cast: Makes the cast.
+        x: The array.
+
+    Returns:
+        False when NumPy's cast overflows, underflows or meets a signalling
+        NaN: the binding then leaves the call to NumPy, which warns.
+    """
+    try:
+        with np.errstate(all="raise"):
+            cast(x)
+    except FloatingPointError:
+        return False
+    return True
+
+
+def _f32_midpoints(n: int) -> np.ndarray:
+    """Return `n` float64 values each exactly halfway between two neighbouring float32 values.
+
+    A cast rounds each to the one of the two whose last bit is zero.
+    """
+    low = values("f32", n)
+    high = np.nextafter(low, np.float32(np.inf))
+    return (low.astype(np.float64) + high.astype(np.float64)) / 2
+
+
+# Float64 values a cast to float32 treats apart, by kind, each array repeating
+# its values to its length: zeros and infinities; float32's largest value and
+# values that round to it; values that round beyond it, of both signs; values
+# that are float32 subnormals exactly; values too small for float32, which
+# round with the underflow flag; and float64's smallest subnormal.
+CAST_SPECIAL_VALUES = {
+    "zeros and infinities": (0.0, -0.0, np.inf, -np.inf, 1.0),
+    "largest float32": (_F32_MAX, -_F32_MAX, float(np.nextafter(_F32_MAX, np.inf)), 3.4028235e38),
+    "overflows": (1.0, 3.4028236e38),
+    "overflows negative": (-1e39, 2.0),
+    "subnormal float32": (_F32_TINY / 2, -_F32_TINY / 4, float(np.float32(1e-45)), 0.5),
+    "underflows": (_F32_TINY / 3, 1.0),
+    "float64 subnormal": (5e-324, 0.25),
+}
+# Float64 NaNs, by kind, as bit patterns: quiet NaNs of both signs whose
+# payloads have bits float32 keeps (the upper 22 of the 51) and bits it drops,
+# and a signalling NaN, for which the cast raises the invalid flag.
+CAST_SPECIAL_BITS = {
+    "quiet NaNs with payloads": (0x7FF8000000000000, 0xFFF8000000000123, 0x7FFC0000F0000001,
+                                 0xFFFFFFFFFFFFFFFF, 0x7FF8000020000000),
+    "signalling NaN": (0x7FF8000000000000, 0x7FF4000000000001),
+}
+# The kind of float64 values that lie halfway between two float32 values
+# (_f32_midpoints).
+CAST_MIDPOINTS = "midpoints"
+
+
+def _cast_specials(kind: str, n: int) -> np.ndarray:
+    """Return `n` float64 values of one kind of interest to a cast to float32.
+
+    Args:
+        kind: A key of CAST_SPECIAL_VALUES or CAST_SPECIAL_BITS, or CAST_MIDPOINTS.
+        n: Element count.
+
+    Returns:
+        A contiguous float64 array.
+    """
+    if kind == CAST_MIDPOINTS:
+        return _f32_midpoints(n)
+    if kind in CAST_SPECIAL_BITS:
+        return np.resize(np.array(CAST_SPECIAL_BITS[kind], np.uint64), n).view(np.float64)
+    return np.resize(np.array(CAST_SPECIAL_VALUES[kind], np.float64), n)
+
+
+def _short_cast_cases(dtype: str, kernel: str, max_n: int, spellings: tuple[Spelling, ...],
+                      neighbours: tuple[str, ...], cast: Callable[[np.ndarray], np.ndarray]) -> Iterator[Case]:
+    """Yield the cases of a cast that a loop of the binding's own takes on short arrays.
+
+    The method hook takes a contiguous array of `dtype` of at most `max_n`
+    elements, empty included, whose cast raises no flag NumPy reports. A
+    larger array, every other layout and element type, and every other
+    spelling are NumPy's.
+
+    Args:
+        dtype: The element type the loop casts from, as a spec name.
+        kernel: The loop's name.
+        max_n: The loop's limit.
+        spellings: The ways of writing the cast; the first, one the loop
+            takes, is swept over every value class.
+        neighbours: Element types the loop leaves to NumPy.
+        cast: Makes the cast the loop takes, to state the expectation.
+    """
+    sizes = tuple(sorted({*VALUE_SIZES, max_n - 1, max_n, max_n + 1}))
+    swept = spellings[0]
+    for n, _, label, maker in value_arrays(dtype, sizes):
+        expect = kernel if n <= max_n and _flagless(cast, maker()) else None
+        yield Case("astype", f"{swept.text} {dtype} {label}", partial(_made, maker), swept.call, expect)
+    layout_sizes = (0, *LAYOUT_SIZES, max_n, max_n + 1)
+    for current in (dtype, *neighbours):
+        own = kernel if current == dtype else None
+        for n, spelling in itertools.product(layout_sizes, spellings):
+            for variant in variants_for(current, n):
+                expect = expectation(own, spelling, variant, n)
+                # The two-dimensional layouts hold the whole rows of n elements.
+                size = n // COLUMNS * COLUMNS if variant.dims == 2 else n
+                if expect == own and own is not None and size > max_n:
+                    expect = None
+                yield Case("astype", f"{spelling.text} {current} n={n} layout={variant.name}",
+                           partial(_built, current, n, variant), spelling.call, expect)
+
+
 def astype_cases() -> Iterator[Case]:
-    """Yield the cases of `astype` from uint8 to float32."""
-    spellings = (
-        Spelling("x.astype(np.float32)", lambda x: x.astype(np.float32)),
-        Spelling("x.astype('float32')", lambda x: x.astype("float32")),
-        Spelling("x.astype('f4')", lambda x: x.astype("f4")),
-        Spelling("x.astype(np.dtype('float32'))", lambda x: x.astype(np.dtype("float32"))),
-        Spelling("x.astype(dtype=np.float32)", lambda x: x.astype(dtype=np.float32), NEVER),
-        Spelling("x.astype(np.float32, copy=False)", lambda x: x.astype(np.float32, copy=False), NEVER),
-        Spelling("x.astype(np.float32, order='F')", lambda x: x.astype(np.float32, order="F"), NEVER),
-        Spelling("x.astype(np.float64)", lambda x: x.astype(np.float64), NEVER),
-        Spelling("x.astype('>f4')", lambda x: x.astype(">f4"), NEVER),
-        Spelling("x.astype(float)", lambda x: x.astype(float), NEVER),
-        Spelling("np.asarray(x, dtype=np.float32)", lambda x: np.asarray(x, dtype=np.float32), NEVER),
-    )
-    yield from unary_cases("astype", {"u8": "cast_u8_f32"}, ("i8", "bool", "u16", "f64"), spellings)
+    """Yield the cases of `astype`: uint8 to float32 by a kernel, and float64 to
+    float32 and int16 to int64 by loops of the binding's own on short arrays."""
+    yield from unary_cases("astype", {"u8": "cast_u8_f32"}, ("i8", "bool", "u16"), _ASTYPE_F32_SPELLINGS)
+    to_f32 = _ASTYPE_F32_SPELLINGS[0].call
+    yield from _short_cast_cases("f64", "cast_f64_f32", CAST_F64_F32_MAX_N, _ASTYPE_F32_SPELLINGS, ("f32",), to_f32)
+    kinds = (*CAST_SPECIAL_VALUES, *CAST_SPECIAL_BITS, CAST_MIDPOINTS)
+    for kind, n in itertools.product(kinds, CAST_SPECIAL_SIZES):
+        maker = partial(_cast_specials, kind, n)
+        expect = "cast_f64_f32" if n <= CAST_F64_F32_MAX_N and _flagless(to_f32, maker()) else None
+        for spelling in _ASTYPE_F32_SPELLINGS[:2]:
+            yield Case("astype", f"{spelling.text} f64 n={n} x={kind}", partial(_made, maker), spelling.call, expect)
+    to_i64 = _ASTYPE_I64_SPELLINGS[0].call
+    yield from _short_cast_cases("i16", "cast_i16_i64", CAST_I16_I64_MAX_N, _ASTYPE_I64_SPELLINGS,
+                                 ("u16", "i8", "i32"), to_i64)
 
 
 def _late_bad_mask(n: int, byte: int) -> np.ndarray:
@@ -4453,6 +4673,71 @@ def _float_sum_cases() -> Iterator[Case]:
                     yield Case("sum", f"{spelling.text} {dtype} n={n} x={cls} flags after",
                                partial(_made, partial(values, dtype, n, cls)),
                                partial(_float_flags_after, spelling.call), kernel)
+
+
+# ------------------------------------------------------------ sum on int64
+
+# Element types beside int64 that the int64 sum's loop leaves to NumPy.
+SUM_I64_NEIGHBOURS = ("u64", "i32")
+# Element counts of the int64 arrays whose sums wrap around: a few, and the
+# loop's limit and one above it.
+SUM_I64_WRAP_SIZES = (1, 2, 3, 16, 100, SUM_I64_MAX_N, SUM_I64_MAX_N + 1)
+# The int64 values of the wrapping arrays, repeated to their length: the
+# extremes of int64 and values near them, whose running sum passes an end of
+# the range, in both directions.
+SUM_I64_WRAP_PATTERNS = {
+    "largest": (I64_MAX,),
+    "smallest": (I64_MIN,),
+    "extremes alternating": (I64_MAX, I64_MIN, I64_MAX, -1),
+    "near the ends": (I64_MAX - 3, 7, I64_MIN + 2, -9, 2**62),
+}
+
+
+def _sum_i64_expect(n: int) -> str | None:
+    """Return the loop a plain contiguous int64 sum of `n` elements should take."""
+    return "sum_i64" if n <= SUM_I64_MAX_N else None
+
+
+def _wrapping(pattern: tuple[int, ...], n: int) -> np.ndarray:
+    """Return `n` int64 values repeating `pattern`."""
+    return np.resize(np.array(pattern, np.int64), n)
+
+
+def _int64_sum_cases() -> Iterator[Case]:
+    """Yield the cases of `sum` on int64.
+
+    The function and method hooks run the binding's own loop for
+    `np.sum(x)` and `x.sum()` alone on a contiguous int64 array of any shape
+    with at most SUM_I64_MAX_N elements, empty and misaligned included. The
+    sum wraps around on overflow, silently, as NumPy's does. Every other
+    spelling, layout and element type, and a larger array, are NumPy's.
+    """
+    spellings = (
+        Spelling("np.sum(x)", np.sum),
+        Spelling("x.sum()", lambda x: x.sum()),
+        *_SUM_LEFT_SPELLINGS,
+    )
+    sizes = tuple(sorted({*VALUE_SIZES, SUM_I64_MAX_N - 1, SUM_I64_MAX_N, SUM_I64_MAX_N + 1}))
+    for spelling in spellings[:2]:
+        for n, _, label, maker in value_arrays("i64", sizes):
+            yield Case("sum", f"{spelling.text} i64 {label}", partial(_made, maker), spelling.call, _sum_i64_expect(n))
+        for (name, pattern), n in itertools.product(SUM_I64_WRAP_PATTERNS.items(), SUM_I64_WRAP_SIZES):
+            yield Case("sum", f"{spelling.text} i64 n={n} x={name}", partial(_made, partial(_wrapping, pattern, n)),
+                       spelling.call, _sum_i64_expect(n))
+    layout_sizes = (0, *LAYOUT_SIZES, SUM_I64_MAX_N, SUM_I64_MAX_N + 1)
+    for dtype in ("i64", *SUM_I64_NEIGHBOURS):
+        kernel = "sum_i64" if dtype == "i64" else None
+        for n, spelling in itertools.product(layout_sizes, spellings):
+            for variant in variants_for(dtype, n):
+                expect = expectation(kernel, spelling, variant, n)
+                # The two-dimensional layouts hold the whole rows of n elements.
+                size = n // COLUMNS * COLUMNS if variant.dims == 2 else n
+                if expect == kernel and kernel is not None and size > SUM_I64_MAX_N:
+                    expect = None
+                yield Case("sum", f"{spelling.text} {dtype} n={n} layout={variant.name}",
+                           partial(_built, dtype, n, variant), spelling.call, expect)
+    for n in (1, 16, SUM_I64_MAX_N):
+        yield Case("sum", f"np.sum(x) longlong n={n}", partial(_longlong, n), np.sum, None)
 
 
 # ------------------------------------------------------ sum along short rows
@@ -4802,6 +5087,7 @@ def sum_cases() -> Iterator[Case]:
     )
     yield from unary_cases("sum", {"u8": "sum_u8", "bool": "sum_u8"}, ("i8", "u16"), spellings)
     yield from _float_sum_cases()
+    yield from _int64_sum_cases()
     yield from sum_rows_cases()
     # A mask holding a byte other than 0 or 1 counts once per element in NumPy.
     for n, byte, spelling in itertools.product(LAYOUT_SIZES, BAD_MASK_BYTES, spellings[:2]):
@@ -7604,7 +7890,8 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax
 
     It is the binding's rule written again in NumPy, so that the sweep over
     the value classes checks both ways of every guard: no index outside
-    [0, n); no signalling NaN; and the call is left to NumPy when the array
+    [0, n); on ARM64, not runs longer than REDUCEAT_MAX_MEAN_RUN on average
+    above REDUCEAT_ANY_RUN_MAX_N elements; no signalling NaN; and the call is left to NumPy when the array
     holds a negative zero and a result is a zero, or holds NaNs of more than
     one bit pattern and a result is a NaN; and, on x86-64, when a result of
     np.maximum or np.minimum is a NaN. The rule is otherwise the same for
@@ -7620,6 +7907,9 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax
     """
     n = len(x)
     if n == 0 or len(starts) == 0 or starts.min() < 0 or starts.max() >= n:
+        return False
+    # On ARM64, long runs of a large array are NumPy's (reduceat_runs_too_long).
+    if REDUCEAT_MAX_MEAN_RUN is not None and n > REDUCEAT_ANY_RUN_MAX_N and n // len(starts) > REDUCEAT_MAX_MEAN_RUN:
         return False
     unsigned, sign, magnitude, infinity, quiet = _FLOAT_BITS[x.dtype.itemsize]
     bits = x.view(unsigned)
@@ -7900,7 +8190,44 @@ def reduceat_cases() -> Iterator[Case]:
                                  nan_some, partial(_regular_starts, _REDUCEAT_RUN, n),
                                  partial(_invalid_flag_after, ufunc.reduceat), ufunc=ufunc)
     yield from _reduceat_guard_cases()
+    yield from _reduceat_long_run_cases()
     yield from _reduceat_layout_cases()
+
+
+# The ARM64 bounds of hook_method.c, written out rather than read from the
+# binding, so that a change to them fails these cases until they change too:
+# REDUCEAT_MAX_MEAN_RUN, the longest mean run taken above
+# REDUCEAT_ANY_RUN_MAX_N elements, up to which every run length is taken.
+_ARM64_MAX_MEAN_RUN = 96
+_ARM64_ANY_RUN_MAX_N = 2048
+# Runs of each regular start of the cases either side of the mean-run bound,
+# and how many runs: enough that the array is above _ARM64_ANY_RUN_MAX_N.
+_REDUCEAT_BOUND_RUNS = (_ARM64_MAX_MEAN_RUN, _ARM64_MAX_MEAN_RUN + 1)
+_REDUCEAT_BOUND_COUNT = 50
+# Element counts of one run either side of REDUCEAT_ANY_RUN_MAX_N, up to which
+# every run length is taken on ARM64.
+_REDUCEAT_ONE_RUN_SIZES = (_ARM64_ANY_RUN_MAX_N, _ARM64_ANY_RUN_MAX_N + 1)
+
+
+def _reduceat_long_run_cases() -> Iterator[Case]:
+    """Yield the calls either side of the ARM64 bound on long runs, with the expectation stated.
+
+    On ARM64 the binding leaves a call to NumPy above 2,048 elements when
+    its runs average more than 96 elements (n // len(starts)); runs of exactly
+    96 and one run of 2,048 elements are taken, runs of 97 and one run of 2,049
+    are not. On x86-64 every one is taken.
+    """
+    for (ufunc, dtype), kernel in _REDUCEAT_KERNELS.items():
+        name = f"np.{ufunc.__name__}.reduceat(x, s) {dtype}"
+        for run in _REDUCEAT_BOUND_RUNS:
+            n = run * _REDUCEAT_BOUND_COUNT
+            taken = not ON_ARM64 or run <= _ARM64_MAX_MEAN_RUN
+            yield _reduceat_case(f"{name} n={n} s=runs of {run}", partial(values, dtype, n),
+                                 partial(_regular_starts, run, n), expect=kernel if taken else None, ufunc=ufunc)
+        for n in _REDUCEAT_ONE_RUN_SIZES:
+            taken = not ON_ARM64 or n <= _ARM64_ANY_RUN_MAX_N
+            yield _reduceat_case(f"{name} n={n} s=[0]", partial(values, dtype, n), partial(_fixed_starts, (0,)),
+                                 expect=kernel if taken else None, ufunc=ufunc)
 
 
 # ------------------------------------------------------------------- any
@@ -10124,6 +10451,327 @@ def _remainder_layout_cases() -> Iterator[Case]:
                     expect = _remainder_layout_expect(dtype, n, kind, variant)
                     yield Case("remainder", f"{text} {dtype} n={n} layout={variant.name}",
                                partial(_built, dtype, n, variant), call, expect)
+
+
+# ------------------------------------------------------------------ arctan2
+
+# The kernel of float64 `np.arctan2(y, x)`, on ARM64 (hook_loop.c). Elsewhere
+# the loop is not built.
+ATAN2_KERNEL = "atan2_f64" if ON_ARM64 else None
+# Element counts of the value sweep that crosses every value class of y with
+# every one of x: one element, an odd count that leaves the kernel a last
+# element of its own, and a few vectors.
+ATAN2_CROSS_SIZES = (1, 7, 64)
+# Values every pair of which the edge cases try: zeros of both signs,
+# infinities, NaNs (quiet, signalling, negative with a payload), denormals,
+# the smallest normal, the largest double, the bounds of the kernel's vector
+# path (2^-511 and 2^512) and their neighbours, ordinary numbers of both
+# signs, and numbers whose ratios are where the C library's atan2 changes
+# path: 1/8, 1/4, 1/2, 1, 6/7, 3/4.
+ATAN2_EDGE_VALUES = (
+    0.0, -0.0, np.inf, -np.inf, np.nan, np.uint64(0x7FF4000000000001).view(np.float64),
+    np.uint64(0xFFF8000000000123).view(np.float64), 5e-324, -5e-324, 2.0**-1022, -(2.0**-1022),
+    np.finfo(np.float64).max, -np.finfo(np.float64).max, 2.0**-511, 2.0**-512, 2.0**512, 2.0**511,
+    1e-300, 1e300, 1.0, -1.0, 0.5, 0.25, 0.125, 8.0, 6.0, 7.0, 3.0, 4.0, -2.0, 0.1, -0.3,
+)
+# Element count of the cases spread over every magnitude, and of the cases
+# placed beside the ratios where the algorithm changes path.
+ATAN2_SPREAD_N = 4096
+# Exponent range of the values spread over every magnitude.
+ATAN2_EXPONENTS = (-1074, 1023)
+# Ratios of y to x beside which the path cases place their points, and how
+# many units in the last place either side they go.
+ATAN2_RATIOS = (1.0, 0.5, 0.25, 0.125, 2.0, 4.0, 8.0, 6.0 / 7.0, 0.75, 0.4, 1.0 / 3.0)
+ATAN2_ULPS = 4
+# Element counts of the timed sizes, compared as wholes.
+ATAN2_LARGE_SIZES = (100000, 1048576)
+# Element types the layouts and spellings are swept on: only float64 is
+# served. Integers are converted to float64 first.
+ATAN2_SWEPT_TYPES = ("f64", "f32", "i64")
+# Layouts on which a plain call must be taken: NumPy hands the loop the
+# arrays' own memory, contiguous or strided, which the hook takes either way.
+# On the others (misaligned, byte-swapped, a list, a masked array, a 0-d
+# array) NumPy may copy or convert first, or the call may fail to broadcast;
+# into a read-only array an `out=` spelling is an error.
+ATAN2_TAKEN_LAYOUTS = ("contiguous", "strided", "reversed", "memmap", "subclass", "rows", "fortran_rows")
+# The number of the spellings that pass a number for y or for x.
+ATAN2_NUMBER = 0.5
+
+
+def _atan2_rng(label: str) -> np.random.Generator:
+    """Return a generator seeded from SEED and `label`, so that each maker's data is fixed and its own."""
+    return np.random.default_rng([SEED, *b"atan2", *label.encode()])
+
+
+def _atan2_pair(make_y: Callable[[], np.ndarray], make_x: Callable[[], np.ndarray]) -> tuple:
+    """Build the two arguments of a case, y and x, from one maker each."""
+    return make_y(), make_x()
+
+
+def _atan2_edges() -> tuple:
+    """Build every ordered pair of ATAN2_EDGE_VALUES, then the same pairs shuffled.
+
+    In order, each value meets every other at a fixed place in a vector of
+    the kernel; shuffled, it meets them beside other kinds of pair.
+    """
+    edges = np.array(ATAN2_EDGE_VALUES, dtype=np.float64)
+    y, x = np.repeat(edges, len(edges)), np.tile(edges, len(edges))
+    order = _atan2_rng("edges").permutation(len(y))
+    return np.concatenate([y, y[order]]), np.concatenate([x, x[order]])
+
+
+def _atan2_spread() -> tuple:
+    """Build ATAN2_SPREAD_N points whose coordinates have either sign and any exponent."""
+    rng = _atan2_rng("spread")
+    lo, hi = ATAN2_EXPONENTS
+
+    def one() -> np.ndarray:
+        """Return one coordinate per point."""
+        return np.ldexp(rng.uniform(1.0, 2.0, ATAN2_SPREAD_N), rng.integers(lo, hi, ATAN2_SPREAD_N, endpoint=True)) \
+            * rng.choice([-1.0, 1.0], ATAN2_SPREAD_N)
+
+    return one(), one()
+
+
+def _atan2_paths(exponent: int) -> tuple:
+    """Build ATAN2_SPREAD_N points beside the ratios where the C library's atan2 changes path.
+
+    Args:
+        exponent: Power of two around which x lies.
+
+    Returns:
+        (y, x), each y[i] within ATAN2_ULPS units in the last place of x[i]
+        times one of ATAN2_RATIOS, either sign on either.
+    """
+    rng = _atan2_rng(f"paths {exponent}")
+    n = ATAN2_SPREAD_N
+    x = np.ldexp(rng.uniform(0.5, 1.0, n), exponent + rng.integers(-2, 3, n))
+    y = x * rng.choice(ATAN2_RATIOS, n)
+    y = (y.view(np.int64) + rng.integers(-ATAN2_ULPS, ATAN2_ULPS + 1, n)).view(np.float64)
+    return y * rng.choice([-1.0, 1.0], n), x * rng.choice([-1.0, 1.0], n)
+
+
+def _atan2_gradients(n: int) -> tuple:
+    """Build `n` gradients of an 8-bit image scaled to [0, 1]: many zeros and many ties, as skimage's hog meets."""
+    rng = _atan2_rng(f"gradients {n}")
+    return rng.integers(-255, 256, n) / 255.0, rng.integers(-255, 256, n) / 255.0
+
+
+def _atan2_normal(n: int) -> tuple:
+    """Build `n` points with standard normal coordinates."""
+    rng = _atan2_rng(f"normal {n}")
+    return rng.standard_normal(n), rng.standard_normal(n)
+
+
+def _atan2(y, x):
+    """Call `np.arctan2(y, x)`."""
+    return np.arctan2(y, x)
+
+
+def _atan2_errstate(setting: str, y, x):
+    """Call `np.arctan2(y, x)` with every floating-point error set to `setting`.
+
+    Args:
+        setting: A value np.errstate takes: "raise", "warn" or "ignore".
+        y: The ordinates.
+        x: The abscissae.
+
+    Returns:
+        What np.arctan2 returns.
+    """
+    with np.errstate(all=setting):
+        return np.arctan2(y, x)
+
+
+def _atan2_out_y(y, x):
+    """Call `np.arctan2(y, x, out=y)`, and return what it returns and y."""
+    return np.arctan2(y, x, out=y), y
+
+
+def _atan2_out_x(y, x):
+    """Call `np.arctan2(y, x, out=x)`, and return what it returns and x."""
+    return np.arctan2(y, x, out=x), x
+
+
+def _atan2_out_other(y, x):
+    """Call `np.arctan2(y, x, out=out)` into a new array of the result's shape and type."""
+    out = np.empty(np.broadcast(np.asarray(y), np.asarray(x)).shape, np.result_type(np.asarray(y), np.asarray(x), 1.0))
+    return np.arctan2(y, x, out=out), out
+
+
+def _atan2_same(y, x):
+    """Call `np.arctan2(y, y)`: one array as both operands."""
+    return np.arctan2(y, y)
+
+
+def _atan2_number_x(y, x):
+    """Call `np.arctan2(y, 0.5)`: x is a number, which the loop sees as a step of zero."""
+    return np.arctan2(y, ATAN2_NUMBER)
+
+
+def _atan2_number_y(y, x):
+    """Call `np.arctan2(0.5, x)`: y is a number, which the loop sees as a step of zero."""
+    return np.arctan2(ATAN2_NUMBER, x)
+
+
+def _atan2_shifted_out(y, x):
+    """Call `np.arctan2(y[1:], x[1:], out=y[:-1])`: the output overlaps y one element behind it."""
+    a = np.asarray(y)
+    if a.ndim != 1 or a.size < 2:
+        return np.arctan2(y, x)
+    return np.arctan2(a[1:], np.asarray(x)[1:], out=a[:-1]), a
+
+
+def _atan2_where(y, x):
+    """Call `np.arctan2(y, x, out=zeros, where=mask)`, every third element masked."""
+    shape = np.broadcast(np.asarray(y), np.asarray(x)).shape
+    mask = (np.arange(int(np.prod(shape))) % 3 != 0).reshape(shape)
+    out = np.zeros(shape, np.result_type(np.asarray(y), np.asarray(x), 1.0))
+    return np.arctan2(y, x, out=out, where=mask)
+
+
+def _atan2_reduce(y, x):
+    """Call `np.arctan2.reduce(y)`.
+
+    Over one dimension the loop's output steps by zero and is its y, each
+    result the next element's y, which is NumPy's. Over the rows of a matrix
+    the output is a whole row and exactly the loop's y, which the kernel
+    takes, a row at a time.
+    """
+    return np.arctan2.reduce(y)
+
+
+def _atan2_accumulate(y, x):
+    """Call `np.arctan2.accumulate(y)`: the loop's y is its output one element behind, which is NumPy's."""
+    return np.arctan2.accumulate(y)
+
+
+def _atan2_degrees(y, x):
+    """Call `np.rad2deg(np.arctan2(y, x)) % 180`, as skimage's hog does."""
+    return np.rad2deg(np.arctan2(y, x)) % 180
+
+
+# The spellings of the layout sweep: label, call, and whether the loop TAKES
+# a plain float64 call, NEVER does, or MAYBE does.
+ATAN2_SPELLINGS = (
+    ("np.arctan2(y, x)", _atan2, TAKES),
+    ("np.arctan2(y, x, out=y)", _atan2_out_y, TAKES),
+    ("np.arctan2(y, x, out=x)", _atan2_out_x, TAKES),
+    ("np.arctan2(y, x, out=out)", _atan2_out_other, TAKES),
+    ("np.arctan2(y, y)", _atan2_same, TAKES),
+    ("np.rad2deg(np.arctan2(y, x)) % 180", _atan2_degrees, TAKES),
+    ("np.arctan2(y, 0.5)", _atan2_number_x, TAKES),
+    ("np.arctan2(0.5, x)", _atan2_number_y, TAKES),
+    ("np.arctan2(y[1:], x[1:], out=y[:-1])", _atan2_shifted_out, MAYBE),
+    ("np.arctan2(y, x, where=mask)", _atan2_where, MAYBE),
+    ("np.arctan2.reduce(y)", _atan2_reduce, MAYBE),
+    ("np.arctan2.accumulate(y)", _atan2_accumulate, NEVER),
+)
+
+
+def atan2_cases() -> Iterator[Case]:
+    """Yield the cases of `np.arctan2(y, x)`.
+
+    On ARM64 the kernel takes a float64 call whose output does not step by
+    zero and is y, is x, or shares no byte with either: contiguous operands
+    directly, strided ones and a number for y or x gathered in blocks. An
+    output that overlaps an input in part, the accumulator of
+    np.arctan2.reduce, other element types and other ufuncs are NumPy's. On
+    other architectures every call is NumPy's.
+    """
+    yield from _atan2_value_cases()
+    yield from _atan2_edge_cases()
+    yield from _atan2_layout_cases()
+
+
+def _atan2_value_cases() -> Iterator[Case]:
+    """Yield every float64 value class of y beside random x, and of x beside random y, at every size; then every pair of classes at ATAN2_CROSS_SIZES."""
+    random_y = {n: partial(values, "f64", n, arg="y") for n in VALUE_SIZES}
+    random_x = {n: partial(values, "f64", n, arg="x") for n in VALUE_SIZES}
+    for n, _cls, label, make in value_arrays("f64", arg="y"):
+        yield Case(ATAN2, f"np.arctan2(y, x) f64 {label} x=random", partial(_atan2_pair, make, random_x[n]), _atan2,
+                   ATAN2_KERNEL)
+    for n, _cls, label, make in value_arrays("f64", arg="x"):
+        yield Case(ATAN2, f"np.arctan2(y, x) f64 {label} y=random", partial(_atan2_pair, random_y[n], make), _atan2,
+                   ATAN2_KERNEL)
+    for (n, _cy, label_y, make_y), (m, _cx, label_x, make_x) in itertools.product(
+            value_arrays("f64", ATAN2_CROSS_SIZES, "y"), value_arrays("f64", ATAN2_CROSS_SIZES, "x")):
+        if n == m:
+            yield Case(ATAN2, f"np.arctan2(y, x) f64 {label_y} {label_x.split(' ', 1)[1]}",
+                       partial(_atan2_pair, make_y, make_x), _atan2, ATAN2_KERNEL)
+
+
+def _atan2_edge_cases() -> Iterator[Case]:
+    """Yield the cases built to reach every path of the C library's atan2 and every flag it raises.
+
+    Every pair of ATAN2_EDGE_VALUES, points of every magnitude, points beside
+    the ratios where the algorithm changes path at ordinary magnitudes and at
+    the bounds of the kernel's vector path, and signalling and negative NaNs,
+    each under np.errstate set to raise, warn and ignore; then the timed
+    sizes.
+    """
+    makers = [("every pair of edge values", _atan2_edges), (f"every magnitude n={ATAN2_SPREAD_N}", _atan2_spread)]
+    makers += [(f"beside the path ratios at 2^{e} n={ATAN2_SPREAD_N}", partial(_atan2_paths, e))
+               for e in (0, -30, 40, -511, 511)]
+    makers.append(("signalling and negative NaNs n=1000",
+                   partial(_atan2_pair, partial(unusual_nans, "f64", 1000), partial(values, "f64", 1000, arg="x"))))
+    for label, make in makers:
+        for setting in ("raise", "warn", "ignore"):
+            yield Case(ATAN2, f"np.errstate(all={setting!r}) np.arctan2(y, x) f64 {label}", make,
+                       partial(_atan2_errstate, setting), ATAN2_KERNEL)
+    for n in ATAN2_LARGE_SIZES:
+        yield Case(ATAN2, f"np.arctan2(y, x) f64 n={n} normal", partial(_atan2_normal, n), _atan2, ATAN2_KERNEL)
+        yield Case(ATAN2, f"np.rad2deg(np.arctan2(y, x)) % 180 f64 n={n} gradients", partial(_atan2_gradients, n),
+                   _atan2_degrees, ATAN2_KERNEL)
+
+
+def _atan2_layout_expect(dtype: str, n: int, kind: str, y_variant: Variant, x_variant: Variant) -> str | None:
+    """Say whether the loop takes one case of the layout sweep.
+
+    Args:
+        dtype: One of ATAN2_SWEPT_TYPES.
+        n: Element count.
+        kind: TAKES, NEVER or MAYBE, for plain float64 arrays.
+        y_variant: The layout of y.
+        x_variant: The layout of x.
+
+    Returns:
+        The kernel's name for a plain float64 call it takes; ANY where NumPy
+        decides (another layout, a spelling that MAYBE takes, integers that
+        NumPy converts to float64 first); None otherwise, and wherever the
+        loop is not built.
+    """
+    if ATAN2_KERNEL is None or kind == NEVER or n == 0:
+        return None
+    if dtype == "f64":
+        taken = kind == TAKES and {y_variant.name, x_variant.name} <= set(ATAN2_TAKEN_LAYOUTS) \
+            and y_variant.dims == x_variant.dims
+        return ATAN2_KERNEL if taken else ANY
+    if dtype == "f32":
+        return ANY if "list" in (y_variant.name, x_variant.name) else None
+    return ANY
+
+
+def _atan2_layout_cases() -> Iterator[Case]:
+    """Yield every spelling with y and then x in every layout, the other contiguous, for every swept type, empty and at the layout sizes."""
+    for dtype in ATAN2_SWEPT_TYPES:
+        for n in (0, *LAYOUT_SIZES):
+            for text, call, kind in ATAN2_SPELLINGS:
+                for variant in variants_for(dtype, n):
+                    pairs = (("y", variant, CONTIGUOUS), ("x", CONTIGUOUS, variant))
+                    if variant.dims > 1:
+                        # Both in the same two-dimensional layout, so that they broadcast.
+                        pairs = (("both", variant, variant),)
+                    for which, y_variant, x_variant in pairs:
+                        make = partial(_atan2_pair, partial(_atan2_built, dtype, n, y_variant, "y"),
+                                       partial(_atan2_built, dtype, n, x_variant, "x"))
+                        yield Case(ATAN2, f"{text} {dtype} n={n} {which} layout={variant.name}", make, call,
+                                   _atan2_layout_expect(dtype, n, kind, y_variant, x_variant))
+
+
+def _atan2_built(dtype: str, n: int, variant: Variant, arg: str) -> object:
+    """Build one operand of a layout case: random values of `dtype` in a variant."""
+    return variant.build(values(dtype, n, arg=arg))
 
 
 # --- bottleneck's nanmean, nanstd, nanmin and nanmax -----------------------
@@ -12783,6 +13431,7 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "inplace": inplace_cases,
     "compare": compare_cases,
     "remainder": remainder_cases,
+    "arctan2": atan2_cases,
     **{f"bn.{function}": partial(bottleneck_cases, function) for function in BN_FUNCTIONS},
     "bn.nanmedian": nanmedian_cases,
     "argsort": argsort_cases,

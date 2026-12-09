@@ -12,7 +12,7 @@ _Thread_local hk_argext_call hk_argext_mark;
 PyTypeObject *hk_ndarray_type;
 
 // Kernel names, in the order of hk_kernel.
-static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
+const char *const hk_kernel_names[HK_KERNEL_COUNT] = {
     "argmax_f32", "argmax_f64", "argmin_f32", "argmin_f64",
     "clip_f32", "clip_f64",
     "compress_f32", "compress_f64", "maskfill_f64", "maskfill_f32", "nonzero_bool",
@@ -32,6 +32,8 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "cummax_f64",
     "nanmean_f64", "nanvar_f64",
     "unique_counts_i64", "unique_inverse_i64",
+    "atan2_f64",
+    "nonzero_from_bool",
     // Served through bottleneck's functions.
     "nanmean_cols_f64", "nanstd_cols_f64", "nanmin_cols_f64", "nanmax_cols_f64",
     "nanmean_rows_f64", "nanstd_rows_f64", "nanmin_rows_f64", "nanmax_rows_f64",
@@ -51,10 +53,11 @@ static const char *const HK_KERNEL_NAMES[HK_KERNEL_COUNT] = {
     "searchsorted_edges_f64", "searchsorted_edges_f32", "searchsorted_edges_i64",
     "ufunc_lane",
     "nanargmax_f32", "nanargmax_f64", "mean_f64", "flatnonzero_bool", "ix_i64",
+    "sum_i64", "cast_f64_f32", "cast_i16_i64",
 };
 
 // Operation names, in the order of hk_operation.
-static const char *const HK_OPERATION_NAMES[HK_OPERATION_COUNT] = {
+const char *const hk_operation_names[HK_OPERATION_COUNT] = {
     "argmax", "argmin", "clip", "compress", "maskfill",
     "nonzero", "cumsum", "astype", "sum", "count_nonzero",
     "histogram", "bincount", "isin", "searchsorted", "interp",
@@ -153,8 +156,8 @@ static PyObject *counter_dict(const char *const *names, _Atomic uint64_t *counte
 // counters() -> (taken, passed): calls each kernel took, by kernel name, and
 // calls each operation's hooks passed on to NumPy, by operation name.
 static PyObject *binding_counters(PyObject *module, PyObject *unused) {
-    PyObject *taken = counter_dict(HK_KERNEL_NAMES, hk_taken, HK_KERNEL_COUNT);
-    PyObject *passed = counter_dict(HK_OPERATION_NAMES, hk_passed, HK_OPERATION_COUNT);
+    PyObject *taken = counter_dict(hk_kernel_names, hk_taken, HK_KERNEL_COUNT);
+    PyObject *passed = counter_dict(hk_operation_names, hk_passed, HK_OPERATION_COUNT);
     PyObject *result = taken && passed ? PyTuple_Pack(2, taken, passed) : NULL;
     Py_XDECREF(taken);
     Py_XDECREF(passed);
@@ -180,7 +183,7 @@ static PyObject *binding_forget(PyObject *module, PyObject *const *args, Py_ssiz
     const unsigned long long calls = PyLong_AsUnsignedLongLong(args[1]);
     if (PyErr_Occurred()) return NULL;
     for (int i = 0; i < HK_KERNEL_COUNT; i++) {
-        if (PyUnicode_CompareWithASCIIString(args[0], HK_KERNEL_NAMES[i]) == 0) {
+        if (PyUnicode_CompareWithASCIIString(args[0], hk_kernel_names[i]) == 0) {
             const uint64_t now = atomic_load_explicit(&hk_taken[i], memory_order_relaxed);
             atomic_store_explicit(&hk_taken[i], now > calls ? now - calls : 0, memory_order_relaxed);
             Py_RETURN_NONE;
@@ -207,6 +210,10 @@ static PyMethodDef binding_methods[] = {
     {"reset_counters", binding_reset_counters, METH_NOARGS, "Set every counter to zero."},
     {"forget", (PyCFunction)(void (*)(void))binding_forget, METH_FASTCALL, "Take calls off a kernel's counter."},
     {"set_inexact", binding_set_inexact, METH_O, "Allow or forbid kernels that are not bit-identical to NumPy."},
+    {"set_profiling", hk_binding_set_profiling, METH_O, "Start or stop recording why calls are left to NumPy."},
+    {"profile_mark", hk_binding_profile_mark, METH_NOARGS, "Open a watched call on this thread."},
+    {"profile_outcome", hk_binding_profile_outcome, METH_NOARGS, "Close this thread's innermost watched call and say what it came to."},
+    {"profile_passes", hk_binding_profile_passes, METH_NOARGS, "Return the calls left to NumPy, by operation and trail."},
     {NULL, NULL, 0, NULL},
 };
 

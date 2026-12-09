@@ -8,6 +8,9 @@ were checked against NumPy and timed against it. Existing NumPy code then
 runs faster with no other change. A call a kernel does not handle goes to
 NumPy exactly as it was written. `uninstall()` puts every pointer back, and
 `report()` shows what is installed and how often each kernel ran.
+`profile()` records which NumPy calls a block of code makes, and why each
+hooked call that no kernel took was left to NumPy, in a file that can be
+attached to an issue.
 
 Importing this package changes nothing. Only `install()` does, and it covers
 the whole process: every thread and every library that calls NumPy.
@@ -35,8 +38,9 @@ from . import report as _report
 from .environment import BINDING_MODULE, unsupported_reason
 from .hooks import BOTTLENECK_HOOKS, BOTTLENECK_MODULE, HOOKS, Hook, Probe, describe
 from .report import Report
+from .usage import Profile, Usage
 
-__all__ = ["install", "uninstall", "enabled", "report", "Report", "__version__"]
+__all__ = ["install", "uninstall", "enabled", "report", "profile", "Report", "Profile", "Usage", "__version__"]
 
 # The installed release, from the package metadata; meson.build is its source.
 __version__ = importlib.metadata.version(__name__)
@@ -442,6 +446,36 @@ def report() -> Report:
             applied = frozenset(hook.name for hook in HOOKS if binding.applied(hook.name))
         return _report.build(__version__, _state.installed, _state.unsupported, _state.inexact, np.__version__,
                              applied, taken, passed, tuple(_state.problems), _pending_hooks())
+
+
+def profile() -> Profile:
+    """Record the NumPy calls a `with` block makes, and what hotkernels did with each.
+
+        with hotkernels.profile() as p:
+            run_my_code()
+        p.save("numpy-usage.json")
+        print(p)
+
+    For each NumPy function, method and ufunc called from Python code: the
+    number of calls and their time, by the first argument's element type,
+    size range and memory layout, and whether a kernel took them. For every
+    hooked call left to NumPy, operators and indexing among them, the
+    conditions it did not meet. What is recorded holds no array values and no
+    file names, so the saved file can be attached to an issue as it is.
+
+    It records calls from every thread. It does not install hotkernels; call
+    `install()` first, or calls are recorded as NumPy's alone. Calls are
+    watched with `sys.monitoring`, which Python 3.12 brought; on 3.11 only the
+    hooked calls are recorded, and the profile says so.
+
+    Returns:
+        A `Profile`, to use as a context manager. After the block its `usage`
+        holds what was recorded, and `save()` writes it.
+
+    Raises:
+        RuntimeError: On entering the block, when another profile runs.
+    """
+    return Profile()
 
 
 def _pending_hooks() -> dict[str, str]:

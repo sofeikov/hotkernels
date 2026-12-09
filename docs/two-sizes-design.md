@@ -53,6 +53,7 @@ Not done, and owed: every judge run here was made with `--unlocked`, because the
 | The needle of `searchsorted` may be a Python float | Or a Python int that a double holds exactly | `np.searchsorted(a, 3)` is as common, and NumPy converts the int the same way |
 | Nothing about what a call costs when it is passed on | Keyword names are compared in place instead of through a library call | `side='right'` and `left=` reach the hooks' argument matching before being passed on, which cost about 35 ns per call. It is now 10 to 25 ns, on calls of 300 ns and up. A call rejected by its element type still costs under 2 ns |
 | 64 and 1,000 needles timed | 15 needles timed as well (`k15`) | Neither of the two reaches the one-at-a-time path: 64 is a full group at every length of `a`. A faster path for a few needles passed `check` and could not be kept, since `compare` saw nothing ([issue 65](https://github.com/sofeikov/kernel-arena/issues/65)). The third sweep adds about as much to `compare` and `run` as each of the other two |
+| Every timed call has random needles | `interp_f64` also timed with 20,000 queries in order (`ordered`), through a new field of a scalar set, `timed_classes` | NumPy is fast on ordered queries and was faster than the kernel there; random queries never reached a path for them ([issue 237](https://github.com/sofeikov/kernel-arena/issues/237)). The fourth sweep adds about as much to `compare` and `run` as each of the others |
 | Check time not discussed | `judge check searchsorted_f64` takes 22 seconds, down from about two minutes, with three times the cases | Reusing prepared inputs, which the proposal introduced to keep the scalar sets affordable, removed most of what the check cost before |
 
 | Left for later | Issue |
@@ -161,10 +162,13 @@ void interp_f64(const double *x, const double *xp, const double *fp, double *out
 | `k15` | 15 | Fewer than one group, so one query at a time at every `n` on ARM64. Timed |
 | `k16`, `k17`, `k63`, `k65` | | Either side of both group widths |
 | `many` | 1,000 | Timed |
+| `ordered` | 20,000 | Timed with the queries in order (`timed_classes={"x": "asc"}`): twenty per sample point at 1,024 points |
 
 ### What is timed
 
-Each kernel is timed three times across the sweep of `n`: 15, 64 and 1,000 needles per call. `compare` therefore measures all three, and a change that speeds one up at another's expense shows as such. 64 is one full group and 1,000 is several groups and a leftover, in every path; 15 is fewer than any group, which on ARM64 sends every call down the one-at-a-time path at every length of `a`. Without it no timed call reached that path, and `compare` reported exactly 1.000x for a change to it however much faster it was ([issue 65](https://github.com/sofeikov/kernel-arena/issues/65)).
+Each kernel is timed at least three times across the sweep of `n`: 15, 64 and 1,000 needles per call. `compare` therefore measures all three, and a change that speeds one up at another's expense shows as such. 64 is one full group and 1,000 is several groups and a leftover, in every path; 15 is fewer than any group, which on ARM64 sends every call down the one-at-a-time path at every length of `a`. Without it no timed call reached that path, and `compare` reported exactly 1.000x for a change to it however much faster it was ([issue 65](https://github.com/sofeikov/kernel-arena/issues/65)).
+
+`interp_f64` is timed a fourth time, with 20,000 queries in increasing order (`ordered`). A signal resampled onto a grid, or a gap in one filled, passes increasing positions, and NumPy then starts each search from the previous query's interval: with a million ordered queries against 50,000 sample points it was faster than the kernel on x86-64 ([issue 237](https://github.com/sofeikov/kernel-arena/issues/237)). Random queries never show that case, so a path for ordered queries could not be judged. The count gives twenty queries per sample point at 1,024 points, the issue's ratio; the sweep of `n` takes it from 1,250 per point at 16 to one per 839 at 16,777,216. The queries are the `asc` class, random data sorted, so they follow the sample points' distribution. Only the timing takes them in order: the check tries every class, `asc` among them, in every set.
 
 The figures published so far (8.84x and 22.7x over NumPy "at 1,048,576 elements") were taken with both lengths equal to a million. That shape is no longer timed. The findings and the README are re-measured in the new shape and say which two numbers a figure was taken at.
 

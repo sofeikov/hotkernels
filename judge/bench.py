@@ -127,7 +127,8 @@ def _pool_size(elements: int) -> int:
 
 
 def _inputs(k: Kernel, dist: str, n: int, seed: int,
-            scalars: dict[str, int | float]) -> dict[str, np.ndarray]:
+            scalars: dict[str, int | float], classes: dict[str, str] | None = None,
+            set_name: str = DEFAULT_SCALARS) -> dict[str, np.ndarray]:
     """Build one set of timing inputs, from the spec's distribution or random data.
 
     Args:
@@ -137,15 +138,22 @@ def _inputs(k: Kernel, dist: str, n: int, seed: int,
         seed: Seed of the random data.
         scalars: The scalar values of the call, by argument name. They give
             the length of any input sized by a Scalar.
+        classes: Input argument name -> the value class it takes instead of
+            random data: the timed scalar set's `timed_classes`. Never given
+            with a distribution, which the spec format forbids.
+        set_name: Name of the scalar set the inputs are timed with, whose
+            own `timed_distributions` can name `dist`.
 
     Returns:
         One contiguous array per input argument, by argument name.
     """
-    if k.distributions and dist in k.distributions:
+    make = k.distribution(dist, set_name)
+    if make is not None:
         rng = np.random.default_rng([seed, n, cases._crc(dist)])
-        made = k.distributions[dist](rng, n)
+        made = make(rng, n)
         return {a.name: np.ascontiguousarray(made[a.name], np_dtype(a.dtype)) for a in k.ins}
-    return {a.name: cases.default_input(a, n, seed, scalars) for a in k.ins}
+    classes = classes or {}
+    return {a.name: cases.default_input(a, n, seed, scalars, classes.get(a.name, cases.RANDOM)) for a in k.ins}
 
 
 class Harness:
@@ -302,7 +310,7 @@ def _timing_setup(k: Kernel, harness: Harness, contenders: dict[str, int | None]
     # A scalar can make a buffer longer than `n`; the pool is sized by the
     # largest, so that all of it still fits the fastest cache.
     npool = _pool_size(k.largest_buffer(n, scalars))
-    pool = [_inputs(k, dist, n, seed, scalar_values) for seed in range(npool)]
+    pool = [_inputs(k, dist, n, seed, scalar_values, k.timed_classes(scalars), scalars) for seed in range(npool)]
     outs = _placed_outputs(k, pool, n, scalar_values, placement)
     native_scalars = [scalar_values[a.name] for a in k.scalars]
 
@@ -347,8 +355,9 @@ def measure(k: Kernel, harness: Harness, contenders: dict[str, int | None],
 
     Samples from the contenders are interleaved, and the starting contender
     rotates, so slow drift in the machine affects all of them equally. A
-    kernel with timed scalar sets gets every distribution once per set; the
-    tables are named by `timing_label`.
+    kernel with timed scalar sets gets every distribution once per set, and
+    a set's own `timed_distributions` with that set alone; the tables are
+    named by `timing_label`.
 
     Args:
         k: The kernel's spec.
@@ -362,19 +371,17 @@ def measure(k: Kernel, harness: Harness, contenders: dict[str, int | None],
     Returns:
         The samples, in nanoseconds per call, by table name, size and contender.
     """
-    dists = list(k.distributions) if k.distributions else [DEFAULT_DISTRIBUTION]
     data: Measurements = {}
-    for dist in dists:
-        for scalars in k.timed_scalar_sets:
-            label = timing_label(dist, scalars)
-            data[label] = {}
-            for n in sizes:
-                if n < k.min_n:
-                    continue
-                setup = _timing_setup(k, harness, contenders, dist, n, scalars)
-                data[label][n] = _sample(setup.runners, samples)
-                if progress:
-                    progress(label, n)
+    for dist, scalars in k.timed_tables(DEFAULT_DISTRIBUTION):
+        label = timing_label(dist, scalars)
+        data[label] = {}
+        for n in sizes:
+            if n < k.min_n:
+                continue
+            setup = _timing_setup(k, harness, contenders, dist, n, scalars)
+            data[label][n] = _sample(setup.runners, samples)
+            if progress:
+                progress(label, n)
     return data
 
 

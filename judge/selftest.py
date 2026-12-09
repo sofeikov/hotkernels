@@ -26,14 +26,17 @@ from . import bench as B
 from . import placement as P
 from .build import ARCH, ARM64, X86_64
 from .cases import (DRAWN_SET_COUNT, EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, LARGE_TURNS,
-                    OFF_POWER_SIZES, POSITIONAL, RANDOM, TIE_DISTINCT_VALUES, Case, arg_classes, build_inputs,
-                    fixed_cases, is_large_power, large_cases, large_sizes, make, repeated_class, sizes,
-                    unprepared_cases, unprepared_sizes)
+                    OFF_POWER_SIZES, OPT_IN, POSITIONAL, RANDOM, TIE_DISTINCT_VALUES, Case, arg_classes,
+                    build_inputs, check_timed_classes, classes, fixed_cases, is_large_power, large_cases,
+                    large_sizes, make, nan_pattern_classes, repeated_class, sizes, unprepared_cases,
+                    unprepared_sizes)
 from .check import KERNEL, LINT, NAIVE, CheckResult, build_all, check
 from .draws import float_range, log_uniform_int
 from .render import render
-from .spec import (DEFAULT_SCALARS, EDGES_CLASS, USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size, Times,
-                   drawn_class, element_count, load_spec, np_dtype, parse_drawn_set)
+from .spec import (DEFAULT_SCALARS, EDGES_CLASS, FLOAT_DTYPES, NAN_NEGATIVE, NAN_PATTERNS, NAN_SIGNALLING,
+                   USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size, Times, drawn_class, element_count,
+                   load_spec, np_dtype, parse_drawn_set)
+from .stack import parse_disassembly, stack_issues
 from .worker import CALLING_CONVENTION, MEMORY_SAFETY, WRONG_RESULT
 
 log = logging.getLogger(__name__)
@@ -47,16 +50,31 @@ EXPECT = {
         "ignore_nan": WRONG_RESULT,
         "last_tie": WRONG_RESULT,
         "aligned_only": WRONG_RESULT,
+        # Rebuilds its pointer from a 16-byte boundary and whole elements,
+        # right wherever x is a multiple of 4. Caught only by the `odd`
+        # arrangement, which starts a buffer of 4-byte elements at an odd byte.
+        "element_aligned": WRONG_RESULT,
         # Takes the last of tied maxima from 1,048,576 elements on. Caught
         # only if a class other than `random` and the first positional one
         # is tried above LARGE_MIN_N, which the rotation of classes does.
         "last_tie_large": WRONG_RESULT,
         "overread": MEMORY_SAFETY,
         "clobber_register": CALLING_CONVENTION,
+        # Right, and lowers its stack pointer by two pages before it first
+        # touches the stack: caught only by the stack rule.
+        "unprobed_frame": LINT,
     },
     "compress_f32": {
         "write_past_used": MEMORY_SAFETY,
         "write_input": MEMORY_SAFETY,
+        # Each moves elements through a floating-point register and changes
+        # some NaN on the way, and is right on np.nan, the only NaN the
+        # general classes make. Caught only if the spec's `nan_patterns`
+        # really add their classes. `quiets_signalling` sets the quiet bit
+        # of a signalling NaN and nothing else, so only that pattern's
+        # classes catch it; `canonical_nan` writes every NaN as np.nan.
+        "quiets_signalling": WRONG_RESULT,
+        "canonical_nan": WRONG_RESULT,
     },
     # The same operation with a scratch output buffer. Its correct kernel and
     # its naive C both leave a stray element past the reported output, which is
@@ -94,6 +112,14 @@ EXPECT = {
         "drops_element": WRONG_RESULT,
     },
 }
+# Broken variants that must be caught on one of some value classes and no
+# other: (fixture kernel, variant) -> the classes. The failing case must name
+# one of them, which shows the failure came from the classes the variant
+# exists to test and not from some other fault in it.
+CAUGHT_BY_CLASS = {
+    ("compress_f32", "quiets_signalling"): set(nan_pattern_classes(NAN_SIGNALLING)),
+    ("compress_f32", "canonical_nan"): set(OPT_IN),
+}
 # A broken variant caught only by a scalar set the spec does not list: it clears
 # at most 32 buckets of `tally_u8`'s table, which is right for every listed
 # bucket count and wrong for the larger ones its `draw_scalars` gives. Its step
@@ -111,6 +137,46 @@ _ARCH_EXPECT = {
     # upper halves of the vector registers before returning.
     X86_64: {"argmax_f32": {"beyond_level": LINT, "no_vzeroupper": CALLING_CONVENTION}},
 }
+# Variants that must pass `check`: fixture kernel -> variants, each in the
+# fixture's `<arch>/passing/` directory. `probed_frame` has the frame of
+# argmax_f32/unprobed_frame, lowered a page at a time in a loop: the stack rule
+# must follow the loop and accept it.
+PASSING = {"argmax_f32": ["probed_frame"]}
+# The header of a synthetic disassembly, as objdump prints the kernel's symbol.
+_STACK_HEADER = "0000000000000000 <k>:"
+# Synthetic disassemblies the stack rule is tried on, without building
+# anything: (what it shows, architecture, the instructions as objdump prints
+# them after their address, whether the rule must flag it). The ARM64 ones are
+# in llvm-objdump's spelling (macOS); the x86-64 ones in GNU objdump's (Linux)
+# and llvm-objdump's, since this file may run on either machine.
+_STACK_CASES = [
+    ("two pages in one step", ARM64,
+     ["sub\tsp, sp, #0x2, lsl #12 ; =0x2000", "str\txzr, [sp]", "ret"], True),
+    ("a page at a time, in a loop", ARM64,
+     ["mov\tx4, #0x2", "sub\tsp, sp, #0x1, lsl #12 ; =0x1000", "str\txzr, [sp]", "subs\tx4, x4, #0x1",
+      "b.ne\t0x4 <k+0x4>", "add\tsp, sp, #0x2, lsl #12 ; =0x2000", "ret"], False),
+    ("a page at a time, in a loop that touches nothing", ARM64,
+     ["mov\tx4, #0x2", "sub\tsp, sp, #0x1, lsl #12 ; =0x1000", "subs\tx4, x4, #0x1",
+      "b.ne\t0x4 <k+0x4>", "str\txzr, [sp]", "ret"], True),
+    ("a page, then more before a touch", ARM64,
+     ["sub\tsp, sp, #0x1, lsl #12 ; =0x1000", "sub\tsp, sp, #0x10", "str\txzr, [sp]", "ret"], True),
+    ("a page on one path, more where it joins another", ARM64,
+     ["cbz\tx0, 0x8 <k+0x8>", "sub\tsp, sp, #0x1, lsl #12 ; =0x1000", "sub\tsp, sp, #0x10", "ret"], True),
+    ("an amount held in a register", ARM64, ["sub\tsp, sp, x9", "ret"], True),
+    ("pre- and post-indexed stores", ARM64,
+     ["stp\tx29, x30, [sp, #-0x10]!", "ldp\tx29, x30, [sp], #0x10", "cmp\tsp, x9", "ret"], False),
+    ("three pages in one step", X86_64, ["sub    rsp,0x3008", "mov    QWORD PTR [rsp],0x0", "ret"], True),
+    ("a page at a time, in a loop", X86_64,
+     ["mov    edx,0x2", "sub    rsp,0x1000", "mov    QWORD PTR [rsp],0x0", "dec    edx",
+      "jne    4 <k+0x4>", "add    rsp,0x2000", "ret"], False),
+    ("saved registers and a small frame", X86_64,
+     ["push   rbx", "push   rbp", "sub    rsp,0x8", "vmovdqu XMMWORD PTR [rsp+rcx*8+0x10],xmm0",
+      "add    rsp,0x8", "pop    rbp", "pop    rbx", "notrack jmp r11"], False),
+    ("the red zone below a page", X86_64,
+     ["sub    rsp,0x1000", "vmovdqu XMMWORD PTR [rsp-0x40],xmm0", "ret"], True),
+    ("two pages in one step, in llvm-objdump's spelling", X86_64,
+     ["cmp\trdx, 0x8000", "jae\t0x3 <k+0x3>", "sub\trsp, 0x2000", "ret"], True),
+]
 # A variant that is correct but slow: it must pass correctness and then be
 # reported as significantly slower than naive C.
 SLOW_KERNEL, SLOW_VARIANT = "argmax_f32", "slow"
@@ -142,6 +208,14 @@ _UNSORTED_FROM_N = 16
 # The float types whose `exact_sum` class is inspected, and the seed it is made with.
 _EXACT_SUM_TYPES = ("f32", "f64")
 _EXACT_SUM_SEED = 1
+# The seed the NaN pattern classes are inspected with, and the smallest size
+# at which a scattered class must hold some NaN: its share is NAN_SHARE, so
+# at 64 elements the chance of none is about 0.8**64, one in 1.6 million, and
+# the seed is fixed.
+_NAN_PATTERN_SEED = 419
+_NAN_SOME_MIN_N = 64
+# A name that is not a NaN pattern, which the spec format must refuse.
+_UNKNOWN_NAN_PATTERN = "quiet"
 
 # The spec the `edges` class is inspected on: a histogram, whose edges are
 # many, in ranges of every scale up to the top of float64. Its sizes stop
@@ -173,6 +247,38 @@ _EDGES_FULL_FROM_N = 200
 _TIMES_FACTOR = 3
 _TIMES_SIZES = [0, 1, 17, 4096]
 _TIMES_BAD_FACTORS = [0, -1, 1.5, True]
+
+# The probe spec of `timed_classes`: its queries' count in both its sets, the
+# sample points it is timed at, and the scalar set that times them in order.
+_TIMED_CLASS_QUERIES = 257
+_TIMED_CLASS_N = 100
+_TIMED_CLASS_SET = "ordered"
+# Fields of a scalar set the spec format must refuse, by what is wrong with
+# them, each with the `timed_classes` it gives. The class must be checked when
+# the cases are made, the rest when the spec loads.
+_BAD_TIMED_CLASSES = {
+    "a set that is not timed": ({"x": "asc"}, False),
+    "an argument that is not an input": ({"out": "asc"}, True),
+    "an unknown class": ({"x": "sideways"}, True),
+    "a positional class": ({"x": sorted(POSITIONAL)[0]}, True),
+}
+
+# The probe spec of `timed_distributions`: the kernel's own distribution, the
+# timed set with one of its own, that distribution's name, the value every
+# element of its input has, and the element count it is built at.
+_SET_DIST_KERNEL = "own"
+_SET_DIST_SET = "wide"
+_SET_DIST_NAME = "spread"
+_SET_DIST_VALUE = 7.0
+_SET_DIST_N = 100
+# Fields of a scalar set the spec format must refuse, by what is wrong with
+# them: (whether the set is timed, whether the kernel has distributions, the
+# set's own distributions' names).
+_BAD_SET_DISTRIBUTIONS = {
+    "a set that is not timed": (False, True, [_SET_DIST_NAME]),
+    "a kernel without distributions": (True, False, [_SET_DIST_NAME]),
+    "a name the kernel's distributions use": (True, True, [_SET_DIST_KERNEL]),
+}
 
 
 @dataclass
@@ -207,6 +313,46 @@ def _correct_outcome(name: str) -> Outcome:
                    f"unexpectedly failed: {_describe_failure(result)} [{result.failure.case}]")
 
 
+def _passing_outcome(name: str, variant: str) -> Outcome:
+    """Check that a variant that keeps to every rule passes.
+
+    Args:
+        name: The fixture kernel.
+        variant: The variant, a file in the fixture's `<arch>/passing/` directory.
+
+    Returns:
+        Passed when `check` accepts the variant.
+    """
+    label = f"{name}/{variant} (passing)"
+    asm = FIXTURES / name / ARCH / "passing" / f"{variant}.s"
+    result = check(FIXTURES / name, asm=asm, tag=f"passing-{variant}")
+    if result.ok:
+        return Outcome(label, True, f"passed {result.cases:,} cases")
+    return Outcome(label, False, f"unexpectedly failed: {_describe_failure(result)} [{result.failure.case}]")
+
+
+def _stack_outcomes() -> Iterator[Outcome]:
+    """Check the stack rule on synthetic disassemblies of both architectures.
+
+    The fixtures try the rule only on this machine's architecture and its
+    objdump; these try both, in the spellings of both objdumps.
+
+    Returns:
+        One outcome per case of _STACK_CASES: passed when the rule flags the
+        case exactly when it must.
+    """
+    for what, arch, lines, flagged in _STACK_CASES:
+        # Each instruction is given four bytes, which is all the analysis
+        # needs: the branch targets above are written to match.
+        text = "\n".join([_STACK_HEADER, *(f"{4 * n:8x}:\t{line}" for n, line in enumerate(lines))])
+        issues = stack_issues(*parse_disassembly(text, "k", arch), arch)
+        label = f"stack rule ({arch}): {what}"
+        if bool(issues) == flagged:
+            yield Outcome(label, True, issues[0] if issues else "accepted")
+        else:
+            yield Outcome(label, False, f"flagged: {issues[0]}" if issues else "NOT flagged")
+
+
 def _broken_outcome(name: str, variant: str, expected: str) -> Outcome:
     """Check that a broken variant is rejected, and for the expected reason."""
     label = f"{name}/{variant}"
@@ -214,6 +360,13 @@ def _broken_outcome(name: str, variant: str, expected: str) -> Outcome:
     if result.ok:
         return Outcome(label, False, f"was NOT caught (expected: {expected})")
     caught_correctly = result.failure.category == expected and result.failure.who == KERNEL
+    classes = CAUGHT_BY_CLASS.get((name, variant))
+    if caught_correctly and classes is not None:
+        picked = {cls for _arg, cls, _p in Case.parse(result.failure.case).picks} if result.failure.case else set()
+        if not picked & classes:
+            return Outcome(label, False, f"caught as {_describe_failure(result)} [{result.failure.case}], "
+                                         f"expected on one of {sorted(classes)}")
+        return Outcome(label, True, f"caught as {_describe_failure(result)} [{result.failure.case}]")
     if caught_correctly:
         return Outcome(label, True, f"caught as {_describe_failure(result)}")
     return Outcome(label, False, f"caught as {_describe_failure(result)}, expected {expected}")
@@ -444,6 +597,118 @@ def _exact_sum_outcomes() -> Iterator[Outcome]:
     found = [flaw for dtype_name in _EXACT_SUM_TYPES for flaw in _exact_sum_flaws(dtype_name)]
     yield Outcome("exact_sum (values)", not found,
                   found[0] if found else "whole, nonzero, every sum exact, at every size")
+
+
+def _nan_pattern_spec(dtype_name: str, patterns: tuple = NAN_PATTERNS) -> Kernel:
+    """Build a spec whose one input opts into NaN patterns, for inspecting the classes without running a kernel.
+
+    Args:
+        dtype_name: `f32` or `f64`.
+        patterns: The input's `nan_patterns`.
+
+    Returns:
+        A spec with the input `x` and a second input `y` of the same type
+        that opts into nothing.
+    """
+    return Kernel(name="nan_patterns_probe", returns="void",
+                  args=[In("x", dtype_name, nan_patterns=patterns), In("y", dtype_name), Size("n")],
+                  oracle=lambda x, y: None)
+
+
+def _nan_bits_flaw(a: np.ndarray, pattern: str) -> str | None:
+    """Say what is wrong with the NaNs of one array of a pattern's class, if anything.
+
+    Args:
+        a: The array, as `build_inputs` gave it to the kernel.
+        pattern: The pattern its class promises.
+
+    Returns:
+        None when every NaN has the pattern and all have the same bits,
+        otherwise what is wrong.
+    """
+    info = np.finfo(a.dtype)
+    bits = a.view(f"u{a.dtype.itemsize}")[np.isnan(a)].astype(np.uint64)
+    if np.unique(bits).size > 1:
+        return "NaNs of more than one pattern in one array"
+    if bits.size == 0:
+        return None
+    word = int(bits[0])
+    quiet_bit = 1 << (info.nmant - 1)
+    sign = word >> (a.dtype.itemsize * 8 - 1)
+    quiet = bool(word & quiet_bit)
+    payload = word & (quiet_bit - 1)
+    # (sign bit, quiet, nonzero payload) of each pattern; NAN_PAYLOAD's is the default.
+    want = {NAN_NEGATIVE: (1, True, False), NAN_SIGNALLING: (0, False, True)}.get(pattern, (0, True, True))
+    if (sign, quiet, payload != 0) != want:
+        return f"a NaN 0x{word:x}, not of the pattern {pattern!r}"
+    return None
+
+
+def _nan_pattern_flaws(dtype_name: str) -> list[str]:
+    """Find where the NaN pattern classes of one float type break their promise.
+
+    At every size the full sweep tries up to LARGE_MIN_N and the largest
+    fresh size, each class is built as a kernel receives it: every NaN of
+    the class's pattern and of one pattern per array, a positional class's
+    NaN at its index and nowhere else, a scattered class with some NaN once
+    the array is large enough for its share. And the classes reach an
+    argument only by its `nan_patterns`.
+
+    Args:
+        dtype_name: `f32` or `f64`.
+
+    Returns:
+        One description per flaw; empty when there is none.
+    """
+    k = _nan_pattern_spec(dtype_name)
+    found = []
+    plain, positional = arg_classes(k.ins[0])
+    general = set(sum(classes(dtype_name), []))
+    if general & set(OPT_IN):
+        found.append(f"{dtype_name}: {sorted(general & set(OPT_IN))} given to every argument")
+    if set(sum(arg_classes(k.ins[1]), [])) & set(OPT_IN):
+        found.append(f"{dtype_name}: an argument without nan_patterns has a NaN pattern class")
+    one = _nan_pattern_spec(dtype_name, (NAN_SIGNALLING,))
+    if set(sum(arg_classes(one.ins[0]), [])) & set(OPT_IN) != set(nan_pattern_classes(NAN_SIGNALLING)):
+        found.append(f"{dtype_name}: nan_patterns=('signalling',) did not give exactly that pattern's classes")
+    for n in sorted(set(sizes(1, LARGE_MIN_N)) | {FRESH_LARGE_MAX_N}):
+        for pattern in NAN_PATTERNS:
+            some, at = nan_pattern_classes(pattern)
+            if some not in plain or at not in positional:
+                found.append(f"{dtype_name}: x opts into {pattern!r} and lacks its classes")
+                return found
+            a = build_inputs(k, Case(n, "end", _NAN_PATTERN_SEED, (("x", some, 0), ("y", RANDOM, 0))))["x"]
+            flaw = _nan_bits_flaw(a, pattern)
+            if flaw is None and n >= _NAN_SOME_MIN_N and not np.isnan(a).any():
+                flaw = "no NaN"
+            if flaw:
+                found.append(f"{dtype_name} {some} at n={n:,}: {flaw}")
+            for p in sorted({0, n // 2, n - 1}):
+                a = build_inputs(k, Case(n, "end", _NAN_PATTERN_SEED, (("x", at, p), ("y", RANDOM, 0))))["x"]
+                flaw = _nan_bits_flaw(a, pattern)
+                if flaw is None and list(np.flatnonzero(np.isnan(a))) != [p]:
+                    flaw = f"NaNs at {list(np.flatnonzero(np.isnan(a)))[:4]}, not at {p} alone"
+                if flaw:
+                    found.append(f"{dtype_name} {at}@{p} at n={n:,}: {flaw}")
+    return found
+
+
+def _nan_pattern_outcomes() -> Iterator[Outcome]:
+    """Check that the NaN pattern classes hold NaNs of their pattern alone, and reach only the inputs that opt in."""
+    found = [flaw for dtype_name in FLOAT_DTYPES for flaw in _nan_pattern_flaws(dtype_name)]
+    try:
+        _nan_pattern_spec("f64", (NAN_PATTERNS[0], _UNKNOWN_NAN_PATTERN))
+        found.append("a spec naming an unknown NaN pattern was accepted")
+    except ValueError:
+        pass
+    try:
+        Kernel(name="nan_patterns_probe", returns="void", args=[In("x", "i64", nan_patterns=NAN_PATTERNS), Size("n")],
+               oracle=lambda x: None)
+        found.append("nan_patterns on an integer input was accepted")
+    except ValueError:
+        pass
+    yield Outcome("nan patterns (values)", not found,
+                  found[0] if found else "every NaN of its class's pattern, one pattern to an array, on opted inputs only")
 
 
 def _draw_spec(draw, **fields) -> Kernel:
@@ -756,6 +1021,125 @@ def _times_outcomes() -> Iterator[Outcome]:
                   f"accepted {accepted}" if accepted else "a factor that is not a whole number of at least 1 is refused")
 
 
+def _timed_class_spec(timed_classes: dict[str, str], timed: bool = True) -> Kernel:
+    """Build a spec with queries sized by a scalar and one more scalar set that times them in a class.
+
+    Args:
+        timed_classes: The `timed_classes` of the further set, valid or not.
+        timed: Whether that set is timed.
+
+    Returns:
+        The spec, if the format accepts it.
+
+    Raises:
+        ValueError: The format rejects the set.
+    """
+    return Kernel(
+        name="timed_class_probe",
+        returns="void",
+        args=[In("x", "f64", len="queries"), In("xp", "f64", prepare=np.sort),
+              Out("out", "f64", capacity="queries"), Size("n"),
+              Scalar("queries", "usize", _TIMED_CLASS_QUERIES)],
+        oracle=lambda x, xp, queries: x,
+        scalar_sets=[ScalarSet(_TIMED_CLASS_SET, {}, timed=timed, timed_classes=timed_classes)],
+    )
+
+
+def _timed_classes_outcomes() -> Iterator[Outcome]:
+    """Check that a set's `timed_classes` reaches its timing inputs alone, and that a bad one is refused."""
+    k = _timed_class_spec({"x": "asc"})
+    plain = B._inputs(k, B.DEFAULT_DISTRIBUTION, _TIMED_CLASS_N, 0, k.scalar_values(), k.timed_classes())
+    ordered = B._inputs(k, B.DEFAULT_DISTRIBUTION, _TIMED_CLASS_N, 0, k.scalar_values(_TIMED_CLASS_SET),
+                        k.timed_classes(_TIMED_CLASS_SET))
+    checked = build_inputs(k, Case(_TIMED_CLASS_N, "end", 0, (("x", "asc", 0), ("xp", RANDOM, 0)),
+                                   _TIMED_CLASS_SET))
+    found = []
+    if not np.array_equal(ordered["x"], checked["x"]):
+        found.append("the timed queries differ from the checked case of their class")
+    if np.all(np.diff(plain["x"]) >= 0):
+        found.append("the default set's queries are in order too")
+    if not np.array_equal(ordered["xp"], plain["xp"]):
+        found.append("an input the set does not name changed")
+    yield Outcome("timed_classes (inputs)", not found,
+                  found[0] if found else "the named input is timed in its class, as its checked case has it; "
+                  "the rest stay random")
+    accepted = []
+    for what, (given, timed) in _BAD_TIMED_CLASSES.items():
+        try:
+            check_timed_classes(_timed_class_spec(given, timed))
+        except ValueError:
+            continue
+        accepted.append(what)
+    yield Outcome("timed_classes (bad sets)", not accepted,
+                  f"accepted {accepted[0]}" if accepted else "a class the timing cannot build is refused")
+
+
+def _filled(value: float):
+    """Return a distribution whose input `x` holds one value only.
+
+    Args:
+        value: The value of every element.
+
+    Returns:
+        fn(rng, n) -> {"x": array}, as a spec's distributions are.
+    """
+    def make(rng, n):
+        """Build the input: n elements, every one `value`."""
+        return {"x": np.full(n, value)}
+    return make
+
+
+def _set_distribution_spec(timed: bool = True, own: bool = True,
+                           names: tuple[str, ...] | list[str] = (_SET_DIST_NAME,)) -> Kernel:
+    """Build a spec with one more scalar set that has distributions of its own.
+
+    Args:
+        timed: Whether that set is timed.
+        own: Whether the kernel has distributions of its own.
+        names: The names of the set's own distributions.
+
+    Returns:
+        The spec, if the format accepts it.
+
+    Raises:
+        ValueError: The format rejects the set.
+    """
+    return Kernel(
+        name="set_distribution_probe",
+        returns="void",
+        args=[In("x", "f64"), Out("out", "f64"), Size("n"), Scalar("lo", "f64", 0.0)],
+        oracle=lambda x, lo: x,
+        distributions={_SET_DIST_KERNEL: _filled(0.0)} if own else None,
+        scalar_sets=[ScalarSet(_SET_DIST_SET, {"lo": 1.0}, timed=timed,
+                               timed_distributions={name: _filled(_SET_DIST_VALUE) for name in names})],
+    )
+
+
+def _set_distributions_outcomes() -> Iterator[Outcome]:
+    """Check that a set's own distributions are timed with that set alone, and that a bad one is refused."""
+    k = _set_distribution_spec()
+    expected = [(_SET_DIST_KERNEL, DEFAULT_SCALARS), (_SET_DIST_KERNEL, _SET_DIST_SET), (_SET_DIST_NAME, _SET_DIST_SET)]
+    tables = k.timed_tables(B.DEFAULT_DISTRIBUTION)
+    made = B._inputs(k, _SET_DIST_NAME, _SET_DIST_N, 0, k.scalar_values(_SET_DIST_SET), {}, _SET_DIST_SET)
+    found = []
+    if tables != expected:
+        found.append(f"the tables are {tables}")
+    if not np.all(made["x"] == _SET_DIST_VALUE):
+        found.append("the set's distribution did not make its inputs")
+    yield Outcome("timed_distributions (tables)", not found,
+                  found[0] if found else "a set's own distribution is timed with that set alone, "
+                  "and the kernel's with every timed set")
+    accepted = []
+    for what, (timed, own, names) in _BAD_SET_DISTRIBUTIONS.items():
+        try:
+            _set_distribution_spec(timed, own, names)
+        except ValueError:
+            continue
+        accepted.append(what)
+    yield Outcome("timed_distributions (bad sets)", not accepted,
+                  f"accepted {accepted[0]}" if accepted else "a set's distributions the timing cannot use are refused")
+
+
 def _expected() -> dict[str, dict[str, str]]:
     """Return every broken variant this architecture has.
 
@@ -801,10 +1185,12 @@ def _fixture_steps(name: str, variants: dict[str, str]) -> list[Callable[[], lis
 
     Returns:
         One function per check, each returning its outcomes: the correct
-        version first, then every broken variant.
+        version first, then the variants that must pass, then every broken
+        variant.
     """
-    return [partial(_one, _correct_outcome, name)] + [partial(_one, _broken_outcome, name, variant, expected)
-                                                      for variant, expected in variants.items()]
+    return ([partial(_one, _correct_outcome, name)]
+            + [partial(_one, _passing_outcome, name, variant) for variant in PASSING.get(name, [])]
+            + [partial(_one, _broken_outcome, name, variant, expected) for variant, expected in variants.items()])
 
 
 def _run_steps(steps: list[Callable[[], list[Outcome]]]) -> list[list[Outcome]]:
@@ -842,8 +1228,9 @@ def _outcomes(speed: bool) -> list[Outcome]:
     with ThreadPoolExecutor(max_workers=len(groups)) as pool:
         futures = [pool.submit(_run_steps, steps) for steps in groups]
         # Neither builds a library: they read specs and make inputs.
-        unbuilt = [*_drawn_outcomes(), *_unprepared_outcomes(), *_times_outcomes(), *_exact_sum_outcomes(),
-                   *_edges_outcomes(), *_draw_format_outcomes(), *_large_classes_outcomes()]
+        unbuilt = [*_drawn_outcomes(), *_unprepared_outcomes(), *_times_outcomes(), *_exact_sum_outcomes(), *_nan_pattern_outcomes(),
+                   *_edges_outcomes(), *_draw_format_outcomes(), *_large_classes_outcomes(),
+                   *_timed_classes_outcomes(), *_set_distributions_outcomes(), *_stack_outcomes()]
         fixtures = [outcome for future in futures for step in future.result() for outcome in step]
     return fixtures + unbuilt + list(_placement_outcomes()) + _slow(speed)
 

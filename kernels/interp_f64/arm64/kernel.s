@@ -43,13 +43,31 @@
 // covered by one more group that ends exactly at the last query and
 // recomputes a few results.
 //
+// Ordered queries (Lord). With at least three queries per sample point and
+// the first five in increasing order, the groups are done by walking xp
+// instead: j, the count for the previous query, only moves forward, and a
+// query v keeps it while lo <= v < hi (lo = a[j-1], or -inf at j = 0; hi =
+// a[j], or +inf at j = m), which is exactly the condition for jc = j. The
+// interval's xp, fp and slope are loaded once, in both lanes of v5-v7, v16,
+// v17. Four queries that all pass the test are computed as stage 2 does, two
+// per vector, with no search and no gather; any other four one at a time,
+// walking j forward. A query below lo, or a NaN, ends ordered mode for the
+// rest of the call: that group and the following ones take the search. A NaN
+// fma result sends one group through the search and stage 2, and ordered
+// mode resumes after it. Over the whole call j walks at most m steps, a
+// third of a step per query at most. With fewer than five queries per point
+// most groups of four straddle an interval, so there stage 1 alone walks
+// (Lwk), storing jc, and stage 2 follows as for a search.
+//
 // Registers:
 //   x1 xp, x2 fp, x4 n, x5 queries (on entry), x3 group size in bytes,
 //   x9 group's queries,
 //   x11 last group's queries, x12 out - x, x13 p/2, x14 a = xp + 1, x15 k,
 //   x10 h, x17 &a[h - 1], x16 passes left, x0 and x5-x8 scratch
 //   v0-v7, v16-v23 bases (stage 1), v24-v26 scratch,
-//   v27 a[p - 1] (both lanes), v28 m - p (four lanes), v31 h (four lanes)
+//   v27 a[p - 1] (both lanes), v28 m - p (four lanes), v31 h (four lanes),
+//   d29 j between ordered groups, d30 mode: 0 search, 1 ordered in blocks,
+//   2 one group by search then 1, 3 ordered by the walk alone
 .text
 .globl _interp_f64
 .p2align 2
@@ -68,6 +86,31 @@ _interp_f64:
     cmp     x5, #64
     b.lo    Lfew                    // too few queries for a group of 64
 Lgroups:
+    // Ordered mode: enough queries per sample point, and the first five in order.
+    fmov    d30, xzr                // not ordered
+    fmov    d29, xzr                // j = 0
+    add     x6, x4, x4, lsl #1      // 3n
+    cmp     x6, x5
+    b.hi    Lgroups_setup           // fewer than 3 queries per point: search
+    ldp     q0, q1, [x0]            // x[0..3]
+    ldr     q2, [x0, #8]            // x[1..2]
+    ldr     q3, [x0, #24]           // x[3..4]
+    fcmge   v2.2d, v2.2d, v0.2d
+    fcmge   v3.2d, v3.2d, v1.2d
+    and     v2.16b, v2.16b, v3.16b
+    fmov    x6, d2
+    mov     x7, v2.d[1]
+    and     x6, x6, x7
+    cmn     x6, #1
+    b.ne    Lgroups_setup           // some pair out of order, or a NaN
+    mov     x6, #1                  // blocks of four in one interval
+    add     x7, x4, x4, lsl #2      // 5n
+    cmp     x7, x5
+    b.ls    Lgroups_mode
+    mov     x6, #3                  // fewer than 5 per point: walk, then stage 2
+Lgroups_mode:
+    fmov    d30, x6
+Lgroups_setup:
     mov     x11, x5                 // queries; x5 is scratch from here
     sub     x5, x4, #2              // m
     clz     x15, x5
@@ -89,12 +132,12 @@ Lgroups:
     mov     x3, #512
     sub     x8, x11, #64
     add     x11, x0, x8, lsl #3     // first query of the last full group
-    b       Lg64
+    b       Lagain
 Lsetup16:
     mov     x3, #128
     sub     x8, x11, #16
     add     x11, x0, x8, lsl #3     // first query of the last full group
-    b       Lg16
+    b       Lagain
 
 Lg64:                               // stage 1 for 64 queries at x9
     ldp     q24, q25, [x9, #0]
@@ -630,7 +673,7 @@ Lp2_next:
     add     x6, x6, #32
     subs    x7, x7, #4
     b.ne    Lp2
-    // Next group.
+Lnext:                              // next group
     add     x9, x9, x3
     cmp     x9, x11
     b.ls    Lagain
@@ -639,11 +682,217 @@ Lp2_next:
     b.eq    Ldone
     mov     x9, x11                 // leftovers: redo the last group's worth
 Lagain:
+    fmov    x8, d30
+    cbz     x8, Lsearch
+    cmp     x8, #1
+    b.eq    Lord
+    cmp     x8, #3
+    b.eq    Lwk
+    mov     x8, #1                  // one group by search, then ordered again
+    fmov    d30, x8
+Lsearch:
     cmp     x3, #512
     b.eq    Lg64
     b       Lg16
 Ldone:
     ret
+
+    // Walk mode: stage 1 alone by walking the sample points, for 3 to 5
+    // queries per point, where most groups of four straddle an interval.
+    // j = the count of a[i] <= v for the previous query, kept in d29
+    // between groups; the query belongs to j while lo = a[j-1] <= v < a[j]
+    // = hi. jc goes to out, and stage 2 (Lp2) follows as for a search.
+    // x10 j, x16 m, x17 a - 8, x5 query, x6 out, x7 end; d1 lo, d2 hi
+Lwk:
+    fmov    x10, d29
+    sub     x16, x4, #2             // m
+    sub     x17, x14, #8
+    mov     x5, x9
+    add     x6, x9, x12
+    add     x7, x9, x3
+    mov     x8, #0xfff0000000000000
+    fmov    d1, x8                  // -inf
+    mov     x8, #0x7ff0000000000000
+    fmov    d2, x8                  // +inf
+    cbz     x10, Lwk_lo
+    ldr     d1, [x17, x10, lsl #3]  // a[j - 1]
+Lwk_lo:
+    cmp     x10, x16
+    b.hs    Lwk_q
+    ldr     d2, [x14, x10, lsl #3]  // a[j]
+Lwk_q:
+    ldr     d0, [x5], #8
+    fcmp    d0, d2
+    b.ge    Lwk_adv                // v >= hi: walk on
+    fcmp    d0, d1
+    b.lt    Lwk_bail               // v < lo, or NaN
+Lwk_store:
+    str     x10, [x6], #8
+    cmp     x5, x7
+    b.lo    Lwk_q
+    fmov    d29, x10
+    mov     x5, x9
+    add     x6, x9, x12
+    lsr     x7, x3, #3
+    b       Lp2
+Lwk_adv:
+    cmp     x10, x16
+    b.hs    Lwk_store              // j = m: every count is m
+    add     x10, x10, #1
+    fmov    d1, d2                  // lo = old hi <= v
+    cmp     x10, x16
+    b.hs    Lwk_inf
+    ldr     d2, [x14, x10, lsl #3]
+    fcmp    d0, d2
+    b.ge    Lwk_adv
+    b       Lwk_store
+Lwk_inf:
+    mov     x8, #0x7ff0000000000000
+    fmov    d2, x8
+    b       Lwk_store
+Lwk_bail:
+    fmov    d30, xzr
+    b       Lagain
+
+    // Ordered mode: both stages, walking the sample points. j = the count
+    // of a[i] <= v for the previous query, kept in d29 between groups. A
+    // query belongs to interval j while lo <= v < hi: lo = a[j-1] = xp[j]
+    // (-inf for j = 0), hi = a[j] = xp[j+1] (+inf for j = m). The interval's
+    // xp, fp and slope are loaded once, in both lanes. Eight queries that
+    // all lie in it are computed as stage 2 does, two per vector; any other
+    // eight one at a time, walking j forward. The arithmetic and the choices
+    // are stage 2's. A NaN fma result sends the group to the search once.
+    // x10 j, x16 m, x5 query, x6 out, x7 group end, x17 block end,
+    // x0 and x8 scratch; v1 lo, v2 hi, v5 xp[j], v6 xp[j+1], v7 fp[j],
+    // v16 fp[j+1], v17 slope, v18 and v19 NaN detectors, v20-v26 scratch
+Lord:
+    fmov    x10, d29
+    sub     x16, x4, #2             // m
+    mov     x5, x9
+    add     x6, x9, x12
+    add     x7, x9, x3
+    movi    v18.2d, #0
+    movi    v19.2d, #0
+    add     x8, x1, x10, lsl #3
+    ld1r    {v5.2d}, [x8], #8      // xp[j]
+    ld1r    {v6.2d}, [x8]          // xp[j+1]
+    add     x8, x2, x10, lsl #3
+    ld1r    {v7.2d}, [x8], #8      // fp[j]
+    ld1r    {v16.2d}, [x8]         // fp[j+1]
+    fsub    v17.2d, v16.2d, v7.2d
+    fsub    v3.2d, v6.2d, v5.2d
+    fdiv    v17.2d, v17.2d, v3.2d   // slope
+    mov     v1.16b, v5.16b          // lo
+    mov     v2.16b, v6.16b          // hi
+    cbnz    x10, Lord_lo1
+    mov     x8, #0xfff0000000000000
+    dup     v1.2d, x8               // j = 0: lo = -inf
+Lord_lo1:
+    cmp     x10, x16
+    b.lo    Lord_hi1
+    mov     x8, #0x7ff0000000000000
+    dup     v2.2d, x8               // j = m: hi = +inf
+Lord_hi1:
+Lord_block:
+    cmp     x5, x7
+    b.hs    Lord_end
+    ldp     q20, q21, [x5]
+    fcmge   v24.2d, v20.2d, v1.2d   // lo <= v
+    fcmgt   v25.2d, v2.2d, v20.2d   // v < hi
+    and     v24.16b, v24.16b, v25.16b
+    fcmge   v25.2d, v21.2d, v1.2d
+    and     v24.16b, v24.16b, v25.16b
+    fcmgt   v25.2d, v2.2d, v21.2d
+    and     v24.16b, v24.16b, v25.16b
+    fmov    x8, d24
+    mov     x0, v24.d[1]
+    and     x8, x8, x0
+    cmn     x8, #1
+    b.ne    Lord_mixed              // not all four in the interval
+    fcmge   v26.2d, v20.2d, v6.2d   // v >= xp[j+1]
+    fsub    v24.2d, v20.2d, v5.2d   // t
+    mov     v20.16b, v7.16b
+    fmla    v20.2d, v17.2d, v24.2d  // slope * t + fp[j], fused
+    fmax    v18.2d, v18.2d, v20.2d
+    fcmgt   v24.2d, v24.2d, #0.0
+    bif     v20.16b, v7.16b, v24.16b    // !(t > 0): fp[j]
+    bit     v20.16b, v16.16b, v26.16b   // v >= xp[j+1]: fp[j+1]
+    fcmge   v26.2d, v21.2d, v6.2d   // v >= xp[j+1]
+    fsub    v24.2d, v21.2d, v5.2d   // t
+    mov     v21.16b, v7.16b
+    fmla    v21.2d, v17.2d, v24.2d  // slope * t + fp[j], fused
+    fmax    v18.2d, v18.2d, v21.2d
+    fcmgt   v24.2d, v24.2d, #0.0
+    bif     v21.16b, v7.16b, v24.16b    // !(t > 0): fp[j]
+    bit     v21.16b, v16.16b, v26.16b   // v >= xp[j+1]: fp[j+1]
+    stp     q20, q21, [x6]
+    add     x5, x5, #32
+    add     x6, x6, #32
+    b       Lord_block
+Lord_mixed:                         // these four one at a time
+    add     x17, x5, #32
+Lord_q:
+    ldr     d0, [x5], #8
+    fcmp    d0, d2
+    b.ge    Lord_adv                // v >= hi: walk on
+    fcmp    d0, d1
+    b.lt    Lord_bail               // v < lo, or NaN
+Lord_calc:
+    fsub    d3, d0, d5              // t = v - xp[j]
+    fmadd   d4, d17, d3, d7         // slope * t + fp[j], fused
+    fmax    d19, d19, d4
+    fcmp    d3, #0.0
+    fcsel   d4, d4, d7, gt          // !(t > 0): fp[j]
+    fcmp    d0, d6
+    fcsel   d4, d16, d4, ge         // v >= xp[j+1]: fp[j+1]
+    str     d4, [x6], #8
+    cmp     x5, x17
+    b.lo    Lord_q
+    b       Lord_block
+Lord_end:
+    fmov    d29, x10
+    fmaxp   d18, v18.2d
+    fmax    d18, d18, d19
+    fcmp    d18, d18
+    b.vc    Lnext
+    mov     x8, #2                  // a NaN: this group by search
+    fmov    d30, x8
+    b       Lagain
+Lord_adv:
+    cmp     x10, x16
+    b.hs    Lord_calc               // j = m already
+Lord_walk:
+    add     x10, x10, #1
+    cmp     x10, x16
+    b.hs    Lord_new
+    ldr     d2, [x14, x10, lsl #3]  // a[j]
+    fcmp    d0, d2
+    b.ge    Lord_walk
+Lord_new:
+    add     x8, x1, x10, lsl #3
+    ld1r    {v5.2d}, [x8], #8      // xp[j]
+    ld1r    {v6.2d}, [x8]          // xp[j+1]
+    add     x8, x2, x10, lsl #3
+    ld1r    {v7.2d}, [x8], #8      // fp[j]
+    ld1r    {v16.2d}, [x8]         // fp[j+1]
+    fsub    v17.2d, v16.2d, v7.2d
+    fsub    v3.2d, v6.2d, v5.2d
+    fdiv    v17.2d, v17.2d, v3.2d   // slope
+    mov     v1.16b, v5.16b          // lo
+    mov     v2.16b, v6.16b          // hi
+    cbnz    x10, Lord_lo2
+    mov     x8, #0xfff0000000000000
+    dup     v1.2d, x8               // j = 0: lo = -inf
+Lord_lo2:
+    cmp     x10, x16
+    b.lo    Lord_hi2
+    mov     x8, #0x7ff0000000000000
+    dup     v2.2d, x8               // j = m: hi = +inf
+Lord_hi2:
+    b       Lord_calc
+Lord_bail:
+    fmov    d30, xzr
+    b       Lagain
 
     // ---- Fewer queries than a group: eight at once, in general registers.
     // Taken by every call with fewer queries than its group (fewer than 16,

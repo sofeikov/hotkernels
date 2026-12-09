@@ -1,0 +1,74 @@
+{# What printing a hotkernels.profile() gives: a status line, the NumPy calls seen by time, the hooked calls left to NumPy with where the binding declined them, and the kernels that ran. #}
+{% set count_width = 10 %}
+{% set time_width = 10 %}
+{% set call_width = 24 %}
+{% set caller_width = 14 %}
+{% set argument_width = 34 %}
+hotkernels {{ usage.version }}, NumPy {{ usage.numpy_version }}, Python {{ usage.python_version }}, {{ usage.platform }}: {{ "installed" if usage.installed else "not installed" }}{{ ", inexact" if usage.inexact }}. Profiled for {{ usage.seconds | duration }}.
+{% if not usage.installed %}
+hotkernels was not installed, so no call was served or left by it. Call
+hotkernels.install() before the profile, or run the program with
+python -m hotkernels --profile FILE script.py.
+{% endif %}
+{% if usage.watched == monitoring %}
+
+{{ "Calls" | rjust(count_width) }}{{ "Time" | rjust(time_width) }}  {{ "NumPy call" | ljust(call_width) }}{{ "Called from" | ljust(caller_width) }}{{ "First argument" | ljust(argument_width) }}hotkernels
+{% for call in rows %}
+{% set argument = call.argument %}
+{% set described = [argument.elements, argument.size | size, argument.layout, (argument.ndim ~ "-d") if argument.ndim else ""] | select | join(" ") if argument.elements else argument.type %}
+{{ call.calls | count | rjust(count_width) }}{{ call.seconds | duration | rjust(time_width) }}  {{ call.name | ljust(call_width) }}{{ call.caller | ljust(caller_width) }}{{ described | ljust(argument_width) }}
+{%- if call.outcome == taken %}kernel {{ call.served_by }}{% elif call.outcome == left %}left to NumPy{% endif %}
+
+{% if call.outcome == left %}
+{% for site in call.declined_at %}
+{{ "" | ljust(count_width + time_width + 2) }}  at {{ site.file }}:{{ site.line }} {{ site.function }}{{ ": " ~ site.condition if site.condition }}
+{% endfor %}
+{% endif %}
+{% endfor %}
+{% if more %}
+{{ "" | ljust(count_width + time_width + 2) }}{{ more | count }} more rows in the saved file.
+{% endif %}
+{% if not usage.calls %}
+No NumPy call was made from Python code.
+{% endif %}
+
+Each row is one NumPy callable called from the same place ("your code", or
+an installed package) with a first argument of the same element type, size
+range and layout. Time runs from the call to its return. Operators and
+indexing (a + b, x[mask]) are not calls Python reports; the hooked ones are
+in the table below.
+{% else %}
+
+Python {{ usage.python_version }} has no sys.monitoring, which came in 3.12, so
+the calls the program made were not watched. Below are only the hooked calls,
+which hotkernels counts itself.
+{% endif %}
+{% if usage.left_to_numpy %}
+
+Hooked calls left to NumPy, by where hotkernels declined them:
+
+{{ "Calls" | rjust(count_width) }}  Operation, and the conditions not met
+{% for entry in usage.left_to_numpy %}
+{{ entry.calls | count | rjust(count_width) }}  {{ entry.operation }}
+{% for site in entry.declined_at %}
+{{ "" | ljust(count_width) }}    at {{ site.file }}:{{ site.line }} {{ site.function }}{{ ": " ~ site.condition if site.condition }}
+{% endfor %}
+{% if not entry.declined_at %}
+{{ "" | ljust(count_width) }}    left before any condition was tested
+{% endif %}
+{% endfor %}
+
+A condition is the binding's own test, as written in its source. One that
+joins several with || says that at least one of them held.
+{% endif %}
+{% if usage.not_kept %}
+{{ usage.not_kept | count }} calls left to NumPy were not kept: the table of places was full.
+{% endif %}
+{% if usage.kernel_calls %}
+
+Kernels that ran:
+
+{% for name, calls in usage.kernel_calls.items() %}
+{{ calls | count | rjust(count_width) }}  {{ name }}
+{% endfor %}
+{% endif %}

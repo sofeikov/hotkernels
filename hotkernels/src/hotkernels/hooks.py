@@ -103,6 +103,52 @@ PROBE_COMPARE_SPECIALS = (
 )
 PROBE_COMPARE_NUMBER = 0.5
 
+# The operation of the float64 arctan2 loop. Like the remainder loop, the
+# binding does not count the calls it leaves to NumPy: every float64 arctan2
+# reaches the hook.
+ATAN2 = "arctan2"
+# Why the arctan2 loop is not installed on another architecture.
+ATAN2_ARM64_ONLY = "ARM64 only: see docs/atan2-design.md"
+
+# The kernel that serves np.nonzero on a one-dimensional mask, and
+# np.flatnonzero. On ARM64 it is nonzero_from_bool, which writes the indices
+# of a piece of the mask counted from the piece's start, so the binding runs
+# it into the result in pieces with no second pass; on x86-64 that kernel is
+# only its C reference so far, and nonzero_bool serves the call.
+NONZERO_1D = "nonzero_from_bool" if ON_ARM64 else "nonzero_bool"
+# Why the other of the two is not installed.
+NONZERO_BOOL_NOT_ON_ARM64 = "on ARM64 nonzero_from_bool serves it: see docs/nonzero-from-design.md"
+NONZERO_FROM_ARM64_ONLY = "ARM64 only so far: see docs/nonzero-from-design.md"
+# The hooks that deliver the one-dimensional nonzero kernel.
+NONZERO_HOOKS = ("method.nonzero", "function.where")
+# Points of the arctan2 probe: atan2_f64 reproduces one C library's atan2, so
+# this probe is what decides whether the hook may stay. Its pairs come in
+# blocks of PROBE_ATAN2_BLOCK, drawn with PROBE_ATAN2_SEED.
+PROBE_ATAN2_BLOCK = 1024
+PROBE_ATAN2_SEED = 221
+# Ratios of y to x at which the library's atan2 changes path, and how many
+# units in the last place either side of them the probe goes: a tie, the
+# rotations by atan(1/2), atan(1/4) and atan(1/8) and their reciprocals, and
+# ratios that rotate onto one of those (docs/atan2-design.md).
+PROBE_ATAN2_RATIOS = (1.0, 0.5, 0.25, 0.125, 2.0, 4.0, 8.0, 6.0 / 7.0, 0.75, 0.4, 1.0 / 3.0)
+PROBE_ATAN2_ULPS = 4
+# Powers of two the probe's magnitudes are drawn between: ordinary ones, and
+# those past the bounds of the kernel's vector path, 2^-511 and 2^512, where
+# the library scales its operands. No ratio is under 2^-1000, so that no
+# result is a denormal: the probe raises no floating-point flag, whatever
+# np.errstate says.
+PROBE_ATAN2_SPREAD = (-200, 200)
+PROBE_ATAN2_LARGE = (505, 1000)
+PROBE_ATAN2_SMALL = (-1000, -505)
+# Values every block of special points pairs with each other: zeros of both
+# signs, the infinities, a quiet NaN with a payload and the sign bit set
+# (atan2 returns y + x for a NaN, which keeps one of the operands), and
+# ordinary numbers of both signs, as bit patterns of float64.
+PROBE_ATAN2_SPECIALS = (
+    0x0000000000000000, 0x8000000000000000, 0x7FF0000000000000, 0xFFF0000000000000,
+    0xFFF8000000001234, 0x7FF8000000000000, 0x3FF0000000000000, 0xBFF8000000000000,
+)
+
 # Element count of a probe array. Large enough for every size threshold in
 # the binding, small enough that install() stays fast.
 PROBE_N = 1000
@@ -208,6 +254,16 @@ PROBE_SUM_OFFSET = 0.1
 # Every how many elements the nanmean, nanvar and nanstd probes hold a NaN:
 # not a divisor of 8, so the NaNs move across the lanes of NumPy's running sums.
 PROBE_NAN_EVERY = 5
+# Multiplier of the int64 sum's probe: an odd number near 2^63 (2^64 over the
+# golden ratio), so that its multiples wrap around int64.
+PROBE_SUM_I64_STEP = 0x9E3779B97F4A7C15
+# The float64 to float32 cast's probe: its elements are its positions over
+# this, a third, which float32 cannot hold; its first elements are these
+# special values; and the element at PROBE_INDEX is a quiet NaN of these
+# bits, whose payload's upper bits a cast keeps.
+PROBE_CAST_DIVISOR = 3
+PROBE_CAST_SPECIALS = (0.0, -0.0, np.inf, -np.inf)
+PROBE_CAST_NAN_BITS = 0x7FF8_0123_4567_89AB
 # Every how many rows the probe of the sum along rows holds a row of negative
 # zeros.
 PROBE_SUM_ROWS_ZEROS_EVERY = 5
@@ -225,6 +281,21 @@ PROBE_EDGES_N = 7
 # hook_method.c, which were measured on each architecture: an Apple M1 Pro
 # and an Intel Core i5-14600KF. Shown in the report.
 SEARCH_EDGES_MAX_F64, SEARCH_EDGES_MAX_F32, SEARCH_EDGES_MAX_I64 = (15, 10, 12) if ON_ARM64 else (20, 24, 10)
+# The reduceat calls the binding leaves to NumPy because NumPy answers them
+# faster, as REDUCEAT_ANY_RUN_MAX_N and REDUCEAT_MAX_MEAN_RUN in
+# hook_method.c, measured on an Apple M1 Pro: above REDUCEAT_ANY_RUN_MAX_N
+# elements, n // len(starts) above REDUCEAT_MAX_MEAN_RUN. None on x86-64,
+# where every run length is taken.
+REDUCEAT_ANY_RUN_MAX_N, REDUCEAT_MAX_MEAN_RUN = (2048, 96) if ON_ARM64 else (None, None)
+# The most elements of the arrays the binding's own short-array loops take,
+# above which the call is NumPy's: np.sum and x.sum() on int64 (SUM_I64_MAX_N
+# in hook_function.c), and x.astype(np.float32) on float64 and
+# x.astype(np.int64) on int16 (CAST_F64_F32_MAX_N and CAST_I16_I64_MAX_N in
+# hook_method.c). Measured from Python on an Apple M1 Pro; the same limits are
+# compiled on x86-64, where they were not measured.
+SUM_I64_MAX_N = 4096
+CAST_F64_F32_MAX_N = 1024
+CAST_I16_I64_MAX_N = 1024
 
 
 @dataclass(frozen=True)
@@ -526,6 +597,78 @@ def _remainder() -> list[np.ndarray]:
     """
     x = (np.arange(PROBE_N, dtype=np.float64) - PROBE_N // 2) * PROBE_REMAINDER_STEP
     return [x % divisor for divisor in PROBE_REMAINDER_DIVISORS]
+
+
+def _atan2_spread(rng: np.random.Generator, bounds: tuple[int, int], count: int) -> np.ndarray:
+    """Return values of either sign whose exponents are drawn between two powers of two.
+
+    Args:
+        rng: The generator to draw with.
+        bounds: The smallest and largest power of two of a magnitude.
+        count: Number of values.
+
+    Returns:
+        A float64 array of `count` values.
+    """
+    signs = rng.choice([-1.0, 1.0], count)
+    return np.ldexp(signs * rng.uniform(0.5, 1.0, count), rng.integers(bounds[0], bounds[1] + 1, count))
+
+
+def _atan2_operands() -> tuple[np.ndarray, np.ndarray]:
+    """Return the points (x, y) the arctan2 probe takes, as arrays y and x.
+
+    One block of PROBE_ATAN2_BLOCK pairs for each of: standard normal values,
+    the commonest input and the one on which C libraries' atan2 disagree most;
+    y a few units in the last place from x times each of PROBE_ATAN2_RATIOS,
+    where the algorithm changes path; magnitudes spread over 2^-200 to 2^200;
+    small whole numbers, the gradients of an image, with zeros and ties;
+    magnitudes above 2^505 and below 2^-505, either side of the kernel's
+    bounds; and every pair of PROBE_ATAN2_SPECIALS, repeated, in order. The
+    normal block comes first, on its own, so that the kernel computes it on
+    its vector path; the other blocks but the specials are shuffled together,
+    so that it meets them beside each other too.
+
+    Returns:
+        (y, x): float64 arrays of equal length.
+    """
+    rng = np.random.default_rng(PROBE_ATAN2_SEED)
+    k = PROBE_ATAN2_BLOCK
+    normal = (rng.standard_normal(k), rng.standard_normal(k))
+    base = _atan2_spread(rng, (-20, 20), k)
+    near = base * rng.choice(PROBE_ATAN2_RATIOS, k)
+    near = (near.view(np.int64) + rng.integers(-PROBE_ATAN2_ULPS, PROBE_ATAN2_ULPS + 1, k)).view(np.float64)
+    ratios = (near * rng.choice([-1.0, 1.0], k), base)
+    spread = (_atan2_spread(rng, PROBE_ATAN2_SPREAD, k), _atan2_spread(rng, PROBE_ATAN2_SPREAD, k))
+    whole = (rng.integers(-4, 5, k).astype(np.float64), rng.integers(-4, 5, k).astype(np.float64))
+    large = (_atan2_spread(rng, PROBE_ATAN2_LARGE, k), _atan2_spread(rng, PROBE_ATAN2_LARGE, k))
+    small = (_atan2_spread(rng, PROBE_ATAN2_SMALL, k), _atan2_spread(rng, PROBE_ATAN2_SMALL, k))
+    mixed = (_atan2_spread(rng, PROBE_ATAN2_LARGE, k), _atan2_spread(rng, PROBE_ATAN2_SPREAD, k))
+    blocks = (ratios, spread, whole, large, small, mixed)
+    order = rng.permutation(len(blocks) * k)
+    specials = np.array(PROBE_ATAN2_SPECIALS, dtype=np.uint64).view(np.float64)
+    special_y = np.repeat(specials, len(specials))
+    special_x = np.tile(specials, len(specials))
+    y = np.concatenate([normal[0], np.concatenate([b[0] for b in blocks])[order], special_y])
+    x = np.concatenate([normal[1], np.concatenate([b[1] for b in blocks])[order], special_x])
+    return y, x
+
+
+def _arctan2() -> list[np.ndarray]:
+    """Probe the float64 arctan2 loop: np.arctan2(y, x) on the points of `_atan2_operands`, strided, and in place.
+
+    The kernel computes one C library's atan2 and NumPy calls whatever C
+    library it runs beside, so this probe is what decides whether the hook
+    may stay: install() compares its results, NaN payloads included, with
+    those of NumPy's own loop. The strided call and the call with a number
+    for x reach the hook's gathering path, which the contiguous calls do not.
+
+    Returns:
+        The results of `np.arctan2(y, x)`, of every other element of y
+        against the elements of x between them, of y reversed against 1.0,
+        and of `np.arctan2(y, x, out=y)`, in that order.
+    """
+    y, x = _atan2_operands()
+    return [np.arctan2(y, x), np.arctan2(y[::2], x[1::2]), np.arctan2(y[::-1], 1.0), np.arctan2(y, x, out=y)]
 
 
 def _clip_i64_with(clip: Callable[[np.ndarray, int, int], np.ndarray]) -> np.ndarray:
@@ -1132,6 +1275,41 @@ def _astype() -> np.ndarray:
     return np.full(PROBE_N, PROBE_BYTE, np.uint8).astype(np.float32)
 
 
+def _astype_f64_f32() -> np.ndarray:
+    """Probe the method hook: `x.astype(np.float32)` on float64 that rounds.
+
+    The elements step by a third, so most lie between two float32 values and
+    are rounded; the array also holds both zeros, both infinities and a NaN
+    with a payload, whose bits a cast keeps.
+    """
+    x = np.arange(PROBE_N) / PROBE_CAST_DIVISOR
+    x[:len(PROBE_CAST_SPECIALS)] = PROBE_CAST_SPECIALS
+    x[PROBE_INDEX] = np.uint64(PROBE_CAST_NAN_BITS).view(np.float64)
+    return x.astype(np.float32)
+
+
+def _astype_i16_i64() -> np.ndarray:
+    """Probe the method hook: `x.astype(np.int64)` on int16 of both signs, the extremes included."""
+    x = (np.arange(PROBE_N) - PROBE_N // 2).astype(np.int16)
+    x[:2] = np.iinfo(np.int16).min, np.iinfo(np.int16).max
+    return x.astype(np.int64)
+
+
+def _sum_i64(call: Callable[[np.ndarray], object]) -> object:
+    """Probe `np.sum(x)` or `x.sum()` on int64 whose sum wraps around.
+
+    Every element is a multiple of PROBE_SUM_I64_STEP modulo 2^64, so the
+    running sum passes the ends of int64 many times, as NumPy's does silently.
+
+    Args:
+        call: Makes the call on the array.
+
+    Returns:
+        What the call returned.
+    """
+    return call((np.arange(PROBE_N, dtype=np.uint64) * np.uint64(PROBE_SUM_I64_STEP)).view(np.int64))
+
+
 def _sum_method() -> np.generic:
     """Probe the method hook: `x.sum()` on bytes."""
     return np.full(PROBE_N, PROBE_BYTE, np.uint8).sum()
@@ -1724,6 +1902,7 @@ HOOKS: tuple[Hook, ...] = (
           for name in COMPARE_OPERATORS),
     ) if ON_ARM64 else ()),
     *((Hook("loop.remainder.f64", INNER_LOOP, (Probe("remainder_f64", _remainder),)),) if HAS_REMAINDER_LOOP else ()),
+    *((Hook("loop.arctan2.f64", INNER_LOOP, (Probe("atan2_f64", _arctan2),)),) if ON_ARM64 else ()),
     Hook("function.argmax", FUNCTION, (
         Probe("argmax_f32", partial(_argext_function, np.float32, np.argmax, 1.0)),
         Probe("argmax_f64", partial(_argext_function, np.float64, np.argmax, 1.0)),
@@ -1746,6 +1925,7 @@ HOOKS: tuple[Hook, ...] = (
         Probe("sum_f64", partial(_sum_float, np.float64, np.sum)),
         Probe("sum_rows_f64", partial(_sum_rows, np.float64, lambda m: np.sum(m, axis=-1))),
         Probe("sum_rows_f32", partial(_sum_rows, np.float32, lambda m: np.sum(m, axis=-1))),
+        Probe("sum_i64", partial(_sum_i64, np.sum)),
     )),
     Hook("function.histogram", FUNCTION, (Probe("histogram_f64", _histogram),)),
     Hook("function.bincount", FUNCTION, (
@@ -1779,7 +1959,7 @@ HOOKS: tuple[Hook, ...] = (
         Probe("maskfill_f32", partial(_maskfill, _copyto, np.float32)),
     )),
     Hook("function.where", FUNCTION, (
-        Probe("nonzero_bool", partial(_nonzero, np.where)),
+        Probe(NONZERO_1D, partial(_nonzero, np.where)),
         Probe("nonzero_2d_bool", partial(_nonzero_2d, np.where)),
         Probe("where_f64", _where),
         Probe("where_f32", partial(_where, np.float32)),
@@ -1814,16 +1994,21 @@ HOOKS: tuple[Hook, ...] = (
     Hook("function.mean", FUNCTION, (Probe("mean_f64", _mean),)),
     Hook("function.flatnonzero", FUNCTION, (Probe("flatnonzero_bool", _flatnonzero),)),
     Hook("function.ix_", FUNCTION, (Probe("ix_i64", _ix),)),
-    Hook("method.astype", METHOD, (Probe("cast_u8_f32", _astype),)),
+    Hook("method.astype", METHOD, (
+        Probe("cast_u8_f32", _astype),
+        Probe("cast_f64_f32", _astype_f64_f32),
+        Probe("cast_i16_i64", _astype_i16_i64),
+    )),
     Hook("method.sum", METHOD, (
         Probe("sum_u8", _sum_method),
         Probe("sum_f32", partial(_sum_float, np.float32, _sum_method_of)),
         Probe("sum_f64", partial(_sum_float, np.float64, _sum_method_of)),
         Probe("sum_rows_f64", partial(_sum_rows, np.float64, lambda m: m.sum(axis=-1))),
         Probe("sum_rows_f32", partial(_sum_rows, np.float32, lambda m: m.sum(axis=-1))),
+        Probe("sum_i64", partial(_sum_i64, _sum_method_of)),
     )),
     Hook("method.nonzero", METHOD, (
-        Probe("nonzero_bool", partial(_nonzero, _nonzero_method)),
+        Probe(NONZERO_1D, partial(_nonzero, _nonzero_method)),
         Probe("nonzero_2d_bool", partial(_nonzero_2d, _nonzero_method)),
     )),
     Hook("method.cumsum", METHOD, (
@@ -1998,12 +2183,17 @@ KERNELS: tuple[KernelInfo, ...] = (
     # its width.
     KernelInfo("scatter_f32", "x[idx] = v", "float32", "scatter", ("index.set", "method.put"), builtin=True),
     KernelInfo("scatter_f64", "x[idx] = v", "float64", "scatter", ("index.set", "method.put"), builtin=True),
-    KernelInfo("nonzero_bool", "np.nonzero", "bool", "nonzero", ("method.nonzero", "function.where")),
+    # One-dimensional nonzero: one of these two serves it, by architecture
+    # (NONZERO_1D).
+    KernelInfo("nonzero_bool", "np.nonzero", "bool", "nonzero", () if ON_ARM64 else NONZERO_HOOKS,
+               unbound_reason=NONZERO_BOOL_NOT_ON_ARM64 if ON_ARM64 else None),
+    KernelInfo("nonzero_from_bool", "np.nonzero", "bool", "nonzero", NONZERO_HOOKS if ON_ARM64 else (),
+               unbound_reason=None if ON_ARM64 else NONZERO_FROM_ARM64_ONLY),
     # The same call on a C-ordered matrix.
-    KernelInfo("nonzero_2d_bool", "np.nonzero, matrix", "bool", "nonzero", ("method.nonzero", "function.where")),
+    KernelInfo("nonzero_2d_bool", "np.nonzero, matrix", "bool", "nonzero", NONZERO_HOOKS),
     # The nonzero kernel serving np.flatnonzero, counted apart.
     KernelInfo("flatnonzero_bool", "np.flatnonzero", "bool", "flatnonzero", ("function.flatnonzero",),
-               served_by="nonzero_bool"),
+               served_by=NONZERO_1D),
     KernelInfo("cumsum_i64", "np.cumsum", "int64", "cumsum", ("method.cumsum",)),
     KernelInfo("cumsum_f32", "np.cumsum", "float32", "cumsum", ("method.cumsum",)),
     KernelInfo("cumsum_f64", "np.cumsum", "float64", "cumsum", ("method.cumsum",)),
@@ -2012,6 +2202,10 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("cumsum_rows_f64", "np.cumsum axis=0", "float64", "cumsum", ("method.cumsum", "ufunc.accumulate"),
                builtin=True),
     KernelInfo("cast_u8_f32", "x.astype(float32)", "uint8", "astype", ("method.astype",)),
+    # Loops built into the binding for short arrays, whose compiled C no
+    # kernel could beat: float64 to float32 and int16 to int64.
+    KernelInfo("cast_f64_f32", "x.astype(float32)", "float64", "astype", ("method.astype",), builtin=True),
+    KernelInfo("cast_i16_i64", "x.astype(int64)", "int16", "astype", ("method.astype",), builtin=True),
     KernelInfo("sum_u8", "np.sum", "uint8", "sum", ("function.sum", "method.sum")),
     KernelInfo("sum_f32", "np.sum", "float32", "sum", ("function.sum", "method.sum")),
     KernelInfo("sum_f64", "np.sum", "float64", "sum", ("function.sum", "method.sum")),
@@ -2019,6 +2213,9 @@ KERNELS: tuple[KernelInfo, ...] = (
     # elements, np.sum(x, axis=-1) and x.sum(axis=-1).
     KernelInfo("sum_rows_f32", "np.sum(x, axis=-1)", "float32", "sum", ("function.sum", "method.sum"), builtin=True),
     KernelInfo("sum_rows_f64", "np.sum(x, axis=-1)", "float64", "sum", ("function.sum", "method.sum"), builtin=True),
+    # A loop built into the binding for short arrays: np.sum and x.sum() on
+    # int64, whose compiled C no kernel could beat.
+    KernelInfo("sum_i64", "np.sum", "int64", "sum", ("function.sum", "method.sum"), builtin=True),
     # The sum kernel serving np.mean, which divides its sum by the count, counted apart.
     KernelInfo("mean_f64", "np.mean", "float64", "mean", ("function.mean",), served_by="sum_f64"),
     KernelInfo("nanmean_f64", "np.nanmean", "float64", "nanmean", ("function.nanmean",)),
@@ -2078,6 +2275,10 @@ KERNELS: tuple[KernelInfo, ...] = (
     # inverse kernel runs as well when the inverse is asked for.
     KernelInfo("unique_counts_i64", "  counts, inverse", "int64", "unique", ("function.unique",)),
     KernelInfo("unique_inverse_i64", "  return_inverse", "int64", "unique", ("function.unique",)),
+    # The C library's atan2 as macOS computes it, on ARM64; install() keeps it
+    # only where the C library gives the same bits (docs/atan2-design.md).
+    KernelInfo("atan2_f64", "np.arctan2", "float64", ATAN2, ("loop.arctan2.f64",),
+               unbound_reason=None if ON_ARM64 else ATAN2_ARM64_ONLY),
     # The stable kinds only: kind='stable', kind='mergesort' and stable=True.
     KernelInfo("argsort_f64", "np.argsort, stable", "float64", "argsort", ("method.argsort",)),
     KernelInfo("argsort_i64", "np.argsort, stable", "int64", "argsort", ("method.argsort",)),

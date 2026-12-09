@@ -19,3 +19,11 @@ What the naive C costs here (Apple clang, `-O3`): one load, test, increment and 
 - **compare:** significantly faster, 1.425x [1.420 – 1.430], all of it on the new timed range; the others unchanged
 - **Kept:** yes
 - **Notes:** binary labels with `span = 2`: 184 µs at a million (0.18 ns per element) against 326 µs for attempt 1, 10.8x over the naive C and 6.6x over NumPy; 683 ns at 4,096 (11.3x over the naive C); 5 ns at 16. `run`, load average 8 to 9: 2.89x over the naive C overall, 20.3x over NumPy. Not tried for three or four values: twice the comparisons, which by a count of instructions would come to about the tables' 0.30 ns per element on ten classes.
+
+## 3. Lower the stack for the tables a page at a time
+
+- **Idea:** the tables of attempt 1 (`bincount_i64`'s) were set up by lowering the stack by more than a page in one step, which the stack rule (docs/stack-probe-design.md) fails. As in `bincount_i64` attempt 9, they now lower it by a `PROBE` macro, one 4 KB page per step with a store into each page.
+- **check:** pass, 32,266 cases
+- **compare:** no significant difference, 1.000x [0.999 – 1.000]
+- **Kept:** yes: the stack rule requires it, and the exemption for a change a lint rule requires keeps it when `check` passes and `compare` is not significantly slower
+- **Notes:** the timed paths run as fast as before, because one store per page costs nothing beside the clearing of the tables. `check` and `compare` ran with `--unlocked`, because this change also adds the rule to the judge and the judge then differs from `main`. The version at `HEAD` fails the new rule and was timed all the same. The 1-minute load average was 49 at the start and 40 at the end during `compare`, after a 20-minute wait for it to fall below 8, so the interval is wider than on a quiet machine.

@@ -87,7 +87,7 @@ static inline __attribute__((always_inline)) bool take_rows(const char *source, 
     enum { PIECE = 32 };
     for (size_t j = 0; j < count; j++) {
         const uint64_t i = (uint64_t)indices[j];
-        if (i >= rows) return false;
+        if (i >= rows) HK_DECLINE(false);
         if (prefetch && j + TAKE_AHEAD < count) {
             const uint64_t ahead = (uint64_t)indices[j + TAKE_AHEAD];
             if (ahead < rows) {
@@ -119,7 +119,7 @@ static bool take_rows_by_memcpy(const char *source, uint64_t rows, size_t row, c
                                 char *out) {
     for (size_t j = 0; j < count; j++) {
         const uint64_t i = (uint64_t)indices[j];
-        if (i >= rows) return false;
+        if (i >= rows) HK_DECLINE(false);
         memcpy(out + j * row, source + i * row, row);
     }
     return true;
@@ -162,7 +162,7 @@ static HK_NOINLINE bool take_any_rows(const char *source, uint64_t rows, size_t 
 // one- and two-byte types, long double, complex, datetimes, strings,
 // structures and objects are NumPy's.
 static inline bool is_gather_source(PyObject *array) {
-    if (!hk_is_plain_array(array)) return false;
+    if (!hk_is_plain_array(array)) HK_DECLINE(false);
     PyArrayObject *a = (PyArrayObject *)array;
     const int type_num = PyArray_TYPE(a);
     const npy_intp element = PyArray_ITEMSIZE(a);
@@ -171,16 +171,16 @@ static inline bool is_gather_source(PyObject *array) {
 }
 
 PyObject *hk_try_take(PyObject *array, PyObject *index, bool flat) {
-    if (!is_gather_source(array)) return NULL;
+    if (!is_gather_source(array)) HK_DECLINE(NULL);
     // The index: np.intp in native order, one C-ordered run, at least one
     // dimension and one element. A zero-dimensional index picks one row and
     // gives a view or a scalar, and an empty one an empty result: NumPy's.
     // It must be aligned, as the loop reads it as int64_t, which a compiler
     // may read in vectors that assume it.
-    if (!hk_is_flat(index, NPY_INTP) || !PyArray_ISALIGNED((PyArrayObject *)index)) return NULL;
+    if (!hk_is_flat(index, NPY_INTP) || !PyArray_ISALIGNED((PyArrayObject *)index)) HK_DECLINE(NULL);
     PyArrayObject *a = (PyArrayObject *)array, *idx = (PyArrayObject *)index;
     const npy_intp count = PyArray_SIZE(idx);
-    if (count < 1) return NULL;
+    if (count < 1) HK_DECLINE(NULL);
 
     // Rows to choose from and the elements of each: along the first axis, or
     // each element of the flattened array for np.take without an axis.
@@ -190,10 +190,10 @@ PyObject *hk_try_take(PyObject *array, PyObject *index, bool flat) {
     if (!flat) {
         for (int d = 1; d < a_dims; d++) row_elements *= PyArray_DIM(a, d);
     }
-    if (row_elements < 1) return NULL;
+    if (row_elements < 1) HK_DECLINE(NULL);
     // The result has the index's shape, followed by the shape of a row.
     const int dims = idx_dims + (flat ? 0 : a_dims - 1);
-    if (dims > NPY_MAXDIMS) return NULL;
+    if (dims > NPY_MAXDIMS) HK_DECLINE(NULL);
     npy_intp shape[NPY_MAXDIMS];
     for (int d = 0; d < idx_dims; d++) shape[d] = PyArray_DIM(idx, d);
     for (int d = idx_dims; d < dims; d++) shape[d] = PyArray_DIM(a, d - idx_dims + 1);
@@ -206,7 +206,7 @@ PyObject *hk_try_take(PyObject *array, PyObject *index, bool flat) {
     PyObject *result = PyArray_NewFromDescr(&PyArray_Type, descr, dims, shape, NULL, NULL, 0, NULL);
     if (result == NULL) {
         PyErr_Clear();
-        return NULL;
+        HK_DECLINE(NULL);
     }
     const size_t element = (size_t)PyArray_ITEMSIZE(a);
     bool done;
@@ -218,7 +218,7 @@ PyObject *hk_try_take(PyObject *array, PyObject *index, bool flat) {
     }
     if (!done) {
         Py_DECREF(result);
-        return NULL;
+        HK_DECLINE(NULL);
     }
     hk_take(element == 4 ? HK_TAKE_32 : HK_TAKE_64);
     return result;
@@ -248,8 +248,8 @@ static inline bool is_integer_array(PyObject *index) {
 // result and is overwritten by the next block. Near the end, where the
 // result has less room than a block, the block runs on a buffer on the
 // stack and its selected elements are copied in: fewer elements in all than
-// a block holds. The count costs a little more than the check alone did
-// (16 µs against 13 µs for a million bytes). An array of at most
+// a block holds. The count costs no more than the check alone did: 12 µs a
+// million bytes on ARM64 in NEON, against 13 µs (issue 20). An array of at most
 // HK_STACK_SCRATCH_BYTES is selected as before, on a buffer on the stack.
 //
 // Another thread may write to the mask while the lock is released. If the
@@ -275,6 +275,58 @@ static inline bool is_integer_array(PyObject *index) {
 #define MASK_SUM_LANES_16 0x0001000100010001ULL
 // The shift that brings the top 16 bits of a word down.
 #define MASK_TOP_16_SHIFT 48
+
+#if defined(__aarch64__)
+
+// Mask bytes the ARM64 pass reads at a time: four 16-byte vectors.
+#define MASK_STEP 64
+// Steps whose bytes each byte lane of the four sums can take, 0 or 1 per
+// step, before it could reach 256 and has to be emptied into the total.
+#define MASK_STEPS_PER_LANE_SUM 255
+
+// See binding.h. Each step loads 64 mask bytes as four vectors, adds each
+// into its own vector of 16 byte lanes, which count the True bytes of their
+// lane, and keeps the largest byte seen in a fifth. The lanes are widened and
+// added into the total every MASK_STEPS_PER_LANE_SUM steps, before one can
+// reach 256; a dirty mask may wrap them, and is refused all the same. Eight
+// vector instructions per 64 bytes: 12 µs for a million bytes on the Apple
+// M1 Pro, where the same loop on 64-bit words in C, which the compiler
+// turns into vectors of two words, took 16 µs (issue 20).
+HK_NOINLINE bool hk_mask_count_clean(const uint8_t *mask, size_t n, size_t *count) {
+    uint8x16_t largest = vdupq_n_u8(0);
+    uint64_t total = 0;
+    size_t i = 0;
+    while (n - i >= MASK_STEP) {
+        size_t steps = (n - i) / MASK_STEP;
+        if (steps > MASK_STEPS_PER_LANE_SUM) steps = MASK_STEPS_PER_LANE_SUM;
+        uint8x16_t lanes0 = vdupq_n_u8(0), lanes1 = lanes0, lanes2 = lanes0, lanes3 = lanes0;
+        for (size_t step = 0; step < steps; step++, i += MASK_STEP) {
+            const uint8x16x4_t bytes = vld1q_u8_x4(mask + i);
+            lanes0 = vaddq_u8(lanes0, bytes.val[0]);
+            lanes1 = vaddq_u8(lanes1, bytes.val[1]);
+            lanes2 = vaddq_u8(lanes2, bytes.val[2]);
+            lanes3 = vaddq_u8(lanes3, bytes.val[3]);
+            const uint8x16_t any = vorrq_u8(vorrq_u8(bytes.val[0], bytes.val[1]), vorrq_u8(bytes.val[2], bytes.val[3]));
+            largest = vmaxq_u8(largest, any);
+        }
+        // Each byte lane is at most 255; pairs of them in 16-bit lanes, four
+        // vectors' worth, at most 2,040 each.
+        uint16x8_t wide = vpaddlq_u8(lanes0);
+        wide = vpadalq_u8(wide, lanes1);
+        wide = vpadalq_u8(wide, lanes2);
+        wide = vpadalq_u8(wide, lanes3);
+        total += vaddlvq_u16(wide);
+    }
+    uint8_t seen = vmaxvq_u8(largest);
+    for (; i < n; i++) {
+        seen |= mask[i];
+        total += mask[i];
+    }
+    *count = (size_t)total;
+    return seen <= 1;
+}
+
+#else
 
 // See binding.h. The bytes are read as 64-bit words, which the compiler
 // vectorises: each word is added into a word whose eight byte lanes count
@@ -308,6 +360,8 @@ HK_NOINLINE HK_TARGET_KERNEL_LEVEL bool hk_mask_count_clean(const uint8_t *mask,
     return (seen & ~MASK_LOW_BITS) == 0;
 }
 
+#endif
+
 // The compress kernel `kernel` on `n` elements of `x` under `mask`, into
 // `out`, which has room for `n` elements. Returns the count it selected.
 static inline size_t compress_block(hk_kernel kernel, const char *x, const bool *mask, char *out, size_t n) {
@@ -339,7 +393,7 @@ static HK_NOINLINE bool compress_into(hk_kernel kernel, const char *x, const boo
         const bool direct = count - placed >= block;
         const size_t selected =
             compress_block(kernel, x + done * element, mask + done, direct ? at : (char *)on_stack, block);
-        if (selected > count - placed) return false;
+        if (selected > count - placed) HK_DECLINE(false);
         if (!direct) memcpy(at, on_stack, selected * element);
         placed += selected;
     }
@@ -354,12 +408,12 @@ static HK_NOINLINE bool compress_into(hk_kernel kernel, const char *x, const boo
 // HK_NOGIL_MIN_N, so the lock is held.
 static PyObject *compress_small(hk_kernel kernel, int type_num, PyArrayObject *x, PyArrayObject *mask, npy_intp n) {
     double on_stack[HK_STACK_SCRATCH_BYTES / sizeof(double)];
-    if (!hk_mask_is_clean(PyArray_DATA(mask), (size_t)n)) return NULL;
+    if (!hk_mask_is_clean(PyArray_DATA(mask), (size_t)n)) HK_DECLINE(NULL);
     npy_intp count = (npy_intp)compress_block(kernel, PyArray_DATA(x), PyArray_DATA(mask), (char *)on_stack, (size_t)n);
     PyObject *result = PyArray_SimpleNew(1, &count, type_num);
     if (result == NULL) {
         PyErr_Clear();
-        return NULL;
+        HK_DECLINE(NULL);
     }
     memcpy(PyArray_DATA((PyArrayObject *)result), on_stack, (size_t)count * (size_t)PyArray_ITEMSIZE(x));
     hk_take(kernel);
@@ -385,11 +439,11 @@ HK_NOINLINE PyObject *hk_try_compress(PyObject *array, PyObject *selector) {
     else if (hk_is_flat(array, NPY_BOOL)) kernel = HK_COMPRESS_U8, type_num = NPY_BOOL;
     else if (hk_is_flat(array, NPY_INT16)) kernel = HK_COMPRESS_I16, type_num = NPY_INT16;
     else if (hk_is_flat(array, NPY_UINT16)) kernel = HK_COMPRESS_I16, type_num = NPY_UINT16;
-    else return NULL;
-    if (!hk_is_flat(selector, NPY_BOOL)) return NULL;
+    else HK_DECLINE(NULL);
+    if (!hk_is_flat(selector, NPY_BOOL)) HK_DECLINE(NULL);
     PyArrayObject *x = (PyArrayObject *)array, *mask = (PyArrayObject *)selector;
     const npy_intp n = PyArray_SIZE(x);
-    if (n != PyArray_SIZE(mask)) return NULL;
+    if (n != PyArray_SIZE(mask)) HK_DECLINE(NULL);
     if ((size_t)n * (size_t)PyArray_ITEMSIZE(x) <= HK_STACK_SCRATCH_BYTES) {
         return compress_small(kernel, type_num, x, mask, n);
     }
@@ -401,12 +455,12 @@ HK_NOINLINE PyObject *hk_try_compress(PyObject *array, PyObject *selector) {
         clean = hk_mask_count_clean(PyArray_DATA(mask), (size_t)n, &counted);
         HK_END_NOGIL
     }
-    if (!clean) return NULL;
+    if (!clean) HK_DECLINE(NULL);
     npy_intp count = (npy_intp)counted;
     PyObject *result = PyArray_SimpleNew(1, &count, type_num);
     if (result == NULL) {
         PyErr_Clear();
-        return NULL;
+        HK_DECLINE(NULL);
     }
     bool done;
     {
@@ -418,7 +472,7 @@ HK_NOINLINE PyObject *hk_try_compress(PyObject *array, PyObject *selector) {
     }
     if (!done) {
         Py_DECREF(result);
-        return NULL;
+        HK_DECLINE(NULL);
     }
     hk_take(kernel);
     return result;
@@ -430,7 +484,7 @@ HK_NOINLINE PyObject *hk_try_compress(PyObject *array, PyObject *selector) {
 // contiguous buffers. A mask of fewer dimensions selects rows, and one of
 // another shape is an error or a different selection; both are NumPy's.
 static inline PyObject *try_compress(PyObject *self, PyObject *index) {
-    if (!hk_same_shape((PyArrayObject *)self, (PyArrayObject *)index)) return NULL;
+    if (!hk_same_shape((PyArrayObject *)self, (PyArrayObject *)index)) HK_DECLINE(NULL);
     return hk_try_compress(self, index);
 }
 
@@ -472,11 +526,16 @@ static PyObject *index_get(PyObject *self, PyObject *index) {
 // The maskfill kernels. See binding.h. Shared with the function hooks for
 // np.putmask and np.copyto.
 //
-// maskfill_f64 rewrites elements the mask does not select with their own
-// bits. The interpreter lock stays held throughout, so no other Python thread
-// can write one of them in between and have its write undone. maskfill_f32
-// does not rewrite them on either architecture; it keeps the lock as well, so
-// that the four element types behave alike.
+// On ARM64 maskfill_f64 rewrites elements the mask does not select with their
+// own bits. There the interpreter lock stays held throughout, so no other
+// Python thread can write one of them in between and have its write undone;
+// maskfill_f32, which does not rewrite them, keeps the lock as well, so that
+// the four element types behave alike. On x86-64 neither kernel writes an
+// element the mask does not select (both store with masked stores), so the
+// lock is released above HK_NOGIL_MIN_N elements, as the other hooks do. The
+// mask was found clean with the lock held; a thread that changes it meanwhile
+// cannot send the kernels outside x, since on x86-64 they take any byte that
+// is not zero as True.
 //
 // The kernels move bits and never compute with them, so int64 goes to the
 // float64 kernel and int32 to the float32 one, each with the value's bits.
@@ -491,29 +550,35 @@ HK_NOINLINE bool hk_try_maskfill(PyObject *array, PyObject *selector, PyObject *
     hk_kernel kernel;
     size_t element;
     if (hk_is_flat(array, NPY_DOUBLE)) {
-        if (!hk_as_double(value, &fill.f64)) return false;
+        if (!hk_as_double(value, &fill.f64)) HK_DECLINE(false);
         kernel = HK_MASKFILL_F64, element = sizeof(double);
     } else if (hk_is_flat(array, NPY_FLOAT)) {
-        if (!hk_as_float32(value, &fill.f32)) return false;
+        if (!hk_as_float32(value, &fill.f32)) HK_DECLINE(false);
         kernel = HK_MASKFILL_F32, element = sizeof(float);
     } else if (hk_is_flat(array, NPY_INT64)) {
-        if (!hk_as_int64(value, &fill.i64)) return false;
+        if (!hk_as_int64(value, &fill.i64)) HK_DECLINE(false);
         kernel = HK_MASKFILL_F64, element = sizeof(int64_t);
     } else if (hk_is_flat(array, NPY_INT32)) {
-        if (!hk_as_int32(value, &fill.i32)) return false;
+        if (!hk_as_int32(value, &fill.i32)) HK_DECLINE(false);
         kernel = HK_MASKFILL_F32, element = sizeof(int32_t);
     } else {
-        return false;
+        HK_DECLINE(false);
     }
-    if (!hk_is_flat(selector, NPY_BOOL)) return false;
+    if (!hk_is_flat(selector, NPY_BOOL)) HK_DECLINE(false);
     PyArrayObject *x = (PyArrayObject *)array, *mask = (PyArrayObject *)selector;
     const npy_intp n = PyArray_SIZE(x);
-    if (n != PyArray_SIZE(mask) || !PyArray_ISWRITEABLE(x)) return false;
+    if (n != PyArray_SIZE(mask) || !PyArray_ISWRITEABLE(x)) HK_DECLINE(false);
     // A boolean view of x's own memory would be read while it is written.
-    if (!hk_disjoint(PyArray_DATA(x), (size_t)n * element, PyArray_DATA(mask), (size_t)n)) return false;
-    if (!hk_mask_is_clean(PyArray_DATA(mask), (size_t)n)) return false;
+    if (!hk_disjoint(PyArray_DATA(x), (size_t)n * element, PyArray_DATA(mask), (size_t)n)) HK_DECLINE(false);
+    if (!hk_mask_is_clean(PyArray_DATA(mask), (size_t)n)) HK_DECLINE(false);
+#if defined(__x86_64__)
+    HK_BEGIN_NOGIL(n)
+#endif
     if (kernel == HK_MASKFILL_F64) maskfill_f64(PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, fill.f64);
     else maskfill_f32(PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, fill.f32);
+#if defined(__x86_64__)
+    HK_END_NOGIL
+#endif
     hk_take(kernel);
     return true;
 }
@@ -521,7 +586,7 @@ HK_NOINLINE bool hk_try_maskfill(PyObject *array, PyObject *selector, PyObject *
 // x[mask] = v for a boolean mask of the shape of `x`, of any number of
 // dimensions. As for x[mask] above, any other mask is NumPy's.
 static inline bool try_maskfill(PyObject *self, PyObject *index, PyObject *value) {
-    if (!hk_same_shape((PyArrayObject *)self, (PyArrayObject *)index)) return false;
+    if (!hk_same_shape((PyArrayObject *)self, (PyArrayObject *)index)) HK_DECLINE(false);
     return hk_try_maskfill(self, index, value);
 }
 
@@ -565,7 +630,7 @@ static bool scatter_in_range(const npy_intp *index, size_t m, size_t n) {
         const size_t stop = m - start < SCATTER_CHECK_BLOCK ? m : start + SCATTER_CHECK_BLOCK;
         uint64_t outside = 0;
         for (size_t i = start; i < stop; i++) outside |= (uint64_t)index[i] >= (uint64_t)n;
-        if (outside != 0) return false;
+        if (outside != 0) HK_DECLINE(false);
     }
     return true;
 }
@@ -640,7 +705,7 @@ static size_t scatter_width(int type_num) {
 // one-dimensional unless `flat`. Alignment is required so that the loops can
 // be plain C over elements of their own type.
 static bool scatter_layout(PyObject *obj, int type_num, bool flat) {
-    if (!hk_is_flat(obj, type_num)) return false;
+    if (!hk_is_flat(obj, type_num)) HK_DECLINE(false);
     PyArrayObject *a = (PyArrayObject *)obj;
     return (flat || PyArray_NDIM(a) == 1) && PyArray_ISALIGNED(a);
 }
@@ -653,29 +718,29 @@ static bool scatter_scalar(int type_num, PyObject *value, uint64_t *bits8, uint3
     switch (type_num) {
     case NPY_DOUBLE: {
         double v;
-        if (!hk_as_double(value, &v)) return false;
+        if (!hk_as_double(value, &v)) HK_DECLINE(false);
         memcpy(bits8, &v, sizeof *bits8);
         return true;
     }
     case NPY_INT64: {
         int64_t v;
-        if (!hk_as_int64(value, &v)) return false;
+        if (!hk_as_int64(value, &v)) HK_DECLINE(false);
         memcpy(bits8, &v, sizeof *bits8);
         return true;
     }
     case NPY_FLOAT: {
         float v;
-        if (!hk_as_float32(value, &v)) return false;
+        if (!hk_as_float32(value, &v)) HK_DECLINE(false);
         memcpy(bits4, &v, sizeof *bits4);
         return true;
     }
     case NPY_INT32: {
         int32_t v;
-        if (!hk_as_int32(value, &v)) return false;
+        if (!hk_as_int32(value, &v)) HK_DECLINE(false);
         memcpy(bits4, &v, sizeof *bits4);
         return true;
     }
-    default: return false;
+    default: HK_DECLINE(false);
     }
 }
 
@@ -683,27 +748,27 @@ static bool scatter_scalar(int type_num, PyObject *value, uint64_t *bits8, uint3
 // positions or more, as NumPy releases it around its own loop; see the
 // write passes above for what that requires of them.
 HK_NOINLINE bool hk_try_scatter(PyObject *target, PyObject *index, PyObject *value, bool flat) {
-    if (!hk_is_plain_array(target) || !scatter_layout(index, NPY_INTP, flat)) return false;
+    if (!hk_is_plain_array(target) || !scatter_layout(index, NPY_INTP, flat)) HK_DECLINE(false);
     PyArrayObject *out = (PyArrayObject *)target, *positions = (PyArrayObject *)index;
     const int type_num = PyArray_TYPE(out);
     const size_t width = scatter_width(type_num);
-    if (width == 0 || !scatter_layout(target, type_num, flat) || !PyArray_ISWRITEABLE(out)) return false;
+    if (width == 0 || !scatter_layout(target, type_num, flat) || !PyArray_ISWRITEABLE(out)) HK_DECLINE(false);
     const size_t n = (size_t)PyArray_SIZE(out), m = (size_t)PyArray_SIZE(positions);
     char *data = PyArray_DATA(out);
     // NumPy reads an index or a value array that shares memory with the
     // target as it was before the call; the loops would read what they had
     // written.
-    if (!hk_disjoint(data, n * width, PyArray_DATA(positions), m * sizeof(npy_intp))) return false;
+    if (!hk_disjoint(data, n * width, PyArray_DATA(positions), m * sizeof(npy_intp))) HK_DECLINE(false);
     const char *source = NULL;
     uint64_t bits8 = 0;
     uint32_t bits4 = 0;
     if (hk_is_plain_array(value)) {
         PyArrayObject *v = (PyArrayObject *)value;
-        if (!scatter_layout(value, type_num, flat) || (size_t)PyArray_SIZE(v) != m) return false;
+        if (!scatter_layout(value, type_num, flat) || (size_t)PyArray_SIZE(v) != m) HK_DECLINE(false);
         source = PyArray_DATA(v);
-        if (!hk_disjoint(data, n * width, source, m * width)) return false;
+        if (!hk_disjoint(data, n * width, source, m * width)) HK_DECLINE(false);
     } else if (!scatter_scalar(type_num, value, &bits8, &bits4)) {
-        return false;
+        HK_DECLINE(false);
     }
     const npy_intp *at = PyArray_DATA(positions);
     size_t written = 0;
@@ -721,7 +786,7 @@ HK_NOINLINE bool hk_try_scatter(PyObject *target, PyObject *index, PyObject *val
         HK_END_NOGIL
     }
     // An empty index is in range and writes nothing: the call is done.
-    if (written != m) return false;
+    if (written != m) HK_DECLINE(false);
     hk_take(width == sizeof(uint64_t) ? HK_SCATTER_F64 : HK_SCATTER_F32);
     return true;
 }

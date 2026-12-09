@@ -1,0 +1,3866 @@
+{
+  "meta": {
+    "cpu": "Intel(R) Core(TM) i5-14600KF",
+    "pinned_cpu": 10,
+    "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+    "numpy": "2.5.5",
+    "python": "3.13.15",
+    "git": "e683297",
+    "load_average": 0.68,
+    "set": "second",
+    "libraries": {
+      "trimesh": "5.2.1",
+      "scikit-learn": "1.9.1",
+      "empyrical-reloaded": "0.7.3",
+      "pandas": "3.1.1",
+      "scipy": "1.18.1",
+      "scikit-image": "0.26.0",
+      "astropy": "8.0.3"
+    },
+    "unfinished_ci_runs": 2,
+    "sampler": "`perf record -e cpu-clock:u -F 1000 -g --user-callchains`, user space only: the kernel's time is not in the shares",
+    "no_profile": null
+  },
+  "rows": [
+    {
+      "timing": {
+        "name": "particle_filter",
+        "size": "small",
+        "title": "A bootstrap particle filter tracking a target from range and bearing",
+        "source": "Written for this study",
+        "data": "2,000 particles, 100 steps",
+        "repeats": 5,
+        "numpy_ms": 20.0020612,
+        "hotkernels_ms": 16.2141868,
+        "inexact_ms": 16.075488,
+        "numpy_median_ms": 20.0452462,
+        "hotkernels_median_ms": 16.2853038,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.argmax",
+            "elements": "float64",
+            "calls": 100
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 100
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "64-bit",
+            "calls": 41
+          },
+          {
+            "call": "np.sum",
+            "elements": "float64",
+            "calls": 200
+          },
+          {
+            "call": "np.searchsorted",
+            "elements": "float64",
+            "calls": 41
+          },
+          {
+            "call": "x % c",
+            "elements": "float64",
+            "calls": 100
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 2304
+          }
+        ],
+        "left": [
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 41
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 939
+          }
+        ]
+      },
+      "profile": {
+        "name": "particle_filter",
+        "size": "small",
+        "plain": {
+          "samples": 6005,
+          "classes": {
+            "Python interpreter": 0.05611990008326397,
+            "NumPy": 0.6837635303913425,
+            "BLAS": 0.020149875104079933,
+            "Maths library": 0.15603663613655283,
+            "hotkernels": 0.0,
+            "Memory and system": 0.08393005828476263,
+            "Other compiled code": 0.0
+          },
+          "functions": [
+            {
+              "kind": "NumPy",
+              "name": "random_standard_normal",
+              "image": "_generator.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.16702747710241467
+            },
+            {
+              "kind": "NumPy",
+              "name": "__pyx_f_5numpy_6random_6_pcg64_pcg64_uint64",
+              "image": "_pcg64.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.084263114071607
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_remainder",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.06561199000832639
+            },
+            {
+              "kind": "NumPy",
+              "name": "void binsearch<npy::floating_point_type<double, (NPY_TYPES)12>, (side_",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.06477935054121566
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.06411323896752706
+            },
+            {
+              "kind": "Maths library",
+              "name": "__ieee754_atan2_fma",
+              "image": "libm.so.6",
+              "share": 0.05129059117402165
+            },
+            {
+              "kind": "NumPy",
+              "name": "PyArray_TransferNDimToStrided",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03330557868442964
+            },
+            {
+              "kind": "Maths library",
+              "name": "kernel",
+              "image": "libm.so.6",
+              "share": 0.02997502081598668
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.027976686094920898
+            },
+            {
+              "kind": "NumPy",
+              "name": "_contig_to_contig",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.027976686094920898
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_add_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.021149042464612824
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_divide_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.015986677768526227
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_subtract_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.013488759367194006
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyEval_EvalFrameDefault",
+              "image": "python3.13",
+              "share": 0.012656119900083264
+            },
+            {
+              "kind": "Maths library",
+              "name": "__ieee754_exp_fma",
+              "image": "libm.so.6",
+              "share": 0.012489592006661115
+            }
+          ]
+        },
+        "installed": {
+          "samples": 6006,
+          "classes": {
+            "Python interpreter": 0.052947052947053,
+            "NumPy": 0.6022311022311049,
+            "BLAS": 0.02897102897102898,
+            "Maths library": 0.19497169497169495,
+            "hotkernels": 0.03729603729603731,
+            "Memory and system": 0.08358308358308354,
+            "Other compiled code": 0.0
+          },
+          "functions": [
+            {
+              "kind": "NumPy",
+              "name": "random_standard_normal",
+              "image": "_generator.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.21578421578421578
+            },
+            {
+              "kind": "NumPy",
+              "name": "__pyx_f_5numpy_6random_6_pcg64_pcg64_uint64",
+              "image": "_pcg64.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.10789210789210789
+            },
+            {
+              "kind": "Maths library",
+              "name": "__ieee754_atan2_fma",
+              "image": "libm.so.6",
+              "share": 0.0661005661005661
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.06160506160506161
+            },
+            {
+              "kind": "Maths library",
+              "name": "kernel",
+              "image": "libm.so.6",
+              "share": 0.039460539460539464
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03513153513153513
+            },
+            {
+              "kind": "NumPy",
+              "name": "_contig_to_contig",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.025974025974025976
+            },
+            {
+              "kind": "NumPy",
+              "name": "PyArray_TransferNDimToStrided",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.022644022644022644
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_add_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.02047952047952048
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_subtract_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.018148518148518148
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_divide_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.015984015984015984
+            },
+            {
+              "kind": "Maths library",
+              "name": "__ieee754_exp_fma",
+              "image": "libm.so.6",
+              "share": 0.015651015651015652
+            },
+            {
+              "kind": "NumPy",
+              "name": "random_standard_normal_fill",
+              "image": "_generator.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.014985014985014986
+            },
+            {
+              "kind": "Maths library",
+              "name": "hypot@@GLIBC_2.35",
+              "image": "libm.so.6",
+              "share": 0.012654012654012654
+            },
+            {
+              "kind": "Maths library",
+              "name": "__ieee754_log_fma",
+              "image": "libm.so.6",
+              "share": 0.012154512154512154
+            }
+          ]
+        },
+        "python": [
+          {
+            "where": "apps/particle_filter.py:98(run)",
+            "calls": 1,
+            "share": 0.8761888008145023
+          },
+          {
+            "where": "<method 'searchsorted' of 'numpy.ndarray' objects>",
+            "calls": 41,
+            "share": 0.061525438489943206
+          },
+          {
+            "where": "apps/particle_filter.py:81(systematic_resample)",
+            "calls": 41,
+            "share": 0.009695131160033694
+          },
+          {
+            "where": "<method 'reduce' of 'numpy.ufunc' objects>",
+            "calls": 300,
+            "share": 0.008948385276969258
+          },
+          {
+            "where": "numpy/_core/fromnumeric.py:66(_wrapreduction)",
+            "calls": 300,
+            "share": 0.008894224415745127
+          },
+          {
+            "where": "<method 'cumsum' of 'numpy.ndarray' objects>",
+            "calls": 41,
+            "share": 0.008582065283143115
+          },
+          {
+            "where": "numpy/_core/fromnumeric.py:2342(sum)",
+            "calls": 200,
+            "share": 0.0046864310000015895
+          },
+          {
+            "where": "<method 'argmax' of 'numpy.ndarray' objects>",
+            "calls": 100,
+            "share": 0.003259232128011049
+          },
+          {
+            "where": "numpy/_core/fromnumeric.py:48(_wrapfunc)",
+            "calls": 182,
+            "share": 0.003094005394036634
+          },
+          {
+            "where": "numpy/_core/fromnumeric.py:1259(argmax)",
+            "calls": 100,
+            "share": 0.0021755816166386405
+          }
+        ]
+      }
+    },
+    {
+      "timing": {
+        "name": "particle_filter",
+        "size": "large",
+        "title": "A bootstrap particle filter tracking a target from range and bearing",
+        "source": "Written for this study",
+        "data": "100,000 particles, 100 steps",
+        "repeats": 1,
+        "numpy_ms": 1004.477099,
+        "hotkernels_ms": 851.886632,
+        "inexact_ms": 845.711267,
+        "numpy_median_ms": 1006.753184,
+        "hotkernels_median_ms": 854.108747,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.argmax",
+            "elements": "float64",
+            "calls": 100
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 100
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "64-bit",
+            "calls": 42
+          },
+          {
+            "call": "np.sum",
+            "elements": "float64",
+            "calls": 200
+          },
+          {
+            "call": "np.searchsorted",
+            "elements": "float64",
+            "calls": 42
+          },
+          {
+            "call": "x += y",
+            "elements": "float64",
+            "calls": 100
+          },
+          {
+            "call": "x % c",
+            "elements": "float64",
+            "calls": 100
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 5
+          }
+        ],
+        "left": [
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 42
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 3239
+          }
+        ]
+      },
+      "profile": {
+        "name": "particle_filter",
+        "size": "large",
+        "plain": {
+          "samples": 5598,
+          "classes": {
+            "Python interpreter": 0.003929974991068238,
+            "NumPy": 0.7458020721686326,
+            "BLAS": 0.02679528403001072,
+            "Maths library": 0.1505894962486602,
+            "hotkernels": 0.0,
+            "Memory and system": 0.07288317256162918,
+            "Other compiled code": 0.0
+          },
+          "functions": [
+            {
+              "kind": "NumPy",
+              "name": "random_standard_normal",
+              "image": "_generator.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.18863879957127547
+            },
+            {
+              "kind": "NumPy",
+              "name": "void binsearch<npy::floating_point_type<double, (NPY_TYPES)12>, (side_",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.0857449088960343
+            },
+            {
+              "kind": "NumPy",
+              "name": "__pyx_f_5numpy_6random_6_pcg64_pcg64_uint64",
+              "image": "_pcg64.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.08395855662736691
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_remainder",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.0744908896034298
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.07091818506609504
+            },
+            {
+              "kind": "Maths library",
+              "name": "__ieee754_atan2_fma",
+              "image": "libm.so.6",
+              "share": 0.0459092533047517
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_add_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03465523401214719
+            },
+            {
+              "kind": "NumPy",
+              "name": "PyArray_TransferNDimToStrided",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03411932833154698
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.033404787424080026
+            },
+            {
+              "kind": "Maths library",
+              "name": "kernel",
+              "image": "libm.so.6",
+              "share": 0.032868881743479815
+            },
+            {
+              "kind": "NumPy",
+              "name": "_contig_to_contig",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03143979992854591
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_subtract_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.024473026080743122
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_square",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.020543051089674885
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_divide_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01518399428367274
+            },
+            {
+              "kind": "NumPy",
+              "name": "random_standard_normal_fill",
+              "image": "_generator.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01339764201500536
+            }
+          ]
+        },
+        "installed": {
+          "samples": 5549,
+          "classes": {
+            "Python interpreter": 0.004144890971346188,
+            "NumPy": 0.6345287439178221,
+            "BLAS": 0.0371238060911876,
+            "Maths library": 0.1895837087763561,
+            "hotkernels": 0.05262209407100379,
+            "Memory and system": 0.08199675617228323,
+            "Other compiled code": 0.0
+          },
+          "functions": [
+            {
+              "kind": "NumPy",
+              "name": "random_standard_normal",
+              "image": "_generator.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.21319156604793657
+            },
+            {
+              "kind": "NumPy",
+              "name": "__pyx_f_5numpy_6random_6_pcg64_pcg64_uint64",
+              "image": "_pcg64.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.104162912236439
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.07839250315372139
+            },
+            {
+              "kind": "Maths library",
+              "name": "__ieee754_atan2_fma",
+              "image": "libm.so.6",
+              "share": 0.057307622995134255
+            },
+            {
+              "kind": "NumPy",
+              "name": "PyArray_TransferNDimToStrided",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.045593800684808075
+            },
+            {
+              "kind": "Maths library",
+              "name": "kernel",
+              "image": "libm.so.6",
+              "share": 0.040728059109749505
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03946657055325284
+            },
+            {
+              "kind": "NumPy",
+              "name": "_contig_to_contig",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03532167958190665
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_subtract_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.026311047035501894
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_add_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.025770409082717608
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_square",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.020544242205802848
+            },
+            {
+              "kind": "hotkernels",
+              "name": "searchsorted_f64",
+              "image": "_binding.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.019462966300234277
+            },
+            {
+              "kind": "Maths library",
+              "name": "__ieee754_exp_fma",
+              "image": "libm.so.6",
+              "share": 0.019102540998378086
+            },
+            {
+              "kind": "NumPy",
+              "name": "random_standard_normal_fill",
+              "image": "_generator.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01712020183816904
+            },
+            {
+              "kind": "hotkernels",
+              "name": "add_inplace_f64",
+              "image": "_binding.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.015498287979816183
+            }
+          ]
+        },
+        "python": [
+          {
+            "where": "apps/particle_filter.py:98(run)",
+            "calls": 1,
+            "share": 0.9001267403243015
+          },
+          {
+            "where": "<method 'searchsorted' of 'numpy.ndarray' objects>",
+            "calls": 42,
+            "share": 0.07977839173555767
+          },
+          {
+            "where": "<method 'cumsum' of 'numpy.ndarray' objects>",
+            "calls": 42,
+            "share": 0.007336494631482706
+          },
+          {
+            "where": "<method 'reduce' of 'numpy.ufunc' objects>",
+            "calls": 300,
+            "share": 0.003950853907235707
+          },
+          {
+            "where": "apps/particle_filter.py:81(systematic_resample)",
+            "calls": 42,
+            "share": 0.003890047839159758
+          },
+          {
+            "where": "<method 'argmax' of 'numpy.ndarray' objects>",
+            "calls": 100,
+            "share": 0.0019493890484815588
+          },
+          {
+            "where": "<built-in method numpy.arange>",
+            "calls": 42,
+            "share": 0.0009297428686499073
+          },
+          {
+            "where": "<built-in method numpy.zeros>",
+            "calls": 43,
+            "share": 0.0006156123734843305
+          },
+          {
+            "where": "numpy/_core/fromnumeric.py:66(_wrapreduction)",
+            "calls": 300,
+            "share": 0.00042894640373919267
+          },
+          {
+            "where": "numpy/_core/fromnumeric.py:2342(sum)",
+            "calls": 200,
+            "share": 0.00017527974896567773
+          }
+        ]
+      }
+    },
+    {
+      "timing": {
+        "name": "veros_ocean",
+        "size": "small",
+        "title": "Three routines of the Veros ocean model: equation of state, isoneutral mixing, turbulent kinetic energy",
+        "source": "https://github.com/dionhaefner/pyhpc-benchmarks at d438ef8, NumPy implementations copied unchanged",
+        "data": "a grid of 81 \u00d7 81 \u00d7 11 points",
+        "repeats": 3,
+        "numpy_ms": 41.246536,
+        "hotkernels_ms": 40.099980333333335,
+        "inexact_ms": 40.13106366666667,
+        "numpy_median_ms": 41.361224,
+        "hotkernels_median_ms": 40.22390633333333,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "float64",
+            "calls": 9
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 39
+          }
+        ],
+        "left": [
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 960
+          }
+        ]
+      },
+      "profile": {
+        "name": "veros_ocean",
+        "size": "small",
+        "plain": {
+          "samples": 4320,
+          "classes": {
+            "Python interpreter": 0.01805555555555556,
+            "NumPy": 0.7733796296296287,
+            "BLAS": 0.018055555555555554,
+            "Maths library": 0.003240740740740741,
+            "hotkernels": 0.0,
+            "Memory and system": 0.18726851851851842,
+            "Other compiled code": 0.0
+          },
+          "functions": [
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.17939814814814814
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.16666666666666666
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_tanh_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.1527777777777778
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_add_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.07430555555555556
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_divide_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.06550925925925925
+            },
+            {
+              "kind": "NumPy",
+              "name": "_contig_to_contig",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03888888888888889
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_subtract_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.033101851851851855
+            },
+            {
+              "kind": "NumPy",
+              "name": "PyArray_Where",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.029861111111111113
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_strided_to_contig_size8",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.029166666666666667
+            },
+            {
+              "kind": "NumPy",
+              "name": "PyArray_TransferNDimToStrided",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.028703703703703703
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_contig_to_strided_size8",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.026851851851851852
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_strided_to_contig_size8_srcstride0",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.024305555555555556
+            },
+            {
+              "kind": "BLAS",
+              "name": "scipy_dgtsv_",
+              "image": "libscipy_openblas-5f890258.so",
+              "share": 0.018055555555555554
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_negative_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01273148148148148
+            },
+            {
+              "kind": "NumPy",
+              "name": "raw_array_assign_array",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.010185185185185186
+            }
+          ]
+        },
+        "installed": {
+          "samples": 4512,
+          "classes": {
+            "Python interpreter": 0.01041666666666667,
+            "NumPy": 0.753324468085106,
+            "BLAS": 0.023714539007092198,
+            "Maths library": 0.007313829787234043,
+            "hotkernels": 0.006870567375886525,
+            "Memory and system": 0.19813829787234033,
+            "Other compiled code": 0.00022163120567375886
+          },
+          "functions": [
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.18882978723404256
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.1761968085106383
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_tanh_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.15647163120567376
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_add_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.08399822695035461
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_divide_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.057624113475177305
+            },
+            {
+              "kind": "NumPy",
+              "name": "_contig_to_contig",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03789893617021277
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_subtract_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03368794326241135
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_strided_to_contig_size8",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.028812056737588652
+            },
+            {
+              "kind": "NumPy",
+              "name": "PyArray_TransferNDimToStrided",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.026152482269503546
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_strided_to_contig_size8_srcstride0",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.025930851063829786
+            },
+            {
+              "kind": "BLAS",
+              "name": "scipy_dgtsv_",
+              "image": "libscipy_openblas-5f890258.so",
+              "share": 0.023714539007092198
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_contig_to_strided_size8",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.02349290780141844
+            },
+            {
+              "kind": "NumPy",
+              "name": "raw_array_assign_array",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.013519503546099291
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_maximum_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.010859929078014184
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_negative_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.009086879432624113
+            }
+          ]
+        },
+        "python": [
+          {
+            "where": "equation_of_state/eos_numpy.py:63(gsw_dHdT)",
+            "calls": 1,
+            "share": 0.3655419464420539
+          },
+          {
+            "where": "isoneutral_mixing/isoneutral_numpy.py:24(isoneutral_diffusion_pre)",
+            "calls": 1,
+            "share": 0.2474828588434708
+          },
+          {
+            "where": "isoneutral_mixing/isoneutral_numpy.py:115(dm_taper)",
+            "calls": 16,
+            "share": 0.14211977454954458
+          },
+          {
+            "where": "turbulent_kinetic_energy/tke_numpy.py:137(integrate_tke)",
+            "calls": 1,
+            "share": 0.05690340774138214
+          },
+          {
+            "where": "turbulent_kinetic_energy/tke_numpy.py:61(_adv_superbee)",
+            "calls": 3,
+            "share": 0.046613941598025795
+          },
+          {
+            "where": "<built-in method numpy.array>",
+            "calls": 47,
+            "share": 0.042924617001514204
+          },
+          {
+            "where": "turbulent_kinetic_energy/tke_numpy.py:5(where)",
+            "calls": 10,
+            "share": 0.025743049789420068
+          },
+          {
+            "where": "turbulent_kinetic_energy/tke_numpy.py:30(solve_tridiag)",
+            "calls": 1,
+            "share": 0.020357439713981684
+          },
+          {
+            "where": "numpy/_core/numeric.py:97(zeros_like)",
+            "calls": 22,
+            "share": 0.013186732599271602
+          },
+          {
+            "where": "turbulent_kinetic_energy/tke_numpy.py:96(adv_flux_superbee_wgrid)",
+            "calls": 1,
+            "share": 0.006947419484560208
+          }
+        ]
+      }
+    },
+    {
+      "timing": {
+        "name": "veros_ocean",
+        "size": "large",
+        "title": "Three routines of the Veros ocean model: equation of state, isoneutral mixing, turbulent kinetic energy",
+        "source": "https://github.com/dionhaefner/pyhpc-benchmarks at d438ef8, NumPy implementations copied unchanged",
+        "data": "a grid of 204 \u00d7 204 \u00d7 26 points",
+        "repeats": 1,
+        "numpy_ms": 835.711456,
+        "hotkernels_ms": 821.782879,
+        "inexact_ms": 820.454409,
+        "numpy_median_ms": 836.60208,
+        "hotkernels_median_ms": 822.38117,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "float64",
+            "calls": 9
+          },
+          {
+            "call": "x += y",
+            "elements": "float64",
+            "calls": 86
+          },
+          {
+            "call": "x -= y",
+            "elements": "float64",
+            "calls": 35
+          },
+          {
+            "call": "x *= y",
+            "elements": "float64",
+            "calls": 165
+          },
+          {
+            "call": "x /= y",
+            "elements": "float64",
+            "calls": 42
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 26
+          }
+        ],
+        "left": [
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 973
+          }
+        ]
+      },
+      "profile": {
+        "name": "veros_ocean",
+        "size": "large",
+        "plain": {
+          "samples": 5264,
+          "classes": {
+            "Python interpreter": 0.0024696048632218844,
+            "NumPy": 0.8366261398176287,
+            "BLAS": 0.015577507598784195,
+            "Maths library": 0.0060790273556231,
+            "hotkernels": 0.0,
+            "Memory and system": 0.1392477203647417,
+            "Other compiled code": 0.0
+          },
+          "functions": [
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.26785714285714285
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.1344984802431611
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_tanh_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.11740121580547112
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_add_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.1128419452887538
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_subtract_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.06591945288753799
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_divide_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.047492401215805474
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_contig_to_strided_size8",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.04179331306990881
+            },
+            {
+              "kind": "NumPy",
+              "name": "PyArray_Where",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.023746200607902737
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_strided_to_contig_size8_srcstride0",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.022416413373860182
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_negative_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.017477203647416412
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_strided_to_contig_size8",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.016527355623100305
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_absolute",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.015767477203647417
+            },
+            {
+              "kind": "BLAS",
+              "name": "scipy_dgtsv_",
+              "image": "libscipy_openblas-5f890258.so",
+              "share": 0.015577507598784195
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_minimum_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.014817629179331307
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_maximum_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01310790273556231
+            }
+          ]
+        },
+        "installed": {
+          "samples": 5217,
+          "classes": {
+            "Python interpreter": 0.0038336208548974513,
+            "NumPy": 0.6294805443741619,
+            "BLAS": 0.01571784550507955,
+            "Maths library": 0.005942112325091048,
+            "hotkernels": 0.2085489745064213,
+            "Memory and system": 0.13647690243434918,
+            "Other compiled code": 0.0
+          },
+          "functions": [
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.1820969906076289
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.13168487636572743
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_tanh_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.11769216024535173
+            },
+            {
+              "kind": "hotkernels",
+              "name": "multiply_inplace_f64",
+              "image": "_binding.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.09181521947479394
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_add_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.060379528464634846
+            },
+            {
+              "kind": "hotkernels",
+              "name": "add_inplace_f64",
+              "image": "_binding.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.051945562583860454
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_contig_to_strided_size8",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.0425531914893617
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_subtract_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03986965689093349
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_strided_to_contig_size8_srcstride0",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.02261836304389496
+            },
+            {
+              "kind": "hotkernels",
+              "name": "subtract_inplace_f64",
+              "image": "_binding.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.021659957830170596
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_divide_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.021468276787425723
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_minimum_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.017251293847038527
+            },
+            {
+              "kind": "hotkernels",
+              "name": "divide_inplace_f64",
+              "image": "_binding.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.016292888633314167
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_strided_to_contig_size8",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01571784550507955
+            },
+            {
+              "kind": "BLAS",
+              "name": "scipy_dgtsv_",
+              "image": "libscipy_openblas-5f890258.so",
+              "share": 0.01571784550507955
+            }
+          ]
+        },
+        "python": [
+          {
+            "where": "equation_of_state/eos_numpy.py:63(gsw_dHdT)",
+            "calls": 1,
+            "share": 0.30337395763438185
+          },
+          {
+            "where": "isoneutral_mixing/isoneutral_numpy.py:24(isoneutral_diffusion_pre)",
+            "calls": 1,
+            "share": 0.3024094098234402
+          },
+          {
+            "where": "isoneutral_mixing/isoneutral_numpy.py:115(dm_taper)",
+            "calls": 16,
+            "share": 0.13997304653947382
+          },
+          {
+            "where": "turbulent_kinetic_energy/tke_numpy.py:61(_adv_superbee)",
+            "calls": 3,
+            "share": 0.06366820636854947
+          },
+          {
+            "where": "turbulent_kinetic_energy/tke_numpy.py:137(integrate_tke)",
+            "calls": 1,
+            "share": 0.059629037641564575
+          },
+          {
+            "where": "<built-in method numpy.array>",
+            "calls": 47,
+            "share": 0.030347411420000154
+          },
+          {
+            "where": "turbulent_kinetic_energy/tke_numpy.py:5(where)",
+            "calls": 10,
+            "share": 0.022593970966714793
+          },
+          {
+            "where": "turbulent_kinetic_energy/tke_numpy.py:30(solve_tridiag)",
+            "calls": 1,
+            "share": 0.01813547253100142
+          },
+          {
+            "where": "numpy/_core/numeric.py:97(zeros_like)",
+            "calls": 22,
+            "share": 0.012774416099568609
+          },
+          {
+            "where": "turbulent_kinetic_energy/tke_numpy.py:96(adv_flux_superbee_wgrid)",
+            "calls": 1,
+            "share": 0.009664793089302258
+          }
+        ]
+      }
+    },
+    {
+      "timing": {
+        "name": "skimage_pipeline",
+        "size": "small",
+        "title": "Segmenting and measuring objects in images: CLAHE, Otsu, labels, region properties, Canny, HOG",
+        "source": "scikit-image (skimage.exposure, filters, morphology, measure, feature), called as a library",
+        "data": "4 images of 256 \u00d7 256",
+        "repeats": 1,
+        "numpy_ms": 90.402534,
+        "hotkernels_ms": 81.18935,
+        "inexact_ms": 81.433012,
+        "numpy_median_ms": 91.016572,
+        "hotkernels_median_ms": 81.63029,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.argmax",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "np.clip",
+            "elements": "float64",
+            "calls": 40
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float32",
+            "calls": 4
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 1411
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "float64",
+            "calls": 512
+          },
+          {
+            "call": "np.nonzero, matrix",
+            "elements": "bool",
+            "calls": 260
+          },
+          {
+            "call": "np.sum",
+            "elements": "uint8",
+            "calls": 256
+          },
+          {
+            "call": "np.sum",
+            "elements": "float64",
+            "calls": 280
+          },
+          {
+            "call": "np.mean",
+            "elements": "float64",
+            "calls": 260
+          },
+          {
+            "call": "np.histogram",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "x += y",
+            "elements": "float32",
+            "calls": 16
+          },
+          {
+            "call": "x % c",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 16350
+          }
+        ],
+        "left": [
+          {
+            "call": "x[mask]",
+            "elements": "",
+            "calls": 150
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "",
+            "calls": 48
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "",
+            "calls": 537
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 20
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 1376
+          },
+          {
+            "call": "np.sum",
+            "elements": "",
+            "calls": 7712
+          },
+          {
+            "call": "np.count_nonzero",
+            "elements": "",
+            "calls": 554
+          },
+          {
+            "call": "np.bincount",
+            "elements": "",
+            "calls": 260
+          },
+          {
+            "call": "np.unique",
+            "elements": "",
+            "calls": 4
+          },
+          {
+            "call": "np.round",
+            "elements": "",
+            "calls": 12
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 17288
+          }
+        ]
+      },
+      "profile": {
+        "name": "skimage_pipeline",
+        "size": "small",
+        "plain": {
+          "samples": 5676,
+          "classes": {
+            "Python interpreter": 0.31465821000704886,
+            "NumPy": 0.32734319943622375,
+            "BLAS": 0.0051092318534179,
+            "Maths library": 0.07699083861874562,
+            "hotkernels": 0.0,
+            "Memory and system": 0.05056377730796333,
+            "Other compiled code": 0.2253347427766032
+          },
+          "functions": [
+            {
+              "kind": "Python interpreter",
+              "name": "_PyEval_EvalFrameDefault",
+              "image": "python3.13",
+              "share": 0.13090204369274136
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "__pyx_fuse_1__pyx_pw_7skimage_7feature_13_hoghistogram_5hog_histograms",
+              "image": "_hoghistogram.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.08086680761099366
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_Correlate1D",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.04298801973220578
+            },
+            {
+              "kind": "Maths library",
+              "name": "__ieee754_atan2_fma",
+              "image": "libm.so.6",
+              "share": 0.03646934460887949
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_remainder",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03312191684284708
+            },
+            {
+              "kind": "NumPy",
+              "name": "mapiter_get",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03153629316420014
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_LineBufferToArray",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.028365045806906273
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyObject_Malloc",
+              "image": "python3.13",
+              "share": 0.019203664552501762
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyObject_Free",
+              "image": "python3.13",
+              "share": 0.01814658210007047
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_Correlate",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.017970401691331923
+            },
+            {
+              "kind": "Maths library",
+              "name": "kernel",
+              "image": "libm.so.6",
+              "share": 0.01620859760394644
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "__pyx_pw_7skimage_7feature_9_canny_cy_5__pyx_fuse_1_nonmaximum_suppres",
+              "image": "_canny_cy.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.0153276955602537
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "__pyx_f_9_ni_label_label_line_with_neighbor",
+              "image": "_ni_label.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.013389711064129669
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "PyDict_GetItemRef",
+              "image": "python3.13",
+              "share": 0.013213530655391121
+            },
+            {
+              "kind": "NumPy",
+              "name": "ufunc_generic_fastcall",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.011627906976744186
+            }
+          ]
+        },
+        "installed": {
+          "samples": 5867,
+          "classes": {
+            "Python interpreter": 0.31549343787284656,
+            "NumPy": 0.2669166524629275,
+            "BLAS": 0.00392023180501108,
+            "Maths library": 0.0816430884608829,
+            "hotkernels": 0.01840804499744334,
+            "Memory and system": 0.05403102096471792,
+            "Other compiled code": 0.25958752343616837
+          },
+          "functions": [
+            {
+              "kind": "Python interpreter",
+              "name": "_PyEval_EvalFrameDefault",
+              "image": "python3.13",
+              "share": 0.1368672234532129
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "__pyx_fuse_1__pyx_pw_7skimage_7feature_13_hoghistogram_5hog_histograms",
+              "image": "_hoghistogram.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.09374467359809102
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_Correlate1D",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.047895005965570135
+            },
+            {
+              "kind": "Maths library",
+              "name": "__ieee754_atan2_fma",
+              "image": "libm.so.6",
+              "share": 0.04073632179989773
+            },
+            {
+              "kind": "NumPy",
+              "name": "mapiter_get",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03749786943923641
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_LineBufferToArray",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03630475541162434
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyObject_Malloc",
+              "image": "python3.13",
+              "share": 0.01908982444179308
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_Correlate",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.018748934719618204
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "__pyx_pw_7skimage_7feature_9_canny_cy_5__pyx_fuse_1_nonmaximum_suppres",
+              "image": "_canny_cy.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.017555820692006136
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "__pyx_f_9_ni_label_label_line_with_neighbor",
+              "image": "_ni_label.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01619226180330663
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyObject_Free",
+              "image": "python3.13",
+              "share": 0.015680927220044317
+            },
+            {
+              "kind": "Maths library",
+              "name": "kernel",
+              "image": "libm.so.6",
+              "share": 0.015680927220044317
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.012953809442645304
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "PyDict_GetItemRef",
+              "image": "python3.13",
+              "share": 0.01244247485938299
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_ArrayToLineBuffer",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.011760695415033237
+            }
+          ]
+        },
+        "python": [
+          {
+            "where": "skimage/feature/_hog.py:48(hog)",
+            "calls": 4,
+            "share": 0.1429748142734371
+          },
+          {
+            "where": "skimage/feature/_hog.py:7(_hog_normalize_block)",
+            "calls": 3600,
+            "share": 0.09172478471727066
+          },
+          {
+            "where": "<built-in method scipy.ndimage._nd_image.correlate1d>",
+            "calls": 40,
+            "share": 0.05976619926397543
+          },
+          {
+            "where": "numpy/_core/einsumfunc.py:634(einsum_path)",
+            "calls": 1024,
+            "share": 0.05209590699550702
+          },
+          {
+            "where": "skimage/measure/_moments.py:201(moments_central)",
+            "calls": 512,
+            "share": 0.04342208170808456
+          },
+          {
+            "where": "numpy/_core/einsumfunc.py:445(_parse_einsum_input)",
+            "calls": 1024,
+            "share": 0.041313681322909655
+          },
+          {
+            "where": "numpy/_core/fromnumeric.py:66(_wrapreduction)",
+            "calls": 8008,
+            "share": 0.03218103389837765
+          },
+          {
+            "where": "<method 'reduce' of 'numpy.ufunc' objects>",
+            "calls": 9136,
+            "share": 0.027940444479662235
+          },
+          {
+            "where": "numpy/_core/fromnumeric.py:2342(sum)",
+            "calls": 7712,
+            "share": 0.02477007193490603
+          },
+          {
+            "where": "skimage/measure/_moments.py:417(inertia_tensor)",
+            "calls": 256,
+            "share": 0.022524650447936844
+          }
+        ]
+      }
+    },
+    {
+      "timing": {
+        "name": "skimage_pipeline",
+        "size": "large",
+        "title": "Segmenting and measuring objects in images: CLAHE, Otsu, labels, region properties, Canny, HOG",
+        "source": "scikit-image (skimage.exposure, filters, morphology, measure, feature), called as a library",
+        "data": "4 images of 1,024 \u00d7 1,024",
+        "repeats": 1,
+        "numpy_ms": 1119.78245,
+        "hotkernels_ms": 1022.275445,
+        "inexact_ms": 1020.24077,
+        "numpy_median_ms": 1125.33467,
+        "hotkernels_median_ms": 1023.426759,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.argmax",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "np.clip",
+            "elements": "float64",
+            "calls": 516
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float32",
+            "calls": 4
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 1926
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "float64",
+            "calls": 512
+          },
+          {
+            "call": "np.nonzero, matrix",
+            "elements": "bool",
+            "calls": 477
+          },
+          {
+            "call": "np.sum",
+            "elements": "uint8",
+            "calls": 473
+          },
+          {
+            "call": "np.sum",
+            "elements": "float64",
+            "calls": 497
+          },
+          {
+            "call": "np.mean",
+            "elements": "float64",
+            "calls": 477
+          },
+          {
+            "call": "np.histogram",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "x += y",
+            "elements": "float64",
+            "calls": 12
+          },
+          {
+            "call": "x += y",
+            "elements": "float32",
+            "calls": 16
+          },
+          {
+            "call": "x *= y",
+            "elements": "float64",
+            "calls": 8
+          },
+          {
+            "call": "x /= y",
+            "elements": "float64",
+            "calls": 16
+          },
+          {
+            "call": "x % c",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 199425
+          }
+        ],
+        "left": [
+          {
+            "call": "np.clip",
+            "elements": "",
+            "calls": 4
+          },
+          {
+            "call": "x[mask]",
+            "elements": "",
+            "calls": 123
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "",
+            "calls": 48
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "",
+            "calls": 808
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 20
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 2461
+          },
+          {
+            "call": "np.sum",
+            "elements": "",
+            "calls": 127520
+          },
+          {
+            "call": "np.count_nonzero",
+            "elements": "",
+            "calls": 1096
+          },
+          {
+            "call": "np.bincount",
+            "elements": "",
+            "calls": 260
+          },
+          {
+            "call": "np.unique",
+            "elements": "",
+            "calls": 4
+          },
+          {
+            "call": "np.round",
+            "elements": "",
+            "calls": 12
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 259074
+          }
+        ]
+      },
+      "profile": {
+        "name": "skimage_pipeline",
+        "size": "large",
+        "plain": {
+          "samples": 5721,
+          "classes": {
+            "Python interpreter": 0.14682747771368687,
+            "NumPy": 0.3654955427372832,
+            "BLAS": 0.001922740779583989,
+            "Maths library": 0.09928334207306415,
+            "hotkernels": 0.0,
+            "Memory and system": 0.0512148225834644,
+            "Other compiled code": 0.3352560741129173
+          },
+          "functions": [
+            {
+              "kind": "Other compiled code",
+              "name": "__pyx_fuse_1__pyx_pw_7skimage_7feature_13_hoghistogram_5hog_histograms",
+              "image": "_hoghistogram.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.10732389442405174
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_LineBufferToArray",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.0569830449222164
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_Correlate1D",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.05488550952630659
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyEval_EvalFrameDefault",
+              "image": "python3.13",
+              "share": 0.054535920293654956
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_ArrayToLineBuffer",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.05243838489774515
+            },
+            {
+              "kind": "Maths library",
+              "name": "__ieee754_atan2_fma",
+              "image": "libm.so.6",
+              "share": 0.045970984093689916
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_remainder",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.04334906484880266
+            },
+            {
+              "kind": "NumPy",
+              "name": "mapiter_get",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.04299947561615102
+            },
+            {
+              "kind": "Maths library",
+              "name": "kernel",
+              "image": "libm.so.6",
+              "share": 0.027617549379479113
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_Correlate",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.022373710889704596
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01922740779583989
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.01415836392239119
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memset_avx2_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.013633980073413739
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "__pyx_pw_7skimage_7feature_9_canny_cy_5__pyx_fuse_1_nonmaximum_suppres",
+              "image": "_canny_cy.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.013284390840762104
+            },
+            {
+              "kind": "NumPy",
+              "name": "ufunc_generic_fastcall",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.012760006991784653
+            }
+          ]
+        },
+        "installed": {
+          "samples": 5738,
+          "classes": {
+            "Python interpreter": 0.1681770651795048,
+            "NumPy": 0.26559776925758066,
+            "BLAS": 0.0012199372603694668,
+            "Maths library": 0.10491460439177414,
+            "hotkernels": 0.03346113628441967,
+            "Memory and system": 0.05071453468107352,
+            "Other compiled code": 0.37591495294527716
+          },
+          "functions": [
+            {
+              "kind": "Other compiled code",
+              "name": "__pyx_fuse_1__pyx_pw_7skimage_7feature_13_hoghistogram_5hog_histograms",
+              "image": "_hoghistogram.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.12356221680027885
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_LineBufferToArray",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.06378529104217498
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyEval_EvalFrameDefault",
+              "image": "python3.13",
+              "share": 0.06343673753921227
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_Correlate1D",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.06291390728476821
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_ArrayToLineBuffer",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.055942837225514117
+            },
+            {
+              "kind": "Maths library",
+              "name": "__ieee754_atan2_fma",
+              "image": "libm.so.6",
+              "share": 0.05106308818403625
+            },
+            {
+              "kind": "NumPy",
+              "name": "mapiter_get",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.04583478563959568
+            },
+            {
+              "kind": "Maths library",
+              "name": "kernel",
+              "image": "libm.so.6",
+              "share": 0.02997560125479261
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "NI_Correlate",
+              "image": "_nd_image.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.02405019170442663
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.01812478215406065
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.017950505402579295
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memset_avx2_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.01603346113628442
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "__pyx_pw_7skimage_7feature_9_canny_cy_5__pyx_fuse_1_nonmaximum_suppres",
+              "image": "_canny_cy.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.014464970372952248
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "PyDict_GetItemRef",
+              "image": "python3.13",
+              "share": 0.012722202858138723
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "__pyx_f_9_ni_label_label_line_with_neighbor",
+              "image": "_ni_label.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.011502265597769257
+            }
+          ]
+        },
+        "python": [
+          {
+            "where": "skimage/feature/_hog.py:48(hog)",
+            "calls": 4,
+            "share": 0.23824752451679396
+          },
+          {
+            "where": "skimage/feature/_hog.py:7(_hog_normalize_block)",
+            "calls": 63504,
+            "share": 0.1590953381246875
+          },
+          {
+            "where": "<built-in method scipy.ndimage._nd_image.correlate1d>",
+            "calls": 40,
+            "share": 0.1390501089227997
+          },
+          {
+            "where": "numpy/_core/fromnumeric.py:66(_wrapreduction)",
+            "calls": 128467,
+            "share": 0.048670932013932446
+          },
+          {
+            "where": "numpy/_core/fromnumeric.py:2342(sum)",
+            "calls": 127954,
+            "share": 0.038515677916999405
+          },
+          {
+            "where": "<method 'reduce' of 'numpy.ufunc' objects>",
+            "calls": 130089,
+            "share": 0.03717394775163049
+          },
+          {
+            "where": "numpy/lib/_shape_base_impl.py:60(take_along_axis)",
+            "calls": 16,
+            "share": 0.03125350853541607
+          },
+          {
+            "where": "skimage/feature/_canny.py:103(canny)",
+            "calls": 4,
+            "share": 0.029423237581975695
+          },
+          {
+            "where": "skimage/exposure/_adapthist.py:94(_clahe)",
+            "calls": 4,
+            "share": 0.025441857109976596
+          },
+          {
+            "where": "scipy/ndimage/_measurements.py:43(label)",
+            "calls": 12,
+            "share": 0.02088677160677806
+          }
+        ]
+      }
+    },
+    {
+      "timing": {
+        "name": "pandas_sales",
+        "size": "small",
+        "title": "Analysing a table of sales: filters, group-by, pivot, resample, rolling, merge, rank, binning",
+        "source": "pandas, called as a library",
+        "data": "100,000 sales in 200 stores over 365 days",
+        "repeats": 4,
+        "numpy_ms": 26.8147485,
+        "hotkernels_ms": 24.80359725,
+        "inexact_ms": 24.79541675,
+        "numpy_median_ms": 26.95300775,
+        "hotkernels_median_ms": 24.9214905,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.clip",
+            "elements": "int64",
+            "calls": 2
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 21
+          },
+          {
+            "call": "x[mask]",
+            "elements": "uint8",
+            "calls": 4
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "64-bit",
+            "calls": 34
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "float64",
+            "calls": 6
+          },
+          {
+            "call": "x[idx] = v",
+            "elements": "float64",
+            "calls": 17
+          },
+          {
+            "call": "np.nonzero",
+            "elements": "bool",
+            "calls": 26
+          },
+          {
+            "call": "np.flatnonzero",
+            "elements": "bool",
+            "calls": 1
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "bool",
+            "calls": 2
+          },
+          {
+            "call": "np.sum",
+            "elements": "uint8",
+            "calls": 6
+          },
+          {
+            "call": "np.bincount",
+            "elements": "int64",
+            "calls": 2
+          },
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "float64",
+            "calls": 2
+          },
+          {
+            "call": "m.any(axis=0)",
+            "elements": "bool",
+            "calls": 1
+          },
+          {
+            "call": "np.unique",
+            "elements": "int64",
+            "calls": 1
+          },
+          {
+            "call": "np.argsort, stable",
+            "elements": "int64",
+            "calls": 1
+          },
+          {
+            "call": "np.quantile",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 190
+          }
+        ],
+        "left": [
+          {
+            "call": "x[mask]",
+            "elements": "",
+            "calls": 20
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "",
+            "calls": 28
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "x[idx] = v",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "np.nonzero",
+            "elements": "",
+            "calls": 4
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 3
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 58
+          },
+          {
+            "call": "np.bincount",
+            "elements": "",
+            "calls": 6
+          },
+          {
+            "call": "np.searchsorted",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "m.any(axis=1)",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "np.unique",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "np.argsort, stable",
+            "elements": "",
+            "calls": 5
+          },
+          {
+            "call": "sort(axis=1)",
+            "elements": "",
+            "calls": 5
+          },
+          {
+            "call": "np.lexsort",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "np.quantile",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 215
+          }
+        ]
+      },
+      "profile": {
+        "name": "pandas_sales",
+        "size": "small",
+        "plain": {
+          "samples": 5498,
+          "classes": {
+            "Python interpreter": 0.32520916696980495,
+            "NumPy": 0.28792288104765207,
+            "BLAS": 0.0,
+            "Maths library": 0.00018188432157148054,
+            "hotkernels": 0.0,
+            "Memory and system": 0.03655874863586756,
+            "Other compiled code": 0.35012731902509986
+          },
+          "functions": [
+            {
+              "kind": "Python interpreter",
+              "name": "_PyEval_EvalFrameDefault",
+              "image": "python3.13",
+              "share": 0.14987268097489997
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "hashtable.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.14423426700618408
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "algos.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.07930156420516551
+            },
+            {
+              "kind": "NumPy",
+              "name": "void binsearch<npy::floating_point_type<double, (NPY_TYPES)12>, (side_",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.05911240451073117
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "groupby.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.05292833757730084
+            },
+            {
+              "kind": "NumPy",
+              "name": "int introselect_<npy::floating_point_type<double, (NPY_TYPES)12>, fals",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.045471080392870136
+            },
+            {
+              "kind": "NumPy",
+              "name": "int aquicksort_<npy::datetime_type<long, (NPY_TYPES)21>, long, false>(",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.018006547835576574
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.017824663514005093
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "ccalendar.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01655147326300473
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "PyType_IsSubtype",
+              "image": "python3.13",
+              "share": 0.015642051655147326
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "missing.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.015278283012004365
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "lib.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.010731174972717352
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "PyObject_GenericGetAttr",
+              "image": "python3.13",
+              "share": 0.01000363768643143
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyObject_Malloc",
+              "image": "python3.13",
+              "share": 0.009821753364859949
+            },
+            {
+              "kind": "NumPy",
+              "name": "int atimsort_<npy::integral_type<long, (NPY_TYPES)7>, long, false>(voi",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.009276100400145508
+            }
+          ]
+        },
+        "installed": {
+          "samples": 5526,
+          "classes": {
+            "Python interpreter": 0.3526963445530221,
+            "NumPy": 0.21027868259138624,
+            "BLAS": 0.0,
+            "Maths library": 0.00018096272167933406,
+            "hotkernels": 0.028592110025334783,
+            "Memory and system": 0.03420195439739414,
+            "Other compiled code": 0.37404994571118355
+          },
+          "functions": [
+            {
+              "kind": "Python interpreter",
+              "name": "_PyEval_EvalFrameDefault",
+              "image": "python3.13",
+              "share": 0.16413318856315598
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "hashtable.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.16304741223307997
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "algos.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.08034744842562432
+            },
+            {
+              "kind": "NumPy",
+              "name": "void binsearch<npy::floating_point_type<double, (NPY_TYPES)12>, (side_",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.06243213897937025
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "groupby.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.052298226565327545
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "PyType_IsSubtype",
+              "image": "python3.13",
+              "share": 0.017553384002895404
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.016286644951140065
+            },
+            {
+              "kind": "NumPy",
+              "name": "int aquicksort_<npy::datetime_type<long, (NPY_TYPES)21>, long, false>(",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.016286644951140065
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "ccalendar.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.015562794064422729
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "missing.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.014838943177705392
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "lib.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.012124502352515382
+            },
+            {
+              "kind": "NumPy",
+              "name": "int introselect_<npy::integral_type<long, (NPY_TYPES)7>, false, long>(",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.009771986970684038
+            },
+            {
+              "kind": "NumPy",
+              "name": "void argsort_n_vec<avx2_vector<long>, avx2_vector<unsigned long>, 64>(",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.009410061527325372
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyObject_Malloc",
+              "image": "python3.13",
+              "share": 0.009048136083966703
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "PyDict_GetItemRef",
+              "image": "python3.13",
+              "share": 0.00886717336228737
+            }
+          ]
+        },
+        "python": [
+          {
+            "where": "pandas/core/algorithms.py:727(factorize_array)",
+            "calls": 15,
+            "share": 0.07925697496814041
+          },
+          {
+            "where": "pandas/core/groupby/ops.py:374(_call_cython_op)",
+            "calls": 8,
+            "share": 0.05465314017712176
+          },
+          {
+            "where": "<method 'searchsorted' of 'numpy.ndarray' objects>",
+            "calls": 2,
+            "share": 0.040850236485680515
+          },
+          {
+            "where": "<method 'partition' of 'numpy.ndarray' objects>",
+            "calls": 2,
+            "share": 0.04048480416535873
+          },
+          {
+            "where": "<built-in method builtins.isinstance>",
+            "calls": 9968,
+            "share": 0.029917278717479057
+          },
+          {
+            "where": "pandas/core/array_algos/take.py:130(_take_nd_ndarray)",
+            "calls": 69,
+            "share": 0.029822995754545258
+          },
+          {
+            "where": "<method 'argsort' of 'numpy.ndarray' objects>",
+            "calls": 20,
+            "share": 0.02918318398881484
+          },
+          {
+            "where": "pandas/core/construction.py:580(sanitize_array)",
+            "calls": 120,
+            "share": 0.017149300314610576
+          },
+          {
+            "where": "pandas/core/groupby/generic.py:890(nunique)",
+            "calls": 1,
+            "share": 0.01673788374908127
+          },
+          {
+            "where": "pandas/core/arrays/datetimes.py:147(f)",
+            "calls": 1,
+            "share": 0.016641031975989307
+          }
+        ]
+      }
+    },
+    {
+      "timing": {
+        "name": "pandas_sales",
+        "size": "large",
+        "title": "Analysing a table of sales: filters, group-by, pivot, resample, rolling, merge, rank, binning",
+        "source": "pandas, called as a library",
+        "data": "2,000,000 sales in 200 stores over 365 days",
+        "repeats": 1,
+        "numpy_ms": 438.374125,
+        "hotkernels_ms": 405.033512,
+        "inexact_ms": 404.702413,
+        "numpy_median_ms": 439.433637,
+        "hotkernels_median_ms": 405.995225,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.clip",
+            "elements": "int64",
+            "calls": 2
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 21
+          },
+          {
+            "call": "x[mask]",
+            "elements": "uint8",
+            "calls": 4
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "64-bit",
+            "calls": 34
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "float64",
+            "calls": 6
+          },
+          {
+            "call": "x[idx] = v",
+            "elements": "float64",
+            "calls": 17
+          },
+          {
+            "call": "np.nonzero",
+            "elements": "bool",
+            "calls": 26
+          },
+          {
+            "call": "np.flatnonzero",
+            "elements": "bool",
+            "calls": 1
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "bool",
+            "calls": 2
+          },
+          {
+            "call": "np.sum",
+            "elements": "uint8",
+            "calls": 6
+          },
+          {
+            "call": "np.bincount",
+            "elements": "int64",
+            "calls": 2
+          },
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "float64",
+            "calls": 2
+          },
+          {
+            "call": "m.any(axis=0)",
+            "elements": "bool",
+            "calls": 1
+          },
+          {
+            "call": "np.unique",
+            "elements": "int64",
+            "calls": 1
+          },
+          {
+            "call": "np.argsort, stable",
+            "elements": "int64",
+            "calls": 1
+          },
+          {
+            "call": "np.quantile",
+            "elements": "float64",
+            "calls": 1
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 190
+          }
+        ],
+        "left": [
+          {
+            "call": "x[mask]",
+            "elements": "",
+            "calls": 20
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "",
+            "calls": 28
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "x[idx] = v",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "np.nonzero",
+            "elements": "",
+            "calls": 4
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 3
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 58
+          },
+          {
+            "call": "np.bincount",
+            "elements": "",
+            "calls": 6
+          },
+          {
+            "call": "np.searchsorted",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "m.any(axis=1)",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "np.unique",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "np.argsort, stable",
+            "elements": "",
+            "calls": 5
+          },
+          {
+            "call": "sort(axis=1)",
+            "elements": "",
+            "calls": 5
+          },
+          {
+            "call": "np.lexsort",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "np.quantile",
+            "elements": "",
+            "calls": 1
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 215
+          }
+        ]
+      },
+      "profile": {
+        "name": "pandas_sales",
+        "size": "large",
+        "plain": {
+          "samples": 5578,
+          "classes": {
+            "Python interpreter": 0.05880243814987455,
+            "NumPy": 0.3929723915381856,
+            "BLAS": 0.0,
+            "Maths library": 0.0,
+            "hotkernels": 0.0,
+            "Memory and system": 0.05396199354607387,
+            "Other compiled code": 0.494263176765866
+          },
+          "functions": [
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "hashtable.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.22499103621369668
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "algos.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.13051272857655075
+            },
+            {
+              "kind": "NumPy",
+              "name": "void binsearch<npy::floating_point_type<double, (NPY_TYPES)12>, (side_",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.07332377196127644
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "groupby.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.06920043026174257
+            },
+            {
+              "kind": "NumPy",
+              "name": "int introselect_<npy::floating_point_type<double, (NPY_TYPES)12>, fals",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.0570096808892076
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.04302617425600574
+            },
+            {
+              "kind": "NumPy",
+              "name": "int aquicksort_<npy::datetime_type<long, (NPY_TYPES)21>, long, false>(",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.02456077447113661
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "ccalendar.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.020078881319469343
+            },
+            {
+              "kind": "NumPy",
+              "name": "simd_binary_scalar2_equal_u64",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01828612405880244
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyEval_EvalFrameDefault",
+              "image": "python3.13",
+              "share": 0.017031193976335603
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "missing.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.017031193976335603
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "PyType_IsSubtype",
+              "image": "python3.13",
+              "share": 0.015238436715668699
+            },
+            {
+              "kind": "NumPy",
+              "name": "simd_binary_scalar2_less_s64",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.012907852276801721
+            },
+            {
+              "kind": "NumPy",
+              "name": "int atimsort_<npy::integral_type<long, (NPY_TYPES)7>, long, false>(voi",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.010039440659734672
+            },
+            {
+              "kind": "NumPy",
+              "name": "int introselect_<npy::integral_type<long, (NPY_TYPES)7>, false, long>(",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.010039440659734672
+            }
+          ]
+        },
+        "installed": {
+          "samples": 5553,
+          "classes": {
+            "Python interpreter": 0.06446965604177918,
+            "NumPy": 0.3030794165316054,
+            "BLAS": 0.0,
+            "Maths library": 0.00018008283810552856,
+            "hotkernels": 0.046641455069331886,
+            "Memory and system": 0.04772195209796506,
+            "Other compiled code": 0.537907437421214
+          },
+          "functions": [
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "hashtable.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.24509274266162434
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "algos.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.14226544210336756
+            },
+            {
+              "kind": "NumPy",
+              "name": "void binsearch<npy::floating_point_type<double, (NPY_TYPES)12>, (side_",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.07941653160453808
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "groupby.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.07581487484242752
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.03601656762110571
+            },
+            {
+              "kind": "NumPy",
+              "name": "int aquicksort_<npy::datetime_type<long, (NPY_TYPES)21>, long, false>(",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.026652260039618226
+            },
+            {
+              "kind": "NumPy",
+              "name": "simd_binary_scalar2_equal_u64",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.021429857734557897
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "ccalendar.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.02088960922024131
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "(functions without symbols)",
+              "image": "missing.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.019629029353502612
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "PyType_IsSubtype",
+              "image": "python3.13",
+              "share": 0.019629029353502612
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyEval_EvalFrameDefault",
+              "image": "python3.13",
+              "share": 0.018728615162974967
+            },
+            {
+              "kind": "NumPy",
+              "name": "simd_binary_scalar2_less_s64",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01476679272465334
+            },
+            {
+              "kind": "hotkernels",
+              "name": "take_any_rows",
+              "image": "_binding.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.014046461372231226
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memset_avx2_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.010624887448226185
+            },
+            {
+              "kind": "NumPy",
+              "name": "int introselect_<npy::integral_type<long, (NPY_TYPES)7>, false, long>(",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.010264721772015126
+            }
+          ]
+        },
+        "python": [
+          {
+            "where": "pandas/core/algorithms.py:727(factorize_array)",
+            "calls": 15,
+            "share": 0.15652254634532056
+          },
+          {
+            "where": "pandas/core/groupby/ops.py:374(_call_cython_op)",
+            "calls": 8,
+            "share": 0.10761154996268159
+          },
+          {
+            "where": "<method 'searchsorted' of 'numpy.ndarray' objects>",
+            "calls": 2,
+            "share": 0.07026493410249474
+          },
+          {
+            "where": "pandas/core/array_algos/take.py:130(_take_nd_ndarray)",
+            "calls": 69,
+            "share": 0.06811040761081692
+          },
+          {
+            "where": "<method 'partition' of 'numpy.ndarray' objects>",
+            "calls": 2,
+            "share": 0.06387556703275692
+          },
+          {
+            "where": "<method 'argsort' of 'numpy.ndarray' objects>",
+            "calls": 20,
+            "share": 0.06031600842148738
+          },
+          {
+            "where": "pandas/core/groupby/generic.py:890(nunique)",
+            "calls": 1,
+            "share": 0.04127405058948527
+          },
+          {
+            "where": "pandas/core/arrays/datetimes.py:147(f)",
+            "calls": 1,
+            "share": 0.02773851596403707
+          },
+          {
+            "where": "pandas/core/algorithms.py:1123(value_counts_arraylike)",
+            "calls": 1,
+            "share": 0.027697245276473943
+          },
+          {
+            "where": "<method 'copy' of 'numpy.ndarray' objects>",
+            "calls": 44,
+            "share": 0.027202198497341817
+          }
+        ]
+      }
+    },
+    {
+      "timing": {
+        "name": "astropy_timeseries",
+        "size": "small",
+        "title": "Survey statistics: sigma clipping, biweight, Lomb\u2013Scargle periodograms, Bayesian blocks",
+        "source": "Astropy (astropy.stats, astropy.timeseries), called as a library",
+        "data": "10 light curves of 1,000 points, 4 images of 256 \u00d7 256",
+        "repeats": 1,
+        "numpy_ms": 174.086087,
+        "hotkernels_ms": 152.479922,
+        "inexact_ms": 152.340846,
+        "numpy_median_ms": 175.480604,
+        "hotkernels_median_ms": 153.531759,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.argmax",
+            "elements": "float64",
+            "calls": 1010
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 230
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "64-bit",
+            "calls": 546
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "float64",
+            "calls": 12
+          },
+          {
+            "call": "x[idx] = v",
+            "elements": "float64",
+            "calls": 2
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "bool",
+            "calls": 2
+          },
+          {
+            "call": "np.sum",
+            "elements": "float64",
+            "calls": 10
+          },
+          {
+            "call": "np.argsort, stable",
+            "elements": "float64",
+            "calls": 2
+          },
+          {
+            "call": "np.round",
+            "elements": "float64",
+            "calls": 10
+          },
+          {
+            "call": "np.median",
+            "elements": "float64",
+            "calls": 44
+          },
+          {
+            "call": "x % c",
+            "elements": "float64",
+            "calls": 90
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 10040
+          },
+          {
+            "call": "  axis=None",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "  axis=None",
+            "elements": "float64",
+            "calls": 50
+          },
+          {
+            "call": "bn.nanmedian",
+            "elements": "float64",
+            "calls": 50
+          }
+        ],
+        "left": [
+          {
+            "call": "x[mask] = v",
+            "elements": "",
+            "calls": 30
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 2000
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 128
+          },
+          {
+            "call": "np.sum",
+            "elements": "",
+            "calls": 50
+          },
+          {
+            "call": "np.bincount",
+            "elements": "",
+            "calls": 840
+          },
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "",
+            "calls": 60
+          },
+          {
+            "call": "np.unique",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 5494
+          }
+        ]
+      },
+      "profile": {
+        "name": "astropy_timeseries",
+        "size": "small",
+        "plain": {
+          "samples": 4303,
+          "classes": {
+            "Python interpreter": 0.21264234255170883,
+            "NumPy": 0.6534975598419727,
+            "BLAS": 0.005809900069718801,
+            "Maths library": 0.03578898442946781,
+            "hotkernels": 0.0,
+            "Memory and system": 0.026725540320706474,
+            "Other compiled code": 0.06553567278642806
+          },
+          "functions": [
+            {
+              "kind": "Python interpreter",
+              "name": "_PyEval_EvalFrameDefault",
+              "image": "python3.13",
+              "share": 0.09342319312107832
+            },
+            {
+              "kind": "NumPy",
+              "name": "void pocketfft::detail::cfftp<double>::pass_all<false, pocketfft::deta",
+              "image": "_pocketfft_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.09202881710434581
+            },
+            {
+              "kind": "NumPy",
+              "name": "void pocketfft::detail::general_nd<pocketfft::detail::pocketfft_c<doub",
+              "image": "_pocketfft_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.08993725307924703
+            },
+            {
+              "kind": "NumPy",
+              "name": "_contig_to_strided_size16",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.08807808505693702
+            },
+            {
+              "kind": "NumPy",
+              "name": "int introselect_<npy::floating_point_type<double, (NPY_TYPES)12>, fals",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.06042296072507553
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "nanmedian_all_float64",
+              "image": "reduce.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.05647222867766674
+            },
+            {
+              "kind": "NumPy",
+              "name": "CDOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.039739716476876595
+            },
+            {
+              "kind": "NumPy",
+              "name": "CDOUBLE_add_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03346502440158029
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_contig_cast_double_to_cdouble",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.030443876365326517
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.030211480362537766
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_contig_to_strided_size8",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.028119916337438995
+            },
+            {
+              "kind": "NumPy",
+              "name": "CDOUBLE_pairwise_sum",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.022310016267720195
+            },
+            {
+              "kind": "NumPy",
+              "name": "CDOUBLE_conjugate_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.018591680223100163
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_subtract_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01812688821752266
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "PyDict_GetItemRef",
+              "image": "python3.13",
+              "share": 0.009993028119916338
+            }
+          ]
+        },
+        "installed": {
+          "samples": 4113,
+          "classes": {
+            "Python interpreter": 0.24094335035254005,
+            "NumPy": 0.6537806953561897,
+            "BLAS": 0.0055920252856795525,
+            "Maths library": 0.0362265985898371,
+            "hotkernels": 0.03646973012399709,
+            "Memory and system": 0.026987600291757844,
+            "Other compiled code": 0.0
+          },
+          "functions": [
+            {
+              "kind": "Python interpreter",
+              "name": "_PyEval_EvalFrameDefault",
+              "image": "python3.13",
+              "share": 0.10843666423535132
+            },
+            {
+              "kind": "NumPy",
+              "name": "void pocketfft::detail::general_nd<pocketfft::detail::pocketfft_c<doub",
+              "image": "_pocketfft_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.1011427182105519
+            },
+            {
+              "kind": "NumPy",
+              "name": "void pocketfft::detail::cfftp<double>::pass_all<false, pocketfft::deta",
+              "image": "_pocketfft_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.10089958667639193
+            },
+            {
+              "kind": "NumPy",
+              "name": "_contig_to_strided_size16",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.09166058837831267
+            },
+            {
+              "kind": "NumPy",
+              "name": "CDOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.04011670313639679
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_contig_cast_double_to_cdouble",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03574033552151714
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03549720398735716
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_contig_to_strided_size8",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03476780938487722
+            },
+            {
+              "kind": "NumPy",
+              "name": "CDOUBLE_add_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.033795283248237294
+            },
+            {
+              "kind": "NumPy",
+              "name": "CDOUBLE_pairwise_sum",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.02966204716751763
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_subtract_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.021395575006078287
+            },
+            {
+              "kind": "NumPy",
+              "name": "CDOUBLE_conjugate_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.021152443471918306
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memset_avx2_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.015317286652078774
+            },
+            {
+              "kind": "NumPy",
+              "name": "reduce_loop",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.012156576707999028
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyObject_Free",
+              "image": "python3.13",
+              "share": 0.010697787503039144
+            }
+          ]
+        },
+        "python": [
+          {
+            "where": "astropy/timeseries/periodograms/lombscargle/implementations/utils.py:327(nufft1_lra)",
+            "calls": 30,
+            "share": 0.1491965331256924
+          },
+          {
+            "where": "numpy/fft/_pocketfft.py:58(_raw_fft)",
+            "calls": 30,
+            "share": 0.13775780711432128
+          },
+          {
+            "where": "python3.13/inspect.py:2401(_signature_from_function)",
+            "calls": 5006,
+            "share": 0.05733430218152108
+          },
+          {
+            "where": "python3.13/inspect.py:2505(_signature_from_callable)",
+            "calls": 10012,
+            "share": 0.05460913128844951
+          },
+          {
+            "where": "astropy/timeseries/periodograms/lombscargle/implementations/utils.py:217(chebyshev_polynomials)",
+            "calls": 60,
+            "share": 0.05277279446609385
+          },
+          {
+            "where": "<method 'partition' of 'numpy.ndarray' objects>",
+            "calls": 44,
+            "share": 0.04112031523384515
+          },
+          {
+            "where": "python3.13/inspect.py:3061(__init__)",
+            "calls": 10012,
+            "share": 0.03992059323981731
+          },
+          {
+            "where": "python3.13/inspect.py:2773(__init__)",
+            "calls": 15018,
+            "share": 0.0383544151474461
+          },
+          {
+            "where": "<built-in method bottleneck.reduce.nanmedian>",
+            "calls": 50,
+            "share": 0.03805202300524816
+          },
+          {
+            "where": "<method 'reduce' of 'numpy.ufunc' objects>",
+            "calls": 312,
+            "share": 0.0349493921801821
+          }
+        ]
+      }
+    },
+    {
+      "timing": {
+        "name": "astropy_timeseries",
+        "size": "large",
+        "title": "Survey statistics: sigma clipping, biweight, Lomb\u2013Scargle periodograms, Bayesian blocks",
+        "source": "Astropy (astropy.stats, astropy.timeseries), called as a library",
+        "data": "10 light curves of 5,000 points, 4 images of 1,024 \u00d7 1,024",
+        "repeats": 1,
+        "numpy_ms": 1584.335977,
+        "hotkernels_ms": 1267.539636,
+        "inexact_ms": 1268.387671,
+        "numpy_median_ms": 1591.561669,
+        "hotkernels_median_ms": 1269.634954,
+        "identical": true,
+        "inexact_identical": true,
+        "taken": [
+          {
+            "call": "np.argmax",
+            "elements": "float64",
+            "calls": 4010
+          },
+          {
+            "call": "x[mask]",
+            "elements": "float64",
+            "calls": 235
+          },
+          {
+            "call": "a[idx], np.take",
+            "elements": "64-bit",
+            "calls": 546
+          },
+          {
+            "call": "x[mask] = v",
+            "elements": "float64",
+            "calls": 12
+          },
+          {
+            "call": "x[idx] = v",
+            "elements": "float64",
+            "calls": 2
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "bool",
+            "calls": 2
+          },
+          {
+            "call": "np.sum",
+            "elements": "float64",
+            "calls": 10
+          },
+          {
+            "call": "np.argsort, stable",
+            "elements": "float64",
+            "calls": 2
+          },
+          {
+            "call": "np.round",
+            "elements": "float64",
+            "calls": 10
+          },
+          {
+            "call": "np.median",
+            "elements": "float64",
+            "calls": 44
+          },
+          {
+            "call": "x *= y",
+            "elements": "float64",
+            "calls": 8
+          },
+          {
+            "call": "x % c",
+            "elements": "float64",
+            "calls": 90
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "numeric",
+            "calls": 24205
+          },
+          {
+            "call": "  axis=None",
+            "elements": "float64",
+            "calls": 4
+          },
+          {
+            "call": "  axis=None",
+            "elements": "float64",
+            "calls": 55
+          },
+          {
+            "call": "bn.nanmedian",
+            "elements": "float64",
+            "calls": 55
+          }
+        ],
+        "left": [
+          {
+            "call": "x[mask] = v",
+            "elements": "",
+            "calls": 30
+          },
+          {
+            "call": "np.cumsum",
+            "elements": "",
+            "calls": 8000
+          },
+          {
+            "call": "x.astype(float32)",
+            "elements": "",
+            "calls": 128
+          },
+          {
+            "call": "np.sum",
+            "elements": "",
+            "calls": 50
+          },
+          {
+            "call": "np.bincount",
+            "elements": "",
+            "calls": 840
+          },
+          {
+            "call": "np.where(c, a, b)",
+            "elements": "",
+            "calls": 60
+          },
+          {
+            "call": "np.unique",
+            "elements": "",
+            "calls": 2
+          },
+          {
+            "call": "elementwise ufuncs",
+            "elements": "",
+            "calls": 12344
+          }
+        ]
+      },
+      "profile": {
+        "name": "astropy_timeseries",
+        "size": "large",
+        "plain": {
+          "samples": 5210,
+          "classes": {
+            "Python interpreter": 0.09385796545105547,
+            "NumPy": 0.6938579654510545,
+            "BLAS": 0.004990403071017274,
+            "Maths library": 0.046833013435700566,
+            "hotkernels": 0.0,
+            "Memory and system": 0.025335892514395403,
+            "Other compiled code": 0.13512476007677543
+          },
+          "functions": [
+            {
+              "kind": "NumPy",
+              "name": "int introselect_<npy::floating_point_type<double, (NPY_TYPES)12>, fals",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.13685220729366604
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "nanmedian_all_float64",
+              "image": "reduce.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.11957773512476008
+            },
+            {
+              "kind": "NumPy",
+              "name": "void pocketfft::detail::general_nd<pocketfft::detail::pocketfft_c<doub",
+              "image": "_pocketfft_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.09750479846449137
+            },
+            {
+              "kind": "NumPy",
+              "name": "void pocketfft::detail::cfftp<double>::pass_all<false, pocketfft::deta",
+              "image": "_pocketfft_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.08272552783109405
+            },
+            {
+              "kind": "NumPy",
+              "name": "_contig_to_strided_size16",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.05393474088291746
+            },
+            {
+              "kind": "NumPy",
+              "name": "CDOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.042418426103646836
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_subtract_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.04030710172744722
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.04030710172744722
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyEval_EvalFrameDefault",
+              "image": "python3.13",
+              "share": 0.03973128598848368
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_contig_to_strided_size8",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03128598848368522
+            },
+            {
+              "kind": "NumPy",
+              "name": "CDOUBLE_conjugate_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.02763915547024952
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_contig_cast_double_to_cdouble",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.019769673704414587
+            },
+            {
+              "kind": "Other compiled code",
+              "name": "nanstd_all_float64",
+              "image": "reduce.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.014971209213051824
+            },
+            {
+              "kind": "Maths library",
+              "name": "exp_inline",
+              "image": "libm.so.6",
+              "share": 0.014587332053742802
+            },
+            {
+              "kind": "Memory and system",
+              "name": "__memmove_avx_unaligned_erms",
+              "image": "libc.so.6",
+              "share": 0.01362763915547025
+            }
+          ]
+        },
+        "installed": {
+          "samples": 4933,
+          "classes": {
+            "Python interpreter": 0.12284613825258506,
+            "NumPy": 0.710115548347862,
+            "BLAS": 0.004865193594161767,
+            "Maths library": 0.05453071153456314,
+            "hotkernels": 0.0885870666936956,
+            "Memory and system": 0.019055341577133587,
+            "Other compiled code": 0.0
+          },
+          "functions": [
+            {
+              "kind": "NumPy",
+              "name": "void pocketfft::detail::general_nd<pocketfft::detail::pocketfft_c<doub",
+              "image": "_pocketfft_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.12183255625380093
+            },
+            {
+              "kind": "NumPy",
+              "name": "void pocketfft::detail::cfftp<double>::pass_all<false, pocketfft::deta",
+              "image": "_pocketfft_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.1151429150618285
+            },
+            {
+              "kind": "NumPy",
+              "name": "_contig_to_strided_size16",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.07176160551388608
+            },
+            {
+              "kind": "NumPy",
+              "name": "CDOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.05676059193188729
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_multiply_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.05574700993310359
+            },
+            {
+              "kind": "Python interpreter",
+              "name": "_PyEval_EvalFrameDefault",
+              "image": "python3.13",
+              "share": 0.054125278735049666
+            },
+            {
+              "kind": "NumPy",
+              "name": "DOUBLE_subtract_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.04682748834380701
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_contig_to_strided_size8",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.04398945874721265
+            },
+            {
+              "kind": "NumPy",
+              "name": "CDOUBLE_conjugate_X86_V3",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.03344820595986215
+            },
+            {
+              "kind": "NumPy",
+              "name": "_aligned_contig_cast_double_to_cdouble",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.02473140077032232
+            },
+            {
+              "kind": "NumPy",
+              "name": "CDOUBLE_pairwise_sum",
+              "image": "_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.020677072775187513
+            },
+            {
+              "kind": "Maths library",
+              "name": "exp_inline",
+              "image": "libm.so.6",
+              "share": 0.020474356375430772
+            },
+            {
+              "kind": "hotkernels",
+              "name": "median_count.isra.0",
+              "image": "_binding.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01966349077640381
+            },
+            {
+              "kind": "hotkernels",
+              "name": "median_gather.isra.0",
+              "image": "_binding.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01925805797689033
+            },
+            {
+              "kind": "hotkernels",
+              "name": "nanstd_all_f64",
+              "image": "_binding.cpython-313-x86_64-linux-gnu.so",
+              "share": 0.01844719237786337
+            }
+          ]
+        },
+        "python": [
+          {
+            "where": "numpy/fft/_pocketfft.py:58(_raw_fft)",
+            "calls": 30,
+            "share": 0.15507800929583196
+          },
+          {
+            "where": "astropy/timeseries/periodograms/lombscargle/implementations/utils.py:327(nufft1_lra)",
+            "calls": 30,
+            "share": 0.1491675447623496
+          },
+          {
+            "where": "<method 'partition' of 'numpy.ndarray' objects>",
+            "calls": 44,
+            "share": 0.09418892438501243
+          },
+          {
+            "where": "<built-in method bottleneck.reduce.nanmedian>",
+            "calls": 55,
+            "share": 0.08496087959269355
+          },
+          {
+            "where": "astropy/timeseries/periodograms/lombscargle/implementations/utils.py:217(chebyshev_polynomials)",
+            "calls": 60,
+            "share": 0.07398587130501749
+          },
+          {
+            "where": "astropy/stats/biweight.py:339(biweight_midvariance)",
+            "calls": 4,
+            "share": 0.03795578713111871
+          },
+          {
+            "where": "python3.13/inspect.py:2401(_signature_from_function)",
+            "calls": 20006,
+            "share": 0.031977415696869536
+          },
+          {
+            "where": "astropy/timeseries/periodograms/lombscargle/implementations/utils.py:379(trig_sum)",
+            "calls": 30,
+            "share": 0.03047151921999501
+          },
+          {
+            "where": "python3.13/inspect.py:2505(_signature_from_callable)",
+            "calls": 40012,
+            "share": 0.03033276092578589
+          },
+          {
+            "where": "<method 'astype' of 'numpy.ndarray' objects>",
+            "calls": 128,
+            "share": 0.026060216599075595
+          }
+        ]
+      }
+    }
+  ]
+}

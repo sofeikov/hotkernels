@@ -8,7 +8,8 @@
 // The vector paths rely on the bytes being 0 or 1: the result byte is the
 // maximum of the row's bytes, stored as it is, so a byte above 1 would be
 // stored as itself (widths 1, 4 and 16 to 128, and the last 64 bytes of a
-// longer row). Widths 2, 3 and 5 to 15 compare with zero and write 0 or 1.
+// longer row; rows of 8 in a matrix of sixteen rows or more). Widths 2, 3
+// and 5 to 15 otherwise compare with zero and write 0 or 1.
 // A byte above 1 never changes another row's result.
 //
 // Paths, by cols, chosen once at entry:
@@ -22,9 +23,13 @@
 //            no chain of adds runs through a block.
 //   33..64   the same with the row's first 32 bytes or'ed with its last 32.
 //   1        the result is the matrix: a copy, 32 bytes per step.
-//   2..15    other than 4: a row in a general register, from two loads that
-//            start at its start and end at its end (8, 4, or 2 and 1 bytes),
-//            or'ed and compared with zero; four rows per step.
+//   8        sixteen rows or more: 128 bytes are sixteen rows, and seven
+//            `umaxp` in three levels leave one byte per row. Rows left
+//            under a block: one more block ending at the last row.
+//   2..15    other than 4, and 8 under sixteen rows: a row in a general
+//            register, from two loads that start at its start and end at
+//            its end (8, 4, or 2 and 1 bytes), or'ed and compared with
+//            zero; four rows per step.
 //   65..128  as 33..64, with the row's first 64 bytes or'ed with its last 64.
 //   129..    one row at a time, 64 bytes per step, ending at the first step
 //            that holds a True; the last 64 end at the row's end.
@@ -393,10 +398,27 @@ Lgeneric:
     // at the first step that holds a True: its four vectors are or'ed, one
     // `umaxp` halves them to 8 bytes, and those go to a general register to
     // test. The last 64 bytes end at the row's end and overlap the step
-    // before.
+    // before. A row is longer than 64, so its first step needs no test of
+    // the position; a row that ends there, as most rows holding a True do,
+    // stores the 1 in w13 and goes on to the next row without a jump.
     sub     x7, x3, #64                 // where a row's last 64 bytes start
+    mov     w13, #1
 Llong_row:
-    mov     x6, x0
+    ldp     q0, q1, [x0]
+    ldp     q2, q3, [x0, #32]
+    orr     v0.16b, v0.16b, v1.16b
+    orr     v2.16b, v2.16b, v3.16b
+    orr     v0.16b, v0.16b, v2.16b
+    umaxp   v0.16b, v0.16b, v0.16b
+    fmov    x9, d0
+    cbz     x9, Llong_more
+    strb    w13, [x1], #1
+    add     x0, x0, x3
+    subs    x4, x4, #1
+    b.ne    Llong_row
+    b       Ldone
+Llong_more:                             // no True in the first 64 bytes
+    add     x6, x0, #64
     add     x10, x0, x7
 Llong_step:
     cmp     x6, x10
@@ -448,6 +470,11 @@ Lshort4:                                // rows of 5 to 7: the first 4 bytes and
     sub     x13, x3, #4
     SHORT   ldr, w, ldr, w
 Lshort8:                                // rows of 8 to 15: the first 8 bytes and the last 8
+    cmp     x3, #8
+    b.ne    1f
+    cmp     x4, #16
+    b.hs    Leight                      // rows of 8, sixteen or more
+1:
     sub     x13, x3, #8
     SHORT   ldr, x, ldr, x
 
@@ -655,6 +682,42 @@ Lmid128_loop:
 Lmid128_few:
     add     x4, x4, #16
     FEW     ROW128
+
+// Rows of eight, at least sixteen of them. A row is eight bytes, so 128 bytes
+// are sixteen rows and three levels of `umaxp` reduce them to one byte per
+// row, in order. The rows left under a block: one more block that ends at
+// the last row and stores some rows a second time.
+.macro EIGHT16
+    ldp     q0, q1, [x0]
+    ldp     q2, q3, [x0, #32]
+    ldp     q4, q5, [x0, #64]
+    ldp     q6, q7, [x0, #96]
+    add     x0, x0, #128
+    umaxp   v0.16b, v0.16b, v1.16b      // rows 0-3, 4 bytes each
+    umaxp   v2.16b, v2.16b, v3.16b
+    umaxp   v4.16b, v4.16b, v5.16b
+    umaxp   v6.16b, v6.16b, v7.16b
+    umaxp   v0.16b, v0.16b, v2.16b      // rows 0-7, 2 bytes each
+    umaxp   v4.16b, v4.16b, v6.16b
+    umaxp   v0.16b, v0.16b, v4.16b      // rows 0-15, 1 byte each
+.endm
+
+Leight:                                 // x4 = rows, at least 16
+    subs    x4, x4, #16
+Leight16:
+    EIGHT16
+    str     q0, [x1], #16
+    subs    x4, x4, #16
+    b.hs    Leight16
+    adds    x4, x4, #16                 // 0 to 15 rows left
+    b.eq    Ldone
+    mov     x6, #16
+    sub     x6, x6, x4                  // rows to step back
+    sub     x0, x0, x6, lsl #3
+    sub     x1, x1, x6
+    EIGHT16
+    str     q0, [x1]
+    b       Ldone
 
 .section __TEXT,__const
 .p2align 4

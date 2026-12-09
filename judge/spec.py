@@ -78,6 +78,16 @@ RESERVED_NAMES = ("n", "arr", "seed", "scalars", "unprepared")
 DRAWN_PREFIX = "from_"
 # Name of the value class an argument with `edges` gets.
 EDGES_CLASS = "edges"
+# The NaN bit patterns a floating-point input can opt into with
+# `nan_patterns`, beyond the one NaN every input meets (`np.nan`: positive,
+# quiet, no payload). Each gives the argument two value classes, defined in
+# `judge/cases.py`: a quiet NaN with a nonzero payload ...
+NAN_PAYLOAD = "payload"
+# ... a quiet NaN with its sign bit set and no payload ...
+NAN_NEGATIVE = "negative"
+# ... and a signalling NaN: the quiet bit clear and a nonzero payload.
+NAN_SIGNALLING = "signalling"
+NAN_PATTERNS = (NAN_PAYLOAD, NAN_NEGATIVE, NAN_SIGNALLING)
 # A scalar set drawn by the spec's `draw_scalars` is named by this word, the
 # seed of the run and its number among the run's draws, joined by
 # DRAWN_SET_SEPARATOR: `drawn:8812345:2`. A listed set's name is a plain
@@ -213,6 +223,14 @@ class In:
     # side, in every scalar set. Only for a floating-point argument of a
     # kernel with scalars.
     edges: Callable | None = None
+    # NaN bit patterns this argument is also tried with: names from
+    # NAN_PATTERNS. Each gives it a scattered class and a positional one
+    # (`x=nan_signalling_some`, `x=nan_signalling_at@3`), in which every NaN
+    # has that one pattern. For a kernel whose design claims NumPy's bits on
+    # such NaNs: the output is compared byte for byte as on any other class,
+    # so a kernel that is right on them only as numbers fails. Only for a
+    # floating-point argument. See docs/nan-patterns-design.md.
+    nan_patterns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -253,6 +271,8 @@ class InOut:
     name: str
     # Element type: a key of DTYPES.
     dtype: str
+    # NaN bit patterns this buffer is also tried with, as for an In.
+    nan_patterns: tuple[str, ...] = ()
     # An in-place buffer always has as many elements as the Size argument says,
     # is filled completely, and is never scratch. These mirror the fields of In
     # and Out so the judge can treat it as either.
@@ -308,6 +328,23 @@ class ScalarSet:
     # True to time the kernel with these values as well as check it. Each
     # timed set adds a full timing sweep, so keep them few.
     timed: bool = False
+    # Input argument name -> the value class its timing inputs take in this
+    # set, for a caller who passes something other than random data with
+    # these scalars: interp's queries in order, `{"x": "asc"}`. An input left
+    # out is random, as in every other timed set. It changes the timing only;
+    # the check tries every class in every set already. A plain value class
+    # of the argument's type (judge/cases.py), not one of its own, the class
+    # on its edges or the one drawn from another argument. Needs `timed`, and
+    # a spec without `distributions`, which supply every timing input.
+    timed_classes: dict[str, str] = field(default_factory=dict)
+    # Further named input distributions, timed with this set alone: name ->
+    # fn(rng, n) -> {arg: array}, as the kernel's `distributions`. For inputs
+    # that are valid only with these scalars, such as labels spread over the
+    # whole of a range of 256 values that the default range of ten does not
+    # hold (unique_i64). The kernel's own distributions are timed with this
+    # set too. Needs `timed`, and a spec with `distributions`, whose names
+    # these must not repeat.
+    timed_distributions: dict[str, Callable] = field(default_factory=dict)
 
 
 def element_count(arg: In | Out | InOut, n: int, capacity: bool = False,
@@ -444,6 +481,7 @@ class Kernel:
             raise ValueError(f"{self.name}: unknown keys in mode: {sorted(set(self.mode) - _MODE_KEYS)}")
         self._check_exact_on()
         self._check_edges()
+        self._check_nan_patterns()
 
     def _check_exact_on(self) -> None:
         """Reject an `exact_on` that is not a list of class names, or that no input could use.
@@ -472,6 +510,18 @@ class Kernel:
                 raise ValueError(f"{self.name}: edges of {a.name} must be a function, not {a.edges!r}")
             if not self.scalars:
                 raise ValueError(f"{self.name}: {a.name} has edges, but the kernel has no scalars to compute them from")
+
+    def _check_nan_patterns(self) -> None:
+        """Reject `nan_patterns` that is not a tuple of names from NAN_PATTERNS, or on an input that is not floating-point."""
+        for a in self.ins:
+            patterns = a.nan_patterns
+            if not patterns:
+                continue
+            if a.dtype not in FLOAT_DTYPES:
+                raise ValueError(f"{self.name}: {a.name} has nan_patterns, but is {a.dtype}, not floating-point")
+            if not isinstance(patterns, tuple) or set(patterns) - set(NAN_PATTERNS) or len(set(patterns)) != len(patterns):
+                raise ValueError(f"{self.name}: nan_patterns of {a.name} must be a tuple of distinct names "
+                                 f"from {NAN_PATTERNS}, not {patterns!r}")
 
     def _check_multiples(self) -> None:
         """Reject a Times size anywhere but on an Out, and one that is not a positive whole number.
@@ -582,6 +632,58 @@ class Kernel:
             if unknown:
                 raise ValueError(f"{self.name}: scalar set {name!r} gives values for "
                                  f"{unknown}, which are not Scalar arguments")
+            self._check_timed_classes(scalar_set)
+            self._check_timed_distributions(scalar_set)
+
+    def _check_timed_distributions(self, scalar_set: ScalarSet) -> None:
+        """Reject a set's own distributions on a set that is not timed, beside no kernel distributions, or by a name in use.
+
+        Args:
+            scalar_set: One of the spec's listed scalar sets.
+        """
+        if not scalar_set.timed_distributions:
+            return
+        name = scalar_set.name
+        if not scalar_set.timed:
+            raise ValueError(f"{self.name}: scalar set {name!r} gives timed_distributions but is not timed")
+        if not self.distributions:
+            raise ValueError(f"{self.name}: scalar set {name!r} gives timed_distributions, but the spec "
+                             "has no distributions of its own")
+        taken = set(self.distributions)
+        for other in self.scalar_sets:
+            if other is scalar_set:
+                break
+            taken |= set(other.timed_distributions)
+        clash = sorted(set(scalar_set.timed_distributions) & taken)
+        if clash:
+            raise ValueError(f"{self.name}: scalar set {name!r} names distributions {clash}, "
+                             "which are already in use")
+        for dist, make in scalar_set.timed_distributions.items():
+            if not callable(make):
+                raise ValueError(f"{self.name}: distribution {dist!r} of scalar set {name!r} is not a function")
+
+    def _check_timed_classes(self, scalar_set: ScalarSet) -> None:
+        """Reject `timed_classes` on a set that is not timed, for an argument that is not an input, or beside `distributions`.
+
+        Whether each class exists for its argument's type is checked by
+        `cases.check_timed_classes`, since the value classes are defined there.
+
+        Args:
+            scalar_set: One of the spec's listed scalar sets.
+        """
+        if not scalar_set.timed_classes:
+            return
+        name = scalar_set.name
+        if not scalar_set.timed:
+            raise ValueError(f"{self.name}: scalar set {name!r} gives timed_classes but is not timed")
+        if self.distributions:
+            raise ValueError(f"{self.name}: scalar set {name!r} gives timed_classes, but the spec's "
+                             "distributions supply every timing input")
+        inputs = {a.name for a in self.ins}
+        unknown = sorted(set(scalar_set.timed_classes) - inputs)
+        if unknown:
+            raise ValueError(f"{self.name}: scalar set {name!r} gives timed_classes for "
+                             f"{unknown}, which are not input arguments")
 
     def _check_draw_scalars(self) -> None:
         """Reject a `draw_scalars` that is not a function, or that draws a set the judge cannot pass.
@@ -657,6 +759,61 @@ class Kernel:
     def timed_scalar_sets(self) -> list[str]:
         """The names of the scalar sets that are timed: the default one first."""
         return [DEFAULT_SCALARS] + [s.name for s in self.scalar_sets if s.timed]
+
+    def timed_tables(self, default_distribution: str) -> list[tuple[str, str]]:
+        """Return every timing table: the pairs of an input distribution and a scalar set that are timed.
+
+        Args:
+            default_distribution: The name the timing gives its random inputs
+                when the spec has no `distributions`.
+
+        Returns:
+            (distribution, scalar set) pairs: each of the kernel's
+            distributions with every timed set, in that order, then each
+            timed set's own distributions with that set alone.
+        """
+        dists = list(self.distributions) if self.distributions else [default_distribution]
+        tables = [(dist, scalars) for dist in dists for scalars in self.timed_scalar_sets]
+        for scalar_set in self.scalar_sets:
+            if scalar_set.timed:
+                tables += [(dist, scalar_set.name) for dist in scalar_set.timed_distributions]
+        return tables
+
+    def distribution(self, dist: str, set_name: str = DEFAULT_SCALARS) -> Callable | None:
+        """Return the function that makes one named distribution's timing inputs.
+
+        Args:
+            dist: The distribution's name.
+            set_name: The scalar set it is timed with, whose own
+                `timed_distributions` are looked in after the kernel's.
+
+        Returns:
+            fn(rng, n) -> {arg: array}, or None when neither the kernel nor
+            the set names the distribution, whose inputs are then random.
+        """
+        if self.distributions and dist in self.distributions:
+            return self.distributions[dist]
+        for scalar_set in self.scalar_sets:
+            if scalar_set.name == set_name:
+                return scalar_set.timed_distributions.get(dist)
+        return None
+
+    def timed_classes(self, set_name: str = DEFAULT_SCALARS) -> dict[str, str]:
+        """Return the value class each input takes when one scalar set is timed.
+
+        Args:
+            set_name: The name of a scalar set: the default one, a listed one
+                or a drawn one.
+
+        Returns:
+            Input argument name -> value class, for the inputs the set's
+            `timed_classes` gives; empty for the default set, a drawn set and
+            a set that gives none, whose inputs are all random.
+        """
+        for scalar_set in self.scalar_sets:
+            if scalar_set.name == set_name:
+                return dict(scalar_set.timed_classes)
+        return {}
 
     def drawn_set_names(self, seed: int, count: int) -> list[str]:
         """Return the names of the scalar sets a run draws, or none when the spec cannot draw.

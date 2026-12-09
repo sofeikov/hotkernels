@@ -86,7 +86,7 @@ static bn_function functions[B_COUNT] = {
 static PyObject *pass_on(HK_VECTORCALL_PARAMETERS) {
     const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *positional = PyTuple_New(nargs);
-    if (positional == NULL) return NULL;
+    if (positional == NULL) HK_DECLINE(NULL);
     for (Py_ssize_t i = 0; i < nargs; i++) {
         Py_INCREF(args[i]);
         PyTuple_SET_ITEM(positional, i, args[i]);
@@ -100,7 +100,7 @@ static PyObject *pass_on(HK_VECTORCALL_PARAMETERS) {
         }
         if (keywords == NULL) {
             Py_DECREF(positional);
-            return NULL;
+            HK_DECLINE(NULL);
         }
     }
     PyObject *result = Py_TYPE(callable)->tp_call(callable, positional, keywords);
@@ -150,11 +150,11 @@ typedef struct {
 static bool read_matrix(PyArrayObject *a, PyObject *axis, bn_call *c) {
     int overflow = 0;
     long reduced = PyLong_AsLongAndOverflow(axis, &overflow);
-    if (overflow != 0 || reduced < -2 || reduced > 1) return false;
+    if (overflow != 0 || reduced < -2 || reduced > 1) HK_DECLINE(false);
     if (reduced < 0) reduced += 2;
     const int kept = 1 - (int)reduced;
     const npy_intp *shape = PyArray_DIMS(a), *strides = PyArray_STRIDES(a);
-    if (shape[0] < 1 || shape[1] < 1) return false;
+    if (shape[0] < 1 || shape[1] < 1) HK_DECLINE(false);
     // `along` is the axis whose elements are adjacent, `across` the other.
     int along, across;
     if (strides[kept] == F64_BYTES) {
@@ -166,9 +166,9 @@ static bool read_matrix(PyArrayObject *a, PyObject *axis, bn_call *c) {
         along = (int)reduced;
         across = kept;
     } else {
-        return false;
+        HK_DECLINE(false);
     }
-    if (strides[across] <= 0 || strides[across] % F64_BYTES != 0) return false;
+    if (strides[across] <= 0 || strides[across] % F64_BYTES != 0) HK_DECLINE(false);
     c->data = (const double *)PyArray_DATA(a);
     c->rows = (size_t)shape[across];
     c->cols = (size_t)shape[along];
@@ -188,20 +188,20 @@ static bool read_matrix(PyArrayObject *a, PyObject *axis, bn_call *c) {
 // A bool, a NumPy integer or anything else as `axis` is bottleneck's to
 // interpret, and so is an empty array: nanmin and nanmax raise on it.
 static bool read_call(PyObject *array, PyObject *axis, bn_call *c) {
-    if (!hk_is_plain_array(array)) return false;
+    if (!hk_is_plain_array(array)) HK_DECLINE(false);
     PyArrayObject *a = (PyArrayObject *)array;
-    if (PyArray_TYPE(a) != NPY_DOUBLE || !PyArray_ISNOTSWAPPED(a)) return false;
+    if (PyArray_TYPE(a) != NPY_DOUBLE || !PyArray_ISNOTSWAPPED(a)) HK_DECLINE(false);
     const int ndim = PyArray_NDIM(a);
     if (axis != NULL && axis != Py_None) {
-        if (!PyLong_CheckExact(axis)) return false;
+        if (!PyLong_CheckExact(axis)) HK_DECLINE(false);
         if (ndim == 2) return read_matrix(a, axis, c);
-        if (ndim != 1) return false;
+        if (ndim != 1) HK_DECLINE(false);
         int overflow = 0;
         const long named = PyLong_AsLongAndOverflow(axis, &overflow);
-        if (overflow != 0 || (named != 0 && named != -1)) return false;
+        if (overflow != 0 || (named != 0 && named != -1)) HK_DECLINE(false);
     }
-    if (ndim < 1 || PyArray_SIZE(a) < 1) return false;
-    if (!PyArray_IS_C_CONTIGUOUS(a) && !PyArray_IS_F_CONTIGUOUS(a)) return false;
+    if (ndim < 1 || PyArray_SIZE(a) < 1) HK_DECLINE(false);
+    if (!PyArray_IS_C_CONTIGUOUS(a) && !PyArray_IS_F_CONTIGUOUS(a)) HK_DECLINE(false);
     c->form = BN_ALL;
     c->data = (const double *)PyArray_DATA(a);
     c->n = (size_t)PyArray_SIZE(a);
@@ -258,9 +258,9 @@ static HK_NOINLINE PyObject *try_reduce(PyObject *const *args, Py_ssize_t nargs,
                                         const bn_kernels *k) {
     PyObject *bound[PARAMETERS];
     // Two parameters, a and axis: a third is bottleneck's to reject.
-    if (!hk_bind_arguments(args, nargs, kwnames, PARAMETER_NAMES, P_DDOF, P_DDOF, bound)) return NULL;
+    if (!hk_bind_arguments(args, nargs, kwnames, PARAMETER_NAMES, P_DDOF, P_DDOF, bound)) HK_DECLINE(NULL);
     bn_call c;
-    if (bound[P_A] == NULL || !read_call(bound[P_A], bound[P_AXIS], &c)) return NULL;
+    if (bound[P_A] == NULL || !read_call(bound[P_A], bound[P_AXIS], &c)) HK_DECLINE(NULL);
     if (c.form == BN_ALL) {
         double value;
         HK_BEGIN_NOGIL(c.n)
@@ -272,7 +272,7 @@ static HK_NOINLINE PyObject *try_reduce(PyObject *const *args, Py_ssize_t nargs,
     }
     const bool cols = c.form == BN_COLS;
     PyArrayObject *result = new_result(cols ? c.cols : c.rows);
-    if (result == NULL) return NULL;
+    if (result == NULL) HK_DECLINE(NULL);
     double *out = (double *)PyArray_DATA(result);
     HK_BEGIN_NOGIL(c.rows * c.cols)
     (cols ? k->cols : k->rows)(c.data, out, c.n, c.cols, c.step);
@@ -286,16 +286,16 @@ static HK_NOINLINE PyObject *try_reduce(PyObject *const *args, Py_ssize_t nargs,
 // that bottleneck's conversion to a C int accepts.
 static HK_NOINLINE PyObject *try_nanstd(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     PyObject *bound[PARAMETERS];
-    if (!hk_bind_arguments(args, nargs, kwnames, PARAMETER_NAMES, PARAMETERS, PARAMETERS, bound)) return NULL;
+    if (!hk_bind_arguments(args, nargs, kwnames, PARAMETER_NAMES, PARAMETERS, PARAMETERS, bound)) HK_DECLINE(NULL);
     long ddof = 0;
     if (bound[P_DDOF] != NULL) {
-        if (!PyLong_CheckExact(bound[P_DDOF])) return NULL;
+        if (!PyLong_CheckExact(bound[P_DDOF])) HK_DECLINE(NULL);
         int overflow = 0;
         ddof = PyLong_AsLongAndOverflow(bound[P_DDOF], &overflow);
-        if (overflow != 0 || ddof < INT_MIN || ddof > INT_MAX) return NULL;
+        if (overflow != 0 || ddof < INT_MIN || ddof > INT_MAX) HK_DECLINE(NULL);
     }
     bn_call c;
-    if (bound[P_A] == NULL || !read_call(bound[P_A], bound[P_AXIS], &c)) return NULL;
+    if (bound[P_A] == NULL || !read_call(bound[P_A], bound[P_AXIS], &c)) HK_DECLINE(NULL);
     if (c.form == BN_ALL) {
         double value;
         HK_BEGIN_NOGIL(c.n)
@@ -307,7 +307,7 @@ static HK_NOINLINE PyObject *try_nanstd(PyObject *const *args, Py_ssize_t nargs,
     }
     const bool cols = c.form == BN_COLS;
     PyArrayObject *result = new_result(cols ? c.cols : c.rows);
-    if (result == NULL) return NULL;
+    if (result == NULL) HK_DECLINE(NULL);
     double *out = (double *)PyArray_DATA(result);
     HK_BEGIN_NOGIL(c.rows * c.cols)
     if (cols) {
@@ -328,16 +328,16 @@ static HK_NOINLINE PyObject *try_nanstd(PyObject *const *args, Py_ssize_t nargs,
 static HK_NOINLINE PyObject *try_nanmedian(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     PyObject *bound[PARAMETERS];
     // Two parameters, a and axis: a third is bottleneck's to reject.
-    if (!hk_bind_arguments(args, nargs, kwnames, PARAMETER_NAMES, P_DDOF, P_DDOF, bound)) return NULL;
-    if (bound[P_A] == NULL || !hk_is_flat(bound[P_A], NPY_DOUBLE)) return NULL;
-    if (bound[P_AXIS] != NULL && bound[P_AXIS] != Py_None) return NULL;
+    if (!hk_bind_arguments(args, nargs, kwnames, PARAMETER_NAMES, P_DDOF, P_DDOF, bound)) HK_DECLINE(NULL);
+    if (bound[P_A] == NULL || !hk_is_flat(bound[P_A], NPY_DOUBLE)) HK_DECLINE(NULL);
+    if (bound[P_AXIS] != NULL && bound[P_AXIS] != Py_None) HK_DECLINE(NULL);
     PyArrayObject *a = (PyArrayObject *)bound[P_A];
     double median;
-    if (!hk_nanmedian_f64(PyArray_DATA(a), (size_t)PyArray_SIZE(a), &median)) return NULL;
+    if (!hk_nanmedian_f64(PyArray_DATA(a), (size_t)PyArray_SIZE(a), &median)) HK_DECLINE(NULL);
     PyObject *result = PyFloat_FromDouble(median);
     if (result == NULL) {
         PyErr_Clear();
-        return NULL;
+        HK_DECLINE(NULL);
     }
     hk_take(HK_NANMEDIAN_F64);
     return result;

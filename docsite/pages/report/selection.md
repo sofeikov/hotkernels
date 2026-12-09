@@ -109,6 +109,8 @@ The switch between the two plans is itself a branch, and near 10% density it is 
 
 The project decided that this is acceptable for an array the caller owns, which is the normal case, and made the binding hold the interpreter lock while this kernel runs, so no other Python thread can write the array in between.
 
+**x86-64 has the store that avoids it.** `vmaskmovpd` stores the value to the lanes a mask selects and leaves the others alone, without loading them. The x86-64 kernel uses it for every dense block, so it writes nothing the source did not, and there the binding releases the interpreter lock as it does for other kernels. It is faster than the blend there too: 1.17x to 1.47x from 64 to 16,384 elements with half selected, once its stores start on a 32-byte boundary, and level beyond the caches, where a prefetch asks for the lines the stores are about to need. NEON has no such store, so the ARM64 kernel keeps the blend and the lock.
+
 **Sparse masks avoid it entirely.** When a block of sixteen has at most one or two selected elements in each half, the kernel loads nothing: it computes the addresses of the selected elements from the mask word and stores `v` there directly. Unselected elements are not touched. A dense mask pays for one density test per 64 blocks; a sparse mask never blends.
 
 **What it achieves.** 7.19x over naive C overall with half selected, and 19.0x at a million elements, where it is 21.4x faster than NumPy.
@@ -166,6 +168,8 @@ That converts the problem. One search is a chain of $\log_2 n$ dependent loads a
 The kernel picks its batch by the size of the array: sixteen needles at a time below 64 elements, sixty-four up to a million, and blocks of 128 beyond. For the last few levels of every search, where the remaining candidates sit in eight adjacent elements, it stops probing and simply counts how many of the eight are below the key: one step in the chain instead of four.
 
 **`interp`** runs the same search and then the interpolation arithmetic for two queries per vector, with a real division and a fused multiply-add, which is what NumPy's own build uses. Bit-identical interpolation has many special cases (a query exactly on a sample point, a NaN, infinities). The kernel does not handle them in the fast path: it computes the general formula for everyone, and any group whose result contains a NaN is redone by a line-by-line copy of the reference.
+
+**Queries in order** need no search at all. Resampling a signal onto a grid passes `x` sorted, and then each query's interval is the previous query's or one a little further on. With at least three queries per sample point and the first five in order, the kernel walks `xp` instead: it keeps the interval of the previous query and moves it forward while the next sample point is not above the query. A query that falls below its interval, or a NaN, means `x` was not in order after all, and the rest of the call goes back to the search. From five queries per point, four queries that all lie in one interval are interpolated together, with that interval's slope computed once and no division or gather per query. NumPy has a fast case for sorted queries too: it starts each search from the previous query's interval. With 20,000 queries in order the kernel is 6.2x to 7.1x faster than NumPy from 16 to 1,024 sample points on the Apple M1 Pro, where it was 1.6x before, and with a million against 52,428 points, from Python, 2.8x where it was 1.1x.
 
 **What it achieves.**
 

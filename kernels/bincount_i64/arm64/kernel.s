@@ -31,11 +31,26 @@
 // data; the sample only picks the faster one.
 //
 // Stack: the pair path takes 32,768 + 256 bytes below the stack pointer,
-// the eight tables up to 32 KB (bins 1,024), the four up to 16 KB. The
-// stack pointer is moved down by the whole frame at once and the tables
-// are cleared from the bottom up, so the first store lands at the bottom
-// of the frame, up to 32,768 + 256 bytes below the caller's stack pointer;
-// the pages in between are not touched first.
+// the eight tables up to 32 KB (bins 1,024), the four up to 16 KB, each
+// table frame rounded up to whole pages. The stack pointer is lowered one
+// page at a time with a store into each page before the next (PROBE), so
+// that no frame steps over the guard page at the end of a thread's stack:
+// the judge's stack rule, docs/stack-probe-design.md.
+
+// The page the stack rule assumes, 4 KB: the stack pointer is never lowered
+// further than this below the last stack address the kernel touched.
+.set STACK_PAGE_SHIFT, 12
+.set STACK_PAGE, 1 << STACK_PAGE_SHIFT
+
+// Lower the stack pointer by \pages pages, one at a time, storing into each
+// page before the next is taken. \pages is at least 1, and is used up.
+.macro PROBE pages
+Lprobe\@:
+    sub     sp, sp, #STACK_PAGE
+    str     xzr, [sp]
+    subs    \pages, \pages, #1
+    b.ne    Lprobe\@
+.endm
 
 // The table paths are for at least this many counters (their sums work four
 // at a time) and at most this many: eight tables of 32-bit counters, 32 KB
@@ -321,7 +336,10 @@ Ltables:
     add     x17, x3, #3
     and     x17, x17, #0xfffffffffffffffc
     lsl     x17, x17, #2            // bytes of one table, a multiple of 16
-    sub     sp, sp, x17, lsl #2
+    lsl     x9, x17, #2             // the four tables, in whole pages
+    add     x9, x9, #(STACK_PAGE - 1)
+    lsr     x9, x9, #STACK_PAGE_SHIFT
+    PROBE   x9
     add     x4, sp, x17             // table 1
     add     x5, x4, x17             // table 2
     add     x16, x5, x17            // table 3
@@ -376,7 +394,10 @@ Lsum:
     add     x6, x6, #4
     cmp     x6, x3
     b.lo    Lsum
-    add     sp, sp, x17, lsl #2
+    lsl     x9, x17, #2             // the frame: the four tables in whole pages
+    add     x9, x9, #(STACK_PAGE - 1)
+    and     x9, x9, #-STACK_PAGE
+    add     sp, sp, x9
     b       Ltail                   // 0 to 7 elements left, into counts
 
 Lslowt0:                            // one of the four is not below bins
@@ -396,7 +417,8 @@ Lslowt1:
     // added to counts. The table's counters cannot overflow: n < 2^32, so
     // there are fewer than 2^31 pairs.
 Lpairs:
-    sub     sp, sp, #(PAIR_TABLES >> 12), lsl #12
+    mov     x9, #(PAIR_TABLES / STACK_PAGE)
+    PROBE   x9
     sub     sp, sp, #ROW_TOTALS
     mov     x16, sp                 // the table of the second pairs
     cmp     x15, #2
@@ -555,8 +577,11 @@ Leight:
     add     x9, x3, #3
     and     x9, x9, #0xfffffffffffffffc
     lsl     x9, x9, #2              // bytes of one table, a multiple of 16
-    lsl     x11, x9, #3
-    sub     sp, sp, x11
+    lsl     x11, x9, #3             // bytes of the eight tables
+    add     x10, x11, #(STACK_PAGE - 1)
+    lsr     x10, x10, #STACK_PAGE_SHIFT
+    lsl     x12, x10, #STACK_PAGE_SHIFT // the frame: the tables in whole pages
+    PROBE   x10
     add     x4, sp, x9              // tables 1 to 7
     add     x5, x4, x9
     add     x6, x5, x9
@@ -564,7 +589,7 @@ Leight:
     add     x8, x7, x9
     add     x16, x8, x9
     add     x17, x16, x9
-    fmov    d30, x11
+    fmov    d30, x12                // the frame, kept for the end: no integer register is free
     // Clear the tables, 64 bytes per step: eight times a multiple of 16.
     movi    v0.2d, #0
     mov     x10, sp
