@@ -2,7 +2,7 @@
 
 This answers part (2) of [issue 225](https://github.com/sofeikov/hotkernels/issues/225). Binning data by a handful of edges, `np.digitize(x, edges)`, `np.searchsorted(edges, x)`, `pd.cut` and `pd.qcut`, searches a sorted array of 2 to about 30 elements for each of many needles. The search kernels were barely faster than NumPy in that shape: on float64 they take an array of fewer than 16 elements one needle at a time, with a binary search whose few branches per needle the processor cannot predict. The binding now answers such a call by counting, for each needle, the elements below it: a compare and an add per element, for several needles at once, and no branch. On ARM64 that is two or four needles to a NEON register, on x86-64 four or eight to an AVX2 register ([x86-64](#x86-64)).
 
-Part (1) of the issue, taking a pandas `Index` as the needles, is not done here. pandas passes an `Index`, not an `ndarray`, and serving it would change the rule that the binding never converts an argument ([delivery-design.md](delivery-design.md)). That is the maintainer's decision. So `pd.cut` and `pd.qcut` are not faster yet: their search is still left to NumPy.
+Part (1) of the issue, taking a pandas `Index` as the needles, is not done here. pandas passes an `Index`, not an `ndarray`, and serving it changes the rule that the binding never converts an argument ([delivery-design.md](delivery-design.md)). It was decided and built separately, in [searchsorted-index-design.md](searchsorted-index-design.md), and `pd.cut` and `pd.qcut` on float64 now reach the count through it.
 
 ## The count
 
@@ -51,9 +51,8 @@ Measured again on a pool of arrays and needles, each call on the next ([pool-tim
 
 The count sits inside `run_search` in the method hook of `searchsorted`, in front of the kernels, so it serves every call the search kernels take, with an array short enough: `np.searchsorted(a, v)` and `a.searchsorted(v)` on either side, a contiguous array of needles of any shape or one number, float32 needles against float64, and `np.digitize(x, bins)` with either `right=`, which calls `np.searchsorted`, increasing bins or decreasing ones (whose reversed view is the contiguous array). Each call is counted under `searchsorted_edges_f64`, `searchsorted_edges_f32` or `searchsorted_edges_i64`, loops built into the binding, which `report()` lists as `searchsorted <= 15`, `<= 10` and `<= 12`.
 
-Not served, and left to NumPy as before:
+Not served, and left to NumPy as before (`pd.cut` and `pd.qcut`, which pass a pandas `Index`, are served since part (1), [searchsorted-index-design.md](searchsorted-index-design.md)):
 
-- **`pd.cut` and `pd.qcut`**, which pass a pandas `Index` as the needles (part (1) above).
 - **scikit-learn's `KBinsDiscretizer`**, which searches one column of a C-ordered matrix at a time, `np.searchsorted(edges[1:-1], X[:, j], side="right")`: the needles are strided.
 - **`np.histogram` with given edges**, which searches the sorted data for the edges, the opposite shape.
 
