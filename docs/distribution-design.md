@@ -39,7 +39,7 @@ The build cannot run from anything but a checkout, because:
 | `kernels.json` | Per kernel: assembly or C, exact or within tolerance. Installed with the package for `report()` |
 | `sources/<name>.s`, `sources/<name>.c` | Each kernel's shipped source: its ARM64 assembly where it has one, its naive C otherwise |
 | `assembly-sources.txt`, `c-sources.txt` | The file names in `sources/`, one per line |
-| `c-flags.txt` | The judge's C flags, one per line, with `-mcpu=native` as the judge has it |
+| `c-flags.txt` | The judge's C flags on the system the set is built on, one per line: macOS's for `arm64` and Linux's for `x86_64` (with `-fPIC` and `-fstack-clash-protection`), whichever system wrote the set. The processor flag is `-mcpu=native` or `-march=native` as the judge has it |
 
 A build from a checkout writes the kernel set for its own architecture into its build directory with `generate.py write OUT_DIR ARCH`, so `meson.build` has one way to build: it reads a kernel set, from `kernel-set/<arch>/` when the source distribution carries one, from the build directory otherwise. The `kernel_cpu` option replaces `native` in the judge's flag in `c-flags.txt`: `-mcpu=native` on ARM64, `-march=native` on x86-64.
 

@@ -44,17 +44,18 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
-from judge.build import ARM64, C_FLAGS, X86_64, c_prototype  # noqa: E402
+from judge.build import ARM64, X86_64, c_flags, c_prototype  # noqa: E402
 from judge.spec import EXACT, load_spec  # noqa: E402
 
 KERNELS_DIR = ROOT / "kernels"
 TEMPLATES = Path(__file__).resolve().parent / "templates"
 
-# The architectures a kernel set can be written for, and for each the flag by
-# which the judge asks the compiler for the machine it runs on. The judge's
-# C_FLAGS hold the flag of the machine that runs this script, so a set for the
-# other architecture gets that architecture's flag in its place.
-NATIVE_FLAGS = {ARM64: "-mcpu=native", X86_64: "-march=native"}
+# The architectures a kernel set can be written for, and for each whether the
+# package is built for it on macOS (True) or on Linux (False): meson.build
+# builds the extension for ARM64 on macOS and for x86-64 on Linux, nowhere else.
+# A set's C flags are that system's, whichever system writes the set: a source
+# distribution is made on one and carries the sets of both.
+ARCH_MACH_O = {ARM64: True, X86_64: False}
 
 # Names used in kernels.json for how a kernel is implemented.
 ASSEMBLY = "assembly"
@@ -88,7 +89,7 @@ def _source(kernel_dir: Path, arch: str) -> tuple[str, Path]:
 
     Args:
         kernel_dir: `kernels/<name>`.
-        arch: The architecture, a key of NATIVE_FLAGS.
+        arch: The architecture, a key of ARCH_MACH_O.
 
     Returns:
         (ASSEMBLY, its kernel.s for that architecture) when one exists,
@@ -104,15 +105,15 @@ def _c_flags(arch: str) -> list[str]:
     """Return the flags the judge compiles a naive reference with on an architecture.
 
     Args:
-        arch: The architecture, a key of NATIVE_FLAGS.
+        arch: The architecture, a key of ARCH_MACH_O.
 
     Returns:
-        The judge's flags, with the flag that names this machine's processor
-        replaced by the one for `arch`. The other flags do not depend on the
-        architecture.
+        The judge's flags on the system the package is built on for `arch`,
+        tuning for the processor that compiles: what the judge uses when it
+        runs there, not those of the machine that runs this script. Linux's
+        include -fstack-clash-protection, which macOS's lack.
     """
-    native = set(NATIVE_FLAGS.values())
-    return [NATIVE_FLAGS[arch] if flag in native else flag for flag in C_FLAGS]
+    return c_flags(arch, ARCH_MACH_O[arch])
 
 
 def _write_kernel_set(out_dir: Path, arch: str) -> None:
@@ -120,7 +121,7 @@ def _write_kernel_set(out_dir: Path, arch: str) -> None:
 
     Args:
         out_dir: The directory to write into. Created if missing.
-        arch: The architecture the set is for, a key of NATIVE_FLAGS.
+        arch: The architecture the set is for, a key of ARCH_MACH_O.
     """
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -155,10 +156,10 @@ def _checked_arch(arch: str) -> str:
         arch: The name given on the command line.
 
     Returns:
-        The same name, when it is a key of NATIVE_FLAGS.
+        The same name, when it is a key of ARCH_MACH_O.
     """
-    if arch not in NATIVE_FLAGS:
-        log.error("unknown architecture %r: expected one of %s", arch, ", ".join(sorted(NATIVE_FLAGS)))
+    if arch not in ARCH_MACH_O:
+        log.error("unknown architecture %r: expected one of %s", arch, ", ".join(sorted(ARCH_MACH_O)))
         raise typer.Exit(code=1)
     return arch
 
@@ -181,7 +182,7 @@ def dist() -> None:
     if not root:
         log.error("%s is not set: run this as a meson dist script", MESON_DIST_ROOT)
         raise typer.Exit(code=1)
-    for arch in sorted(NATIVE_FLAGS):
+    for arch in sorted(ARCH_MACH_O):
         _write_kernel_set(Path(root) / DIST_KERNEL_SET / arch, arch)
 
 
