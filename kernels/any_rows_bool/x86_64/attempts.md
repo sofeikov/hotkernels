@@ -217,3 +217,11 @@ Where it lost:
 - **compare:** significantly faster, 1.532x [1.509 – 1.555]
 - **Kept:** yes
 - **Notes:** rows of 1: 15.0x (sparse) and 16.3x (dense). 4.3x at 16 elements (8.2 ns to 2.1), 39x to 40x at 1,024, 29x to 55x at 4,096, 16x at 1,048,576, 3.5x to 3.9x at 16,777,216. The other tables 0.98x to 1.05x, which is the machine: the load average was 7.0 and the reference loop moved 6.4% during the run. A byte of `m` other than 0 and 1 is now copied as it is on this path, where it used to be written as 1; the spec rules such bytes out, and the binding reads the matrix for them before the call.
+
+## 13. Rows of 8: a row is a 64-bit lane, seven packs per 32 rows
+
+- **Idea:** the rows of four of attempt 6, one level deeper. A 32-bit lane of bytes that are 0 or 1 is zero or positive, and `vpackssdw` narrows it to a 16-bit lane that is zero or positive; a row's two 16-bit lanes are then a 32-bit lane that is zero or positive, which narrows again, and `vpacksswb` takes the result to a byte, which `vpminub` with 1 makes 0 or 1. Eight vectors, 32 rows, become one by four, two and one packs, no compare. Each vector is put together from two 16-byte loads 128 bytes apart, so the packs, which work within each half of a register, leave rows 0 to 15 in the low half and 16 to 31 in the high half, in order. The rows left under a block: one more block that ends at the last row; under 32 rows, steps of eight rows (four 16-byte loads, three packs, one 8-byte store), the same way; under eight, `cmp qword ptr` and `setne` per row. Chosen at entry by `cols` = 8, before the gather of fewer than 32 elements.
+- **check:** pass
+- **compare:** significantly faster, 1.196x [1.193 – 1.198]
+- **Kept:** yes
+- **Notes:** rows of 8: 3.45x (sparse) and 3.47x (dense). 3.3x at 16 elements (6.2 ns to 1.9), 2.2x at 64, 5.5x at 1,024, 5.3x at 4,096 and 16,384 (23 ns and 91 ns), 3.9x from 65,536 to 1,048,576, 1.7x above. 4,096 elements are 512 rows in 23 ns: about 0.24 cycles per row, where the `vptest` path took 1.3. At 64 elements the other widths lost: rows of 22 2.1 ns to 2.7, rows of 4 1.9 to 2.7, rows of 64 1.5 to 1.7, and rows of 4 at 16 elements 2.7 to 2.9. Every other size of them 0.98x to 1.02x. Load average 3.1.

@@ -11,6 +11,9 @@
 #
 # Paths, by cols, chosen once at entry:
 #   1        the result is the matrix: a copy, 128 bytes per step.
+#   8        a row is a 64-bit lane. 32 rows per block: eight vectors of m
+#            are narrowed to one of out by seven packs. The rows left as for
+#            rows of four.
 #   4        a row is a 32-bit lane. 32 rows per block: four vectors of m are
 #            narrowed to one of out by three packs. The rows left under a
 #            block are done by one more block that ends at the last row; under
@@ -81,6 +84,54 @@
     vmovq   [\dst], xmm1
 .endm
 
+# 32 rows of eight at \src to the 32 bytes at \dst. ymm5 = 1 in every byte.
+# Three levels of signed packs, with no compare: a 32-bit lane of bytes that
+# are 0 or 1 is zero or positive and narrows to a 16-bit lane that is zero or
+# positive; the two 16-bit lanes of a row are then a 32-bit lane that is zero
+# or positive, which narrows again, and its 16-bit lane to a byte. Each
+# vector is put together from two 16-byte loads 128 bytes apart, so that the
+# packs, which work within each half of a register, leave rows 0 to 15 in
+# the low half and 16 to 31 in the high half, in order.
+.macro EIGHT_ROWS_32 src, dst
+    vmovdqu xmm0, [\src]
+    vmovdqu xmm1, [\src + 16]
+    vmovdqu xmm2, [\src + 32]
+    vmovdqu xmm3, [\src + 48]
+    vinserti128 ymm0, ymm0, [\src + 128], 1
+    vinserti128 ymm1, ymm1, [\src + 144], 1
+    vinserti128 ymm2, ymm2, [\src + 160], 1
+    vinserti128 ymm3, ymm3, [\src + 176], 1
+    vpackssdw ymm0, ymm0, ymm1
+    vpackssdw ymm2, ymm2, ymm3
+    vmovdqu xmm1, [\src + 64]
+    vmovdqu xmm3, [\src + 80]
+    vmovdqu xmm4, [\src + 96]
+    vmovdqu xmm6, [\src + 112]
+    vinserti128 ymm1, ymm1, [\src + 192], 1
+    vinserti128 ymm3, ymm3, [\src + 208], 1
+    vinserti128 ymm4, ymm4, [\src + 224], 1
+    vinserti128 ymm6, ymm6, [\src + 240], 1
+    vpackssdw ymm1, ymm1, ymm3
+    vpackssdw ymm4, ymm4, ymm6
+    vpackssdw ymm0, ymm0, ymm2
+    vpackssdw ymm1, ymm1, ymm4
+    vpacksswb ymm0, ymm0, ymm1
+    vpminub ymm0, ymm0, ymm5
+    vmovdqu [\dst], ymm0
+.endm
+
+# Eight rows of eight at \src to the eight bytes at \dst, the same way.
+.macro EIGHT_ROWS_8 src, dst
+    vmovdqu xmm0, [\src]
+    vmovdqu xmm1, [\src + 32]
+    vpackssdw xmm0, xmm0, [\src + 16]
+    vpackssdw xmm1, xmm1, [\src + 48]
+    vpackssdw xmm0, xmm0, xmm1
+    vpacksswb xmm0, xmm0, xmm0
+    vpminub xmm0, xmm0, xmm5
+    vmovq   [\dst], xmm0
+.endm
+
 .text
 .globl any_rows_bool
 .type any_rows_bool, @function
@@ -93,6 +144,8 @@ any_rows_bool:
     je      .Lfour
     cmp     rcx, 1
     je      .Lone
+    cmp     rcx, 8
+    je      .Leight
     lea     r9, [rdi + rdx]             # end of m
     cmp     rcx, VEC
     ja      .Lwide
@@ -271,6 +324,60 @@ any_rows_bool:
     inc     rsi
     dec     rdx
     jnz     .Lfour_single
+    vzeroupper
+    ret
+
+.Leight:
+    # Rows of eight: a row is a 64-bit lane.
+    shr     rdx, 3                      # rows
+    mov     rax, rdx
+    vpcmpeqd ymm5, ymm5, ymm5
+    vpabsb  ymm5, ymm5                  # 1 in every byte
+    cmp     rdx, 32
+    jb      .Leight_small
+    lea     r9, [rdi + rdx * 8 - 8 * 32]    # the last block of m
+    lea     r10, [rsi + rdx - 32]           # and where its rows go
+.p2align 4
+.Leight_block:
+    EIGHT_ROWS_32 rdi, rsi
+    add     rdi, 8 * 32
+    add     rsi, 32
+    sub     rdx, 32
+    cmp     rdx, 32
+    jae     .Leight_block
+    test    rdx, rdx
+    jz      .Leight_done
+    # 1 to 31 rows left: the block that ends at the last row.
+    EIGHT_ROWS_32 r9, r10
+.Leight_done:
+    vzeroupper
+    ret
+.Leight_small:
+    cmp     rdx, 8
+    jb      .Leight_single
+    lea     r9, [rdi + rdx * 8 - 8 * 8]
+    lea     r10, [rsi + rdx - 8]
+.p2align 4
+.Leight_step:
+    EIGHT_ROWS_8 rdi, rsi
+    add     rdi, 8 * 8
+    add     rsi, 8
+    sub     rdx, 8
+    cmp     rdx, 8
+    jae     .Leight_step
+    test    rdx, rdx
+    jz      .Leight_done
+    EIGHT_ROWS_8 r9, r10
+    vzeroupper
+    ret
+.Leight_single:
+    # 1 to 7 rows.
+    cmp     qword ptr [rdi], 0
+    setne   byte ptr [rsi]
+    add     rdi, 8
+    inc     rsi
+    dec     rdx
+    jnz     .Leight_single
     vzeroupper
     ret
 
