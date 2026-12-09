@@ -25,10 +25,17 @@ const LANE_MAX_N = 16384;
 const SHORT_LOOP_MAX_N = 4096;
 // Most elements the binding's int64 sum loop and its float64-to-float32 and
 // int16-to-int64 cast loops take (SUM_I64_MAX_N in hook_function.c,
-// CAST_F64_F32_MAX_N and CAST_I16_I64_MAX_N in hook_method.c).
-const SUM_I64_MAX_N = 4096;
-const CAST_F64_F32_MAX_N = 1024;
+// CAST_F64_F32_MAX_N and CAST_I16_I64_MAX_N in hook_method.c). The sum's and
+// the float64 cast's differ by architecture; the figure's two sizes, 16 and
+// 1,048,576 elements, fall on the same side of both.
+const SUM_I64_MAX_N = { arm: 4096, x86: 65536 };
+const CAST_F64_F32_MAX_N = { arm: 1024, x86: 131072 };
 const CAST_I16_I64_MAX_N = 1024;
+// The text of a limit that differs by architecture, and whether n is within it on both.
+const archLimit = (prefix, max, rest) => ({
+  text: `${prefix}at most ${max.arm.toLocaleString("en-US")} elements on Apple Silicon and ${max.x86.toLocaleString("en-US")} on x86-64; ${rest}`,
+  ok: (n) => n <= Math.min(max.arm, max.x86),
+});
 // Fewest elements the stable argsort kernels take (ARGSORT_MIN_N in hook_method.c).
 const ARGSORT_MIN_N = 256;
 // Fewest elements an argsort of the default kind is taken at
@@ -504,7 +511,7 @@ const STATEMENTS = [
       T("bool", kernel("sum_u8"), { given: ["every byte is 0 or 1 (x is read once to check)"] }),
       T("float32", kernel("sum_f32"), { layout: "x is one-dimensional, contiguous, and aligned to 4 bytes", given: ["the sum is finite: otherwise the kernel's result is dropped and NumPy computes it and warns"] }),
       T("float64", kernel("sum_f64"), { layout: "x is one-dimensional, contiguous, and aligned to 8 bytes", given: ["the sum is finite: otherwise the kernel's result is dropped and NumPy computes it and warns"] }),
-      T("int64", builtin("sum_i64", "wraps around on overflow, as NumPy's does"), { limit: { text: `int64: at most ${SUM_I64_MAX_N.toLocaleString("en-US")} elements; above that the loop gains less than 1.5x and NumPy sums it`, ok: (n) => n <= SUM_I64_MAX_N } }),
+      T("int64", builtin("sum_i64", "wraps around on overflow, as NumPy's does"), { limit: archLimit("int64: ", SUM_I64_MAX_N, "above that the loop gains less than 1.5x and NumPy sums it") }),
       OTHER,
     ],
     typeText: "elements are uint8, bool, float32 or float64, or int64 for the binding's own loop",
@@ -641,7 +648,7 @@ const STATEMENTS = [
     family: COUNT, code: "x.astype(np.float32)", array: "x",
     types: [
       T("uint8", kernel("cast_u8_f32")),
-      T("float64", builtin("cast_f64_f32"), { limit: { text: `float64: at most ${CAST_F64_F32_MAX_N.toLocaleString("en-US")} elements; above that the loop gains less than 1.5x and NumPy casts it`, ok: (n) => n <= CAST_F64_F32_MAX_N },
+      T("float64", builtin("cast_f64_f32"), { limit: archLimit("float64: ", CAST_F64_F32_MAX_N, "above that the loop gains less than 1.5x and NumPy casts it"),
         given: ["the cast raises no flag NumPy reports (a value beyond float32's range, one too small for it, a signalling NaN): otherwise the result is dropped and NumPy casts and warns"] }),
       OTHER,
     ],

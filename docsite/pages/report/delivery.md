@@ -120,11 +120,11 @@ A call passed on by one hook can meet another below it, and the deeper hook make
 | `np.nonzero(m)`, `m.nonzero()`, `np.argwhere(m)` | Method | `nonzero_from_bool` on ARM64 and `nonzero_bool` on x86-64; `nonzero_2d_bool` |
 | `np.where(mask)`, `np.where(mask, a, b)` | Function | The `nonzero` kernels; `where_f64`, `where_f32` |
 | `m.any(axis=1)`, `m.any(axis=0)`; `np.any(m, axis=...)` | Method; function | `any_rows_bool`, `any_cols_bool` |
-| `np.sum(x)`; `x.sum()` | Function; method | The `sum` kernels; on int64 arrays of up to 4,096 elements a loop of the binding's, `sum_i64` |
+| `np.sum(x)`; `x.sum()` | Function; method | The `sum` kernels; on int64 arrays of up to 4,096 elements (65,536 on x86-64) a loop of the binding's, `sum_i64` |
 | `np.sum(x, axis=-1)`; `x.sum(axis=-1)` on rows of 1 to 7 float32 or float64 elements | Function; method | Loops of the binding's, `sum_rows_f64` and `sum_rows_f32` |
 | `np.count_nonzero`, `np.bincount`, `np.histogram`, `np.isin`, `np.interp`, `np.unique` | Function | Each its own kernels |
 | `np.cumsum(x)`, `x.cumsum()`, and with `out=` an array clear of `x` or, on int64, `x` itself | Method | The `cumsum` kernels |
-| `x.astype(np.float32)` | Method | `cast_u8_f32`; from float64, on arrays of up to 1,024 elements, a loop of the binding's, `cast_f64_f32` |
+| `x.astype(np.float32)` | Method | `cast_u8_f32`; from float64, on arrays of up to 1,024 elements (131,072 on x86-64), a loop of the binding's, `cast_f64_f32` |
 | `x.astype(np.int64)` from int16, on arrays of up to 1,024 elements | Method | A loop of the binding's, `cast_i16_i64` |
 | `np.searchsorted(a, v)`, `a.searchsorted(v)`, `np.digitize(x, bins)` | Method | The `searchsorted` kernels, one per side for each of float64, float32 and int64; for an array of at most 15 float64, 10 float32 or 12 int64 elements on Apple Silicon, or 20, 24 or 10 on x86-64, such as bin edges, loops of the binding's, `searchsorted_edges_f64`, `_f32` and `_i64`, which count the elements below each needle |
 | `np.argsort(x, kind="stable")`, `x.argsort(kind="stable")` | Method | The `argsort` kernels |
@@ -336,7 +336,7 @@ The judge proves a kernel right as a native function. It says nothing about the 
 | Spellings | Positional, keyword, `out=`, `axis=`, method and function forms |
 | Values | The judge's value classes: NaN, infinities, signed zeros, ties |
 
-That is **704,955 calls over the 40 hooked NumPy operations and bottleneck's five functions** (on each architecture; 96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 102,317, are elementwise ufunc calls for the ufunc call hook.
+That is **704,955 calls over the 40 hooked NumPy operations and bottleneck's five functions** on ARM64, and 705,102 on x86-64, where two of the binding's short-array loops take larger arrays and are checked either side of their limits (96,734 over 15 when the first kernels were bound), and all agree. About a sixth of them, 102,317, are elementwise ufunc calls for the ufunc call hook.
 
 **Each case also states whether a kernel should have run**, and the counters are checked against it. Without that, a check that quietly stopped matching would pass every comparison, since NumPy's fallback is always right, while delivering nothing.
 

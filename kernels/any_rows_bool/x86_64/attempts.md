@@ -88,7 +88,7 @@ The kernel does the same work whatever the elements are, so the two timing distr
 - **Kept:** yes
 - **Notes:** rows of 22: 1.04x in both distributions. 1.02x at 4,096 (50.1 ns to 48.9), 1.06x at 16,384, 1.12x from 65,536 to 1,048,576 (948.6 ns to 846.8 at 65,536), 1.08x above; 0.92x at 64 elements (1.9 ns to 2.1), 0.97x at 256 and 0.99x at 1,024, which pay for one more test on the way in. More than the count of instructions on the two ports predicts beyond the first-level cache, and the reason was not looked for. HEAD itself has taken 803 ns and 945 ns for 65,536 elements in different runs of `compare`, so the placement of the buffers plays a part there. The micro-benchmark was not usable for this attempt: its core was shared with another job.
 
-## Where it stands
+## Where it stood after attempt 10
 
 Final `judge run` (unlocked): 6.70x [6.69 – 6.72] over naive C over all six tables, 122x over NumPy.
 
@@ -183,3 +183,115 @@ Not tried:
 - Rows of 65 and more with more than one chunk per step of the inner loop.
 - Stores past the caches. The output is `1 / cols` of the input, so there is little to gain.
 - For rows of 64 whose loads straddle cache lines, loads brought to a multiple of 32 with the two partial vectors masked: estimated to cost more than the straddling does.
+
+## Widths 1, 8 and 1,000 timed
+
+The spec now times widths 1, 8 and 1,000 as well (pull request 459, issue 166), and the set at 1,000 adds all-False rows to the sparse and dense ones. The runs from here are locked: the spec is on `main`. A `judge run` of attempt 10's kernel against it, at a load average of 2.3 with another agent's judges on other cores: 3.16x [3.15 – 3.17] over the naive C over all thirteen tables, 36.0x over NumPy.
+
+| table | over naive C [95%] | over NumPy |
+|---|---|---|
+| rows of 1, sparse / dense | 1.83x / 1.83x | 1.22x / 1.25x |
+| rows of 8, sparse / dense | 3.00x / 2.89x | 64.7x / 68.4x |
+| rows of 1,000, sparse | 1.02x [1.01 – 1.03] | 17.1x |
+| rows of 1,000, dense | 1.09x [1.09 – 1.11] | 18.4x |
+| rows of 1,000, all False | 1.12x [1.10 – 1.13] | 27.4x |
+
+Where it lost:
+
+- **Rows of 1,000, sparse,** were slower than the C from 16,384 to 1,048,576 elements (0.81x to 0.97x): both read every row to its end, and the kernel's chain of `vpor` is no quicker than the compiler's loop.
+- **Rows of 1** lost to NumPy from 4,096 elements (0.87x, down to 0.11x at 262,144): NumPy copies the matrix, and the kernel's `vptest` and `setnz` per row take 0.27 ns per element.
+- **Rows of 8** at 16 elements, two rows, were 0.96x and 0.88x of the C (4.9 ns to 4.7 and 4.3): the bits of fewer than 32 elements are gathered a byte at a time.
+
+## 11. Rows above 64: 64 bytes per step and an exit at the first true step
+
+- **Idea:** the ARM64 kernel's attempt 15. One row at a time; each step loads 64 bytes, or's them and `vptest`s, and leaves the row at the first step that is not zero, storing 1. The last 64 bytes end at the row's end and overlap the step before. A row of 1,000 holding a true element in its first 64 bytes is one step; one with none is fifteen steps and the last.
+- **check:** pass
+- **compare:** significantly faster, 1.257x [1.254 – 1.260]
+- **Kept:** yes
+- **Notes:** rows of 1,000, sparse: 4.22x, 3.2x at 1,024 elements, 10.6x at 65,536 (515 ns to 48 ns), 15.0x at 262,144, 8.7x at 1,048,576, 4.2x at 16,777,216. Dense: 4.94x, up to 17.2x at 262,144. All False: 0.94x, 0.85x from 65,536 to 262,144: each 64 bytes is now a `vptest` and two branches, where the old loop was one `vpor` per 32 bytes with nothing else in its way. The other widths unchanged. Load average 2.5.
+
+## 12. Rows of 1: a copy
+
+- **Idea:** with one element per row each result is the element, so `out` is `m`. 128 bytes per step, four loads before four stores, the last 128 ending at the end of `m` and overlapping the step before; under 128 bytes, two or four loads from the start and the end (32-, 16-, 8-, 4-, 2-byte and a single byte). Chosen at entry by `cols` = 1.
+- **check:** pass
+- **compare:** significantly faster, 1.532x [1.509 – 1.555]
+- **Kept:** yes
+- **Notes:** rows of 1: 15.0x (sparse) and 16.3x (dense). 4.3x at 16 elements (8.2 ns to 2.1), 39x to 40x at 1,024, 29x to 55x at 4,096, 16x at 1,048,576, 3.5x to 3.9x at 16,777,216. The other tables 0.98x to 1.05x, which is the machine: the load average was 7.0 and the reference loop moved 6.4% during the run. A byte of `m` other than 0 and 1 is now copied as it is on this path, where it used to be written as 1; the spec rules such bytes out, and the binding reads the matrix for them before the call.
+
+## 13. Rows of 8: a row is a 64-bit lane, seven packs per 32 rows
+
+- **Idea:** the rows of four of attempt 6, one level deeper. A 32-bit lane of bytes that are 0 or 1 is zero or positive, and `vpackssdw` narrows it to a 16-bit lane that is zero or positive; a row's two 16-bit lanes are then a 32-bit lane that is zero or positive, which narrows again, and `vpacksswb` takes the result to a byte, which `vpminub` with 1 makes 0 or 1. Eight vectors, 32 rows, become one by four, two and one packs, no compare. Each vector is put together from two 16-byte loads 128 bytes apart, so the packs, which work within each half of a register, leave rows 0 to 15 in the low half and 16 to 31 in the high half, in order. The rows left under a block: one more block that ends at the last row; under 32 rows, steps of eight rows (four 16-byte loads, three packs, one 8-byte store), the same way; under eight, `cmp qword ptr` and `setne` per row. Chosen at entry by `cols` = 8, before the gather of fewer than 32 elements.
+- **check:** pass
+- **compare:** significantly faster, 1.196x [1.193 – 1.198]
+- **Kept:** yes
+- **Notes:** rows of 8: 3.45x (sparse) and 3.47x (dense). 3.3x at 16 elements (6.2 ns to 1.9), 2.2x at 64, 5.5x at 1,024, 5.3x at 4,096 and 16,384 (23 ns and 91 ns), 3.9x from 65,536 to 1,048,576, 1.7x above. 4,096 elements are 512 rows in 23 ns: about 0.24 cycles per row, where the `vptest` path took 1.3. At 64 elements the other widths lost: rows of 22 2.1 ns to 2.7, rows of 4 1.9 to 2.7, rows of 64 1.5 to 1.7, and rows of 4 at 16 elements 2.7 to 2.9. Every other size of them 0.98x to 1.02x. Load average 3.1.
+
+## 14. Every loop aligned to 64 bytes
+
+- **Idea:** attempt 13 lengthened the entry by ten bytes, which moved the code after it, and the loops that lost at 64 elements were the ones that now crossed a 64-byte boundary: the single rows of the `vptest` path (0x127 to 0x13a before, 0x137 to 0x14a after) and the steps of eight rows of four (0x290 to 0x2b7 before, 0x2a0 to 0x2c7 after). Every loop, and the function, aligned to 64 bytes in place of 16.
+- **check:** pass
+- **compare:** significantly faster, 1.013x [1.012 – 1.013]
+- **Kept:** yes
+- **Notes:** the losses of attempt 13 at 64 elements came back: rows of 22 2.7 ns to 2.2 (1.20x to 1.25x), rows of 4 2.7 to 1.9 (1.39x to 1.44x); and 16 elements of rows of 1, 4 and 8 gained 1.07x to 1.11x. Rows of 4 at 256 elements lost 0.93x (2.6 ns to 2.7), and rows of 64 at 64 elements stayed at 1.7 ns. Load average 3.0.
+
+## 15. Rows above 128: 128 bytes per step after the first 64
+
+- **Idea:** attempt 11's 64-byte steps put a `vptest` and two branches on ports 0 and 6 for every 64 bytes, which cost all-False rows 0.85x. After a first step of 64 bytes, which is all a dense row and most sparse ones need, steps of 128 bytes: four loads, three `vpor`, one `vptest` and the two branches, the last 128 ending at the row's end. Rows of 65 to 128 keep the first 64 bytes and the last 64, in a loop of their own.
+- **check:** pass
+- **compare:** significantly faster, 1.007x [1.005 – 1.009]
+- **Kept:** yes
+- **Notes:** all False 1.09x, 1.10x to 1.18x at every size from 1,024 up. Sparse 0.99x: 1.25x at 16,384, 1.04x to 1.05x at 65,536 and 262,144, 0.91x to 0.95x at 1,024 and 4,096 (4.0 ns to 4.4) and 0.88x to 0.93x from 1,048,576, where the rows that go past their first 64 bytes now fetch 128 more. Dense 1.00x. The machine was noisy: load average 3.9, and the reference loop moved 6.1% during the run.
+
+## 16. Rows of 16 to 32: blocks of 32 rows narrowed by packs
+
+- **Idea:** no flag per row. Each row is reduced to 16 bytes, its first 16 or'ed with its last 16, which overlap; row k of a block of 32 goes to the low half of a register and row k + 16 to the high half (a 16-byte load and a `vinserti128` from memory for each of the two), and the sixteen registers are narrowed to one by the signed packs of attempt 13: eight, four and two `vpackssdw` and one `vpacksswb`, 15 on port 5 per 32 rows, with `vpminub` and one 32-byte store. The rows left under a block take the `vptest` path. Taken when `cols` is 16 to 32 and there are 32 rows or more; narrower rows would load before the row's start.
+- **check:** pass
+- **compare:** significantly faster, 1.013x [1.011 – 1.015]
+- **Kept:** yes
+- **Notes:** rows of 22: 1.11x in both distributions. 1.25x to 1.30x at 1,024, 1.16x at 4,096 (49 ns to 42), 1.22x at 16,384, 1.12x to 1.20x above. 0.89x at 64 elements (2.2 ns to 2.5) and 0.95x at 256, which pay for two more tests on the way in. 4,096 elements are 186 rows in 42 ns, 0.23 ns or about 1.2 cycles per row, against an estimate of 0.7 from the ports: 64 loads per block, a fifth of which cross a cache line at this width, may be the rest. Rows of 1 0.98x; the other tables 1.00x. Load average 2.6, and the reference loop moved 4.9%.
+
+## 17. Rows of 16 to 32: the rows left under a block as one more block
+
+- **Idea:** in place of the `vptest` path for the 1 to 31 rows after the last block, the block that ends at the last row, as the rows of four and eight do; the count of rows left from one 32-bit `div` of the elements left, under 32 rows' worth.
+- **check:** pass
+- **compare:** significantly slower, 0.997x [0.996 – 0.998]
+- **Kept:** no
+- **Notes:** 1,024 elements, 46 rows, went from 11.0 ns to 16.8 (0.66x); 16,384 0.95x. A block of 32 rows costs about 7 ns and 14 rows of `vptest` about 4: one block for the rows left is worth it only above about 26 of them, and the division comes on top.
+
+## Where it stands
+
+Final `uv run judge run any_rows_bool --record`, locked, at a load average of 1.7 to 5.6 with another agent's judges on other cores: 7.71x [7.70 – 7.73] over the naive C over all thirteen tables, 87.4x over NumPy, where attempt 10's kernel was 3.16x and 36.0x against the same tables. No table, and no size, is slower than the naive C or than NumPy.
+
+| table | over naive C [95%] | at 4,096 | at 1,048,576 | over NumPy | NumPy at 1,048,576 |
+|---|---|---|---|---|---|
+| rows of 22, sparse / dense | 5.59x / 5.50x | 7.90x / 7.87x | 7.05x / 7.00x | 103x / 89.5x | 64.7x / 57.8x |
+| rows of 4, sparse / dense | 17.4x / 17.1x | 33.2x / 33.1x | 22.9x / 22.3x | 300x / 351x | 290x / 395x |
+| rows of 64, sparse / dense | 3.53x / 3.66x | 4.70x / 4.73x | 4.30x / 4.28x | 71.0x / 63.1x | 33.0x / 23.4x |
+| rows of 1, sparse / dense | 28.4x / 27.2x | 50.9x / 101x | 24.1x / 22.5x | 18.3x / 16.6x | 1.40x / 1.35x |
+| rows of 8, sparse / dense | 10.8x / 10.8x | 19.5x / 20.4x | 14.4x / 14.4x | 231x / 251x | 179x / 231x |
+| rows of 1,000, sparse | 4.90x | 6.12x | 9.11x | 82.5x | 15.5x |
+| rows of 1,000, dense | 5.62x | 6.02x | 11.4x | 95.0x | 19.4x |
+| rows of 1,000, all False | 1.16x | 1.14x | 1.14x | 28.6x | 4.43x |
+
+Output 16 bytes behind the input (rows of 22, sparse): 1.00x to 1.01x up to 1,048,576 elements, 1.05x [1.05 – 1.05] over the table; at 16,777,216 the close placement was 1.39x faster than the output clear, as in the run of attempt 10.
+
+What limits it now:
+
+- **Rows of 22** take about 1.2 cycles a row in blocks of 32 (attempt 16), against an estimate of 0.7 from the ports. Fifteen packs per block on port 5 and 64 loads, a fifth of them across a cache line at this width; fewer than 32 rows, and the 1 to 31 rows after the last block, still take one `vptest` and one `setnz` a row. At 64 and 256 elements the call takes 2.6 ns and 4.6 ns, where attempt 10's took 2.1 and 4.2: more tests on the way in, and code that moved.
+- **Rows of 8 and of 4** run at about 0.25 and 0.12 cycles a row in the first-level cache: seven and three packs per 32 rows on port 5, and sixteen and eight loads.
+- **Rows of 1** are a copy: from 65,536 elements the copy runs at the speed of the cache the matrix is in.
+- **Rows of 1,000** that hold a True stop at their first 64 bytes nearly always, and take 1.1 ns a row at 4,096 elements; past the second-level cache each row costs the fetch of its first line. All False, the 128-byte steps run 1.14x over the C's loop, which reads every byte as well.
+- **Rows of 64** were not touched: 3.5x to 3.7x over the C, with one load of every row across a cache line when the row does not start at a multiple of 32.
+
+What a caller must know:
+
+- `cols` is at least 1. `out` has room for `n / cols` bytes and does not overlap `m`.
+- Every byte of `m` is 0 or 1. A byte above 1 counts as true on every path but two: rows of 1 copy it as it is, so a 2 is written as 2; and with fewer than 32 elements and a width other than 1, 4 and 8 the bits are gathered by shifting the bytes, and a byte above 1 spills into the bits of the rows beside it. The paths of 4, 8 and 16 to 32 narrow with signed saturation, which never makes a non-zero value zero, and write 1. The binding reads the matrix for such bytes before the call and sends it to NumPy.
+- `pext`, `pdep`, gathers and masked stores are not used.
+
+Not tried:
+
+- Rows of 16 to 32 with each row loaded once, 32 bytes masked to the row: the two halves of a register then hold the two parts of one row, and the packs would need twice as many levels, or a permute per two rows.
+- Narrow widths other than 1, 4 and 8 (2, 3, 5 to 7, 9 to 15) still take the `vptest` path at about 1.4 cycles a row; the judge checks them and times none.
+- Rows of 64 as rows of 16 to 32 are done: each row reduced to 32 bytes, its first 32 or'ed with its last 32, and packed.
+- Prefetching the first step of long rows ahead, which the ARM64 kernel found worth 1.04x to 1.12x from 1,048,576 elements and slower below.
