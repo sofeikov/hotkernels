@@ -277,7 +277,7 @@ Output 16 bytes behind the input (rows of 22, sparse): 1.00x to 1.01x up to 1,04
 
 What limits it now:
 
-- **Rows of 22** take about 1.2 cycles a row in blocks of 32 (attempt 16), against an estimate of 0.7 from the ports. Fifteen packs per block on port 5 and 64 loads, a fifth of them across a cache line at this width; fewer than 32 rows, and the 1 to 31 rows after the last block, still take one `vptest` and one `setnz` a row. At 64 and 256 elements the path is 2.6 ns and 4.6 ns, 0.2 ns more than attempt 10's: two more tests on the way in.
+- **Rows of 22** take about 1.2 cycles a row in blocks of 32 (attempt 16), against an estimate of 0.7 from the ports. Fifteen packs per block on port 5 and 64 loads, a fifth of them across a cache line at this width; fewer than 32 rows, and the 1 to 31 rows after the last block, still take one `vptest` and one `setnz` a row. At 64 and 256 elements the call takes 2.6 ns and 4.6 ns, where attempt 10's took 2.1 and 4.2: more tests on the way in, and code that moved.
 - **Rows of 8 and of 4** run at about 0.25 and 0.12 cycles a row in the first-level cache: seven and three packs per 32 rows on port 5, and sixteen and eight loads.
 - **Rows of 1** are a copy: from 65,536 elements the copy runs at the speed of the cache the matrix is in.
 - **Rows of 1,000** that hold a True stop at their first 64 bytes nearly always, and take 1.1 ns a row at 4,096 elements; past the second-level cache each row costs the fetch of its first line. All False, the 128-byte steps run 1.14x over the C's loop, which reads every byte as well.
