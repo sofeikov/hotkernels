@@ -175,6 +175,30 @@ def test_parse_perf_reads_x86_names():
     assert (P.NO_SYMBOLS, "libc.so.6") in shares
 
 
+# Two samples whose top function was inlined: perf writes "(inlined)" for its
+# file, and the next frame, at the same address, names the file.
+INLINED_SCRIPT = """\
+python3 4242
+\t    7f3a1b2c3d4e kernel (inlined)
+\t    7f3a1b2c3d4e __ieee754_atan2_fma+0x2e (/usr/lib/x86_64-linux-gnu/libm.so.6)
+\t    7f3a1b2c0000 DOUBLE_arctan2+0x20 (/venv/lib/python3.12/site-packages/numpy/_core/_multiarray_umath.cpython-312-x86_64-linux-gnu.so)
+
+python3 4242
+\t    7f3a1b2c3d50 exp_inline (inlined)
+\t    7f3a1b2c3d50 checkint (inlined)
+\t    7f3a1b2c3d50 __exp1+0x10 (/usr/lib/x86_64-linux-gnu/libm.so.6)
+
+"""
+
+
+def test_parse_perf_classes_an_inlined_top_by_its_file():
+    """An inlined function at the top keeps its name and takes the file of the function it is inlined into."""
+    profile = P.parse_perf(INLINED_SCRIPT, {})
+    assert profile.samples == 2
+    assert {(f.name, f.image) for f in profile.functions} == {("kernel", "libm.so.6"), ("exp_inline", "libm.so.6")}
+    assert profile.classes[P.MATHS] == pytest.approx(1.0)
+
+
 def test_parse_perf_of_nothing():
     """An empty capture gives an empty profile, not a division by zero."""
     profile = P.parse_perf("", {})
@@ -217,6 +241,12 @@ def test_paranoid_two_samples_user_space_only(monkeypatch):
     sampler, reason = P.find_sampler()
     assert tried == [P.PERF_USER_EVENT] and sampler == P.Sampler(P.PERF, P.PERF_USER_EVENT) and reason == ""
     assert "kernel's time is not in the shares" in sampler.description
+
+
+def test_user_space_leaves_the_kernel_out_of_call_chains():
+    """In user space the call chains leave the kernel out too, which paranoid level 2 requires with -g."""
+    assert P.perf_options(P.PERF_USER_EVENT)[-2:] == ["-g", P.PERF_USER_CALLCHAINS]
+    assert P.PERF_USER_CALLCHAINS not in P.perf_options(P.PERF_EVENT)
 
 
 def test_root_samples_the_kernel_too(monkeypatch):

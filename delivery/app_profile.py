@@ -40,6 +40,12 @@ PERF_EVENT = "cpu-clock"
 PERF_USER_EVENT = PERF_EVENT + ":u"
 # Samples per second perf takes of each thread: once a millisecond, as `sample` does.
 PERF_FREQUENCY = 1000
+# perf's option that leaves the kernel's frames out of each call chain. With
+# the kernel left out of the event but not of the call chains, a kernel at
+# kernel.perf_event_paranoid = 2 refuses the event when -g asks for call
+# chains (Linux 7.0 on the Intel Core i5-14600KF did), although it allows the
+# same event without -g.
+PERF_USER_CALLCHAINS = "--user-callchains"
 # The fields `perf script` prints: the thread on a line of its own, then with
 # -g one line per frame of its stack, the top first: address, symbol, file.
 PERF_FIELDS = "comm,tid,ip,sym,dso"
@@ -76,6 +82,10 @@ PERF_UNNAMED = "[unknown]"
 # One frame of `perf script`'s output: "    7f1a2b3c symbol+0x4e (/path/to/file.so)".
 # A symbol may hold parentheses (C++); the file is the last pair on the line.
 PERF_FRAME = re.compile(r"^\s*(?P<ip>[0-9a-f]+)\s+(?P<name>.*?)\s+\((?P<image>[^()]*)\)\s*$")
+# What perf writes in place of the file for a function the compiler inlined.
+# The frame that follows it, at the same address, is the function it was
+# inlined into, and names the file.
+PERF_INLINED = "inlined"
 # The offset perf may append to a symbol: "+0x4e".
 PERF_OFFSET = re.compile(r"\+0x[0-9a-f]+$")
 # The name under which the functions without symbols of one file are counted together.
@@ -179,7 +189,7 @@ class Sampler:
         if self.tool == SAMPLER:
             return f"`{SAMPLER}`, every thread once a millisecond"
         note = ", user space only: the kernel's time is not in the shares" if self.event == PERF_USER_EVENT else ""
-        return f"`{PERF} record -e {self.event} -F {PERF_FREQUENCY} -g`{note}"
+        return f"`{PERF} record {' '.join(perf_options(self.event))}`{note}"
 
 
 def paranoid_level() -> int | None:
@@ -194,8 +204,26 @@ def paranoid_level() -> int | None:
         return None
 
 
+def perf_options(event: str) -> list[str]:
+    """Return the options perf records with: the event, the rate and call chains.
+
+    The probe and the record use the same options, so that what the probe
+    allowed is what is recorded.
+
+    Args:
+        event: PERF_EVENT or PERF_USER_EVENT.
+
+    Returns:
+        The options, for `perf record`.
+    """
+    options = ["-e", event, "-F", str(PERF_FREQUENCY), "-g"]
+    if event == PERF_USER_EVENT:
+        options.append(PERF_USER_CALLCHAINS)
+    return options
+
+
 def _perf_allows(event: str) -> str:
-    """Try perf on a trivial command with one event.
+    """Try perf on a trivial command with the options it records with.
 
     Args:
         event: PERF_EVENT or PERF_USER_EVENT.
@@ -206,7 +234,7 @@ def _perf_allows(event: str) -> str:
     """
     with tempfile.TemporaryDirectory() as directory:
         result = subprocess.run(
-            [PERF, "record", "-q", "-e", event, "-o", str(Path(directory) / "probe.data"), "--", "true"],
+            [PERF, "record", "-q", *perf_options(event), "-o", str(Path(directory) / "probe.data"), "--", "true"],
             capture_output=True, text=True,
         )
     if result.returncode == 0:
@@ -338,7 +366,10 @@ def parse_perf(script: str, packages: dict[str, str]) -> NativeProfile:
     The output holds one block per sample: a line naming the thread, then
     one indented line per frame of its stack, the top first, then an empty
     line. Only the first frame of each block is counted. perf samples a
-    thread only while it runs, so no sample is of a thread that waits.
+    thread only while it runs, so no sample is of a thread that waits. An
+    inlined function at the top is counted by its own name and the file of
+    the function it was inlined into, the first frame below it that names
+    one: `kernel` inlined into `__ieee754_atan2_fma` is in `libm.so.6`.
 
     Args:
         script: What `perf script -F comm,tid,ip,sym,dso` wrote for data
@@ -351,23 +382,29 @@ def parse_perf(script: str, packages: dict[str, str]) -> NativeProfile:
     """
     counted: dict[tuple[str, str], int] = {}
     top_seen = True
+    # The name of an inlined function at the top, while its file is looked for.
+    inlined_name: str | None = None
     for line in script.splitlines():
         if not line.strip():
             continue
         if not line[0].isspace():
             # The thread's line: a new sample begins.
             top_seen = False
+            inlined_name = None
             continue
         match = PERF_FRAME.match(line)
         if top_seen or not match:
             continue
-        top_seen = True
         name = PERF_OFFSET.sub("", match["name"])
         name = NO_SYMBOLS if name in ("", PERF_UNNAMED) else name
+        if match["image"] == PERF_INLINED:
+            inlined_name = inlined_name or name
+            continue
+        top_seen = True
         # perf names a file by its path, `sample` by its file name; the
         # kernel and the like are named in brackets.
         image = Path(match["image"]).name if match["image"].startswith("/") else match["image"]
-        key = (name, image)
+        key = (inlined_name or name, image)
         counted[key] = counted.get(key, 0) + 1
     return summarise(counted, packages)
 
@@ -423,7 +460,7 @@ def record_perf(pid: int, directory: Path, event: str) -> str:
         What `perf script` printed.
     """
     data = directory / "perf.data"
-    subprocess.run([PERF, "record", "-q", "-e", event, "-F", str(PERF_FREQUENCY), "-g", "-p", str(pid),
+    subprocess.run([PERF, "record", "-q", *perf_options(event), "-p", str(pid),
                     "-o", str(data), "--", "sleep", str(SAMPLE_SECONDS)], check=True, capture_output=True)
     script = subprocess.run([PERF, "script", "-i", str(data), "-F", PERF_FIELDS],
                             check=True, capture_output=True, text=True, errors="replace")
