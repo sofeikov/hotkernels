@@ -9,10 +9,12 @@ The kernel is defined for `cols >= 1`. Every byte of `m` is 0 or 1; a caller
 that may hold other non-zero bytes checks for them before the call. Every byte
 written is exactly 0 or 1.
 
-The judge sweeps `n` for each width in SCALAR_SETS, so no rows, one row and a
-partial last row are covered at every width. It times the default width and
-the sets marked `timed`.
+The judge sweeps `n` for each width in the scalar sets, so no rows, one row
+and a partial last row are covered at every width. It times the default width
+and the sets marked `timed`.
 """
+import numpy as np
+
 from judge.draws import log_uniform_int
 from judge.spec import USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size
 
@@ -20,25 +22,53 @@ from judge.spec import USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size
 # one that is neither a power of two nor a divisor of a vector width.
 DEFAULT_COLS = 22
 
-# Further row widths that are checked and not timed: the narrowest, and the
-# widths either side of each vector and block size a kernel may work in (8,
-# 16, 32 and 64 bytes), then two that are several vectors long.
-CHECKED_COLS = (1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 65, 100, 1000)
-# Row widths that are timed as well: a narrow row, where the work per row is
-# everything, and one of two 32-byte vectors.
-TIMED_COLS = (4, 64)
+# Further row widths that are checked and not timed: the widths either side
+# of each vector and block size a kernel may work in (8, 16, 32 and 64 bytes),
+# and one several vectors long.
+CHECKED_COLS = (2, 3, 7, 9, 15, 16, 17, 31, 32, 33, 63, 65, 100)
+# Row widths that are timed as well, so that `compare` sees each path a kernel
+# is likely to have: rows of one, where the result is the matrix itself and
+# NumPy copies it; a narrow row, where the work per row is everything; a row
+# of one general register; one of two 32-byte vectors; and a long row, where
+# a kernel may stop at a row's first True as NumPy's reduction does.
+TIMED_COLS = (1, 4, 8, 64)
+# The long row. Timed with the kernel's distributions, sparse and dense, and
+# with all-False rows, which no exit shortens.
+LONG_COLS = 1000
 
 # Share of elements that are True in each timing distribution. With the sparse
 # share most rows of the default width hold no True and must be read to the
-# end to find that out.
+# end to find that out; a row of LONG_COLS holds its first True about 33
+# elements in, and a dense one within its first few.
 SPARSE_SHARE = 0.03
 DENSE_SHARE = 0.5
 
 
+def _all_false(rng, n):
+    """Timing input of the long row: every element False, so every row is read to its end.
+
+    Args:
+        rng: The judge's NumPy random generator; not used.
+        n: Element count.
+
+    Returns:
+        {"m": n False elements}.
+    """
+    return {"m": np.zeros(n, dtype=bool)}
+
+
 def _scalar_sets():
-    """Return one scalar set per row width, named `cols_<width>`, ascending by width."""
+    """Return one scalar set per row width, named `cols_<width>`, ascending by width.
+
+    Returns:
+        A list of ScalarSet: the widths of CHECKED_COLS checked, those of
+        TIMED_COLS timed, and LONG_COLS timed with all-False rows as well.
+    """
     widths = sorted(CHECKED_COLS + TIMED_COLS)
-    return [ScalarSet(f"cols_{width}", {"cols": width}, timed=width in TIMED_COLS) for width in widths]
+    sets = [ScalarSet(f"cols_{width}", {"cols": width}, timed=width in TIMED_COLS) for width in widths]
+    sets.append(ScalarSet(f"cols_{LONG_COLS}", {"cols": LONG_COLS}, timed=True,
+                          timed_distributions={"all_false": _all_false}))
+    return sets
 
 
 def oracle(m, cols):
