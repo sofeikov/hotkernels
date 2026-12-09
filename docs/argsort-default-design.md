@@ -117,7 +117,7 @@ An array of up to 1,024 elements is sampled whole, so a tie there is usually fou
 
 At 16 elements every statement is NumPy's and within 2% of it. The 7% on ten values at 4,096 elements is the timing on one array: on fresh arrays the same call is within 2% (above).
 
-`uv run delivery check` passes, 694,398 cases, with 30,515 for `argsort`: the default kind's spellings, every value class at every size with the rule that no array with a tie is taken, and cases that put one tie where each test must find it: the two smallest or two largest elements equal, the first or last element equal to one in the middle, all elements equal, a sorted array with one tie, -0.0 with 0.0, two NaNs of the same or other bits, a NaN beside a tie of the largest numbers, infinities, and the integers whose bits are all ones once and twice, at 255, 256, 1,024, 1,025 and 100,003 elements.
+`uv run delivery check` passes, 704,943 cases, with 30,515 for `argsort`: the default kind's spellings, every value class at every size with the rule that no array with a tie is taken, and cases that put one tie where each test must find it: the two smallest or two largest elements equal, the first or last element equal to one in the middle, all elements equal, a sorted array with one tie, -0.0 with 0.0, two NaNs of the same or other bits, a NaN beside a tie of the largest numbers, infinities, and the integers whose bits are all ones once and twice, at 255, 256, 1,024, 1,025 and 100,003 elements.
 
 ## What changed in the building
 
