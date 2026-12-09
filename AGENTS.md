@@ -117,6 +117,8 @@ Keep a change to a kernel only if both of these hold:
 
 If either fails, revert the change. Commit each kept change before trying the next, so `HEAD` is always the best version so far.
 
+**A change that a lint rule requires** is the exception: a kernel that a new rule fails, such as the stack rule below, is changed to keep the rule, and that change is kept when `check` passes and `compare --against HEAD` does not report `significantly slower`. It need not be faster. `compare` times it against the version at `HEAD` even though that version fails the rule, and says so. Log it in `attempts.md` like any other attempt, naming the rule.
+
 ### Files you may edit
 
 During a kernel run you may change exactly two files:
@@ -190,6 +192,7 @@ A kernel is a pure leaf function over the buffers it is given. The judge enforce
 - **Inputs are read-only.** Writing to an input buffer crashes. A buffer the spec declares `InOut` is the exception: the kernel reads and modifies it in place, and may store an element's own bits back to it.
 - **Write only the output you report.** If the kernel returns a count, it must not write beyond that many elements. The one exception is an output the spec declares `scratch=True`: there the kernel may write anywhere inside the buffer's capacity, and only the reported elements have to be right. Writing past the capacity is always a failure. A scratch output can be larger than `n` (`capacity=Times(3)`) when the kernel is lent working memory that way. Check `spec.py` before relying on this; the default is strict.
 - **No function calls, no system calls, no writable data.** Read-only constants are fine; the section they go in is listed under the architecture below.
+- **Lower the stack a page at a time.** The stack pointer is never more than 4,096 bytes below the lowest stack address the kernel has touched, the caller's stack pointer counting as touched, and the kernel never touches the stack more than 4,096 bytes below that address. A frame larger than a page is lowered one page at a time with a store into each page before the next (`sub sp, sp, #4096` then `str xzr, [sp]`; `sub rsp, 4096` then `mov qword ptr [rsp], 0`), so that it cannot step over the guard page at the end of a thread's stack. Lower it only by constants: a frame whose size is known at run time is rounded up to whole pages and lowered in a loop. Do not set the stack pointer from another register. The judge follows the stack pointer through the disassembled kernel and fails a break as `lint`, naming the instruction and its offset from the kernel's symbol. See [docs/stack-probe-design.md](docs/stack-probe-design.md).
 - **Export exactly one symbol:** the kernel itself.
 - **Match NumPy exactly** unless the spec declares a tolerance. This includes NaN, infinities, signed zeros and which element wins a tie.
 
@@ -207,7 +210,7 @@ A kernel is a pure leaf function over the buffers it is given. The judge enforce
 - The symbol for C function `foo` is `_foo`. Declare it with `.globl _foo` and align with `.p2align 2`.
 - Labels that start with `L` are local to the file. Use them for everything except the kernel symbol.
 - Arguments arrive in `x0` to `x7` (integers and pointers) and `v0` to `v7` (floating point). The result goes in `x0` or `v0`. The two kinds are numbered separately: in `f(double *x, size_t n, double lo, double hi)` the pointer is `x0`, `n` is `x1`, `lo` is `d0` and `hi` is `d1`.
-- A leaf kernel may use stack memory below `sp` if it restores `sp` before returning and keeps it 16-byte aligned while it is moved.
+- A leaf kernel may use stack memory below `sp` if it restores `sp` before returning and keeps it 16-byte aligned while it is moved. A frame larger than 4,096 bytes is lowered a page at a time (see "Lower the stack a page at a time" above); `bincount_i16` has a `PROBE` macro for it.
 - You may freely use `x0` to `x17` and `v0` to `v7`, `v16` to `v31`.
 - You must preserve `x19` to `x28`, `x29`, the stack pointer, and the low 64 bits of `v8` to `v15`. Prefer not to use them at all.
 - Never use `x18`. The platform reserves it.
@@ -225,7 +228,7 @@ A kernel is a pure leaf function over the buffers it is given. The judge enforce
 - You may freely use `rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8` to `r11`, and all of `xmm0` to `xmm15` and `ymm0` to `ymm15`. No vector register is preserved across a call.
 - You must preserve `rbx`, `rbp`, `r12` to `r15` and the stack pointer. Prefer not to use them at all. Leave the direction flag clear and the rounding mode and exception masks in MXCSR as you found them.
 - **Run `vzeroupper` before every `ret` if the kernel wrote any `ymm` register.** The judge asks the processor whether the upper halves are still in use and fails the kernel as `calling convention` if they are.
-- A leaf kernel may use the 128 bytes below `rsp` without moving it. If it moves `rsp`, it restores it before returning and keeps it 16-byte aligned.
+- A leaf kernel may use the 128 bytes below `rsp` without moving it. If it moves `rsp`, it restores it before returning and keeps it 16-byte aligned. A frame larger than 4,096 bytes is lowered a page at a time (see "Lower the stack a page at a time" above), and the red zone counts: a store at `[rsp - 64]` with `rsp` a page below the last touch breaks the rule.
 - **Use only x86-64-v3 instructions:** AVX2, FMA, BMI1, BMI2, LZCNT, MOVBE, POPCNT and everything older. No AVX-512, and nothing newer than the level even where this machine runs it (AVX-VNNI, GFNI, VAES, SHA, ADX). No MMX and no x87. The judge refuses anything else as `lint`.
 - `#` starts a comment, and so does `/* */`. `//` does not.
 - Read-only constants go in `.section .rodata` and are addressed relative to `rip`: `[rip + .Lconstants]`.

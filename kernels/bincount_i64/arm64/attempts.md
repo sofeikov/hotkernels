@@ -69,3 +69,11 @@ What the naive C costs here (Apple clang, `-O3`): on codes uniform in [0, 64) 0.
 - **compare:** significantly faster, 1.003x [1.002 – 1.003]
 - **Kept:** no: 1.04x at 16 and 64 elements with 64 counters, 0.99x to 1.02x everywhere else; too small to tell from drift between runs
 - **Notes:** in `bincount_i16` the same change also removed a sign extension per element and gained 8% to 13% at small sizes; here only the branch per element goes.
+
+## 9. Lower the stack for the tables a page at a time
+
+- **Idea:** the counterpart of `bincount_i16` attempt 14. The four-table, eight-table and pair-table paths lowered the stack by more than a page in one step, which the stack rule (docs/stack-probe-design.md) fails. They now lower it by a `PROBE` macro, one 4 KB page per step with a store into each page, with run-time sizes rounded up to whole pages.
+- **check:** pass, 24,087 cases
+- **compare:** no significant difference, 1.001x [0.998 – 1.004]
+- **Kept:** yes: the stack rule requires it, and the exemption for a change a lint rule requires keeps it when `check` passes and `compare` is not significantly slower
+- **Notes:** the timed paths run as fast as before, because one store per page costs nothing beside the clearing of the tables. `check` and `compare` ran with `--unlocked`, because this change also adds the rule to the judge and the judge then differs from `main`. The version at `HEAD` fails the new rule and was timed all the same. The 1-minute load average was 61 at the start and 79 at the end during `compare`, after a 20-minute wait for it to fall below 8, so the interval is wider than on a quiet machine.

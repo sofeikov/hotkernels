@@ -346,7 +346,9 @@ def _build_old_version(built: Built, revision: str) -> Path:
     """Build the kernel as it was at an earlier git revision.
 
     Exits with a message when the kernel did not exist then, or no longer
-    builds or passes lint.
+    builds. A version that fails lint is timed all the same, with a warning:
+    it was committed under the rules of its time, and a change a newer lint
+    rule requires is compared against it (AGENTS.md, "The one rule").
     """
     k = built.k
     relative = built.asm.relative_to(ROOT).as_posix()
@@ -357,13 +359,13 @@ def _build_old_version(built: Built, revision: str) -> Path:
     source = BUILD / k.name / "old.s"
     source.write_text(shown.stdout)
     try:
-        dylib, issues = build_asm(k, source, OLD)
+        dylib, issues = build_asm(k, source, OLD, enforce=False)
     except BuildError as e:
         log.error("\ncannot compare: the version at %s does not build: %s", revision, e)
         raise typer.Exit(EXIT_REFUSED)
     if issues:
-        log.error("\ncannot compare: the version at %s fails lint: %s", revision, issues[0])
-        raise typer.Exit(EXIT_REFUSED)
+        log.warning("\nthe version at %s fails lint (%s); timed against it all the same",
+                    revision, issues[0])
     return dylib
 
 

@@ -34,6 +34,7 @@ from .draws import float_range, log_uniform_int
 from .render import render
 from .spec import (DEFAULT_SCALARS, EDGES_CLASS, USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size, Times,
                    drawn_class, element_count, load_spec, np_dtype, parse_drawn_set)
+from .stack import parse_disassembly, stack_issues
 from .worker import CALLING_CONVENTION, MEMORY_SAFETY, WRONG_RESULT
 
 log = logging.getLogger(__name__)
@@ -53,6 +54,9 @@ EXPECT = {
         "last_tie_large": WRONG_RESULT,
         "overread": MEMORY_SAFETY,
         "clobber_register": CALLING_CONVENTION,
+        # Right, and lowers its stack pointer by two pages before it first
+        # touches the stack: caught only by the stack rule.
+        "unprobed_frame": LINT,
     },
     "compress_f32": {
         "write_past_used": MEMORY_SAFETY,
@@ -111,6 +115,46 @@ _ARCH_EXPECT = {
     # upper halves of the vector registers before returning.
     X86_64: {"argmax_f32": {"beyond_level": LINT, "no_vzeroupper": CALLING_CONVENTION}},
 }
+# Variants that must pass `check`: fixture kernel -> variants, each in the
+# fixture's `<arch>/passing/` directory. `probed_frame` has the frame of
+# argmax_f32/unprobed_frame, lowered a page at a time in a loop: the stack rule
+# must follow the loop and accept it.
+PASSING = {"argmax_f32": ["probed_frame"]}
+# The header of a synthetic disassembly, as objdump prints the kernel's symbol.
+_STACK_HEADER = "0000000000000000 <k>:"
+# Synthetic disassemblies the stack rule is tried on, without building
+# anything: (what it shows, architecture, the instructions as objdump prints
+# them after their address, whether the rule must flag it). The ARM64 ones are
+# in llvm-objdump's spelling (macOS); the x86-64 ones in GNU objdump's (Linux)
+# and llvm-objdump's, since this file may run on either machine.
+_STACK_CASES = [
+    ("two pages in one step", ARM64,
+     ["sub\tsp, sp, #0x2, lsl #12 ; =0x2000", "str\txzr, [sp]", "ret"], True),
+    ("a page at a time, in a loop", ARM64,
+     ["mov\tx4, #0x2", "sub\tsp, sp, #0x1, lsl #12 ; =0x1000", "str\txzr, [sp]", "subs\tx4, x4, #0x1",
+      "b.ne\t0x4 <k+0x4>", "add\tsp, sp, #0x2, lsl #12 ; =0x2000", "ret"], False),
+    ("a page at a time, in a loop that touches nothing", ARM64,
+     ["mov\tx4, #0x2", "sub\tsp, sp, #0x1, lsl #12 ; =0x1000", "subs\tx4, x4, #0x1",
+      "b.ne\t0x4 <k+0x4>", "str\txzr, [sp]", "ret"], True),
+    ("a page, then more before a touch", ARM64,
+     ["sub\tsp, sp, #0x1, lsl #12 ; =0x1000", "sub\tsp, sp, #0x10", "str\txzr, [sp]", "ret"], True),
+    ("a page on one path, more where it joins another", ARM64,
+     ["cbz\tx0, 0x8 <k+0x8>", "sub\tsp, sp, #0x1, lsl #12 ; =0x1000", "sub\tsp, sp, #0x10", "ret"], True),
+    ("an amount held in a register", ARM64, ["sub\tsp, sp, x9", "ret"], True),
+    ("pre- and post-indexed stores", ARM64,
+     ["stp\tx29, x30, [sp, #-0x10]!", "ldp\tx29, x30, [sp], #0x10", "cmp\tsp, x9", "ret"], False),
+    ("three pages in one step", X86_64, ["sub    rsp,0x3008", "mov    QWORD PTR [rsp],0x0", "ret"], True),
+    ("a page at a time, in a loop", X86_64,
+     ["mov    edx,0x2", "sub    rsp,0x1000", "mov    QWORD PTR [rsp],0x0", "dec    edx",
+      "jne    4 <k+0x4>", "add    rsp,0x2000", "ret"], False),
+    ("saved registers and a small frame", X86_64,
+     ["push   rbx", "push   rbp", "sub    rsp,0x8", "vmovdqu XMMWORD PTR [rsp+rcx*8+0x10],xmm0",
+      "add    rsp,0x8", "pop    rbp", "pop    rbx", "notrack jmp r11"], False),
+    ("the red zone below a page", X86_64,
+     ["sub    rsp,0x1000", "vmovdqu XMMWORD PTR [rsp-0x40],xmm0", "ret"], True),
+    ("two pages in one step, in llvm-objdump's spelling", X86_64,
+     ["cmp\trdx, 0x8000", "jae\t0x3 <k+0x3>", "sub\trsp, 0x2000", "ret"], True),
+]
 # A variant that is correct but slow: it must pass correctness and then be
 # reported as significantly slower than naive C.
 SLOW_KERNEL, SLOW_VARIANT = "argmax_f32", "slow"
@@ -237,6 +281,46 @@ def _correct_outcome(name: str) -> Outcome:
         return Outcome(f"{name} (correct)", True, f"passed {result.cases:,} cases")
     return Outcome(f"{name} (correct)", False,
                    f"unexpectedly failed: {_describe_failure(result)} [{result.failure.case}]")
+
+
+def _passing_outcome(name: str, variant: str) -> Outcome:
+    """Check that a variant that keeps to every rule passes.
+
+    Args:
+        name: The fixture kernel.
+        variant: The variant, a file in the fixture's `<arch>/passing/` directory.
+
+    Returns:
+        Passed when `check` accepts the variant.
+    """
+    label = f"{name}/{variant} (passing)"
+    asm = FIXTURES / name / ARCH / "passing" / f"{variant}.s"
+    result = check(FIXTURES / name, asm=asm, tag=f"passing-{variant}")
+    if result.ok:
+        return Outcome(label, True, f"passed {result.cases:,} cases")
+    return Outcome(label, False, f"unexpectedly failed: {_describe_failure(result)} [{result.failure.case}]")
+
+
+def _stack_outcomes() -> Iterator[Outcome]:
+    """Check the stack rule on synthetic disassemblies of both architectures.
+
+    The fixtures try the rule only on this machine's architecture and its
+    objdump; these try both, in the spellings of both objdumps.
+
+    Returns:
+        One outcome per case of _STACK_CASES: passed when the rule flags the
+        case exactly when it must.
+    """
+    for what, arch, lines, flagged in _STACK_CASES:
+        # Each instruction is given four bytes, which is all the analysis
+        # needs: the branch targets above are written to match.
+        text = "\n".join([_STACK_HEADER, *(f"{4 * n:8x}:\t{line}" for n, line in enumerate(lines))])
+        issues = stack_issues(*parse_disassembly(text, "k", arch), arch)
+        label = f"stack rule ({arch}): {what}"
+        if bool(issues) == flagged:
+            yield Outcome(label, True, issues[0] if issues else "accepted")
+        else:
+            yield Outcome(label, False, f"flagged: {issues[0]}" if issues else "NOT flagged")
 
 
 def _broken_outcome(name: str, variant: str, expected: str) -> Outcome:
@@ -952,10 +1036,12 @@ def _fixture_steps(name: str, variants: dict[str, str]) -> list[Callable[[], lis
 
     Returns:
         One function per check, each returning its outcomes: the correct
-        version first, then every broken variant.
+        version first, then the variants that must pass, then every broken
+        variant.
     """
-    return [partial(_one, _correct_outcome, name)] + [partial(_one, _broken_outcome, name, variant, expected)
-                                                      for variant, expected in variants.items()]
+    return ([partial(_one, _correct_outcome, name)]
+            + [partial(_one, _passing_outcome, name, variant) for variant in PASSING.get(name, [])]
+            + [partial(_one, _broken_outcome, name, variant, expected) for variant, expected in variants.items()])
 
 
 def _run_steps(steps: list[Callable[[], list[Outcome]]]) -> list[list[Outcome]]:
@@ -995,7 +1081,7 @@ def _outcomes(speed: bool) -> list[Outcome]:
         # Neither builds a library: they read specs and make inputs.
         unbuilt = [*_drawn_outcomes(), *_unprepared_outcomes(), *_times_outcomes(), *_exact_sum_outcomes(),
                    *_edges_outcomes(), *_draw_format_outcomes(), *_large_classes_outcomes(),
-                   *_timed_classes_outcomes(), *_set_distributions_outcomes()]
+                   *_timed_classes_outcomes(), *_set_distributions_outcomes(), *_stack_outcomes()]
         fixtures = [outcome for future in futures for step in future.result() for outcome in step]
     return fixtures + unbuilt + list(_placement_outcomes()) + _slow(speed)
 

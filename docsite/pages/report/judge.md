@@ -49,7 +49,7 @@ From the signature the judge generates the C glue to call the kernel. The author
 
 ```mermaid What the judge's check and compare commands do with a kernel. Each stage runs only if the one before passed.
 flowchart TD
-  src["kernel.s"] --> lint["<b>Lint</b><br/>no calls, no system calls,<br/>no writable data,<br/>no reserved registers"]
+  src["kernel.s"] --> lint["<b>Lint</b><br/>no calls, no system calls,<br/>no writable data,<br/>no reserved registers,<br/>the stack a page at a time"]
   lint --> build["<b>Build</b><br/>assemble the kernel,<br/>compile naive.c"]
   build --> correct["<b>Correctness</b><br/>thousands of generated cases,<br/>each on guarded memory,<br/>against the NumPy oracle"]
   correct --> time["<b>Timing</b><br/>interleaved samples per size,<br/>bootstrap interval"]
@@ -64,6 +64,8 @@ flowchart TD
 ## Lint: a kernel is a pure function
 
 Before anything runs, the source is checked against a few static rules. A kernel may not call another function, make a system call, declare writable data, export any symbol but itself, or use the one register the platform reserves. These rules make a kernel a **pure leaf function** over the buffers it is given: it cannot have side effects, keep state between calls, or reach anything outside its arguments. Everything the later stages test is then everything the kernel can do.
+
+One rule is about the stack. A thread's stack ends in a guard page that is never mapped, so that a stack that grows too far faults. A kernel that keeps tables on the stack and lowers its stack pointer by the whole frame at once can make its first store below that page, in whatever memory lies beyond, without a fault. So a frame larger than a page must be lowered one page at a time, with a store into each page before the next, as a compiler's stack-clash protection does for C. Running the kernel cannot show this, since the judge's thread has plenty of stack, so the judge disassembles the assembled kernel and follows the stack pointer along every path. A change a lint rule requires is kept when it is not slower; it does not have to be faster.
 
 ## Generating the inputs
 
@@ -220,6 +222,7 @@ A test suite that has never failed proves little. So the judge ships with delibe
 | Leaves one element out of a large float32 running sum, within the tolerance | wrong result, on whole numbers compared exactly |
 | Overwrites a register it must preserve | calling convention |
 | Uses the register the platform reserves | lint |
+| Lowers its stack pointer two pages at once before it first touches the stack | lint |
 | Is correct but slower than naive C | reported as significantly slower |
 
 The self-test is the gate for any change to the judge, and it runs in continuous integration on every pull request that changes more than documentation.
@@ -238,6 +241,7 @@ The judge was designed around two toy kernels and then met twenty real ones. Eac
 - **Every kind of data at the long lengths.** Above 65,536 elements the judge used to try random data and one kind of special value at the ends only, and only either side of a power of two, so a path that starts at a million elements never met ties, NaN in the middle of the array, or a length like 1,500,000. Each length up there now takes one more kind of data in turn, every kind meets one in every scalar set, a special value is also placed in the middle, and five lengths far from a power of two are tried.
 - **Values drawn from another argument.** A search answers differently on its two sides only for a needle equal to an element, and random needles never equal one. Such needles came only from small inputs, and a search that compared the wrong way on its path for arrays of a million elements or more passed every case. A spec can now say that the needles are drawn from the array; the judge then draws them, from an array with repeated values, at every size and with every needle count.
 - **Inputs outside the domain.** A search's spec sorts its array, so the judge ran the search kernels on sorted data only. A caller can pass an unsorted one, which NumPy does not check, and the kernel must then stay inside its buffers whatever it returns. That held by construction and by a one-off run outside the judge. A spec can now say that an input is also to be tried without being sorted; the judge then runs the kernel on it as generated, at every size where it changes path and with every needle count, and checks memory safety and the registers, not the result.
+- **The stack, a page at a time.** The `bincount` kernels lowered their stack pointer by up to 33 KB at once and cleared their tables from the bottom up, so on a thread with less stack left the first store could pass over the guard page. No run could show it. A rule of the lint now follows the stack pointer through the disassembled kernel and refuses a frame lowered more than a page past the last address touched, and the kernels it flagged lower theirs a page at a time.
 - **A second length.** `np.searchsorted(a, v)` has two lengths that have nothing to do with each other, and the judge had one. The first search kernels were therefore written and judged with as many needles as elements, a shape no real call has, and could not be installed. An input may now take its length from a scalar argument, and the spec lists the needle counts that matter: none, one, and the counts either side of every group width the kernel works in.
 
 It still has blind spots: scalar combinations no list names and no run has drawn yet, input densities between the ones it times, a single repeated input at large sizes. They are listed with their consequences in [chapter 8]([[ root ]]report/results/#what-the-judge-does-not-see), because a tool like this is only trustworthy if you know where it is not looking.
