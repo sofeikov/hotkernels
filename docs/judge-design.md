@@ -123,6 +123,7 @@ The first real kernels needed more than the two fixtures do. Each addition below
 | `In("a", "f64", prepare=np.sort, unprepared=True)` | The input is also tried without `prepare`, in cases that check memory safety and the calling convention and do not compare the result. A function in place of `True` is applied instead of `prepare`. See [Inputs outside the domain](#inputs-outside-the-domain) | `searchsorted` (arrays that are not sorted), `interp` (sample points that are not increasing, without NaN) |
 | `InOut("x", "f64")` | A buffer the kernel modifies in place. It starts as an input and is compared in full with the oracle's result | masked assignment |
 | `Kernel(numpy=fn)` | What is timed as NumPy when that is not the oracle. An in-place oracle has to copy its input; the statement a user writes does not | masked assignment |
+| `Kernel(numpy_branches=True)` | NumPy's routine takes branches that depend on the data, so its column is timed on fresh inputs of its own, up to 8 MB or 1,024 of them, and not on the kernel's small pool, where the processor would learn its branches. See [NumPy's pool](#numpys-pool) | 19 specs: the float searches, `x[mask]` and masked assignment, the stable `argsort`, `np.arctan2`, `np.isin`, `m.any(axis=1)`, `np.nonzero` of a matrix, `np.unique` with its inverse |
 | `mode={"tolerance_ulp": 4, "scale": fn}` | A tolerance measured at a magnitude the spec computes from the inputs, instead of at the size of the result. See [Comparison](#comparison) | float `cumsum` |
 | `mode={..., "exact_on": ["exact_sum"]}` | Value classes on which a tolerance kernel is compared exactly all the same, because on that data any order of its arithmetic gives NumPy's bits. They are tried at every size. See [Exact data for a tolerance](#exact-data-for-a-tolerance) | float `cumsum` (whole numbers whose every sum is exact) |
 | `In("x", "f64", edges=fn)` | One more value class, `edges`, whose elements lie on and a few steps either side of the values `fn` computes from the scalars. See [Values at the scalars' edges](#values-at-the-scalars-edges) | `histogram` (bin edges), `clip` (bounds) |
@@ -664,9 +665,22 @@ A fixed sweep: 16, 64, 256, 1,024, 4,096, 16,384, 65,536, 262,144, 1,048,576, 4,
 - **Samples.** 300 samples per contender per size. Where a single call of some contender lasts longer than 1 ms, fewer fit the same time, and never fewer than 30; every contender at that size gets the same number. Why the samples are short and many is under [Short samples](#short-samples).
 - **Interleaving.** Samples from the contenders are alternated, so slow drift in the machine affects all of them equally.
 - **Varied inputs.** At small sizes the loop cycles through a pool of different inputs. Timing one input repeatedly lets the processor memorise its branch pattern, which makes branchy code look faster than it is on real data.
+- **NumPy's pool.** A spec whose NumPy routine branches on the data has NumPy timed on a pool of fresh inputs of its own: see [NumPy's pool](#numpys-pool).
 - **Input shapes.** Where speed depends on the data (how many mask elements are true, where the maximum sits), the spec lists a few named distributions and each is timed.
 - **Performance cores.** The timing thread is kept on a performance core. On macOS it asks for the highest scheduling priority class, which does that.
 - **Where the output sits.** The judge decides where each output buffer of a timed call lies relative to that call's inputs, and does not leave it to the allocator. See [Where the output buffer sits](#where-the-output-buffer-sits).
+
+### NumPy's pool
+
+*Added for [issue 473](https://github.com/sofeikov/hotkernels/issues/473). The design and its measurements are in [numpy-pool-design.md](numpy-pool-design.md).*
+
+The pool above holds as many inputs as keep 4,096 elements in all, at most 64: one input from 4,096 elements up. That keeps the kernel's data in the fastest cache, but a NumPy routine that branches on its data, called over and over on so few inputs, has its branches learned, and NumPy looks faster than on data it has not seen: on the Apple M1 Pro up to 3.8x for `np.searchsorted` with 64 needles, 2.5x for `x[mask] = value` and 1.3x for the stable `argsort`, at 16,384 elements and below.
+
+- **The spec says so,** with `numpy_branches=True`, and the judge then times its NumPy column on a pool of its own: as many inputs as fit in 8 MB, counting every input array of a call, at most 1,024, never fewer than the kernel's pool, and beginning with it. The rest come from the next seeds, built as the kernel's are.
+- **Only NumPy's column changes.** The kernel and the naive C keep the small pool; `compare` and the table of the close placement time no NumPy.
+- **8 MB, not more,** because the kernel's data stays in the fastest cache and NumPy's should not move further from it than it must. On copies of the kernel's pool, its branches at a larger pool's footprint, NumPy took 0.92 to 1.20 times its time on the pool itself up to 8 MB, either way and with no trend in the size; from 32 MB a binary search took 1.36 to 1.51 times as long at every size, for the cache alone.
+- **The report says so** under the table, and the JSON report gives NumPy's pool by table and size (`numpy_pool`).
+- **What it leaves.** A search of few needles into a large array: with 15 needles the predictor still learns the 16 inputs of 8 MB at 65,536 elements. x86-64 was not measured; the flag is on the spec, shared by both architectures.
 
 ### What is reported
 

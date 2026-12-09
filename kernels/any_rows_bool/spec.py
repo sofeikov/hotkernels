@@ -129,6 +129,10 @@ KERNEL = Kernel(
         Scalar("cols", "usize", DEFAULT_COLS),
     ],
     oracle=oracle,
+    # NumPy's `m.any(axis=1)` takes branches that depend on the data, and on the judge's few timing
+    # inputs the processor learns them, so NumPy is timed on fresh inputs (docs/numpy-pool-
+    # design.md).
+    numpy_branches=True,
     scalar_sets=_scalar_sets(),
     distributions={"sparse": _filled(SPARSE_SHARE), "dense": _filled(DENSE_SHARE)},
     draw_scalars=draw_scalars,

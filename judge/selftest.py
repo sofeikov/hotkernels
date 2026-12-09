@@ -8,7 +8,8 @@ The fixtures are checked at the same time, one thread each, since every check
 waits on the subprocesses that build and run the kernel. One fixture's checks
 run one after another: each check rebuilds the fixture's naive reference and
 harness into the same files. The steps that build a fixture outside its
-thread, the timing buffers and the slow variant, run after the threads.
+thread, the timing buffers, NumPy's pool and the slow variant, run after the
+threads.
 """
 from __future__ import annotations
 
@@ -188,6 +189,11 @@ _SLOW_SAMPLES = 150
 # output, and the sizes cover a pool of many small inputs and single large ones.
 PLACEMENT_KERNEL = "compress_f32"
 _PLACEMENT_SIZES = [16, 1024, 65536, 1048576]
+# The same fixture is timed as if its NumPy routine branched on the data, at
+# sizes where NumPy's pool is larger than the kernel's and where it is not.
+# The name its NumPy contender is given, which the timing does not read.
+_NUMPY_POOL_SIZES = [16, 1024, 1048576]
+_NUMPY_CONTENDER = "numpy"
 
 # The stability check repeats the full timing sweep this many times ...
 STABILITY_RUNS = 10
@@ -447,8 +453,8 @@ def _misplaced(placement: str) -> list[str]:
     naive, _naive_lib = B.function_address(built.naive, k.name)
     found = []
     for n in _PLACEMENT_SIZES:
-        pool, outs = B._timing_setup(k, harness, {NAIVE: naive}, B.DEFAULT_DISTRIBUTION, n,
-                                     placement=placement).buffers
+        pool, outs, _numpy_pool = B._timing_setup(k, harness, {NAIVE: naive}, B.DEFAULT_DISTRIBUTION, n,
+                                                  placement=placement).buffers
         for entry, made in zip(pool, outs):
             inputs = [entry[a.name] for a in k.ins]
             starts = [array.ctypes.data for array in inputs]
@@ -471,6 +477,52 @@ def _placement_outcomes() -> Iterator[Outcome]:
     for placement, description in wanted.items():
         found = _misplaced(placement)
         yield Outcome(f"timing buffers ({placement})", not found, found[0] if found else description)
+
+
+def _numpy_pool_flaws() -> list[str]:
+    """Find where NumPy's pool of a spec with `numpy_branches` is not what the judge says.
+
+    Returns:
+        One description per flaw: the native contenders' pool differs from
+        the one a spec without `numpy_branches` gets, NumPy's pool is not
+        `numpy_pool_size` inputs, does not begin with the native pool, or
+        holds an input twice; or a spec without `numpy_branches` gives NumPy
+        a pool other than the native one. Empty when there is none.
+    """
+    built, _failure, plain = build_all(FIXTURES / PLACEMENT_KERNEL)
+    branchy = replace(plain, numpy_branches=True)
+    harness = B.Harness(plain, built.harness)
+    naive, _naive_lib = B.function_address(built.naive, plain.name)
+    contenders = {NAIVE: naive, _NUMPY_CONTENDER: None}
+    dist = next(iter(plain.distributions))
+    found = []
+    for n in _NUMPY_POOL_SIZES:
+        mine, _outs, numpy_pool = B._timing_setup(branchy, harness, contenders, dist, n).buffers
+        theirs, _outs, plain_numpy = B._timing_setup(plain, harness, contenders, dist, n).buffers
+        if plain_numpy is not theirs:
+            found.append(f"n={n:,}: without numpy_branches NumPy has a pool of its own")
+        if len(mine) != len(theirs) or any(
+                not np.array_equal(a[arg.name], b[arg.name]) for a, b in zip(mine, theirs) for arg in plain.ins):
+            found.append(f"n={n:,}: numpy_branches changed the kernel's pool")
+        wanted = B.numpy_pool_size(branchy, n)
+        if len(numpy_pool) != wanted or wanted < len(mine):
+            found.append(f"n={n:,}: NumPy's pool has {len(numpy_pool)} inputs, not {wanted}")
+        if any(a is not b for a, b in zip(numpy_pool, mine)):
+            found.append(f"n={n:,}: NumPy's pool does not begin with the kernel's")
+        distinct = {tuple(entry[arg.name].tobytes() for arg in plain.ins) for entry in numpy_pool}
+        if len(distinct) != len(numpy_pool):
+            found.append(f"n={n:,}: NumPy's pool holds an input twice")
+    if B.numpy_pool_size(branchy, _NUMPY_POOL_SIZES[0]) <= B.numpy_pool_size(plain, _NUMPY_POOL_SIZES[0]):
+        found.append(f"n={_NUMPY_POOL_SIZES[0]}: NumPy's pool is no larger than the kernel's")
+    return found
+
+
+def _numpy_pool_outcomes() -> Iterator[Outcome]:
+    """Check that a spec with `numpy_branches` times NumPy on fresh inputs and the kernel as before."""
+    found = _numpy_pool_flaws()
+    yield Outcome("numpy_branches (pools)", not found,
+                  found[0] if found else "NumPy goes round fresh inputs that begin with the kernel's pool, "
+                  "which is unchanged")
 
 
 def _missing_drawn_cases(name: str) -> list[str]:
@@ -1209,9 +1261,9 @@ def _outcomes(speed: bool) -> list[Outcome]:
     """Run every selftest step and return the outcomes, in the order they are reported.
 
     The fixtures' checks run in threads, one per fixture. The steps that build
-    nothing run in this thread meanwhile. The two that build a fixture's
-    libraries outside its thread, the timing buffers and the slow variant, run
-    once every thread has finished, so that no two builds of one fixture
+    nothing run in this thread meanwhile. The three that build a fixture's
+    libraries outside its thread, the timing buffers, NumPy's pool and the
+    slow variant, run once every thread has finished, so that no two builds of one fixture
     overlap and nothing else runs while the slow variant is timed.
 
     Args:
@@ -1219,7 +1271,7 @@ def _outcomes(speed: bool) -> list[Outcome]:
 
     Returns:
         The fixtures' outcomes in the order of EXPECT, then the checks of the
-        spec format and the timing buffers, then the slow variant.
+        spec format, the timing buffers and NumPy's pool, then the slow variant.
     """
     groups = [_fixture_steps(name, variants) for name, variants in _expected().items()]
     # The drawn-set variant runs in its fixture's thread, after the others.
@@ -1232,7 +1284,7 @@ def _outcomes(speed: bool) -> list[Outcome]:
                    *_edges_outcomes(), *_draw_format_outcomes(), *_large_classes_outcomes(),
                    *_timed_classes_outcomes(), *_set_distributions_outcomes(), *_stack_outcomes()]
         fixtures = [outcome for future in futures for step in future.result() for outcome in step]
-    return fixtures + unbuilt + list(_placement_outcomes()) + _slow(speed)
+    return fixtures + unbuilt + list(_placement_outcomes()) + list(_numpy_pool_outcomes()) + _slow(speed)
 
 
 def selftest(speed: bool = True) -> bool:

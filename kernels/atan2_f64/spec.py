@@ -184,5 +184,9 @@ KERNEL = Kernel(
         Size("n"),
     ],
     oracle=oracle,
+    # NumPy's `np.arctan2(y, x)` takes branches that depend on the data, and on the judge's few
+    # timing inputs the processor learns them, so NumPy is timed on fresh inputs (docs/numpy-pool-
+    # design.md).
+    numpy_branches=True,
     distributions={"random": _random, "gradients": _gradients},
 )
