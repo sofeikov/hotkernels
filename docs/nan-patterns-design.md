@@ -68,7 +68,7 @@ The kernels whose own specs or design documents claim NumPy's bits on one of the
 | `compress_f32`, `compress_f64` | all three | As `where` |
 | `maskfill_f32`, `maskfill_f64` | all three | The elements the mask leaves are written back with their own bits on ARM64 |
 | `cummax_f64`, `cumfmax_f64` | `payload`, `negative` | The spec claims NumPy's NaN, sign and payload, on its domain of one NaN pattern; a signalling NaN is outside the domain |
-| `maximum_reduce_f64`, `minimum_reduce_f64` | `payload`, `negative` | As `cummax_f64` |
+| `maximum_reduce_f64`, `minimum_reduce_f64` | `payload`, `negative` | As `cummax_f64`. On x86-64 their domain since holds NumPy's default NaN only, which their `prepare` makes of every NaN ([Results on x86-64](#results-on-x86-64)) |
 | `fmax_reduce_f32`, `fmax_reduce_f64`, `fmin_reduce_f32`, `fmin_reduce_f64` | `payload`, `negative` | The result of an all-NaN run is that NaN; the domain has one pattern when all are NaN and no signalling NaN |
 
 Left out, with the reason:
@@ -94,11 +94,20 @@ Measured on the Apple M1 Pro, NumPy 2.5.5. `uv run judge check <kernel> --unlock
 
 **The kernels left out pass too.** Every other kernel with a float input, 31 of them (`argmax`, `argmin`, `argsort_f64`, `atan2_f64`, `count_nonzero_f64`, `cumsum`, `histogram_f64`, `interp_f64`, the bottleneck and NaN-aware reductions, the searches, `sum`), was checked from a copy of its directory with all three patterns on every float input, nothing of it committed. All 31 pass on ARM64, kernel and naive C: NumPy's ARM64 build and these kernels agree on every one of these NaNs. That does not make them opt in. Their designs promise nothing about these bits, which NumPy's other builds may set differently, so whether they must keep them is [issue 272](https://github.com/sofeikov/hotkernels/issues/272)'s question; the survey is evidence for it, from one machine.
 
-x86-64 was not run. The x86-64 kernels of the same sixteen have to be checked on that machine:
+## Results on x86-64
+
+Measured on the Intel Core i5-14600KF, NumPy 2.5.5 running its X86_V3 (AVX2) loops ([issue 460](https://github.com/sofeikov/hotkernels/issues/460)):
 
 ```bash
 for k in clip_f32 clip_f64 where_f32 where_f64 compress_f32 compress_f64 maskfill_f32 maskfill_f64 cummax_f64 cumfmax_f64 maximum_reduce_f64 minimum_reduce_f64 fmax_reduce_f32 fmax_reduce_f64 fmin_reduce_f32 fmin_reduce_f64; do uv run judge check $k || break; done
 ```
+
+- **Fourteen pass as specified,** kernel and naive C: `clip`, `where`, `compress` and masked assignment on all three patterns, `cummax_f64`, `cumfmax_f64` and the four `fmax`/`fmin` reductions on a payload and a negative NaN. No x86-64 kernel quiets a signalling NaN or loses a payload.
+- **`maximum_reduce_f64` and `minimum_reduce_f64` failed at the reference,** on the first case with a payload: `naive.c` returns the NaN's bits and NumPy here does not. `np.maximum.reduce` and `np.minimum.reduce` on float64 return a NaN of NumPy's own, `0x7ff8000000000000`, when a NaN is among the elements NumPy's vector loop reads, and the NaN's own bits when the first NaN is among the leftovers after it. With NumPy 2.5.5's AVX2 loop (X86_V3) that line falls after x[0] and the next 4 * ((n - 1) // 4) elements: `np.maximum.reduce([nan_payload, 1.0])` is the default NaN, `[1.0, nan_payload]` keeps the payload, and for n of 5 every position gives the default NaN. The rule held on 8,000 random arrays of up to 70,000 elements with one to three NaNs, aligned or not, and on 100,574 runs of `reduceat`. It is NumPy's source: the loop starts its accumulator from x[0] in every lane, and the reduction of the vector (`npyv_reduce_maxn_f64` in `simd/avx2/math.h`) returns the constant `0x7ff8000000000000` if any lane is a NaN; the leftover elements go through a scalar compare that keeps the first NaN it meets. NumPy also has a loop for X86_V4 (AVX-512) machines, eight lanes wide by its source, which moves the line; it was not run.
+- **No caller ever saw it.** On x86-64 the binding already sent every `np.maximum.reduceat` and `np.minimum.reduceat` whose result holds a NaN to NumPy (`any_nan_f64` in `hook_method.c`): on 6,000 calls with NaNs of four patterns the hooked results had NumPy's bits in every one.
+- **So the two specs' domain gains that guard on x86-64:** there every NaN of `x` is NumPy's default NaN, which their `prepare` makes of every NaN the judge generates, and on which every rule gives the same bits. On ARM64 the payload and negative classes reach the kernel as before. With that, both pass on x86-64 (27,047 cases each), kernel and naive C, with no change to either.
+
+Reproducing NumPy's rule in `naive.c` and the kernels was not done: the line moves with the loop NumPy picks when it starts, so a reference written for AVX2 would fail on an AVX-512 machine, and nothing a caller gets would change. Narrowing the opt-in on every architecture was not done either, since the ARM64 binding does return the kernel's NaN bits and the classes check them there.
 
 ## Documents and files that change
 
