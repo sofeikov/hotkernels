@@ -413,14 +413,45 @@ steps_with(PyObject *steps, PyObject *step)
  * emptied with the dictionary: what it holds stays true, and it is bounded by its size. */
 #define LINE_SLOTS 512
 typedef struct {
-    PyCodeObject *code; /* The code object, which `found` keeps alive. */
-    int offset;         /* The instruction running in it. */
-    PyObject *found;    /* The dictionary's entry, or NULL. */
-    PyObject *origin;   /* Borrowed from `found[1]`. */
-    PyObject *registry; /* Borrowed from `found[2]`. */
-    PyObject *module;   /* Borrowed from `found[3]`. */
+    PyCodeObject *code;  /* The code object, which `found` keeps alive. */
+    int offset;          /* The instruction running in it. */
+    PyObject *found;     /* The dictionary's entry, or NULL. */
+    PyObject *origin;    /* Borrowed from `found[1]`. */
+    PyObject *registry;  /* Borrowed from `found[2]`. */
+    PyObject *module;    /* Borrowed from `found[3]`. */
+    PyObject *globals;   /* Borrowed `f_globals` dict when watched. */
+    uint64_t globals_gen; /* `globals_generation` when `globals` was verified. */
 } Line;
 static Line lines[LINE_SLOTS];
+
+/* Module globals dicts watched by `dict_watcher_id`, so `origin_of` skips two dict lookups on every node. */
+#define MAX_WATCHED_GLOBALS 64
+static PyObject *watched_globals[MAX_WATCHED_GLOBALS]; /* Borrowed: removed on DEALLOCATED. */
+static int watched_globals_count = 0;
+static uint64_t globals_generation = 1;
+
+/* Small direct-mapped cache for `function.__name__` on ufuncs and NumPy callables. */
+#define NAME_SLOTS 64
+typedef struct {
+    PyObject *func; /* Owned reference so the address cannot be reused. */
+    PyObject *name; /* Owned string reference. */
+} NameSlot;
+static NameSlot func_names[NAME_SLOTS];
+
+static PyObject *
+func_name_of(PyObject *func)
+{
+    size_t slot = (((uintptr_t)func >> 4) * 2654435761U) & (NAME_SLOTS - 1);
+    if (func_names[slot].func == func) {
+        return Py_NewRef(func_names[slot].name);
+    }
+    PyObject *name = PyObject_GetAttr(func, s_dunder_name);
+    if (name != NULL && PyUnicode_CheckExact(name)) {
+        Py_XSETREF(func_names[slot].func, Py_NewRef(func));
+        Py_XSETREF(func_names[slot].name, Py_NewRef(name));
+    }
+    return name;
+}
 
 /* Slot offset of `Counts.deferred`, or -1 when `Counts` has no slot for it. */
 static Py_ssize_t counts_deferred_at = -1;
@@ -472,7 +503,39 @@ dict_watch_callback(PyDict_WatchEvent event, PyObject *dict, PyObject *key, PyOb
             || event == PyDict_EVENT_DEALLOCATED) {
             plans_generation++;
         }
+    } else {
+        globals_generation++;
+        if (event == PyDict_EVENT_DEALLOCATED) {
+            for (int each = 0; each < watched_globals_count; each++) {
+                if (watched_globals[each] == dict) {
+                    watched_globals[each] = watched_globals[--watched_globals_count];
+                    break;
+                }
+            }
+        }
     }
+    return 0;
+}
+
+static int
+watch_globals_dict(PyObject *dict)
+{
+    if (dict_watcher_id < 0 || !PyDict_CheckExact(dict)) {
+        return 0;
+    }
+    for (int each = 0; each < watched_globals_count; each++) {
+        if (watched_globals[each] == dict) {
+            return 1;
+        }
+    }
+    if (watched_globals_count >= MAX_WATCHED_GLOBALS) {
+        return 0;
+    }
+    if (PyDict_Watch(dict_watcher_id, dict) == 0) {
+        watched_globals[watched_globals_count++] = dict;
+        return 1;
+    }
+    PyErr_Clear();
     return 0;
 }
 #endif
@@ -876,6 +939,16 @@ origin_of(PyFrameObject *frame)
     int offset_now = PyFrame_GetLasti(frame);
     Line *line = &lines[(((uintptr_t)code >> 4) ^ ((uintptr_t)offset_now * 31)) & (LINE_SLOTS - 1)];
     PyObject *known = line->code == code && line->offset == offset_now ? line->found : NULL; /* (code, origin, registry, module) */
+    if (known != NULL && line->globals != NULL && line->globals_gen == globals_generation) {
+        PyObject *names = PyFrame_GetGlobals(frame);
+        int hit = (names == line->globals);
+        Py_DECREF(names);
+        if (hit) {
+            PyObject *origin = Py_NewRef(line->origin);
+            Py_DECREF(code);
+            return origin;
+        }
+    }
     PyObject *found = known;
     if (found == NULL) {
         PyObject *identity = PyLong_FromVoidPtr(code); /* What `id(code)` gives. */
@@ -907,13 +980,12 @@ origin_of(PyFrameObject *frame)
         if (registry == expected_registry) {
             same = (name == expected_module) ? 1 : PyObject_RichCompareBool(name, expected_module, Py_EQ);
         }
-        Py_DECREF(names);
         if (same < 0 || PyErr_Occurred()) {
+            Py_DECREF(names);
             Py_DECREF(code);
             return NULL;
         }
         if (same) {
-            PyObject *origin;
             if (known == NULL) {
                 /* Kept for the next time this instruction asks. The entry holds the code object, as the
                  * dictionary's does, so that no other code object can come to have its address. */
@@ -923,13 +995,21 @@ origin_of(PyFrameObject *frame)
                 line->origin = PyTuple_GET_ITEM(found, 1);
                 line->registry = expected_registry;
                 line->module = expected_module;
-                origin = Py_NewRef(line->origin);
-            } else {
-                origin = Py_NewRef(line->origin);
             }
+#if PY_VERSION_HEX >= 0x030C0000
+            if (watch_globals_dict(names)) {
+                line->globals = names;
+                line->globals_gen = globals_generation;
+            } else {
+                line->globals = NULL;
+            }
+#endif
+            Py_DECREF(names);
+            PyObject *origin = Py_NewRef(line->origin);
             Py_DECREF(code);
             return origin;
         }
+        Py_DECREF(names);
     }
     Py_DECREF(code);
     return new_origin(frame);
@@ -1045,6 +1125,15 @@ ready_now(PyObject *operation, PyObject *args, PyObject *kwargs, PyObject *shape
 {
     if (small_limit == 0 || kind == write_kind || !PyTuple_CheckExact(args) || !PyTuple_CheckExact(shape)) {
         return 0;
+    }
+    /* Fast exit: most nodes built in a graph read at least one pending node, so check `has_value` first before
+     * walking `shape` or hashing `fusible_calls`. */
+    Py_ssize_t nargs = PyTuple_GET_SIZE(args);
+    for (Py_ssize_t place = 0; place < nargs; place++) {
+        PyObject *arg = PyTuple_GET_ITEM(args, place);
+        if (Py_TYPE(arg) == Node && !has_value(arg)) {
+            return 0;
+        }
     }
     if (kind != view_kind) {
         int small = 1;
@@ -4634,6 +4723,27 @@ flags_raised(void)
     __asm__ __volatile__("mrs %0, fpsr" : "=r"(status));
     return (status & REPORTED_FLAGS) != 0;
 }
+#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+/* MXCSR sticky exception bits: IE(0), ZE(2), OE(3), UE(4) = 0x1d; all six sticky flags = 0x3f. */
+#define MXCSR_REPORTED 0x1dU
+#define MXCSR_STICKY 0x3fU
+
+static inline void
+flags_clear(void)
+{
+    unsigned int mxcsr;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
+    mxcsr &= ~MXCSR_STICKY;
+    __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr));
+}
+
+static inline int
+flags_raised(void)
+{
+    unsigned int mxcsr;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
+    return (mxcsr & MXCSR_REPORTED) != 0;
+}
 #else
 static inline void
 flags_clear(void)
@@ -4987,7 +5097,9 @@ made_by_its_loop(PyObject *callable, PyObject *const *values, Py_ssize_t count)
     if (row < 0) {
         return Miss;
     }
-    PyArray_Descr *result_dtype = PyArray_DescrFromType(result_type);
+    PyArray_Descr *result_dtype = (result_type == type_number)
+        ? (PyArray_Descr *)Py_NewRef((PyObject *)PyArray_DESCR(first))
+        : PyArray_DescrFromType(result_type);
     if (result_dtype == NULL) {
         return NULL;
     }
@@ -5295,6 +5407,19 @@ static int same_text(PyObject *first, PyObject *second);
 static int
 lazy_number(PyObject *lazy)
 {
+    /* Fast path: a non-view `LazyArray` whose node has a non-empty shape cannot be a scalar. */
+    if (Py_TYPE(lazy) == Lazy) {
+        PyObject *held = SLOT(lazy, lazy_at[L_HELD]);
+        if (held != NULL && Py_TYPE(held) == Cell && PyTuple_GET_SIZE(SLOT(lazy, lazy_at[L_STEPS])) == 0) {
+            PyObject *node = SLOT(held, cell_at[C_NODE]);
+            if (node != NULL && Py_TYPE(node) == Node) {
+                PyObject *shape = SLOT(node, node_at[N_SHAPE]);
+                if (PyTuple_CheckExact(shape) && PyTuple_GET_SIZE(shape) != 0) {
+                    return 0;
+                }
+            }
+        }
+    }
     PyObject *node = node_of(lazy);
     if (node == NULL) {
         return -1;
@@ -5843,7 +5968,7 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
             if (Py_TYPE(function) == Ufunc && !named && count - 1 == ((PyUFuncObject *)function)->nin) {
                 /* A ufunc called through the stand-in on lazy arrays: defer directly instead of round-tripping
                  * through NumPy's ufunc dispatcher and `__array_ufunc__`. */
-                PyObject *called = PyObject_GetAttr(function, s_dunder_name);
+                PyObject *called = func_name_of(function);
                 PyObject *quick = called ? try_defer_args(function, called, args + 1, count - 1, NULL, no_keywords, NULL, frame) : NULL;
                 Py_XDECREF(called);
                 if (quick != Miss) {
@@ -5863,7 +5988,7 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
                     PyErr_Clear();
                 } else if (!apart && !writes) {
                     PyObject *keywords = named ? PyDict_New() : Py_NewRef(no_keywords);
-                    PyObject *called = keywords ? PyObject_GetAttr(function, s_dunder_name) : NULL;
+                    PyObject *called = keywords ? func_name_of(function) : NULL;
                     PyObject *quick = Miss;
                     if (called != NULL) {
                         int kept = 0;
@@ -6009,7 +6134,7 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
         if (result != Miss) {
             break;
         }
-        name = PyObject_GetAttr(args[1], s_dunder_name);
+        name = func_name_of(args[1]);
         if (name == NULL) {
             goto fail;
         }
@@ -6036,7 +6161,7 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
             PyErr_Clear();
             goto python;
         }
-        name = PyObject_GetAttr(args[1], s_dunder_name);
+        name = func_name_of(args[1]);
         if (name == NULL) {
             goto fail;
         }
@@ -6542,30 +6667,57 @@ number_in_place(PyObject *ufunc, PyObject *target, PyObject *other)
     return Miss;
 }
 
+/* Fast check: returns 1 if `obj` is definitely a non-scalar array (so `numbers_now` / `numbers_of` cannot match). */
+static inline int
+is_nonscalar_lazy(PyObject *obj)
+{
+    if (Py_TYPE(obj) != Lazy) {
+        return 0;
+    }
+    PyObject *held = SLOT(obj, lazy_at[L_HELD]);
+    if (held == NULL) {
+        return 0;
+    }
+    if (Py_TYPE(held) == Ndarray) {
+        return PyArray_NDIM((PyArrayObject *)held) != 0;
+    }
+    if (Py_TYPE(held) == Cell && PyTuple_GET_SIZE(SLOT(obj, lazy_at[L_STEPS])) == 0) {
+        PyObject *node = SLOT(held, cell_at[C_NODE]);
+        if (node != NULL && Py_TYPE(node) == Node) {
+            PyObject *shape = SLOT(node, node_at[N_SHAPE]);
+            return PyTuple_CheckExact(shape) && PyTuple_GET_SIZE(shape) != 0;
+        }
+    }
+    return 0;
+}
+
 static PyObject *
 quick_binary(int which, PyObject *left, PyObject *right)
 {
     if (enabled && binary_calls[which] != NULL) {
         forget_declined();
         if (small_limit != 0) {
-            PyObject *pair[2] = {left, right}, *values[2], *held[2];
-            int strict = 0;
-            PyObject *quick = numbers_now(which, -1, left, right);
-            if (quick != Miss) {
-                return quick;
-            }
-            int numbers = numbers_of(pair, 2, values, held, &strict);
-            if (numbers < 0) {
-                return NULL;
-            }
-            if (numbers) {
-                PyObject *value = number_quick(which, values[0], values[1]);
-                if (value == Miss) {
-                    value = NUMBER_BINARY[which](values[0], values[1]);
+            PyObject *pair[2] = {left, right};
+            if (!is_nonscalar_lazy(left) && !is_nonscalar_lazy(right)) {
+                PyObject *values[2], *held[2];
+                int strict = 0;
+                PyObject *quick = numbers_now(which, -1, left, right);
+                if (quick != Miss) {
+                    return quick;
                 }
-                Py_XDECREF(held[0]);
-                Py_XDECREF(held[1]);
-                return number_made(value, strict);
+                int numbers = numbers_of(pair, 2, values, held, &strict);
+                if (numbers < 0) {
+                    return NULL;
+                }
+                if (numbers) {
+                    PyObject *value = number_quick(which, values[0], values[1]);
+                    if (value == Miss) {
+                        value = NUMBER_BINARY[which](values[0], values[1]);
+                    }
+                    Py_XDECREF(held[0]);
+                    Py_XDECREF(held[1]);
+                    return number_made(value, strict);
+                }
             }
             PyObject *result = ufunc_now(binary_calls[which], pair, 2, 1);
             if (result != Miss) {
