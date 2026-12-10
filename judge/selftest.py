@@ -4,18 +4,19 @@ Each fixture kernel has a correct version and several deliberately broken
 variants. The selftest passes only if the correct versions pass and every
 broken variant is caught for the reason it was built to trigger.
 
-The fixtures are checked at the same time, one thread each, since every check
-waits on the subprocesses that build and run the kernel. One fixture's checks
-run one after another: each check rebuilds the fixture's naive reference and
-harness into the same files. The steps that build a fixture outside its
-thread, the timing buffers, NumPy's pool and the slow variant, run after the
-threads.
+Each fixture's correct version runs first, checking both the kernel and its
+naive reference and building the shared naive and harness libraries. As soon
+as a fixture's correct version finishes, its passing and broken variants run
+in parallel reusing those libraries and skipping the already-checked naive
+reference. When timing is enabled, the slow variant runs alone once all other
+checks have finished.
 """
 from __future__ import annotations
 
 import itertools
 import logging
-from concurrent.futures import ThreadPoolExecutor
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -31,7 +32,7 @@ from .cases import (DRAWN_SET_COUNT, EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, L
                     build_inputs, check_timed_classes, classes, fixed_cases, is_large_power, large_cases,
                     large_sizes, make, nan_pattern_classes, repeated_class, sizes, unprepared_cases,
                     unprepared_sizes)
-from .check import KERNEL, LINT, NAIVE, CheckResult, build_all, check
+from .check import KERNEL, LINT, NAIVE, Built, CheckResult, build_all, check
 from .draws import float_range, log_uniform_int
 from .render import render
 from .spec import (DEFAULT_SCALARS, EDGES_CLASS, FLOAT_DTYPES, NAN_NEGATIVE, NAN_PATTERNS, NAN_SIGNALLING,
@@ -347,28 +348,39 @@ def _describe_failure(result: CheckResult) -> str:
     return f"{f.category}: {f.message}"
 
 
-def _correct_outcome(name: str) -> Outcome:
-    """Check that the correct version of a fixture kernel passes."""
+def _correct_outcome(name: str) -> tuple[Outcome, Built | None]:
+    """Check that the correct version of a fixture kernel passes.
+
+    Args:
+        name: The fixture kernel.
+
+    Returns:
+        The outcome and the compiled artefacts (or None when the build failed),
+        so variants of the same fixture can reuse naive.dylib and harness.dylib.
+    """
     result = check(FIXTURES / name)
     if result.ok:
-        return Outcome(f"{name} (correct)", True, f"passed {result.cases:,} cases")
-    return Outcome(f"{name} (correct)", False,
-                   f"unexpectedly failed: {_describe_failure(result)} [{result.failure.case}]")
+        return Outcome(f"{name} (correct)", True, f"passed {result.cases:,} cases"), result.built
+    return (Outcome(f"{name} (correct)", False,
+                    f"unexpectedly failed: {_describe_failure(result)} [{result.failure.case}]"),
+            result.built)
 
 
-def _passing_outcome(name: str, variant: str) -> Outcome:
+def _passing_outcome(name: str, variant: str, shared: Built | None = None) -> Outcome:
     """Check that a variant that keeps to every rule passes.
 
     Args:
         name: The fixture kernel.
         variant: The variant, a file in the fixture's `<arch>/passing/` directory.
+        shared: Compiled artefacts from `_correct_outcome`, when available.
 
     Returns:
         Passed when `check` accepts the variant.
     """
     label = f"{name}/{variant} (passing)"
     asm = FIXTURES / name / ARCH / "passing" / f"{variant}.s"
-    result = check(FIXTURES / name, asm=asm, tag=f"passing-{variant}")
+    result = check(FIXTURES / name, asm=asm, tag=f"passing-{variant}",
+                   shared=shared, check_naive=shared is None)
     if result.ok:
         return Outcome(label, True, f"passed {result.cases:,} cases")
     return Outcome(label, False, f"unexpectedly failed: {_describe_failure(result)} [{result.failure.case}]")
@@ -455,10 +467,21 @@ def _c_stack_outcomes() -> list[Outcome]:
     return outcomes
 
 
-def _broken_outcome(name: str, variant: str, expected: str) -> Outcome:
-    """Check that a broken variant is rejected, and for the expected reason."""
+def _broken_outcome(name: str, variant: str, expected: str, shared: Built | None = None) -> Outcome:
+    """Check that a broken variant is rejected, and for the expected reason.
+
+    Args:
+        name: The fixture kernel.
+        variant: The broken variant's file stem.
+        expected: Failure category that must catch it.
+        shared: Compiled artefacts from `_correct_outcome`, when available.
+
+    Returns:
+        Passed when the variant fails with `expected`.
+    """
     label = f"{name}/{variant}"
-    result = check(FIXTURES / name, asm=_variant_path(name, variant), tag=f"broken-{variant}")
+    result = check(FIXTURES / name, asm=_variant_path(name, variant), tag=f"broken-{variant}",
+                   shared=shared, check_naive=shared is None)
     if result.ok:
         return Outcome(label, False, f"was NOT caught (expected: {expected})")
     caught_correctly = result.failure.category == expected and result.failure.who == KERNEL
@@ -474,12 +497,13 @@ def _broken_outcome(name: str, variant: str, expected: str) -> Outcome:
     return Outcome(label, False, f"caught as {_describe_failure(result)}, expected {expected}")
 
 
-def _drawn_sets_outcomes(name: str, variant: str) -> list[Outcome]:
+def _drawn_sets_outcomes(name: str, variant: str, shared: Built | None = None) -> list[Outcome]:
     """Check that a variant wrong only outside the listed scalar sets is caught in a drawn one, and reruns.
 
     Args:
         name: The fixture kernel, whose spec has `draw_scalars`.
         variant: A broken variant that is right for every listed scalar set.
+        shared: Compiled artefacts from `_correct_outcome`, when available.
 
     Returns:
         Two outcomes: whether the check caught the variant as a wrong
@@ -488,7 +512,7 @@ def _drawn_sets_outcomes(name: str, variant: str) -> list[Outcome]:
     """
     label = f"{name}/{variant}"
     asm, tag = _variant_path(name, variant), f"broken-{variant}"
-    result = check(FIXTURES / name, asm=asm, tag=tag)
+    result = check(FIXTURES / name, asm=asm, tag=tag, shared=shared, check_naive=shared is None)
     if result.ok:
         return [Outcome(label, False, f"was NOT caught (expected: {WRONG_RESULT} in a drawn scalar set)"),
                 Outcome(f"{label} (--case)", False, "nothing to rerun")]
@@ -497,7 +521,8 @@ def _drawn_sets_outcomes(name: str, variant: str) -> list[Outcome]:
     caught = f.category == WRONG_RESULT and f.who == KERNEL and drawn
     first = Outcome(label, caught, f"caught as {_describe_failure(result)} [{f.case}]" if caught
                     else f"caught as {_describe_failure(result)} [{f.case}], expected {WRONG_RESULT} in a drawn set")
-    again = check(FIXTURES / name, asm=asm, tag=tag, case=f.case).failure
+    again = check(FIXTURES / name, asm=asm, tag=tag, case=f.case,
+                  shared=shared, check_naive=shared is None).failure
     same = again is not None and (again.category, again.message, again.details, again.case) == (
         f.category, f.message, f.details, f.case)
     rerun = Outcome(f"{label} (--case)", same, "the drawn case fails again, identically" if same
@@ -505,11 +530,19 @@ def _drawn_sets_outcomes(name: str, variant: str) -> list[Outcome]:
     return [first, rerun]
 
 
-def _slow_outcomes(speed: bool) -> Iterator[Outcome]:
-    """Check the slow variant: it must pass correctness, then be reported as slower."""
+def _slow_outcomes(speed: bool, shared: Built | None = None) -> Iterator[Outcome]:
+    """Check the slow variant: it must pass correctness, then be reported as slower.
+
+    Args:
+        speed: Whether to time the variant against naive C as well.
+        shared: Compiled artefacts from `_correct_outcome`, when available.
+
+    Yields:
+        The correctness outcome, and the timing outcome when `speed` is True.
+    """
     label = f"{SLOW_KERNEL}/{SLOW_VARIANT}"
     result = check(FIXTURES / SLOW_KERNEL, asm=_variant_path(SLOW_KERNEL, SLOW_VARIANT),
-                   tag=f"broken-{SLOW_VARIANT}")
+                   tag=f"broken-{SLOW_VARIANT}", shared=shared, check_naive=shared is None)
     if not result.ok:
         yield Outcome(f"{label} (correctness)", False,
                       f"unexpectedly failed: {_describe_failure(result)}")
@@ -532,11 +565,12 @@ def _slow_outcomes(speed: bool) -> Iterator[Outcome]:
                   f"[{overall['lo']:.2f} – {overall['hi']:.2f}]")
 
 
-def _misplaced(placement: str) -> list[str]:
+def _misplaced(placement: str, shared: Built | None = None) -> list[str]:
     """Find timing outputs that are not where the judge says it puts them.
 
     Args:
         placement: P.APART or P.CLOSE.
+        shared: Compiled artefacts of `PLACEMENT_KERNEL`, when available.
 
     Returns:
         One description per output buffer of the placement fixture that is
@@ -544,7 +578,7 @@ def _misplaced(placement: str) -> list[str]:
         P.CLOSE, not P.CLOSE_BYTES after the input it is placed against.
         Empty when every buffer is in place.
     """
-    built, _failure, k = build_all(FIXTURES / PLACEMENT_KERNEL)
+    built, k = (shared, shared.k) if shared is not None else build_all(FIXTURES / PLACEMENT_KERNEL)[::2]
     harness = B.Harness(k, built.harness)
     naive, _naive_lib = B.function_address(built.naive, k.name)
     found = []
@@ -566,17 +600,27 @@ def _misplaced(placement: str) -> list[str]:
     return found
 
 
-def _placement_outcomes() -> Iterator[Outcome]:
-    """Check that timing outputs sit where the judge says, in both placements."""
+def _placement_outcomes(shared: Built | None = None) -> Iterator[Outcome]:
+    """Check that timing outputs sit where the judge says, in both placements.
+
+    Args:
+        shared: Compiled artefacts of `PLACEMENT_KERNEL`, when available.
+
+    Yields:
+        One outcome per placement mode.
+    """
     wanted = {P.APART: "every output is clear of its inputs",
               P.CLOSE: f"every output is {P.CLOSE_BYTES} bytes behind its input"}
     for placement, description in wanted.items():
-        found = _misplaced(placement)
+        found = _misplaced(placement, shared)
         yield Outcome(f"timing buffers ({placement})", not found, found[0] if found else description)
 
 
-def _numpy_pool_flaws() -> list[str]:
+def _numpy_pool_flaws(shared: Built | None = None) -> list[str]:
     """Find where NumPy's pool of a spec with `numpy_branches` is not what the judge says.
+
+    Args:
+        shared: Compiled artefacts of `PLACEMENT_KERNEL`, when available.
 
     Returns:
         One description per flaw: the native contenders' pool differs from
@@ -585,7 +629,7 @@ def _numpy_pool_flaws() -> list[str]:
         holds an input twice; or a spec without `numpy_branches` gives NumPy
         a pool other than the native one. Empty when there is none.
     """
-    built, _failure, plain = build_all(FIXTURES / PLACEMENT_KERNEL)
+    built, plain = (shared, shared.k) if shared is not None else build_all(FIXTURES / PLACEMENT_KERNEL)[::2]
     branchy = replace(plain, numpy_branches=True)
     harness = B.Harness(plain, built.harness)
     naive, _naive_lib = B.function_address(built.naive, plain.name)
@@ -613,9 +657,16 @@ def _numpy_pool_flaws() -> list[str]:
     return found
 
 
-def _numpy_pool_outcomes() -> Iterator[Outcome]:
-    """Check that a spec with `numpy_branches` times NumPy on fresh inputs and the kernel as before."""
-    found = _numpy_pool_flaws()
+def _numpy_pool_outcomes(shared: Built | None = None) -> Iterator[Outcome]:
+    """Check that a spec with `numpy_branches` times NumPy on fresh inputs and the kernel as before.
+
+    Args:
+        shared: Compiled artefacts of `PLACEMENT_KERNEL`, when available.
+
+    Yields:
+        A single outcome summarising any pool flaws.
+    """
+    found = _numpy_pool_flaws(shared)
     yield Outcome("numpy_branches (pools)", not found,
                   found[0] if found else "NumPy goes round fresh inputs that begin with the kernel's pool, "
                   "which is unchanged")
@@ -1312,55 +1363,87 @@ def _one(step: Callable[..., Outcome], *args) -> list[Outcome]:
     return [step(*args)]
 
 
-def _slow(timed: bool) -> list[Outcome]:
+def _slow(timed: bool, shared: Built | None = None) -> list[Outcome]:
     """Run the slow variant's step.
 
     Args:
         timed: Whether it is timed as well as checked.
+        shared: Compiled artefacts of `SLOW_KERNEL`, when available.
 
     Returns:
         Its outcomes: the check, and the timing when `timed`.
     """
-    return list(_slow_outcomes(timed))
+    return list(_slow_outcomes(timed, shared))
 
 
-def _fixture_steps(name: str, variants: dict[str, str]) -> list[Callable[[], list[Outcome]]]:
-    """List the checks of one fixture kernel, in the order they run.
+def _variant_steps(name: str, variants: dict[str, str],
+                   shared: Built | None) -> list[Callable[[], list[Outcome]]]:
+    """List the variant checks of one fixture kernel, reusing its shared build.
 
     Args:
         name: The fixture kernel.
         variants: Its broken variants -> the failure category that must catch each.
+        shared: Compiled artefacts from `_correct_outcome`, when available.
 
     Returns:
-        One function per check, each returning its outcomes: the correct
-        version first, then the variants that must pass, then every broken
-        variant.
+        One function per variant check, each returning its outcomes: the
+        passing variants, then every broken variant, then any fixture-specific
+        follow-up checks.
     """
-    return ([partial(_one, _correct_outcome, name)]
-            + [partial(_one, _passing_outcome, name, variant) for variant in PASSING.get(name, [])]
-            + [partial(_one, _broken_outcome, name, variant, expected) for variant, expected in variants.items()])
+    steps = ([partial(_one, _passing_outcome, name, variant, shared) for variant in PASSING.get(name, [])]
+             + [partial(_one, _broken_outcome, name, variant, expected, shared)
+                for variant, expected in variants.items()])
+    if name == DRAWN_SETS_KERNEL:
+        steps.append(partial(_drawn_sets_outcomes, DRAWN_SETS_KERNEL, DRAWN_SETS_VARIANT, shared))
+    if name == C_STACK_KERNEL:
+        steps.append(_c_stack_outcomes)
+    return steps
 
 
-def _run_steps(steps: list[Callable[[], list[Outcome]]]) -> list[list[Outcome]]:
-    """Run steps one after another, in one thread.
+def _run_steps(steps: list[Callable[[], list[Outcome]]]) -> list[Outcome]:
+    """Run steps one after another, returning their flattened outcomes.
 
     Args:
         steps: Functions that each return a list of outcomes.
 
     Returns:
-        Each step's outcomes, in the order of the steps.
+        All outcomes in step order.
     """
-    return [step() for step in steps]
+    return [outcome for step in steps for outcome in step()]
+
+
+def _placement_list(shared: Built | None = None) -> list[Outcome]:
+    """Return the timing-buffer placement outcomes as a list.
+
+    Args:
+        shared: Compiled artefacts of `PLACEMENT_KERNEL`, when available.
+
+    Returns:
+        The placement outcomes.
+    """
+    return list(_placement_outcomes(shared))
+
+
+def _numpy_pool_list(shared: Built | None = None) -> list[Outcome]:
+    """Return the `numpy_branches` pool outcomes as a list.
+
+    Args:
+        shared: Compiled artefacts of `PLACEMENT_KERNEL`, when available.
+
+    Returns:
+        The pool outcomes.
+    """
+    return list(_numpy_pool_outcomes(shared))
 
 
 def _outcomes(speed: bool) -> list[Outcome]:
     """Run every selftest step and return the outcomes, in the order they are reported.
 
-    The fixtures' checks run in threads, one per fixture. The steps that build
-    nothing run in this thread meanwhile. The three that build a fixture's
-    libraries outside its thread, the timing buffers, NumPy's pool and the
-    slow variant, run once every thread has finished, so that no two builds of one fixture
-    overlap and nothing else runs while the slow variant is timed.
+    Each fixture's correct version runs first in parallel while the unbuilt
+    checks run on the main thread. As soon as a fixture's correct version
+    finishes, its variants (and, when `speed` is False, the slow variant) are
+    submitted to the same pool reusing its naive reference and harness. When
+    `speed` is True, the slow variant runs alone once every thread finishes.
 
     Args:
         speed: Whether the slow variant is timed as well as checked.
@@ -1369,22 +1452,50 @@ def _outcomes(speed: bool) -> list[Outcome]:
         The fixtures' outcomes in the order of EXPECT, then the checks of the
         spec format, the timing buffers and NumPy's pool, then the slow variant.
     """
-    groups = [_fixture_steps(name, variants) for name, variants in _expected().items()]
-    # The drawn-set variant runs in its fixture's thread, after the others.
-    groups[list(_expected()).index(DRAWN_SETS_KERNEL)].append(
-        partial(_drawn_sets_outcomes, DRAWN_SETS_KERNEL, DRAWN_SETS_VARIANT))
-    # The C fixture compiled without its probe, and the kernels that ship as
-    # C, run in that fixture's thread, after its check.
-    groups[list(_expected()).index(C_STACK_KERNEL)].append(_c_stack_outcomes)
-    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-        futures = [pool.submit(_run_steps, steps) for steps in groups]
+    expected = _expected()
+    workers = max(len(expected), os.cpu_count() or 1)
+    correct_outcomes: dict[str, Outcome] = {}
+    variant_futures: dict[str, list] = {}
+    built_by_name: dict[str, Built | None] = {}
+    slow_future = None
+    placement_future = None
+    numpy_pool_future = None
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        correct_futures = {pool.submit(_correct_outcome, name): name for name in expected}
         # Neither builds a library: they read specs and make inputs.
-        unbuilt = [*_drawn_outcomes(), *_unprepared_outcomes(), *_times_outcomes(), *_exact_sum_outcomes(), *_nan_pattern_outcomes(),
-                   *_edges_outcomes(), *_draw_format_outcomes(), *_large_classes_outcomes(),
-                   *_timed_classes_outcomes(), *_set_distributions_outcomes(), *_stack_outcomes(),
-                   *_listing_outcomes()]
-        fixtures = [outcome for future in futures for step in future.result() for outcome in step]
-    return fixtures + unbuilt + list(_placement_outcomes()) + list(_numpy_pool_outcomes()) + _slow(speed)
+        unbuilt = [*_drawn_outcomes(), *_unprepared_outcomes(), *_times_outcomes(), *_exact_sum_outcomes(),
+                   *_nan_pattern_outcomes(), *_edges_outcomes(), *_draw_format_outcomes(),
+                   *_large_classes_outcomes(), *_timed_classes_outcomes(), *_set_distributions_outcomes(),
+                   *_stack_outcomes(), *_listing_outcomes()]
+        for future in as_completed(correct_futures):
+            name = correct_futures[future]
+            outcome, shared = future.result()
+            correct_outcomes[name] = outcome
+            built_by_name[name] = shared
+            steps = _variant_steps(name, expected[name], shared)
+            if shared is not None:
+                variant_futures[name] = [pool.submit(step) for step in steps]
+            else:
+                # Without a shared build each variant rebuilds naive/harness into
+                # the same files, so keep them sequential.
+                variant_futures[name] = [pool.submit(_run_steps, steps)]
+            if name == PLACEMENT_KERNEL:
+                placement_future = pool.submit(_placement_list, shared)
+                numpy_pool_future = pool.submit(_numpy_pool_list, shared)
+            if name == SLOW_KERNEL and not speed:
+                slow_future = pool.submit(_slow, False, shared)
+        fixtures = [
+            outcome
+            for name in expected
+            for outcome in [correct_outcomes[name],
+                            *(o for fut in variant_futures[name] for o in fut.result())]
+        ]
+        placement = placement_future.result() if placement_future else _placement_list()
+        numpy_pool = numpy_pool_future.result() if numpy_pool_future else _numpy_pool_list()
+        slow = slow_future.result() if slow_future is not None else None
+    if slow is None:
+        slow = _slow(speed, built_by_name.get(SLOW_KERNEL))
+    return fixtures + unbuilt + placement + numpy_pool + slow
 
 
 def selftest(speed: bool = True) -> bool:

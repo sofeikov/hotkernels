@@ -169,7 +169,7 @@ def describe(value: object) -> tuple:
     return ("object", type(value).__name__, repr(value))
 
 
-def capture(case: Case, arguments: tuple | None = None) -> Outcome:
+def capture(case: Case, arguments: tuple | None = None, guarded: bool = False) -> Outcome:
     """Run one case and record everything observable about it.
 
     Args:
@@ -178,17 +178,28 @@ def capture(case: Case, arguments: tuple | None = None) -> Outcome:
             None to build them here. Building them first lets a caller read
             the counters after the arguments exist and before the call: the
             ufunc lane counts the ufunc calls that build them.
+        guarded: Whether to enable the loaded guard-page allocator around
+            `case.make()` and `case.call()`, leaving `describe()` on NumPy's
+            default allocator.
 
     Returns:
         The outcome, with the raw result kept when the case has a tolerance.
     """
     if arguments is None:
-        arguments = case.make()
+        if guarded:
+            with G.active():
+                arguments = case.make()
+        else:
+            arguments = case.make()
     raw = None
     with warnings.catch_warnings(record=True) as issued:
         warnings.simplefilter("always")
         try:
-            raw = case.call(*arguments)
+            if guarded:
+                with G.active():
+                    raw = case.call(*arguments)
+            else:
+                raw = case.call(*arguments)
             ending = (RETURNED, describe(raw))
         except Exception as error:  # Any exception is a result to compare.
             ending = (RAISED, type(error).__name__, str(error))
@@ -318,7 +329,49 @@ def summary_name(operation: str, inexact: bool) -> str:
     return f"{operation} (inexact)" if inexact else operation
 
 
-def run_operation(operation: str, cases: Iterable[Case], inexact: bool, keep: Callable[[Case], bool]) -> Summary:
+def _run_memory_only(operation: str, selected: list[Case], inexact: bool) -> Summary:
+    """Run one operation's cases with hotkernels installed, checking only crashes and dispatch.
+
+    Used by guard-page and sanitizer runs where another job already verifies
+    result equivalence against plain NumPy on the same platform. Skips the
+    plain-NumPy reference call and result hashing while still checking that the
+    expected kernel took each call.
+
+    Args:
+        operation: Operation name.
+        selected: Cases already filtered.
+        inexact: Whether to install the kernels that are not bit-identical.
+
+    Returns:
+        The summary. hotkernels is left uninstalled.
+    """
+    hotkernels.install(inexact=inexact)
+    binding = importlib.import_module(BINDING_MODULE)
+    own_kernels = operation_kernels(operation)
+    failures, taken = [], 0
+    try:
+        for case in selected:
+            with G.active():
+                arguments = case.make()
+                before = binding.counters()[0]
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    try:
+                        case.call(*arguments)
+                    except Exception:  # Negative cases intentionally raise.
+                        pass
+                after = binding.counters()[0]
+            taken += any(after[kernel] > before[kernel] for kernel in own_kernels)
+            failure = _expectation_failure(case, own_kernels, before, after)
+            if failure:
+                failures.append(failure)
+    finally:
+        hotkernels.uninstall()
+    return Summary(summary_name(operation, inexact), len(selected), taken, tuple(failures))
+
+
+def run_operation(operation: str, cases: Iterable[Case], inexact: bool, keep: Callable[[Case], bool],
+                  memory_only: bool = False) -> Summary:
     """Run one operation's cases on plain NumPy, then with hotkernels installed.
 
     Args:
@@ -326,12 +379,16 @@ def run_operation(operation: str, cases: Iterable[Case], inexact: bool, keep: Ca
         cases: The cases.
         inexact: Whether to install the kernels that are not bit-identical.
         keep: Says which cases to run.
+        memory_only: When True, skip the plain-NumPy pass and result hashing,
+            exercising hotkernels for memory safety and dispatch counts only.
 
     Returns:
         The summary. hotkernels is left uninstalled.
     """
     selected = [case for case in cases if keep(case)]
     hotkernels.uninstall()
+    if memory_only:
+        return _run_memory_only(operation, selected, inexact)
     expected = [capture(case) for case in selected]
     hotkernels.install(inexact=inexact)
     binding = importlib.import_module(BINDING_MODULE)
@@ -339,9 +396,10 @@ def run_operation(operation: str, cases: Iterable[Case], inexact: bool, keep: Ca
     failures, taken = [], 0
     try:
         for case, want in zip(selected, expected):
-            arguments = case.make()
+            with G.active():
+                arguments = case.make()
             before = binding.counters()[0]
-            got = capture(case, arguments)
+            got = capture(case, arguments, guarded=True)
             after = binding.counters()[0]
             taken += any(after[kernel] > before[kernel] for kernel in own_kernels)
             failure = _disagreement(case, want, got) or _expectation_failure(case, own_kernels, before, after)
@@ -593,7 +651,58 @@ def installation_checks() -> Summary:
     return Summary(INSTALLATION, len(checks), 0, failures)
 
 
-def run(operations: dict, inexact_operations: dict, keep: Callable[[Case], bool]) -> Iterator[Summary]:
+# Separator between index and total in a `--shard` argument such as "1/3".
+SHARD_SEPARATOR = "/"
+
+
+def parse_shard(spec: str) -> tuple[int, int]:
+    """Parse a 1-based shard specification of the form `INDEX/TOTAL`.
+
+    Args:
+        spec: Text such as `"1/3"`.
+
+    Returns:
+        `(index, total)` where `1 <= index <= total`.
+
+    Raises:
+        ValueError: `spec` is not two positive integers separated by `/`, or
+            `index` exceeds `total`.
+    """
+    parts = spec.split(SHARD_SEPARATOR)
+    if len(parts) != 2 or not all(part.isdigit() for part in parts):
+        raise ValueError(f"expected INDEX/TOTAL, got {spec!r}")
+    index, total = int(parts[0]), int(parts[1])
+    if total < 1 or index < 1 or index > total:
+        raise ValueError(f"shard index must be between 1 and total (>= 1), got {spec!r}")
+    return index, total
+
+
+def _select_tasks(work: list[tuple[str, bool]],
+                  shard: tuple[int, int] | None) -> list[tuple[str, bool, int]]:
+    """Return the `(operation, inexact, block)` slices assigned to this shard.
+
+    Blocks are interleaved across operations before slicing so every shard gets
+    a balanced mix of large and small operations, and the union of shards
+    `1/N .. N/N` covers every block exactly once.
+
+    Args:
+        work: Ordered `(operation, inexact)` pairs.
+        shard: Optional 1-based `(index, total)` slice.
+
+    Returns:
+        Ordered `(operation, inexact, block)` tuples to execute.
+    """
+    tasks = [(operation, inexact, block)
+             for block in range(SHARDS_PER_OPERATION)
+             for operation, inexact in work]
+    if shard is None:
+        return tasks
+    index, total = shard
+    return tasks[index - 1::total]
+
+
+def run(operations: dict, inexact_operations: dict, keep: Callable[[Case], bool],
+        memory_only: bool = False, shard: tuple[int, int] | None = None) -> Iterator[Summary]:
     """Run every operation, the exact kernels first.
 
     Args:
@@ -601,15 +710,33 @@ def run(operations: dict, inexact_operations: dict, keep: Callable[[Case], bool]
             a plain install().
         inexact_operations: The same for cases run under install(inexact=True).
         keep: Says which cases to run.
+        memory_only: When True, skip the plain-NumPy pass and result hashing.
+        shard: Optional 1-based `(index, total)` slice of the work.
 
     Yields:
         One summary per operation that had at least one case to run.
     """
-    for inexact, table in ((False, operations), (True, inexact_operations)):
-        for operation, make_cases in table.items():
-            summary = run_operation(operation, make_cases(), inexact, keep)
-            if summary.cases:
-                yield summary
+    if shard is None:
+        for inexact, table in ((False, operations), (True, inexact_operations)):
+            for operation, make_cases in table.items():
+                summary = run_operation(operation, make_cases(), inexact, keep, memory_only=memory_only)
+                if summary.cases:
+                    yield summary
+        return
+    work = [(operation, inexact) for inexact, table in ((False, operations), (True, inexact_operations))
+            for operation in table]
+    by_op: dict[tuple[str, bool], list[int]] = {}
+    for operation, inexact, block in _select_tasks(work, shard):
+        by_op.setdefault((operation, inexact), []).append(block)
+    for operation, inexact in work:
+        blocks = by_op.get((operation, inexact))
+        if not blocks:
+            continue
+        parts = [run_shard(operation, inexact, block, SHARDS_PER_OPERATION, keep, memory_only=memory_only)
+                 for block in sorted(blocks)]
+        summary = _merge(parts)
+        if summary.cases:
+            yield summary
 
 
 @functools.cache
@@ -637,7 +764,8 @@ def _every_case(case: Case) -> bool:
     return True
 
 
-def run_shard(operation: str, inexact: bool, shard: int, shards: int, keep: CaseFilter) -> Summary:
+def run_shard(operation: str, inexact: bool, shard: int, shards: int, keep: CaseFilter,
+              memory_only: bool = False) -> Summary:
     """Run one share of an operation's cases, in a worker process.
 
     The cases the filter keeps are split into `shards` contiguous blocks of
@@ -650,13 +778,14 @@ def run_shard(operation: str, inexact: bool, shard: int, shards: int, keep: Case
         shard: Which block to run, from 0 to `shards` - 1.
         shards: How many blocks the cases are split into.
         keep: Says which cases to run.
+        memory_only: When True, skip the plain-NumPy pass and result hashing.
 
     Returns:
         The summary of this block alone. hotkernels is left uninstalled.
     """
     kept = [case for case in _operation_cases(operation, inexact) if keep(case)]
     start, stop = len(kept) * shard // shards, len(kept) * (shard + 1) // shards
-    return run_operation(operation, kept[start:stop], inexact, _every_case)
+    return run_operation(operation, kept[start:stop], inexact, _every_case, memory_only=memory_only)
 
 
 def _merge(parts: list[Summary]) -> Summary:
@@ -673,7 +802,8 @@ def _merge(parts: list[Summary]) -> Summary:
 
 
 def run_parallel(operations: dict, inexact_operations: dict, keep: CaseFilter, jobs: int,
-                 guard_pages: Path | None = None) -> Iterator[Summary]:
+                 guard_pages: Path | None = None, memory_only: bool = False,
+                 shard: tuple[int, int] | None = None) -> Iterator[Summary]:
     """Run every operation in worker processes, each split into shares.
 
     Each share installs and uninstalls hotkernels in its own process, as
@@ -687,7 +817,10 @@ def run_parallel(operations: dict, inexact_operations: dict, keep: CaseFilter, j
         keep: Says which cases to run.
         jobs: Number of worker processes, at least 1.
         guard_pages: The guard-page allocator's module (guard_pages.build), which
-            each worker installs before it runs a case; None for NumPy's own.
+            each worker loads and enables around hotkernels calls; None for
+            NumPy's own.
+        memory_only: When True, skip the plain-NumPy pass and result hashing.
+        shard: Optional 1-based `(index, total)` slice of the work.
 
     Yields:
         One summary per operation that had at least one case to run, in the
@@ -698,22 +831,31 @@ def run_parallel(operations: dict, inexact_operations: dict, keep: CaseFilter, j
     """
     work = [(operation, inexact) for inexact, table in ((False, operations), (True, inexact_operations))
             for operation in table]
-    parts: dict[tuple[str, bool], list[Summary | None]] = {key: [None] * SHARDS_PER_OPERATION for key in work}
+    tasks = _select_tasks(work, shard)
+    expected_blocks: dict[tuple[str, bool], list[int]] = {}
+    for operation, inexact, block in tasks:
+        expected_blocks.setdefault((operation, inexact), []).append(block)
+    done_blocks: dict[tuple[str, bool], dict[int, Summary]] = {key: {} for key in expected_blocks}
     context = multiprocessing.get_context(START_METHOD)
-    initializer, initargs = (G.install, (guard_pages,)) if guard_pages is not None else (None, ())
+    initializer, initargs = (G.load, (guard_pages,)) if guard_pages is not None else (None, ())
     with ProcessPoolExecutor(max_workers=jobs, mp_context=context, initializer=initializer,
                              initargs=initargs) as pool:
         # Every operation's first share before any operation's second, so the
         # operations finish in a spread and the progress lines come steadily.
-        futures = {pool.submit(run_shard, operation, inexact, shard, SHARDS_PER_OPERATION, keep): (operation, inexact, shard)
-                   for shard in range(SHARDS_PER_OPERATION) for operation, inexact in work}
+        futures = {
+            pool.submit(run_shard, operation, inexact, block, SHARDS_PER_OPERATION, keep, memory_only):
+                (operation, inexact, block)
+            for operation, inexact, block in tasks
+        }
         try:
             for future in as_completed(futures):
-                operation, inexact, shard = futures[future]
-                done = parts[(operation, inexact)]
-                done[shard] = future.result()
-                if all(part is not None for part in done):
-                    summary = _merge(done)
+                operation, inexact, block = futures[future]
+                key = (operation, inexact)
+                done = done_blocks[key]
+                done[block] = future.result()
+                blocks = expected_blocks[key]
+                if len(done) == len(blocks):
+                    summary = _merge([done[b] for b in sorted(blocks)])
                     if summary.cases:
                         yield summary
         except BrokenProcessPool as error:

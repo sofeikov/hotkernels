@@ -126,8 +126,10 @@ static PyDataMem_Handler handler = {
 };
 
 // install(): make the guard-page allocator NumPy's data allocator in the
-// calling thread's context, which is every array the thread makes from now
-// on. Arrays keep the handler that made them, so it is never removed.
+// calling thread's context and return the previous handler capsule so the
+// caller can restore it with restore(). Arrays keep the handler that made
+// them, so restoring the default allocator leaves already-allocated arrays
+// guarded and freed through guard_free.
 static PyObject *install(PyObject *self, PyObject *args) {
     (void)self;
     (void)args;
@@ -139,12 +141,24 @@ static PyObject *install(PyObject *self, PyObject *args) {
     PyObject *old = PyDataMem_SetHandler(capsule);
     Py_DECREF(capsule);
     if (old == NULL) return NULL;
-    Py_DECREF(old);
+    return old;
+}
+
+// restore(previous): reinstall the handler capsule returned by install()
+// (or None for NumPy's default allocator) in the calling thread's context.
+static PyObject *restore(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *previous = NULL;
+    if (!PyArg_ParseTuple(args, "O", &previous)) return NULL;
+    PyObject *replaced = PyDataMem_SetHandler(previous == Py_None ? NULL : previous);
+    if (replaced == NULL) return NULL;
+    Py_DECREF(replaced);
     Py_RETURN_NONE;
 }
 
 static PyMethodDef methods[] = {
-    {"install", install, METH_NOARGS, "Make the guard-page allocator NumPy's data allocator."},
+    {"install", install, METH_NOARGS, "Make the guard-page allocator NumPy's data allocator and return the previous one."},
+    {"restore", restore, METH_VARARGS, "Restore the NumPy data allocator returned by install()."},
     {NULL, NULL, 0, NULL},
 };
 

@@ -55,10 +55,11 @@ codebases = [
     "salib>=1.5",
     "setuptools<81",
 ]
-# What `uv run delivery numpy-tests` needs to run NumPy's own test suite.
+# What `uv run delivery numpy-tests` and `pytest tests` need.
 dev = [
     "hypothesis>=6.100",
     "pytest>=8.0",
+    "pytest-xdist>=3.6",
 ]
 # What `uv run --group workloads delivery workloads` needs: the libraries whose
 # functions are timed as workloads. Pinned by uv.lock; updated by hand.

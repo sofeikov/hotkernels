@@ -28,6 +28,7 @@ jobs:
     outputs:
       tests: ${{ steps.scope.outputs.tests }}
       numpy_range: ${{ steps.scope.outputs.numpy_range }}
+      judge_kernels: ${{ steps.scope.outputs.judge_kernels }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,6 +72,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - run: uv run delivery copies
 
   # The maintainer's Mac when it is online, a hosted macOS runner otherwise.
@@ -83,12 +86,14 @@ jobs:
     if: needs.scope.outputs.tests == 'true'
     runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
     env:
-      # Worker processes of `delivery check`. Six runners share the
-      # maintainer's Mac and its ten cores; a hosted macOS runner has three.
+      # Worker processes on macOS. Six runners share the maintainer's Mac and
+      # its ten cores; a hosted macOS runner has three.
       DELIVERY_JOBS: 3
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
       # Shared runners are too noisy to time anything, so the speed fixture is skipped.
       - run: uv run judge selftest --no-speed
       # The laws of the lazy layer's fusion, on this architecture. `pytest tests`
@@ -96,31 +101,51 @@ jobs:
       # alone: that the operands of np.maximum and of np.minimum may change
       # places. Builds the fused kernels and the layer's C core. See
       # docs/lazy-laws-design.md.
-      - run: uv run --group dev pytest tests/test_lazy_laws.py
-      # The one kernel whose reference C differs by architecture: NumPy's ARM64
-      # build fuses the last multiply and add of np.interp and its x86-64 build
-      # does not. Checked on each platform, reference and assembly, against the
-      # NumPy of that platform. `--unlocked` because CI checks what the pull
-      # request holds, a changed reference included; the lock is for kernel runs.
-      - run: uv run judge check interp_f64 --unlocked
-      # The same for the nanstd kernels, whose references fuse their square
-      # and add on ARM64 and not on x86-64, as bottleneck's builds do. Their
-      # oracle is the bottleneck installed on the platform.
-      - run: uv run judge check nanstd_cols_f64 --unlocked
-      - run: uv run judge check nanstd_rows_f64 --unlocked
-      - run: uv run judge check nanstd_all_f64 --unlocked
+      - run: uv run --group dev pytest -n "$DELIVERY_JOBS" tests/test_lazy_laws.py
+      # Kernels whose reference C differs by architecture (interp_f64 against
+      # NumPy's ARM64 FMA build; nanstd_*_f64 against bottleneck's ARM64 build).
+      # Kept in `judge` rather than fanned out across extra macOS jobs so the
+      # self-hosted 10-core Mac stays uncontended alongside `delivery` and
+      # `numpy-range`. Skipped on pull requests that touch none of them.
+      # `--unlocked` because CI checks what the pull request holds, a changed
+      # reference included; the lock is for kernel runs.
+      - name: judge check per-architecture kernels
+        if: github.event_name != 'pull_request' || needs.scope.outputs.judge_kernels == 'true'
+        run: |
+          for kernel in interp_f64 nanstd_cols_f64 nanstd_rows_f64 nanstd_all_f64; do
+            uv run --no-sync judge check "$kernel" --unlocked
+          done
+
+  # Every hooked NumPy call and NumPy's own test suite on ARM64 macOS, on the
+  # NumPy in uv.lock. Runs alongside `judge` and `numpy-range`.
+  delivery:
+    needs: [runner, scope]
+    if: needs.scope.outputs.tests == 'true'
+    runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
+    env:
+      # Worker processes of `delivery check`. Six runners share the
+      # maintainer's Mac and its ten cores; a hosted macOS runner has three.
+      DELIVERY_JOBS: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
       # Every hooked NumPy call, with and without hotkernels installed, on the
       # NumPy in uv.lock.
       - run: uv run delivery check --jobs "$DELIVERY_JOBS"
       # NumPy's own test suite, with and without hotkernels installed; a test
       # whose outcome differs is run again before it fails the job. The two
       # runs are made at the same time. See docs/numpy-tests-ci-design.md.
-      - run: uv run delivery numpy-tests
+      - run: uv run --no-sync delivery numpy-tests
 
   # The same check at both ends of the NumPy range hotkernels claims: exactly
   # the floor of `numpy` in hotkernels/pyproject.toml, and the newest release
   # on PyPI. hotkernels is built against the newest NumPy in both, as a wheel
   # is, so the first step also shows that such a build runs on the oldest.
+  # Kept as one macOS job so `judge`, `delivery`, and `numpy-range` use three
+  # macOS slots total (leaving room on both the 10-core self-hosted Mac and
+  # GitHub's 5-runner hosted macOS cap for `release.yml`).
   numpy-range:
     needs: [runner, scope]
     # Every run on main that is not documentation; on a pull request, only
@@ -129,11 +154,13 @@ jobs:
     runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
     env:
       VERSIONS: 'import sys, numpy; print(f"Python {sys.version.split()[0]}, NumPy {numpy.__version__}")'
-      # As in the judge job.
+      # As in the delivery job.
       DELIVERY_JOBS: 3
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
       # `--with` lays the old NumPy over the locked one when the check runs.
       # Python 3.13 is the newest that NumPy 2.3.0 has wheels for, so it is the
       # last to lose a newer NumPy to build against.
@@ -149,9 +176,7 @@ jobs:
           uv run --python 3.14 --upgrade-package numpy python -c "$VERSIONS"
           uv run --python 3.14 --upgrade-package numpy delivery check --jobs "$DELIVERY_JOBS"
 
-  # The judge and the package on their second platform. The hosted runners'
-  # processors have the x86-64-v3 instruction sets the kernels need; if one
-  # did not, install() would do nothing and the delivery check would say so.
+  # The judge selftest and Python test suite on Linux x86-64.
   judge-linux:
     needs: scope
     if: needs.scope.outputs.tests == 'true'
@@ -159,45 +184,111 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - run: uv run judge selftest --no-speed
-      # As in the macOS job: the reference of interp_f64 differs by architecture.
-      - run: uv run judge check interp_f64 --unlocked
-      # As in the macOS job: the nanstd kernels against this platform's bottleneck.
-      - run: uv run judge check nanstd_cols_f64 --unlocked
-      - run: uv run judge check nanstd_rows_f64 --unlocked
-      - run: uv run judge check nanstd_all_f64 --unlocked
-      # Every hooked NumPy call, with and without hotkernels installed, on the
-      # NumPy in uv.lock, with the x86-64 kernels.
-      - run: uv run delivery check
-      # NumPy's own test suite, both ways, as in the macOS job.
-      - run: uv run delivery numpy-tests
       # The tests of the delivery tool's own code: the sizes and records of
       # `delivery apps`, the parsing of the Linux profile, and `delivery
       # copies` with each copy broken in turn. And the tests of the self-test
       # install() runs. They time nothing.
-      - run: uv run --group dev pytest tests
+      - run: uv run --group dev pytest -n auto tests
       # The lazy layer's tests again with its one law that is built and switched
       # off, an intermediate read twice computed inside the expression that
       # reads it, switched on: code nothing runs stops being right unseen. See
       # "The seven, tried" in docs/lazy-laws-design.md.
-      - run: uv run --group dev pytest tests/test_lazy_*.py --two-readers
+      - run: uv run --no-sync --group dev pytest -n auto tests/test_lazy_*.py --two-readers
 
-  # The binding's memory safety, which the other jobs check only by results
-  # (issue 274). On the hosted x86-64 runner, beside the others.
-  binding-memory:
+  # Per-architecture `judge check` kernels on Linux x86-64, in parallel.
+  judge-linux-kernels:
     needs: scope
-    if: needs.scope.outputs.tests == 'true'
-    runs-on: ubuntu-latest # x86-64, with GCC and its sanitizer runtimes
+    if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.judge_kernels == 'true')
+    runs-on: ubuntu-latest # x86-64, with clang and GNU binutils installed
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: interp_f64
+            kernels: "interp_f64"
+          - name: nanstd_cols_f64
+            kernels: "nanstd_cols_f64"
+          - name: nanstd_rows+all
+            kernels: "nanstd_rows_f64 nanstd_all_f64"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      # Every array the cases make ends at an inaccessible page, as the
-      # judge's buffers do: a kernel, assembly or C, or a loop of the binding
-      # that reads or writes one byte past an array crashes its worker.
-      - run: uv run delivery check --guard-pages
-      # The binding and the C kernels built with AddressSanitizer and
-      # UndefinedBehaviorSanitizer, into build/sanitize, and every case run on
-      # that build: an access outside any buffer the C code owns or is given,
-      # its own scratch on the stack and from malloc included, or undefined
-      # behaviour, stops the run with the sanitizer's report.
-      - run: uv run delivery sanitize
+        with:
+          enable-cache: true
+      - env:
+          KERNELS: ${{ matrix.kernels }}
+        run: |
+          for kernel in $KERNELS; do
+            uv run judge check "$kernel" --unlocked
+          done
+
+  # Every hooked NumPy call on Linux x86-64, with and without hotkernels
+  # installed, on the NumPy in uv.lock. The hosted runners' processors have
+  # the x86-64-v3 instruction sets the kernels need; if one did not, install()
+  # would do nothing and the delivery check would say so.
+  delivery-linux:
+    needs: scope
+    if: needs.scope.outputs.tests == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv run delivery check
+
+  # NumPy's own test suite on Linux x86-64, with and without hotkernels.
+  numpy-tests-linux:
+    needs: scope
+    if: needs.scope.outputs.tests == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv run delivery numpy-tests
+
+  # The binding's memory safety with guard pages (issue 274). Every hotkernels
+  # array ends at an inaccessible page, as the judge's buffers do: a kernel,
+  # assembly or C, or a loop of the binding that reads or writes one byte past
+  # an array crashes its worker. Uses `--memory-only` because `delivery-linux`
+  # already verifies bit-identical results against plain NumPy on the same
+  # commit, and shards across three runners to stay off the critical path.
+  binding-guard-pages:
+    needs: scope
+    if: needs.scope.outputs.tests == 'true'
+    runs-on: ubuntu-latest # x86-64
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv run delivery check --guard-pages --memory-only --shard "${{ matrix.shard }}"
+
+  # The binding and C kernels built with AddressSanitizer and
+  # UndefinedBehaviorSanitizer into build/sanitize (issue 274): an access
+  # outside any buffer the C code owns or is given, its own scratch on the
+  # stack and from malloc included, or undefined behaviour, stops the run with
+  # the sanitizer's report. Sharded across two runners in `--memory-only` mode.
+  binding-sanitize:
+    needs: scope
+    if: needs.scope.outputs.tests == 'true'
+    runs-on: ubuntu-latest # x86-64, with GCC and its sanitizer runtimes
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv run delivery sanitize --memory-only --shard "${{ matrix.shard }}"

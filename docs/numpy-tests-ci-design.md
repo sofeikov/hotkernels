@@ -40,12 +40,12 @@ The README says "about ten minutes"; that figure is older than the current machi
 
 | Workflow | Job | Runs on | What it tests |
 |---|---|---|---|
-| `ci.yml` | `judge` | Apple Silicon, chosen by `pick-runner.yml` | The package built from the checkout |
-| `ci.yml` | `judge-linux` | `ubuntu-latest`, x86-64 | The package built from the checkout |
-| `release.yml` | `test` | Apple Silicon, per Python 3.11 to 3.14 | Each macOS release wheel |
+| `ci.yml` | `delivery` | Apple Silicon, chosen by `pick-runner.yml` | The package built from the checkout |
+| `ci.yml` | `numpy-tests-linux` | `ubuntu-latest`, x86-64 | The package built from the checkout |
+| `release.yml` | `test` | Apple Silicon, per Python 3.11 to 3.14 (3.11 and 3.14 on PRs) | Each macOS release wheel |
 | `release.yml` | `test-linux` | `ubuntu-latest`, per Python 3.11 to 3.14 | Each Linux release wheel |
 
-Each is one step after `delivery check`: `uv run delivery numpy-tests`, or `uv run --no-sync delivery numpy-tests` in the release jobs, where the wheel has replaced the package built from the checkout. The `pypi` and `testpypi` jobs already need `test` and `test-linux`, so a release cannot skip the suite.
+On macOS and in the release jobs it runs right after `delivery check` (`uv run --no-sync delivery numpy-tests`), sharing the runner; on Linux `ci.yml` runs it in its own parallel `numpy-tests-linux` job. The `pypi` and `testpypi` jobs already need `test` and `test-linux`, so a release cannot skip the suite.
 
 A step in an existing job, not a job of its own: a new macOS job waits for a runner of its own, which on GitHub's hosted runners can take a quarter of an hour (see `pick-runner.yml`). A step adds two to three minutes to a job that has its runner already.
 

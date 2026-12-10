@@ -90,6 +90,9 @@ def check(
                              help="Worker processes. Default: one per core. 1 runs everything in this process."),
     guard_pages: bool = typer.Option(False, help="End every array the cases make at an inaccessible page, "
                                                  "so a read or write past one crashes."),
+    memory_only: bool = typer.Option(False, help="Skip plain-NumPy comparison and result hashing; exercise "
+                                                 "hotkernels for memory safety and dispatch counts only."),
+    shard: Optional[str] = typer.Option(None, help="Run one 1-based slice of the cases, e.g. `1/3`."),
 ) -> None:
     """Run every hooked NumPy call with and without hotkernels and compare them.
 
@@ -99,19 +102,34 @@ def check(
         all_failures: Whether to print every failure.
         jobs: Number of worker processes; 1 runs the cases in this process.
         guard_pages: Whether to give NumPy the guard-page allocator
-            (delivery/guard_pages.c) in every process that runs cases.
+            (delivery/guard_pages.c) around hotkernels calls in every process
+            that runs cases.
+        memory_only: Whether to skip the plain-NumPy pass and result hashing.
+        shard: Optional 1-based `INDEX/TOTAL` slice for splitting across runners.
     """
+    parsed_shard = None
+    if shard is not None:
+        try:
+            parsed_shard = C.parse_shard(shard)
+        except ValueError as error:
+            raise typer.BadParameter(str(error), param_hint="--shard") from error
     operations = {name: make for name, make in OPERATIONS.items() if only in (None, name)}
     inexact = {name: make for name, make in INEXACT_OPERATIONS.items() if only in (None, name)}
     keep = C.CaseFilter(only, case)
     allocator = GP.build() if guard_pages else None
     if allocator is not None:
         # This process runs the checks of install() and, with --jobs 1, every case.
-        GP.install(allocator)
-        log.info("guard pages: every array ends at an inaccessible page")
-    installation = [] if only or case else [C.installation_checks()]
-    finished = (C.run(operations, inexact, keep) if jobs == 1
-                else C.run_parallel(operations, inexact, keep, jobs, allocator))
+        GP.load(allocator)
+        log.info("guard pages: every hotkernels array ends at an inaccessible page")
+    run_install_checks = not only and not case and (parsed_shard is None or parsed_shard[0] == 1)
+    if run_install_checks:
+        with GP.active():
+            installation = [C.installation_checks()]
+    else:
+        installation = []
+    finished = (C.run(operations, inexact, keep, memory_only=memory_only, shard=parsed_shard) if jobs == 1
+                else C.run_parallel(operations, inexact, keep, jobs, allocator,
+                                    memory_only=memory_only, shard=parsed_shard))
     summaries = []
     for summary in finished:
         log.info("%s: %d cases, %d failed", summary.operation, summary.cases, len(summary.failures))
@@ -132,6 +150,9 @@ def sanitize(
     case: Optional[str] = typer.Option(None, help="Run only cases whose label contains this text."),
     jobs: int = typer.Option(os.cpu_count() or 1, min=1,
                              help="Worker processes. Default: one per core. 1 runs everything in one process."),
+    memory_only: bool = typer.Option(False, help="Skip plain-NumPy comparison and result hashing; exercise "
+                                                 "hotkernels under the sanitizers only."),
+    shard: Optional[str] = typer.Option(None, help="Run one 1-based slice of the cases, e.g. `1/2`."),
 ) -> None:
     """Build hotkernels with AddressSanitizer and UndefinedBehaviorSanitizer and run `delivery check` on it.
 
@@ -142,13 +163,24 @@ def sanitize(
         only: Operation to restrict the run to.
         case: Text a case's label must contain.
         jobs: Number of worker processes of the check.
+        memory_only: Whether to skip the plain-NumPy pass and result hashing.
+        shard: Optional 1-based `INDEX/TOTAL` slice for splitting across runners.
     """
+    if shard is not None:
+        try:
+            C.parse_shard(shard)
+        except ValueError as error:
+            raise typer.BadParameter(str(error), param_hint="--shard") from error
     python = S.build()
     arguments = ["check", "--jobs", str(jobs)]
     if only is not None:
         arguments += ["--only", only]
     if case is not None:
         arguments += ["--case", case]
+    if memory_only:
+        arguments.append("--memory-only")
+    if shard is not None:
+        arguments += ["--shard", shard]
     raise typer.Exit(EXIT_OK if S.run_check(python, arguments) == 0 else EXIT_FAILED)
 
 
