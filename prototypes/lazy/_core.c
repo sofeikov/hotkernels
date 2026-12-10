@@ -219,7 +219,7 @@ static PyObject *s_node, *s_made, *s_deferred, *s_observer, *s_limit, *s_setting
  * class written in Python (find the memory, zero it, tell the garbage collector, and on the way out walk the
  * class's slots by their descriptors) costs more than a small NumPy call. Here an instance comes off this stack
  * and goes back to it. */
-#define MOST_SPARE 128
+#define MOST_SPARE 1024
 typedef struct {
     PyTypeObject *type;          /* The class. */
     destructor before;           /* The class's own way of freeing an instance: put back when the core is put away. */
@@ -416,8 +416,141 @@ typedef struct {
     PyCodeObject *code; /* The code object, which `found` keeps alive. */
     int offset;         /* The instruction running in it. */
     PyObject *found;    /* The dictionary's entry, or NULL. */
+    PyObject *origin;   /* Borrowed from `found[1]`. */
+    PyObject *registry; /* Borrowed from `found[2]`. */
+    PyObject *module;   /* Borrowed from `found[3]`. */
 } Line;
 static Line lines[LINE_SLOTS];
+
+/* Slot offset of `Counts.deferred`, or -1 when `Counts` has no slot for it. */
+static Py_ssize_t counts_deferred_at = -1;
+
+/* Cached values from `graph.__dict__`, kept in sync via `PyDict_Watch` on Python 3.12+. */
+static int dict_watcher_id = -1;
+static int graph_cache_valid = 0;
+static Py_ssize_t cached_pending_limit = -1;
+static PyObject *cached_settings_var = NULL; /* Borrowed from `graph_names`. */
+static PyObject *cached_last_tuple = NULL;   /* Borrowed from `graph_names`. */
+static PyObject *cached_observer = NULL;     /* Borrowed from `graph_names`, NULL when None/missing. */
+static uint64_t plans_generation = 1;
+
+static void
+refresh_graph_cache(void)
+{
+    if (graph_names == NULL) {
+        graph_cache_valid = 0;
+        return;
+    }
+    PyObject *limit = PyDict_GetItemWithError(graph_names, s_limit);
+    cached_pending_limit = (limit != NULL && PyLong_CheckExact(limit)) ? PyLong_AsSsize_t(limit) : -1;
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        cached_pending_limit = -1;
+    }
+    PyObject *settings = PyDict_GetItemWithError(graph_names, s_settings);
+    cached_settings_var = (settings != NULL && PyContextVar_CheckExact(settings)) ? settings : NULL;
+    PyObject *last = PyDict_GetItemWithError(graph_names, s_last);
+    cached_last_tuple = (last != NULL && PyTuple_CheckExact(last) && PyTuple_GET_SIZE(last) == 2) ? last : NULL;
+    PyObject *obs = PyDict_GetItemWithError(graph_names, s_observer);
+    cached_observer = (obs != NULL && obs != Py_None) ? obs : NULL;
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        graph_cache_valid = 0;
+        return;
+    }
+    graph_cache_valid = 1;
+}
+
+#if PY_VERSION_HEX >= 0x030C0000
+static int
+dict_watch_callback(PyDict_WatchEvent event, PyObject *dict, PyObject *key, PyObject *new_value)
+{
+    if (dict == graph_names) {
+        graph_cache_valid = 0;
+    } else if (dict == plans) {
+        if (event == PyDict_EVENT_CLEARED || event == PyDict_EVENT_DELETED || event == PyDict_EVENT_MODIFIED
+            || event == PyDict_EVENT_DEALLOCATED) {
+            plans_generation++;
+        }
+    }
+    return 0;
+}
+#endif
+
+/* Direct-mapped 4-probe C cache for `remembered_plan` on 1- and 2-operand no-kwarg calls.
+ * Avoids allocating a Python `key` tuple and hashing it into `rules._plans` on every node. */
+#define PLAN_SLOT_BITS 9
+#define PLAN_SLOTS (1 << PLAN_SLOT_BITS)
+#define PLAN_PROBES 4
+#define PLAN_MIX 0x9E3779B97F4A7C15ULL
+enum { PK_NONE = 0, PK_SPEC = 1, PK_FLOAT = 2, PK_COMPLEX = 3, PK_INT = 4, PK_BOOL = 5 };
+typedef struct {
+    uint64_t gen;
+    PyObject *rule;      /* Borrowed while gen == plans_generation. */
+    Py_ssize_t count;
+    int tag0, tag1;
+    long long val0, val1;
+    PyObject *signature; /* Owned reference. */
+} PlanSlot;
+static PlanSlot plan_cache[PLAN_SLOTS];
+
+static inline int
+encode_plan_arg(PyObject *arg, int is_ufunc, int *tag, long long *val)
+{
+    PyTypeObject *tp = Py_TYPE(arg);
+    if (tp == Node) {
+        PyObject *spec = SLOT(arg, node_at[N_SPEC]);
+        if (spec == NULL || !PyLong_CheckExact(spec)) {
+            return 0;
+        }
+        int overflow = 0;
+        long long v = PyLong_AsLongLongAndOverflow(spec, &overflow);
+        if (overflow != 0 || v <= 0) {
+            return 0;
+        }
+        *tag = PK_SPEC;
+        *val = v;
+        return 1;
+    }
+    if (!is_ufunc) {
+        return 0;
+    }
+    if (tp == &PyFloat_Type) {
+        *tag = PK_FLOAT;
+        *val = 0;
+        return 1;
+    }
+    if (tp == &PyComplex_Type) {
+        *tag = PK_COMPLEX;
+        *val = 0;
+        return 1;
+    }
+    if (tp == &PyBool_Type) {
+        *tag = PK_BOOL;
+        *val = (arg == Py_True) ? 1 : 0;
+        return 1;
+    }
+    if (tp == &PyLong_Type) {
+        int overflow = 0;
+        long long v = PyLong_AsLongLongAndOverflow(arg, &overflow);
+        if (overflow != 0) {
+            return 0;
+        }
+        *tag = PK_INT;
+        *val = v;
+        return 1;
+    }
+    return 0;
+}
+
+static inline size_t
+plan_hash(PyObject *rule, Py_ssize_t count, int tag0, long long val0, int tag1, long long val1)
+{
+    uint64_t h = (uint64_t)(uintptr_t)rule ^ ((uint64_t)count << 48) ^ ((uint64_t)tag0 << 40) ^ ((uint64_t)tag1 << 32);
+    h ^= (uint64_t)val0 * 0x9E3779B97F4A7C15ULL;
+    h ^= (uint64_t)val1 * 0xBF58476D1CE4E5B9ULL;
+    return (size_t)((h * PLAN_MIX) >> (64 - PLAN_SLOT_BITS));
+}
 
 /* Whether two parts of an index are the same whole number, or the same slice of whole numbers. */
 static int
@@ -762,27 +895,38 @@ origin_of(PyFrameObject *frame)
         }
     }
     if (found != NULL && PyTuple_CheckExact(found) && PyTuple_GET_SIZE(found) == 4) {
+        PyObject *expected_registry = known != NULL ? line->registry : PyTuple_GET_ITEM(found, 2);
+        PyObject *expected_module = known != NULL ? line->module : PyTuple_GET_ITEM(found, 3);
         PyObject *names = PyFrame_GetGlobals(frame);
         PyObject *registry = PyDict_GetItemWithError(names, s_registry);
         PyObject *name = PyDict_GetItemWithError(names, s_name);
         if (name == NULL) {
             name = s_unknown;
         }
-        int same = registry == PyTuple_GET_ITEM(found, 2) ? PyObject_RichCompareBool(name, PyTuple_GET_ITEM(found, 3), Py_EQ) : 0;
+        int same = 0;
+        if (registry == expected_registry) {
+            same = (name == expected_module) ? 1 : PyObject_RichCompareBool(name, expected_module, Py_EQ);
+        }
         Py_DECREF(names);
         if (same < 0 || PyErr_Occurred()) {
             Py_DECREF(code);
             return NULL;
         }
         if (same) {
+            PyObject *origin;
             if (known == NULL) {
                 /* Kept for the next time this instruction asks. The entry holds the code object, as the
                  * dictionary's does, so that no other code object can come to have its address. */
                 Py_XSETREF(line->found, Py_NewRef(found));
                 line->code = code;
                 line->offset = offset_now;
+                line->origin = PyTuple_GET_ITEM(found, 1);
+                line->registry = expected_registry;
+                line->module = expected_module;
+                origin = Py_NewRef(line->origin);
+            } else {
+                origin = Py_NewRef(line->origin);
             }
-            PyObject *origin = Py_NewRef(PyTuple_GET_ITEM(found, 1));
             Py_DECREF(code);
             return origin;
         }
@@ -796,10 +940,24 @@ origin_of(PyFrameObject *frame)
 static PyObject *
 errstate_now(void)
 {
-    PyObject *settings = PyDict_GetItemWithError(graph_names, s_settings);
-    PyObject *last = PyDict_GetItemWithError(graph_names, s_last);
-    if (settings != NULL && last != NULL && PyContextVar_CheckExact(settings) && PyTuple_CheckExact(last)
-        && PyTuple_GET_SIZE(last) == 2) {
+    if (!graph_cache_valid && dict_watcher_id >= 0) {
+        refresh_graph_cache();
+    }
+    PyObject *settings, *last;
+    if (graph_cache_valid) {
+        settings = cached_settings_var;
+        last = cached_last_tuple;
+    } else {
+        settings = PyDict_GetItemWithError(graph_names, s_settings);
+        last = PyDict_GetItemWithError(graph_names, s_last);
+        if (settings != NULL && !PyContextVar_CheckExact(settings)) {
+            settings = NULL;
+        }
+        if (last != NULL && (!PyTuple_CheckExact(last) || PyTuple_GET_SIZE(last) != 2)) {
+            last = NULL;
+        }
+    }
+    if (settings != NULL && last != NULL) {
         PyObject *record = NULL;
         if (PyContextVar_Get(settings, NULL, &record) < 0) {
             return NULL;
@@ -821,6 +979,12 @@ errstate_now(void)
 static int
 at_the_limit(void)
 {
+    if (!graph_cache_valid && dict_watcher_id >= 0) {
+        refresh_graph_cache();
+    }
+    if (graph_cache_valid && cached_pending_limit >= 0) {
+        return PySet_GET_SIZE(pending) >= cached_pending_limit;
+    }
     PyObject *limit = PyDict_GetItemWithError(graph_names, s_limit);
     if (limit == NULL) {
         return PyErr_Occurred() ? -1 : 1;
@@ -1118,22 +1282,35 @@ deferred(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, 
         goto fail;
     }
     Py_CLEAR(reference);
-    PyObject *count = PyObject_GetAttr(counts, s_deferred);
-    PyObject *more = count ? PyNumber_Add(count, one) : NULL;
-    int counted = more ? PyObject_SetAttr(counts, s_deferred, more) : -1;
-    Py_XDECREF(count);
-    Py_XDECREF(more);
-    if (counted < 0) {
-        goto fail;
+    if (counts_deferred_at >= 0) {
+        PyObject *count = SLOT(counts, counts_deferred_at);
+        int overflow = 0;
+        long long n = (count != NULL && PyLong_CheckExact(count)) ? PyLong_AsLongLongAndOverflow(count, &overflow) : 0;
+        PyObject *more = (count != NULL && PyLong_CheckExact(count) && overflow == 0 && n < LLONG_MAX)
+            ? PyLong_FromLongLong(n + 1)
+            : (count != NULL ? PyNumber_Add(count, one) : NULL);
+        if (more == NULL) {
+            goto fail;
+        }
+        Py_XSETREF(SLOT(counts, counts_deferred_at), more);
+    } else {
+        PyObject *count = PyObject_GetAttr(counts, s_deferred);
+        PyObject *more = count ? PyNumber_Add(count, one) : NULL;
+        int counted = more ? PyObject_SetAttr(counts, s_deferred, more) : -1;
+        Py_XDECREF(count);
+        Py_XDECREF(more);
+        if (counted < 0) {
+            goto fail;
+        }
     }
-    PyObject *observer = PyDict_GetItemWithError(graph_names, s_observer);
+    PyObject *observer = graph_cache_valid ? cached_observer : PyDict_GetItemWithError(graph_names, s_observer);
     if (observer != NULL && observer != Py_None) {
         PyObject *heard = PyObject_CallMethodObjArgs(observer, s_made, node, name, NULL);
         if (heard == NULL) {
             goto fail;
         }
         Py_DECREF(heard);
-    } else if (PyErr_Occurred()) {
+    } else if (!graph_cache_valid && PyErr_Occurred()) {
         goto fail;
     }
     return node;
@@ -2014,6 +2191,25 @@ first_function(PyObject *rule, PyObject *unwrapped, PyObject *kwargs, PyObject *
 static PyObject *
 remembered_plan(PyObject *rule, PyObject *unwrapped, PyObject *kwargs, PyObject **missed)
 {
+    int cacheable = 0, tag0 = PK_NONE, tag1 = PK_NONE;
+    long long val0 = 0, val1 = 0;
+    Py_ssize_t count = PyTuple_GET_SIZE(unwrapped);
+    size_t home = 0;
+    if (dict_watcher_id >= 0 && (kwargs == NULL || PyDict_GET_SIZE(kwargs) == 0) && (count == 1 || count == 2)) {
+        int is_ufunc = Py_TYPE(rule) == Ufunc;
+        if (encode_plan_arg(PyTuple_GET_ITEM(unwrapped, 0), is_ufunc, &tag0, &val0)
+            && (count == 1 || encode_plan_arg(PyTuple_GET_ITEM(unwrapped, 1), is_ufunc, &tag1, &val1))) {
+            cacheable = 1;
+            home = plan_hash(rule, count, tag0, val0, tag1, val1);
+            for (int probe = 0; probe < PLAN_PROBES; probe++) {
+                PlanSlot *slot = &plan_cache[(home + probe) & (PLAN_SLOTS - 1)];
+                if (slot->gen == plans_generation && slot->rule == rule && slot->count == count
+                    && slot->tag0 == tag0 && slot->val0 == val0 && slot->tag1 == tag1 && slot->val1 == val1) {
+                    return Py_NewRef(slot->signature);
+                }
+            }
+        }
+    }
     PyObject *key = key_of(rule, unwrapped, kwargs, NULL);
     if (key == NULL) {
         return NULL;
@@ -2023,6 +2219,24 @@ remembered_plan(PyObject *rule, PyObject *unwrapped, PyObject *kwargs, PyObject 
         PyObject *answer = kept ? Py_NewRef(kept) : PyErr_Occurred() ? NULL : Miss;
         if (answer == Miss) {
             answer = Py_TYPE(rule) == Ufunc ? first_ufunc(rule, unwrapped, key) : first_function(rule, unwrapped, kwargs, key);
+        }
+        if (answer != NULL && answer != Miss && cacheable) {
+            PlanSlot *target = &plan_cache[home];
+            for (int probe = 0; probe < PLAN_PROBES; probe++) {
+                PlanSlot *slot = &plan_cache[(home + probe) & (PLAN_SLOTS - 1)];
+                if (slot->gen != plans_generation) {
+                    target = slot;
+                    break;
+                }
+            }
+            target->gen = plans_generation;
+            target->rule = rule;
+            target->count = count;
+            target->tag0 = tag0;
+            target->val0 = val0;
+            target->tag1 = tag1;
+            target->val1 = val1;
+            Py_XSETREF(target->signature, Py_NewRef(answer));
         }
         if (answer == Miss && missed != NULL) {
             *missed = key; /* The caller asks Python, and hands it the key so that it is not written twice. */
@@ -2122,12 +2336,12 @@ is_plain_step(PyObject *unwrapped)
 static PyObject *lazy_for(PyObject *node);
 
 static PyObject *
-try_defer(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, PyObject *ruled_as, PyFrameObject *frame)
+try_defer_args(PyObject *operation, PyObject *name, PyObject *const *items, Py_ssize_t count, PyObject *args_tuple,
+               PyObject *kwargs, PyObject *ruled_as, PyFrameObject *frame)
 {
     if (!enabled || frame == NULL) {
         return Miss;
     }
-    Py_ssize_t count = PyTuple_GET_SIZE(args);
     PyObject *result = Miss, *key = NULL, *node = NULL;
     int strict = 0;
     PyObject *unwrapped = PyTuple_New(count);
@@ -2135,7 +2349,7 @@ try_defer(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs,
         return NULL;
     }
     for (Py_ssize_t place = 0; place < count; place++) {
-        PyObject *arg = PyTuple_GET_ITEM(args, place);
+        PyObject *arg = items[place];
         if (Py_TYPE(arg) == Lazy) {
             PyObject *operand = node_of(arg);
             if (operand == NULL) {
@@ -2154,7 +2368,7 @@ try_defer(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs,
             goto done; /* A lazy array inside a collection: Python searches for it. */
         }
     }
-    {
+    if (kwargs != no_keywords && PyDict_GET_SIZE(kwargs) != 0) {
         Py_ssize_t position = 0;
         PyObject *value;
         while (PyDict_Next(kwargs, &position, NULL, &value)) {
@@ -2178,9 +2392,9 @@ try_defer(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs,
             goto fail;
         }
         if (signature == Py_None || !PyTuple_Check(signature) || PyTuple_GET_SIZE(signature) != 4) {
-            if (signature == Py_None) {
+            if (signature == Py_None && args_tuple != NULL) {
                 Py_XSETREF(declined_operation, Py_NewRef(operation));
-                Py_XSETREF(declined_args, Py_NewRef(args));
+                Py_XSETREF(declined_args, Py_NewRef(args_tuple));
                 Py_XSETREF(declined_kwargs, Py_NewRef(kwargs));
             }
             Py_DECREF(signature);
@@ -2202,8 +2416,8 @@ try_defer(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs,
         Py_DECREF(signature);
         goto fail;
     }
-    int is_view = PyObject_RichCompareBool(kind, view_kind, Py_EQ);
-    PyObject *base = count > 0 && Py_TYPE(PyTuple_GET_ITEM(args, 0)) == Lazy ? PyTuple_GET_ITEM(args, 0) : NULL;
+    int is_view = (kind == view_kind) ? 1 : (kind == elementwise_kind ? 0 : PyObject_RichCompareBool(kind, view_kind, Py_EQ));
+    PyObject *base = count > 0 && Py_TYPE(items[0]) == Lazy ? items[0] : NULL;
     if (is_view < 0) {
         result = NULL;
     } else if (!is_view || base == NULL || (operation == getitem && PyTuple_GET_SIZE(shape) == 0)) {
@@ -2253,6 +2467,13 @@ fail:
     return NULL;
 }
 
+static PyObject *
+try_defer(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, PyObject *ruled_as, PyFrameObject *frame)
+{
+    Py_ssize_t count = PyTuple_GET_SIZE(args);
+    return try_defer_args(operation, name, count ? &PyTuple_GET_ITEM(args, 0) : NULL, count, args, kwargs, ruled_as, frame);
+}
+
 /* The shape of `shape[index]` for a tuple or a slice: `rules.basic_shape`, line for line. A new reference;
  * `Miss` (borrowed) wherever that function returns None; NULL with an error set. */
 static PyObject *
@@ -2263,15 +2484,29 @@ basic_shape(PyObject *shape, PyObject *index)
     Py_ssize_t count = PyTuple_CheckExact(index) ? PyTuple_GET_SIZE(index) : 1;
     Py_ssize_t dimensions = PyTuple_GET_SIZE(shape), axis = 0, taken = 0;
     int whole = 1;
-    PyObject *lengths = PyList_New(0);
-    if (lengths == NULL) {
-        return NULL;
-    }
+    PyObject *buf[32];
+    Py_ssize_t out = 0;
+    PyObject *lengths = NULL;
     for (Py_ssize_t place = 0; place < count; place++) {
         if (items[place] != Py_None && items[place] != Py_Ellipsis) {
             taken++;
         }
     }
+#define PUSH_DIM(obj) do { \
+        if (lengths == NULL && out < 32) { \
+            buf[out++] = (obj); \
+        } else { \
+            if (lengths == NULL) { \
+                lengths = PyList_New(out); \
+                if (lengths == NULL) { Py_DECREF(obj); goto fail; } \
+                for (Py_ssize_t _k = 0; _k < out; _k++) PyList_SET_ITEM(lengths, _k, buf[_k]); \
+                out = 0; \
+            } \
+            int _ok = PyList_Append(lengths, (obj)); \
+            Py_DECREF(obj); \
+            if (_ok < 0) goto fail; \
+        } \
+    } while (0)
     for (Py_ssize_t place = 0; place < count; place++) {
         PyObject *item = items[place];
         if (PyLong_CheckExact(item) || PySlice_Check(item)) {
@@ -2305,17 +2540,14 @@ basic_shape(PyObject *shape, PyObject *index)
                 }
                 /* Python's own arithmetic for a slice, which is NumPy's for whole numbers. */
                 PyObject *selected = PyLong_FromSsize_t(PySlice_AdjustIndices(length, &start, &stop, step));
-                if (selected == NULL || PyList_Append(lengths, selected) < 0) {
-                    Py_XDECREF(selected);
+                if (selected == NULL) {
                     goto fail;
                 }
-                Py_DECREF(selected);
+                PUSH_DIM(selected);
             }
             axis++;
         } else if (item == Py_None) {
-            if (PyList_Append(lengths, one) < 0) {
-                goto fail;
-            }
+            PUSH_DIM(Py_NewRef(one));
         } else if (item == Py_Ellipsis) {
             if (!whole || taken > dimensions) {
                 goto unsure;
@@ -2323,27 +2555,43 @@ basic_shape(PyObject *shape, PyObject *index)
             whole = 0;
             /* `...` stands for the axes the other items do not take. */
             for (Py_ssize_t skipped = dimensions - taken; skipped > 0; skipped--, axis++) {
-                if (PyList_Append(lengths, PyTuple_GET_ITEM(shape, axis)) < 0) {
-                    goto fail;
-                }
+                PUSH_DIM(Py_NewRef(PyTuple_GET_ITEM(shape, axis)));
             }
         } else {
             goto unsure;
         }
     }
     for (; axis < dimensions; axis++) {
-        if (PyList_Append(lengths, PyTuple_GET_ITEM(shape, axis)) < 0) {
-            goto fail;
-        }
+        PUSH_DIM(Py_NewRef(PyTuple_GET_ITEM(shape, axis)));
     }
-    PyObject *result = PyList_AsTuple(lengths);
-    Py_DECREF(lengths);
+#undef PUSH_DIM
+    if (lengths != NULL) {
+        PyObject *result = PyList_AsTuple(lengths);
+        Py_DECREF(lengths);
+        return result;
+    }
+    PyObject *result = PyTuple_New(out);
+    if (result == NULL) {
+        for (Py_ssize_t k = 0; k < out; k++) {
+            Py_DECREF(buf[k]);
+        }
+        return NULL;
+    }
+    for (Py_ssize_t k = 0; k < out; k++) {
+        PyTuple_SET_ITEM(result, k, buf[k]);
+    }
     return result;
 unsure:
-    Py_DECREF(lengths);
+    for (Py_ssize_t k = 0; k < out; k++) {
+        Py_DECREF(buf[k]);
+    }
+    Py_XDECREF(lengths);
     return Miss;
 fail:
-    Py_DECREF(lengths);
+    for (Py_ssize_t k = 0; k < out; k++) {
+        Py_DECREF(buf[k]);
+    }
+    Py_XDECREF(lengths);
     return NULL;
 }
 
@@ -2360,9 +2608,10 @@ plain_item(PyObject *target, PyObject *index, PyFrameObject *frame)
     if (node == NULL) {
         return NULL;
     }
-    if (Py_TYPE(node) != Node || SLOT(node, node_at[N_OPERATION]) == Py_None) {
+    if (Py_TYPE(node) != Node) {
         goto done;
     }
+    int is_computed = SLOT(node, node_at[N_OPERATION]) == Py_None;
     PyObject *spec = spec_part(node, NULL);
     if (spec == NULL) {
         goto fail;
@@ -2404,6 +2653,10 @@ plain_item(PyObject *target, PyObject *index, PyFrameObject *frame)
     if (shape == NULL) {
         goto fail;
     }
+    if (is_computed && PyTuple_GET_SIZE(shape) == 0) {
+        /* One element of a computed array: Python's `_element` reads it on the spot. */
+        goto done;
+    }
     int full = at_the_limit();
     if (full < 0) {
         goto fail;
@@ -2411,8 +2664,8 @@ plain_item(PyObject *target, PyObject *index, PyFrameObject *frame)
     if (full) {
         goto done;
     }
-    kwargs = PyDict_New();
-    args = kwargs ? PyTuple_Pack(2, node, index) : NULL;
+    kwargs = Py_NewRef(no_keywords);
+    args = PyTuple_Pack(2, node, index);
     if (args == NULL) {
         goto fail;
     }
@@ -4239,6 +4492,12 @@ size_of(PyObject *shape)
 static int
 is_observed(void)
 {
+    if (!graph_cache_valid && dict_watcher_id >= 0) {
+        refresh_graph_cache();
+    }
+    if (graph_cache_valid) {
+        return cached_observer != NULL;
+    }
     PyObject *observer = PyDict_GetItemWithError(graph_names, s_observer);
     if (observer == NULL) {
         return PyErr_Occurred() ? -1 : 0;
@@ -5580,41 +5839,48 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
         if (plain) {
             goto python; /* Nothing above made the call: the plain arrays are made lazy, and NumPy is asked. */
         }
-        if (!owned && Py_TYPE(function) != Ufunc && PyFunction_Check(function) == 0 && Py_TYPE(args[1]) == Lazy) {
-            /* A function of NumPy's on a lazy array. NumPy would look through the arguments, find the lazy array
-             * and call its `__array_function__`, which asks the rules. They are asked here, with the same
-             * function and the same arguments; whatever they do not answer goes NumPy's way as before. */
-            int apart = PySet_Contains(handled_apart, function);
-            int writes = 0;
-            for (Py_ssize_t place = 0; place < named; place++) {
-                writes = writes || PyUnicode_Compare(PyTuple_GET_ITEM(kwnames, place), s_out) == 0;
-            }
-            if (apart < 0) {
-                PyErr_Clear();
-            } else if (!apart && !writes) {
-                PyObject *given = PyTuple_New(count - 1);
-                PyObject *keywords = given ? PyDict_New() : NULL;
-                PyObject *called = keywords ? PyObject_GetAttr(function, s_dunder_name) : NULL;
-                PyObject *quick = Miss;
-                if (called != NULL) {
-                    for (Py_ssize_t place = 1; place < count; place++) {
-                        PyTuple_SET_ITEM(given, place - 1, Py_NewRef(args[place]));
-                    }
-                    int kept = 0;
-                    for (Py_ssize_t place = 0; place < named && kept == 0; place++) {
-                        kept = PyDict_SetItem(keywords, PyTuple_GET_ITEM(kwnames, place), args[count + place]);
-                    }
-                    quick = kept < 0 ? NULL : try_defer(function, called, given, keywords, NULL, frame);
-                } else {
-                    PyErr_Clear();
-                }
-                Py_XDECREF(given);
-                Py_XDECREF(keywords);
+        if (!owned && !plain && count >= 2 && (Py_TYPE(args[1]) == Lazy || count >= 3)) {
+            if (Py_TYPE(function) == Ufunc && !named && count - 1 == ((PyUFuncObject *)function)->nin) {
+                /* A ufunc called through the stand-in on lazy arrays: defer directly instead of round-tripping
+                 * through NumPy's ufunc dispatcher and `__array_ufunc__`. */
+                PyObject *called = PyObject_GetAttr(function, s_dunder_name);
+                PyObject *quick = called ? try_defer_args(function, called, args + 1, count - 1, NULL, no_keywords, NULL, frame) : NULL;
                 Py_XDECREF(called);
                 if (quick != Miss) {
                     return quick;
                 }
                 forget_declined();
+            } else if (Py_TYPE(function) != Ufunc && PyFunction_Check(function) == 0 && Py_TYPE(args[1]) == Lazy) {
+                /* A function of NumPy's on a lazy array. NumPy would look through the arguments, find the lazy array
+                 * and call its `__array_function__`, which asks the rules. They are asked here, with the same
+                 * function and the same arguments; whatever they do not answer goes NumPy's way as before. */
+                int apart = PySet_Contains(handled_apart, function);
+                int writes = 0;
+                for (Py_ssize_t place = 0; place < named; place++) {
+                    writes = writes || PyUnicode_Compare(PyTuple_GET_ITEM(kwnames, place), s_out) == 0;
+                }
+                if (apart < 0) {
+                    PyErr_Clear();
+                } else if (!apart && !writes) {
+                    PyObject *keywords = named ? PyDict_New() : Py_NewRef(no_keywords);
+                    PyObject *called = keywords ? PyObject_GetAttr(function, s_dunder_name) : NULL;
+                    PyObject *quick = Miss;
+                    if (called != NULL) {
+                        int kept = 0;
+                        for (Py_ssize_t place = 0; place < named && kept == 0; place++) {
+                            kept = PyDict_SetItem(keywords, PyTuple_GET_ITEM(kwnames, place), args[count + place]);
+                        }
+                        quick = kept < 0 ? NULL : try_defer_args(function, called, args + 1, count - 1, NULL, keywords, NULL, frame);
+                    } else {
+                        PyErr_Clear();
+                    }
+                    Py_XDECREF(keywords);
+                    Py_XDECREF(called);
+                    if (quick != Miss) {
+                        return quick;
+                    }
+                    forget_declined();
+                }
             }
         }
         if (function == numpy_sqrt && numbers_quick && count == 2 && !named && Py_TYPE(args[1]) == &PyDoubleArrType_Type) {
@@ -5695,22 +5961,14 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
                 operation = road->numbers;
             }
         }
+        PyObject *pair[2] = {road->reflected ? args[count - 1] : args[0], road->reflected ? args[0] : args[count - 1]};
         if (small_limit != 0) {
-            PyObject *pair[2] = {road->reflected ? args[count - 1] : args[0], road->reflected ? args[0] : args[count - 1]};
             result = ufunc_now(operation, pair, count, 1);
             if (result != Miss) {
                 break;
             }
         }
-        operands = road->kind == UNARY ? PyTuple_Pack(1, args[0])
-                   : road->reflected ? PyTuple_Pack(2, args[1], args[0]) : PyTuple_Pack(2, args[0], args[1]);
-        /* A call written with no keyword has the one empty dictionary every such node has: nothing adds to a
-         * node's keywords, and one each would be an object made, freed and counted by the collector per node. */
-        kwargs = Py_NewRef(no_keywords);
-        if (operands == NULL || kwargs == NULL) {
-            goto fail;
-        }
-        result = try_defer(operation, road->name, operands, kwargs, ruled_as, frame);
+        result = try_defer_args(operation, road->name, pair, count, NULL, no_keywords, ruled_as, frame);
         if (result == NULL && numbers && PyErr_ExceptionMatches(PyExc_TypeError)) {
             /* The ufunc's rule refuses the types, where NumPy's scalar raises in words of its own: Python's
              * method makes the call at once (`array._on_numbers`). */
@@ -5751,16 +6009,11 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
         if (result != Miss) {
             break;
         }
-        operands = PyTuple_New(count - 3);
-        kwargs = Py_NewRef(no_keywords);
         name = PyObject_GetAttr(args[1], s_dunder_name);
-        if (operands == NULL || kwargs == NULL || name == NULL) {
+        if (name == NULL) {
             goto fail;
         }
-        for (Py_ssize_t place = 3; place < count; place++) {
-            PyTuple_SET_ITEM(operands, place - 3, Py_NewRef(args[place]));
-        }
-        result = try_defer(args[1], name, operands, kwargs, NULL, frame);
+        result = try_defer_args(args[1], name, args + 3, count - 3, NULL, no_keywords, NULL, frame);
         break;
     case ARRAY_FUNCTION: {
         /* (self, func, types, args, kwargs), as NumPy calls it. */
@@ -5796,20 +6049,16 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
         if (result != Miss) {
             break;
         }
-        operands = PyTuple_New(count);
         kwargs = named ? PyDict_New() : Py_NewRef(no_keywords);
-        if (operands == NULL || kwargs == NULL) {
+        if (kwargs == NULL) {
             goto fail;
-        }
-        for (Py_ssize_t place = 0; place < count; place++) {
-            PyTuple_SET_ITEM(operands, place, Py_NewRef(args[place]));
         }
         for (Py_ssize_t place = 0; place < named; place++) {
             if (PyDict_SetItem(kwargs, PyTuple_GET_ITEM(kwnames, place), args[count + place]) < 0) {
                 goto fail;
             }
         }
-        result = try_defer(road->operation, road->name, operands, kwargs, road->ruled_as, frame);
+        result = try_defer_args(road->operation, road->name, args, count, NULL, kwargs, road->ruled_as, frame);
         break;
     case GETITEM:
         if (named || count != 2) {
@@ -6007,11 +6256,7 @@ road_get(PyObject *self, PyObject *instance, PyObject *owner)
             if (result != Miss) {
                 return result;
             }
-            PyObject *operands = PyTuple_Pack(1, instance);
-            PyObject *kwargs = PyDict_New();
-            result = operands && kwargs ? try_defer(road->operation, road->name, operands, kwargs, NULL, frame) : NULL;
-            Py_XDECREF(operands);
-            Py_XDECREF(kwargs);
+            result = try_defer_args(road->operation, road->name, &instance, 1, NULL, no_keywords, NULL, frame);
         }
         return result == Miss ? PyObject_CallOneArg(road->fallback, instance) : result;
     }
@@ -6065,6 +6310,7 @@ static const size_t QUICK_BINARY_AT[Q_BINARY] = {
     offsetof(PyNumberMethods, nb_xor)};
 static binaryfunc binary_before[Q_BINARY];
 static PyObject *binary_calls[Q_BINARY];
+static Road *binary_roads[Q_BINARY];
 
 /* The unary operators. */
 enum { Q_NEGATIVE, Q_POSITIVE, Q_ABSOLUTE, Q_INVERT, Q_UNARY };
@@ -6073,6 +6319,7 @@ static const size_t QUICK_UNARY_AT[Q_UNARY] = {offsetof(PyNumberMethods, nb_nega
                                                offsetof(PyNumberMethods, nb_absolute), offsetof(PyNumberMethods, nb_invert)};
 static unaryfunc unary_before[Q_UNARY];
 static PyObject *unary_calls[Q_UNARY];
+static Road *unary_roads[Q_UNARY];
 
 /* The in-place operators. */
 enum { Q_IADD, Q_ISUBTRACT, Q_IMULTIPLY, Q_ITRUE_DIVIDE, Q_INPLACE };
@@ -6082,16 +6329,66 @@ static const size_t QUICK_INPLACE_AT[Q_INPLACE] = {
     offsetof(PyNumberMethods, nb_inplace_multiply), offsetof(PyNumberMethods, nb_inplace_true_divide)};
 static binaryfunc inplace_before[Q_INPLACE];
 static PyObject *inplace_calls[Q_INPLACE];
+static Road *inplace_roads[Q_INPLACE];
 
 /* The comparisons, in the order of Python's own numbers for them: `Py_LT` to `Py_GE`. */
 #define Q_COMPARISONS 6
 static const char *const QUICK_COMPARISONS[Q_COMPARISONS] = {"__lt__", "__le__", "__eq__", "__ne__", "__gt__", "__ge__"};
 static PyObject *comparison_calls[Q_COMPARISONS];
+static Road *comparison_roads[Q_COMPARISONS];
 static richcmpfunc compare_before;
 static ternaryfunc power_before;
 static PyObject *power_call;
+static Road *power_road;
 static binaryfunc subscript_before;
 static objobjargproc assign_before;
+
+static inline int
+is_quick_scalar(PyObject *obj)
+{
+    PyTypeObject *tp = Py_TYPE(obj);
+    return tp == &PyFloat_Type || tp == &PyLong_Type || tp == &PyBool_Type || tp == &PyComplex_Type;
+}
+
+static inline int
+is_quick_other(PyObject *obj)
+{
+    PyTypeObject *tp = Py_TYPE(obj);
+    return tp == Lazy || tp == &PyFloat_Type || tp == &PyLong_Type || tp == &PyBool_Type || tp == &PyComplex_Type
+        || tp == Ndarray || PyObject_TypeCheck(obj, Generic);
+}
+
+/* Defer a binary operator directly from a C type slot without bouncing through `with_own_slot` / `road_call`. */
+static PyObject *
+defer_binary_slot(Road *road, PyObject *left, PyObject *right, int reflected)
+{
+    PyFrameObject *frame = PyEval_GetFrame();
+    if (frame == NULL) {
+        return Miss;
+    }
+    PyObject *operation = road->operation, *ruled_as = road->ruled_as == Py_None ? NULL : road->ruled_as;
+    int numbers = 0;
+    if (road->numbers != NULL) {
+        numbers = on_numbers(reflected ? right : left, reflected ? left : right);
+        if (numbers < 0) {
+            return NULL;
+        }
+        if (numbers && reflected && PyComplex_CheckExact(left)) {
+            return Miss;
+        }
+        if (numbers) {
+            ruled_as = ruled_as == NULL ? operation : ruled_as;
+            operation = road->numbers;
+        }
+    }
+    PyObject *pair[2] = {left, right};
+    PyObject *result = try_defer_args(operation, road->name, pair, 2, NULL, no_keywords, ruled_as, frame);
+    if (result == NULL && numbers && PyErr_ExceptionMatches(PyExc_TypeError)) {
+        PyErr_Clear();
+        return Miss;
+    }
+    return result;
+}
 
 /* Where a type keeps one slot of its numbers, or NULL for a type that has none. */
 static void **
@@ -6248,30 +6545,43 @@ number_in_place(PyObject *ufunc, PyObject *target, PyObject *other)
 static PyObject *
 quick_binary(int which, PyObject *left, PyObject *right)
 {
-    if (enabled && small_limit != 0 && binary_calls[which] != NULL) {
-        PyObject *pair[2] = {left, right}, *values[2], *held[2];
-        int strict = 0;
+    if (enabled && binary_calls[which] != NULL) {
         forget_declined();
-        PyObject *quick = numbers_now(which, -1, left, right);
-        if (quick != Miss) {
-            return quick;
-        }
-        int numbers = numbers_of(pair, 2, values, held, &strict);
-        if (numbers < 0) {
-            return NULL;
-        }
-        if (numbers) {
-            PyObject *value = number_quick(which, values[0], values[1]);
-            if (value == Miss) {
-                value = NUMBER_BINARY[which](values[0], values[1]);
+        if (small_limit != 0) {
+            PyObject *pair[2] = {left, right}, *values[2], *held[2];
+            int strict = 0;
+            PyObject *quick = numbers_now(which, -1, left, right);
+            if (quick != Miss) {
+                return quick;
             }
-            Py_XDECREF(held[0]);
-            Py_XDECREF(held[1]);
-            return number_made(value, strict);
+            int numbers = numbers_of(pair, 2, values, held, &strict);
+            if (numbers < 0) {
+                return NULL;
+            }
+            if (numbers) {
+                PyObject *value = number_quick(which, values[0], values[1]);
+                if (value == Miss) {
+                    value = NUMBER_BINARY[which](values[0], values[1]);
+                }
+                Py_XDECREF(held[0]);
+                Py_XDECREF(held[1]);
+                return number_made(value, strict);
+            }
+            PyObject *result = ufunc_now(binary_calls[which], pair, 2, 1);
+            if (result != Miss) {
+                return result;
+            }
         }
-        PyObject *result = ufunc_now(binary_calls[which], pair, 2, 1);
-        if (result != Miss) {
-            return result;
+        Road *road = binary_roads[which];
+        if (road != NULL) {
+            int direct = Py_TYPE(left) == Lazy && is_quick_other(right);
+            int reflected = !direct && Py_TYPE(right) == Lazy && is_quick_scalar(left);
+            if (direct || reflected) {
+                PyObject *result = defer_binary_slot(road, left, right, reflected);
+                if (result != Miss) {
+                    return result;
+                }
+            }
         }
     }
     return with_own_slot(QUICK_BINARY_AT[which], (void *)QUICK_BINARY_SLOTS[which], (void *)binary_before[which], left, right, NULL);
@@ -6280,22 +6590,35 @@ quick_binary(int which, PyObject *left, PyObject *right)
 static PyObject *
 quick_unary(int which, PyObject *operand)
 {
-    if (enabled && small_limit != 0 && unary_calls[which] != NULL) {
-        PyObject *value, *held;
-        int strict = 0;
+    if (enabled && unary_calls[which] != NULL) {
         forget_declined();
-        int numbers = numbers_of(&operand, 1, &value, &held, &strict);
-        if (numbers < 0) {
-            return NULL;
+        if (small_limit != 0) {
+            PyObject *value, *held;
+            int strict = 0;
+            int numbers = numbers_of(&operand, 1, &value, &held, &strict);
+            if (numbers < 0) {
+                return NULL;
+            }
+            if (numbers) {
+                PyObject *made = NUMBER_UNARY[which](value);
+                Py_XDECREF(held);
+                return number_made(made, strict);
+            }
+            PyObject *result = ufunc_now(unary_calls[which], &operand, 1, 1);
+            if (result != Miss) {
+                return result;
+            }
         }
-        if (numbers) {
-            PyObject *made = NUMBER_UNARY[which](value);
-            Py_XDECREF(held);
-            return number_made(made, strict);
-        }
-        PyObject *result = ufunc_now(unary_calls[which], &operand, 1, 1);
-        if (result != Miss) {
-            return result;
+        Road *road = unary_roads[which];
+        if (road != NULL && Py_TYPE(operand) == Lazy) {
+            PyFrameObject *frame = PyEval_GetFrame();
+            if (frame != NULL) {
+                PyObject *ruled_as = road->ruled_as == Py_None ? NULL : road->ruled_as;
+                PyObject *result = try_defer_args(road->operation, road->name, &operand, 1, NULL, no_keywords, ruled_as, frame);
+                if (result != Miss) {
+                    return result;
+                }
+            }
         }
     }
     return unary_before[which](operand);
@@ -6304,11 +6627,23 @@ quick_unary(int which, PyObject *operand)
 static PyObject *
 quick_inplace(int which, PyObject *target, PyObject *other)
 {
-    if (enabled && small_limit != 0 && Py_TYPE(target) == Lazy && inplace_calls[which] != NULL) {
+    if (enabled && Py_TYPE(target) == Lazy && inplace_calls[which] != NULL) {
         forget_declined();
-        PyObject *result = in_place_now(target, other, inplace_calls[which]);
-        if (result != Miss) {
-            return result;
+        if (small_limit != 0) {
+            PyObject *result = in_place_now(target, other, inplace_calls[which]);
+            if (result != Miss) {
+                return result;
+            }
+        }
+        Road *road = inplace_roads[which];
+        if (road != NULL) {
+            PyFrameObject *frame = PyEval_GetFrame();
+            if (frame != NULL) {
+                PyObject *result = in_place(target, other, road->operation, road->name, road->ruled_as, frame);
+                if (result != Miss) {
+                    return result;
+                }
+            }
         }
     }
     return inplace_before[which](target, other);
@@ -6351,23 +6686,35 @@ static PyObject *quick_power(PyObject *base, PyObject *exponent, PyObject *modul
 static PyObject *
 quick_power(PyObject *base, PyObject *exponent, PyObject *modulus)
 {
-    if (enabled && small_limit != 0 && modulus == Py_None && power_call != NULL) {
-        PyObject *pair[2] = {base, exponent}, *values[2], *held[2];
-        int strict = 0;
+    if (enabled && modulus == Py_None && power_call != NULL) {
         forget_declined();
-        int numbers = numbers_of(pair, 2, values, held, &strict);
-        if (numbers < 0) {
-            return NULL;
+        if (small_limit != 0) {
+            PyObject *pair[2] = {base, exponent}, *values[2], *held[2];
+            int strict = 0;
+            int numbers = numbers_of(pair, 2, values, held, &strict);
+            if (numbers < 0) {
+                return NULL;
+            }
+            if (numbers) {
+                PyObject *value = PyNumber_Power(values[0], values[1], Py_None);
+                Py_XDECREF(held[0]);
+                Py_XDECREF(held[1]);
+                return number_made(value, strict);
+            }
+            PyObject *result = ufunc_now(power_call, pair, 2, 1);
+            if (result != Miss) {
+                return result;
+            }
         }
-        if (numbers) {
-            PyObject *value = PyNumber_Power(values[0], values[1], Py_None);
-            Py_XDECREF(held[0]);
-            Py_XDECREF(held[1]);
-            return number_made(value, strict);
-        }
-        PyObject *result = ufunc_now(power_call, pair, 2, 1);
-        if (result != Miss) {
-            return result;
+        if (power_road != NULL) {
+            int direct = Py_TYPE(base) == Lazy && is_quick_other(exponent);
+            int reflected = !direct && Py_TYPE(exponent) == Lazy && is_quick_scalar(base);
+            if (direct || reflected) {
+                PyObject *result = defer_binary_slot(power_road, base, exponent, reflected);
+                if (result != Miss) {
+                    return result;
+                }
+            }
         }
     }
     return with_own_slot(offsetof(PyNumberMethods, nb_power), (void *)quick_power, (void *)power_before, base, exponent, modulus);
@@ -6377,30 +6724,39 @@ quick_power(PyObject *base, PyObject *exponent, PyObject *modulus)
 static PyObject *
 quick_compare(PyObject *left, PyObject *right, int operation)
 {
-    if (enabled && small_limit != 0 && operation >= 0 && operation < Q_COMPARISONS && comparison_calls[operation] != NULL) {
-        PyObject *pair[2] = {left, right}, *values[2], *held[2];
-        int strict = 0;
+    if (enabled && operation >= 0 && operation < Q_COMPARISONS && comparison_calls[operation] != NULL) {
         forget_declined();
-        PyObject *quick = numbers_now(0, operation, left, right);
-        if (quick != Miss) {
-            return quick;
-        }
-        int numbers = numbers_of(pair, 2, values, held, &strict);
-        if (numbers < 0) {
-            return NULL;
-        }
-        if (numbers) {
-            PyObject *value = number_compared(values[0], values[1], operation);
-            if (value == Miss) {
-                value = PyObject_RichCompare(values[0], values[1], operation);
+        if (small_limit != 0) {
+            PyObject *pair[2] = {left, right}, *values[2], *held[2];
+            int strict = 0;
+            PyObject *quick = numbers_now(0, operation, left, right);
+            if (quick != Miss) {
+                return quick;
             }
-            Py_XDECREF(held[0]);
-            Py_XDECREF(held[1]);
-            return number_made(value, strict);
+            int numbers = numbers_of(pair, 2, values, held, &strict);
+            if (numbers < 0) {
+                return NULL;
+            }
+            if (numbers) {
+                PyObject *value = number_compared(values[0], values[1], operation);
+                if (value == Miss) {
+                    value = PyObject_RichCompare(values[0], values[1], operation);
+                }
+                Py_XDECREF(held[0]);
+                Py_XDECREF(held[1]);
+                return number_made(value, strict);
+            }
+            PyObject *result = ufunc_now(comparison_calls[operation], pair, 2, 1);
+            if (result != Miss) {
+                return result;
+            }
         }
-        PyObject *result = ufunc_now(comparison_calls[operation], pair, 2, 1);
-        if (result != Miss) {
-            return result;
+        Road *road = comparison_roads[operation];
+        if (road != NULL && Py_TYPE(left) == Lazy && is_quick_other(right)) {
+            PyObject *result = defer_binary_slot(road, left, right, 0);
+            if (result != Miss) {
+                return result;
+            }
         }
     }
     return compare_before(left, right, operation);
@@ -6410,11 +6766,23 @@ quick_compare(PyObject *left, PyObject *right, int operation)
 static PyObject *
 quick_subscript(PyObject *target, PyObject *index)
 {
-    if (enabled && small_limit != 0 && Py_TYPE(target) == Lazy) {
+    if (enabled && Py_TYPE(target) == Lazy) {
         forget_declined();
-        PyObject *result = item_now(target, index, NULL);
-        if (result != Miss) {
-            return result;
+        if (small_limit != 0) {
+            PyObject *result = item_now(target, index, NULL);
+            if (result != Miss) {
+                return result;
+            }
+        }
+        PyFrameObject *frame = PyEval_GetFrame();
+        if (frame != NULL) {
+            PyObject *result = plain_item(target, index, frame);
+            if (result == Miss) {
+                result = select_item(target, index, frame);
+            }
+            if (result != Miss) {
+                return result;
+            }
         }
     }
     return subscript_before(target, index);
@@ -6424,21 +6792,48 @@ quick_subscript(PyObject *target, PyObject *index)
 static int
 quick_assign(PyObject *target, PyObject *index, PyObject *value)
 {
-    if (value != NULL && enabled && small_limit != 0 && Py_TYPE(target) == Lazy) {
+    if (value != NULL && enabled && Py_TYPE(target) == Lazy) {
         forget_declined();
         if (is_own_view_at(target, index, value)) {
             return 0;
         }
-        PyObject *result = set_now(target, index, value);
-        if (result == NULL) {
-            return -1;
+        if (small_limit != 0) {
+            PyObject *result = set_now(target, index, value);
+            if (result == NULL) {
+                return -1;
+            }
+            if (result != Miss) {
+                Py_DECREF(result);
+                return 0;
+            }
         }
-        if (result != Miss) {
-            Py_DECREF(result);
-            return 0;
+        PyFrameObject *frame = PyEval_GetFrame();
+        if (frame != NULL) {
+            PyObject *result = set_item(target, index, value, frame);
+            if (result == Miss) {
+                result = set_through(target, index, value, frame);
+            }
+            if (result == NULL) {
+                return -1;
+            }
+            if (result != Miss) {
+                Py_DECREF(result);
+                return 0;
+            }
         }
     }
     return assign_before(target, index, value);
+}
+
+/* What road the class has under a name. NULL when the class has something else there. Borrowed from the class. */
+static Road *
+road_at(PyObject *names, const char *name, int kind)
+{
+    PyObject *road = PyDict_GetItemString(names, name);
+    if (road == NULL || Py_TYPE(road) != &RoadType || ((Road *)road)->kind != kind) {
+        return NULL;
+    }
+    return (Road *)road;
 }
 
 /* What a road on the class calls for an operator: the `operation` of the `Road` the class has under a name. NULL,
@@ -6446,11 +6841,8 @@ quick_assign(PyObject *target, PyObject *index, PyObject *value)
 static PyObject *
 road_operation(PyObject *names, const char *name, int kind)
 {
-    PyObject *road = PyDict_GetItemString(names, name);
-    if (road == NULL || Py_TYPE(road) != &RoadType || ((Road *)road)->kind != kind) {
-        return NULL;
-    }
-    return ((Road *)road)->operation;
+    Road *road = road_at(names, name, kind);
+    return road != NULL ? road->operation : NULL;
 }
 
 /* `quick_slots()`: stand in the slots of `LazyArray` for the operators that carry a road. Called by
@@ -6473,43 +6865,49 @@ module_quick_slots(PyObject *module, PyObject *ignored)
     }
     char *numbers = (char *)Lazy->tp_as_number;
     for (int each = 0; each < Q_BINARY; each++) {
-        PyObject *call = road_operation(names, QUICK_BINARY[each], BINARY);
+        Road *road = road_at(names, QUICK_BINARY[each], BINARY);
         binaryfunc *slot = (binaryfunc *)(numbers + QUICK_BINARY_AT[each]);
-        if (call != NULL && *slot != NULL && *slot != QUICK_BINARY_SLOTS[each]) {
-            Py_XSETREF(binary_calls[each], Py_NewRef(call));
+        if (road != NULL && road->operation != NULL && *slot != NULL && *slot != QUICK_BINARY_SLOTS[each]) {
+            Py_XSETREF(binary_calls[each], Py_NewRef(road->operation));
+            Py_XSETREF(binary_roads[each], (Road *)Py_NewRef((PyObject *)road));
             binary_before[each] = *slot;
             *slot = QUICK_BINARY_SLOTS[each];
         }
     }
     for (int each = 0; each < Q_UNARY; each++) {
-        PyObject *call = road_operation(names, QUICK_UNARY[each], UNARY);
+        Road *road = road_at(names, QUICK_UNARY[each], UNARY);
         unaryfunc *slot = (unaryfunc *)(numbers + QUICK_UNARY_AT[each]);
-        if (call != NULL && *slot != NULL && *slot != QUICK_UNARY_SLOTS[each]) {
-            Py_XSETREF(unary_calls[each], Py_NewRef(call));
+        if (road != NULL && road->operation != NULL && *slot != NULL && *slot != QUICK_UNARY_SLOTS[each]) {
+            Py_XSETREF(unary_calls[each], Py_NewRef(road->operation));
+            Py_XSETREF(unary_roads[each], (Road *)Py_NewRef((PyObject *)road));
             unary_before[each] = *slot;
             *slot = QUICK_UNARY_SLOTS[each];
         }
     }
     for (int each = 0; each < Q_INPLACE; each++) {
-        PyObject *call = road_operation(names, QUICK_INPLACE[each], INPLACE);
+        Road *road = road_at(names, QUICK_INPLACE[each], INPLACE);
         binaryfunc *slot = (binaryfunc *)(numbers + QUICK_INPLACE_AT[each]);
-        if (call != NULL && *slot != NULL && *slot != QUICK_INPLACE_SLOTS[each]) {
-            Py_XSETREF(inplace_calls[each], Py_NewRef(call));
+        if (road != NULL && road->operation != NULL && *slot != NULL && *slot != QUICK_INPLACE_SLOTS[each]) {
+            Py_XSETREF(inplace_calls[each], Py_NewRef(road->operation));
+            Py_XSETREF(inplace_roads[each], (Road *)Py_NewRef((PyObject *)road));
             inplace_before[each] = *slot;
             *slot = QUICK_INPLACE_SLOTS[each];
         }
     }
-    PyObject *call = road_operation(names, "__pow__", BINARY);
-    if (call != NULL && Lazy->tp_as_number->nb_power != NULL && Lazy->tp_as_number->nb_power != quick_power) {
-        Py_XSETREF(power_call, Py_NewRef(call));
+    Road *proad = road_at(names, "__pow__", BINARY);
+    if (proad != NULL && proad->operation != NULL && Lazy->tp_as_number->nb_power != NULL
+        && Lazy->tp_as_number->nb_power != quick_power) {
+        Py_XSETREF(power_call, Py_NewRef(proad->operation));
+        Py_XSETREF(power_road, (Road *)Py_NewRef((PyObject *)proad));
         power_before = Lazy->tp_as_number->nb_power;
         Lazy->tp_as_number->nb_power = quick_power;
     }
     int compared = 1;
     for (int each = 0; each < Q_COMPARISONS; each++) {
-        call = road_operation(names, QUICK_COMPARISONS[each], BINARY);
-        compared = compared && call != NULL;
-        Py_XSETREF(comparison_calls[each], Py_XNewRef(call));
+        Road *road = road_at(names, QUICK_COMPARISONS[each], BINARY);
+        compared = compared && road != NULL && road->operation != NULL;
+        Py_XSETREF(comparison_calls[each], road != NULL ? Py_XNewRef(road->operation) : NULL);
+        Py_XSETREF(comparison_roads[each], road != NULL ? (Road *)Py_NewRef((PyObject *)road) : NULL);
     }
     if (compared && Lazy->tp_richcompare != NULL && Lazy->tp_richcompare != quick_compare) {
         compare_before = Lazy->tp_richcompare;
@@ -8060,6 +8458,30 @@ module_setup(PyObject *module, PyObject *args, PyObject *given)
         return NULL;
     }
     Through = (PyTypeObject *)Py_NewRef(through);
+    {
+        static const char *const COUNTS_DEFERRED[1] = {"deferred"};
+        Py_ssize_t off = -1;
+        if (offsets(Py_TYPE(counts), COUNTS_DEFERRED, 1, &off) == 0) {
+            counts_deferred_at = off;
+        } else {
+            PyErr_Clear();
+            counts_deferred_at = -1;
+        }
+    }
+#if PY_VERSION_HEX >= 0x030C0000
+    if (dict_watcher_id < 0) {
+        dict_watcher_id = PyDict_AddWatcher(dict_watch_callback);
+        if (dict_watcher_id < 0) {
+            PyErr_Clear();
+        }
+    }
+    if (dict_watcher_id >= 0) {
+        PyDict_Watch(dict_watcher_id, graph_names);
+        PyDict_Watch(dict_watcher_id, plans);
+        plans_generation++;
+        refresh_graph_cache();
+    }
+#endif
     Py_RETURN_NONE;
 }
 
