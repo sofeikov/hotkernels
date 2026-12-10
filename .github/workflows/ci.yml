@@ -85,11 +85,15 @@ jobs:
     needs: [runner, scope]
     if: needs.scope.outputs.tests == 'true'
     runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
+    env:
+      # Worker processes on macOS. Six runners share the maintainer's Mac and
+      # its ten cores; a hosted macOS runner has three.
+      DELIVERY_JOBS: 3
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
-          enable-cache: true
+          enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
       # Shared runners are too noisy to time anything, so the speed fixture is skipped.
       - run: uv run judge selftest --no-speed
       # The laws of the lazy layer's fusion, on this architecture. `pytest tests`
@@ -97,39 +101,23 @@ jobs:
       # alone: that the operands of np.maximum and of np.minimum may change
       # places. Builds the fused kernels and the layer's C core. See
       # docs/lazy-laws-design.md.
-      - run: uv run --group dev pytest -n auto tests/test_lazy_laws.py
-
-  # Kernels whose reference C differs by architecture (interp_f64 against
-  # NumPy's ARM64 FMA build; nanstd_*_f64 against bottleneck's ARM64 build).
-  # Split into two balanced jobs so they finish alongside `delivery`.
-  # `--unlocked` because CI checks what the pull request holds, a changed
-  # reference included; the lock is for kernel runs.
-  judge-kernels:
-    needs: [runner, scope]
-    if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.judge_kernels == 'true')
-    runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: interp+nanstd_rows
-            kernels: "interp_f64 nanstd_rows_f64"
-          - name: nanstd_cols+all
-            kernels: "nanstd_cols_f64 nanstd_all_f64"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - env:
-          KERNELS: ${{ matrix.kernels }}
+      - run: uv run --group dev pytest -n "$DELIVERY_JOBS" tests/test_lazy_laws.py
+      # Kernels whose reference C differs by architecture (interp_f64 against
+      # NumPy's ARM64 FMA build; nanstd_*_f64 against bottleneck's ARM64 build).
+      # Kept in `judge` rather than fanned out across extra macOS jobs so the
+      # self-hosted 10-core Mac stays uncontended alongside `delivery` and
+      # `numpy-range`. Skipped on pull requests that touch none of them.
+      # `--unlocked` because CI checks what the pull request holds, a changed
+      # reference included; the lock is for kernel runs.
+      - name: judge check per-architecture kernels
+        if: github.event_name != 'pull_request' || needs.scope.outputs.judge_kernels == 'true'
         run: |
-          for kernel in $KERNELS; do
-            uv run judge check "$kernel" --unlocked
+          for kernel in interp_f64 nanstd_cols_f64 nanstd_rows_f64 nanstd_all_f64; do
+            uv run --no-sync judge check "$kernel" --unlocked
           done
 
   # Every hooked NumPy call and NumPy's own test suite on ARM64 macOS, on the
-  # NumPy in uv.lock. Runs alongside `judge` and `judge-kernels`.
+  # NumPy in uv.lock. Runs alongside `judge` and `numpy-range`.
   delivery:
     needs: [runner, scope]
     if: needs.scope.outputs.tests == 'true'
@@ -142,7 +130,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
-          enable-cache: true
+          enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
       # Every hooked NumPy call, with and without hotkernels installed, on the
       # NumPy in uv.lock.
       - run: uv run delivery check --jobs "$DELIVERY_JOBS"
@@ -154,17 +142,16 @@ jobs:
   # The same check at both ends of the NumPy range hotkernels claims: exactly
   # the floor of `numpy` in hotkernels/pyproject.toml, and the newest release
   # on PyPI. hotkernels is built against the newest NumPy in both, as a wheel
-  # is, so the oldest job also shows that such a build runs on the oldest.
+  # is, so the first step also shows that such a build runs on the oldest.
+  # Kept as one macOS job so `judge`, `delivery`, and `numpy-range` use three
+  # macOS slots total (leaving room on both the 10-core self-hosted Mac and
+  # GitHub's 5-runner hosted macOS cap for `release.yml`).
   numpy-range:
     needs: [runner, scope]
     # Every run on main that is not documentation; on a pull request, only
     # when it touches what this job checks.
     if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.numpy_range == 'true')
     runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
-    strategy:
-      fail-fast: false
-      matrix:
-        end: [oldest, newest]
     env:
       VERSIONS: 'import sys, numpy; print(f"Python {sys.version.split()[0]}, NumPy {numpy.__version__}")'
       # As in the delivery job.
@@ -173,12 +160,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
-          enable-cache: true
+          enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
       # `--with` lays the old NumPy over the locked one when the check runs.
       # Python 3.13 is the newest that NumPy 2.3.0 has wheels for, so it is the
       # last to lose a newer NumPy to build against.
       - name: delivery check on the oldest NumPy hotkernels claims
-        if: matrix.end == 'oldest'
         run: |
           oldest=$(sed -nE 's/^ *"numpy>=([0-9.]+)",$/\1/p' hotkernels/pyproject.toml)
           uv run --python 3.13 --with "numpy==$oldest" python -c "$VERSIONS"
@@ -186,7 +172,6 @@ jobs:
       # Relocks NumPy to its newest release, on the newest Python the wheels
       # are built for, which a new NumPy supports first.
       - name: delivery check on the newest NumPy
-        if: matrix.end == 'newest'
         run: |
           uv run --python 3.14 --upgrade-package numpy python -c "$VERSIONS"
           uv run --python 3.14 --upgrade-package numpy delivery check --jobs "$DELIVERY_JOBS"
