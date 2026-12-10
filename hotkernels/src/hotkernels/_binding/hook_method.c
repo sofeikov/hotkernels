@@ -2628,8 +2628,9 @@ static PyObject *method_reduceat(PyObject *self, PyObject *const *args, Py_ssize
 
 // True when m.any(axis=1) on a matrix of `rows` rows of `cols` elements, cols
 // at least 1, is one NumPy answers faster: above ANY_ROWS_ANY_WIDTH_MAX_N
-// elements, rows longer than ANY_ROWS_MAX_COLS. On x86-64 no call is: the
-// same measurement has not been made there (issue 167).
+// elements, rows longer than ANY_ROWS_MAX_COLS. On x86-64 no call is: on an
+// Intel Core i5-14600KF rows of 1,000 that hold a True were 2.0x faster than
+// NumPy at 1,048,576 elements, and rows of one 1.1x (issue 167).
 static bool any_rows_too_long(npy_intp rows, npy_intp cols) {
 #if defined(__aarch64__)
     return cols > ANY_ROWS_MAX_COLS && rows * cols > ANY_ROWS_ANY_WIDTH_MAX_N;
