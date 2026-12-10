@@ -96,6 +96,9 @@ TIMED_COLUMNS = 4
 # Columns of the timed boolean matrices of any(axis=1): the width its kernel
 # was timed for by the judge.
 ANY_COLUMNS = 22
+# Columns of the timed any(axis=1) matrix at the narrow end of the width
+# range: one column, where NumPy treats the reduction as a copy (issue 167).
+ANY_NARROW_COLUMNS = 1
 # Columns of the two timed any(axis=1) matrices either side of the ARM64
 # bound on long rows (any_rows_too_long in hook_method.c): rows of 320, the
 # longest taken at every size there (ANY_ROWS_MAX_COLS), and rows of 1,000,
@@ -1217,6 +1220,8 @@ TAKEN: tuple[Timed, ...] = (
           lambda m: m.any(axis=1), "any_rows_bool"),
     Timed("any", "np.any(m, axis=1)", f"bool, {ANY_COLUMNS} columns, few True", partial(_matrix, FEW),
           lambda m: np.any(m, axis=1), "any_rows_bool"),
+    Timed("any", "m.any(axis=1)", "bool, one column, few True",
+          partial(_matrix, FEW, columns=ANY_NARROW_COLUMNS), lambda m: m.any(axis=1), "any_rows_bool"),
     Timed("any", "m.any(axis=1)", f"bool, {ANY_BOUND_COLUMNS} columns, few True",
           partial(_matrix, FEW, columns=ANY_BOUND_COLUMNS), lambda m: m.any(axis=1), "any_rows_bool"),
     Timed("any", "m.any(axis=1)", f"bool, {ANY_LONG_COLUMNS:,} columns, few True",
