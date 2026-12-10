@@ -303,14 +303,13 @@ static PyObject *method_sum(PyObject *self, PyObject *const *args, Py_ssize_t na
 // kernel on a buffer of n indices that becomes the result, shrunk with
 // realloc, took 0.5 ms, since macOS moves a block that large.
 //
-// A piece's indices must be the array's, not the piece's. On ARM64 the
+// A piece's indices must be the array's, not the piece's. The
 // nonzero_from_bool kernel is given the index of the piece's first byte and
-// writes them so (docs/nonzero-from-design.md). On x86-64 that kernel is
-// only its C reference so far, and nonzero_bool runs instead: its indices
-// count from the piece's start, and each piece's are offset by it while they
-// are in the first-level cache. That second pass of stores over the indices
-// took 38 µs of the 200 at a million elements, half True, on the Apple M1
-// Pro, a fifth of the call.
+// writes them so, with no second pass over the indices
+// (docs/nonzero-from-design.md). On both architectures it is an assembly
+// kernel; nonzero_bool, which counts from 0, needed that second pass, and took
+// 38 µs of the 200 for it at a million elements, half True, on the Apple M1
+// Pro.
 //
 // Another thread may write to the mask while the lock is released. If the
 // kernel then reports more or fewer indices than were counted, a piece that
@@ -321,8 +320,6 @@ static PyObject *method_sum(PyObject *self, PyObject *const *args, Py_ssize_t na
 // The indices the buffer on the stack holds, 16 KB, and the mask bytes given
 // to the kernel at a time once the result has less room than that.
 #define NONZERO_BLOCK 2048
-
-#if defined(__aarch64__)
 
 // The kernel that serves one-dimensional nonzero, as report() counts it.
 #define NONZERO_1D_KERNEL HK_NONZERO_FROM_BOOL
@@ -356,48 +353,6 @@ static HK_NOINLINE bool nonzero_into(const bool *mask, size_t n, int64_t *out, s
 static inline size_t nonzero_whole(const bool *mask, int64_t *out, size_t n) {
     return nonzero_from_bool(mask, out, n, 0);
 }
-
-#else
-
-// The kernel that serves one-dimensional nonzero, as report() counts it.
-#define NONZERO_1D_KERNEL HK_NONZERO_BOOL
-
-// The indices of the True bytes among the `n` at `mask` into `out`, which
-// holds exactly `count` of them: the number `mask` had when it was counted.
-// False if the mask no longer has `count`, when `out` is not the answer;
-// nothing is written outside `out` all the same.
-static HK_NOINLINE bool nonzero_into(const bool *mask, size_t n, int64_t *out, size_t count) {
-    int64_t on_stack[NONZERO_BLOCK];
-    // The first call: as many mask bytes as the result has room for.
-    size_t placed = count > 0 ? nonzero_bool(mask, out, count) : 0;
-    if (placed > count) HK_DECLINE(false);
-    for (size_t done = count; done < n; done += NONZERO_BLOCK) {
-        const size_t block = n - done < NONZERO_BLOCK ? n - done : NONZERO_BLOCK;
-        int64_t *at = out + placed;
-        const bool direct = count - placed >= block;
-        const size_t found = nonzero_bool(mask + done, direct ? at : on_stack, block);
-        if (found > count - placed) HK_DECLINE(false);
-        const int64_t start = (int64_t)done;
-        // The result is NumPy's allocation and aligned, but it is array data,
-        // read as such (binding.h, hk_any_i64).
-        hk_any_i64 *indices = at;
-        if (direct) {
-            for (size_t i = 0; i < found; i++) indices[i] += start;
-        } else {
-            for (size_t i = 0; i < found; i++) indices[i] = on_stack[i] + start;
-        }
-        placed += found;
-    }
-    return placed == count;
-}
-
-// The indices of the True bytes among the `n` at `mask` into `out`, which
-// has room for `n`. Returns how many.
-static inline size_t nonzero_whole(const bool *mask, int64_t *out, size_t n) {
-    return nonzero_bool(mask, out, n);
-}
-
-#endif
 
 // nonzero of a mask of at most HK_STACK_SCRATCH_BYTES / 8 elements: the
 // mask checked, the kernel run on a buffer on the stack, and the indices

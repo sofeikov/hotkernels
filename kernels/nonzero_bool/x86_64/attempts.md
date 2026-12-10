@@ -1,5 +1,7 @@
 # nonzero_bool attempts (x86_64)
 
+Siblings (see [Families](../../README.md#families)): `nonzero_from_bool` (the same with a start index). After a kept change, check whether it carries to each.
+
 All runs on an Intel Core i5-14600KF (Raptor Lake, performance core, 48 KB first-level and 2 MB second-level cache per core, 24 MB third-level cache shared), Linux, locked, pinned to one performance core by the judge.
 
 What the compiler does with `naive.c` (`clang -O3 -march=native`): the scalar loop, one store and one add of the mask byte per element, about 0.19 ns per element. NumPy takes 0.42 ns per element at 1,048,576 with half selected and 0.69 with 5%.
