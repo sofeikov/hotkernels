@@ -2378,6 +2378,237 @@ fused_stacked_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count
     return PyLong_FromLong(raised);
 }
 
+/* Pairwise leaf summation matching NumPy's exact `pairwise_sum` order for 1 <= len <= 128 elements. */
+static inline double
+pairwise_leaf(const double *p, npy_intp len)
+{
+    if (len < 8) {
+        double s = 0.0;
+        for (npy_intp i = 0; i < len; i++) {
+            s += p[i];
+        }
+        return s;
+    }
+#if defined(__aarch64__)
+    float64x2_t r0 = vld1q_f64(p);
+    float64x2_t r1 = vld1q_f64(p + 2);
+    float64x2_t r2 = vld1q_f64(p + 4);
+    float64x2_t r3 = vld1q_f64(p + 6);
+    npy_intp i = 8;
+    for (; i <= len - 8; i += 8) {
+        r0 = vaddq_f64(r0, vld1q_f64(p + i));
+        r1 = vaddq_f64(r1, vld1q_f64(p + i + 2));
+        r2 = vaddq_f64(r2, vld1q_f64(p + i + 4));
+        r3 = vaddq_f64(r3, vld1q_f64(p + i + 6));
+    }
+    double s = (vpaddd_f64(r0) + vpaddd_f64(r1)) + (vpaddd_f64(r2) + vpaddd_f64(r3));
+    for (; i < len; i++) {
+        s += p[i];
+    }
+    return s;
+#else
+    double r[8];
+    for (int k = 0; k < 8; k++) {
+        r[k] = p[k];
+    }
+    npy_intp i = 8;
+    for (; i < len - len % 8; i += 8) {
+        for (int k = 0; k < 8; k++) {
+            r[k] += p[i + k];
+        }
+    }
+    double s = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+    for (; i < len; i++) {
+        s += p[i];
+    }
+    return s;
+#endif
+}
+
+/* `reduce_program(steps, arrays, operands, block) -> (value, flags), or DECLINED`.
+ *
+ * Runs any multi-step elementwise program into a single block-sized L1 buffer and accumulates the result in
+ * NumPy's exact pairwise summation order, with zero full-array allocation and a single pass over input memory. */
+static PyObject *
+fused_reduce_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
+{
+    if (count != 4 || !PyTuple_CheckExact(args[0]) || !PyLong_CheckExact(args[1]) || !PyTuple_CheckExact(args[2])
+        || !PyLong_CheckExact(args[3])) {
+        PyErr_SetString(PyExc_TypeError, "reduce_program(steps, arrays, operands, block)");
+        return NULL;
+    }
+    Py_ssize_t step_count = PyTuple_GET_SIZE(args[0]);
+    long arrays = PyLong_AsLong(args[1]);
+    Py_ssize_t given = PyTuple_GET_SIZE(args[2]);
+    npy_intp block = PyLong_AsSsize_t(args[3]);
+    if (step_count < 1 || step_count > MOST_STEPS || arrays < 1 || arrays > MOST_OPERANDS || given - arrays < 0
+        || given - arrays > MOST_OPERANDS || block < 128 || block % BLOCK) {
+        PyErr_SetString(PyExc_ValueError, "reduce_program: bad steps, operands, or block");
+        return NULL;
+    }
+    int numbers_given = (int)(given - arrays);
+    program_step steps[MOST_STEPS];
+    int buffers = 0;
+    for (Py_ssize_t place = 0; place < step_count; place++) {
+        PyObject *written = PyTuple_GET_ITEM(args[0], place);
+        program_step *step = &steps[place];
+        long index = PyTuple_CheckExact(written) && PyTuple_GET_SIZE(written) >= 2
+            ? PyLong_AsLong(PyTuple_GET_ITEM(written, 0)) : -1;
+        if (index < 0 || index >= KERNEL_COUNT || KERNELS[index].reduces) {
+            PyErr_SetString(PyExc_ValueError, "reduce_program: a step names no elementwise kernel");
+            return NULL;
+        }
+        step->kernel = &KERNELS[index];
+        int vectors = step->kernel->vectors, scalars = step->kernel->scalars;
+        if (PyTuple_GET_SIZE(written) != 2 + vectors + scalars || vectors + 2 > MOST_INTEGERS || scalars > MOST_NUMBERS) {
+            PyErr_SetString(PyExc_ValueError, "reduce_program: a step has another number of operands than its kernel");
+            return NULL;
+        }
+        long writes = PyLong_AsLong(PyTuple_GET_ITEM(written, 1));
+        int last = place == step_count - 1;
+        if ((last && writes != RESULT) || (!last && (writes < arrays || writes >= arrays + MOST_BUFFERS))) {
+            PyErr_SetString(PyExc_ValueError, "reduce_program: only the last step writes the result, and every other a buffer");
+            return NULL;
+        }
+        step->writes = last ? RESULT : (int)(writes - arrays) + MOST_OPERANDS;
+        if (!last && writes - arrays + 1 > buffers) {
+            buffers = (int)(writes - arrays) + 1;
+        }
+        for (int each = 0; each < vectors; each++) {
+            long reads = PyLong_AsLong(PyTuple_GET_ITEM(written, 2 + each));
+            if (reads < 0 || reads >= arrays + buffers || reads == writes) {
+                PyErr_SetString(PyExc_ValueError, "reduce_program: a step reads what is not there, or what it writes");
+                return NULL;
+            }
+            step->reads[each] = reads < arrays ? (int)reads : (int)(reads - arrays) + MOST_OPERANDS;
+        }
+        for (int each = 0; each < scalars; each++) {
+            long number = PyLong_AsLong(PyTuple_GET_ITEM(written, 2 + vectors + each));
+            if (number < 0 || number >= numbers_given) {
+                PyErr_SetString(PyExc_ValueError, "reduce_program: a step names a number that is not there");
+                return NULL;
+            }
+            step->numbers[each] = (int)number;
+        }
+    }
+    const char *bases[MOST_OPERANDS];
+    PyArrayObject *first = NULL;
+    int in_c_order = 1;
+    for (int place = 0; place < arrays; place++) {
+        PyObject *object = PyTuple_GET_ITEM(args[2], place);
+        if (!PyArray_CheckExact(object)) {
+            return PyLong_FromLong(DECLINED);
+        }
+        PyArrayObject *array = (PyArrayObject *)object;
+        if (PyArray_TYPE(array) != NPY_DOUBLE || !PyArray_ISBEHAVED_RO(array)) {
+            return PyLong_FromLong(DECLINED);
+        }
+        in_c_order = in_c_order && PyArray_IS_C_CONTIGUOUS(array);
+        if (first == NULL) {
+            first = array;
+        } else if (!PyArray_SAMESHAPE(array, first)) {
+            return PyLong_FromLong(DECLINED);
+        }
+        bases[place] = PyArray_BYTES(array);
+    }
+    if (!in_c_order) {
+        int order[MOST_DIMENSIONS], other[MOST_DIMENSIONS];
+        int dimensions = one_run(first, order);
+        if (dimensions < 0) {
+            return PyLong_FromLong(DECLINED);
+        }
+        for (int place = 1; place < arrays; place++) {
+            PyArrayObject *array = (PyArrayObject *)PyTuple_GET_ITEM(args[2], place);
+            if (one_run(array, other) != dimensions || memcmp(order, other, (size_t)dimensions * sizeof(int)) != 0) {
+                return PyLong_FromLong(DECLINED);
+            }
+        }
+    }
+    double floats[MOST_OPERANDS];
+    for (int place = 0; place < numbers_given; place++) {
+        PyObject *object = PyTuple_GET_ITEM(args[2], arrays + place);
+        if (!PyFloat_CheckExact(object)) {
+            return PyLong_FromLong(DECLINED);
+        }
+        floats[place] = PyFloat_AS_DOUBLE(object);
+    }
+    npy_intp total = PyArray_SIZE(first);
+    if (total == 0) {
+        return Py_BuildValue("(di)", 0.0, 0);
+    }
+    if (block > total) {
+        block = total + (BLOCK - total % BLOCK) % BLOCK;
+    }
+    double *memory = scratch_get((size_t)(buffers + 1) * (size_t)block);
+    if (memory == NULL) {
+        return NULL;
+    }
+    double *result = memory + (size_t)buffers * (size_t)block;
+    npy_intp w_off[128], w_len[128];
+    double s_val[64];
+    int w_top = 0, s_top = 0;
+    w_off[w_top] = 0;
+    w_len[w_top++] = total;
+    npy_intp win_start = 0, win_end = 0;
+    feclearexcept(FE_ALL_EXCEPT);
+    while (w_top > 0) {
+        npy_intp off = w_off[--w_top];
+        npy_intp len = w_len[w_top];
+        if (len == 0) {
+            double right = s_val[--s_top];
+            double left = s_val[--s_top];
+            s_val[s_top++] = left + right;
+            continue;
+        }
+        if (len > 128) {
+            npy_intp half = len / 2;
+            half -= half % 8;
+            w_off[w_top] = 0;
+            w_len[w_top++] = 0;
+            w_off[w_top] = off + half;
+            w_len[w_top++] = len - half;
+            w_off[w_top] = off;
+            w_len[w_top++] = half;
+            continue;
+        }
+        if (off + len > win_end) {
+            win_start = off;
+            npy_intp run_len = total - win_start < block ? total - win_start : block;
+            win_end = win_start + run_len;
+            for (Py_ssize_t each = 0; each < step_count; each++) {
+                const program_step *step = &steps[each];
+                int vectors = step->kernel->vectors, scalars = step->kernel->scalars;
+                uintptr_t integers[MOST_INTEGERS] = {0};
+                double values[MOST_NUMBERS] = {0};
+                for (int place = 0; place < vectors; place++) {
+                    int from = step->reads[place];
+                    if (from >= MOST_OPERANDS) {
+                        integers[place] = (uintptr_t)(memory + (size_t)(from - MOST_OPERANDS) * (size_t)block);
+                    } else {
+                        integers[place] = (uintptr_t)(bases[from] + win_start * ELEMENT);
+                    }
+                }
+                integers[vectors] = step->writes == RESULT ? (uintptr_t)result
+                                                           : (uintptr_t)(memory + (size_t)(step->writes - MOST_OPERANDS) * (size_t)block);
+                integers[vectors + 1] = (uintptr_t)run_len;
+                for (int place = 0; place < scalars; place++) {
+                    values[place] = floats[step->numbers[place]];
+                }
+                ((elementwise_kernel)step->kernel->function)(
+                    integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6], integers[7],
+                    values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7]);
+            }
+        }
+        s_val[s_top++] = pairwise_leaf(result + (off - win_start), len);
+    }
+    double answer = 0.0 + s_val[0];
+    int raised = fetestexcept(REPORTED);
+    if (raised) {
+        feclearexcept(FE_ALL_EXCEPT);
+    }
+    return Py_BuildValue("(di)", answer, raised);
+}
+
 static PyMethodDef methods[] = {
     {"stacked_row_sums", (PyCFunction)(void (*)(void))fused_stacked_row_sums, METH_FASTCALL,
      "stacked_row_sums(out, columns, other, first, count) -> the exceptions raised, or DECLINED"},
@@ -2387,6 +2618,8 @@ static PyMethodDef methods[] = {
      "elementwise(kernel, operands, out) -> the exceptions raised, or DECLINED"},
     {"program", (PyCFunction)(void (*)(void))fused_program, METH_FASTCALL,
      "program(steps, arrays, operands, out, block) -> the exceptions raised, or DECLINED"},
+    {"reduce_program", (PyCFunction)(void (*)(void))fused_reduce_program, METH_FASTCALL,
+     "reduce_program(steps, arrays, operands, block) -> (value, the exceptions raised), or DECLINED"},
     {"reduce", (PyCFunction)(void (*)(void))fused_reduce, METH_FASTCALL,
      "reduce(kernel, operands) -> (value, the exceptions raised), or DECLINED"},
     {"row_sums", (PyCFunction)(void (*)(void))fused_row_sums, METH_FASTCALL,

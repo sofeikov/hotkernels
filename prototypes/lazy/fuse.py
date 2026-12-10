@@ -2147,6 +2147,16 @@ class _Group:
             for length in self.shape:
                 count *= length
             value: Any = np.float64(total / count) if kernel.mean else np.float64(total)
+        elif self.result in REDUCTIONS:
+            answer = _fused.reduce_program(self.steps, self.arrays, operands, BLOCK_ELEMENTS)
+            if answer == _fused.DECLINED:
+                STATS.declined += 1
+                return False
+            total, raised = answer
+            count = 1
+            for length in self.shape:
+                count *= length
+            value = np.float64(total / count) if self.result == Op.MEAN else np.float64(total)
         else:
             raised, value = self._elementwise(write, operands, how, node.origin)
             if raised == _fused.DECLINED:
@@ -3106,6 +3116,10 @@ def _replayed(expression: Expression, key: tuple, planned: Plan) -> bool:
     for earlier, later in shared:
         if operands[earlier] is not operands[later]:
             return False
+    if expression.result in REDUCTIONS:
+        for place in places[:arrays]:
+            if getattr(operands[place], "shape", expression.shape) != expression.shape:
+                return False
     top, root = expression.term, expression.root
     own = root if expression.result == Result.STORE else top.node
     if own.origin in _flagged:
@@ -3214,7 +3228,7 @@ def _plan_expression(expression: Expression, planned: Plan, several: bool = Fals
     """
     _plan_as_read(expression, planned, several)
     group = planned.groups.get(expression.root.number)
-    if group is None or not group.steps or not expression.shape or expression.shape[-1] >= ROW_VALUES_BELOW:
+    if group is None or not group.steps or group.result in REDUCTIONS or not expression.shape or expression.shape[-1] >= ROW_VALUES_BELOW:
         return
     top = expression.term
     whole = count_operations(top) - (0 if expression.result == Result.STORE else 1)
@@ -3289,13 +3303,18 @@ def _plan_as_read(expression: Expression, planned: Plan, several: bool = False) 
     below = {part.node.number for placed in tiles.values() if not placed.kernel.reduces
              for part in placed.shape.vectors if type(part) is Term and part.node.number in tiles
              and part.node.number not in outside and not tiles[part.node.number].kernel.reduces}
+    # When a sum/mean over an expression did not match a dedicated reduction kernel, its tiled inner program
+    # can be reduced directly in one pass via `_fused.reduce_program` without materializing the inner array.
+    reduce_inner = (top.operands[0] if expression.result in REDUCTIONS and top.node.number not in tiles
+                    and len(top.operands) == 1 and type(top.operands[0]) is Term else None)
     for number, placed in tiles.items():
         if number in below:
             continue
         shape, kernel = placed.shape, placed.kernel
         at_top = shape.top is top
+        folding = reduce_inner is not None and shape.top is reduce_inner and not kernel.reduces and number not in outside
         # A stored expression's value is the write's: the node at the top of the tree is inside the group too.
-        own = root if at_top and stores else shape.top.node
+        own = root if (at_top and stores) or folding else shape.top.node
         if own.origin in _flagged:
             continue  # This line's kernel raised an exception NumPy reports: its operations are NumPy's now.
         if kernel.reduces:
@@ -3315,10 +3334,22 @@ def _plan_as_read(expression: Expression, planned: Plan, several: bool = False) 
                 continue  # Larger than `_fused` takes: left to NumPy's calls.
             sources, covered, watched = program.arrays + program.numbers, program.covered, program.watched
             steps, arrays, names = program.finished(), len(program.arrays), tuple(program.names)
-            result, only = Result.STORE if at_top and stores else Result.ARRAY, None
-            if at_top and len(covered) == count_operations(top) and len(planned.groups) == groups_before:
-                # One program for the whole expression: the next expression of this shape is planned from here.
-                _remember(key, expression, steps, arrays, names, sources)
+            if folding and (not program.arrays or any(getattr(src, "shape", expression.shape) != expression.shape for src in program.arrays)):
+                # Broadcast arrays are declined by `reduce_program`; keep the inner expression fused as an array.
+                folding = False
+                own = shape.top.node
+                if own.origin in _flagged:
+                    continue
+            if folding:
+                covered.append(root)
+                result, only = expression.result, None
+                if len(covered) == count_operations(top) and len(planned.groups) == groups_before:
+                    _remember(key, expression, steps, arrays, names, sources)
+            else:
+                result, only = Result.STORE if at_top and stores else Result.ARRAY, None
+                if at_top and len(covered) == count_operations(top) and len(planned.groups) == groups_before:
+                    # One program for the whole expression: the next expression of this shape is planned from here.
+                    _remember(key, expression, steps, arrays, names, sources)
         watched |= _watched_under(own.errstate)
         members = sorted((node for node in covered if node is not own), key=_number)
         planned.groups[own.number] = _Group(only, steps, arrays, names, sources, members, watched, result,
