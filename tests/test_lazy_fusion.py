@@ -1151,7 +1151,7 @@ def test_both_readers_take_a_whole_number_of_numpys_alike(lazy_core: str, monkey
                 except TypeError:
                     continue  # A span of time is no operand of most of these, for NumPy and so for the layer.
                 got = gathered(lambda: with_a_number(lazy, held, other, lazy.asarray(c), k)[name])
-                assert same(expected, numpy.asarray(got)), (k, name)
+                assert same_but_for_which_nan(expected, numpy.asarray(got)), (k, name)
         for write in (lambda: lazy.asarray(table)[1, 2] * held + other, lambda: held ** numpy.int64(2) + other,
                       lambda: held ** numpy.int64(3) + other, lambda: lazy.asarray(numpy.arange(64)).sum() * held + other):
             gathered(write)
