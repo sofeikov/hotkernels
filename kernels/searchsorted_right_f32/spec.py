@@ -74,6 +74,10 @@ KERNEL = Kernel(
         Scalar("needles", "usize", NEEDLES),
     ],
     oracle=oracle,
+    # NumPy's `np.searchsorted(a, v, side="right")` takes branches that depend on the data, and on
+    # the judge's few timing inputs the processor learns them, so NumPy is timed on fresh inputs
+    # (docs/numpy-pool-design.md).
+    numpy_branches=True,
     scalar_sets=[ScalarSet(name, {"needles": count}) for name, count in BOUNDARY_NEEDLES.items()]
     + [ScalarSet("many", {"needles": MANY_NEEDLES}, timed=True)],
     draw_scalars=draw_scalars,

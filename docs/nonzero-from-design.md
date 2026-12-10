@@ -75,8 +75,8 @@ With half selected every row is now within about 10% of the kernel alone. With f
 
 ## What remains
 
-- **x86-64.** `nonzero_from_bool` has no x86-64 kernel, so there it is its C reference and the binding runs `nonzero_bool` with the offsets, as before. Writing it is the same small change to that machine's `nonzero_bool` kernel: start the index register at `start` where it starts at 0. Once it passes `judge check` there, the binding's ARM64 path serves both, and `nonzero_bool` serves nothing.
-- **Few selected.** What is left is the count, about 12 µs a million bytes against kernels of 48 to 91 µs. Only taking the check out of the binding takes it out of the path (issue 8, second option), and even then the count sizes the result.
+- **x86-64.** `nonzero_from_bool` has no x86-64 kernel, so there it is its C reference and the binding runs `nonzero_bool` with the offsets, as before. Writing it is the same small change to that machine's `nonzero_bool` kernel: start the index register at `start` where it starts at 0. Once it passes `judge check` there, the binding's ARM64 path serves both, and `nonzero_bool` serves nothing. This is [issue 483](https://github.com/sofeikov/hotkernels/issues/483).
+- **Few selected.** What is left is the count, about 12 µs a million bytes against kernels of 48 to 91 µs. Measured since, the check costs nothing at a million bytes: the pass is the read of the mask, and a count without the check costs the same. Only a path with no pass at all closes it, which needs the check gone first (issue 8, second option): [selection-count-design.md](selection-count-design.md) and [issue 482](https://github.com/sofeikov/hotkernels/issues/482).
 
 ## Checks
 

@@ -90,5 +90,9 @@ KERNEL = Kernel(
     returns="void",
     args=[In("x", "i64"), In("test", "i64", len=TEST_VALUES, classes=TEST_CLASSES), Out("out", "bool"), Size("n")],
     oracle=oracle,
+    # NumPy's `np.isin(x, test)` takes branches that depend on the data, and on the judge's few
+    # timing inputs the processor learns them, so NumPy is timed on fresh inputs (docs/numpy-pool-
+    # design.md).
+    numpy_branches=True,
     distributions={"mostly_misses": _mostly_misses, "wide_values": _wide_values},
 )
