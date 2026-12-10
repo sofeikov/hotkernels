@@ -137,6 +137,9 @@ const kernel = (name, how = "") => ({ kind: "kernel", name, how });
 const inexactKernel = (name) => ({ kind: "kernel", name, how: "", inexact: true });
 const builtin = (name, how = "") => ({ kind: "builtin", name, how });
 const LANE = { kind: "lane", name: "ufunc_lane" };
+// NumPy's own loop of a ufunc whose loop the binding replaced, called by the
+// reduceat hook once per run (hook_method.c, try_reduceat_loop).
+const OWN_LOOP = { kind: "ownloop", name: "NumPy's loop" };
 
 // An element type the reader can pick: its label, what serves it, and what more it needs.
 const T = (label, serve, more = {}) => ({ label, serve, ...more });
@@ -903,7 +906,7 @@ const STATEMENTS = [
     path: [
       { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.maximum from the others by the object it is called on.",
         checks: (c) => [...common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
-          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN, and on x86-64 no NaN at all (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
     ],
   },
   { // hook_method.c method_reduceat, the ufunc type's method.
@@ -912,7 +915,16 @@ const STATEMENTS = [
     path: [
       { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.minimum from the others by the object it is called on.",
         checks: (c) => [...common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
-          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN, and on x86-64 no NaN at all (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
+    ],
+  },
+  { // hook_method.c method_reduceat, try_reduceat_loop.
+    family: ACC, code: "np.add.reduceat(x, starts)", array: "x",
+    types: [T("float64", OWN_LOOP), T("float32", OWN_LOOP), OTHER], typeText: "elements are float64 or float32, whose add loop the binding replaces (also np.subtract; np.multiply, np.divide and np.remainder on float64)",
+    path: [
+      { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook finds that the binding replaced this ufunc's loop for x's type.",
+        checks: (c) => common(c, { layout: "x is one-dimensional, contiguous and aligned, with at least one element",
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "the loop raised no floating-point exception NumPy reports (otherwise NumPy makes the call again and warns or raises)"] }) },
     ],
   },
   { // hook_ufunc.c call_lane.
@@ -1139,6 +1151,11 @@ function drawServe(step) {
     return h("div", { class: "rt-box rt-out kernel" },
       h("div", { class: "title" }, "NumPy's own inner loop, called directly"),
       h("p", {}, "The loop NumPy would have run, asked for once for this ufunc and these operand types and kept. The binding allocates the output and calls the loop with NumPy's counts and strides, so the result is NumPy's by construction. Floating-point errors go to NumPy's own handler, so warnings and np.errstate are unchanged."));
+  }
+  if (step.kind === "ownloop") {
+    return h("div", { class: "rt-box rt-out kernel" },
+      h("div", { class: "title" }, "NumPy's own inner loop, called directly"),
+      h("p", {}, "The binding replaced this ufunc's loop for in-place arithmetic and kept NumPy's. It calls NumPy's loop once per run, with the arguments NumPy's reduceat would give it, so the result is NumPy's by construction, and skips the replacement's cost on every run. No kernel serves the call, so it is not counted."));
   }
   if (step.kind === "builtin") {
     return h("div", { class: "rt-box rt-out kernel" },
