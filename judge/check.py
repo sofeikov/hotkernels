@@ -14,7 +14,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .build import ARCH, BUILD, BuildError, build_asm, build_harness, build_naive
+from .build import ARCH, BUILD, BuildError, build_asm, build_harness, build_naive, c_stack_issues
 from .lint import lint_source
 from .render import render
 from .spec import Kernel, load_spec
@@ -107,13 +107,17 @@ def build_all(kernel_dir: Path, asm: Path | None = None, tag: str = KERNEL,
 
     A kernel directory without assembly for this architecture is a C kernel:
     its naive reference is the implementation. It builds without an assembly
-    library. An explicitly named `asm` that does not exist is still an error.
+    library, and the stack rule reads the compiler's listing of its C. An
+    explicitly named `asm` that does not exist is still an error.
     """
     k = load_spec(kernel_dir)
     if asm is None and not (kernel_dir / ARCH / "kernel.s").exists():
         try:
-            return Built(k, kernel_dir, None, None, build_naive(k, kernel_dir / "naive.c"),
-                         build_harness(k)), None, k
+            naive = build_naive(k, kernel_dir / "naive.c")
+            issues = c_stack_issues(k, kernel_dir / "naive.c")
+            if issues:
+                return None, Failure(LINT, issues[0], issues[1:]), k
+            return Built(k, kernel_dir, None, None, naive, build_harness(k)), None, k
         except BuildError as e:
             lines = str(e).splitlines() or ["build failed"]
             return None, Failure(BUILD_FAILED, lines[0], lines[1:_MAX_BUILD_DETAIL_LINES]), k
