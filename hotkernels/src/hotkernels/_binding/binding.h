@@ -120,7 +120,7 @@ typedef enum {
     HK_UFUNC_LANE,
     // Calls whose cost is NumPy's Python wrapper, answered without it
     // (hook_function.c): np.nanargmax by the argmax kernels, np.mean by
-    // sum_f64 and np.flatnonzero by nonzero_bool, each counted apart from
+    // sum_f64 and np.flatnonzero by nonzero_from_bool, each counted apart from
     // the kernel's own calls; and np.ix_ by a loop of the binding's own.
     HK_NANARGMAX_F32, HK_NANARGMAX_F64, HK_MEAN_F64, HK_FLATNONZERO_BOOL, HK_IX_I64,
     // Short-array loops of the binding's own for calls whose compiled C is
@@ -1033,13 +1033,13 @@ PyObject *hk_try_compress(PyObject *x, PyObject *mask);
 PyObject *hk_try_take(PyObject *array, PyObject *index, bool flat);
 
 // The positions where a contiguous boolean array is True, as the tuple
-// NumPy's nonzero returns: for one dimension the nonzero_bool kernel, and for
+// NumPy's nonzero returns: for one dimension the nonzero_from_bool kernel, and for
 // two (C order) the nonzero_2d_bool kernel. In hook_method.c.
 PyObject *hk_try_nonzero(PyObject *mask);
 
 // np.flatnonzero(mask) for a C-contiguous boolean array of any number of
 // dimensions: the int64 array of the flat positions of its True elements,
-// from the nonzero_bool kernel, or NULL with no exception set when the call
+// from the nonzero_from_bool kernel, or NULL with no exception set when the call
 // is NumPy's (a byte other than 0 or 1). The caller has tested hk_is_flat.
 // In hook_method.c.
 PyObject *hk_try_flatnonzero(PyObject *mask);

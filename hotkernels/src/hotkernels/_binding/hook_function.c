@@ -1639,7 +1639,7 @@ static void prepare_clip(PyObject *object) {
 // ------------------------------------------------------------------- where
 //
 // np.where has two operations behind one name. With the condition alone it
-// gives the positions that are True, as np.nonzero does: the nonzero_bool
+// gives the positions that are True, as np.nonzero does: the nonzero_from_bool
 // kernel, and for a matrix the nonzero_2d_bool kernel, counted under
 // nonzero. With `x` and `y` it selects, element by element, from `x` where
 // the condition is True and from `y` where it is not: the where_f64 and

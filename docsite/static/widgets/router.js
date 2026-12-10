@@ -150,9 +150,9 @@ const MASK_CLEAN = "every mask byte is 0 or 1 (the mask is read once to check)";
 // How the int64 argsort kernel serves times (sort_stable.c, "times"): NaT is
 // the int64 minimum and sorts last, which the keys the kernel is given do.
 const TIME_HOW = "on keys that keep the times' order and put NaT after the latest of them";
-// One-dimensional nonzero: nonzero_from_bool on ARM64, nonzero_bool on x86-64
-// until the first has a kernel there (docs/nonzero-from-design.md).
-const NONZERO_1D_HOW = "on ARM64; on x86-64 nonzero_bool, with each piece's indices offset after it";
+// One-dimensional nonzero: nonzero_from_bool on both architectures, given the
+// index of each piece's first byte (docs/nonzero-from-design.md).
+const NONZERO_1D_HOW = "in pieces as long as the room left in the result, each given the index of its first byte";
 const NONZERO_LAYOUT = "mask is contiguous and one-dimensional, or a C-ordered matrix (served by nonzero_2d_bool)";
 const SKIPPED = "Skipped: the hook answered before it ran. On a small array the wrapper is most of the cost of the call.";
 const SLOT_NOTE = "NumPy calls this entry with one contiguous run of elements, having copied the data first if the array was strided. The array's class no longer matters here.";

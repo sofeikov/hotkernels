@@ -88,7 +88,7 @@ The table lists the pairs whose `kernel.s` files, with registers, lane widths, n
 | Element width | `clip_f32` and `clip_f64`, `cumsum_f32` and `cumsum_f64` | both | Lane counts, shifts and the element size |
 | Element width | `fmax_reduce_f32` and `fmax_reduce_f64`, `fmin_reduce_f32` and `fmin_reduce_f64` | ARM64 | Lane counts and the across-lanes reduction |
 | Element type | `count_nonzero_f64` and `count_nonzero_i64`, `bincount_i16` and `bincount_i64` | x86-64 | The compare or the width of the load and the offsets |
-| Start index | `nonzero_bool` and `nonzero_from_bool` | ARM64 | The second takes the index of its first mask byte |
+| Start index | `nonzero_bool` and `nonzero_from_bool` | both | The second takes the index of its first mask byte |
 
 The same name on the other architecture is not necessarily a copy: `searchsorted_f64` and `searchsorted_right_f64` on x86-64, `argmax_f32` and `argmax_f64` on ARM64, and the `fmax_reduce` and `fmin_reduce` pairs on ARM64 are separate designs.
 

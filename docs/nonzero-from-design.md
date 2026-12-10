@@ -1,6 +1,6 @@
 # Selection from Python: the rest of issue 20
 
-[Issue 20](https://github.com/sofeikov/hotkernels/issues/20) asks that `x[mask]` and `np.nonzero(mask)` from Python come within about 10% of the judge's figures at 1,048,576 elements. [Pull request 386](https://github.com/sofeikov/hotkernels/pull/386) took most of the way: the mask is counted first and the kernel runs straight into a result of the final size, in pieces that fit the room left ([delivery-design.md](delivery-design.md#selection-into-the-result)). This document is about what that left: `np.nonzero`, and every selection with few elements selected. Everything here was measured on the Apple M1 Pro.
+[Issue 20](https://github.com/sofeikov/hotkernels/issues/20) asks that `x[mask]` and `np.nonzero(mask)` from Python come within about 10% of the judge's figures at 1,048,576 elements. [Pull request 386](https://github.com/sofeikov/hotkernels/pull/386) took most of the way: the mask is counted first and the kernel runs straight into a result of the final size, in pieces that fit the room left ([delivery-design.md](delivery-design.md#selection-into-the-result)). This document is about what that left: `np.nonzero`, and every selection with few elements selected. Everything here was measured on the Apple M1 Pro, except the section [On x86-64](#on-x86-64), which was measured on the Intel Core i5-14600KF.
 
 ## Where it stood
 
@@ -52,9 +52,9 @@ Running the compress kernels whole instead of in pieces of 2,048 changed nothing
 1. **The count is NEON on ARM64** (`hk_mask_count_clean` in `hook_index.c`). x86-64 keeps the C, compiled there for AVX2.
 2. **A new kernel, `nonzero_from_bool`**, with a spec, a naive C reference and an ARM64 kernel. Its scalar `start` is checked at 0, 1, a mixed bit pattern, past 2^32, near the top of its domain (`start + n <= 2^63`) and at four drawn values a run; its time does not depend on `start`, so only the default is timed. The ARM64 kernel is `nonzero_bool`'s: that kernel keeps the index of the next mask byte in `x3`, sets it to 0 on entry and adds it to every index it writes, and `x3` is where the fourth argument arrives. Leaving out that one instruction, and starting the short-array path's index vector from `x3`, is the whole change.
 3. **One-dimensional `np.nonzero`, `np.where(mask)` and `np.flatnonzero` run `nonzero_from_bool` on ARM64.** The first piece is `count` mask bytes long, each after it as long as the room the pieces before left; once less room is left than 2,048 indices, pieces of 2,048 go through a buffer on the stack and their indices are copied in. At a million elements with half True the room halves from piece to piece: ten calls, the last two through the stack. With 5% True it shrinks by a twentieth a piece: 84 calls, the last 20 through the stack.
-4. **`report()` names the kernel that serves the call.** On ARM64 the `nonzero_from_bool` row counts the calls and `nonzero_bool` is shown as not installed, with the reason; on x86-64 the other way round, until `nonzero_from_bool` has an x86-64 kernel. Either way 69 kernels are installed, and there are 72.
+4. **`report()` names the kernel that serves the call.** The `nonzero_from_bool` row counts the calls and `nonzero_bool` is shown as not installed, with the reason. On x86-64 this was the other way round until `nonzero_from_bool` had an x86-64 kernel ([On x86-64](#on-x86-64)). Either way 69 kernels are installed, and there are 72.
 
-`nonzero_bool` stays. Its x86-64 kernel serves the call there, and the judge keeps it as the reference point it has been for the kernels after it.
+`nonzero_bool` stays. It serves no call, and the judge keeps it as the reference point it has been for the kernels after it.
 
 ## Results
 
@@ -75,10 +75,28 @@ With half selected every row is now within about 10% of the kernel alone. With f
 
 ## What remains
 
-- **x86-64.** `nonzero_from_bool` has no x86-64 kernel, so there it is its C reference and the binding runs `nonzero_bool` with the offsets, as before. Writing it is the same small change to that machine's `nonzero_bool` kernel: start the index register at `start` where it starts at 0. Once it passes `judge check` there, the binding's ARM64 path serves both, and `nonzero_bool` serves nothing. This is [issue 483](https://github.com/sofeikov/hotkernels/issues/483).
 - **Few selected.** What is left is the count, about 12 µs a million bytes against kernels of 48 to 91 µs. Measured since, the check costs nothing at a million bytes: the pass is the read of the mask, and a count without the check costs the same. Only a path with no pass at all closes it, which needs the check gone first (issue 8, second option): [selection-count-design.md](selection-count-design.md) and [issue 482](https://github.com/sofeikov/hotkernels/issues/482).
+
+## On x86-64
+
+[Issue 483](https://github.com/sofeikov/hotkernels/issues/483) asked for the same on the Intel Core i5-14600KF. Until then `nonzero_from_bool` was its C reference there, and the binding ran `nonzero_bool` with the second pass of offsets.
+
+**The kernel** is that machine's `nonzero_bool` with its indices counted from `start`. The x86-64 `nonzero_bool` keeps the index of a block's first element in `r11`, which also addresses the block's mask bytes, so the mask pointer is moved back by `start` on entry and `r11` starts at `start`; the lanes of the index vector start at `start` too, and the one-element path adds it. No instruction is added to a loop ([kernels/nonzero_from_bool/x86_64/attempts.md](../kernels/nonzero_from_bool/x86_64/attempts.md)). `uv run judge check nonzero_from_bool`: pass, 17,533 cases. `uv run judge run nonzero_from_bool`: 2.81x over the naive C, 142.1 µs half selected and 37.0 µs few at a million, against 142.1 µs and 36.0 µs for `nonzero_bool` in the same minutes.
+
+**The binding** drops its x86-64 path: `nonzero_into` in `hook_method.c` is the one above on both architectures, and `NONZERO_1D` in `hooks.py` is `nonzero_from_bool` on both.
+
+**Results.** `uv run delivery time --only nonzero`, pinned to one performance core, before and after, against the judge's kernel time; the load average was 1.5 to 1.8 with the desktop running, so the figures are good to a few percent. The share is the kernel's time over the time from Python, as in [selection-count-design.md](selection-count-design.md).
+
+| Statement, 1,048,576 elements | Before | After | Kernel alone (judge) | Share before | Share after |
+|---|---|---|---|---|---|
+| `np.nonzero(mask)`, half selected | 186 µs | 155 µs | 142.1 µs | 76% | 92% |
+| `np.where(mask)`, half selected | 187 µs | 154 µs | 142.1 µs | 76% | 92% |
+| `np.nonzero(mask)`, few selected | 57.4 µs | 48.9 µs | 37.0 µs | 64% | 76% |
+
+The same paths rebuilt in C around the x86-64 kernels, on one random mask of a million bytes, best of 400 runs, each column interleaved: the old path, `nonzero_bool` and the offsets, took 168.5 µs with half True and 53.2 µs with 5%; the new one 148.2 µs and 48.1 µs, against the kernel alone at 136.6 µs and 35.8 µs. The offsets were 20 µs of the call with half True, an eighth of it, a smaller share than the M1 Pro's fifth. What is left is the pass over the mask, 10.4 µs a million bytes here, and with few selected that is still a fifth of the kernel's time: [selection-count-design.md](selection-count-design.md#x86-64).
 
 ## Checks
 
 - `uv run judge check nonzero_from_bool --unlocked`: pass, 16,708 cases, the C reference and the ARM64 kernel.
+- `uv run judge check nonzero_from_bool` on the Intel Core i5-14600KF: pass, 17,533 cases, the x86-64 kernel.
 - `uv run delivery check`: 690,884 calls, 0 failed. Its `np.nonzero` cases around the pieces gained random masks with 0.1%, 5% and 50% True at each size around a block's edge, which make runs of pieces that shrink with the room; the cases that expected `nonzero_bool` expect the kernel that serves the call on the machine.

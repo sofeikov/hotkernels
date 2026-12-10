@@ -116,14 +116,12 @@ ATAN2 = "arctan2"
 ATAN2_ARM64_ONLY = "ARM64 only: see docs/atan2-design.md"
 
 # The kernel that serves np.nonzero on a one-dimensional mask, and
-# np.flatnonzero. On ARM64 it is nonzero_from_bool, which writes the indices
-# of a piece of the mask counted from the piece's start, so the binding runs
-# it into the result in pieces with no second pass; on x86-64 that kernel is
-# only its C reference so far, and nonzero_bool serves the call.
-NONZERO_1D = "nonzero_from_bool" if ON_ARM64 else "nonzero_bool"
-# Why the other of the two is not installed.
-NONZERO_BOOL_NOT_ON_ARM64 = "on ARM64 nonzero_from_bool serves it: see docs/nonzero-from-design.md"
-NONZERO_FROM_ARM64_ONLY = "ARM64 only so far: see docs/nonzero-from-design.md"
+# np.flatnonzero: nonzero_from_bool, which writes the indices of a piece of
+# the mask counted from the piece's start, so the binding runs it into the
+# result in pieces with no second pass over the indices.
+NONZERO_1D = "nonzero_from_bool"
+# Why nonzero_bool, the same kernel counting from 0, is not installed.
+NONZERO_BOOL_NOT_INSTALLED = "nonzero_from_bool serves it: see docs/nonzero-from-design.md"
 # The hooks that deliver the one-dimensional nonzero kernel.
 NONZERO_HOOKS = ("method.nonzero", "function.where")
 # Points of the arctan2 probe: atan2_f64 reproduces one C library's atan2, so
@@ -2259,12 +2257,10 @@ KERNELS: tuple[KernelInfo, ...] = (
     # its width.
     KernelInfo("scatter_f32", "x[idx] = v", "float32", "scatter", ("index.set", "method.put"), builtin=True),
     KernelInfo("scatter_f64", "x[idx] = v", "float64", "scatter", ("index.set", "method.put"), builtin=True),
-    # One-dimensional nonzero: one of these two serves it, by architecture
-    # (NONZERO_1D).
-    KernelInfo("nonzero_bool", "np.nonzero", "bool", "nonzero", () if ON_ARM64 else NONZERO_HOOKS,
-               unbound_reason=NONZERO_BOOL_NOT_ON_ARM64 if ON_ARM64 else None),
-    KernelInfo("nonzero_from_bool", "np.nonzero", "bool", "nonzero", NONZERO_HOOKS if ON_ARM64 else (),
-               unbound_reason=None if ON_ARM64 else NONZERO_FROM_ARM64_ONLY),
+    # One-dimensional nonzero: nonzero_from_bool serves it (NONZERO_1D), and
+    # nonzero_bool, the same kernel counting from 0, is not installed.
+    KernelInfo("nonzero_bool", "np.nonzero", "bool", "nonzero", (), unbound_reason=NONZERO_BOOL_NOT_INSTALLED),
+    KernelInfo("nonzero_from_bool", "np.nonzero", "bool", "nonzero", NONZERO_HOOKS),
     # The same call on a C-ordered matrix.
     KernelInfo("nonzero_2d_bool", "np.nonzero, matrix", "bool", "nonzero", NONZERO_HOOKS),
     # The nonzero kernel serving np.flatnonzero, counted apart.
