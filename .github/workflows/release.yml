@@ -175,10 +175,6 @@ jobs:
 
   test:
     needs: [build, runner]
-    # On a pull request, test the oldest and newest Python on macOS (3.11 and
-    # 3.14) to stay within the hosted macOS runner cap alongside ci.yml; Linux
-    # still tests all four, and tags / rehearsals test all four on macOS too.
-    if: github.event_name != 'pull_request' || matrix.python == '3.11' || matrix.python == '3.14'
     runs-on: ${{ needs.runner.outputs.runner }}
     env:
       # Worker processes of `delivery check`. On a pull request the jobs can
@@ -187,12 +183,11 @@ jobs:
       DELIVERY_JOBS: 3
     strategy:
       fail-fast: false
+      # On a pull request, test the oldest and newest Python on macOS (3.11 and
+      # 3.14) to stay within the hosted macOS runner cap alongside ci.yml; Linux
+      # still tests all four, and tags / rehearsals test all four on macOS too.
       matrix:
-        include:
-          - { python: "3.11", tag: cp311 }
-          - { python: "3.12", tag: cp312 }
-          - { python: "3.13", tag: cp313 }
-          - { python: "3.14", tag: cp314 }
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"python":"3.11","tag":"cp311"},{"python":"3.14","tag":"cp314"}]' || '[{"python":"3.11","tag":"cp311"},{"python":"3.12","tag":"cp312"},{"python":"3.13","tag":"cp313"},{"python":"3.14","tag":"cp314"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
