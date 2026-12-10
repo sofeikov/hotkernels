@@ -464,6 +464,7 @@ static PyObject *cached_settings_var = NULL; /* Borrowed from `graph_names`. */
 static PyObject *cached_last_tuple = NULL;   /* Borrowed from `graph_names`. */
 static PyObject *cached_observer = NULL;     /* Borrowed from `graph_names`, NULL when None/missing. */
 static uint64_t plans_generation = 1;
+static uint64_t specs_generation = 1;
 
 static void
 refresh_graph_cache(void)
@@ -503,6 +504,11 @@ dict_watch_callback(PyDict_WatchEvent event, PyObject *dict, PyObject *key, PyOb
             || event == PyDict_EVENT_DEALLOCATED) {
             plans_generation++;
         }
+    } else if (dict == specs) {
+        if (event == PyDict_EVENT_CLEARED || event == PyDict_EVENT_DELETED || event == PyDict_EVENT_MODIFIED
+            || event == PyDict_EVENT_DEALLOCATED) {
+            specs_generation++;
+        }
     } else {
         globals_generation++;
         if (event == PyDict_EVENT_DEALLOCATED) {
@@ -540,19 +546,98 @@ watch_globals_dict(PyObject *dict)
 }
 #endif
 
-/* Direct-mapped 4-probe C cache for `remembered_plan` on 1- and 2-operand no-kwarg calls.
+/* Direct-mapped C cache for `(shape, dtype_ptr) -> spec_number` of plain `ndarray` operands, avoiding
+ * `PyObject_GetAttr("shape"/"dtype")` and tuple allocations on `h @ params["w"]`, `x + bias`, `gain * x`. */
+#define NDSPEC_SLOTS 256
+#define NDSPEC_MAX_DIMS 4
+typedef struct {
+    uint64_t gen;
+    int ndim;
+    npy_intp dims[NDSPEC_MAX_DIMS];
+    PyObject *descr; /* Borrowed while gen == specs_generation. */
+    long long spec;
+} NdSpecSlot;
+static NdSpecSlot ndspec_cache[NDSPEC_SLOTS];
+
+static inline size_t
+ndspec_hash(int ndim, const npy_intp *dims, PyObject *descr)
+{
+    uint64_t h = (uint64_t)(uintptr_t)descr ^ ((uint64_t)ndim << 48);
+    for (int i = 0; i < ndim; i++) {
+        h = (h * 0x9E3779B97F4A7C15ULL) ^ (uint64_t)dims[i];
+    }
+    return (size_t)((h * 0x9E3779B97F4A7C15ULL) >> (64 - 8));
+}
+
+static inline int
+lookup_ndarray_spec(PyArrayObject *arr, long long *out)
+{
+    int ndim = PyArray_NDIM(arr);
+    if (ndim > NDSPEC_MAX_DIMS) {
+        return 0;
+    }
+    const npy_intp *dims = PyArray_DIMS(arr);
+    PyObject *descr = (PyObject *)PyArray_DESCR(arr);
+    size_t home = ndspec_hash(ndim, dims, descr);
+    for (int probe = 0; probe < 4; probe++) {
+        NdSpecSlot *slot = &ndspec_cache[(home + probe) & (NDSPEC_SLOTS - 1)];
+        if (slot->gen == specs_generation && slot->ndim == ndim && slot->descr == descr) {
+            int same = 1;
+            for (int i = 0; i < ndim; i++) {
+                if (slot->dims[i] != dims[i]) {
+                    same = 0;
+                    break;
+                }
+            }
+            if (same) {
+                *out = slot->spec;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline void
+remember_ndarray_spec(PyArrayObject *arr, long long spec)
+{
+    int ndim = PyArray_NDIM(arr);
+    if (dict_watcher_id < 0 || ndim > NDSPEC_MAX_DIMS || spec <= 0) {
+        return;
+    }
+    const npy_intp *dims = PyArray_DIMS(arr);
+    PyObject *descr = (PyObject *)PyArray_DESCR(arr);
+    size_t home = ndspec_hash(ndim, dims, descr);
+    NdSpecSlot *target = &ndspec_cache[home];
+    for (int probe = 0; probe < 4; probe++) {
+        NdSpecSlot *slot = &ndspec_cache[(home + probe) & (NDSPEC_SLOTS - 1)];
+        if (slot->gen != specs_generation) {
+            target = slot;
+            break;
+        }
+    }
+    target->gen = specs_generation;
+    target->ndim = ndim;
+    for (int i = 0; i < ndim; i++) {
+        target->dims[i] = dims[i];
+    }
+    target->descr = descr;
+    target->spec = spec;
+}
+
+/* Direct-mapped 4-probe C cache for `remembered_plan` on 1- to 3-operand no-kwarg calls.
  * Avoids allocating a Python `key` tuple and hashing it into `rules._plans` on every node. */
 #define PLAN_SLOT_BITS 9
 #define PLAN_SLOTS (1 << PLAN_SLOT_BITS)
 #define PLAN_PROBES 4
 #define PLAN_MIX 0x9E3779B97F4A7C15ULL
-enum { PK_NONE = 0, PK_SPEC = 1, PK_FLOAT = 2, PK_COMPLEX = 3, PK_INT = 4, PK_BOOL = 5 };
+enum { PK_NONE = 0, PK_SPEC = 1, PK_NDARRAY = 2, PK_FLOAT = 3, PK_COMPLEX = 4, PK_INT = 5, PK_BOOL = 6 };
 typedef struct {
     uint64_t gen;
     PyObject *rule;      /* Borrowed while gen == plans_generation. */
     Py_ssize_t count;
-    int tag0, tag1;
-    long long val0, val1;
+    int tag[3];
+    long long val[3];
     PyObject *signature; /* Owned reference. */
 } PlanSlot;
 static PlanSlot plan_cache[PLAN_SLOTS];
@@ -575,17 +660,13 @@ encode_plan_arg(PyObject *arg, int is_ufunc, int *tag, long long *val)
         *val = v;
         return 1;
     }
-    if (!is_ufunc) {
-        return 0;
-    }
-    if (tp == &PyFloat_Type) {
-        *tag = PK_FLOAT;
-        *val = 0;
-        return 1;
-    }
-    if (tp == &PyComplex_Type) {
-        *tag = PK_COMPLEX;
-        *val = 0;
+    if (tp == Ndarray) {
+        long long v = 0;
+        if (!lookup_ndarray_spec((PyArrayObject *)arg, &v)) {
+            return 0;
+        }
+        *tag = PK_NDARRAY;
+        *val = v;
         return 1;
     }
     if (tp == &PyBool_Type) {
@@ -603,15 +684,30 @@ encode_plan_arg(PyObject *arg, int is_ufunc, int *tag, long long *val)
         *val = v;
         return 1;
     }
+    if (!is_ufunc) {
+        return 0;
+    }
+    if (tp == &PyFloat_Type) {
+        *tag = PK_FLOAT;
+        *val = 0;
+        return 1;
+    }
+    if (tp == &PyComplex_Type) {
+        *tag = PK_COMPLEX;
+        *val = 0;
+        return 1;
+    }
     return 0;
 }
 
 static inline size_t
-plan_hash(PyObject *rule, Py_ssize_t count, int tag0, long long val0, int tag1, long long val1)
+plan_hash(PyObject *rule, Py_ssize_t count, const int tag[3], const long long val[3])
 {
-    uint64_t h = (uint64_t)(uintptr_t)rule ^ ((uint64_t)count << 48) ^ ((uint64_t)tag0 << 40) ^ ((uint64_t)tag1 << 32);
-    h ^= (uint64_t)val0 * 0x9E3779B97F4A7C15ULL;
-    h ^= (uint64_t)val1 * 0xBF58476D1CE4E5B9ULL;
+    uint64_t h = (uint64_t)(uintptr_t)rule ^ ((uint64_t)count << 48)
+        ^ ((uint64_t)tag[0] << 40) ^ ((uint64_t)tag[1] << 32) ^ ((uint64_t)tag[2] << 24);
+    h ^= (uint64_t)val[0] * 0x9E3779B97F4A7C15ULL;
+    h ^= (uint64_t)val[1] * 0xBF58476D1CE4E5B9ULL;
+    h ^= (uint64_t)val[2] * 0x94D049BB133111EBULL;
     return (size_t)((h * PLAN_MIX) >> (64 - PLAN_SLOT_BITS));
 }
 
@@ -1619,6 +1715,13 @@ ndarray_part(PyObject *array)
         PyObject *found = PyDict_GetItemWithError(specs, key); /* (number, dtype), borrowed. */
         /* A shape and type not met before get their number from Python, as `rules._array_part` has it. */
         number = found ? Py_NewRef(PyTuple_GET_ITEM(found, 0)) : PyErr_Occurred() ? NULL : spec_number(shape, dtype);
+        if (number != NULL && PyLong_CheckExact(number)) {
+            int overflow = 0;
+            long long v = PyLong_AsLongLongAndOverflow(number, &overflow);
+            if (overflow == 0 && v > 0) {
+                remember_ndarray_spec((PyArrayObject *)array, v);
+            }
+        }
         negated = number ? PyNumber_Negative(number) : NULL;
     }
     Py_XDECREF(shape);
@@ -2280,20 +2383,28 @@ first_function(PyObject *rule, PyObject *unwrapped, PyObject *kwargs, PyObject *
 static PyObject *
 remembered_plan(PyObject *rule, PyObject *unwrapped, PyObject *kwargs, PyObject **missed)
 {
-    int cacheable = 0, tag0 = PK_NONE, tag1 = PK_NONE;
-    long long val0 = 0, val1 = 0;
+    int cacheable = 0;
+    int tag[3] = {PK_NONE, PK_NONE, PK_NONE};
+    long long val[3] = {0, 0, 0};
     Py_ssize_t count = PyTuple_GET_SIZE(unwrapped);
     size_t home = 0;
-    if (dict_watcher_id >= 0 && (kwargs == NULL || PyDict_GET_SIZE(kwargs) == 0) && (count == 1 || count == 2)) {
+    if (dict_watcher_id >= 0 && (kwargs == NULL || PyDict_GET_SIZE(kwargs) == 0) && count >= 1 && count <= 3) {
         int is_ufunc = Py_TYPE(rule) == Ufunc;
-        if (encode_plan_arg(PyTuple_GET_ITEM(unwrapped, 0), is_ufunc, &tag0, &val0)
-            && (count == 1 || encode_plan_arg(PyTuple_GET_ITEM(unwrapped, 1), is_ufunc, &tag1, &val1))) {
-            cacheable = 1;
-            home = plan_hash(rule, count, tag0, val0, tag1, val1);
+        cacheable = 1;
+        for (Py_ssize_t i = 0; i < count; i++) {
+            if (!encode_plan_arg(PyTuple_GET_ITEM(unwrapped, i), is_ufunc, &tag[i], &val[i])) {
+                cacheable = 0;
+                break;
+            }
+        }
+        if (cacheable) {
+            home = plan_hash(rule, count, tag, val);
             for (int probe = 0; probe < PLAN_PROBES; probe++) {
                 PlanSlot *slot = &plan_cache[(home + probe) & (PLAN_SLOTS - 1)];
                 if (slot->gen == plans_generation && slot->rule == rule && slot->count == count
-                    && slot->tag0 == tag0 && slot->val0 == val0 && slot->tag1 == tag1 && slot->val1 == val1) {
+                    && slot->tag[0] == tag[0] && slot->val[0] == val[0]
+                    && slot->tag[1] == tag[1] && slot->val[1] == val[1]
+                    && slot->tag[2] == tag[2] && slot->val[2] == val[2]) {
                     return Py_NewRef(slot->signature);
                 }
             }
@@ -2309,23 +2420,39 @@ remembered_plan(PyObject *rule, PyObject *unwrapped, PyObject *kwargs, PyObject 
         if (answer == Miss) {
             answer = Py_TYPE(rule) == Ufunc ? first_ufunc(rule, unwrapped, key) : first_function(rule, unwrapped, kwargs, key);
         }
-        if (answer != NULL && answer != Miss && cacheable) {
-            PlanSlot *target = &plan_cache[home];
-            for (int probe = 0; probe < PLAN_PROBES; probe++) {
-                PlanSlot *slot = &plan_cache[(home + probe) & (PLAN_SLOTS - 1)];
-                if (slot->gen != plans_generation) {
-                    target = slot;
-                    break;
+        if (answer != NULL && answer != Miss && dict_watcher_id >= 0 && (kwargs == NULL || PyDict_GET_SIZE(kwargs) == 0)
+            && count >= 1 && count <= 3) {
+            if (!cacheable) {
+                /* `key_of` may have just populated `ndspec_cache` for an `ndarray` operand: re-encode now. */
+                int is_ufunc = Py_TYPE(rule) == Ufunc;
+                cacheable = 1;
+                for (Py_ssize_t i = 0; i < count; i++) {
+                    if (!encode_plan_arg(PyTuple_GET_ITEM(unwrapped, i), is_ufunc, &tag[i], &val[i])) {
+                        cacheable = 0;
+                        break;
+                    }
+                }
+                if (cacheable) {
+                    home = plan_hash(rule, count, tag, val);
                 }
             }
-            target->gen = plans_generation;
-            target->rule = rule;
-            target->count = count;
-            target->tag0 = tag0;
-            target->val0 = val0;
-            target->tag1 = tag1;
-            target->val1 = val1;
-            Py_XSETREF(target->signature, Py_NewRef(answer));
+            if (cacheable) {
+                PlanSlot *target = &plan_cache[home];
+                for (int probe = 0; probe < PLAN_PROBES; probe++) {
+                    PlanSlot *slot = &plan_cache[(home + probe) & (PLAN_SLOTS - 1)];
+                    if (slot->gen != plans_generation) {
+                        target = slot;
+                        break;
+                    }
+                }
+                target->gen = plans_generation;
+                target->rule = rule;
+                target->count = count;
+                target->tag[0] = tag[0]; target->val[0] = val[0];
+                target->tag[1] = tag[1]; target->val[1] = val[1];
+                target->tag[2] = tag[2]; target->val[2] = val[2];
+                Py_XSETREF(target->signature, Py_NewRef(answer));
+            }
         }
         if (answer == Miss && missed != NULL) {
             *missed = key; /* The caller asks Python, and hands it the key so that it is not written twice. */
@@ -8630,7 +8757,9 @@ module_setup(PyObject *module, PyObject *args, PyObject *given)
     if (dict_watcher_id >= 0) {
         PyDict_Watch(dict_watcher_id, graph_names);
         PyDict_Watch(dict_watcher_id, plans);
+        PyDict_Watch(dict_watcher_id, specs);
         plans_generation++;
+        specs_generation++;
         refresh_graph_cache();
     }
 #endif
