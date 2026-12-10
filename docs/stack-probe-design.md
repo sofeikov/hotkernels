@@ -1,13 +1,14 @@
 # The stack rule: large frames are probed a page at a time
 
-A kernel that keeps tables on the stack moves its stack pointer down by the whole frame and then writes into it. When the frame is larger than the guard page at the end of a thread's stack, the first write can land below the guard page, in whatever memory is mapped there, without a fault. This document adds a rule to the judge's lint that refuses such a kernel, and says how the kernels that broke it were changed. It resolves [issue 169](https://github.com/sofeikov/hotkernels/issues/169), and [issue 454](https://github.com/sofeikov/hotkernels/issues/454) for the kernels that ship as C ([Kernels that ship as C](#kernels-that-ship-as-c)).
+A kernel that keeps tables on the stack moves its stack pointer down by the whole frame and then writes into it. When the frame is larger than the guard page at the end of a thread's stack, the first write can land below the guard page, in whatever memory is mapped there, without a fault. This document adds a rule to the judge's lint that refuses such a kernel, and says how the kernels that broke it were changed. It resolves [issue 169](https://github.com/sofeikov/hotkernels/issues/169), [issue 454](https://github.com/sofeikov/hotkernels/issues/454) for the kernels that ship as C ([Kernels that ship as C](#kernels-that-ship-as-c)), and [issue 476](https://github.com/sofeikov/hotkernels/issues/476), which holds those kernels to the rule as well ([The rule on compiled C](#the-rule-on-compiled-c)).
 
 ## Summary
 
 - **The rule.** A kernel never leaves its stack pointer more than 4,096 bytes below the lowest stack address it has touched, and never touches the stack more than 4,096 bytes below it. The caller's stack pointer counts as touched. A frame larger than a page is therefore lowered a page at a time, with a load or store into each page before the next.
 - **It is checked on the assembled object.** The judge disassembles the kernel and follows the stack pointer along every path from the entry, so macros and assembler constants are already expanded. A break fails `check` as `lint`, like a call or a reserved register.
 - **It flagged four kernels on each architecture:** `bincount_u8`, `bincount_i16`, `bincount_i64` and `unique_counts_i64`. The ARM64 ones were fixed with the rule, with a store per page; the x86-64 ones afterwards, on the x86-64 machine, the same way ([#453](https://github.com/sofeikov/hotkernels/issues/453)).
-- **Kernels that ship as C are probed by their compiler.** Apple's clang calls `___chkstk_darwin` for a frame larger than a page without being asked; clang for Linux probes only with `-fstack-clash-protection`, which the judge and the package now pass on Linux. Of the C kernels only the `argsort` ones have such a frame, 112 KB of counts. The rule itself still reads assembly only ([#476](https://github.com/sofeikov/hotkernels/issues/476)).
+- **Kernels that ship as C are probed by their compiler.** Apple's clang calls `___chkstk_darwin` for a frame larger than a page without being asked; clang for Linux probes only with `-fstack-clash-protection`, which the judge and the package now pass on Linux. Of the C kernels only the `argsort` ones have such a frame, 112 KB of counts.
+- **The rule reads compiled C too.** For a kernel that ships as C, the judge has the compiler print its assembly listing with the judge's flags and follows the stack pointer through that, as through a disassembled kernel. In the listing a jump table names the labels it can reach, and a call to `___chkstk_darwin` names its callee, so the rule follows both ([#476](https://github.com/sofeikov/hotkernels/issues/476)).
 - **A change a lint rule requires is kept without being faster.** It must pass `check`, and `compare --against HEAD` must not find it significantly slower. `compare` times against a `HEAD` that fails the new rule, with a warning.
 
 ## The problem
@@ -61,7 +62,7 @@ FAIL bincount_u8 (arm64): lint
 ### What the rule does not see
 
 - **Memory addressed through a copy of the stack pointer.** `mov x6, sp` and then `str q0, [x6]` is not counted as a touch, which can only make the rule stricter. But a kernel that copied the stack pointer, subtracted from the copy and stored below its stack pointer through it would not be caught. No kernel addresses the stack below its stack pointer except through the stack pointer itself (the x86-64 red zone), and the rule follows those.
-- **C kernels.** The rule reads assembly kernels. A kernel that ships as C, such as the `argsort` kernels with their 112 KB of counts, is kept to it by the flags it is compiled with, not by the judge's lint: see [Kernels that ship as C](#kernels-that-ship-as-c).
+- **Functions the kernel calls.** Assembly kernels call nothing. Compiled C calls `memset`, `bzero`, `atan2` and the like; the rule follows what the call does to the kernel's own stack, but not the callee's frame: see [The rule on compiled C](#the-rule-on-compiled-c).
 - **Code before the entry.** Only instructions reachable from the kernel's symbol are followed.
 
 ## How a kernel keeps it
@@ -201,18 +202,72 @@ The stores cost 20 to 60 ns a call, 2.5% to 3.3% at the binding's smallest calls
 
 x86-64 was not timed: this was done on the Apple M1 Pro, and the flag changes nothing on macOS. CI's Linux jobs build the judge's and the package's C with it and run `judge check` and the package's tests.
 
-### The rule on compiled C
+## The rule on compiled C
 
-The judge's rule does not read the C kernels, and was not made to here. Run on the disassembly of `argsort_i64` built for Linux with the flag, it reports the correctly probed frame: `+0x14 sub rsp, 0x1000: can leave the stack pointer 4,100 bytes below the lowest stack address touched so far`. The kernel's `switch` on the number of passes compiles to a jump table, an indirect `jmp`, and the rule takes an indirect branch to reach every instruction with the gap it has there. That includes the head of the probe loop, which a gap from inside the frame pushes past a page. On macOS the rule would also have to know that `blr x16` after a load from one GOT entry is a call to `___chkstk_darwin`, and what that does with `x9`. Neither is cheap to get right in compiled code, which has indirect branches anywhere; hand-written kernels use them rarely and never before their frame is set up. What would make it work, and a cheaper check that would catch the flag being dropped, are in [#476](https://github.com/sofeikov/hotkernels/issues/476).
+A kernel that ships as C is held to the rule as an assembly kernel is: `judge check` follows its stack pointer from its entry and fails a break as `lint` ([#476](https://github.com/sofeikov/hotkernels/issues/476)). Before, the probes of the section above were read once, by hand, from the compiled code, and nothing would have noticed a change to the C flags that dropped them. The rule as it stood could not be run on compiled C: on the disassembly of `argsort_i64` built for Linux with the probe, it reported the correctly probed frame (`+0x14 sub rsp, 0x1000: can leave the stack pointer 4,100 bytes below the lowest stack address touched so far`), and on macOS it could not tell a call to `___chkstk_darwin` from any other. Its reading of compiled code was changed for both.
 
-## Follow-ups
+### What is read: the compiler's listing
 
-- **The rule on compiled C** ([#476](https://github.com/sofeikov/hotkernels/issues/476)). Follow jump tables and calls to `___chkstk_darwin`, so that the judge checks the C kernels' frames as it checks the assembly ones, or check only that a large frame is preceded by the probe its compiler is known to emit.
+The judge compiles `naive.c` once more, with its own flags and `-S`, and reads the assembly listing the compiler prints: the instructions it would assemble, with their labels, its data, and the names of what it calls. On x86-64 it adds `-masm=intel`, which changes how the listing is printed and nothing else, so that the listing reads as objdump prints a kernel there. The kernel's library is built from the C as before, and holds the same instructions: for `argsort_i64`, `argsort_f64` and `nanstd_cols_f64` on the Apple M1 Pro, the mnemonics of the listing and of the object's disassembly are the same, in the same order (1,001, 2,415 and 352 instructions).
+
+The listing, not the object, because what the rule needs is in the listing by name and in the object only as bytes:
+
+- **Jump tables.** A `switch` lowered to a jump table branches through a register. The rule took such a branch to reach every instruction with the gap it has there, and that includes the head of the probe loop, which a gap from inside the frame pushes past a page: the false failure above. In the listing a jump table is a run of data directives naming its targets, `.long .LBB0_83-.LJTI0_0` on x86-64 and `.byte (LBB0_5-LBB0_2)>>2` on ARM64. In a Mach-O object the second is a byte the assembler has already worked out, with no relocation to say that it stands for a code address. Finding the table and its length in an object means reading the code that indexes it, as a decompiler does [[4]](#ref-4), with a pattern for each compiler and architecture.
+- **`___chkstk_darwin`.** In the object the call is `blr x16` after a load from a GOT entry, which only the object's relocations, or the library's bind table, name. In the listing it is `adrp x16, ___chkstk_darwin@GOTPAGE`, `ldr x16, [x16, ___chkstk_darwin@GOTPAGEOFF]`, `blr x16`.
+
+### Indirect branches
+
+In a listing an indirect branch reaches the code labels whose address the code takes: those named in data, which are the jump tables' targets, and those named as an operand of an instruction that is not a branch, such as `adr x23, LBB0_2` or `lea rax, [rip + .LBB0_5]`. It reaches them with the gap it has, as before. Compiled C without a computed `goto`, which no kernel uses, cannot branch through a register to any other place in its function; the other indirect branches of compiled code, a call or a tail call through a pointer, leave the function. A jump table is reached after the frame is set up, its targets lie in the body, and the probe loop is not among them.
+
+Assembly kernels keep the stricter reading, an indirect branch reaching every instruction: they compute jumps into unrolled code from an offset, and no table names the targets.
+
+### Calls
+
+| Call | Effect |
+|---|---|
+| `___chkstk_darwin`, with a constant size in `x9` | Touches the stack a page at a time from the stack pointer down to the stack pointer less the size: its first touch is at most a page below the stack pointer, and after it the gap is at most the size below zero |
+| `___chkstk_darwin`, with a size the rule cannot read | Breaks the rule |
+| A function in the listing | Followed from its entry with the gap at the call |
+| A function outside the listing (`memset`, `bzero`, `atan2`, `sqrt`, `__stack_chk_fail`) | Not followed |
+
+The size in `x9` is read from the `mov` and `movk` that set it, in the same run of instructions before the call: `mov w9, #49552` and `movk w9, #1, lsl #16` give 115,088 bytes, the frame of `argsort_i64`, and the two `sub`s that follow lower the stack pointer by exactly that. On x86-64 a call stores its return address below the stack pointer, a touch, as `push` is; on ARM64 it stores nothing. The code after a call keeps the gap it had before the call: a callee can only touch the stack, which lowers the lowest address touched and so narrows the gap, so keeping it can only make the rule stricter.
+
+**What `___chkstk_darwin` is taken to do.** Not what its code does on a thread with room. As [above](#macos-on-apple-silicon-already-probed), it returns at once when the frame lies inside the thread's stack, and otherwise loads from every 4 KB page down to the new bottom. Either way the frame cannot step over the guard: one inside the stack does not reach it, and one that would leave the stack is touched page by page. Counting the call as a touch of every page states that guarantee in the rule's terms.
+
+**Why a callee outside is not followed.** Its code is not in the listing, and its frame is not the kernel's: `memset` and `atan2` are the system's, compiled with that system's protection. The kernel is held to its own part, the gap it has at the call. A function of the kernel's own that the compiler did not inline is in the listing and is followed; none of the current kernels has one.
+
+### Where it runs
+
+`judge check` of a kernel with no `kernel.s` for the machine's architecture builds the naive C as the kernel, as before, then compiles the listing and runs the rule on it from the kernel's symbol. A break fails `check` as `lint`, named by its line in the listing and the instruction as the compiler printed it, here the selftest's fixture compiled without its probe:
+
+```
+FAIL frame_u8 (arm64): lint
+  line 15 of the compiler's listing `sub sp, sp, #8, lsl #12`: can leave the stack pointer 32,768 bytes below the lowest stack address touched so far, more than a page (4,096)
+```
+
+The listing is kept beside the kernel's other build files, at `.judge/build/<kernel>/listing.s`, for the line numbers. The flags are the judge's, `c_flags` in `judge/build.py`, and the package compiles its C kernels with the same ones ([The package's half](#the-fix-the-flag-not-a-buffer-of-the-callers)). A change that dropped the probe from them would fail `check` of every `argsort` kernel on the system it was dropped for.
+
+### Checking it
+
+The selftest has a fixture that ships as C, `frame_u8`: sixteen tables of 256 counters on the stack, 32 KB, and a `switch` on the low four bits of each element with a case for each value, which clang lowers to a jump table on both architectures. With the judge's flags it must pass `check`. Compiled again without the probe, with `-fno-stack-check` on macOS and without `-fstack-clash-protection` on Linux, it must be flagged. Every kernel that ships as C on the machine's architecture must pass the rule, the `argsort` ones among them; on Linux that runs in CI's `judge-linux` job. Synthetic listings of both architectures, in `judge/fixtures/listings/`, try the reading on either machine: a frame probed by `___chkstk_darwin` with a jump table inside it, a frame probed in a loop with a jump table after it, the same frames lowered in one step, a `___chkstk_darwin` whose size the rule cannot read, a call into a function of the listing that lowers two pages at once, and calls and a tail call to functions outside it. The loop with its jump table is also read as an assembly kernel's, with an indirect branch reaching every instruction, and must then be flagged: that is the false failure this reading removes.
+
+### What it found
+
+**ARM64, on the Apple M1 Pro** (Apple clang 21.0.0). The twelve kernels that ship as C there pass `judge check`, and the stack rule in the selftest. The three `argsort` kernels call `___chkstk_darwin` for 115,088 bytes (115,200 for `argsort_f64`) and then lower the stack pointer by exactly that; the others have frames of a page or less. Compiled with `-fno-stack-check`, each `argsort` kernel is flagged at `sub sp, sp, #28, lsl #12`, 114,688 bytes in one step. None of the twelve has a jump table on ARM64; the fixture's sixteen-way `switch` has one.
+
+**x86-64.** Not run on Linux here: this was done on the Mac. The seven kernels that ship as C on x86-64 (the three `argsort` ones, `atan2_f64`, `nanmean_cols_f64`, `nanstd_cols_f64`, `nonzero_from_bool`) were compiled on the Mac by Apple's clang for `x86_64-linux-gnu`, with the judge's Linux flags and `-march=x86-64-v3` in place of `-march=native`, and their listings pass the rule. Each `argsort` kernel probes 28 pages in a loop and then dispatches through a jump table of five targets, which the rule now follows to those five and not to the loop. Without `-fstack-clash-protection` each is flagged at `sub rsp, 115192`. On Linux itself, with the runner's clang and `-march=native`, the rule runs in CI's `judge-linux` job: in the selftest on all seven, and in its `judge check` of `nanstd_cols_f64`.
+
+### What it does not see
+
+- **The package's build.** The judge reads the code it compiles itself. The package compiles the same C with the same flags, but on the machine that builds the wheel, and nothing reads that build's code.
+- **Functions outside the listing,** as above.
+- **A compiler other than clang.** The reading of listings knows clang's spellings: its jump tables, its call to `___chkstk_darwin`, its comments. The judge compiles C with clang on both systems.
 
 ## References
 
-Numbered in the order they are first cited. None has a DOI; each link is the publisher's own page, and what is cited was checked against it.
+Numbered in the order they are first cited. Each link is the DOI where the work has one, and otherwise the publisher's own page; what is cited was checked against it.
 
 1. <a id="ref-1"></a>The Linux man-pages project. *pthread_attr_setguardsize(3)*, man-pages 6.19, 2025. <https://man7.org/linux/man-pages/man3/pthread_attr_setguardsize.3.html>. That a thread's stack ends in a guard area, that overflowing into it gives `SIGSEGV`, and that the default guard is one system page.
 2. <a id="ref-2"></a>Qualys. 2017. *The Stack Clash*. Qualys Security Advisory. <https://www.qualys.com/2017/06/19/stack-clash/stack-clash.txt>. The attack: a stack pointer that jumps over the guard page, and the remedy of writing into every 4 KB page as the stack is allocated. Read it for how the clash is exploited and why one page of guard is enough once every page is touched.
 3. <a id="ref-3"></a>Free Software Foundation. *Using the GNU Compiler Collection*, "Instrumentation Options": `-fstack-clash-protection`. <https://gcc.gnu.org/onlinedocs/gcc/Instrumentation-Options.html>. What a compiler does for C, which this rule asks of hand-written assembly; it also notes that most targets do not support it fully.
+4. <a id="ref-4"></a>Cristina Cifuentes and Mike Van Emmerik. 2001. Recovery of jump table case statements from binary code. *Science of Computer Programming* 40(2–3), 171–188. <https://doi.org/10.1016/S0167-6423(01)00014-4>. How a decompiler finds a jump table and its bounds from the code that indexes it, for each pattern compilers emit: the work that reading the compiler's listing avoids. Read it to follow indirect branches in code with no listing.

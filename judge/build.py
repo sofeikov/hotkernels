@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .render import render
 from .spec import DTYPES, RETURNS, SCALARS, In, InOut, Kernel, Out, Scalar, Size
-from .stack import parse_disassembly, stack_issues
+from .stack import parse_disassembly, parse_listing, stack_issues
 
 ROOT = Path(__file__).resolve().parent.parent
 C_DIR = Path(__file__).resolve().parent / "c"
@@ -53,7 +53,11 @@ _OTHER_NATIVE_FLAG = "-march=native"
 # one step unless given -fstack-clash-protection. Apple's clang probes such a
 # frame by default, by calling ___chkstk_darwin, and ignores that flag.
 _MACH_O_C_FLAGS: list[str] = []
-_ELF_C_FLAGS = ["-fPIC", "-fstack-clash-protection"]
+_STACK_CLASH_PROTECTION = "-fstack-clash-protection"
+_ELF_C_FLAGS = ["-fPIC", _STACK_CLASH_PROTECTION]
+# What turns the probe off, for the selftest's C kernel that must break the
+# stack rule without it: Apple's clang stops calling ___chkstk_darwin.
+_MACH_O_NO_PROBE = "-fno-stack-check"
 
 
 def c_flags(arch: str, mach_o: bool) -> list[str]:
@@ -79,6 +83,14 @@ def c_flags(arch: str, mach_o: bool) -> list[str]:
 
 # The naive reference is always built with exactly these flags.
 C_FLAGS = c_flags(ARCH, _MACH_O)
+# The same flags without a stack probe, on this machine: a frame larger than
+# a page is lowered in one step. Only the selftest compiles with them.
+UNPROBED_C_FLAGS = ([*C_FLAGS, _MACH_O_NO_PROBE] if _MACH_O
+                    else [f for f in C_FLAGS if f != _STACK_CLASH_PROTECTION])
+# How the stack rule has the compiler print a kernel that ships as C: its
+# assembly listing, on x86-64 in Intel syntax as objdump prints the kernels
+# there. -masm changes how the listing is printed, not the code.
+_LISTING_FLAGS = ["-S", *(["-masm=intel"] if ARCH == X86_64 else [])]
 # An ELF library is marked as needing an executable stack unless every object
 # in it says otherwise, and current Linux refuses to load one that is. Kernels
 # must say so themselves (checked in _elf_issues); this covers the harness.
@@ -257,8 +269,7 @@ def _stack_issues(k: Kernel, obj: Path) -> list[str]:
     Returns:
         One sentence per instruction that breaks the stack rule (see stack.py).
     """
-    instructions, entry = parse_disassembly(_run([*_DISASSEMBLE, obj]), f"{SYMBOL_PREFIX}{k.name}", ARCH)
-    return stack_issues(instructions, entry, ARCH)
+    return stack_issues(parse_disassembly(_run([*_DISASSEMBLE, obj]), f"{SYMBOL_PREFIX}{k.name}", ARCH), ARCH)
 
 
 def _object_issues(k: Kernel, obj: Path) -> list[str]:
@@ -358,18 +369,59 @@ def build_asm(k: Kernel, src: Path, tag: str = "kernel",
     return library, issues
 
 
+def _header(k: Kernel) -> Path:
+    """Write the header force-included when compiling a kernel's C, and return its path.
+
+    It declares the prototype the spec implies, so a `naive.c` whose
+    signature disagrees with the spec fails to compile.
+    """
+    header = _build_dir(k) / "kernel.h"
+    header.write_text(render("kernel.h.j2", prototype=c_prototype(k)))
+    return header
+
+
 def build_naive(k: Kernel, src: Path) -> Path:
     """Compile the naive C reference into a shared library with the fixed flags.
 
     A generated header with the prototype from the spec is force-included, so a
     `naive.c` whose signature disagrees with the spec fails to compile.
     """
-    d = _build_dir(k)
-    header = d / "kernel.h"
-    header.write_text(render("kernel.h.j2", prototype=c_prototype(k)))
-    library = d / f"naive{SHARED_SUFFIX}"
-    _run([CC, *C_FLAGS, "-shared", "-include", header, src, "-o", library, *_LINK_FLAGS])
+    library = _build_dir(k) / f"naive{SHARED_SUFFIX}"
+    _run([CC, *C_FLAGS, "-shared", "-include", _header(k), src, "-o", library, *_LINK_FLAGS])
     return library
+
+
+def c_stack_issues(k: Kernel, src: Path, flags: list[str] = C_FLAGS, tag: str = "listing") -> list[str]:
+    """Check a kernel that ships as C against the stack rule.
+
+    The rule reads the compiler's assembly listing of the C rather than its
+    object: in the listing a jump table names the labels it reaches, and a
+    call to ___chkstk_darwin names its callee (docs/stack-probe-design.md,
+    "The rule on compiled C"). The compiler and flags are those the kernel's
+    library is built with, so the listing holds the same instructions.
+
+    Args:
+        k: The kernel's spec.
+        src: Its C source, `naive.c`.
+        flags: The flags to compile with; the selftest passes
+            UNPROBED_C_FLAGS to see the rule fail.
+        tag: Names the listing file in the kernel's build directory, where it
+            is kept for a reader of a failure: `.judge/build/<kernel>/listing.s`.
+
+    Returns:
+        One sentence per instruction that breaks the stack rule, each naming
+        its line in the listing; empty when the kernel keeps to it.
+
+    Raises:
+        BuildError: The C does not compile.
+    """
+    listing = _build_dir(k) / f"{tag}.s"
+    _run([CC, *flags, *_LISTING_FLAGS, "-include", _header(k), src, "-o", listing])
+    symbol = f"{SYMBOL_PREFIX}{k.name}"
+    code = parse_listing(listing.read_text(), symbol, ARCH)
+    if code.entry is None:
+        return [f"the compiler's listing of {src.name} does not define {symbol}"]
+    return stack_issues(code, ARCH)
 
 
 def _bench_source(k: Kernel) -> str:

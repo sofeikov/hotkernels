@@ -25,7 +25,7 @@ import numpy as np
 
 from . import bench as B
 from . import placement as P
-from .build import ARCH, ARM64, X86_64
+from .build import ARCH, ARM64, ROOT, UNPROBED_C_FLAGS, X86_64, BuildError, c_stack_issues
 from .cases import (DRAWN_SET_COUNT, EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, LARGE_TURNS,
                     OFF_POWER_SIZES, OPT_IN, POSITIONAL, RANDOM, TIE_DISTINCT_VALUES, Case, arg_classes,
                     build_inputs, check_timed_classes, classes, fixed_cases, is_large_power, large_cases,
@@ -37,12 +37,21 @@ from .render import render
 from .spec import (DEFAULT_SCALARS, EDGES_CLASS, FLOAT_DTYPES, NAN_NEGATIVE, NAN_PATTERNS, NAN_SIGNALLING,
                    USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size, Times, drawn_class, element_count,
                    load_spec, np_dtype, parse_drawn_set)
-from .stack import parse_disassembly, stack_issues
+from .stack import parse_disassembly, parse_listing, stack_issues
 from .worker import CALLING_CONVENTION, MEMORY_SAFETY, WRONG_RESULT
 
 log = logging.getLogger(__name__)
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+# The fixture that ships as C, on which the stack rule reads compiled code.
+C_STACK_KERNEL = "frame_u8"
+# Where the kernels are: those that ship as C on this architecture must keep
+# the stack rule as compiled with the judge's flags.
+KERNELS = ROOT / "kernels"
+# Synthetic compiler listings the stack rule is tried on, one directory per
+# architecture.
+LISTINGS = FIXTURES / "listings"
 
 # Fixture kernel -> broken variant -> the failure category that must catch it.
 EXPECT = {
@@ -112,6 +121,11 @@ EXPECT = {
     "running_sum_f32": {
         "drops_element": WRONG_RESULT,
     },
+    # A kernel that ships as C, with a frame of eight pages and a jump table
+    # inside it. It has no broken variant: the selftest compiles it again
+    # without the compiler's stack probe, and the stack rule must catch that
+    # (_c_stack_outcomes).
+    C_STACK_KERNEL: {},
 }
 # Broken variants that must be caught on one of some value classes and no
 # other: (fixture kernel, variant) -> the classes. The failing case must name
@@ -178,6 +192,29 @@ _STACK_CASES = [
     ("two pages in one step, in llvm-objdump's spelling", X86_64,
      ["cmp\trdx, 0x8000", "jae\t0x3 <k+0x3>", "sub\trsp, 0x2000", "ret"], True),
 ]
+# Synthetic compiler listings the stack rule is tried on, in LISTINGS: (what
+# it shows, architecture, file, whether the rule must flag it, whether an
+# indirect branch is taken to reach every instruction, as in an assembly
+# kernel, rather than the targets the listing names). The kernel's symbol is
+# `k`. Each file's first lines say what it shows.
+_LISTING_CASES = [
+    ("a frame probed by ___chkstk_darwin, with a jump table inside it", ARM64, "chkstk_jump_table", False, False),
+    ("the frame lowered in one step", ARM64, "unprobed", True, False),
+    ("___chkstk_darwin with a size the rule cannot read", ARM64, "chkstk_unknown_size", True, False),
+    ("a jump table after a probing loop", ARM64, "loop_jump_table", False, False),
+    ("a jump table after a probing loop, read as an assembly kernel's", ARM64, "loop_jump_table", True, True),
+    ("a call into a function of the listing that lowers two pages at once", ARM64, "call_into_listing", True,
+     False),
+    ("a jump table after a probing loop", X86_64, "loop_jump_table", False, False),
+    ("a jump table after a probing loop, read as an assembly kernel's", X86_64, "loop_jump_table", True, True),
+    ("the frame lowered in one step", X86_64, "unprobed", True, False),
+    ("a call into a function of the listing that lowers two pages at once", X86_64, "call_into_listing", True,
+     False),
+    ("calls and a tail call outside the listing", X86_64, "calls_outside", False, False),
+]
+# The symbol of the kernel in each synthetic listing, as each object format names it.
+_LISTING_SYMBOL = {ARM64: "_k", X86_64: "k"}
+
 # A variant that is correct but slow: it must pass correctness and then be
 # reported as significantly slower than naive C.
 SLOW_KERNEL, SLOW_VARIANT = "argmax_f32", "slow"
@@ -351,12 +388,71 @@ def _stack_outcomes() -> Iterator[Outcome]:
         # Each instruction is given four bytes, which is all the analysis
         # needs: the branch targets above are written to match.
         text = "\n".join([_STACK_HEADER, *(f"{4 * n:8x}:\t{line}" for n, line in enumerate(lines))])
-        issues = stack_issues(*parse_disassembly(text, "k", arch), arch)
+        issues = stack_issues(parse_disassembly(text, "k", arch), arch)
         label = f"stack rule ({arch}): {what}"
         if bool(issues) == flagged:
             yield Outcome(label, True, issues[0] if issues else "accepted")
         else:
             yield Outcome(label, False, f"flagged: {issues[0]}" if issues else "NOT flagged")
+
+
+def _listing_outcomes() -> Iterator[Outcome]:
+    """Check the stack rule on synthetic compiler listings of both architectures.
+
+    The C fixtures try the rule only on this machine's compiler; these try
+    the reading of both architectures' listings on either machine.
+
+    Returns:
+        One outcome per case of _LISTING_CASES: passed when the rule flags
+        the case exactly when it must.
+    """
+    for what, arch, name, flagged, every in _LISTING_CASES:
+        code = parse_listing((LISTINGS / arch / f"{name}.s").read_text(), _LISTING_SYMBOL[arch], arch)
+        if every:
+            code = replace(code, indirect_targets=None)
+        issues = stack_issues(code, arch) if code.entry is not None else ["the listing does not define k"]
+        label = f"stack rule on a listing ({arch}): {what}"
+        if bool(issues) == flagged:
+            yield Outcome(label, True, issues[0] if issues else "accepted")
+        else:
+            yield Outcome(label, False, f"flagged: {issues[0]}" if issues else "NOT flagged")
+
+
+def _c_kernels() -> list[Path]:
+    """Return the directories of the kernels that ship as C on this architecture, in name order."""
+    return sorted(d for d in KERNELS.iterdir()
+                  if (d / "spec.py").exists() and (d / "naive.c").exists() and not (d / ARCH / "kernel.s").exists())
+
+
+def _c_stack_outcomes() -> list[Outcome]:
+    """Check the stack rule on compiled C: a frame without its probe, and the kernels that ship as C.
+
+    The fixture's correct version, compiled with the judge's flags, is checked
+    by its `check`. Here it is compiled again without the compiler's probe,
+    so that its eight pages are lowered in one step, which the rule must
+    catch. Every kernel that ships as C on this architecture must keep the
+    rule with the judge's flags, the `argsort` kernels among them.
+
+    Returns:
+        The fixture's outcome, then one per kernel that ships as C.
+    """
+    outcomes = []
+    k = load_spec(FIXTURES / C_STACK_KERNEL)
+    label = f"{C_STACK_KERNEL} (compiled without a stack probe)"
+    try:
+        issues = c_stack_issues(k, FIXTURES / C_STACK_KERNEL / "naive.c", UNPROBED_C_FLAGS, tag="listing-unprobed")
+        outcomes.append(Outcome(label, True, issues[0]) if issues else Outcome(label, False, "was NOT caught"))
+    except BuildError as e:
+        outcomes.append(Outcome(label, False, f"did not compile: {e}"))
+    for d in _c_kernels():
+        label = f"stack rule on {d.name} (ships as C on {ARCH})"
+        try:
+            issues = c_stack_issues(load_spec(d), d / "naive.c", tag="listing-selftest")
+        except BuildError as e:
+            outcomes.append(Outcome(label, False, f"did not compile: {e}"))
+            continue
+        outcomes.append(Outcome(label, not issues, f"flagged: {issues[0]}" if issues else "accepted"))
+    return outcomes
 
 
 def _broken_outcome(name: str, variant: str, expected: str) -> Outcome:
@@ -1277,12 +1373,16 @@ def _outcomes(speed: bool) -> list[Outcome]:
     # The drawn-set variant runs in its fixture's thread, after the others.
     groups[list(_expected()).index(DRAWN_SETS_KERNEL)].append(
         partial(_drawn_sets_outcomes, DRAWN_SETS_KERNEL, DRAWN_SETS_VARIANT))
+    # The C fixture compiled without its probe, and the kernels that ship as
+    # C, run in that fixture's thread, after its check.
+    groups[list(_expected()).index(C_STACK_KERNEL)].append(_c_stack_outcomes)
     with ThreadPoolExecutor(max_workers=len(groups)) as pool:
         futures = [pool.submit(_run_steps, steps) for steps in groups]
         # Neither builds a library: they read specs and make inputs.
         unbuilt = [*_drawn_outcomes(), *_unprepared_outcomes(), *_times_outcomes(), *_exact_sum_outcomes(), *_nan_pattern_outcomes(),
                    *_edges_outcomes(), *_draw_format_outcomes(), *_large_classes_outcomes(),
-                   *_timed_classes_outcomes(), *_set_distributions_outcomes(), *_stack_outcomes()]
+                   *_timed_classes_outcomes(), *_set_distributions_outcomes(), *_stack_outcomes(),
+                   *_listing_outcomes()]
         fixtures = [outcome for future in futures for step in future.result() for outcome in step]
     return fixtures + unbuilt + list(_placement_outcomes()) + list(_numpy_pool_outcomes()) + _slow(speed)
 
