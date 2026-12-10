@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Decides which jobs of ci.yml a change needs, from the paths it changes.
 #
-# Reads the changed paths on stdin, one per line, and prints two lines in the
+# Reads the changed paths on stdin, one per line, and prints three lines in the
 # form of $GITHUB_OUTPUT:
 #
-#   tests=true|false        false when every path is documentation, which no
-#                           job of ci.yml reads
-#   numpy_range=true|false  true when a path is one the NumPy range check is
-#                           for: the package, the lock, or this workflow
+#   tests=true|false          false when every path is documentation, which no
+#                             job of ci.yml reads
+#   numpy_range=true|false    true when a path is one the NumPy range check is
+#                             for: the package, the lock, or this workflow
+#   judge_kernels=true|false  true when a path can affect the per-architecture
+#                             `judge check` kernels (interp_f64, nanstd_*_f64)
 #
 # No paths at all (a list that could not be read) counts as a change to
 # everything.
@@ -26,11 +28,16 @@ DOCS='(\.md$|^docs/|^docsite/|^LICENSE$)'
 # the workflow and this script themselves. Markdown under any of them is
 # documentation and is filtered out first.
 PACKAGE='^(hotkernels/|kernels/[^/]+/(arm64/|naive\.c$|spec\.py$)|delivery/(cases|check)\.py$|uv\.lock$|pyproject\.toml$|\.github/workflows/ci\.yml$|\.github/scripts/ci-scope\.sh$)'
+# What the per-architecture `judge check` jobs test: the judge itself, the four
+# kernels whose references differ by architecture, the pinned dependencies
+# (NumPy and bottleneck), and this workflow.
+JUDGE_KERNELS='^(judge/|kernels/(interp_f64|nanstd_cols_f64|nanstd_rows_f64|nanstd_all_f64)/|uv\.lock$|pyproject\.toml$|\.github/workflows/ci\.yml$|\.github/scripts/ci-scope\.sh$)'
 
 paths=$(grep -v '^$' || true)
 if [ -z "$paths" ]; then
   echo "tests=true"
   echo "numpy_range=true"
+  echo "judge_kernels=true"
   exit 0
 fi
 if grep -qvE "$DOCS" <<< "$paths"; then echo "tests=true"; else echo "tests=false"; fi
@@ -38,3 +45,4 @@ if grep -qvE "$DOCS" <<< "$paths"; then echo "tests=true"; else echo "tests=fals
 # could fail the pipe and read as no match.
 code=$(grep -vE '\.md$' <<< "$paths" || true)
 if grep -qE "$PACKAGE" <<< "$code"; then echo "numpy_range=true"; else echo "numpy_range=false"; fi
+if grep -qE "$JUDGE_KERNELS" <<< "$code"; then echo "judge_kernels=true"; else echo "judge_kernels=false"; fi

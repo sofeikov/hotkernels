@@ -10,6 +10,7 @@ compiler the judge uses.
 from __future__ import annotations
 
 import logging
+import os
 import platform
 import shutil
 import subprocess
@@ -64,8 +65,16 @@ def build(force: bool = False) -> Path:
         raise NoCompiler(f"{CC} is not installed")
     flags = [*FLAGS, *(MACOS_FLAGS if platform.system() == "Darwin" else ())]
     includes = [f"-I{sysconfig.get_paths()['include']}", f"-I{numpy.get_include()}"]
-    command = [CC, *flags, *includes, str(SOURCE), "-o", str(built)]
-    subprocess.run(command, check=True, capture_output=True, text=True)
+    # Compile to a per-process path and rename atomically so parallel test
+    # workers cannot observe a half-written shared library.
+    staged = built.with_name(f".{built.name}.{os.getpid()}.tmp")
+    command = [CC, *flags, *includes, str(SOURCE), "-o", str(staged)]
+    try:
+        subprocess.run(command, check=True, capture_output=True, text=True)
+        os.replace(staged, built)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
     return built
 
 

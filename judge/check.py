@@ -98,19 +98,32 @@ class CheckResult:
 
 
 def build_all(kernel_dir: Path, asm: Path | None = None, tag: str = KERNEL,
-              lint: bool = True) -> tuple[Built | None, Failure | None, Kernel]:
+              lint: bool = True, shared: Built | None = None) -> tuple[Built | None, Failure | None, Kernel]:
     """Lint the assembly and build the kernel, the naive reference and the harness.
 
     `asm` overrides the default source path, and `tag` names the build outputs;
-    the selftest uses both to build broken variants. Returns (artefacts,
-    failure, spec), where exactly one of artefacts and failure is None.
+    the selftest uses both to build broken variants. When `shared` is given for
+    an assembly build, its spec, naive reference and harness are reused instead
+    of being recompiled. Returns (artefacts, failure, spec), where exactly one
+    of artefacts and failure is None.
 
     A kernel directory without assembly for this architecture is a C kernel:
     its naive reference is the implementation. It builds without an assembly
     library, and the stack rule reads the compiler's listing of its C. An
     explicitly named `asm` that does not exist is still an error.
+
+    Args:
+        kernel_dir: Directory holding spec.py and naive.c.
+        asm: Assembly source to build instead of the kernel's own.
+        tag: Output stem for the assembled object and shared library.
+        lint: Whether to run static lint checks on the assembly source.
+        shared: Previously built artefacts of the same kernel whose naive
+            reference and harness can be reused.
+
+    Returns:
+        (artefacts, failure, spec), with one of artefacts and failure None.
     """
-    k = load_spec(kernel_dir)
+    k = shared.k if shared is not None else load_spec(kernel_dir)
     if asm is None and not (kernel_dir / ARCH / "kernel.s").exists():
         try:
             naive = build_naive(k, kernel_dir / "naive.c")
@@ -132,8 +145,8 @@ def build_all(kernel_dir: Path, asm: Path | None = None, tag: str = KERNEL,
         kernel, issues = build_asm(k, asm, tag)
         if issues:
             return None, Failure(LINT, issues[0], issues[1:]), k
-        naive = build_naive(k, kernel_dir / "naive.c")
-        harness = build_harness(k)
+        naive = shared.naive if shared is not None else build_naive(k, kernel_dir / "naive.c")
+        harness = shared.harness if shared is not None else build_harness(k)
     except BuildError as e:
         lines = str(e).splitlines() or ["build failed"]
         return None, Failure(BUILD_FAILED, lines[0], lines[1:_MAX_BUILD_DETAIL_LINES]), k
@@ -154,9 +167,22 @@ class _Worker:
     who: str
 
 
-def _start_worker(built: Built, dylib: Path, who: str, fresh_seed: int, case: str | None) -> _Worker:
-    """Start a subprocess that runs the correctness cases against one library."""
-    stem = BUILD / built.k.name / f"{who}-{os.getpid()}"
+def _start_worker(built: Built, dylib: Path, who: str, fresh_seed: int, case: str | None,
+                  tag: str = KERNEL) -> _Worker:
+    """Start a subprocess that runs the correctness cases against one library.
+
+    Args:
+        built: Compiled artefacts of the kernel.
+        dylib: Shared library to check (kernel or naive).
+        who: KERNEL or NAIVE.
+        fresh_seed: Seed for fresh random cases.
+        case: Optional single-case description to run alone.
+        tag: Variant tag so concurrent checks of one kernel use distinct state files.
+
+    Returns:
+        The running worker handle.
+    """
+    stem = BUILD / built.k.name / f"{tag}-{who}-{os.getpid()}"
     progress, result = stem.with_suffix(".progress"), stem.with_suffix(".result")
     progress.write_text("")
     result.unlink(missing_ok=True)
@@ -213,32 +239,51 @@ def _collect(worker: _Worker) -> tuple[Failure | None, int]:
 
 
 def check(kernel_dir: Path, asm: Path | None = None, case: str | None = None,
-          fresh_seed: int | None = None, tag: str = KERNEL) -> CheckResult:
+          fresh_seed: int | None = None, tag: str = KERNEL,
+          shared: Built | None = None, check_naive: bool = True) -> CheckResult:
     """Lint, build and run every correctness case.
 
     The kernel and the naive reference run in parallel subprocesses. A wrong
     naive reference is reported first, since nothing else can be trusted then.
     Pass `case` to run a single case, as printed by an earlier failure.
+
+    Args:
+        kernel_dir: Directory holding spec.py and naive.c.
+        asm: Assembly source to check instead of the kernel's own.
+        case: Optional single-case description to run alone.
+        fresh_seed: Optional seed for fresh random cases.
+        tag: Output stem for the assembled variant.
+        shared: Previously built artefacts of the same kernel whose naive
+            reference and harness can be reused.
+        check_naive: Whether to also run the correctness cases against naive.c.
+            The selftest disables this for broken and passing variants once the
+            fixture's naive reference has already been checked.
+
+    Returns:
+        The outcome of the check.
     """
-    built, failure, k = build_all(kernel_dir, asm, tag)
+    built, failure, k = build_all(kernel_dir, asm, tag, shared=shared)
     if failure:
         return CheckResult(k.name, False, failure)
     if fresh_seed is None:
         fresh_seed = int.from_bytes(os.urandom(_SEED_BYTES), "little")
 
-    workers = [_start_worker(built, built.naive, NAIVE, fresh_seed, case)]
+    workers = []
+    if check_naive or not built.kernel:
+        workers.append(_start_worker(built, built.naive, NAIVE, fresh_seed, case, tag))
     if built.kernel:
-        workers.append(_start_worker(built, built.kernel, KERNEL, fresh_seed, case))
+        workers.append(_start_worker(built, built.kernel, KERNEL, fresh_seed, case, tag))
     outcomes = {worker.who: _collect(worker) for worker in workers}
 
-    naive_failure, naive_cases = outcomes[NAIVE]
-    if naive_failure:
-        if naive_failure.category != JUDGE_ERROR:
-            naive_failure = Failure(REFERENCE, f"naive.c is wrong: {naive_failure.message}",
-                                    naive_failure.details, naive_failure.case, NAIVE)
-        return CheckResult(k.name, False, naive_failure, fresh_seed=fresh_seed, built=built)
-    if not built.kernel:
-        return CheckResult(k.name, True, None, naive_cases, fresh_seed, built, c_only=True)
+    if NAIVE in outcomes:
+        naive_failure, naive_cases = outcomes[NAIVE]
+        if naive_failure:
+            if naive_failure.category != JUDGE_ERROR:
+                naive_failure = Failure(REFERENCE, f"naive.c is wrong: {naive_failure.message}",
+                                        naive_failure.details, naive_failure.case, NAIVE)
+            return CheckResult(k.name, False, naive_failure, fresh_seed=fresh_seed, built=built)
+        if not built.kernel:
+            return CheckResult(k.name, True, None, naive_cases, fresh_seed, built, c_only=True)
     kernel_failure, cases = outcomes[KERNEL]
     return CheckResult(k.name, kernel_failure is None, kernel_failure, cases, fresh_seed, built)
 

@@ -44,8 +44,11 @@ concurrency:
 
 jobs:
   version:
-    # The package builds on Linux without its extension, which is all `release verify`
-    # needs, and Linux runners are plentiful where Apple Silicon ones queue.
+    # Verifies the version and builds the source distribution on Linux, where
+    # runners start immediately and the sdist takes ~12s. The source
+    # distribution carries kernel sets for both architectures
+    # (tools/generate.py dist), so macOS, Linux and other-platform jobs can all
+    # start from it in parallel without waiting on macOS wheels first.
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.verify.outputs.version }}
@@ -56,6 +59,8 @@ jobs:
           fetch-depth: 0 # `release verify` checks the tagged commit is on origin/main
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
       # For a tag: the tag names the version in meson.build, the commit is on
       # main, and the release notes are finished. Otherwise only reads the version.
       - id: verify
@@ -65,21 +70,29 @@ jobs:
           else
             uv run release verify
           fi
+      # The source distribution carries its own kernel sets for arm64 and
+      # x86_64 (tools/generate.py dist), so downstream wheel builds need no
+      # repository checkout.
+      - run: uv build --sdist hotkernels --out-dir dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
 
   build:
-    needs: runner
+    needs: [version, runner]
     runs-on: ${{ needs.runner.outputs.runner }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      # The source distribution carries its own kernel set (tools/generate.py dist),
-      # so it builds with no checkout next to it.
+        with:
+          enable-cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-sdist
+          path: sdist
       - id: sdist
-        run: |
-          uv build --sdist hotkernels --out-dir dist
-          echo "path=$(ls dist/hotkernels-*.tar.gz)" >> "$GITHUB_OUTPUT"
+        run: echo "path=$(ls sdist/hotkernels-*.tar.gz)" >> "$GITHUB_OUTPUT"
       # The wheels are built from the source distribution, which proves it builds.
       # Settings are in [tool.cibuildwheel] in hotkernels/pyproject.toml.
       # cibuildwheel installs each Python system-wide, which only a hosted runner
@@ -104,10 +117,8 @@ jobs:
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist
-          path: |
-            dist/*.whl
-            dist/*.tar.gz
+          name: dist-macos
+          path: dist/*.whl
           if-no-files-found: error
 
   # The Linux x86-64 wheels, built by cibuildwheel from the same source
@@ -116,12 +127,12 @@ jobs:
   # fresh environment and checks that kernels are installed, which needs a
   # processor with the x86-64-v3 instruction sets; the hosted runners have one.
   build-linux:
-    needs: build
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          name: dist-sdist
           path: sdist
       - id: sdist
         run: echo "path=$(ls sdist/hotkernels-*.tar.gz)" >> "$GITHUB_OUTPUT"
@@ -139,13 +150,13 @@ jobs:
   # installs and does nothing. Linux on ARM64 is such a platform, and the slim
   # image has no C compiler, which the build must not need there.
   other-platforms:
-    needs: build
+    needs: version
     runs-on: ubuntu-24.04-arm
     container: python:3.12-slim
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          name: dist-sdist
           path: dist
       - run: |
           pip install dist/hotkernels-*.tar.gz
@@ -164,11 +175,15 @@ jobs:
 
   test:
     needs: [build, runner]
+    # On a pull request, test the oldest and newest Python on macOS (3.11 and
+    # 3.14) to stay within the hosted macOS runner cap alongside ci.yml; Linux
+    # still tests all four, and tags / rehearsals test all four on macOS too.
+    if: github.event_name != 'pull_request' || matrix.python == '3.11' || matrix.python == '3.14'
     runs-on: ${{ needs.runner.outputs.runner }}
     env:
-      # Worker processes of `delivery check`. On a pull request the four jobs
-      # can share the maintainer's Mac with other runners; a hosted macOS
-      # runner has three cores.
+      # Worker processes of `delivery check`. On a pull request the jobs can
+      # share the maintainer's Mac with other runners; a hosted macOS runner
+      # has three cores.
       DELIVERY_JOBS: 3
     strategy:
       fail-fast: false
@@ -183,17 +198,20 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
+          name: dist-macos
           path: dist
       - env:
           PYTHON: ${{ matrix.python }}
           WHEEL_TAG: ${{ matrix.tag }}
         run: |
-          uv sync --python "$PYTHON"
-          # Replace the package built from the checkout with the release wheel.
-          uv pip install --reinstall dist/hotkernels-*-"$WHEEL_TAG"-"$WHEEL_TAG"-*.whl
+          uv sync --python "$PYTHON" --no-install-package hotkernels
+          # Install the release wheel directly without building from the checkout
+          # or disturbing the locked dependencies.
+          uv pip install --no-deps dist/hotkernels-*-"$WHEEL_TAG"-"$WHEEL_TAG"-*.whl
           uv run --no-sync delivery check --jobs "$DELIVERY_JOBS"
           # NumPy's own test suite, both ways, against the same wheel.
           uv run --no-sync delivery numpy-tests
@@ -215,6 +233,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist-linux
@@ -223,9 +243,10 @@ jobs:
           PYTHON: ${{ matrix.python }}
           WHEEL_TAG: ${{ matrix.tag }}
         run: |
-          uv sync --python "$PYTHON"
-          # Replace the package built from the checkout with the release wheel.
-          uv pip install --reinstall dist/hotkernels-*-"$WHEEL_TAG"-"$WHEEL_TAG"-*.whl
+          uv sync --python "$PYTHON" --no-install-package hotkernels
+          # Install the release wheel directly without building from the checkout
+          # or disturbing the locked dependencies.
+          uv pip install --no-deps dist/hotkernels-*-"$WHEEL_TAG"-"$WHEEL_TAG"-*.whl
           uv run --no-sync delivery check
           # NumPy's own test suite, both ways, against the same wheel.
           uv run --no-sync delivery numpy-tests
