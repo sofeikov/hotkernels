@@ -586,6 +586,27 @@ fused_reduce(PyObject *module, PyObject *const *args, Py_ssize_t count)
     return Py_BuildValue("(di)", value, raised);
 }
 
+/* Persistent scratch buffers shared across `_fused.program` calls (protected by the GIL), avoiding repeated
+ * `PyMem_Malloc` / `PyMem_Free` (and OS `mmap`/page-fault round-trips at >= 128 KiB) on every call. */
+static double *scratch_memory = NULL;
+static size_t scratch_capacity = 0;
+
+static double *
+scratch_get(size_t count)
+{
+    if (count > scratch_capacity) {
+        size_t grown = count < 16384 ? 16384 : count;
+        double *fresh = PyMem_Realloc(scratch_memory, grown * sizeof(double));
+        if (fresh == NULL) {
+            PyErr_NoMemory();
+            return NULL;
+        }
+        scratch_memory = fresh;
+        scratch_capacity = grown;
+    }
+    return scratch_memory;
+}
+
 /* One step of a program: a kernel, where it reads and where it writes. */
 typedef struct {
     const fused_kernel *kernel;
@@ -775,9 +796,8 @@ program_flat(const program_step *steps, Py_ssize_t step_count, operand *reads, i
         block = total + (BLOCK - total % BLOCK) % BLOCK;
     }
     /* The steps' buffers, then the result's, then one for each array gathered: a block each. */
-    double *memory = PyMem_Malloc((size_t)(buffers + 1 + gathered_count) * (size_t)block * sizeof(double));
+    double *memory = scratch_get((size_t)(buffers + 1 + gathered_count) * (size_t)block);
     if (memory == NULL) {
-        PyErr_NoMemory();
         return -1;
     }
     double *result = memory + (size_t)buffers * (size_t)block;
@@ -870,7 +890,6 @@ program_flat(const program_step *steps, Py_ssize_t step_count, operand *reads, i
             next_row(&writing, &target, &out_row, 1, inner_out, width_out, shape);
         }
     }
-    PyMem_Free(memory);
     return 1;
 }
 
@@ -994,21 +1013,21 @@ program_spanned(const program_step *steps, Py_ssize_t step_count, operand *reads
             needed += (size_t)(block + period[place]);
         }
     }
-    double *memory = PyMem_Malloc(needed * sizeof(double));
+    double *memory = scratch_get(needed);
     if (memory == NULL) {
-        PyErr_NoMemory();
         return -1;
     }
     double *result = memory + (size_t)buffers * (size_t)block;
     npy_intp out_step = target->strides[last];
     npy_intp position[MOST_DIMENSIONS] = {0};
     double floats[MOST_OPERANDS];
+    const char *copied[MOST_OPERANDS] = {NULL}; /* Where each repeating array was when its tile was filled. */
     for (;;) {
         for (int place = 0; place < numbers_given; place++) {
             floats[place] = numbers[place].is_array ? *(const double *)numbers[place].data : numbers[place].number;
         }
         for (int place = 0; place < arrays; place++) {
-            if (!period[place]) {
+            if (!period[place] || reads[place].data == copied[place]) {
                 continue;
             }
             /* One period: the array's own elements, then one of them again for the elements between rows; and the
@@ -1024,6 +1043,7 @@ program_spanned(const program_step *steps, Py_ssize_t step_count, operand *reads
                 memcpy(tile + held, tile, (size_t)more * sizeof(double));
                 held += more;
             }
+            copied[place] = reads[place].data;
         }
         /* The rows of the result, in the order they lie: where the next one starts in the walk, and in memory. */
         npy_intp row[MOST_DIMENSIONS] = {0};
@@ -1113,7 +1133,6 @@ program_spanned(const program_step *steps, Py_ssize_t step_count, operand *reads
             break;
         }
     }
-    PyMem_Free(memory);
     return 1;
 }
 
@@ -1333,11 +1352,18 @@ program_runs(const program_step *steps, Py_ssize_t step_count, operand *reads, i
              const int *repeating, double *memory, double *copies, npy_intp block, npy_intp run, int outer, const npy_intp *shape)
 {
     operand *target = &reads[arrays], *numbers = &reads[arrays + 1];
-    resolved_step *resolved = PyMem_Malloc((size_t)step_count * sizeof(resolved_step));
-    if (resolved == NULL) {
-        PyErr_NoMemory();
-        return -1;
+    static resolved_step *resolved_buf = NULL;
+    static Py_ssize_t resolved_cap = 0;
+    if (step_count > resolved_cap) {
+        resolved_step *grown = PyMem_Realloc(resolved_buf, (size_t)step_count * sizeof(resolved_step));
+        if (grown == NULL) {
+            PyErr_NoMemory();
+            return -1;
+        }
+        resolved_buf = grown;
+        resolved_cap = step_count;
     }
+    resolved_step *resolved = resolved_buf;
     /* The pointers that stay: a buffer for each step that writes one, then one for each array that repeats. */
     char *fixed[MOST_BUFFERS + MOST_OPERANDS];
     for (Py_ssize_t each = 0; each < step_count; each++) {
@@ -1433,7 +1459,6 @@ program_runs(const program_step *steps, Py_ssize_t step_count, operand *reads, i
             break;
         }
     }
-    PyMem_Free(resolved);
     return 0;
 }
 
@@ -1731,19 +1756,19 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
     for (int place = 0; place < arrays; place++) {
         repeating[place] = period[place] ? repeated++ : -1;
     }
-    double *memory = buffers + repeated ? PyMem_Malloc((size_t)(buffers + repeated) * (size_t)block * sizeof(double)) : NULL;
+    double *memory = buffers + repeated ? scratch_get((size_t)(buffers + repeated) * (size_t)block) : NULL;
     if (buffers + repeated && memory == NULL) {
-        return PyErr_NoMemory();
+        return NULL;
     }
     double *copies = memory + (size_t)buffers * (size_t)block;
     double floats[MOST_OPERANDS];
+    const char *copied[MOST_OPERANDS] = {NULL}; /* Where each repeating array was when its buffer was filled. */
     npy_intp position[MOST_DIMENSIONS] = {0};
     feclearexcept(FE_ALL_EXCEPT);
     if (!in_place && block >= run && outer > 0) {
         /* Every run is one block, and there is more than one: the lean walk. */
         int walked = program_runs(steps, step_count, reads, (int)arrays, numbers_given, period, repeating, memory, copies,
                                   block, run, outer, shape);
-        PyMem_Free(memory);
         if (walked < 0) {
             return NULL;
         }
@@ -1758,7 +1783,7 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
             floats[place] = numbers[place].is_array ? *(const double *)numbers[place].data : numbers[place].number;
         }
         for (int place = 0; place < arrays; place++) {
-            if (period[place]) {
+            if (period[place] && reads[place].data != copied[place]) {
                 /* The stretch as it is at this run, over and over for the length of a block. */
                 double *copy = copies + (size_t)repeating[place] * (size_t)block;
                 npy_intp held = period[place] < block ? period[place] : block;
@@ -1768,6 +1793,7 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
                     memcpy(copy + held, copy, (size_t)more * sizeof(double));
                     held += more;
                 }
+                copied[place] = reads[place].data;
             }
         }
         for (npy_intp start = 0; start < run; start += block) {
@@ -1832,7 +1858,6 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
             break;
         }
     }
-    PyMem_Free(memory);
     int raised = fetestexcept(REPORTED);
     if (raised) {
         feclearexcept(FE_ALL_EXCEPT);
@@ -1899,12 +1924,20 @@ fused_assign(PyObject *module, PyObject *const *args, Py_ssize_t count)
     const double *source = (const double *)PyArray_BYTES(values);
     char *at = PyArray_BYTES(part);
     for (;;) {
-        for (npy_intp row = 0; row < rows; row++) {
-            double *to = (double *)(at + row * pitch);
-            for (npy_intp each = 0; each < width; each++) {
-                to[each] = source[each];
+        if (width >= SHORTEST_ROW) {
+            size_t row_bytes = (size_t)width * sizeof(double);
+            for (npy_intp row = 0; row < rows; row++) {
+                memcpy(at + row * pitch, source, row_bytes);
+                source += width;
             }
-            source += width;
+        } else {
+            for (npy_intp row = 0; row < rows; row++) {
+                double *to = (double *)(at + row * pitch);
+                for (npy_intp each = 0; each < width; each++) {
+                    to[each] = source[each];
+                }
+                source += width;
+            }
         }
         int axis = along - 1;
         for (; axis >= 0; axis--) {
@@ -1935,7 +1968,7 @@ fused_assign(PyObject *module, PyObject *const *args, Py_ssize_t count)
  * `-0.0` gives 0.0, as NumPy's does. Inlined with a constant `width`, so that each length has a loop of its own. */
 static inline __attribute__((always_inline)) void
 sum_rows(double *to, const char *pa, const char *pb, npy_intp rows, int width, npy_intp sa, npy_intp sb, npy_intp ea,
-         npy_intp eb)
+         npy_intp eb, int divide, double by)
 {
     if (pb == NULL) {
         for (npy_intp row = 0; row < rows; row++) {
@@ -1943,7 +1976,11 @@ sum_rows(double *to, const char *pa, const char *pb, npy_intp rows, int width, n
             for (int each = 0; each < width; each++) {
                 total += *(const double *)(pa + each * ea);
             }
-            to[row] = total;
+            if (divide) {
+                to[row] = total / by;
+            } else {
+                to[row] = total;
+            }
             pa += sa;
         }
         return;
@@ -1954,7 +1991,11 @@ sum_rows(double *to, const char *pa, const char *pb, npy_intp rows, int width, n
             double product = *(const double *)(pa + each * ea) * *(const double *)(pb + each * eb);
             total += product;
         }
-        to[row] = total;
+        if (divide) {
+            to[row] = total / by;
+        } else {
+            to[row] = total;
+        }
         pa += sa;
         pb += sb;
     }
@@ -1963,14 +2004,13 @@ sum_rows(double *to, const char *pa, const char *pb, npy_intp rows, int width, n
 #if defined(__aarch64__)
 /* The sums of `rows` rows of `width` elements, as `sum_rows` gives them, for rows whose elements are adjacent
  * (`ea` and `eb` are one element), at any distance between rows. NEON on ARM64: two rows at a time, one in each lane
- * of a vector of two. The rows are loaded as they lie, and `trn1` and `trn2` turn two of them into columns, the k-th
- * elements of both rows in one vector; each lane then adds its row from 0.0, from left to right, one rounded addition
- * at a time, as `sum_rows` does, so the bits are the same. A product is a rounded multiplication before its addition.
- * clang compiles `sum_rows` to scalar code, since its strides are not constants. A last row of an odd count is
- * `sum_rows`'s. */
+ * of a vector of two. Multiplying row pairs before `trn1`/`trn2` saves half the transposes while keeping the exact
+ * same rounded products and left-to-right additions. */
 static inline __attribute__((always_inline)) void
-sum_adjacent_rows(double *to, const char *pa, const char *pb, npy_intp rows, int width, npy_intp sa, npy_intp sb)
+sum_adjacent_rows(double *to, const char *pa, const char *pb, npy_intp rows, int width, npy_intp sa, npy_intp sb,
+                  int divide, double by)
 {
+    float64x2_t vby = vdupq_n_f64(by);
     npy_intp row = 0;
     for (; row + 2 <= rows; row += 2) {
         const double *a0 = (const double *)pa, *a1 = (const double *)(pa + sa);
@@ -1982,13 +2022,13 @@ sum_adjacent_rows(double *to, const char *pa, const char *pb, npy_intp rows, int
             int pair = each + 1 < width;
             if (pair) {
                 float64x2_t x0 = vld1q_f64(a0 + each), x1 = vld1q_f64(a1 + each);
-                first = vtrn1q_f64(x0, x1);
-                second = vtrn2q_f64(x0, x1);
                 if (pb != NULL) {
                     float64x2_t y0 = vld1q_f64(b0 + each), y1 = vld1q_f64(b1 + each);
-                    first = vmulq_f64(first, vtrn1q_f64(y0, y1));
-                    second = vmulq_f64(second, vtrn2q_f64(y0, y1));
+                    x0 = vmulq_f64(x0, y0);
+                    x1 = vmulq_f64(x1, y1);
                 }
+                first = vtrn1q_f64(x0, x1);
+                second = vtrn2q_f64(x0, x1);
             } else {
                 first = vcombine_f64(vld1_f64(a0 + each), vld1_f64(a1 + each));
                 if (pb != NULL) {
@@ -2000,6 +2040,9 @@ sum_adjacent_rows(double *to, const char *pa, const char *pb, npy_intp rows, int
                 total = vaddq_f64(total, second);
             }
         }
+        if (divide) {
+            total = vdivq_f64(total, vby);
+        }
         vst1q_f64(to + row, total);
         pa += 2 * sa;
         if (pb != NULL) {
@@ -2007,7 +2050,7 @@ sum_adjacent_rows(double *to, const char *pa, const char *pb, npy_intp rows, int
         }
     }
     if (row < rows) {
-        sum_rows(to + row, pa, pb, 1, width, sa, sb, sizeof(double), sizeof(double));
+        sum_rows(to + row, pa, pb, 1, width, sa, sb, sizeof(double), sizeof(double), divide, by);
     }
 }
 #endif
@@ -2059,35 +2102,84 @@ fused_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count)
     const char *pa = PyArray_BYTES(first), *pb = second != NULL ? PyArray_BYTES(second) : NULL;
     double *to = (double *)PyArray_BYTES(out);
     npy_intp rows = shape[along], position[MOST_DIMENSIONS] = {0};
+    int divide = divisor != 0;
+    double by = divide ? (double)divisor : 1.0;
 #if defined(__aarch64__)
     /* The NEON loop, where each row's elements are adjacent in both operands and the row is long enough. */
     int adjacent = width >= (pb == NULL ? SHORTEST_PLAIN_NEON_ROW : 2) && sa[last] == sizeof(double)
                    && (pb == NULL || sb[last] == sizeof(double));
 #else
-    int adjacent = 0;
+    int adjacent = sa[last] == sizeof(double) && (pb == NULL || sb[last] == sizeof(double));
 #endif
     feclearexcept(FE_ALL_EXCEPT);
     for (;;) {
 #if defined(__aarch64__)
         if (adjacent) {
-            switch (width) {
-            case 2: sum_adjacent_rows(to, pa, pb, rows, 2, sa[along], sb[along]); break;
-            case 3: sum_adjacent_rows(to, pa, pb, rows, 3, sa[along], sb[along]); break;
-            case 4: sum_adjacent_rows(to, pa, pb, rows, 4, sa[along], sb[along]); break;
-            case 5: sum_adjacent_rows(to, pa, pb, rows, 5, sa[along], sb[along]); break;
-            case 6: sum_adjacent_rows(to, pa, pb, rows, 6, sa[along], sb[along]); break;
-            default: sum_adjacent_rows(to, pa, pb, rows, 7, sa[along], sb[along]); break;
+            if (!divide) {
+                switch (width) {
+                case 2: sum_adjacent_rows(to, pa, pb, rows, 2, sa[along], sb[along], 0, 1.0); break;
+                case 3: sum_adjacent_rows(to, pa, pb, rows, 3, sa[along], sb[along], 0, 1.0); break;
+                case 4: sum_adjacent_rows(to, pa, pb, rows, 4, sa[along], sb[along], 0, 1.0); break;
+                case 5: sum_adjacent_rows(to, pa, pb, rows, 5, sa[along], sb[along], 0, 1.0); break;
+                case 6: sum_adjacent_rows(to, pa, pb, rows, 6, sa[along], sb[along], 0, 1.0); break;
+                default: sum_adjacent_rows(to, pa, pb, rows, 7, sa[along], sb[along], 0, 1.0); break;
+                }
+            } else {
+                switch (width) {
+                case 2: sum_adjacent_rows(to, pa, pb, rows, 2, sa[along], sb[along], 1, by); break;
+                case 3: sum_adjacent_rows(to, pa, pb, rows, 3, sa[along], sb[along], 1, by); break;
+                case 4: sum_adjacent_rows(to, pa, pb, rows, 4, sa[along], sb[along], 1, by); break;
+                case 5: sum_adjacent_rows(to, pa, pb, rows, 5, sa[along], sb[along], 1, by); break;
+                case 6: sum_adjacent_rows(to, pa, pb, rows, 6, sa[along], sb[along], 1, by); break;
+                default: sum_adjacent_rows(to, pa, pb, rows, 7, sa[along], sb[along], 1, by); break;
+                }
+            }
+        } else
+#else
+        if (adjacent) {
+            if (!divide) {
+                switch (width) {
+                case 1: sum_rows(to, pa, pb, rows, 1, sa[along], sb[along], sizeof(double), sizeof(double), 0, 1.0); break;
+                case 2: sum_rows(to, pa, pb, rows, 2, sa[along], sb[along], sizeof(double), sizeof(double), 0, 1.0); break;
+                case 3: sum_rows(to, pa, pb, rows, 3, sa[along], sb[along], sizeof(double), sizeof(double), 0, 1.0); break;
+                case 4: sum_rows(to, pa, pb, rows, 4, sa[along], sb[along], sizeof(double), sizeof(double), 0, 1.0); break;
+                case 5: sum_rows(to, pa, pb, rows, 5, sa[along], sb[along], sizeof(double), sizeof(double), 0, 1.0); break;
+                case 6: sum_rows(to, pa, pb, rows, 6, sa[along], sb[along], sizeof(double), sizeof(double), 0, 1.0); break;
+                default: sum_rows(to, pa, pb, rows, 7, sa[along], sb[along], sizeof(double), sizeof(double), 0, 1.0); break;
+                }
+            } else {
+                switch (width) {
+                case 1: sum_rows(to, pa, pb, rows, 1, sa[along], sb[along], sizeof(double), sizeof(double), 1, by); break;
+                case 2: sum_rows(to, pa, pb, rows, 2, sa[along], sb[along], sizeof(double), sizeof(double), 1, by); break;
+                case 3: sum_rows(to, pa, pb, rows, 3, sa[along], sb[along], sizeof(double), sizeof(double), 1, by); break;
+                case 4: sum_rows(to, pa, pb, rows, 4, sa[along], sb[along], sizeof(double), sizeof(double), 1, by); break;
+                case 5: sum_rows(to, pa, pb, rows, 5, sa[along], sb[along], sizeof(double), sizeof(double), 1, by); break;
+                case 6: sum_rows(to, pa, pb, rows, 6, sa[along], sb[along], sizeof(double), sizeof(double), 1, by); break;
+                default: sum_rows(to, pa, pb, rows, 7, sa[along], sb[along], sizeof(double), sizeof(double), 1, by); break;
+                }
             }
         } else
 #endif
-        switch (width) {
-        case 1: sum_rows(to, pa, pb, rows, 1, sa[along], sb[along], sa[last], sb[last]); break;
-        case 2: sum_rows(to, pa, pb, rows, 2, sa[along], sb[along], sa[last], sb[last]); break;
-        case 3: sum_rows(to, pa, pb, rows, 3, sa[along], sb[along], sa[last], sb[last]); break;
-        case 4: sum_rows(to, pa, pb, rows, 4, sa[along], sb[along], sa[last], sb[last]); break;
-        case 5: sum_rows(to, pa, pb, rows, 5, sa[along], sb[along], sa[last], sb[last]); break;
-        case 6: sum_rows(to, pa, pb, rows, 6, sa[along], sb[along], sa[last], sb[last]); break;
-        default: sum_rows(to, pa, pb, rows, 7, sa[along], sb[along], sa[last], sb[last]); break;
+        if (!divide) {
+            switch (width) {
+            case 1: sum_rows(to, pa, pb, rows, 1, sa[along], sb[along], sa[last], sb[last], 0, 1.0); break;
+            case 2: sum_rows(to, pa, pb, rows, 2, sa[along], sb[along], sa[last], sb[last], 0, 1.0); break;
+            case 3: sum_rows(to, pa, pb, rows, 3, sa[along], sb[along], sa[last], sb[last], 0, 1.0); break;
+            case 4: sum_rows(to, pa, pb, rows, 4, sa[along], sb[along], sa[last], sb[last], 0, 1.0); break;
+            case 5: sum_rows(to, pa, pb, rows, 5, sa[along], sb[along], sa[last], sb[last], 0, 1.0); break;
+            case 6: sum_rows(to, pa, pb, rows, 6, sa[along], sb[along], sa[last], sb[last], 0, 1.0); break;
+            default: sum_rows(to, pa, pb, rows, 7, sa[along], sb[along], sa[last], sb[last], 0, 1.0); break;
+            }
+        } else {
+            switch (width) {
+            case 1: sum_rows(to, pa, pb, rows, 1, sa[along], sb[along], sa[last], sb[last], 1, by); break;
+            case 2: sum_rows(to, pa, pb, rows, 2, sa[along], sb[along], sa[last], sb[last], 1, by); break;
+            case 3: sum_rows(to, pa, pb, rows, 3, sa[along], sb[along], sa[last], sb[last], 1, by); break;
+            case 4: sum_rows(to, pa, pb, rows, 4, sa[along], sb[along], sa[last], sb[last], 1, by); break;
+            case 5: sum_rows(to, pa, pb, rows, 5, sa[along], sb[along], sa[last], sb[last], 1, by); break;
+            case 6: sum_rows(to, pa, pb, rows, 6, sa[along], sb[along], sa[last], sb[last], 1, by); break;
+            default: sum_rows(to, pa, pb, rows, 7, sa[along], sb[along], sa[last], sb[last], 1, by); break;
+            }
         }
         to += rows;
         int axis = along - 1;
@@ -2109,12 +2201,6 @@ fused_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count)
             break;
         }
     }
-    if (divisor != 0) {
-        double by = (double)divisor, *sums = (double *)PyArray_BYTES(out);
-        for (npy_intp each = 0; each < PyArray_SIZE(out); each++) {
-            sums[each] /= by;
-        }
-    }
     int raised = fetestexcept(REPORTED);
     if (raised) {
         feclearexcept(FE_ALL_EXCEPT);
@@ -2129,7 +2215,7 @@ fused_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count)
  * rounded products from left to right, as `sum_rows` does. Inlined with a constant `width`. */
 static inline __attribute__((always_inline)) void
 sum_stacked_rows(double *to, const char *const *columns, const npy_intp *steps, const char *pb, npy_intp rows,
-                 int width, npy_intp sb, npy_intp eb, int first)
+                 int width, npy_intp sb, npy_intp eb, int first, int divide, double by)
 {
     const char *at[LONGEST_SUMMED_ROW];
     for (int each = 0; each < width; each++) {
@@ -2143,7 +2229,11 @@ sum_stacked_rows(double *to, const char *const *columns, const npy_intp *steps, 
             total += product;
             at[each] += steps[each];
         }
-        to[row] = total;
+        if (divide) {
+            to[row] = total / by;
+        } else {
+            to[row] = total;
+        }
         pb += sb;
     }
 }
@@ -2152,26 +2242,49 @@ sum_stacked_rows(double *to, const char *const *columns, const npy_intp *steps, 
  * operand's: a loop of constant strides, which the compiler turns into vectors. The arithmetic of each row is the
  * same two rounded products and two rounded additions. */
 static void
-sum_stacked_pairs(double *to, const double *c0, const double *c1, const double *other, npy_intp rows, int first)
+sum_stacked_pairs(double *to, const double *c0, const double *c1, const double *other, npy_intp rows, int first,
+                  int divide, double by)
 {
     if (first) {
-        for (npy_intp row = 0; row < rows; row++) {
-            double total = 0.0;
-            double product = c0[row] * other[2 * row];
-            total += product;
-            product = c1[row] * other[2 * row + 1];
-            total += product;
-            to[row] = total;
+        if (!divide) {
+            for (npy_intp row = 0; row < rows; row++) {
+                double total = 0.0;
+                double product = c0[row] * other[2 * row];
+                total += product;
+                product = c1[row] * other[2 * row + 1];
+                total += product;
+                to[row] = total;
+            }
+        } else {
+            for (npy_intp row = 0; row < rows; row++) {
+                double total = 0.0;
+                double product = c0[row] * other[2 * row];
+                total += product;
+                product = c1[row] * other[2 * row + 1];
+                total += product;
+                to[row] = total / by;
+            }
         }
         return;
     }
-    for (npy_intp row = 0; row < rows; row++) {
-        double total = 0.0;
-        double product = other[2 * row] * c0[row];
-        total += product;
-        product = other[2 * row + 1] * c1[row];
-        total += product;
-        to[row] = total;
+    if (!divide) {
+        for (npy_intp row = 0; row < rows; row++) {
+            double total = 0.0;
+            double product = other[2 * row] * c0[row];
+            total += product;
+            product = other[2 * row + 1] * c1[row];
+            total += product;
+            to[row] = total;
+        }
+    } else {
+        for (npy_intp row = 0; row < rows; row++) {
+            double total = 0.0;
+            double product = other[2 * row] * c0[row];
+            total += product;
+            product = other[2 * row + 1] * c1[row];
+            total += product;
+            to[row] = total / by;
+        }
     }
 }
 
@@ -2226,31 +2339,36 @@ fused_stacked_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count
     const char *pb = PyArray_BYTES(other);
     double *to = (double *)PyArray_BYTES(out);
     npy_intp rows = shape[1];
+    int divide = divisor != 0;
+    double by = divide ? (double)divisor : 1.0;
     feclearexcept(FE_ALL_EXCEPT);
     for (npy_intp line = 0; line < shape[0]; line++) {
         if (adjacent) {
             sum_stacked_pairs(to, (const double *)columns[0], (const double *)columns[1], (const double *)pb, rows,
-                              (int)first);
+                              (int)first, divide, by);
+        } else if (!divide) {
+            switch (width) {
+            case 2: sum_stacked_rows(to, columns, steps, pb, rows, 2, sb[1], sb[2], (int)first, 0, 1.0); break;
+            case 3: sum_stacked_rows(to, columns, steps, pb, rows, 3, sb[1], sb[2], (int)first, 0, 1.0); break;
+            case 4: sum_stacked_rows(to, columns, steps, pb, rows, 4, sb[1], sb[2], (int)first, 0, 1.0); break;
+            case 5: sum_stacked_rows(to, columns, steps, pb, rows, 5, sb[1], sb[2], (int)first, 0, 1.0); break;
+            case 6: sum_stacked_rows(to, columns, steps, pb, rows, 6, sb[1], sb[2], (int)first, 0, 1.0); break;
+            default: sum_stacked_rows(to, columns, steps, pb, rows, 7, sb[1], sb[2], (int)first, 0, 1.0); break;
+            }
         } else {
             switch (width) {
-            case 2: sum_stacked_rows(to, columns, steps, pb, rows, 2, sb[1], sb[2], (int)first); break;
-            case 3: sum_stacked_rows(to, columns, steps, pb, rows, 3, sb[1], sb[2], (int)first); break;
-            case 4: sum_stacked_rows(to, columns, steps, pb, rows, 4, sb[1], sb[2], (int)first); break;
-            case 5: sum_stacked_rows(to, columns, steps, pb, rows, 5, sb[1], sb[2], (int)first); break;
-            case 6: sum_stacked_rows(to, columns, steps, pb, rows, 6, sb[1], sb[2], (int)first); break;
-            default: sum_stacked_rows(to, columns, steps, pb, rows, 7, sb[1], sb[2], (int)first); break;
+            case 2: sum_stacked_rows(to, columns, steps, pb, rows, 2, sb[1], sb[2], (int)first, 1, by); break;
+            case 3: sum_stacked_rows(to, columns, steps, pb, rows, 3, sb[1], sb[2], (int)first, 1, by); break;
+            case 4: sum_stacked_rows(to, columns, steps, pb, rows, 4, sb[1], sb[2], (int)first, 1, by); break;
+            case 5: sum_stacked_rows(to, columns, steps, pb, rows, 5, sb[1], sb[2], (int)first, 1, by); break;
+            case 6: sum_stacked_rows(to, columns, steps, pb, rows, 6, sb[1], sb[2], (int)first, 1, by); break;
+            default: sum_stacked_rows(to, columns, steps, pb, rows, 7, sb[1], sb[2], (int)first, 1, by); break;
             }
         }
         to += rows;
         pb += sb[0];
         for (int each = 0; each < width; each++) {
             columns[each] += lines[each];
-        }
-    }
-    if (divisor != 0) {
-        double by = (double)divisor, *sums = (double *)PyArray_BYTES(out);
-        for (npy_intp each = 0; each < PyArray_SIZE(out); each++) {
-            sums[each] /= by;
         }
     }
     int raised = fetestexcept(REPORTED);

@@ -2030,18 +2030,13 @@ class _Group:
             (`np.mgrid[...].transpose(1, 2, 0) % 1`), in that array's order,
             which the module then walks if every array lies so.
         """
-        out = np.empty(shape)
+        like = _out_of_order(operands, shape)
+        out = np.empty_like(like) if like is not None else np.empty(shape)
         raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS)
-        if raised == _fused.DECLINED:
-            like = _out_of_order(operands, shape)
-            if like is not None:
-                # The memory tried first is given back before the second is asked for. With both held at once, one
-                # multiplication of 200,000 elements took 308 µs for NumPy's 85 µs, and 101 µs this way: most likely
-                # the allocator returns two such blocks to the system when both are freed, and every run then starts
-                # on new pages.
-                out = None
-                out = np.empty_like(like)
-                raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS)
+        if raised == _fused.DECLINED and like is not None and 1 in shape:
+            out = None
+            out = np.empty(shape)
+            raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS)
         return raised, out
 
     def _elementwise(self, write: Node | None, operands: tuple, how: Overwrite, origin: Any = None) -> tuple[int, Any]:
