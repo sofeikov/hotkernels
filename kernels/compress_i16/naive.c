@@ -16,10 +16,11 @@ typedef int16_t any_i16 __attribute__((aligned(1)));
 size_t compress_i16(const int16_t *x, const bool *mask, int16_t *out, size_t n) {
     const any_i16 *src = (const any_i16 *)x;
     any_i16 *dst = (any_i16 *)out;
+    const unsigned char *bytes = (const unsigned char *)mask;
     size_t k = 0;
     for (size_t i = 0; i < n; i++) {
         dst[k] = src[i];
-        k += mask[i];
+        k += bytes[i] != 0;
     }
     return k;
 }

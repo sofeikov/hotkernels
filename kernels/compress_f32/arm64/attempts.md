@@ -121,3 +121,11 @@ All judge commands in this run were passed `--unlocked`, because the spec is not
 - **vs NumPy:** 30.5x [30.46 – 30.71] overall; half_selected 42.6x [42.42 – 43.08], few_selected 21.9x [21.82 – 21.96]
 - **Smallest per-size speedups vs naive C:** n=16 1.98x (half) and 1.95x (few); 16M 2.43x (half) and 3.69x (few).
 - **Stopped because:** no untried idea left that is expected to help; see attempt 14 for the known weakness at about 10% density.
+
+
+## Domain widening (issue 273): decline on mask bytes above 1
+
+- **Idea:** Check loaded mask words for bytes above 1 before indexing `Lshuffle` or advancing `x5` (`tst ..., #0xfefefefefefefefe; b.ne Ldecline` returning `-1`): once per 32 elements in `Ldense_loop` (with `ldp` x2 and merged `add x0, #128`), per 16/8 in `Lsmall_loop`/`Lblock8`, and `cmp + cset` in `Ltail`. In `Lsparse`, accumulate raw mask bytes with off-critical-path `orr` into `v18` (checked once at `Lrest`), deferring `Lshuffle`/`x10`/`x11` setup off the sparse entry path.
+- **check:** pass, 50,327 cases (including `dirty_*`).
+- **compare:** 0.984x [0.976 – 0.992] (`half_selected` 0.98x, `few_selected` 0.99x). Earlier `umin` in `Lsparse` was 0.979x; a 2-cycle `rbit + sub + and` bit-extraction attempt was 0.987x (reverted for consistency with `nonzero_*` where extra `rbit` port pressure hurt).
+- **Kept:** yes (domain requirement; removes `hk_mask_is_clean` and the `COMPRESS_BLOCK` TOCTTOU race in `hook_index.c`).

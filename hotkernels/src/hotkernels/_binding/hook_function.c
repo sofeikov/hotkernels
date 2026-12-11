@@ -56,10 +56,6 @@ static hk_function functions[F_COUNT];
 // Core i5-14600KF), both being mostly the counters. Above it a call is taken
 // only while it has no more counters than elements; see bincount_codes.
 #define BINCOUNT_FREE_BINS 65536
-// Bytes of a boolean array that `np.sum` checks and then sums at a time. Each
-// block is read twice, so it is a third of the smallest first-level data
-// cache the kernels run on (48 KiB on the x86-64 performance cores).
-#define SUM_BOOL_BLOCK 16384
 // Number of test values `isin_i64` and `isin_i32` read. Fewer are padded by
 // repeating one.
 #define ISIN_TEST_VALUES 8
@@ -367,26 +363,17 @@ static PyObject *call_count_nonzero(HK_VECTORCALL_PARAMETERS) {
 // --------------------------------------------------------------------- sum
 
 // The number of True elements of a contiguous boolean array, as the np.intp
-// NumPy's sum returns for one: the sum_u8 kernel on the mask's bytes. A byte
-// other than 0 or 1 counts once in NumPy and by its value in the kernel, so
-// the bytes are checked first and such a mask is NumPy's. Checking and
-// summing go block by block, so that the kernel reads each block from the
-// first-level cache and not from wherever the whole array lies.
+// NumPy's sum returns for one: hk_mask_count_nonzero counts every non-zero
+// byte as 1 in a single pass, matching NumPy for any boolean byte value.
 static HK_NOINLINE PyObject *try_sum_bool(PyArrayObject *mask) {
     const uint8_t *bytes = PyArray_DATA(mask);
     const npy_intp n = PyArray_SIZE(mask);
-    npy_intp total = 0;
-    bool clean = true;
+    npy_intp total;
     {
         HK_BEGIN_NOGIL(n)
-        for (npy_intp done = 0; done < n && clean; done += SUM_BOOL_BLOCK) {
-            const size_t count = (size_t)(n - done < SUM_BOOL_BLOCK ? n - done : SUM_BOOL_BLOCK);
-            clean = hk_mask_is_clean(bytes + done, count);
-            if (clean) total += (npy_intp)sum_u8(bytes + done, count);
-        }
+        total = (npy_intp)hk_mask_count_nonzero(bytes, (size_t)n);
         HK_END_NOGIL
     }
-    if (!clean) HK_DECLINE(NULL);
     PyObject *result = hk_scalar(NPY_INTP, &total);
     if (result != NULL) hk_take(HK_SUM_U8);
     return result;
@@ -1704,10 +1691,10 @@ static inline void where_kernel(int type_num, const bool *c, const void *a, cons
 // x86-64 where_f64 kernel's stores past the caches, which it starts from
 // millions of elements.
 //
-// The kernels take any non-zero byte of the condition as True, as NumPy
-// does, but the specs promise only 0 and 1; the condition is checked first,
-// as for the other mask kernels, and one with another byte is NumPy's.
-// Returns NULL with no exception set when the call goes to NumPy after all.
+// The kernels take any non-zero byte of the condition as True, as NumPy does,
+// so no pre-check of the mask is needed.
+// Returns NULL with no exception set when allocation fails and the call goes
+// to NumPy.
 static HK_NOINLINE PyObject *run_where(PyArrayObject *condition, const void *a, const void *b,
                                        const where_scalar *fill, int type_num) {
     const npy_intp n = PyArray_SIZE(condition);
@@ -1719,14 +1706,12 @@ static HK_NOINLINE PyObject *run_where(PyArrayObject *condition, const void *a, 
     const bool *c = PyArray_DATA(condition);
     char *out = PyArray_DATA((PyArrayObject *)result);
     const npy_intp width = type_num == NPY_FLOAT ? (npy_intp)sizeof(float) : (npy_intp)sizeof(double);
-    bool clean = true;
     {
         // The kernel reads each input once and writes only the new array, which
         // no other thread can see yet.
         HK_BEGIN_NOGIL(n)
         if (a != NULL && b != NULL) {
-            clean = hk_mask_is_clean((const uint8_t *)c, (size_t)n);
-            if (clean) where_kernel(type_num, c, a, b, out, (size_t)n);
+            where_kernel(type_num, c, a, b, out, (size_t)n);
         } else {
             where_spread spread;
             const npy_intp block = WHERE_BLOCK_BYTES / width;
@@ -1737,22 +1722,14 @@ static HK_NOINLINE PyObject *run_where(PyArrayObject *condition, const void *a, 
                 for (npy_intp i = 0; i < filled; i++) spread.i64[i] = fill->i64;
             }
             const char *array = a != NULL ? a : b;
-            // Each block's condition is checked just before the kernel reads it,
-            // from the first-level cache. A bad byte drops the whole result.
             for (npy_intp done = 0; done < n; done += block) {
                 const size_t count = (size_t)(n - done < block ? n - done : block);
-                clean = hk_mask_is_clean((const uint8_t *)c + done, count);
-                if (!clean) break;
                 const char *side = array + done * width;
                 if (a != NULL) where_kernel(type_num, c + done, side, &spread, out + done * width, count);
                 else where_kernel(type_num, c + done, &spread, side, out + done * width, count);
             }
         }
         HK_END_NOGIL
-    }
-    if (!clean) {
-        Py_DECREF(result);
-        HK_DECLINE(NULL);
     }
     hk_take(type_num == NPY_FLOAT ? HK_WHERE_F32 : HK_WHERE_F64);
     return result;

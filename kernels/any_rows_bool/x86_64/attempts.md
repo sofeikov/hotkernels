@@ -295,3 +295,10 @@ Not tried:
 - Narrow widths other than 1, 4 and 8 (2, 3, 5 to 7, 9 to 15) still take the `vptest` path at about 1.4 cycles a row; the judge checks them and times none.
 - Rows of 64 as rows of 16 to 32 are done: each row reduced to 32 bytes, its first 32 or'ed with its last 32, and packed.
 - Prefetching the first step of long rows ahead, which the ARM64 kernel found worth 1.04x to 1.12x from 1,048,576 elements and slower below.
+
+
+## Domain widening (issue 273): accept any non-zero mask byte
+
+- **Idea:** Normalize non-zero bytes to `1` in `.Lgather` (`cmp + setne`) and `.Lone` (`vpminub` with `1` for `>= 4` bytes, `cmp + setne` for `1..3` bytes). The `.Lfour`, `.Leight`, and `.Lblock16` vector paths already map every non-zero byte to `1`.
+- **check / compare:** verified on Linux CI (not timed on this ARM64 host).
+- **Kept:** yes (domain requirement; eliminates `hk_mask_is_clean` and `any_rows_blocks` in `hk_try_any_rows`).

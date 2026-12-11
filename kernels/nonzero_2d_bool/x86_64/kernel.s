@@ -5,8 +5,8 @@
 # every true element of m, a matrix of n elements in rows of width, to out as
 # pairs of int64 in C order, and returns how many int64 it wrote: two per true
 # element. `out` is a scratch buffer of 2n int64: stores may land anywhere
-# inside it, and only the returned count has to be right. Every mask byte is
-# 0 or 1. Element i is at row i / width and column i % width wherever it is,
+# inside it, and only the returned count has to be right. Any non-zero mask
+# byte is true. Element i is at row i / width and column i % width wherever it is,
 # so a partial last row is a row like the others.
 #
 # The width is first taken as min(width, n), which changes no element's row or
@@ -610,7 +610,9 @@ nonzero_2d_bool:
 .Lone:
     mov     [rsi + r9 * 8], rcx
     mov     [rsi + r9 * 8 + 8], r8
-    movzx   eax, byte ptr [rdi + r11]
+    xor     eax, eax
+    cmp     byte ptr [rdi + r11], 0
+    setne   al
     inc     r8
     cmp     r8, r10
     jne     .Lsame_row
@@ -623,7 +625,9 @@ nonzero_2d_bool:
     jae     .Ldone
     mov     [rsi + r9 * 8], rcx
     mov     [rsi + r9 * 8 + 8], r8
-    movzx   eax, byte ptr [rdi + r11]
+    xor     eax, eax
+    cmp     byte ptr [rdi + r11], 0
+    setne   al
     inc     r8
     cmp     r8, r10
     jne     .Lsame_row2

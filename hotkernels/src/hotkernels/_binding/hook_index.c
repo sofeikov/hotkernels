@@ -15,6 +15,10 @@
 // through here: CPython gives them their own pointers.
 #include "binding.h"
 
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
 // NumPy's own functions, kept while the hooks are applied.
 static binaryfunc original_get;
 static objobjargproc original_set;
@@ -240,41 +244,29 @@ static inline bool is_integer_array(PyObject *index) {
 // 20): at a million float32 elements, half selected, the copy and the
 // buffer took about 50 µs beside the kernel's 140 µs (Apple M1 Pro).
 //
-// So the mask is counted first, in the pass that checks its bytes, and the
-// result is allocated at its final size. The kernel then runs block by block
-// on COMPRESS_BLOCK elements at a time, straight into the result wherever
-// the result has room for a whole block's capacity after the elements
-// already placed: what a block writes past its own count lies inside the
-// result and is overwritten by the next block. Near the end, where the
-// result has less room than a block, the block runs on a buffer on the
-// stack and its selected elements are copied in: fewer elements in all than
-// a block holds. The count costs no more than the check alone did: 12 µs a
-// million bytes on ARM64 in NEON, against 13 µs (issue 20). An array of at most
-// HK_STACK_SCRATCH_BYTES is selected as before, on a buffer on the stack.
+// So the mask is counted first (hk_mask_count_nonzero, treating every
+// non-zero byte as 1) and the result is allocated at its final size. The
+// kernel then runs block by block on COMPRESS_BLOCK elements at a time,
+// straight into the result wherever the result has room for a whole block's
+// capacity after the elements already placed: what a block writes past its
+// own count lies inside the result and is overwritten by the next block. Near
+// the end, where the result has less room than a block, the block runs on a
+// buffer on the stack and its selected elements are copied in: fewer elements
+// in all than a block holds. An array of at most HK_STACK_SCRATCH_BYTES is
+// selected on a buffer on the stack without counting first.
 //
-// Another thread may write to the mask while the lock is released. If the
-// blocks then select more or fewer elements than were counted, a block that
-// would pass the end of the result, or a result left short, drops the whole
-// result and sends the call to NumPy. A byte above 1 written after the count
-// is the hazard it was before (issue 8): the check and the kernel read the
-// mask at different times.
+// Another thread may write to the mask while the lock is released. Each
+// kernel checks the bytes it loads (compress_u8, compress_i16, and the x86-64
+// kernels accept any non-zero byte; ARM64 compress_f32 and compress_f64
+// decline with HK_KERNEL_DECLINED on a byte above 1), so a concurrent writer
+// can never make a kernel write past its output. If a block declines or
+// selects more or fewer elements than were counted, the result is dropped and
+// the call goes to NumPy.
 
 // Elements given to the kernel at a time: the block's capacity, and what the
 // buffer on the stack holds. Its float64 elements fill 16 KB. Blocks of 1,024
 // to 16,384 elements timed the same (Apple M1 Pro, a million elements).
 #define COMPRESS_BLOCK 2048
-// The count in each byte lane of a 64-bit word stays below 256 for this many
-// words of bytes that are each 0 or 1.
-#define MASK_WORDS_PER_LANE_SUM 255
-// The low bit of every byte of a 64-bit word: a word of mask bytes that are
-// each 0 or 1 has no bit outside it.
-#define MASK_LOW_BITS 0x0101010101010101ULL
-// Every other byte of a 64-bit word, for adding neighbouring byte lanes.
-#define MASK_EVEN_BYTES 0x00FF00FF00FF00FFULL
-// Sums the four 16-bit lanes of a word into its top 16 bits.
-#define MASK_SUM_LANES_16 0x0001000100010001ULL
-// The shift that brings the top 16 bits of a word down.
-#define MASK_TOP_16_SHIFT 48
 
 #if defined(__aarch64__)
 
@@ -284,16 +276,12 @@ static inline bool is_integer_array(PyObject *index) {
 // step, before it could reach 256 and has to be emptied into the total.
 #define MASK_STEPS_PER_LANE_SUM 255
 
-// See binding.h. Each step loads 64 mask bytes as four vectors, adds each
-// into its own vector of 16 byte lanes, which count the True bytes of their
-// lane, and keeps the largest byte seen in a fifth. The lanes are widened and
-// added into the total every MASK_STEPS_PER_LANE_SUM steps, before one can
-// reach 256; a dirty mask may wrap them, and is refused all the same. Eight
-// vector instructions per 64 bytes: 12 µs for a million bytes on the Apple
-// M1 Pro, where the same loop on 64-bit words in C, which the compiler
-// turns into vectors of two words, took 16 µs (issue 20).
-HK_NOINLINE bool hk_mask_count_clean(const uint8_t *mask, size_t n, size_t *count) {
-    uint8x16_t largest = vdupq_n_u8(0);
+// See binding.h. Each step loads 64 mask bytes as four vectors, clamps each
+// byte to 0 or 1 with vminq_u8, and adds into four byte-lane accumulators,
+// emptying into the total every MASK_STEPS_PER_LANE_SUM steps before a lane
+// can reach 256.
+HK_NOINLINE size_t hk_mask_count_nonzero(const uint8_t *mask, size_t n) {
+    const uint8x16_t ones = vdupq_n_u8(1);
     uint64_t total = 0;
     size_t i = 0;
     while (n - i >= MASK_STEP) {
@@ -302,12 +290,10 @@ HK_NOINLINE bool hk_mask_count_clean(const uint8_t *mask, size_t n, size_t *coun
         uint8x16_t lanes0 = vdupq_n_u8(0), lanes1 = lanes0, lanes2 = lanes0, lanes3 = lanes0;
         for (size_t step = 0; step < steps; step++, i += MASK_STEP) {
             const uint8x16x4_t bytes = vld1q_u8_x4(mask + i);
-            lanes0 = vaddq_u8(lanes0, bytes.val[0]);
-            lanes1 = vaddq_u8(lanes1, bytes.val[1]);
-            lanes2 = vaddq_u8(lanes2, bytes.val[2]);
-            lanes3 = vaddq_u8(lanes3, bytes.val[3]);
-            const uint8x16_t any = vorrq_u8(vorrq_u8(bytes.val[0], bytes.val[1]), vorrq_u8(bytes.val[2], bytes.val[3]));
-            largest = vmaxq_u8(largest, any);
+            lanes0 = vaddq_u8(lanes0, vminq_u8(bytes.val[0], ones));
+            lanes1 = vaddq_u8(lanes1, vminq_u8(bytes.val[1], ones));
+            lanes2 = vaddq_u8(lanes2, vminq_u8(bytes.val[2], ones));
+            lanes3 = vaddq_u8(lanes3, vminq_u8(bytes.val[3], ones));
         }
         // Each byte lane is at most 255; pairs of them in 16-bit lanes, four
         // vectors' worth, at most 2,040 each.
@@ -317,47 +303,51 @@ HK_NOINLINE bool hk_mask_count_clean(const uint8_t *mask, size_t n, size_t *coun
         wide = vpadalq_u8(wide, lanes3);
         total += vaddlvq_u16(wide);
     }
-    uint8_t seen = vmaxvq_u8(largest);
-    for (; i < n; i++) {
-        seen |= mask[i];
-        total += mask[i];
+    for (; i < n; i++) total += mask[i] != 0;
+    return (size_t)total;
+}
+
+#elif defined(__x86_64__)
+
+// Mask bytes the x86-64 pass reads at a time: two 32-byte AVX2 vectors.
+#define MASK_STEP 64
+// Steps each byte lane can accumulate (0 or 1 per step) before reaching 256.
+#define MASK_STEPS_PER_LANE_SUM 255
+
+// See binding.h. Clamps each mask byte to 0 or 1 with vpminub, sums in two
+// 32-byte accumulators, and empties with vpsadbw every 255 steps.
+HK_NOINLINE HK_TARGET_KERNEL_LEVEL size_t hk_mask_count_nonzero(const uint8_t *mask, size_t n) {
+    const __m256i ones = _mm256_set1_epi8(1);
+    const __m256i zero = _mm256_setzero_si256();
+    uint64_t total = 0;
+    size_t i = 0;
+    while (n - i >= MASK_STEP) {
+        size_t steps = (n - i) / MASK_STEP;
+        if (steps > MASK_STEPS_PER_LANE_SUM) steps = MASK_STEPS_PER_LANE_SUM;
+        __m256i lanes0 = zero, lanes1 = zero;
+        for (size_t step = 0; step < steps; step++, i += MASK_STEP) {
+            const __m256i b0 = _mm256_loadu_si256((const __m256i *)(mask + i));
+            const __m256i b1 = _mm256_loadu_si256((const __m256i *)(mask + i + 32));
+            lanes0 = _mm256_add_epi8(lanes0, _mm256_min_epu8(b0, ones));
+            lanes1 = _mm256_add_epi8(lanes1, _mm256_min_epu8(b1, ones));
+        }
+        const __m256i sum = _mm256_add_epi64(_mm256_sad_epu8(lanes0, zero), _mm256_sad_epu8(lanes1, zero));
+        const __m128i lo = _mm256_castsi256_si128(sum);
+        const __m128i hi = _mm256_extracti128_si256(sum, 1);
+        const __m128i pair = _mm_add_epi64(lo, hi);
+        total += (uint64_t)_mm_cvtsi128_si64(pair) + (uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(pair, 8));
     }
-    *count = (size_t)total;
-    return seen <= 1;
+    for (; i < n; i++) total += mask[i] != 0;
+    return (size_t)total;
 }
 
 #else
 
-// See binding.h. The bytes are read as 64-bit words, which the compiler
-// vectorises: each word is added into a word whose eight byte lanes count
-// the True bytes of their lane, emptied into the total before a lane can
-// reach 256. A dirty mask overflows the lanes, and is refused all the same.
-HK_NOINLINE HK_TARGET_KERNEL_LEVEL bool hk_mask_count_clean(const uint8_t *mask, size_t n, size_t *count) {
-    uint64_t seen = 0;
+// See binding.h. Plain C fallback on other architectures.
+HK_NOINLINE size_t hk_mask_count_nonzero(const uint8_t *mask, size_t n) {
     size_t total = 0;
-    const size_t words = n / sizeof(uint64_t);
-    // The mask's bytes eight at a time, from any address (binding.h).
-    const hk_any_u64 *eights = (const hk_any_u64 *)mask;
-    for (size_t word = 0; word < words;) {
-        const size_t round = words - word < MASK_WORDS_PER_LANE_SUM ? words - word : MASK_WORDS_PER_LANE_SUM;
-        uint64_t lanes = 0;
-        for (size_t k = 0; k < round; k++) {
-            const uint64_t bytes = eights[word + k];
-            lanes += bytes;
-            seen |= bytes;
-        }
-        // Pairs of byte lanes into 16-bit lanes, of at most 510 each, and
-        // the four of those into the top 16 bits, at most 2,040.
-        const uint64_t pairs = (lanes & MASK_EVEN_BYTES) + ((lanes >> 8) & MASK_EVEN_BYTES);
-        total += (size_t)((pairs * MASK_SUM_LANES_16) >> MASK_TOP_16_SHIFT);
-        word += round;
-    }
-    for (size_t i = words * sizeof(uint64_t); i < n; i++) {
-        seen |= mask[i];
-        total += mask[i];
-    }
-    *count = total;
-    return (seen & ~MASK_LOW_BITS) == 0;
+    for (size_t i = 0; i < n; i++) total += mask[i] != 0;
+    return total;
 }
 
 #endif
@@ -393,23 +383,23 @@ static HK_NOINLINE bool compress_into(hk_kernel kernel, const char *x, const boo
         const bool direct = count - placed >= block;
         const size_t selected =
             compress_block(kernel, x + done * element, mask + done, direct ? at : (char *)on_stack, block);
-        if (selected > count - placed) HK_DECLINE(false);
+        if (selected == HK_KERNEL_DECLINED || selected > count - placed) HK_DECLINE(false);
         if (!direct) memcpy(at, on_stack, selected * element);
         placed += selected;
     }
     return placed == count;
 }
 
-// The selection of an array of at most HK_STACK_SCRATCH_BYTES: the mask
-// checked, the kernel run on a buffer on the stack, and the selected
-// elements copied into a new array. Counting first
-// and calling compress_into, whose frame holds a whole block, made `x[mask]`
-// on 16 elements about 8 ns slower from Python (Apple M1 Pro). `n` is below
-// HK_NOGIL_MIN_N, so the lock is held.
+// The selection of an array of at most HK_STACK_SCRATCH_BYTES: the kernel run
+// on a buffer on the stack, and the selected elements copied into a new array.
+// Counting first and calling compress_into, whose frame holds a whole block,
+// made `x[mask]` on 16 elements about 8 ns slower from Python (Apple M1 Pro).
+// `n` is below HK_NOGIL_MIN_N, so the lock is held.
 static PyObject *compress_small(hk_kernel kernel, int type_num, PyArrayObject *x, PyArrayObject *mask, npy_intp n) {
     double on_stack[HK_STACK_SCRATCH_BYTES / sizeof(double)];
-    if (!hk_mask_is_clean(PyArray_DATA(mask), (size_t)n)) HK_DECLINE(NULL);
-    npy_intp count = (npy_intp)compress_block(kernel, PyArray_DATA(x), PyArray_DATA(mask), (char *)on_stack, (size_t)n);
+    const size_t selected = compress_block(kernel, PyArray_DATA(x), PyArray_DATA(mask), (char *)on_stack, (size_t)n);
+    if (selected == HK_KERNEL_DECLINED) HK_DECLINE(NULL);
+    npy_intp count = (npy_intp)selected;
     PyObject *result = PyArray_SimpleNew(1, &count, type_num);
     if (result == NULL) {
         PyErr_Clear();
@@ -449,13 +439,11 @@ HK_NOINLINE PyObject *hk_try_compress(PyObject *array, PyObject *selector) {
     }
 
     size_t counted;
-    bool clean;
     {
         HK_BEGIN_NOGIL(n)
-        clean = hk_mask_count_clean(PyArray_DATA(mask), (size_t)n, &counted);
+        counted = hk_mask_count_nonzero(PyArray_DATA(mask), (size_t)n);
         HK_END_NOGIL
     }
-    if (!clean) HK_DECLINE(NULL);
     npy_intp count = (npy_intp)counted;
     PyObject *result = PyArray_SimpleNew(1, &count, type_num);
     if (result == NULL) {

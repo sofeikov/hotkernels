@@ -65,3 +65,11 @@ All judge commands in this run were passed `--unlocked`, because the spec is not
 - **vs NumPy:** 20.2x [20.15 – 20.36] overall; half_selected 27.2x [27.06 – 27.39], few_selected 15.1x [14.95 – 15.21]
 - **Smallest per-size speedups vs naive C:** half_selected n=16,384 1.43x, 16M 1.46x, 4M 1.54x; few_selected n=16 1.70x, 16M 1.87x, 4M 1.89x.
 - **Stopped because:** no untried idea left that is expected to help. half_selected is memory-bound from n=16,384 up; few_selected at 4M and 16M is limited by scattered reads of x.
+
+
+## Domain widening (issue 273): decline on mask bytes above 1
+
+- **Idea:** Check loaded mask words for bytes above 1 (`tst ..., #0xfefefefefefefefe; b.ne Ldecline` returning `-1`) in `Ldense_loop`, `Lsmall_loop`, and `Llast8`, with `cmp + cset` in `Ltail`. In `Lsparse`, accumulate raw mask bytes with off-critical-path `orr` into `v18` (checked once at `Lrest`), defer `x16`/`x17` setup off the sparse entry path, and merge the two `add x0, #64` in `Ldense_loop` into one `add x0, #128` using `x3` for the `+64` offsets.
+- **check:** pass, 50,327 cases (including `dirty_*`).
+- **compare:** 0.977x [0.969 – 0.985] (`half_selected` 0.98x, `few_selected` 0.98x). Earlier `umin` in `Lsparse` was 0.977x; `rbit + sub + and` was also 0.977x and reverted.
+- **Kept:** yes (domain requirement; removes `hk_mask_is_clean` and the `COMPRESS_BLOCK` TOCTTOU race in `hook_index.c`).

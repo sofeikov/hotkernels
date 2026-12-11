@@ -1,6 +1,7 @@
 // size_t nonzero_2d_bool(const bool *m, int64_t *out, size_t n, size_t width);
 // Writes the row and column of every true byte of m (rows of width) to out as
-// int64 pairs, in C order. Returns how many int64 it wrote.
+// int64 pairs, in C order. Returns how many int64 it wrote, or SIZE_MAX (-1)
+// to decline when a dense chunk encounters a mask byte above 1.
 //
 // Two ways of handling a stretch of the mask, chosen by how many bytes are true.
 //
@@ -43,9 +44,9 @@
 // keeps f * w below 2^63 with w taken as at most n.
 //
 // What the caller must know: `out` is scratch, 2n int64, and holds rubbish
-// past the reported pairs; every mask byte is 0 or 1 (the counts are sums of
-// the bytes, and a larger byte would move the write pointer outside `out`);
-// width is at least 1 when n is above 0. A partial last row is a row.
+// past the reported pairs; any non-zero mask byte is true (sparse and tail
+// paths handle them directly, and dense chunks decline with SIZE_MAX on a byte
+// above 1); width is at least 1 when n is above 0. A partial last row is a row.
 
 // Widen the 8 positions in d0, add the column in v17, pair each with the row
 // in v20 and store the 8 pairs at x5. Uses v0 to v6 and v21 to v27.
@@ -137,6 +138,8 @@
     b.lo    Lsparse_exit
     ldp     q0, q1, [x0]
     ldp     q2, q3, [x0, #32]
+    orr     v23.16b, v0.16b, v1.16b
+    orr     v24.16b, v2.16b, v3.16b
     ushl    v0.16b, v0.16b, v28.16b     // byte j becomes bit (j mod 8)
     ushl    v1.16b, v1.16b, v28.16b
     ushl    v2.16b, v2.16b, v28.16b
@@ -203,6 +206,7 @@ Lwide_setup:
     ldr     q28, [x8, Lbit_shifts@PAGEOFF]
     b       Lsparse_enter
 Lsparse_enter:                          // x0 = the next byte
+    movi    v22.16b, #0                 // bitwise OR of mask bytes kept by sparse
     fmov    x6, d19
     mov     x15, #0x8000000000000000
     mov     x7, v19.d[1]
@@ -211,6 +215,8 @@ Lsparse_enter:                          // x0 = the next byte
     b       Lsparse_loop
 Lsparse:                                // rows under WIDE_ROW bytes
     SPARSE_HEAD
+    orr     v22.16b, v22.16b, v23.16b
+    orr     v22.16b, v22.16b, v24.16b
     EXTRACT x8, x12, 0
     EXTRACT x16, x17, 16
     EXTRACT x8, x12, 32
@@ -223,6 +229,8 @@ Lsparse:                                // rows under WIDE_ROW bytes
     b       Lsparse
 Lsparse_wide:                           // rows of WIDE_ROW bytes or more
     SPARSE_HEAD
+    orr     v22.16b, v22.16b, v23.16b
+    orr     v22.16b, v22.16b, v24.16b
     umulh   x16, x7, x6                 // row of the block's first byte
     lsr     x17, x7, #1
     msub    x17, x16, x3, x17           // and its column
@@ -255,6 +263,8 @@ Lsparse_loop:
     b.hs    Lsparse_wide
     b       Lsparse
 Lsparse_more:                           // 7 to 12 true bytes
+    orr     v22.16b, v22.16b, v23.16b
+    orr     v22.16b, v22.16b, v24.16b
     EXTRACT x8, x12, 0
     EXTRACT x16, x17, 16
     EXTRACT x8, x12, 32
@@ -277,6 +287,11 @@ Lsparse_fail:                           // a dense stretch of at least 64 bytes
 Lsparse_exit:                           // fewer than 64 bytes left: dense to the end
     mov     x13, x4
 Lsparse_leave:                          // row and start of row of x0, from 2f in x7
+    fmov    x8, d22
+    mov     x12, v22.d[1]
+    orr     x8, x8, x12
+    tst     x8, #0xfefefefefefefefe
+    b.ne    Ldecline
     umulh   x8, x7, x6
     lsr     x12, x7, #1
     msub    x12, x8, x3, x12            // column
@@ -302,6 +317,9 @@ Lrow_wide:
     b.hi    Lfull_one
 Lfull:                                  // 16 bytes, all in this row
     ldp     x14, x15, [x0], #16
+    orr     x8, x14, x15
+    tst     x8, #0xfefefefefefefefe
+    b.ne    Ldecline
     mul     x8, x14, x10
     lsr     x8, x8, #56                 // 8-bit mask
     ldr     d0, [x9, x8, lsl #3]        // positions of the true bytes
@@ -325,6 +343,8 @@ Lfull_one:                              // one more whole chunk?
     cmp     x0, x13
     b.hi    Lpart
     ldr     x14, [x0], #8
+    tst     x14, #0xfefefefefefefefe
+    b.ne    Ldecline
     mul     x15, x14, x10
     mul     x8, x14, x11
     lsr     x15, x15, #56
@@ -345,6 +365,8 @@ Lpart:                                  // 0 to 7 bytes left in the row
     mov     x8, #-1
     lsr     x15, x8, x15                // the row's bytes of the word
     and     x14, x14, x15
+    tst     x14, #0xfefefefefefefefe
+    b.ne    Ldecline
     mul     x15, x14, x10
     mul     x8, x14, x11
     lsr     x15, x15, #56
@@ -385,6 +407,9 @@ Lnarrow_loop:
     ldp     x14, x15, [x0]
     add     x0, x0, x12
     and     x15, x15, x17
+    orr     x8, x14, x15
+    tst     x8, #0xfefefefefefefefe
+    b.ne    Ldecline
     mul     x8, x14, x10
     lsr     x8, x8, #56                 // 8-bit mask
     ldr     d0, [x9, x8, lsl #3]        // positions of the true bytes
@@ -415,6 +440,8 @@ Ltail:                                  // 1 to 7 bytes left in the mask
     b.hs    Ldone
 Ltail_loop:
     ldrb    w8, [x0], #1
+    cmp     w8, #0
+    cset    x8, ne
     stp     x6, x7, [x5]
     add     x5, x5, x8, lsl #4
     add     x7, x7, #1
@@ -426,6 +453,9 @@ Ltail_loop:
 Ldone:
     sub     x0, x5, x1
     lsr     x0, x0, #3
+    ret
+Ldecline:
+    mov     x0, #-1
     ret
 
 .section __TEXT,__const

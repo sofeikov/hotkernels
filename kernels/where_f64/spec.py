@@ -1,7 +1,6 @@
 """Selection between two arrays: `np.where(c, a, b)` for a boolean condition and float64 data.
 
-Every byte of `c` is 0 or 1. NumPy takes any non-zero byte of a boolean array
-as true; a caller that may hold such bytes checks for them before the call.
+Any non-zero byte of `c` is True, matching NumPy.
 
 The elements are moved and never computed with: each output element has the
 bits of the element of `a` or of `b` it was taken from, so a NaN keeps its

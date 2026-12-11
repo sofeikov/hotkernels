@@ -8,9 +8,8 @@ mask: it counts the mask first, allocates the result at its final size, and
 gives the kernel as many mask bytes at a time as the result has room for
 (docs/nonzero-from-design.md).
 
-Every mask byte is 0 or 1, as for `nonzero_bool`. NumPy takes any non-zero
-byte of a boolean array as True; a caller that may hold other bytes checks
-for them before the call, and the binding sends such a mask to NumPy.
+NumPy takes any non-zero byte of a boolean array as True. A kernel may accept
+bytes above 1 as True or decline (`SIZE_MAX`) when `mask` holds one.
 
 The kernel is defined for `start + n <= 2**63`: every index it writes fits
 an int64.
@@ -22,7 +21,7 @@ compared.
 import numpy as np
 
 from judge.draws import log_uniform_int
-from judge.spec import USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size
+from judge.spec import USED_RETURN, Declines, In, Kernel, Out, Scalar, ScalarSet, Size
 
 # Share of mask elements that are True in each timing distribution, as for
 # nonzero_bool.
@@ -73,6 +72,20 @@ def draw_scalars(rng):
     return {"start": log_uniform_int(rng, *DRAWN_START)}
 
 
+def _dirty_mask(mask, start):
+    """Report whether the mask holds any boolean byte above 1.
+
+    Args:
+        mask: Boolean mask array.
+        start: Starting index offset (unused).
+
+    Returns:
+        True when any raw byte of `mask` is in 2..255.
+    """
+    del start
+    return bool(np.any(mask.view(np.uint8) > 1))
+
+
 KERNEL = Kernel(
     name="nonzero_from_bool",
     returns="usize",  # number of indices written
@@ -84,6 +97,7 @@ KERNEL = Kernel(
         Scalar("start", "usize", START),
     ],
     oracle=oracle,
+    declines=Declines(when=_dirty_mask, why="a mask byte above 1"),
     scalar_sets=SCALAR_SETS,
     distributions={"half_selected": _masked(HALF_SELECTED), "few_selected": _masked(FEW_SELECTED)},
     draw_scalars=draw_scalars,

@@ -5,9 +5,8 @@ and possibly a partial row after them, which is ignored. The kernel writes one
 result per whole row and returns how many rows there were. When `cols` is
 larger than `n` there are no rows: it returns 0 and writes nothing.
 
-The kernel is defined for `cols >= 1`. Every byte of `m` is 0 or 1; a caller
-that may hold other non-zero bytes checks for them before the call. Every byte
-written is exactly 0 or 1.
+The kernel is defined for `cols >= 1`. Any non-zero byte of `m` is True,
+matching NumPy, and every byte written is 0 or 1.
 
 The judge sweeps `n` for each width in the scalar sets, so no rows, one row
 and a partial last row are covered at every width. It times the default width

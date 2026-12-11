@@ -142,7 +142,7 @@ const T = (label, serve, more = {}) => ({ label, serve, ...more });
 const OTHER = T("another type", null);
 
 // Wording shared by several statements.
-const MASK_CLEAN = "every mask byte is 0 or 1 (the mask is read once to check)";
+const MASK_DECLINE = "a mask byte above 1 may decline inside the kernel on ARM64 and go to NumPy";
 // How the int64 argsort kernel serves times (sort_stable.c, "times"): NaT is
 // the int64 minimum and sorts last, which the keys the kernel is given do.
 const TIME_HOW = "on keys that keep the times' order and put NaT after the latest of them";
@@ -405,7 +405,7 @@ const STATEMENTS = [
   { // hook_index.c get_by_mask and hk_try_compress.
     family: MASKS, code: "x[mask]", array: "x", types: MASK_TYPES, typeText: MASK_TYPE_TEXT,
     path: [
-      { hook: "index", checks: (c) => common(c, { layout: "x and mask are contiguous and of the same shape, of any number of dimensions", given: ["the index is a plain boolean ndarray", MASK_CLEAN] }) },
+      { hook: "index", checks: (c) => common(c, { layout: "x and mask are contiguous and of the same shape, of any number of dimensions", given: ["the index is a plain boolean ndarray", MASK_DECLINE] }) },
     ],
   },
   { // hook_index.c set_by_mask and hk_try_maskfill.
@@ -441,7 +441,7 @@ const STATEMENTS = [
   { // hook_function.c try_compress, sharing hook_index.c hk_try_compress; without an axis NumPy flattens x.
     family: MASKS, code: "np.compress(mask, x)", array: "x", types: MASK_TYPES, typeText: MASK_TYPE_TEXT,
     path: [
-      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["mask is a plain one-dimensional boolean ndarray, contiguous, with as many elements as x", "no axis and no out: the kernel's scratch output never goes into the caller's buffer", MASK_CLEAN] }) },
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["mask is a plain one-dimensional boolean ndarray, contiguous, with as many elements as x", "no axis and no out: the kernel's scratch output never goes into the caller's buffer", MASK_DECLINE] }) },
     ],
   },
   { // hook_function.c try_putmask, sharing hook_index.c hk_try_maskfill; NumPy needs only the sizes to match.
@@ -467,7 +467,7 @@ const STATEMENTS = [
     family: MASKS, code: "np.where(mask)", array: "mask",
     types: [T("bool", kernel("nonzero_from_bool", NONZERO_1D_HOW)), OTHER], typeText: "elements are bool",
     path: [
-      { hook: "function", skips: true, checks: (c) => common(c, { layout: NONZERO_LAYOUT, given: ["mask is the only argument", MASK_CLEAN] }) },
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: NONZERO_LAYOUT, given: ["mask is the only argument", MASK_DECLINE] }) },
     ],
   },
   { // hook_method.c method_nonzero; np.nonzero calls the method.
@@ -475,14 +475,14 @@ const STATEMENTS = [
     types: [T("bool", kernel("nonzero_from_bool", NONZERO_1D_HOW)), OTHER], typeText: "elements are bool",
     path: [
       { hook: "method", via: "np.nonzero(mask) is a Python function that calls mask.nonzero(); np.argwhere calls np.nonzero.",
-        checks: (c) => common(c, { layout: NONZERO_LAYOUT, given: ["no arguments reach the method", MASK_CLEAN] }) },
+        checks: (c) => common(c, { layout: NONZERO_LAYOUT, given: ["no arguments reach the method", MASK_DECLINE] }) },
     ],
   },
   { // hook_function.c call_flatnonzero and hook_method.c hk_try_flatnonzero.
     family: MASKS, code: "np.flatnonzero(mask)", array: "mask",
     types: [T("bool", kernel("nonzero_from_bool", `${NONZERO_1D_HOW}; counted as flatnonzero_bool`)), OTHER], typeText: "elements are bool",
     path: [
-      { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask is in C order, of any shape: its ravel is the same bytes", given: ["mask is the only argument", MASK_CLEAN] }) },
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask is in C order, of any shape: its ravel is the same bytes", given: ["mask is the only argument", MASK_DECLINE] }) },
     ],
   },
   { // hook_function.c call_where, try_where, where_scalar_for; int64 moves through the float64 kernel as bit patterns.
@@ -490,14 +490,14 @@ const STATEMENTS = [
     types: [T("float64", kernel("where_f64")), T("int64", kernel("where_f64", "as bit patterns")), T("float32", kernel("where_f32")), OTHER],
     typeText: "a and b are both float64, both int64 or both float32",
     path: [
-      { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask, a and b are contiguous and of one shape, of any number of dimensions", given: ["mask is a plain boolean ndarray; one of a and b may be a single number instead that keeps the result's type: a Python float or int (for int64 one that fits it, for float32 one that does not overflow it), or a NumPy scalar of the array's own type", MASK_CLEAN] }) },
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "mask, a and b are contiguous and of one shape, of any number of dimensions", given: ["mask is a plain boolean ndarray; one of a and b may be a single number instead that keeps the result's type: a Python float or int (for int64 one that fits it, for float32 one that does not overflow it), or a NumPy scalar of the array's own type"] }) },
     ],
   },
   { // hook_method.c method_any, hk_try_any_rows and any_rows_too_long; np.any(m, axis=1) has a function hook of its own.
     family: MASKS, code: "m.any(axis=1)", array: "m", extra: ANY_ROWS_WIDTHS,
     types: [T("bool", kernel("any_rows_bool")), OTHER], typeText: "elements are bool",
     path: [
-      { hook: "method", checks: (c) => [...common(c, { layout: "m is two-dimensional and in C order, with at least one column", given: ["axis is the number 1 or -1, by position or by name, and no other argument", MASK_CLEAN] }), anyRowsWidthCheck(c)] },
+      { hook: "method", checks: (c) => [...common(c, { layout: "m is two-dimensional and in C order, with at least one column", given: ["axis is the number 1 or -1, by position or by name, and no other argument"] }), anyRowsWidthCheck(c)] },
     ],
   },
   { // hook_method.c method_any and hk_try_any_cols; the kernel takes any non-zero byte as True, as NumPy does.
@@ -511,7 +511,7 @@ const STATEMENTS = [
     family: COUNT, code: "np.sum(x)", array: "x",
     types: [
       T("uint8", kernel("sum_u8")),
-      T("bool", kernel("sum_u8"), { given: ["every byte is 0 or 1 (x is read once to check)"] }),
+      T("bool", kernel("sum_u8")),
       T("float32", kernel("sum_f32"), { layout: "x is one-dimensional, contiguous, and aligned to 4 bytes", given: ["the sum is finite: otherwise the kernel's result is dropped and NumPy computes it and warns"] }),
       T("float64", kernel("sum_f64"), { layout: "x is one-dimensional, contiguous, and aligned to 8 bytes", given: ["the sum is finite: otherwise the kernel's result is dropped and NumPy computes it and warns"] }),
       T("int64", builtin("sum_i64", "wraps around on overflow, as NumPy's does"), { limit: archLimit("int64: ", SUM_I64_MAX_N, "above that the loop gains less than 1.5x and NumPy sums it") }),
@@ -575,7 +575,7 @@ const STATEMENTS = [
   },
   { // hook_method.c method_cumsum; the float kernels only under install(inexact=True).
     family: COUNT, code: "np.cumsum(x)", array: "x",
-    types: [T("int64", kernel("cumsum_i64")), T("bool", kernel("cumsum_bool"), { given: ["every byte is 0 or 1 (x is read once to check)"] }),
+    types: [T("int64", kernel("cumsum_i64")), T("bool", kernel("cumsum_bool")),
       T("float32", inexactKernel("cumsum_f32")), T("float64", inexactKernel("cumsum_f64")), OTHER],
     typeText: "a kernel is installed for the element type: int64 and bool, or float32 and float64 after install(inexact=True)",
     extra: { label: "Installed with", options: [{ label: "install()", ok: true }, { label: "install(inexact=True)", ok: true, inexact: true }] },
@@ -586,7 +586,7 @@ const STATEMENTS = [
   },
   { // hook_method.c method_cumsum and cumsum_output_fits; the float kernels only under install(inexact=True).
     family: COUNT, code: "np.cumsum(x, out=o)", array: "x",
-    types: [T("int64", kernel("cumsum_i64")), T("bool", kernel("cumsum_bool"), { given: ["o is int64, NumPy's result type for a mask", "every byte is 0 or 1 (x is read once to check)"] }),
+    types: [T("int64", kernel("cumsum_i64")), T("bool", kernel("cumsum_bool"), { given: ["o is int64, NumPy's result type for a mask"] }),
       T("float32", inexactKernel("cumsum_f32")), T("float64", inexactKernel("cumsum_f64")), OTHER],
     typeText: "a kernel is installed for the element type: int64 and bool, or float32 and float64 after install(inexact=True)",
     extra: { label: "Installed with", options: [{ label: "install()", ok: true }, { label: "install(inexact=True)", ok: true, inexact: true }] },
