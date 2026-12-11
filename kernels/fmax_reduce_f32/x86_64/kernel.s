@@ -1,13 +1,15 @@
 .intel_syntax noprefix
-# float fmax_reduce_f32(const float *x, size_t n);
+# size_t fmax_reduce_f32(const float *x, float *result, size_t n);
 #
-# rdi = x, rsi = n (at least 1). Returns the largest element that is
-# not a NaN, and a NaN only if every element is one: np.fmax.reduce(x).
+# rdi = x, rsi = result, rdx = n (at least 1). Writes to *result the largest
+# element that is not a NaN, and a NaN only if every element is one:
+# np.fmax.reduce(x). Returns 0, or -1 (HK_KERNEL_DECLINED) if x holds a
+# signalling NaN.
 #
-# The elements are taken in any order, some of them twice. That gives
-# NumPy's bits only within the spec's domain, which the caller guarantees:
-# no -0.0 beside a zero maximum, NaNs of one bit pattern, and no signaling
-# NaN. Outside it the binding leaves the call to NumPy.
+# Entry saves result in r9 and moves n to rsi so the loop paths keep their
+# original register layout. ymm15 accumulates `~v & is_nan(v)` across every
+# loaded vector; at exit bit 22 (the quiet bit) is set iff some element was a
+# signalling NaN.
 #
 # `vmaxps m, v, m` is "v if v > m, otherwise m": m when v is a NaN. With
 # the running maxima m starting at minus infinity, a NaN is ignored at one
@@ -38,6 +40,25 @@
 # Minus infinity in every lane.
 .Lident:
     .long 0xff800000, 0xff800000, 0xff800000, 0xff800000, 0xff800000, 0xff800000, 0xff800000, 0xff800000
+.Lquiet_bit:
+    .long 0x00400000, 0x00400000, 0x00400000, 0x00400000, 0x00400000, 0x00400000, 0x00400000, 0x00400000
+
+# Accumulate signalling NaN bits from ymm1, ymm2, ymm3, ymm5 into ymm15.
+# Clobbers ymm1, ymm2, ymm3, ymm5, ymm6.
+.macro SNAN4
+    vcmpunordps ymm6, ymm1, ymm1
+    vpandn  ymm1, ymm1, ymm6
+    vcmpunordps ymm6, ymm2, ymm2
+    vpandn  ymm2, ymm2, ymm6
+    vpor    ymm1, ymm1, ymm2
+    vcmpunordps ymm6, ymm3, ymm3
+    vpandn  ymm3, ymm3, ymm6
+    vcmpunordps ymm6, ymm5, ymm5
+    vpandn  ymm5, ymm5, ymm6
+    vpor    ymm3, ymm3, ymm5
+    vpor    ymm1, ymm1, ymm3
+    vpor    ymm15, ymm15, ymm1
+.endm
 
 # Four vectors at \p into the running values ymm0, ymm7, ymm8 and ymm9.
 .macro QUICK p
@@ -49,6 +70,7 @@
     vmaxps  ymm7, ymm2, ymm7
     vmaxps  ymm8, ymm3, ymm8
     vmaxps  ymm9, ymm5, ymm9
+    SNAN4
 .endm
 
 # Eight vectors at \p: as QUICK, the second four into ymm11 to ymm14.
@@ -61,6 +83,7 @@
     vmaxps  ymm7, ymm2, ymm7
     vmaxps  ymm8, ymm3, ymm8
     vmaxps  ymm9, ymm5, ymm9
+    SNAN4
     vmovups ymm1, [\p + 128]
     vmovups ymm2, [\p + 160]
     vmovups ymm3, [\p + 192]
@@ -69,6 +92,7 @@
     vmaxps  ymm12, ymm2, ymm12
     vmaxps  ymm13, ymm3, ymm13
     vmaxps  ymm14, ymm5, ymm14
+    SNAN4
 .endm
 
 .text
@@ -76,9 +100,12 @@
 .type fmax_reduce_f32, @function
 .p2align 4
 fmax_reduce_f32:
+    mov     r9, rsi                     # result
+    mov     rsi, rdx                    # n
     cmp     rsi, 8
     jb      .Lsmall
     vmovaps ymm4, [rip + .Lident]      # minus infinity in every lane
+    vpxor   xmm15, xmm15, xmm15         # signalling NaN accumulator
     cmp     rsi, 32
     ja      .Lblocks
     # ---- 8 to 32 elements: the first vector, the last, and between
@@ -95,12 +122,15 @@ fmax_reduce_f32:
     vmovups ymm3, [rdi + rcx]
     vmovups ymm5, [rdi + rax]
     vmaxps  ymm0, ymm1, ymm4            # minus infinity for a NaN
-    vmaxps  ymm2, ymm2, ymm4
+    vmaxps  ymm6, ymm2, ymm4
     vmaxps  ymm0, ymm3, ymm0            # the value so far for a NaN
-    vmaxps  ymm2, ymm5, ymm2
-    vmaxps  ymm0, ymm0, ymm2
+    vmaxps  ymm6, ymm5, ymm6
+    vmaxps  ymm0, ymm0, ymm6
+    SNAN4
     # ---- ymm0 = 8 running values, none a NaN.
 .Lfinish:
+    vptest  ymm15, ymmword ptr [rip + .Lquiet_bit]
+    jnz     .Ldecline_vzu
     vextractf128 xmm1, ymm0, 1
     vmaxps  xmm0, xmm0, xmm1
     vmovhlps xmm1, xmm0, xmm0
@@ -109,6 +139,8 @@ fmax_reduce_f32:
     vmaxss  xmm0, xmm0, xmm1
     vucomiss xmm0, xmm4
     je      .Lidentity                  # perhaps every element is a NaN
+    vmovss  dword ptr [r9], xmm0
+    xor     eax, eax
     vzeroupper
     ret
 
@@ -193,6 +225,13 @@ fmax_reduce_f32:
     vmovups xmm1, [rdi]
     vmovups xmm2, [rdi + rsi * 4 - 16]
 .Lsmallpair:
+    vcmpunordps xmm3, xmm1, xmm1
+    vpandn  xmm3, xmm1, xmm3
+    vcmpunordps xmm5, xmm2, xmm2
+    vpandn  xmm5, xmm2, xmm5
+    vpor    xmm3, xmm3, xmm5
+    vptest  xmm3, xmmword ptr [rip + .Lquiet_bit]
+    jnz     .Ldecline
     vmaxps  xmm1, xmm1, xmm4            # minus infinity for a NaN
     vmaxps  xmm0, xmm2, xmm1            # the first for a NaN
     vmovhlps xmm1, xmm0, xmm0
@@ -201,9 +240,20 @@ fmax_reduce_f32:
     vmaxss  xmm0, xmm0, xmm1
     vucomiss xmm0, xmm4
     je      .Lidentity
+    vmovss  dword ptr [r9], xmm0
+    xor     eax, eax
     ret
 .Lone:
-    vmovss  xmm0, dword ptr [rdi]
+    mov     eax, dword ptr [rdi]
+    mov     ecx, eax
+    add     ecx, ecx
+    sub     ecx, 0xff000000
+    jz      .Lone_ok                    # +/-Inf
+    shr     ecx, 23
+    jz      .Ldecline                   # signalling NaN
+.Lone_ok:
+    mov     dword ptr [r9], eax
+    xor     eax, eax
     ret
 
     # ---- The result is minus infinity: right if one element is a number.
@@ -239,6 +289,13 @@ fmax_reduce_f32:
 .Lallnan:
     vmovss  xmm0, dword ptr [rdi]
 .Lreturn:
+    vmovss  dword ptr [r9], xmm0
+    xor     eax, eax
+    ret
+.Ldecline_vzu:
+    vzeroupper
+.Ldecline:
+    mov     rax, -1
     ret
 .size fmax_reduce_f32, .-fmax_reduce_f32
 

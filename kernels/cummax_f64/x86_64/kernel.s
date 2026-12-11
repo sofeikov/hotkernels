@@ -1,10 +1,11 @@
 .intel_syntax noprefix
-# void cummax_f64(const double *x, double *out, size_t n);
+# size_t cummax_f64(const double *x, double *out, size_t n);
 #
 # rdi = x, rsi = out, rdx = n. out[i] = the largest of x[0..i], and a NaN
 # from the first NaN on, as np.maximum.accumulate gives it bit for bit
-# within the spec's domain: no element is -0.0, every NaN has one bit
-# pattern, and none is signaling. out does not overlap x.
+# within the spec's domain: no element is -0.0 and every NaN has one bit
+# pattern. out does not overlap x. Returns 0, or -1 (HK_KERNEL_DECLINED)
+# if x holds a signalling NaN.
 #
 # cumfmax_f64's kernel without its NaN handling, and with a test for a NaN
 # instead. On the domain the order of the maxima does not matter, so the
@@ -86,7 +87,7 @@ cummax_f64:
     add     rsi, rdx
     mov     ecx, 8
     sub     rcx, rdx                    # element 1
-    jz      .Lreturn
+    jz      .Lone_check
     vmovapd xmm1, xmm0
     vucomisd xmm0, xmm0
     jp      .Lnanat                     # x[0] is a NaN: so is every output
@@ -181,6 +182,16 @@ cummax_f64:
 .Ldone:
     vzeroupper
 .Lreturn:
+    xor     eax, eax
+    ret
+.Lone_check:
+    vucomisd xmm0, xmm0
+    jnp     .Lreturn
+    vmovq   rax, xmm0
+    mov     r8, 0x0008000000000000
+    test    rax, r8
+    jz      .Ldecline
+    xor     eax, eax
     ret
 
     # ---- The blocks of an output of STREAM_MIN_BYTES or more, stored past
@@ -208,6 +219,10 @@ cummax_f64:
     #      there on. A vector at a time, the last vector ending with the
     #      array, and below four elements one at a time.
 .Lnanat:
+    vmovq   rax, xmm1
+    mov     r8, 0x0008000000000000      # quiet bit
+    test    rax, r8
+    jz      .Ldecline
     cmp     rcx, -32
     jg      .Lnanone
     vbroadcastsd ymm1, xmm1
@@ -217,12 +232,18 @@ cummax_f64:
     cmp     rcx, -32
     jle     .Lnanfill
     vmovupd [rsi - 32], ymm1
+    xor     eax, eax
     vzeroupper
     ret
 .Lnanone:
     vmovsd  qword ptr [rsi + rcx], xmm1
     add     rcx, 8
     jnz     .Lnanone
+    xor     eax, eax
+    vzeroupper
+    ret
+.Ldecline:
+    mov     rax, -1
     vzeroupper
     ret
 .size cummax_f64, .-cummax_f64

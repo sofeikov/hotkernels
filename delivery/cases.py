@@ -8254,8 +8254,10 @@ def _sibling_guard_cases(ufunc: np.ufunc, dtype: str) -> Iterator[Case]:
                                  partial(_regular_starts, runs, _REDUCEAT_GUARD_N), ufunc=ufunc)
     for n in VALUE_SIZES:
         regular = partial(_regular_starts, _REDUCEAT_RUN, n)
+        # A 1-element run copies x[0] verbatim (matching NumPy) without calling
+        # the kernel; runs of 2+ elements decline inside the kernel on sNaN.
         yield _reduceat_case(f"{name} n={n} x=signalling and negative NaNs s=runs of 16",
-                             partial(unusual_nans, dtype, n), regular, expect=None, ufunc=ufunc)
+                             partial(unusual_nans, dtype, n), regular, expect=ANY if n == 1 else None, ufunc=ufunc)
         yield _reduceat_case(f"{name} n={n} x=negative NaNs with a payload s=runs of 16",
                              partial(_quiet_nans_only, n, dtype), regular, ufunc=ufunc)
     if dtype == "f64":
@@ -8300,11 +8302,11 @@ def _reduceat_guard_cases() -> Iterator[Case]:
     for n in VALUE_SIZES:
         regular = partial(_regular_starts, _REDUCEAT_RUN, n)
         yield _reduceat_case(f"np.fmax.reduceat(x, s) n={n} x=signalling and negative NaNs s=runs of 16",
-                             partial(unusual_nans, "f64", n), regular, expect=None)
+                             partial(unusual_nans, "f64", n), regular, expect=ANY if n == 1 else None)
         yield _reduceat_case(f"np.fmax.reduceat(x, s) n={n} x=negative NaNs with a payload s=runs of 16",
                              partial(_quiet_nans_only, n), regular)
-    # The array is read for signalling NaNs a block at a time ahead of the
-    # runs; one in an element no run uses still sends the call to NumPy.
+    # Long runs (above REDUCEAT_ANY_RUN_MAX_N / REDUCEAT_MAX_MEAN_RUN) go to
+    # NumPy; a signalling NaN in the last run declines inside the kernel.
     yield _reduceat_case(f"np.fmax.reduceat(x, s) n={ACCUMULATE_LATE_N} x=signalling NaN first s=[n // 2]",
                          partial(_early_signalling_nan, ACCUMULATE_LATE_N),
                          partial(_fixed_starts, (ACCUMULATE_LATE_N // 2,)), expect=None)

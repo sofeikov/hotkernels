@@ -872,7 +872,7 @@ const STATEMENTS = [
     path: [
       { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.fmax from the others by the object it is called on.",
         checks: (c) => [...common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
-          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run is all NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "no run of two or more elements holds a signalling NaN (the kernel declines on one)", "no run's result is a zero while x holds a negative zero, and no run is all NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
     ],
   },
   { // hook_method.c method_reduceat, the ufunc type's method.
@@ -881,7 +881,7 @@ const STATEMENTS = [
     path: [
       { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.fmin from the others by the object it is called on.",
         checks: (c) => [...common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
-          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run is all NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "no run of two or more elements holds a signalling NaN (the kernel declines on one)", "no run's result is a zero while x holds a negative zero, and no run is all NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
     ],
   },
   { // hook_method.c method_reduceat, the ufunc type's method.
@@ -890,7 +890,7 @@ const STATEMENTS = [
     path: [
       { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.maximum from the others by the object it is called on.",
         checks: (c) => [...common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
-          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN, and on x86-64 no NaN at all (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "no run of two or more elements holds a signalling NaN (the kernel declines on one); on x86-64, x holds no NaN at all", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
     ],
   },
   { // hook_method.c method_reduceat, the ufunc type's method.
@@ -899,7 +899,7 @@ const STATEMENTS = [
     path: [
       { hook: "method", note: "reduceat is a method of the ufunc type, which every ufunc shares: the hook tells np.minimum from the others by the object it is called on.",
         checks: (c) => [...common(c, { layout: "x is one-dimensional and contiguous, with at least one element",
-          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "x holds no signalling NaN, and on x86-64 no NaN at all (it is read once to check)", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
+          given: ["starts is a one-dimensional int64 array, not a list, with every start inside x; no dtype or out", "no run of two or more elements holds a signalling NaN (the kernel declines on one); on x86-64, x holds no NaN at all", "no run's result is a zero while x holds a negative zero, and no run holds a NaN while x holds NaNs of two bit patterns (read after the runs)"] }), reduceatRunCheck(c)] },
     ],
   },
   { // hook_method.c method_reduceat, try_reduceat_loop.

@@ -17,3 +17,7 @@ The kernel is `kernel.s` beside this log, written on the Intel Core i5-14600KF. 
 - **compare:** n/a (first assembly). `run`: 16: 4.72x, 1,024: 10.2x, 65,536: 7.65x, 1,048,576: 2.71x, 16,777,216: 1.54x; overall 4.97x [4.90 – 5.04] over naive C on `random`, 5.22x on `some_nan`; 7.20x over NumPy in all.
 - **Kept:** yes
 - **Notes:** from about a million elements the loop is bound by memory.
+
+### Domain change (issue 273): decline on signalling NaNs
+
+Changed signature to `size_t fmin_reduce_f64(const double *x, double *result, size_t n)` returning `HK_KERNEL_DECLINED` (`-1`) on a signalling NaN so the binding drops `hk_has_signalling_nan`. Accumulates `~v & is_nan(v)` into `ymm15` via `SNAN4` and tests bit 51 once in `.Lfinish` (with 16-byte / integer tests for `n < 4`). Lint and cross-assembly checked on macOS; native x86-64 verification in Linux CI.

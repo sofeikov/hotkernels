@@ -17,3 +17,7 @@ The kernel is `kernel.s` beside this log, written on the Intel Core i5-14600KF. 
 - **compare:** n/a (first assembly). `run`: 16: 2.08x, 1,024: 9.58x, 65,536: 10.0x, 1,048,576: 3.32x, 16,777,216: 2.66x on `random`, overall 5.22x [5.08 – 5.25]; `rising` 5.31x; `late_nan` 4.46x; 4.98x over naive C and 15.2x over NumPy in all.
 - **Kept:** yes
 - **Notes:** with the output 16 bytes behind the input, `run`'s second table is level with the output apart (1.10x overall, within 5% at every size but 1,048,576, where the placed-apart figure was the slower, 825 against 496 us).
+
+### Domain change (issue 273): decline on signalling NaNs
+
+Changed return type to `size_t` returning `HK_KERNEL_DECLINED` (`-1`) on a signalling NaN. Since every path already branches to `.Lnanat` on the first NaN, testing its quiet bit (bit 51) there and in `.Lone_check` adds zero instructions to the hot loops. Lint and cross-assembly checked on macOS; native x86-64 verification in Linux CI.

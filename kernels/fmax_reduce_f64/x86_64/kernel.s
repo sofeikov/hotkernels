@@ -1,9 +1,15 @@
 .intel_syntax noprefix
-# double fmax_reduce_f64(const double *x, size_t n);
+# size_t fmax_reduce_f64(const double *x, double *result, size_t n);
 #
-# rdi = x, rsi = n (at least 1). Returns the largest element that is not a
-# NaN, and a NaN only if every element is one, as np.fmax.reduce gives it bit
-# for bit. No element is a signaling NaN.
+# rdi = x, rsi = result, rdx = n (at least 1). Writes to *result the largest
+# element that is not a NaN, and a NaN only if every element is one, as
+# np.fmax.reduce gives it bit for bit. Returns 0, or -1 (HK_KERNEL_DECLINED)
+# if x holds a signalling NaN.
+#
+# Entry saves result in r9 and moves n to rsi so the loop paths keep their
+# original register layout. ymm15 accumulates `~v & is_nan(v)` across every
+# loaded vector; at exit bit 51 (the quiet bit) is set iff some element was a
+# signalling NaN.
 #
 # The value of the maximum does not depend on the order in which the
 # elements are combined. Two things do, and NumPy's order decides them: the
@@ -76,10 +82,29 @@
     .quad 0xfff0000000000000, 0xfff0000000000000, 0xfff0000000000000, 0xfff0000000000000
 .Lzero:
     .quad 0
+.p2align 5
+.Lquiet_bit:
+    .quad 0x0008000000000000, 0x0008000000000000, 0x0008000000000000, 0x0008000000000000
+
+# Accumulate signalling NaN bits from ymm1, ymm2, ymm3, ymm5 into ymm15.
+# Clobbers ymm1, ymm2, ymm3, ymm5, ymm10.
+.macro SNAN4
+    vcmpunordpd ymm10, ymm1, ymm1
+    vpandn  ymm1, ymm1, ymm10
+    vcmpunordpd ymm10, ymm2, ymm2
+    vpandn  ymm2, ymm2, ymm10
+    vpor    ymm1, ymm1, ymm2
+    vcmpunordpd ymm10, ymm3, ymm3
+    vpandn  ymm3, ymm3, ymm10
+    vcmpunordpd ymm10, ymm5, ymm5
+    vpandn  ymm5, ymm5, ymm10
+    vpor    ymm3, ymm3, ymm5
+    vpor    ymm1, ymm1, ymm3
+    vpor    ymm15, ymm15, ymm1
+.endm
 
 # Four vectors at \p into the four maxima ymm0, ymm7, ymm8 and ymm9, which are
-# never a NaN, and their bits into ymm6 and ymm10. `vmaxpd v, m` is m when v
-# is a NaN.
+# never a NaN, their sign bits into ymm6, and signalling NaN bits into ymm15.
 .macro QUICK p
     vmovupd ymm1, [\p]
     vmovupd ymm2, [\p + 32]
@@ -89,10 +114,11 @@
     vmaxpd  ymm7, ymm2, ymm7
     vmaxpd  ymm8, ymm3, ymm8
     vmaxpd  ymm9, ymm5, ymm9
-    vorpd   ymm1, ymm1, ymm2
-    vorpd   ymm3, ymm3, ymm5
-    vorpd   ymm6, ymm6, ymm1
-    vorpd   ymm10, ymm10, ymm3
+    vorpd   ymm10, ymm1, ymm2
+    vorpd   ymm6, ymm6, ymm10
+    vorpd   ymm10, ymm3, ymm5
+    vorpd   ymm6, ymm6, ymm10
+    SNAN4
 .endm
 
 # Eight vectors at \p: as QUICK, the second four into the maxima ymm11 to
@@ -107,10 +133,11 @@
     vmaxpd  ymm12, ymm2, ymm12
     vmaxpd  ymm13, ymm3, ymm13
     vmaxpd  ymm14, ymm5, ymm14
-    vorpd   ymm1, ymm1, ymm2
-    vorpd   ymm3, ymm3, ymm5
-    vorpd   ymm6, ymm6, ymm1
-    vorpd   ymm10, ymm10, ymm3
+    vorpd   ymm10, ymm1, ymm2
+    vorpd   ymm6, ymm6, ymm10
+    vorpd   ymm10, ymm3, ymm5
+    vorpd   ymm6, ymm6, ymm10
+    SNAN4
 .endm
 
 # Four groups at \p, cleaned of NaN, combined with one another and then with
@@ -144,9 +171,12 @@
 .type fmax_reduce_f64, @function
 .p2align 4
 fmax_reduce_f64:
+    mov     r9, rsi                     # result
+    mov     rsi, rdx                    # n
     cmp     rsi, 4
     jbe     .Lsmall
     vmovapd ymm4, [rip + .Llimits]      # minus infinity in every lane
+    vpxor   xmm15, xmm15, xmm15         # signalling NaN accumulator
     cmp     rsi, 16
     ja      .Lquickblocks
     # ---- 5 to 16 elements: four vectors, the first four elements, the last
@@ -166,11 +196,14 @@ fmax_reduce_f64:
     vmaxpd  ymm0, ymm2, ymm0            # the maximum so far for a NaN
     vmaxpd  ymm0, ymm3, ymm0
     vmaxpd  ymm0, ymm5, ymm0
-    vorpd   ymm1, ymm1, ymm2
-    vorpd   ymm3, ymm3, ymm5
-    vorpd   ymm6, ymm1, ymm3
+    vorpd   ymm6, ymm1, ymm2
+    vorpd   ymm10, ymm3, ymm5
+    vorpd   ymm6, ymm6, ymm10
+    SNAN4
     # ---- ymm0 = four maxima, ymm6 = the bits of every element, or-ed.
 .Lquickfinish:
+    vptest  ymm15, ymmword ptr [rip + .Lquiet_bit]
+    jnz     .Ldecline_vzu
     vextractf128 xmm1, ymm0, 1
     vmaxpd  xmm0, xmm0, xmm1
     vunpckhpd xmm1, xmm0, xmm0
@@ -179,6 +212,8 @@ fmax_reduce_f64:
     je      .Lquickzero
     vucomisd xmm0, xmm4
     je      .Lneginf                    # perhaps every element is a NaN
+    vmovsd  qword ptr [r9], xmm0
+    xor     eax, eax
     vzeroupper
     ret
     # ---- The maximum is a zero. If no element has its sign bit set, there
@@ -188,6 +223,8 @@ fmax_reduce_f64:
     vmovmskpd eax, ymm6
     test    eax, eax
     jnz     .Lexact
+    vmovsd  qword ptr [r9], xmm0
+    xor     eax, eax
     vzeroupper
     ret
 
@@ -207,6 +244,8 @@ fmax_reduce_f64:
     vmaxpd  ymm9, ymm5, ymm4
     vorpd   ymm6, ymm1, ymm2
     vorpd   ymm10, ymm3, ymm5
+    vorpd   ymm6, ymm6, ymm10
+    SNAN4
     lea     rax, [rdi + 128]
     cmp     rax, rdx
     jae     .Lquicklast
@@ -222,7 +261,6 @@ fmax_reduce_f64:
     vmaxpd  ymm0, ymm0, ymm7
     vmaxpd  ymm8, ymm8, ymm9
     vmaxpd  ymm0, ymm0, ymm8
-    vorpd   ymm6, ymm6, ymm10
     jmp     .Lquickfinish
 
     # ---- From WIDE_MIN_N elements: blocks of eight vectors into eight
@@ -241,6 +279,8 @@ fmax_reduce_f64:
     vmaxpd  ymm9, ymm5, ymm4
     vorpd   ymm6, ymm1, ymm2
     vorpd   ymm10, ymm3, ymm5
+    vorpd   ymm6, ymm6, ymm10
+    SNAN4
     vmovupd ymm1, [rdi + 128]
     vmovupd ymm2, [rdi + 160]
     vmovupd ymm3, [rdi + 192]
@@ -249,10 +289,11 @@ fmax_reduce_f64:
     vmaxpd  ymm12, ymm2, ymm4
     vmaxpd  ymm13, ymm3, ymm4
     vmaxpd  ymm14, ymm5, ymm4
-    vorpd   ymm1, ymm1, ymm2
-    vorpd   ymm3, ymm3, ymm5
-    vorpd   ymm6, ymm6, ymm1
-    vorpd   ymm10, ymm10, ymm3
+    vorpd   ymm10, ymm1, ymm2
+    vorpd   ymm6, ymm6, ymm10
+    vorpd   ymm10, ymm3, ymm5
+    vorpd   ymm6, ymm6, ymm10
+    SNAN4
     # The blocks after it start at a multiple of 32 bytes, the first of them
     # inside the first block, so that no load of the loop straddles two
     # cache lines. An x that is not at a multiple of 8 has no such boundary
@@ -294,11 +335,11 @@ fmax_reduce_f64:
     # ---- One to three groups: the first, the second or the first again,
     #      and the last.
     lea     r8, [rax - 32]              # where the last group starts: 0, 32 or 64
-    mov     r9d, 32
-    cmp     r8, r9
-    cmovb   r9, r8                      # the second group, or the first
+    mov     edx, 32
+    cmp     r8, rdx
+    cmovb   rdx, r8                     # the second group, or the first
     vmovupd ymm1, [rdi + 8]
-    vmovupd ymm2, [rdi + r9 + 8]
+    vmovupd ymm2, [rdi + rdx + 8]
     vmovupd ymm3, [rdi + r8 + 8]
     vmaxpd  ymm1, ymm1, ymm4            # NaN to minus infinity
     vmaxpd  ymm2, ymm2, ymm4
@@ -322,6 +363,8 @@ fmax_reduce_f64:
     vmaxsd  xmm0, xmm1, xmm0            # the lanes' result stays if it is equal
     vucomisd xmm0, xmm4
     je      .Lneginf
+    vmovsd  qword ptr [r9], xmm0
+    xor     eax, eax
     vzeroupper
     ret
 
@@ -349,6 +392,10 @@ fmax_reduce_f64:
     neg     rax
     vmovupd ymm2, [r10 + rax + 32]      # the sign bit in the first n lanes
     vmaskmovpd ymm1, ymm2, [rdi]
+    vcmpunordpd ymm3, ymm1, ymm1
+    vpandn  ymm3, ymm1, ymm3
+    vptest  ymm3, ymmword ptr [rip + .Lquiet_bit]
+    jnz     .Ldecline_vzu
     vmaxpd  ymm1, ymm1, [r10]           # NaN to minus infinity
     vminpd  ymm1, ymm1, [r10 + rax + 64]    # the lanes past the array to minus infinity
     vpermilpd ymm2, ymm1, 5             # as EARLIEST, the result in xmm0
@@ -357,6 +404,8 @@ fmax_reduce_f64:
     vmaxsd  xmm0, xmm2, xmm1
     vucomisd xmm0, qword ptr [r10]
     je      .Lneginf
+    vmovsd  qword ptr [r9], xmm0
+    xor     eax, eax
     vzeroupper
     ret
 
@@ -399,6 +448,12 @@ fmax_reduce_f64:
     jz      .Lreturn                    # no leftover elements
     vmovsd  xmm0, qword ptr [rdi + rsi * 8 - 8]   # the last element
 .Lreturn:
+    vmovsd  qword ptr [r9], xmm0
+    xor     eax, eax
+    ret
+.Ldecline_vzu:
+    mov     rax, -1
+    vzeroupper
     ret
 .size fmax_reduce_f64, .-fmax_reduce_f64
 

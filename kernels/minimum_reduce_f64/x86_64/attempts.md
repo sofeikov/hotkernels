@@ -19,3 +19,7 @@ The kernel is `kernel.s` beside this log, written on the Intel Core i5-14600KF. 
 - **compare:** n/a (first assembly). `run`: 16: 4.94x, 1,024: 11.4x, 65,536: 11.5x, 1,048,576: 3.79x, 16,777,216: 2.07x; overall 6.41x [6.34 – 6.51] over naive C on `random`; on `some_nan` 2.08x [2.07 – 2.08], where both stop at the first NaN, some twenty elements in.
 - **Kept:** yes
 - **Notes:** the run was taken with other judges running. In the quieter `compare` of entry 3 of `maximum_reduce_f64`, the same loop with `vmaxpd` takes 42 ns at 1,024 elements, where `fmin_reduce_f64` takes 29: the compares share the two ports of `vminpd`.
+
+### Domain change (issue 273): decline on signalling NaNs
+
+Changed signature to `size_t minimum_reduce_f64(const double *x, double *result, size_t n)` returning `HK_KERNEL_DECLINED` (`-1`) on a signalling NaN. Since every vector path already branches to `.Lnan` / `.Lnansmall` on any NaN, checking the quiet bit (bit 51) there and in `.Lone` adds zero instructions to the hot loops. Lint and cross-assembly checked on macOS; native x86-64 verification in Linux CI.

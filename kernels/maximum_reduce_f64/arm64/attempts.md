@@ -27,3 +27,7 @@ All runs on an Apple M1 Pro (performance core), macOS, native, in the run for [i
 - **compare:** significantly faster, 11.06x [10.98 – 11.15] (load average 80 to 104)
 - **Kept:** yes
 - **Notes:** `some_nan` 14x at 4,096 elements and constant 15.5 ns from there up, where it read everything before; `random` 1.00x overall, 0.98x at 4,096 (the fold every 256 elements). The binding's runs are about 16 elements, which take no loop, so from Python nothing changes; it is a judge figure and a guard against long runs with NaN.
+
+### Domain change (issue 273): decline on signalling NaNs
+
+Changed signature to `size_t maximum_reduce_f64(const double *x, double *result, size_t n)` returning `HK_KERNEL_DECLINED` (`-1`) on a signalling NaN so the binding drops its `hk_has_signalling_nan` pre-pass. Hybrid matching `fmax_reduce_f64`: direct bit test at `n = 1`, NEON top-halfword screen for `n = 2..128`, and `FPSR.IOC` for `n >= 129` (including the early NaN exit in `Lcheck`, zero extra instructions in `Lloop`). Passed all cases.

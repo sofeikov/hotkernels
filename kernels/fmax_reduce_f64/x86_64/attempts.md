@@ -165,3 +165,7 @@ Not tried:
 - **Placing the blocks of four vectors** on 32-byte boundaries, as attempt 7 does for the blocks of eight.
 - **The lanes of NumPy's order from loads at multiples of 32 bytes.** Its groups start at x[1], so for an x at a multiple of 32 every group load is 8 bytes off and every other one straddles two cache lines.
 - **Arrays beyond the second-level cache** (prefetch, another loop). The kernel is for short runs.
+
+### Domain change (issue 273): decline on signalling NaNs
+
+Changed signature to `size_t fmax_reduce_f64(const double *x, double *result, size_t n)` returning `HK_KERNEL_DECLINED` (`-1`) on a signalling NaN so the binding drops `hk_has_signalling_nan`. Accumulates `~v & is_nan(v)` across all loaded vectors into `ymm15` via `SNAN4` (`vcmpunordpd` + `vpandn` + `vpor`) and tests bit 51 once in `.Lquickfinish` (`.Lsmall` tests `vmaskmovpd` lanes directly). Lint and cross-assembly checked on macOS; native x86-64 verification in Linux CI.

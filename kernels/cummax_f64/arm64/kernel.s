@@ -1,12 +1,17 @@
-// void cummax_f64(const double *x, double *out, size_t n);
+// size_t cummax_f64(const double *x, double *out, size_t n);
 // out[i] = the largest of x[0..i], a NaN from the first NaN on:
 // np.maximum.accumulate. x0 = x, x1 = out, x2 = n. out does not overlap x.
+// Returns 0, or -1 (HK_KERNEL_DECLINED) if x holds a signalling NaN.
 //
 // cumfmax_f64 with fmax for fmaxnm, and one path more. NumPy's ARM64 loop is
-// one fmax per element from x[0]. fmax propagates a NaN operand, and of two
-// quiet NaNs returns one of them; on the spec's domain (no -0.0, one NaN bit
-// pattern, no signalling NaN) it is therefore associative and commutative to
-// the bit, so any order of maxima over x[0..i] gives NumPy's out[i].
+// one fmax per element from x[0]. fmax propagates a NaN operand, sets
+// FPSR.IOC (bit 0) iff an operand is a signalling NaN, and of two quiet NaNs
+// returns one of them; on the spec's domain (no -0.0, one NaN bit pattern)
+// it is associative and commutative to the bit, so any order of maxima over
+// x[0..i] gives NumPy's out[i].
+//
+// FPSR.IOC is checked on entry (saved in x12, cleared if set) and on exit so
+// zero instructions are added to the hot flat, rising, general and fill loops.
 //
 // M, the running maximum, is in both lanes of v31, x[0] at first. Blocks of
 // 16 elements from x[0], so that the blocks keep the alignment of the
@@ -117,15 +122,42 @@
 .globl _cummax_f64
 .p2align 2
 _cummax_f64:
-    cbz     x2, Ldone
+    cbz     x2, Lzero_ret
+    cmp     x2, #1
+    b.eq    Lone
+    mrs     x12, fpsr
+    tbnz    x12, #0, Lclear_ioc
+Lclean_ioc:
     ld1r    {v31.2d}, [x0]          // M = x[0]
     subs    x2, x2, #16
     b.lo    Lshort
     LOAD
     GENERAL 1
     b       Lgeneral_next
+Lzero_ret:
+    mov     x0, #0
+    ret
+Lone:
+    ldr     x9, [x0]
+    and     x10, x9, #0x7fffffffffffffff
+    movz    x11, #0x7ff0, lsl #48
+    sub     x10, x10, x11
+    cbz     x10, Lone_ok
+    lsr     x10, x10, #51
+    cbz     x10, Lone_decline
+Lone_ok:
+    str     x9, [x1]
+    mov     x0, #0
+    ret
+Lone_decline:
+    mov     x0, #-1
+    ret
+Lclear_ioc:
+    bic     x10, x12, #1
+    msr     fpsr, x10
+    b       Lclean_ioc
 Lshort:
-    // Fewer than 16 elements: x[0], then the tail from x[1].
+    // 2..15 elements: x[0], then the tail from x[1].
     str     d31, [x1], #8
     add     x0, x0, #8
     sub     x2, x2, #1
@@ -139,6 +171,8 @@ Lgeneral_next:
     ldur    d28, [x0, #-8]
     fcmp    d28, d31                // the block ends on M
     b.ne    Lflat
+    mrs     x10, fpsr
+    tbnz    x10, #0, Ldecline_fpsr
 
     // ---- Rising: the element before the block is M, and no element of the
     //      block is below the one before it (a NaN fails the test): the
@@ -183,6 +217,9 @@ Lrising:
     ld1r    {v31.2d}, [x9]
     b       Ltail
 Lrising_fail:
+    mrs     x10, fpsr
+    bic     x10, x10, #1
+    msr     fpsr, x10
     sub     x9, x0, #8
     ld1r    {v31.2d}, [x9]
     b       Lgeneral_loaded
@@ -237,6 +274,19 @@ Lsingle:
     fmax    d0, d0, d31
     str     d0, [x1]
 Ldone:
+    mrs     x10, fpsr
+    orr     x11, x12, x10
+    tbnz    x11, #0, Lslow_exit
+    mov     x0, #0
+    ret
+Lslow_exit:
+    msr     fpsr, x12
+    tst     x10, #1
+    csetm   x0, ne
+    ret
+Ldecline_fpsr:
+    msr     fpsr, x12
+    mov     x0, #-1
     ret
 
     // ---- Fill: M is a NaN, and so is every output from the block at x1 on,
@@ -255,4 +305,4 @@ Lfill_one:
     str     d31, [x1], #8
     subs    x2, x2, #1
     b.ne    Lfill_one
-    ret
+    b       Ldone

@@ -27,3 +27,7 @@ The kernel is `kernel.s` beside this log, written on the Intel Core i5-14600KF. 
 - **compare:** significantly slower, 0.985x [0.982 – 0.988]: 1.02x on `random`, 0.95x on `some_nan`
 - **Kept:** no
 - **Notes:** the gain on `random` is a few percent at L2 sizes and nothing at 1,024; the stop at the first NaN got slower. Not tried on `minimum_reduce_f64`, whose loop is the same.
+
+### Domain change (issue 273): decline on signalling NaNs
+
+Changed signature to `size_t maximum_reduce_f64(const double *x, double *result, size_t n)` returning `HK_KERNEL_DECLINED` (`-1`) on a signalling NaN. Since every vector path already branches to `.Lnan` / `.Lnansmall` on any NaN, checking the quiet bit (bit 51) there and in `.Lone` adds zero instructions to the hot loops. Lint and cross-assembly checked on macOS; native x86-64 verification in Linux CI.

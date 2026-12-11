@@ -17,29 +17,30 @@ every other call to NumPy (the guards of the reduceat hook in
   element of `x` is `-0.0`. A `-0.0` below a larger maximum is in the domain.
 - **One NaN.** If an element of `x` is a NaN, every NaN in `x` has the same
   bit pattern.
-- **No signaling NaN.** Every NaN in `x` is a quiet one, as every NaN that
-  arithmetic produces is. Which NaN NumPy returns for a signaling one, quieted
-  or not, depends on the loop that meets it.
-- **On x86-64, only NumPy's default NaN.** There every NaN in `x` is
-  `0x7ff8000000000000`, the positive quiet NaN with no payload. NumPy's
-  x86-64 loop returns that NaN of its own when a NaN is among the elements its
-  vector loop reads, and the NaN's own bits when the first NaN is among the
-  leftovers after it: with NumPy 2.5.5's AVX2 loop, the default NaN when one
-  of x[0] and the next 4 * ((n - 1) // 4) elements is a NaN (n at least 2).
-  Its loop for AVX-512 machines reads eight lanes, so the line moves with the
-  machine. The binding sends every call whose array holds a NaN to NumPy on
-  x86-64 (`reduceat_declines_nan` in
+- **On x86-64, only NumPy's default NaN for quiet NaNs.** There every quiet
+  NaN in `x` is `0x7ff8000000000000`, the positive quiet NaN with no payload.
+  NumPy's x86-64 loop returns that NaN of its own when a NaN is among the
+  elements its vector loop reads, and the NaN's own bits when the first NaN is
+  among the leftovers after it: with NumPy 2.5.5's AVX2 loop, the default NaN
+  when one of x[0] and the next 4 * ((n - 1) // 4) elements is a NaN (n at
+  least 2). Its loop for AVX-512 machines reads eight lanes, so the line moves
+  with the machine. The binding sends every call whose array holds a NaN to
+  NumPy on x86-64 (`reduceat_declines_nan` in
   `hotkernels/src/hotkernels/_binding/hook_method.c`), so the kernel's NaN
   bits never reach a caller there, and on the default NaN every rule gives the
   same bits.
 
+A signalling NaN is outside the fast path rather than outside the spec: the
+kernel receives arrays with signalling NaNs and may decline them (returning
+`HK_KERNEL_DECLINED`) so NumPy answers the call. Which NaN NumPy returns for a
+signalling one, quieted or not, depends on the loop that meets it.
+
 `x` is passed through `_domain` before every call the judge checks, which
-makes every `-0.0` a `+0.0` when the maximum is a zero, and on x86-64 every NaN
-the default one. The judge also tries `x` with quiet NaNs that have a payload
-and with negative ones (`nan_patterns`), and holds the kernel to NumPy's bits
-on them, on ARM64 as generated; its value classes put one NaN pattern in an
-array and never a signaling NaN, so the second and third conditions hold of
-every generated input as it is.
+makes every `-0.0` a `+0.0` when the maximum is a zero, and on x86-64 every
+quiet NaN the default one (leaving signalling NaNs untouched). The judge tries
+`x` with signalling NaNs, quiet NaNs that have a payload and negative ones
+(`NAN_PATTERNS`), and holds the kernel to NumPy's bits on quiet NaNs and to
+declining or matching on signalling ones.
 
 On this domain every correct maximum gives NumPy's result bit for bit, on
 every architecture, whatever order it takes the elements in. Outside it
@@ -52,7 +53,7 @@ import platform
 
 import numpy as np
 
-from judge.spec import NAN_NEGATIVE, NAN_PAYLOAD, In, Kernel, Size
+from judge.spec import Declines, In, Kernel, Out, Size
 
 # Share of NaN in the `some_nan` timing distribution.
 NAN_SHARE = 0.05
@@ -61,6 +62,21 @@ X86_64_MACHINES = ("x86_64", "AMD64")
 # NumPy's default NaN, the positive quiet NaN with no payload, which its
 # x86-64 loop returns in place of a NaN's own bits.
 DEFAULT_NAN_BITS = 0x7FF8000000000000
+# Quiet bit of an IEEE 754 float64 NaN: clear for a signalling NaN.
+F64_QUIET_BIT = 0x0008000000000000
+
+
+def _has_signalling_nan(x):
+    """Return whether any element of `x` is a signalling NaN.
+
+    Args:
+        x: A float64 array.
+
+    Returns:
+        True when at least one element is a NaN with its quiet bit clear.
+    """
+    bits = x.view(np.uint64)
+    return bool(np.any(np.isnan(x) & ((bits & F64_QUIET_BIT) == 0)))
 
 
 def oracle(x):
@@ -95,25 +111,27 @@ def _no_negative_zero_at_a_zero_maximum(x):
 
 
 def _default_nans(x):
-    """Make every NaN of an input NumPy's default NaN.
+    """Make every quiet NaN of an input NumPy's default NaN, leaving signalling NaNs intact.
 
     On x86-64 the binding sends every call whose result holds a NaN to
     NumPy, whose loop there returns the default NaN or the NaN's own bits by
-    where the NaN sits. On the default NaN the two agree.
+    where the NaN sits. On the default NaN the two agree. Signalling NaNs are
+    left alone so the judge still checks declining on them.
 
     Args:
         x: A generated float64 array.
 
     Returns:
-        `x` itself when it holds no NaN, and otherwise a new array equal to
-        `x` except that every NaN has the bits DEFAULT_NAN_BITS.
+        `x` itself when it holds no quiet NaN, and otherwise a new array equal
+        to `x` except that every quiet NaN has the bits DEFAULT_NAN_BITS.
     """
-    nan = np.isnan(x)
-    if not nan.any():
+    bits = x.view(np.uint64)
+    quiet_nan = np.isnan(x) & ((bits & F64_QUIET_BIT) != 0)
+    if not quiet_nan.any():
         return x
-    bits = x.view(np.uint64).copy()
-    bits[nan] = DEFAULT_NAN_BITS
-    return bits.view(np.float64)
+    out = bits.copy()
+    out[quiet_nan] = DEFAULT_NAN_BITS
+    return out.view(np.float64)
 
 
 def _domain(x):
@@ -162,10 +180,10 @@ def _some_nan(rng, n):
 
 KERNEL = Kernel(
     name="maximum_reduce_f64",
-    returns="f64",
-    args=[In("x", "f64", prepare=_domain, nan_patterns=(NAN_PAYLOAD, NAN_NEGATIVE)),
-          Size("n")],
+    returns="usize",
+    args=[In("x", "f64", prepare=_domain), Out("result", "f64", capacity=1), Size("n")],
     oracle=oracle,
     min_n=1,  # np.maximum.reduce raises on empty input; the kernel is never called with n = 0
+    declines=Declines(when=_has_signalling_nan, why="a signalling NaN"),
     distributions={"random": _random, "some_nan": _some_nan},
 )

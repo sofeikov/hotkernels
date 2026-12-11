@@ -19,3 +19,7 @@ All runs on an Apple M1 Pro (performance core), macOS, native, in the run for [i
 - **compare:** significantly faster, 3.77x [3.69 – 3.85] (load average 8.8 to 10.4; the judge flagged the machine as noisy, its reference loop changing by 10.5%)
 - **Kept:** yes
 - **Notes:** `random` 3.78x, `rising` 3.65x, `late_nan` 3.89x. 3.3 ns at 16 (2.1x), 0.11 ns per element at 4,096 (5.8x), 0.21 ns at 1,048,576 (3.3x). `late_nan` is as fast as `random`: from its NaN on the fill stores M sixteen elements at a time, as the flat loop does. The fill was not timed apart from the port.
+
+### Domain change (issue 273): decline on signalling NaNs
+
+Changed return type to `size_t` returning `HK_KERNEL_DECLINED` (`-1`) on a signalling NaN. Direct bit test at `n = 1`; `FPSR.IOC` checked on entry/exit (including `Lfill` and before `Lrising`, clearing false `IOC` from `fcmge` on `Lrising_fail` before `GENERAL` runs `fmax`), adding zero instructions to the hot loops. Passed all 29,817 cases.

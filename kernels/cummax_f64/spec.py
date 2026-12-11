@@ -11,16 +11,17 @@ array to NumPy (the guard of `np.fmax.accumulate`, which serves both,
 
 - **No negative zero.** No element of `x` is `-0.0`.
 - **One NaN.** Every NaN in `x` has the same bit pattern.
-- **No signaling NaN.** Every NaN in `x` is a quiet one, as every NaN that
-  arithmetic produces is. Whether NumPy's output is the signaling NaN or a
-  quiet one made from it depends on the loop that meets it.
+
+A signalling NaN is outside the fast path rather than outside the spec: the
+kernel receives arrays with signalling NaNs and may decline them (returning
+`HK_KERNEL_DECLINED`) so NumPy answers the call. Whether NumPy's output is the
+signalling NaN or a quiet one made from it depends on the loop that meets it.
 
 `x` is passed through `_no_negative_zero` before every call the judge checks,
-which makes every `-0.0` a `+0.0`. The judge also tries `x` with quiet NaNs
-that have a payload and with negative ones (`nan_patterns`), and holds the
-kernel to NumPy's bits on them; its value classes put one NaN pattern in an
-array and never a signaling NaN, so the other two conditions hold of every
-generated input as it is.
+which makes every `-0.0` a `+0.0`. The judge tries `x` with signalling NaNs,
+quiet NaNs that have a payload and negative ones (`NAN_PATTERNS`), and holds
+the kernel to NumPy's bits on quiet NaNs and to declining or matching on
+signalling ones.
 
 On this domain every correct running maximum gives NumPy's output bit for
 bit, on every architecture: up to the first NaN the output is the maximum so
@@ -32,11 +33,26 @@ so `+0.0` beats `-0.0`.
 """
 import numpy as np
 
-from judge.spec import NAN_NEGATIVE, NAN_PAYLOAD, In, Kernel, Out, Size
+from judge.spec import Declines, In, Kernel, Out, Size
 
 # Where the one NaN of the `late_nan` timing distribution may fall, as a share
 # of the array: anywhere from the middle to the end.
 LATE_NAN_FROM = 0.5
+# Quiet bit of an IEEE 754 float64 NaN: clear for a signalling NaN.
+F64_QUIET_BIT = 0x0008000000000000
+
+
+def _has_signalling_nan(x):
+    """Return whether any element of `x` is a signalling NaN.
+
+    Args:
+        x: A float64 array.
+
+    Returns:
+        True when at least one element is a NaN with its quiet bit clear.
+    """
+    bits = x.view(np.uint64)
+    return bool(np.any(np.isnan(x) & ((bits & F64_QUIET_BIT) == 0)))
 
 
 def oracle(x):
@@ -106,9 +122,9 @@ def _late_nan(rng, n):
 
 KERNEL = Kernel(
     name="cummax_f64",
-    returns="void",
-    args=[In("x", "f64", prepare=_no_negative_zero, nan_patterns=(NAN_PAYLOAD, NAN_NEGATIVE)),
-          Out("out", "f64"), Size("n")],
+    returns="usize",
+    args=[In("x", "f64", prepare=_no_negative_zero), Out("out", "f64"), Size("n")],
     oracle=oracle,
+    declines=Declines(when=_has_signalling_nan, why="a signalling NaN"),
     distributions={"random": _random, "rising": _rising, "late_nan": _late_nan},
 )
