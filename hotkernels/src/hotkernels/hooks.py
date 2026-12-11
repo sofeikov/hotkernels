@@ -2251,8 +2251,8 @@ KERNELS: tuple[KernelInfo, ...] = (
                alias=ON_X86_64),
     # A loop built into the binding, for short arrays.
     KernelInfo("clip_i64", "np.clip", "int64", "clip", ("function.clip", "method.clip"), builtin=True),
-    KernelInfo("compress_f32", "x[mask]", "float32", "compress", COMPRESS_HOOKS),
-    KernelInfo("compress_f64", "x[mask]", "float64", "compress", COMPRESS_HOOKS),
+    KernelInfo("compress_f32", "x[mask]", "float32", "compress", COMPRESS_HOOKS, declines=True),
+    KernelInfo("compress_f64", "x[mask]", "float64", "compress", COMPRESS_HOOKS, declines=True),
     # Each also counts the other element types of its width: int8 and bool,
     # and uint16.
     KernelInfo("compress_u8", "x[mask]", "uint8", "compress", COMPRESS_HOOKS),
@@ -2271,10 +2271,11 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("scatter_f64", "x[idx] = v", "float64", "scatter", ("index.set", "method.put"), builtin=True),
     # One-dimensional nonzero: nonzero_from_bool serves it (NONZERO_1D), and
     # nonzero_bool, the same kernel counting from 0, is not installed.
-    KernelInfo("nonzero_bool", "np.nonzero", "bool", "nonzero", (), unbound_reason=NONZERO_BOOL_NOT_INSTALLED),
-    KernelInfo("nonzero_from_bool", "np.nonzero", "bool", "nonzero", NONZERO_HOOKS),
+    KernelInfo("nonzero_bool", "np.nonzero", "bool", "nonzero", (), unbound_reason=NONZERO_BOOL_NOT_INSTALLED,
+               declines=True),
+    KernelInfo("nonzero_from_bool", "np.nonzero", "bool", "nonzero", NONZERO_HOOKS, declines=True),
     # The same call on a C-ordered matrix.
-    KernelInfo("nonzero_2d_bool", "np.nonzero, matrix", "bool", "nonzero", NONZERO_HOOKS),
+    KernelInfo("nonzero_2d_bool", "np.nonzero, matrix", "bool", "nonzero", NONZERO_HOOKS, declines=True),
     # The nonzero kernel serving np.flatnonzero, counted apart.
     KernelInfo("flatnonzero_bool", "np.flatnonzero", "bool", "flatnonzero", ("function.flatnonzero",),
                served_by=NONZERO_1D),

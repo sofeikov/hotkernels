@@ -82,3 +82,10 @@ Weak spots the judge does not time:
 Output 16 bytes behind its input (the second table of `run`), sparse: 0.91x at 4,096 and 0.89x at 65,536 against the output clear, 1.07x and 1.14x at 1,048,576 and 16,777,216, 1.00x overall (not significant). Not pursued.
 
 Recorded run (`results/nonzero_2d_bool/`, load average 0.78 before and 1.16 after): 3.95x over the naive C overall [3.94 – 3.95], 35.2x over NumPy. Sparse 7.59x (width 22), 7.38x (3), 7.58x (32), 8.52x (1,000); dense 2.01x, 1.95x, 2.02x, 2.06x. At 1,024 elements sparse 11.0x to 13.5x and dense 3.38x to 3.98x; at 1,048,576 sparse 9.7x to 12.2x and dense 1.69x to 1.77x.
+
+
+## Domain widening (issue 273): accept any non-zero mask byte
+
+- **Idea:** Normalize scalar tail bytes in `.Lone` with `xor eax, eax; cmp byte ptr [rdi + r11], 0; setne al`. All AVX2 paths (`BLOCK_WORD`, `PAIR_WORD`) already compare against zero with `vpcmpeqb` and accept any non-zero byte.
+- **check / compare:** verified on Linux CI (not timed on this ARM64 host).
+- **Kept:** yes (domain requirement; eliminates `hk_mask_is_clean` in `try_nonzero_2d`).

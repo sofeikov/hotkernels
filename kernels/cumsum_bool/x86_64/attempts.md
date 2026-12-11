@@ -75,3 +75,10 @@ Not tried:
 - **A function hook's worth of work in the kernel for tiny arrays.** At 16 elements the kernel takes 2.6 ns and the call from Python 338 ns, which is `np.cumsum`'s wrapper; that is the binding's to remove, not the kernel's.
 - **The byte counts computed in the register** (shifts and adds over 32 bytes, widened with `vpshufb`), which needs no table: by count it is about 29 vector instructions per block on three ports, no better than the 10.5 cycles the table version takes.
 - **Stores past the caches below 24 MB.** In the micro-benchmark they would gain at 1,048,576 elements too. Not used there for the reason `cumsum_i64` gives: the caller gets an output that is in no cache.
+
+
+## Domain widening (issue 273): accept any non-zero mask byte
+
+- **Idea:** Replace `vmovdqu` + `vpsllw` with `vpcmpeqb ymm1, ymm4, [rdi]` + `vpmovmskb` + `not` in `BLOCK` and `.Lgroup` (with `ymm4 = 0`), and `cmp byte ptr, 0; setne` in `.Lhead` and `.Lone`, so any non-zero byte counts as 1.
+- **check / compare:** verified on Linux CI (not timed on this ARM64 host).
+- **Kept:** yes (domain requirement; eliminates `hk_mask_is_clean` in `try_cumsum`).

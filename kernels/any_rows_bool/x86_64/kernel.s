@@ -2,9 +2,9 @@
 # size_t any_rows_bool(const bool *m, bool *out, size_t n, size_t cols);
 #
 # rdi = m, rsi = out, rdx = n, rcx = cols. m holds n / cols whole rows of
-# cols elements; out[r] = 1 if any element of row r is true, else 0. Returns
-# the number of rows and writes exactly that many bytes. cols >= 1. Every
-# byte of m is 0 or 1.
+# cols elements; out[r] = 1 if any element of row r is non-zero, else 0. Returns
+# the number of rows and writes exactly that many bytes (each 0 or 1). cols >= 1.
+# Any non-zero byte of m counts as True.
 #
 # No division: a row is taken while cols elements are left, and the row count
 # is how far out has advanced.
@@ -37,10 +37,8 @@
 #            ending at the row's end; rows of up to 128 the first 64 and the
 #            last 64.
 #
-# A byte of m that is neither 0 nor 1 counts as true on every path but two:
-# rows of 1 copy it as it is, and with n under 32 and cols other than 1, 4
-# and 8 the bits are gathered by shifting the bytes themselves, which is
-# right only for 0 and 1.
+# Any non-zero byte of m counts as True on every path, and every byte written
+# to out is 0 or 1.
 #
 # One `vptest` and one `setnz` per row is the limit of the `vptest` path:
 # `vptest` needs port 0, and `setnz` and the loop's branch port 0 or 6. The
@@ -294,7 +292,9 @@ any_rows_bool:
     mov     r11, rdx
 .p2align 6
 .Lgather:
-    movzx   r10d, byte ptr [rdi + r11 - 1]
+    xor     r10d, r10d
+    cmp     byte ptr [rdi + r11 - 1], 0
+    setne   r10b
     add     eax, eax
     or      eax, r10d
     dec     r11
@@ -470,21 +470,23 @@ any_rows_bool:
     jmp     .Lmask_rows
 
 .Lone:
-    # Rows of one: each result is the element itself, so out is a copy of m.
+    # Rows of one: each byte normalized to 0 or 1 with vpminub against 1.
     # 128 bytes per step, loaded before they are stored; the last 128 end at
     # the end of m and overlap the step before. Under 128 bytes, two or four
     # loads that start at the start and end at the end.
     mov     rax, rdx
     cmp     rdx, 4 * VEC
     jb      .Lone_short
+    vpcmpeqd ymm5, ymm5, ymm5
+    vpabsb  ymm5, ymm5                  # 1 in every byte
     lea     r9, [rdi + rdx - 4 * VEC]   # the last 128 bytes of m
     lea     r10, [rsi + rdx - 4 * VEC]  # and of out
 .p2align 6
 .Lone_step:
-    vmovdqu ymm0, [rdi]
-    vmovdqu ymm1, [rdi + VEC]
-    vmovdqu ymm2, [rdi + 2 * VEC]
-    vmovdqu ymm3, [rdi + 3 * VEC]
+    vpminub ymm0, ymm5, [rdi]
+    vpminub ymm1, ymm5, [rdi + VEC]
+    vpminub ymm2, ymm5, [rdi + 2 * VEC]
+    vpminub ymm3, ymm5, [rdi + 3 * VEC]
     vmovdqu [rsi], ymm0
     vmovdqu [rsi + VEC], ymm1
     vmovdqu [rsi + 2 * VEC], ymm2
@@ -493,10 +495,10 @@ any_rows_bool:
     add     rsi, 4 * VEC
     cmp     rdi, r9
     jb      .Lone_step
-    vmovdqu ymm0, [r9]
-    vmovdqu ymm1, [r9 + VEC]
-    vmovdqu ymm2, [r9 + 2 * VEC]
-    vmovdqu ymm3, [r9 + 3 * VEC]
+    vpminub ymm0, ymm5, [r9]
+    vpminub ymm1, ymm5, [r9 + VEC]
+    vpminub ymm2, ymm5, [r9 + 2 * VEC]
+    vpminub ymm3, ymm5, [r9 + 3 * VEC]
     vmovdqu [r10], ymm0
     vmovdqu [r10 + VEC], ymm1
     vmovdqu [r10 + 2 * VEC], ymm2
@@ -506,10 +508,12 @@ any_rows_bool:
 .Lone_short:
     cmp     rdx, 2 * VEC
     jb      .Lone_64
-    vmovdqu ymm0, [rdi]
-    vmovdqu ymm1, [rdi + VEC]
-    vmovdqu ymm2, [rdi + rdx - 2 * VEC]
-    vmovdqu ymm3, [rdi + rdx - VEC]
+    vpcmpeqd ymm5, ymm5, ymm5
+    vpabsb  ymm5, ymm5
+    vpminub ymm0, ymm5, [rdi]
+    vpminub ymm1, ymm5, [rdi + VEC]
+    vpminub ymm2, ymm5, [rdi + rdx - 2 * VEC]
+    vpminub ymm3, ymm5, [rdi + rdx - VEC]
     vmovdqu [rsi], ymm0
     vmovdqu [rsi + VEC], ymm1
     vmovdqu [rsi + rdx - 2 * VEC], ymm2
@@ -519,8 +523,10 @@ any_rows_bool:
 .Lone_64:
     cmp     rdx, VEC
     jb      .Lone_32
-    vmovdqu ymm0, [rdi]
-    vmovdqu ymm1, [rdi + rdx - VEC]
+    vpcmpeqd ymm5, ymm5, ymm5
+    vpabsb  ymm5, ymm5
+    vpminub ymm0, ymm5, [rdi]
+    vpminub ymm1, ymm5, [rdi + rdx - VEC]
     vmovdqu [rsi], ymm0
     vmovdqu [rsi + rdx - VEC], ymm1
     vzeroupper
@@ -528,38 +534,49 @@ any_rows_bool:
 .Lone_32:
     cmp     rdx, 16
     jb      .Lone_16
-    vmovdqu xmm0, [rdi]
-    vmovdqu xmm1, [rdi + rdx - 16]
+    vpcmpeqd xmm5, xmm5, xmm5
+    vpabsb  xmm5, xmm5
+    vpminub xmm0, xmm5, [rdi]
+    vpminub xmm1, xmm5, [rdi + rdx - 16]
     vmovdqu [rsi], xmm0
     vmovdqu [rsi + rdx - 16], xmm1
     ret
 .Lone_16:
     cmp     rdx, 8
     jb      .Lone_8
-    mov     r8, [rdi]
-    mov     r9, [rdi + rdx - 8]
-    mov     [rsi], r8
-    mov     [rsi + rdx - 8], r9
+    vpcmpeqd xmm5, xmm5, xmm5
+    vpabsb  xmm5, xmm5
+    vmovq   xmm0, qword ptr [rdi]
+    vmovq   xmm1, qword ptr [rdi + rdx - 8]
+    vpminub xmm0, xmm0, xmm5
+    vpminub xmm1, xmm1, xmm5
+    vmovq   qword ptr [rsi], xmm0
+    vmovq   qword ptr [rsi + rdx - 8], xmm1
     ret
 .Lone_8:
     cmp     rdx, 4
     jb      .Lone_4
-    mov     r8d, [rdi]
-    mov     r9d, [rdi + rdx - 4]
-    mov     [rsi], r8d
-    mov     [rsi + rdx - 4], r9d
+    vpcmpeqd xmm5, xmm5, xmm5
+    vpabsb  xmm5, xmm5
+    vmovd   xmm0, dword ptr [rdi]
+    vmovd   xmm1, dword ptr [rdi + rdx - 4]
+    vpminub xmm0, xmm0, xmm5
+    vpminub xmm1, xmm1, xmm5
+    vmovd   dword ptr [rsi], xmm0
+    vmovd   dword ptr [rsi + rdx - 4], xmm1
     ret
 .Lone_4:
+    cmp     byte ptr [rdi], 0
+    setne   byte ptr [rsi]
+    cmp     rdx, 1
+    je      .Lone_ret
+    cmp     byte ptr [rdi + 1], 0
+    setne   byte ptr [rsi + 1]
     cmp     rdx, 2
-    jb      .Lone_2
-    movzx   r8d, word ptr [rdi]
-    movzx   r9d, word ptr [rdi + rdx - 2]
-    mov     [rsi], r8w
-    mov     [rsi + rdx - 2], r9w
-    ret
-.Lone_2:
-    movzx   r8d, byte ptr [rdi]
-    mov     [rsi], r8b
+    je      .Lone_ret
+    cmp     byte ptr [rdi + 2], 0
+    setne   byte ptr [rsi + 2]
+.Lone_ret:
     ret
 
 .Lwide:

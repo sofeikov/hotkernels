@@ -331,3 +331,11 @@ at 16,777,216.
 - **Kept:** no
 - **Notes:** at 4,096 elements the copy moves about 23 bytes a cycle each way, near the store
   limit; more bytes per step do not help it.
+
+
+## Domain widening (issue 273): accept any non-zero mask byte
+
+- **Idea:** Clamp vector results to `0/1` with `umin ..., v28` (`movi v28.16b, #1`), use `cmp + cset` in `Llong_last` and `Lone_small` 1..3 bytes, unroll `Lone` to 64 bytes/step (`Lone_64`), and add division-free `cols == 1` and `cols == 8` entry checks before `udiv`.
+- **check:** pass, 47,963 cases (including `dirty_*`).
+- **compare:** 0.997x [0.996 – 0.997] (`cols_8` 1.02x, `cols_1` 1.01x). An extra `cols == 64` early check hurt `cols_64 n=16` and `cols_1000` and was discarded.
+- **Kept:** yes (domain requirement; eliminates `hk_mask_is_clean` and `any_rows_blocks` in `hk_try_any_rows`).

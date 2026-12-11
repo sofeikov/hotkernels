@@ -166,3 +166,11 @@ Six attempts in a row (12 to 17) gave nothing worth keeping. The dense step stor
 | half true, rows of 1,000 | 3.96x [3.93 – 4.01] | 2.29x | 4.27x | 26.8x |
 
 The first recording, at a load average of 7.5 to 16, read 6.55x and 38.1x. At 16,777,216 elements with half True the intervals are wide (3.03x to 3.81x in rows of 22): that size is bound by memory.
+
+
+## Domain widening (issue 273): decline on mask bytes above 1
+
+- **Idea:** Check loaded mask words for bytes above 1 (`tst ..., #0xfefefefefefefefe; b.ne Ldecline` returning `-1`) in `Lfull`, `Lfull_one`, `Lpart` (after row-end masking), and `Lnarrow_loop` (after chunk-end masking), with `cmp + cset` in `Ltail_loop`. In `SPARSE_HEAD`, accumulate raw mask bytes off the critical path into `v22` on blocks kept by sparse, and check `v22` once at `Lsparse_leave`.
+- **check:** pass, 49,643 cases (including `dirty_*`).
+- **compare:** 0.987x [0.985 – 0.988]. Earlier `umin` in `SPARSE_HEAD` was 0.983x; `rbit + sub + and` was 0.960x and reverted.
+- **Kept:** yes (domain requirement; removes `hk_mask_is_clean` in `try_nonzero_2d`).

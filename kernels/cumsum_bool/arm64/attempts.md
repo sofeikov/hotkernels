@@ -119,3 +119,11 @@ Not tried, or not kept, and why:
 - **A 2-register `tbl` or `tbx` that writes the count's high bytes and a 16-bit low part straight into each output vector**, which would make every output vector one operation from a moved value: it needs a second path for the block in which the low 16 bits wrap, which the judge's correctness cases (5,000 elements at most) never reach, and it saves two of twelve operations if a 2-register `tbl` is one operation on this core, none if it is two.
 - **Output brought to a multiple of 64 bytes first:** a 16-byte store only straddles a cache line when `out` is not a multiple of 16, and the mask is a byte per element, so any head length would do; the judge's timed buffers are aligned, so `compare` would not see it either.
 - **A shorter path for exactly 16 elements:** about 45 instructions run for one block; a percent or two overall at best.
+
+
+## Domain widening (issue 273): accept any non-zero mask byte
+
+- **Idea:** `cumsum_bool` is called with caller `out=` and cannot decline, so it must accept any non-zero mask byte directly. Keep `ldp x4, x5` in GPR, accumulate `orr` of loaded mask words into two parallel registers (`x7`, `x6`) inside `LOAD`, and test `tst (x7 | x6), #0xfefefefefefefefe` once after `Llast`/`Llast_one`; if any dirty byte was seen, restart from `x0`/`x1` on the scalar `Lone` path (`cmp w4, #0; cinc x3, x3, ne`).
+- **check:** pass, 11,003 cases (including `dirty_all`, `dirty_some`, `dirty_at`).
+- **compare:** 0.995x [0.991 – 0.998] (first parallel-OR run: 0.994x [0.989 – 1.000]). An earlier NEON `umin` + `fmov` attempt was 0.896x and discarded; unrolling `Lblock` by 2 regressed at >= 16K and was discarded.
+- **Kept:** yes (domain requirement; eliminates `hk_mask_is_clean` in `try_cumsum`).

@@ -340,7 +340,7 @@ static HK_NOINLINE bool nonzero_into(const bool *mask, size_t n, int64_t *out, s
         if (piece > left) piece = left;
         int64_t *at = out + placed;
         const size_t found = nonzero_from_bool(mask + done, direct ? at : on_stack, piece, done);
-        if (found > room) HK_DECLINE(false);
+        if (found == HK_KERNEL_DECLINED || found > room) HK_DECLINE(false);
         if (!direct) memcpy(at, on_stack, found * sizeof(int64_t));
         placed += found;
         done += piece;
@@ -349,18 +349,19 @@ static HK_NOINLINE bool nonzero_into(const bool *mask, size_t n, int64_t *out, s
 }
 
 // The indices of the True bytes among the `n` at `mask` into `out`, which
-// has room for `n`. Returns how many.
+// has room for `n`. Returns how many, or HK_KERNEL_DECLINED.
 static inline size_t nonzero_whole(const bool *mask, int64_t *out, size_t n) {
     return nonzero_from_bool(mask, out, n, 0);
 }
 
 // nonzero of a mask of at most HK_STACK_SCRATCH_BYTES / 8 elements: the
-// mask checked, the kernel run on a buffer on the stack, and the indices
-// copied into a new array. `n` is below HK_NOGIL_MIN_N, so the lock is held.
+// kernel run on a buffer on the stack, and the indices copied into a new
+// array. `n` is below HK_NOGIL_MIN_N, so the lock is held.
 static PyObject *nonzero_small(PyArrayObject *mask, npy_intp n) {
     int64_t on_stack[HK_STACK_SCRATCH_BYTES / sizeof(int64_t)];
-    if (!hk_mask_is_clean(PyArray_DATA(mask), (size_t)n)) HK_DECLINE(NULL);
-    npy_intp count = (npy_intp)nonzero_whole(PyArray_DATA(mask), on_stack, (size_t)n);
+    const size_t found = nonzero_whole(PyArray_DATA(mask), on_stack, (size_t)n);
+    if (found == HK_KERNEL_DECLINED) HK_DECLINE(NULL);
+    npy_intp count = (npy_intp)found;
     PyObject *indices = PyArray_SimpleNew(1, &count, NPY_INTP);
     if (indices == NULL) HK_DECLINE(NULL);
     memcpy(PyArray_DATA((PyArrayObject *)indices), on_stack, (size_t)count * sizeof(int64_t));
@@ -373,13 +374,11 @@ static PyObject *nonzero_small(PyArrayObject *mask, npy_intp n) {
 static PyObject *nonzero_indices(PyArrayObject *mask, npy_intp n) {
     if ((size_t)n * sizeof(int64_t) <= HK_STACK_SCRATCH_BYTES) return nonzero_small(mask, n);
     size_t counted;
-    bool clean;
     {
         HK_BEGIN_NOGIL(n)
-        clean = hk_mask_count_clean(PyArray_DATA(mask), (size_t)n, &counted);
+        counted = hk_mask_count_nonzero(PyArray_DATA(mask), (size_t)n);
         HK_END_NOGIL
     }
-    if (!clean) HK_DECLINE(NULL);
     npy_intp count = (npy_intp)counted;
     PyObject *indices = PyArray_SimpleNew(1, &count, NPY_INTP);
     if (indices == NULL) HK_DECLINE(NULL);
@@ -474,10 +473,10 @@ static HK_NOINLINE PyObject *try_nonzero_2d(PyArrayObject *mask) {
         HK_BEGIN_NOGIL(n)
         if (n == 0) {
             count = 0;
-        } else if (hk_mask_is_clean(PyArray_DATA(mask), (size_t)n)) {
+        } else {
             const size_t width = (size_t)PyArray_DIM(mask, 1);
-            count = (npy_intp)(nonzero_2d_bool(PyArray_DATA(mask), scratch, (size_t)n, width) /
-                               NONZERO_2D_DIMENSIONS);
+            const size_t wrote = nonzero_2d_bool(PyArray_DATA(mask), scratch, (size_t)n, width);
+            if (wrote != HK_KERNEL_DECLINED) count = (npy_intp)(wrote / NONZERO_2D_DIMENSIONS);
         }
         HK_END_NOGIL
     }
@@ -625,9 +624,8 @@ static bool cumsum_output_fits(PyArrayObject *x, hk_kernel kernel, PyObject *out
 // which it does not overlap.
 //
 // A boolean array gives a running count of its True elements, as np.intp:
-// NumPy's result type for it. The kernel adds the mask's bytes, and NumPy
-// counts a byte other than 0 or 1 once, so the bytes are checked first and
-// such a mask is NumPy's.
+// NumPy's result type for it. The kernel accepts any non-zero byte as 1, as
+// NumPy does.
 static HK_NOINLINE PyObject *try_cumsum(PyObject *self, hk_kernel kernel, PyObject *out_argument) {
     PyArrayObject *x = (PyArrayObject *)self;
     npy_intp n = PyArray_SIZE(x);
@@ -651,8 +649,7 @@ static HK_NOINLINE PyObject *try_cumsum(PyObject *self, hk_kernel kernel, PyObje
         if (kernel == HK_CUMSUM_I64) {
             cumsum_i64(PyArray_DATA(x), out, (size_t)n);
         } else if (kernel == HK_CUMSUM_BOOL) {
-            raised = !hk_mask_is_clean(PyArray_DATA(x), (size_t)n);
-            if (!raised) cumsum_bool(PyArray_DATA(x), out, (size_t)n);
+            cumsum_bool(PyArray_DATA(x), out, (size_t)n);
         } else {
             feclearexcept(FE_ALL_EXCEPT);
             if (kernel == HK_CUMSUM_F32) cumsum_f32(PyArray_DATA(x), out, (size_t)n);
@@ -2708,28 +2705,13 @@ static PyObject *method_reduceat(PyObject *self, PyObject *const *args, Py_ssize
 
 // --------------------------------------------------------------------- any
 
-// Bytes of the matrix that are checked and then reduced at a time: a whole
-// number of rows, and one row when a row is longer. Each block is read twice,
-// so it is a third of the smallest first-level data cache the kernels run on
-// (48 KiB on the x86-64 performance cores), as for np.sum on a mask.
-#define ANY_ROWS_BLOCK 16384
-
 // Which matrices have rows long enough that NumPy answers m.any(axis=1)
 // faster, by architecture (issue 458). NumPy's reduction stops at a row's
-// first True, so on long rows that hold one it reads little of the matrix;
-// the binding reads every byte for values other than 0 and 1 before the
-// kernel's own early exit, and on a large matrix that read costs more than
-// NumPy's cost per row saves.
+// first True, so on long rows that hold one it reads little of the matrix.
 #if defined(__aarch64__)
 // Measured on an Apple M1 Pro with `m.any(axis=1)` on matrices of 3% True,
 // 50% True and all False, widths 64 to 32,768, 16,384 to 67,108,864
-// elements, best of nine alternating batches (load average 5 to 10). Up to
-// ANY_ROWS_ANY_WIDTH_MAX_N elements every width was faster than NumPy: 1.34x
-// for one row of 32,768, 1.45x for rows of 16,384. Above it rows of
-// ANY_ROWS_MAX_COLS or fewer that hold a True were 1.09x or more faster at
-// every size up to 67,108,864 elements; rows of 384 were 0.90x to 0.94x at
-// 16,777,216 with 3% True, rows of 448 0.95x at 4,194,304, rows of 512 0.79x
-// to 0.94x from 262,144, and rows of 4,096 0.90x from 65,536.
+// elements, best of nine alternating batches (load average 5 to 10).
 #define ANY_ROWS_ANY_WIDTH_MAX_N 32768
 #define ANY_ROWS_MAX_COLS 320
 #endif
@@ -2749,34 +2731,6 @@ static bool any_rows_too_long(npy_intp rows, npy_intp cols) {
 #endif
 }
 
-// out[r] = whether row r of the `rows` rows of `cols` bytes at `m` holds a
-// non-zero byte, block by block: each block's bytes are checked for values
-// other than 0 and 1 (hk_mask_is_clean) just before the kernel reads them
-// from the first-level cache. Returns false at the first block with such a
-// byte, having written some of `out`; the caller then drops it.
-//
-// Compiled for the kernels' level, so that the check inlined here is AVX2
-// code: the kernel takes about 0.013 ns per element on rows of 22, and the
-// check compiled for any x86-64 would cost about as much again (see
-// hk_has_signalling_nan for the rule this follows). No Python object is
-// touched here; it runs with the interpreter lock released.
-static HK_TARGET_KERNEL_LEVEL bool any_rows_blocks(const uint8_t *m, bool *out, size_t rows, size_t cols) {
-    // A matrix that fits in one block is one block, without the division,
-    // which is a few nanoseconds of a call on a small matrix.
-    const size_t block_rows = rows * cols <= ANY_ROWS_BLOCK ? rows
-                              : cols < ANY_ROWS_BLOCK      ? ANY_ROWS_BLOCK / cols
-                                                           : 1;
-    for (size_t done = 0; done < rows; done += block_rows) {
-        const size_t count = rows - done < block_rows ? rows - done : block_rows;
-        const uint8_t *block = m + done * cols;
-        if (!hk_mask_is_clean(block, count * cols)) HK_DECLINE(false);
-        // The kernel writes exactly `count` results: n is a whole number of
-        // rows, so there is no partial row for it to skip.
-        any_rows_bool((const bool *)block, out + done, count * cols, cols);
-    }
-    return true;
-}
-
 // m.any(axis=1) for a two-dimensional boolean array, by either spelling: the
 // caller has tested that `mask` is a plain ndarray of bool with two
 // dimensions (hk_is_bool_matrix) and that `axis` was 1 or -1 with no other
@@ -2787,20 +2741,9 @@ static HK_TARGET_KERNEL_LEVEL bool any_rows_blocks(const uint8_t *m, bool *out, 
 // columns NumPy's answer is all False and the call is NumPy's. Zero rows are
 // taken: the kernel writes nothing. The new array cannot overlap the mask,
 // which the kernel requires. On ARM64 a matrix of more than 32,768 elements
-// in rows longer than 320 is NumPy's before anything is read
-// (any_rows_too_long): NumPy, stopping at each row's first True, answers it
-// faster.
-//
-// Every byte is checked to be 0 or 1 before the kernel reads it. NumPy takes
-// any non-zero byte as True, and on one of the kernel's paths (fewer than 32
-// elements, rows of other than four) a byte above 1 changes the results of
-// the rows beside it; a mask that holds one is NumPy's.
-//
-// The mask is read twice, by the check and by the kernel, and the lock is
-// released for large ones all the same, as for the other mask kernels: a
-// thread that changes the mask between the two reads can at worst make the
-// result of a row wrong. The kernel stays inside its buffers whatever the
-// bytes.
+// in rows longer than 320 is NumPy's (any_rows_too_long). The kernel takes
+// any non-zero byte as True and writes 0 or 1, matching NumPy without a
+// pre-check.
 HK_NOINLINE PyObject *hk_try_any_rows(PyObject *mask) {
     PyArrayObject *m = (PyArrayObject *)mask;
     if (!PyArray_IS_C_CONTIGUOUS(m)) HK_DECLINE(NULL);
@@ -2812,16 +2755,10 @@ HK_NOINLINE PyObject *hk_try_any_rows(PyObject *mask) {
         PyErr_Clear();
         HK_DECLINE(NULL);
     }
-    bool clean;
     {
         HK_BEGIN_NOGIL(rows * cols)
-        clean = any_rows_blocks(PyArray_DATA(m), PyArray_DATA((PyArrayObject *)result), (size_t)rows,
-                                (size_t)cols);
+        any_rows_bool(PyArray_DATA(m), PyArray_DATA((PyArrayObject *)result), (size_t)(rows * cols), (size_t)cols);
         HK_END_NOGIL
-    }
-    if (!clean) {
-        Py_DECREF(result);
-        HK_DECLINE(NULL);
     }
     hk_take(HK_ANY_ROWS_BOOL);
     return result;

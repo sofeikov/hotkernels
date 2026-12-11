@@ -1,16 +1,12 @@
 // size_t any_rows_bool(const bool *m, bool *out, size_t n, size_t cols);
 //
 // x0 = m, x1 = out, x2 = n, x3 = cols. m holds n / cols whole rows of cols
-// elements; out[r] = 1 if any element of row r is true, else 0. Returns the
-// number of rows and writes exactly that many bytes. cols >= 1. Every byte of
-// m is 0 or 1.
+// elements; out[r] = 1 if any element of row r is non-zero, else 0. Returns the
+// number of rows and writes exactly that many bytes (each 0 or 1). cols >= 1.
 //
-// The vector paths rely on the bytes being 0 or 1: the result byte is the
-// maximum of the row's bytes, stored as it is, so a byte above 1 would be
-// stored as itself (widths 1, 4 and 16 to 128, and the last 64 bytes of a
-// longer row; rows of 8 in a matrix of sixteen rows or more). Widths 2, 3
-// and 5 to 15 otherwise compare with zero and write 0 or 1.
-// A byte above 1 never changes another row's result.
+// The vector paths reduce each row's bytes with umaxp/umaxv (so 0 stays 0 and
+// any non-zero byte stays non-zero) and clamp the final result vector to 0 or 1
+// with umin against v28 = 1 before storing.
 //
 // Paths, by cols, chosen once at entry:
 //   4        a row is four bytes: three `umaxp` turn 64 bytes into sixteen
@@ -189,6 +185,7 @@
     umaxp   v0.16b, v0.16b, v1.16b
     umaxp   v2.16b, v2.16b, v3.16b
     umaxp   v0.16b, v0.16b, v2.16b
+    umin    v0.16b, v0.16b, v28.16b
 .endm
 
 // Fewer than sixteen rows, x4 of them, one row after another: one row if bit
@@ -201,6 +198,7 @@
     tbz     x4, #0, 1f
     \row   22, 0
     umaxv   b22, v22.16b
+    umin    v22.8b, v22.8b, v28.8b
     str     b22, [x1], #1
     cmp     x4, #2
     b.lo    Ldone
@@ -210,7 +208,9 @@
     \row   21, 0
     umaxv   b20, v20.16b                // two rows side by side: two
     umaxv   b21, v21.16b                // reductions in parallel are
-    str     b20, [x1]                   // shorter than a chain of umaxp
+    umin    v20.8b, v20.8b, v28.8b      // shorter than a chain of umaxp
+    umin    v21.8b, v21.8b, v28.8b
+    str     b20, [x1]
     str     b21, [x1, #1]
     add     x1, x1, #2
     cmp     x4, #4
@@ -226,6 +226,7 @@
     umaxp   v16.16b, v16.16b, v18.16b   // 4 rows, 4 bytes each
     umaxp   v16.16b, v16.16b, v16.16b
     umaxp   v16.16b, v16.16b, v16.16b   // 1 byte each, in the low 4
+    umin    v16.8b, v16.8b, v28.8b
     str     s16, [x1], #4
 3:
     tbz     x4, #3, Ldone
@@ -245,6 +246,7 @@
     umaxp   v4.16b, v4.16b, v6.16b
     umaxp   v0.16b, v0.16b, v4.16b      // 8 rows, 2 bytes each
     umaxp   v0.16b, v0.16b, v0.16b      // 1 byte each, in the low 8
+    umin    v0.8b, v0.8b, v28.8b
     str     d0, [x1]
     b       Ldone
 .endm
@@ -315,6 +317,10 @@
 _any_rows_bool:
     cmp     x3, #4
     b.eq    Lfour
+    cmp     x3, #1
+    b.eq    Lone
+    cmp     x3, #8
+    b.eq    Leight_entry
     udiv    x4, x2, x3                  // rows
     mov     x5, x4
     cbz     x4, Ldone
@@ -322,6 +328,7 @@ _any_rows_bool:
     b.lo    Lshort
     cmp     x3, #64
     b.hi    Lgeneric
+    movi    v28.16b, #1                 // clamps non-zero result bytes to 1
     cmp     x3, #32
     b.hi    Lmid64
     sub     x7, x3, #16                 // start of a row's last 16 bytes
@@ -339,12 +346,14 @@ _any_rows_bool:
     add     x11, x10, x3, lsl #2
     cmp     x2, #HUGE_N
     b.hs    Lmid32_huge
+.p2align 4
 Lmid32:
     TREE16  ROW32
     add     x0, x0, x6
     add     x9, x9, x6
     add     x10, x10, x6
     add     x11, x11, x6
+    umin    v0.16b, v0.16b, v28.16b
     str     q0, [x1], #16
     subs    x4, x4, #16
     b.hs    Lmid32
@@ -360,6 +369,7 @@ Lmid32:
     add     x10, x9, x3, lsl #2
     add     x11, x10, x3, lsl #2
     TREE16  ROW32
+    umin    v0.16b, v0.16b, v28.16b
     str     q0, [x1]
     b       Ldone
 Lmid32_few:                             // fewer than 16 rows in all
@@ -372,8 +382,10 @@ Lmid64:
     b.lo    Lmid64_few
     cmp     x2, #HUGE_N
     b.hs    Lmid64_huge
+.p2align 4
 Lmid64_loop:
     TREE16  ROW64
+    umin    v0.16b, v0.16b, v28.16b
     str     q0, [x1], #16
     subs    x4, x4, #16
     b.hs    Lmid64_loop
@@ -386,6 +398,7 @@ Lmid64_rest:
     msub    x8, x6, x3, x8
     sub     x1, x1, x6
     TREE16  ROW64
+    umin    v0.16b, v0.16b, v28.16b
     str     q0, [x1]
     b       Ldone
 Lmid64_few:
@@ -442,6 +455,8 @@ Llong_last:
     orr     v0.16b, v0.16b, v2.16b
     umaxv   b0, v0.16b
     fmov    w9, s0
+    cmp     w9, #0
+    cset    w9, ne
 Llong_store:
     strb    w9, [x1], #1
     add     x0, x0, x3
@@ -478,46 +493,95 @@ Lshort8:                                // rows of 8 to 15: the first 8 bytes an
     sub     x13, x3, #8
     SHORT   ldr, x, ldr, x
 
-// Rows of one: the result is the matrix itself, every byte being 0 or 1.
+// Rows of one: each byte normalized to 0 or 1, 64 bytes per step.
 Lone:
     mov     x5, x2
+    cbz     x2, Ldone
+    movi    v28.16b, #1
     cmp     x2, #32
     b.lo    Lone_small
-    sub     x6, x2, #32
+    subs    x6, x2, #64
+    b.lo    Lone_32
+    b.eq    Lone_64
     add     x8, x0, x6
-    ldp     q0, q1, [x8]                // the last 32, stored at the end
+    ldp     q0, q1, [x8]                // the last 64, stored at the end
+    ldp     q6, q7, [x8, #32]
+    umin    v0.16b, v0.16b, v28.16b
+    umin    v1.16b, v1.16b, v28.16b
+    umin    v6.16b, v6.16b, v28.16b
+    umin    v7.16b, v7.16b, v28.16b
     add     x7, x1, x6
-    sub     x2, x2, #32
+.p2align 4
 Lone_loop:
-    ldp     q2, q3, [x0], #32
-    stp     q2, q3, [x1], #32
-    subs    x2, x2, #32
+    ldp     q2, q3, [x0]
+    ldp     q4, q5, [x0, #32]
+    add     x0, x0, #64
+    umin    v2.16b, v2.16b, v28.16b
+    umin    v3.16b, v3.16b, v28.16b
+    umin    v4.16b, v4.16b, v28.16b
+    umin    v5.16b, v5.16b, v28.16b
+    stp     q2, q3, [x1]
+    stp     q4, q5, [x1, #32]
+    add     x1, x1, #64
+    subs    x6, x6, #64
     b.gt    Lone_loop
     stp     q0, q1, [x7]
+    stp     q6, q7, [x7, #32]
+    b       Ldone
+Lone_64:
+    ldp     q0, q1, [x0]
+    ldp     q2, q3, [x0, #32]
+    umin    v0.16b, v0.16b, v28.16b
+    umin    v1.16b, v1.16b, v28.16b
+    umin    v2.16b, v2.16b, v28.16b
+    umin    v3.16b, v3.16b, v28.16b
+    stp     q0, q1, [x1]
+    stp     q2, q3, [x1, #32]
+    b       Ldone
+Lone_32:                                // 32 to 63 bytes: two overlapping copies
+    sub     x6, x2, #32
+    add     x8, x0, x6
+    add     x7, x1, x6
+    ldp     q0, q1, [x0]
+    ldp     q2, q3, [x8]
+    umin    v0.16b, v0.16b, v28.16b
+    umin    v1.16b, v1.16b, v28.16b
+    umin    v2.16b, v2.16b, v28.16b
+    umin    v3.16b, v3.16b, v28.16b
+    stp     q0, q1, [x1]
+    stp     q2, q3, [x7]
     b       Ldone
 Lone_small:                             // 1 to 31 bytes: two overlapping copies
     sub     x6, x2, #16
     tbz     x2, #4, 1f
     ldr     q0, [x0]
     ldr     q1, [x0, x6]
+    umin    v0.16b, v0.16b, v28.16b
+    umin    v1.16b, v1.16b, v28.16b
     str     q0, [x1]
     str     q1, [x1, x6]
     b       Ldone
 1:  sub     x6, x2, #8
     tbz     x2, #3, 2f
-    ldr     x7, [x0]
-    ldr     x8, [x0, x6]
-    str     x7, [x1]
-    str     x8, [x1, x6]
+    ldr     d0, [x0]
+    ldr     d1, [x0, x6]
+    umin    v0.8b, v0.8b, v28.8b
+    umin    v1.8b, v1.8b, v28.8b
+    str     d0, [x1]
+    str     d1, [x1, x6]
     b       Ldone
 2:  sub     x6, x2, #4
     tbz     x2, #2, 3f
-    ldr     w7, [x0]
-    ldr     w8, [x0, x6]
-    str     w7, [x1]
-    str     w8, [x1, x6]
+    ldr     s0, [x0]
+    ldr     s1, [x0, x6]
+    umin    v0.8b, v0.8b, v28.8b
+    umin    v1.8b, v1.8b, v28.8b
+    str     s0, [x1]
+    str     s1, [x1, x6]
     b       Ldone
 3:  ldrb    w7, [x0], #1                // 1 to 3 bytes
+    cmp     w7, #0
+    cset    w7, ne
     strb    w7, [x1], #1
     subs    x2, x2, #1
     b.ne    3b
@@ -541,6 +605,7 @@ Lmid32_huge:                            // x4 = rows left - 16
     b.lo    Lmid32_resume
 Lmid32_huge_loop:
     TREE16  ROW32NT
+    umin    v0.16b, v0.16b, v28.16b
     str     q0, [x1], #16
     sub     x4, x4, #16
     cmp     x4, #16
@@ -552,6 +617,7 @@ Lmid32_resume:                          // at least one whole block left
     b       Lmid32
 Lmid64_huge:
     TREE16  ROW64NT
+    umin    v0.16b, v0.16b, v28.16b
     str     q0, [x1], #16
     subs    x4, x4, #16
     b.hs    Lmid64_huge
@@ -568,6 +634,8 @@ Lfour32_huge:
     umaxp   v6.16b, v6.16b, v7.16b
     umaxp   v0.16b, v0.16b, v2.16b
     umaxp   v4.16b, v4.16b, v6.16b
+    umin    v0.16b, v0.16b, v28.16b
+    umin    v4.16b, v4.16b, v28.16b
     stp     q0, q4, [x1], #32
     subs    x4, x4, #32
     b.hs    Lfour32_huge
@@ -578,12 +646,14 @@ Lfour32_huge:
 Lfour:
     lsr     x4, x2, #2                  // rows, without a division
     mov     x5, x4
+    movi    v28.16b, #1
     cmp     x4, #16
     b.lo    Lfour_few
     subs    x4, x4, #32
     b.lo    Lfour_tail
     cmp     x2, #HUGE_N
     b.hs    Lfour32_huge
+.p2align 4
 Lfour32:
     ldp     q0, q1, [x0]
     ldp     q2, q3, [x0, #32]
@@ -596,6 +666,8 @@ Lfour32:
     umaxp   v6.16b, v6.16b, v7.16b
     umaxp   v0.16b, v0.16b, v2.16b
     umaxp   v4.16b, v4.16b, v6.16b
+    umin    v0.16b, v0.16b, v28.16b
+    umin    v4.16b, v4.16b, v28.16b
     stp     q0, q4, [x1], #32
     subs    x4, x4, #32
     b.hs    Lfour32
@@ -633,6 +705,7 @@ Lfour4:
     ldr     q0, [x0], #16
     umaxp   v0.16b, v0.16b, v0.16b
     umaxp   v0.16b, v0.16b, v0.16b
+    umin    v0.8b, v0.8b, v28.8b
     str     s0, [x1], #4
     subs    x4, x4, #4
     b.hi    Lfour4_more
@@ -643,6 +716,7 @@ Lfour4_more:
     ldr     q0, [x6]
     umaxp   v0.16b, v0.16b, v0.16b
     umaxp   v0.16b, v0.16b, v0.16b
+    umin    v0.8b, v0.8b, v28.8b
     str     s0, [x7]
     b       Ldone
 Lfour_under4:
@@ -660,12 +734,14 @@ Lmid128:
     // Rows of 65 to 128 as rows of 33 to 64 are done, with no exit: a row
     // is two steps at most, and on sparse rows the exit after the first was
     // a branch that could not be predicted.
+    movi    v28.16b, #1
     sub     x7, x3, #64
     add     x8, x0, x7                  // start of the row's last 64 bytes
     subs    x4, x4, #16
     b.lo    Lmid128_few
 Lmid128_loop:
     TREE16  ROW128
+    umin    v0.16b, v0.16b, v28.16b
     str     q0, [x1], #16
     subs    x4, x4, #16
     b.hs    Lmid128_loop
@@ -677,6 +753,7 @@ Lmid128_loop:
     msub    x8, x6, x3, x8
     sub     x1, x1, x6
     TREE16  ROW128
+    umin    v0.16b, v0.16b, v28.16b
     str     q0, [x1]
     b       Ldone
 Lmid128_few:
@@ -700,10 +777,26 @@ Lmid128_few:
     umaxp   v0.16b, v0.16b, v2.16b      // rows 0-7, 2 bytes each
     umaxp   v4.16b, v4.16b, v6.16b
     umaxp   v0.16b, v0.16b, v4.16b      // rows 0-15, 1 byte each
+    umin    v0.16b, v0.16b, v28.16b
 .endm
 
+Leight_entry:
+    lsr     x4, x2, #3                  // rows, without a division
+    mov     x5, x4
+    cbz     x4, Ldone
+    cmp     x4, #16
+    b.hs    Leight
+    mov     x9, #8                      // offsets of rows 1, 2 and 3
+    mov     x10, #16
+    mov     x11, #24
+    mov     x12, #32
+    mov     x13, #0
+    SHORT   ldr, x, ldr, x
+
 Leight:                                 // x4 = rows, at least 16
+    movi    v28.16b, #1
     subs    x4, x4, #16
+.p2align 4
 Leight16:
     EIGHT16
     str     q0, [x1], #16

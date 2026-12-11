@@ -13,9 +13,9 @@ others: element `i` is at row `i // width` and column `i % width` wherever it
 is. A caller that passes whole rows, as the binding does, never sees the
 difference. When `width` is larger than `n` every element is in row 0.
 
-The kernel is defined for `width >= 1`. Every byte of `m` is 0 or 1, as in
-`nonzero_bool`; a caller that may hold other non-zero bytes checks for them
-before the call, and the binding sends such a mask to NumPy.
+The kernel is defined for `width >= 1`. NumPy takes any non-zero byte of a
+boolean array as True. A kernel may accept bytes above 1 as True or decline
+(`SIZE_MAX`) when `m` holds one.
 
 `out` has room for `2 * n` int64 and is scratch, as `nonzero_bool`'s output
 is: the kernel may write anywhere inside it, and only the reported elements
@@ -30,7 +30,7 @@ a sparse and a dense share of True.
 import numpy as np
 
 from judge.draws import log_uniform_int
-from judge.spec import USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size, Times
+from judge.spec import USED_RETURN, Declines, In, Kernel, Out, Scalar, ScalarSet, Size, Times
 
 # Row width in the default scalar set: the matrices the kernel was asked for
 # hold about 30 to 50 rows of 22 columns.
@@ -127,6 +127,20 @@ def draw_scalars(rng):
     return {"width": log_uniform_int(rng, *DRAWN_WIDTH)}
 
 
+def _dirty_mask(m, width):
+    """Report whether the mask holds any boolean byte above 1.
+
+    Args:
+        m: Boolean mask array.
+        width: Row width in elements (unused).
+
+    Returns:
+        True when any raw byte of `m` is in 2..255.
+    """
+    del width
+    return bool(np.any(m.view(np.uint8) > 1))
+
+
 KERNEL = Kernel(
     name="nonzero_2d_bool",
     returns="usize",  # number of int64 written: two per True element
@@ -139,6 +153,7 @@ KERNEL = Kernel(
     ],
     oracle=oracle,
     numpy=numpy_call,
+    declines=Declines(when=_dirty_mask, why="a mask byte above 1"),
     # NumPy's `np.nonzero(m)` takes branches that depend on the data, and on the judge's few timing
     # inputs the processor learns them, so NumPy is timed on fresh inputs (docs/numpy-pool-
     # design.md).

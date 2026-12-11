@@ -1,7 +1,6 @@
 """Running count of True: `np.cumsum(mask)` for boolean data, which NumPy accumulates as int64.
 
-Every mask byte is 0 or 1. NumPy counts any non-zero byte of a boolean array
-once; a caller that may hold such bytes checks for them before the call.
+Any non-zero mask byte counts once, matching NumPy.
 """
 import numpy as np
 

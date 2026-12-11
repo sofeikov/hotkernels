@@ -1,8 +1,8 @@
 .intel_syntax noprefix
 # void cumsum_bool(const bool *mask, int64_t *out, size_t n);
 #
-# rdi = mask, rsi = out, rdx = n. out[i] = how many of mask[0..i] are true.
-# Every mask byte is 0 or 1.
+# rdi = mask, rsi = out, rdx = n. out[i] = how many of mask[0..i] are non-zero.
+# Any non-zero mask byte counts once, whatever its value.
 #
 # The reference adds one byte to a running count and stores it: a chain of
 # one add per element. Here eight elements are one step. Their eight mask
@@ -72,8 +72,6 @@
 # From this many elements the stores go past the caches: 24 MB of output, the
 # third-level cache of this processor.
 .set STREAM_MIN_N, 3 * 1024 * 1024
-# The bits `pext` takes from eight mask bytes: the lowest of each.
-.set LOW_BITS, 0x0101010101010101
 
 # One group. rcx = its eight mask bits, ymm0 = T. \offset is where the
 # group's output goes, in bytes from rsi.
@@ -89,11 +87,11 @@
     \store [rsi + \offset + 32], ymm2
 .endm
 
-# One block of 32 elements at rdi: the mask word, then four groups.
+# One block of 32 elements at rdi: the mask word (ymm4 = zeros), then four groups.
 .macro BLOCK store=vmovdqu
-    vmovdqu ymm1, [rdi]
-    vpsllw  ymm1, ymm1, 7               # the low bit of each byte to its top
+    vpcmpeqb ymm1, ymm4, [rdi]          # 0xff where the mask byte is zero
     vpmovmskb eax, ymm1
+    not     eax                         # one bit per non-zero byte
     movzx   ecx, al
     shr     eax, 8
     GROUP 0, \store
@@ -115,6 +113,7 @@
 .p2align 4
 cumsum_bool:
     vpxor   xmm0, xmm0, xmm0            # T: the count so far, in every lane
+    vpxor   xmm4, xmm4, xmm4            # zeros for vpcmpeqb
     lea     r10, [rip + .Lprefix]
     lea     r11, [rip + .Ltotal]
     cmp     rdx, ALIGN_MIN
@@ -129,7 +128,9 @@ cumsum_bool:
     sub     rdx, rcx
     xor     eax, eax
 .Lhead:
-    movzx   r8d, byte ptr [rdi]
+    xor     r8d, r8d
+    cmp     byte ptr [rdi], 0
+    setne   r8b
     add     rax, r8
     mov     [rsi], rax
     inc     rdi
@@ -169,10 +170,12 @@ cumsum_bool:
     and     edx, 31                     # elements left
     cmp     edx, 8
     jb      .Ltail
-    movabs  r8, LOW_BITS
 .Lgroup:
-    mov     rcx, [rdi]
-    pext    rcx, rcx, r8
+    vmovq   xmm1, [rdi]
+    vpcmpeqb xmm1, xmm1, xmm4           # 0xff where the mask byte is zero
+    vpmovmskb ecx, xmm1
+    not     ecx
+    and     ecx, 0xff                   # eight mask bits, one per non-zero byte
     GROUP 0
     add     rdi, 8
     add     rsi, 64
@@ -185,7 +188,9 @@ cumsum_bool:
     jz      .Ldone
     vmovq   rax, xmm0                   # the count so far
 .Lone:
-    movzx   ecx, byte ptr [rdi]
+    xor     ecx, ecx
+    cmp     byte ptr [rdi], 0
+    setne   cl
     add     rax, rcx
     mov     [rsi], rax
     inc     rdi

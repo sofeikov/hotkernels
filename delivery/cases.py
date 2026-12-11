@@ -3104,11 +3104,12 @@ def _compress_block_cases(dtype: str, kernel: str) -> Iterator[Case]:
                 mask_maker = partial(_split_mask, n, share, first)
                 make = partial(_values_and_mask, dtype, n, "random", mask_maker)
                 yield Case("compress", f"x[mask] {dtype} n={n} first {share} of mask {first}", make, _select, kernel)
+        dirty_expect = ANY if kernel in ("compress_f32", "compress_f64") else kernel
         for position in (0, n // 2, n - 1):
             mask_maker = partial(_mask_with_bad_byte, n, position)
             make = partial(_values_and_mask, dtype, n, "random", mask_maker)
             yield Case("compress", f"x[mask] {dtype} n={n} mask byte {position} is {BAD_MASK_BYTES[0]}", make, _select,
-                       None)
+                       dirty_expect)
 
 
 def compress_cases() -> Iterator[Case]:
@@ -3166,11 +3167,14 @@ def compress_cases() -> Iterator[Case]:
                                partial(_x_and_mask, dtype, n, CONTIGUOUS, mask_maker), spelling.call,
                                expectation(kernel, spelling, variant, n))
             if n:
+                dirty_expect = None if kernel is None else (
+                    ANY if kernel in ("compress_f32", "compress_f64") else kernel
+                )
                 for spelling in (select, *functions):
                     for byte in BAD_MASK_BYTES:
                         yield Case("compress", f"{spelling.text} {dtype} n={n} mask bytes are {byte}",
                                    partial(_x_and_mask, dtype, n, CONTIGUOUS, partial(_bad_mask, n, byte)),
-                                   spelling.call, None)
+                                   spelling.call, dirty_expect)
                     for change, text in ((-1, "one short"), (1, "one long")):
                         other = partial(values, "bool", n + change, arg="mask")
                         yield Case("compress", f"{spelling.text} {dtype} n={n} mask {text}",
@@ -3951,7 +3955,7 @@ def nonzero_2d_cases() -> Iterator[Case]:
                                partial(_made, partial(_matrix, shape, cls, position)), call, NONZERO_2D)
             for byte in BAD_MASK_BYTES:
                 yield Case("nonzero", f"{text} matrix {shape} mask bytes are {byte}",
-                           partial(_made, partial(_bad_matrix, shape, byte)), call, None)
+                           partial(_made, partial(_bad_matrix, shape, byte)), call, ANY)
     for name, build, expect in _nonzero_2d_layouts():
         for text, call in NONZERO_2D_SPELLINGS:
             yield Case("nonzero", f"{text} matrix layout={name}", partial(_made, build), call, expect)
@@ -3982,7 +3986,7 @@ def nonzero_cases() -> Iterator[Case]:
         for byte in BAD_MASK_BYTES:
             for spelling in taking:
                 yield Case("nonzero", f"{spelling.text} n={n} mask bytes are {byte}",
-                           lambda n=n, byte=byte: (_bad_mask(n, byte),), spelling.call, None)
+                           lambda n=n, byte=byte: (_bad_mask(n, byte),), spelling.call, ANY)
     yield from _nonzero_block_cases()
     yield from nonzero_2d_cases()
 
@@ -4027,7 +4031,7 @@ def _nonzero_block_cases() -> Iterator[Case]:
                        partial(_made, partial(_random_share_mask, n, share)), np.nonzero, NONZERO_1D)
         for position in (0, n // 2, n - 1):
             yield Case("nonzero", f"np.nonzero(mask) n={n} mask byte {position} is {BAD_MASK_BYTES[0]}",
-                       partial(_made, partial(_mask_with_bad_byte, n, position)), np.nonzero, None)
+                       partial(_made, partial(_mask_with_bad_byte, n, position)), np.nonzero, ANY)
 
 
 # ------------------------------------------------------------ cumsum, out=
@@ -4309,7 +4313,7 @@ def _cumsum_out_cases() -> Iterator[Case]:
                    _cumsum_into, None)
     for byte in BAD_MASK_BYTES:
         yield Case("cumsum", f"np.cumsum(x, out=o) bool n={n} mask bytes are {byte}",
-                   partial(_made, partial(_bad_mask, n, byte)), _cumsum_into_fresh, None)
+                   partial(_made, partial(_bad_mask, n, byte)), _cumsum_into_fresh, "cumsum_bool")
 
 
 def _zeros_like_size(x, dtype) -> np.ndarray:
@@ -4380,10 +4384,10 @@ def cumsum_cases(inexact: bool) -> Iterator[Case]:
             yield _with_rows_expectation(case)
         # x.cumsum(axis=0) on a matrix: the row loop of np.add.
         yield from (case for case in rows_accumulate_cases() if case.operation == "cumsum")
-        # A mask holding a byte other than 0 or 1 counts once per element in NumPy.
+        # A mask holding a byte other than 0 or 1 counts once per element in NumPy; the kernel handles it.
         for n, byte, spelling in itertools.product(LAYOUT_SIZES, BAD_MASK_BYTES, spellings[:2]):
             yield Case("cumsum", f"{spelling.text} bool n={n} mask bytes are {byte}",
-                       partial(_made, partial(_bad_mask, n, byte)), spelling.call, None)
+                       partial(_made, partial(_bad_mask, n, byte)), spelling.call, "cumsum_bool")
         yield from _cumsum_out_cases()
 
 
@@ -5097,12 +5101,12 @@ def sum_cases() -> Iterator[Case]:
     yield from _float_sum_cases()
     yield from _int64_sum_cases()
     yield from sum_rows_cases()
-    # A mask holding a byte other than 0 or 1 counts once per element in NumPy.
+    # A mask holding a byte other than 0 or 1 counts once per element in NumPy; hk_mask_count_nonzero handles it.
     for n, byte, spelling in itertools.product(LAYOUT_SIZES, BAD_MASK_BYTES, spellings[:2]):
         yield Case("sum", f"{spelling.text} bool n={n} mask bytes are {byte}",
-                   partial(_made, partial(_bad_mask, n, byte)), spelling.call, None)
+                   partial(_made, partial(_bad_mask, n, byte)), spelling.call, "sum_u8")
         yield Case("sum", f"{spelling.text} bool n={SUM_BOOL_LATE_N} last mask byte is {byte}",
-                   partial(_made, partial(_late_bad_mask, SUM_BOOL_LATE_N, byte)), spelling.call, None)
+                   partial(_made, partial(_late_bad_mask, SUM_BOOL_LATE_N, byte)), spelling.call, "sum_u8")
 
 
 def count_nonzero_cases() -> Iterator[Case]:
@@ -7358,19 +7362,19 @@ def where_cases() -> Iterator[Case]:
                 # With a scalar the binding checks the condition block by
                 # block; this one is clean until its last element.
                 late = partial(_late_bad_mask, n, byte)
-                for dtype in _WHERE_KERNELS:
+                for dtype, kernel in _WHERE_KERNELS.items():
                     array = partial(values, dtype, n, arg="a")
                     other = partial(values, dtype, n, arg="b")
                     text, scalar = _WHERE_SHAPE_SCALARS[dtype]
                     given = partial(_given, scalar)
                     yield Case("where", f"np.where(c, a, b) {dtype} n={n} c bytes are {byte}",
-                               partial(_built_each, bad, array, other), _where, None)
+                               partial(_built_each, bad, array, other), _where, kernel)
                     yield Case("where", f"np.where(c, a, {text}) {dtype} n={n} c bytes are {byte}",
-                               partial(_built_each, bad, array, given), _where, None)
+                               partial(_built_each, bad, array, given), _where, kernel)
                     yield Case("where", f"np.where(c, {text}, b) {dtype} n={n} c bytes are {byte} at the end only",
-                               partial(_built_each, late, given, other), _where, None)
+                               partial(_built_each, late, given, other), _where, kernel)
                     yield Case("where", f"np.where(c, a, b) {dtype} n={n} c bytes are {byte} at the end only",
-                               partial(_built_each, late, array, other), _where, None)
+                               partial(_built_each, late, array, other), _where, kernel)
 
 
 # ------------------------------------------------------------- accumulate
@@ -8818,21 +8822,20 @@ def _any_bound_cases() -> Iterator[Case]:
 
 
 def _any_bad_byte_cases() -> Iterator[Case]:
-    """Yield matrices holding bytes other than 0 and 1, which must stay with NumPy.
+    """Yield matrices holding bytes other than 0 and 1, which any_rows_bool handles directly.
 
     The widths and row counts include matrices of fewer than 32 elements of
-    a width other than 4, the path on which such a byte would change the
-    results of other rows.
+    a width other than 4, verifying every path maps non-zero bytes to 1.
     """
     for byte in BAD_MASK_BYTES:
         for cols in (1, 3, 4, 7, 22, 33, 100):
             for rows in (1, 3, 100):
                 for text, call in _ANY_TAKING[:2]:
                     yield _any_case(f"{text} bool {rows}x{cols} mask bytes are {byte}",
-                                    partial(_any_bad, rows, cols, byte), call, None)
+                                    partial(_any_bad, rows, cols, byte), call, "any_rows_bool")
         for text, call in _ANY_TAKING[:2]:
             yield _any_case(f"{text} bool {ANY_LATE_ROWS}x{ANY_LATE_COLS} last mask byte is {byte}",
-                            partial(_any_late_bad, byte), call, None)
+                            partial(_any_late_bad, byte), call, "any_rows_bool")
 
 
 def _any_cols_out(m):
@@ -14161,7 +14164,7 @@ def flatnonzero_cases() -> Iterator[Case]:
     for n in LAYOUT_SIZES:
         for byte in BAD_MASK_BYTES:
             yield Case("flatnonzero", f"np.flatnonzero(m) n={n} mask bytes are {byte}",
-                       lambda n=n, byte=byte: (_bad_mask(n, byte),), np.flatnonzero, None)
+                       lambda n=n, byte=byte: (_bad_mask(n, byte),), np.flatnonzero, ANY)
     spellings = (
         Spelling("np.flatnonzero(m)", np.flatnonzero),
         Spelling("np.flatnonzero(a=m)", lambda m: np.flatnonzero(a=m), NEVER),

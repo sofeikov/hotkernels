@@ -1,5 +1,7 @@
 // size_t compress_f32(const float *x, const bool *mask, float *out, size_t n);
-// Copies x[i] to out wherever mask[i] is true. Returns how many were copied.
+// Copies x[i] to out wherever mask[i] is true. Returns how many were copied,
+// or SIZE_MAX (-1) to decline when a dense or small block encounters a mask
+// byte above 1.
 //
 // Two ways of handling a stretch of elements, chosen by how many are selected.
 // Both store more than they keep: what lands past the selected elements is
@@ -7,8 +9,11 @@
 // (`out` is a scratch buffer). Stores stay inside the capacity because the
 // write position never runs ahead of the read position.
 //
-// Sparse (64 elements per step): the 64 mask bytes (each 0 or 1) are packed
-// into a 64-bit word, first byte in the top bit, and counted. Then the first
+// Sparse (64 elements per step): the 64 mask bytes are packed into a 64-bit
+// word, first byte in the top bit, and counted; their bitwise OR is
+// accumulated in v18 so any byte above 1 is caught on exit from the sparse
+// path (every sparse read and write stays inside the buffers even if a byte is
+// above 1). Then the first
 // 6 set bits are found one after another with `clz`, with no branches, and
 // the elements they name are copied. When fewer are set, `clz` gives 64 and
 // x[64] is copied as rubbish, so this path runs only while at least 65
@@ -29,23 +34,11 @@
 .p2align 2
 _compress_f32:
     mov     x5, x2                      // x5 = write pointer
-    subs    x4, x3, #8
-    b.lo    Ltail_setup
-    adrp    x9, Lshuffle@PAGE
-    add     x9, x9, Lshuffle@PAGEOFF
-    add     x13, x9, #16                // second half of each table entry
-    // 0x8040201008040201: byte j of the mask word (0 or 1) lands on bit 63-j,
-    // and nothing lands on bit 55, so `lsr #55` gives twice the table index.
-    mov     x10, #0x0201
-    movk    x10, #0x0804, lsl #16
-    movk    x10, #0x2010, lsl #32
-    movk    x10, #0x8040, lsl #48
-    mov     x11, #0x0404040404040404    // running sums of the bytes, times 4
-    mov     x4, x3                      // x4 = elements left
     cmp     x3, #64
-    b.lo    Lsmall
+    b.lo    Lsmall_entry
     adrp    x12, Lbit_shifts@PAGE
     ldr     q19, [x12, Lbit_shifts@PAGEOFF]
+    movi    v18.16b, #0                 // bitwise OR of mask bytes kept by Lsparse
     add     x4, x1, x3
     sub     x4, x4, #65                 // x4 = last mask position a sparse step can start at
     mov     x3, #0x8000000000000000
@@ -54,6 +47,8 @@ _compress_f32:
 Lsparse:                                // at least 65 elements left
     ldp     q0, q1, [x1]
     ldp     q2, q3, [x1, #32]
+    orr     v20.16b, v0.16b, v1.16b
+    orr     v21.16b, v2.16b, v3.16b
     ushl    v0.16b, v0.16b, v19.16b     // byte j becomes bit (j mod 8)
     ushl    v1.16b, v1.16b, v19.16b
     ushl    v2.16b, v2.16b, v19.16b
@@ -69,6 +64,8 @@ Lsparse:                                // at least 65 elements left
     fmov    w7, s1                      // number of selected elements
     cmp     w7, #6
     b.hi    Lsparse_more
+    orr     v18.16b, v18.16b, v20.16b
+    orr     v18.16b, v18.16b, v21.16b
     clz     x8, x6
     lsr     x12, x3, x8
     bic     x6, x6, x12
@@ -101,13 +98,20 @@ Lsparse_next:
     cmp     x1, x4
     b.ls    Lsparse
 Lrest:                                  // fewer than 65 elements left
+    fmov    x6, d18
+    mov     x7, v18.d[1]
+    orr     x6, x6, x7
+    tst     x6, #0xfefefefefefefefe
+    b.ne    Ldecline
     add     x12, x4, #65
     sub     x4, x12, x1                 // x4 = elements left
     cmp     x4, #64
-    b.ne    Lsmall
+    b.ne    Lsmall_from_rest
     // Exactly 64 left: sparse, with the rubbish reads kept inside x.
     ldp     q0, q1, [x1]
     ldp     q2, q3, [x1, #32]
+    orr     v20.16b, v0.16b, v1.16b
+    orr     v21.16b, v2.16b, v3.16b
     ushl    v0.16b, v0.16b, v19.16b     // byte j becomes bit (j mod 8)
     ushl    v1.16b, v1.16b, v19.16b
     ushl    v2.16b, v2.16b, v19.16b
@@ -122,7 +126,13 @@ Lrest:                                  // fewer than 65 elements left
     rbit    x6, x6                      // bit 63-j = mask byte j
     fmov    w7, s1                      // number of selected elements
     cmp     w7, #6
-    b.hi    Lsmall
+    b.hi    Lsmall_init
+    orr     v20.16b, v20.16b, v21.16b
+    fmov    x8, d20
+    mov     x12, v20.d[1]
+    orr     x8, x8, x12
+    tst     x8, #0xfefefefefefefefe
+    b.ne    Ldecline
     clz     x8, x6
     lsr     x12, x3, x8
     bic     x6, x6, x12
@@ -159,6 +169,8 @@ Lrest:                                  // fewer than 65 elements left
 Lsparse_more:                           // more than 6 selected in this 64
     cmp     w7, #12
     b.hi    Lsparse_fail
+    orr     v18.16b, v18.16b, v20.16b
+    orr     v18.16b, v18.16b, v21.16b
     clz     x8, x6
     lsr     x12, x3, x8
     bic     x6, x6, x12
@@ -213,14 +225,28 @@ Lsparse_more:                           // more than 6 selected in this 64
     stp     s4, s5, [x5, #40]
     b       Lsparse_next
 Lsparse_fail:
+    adrp    x9, Lshuffle@PAGE
+    add     x9, x9, Lshuffle@PAGEOFF
+    add     x13, x9, #16                // second half of each table entry
+    mov     x10, #0x0201
+    movk    x10, #0x0804, lsl #16
+    movk    x10, #0x2010, lsl #32
+    movk    x10, #0x8040, lsl #48
+    mov     x11, #0x0404040404040404    // running sums of the bytes, times 4
     mov     x14, #2
 Ldense:                                 // run x14 steps of 32; at least 32*x14 elements are left
     add     x17, x5, x14, lsl #4        // write pointer if one in eight is selected
 Ldense_loop:
-    ldp     x6, x15, [x1], #16          // sixteen mask bytes
+    ldp     x6, x15, [x1]               // thirty-two mask bytes
+    ldp     x8, x12, [x1, #16]
+    add     x1, x1, #32
+    orr     x7, x6, x15
+    orr     x16, x8, x12
+    orr     x7, x7, x16
+    tst     x7, #0xfefefefefefefefe
+    b.ne    Ldecline
     ldp     q0, q1, [x0]
     ldp     q4, q5, [x0, #32]
-    add     x0, x0, #64
     mul     x7, x6, x10                 // mask bits, reversed, in bits 56-63
     mul     x6, x6, x11                 // top byte = 4 * (count in these eight)
     mul     x16, x15, x10
@@ -241,14 +267,13 @@ Ldense_loop:
     add     x5, x5, x6
     stp     q6, q7, [x5]
     add     x5, x5, x15
-    ldp     x6, x15, [x1], #16          // sixteen mask bytes
-    ldp     q0, q1, [x0]
-    ldp     q4, q5, [x0, #32]
-    add     x0, x0, #64
-    mul     x7, x6, x10                 // mask bits, reversed, in bits 56-63
-    mul     x6, x6, x11                 // top byte = 4 * (count in these eight)
-    mul     x16, x15, x10
-    mul     x15, x15, x11
+    ldp     q0, q1, [x0, #64]
+    ldp     q4, q5, [x0, #96]
+    add     x0, x0, #128
+    mul     x7, x8, x10                 // mask bits, reversed, in bits 56-63
+    mul     x6, x8, x11                 // top byte = 4 * (count in these eight)
+    mul     x16, x12, x10
+    mul     x15, x12, x11
     lsr     x7, x7, #55                 // 2 * table index
     lsr     x16, x16, #55
     ldr     q2, [x9, x7, lsl #4]
@@ -278,11 +303,30 @@ Ldense_loop:
     cmp     x14, x12
     csel    x14, x14, x12, lo
     b       Ldense
-Lsmall:                                 // x4 = elements left, fewer than 65
+Lsmall_entry:
+    mov     x4, x3
+Lsmall_from_rest:
+    cmp     x4, #8
+    b.lo    Ltail_direct
+Lsmall_init:
+    adrp    x9, Lshuffle@PAGE
+    add     x9, x9, Lshuffle@PAGEOFF
+    add     x13, x9, #16                // second half of each table entry
+    // 0x8040201008040201: byte j of the mask word (0 or 1) lands on bit 63-j,
+    // and nothing lands on bit 55, so `lsr #55` gives twice the table index.
+    mov     x10, #0x0201
+    movk    x10, #0x0804, lsl #16
+    movk    x10, #0x2010, lsl #32
+    movk    x10, #0x8040, lsl #48
+    mov     x11, #0x0404040404040404    // running sums of the bytes, times 4
+Lsmall:                                 // x4 = elements left, 8 to 64
     subs    x4, x4, #16
     b.lo    Lblock8
 Lsmall_loop:
     ldp     x6, x15, [x1], #16          // sixteen mask bytes
+    orr     x12, x6, x15
+    tst     x12, #0xfefefefefefefefe
+    b.ne    Ldecline
     ldp     q0, q1, [x0]
     ldp     q4, q5, [x0, #32]
     add     x0, x0, #64
@@ -312,6 +356,8 @@ Lblock8:                                // x4 = (elements left) - 16, left < 16
     adds    x4, x4, #8
     b.lo    Ltail_setup                 // fewer than 8 left
     ldr     x6, [x1], #8                // eight mask bytes
+    tst     x6, #0xfefefefefefefefe
+    b.ne    Ldecline
     ldp     q0, q1, [x0], #32
     mul     x7, x6, x10                 // mask bits, reversed, in bits 56-63
     mul     x8, x6, x11                 // top byte = 4 * (count in these eight)
@@ -327,9 +373,13 @@ Lblock8:                                // x4 = (elements left) - 16, left < 16
 Ltail_setup:
     adds    x4, x4, #8                  // 0 to 7 elements left
     b.eq    Ldone
+Ltail_direct:
+    cbz     x4, Ldone
 Ltail:
     ldr     w7, [x0], #4
     ldrb    w6, [x1], #1
+    cmp     w6, #0
+    cset    x6, ne
     str     w7, [x5]
     add     x5, x5, x6, lsl #2
     subs    x4, x4, #1
@@ -337,6 +387,9 @@ Ltail:
 Ldone:
     sub     x0, x5, x2
     lsr     x0, x0, #2
+    ret
+Ldecline:
+    mov     x0, #-1
     ret
 
 .section __TEXT,__const
