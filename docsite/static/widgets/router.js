@@ -341,7 +341,7 @@ const STATEMENTS = [
           check("x and the output are contiguous: the step between elements is the element size", c.layoutOk),
           check("both bounds are scalars, not arrays", true),
           check(c.statement.extra.check, c.extra.ok),
-          check("the output is clear of x, or is x itself, which is clipped through a buffer of the binding's", true),
+          check("the output is clear of x, or is x itself (clipped directly on x86-64, or through a buffer on ARM64)", true),
         ] },
     ],
   },

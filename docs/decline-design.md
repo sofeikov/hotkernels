@@ -219,11 +219,22 @@ In this order, each a pull request of its own:
 3. **The binding, as each family passes.** Its read goes, `uv run delivery check` and `uv run delivery copies` pass, and `uv run delivery time` gives the figures from Python on both architectures.
 4. **The documents.** `docs/judge-design.md` (the spec format, the classes, the failure), `kernels/README.md`, `AGENTS.md` (the rule on caveats, the rule on one read, the keep rule for a change the domain requires), `docs/delivery-design.md` (the screens left in force), `docs/kernel-findings.md` ("What a caller must know" for each kernel), and the user-facing pages wherever a call is now served that was not.
 
-## Open questions
+## What changed in the building
 
-- **A float result by a one-element output or a reserved NaN.** The output is safe for every kernel; a reserved signalling NaN keeps the signature but a kernel that moves elements could return one. Proposed: the output.
-- **Should `run` time a declined class?** It would show what a decline costs: the kernel's partial pass. Proposed: a row in `run`'s report, not in `compare`.
-- **Should `report()` show declines apart from other calls passed to NumPy?** Today it does not tell a binding's decline from another. Proposed: no change for users; the profiling trail names it.
+Implemented across seven stacked pull requests for [issue 273](https://github.com/sofeikov/hotkernels/issues/273):
+
+1. **The judge.** Added `Declines`, `HK_KERNEL_DECLINED` (`SIZE_MAX`) in the generated C header and worker, `dirty_*` classes on every `bool` input, `alias` + `on=` on `Out`, and `NAN_PATTERNS` (payload, negative, signalling) enabled by default on every float input (opt-out via `nan_patterns=()` or a subset). The judge refuses `declines` combined with `InOut` or `alias`, and selftest covers clean declines, false declines, out-of-bounds writes before declining, and broken in-place outputs.
+2. **Spec–binding consistency (`delivery/copies.py`).** Added `check_specs()` so `uv run delivery copies` verifies `KernelInfo.declines` in `hooks.py` against `spec.declines` and verifies `HK_CLIP_F32_ALIAS` / `HK_CLIP_F64_ALIAS` against `Out(..., alias=..., on=...)` on each architecture.
+3. **`clip_f32` and `clip_f64` in place.** Both specs declare `Out("out", ..., alias="x", on=("x86_64",))`; both x86-64 kernels pass the `alias` cases unmodified. The x86-64 binding now runs them directly in place with no copy buffer and no 2 MB size limit; ARM64 keeps its 4 KB stack buffer copy.
+4. **`sum_f32` and `sum_f64` non-finite decline.** Both specs drop `_finite_sum`, move the sum to `Out("result", ..., capacity=1)` with `returns="usize"`, and declare `Declines` on non-finite sums; the binding checks `HK_KERNEL_DECLINED` instead of testing `isfinite`.
+5. **Mask kernels (`maskfill_*`, `where_*`, `cumsum_bool`, `any_rows_bool`, `compress_*`, `nonzero_*`).** `maskfill_f32`, `maskfill_f64`, `where_f32`, `where_f64`, `cumsum_bool`, `any_rows_bool`, `compress_u8` and `compress_i16` accept any non-zero byte as True on both architectures. `compress_f32`, `compress_f64`, `nonzero_bool`, `nonzero_from_bool` and `nonzero_2d_bool` declare `Declines` on mask bytes above 1 and check loaded mask words in-pass on ARM64 (x86-64 already accepts any non-zero byte). `hk_mask_is_clean` was deleted completely, `hk_mask_count_clean` became `hk_mask_count_nonzero` (counting non-zero bytes for allocation sizing only), and the mask-byte TOCTTOU window on `compress` and `nonzero` is gone.
+6. **`fmax`/`fmin`/`maximum`/`minimum` reduce and accumulate kernels.** All eight (`fmax_reduce_f64`, `fmax_reduce_f32`, `fmin_reduce_f64`, `fmin_reduce_f32`, `maximum_reduce_f64`, `minimum_reduce_f64`, `cumfmax_f64`, `cummax_f64`) drop their `nan_patterns` opt-out and declare `Declines` on signalling NaNs, with the six reductions writing to `Out("result", ..., capacity=1)` and all eight returning `size_t`. On ARM64, the six reductions use a hybrid of NEON top-halfword screening for small runs (`n <= 128` for `float64`, `n <= 256` for `float32`, avoiding the ~10 ns cost of two `mrs fpsr` instructions on short `reduceat` runs) and `FPSR.IOC` on entry/exit for larger runs and the two accumulate kernels (adding zero instructions to the main loops while preserving any pre-existing `FPSR.IOC`). On x86-64, `maximum_reduce_f64`, `minimum_reduce_f64` and `cummax_f64` check bit 51 in their existing NaN exit paths (zero loop overhead), and `fmax_reduce_*`, `fmin_reduce_*` and `cumfmax_f64` accumulate `~v & is_nan(v)` branch-free into `ymm15`. `hk_has_signalling_nan`, `has_signalling_nan_f32`, `check_ahead_f32` and the signalling-NaN branch of `check_ahead` were deleted; `fmax_accumulate_left_to_numpy` remains for negative zeros and mixed NaN patterns (waiting for issue 272) and for the 2-D row loops.
+
+### Open questions resolved
+
+- **Float result channel:** Adopted the one-element `Out("result", ..., capacity=1)` with `returns="usize"` for `sum_f32`, `sum_f64` and all six `reduceat` kernels.
+- **Timing a declined class in `run`:** Deferred; declined paths are verified by `judge check` and `delivery check` without adding a separate row to `run`.
+- **`report()` output:** Unchanged for users; a kernel decline is counted under calls left to NumPy and recorded in the profiling trail.
 
 ## Out of scope
 
