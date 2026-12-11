@@ -1,7 +1,8 @@
-// float sum_f32(const float *x, size_t n);
+// size_t sum_f32(const float *x, float *result, size_t n);
 //
-// x0 = x, x1 = n. Returns np.sum(x), NumPy's bits: the same additions in
-// NumPy's pairwise order (see spec.py), each one rounded once, with only the
+// x0 = x, x1 = result, x2 = n. Writes np.sum(x) to *result and returns 0 when
+// the sum is finite, or SIZE_MAX (-1) to decline when the sum is infinite or
+// NaN (docs/decline-design.md). Uses NumPy's pairwise order (see spec.py),
 // operands of an addition swapped.
 //
 // NumPy's tree in vectors of 8 elements. n = 8m + t. A leaf is at most 128
@@ -57,7 +58,8 @@
 .set LONG, 2400                 // non-zero when the array is beyond the L1
 .set SAVED, 2408                // groups in sequence: start and length of each after the first
 .set PART, 2456                 // and the sums of those before
-.set FRAME, 2480
+.set RESULT_PTR, 2480           // output pointer saved across the walk
+.set FRAME, 2496
 // From this many elements (128 KB, the first-level cache of a performance
 // core) the groups of eight read their leaves 64 bytes at a time.
 .set LONG_N, 32768
@@ -468,6 +470,8 @@
 .globl _sum_f32
 .p2align 2
 _sum_f32:
+    mov     x17, x1                     // result pointer (untouched in leaf/pair/small)
+    mov     x1, x2                      // n
     // 8..128 elements are one leaf, the commonest calls: straight in.
     sub     x2, x1, #8
     cmp     x2, #120
@@ -533,7 +537,7 @@ Lf_sum:
     b.ne    Lf_tail
     movi    d1, #0
     fadd    s0, s0, s1
-    ret
+    b       Lret
 Lf_tail:
     ldr     s1, [x0], #4
     fadd    s0, s0, s1
@@ -541,7 +545,7 @@ Lf_tail:
     b.ne    Lf_tail
     movi    d1, #0
     fadd    s0, s0, s1
-    ret
+    b       Lret
 
 Lnot_leaf:
     cmp     x1, #8
@@ -554,6 +558,7 @@ Lnot_leaf:
     tst     x1, #63
     b.ne    Lbig
     sub     sp, sp, #FRAME
+    str     x17, [sp, #RESULT_PTR]
     str     xzr, [sp, #LONG]
     mov     x4, #0                      // no node stack: Lpush returns
     mov     x6, x0
@@ -571,18 +576,17 @@ Lnot_eight:
     PAIR
     movi    d1, #0
     fadd    s0, s0, s1
-    ret
+    b       Lret
 
 Lsmall:
     movi    d0, #0
-    cbz     x1, 6f
+    cbz     x1, Lret
 5:
     ldr     s1, [x0], #4
     fadd    s0, s0, s1
     subs    x1, x1, #1
     b.ne    5b
-6:
-    ret
+    b       Lret
 
 Lbig:
     and     x2, x1, #7                  // tail elements of the last leaf
@@ -590,6 +594,7 @@ Lbig:
     mov     x6, x0                      // p: start of the node
     add     x3, x0, x7, lsl #5          // end of the whole vectors
     sub     sp, sp, #FRAME
+    str     x17, [sp, #RESULT_PTR]
     add     x5, sp, #SUMS               // stack of sums, next free entry
     add     x4, sp, #NODES
     mov     x9, x4
@@ -792,11 +797,19 @@ Locto2:     // 136..256 vectors: two groups of eight, one after the other
 Ldone_alone:
     movi    d1, #0
     fadd    s0, s0, s1
+    ldr     x17, [sp, #RESULT_PTR]
     add     sp, sp, #FRAME
-    ret
+    b       Lret
 Ldone:
     ldr     s0, [x5, #-4]
     movi    d1, #0
     fadd    s0, s0, s1
+    ldr     x17, [sp, #RESULT_PTR]
     add     sp, sp, #FRAME
+Lret:
+    str     s0, [x17]
+    fmov    w1, s0
+    ubfx    w1, w1, #23, #8
+    cmp     w1, #255
+    csetm   x0, eq
     ret

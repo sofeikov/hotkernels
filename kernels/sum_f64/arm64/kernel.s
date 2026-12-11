@@ -1,7 +1,8 @@
-// double sum_f64(const double *x, size_t n);
+// size_t sum_f64(const double *x, double *result, size_t n);
 //
-// x0 = x, x1 = n. Returns np.sum(x), NumPy's bits: the same additions in
-// NumPy's pairwise order (see spec.py), each one rounded once, with only the
+// x0 = x, x1 = result, x2 = n. Writes np.sum(x) to *result and returns 0 when
+// the sum is finite, or SIZE_MAX (-1) to decline when the sum is infinite or
+// NaN (docs/decline-design.md). Uses NumPy's pairwise order (see spec.py),
 // operands of an addition swapped. sum_f32's kernel is the same design at
 // half the width, and its header has the proofs.
 //
@@ -56,7 +57,8 @@
 .set SUMS, 96                   // stack of sums, 8 bytes each
 .set NODES, 608                 // node stack, 16 bytes a node
 .set SAVED, 2656                // two words kept across a QUAD4
-.set FRAME, 2672
+.set RESULT_PTR, 2672           // output pointer saved across the walk
+.set FRAME, 2688
 // Above this many elements (128 KB, the first-level cache of a performance
 // core) a node's leaves are summed one after another.
 .set LONG_N, 16384
@@ -473,6 +475,8 @@
 .globl _sum_f64
 .p2align 2
 _sum_f64:
+    mov     x17, x1                     // result pointer (untouched in leaf/small)
+    mov     x1, x2                      // n
     // 8..128 elements are one leaf, the commonest calls: straight in.
     sub     x2, x1, #8
     cmp     x2, #120
@@ -586,7 +590,7 @@ Lf_sum:
     b.ne    Lf_tail
     movi    d1, #0
     fadd    d0, d0, d1
-    ret
+    b       Lret
 Lf_tail:
     ldr     d1, [x0], #8
     fadd    d0, d0, d1
@@ -594,7 +598,7 @@ Lf_tail:
     b.ne    Lf_tail
     movi    d1, #0
     fadd    d0, d0, d1
-    ret
+    b       Lret
 
 Lnot_leaf:
     cmp     x1, #8
@@ -602,14 +606,13 @@ Lnot_leaf:
 
 Lsmall:
     movi    d0, #0
-    cbz     x1, 6f
+    cbz     x1, Lret
 5:
     ldr     d1, [x0], #8
     fadd    d0, d0, d1
     subs    x1, x1, #1
     b.ne    5b
-6:
-    ret
+    b       Lret
 
 Lbig:
     and     x2, x1, #7                  // tail elements of the last leaf
@@ -617,6 +620,7 @@ Lbig:
     mov     x6, x0                      // p: start of the node
     add     x3, x0, x7, lsl #6          // end of the whole vectors
     sub     sp, sp, #FRAME
+    str     x17, [sp, #RESULT_PTR]
     add     x5, sp, #SUMS               // stack of sums, next free entry
     add     x4, sp, #NODES              // node stack, next free entry
     mov     x9, x4                      // node stack, bottom
@@ -961,5 +965,12 @@ Ldone:
     ldr     d0, [x5, #-8]
     movi    d1, #0
     fadd    d0, d0, d1
+    ldr     x17, [sp, #RESULT_PTR]
     add     sp, sp, #FRAME
+Lret:
+    str     d0, [x17]
+    fmov    x1, d0
+    ubfx    x1, x1, #52, #11
+    cmp     x1, #2047
+    csetm   x0, eq
     ret

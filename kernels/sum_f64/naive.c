@@ -45,6 +45,13 @@ static double pairwise(const double *x, size_t n) {
     return pairwise(x, half) + pairwise(x + half, n - half);
 }
 
-double sum_f64(const double *x, size_t n) {
-    return 0.0 + pairwise(x, n);
+#include <string.h>
+
+size_t sum_f64(const double *x, double *result, size_t n) {
+    double s = 0.0 + pairwise(x, n);
+    *result = s;
+    uint64_t bits;
+    memcpy(&bits, &s, sizeof(bits));
+    if (((bits >> 52) & 0x7FFu) == 0x7FFu) return HK_KERNEL_DECLINED;
+    return 0;
 }

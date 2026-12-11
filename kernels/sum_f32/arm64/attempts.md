@@ -201,3 +201,10 @@ All runs on an Apple M1 Pro (performance core), macOS, native. **Every judge com
 ## Recorded on a quiet machine
 
 `uv run judge run sum_f32 --unlocked --record` on 20 November 2026, load average 1.5, nothing else running: 2.11x [2.10 – 2.11] over the naive C and 18.7x over NumPy. Over the C: 2.75x at 16, 2.55x at 64, 2.44x at 256, 2.84x to 2.97x from 1,024 to 16,384, 1.64x from 65,536 to 1,048,576, 1.51x at 4,194,304, 1.32x at 16,777,216. The figures in the entries above were taken at load averages of 3 to 24 and are indicative.
+
+## 25. Move the non-finite decline into the kernel (issue 273)
+
+- **Idea:** domain change (`docs/decline-design.md`): take `Out("result", "f32", capacity=1)` and return `usize` (`0` when finite, `SIZE_MAX` when infinite or NaN), replacing the binding's post-call `isfinite` check and removing `prepare=_finite_sum` from `spec.py`.
+- **check:** pass (29,817 cases)
+- **Kept:** yes
+- **Notes:** one 4-instruction exponent check at `Lret` (zero inner-loop changes).

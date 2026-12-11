@@ -999,7 +999,9 @@ PyObject *hk_try_clip(PyObject *array, PyObject *lo, PyObject *hi, PyObject *out
 
 // Sentinel returned by a declining kernel (all ones in its integer result
 // register) to hand a call back to NumPy (docs/decline-design.md).
+#ifndef HK_KERNEL_DECLINED
 #define HK_KERNEL_DECLINED SIZE_MAX
+#endif
 
 // Per-architecture spec capabilities mirrored into the binding, checked
 // against kernels/*/spec.py by `uv run delivery copies`.

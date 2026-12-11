@@ -401,13 +401,14 @@ static HK_NOINLINE PyObject *try_sum_bool(PyArrayObject *mask) {
 static HK_NOINLINE PyObject *try_sum_f32(PyArrayObject *a) {
     const npy_intp n = PyArray_SIZE(a);
     float total;
+    size_t status;
     {
         HK_BEGIN_NOGIL(n)
-        total = sum_f32(PyArray_DATA(a), (size_t)n);
+        status = sum_f32(PyArray_DATA(a), &total, (size_t)n);
         HK_END_NOGIL
     }
     hk_clear_reported_float_flags();
-    if (!isfinite(total)) HK_DECLINE(NULL);
+    if (status == HK_KERNEL_DECLINED) HK_DECLINE(NULL);
     PyObject *result = hk_scalar(NPY_FLOAT, &total);
     if (result != NULL) hk_take(HK_SUM_F32);
     return result;
@@ -417,13 +418,14 @@ static HK_NOINLINE PyObject *try_sum_f32(PyArrayObject *a) {
 static HK_NOINLINE PyObject *try_sum_f64(PyArrayObject *a) {
     const npy_intp n = PyArray_SIZE(a);
     double total;
+    size_t status;
     {
         HK_BEGIN_NOGIL(n)
-        total = sum_f64(PyArray_DATA(a), (size_t)n);
+        status = sum_f64(PyArray_DATA(a), &total, (size_t)n);
         HK_END_NOGIL
     }
     hk_clear_reported_float_flags();
-    if (!isfinite(total)) HK_DECLINE(NULL);
+    if (status == HK_KERNEL_DECLINED) HK_DECLINE(NULL);
     PyObject *result = hk_scalar(NPY_DOUBLE, &total);
     if (result != NULL) hk_take(HK_SUM_F64);
     return result;
@@ -4143,13 +4145,14 @@ static HK_NOINLINE PyObject *mean_of(PyArrayObject *a) {
     const npy_intp n = PyArray_SIZE(a);
     if (n < 1) HK_DECLINE(NULL);
     double total;
+    size_t status;
     {
         HK_BEGIN_NOGIL(n)
-        total = sum_f64(PyArray_DATA(a), (size_t)n);
+        status = sum_f64(PyArray_DATA(a), &total, (size_t)n);
         HK_END_NOGIL
     }
     hk_clear_reported_float_flags();
-    if (!isfinite(total)) HK_DECLINE(NULL);
+    if (status == HK_KERNEL_DECLINED) HK_DECLINE(NULL);
     double mean = total / (double)n;
     if (total != 0.0 && fabs(mean) < DBL_MIN) HK_DECLINE(NULL);
     // The division may have raised the precision flag, which NumPy leaves

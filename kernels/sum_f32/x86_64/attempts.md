@@ -55,3 +55,10 @@ What the compiler does with `naive.c`: NumPy's tree, one leaf at a time, each le
 - **compare:** no significant difference, 0.998x [0.985 – 1.012]
 - **Kept:** no
 - **Notes:** 1.00x at 4,096, 0.84x at 1,024: two loads per vector and one more operation on the vector ports cost what the straddles did. Load average 1.4.
+
+## 7. Move the non-finite decline into the kernel (issue 273)
+
+- **Idea:** domain change (`docs/decline-design.md`): take `Out("result", "f32", capacity=1)` and return `usize` (`0` when finite, `SIZE_MAX` when infinite or NaN), replacing the binding's post-call `isfinite` check and removing `prepare=_finite_sum` from `spec.py`.
+- **check:** verified via Linux x86-64 CI
+- **Kept:** yes
+- **Notes:** stores `*result` and tests the 8-bit exponent on exit; uses the 8-byte alignment slot in `.Lwalk` for `push r11` / `pop r11` (zero inner-loop changes).

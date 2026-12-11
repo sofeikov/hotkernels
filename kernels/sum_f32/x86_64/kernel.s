@@ -116,6 +116,8 @@
 .type sum_f32, @function
 .p2align 4
 sum_f32:
+    mov     r11, rsi                    # result pointer (untouched in small/leaf)
+    mov     rsi, rdx                    # n
     cmp     rsi, 8
     jb      .Lsmall
     cmp     rsi, 128
@@ -129,12 +131,28 @@ sum_f32:
     TAIL    rdx, rsi
     vxorps  xmm1, xmm1, xmm1
     vaddss  xmm0, xmm0, xmm1
+    vmovss  dword ptr [r11], xmm0
+    vmovd   eax, xmm0
+    shr     eax, 23
+    and     eax, 0xff
+    cmp     eax, 0xff
+    sete    al
+    movzx   eax, al
+    neg     rax
     vzeroupper
     ret
 
 .Lsmall:
     vxorps  xmm0, xmm0, xmm0
     TAIL    rdi, rsi
+    vmovss  dword ptr [r11], xmm0
+    vmovd   eax, xmm0
+    shr     eax, 23
+    and     eax, 0xff
+    cmp     eax, 0xff
+    sete    al
+    movzx   eax, al
+    neg     rax
     ret
 
 .Lwalk:
@@ -147,7 +165,7 @@ sum_f32:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 8              # rsp was 8 mod 16 at entry: now 0 mod 16
+    push    r11                 # result pointer; also keeps rsp 0 mod 16
     mov     r15, rsp
     mov     rbx, rdi
     mov     rbp, rsi
@@ -225,13 +243,21 @@ sum_f32:
 .Ldone:
     vxorps  xmm1, xmm1, xmm1
     vaddss  xmm0, xmm0, xmm1
-    add     rsp, 8
+    pop     r11
     pop     r15
     pop     r14
     pop     r13
     pop     r12
     pop     rbp
     pop     rbx
+    vmovss  dword ptr [r11], xmm0
+    vmovd   eax, xmm0
+    shr     eax, 23
+    and     eax, 0xff
+    cmp     eax, 0xff
+    sete    al
+    movzx   eax, al
+    neg     rax
     vzeroupper
     ret
 
