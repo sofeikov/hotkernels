@@ -167,4 +167,18 @@ Measured on the Apple M1 Pro with `uv run delivery time --only compress` / `--on
 | `x[mask]`, int32, half selected | 137 µs | 127.0 µs | **92.7%** | 88% (143 µs) |
 | `np.nonzero(mask)`, half selected | 153 µs | 141.4 µs | **92.4%** | 95% (153 µs) |
 
-The C binding code is shared with x86-64; native x86-64 verification and timings remain tracked in [issue 483](https://github.com/sofeikov/hotkernels/issues/483).
+Measured on the Intel Core i5-14600KF pinned to P-core 0 (`taskset -c 0`, load average 1.3–1.4, 1,048,576 elements, [issue 483](https://github.com/sofeikov/hotkernels/issues/483)):
+
+| Statement | From Python | Kernel alone (judge) | Share by time | Before ([x86-64](#x86-64)) |
+|---|---|---|---|---|
+| `x[mask]`, uint8, few selected | 44.0 µs (20.1x) | 43.1 µs | **98.0%** | 81% (52.8 µs) |
+| `x[mask]`, int32 (`compress_f32`), few selected | 78.4 µs (11.0x) | 74.2 µs | **94.6%** | 87% (80.9 µs) |
+| `x[mask]`, int16, few selected | 55.3 µs (15.7x) | 52.0 µs | **94.0%** | 90% (61.4 µs) |
+| `x[mask]`, float64, few selected | 121 µs (7.16x) | 111.4 µs | **92.1%** | 89% (112 µs) |
+| `np.nonzero(mask)`, few selected | 44.4 µs (16.3x) | 36.3 µs | **81.8%** | 77% (48.0 µs) |
+| `x[mask]`, uint8, half selected | 54.5 µs (68.3x) | 45.6 µs | **83.7%** | 81% (55.5 µs) |
+| `x[mask]`, float32, half selected | 122 µs (29.5x) | 110.8 µs | **90.8%** | 91% (122 µs) |
+| `x[mask]`, float64, half selected | 215 µs (16.5x) | 211.0 µs | **98.1%** | 93% (215 µs) |
+| `np.nonzero(mask)`, half selected | 154 µs (2.83x) | 141.2 µs | **91.7%** | 92% (155 µs) |
+
+Every sparse `x[mask]` statement on both architectures is now at 92%–98% of the kernel's judge speed, and sparse `np.nonzero(mask)` reaches 88.8% on ARM64 and 81.8% on x86-64 (the ~84% C ceiling predicted above, where the remaining difference is copying 420 KB of int64 indices out of the buffer), with zero regression on half-selected calls. Both [issue 482](https://github.com/sofeikov/hotkernels/issues/482) and [issue 483](https://github.com/sofeikov/hotkernels/issues/483) are closed.
