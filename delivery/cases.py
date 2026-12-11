@@ -3421,7 +3421,7 @@ def maskfill_cases() -> Iterator[Case]:
                     for byte in BAD_MASK_BYTES:
                         yield Case("maskfill", f"{spelling} with v={fill} {dtype} n={n} mask bytes are {byte}",
                                    partial(_x_and_mask, dtype, n, CONTIGUOUS, partial(_bad_mask, n, byte)),
-                                   partial(function, fill), None)
+                                   partial(function, fill), takes)
                     short = partial(values, "bool", n - 1, arg="mask")
                     yield Case("maskfill", f"{spelling} with v={fill} {dtype} n={n} mask one short",
                                partial(_x_and_mask, dtype, n, CONTIGUOUS, short), partial(function, fill), None)

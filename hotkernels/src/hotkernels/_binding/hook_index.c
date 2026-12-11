@@ -570,7 +570,6 @@ HK_NOINLINE bool hk_try_maskfill(PyObject *array, PyObject *selector, PyObject *
     if (n != PyArray_SIZE(mask) || !PyArray_ISWRITEABLE(x)) HK_DECLINE(false);
     // A boolean view of x's own memory would be read while it is written.
     if (!hk_disjoint(PyArray_DATA(x), (size_t)n * element, PyArray_DATA(mask), (size_t)n)) HK_DECLINE(false);
-    if (!hk_mask_is_clean(PyArray_DATA(mask), (size_t)n)) HK_DECLINE(false);
 #if defined(__x86_64__)
     HK_BEGIN_NOGIL(n)
 #endif

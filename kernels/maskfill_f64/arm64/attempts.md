@@ -117,6 +117,38 @@ loop (and NumPy) only store to selected elements.
 - **Kept:** no
 - **Notes:** none.
 
+## 14. Dirty mask bytes (domain change, issue 273): branch on `(x4 | x5) & 0xfe..fe` to blend loop
+
+- **Idea:** accept any non-zero mask byte (2..255) as True. Check `(x4 | x5) & 0xfefefefefefefefe` in `Lfound` and `Lloop`, switching to a NEON `BLEND`-only loop `Ldirty` when a dirty byte is seen.
+- **check:** pass (103,706 cases including `dirty_*`)
+- **compare:** significantly slower, 0.974x [0.971 – 0.977] (half_selected 1.00x n.s., few_selected 0.95x [0.94 – 0.95]: 0.89x–0.91x from 256 to 16,384).
+- **Kept:** no
+- **Notes:** adding `orr` + `tst` + `b.ne` to the 18-instruction `Lloop` added 2 integer uops per block to an integer-issue-saturated loop.
+
+## 15. Fold dirty-byte check into `tst ((w - 1) | 0xfe..fe), w`
+
+- **Idea:** avoid an extra branch in `Lloop` by ORing `0xfefefefefefefefe` into `x6` (`w - 1`) before `tst x6, w; b.ne Ldense`, and checking for dirty bytes at `Ldense`. Also tested combining both halves into one `cbnz`.
+- **check:** pass (103,706 cases)
+- **compare:** significantly slower: 0.976x [0.970 – 0.982] with two `tst+b.ne`; 0.959x [0.957 – 0.961] with single `cbnz`.
+- **Kept:** no
+- **Notes:** still +2 integer uops per block in `Lloop` (14 vs 12); `cbnz` also lost macro-fusion of `tst + b.ne`.
+
+## 16. Chunked NEON validation ahead of unmodified `Lloop`
+
+- **Idea:** validate 256-byte chunks on the idle NEON pipes (`ldp q` + `orr` + `umaxv` + `fmov` + `cmp #1`) so `Lloop` stays unchanged.
+- **check:** pass (103,706 cases)
+- **compare:** significantly slower, 0.965x [0.962 – 0.969] (few_selected 0.93x: 0.81x–0.90x from 64 to 16,384).
+- **Kept:** no
+- **Notes:** reading the mask a second time in L1 plus the chunk overhead cost roughly the same 30 ns at 4,096 as +2 integer uops in `Lloop`, and hurt small sizes (64, 256).
+
+## 17. Accept any non-zero byte directly via `bic #7` on `clz` and `rbit+clz`, unroll `Lloop` by 2, specialize `Ldense_hi`/`Ldense_lo`
+
+- **Idea:** for any 64-bit word with at most one set bit at byte `k` bit `b` (covering every power-of-two byte 1, 2, 4, ..., 128), `clz(w) & ~7 = 56 - 8k` regardless of `b`, so `x0 - (clz(w) & ~7) + 56` is the exact element address with zero dirty-byte branches. A byte with two bits set (or two single-bit bytes) passes the `<= 2 bits` test in `Ldense`, where `clz & ~7` and `rbit + clz & ~7` hit the highest and lowest non-zero byte; 3+ bits fall through to `Lblend` (`cmtst`), which already handles any non-zero byte. Unrolled `Lloop` by 2 (`Lloop2`, `.p2align 5`) and split `Ldense` into `Ldense_hi` (first half already passed with <= 1 bit, `x10`/`x8` already updated, `x6 = x5 - 1`) and `Ldense_lo` (`x4 != 0`, `x10` already updated, `x6 = x4 - 1`).
+- **check:** pass (103,706 cases)
+- **compare:** significantly faster, 1.007x [1.003 – 1.011] (half_selected 1.00x [1.00 – 1.01] n.s.; few_selected 1.01x [1.01 – 1.02]: 1.01x at 1,024, 1.02x at 4,096, 1.05x at 262,144, 1.11x at 1,048,576).
+- **Kept:** yes
+- **Notes:** no dirty-byte branch anywhere in the kernel, and faster than the 0/1-only baseline.
+
 ## Not tried, and why
 
 - **Wider or fewer stores in the blend.** The blend is at the core's limit of about three memory operations per cycle (attempt 6); NEON has no store wider than 16 bytes, and attempt 4 showed loop overhead is not the limit.

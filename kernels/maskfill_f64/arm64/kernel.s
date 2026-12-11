@@ -1,24 +1,26 @@
 // void maskfill_f64(double *x, const bool *mask, size_t n, double value);
-// x0 = x (in place), x1 = mask (bytes, each exactly 0 or 1), x2 = n, d0 = value.
+// x0 = x (in place), x1 = mask (any non-zero byte is True), x2 = n, d0 = value.
 //
 // Works in blocks of 16 elements. The 16 mask bytes of a block are read as two
 // 64-bit words, one per half, and the block is handled in one of three ways.
 //
-// Sparse (at most one selected element in each half; Ltest). A word w of 0/1
-// bytes with at most one byte set satisfies w & (w - 1) == 0, and clz gives
-// the position of that byte. Each half does exactly one 8-byte store of
-// value: to its selected element, or, when it has none, to the element that
-// half selected most recently (which already holds value). Nothing is loaded
-// from x, no unselected element is written, and there is no branch per
-// element.
+// Sparse (at most one set bit in each half; Lloop2/Ltest1). A word w with at
+// most one bit set satisfies w & (w - 1) == 0, and clz(w) & ~7 gives 56 - 8k
+// for the byte k holding that bit, regardless of which bit (1, 2, ..., 128) is
+// set. Each half does one 8-byte store of value: to its selected element, or,
+// when it has none, to the element that half selected most recently (which
+// already holds value). Nothing is loaded from x, no unselected element is
+// written, and there is no branch per element.
 //
-// Two per half (at most two selected in each half; Ldense). The same with two
-// stores per half, to its highest and its lowest selected element.
+// Two bits per half (at most two set bits in each half; Ldense). The same with
+// two stores per half, to the bytes of its highest (clz & ~7) and lowest
+// (rbit + clz & ~7) set bits; a single byte with two bits set stores to that
+// element twice.
 //
-// Blend (anything else; BLEND). The mask bytes are turned into 0x00/0xFF
-// bytes, each pair of bytes is spread over a vector of two 64-bit lanes with
-// tbl, and bsl selects between the broadcast value and the loaded data.
-// Unselected elements are stored back with their own bits.
+// Blend (three or more set bits in a half; BLEND). The mask bytes are turned
+// into 0x00/0xFF bytes with cmtst, each pair of bytes is spread over a vector
+// of two 64-bit lanes with tbl, and bsl selects between the broadcast value
+// and the loaded data. Unselected elements are stored back with their own bits.
 //
 // The first block is always blended. After that every block is tested, until
 // three blocks in a row have failed the sparse test (the first block counts
@@ -123,49 +125,102 @@ Ltail:
     b       Lscan
 
 Lfound:
-    // Start the two address chains (see Ltest) from this block, which has a
-    // selected element. Each half's chain is given the other half's element;
-    // if that half is empty the value is wrong, but then this half is not
-    // empty and Ltest replaces it before it is used.
+    // Start the two address chains from this block, which has a selected
+    // element. Each half's chain is given the other half's highest selected
+    // element (clz & ~7 = 56 - 8k for any non-zero byte k); if that half is
+    // empty the value is wrong, but then this half is not empty and Ltest1
+    // replaces it before it is used.
     clz     x6, x5
+    bic     x6, x6, #7
     sub     x10, x0, x6
     add     x10, x10, #64           // second half's element, for the first half
     clz     x7, x4
+    bic     x7, x7, #7
     sub     x8, x0, x7
     sub     x8, x8, #64             // first half's element, for the second half
-    b       Ltest
+    b       Ltest1
 
-Lloop:
+.p2align 5
+Lloop2:
+    // Two blocks of 16 elements per iteration. On entry x3 = (remaining
+    // elements from block 1 onwards) - 32 >= 0, so both blocks are full.
+    // For a word w with at most one bit set, at byte k bit b:
+    // clz(w) & ~7 = 56 - 8k regardless of b, so any power-of-two byte (1, 2,
+    // 4, ..., 128) maps to the exact element address x0 - (56 - 8k) + 56.
+    // A byte with two or more bits set fails w & (w - 1) == 0 and goes to
+    // Ldense_lo or Ldense_hi.
     ldp     x4, x5, [x1], #16
-Ltest:
-    // For a word w of 0/1 bytes with one byte set, at byte k: clz(w) = 63 - 8k,
-    // so x0 - clz(w) is the address of element k minus 63 (first half) or
-    // minus 127 (second half). x10 and x8 hold that for the element each half
-    // selected most recently, in the same biased form. subs leaves the carry
-    // set exactly when w != 0, and w & (w - 1) is non-zero when more than one
-    // byte is set.
     subs    x6, x4, #1
     clz     x7, x4
+    bic     x7, x7, #7
     sub     x7, x0, x7
-    csel    x10, x7, x10, hs        // first half: its element, or the previous one
+    csel    x10, x7, x10, hs        // block 1, first half
     tst     x6, x4
-    b.ne    Ldense
+    b.ne    Ldense_lo_b1
     subs    x6, x5, #1
     clz     x7, x5
+    bic     x7, x7, #7
     sub     x7, x0, x7
-    csel    x8, x7, x8, hs          // second half likewise
+    csel    x8, x7, x8, hs          // block 1, second half
     tst     x6, x5
-    b.ne    Ldense
-    stur    d0, [x10, #63]
-    stur    d0, [x8, #127]
+    b.ne    Ldense_hi_b1
+    str     d0, [x10, #56]
+    str     d0, [x8, #120]
     add     x0, x0, #128
-    subs    x3, x3, #16
-    b.hs    Lloop
+    ldp     x4, x5, [x1], #16
+    subs    x6, x4, #1
+    clz     x7, x4
+    bic     x7, x7, #7
+    sub     x7, x0, x7
+    csel    x10, x7, x10, hs        // block 2, first half
+    tst     x6, x4
+    b.ne    Ldense_lo
+    subs    x6, x5, #1
+    clz     x7, x5
+    bic     x7, x7, #7
+    sub     x7, x0, x7
+    csel    x8, x7, x8, hs          // block 2, second half
+    tst     x6, x5
+    b.ne    Ldense_hi
+    str     d0, [x10, #56]
+    str     d0, [x8, #120]
+    add     x0, x0, #128
+    subs    x3, x3, #32
+    b.hs    Lloop2
+    adds    x3, x3, #16
+    b.mi    Ltail
+
+Lloop1:
+    ldp     x4, x5, [x1], #16
+Ltest1:
+    subs    x6, x4, #1
+    clz     x7, x4
+    bic     x7, x7, #7
+    sub     x7, x0, x7
+    csel    x10, x7, x10, hs
+    tst     x6, x4
+    b.ne    Ldense_lo
+    subs    x6, x5, #1
+    clz     x7, x5
+    bic     x7, x7, #7
+    sub     x7, x0, x7
+    csel    x8, x7, x8, hs
+    tst     x6, x5
+    b.ne    Ldense_hi
+    str     d0, [x10, #56]
+    str     d0, [x8, #120]
+    add     x0, x0, #128
+    subs    x3, x3, #32
+    b.hs    Lloop2
+    adds    x3, x3, #16
+    b.pl    Lloop1
     b       Ltail
 
-Ldense:
-    // More than one selected in a half. x17 counts how many such blocks came
-    // directly before this one (blocks of a run included).
+Ldense_hi_b1:
+    add     x3, x3, #16             // restore (elements from block 1) - 16
+Ldense_hi:
+    // First half (x4) already passed (<= 1 bit) and x10 is updated; second
+    // half (x5) has >= 2 bits, x8 is already updated, and x6 = x5 - 1.
     sub     x7, x1, #16             // this block's mask bytes
     cmp     x7, x15
     csinc   x17, xzr, x17, ne
@@ -173,11 +228,35 @@ Ldense:
     cmp     x17, #2
     b.hs    Lgrow                   // third in a row: start a run
     mov     x16, #1                 // that run will be four blocks
-    // If neither half has more than two selected (w with its lowest set bit
-    // cleared has at most one bit left), store to the highest and the lowest
-    // selected element of each half: four stores, still without loading x.
-    // An empty half repeats its previous store.
-    sub     x6, x4, #1
+    and     x6, x6, x5
+    sub     x7, x6, #1
+    tst     x7, x6
+    b.ne    Lblend
+    str     d0, [x10, #56]          // first half (<= 1 bit)
+    str     d0, [x8, #120]          // second half, highest
+    rbit    x6, x5
+    clz     x6, x6
+    bic     x6, x6, #7
+    add     x6, x0, x6
+    str     d0, [x6, #64]           // second half, lowest (x5 != 0)
+    add     x0, x0, #128
+    subs    x3, x3, #32
+    b.hs    Lloop2
+    adds    x3, x3, #16
+    b.pl    Lloop1
+    b       Ltail
+
+Ldense_lo_b1:
+    add     x3, x3, #16             // restore (elements from block 1) - 16
+Ldense_lo:
+    // First half (x4) has >= 2 bits, x10 is already updated, and x6 = x4 - 1.
+    sub     x7, x1, #16             // this block's mask bytes
+    cmp     x7, x15
+    csinc   x17, xzr, x17, ne
+    mov     x15, x1
+    cmp     x17, #2
+    b.hs    Lgrow                   // third in a row: start a run
+    mov     x16, #1                 // that run will be four blocks
     and     x6, x6, x4
     sub     x7, x6, #1
     tst     x7, x6
@@ -187,31 +266,30 @@ Ldense:
     sub     x7, x6, #1
     tst     x7, x6
     b.ne    Lblend
-    clz     x6, x4
-    sub     x6, x0, x6
-    cmp     x4, #0
-    csel    x10, x6, x10, ne
-    stur    d0, [x10, #63]          // first half, highest
+    str     d0, [x10, #56]          // first half, highest (x10 already updated)
     rbit    x6, x4
-    clz     x6, x6                  // 8 * index of the lowest set byte
+    clz     x6, x6
+    bic     x6, x6, #7              // 8 * index of the lowest non-zero byte
     add     x6, x0, x6
-    add     x7, x10, #63
-    csel    x6, x6, x7, ne
-    str     d0, [x6]                // first half, lowest
+    str     d0, [x6]                // first half, lowest (x4 != 0)
     clz     x6, x5
+    bic     x6, x6, #7
     sub     x6, x0, x6
     cmp     x5, #0
     csel    x8, x6, x8, ne
-    stur    d0, [x8, #127]          // second half, highest
+    str     d0, [x8, #120]          // second half, highest
     rbit    x6, x5
     clz     x6, x6
+    bic     x6, x6, #7
     add     x6, x0, x6
-    add     x7, x8, #63
+    add     x7, x8, #56
     csel    x6, x6, x7, ne
     str     d0, [x6, #64]           // second half, lowest
     add     x0, x0, #128
-    subs    x3, x3, #16
-    b.hs    Lloop
+    subs    x3, x3, #32
+    b.hs    Lloop2
+    adds    x3, x3, #16
+    b.pl    Lloop1
     b       Ltail
 
 Lblend:
@@ -220,8 +298,10 @@ Lblend:
     ldur    q1, [x1, #-16]
     BLEND
     add     x0, x0, #128
-    subs    x3, x3, #16
-    b.hs    Lloop
+    subs    x3, x3, #32
+    b.hs    Lloop2
+    adds    x3, x3, #16
+    b.pl    Lloop1
     b       Ltail
 
 Lgrow:

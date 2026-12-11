@@ -1,14 +1,12 @@
 """Masked assignment of a scalar: `x[mask] = VALUE`, in place.
 
-Every mask byte is 0 or 1. NumPy takes any non-zero byte of a boolean array
-as True; a caller that may hold other bytes checks for them before the call,
-and the binding sends such a mask to NumPy.
+Any non-zero mask byte is True, matching NumPy.
 
 The judge checks the values in SCALAR_SETS as well as the default one, and a
 few it draws at random on every run (`draw_scalars`), and times the default.
 
 The elements the mask leaves keep their bits. The judge holds it to that with
-NaNs of a payload, negative NaNs and signalling NaNs in `x` (`nan_patterns`).
+NaNs of a payload, negative NaNs and signalling NaNs in `x`.
 """
 import numpy as np
 

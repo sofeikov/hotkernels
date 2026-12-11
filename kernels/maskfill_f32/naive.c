@@ -5,10 +5,13 @@
 // to one byte. The machine code is the same on ARM64 and x86-64.
 typedef float any_f32 __attribute__((aligned(1)));
 
-// Writes value to x[i] wherever mask[i] is true. Other elements are left as they are.
+// Writes value to x[i] wherever mask[i] is non-zero. Other elements are left as they are.
+// Read mask as unsigned bytes: a NumPy boolean array can hold bytes above 1,
+// which C leaves undefined to read through `const bool *`.
 void maskfill_f32(float *x, const bool *mask, size_t n, float value) {
     any_f32 *xs = (any_f32 *)x;
+    const unsigned char *bytes = (const unsigned char *)mask;
     for (size_t i = 0; i < n; i++) {
-        if (mask[i]) xs[i] = value;
+        if (bytes[i]) xs[i] = value;
     }
 }
