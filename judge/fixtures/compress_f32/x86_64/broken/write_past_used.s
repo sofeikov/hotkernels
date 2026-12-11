@@ -15,6 +15,8 @@ compress_f32:
     mov     r10d, dword ptr [rdi + r8*4]
     mov     dword ptr [rdx + rax*4], r10d   # BUG: unconditional write
     movzx   r9d, byte ptr [rsi + r8]
+    test    r9d, r9d
+    setnz   r9b
     add     rax, r9
 .Lnext:
     inc     r8

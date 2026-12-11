@@ -127,7 +127,9 @@ The first real kernels needed more than the two fixtures do. Each addition below
 | `mode={"tolerance_ulp": 4, "scale": fn}` | A tolerance measured at a magnitude the spec computes from the inputs, instead of at the size of the result. See [Comparison](#comparison) | float `cumsum` |
 | `mode={..., "exact_on": ["exact_sum"]}` | Value classes on which a tolerance kernel is compared exactly all the same, because on that data any order of its arithmetic gives NumPy's bits. They are tried at every size. See [Exact data for a tolerance](#exact-data-for-a-tolerance) | float `cumsum` (whole numbers whose every sum is exact) |
 | `In("x", "f64", edges=fn)` | One more value class, `edges`, whose elements lie on and a few steps either side of the values `fn` computes from the scalars. See [Values at the scalars' edges](#values-at-the-scalars-edges) | `histogram` (bin edges), `clip` (bounds) |
-| `In("x", "f64", nan_patterns=NAN_PATTERNS)` | Six more value classes, a scattered and a positional one for each NaN pattern named: a quiet NaN with a payload, a negative NaN, a signalling NaN, one pattern to an array. Compared byte for byte like any other. Only where the spec opts in, since NumPy does not pin down which NaN most operations return. See [NaNs of several bit patterns](#nans-of-several-bit-patterns) | `clip`, `where`, `compress` and masked assignment (all three); the running and reduced maxima and minima (payload and negative, their domain) |
+| `In("x", "f64", nan_patterns=())` | Every floating-point input gets six NaN pattern classes by default: a scattered and a positional one for each of `payload`, `negative` and `signalling`, one pattern to an array, compared byte for byte. Pass `nan_patterns=()` or a subset to opt out only where NumPy has no single answer ([issue 272](https://github.com/sofeikov/hotkernels/issues/272)). See [NaNs of several bit patterns](#nans-of-several-bit-patterns) | every float kernel; maxima opt out of patterns outside their domain |
+| `Kernel(declines=Declines(when=fn, why=text))` | Lets a kernel decline calls where `when` is true by returning all ones in its integer result register (`SIZE_MAX` for `usize`, `-1` for `i64`; defined as `HK_KERNEL_DECLINED` in the generated header). Refused with `InOut` or an `alias` output. See [Kernels that decline](#kernels-that-decline) | kernels whose fast path hands back inputs such as dirty mask bytes, signalling NaNs, or non-finite sums |
+| `Out("out", "f64", alias="x", on=("x86_64",))` | Also checks the kernel with `out` pointing at the same writable buffer as `x` (`alias=true` in a case description). `on=` restricts the capability to the named architectures. See [Aliased outputs](#aliased-outputs) | `clip` in place on x86-64 |
 | `Kernel(check_max_n=65537)` | Caps the sizes of the full sweep of cases, for a kernel whose full sweep at millions of elements costs too much, or whose oracle does. Timing still uses the full sweep | `interp` |
 | `Kernel(check_max_n=65537, large_checks=True)` | Above the cap, a thin sweep of compared cases up to the judge's largest size: random data, the drawn cases, and every class of the inputs whose length does not follow `n`. See [Above the size cap](#above-the-size-cap) | `interp` (its paths from 262,144 and 1,048,576 sample points) |
 | No `arm64/kernel.s` | The kernel is its naive C. `check` verifies the C against NumPy and `run` reports C against NumPy | every kernel before its assembly exists, and kernels shipped as C |
@@ -486,10 +488,11 @@ Every case is generated from a fixed seed, so a failure can always be reproduced
   - random data
   - all elements equal
   - sorted ascending and descending
-  - floating point: NaN, both infinities, both signed zeros, denormals, and whole numbers whose every sum is exact (see [Exact data for a tolerance](#exact-data-for-a-tolerance))
+  - floating point: NaN (including quiet NaNs with a payload, negative NaNs and signalling NaNs by default unless opted out; see [NaNs of several bit patterns](#nans-of-several-bit-patterns)), both infinities, both signed zeros, denormals, and whole numbers whose every sum is exact (see [Exact data for a tolerance](#exact-data-for-a-tolerance))
   - for an argument with `edges`: values on and next to the values where the scalars change the answer (see [Values at the scalars' edges](#values-at-the-scalars-edges))
-  - for an argument with `nan_patterns`: NaNs with a payload, negative NaNs and signalling NaNs (see [NaNs of several bit patterns](#nans-of-several-bit-patterns))
+  - booleans: also `dirty_some`, `dirty_all` and `dirty_at`, placing bytes from 2 to 255 (including 2, 128, 255 and a drawn byte per case) among 0 and 1
   - integers: the minimum and maximum values
+- **Aliasing.** When an `Out` declares `alias="x"` and is active on the architecture (`on` is omitted or includes it), each size and scalar set also runs a thin sweep (and half of fresh cases) with `out` pointing at the same writable buffer as `x` (`alias=true`).
 - **Positions.** For sizes up to 65, the interesting element (the maximum, a NaN, a single negative zero, the only `True` in a mask) is placed at every possible index in turn. This catches a kernel that is right except in one lane of one vector. At larger sizes it is placed at the start, the middle and the end, which is what reaches code that only runs once a kernel is well into an array: `clip` with a zero lower bound redoes a chunk when it meets a negative zero among ordinary values, and nothing but a single one far into the array gets it there.
 - **Ties.** Duplicates of the winning value at several positions, since NumPy defines which one wins. For a search, needles equal to elements of the array, drawn from it at every size (see [Values drawn from another argument](#values-drawn-from-another-argument)).
 - **Alignment.** Each case runs with the buffers at several different offsets from an aligned address, one of them an odd byte, where no element is aligned to its size (see [Buffers at an odd byte](#buffers-at-an-odd-byte)).
@@ -585,7 +588,7 @@ Assembly can corrupt its caller in ways that tests pass by luck. The judge calls
 
 ### NaNs of several bit patterns
 
-Every NaN the general classes make is `np.nan`, positive and quiet with no payload. A spec whose kernel promises NumPy's bits on other NaNs says so per input, `In("x", "f64", nan_patterns=NAN_PATTERNS)`, and that input gets two classes per pattern named:
+Every NaN the general classes make is `np.nan`, positive and quiet with no payload. Every floating-point `In` and `InOut` also gets two classes per pattern in `NAN_PATTERNS` by default, unless the spec opts out with `nan_patterns=()` or a subset:
 
 | Pattern | Bits | Classes |
 |---|---|---|
@@ -593,11 +596,23 @@ Every NaN the general classes make is `np.nan`, positive and quiet with no paylo
 | `negative` | `-np.nan`: sign set, quiet, no payload | `nan_negative_some`, `nan_negative_at` |
 | `signalling` | positive, quiet bit clear, a nonzero payload drawn per case | `nan_signalling_some`, `nan_signalling_at` |
 
-- **One pattern to an array.** The running and reduced maxima are defined on arrays whose NaNs share one pattern, and NumPy's builds disagree outside it; with one pattern to an array they can opt in to `payload` and `negative`. A signalling NaN is outside their domain, so they name the other two only.
-- **Opt-in, not general.** For most operations IEEE 754 recommends but does not require which payload a result carries, and NumPy's builds differ ([issue 272](https://github.com/sofeikov/hotkernels/issues/272)). The classes are for kernels whose design claims the bits: those that move elements, `clip`, and the maxima on their domain. The comparison stays byte for byte; there is no mode that accepts any NaN of a class.
-- **The classes reach an input only through the field.** `classes`, which gives every argument of a type its classes and from which `delivery check` builds cases, leaves them out.
+- **One pattern to an array.** Each array holds NaNs of a single bit pattern, drawn once per case.
+- **On by default, opt-out only for issue 272.** Under [decline-design.md](decline-design.md), a spec's domain is everything NumPy can pass. A spec opts out of a pattern only where NumPy itself has no single answer ([issue 272](https://github.com/sofeikov/hotkernels/issues/272)). The comparison stays byte for byte.
+- **Left out of `classes()`.** `classes()`, from which `delivery check` and `timed_classes` read general classes, leaves both the NaN pattern classes and the dirty boolean classes out; `arg_classes()` adds them per argument.
 
-The design, with the kernels that opt in and why, is [nan-patterns-design.md](nan-patterns-design.md).
+The original design of the classes is [nan-patterns-design.md](nan-patterns-design.md), and their move to the default domain is in [decline-design.md](decline-design.md).
+
+### Kernels that decline
+
+A spec may declare `Kernel(declines=Declines(when=fn, why=text))`, where `when` takes the oracle's arguments and returns whether the kernel is permitted to decline the call ([decline-design.md](decline-design.md)).
+
+- **Return convention.** A declining kernel returns `usize` (`SIZE_MAX` to decline) or `i64` (`-1` to decline) — all ones in the integer result register. The force-included `kernel.h` defines `HK_KERNEL_DECLINED` to that sentinel for `naive.c`. A kernel that would otherwise return `void`, `f32` or `f64` returns `usize` (`0` on success, `SIZE_MAX` to decline), with a float result written to a one-element `Out("result", dtype, capacity=1)`.
+- **Permissive check.** Where `when` is true, both a decline and NumPy's result pass. Where `when` is false, a decline fails as `wrong result` (`declined an input its spec does not let it decline`). On a decline, output contents are not compared, while guard pages, read-only inputs and preserved registers are still checked.
+- **No decline when mutating caller memory.** `Kernel` refuses `declines` beside an `InOut` argument or an `Out` with `alias`.
+
+### Aliased outputs
+
+An output buffer may declare `Out("out", dtype, alias="x")` (and optionally `on=("x86_64",)` to limit the capability to specific architectures). On an architecture where `alias` is active, the judge also runs cases with `alias=true` in which both `x` and `out` receive the same writable guarded buffer seeded with `x`'s input bytes. On other architectures `out` is checked as an ordinary non-aliasing output.
 
 ### Exact data for a tolerance
 
@@ -823,7 +838,11 @@ A fifth, `rank_u8`, covers [a second length](#a-second-length). For each of a sc
 
 `rank_u8` also covers [the size cap](#above-the-size-cap). Its full sweep stops at 1,025 elements, and it declares `large_checks=True`. A fourth broken variant counts one too many from 1,048,576 elements on. Without the large cases it passes all 21,024 others: the full sweep, the unprepared cases, which compare nothing, and the fresh cases, which stop at 5,000 elements. It is caught only if the large cases are really compared.
 
-`compress_f32` also covers [NaNs of several bit patterns](#nans-of-several-bit-patterns). Its spec opts into all three patterns, and two broken variants move elements through a floating-point register, each right on `np.nan` and every general class: `quiets_signalling` adds `-0.0`, which sets the quiet bit of a signalling NaN and changes nothing else, and `canonical_nan` writes every NaN as `np.nan`. Each must be caught on a case that names one of its classes, `quiets_signalling` on a signalling one. A step that runs no kernel builds every class at every size up to 65,536 and at the largest fresh size, for float32 and float64, and confirms that each NaN has its class's pattern, one pattern to an array, the positional NaN at its index alone; that the classes reach only an input that opts in; and that the format refuses an unknown pattern and the field on an integer input.
+`compress_f32` also covers [NaNs of several bit patterns](#nans-of-several-bit-patterns). Two broken variants move elements through a floating-point register, each right on `np.nan` and every general class: `quiets_signalling` adds `-0.0`, which sets the quiet bit of a signalling NaN and changes nothing else, and `canonical_nan` writes every NaN as `np.nan`. Each must be caught on a case that names one of its classes, `quiets_signalling` on a signalling one. A step that runs no kernel builds every class at every size up to 65,536 and at the largest fresh size, for float32 and float64, and confirms that each NaN has its class's pattern, one pattern to an array, the positional NaN at its index alone; that float inputs get all three patterns by default while `nan_patterns=()` opts out; and that the format refuses an unknown pattern and the field on an integer input.
+
+A seventh fixture, `compress_decline_f32`, covers [kernels that decline](#kernels-that-decline) and dirty boolean masks (`dirty_some`, `dirty_all`, `dirty_at`). Its correct version and `naive.c` decline with `HK_KERNEL_DECLINED` when any mask byte exceeds 1. A passing variant (`accepts_dirty`) serves every non-zero byte without declining, proving `declines` is permissive. Three broken variants must be caught: `declines_clean` declines on byte 1 (`wrong result`), `write_past_then_decline` writes past the output capacity before declining (`memory safety`), and `low_bit_only` tests only bit 0 of each mask byte (`wrong result`, caught on a `dirty_*` class).
+
+An eighth fixture, `reverse_f32`, covers [aliased outputs](#aliased-outputs). Its `out` declares `alias="x"`. Its correct version swaps from both ends so it works out of place and in place; its broken variant (`wrong_in_place`) copies forward and is right whenever `out != x`, failing only on an `alias=true` case. Unbuilt selftest steps also confirm dirty byte generation, rejection of invalid `declines`/`alias`/`on=` combinations (including `declines` with `InOut` or `alias`), architecture scoping of `on=`, `Case` round-tripping of `alias=true`, and `HK_KERNEL_DECLINED` in `kernel.h`.
 
 A sixth, `running_sum_f32`, covers [exact data for a tolerance](#exact-data-for-a-tolerance). It has `cumsum_f32`'s spec, tolerance and scale included, and adds two numbers left to right as NumPy does. Its broken variant leaves the element at index n / 2 + 1 out of the sum above 65,536 elements, where the float32 tolerance is wider than an element of random data. Not n / 2: a NaN placed in the middle would catch that without the exact cases. It passes every case but the exact ones, so it is caught only if the class the spec names in `exact_on` is tried at the large sizes and compared exactly there. A selftest step confirms that `exact_sum` keeps its promise for float32 and float64 at every size the judge checks and at the largest fresh size: nonzero whole numbers whose magnitudes add up to no more than 2<sup>digits</sup>.
 
@@ -858,6 +877,11 @@ A capacity that is a multiple of `n` (`capacity=Times(3)`) has no fixture of its
 | Leaves one element out of a running sum at large sizes, within the tolerance on random data | Correctness, on data the spec compares exactly |
 | Quiets a signalling NaN as it copies (`quiets_signalling`) | Correctness, on a signalling NaN class |
 | Writes every NaN as `np.nan` (`canonical_nan`) | Correctness, on a NaN pattern class |
+| Declines on a clean mask byte (`declines_clean`) | Correctness |
+| Writes past the output capacity and then declines (`write_past_then_decline`) | Memory safety |
+| Tests only the low bit of each mask byte (`low_bit_only`) | Correctness, on a `dirty_*` class |
+| Serves dirty mask bytes without declining (`accepts_dirty`) | Passes |
+| Reverses forward, clobbering unread elements when `out == x` (`wrong_in_place`) | Correctness, on an `alias=true` case |
 | Gives a wrong value from 1,048,576 elements on, above the size cap | Correctness, in a case above the cap |
 | Overwrites a register it must preserve | Calling convention |
 | Uses a register the platform reserves (`x18` on ARM64) | Lint |

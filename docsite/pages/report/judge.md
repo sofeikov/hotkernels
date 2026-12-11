@@ -78,7 +78,9 @@ A vector kernel has more ways to be wrong than a scalar loop. It can be right fo
 | **Position** | For lengths up to 65, the one interesting element (the maximum, a NaN, a lone negative zero, the only `True`) is placed at *every* index in turn; for longer arrays at the start, middle and end | A kernel that is right except in one lane of one vector |
 | **Placement in memory** | Six arrangements per case: flush against the end of accessible memory, flush against the start, three deliberately misaligned, and one at an odd byte, where no element is aligned to its size | Reads and writes outside the buffer; hidden reliance on alignment |
 | **Scalars** | Every combination of scalar arguments the spec lists, such as twelve pairs of bounds for `clip`, and four more drawn at random on every run, from the ordinary to the extremes of each scalar's type; a drawn set is named by its seed so that a failure reruns | A path chosen by a scalar that the default value never takes, and a combination nobody thought to list |
-| **NaN bits** | For a kernel that must keep NumPy's NaN bits, such as `clip` or `np.where`: quiet NaNs with a payload, negative NaNs and signalling NaNs, scattered and at each position, one pattern to an array. Only where the spec asks, since NumPy itself does not pin down which NaN most arithmetic returns | A kernel that quiets a signalling NaN or drops a payload, which `np.nan`, the only NaN otherwise made, never shows |
+| **NaN bits** | On every float input by default (opt-out only where NumPy has no single answer): quiet NaNs with a payload, negative NaNs and signalling NaNs, scattered and at each position, one pattern to an array | A kernel that quiets a signalling NaN or drops a payload, which `np.nan`, the only NaN otherwise made, never shows |
+| **Dirty masks** | On every `bool` input: bytes from 2 to 255 (including 2, 128, 255 and drawn bytes), scattered, everywhere, and at each position | A kernel that adds mask bytes or tests only bit 0 instead of `!= 0` (or declining cleanly) |
+| **Aliased output** | Where a spec declares `Out(..., alias="x")` for the architecture: both `x` and `out` point at the same writable guarded buffer (`alias=true`) | A kernel that clobbers unread input elements when called in place (`out=x`) |
 | **Edges** | For a kernel whose answer changes at values the scalars give, such as a histogram's bin edges or `clip`'s bounds: data on those values and up to four floating-point steps either side, in every scalar set | A wrong rule for an element on or next to an edge, which random data almost never reaches |
 | **Above a size cap** | For a kernel whose full sweep stops at a size, such as `interp` at 65,537 sample points: a thin sweep above it, either side of each power of two up to 4,194,305 and at the lengths far from a power, compared as any other case | A large-array path that gives a wrong value |
 | **Outside the domain** | For an input a caller can send outside what the spec prepares, such as an unsorted array to a search: the data as generated, at every length up to 17 and either side of each power of two, checked for memory safety and not compared | A kernel that stays inside its buffers only because the data are sorted |
@@ -224,6 +226,10 @@ A test suite that has never failed proves little. So the judge ships with delibe
 | Leaves one element out of a large float32 running sum, within the tolerance | wrong result, on whole numbers compared exactly |
 | Copies through an addition of `-0.0`, which quiets a signalling NaN and changes nothing else | wrong result, on signalling NaNs |
 | Writes every NaN as the default one | wrong result, on NaNs with a payload or a sign |
+| Declines on a clean mask byte outside its spec's `declines` predicate | wrong result |
+| Writes past its output buffer and then declines | memory safety |
+| Tests only the low bit of a mask byte | wrong result, on dirty mask bytes |
+| Clobbers unread elements when `out == x` | wrong result, on an `alias=true` case |
 | Overwrites a register it must preserve | calling convention |
 | Uses the register the platform reserves | lint |
 | Lowers its stack pointer two pages at once before it first touches the stack | lint |

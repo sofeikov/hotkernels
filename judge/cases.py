@@ -17,6 +17,7 @@ from typing import Callable, Iterator
 
 import numpy as np
 
+from .build import ARCH
 from .memory import ARRANGEMENTS, ODD
 from .spec import (DEFAULT_SCALARS, EDGES_CLASS, NAN_NEGATIVE, NAN_PATTERNS, NAN_PAYLOAD, NAN_SIGNALLING, SIZE_N,
                    In, InOut, Kernel, drawn_class, element_count, np_dtype)
@@ -44,6 +45,11 @@ OFF_POWER_SIZES = (200_003, 400_037, 777_777, 1_500_000, 3_000_001)
 CROSS_PRODUCT_MAX_N = 4096
 # The field of a case description that names its scalar set.
 SCALARS_FIELD = "scalars"
+# The field of a case description that says the output buffer aliases an input.
+ALIAS_FIELD = "alias"
+ALIAS_TRUE = "true"
+# Share of fresh random cases run with an aliased output when active on this arch.
+ALIAS_FRESH_SHARE = 0.5
 
 # --- Cases without `prepare` ------------------------------------------------
 
@@ -89,6 +95,17 @@ SPIKE_VALUE = 10             # ... so one element at +/-10 clearly stands out
 BOOL_SPARSE_SHARE = 0.05     # share of True in "sparse"
 BOOL_DENSE_SHARE = 0.95      # share of True in "dense"
 EVEN_SHARE = 0.5             # a fair coin
+# Dirty boolean value classes: mask bytes in [2, 255], which NumPy treats as
+# True. The fixed bytes catch kernels that add bytes (2), test only the low bit
+# (2, 128), test only the sign bit (2), or compare against 255.
+DIRTY_SOME = "dirty_some"
+DIRTY_ALL = "dirty_all"
+DIRTY_AT = "dirty_at"
+DIRTY_CLASSES = (DIRTY_SOME, DIRTY_ALL, DIRTY_AT)
+DIRTY_BYTES = (2, 128, 255)
+DIRTY_MIN_BYTE = 2
+DIRTY_MAX_BYTE = 255
+DIRTY_SHARE = 0.2            # share of dirty bytes in "dirty_some"
 # The "exact_sum" class: whole numbers of at most this magnitude, or less where
 # the element count needs it. Large enough to vary, small enough that every
 # sum stays exact at the sizes the judge reaches (see _f_exact_sum).
@@ -476,6 +493,41 @@ def _b_one_false_at(r):
     return a
 
 
+def _dirty_byte(rng: np.random.Generator) -> int:
+    """Draw a boolean byte above 1: one of DIRTY_BYTES or a random byte in [2, 255].
+
+    Args:
+        rng: Random generator seeded from the case description.
+
+    Returns:
+        An integer byte in [DIRTY_MIN_BYTE, DIRTY_MAX_BYTE].
+    """
+    choices = (*DIRTY_BYTES, int(rng.integers(DIRTY_MIN_BYTE, DIRTY_MAX_BYTE, endpoint=True)))
+    return choices[int(rng.integers(0, len(choices)))]
+
+
+@_value_class("b", DIRTY_SOME)
+def _b_dirty_some(r):
+    """Random 0/1 booleans with bytes in [2, 255] scattered through them."""
+    a = r.base.view(np.uint8).copy()
+    a[r.rng.random(r.n) < DIRTY_SHARE] = _dirty_byte(r.rng)
+    return a.view(np.bool_)
+
+
+@_value_class("b", DIRTY_ALL)
+def _b_dirty_all(r):
+    """Every element a boolean byte above 1."""
+    return np.full(r.n, _dirty_byte(r.rng), np.uint8).view(np.bool_)
+
+
+@_value_class("b", DIRTY_AT, positional=True)
+def _b_dirty_at(r):
+    """Random 0/1 booleans with a single byte above 1 at index p."""
+    a = r.base.view(np.uint8).copy()
+    a[r.p] = _dirty_byte(r.rng)
+    return a.view(np.bool_)
+
+
 # --- Integer value classes --------------------------------------------------
 
 @_value_class("i", RANDOM)
@@ -539,13 +591,13 @@ def _kind(dtype: np.dtype) -> str:
 
 
 def classes(dtype_name: str) -> tuple[list[str], list[str]]:
-    """Return the (plain, positional) value-class names every argument of a spec type gets.
+    """Return the (plain, positional) general value-class names for a spec type.
 
-    The opt-in classes (OPT_IN) are left out: `arg_classes` adds them to
-    an argument whose spec asks for them.
+    The NaN pattern classes (OPT_IN) and dirty boolean classes (DIRTY_CLASSES)
+    are left out here; `arg_classes` adds them per input argument.
     """
     kind = _kind(np_dtype(dtype_name))
-    names = [name for (k, name) in _MAKERS if k == kind and name not in OPT_IN]
+    names = [name for (k, name) in _MAKERS if k == kind and name not in OPT_IN and name not in DIRTY_CLASSES]
     return ([n for n in names if n not in POSITIONAL], [n for n in names if n in POSITIONAL])
 
 
@@ -556,19 +608,22 @@ def arg_classes(arg: In | InOut) -> tuple[list[str], list[str]]:
         arg: The input argument.
 
     Returns:
-        The classes of the argument's type, with the scattered class of each
-        of its `nan_patterns` after the plain ones, then the classes the spec
-        gives this argument alone, then EDGES_CLASS when it has `edges`, and
-        last the class drawn from another argument when it has `draws_from`.
-        The positional class of each of its `nan_patterns` comes after the
-        type's positional classes.
+        The classes of the argument's type, plus DIRTY_CLASSES for boolean
+        inputs, plus the scattered and positional classes of each pattern in
+        `arg.resolved_nan_patterns` (all of NAN_PATTERNS for float inputs
+        unless opted out), then the classes the spec gives this argument alone,
+        then EDGES_CLASS when it has `edges`, and last the class drawn from
+        another argument when it has `draws_from`.
 
     Raises:
         ValueError: If one of the argument's own classes has the name of a
             class of its type, which would make a case description ambiguous.
     """
     plain, positional = classes(arg.dtype)
-    for pattern in arg.nan_patterns:
+    if arg.dtype == "bool":
+        plain.extend((DIRTY_SOME, DIRTY_ALL))
+        positional.append(DIRTY_AT)
+    for pattern in arg.resolved_nan_patterns:
         some, at = nan_pattern_classes(pattern)
         plain.append(some)
         positional.append(at)
@@ -577,7 +632,7 @@ def arg_classes(arg: In | InOut) -> tuple[list[str], list[str]]:
         own.append(EDGES_CLASS)
     if drawn_class(arg):
         own.append(drawn_class(arg))
-    clash = sorted(set(own) & (set(plain + positional) | set(OPT_IN)))
+    clash = sorted(set(own) & (set(plain + positional) | set(OPT_IN) | set(DIRTY_CLASSES)))
     if clash:
         raise ValueError(f"argument {arg.name!r}: value class {clash[0]!r} already exists for {arg.dtype}")
     return plain + own, positional
@@ -643,19 +698,24 @@ class Case:
     # case checks memory safety and the calling convention, and its result is
     # not compared with the oracle.
     unprepared: str | None = None
+    # True when the kernel's output buffer aliases the input its spec names
+    # (`Out(..., alias=...)`), so both arguments point at the same writable buffer.
+    alias: bool = False
 
     def __str__(self) -> str:
         """Format as the text the judge prints and `--case` accepts.
 
-        The scalar set is left out when it is the default one, and the
-        unprepared argument when there is none, so a kernel without either
-        prints exactly what it always did.
+        The scalar set is left out when it is the default one, the unprepared
+        argument when there is none, and `alias` when False, so a kernel
+        without them prints exactly what it always did.
         """
         parts = [f"n={self.n}", f"arr={self.arr}", f"seed={self.seed}"]
         if self.scalars != DEFAULT_SCALARS:
             parts.append(f"{SCALARS_FIELD}={self.scalars}")
         if self.unprepared:
             parts.append(f"{UNPREPARED_FIELD}={self.unprepared}")
+        if self.alias:
+            parts.append(f"{ALIAS_FIELD}={ALIAS_TRUE}")
         for arg, cls, p in self.picks:
             parts.append(f"{arg}={cls}@{p}" if cls in POSITIONAL else f"{arg}={cls}")
         return " ".join(parts)
@@ -667,11 +727,15 @@ class Case:
         n, arr, seed = int(fields.pop("n")), fields.pop("arr"), int(fields.pop("seed"))
         scalars = fields.pop(SCALARS_FIELD, DEFAULT_SCALARS)
         unprepared = fields.pop(UNPREPARED_FIELD, None)
+        alias_raw = fields.pop(ALIAS_FIELD, None)
+        if alias_raw not in (None, ALIAS_TRUE):
+            raise ValueError(f"invalid {ALIAS_FIELD} value {alias_raw!r}; expected {ALIAS_TRUE!r}")
+        alias = alias_raw == ALIAS_TRUE
         picks = []
         for arg, value in fields.items():
             cls, _, p = value.partition("@")
             picks.append((arg, cls, int(p or 0)))
-        return Case(n, arr, seed, tuple(picks), scalars, unprepared)
+        return Case(n, arr, seed, tuple(picks), scalars, unprepared, alias)
 
 
 # First element of the key under which `build_inputs` keeps a prepared array in its cache.
@@ -989,7 +1053,8 @@ def _positions(n: int, thin: bool = False) -> list[int]:
 
 
 def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: bool,
-                           set_index: int = 0, turn_from: int = 0, turns: int = LARGE_TURNS) -> Iterator[Case]:
+                           set_index: int = 0, turn_from: int = 0, turns: int = LARGE_TURNS,
+                           alias: bool = False) -> Iterator[Case]:
     """Yield the cases of one size in which one argument at a time leaves random data.
 
     Args:
@@ -1006,6 +1071,7 @@ def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: boo
             runs, so that a sweep that starts higher up, above a spec's
             `check_max_n`, still begins its rotation with the first class.
         turns: How many turns the sweep has above LARGE_MIN_N (_thin_pick).
+        alias: True when every yielded case runs with the spec's aliased output.
 
     Returns:
         An iterator over the cases. Above LARGE_MIN_N, where large arrays
@@ -1045,7 +1111,7 @@ def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: boo
             # The thin sweep rotates through the arrangements instead of trying all.
             chosen = [arrangements[(emitted + n) % len(arrangements)]] if thin else arrangements
             for arr in chosen:
-                yield _case(ins, n, arr, seed, scalars, {a.name: (cls, 0)})
+                yield _case(ins, n, arr, seed, scalars, {a.name: (cls, 0)}, alias=alias)
                 emitted += 1
             if not exhaustive and cls == RANDOM and a is ins[0]:
                 # Every argument random, every buffer at an odd byte: a path
@@ -1053,7 +1119,7 @@ def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: boo
                 # their size. Once per size, since the case is the same
                 # whichever argument it is counted under. Not in `emitted`,
                 # so the rotation of the other cases stays as it was.
-                yield _case(ins, n, ODD, seed, scalars, {})
+                yield _case(ins, n, ODD, seed, scalars, {}, alias=alias)
         # The interesting element is placed by the buffer's own length, which
         # is not `n` for a buffer sized by a scalar or by a fixed number.
         count = element_count(a, n, scalars=scalar_values)
@@ -1065,10 +1131,11 @@ def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: boo
                 # Rotate through arrangements so each index meets several.
                 arr = arrangements[(p + n) % len(arrangements)] if exhaustive \
                     else arrangements[(i + turn) % len(arrangements)]
-                yield _case(ins, n, arr, seed, scalars, {a.name: (cls, p)})
+                yield _case(ins, n, arr, seed, scalars, {a.name: (cls, p)}, alias=alias)
 
 
-def _case(ins: list, n: int, arr: str, seed: int, scalars: str, chosen: dict) -> Case:
+def _case(ins: list, n: int, arr: str, seed: int, scalars: str, chosen: dict,
+          alias: bool = False) -> Case:
     """Build a case in which the arguments not in `chosen` get random data.
 
     Args:
@@ -1079,12 +1146,13 @@ def _case(ins: list, n: int, arr: str, seed: int, scalars: str, chosen: dict) ->
         scalars: Name of the scalar set.
         chosen: Argument name -> (value class, index) for the arguments that
             do not get random data.
+        alias: True when the output buffer aliases the input named by the spec.
 
     Returns:
         The case.
     """
     picks = tuple((a.name, *chosen.get(a.name, (RANDOM, 0))) for a in ins)
-    return Case(n, arr, seed, picks, scalars)
+    return Case(n, arr, seed, picks, scalars, alias=alias)
 
 
 def _drawn_cases(k: Kernel, n: int, seed: int, scalars: str, thin: bool) -> Iterator[Case]:
@@ -1123,7 +1191,8 @@ def _drawn_cases(k: Kernel, n: int, seed: int, scalars: str, thin: bool) -> Iter
                         {source.name: (cls, 0), a.name: (drawn_class(a), 0)})
 
 
-def fixed_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = ()) -> Iterator[Case]:
+def fixed_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (),
+                arch: str = ARCH) -> Iterator[Case]:
     """Yield the fixed set of cases, identical on every run, and the sweeps of a run's drawn scalar sets.
 
     For each size and each input argument, every value class is tried while the
@@ -1143,6 +1212,10 @@ def fixed_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
     turn: a plain and a positional one in the full sweep, one of either in
     the thinner (see _single_argument_cases).
 
+    When the spec declares an aliased output active on `arch`
+    (`k.alias_active(arch)`), each size and scalar set also gets the thinner
+    single-argument sweep with `alias=True`, reusing the size's cached arrays.
+
     The scalar sets the run drew (`drawn`) get the thinner sweep as well,
     after the listed sets of each size. Their cases share the listed sets'
     seed of data, so the arrays of a size serve them too; only their scalar
@@ -1156,6 +1229,8 @@ def fixed_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
         seed: Seed of the cases' random data.
         drawn: Names of the scalar sets drawn for this run, from
             `Kernel.drawn_set_names`. Empty for the fixed cases alone.
+        arch: Architecture being checked, which decides whether an `on=`-scoped
+            `alias` output is active.
 
     Returns:
         An iterator over the cases.
@@ -1167,6 +1242,7 @@ def fixed_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
     check_exact_classes(k)
     check_timed_classes(k)
     ins = k.ins
+    alias_active = k.alias_active(arch)
     # A spec's `check_max_n` can leave the rotation of classes fewer turns.
     turns = sum(1 for n in sizes(k.min_n, k.check_max_n) if n > LARGE_MIN_N and not is_large_power(n))
     for n in sizes(k.min_n, k.check_max_n):
@@ -1180,6 +1256,9 @@ def fixed_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
                 continue
             yield from _single_argument_cases(k, n, seed, scalars, thin, set_index, turns=turns)
             yield from _drawn_cases(k, n, seed, scalars, thin)
+            if alias_active:
+                yield from _single_argument_cases(k, n, seed, scalars, thin=True, set_index=set_index,
+                                                  turns=turns, alias=True)
             if len(ins) == 2 and n <= CROSS_PRODUCT_MAX_N and not thin:
                 first, second = ins
                 for c1 in arg_classes(first)[0]:
@@ -1240,7 +1319,8 @@ def _small_input_cases(k: Kernel, n: int, seed: int, scalars: str) -> Iterator[C
             emitted += 1
 
 
-def large_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = ()) -> Iterator[Case]:
+def large_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (),
+                arch: str = ARCH) -> Iterator[Case]:
     """Yield the compared cases above `check_max_n` of a spec with `large_checks`.
 
     At each size of `large_sizes`, in every scalar set, the default one
@@ -1252,9 +1332,11 @@ def large_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
     with the other inputs random, and each drawn argument taking its drawn class against the
     source's repeated values and against a random source. In the default
     set and every timed one, each input whose length does not follow `n`
-    also gets every value class (_small_input_cases). They are ordinary
-    cases, compared with the oracle and rerun by their description like any
-    other. A case that two sweeps give alike is yielded once.
+    also gets every value class (_small_input_cases). When the spec declares
+    an aliased output active on `arch`, the thin single-argument sweep also
+    runs with `alias=True`. They are ordinary cases, compared with the oracle
+    and rerun by their description like any other. A case that two sweeps give
+    alike is yielded once.
 
     Args:
         k: The kernel's spec.
@@ -1263,11 +1345,14 @@ def large_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
             A large-array path takes the scalars as the small one does, so a
             combination that only a draw reaches is compared there too. They
             are never timed, so they get the thin sweep alone.
+        arch: Architecture being checked, which decides whether an `on=`-scoped
+            `alias` output is active.
 
     Returns:
         An iterator over the cases, size by size, every scalar set of one size
         before the next size; empty for a spec without `large_checks`.
     """
+    alias_active = k.alias_active(arch)
     # The rotation of classes starts at the first size above the cap, and has as many turns as sizes there.
     above = [large_turn(n) for n in large_sizes(k) if n > LARGE_MIN_N]
     turn_from, turns = min(above, default=0), len(above)
@@ -1276,6 +1361,9 @@ def large_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
             sweeps = [_single_argument_cases(k, n, seed, scalars, thin=True, set_index=set_index,
                                              turn_from=turn_from, turns=turns),
                       _drawn_cases(k, n, seed, scalars, thin=True)]
+            if alias_active:
+                sweeps.append(_single_argument_cases(k, n, seed, scalars, thin=True, set_index=set_index,
+                                                     turn_from=turn_from, turns=turns, alias=True))
             if scalars in k.timed_scalar_sets:
                 sweeps.append(_small_input_cases(k, n, seed, scalars))
             # Above LARGE_MIN_N each input's own case is the all-random one,
@@ -1334,7 +1422,7 @@ def _sized_by_scalar(k: Kernel) -> bool:
 
 
 def fresh_cases(k: Kernel, seed: int, count: int = FRESH_CASE_COUNT,
-                drawn: list[str] | tuple[str, ...] = ()) -> Iterator[Case]:
+                drawn: list[str] | tuple[str, ...] = (), arch: str = ARCH) -> Iterator[Case]:
     """Yield random cases from a seed that changes on every run.
 
     These stop a kernel from passing merely by fitting the fixed cases. Each
@@ -1346,12 +1434,15 @@ def fresh_cases(k: Kernel, seed: int, count: int = FRESH_CASE_COUNT,
         seed: The run's fresh seed, which the cases' data is made from.
         count: How many cases to yield.
         drawn: Names of the scalar sets drawn for this run.
+        arch: Architecture being checked, which decides whether an `on=`-scoped
+            `alias` output is active.
 
     Returns:
         An iterator over the cases.
     """
     rng = np.random.default_rng(seed)
     scalar_sets = [*k.scalar_set_names, *drawn]
+    alias_active = k.alias_active(arch)
     # An input sized by a scalar needs the scalar set before its value class
     # can be drawn. Every other kernel draws the set last, as it always did,
     # so its fresh cases are the ones the same seed always gave.
@@ -1375,7 +1466,8 @@ def fresh_cases(k: Kernel, seed: int, count: int = FRESH_CASE_COUNT,
         # are the ones the same seed always gave.
         if not set_first and len(scalar_sets) > 1:
             scalars = str(rng.choice(scalar_sets))
-        yield Case(n, arr, seed, tuple(picks), scalars)
+        alias = bool(rng.random() < ALIAS_FRESH_SHARE) if alias_active else False
+        yield Case(n, arr, seed, tuple(picks), scalars, alias=alias)
 
 
 def unprepared_sizes(min_n: int) -> list[int]:

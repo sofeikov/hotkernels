@@ -24,13 +24,16 @@ import typer
 from .cases import DRAWN_SET_COUNT, Case, build_inputs, fixed_cases, fresh_cases, large_cases, unprepared_cases
 from .build import ARCH, ARM64, X86_64
 from .memory import ArenaPool
-from .spec import (FLOAT_SCALARS, USED_RETURN, In, InOut, Kernel, Scalar, Size, element_count,
-                   load_spec, np_dtype)
+from .spec import (DECLINE_SENTINELS, FLOAT_SCALARS, USED_RETURN, In, InOut, Kernel, Out, Scalar, Size,
+                   element_count, load_spec, np_dtype)
 
 # Failure categories reported to the parent.
 WRONG_RESULT = "wrong result"
 MEMORY_SAFETY = "memory safety"
 CALLING_CONVENTION = "calling convention"
+
+# Failure message when a kernel declines an input outside its spec's `declines.when`.
+_DECLINED_OUTSIDE_DOMAIN = "declined an input its spec does not let it decline"
 
 # Output buffers are filled with this byte before the call. Any byte beyond the
 # elements the kernel reported using that no longer holds it was overwritten.
@@ -195,10 +198,13 @@ class Runner:
         inputs = build_inputs(k, case, self.cache)
         scalars = k.scalar_values(case.scalars)
         expected = scale = None
+        may_decline = False
         # A tolerance kernel is compared exactly on data the spec names.
         ulp = k.allowed_ulp({arg: cls for arg, cls, _p in case.picks})
         if not case.unprepared:
             oracle_args = [inputs[a.name] for a in k.ins] + k.oracle_scalars(case.scalars)
+            if k.declines is not None:
+                may_decline = bool(k.declines.when(*oracle_args))
             expected = k.oracle(*oracle_args)
             scale = k.tolerance_scale(*oracle_args) if k.tolerance_scale else None
 
@@ -217,9 +223,16 @@ class Runner:
             return self._failure(CALLING_CONVENTION, f"did not preserve {', '.join(changed)}", case)
 
         returned = self._decode_return(result)
+        declined = k.declines is not None and returned == DECLINE_SENTINELS[k.returns]
         capacity = element_count(k.out, case.n, capacity=True, scalars=scalars) if k.out else 0
         if case.unprepared:
+            if declined:
+                return None
             return self._check_unprepared(case, returned, out_addr, out_bytes, capacity)
+        if declined:
+            if may_decline:
+                return None
+            return self._failure(WRONG_RESULT, _DECLINED_OUTSIDE_DOMAIN, case)
         if k.out is None:
             return self._check_return_value(case, returned, expected, ulp, scale)
         return self._check_output(case, returned, expected, ulp, scale, out_addr, out_bytes, capacity)
@@ -230,7 +243,8 @@ class Runner:
         Inputs are made read-only so that a kernel writing to one crashes. An
         output buffer is filled with a known byte so that stray writes can be
         detected afterwards; an in-place buffer starts as its input and stays
-        writable.
+        writable. In an `alias` case, the aliased input and output share one
+        writable buffer seeded with the input's bytes.
 
         The calling convention numbers integer and floating-point arguments
         separately: the third integer argument goes in the third integer
@@ -249,6 +263,20 @@ class Runner:
         int_slot = float_slot = 0
         read_only = []
         out_addr = out_bytes = 0
+        aliased_in = None
+        shared_addr = 0
+        if case.alias:
+            if not (isinstance(self.k.out, Out) and self.k.out.alias is not None):
+                raise ValueError(f"{self.k.name}: case asks for alias, but the spec has no aliased output")
+            aliased_in = self.k.out.alias
+            src = next(a for a in self.k.ins if a.name == aliased_in)
+            itemsize = np_dtype(src.dtype).itemsize
+            nbytes = element_count(src, case.n, scalars=scalars) * itemsize
+            arena = self.arenas.get(src.name, nbytes)
+            shared_addr = arena.place(nbytes, case.arr, itemsize)
+            if nbytes:
+                ctypes.memmove(shared_addr, inputs[src.name].ctypes.data, nbytes)
+            out_addr, out_bytes = shared_addr, nbytes
         for a in self.k.args:
             if isinstance(a, Scalar) and a.dtype in FLOAT_SCALARS:
                 float_args[float_slot] = _float_bits(a, scalars[a.name])
@@ -257,6 +285,10 @@ class Runner:
             if isinstance(a, (Size, Scalar)):
                 value = case.n if isinstance(a, Size) else int(scalars[a.name])
                 int_args[int_slot] = value & _REGISTER_MASK
+                int_slot += 1
+                continue
+            if aliased_in is not None and (a.name == aliased_in or a is self.k.out):
+                int_args[int_slot] = shared_addr
                 int_slot += 1
                 continue
             itemsize = np_dtype(a.dtype).itemsize
@@ -356,8 +388,12 @@ class Runner:
                 return self._failure(WRONG_RESULT, "wrong number of elements written", case,
                                      expected=str(len(want)), got=str(returned))
             used = returned
-        elif len(want) != capacity:
-            raise ValueError(f"oracle returned {len(want)} elements, expected {capacity}")
+        else:
+            if self.k.declines is not None and returned != 0:
+                return self._failure(WRONG_RESULT, "wrong return value", case,
+                                     expected="0", got=str(returned))
+            if len(want) != capacity:
+                raise ValueError(f"oracle returned {len(want)} elements, expected {capacity}")
 
         raw = ctypes.string_at(out_addr, out_bytes) if out_bytes else b""
         got = np.frombuffer(raw, dtype=dt)

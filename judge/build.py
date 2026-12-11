@@ -15,7 +15,8 @@ import subprocess
 from pathlib import Path
 
 from .render import render
-from .spec import DTYPES, RETURNS, SCALARS, In, InOut, Kernel, Out, Scalar, Size
+from .spec import (ARM64, DECLINE_C_EXPR, DTYPES, RETURNS, SCALARS, X86_64,
+                   In, InOut, Kernel, Out, Scalar, Size)
 from .stack import parse_disassembly, parse_listing, stack_issues
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,8 +24,6 @@ C_DIR = Path(__file__).resolve().parent / "c"
 # Compiled libraries and generated sources. Not committed.
 BUILD = ROOT / ".judge" / "build"
 
-# The architectures the judge knows, by the name of their kernel directory.
-ARM64, X86_64 = "arm64", "x86_64"
 # Normalise the names different systems use for the same architecture.
 _ARCH_ALIASES = {"arm64": ARM64, "aarch64": ARM64, "x86_64": X86_64, "AMD64": X86_64}
 ARCH = _ARCH_ALIASES.get(platform.machine(), platform.machine())
@@ -373,10 +372,13 @@ def _header(k: Kernel) -> Path:
     """Write the header force-included when compiling a kernel's C, and return its path.
 
     It declares the prototype the spec implies, so a `naive.c` whose
-    signature disagrees with the spec fails to compile.
+    signature disagrees with the spec fails to compile. When the spec declares
+    `declines`, it also defines `HK_KERNEL_DECLINED` to the decline sentinel
+    for the kernel's return type.
     """
     header = _build_dir(k) / "kernel.h"
-    header.write_text(render("kernel.h.j2", prototype=c_prototype(k)))
+    declined_value = DECLINE_C_EXPR[k.returns] if k.declines is not None else None
+    header.write_text(render("kernel.h.j2", prototype=c_prototype(k), declined_value=declined_value))
     return header
 
 

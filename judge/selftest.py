@@ -26,8 +26,9 @@ import numpy as np
 
 from . import bench as B
 from . import placement as P
-from .build import ARCH, ARM64, ROOT, UNPROBED_C_FLAGS, X86_64, BuildError, c_stack_issues
-from .cases import (DRAWN_SET_COUNT, EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, LARGE_TURNS,
+from .build import ARCH, ARM64, ROOT, UNPROBED_C_FLAGS, X86_64, BuildError, _header, c_stack_issues
+from .cases import (DIRTY_ALL, DIRTY_AT, DIRTY_BYTES, DIRTY_CLASSES, DIRTY_MAX_BYTE, DIRTY_MIN_BYTE, DIRTY_SOME,
+                    DRAWN_SET_COUNT, EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, LARGE_TURNS,
                     OFF_POWER_SIZES, OPT_IN, POSITIONAL, RANDOM, TIE_DISTINCT_VALUES, Case, arg_classes,
                     build_inputs, check_timed_classes, classes, fixed_cases, is_large_power, large_cases,
                     large_sizes, make, nan_pattern_classes, repeated_class, sizes, unprepared_cases,
@@ -36,8 +37,8 @@ from .check import KERNEL, LINT, NAIVE, Built, CheckResult, build_all, check
 from .draws import float_range, log_uniform_int
 from .render import render
 from .spec import (DEFAULT_SCALARS, EDGES_CLASS, FLOAT_DTYPES, NAN_NEGATIVE, NAN_PATTERNS, NAN_SIGNALLING,
-                   USED_RETURN, In, Kernel, Out, Scalar, ScalarSet, Size, Times, drawn_class, element_count,
-                   load_spec, np_dtype, parse_drawn_set)
+                   USED_RETURN, Declines, In, InOut, Kernel, Out, Scalar, ScalarSet, Size, Times, drawn_class,
+                   element_count, load_spec, np_dtype, parse_drawn_set)
 from .stack import parse_disassembly, parse_listing, stack_issues
 from .worker import CALLING_CONVENTION, MEMORY_SAFETY, WRONG_RESULT
 
@@ -127,6 +128,20 @@ EXPECT = {
     # without the compiler's stack probe, and the stack rule must catch that
     # (_c_stack_outcomes).
     C_STACK_KERNEL: {},
+    # A kernel that may decline when any mask byte exceeds 1. Its correct
+    # version declines on dirty masks, its passing variant serves them without
+    # declining, and its broken variants decline on clean masks, write past the
+    # output before declining, or test only the low bit of each mask byte.
+    "compress_decline_f32": {
+        "declines_clean": WRONG_RESULT,
+        "write_past_then_decline": MEMORY_SAFETY,
+        "low_bit_only": WRONG_RESULT,
+    },
+    # A kernel whose output may alias its input. Its broken variant copies
+    # forward, which is right whenever out != x and fails only in place.
+    "reverse_f32": {
+        "wrong_in_place": WRONG_RESULT,
+    },
 }
 # Broken variants that must be caught on one of some value classes and no
 # other: (fixture kernel, variant) -> the classes. The failing case must name
@@ -135,7 +150,10 @@ EXPECT = {
 CAUGHT_BY_CLASS = {
     ("compress_f32", "quiets_signalling"): set(nan_pattern_classes(NAN_SIGNALLING)),
     ("compress_f32", "canonical_nan"): set(OPT_IN),
+    ("compress_decline_f32", "low_bit_only"): set(DIRTY_CLASSES),
 }
+# Broken variants that must be caught specifically on an `alias=true` case.
+CAUGHT_BY_ALIAS = {("reverse_f32", "wrong_in_place")}
 # A broken variant caught only by a scalar set the spec does not list: it clears
 # at most 32 buckets of `tally_u8`'s table, which is right for every listed
 # bucket count and wrong for the larger ones its `draw_scalars` gives. Its step
@@ -156,8 +174,12 @@ _ARCH_EXPECT = {
 # Variants that must pass `check`: fixture kernel -> variants, each in the
 # fixture's `<arch>/passing/` directory. `probed_frame` has the frame of
 # argmax_f32/unprobed_frame, lowered a page at a time in a loop: the stack rule
-# must follow the loop and accept it.
-PASSING = {"argmax_f32": ["probed_frame"]}
+# must follow the loop and accept it. `accepts_dirty` serves dirty masks
+# without declining, proving `declines` is permissive.
+PASSING = {
+    "argmax_f32": ["probed_frame"],
+    "compress_decline_f32": ["accepts_dirty"],
+}
 # The header of a synthetic disassembly, as objdump prints the kernel's symbol.
 _STACK_HEADER = "0000000000000000 <k>:"
 # Synthetic disassemblies the stack rule is tried on, without building
@@ -260,6 +282,16 @@ _NAN_PATTERN_SEED = 419
 _NAN_SOME_MIN_N = 64
 # A name that is not a NaN pattern, which the spec format must refuse.
 _UNKNOWN_NAN_PATTERN = "quiet"
+# The seed the dirty boolean classes are inspected with, and the smallest size
+# at which `dirty_some` must hold a byte above 1 (share DIRTY_SHARE = 0.2).
+_DIRTY_SEED = 273
+_DIRTY_SOME_MIN_N = 64
+# An unknown architecture name, which `Out(..., on=...)` must refuse.
+_UNKNOWN_ARCH = "riscv64"
+# The fixed sweep cap for the `on=` architecture-capability probe spec.
+_ALIAS_PROBE_MAX_N = 16
+# Return types `declines` must refuse.
+_BAD_DECLINE_RETURNS = ("void", "f32", "f64", "bool")
 
 # The spec the `edges` class is inspected on: a histogram, whose edges are
 # many, in ranges of every scale up to the top of float64. Its sizes stop
@@ -486,6 +518,12 @@ def _broken_outcome(name: str, variant: str, expected: str, shared: Built | None
         return Outcome(label, False, f"was NOT caught (expected: {expected})")
     caught_correctly = result.failure.category == expected and result.failure.who == KERNEL
     classes = CAUGHT_BY_CLASS.get((name, variant))
+    if caught_correctly and (name, variant) in CAUGHT_BY_ALIAS:
+        is_alias = Case.parse(result.failure.case).alias if result.failure.case else False
+        if not is_alias:
+            return Outcome(label, False, f"caught as {_describe_failure(result)} [{result.failure.case}], "
+                                         "expected on an alias=true case")
+        return Outcome(label, True, f"caught as {_describe_failure(result)} [{result.failure.case}]")
     if caught_correctly and classes is not None:
         picked = {cls for _arg, cls, _p in Case.parse(result.failure.case).picks} if result.failure.case else set()
         if not picked & classes:
@@ -798,19 +836,19 @@ def _exact_sum_outcomes() -> Iterator[Outcome]:
                   found[0] if found else "whole, nonzero, every sum exact, at every size")
 
 
-def _nan_pattern_spec(dtype_name: str, patterns: tuple = NAN_PATTERNS) -> Kernel:
-    """Build a spec whose one input opts into NaN patterns, for inspecting the classes without running a kernel.
+def _nan_pattern_spec(dtype_name: str, patterns: tuple | None = None) -> Kernel:
+    """Build a spec whose first input uses `patterns` (default: all NaN patterns) and whose second opts out.
 
     Args:
         dtype_name: `f32` or `f64`.
-        patterns: The input's `nan_patterns`.
+        patterns: The first input's `nan_patterns`, or None for the default.
 
     Returns:
-        A spec with the input `x` and a second input `y` of the same type
-        that opts into nothing.
+        A spec with the input `x` (using `patterns`) and a second input `y` of
+        the same type that explicitly opts out with `nan_patterns=()`.
     """
     return Kernel(name="nan_patterns_probe", returns="void",
-                  args=[In("x", dtype_name, nan_patterns=patterns), In("y", dtype_name), Size("n")],
+                  args=[In("x", dtype_name, nan_patterns=patterns), In("y", dtype_name, nan_patterns=()), Size("n")],
                   oracle=lambda x, y: None)
 
 
@@ -864,9 +902,9 @@ def _nan_pattern_flaws(dtype_name: str) -> list[str]:
     plain, positional = arg_classes(k.ins[0])
     general = set(sum(classes(dtype_name), []))
     if general & set(OPT_IN):
-        found.append(f"{dtype_name}: {sorted(general & set(OPT_IN))} given to every argument")
+        found.append(f"{dtype_name}: {sorted(general & set(OPT_IN))} in general classes()")
     if set(sum(arg_classes(k.ins[1]), [])) & set(OPT_IN):
-        found.append(f"{dtype_name}: an argument without nan_patterns has a NaN pattern class")
+        found.append(f"{dtype_name}: an argument opting out with nan_patterns=() still has a NaN pattern class")
     one = _nan_pattern_spec(dtype_name, (NAN_SIGNALLING,))
     if set(sum(arg_classes(one.ins[0]), [])) & set(OPT_IN) != set(nan_pattern_classes(NAN_SIGNALLING)):
         found.append(f"{dtype_name}: nan_patterns=('signalling',) did not give exactly that pattern's classes")
@@ -874,7 +912,7 @@ def _nan_pattern_flaws(dtype_name: str) -> list[str]:
         for pattern in NAN_PATTERNS:
             some, at = nan_pattern_classes(pattern)
             if some not in plain or at not in positional:
-                found.append(f"{dtype_name}: x opts into {pattern!r} and lacks its classes")
+                found.append(f"{dtype_name}: x defaults to {pattern!r} and lacks its classes")
                 return found
             a = build_inputs(k, Case(n, "end", _NAN_PATTERN_SEED, (("x", some, 0), ("y", RANDOM, 0))))["x"]
             flaw = _nan_bits_flaw(a, pattern)
@@ -907,7 +945,132 @@ def _nan_pattern_outcomes() -> Iterator[Outcome]:
     except ValueError:
         pass
     yield Outcome("nan patterns (values)", not found,
-                  found[0] if found else "every NaN of its class's pattern, one pattern to an array, on opted inputs only")
+                  found[0] if found else "on by default for every float input, opt-out works, one pattern to an array")
+
+
+def _dirty_bool_outcomes() -> Iterator[Outcome]:
+    """Check that dirty boolean classes produce bytes in [2, 255] and reach every bool input."""
+    k = Kernel(name="dirty_probe", returns="void", args=[In("mask", "bool"), Size("n")], oracle=lambda mask: None)
+    found = []
+    if set(sum(classes("bool"), [])) & set(DIRTY_CLASSES):
+        found.append("dirty classes leaked into general classes('bool')")
+    plain, positional = arg_classes(k.ins[0])
+    if DIRTY_SOME not in plain or DIRTY_ALL not in plain or DIRTY_AT not in positional:
+        found.append("bool input lacks dirty_some, dirty_all or dirty_at")
+    seen_bytes: set[int] = set()
+    for n in sizes(1, 65):
+        all_arr = build_inputs(k, Case(n, "end", _DIRTY_SEED, (("mask", DIRTY_ALL, 0),)))["mask"].view(np.uint8)
+        if not ((all_arr >= DIRTY_MIN_BYTE) & (all_arr <= DIRTY_MAX_BYTE)).all():
+            found.append(f"dirty_all at n={n}: byte outside [{DIRTY_MIN_BYTE}, {DIRTY_MAX_BYTE}]")
+            break
+        seen_bytes.update(int(b) for b in np.unique(all_arr))
+        some_arr = build_inputs(k, Case(n, "end", _DIRTY_SEED, (("mask", DIRTY_SOME, 0),)))["mask"].view(np.uint8)
+        if n >= _DIRTY_SOME_MIN_N and not (some_arr > 1).any():
+            found.append(f"dirty_some at n={n}: no byte above 1")
+            break
+        p = n // 2
+        at_arr = build_inputs(k, Case(n, "end", _DIRTY_SEED, (("mask", DIRTY_AT, p),)))["mask"].view(np.uint8)
+        dirty_positions = list(np.flatnonzero(at_arr > 1))
+        if dirty_positions != [p]:
+            found.append(f"dirty_at@{p} at n={n}: dirty bytes at {dirty_positions[:4]}, not [{p}]")
+            break
+    missing = [b for b in DIRTY_BYTES if b not in seen_bytes]
+    if missing:
+        found.append(f"dirty_all across n=1..65 missed sentinel bytes {missing}")
+    if not any(b not in DIRTY_BYTES for b in seen_bytes):
+        found.append("dirty_all across n=1..65 never drew a byte outside DIRTY_BYTES")
+    yield Outcome("dirty booleans (values)", not found,
+                  found[0] if found else "bytes 2, 128, 255 and drawn bytes in [2, 255] on every bool input")
+
+
+def _decline_alias_format_outcomes() -> Iterator[Outcome]:
+    """Check spec validation, `on=` architecture gating, `alias` round-tripping, and generated glue."""
+    dirty = Declines(when=lambda x: False, why="test")
+    bad_specs = {
+        "declines with InOut": lambda: Kernel(
+            name="bad", returns="usize", args=[InOut("x", "f64"), Size("n")],
+            oracle=lambda x: x, declines=dirty,
+        ),
+        "declines with aliased Out": lambda: Kernel(
+            name="bad", returns="usize", args=[In("x", "f64"), Out("out", "f64", alias="x"), Size("n")],
+            oracle=lambda x: x, declines=dirty,
+        ),
+        **{
+            f"declines with returns={ret!r}": (lambda r=ret: Kernel(
+                name="bad", returns=r, args=[In("x", "f64"), Size("n")],
+                oracle=lambda x: 0, declines=dirty,
+            ))
+            for ret in _BAD_DECLINE_RETURNS
+        },
+        "on without alias": lambda: Kernel(
+            name="bad", returns="void", args=[In("x", "f64"), Out("out", "f64", on=(ARM64,)), Size("n")],
+            oracle=lambda x: x,
+        ),
+        "unknown arch in on": lambda: Kernel(
+            name="bad", returns="void",
+            args=[In("x", "f64"), Out("out", "f64", alias="x", on=(_UNKNOWN_ARCH,)), Size("n")],
+            oracle=lambda x: x,
+        ),
+        "empty on": lambda: Kernel(
+            name="bad", returns="void",
+            args=[In("x", "f64"), Out("out", "f64", alias="x", on=()), Size("n")],
+            oracle=lambda x: x,
+        ),
+        "alias of unknown In": lambda: Kernel(
+            name="bad", returns="void", args=[In("x", "f64"), Out("out", "f64", alias="y"), Size("n")],
+            oracle=lambda x: x,
+        ),
+        "alias of different dtype": lambda: Kernel(
+            name="bad", returns="void", args=[In("x", "f32"), Out("out", "f64", alias="x"), Size("n")],
+            oracle=lambda x: x,
+        ),
+        "alias with used=return": lambda: Kernel(
+            name="bad", returns="usize",
+            args=[In("x", "f64"), Out("out", "f64", used=USED_RETURN, alias="x"), Size("n")],
+            oracle=lambda x: x,
+        ),
+    }
+    accepted = []
+    for what, build in bad_specs.items():
+        try:
+            build()
+        except ValueError:
+            continue
+        accepted.append(what)
+    yield Outcome("declines & alias (bad specs)", not accepted,
+                  f"accepted {accepted[0]}" if accepted else "invalid declines, alias and on= combinations are refused")
+
+    found = []
+    for target, other in ((ARM64, X86_64), (X86_64, ARM64)):
+        probe = Kernel(
+            name="alias_on_probe", returns="void",
+            args=[In("x", "f32"), Out("out", "f32", alias="x", on=(target,)), Size("n")],
+            oracle=lambda x: x, check_max_n=_ALIAS_PROBE_MAX_N,
+        )
+        on_cases = list(fixed_cases(probe, arch=target))
+        off_cases = list(fixed_cases(probe, arch=other))
+        if not any(c.alias for c in on_cases):
+            found.append(f"on=({target!r},) produced no alias cases for {target}")
+        if any(c.alias for c in off_cases):
+            found.append(f"on=({target!r},) produced alias cases for {other}")
+        aliased = next((c for c in on_cases if c.alias), None)
+        if aliased is not None and Case.parse(str(aliased)) != aliased:
+            found.append(f"Case.parse did not round-trip {str(aliased)!r}")
+    # A declining kernel that returns a float through a one-element output buffer.
+    float_out = Kernel(
+        name="decline_float_out_probe", returns="usize",
+        args=[In("x", "f64"), Out("result", "f64", capacity=1), Size("n")],
+        oracle=lambda x: x.sum(),
+        declines=Declines(when=lambda x: not np.isfinite(x.sum()), why="non-finite sum"),
+    )
+    if element_count(float_out.out, 100, capacity=True) != 1:
+        found.append("capacity=1 output did not size to 1")
+    header_text = _header(float_out).read_text()
+    if "#define HK_KERNEL_DECLINED (SIZE_MAX)" not in header_text:
+        found.append("generated kernel.h did not define HK_KERNEL_DECLINED for declining usize kernel")
+    yield Outcome("declines & alias (on= and glue)", not found,
+                  found[0] if found else "on= scopes alias cases per architecture, Case round-trips, "
+                  "and kernel.h defines HK_KERNEL_DECLINED")
 
 
 def _draw_spec(draw, **fields) -> Kernel:
@@ -1464,7 +1627,8 @@ def _outcomes(speed: bool) -> list[Outcome]:
         correct_futures = {pool.submit(_correct_outcome, name): name for name in expected}
         # Neither builds a library: they read specs and make inputs.
         unbuilt = [*_drawn_outcomes(), *_unprepared_outcomes(), *_times_outcomes(), *_exact_sum_outcomes(),
-                   *_nan_pattern_outcomes(), *_edges_outcomes(), *_draw_format_outcomes(),
+                   *_nan_pattern_outcomes(), *_dirty_bool_outcomes(), *_decline_alias_format_outcomes(),
+                   *_edges_outcomes(), *_draw_format_outcomes(),
                    *_large_classes_outcomes(), *_timed_classes_outcomes(), *_set_distributions_outcomes(),
                    *_stack_outcomes(), *_listing_outcomes()]
         for future in as_completed(correct_futures):
