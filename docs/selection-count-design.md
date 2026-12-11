@@ -148,3 +148,23 @@ It also needs a decision that is not this document's. Without the pass the bindi
 ### Decision on x86-64
 
 **Nothing in the binding changes for few selected.** With half selected every statement is within about 10% of the kernel but the uint8 kernel's two (81% and 83%); with few selected `x[mask]` on int32 is at 87% and on int16 at 90%, and `np.nonzero` (77%) and `x[mask]` on uint8 (81%) are not. The one path past the pass waits on issue 273, point 4, and even then `np.nonzero` with few selected would reach about 84% of the kernel in C, short of the target: what is left there is the copy of the indices out of the buffer, 8 bytes for every True byte, against a kernel that writes them in 36 µs. Issue 483 records these figures.
+
+## What changed in the building
+
+Once [issue 273](https://github.com/sofeikov/hotkernels/issues/273) made every mask kernel safe against dirty bytes without a binding pre-scan (`compress_u8`, `compress_i16` and the x86-64 kernels accept any non-zero byte; ARM64 `compress_f32`, `compress_f64` and `nonzero_from_bool` decline with `HK_KERNEL_DECLINED`), the bounded-buffer sparse path described above was built for both `hk_try_compress` (`hook_index.c`) and `nonzero_indices` (`hook_method.c`) ([issue 482](https://github.com/sofeikov/hotkernels/issues/482)):
+
+1. **Piece 0 probes density on the stack.** The first piece of up to 2,048 elements runs into a 16 KB stack buffer (`COMPRESS_BLOCK` / `NONZERO_BLOCK`). Arrays of up to 2,048 elements finish in that single call without touching the per-thread buffer or counting the mask.
+2. **Sparse prefixes skip `hk_mask_count_nonzero`.** When piece 0 selects at most 12.5% of its elements (`COMPRESS_SPARSE_LIMIT` = 256, or any density for 1-byte elements where copying beats counting), the kernel continues in pieces straight into a reusable 1 MB per-thread scratch buffer (`hk_select_buffer`, freed on thread exit via `pthread_key_create`). If the whole array fits, the result is allocated at the exact count and copied out — `hk_mask_count_nonzero` is never called.
+3. **Dense prefixes and buffer overflows switch cleanly.** If piece 0 selects more than 12.5%, or if the 1 MB buffer fills mid-mask, only the remaining tail `[done, n)` is counted with `hk_mask_count_nonzero`, the final array is allocated at `placed + rest_count`, the prefix is copied to its front, and `compress_into` / `nonzero_into` finishes the tail directly into the result.
+
+Measured on the Apple M1 Pro with `uv run delivery time --only compress` / `--only nonzero` and `uv run judge run` in the same minutes (load average ~32, 1,048,576 elements):
+
+| Statement | From Python | Kernel alone (judge) | Share by time | Before ([Where it stands](#where-it-stands)) |
+|---|---|---|---|---|
+| `x[mask]`, int32 (`compress_f32`), few selected | 63.4 µs | 59.9 µs | **94.5%** | 85% (74.1 µs) |
+| `np.nonzero(mask)`, few selected (`nonzero_from_bool`) | 54.7 µs | 48.6 µs | **88.8%** | 79% (60.3 µs) |
+| `x[mask]`, float32, half selected | 136 µs | 127.0 µs | **93.4%** | 91% (138 µs) |
+| `x[mask]`, int32, half selected | 137 µs | 127.0 µs | **92.7%** | 88% (143 µs) |
+| `np.nonzero(mask)`, half selected | 153 µs | 141.4 µs | **92.4%** | 95% (153 µs) |
+
+The C binding code is shared with x86-64; native x86-64 verification and timings remain tracked in [issue 483](https://github.com/sofeikov/hotkernels/issues/483).
