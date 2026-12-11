@@ -69,10 +69,22 @@ SIZE_N = "n"
 # Name of the scalar set in which every Scalar has its own `value`. It always
 # exists, is always checked and is always timed.
 DEFAULT_SCALARS = "default"
+# The architectures the judge knows, by the name of their kernel directory.
+ARM64, X86_64 = "arm64", "x86_64"
+ARCHITECTURES = (ARM64, X86_64)
+
+# Return types a declining kernel may have, and the sentinel each returns to
+# decline a call: all ones in the 64-bit integer result register (`SIZE_MAX`
+# for `usize`, `-1` for `i64`).
+DECLINE_SENTINELS: dict[str, int] = {"usize": (1 << 64) - 1, "i64": -1}
+# C expressions for the decline sentinel, defined as `HK_KERNEL_DECLINED` in
+# the generated header when a spec declares declines.
+DECLINE_C_EXPR: dict[str, str] = {"usize": "SIZE_MAX", "i64": "INT64_C(-1)"}
+
 # Words a case description uses for its own fields (`n=4 arr=end seed=1
-# scalars=wide unprepared=a x=random`), which an argument or a scalar set must
-# not be named.
-RESERVED_NAMES = ("n", "arr", "seed", "scalars", "unprepared")
+# scalars=wide unprepared=a alias=true x=random`), which an argument or a
+# scalar set must not be named.
+RESERVED_NAMES = ("n", "arr", "seed", "scalars", "unprepared", "alias")
 # Start of the name of the value class an argument with `draws_from` gets:
 # `from_a` for one drawn from the argument `a`.
 DRAWN_PREFIX = "from_"
@@ -169,6 +181,23 @@ def drawn_class(arg) -> str | None:
 
 
 @dataclass(frozen=True)
+class Declines:
+    """Inputs on which a kernel may decline and hand the call back to NumPy.
+
+    A declining kernel returns all ones in its integer result register
+    (`SIZE_MAX` for `usize`, `-1` for `i64`). Where `when` is true the judge
+    accepts either a decline or NumPy's result; where it is false a decline
+    fails as a wrong result.
+    """
+
+    # Predicate over the oracle's arguments (inputs and scalars, in order)
+    # returning True when the kernel is permitted to decline the call.
+    when: Callable
+    # Short phrase naming the declined inputs, shown in failure messages.
+    why: str
+
+
+@dataclass(frozen=True)
 class In:
     """A read-only input buffer."""
 
@@ -224,13 +253,21 @@ class In:
     # kernel with scalars.
     edges: Callable | None = None
     # NaN bit patterns this argument is also tried with: names from
-    # NAN_PATTERNS. Each gives it a scattered class and a positional one
-    # (`x=nan_signalling_some`, `x=nan_signalling_at@3`), in which every NaN
-    # has that one pattern. For a kernel whose design claims NumPy's bits on
-    # such NaNs: the output is compared byte for byte as on any other class,
-    # so a kernel that is right on them only as numbers fails. Only for a
-    # floating-point argument. See docs/nan-patterns-design.md.
-    nan_patterns: tuple[str, ...] = ()
+    # NAN_PATTERNS, or None for the default (all of NAN_PATTERNS on a
+    # floating-point input, none on any other). Each gives it a scattered
+    # class and a positional one (`x=nan_signalling_some`,
+    # `x=nan_signalling_at@3`), in which every NaN has that one pattern.
+    # Pass an empty tuple or a subset only to opt out of patterns on which
+    # NumPy has no single answer (issue 272). Only for a floating-point
+    # argument. See docs/decline-design.md.
+    nan_patterns: tuple[str, ...] | None = None
+
+    @property
+    def resolved_nan_patterns(self) -> tuple[str, ...]:
+        """The NaN bit patterns tried on this input: all of NAN_PATTERNS for floats unless opted out."""
+        if self.nan_patterns is not None:
+            return self.nan_patterns
+        return NAN_PATTERNS if self.dtype in FLOAT_DTYPES else ()
 
 
 @dataclass(frozen=True)
@@ -256,6 +293,24 @@ class Out:
     # the capacity is still a failure. Needs used=USED_RETURN. A binding must
     # never show a caller the unreported part of such a buffer.
     scratch: bool = False
+    # Name of an In argument that this output buffer may alias: the kernel is
+    # also checked with both arguments pointing at the same writable buffer, as
+    # in `np.clip(x, lo, hi, out=x)`. None when the output never aliases an input.
+    alias: str | None = None
+    # Architectures on which `alias` is checked, from ARCHITECTURES, or None for
+    # every architecture. Only valid when `alias` is set.
+    on: tuple[str, ...] | None = None
+
+    def aliases_on(self, arch: str) -> bool:
+        """Return whether this output is checked in place on `arch`.
+
+        Args:
+            arch: Architecture name, from ARCHITECTURES.
+
+        Returns:
+            True when `alias` is set and `on` is None or includes `arch`.
+        """
+        return self.alias is not None and (self.on is None or arch in self.on)
 
 
 @dataclass(frozen=True)
@@ -272,7 +327,7 @@ class InOut:
     # Element type: a key of DTYPES.
     dtype: str
     # NaN bit patterns this buffer is also tried with, as for an In.
-    nan_patterns: tuple[str, ...] = ()
+    nan_patterns: tuple[str, ...] | None = None
     # An in-place buffer always has as many elements as the Size argument says,
     # is filled completely, and is never scratch. These mirror the fields of In
     # and Out so the judge can treat it as either.
@@ -280,11 +335,31 @@ class InOut:
     capacity = SIZE_N
     used = USED_CAPACITY
     scratch = False
+    alias = None
+    on = None
     prepare = None
     classes = None
     draws_from = None
     unprepared = False
     edges = None
+
+    @property
+    def resolved_nan_patterns(self) -> tuple[str, ...]:
+        """The NaN bit patterns tried on this buffer: all of NAN_PATTERNS for floats unless opted out."""
+        if self.nan_patterns is not None:
+            return self.nan_patterns
+        return NAN_PATTERNS if self.dtype in FLOAT_DTYPES else ()
+
+    def aliases_on(self, arch: str) -> bool:
+        """Return False: an InOut buffer is always in place and has no separate alias mode.
+
+        Args:
+            arch: Architecture name, unused.
+
+        Returns:
+            False.
+        """
+        return False
 
 
 @dataclass(frozen=True)
@@ -450,6 +525,9 @@ class Kernel:
     # extremes of it on purpose. A scalar it leaves out keeps its default.
     # Drawn sets are never timed.
     draw_scalars: Callable | None = None
+    # Inputs on which the kernel may decline by returning all ones in its
+    # integer result register, or None when it must serve its whole domain.
+    declines: Declines | None = None
     # The drawn sets resolved so far, by name: drawing again gives the same
     # values, and a case asks for its set's values several times.
     _drawn: dict = field(default_factory=dict, init=False, repr=False, compare=False)
@@ -490,6 +568,8 @@ class Kernel:
         self._check_exact_on()
         self._check_edges()
         self._check_nan_patterns()
+        self._check_alias()
+        self._check_declines()
 
     def _check_exact_on(self) -> None:
         """Reject an `exact_on` that is not a list of class names, or that no input could use.
@@ -523,13 +603,84 @@ class Kernel:
         """Reject `nan_patterns` that is not a tuple of names from NAN_PATTERNS, or on an input that is not floating-point."""
         for a in self.ins:
             patterns = a.nan_patterns
-            if not patterns:
+            if patterns is None:
                 continue
             if a.dtype not in FLOAT_DTYPES:
                 raise ValueError(f"{self.name}: {a.name} has nan_patterns, but is {a.dtype}, not floating-point")
             if not isinstance(patterns, tuple) or set(patterns) - set(NAN_PATTERNS) or len(set(patterns)) != len(patterns):
                 raise ValueError(f"{self.name}: nan_patterns of {a.name} must be a tuple of distinct names "
                                  f"from {NAN_PATTERNS}, not {patterns!r}")
+
+    def _check_alias(self) -> None:
+        """Reject an invalid `alias` or `on` declaration on an Out buffer.
+
+        An aliased output must name an In argument of the same element type and
+        declared length, fill its whole capacity, and not be scratch. `on` is
+        allowed only beside `alias` and must name one or more known
+        architectures.
+        """
+        ins = {a.name: a for a in self.args if isinstance(a, In)}
+        for a in self.outs:
+            if not isinstance(a, Out):
+                continue
+            if a.on is not None:
+                if a.alias is None:
+                    raise ValueError(f"{self.name}: {a.name} has on={a.on!r}, which needs alias")
+                if (not isinstance(a.on, tuple) or not a.on or set(a.on) - set(ARCHITECTURES)
+                        or len(set(a.on)) != len(a.on)):
+                    raise ValueError(f"{self.name}: on of {a.name} must be a non-empty tuple of distinct names "
+                                     f"from {ARCHITECTURES}, not {a.on!r}")
+            if a.alias is None:
+                continue
+            target = ins.get(a.alias)
+            if target is None:
+                raise ValueError(f"{self.name}: {a.name} aliases {a.alias!r}, which is not an In argument")
+            if target.dtype != a.dtype:
+                raise ValueError(f"{self.name}: {a.name} is {a.dtype} and aliases {target.name}, "
+                                 f"which is {target.dtype}")
+            if a.capacity != target.len:
+                raise ValueError(f"{self.name}: {a.name} has capacity {a.capacity!r} and aliases "
+                                 f"{target.name}, whose length is {target.len!r}")
+            if a.used != USED_CAPACITY or a.scratch:
+                raise ValueError(f"{self.name}: aliased output {a.name} must fill its capacity and not be scratch")
+
+    def _check_declines(self) -> None:
+        """Reject `declines` with an unsupported return type or beside an in-place or aliased output.
+
+        A kernel that writes into the caller's memory (`InOut` or an `alias`
+        output) cannot decline half-way, because it would leave the caller's
+        array half modified. A declining kernel signals a decline by returning
+        all ones in its integer result register, which requires a return type
+        in DECLINE_SENTINELS.
+        """
+        if self.declines is None:
+            return
+        if not isinstance(self.declines, Declines):
+            raise ValueError(f"{self.name}: declines must be a Declines instance, not {self.declines!r}")
+        if not callable(self.declines.when):
+            raise ValueError(f"{self.name}: declines.when must be a function, not {self.declines.when!r}")
+        if not isinstance(self.declines.why, str) or not self.declines.why.strip():
+            raise ValueError(f"{self.name}: declines.why must be a non-empty string, not {self.declines.why!r}")
+        if self.returns not in DECLINE_SENTINELS:
+            raise ValueError(f"{self.name}: declines needs returns in {tuple(DECLINE_SENTINELS)}, "
+                             f"not {self.returns!r}")
+        if any(isinstance(a, InOut) for a in self.args):
+            raise ValueError(f"{self.name}: a kernel with an InOut buffer cannot declare declines; "
+                             "it writes into the caller's memory")
+        if any(isinstance(a, Out) and a.alias is not None for a in self.outs):
+            raise ValueError(f"{self.name}: a kernel with an aliased output cannot declare declines; "
+                             "it writes into the caller's memory")
+
+    def alias_active(self, arch: str) -> bool:
+        """Return whether this kernel's output is checked in place on `arch`.
+
+        Args:
+            arch: Architecture name, from ARCHITECTURES.
+
+        Returns:
+            True when the kernel has an Out with `alias` enabled on `arch`.
+        """
+        return isinstance(self.out, Out) and self.out.aliases_on(arch)
 
     def _check_multiples(self) -> None:
         """Reject a Times size anywhere but on an Out, and one that is not a positive whole number.

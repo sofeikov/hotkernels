@@ -13,7 +13,8 @@ Lloop:
     ldr     w7, [x0, x4, lsl #2]
     str     w7, [x2, x5, lsl #2]
     ldrb    w6, [x1, x4]
-    add     x5, x5, x6
+    cmp     w6, #0
+    cinc    x5, x5, ne
     add     x4, x4, #1
     b       Lloop
 Ldone:

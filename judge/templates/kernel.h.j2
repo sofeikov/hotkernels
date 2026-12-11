@@ -4,5 +4,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+{% if declined_value %}
+
+#define HK_KERNEL_DECLINED ({{ declined_value }})
+{% endif %}
 
 {{ prototype }};

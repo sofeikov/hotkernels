@@ -49,7 +49,16 @@ A kernel whose answer changes at values the scalars give, such as a histogram's 
 
 ## NaNs of several bit patterns
 
-Every NaN the general classes make is `np.nan`. A kernel that must return NumPy's bits on other NaNs, because it moves elements without computing on them, or because its design says so, declares `In("x", "f64", nan_patterns=NAN_PATTERNS)`, and the judge also fills `x` with quiet NaNs that have a payload, with `-np.nan` and with signalling NaNs (`x=nan_payload_some`, `x=nan_signalling_at@3`), one pattern to an array, compared byte for byte. Name only the patterns the kernel's domain includes: `nan_patterns=(NAN_PAYLOAD, NAN_NEGATIVE)` where the binding sends a signalling NaN to NumPy. Leave the field out where NumPy itself does not pin down which NaN comes out, as for arithmetic. `kernels/clip_f64/spec.py` and `kernels/cummax_f64/spec.py` are working examples; the design is in [docs/nan-patterns-design.md](../docs/nan-patterns-design.md).
+Every NaN the general classes make is `np.nan`. Every floating-point input also gets quiet NaNs with a payload, `-np.nan` and signalling NaNs (`x=nan_payload_some`, `x=nan_signalling_at@3`) by default, one pattern to an array, compared byte for byte. Opt out with `nan_patterns=()` or a subset such as `nan_patterns=(NAN_PAYLOAD, NAN_NEGATIVE)` only where NumPy itself has no single answer ([issue 272](https://github.com/sofeikov/hotkernels/issues/272)). The design is in [docs/nan-patterns-design.md](../docs/nan-patterns-design.md) and [docs/decline-design.md](../docs/decline-design.md).
+
+## Dirty boolean masks, declines, and aliased outputs
+
+Every `bool` input is also tried with bytes from 2 to 255 (`dirty_some`, `dirty_all`, `dirty_at`), which NumPy treats as `True`.
+
+- **Declining.** A kernel that hands back rare inputs (a mask byte above 1, a signalling NaN, a non-finite sum) declares `Kernel(declines=Declines(when=fn, why=text))`, returns `usize` or `i64`, and signals a decline by returning all ones (`SIZE_MAX` or `-1`; `HK_KERNEL_DECLINED` in `naive.c`). A kernel that would return `f32`/`f64` writes its result to `Out("result", dtype, capacity=1)` and returns `usize` (`0` on success). `declines` is refused beside `InOut` or an `alias` output, because a kernel writing into caller memory cannot decline half-way. `judge/fixtures/compress_decline_f32/` is a working example.
+- **Aliasing.** A kernel that supports `out=x` declares `Out("out", dtype, alias="x")` (optionally scoped with `on=("x86_64",)`). On active architectures the judge also runs `alias=true` cases with both pointers targeting the same writable guarded buffer. `judge/fixtures/reverse_f32/` is a working example.
+
+The full design is in [docs/decline-design.md](../docs/decline-design.md).
 
 ## Inputs outside the domain
 

@@ -6,10 +6,11 @@
 // just past the returned count, which is why `out` is a scratch buffer. The
 // store never passes the capacity, because k never runs ahead of i.
 size_t compress_scratch_f32(const float *x, const bool *mask, float *out, size_t n) {
+    const unsigned char *bytes = (const unsigned char *)mask;
     size_t k = 0;
     for (size_t i = 0; i < n; i++) {
         out[k] = x[i];
-        k += mask[i];
+        k += bytes[i] != 0;
     }
     return k;
 }
