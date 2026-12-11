@@ -1,7 +1,8 @@
 .intel_syntax noprefix
-# double sum_f64(const double *x, size_t n);
+# size_t sum_f64(const double *x, double *result, size_t n);
 #
-# rdi = x, rsi = n. Returns np.sum(x) in xmm0, bit for bit: the additions of
+# rdi = x, rsi = result, rdx = n. Writes np.sum(x) to *result and returns 0 when
+# finite, or SIZE_MAX (-1) to decline when the sum is infinite or NaN: the additions of
 # NumPy's pairwise summation, in its order (spec.py and naive.c):
 #
 #   pairwise(x, n), n < 8:     x[0] + x[1] + ... one after another from +0.0
@@ -246,6 +247,8 @@
     .type sum_f64, @function
     .p2align 4
 sum_f64:
+    mov     r11, rsi                    # result pointer (untouched in short/leaf/pair)
+    mov     rsi, rdx                    # n
     cmp     rsi, 8
     jb      .Lshort
     mov     r8, rdi
@@ -277,11 +280,20 @@ sum_f64:
     dec     rsi
     jnz     .Lshort_loop
 .Lreturn:
+    vmovsd  qword ptr [r11], xmm0
+    vmovq   rax, xmm0
+    shr     rax, 52
+    and     eax, 0x7ff
+    cmp     eax, 0x7ff
+    sete    al
+    movzx   eax, al
+    neg     rax
     ret
 
     # ---- More than 128 elements: the walk.
 .Ltree:
     sub     rsp, FRAME_BYTES
+    mov     [rsp - 24], r11             # result pointer, below the frame
     vbroadcastsd ymm15, [rip + .Lone]
     mov     r10, rsp
     mov     [rsp - 8], rsi              # n, below the frame
@@ -344,10 +356,19 @@ sum_f64:
     jmp     .Lascend
 
 .Lwalk_done:
+    mov     r11, [rsp - 24]
     add     rsp, FRAME_BYTES
 .Lfinish:
     vxorpd  xmm1, xmm1, xmm1
     vaddsd  xmm0, xmm0, xmm1            # 0.0 + pairwise: a zero becomes +0.0
+    vmovsd  qword ptr [r11], xmm0
+    vmovq   rax, xmm0
+    shr     rax, 52
+    and     eax, 0x7ff
+    cmp     eax, 0x7ff
+    sete    al
+    movzx   eax, al
+    neg     rax
     vzeroupper
     ret
 

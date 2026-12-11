@@ -39,7 +39,7 @@ random sizes to several million; the judge's fresh cases reach 5,000.
 """
 import numpy as np
 
-from judge.spec import In, Kernel, Size
+from judge.spec import Declines, In, Kernel, Out, Size
 
 
 def oracle(x):
@@ -51,34 +51,28 @@ def oracle(x):
     Returns:
         The sum as a float64 scalar, added in NumPy's pairwise order.
     """
-    return np.sum(x)
+    with np.errstate(over="ignore", invalid="ignore"):
+        return np.sum(x)
 
 
-def _finite_sum(x):
-    """Bring an input into the domain: an array whose sum in NumPy's order is finite.
+def _not_finite(x):
+    """Return whether NumPy's sum of `x` is not finite (an infinity or a NaN).
 
     Args:
         x: A generated float64 array.
 
     Returns:
-        `x` itself when its sum is finite. Otherwise a new array in which
-        every NaN and infinity is +0.0 and the rest is halved until the
-        sum is finite: an array of the largest values keeps
-        values that are large, and one of zeros, denormals or ordinary
-        values with a NaN in it keeps them.
+        True when the pairwise sum is infinite or NaN, so the kernel may
+        decline and let NumPy produce its warning and NaN bits.
     """
     with np.errstate(over="ignore", invalid="ignore"):
-        if np.isfinite(np.sum(x)):
-            return x
-        y = np.where(np.isfinite(x), x, np.float64(0.0)).astype(np.float64)
-        while not np.isfinite(np.sum(y)):
-            y = y * np.float64(0.5)
-    return y
+        return not bool(np.isfinite(np.sum(x)))
 
 
 KERNEL = Kernel(
     name="sum_f64",
-    returns="f64",
-    args=[In("x", "f64", prepare=_finite_sum), Size("n")],
+    returns="usize",
+    args=[In("x", "f64"), Out("result", "f64", capacity=1), Size("n")],
     oracle=oracle,
+    declines=Declines(when=_not_finite, why="a non-finite sum"),
 )

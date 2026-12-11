@@ -163,3 +163,10 @@ Eighteen attempts. Recorded `uv run judge run sum_f64 --unlocked --record` at a 
 ## Recorded on a quiet machine
 
 `uv run judge run sum_f64 --unlocked --record` on 20 November 2026, load average 2.3, nothing else running: 1.31x [1.31 – 1.32] over the naive C and 10.6x over NumPy. Over the C: 2.26x at 16, 1.39x at 64, 1.35x at 256, 1.46x to 1.52x from 1,024 to 16,384, 1.10x from 65,536 to 1,048,576, 1.07x at 4,194,304, 1.01x at 16,777,216. No size is slower than the C.
+
+## 19. Move the non-finite decline into the kernel (issue 273)
+
+- **Idea:** domain change (`docs/decline-design.md`): take `Out("result", "f64", capacity=1)` and return `usize` (`0` when finite, `SIZE_MAX` when infinite or NaN), replacing the binding's post-call `isfinite` check and removing `prepare=_finite_sum` from `spec.py`.
+- **check:** pass (29,817 cases)
+- **Kept:** yes
+- **Notes:** one 4-instruction exponent check at `Lret` (zero inner-loop changes).

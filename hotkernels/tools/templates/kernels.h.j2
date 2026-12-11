@@ -8,6 +8,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef HK_KERNEL_DECLINED
+#define HK_KERNEL_DECLINED SIZE_MAX
+#endif
+
 {% for prototype in prototypes %}
 {{ prototype }};
 {% endfor %}

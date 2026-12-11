@@ -2291,8 +2291,8 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("cast_f64_f32", "x.astype(float32)", "float64", "astype", ("method.astype",), builtin=True),
     KernelInfo("cast_i16_i64", "x.astype(int64)", "int16", "astype", ("method.astype",), builtin=True),
     KernelInfo("sum_u8", "np.sum", "uint8", "sum", ("function.sum", "method.sum")),
-    KernelInfo("sum_f32", "np.sum", "float32", "sum", ("function.sum", "method.sum")),
-    KernelInfo("sum_f64", "np.sum", "float64", "sum", ("function.sum", "method.sum")),
+    KernelInfo("sum_f32", "np.sum", "float32", "sum", ("function.sum", "method.sum"), declines=True),
+    KernelInfo("sum_f64", "np.sum", "float64", "sum", ("function.sum", "method.sum"), declines=True),
     # Loops built into the binding: the sum along a last axis of 1 to 7
     # elements, np.sum(x, axis=-1) and x.sum(axis=-1).
     KernelInfo("sum_rows_f32", "np.sum(x, axis=-1)", "float32", "sum", ("function.sum", "method.sum"), builtin=True),

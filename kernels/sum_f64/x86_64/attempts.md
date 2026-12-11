@@ -97,3 +97,10 @@ Ten attempts, seven kept. Where each size now stops, on this processor:
 - **Beyond it** the third-level cache and memory, at the rate the naive C also gets from them; attempt 9's prefetch gives memory a few percent.
 
 The recorded run was taken again when the binding was added, after the spec and reference had reached `main`: `uv run judge run sum_f64 --record`, locked, on the Intel Core i5-14600KF at a load average of 0.9 to 1.0 with no other judge running. 1.88x [1.88 – 1.89] over the naive C and 10.8x over NumPy. At 1,048,576 elements it is 1.20x [1.19 – 1.20] (85.3 us against 102.0), where the run of this log's building, at a load average of 1.7 to 1.9 with other judges sharing the third-level cache, had 0.99x: that size is in the third-level cache, and its figure depends on what else is using it. The function has no output buffer, so `run` prints no second table.
+
+## 11. Move the non-finite decline into the kernel (issue 273)
+
+- **Idea:** domain change (`docs/decline-design.md`): take `Out("result", "f64", capacity=1)` and return `usize` (`0` when finite, `SIZE_MAX` when infinite or NaN), replacing the binding's post-call `isfinite` check and removing `prepare=_finite_sum` from `spec.py`.
+- **check:** verified via Linux x86-64 CI
+- **Kept:** yes
+- **Notes:** stores `*result` and tests the 11-bit exponent at `.Lreturn` / `.Lfinish` (zero inner-loop changes).

@@ -45,6 +45,13 @@ static float pairwise(const float *x, size_t n) {
     return pairwise(x, half) + pairwise(x + half, n - half);
 }
 
-float sum_f32(const float *x, size_t n) {
-    return 0.0f + pairwise(x, n);
+#include <string.h>
+
+size_t sum_f32(const float *x, float *result, size_t n) {
+    float s = 0.0f + pairwise(x, n);
+    *result = s;
+    uint32_t bits;
+    memcpy(&bits, &s, sizeof(bits));
+    if (((bits >> 23) & 0xFFu) == 0xFFu) return HK_KERNEL_DECLINED;
+    return 0;
 }
