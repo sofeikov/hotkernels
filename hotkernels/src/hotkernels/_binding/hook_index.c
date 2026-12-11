@@ -15,6 +15,8 @@
 // through here: CPython gives them their own pointers.
 #include "binding.h"
 
+#include <pthread.h>
+
 #if defined(__x86_64__)
 #include <immintrin.h>
 #endif
@@ -263,10 +265,44 @@ static inline bool is_integer_array(PyObject *index) {
 // selects more or fewer elements than were counted, the result is dropped and
 // the call goes to NumPy.
 
-// Elements given to the kernel at a time: the block's capacity, and what the
-// buffer on the stack holds. Its float64 elements fill 16 KB. Blocks of 1,024
-// to 16,384 elements timed the same (Apple M1 Pro, a million elements).
+// Elements given to the kernel at a time for the first density probe and for
+// tail pieces near the end of a pre-sized output: the stack buffer holds this
+// many elements (16 KB for float64). Blocks of 1,024 to 16,384 elements timed
+// the same (Apple M1 Pro, a million elements).
 #define COMPRESS_BLOCK 2048
+// Largest selection count in the first COMPRESS_BLOCK elements (12.5%) for
+// which 2-, 4- and 8-byte selections use the per-thread buffer without
+// counting the rest of the mask first. Above this density the copy out of a
+// buffer costs more than hk_mask_count_nonzero (docs/selection-count-design.md).
+#define COMPRESS_SPARSE_LIMIT (COMPRESS_BLOCK / 8)
+
+static pthread_key_t select_buf_key;
+static pthread_once_t select_buf_once = PTHREAD_ONCE_INIT;
+// Kept in TLS as well as in the pthread key so LeakSanitizer on Linux sees
+// the main thread's buffer as a live root at exit, while the pthread key
+// destructor frees any worker thread's buffer when that thread exits.
+static _Thread_local void *select_buf_tls;
+
+static void free_select_buf(void *buf) {
+    free(buf);
+}
+
+static void init_select_buf_key(void) {
+    (void)pthread_key_create(&select_buf_key, free_select_buf);
+}
+
+HK_NOINLINE void *hk_select_buffer(void) {
+    if (select_buf_tls != NULL) return select_buf_tls;
+    pthread_once(&select_buf_once, init_select_buf_key);
+    void *buf = malloc(HK_SELECT_BUF_BYTES);
+    if (buf == NULL) return NULL;
+    if (pthread_setspecific(select_buf_key, buf) != 0) {
+        free(buf);
+        return NULL;
+    }
+    select_buf_tls = buf;
+    return buf;
+}
 
 #if defined(__aarch64__)
 
@@ -367,13 +403,12 @@ static inline size_t compress_block(hk_kernel kernel, const char *x, const bool 
 
 // The elements of the `n` at `x`, of `element` bytes each, that `mask`
 // selects, into `out`, which holds exactly `count` elements: the number of
-// True bytes `mask` had when it was counted. False if the mask no longer
-// selects `count` elements, when `out` is not the selection; nothing is
-// written outside `out` all the same. See the comment above COMPRESS_BLOCK.
+// True bytes `mask` had when it was counted. `on_stack` is a caller-provided
+// scratch buffer of COMPRESS_BLOCK 8-byte words. False if the mask no longer
+// selects `count` elements or a kernel declines, when `out` is not the
+// selection; nothing is written outside `out` all the same.
 static HK_NOINLINE bool compress_into(hk_kernel kernel, const char *x, const bool *mask, size_t n, size_t element,
-                                      char *out, size_t count) {
-    // Doubles, so that it is aligned for any element type the kernels take.
-    double on_stack[COMPRESS_BLOCK];
+                                      char *out, size_t count, double *on_stack) {
     size_t placed = 0;
     for (size_t done = 0; done < n; done += COMPRESS_BLOCK) {
         const size_t block = n - done < COMPRESS_BLOCK ? n - done : COMPRESS_BLOCK;
@@ -388,6 +423,63 @@ static HK_NOINLINE bool compress_into(hk_kernel kernel, const char *x, const boo
         placed += selected;
     }
     return placed == count;
+}
+
+// Run the prefix of a selection without counting the mask first: piece 0 of
+// up to COMPRESS_BLOCK elements runs into `on_stack`, which both finishes
+// arrays of up to COMPRESS_BLOCK elements and measures the mask's density.
+// When the prefix is sparse (at most COMPRESS_SPARSE_LIMIT selected, or any
+// density for 1-byte elements where copying beats counting), the kernel keeps
+// running in pieces straight into this thread's HK_SELECT_BUF_BYTES buffer;
+// if the whole array fits, hk_mask_count_nonzero is never called. If the
+// prefix is dense or the buffer fills before the end of the mask, the
+// remaining mask bytes [done, n) are counted into `*out_rest_count` so the
+// caller can allocate the final array, copy `*out_placed` elements from
+// `*out_src` to its front, and finish [done, n) with compress_into.
+// Returns false if the kernel declines (a dirty mask byte on ARM64).
+static HK_NOINLINE bool compress_prefix(hk_kernel kernel, const char *x, const bool *mask, size_t n, size_t element,
+                                        double *on_stack, char **out_src, size_t *out_placed, size_t *out_done,
+                                        size_t *out_rest_count) {
+    const size_t first_block = n < COMPRESS_BLOCK ? n : COMPRESS_BLOCK;
+    const size_t first = compress_block(kernel, x, mask, (char *)on_stack, first_block);
+    if (first == HK_KERNEL_DECLINED) HK_DECLINE(false);
+    if (first_block == n) {
+        *out_src = (char *)on_stack;
+        *out_placed = first;
+        *out_done = n;
+        *out_rest_count = 0;
+        return true;
+    }
+    const size_t sparse_limit = element == 1 ? COMPRESS_BLOCK : COMPRESS_SPARSE_LIMIT;
+    if (first <= sparse_limit) {
+        char *buf = hk_select_buffer();
+        if (buf != NULL) {
+            const size_t buf_cap = HK_SELECT_BUF_BYTES / element;
+            memcpy(buf, on_stack, first * element);
+            size_t placed = first;
+            size_t done = first_block;
+            while (done < n) {
+                const size_t room = buf_cap - placed;
+                const size_t left = n - done;
+                if (room < left && room < COMPRESS_BLOCK) break;
+                const size_t piece = left < room ? left : room;
+                const size_t found = compress_block(kernel, x + done * element, mask + done, buf + placed * element, piece);
+                if (found == HK_KERNEL_DECLINED) HK_DECLINE(false);
+                placed += found;
+                done += piece;
+            }
+            *out_src = buf;
+            *out_placed = placed;
+            *out_done = done;
+            *out_rest_count = done < n ? hk_mask_count_nonzero((const uint8_t *)mask + done, n - done) : 0;
+            return true;
+        }
+    }
+    *out_src = (char *)on_stack;
+    *out_placed = first;
+    *out_done = first_block;
+    *out_rest_count = hk_mask_count_nonzero((const uint8_t *)mask + first_block, n - first_block);
+    return true;
 }
 
 // The selection of an array of at most HK_STACK_SCRATCH_BYTES: the kernel run
@@ -434,31 +526,44 @@ HK_NOINLINE PyObject *hk_try_compress(PyObject *array, PyObject *selector) {
     PyArrayObject *x = (PyArrayObject *)array, *mask = (PyArrayObject *)selector;
     const npy_intp n = PyArray_SIZE(x);
     if (n != PyArray_SIZE(mask)) HK_DECLINE(NULL);
-    if ((size_t)n * (size_t)PyArray_ITEMSIZE(x) <= HK_STACK_SCRATCH_BYTES) {
+    const size_t element = (size_t)PyArray_ITEMSIZE(x);
+    if ((size_t)n * element <= HK_STACK_SCRATCH_BYTES) {
         return compress_small(kernel, type_num, x, mask, n);
     }
 
-    size_t counted;
+    double on_stack[COMPRESS_BLOCK];
+    const char *x_data = PyArray_DATA(x);
+    const bool *mask_data = PyArray_DATA(mask);
+    char *src = NULL;
+    size_t placed = 0, done = 0, rest_count = 0;
+    bool ok;
     {
         HK_BEGIN_NOGIL(n)
-        counted = hk_mask_count_nonzero(PyArray_DATA(mask), (size_t)n);
+        ok = compress_prefix(kernel, x_data, mask_data, (size_t)n, element, on_stack, &src, &placed, &done,
+                             &rest_count);
         HK_END_NOGIL
     }
-    npy_intp count = (npy_intp)counted;
-    PyObject *result = PyArray_SimpleNew(1, &count, type_num);
+    if (!ok) HK_DECLINE(NULL);
+
+    npy_intp total = (npy_intp)(placed + rest_count);
+    PyObject *result = PyArray_SimpleNew(1, &total, type_num);
     if (result == NULL) {
         PyErr_Clear();
         HK_DECLINE(NULL);
     }
-    bool done;
+    char *out = PyArray_DATA((PyArrayObject *)result);
+    const npy_intp work = done < (size_t)n ? n - (npy_intp)done : (npy_intp)placed;
     {
         // The result is new: no other thread can see it yet.
-        HK_BEGIN_NOGIL(n)
-        done = compress_into(kernel, PyArray_DATA(x), PyArray_DATA(mask), (size_t)n, (size_t)PyArray_ITEMSIZE(x),
-                             PyArray_DATA((PyArrayObject *)result), counted);
+        HK_BEGIN_NOGIL(work)
+        if (placed > 0) memcpy(out, src, placed * element);
+        if (done < (size_t)n) {
+            ok = compress_into(kernel, x_data + done * element, mask_data + done, (size_t)n - done, element,
+                               out + placed * element, rest_count, on_stack);
+        }
         HK_END_NOGIL
     }
-    if (!done) {
+    if (!ok) {
         Py_DECREF(result);
         HK_DECLINE(NULL);
     }

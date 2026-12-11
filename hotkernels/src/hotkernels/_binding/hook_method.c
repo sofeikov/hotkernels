@@ -318,18 +318,23 @@ static PyObject *method_sum(PyObject *self, PyObject *const *args, Py_ssize_t na
 // hazard it was before (issue 8).
 
 // The indices the buffer on the stack holds, 16 KB, and the mask bytes given
-// to the kernel at a time once the result has less room than that.
+// to the kernel at a time for the density probe and near the end of a result.
 #define NONZERO_BLOCK 2048
+// Largest True count in the first NONZERO_BLOCK bytes (12.5%) for which
+// nonzero_indices runs into the per-thread buffer without counting the rest
+// of the mask first (issue 482 / docs/selection-count-design.md).
+#define NONZERO_SPARSE_LIMIT (NONZERO_BLOCK / 8)
 
 // The kernel that serves one-dimensional nonzero, as report() counts it.
 #define NONZERO_1D_KERNEL HK_NONZERO_FROM_BOOL
 
-// The indices of the True bytes among the `n` at `mask` into `out`, which
-// holds exactly `count` of them: the number `mask` had when it was counted.
-// False if the mask no longer has `count`, when `out` is not the answer;
-// nothing is written outside `out` all the same.
-static HK_NOINLINE bool nonzero_into(const bool *mask, size_t n, int64_t *out, size_t count) {
-    int64_t on_stack[NONZERO_BLOCK];
+// The indices of the True bytes among the `n` at `mask` (offset by `base`)
+// into `out`, which holds exactly `count` of them: the number `mask` had when
+// it was counted. `on_stack` is a caller-provided buffer of NONZERO_BLOCK
+// int64s. False if the mask no longer has `count` or the kernel declines,
+// when `out` is not the answer; nothing is written outside `out` all the same.
+static HK_NOINLINE bool nonzero_into(const bool *mask, size_t n, int64_t *out, size_t count, size_t base,
+                                     int64_t *on_stack) {
     size_t placed = 0;
     for (size_t done = 0; done < n;) {
         const size_t room = count - placed, left = n - done;
@@ -339,13 +344,63 @@ static HK_NOINLINE bool nonzero_into(const bool *mask, size_t n, int64_t *out, s
         size_t piece = direct ? room : NONZERO_BLOCK;
         if (piece > left) piece = left;
         int64_t *at = out + placed;
-        const size_t found = nonzero_from_bool(mask + done, direct ? at : on_stack, piece, done);
+        const size_t found = nonzero_from_bool(mask + done, direct ? at : on_stack, piece, base + done);
         if (found == HK_KERNEL_DECLINED || found > room) HK_DECLINE(false);
         if (!direct) memcpy(at, on_stack, found * sizeof(int64_t));
         placed += found;
         done += piece;
     }
     return placed == count;
+}
+
+// Run the prefix of one-dimensional nonzero without counting the mask first,
+// mirroring compress_prefix in hook_index.c: piece 0 of up to NONZERO_BLOCK
+// bytes runs into `on_stack` to measure density; sparse masks continue into
+// this thread's HK_SELECT_BUF_BYTES buffer without calling
+// hk_mask_count_nonzero; dense masks (or a buffer that fills mid-way) count
+// only the remaining bytes [done, n) into `*out_rest_count`. Returns false if
+// the kernel declines (a dirty mask byte on ARM64).
+static HK_NOINLINE bool nonzero_prefix(const bool *mask, size_t n, int64_t *on_stack, int64_t **out_src,
+                                       size_t *out_placed, size_t *out_done, size_t *out_rest_count) {
+    const size_t first_block = n < NONZERO_BLOCK ? n : NONZERO_BLOCK;
+    const size_t first = nonzero_from_bool(mask, on_stack, first_block, 0);
+    if (first == HK_KERNEL_DECLINED) HK_DECLINE(false);
+    if (first_block == n) {
+        *out_src = on_stack;
+        *out_placed = first;
+        *out_done = n;
+        *out_rest_count = 0;
+        return true;
+    }
+    if (first <= NONZERO_SPARSE_LIMIT) {
+        int64_t *buf = hk_select_buffer();
+        if (buf != NULL) {
+            const size_t buf_cap = HK_SELECT_BUF_BYTES / sizeof(int64_t);
+            memcpy(buf, on_stack, first * sizeof(int64_t));
+            size_t placed = first;
+            size_t done = first_block;
+            while (done < n) {
+                const size_t room = buf_cap - placed;
+                const size_t left = n - done;
+                if (room < left && room < NONZERO_BLOCK) break;
+                const size_t piece = left < room ? left : room;
+                const size_t found = nonzero_from_bool(mask + done, buf + placed, piece, done);
+                if (found == HK_KERNEL_DECLINED) HK_DECLINE(false);
+                placed += found;
+                done += piece;
+            }
+            *out_src = buf;
+            *out_placed = placed;
+            *out_done = done;
+            *out_rest_count = done < n ? hk_mask_count_nonzero((const uint8_t *)mask + done, n - done) : 0;
+            return true;
+        }
+    }
+    *out_src = on_stack;
+    *out_placed = first;
+    *out_done = first_block;
+    *out_rest_count = hk_mask_count_nonzero((const uint8_t *)mask + first_block, n - first_block);
+    return true;
 }
 
 // The indices of the True bytes among the `n` at `mask` into `out`, which
@@ -373,23 +428,32 @@ static PyObject *nonzero_small(PyArrayObject *mask, npy_intp n) {
 // NumPy's. See the comment above NONZERO_BLOCK.
 static PyObject *nonzero_indices(PyArrayObject *mask, npy_intp n) {
     if ((size_t)n * sizeof(int64_t) <= HK_STACK_SCRATCH_BYTES) return nonzero_small(mask, n);
-    size_t counted;
+    int64_t on_stack[NONZERO_BLOCK];
+    const bool *mask_data = PyArray_DATA(mask);
+    int64_t *src = NULL;
+    size_t placed = 0, done = 0, rest_count = 0;
+    bool ok;
     {
         HK_BEGIN_NOGIL(n)
-        counted = hk_mask_count_nonzero(PyArray_DATA(mask), (size_t)n);
+        ok = nonzero_prefix(mask_data, (size_t)n, on_stack, &src, &placed, &done, &rest_count);
         HK_END_NOGIL
     }
-    npy_intp count = (npy_intp)counted;
-    PyObject *indices = PyArray_SimpleNew(1, &count, NPY_INTP);
+    if (!ok) HK_DECLINE(NULL);
+    npy_intp total = (npy_intp)(placed + rest_count);
+    PyObject *indices = PyArray_SimpleNew(1, &total, NPY_INTP);
     if (indices == NULL) HK_DECLINE(NULL);
-    bool done;
+    int64_t *out = PyArray_DATA((PyArrayObject *)indices);
+    const npy_intp work = done < (size_t)n ? n - (npy_intp)done : (npy_intp)placed;
     {
         // The result is new: no other thread can see it yet.
-        HK_BEGIN_NOGIL(n)
-        done = nonzero_into(PyArray_DATA(mask), (size_t)n, PyArray_DATA((PyArrayObject *)indices), counted);
+        HK_BEGIN_NOGIL(work)
+        if (placed > 0) memcpy(out, src, placed * sizeof(int64_t));
+        if (done < (size_t)n) {
+            ok = nonzero_into(mask_data + done, (size_t)n - done, out + placed, rest_count, done, on_stack);
+        }
         HK_END_NOGIL
     }
-    if (!done) Py_CLEAR(indices);
+    if (!ok) Py_CLEAR(indices);
     return indices;
 }
 

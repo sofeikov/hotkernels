@@ -332,6 +332,18 @@ extern bool hk_inexact;
 // buffer comes from malloc.
 #define HK_STACK_SCRATCH_BYTES 2048
 
+// Size, in bytes, of the per-thread scratch buffer reused by sparse mask
+// selections (x[mask], np.compress, np.extract, np.nonzero, np.where(mask),
+// np.flatnonzero) to run the kernel directly without counting the mask first
+// (issue 482 / docs/selection-count-design.md).
+#define HK_SELECT_BUF_BYTES (1024u * 1024u)
+
+// Return this thread's HK_SELECT_BUF_BYTES scratch buffer, allocating it on
+// first use and registering it to be freed when the thread exits. Returns NULL
+// if allocation fails, in which case the caller falls back to counting the
+// mask first. In hook_index.c.
+void *hk_select_buffer(void);
+
 // Elements that may sit at any address. NumPy allows an array whose elements
 // are not aligned to their size (a view at an odd byte offset), and most
 // hooks take one, as the kernels accept any address. In C a load or store
