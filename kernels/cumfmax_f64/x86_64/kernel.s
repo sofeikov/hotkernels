@@ -1,13 +1,16 @@
 .intel_syntax noprefix
-# void cumfmax_f64(const double *x, double *out, size_t n);
+# size_t cumfmax_f64(const double *x, double *out, size_t n);
 #
 # rdi = x, rsi = out, rdx = n. out[i] = the largest of x[0..i] that is not
 # NaN, as np.fmax.accumulate gives it bit for bit: a NaN element changes
 # nothing, the output is x[0] for as long as every element so far is NaN, and
 # of two equal values the later one is kept, which decides the sign of a
 # zero. For n = 2 NumPy has it the other way round: the earlier of two equal
-# values and the later of two NaNs. No element is a signaling NaN, and out
-# does not overlap x.
+# values and the later of two NaNs. out does not overlap x. Returns 0, or -1
+# (HK_KERNEL_DECLINED) if x holds a signalling NaN.
+#
+# ymm15 accumulates `~v & is_nan(v)` across all loaded elements; at exit bit
+# 51 (the quiet bit) is set in ymm15 iff some element was a signalling NaN.
 #
 # `vmaxpd a, b` is "a if a > b, otherwise b": b when the two are equal and b
 # when either is NaN. With the older value as a and the newer as b it keeps
@@ -51,7 +54,9 @@
 .set STREAM_MIN_BYTES, 24 * 1024 * 1024
 
 .section .rodata
-.p2align 3
+.p2align 5
+.Lquiet_bit:
+    .quad 0x0008000000000000, 0x0008000000000000, 0x0008000000000000, 0x0008000000000000
 .Lneginf:
     .quad 0xfff0000000000000            # minus infinity
 
@@ -69,6 +74,12 @@
 # ymm8 and the next M in ymm0. The chain from block to block is the last
 # `vmaxpd` alone.
 .macro PAIR
+    vcmpunordpd ymm9, ymm1, ymm1
+    vpandn  ymm9, ymm1, ymm9
+    vcmpunordpd ymm10, ymm2, ymm2
+    vpandn  ymm10, ymm2, ymm10
+    vpor    ymm9, ymm9, ymm10
+    vpor    ymm15, ymm15, ymm9
     PREFIX ymm1, ymm5
     PREFIX ymm2, ymm6
     vpermpd ymm5, ymm1, 0xff            # the first vector's maximum in every lane
@@ -85,9 +96,11 @@
 .p2align 4
 cumfmax_f64:
     test    rdx, rdx
-    jz      .Lreturn
+    jz      .Lzero_ret
     vmovsd  xmm0, qword ptr [rdi]       # M
     vmovsd  qword ptr [rsi], xmm0
+    vcmpunordpd xmm15, xmm0, xmm0       # sNaN accumulator (upper 128 bits zero)
+    vpandn  xmm15, xmm0, xmm15
     cmp     rdx, 2
     je      .Ltwo
     shl     rdx, 3
@@ -102,12 +115,22 @@ cumfmax_f64:
     #      element that is a number.
 .Llead:
     vmovsd  xmm1, qword ptr [rdi + rcx]
+    vcmpunordpd xmm9, xmm1, xmm1
+    vpandn  xmm9, xmm1, xmm9
+    vpor    xmm15, xmm15, xmm9
     vucomisd xmm1, xmm1
     jnp     .Lleadend
     vmovsd  qword ptr [rsi + rcx], xmm0
     add     rcx, 8
     jnz     .Llead
 .Lreturn:
+    vptest  xmm15, xmmword ptr [rip + .Lquiet_bit]
+    jnz     .Ldecline_xmm
+.Lzero_ret:
+    xor     eax, eax
+    ret
+.Ldecline_xmm:
+    mov     rax, -1
     ret
 .Lleadend:
     vmovapd xmm0, xmm1                  # M is that number; its own output comes below
@@ -134,6 +157,9 @@ cumfmax_f64:
     add     r8, rcx                     # where the head ends
 .Lhead:
     vmovsd  xmm1, qword ptr [rdi + rcx]
+    vcmpunordpd xmm9, xmm1, xmm1
+    vpandn  xmm9, xmm1, xmm9
+    vpor    xmm15, xmm15, xmm9
     vmaxsd  xmm1, xmm1, xmm4            # NaN to minus infinity
     vmaxsd  xmm0, xmm0, xmm1
     vmovsd  qword ptr [rsi + rcx], xmm0
@@ -177,6 +203,9 @@ cumfmax_f64:
     # ---- One vector of four.
 .Lvector:
     vmovupd ymm1, [rdi + rcx]
+    vcmpunordpd ymm9, ymm1, ymm1
+    vpandn  ymm9, ymm1, ymm9
+    vpor    ymm15, ymm15, ymm9
     PREFIX ymm1, ymm2
     vpermpd ymm3, ymm1, 0xff            # the vector's own maximum in every lane
     vmaxpd  ymm2, ymm0, ymm1
@@ -190,12 +219,22 @@ cumfmax_f64:
     # ---- Up to three elements one at a time.
 .Ltail:
     vmovsd  xmm1, qword ptr [rdi + rcx]
+    vcmpunordpd xmm9, xmm1, xmm1
+    vpandn  xmm9, xmm1, xmm9
+    vpor    ymm15, ymm15, ymm9          # preserve upper 128 bits of ymm15
     vmaxsd  xmm1, xmm1, xmm4            # NaN to minus infinity
     vmaxsd  xmm0, xmm0, xmm1
     vmovsd  qword ptr [rsi + rcx], xmm0
     add     rcx, 8
     jnz     .Ltail
 .Ldone:
+    vptest  ymm15, ymmword ptr [rip + .Lquiet_bit]
+    jnz     .Ldecline
+    xor     eax, eax
+    vzeroupper
+    ret
+.Ldecline:
+    mov     rax, -1
     vzeroupper
     ret
 
@@ -219,11 +258,14 @@ cumfmax_f64:
     # ---- Two elements. xmm0 = x[0], already stored.
 .Ltwo:
     vmovsd  xmm1, qword ptr [rdi + 8]
+    vcmpunordpd xmm9, xmm1, xmm1
+    vpandn  xmm9, xmm1, xmm9
+    vpor    xmm15, xmm15, xmm9
     vmaxsd  xmm2, xmm1, xmm0            # x[1] if it is the larger, otherwise x[0]
     vcmpunordsd xmm3, xmm0, xmm0
     vblendvpd xmm2, xmm2, xmm1, xmm3    # x[1] if x[0] is NaN
     vmovsd  qword ptr [rsi + 8], xmm2
-    ret
+    jmp     .Lreturn
 .size cumfmax_f64, .-cumfmax_f64
 
 .section .note.GNU-stack,"",@progbits

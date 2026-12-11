@@ -455,31 +455,10 @@ static inline bool hk_has_nan(const hk_any_f64 *values, size_t n) {
 // byte from 1 to 255 counts as 1, as NumPy counts True. In hook_index.c.
 HK_TARGET_KERNEL_LEVEL size_t hk_mask_count_nonzero(const uint8_t *mask, size_t n);
 
-// True when any of the `n` doubles at `values` is a signalling NaN: a NaN
-// whose quiet bit, the top bit of the fraction, is clear. NumPy answers a
-// signalling NaN in np.fmax with a quiet NaN, where a kernel that ignores NaN
-// skips it.
-//
-// A NaN is the one value that differs from itself. `nan` is all ones for a
-// NaN and zero otherwise, and `clear` gathers the bits that are clear in some
-// NaN: there is a signalling NaN exactly when the quiet bit is among them.
-// The loop has no branch, and with AVX2 the compiler makes it a compare and
-// two logical instructions per four elements: about 0.05 ns per element on
-// the Intel Core i5-14600KF in the first-level cache. A first version found
-// a NaN by comparing magnitudes as integers, which SSE2 cannot do in one
-// instruction, at 0.17 ns per element, and 0.08 with AVX2. The compare raises
-// the invalid-operation flag for a signalling NaN, never for a quiet one, and
-// a call that holds a signalling NaN goes to NumPy. The bits are copied out
-// with memcpy, which the compiler turns into a plain load.
-//
-// On ARM64 the same loop takes about 0.16 ns per element on the Apple M1 Pro,
-// three times what the kernels it guards take to read the elements, so there
-// a pre-test reads the array first (below) and the loop runs only on the
-// blocks the pre-test cannot clear.
 #if defined(__aarch64__)
 
-// Doubles per block of the ARM64 pre-tests: 256 bytes. A block the pre-test
-// cannot clear is read again by the test per element.
+// Doubles per block of the ARM64 pre-test in hook_method.c: 256 bytes. A block
+// the pre-test cannot clear is read again by the test per element.
 #define HK_GUARD_BLOCK 32
 
 // The top 16 bits of each of the 32 doubles at `x` into `top`: the sign, the
@@ -498,73 +477,6 @@ static inline void hk_top_halves(const hk_any_f64 *x, uint16x8_t top[4]) {
     }
 }
 
-// The test of every element, the loop of the x86-64 version below: true when
-// one of the `n` doubles at `values` is a signalling NaN.
-static inline bool hk_signalling_nan_scan(const hk_any_f64 *values, size_t n) {
-    // The quiet bit of a NaN.
-    const uint64_t quiet = 0x0008000000000000ULL;
-    uint64_t clear = 0;
-    for (size_t i = 0; i < n; i++) {
-        uint64_t bits;
-        memcpy(&bits, &values[i], sizeof bits);
-        const uint64_t nan = values[i] != values[i] ? ~0ULL : 0;
-        clear |= ~bits & nan;
-    }
-    return (clear & quiet) != 0;
-}
-
-// False when none of the 32 doubles at `x` can be a signalling NaN. A
-// signalling NaN, and an infinity, has a top halfword whose low 15 bits are
-// 0x7ff0 to 0x7ff7: all ones in the exponent and the quiet bit clear. Shifted
-// left by one, which drops the sign, that is 0xffe0 to 0xffee, and adding 0x20
-// takes exactly those, wrapping, below 0x10. A quiet NaN gives 0x10 to 0x1e,
-// and every number but an infinity more. Integer instructions only: no
-// floating-point flag is raised here.
-static inline bool hk_block_may_signal(const hk_any_f64 *x) {
-    // Added to the shifted top halfword: wraps the range of a signalling NaN
-    // and an infinity to the bottom.
-    const uint16x8_t bias = vdupq_n_u16(0x20);
-    // The shifted top halfword of a quiet NaN, plus the bias, is at least this.
-    const uint16_t quiet_floor = 0x10;
-    uint16x8_t top[4];
-    hk_top_halves(x, top);
-    const uint16x8_t low01 = vminq_u16(vaddq_u16(vshlq_n_u16(top[0], 1), bias), vaddq_u16(vshlq_n_u16(top[1], 1), bias));
-    const uint16x8_t low23 = vminq_u16(vaddq_u16(vshlq_n_u16(top[2], 1), bias), vaddq_u16(vshlq_n_u16(top[3], 1), bias));
-    return vminvq_u16(vminq_u16(low01, low23)) < quiet_floor;
-}
-
-// ARM64: a block of 32 elements at a time, pre-tested on its top halfwords
-// (hk_block_may_signal) and tested element by element only when that finds an
-// infinity or a signalling NaN; it returns at the first block that holds a
-// signalling NaN. The last block ends at n and overlaps the one before it;
-// fewer than 32 elements are tested element by element. The answer is the
-// x86-64 version's for every input, and the floating-point flags are too: the
-// test per element raises the invalid-operation flag for a signalling NaN,
-// and every signalling NaN is in a block it tests. About 0.062 ns per element
-// in the first-level cache, where the test of every element took 0.156, and
-// 0.097 from the second-level cache, where it took 0.156 (Apple M1 Pro).
-static inline bool hk_has_signalling_nan(const hk_any_f64 *values, size_t n) {
-    if (n < HK_GUARD_BLOCK) return hk_signalling_nan_scan(values, n);
-    for (size_t i = 0;; i += HK_GUARD_BLOCK) {
-        if (i > n - HK_GUARD_BLOCK) i = n - HK_GUARD_BLOCK;
-        if (hk_block_may_signal(values + i) && hk_signalling_nan_scan(values + i, HK_GUARD_BLOCK)) return true;
-        if (i == n - HK_GUARD_BLOCK) return false;
-    }
-}
-
-#else
-static inline HK_TARGET_KERNEL_LEVEL bool hk_has_signalling_nan(const hk_any_f64 *values, size_t n) {
-    // The quiet bit of a NaN.
-    const uint64_t quiet = 0x0008000000000000ULL;
-    uint64_t clear = 0;
-    for (size_t i = 0; i < n; i++) {
-        uint64_t bits;
-        memcpy(&bits, &values[i], sizeof bits);
-        const uint64_t nan = values[i] != values[i] ? ~0ULL : 0;
-        clear |= ~bits & nan;
-    }
-    return (clear & quiet) != 0;
-}
 #endif
 
 // Clear the floating-point status flags a kernel may have set. NumPy's own

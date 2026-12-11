@@ -21,3 +21,7 @@ All runs on an Apple M1 Pro (performance core), macOS, native, in the run for [i
 - **compare:** significantly faster, 12.87x [12.73 – 13.01] (load average 4 to 11)
 - **Kept:** yes
 - **Notes:** 1.3 ns at 16 (5.2x), 114 ns at 4,096 (0.028 ns per element, 22.7x), 51 us at 1,048,576 (13.1x): the float64 kernel's time per vector, with twice the elements in a vector.
+
+### Domain change (issue 273): decline on signalling NaNs
+
+Changed signature to `size_t fmax_reduce_f32(const float *x, float *result, size_t n)` returning `HK_KERNEL_DECLINED` (`-1`) on a signalling NaN so the binding drops `has_signalling_nan_f32` / `check_ahead_f32`. Hybrid: direct 32-bit test at `n = 1`, NEON top-halfword screen `(top16 << 1) + 0x0100 < 0x0080` for `n = 2..256` with cold scalar scan on hit, and `FPSR.IOC` for `n >= 257` (zero extra instructions in `Lloop`). Passed all cases.

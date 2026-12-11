@@ -21,3 +21,7 @@ All runs on an Apple M1 Pro (performance core), macOS, native, in the run for [i
 - **compare:** significantly faster, 7.09x [6.98 – 7.19] (load average 4 to 10)
 - **Kept:** yes
 - **Notes:** 1.3 ns at 16 (5.2x), 219 ns at 4,096 (0.053 ns per element, 11.7x), 104 us at 1,048,576 (6.4x): the figures of `fmax_reduce_f64`.
+
+### Domain change (issue 273): decline on signalling NaNs
+
+Changed signature to `size_t fmin_reduce_f64(const double *x, double *result, size_t n)` returning `HK_KERNEL_DECLINED` (`-1`) on a signalling NaN so the binding drops its `hk_has_signalling_nan` pre-pass. Same hybrid as `fmax_reduce_f64`: direct bit test at `n = 1`, NEON top-halfword screen for `n = 2..128`, and `FPSR.IOC` for `n >= 129` (zero extra instructions in `Lloop`). Passed all 29,727 cases.

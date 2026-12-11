@@ -1588,7 +1588,7 @@ static hk_kernel accumulate_kernel(PyObject *ufunc, PyObject *array) {
 // compare is the quiet kind: it raises the invalid-operation flag for a
 // signalling NaN only, whose call is NumPy's. The bits are copied out with
 // memcpy, which the compiler turns into a plain load. Compiled for the
-// kernels' level, as hk_has_signalling_nan is, for the 64-bit compare;
+// kernels' level for the 64-bit compare;
 // elsewhere the same loop is compiled for what the platform has. With AVX2
 // it is two compares and five logical instructions per four elements: from
 // Python at 4,096 elements the call takes 1.17 us, where it took 0.94 with
@@ -1744,11 +1744,9 @@ static HK_NOINLINE PyObject *try_accumulate(PyObject *ufunc, PyObject *const *ar
         } else {
             left = fmax_accumulate_left_to_numpy(PyArray_DATA(x), (size_t)n);
             if (!left) {
-                if (kernel == HK_CUMFMAX_F64) {
-                    cumfmax_f64(PyArray_DATA(x), out, (size_t)n);
-                } else {
-                    cummax_f64(PyArray_DATA(x), out, (size_t)n);
-                }
+                const size_t rc = kernel == HK_CUMFMAX_F64 ? cumfmax_f64(PyArray_DATA(x), out, (size_t)n)
+                                                           : cummax_f64(PyArray_DATA(x), out, (size_t)n);
+                if (rc == HK_KERNEL_DECLINED) left = true;
                 hk_clear_float_flags();
             }
         }
@@ -2113,11 +2111,10 @@ static HK_NOINLINE PyObject *try_cumsum_rows(PyObject *self, PyObject *args, PyO
 
 // ---------------------------------------------------------------- reduceat
 
-// Elements of the array read for signalling NaNs at a time, ahead of the runs
-// that use them: 16,384 bytes, so that the kernel then reads them from the
-// first-level cache. Checking the whole array first read an array beyond the
-// caches twice, and np.fmax.reduceat on runs of 1,024 elements of a 262,144
-// element array was 0.6x of NumPy (Intel Core i5-14600KF).
+// Elements of the array read for NaNs at a time ahead of the runs that use
+// them (for np.maximum and np.minimum on x86-64, where any NaN is left to
+// NumPy): 16,384 bytes, so that the kernel then reads them from the
+// first-level cache.
 #define REDUCEAT_CHECK_BLOCK 2048
 
 // Elements read at a time by has_nan_early: a multiple of the vector width
@@ -2128,9 +2125,9 @@ static HK_NOINLINE PyObject *try_cumsum_rows(PyObject *self, PyObject *args, PyO
 
 // True when one of the `n` doubles at `x` is a NaN, n at most
 // REDUCEAT_NAN_STEP. The mask of each comparison is as wide as an element and
-// OR-ed into one word, as in hk_has_signalling_nan, so that the compiler
-// makes vector code of the loop; a bool OR-ed instead was not, and took
-// 0.3 ns per element (Intel Core i5-14600KF).
+// OR-ed into one word so that the compiler makes vector code of the loop; a
+// bool OR-ed instead was not, and took 0.3 ns per element (Intel Core
+// i5-14600KF).
 static inline HK_TARGET_KERNEL_LEVEL bool group_has_nan(const hk_any_f64 *x, size_t n) {
     uint64_t nan = 0;
     for (size_t i = 0; i < n; i++) nan |= x[i] != x[i] ? ~0ULL : 0;
@@ -2139,8 +2136,7 @@ static inline HK_TARGET_KERNEL_LEVEL bool group_has_nan(const hk_any_f64 *x, siz
 
 // True when any of the `n` doubles at `x` is a NaN, read REDUCEAT_NAN_STEP at
 // a time and stopping after the first group that holds one. Compiled for the
-// kernels' level, as hk_has_signalling_nan is, so that the comparisons are
-// four elements wide on x86-64.
+// kernels' level so that the comparisons are four elements wide on x86-64.
 static HK_TARGET_KERNEL_LEVEL bool has_nan_early(const hk_any_f64 *x, size_t n) {
     size_t i = 0;
     for (; i + REDUCEAT_NAN_STEP <= n; i += REDUCEAT_NAN_STEP) {
@@ -2149,58 +2145,48 @@ static HK_TARGET_KERNEL_LEVEL bool has_nan_early(const hk_any_f64 *x, size_t n) 
     return group_has_nan(x + i, n - i);
 }
 
-// Read `x` for signalling NaNs from `*checked`, up to which it has been read,
-// to at least `upto`, which is above it: a block of REDUCEAT_CHECK_BLOCK
-// elements, or more if `upto` is further, and never past `n`. With
-// `any_nan`, NaNs of every kind are looked for instead. Returns false when
-// one was found, and advances `*checked` otherwise.
-static bool check_ahead(const hk_any_f64 *x, uint64_t n, uint64_t upto, uint64_t *checked, bool any_nan) {
+// Read `x` for NaNs of any kind from `*checked`, up to which it has been
+// read, to at least `upto`, which is above it: a block of
+// REDUCEAT_CHECK_BLOCK elements, or more if `upto` is further, and never past
+// `n`. Used only when `any_nan` is set (np.maximum and np.minimum on x86-64).
+// Returns false when one was found, and advances `*checked` otherwise.
+static bool check_ahead_nan(const hk_any_f64 *x, uint64_t n, uint64_t upto, uint64_t *checked) {
     uint64_t to = upto - *checked < REDUCEAT_CHECK_BLOCK ? *checked + REDUCEAT_CHECK_BLOCK : upto;
     if (to > n) to = n;
-    const size_t count = (size_t)(to - *checked);
-    if (any_nan ? has_nan_early(x + *checked, count) : hk_has_signalling_nan(x + *checked, count)) HK_DECLINE(false);
+    if (has_nan_early(x + *checked, (size_t)(to - *checked))) HK_DECLINE(false);
     *checked = to;
     return true;
 }
 
-// A reduceat kernel on float64: the reduction of the `n` elements at `x`, n
-// at least 1. The kernels are assembly and read any address, so the runs of
-// an array whose elements are not aligned are passed to them as they are,
-// cast to the kernel's type (see hk_any_f64).
-typedef double (*reduce_f64_kernel)(const double *x, size_t n);
+// A reduceat kernel on float64: writes the reduction of the `n` elements at
+// `x` (n at least 1) into `*result` and returns 0, or HK_KERNEL_DECLINED when
+// `x` holds a signalling NaN. The kernels are assembly and read any address,
+// so the runs of an array whose elements are not aligned are passed to them
+// as they are, cast to the kernel's type (see hk_any_f64).
+typedef size_t (*reduce_f64_kernel)(const double *x, double *result, size_t n);
 
 // Every run of ufunc.reduceat(x, indices), into `out`, one element per
-// index, `reduce` the ufunc's kernel. NumPy's rule for run i: it ends at indices[i + 1], or at n for the
-// last run; if it starts before it ends, its result is the reduction of
-// x[indices[i]:end], and otherwise the single element x[indices[i]]. A run of
-// one element is that element too, so the kernel, which needs at least one,
-// is called only for runs of two or more, and a single element is copied
-// with its bits.
+// index, `reduce` the ufunc's kernel. NumPy's rule for run i: it ends at
+// indices[i + 1], or at n for the last run; if it starts before it ends, its
+// result is the reduction of x[indices[i]:end], and otherwise the single
+// element x[indices[i]]. A run of one element is that element too, so the
+// kernel, which needs at least one, is called only for runs of two or more,
+// and a single element is copied with its bits (including any signalling NaN,
+// which NumPy returns unchanged for a one-element run).
 //
 // Each index is read once, into a register, and tested there against [0, n)
 // before it is used: as unsigned numbers, so that a negative index fails the
 // same test. Another thread may change the indices while this runs, and a
 // second read could give an index that was never tested.
 //
-// `x` is read for signalling NaNs a block at a time, just ahead of the
-// elements a run uses (check_ahead): everything below the furthest element
-// any run has used. The last run ends at n, so the whole array is read by
-// the end. A signalling NaN anywhere sends the call to NumPy: NumPy's fmax
-// answers one with a quiet NaN, where the kernel would skip it, and which
-// NaN np.maximum returns for one depends on NumPy's build.
-//
-// With `any_nan`, a NaN of any kind sends the call to NumPy, as soon as the
-// block that holds it is read: for np.maximum and np.minimum on x86-64, whose
-// NaN results are NumPy's there (try_reduceat). Every element of `x` is in
-// some block, so a call that keeps its results had no NaN anywhere.
-// `checked` elements from the start have been read already, for whatever
-// the call looks for (try_reduceat), and are not read again.
+// Signalling NaNs are detected inside the kernel itself, which returns
+// HK_KERNEL_DECLINED to send the call to NumPy with no pre-pass over `x`.
+// With `any_nan` (np.maximum and np.minimum on x86-64), a NaN of any kind
+// sends the call to NumPy via check_ahead_nan.
 //
 // Returns false at the first index outside [0, n), whose call is NumPy's (it
-// raises IndexError), and when `x` holds a signalling NaN, or with `any_nan`
-// any NaN. Inside the loop the only call besides the kernel is the check,
-// once per block of elements. The loop runs once per run of perhaps 16
-// elements, where the kernel takes about 1.5 ns.
+// raises IndexError), when a kernel declines on a signalling NaN, or with
+// `any_nan` when any NaN is read.
 static bool runs_f64(reduce_f64_kernel reduce, const hk_any_f64 *x, uint64_t n, const hk_any_intp *indices, size_t m,
                      double *out, bool any_nan, uint64_t checked) {
     uint64_t start = (uint64_t)indices[0];
@@ -2208,68 +2194,63 @@ static bool runs_f64(reduce_f64_kernel reduce, const hk_any_f64 *x, uint64_t n, 
     for (size_t i = 0; i + 1 < m; i++) {
         const uint64_t end = (uint64_t)indices[i + 1];
         if (end >= n) HK_DECLINE(false);
-        // One past the last element the run reads.
-        const uint64_t last = end > start + 1 ? end : start + 1;
-        if (last > checked && !check_ahead(x, n, last, &checked, any_nan)) HK_DECLINE(false);
-        out[i] = end > start + 1 ? reduce((const double *)(x + start), (size_t)(end - start)) : x[start];
+        if (any_nan) {
+            // One past the last element the run reads.
+            const uint64_t last = end > start + 1 ? end : start + 1;
+            if (last > checked && !check_ahead_nan(x, n, last, &checked)) HK_DECLINE(false);
+        }
+        if (end > start + 1) {
+            if (reduce((const double *)(x + start), &out[i], (size_t)(end - start)) == HK_KERNEL_DECLINED) {
+                HK_DECLINE(false);
+            }
+        } else {
+            out[i] = x[start];
+        }
         start = end;
     }
-    if (n > checked && !check_ahead(x, n, n, &checked, any_nan)) HK_DECLINE(false);
-    out[m - 1] = n > start + 1 ? reduce((const double *)(x + start), (size_t)(n - start)) : x[start];
-    return true;
-}
-
-// The float32 versions of hk_has_signalling_nan, check_ahead and runs_f64,
-// for np.fmax.reduceat and np.fmin.reduceat on float32. The quiet bit of a
-// float is the top bit of its fraction, bit 22. One loop with no branch on
-// both architectures, with masks as wide as an element so that the compiler
-// makes vector code of it; the NaN compare is the quiet kind, as in the
-// float64 version.
-static HK_TARGET_KERNEL_LEVEL bool has_signalling_nan_f32(const hk_any_f32 *values, size_t n) {
-    // The quiet bit of a NaN.
-    const uint32_t quiet = 0x00400000U;
-    uint32_t clear = 0;
-    for (size_t i = 0; i < n; i++) {
-        uint32_t bits;
-        memcpy(&bits, &values[i], sizeof bits);
-        const uint32_t nan = values[i] != values[i] ? ~0U : 0;
-        clear |= ~bits & nan;
+    if (any_nan && n > checked && !check_ahead_nan(x, n, n, &checked)) HK_DECLINE(false);
+    if (n > start + 1) {
+        if (reduce((const double *)(x + start), &out[m - 1], (size_t)(n - start)) == HK_KERNEL_DECLINED) {
+            HK_DECLINE(false);
+        }
+    } else {
+        out[m - 1] = x[start];
     }
-    return (clear & quiet) != 0;
-}
-
-static bool check_ahead_f32(const hk_any_f32 *x, uint64_t n, uint64_t upto, uint64_t *checked) {
-    uint64_t to = upto - *checked < REDUCEAT_CHECK_BLOCK ? *checked + REDUCEAT_CHECK_BLOCK : upto;
-    if (to > n) to = n;
-    if (has_signalling_nan_f32(x + *checked, (size_t)(to - *checked))) HK_DECLINE(false);
-    *checked = to;
     return true;
 }
 
 // A reduceat kernel on float32, as reduce_f64_kernel.
-typedef float (*reduce_f32_kernel)(const float *x, size_t n);
+typedef size_t (*reduce_f32_kernel)(const float *x, float *result, size_t n);
 
 static bool runs_f32(reduce_f32_kernel reduce, const hk_any_f32 *x, uint64_t n, const hk_any_intp *indices, size_t m,
                      float *out) {
-    uint64_t checked = 0;
     uint64_t start = (uint64_t)indices[0];
     if (start >= n) HK_DECLINE(false);
     for (size_t i = 0; i + 1 < m; i++) {
         const uint64_t end = (uint64_t)indices[i + 1];
         if (end >= n) HK_DECLINE(false);
-        const uint64_t last = end > start + 1 ? end : start + 1;
-        if (last > checked && !check_ahead_f32(x, n, last, &checked)) HK_DECLINE(false);
-        out[i] = end > start + 1 ? reduce((const float *)(x + start), (size_t)(end - start)) : x[start];
+        if (end > start + 1) {
+            if (reduce((const float *)(x + start), &out[i], (size_t)(end - start)) == HK_KERNEL_DECLINED) {
+                HK_DECLINE(false);
+            }
+        } else {
+            out[i] = x[start];
+        }
         start = end;
     }
-    if (n > checked && !check_ahead_f32(x, n, n, &checked)) HK_DECLINE(false);
-    out[m - 1] = n > start + 1 ? reduce((const float *)(x + start), (size_t)(n - start)) : x[start];
+    if (n > start + 1) {
+        if (reduce((const float *)(x + start), &out[m - 1], (size_t)(n - start)) == HK_KERNEL_DECLINED) {
+            HK_DECLINE(false);
+        }
+    } else {
+        out[m - 1] = x[start];
+    }
     return true;
 }
 
 // True when any of the `n` doubles at `values` is a negative zero, the one
-// pattern that is the sign bit alone. Compiled for the kernels' level, as
-// hk_has_signalling_nan is, for a 64-bit compare.
+// pattern that is the sign bit alone. Compiled for the kernels' level for a
+// 64-bit compare.
 #if defined(__aarch64__)
 
 // Elements per step of the ARM64 version: eight vectors of two.
@@ -2325,9 +2306,9 @@ static HK_TARGET_KERNEL_LEVEL bool has_negative_zero(const hk_any_f64 *values, s
 #endif
 
 // True when the NaNs among the `n` doubles at `values` do not all have the
-// same bit pattern. A NaN is found as in hk_has_signalling_nan; `set` gathers
-// the bits set in some NaN and `clear` the bits clear in some NaN, and the
-// NaNs all have one pattern exactly when no bit is in both.
+// same bit pattern. `set` gathers the bits set in some NaN and `clear` the
+// bits clear in some NaN, and the NaNs all have one pattern exactly when no
+// bit is in both.
 static HK_TARGET_KERNEL_LEVEL bool nans_are_mixed(const hk_any_f64 *values, size_t n) {
     // Clears the sign bit.
     const uint64_t magnitude = 0x7fffffffffffffffULL;
@@ -2514,14 +2495,14 @@ static reduce_f64_kernel reduce_f64_of(hk_kernel kernel) {
 // is read (reduceat_runs_too_long): NumPy answers it faster.
 //
 // Three guards, all of which send the whole call to NumPy: a signalling NaN
-// anywhere in `x`, looked for as the runs go (runs_f64, runs_f32), and on
+// in any run of two or more elements, declined by the kernel itself, and on
 // x86-64 any NaN for np.maximum and np.minimum (reduceat_declines_nan); and,
 // after the runs, a zero result when `x` holds a negative zero, and a NaN
 // result when its NaNs are of more than one pattern (runs_ambiguous_f64,
 // runs_ambiguous_f32). A kernel's vmaxpd sets the invalid-operation flag for
 // every NaN operand, quiet ones included, and NumPy's own loop leaves no flag
-// behind, so the flags are cleared after the kernel (hk_clear_float_flags),
-// as after the clip kernels.
+// behind, so the flags are cleared after the runs and ambiguity test
+// (hk_clear_float_flags), as after the clip kernels.
 static HK_NOINLINE PyObject *try_reduceat(PyObject *ufunc, PyObject *const *args, Py_ssize_t nargs,
                                           PyObject *kwnames) {
     enum { ARRAY, INDICES, AXIS, DTYPE, OUT, PARAMETERS };
@@ -2563,13 +2544,13 @@ static HK_NOINLINE PyObject *try_reduceat(PyObject *ufunc, PyObject *const *args
             const hk_any_f32 *data = PyArray_DATA(x);
             const reduce_f32_kernel reduce = kernel == HK_FMAX_REDUCE_F32 ? fmax_reduce_f32 : fmin_reduce_f32;
             taken = runs_f32(reduce, data, (uint64_t)n, starts, (size_t)m, out);
-            hk_clear_float_flags();
             taken = taken && !runs_ambiguous_f32(data, (size_t)n, out, (size_t)m);
+            hk_clear_float_flags();
         } else {
             const hk_any_f64 *data = PyArray_DATA(x);
             taken = runs_f64(reduce_f64_of(kernel), data, (uint64_t)n, starts, (size_t)m, out, any_nan, prechecked);
-            hk_clear_float_flags();
             taken = taken && !runs_ambiguous_f64(data, (size_t)n, out, (size_t)m);
+            hk_clear_float_flags();
         }
         HK_END_NOGIL
     }

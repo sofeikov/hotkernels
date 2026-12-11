@@ -32,7 +32,26 @@ static double lane_pair(double a, double b) {
     return a > b ? a : b;
 }
 
-double fmax_reduce_f64(const double *x, size_t n) {
+#include <string.h>
+
+// Quiet bit of an IEEE 754 float64 NaN: clear for a signalling NaN.
+#define F64_QUIET_BIT 0x0008000000000000ULL
+
+static int is_signalling_nan(double v) {
+    if (v == v) {
+        return 0;
+    }
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return (bits & F64_QUIET_BIT) == 0;
+}
+
+size_t fmax_reduce_f64(const double *x, double *result, size_t n) {
+    for (size_t k = 0; k < n; k++) {
+        if (is_signalling_nan(x[k])) {
+            return HK_KERNEL_DECLINED;
+        }
+    }
     double acc[LANES];
     for (size_t j = 0; j < LANES; j++) {
         acc[j] = x[0];
@@ -52,5 +71,6 @@ double fmax_reduce_f64(const double *x, size_t n) {
             r = v;
         }
     }
-    return r;
+    *result = r;
+    return 0;
 }

@@ -149,3 +149,7 @@ Not tried:
 - **The first elements before a number in the vector registers.** An array that begins with many NaNs is done one element at a time until the first number.
 - **Stores past the caches below 24 MB,** for the reason `cumsum_i64` gives: the caller gets an output that is in no cache.
 - **`prefetchw` for the output.** It is not among the x86-64-v3 instructions.
+
+### Domain change (issue 273): decline on signalling NaNs
+
+Changed return type to `size_t` returning `HK_KERNEL_DECLINED` (`-1`) on a signalling NaN. Accumulates `~v & is_nan(v)` into `ymm15` across all paths (`PAIR`, `.Lvector`, `.Llead`, `.Lhead`, `.Ltail`, `.Ltwo`, `x[0]`) and tests bit 51 once at exit. Lint and cross-assembly checked on macOS; native x86-64 verification in Linux CI.

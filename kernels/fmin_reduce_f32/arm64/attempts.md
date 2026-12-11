@@ -21,3 +21,7 @@ All runs on an Apple M1 Pro (performance core), macOS, native, in the run for [i
 - **compare:** significantly faster, 12.91x [12.64 – 13.18] (load average 4 to 11)
 - **Kept:** yes
 - **Notes:** 1.3 ns at 16 (5.3x), 113 ns at 4,096 (22.8x), 51 us at 1,048,576 (13.1x).
+
+### Domain change (issue 273): decline on signalling NaNs
+
+Changed signature to `size_t fmin_reduce_f32(const float *x, float *result, size_t n)` returning `HK_KERNEL_DECLINED` (`-1`) on a signalling NaN so the binding drops `has_signalling_nan_f32` / `check_ahead_f32`. Hybrid matching `fmax_reduce_f32`: direct 32-bit test at `n = 1`, NEON top-halfword screen for `n = 2..256`, and `FPSR.IOC` for `n >= 257` (zero extra instructions in `Lloop`). Passed all cases.

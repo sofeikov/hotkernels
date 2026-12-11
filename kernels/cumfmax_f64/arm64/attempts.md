@@ -96,3 +96,7 @@ Apple M1 Pro, macOS, native.
 - NaNs of several bit patterns: 371 of 3,000 differ, and 1,796 of 2,000 arrays that start with a run of NaNs of mixed patterns. In the all-NaN prefix the kernel gives the later NaN where NumPy keeps `x[0]`'s: `fmaxnm` of two NaNs returns its first operand, and the prefix steps put the later element first. Swapping the operands of those steps would likely match NumPy here at no cost; it was not tried, being outside the spec.
 - One NaN pattern, `0xfff8...` (negative): no difference in 3,000 arrays, so the default-NaN mode is off and `fmaxnm` passes the pattern through.
 - A signalling NaN: 2,619 of 3,000 differ. NumPy's output becomes a quiet NaN and the maximum so far is forgotten; the kernel mostly ignores it (in a flat block or once quietened inside a prefix step) and may give a quiet NaN where a scalar step meets it directly.
+
+### Domain change (issue 273): decline on signalling NaNs
+
+Changed return type to `size_t` returning `HK_KERNEL_DECLINED` (`-1`) on a signalling NaN. Direct bit test at `n = 1`; `FPSR.IOC` checked on entry/exit (and before entering `Lrising`, clearing false `IOC` from `fcmge` on `Lrising_fail` before `GENERAL` runs `fmaxnm`), adding zero instructions to the hot `GENERAL`, `Lflat`, and `Lrising` loops. Passed all 29,817 cases.

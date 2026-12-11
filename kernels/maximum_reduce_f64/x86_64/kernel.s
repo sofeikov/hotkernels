@@ -1,13 +1,14 @@
 .intel_syntax noprefix
-# double maximum_reduce_f64(const double *x, size_t n);
+# size_t maximum_reduce_f64(const double *x, double *result, size_t n);
 #
-# rdi = x, rsi = n (at least 1). Returns the largest element, and a
-# NaN if any element is one: np.maximum.reduce(x).
+# rdi = x, rsi = result, rdx = n (at least 1). Writes to *result the largest
+# element, and a NaN if any element is one: np.maximum.reduce(x). Returns 0,
+# or -1 (HK_KERNEL_DECLINED) if x holds a signalling NaN.
 #
-# The elements are taken in any order, some of them twice. That gives
-# NumPy's bits only within the spec's domain, which the caller guarantees:
-# no -0.0 beside a zero maximum, NaNs of one bit pattern, and no signaling
-# NaN. Outside it the binding leaves the call to NumPy.
+# Entry saves result in r9 and moves n to rsi so the loop paths keep their
+# original register layout. Every vector path already tests for NaNs via
+# `vcmpunordpd` and jumps to .Lnan/.Lnansmall, which checks the NaN's quiet
+# bit (bit 51) and declines if clear. .Lone checks x[0]'s bits directly.
 #
 # `vmaxpd m, v, m` is "v if v > m, otherwise m": m when v is a NaN. With
 # the running maxima m starting at minus infinity, a NaN is ignored at one
@@ -91,6 +92,8 @@
 .type maximum_reduce_f64, @function
 .p2align 4
 maximum_reduce_f64:
+    mov     r9, rsi                     # result
+    mov     rsi, rdx                    # n
     cmp     rsi, 4
     jb      .Lsmall
     vmovapd ymm4, [rip + .Lident]      # minus infinity in every lane
@@ -125,6 +128,8 @@ maximum_reduce_f64:
     vmaxpd  xmm0, xmm0, xmm1
     vunpckhpd xmm1, xmm0, xmm0
     vmaxsd  xmm0, xmm0, xmm1
+    vmovsd  qword ptr [r9], xmm0
+    xor     eax, eax
     vzeroupper
     ret
 
@@ -208,9 +213,21 @@ maximum_reduce_f64:
     vmaxpd  xmm0, xmm2, xmm1            # the first for a NaN
     vunpckhpd xmm1, xmm0, xmm0
     vmaxsd  xmm0, xmm0, xmm1
+    vmovsd  qword ptr [r9], xmm0
+    xor     eax, eax
     ret
 .Lone:
-    vmovsd  xmm0, qword ptr [rdi]
+    mov     rax, qword ptr [rdi]
+    mov     rcx, rax
+    add     rcx, rcx
+    mov     r8, 0xffe0000000000000
+    sub     rcx, r8
+    jz      .Lone_ok                    # +/-Inf
+    shr     rcx, 52
+    jz      .Ldecline                   # signalling NaN
+.Lone_ok:
+    mov     qword ptr [r9], rax
+    xor     eax, eax
     ret
 
     # ---- A NaN is in the array: the first one is found again, a vector at
@@ -229,7 +246,12 @@ maximum_reduce_f64:
     jz      .Lnanscan
     tzcnt   ecx, ecx
     lea     rax, [rax + rcx * 8 - 32]
-    vmovsd  xmm0, qword ptr [rax]
+    mov     rax, qword ptr [rax]
+    mov     rcx, 0x0008000000000000     # quiet bit
+    test    rax, rcx
+    jz      .Ldecline_vzu
+    mov     qword ptr [r9], rax
+    xor     eax, eax
     vzeroupper
     ret
     # ---- Fewer than 4 elements, one of them a NaN.
@@ -240,6 +262,17 @@ maximum_reduce_f64:
     inc     rax
     vucomisd xmm0, xmm0
     jnp     .Lnanone
+    vmovq   rax, xmm0
+    mov     rcx, 0x0008000000000000     # quiet bit
+    test    rax, rcx
+    jz      .Ldecline
+    mov     qword ptr [r9], rax
+    xor     eax, eax
+    ret
+.Ldecline_vzu:
+    vzeroupper
+.Ldecline:
+    mov     rax, -1
     ret
 .size maximum_reduce_f64, .-maximum_reduce_f64
 

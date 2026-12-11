@@ -1,13 +1,15 @@
 .intel_syntax noprefix
-# double fmin_reduce_f64(const double *x, size_t n);
+# size_t fmin_reduce_f64(const double *x, double *result, size_t n);
 #
-# rdi = x, rsi = n (at least 1). Returns the smallest element that is
-# not a NaN, and a NaN only if every element is one: np.fmin.reduce(x).
+# rdi = x, rsi = result, rdx = n (at least 1). Writes to *result the smallest
+# element that is not a NaN, and a NaN only if every element is one:
+# np.fmin.reduce(x). Returns 0, or -1 (HK_KERNEL_DECLINED) if x holds a
+# signalling NaN.
 #
-# The elements are taken in any order, some of them twice. That gives
-# NumPy's bits only within the spec's domain, which the caller guarantees:
-# no -0.0 beside a zero minimum, NaNs of one bit pattern, and no signaling
-# NaN. Outside it the binding leaves the call to NumPy.
+# Entry saves result in r9 and moves n to rsi so the loop paths keep their
+# original register layout. ymm15 accumulates `~v & is_nan(v)` across every
+# loaded vector; at exit bit 51 (the quiet bit) is set iff some element was a
+# signalling NaN.
 #
 # `vminpd m, v, m` is "v if v < m, otherwise m": m when v is a NaN. With
 # the running minima m starting at plus infinity, a NaN is ignored at one
@@ -37,6 +39,25 @@
 # Plus infinity in every lane.
 .Lident:
     .quad 0x7ff0000000000000, 0x7ff0000000000000, 0x7ff0000000000000, 0x7ff0000000000000
+.Lquiet_bit:
+    .quad 0x0008000000000000, 0x0008000000000000, 0x0008000000000000, 0x0008000000000000
+
+# Accumulate signalling NaN bits from ymm1, ymm2, ymm3, ymm5 into ymm15.
+# Clobbers ymm1, ymm2, ymm3, ymm5, ymm6.
+.macro SNAN4
+    vcmpunordpd ymm6, ymm1, ymm1
+    vpandn  ymm1, ymm1, ymm6
+    vcmpunordpd ymm6, ymm2, ymm2
+    vpandn  ymm2, ymm2, ymm6
+    vpor    ymm1, ymm1, ymm2
+    vcmpunordpd ymm6, ymm3, ymm3
+    vpandn  ymm3, ymm3, ymm6
+    vcmpunordpd ymm6, ymm5, ymm5
+    vpandn  ymm5, ymm5, ymm6
+    vpor    ymm3, ymm3, ymm5
+    vpor    ymm1, ymm1, ymm3
+    vpor    ymm15, ymm15, ymm1
+.endm
 
 # Four vectors at \p into the running values ymm0, ymm7, ymm8 and ymm9.
 .macro QUICK p
@@ -48,6 +69,7 @@
     vminpd  ymm7, ymm2, ymm7
     vminpd  ymm8, ymm3, ymm8
     vminpd  ymm9, ymm5, ymm9
+    SNAN4
 .endm
 
 # Eight vectors at \p: as QUICK, the second four into ymm11 to ymm14.
@@ -60,6 +82,7 @@
     vminpd  ymm7, ymm2, ymm7
     vminpd  ymm8, ymm3, ymm8
     vminpd  ymm9, ymm5, ymm9
+    SNAN4
     vmovupd ymm1, [\p + 128]
     vmovupd ymm2, [\p + 160]
     vmovupd ymm3, [\p + 192]
@@ -68,6 +91,7 @@
     vminpd  ymm12, ymm2, ymm12
     vminpd  ymm13, ymm3, ymm13
     vminpd  ymm14, ymm5, ymm14
+    SNAN4
 .endm
 
 .text
@@ -75,9 +99,12 @@
 .type fmin_reduce_f64, @function
 .p2align 4
 fmin_reduce_f64:
+    mov     r9, rsi                     # result
+    mov     rsi, rdx                    # n
     cmp     rsi, 4
     jb      .Lsmall
     vmovapd ymm4, [rip + .Lident]      # plus infinity in every lane
+    vpxor   xmm15, xmm15, xmm15         # signalling NaN accumulator
     cmp     rsi, 16
     ja      .Lblocks
     # ---- 4 to 16 elements: the first vector, the last, and between
@@ -94,18 +121,23 @@ fmin_reduce_f64:
     vmovupd ymm3, [rdi + rcx]
     vmovupd ymm5, [rdi + rax]
     vminpd  ymm0, ymm1, ymm4            # plus infinity for a NaN
-    vminpd  ymm2, ymm2, ymm4
+    vminpd  ymm6, ymm2, ymm4
     vminpd  ymm0, ymm3, ymm0            # the value so far for a NaN
-    vminpd  ymm2, ymm5, ymm2
-    vminpd  ymm0, ymm0, ymm2
+    vminpd  ymm6, ymm5, ymm6
+    vminpd  ymm0, ymm0, ymm6
+    SNAN4
     # ---- ymm0 = 4 running values, none a NaN.
 .Lfinish:
+    vptest  ymm15, ymmword ptr [rip + .Lquiet_bit]
+    jnz     .Ldecline_vzu
     vextractf128 xmm1, ymm0, 1
     vminpd  xmm0, xmm0, xmm1
     vunpckhpd xmm1, xmm0, xmm0
     vminsd  xmm0, xmm0, xmm1
     vucomisd xmm0, xmm4
     je      .Lidentity                  # perhaps every element is a NaN
+    vmovsd  qword ptr [r9], xmm0
+    xor     eax, eax
     vzeroupper
     ret
 
@@ -181,15 +213,34 @@ fmin_reduce_f64:
     # 2 to 3: the first 2 and the last 2, as 16-byte loads.
     vmovupd xmm1, [rdi]
     vmovupd xmm2, [rdi + rsi * 8 - 16]
+    vcmpunordpd xmm3, xmm1, xmm1
+    vpandn  xmm3, xmm1, xmm3
+    vcmpunordpd xmm5, xmm2, xmm2
+    vpandn  xmm5, xmm2, xmm5
+    vpor    xmm3, xmm3, xmm5
+    vptest  xmm3, xmmword ptr [rip + .Lquiet_bit]
+    jnz     .Ldecline
     vminpd  xmm1, xmm1, xmm4            # plus infinity for a NaN
     vminpd  xmm0, xmm2, xmm1            # the first for a NaN
     vunpckhpd xmm1, xmm0, xmm0
     vminsd  xmm0, xmm0, xmm1
     vucomisd xmm0, xmm4
     je      .Lidentity
+    vmovsd  qword ptr [r9], xmm0
+    xor     eax, eax
     ret
 .Lone:
-    vmovsd  xmm0, qword ptr [rdi]
+    mov     rax, qword ptr [rdi]
+    mov     rcx, rax
+    add     rcx, rcx
+    mov     r8, 0xffe0000000000000
+    sub     rcx, r8
+    jz      .Lone_ok                    # +/-Inf
+    shr     rcx, 52
+    jz      .Ldecline                   # signalling NaN
+.Lone_ok:
+    mov     qword ptr [r9], rax
+    xor     eax, eax
     ret
 
     # ---- The result is plus infinity: right if one element is a number.
@@ -225,6 +276,13 @@ fmin_reduce_f64:
 .Lallnan:
     vmovsd  xmm0, qword ptr [rdi]
 .Lreturn:
+    vmovsd  qword ptr [r9], xmm0
+    xor     eax, eax
+    ret
+.Ldecline_vzu:
+    vzeroupper
+.Ldecline:
+    mov     rax, -1
     ret
 .size fmin_reduce_f64, .-fmin_reduce_f64
 
