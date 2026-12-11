@@ -70,12 +70,12 @@ const INPLACE_BYTES = { float64: 8, float32: 4 };
 // The two array sizes the reader can choose between.
 const SIZES = [16, 1048576];
 // On x86-64 the reduceat hook leaves long runs of a large array to NumPy,
-// which answered them faster while the signalling-NaN pre-pass existed:
-// above REDUCEAT_ANY_RUN_MAX_N elements, runs averaging more than
+// where check_ahead_nan on maximum/minimum reads the array twice: above
+// REDUCEAT_ANY_RUN_MAX_N elements, runs averaging more than
 // REDUCEAT_MAX_MEAN_RUN (hook_method.c, reduceat_runs_too_long). Apple
 // Silicon takes every run length.
-const REDUCEAT_ANY_RUN_MAX_N = 4096;
-const REDUCEAT_MAX_MEAN_RUN = 128;
+const REDUCEAT_ANY_RUN_MAX_N = 16384;
+const REDUCEAT_MAX_MEAN_RUN = 512;
 // The reduceat statements' extra question: how long the runs are, and on which machine.
 const REDUCEAT_RUNS = { label: "Runs", options: [
   { label: "16 elements", ok: true },

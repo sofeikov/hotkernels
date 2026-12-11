@@ -2437,22 +2437,18 @@ static hk_kernel reduceat_kernel(PyObject *ufunc, PyObject *array) {
 // kernel's speed: what the binding gains is NumPy's cost per run, so long
 // runs of a large array lose.
 #if !defined(__aarch64__)
-// Measured on an Intel Core i5-14600KF with `ufunc.reduceat(x, starts)` on
-// regular runs, on a quiet machine (load average under 1), for all six
-// kernels: np.fmax and np.fmin on float64 and float32 and np.maximum and
-// np.minimum on float64, with and without 5% NaN, regular runs of 16 to 4,096
-// in arrays of 1,024 to 1,048,576 elements. Up to REDUCEAT_ANY_RUN_MAX_N
-// elements every run length was 1.36x or more faster than NumPy; runs of
-// 4,096 in 8,192 elements were 0.98x to 1.09x. Above it, runs averaging
-// REDUCEAT_MAX_MEAN_RUN elements or fewer were 1.14x or more faster at every
-// size; runs of 160 were 1.07x and runs of 192 0.98x to 1.00x at 1,048,576,
-// and runs of 4,096 0.67x. The slowest were np.maximum and np.minimum without
-// NaN, whose AVX2 loop in NumPy is the fastest; float32 and data with NaN
-// gained more. np.maximum and np.minimum on data with NaN are NumPy's on
-// x86-64 whatever the runs (reduceat_declines_nan). Re-measurement on x86-64
-// after removing hk_has_signalling_nan is tracked separately.
-#define REDUCEAT_ANY_RUN_MAX_N 4096
-#define REDUCEAT_MAX_MEAN_RUN 128
+// Measured on an Intel Core i5-14600KF (taskset -c 0, load average ~1.3) after
+// hk_has_signalling_nan was removed (issue 273), for all six kernels: np.fmax
+// and np.fmin on float64 and float32 (0% and 5% NaN) and np.maximum and
+// np.minimum on float64 (0% NaN), runs of 64 to 16,384 in arrays of 4,096 to
+// 1,048,576 elements. np.fmax and np.fmin are faster than NumPy at every run
+// length up to 16,384 (1.05x to 18.8x). np.maximum and np.minimum, which still
+// run check_ahead_nan on x86-64, are 1.18x or more faster at every run length
+// up to REDUCEAT_ANY_RUN_MAX_N (16,384) elements, and above it 1.05x to 1.38x
+// faster for runs averaging up to REDUCEAT_MAX_MEAN_RUN (512) elements,
+// crossing below 1.0x at runs of 640 (0.93x to 0.94x at 1,048,576).
+#define REDUCEAT_ANY_RUN_MAX_N 16384
+#define REDUCEAT_MAX_MEAN_RUN 512
 #endif
 
 // True when ufunc.reduceat on `n` elements and `m` starts, m at least 1, is
@@ -2460,9 +2456,8 @@ static hk_kernel reduceat_kernel(PyObject *ufunc, PyObject *array) {
 // was removed (issue 273), every run length up to a single 16,777,216-element
 // run is faster than or level with NumPy on an Apple M1 Pro (1.07x to 2.63x on
 // runs of 64 to 1,024, 1.00x to 1.14x on runs of 4,096 to 16,777,216). On
-// x86-64 the bound from issue 176 stays until re-measured there: above
-// REDUCEAT_ANY_RUN_MAX_N elements, runs averaging more than
-// REDUCEAT_MAX_MEAN_RUN elements (n // m as integers).
+// x86-64, above REDUCEAT_ANY_RUN_MAX_N elements, runs averaging more than
+// REDUCEAT_MAX_MEAN_RUN elements (n // m as integers) stay with NumPy.
 static bool reduceat_runs_too_long(npy_intp n, npy_intp m) {
 #if defined(__aarch64__)
     (void)n;

@@ -291,13 +291,13 @@ PROBE_EDGES_N = 7
 # hook_method.c, which were measured on each architecture: an Apple M1 Pro
 # and an Intel Core i5-14600KF. Shown in the report.
 SEARCH_EDGES_MAX_F64, SEARCH_EDGES_MAX_F32, SEARCH_EDGES_MAX_I64 = (15, 10, 12) if ON_ARM64 else (20, 24, 10)
-# The reduceat calls the binding leaves to NumPy on x86-64 because NumPy
-# answered them faster while the signalling-NaN pre-pass existed, as
+# The reduceat calls the binding leaves to NumPy on x86-64 because
+# check_ahead_nan on maximum/minimum reads the array twice, as
 # REDUCEAT_ANY_RUN_MAX_N and REDUCEAT_MAX_MEAN_RUN in hook_method.c (measured
 # on an Intel Core i5-14600KF: above REDUCEAT_ANY_RUN_MAX_N elements,
 # n // len(starts) above REDUCEAT_MAX_MEAN_RUN). None on ARM64, where every
 # run length is taken.
-REDUCEAT_ANY_RUN_MAX_N, REDUCEAT_MAX_MEAN_RUN = (None, None) if ON_ARM64 else (4096, 128)
+REDUCEAT_ANY_RUN_MAX_N, REDUCEAT_MAX_MEAN_RUN = (None, None) if ON_ARM64 else (16384, 512)
 # The most elements of the arrays the binding's own short-array loops take,
 # above which the call is NumPy's: np.sum and x.sum() on int64 (SUM_I64_MAX_N
 # in hook_function.c), and x.astype(np.float32) on float64 and

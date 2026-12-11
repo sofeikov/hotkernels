@@ -8303,7 +8303,7 @@ def _reduceat_guard_cases() -> Iterator[Case]:
                              partial(unusual_nans, "f64", n), regular, expect=ANY if n == 1 else None)
         yield _reduceat_case(f"np.fmax.reduceat(x, s) n={n} x=negative NaNs with a payload s=runs of 16",
                              partial(_quiet_nans_only, n), regular)
-    # On x86-64 long runs (above 4,096 / 128) go to NumPy. On ARM64 every run
+    # On x86-64 long runs (above 16,384 / 512) go to NumPy. On ARM64 every run
     # length is taken and signalling NaNs are checked per multi-element run:
     # s=[n // 2] never reads x[0], and s=decreasing copies the 1-element run
     # [n - 1] verbatim (as NumPy does), so both take fmax_reduce_f64 on ARM64;
@@ -8510,8 +8510,8 @@ def reduceat_cases() -> Iterator[Case]:
 # binding, so that a change to them fails these cases until they change too:
 # REDUCEAT_MAX_MEAN_RUN, the longest mean run taken above
 # REDUCEAT_ANY_RUN_MAX_N elements on x86-64. ARM64 takes every run length.
-_X86_64_MAX_MEAN_RUN = 128
-_X86_64_ANY_RUN_MAX_N = 4096
+_X86_64_MAX_MEAN_RUN = 512
+_X86_64_ANY_RUN_MAX_N = 16384
 # This machine's, which decide the expectations.
 _MAX_MEAN_RUN, _ANY_RUN_MAX_N = (None, None) if ON_ARM64 else (_X86_64_MAX_MEAN_RUN, _X86_64_ANY_RUN_MAX_N)
 # How many runs the cases either side of the mean-run bound have: enough that
@@ -8522,11 +8522,11 @@ _REDUCEAT_BOUND_COUNT = 50
 def _reduceat_long_run_cases() -> Iterator[Case]:
     """Yield the calls either side of the x86-64 bound on long runs, with the expectation stated.
 
-    On x86-64 above REDUCEAT_ANY_RUN_MAX_N elements (4,096) the binding leaves
+    On x86-64 above REDUCEAT_ANY_RUN_MAX_N elements (16,384) the binding leaves
     a call to NumPy when its runs average more than REDUCEAT_MAX_MEAN_RUN
-    elements (128); on ARM64 every run length is taken. Both architectures run
-    the same cases: runs of 96, 97, 128 and 129, and single runs of 2,048,
-    2,049, 4,096 and 4,097 elements.
+    elements (512); on ARM64 every run length is taken. Both architectures run
+    the same cases: runs of 96, 97, 512 and 513, and single runs of 2,048,
+    2,049, 16,384 and 16,385 elements.
     """
     for (ufunc, dtype), kernel in _REDUCEAT_KERNELS.items():
         name = f"np.{ufunc.__name__}.reduceat(x, s) {dtype}"
