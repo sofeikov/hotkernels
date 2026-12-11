@@ -997,20 +997,29 @@ bool hk_lexsort_key(hk_sort_keys keys, const void *v, npy_intp *tosort, npy_intp
 // hook_function.c.
 PyObject *hk_try_clip(PyObject *array, PyObject *lo, PyObject *hi, PyObject *out);
 
+// Sentinel returned by a declining kernel (all ones in its integer result
+// register) to hand a call back to NumPy (docs/decline-design.md).
+#define HK_KERNEL_DECLINED SIZE_MAX
+
+// Per-architecture spec capabilities mirrored into the binding, checked
+// against kernels/*/spec.py by `uv run delivery copies`.
+#if defined(__x86_64__)
+#define HK_CLIP_F32_ALIAS 1
+#define HK_CLIP_F64_ALIAS 1
+#else
+#define HK_CLIP_F32_ALIAS 0
+#define HK_CLIP_F64_ALIAS 0
+#endif
+
 // Clip the `n` elements at `data` to [lo, hi] in place with the clip kernel
 // `kernel` (HK_CLIP_F32 or HK_CLIP_F64; for float32 the bounds are float32
-// values held as doubles). The kernels are wrong when their output is their
-// input (issue 7), so each run of the array is copied to a buffer on the
-// stack and the kernel clips the copy back over the run: every kernel call
-// sees two buffers that do not overlap. Leaves the floating-point flags as the kernels leave them. Needs
-// no interpreter lock. In hook_function.c.
+// values held as doubles). Where the kernel's spec declares `alias="x"` on
+// this architecture (HK_CLIP_F32_ALIAS / HK_CLIP_F64_ALIAS), the kernel runs
+// directly in place; otherwise each run of the array is copied to a stack
+// buffer and the kernel clips the copy back over the run. Leaves the
+// floating-point flags as the kernels leave them. Needs no interpreter lock.
+// In hook_function.c.
 void hk_clip_in_place(hk_kernel kernel, void *data, size_t n, double lo, double hi);
-
-// Whether an in-place clip of an array of `bytes` bytes goes through
-// hk_clip_in_place: always on ARM64, and on x86-64 up to 2 MB, above which
-// NumPy's own loop is faster than the copy (CLIP_IN_PLACE_MAX_BYTES). In
-// hook_function.c.
-bool hk_clip_in_place_takes(size_t bytes);
 
 // The elements of `x` where `mask` is True, as a new one-dimensional array:
 // the compress kernels. `x` is contiguous float32, float64, int64 or int32

@@ -55,6 +55,8 @@ ARM64_MACHINES = ("arm64", "aarch64")
 ON_ARM64 = platform.machine() in ARM64_MACHINES
 # The names platform.machine() gives x86-64 under Linux and macOS.
 X86_64_MACHINES = ("x86_64", "AMD64")
+# Whether this is an x86-64 machine.
+ON_X86_64 = platform.machine() in X86_64_MACHINES
 # The operation of the in-place loops. The binding does not count the calls
 # they leave to NumPy, since every float64 and float32 add and subtract and
 # every float64 multiply and divide reaches them, so the report leaves that
@@ -398,6 +400,14 @@ class KernelInfo:
     # row's implementation and result from that kernel and does not count the
     # row among the kernels. None for every other row.
     served_by: str | None = None
+    # True when the kernel's spec declares `declines`: it may return
+    # HK_KERNEL_DECLINED and hand the call back to NumPy. Checked against
+    # kernels/<name>/spec.py by `uv run delivery copies`.
+    declines: bool = False
+    # True when the kernel's spec declares `Out(..., alias=...)` active on this
+    # architecture, so the binding may pass the input buffer as the output too.
+    # Checked against kernels/<name>/spec.py by `uv run delivery copies`.
+    alias: bool = False
 
 
 def describe(value: object) -> tuple:
@@ -2235,8 +2245,10 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("argmin_f64", "np.argmin", "float64", "argmin", ("slot.argmin.f64", "function.argmin", "method.argmin")),
     KernelInfo("argmin_rows_f32", "argmin(axis=1)", "float32", "argmin", ("function.argmin", "method.argmin"), builtin=True),
     KernelInfo("argmin_rows_f64", "argmin(axis=1)", "float64", "argmin", ("function.argmin", "method.argmin"), builtin=True),
-    KernelInfo("clip_f32", "np.clip", "float32", "clip", ("loop.clip.f32", "function.clip", "method.clip")),
-    KernelInfo("clip_f64", "np.clip", "float64", "clip", ("loop.clip.f64", "function.clip", "method.clip")),
+    KernelInfo("clip_f32", "np.clip", "float32", "clip", ("loop.clip.f32", "function.clip", "method.clip"),
+               alias=ON_X86_64),
+    KernelInfo("clip_f64", "np.clip", "float64", "clip", ("loop.clip.f64", "function.clip", "method.clip"),
+               alias=ON_X86_64),
     # A loop built into the binding, for short arrays.
     KernelInfo("clip_i64", "np.clip", "int64", "clip", ("function.clip", "method.clip"), builtin=True),
     KernelInfo("compress_f32", "x[mask]", "float32", "compress", COMPRESS_HOOKS),

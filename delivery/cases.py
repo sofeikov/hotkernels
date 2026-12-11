@@ -490,14 +490,14 @@ def argext_cases(name: str) -> Iterator[Case]:
     yield from argext_rows_cases(name)
 
 
-# The largest float64 and float32 array an in-place clip takes through the
-# binding's buffer: 2 MB on x86-64 (CLIP_IN_PLACE_MAX_BYTES in
-# hook_function.c), none on ARM64. Above it the call is NumPy's.
-CLIP_IN_PLACE_MAX_N = {"f64": 262144, "f32": 524288}
+# Large element counts exercised for in-place clip on both architectures
+# (historically the 2 MB x86-64 buffer limit; x86-64 now runs in place directly
+# at every size).
+CLIP_IN_PLACE_LARGE_N = {"f64": 262144, "f32": 524288}
 
 
 def _clip_in_place_expect(dtype: str, kernel: str, n: int) -> str | None:
-    """Return the kernel an in-place clip of `n` elements of `dtype` should take: none above the limit on x86-64.
+    """Return the kernel an in-place clip of `n` elements of `dtype` should take.
 
     Args:
         dtype: "f32" or "f64".
@@ -505,9 +505,9 @@ def _clip_in_place_expect(dtype: str, kernel: str, n: int) -> str | None:
         n: Element count.
 
     Returns:
-        `kernel`, or None where the call is NumPy's.
+        `kernel` on every architecture and size.
     """
-    return kernel if ON_ARM64 or n <= CLIP_IN_PLACE_MAX_N[dtype] else None
+    return kernel
 
 
 # Shapes of the gradients the in-place clip was asked for by: issue 186, from
@@ -750,7 +750,7 @@ def clip_cases() -> Iterator[Case]:
         # Either side of the in-place limit on x86-64: through the function
         # hook, the method hook, and (a float32 denormal bound, which the
         # function hook declines) the loop hook.
-        for n, _, label, maker in value_arrays(dtype, (CLIP_IN_PLACE_MAX_N[dtype], CLIP_IN_PLACE_MAX_N[dtype] + 1)):
+        for n, _, label, maker in value_arrays(dtype, (CLIP_IN_PLACE_LARGE_N[dtype], CLIP_IN_PLACE_LARGE_N[dtype] + 1)):
             expect = _clip_in_place_expect(dtype, kernel, n)
             yield Case("clip", f"np.clip(x, -0.5, 0.5, out=x) {dtype} {label}", partial(_made, maker),
                        partial(_clip_in_place_lo_hi, -0.5, 0.5), expect)
