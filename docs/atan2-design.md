@@ -124,9 +124,23 @@ NumPy keeps an output that overlaps an input in part, as `np.arctan2.accumulate`
 
 The hook is not built on x86-64: the kernel reproduces macOS's library, and there NumPy calls glibc's `atan2` or SVML's. The kernel ships there as its naive C, which nothing calls.
 
-## Not done: x86-64
+## Clean-room inexact kernel (`atan2_inexact_f64`, ARM64 and x86-64)
 
-An x86-64 kernel would have to reproduce glibc's `atan2` (`sysdeps/ieee754/dbl-64/e_atan2.c`), whose algorithm has changed between versions, on processors without AVX-512, where NumPy calls glibc. On processors with AVX-512, NumPy calls SVML's vector `atan2`, which is not glibc's, so a kernel there would have to reproduce SVML instead, or leave those machines alone. The `hypot` kernel for x86-64 ([#158](https://github.com/sofeikov/hotkernels/pull/158)) matched glibc 2.43 and failed its `install()` probe on GitHub's runners and in the manylinux image; the same is to be expected here. It is left as a follow-up: [issue 437](https://github.com/sofeikov/hotkernels/issues/437).
+Matching glibc's `atan2` bit for bit on x86-64 was tried in PR #447 and closed without merging: glibc's algorithm relies on 1,210 LGPL-2.1+ table and polynomial doubles (`uatan.tbl` and `atnat2.h`) that came from an unpublished numerical fit and cannot be regenerated from definitions, and a bit-exact kernel only activates on glibc 2.34–2.43 without AVX-512 ([issue 437](https://github.com/sofeikov/hotkernels/issues/437)).
+
+Instead, `atan2_inexact_f64` provides a **clean-room, table-free, 100% MIT** `atan2` on **both ARM64 and x86-64**, installed under `hotkernels.install(inexact=True)`:
+
+- **Algorithm.** For `u = max(|x|, |y|)` and `v = min(|x|, |y|)` with `u == 0` or `u ∈ [2^-500, 2^500)` and `v == 0` or `exp(u) - exp(v) < 240`:
+  - If `v > u * tan(pi/8)` (where `tan(pi/8) = sqrt(2) - 1`), reduce via `r = (v - u) / (v + u)` and shift the octant multiple `q ∈ {0, 1, 2, 3, 4}` by `±1`; otherwise `r = v / u`. Thus `|r| <= tan(pi/8)` everywhere.
+  - Compute `inv_den = 1.0 / den` (one division per vector), `r = num * inv_den`, and one FMA division residual `r_lo = ((num - r * den) + (num_lo - r * den_lo)) * inv_den`.
+  - Evaluate a clean-room degree-10 minimax polynomial `P(r^2)` (11 coefficients fitted on `[0, tan(pi/8)]`, 0.045 ULP max error, evaluated by 2-way Horner in 5 FMA latencies) and combine `q * pi/4` (split into `PI4_HI` + `PI4_LO`) with `s * (r + r^3 * P(r^2) + r_lo * (1 - r^2 + r^4))`, then restore `y`'s sign bit.
+  - `(0, 0)` stays on the vector path by substituting `den = 1.0` where `u == 0`, so flat image gradients never trigger scalar fallbacks.
+  - Any lane with a NaN, infinity, extreme exponent, or tiny nonzero ratio (`exp(u) - exp(v) >= 240`) is caught by integer bit comparisons before any floating-point operation and routed to a clean-room scalar fallback that handles NaN (`y + x`), zeros, infinities, `y / x` for tiny ratios (raising `FE_UNDERFLOW` on subnormals on x86-64 to match glibc), and `2^±600` scaling for extreme exponents.
+- **Accuracy & flags.** Checked against `libm`'s `atan2` on 20 million pairs on both macOS ARM64 and Linux x86-64 (0 elements > 1 ULP, 0 special-value mismatches, 0 flag mismatches), by `judge check atan2_inexact_f64` (88,797 cases, `tolerance_ulp=1`, pass on both architectures), and by `delivery check --only arctan2` (8,339 inexact cases, 6,311 taken by `atan2_inexact_f64`, 0 failed on both architectures).
+- **Binding & probes.** Under default `install()`, ARM64 keeps bit-identical `atan2_f64` and x86-64 leaves `loop.arctan2.f64` unapplied (zero overhead). Under `install(inexact=True)`, both ARM64 and x86-64 install `atan2_inexact_f64`, verified on the same 7,232 probe points within 1 ULP (with exact bits on zeros, infinities, and NaNs).
+- **Speed (`judge run`, 1,048,576 elements):**
+  - **Apple M1 Pro (ARM64):** random **3.21 ms vs 27.06 ms NumPy (8.42x; 9.03x overall)**, gradients **3.24 ms vs 21.45 ms (6.62x; 7.21x overall)** — ~1.7x faster than exact `atan2_f64` (5.48 ms). From Python (`delivery time`): **8.47x** on random, **8.80x** on gradients, **7.30x** on columns.
+  - **Intel Core i5-14600KF (x86-64, load 4.4):** random **1.94 ms vs 17.02 ms NumPy (8.76x; 10.3x overall)**, gradients **2.01 ms vs 15.26 ms (7.58x; 9.17x overall)**, output 16 bytes behind input **0.99x** of clear placement. From Python (`delivery time`): **8.82x** on gradients at 1M, **8.14x** on random at 4,096, **5.04x** on columns at 1M.
 
 ## Relation to `hypot`
 

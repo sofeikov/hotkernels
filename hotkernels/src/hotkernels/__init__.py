@@ -80,31 +80,66 @@ def _active_probes(hook: Hook, inexact: bool) -> tuple[Probe, ...]:
     Args:
         hook: The hook.
         inexact: Whether kernels that are not bit-identical to NumPy were
-            asked for. Their probes are left out otherwise.
+            asked for. Their probes are left out otherwise, and probes marked
+            `exact_only` are left out when `inexact` is True.
 
     Returns:
         The probes, in the hook's order.
     """
-    return tuple(probe for probe in hook.probes if inexact or not probe.inexact)
+    return tuple(probe for probe in hook.probes if (not probe.exact_only if inexact else not probe.inexact))
 
 
-def _answer(probe: Probe) -> tuple | None:
-    """Run one probe's calls and describe what they gave.
+def _answer(probe: Probe) -> object | None:
+    """Run one probe's calls and return its described or raw answer.
 
     Args:
-        probe: The probe.
+        probe: The probe to run.
 
     Returns:
-        The description of its answer (`describe`), or None when it raised.
+        The raw return value when `probe.ulp` is set (so `_probe_passes` can
+        compare floats within that ULP tolerance), the `describe` tuple
+        otherwise, or None when the call raised.
     """
     try:
-        return describe(probe.call())
+        value = probe.call()
+        return value if probe.ulp is not None else describe(value)
     except Exception:  # A probe that raises has failed, whatever it raised.
         log.debug("probe for %s raised", probe.kernel, exc_info=True)
         return None
 
 
-def _expected(hook: Hook, inexact: bool) -> tuple[tuple | None, ...]:
+def _arrays_within_ulp(got: object, expected: object, ulp: int) -> bool:
+    """Compare two probe results recursively, allowing `ulp` ULP on finite floats.
+
+    Args:
+        got: Result returned with the hook applied.
+        expected: Result returned by plain NumPy.
+        ulp: Maximum allowed difference in units in the last place on finite
+            floating-point elements; zeros, infinities and NaNs must match.
+
+    Returns:
+        True when every element matches within `ulp` and all metadata agree.
+    """
+    if type(got) is not type(expected):
+        return False
+    if isinstance(got, (list, tuple)):
+        return len(got) == len(expected) and all(_arrays_within_ulp(g, e, ulp) for g, e in zip(got, expected))
+    if isinstance(got, np.ndarray) and got.dtype.kind == "f":
+        if got.shape != expected.shape or got.dtype != expected.dtype:
+            return False
+        special = ~np.isfinite(expected) | ~np.isfinite(got)
+        zero = (expected == 0) | (got == 0)
+        raw_g = np.ascontiguousarray(got).view(f"u{got.dtype.itemsize}")
+        raw_e = np.ascontiguousarray(expected).view(f"u{expected.dtype.itemsize}")
+        exact_special = (raw_g == raw_e) | (np.isnan(got) & np.isnan(expected))
+        with np.errstate(invalid="ignore", over="ignore"):
+            mag = np.maximum(np.abs(got), np.abs(expected))
+            close = np.abs(got - expected) <= ulp * np.spacing(mag)
+        return bool(np.where(special | zero, exact_special, close).all())
+    return describe(got) == describe(expected)
+
+
+def _expected(hook: Hook, inexact: bool) -> tuple[object | None, ...]:
     """Run a hook's probes before the hook is applied: the answers it must give.
 
     Args:
@@ -112,34 +147,42 @@ def _expected(hook: Hook, inexact: bool) -> tuple[tuple | None, ...]:
         inexact: As for `_active_probes`.
 
     Returns:
-        One description per probe that install() runs, in order; None for one
+        One answer per probe that install() runs, in order; None for one
         that raised.
     """
     return tuple(_answer(probe) for probe in _active_probes(hook, inexact))
 
 
-def _probe_passes(binding, probe: Probe, expected: tuple | None) -> bool:
+def _probe_passes(binding, probe: Probe, expected: object | None) -> bool:
     """Run one self-test call and say whether its kernel took it and answered as NumPy did.
 
     Args:
         binding: The extension module.
         probe: The call to make and the kernel that should take it.
-        expected: The description of the probe's answer with the hook not
-            applied, from `_expected`, or None when that run raised.
+        expected: The probe's answer with the hook not applied, from
+            `_expected`, or None when that run raised.
 
     Returns:
-        True when the answer is the same as without the hook in every detail
-        `describe` keeps and the kernel's call counter moved.
+        True when the answer matches plain NumPy (exact bytes, or within
+        `probe.ulp` ULP when set) and the kernel's call counter moved.
     """
     if expected is None:
         return False
     before = binding.counters()[0][probe.kernel]
     answer = _answer(probe)
-    return answer is not None and answer == expected and binding.counters()[0][probe.kernel] > before
+    if answer is None or binding.counters()[0][probe.kernel] <= before:
+        return False
+    if probe.ulp is not None:
+        return _arrays_within_ulp(answer, expected, probe.ulp)
+    return answer == expected
 
 
-def _apply(binding, hook: Hook, inexact: bool, expected: tuple[tuple | None, ...]) -> str | None:
+def _apply(binding, hook: Hook, inexact: bool, expected: tuple[object | None, ...]) -> str | None:
     """Apply one hook and keep it only if every probe passes.
+
+    A hook with no active probes under the requested `inexact` mode (for
+    example `loop.arctan2.f64` on x86-64 when `inexact=False`) is left
+    unapplied with no problem.
 
     Args:
         binding: The extension module.
@@ -150,14 +193,17 @@ def _apply(binding, hook: Hook, inexact: bool, expected: tuple[tuple | None, ...
             from `_expected` with the same `inexact`.
 
     Returns:
-        None when the hook is in place, otherwise a line saying why it is not.
-        NumPy is as it was in that case.
+        None when the hook is in place (or intentionally left off), otherwise
+        a line saying why it is not. NumPy is as it was in that case.
     """
+    probes = _active_probes(hook, inexact)
+    if not probes:
+        return None
     try:
         binding.apply(hook.name)
     except Exception as error:  # Any failure here means NumPy is not shaped as expected.
         return f"{hook.name}: could not be applied ({error})"
-    for probe, answer in zip(_active_probes(hook, inexact), expected):
+    for probe, answer in zip(probes, expected):
         if not _probe_passes(binding, probe, answer):
             binding.remove(hook.name)
             return f"{hook.name}: removed again, its self-test for {probe.kernel} failed"
@@ -341,9 +387,9 @@ def install(inexact: bool = False, bottleneck: bool = True) -> None:
     Args:
         inexact: Also install the kernels whose results are not bit-identical
             to NumPy's. Today those are the float32 and float64 `cumsum`
-            kernels, which regroup the additions: their output stays within a
-            declared tolerance but, unlike NumPy's, is not monotonic for
-            non-negative input.
+            kernels (which regroup the additions and are not monotonic for
+            non-negative input) and `atan2_inexact_f64` for `np.arctan2` on
+            float64 (within 1 ULP of NumPy on both ARM64 and x86-64).
         bottleneck: Also serve bottleneck's `nanmean`, `nanstd`, `nanmin`,
             `nanmax` and `nanmedian`, bit-identical to bottleneck's own
             results. If bottleneck

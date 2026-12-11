@@ -80,6 +80,9 @@ class Outcome:
     arguments: tuple
     # The result itself, kept only for cases compared within a tolerance.
     raw: object = None
+    # The arguments after the call, kept only for cases compared within a
+    # tolerance (so an in-place `out=` argument can be checked within tolerance).
+    raw_arguments: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -204,7 +207,46 @@ def capture(case: Case, arguments: tuple | None = None, guarded: bool = False) -
         except Exception as error:  # Any exception is a result to compare.
             ending = (RAISED, type(error).__name__, str(error))
     recorded = tuple((w.category.__name__, str(w.message)) for w in issued)
-    return Outcome(ending, recorded, describe(arguments), raw if case.tolerance else None)
+    return Outcome(ending, recorded, describe(arguments), raw if case.tolerance else None,
+                   arguments if case.tolerance else None)
+
+
+def _arrays_match_tolerance(a: object, b: object, ulp: int, scale: np.ndarray | None) -> bool:
+    """Compare two values recursively, allowing `ulp` ULP on finite floating-point elements.
+
+    Args:
+        a: Expected value from plain NumPy.
+        b: Value from hotkernels.
+        ulp: Allowed difference in units in the last place.
+        scale: Per-element scale magnitude array, or None to use the larger
+            of the two elements compared.
+
+    Returns:
+        True when both values have matching types, shapes and dtypes, exact
+        special values (infinities and NaNs), and finite floats within `ulp`.
+    """
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, (tuple, list)):
+        return len(a) == len(b) and all(_arrays_match_tolerance(x, y, ulp, scale) for x, y in zip(a, b))
+    if isinstance(a, np.floating):
+        a = np.asarray(a)
+        b = np.asarray(b)
+    if not (isinstance(a, np.ndarray) and isinstance(b, np.ndarray)):
+        return describe(a) == describe(b)
+    if a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    if a.dtype.kind != "f":
+        return describe(a) == describe(b)
+    special = ~np.isfinite(a) | ~np.isfinite(b)
+    identical = (a == b) | (np.isnan(a) & np.isnan(b))
+    with np.errstate(invalid="ignore", over="ignore"):
+        if scale is None:
+            magnitude = np.maximum(np.abs(a), np.abs(b))
+        else:
+            magnitude = np.minimum(np.abs(scale), np.finfo(a.dtype).max).astype(a.dtype)
+        close = np.abs(b - a) <= ulp * np.spacing(magnitude)
+    return bool(np.where(special, identical, close).all())
 
 
 def _within_tolerance(case: Case, expected: Outcome, got: Outcome) -> bool:
@@ -212,30 +254,38 @@ def _within_tolerance(case: Case, expected: Outcome, got: Outcome) -> bool:
 
     The rule is the judge's: NaN and infinity must be in the same positions,
     and a finite element may differ by the spec's number of units in the last
-    place, taken at the magnitude the spec's scale function gives.
+    place, taken at the magnitude the spec's scale function gives or at the
+    larger of the two values compared when the spec has no scale function.
 
     Args:
-        case: A case with a tolerance, whose one argument is the input array.
+        case: A case with a tolerance.
         expected: The run on plain NumPy.
         got: The run with hotkernels.
 
     Returns:
-        True when both runs returned arrays of one type and shape that agree
+        True when both runs returned values of one type and shape that agree
         within the tolerance.
     """
-    a, b = expected.raw, got.raw
-    if not (isinstance(a, np.ndarray) and isinstance(b, np.ndarray)):
+    scale = None
+    if case.tolerance.tolerance_scale is not None:
+        scale = np.asarray(case.tolerance.tolerance_scale(*(np.asarray(a).ravel() for a in case.make())), dtype=np.float64)
+    return _arrays_match_tolerance(expected.raw, got.raw, case.tolerance.tolerance_ulp, scale)
+
+
+def _arguments_within_tolerance(case: Case, expected: Outcome, got: Outcome) -> bool:
+    """Say whether post-call arguments agree within the case's tolerance (for in-place `out=`).
+
+    Args:
+        case: A case with a tolerance.
+        expected: The run on plain NumPy.
+        got: The run with hotkernels.
+
+    Returns:
+        True when every argument matches within the spec's ULP tolerance.
+    """
+    if expected.raw_arguments is None or got.raw_arguments is None:
         return False
-    if type(a) is not type(b) or a.dtype != b.dtype or a.shape != b.shape:
-        return False
-    (x,) = case.make()
-    scale = np.asarray(case.tolerance.tolerance_scale(np.asarray(x).ravel()), dtype=np.float64)
-    special = ~np.isfinite(a) | ~np.isfinite(b)
-    identical = (a == b) | (np.isnan(a) & np.isnan(b))
-    with np.errstate(invalid="ignore", over="ignore"):
-        magnitude = np.minimum(np.abs(scale), np.finfo(a.dtype).max).astype(a.dtype)
-        close = np.abs(b - a) <= case.tolerance.tolerance_ulp * np.spacing(magnitude)
-    return bool(np.where(special, identical, close).all())
+    return _arrays_match_tolerance(expected.raw_arguments, got.raw_arguments, case.tolerance.tolerance_ulp, None)
 
 
 def _shorten(value: object) -> str:
@@ -262,7 +312,8 @@ def _disagreement(case: Case, expected: Outcome, got: Outcome) -> Failure | None
     if expected.warnings != got.warnings:
         return Failure(case.label, "warnings differ", _shorten(expected.warnings), _shorten(got.warnings))
     if expected.arguments != got.arguments:
-        return Failure(case.label, "arguments differ after the call", _shorten(expected.arguments), _shorten(got.arguments))
+        if not (case.tolerance and _arguments_within_tolerance(case, expected, got)):
+            return Failure(case.label, "arguments differ after the call", _shorten(expected.arguments), _shorten(got.arguments))
     return None
 
 
@@ -630,6 +681,9 @@ def installation_checks() -> Summary:
     hotkernels.install(inexact=True)
     np.cumsum(np.ones(1000))
     checks.append(("float cumsum is taken under install(inexact=True)", binding.counters()[0]["cumsum_f64"] == 1))
+    np.arctan2(np.ones(1000), np.ones(1000))
+    checks.append(("inexact arctan2 is taken under install(inexact=True)",
+                   binding.counters()[0]["atan2_inexact_f64"] == 1))
 
     hotkernels.uninstall()
     binding.reset_counters()

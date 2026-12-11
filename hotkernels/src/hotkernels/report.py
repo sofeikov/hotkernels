@@ -143,6 +143,8 @@ def _note(info: KernelInfo, exact: bool, installed: bool, inexact: bool, hooks_a
         return NOT_INSTALLED
     if not exact and not inexact:
         return NEEDS_INEXACT
+    if info.superseded_by_inexact and inexact:
+        return f"not installed: superseded by {info.superseded_by_inexact} under install(inexact=True)"
     if not hooks_applied and info.hooks and all(hook in pending for hook in info.hooks):
         return pending[info.hooks[0]]
     if not hooks_applied:

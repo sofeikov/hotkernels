@@ -36,6 +36,7 @@ from hotkernels.hooks import (
     ATAN2,
     CAST_F64_F32_MAX_N,
     CAST_I16_I64_MAX_N,
+    HAS_ATAN2_INEXACT,
     HAS_INPLACE_LOOPS,
     LEXSORT_MIN_N,
     NONZERO_1D,
@@ -10806,9 +10807,10 @@ def _remainder_layout_cases() -> Iterator[Case]:
 
 # ------------------------------------------------------------------ arctan2
 
-# The kernel of float64 `np.arctan2(y, x)`, on ARM64 (hook_loop.c). Elsewhere
-# the loop is not built.
+# The exact kernel of float64 `np.arctan2(y, x)`, on ARM64 (hook_loop.c), and
+# the clean-room inexact kernel on both ARM64 and x86-64 under install(inexact=True).
 ATAN2_KERNEL = "atan2_f64" if ON_ARM64 else None
+ATAN2_INEXACT_KERNEL = "atan2_inexact_f64" if HAS_ATAN2_INEXACT else None
 # Element counts of the value sweep that crosses every value class of y with
 # every one of x: one element, an odd count that leaves the kernel a last
 # element of its own, and a few vectors.
@@ -11020,40 +11022,66 @@ ATAN2_SPELLINGS = (
 )
 
 
-def atan2_cases() -> Iterator[Case]:
+# Tolerance for `np.rad2deg(np.arctan2(y, x)) % 180` under install(inexact=True):
+# multiplying by 180/pi and wrapping modulo 180 turns a 1-ULP difference in
+# radians into at most 2 ULP of the 180-degree modulus.
+@dataclass(frozen=True)
+class _DegreesTolerance:
+    """Tolerance spec for the `rad2deg(arctan2) % 180` spelling under inexact=True."""
+
+    # Allowed error in units in the last place of 180.0 degrees.
+    tolerance_ulp: int = 2
+
+    @staticmethod
+    def tolerance_scale(_y: np.ndarray, _x: np.ndarray) -> float:
+        """Return the 180-degree modulus as the error scale."""
+        return 180.0
+
+
+_ATAN2_DEGREES_TOLERANCE = _DegreesTolerance()
+
+
+def atan2_cases(inexact: bool = False) -> Iterator[Case]:
     """Yield the cases of `np.arctan2(y, x)`.
 
-    On ARM64 the kernel takes a float64 call whose output does not step by
-    zero and is y, is x, or shares no byte with either: contiguous operands
-    directly, strided ones and a number for y or x gathered in blocks. An
-    output that overlaps an input in part, the accumulator of
-    np.arctan2.reduce, other element types and other ufuncs are NumPy's. On
-    other architectures every call is NumPy's.
+    Under default `install()`, ARM64 runs exact `atan2_f64` and x86-64 leaves
+    the call to NumPy. Under `install(inexact=True)`, both ARM64 and x86-64 run
+    clean-room `atan2_inexact_f64` within 1 ULP. In both modes the hook takes
+    a float64 call whose output does not step by zero and is y, is x, or shares
+    no byte with either.
+
+    Args:
+        inexact: False for default `install()`; True for `install(inexact=True)`.
+
+    Yields:
+        The cases.
     """
-    yield from _atan2_value_cases()
-    yield from _atan2_edge_cases()
-    yield from _atan2_layout_cases()
+    kernel = ATAN2_INEXACT_KERNEL if inexact else ATAN2_KERNEL
+    tolerance = spec("atan2_inexact_f64") if inexact else None
+    yield from _atan2_value_cases(kernel, tolerance)
+    yield from _atan2_edge_cases(kernel, tolerance)
+    yield from _atan2_layout_cases(kernel, tolerance)
 
 
-def _atan2_value_cases() -> Iterator[Case]:
+def _atan2_value_cases(kernel: str | None, tolerance: Kernel | None) -> Iterator[Case]:
     """Yield every float64 value class of y beside random x, and of x beside random y, at every size; then every pair of classes at ATAN2_CROSS_SIZES."""
     random_y = {n: partial(values, "f64", n, arg="y") for n in VALUE_SIZES}
     random_x = {n: partial(values, "f64", n, arg="x") for n in VALUE_SIZES}
     for n, _cls, label, make in value_arrays("f64", arg="y"):
         yield Case(ATAN2, f"np.arctan2(y, x) f64 {label} x=random", partial(_atan2_pair, make, random_x[n]), _atan2,
-                   ATAN2_KERNEL)
+                   kernel, tolerance=tolerance)
     for n, _cls, label, make in value_arrays("f64", arg="x"):
         yield Case(ATAN2, f"np.arctan2(y, x) f64 {label} y=random", partial(_atan2_pair, random_y[n], make), _atan2,
-                   ATAN2_KERNEL)
+                   kernel, tolerance=tolerance)
     for (n, _cy, label_y, make_y), (m, _cx, label_x, make_x) in itertools.product(
             value_arrays("f64", ATAN2_CROSS_SIZES, "y"), value_arrays("f64", ATAN2_CROSS_SIZES, "x")):
         if n == m:
             yield Case(ATAN2, f"np.arctan2(y, x) f64 {label_y} {label_x.split(' ', 1)[1]}",
-                       partial(_atan2_pair, make_y, make_x), _atan2, ATAN2_KERNEL)
+                       partial(_atan2_pair, make_y, make_x), _atan2, kernel, tolerance=tolerance)
 
 
-def _atan2_edge_cases() -> Iterator[Case]:
-    """Yield the cases built to reach every path of the C library's atan2 and every flag it raises.
+def _atan2_edge_cases(kernel: str | None, tolerance: Kernel | None) -> Iterator[Case]:
+    """Yield the cases built to reach every path of the atan2 kernels and every flag they raise.
 
     Every pair of ATAN2_EDGE_VALUES, points of every magnitude, points beside
     the ratios where the algorithm changes path at ordinary magnitudes and at
@@ -11069,17 +11097,20 @@ def _atan2_edge_cases() -> Iterator[Case]:
     for label, make in makers:
         for setting in ("raise", "warn", "ignore"):
             yield Case(ATAN2, f"np.errstate(all={setting!r}) np.arctan2(y, x) f64 {label}", make,
-                       partial(_atan2_errstate, setting), ATAN2_KERNEL)
+                       partial(_atan2_errstate, setting), kernel, tolerance=tolerance)
     for n in ATAN2_LARGE_SIZES:
-        yield Case(ATAN2, f"np.arctan2(y, x) f64 n={n} normal", partial(_atan2_normal, n), _atan2, ATAN2_KERNEL)
+        yield Case(ATAN2, f"np.arctan2(y, x) f64 n={n} normal", partial(_atan2_normal, n), _atan2, kernel,
+                   tolerance=tolerance)
         yield Case(ATAN2, f"np.rad2deg(np.arctan2(y, x)) % 180 f64 n={n} gradients", partial(_atan2_gradients, n),
-                   _atan2_degrees, ATAN2_KERNEL)
+                   _atan2_degrees, kernel, tolerance=_ATAN2_DEGREES_TOLERANCE if tolerance is not None else None)
 
 
-def _atan2_layout_expect(dtype: str, n: int, kind: str, y_variant: Variant, x_variant: Variant) -> str | None:
+def _atan2_layout_expect(kernel: str | None, dtype: str, n: int, kind: str,
+                         y_variant: Variant, x_variant: Variant) -> str | None:
     """Say whether the loop takes one case of the layout sweep.
 
     Args:
+        kernel: Expected kernel name for a taken call, or None when unbound.
         dtype: One of ATAN2_SWEPT_TYPES.
         n: Element count.
         kind: TAKES, NEVER or MAYBE, for plain float64 arrays.
@@ -11092,18 +11123,18 @@ def _atan2_layout_expect(dtype: str, n: int, kind: str, y_variant: Variant, x_va
         NumPy converts to float64 first); None otherwise, and wherever the
         loop is not built.
     """
-    if ATAN2_KERNEL is None or kind == NEVER or n == 0:
+    if kernel is None or kind == NEVER or n == 0:
         return None
     if dtype == "f64":
         taken = kind == TAKES and {y_variant.name, x_variant.name} <= set(ATAN2_TAKEN_LAYOUTS) \
             and y_variant.dims == x_variant.dims
-        return ATAN2_KERNEL if taken else ANY
+        return kernel if taken else ANY
     if dtype == "f32":
         return ANY if "list" in (y_variant.name, x_variant.name) else None
     return ANY
 
 
-def _atan2_layout_cases() -> Iterator[Case]:
+def _atan2_layout_cases(kernel: str | None, tolerance: Kernel | None) -> Iterator[Case]:
     """Yield every spelling with y and then x in every layout, the other contiguous, for every swept type, empty and at the layout sizes."""
     for dtype in ATAN2_SWEPT_TYPES:
         for n in (0, *LAYOUT_SIZES):
@@ -11116,8 +11147,11 @@ def _atan2_layout_cases() -> Iterator[Case]:
                     for which, y_variant, x_variant in pairs:
                         make = partial(_atan2_pair, partial(_atan2_built, dtype, n, y_variant, "y"),
                                        partial(_atan2_built, dtype, n, x_variant, "x"))
+                        case_tol = (_ATAN2_DEGREES_TOLERANCE if call is _atan2_degrees else tolerance) \
+                            if tolerance is not None else None
                         yield Case(ATAN2, f"{text} {dtype} n={n} {which} layout={variant.name}", make, call,
-                                   _atan2_layout_expect(dtype, n, kind, y_variant, x_variant))
+                                   _atan2_layout_expect(kernel, dtype, n, kind, y_variant, x_variant),
+                                   tolerance=case_tol)
 
 
 def _atan2_built(dtype: str, n: int, variant: Variant, arg: str) -> object:
@@ -14306,4 +14340,5 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
 # cases that run under install(inexact=True).
 INEXACT_OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "cumsum": partial(cumsum_cases, True),
+    "arctan2": partial(atan2_cases, True),
 }
