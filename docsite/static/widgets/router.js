@@ -978,31 +978,44 @@ const STATEMENTS = [
         serve: (c) => builtin(c.type.remainder, "a division and a fused multiply-add for two elements at a time on Apple Silicon, four on x86-64") },
     ],
   },
-  { // hook_ufunc.c call_lane; below it hook_loop.c loop_arctan2_f64, ARM64 only (docs/atan2-design.md).
+  { // hook_ufunc.c call_lane; below it hook_loop.c loop_arctan2_f64, ARM64 exact + both architectures inexact (docs/atan2-design.md).
     family: ELEM, code: "np.arctan2(y, x)", array: "y", plainText: "x and y are exactly ndarrays, not subclasses",
     detour: "3 to 4 ns",
     // The lane takes contiguous operands only; the loop below it takes any steps.
     layouts: [{ label: "contiguous", ok: true }, { label: "columns, m[:, 1]", ok: false }],
-    types: [T("float64", LANE, { atan2: "atan2_f64" }), T("float32", LANE), OTHER],
+    types: [T("float64", LANE, { atan2: "atan2_f64", atan2Inexact: "atan2_inexact_f64" }), T("float32", LANE), OTHER],
     typeText: "y and x share an element type the lane takes: here float64 or float32",
-    extra: { label: "Machine", options: [{ label: "Apple Silicon", ok: true, arm: true }, { label: "x86-64", ok: true }] },
+    extra: { label: "Machine / mode", options: [
+      { label: "Apple Silicon, exact", ok: true, arm: true, inexact: false },
+      { label: "x86-64, exact", ok: true, arm: false, inexact: false },
+      { label: "inexact=True (ARM64 or x86-64)", ok: true, arm: true, inexact: true },
+    ] },
     path: [
       { hook: "ufunc", checks: (c) => common(c, { layout: "y and x are contiguous and of one shape, or one is a row of the other",
         size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
         given: LANE_GIVEN }),
-        // On Apple Silicon the loop the lane calls for float64 is the binding's own.
-        serve: (c) => (c.type.atan2 && c.extra.arm ? kernel(c.type.atan2, "called by the lane as NumPy's float64 arctan2 loop") : LANE) },
+        serve: (c) => {
+          if (c.type.atan2Inexact && c.extra.inexact) return kernel(c.type.atan2Inexact, "called by the lane as NumPy's float64 arctan2 loop (inexact=True)");
+          if (c.type.atan2 && c.extra.arm) return kernel(c.type.atan2, "called by the lane as NumPy's float64 arctan2 loop");
+          return LANE;
+        } },
       { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.atan2),
         via: "The lane passes the call on. NumPy runs its arctan2 ufunc, which calls its loop for float64.",
         checks: (c) => [
           check("the output does not step by zero (the accumulator of np.arctan2.reduce does)", true),
           check("the output is y or x itself, or shares no memory with them", true),
-          check("an Apple Silicon machine: the kernel is macOS's atan2 bit for bit, and on x86-64, where NumPy calls another library, the loop is not built", Boolean(c.extra.arm)),
-          check("install() found the kernel equal to the C library on its sample", true),
+          c.extra.inexact
+            ? check("install(inexact=True): clean-room minimax polynomial within 1 ULP on ARM64 and x86-64", true)
+            : check("an Apple Silicon machine: exact atan2_f64 matches macOS's libm bit for bit; on x86-64 use install(inexact=True)", Boolean(c.extra.arm)),
+          check("install() verified the kernel on its 7,232-point probe", true),
         ],
-        serve: (c) => kernel(c.type.atan2, c.layoutOk
-          ? "macOS's atan2, two elements at a time"
-          : "macOS's atan2, two elements at a time, on blocks of 256 gathered from the columns") },
+        serve: (c) => c.extra.inexact
+          ? kernel(c.type.atan2Inexact, c.layoutOk
+            ? "clean-room minimax polynomial within 1 ULP, four elements at a time"
+            : "clean-room minimax polynomial within 1 ULP, on blocks of 256 gathered from the columns")
+          : kernel(c.type.atan2, c.layoutOk
+            ? "macOS's atan2, two elements at a time"
+            : "macOS's atan2, two elements at a time, on blocks of 256 gathered from the columns") },
     ],
   },
   { // hook_bottleneck.c call_nanmean and the column kernels.

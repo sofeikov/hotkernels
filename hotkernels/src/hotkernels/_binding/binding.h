@@ -87,8 +87,9 @@ typedef enum {
     HK_CUMMAX_F64,
     HK_NANMEAN_F64, HK_NANVAR_F64,
     HK_UNIQUE_COUNTS_I64, HK_UNIQUE_INVERSE_I64,
-    // np.arctan2 on float64, ARM64 only (hook_loop.c).
-    HK_ATAN2_F64,
+    // np.arctan2 on float64: exact on ARM64, clean-room <= 1 ULP on both
+    // architectures under install(inexact=True) (hook_loop.c).
+    HK_ATAN2_F64, HK_ATAN2_INEXACT_F64,
     // One-dimensional np.nonzero on ARM64, in place of HK_NONZERO_BOOL, which
     // serves it on x86-64 (hook_method.c).
     HK_NONZERO_FROM_BOOL,

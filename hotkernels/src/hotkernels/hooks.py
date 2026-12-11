@@ -114,8 +114,15 @@ ARGSORT_DEFAULT_ARM64_ONLY = "ARM64 only: NumPy's own is faster on x86-64, see d
 # binding does not count the calls it leaves to NumPy: every float64 arctan2
 # reaches the hook.
 ATAN2 = "arctan2"
-# Why the arctan2 loop is not installed on another architecture.
+# Why the exact arctan2 loop is not installed on another architecture.
 ATAN2_ARM64_ONLY = "ARM64 only: see docs/atan2-design.md"
+# Whether the binding has the clean-room inexact float64 arctan2 kernel: on
+# both ARM64 and x86-64, installed under install(inexact=True).
+HAS_ATAN2_INEXACT = ON_ARM64 or ON_X86_64
+# Why the inexact arctan2 kernel is not installed on another architecture.
+ATAN2_INEXACT_NOT_BUILT = "ARM64 and x86-64 only: see docs/atan2-design.md"
+# Maximum difference from NumPy allowed by the inexact arctan2 probe, in ULP.
+ATAN2_INEXACT_ULP = 1
 
 # The kernel that serves np.nonzero on a one-dimensional mask, and
 # np.flatnonzero: nonzero_from_bool, which writes the indices of a piece of
@@ -337,6 +344,12 @@ class Probe:
     # True for a kernel that is not bit-identical to NumPy. Its probe only
     # runs when such kernels were asked for.
     inexact: bool = False
+    # True for an exact kernel that an inexact kernel replaces when
+    # `inexact=True`. Its probe only runs when `inexact=False`.
+    exact_only: bool = False
+    # Allowed difference from NumPy in units in the last place for float
+    # arrays, or None when the probe compares exact bytes.
+    ulp: int | None = None
 
 
 @dataclass(frozen=True)
@@ -403,6 +416,9 @@ class KernelInfo:
     # architecture, so the binding may pass the input buffer as the output too.
     # Checked against kernels/<name>/spec.py by `uv run delivery copies`.
     alias: bool = False
+    # Name of the inexact kernel that takes this call under
+    # `install(inexact=True)`, or None.
+    superseded_by_inexact: str | None = None
 
 
 def describe(value: object) -> tuple:
@@ -1974,7 +1990,10 @@ HOOKS: tuple[Hook, ...] = (
           for name in COMPARE_OPERATORS),
     ) if ON_ARM64 else ()),
     *((Hook("loop.remainder.f64", INNER_LOOP, (Probe("remainder_f64", _remainder),)),) if HAS_REMAINDER_LOOP else ()),
-    *((Hook("loop.arctan2.f64", INNER_LOOP, (Probe("atan2_f64", _arctan2),)),) if ON_ARM64 else ()),
+    *((Hook("loop.arctan2.f64", INNER_LOOP, (
+        *((Probe("atan2_f64", _arctan2, exact_only=True),) if ON_ARM64 else ()),
+        Probe("atan2_inexact_f64", _arctan2, inexact=True, ulp=ATAN2_INEXACT_ULP),
+    )),) if HAS_ATAN2_INEXACT else ()),
     Hook("function.argmax", FUNCTION, (
         Probe("argmax_f32", partial(_argext_function, np.float32, np.argmax, 1.0)),
         Probe("argmax_f64", partial(_argext_function, np.float64, np.argmax, 1.0)),
@@ -2358,7 +2377,12 @@ KERNELS: tuple[KernelInfo, ...] = (
     # The C library's atan2 as macOS computes it, on ARM64; install() keeps it
     # only where the C library gives the same bits (docs/atan2-design.md).
     KernelInfo("atan2_f64", "np.arctan2", "float64", ATAN2, ("loop.arctan2.f64",),
-               unbound_reason=None if ON_ARM64 else ATAN2_ARM64_ONLY),
+               unbound_reason=None if ON_ARM64 else ATAN2_ARM64_ONLY,
+               superseded_by_inexact="atan2_inexact_f64" if ON_ARM64 else None),
+    # Clean-room minimax polynomial atan2, within 1 ULP of NumPy, on ARM64 and
+    # x86-64 under install(inexact=True) (docs/atan2-design.md).
+    KernelInfo("atan2_inexact_f64", "np.arctan2", "float64", ATAN2, ("loop.arctan2.f64",),
+               unbound_reason=None if HAS_ATAN2_INEXACT else ATAN2_INEXACT_NOT_BUILT),
     # The stable kinds only: kind='stable', kind='mergesort' and stable=True.
     KernelInfo("argsort_f64", "np.argsort, stable", "float64", "argsort", ("method.argsort",)),
     KernelInfo("argsort_i64", "np.argsort, stable", "int64", "argsort", ("method.argsort",)),

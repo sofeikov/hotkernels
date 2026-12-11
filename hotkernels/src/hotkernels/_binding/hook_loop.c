@@ -28,12 +28,14 @@
 // elements at a time on ARM64 and four on x86-64, and raises the same
 // floating-point flags (remainder_f64.h, docs/remainder-design.md).
 //
-// On ARM64 the loop of `arctan2` on float64 is hooked too: `np.arctan2(y, x)`.
-// NumPy's loop calls the C library's atan2 for each element; the kernel
-// atan2_f64 computes the atan2 of macOS's C library, operation for operation,
-// two elements at a time, and raises the same floating-point flags. It is
-// exact only beside that library, so install() compares the two on the
-// machine before it keeps the hook (hooks.py, docs/atan2-design.md).
+// On ARM64 and x86-64 the loop of `arctan2` on float64 is hooked too:
+// `np.arctan2(y, x)`. NumPy's loop calls the C library's atan2 (or SVML on
+// x86-64 with AVX-512) for each element. On ARM64 under default install(),
+// atan2_f64 computes the atan2 of macOS's C library bit for bit, verified by
+// install() against NumPy on the machine. Under install(inexact=True), both
+// ARM64 and x86-64 use atan2_inexact_f64, a clean-room minimax polynomial
+// within 1 ULP of NumPy that raises the same reported floating-point flags
+// (hooks.py, docs/atan2-design.md).
 //
 // A replaced loop costs about 0.6 ns on every call it passes on to NumPy's,
 // which only ufunc.reduceat notices: it calls the loop once per run. So the
@@ -726,7 +728,7 @@ static void loop_remainder_f64(char **args, npy_intp const *dimensions, npy_intp
 
 // ------------------------------------------------------------------ arctan2
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
 
 // Operands of the arctan2 loop, in the order NumPy passes them: y, x, out.
 enum { ARCTAN2_Y, ARCTAN2_X, ARCTAN2_OUT };
@@ -772,12 +774,15 @@ static const double *arctan2_gather(const char *p, npy_intp step, npy_intp m, do
     return block;
 }
 
+// Signature of the float64 arctan2 kernels (exact and inexact).
+typedef void (*arctan2_kernel_fn)(const double *, const double *, double *, size_t);
+
 // The kernel over operands that do not all step by one element: blocks of
 // ARCTAN2_BLOCK elements gathered from y and x, the results stored into the
 // output directly when it steps by one element and scattered otherwise. Each
 // element's result depends on its own y and x alone, so the blocks give what
 // one pass would, and what NumPy's loop gives element by element.
-static void arctan2_blocks(char **args, npy_intp n, npy_intp const *steps) {
+static void arctan2_blocks(char **args, npy_intp n, npy_intp const *steps, arctan2_kernel_fn kernel) {
     double y_block[ARCTAN2_BLOCK], x_block[ARCTAN2_BLOCK], out_block[ARCTAN2_BLOCK];
     const char *y = args[ARCTAN2_Y], *x = args[ARCTAN2_X];
     char *out = args[ARCTAN2_OUT];
@@ -787,7 +792,7 @@ static void arctan2_blocks(char **args, npy_intp n, npy_intp const *steps) {
         const double *yp = arctan2_gather(y, steps[ARCTAN2_Y], m, y_block);
         const double *xp = arctan2_gather(x, steps[ARCTAN2_X], m, x_block);
         double *op = out_contiguous ? (double *)out : out_block;
-        atan2_f64(yp, xp, op, (size_t)m);
+        kernel(yp, xp, op, (size_t)m);
         if (!out_contiguous)
             for (npy_intp i = 0; i < m; i++) memcpy(out + i * steps[ARCTAN2_OUT], &out_block[i], sizeof(double));
         y += m * steps[ARCTAN2_Y];
@@ -808,11 +813,22 @@ static void arctan2_blocks(char **args, npy_intp n, npy_intp const *steps) {
 // Calls left to NumPy are not counted: every float64 arctan2 reaches the hook.
 // HK_LEAVE notes for a profile where they were left.
 //
-// The kernel raises the floating-point flags the C library raises for the
+// Under install(inexact=True) both ARM64 and x86-64 run atan2_inexact_f64.
+// Under default install(), ARM64 runs exact atan2_f64 and x86-64 leaves the
+// call to NumPy.
+//
+// Both kernels raise the floating-point flags the C library raises for the
 // same elements, no more and no fewer (docs/atan2-design.md), so NumPy's
 // warnings and np.errstate behave as with its own loop, and the flags are
 // left as the kernel set them.
 static void loop_arctan2_f64(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data) {
+#if !defined(__aarch64__)
+    if (!hk_inexact) {
+        HK_LEAVE();
+        loops[LOOP_ARCTAN2_F64].original(args, dimensions, steps, data);
+        return;
+    }
+#endif
     const npy_intp n = dimensions[0];
     const npy_intp size = (npy_intp)sizeof(double);
     const npy_intp out_step = steps[ARCTAN2_OUT];
@@ -820,11 +836,18 @@ static void loop_arctan2_f64(char **args, npy_intp const *dimensions, npy_intp c
     if (n > 0 && out_step != 0 &&
         arctan2_input_clear(args[ARCTAN2_Y], steps[ARCTAN2_Y], out, out_step, n) &&
         arctan2_input_clear(args[ARCTAN2_X], steps[ARCTAN2_X], out, out_step, n)) {
+#if defined(__aarch64__)
+        const arctan2_kernel_fn kernel = hk_inexact ? atan2_inexact_f64 : atan2_f64;
+        const hk_kernel id = hk_inexact ? HK_ATAN2_INEXACT_F64 : HK_ATAN2_F64;
+#else
+        const arctan2_kernel_fn kernel = atan2_inexact_f64;
+        const hk_kernel id = HK_ATAN2_INEXACT_F64;
+#endif
         if (steps[ARCTAN2_Y] == size && steps[ARCTAN2_X] == size && out_step == size)
-            atan2_f64((const double *)args[ARCTAN2_Y], (const double *)args[ARCTAN2_X], (double *)out, (size_t)n);
+            kernel((const double *)args[ARCTAN2_Y], (const double *)args[ARCTAN2_X], (double *)out, (size_t)n);
         else
-            arctan2_blocks(args, n, steps);
-        hk_take(HK_ATAN2_F64);
+            arctan2_blocks(args, n, steps, kernel);
+        hk_take(id);
         return;
     }
     HK_LEAVE();
@@ -833,8 +856,7 @@ static void loop_arctan2_f64(char **args, npy_intp const *dimensions, npy_intp c
 
 #define LOOP_ARCTAN2_F64_WRAPPER loop_arctan2_f64
 #else
-// Not installed on other architectures: the kernel reproduces macOS's C
-// library, and x86-64 has no kernel of its own yet (docs/atan2-design.md).
+// Not installed on other architectures: see docs/atan2-design.md.
 #define LOOP_ARCTAN2_F64_WRAPPER NULL
 #endif
 
@@ -1013,8 +1035,6 @@ hk_hook hk_loop_hooks[] = {
 #endif
 #if defined(__aarch64__) || defined(__x86_64__)
     {"loop.remainder.f64", loop_apply, loop_remove, LOOP_REMAINDER_F64, false},
-#endif
-#if defined(__aarch64__)
     {"loop.arctan2.f64", loop_apply, loop_remove, LOOP_ARCTAN2_F64, false},
 #endif
     {NULL, NULL, NULL, 0, false},

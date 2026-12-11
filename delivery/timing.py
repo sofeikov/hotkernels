@@ -33,6 +33,7 @@ from hotkernels.hooks import (
     ARGSORT_MIN_N,
     CAST_F64_F32_MAX_N,
     CAST_I16_I64_MAX_N,
+    HAS_ATAN2_INEXACT,
     HAS_INPLACE_LOOPS,
     HAS_REMAINDER_LOOP,
     LEXSORT_MIN_N,
@@ -963,8 +964,10 @@ def _modulo_unit(x: np.ndarray) -> np.ndarray:
     return x % UNIT
 
 
-# The kernel of float64 `np.arctan2(y, x)`, where its loop is built: ARM64.
+# The exact kernel of float64 `np.arctan2(y, x)`, on ARM64, and the clean-room
+# inexact kernel on both ARM64 and x86-64 under install(inexact=True).
 ATAN2_F64 = "atan2_f64" if ON_ARM64 else None
+ATAN2_INEXACT_F64 = "atan2_inexact_f64" if HAS_ATAN2_INEXACT else None
 
 
 def _gradients(n: int) -> tuple:
@@ -1108,6 +1111,11 @@ TAKEN: tuple[Timed, ...] = (
     Timed("arctan2", "np.arctan2(y, x)", "float64, image gradients", _gradients, np.arctan2, ATAN2_F64),
     Timed("arctan2", "np.arctan2(m[:, 1], m[:, 0])", "float64, columns of a matrix", _particle_columns, np.arctan2,
           ATAN2_F64),
+    Timed("arctan2", "np.arctan2(y, x)", "float64", _two_floats, np.arctan2, ATAN2_INEXACT_F64, inexact=True),
+    Timed("arctan2", "np.arctan2(y, x)", "float64, image gradients", _gradients, np.arctan2, ATAN2_INEXACT_F64,
+          inexact=True),
+    Timed("arctan2", "np.arctan2(m[:, 1], m[:, 0])", "float64, columns of a matrix", _particle_columns, np.arctan2,
+          ATAN2_INEXACT_F64, inexact=True),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
     Timed("nanargmax", "np.nanargmax(x)", "float64", partial(_floats, np.float64), np.nanargmax, "nanargmax_f64",
           sizes=NANARGMAX_SIZES),
