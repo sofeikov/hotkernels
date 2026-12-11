@@ -224,11 +224,11 @@ sequenceDiagram
     H->>N: original function, same arguments
     N-->>P: result
   else plain contiguous float64 and a mask of the same shape
-    H->>H: scan the mask once: every byte 0 or 1? count the True ones
+    H->>H: count the non-zero bytes in the mask
     H->>N: new array of exactly count elements
     loop pieces of 2,048 elements
       H->>K: x and mask of the piece, the room left in the result
-      K-->>H: count of the piece
+      K-->>H: count of the piece (or HK_KERNEL_DECLINED on a byte > 1)
     end
     Note over H,K: near the end, where less room is left than a piece, the piece goes to a buffer on the stack and its few elements are copied in
     H-->>P: result
@@ -252,26 +252,27 @@ Two things were taken further later ([nonzero-from-design.md](https://github.com
 
 What remains is the scan. Against a kernel of 48 to 100 µs, as with few elements selected, it is the gap: at a load average of about 7.5, `x[mask]` on 32-bit elements with few selected kept 85% of the kernel's speed and `np.nonzero` 79%, where with half selected every statement is within about 10%. It is the read of a million mask bytes from the second-level cache, not the check: a count with no check costs the same 12 µs ([selection-count-design.md](https://github.com/sofeikov/hotkernels/blob/main/docs/selection-count-design.md)). The count is what sizes the result, so it stays even where the check could go: without it the result would be allocated at $n$ and shrunk, and a large block shrunk on macOS makes the next allocation of that size pay its page faults again. NumPy counts first too, but the judge times the kernel alone. Running a kernel whole into an exact result, with a promise from the kernel to store only a few elements past its count, was as fast as the pieces and is not safe: the lock is released around the kernel, and another thread setting mask bytes after the count would make it store past the end of the result.
 
-The mask scan is there for a reason nobody expected. A NumPy boolean array is supposed to hold bytes of 0 or 1, but nothing stops one holding a 2 (through a view of other data, for instance). The kernels multiply the mask bytes as numbers; a 2 would make them count past the buffer's capacity and write outside it. The judge never generates such a mask, so the kernels pass. The binding reads the mask once first, and any byte above 1 sends the call to NumPy.
+The mask count used to double as a cleanliness check for a reason nobody expected. A NumPy boolean array is supposed to hold bytes of 0 or 1, but nothing stops one holding a 2 (through a view of other data, for instance). The ARM64 selection kernels advance their output pointer by the mask bytes as numbers; a 2 would make them count past the buffer's capacity and write outside it. The judge now generates `dirty_*` masks for every boolean input: `maskfill_*`, `where_*`, `cumsum_bool`, `any_rows_bool`, `compress_u8` and `compress_i16` accept any non-zero byte as True directly, while `compress_f32`, `compress_f64` and the `nonzero_*` kernels detect any byte above 1 inside their own pass on ARM64 and return `HK_KERNEL_DECLINED` so the binding hands the call to NumPy without a separate cleanliness pre-pass (or its TOCTTOU window).
 
 ## The contract gaps
 
-That mask check is one of several places where binding the kernels to real calls exposed an input on which a kernel is wrong or unsafe and its spec did not say so. The binding is the last place such inputs can be stopped.
+That mask byte issue is one of several places where binding the kernels to real calls exposed an input on which a kernel is wrong or unsafe and its spec did not say so. The judge now covers mask bytes above 1, signalling NaNs, non-finite sums, and in-place aliasing directly ([decline-design.md](https://github.com/sofeikov/hotkernels/blob/main/docs/decline-design.md)), so most of these are handled inside the kernels themselves; the remaining binding checks are for what a kernel does not read or cannot unwind.
 
-| Input | What the kernel would do | What the binding does |
+| Input | What the kernel would do | How it is handled |
 |---|---|---|
-| A mask byte other than 0 or 1 | Write outside the buffer | Scans the mask; sends the call to NumPy |
-| `np.clip(x, 0, 1, out=x)`: output is the input | Wrong on some data: a `-0.0` or a signalling NaN is changed before it is read again | Copies 4 KB of the array at a time to a buffer of its own and has the kernel clip the copy back into place. On x86-64 only up to 2 MB of array: beyond that the copy makes the call slower than NumPy's own loop, and NumPy clips it |
+| A mask byte other than 0 or 1 | On ARM64, `compress_f32`/`f64` and `nonzero_*` used to count past the buffer | Judge tests `dirty_*` on every bool input. `maskfill_*`, `where_*`, `cumsum_bool`, `any_rows_bool`, `compress_u8` and `compress_i16` accept any non-zero byte; `compress_f32`/`f64` and `nonzero_*` decline inside the kernel on ARM64 (accept on x86-64) |
+| `np.clip(x, 0, 1, out=x)`: output is the input | Wrong on ARM64 on some data: a `-0.0` or a signalling NaN is changed before it is read again | On x86-64, `clip_f32` and `clip_f64` declare `alias="x"` and run directly in place at every size; on ARM64, the binding copies 4 KB at a time to a stack buffer and clips the copy back into place |
 | `np.cumsum(x, out=o)` where `o` is `x`, or overlaps it in part | Float: wrong on some data, a stretch of `x` is summed again after its outputs were stored over it; and an output dropped for a floating-point flag could not be computed again from `x`. int64: right when `o` is exactly `x`, since each element is loaded before the store that overwrites it | Takes `o` that is clear of `x`, and for int64 `x` itself; sends float `out=x` and every partial overlap to NumPy |
-| Another thread writes the array during `argmax` | Reads it twice; may read past the end | Holds the interpreter lock while the kernel runs |
+| Another thread writes the array during `argmax` | Reads it twice; used to risk reading past the end | Both passes are now bounded on both architectures; the type-slot hook runs without the lock |
 | A histogram range whose bin edges are not strictly increasing | Returns counts where NumPy raises an error | Builds the edges first, as NumPy does; sends the call to NumPy if they are not increasing |
 | `clip` bounds that are arrays, reversed, or NaN | Matches only NumPy's scalar, ordered case | Takes the kernel for ordered scalar bounds only |
-| A NaN among the sample points of `np.interp` | Read before the start of its buffers, or return something other than NumPy | Reads the sample points once; sends the call to NumPy. Only worth doing when there are enough queries to pay for the pass, so a call with more than 64 sample points per query goes to NumPy as well |
-| Floating-point status flags left set by a kernel | NumPy would turn them into spurious warnings | Clears them after `clip`; for float `cumsum`, discards the kernel's output if any flag was raised and lets NumPy compute and warn |
+| A NaN among the sample points of `np.interp` | Read before the start of its buffers, or return something other than NumPy | Reads the sample points once (the kernel's binary search reads only a few dozen points and cannot see the rest); sends the call to NumPy. Only worth doing up to 64 sample points per query |
+| Floating-point status flags left set by a kernel | NumPy would turn them into spurious warnings | Clears them after `clip`, `accumulate` and `reduceat`; for float `cumsum`, discards the kernel's output if any flag was raised and lets NumPy compute and warn |
 | A float32 or float64 sum whose array is not aligned to its elements' size | Add in NumPy's pairwise order, where NumPy copies such an array in blocks of 8,192 elements and adds the blocks' sums one after another | Sends the call to NumPy |
-| A float32 or float64 sum that is not finite | Return a NaN whose bits depend on which operand of an addition came first, and no overflow warning | Discards the kernel's result and lets NumPy compute and warn |
+| A float32 or float64 sum that is not finite | Return a NaN whose bits depend on which operand of an addition came first, and no overflow warning | `sum_f32` and `sum_f64` declare `Declines` on non-finite sums and return `HK_KERNEL_DECLINED`; the binding lets NumPy compute and warn |
+| A signalling NaN in `fmax`/`fmin`/`maximum`/`minimum` reduce or accumulate | NumPy's answer depends on the loop and position | All eight kernels declare `Declines` on signalling NaNs and detect them in-pass (`FPSR.IOC`/NEON on ARM64, AVX2 on x86-64), returning `HK_KERNEL_DECLINED` with no pre-pass |
 
-The binding's check is what handles each row today. Fixing the kernels themselves, so that the check is no longer needed, is still open for the mask, in-place and `argmax` rows. The lesson generalises: a function verified in isolation is verified *on the inputs its tests can express*. Integrating it is a second round of verification, against what real callers can actually pass.
+The lesson generalises: a function verified in isolation is verified *on the inputs its tests can express*. Integrating it into NumPy exposed the gaps, and widening the specs and adding `Declines` brought those cases back under the judge where they belong.
 
 ## Threads
 
