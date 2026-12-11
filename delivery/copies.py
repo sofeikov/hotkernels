@@ -283,26 +283,15 @@ LIMITS: tuple[Limit, ...] = (
           mirrors=(Mirror(ROUTER_JS, "INPLACE_MIN_N.float32"), Mirror(HOOKS_PY, "PROBE_INPLACE_N[float32]"),
                    Mirror(CASES_PY, "INPLACE_MIN_N[f32]"), Mirror(TIMING_PY, "INPLACE_MIN_N_F32")),
           quotes=(Quote(START_MD, "w -= b"), Quote(PACKAGE_README))),
-    # The run lengths a reduceat leaves to NumPy, which differ by architecture.
-    *(Limit("REDUCEAT_ANY_RUN_MAX_N", machines=(machine,),
-            mirrors=(Mirror(ROUTER_JS, f"REDUCEAT_ANY_RUN_MAX_N.{key}"), Mirror(HOOKS_PY, "REDUCEAT_ANY_RUN_MAX_N"),
-                     Mirror(CASES_PY, f"_{prefix}_ANY_RUN_MAX_N")),
-            quotes=(Quote(START_MD, "np.fmax.reduceat("), Quote(PACKAGE_README)))
-      for machine, key, prefix in ((ARM64, "arm", "ARM64"), (X86_64, "x86", "X86_64"))),
-    *(Limit("REDUCEAT_MAX_MEAN_RUN", machines=(machine,),
-            mirrors=(Mirror(ROUTER_JS, f"REDUCEAT_MAX_MEAN_RUN.{key}"), Mirror(HOOKS_PY, "REDUCEAT_MAX_MEAN_RUN"),
-                     Mirror(CASES_PY, f"_{prefix}_MAX_MEAN_RUN")),
-            quotes=(Quote(START_MD, "np.fmax.reduceat("), Quote(PACKAGE_README)))
-      for machine, key, prefix in ((ARM64, "arm", "ARM64"), (X86_64, "x86", "X86_64"))),
-    # The long rows of a large matrix an ARM64 m.any(axis=1) leaves to NumPy; x86-64 has none.
-    Limit("ANY_ROWS_ANY_WIDTH_MAX_N", machines=(ARM64,),
-          mirrors=(Mirror(ROUTER_JS, "ANY_ROWS_ANY_WIDTH_MAX_N"), Mirror(HOOKS_PY, "ANY_ROWS_ANY_WIDTH_MAX_N"),
-                   Mirror(CASES_PY, "_ARM64_ANY_ROWS_ANY_WIDTH_MAX_N")),
-          quotes=(Quote(START_MD, "m.any(axis=1)"), Quote(DESIGN_MD, "m.any(axis=1)"), Quote(PACKAGE_README))),
-    Limit("ANY_ROWS_MAX_COLS", machines=(ARM64,),
-          mirrors=(Mirror(ROUTER_JS, "ANY_ROWS_MAX_COLS"), Mirror(HOOKS_PY, "ANY_ROWS_MAX_COLS"),
-                   Mirror(CASES_PY, "_ARM64_ANY_ROWS_MAX_COLS")),
-          quotes=(Quote(START_MD, "m.any(axis=1)"), Quote(DESIGN_MD, "m.any(axis=1)"), Quote(PACKAGE_README))),
+    # The run lengths an x86-64 reduceat leaves to NumPy; ARM64 takes every run length.
+    Limit("REDUCEAT_ANY_RUN_MAX_N", machines=(X86_64,),
+          mirrors=(Mirror(ROUTER_JS, "REDUCEAT_ANY_RUN_MAX_N"), Mirror(HOOKS_PY, "REDUCEAT_ANY_RUN_MAX_N"),
+                   Mirror(CASES_PY, "_X86_64_ANY_RUN_MAX_N")),
+          quotes=(Quote(START_MD, "np.fmax.reduceat("), Quote(PACKAGE_README))),
+    Limit("REDUCEAT_MAX_MEAN_RUN", machines=(X86_64,),
+          mirrors=(Mirror(ROUTER_JS, "REDUCEAT_MAX_MEAN_RUN"), Mirror(HOOKS_PY, "REDUCEAT_MAX_MEAN_RUN"),
+                   Mirror(CASES_PY, "_X86_64_MAX_MEAN_RUN")),
+          quotes=(Quote(START_MD, "np.fmax.reduceat("), Quote(PACKAGE_README))),
     # The searches answered by counting differ by architecture: each
     # architecture's hooks.py holds its own, and the documents quote ARM64's.
     *(Limit(f"SEARCH_EDGES_MAX_{suffix}", machines=(machine,), mirrors=(Mirror(HOOKS_PY, f"SEARCH_EDGES_MAX_{suffix}"),),

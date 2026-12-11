@@ -28,7 +28,6 @@ import numpy as np
 import hotkernels
 from hotkernels.environment import BINDING_MODULE
 from hotkernels.hooks import (
-    ANY_ROWS_ANY_WIDTH_MAX_N,
     ARGSORT_DEFAULT_MIN_N,
     ARGSORT_DEFAULT_SPREAD_MIN_N,
     ARGSORT_MIN_N,
@@ -99,11 +98,8 @@ ANY_COLUMNS = 22
 # Columns of the timed any(axis=1) matrix at the narrow end of the width
 # range: one column, where NumPy treats the reduction as a copy (issue 167).
 ANY_NARROW_COLUMNS = 1
-# Columns of the two timed any(axis=1) matrices either side of the ARM64
-# bound on long rows (any_rows_too_long in hook_method.c): rows of 320, the
-# longest taken at every size there (ANY_ROWS_MAX_COLS), and rows of 1,000,
-# which are taken only up to ANY_ROWS_ANY_WIDTH_MAX_N elements there because
-# NumPy, stopping at each row's first True, is faster above it.
+# Columns of the two wider timed any(axis=1) matrices (rows of 320 and 1,000,
+# both taken at every size on both architectures).
 ANY_BOUND_COLUMNS = 320
 ANY_LONG_COLUMNS = 1000
 # Columns of the timed boolean matrices of any(axis=0): the width of the
@@ -1218,8 +1214,7 @@ TAKEN: tuple[Timed, ...] = (
     Timed("any", "m.any(axis=1)", f"bool, {ANY_BOUND_COLUMNS} columns, few True",
           partial(_matrix, FEW, columns=ANY_BOUND_COLUMNS), lambda m: m.any(axis=1), "any_rows_bool"),
     Timed("any", "m.any(axis=1)", f"bool, {ANY_LONG_COLUMNS:,} columns, few True",
-          partial(_matrix, FEW, columns=ANY_LONG_COLUMNS), lambda m: m.any(axis=1), "any_rows_bool",
-          max_n=ANY_ROWS_ANY_WIDTH_MAX_N),
+          partial(_matrix, FEW, columns=ANY_LONG_COLUMNS), lambda m: m.any(axis=1), "any_rows_bool"),
     Timed("any", "m.any(axis=0)", f"bool, {ANY_COLS_COLUMNS} columns, few True",
           partial(_matrix, FEW, columns=ANY_COLS_COLUMNS), lambda m: m.any(axis=0), "any_cols_bool"),
     Timed("any", "np.any(m, axis=0)", f"bool, {ANY_COLS_COLUMNS} columns, few True",
