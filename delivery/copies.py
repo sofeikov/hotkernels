@@ -33,6 +33,8 @@ from pathlib import Path
 from types import ModuleType
 from unittest import mock
 
+from judge.spec import Out, load_spec
+
 log = logging.getLogger(__name__)
 
 # The repository's root, which every path below is relative to.
@@ -120,6 +122,10 @@ class Kernel:
     # Architectures where hooks.py gives a reason it is not installed, such
     # as a loop the binding builds for ARM64 only.
     unbound_on: frozenset[str]
+    # Whether hooks.py marks the kernel as declining, by architecture.
+    declines: dict[str, bool]
+    # Whether hooks.py marks the kernel as safe in place (`alias`), by architecture.
+    alias: dict[str, bool]
 
     def bound_on(self, machine: str) -> bool:
         """Whether a hook delivers the kernel on an architecture.
@@ -277,13 +283,6 @@ LIMITS: tuple[Limit, ...] = (
           mirrors=(Mirror(ROUTER_JS, "INPLACE_MIN_N.float32"), Mirror(HOOKS_PY, "PROBE_INPLACE_N[float32]"),
                    Mirror(CASES_PY, "INPLACE_MIN_N[f32]"), Mirror(TIMING_PY, "INPLACE_MIN_N_F32")),
           quotes=(Quote(START_MD, "w -= b"), Quote(PACKAGE_README))),
-    # The x86-64 limit of an in-place np.clip; ARM64 has none.
-    Limit("CLIP_IN_PLACE_MAX_BYTES", machines=(X86_64,),
-          mirrors=(Mirror(ROUTER_JS, "CLIP_IN_PLACE_MAX_BYTES"),
-                   Mirror(ROUTER_JS, "CLIP_IN_PLACE_MAX_N.float64", per=8),
-                   Mirror(ROUTER_JS, "CLIP_IN_PLACE_MAX_N.float32", per=4),
-                   Mirror(CASES_PY, "CLIP_IN_PLACE_MAX_N[f64]", per=8),
-                   Mirror(CASES_PY, "CLIP_IN_PLACE_MAX_N[f32]", per=4))),
     # The run lengths a reduceat leaves to NumPy, which differ by architecture.
     *(Limit("REDUCEAT_ANY_RUN_MAX_N", machines=(machine,),
             mirrors=(Mirror(ROUTER_JS, f"REDUCEAT_ANY_RUN_MAX_N.{key}"), Mirror(HOOKS_PY, "REDUCEAT_ANY_RUN_MAX_N"),
@@ -390,7 +389,11 @@ def load_kernels(modules: dict[str, ModuleType]) -> dict[str, Kernel]:
         name: Kernel(name, info.numpy_call, info.elements, info.operation, info.builtin, info.served_by,
                      {machine: rows[machine][name].hooks if name in rows[machine] else () for machine in MACHINES},
                      frozenset(machine for machine in MACHINES
-                               if name not in rows[machine] or rows[machine][name].unbound_reason is not None))
+                               if name not in rows[machine] or rows[machine][name].unbound_reason is not None),
+                     {machine: bool(rows[machine][name].declines) if name in rows[machine] else False
+                      for machine in MACHINES},
+                     {machine: bool(rows[machine][name].alias) if name in rows[machine] else False
+                      for machine in MACHINES})
         for name, info in first.items()
     }
 
@@ -1151,6 +1154,58 @@ def check_design(root: Path, kernels: dict[str, Kernel]) -> list[Drift]:
     return drifts
 
 
+def check_specs(root: Path, kernels: dict[str, Kernel]) -> list[Drift]:
+    """Compare each kernel's `declines` and `alias` spec capabilities with hooks.py and the binding's #defines.
+
+    Args:
+        root: The repository's root.
+        kernels: The rows of `KERNELS`.
+
+    Returns:
+        One drift per disagreement between `kernels/<name>/spec.py`, `hooks.py`,
+        and the binding's `#define HK_<NAME>_ALIAS` / `HK_KERNEL_DECLINED`.
+    """
+    drifts = []
+    defines = c_defines(root)
+    for kernel in kernels.values():
+        if not (kernel.own_kernel and kernel.bound):
+            continue
+        spec_dir = root / KERNELS_DIR / kernel.name
+        if not (spec_dir / "spec.py").exists():
+            continue
+        spec = load_spec(spec_dir)
+        spec_declines = spec.declines is not None
+        for machine in MACHINES:
+            if kernel.declines[machine] != spec_declines:
+                drifts.append(Drift(HOOKS_PY, None, f"{kernel.name} has declines={kernel.declines[machine]} as "
+                                    f"{machine} sees it, and kernels/{kernel.name}/spec.py has "
+                                    f"declines={spec_declines}"))
+            spec_alias = spec.alias_active(machine)
+            if kernel.alias[machine] != spec_alias:
+                drifts.append(Drift(HOOKS_PY, None, f"{kernel.name} has alias={kernel.alias[machine]} as "
+                                    f"{machine} sees it, and kernels/{kernel.name}/spec.py has "
+                                    f"alias={spec_alias} on {machine}"))
+        if spec_declines and "HK_KERNEL_DECLINED" not in defines:
+            drifts.append(Drift(BINDING_H, None, f"kernels/{kernel.name}/spec.py declares declines, "
+                                "and the binding does not #define HK_KERNEL_DECLINED"))
+        if isinstance(spec.out, Out) and spec.out.alias is not None:
+            macro = f"HK_{kernel.name.upper()}_ALIAS"
+            entries = defines.get(macro, [])
+            for machine in MACHINES:
+                want = 1 if spec.alias_active(machine) else 0
+                matching = [(text, path, line) for text, machines, path, line in entries if machine in machines]
+                if not matching:
+                    drifts.append(Drift(BINDING_H, None, f"{macro} is not #defined for {machine}, and "
+                                        f"kernels/{kernel.name}/spec.py declares Out(..., alias=...)"))
+                    continue
+                text, path, line = matching[-1]
+                got = c_value(text)
+                if got != want:
+                    drifts.append(Drift(path, line, f"{macro} is {text} for {machine}, and "
+                                        f"kernels/{kernel.name}/spec.py has alias={want} on {machine}"))
+    return drifts
+
+
 def find_drifts(root: Path = ROOT) -> list[Drift]:
     """Run every check.
 
@@ -1165,6 +1220,7 @@ def find_drifts(root: Path = ROOT) -> list[Drift]:
     compare_operators = modules[ARM64].COMPARE_OPERATORS
     return [
         *check_names(root, kernels, modules),
+        *check_specs(root, kernels),
         *check_limits(root, modules),
         *check_router(root, kernels),
         *check_design(root, kernels),

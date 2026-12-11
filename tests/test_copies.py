@@ -50,6 +50,12 @@ BROKEN = {
                        "SUM_I64_MAX_N is 2048 as arm64 sees it"),
     "C name order": (copies.MODULE_C, '"argmax_f32", "argmax_f64",', '"argmax_f64", "argmax_f32",',
                      "the two lists must be in the same order"),
+    "spec alias define": (copies.BINDING_H, "#define HK_CLIP_F64_ALIAS 1", "#define HK_CLIP_F64_ALIAS 0",
+                          "HK_CLIP_F64_ALIAS is 0 for x86_64"),
+    "hooks.py alias": (copies.HOOKS_PY,
+                       'KernelInfo("clip_f64", "np.clip", "float64", "clip", ("loop.clip.f64", "function.clip", "method.clip"),\n               alias=ON_X86_64),',
+                       'KernelInfo("clip_f64", "np.clip", "float64", "clip", ("loop.clip.f64", "function.clip", "method.clip"),\n               alias=False),',
+                       "clip_f64 has alias=False as x86_64 sees it"),
 }
 
 

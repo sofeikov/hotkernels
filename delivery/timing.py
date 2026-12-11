@@ -155,11 +155,6 @@ INT_LO, INT_HI = 2, 7
 # timed.
 CLIP_I64_MAX_N = 4096
 ROUND_F64_MAX_N = 4096
-# Largest float64 and float32 array an in-place clip takes through the
-# binding's buffer: 2 MB on x86-64 (CLIP_IN_PLACE_MAX_BYTES in
-# hook_function.c), none on ARM64. Above it the statement is NumPy's.
-CLIP_IN_PLACE_MAX_N_F64 = None if ON_ARM64 else 262144
-CLIP_IN_PLACE_MAX_N_F32 = None if ON_ARM64 else 524288
 # Share of the elements of the timed np.nanmean, np.nanvar and np.nanstd that
 # are NaN: missing values in a series.
 NAN_TIMED_SHARE = 0.1
@@ -1077,10 +1072,8 @@ TAKEN: tuple[Timed, ...] = (
     Timed("clip", "np.clip(x, -0.5, 0.5)", "float64", partial(_floats, np.float64), lambda x: np.clip(x, LO, HI), "clip_f64"),
     Timed("clip", "np.clip(x, 0, 1)", "float64", partial(_floats, np.float64), lambda x: np.clip(x, 0, 1), "clip_f64"),
     Timed("clip", "x.clip(-0.5, 0.5)", "float32", partial(_floats, np.float32), lambda x: x.clip(LO, HI), "clip_f32"),
-    Timed("clip", "np.clip(x, -0.5, 0.5, out=x)", "float64", partial(_floats, np.float64), _clip_in_place, "clip_f64",
-          max_n=CLIP_IN_PLACE_MAX_N_F64),
-    Timed("clip", "x.clip(-0.5, 0.5, out=x)", "float32", partial(_floats, np.float32), _clip_method_in_place, "clip_f32",
-          max_n=CLIP_IN_PLACE_MAX_N_F32),
+    Timed("clip", "np.clip(x, -0.5, 0.5, out=x)", "float64", partial(_floats, np.float64), _clip_in_place, "clip_f64"),
+    Timed("clip", "x.clip(-0.5, 0.5, out=x)", "float32", partial(_floats, np.float32), _clip_method_in_place, "clip_f32"),
     Timed("clip", "np.clip(x, 2, 7)", "int64", partial(_ints, np.int64), lambda x: np.clip(x, INT_LO, INT_HI),
           "clip_i64", max_n=CLIP_I64_MAX_N),
     Timed("clip", "x.clip(2, 7)", "int64", partial(_ints, np.int64), lambda x: x.clip(INT_LO, INT_HI), "clip_i64",

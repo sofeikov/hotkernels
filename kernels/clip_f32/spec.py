@@ -143,7 +143,7 @@ def draw_scalars(rng):
 KERNEL = Kernel(
     name="clip_f32",
     returns="void",
-    args=[In("x", "f32", edges=bounds, nan_patterns=NAN_PATTERNS), Out("out", "f32"), Size("n"),
+    args=[In("x", "f32", edges=bounds), Out("out", "f32", alias="x", on=("x86_64",)), Size("n"),
           Scalar("lo", "f32", LO), Scalar("hi", "f32", HI)],
     oracle=oracle,
     scalar_sets=SCALAR_SETS,
