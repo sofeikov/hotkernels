@@ -411,7 +411,7 @@ const STATEMENTS = [
   { // hook_index.c set_by_mask and hk_try_maskfill.
     family: MASKS, code: "x[mask] = v", array: "x", types: FILL_TYPES, typeText: FILL_TYPE_TEXT,
     path: [
-      { hook: "index", checks: (c) => common(c, { layout: "x and mask are contiguous and of the same shape, of any number of dimensions", given: ["the index is a plain boolean ndarray", FILL_VALUE, "x is writable and does not share memory with mask", MASK_CLEAN] }) },
+      { hook: "index", checks: (c) => common(c, { layout: "x and mask are contiguous and of the same shape, of any number of dimensions", given: ["the index is a plain boolean ndarray", FILL_VALUE, "x is writable and does not share memory with mask"] }) },
     ],
   },
   { // hook_index.c get_by_indices and hk_try_take.
@@ -447,7 +447,7 @@ const STATEMENTS = [
   { // hook_function.c try_putmask, sharing hook_index.c hk_try_maskfill; NumPy needs only the sizes to match.
     family: MASKS, code: "np.putmask(x, mask, v)", array: "x", types: FILL_TYPES, typeText: FILL_TYPE_TEXT,
     path: [
-      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["mask is a plain contiguous boolean ndarray with as many elements as x", FILL_VALUE, "x is writable and does not share memory with mask", MASK_CLEAN] }) },
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["mask is a plain contiguous boolean ndarray with as many elements as x", FILL_VALUE, "x is writable and does not share memory with mask"] }) },
     ],
   },
   { // hook_index.c set_by_position and hk_try_scatter.
