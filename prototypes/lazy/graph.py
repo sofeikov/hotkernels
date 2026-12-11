@@ -259,7 +259,7 @@ class Node:
         return "pending" if self.pending else "computed"
 
 
-@dataclass
+@dataclass(slots=True)
 class Counts:
     """What the layer has done, for the tests and for a later report."""
 

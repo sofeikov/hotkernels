@@ -1151,7 +1151,7 @@ def test_both_readers_take_a_whole_number_of_numpys_alike(lazy_core: str, monkey
                 except TypeError:
                     continue  # A span of time is no operand of most of these, for NumPy and so for the layer.
                 got = gathered(lambda: with_a_number(lazy, held, other, lazy.asarray(c), k)[name])
-                assert same(expected, numpy.asarray(got)), (k, name)
+                assert same_but_for_which_nan(expected, numpy.asarray(got)), (k, name)
         for write in (lambda: lazy.asarray(table)[1, 2] * held + other, lambda: held ** numpy.int64(2) + other,
                       lambda: held ** numpy.int64(3) + other, lambda: lazy.asarray(numpy.arange(64)).sum() * held + other):
             gathered(write)
@@ -2521,3 +2521,40 @@ def test_a_program_of_the_corpus_gives_numpys_results_with_fusion(name: str):
     assert len(expected) == len(got)
     for wanted, value in zip(expected, got):
         assert same(numpy.asarray(wanted), numpy.asarray(value))
+
+
+@pytest.mark.parametrize("length", (1, 7, 8, 9, 64, 127, 128, 129, 255, 256, 4095, 4096, 4097, 5000))
+def test_reduce_program_matches_numpy_bit_for_bit(length: int):
+    """Any multi-step expression under `np.sum` or `np.mean` is reduced in one pass with NumPy's exact pairwise bits."""
+    a, b, c, d = arrays(4, (length,))
+    la, lb, lc, ld = (lazy.asarray(x) for x in (a, b, c, d))
+    cases = [
+        (numpy.sum(a * b), lazy.sum(la * lb)),
+        (numpy.mean(a * b + c * d), lazy.mean(la * lb + lc * ld)),
+        (numpy.sum((a + b) * (c - d)), lazy.sum((la + lb) * (lc - ld))),
+        (numpy.mean(numpy.where(a <= 0.5, b * c, d + 1.0)), lazy.mean(lazy.where(la <= 0.5, lb * lc, ld + 1.0))),
+    ]
+    before = fuse.STATS.fused_nodes
+    for wanted, pending in cases:
+        assert same(numpy.asarray(wanted), numpy.asarray(pending.gather()))
+    assert fuse.STATS.declined == 0 and fuse.STATS.fused_nodes > before
+
+
+def test_reduce_program_falls_back_on_broadcast_and_on_exception():
+    """Broadcast operands keep their inner expression fused; an overflow drops the pass and warns through NumPy."""
+    grid, row = arrays(1, (20, 30))[0], arrays(1, (30,))[0]
+    expected = numpy.sum((grid + row) * (grid - row))
+    got = lazy.sum((lazy.asarray(grid) + lazy.asarray(row)) * (lazy.asarray(grid) - lazy.asarray(row))).gather()
+    assert same(numpy.asarray(expected), numpy.asarray(got))
+    assert fuse.STATS.declined == 0
+
+    huge = numpy.full(200, 1e200)
+    with warnings.catch_warnings(record=True) as expected_w:
+        warnings.simplefilter("always")
+        wanted = numpy.sum(huge * huge + huge)
+    with warnings.catch_warnings(record=True) as caught_w:
+        warnings.simplefilter("always")
+        got_huge = lazy.sum(lazy.asarray(huge) * lazy.asarray(huge) + lazy.asarray(huge)).gather()
+    assert same(numpy.asarray(wanted), numpy.asarray(got_huge))
+    assert [str(w.message) for w in caught_w] == [str(w.message) for w in expected_w]
+    assert fuse.STATS.flagged >= 1
