@@ -291,18 +291,13 @@ PROBE_EDGES_N = 7
 # hook_method.c, which were measured on each architecture: an Apple M1 Pro
 # and an Intel Core i5-14600KF. Shown in the report.
 SEARCH_EDGES_MAX_F64, SEARCH_EDGES_MAX_F32, SEARCH_EDGES_MAX_I64 = (15, 10, 12) if ON_ARM64 else (20, 24, 10)
-# The reduceat calls the binding leaves to NumPy because NumPy answers them
-# faster, as REDUCEAT_ANY_RUN_MAX_N and REDUCEAT_MAX_MEAN_RUN in
-# hook_method.c, measured on each architecture, an Apple M1 Pro and an Intel
-# Core i5-14600KF: above REDUCEAT_ANY_RUN_MAX_N elements, n // len(starts)
-# above REDUCEAT_MAX_MEAN_RUN.
-REDUCEAT_ANY_RUN_MAX_N, REDUCEAT_MAX_MEAN_RUN = (2048, 96) if ON_ARM64 else (4096, 128)
-# The m.any(axis=1) calls the binding leaves to NumPy because NumPy, stopping
-# at each row's first True, answers them faster, as ANY_ROWS_ANY_WIDTH_MAX_N
-# and ANY_ROWS_MAX_COLS in hook_method.c, measured on an Apple M1 Pro: above
-# ANY_ROWS_ANY_WIDTH_MAX_N elements, rows longer than ANY_ROWS_MAX_COLS. None
-# on x86-64, where every width is taken.
-ANY_ROWS_ANY_WIDTH_MAX_N, ANY_ROWS_MAX_COLS = (32768, 320) if ON_ARM64 else (None, None)
+# The reduceat calls the binding leaves to NumPy on x86-64 because
+# check_ahead_nan on maximum/minimum reads the array twice, as
+# REDUCEAT_ANY_RUN_MAX_N and REDUCEAT_MAX_MEAN_RUN in hook_method.c (measured
+# on an Intel Core i5-14600KF: above REDUCEAT_ANY_RUN_MAX_N elements,
+# n // len(starts) above REDUCEAT_MAX_MEAN_RUN). None on ARM64, where every
+# run length is taken.
+REDUCEAT_ANY_RUN_MAX_N, REDUCEAT_MAX_MEAN_RUN = (None, None) if ON_ARM64 else (16384, 512)
 # The most elements of the arrays the binding's own short-array loops take,
 # above which the call is NumPy's: np.sum and x.sum() on int64 (SUM_I64_MAX_N
 # in hook_function.c), and x.astype(np.float32) on float64 and

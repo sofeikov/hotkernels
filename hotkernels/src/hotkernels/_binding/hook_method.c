@@ -2436,41 +2436,36 @@ static hk_kernel reduceat_kernel(PyObject *ufunc, PyObject *array) {
 // kernel reads it again, where NumPy's loop reads it once at about the
 // kernel's speed: what the binding gains is NumPy's cost per run, so long
 // runs of a large array lose.
-#if defined(__aarch64__)
-// Measured on an Apple M1 Pro with `ufunc.reduceat(x, starts)` on regular
-// runs, for np.fmax, np.fmin, np.maximum and np.minimum on float64 and np.fmax
-// on float32, with and without 5% NaN, NumPy against hotkernels, best of nine
-// alternating batches (load average about 250, so the margins are kept wide).
-// Up to REDUCEAT_ANY_RUN_MAX_N elements every run length was faster than
-// NumPy: 1.19x for one run of 2,048 float32 elements, 1.7x for one run of
-// 1,024. Above it, runs averaging REDUCEAT_MAX_MEAN_RUN elements or fewer were
-// 1.09x or more faster at every size from 4,096 to 1,048,576 elements; runs
-// of 120 were 0.97x to 1.00x from 32,768 elements on float64, runs of 256 0.70x
-// to 0.98x from 8,192, and runs of 4,096 0.47x to 0.94x from 4,096.
-#define REDUCEAT_ANY_RUN_MAX_N 2048
-#define REDUCEAT_MAX_MEAN_RUN 96
-#else
-// Measured on an Intel Core i5-14600KF the same way, on a quiet machine (load
-// average under 1), for all six kernels: np.fmax and np.fmin on float64 and
-// float32 and np.maximum and np.minimum on float64, with and without 5% NaN,
-// regular runs of 16 to 4,096 in arrays of 1,024 to 1,048,576 elements. Up to
-// REDUCEAT_ANY_RUN_MAX_N elements every run length was 1.36x or more faster
-// than NumPy; runs of 4,096 in 8,192 elements were 0.98x to 1.09x. Above it,
-// runs averaging REDUCEAT_MAX_MEAN_RUN elements or fewer were 1.14x or more
-// faster at every size; runs of 160 were 1.07x and runs of 192 0.98x to 1.00x
-// at 1,048,576, and runs of 4,096 0.67x. The slowest were np.maximum and
-// np.minimum without NaN, whose AVX2 loop in NumPy is the fastest; float32 and
-// data with NaN gained more. np.maximum and np.minimum on data with NaN are
-// NumPy's on x86-64 whatever the runs (reduceat_declines_nan).
-#define REDUCEAT_ANY_RUN_MAX_N 4096
-#define REDUCEAT_MAX_MEAN_RUN 128
+#if !defined(__aarch64__)
+// Measured on an Intel Core i5-14600KF (taskset -c 0, load average ~1.3) after
+// hk_has_signalling_nan was removed (issue 273), for all six kernels: np.fmax
+// and np.fmin on float64 and float32 (0% and 5% NaN) and np.maximum and
+// np.minimum on float64 (0% NaN), runs of 64 to 16,384 in arrays of 4,096 to
+// 1,048,576 elements. np.fmax and np.fmin are faster than NumPy at every run
+// length up to 16,384 (1.05x to 18.8x). np.maximum and np.minimum, which still
+// run check_ahead_nan on x86-64, are 1.18x or more faster at every run length
+// up to REDUCEAT_ANY_RUN_MAX_N (16,384) elements, and above it 1.05x to 1.38x
+// faster for runs averaging up to REDUCEAT_MAX_MEAN_RUN (512) elements,
+// crossing below 1.0x at runs of 640 (0.93x to 0.94x at 1,048,576).
+#define REDUCEAT_ANY_RUN_MAX_N 16384
+#define REDUCEAT_MAX_MEAN_RUN 512
 #endif
 
 // True when ufunc.reduceat on `n` elements and `m` starts, m at least 1, is
-// one NumPy answers faster: above REDUCEAT_ANY_RUN_MAX_N elements, runs of
-// more than REDUCEAT_MAX_MEAN_RUN elements on average, n // m as integers.
+// one NumPy answers faster. On ARM64 no call is: since hk_has_signalling_nan
+// was removed (issue 273), every run length up to a single 16,777,216-element
+// run is faster than or level with NumPy on an Apple M1 Pro (1.07x to 2.63x on
+// runs of 64 to 1,024, 1.00x to 1.14x on runs of 4,096 to 16,777,216). On
+// x86-64, above REDUCEAT_ANY_RUN_MAX_N elements, runs averaging more than
+// REDUCEAT_MAX_MEAN_RUN elements (n // m as integers) stay with NumPy.
 static bool reduceat_runs_too_long(npy_intp n, npy_intp m) {
+#if defined(__aarch64__)
+    (void)n;
+    (void)m;
+    return false;
+#else
     return n > REDUCEAT_ANY_RUN_MAX_N && n / m > REDUCEAT_MAX_MEAN_RUN;
+#endif
 }
 
 // The function of a float64 reduceat kernel.
@@ -2686,32 +2681,6 @@ static PyObject *method_reduceat(PyObject *self, PyObject *const *args, Py_ssize
 
 // --------------------------------------------------------------------- any
 
-// Which matrices have rows long enough that NumPy answers m.any(axis=1)
-// faster, by architecture (issue 458). NumPy's reduction stops at a row's
-// first True, so on long rows that hold one it reads little of the matrix.
-#if defined(__aarch64__)
-// Measured on an Apple M1 Pro with `m.any(axis=1)` on matrices of 3% True,
-// 50% True and all False, widths 64 to 32,768, 16,384 to 67,108,864
-// elements, best of nine alternating batches (load average 5 to 10).
-#define ANY_ROWS_ANY_WIDTH_MAX_N 32768
-#define ANY_ROWS_MAX_COLS 320
-#endif
-
-// True when m.any(axis=1) on a matrix of `rows` rows of `cols` elements, cols
-// at least 1, is one NumPy answers faster: above ANY_ROWS_ANY_WIDTH_MAX_N
-// elements, rows longer than ANY_ROWS_MAX_COLS. On x86-64 no call is: on an
-// Intel Core i5-14600KF rows of 1,000 that hold a True were 2.0x faster than
-// NumPy at 1,048,576 elements, and rows of one 1.1x (issue 167).
-static bool any_rows_too_long(npy_intp rows, npy_intp cols) {
-#if defined(__aarch64__)
-    return cols > ANY_ROWS_MAX_COLS && rows * cols > ANY_ROWS_ANY_WIDTH_MAX_N;
-#else
-    (void)rows;
-    (void)cols;
-    return false;
-#endif
-}
-
 // m.any(axis=1) for a two-dimensional boolean array, by either spelling: the
 // caller has tested that `mask` is a plain ndarray of bool with two
 // dimensions (hk_is_bool_matrix) and that `axis` was 1 or -1 with no other
@@ -2721,16 +2690,18 @@ static bool any_rows_too_long(npy_intp rows, npy_intp cols) {
 // as NumPy's is. The kernel needs C order and at least one column; with zero
 // columns NumPy's answer is all False and the call is NumPy's. Zero rows are
 // taken: the kernel writes nothing. The new array cannot overlap the mask,
-// which the kernel requires. On ARM64 a matrix of more than 32,768 elements
-// in rows longer than 320 is NumPy's (any_rows_too_long). The kernel takes
-// any non-zero byte as True and writes 0 or 1, matching NumPy without a
-// pre-check.
+// which the kernel requires. Every width is taken on both architectures: the
+// kernel accepts any non-zero byte directly without a pre-check, and stops at
+// each row's first True on long rows (on an Apple M1 Pro, widths of 320 to
+// 32,768 at 32,768 to 16,777,216 elements are 1.5x to 12x faster than NumPy
+// with 3% or 50% True and 1.03x to 3.6x with all False; on an Intel Core
+// i5-14600KF rows of 1,000 are about 2x faster).
 HK_NOINLINE PyObject *hk_try_any_rows(PyObject *mask) {
     PyArrayObject *m = (PyArrayObject *)mask;
     if (!PyArray_IS_C_CONTIGUOUS(m)) HK_DECLINE(NULL);
     npy_intp rows = PyArray_DIM(m, 0);
     const npy_intp cols = PyArray_DIM(m, 1);
-    if (cols < 1 || any_rows_too_long(rows, cols)) HK_DECLINE(NULL);
+    if (cols < 1) HK_DECLINE(NULL);
     PyObject *result = PyArray_SimpleNew(1, &rows, NPY_BOOL);
     if (result == NULL) {
         PyErr_Clear();

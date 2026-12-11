@@ -30,8 +30,6 @@ from typing import Callable, Iterator
 import numpy as np
 
 from hotkernels.hooks import (
-    ANY_ROWS_ANY_WIDTH_MAX_N,
-    ANY_ROWS_MAX_COLS,
     ARGSORT_DEFAULT_MIN_N,
     ARGSORT_DEFAULT_SPREAD_MIN_N,
     ARGSORT_MIN_N,
@@ -8148,8 +8146,8 @@ def _reduceat_takes(x: np.ndarray, starts: np.ndarray, ufunc: np.ufunc = np.fmax
     n = len(x)
     if n == 0 or len(starts) == 0 or starts.min() < 0 or starts.max() >= n:
         return False
-    # Long runs of a large array are NumPy's (reduceat_runs_too_long).
-    if n > REDUCEAT_ANY_RUN_MAX_N and n // len(starts) > REDUCEAT_MAX_MEAN_RUN:
+    # Long runs of a large array are NumPy's on x86-64 (reduceat_runs_too_long).
+    if REDUCEAT_ANY_RUN_MAX_N is not None and n > REDUCEAT_ANY_RUN_MAX_N and n // len(starts) > REDUCEAT_MAX_MEAN_RUN:
         return False
     unsigned, sign, magnitude, infinity, quiet = _FLOAT_BITS[x.dtype.itemsize]
     bits = x.view(unsigned)
@@ -8305,14 +8303,19 @@ def _reduceat_guard_cases() -> Iterator[Case]:
                              partial(unusual_nans, "f64", n), regular, expect=ANY if n == 1 else None)
         yield _reduceat_case(f"np.fmax.reduceat(x, s) n={n} x=negative NaNs with a payload s=runs of 16",
                              partial(_quiet_nans_only, n), regular)
-    # Long runs (above REDUCEAT_ANY_RUN_MAX_N / REDUCEAT_MAX_MEAN_RUN) go to
-    # NumPy; a signalling NaN in the last run declines inside the kernel.
+    # On x86-64 long runs (above 16,384 / 512) go to NumPy. On ARM64 every run
+    # length is taken and signalling NaNs are checked per multi-element run:
+    # s=[n // 2] never reads x[0], and s=decreasing copies the 1-element run
+    # [n - 1] verbatim (as NumPy does), so both take fmax_reduce_f64 on ARM64;
+    # the regular runs include x[n - 1] in the last 16-element run, which
+    # declines inside the kernel on both architectures.
+    long_ok = "fmax_reduce_f64" if ON_ARM64 else None
     yield _reduceat_case(f"np.fmax.reduceat(x, s) n={ACCUMULATE_LATE_N} x=signalling NaN first s=[n // 2]",
                          partial(_early_signalling_nan, ACCUMULATE_LATE_N),
-                         partial(_fixed_starts, (ACCUMULATE_LATE_N // 2,)), expect=None)
+                         partial(_fixed_starts, (ACCUMULATE_LATE_N // 2,)), expect=long_ok)
     yield _reduceat_case(f"np.fmax.reduceat(x, s) n={ACCUMULATE_LATE_N} x=signalling NaN last only s=decreasing",
                          partial(_late_signalling_nan, ACCUMULATE_LATE_N),
-                         partial(_decreasing_starts, ACCUMULATE_LATE_N), expect=None)
+                         partial(_decreasing_starts, ACCUMULATE_LATE_N), expect=long_ok)
     late = partial(_late_signalling_nan, ACCUMULATE_LATE_N)
     yield _reduceat_case(f"np.fmax.reduceat(x, s) n={ACCUMULATE_LATE_N} x=signalling NaN last only", late,
                          partial(_regular_starts, _REDUCEAT_RUN, ACCUMULATE_LATE_N), expect=None)
@@ -8503,44 +8506,39 @@ def reduceat_cases() -> Iterator[Case]:
     yield from _reduceat_layout_cases()
 
 
-# The bounds of hook_method.c on each architecture, written out rather than
-# read from the binding, so that a change to them fails these cases until they
-# change too: REDUCEAT_MAX_MEAN_RUN, the longest mean run taken above
-# REDUCEAT_ANY_RUN_MAX_N elements, up to which every run length is taken.
-_ARM64_MAX_MEAN_RUN = 96
-_ARM64_ANY_RUN_MAX_N = 2048
-_X86_64_MAX_MEAN_RUN = 128
-_X86_64_ANY_RUN_MAX_N = 4096
+# The x86-64 bounds of hook_method.c, written out rather than read from the
+# binding, so that a change to them fails these cases until they change too:
+# REDUCEAT_MAX_MEAN_RUN, the longest mean run taken above
+# REDUCEAT_ANY_RUN_MAX_N elements on x86-64. ARM64 takes every run length.
+_X86_64_MAX_MEAN_RUN = 512
+_X86_64_ANY_RUN_MAX_N = 16384
 # This machine's, which decide the expectations.
-_MAX_MEAN_RUN, _ANY_RUN_MAX_N = ((_ARM64_MAX_MEAN_RUN, _ARM64_ANY_RUN_MAX_N) if ON_ARM64
-                                 else (_X86_64_MAX_MEAN_RUN, _X86_64_ANY_RUN_MAX_N))
-# How many runs the cases either side of a mean-run bound have: enough that
-# the array is above either architecture's REDUCEAT_ANY_RUN_MAX_N.
+_MAX_MEAN_RUN, _ANY_RUN_MAX_N = (None, None) if ON_ARM64 else (_X86_64_MAX_MEAN_RUN, _X86_64_ANY_RUN_MAX_N)
+# How many runs the cases either side of the mean-run bound have: enough that
+# the array is above x86-64's REDUCEAT_ANY_RUN_MAX_N.
 _REDUCEAT_BOUND_COUNT = 50
 
 
 def _reduceat_long_run_cases() -> Iterator[Case]:
-    """Yield the calls either side of each architecture's bound on long runs, with the expectation stated.
+    """Yield the calls either side of the x86-64 bound on long runs, with the expectation stated.
 
-    Above REDUCEAT_ANY_RUN_MAX_N elements the binding leaves a call to NumPy
-    when its runs average more than REDUCEAT_MAX_MEAN_RUN elements
-    (n // len(starts)): on ARM64 above 2,048 elements and 96, on x86-64 above
-    4,096 and 128. The cases of both architectures run on each, so that each
-    side of the other's bound is checked too: runs of exactly the bound and
-    one more, and one run of exactly REDUCEAT_ANY_RUN_MAX_N elements and one
-    more.
+    On x86-64 above REDUCEAT_ANY_RUN_MAX_N elements (16,384) the binding leaves
+    a call to NumPy when its runs average more than REDUCEAT_MAX_MEAN_RUN
+    elements (512); on ARM64 every run length is taken. Both architectures run
+    the same cases: runs of 96, 97, 512 and 513, and single runs of 2,048,
+    2,049, 16,384 and 16,385 elements.
     """
     for (ufunc, dtype), kernel in _REDUCEAT_KERNELS.items():
         name = f"np.{ufunc.__name__}.reduceat(x, s) {dtype}"
-        for bound in (_ARM64_MAX_MEAN_RUN, _X86_64_MAX_MEAN_RUN):
+        for bound in (96, _X86_64_MAX_MEAN_RUN):
             for run in (bound, bound + 1):
                 n = run * _REDUCEAT_BOUND_COUNT
-                taken = n <= _ANY_RUN_MAX_N or run <= _MAX_MEAN_RUN
+                taken = _ANY_RUN_MAX_N is None or n <= _ANY_RUN_MAX_N or run <= _MAX_MEAN_RUN
                 yield _reduceat_case(f"{name} n={n} s=runs of {run}", partial(values, dtype, n),
                                      partial(_regular_starts, run, n), expect=kernel if taken else None, ufunc=ufunc)
-        for bound in (_ARM64_ANY_RUN_MAX_N, _X86_64_ANY_RUN_MAX_N):
+        for bound in (2048, _X86_64_ANY_RUN_MAX_N):
             for n in (bound, bound + 1):
-                taken = n <= _ANY_RUN_MAX_N
+                taken = _ANY_RUN_MAX_N is None or n <= _ANY_RUN_MAX_N
                 yield _reduceat_case(f"{name} n={n} s=[0]", partial(values, dtype, n), partial(_fixed_starts, (0,)),
                                      expect=kernel if taken else None, ufunc=ufunc)
 
@@ -8593,12 +8591,8 @@ def _any_rows_kernel(rows: int, cols: int) -> str | None:
         cols: Elements per row, at least 1.
 
     Returns:
-        "any_rows_bool", or None for a matrix the binding leaves to NumPy on
-        ARM64: more than ANY_ROWS_ANY_WIDTH_MAX_N elements in rows longer than
-        ANY_ROWS_MAX_COLS (any_rows_too_long in hook_method.c).
+        "any_rows_bool": every width is taken on both architectures.
     """
-    if ANY_ROWS_MAX_COLS is not None and cols > ANY_ROWS_MAX_COLS and rows * cols > ANY_ROWS_ANY_WIDTH_MAX_N:
-        return None
     return "any_rows_bool"
 
 
@@ -8785,42 +8779,29 @@ def _any_layout_cases() -> Iterator[Case]:
         yield _any_case(f"{text} bool 0x0", partial(_any_random, 0, 0), call, None)
 
 
-# The ARM64 bounds of any_rows_too_long in hook_method.c, written out rather
-# than read from the binding, so that a change to them fails these cases
-# until they change too: ANY_ROWS_MAX_COLS, the longest rows taken above
-# ANY_ROWS_ANY_WIDTH_MAX_N elements, up to which every width is taken.
-_ARM64_ANY_ROWS_MAX_COLS = 320
-_ARM64_ANY_ROWS_ANY_WIDTH_MAX_N = 32768
-# Row widths either side of the width bound, with enough rows that the matrix
-# is above _ARM64_ANY_ROWS_ANY_WIDTH_MAX_N elements.
-_ANY_BOUND_COLS = (_ARM64_ANY_ROWS_MAX_COLS, _ARM64_ANY_ROWS_MAX_COLS + 1)
-# Shapes either side of the size bound, in rows longer than the width bound:
-# one row of exactly _ARM64_ANY_ROWS_ANY_WIDTH_MAX_N elements and one of one
-# more, and rows of 512, of which 64 make exactly that many elements and 65
-# a row more.
-_ANY_BOUND_SHAPES = (
-    (1, _ARM64_ANY_ROWS_ANY_WIDTH_MAX_N),
-    (1, _ARM64_ANY_ROWS_ANY_WIDTH_MAX_N + 1),
-    (_ARM64_ANY_ROWS_ANY_WIDTH_MAX_N // 512, 512),
-    (_ARM64_ANY_ROWS_ANY_WIDTH_MAX_N // 512 + 1, 512),
+# Wide-matrix shapes checked on both architectures (formerly either side of
+# the ARM64 width bound; every width is now taken on both architectures).
+_ANY_WIDE_SHAPES = (
+    (103, 320),
+    (103, 321),
+    (1, 32768),
+    (1, 32769),
+    (64, 512),
+    (65, 512),
 )
 
 
 def _any_bound_cases() -> Iterator[Case]:
-    """Yield the matrices either side of the ARM64 bound on long rows, with the expectation stated.
+    """Yield wide matrices for m.any(axis=1), all expected to take any_rows_bool.
 
-    On ARM64 the binding leaves m.any(axis=1) to NumPy above 32,768
-    elements in rows longer than 320: 103 rows of 320 and one row of 32,768
-    elements (or 64 rows of 512) are taken, 103 rows of 321 and one row of
-    32,769 (or 65 rows of 512) are not. On x86-64 every one is taken. Each
-    matrix has some rows with a True and others with none.
+    Each matrix has some rows with a True and others with none, covering widths
+    320, 321, 512 and single wide rows above 32,768 elements on both
+    architectures.
     """
-    shapes = [(_ARM64_ANY_ROWS_ANY_WIDTH_MAX_N // cols + 1, cols) for cols in _ANY_BOUND_COLS]
-    for rows, cols in (*shapes, *_ANY_BOUND_SHAPES):
-        long = cols > _ARM64_ANY_ROWS_MAX_COLS and rows * cols > _ARM64_ANY_ROWS_ANY_WIDTH_MAX_N
-        expect = None if ON_ARM64 and long else "any_rows_bool"
+    for rows, cols in _ANY_WIDE_SHAPES:
         for text, call in _ANY_TAKING[:2]:
-            yield _any_case(f"{text} bool {rows}x{cols} some rows", partial(_any_sparse, rows, cols), call, expect)
+            yield _any_case(f"{text} bool {rows}x{cols} some rows", partial(_any_sparse, rows, cols), call,
+                            "any_rows_bool")
 
 
 def _any_bad_byte_cases() -> Iterator[Case]:
