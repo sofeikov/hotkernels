@@ -4,10 +4,6 @@ The core (`prototypes/lazy/_core.c`) is a quick road for what the Python
 does, so every test of the layer holds for it too. Each test of a
 `test_lazy_*` module is run once with the core put away and once with it in
 use; the second is skipped where the core cannot be built.
-
-`pytest --two-readers` runs those tests with the one law of the layer that
-is built and switched off, `two-readers`, switched on: code that nothing
-runs stops being right without anyone seeing it.
 """
 from __future__ import annotations
 
@@ -24,18 +20,6 @@ PYTHON, CORE = "python", "c"
 LAZY_TESTS = "test_lazy"
 # The name the built core is imported by.
 CORE_MODULE = "prototypes.lazy._core"
-# The option that runs the layer's tests with the law `two-readers` applied, and what `--help` says of it.
-TWO_READERS = "--two-readers"
-TWO_READERS_HELP = "run the lazy layer's tests with the law two-readers, which is built and off, switched on"
-
-
-def pytest_addoption(parser: pytest.Parser) -> None:
-    """Add this repository's options to pytest's.
-
-    Args:
-        parser: pytest's parser of its command line.
-    """
-    parser.addoption(TWO_READERS, action="store_true", default=False, help=TWO_READERS_HELP)
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
@@ -80,11 +64,10 @@ def lazy_core(request: pytest.FixtureRequest) -> Iterator[str | None]:
     if way is None:
         yield None
         return
-    from prototypes.lazy import array, fuse, graph
+    from prototypes.lazy import array, graph
     # The layer logs each line of code once per process, and this process runs each test's lines twice.
     graph._logged.clear()
-    before, shared = array._core, fuse.SHARE
-    fuse.SHARE = bool(request.config.getoption(TWO_READERS))
+    before = array._core
     # An earlier test that caught an error on a pending array can leave its nodes alive in a
     # traceback cycle until GC runs (notably under Python 3.14's incremental GC). Collect only
     # when pending weakrefs remain so graph-recording tests start from an empty graph.
@@ -104,4 +87,3 @@ def lazy_core(request: pytest.FixtureRequest) -> Iterator[str | None]:
         yield way
     finally:
         array.use_core(before)
-        fuse.SHARE = shared

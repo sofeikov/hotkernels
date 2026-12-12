@@ -102,14 +102,6 @@ class Table(enum.StrEnum):
     WHOLE_SCALARS = enum.auto()
 
 
-class Switch(enum.StrEnum):
-    """A switch of `fuse.py` that turns on a law that is built and not applied. A member's name is the switch's
-    name there."""
-
-    # An intermediate read more than once is computed inside the one expression that reads it.
-    SHARE = enum.auto()
-
-
 class Limit(enum.StrEnum):
     """A constant of `fuse.py` that says when applying a law pays. A member's name is the constant's name there."""
 
@@ -119,6 +111,8 @@ class Limit(enum.StrEnum):
     MOST_OPERATIONS = enum.auto()
     # The most operations deep an expression is read.
     MOST_DEPTH = enum.auto()
+    # The most operations along every path from the top of an expression with a shared intermediate.
+    MOST_SHARED_PATHS = enum.auto()
     # The elements of a block, which a program of kernels is run at a time.
     BLOCK_ELEMENTS = enum.auto()
     # The operations a program has for each array it copies or fills.
@@ -246,11 +240,8 @@ class Law:
     # Operands on which the two sides differ, arrays as tuples of floats and then numbers: for a rejected
     # equation, and for a law that holds on one architecture, where it is what shows on the other.
     counterexample: Counterexample | None = None
-    # The programs of a fusion law, and of a candidate that would be one: for the candidate, `fused` says whether
-    # the law applies to the program when its switch is on.
+    # The programs of a fusion law: `fused` says whether the layer applies the law to the program.
     programs: tuple[Program, ...] = ()
-    # The switch of `fuse.py` that has the layer apply a candidate that is built. None for every other record.
-    switch: Switch | None = None
     # Operands on which the left side raises a floating-point flag and the right side none, as a counterexample
     # is written: for a candidate whose values are NumPy's and whose warnings are not, which could be applied
     # only where nothing is reported.
@@ -397,6 +388,21 @@ def _shared_and_held(a: Any, b: Any, s: float) -> tuple[Any, Any]:
     """
     product = s * b
     return (a + product) * (a - product), product
+
+
+def _shared_slices(a: Any, b: Any, s: float) -> Any:
+    """Write a product on slices that one expression reads twice.
+
+    Args:
+        a, b: Grids of one shape.
+        s: A number.
+
+    Returns:
+        The expression on the interior slices. Not shared while `fuse.SHARE_IN_ONE_RUN` is on.
+    """
+    interior = (slice(1, -1), slice(1, -1))
+    product = s * b[interior]
+    return (a[interior] + product) * (a[interior] - product)
 
 
 def _rows(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -616,6 +622,19 @@ LAWS: tuple[Law, ...] = (
         programs=(
             Program("an in-place operator on a product", _in_place(operator.isub), 2, 1, (), True),
         )),
+    Law(name="two-readers", kind=Kind.FUSION,
+        statement="an intermediate read twice by one expression is computed inside it",
+        condition="every reader in the one expression; nothing else holds the intermediate; one shape; operands in one run",
+        limits=(Limit.MIN_ELEMENTS, Limit.MOST_SHARED_PATHS, Limit.MOST_DEPTH),
+        programs=(
+            Program("a product one expression reads twice", _shared, 2, 1,
+                    tuple(((length,),) * 2 for length in AROUND_BLOCKS), True),
+            Program("a product read twice that the program keeps", _shared_and_held, 2, 1,
+                    tuple(((length,),) * 2 for length in AROUND_BLOCKS), False),
+            Program("a product two expressions read", _read_twice, 2, 1,
+                    tuple(((length,),) * 2 for length in AROUND_BLOCKS), False),
+            Program("a product on slices read twice", _shared_slices, 2, 1, ((GRID, GRID),), False),
+        )),
     # The walks: one law, that an expression's elements may be visited in any order and in any grouping when the
     # result is laid out as NumPy lays it out. A record for each walk, since each has a condition and limits of
     # its own.
@@ -686,18 +705,6 @@ LAWS: tuple[Law, ...] = (
 
     # ---- The laws of the literature that are true and not applied (docs/lazy-laws-design.md, "The seven, tried").
     # Their names are those of `programs/candidates.py`, which measures what each could take of a program. ----
-    Law(name="two-readers", kind=Kind.CANDIDATE,
-        statement="an intermediate read twice by one expression is computed inside it",
-        condition="every reader in the one expression; nothing else holds the intermediate; one shape",
-        switch=Switch.SHARE,
-        programs=(
-            Program("a product one expression reads twice", _shared, 2, 1,
-                    tuple(((length,),) * 2 for length in AROUND_BLOCKS), True),
-            Program("a product read twice that the program keeps", _shared_and_held, 2, 1,
-                    tuple(((length,),) * 2 for length in AROUND_BLOCKS), False),
-            Program("a product two expressions read", _read_twice, 2, 1,
-                    tuple(((length,),) * 2 for length in AROUND_BLOCKS), False),
-        )),
     Law(name="constant-array", kind=Kind.CANDIDATE,
         statement="an array of one value beside an array is that value",
         condition="float64; every element of the array still the value it was made with",
@@ -907,8 +914,8 @@ def _refuse(law: Law) -> str | None:
     """
     if bool(law.entries) != (law.table is not None):
         return "a table needs entries, and entries a table"
-    if law.kind is not Kind.CANDIDATE and (law.switch is not None or law.flagged is not None):
-        return "only a candidate has a switch, or operands on which its sides' flags differ"
+    if law.kind is not Kind.CANDIDATE and law.flagged is not None:
+        return "only a candidate has operands on which its sides' flags differ"
     if law.kind is Kind.CANDIDATE:
         return _refuse_candidate(law)
     if law.kind is Kind.FUSION:
@@ -940,16 +947,8 @@ def _refuse_candidate(law: Law) -> str | None:
     Returns:
         The reason it cannot be checked, or None for a record that can.
     """
-    if law.table is not None or law.limits or law.unlimited or law.counterexample is not None:
-        return "a candidate gives no table an entry, and has no limit and no counterexample: nothing applies it"
-    if law.programs:
-        if law.written is not None or law.computed is not None:
-            return "a candidate has programs or sides, and not both"
-        if law.switch is None or not any(program.fused for program in law.programs):
-            return "a candidate with programs is built: it needs its switch, and a program it applies to"
-        return None
-    if law.switch is not None:
-        return "a candidate with a switch needs the programs the switch is tried on"
+    if law.table is not None or law.limits or law.unlimited or law.counterexample is not None or law.programs:
+        return "a candidate gives no table an entry, and has no limit, program or counterexample: nothing applies it"
     if law.written is None or law.computed is None or not law.arrays:
         return "it needs both sides, and an array for them to read"
     return None
