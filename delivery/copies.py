@@ -70,11 +70,11 @@ TABLE_COUNTS = ARM64
 # Element types as NumPy names them. A kernel whose element type is one of
 # these must be offered for that type by each copy that lists types.
 DTYPES = ("bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
-          "float16", "float32", "float64")
+          "float16", "float32", "float64", "complex128")
 # Kernel names: lower-case words joined by underscores that end in an element
 # type or a width. Used to find names among the backticked words of a
 # document, where `argsort` or `np.put` are not kernel names.
-KERNEL_NAME = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*_(?:bool|[iuf]?(?:8|16|32|64))$")
+KERNEL_NAME = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*_(?:bool|[iuf]?(?:8|16|32|64)|c128)$")
 # A backticked word in Markdown.
 BACKTICKED = re.compile(r"`([^`]+)`")
 # The hook of the ufunc lane, which every elementwise ufunc call reaches, and
@@ -300,6 +300,11 @@ LIMITS: tuple[Limit, ...] = (
     Limit("HK_NOGIL_MIN_N", mirrors=(Mirror(CASES_PY, "NOGIL_MIN_N"),)),
     Limit("ARGEXT_ROWS_KERNEL_COLS_F64", mirrors=(Mirror(CASES_PY, "ARGEXT_ROWS_KERNEL_COLS[f64]"),)),
     Limit("ARGEXT_ROWS_KERNEL_COLS_F32", mirrors=(Mirror(CASES_PY, "ARGEXT_ROWS_KERNEL_COLS[f32]"),)),
+    Limit("HK_FFT_MAX_N", mirrors=(Mirror(ROUTER_JS, "FFT_MAX_N"),),
+          quotes=(Quote(START_MD, "np.fft.fft("), Quote(DESIGN_MD, "np.fft.fft"),
+                  Quote(PACKAGE_README))),
+    Limit("HK_FFT_RFFT_MIN_N", mirrors=(Mirror(ROUTER_JS, "FFT_RFFT_MIN_N"),),
+          quotes=(Quote(START_MD, "np.fft.fft("), Quote(PACKAGE_README))),
 )
 
 # What the check compares, copy by copy, as its report lists it.

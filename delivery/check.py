@@ -34,6 +34,7 @@ from hotkernels.hooks import BOTTLENECK_HOOKS, FUNCTION, HOOKS, KERNELS, METHOD
 
 from . import guard_pages as G
 from .cases import ANY, INEXACT_OPERATIONS, OPERATIONS, Case
+from judge.worker import _matches_rel_l2
 
 log = logging.getLogger(__name__)
 
@@ -249,13 +250,42 @@ def _arrays_match_tolerance(a: object, b: object, ulp: int, scale: np.ndarray | 
     return bool(np.where(special, identical, close).all())
 
 
+def _arrays_match_rel_l2(a: object, b: object, tol_fn) -> bool:
+    """Compare two values recursively under a relative L2 norm tolerance.
+
+    Args:
+        a: Expected value from plain NumPy.
+        b: Value from hotkernels.
+        tol_fn: Callable `fn(n) -> float` or float constant giving the relative L2 bound.
+
+    Returns:
+        True when types, shapes, dtypes, and flags match and values satisfy the
+        relative L2 norm bound.
+    """
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, (tuple, list)):
+        return len(a) == len(b) and all(_arrays_match_rel_l2(x, y, tol_fn) for x, y in zip(a, b))
+    if not (isinstance(a, np.ndarray) and isinstance(b, np.ndarray)):
+        return describe(a) == describe(b)
+    flags_a = (a.flags.c_contiguous, a.flags.f_contiguous, a.flags.writeable)
+    flags_b = (b.flags.c_contiguous, b.flags.f_contiguous, b.flags.writeable)
+    if a.dtype != b.dtype or a.shape != b.shape or flags_a != flags_b:
+        return False
+    if a.dtype.kind not in ("f", "c"):
+        return describe(a) == describe(b)
+    n = max(a.size, 2)
+    rtol = float(tol_fn(n)) if callable(tol_fn) else float(tol_fn)
+    ok, _ = _matches_rel_l2(b.ravel(), a.ravel(), rtol)
+    return ok
+
+
 def _within_tolerance(case: Case, expected: Outcome, got: Outcome) -> bool:
     """Say whether a result is within the tolerance its kernel's spec declares.
 
-    The rule is the judge's: NaN and infinity must be in the same positions,
-    and a finite element may differ by the spec's number of units in the last
-    place, taken at the magnitude the spec's scale function gives or at the
-    larger of the two values compared when the spec has no scale function.
+    The rule is the judge's: for ULP specs, NaN and infinity must be in the
+    same positions and finite elements within `tolerance_ulp` ULP; for relative
+    L2 specs, float/complex outputs must satisfy `tolerance_rel_l2`.
 
     Args:
         case: A case with a tolerance.
@@ -266,6 +296,9 @@ def _within_tolerance(case: Case, expected: Outcome, got: Outcome) -> bool:
         True when both runs returned values of one type and shape that agree
         within the tolerance.
     """
+    rel_l2 = getattr(case.tolerance, "tolerance_rel_l2", None)
+    if rel_l2 is not None:
+        return _arrays_match_rel_l2(expected.raw, got.raw, rel_l2)
     scale = None
     if case.tolerance.tolerance_scale is not None:
         scale = np.asarray(case.tolerance.tolerance_scale(*(np.asarray(a).ravel() for a in case.make())), dtype=np.float64)
@@ -281,10 +314,13 @@ def _arguments_within_tolerance(case: Case, expected: Outcome, got: Outcome) -> 
         got: The run with hotkernels.
 
     Returns:
-        True when every argument matches within the spec's ULP tolerance.
+        True when every argument matches within the spec's tolerance.
     """
     if expected.raw_arguments is None or got.raw_arguments is None:
         return False
+    rel_l2 = getattr(case.tolerance, "tolerance_rel_l2", None)
+    if rel_l2 is not None:
+        return _arrays_match_rel_l2(expected.raw_arguments, got.raw_arguments, rel_l2)
     return _arrays_match_tolerance(expected.raw_arguments, got.raw_arguments, case.tolerance.tolerance_ulp, None)
 
 
@@ -536,6 +572,21 @@ def _bottleneck_objects() -> list[object]:
     return [getattr(bottleneck, name) for name in _BOTTLENECK_FUNCTIONS]
 
 
+def _resolve_attr(obj: object, path: str) -> object:
+    """Resolve a dotted attribute path on an object.
+
+    Args:
+        obj: Root object (such as the `numpy` module or `np.ndarray`).
+        path: One or more dot-separated attribute names (e.g. `"fft.fft"`).
+
+    Returns:
+        The attribute reached by following each component of `path`.
+    """
+    for part in path.split("."):
+        obj = getattr(obj, part)
+    return obj
+
+
 def _numpy_objects() -> list[object]:
     """Return the NumPy functions and methods hotkernels changes pointers in.
 
@@ -544,7 +595,7 @@ def _numpy_objects() -> list[object]:
     field of every ufunc, not an attribute, and is not of either kind.
     """
     names = (hook.name.split(".", 1) for hook in HOOKS if hook.kind in (FUNCTION, METHOD))
-    return [getattr(_HOOK_OWNERS[owner], attribute) for owner, attribute in names]
+    return [_resolve_attr(_HOOK_OWNERS[owner], attribute) for owner, attribute in names]
 
 
 def _kernel_calls(binding) -> int:
@@ -689,6 +740,18 @@ def installation_checks() -> Summary:
         ufunc(np.ones(1000))
         checks.append((f"inexact {ufunc.__name__} is taken under install(inexact=True)",
                        binding.counters()[0][kname] == 1))
+    np.fft.fft(np.ones(64, dtype=np.complex128))
+    checks.append(("inexact np.fft.fft is taken under install(inexact=True)",
+                   binding.counters()[0]["fft_inexact_c128"] == 1))
+    np.fft.ifft(np.ones(64, dtype=np.complex128))
+    checks.append(("inexact np.fft.ifft is taken under install(inexact=True)",
+                   binding.counters()[0]["ifft_inexact_c128"] == 1))
+    np.fft.rfft(np.ones(64, dtype=np.float64))
+    checks.append(("inexact np.fft.rfft is taken under install(inexact=True)",
+                   binding.counters()[0]["rfft_inexact_f64"] == 1))
+    np.fft.irfft(np.ones(33, dtype=np.complex128))
+    checks.append(("inexact np.fft.irfft is taken under install(inexact=True)",
+                   binding.counters()[0]["irfft_inexact_c128"] == 1))
 
     hotkernels.uninstall()
     binding.reset_counters()

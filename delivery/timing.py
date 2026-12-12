@@ -34,6 +34,7 @@ from hotkernels.hooks import (
     CAST_F64_F32_MAX_N,
     CAST_I16_I64_MAX_N,
     HAS_ATAN2_INEXACT,
+    HAS_FFT_INEXACT,
     HAS_INPLACE_LOOPS,
     HAS_REMAINDER_LOOP,
     HAS_UNARY_INEXACT,
@@ -973,6 +974,22 @@ COS_INEXACT_F64 = "cos_inexact_f64" if HAS_UNARY_INEXACT else None
 SIN_INEXACT_F64 = "sin_inexact_f64" if HAS_UNARY_INEXACT else None
 EXP_INEXACT_F64 = "exp_inexact_f64" if HAS_UNARY_INEXACT else None
 CBRT_INEXACT_F64 = "cbrt_inexact_f64" if HAS_UNARY_INEXACT else None
+FFT_INEXACT_C128 = "fft_inexact_c128" if HAS_FFT_INEXACT else None
+IFFT_INEXACT_C128 = "ifft_inexact_c128" if HAS_FFT_INEXACT else None
+RFFT_INEXACT_F64 = "rfft_inexact_f64" if HAS_FFT_INEXACT else None
+IRFFT_INEXACT_C128 = "irfft_inexact_c128" if HAS_FFT_INEXACT else None
+
+
+def _complex128(n: int) -> tuple[np.ndarray]:
+    """Return one random `complex128` array of length `n`."""
+    rng = np.random.default_rng(SEED + n)
+    return ((rng.standard_normal(n) + 1j * rng.standard_normal(n)).astype(np.complex128),)
+
+
+def _rfft_spectrum(n: int) -> tuple[np.ndarray]:
+    """Return one Hermitian `complex128` half-spectrum of length `n // 2 + 1` for `np.fft.irfft`."""
+    rng = np.random.default_rng(SEED + n)
+    return (np.fft.rfft(rng.standard_normal(n)),)
 
 
 def _gradients(n: int) -> tuple:
@@ -1125,6 +1142,11 @@ TAKEN: tuple[Timed, ...] = (
     Timed("sin", "np.sin(x)", "float64", partial(_floats, np.float64), np.sin, SIN_INEXACT_F64, inexact=True),
     Timed("exp", "np.exp(x)", "float64", partial(_floats, np.float64), np.exp, EXP_INEXACT_F64, inexact=True),
     Timed("cbrt", "np.cbrt(x)", "float64", partial(_floats, np.float64), np.cbrt, CBRT_INEXACT_F64, inexact=True),
+    Timed("fft", "np.fft.fft(x)", "complex128", _complex128, np.fft.fft, FFT_INEXACT_C128, inexact=True),
+    Timed("ifft", "np.fft.ifft(x)", "complex128", _complex128, np.fft.ifft, IFFT_INEXACT_C128, inexact=True),
+    Timed("rfft", "np.fft.rfft(x)", "float64", partial(_floats, np.float64), np.fft.rfft, RFFT_INEXACT_F64,
+          inexact=True),
+    Timed("irfft", "np.fft.irfft(x)", "complex128", _rfft_spectrum, np.fft.irfft, IRFFT_INEXACT_C128, inexact=True),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
     Timed("nanargmax", "np.nanargmax(x)", "float64", partial(_floats, np.float64), np.nanargmax, "nanargmax_f64",
           sizes=NANARGMAX_SIZES),

@@ -28,27 +28,36 @@ DTYPES: dict[str, tuple[type, str]] = {
     "u32": (np.uint32, "uint32_t"),
     "u64": (np.uint64, "uint64_t"),
     "bool": (np.bool_, "bool"),
+    "c128": (np.complex128, "double _Complex"),
 }
 
-# Types a kernel can return: spec name -> C type. Every element type, plus
-# `usize` for counts and `void` for kernels that only write to a buffer.
-RETURNS: dict[str, str] = {name: c for name, (_, c) in DTYPES.items()} | {
+# Complex element types: stored as interleaved (re, im) pairs and never
+# returned in scalar registers.
+COMPLEX_DTYPES = ("c128",)
+
+# Types a kernel can return: spec name -> C type. Every non-complex element
+# type, plus `usize` for counts and `void` for kernels that only write to a
+# buffer.
+RETURNS: dict[str, str] = {name: c for name, (_, c) in DTYPES.items() if name not in COMPLEX_DTYPES} | {
     "usize": "size_t",
     "void": "void",
 }
 
 EXACT = "exact"
-# Keys of a tolerance mode: the allowed error in units in the last place, an
-# optional function giving the magnitude that unit is taken at, and optional
+# Keys of a tolerance mode: the allowed error in units in the last place (or a
+# relative L2 norm bound for transforms whose bins can cancel to zero), an
+# optional function giving the magnitude the ULP unit is taken at, and optional
 # names of value classes on which the output is compared exactly all the same.
 TOLERANCE_ULP = "tolerance_ulp"
+TOLERANCE_REL_L2 = "tolerance_rel_l2"
 TOLERANCE_SCALE = "scale"
 TOLERANCE_EXACT_ON = "exact_on"
-_MODE_KEYS = {TOLERANCE_ULP, TOLERANCE_SCALE, TOLERANCE_EXACT_ON}
-# Spec type names of the floating-point element types: the inputs whose value
-# classes decide whether a case of a tolerance kernel is compared exactly, and
-# the only ones that can have `edges`.
+_MODE_KEYS = {TOLERANCE_ULP, TOLERANCE_REL_L2, TOLERANCE_SCALE, TOLERANCE_EXACT_ON}
+# Spec type names of the real floating-point element types (eligible for
+# `edges` and `nan_patterns`), and of all floating-point/complex element types
+# (eligible for `exact_on`).
 FLOAT_DTYPES = ("f32", "f64")
+NUMERIC_FLOAT_DTYPES = FLOAT_DTYPES + COMPLEX_DTYPES
 USED_RETURN = "return"
 USED_CAPACITY = "capacity"
 
@@ -261,10 +270,17 @@ class In:
     # NumPy has no single answer (issue 272). Only for a floating-point
     # argument. See docs/decline-design.md.
     nan_patterns: tuple[str, ...] | None = None
+    # Builder for a derived read-only table passed to the kernel (such as a
+    # precomputed FFT twiddle table): `fn(n, scalars) -> ndarray`. The table is
+    # placed in read-only guarded memory like any `In`, omitted from value-class
+    # sweeps and from the oracle's arguments, and reused across the timing pool.
+    fixed: Callable | None = None
 
     @property
     def resolved_nan_patterns(self) -> tuple[str, ...]:
-        """The NaN bit patterns tried on this input: all of NAN_PATTERNS for floats unless opted out."""
+        """The NaN bit patterns tried on this input: all of NAN_PATTERNS for floats unless opted out or fixed."""
+        if self.fixed is not None:
+            return ()
         if self.nan_patterns is not None:
             return self.nan_patterns
         return NAN_PATTERNS if self.dtype in FLOAT_DTYPES else ()
@@ -363,6 +379,24 @@ class InOut:
 
 
 @dataclass(frozen=True)
+class Scratch:
+    """A caller-provided writable working buffer the kernel may freely overwrite.
+
+    Placed in its own writable guarded arena so any out-of-bounds read or write
+    faults as memory safety, never passed to the oracle, and never compared
+    after the call.
+    """
+
+    # Argument name, as used in the C prototype.
+    name: str
+    # Element type: a key of DTYPES.
+    dtype: str
+    # How many elements the scratch buffer holds: SIZE_N, a fixed count, an
+    # integer Scalar name, or Times(k).
+    capacity: str | int | Times = SIZE_N
+
+
+@dataclass(frozen=True)
 class Size:
     """The element count, passed to the kernel as a `size_t`."""
 
@@ -422,7 +456,7 @@ class ScalarSet:
     timed_distributions: dict[str, Callable] = field(default_factory=dict)
 
 
-def element_count(arg: In | Out | InOut, n: int, capacity: bool = False,
+def element_count(arg: In | Out | InOut | Scratch, n: int, capacity: bool = False,
                   scalars: dict[str, int | float] | None = None) -> int:
     """Return how many elements a buffer argument has.
 
@@ -430,7 +464,7 @@ def element_count(arg: In | Out | InOut, n: int, capacity: bool = False,
         arg: A buffer argument.
         n: The value of the kernel's Size argument in this call.
         capacity: Read the buffer's `capacity` instead of its `len`. An In has
-            only a length and an Out only a capacity; an InOut has both.
+            only a length, an Out or Scratch only a capacity, and an InOut has both.
         scalars: The scalar values of this call, by argument name. Needed only
             for a buffer whose capacity is given by a Scalar.
 
@@ -442,7 +476,7 @@ def element_count(arg: In | Out | InOut, n: int, capacity: bool = False,
     Raises:
         ValueError: The size is a scalar and `scalars` was not given.
     """
-    declared = arg.capacity if capacity or isinstance(arg, Out) else arg.len
+    declared = arg.capacity if capacity or isinstance(arg, (Out, Scratch)) else arg.len
     if declared == SIZE_N:
         return n
     if isinstance(declared, Times):
@@ -528,6 +562,10 @@ class Kernel:
     # Inputs on which the kernel may decline by returning all ones in its
     # integer result register, or None when it must serve its whole domain.
     declines: Declines | None = None
+    # Predicate restricting tested and timed element counts to the kernel's
+    # size domain (for example, powers of two for a radix-4/2 FFT), or None
+    # when every count from `min_n` up is valid.
+    valid_n: Callable[[int], bool] | None = None
     # The drawn sets resolved so far, by name: drawing again gives the same
     # values, and a case asks for its set's values several times.
     _drawn: dict = field(default_factory=dict, init=False, repr=False, compare=False)
@@ -537,13 +575,16 @@ class Kernel:
         if self.returns not in RETURNS:
             raise ValueError(f"{self.name}: unknown return type {self.returns!r}")
         for a in self.args:
-            if isinstance(a, (In, Out, InOut)) and a.dtype not in DTYPES:
+            if isinstance(a, (In, Out, InOut, Scratch)) and a.dtype not in DTYPES:
                 raise ValueError(f"{self.name}: unknown dtype {a.dtype!r} for {a.name}")
             if isinstance(a, Scalar) and a.dtype not in SCALARS:
                 raise ValueError(f"{self.name}: unknown scalar type {a.dtype!r} for {a.name}")
             if not isinstance(a, Size) and a.name in RESERVED_NAMES:
                 raise ValueError(f"{self.name}: an argument cannot be named {a.name!r}; "
                                  "case descriptions use that word")
+        if self.valid_n is not None and not callable(self.valid_n):
+            raise ValueError(f"{self.name}: valid_n must be a function, not {self.valid_n!r}")
+        self._check_fixed()
         self._check_scalar_sets()
         self._check_multiples()
         self._check_scalar_sizes()
@@ -560,16 +601,50 @@ class Kernel:
         if self.out and self.out.scratch and self.out.used != USED_RETURN:
             raise ValueError(f"{self.name}: scratch=True needs used='return'; a buffer "
                              "that is filled completely has no unreported part")
-        if self.mode != EXACT and self.tolerance_ulp is None:
-            raise ValueError(f"{self.name}: mode must be 'exact' or {{'tolerance_ulp': k}}, "
-                             "optionally with 'scale': fn and 'exact_on': [classes]")
-        if isinstance(self.mode, dict) and set(self.mode) - _MODE_KEYS:
-            raise ValueError(f"{self.name}: unknown keys in mode: {sorted(set(self.mode) - _MODE_KEYS)}")
+        self._check_mode()
         self._check_exact_on()
         self._check_edges()
         self._check_nan_patterns()
         self._check_alias()
         self._check_declines()
+
+    def _check_mode(self) -> None:
+        """Validate `mode`: exact, ULP tolerance, or relative L2 tolerance."""
+        if self.mode == EXACT:
+            return
+        if not isinstance(self.mode, dict):
+            raise ValueError(f"{self.name}: mode must be 'exact', {{'tolerance_ulp': k}}, "
+                             "or {'tolerance_rel_l2': rtol}")
+        if set(self.mode) - _MODE_KEYS:
+            raise ValueError(f"{self.name}: unknown keys in mode: {sorted(set(self.mode) - _MODE_KEYS)}")
+        has_ulp = self.tolerance_ulp is not None
+        has_rel_l2 = self.tolerance_rel_l2 is not None
+        if not has_ulp and not has_rel_l2:
+            raise ValueError(f"{self.name}: mode must be 'exact', {{'tolerance_ulp': k}}, "
+                             "or {'tolerance_rel_l2': rtol}")
+        if has_ulp and has_rel_l2:
+            raise ValueError(f"{self.name}: mode cannot set both {TOLERANCE_ULP!r} and {TOLERANCE_REL_L2!r}")
+        if has_rel_l2:
+            if self.tolerance_scale is not None:
+                raise ValueError(f"{self.name}: {TOLERANCE_SCALE!r} is only valid with {TOLERANCE_ULP!r}")
+            tol = self.tolerance_rel_l2
+            if not callable(tol) and (isinstance(tol, bool) or not isinstance(tol, (int, float)) or tol <= 0):
+                raise ValueError(f"{self.name}: {TOLERANCE_REL_L2} must be a positive number or callable, "
+                                 f"not {tol!r}")
+
+    def _check_fixed(self) -> None:
+        """Reject invalid `fixed` declarations on In buffers."""
+        for a in self.ins:
+            fixed = getattr(a, "fixed", None)
+            if fixed is None:
+                continue
+            if not callable(fixed):
+                raise ValueError(f"{self.name}: fixed of {a.name} must be a function, not {fixed!r}")
+            for field_name in ("prepare", "classes", "draws_from", "edges", "nan_patterns"):
+                if getattr(a, field_name) is not None:
+                    raise ValueError(f"{self.name}: fixed input {a.name} cannot also set {field_name}")
+            if a.unprepared is not False:
+                raise ValueError(f"{self.name}: fixed input {a.name} cannot also set unprepared")
 
     def _check_exact_on(self) -> None:
         """Reject an `exact_on` that is not a list of class names, or that no input could use.
@@ -683,17 +758,17 @@ class Kernel:
         return isinstance(self.out, Out) and self.out.aliases_on(arch)
 
     def _check_multiples(self) -> None:
-        """Reject a Times size anywhere but on an Out, and one that is not a positive whole number.
+        """Reject a Times size anywhere but on an Out or Scratch, and one that is not a positive whole number.
 
-        Only an output's capacity can be a multiple of `n`: an input has
-        exactly the elements the oracle is given, and an in-place buffer has
-        `n`.
+        Only an output or scratch buffer's capacity can be a multiple of `n`:
+        an input has exactly the elements the oracle is given, and an in-place
+        buffer has `n`.
         """
         for a in self.buffers:
             if isinstance(getattr(a, "len", None), Times):
                 raise ValueError(f"{self.name}: the length of {a.name} cannot be a Times; "
-                                 "only the capacity of an Out can")
-            if not isinstance(a, Out) or not isinstance(a.capacity, Times):
+                                 "only the capacity of an Out or Scratch can")
+            if not isinstance(a, (Out, Scratch)) or not isinstance(a.capacity, Times):
                 continue
             factor = a.capacity.factor
             if isinstance(factor, bool) or not isinstance(factor, int) or factor < 1:
@@ -703,15 +778,16 @@ class Kernel:
     def _check_scalar_sizes(self) -> None:
         """Reject a buffer whose size names something other than an integer Scalar.
 
-        An Out's capacity and an In's length may be given by a scalar. The
-        scalar is then an element count, so no scalar set may make it negative.
+        An Out's or Scratch's capacity and an In's length may be given by a
+        scalar. The scalar is then an element count, so no scalar set may make
+        it negative.
         """
         integer_scalars = {a.name for a in self.scalars if a.dtype not in FLOAT_SCALARS}
         for a in self.buffers:
-            declared = a.capacity if isinstance(a, Out) else a.len
+            declared = a.capacity if isinstance(a, (Out, Scratch)) else a.len
             if not isinstance(declared, str) or declared == SIZE_N:
                 continue
-            what = "capacity" if isinstance(a, Out) else "length"
+            what = "capacity" if isinstance(a, (Out, Scratch)) else "length"
             if declared not in integer_scalars:
                 raise ValueError(f"{self.name}: {what} of {a.name} is {declared!r}, "
                                  "which is not an integer Scalar argument")
@@ -729,9 +805,9 @@ class Kernel:
             ValueError: A buffer sized by a scalar would have fewer than no elements.
         """
         for a in self.buffers:
-            declared = a.capacity if isinstance(a, Out) else a.len
+            declared = a.capacity if isinstance(a, (Out, Scratch)) else a.len
             if isinstance(declared, str) and declared != SIZE_N and values[declared] < 0:
-                what = "capacity" if isinstance(a, Out) else "length"
+                what = "capacity" if isinstance(a, (Out, Scratch)) else "length"
                 raise ValueError(f"{self.name}: scalar set {set_name!r} makes {declared} negative, "
                                  f"and it is the {what} of {a.name}")
 
@@ -1046,18 +1122,28 @@ class Kernel:
 
     @property
     def ins(self) -> list[In | InOut]:
-        """The buffers the oracle receives, in argument order: inputs and in-place buffers."""
+        """The input buffers, in argument order: inputs (including fixed tables) and in-place buffers."""
         return [a for a in self.args if isinstance(a, (In, InOut))]
 
     @property
+    def oracle_ins(self) -> list[In | InOut]:
+        """The input buffers passed to the oracle and swept over value classes: `ins` without `fixed` tables."""
+        return [a for a in self.ins if getattr(a, "fixed", None) is None]
+
+    @property
     def outs(self) -> list[Out | InOut]:
-        """The buffers the kernel writes, in argument order: outputs and in-place buffers."""
+        """The buffers the kernel writes as its result, in argument order: outputs and in-place buffers."""
         return [a for a in self.args if isinstance(a, (Out, InOut))]
 
     @property
-    def buffers(self) -> list[In | Out | InOut]:
+    def scratches(self) -> list[Scratch]:
+        """The caller-provided scratch buffers, in argument order."""
+        return [a for a in self.args if isinstance(a, Scratch)]
+
+    @property
+    def buffers(self) -> list[In | Out | InOut | Scratch]:
         """Every pointer argument, in argument order."""
-        return [a for a in self.args if isinstance(a, (In, Out, InOut))]
+        return [a for a in self.args if isinstance(a, (In, Out, InOut, Scratch))]
 
     @property
     def out(self) -> Out | InOut | None:
@@ -1084,9 +1170,16 @@ class Kernel:
 
     @property
     def tolerance_ulp(self) -> int | None:
-        """Allowed error in units in the last place, or None in exact mode."""
+        """Allowed error in units in the last place, or None when not in ULP tolerance mode."""
         if isinstance(self.mode, dict):
             return self.mode.get(TOLERANCE_ULP)
+        return None
+
+    @property
+    def tolerance_rel_l2(self) -> float | Callable[[int], float] | None:
+        """Allowed relative L2 norm error (constant or callable of `n`), or None when not in rel-L2 mode."""
+        if isinstance(self.mode, dict):
+            return self.mode.get(TOLERANCE_REL_L2)
         return None
 
     @property
@@ -1104,8 +1197,8 @@ class Kernel:
 
     @property
     def float_ins(self) -> list[In | InOut]:
-        """The inputs of a floating-point type, in argument order."""
-        return [a for a in self.ins if a.dtype in FLOAT_DTYPES]
+        """The non-fixed inputs of a floating-point or complex type, in argument order."""
+        return [a for a in self.oracle_ins if a.dtype in NUMERIC_FLOAT_DTYPES]
 
     @property
     def exact_classes(self) -> tuple[str, ...]:
@@ -1115,7 +1208,7 @@ class Kernel:
         return ()
 
     def allowed_ulp(self, classes: dict[str, str]) -> int | None:
-        """Return the tolerance one case is compared with.
+        """Return the ULP tolerance one case is compared with.
 
         Args:
             classes: The value class of each input argument in the case, by
@@ -1123,13 +1216,35 @@ class Kernel:
 
         Returns:
             The spec's tolerance in units in the last place, or None for an
-            exact comparison: in exact mode, and in tolerance mode when every
-            floating-point input has one of the classes of `exact_on`.
+            exact comparison: in exact mode, in relative L2 mode, and in ULP
+            tolerance mode when every floating-point input has one of the
+            classes of `exact_on`.
         """
         exact = self.exact_classes
         if exact and all(classes.get(a.name) in exact for a in self.float_ins):
             return None
         return self.tolerance_ulp
+
+    def allowed_rel_l2(self, classes: dict[str, str], n: int) -> float | None:
+        """Return the relative L2 tolerance one case is compared with.
+
+        Args:
+            classes: The value class of each input argument in the case, by
+                argument name. An argument left out counts as random.
+            n: Element count of the case.
+
+        Returns:
+            The allowed relative L2 error, or None for an exact comparison:
+            in exact or ULP mode, or when every floating-point/complex input
+            has one of the classes of `exact_on`.
+        """
+        tol = self.tolerance_rel_l2
+        if tol is None:
+            return None
+        exact = self.exact_classes
+        if exact and all(classes.get(a.name) in exact for a in self.float_ins):
+            return None
+        return float(tol(n)) if callable(tol) else float(tol)
 
 
 def load_spec(kernel_dir: Path) -> Kernel:

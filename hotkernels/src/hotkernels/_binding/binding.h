@@ -93,6 +93,9 @@ typedef enum {
     // np.cos, np.sin, np.exp, np.cbrt on float64: clean-room <= 1 ULP on both
     // architectures under install(inexact=True) (hook_loop.c).
     HK_COS_INEXACT_F64, HK_SIN_INEXACT_F64, HK_EXP_INEXACT_F64, HK_CBRT_INEXACT_F64,
+    // np.fft.fft, ifft, rfft, irfft: clean-room Stockham radix-4/2 leaf kernel
+    // on both architectures under install(inexact=True) (fft.c).
+    HK_FFT_INEXACT_C128, HK_IFFT_INEXACT_C128, HK_RFFT_INEXACT_F64, HK_IRFFT_INEXACT_C128,
     // One-dimensional np.nonzero on ARM64, in place of HK_NONZERO_BOOL, which
     // serves it on x86-64 (hook_method.c).
     HK_NONZERO_FROM_BOOL,
@@ -153,6 +156,7 @@ typedef enum {
     HK_OP_WHERE, HK_OP_ACCUMULATE, HK_OP_REDUCEAT, HK_OP_ANY, HK_OP_ROUND, HK_OP_MEDIAN, HK_OP_QUANTILE, HK_OP_PERCENTILE,
     HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_TAKE, HK_OP_NANMEAN, HK_OP_NANVAR, HK_OP_SCATTER, HK_OP_LEXSORT,
     HK_OP_NANARGMAX, HK_OP_MEAN, HK_OP_FLATNONZERO, HK_OP_IX,
+    HK_OP_FFT, HK_OP_IFFT, HK_OP_RFFT, HK_OP_IRFFT,
     // bottleneck's functions: a call counted here was left to bottleneck.
     HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX, HK_OP_BN_NANMEDIAN,
     HK_OPERATION_COUNT
@@ -1113,6 +1117,13 @@ typedef struct {
 // hooked. Returns false, with nothing set, otherwise. Called with the
 // interpreter lock held. In hook_loop.c.
 bool hk_replaced_loop(PyObject *ufunc, int type_num, PyUFuncGenericFunction *loop, void **data);
+
+// Entry points for np.fft.fft, ifft, rfft, irfft, implemented in fft.c and
+// called by hook_function.c under install(inexact=True).
+PyObject *hk_try_fft_fft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
+PyObject *hk_try_fft_ifft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
+PyObject *hk_try_fft_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
+PyObject *hk_try_fft_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
 
 // The hooks of each kind, each array ended by an entry with a NULL name.
 extern hk_hook hk_slot_hooks[];

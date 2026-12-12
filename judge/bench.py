@@ -20,7 +20,7 @@ import numpy as np
 
 from . import cases, cores
 from . import placement as P
-from .spec import DEFAULT_SCALARS, Kernel, Out, element_count, np_dtype
+from .spec import DEFAULT_SCALARS, Kernel, Out, Scratch, element_count, np_dtype
 
 # Array sizes timed by default: from data that fits in the fastest cache to
 # data far larger than any cache.
@@ -201,7 +201,8 @@ def numpy_pools(k: Kernel, sizes: list[int]) -> dict[str, dict[int, int]]:
     """
     if not k.numpy_branches:
         return {}
-    return {timing_label(dist, scalars): {n: numpy_pool_size(k, n, scalars) for n in sizes if n >= k.min_n}
+    return {timing_label(dist, scalars): {n: numpy_pool_size(k, n, scalars) for n in sizes
+                                          if n >= k.min_n and (k.valid_n is None or k.valid_n(n))}
             for dist, scalars in k.timed_tables(DEFAULT_DISTRIBUTION)}
 
 
@@ -230,7 +231,13 @@ def _inputs(k: Kernel, dist: str, n: int, seed: int,
     if make is not None:
         rng = np.random.default_rng([seed, n, cases._crc(dist)])
         made = make(rng, n)
-        return {a.name: np.ascontiguousarray(made[a.name], np_dtype(a.dtype)) for a in k.ins}
+        result = {}
+        for a in k.ins:
+            if getattr(a, "fixed", None) is not None and a.name not in made:
+                result[a.name] = np.ascontiguousarray(a.fixed(n, scalars), np_dtype(a.dtype))
+            else:
+                result[a.name] = np.ascontiguousarray(made[a.name], np_dtype(a.dtype))
+        return result
     classes = classes or {}
     return {a.name: cases.default_input(a, n, seed, scalars, classes.get(a.name, cases.RANDOM)) for a in k.ins}
 
@@ -362,7 +369,7 @@ def _placed_outputs(k: Kernel, pool: list[dict[str, np.ndarray]], n: int,
         For each pool entry, its uninitialised output arrays by argument name.
         Empty dictionaries for a kernel without an Out buffer.
     """
-    out_args = [a for a in k.outs if isinstance(a, Out)]
+    out_args = [a for a in k.buffers if isinstance(a, (Out, Scratch))]
     shapes = [(element_count(a, n, scalars=scalars), np_dtype(a.dtype)) for a in out_args]
     calls = [[entry[a.name] for a in k.ins] for entry in pool]
     return [{a.name: array for a, array in zip(out_args, made)}
@@ -413,11 +420,11 @@ def _timing_setup(k: Kernel, harness: Harness, contenders: dict[str, int | None]
     # timing for operations that give the same result when applied twice.
     pointer_arrays = []
     for a in harness.pointer_args:
-        source = outs if isinstance(a, Out) else pool
+        source = outs if isinstance(a, (Out, Scratch)) else pool
         addresses = [entry[a.name].ctypes.data for entry in source]
         pointer_arrays.append((ctypes.c_void_p * npool)(*addresses))
     oracle_scalars = k.oracle_scalars(scalars)
-    numpy_args = [(*(entry[a.name] for a in k.ins), *oracle_scalars) for entry in numpy_pool]
+    numpy_args = [(*(entry[a.name] for a in k.oracle_ins), *oracle_scalars) for entry in numpy_pool]
     nargs = len(numpy_args)
 
     def native(fn: int) -> Callable[[int], int]:
@@ -472,7 +479,7 @@ def measure(k: Kernel, harness: Harness, contenders: dict[str, int | None],
         label = timing_label(dist, scalars)
         data[label] = {}
         for n in sizes:
-            if n < k.min_n:
+            if n < k.min_n or (k.valid_n is not None and not k.valid_n(n)):
                 continue
             setup = _timing_setup(k, harness, contenders, dist, n, scalars)
             data[label][n] = _sample(setup.runners, samples, min_samples)
@@ -527,7 +534,7 @@ def measure_close(k: Kernel, harness: Harness, subject: str, contenders: dict[st
     label = timing_label(dist, DEFAULT_SCALARS)
     data: Measurements = {label: {}}
     for n in sizes:
-        if n < k.min_n or _pool_size(k.largest_buffer(n)) > 1:
+        if n < k.min_n or (k.valid_n is not None and not k.valid_n(n)) or _pool_size(k.largest_buffer(n)) > 1:
             continue
         close = _timing_setup(k, harness, contenders, dist, n, placement=P.CLOSE)
         apart = _timing_setup(k, harness, {subject: contenders[subject]}, dist, n)

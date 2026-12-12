@@ -39,10 +39,10 @@ from .check import KERNEL, LINT, NAIVE, Built, CheckResult, build_all, check
 from .draws import float_range, log_uniform_int
 from .render import render
 from .spec import (DEFAULT_SCALARS, EDGES_CLASS, FLOAT_DTYPES, NAN_NEGATIVE, NAN_PATTERNS, NAN_SIGNALLING,
-                   USED_RETURN, Declines, In, InOut, Kernel, Out, Scalar, ScalarSet, Size, Times, drawn_class,
-                   element_count, load_spec, np_dtype, parse_drawn_set)
+                   TOLERANCE_REL_L2, TOLERANCE_ULP, USED_RETURN, Declines, In, InOut, Kernel, Out, Scalar, ScalarSet,
+                   Scratch, Size, Times, drawn_class, element_count, load_spec, np_dtype, parse_drawn_set)
 from .stack import parse_disassembly, parse_listing, stack_issues
-from .worker import CALLING_CONVENTION, MEMORY_SAFETY, WRONG_RESULT
+from .worker import CALLING_CONVENTION, MEMORY_SAFETY, WRONG_RESULT, _matches_rel_l2
 
 log = logging.getLogger(__name__)
 
@@ -1702,6 +1702,116 @@ def _numpy_pool_list(shared: Built | None = None) -> list[Outcome]:
     return list(_numpy_pool_outcomes(shared))
 
 
+def _complex_fft_outcomes() -> list[Outcome]:
+    """Check the complex dtype, Scratch, fixed input, valid_n and relative-L2 tolerance support.
+
+    Returns:
+        One Outcome per check: spec validation, complex cases/fixed table
+        generation, valid_n filtering, and relative-L2 comparison edge cases.
+    """
+    outcomes: list[Outcome] = []
+
+    def is_pow2(n: int) -> bool:
+        """Return True when n is a power of two."""
+        return n >= 1 and (n & (n - 1)) == 0
+
+    def twiddles(n: int, _scalars: dict) -> np.ndarray:
+        """Build a dummy unit-circle complex128 table of length n."""
+        return np.ones(n, dtype=np.complex128)
+
+    spec = Kernel(
+        name="selftest_fft_c128",
+        returns="usize",
+        args=[
+            In("x", "c128"),
+            In("tw", "c128", fixed=twiddles),
+            Out("out", "c128"),
+            Scratch("scratch", "c128"),
+            Size("n"),
+        ],
+        oracle=lambda x: np.fft.fft(x),
+        mode={TOLERANCE_REL_L2: lambda n: 16.0 * np.finfo(np.float64).eps * max(1.0, float(np.log2(max(n, 2))))},
+        min_n=1,
+        check_max_n=1024,
+        valid_n=is_pow2,
+    )
+    valid_ok = (
+        len(spec.oracle_ins) == 1
+        and spec.oracle_ins[0].name == "x"
+        and len(spec.scratches) == 1
+        and spec.scratches[0].name == "scratch"
+        and len(spec.buffers) == 4
+    )
+    outcomes.append(Outcome("complex FFT spec (c128, Scratch, fixed, valid_n, rel_l2)", valid_ok,
+                            "accepted" if valid_ok else "unexpected spec properties"))
+
+    # Invalid combinations must be rejected.
+    bad_cases = [
+        ("both ulp and rel_l2", lambda: Kernel(
+            name="bad1", returns="void", args=[In("x", "c128"), Out("out", "c128"), Size("n")],
+            oracle=lambda x: x, mode={TOLERANCE_ULP: 1, TOLERANCE_REL_L2: 1e-12})),
+        ("fixed with prepare", lambda: Kernel(
+            name="bad2", returns="void",
+            args=[In("x", "c128", fixed=twiddles, prepare=lambda a: a), Out("out", "c128"), Size("n")],
+            oracle=lambda x: x)),
+        ("complex return type", lambda: Kernel(
+            name="bad3", returns="c128", args=[In("x", "c128"), Size("n")], oracle=lambda x: x[0])),
+        ("non-positive rel_l2", lambda: Kernel(
+            name="bad4", returns="void", args=[In("x", "c128"), Out("out", "c128"), Size("n")],
+            oracle=lambda x: x, mode={TOLERANCE_REL_L2: 0.0})),
+    ]
+    rejected_all = True
+    failed_label = ""
+    for label, make_bad in bad_cases:
+        try:
+            make_bad()
+            rejected_all = False
+            failed_label = label
+            break
+        except ValueError:
+            pass
+    outcomes.append(Outcome("complex FFT spec validation rejects invalid configs", rejected_all,
+                            "all 4 invalid specs rejected" if rejected_all else f"accepted {failed_label}"))
+
+    # Fixed cases respect valid_n and build fixed tables without sweeping them.
+    seen_ns = {c.n for c in fixed_cases(spec)}
+    expected_ns = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024}
+    first_case = next(fixed_cases(spec))
+    built = build_inputs(spec, first_case)
+    cases_ok = (
+        seen_ns == expected_ns
+        and len(first_case.picks) == 1
+        and first_case.picks[0][0] == "x"
+        and "tw" in built
+        and built["tw"].dtype == np.complex128
+        and len(built["tw"]) == first_case.n
+    )
+    outcomes.append(Outcome("complex FFT cases (valid_n and fixed input)", cases_ok,
+                            f"{len(seen_ns)} power-of-two sizes, fixed table built" if cases_ok
+                            else f"got sizes {sorted(seen_ns)}"))
+
+    # Relative L2 norm matching: near-zero cancellation, huge/tiny scaling, single corrupted bin, all-zero, non-finite.
+    ref = np.array([1024.0 + 0j, 0.0 + 0j, 0.0 + 0j, 0.0 + 0j], dtype=np.complex128)
+    near_zero_ok = _matches_rel_l2(ref + np.array([0.0, 1e-13, -1e-13j, 0.0]), ref, 1e-12)[0]
+    corrupt_bin_caught = not _matches_rel_l2(ref + np.array([0.0, 1e-6, 0.0, 0.0]), ref, 1e-12)[0]
+    huge = ref * 1e180
+    huge_ok = _matches_rel_l2(huge * (1.0 + 1e-14), huge, 1e-12)[0]
+    tiny = ref * 1e-305
+    tiny_ok = _matches_rel_l2(tiny * (1.0 + 1e-14), tiny, 1e-12)[0]
+    zeros = np.zeros(4, dtype=np.complex128)
+    zeros_ok = _matches_rel_l2(zeros, zeros, 1e-12)[0] and not _matches_rel_l2(zeros + 1e-300, zeros, 1e-12)[0]
+    nf_ref = np.array([np.nan + 0j, 1.0 + 0j], dtype=np.complex128)
+    nf_ok = (
+        _matches_rel_l2(np.array([np.nan + 0j, 1.0 + 1e-15j]), nf_ref, 1e-12)[0]
+        and not _matches_rel_l2(np.array([0.0 + 0j, 1.0 + 0j]), nf_ref, 1e-12)[0]
+    )
+    rel_ok = near_zero_ok and corrupt_bin_caught and huge_ok and tiny_ok and zeros_ok and nf_ok
+    outcomes.append(Outcome("relative L2 tolerance check", rel_ok,
+                            "handles near-zero bins, huge/subnormal scaling, zeros, and non-finite"
+                            if rel_ok else "mismatch in _matches_rel_l2"))
+    return outcomes
+
+
 def _outcomes(speed: bool) -> list[Outcome]:
     """Run every selftest step and return the outcomes, in the order they are reported.
 
@@ -1734,7 +1844,8 @@ def _outcomes(speed: bool) -> list[Outcome]:
                    *_nan_pattern_outcomes(), *_dirty_bool_outcomes(), *_decline_alias_format_outcomes(),
                    *_edges_outcomes(), *_draw_format_outcomes(),
                    *_large_classes_outcomes(), *_timed_classes_outcomes(), *_set_distributions_outcomes(),
-                   *_stack_outcomes(), *_listing_outcomes(), *_load_and_rounds_outcomes()]
+                   *_stack_outcomes(), *_listing_outcomes(), *_load_and_rounds_outcomes(),
+                   *_complex_fft_outcomes()]
         for future in as_completed(correct_futures):
             name = correct_futures[future]
             outcome, shared = future.result()
