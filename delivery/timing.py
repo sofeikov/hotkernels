@@ -983,6 +983,10 @@ FFT_SMOOTH_INEXACT_C128 = "fft_smooth_inexact_c128" if HAS_FFT_INEXACT else None
 FFT_INEXACT_C64 = "fft_inexact_c64" if HAS_FFT_INEXACT else None
 RFFT_INEXACT_F32 = "rfft_inexact_f32" if HAS_FFT_INEXACT else None
 FFT_COLS_WIDTH = 8
+# Row counts timed for cross-column `np.fft.fft(m, axis=0)`: at 131,072 rows by
+# 8 columns the matrix holds 1,048,576 elements and stays within
+# `HK_FFT_COLS_MAX_ROWS` (262,144).
+FFT_COLS_SIZES = (16, 4096, 131072)
 FFT_SMOOTH_SIZES = (60, 1000, 15000, 240000)
 
 
@@ -1176,7 +1180,7 @@ TAKEN: tuple[Timed, ...] = (
     Timed("cbrt", "np.cbrt(x)", "float64", partial(_floats, np.float64), np.cbrt, CBRT_INEXACT_F64, inexact=True),
     Timed("fft", "np.fft.fft(x)", "complex128", _complex128, np.fft.fft, FFT_INEXACT_C128, inexact=True),
     Timed("fft", "np.fft.fft(m, axis=0)", f"complex128, {FFT_COLS_WIDTH} columns", _fft_cols_c128,
-          lambda m: np.fft.fft(m, axis=0), FFT_COLS_INEXACT_C128, inexact=True),
+          lambda m: np.fft.fft(m, axis=0), FFT_COLS_INEXACT_C128, sizes=FFT_COLS_SIZES, inexact=True),
     Timed("fft", "np.fft.fft(x)", "complex128, smooth 2-3-5", _complex128, np.fft.fft,
           FFT_SMOOTH_INEXACT_C128, sizes=FFT_SMOOTH_SIZES, inexact=True),
     Timed("fft", "np.fft.fft(x)", "complex64", _complex64, np.fft.fft, FFT_INEXACT_C64, inexact=True),

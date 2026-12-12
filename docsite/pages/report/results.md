@@ -12,44 +12,44 @@ These are the figures that matter to someone running NumPy code: one Python stat
 
 | Statement | Elements | 16 elements | 1,048,576 elements |
 |---|---|---|---|
-| `np.argmax(x)` | float32 | 15.3x | 8.90x |
-| `x.argmax()` | float32 | 3.94x | 8.88x |
-| `np.clip(x, -0.5, 0.5)` | float32 | 10.4x | 7.98x |
-| `np.clip(x, -0.5, 0.5)` | float64 | 8.79x | 3.18x |
-| `x[mask]`, half selected | float32 | 2.28x | 30.0x |
-| `x[mask]`, half selected | float64 | 2.32x | 15.8x |
-| `x[mask] = 0.0`, half selected | float64 | 5.76x | 20.3x |
-| `np.nonzero(mask)`, few selected | bool | 1.24x | 13.5x |
-| `np.nonzero(m)`, rows of 22, few True | bool | 1.36x | 27.1x |
-| `np.cumsum(x)` | int64 | 1.89x | 12.3x |
-| `x.astype(np.float32)` | uint8 | 1.71x | 5.02x |
-| `np.sum(x)` | uint8 | 32.5x | 14.9x |
-| `np.count_nonzero(x)` | float64 | 3.47x | 3.56x |
-| `np.histogram(x, 50, (-3.0, 3.0))` | float64 | 6.88x | 9.35x |
-| `np.bincount(x)` | uint8 | 2.18x | 6.74x |
-| `np.isin(x, eight_values)` | int64 | 63.4x | 18.1x |
-| `np.searchsorted(a, v)` | float64 | 1.49x | 8.14x |
-| `np.searchsorted(a, v, side='right')` | float64 | 1.41x | 8.79x |
-| `np.digitize(x, bins)`, 1,000 bin edges | float64 | 1.12x | 26.9x |
-| `np.interp(x, xp, fp)` | float64 | 4.61x | 22.8x |
-| `np.cumsum(mask)`, half True | bool | 2.73x | 17.5x |
-| `np.maximum.accumulate(x)` | int64 | 2.39x | 14.2x |
-| `np.fmax.accumulate(x)` | float64 | 2.38x | 12.9x |
-| `np.fmax.reduceat(x, starts)`, runs of 16, 5% NaN | float64 | 2.77x | 3.06x |
-| `m.any(axis=1)`, rows of 22 | bool | 4.78x | 24.1x |
-| `np.bincount(x)`, codes 0 to 63 | int16 | 3.85x | 9.39x |
-| `np.bincount(x)`, codes 0 to 63 | int64 | 2.29x | 4.23x |
-| `np.where(c, a, b)`, half true | float64 | 3.89x | 1.54x |
+| `np.argmax(x)` | float32 | 17.3x | 8.96x |
+| `x.argmax()` | float32 | 4.02x | 8.97x |
+| `np.clip(x, -0.5, 0.5)` | float32 | 10.7x | 7.62x |
+| `np.clip(x, -0.5, 0.5)` | float64 | 9.27x | 3.93x |
+| `x[mask]`, half selected | float32 | 2.33x | 38.2x |
+| `x[mask]`, half selected | float64 | 2.38x | 21.6x |
+| `x[mask] = 0.0`, half selected | float64 | 6.75x | 22.1x |
+| `np.nonzero(mask)`, few selected | bool | 1.25x | 16.2x |
+| `np.nonzero(m)`, rows of 22, few True | bool | 1.34x | 29.6x |
+| `np.cumsum(x)` | int64 | 2.09x | 12.2x |
+| `x.astype(np.float32)` | uint8 | 1.75x | 4.91x |
+| `np.sum(x)` | uint8 | 41.9x | 13.2x |
+| `np.count_nonzero(x)` | float64 | 4.04x | 2.72x |
+| `np.histogram(x, 50, (-3.0, 3.0))` | float64 | 7.02x | 9.42x |
+| `np.bincount(x)` | uint8 | 2.20x | 6.70x |
+| `np.isin(x, eight_values)` | int64 | 64.9x | 19.0x |
+| `np.searchsorted(a, v)` | float64 | 2.20x | 7.49x |
+| `np.searchsorted(a, v, side='right')` | float64 | 2.17x | 7.79x |
+| `np.digitize(x, bins)`, 1,000 bin edges | float64 | 1.77x | 26.5x |
+| `np.interp(x, xp, fp)` | float64 | 6.05x | 29.4x |
+| `np.cumsum(mask)`, half True | bool | 3.09x | 17.7x |
+| `np.maximum.accumulate(x)` | int64 | 2.42x | 14.1x |
+| `np.fmax.accumulate(x)` | float64 | 2.25x | 12.7x |
+| `np.fmax.reduceat(x, starts)`, runs of 16, 5% NaN | float64 | 2.92x | 3.44x |
+| `m.any(axis=1)`, rows of 22 | bool | 5.49x | 38.0x |
+| `np.bincount(x)`, codes 0 to 63 | int16 | 3.96x | 9.33x |
+| `np.bincount(x)`, codes 0 to 63 | int64 | 2.35x | 4.19x |
+| `np.where(c, a, b)`, half true | float64 | 4.40x | 1.53x |
 
-The search and `np.interp` rows are timed with as many needles as elements, and `np.digitize` with 1,000 bin edges. The run started at a load average of 1.1, on a machine that also runs other work.
+The search and `np.interp` rows are timed with as many needles as elements, and `np.digitize` with 1,000 bin edges. The run started at a load average of 2.7, on a machine that also runs other work.
 
-Read the two columns as two different stories. At a million elements the number is the kernel. At 16 elements it is mostly NumPy's own call path being skipped: `np.sum` on 16 bytes is 33x faster because a 1.2 µs wrapper was replaced by a 37 ns call, not because of how the bytes are added, and `np.clip` is 11x faster because the kernel is called before NumPy's wrapper and ufunc machinery run.
+Read the two columns as two different stories. At a million elements the number is the kernel. At 16 elements it is mostly NumPy's own call path being skipped: `np.sum` on 16 bytes is 42x faster because a 1.25 µs wrapper was replaced by a 30 ns call, not because of how the bytes are added, and `np.clip` is 11x faster because the kernel is called before NumPy's wrapper and ufunc machinery run.
 
 **A whole program.** `examples/workload.py` in the repository is an ordinary NumPy script, written with no knowledge of hotkernels: it cleans a signal, summarises an 8-bit image and looks up some ids, using eleven of these operations on two million elements. It runs in **45 ms on plain NumPy and 8.4 ms with the one line added**, and every result is identical bit for bit.
 
 **Whole programs.** The repository's README times nineteen programs on an Apple M1 Pro and an Apple M4 Max, some written in the repository and the others libraries called as a user calls them or published benchmarks, on plain NumPy and with `install()`: they gain from 1.00x to 6.00x, by how much of their time is in calls a kernel takes. Where the rest of their time goes, program by program, is in [docs/applications-findings.md](https://github.com/sofeikov/hotkernels/blob/main/docs/applications-findings.md) and [docs/applications-second-findings.md](https://github.com/sofeikov/hotkernels/blob/main/docs/applications-second-findings.md). With the lazy layer's fusion on top, in the prototype, twenty-six programs at their large size on the M1 Pro run 0.98x to 5.14x of plain NumPy fused with `install()` in effect, where `install()` alone gives 0.97x to 5.28x: fusion's own gain is on expressions on large arrays, the cavity flow 2.80x where `install()` alone gives 1.00x. Every program, both ways and on both architectures, is in [what fusion gained]([[ root ]]report/fusion-results/).
 
-**The cost of being there.** A call that reaches a hook and is not served costs 0.3 to 1.5 ns more than on plain NumPy: `x[3]` takes 66.7 ns on plain NumPy and 66.6 ns with hotkernels. Hooks that read keyword arguments cost a little more, and on calls that cost more: `np.clip(x, -0.5, None)`, which no kernel serves, goes from 1.02 µs to 1.04 µs.
+**The cost of being there.** A call that reaches a hook and is not served costs 0.3 to 1.5 ns more than on plain NumPy: `x[3]` takes 52.6 ns on plain NumPy and 53.0 ns with hotkernels. Hooks that read keyword arguments cost a little more, or less where they skip NumPy's wrapper early: `np.clip(x, -0.5, None)`, which no kernel serves, goes from 1.12 µs to 844 ns at 16 elements and from 389 µs to 390 µs at a million.
 
 ## What the kernels do: timings as native functions
 

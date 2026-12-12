@@ -13,6 +13,16 @@ typedef double any_f64 __attribute__((aligned(1)));
 // every element that is not NaN, and for a NaN bound it returns NaN; this loop does
 // neither, so a caller must not pass such bounds.
 void clip_f64(const double *x, double *out, size_t n, double lo, double hi) {
+    // Separate the exact in-place case so clang can vectorize `out == x`
+    // without tripping its runtime overlap guard (`out - x > 127`).
+    if (x == out) {
+        any_f64 *ys = (any_f64 *)out;
+        for (size_t i = 0; i < n; i++) {
+            double v = ys[i];
+            ys[i] = v < lo ? lo : (v > hi ? hi : v);
+        }
+        return;
+    }
     const any_f64 *xs = (const any_f64 *)x;
     any_f64 *ys = (any_f64 *)out;
     for (size_t i = 0; i < n; i++) {

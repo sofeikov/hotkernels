@@ -25,7 +25,7 @@ Which calls are served, on which element types and under what conditions, is in 
 ## At a glance
 
 - **`install()` on whole programs, unmodified: 1.00x to 6.00x on nineteen,** the 6.00x this repository's example at its small size on an Apple M4 Max. empyrical's risk statistics on 6 series of 50,400 daily returns run 3.93x faster and scikit-learn's classifier metrics on a million predictions 3.48x on an Apple M1 Pro; a pandas filter is 5.76x on an Apple M4 Max. Ten of the nineteen gain under 1.15x. See [Whole programs](#whole-programs).
-- **`install()` on single calls is faster still.** `x[mask]` on 1,048,576 float32 elements, half selected, is 30.0x faster from Python on the M1 Pro and 18.2x on an Intel Core i5-14600KF. See [NumPy calls from Python](#numpy-calls-from-python).
+- **`install()` on single calls is faster still.** `x[mask]` on 1,048,576 float32 elements, half selected, is 38.2x faster from Python on the M1 Pro and 25.6x on an Intel Core i5-14600KF. See [NumPy calls from Python](#numpy-calls-from-python).
 - **`install()` with fusion, against plain NumPy, on programs that are expressions on large arrays:** a lid-driven cavity flow on a grid of 401 × 401 is 2.80x faster on the M1 Pro and 3.09x on the i5-14600KF, a weather model's horizontal diffusion on 256 × 256 × 160 points 2.34x and 2.31x, an ocean model's equation of state on 204 × 204 × 26 points 1.68x and 1.69x. `install()` alone gives these three 0.97x to 1.06x. perlin-numpy's fractal noise on an image of 2,048 × 2,048 is 1.96x and 2.04x, where `install()` alone gives it 1.00x on the i5-14600KF. See [Whole programs, fused](#whole-programs-fused-prototype).
 - **Fusion adds nothing where `install()` already serves the calls.** The pandas filter on 30 million elements is 5.14x both ways on the M1 Pro, and scikit-learn's metrics are 3.56x with `install()` and 3.50x with fusion on top, timed together by the fusion tool (3.48x for `install()` in the run of the bullet above).
 - **It loses on small arrays,** where each call it makes at once costs more than NumPy's own. A decision by `np.argmin` on 81,920 samples is 1.65x with `install()` and 1.20x with fusion on the M1 Pro; Karpathy's character RNN is 0.98x of plain NumPy there and 0.97x on the i5-14600KF.
@@ -116,42 +116,42 @@ One Python statement, timed from call to result on plain NumPy and after `hotker
 
 | Statement | Elements | M1 Pro: 16 | M1 Pro: 1,048,576 | M4 Max: 1,048,576 | i5-14600KF: 16 | i5-14600KF: 1,048,576 |
 |---|---|---|---|---|---|---|
-| `np.argmax(x)` | float32 | 15.3x | 8.90x | 9.38x | 15.1x | 1.31x |
-| `x.argmax()` | float32 | 3.94x | 8.88x | 9.48x | 3.80x | 1.26x |
-| `np.clip(x, -0.5, 0.5)` | float32 | 10.4x | 7.98x | 5.39x | 7.84x | 1.04x |
-| `np.clip(x, -0.5, 0.5)` | float64 | 8.79x | 3.18x | 2.55x | 6.84x | 1.06x |
-| `x[mask]`, half selected | float32 | 2.28x | 30.0x | 28.6x | 2.47x | 18.2x |
-| `x[mask]`, half selected | float64 | 2.32x | 15.8x | 16.6x | 2.43x | 9.97x |
-| `x[mask] = 0.0`, half selected | float64 | 5.76x | 20.3x | 21.9x | 7.20x | 17.7x |
-| `np.nonzero(mask)`, few selected | bool | 1.24x | 13.5x | 13.1x | 1.23x | 12.4x |
-| `np.nonzero(m)`, rows of 22, few True | bool | 1.36x | 27.1x | — | 1.50x | 23.8x |
-| `np.cumsum(x)` | int64 | 1.89x | 12.3x | 11.2x | 1.99x | 5.39x |
-| `x.astype(np.float32)` | uint8 | 1.71x | 5.02x | 5.89x | 1.90x | 1.04x |
-| `np.sum(x)` | uint8 | 32.5x | 14.9x | 14.7x | 34.9x | 49.9x |
-| `np.count_nonzero(x)` | float64 | 3.47x | 3.56x | 3.34x | 2.94x | 4.24x |
-| `np.histogram(x, 50, (-3.0, 3.0))` | float64 | 6.88x | 9.35x | 8.77x | 6.66x | 8.27x |
-| `np.bincount(x)` | uint8 | 2.18x | 6.74x | 6.94x | 2.85x | 4.13x |
-| `np.isin(x, eight_values)` | int64 | 63.4x | 18.1x | 15.9x | 68.0x | 22.9x |
-| `np.searchsorted(a, v)` | float64 | 1.49x | 8.14x | 8.05x | 1.49x | 3.65x |
-| `np.searchsorted(a, v, side='right')` | float64 | 1.41x | 8.79x | 7.93x | 1.44x | 3.66x |
-| `np.digitize(x, bins)`, 1,000 bin edges | float64 | 1.12x | 26.9x | 28.0x | 1.15x | 4.51x |
-| `np.interp(x, xp, fp)` | float64 | 4.61x | 22.8x | 15.8x | 3.67x | 5.43x |
-| `np.cumsum(mask)`, half True | bool | 2.73x | 17.5x | — | 3.01x | 9.14x |
-| `np.maximum.accumulate(x)` | int64 | 2.39x | 14.2x | — | 2.55x | 5.96x |
-| `np.fmax.accumulate(x)` | float64 | 2.38x | 12.9x | — | 2.63x | 4.75x |
-| `np.fmax.reduceat(x, starts)`, runs of 16, 5% NaN | float64 | 2.77x | 3.06x | — | 2.53x | 11.6x |
-| `m.any(axis=1)`, rows of 22 | bool | 4.78x | 24.1x | — | 5.12x | 42.0x |
-| `np.bincount(x)`, codes 0 to 63 | int16 | 3.85x | 9.39x | — | 3.92x | 4.82x |
-| `np.bincount(x)`, codes 0 to 63 | int64 | 2.29x | 4.23x | — | 2.34x | 1.96x |
-| `np.where(c, a, b)`, half true | float64 | 3.89x | 1.54x | — | 4.37x | 5.41x |
+| `np.argmax(x)` | float32 | 17.3x | 8.96x | 9.38x | 16.1x | 1.37x |
+| `x.argmax()` | float32 | 4.02x | 8.97x | 9.48x | 3.89x | 1.41x |
+| `np.clip(x, -0.5, 0.5)` | float32 | 10.7x | 7.62x | 5.39x | 8.09x | 1.05x |
+| `np.clip(x, -0.5, 0.5)` | float64 | 9.27x | 3.93x | 2.55x | 6.48x | 1.04x |
+| `x[mask]`, half selected | float32 | 2.33x | 38.2x | 28.6x | 2.68x | 25.6x |
+| `x[mask]`, half selected | float64 | 2.38x | 21.6x | 16.6x | 2.65x | 15.5x |
+| `x[mask] = 0.0`, half selected | float64 | 6.75x | 22.1x | 21.9x | 8.37x | 18.2x |
+| `np.nonzero(mask)`, few selected | bool | 1.25x | 16.2x | 13.1x | 1.23x | 16.0x |
+| `np.nonzero(m)`, rows of 22, few True | bool | 1.34x | 29.6x | — | 1.51x | 29.2x |
+| `np.cumsum(x)` | int64 | 2.09x | 12.2x | 11.2x | 2.08x | 4.87x |
+| `x.astype(np.float32)` | uint8 | 1.75x | 4.91x | 5.89x | 2.02x | 1.03x |
+| `np.sum(x)` | uint8 | 41.9x | 13.2x | 14.7x | 37.3x | 52.0x |
+| `np.count_nonzero(x)` | float64 | 4.04x | 2.72x | 3.34x | 3.39x | 3.52x |
+| `np.histogram(x, 50, (-3.0, 3.0))` | float64 | 7.02x | 9.42x | 8.77x | 6.71x | 8.73x |
+| `np.bincount(x)` | uint8 | 2.20x | 6.70x | 6.94x | 3.13x | 3.60x |
+| `np.isin(x, eight_values)` | int64 | 64.9x | 19.0x | 15.9x | 68.7x | 20.7x |
+| `np.searchsorted(a, v)` | float64 | 2.20x | 7.49x | 8.05x | 2.15x | 4.91x |
+| `np.searchsorted(a, v, side='right')` | float64 | 2.17x | 7.79x | 7.93x | 2.03x | 4.74x |
+| `np.digitize(x, bins)`, 1,000 bin edges | float64 | 1.77x | 26.5x | 28.0x | 1.64x | 25.0x |
+| `np.interp(x, xp, fp)` | float64 | 6.05x | 29.4x | 15.8x | 5.74x | 6.94x |
+| `np.cumsum(mask)`, half True | bool | 3.09x | 17.7x | — | 3.18x | 9.63x |
+| `np.maximum.accumulate(x)` | int64 | 2.42x | 14.1x | — | 2.56x | 5.96x |
+| `np.fmax.accumulate(x)` | float64 | 2.25x | 12.7x | — | 2.77x | 4.11x |
+| `np.fmax.reduceat(x, starts)`, runs of 16, 5% NaN | float64 | 2.92x | 3.44x | — | 2.69x | 18.6x |
+| `m.any(axis=1)`, rows of 22 | bool | 5.49x | 38.0x | — | 5.37x | 65.7x |
+| `np.bincount(x)`, codes 0 to 63 | int16 | 3.96x | 9.33x | — | 4.17x | 4.87x |
+| `np.bincount(x)`, codes 0 to 63 | int64 | 2.35x | 4.19x | — | 2.39x | 1.83x |
+| `np.where(c, a, b)`, half true | float64 | 4.40x | 1.53x | — | 4.67x | 5.08x |
 
-Apple M1 Pro, Apple M4 Max and Intel Core i5-14600KF, NumPy 2.5.5 on each. `uv run delivery time --record`, at load averages of 1.13, 2.02 and 0.74; on the Intel machine the timing thread is pinned to a performance core, and the run is of `v0.4.0` with no other timing running. On the i5-14600KF `np.argmax` and `np.argmin` at 1,048,576 elements vary from run to run: hotkernels takes 45 µs in some runs and up to 66 µs in others, while NumPy stays at 84 to 86 µs, so the same statement is 1.25x to 1.31x in the recorded run and 1.8x to 1.9x in three runs of `uv run delivery time --only argmax` just after it. A dash is a statement not in that machine's recorded run. Every statement at 16, 4,096 and 1,048,576 elements, with its times, is in [delivery/results/apple-m1-pro.md](delivery/results/apple-m1-pro.md), [apple-m4-max.md](delivery/results/apple-m4-max.md) and [intel-r-core-tm-i5-14600kf.md](delivery/results/intel-r-core-tm-i5-14600kf.md).
+Apple M1 Pro, Apple M4 Max and Intel Core i5-14600KF, NumPy 2.5.5 on each. `uv run delivery time --record`, at load averages of 2.7, 2.02 and 2.08; on the Intel machine the timing thread is pinned to a performance core and the package is built with `clang`, as the Linux wheels are, at revision `23c16ed` with the M1 Pro (the M4 Max run is earlier). A dash is a statement not in that machine's recorded run. Every statement at 16, 4,096 and 1,048,576 elements, with its times, is in [delivery/results/apple-m1-pro.md](delivery/results/apple-m1-pro.md), [apple-m4-max.md](delivery/results/apple-m4-max.md) and [intel-r-core-tm-i5-14600kf.md](delivery/results/intel-r-core-tm-i5-14600kf.md).
 
-- **At 16 elements most of the gain is NumPy's own call path being skipped, not the kernel.** `np.clip(x, -0.5, 0.5)` on 16 elements takes 1.5 µs on plain NumPy on the M1 Pro, nearly all of it NumPy's Python wrapper and ufunc machinery, and about 140 ns with hotkernels, which calls the kernel before any of that runs when the bounds are plain numbers and there is no `out`, or `out` is `x` itself.
-- **NumPy is a different opponent on x86-64.** It has AVX2 loops of its own for `argmax`, `clip` and `astype` there, so at a million elements those gain 1.0x to 1.9x there, far less than on Apple Silicon. `np.clip(x, lo, hi, out=x)` runs directly in place on x86-64 at every size with no copy; on Apple Silicon it clips through a 4 KB stack buffer.
-- **A call no kernel takes costs under a nanosecond more**, or a percent or so where a hook has to read its arguments. On the M1 Pro `x[3]` takes 66.7 ns on plain NumPy and 66.6 ns with hotkernels installed; `np.clip(x, -0.5, None)` takes 1.02 µs and 1.04 µs.
-- **The recorded runs time sorts, searches and selections on one array**, called over and over, where the processor learns the branches of NumPy's sort or search on that array. `delivery time` now times them on a pool of arrays, each call on the next, as a program's data comes: there NumPy's default `np.argsort` of 4,096 float64 is about 1.2x slower and its partition up to 5x slower than on one array, so the rows of `argsort`, `sort`, `lexsort`, `searchsorted`, `interp`, `median`, `quantile`, `percentile` and `unique` above understate hotkernels at 4,096 elements and below until the runs are recorded again ([docs/pool-timing-design.md](docs/pool-timing-design.md)).
-- **`np.searchsorted` and `np.interp` are timed with as many needles as elements**, and `np.digitize` with 1,000 bin edges. With a sorted array of 1,000 elements and a million needles `np.searchsorted` is 27x faster on either side on the M1 Pro and `np.interp` 19x; on the i5-14600KF they are 4.6x, 4.5x on the right side, and 3.7x. On float32 arrays and needles, which NumPy searches as slowly as float64, the M1 Pro is 11x faster than NumPy with a million needles against a million elements and 32x against 1,000, from `delivery time` on a busy machine and not yet in the table above.
+- **At 16 elements most of the gain is NumPy's own call path being skipped, not the kernel.** `np.clip(x, -0.5, 0.5)` on 16 elements takes 1.48 µs on plain NumPy on the M1 Pro, nearly all of it NumPy's Python wrapper and ufunc machinery, and about 139 ns with hotkernels, which calls the kernel before any of that runs when the bounds are plain numbers and there is no `out`, or `out` is `x` itself.
+- **NumPy is a different opponent on x86-64.** It has AVX2 loops of its own for `argmax`, `clip` and `astype` there, so at a million elements those gain 1.0x to 1.4x there, far less than on Apple Silicon. `np.clip(x, lo, hi, out=x)` runs directly in place on x86-64 at every size with no copy; on Apple Silicon it clips through a 4 KB stack buffer.
+- **A call no kernel takes costs under a nanosecond more.** On the M1 Pro `x[3]` takes 52.6 ns on plain NumPy and 53.0 ns with hotkernels installed; `np.clip(x, -0.5, None)` takes 1.12 µs and 844 ns at 16 elements (389 µs and 390 µs at 1,048,576).
+- **The Apple M1 Pro and Intel Core i5-14600KF runs time sorts, searches and selections on a pool of arrays**, each call on the next, as a program's data comes, so the branch predictor cannot learn one array; the earlier Apple M4 Max run still times them on one array, where NumPy's sort and partition look faster than on fresh data ([docs/pool-timing-design.md](docs/pool-timing-design.md)).
+- **`np.searchsorted` and `np.interp` are timed with as many needles as elements**, and `np.digitize` with 1,000 bin edges. With a sorted array of 1,000 elements and a million needles `np.searchsorted` is 27.0x faster (27.1x on the right side) on the M1 Pro and `np.interp` 18.9x; on the i5-14600KF they are 24.5x, 25.0x on the right side, and 16.0x. On float32 arrays and needles, which NumPy searches as slowly as float64, the M1 Pro is 10.9x faster than NumPy with a million needles against a million elements and 32.1x against 1,000 (39.4x against 1,000 on the i5-14600KF).
 - **Checked from Python.** 724,597 calls on ARM64 (including 724,362 exact and 235 additional Phase 2 FFT checks) and 724,744 on x86-64, whose short-array loops take larger arrays, to NumPy and to bottleneck, give the same result, exceptions and warnings with hotkernels as without, and NumPy's own test suite gives the same outcome for each of its 47,234 tests.
 
 ### The kernels as native functions
@@ -224,7 +224,7 @@ Apple M1 Pro and Apple M4 Max with Apple clang 21, Intel Core i5-14600KF on Linu
 
 ### What stands behind the numbers
 
-- **Checked against NumPy, not against a description of it.** Every kernel is compared with NumPy's own output on inputs that include NaN, infinities, signed zeros, ties and denormals. Seventy of the 77 match bit for bit, 58 of them NumPy and 12 the functions of bottleneck they stand in for. The seven inexact kernels (float `cumsum`, which regroups additions, and five clean-room float64 math kernels — `atan2_inexact_f64`, `cos_inexact_f64`, `sin_inexact_f64`, `exp_inexact_f64` and `cbrt_inexact_f64` — within 1 ULP of exact on both architectures) stay within a declared error bound.
+- **Checked against NumPy, not against a description of it.** Every kernel is compared with NumPy's own output on inputs that include NaN, infinities, signed zeros, ties and denormals. Seventy of the 81 match bit for bit, 58 of them NumPy and 12 the functions of bottleneck they stand in for. The eleven inexact kernels (float `cumsum`, which regroups additions, five clean-room float64 math kernels — `atan2_inexact_f64`, `cos_inexact_f64`, `sin_inexact_f64`, `exp_inexact_f64` and `cbrt_inexact_f64` — within 1 ULP of exact on both architectures, and four clean-room FFT kernels — `fft_inexact_c128`, `fft_cols_inexact_c128`, `fft_smooth_inexact_c128` and `fft_inexact_c64` — within relative L2 error `16 * eps * max(1, log2(n))` on both architectures) stay within a declared error bound.
 - **Memory-safe by test.** Each kernel runs with its buffers placed against inaccessible pages, so reading or writing one byte outside them crashes the check.
 - **Assembly only where it wins.** Under principle 4 (`docs/core-design.md`), assembly ships on an architecture only when it beats naive C by at least 1.20x overall (or wins clearly at key large sizes, on a primary distribution, or in close placement). `astype` from `uint8` to `float32` ships as C on ARM64; `bincount_u8`, `count_nonzero_f64`, `maskfill_f32` and `clip_f64` ship as C on x86-64; and the three stable `argsort` kernels ship as C on both architectures.
 
