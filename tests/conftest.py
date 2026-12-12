@@ -11,6 +11,7 @@ runs stops being right without anyone seeing it.
 """
 from __future__ import annotations
 
+import gc
 import importlib
 import subprocess
 from typing import Any, Iterator
@@ -84,6 +85,11 @@ def lazy_core(request: pytest.FixtureRequest) -> Iterator[str | None]:
     graph._logged.clear()
     before, shared = array._core, fuse.SHARE
     fuse.SHARE = bool(request.config.getoption(TWO_READERS))
+    # An earlier test that caught an error on a pending array can leave its nodes alive in a
+    # traceback cycle until GC runs (notably under Python 3.14's incremental GC). Collect only
+    # when pending weakrefs remain so graph-recording tests start from an empty graph.
+    if graph._pending:
+        gc.collect()
     # No array of an earlier test is alive, so no view taken at once is: writes wait wherever they can.
     array.views_stand_alone(False)
     if way == CORE:
