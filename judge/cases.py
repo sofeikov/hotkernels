@@ -20,7 +20,7 @@ import numpy as np
 from .build import ARCH
 from .memory import ARRANGEMENTS, ODD
 from .spec import (DEFAULT_SCALARS, EDGES_CLASS, NAN_NEGATIVE, NAN_PATTERNS, NAN_PAYLOAD, NAN_SIGNALLING, SIZE_N,
-                   In, InOut, Kernel, drawn_class, element_count, np_dtype)
+                   In, InOut, Kernel, Times, drawn_class, element_count, np_dtype)
 
 # --- Which sizes are tested -------------------------------------------------
 
@@ -118,6 +118,7 @@ EDGE_STEPS = 4
 # and large finite scale (below 2^768 decline threshold) for scaling tests.
 COMPLEX_CONST_VALUE = 1.5 - 0.75j
 COMPLEX_LARGE_SCALE = 1e150
+COMPLEX64_LARGE_SCALE = 1e15
 
 RANDOM = "random"
 EXACT_SUM = "exact_sum"
@@ -659,8 +660,9 @@ def _c_denormal(r):
 
 @_value_class("c", "large")
 def _c_large(r):
-    """Large finite complex values scaled to COMPLEX_LARGE_SCALE."""
-    return (r.base * COMPLEX_LARGE_SCALE).astype(r.dt)
+    """Large finite complex values scaled safely below each dtype's decline threshold."""
+    scale = COMPLEX64_LARGE_SCALE if r.dt == np.complex64 else COMPLEX_LARGE_SCALE
+    return (r.base * scale).astype(r.dt)
 
 
 @_value_class("c", "nan_some")
@@ -1073,18 +1075,20 @@ def default_input(arg: In | InOut, n: int, seed: int,
 # --- Enumerating cases ------------------------------------------------------
 
 def sizes(min_n: int, max_n: int | None = None,
-          valid_n: Callable[[int], bool] | None = None) -> list[int]:
-    """Return the element counts to test: every small size, then powers of two with neighbours, and OFF_POWER_SIZES.
+          valid_n: Callable[[int], bool] | None = None,
+          extra_sizes: tuple[int, ...] = ()) -> list[int]:
+    """Return the element counts to test: every small size, then powers of two with neighbours, OFF_POWER_SIZES, and extra_sizes.
 
     Args:
         min_n: Smallest count to include.
         max_n: Largest count to include, or None for no limit.
         valid_n: Optional predicate restricting counts to a kernel's size domain.
+        extra_sizes: Additional counts requested by the spec.
 
     Returns:
         The counts, ascending.
     """
-    out = set(range(min_n, EXHAUSTIVE_MAX_N + 1)) | set(OFF_POWER_SIZES)
+    out = set(range(min_n, EXHAUSTIVE_MAX_N + 1)) | set(OFF_POWER_SIZES) | set(extra_sizes)
     for power in range(MIN_POWER, MAX_POWER + 1):
         out |= {2**power - 1, 2**power, 2**power + 1}
     return sorted(s for s in out if s >= min_n and (max_n is None or s <= max_n)
@@ -1107,7 +1111,8 @@ def is_large_power(n: int) -> bool:
     return n > LARGE_MIN_N and n & (n - 1) == 0
 
 
-def large_turn(n: int, valid_n: Callable[[int], bool] | None = None) -> int:
+def large_turn(n: int, valid_n: Callable[[int], bool] | None = None,
+               extra_sizes: tuple[int, ...] = ()) -> int:
     """Return the turn of a size above LARGE_MIN_N in the rotation of value classes.
 
     Above LARGE_MIN_N each argument keeps few classes, and more of its
@@ -1121,11 +1126,12 @@ def large_turn(n: int, valid_n: Callable[[int], bool] | None = None) -> int:
     Args:
         n: An element count above LARGE_MIN_N.
         valid_n: Optional predicate restricting sizes to the kernel's domain.
+        extra_sizes: Additional counts requested by the spec.
 
     Returns:
         How many sizes of the thinner sweep lie above LARGE_MIN_N and below `n`.
     """
-    return sum(1 for s in sizes(LARGE_MIN_N + 1, n - 1, valid_n)
+    return sum(1 for s in sizes(LARGE_MIN_N + 1, n - 1, valid_n, extra_sizes)
                if valid_n is not None or not is_large_power(s))
 
 
@@ -1235,7 +1241,7 @@ def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: boo
     # once per size, on random data (below).
     arrangements = ARRANGEMENTS if exhaustive else ARRANGEMENTS[:2]
     scalar_values = k.scalar_values(scalars)
-    turn = large_turn(n, k.valid_n) - turn_from if large else 0
+    turn = large_turn(n, k.valid_n, k.extra_sizes) - turn_from if large else 0
     emitted = 0
     for a in ins:
         plain, positional = arg_classes(a)
@@ -1388,8 +1394,8 @@ def fixed_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
     check_timed_classes(k)
     ins = k.oracle_ins
     alias_active = k.alias_active(arch)
-    # A spec's `check_max_n` or `valid_n` can leave the rotation of classes fewer turns.
-    checked = sizes(k.min_n, k.check_max_n, k.valid_n)
+    # A spec's `check_max_n`, `valid_n` or `extra_sizes` can change the sweep's turns.
+    checked = sizes(k.min_n, k.check_max_n, k.valid_n, k.extra_sizes)
     turns = sum(1 for n in checked if n > LARGE_MIN_N and (k.valid_n is not None or not is_large_power(n)))
     for n in checked:
         for set_index, scalars in enumerate([*k.scalar_set_names, *drawn]):
@@ -1427,7 +1433,7 @@ def large_sizes(k: Kernel) -> list[int]:
     """
     if not k.large_checks or k.check_max_n is None:
         return []
-    return [n for n in sizes(k.min_n, valid_n=k.valid_n)
+    return [n for n in sizes(k.min_n, valid_n=k.valid_n, extra_sizes=k.extra_sizes)
             if n > k.check_max_n and (k.valid_n is not None or not is_large_power(n))]
 
 
@@ -1501,7 +1507,7 @@ def large_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
     """
     alias_active = k.alias_active(arch)
     # The rotation of classes starts at the first size above the cap, and has as many turns as sizes there.
-    above = [large_turn(n, k.valid_n) for n in large_sizes(k) if n > LARGE_MIN_N]
+    above = [large_turn(n, k.valid_n, k.extra_sizes) for n in large_sizes(k) if n > LARGE_MIN_N]
     turn_from, turns = min(above, default=0), len(above)
     for n in large_sizes(k):
         for set_index, scalars in enumerate([*k.scalar_set_names, *drawn]):
@@ -1564,8 +1570,9 @@ def check_exact_classes(k: Kernel) -> None:
 
 
 def _sized_by_scalar(k: Kernel) -> bool:
-    """Return whether any input of the kernel takes its length from a Scalar."""
-    return any(isinstance(a.len, str) and a.len != SIZE_N for a in k.ins)
+    """Return whether any input of the kernel takes its length from a Scalar (directly or via Times)."""
+    return any((isinstance(a.len, str) and a.len != SIZE_N) or (isinstance(a.len, Times) and isinstance(a.len.factor, str))
+               for a in k.ins)
 
 
 def fresh_cases(k: Kernel, seed: int, count: int = FRESH_CASE_COUNT,

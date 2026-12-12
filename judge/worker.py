@@ -159,8 +159,8 @@ def _matches_rel_l2(got: np.ndarray, expected: np.ndarray, rtol: float) -> tuple
     # demanding 53 bits of precision from subnormals that have fewer.
     tiny = float(np.finfo(e.dtype).tiny)
     scale = max(max_e, tiny)
-    diff = (g - e) / scale
-    ref = e / scale
+    diff = (g.astype(np.float64) - e.astype(np.float64)) / scale
+    ref = e.astype(np.float64) / scale
     err_norm = float(np.linalg.norm(diff))
     ref_norm = max(float(np.linalg.norm(ref)), float(np.sqrt(e.size)) * (tiny / scale))
     rel = err_norm / ref_norm

@@ -1809,6 +1809,44 @@ def _complex_fft_outcomes() -> list[Outcome]:
     outcomes.append(Outcome("relative L2 tolerance check", rel_ok,
                             "handles near-zero bins, huge/subnormal scaling, zeros, and non-finite"
                             if rel_ok else "mismatch in _matches_rel_l2"))
+
+    # Complex64 (c64), Times(str) for 2D column layouts, callable Scratch capacity, extra_sizes, bench_sizes.
+    c64_spec = Kernel(
+        name="selftest_fft_c64",
+        returns="usize",
+        args=[
+            In("x", "c64", len=Times("cols")),
+            In("tw", "c64", fixed=lambda n, _s: np.ones(n, dtype=np.complex64)),
+            Out("out", "c64", capacity=Times("cols")),
+            Scratch("scratch", "c64", capacity=lambda n, s: n * min(int(s["cols"]), 16)),
+            Size("rows"),
+            Scalar("cols", "usize", 4),
+        ],
+        oracle=lambda x, cols: np.fft.fft(x.reshape(-1, cols), axis=0).ravel(),
+        mode={TOLERANCE_REL_L2: lambda n: 16.0 * np.finfo(np.float32).eps * max(1.0, float(np.log2(max(n, 2))))},
+        min_n=1,
+        check_max_n=128,
+        valid_n=lambda n: n >= 1 and (n % 3 == 0 or is_pow2(n)),
+        extra_sizes=(12, 15, 24),
+        bench_sizes=(12, 16, 24),
+        scalar_sets=[ScalarSet("wide", {"cols": 20})],
+    )
+    c64_ns = {c.n for c in fixed_cases(c64_spec)}
+    c64_case = next(c for c in fixed_cases(c64_spec) if c.n == 12 and c.scalars == "wide")
+    c64_built = build_inputs(c64_spec, c64_case)
+    c64_scalars = c64_spec.scalar_values("wide")
+    c64_scratch_cap = element_count(c64_spec.scratches[0], 12, capacity=True, scalars=c64_scalars)
+    c64_ok = (
+        12 in c64_ns and 15 in c64_ns and 24 in c64_ns
+        and c64_built["x"].dtype == np.complex64
+        and len(c64_built["x"]) == 12 * 20
+        and c64_built["tw"].dtype == np.complex64
+        and len(c64_built["tw"]) == 12
+        and c64_scratch_cap == 12 * 16
+        and c64_spec.bench_sizes == (12, 16, 24)
+    )
+    outcomes.append(Outcome("complex64, Times(scalar), callable Scratch, extra_sizes, bench_sizes",
+                            c64_ok, "accepted and sized 2D/c64 inputs" if c64_ok else "unexpected c64/Times behavior"))
     return outcomes
 
 
