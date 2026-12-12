@@ -1597,6 +1597,44 @@ RECIPE_LIMIT = 4096
 UNPLACED = -1
 # How many arrays each kernel reads, by its place in the table of `_fused`. Filled by `enable`.
 LIBRARY_VECTORS: dict[int, int] = {}
+# Which floating-point exceptions each kernel can raise, by its place in the table of `_fused`. Filled by `enable`.
+LIBRARY_RAISES: dict[int, int] = {}
+# Kernel indices whose assembled ARM64 source uses non-temporal loads (`ldnp`). On Apple Silicon, reading an
+# aliased operand with `ldnp` and immediately storing to the same cache line stalls ~10x, so whole-array
+# in-place overwrites and dead-operand lending are skipped for groups containing these kernels.
+LIBRARY_NON_TEMPORAL: set[int] = set()
+# Whether to use block-guarded L1 scratch + memcpy for whole-array in-place writes and dead-operand lending when
+# a raisable exception is watched under `'warn'`. On Linux (glibc), avoiding `np.empty()` saves `mmap` page faults
+# and wins across programs; on macOS, the allocator already reuses warm freed pages so the L1 `memcpy` adds
+# ~15% overhead unless a second DRAM pass (`Result.STORE` / `assign_rows`) is eliminated.
+GUARD_WHOLE = sys.platform != "darwin"
+# Floating-point exceptions each operation of a pattern can raise, by the names `_EXCEPTIONS` maps.
+# Pure sign/bit manipulations (`neg`, `abs`, `where`) raise none; `add`/`sub`/`mul`/`sq` never raise `divide`;
+# `max`/`min`/comparisons/`sqrt` can only raise `invalid` (e.g. signaling NaN or negative root).
+_OP_EXCEPTIONS: dict[str, tuple[str, ...]] = {
+    Op.NEG: (),
+    Op.ABS: (),
+    Op.WHERE: (),
+    Op.MAX: ("invalid",),
+    Op.MIN: ("invalid",),
+    Op.GT: ("invalid",),
+    Op.GE: ("invalid",),
+    Op.LT: ("invalid",),
+    Op.LE: ("invalid",),
+    Op.EQ: ("invalid",),
+    Op.NE: ("invalid",),
+    Op.SQRT: ("invalid",),
+    Op.ADD: ("invalid", "over", "under"),
+    Op.SUB: ("invalid", "over", "under"),
+    Op.MUL: ("invalid", "over", "under"),
+    Op.SQ: ("invalid", "over", "under"),
+    Op.DIV: ("invalid", "divide", "over", "under"),
+    Op.SUM: ("invalid", "over", "under"),
+    Op.MEAN: ("invalid", "over", "under"),
+}
+# Sentinel returned by `_Group._elementwise` when a block-guarded walk stopped after committing earlier blocks
+# and `_replay_tail` finished the untouched suffix through NumPy's own calls.
+_REPLAYED = -2
 # With fusion on, a call that gives fewer elements than this is made as the graph is built, not written as a
 # node (`array.at_once_below`). The same count as MIN_ELEMENTS: below it nothing is planned, so a node would only
 # cost its writing and its computing. Read by `enable`.
@@ -1614,8 +1652,8 @@ BARE_NUMBERS = True
 FLAGGED_LIMIT = 4096
 # The floating-point exceptions `_fused` reports, by the name `np.errstate` has for each. Filled by `enable`.
 _EXCEPTIONS: dict[str, int] = {}
-# What `np.errstate` calls leaving an exception unreported.
-IGNORED = "ignore"
+# What `np.errstate` calls leaving an exception unreported, and what it calls warning without raising or calling back.
+IGNORED, WARNED = "ignore", "warn"
 
 
 @dataclass
@@ -1641,6 +1679,8 @@ class Stats:
     part_writes: int = 0
     # Intermediates read more than once that were put inside the one expression that reads them.
     shared: int = 0
+    # Fused elementwise groups that reused a dead operand's buffer instead of allocating a new output array.
+    lent: int = 0
 
     def reset(self) -> None:
         """Start counting from nothing."""
@@ -1847,6 +1887,162 @@ def _bytes_of(array: np.ndarray) -> tuple[int, int] | None:
     return first, first + sum((length - 1) * stride for length, stride in zip(array.shape, array.strides)) + array.itemsize
 
 
+def _disjoint_columns(first: np.ndarray, second: np.ndarray) -> bool:
+    """Say whether two views of one array occupy strictly disjoint column ranges in every row.
+
+    For example, `particles[:, :2]` and `particles[:, 2:]` have interleaved bounding boxes in memory,
+    yet share zero bytes because their column intervals `[0, 16)` and `[16, 32)` mod 32 are disjoint.
+
+    Args:
+        first: First array view.
+        second: Second array view.
+
+    Returns:
+        True when both views have contiguous inner rows at the same positive row pitch, outer strides that
+        are multiples of that pitch, and non-overlapping column byte ranges modulo that pitch.
+    """
+    if first.ndim < 2 or second.ndim < 2 or first.itemsize != second.itemsize:
+        return False
+    itemsize = first.itemsize
+    if first.strides[-1] != itemsize or second.strides[-1] != itemsize:
+        return False
+    pitch = first.strides[-2]
+    if pitch <= 0 or second.strides[-2] != pitch:
+        return False
+    first_row = first.shape[-1] * itemsize
+    second_row = second.shape[-1] * itemsize
+    if first_row + second_row > pitch:
+        return False
+    if any(s % pitch != 0 for s in first.strides[:-2]) or any(s % pitch != 0 for s in second.strides[:-2]):
+        return False
+    rem = (second.__array_interface__["data"][0] - first.__array_interface__["data"][0]) % pitch
+    return rem >= first_row and rem + second_row <= pitch
+
+
+def _partially_overlaps(operands: tuple, out: np.ndarray) -> bool:
+    """Say whether any array operand shares memory with `out` without being `out` element for element.
+
+    Args:
+        operands: The operands passed to `_fused.program`.
+        out: The destination array.
+
+    Returns:
+        True when an operand overlaps `out` at a different address or with different strides (or has a negative
+        stride), so in-place execution would clobber unread elements and must fall back to a temporary.
+    """
+    out_bytes = _bytes_of(out)
+    if out_bytes is None:
+        return True
+    out_low, out_high = out_bytes
+    out_ptr = out.__array_interface__["data"][0]
+    out_strides = out.strides
+    for operand in operands:
+        if type(operand) is not np.ndarray or not operand.ndim:
+            continue
+        op_bytes = _bytes_of(operand)
+        if op_bytes is None:
+            return True
+        if op_bytes[0] >= out_high or out_low >= op_bytes[1] or _disjoint_columns(out, operand):
+            continue
+        if operand.__array_interface__["data"][0] != out_ptr or operand.strides != out_strides:
+            return True
+    return False
+
+
+def _tail_slices(order: tuple[int, ...], shape: tuple[int, ...], index: tuple[int, ...]) -> list[tuple[slice, ...]]:
+    """Decompose the lexicographic tail `>= index` (in `order`) into disjoint rectangular slice tuples.
+
+    Every slice preserves the array's dimensionality (`slice(p, p + 1)` rather than integer indexing) so NumPy's
+    broadcasting rules apply identically to every operand on every slab.
+
+    Args:
+        order: The walk order of dimensions returned by `_fused.program`.
+        shape: The shape of the output array in its own dimension order.
+        index: The first untouched multi-index in `order` (at least one coordinate is non-zero).
+
+    Returns:
+        Disjoint slice tuples in the array's own dimension order covering all elements `>= index` in `order`.
+    """
+    ndim = len(shape)
+    walk_shape = tuple(shape[axis] for axis in order)
+    last_nz = ndim - 1
+    while last_nz > 0 and index[last_nz] == 0:
+        last_nz -= 1
+    slabs: list[tuple[slice, ...]] = []
+    # First slab: from `index[last_nz]` to end of axis `last_nz`, fixed on outer axes, full on inner axes.
+    walk_slab = ([slice(index[axis], index[axis] + 1) for axis in range(last_nz)]
+                 + [slice(index[last_nz], walk_shape[last_nz])]
+                 + [slice(None) for _ in range(last_nz + 1, ndim)])
+    orig = [slice(None)] * ndim
+    for axis in range(ndim):
+        orig[order[axis]] = walk_slab[axis]
+    slabs.append(tuple(orig))
+    # Remaining slabs: for each outer axis `k` moving outward, from `index[k] + 1` to end.
+    for axis in range(last_nz - 1, -1, -1):
+        if index[axis] + 1 < walk_shape[axis]:
+            walk_slab = ([slice(index[outer], index[outer] + 1) for outer in range(axis)]
+                         + [slice(index[axis] + 1, walk_shape[axis])]
+                         + [slice(None) for _ in range(axis + 1, ndim)])
+            orig = [slice(None)] * ndim
+            for pos in range(ndim):
+                orig[order[pos]] = walk_slab[pos]
+            slabs.append(tuple(orig))
+    return slabs
+
+
+def _slice_operand(value: Any, slab: tuple[slice, ...], ndim: int) -> Any:
+    """Slice an operand to match one slab of an `ndim`-dimensional expression, preserving broadcasting.
+
+    Args:
+        value: An `ndarray` or scalar operand.
+        slab: The slice tuple for the full expression's dimensions.
+        ndim: The dimensionality of the expression.
+
+    Returns:
+        A view of `value` covering `slab` (leaving length-1 broadcast axes and scalars untouched).
+    """
+    if type(value) is not np.ndarray or value.ndim == 0:
+        return value
+    offset = ndim - value.ndim
+    selection = tuple(slice(None) if value.shape[axis] == 1 else slab[offset + axis] for axis in range(value.ndim))
+    return value[selection]
+
+
+def _pattern_raises(shape_name: str) -> int:
+    """Compute the `_fused` exception bitmask that a kernel of shape `shape_name` can raise.
+
+    Args:
+        shape_name: Canonical shape name of the kernel (e.g. `add(V0,mul(S0,V1))`).
+
+    Returns:
+        Bitwise OR of `_EXCEPTIONS` bits for every operation present in `shape_name`.
+    """
+    bits = 0
+    stack = [parse(shape_name)]
+    while stack:
+        part = stack.pop()
+        if part.op:
+            for name in _OP_EXCEPTIONS.get(part.op, ("invalid", "divide", "over", "under")):
+                bits |= _EXCEPTIONS[name]
+            stack.extend(part.parts)
+    return bits
+
+
+def _program_raises(steps: tuple) -> int:
+    """Compute the `_fused` exception bitmask that a program's steps can raise.
+
+    Args:
+        steps: Program steps as `_fused.program` takes them.
+
+    Returns:
+        Bitwise OR of `LIBRARY_RAISES` for each step's kernel.
+    """
+    bits = 0
+    for step in steps:
+        bits |= LIBRARY_RAISES.get(step[0], 0)
+    return bits
+
+
 class _Group:
     """The nodes computed together under one node: the tiles of an expression that feed one another, with what they read.
 
@@ -1856,11 +2052,12 @@ class _Group:
     cache and only the group's own result is written to memory (`_fused.program`).
     """
 
-    __slots__ = ("kernel", "steps", "arrays", "names", "sources", "members", "watched", "result", "target", "shape",
-                 "otherwise")
+    __slots__ = ("kernel", "steps", "arrays", "names", "sources", "members", "watched", "hard", "can_raise",
+                 "non_temporal", "result", "target", "shape", "otherwise")
 
     def __init__(self, kernel: Kernel | None, steps: tuple, arrays: int, names: tuple[str, ...], sources: list,
-                 members: list[Node], watched: int, result: str, target: ViewOf | None, shape: tuple[int, ...]) -> None:
+                 members: list[Node], watched: int, result: str, target: ViewOf | None, shape: tuple[int, ...],
+                 hard: int = 0, can_raise: int = 0, non_temporal: bool = False) -> None:
         """Remember one planned group.
 
         Args:
@@ -1874,9 +2071,13 @@ class _Group:
             result: Result.ARRAY, Result.STORE, or a name of REDUCTIONS.
             target: For Result.STORE, the part of the array written into.
             shape: The shape the operations run over.
+            hard: Subset of `watched` whose `errstate` action is neither `'ignore'` nor `'warn'` (e.g. `'raise'`).
+            can_raise: Bitmask of `_fused` exceptions that this group's kernels can actually raise.
+            non_temporal: True when any step uses non-temporal loads (`ldnp` on ARM64).
         """
         self.kernel, self.steps, self.arrays, self.names = kernel, steps, arrays, names
         self.sources, self.members, self.watched = sources, members, watched
+        self.hard, self.can_raise, self.non_temporal = hard, can_raise, non_temporal
         self.result, self.target, self.shape = result, target, shape
         # A second program for the same nodes, run when the module gives this one up: the expression with one
         # value for each row read as an array (`_plan_expression`). It is its steps, how many arrays it reads, its
@@ -1973,7 +2174,8 @@ class _Group:
         if self.result != Result.STORE or self.target is None or type(old) is not Node or type(old.value) is not np.ndarray:
             return 0
         memory = old.value
-        written = _bytes_of(self.target.of(memory))
+        written_view = self.target.of(memory)
+        written = _bytes_of(written_view)
         if written is None:
             return 0
         views: dict[int, bool] = {}
@@ -1982,30 +2184,28 @@ class _Group:
                 value = source.value
                 if type(value) is np.ndarray and value.base is memory:
                     read = _bytes_of(value)
-                    views[source.number] = read is not None and (read[1] <= written[0] or written[1] <= read[0])
+                    views[source.number] = (read is not None and (read[1] <= written[0] or written[1] <= read[0])) \
+                        or _disjoint_columns(written_view, value)
         return sum(views.values())
 
     def _may_overwrite(self, write: Node) -> Overwrite:
         """Say whether the kernel may write its result into the memory the written array has.
 
-        A kernel's result is dropped when it raised a floating-point
-        exception that NumPy reports, and NumPy's own calls are then made
-        on the same operands. That is only possible while the operands are
-        what they were. So the kernel writes where the array is only when
-        it reads nothing of what the array held (`x[i] = a * (b - c)`),
-        or when no exception is reported under the settings the lines were
-        written under. Otherwise its result goes to a copy, or to new
-        memory, as before.
+        When the group's operations cannot raise any watched exception, or every
+        raisable watched exception is `'warn'` (NumPy's default `errstate`), the
+        kernel writes directly into the array (using block-guarded L1 commits
+        whenever a watched flag can fire, replaying only from a faulting block
+        if one occurs). When a raisable watched exception has a hard action such
+        as `'raise'` or `'call'`, the result goes to a temporary first so the
+        array stays untouched if NumPy raises.
 
         Args:
             write: The write whose array the result belongs in, from `_written`.
 
         Returns:
-            Overwrite.INTO_ARRAY when it may. Overwrite.THROUGH when the array itself may be
-            written, since nothing else reads what it held, but the kernel
-            reads it and its result may have to be dropped: the result
-            then goes to a temporary and is assigned from there. Overwrite.COPIED
-            when something else still reads what the array held.
+            Overwrite.INTO_ARRAY when it may write into the array. Overwrite.THROUGH
+            when the array is reusable but a hard exception action prevents in-place
+            commits. Overwrite.COPIED when something else still reads what it held.
         """
         held = self._held(write)
         # The record of the part written into refers to the old node and reads nothing of it. No name here may
@@ -2014,61 +2214,238 @@ class _Group:
                           and not any(source is self.target for source in self.sources) else 0)
         if not evaluate.reusable(write, held, self._apart(write)):
             return Overwrite.COPIED
-        return Overwrite.THROUGH if reading and self.watched else Overwrite.INTO_ARRAY
+        if reading:
+            if self.hard & self.can_raise:
+                return Overwrite.THROUGH
+            if self.result != Result.STORE:
+                if self.non_temporal:
+                    return Overwrite.THROUGH
+                if (self.watched & self.can_raise) and not GUARD_WHOLE:
+                    return Overwrite.THROUGH
+        return Overwrite.INTO_ARRAY
 
-    def _into_new(self, operands: tuple, shape: tuple[int, ...]) -> tuple[int, np.ndarray]:
-        """Run the group's program into new memory, laid out as NumPy lays out the result.
+    def _lendable(self, node: Node, shape: tuple[int, ...]) -> Node | None:
+        """Find a dead array source whose memory this group may reuse instead of allocating a new output.
+
+        Mirrors `evaluate._lendable` for fused elementwise groups: reuses a computed,
+        unexposed, writable float64 operand of at least `evaluate.LEND_BYTES` that owns
+        its memory, matches the output shape and layout, and has no references outside
+        this group. Skipped when a raisable watched exception has a hard action
+        (`'raise'`, `'call'`, etc.), when a step uses non-temporal loads (`ldnp`), or
+        on platforms where guarded L1 copies cost more than warm allocation (`not GUARD_WHOLE`).
+
+        Args:
+            node: The group's root node.
+            shape: The shape of the output array.
+
+        Returns:
+            The dead source node whose buffer may be lent, or None.
+        """
+        if self.non_temporal or (self.hard & self.can_raise):
+            return None
+        if (self.watched & self.can_raise) and not GUARD_WHOLE:
+            return None
+        # Determine the target strides NumPy/out_of_order would give without keeping a ref to any candidate's array.
+        target_strides: tuple[int, ...] | None = None
+        for place in range(self.arrays):
+            source = self.sources[place]
+            kind = type(source)
+            if kind is Node:
+                if source.operation is not None or source.failure is not None:
+                    return None
+                val = source.value
+            elif kind is ViewOf:
+                if source.old.operation is not None or source.old.failure is not None:
+                    return None
+                val = source.of(source.old.value)
+            else:
+                val = source
+            if type(val) is np.ndarray and val.shape == shape:
+                strides = val.strides
+                if any(strides[axis] < strides[axis + 1] for axis in range(len(strides) - 1)):
+                    target_strides = strides
+                break
+        val = source = None
+        for place in range(self.arrays):
+            source = self.sources[place]
+            if type(source) is not Node or source.operation is not None or source.failure is not None or source.exposed:
+                continue
+            memory = source.value
+            if (type(memory) is not np.ndarray or memory.base is not None or not memory.flags.writeable
+                    or memory.dtype != FLOAT64 or memory.shape != shape or memory.nbytes < evaluate.LEND_BYTES):
+                continue
+            if target_strides is None:
+                if not memory.flags.c_contiguous:
+                    continue
+            elif memory.strides != target_strides:
+                continue
+            memory = source = None
+            if _group_lend_counts(self, node, place) == _GROUP_LENT_ALONE:
+                return self.sources[place]
+        return None
+
+    def _replay_tail(self, node: Node, out: np.ndarray, order: tuple[int, ...], index: tuple[int, ...],
+                     quiet: Any) -> None:
+        """Finish computing the untouched lexicographic tail `>= index` through NumPy after a guarded block faulted.
+
+        Earlier blocks `< index` in `order` are already bit-identical to NumPy and raised no watched flags; every
+        element `>= index` is untouched in `out` and all operands. Executes each node in `self.members + [node]`
+        outer-most across the disjoint rectangular slabs of the tail, preserving NumPy's exact bits, warning order,
+        origin lines, and deduplicating repeated warnings across slabs of the same node.
+
+        Args:
+            node: The group's root node.
+            out: The destination view (`memory`, `target.of(memory)`, or `lent.value`) being filled.
+            order: The dimension walk order reported by `_fused.program`.
+            index: The first untouched multi-index in `order`.
+            quiet: The active `evaluate._Quiet` context manager, or None.
+        """
+        STATS.flagged += 1
+        _leave_to_numpy(node.origin)
+        slabs = _tail_slices(order, out.shape, index)
+        ndim = out.ndim
+        chain = [*self.members, node]
+        computed: dict[int, list[Any]] = {}
+        for member in chain:
+            if quiet is not None and member.errstate is not quiet.active:
+                quiet.under(member.errstate)
+            seen_warnings: set[tuple[Any, str]] = set()
+            results: list[Any] = []
+            for slab_idx, slab in enumerate(slabs):
+                if member.kind == rules.WRITE:
+                    op = member.operation
+                    if type(op) is _WholeCall:
+                        rest = [computed[arg.number][slab_idx] if type(arg) is Node and arg.number in computed
+                                else _slice_operand(arg.value if type(arg) is Node else arg, slab, ndim)
+                                for arg in member.args[1:]]
+                        if op.reads_old:
+                            first_arg = member.args[0]
+                            first_val = (computed[first_arg.number][slab_idx]
+                                         if type(first_arg) is Node and first_arg.number in computed
+                                         else _slice_operand(first_arg.value, slab, ndim))
+                            res = op.ufunc(first_val, *rest)
+                        else:
+                            res = op.ufunc(*rest)
+                        if member is node:
+                            out[slab] = res
+                        else:
+                            results.append(res)
+                    else:
+                        # Result.STORE top write (`array._Write`): `_Assign`, `_Into`, or in-place operator.
+                        perform = op.perform
+                        if type(perform) is array._Assign:
+                            stored = member.args[1]
+                            val = (computed[stored.number][slab_idx]
+                                   if type(stored) is Node and stored.number in computed
+                                   else _slice_operand(stored.value if type(stored) is Node else stored, slab, ndim))
+                            out[slab] = val
+                        elif type(perform) is array._Into:
+                            vals = [computed[arg.number][slab_idx] if type(arg) is Node and arg.number in computed
+                                    else _slice_operand(arg.value if type(arg) is Node else arg, slab, ndim)
+                                    for arg in member.args[1:]]
+                            perform.function(*vals, out=out[slab])
+                        else:
+                            vals = [computed[arg.number][slab_idx] if type(arg) is Node and arg.number in computed
+                                    else _slice_operand(arg.value if type(arg) is Node else arg, slab, ndim)
+                                    for arg in member.args[1:]]
+                            IN_PLACE[member.name](out[slab], *vals, out=out[slab])
+                else:
+                    vals = [computed[arg.number][slab_idx] if type(arg) is Node and arg.number in computed
+                            else _slice_operand(arg.value if type(arg) is Node else arg, slab, ndim)
+                            for arg in member.args]
+                    res = member.operation(*vals, **member.kwargs)
+                    if member is node:
+                        out[slab] = res
+                    else:
+                        results.append(res)
+                if quiet is not None and quiet.caught:
+                    for warning in quiet.caught:
+                        key = (warning.category, str(warning.message))
+                        if key not in seen_warnings:
+                            seen_warnings.add(key)
+                            quiet.found.append((warning, member.origin))
+                    quiet.caught.clear()
+            if member is not node:
+                computed[member.number] = results
+
+    def _into_new(self, operands: tuple, shape: tuple[int, ...], lent: Node | None = None,
+                  guard: int = 0) -> tuple[int | tuple, np.ndarray, bool]:
+        """Run the group's program into new (or lent) memory, laid out as NumPy lays out the result.
 
         Args:
             operands: What the program reads.
             shape: The shape of the result.
+            lent: Dead operand node whose buffer may be reused in place of allocating `out`, or None.
+            guard: Exception bitmask to guard per block when reusing `lent`.
 
         Returns:
-            (what `_fused.program` returned, the memory it filled). The
-            memory is in C order, and where the module declines that and an
-            array read is left out of order by the call that made it
-            (`np.mgrid[...].transpose(1, 2, 0) % 1`), in that array's order,
-            which the module then walks if every array lies so.
+            (what `_fused.program` returned, the memory it filled, whether `lent` was used).
         """
         like = _out_of_order(operands, shape)
-        out = np.empty_like(like) if like is not None else np.empty(shape)
-        raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS)
+        used_lent = lent is not None
+        out = lent.value if used_lent else (np.empty_like(like) if like is not None else np.empty(shape))
+        raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS, guard if used_lent else 0)
         if raised == _fused.DECLINED and like is not None and 1 in shape:
+            used_lent = False
             out = None
             out = np.empty(shape)
-            raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS)
-        return raised, out
+            raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS, 0)
+        return raised, out, used_lent
 
-    def _elementwise(self, write: Node | None, operands: tuple, how: Overwrite, origin: Any = None) -> tuple[int, Any]:
+    def _elementwise(self, node: Node, write: Node | None, operands: tuple, how: Overwrite, lent: Node | None,
+                     origin: Any = None, quiet: Any = None) -> tuple[int, Any]:
         """Make the group's kernel call into the memory its result belongs in.
 
         Args:
+            node: The group's root node.
             write: The write whose array the result belongs in, from `_written`; None when the group's node is
                 no write.
             operands: What the kernel reads.
             how: Overwrite.INTO_ARRAY, Overwrite.THROUGH or Overwrite.COPIED, from `_may_overwrite`.
+            lent: Dead operand node whose buffer `_into_new` may reuse, or None.
             origin: The line that wrote the node the group gives the value of.
+            quiet: The active `evaluate._Quiet` context manager for tail replay, or None.
 
         Returns:
-            (what `_fused.elementwise` returned, the node's value). For a
+            (what `_fused.program` returned or `_REPLAYED`, the node's value). For a
             write the value is the array written into: the one the node's
-            first operand holds when `reuse` says so, where the kernel's
-            call is then the only pass over memory, and otherwise a copy of
-            it, or new memory where every element is written.
+            first operand holds when `how` is `INTO_ARRAY` or `THROUGH`, and otherwise
+            a copy of it, or new memory where every element is written.
         """
+        guard = 0 if (self.hard & self.can_raise) else (self.watched & self.can_raise)
         if write is None:
-            return self._into_new(operands, self.shape)
+            raised, out, used_lent = self._into_new(operands, self.shape, lent, guard)
+            if type(raised) is tuple:
+                _, order, index = raised
+                self._replay_tail(node, out, order, index, quiet)
+                if used_lent:
+                    lent.value = None
+                return _REPLAYED, out
+            if used_lent and raised != _fused.DECLINED and not (raised & self.watched):
+                lent.value = None
+                STATS.lent += 1
+            return raised, out
         old = write.args[0]
         if (self.result != Result.STORE and type(old) is Node and old.operation is not None and old.failure is None
                 and any(old is member for member in self.members)):
             # What the array held is an operation this program makes itself (`e = a - b; e /= s`): there is no
             # memory of the array's yet, and the write's value is new memory, as the operation's would have been.
-            return self._into_new(operands, self.shape)
+            raised, out, used_lent = self._into_new(operands, self.shape, lent, guard)
+            if type(raised) is tuple:
+                _, order, index = raised
+                self._replay_tail(node, out, order, index, quiet)
+                if used_lent:
+                    lent.value = None
+                return _REPLAYED, out
+            if used_lent and raised != _fused.DECLINED and not (raised & self.watched):
+                lent.value = None
+                STATS.lent += 1
+            return raised, out
         if type(old) is not Node or old.operation is not None or old.failure is not None:
             return _fused.DECLINED, None
         memory = old.value
         through = self.result == Result.STORE and how != Overwrite.INTO_ARRAY
-        made = None
+        made: int | tuple | None = None
         if self.result != Result.STORE:
             # The whole array is written: where it is, or into new memory laid out as it is. Never a copy.
             value = out = memory if how == Overwrite.INTO_ARRAY else np.empty_like(memory)
@@ -2083,12 +2460,33 @@ class _Group:
                 evaluate.WRITES["copied"] += 1
         else:
             # Computed into a temporary of the part, and assigned from it once the result is known to be kept:
-            # into the array itself (`x[i] += e` where an exception may be reported), or into a copy of it when
+            # into the array itself (`x[i] += e` under a hard errstate), or into a copy of it when
             # something else still reads what it held. A pass more; and no array is copied for a result that
             # is dropped or a program that is declined.
             value = None
-            made, out = self._into_new(operands, self.target.of(memory).shape)
-        raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS) if made is None else made
+            made, out, _ = self._into_new(operands, self.target.of(memory).shape)
+        if made is None:
+            raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS,
+                                    guard if how == Overwrite.INTO_ARRAY else 0)
+            if raised == _fused.DECLINED and how == Overwrite.INTO_ARRAY and _partially_overlaps(operands, out):
+                # Partial overlap (e.g. `u[1:-1] += 2.0 * u[:-2]` or `x += x.T`): cannot write directly into `out`,
+                # so fall back to computing into a temporary and assigning from there.
+                how = Overwrite.THROUGH
+                if self.result != Result.STORE:
+                    value = out = np.empty_like(memory)
+                    raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS, 0)
+                else:
+                    through = True
+                    value = None
+                    raised, out, _ = self._into_new(operands, self.target.of(memory).shape)
+        else:
+            raised = made
+        if type(raised) is tuple:
+            _, order, index = raised
+            self._replay_tail(node, out, order, index, quiet)
+            old.value = None
+            evaluate.WRITES["in_place"] += 1
+            return _REPLAYED, value
         kept = raised != _fused.DECLINED and not raised & self.watched
         if kept and through:
             if how == Overwrite.THROUGH:
@@ -2108,11 +2506,12 @@ class _Group:
             _kept.add(origin)
         return raised, value
 
-    def run(self, node: Node) -> bool:
+    def run(self, node: Node, quiet: Any = None) -> bool:
         """Compute the group's node: one kernel call for a sum or a mean, otherwise the group's program.
 
         Args:
             node: The pending node the group gives the value of.
+            quiet: The active `evaluate._Quiet` context manager for warning/errstate handling, or None.
 
         Returns:
             True when the node has its value. False when the call was not
@@ -2124,9 +2523,16 @@ class _Group:
         if node.origin in _flagged:
             # The line's kernel raised a reported exception after this plan was made, in this same computation.
             return False
-        # Asked before the operands are collected: a view of the array among them would count as a reader of it.
+        # Asked before the operands are collected: a view of the array among them would count as a reader of it,
+        # and the operands tuple itself would hold an extra reference to a lendable operand's array.
         write = self._written(node) if node.kind == rules.WRITE else None
         how = self._may_overwrite(write) if write is not None else Overwrite.COPIED
+        lent: Node | None = None
+        if self.kernel is None and self.result not in REDUCTIONS and (
+                write is None or (self.result != Result.STORE and type(write.args[0]) is Node
+                                  and write.args[0].operation is not None
+                                  and any(write.args[0] is member for member in self.members))):
+            lent = self._lendable(node, self.shape)
         operands = self.operands()
         if operands is None:
             return False
@@ -2158,14 +2564,20 @@ class _Group:
                 count *= length
             value = np.float64(total / count) if self.result == Op.MEAN else np.float64(total)
         else:
-            raised, value = self._elementwise(write, operands, how, node.origin)
+            raised, value = self._elementwise(node, write, operands, how, lent, node.origin, quiet)
+            if raised == _REPLAYED:
+                node.value = value
+                graph.settle(node)
+                self.sources, self.members = (), ()
+                return True
             if raised == _fused.DECLINED:
                 if self.otherwise is not None:
                     # Given up, perhaps for a value that differs from row to row: the program that reads it as an array.
                     steps, arrays, names, places = self.otherwise
                     second = _Group(None, steps, arrays, names, [self.sources[place] for place in places], self.members,
-                                    self.watched, self.result, self.target, self.shape)
-                    if not second.run(node):
+                                    self.watched, self.result, self.target, self.shape, self.hard, _program_raises(steps),
+                                    any(step[0] in LIBRARY_NON_TEMPORAL for step in steps))
+                    if not second.run(node, quiet):
                         return False
                     # As after a program of this group's own: nothing here may keep the nodes alive past the call.
                     self.sources, self.members = (), ()
@@ -2186,6 +2598,42 @@ class _Group:
         return True
 
 
+def _group_lend_counts(group: _Group, node: Node, place: int) -> tuple[int, int]:
+    """Count references to one source node of a group and to its array value.
+
+    Args:
+        group: The planned group about to run.
+        node: The group's root node.
+        place: Index of the candidate source in `group.sources`.
+
+    Returns:
+        (`sys.getrefcount` of the source minus the references held by `group` and `node`,
+        `sys.getrefcount` of its value), this function's own references among them.
+    """
+    src = group.sources[place]
+    held = sum(1 for item in group.sources if item is src)
+    held += sum(1 for member in group.members for arg in member.args if arg is src)
+    held += sum(1 for arg in node.args if arg is src)
+    return sys.getrefcount(src) - held, sys.getrefcount(src.value)
+
+
+def _calibrated_group_lending() -> tuple[int, int]:
+    """Measure what `_group_lend_counts` reports for a source node that nothing outside the group holds.
+
+    Returns:
+        `_group_lend_counts` of a dead source node and its unshared array value.
+    """
+    src = Node(0, "array", None, (), {}, (2,), FLOAT64, value=np.zeros(2))
+    root = Node(1, "negative", np.negative, (src,), {}, (2,), FLOAT64)
+    group = _Group(None, (), 1, (), [src], [], 0, Result.ARRAY, None, (2,))
+    del src
+    return _group_lend_counts(group, root, 0)
+
+
+# What `_group_lend_counts` reports for a source node that only the group holds, with no live views of its array.
+_GROUP_LENT_ALONE = _calibrated_group_lending()
+
+
 class Plan:
     """Which nodes of one computation are computed together: what `evaluate` asks a planner for."""
 
@@ -2198,9 +2646,9 @@ class Plan:
         # The groups, by the number of the node each gives the value of.
         self.groups: dict[int, _Group] = {}
 
-    def run(self, group: _Group, node: Node) -> bool:
+    def run(self, group: _Group, node: Node, quiet: Any = None) -> bool:
         """Compute a group's node with its kernel. See `_Group.run`."""
-        return group.run(node)
+        return group.run(node, quiet)
 
     def members(self, group: _Group) -> list[Node]:
         """Return the nodes inside a group whose kernel call was not made, oldest first, and let go of them.
@@ -2221,8 +2669,35 @@ class Plan:
 
 
 # The exceptions NumPy would report under each error setting met so far, by the identity of the setting's
-# dictionary. An entry holds the dictionary, so that the identity stays its own.
-_watched: dict[int, tuple[dict, int]] = {}
+# dictionary: (dictionary, watched bits, hard bits where action is neither 'ignore' nor 'warn').
+_watched: dict[int, tuple[dict, int, int]] = {}
+
+
+def _errstate_flags(errstate: dict | None) -> tuple[int, int]:
+    """Return `(watched, hard)` exception bitmasks for a NumPy error setting.
+
+    Args:
+        errstate: The `np.errstate` a node was written under.
+
+    Returns:
+        (`watched`, `hard`): `watched` holds `_fused`'s bits for every exception not set to `'ignore'`;
+        `hard` holds the subset whose action is neither `'ignore'` nor `'warn'` (`'raise'`, `'call'`,
+        `'print'`, `'log'`).
+    """
+    if errstate is None:
+        return 0, 0
+    known = _watched.get(id(errstate))
+    if known is not None and known[0] is errstate:
+        return known[1], known[2]
+    bits = hard = 0
+    for name, bit in _EXCEPTIONS.items():
+        action = errstate.get(name, IGNORED)
+        if action != IGNORED:
+            bits |= bit
+            if action != WARNED:
+                hard |= bit
+    _watched[id(errstate)] = (errstate, bits, hard)
+    return bits, hard
 
 
 def _watched_under(errstate: dict | None) -> int:
@@ -2235,17 +2710,7 @@ def _watched_under(errstate: dict | None) -> int:
         `_fused`'s bits for the exceptions that are warned of, raised or
         otherwise acted on; an exception that is ignored changes nothing.
     """
-    if errstate is None:
-        return 0
-    known = _watched.get(id(errstate))
-    if known is not None and known[0] is errstate:
-        return known[1]
-    bits = 0
-    for name, bit in _EXCEPTIONS.items():
-        if errstate.get(name, IGNORED) != IGNORED:
-            bits |= bit
-    _watched[id(errstate)] = (errstate, bits)
-    return bits
+    return _errstate_flags(errstate)[0]
 
 
 # The reductions along a last axis of a few elements that `_fused.row_sums` makes, by the node's name. NumPy's mean
@@ -2438,11 +2903,12 @@ class _RowSum:
         # Nothing is written into part of an array here; `Plan.members` clears it with the rest.
         self.target = None
 
-    def run(self, node: Node) -> bool:
+    def run(self, node: Node, quiet: Any = None) -> bool:
         """Compute the sum's node by one pass over what it adds.
 
         Args:
             node: The pending sum or mean.
+            quiet: Unused; accepted for `Plan.run` compatibility.
 
         Returns:
             True when the node has its value. False when it does not: an
@@ -2513,11 +2979,12 @@ class _StackedRowSum:
         # Nothing is written into part of an array here; `Plan.members` clears it with the rest.
         self.target = None
 
-    def run(self, node: Node) -> bool:
+    def run(self, node: Node, quiet: Any = None) -> bool:
         """Compute the sum's node by one pass over the columns and the other side of the product.
 
         Args:
             node: The pending sum or mean.
+            quiet: Unused; accepted for `Plan.run` compatibility.
 
         Returns:
             True when the node has its value. False when it does not, for
@@ -2918,10 +3385,13 @@ class _Program:
         # Buffers not in use, and how many were ever taken.
         self.free: list[int] = []
         self.buffers = 0
-        # The nodes the tiles cover, the kernels called, and the exceptions NumPy reports for the nodes.
+        # The nodes the tiles cover, the kernels called, the exceptions NumPy reports, and what the kernels can raise.
         self.covered: list[Node] = []
         self.names: list[str] = []
         self.watched = 0
+        self.hard = 0
+        self.can_raise = 0
+        self.non_temporal = False
         # The numbers of the nodes covered: a tile may make inside itself an operation that is also the top of a
         # tile of its own, when the operation is read twice (`_share`), and the node is covered once.
         self.seen: set[int] = set()
@@ -2999,11 +3469,16 @@ class _Program:
                 taken.append(BUFFERS - self.kept[number])
         self.free.extend(taken)
         self.names.append(kernel.name)
+        self.can_raise |= LIBRARY_RAISES.get(kernel.index, 0)
+        if kernel.index in LIBRARY_NON_TEMPORAL:
+            self.non_temporal = True
         for term in shape.terms:
             if term.node.number not in self.seen:
                 self.seen.add(term.node.number)
                 self.covered.append(term.node)
-                self.watched |= _watched_under(term.node.errstate)
+                w, h = _errstate_flags(term.node.errstate)
+                self.watched |= w
+                self.hard |= h
         return writes
 
     def _new_buffer(self) -> int:
@@ -3039,7 +3514,7 @@ def _signature(part: Term | Leaf) -> tuple:
 
 
 def _remember(key: tuple, expression: Expression, steps: tuple, arrays: int, names: tuple[str, ...],
-              sources: list) -> None:
+              sources: list, can_raise: int, non_temporal: bool) -> None:
     """Keep the program of an expression for the next expression of the same shape.
 
     A loop writes the same expressions at every turn, and covering a tree
@@ -3064,6 +3539,8 @@ def _remember(key: tuple, expression: Expression, steps: tuple, arrays: int, nam
         arrays: How many arrays the program reads.
         names: The kernels it calls, in order.
         sources: What it reads, the arrays and then the numbers: each one of the expression's operands.
+        can_raise: Bitmask of `_fused` exceptions the program's kernels can raise.
+        non_temporal: True when any step uses non-temporal loads (`ldnp`).
     """
     place_of, shared = _places_by_identity(expression.operands)
     places = tuple(place_of.get(id(source), UNPLACED) for source in sources)
@@ -3071,7 +3548,7 @@ def _remember(key: tuple, expression: Expression, steps: tuple, arrays: int, nam
         return
     if len(_RECIPES) >= RECIPE_LIMIT:
         _RECIPES.clear()
-    _RECIPES[key] = (steps, arrays, names, places, shared)
+    _RECIPES[key] = (steps, arrays, names, places, shared, can_raise, non_temporal)
 
 
 def _places_by_identity(operands: list) -> tuple[dict[int, int], tuple[tuple[int, int], ...]]:
@@ -3111,7 +3588,7 @@ def _replayed(expression: Expression, key: tuple, planned: Plan) -> bool:
     recipe = _RECIPES.get(key)
     if recipe is None:
         return False
-    steps, arrays, names, places, shared = recipe
+    steps, arrays, names, places, shared, can_raise, non_temporal = recipe
     operands = expression.operands
     for earlier, later in shared:
         if operands[earlier] is not operands[later]:
@@ -3124,19 +3601,24 @@ def _replayed(expression: Expression, key: tuple, planned: Plan) -> bool:
     own = root if expression.result == Result.STORE else top.node
     if own.origin in _flagged:
         return False
-    watched = _watched_under(own.errstate)
+    watched, hard = _errstate_flags(own.errstate)
     if expression.nodes is not None:
         for settings in expression.errstates:
-            watched |= _watched_under(settings)
+            w, h = _errstate_flags(settings)
+            watched |= w
+            hard |= h
         members = [node for node in expression.nodes if node is not own]
     else:
         covered = [term.node for term in terms_of(top)]
         for node in covered:
-            watched |= _watched_under(node.errstate)
+            w, h = _errstate_flags(node.errstate)
+            watched |= w
+            hard |= h
         members = sorted((node for node in covered if node is not own), key=_number)
     planned.groups[own.number] = _Group(None, steps, arrays, names, [operands[place] for place in places], members,
                                         watched, expression.result,
-                                        expression.target if expression.result == Result.STORE else None, expression.shape)
+                                        expression.target if expression.result == Result.STORE else None, expression.shape,
+                                        hard, can_raise, non_temporal)
     planned.inner.update(node.number for node in members)
     STATS.tiled += 1
     return True
@@ -3322,9 +3804,12 @@ def _plan_as_read(expression: Expression, planned: Plan, several: bool = False) 
             numbers = [_source(expression, part) for part in shape.scalars]
             sources = [read[place] for place in kernel.vectors] + [numbers[place] for place in kernel.scalars]
             covered, steps, arrays, names = [term.node for term in shape.terms], (), 0, (kernel.name,)
-            watched = 0
+            watched = hard = 0
             for node in covered:
-                watched |= _watched_under(node.errstate)
+                w, h = _errstate_flags(node.errstate)
+                watched |= w
+                hard |= h
+            can_raise, non_temporal = LIBRARY_RAISES.get(kernel.index, 0), kernel.index in LIBRARY_NON_TEMPORAL
             result, only = shape.top.op, kernel
         else:
             program = _Program(expression, tiles, outside)
@@ -3332,7 +3817,8 @@ def _plan_as_read(expression: Expression, planned: Plan, several: bool = False) 
             if len(program.steps) > MOST_STEPS or len(program.arrays) > MOST_OPERANDS \
                     or len(program.numbers) > MOST_OPERANDS or program.buffers > MOST_BUFFERS:
                 continue  # Larger than `_fused` takes: left to NumPy's calls.
-            sources, covered, watched = program.arrays + program.numbers, program.covered, program.watched
+            sources, covered = program.arrays + program.numbers, program.covered
+            watched, hard, can_raise, non_temporal = program.watched, program.hard, program.can_raise, program.non_temporal
             steps, arrays, names = program.finished(), len(program.arrays), tuple(program.names)
             if folding and (not program.arrays or any(getattr(src, "shape", expression.shape) != expression.shape for src in program.arrays)):
                 # Broadcast arrays are declined by `reduce_program`; keep the inner expression fused as an array.
@@ -3344,16 +3830,19 @@ def _plan_as_read(expression: Expression, planned: Plan, several: bool = False) 
                 covered.append(root)
                 result, only = expression.result, None
                 if len(covered) == count_operations(top) and len(planned.groups) == groups_before:
-                    _remember(key, expression, steps, arrays, names, sources)
+                    _remember(key, expression, steps, arrays, names, sources, can_raise, non_temporal)
             else:
                 result, only = Result.STORE if at_top and stores else Result.ARRAY, None
                 if at_top and len(covered) == count_operations(top) and len(planned.groups) == groups_before:
                     # One program for the whole expression: the next expression of this shape is planned from here.
-                    _remember(key, expression, steps, arrays, names, sources)
-        watched |= _watched_under(own.errstate)
+                    _remember(key, expression, steps, arrays, names, sources, can_raise, non_temporal)
+        w, h = _errstate_flags(own.errstate)
+        watched |= w
+        hard |= h
         members = sorted((node for node in covered if node is not own), key=_number)
         planned.groups[own.number] = _Group(only, steps, arrays, names, sources, members, watched, result,
-                                            expression.target if result == Result.STORE else None, expression.shape)
+                                            expression.target if result == Result.STORE else None, expression.shape,
+                                            hard, can_raise, non_temporal)
         planned.inner.update(node.number for node in members)
     if stores and top.node.number not in tiles and top.node is not root and _store_directly(expression):
         planned.inner.add(top.node.number)
@@ -3477,6 +3966,13 @@ def enable(install: bool = True) -> bool:
         _EXCEPTIONS.update(invalid=module.INVALID, divide=module.DIVIDE, over=module.OVER, under=module.UNDER)
         LIBRARY.update(load_library(module))
         LIBRARY_VECTORS.update({kernel.index: len(kernel.vectors) for kernel in LIBRARY.values()})
+        for shape_name, kernel in LIBRARY.items():
+            LIBRARY_RAISES[kernel.index] = LIBRARY_RAISES.get(kernel.index, 0) | _pattern_raises(shape_name)
+        from . import build_fused
+        by_name = {kernel.name: kernel.index for kernel in LIBRARY.values()}
+        for fused in build_fused.kernels():
+            if fused.name in by_name and fused.source.suffix == ".s" and "ldnp" in fused.source.read_text():
+                LIBRARY_NON_TEMPORAL.add(by_name[fused.name])
         _BY_TOP.update(index(LIBRARY))
         # What may wait for a kernel: the arithmetic a kernel makes, on float64, and the comparisons a kernel
         # selects by. Everything else on arrays that have their values is made at once, whatever its size.
