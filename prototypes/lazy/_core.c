@@ -6043,6 +6043,30 @@ is_bare_arg(PyObject *arg, int *has_array)
     return 0;
 }
 
+/* Fast check: returns 1 if `obj` is definitely a non-scalar array (so `numbers_now` / `numbers_of` cannot match). */
+static inline int
+is_nonscalar_lazy(PyObject *obj)
+{
+    if (Py_TYPE(obj) != Lazy) {
+        return 0;
+    }
+    PyObject *held = SLOT(obj, lazy_at[L_HELD]);
+    if (held == NULL) {
+        return 0;
+    }
+    if (Py_TYPE(held) == Ndarray) {
+        return PyArray_NDIM((PyArrayObject *)held) != 0;
+    }
+    if (Py_TYPE(held) == Cell && PyTuple_GET_SIZE(SLOT(obj, lazy_at[L_STEPS])) == 0) {
+        PyObject *node = SLOT(held, cell_at[C_NODE]);
+        if (node != NULL && Py_TYPE(node) == Node) {
+            PyObject *shape = SLOT(node, node_at[N_SHAPE]);
+            return PyTuple_CheckExact(shape) && PyTuple_GET_SIZE(shape) != 0;
+        }
+    }
+    return 0;
+}
+
 /* Take one call of the method a road stands for. `args[0]` is the lazy array. */
 static PyObject *
 road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames)
@@ -6493,7 +6517,7 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
     }
     case ARRAY_UFUNC:
         /* (self, ufunc, method, *inputs). `out=` alone is a write; any other keyword sends it to Python. */
-        if (count < 3 || !PyUnicode_CheckExact(args[2]) || PyUnicode_Compare(args[2], s_call) != 0) {
+        if (count < 3 || (args[2] != s_call && (!PyUnicode_CheckExact(args[2]) || PyUnicode_Compare(args[2], s_call) != 0))) {
             goto python;
         }
         if (named == 1 && PyUnicode_Compare(PyTuple_GET_ITEM(kwnames, 0), s_out) == 0 && PyTuple_CheckExact(args[count])
@@ -6510,7 +6534,7 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
         if (named) {
             goto python;
         }
-        if (count == 5 && small_limit != 0) {
+        if (count == 5 && small_limit != 0 && !is_nonscalar_lazy(args[3]) && !is_nonscalar_lazy(args[4])) {
             /* `alpha * a[i, k]` with `alpha` a NumPy scalar of the program's own: the scalar's operator does not
              * know a lazy array and hands the call to its ufunc, which comes here. Both operands are numbers, so
              * the scalar's own operator on the two values is what the eager program calls at that line. */
@@ -7056,30 +7080,6 @@ number_in_place(PyObject *ufunc, PyObject *target, PyObject *other)
     return Miss;
 }
 
-/* Fast check: returns 1 if `obj` is definitely a non-scalar array (so `numbers_now` / `numbers_of` cannot match). */
-static inline int
-is_nonscalar_lazy(PyObject *obj)
-{
-    if (Py_TYPE(obj) != Lazy) {
-        return 0;
-    }
-    PyObject *held = SLOT(obj, lazy_at[L_HELD]);
-    if (held == NULL) {
-        return 0;
-    }
-    if (Py_TYPE(held) == Ndarray) {
-        return PyArray_NDIM((PyArrayObject *)held) != 0;
-    }
-    if (Py_TYPE(held) == Cell && PyTuple_GET_SIZE(SLOT(obj, lazy_at[L_STEPS])) == 0) {
-        PyObject *node = SLOT(held, cell_at[C_NODE]);
-        if (node != NULL && Py_TYPE(node) == Node) {
-            PyObject *shape = SLOT(node, node_at[N_SHAPE]);
-            return PyTuple_CheckExact(shape) && PyTuple_GET_SIZE(shape) != 0;
-        }
-    }
-    return 0;
-}
-
 static PyObject *
 quick_binary(int which, PyObject *left, PyObject *right)
 {
@@ -7366,6 +7366,313 @@ quick_assign(PyObject *target, PyObject *index, PyObject *value)
     return assign_before(target, index, value);
 }
 
+/* ---- NumPy scalar type slots when a NumPy scalar stands on the left of a `LazyArray` (issue 404). ----
+ *
+ * For `s * row` with `s` an `np.float64` and `row` a `LazyArray`, CPython calls `s`'s `tp_as_number->nb_multiply`
+ * first. NumPy's scalar slot does not return `NotImplemented` for an object carrying `__array_ufunc__`: it tries
+ * scalar arithmetic, calls `np.multiply(s, row)`, runs ufunc override dispatch, and invokes `row.__array_ufunc__`,
+ * adding ~280 ns before the layer is reached.
+ *
+ * Each concrete numeric/bool NumPy scalar type has its own `PyNumberMethods` struct and its own `tp_richcompare`
+ * slot. While the core is enabled, each non-NULL slot wraps NumPy's own pointer with a single exact-type check
+ * `Py_TYPE(right) == Lazy`: any ordinary NumPy scalar operation (`s * s2`, `s * ndarray`, subclasses) tail-calls
+ * NumPy's original slot immediately, while `s <op> lazy` takes the same direct C road as `lazy <op> s` (numbers,
+ * small-array loop, or direct deferred node) and falls back to NumPy's original slot on `Miss`. `enable(False)`
+ * restores every slot cleanly. */
+
+/* Binary number slots present on NumPy scalar types (`nb_matrix_multiply` is NULL on scalar types). */
+enum { S_ADD, S_SUBTRACT, S_MULTIPLY, S_TRUE_DIVIDE, S_FLOOR_DIVIDE, S_REMAINDER, S_AND, S_OR, S_XOR, S_BINARY };
+static const size_t SCALAR_BINARY_AT[S_BINARY] = {
+    offsetof(PyNumberMethods, nb_add), offsetof(PyNumberMethods, nb_subtract), offsetof(PyNumberMethods, nb_multiply),
+    offsetof(PyNumberMethods, nb_true_divide), offsetof(PyNumberMethods, nb_floor_divide),
+    offsetof(PyNumberMethods, nb_remainder), offsetof(PyNumberMethods, nb_and), offsetof(PyNumberMethods, nb_or),
+    offsetof(PyNumberMethods, nb_xor)};
+
+static PyObject *
+scalar_binary(int which, PyObject *left, PyObject *right, PyTypeObject *expected, binaryfunc orig)
+{
+    if (enabled && Py_TYPE(left) == expected && Py_TYPE(right) == Lazy && binary_calls[which] != NULL) {
+        forget_declined();
+        if (small_limit != 0) {
+            PyObject *pair[2] = {left, right};
+            if (!is_nonscalar_lazy(right)) {
+                PyObject *values[2], *held[2];
+                int strict = 0;
+                PyObject *quick = numbers_now(which, -1, left, right);
+                if (quick != Miss) {
+                    return quick;
+                }
+                int numbers = numbers_of(pair, 2, values, held, &strict);
+                if (numbers < 0) {
+                    return NULL;
+                }
+                if (numbers) {
+                    PyObject *value = number_quick(which, values[0], values[1]);
+                    if (value == Miss) {
+                        value = NUMBER_BINARY[which](values[0], values[1]);
+                    }
+                    Py_XDECREF(held[0]);
+                    Py_XDECREF(held[1]);
+                    return number_made(value, strict);
+                }
+            }
+            PyObject *result = ufunc_now(binary_calls[which], pair, 2, 1);
+            if (result != Miss) {
+                return result;
+            }
+        }
+        Road *road = binary_roads[which];
+        if (road != NULL) {
+            int observed = is_observed();
+            if (observed < 0) {
+                return NULL;
+            }
+            if (!observed) {
+                PyObject *result = defer_binary_slot(road, left, right, 1);
+                if (result != Miss) {
+                    return result;
+                }
+            }
+        }
+    }
+    return orig(left, right);
+}
+
+static PyObject *
+scalar_power(PyObject *base, PyObject *exponent, PyObject *modulus, PyTypeObject *expected, ternaryfunc orig)
+{
+    if (enabled && modulus == Py_None && Py_TYPE(base) == expected && Py_TYPE(exponent) == Lazy && power_call != NULL) {
+        forget_declined();
+        if (small_limit != 0) {
+            PyObject *pair[2] = {base, exponent};
+            if (!is_nonscalar_lazy(exponent)) {
+                PyObject *values[2], *held[2];
+                int strict = 0;
+                int numbers = numbers_of(pair, 2, values, held, &strict);
+                if (numbers < 0) {
+                    return NULL;
+                }
+                if (numbers) {
+                    PyObject *value = PyNumber_Power(values[0], values[1], Py_None);
+                    Py_XDECREF(held[0]);
+                    Py_XDECREF(held[1]);
+                    return number_made(value, strict);
+                }
+            }
+            PyObject *result = ufunc_now(power_call, pair, 2, 1);
+            if (result != Miss) {
+                return result;
+            }
+        }
+        if (power_road != NULL) {
+            int observed = is_observed();
+            if (observed < 0) {
+                return NULL;
+            }
+            if (!observed) {
+                PyObject *result = defer_binary_slot(power_road, base, exponent, 1);
+                if (result != Miss) {
+                    return result;
+                }
+            }
+        }
+    }
+    return orig(base, exponent, modulus);
+}
+
+static PyObject *
+scalar_compare(PyObject *left, PyObject *right, int operation, PyTypeObject *expected, richcmpfunc orig)
+{
+    if (enabled && Py_TYPE(left) == expected && Py_TYPE(right) == Lazy
+        && operation >= 0 && operation < Q_COMPARISONS && comparison_calls[operation] != NULL) {
+        forget_declined();
+        if (small_limit != 0) {
+            PyObject *pair[2] = {left, right};
+            if (!is_nonscalar_lazy(right)) {
+                PyObject *values[2], *held[2];
+                int strict = 0;
+                PyObject *quick = numbers_now(0, operation, left, right);
+                if (quick != Miss) {
+                    return quick;
+                }
+                int numbers = numbers_of(pair, 2, values, held, &strict);
+                if (numbers < 0) {
+                    return NULL;
+                }
+                if (numbers) {
+                    PyObject *value = number_compared(values[0], values[1], operation);
+                    if (value == Miss) {
+                        value = PyObject_RichCompare(values[0], values[1], operation);
+                    }
+                    Py_XDECREF(held[0]);
+                    Py_XDECREF(held[1]);
+                    return number_made(value, strict);
+                }
+            }
+            PyObject *result = ufunc_now(comparison_calls[operation], pair, 2, 1);
+            if (result == NULL && (operation == Py_EQ || operation == Py_NE) && PyErr_ExceptionMatches(PyExc_TypeError)) {
+                /* `np.float64(2.0) == str_array` returns bools in NumPy where `np.equal` raises UFuncTypeError. */
+                PyErr_Clear();
+                return orig(left, right, operation);
+            }
+            if (result != Miss) {
+                return result;
+            }
+        }
+        Road *road = comparison_roads[operation];
+        if (road != NULL) {
+            int observed = is_observed();
+            if (observed < 0) {
+                return NULL;
+            }
+            if (!observed) {
+                PyObject *result = defer_binary_slot(road, left, right, 1);
+                if (result == NULL && (operation == Py_EQ || operation == Py_NE) && PyErr_ExceptionMatches(PyExc_TypeError)) {
+                    PyErr_Clear();
+                    return orig(left, right, operation);
+                }
+                if (result != Miss) {
+                    return result;
+                }
+            }
+        }
+    }
+    return orig(left, right, operation);
+}
+
+#define SCALAR_BIN_WRAPPER(tag, opname, sidx, qwhich, ctype) \
+    static PyObject *scalar_##tag##_##opname(PyObject *left, PyObject *right) { \
+        if (Py_TYPE(right) == Lazy) { \
+            return scalar_binary(qwhich, left, right, &(ctype), scalar_##tag##_bin_before[sidx]); \
+        } \
+        return scalar_##tag##_bin_before[sidx](left, right); \
+    }
+
+#define DEFINE_SCALAR_SLOTS(tag, ctype) \
+    static binaryfunc scalar_##tag##_bin_before[S_BINARY]; \
+    static ternaryfunc scalar_##tag##_pow_before; \
+    static richcmpfunc scalar_##tag##_cmp_before; \
+    SCALAR_BIN_WRAPPER(tag, add, S_ADD, Q_ADD, ctype) \
+    SCALAR_BIN_WRAPPER(tag, sub, S_SUBTRACT, Q_SUBTRACT, ctype) \
+    SCALAR_BIN_WRAPPER(tag, mul, S_MULTIPLY, Q_MULTIPLY, ctype) \
+    SCALAR_BIN_WRAPPER(tag, truediv, S_TRUE_DIVIDE, Q_TRUE_DIVIDE, ctype) \
+    SCALAR_BIN_WRAPPER(tag, floordiv, S_FLOOR_DIVIDE, Q_FLOOR_DIVIDE, ctype) \
+    SCALAR_BIN_WRAPPER(tag, mod, S_REMAINDER, Q_REMAINDER, ctype) \
+    SCALAR_BIN_WRAPPER(tag, and, S_AND, Q_AND, ctype) \
+    SCALAR_BIN_WRAPPER(tag, or, S_OR, Q_OR, ctype) \
+    SCALAR_BIN_WRAPPER(tag, xor, S_XOR, Q_XOR, ctype) \
+    static const binaryfunc scalar_##tag##_bin_wrappers[S_BINARY] = { \
+        scalar_##tag##_add, scalar_##tag##_sub, scalar_##tag##_mul, scalar_##tag##_truediv, \
+        scalar_##tag##_floordiv, scalar_##tag##_mod, scalar_##tag##_and, scalar_##tag##_or, scalar_##tag##_xor}; \
+    static PyObject *scalar_##tag##_power(PyObject *base, PyObject *exponent, PyObject *modulus) { \
+        if (Py_TYPE(exponent) == Lazy) { \
+            return scalar_power(base, exponent, modulus, &(ctype), scalar_##tag##_pow_before); \
+        } \
+        return scalar_##tag##_pow_before(base, exponent, modulus); \
+    } \
+    static PyObject *scalar_##tag##_compare(PyObject *left, PyObject *right, int op) { \
+        if (Py_TYPE(right) == Lazy) { \
+            return scalar_compare(left, right, op, &(ctype), scalar_##tag##_cmp_before); \
+        } \
+        return scalar_##tag##_cmp_before(left, right, op); \
+    }
+
+#define SCALAR_TYPES(X) \
+    X(double, PyDoubleArrType_Type) \
+    X(bool, PyBoolArrType_Type) \
+    X(float, PyFloatArrType_Type) \
+    X(half, PyHalfArrType_Type) \
+    X(longdouble, PyLongDoubleArrType_Type) \
+    X(byte, PyByteArrType_Type) \
+    X(short, PyShortArrType_Type) \
+    X(int, PyIntArrType_Type) \
+    X(long, PyLongArrType_Type) \
+    X(longlong, PyLongLongArrType_Type) \
+    X(ubyte, PyUByteArrType_Type) \
+    X(ushort, PyUShortArrType_Type) \
+    X(uint, PyUIntArrType_Type) \
+    X(ulong, PyULongArrType_Type) \
+    X(ulonglong, PyULongLongArrType_Type) \
+    X(cfloat, PyCFloatArrType_Type) \
+    X(cdouble, PyCDoubleArrType_Type) \
+    X(clongdouble, PyCLongDoubleArrType_Type)
+
+SCALAR_TYPES(DEFINE_SCALAR_SLOTS)
+
+static int scalar_slots_ready = 0;
+
+static void
+install_one_scalar_type(PyTypeObject *type, binaryfunc *bin_before, const binaryfunc *bin_wrappers,
+                        ternaryfunc *pow_before, ternaryfunc pow_wrapper,
+                        richcmpfunc *cmp_before, richcmpfunc cmp_wrapper)
+{
+    if (type->tp_as_number != NULL) {
+        char *numbers = (char *)type->tp_as_number;
+        for (int s = 0; s < S_BINARY; s++) {
+            binaryfunc *slot = (binaryfunc *)(numbers + SCALAR_BINARY_AT[s]);
+            if (*slot != NULL && *slot != bin_wrappers[s]) {
+                bin_before[s] = *slot;
+                *slot = bin_wrappers[s];
+            }
+        }
+        if (type->tp_as_number->nb_power != NULL && type->tp_as_number->nb_power != pow_wrapper) {
+            *pow_before = type->tp_as_number->nb_power;
+            type->tp_as_number->nb_power = pow_wrapper;
+        }
+    }
+    if (type->tp_richcompare != NULL && type->tp_richcompare != cmp_wrapper) {
+        *cmp_before = type->tp_richcompare;
+        type->tp_richcompare = cmp_wrapper;
+    }
+}
+
+static void
+restore_one_scalar_type(PyTypeObject *type, binaryfunc *bin_before, const binaryfunc *bin_wrappers,
+                        ternaryfunc *pow_before, ternaryfunc pow_wrapper,
+                        richcmpfunc *cmp_before, richcmpfunc cmp_wrapper)
+{
+    if (type->tp_as_number != NULL) {
+        char *numbers = (char *)type->tp_as_number;
+        for (int s = 0; s < S_BINARY; s++) {
+            binaryfunc *slot = (binaryfunc *)(numbers + SCALAR_BINARY_AT[s]);
+            if (*slot == bin_wrappers[s] && bin_before[s] != NULL) {
+                *slot = bin_before[s];
+                bin_before[s] = NULL;
+            }
+        }
+        if (type->tp_as_number->nb_power == pow_wrapper && *pow_before != NULL) {
+            type->tp_as_number->nb_power = *pow_before;
+            *pow_before = NULL;
+        }
+    }
+    if (type->tp_richcompare == cmp_wrapper && *cmp_before != NULL) {
+        type->tp_richcompare = *cmp_before;
+        *cmp_before = NULL;
+    }
+}
+
+#define INSTALL_SCALAR_TYPE(tag, ctype) \
+    install_one_scalar_type(&(ctype), scalar_##tag##_bin_before, scalar_##tag##_bin_wrappers, \
+                            &scalar_##tag##_pow_before, scalar_##tag##_power, \
+                            &scalar_##tag##_cmp_before, scalar_##tag##_compare);
+
+#define RESTORE_SCALAR_TYPE(tag, ctype) \
+    restore_one_scalar_type(&(ctype), scalar_##tag##_bin_before, scalar_##tag##_bin_wrappers, \
+                            &scalar_##tag##_pow_before, scalar_##tag##_power, \
+                            &scalar_##tag##_cmp_before, scalar_##tag##_compare);
+
+static void
+install_scalar_slots(void)
+{
+    SCALAR_TYPES(INSTALL_SCALAR_TYPE)
+}
+
+static void
+restore_scalar_slots(void)
+{
+    SCALAR_TYPES(RESTORE_SCALAR_TYPE)
+}
+
 /* `LazyNumPy.tp_getattro`: answer a remembered module attribute directly from `_answers`, without the failed
  * `PyObject_GenericGetAttr` + `AttributeError` round-trip that `slot_tp_getattr_hook` pays before calling
  * `__getattr__`. Falls back to the class's own slot for own attributes (`_module`, `_strict`, `_answers`,
@@ -7500,6 +7807,10 @@ module_quick_slots(PyObject *module, PyObject *ignored)
     }
     Py_DECREF(names);
     PyType_Modified(Lazy);
+    scalar_slots_ready = 1;
+    if (enabled) {
+        install_scalar_slots();
+    }
     Py_RETURN_NONE;
 }
 
@@ -9559,6 +9870,11 @@ module_enable(PyObject *module, PyObject *on)
     enabled = now;
     if (Node != NULL) {
         pools_in_use(now);
+        if (now && scalar_slots_ready) {
+            install_scalar_slots();
+        } else if (!now) {
+            restore_scalar_slots();
+        }
         if (now && StandInModule->tp_getattro != standin_getattr) {
             standin_getattr_before = StandInModule->tp_getattro;
             StandInModule->tp_getattro = standin_getattr;
