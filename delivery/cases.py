@@ -36,13 +36,18 @@ from hotkernels.hooks import (
     ATAN2,
     CAST_F64_F32_MAX_N,
     CAST_I16_I64_MAX_N,
+    CBRT,
+    COS,
+    EXP,
     HAS_ATAN2_INEXACT,
     HAS_INPLACE_LOOPS,
+    HAS_UNARY_INEXACT,
     LEXSORT_MIN_N,
     NONZERO_1D,
     ON_ARM64,
     REDUCEAT_ANY_RUN_MAX_N,
     REDUCEAT_MAX_MEAN_RUN,
+    SIN,
     SORT_STABLE_MIN_N,
     SUM_I64_MAX_N,
 )
@@ -11159,6 +11164,128 @@ def _atan2_built(dtype: str, n: int, variant: Variant, arg: str) -> object:
     return variant.build(values(dtype, n, arg=arg))
 
 
+# -------------------------------------------------- unary inexact float64
+
+# The four unary float64 inexact math ops (`np.cos`, `np.sin`, `np.exp`,
+# `np.cbrt`), mapped to (ufunc, kernel name).
+UNARY_INEXACT_OPS: dict[str, tuple[np.ufunc, str]] = {
+    COS: (np.cos, "cos_inexact_f64"),
+    SIN: (np.sin, "sin_inexact_f64"),
+    EXP: (np.exp, "exp_inexact_f64"),
+    CBRT: (np.cbrt, "cbrt_inexact_f64"),
+}
+# Types swept in the unary inexact layout sweep.
+UNARY_INEXACT_SWEPT_TYPES = ("f64", "f32", "i64")
+# Layouts where the unary inexact loop is guaranteed to take a plain f64 call.
+UNARY_INEXACT_TAKEN_LAYOUTS = ("contiguous", "unaligned", "strided", "reversed", "readonly", "2d_c", "2d_f")
+# Large sizes checked for each unary inexact kernel.
+UNARY_INEXACT_LARGE_SIZES = (4096, 16384)
+# Edge values per operation for errstate checks where IEEE-754, glibc, and
+# Apple libm agree on reported floating-point flags.
+UNARY_INEXACT_ERRSTATE_VALUES: dict[str, tuple[tuple[str, tuple[float, ...]], ...]] = {
+    COS: (
+        ("ordinary+huge", (0.0, -0.0, 0.5, -1.5, np.pi / 2.0, float(2**20), -1e50, 1e200, float("nan"))),
+        ("infinities", (float("inf"), float("-inf"), 0.0, 1.0)),
+    ),
+    SIN: (
+        ("ordinary+huge", (0.0, -0.0, 0.5, -1.5, np.pi / 2.0, float(2**20), -1e50, 1e200, float("nan"))),
+        ("infinities", (float("inf"), float("-inf"), 0.0, 1.0)),
+        ("subnormal", (1e-315, -1e-315, 0.0, 1.0)),
+    ),
+    EXP: (
+        ("ordinary+infinities", (0.0, -0.0, 1.0, -1.0, 700.0, -700.0, float("inf"), float("-inf"), float("nan"))),
+        ("overflow", (1000.0, 710.0, 0.0, 1.0)),
+        ("underflow", (-1000.0, -800.0, 0.0, 1.0)),
+    ),
+    CBRT: (
+        ("all-classes", (0.0, -0.0, 1.0, -8.0, 27.0, 1e-315, -1e-315, 1e300, float("inf"), float("-inf"), float("nan"))),
+    ),
+}
+
+
+def _unary_call(ufunc: np.ufunc, x: object) -> object:
+    """Call `ufunc(x)`."""
+    return ufunc(x)
+
+
+def _unary_inplace(ufunc: np.ufunc, x: np.ndarray) -> np.ndarray:
+    """Call `ufunc(x, out=x)` in place."""
+    return ufunc(x, out=x)
+
+
+def _unary_overlap(ufunc: np.ufunc, x: np.ndarray) -> np.ndarray:
+    """Call `ufunc(x[1:], out=x[:-1])` with partial overlap (must fall back to NumPy)."""
+    return ufunc(x[1:], out=x[:-1])
+
+
+def _unary_errstate(ufunc: np.ufunc, setting: str, x: np.ndarray) -> np.ndarray:
+    """Call `ufunc(x)` under `np.errstate(all=setting)`."""
+    with np.errstate(all=setting):
+        return ufunc(x)
+
+
+def _unary_arr(vals: tuple[float, ...]) -> tuple[np.ndarray]:
+    """Return a 1-tuple containing a float64 array of `vals`."""
+    return (np.array(vals, dtype=np.float64),)
+
+
+def _unary_large(op: str, n: int) -> tuple[np.ndarray]:
+    """Build a large float64 input exercising the vector fast path of `op`."""
+    rng = np.random.default_rng(SEED + n)
+    if op == EXP:
+        return (rng.uniform(-700.0, 700.0, n),)
+    if op == CBRT:
+        return (rng.standard_normal(n),)
+    return (rng.uniform(-100.0, 100.0, n),)
+
+
+def _unary_built(dtype: str, n: int, variant: Variant) -> tuple[object]:
+    """Build one operand of a unary layout case."""
+    return (variant.build(values(dtype, n, arg="x")),)
+
+
+def unary_inexact_cases(op: str) -> Iterator[Case]:
+    """Yield the `delivery check` cases for one unary float64 inexact math op under `install(inexact=True)`.
+
+    Args:
+        op: One of COS, SIN, EXP, CBRT.
+
+    Yields:
+        The cases covering value classes, errstate flags, layouts, and overlap.
+    """
+    ufunc, kernel_name = UNARY_INEXACT_OPS[op]
+    kernel = kernel_name if HAS_UNARY_INEXACT else None
+    tolerance = spec(kernel_name)
+    for n, _cls, label, make in value_arrays("f64", arg="x"):
+        yield Case(op, f"np.{op}(x) f64 {label}", partial(_made, make), partial(_unary_call, ufunc), kernel,
+                   tolerance=tolerance)
+    for label, vals in UNARY_INEXACT_ERRSTATE_VALUES[op]:
+        for setting in ("raise", "warn", "ignore"):
+            yield Case(op, f"np.errstate(all={setting!r}) np.{op}(x) f64 {label}", partial(_unary_arr, vals),
+                       partial(_unary_errstate, ufunc, setting), kernel, tolerance=tolerance)
+    for n in UNARY_INEXACT_LARGE_SIZES:
+        yield Case(op, f"np.{op}(x) f64 n={n} large", partial(_unary_large, op, n), partial(_unary_call, ufunc), kernel,
+                   tolerance=tolerance)
+        yield Case(op, f"np.{op}(x, out=x) f64 n={n} in place", partial(_unary_large, op, n),
+                   partial(_unary_inplace, ufunc), kernel, tolerance=tolerance)
+    yield Case(op, f"np.{op}(x[1:], out=x[:-1]) f64 overlap", partial(_unary_large, op, 64),
+               partial(_unary_overlap, ufunc), ANY, tolerance=tolerance)
+    for dtype in UNARY_INEXACT_SWEPT_TYPES:
+        for n in (0, *LAYOUT_SIZES):
+            for variant in variants_for(dtype, n):
+                if kernel is None or n == 0:
+                    expect = None
+                elif dtype == "f64":
+                    expect = kernel if variant.name in UNARY_INEXACT_TAKEN_LAYOUTS else ANY
+                elif dtype == "f32":
+                    expect = ANY if "list" in variant.name else None
+                else:
+                    expect = ANY
+                yield Case(op, f"np.{op}(x) {dtype} n={n} layout={variant.name}",
+                           partial(_unary_built, dtype, n, variant), partial(_unary_call, ufunc), expect,
+                           tolerance=tolerance)
+
+
 # --- bottleneck's nanmean, nanstd, nanmin and nanmax -----------------------
 
 # The four functions served through bottleneck, each an operation of its own.
@@ -14341,4 +14468,8 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
 INEXACT_OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "cumsum": partial(cumsum_cases, True),
     "arctan2": partial(atan2_cases, True),
+    "cos": partial(unary_inexact_cases, COS),
+    "sin": partial(unary_inexact_cases, SIN),
+    "exp": partial(unary_inexact_cases, EXP),
+    "cbrt": partial(unary_inexact_cases, CBRT),
 }

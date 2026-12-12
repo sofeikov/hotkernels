@@ -123,6 +123,21 @@ HAS_ATAN2_INEXACT = ON_ARM64 or ON_X86_64
 ATAN2_INEXACT_NOT_BUILT = "ARM64 and x86-64 only: see docs/atan2-design.md"
 # Maximum difference from NumPy allowed by the inexact arctan2 probe, in ULP.
 ATAN2_INEXACT_ULP = 1
+# Unary float64 inexact math loops (`np.cos`, `np.sin`, `np.exp`, `np.cbrt`):
+# clean-room kernels on both ARM64 and x86-64 under install(inexact=True).
+COS, SIN, EXP, CBRT = "cos", "sin", "exp", "cbrt"
+HAS_UNARY_INEXACT = ON_ARM64 or ON_X86_64
+UNARY_INEXACT_NOT_BUILT = "ARM64 and x86-64 only: see docs/lazy-inexact-design.md"
+# Maximum ULP difference from NumPy allowed by each unary inexact probe.
+# cbrt_inexact_f64 is <= 0.51 ULP from exact cbrt, while glibc's cbrt on x86-64
+# deviates up to 3.6 ULP from exact (4 ULP bound).
+COS_INEXACT_ULP = 1
+SIN_INEXACT_ULP = 1
+EXP_INEXACT_ULP = 1
+CBRT_INEXACT_ULP = 4
+# Seed and sample count for the unary inexact float64 probes.
+PROBE_UNARY_SEED = 315
+PROBE_UNARY_N = 256
 
 # The kernel that serves np.nonzero on a one-dimensional mask, and
 # np.flatnonzero: nonzero_from_bool, which writes the indices of a piece of
@@ -718,6 +733,69 @@ def _arctan2() -> list[np.ndarray]:
     """
     y, x = _atan2_operands()
     return [np.arctan2(y, x), np.arctan2(y[::2], x[1::2]), np.arctan2(y[::-1], 1.0), np.arctan2(y, x, out=y)]
+
+
+def _unary_trig_probe(ufunc: np.ufunc) -> list[np.ndarray]:
+    """Probe a float64 trig loop (`np.cos` or `np.sin`) on ordinary, huge, special, strided, and in-place inputs.
+
+    Avoids inputs that raise floating-point flags (`±inf`, subnormals for sin)
+    so install() never triggers warnings or errors under `np.errstate`.
+
+    Args:
+        ufunc: `np.cos` or `np.sin`.
+
+    Returns:
+        The results of `ufunc(x)`, `ufunc(x[::2])`, `ufunc(x[::-1])`, and
+        `ufunc(x, out=x)`, in that order.
+    """
+    rng = np.random.default_rng(PROBE_UNARY_SEED)
+    ordinary = rng.uniform(-100.0, 100.0, PROBE_UNARY_N)
+    # Multiples of pi/2 and huge values that exercise Payne-Hanek.
+    edges = np.array([
+        0.0, -0.0, np.pi / 2.0, -np.pi / 2.0, np.pi, -np.pi, 1e-100, -1e-100,
+        float(2**20), float(-(2**20)), 1e12, -1e50, 1e200, float("nan"),
+    ], dtype=np.float64)
+    x = np.concatenate([ordinary, edges])
+    return [ufunc(x), ufunc(x[::2]), ufunc(x[::-1]), ufunc(x, out=x)]
+
+
+def _exp_probe() -> list[np.ndarray]:
+    """Probe the float64 exp loop on ordinary, boundary, special, strided, and in-place inputs.
+
+    Stays strictly inside `[-708.0, 709.0]` for finite inputs so install()
+    raises no overflow or underflow flag under `np.errstate`.
+
+    Returns:
+        The results of `np.exp(x)`, `np.exp(x[::2])`, `np.exp(x[::-1])`, and
+        `np.exp(x, out=x)`, in that order.
+    """
+    rng = np.random.default_rng(PROBE_UNARY_SEED + 1)
+    ordinary = rng.uniform(-700.0, 700.0, PROBE_UNARY_N)
+    edges = np.array([
+        0.0, -0.0, 1.0, -1.0, 1e-20, -1e-20, 708.0, 709.0, -708.0,
+        float("inf"), float("-inf"), float("nan"),
+    ], dtype=np.float64)
+    x = np.concatenate([ordinary, edges])
+    return [np.exp(x), np.exp(x[::2]), np.exp(x[::-1]), np.exp(x, out=x)]
+
+
+def _cbrt_probe() -> list[np.ndarray]:
+    """Probe the float64 cbrt loop on ordinary, wide-exponent, subnormal, special, strided, and in-place inputs.
+
+    Returns:
+        The results of `np.cbrt(x)`, `np.cbrt(x[::2])`, `np.cbrt(x[::-1])`,
+        and `np.cbrt(x, out=x)`, in that order.
+    """
+    rng = np.random.default_rng(PROBE_UNARY_SEED + 2)
+    exps = rng.integers(-1020, 1020, PROBE_UNARY_N)
+    signs = rng.choice(np.array([-1.0, 1.0]), PROBE_UNARY_N)
+    ordinary = signs * np.ldexp(rng.uniform(0.5, 1.0, PROBE_UNARY_N), exps)
+    edges = np.array([
+        0.0, -0.0, 1.0, -8.0, 27.0, np.ldexp(1.0, -1022), np.ldexp(-1.0, -1050),
+        np.ldexp(1.0, -1074), np.finfo(np.float64).max, float("inf"), float("-inf"), float("nan"),
+    ], dtype=np.float64)
+    x = np.concatenate([ordinary, edges])
+    return [np.cbrt(x), np.cbrt(x[::2]), np.cbrt(x[::-1]), np.cbrt(x, out=x)]
 
 
 def _clip_i64_with(clip: Callable[[np.ndarray, int, int], np.ndarray]) -> np.ndarray:
@@ -1994,6 +2072,12 @@ HOOKS: tuple[Hook, ...] = (
         *((Probe("atan2_f64", _arctan2, exact_only=True),) if ON_ARM64 else ()),
         Probe("atan2_inexact_f64", _arctan2, inexact=True, ulp=ATAN2_INEXACT_ULP),
     )),) if HAS_ATAN2_INEXACT else ()),
+    *((
+        Hook("loop.cos.f64", INNER_LOOP, (Probe("cos_inexact_f64", partial(_unary_trig_probe, np.cos), inexact=True, ulp=COS_INEXACT_ULP),)),
+        Hook("loop.sin.f64", INNER_LOOP, (Probe("sin_inexact_f64", partial(_unary_trig_probe, np.sin), inexact=True, ulp=SIN_INEXACT_ULP),)),
+        Hook("loop.exp.f64", INNER_LOOP, (Probe("exp_inexact_f64", _exp_probe, inexact=True, ulp=EXP_INEXACT_ULP),)),
+        Hook("loop.cbrt.f64", INNER_LOOP, (Probe("cbrt_inexact_f64", _cbrt_probe, inexact=True, ulp=CBRT_INEXACT_ULP),)),
+    ) if HAS_UNARY_INEXACT else ()),
     Hook("function.argmax", FUNCTION, (
         Probe("argmax_f32", partial(_argext_function, np.float32, np.argmax, 1.0)),
         Probe("argmax_f64", partial(_argext_function, np.float64, np.argmax, 1.0)),
@@ -2383,6 +2467,16 @@ KERNELS: tuple[KernelInfo, ...] = (
     # x86-64 under install(inexact=True) (docs/atan2-design.md).
     KernelInfo("atan2_inexact_f64", "np.arctan2", "float64", ATAN2, ("loop.arctan2.f64",),
                unbound_reason=None if HAS_ATAN2_INEXACT else ATAN2_INEXACT_NOT_BUILT),
+    # Clean-room unary transcendental/root kernels (<= 1 ULP from exact) on
+    # ARM64 and x86-64 under install(inexact=True) (docs/lazy-inexact-design.md).
+    KernelInfo("cos_inexact_f64", "np.cos", "float64", COS, ("loop.cos.f64",),
+               unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("sin_inexact_f64", "np.sin", "float64", SIN, ("loop.sin.f64",),
+               unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("exp_inexact_f64", "np.exp", "float64", EXP, ("loop.exp.f64",),
+               unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("cbrt_inexact_f64", "np.cbrt", "float64", CBRT, ("loop.cbrt.f64",),
+               unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
     # The stable kinds only: kind='stable', kind='mergesort' and stable=True.
     KernelInfo("argsort_f64", "np.argsort, stable", "float64", "argsort", ("method.argsort",)),
     KernelInfo("argsort_i64", "np.argsort, stable", "int64", "argsort", ("method.argsort",)),

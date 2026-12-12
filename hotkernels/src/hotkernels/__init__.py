@@ -388,8 +388,11 @@ def install(inexact: bool = False, bottleneck: bool = True) -> None:
         inexact: Also install the kernels whose results are not bit-identical
             to NumPy's. Today those are the float32 and float64 `cumsum`
             kernels (which regroup the additions and are not monotonic for
-            non-negative input) and `atan2_inexact_f64` for `np.arctan2` on
-            float64 (within 1 ULP of NumPy on both ARM64 and x86-64).
+            non-negative input) and the clean-room float64 math kernels
+            `atan2_inexact_f64`, `cos_inexact_f64`, `sin_inexact_f64`,
+            `exp_inexact_f64`, and `cbrt_inexact_f64` for `np.arctan2`,
+            `np.cos`, `np.sin`, `np.exp`, and `np.cbrt` (within 1 ULP of exact
+            on both ARM64 and x86-64).
         bottleneck: Also serve bottleneck's `nanmean`, `nanstd`, `nanmin`,
             `nanmax` and `nanmedian`, bit-identical to bottleneck's own
             results. If bottleneck

@@ -3009,3 +3009,24 @@ def test_dead_operand_lending_in_fused_groups_reuses_buffer_and_replays_on_fault
     got_t = lt.gather()
     want_t = numpy.exp(m0.T) * 2.0 + m1.T
     assert laid_the_same(want_t, got_t) and fuse.STATS.lent == 1
+
+
+def test_enable_inexact_forwards_to_package_and_keeps_fused_equal_to_eager():
+    """`fuse.enable(inexact=True)` installs the package's inexact math kernels and keeps fused == eager bit for bit."""
+    import hotkernels
+
+    fuse.disable()
+    hotkernels.uninstall()
+    try:
+        assert fuse.enable(install=True, inexact=True)
+        assert hotkernels.report().installed and hotkernels.report().inexact
+        a, b = arrays(2, (8192,))
+        a = numpy.clip(a, -10.0, 10.0)
+        eager = numpy.cos(a) * 2.0 + numpy.sin(b) + numpy.exp(a * 0.1) + numpy.cbrt(b)
+        la, lb = lazy.asarray(a), lazy.asarray(b)
+        (fused_val,) = array.gather(lazy.cos(la) * 2.0 + lazy.sin(lb) + lazy.exp(la * 0.1) + lazy.cbrt(lb))
+        assert same(eager, fused_val)
+    finally:
+        fuse.disable()
+        hotkernels.uninstall()
+        fuse.enable(install=False)

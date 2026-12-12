@@ -90,6 +90,9 @@ typedef enum {
     // np.arctan2 on float64: exact on ARM64, clean-room <= 1 ULP on both
     // architectures under install(inexact=True) (hook_loop.c).
     HK_ATAN2_F64, HK_ATAN2_INEXACT_F64,
+    // np.cos, np.sin, np.exp, np.cbrt on float64: clean-room <= 1 ULP on both
+    // architectures under install(inexact=True) (hook_loop.c).
+    HK_COS_INEXACT_F64, HK_SIN_INEXACT_F64, HK_EXP_INEXACT_F64, HK_CBRT_INEXACT_F64,
     // One-dimensional np.nonzero on ARM64, in place of HK_NONZERO_BOOL, which
     // serves it on x86-64 (hook_method.c).
     HK_NONZERO_FROM_BOOL,
@@ -923,6 +926,10 @@ PyObject *hk_try_clip(PyObject *array, PyObject *lo, PyObject *hi, PyObject *out
 #define HK_CLIP_F32_ALIAS 0
 #define HK_CLIP_F64_ALIAS 0
 #endif
+#define HK_COS_INEXACT_F64_ALIAS 1
+#define HK_SIN_INEXACT_F64_ALIAS 1
+#define HK_EXP_INEXACT_F64_ALIAS 1
+#define HK_CBRT_INEXACT_F64_ALIAS 1
 
 // Clip the `n` elements at `data` to [lo, hi] in place with the clip kernel
 // `kernel` (HK_CLIP_F32 or HK_CLIP_F64; for float32 the bounds are float32

@@ -36,6 +36,7 @@ from hotkernels.hooks import (
     HAS_ATAN2_INEXACT,
     HAS_INPLACE_LOOPS,
     HAS_REMAINDER_LOOP,
+    HAS_UNARY_INEXACT,
     LEXSORT_MIN_N,
     NONZERO_1D,
     ON_ARM64,
@@ -968,6 +969,10 @@ def _modulo_unit(x: np.ndarray) -> np.ndarray:
 # inexact kernel on both ARM64 and x86-64 under install(inexact=True).
 ATAN2_F64 = "atan2_f64" if ON_ARM64 else None
 ATAN2_INEXACT_F64 = "atan2_inexact_f64" if HAS_ATAN2_INEXACT else None
+COS_INEXACT_F64 = "cos_inexact_f64" if HAS_UNARY_INEXACT else None
+SIN_INEXACT_F64 = "sin_inexact_f64" if HAS_UNARY_INEXACT else None
+EXP_INEXACT_F64 = "exp_inexact_f64" if HAS_UNARY_INEXACT else None
+CBRT_INEXACT_F64 = "cbrt_inexact_f64" if HAS_UNARY_INEXACT else None
 
 
 def _gradients(n: int) -> tuple:
@@ -1116,6 +1121,10 @@ TAKEN: tuple[Timed, ...] = (
           inexact=True),
     Timed("arctan2", "np.arctan2(m[:, 1], m[:, 0])", "float64, columns of a matrix", _particle_columns, np.arctan2,
           ATAN2_INEXACT_F64, inexact=True),
+    Timed("cos", "np.cos(x)", "float64", partial(_floats, np.float64), np.cos, COS_INEXACT_F64, inexact=True),
+    Timed("sin", "np.sin(x)", "float64", partial(_floats, np.float64), np.sin, SIN_INEXACT_F64, inexact=True),
+    Timed("exp", "np.exp(x)", "float64", partial(_floats, np.float64), np.exp, EXP_INEXACT_F64, inexact=True),
+    Timed("cbrt", "np.cbrt(x)", "float64", partial(_floats, np.float64), np.cbrt, CBRT_INEXACT_F64, inexact=True),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
     Timed("nanargmax", "np.nanargmax(x)", "float64", partial(_floats, np.float64), np.nanargmax, "nanargmax_f64",
           sizes=NANARGMAX_SIZES),

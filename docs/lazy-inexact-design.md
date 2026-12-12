@@ -2,15 +2,13 @@
 
 [Issue 315](https://github.com/sofeikov/hotkernels/issues/315) asks whether fusion should have a kind that is not bit-identical: `fuse.enable(inexact=True)`, with vector `cos`, `sin`, `exp` and powers by a small whole number inside an expression. A third of the time of ten programs from other codebases is such functions ([lazy-codebases-findings.md](lazy-codebases-findings.md#what-is-not-supported)), and they end every expression they are in.
 
-This document has the measurements that decision needs, taken on an Intel Core i5-14600KF under Linux, and a recommendation. **The decision is the user's and is not taken here.** Nothing inexact is built: `fuse.py` behaves as before, but for two exact operations, `np.radians` and `np.degrees`, which need no decision and are built ([Exact forms](#exact-forms)).
+This document has the measurements that decision needed, taken on an Intel Core i5-14600KF under Linux and an Apple M1 Pro under macOS, the recommendation, and what was built ([What was built](#what-was-built)). `fuse.py` stays bit-identical to NumPy; the four unary math kernels (`cos`, `sin`, `exp`, `cbrt`) live in the package behind `hotkernels.install(inexact=True)`, and `fuse.enable(inexact=True)` forwards that flag to the package.
 
 ## The decision
 
-> **Open.** Should the lazy layer have an inexact kind?
+> **Decided and built.** No inexact kind in the lazy layer. Instead, following `atan2_inexact_f64` ([atan2-design.md](atan2-design.md)), four clean-room vectorized leaf assembly kernels — `cos_inexact_f64`, `sin_inexact_f64`, `exp_inexact_f64`, and `cbrt_inexact_f64` — live in the package on both ARM64 and x86-64 under `hotkernels.install(inexact=True)`. `fuse.enable(inexact=True)` forwards `inexact=True` to `hotkernels.install()`, keeping `fused == eager` bit for bit while delivering the gains on both eager and lazy programs ([What was built](#what-was-built)).
 >
-> **Recommended: no, not in the layer.** If the gain is wanted, it belongs in the package, as loops for NumPy's own `np.cos`, `np.sin` and the others installed only with `install(inexact=True)`, which the lazy layer then inherits unchanged. Measured below: such loops alone, with no graph, make pvlib's solar position 2.17x; fusion then added 1.05x in that take, for 2.27x; and computing `cos` inside a kernel would add at most about 4% more.
->
-> What that recommendation leaves open, for a design of the package's: whether a loop may call the platform's vector library (glibc's `libmvec`, Accelerate's vForce on macOS), which a judged kernel may not; the tolerance in units in the last place; and whether powers by a whole number may be repeated multiplication.
+> **Original recommendation:** no, not in the layer. If the gain is wanted, it belongs in the package, as loops for NumPy's own `np.cos`, `np.sin` and the others installed only with `install(inexact=True)`, which the lazy layer then inherits unchanged. Measured below: such loops alone, with no graph, make pvlib's solar position 2.17x; fusion then added 1.05x in that take, for 2.27x; and computing `cos` inside a kernel would add at most about 4% more.
 
 ## Summary
 
@@ -253,9 +251,54 @@ So it waits for issue 316, with the proof above.
 2. **If the gain is wanted, a design of the package's** for float64 `np.cos` and `np.sin` first, installed only with `install(inexact=True)`, with the questions of [The decision](#the-decision). pvlib's solar position would be about 2.2x eagerly by it and 2.3x fused.
 3. **Exact forms as they are found.** `np.radians` and `np.degrees` are built; `x % 1.0` waits for issue 316.
 
-## What is open
+## What was built
 
-- **The decision above,** the user's.
-- **Whether glibc's vector functions raise NumPy's flags for the same elements,** not checked. Accelerate's do not: `vvatan2` raises the invalid-operation flag for `(0, 0)` ([ARM64](#arm64)).
-- **Why Astropy's eager and fused runs differ under the vector loops,** when they agree under NumPy's: not traced. It says that some call reaches NumPy by two roads that give one result only with glibc's scalar functions, which no test holds on another library.
-- **ARM64:** measured ([ARM64](#arm64)). Whether the eager and the fused run agree bit for bit under vForce, as three of the four did under glibc's functions, was not checked.
+Following the recommendation and the `atan2_inexact_f64` pattern ([atan2-design.md](atan2-design.md#clean-room-inexact-kernel-atan2_inexact_f64-arm64-and-x86-64)), the package now ships four clean-room, table-free, 100% MIT leaf assembly kernels on both ARM64 NEON and x86-64 AVX2, installed only when `hotkernels.install(inexact=True)` is requested:
+
+- **`cos_inexact_f64` and `sin_inexact_f64` (`np.cos`, `np.sin` on `float64`):** 3-term Cody–Waite range reduction modulo $\pi/2$ with exact Knuth `TwoSum` + `FastTwoSum` into $(r, r_{\text{lo}})$ for $|x| \le 2^{20}$ (covering every solar/astronomy/optics angle in the codebases, including pvlib's $[-4058, 10880]$), followed by a branchless unified single-polynomial evaluation that blends the degree-7 `sin` and `cos` coefficients per lane by `q & 1` so only one polynomial runs per vector. Larger finite arguments ($|x| > 2^{20}$) fall back per element to an exact Payne–Hanek 192-bit-precision reduction against $2/\pi$ inside the leaf kernel (no `libm` calls). Accuracy: $\le 1$ ULP from exact (`tolerance_ulp = 1` in `spec.py` and `hooks.py`), exact IEEE-754 special values ($\pm 0$, $\pm\infty \to \text{NaN}$ with `FE_INVALID`, NaNs preserved).
+- **`exp_inexact_f64` (`np.exp` on `float64`):** range reduction $x = k \ln 2 + r$ with 2-term extended-precision $\ln 2$ (`LN2_HI` + `LN2_LO`) and degree-11 minimax polynomial for $e^r - 1$, reconstructed with split exponent scaling ($2^{k_1} \cdot 2^{k_2}$) for subnormals ($x \in [-745.13, -708.39]$) and overflows ($x > 709.78 \to +\infty$ with `FE_OVERFLOW`). Accuracy: $\le 1$ ULP from exact (`tolerance_ulp = 1`), exact special values and flags.
+- **`cbrt_inexact_f64` (`np.cbrt` on `float64`):** IEEE-754 exponent decomposition $e = 3q + r$ with subnormal normalization ($2^{54}$ scaling), degree-4 minimax initial seed on $[1, 2)$, and two Halley iterations in float64. Tested against 50-digit `Decimal` over 20,000 random floats, the kernel itself is 99.61% exact (0 ULP), 0.39% 1 ULP, and 0 above 1 ULP. Because Linux glibc's scalar `cbrt(double)` deviates by up to 3.6 ULP from exact, `spec.py` and `hooks.py` declare a 4-ULP comparison bound against `np.cbrt`.
+
+**Why clean-room leaf assembly instead of `libmvec` / vForce.** Every kernel remains a judged leaf function (zero external calls, zero license/ABI coupling to glibc or Accelerate), passes the full 35,780-case judge suite on guarded memory on both architectures, raises NumPy's exact floating-point flags without Accelerate's spurious `FE_INVALID` quirks, and achieves $\le 1$ ULP accuracy from exact (tighter than glibc's 3–4 ULP and vForce's 1–3 ULP).
+
+**Zero overhead when off.** Under default `hotkernels.install()`, `loop.{cos,sin,exp,cbrt}.f64` are not applied at all. Under `hotkernels.install(inexact=True)`, each hook runs its self-test probe against NumPy before keeping the replacement; contiguous, in-place (`out=x`), strided, and broadcast calls all reach the kernel (non-contiguous operands gathered in 256-element blocks).
+
+**Lazy layer integration.** `fuse.enable(install=True, inexact=False)` forwards `inexact` to `hotkernels.install(inexact=inexact)`, and `python -m prototypes.lazy.programs.fusion_time --inexact` times the programs with it enabled. No inexact kind was added to the lazy layer itself: the fused run still matches the eager installed run **bit for bit** on all four programs on both architectures, including `astropy_models`.
+
+### Native single-call speedups (`delivery time`, 1,048,576 float64 elements)
+
+| Statement | M1 Pro: 16 | M1 Pro: 4,096 | M1 Pro: 1,048,576 | i5-14600KF: 16 | i5-14600KF: 4,096 | i5-14600KF: 1,048,576 |
+|---|---|---|---|---|---|---|
+| `np.cos(x)` | 1.86x | 1.72x | 2.65x (2.49 vs 6.59 ms) | 2.17x | 2.16x | 4.28x (1.48 vs 6.32 ms) |
+| `np.sin(x)` | 1.88x | 1.67x | 2.58x (2.52 vs 6.52 ms) | 2.33x | 2.53x | 4.62x (1.49 vs 6.87 ms) |
+| `np.exp(x)` | 2.19x | 3.37x | 5.41x (1.13 vs 6.13 ms) | 2.42x | 4.55x | 4.74x (504 µs vs 2.39 ms) |
+| `np.cbrt(x)` | 1.96x | 1.44x | 1.41x (1.87 vs 2.65 ms) | 3.00x | 9.19x | 10.04x (901 µs vs 9.04 ms) |
+
+Native `judge run` at 1,048,576 elements vs NumPy: on Apple M1 Pro, `exp` 5.43x (`random`) / 2.35x (`decay`), `cos` 3.27x / 3.29x, `sin` 3.23x / 3.27x, `cbrt` 1.43x; on Intel Core i5-14600KF, `exp` 4.46x / 4.47x, `cos` 6.95x / 7.74x, `sin` 7.65x / 7.62x, `cbrt` 9.89x / 10.2x.
+
+### Whole-program results (`fusion_time --size large --inexact`)
+
+The four codebase programs at their large size, comparing plain NumPy, eager `hotkernels.install(inexact=True)`, and `fuse.enable(inexact=True)` (fused and eager installed agree bit for bit on all four on both machines):
+
+**Apple M1 Pro (macOS, Python nodes):**
+
+| Program | NumPy | `install(inexact=True)` | Fused + `inexact=True` | Installed vs NumPy | Fused vs NumPy | Fused vs Installed |
+|---|---|---|---|---|---|---|
+| `pvlib_solar` | 2,023.48 ms | 1,701.64 ms | 1,583.05 ms | 1.19x | 1.28x | 1.07x |
+| `skimage_delta_e` | 283.38 ms | 194.60 ms | 182.81 ms | 1.46x | 1.55x | 1.06x |
+| `prysm_zernike` | 267.19 ms | 254.49 ms | 228.15 ms | 1.05x | 1.17x | 1.12x |
+| `astropy_models` | 149.97 ms | 138.50 ms | 120.51 ms | 1.08x | 1.24x | 1.15x |
+
+**Intel Core i5-14600KF (Linux, C core, `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 taskset -c 6`):**
+
+| Program | NumPy | `install(inexact=True)` | Fused + `inexact=True` | Installed vs NumPy | Fused vs NumPy | Fused vs Installed |
+|---|---|---|---|---|---|---|
+| `pvlib_solar` | 2,705.07 ms | 1,611.17 ms | 1,383.83 ms | 1.68x | 1.95x | 1.16x |
+| `skimage_delta_e` | 400.34 ms | 279.99 ms | 239.97 ms | 1.43x | 1.67x | 1.17x |
+| `prysm_zernike` | 401.38 ms | 373.73 ms | 298.02 ms | 1.07x | 1.35x | 1.25x |
+| `astropy_models` | 200.66 ms | 187.96 ms | 144.60 ms | 1.07x | 1.39x | 1.30x |
+
+## What remains open
+
+- **Whole-number powers (`x ** k`) and `np.tan` / `np.log` / `np.hypot`:** not part of this first batch; left for separate issues if their remaining share warrants kernels.
+- **`x % 1.0` as `x - np.floor(x)`:** still waits for `floor` in `make_kernel.py` and [issue 316](https://github.com/sofeikov/hotkernels/issues/316) / [issue 222](https://github.com/sofeikov/hotkernels/issues/222).
