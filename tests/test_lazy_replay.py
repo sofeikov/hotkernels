@@ -1124,6 +1124,196 @@ def test_bare_small_arrays_preserve_errstate_and_random_programs(bare_small: Non
             assert same(theirs, ours), ("random", seed)
 
 
+# ---- Temporary-array elision for small compound expressions (issue 403). ----
+
+# Element count below NumPy's 256 KiB elision threshold (NPY_MIN_ELIDE_BYTES) and below the ufunc lane's 16,384-element
+# limit: 4,096 float64 elements occupy 32 KiB, large enough to dominate tracemalloc peak memory cleanly.
+ELIDE_TEST_LENGTH = 4_096
+# Byte size of one ELIDE_TEST_LENGTH float64 array, and the peak ceiling that proves at most one array was allocated.
+ELIDE_ARRAY_BYTES = ELIDE_TEST_LENGTH * numpy.dtype(numpy.float64).itemsize
+ELIDE_PEAK_CEILING = int(ELIDE_ARRAY_BYTES * 1.5)
+# Small element count used for adversarial correctness and errstate tests.
+ELIDE_SMALL_LENGTH = 32
+
+
+def test_small_temporary_elision_reuses_buffer_under_install():
+    """Compound small-array statements under `hotkernels.install()` allocate one array and match NumPy bit for bit."""
+    import tracemalloc
+
+    a = numpy.linspace(1.0, 2.0, ELIDE_TEST_LENGTH, dtype=numpy.float64)
+    b = numpy.linspace(0.5, 1.5, ELIDE_TEST_LENGTH, dtype=numpy.float64)
+    expressions: tuple[tuple[str, Callable[[], numpy.ndarray]], ...] = (
+        ("(a + b) * a - b", lambda: (a + b) * a - b),
+        ("7-way sum", lambda: a + b + a + b + a + b + a),
+        ("(a + b) ** 2", lambda: (a + b) ** 2),
+        ("(a + b) ** 0.5", lambda: (a + b) ** 0.5),
+        ("(a + b) ** 3.0", lambda: (a + b) ** 3.0),
+        ("2.0 * (a + b)", lambda: 2.0 * (a + b)),
+        ("a - (b * a)", lambda: a - (b * a)),
+        ("-(a + b)", lambda: -(a + b)),
+        ("abs(a + b)", lambda: abs(a + b)),
+        ("np.sqrt(a + b)", lambda: numpy.sqrt(a + b)),
+    )
+    was_enabled = hotkernels.enabled()
+    if was_enabled:
+        hotkernels.uninstall()
+    try:
+        expected_results = [(label, call()) for label, call in expressions]
+        hotkernels.install()
+        for (label, call), (_, expected) in zip(expressions, expected_results):
+            # Warm once so any ufunc-lane entry is resolved before measuring peak allocations.
+            first = call()
+            assert same(expected, first), label
+            tracemalloc.start()
+            try:
+                tracemalloc.reset_peak()
+                got = call()
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            assert same(expected, got), label
+            assert peak < ELIDE_PEAK_CEILING, (label, peak, ELIDE_PEAK_CEILING)
+    finally:
+        if was_enabled and not hotkernels.enabled():
+            hotkernels.install()
+        elif not was_enabled and hotkernels.enabled():
+            hotkernels.uninstall()
+
+
+def test_small_temporary_elision_reuses_buffer_in_core(by_loop: None):
+    """Compound small-array `LazyArray` expressions elide intermediate arrays and match NumPy bit for bit."""
+    core = array._core
+    assert core is not None
+    a_np = numpy.linspace(1.0, 2.0, ELIDE_SMALL_LENGTH, dtype=numpy.float64)
+    b_np = numpy.linspace(0.5, 1.5, ELIDE_SMALL_LENGTH, dtype=numpy.float64)
+    a = lazy.asarray(a_np)
+    b = lazy.asarray(b_np)
+    z1_np = a_np + 1j * b_np
+    z2_np = b_np - 1j * a_np
+    z1 = lazy.asarray(z1_np)
+    z2 = lazy.asarray(z2_np)
+
+    # Trigger one-time calibration before checking exact elision counts.
+    _ = (a + b) * a - b
+
+    cases: tuple[tuple[str, int, Callable[[], Any], numpy.ndarray], ...] = (
+        ("(a + b) * a - b", 2, lambda: (a + b) * a - b, (a_np + b_np) * a_np - b_np),
+        ("7-way sum", 5, lambda: a + b + a + b + a + b + a, a_np + b_np + a_np + b_np + a_np + b_np + a_np),
+        ("(a + b) ** 2", 1, lambda: (a + b) ** 2, (a_np + b_np) ** 2),
+        ("2.0 * (a + b)", 1, lambda: 2.0 * (a + b), 2.0 * (a_np + b_np)),
+        ("a - (b * a)", 1, lambda: a - (b * a), a_np - (b_np * a_np)),
+        ("-(a + b)", 1, lambda: -(a + b), -(a_np + b_np)),
+        ("complex (z1 + z2) * z1", 1, lambda: (z1 + z2) * z1, (z1_np + z2_np) * z1_np),
+    )
+    for label, expected_elides, call, expected in cases:
+        before = core.elide_count()
+        got = call()
+        after = core.elide_count()
+        assert after - before == expected_elides, (label, after - before, expected_elides)
+        assert same(expected, got.gather() if isinstance(got, LazyArray) else got), label
+
+
+def test_small_temporary_elision_never_mutates_live_or_aliased_arrays(by_loop: None):
+    """Object arrays, C callers, views, read-only arrays, type changes and errstate are never corrupted by elision."""
+    import ctypes
+
+    a_np = numpy.linspace(1.0, 4.0, ELIDE_SMALL_LENGTH, dtype=numpy.float64)
+    b_np = numpy.linspace(0.5, 2.0, ELIDE_SMALL_LENGTH, dtype=numpy.float64)
+
+    # 1. Object array whose element has refcount 1 (NumPy's OBJECT loop passes it with refcnt == 1).
+    for as_lazy in (False, True):
+        x = lazy.asarray(a_np) if as_lazy else a_np
+        y = lazy.asarray(b_np) if as_lazy else b_np
+        obj = numpy.empty(1, dtype=object)
+        tmp = x + y
+        obj[0] = tmp
+        del tmp
+        orig = numpy.array(obj[0]).copy()
+        for op in (lambda o: o + 1.0, lambda o: o * 2.0, lambda o: -o, lambda o: o ** 2):
+            res = op(obj)
+            assert res[0] is not obj[0], ("object array aliased", as_lazy)
+            assert same(orig, numpy.array(obj[0])), ("object array mutated", as_lazy)
+
+    # 2. Direct C-API `PyNumber_Add` caller with a refcount-1 operand must never overwrite it.
+    py_number_add = ctypes.pythonapi.PyNumber_Add
+    py_number_add.argtypes = [ctypes.py_object, ctypes.py_object]
+    py_number_add.restype = ctypes.py_object
+    for as_lazy in (False, True):
+        x = lazy.asarray(a_np) if as_lazy else a_np
+        y = lazy.asarray(b_np) if as_lazy else b_np
+        # Pass a temporary refcount-1 array directly from C via a tiny helper without keeping it on Python's stack.
+        t = py_number_add(x, y)
+        orig = numpy.array(t).copy()
+        u = py_number_add(t, 1.0)
+        assert u is not t and same(orig, numpy.array(t)) and same(orig + 1.0, numpy.array(u))
+
+    # 3. Temporary views (`refcnt == 1`, `owndata == False`) must never mutate their base array.
+    base_np = numpy.arange(ELIDE_SMALL_LENGTH * 2, dtype=numpy.float64)
+    base_copy = base_np.copy()
+    _ = base_np[:ELIDE_SMALL_LENGTH] + 10.0
+    _ = base_np[::2] * 3.0
+    assert same(base_copy, base_np)
+    base_lz = lazy.asarray(base_np.copy())
+    _ = base_lz[:ELIDE_SMALL_LENGTH] + 10.0
+    assert same(base_copy, base_lz.gather())
+
+    # 4. Read-only array and dtype/shape-changing compound operations stay exact.
+    ro = a_np.copy()
+    ro.flags.writeable = False
+    assert same(a_np + 1.0, ro + 1.0)
+    assert same((a_np + b_np) > 2.5, (lazy.asarray(a_np) + lazy.asarray(b_np)) > 2.5)
+    matrix = numpy.ones((4, ELIDE_SMALL_LENGTH), dtype=numpy.float64)
+    assert same((a_np + b_np) + matrix, (lazy.asarray(a_np) + lazy.asarray(b_np)) + lazy.asarray(matrix))
+
+    # 5. Floating-point warnings and errors under `np.errstate` match NumPy when elision triggers.
+    zeros_np = numpy.zeros(ELIDE_SMALL_LENGTH, dtype=numpy.float64)
+    huge_np = numpy.full(ELIDE_SMALL_LENGTH, 1e308, dtype=numpy.float64)
+    for err_fn_np, err_fn_lz in (
+        (lambda: (a_np + b_np) / zeros_np, lambda: (lazy.asarray(a_np) + lazy.asarray(b_np)) / lazy.asarray(zeros_np)),
+        (lambda: (huge_np + 0.0) * 10.0, lambda: (lazy.asarray(huge_np) + 0.0) * 10.0),
+    ):
+        with numpy.errstate(all="warn"):
+            theirs = outcome(err_fn_np)
+            ours = outcome(err_fn_lz)
+        assert same(theirs[0], ours[0]) and ours[1:] == theirs[1:], (theirs, ours)
+        with numpy.errstate(all="raise"):
+            with pytest.raises(FloatingPointError):
+                err_fn_np()
+            with pytest.raises(FloatingPointError):
+                err_fn_lz()
+
+    # 6. Live local variables inside a function (`LOAD_FAST_BORROW` on CPython 3.14 passes them with refcnt == 1)
+    # must never be overwritten by subsequent arithmetic, both for plain arrays under install() and LazyArrays.
+    def _local_plain(src: numpy.ndarray) -> tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]:
+        """Run arithmetic on a refcount-1 local ndarray and return it alongside the derived results."""
+        local = src.copy()
+        scaled = local * 2.0
+        shifted = local + 1.0
+        return local, scaled, shifted
+
+    def _local_lazy(src: LazyArray) -> tuple[LazyArray, LazyArray, LazyArray]:
+        """Run arithmetic on a refcount-1 local LazyArray and return it alongside the derived results."""
+        local = src + 0.0
+        scaled = local * 2.0
+        shifted = local + 1.0
+        return local, scaled, shifted
+
+    was_enabled = hotkernels.enabled()
+    if not was_enabled:
+        hotkernels.install()
+    try:
+        loc_np, sc_np, sh_np = _local_plain(a_np)
+        assert loc_np is not sc_np and loc_np is not sh_np
+        assert same(a_np, loc_np) and same(a_np * 2.0, sc_np) and same(a_np + 1.0, sh_np)
+    finally:
+        if not was_enabled:
+            hotkernels.uninstall()
+
+    loc_lz, sc_lz, sh_lz = _local_lazy(lazy.asarray(a_np))
+    assert loc_lz is not sc_lz and loc_lz is not sh_lz
+    assert same(a_np, loc_lz.gather()) and same(a_np * 2.0, sc_lz.gather()) and same(a_np + 1.0, sh_lz.gather())
+
+
 # NumPy scalar values tested on the left of a `LazyArray` (issue 404).
 LEFT_SCALARS = (
     numpy.float64(2.5),

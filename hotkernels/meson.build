@@ -96,6 +96,7 @@ if kernel_arch != ''
   endif
 
   numpy_include = run_command(py, ['-c', 'import numpy; print(numpy.get_include())'], check: true).stdout().strip()
+  dl_dep = meson.get_compiler('c').find_library('dl', required: false)
   binding = source / '_binding'
   py.extension_module('_binding',
     [binding / 'module.c', binding / 'hook_slot.c', binding / 'hook_loop.c',
@@ -105,6 +106,7 @@ if kernel_arch != ''
     include_directories: include_directories(numpy_include, is_system: true),
     c_args: ['-O3', '-I' + kernel_set],
     override_options: ['c_std=c11', 'warning_level=2'],
+    dependencies: [dl_dep],
     link_with: kernel_libraries,
     subdir: package,
     install: true,

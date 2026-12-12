@@ -28,10 +28,12 @@ CC = "clang"
 LAYER = Path(__file__).resolve().parent
 # The source, and the name the module is imported by.
 SOURCE, MODULE = LAYER / "_core.c", "_core"
-# Flags for every platform: optimised, position-independent, a shared library, with the warnings on.
-FLAGS = ("-O2", "-fPIC", "-shared", "-Wall")
+# Flags for every platform: optimised, position-independent, a shared library, with frame pointers and warnings on.
+FLAGS = ("-O2", "-fno-omit-frame-pointer", "-fPIC", "-shared", "-Wall")
 # On macOS an extension leaves Python's own symbols to be found when it is loaded.
 MACOS_FLAGS = ("-undefined", "dynamic_lookup")
+# On Linux link libdl for `dladdr` used during one-time temporary-elision calibration.
+LINUX_FLAGS = ("-ldl",)
 
 app = typer.Typer(add_completion=False)
 
@@ -63,7 +65,7 @@ def build(force: bool = False) -> Path:
         return built
     if shutil.which(CC) is None:
         raise NoCompiler(f"{CC} is not installed")
-    flags = [*FLAGS, *(MACOS_FLAGS if platform.system() == "Darwin" else ())]
+    flags = [*FLAGS, *(MACOS_FLAGS if platform.system() == "Darwin" else LINUX_FLAGS)]
     includes = [f"-I{sysconfig.get_paths()['include']}", f"-I{numpy.get_include()}"]
     # Compile to a per-process path and rename atomically so parallel test
     # workers cannot observe a half-written shared library.
