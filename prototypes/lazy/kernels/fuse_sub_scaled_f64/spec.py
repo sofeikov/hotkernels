@@ -19,6 +19,7 @@ That is NumPy's `np.nan` on ARM64; on x86-64 it has the sign bit set as well.
 """
 import numpy as np
 
+from judge.draws import any_float
 from judge.spec import In, Kernel, Out, Scalar, ScalarSet, Size
 
 # The NaN this processor's invalid operations give: `np.nan`'s bits on ARM64, those with the sign bit set on x86-64.
@@ -78,10 +79,24 @@ def one_nan(x):
     return y
 
 
+def draw_scalars(rng):
+    """Draw the multiplier at random: any float64, a NaN as DEFAULT_NAN.
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"s": value}, exact in f64.
+    """
+    value = any_float(rng, np.float64, nan=True)
+    return {"s": float(DEFAULT_NAN) if np.isnan(value) else value}
+
+
 KERNEL = Kernel(
     name="fuse_sub_scaled_f64",
     returns="void",
     args=[In("a", "f64", prepare=one_nan), In("b", "f64", prepare=one_nan), Out("out", "f64"), Size("n"), Scalar("s", "f64", S)],
     oracle=oracle,
     scalar_sets=SCALAR_SETS,
+    draw_scalars=draw_scalars,
 )

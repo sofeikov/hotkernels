@@ -28,6 +28,7 @@ caller is in [the kernels' README](../README.md).
 """
 import numpy as np
 
+from judge.draws import any_float
 from judge.spec import In, Kernel, Out, Scalar, ScalarSet, Size
 
 # The default threshold: the middle of a colour channel between 0 and 1, the overlay blend's.
@@ -58,10 +59,23 @@ def oracle(a, b, c, s):
     return np.where(a <= s, b, c)
 
 
+def draw_scalars(rng):
+    """Draw the threshold at random: any float64, `np.nan` included.
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+        {"s": value}, exact in f64.
+    """
+    return {"s": any_float(rng, np.float64, nan=True)}
+
+
 KERNEL = Kernel(
     name="fuse_where_le_f64",
     returns="void",
     args=[In("a", "f64"), In("b", "f64"), In("c", "f64"), Out("out", "f64"), Size("n"), Scalar("s", "f64", THRESHOLD)],
     oracle=oracle,
     scalar_sets=SCALAR_SETS,
+    draw_scalars=draw_scalars,
 )

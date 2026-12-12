@@ -1570,6 +1570,29 @@ def test_the_kernels_in_the_repository_are_what_the_tool_writes(tmp_path: Any, m
         make_kernel.write("where(gt(V0,S0),V1,V2)")
 
 
+def test_every_fused_kernel_with_scalars_draws_them_inside_its_domain():
+    """Every fused spec with scalars defines `draw_scalars`, and any drawn NaN matches `DEFAULT_NAN` where `one_nan` applies."""
+    with numpy.errstate(invalid="ignore"):
+        default_nan_bits = numpy.float64(numpy.float64(numpy.inf) - numpy.float64(numpy.inf)).view(numpy.uint64)
+    # Enough draws to hit `any_float`'s NaN special value with overwhelming probability (about 1 in 52 per draw).
+    probe_draws = 256
+    for path in sorted(make_kernel.KERNELS.glob("*/spec.py")):
+        spec = load_spec(path.parent)
+        scalars = [arg.name for arg in spec.args if type(arg) is Scalar]
+        if not scalars:
+            assert spec.draw_scalars is None, spec.name
+            continue
+        assert spec.draw_scalars is not None, spec.name
+        uses_one_nan = any(arg.prepare is not None for arg in spec.ins)
+        rng = numpy.random.default_rng(0)
+        for _ in range(probe_draws):
+            drawn = spec.draw_scalars(rng)
+            assert set(drawn) == set(scalars), spec.name
+            for value in drawn.values():
+                if uses_one_nan and numpy.isnan(value):
+                    assert numpy.float64(value).view(numpy.uint64) == default_nan_bits, spec.name
+
+
 def test_an_intermediate_the_program_holds_is_computed_once():
     """An intermediate with a name of its own is not computed inside a kernel: its value is wanted again."""
     a, b, c = arrays(3, (200,))
