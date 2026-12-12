@@ -76,3 +76,7 @@ The candidates the design lists for this kernel (`docs/x86-64-design.md`):
 **Verdict for a person to confirm:** assembly, by a small margin on the judge's data (1.07x to 1.2x overall, 1.12x to 1.2x from 65,536 bytes) and a large one on repeated bytes, which the judge does not time. Shipping the C here would be defensible on the judge's figures alone.
 
 Left untried: 32-bit counters, which halve the tables; a pair table of 65,536 entries (slower on ARM64).
+
+## Principle 4 verdict (issue 277)
+
+Re-timed with 3-round `uv run judge run bincount_u8` on the Intel Core i5-14600KF (load 1.04 -> 1.03): `1.04x [0.94 – 1.16] n.s.` overall vs naive C (`0.63x` at `n = 16`, `1.00x–1.01x` at `n = 256..4,096`, `1.14x–1.15x` at 1M–16M, `1.13x` close-output). Below principle 4's `1.20x` bar with no clear large-size or close-placement exception; `x86_64/kernel.s` removed and this kernel now ships as C on x86-64 (`naive.c` updated with `aligned(1)` writes for UBSan).

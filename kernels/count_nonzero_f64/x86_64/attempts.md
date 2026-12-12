@@ -59,3 +59,7 @@ The candidates the design lists for this family (`docs/x86-64-design.md`):
 | Instructions slow on other x86-64 processors | None used |
 
 **Verdict for a person to confirm.** 1.06x over the naive C overall is below the 10% the goal template asks of an assembly kernel. It is never slower from 256 elements up and 1.2x to 1.65x faster at 65,536 and 262,144, where the aligned loads count; it loses at 16 and 64 elements. Removing `x86_64/kernel.s` makes this a C kernel on x86-64, and the figures would support that.
+
+## Principle 4 verdict (issue 277)
+
+Re-timed with 3-round `uv run judge run count_nonzero_f64` on the Intel Core i5-14600KF (load 1.03 -> 1.02): `1.05x [1.04 – 1.06]` overall vs naive C (`0.75x–0.76x` at `n = 16..64`, `0.98x–1.09x` at `n = 256..16,384`, `1.06x–1.12x` at 1M–16M). Below principle 4's `1.20x` bar; `x86_64/kernel.s` removed and this kernel now ships as C on x86-64 (`naive.c` updated with `aligned(1)` reads for UBSan).

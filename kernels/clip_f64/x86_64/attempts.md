@@ -136,3 +136,7 @@ With the output buffer 16 bytes behind its input ("apart" is the same kernel wit
 | overall |  |  | 1.19x [1.19 – 1.19] |  | 1.31x [1.31 – 1.32] |
 
 **Verdict for a person to confirm.** 1.08x over the naive C is below the 10% the goal template asks of an assembly kernel. What the assembly has that the C does not is in the `clip_f32` log: no stall with the output just behind the input, cache-bypassing stores from 24 MB, and the same code as the `float32` kernel. Removing `x86_64/kernel.s` makes this a C kernel on x86-64; the reference C has none of the ARM64 caveats either.
+
+## Principle 4 verdict (issue 277)
+
+Re-timed with 3-round `uv run judge run clip_f64` on the Intel Core i5-14600KF (load 1.45 -> 1.20): `1.06x [1.06 – 1.07]` overall vs naive C (`1.02x n.s.` on `rounded`, `1.03x n.s.` on `rounded, zero_lo`), and `0.65x–0.78x` slower than naive C at 256K–1M on `zero_lo`, `sparse_negative_zeros`, and `rounded` (close-output `1.10x`). Below principle 4's `1.20x` bar and regresses at key L3 sizes; `x86_64/kernel.s` removed and this kernel now ships as C on x86-64 (`naive.c` updated with `aligned(1)` loads/stores for UBSan).

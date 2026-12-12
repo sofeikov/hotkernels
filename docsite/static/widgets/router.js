@@ -102,7 +102,8 @@ const HOOKS = {
 
 // Kernels written in C rather than assembly, and on which architecture.
 const C_KERNELS = {
-  cast_u8_f32: "ARM64", compress_i16: "ARM64", compress_u8: "ARM64", isin_i32: "ARM64", maskfill_f32: "ARM64",
+  cast_u8_f32: "ARM64", compress_i16: "ARM64", compress_u8: "ARM64", isin_i32: "ARM64",
+  maskfill_f32: "both", bincount_u8: "x86-64", count_nonzero_f64: "x86-64", clip_f64: "x86-64",
   argsort_f64: "both", argsort_i64: "both", argsort_u64: "both",
   nanmean_cols_f64: "both", nanstd_cols_f64: "both",
   nanmean_all_f64: "ARM64", nanstd_all_f64: "ARM64",
