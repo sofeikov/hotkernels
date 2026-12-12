@@ -3111,3 +3111,260 @@ def test_shared_dag_signature_differs_from_unshared_tree():
     t_np = (a * b + c) * (a - b)
     want = (t_np + d) * (t_np - d)
     assert same(want, u_val) and same(want, s_val)
+
+
+def test_expression_on_pending_mask_selection_fuses_after_selection(monkeypatch: pytest.MonkeyPatch):
+    """`a[m] * 0.5 + b[m] * c[m]` with a pending mask fuses identically to a mask computed before (issue 402)."""
+    a, b, c = arrays(3, (4_000,))
+    la, lb, lc = lazy.asarray(a), lazy.asarray(b), lazy.asarray(c)
+    one_threshold = float(numpy.sort(a)[1])
+    thresholds = (
+        ("none", -99.0),
+        ("one", one_threshold),
+        ("10pct", float(numpy.quantile(a, 0.1))),
+        ("50pct", 0.0),
+        ("90pct", float(numpy.quantile(a, 0.9))),
+        ("all", 99.0),
+    )
+    for label, threshold in thresholds:
+        eager_m = a < threshold
+        want = a[eager_m] * 0.5 + b[eager_m] * c[eager_m]
+
+        # Mask computed before: baseline fusion plan.
+        computed_m = (la < threshold).gather()
+        fuse.STATS.reset()
+        got_before = (la[computed_m] * 0.5 + lb[computed_m] * lc[computed_m]).gather()
+        before_stats = (dict(fuse.STATS.calls), fuse.STATS.fused_nodes)
+
+        # Mask pending: selection resolves shape and replans remaining nodes.
+        fuse.STATS.reset()
+        pending_m = (la + 0.0) < threshold
+        assert pending_m._node.pending
+        expr = la[pending_m] * 0.5 + lb[pending_m] * lc[pending_m]
+        assert expr._node.pending and not graph.is_known(expr._node.shape)
+        got_pending = expr.gather()
+        pending_stats = (dict(fuse.STATS.calls), fuse.STATS.fused_nodes)
+
+        assert same(want, got_before) and same(want, got_pending), label
+        assert pending_stats == before_stats, label
+        if eager_m.sum() > 1:
+            assert fuse.STATS.fused_nodes == 2 and calls() >= 1, label
+        else:
+            assert fuse.STATS.fused_nodes == 0 and calls() == 0, label
+
+    # Respects `MIN_ELEMENTS` once the real selected length is known.
+    monkeypatch.setattr(fuse, "MIN_ELEMENTS", 1_000)
+    fuse.STATS.reset()
+    small_m = (la + 0.0) < float(numpy.quantile(a, 0.1))  # ~400 elements < 1,000.
+    small_expr = la[small_m] * 0.5 + lb[small_m] * lc[small_m]
+    got_small = small_expr.gather()
+    want_small = a[a < float(numpy.quantile(a, 0.1))] * 0.5 + b[a < float(numpy.quantile(a, 0.1))] * c[a < float(numpy.quantile(a, 0.1))]
+    assert same(want_small, got_small) and fuse.STATS.fused_nodes == 0 and calls() == 0
+
+    fuse.STATS.reset()
+    large_m = (la + 0.0) < 0.0  # ~2,000 elements >= 1,000.
+    large_expr = la[large_m] * 0.5 + lb[large_m] * lc[large_m]
+    got_large = large_expr.gather()
+    want_large = a[a < 0.0] * 0.5 + b[a < 0.0] * c[a < 0.0]
+    assert same(want_large, got_large) and fuse.STATS.fused_nodes == 2 and calls() >= 1
+
+
+def test_reduction_formula_row_sum_and_flatnonzero_on_pending_mask_fuse():
+    """Reductions, derived formula shapes, short-row sums, stacked sums, and `flatnonzero` selections fuse after replanning."""
+    a, b, c = arrays(3, (2_000,))
+    la, lb, lc = lazy.asarray(a), lazy.asarray(b), lazy.asarray(c)
+
+    # Whole-array reduction over a masked expression.
+    fuse.STATS.reset()
+    m = (la + 0.0) < 0.0
+    total = lazy.sum(la[m] * 0.5 + lb[m] * lc[m])
+    assert total._node.pending and graph.is_known(total._node.shape)
+    want_total = numpy.sum(a[a < 0.0] * 0.5 + b[a < 0.0] * c[a < 0.0])
+    assert same(numpy.asarray(want_total), numpy.asarray(total.gather())) and fuse.STATS.fused_nodes >= 2
+
+    # `np.flatnonzero(m)` indexing.
+    fuse.STATS.reset()
+    m_nz = (la + 0.0) < 0.0
+    idx = lazy.flatnonzero(m_nz)
+    expr_nz = la[idx] * 0.5 + lb[idx] * lc[idx]
+    assert expr_nz._node.pending and not graph.is_known(expr_nz._node.shape)
+    want_nz = a[numpy.flatnonzero(a < 0.0)] * 0.5 + b[numpy.flatnonzero(a < 0.0)] * c[numpy.flatnonzero(a < 0.0)]
+    assert same(want_nz, expr_nz.gather()) and fuse.STATS.fused_nodes == 2 and calls() >= 1
+
+    # 2D arrays: derived formula `ravel()` (`3*k`), short-row sum, and stacked-row sum.
+    x2, y2 = arrays(2, (500, 3))
+    lx2, ly2 = lazy.asarray(x2), lazy.asarray(y2)
+    m2_np = x2[:, 0] > 0.0
+
+    fuse.STATS.reset()
+    m2 = (lx2[:, 0] + 0.0) > 0.0
+    expr_ravel = lx2[m2].ravel() * 0.5 + ly2[m2].ravel() * 2.0
+    assert expr_ravel._node.pending and not graph.is_known(expr_ravel._node.shape)
+    assert same(x2[m2_np].ravel() * 0.5 + y2[m2_np].ravel() * 2.0, expr_ravel.gather())
+    assert fuse.STATS.fused_nodes >= 2 and calls() >= 1
+
+    fuse.STATS.reset()
+    m2_row = (lx2[:, 0] + 0.0) > 0.0
+    row_sum = lazy.sum(lx2[m2_row] * ly2[m2_row], axis=-1)
+    assert row_sum._node.pending and not graph.is_known(row_sum._node.shape)
+    assert laid_the_same(numpy.sum(x2[m2_np] * y2[m2_np], axis=-1), row_sum.gather())
+    assert fuse.STATS.calls.get(fuse.ROW_SUMS_OF_PRODUCTS, 0) == 1
+
+    g3 = arrays(1, (500, 4, 2))[0]
+    p3 = arrays(1, (500, 4, 2))[0]
+    lg3, lp3 = lazy.asarray(g3), lazy.asarray(p3)
+    m3_np = p3[:, 0, 0] > 0.0
+    fuse.STATS.reset()
+    m3 = (lp3[:, 0, 0] + 0.0) > 0.0
+    stacked = lazy.sum(lazy.dstack((lp3[m3, :, 0] - 1.0, lp3[m3, :, 1])) * lg3[m3], 2)
+    assert stacked._node.pending and not graph.is_known(stacked._node.shape)
+    want_stacked = numpy.sum(numpy.dstack((p3[m3_np, :, 0] - 1.0, p3[m3_np, :, 1])) * g3[m3_np], 2)
+    assert laid_the_same(want_stacked, stacked.gather())
+    assert fuse.STATS.calls.get(fuse.STACKED_ROW_SUMS, 0) == 1
+
+
+def test_two_independent_and_nested_pending_masks_fuse():
+    """Expressions over two independent masks and nested masks fuse as each mask's length becomes known."""
+    x, y, z = arrays(3, (120, 3))
+    lx, ly, lz = lazy.asarray(x), lazy.asarray(y), lazy.asarray(z)
+    for t1, t2 in ((0.0, 0.0), (99.0, 0.0), (0.0, 99.0)):
+        m1_np, m2_np = x[:, 0] > t1, y[:, 1] > t2
+        want = x[m1_np, 0][:, None] * y[m2_np, 1] + z[m1_np, 0][:, None] * 0.5
+        fuse.STATS.reset()
+        m1, m2 = (lx[:, 0] + 0.0) > t1, (ly[:, 1] + 0.0) > t2
+        expr = lx[m1, 0][:, None] * ly[m2, 1] + lz[m1, 0][:, None] * 0.5
+        assert expr._node.pending and not graph.is_known(expr._node.shape)
+        got = expr.gather()
+        assert same(want, got), (t1, t2)
+        if m1_np.sum() > 0 and m2_np.sum() > 0:
+            assert fuse.STATS.fused_nodes >= 1 and calls() >= 1, (t1, t2)
+        else:
+            assert fuse.STATS.fused_nodes == 0, (t1, t2)
+
+    # Nested masks: `mid[m2]` computes `m1` and `mid` (fusing `mid` after `m1`'s selection), then `nested` fuses too.
+    a, b, c, d = arrays(4, (4_000,))
+    la, lb, lc, ld = lazy.asarray(a), lazy.asarray(b), lazy.asarray(c), lazy.asarray(d)
+    m1_np = a < 0.5
+    mid_np = a[m1_np] * 0.5 + b[m1_np] * c[m1_np]
+    m2_np = mid_np > 0.0
+    want_nested = mid_np[m2_np] * 2.0 + d[m1_np][m2_np] * 3.0
+
+    fuse.STATS.reset()
+    m1 = (la + 0.0) < 0.5
+    mid = la[m1] * 0.5 + lb[m1] * lc[m1]
+    m2 = mid > 0.0
+    nested = mid[m2] * 2.0 + ld[m1][m2] * 3.0
+    del mid
+    assert nested._node.pending
+    got_nested = nested.gather()
+    assert same(want_nested, got_nested)
+    assert fuse.STATS.fused_nodes >= 4 and calls() >= 2
+
+    # Two sequential masks in a single `gather`: second mask is over a known-shape array whose selection follows first.
+    fuse.STATS.reset()
+    ms1 = (la + 0.0) < 0.0
+    first_sel = la[ms1] * 0.5 + lb[ms1] * lc[ms1]
+    ms2 = (ld + 0.0) > 0.0
+    second_sel = ld[ms2] * 2.0 + lc[ms2] * 3.0
+    assert not graph.is_known(first_sel._node.shape) and not graph.is_known(second_sel._node.shape)
+    got_first, got_second = array.gather(first_sel, second_sel)
+    assert same(a[a < 0.0] * 0.5 + b[a < 0.0] * c[a < 0.0], got_first)
+    assert same(d[d > 0.0] * 2.0 + c[d > 0.0] * 3.0, got_second)
+    assert fuse.STATS.fused_nodes == 4 and calls() >= 2
+
+
+def test_pending_mask_mixed_with_known_groups_writes_and_compute_pending():
+    """Replanning coexists with earlier and later known-shape groups, direct stores, deferred writes, and `compute_pending`."""
+    a, b, c, d, e = arrays(5, (2_000,))
+    la, lb, lc, ld, le = (lazy.asarray(arr) for arr in (a, b, c, d, e))
+
+    # Known-shape group before, masked group in the middle, known-shape group + direct store after in one gather.
+    fuse.STATS.reset()
+    before = la * 2.0 + lb * 3.0
+    m = (la + 0.0) < 0.0
+    masked = la[m] * 0.5 + lb[m] * lc[m]
+    after = ld * 4.0 + le * 5.0
+    target_np = d.copy()
+    target_np[1:-1] = d[1:-1] + e[1:-1]
+    target = lazy.array(d)
+    target[1:-1] = ld[1:-1] + le[1:-1]
+
+    got_before, got_masked, got_after, got_target = array.gather(before, masked, after, target)
+    assert same(a * 2.0 + b * 3.0, got_before)
+    assert same(a[a < 0.0] * 0.5 + b[a < 0.0] * c[a < 0.0], got_masked)
+    assert same(d * 4.0 + e * 5.0, got_after)
+    assert same(target_np, got_target)
+    assert fuse.STATS.fused_nodes >= 6
+
+    # Deferred whole-array in-place write on a selection fuses once selection shape is known.
+    fuse.STATS.reset()
+    m_w = (la + 0.0) < 0.0
+    y = la[m_w]
+    y += lb[m_w] * 0.5 + lc[m_w]
+    want_y = a[a < 0.0].copy()
+    want_y += b[a < 0.0] * 0.5 + c[a < 0.0]
+    assert same(want_y, y.gather()) and fuse.STATS.fused_nodes >= 2
+
+    # Held intermediate inside a masked expression is respected by `held_among`.
+    fuse.STATS.reset()
+    m_h = (la + 0.0) < 0.0
+    kept = la[m_h] * 0.5
+    combined = kept + lb[m_h] * lc[m_h]
+    got_combined = combined.gather()
+    assert same(a[a < 0.0] * 0.5 + b[a < 0.0] * c[a < 0.0], got_combined)
+    assert same(a[a < 0.0] * 0.5, kept.gather())
+
+    # `compute_pending` (triggered by writing to an exposed array) also replans masked expressions cleanly.
+    fuse.STATS.reset()
+    exposed = lazy.asarray(d.copy())
+    m_p = (la + 0.0) < 0.0
+    early = lb * 2.0 + lc
+    pending_masked = la[m_p] * 0.5 + lb[m_p] * lc[m_p]
+    exposed[0] = 1.0  # Triggers `compute_pending`.
+    assert not early._node.pending and not pending_masked._node.pending
+    assert same(b * 2.0 + c, early.gather())
+    assert same(a[a < 0.0] * 0.5 + b[a < 0.0] * c[a < 0.0], pending_masked.gather())
+    assert fuse.STATS.fused_nodes >= 3
+
+
+def test_pending_mask_expression_exception_and_forgotten_formula():
+    """Exceptions in a replanned masked expression report at the user's line; forgotten derived formulas still fuse."""
+    a, b, c = arrays(3, (2_000,))
+    b_zero = b.copy()
+    first_selected = int(numpy.flatnonzero(a < 0.0)[0])
+    b_zero[first_selected] = 0.0
+
+    def masked_div(np_mod: Any, x: Any, y: Any, z: Any) -> Any:
+        """Divide by a masked selection that contains zero."""
+        m = (x + 0.0) < 0.0
+        return x[m] / y[m] + z[m]
+
+    with warnings.catch_warnings(record=True) as expected_w:
+        warnings.simplefilter("always")
+        want = masked_div(numpy, a, b_zero, c)
+    with warnings.catch_warnings(record=True) as caught_w:
+        warnings.simplefilter("always")
+        got = masked_div(lazy, lazy.asarray(a), lazy.asarray(b_zero), lazy.asarray(c)).gather()
+    assert same(want, got) and expected_w
+    assert [str(w.message) for w in caught_w] == [str(w.message) for w in expected_w]
+    assert fuse.STATS.flagged == 1
+
+    fuse._flagged.clear()
+    with numpy.errstate(divide="raise"):
+        pending_err = masked_div(lazy, lazy.asarray(a), lazy.asarray(b_zero), lazy.asarray(c))
+    with pytest.raises(FloatingPointError, match="divide by zero"):
+        pending_err.gather()
+
+    # Forgotten derived formula (`3*k`): once `flat` computes, its stand-in resolves directly and downstream arithmetic fuses.
+    x2 = arrays(1, (500, 3))[0]
+    lx2 = lazy.asarray(x2)
+    fuse.STATS.reset()
+    m2 = (lx2[:, 0] + 0.0) > 0.0
+    flat = lx2[m2].ravel()
+    graph._formulas.clear()
+    graph._derived.clear()
+    expr_lost = flat * 2.0 + flat * 3.0
+    del flat
+    m2_np = x2[:, 0] > 0.0
+    want_lost = x2[m2_np].ravel() * 2.0 + x2[m2_np].ravel() * 3.0
+    assert same(want_lost, expr_lost.gather()) and fuse.STATS.fused_nodes >= 2 and calls() >= 1
