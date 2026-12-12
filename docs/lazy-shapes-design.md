@@ -501,6 +501,15 @@ From `rules.py`, `_ordered_shape`, which made the partition on an array of no si
 - **`np.dot` of three dimensions or more, and of an array with none,** is deferred with NumPy's shape, and raises NumPy's message on the line where the shapes do not fit.
 - **The corpus is unchanged.** The tool was run on the twenty-nine programs at the small size before and after: the same 2,607 first-time questions, the same calls deferred, kind for kind, and the same eleven functions not deferred. None of the programs partitions what a mask selected or takes a product of three dimensions.
 
+## shaperules 0.19.0: preconditions and matching measured, dependency bumped
+
+The dependency is now `shaperules>=0.19.0`. No code in `prototypes/lazy/` had to change (`UnsupportedArgument` subclasses `TypeError`, which `sizes.shape_of_call` already catches as `REFUSED`). Running `shadow.py` on the 21 corpus programs that need no extra libraries asks 2,384 first-time questions and gets 0 differing answers.
+
+Versions 0.11.0 to 0.19.0 add library dialects (`torch`, `jax`, `mlx`), sharper facts and layout rules, `sr.requires(..., no_copy=True)` for chain preconditions, and `sr.match_shapes` for matching symbolic shapes against concrete ones. Neither `sr.requires` nor `sr.match_shapes` is added to the runtime path, measured on Apple Silicon:
+
+- **Unseen concrete shapes already stay in C.** `_core.c` computes unseen shapes for ufuncs, `reshape`, slicing, `transpose`, `expand_dims`, `matmul` and `sum` in 0.7 to 4.2 µs (+0.4 to +3.7 µs over fixed shapes) without calling `shaperules`, and `fuse.py`'s `_RECIPES` cache is already shape-independent. Across 6-op and 16-op expressions at 36k to 524k elements, varying shapes every iteration adds 1 to 4 µs to total wall time.
+- **Matching or proving at run time costs more than what is left to save.** `sr.match_shapes` takes 9 to 17 µs per call in Python, and `sr.requires(..., no_copy=True)` takes 0.23 to 1.36 ms cold. Those belong to static tools and ahead-of-time fusion discovery, not the per-call runtime path.
+
 ## How it is checked
 
 - **The shadow is a tool and a test.** `prototypes/lazy/programs/shadow.py` printed the tables of [Every question, asked twice](#every-question-asked-twice). Since 0.9.0 the shapes it would compare are mostly shaperules' own, so it compares what the layer still works out without it: the element type of every call, and the shape of an index of arrays and of the positions of what is not zero. A test runs it at the small size on the programs of the corpus that need no library and fails on any answer of shaperules that differs from the layer's. It holds the two projects to each other on real programs, which neither's own tests do.
@@ -522,6 +531,7 @@ From `rules.py`, `_ordered_shape`, which made the partition on an array of no si
 - **The layer moved to shaperules 0.6.0.** Its formulas are one kind now, and `sizes.py` reads a mask's name with `forms.as_name`. The tool asks the rules 0.6.0 added (indexing by arrays, the products, `np.searchsorted`, the positions of what is not zero, ufuncs outside NumPy), and hands a NumPy scalar by its element type, since `np.float64` is a subclass of `float` and 0.6.0 reads a Python number by its value. The figures for 0.5.1 are kept beside those for 0.6.0.
 - **The layer moved to shaperules 0.9.0, and its shape rules to shaperules.** That was not in the design, which kept the layer's own rules in front; [shaperules 0.9.0](#shaperules-090-the-shapes-are-shaperules) says why it changed and what it measured.
 - **The layer moved to shaperules 0.10.0,** which closed the two issues 0.9.0 filed; [shaperules 0.10.0](#shaperules-0100-partitions-axes-and-products) says what that took and what it widened.
+- **The layer moved to shaperules 0.19.0,** with no code changes required; [shaperules 0.19.0](#shaperules-0190-preconditions-and-matching-measured-dependency-bumped) records the varying-shape measurements showing why `sr.requires` and `sr.match_shapes` stay off the runtime path.
 - **The figures of this document were taken again with the tool,** in Python without the C core. They are a little larger than those the requirements filed in shaperules quote, which came from one run of thirty-seven programs, and were taken once more when `np.dstack` became a node.
 
 ## Open
