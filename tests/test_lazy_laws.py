@@ -13,8 +13,7 @@ what the layer computes for it. These tests hold each one, by its kind:
   side's bits there.
 - A candidate, a law that is true and not applied: its two sides have the
   same bits in plain NumPy, and where its warnings are not NumPy's, the
-  operands that show it still do. The one that is built is run with its
-  switch off and on: NumPy's bits both ways, and applied only when on.
+  operands that show it still do.
 
 The operands are the judge's value classes at every length to 65, every
 tuple of the special values, and every number at the values where an
@@ -71,7 +70,6 @@ FUSION = [law.name for law in laws.LAWS if law.kind is laws.Kind.FUSION]
 WITH_COUNTEREXAMPLE = [law.name for law in laws.LAWS if law.counterexample is not None]
 CANDIDATES = [law.name for law in laws.LAWS if law.kind is laws.Kind.CANDIDATE]
 CANDIDATES_SIDED = [name for name in CANDIDATES if laws.by_name(name).written is not None]
-CANDIDATES_BUILT = [name for name in CANDIDATES if laws.by_name(name).switch is not None]
 CANDIDATES_FLAGGED = [name for name in CANDIDATES if laws.by_name(name).flagged is not None]
 # The floating-point flags a side of a candidate may raise, each made an error to see which side raises one.
 RAISED = {"over": "raise", "invalid": "raise", "divide": "raise"}
@@ -404,38 +402,10 @@ def test_a_candidate_whose_warnings_are_not_numpys_still_differs_in_them(name: s
     assert raises_a_flag(law.written, arrays, numbers) and not raises_a_flag(law.computed, arrays, numbers)
 
 
-@pytest.mark.parametrize("name", CANDIDATES_BUILT)
-def test_a_candidate_that_is_built_is_numpys_and_is_applied_only_when_switched_on(name: str):
-    """Each program of a built candidate has NumPy's bits with its switch off and on, and the law is applied only
-    when it is on, to the programs its condition holds in."""
-    law = laws.by_name(name)
-    before = getattr(fuse, law.switch.name)
-    try:
-        for switched in (False, True):
-            setattr(fuse, law.switch.name, switched)
-            for program in law.programs:
-                for shapes in shapes_of(program):
-                    for special in (False, True):
-                        arrays = program_arrays(program, shapes, special)
-                        numbers = list(NUMBERS[:program.numbers])
-                        fuse.STATS.reset()
-                        got = through_the_layer(program.run, arrays, numbers)
-                        assert same(plain(program.run, arrays, numbers), got), (program.name, shapes, special)
-                        assert (fuse.STATS.shared > 0) == (switched and program.fused), (program.name, shapes, switched)
-                        assert fuse.STATS.flagged == 0
-    finally:
-        setattr(fuse, law.switch.name, before)
-
-
-def test_a_candidate_is_off_unless_the_tests_were_asked_to_turn_it_on(request: pytest.FixtureRequest):
-    """Every switch of a built candidate exists in `fuse.py`, and is off in a run of the tests that did not ask for it."""
-    for switch in laws.Switch:
-        assert getattr(fuse, switch.name) is bool(request.config.getoption("--two-readers")), switch
-
-
 def test_the_candidates_are_the_laws_the_miner_measures():
-    """`programs/candidates.py` measures what each candidate could take, under the name its record has."""
-    assert sorted(CANDIDATES) == sorted(candidates.Candidate)
+    """`programs/candidates.py` measures the seven laws from the literature, under the names their records have."""
+    assert set(CANDIDATES) <= set(candidates.Candidate)
+    assert all(laws.by_name(name).name == name for name in candidates.Candidate)
     assert not any(laws.holds_here(laws.by_name(name)) for name in CANDIDATES)
 
 
@@ -490,7 +460,8 @@ def test_a_fusion_law_is_numpys_and_is_applied_only_where_its_condition_holds(na
                 fuse.STATS.reset()
                 got = through_the_layer(program.run, arrays, numbers)
                 assert same(plain(program.run, arrays, numbers), got), (program.name, shapes, special)
-                assert computed_by_the_layer() == program.fused, (program.name, shapes, special)
+                applied = fuse.STATS.shared > 0 if name == "two-readers" else computed_by_the_layer()
+                assert applied == program.fused, (program.name, shapes, special)
 
 
 @pytest.mark.parametrize("name", [law.name for law in laws.LAWS if law.kind is laws.Kind.READING])
@@ -550,18 +521,12 @@ def test_a_record_that_cannot_be_checked_is_refused():
                          arrays=2, unlimited=laws.SAME_INSTRUCTION)):
         with pytest.raises(laws.BadLaw):
             laws._checked((bad,))
-    built = laws.by_name("two-readers")
     for bad in (laws.Law(name="one-sided", kind=laws.Kind.CANDIDATE, statement="", condition="",
                          written=sided.written, arrays=2),
                 laws.Law(name="with-a-limit", kind=laws.Kind.CANDIDATE, statement="", condition="",
                          written=sided.written, computed=sided.computed, arrays=2, limits=fusion.limits),
-                laws.Law(name="built-with-no-switch", kind=laws.Kind.CANDIDATE, statement="", condition="",
-                         programs=built.programs),
-                laws.Law(name="a-switch-with-no-program", kind=laws.Kind.CANDIDATE, statement="", condition="",
-                         written=sided.written, computed=sided.computed, arrays=2, switch=laws.Switch.SHARE),
-                laws.Law(name="a-law-with-a-switch", kind=laws.Kind.READING, statement="", condition="",
-                         written=sided.written, computed=sided.computed, arrays=2, unlimited=laws.SAME_INSTRUCTION,
-                         switch=laws.Switch.SHARE)):
+                laws.Law(name="with-a-program", kind=laws.Kind.CANDIDATE, statement="", condition="",
+                         programs=fusion.programs)):
         with pytest.raises(laws.BadLaw):
             laws._checked((bad,))
     with pytest.raises(laws.BadLaw):

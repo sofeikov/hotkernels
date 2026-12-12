@@ -1876,11 +1876,17 @@ def test_a_node_held_by_the_program_is_seen_by_its_references():
         del todo
 
 
-def _written(part: Any) -> tuple:
-    """Write a tree down with the number of the node at each term, and nothing that refers to a node."""
+def _written(part: Any, seen: dict[int, int] | None = None) -> tuple:
+    """Write a tree or DAG down with the number of the node at each term, and nothing that refers to a node."""
     if type(part) is fuse.Leaf:
         return (part.kind, part.place)
-    return (part.op, part.node.number, *[_written(operand) for operand in part.operands])
+    if seen is None:
+        seen = {}
+    found = seen.get(id(part))
+    if found is not None:
+        return (None, found)
+    seen[id(part)] = len(seen)
+    return (part.op, part.node.number, *[_written(operand, seen) for operand in part.operands])
 
 
 def _read_operand(operand: Any) -> tuple:
@@ -1902,7 +1908,7 @@ def _described(expressions: list) -> list:
         steps = None if target is None else [(step.name, repr(step.tail), step.shape, step.plain) for step in target.steps]
         described.append((expression.root.number, expression.result, expression.shape, _written(expression.term),
                           [_read_operand(operand) for operand in expression.operands],
-                          None if target is None else target.old.number, steps))
+                          None if target is None else target.old.number, steps, expression.shared))
     return described
 
 
@@ -1924,7 +1930,7 @@ def _read_both_ways(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     find, reading = fuse.find, fuse._reading_core
     compared: list[int] = []
 
-    def both(todo: list, fewest: int = 1, alone: bool = False) -> tuple:
+    def both(todo: list, fewest: int = 1, alone: bool = False, share: bool = False, in_one_run: bool = True) -> tuple:
         """Read a computation's expressions in Python, then in C, and hand on the second after comparing them.
 
         What the first reading found is written down and dropped before the second: an expression refers to
@@ -1932,12 +1938,12 @@ def _read_both_ways(monkeypatch: pytest.MonkeyPatch) -> list[int]:
         """
         fuse._reading_core = lambda: None
         try:
-            found, inside = find(todo, fewest, alone)
+            found, inside = find(todo, fewest, alone, share, in_one_run)
         finally:
             fuse._reading_core = reading
         theirs = (_described(found), sorted(inside))
         del found, inside
-        found, inside = find(todo, fewest, alone)
+        found, inside = find(todo, fewest, alone, share, in_one_run)
         assert (_described(found), sorted(inside)) == theirs
         for expression in found:
             # What the core's reader writes down for planning is what planning works out from the tree.
@@ -3030,3 +3036,78 @@ def test_enable_inexact_forwards_to_package_and_keeps_fused_equal_to_eager():
         fuse.disable()
         hotkernels.uninstall()
         fuse.enable(install=False)
+
+
+def test_two_readers_can_be_switched_off_and_respects_in_one_run(monkeypatch: pytest.MonkeyPatch):
+    """`fuse.SHARE` switches `two-readers` off, and `fuse.SHARE_IN_ONE_RUN` controls whether slices are shared."""
+    a, b, c = arrays(3, (5000,))
+    la, lb, lc = lazy.asarray(a), lazy.asarray(b), lazy.asarray(c)
+    t_np = a * b
+    want = (t_np + c) * (t_np - c)
+
+    fuse.STATS.reset()
+    t = la * lb
+    res = (t + lc) * (t - lc)
+    del t
+    got = res.gather()
+    assert same(want, got) and fuse.STATS.shared == 1
+
+    monkeypatch.setattr(fuse, "SHARE", False)
+    fuse.STATS.reset()
+    t = la * lb
+    res_off = (t + lc) * (t - lc)
+    del t
+    got_off = res_off.gather()
+    assert same(want, got_off) and fuse.STATS.shared == 0
+
+    monkeypatch.setattr(fuse, "SHARE", True)
+    ga, gb = arrays(2, (60, 70))
+    lga, lgb = lazy.asarray(ga), lazy.asarray(gb)
+    part = (slice(1, -1), slice(1, -1))
+    s_np = 0.5 * gb[part]
+    want_slice = (ga[part] + s_np) * (ga[part] - s_np)
+
+    fuse.STATS.reset()
+    s = 0.5 * lgb[part]
+    res_s = (lga[part] + s) * (lga[part] - s)
+    del s
+    assert same(want_slice, res_s.gather()) and fuse.STATS.shared == 0
+
+    monkeypatch.setattr(fuse, "SHARE_IN_ONE_RUN", False)
+    fuse.STATS.reset()
+    s = 0.5 * lgb[part]
+    res_s2 = (lga[part] + s) * (lga[part] - s)
+    del s
+    assert same(want_slice, res_s2.gather()) and fuse.STATS.shared == 1
+
+
+def test_shared_dag_signature_differs_from_unshared_tree():
+    """A shared intermediate's DAG signature does not collide with two identical unshared subtrees in `_RECIPES`."""
+    a, b, c, d = arrays(4, (5000,))
+    la, lb, lc, ld = lazy.asarray(a), lazy.asarray(b), lazy.asarray(c), lazy.asarray(d)
+
+    t1 = (la * lb + lc) * (la - lb)
+    t2 = (la * lb + lc) * (la - lb)
+    unshared_expr = (t1 + ld) * (t2 - ld)
+    del t1, t2
+    todo_u = evaluate._needed([unshared_expr._node])
+    exprs_u, _ = fuse.find(todo_u, fewest=1, share=True, in_one_run=True)
+
+    t = (la * lb + lc) * (la - lb)
+    shared_expr = (t + ld) * (t - ld)
+    del t
+    todo_s = evaluate._needed([shared_expr._node])
+    exprs_s, _ = fuse.find(todo_s, fewest=1, share=True, in_one_run=True)
+
+    assert len(exprs_u) == 1 and exprs_u[0].shared == 0
+    assert len(exprs_s) == 1 and exprs_s[0].shared == 1
+    assert fuse._signature(exprs_u[0].term) != fuse._signature(exprs_s[0].term)
+    if exprs_s[0].signature is not None:
+        assert exprs_s[0].signature == fuse._signature(exprs_s[0].term)
+        assert exprs_u[0].signature == fuse._signature(exprs_u[0].term)
+    # Run both through fusion in both orders and verify exact bits.
+    fuse._RECIPES.clear()
+    u_val, s_val = array.gather(unshared_expr, shared_expr)
+    t_np = (a * b + c) * (a - b)
+    want = (t_np + d) * (t_np - d)
+    assert same(want, u_val) and same(want, s_val)
