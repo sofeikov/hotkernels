@@ -129,9 +129,42 @@ Measured on Apple M1 Pro (macOS, ARM64, CPython 3.12.7, NumPy 2.5.5, load averag
 | `f(x) = x + 1.0` on 16 `float64` (100k calls) | 425.7 ns | 166.9 ns | **130.4 ns** | 1.28x faster than `install()` even for a single op; guard + frame-pop + C dispatch beats Python call overhead |
 | `non_np(x) = x + 1` (500k non-NumPy calls) | 34.5 ns | — | 44.2 ns | **+9.7 ns/call** cold-path tax (+5.7 ns/call at low load) once rejected on first call |
 
-### Full lazy corpus (28 programs, large size, 3 alternating rounds under `hotkernels.install()`)
+### Full lazy corpus (28 programs, large size, 5 alternating rounds, bit-exact)
 
-All 28 eager programs in `prototypes/lazy/programs/corpus.py` ran bit-for-bit identically to NumPy under `replay.enable()`. Apart from `perceptron` (**1.34x**, 561 hits) and `char_rnn` (**1.36x**, 86 hits), the other 26 programs had 0 replay hits (large arrays above `MAX_TAPE_ELEMS = 65_536`, library calls, `complex128`/`float32`, or top-level loops) and remained at **0.95x–1.09x** (within run-to-run noise at load ~15.8), confirming negligible overhead when replay does not apply.
+Every eager program in `prototypes/lazy/programs/corpus.py` was timed across 5 alternating rounds on Apple M1 Pro (CPython 3.12.7, NumPy 2.5.5, quickest of 5, load average 29.6–32.4): plain NumPy, eager `hotkernels.install()`, the **current** lazy state (`get_lazy()` + `fuse.enable()`), and **this PR** (`get_lazy()` + `fuse.enable()` + `replay.enable()`). All 28 programs passed bit-for-bit verification against plain NumPy.
+
+| Program | NumPy (ms) | `install()` (ms) | Current `lazy+fuse` (ms) | PR `lazy+fuse+replay` (ms) | Current vs NumPy | PR vs NumPy | PR vs `install()` | PR vs current | Replay hits |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `regression` | 41.15 | 39.44 | 33.28 | 32.69 | 1.24x | 1.26x | 1.21x | 1.02x | 0 |
+| `attention` | 29.21 | 30.47 | 30.23 | 28.96 | 0.97x | 1.01x | 1.05x | 1.04x | 0 |
+| **`perceptron`** | **32.62** | **24.57** | **22.71** | **16.44** | **1.44x** | **1.98x** | **1.49x** | **1.38x** | **937** |
+| **`char_rnn`** | **36.51** | **27.79** | **31.41** | **21.32** | **1.16x** | **1.71x** | **1.30x** | **1.47x** | **144** |
+| `particle_filter` | 375.84 | 306.18 | 238.57 | 236.39 | 1.58x | 1.59x | 1.30x | 1.01x | 0 |
+| `veros_eos` | 136.73 | 141.87 | 81.05 | 75.98 | 1.69x | 1.80x | 1.87x | 1.07x | 0 |
+| `veros_isoneutral` | 239.45 | 237.36 | 203.10 | 200.70 | 1.18x | 1.19x | 1.18x | 1.01x | 0 |
+| `veros_tke` | 109.37 | 100.70 | 95.20 | 93.88 | 1.15x | 1.16x | 1.07x | 1.01x | 0 |
+| `cavity_flow` | 163.71 | 161.21 | 60.46 | 59.24 | 2.71x | 2.76x | 2.72x | 1.02x | 0 |
+| `hdiff` | 77.86 | 70.92 | 33.23 | 32.20 | 2.34x | 2.42x | 2.20x | 1.03x | 0 |
+| `black_scholes` | 94.20 | 92.42 | 90.57 | 90.94 | 1.04x | 1.04x | 1.02x | 1.00x | 0 |
+| `gray_scott` | 109.13 | 107.53 | 75.38 | 73.76 | 1.45x | 1.48x | 1.46x | 1.02x | 0 |
+| `wave` | 95.93 | 95.62 | 67.02 | 68.75 | 1.43x | 1.40x | 1.39x | 0.97x | 0 |
+| `trimesh_mesh` | 183.45 | 134.68 | 135.74 | 134.88 | 1.35x | 1.36x | 1.00x | 1.01x | 0 |
+| `sklearn_metrics` | 1044.21 | 219.45 | 220.60 | 218.50 | 4.73x | 4.78x | 1.00x | 1.01x | 0 |
+| `empyrical_stats` | 1338.53 | 290.26 | 280.81 | 280.40 | 4.77x | 4.77x | 1.04x | 1.00x | 0 |
+| `skimage_pipeline` | 1251.79 | 1043.28 | 1038.10 | 1056.15 | 1.21x | 1.19x | 0.99x | 0.98x | 0 |
+| `pandas_sales` | 504.34 | 369.08 | 370.50 | 370.75 | 1.36x | 1.36x | 1.00x | 1.00x | 0 |
+| `astropy_timeseries` | 1641.04 | 1186.78 | 1180.43 | 1165.50 | 1.39x | 1.41x | 1.02x | 1.01x | 0 |
+| `example` | 46.40 | 7.55 | 8.11 | 7.92 | 5.72x | 5.86x | 0.95x | 1.02x | 0 |
+| `flame` | 147.83 | 78.15 | 79.43 | 80.52 | 1.86x | 1.84x | 0.97x | 0.99x | 0 |
+| `azimint_naive` | 186.66 | 59.52 | 62.12 | 60.99 | 3.00x | 3.06x | 0.98x | 1.02x | 0 |
+| `azimint_hist` | 127.75 | 57.74 | 58.03 | 59.46 | 2.20x | 2.15x | 0.97x | 0.98x | 0 |
+| `mandelbrot1` | 157.72 | 141.96 | 143.00 | 141.97 | 1.10x | 1.11x | 1.00x | 1.01x | 0 |
+| `mandelbrot2` | 174.60 | 144.07 | 146.66 | 144.60 | 1.19x | 1.21x | 1.00x | 1.01x | 0 |
+| `make_decision` | 144.37 | 87.20 | 70.65 | 70.53 | 2.04x | 2.05x | 1.24x | 1.00x | 0 |
+| `pandas_filter` | 181.71 | 23.44 | 24.06 | 23.36 | 7.55x | 7.78x | 1.00x | 1.03x | 0 |
+| `equalize_hist` | 146.85 | 131.46 | 131.33 | 131.21 | 1.12x | 1.12x | 1.00x | 1.00x | 0 |
+
+The other 26 programs had 0 replay hits (large arrays above `MAX_TAPE_ELEMS = 65_536`, library calls, `complex128`/`float32`, or top-level loops) and remained at **0.97x–1.07x** of current `lazy+fuse`, confirming negligible overhead when replay does not apply while preserving all existing large-array fusion gains (`cavity_flow` 2.76x, `hdiff` 2.42x, `veros_eos` 1.80x, `particle_filter` 1.59x, `gray_scott` 1.48x, `wave` 1.40x).
 
 ## What changed in the building (empirical findings)
 
