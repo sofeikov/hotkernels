@@ -18,6 +18,7 @@ import numpy as np
 import typer
 
 from . import bench as B
+from . import cores
 from . import rounds as R
 from . import selftest as S
 from .build import ARCH, BUILD, CC, ROOT, BuildError, build_asm
@@ -86,6 +87,10 @@ UnlockedOpt = typer.Option(
          "judge; never for agent runs.",
 )
 QuickOpt = typer.Option(False, "--quick", help="Two sizes and a third of the samples, as a smoke test.")
+RoundsOpt = typer.Option(
+    B.RUN_ROUNDS, "--rounds", min=1, max=B.MAX_ROUNDS,
+    help="Fresh processes to split the timing across (1 for a single process).",
+)
 
 
 @app.callback()
@@ -179,8 +184,19 @@ def machine() -> str:
     return platform.processor() or platform.machine()
 
 
-def environment(locked: bool) -> dict:
-    """Describe where and how a report was produced, for the JSON record."""
+def environment(locked: bool, load_before: float | None = None,
+                load_after: float | None = None) -> dict:
+    """Describe where and how a report was produced, for the JSON record.
+
+    Args:
+        locked: Whether the reference files matched the main branch.
+        load_before: One-minute load average when timing started, or None.
+        load_after: One-minute load average when timing finished, or None.
+
+    Returns:
+        Platform, tool versions, git revision, lock status, load averages and
+        UTC timestamp.
+    """
     clang = subprocess.run([CC, "--version"], capture_output=True, text=True).stdout
     return {
         "arch": ARCH,
@@ -192,8 +208,60 @@ def environment(locked: bool) -> dict:
         "git_head": _git("rev-parse", "--short", "HEAD").stdout.strip(),
         "git_dirty": bool(_git("status", "--porcelain").stdout.strip()),
         "reference_locked": locked,
+        "load_average": load_before,
+        "load_average_end": load_after,
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+
+
+def _peak_load(load_before: float | None, load_after: float | None) -> float | None:
+    """Return the higher of the start and end load averages, or None if neither is known.
+
+    Args:
+        load_before: One-minute load average before the run, or None.
+        load_after: One-minute load average after the run, or None.
+
+    Returns:
+        The larger available load average, or None.
+    """
+    present = [v for v in (load_before, load_after) if v is not None]
+    return max(present) if present else None
+
+
+def _format_load(load_before: float | None, load_after: float | None) -> str:
+    """Format the start and end load averages for a timing table header.
+
+    Args:
+        load_before: One-minute load average before the run, or None.
+        load_after: One-minute load average after the run, or None.
+
+    Returns:
+        A suffix starting with `, load ` (for example `, load 0.85 -> 0.92` or
+        `, load 0.85`), or an empty string when no load was recorded.
+    """
+    if load_before is None and load_after is None:
+        return ""
+    if load_after is None or load_before == load_after:
+        return f", load {load_before:.2f}"
+    if load_before is None:
+        return f", load {load_after:.2f}"
+    return f", load {load_before:.2f} -> {load_after:.2f}"
+
+
+def _per_round_budget(samples: int, rounds: int) -> tuple[int, int]:
+    """Split a sweep's sample limits evenly across `rounds` fresh processes.
+
+    Args:
+        samples: Total maximum samples per contender per size across the run.
+        rounds: Number of fresh processes (at least 1).
+
+    Returns:
+        `(per_round_samples, per_round_min)` so that `rounds` processes keep
+        the same total maximum and minimum sample budget as a single process.
+    """
+    per_round = max(1, samples // rounds)
+    per_round_min = max(1, (B.MIN_SAMPLES + rounds - 1) // rounds)
+    return per_round, per_round_min
 
 
 def _log_progress(dist: str, n: int) -> None:
@@ -206,29 +274,61 @@ def _sweep(quick: bool) -> tuple[list[int], int]:
     return (B.QUICK_SIZES, B.QUICK_SAMPLES) if quick else (B.SIZES, B.SAMPLES)
 
 
-def run_bench(built: Built, quick: bool, locked: bool) -> dict:
-    """Time the kernel against naive C and NumPy and return the full report."""
+def run_bench(built: Built, quick: bool, locked: bool, rounds: int = B.RUN_ROUNDS) -> dict:
+    """Time the kernel against naive C and NumPy and return the full report.
+
+    Args:
+        built: Compiled artefacts of the kernel, naive C and harness.
+        quick: Whether to use the short smoke-test sweep.
+        locked: Whether the reference files matched the main branch.
+        rounds: Fresh processes to pool the main table across (1 for a single
+            process with bootstrap intervals; 2 or more for cross-process
+            Student's t intervals).
+
+    Returns:
+        The full timing report dictionary ready for `log_bench` and JSON output.
+    """
     k = built.k
     harness = B.Harness(k, built.harness)
     naive_fn, _naive_lib = B.function_address(built.naive, k.name)
     contenders: dict[str, int | None] = {NAIVE: naive_fn, NUMPY: None}
+    libraries: dict[str, Path | None] = {NAIVE: built.naive, NUMPY: None}
     # A kernel without assembly is its naive C, measured against NumPy alone.
     subject, baselines = NAIVE, [NUMPY]
     if built.kernel:
         kernel_fn, _kernel_lib = B.function_address(built.kernel, k.name)
         contenders = {KERNEL: kernel_fn, **contenders}
+        libraries = {KERNEL: built.kernel, **libraries}
         subject, baselines = KERNEL, [NAIVE, NUMPY]
     sizes, samples = _sweep(quick)
 
+    load_before = cores.load_average()
     canary_before = harness.canary()
-    data = B.measure(k, harness, contenders, sizes, samples, _log_progress)
+    per_round = samples
+    if rounds > 1:
+        per_round, per_round_min = _per_round_budget(samples, rounds)
+        try:
+            measured = R.measure(k, built.kernel_dir, built.harness, libraries,
+                                 sizes, per_round, rounds, harness.core,
+                                 min_samples=per_round_min)
+        except RuntimeError as e:
+            log.error("\ncannot time: %s", e)
+            raise typer.Exit(EXIT_FAILED)
+        report = B.analyse_rounds(measured, subject, baselines)
+    else:
+        data = B.measure(k, harness, contenders, sizes, samples, _log_progress)
+        report = B.analyse(data, subject, baselines)
     close = _close_output(k, harness, subject, contenders, sizes, samples)
     canary_after = harness.canary()
+    load_after = cores.load_average()
 
-    report = B.analyse(data, subject, baselines)
-    report.update(kernel=k.name, samples=samples, subject=subject, baselines=baselines,
-                  warnings=B.noise_warnings(canary_before, canary_after, harness.core),
-                  environment=environment(locked))
+    report.update(
+        kernel=k.name, samples=samples, rounds=rounds, samples_per_round=per_round,
+        subject=subject, baselines=baselines,
+        warnings=B.noise_warnings(canary_before, canary_after, harness.core,
+                                  load=_peak_load(load_before, load_after)),
+        environment=environment(locked, load_before, load_after),
+    )
     if close:
         report["close_output"] = close
     pools = B.numpy_pools(k, sizes)
@@ -285,8 +385,13 @@ def _bench_notes(report: dict) -> list[str]:
 def log_bench(report: dict) -> None:
     """Log the timing table for a kernel against naive C and NumPy."""
     env = report["environment"]
-    title = (f"{report['kernel']} ({env['arch']}, {env['machine']}), NumPy {env['numpy']}, "
-             f"up to {report['samples']} samples per point")
+    rounds = report.get("rounds", 1)
+    if rounds > 1:
+        sampling = f"{rounds} rounds of up to {report['samples_per_round']} samples per point"
+    else:
+        sampling = f"up to {report['samples']} samples per point"
+    load = _format_load(env.get("load_average"), env.get("load_average_end"))
+    title = f"{report['kernel']} ({env['arch']}, {env['machine']}), NumPy {env['numpy']}, {sampling}{load}"
     log.info(render("timing.txt.j2", title=title, warnings=report["warnings"], report=report,
                     kernel=report["subject"], baselines=report["baselines"], labels=_BENCH_LABELS,
                     notes=_bench_notes(report), verdict=None).rstrip())
@@ -337,7 +442,12 @@ def check_command(
 
 
 @app.command()
-def bench(kernel: str = KernelArg, quick: bool = QuickOpt, unlocked: bool = UnlockedOpt) -> None:
+def bench(
+    kernel: str = KernelArg,
+    quick: bool = QuickOpt,
+    rounds: int = RoundsOpt,
+    unlocked: bool = UnlockedOpt,
+) -> None:
     """Timing report only, without the correctness check."""
     kernel_dir, is_fixture = resolve(kernel)
     locked = guard(kernel, kernel_dir, is_fixture, unlocked)
@@ -345,7 +455,7 @@ def bench(kernel: str = KernelArg, quick: bool = QuickOpt, unlocked: bool = Unlo
     if failure:
         log.info(format_result(CheckResult(k.name, False, failure), kernel))
         raise typer.Exit(EXIT_FAILED)
-    report = run_bench(built, quick, locked)
+    report = run_bench(built, quick, locked, rounds=rounds)
     log_bench(report)
     save_run(report, record=False)
 
@@ -354,6 +464,7 @@ def bench(kernel: str = KernelArg, quick: bool = QuickOpt, unlocked: bool = Unlo
 def run(
     kernel: str = KernelArg,
     quick: bool = QuickOpt,
+    rounds: int = RoundsOpt,
     record: bool = typer.Option(False, "--record", help="Also save the report under results/."),
     unlocked: bool = UnlockedOpt,
 ) -> None:
@@ -362,7 +473,7 @@ def run(
     locked = guard(kernel, kernel_dir, is_fixture, unlocked)
     result = _checked(kernel, kernel_dir)
     log.info("")
-    report = run_bench(result.built, quick, locked)
+    report = run_bench(result.built, quick, locked, rounds=rounds)
     report["correctness"] = {"cases": result.cases, "fresh_seed": result.fresh_seed}
     log_bench(report)
     save_run(report, record)
@@ -433,22 +544,27 @@ def compare(
 
     harness = B.Harness(k, built.harness)
     sizes, samples = _sweep(quick)
-    per_round = max(1, samples // B.COMPARE_ROUNDS)
+    per_round, per_round_min = _per_round_budget(samples, B.COMPARE_ROUNDS)
+    load_before = cores.load_average()
     canary_before = harness.canary()
     try:
         measured = R.measure(k, kernel_dir, built.harness, {NEW: built.kernel, OLD: old_dylib},
-                             sizes, per_round, B.COMPARE_ROUNDS, harness.core)
+                             sizes, per_round, B.COMPARE_ROUNDS, harness.core,
+                             min_samples=per_round_min)
     except RuntimeError as e:
         log.error("\ncannot compare: %s", e)
         raise typer.Exit(EXIT_FAILED)
     canary_after = harness.canary()
+    load_after = cores.load_average()
 
     report = B.analyse_rounds(measured, NEW, [OLD])
     log.info("\n" + render(
         "timing.txt.j2",
         title=(f"{k.name} ({ARCH}): working copy vs {against}, "
-               f"{B.COMPARE_ROUNDS} rounds of up to {per_round} samples per point"),
-        warnings=B.noise_warnings(canary_before, canary_after, harness.core),
+               f"{B.COMPARE_ROUNDS} rounds of up to {per_round} samples per point"
+               f"{_format_load(load_before, load_after)}"),
+        warnings=B.noise_warnings(canary_before, canary_after, harness.core,
+                                  load=_peak_load(load_before, load_after)),
         report=report, kernel=NEW, baselines=[OLD], labels=_COMPARE_LABELS, notes=[],
         verdict=_compare_verdict(report["overall"][f"vs_{OLD}"]),
     ).rstrip())

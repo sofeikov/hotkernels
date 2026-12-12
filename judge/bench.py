@@ -60,10 +60,16 @@ MIN_SAMPLES = 30
 # builds somewhere else and draws the offset again, so the spread between
 # rounds is the uncertainty that matters, and the interval is built from it.
 COMPARE_ROUNDS = 5
+# `run` and `bench` split their samples across this many fresh processes by
+# default, so placement and run-to-run drift enter the 95% interval rather than
+# producing single-process intervals that re-runs fall outside (issues 12, 51).
+RUN_ROUNDS = 3
 # Two-sided 95% points of Student's t distribution, by degrees of freedom:
 # what a mean of that many rounds plus one needs to turn its standard error
 # into a 95% interval.
 _T_95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262}
+# Largest round count `_T_95` supports (one more than its highest degrees of freedom).
+MAX_ROUNDS = max(_T_95) + 1
 
 # A reduced run for smoke tests: two sizes, a third of the samples.
 QUICK_SIZES = [1024, 65536]
@@ -274,7 +280,7 @@ def _calibrate(run: Callable[[int], int]) -> tuple[int, float]:
     return reps, elapsed / trial * reps
 
 
-def _sample_count(sample_ns: list[float], samples: int) -> int:
+def _sample_count(sample_ns: list[float], samples: int, min_samples: int = MIN_SAMPLES) -> int:
     """Decide how many samples to take of each contender at one size.
 
     The time a size is given is fixed: what `samples` samples of
@@ -284,14 +290,17 @@ def _sample_count(sample_ns: list[float], samples: int) -> int:
     Args:
         sample_ns: How long one sample of each contender lasts, in nanoseconds.
         samples: The most samples to take of each contender.
+        min_samples: The fewest samples to take of each contender, capped by
+            `samples`. Scaled down per round when a run is split across fresh
+            processes so slow sizes keep the same total budget.
 
     Returns:
         The number of samples of each contender that fit the time, at most
-        `samples` and at least MIN_SAMPLES, or `samples` if that is smaller.
+        `samples` and at least `min_samples`, or `samples` if that is smaller.
     """
     budget_ns = samples * TARGET_SAMPLE_NS * len(sample_ns)
     fitting = int(budget_ns / max(sum(sample_ns), 1))
-    return max(min(MIN_SAMPLES, samples), min(samples, fitting))
+    return max(min(min_samples, samples), min(samples, fitting))
 
 
 @dataclass
@@ -421,7 +430,8 @@ def _timing_setup(k: Kernel, harness: Harness, contenders: dict[str, int | None]
 
 def measure(k: Kernel, harness: Harness, contenders: dict[str, int | None],
             sizes: list[int] = SIZES, samples: int = SAMPLES,
-            progress: Callable[[str, int], None] | None = None) -> Measurements:
+            progress: Callable[[str, int], None] | None = None,
+            min_samples: int = MIN_SAMPLES) -> Measurements:
     """Time every contender at every size, for each input distribution.
 
     Samples from the contenders are interleaved, and the starting contender
@@ -438,6 +448,7 @@ def measure(k: Kernel, harness: Harness, contenders: dict[str, int | None],
         sizes: Element counts to time. Those below the kernel's `min_n` are skipped.
         samples: Timing samples per contender per size.
         progress: Called with (table name, size) after each size finishes.
+        min_samples: Fewest samples per contender at slow sizes.
 
     Returns:
         The samples, in nanoseconds per call, by table name, size and contender.
@@ -450,7 +461,7 @@ def measure(k: Kernel, harness: Harness, contenders: dict[str, int | None],
             if n < k.min_n:
                 continue
             setup = _timing_setup(k, harness, contenders, dist, n, scalars)
-            data[label][n] = _sample(setup.runners, samples)
+            data[label][n] = _sample(setup.runners, samples, min_samples)
             if progress:
                 progress(label, n)
     return data
@@ -513,7 +524,8 @@ def measure_close(k: Kernel, harness: Harness, subject: str, contenders: dict[st
     return data
 
 
-def _sample(runners: dict[str, Callable[[int], int]], samples: int) -> dict[str, np.ndarray]:
+def _sample(runners: dict[str, Callable[[int], int]], samples: int,
+            min_samples: int = MIN_SAMPLES) -> dict[str, np.ndarray]:
     """Take interleaved timing samples of several contenders on the same inputs.
 
     Args:
@@ -522,13 +534,14 @@ def _sample(runners: dict[str, Callable[[int], int]], samples: int) -> dict[str,
         samples: The most samples to take of each contender. Fewer are taken
             where calls are slow (see `_sample_count`); every contender gets
             the same number.
+        min_samples: Fewest samples to take of each contender at slow sizes.
 
     Returns:
         Contender name -> array of nanoseconds per call, one entry per sample.
     """
     calibrated = {name: _calibrate(run) for name, run in runners.items()}
     reps = {name: count for name, (count, _) in calibrated.items()}
-    samples = _sample_count([lasting for _, lasting in calibrated.values()], samples)
+    samples = _sample_count([lasting for _, lasting in calibrated.values()], samples, min_samples)
     times: dict[str, list[float]] = {name: [] for name in runners}
     order = list(runners)
     for sample in range(samples):
@@ -690,7 +703,8 @@ def low_power_mode() -> bool:
 
 
 def noise_warnings(canary_before: int, canary_after: int,
-                   core: cores.Claim | None = None) -> list[str]:
+                   core: cores.Claim | None = None,
+                   load: float | None = None) -> list[str]:
     """Return warnings to show if the machine was too noisy to trust the timings.
 
     Args:
@@ -698,6 +712,8 @@ def noise_warnings(canary_before: int, canary_after: int,
         canary_after: Its time after the run.
         core: The core the timing thread was pinned to, from the harness; None
             where threads are not pinned.
+        load: Peak one-minute load average observed for the run, or None to
+            read the current load average inside `cores.throttle_warnings`.
 
     Returns:
         One warning per sign of trouble; empty when the timings can be trusted.
@@ -711,5 +727,5 @@ def noise_warnings(canary_before: int, canary_after: int,
         )
     if low_power_mode():
         warnings.append("NOISY MACHINE: Low Power Mode is on. Timings are not representative.")
-    warnings += [f"NOISY MACHINE: {problem}" for problem in cores.throttle_warnings(core)]
+    warnings += [f"NOISY MACHINE: {problem}" for problem in cores.throttle_warnings(core, load=load)]
     return warnings

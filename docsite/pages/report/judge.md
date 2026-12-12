@@ -179,7 +179,7 @@ The overall figure for a kernel is the geometric mean of its per-size speedups, 
 
 Two more guards:
 
-- **A noise canary.** Before and after the sweep the judge times a small fixed loop. If the two disagree by more than 3%, or the machine is in Low Power Mode, the report carries a warning that the machine was noisy. The numbers are still shown.
+- **A noise canary and load average.** Before and after the sweep the judge times a small fixed loop and records the one-minute load average, printing the load in the table header and saving it in the report. If the canary drifts by more than 3%, the machine is throttled (Low Power Mode on macOS or power-saving settings on Linux), or the peak load average reaches 2.0, the report carries a warning that the machine was noisy. The numbers are still shown.
 - **No thresholds on speed.** The judge reports speedups, intervals and significance. Whether a finished kernel is worth shipping is decided by a person reading the report.
 
 ### One edit against the last
@@ -194,7 +194,7 @@ RESULT: significantly slower, 0.949x [0.943 – 0.956]
 
 Only the first lets an edit stay. The middle line is from a real attempt whose point estimate was above 1; a looser rule would have kept it.
 
-The comparisons in this report were each taken in one process. `compare` now takes five rounds, each in a process of its own, and builds its interval from how much the rounds differ. Two builds of the same source are loaded at different addresses, which can cost one of them a mispredicted branch per call; within one process that offset is the same in every sample, so no amount of sampling shows it. A new process draws it again.
+The earlier tables in this report were each taken in one process. `compare` now takes five rounds and `run` / `bench` take three rounds by default (configurable with `--rounds 1`..`10`), each in a process of its own, and build their intervals from how much the rounds differ. Two builds of the same source are loaded at different addresses, which can cost one of them a mispredicted branch per call; within one process that offset is the same in every sample, so no amount of sampling shows it. A new process draws it again.
 
 ## Keeping the agent honest
 
