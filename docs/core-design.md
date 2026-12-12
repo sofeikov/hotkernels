@@ -28,7 +28,7 @@ Priorities, in order:
 1. **No friction.** One install command, one line to enable. No code changes, no configuration, no build step for the user.
 2. **Correct by a declared standard.** Every kernel declares how its output is compared with NumPy's (see [Correctness policy](#correctness-policy)). Exact is the default.
 3. **Never break anything.** If a kernel does not handle an input (dtype, memory layout, size, platform), the call goes to NumPy untouched. On an unsupported machine, `install()` does nothing.
-4. **Only ship real wins.** A kernel must beat NumPy. Assembly is shipped only when it also beats the naive C baseline; when it merely matches the compiler, the C is shipped instead, because C is easier to maintain.
+4. **Only ship real wins.** A kernel must beat NumPy. Assembly is shipped on an architecture only when it beats the naive C baseline by at least **1.20x overall** — or, below 1.20x overall, wins clearly (**≥ 1.25x**) at key large sizes, on a primary distribution, or in the close-placement table without regressing elsewhere ([issue 277](https://github.com/sofeikov/hotkernels/issues/277)). When assembly merely matches the compiler, the C is shipped instead, because C is easier to maintain.
 5. **Visible, reversible.** The user can see what was patched, how often each kernel ran, which kernels are inexact, and undo it all.
 
 ## What we know so far

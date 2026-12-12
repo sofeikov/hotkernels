@@ -507,15 +507,19 @@ def _build_old_version(built: Built, revision: str) -> Path:
 
 
 def _compare_verdict(overall: dict) -> str:
-    """Describe the overall difference as one of three outcomes, with its interval."""
-    if not overall["significant"]:
-        outcome = "no significant difference"
-    elif overall["speedup"] > 1:
-        outcome = "significantly faster"
-    else:
-        outcome = "significantly slower"
+    """Describe the overall difference as one of four outcomes, with its interval.
+
+    Args:
+        overall: The `vs_<old>` summary dict from `analyse_rounds`.
+
+    Returns:
+        A single-line verdict printed after `RESULT: `, naming the minimum
+        keep margin when an edit is statistically faster but below it.
+    """
+    outcome = B.compare_outcome(overall)
+    suffix = f"; minimum {B.COMPARE_MIN_GAIN:.2f}x" if outcome == B.VERDICT_BELOW_MARGIN else ""
     return (f"{outcome} ({overall['speedup']:.3f}x, "
-            f"95% interval {overall['lo']:.3f} – {overall['hi']:.3f})")
+            f"95% interval {overall['lo']:.3f} – {overall['hi']:.3f}{suffix})")
 
 
 @app.command()

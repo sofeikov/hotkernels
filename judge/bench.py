@@ -60,6 +60,20 @@ MIN_SAMPLES = 30
 # builds somewhere else and draws the offset again, so the spread between
 # rounds is the uncertainty that matters, and the interval is built from it.
 COMPARE_ROUNDS = 5
+# Minimum overall speedup `judge compare` requires before reporting
+# `significantly faster` (2%, in addition to the 95% interval clearing 1.0).
+# Measured across 40 five-round self-comparisons (4 kernels x 5 repeats on
+# Apple M1 Pro and Intel Core i5-14600KF, issue 277): 0/40 were significant,
+# overall point estimates ranged from 0.9982x to 1.0021x on M1 Pro (max 0.21%)
+# and 0.9953x to 1.0062x on i5-14600KF (max 0.62%). A 2% margin sits roughly
+# 3x above the worst x86-64 self-comparison drift and filters out sub-2%
+# micro-edits that add code without user-visible benefit.
+COMPARE_MIN_GAIN = 1.02
+# Verdict strings returned by `compare_outcome`.
+VERDICT_FASTER = "significantly faster"
+VERDICT_BELOW_MARGIN = "faster, below keep margin"
+VERDICT_SLOWER = "significantly slower"
+VERDICT_NO_DIFF = "no significant difference"
 # `run` and `bench` split their samples across this many fresh processes by
 # default, so placement and run-to-run drift enter the 95% interval rather than
 # producing single-process intervals that re-runs fall outside (issues 12, 51).
@@ -577,6 +591,30 @@ def _bounded(point: float, lo: float, hi: float) -> dict:
         when the interval does not include 1.0.
     """
     return {"speedup": point, "lo": lo, "hi": hi, "significant": bool(lo > 1.0 or hi < 1.0)}
+
+
+def compare_outcome(overall: dict, min_gain: float = COMPARE_MIN_GAIN) -> str:
+    """Classify the overall `judge compare` result into one of four verdicts.
+
+    An edit counts as `VERDICT_FASTER` only when its 95% interval is clear of
+    1.0 AND its overall speedup reaches `min_gain`. Any statistically
+    significant slowdown is `VERDICT_SLOWER` regardless of size.
+
+    Args:
+        overall: The `vs_<old>` summary dict (`speedup`, `lo`, `hi`, `significant`).
+        min_gain: Minimum overall speedup required to keep an edit.
+
+    Returns:
+        One of VERDICT_FASTER, VERDICT_BELOW_MARGIN, VERDICT_SLOWER, or
+        VERDICT_NO_DIFF.
+    """
+    if not overall["significant"]:
+        return VERDICT_NO_DIFF
+    if overall["speedup"] < 1.0:
+        return VERDICT_SLOWER
+    if overall["speedup"] >= min_gain:
+        return VERDICT_FASTER
+    return VERDICT_BELOW_MARGIN
 
 
 def _summary(point: float, resamples: np.ndarray) -> dict:

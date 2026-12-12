@@ -1626,6 +1626,17 @@ def _load_and_rounds_outcomes() -> Iterator[Outcome]:
                   f"pooled {len(_SYNTHETIC_SPEEDUPS)} rounds ({expected_samples} samples) for naive and NumPy"
                   if stats_ok else f"unexpected report row: {row}")
 
+    verdict_cases = [
+        ({"speedup": 1.005, "lo": 0.998, "hi": 1.012, "significant": False}, B.VERDICT_NO_DIFF),
+        ({"speedup": 0.995, "lo": 0.991, "hi": 0.999, "significant": True}, B.VERDICT_SLOWER),
+        ({"speedup": 1.010, "lo": 1.005, "hi": 1.015, "significant": True}, B.VERDICT_BELOW_MARGIN),
+        ({"speedup": B.COMPARE_MIN_GAIN, "lo": 1.010, "hi": 1.030, "significant": True}, B.VERDICT_FASTER),
+    ]
+    verdict_ok = all(B.compare_outcome(case) == want for case, want in verdict_cases)
+    yield Outcome("compare_outcome (keep margin)", verdict_ok,
+                  f"requires CI clear of 1.0 and >= {B.COMPARE_MIN_GAIN:.2f}x for {B.VERDICT_FASTER}"
+                  if verdict_ok else "verdict mismatch on keep-margin boundaries")
+
 
 def _rounds_subprocess_list(shared: Built | None = None) -> list[Outcome]:
     """Check that `judge.rounds.measure` runs compiled contenders alongside the NumPy oracle.

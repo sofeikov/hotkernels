@@ -116,9 +116,11 @@ Example, `release-notes/upcoming/31.kernel.md`:
 Keep a change to a kernel only if both of these hold:
 
 1. `uv run judge check <kernel>` passes.
-2. `uv run judge compare <kernel> --against HEAD` reports `RESULT: significantly faster`.
+2. `uv run judge compare <kernel> --against HEAD` reports `RESULT: significantly faster` (which requires both the 95% interval above 1.0 and an overall speedup of at least `1.02x`; smaller statistically significant gains report `faster, below keep margin` and are not kept).
 
 If either fails, revert the change. Commit each kept change before trying the next, so `HEAD` is always the best version so far.
+
+**Paths no timed size reaches.** Do not keep an edit on the strength of a private micro-benchmark outside the judge. If a code path is worth tuning and no timed size, distribution or scalar set reaches it, open a separate pull request to add that case to `spec.py` first so `judge compare` measures it directly.
 
 **A change that a lint rule or a widened domain requires** is the exception: a kernel that a new lint rule fails (such as the stack rule below), or a spec widened to cover inputs NumPy can pass (such as dirty mask bytes, signalling NaNs, or in-place aliasing), is changed to satisfy the rule or spec, and that change is kept when `check` passes and `compare --against HEAD` does not report `significantly slower`. It need not be faster. `compare` times it against the version at `HEAD` even though that version fails the rule or spec, and says so. Log it in `attempts.md` like any other attempt, naming the rule or domain change.
 
