@@ -93,9 +93,14 @@ typedef enum {
     // np.cos, np.sin, np.exp, np.cbrt on float64: clean-room <= 1 ULP on both
     // architectures under install(inexact=True) (hook_loop.c).
     HK_COS_INEXACT_F64, HK_SIN_INEXACT_F64, HK_EXP_INEXACT_F64, HK_CBRT_INEXACT_F64,
-    // np.fft.fft, ifft, rfft, irfft: clean-room Stockham radix-4/2 leaf kernel
-    // on both architectures under install(inexact=True) (fft.c).
+    // np.fft.fft, ifft, rfft, irfft: clean-room Stockham radix-4/2, cross-column
+    // batch, smooth 2-3-5, and single-precision leaf kernels on both
+    // architectures under install(inexact=True) (fft.c).
     HK_FFT_INEXACT_C128, HK_IFFT_INEXACT_C128, HK_RFFT_INEXACT_F64, HK_IRFFT_INEXACT_C128,
+    HK_FFT_COLS_INEXACT_C128, HK_IFFT_COLS_INEXACT_C128,
+    HK_FFT_SMOOTH_INEXACT_C128, HK_IFFT_SMOOTH_INEXACT_C128,
+    HK_RFFT_SMOOTH_INEXACT_F64, HK_IRFFT_SMOOTH_INEXACT_C128,
+    HK_FFT_INEXACT_C64, HK_IFFT_INEXACT_C64, HK_RFFT_INEXACT_F32, HK_IRFFT_INEXACT_C64,
     // One-dimensional np.nonzero on ARM64, in place of HK_NONZERO_BOOL, which
     // serves it on x86-64 (hook_method.c).
     HK_NONZERO_FROM_BOOL,

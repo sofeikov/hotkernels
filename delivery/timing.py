@@ -978,12 +978,44 @@ FFT_INEXACT_C128 = "fft_inexact_c128" if HAS_FFT_INEXACT else None
 IFFT_INEXACT_C128 = "ifft_inexact_c128" if HAS_FFT_INEXACT else None
 RFFT_INEXACT_F64 = "rfft_inexact_f64" if HAS_FFT_INEXACT else None
 IRFFT_INEXACT_C128 = "irfft_inexact_c128" if HAS_FFT_INEXACT else None
+FFT_COLS_INEXACT_C128 = "fft_cols_inexact_c128" if HAS_FFT_INEXACT else None
+FFT_SMOOTH_INEXACT_C128 = "fft_smooth_inexact_c128" if HAS_FFT_INEXACT else None
+FFT_INEXACT_C64 = "fft_inexact_c64" if HAS_FFT_INEXACT else None
+RFFT_INEXACT_F32 = "rfft_inexact_f32" if HAS_FFT_INEXACT else None
+FFT_COLS_WIDTH = 8
+FFT_SMOOTH_SIZES = (60, 1000, 15000, 240000)
 
 
 def _complex128(n: int) -> tuple[np.ndarray]:
     """Return one random `complex128` array of length `n`."""
     rng = np.random.default_rng(SEED + n)
     return ((rng.standard_normal(n) + 1j * rng.standard_normal(n)).astype(np.complex128),)
+
+
+def _complex64(n: int) -> tuple[np.ndarray]:
+    """Return one random `complex64` array of length `n`.
+
+    Args:
+        n: Array length.
+
+    Returns:
+        1-tuple containing the contiguous `complex64` array.
+    """
+    rng = np.random.default_rng(SEED + n)
+    return ((rng.standard_normal(n) + 1j * rng.standard_normal(n)).astype(np.complex64),)
+
+
+def _fft_cols_c128(n: int) -> tuple[np.ndarray]:
+    """Return a `(n, FFT_COLS_WIDTH)` `complex128` matrix for `axis=0` FFT timing.
+
+    Args:
+        n: Number of rows (transform length along `axis=0`).
+
+    Returns:
+        1-tuple containing the C-contiguous `complex128` matrix.
+    """
+    rng = np.random.default_rng(SEED + n)
+    return ((rng.standard_normal((n, FFT_COLS_WIDTH)) + 1j * rng.standard_normal((n, FFT_COLS_WIDTH))).astype(np.complex128),)
 
 
 def _rfft_spectrum(n: int) -> tuple[np.ndarray]:
@@ -1143,8 +1175,15 @@ TAKEN: tuple[Timed, ...] = (
     Timed("exp", "np.exp(x)", "float64", partial(_floats, np.float64), np.exp, EXP_INEXACT_F64, inexact=True),
     Timed("cbrt", "np.cbrt(x)", "float64", partial(_floats, np.float64), np.cbrt, CBRT_INEXACT_F64, inexact=True),
     Timed("fft", "np.fft.fft(x)", "complex128", _complex128, np.fft.fft, FFT_INEXACT_C128, inexact=True),
+    Timed("fft", "np.fft.fft(m, axis=0)", f"complex128, {FFT_COLS_WIDTH} columns", _fft_cols_c128,
+          lambda m: np.fft.fft(m, axis=0), FFT_COLS_INEXACT_C128, inexact=True),
+    Timed("fft", "np.fft.fft(x)", "complex128, smooth 2-3-5", _complex128, np.fft.fft,
+          FFT_SMOOTH_INEXACT_C128, sizes=FFT_SMOOTH_SIZES, inexact=True),
+    Timed("fft", "np.fft.fft(x)", "complex64", _complex64, np.fft.fft, FFT_INEXACT_C64, inexact=True),
     Timed("ifft", "np.fft.ifft(x)", "complex128", _complex128, np.fft.ifft, IFFT_INEXACT_C128, inexact=True),
     Timed("rfft", "np.fft.rfft(x)", "float64", partial(_floats, np.float64), np.fft.rfft, RFFT_INEXACT_F64,
+          inexact=True),
+    Timed("rfft", "np.fft.rfft(x)", "float32", partial(_floats, np.float32), np.fft.rfft, RFFT_INEXACT_F32,
           inexact=True),
     Timed("irfft", "np.fft.irfft(x)", "complex128", _rfft_spectrum, np.fft.irfft, IRFFT_INEXACT_C128, inexact=True),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),

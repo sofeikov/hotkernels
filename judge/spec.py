@@ -28,12 +28,13 @@ DTYPES: dict[str, tuple[type, str]] = {
     "u32": (np.uint32, "uint32_t"),
     "u64": (np.uint64, "uint64_t"),
     "bool": (np.bool_, "bool"),
+    "c64": (np.complex64, "float _Complex"),
     "c128": (np.complex128, "double _Complex"),
 }
 
 # Complex element types: stored as interleaved (re, im) pairs and never
 # returned in scalar registers.
-COMPLEX_DTYPES = ("c128",)
+COMPLEX_DTYPES = ("c64", "c128")
 
 # Types a kernel can return: spec name -> C type. Every non-complex element
 # type, plus `usize` for counts and `void` for kernels that only write to a
@@ -127,16 +128,18 @@ INTEGER_RANGES = {"usize": (0, 2**64 - 1), "i64": (-(2**63), 2**63 - 1)}
 
 @dataclass(frozen=True)
 class Times:
-    """A buffer size that is a whole multiple of the Size argument.
+    """A buffer size that is a multiple of the Size argument.
 
     `Out("out", "i64", capacity=Times(3), used=USED_RETURN, scratch=True)` is
     an output with room for three elements per element of input: a kernel
     that needs working memory in proportion to `n`, such as a sort, reports
-    the elements that are its result and uses the rest as it likes.
+    the elements that are its result and uses the rest as it likes. `factor`
+    may also name an integer `Scalar` argument (e.g. `Times("cols")` for a
+    2D matrix of `n` rows by `cols` columns).
     """
 
-    # Elements the buffer has for each element the Size argument counts. At least 1.
-    factor: int
+    # Elements per Size element: a positive integer, or an integer Scalar name.
+    factor: int | str
 
 
 def drawn_set_name(seed: int, index: int) -> str:
@@ -216,11 +219,11 @@ class In:
     dtype: str
     # Element count: SIZE_N for the kernel's Size argument, a fixed number for
     # a buffer whose length does not depend on it (a set of test values, for
-    # example), or the name of an integer Scalar argument whose value is the
+    # example), the name of an integer Scalar argument whose value is the
     # length (the needles of a search, whose number has nothing to do with the
-    # length of the array searched). A length given by a scalar is checked for
-    # the values the kernel's scalar sets give it, and for no others.
-    len: str | int = SIZE_N
+    # length of the array searched), or Times(k) / Times(scalar_name). A length
+    # given by a scalar is checked for the values the kernel's scalar sets give it.
+    len: str | int | Times = SIZE_N
     # Applied to every generated array before the call, for kernels that are
     # only defined on some inputs: `np.sort` for one that needs sorted data,
     # for example. Takes the array and returns one of the same length. Timing
@@ -392,8 +395,8 @@ class Scratch:
     # Element type: a key of DTYPES.
     dtype: str
     # How many elements the scratch buffer holds: SIZE_N, a fixed count, an
-    # integer Scalar name, or Times(k).
-    capacity: str | int | Times = SIZE_N
+    # integer Scalar name, Times(k), or a callable `fn(n, scalars) -> int`.
+    capacity: str | int | Times | Callable[[int, dict[str, int | float]], int] = SIZE_N
 
 
 @dataclass(frozen=True)
@@ -480,7 +483,17 @@ def element_count(arg: In | Out | InOut | Scratch, n: int, capacity: bool = Fals
     if declared == SIZE_N:
         return n
     if isinstance(declared, Times):
+        if isinstance(declared.factor, str):
+            if scalars is None:
+                raise ValueError(f"{arg.name}: its size is Times({declared.factor!r}), "
+                                 "so the scalar values of the call are needed")
+            return int(scalars[declared.factor]) * n
         return declared.factor * n
+    if callable(declared):
+        if scalars is None:
+            raise ValueError(f"{arg.name}: its capacity is computed by a function, "
+                             "so the scalar values of the call are needed")
+        return int(declared(n, scalars))
     if isinstance(declared, str):
         if scalars is None:
             raise ValueError(f"{arg.name}: its size is the scalar {declared!r}, "
@@ -566,6 +579,12 @@ class Kernel:
     # size domain (for example, powers of two for a radix-4/2 FFT), or None
     # when every count from `min_n` up is valid.
     valid_n: Callable[[int], bool] | None = None
+    # Extra element counts included in correctness sweeps (still filtered by
+    # `min_n`, `check_max_n`, and `valid_n`), e.g. smooth composite sizes.
+    extra_sizes: tuple[int, ...] = ()
+    # Optional override of default timing sizes (`bench.SIZES`), e.g. smooth
+    # composite sizes for mixed-radix kernels.
+    bench_sizes: tuple[int, ...] | None = None
     # The drawn sets resolved so far, by name: drawing again gives the same
     # values, and a case asks for its set's values several times.
     _drawn: dict = field(default_factory=dict, init=False, repr=False, compare=False)
@@ -584,6 +603,10 @@ class Kernel:
                                  "case descriptions use that word")
         if self.valid_n is not None and not callable(self.valid_n):
             raise ValueError(f"{self.name}: valid_n must be a function, not {self.valid_n!r}")
+        if self.bench_sizes is not None and (not self.bench_sizes or not all(isinstance(s, int) and not isinstance(s, bool) and s >= 0 for s in self.bench_sizes)):
+            raise ValueError(f"{self.name}: bench_sizes must be a non-empty tuple of non-negative ints")
+        if not all(isinstance(s, int) and not isinstance(s, bool) and s >= 0 for s in self.extra_sizes):
+            raise ValueError(f"{self.name}: extra_sizes must contain non-negative ints")
         self._check_fixed()
         self._check_scalar_sets()
         self._check_multiples()
@@ -758,22 +781,25 @@ class Kernel:
         return isinstance(self.out, Out) and self.out.aliases_on(arch)
 
     def _check_multiples(self) -> None:
-        """Reject a Times size anywhere but on an Out or Scratch, and one that is not a positive whole number.
-
-        Only an output or scratch buffer's capacity can be a multiple of `n`:
-        an input has exactly the elements the oracle is given, and an in-place
-        buffer has `n`.
-        """
+        """Reject invalid Times sizes or callable capacities on non-Scratch buffers."""
+        integer_scalars = {a.name for a in self.scalars if a.dtype not in FLOAT_SCALARS}
         for a in self.buffers:
-            if isinstance(getattr(a, "len", None), Times):
-                raise ValueError(f"{self.name}: the length of {a.name} cannot be a Times; "
-                                 "only the capacity of an Out or Scratch can")
-            if not isinstance(a, (Out, Scratch)) or not isinstance(a.capacity, Times):
+            if isinstance(a, InOut) and isinstance(getattr(a, "len", None), Times):
+                raise ValueError(f"{self.name}: the length of InOut {a.name} cannot be a Times")
+            declared = a.capacity if isinstance(a, (Out, Scratch)) else a.len
+            if callable(declared):
+                if not isinstance(a, Scratch):
+                    raise ValueError(f"{self.name}: callable size is only supported on Scratch ({a.name})")
                 continue
-            factor = a.capacity.factor
-            if isinstance(factor, bool) or not isinstance(factor, int) or factor < 1:
-                raise ValueError(f"{self.name}: capacity of {a.name} is Times({factor!r}); "
-                                 "the factor must be a whole number of at least 1")
+            if not isinstance(declared, Times):
+                continue
+            factor = declared.factor
+            if isinstance(factor, str):
+                if factor not in integer_scalars:
+                    raise ValueError(f"{self.name}: Times({factor!r}) on {a.name} must name an integer Scalar")
+            elif isinstance(factor, bool) or not isinstance(factor, int) or factor < 1:
+                raise ValueError(f"{self.name}: size of {a.name} is Times({factor!r}); "
+                                 "the factor must be a whole number of at least 1 or an integer Scalar name")
 
     def _check_scalar_sizes(self) -> None:
         """Reject a buffer whose size names something other than an integer Scalar.
@@ -810,6 +836,14 @@ class Kernel:
                 what = "capacity" if isinstance(a, (Out, Scratch)) else "length"
                 raise ValueError(f"{self.name}: scalar set {set_name!r} makes {declared} negative, "
                                  f"and it is the {what} of {a.name}")
+            if isinstance(declared, Times) and isinstance(declared.factor, str) and values[declared.factor] < 1:
+                raise ValueError(f"{self.name}: scalar set {set_name!r} makes Times({declared.factor!r}) < 1 "
+                                 f"for {a.name}")
+            if callable(declared):
+                cap = declared(max(self.min_n, 1), values)
+                if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
+                    raise ValueError(f"{self.name}: scalar set {set_name!r} gives invalid Scratch capacity {cap!r} "
+                                     f"for {a.name}")
 
     def _check_draws(self) -> None:
         """Reject an argument that draws from something it cannot draw from.

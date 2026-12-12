@@ -269,9 +269,16 @@ def _log_progress(dist: str, n: int) -> None:
     log.debug("  timed %s n=%s", dist, f"{n:,}")
 
 
-def _sweep(quick: bool) -> tuple[list[int], int]:
-    """Return the (sizes, samples) to time: the full sweep, or the quick one."""
-    return (B.QUICK_SIZES, B.QUICK_SAMPLES) if quick else (B.SIZES, B.SAMPLES)
+def _sweep(quick: bool, k: Kernel | None = None) -> tuple[list[int], int]:
+    """Return the (sizes, samples) to time: the full sweep (or `k.bench_sizes`), or the quick one."""
+    if quick:
+        if k is not None and k.bench_sizes is not None and not any(k.valid_n is None or k.valid_n(s) for s in B.QUICK_SIZES):
+            pick = [k.bench_sizes[0]] if len(k.bench_sizes) == 1 else [k.bench_sizes[0], k.bench_sizes[-1]]
+            return (pick, B.QUICK_SAMPLES)
+        return (B.QUICK_SIZES, B.QUICK_SAMPLES)
+    if k is not None and k.bench_sizes is not None:
+        return (list(k.bench_sizes), B.SAMPLES)
+    return (B.SIZES, B.SAMPLES)
 
 
 def run_bench(built: Built, quick: bool, locked: bool, rounds: int = B.RUN_ROUNDS) -> dict:
@@ -300,7 +307,7 @@ def run_bench(built: Built, quick: bool, locked: bool, rounds: int = B.RUN_ROUND
         contenders = {KERNEL: kernel_fn, **contenders}
         libraries = {KERNEL: built.kernel, **libraries}
         subject, baselines = KERNEL, [NAIVE, NUMPY]
-    sizes, samples = _sweep(quick)
+    sizes, samples = _sweep(quick, k)
 
     load_before = cores.load_average()
     canary_before = harness.canary()
@@ -547,7 +554,7 @@ def compare(
     old_dylib = _build_old_version(built, against)
 
     harness = B.Harness(k, built.harness)
-    sizes, samples = _sweep(quick)
+    sizes, samples = _sweep(quick, k)
     per_round, per_round_min = _per_round_budget(samples, B.COMPARE_ROUNDS)
     load_before = cores.load_average()
     canary_before = harness.canary()

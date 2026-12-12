@@ -450,7 +450,7 @@ def _timing_setup(k: Kernel, harness: Harness, contenders: dict[str, int | None]
 
 
 def measure(k: Kernel, harness: Harness, contenders: dict[str, int | None],
-            sizes: list[int] = SIZES, samples: int = SAMPLES,
+            sizes: list[int] | None = None, samples: int = SAMPLES,
             progress: Callable[[str, int], None] | None = None,
             min_samples: int = MIN_SAMPLES) -> Measurements:
     """Time every contender at every size, for each input distribution.
@@ -466,7 +466,8 @@ def measure(k: Kernel, harness: Harness, contenders: dict[str, int | None],
         harness: The compiled timing loop.
         contenders: Contender name -> native function address, or None for the
             NumPy oracle.
-        sizes: Element counts to time. Those below the kernel's `min_n` are skipped.
+        sizes: Element counts to time (defaults to `k.bench_sizes` or `SIZES`).
+            Those below the kernel's `min_n` are skipped.
         samples: Timing samples per contender per size.
         progress: Called with (table name, size) after each size finishes.
         min_samples: Fewest samples per contender at slow sizes.
@@ -474,6 +475,8 @@ def measure(k: Kernel, harness: Harness, contenders: dict[str, int | None],
     Returns:
         The samples, in nanoseconds per call, by table name, size and contender.
     """
+    if sizes is None:
+        sizes = list(k.bench_sizes) if k.bench_sizes is not None else SIZES
     data: Measurements = {}
     for dist, scalars in k.timed_tables(DEFAULT_DISTRIBUTION):
         label = timing_label(dist, scalars)
@@ -501,7 +504,7 @@ def has_placed_output(k: Kernel) -> bool:
 
 
 def measure_close(k: Kernel, harness: Harness, subject: str, contenders: dict[str, int],
-                  sizes: list[int] = SIZES, samples: int = SAMPLES,
+                  sizes: list[int] | None = None, samples: int = SAMPLES,
                   progress: Callable[[str, int], None] | None = None) -> Measurements:
     """Time native contenders with each output buffer just behind its input.
 
@@ -520,8 +523,9 @@ def measure_close(k: Kernel, harness: Harness, subject: str, contenders: dict[st
         contenders: Contender name -> native function address, the subject
             among them. The NumPy oracle cannot take part: it allocates its
             own result.
-        sizes: Element counts to time. Those below the kernel's `min_n`, and
-            those timed on a pool of several inputs, are skipped.
+        sizes: Element counts to time (defaults to `k.bench_sizes` or `SIZES`).
+            Those below the kernel's `min_n`, and those timed on a pool of
+            several inputs, are skipped.
         samples: Timing samples per contender per size.
         progress: Called with (table name, size) after each size finishes.
 
@@ -530,6 +534,8 @@ def measure_close(k: Kernel, harness: Harness, subject: str, contenders: dict[st
         PLACED_APART: the subject timed on the same inputs with its output
         clear of them, interleaved with the rest.
     """
+    if sizes is None:
+        sizes = list(k.bench_sizes) if k.bench_sizes is not None else SIZES
     dist = next(iter(k.distributions)) if k.distributions else DEFAULT_DISTRIBUTION
     label = timing_label(dist, DEFAULT_SCALARS)
     data: Measurements = {label: {}}
