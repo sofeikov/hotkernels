@@ -50,11 +50,16 @@
 #include <fenv.h>
 #include <float.h>
 #include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 48
+#define CORE_VERSION 49
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
@@ -10387,7 +10392,177 @@ module_track(PyObject *module, PyObject *lazy)
     Py_RETURN_NONE;
 }
 
+/* ---- 512-byte result placement for lazy graph evaluation (issue 339) ----
+ *
+ * On Linux/glibc, brk-heap allocations carry an inline 16-byte chunk header, so
+ * consecutive arrays whose byte size is a multiple of 1 MiB land +16 bytes apart
+ * mod 1 MiB — dead center of Intel Raptor Cove's 20-bit store-to-load false
+ * aliasing window (and at L2-resident sizes, 256-512 KiB arrays stall out to
+ * +256 bytes). Aligning malloc allocations >= PLACE_MIN_BYTES (64 KiB) to
+ * PLACE_ALIGN_BYTES (512 bytes) via posix_memalign makes consecutive MiB-multiple
+ * allocations step by 512 bytes (outside the stall window and across L1D sets)
+ * with zero retained memory, zero hash table, and plain free().
+ *
+ * Installed as a NumPy PyDataMem_Handler ("hotkernels_lazy_align") only during
+ * evaluate.compute / evaluate.compute_pending and only when NumPy's default
+ * allocator is active (never overriding hotkernels_lazy_pool or user handlers).
+ */
+
+#define PLACE_ALIGN_BYTES ((size_t)512U)
+#define PLACE_MIN_BYTES ((size_t)64U * 1024U)
+
+#if !defined(_WIN32)
+
+static PyObject *place_capsule = NULL;
+
+static void
+place_madvise_hugepage(void *ptr, size_t size)
+{
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    const size_t huge = (size_t)2U * 1024U * 1024U;
+    if (ptr == NULL || size < 2U * huge) {
+        return;
+    }
+    uintptr_t start = ((uintptr_t)ptr + huge - 1U) & ~(uintptr_t)(huge - 1U);
+    uintptr_t end = ((uintptr_t)ptr + size) & ~(uintptr_t)(huge - 1U);
+    if (end > start) {
+        (void)madvise((void *)start, (size_t)(end - start), MADV_HUGEPAGE);
+    }
+#else
+    (void)ptr;
+    (void)size;
+#endif
+}
+
+static void *
+place_malloc(void *ctx, size_t size)
+{
+    (void)ctx;
+    if (size < PLACE_MIN_BYTES) {
+        return malloc(size);
+    }
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, PLACE_ALIGN_BYTES, size) != 0) {
+        return NULL;
+    }
+    place_madvise_hugepage(ptr, size);
+    return ptr;
+}
+
+static void *
+place_calloc(void *ctx, size_t nelem, size_t elsize)
+{
+    (void)ctx;
+    if (nelem != 0 && elsize > SIZE_MAX / nelem) {
+        return NULL;
+    }
+    size_t size = nelem * elsize;
+    void *ptr = calloc(nelem, elsize);
+    if (size >= PLACE_MIN_BYTES) {
+        place_madvise_hugepage(ptr, size);
+    }
+    return ptr;
+}
+
+static void *
+place_realloc(void *ctx, void *ptr, size_t new_size)
+{
+    (void)ctx;
+    void *fresh = realloc(ptr, new_size);
+    if (fresh != NULL && new_size >= PLACE_MIN_BYTES) {
+        place_madvise_hugepage(fresh, new_size);
+    }
+    return fresh;
+}
+
+static void
+place_free(void *ctx, void *ptr, size_t size)
+{
+    (void)ctx;
+    (void)size;
+    free(ptr);
+}
+
+static PyDataMem_Handler place_handler = {
+    "hotkernels_lazy_align",
+    1,
+    {NULL, place_malloc, place_calloc, place_realloc, place_free}
+};
+
+static PyObject *
+module_place_enter(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    (void)module;
+    if (place_capsule == NULL) {
+        place_capsule = PyCapsule_New(&place_handler, "mem_handler", NULL);
+        if (place_capsule == NULL) {
+            return NULL;
+        }
+    }
+    PyObject *cur = PyDataMem_GetHandler();
+    if (cur == NULL) {
+        return NULL;
+    }
+    int is_default = 0;
+    if (cur == Py_None) {
+        is_default = 1;
+    } else if (PyCapsule_IsValid(cur, "mem_handler")) {
+        PyDataMem_Handler *h = (PyDataMem_Handler *)PyCapsule_GetPointer(cur, "mem_handler");
+        if (h != NULL && h->name != NULL && strcmp(h->name, "default_allocator") == 0) {
+            is_default = 1;
+        }
+    }
+    Py_DECREF(cur);
+    if (!is_default) {
+        Py_RETURN_FALSE;
+    }
+    PyObject *prev = PyDataMem_SetHandler(place_capsule);
+    if (prev == NULL) {
+        return NULL;
+    }
+    return prev;
+}
+
+static PyObject *
+module_place_leave(PyObject *module, PyObject *token)
+{
+    (void)module;
+    if (token == Py_False) {
+        Py_RETURN_NONE;
+    }
+    PyObject *prev = token == Py_None ? NULL : token;
+    PyObject *cur = PyDataMem_SetHandler(prev);
+    if (cur == NULL) {
+        return NULL;
+    }
+    Py_DECREF(cur);
+    Py_RETURN_NONE;
+}
+
+#else
+
+static PyObject *
+module_place_enter(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    (void)module;
+    Py_RETURN_FALSE;
+}
+
+static PyObject *
+module_place_leave(PyObject *module, PyObject *token)
+{
+    (void)module;
+    (void)token;
+    Py_RETURN_NONE;
+}
+
+#endif
+
 static PyMethodDef methods[] = {
+    {"place_enter", module_place_enter, METH_NOARGS,
+     "Install the 512-byte result-placement PyDataMem_Handler when NumPy's default allocator is active; return previous handler or False."},
+    {"place_leave", module_place_leave, METH_O,
+     "Restore the PyDataMem_Handler returned by place_enter (no-op for False)."},
     {"find", (PyCFunction)(void (*)(void))module_find, METH_FASTCALL,
      "fuse.find, in C: (the expressions of a computation's nodes, the numbers of the nodes inside them)."},
     {"find_setup", (PyCFunction)(void (*)(void))module_find_setup, METH_VARARGS | METH_KEYWORDS,
@@ -10525,7 +10700,9 @@ PyInit__core(void)
         return NULL;
     }
     if (PyModule_AddObjectRef(module, "MISS", Miss) < 0 || PyModule_AddObjectRef(module, "Road", (PyObject *)&RoadType) < 0
-        || PyModule_AddIntConstant(module, "VERSION", CORE_VERSION) < 0) {
+        || PyModule_AddIntConstant(module, "VERSION", CORE_VERSION) < 0
+        || PyModule_AddIntConstant(module, "PLACE_ALIGN_BYTES", (long)PLACE_ALIGN_BYTES) < 0
+        || PyModule_AddIntConstant(module, "PLACE_MIN_BYTES", (long)PLACE_MIN_BYTES) < 0) {
         Py_DECREF(module);
         return NULL;
     }
