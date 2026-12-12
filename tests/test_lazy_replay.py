@@ -973,3 +973,153 @@ def test_a_python_complex_with_a_float64_number_is_pythons_complex(number_road: 
             theirs = told(lambda: function(1j, plain[place]) * wide)
             ours = told(lambda: function(1j, held[place]) * lazy.asarray(wide))
             assert tell_same(theirs, ours), (number_road, plain[place], function, theirs, ours)
+
+
+# ---- Bare small arrays (`array.bare_arrays`). ----
+
+# Element limit used by the bare-array tests: small arrays stay under it, large arrays exceed it.
+BARE_LIMIT = 128
+# Shape of a small array (below BARE_LIMIT) and a large array (at or above BARE_LIMIT).
+BARE_SMALL_SHAPE = (8,)
+BARE_LARGE_SHAPE = (32, 8)
+# Number of random seeds tested with mixed bare small and large pending arrays.
+BARE_FUZZ_SEEDS = 20
+
+
+@pytest.fixture
+def bare_small() -> Iterator[None]:
+    """Turn on `at_once_below(BARE_LIMIT)` and `bare_arrays(True)` for one test, then restore both."""
+    if not array.core_in_use():
+        pytest.skip("bare small arrays require the C core")
+    array.at_once_below(BARE_LIMIT)
+    array.bare_arrays(True)
+    try:
+        yield
+    finally:
+        array.bare_arrays(False)
+        array.at_once_below(NOTHING)
+
+
+def test_bare_small_arrays_hand_over_plain_ndarrays_and_keep_large_arrays_lazy(bare_small: None):
+    """Fresh arrays below the limit are plain `ndarray`s; large arrays and small-to-large results stay lazy."""
+    small = lazy.zeros(BARE_SMALL_SHAPE)
+    large = lazy.ones(BARE_LARGE_SHAPE)
+    assert type(small) is numpy.ndarray
+    assert isinstance(large, LazyArray)
+    # Stand-in calls on small bare arrays return plain `ndarray`s or scalars directly.
+    prod = lazy.dot(small, small)
+    assert type(prod) is numpy.float64
+    clipped = lazy.clip(small, -1.0, 1.0, out=small)
+    assert clipped is small and type(clipped) is numpy.ndarray
+    probs = numpy.full(BARE_SMALL_SHAPE, 1.0 / BARE_SMALL_SHAPE[0])
+    chosen = lazy.random.choice(range(BARE_SMALL_SHAPE[0]), p=probs.ravel())
+    assert isinstance(chosen, (int, numpy.integer))
+    # Small-to-large growth through the stand-in wraps the large result as a LazyArray.
+    col = lazy.ones((BARE_LIMIT - 1, 1))
+    row = lazy.ones((1, 2))
+    assert type(col) is numpy.ndarray and type(row) is numpy.ndarray
+    grown = lazy.add(col, row)
+    assert isinstance(grown, LazyArray) and same(numpy.full((BARE_LIMIT - 1, 2), 2.0), grown.gather())
+    outer = lazy.outer(lazy.arange(16, dtype=numpy.float64), lazy.arange(16, dtype=numpy.float64))
+    assert isinstance(outer, LazyArray) and outer.size >= BARE_LIMIT
+    # A small fresh result computed from a large array (e.g. a reduction) is handed over bare.
+    reduced = large.sum(axis=0)
+    assert type(reduced) is numpy.ndarray and same(numpy.full(BARE_SMALL_SHAPE, float(BARE_LARGE_SHAPE[0])), reduced)
+
+
+def test_bare_small_arrays_keep_views_of_large_lazy_arrays_lazy(bare_small: None):
+    """A small slice of a large `LazyArray` remains lazy so it never exposes the large array's memory."""
+    large = lazy.zeros(BARE_LARGE_SHAPE)
+    row = large[0]
+    assert isinstance(large, LazyArray) and isinstance(row, LazyArray)
+    # A deferred write into `large` must still be visible through `row` and never corrupt pending reads.
+    pending = large * 2.0 + 1.0
+    row += 5.0
+    expected_pending = numpy.ones(BARE_LARGE_SHAPE)
+    expected_large = numpy.zeros(BARE_LARGE_SHAPE)
+    expected_large[0] += 5.0
+    assert same(expected_pending, pending.gather())
+    assert same(expected_large, large.gather())
+    assert same(expected_large[0], row.gather())
+
+
+def test_bare_small_arrays_stay_lazy_when_strict_or_recorded(bare_small: None):
+    """Strict stand-ins and active graph recordings never hand out bare small arrays."""
+    strict_np = get_lazy(strict=True)
+    strict_small = strict_np.zeros(BARE_SMALL_SHAPE)
+    assert isinstance(strict_small, LazyArray)
+    with pytest.raises(NotGathered):
+        float(strict_small[0])
+    with record_graphs() as recording:
+        recorded = lazy.zeros(BARE_SMALL_SHAPE)
+        summed = recorded + 1.0
+    assert isinstance(recorded, LazyArray) and isinstance(summed, LazyArray)
+    assert recording.report() is not None
+    assert same(numpy.ones(BARE_SMALL_SHAPE), summed.gather())
+
+
+def test_bare_small_array_mutated_after_entering_pending_graph_keeps_snapshot(bare_small: None):
+    """Mutating a bare small `ndarray` after a pending large op reads it cannot corrupt the pending result."""
+    for use_c_core in (True, False):
+        core = array._core
+        if not use_c_core:
+            # Exercise the Python defer path while keeping `_bare_arrays` and `_at_once_limit` active.
+            array._core = None
+        try:
+            # 1. Elementwise op reading a bare small array.
+            bias = lazy.zeros(BARE_SMALL_SHAPE)
+            assert type(bias) is numpy.ndarray
+            large = lazy.ones(BARE_LARGE_SHAPE)
+            y = large + bias
+            bias += 7.0
+            assert same(numpy.ones(BARE_LARGE_SHAPE), y.gather())
+
+            # 2. Deferred in-place write reading a bare small array.
+            step = lazy.ones(BARE_SMALL_SHAPE)
+            acc = lazy.zeros(BARE_LARGE_SHAPE) + 1.0
+            acc += step
+            step *= 10.0
+            assert same(numpy.full(BARE_LARGE_SHAPE, 2.0), acc.gather())
+
+            # 3. Deferred fancy indexing and assignment with a bare small index array.
+            idx = lazy.arange(4)
+            assert type(idx) is numpy.ndarray
+            src = lazy.arange(BARE_LARGE_SHAPE[0] * BARE_LARGE_SHAPE[1], dtype=numpy.float64).reshape(BARE_LARGE_SHAPE)
+            pending_src = src + 1.0
+            selected = pending_src[idx, :]
+            pending_dst = src * 2.0
+            pending_dst[idx] = -1.0
+            idx += 5
+            expected_base = numpy.arange(BARE_LARGE_SHAPE[0] * BARE_LARGE_SHAPE[1], dtype=numpy.float64).reshape(BARE_LARGE_SHAPE)
+            assert same((expected_base + 1.0)[numpy.arange(4), :], selected.gather())
+            expected_dst = expected_base * 2.0
+            expected_dst[numpy.arange(4)] = -1.0
+            assert same(expected_dst, pending_dst.gather())
+        finally:
+            array._core = core
+
+
+def test_bare_small_arrays_preserve_errstate_and_random_programs(bare_small: None):
+    """Warnings, errors and randomized mixed small/large programs match NumPy bit-for-bit with bare small arrays."""
+    zeros = lazy.zeros(BARE_SMALL_SHAPE)
+    ones = lazy.ones(BARE_SMALL_SHAPE)
+    assert type(zeros) is numpy.ndarray and type(ones) is numpy.ndarray
+    ours = outcome(lambda: lazy.divide(ones, zeros))
+    theirs = outcome(lambda: numpy.divide(numpy.ones(BARE_SMALL_SHAPE), numpy.zeros(BARE_SMALL_SHAPE)))
+    assert same(theirs[0], ours[0]) and ours[1:] == theirs[1:]
+    with numpy.errstate(divide="raise"):
+        with pytest.raises(FloatingPointError):
+            lazy.divide(ones, zeros)
+
+    from tests.test_lazy_at_once import library_program, random_program
+    for seed in range(BARE_FUZZ_SEEDS):
+        with numpy.errstate(all="ignore"):
+            expected_lib = library_program(numpy, seed)
+            got_lib = array.gather(*library_program(lazy, seed))
+            expected_rnd = random_program(numpy, seed)
+            got_rnd = array.gather(*random_program(lazy, seed))
+        for theirs, ours in zip(expected_lib, got_lib):
+            assert same(theirs, ours), ("library", seed)
+        for theirs, ours in zip(expected_rnd, got_rnd):
+            assert same(theirs, ours), ("random", seed)
+

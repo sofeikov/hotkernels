@@ -54,7 +54,7 @@
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 47
+#define CORE_VERSION 48
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
@@ -168,6 +168,10 @@ static int numbers_quick = 0;
 /* Whether a float64 or a bool that is known is handed to the program as it is, NumPy's own scalar, and not inside
  * a lazy array: `quick_numbers(on, bare)`. See `number_handed`. */
 static int numbers_bare = 0;
+/* Whether a fresh array with fewer than `small_limit` elements is handed to the program as NumPy's own `ndarray`
+ * and not inside a lazy array: `bare_arrays(on)`. While this is on, any small plain `ndarray` that enters a
+ * pending node is copied so a later write into it cannot change what the pending graph reads. */
+static int arrays_bare = 0;
 /* `np.sqrt`, whose value for one number that is not negative the core works out itself; NULL for not given. */
 static PyObject *numpy_sqrt = NULL;
 /* Calls that wrote into the memory of an operand nothing else read, since the module was loaded: `lent_count()`. */
@@ -1404,6 +1408,110 @@ value_node(PyObject *value, PyObject *name, PyObject *shape, PyObject *dtype, Py
     return node;
 }
 
+/* Copy any small plain `ndarray` inside an object that is about to be stored on a pending node, while
+ * `arrays_bare` is on: a bare small array handed to the program may be written into in place before the pending
+ * node computes, so the node keeps a snapshot of its values at the line it was written. Returns a new reference,
+ * or NULL on allocation failure. When nothing needs copying, returns a new reference to `obj` unchanged. */
+static PyObject *
+snapshot_bare_object(PyObject *obj)
+{
+    if (!arrays_bare || small_limit == 0 || obj == NULL) {
+        return Py_XNewRef(obj);
+    }
+    if (Py_TYPE(obj) == Ndarray) {
+        if (PyArray_SIZE((PyArrayObject *)obj) < small_limit) {
+            return PyArray_NewCopy((PyArrayObject *)obj, NPY_KEEPORDER);
+        }
+        return Py_NewRef(obj);
+    }
+    if (PyTuple_CheckExact(obj)) {
+        Py_ssize_t count = PyTuple_GET_SIZE(obj);
+        PyObject *copy = NULL;
+        for (Py_ssize_t place = 0; place < count; place++) {
+            PyObject *item = PyTuple_GET_ITEM(obj, place);
+            PyObject *kept = snapshot_bare_object(item);
+            if (kept == NULL) {
+                Py_XDECREF(copy);
+                return NULL;
+            }
+            if (kept != item && copy == NULL) {
+                copy = PyTuple_New(count);
+                if (copy == NULL) {
+                    Py_DECREF(kept);
+                    return NULL;
+                }
+                for (Py_ssize_t before = 0; before < place; before++) {
+                    PyTuple_SET_ITEM(copy, before, Py_NewRef(PyTuple_GET_ITEM(obj, before)));
+                }
+            }
+            if (copy != NULL) {
+                PyTuple_SET_ITEM(copy, place, kept);
+            } else {
+                Py_DECREF(kept);
+            }
+        }
+        return copy != NULL ? copy : Py_NewRef(obj);
+    }
+    if (PyList_CheckExact(obj)) {
+        Py_ssize_t count = PyList_GET_SIZE(obj);
+        PyObject *copy = NULL;
+        for (Py_ssize_t place = 0; place < count; place++) {
+            PyObject *item = PyList_GET_ITEM(obj, place);
+            PyObject *kept = snapshot_bare_object(item);
+            if (kept == NULL) {
+                Py_XDECREF(copy);
+                return NULL;
+            }
+            if (kept != item && copy == NULL) {
+                copy = PyList_New(count);
+                if (copy == NULL) {
+                    Py_DECREF(kept);
+                    return NULL;
+                }
+                for (Py_ssize_t before = 0; before < place; before++) {
+                    PyList_SET_ITEM(copy, before, Py_NewRef(PyList_GET_ITEM(obj, before)));
+                }
+            }
+            if (copy != NULL) {
+                PyList_SET_ITEM(copy, place, kept);
+            } else {
+                Py_DECREF(kept);
+            }
+        }
+        return copy != NULL ? copy : Py_NewRef(obj);
+    }
+    if (PyDict_CheckExact(obj) && PyDict_GET_SIZE(obj) != 0) {
+        PyObject *copy = NULL, *key, *value;
+        Py_ssize_t position = 0;
+        while (PyDict_Next(obj, &position, &key, &value)) {
+            PyObject *kept = snapshot_bare_object(value);
+            if (kept == NULL) {
+                Py_XDECREF(copy);
+                return NULL;
+            }
+            if (kept != value && copy == NULL) {
+                copy = PyDict_Copy(obj);
+                if (copy == NULL) {
+                    Py_DECREF(kept);
+                    return NULL;
+                }
+            }
+            if (copy != NULL && kept != value) {
+                int set = PyDict_SetItem(copy, key, kept);
+                Py_DECREF(kept);
+                if (set < 0) {
+                    Py_DECREF(copy);
+                    return NULL;
+                }
+            } else {
+                Py_DECREF(kept);
+            }
+        }
+        return copy != NULL ? copy : Py_NewRef(obj);
+    }
+    return Py_NewRef(obj);
+}
+
 /* `graph.deferred(...)`: make a pending node and add it to the pending set, in the order the Python function
  * does: the number, the line, the error settings, the node, the set, the counter, the observer. `origin` may be
  * NULL or None for the line of `frame`. Returns a new reference. When `ready_now` says so the call is made instead,
@@ -1413,6 +1521,7 @@ deferred(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, 
          PyObject *kind, PyObject *strict, PyObject *origin, PyObject *spec, PyFrameObject *frame)
 {
     PyObject *number = NULL, *line = NULL, *settings = NULL, *node = NULL, *reference = NULL;
+    PyObject *kept_args = NULL, *kept_kwargs = NULL;
     if (ready_now(operation, args, kwargs, shape, dtype, kind)) {
         /* A view keeps the line it was written at: its step is read again whenever the array is written into. */
         if (kind == view_kind) {
@@ -1427,6 +1536,14 @@ deferred(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, 
             return node;
         }
         node = NULL; /* Not an array: written as a node after all, which makes the call again when it is computed. */
+    }
+    kept_args = snapshot_bare_object(args);
+    if (kept_args == NULL) {
+        goto fail;
+    }
+    kept_kwargs = snapshot_bare_object(kwargs);
+    if (kept_kwargs == NULL) {
+        goto fail;
     }
     number = Py_TYPE(numbers)->tp_iternext(numbers);
     if (number == NULL) {
@@ -1451,8 +1568,9 @@ deferred(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, 
     number = line = settings = NULL;
     SLOT(node, node_at[N_NAME]) = Py_NewRef(name);
     SLOT(node, node_at[N_OPERATION]) = Py_NewRef(operation);
-    SLOT(node, node_at[N_ARGS]) = Py_NewRef(args);
-    SLOT(node, node_at[N_KWARGS]) = Py_NewRef(kwargs);
+    SLOT(node, node_at[N_ARGS]) = kept_args;
+    SLOT(node, node_at[N_KWARGS]) = kept_kwargs;
+    kept_args = kept_kwargs = NULL;
     SLOT(node, node_at[N_SHAPE]) = Py_NewRef(shape);
     SLOT(node, node_at[N_DTYPE]) = Py_NewRef(dtype);
     SLOT(node, node_at[N_VALUE]) = Py_NewRef(Py_None);
@@ -1500,6 +1618,8 @@ deferred(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, 
     }
     return node;
 fail:
+    Py_XDECREF(kept_args);
+    Py_XDECREF(kept_kwargs);
     Py_XDECREF(number);
     Py_XDECREF(line);
     Py_XDECREF(settings);
@@ -3554,7 +3674,11 @@ set_item(PyObject *target, PyObject *index, PyObject *value, PyFrameObject *fram
     if (assign == NULL) {
         goto fail;
     }
-    SLOT(assign, assign_at[A_INDEX]) = Py_NewRef(index);
+    PyObject *kept_index = snapshot_bare_object(index);
+    if (kept_index == NULL) {
+        goto fail;
+    }
+    SLOT(assign, assign_at[A_INDEX]) = kept_index;
     PyObject *reads = PyTuple_Pack(1, read);
     int written = reads ? defer_write(target, s_setitem, assign, reads, frame, NULL) : -1;
     Py_XDECREF(reads);
@@ -4741,6 +4865,12 @@ lazy_of_value(PyObject *value, PyObject *source, PyObject *kind, PyObject *stric
              * like a number the core made itself (`number_handed`). */
             return value;
         }
+        if (!observed && arrays_bare && strict != Py_True
+            && Py_TYPE(value) == Ndarray && PyArray_SIZE((PyArrayObject *)value) < small_limit) {
+            /* A fresh small array: handed over as NumPy's own `ndarray`, so every operation on it runs eagerly in
+             * NumPy with no lazy wrapper. */
+            return value;
+        }
         if (!observed) {
             return lazy_holding(value, kind == at_once_kind, strict == Py_True);
         }
@@ -4775,7 +4905,15 @@ lazy_for(PyObject *node)
 {
     if (small_limit != 0 && Py_REFCNT(node) == 1 && has_value(node) && SLOT(node, node_at[N_KIND]) == at_once_kind
         && SLOT(node, node_at[N_EXPOSED]) == Py_False && is_observed() == 0) {
-        return lazy_holding(Py_NewRef(SLOT(node, node_at[N_VALUE])), 1, SLOT(node, node_at[N_STRICT]) == Py_True);
+        PyObject *val = SLOT(node, node_at[N_VALUE]);
+        int strict = SLOT(node, node_at[N_STRICT]) == Py_True;
+        if (!strict && arrays_bare && Py_TYPE(val) == Ndarray && PyArray_SIZE((PyArrayObject *)val) < small_limit) {
+            return Py_NewRef(val);
+        }
+        if (!strict && numbers_bare && (Py_TYPE(val) == &PyDoubleArrType_Type || Py_TYPE(val) == &PyBoolArrType_Type)) {
+            return Py_NewRef(val);
+        }
+        return lazy_holding(Py_NewRef(val), 1, strict);
     }
     if (PyErr_Occurred()) {
         return NULL;
@@ -5353,7 +5491,9 @@ ufunc_on(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int opera
                 goto done;
             }
             large = large || PyArray_SIZE((PyArrayObject *)operand) >= small_limit;
-            other_type = other_type || (PyObject *)PyArray_DESCR((PyArrayObject *)operand) != fusible_dtype;
+            other_type = other_type || ((PyObject *)PyArray_DESCR((PyArrayObject *)operand) != fusible_dtype
+                                        && !(PyArray_NDIM((PyArrayObject *)operand) == 0
+                                             && whole_kind((PyObject *)PyArray_DESCR((PyArrayObject *)operand))));
             values[place] = operand;
             arrays++;
         } else if (PyFloat_CheckExact(operand) || PyLong_CheckExact(operand) || PyBool_Check(operand)
@@ -5866,6 +6006,43 @@ forget_declined(void)
     Py_CLEAR(declined_kwargs);
 }
 
+/* Whether one argument of a stand-in call (`np.dot`, `np.clip`, `np.zeros`, `np.random.choice`) is plain or a
+ * small `ndarray` (`< small_limit`), holding no `LazyArray` and no large `ndarray`, so the call can be forwarded
+ * straight to NumPy when `arrays_bare` is on. Sets `*has_array = 1` when an `ndarray` is seen. */
+static int
+is_bare_arg(PyObject *arg, int *has_array)
+{
+    if (Py_TYPE(arg) == Ndarray) {
+        *has_array = 1;
+        return PyArray_SIZE((PyArrayObject *)arg) < small_limit;
+    }
+    if (PyLong_CheckExact(arg) || PyFloat_CheckExact(arg) || PyBool_Check(arg) || arg == Py_None
+        || PyUnicode_CheckExact(arg) || PyComplex_CheckExact(arg) || Py_TYPE(arg) == &PyRange_Type
+        || PySlice_Check(arg) || PyType_Check(arg) || PyArray_DescrCheck(arg)
+        || PyObject_TypeCheck(arg, Generic)) {
+        return 1;
+    }
+    if (PyTuple_CheckExact(arg) || PyList_CheckExact(arg)) {
+        Py_ssize_t n = PyTuple_CheckExact(arg) ? PyTuple_GET_SIZE(arg) : PyList_GET_SIZE(arg);
+        PyObject **items = PyTuple_CheckExact(arg) ? ((PyTupleObject *)arg)->ob_item : ((PyListObject *)arg)->ob_item;
+        for (Py_ssize_t i = 0; i < n; i++) {
+            PyObject *item = items[i];
+            if (Py_TYPE(item) == Ndarray) {
+                *has_array = 1;
+                if (PyArray_SIZE((PyArrayObject *)item) >= small_limit) {
+                    return 0;
+                }
+            } else if (!(PyLong_CheckExact(item) || PyFloat_CheckExact(item) || PyBool_Check(item)
+                         || item == Py_None || PyUnicode_CheckExact(item) || PyComplex_CheckExact(item)
+                         || PySlice_Check(item) || PyObject_TypeCheck(item, Generic))) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
 /* Take one call of the method a road stands for. `args[0]` is the lazy array. */
 static PyObject *
 road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames)
@@ -5874,10 +6051,8 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
     Py_ssize_t count = PyVectorcall_NARGS(nargsf);
     Py_ssize_t named = kwnames ? PyTuple_GET_SIZE(kwnames) : 0;
     PyObject *result = Miss, *operands = NULL, *kwargs = NULL, *name = NULL;
-    /* The frame that made this call: C has none of its own, so it is the one the method's caller is in. */
-    PyFrameObject *frame = PyEval_GetFrame();
-    forget_declined();
-    if (!enabled || frame == NULL || count < 1) {
+    PyFrameObject *frame = NULL;
+    if (!enabled || count < 1) {
         goto python;
     }
     if (road->kind == STANDIN_CALL) {
@@ -5892,13 +6067,68 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
         if (Py_TYPE(args[0]) != StandInCall) {
             goto python;
         }
+        PyObject *function = SLOT(args[0], callable_at[F_FUNCTION]);
+        if (arrays_bare && small_limit != 0 && SLOT(args[0], callable_at[F_STRICT]) != Py_True) {
+            int observed = is_observed();
+            if (observed < 0) {
+                return NULL;
+            }
+            if (!observed) {
+                int all_bare = 1, has_array = 0;
+                for (Py_ssize_t place = 1; place < count + named; place++) {
+                    if (!is_bare_arg(args[place], &has_array)) {
+                        all_bare = 0;
+                        break;
+                    }
+                }
+                if (all_bare) {
+                    if (function == numpy_sqrt && numbers_quick && count == 2 && !named
+                        && Py_TYPE(args[1]) == &PyDoubleArrType_Type) {
+                        PyObject *root = root_of_number(args[1]);
+                        if (root != Miss) {
+                            return root;
+                        }
+                    }
+                    PyObject *made = PyObject_Vectorcall(function, args + 1, (size_t)(count - 1), kwnames);
+                    if (made == NULL) {
+                        return NULL;
+                    }
+                    if (Py_TYPE(made) == Ndarray) {
+                        if (PyArray_SIZE((PyArrayObject *)made) < small_limit) {
+                            if (has_array) {
+                                made_at_once++;
+                            }
+                            return made;
+                        }
+                        if (!has_array) {
+                            return lazy_of_value(made, SLOT(args[0], callable_at[F_SOURCE]), empty_string, Py_False);
+                        }
+                    } else if (made == Py_None || PyObject_TypeCheck(made, Generic)
+                               || PyFloat_CheckExact(made) || PyLong_CheckExact(made) || PyBool_Check(made)) {
+                        if (has_array) {
+                            made_at_once++;
+                        }
+                        return made;
+                    }
+                    PyObject *wrapped = PyObject_CallFunctionObjArgs(road->operation, made,
+                                                                     SLOT(args[0], callable_at[F_SOURCE]),
+                                                                     Py_False, !has_array ? Py_True : Py_False, NULL);
+                    Py_DECREF(made);
+                    return wrapped;
+                }
+            }
+        }
+        frame = PyEval_GetFrame();
+        forget_declined();
+        if (frame == NULL) {
+            goto python;
+        }
         int owned = 1;
         /* Whether an argument is a shape or an axis: a tuple of plain values, which holds no array. */
         int with_tuple = 0;
         /* How many positional arguments are plain arrays, and what `out=` names when it names an array. */
         int plain = 0;
         PyObject *into = NULL;
-        PyObject *function = SLOT(args[0], callable_at[F_FUNCTION]);
         for (Py_ssize_t place = 1; place < count + named; place++) {
             if (place < count && Py_TYPE(args[place]) == Lazy) {
                 owned = 0;
@@ -6215,6 +6445,11 @@ road_call(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kw
         goto python;
     }
     if (Py_TYPE(args[0]) != Lazy) {
+        goto python;
+    }
+    frame = PyEval_GetFrame();
+    forget_declined();
+    if (frame == NULL) {
         goto python;
     }
     switch (road->kind) {
@@ -7131,6 +7366,34 @@ quick_assign(PyObject *target, PyObject *index, PyObject *value)
     return assign_before(target, index, value);
 }
 
+/* `LazyNumPy.tp_getattro`: answer a remembered module attribute directly from `_answers`, without the failed
+ * `PyObject_GenericGetAttr` + `AttributeError` round-trip that `slot_tp_getattr_hook` pays before calling
+ * `__getattr__`. Falls back to the class's own slot for own attributes (`_module`, `_strict`, `_answers`,
+ * methods) and for any name not remembered yet or rebound on the underlying module. */
+static getattrofunc standin_getattro_before = NULL;
+
+static PyObject *
+quick_standin_getattro(PyObject *self, PyObject *name)
+{
+    if (enabled && Py_TYPE(self) == StandInModule && PyUnicode_CheckExact(name)) {
+        PyObject *answers = SLOT(self, module_at[M_ANSWERS]);
+        PyObject *answered = answers != NULL ? PyDict_GetItemWithError(answers, name) : NULL;
+        if (answered != NULL && PyTuple_CheckExact(answered) && PyTuple_GET_SIZE(answered) == 2) {
+            PyObject *module = SLOT(self, module_at[M_MODULE]);
+            if (PyModule_CheckExact(module)) {
+                PyObject *current = PyDict_GetItemWithError(PyModule_GetDict(module), name);
+                if (current == PyTuple_GET_ITEM(answered, 0)) {
+                    return Py_NewRef(PyTuple_GET_ITEM(answered, 1));
+                }
+            }
+        }
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+        }
+    }
+    return standin_getattro_before(self, name);
+}
+
 /* What road the class has under a name. NULL when the class has something else there. Borrowed from the class. */
 static Road *
 road_at(PyObject *names, const char *name, int kind)
@@ -7228,6 +7491,12 @@ module_quick_slots(PyObject *module, PyObject *ignored)
         && Lazy->tp_as_mapping->mp_ass_subscript != quick_assign) {
         assign_before = Lazy->tp_as_mapping->mp_ass_subscript;
         Lazy->tp_as_mapping->mp_ass_subscript = quick_assign;
+    }
+    if (StandInModule != NULL && StandInModule->tp_getattro != NULL
+        && StandInModule->tp_getattro != quick_standin_getattro) {
+        standin_getattro_before = StandInModule->tp_getattro;
+        StandInModule->tp_getattro = quick_standin_getattro;
+        PyType_Modified(StandInModule);
     }
     Py_DECREF(names);
     PyType_Modified(Lazy);
@@ -8887,6 +9156,19 @@ module_quick_numbers(PyObject *module, PyObject *args)
     Py_RETURN_NONE;
 }
 
+/* `bare_arrays(on)`: hand fresh arrays smaller than `small_limit` to the program as plain `ndarray`s instead of
+ * wrapping them in lazy arrays. */
+static PyObject *
+module_bare_arrays(PyObject *module, PyObject *on)
+{
+    int flag = PyObject_IsTrue(on);
+    if (flag < 0) {
+        return NULL;
+    }
+    arrays_bare = flag;
+    Py_RETURN_NONE;
+}
+
 /* `quick_counts()`: (elements read, elements written, numbers made, parts read as views, parts assigned to
  * themselves and left, parts updated in place by a loop) by those roads since the module was loaded. */
 static PyObject *
@@ -9408,6 +9690,8 @@ static PyMethodDef methods[] = {
      "Name the callables a kernel can make and their element type: a large call that is none of them is made at once."},
     {"quick_numbers", module_quick_numbers, METH_VARARGS,
      "Have single elements and numbers read, written and added by the core's own roads, or by NumPy's."},
+    {"bare_arrays", module_bare_arrays, METH_O,
+     "Hand fresh small arrays to the program as plain ndarrays while at_once_below is set."},
     {"quick_counts", module_quick_counts, METH_NOARGS,
      "(elements read, elements written, numbers made, parts read, parts kept, parts updated) since the module was loaded."},
     {"at_once_counts", module_at_once_counts, METH_NOARGS, "(calls, writes) made at once since the module was loaded."},
