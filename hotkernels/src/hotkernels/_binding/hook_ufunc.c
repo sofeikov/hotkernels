@@ -18,7 +18,17 @@
 // exceptions the loop raises go to NumPy's own handler, which warns, raises
 // or does nothing as np.errstate says. Every other call goes to NumPy's
 // pointer with its arguments untouched.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "binding.h"
+#if (defined(__APPLE__) && defined(__aarch64__)) || (defined(__linux__) && defined(__x86_64__))
+#define HK_LANE_ELIDE_PLATFORM 1
+#include <dlfcn.h>
+#include <execinfo.h>
+#else
+#define HK_LANE_ELIDE_PLATFORM 0
+#endif
 
 // The arguments of a vectorcall: the callable, the positional arguments
 // followed by the keyword values, the positional count with a flag bit, and
@@ -135,6 +145,500 @@ static vectorcallfunc lane_original;
 #define LANE_POSITIONAL_DEPRECATED 2
 static const char *const POSITIONAL_DEPRECATED_NAMES[LANE_POSITIONAL_DEPRECATED] = {"maximum", "minimum"};
 static PyObject *positional_deprecated[LANE_POSITIONAL_DEPRECATED];
+
+// ------------------------------------------------------ temporary elision
+//
+// In compound small-array expressions such as `(a + b) * a - b` or
+// `abs(e - s) ** 2`, each intermediate result is held solely by CPython's
+// evaluation stack (`Py_REFCNT == 1`) and is dropped as soon as the next
+// operator returns. Reusing that intermediate array as the output saves
+// `PyArray_NewFromDescr` and `array_dealloc` (~50-75 ns per operator).
+//
+// A reference count of 1 alone is not proof: a C extension calling
+// `PyNumber_Add(arr, one)` or NumPy's `OBJECT` ufunc loop reading an element
+// of an object array (`obj + 1`) also passes an operand with refcount 1 that
+// must not be mutated. NumPy's own elision (`temp_elide.c`) calls `backtrace()`
+// and therefore skips arrays under 256 KiB.
+//
+// Here, `ufunc_apply` calibrates the exact return-address chains from
+// `call_lane` up to `_PyEval_EvalFrameDefault` once at install time (cross-
+// checked against `backtrace()` across two stack depths plus negative checks
+// for object arrays and direct C `PyNumber_Add` callers). At runtime, when an
+// eligible refcount-1 input is present, `elide_caller_ok` verifies each exact
+// return address *before* following its frame pointer (~5 ns, zero `backtrace`
+// or `dladdr` calls, and safe even if an unrelated C extension omits frame
+// pointers). On Linux x86-64, where NumPy's `array_*` slots omit `%rbp`, the
+// single NumPy frame is bridged using its compile-time `(jump_ret_off,
+// jump_rbp_off)` verified at install time across two stack depths.
+
+#if HK_LANE_ELIDE_PLATFORM
+
+#define ELIDE_MAX_DIRECT 8
+#define ELIDE_MAX_GROUPS 6
+#define ELIDE_MAX_PREFIX 4
+#define ELIDE_MAX_OPS 96
+#define ELIDE_MAX_SUFFIX 4
+#define ELIDE_MAX_FRAME_STEP 65536U
+#define ELIDE_SCAN_BYTES 256
+#define ELIDE_BT_MAX 16
+#define LANE_WARN_ON_WRITE 0x80000000U
+
+typedef struct {
+    int depth;
+    void *rets[ELIDE_MAX_PREFIX];
+} elide_prefix_group;
+
+typedef struct {
+    int group;
+    void *op_pc;
+    int inner_ret_off;
+    void *inner_ret_pc;
+    int jump_ret_off;
+    int jump_rbp_off;
+    int n_suffix;
+    void *suffix[ELIDE_MAX_SUFFIX];
+    int verified_count;
+} elide_op_entry;
+
+static bool elide_enabled = false;
+static bool elide_probing = false;
+static uint64_t elide_hits = 0;
+
+static void *elide_eval_saddr = NULL;
+static void *elide_numpy_fbase = NULL;
+
+static void *elide_direct[ELIDE_MAX_DIRECT];
+static int elide_n_direct = 0;
+
+static elide_prefix_group elide_groups[ELIDE_MAX_GROUPS];
+static int elide_n_groups = 0;
+
+static elide_op_entry elide_ops[ELIDE_MAX_OPS];
+static int elide_n_ops = 0;
+
+static inline bool elide_valid_next_fp(void **fp, void **next) {
+    const uintptr_t cur = (uintptr_t)fp;
+    const uintptr_t nxt = (uintptr_t)next;
+    return nxt > cur && (nxt - cur) < ELIDE_MAX_FRAME_STEP && (nxt & (sizeof(void *) - 1)) == 0;
+}
+
+static bool elide_is_eval_pc(void *pc) {
+    Dl_info info;
+    if (!dladdr(pc, &info)) return false;
+    if (info.dli_sname != NULL && strcmp(info.dli_sname, "_PyEval_EvalFrameDefault") == 0) {
+        if (elide_eval_saddr == NULL) elide_eval_saddr = info.dli_saddr;
+        return true;
+    }
+    return elide_eval_saddr != NULL && info.dli_saddr == elide_eval_saddr;
+}
+
+static int elide_find_or_add_group(void *const *rets, int depth) {
+    if (depth < 0 || depth > ELIDE_MAX_PREFIX) return -1;
+    for (int g = 0; g < elide_n_groups; g++) {
+        if (elide_groups[g].depth != depth) continue;
+        bool same = true;
+        for (int i = 0; i < depth; i++) {
+            if (elide_groups[g].rets[i] != rets[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) return g;
+    }
+    if (elide_n_groups >= ELIDE_MAX_GROUPS) return -1;
+    const int g = elide_n_groups++;
+    elide_groups[g].depth = depth;
+    for (int i = 0; i < depth; i++) elide_groups[g].rets[i] = rets[i];
+    return g;
+}
+
+static void elide_add_op(int group, void *op_pc, int inner_ret_off, void *inner_ret_pc,
+                         int jump_ret_off, int jump_rbp_off, void *const *suffix, int n_suffix) {
+    if (group < 0 || n_suffix < 1 || n_suffix > ELIDE_MAX_SUFFIX) return;
+    for (int e = 0; e < elide_n_ops; e++) {
+        elide_op_entry *ent = &elide_ops[e];
+        if (ent->group != group || ent->op_pc != op_pc || ent->inner_ret_pc != inner_ret_pc || ent->n_suffix != n_suffix)
+            continue;
+        bool same = true;
+        for (int i = 0; i < n_suffix; i++) {
+            if (ent->suffix[i] != suffix[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (!same) continue;
+        if (ent->inner_ret_off == inner_ret_off && ent->jump_ret_off == jump_ret_off &&
+            ent->jump_rbp_off == jump_rbp_off) {
+            if (ent->verified_count >= 0 && ent->verified_count < 1000) ent->verified_count++;
+        } else {
+            ent->verified_count = -1;
+        }
+        return;
+    }
+    if (elide_n_ops >= ELIDE_MAX_OPS) return;
+    elide_op_entry *ent = &elide_ops[elide_n_ops++];
+    ent->group = group;
+    ent->op_pc = op_pc;
+    ent->inner_ret_off = inner_ret_off;
+    ent->inner_ret_pc = inner_ret_pc;
+    ent->jump_ret_off = jump_ret_off;
+    ent->jump_rbp_off = jump_rbp_off;
+    ent->n_suffix = n_suffix;
+    for (int i = 0; i < n_suffix; i++) ent->suffix[i] = suffix[i];
+    ent->verified_count = 1;
+}
+
+// Called only during `ufunc_apply` calibration to record one interpreter call
+// chain observed from `call_lane`.
+static void elide_record_probe(void **fp0) {
+    void *bt[ELIDE_BT_MAX];
+    const int nbt = backtrace(bt, ELIDE_BT_MAX);
+    void *ret0 = fp0[1];
+    int bt_start = -1;
+    for (int i = 0; i < nbt; i++) {
+        if (bt[i] == ret0) {
+            bt_start = i;
+            break;
+        }
+    }
+    if (bt_start < 0) return;
+    int bt_eval = -1;
+    const int max_eval = bt_start + 8 < nbt ? bt_start + 8 : nbt - 1;
+    for (int i = bt_start; i <= max_eval; i++) {
+        if (elide_is_eval_pc(bt[i])) {
+            bt_eval = i;
+            break;
+        }
+    }
+    if (bt_eval < 0) return;
+
+    // Direct ufunc CALL from `_PyEval_EvalFrameDefault`.
+    if (bt_eval == bt_start) {
+        for (int i = 0; i < elide_n_direct; i++) {
+            if (elide_direct[i] == ret0) return;
+        }
+        if (elide_n_direct < ELIDE_MAX_DIRECT) elide_direct[elide_n_direct++] = ret0;
+        return;
+    }
+
+    // Walk frame pointers from `fp0`, matching `backtrace()` frame by frame.
+    void **fp = fp0;
+    void **fps[ELIDE_BT_MAX];
+    int matched = 0;
+    while (bt_start + matched <= bt_eval) {
+        if (fp[1] != bt[bt_start + matched]) break;
+        fps[matched] = fp;
+        matched++;
+        if (bt_start + matched > bt_eval) break;
+        void **next = (void **)fp[0];
+        if (!elide_valid_next_fp(fp, next)) break;
+        fp = next;
+    }
+    const int total = bt_eval - bt_start + 1;
+
+    // Case A: pure FP chain all the way to `_PyEval_EvalFrameDefault` (ARM64,
+    // or Linux x86-64 when NumPy tail-calls `PyObject_CallFunctionObjArgs` from
+    // `array_negative`, `array_absolute`, `array_remainder`, or `array_power`).
+    if (matched == total) {
+        int op_idx = -1;
+        for (int i = 0; i < total - 1; i++) {
+            Dl_info info;
+            if (dladdr(bt[bt_start + i], &info) && info.dli_fbase == elide_numpy_fbase) {
+                op_idx = i;
+                break;
+            }
+        }
+        if (op_idx < 0) {
+            op_idx = total >= 2 ? total - 2 : 0;
+        }
+        if (op_idx > ELIDE_MAX_PREFIX) return;
+        const int n_suffix = total - op_idx - 1;
+        if (n_suffix < 1 || n_suffix > ELIDE_MAX_SUFFIX) return;
+        const int grp = elide_find_or_add_group(&bt[bt_start], op_idx);
+        elide_add_op(grp, bt[bt_start + op_idx], 0, NULL, 0, 0, &bt[bt_start + op_idx + 1], n_suffix);
+        return;
+    }
+
+    // Case B: one or two non-FP NumPy frames (Linux x86-64: e.g. `array_add`,
+    // or `fast_scalar_power` -> `array_power`). `fps[matched - 1]` is the last
+    // libpython frame whose return PC lies inside NumPy.
+    if (matched < 1 || matched >= total) return;
+    const int op_idx = matched - 1;
+    if (op_idx > ELIDE_MAX_PREFIX) return;
+    Dl_info op_info;
+    if (!dladdr(bt[bt_start + op_idx], &op_info) || op_info.dli_fbase != elide_numpy_fbase) return;
+
+    int first_py = op_idx + 1;
+    if (first_py < total - 1) {
+        Dl_info next_info;
+        if (dladdr(bt[bt_start + first_py], &next_info) && next_info.dli_fbase == elide_numpy_fbase) {
+            first_py++;
+        }
+    }
+    const int n_suffix = total - first_py;
+    if (n_suffix < 2 || n_suffix > ELIDE_MAX_SUFFIX) return;
+
+    void **fp_op = fps[op_idx];
+    int inner_ret_off = 0;
+    void *inner_ret_pc = NULL;
+    int scan_start = (int)(2 * sizeof(void *));
+    if (first_py == op_idx + 2) {
+        inner_ret_pc = bt[bt_start + op_idx + 1];
+        int inner_hits = 0;
+        for (int off = scan_start; off <= ELIDE_SCAN_BYTES; off += (int)sizeof(void *)) {
+            if (*(void **)((char *)fp_op + off) == inner_ret_pc) {
+                inner_ret_off = off;
+                inner_hits++;
+            }
+        }
+        if (inner_hits != 1 || inner_ret_off < scan_start) return;
+        scan_start = inner_ret_off + (int)sizeof(void *);
+    }
+
+    void *target_ret = bt[bt_start + first_py];
+    int ret_off = -1;
+    int ret_hits = 0;
+    const int max_scan = first_py == op_idx + 2 ? ELIDE_SCAN_BYTES * 2 : ELIDE_SCAN_BYTES;
+    for (int off = scan_start; off <= max_scan; off += (int)sizeof(void *)) {
+        if (*(void **)((char *)fp_op + off) == target_ret) {
+            ret_off = off;
+            ret_hits++;
+        }
+    }
+    if (ret_hits != 1 || ret_off < scan_start) return;
+
+    // Find the saved frame pointer of `PyNumber_*` (either preserved in `fp_op[0]`
+    // or pushed inside the NumPy frame(s) below `ret_off`).
+    int rbp_off = -1;
+    int rbp_hits = 0;
+    for (int roff = 0; roff < ret_off; roff += (int)sizeof(void *)) {
+        if (roff == (int)sizeof(void *) || (inner_ret_off > 0 && roff == inner_ret_off)) continue;
+        void **cand = *(void ***)((char *)fp_op + roff);
+        if (!elide_valid_next_fp(fp_op, cand)) continue;
+        // Verify walking FP from `cand` matches every remaining frame up to `_PyEval_EvalFrameDefault`.
+        void **cur = cand;
+        bool chain_ok = true;
+        for (int s = 1; s < n_suffix; s++) {
+            if (cur[1] != bt[bt_start + first_py + s]) {
+                chain_ok = false;
+                break;
+            }
+            if (s + 1 < n_suffix) {
+                void **next = (void **)cur[0];
+                if (!elide_valid_next_fp(cur, next)) {
+                    chain_ok = false;
+                    break;
+                }
+                cur = next;
+            }
+        }
+        if (chain_ok) {
+            rbp_off = roff;
+            rbp_hits++;
+        }
+    }
+    if (rbp_hits != 1 || rbp_off < 0) return;
+
+    const int grp = elide_find_or_add_group(&bt[bt_start], op_idx);
+    elide_add_op(grp, bt[bt_start + op_idx], inner_ret_off, inner_ret_pc, ret_off, rbp_off,
+                 &bt[bt_start + first_py], n_suffix);
+}
+
+// Fast runtime caller proof: true iff `call_lane` was reached directly from
+// `_PyEval_EvalFrameDefault` via a verified `CALL` or NumPy operator path.
+static bool elide_caller_ok(void **fp0) {
+    void *ret0 = fp0[1];
+    for (int i = 0; i < elide_n_direct; i++) {
+        if (ret0 == elide_direct[i]) return true;
+    }
+    for (int g = 0; g < elide_n_groups; g++) {
+        const elide_prefix_group *grp = &elide_groups[g];
+        void **fp_op = fp0;
+        if (grp->depth > 0) {
+            if (ret0 != grp->rets[0]) continue;
+            void **fp = fp0;
+            bool ok = true;
+            for (int s = 1; s < grp->depth; s++) {
+                void **next = (void **)fp[0];
+                if (!elide_valid_next_fp(fp, next) || next[1] != grp->rets[s]) {
+                    ok = false;
+                    break;
+                }
+                fp = next;
+            }
+            if (!ok) continue;
+            fp_op = (void **)fp[0];
+            if (!elide_valid_next_fp(fp, fp_op)) continue;
+        }
+        void *op_pc = fp_op[1];
+        for (int e = 0; e < elide_n_ops; e++) {
+            const elide_op_entry *ent = &elide_ops[e];
+            const int min_verified = ent->jump_ret_off > 0 ? 2 : 1;
+            if (ent->group != g || ent->op_pc != op_pc || ent->verified_count < min_verified) continue;
+            void **cur = fp_op;
+            int s = 0;
+            if (ent->jump_ret_off > 0) {
+                if (ent->inner_ret_off > 0 && *(void **)((char *)cur + ent->inner_ret_off) != ent->inner_ret_pc)
+                    continue;
+                if (*(void **)((char *)cur + ent->jump_ret_off) != ent->suffix[0]) continue;
+                void **jumped = *(void ***)((char *)cur + ent->jump_rbp_off);
+                if (!elide_valid_next_fp(cur, jumped)) continue;
+                cur = jumped;
+                s = 1;
+            } else {
+                void **next = (void **)cur[0];
+                if (!elide_valid_next_fp(cur, next)) continue;
+                cur = next;
+            }
+            bool suffix_ok = true;
+            for (; s < ent->n_suffix; s++) {
+                if (cur[1] != ent->suffix[s]) {
+                    suffix_ok = false;
+                    break;
+                }
+                if (s + 1 < ent->n_suffix) {
+                    void **next = (void **)cur[0];
+                    if (!elide_valid_next_fp(cur, next)) {
+                        suffix_ok = false;
+                        break;
+                    }
+                    cur = next;
+                }
+            }
+            if (suffix_ok) return true;
+        }
+    }
+    return false;
+}
+
+static void elide_reset(void) {
+    elide_enabled = false;
+    elide_probing = false;
+    elide_hits = 0;
+    elide_n_direct = 0;
+    elide_n_groups = 0;
+    elide_n_ops = 0;
+}
+
+// Calibrate and self-verify temporary elision once when `ufunc.call` is
+// installed. On any unexpected build (omitted libpython FPs, tail-call
+// interpreter, failed negative test), leaves `elide_enabled = false`.
+static void elide_calibrate(PyObject *numpy) {
+    elide_reset();
+    Dl_info np_info;
+    if (dladdr((const void *)lane_original, &np_info)) {
+        elide_numpy_fbase = np_info.dli_fbase;
+    } else {
+        return;
+    }
+    elide_eval_saddr = dlsym(RTLD_DEFAULT, "_PyEval_EvalFrameDefault");
+
+    PyObject *ns = PyDict_New();
+    if (ns == NULL) {
+        PyErr_Clear();
+        return;
+    }
+    if (PyDict_SetItemString(ns, "__builtins__", PyEval_GetBuiltins()) < 0 ||
+        PyDict_SetItemString(ns, "np", numpy) < 0) {
+        PyErr_Clear();
+        Py_DECREF(ns);
+        return;
+    }
+
+    // Positive calibration: run every operator (left, reflected, unary, power
+    // fast paths, direct ufunc calls) through two distinct code objects at two
+    // different call depths (both cold and warmed past PEP 659 specialization)
+    // so both cold and hot PCs are captured and every jump offset is verified
+    // independently across stack depths.
+    static const char probe_code[] =
+        "def _make_sweep():\n"
+        "    def _sweep(a, b, m):\n"
+        "        for _ in range(64):\n"
+        "            _ = a + b; _ = a - b; _ = a * b; _ = a / b; _ = a // b; _ = a % b\n"
+        "            _ = a ** 2; _ = a ** 0.5; _ = a ** -1.0; _ = a ** 3.0; _ = a ** b\n"
+        "            _ = 2.0 + b; _ = 2.0 - b; _ = 2.0 * b; _ = 2.0 / b; _ = 2.0 ** b\n"
+        "            _ = -a; _ = +a; _ = abs(a); _ = ~m\n"
+        "            _ = m & m; _ = m | m; _ = m ^ m; _ = m << m; _ = m >> m\n"
+        "            _ = np.sqrt(a); _ = np.add(a, b)\n"
+        "    return _sweep\n"
+        "def _deep(fn, a, b, m, d):\n"
+        "    if d > 0:\n"
+        "        return _deep(fn, a, b, m, d - 1)\n"
+        "    fn(a, b, m)\n"
+        "_a = np.ones(8, dtype=np.float64) + 1.0\n"
+        "_b = np.ones(8, dtype=np.float64) + 2.0\n"
+        "_m = np.ones(8, dtype=np.int64)\n"
+        "_make_sweep()(_a, _b, _m)\n"
+        "_deep(_make_sweep(), _a, _b, _m, 5)\n";
+
+    elide_probing = true;
+    PyObject *res = PyRun_String(probe_code, Py_file_input, ns, ns);
+    elide_probing = false;
+    if (res == NULL) {
+        PyErr_Clear();
+        Py_DECREF(ns);
+        elide_reset();
+        return;
+    }
+    Py_DECREF(res);
+
+    if (elide_n_direct == 0 && elide_n_ops == 0) {
+        Py_DECREF(ns);
+        elide_reset();
+        return;
+    }
+
+    // Enable and verify both positive elision and negative safety (object
+    // array `obj + 1` and direct C `PyNumber_Add(t, one)` with refcount 1).
+    elide_enabled = true;
+    elide_hits = 0;
+
+    static const char verify_code[] =
+        "_x = np.ones(16, dtype=np.float64)\n"
+        "_y = np.ones(16, dtype=np.float64) * 2.0\n"
+        "_r = (_x + _y) * _x - _y\n"
+        "_s = np.sqrt(_x + _y)\n"
+        "_obj = np.empty(1, dtype=object)\n"
+        "_tmp = _x + _y\n"
+        "_obj[0] = _tmp\n"
+        "del _tmp\n"
+        "_orig = _obj[0].copy()\n"
+        "_res = _obj + 1.0\n"
+        "_ok = bool(np.array_equal(_obj[0], _orig) and (_res[0] is not _obj[0]) and np.array_equal(_r, np.ones(16)))\n";
+
+    PyObject *vres = PyRun_String(verify_code, Py_file_input, ns, ns);
+    bool verified = false;
+    if (vres != NULL) {
+        Py_DECREF(vres);
+        PyObject *ok = PyDict_GetItemString(ns, "_ok");
+        PyObject *x = PyDict_GetItemString(ns, "_x");
+        PyObject *y = PyDict_GetItemString(ns, "_y");
+        if (ok == Py_True && elide_hits >= 3 && x != NULL && y != NULL) {
+            // Negative C-caller test: `PyNumber_Add(t, one)` from C with
+            // `Py_REFCNT(t) == 1` must NOT reuse `t`.
+            PyObject *t = PyNumber_Add(x, y);
+            PyObject *one = PyFloat_FromDouble(1.0);
+            if (t != NULL && one != NULL && Py_REFCNT(t) == 1) {
+                PyObject *u = PyNumber_Add(t, one);
+                if (u != NULL) {
+                    verified = (u != t);
+                    Py_DECREF(u);
+                }
+            }
+            Py_XDECREF(t);
+            Py_XDECREF(one);
+        }
+    }
+    PyErr_Clear();
+    Py_DECREF(ns);
+    if (!verified) elide_reset();
+    elide_hits = 0;
+}
+
+#else
+static void elide_reset(void) {}
+static void elide_calibrate(PyObject *numpy) { (void)numpy; }
+#endif
 
 // ---------------------------------------------------------------- operands
 
@@ -664,12 +1168,38 @@ static PyObject *call_lane(HK_VECTORCALL_PARAMETERS) {
     }
 
     if (out == NULL) {
-        Py_INCREF(entry->out_descr);
-        out = (PyArrayObject *)PyArray_NewFromDescr(hk_ndarray_type, entry->out_descr, ndim, (npy_intp *)dims, NULL,
-                                                    NULL, 0, NULL);
+#if HK_LANE_ELIDE_PLATFORM
+        if (elide_probing) {
+            elide_record_probe((void **)__builtin_frame_address(0));
+        } else if (elide_enabled && row_input < 0) {
+            PyArrayObject *cand = NULL;
+            for (int i = 0; i < nin; i++) {
+                if (!is_array_kind(kinds[i])) continue;
+                PyArrayObject *arr = (PyArrayObject *)args[i];
+                if (Py_REFCNT(arr) == 1 && PyArray_TYPE(arr) == entry->out_descr->type_num &&
+                    ((unsigned int)PyArray_FLAGS(arr) &
+                     (NPY_ARRAY_OWNDATA | NPY_ARRAY_WRITEABLE | LANE_WARN_ON_WRITE | NPY_ARRAY_WRITEBACKIFCOPY)) ==
+                        (NPY_ARRAY_OWNDATA | NPY_ARRAY_WRITEABLE) &&
+                    PyArray_BASE(arr) == NULL && (nin == 1 || args[0] != args[1])) {
+                    cand = arr;
+                    break;
+                }
+            }
+            if (cand != NULL && elide_caller_ok((void **)__builtin_frame_address(0))) {
+                out = cand;
+                Py_INCREF(out);
+                elide_hits++;
+            }
+        }
+#endif
         if (out == NULL) {
-            if (rows != stack_rows) PyMem_Free(rows);
-            HK_DECLINE(NULL);
+            Py_INCREF(entry->out_descr);
+            out = (PyArrayObject *)PyArray_NewFromDescr(hk_ndarray_type, entry->out_descr, ndim, (npy_intp *)dims, NULL,
+                                                        NULL, 0, NULL);
+            if (out == NULL) {
+                if (rows != stack_rows) PyMem_Free(rows);
+                HK_DECLINE(NULL);
+            }
         }
     } else {
         Py_INCREF(out);
@@ -709,7 +1239,11 @@ static PyObject *call_lane(HK_VECTORCALL_PARAMETERS) {
             }
         }
     }
+#if HK_LANE_ELIDE_PLATFORM
+    if (!elide_probing) hk_take(HK_UFUNC_LANE);
+#else
     hk_take(HK_UFUNC_LANE);
+#endif
     return (PyObject *)out;
 pass:
     // NumPy's call may reach a loop's hook (hook_loop.c), which can still
@@ -784,6 +1318,7 @@ static int ufunc_apply(int index) {
         ((PyUFuncObject *)PyList_GET_ITEM(list, i))->vectorcall = call_lane;
     }
     hooked = list;
+    elide_calibrate(numpy);
     Py_DECREF(numpy);
     return 0;
 failed:
@@ -808,6 +1343,7 @@ static int ufunc_remove(int index) {
     }
     Py_CLEAR(hooked);
     memset(positional_deprecated, 0, sizeof positional_deprecated);
+    elide_reset();
     lane_clear();
     return restored;
 }

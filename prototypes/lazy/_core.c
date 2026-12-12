@@ -33,10 +33,23 @@
  * It is built by `python -m prototypes.lazy.build_core`, and the layer runs
  * without it.
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <stddef.h>
 #include <structmember.h> /* `PyMemberDef`, which Python.h itself brings only from 3.12 on. */
+#if (defined(__APPLE__) && defined(__aarch64__)) || (defined(__linux__) && defined(__x86_64__))
+#define CORE_ELIDE_PLATFORM 1
+#include <dlfcn.h>
+#include <execinfo.h>
+#ifdef bool
+#undef bool
+#endif
+#else
+#define CORE_ELIDE_PLATFORM 0
+#endif
 /* NumPy's own header, for the size and the element type of an array without a call into Python. */
 #define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
 /* NumPy 2.0 and later: the first to give `PyUFunc_GiveFloatingpointErrors`, by which an update made in place by
@@ -3384,6 +3397,8 @@ defer_write(PyObject *target, PyObject *name, PyObject *perform, PyObject *reads
  * reference), `Miss`, or NULL. */
 static PyObject *ufunc_now(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int operator);
 static PyObject *ufunc_on(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int operator, int strict);
+static PyObject *ufunc_on_elide(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int operator, int strict,
+                                void **caller_fp);
 static PyObject *number_in_place(PyObject *ufunc, PyObject *target, PyObject *other);
 static PyObject *updated_by_its_loop(PyObject *apply, PyObject *view, PyObject *operand);
 
@@ -4983,7 +4998,11 @@ small_pending(PyObject *operand, int *strict)
 static inline void
 flags_clear(void)
 {
-    __asm__ __volatile__("msr fpsr, %0" : : "r"((uint64_t)0) : "memory");
+    uint64_t status;
+    __asm__ __volatile__("mrs %0, fpsr" : "=r"(status) : : "memory");
+    if (status & REPORTED_FLAGS) {
+        __asm__ __volatile__("msr fpsr, %0" : : "r"(status & ~REPORTED_FLAGS) : "memory");
+    }
 }
 
 static inline int
@@ -5309,6 +5328,277 @@ root_of_number(PyObject *number)
     return made;
 }
 
+/* Temporary-array elision for small `LazyArray` / mixed operator expressions (issue 403).
+ *
+ * `quick_binary`, `quick_unary` and `quick_power` are called directly by CPython's
+ * `PyNumber_*` from `_PyEval_EvalFrameDefault`, with no NumPy frame on the stack.
+ * Once calibrated against `backtrace()` and verified with negative C-caller and
+ * object-array checks, `core_elide_caller_ok` verifies the exact return-address
+ * chain before following each frame pointer (~3-5 ns) so a refcount-1 temporary
+ * operand can be overwritten in place without `PyArray_NewFromDescr`. */
+#if CORE_ELIDE_PLATFORM
+#define CORE_ELIDE_MAX_CHAINS 64
+#define CORE_ELIDE_MAX_DEPTH 5
+#define CORE_ELIDE_MAX_STEP 65536U
+#define CORE_ELIDE_BT_MAX 16
+
+typedef struct {
+    int depth;
+    void *rets[CORE_ELIDE_MAX_DEPTH];
+} CoreElideChain;
+
+static int core_elide_calibrated = 0;
+static int core_elide_calibrating = 0;
+static int core_elide_probing = 0;
+static int core_elide_enabled = 0;
+static Py_ssize_t core_elide_hits = 0;
+static void *core_elide_eval_saddr = NULL;
+static CoreElideChain core_elide_chains[CORE_ELIDE_MAX_CHAINS];
+static int core_elide_n_chains = 0;
+
+static inline int
+core_valid_next_fp(void **fp, void **next)
+{
+    uintptr_t cur = (uintptr_t)fp, nxt = (uintptr_t)next;
+    return nxt > cur && (nxt - cur) < CORE_ELIDE_MAX_STEP && (nxt & (sizeof(void *) - 1)) == 0;
+}
+
+static int
+core_is_eval_pc(void *pc)
+{
+    Dl_info info;
+    if (!dladdr(pc, &info)) {
+        return 0;
+    }
+    if (info.dli_sname != NULL && strcmp(info.dli_sname, "_PyEval_EvalFrameDefault") == 0) {
+        if (core_elide_eval_saddr == NULL) {
+            core_elide_eval_saddr = info.dli_saddr;
+        }
+        return 1;
+    }
+    return core_elide_eval_saddr != NULL && info.dli_saddr == core_elide_eval_saddr;
+}
+
+static void
+core_elide_record(void **fp0)
+{
+    void *bt[CORE_ELIDE_BT_MAX];
+    int nbt = backtrace(bt, CORE_ELIDE_BT_MAX);
+    void *ret0 = fp0[1];
+    int bt_start = -1;
+    for (int i = 0; i < nbt; i++) {
+        if (bt[i] == ret0) {
+            bt_start = i;
+            break;
+        }
+    }
+    if (bt_start < 0) {
+        return;
+    }
+    int bt_eval = -1;
+    int max_eval = bt_start + CORE_ELIDE_MAX_DEPTH - 1;
+    if (max_eval >= nbt) {
+        max_eval = nbt - 1;
+    }
+    for (int i = bt_start; i <= max_eval; i++) {
+        if (core_is_eval_pc(bt[i])) {
+            bt_eval = i;
+            break;
+        }
+    }
+    if (bt_eval < 0) {
+        return;
+    }
+    int depth = bt_eval - bt_start + 1;
+    if (depth < 1 || depth > CORE_ELIDE_MAX_DEPTH) {
+        return;
+    }
+    /* Verify pure FP walk matches every frame of `backtrace()` up to `_PyEval_EvalFrameDefault`. */
+    void **fp = fp0;
+    for (int s = 0; s < depth; s++) {
+        if (fp[1] != bt[bt_start + s]) {
+            return;
+        }
+        if (s + 1 < depth) {
+            void **next = (void **)fp[0];
+            if (!core_valid_next_fp(fp, next)) {
+                return;
+            }
+            fp = next;
+        }
+    }
+    for (int c = 0; c < core_elide_n_chains; c++) {
+        if (core_elide_chains[c].depth != depth) {
+            continue;
+        }
+        int same = 1;
+        for (int s = 0; s < depth; s++) {
+            if (core_elide_chains[c].rets[s] != bt[bt_start + s]) {
+                same = 0;
+                break;
+            }
+        }
+        if (same) {
+            return;
+        }
+    }
+    if (core_elide_n_chains >= CORE_ELIDE_MAX_CHAINS) {
+        return;
+    }
+    CoreElideChain *ch = &core_elide_chains[core_elide_n_chains++];
+    ch->depth = depth;
+    for (int s = 0; s < depth; s++) {
+        ch->rets[s] = bt[bt_start + s];
+    }
+}
+
+static int
+core_elide_caller_ok(void **fp0)
+{
+    void *ret0 = fp0[1];
+    for (int c = 0; c < core_elide_n_chains; c++) {
+        const CoreElideChain *ch = &core_elide_chains[c];
+        if (ch->rets[0] != ret0) {
+            continue;
+        }
+        void **fp = fp0;
+        int ok = 1;
+        for (int s = 1; s < ch->depth; s++) {
+            void **next = (void **)fp[0];
+            if (!core_valid_next_fp(fp, next) || next[1] != ch->rets[s]) {
+                ok = 0;
+                break;
+            }
+            fp = next;
+        }
+        if (ok) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void
+core_elide_calibrate(void)
+{
+    if (core_elide_calibrated || core_elide_calibrating || Lazy == NULL || !enabled || small_limit == 0
+        || loop_ufuncs == NULL || is_observed() != 0) {
+        PyErr_Clear();
+        return;
+    }
+    core_elide_calibrating = 1;
+    core_elide_calibrated = 1;
+    core_elide_enabled = 0;
+    core_elide_n_chains = 0;
+    core_elide_eval_saddr = dlsym(RTLD_DEFAULT, "_PyEval_EvalFrameDefault");
+
+    int saved_bare = arrays_bare;
+    long long saved_at_once = made_at_once;
+    long long saved_by_loop = made_by_loop;
+    long long saved_numbers = numbers_made;
+    arrays_bare = 0;
+
+    PyObject *ns = PyDict_New();
+    PyObject *a_arr = NULL, *b_arr = NULL, *a_lz = NULL, *b_lz = NULL, *np_mod = NULL;
+    npy_intp dim = 8;
+    if (ns == NULL) {
+        goto cleanup;
+    }
+    np_mod = PyImport_ImportModule("numpy");
+    a_arr = PyArray_SimpleNew(1, &dim, NPY_DOUBLE);
+    b_arr = PyArray_SimpleNew(1, &dim, NPY_DOUBLE);
+    if (np_mod == NULL || a_arr == NULL || b_arr == NULL) {
+        goto cleanup;
+    }
+    for (npy_intp i = 0; i < dim; i++) {
+        ((double *)PyArray_DATA((PyArrayObject *)a_arr))[i] = 2.0 + (double)i * 0.25;
+        ((double *)PyArray_DATA((PyArrayObject *)b_arr))[i] = 3.0 + (double)i * 0.5;
+    }
+    a_lz = lazy_holding(a_arr, 1, 0);
+    a_arr = NULL;
+    b_lz = lazy_holding(b_arr, 1, 0);
+    b_arr = NULL;
+    if (a_lz == NULL || b_lz == NULL) {
+        goto cleanup;
+    }
+    if (PyDict_SetItemString(ns, "__builtins__", PyEval_GetBuiltins()) < 0
+        || PyDict_SetItemString(ns, "np", np_mod) < 0
+        || PyDict_SetItemString(ns, "_a", a_lz) < 0
+        || PyDict_SetItemString(ns, "_b", b_lz) < 0) {
+        goto cleanup;
+    }
+
+    static const char probe_code[] =
+        "for _ in range(8):\n"
+        "    _ = _a + _b; _ = _a - _b; _ = _a * _b; _ = _a / _b; _ = _a // _b; _ = _a % _b\n"
+        "    _ = _a ** 2; _ = _a ** 3.0; _ = _a ** _b\n"
+        "    _ = 2.0 + _b; _ = 2.0 - _b; _ = 2.0 * _b; _ = 2.0 / _b\n"
+        "    _ = -_a; _ = +_a; _ = abs(_a)\n";
+
+    core_elide_probing = 1;
+    PyObject *res = PyRun_String(probe_code, Py_file_input, ns, ns);
+    core_elide_probing = 0;
+    if (res == NULL || core_elide_n_chains == 0) {
+        Py_XDECREF(res);
+        goto cleanup;
+    }
+    Py_DECREF(res);
+
+    /* Verify positive elision AND negative safety (object array + direct C PyNumber_Add). */
+    core_elide_enabled = 1;
+    core_elide_hits = 0;
+
+    static const char verify_code[] =
+        "_r = (_a + _b) * _a - _b\n"
+        "_obj = np.empty(1, dtype=object)\n"
+        "_tmp = _a + _b\n"
+        "_obj[0] = _tmp\n"
+        "del _tmp\n"
+        "_res = _obj + 1.0\n"
+        "_ok = (_res[0] is not _obj[0])\n";
+
+    PyObject *vres = PyRun_String(verify_code, Py_file_input, ns, ns);
+    int verified = 0;
+    if (vres != NULL) {
+        Py_DECREF(vres);
+        PyObject *ok = PyDict_GetItemString(ns, "_ok");
+        if (ok == Py_True && core_elide_hits >= 2) {
+            PyObject *t = PyNumber_Add(a_lz, b_lz);
+            PyObject *one = PyFloat_FromDouble(1.0);
+            if (t != NULL && one != NULL && Py_REFCNT(t) == 1) {
+                PyObject *u = PyNumber_Add(t, one);
+                if (u != NULL) {
+                    verified = (u != t);
+                    Py_DECREF(u);
+                }
+            }
+            Py_XDECREF(t);
+            Py_XDECREF(one);
+        }
+    }
+    if (!verified) {
+        core_elide_enabled = 0;
+        core_elide_n_chains = 0;
+    }
+    core_elide_hits = 0;
+
+cleanup:
+    PyErr_Clear();
+    core_elide_probing = 0;
+    arrays_bare = saved_bare;
+    made_at_once = saved_at_once;
+    made_by_loop = saved_by_loop;
+    numbers_made = saved_numbers;
+    Py_XDECREF(a_arr);
+    Py_XDECREF(b_arr);
+    Py_XDECREF(a_lz);
+    Py_XDECREF(b_lz);
+    Py_XDECREF(np_mod);
+    Py_XDECREF(ns);
+    core_elide_calibrating = 0;
+}
+#endif
+
 /* A small element-by-element call made by the loop NumPy would run for it. `values` are the operands as
  * `ufunc_on` settled them: `ndarray`s and numbers. Taken when the callable is a ufunc of `loop_ufuncs`, or
  * `operator.pow` with the Python whole number 2, which NumPy's operator makes as `np.square`; every array is
@@ -5318,14 +5608,17 @@ root_of_number(PyObject *number)
  * the count of elements, each array's step, and a step of zero for a number, into new memory in C order: which is
  * what is done here.
  *
- * The processor's floating-point flags are cleared before the loop and read after. With overflow, division by
- * zero, an invalid operation or underflow raised, the result is dropped and the call is NumPy's to make again:
- * the warning or the error, its words and its line are then NumPy's, under whatever `np.errstate` is in effect.
+ * When `caller_fp` is non-NULL (a direct operator call from `quick_binary`, `quick_unary` or `quick_power`) and
+ * an operand has refcount 1 and is proven to sit on CPython's evaluation stack, its writable C-contiguous buffer
+ * is reused as the output instead of calling `PyArray_NewFromDescr`. Because overwriting in place cannot be
+ * retried in NumPy, floating-point flags are cleared first and reported through `PyUFunc_GiveFloatingpointErrors`.
  *
- * Returns the new array, `Miss` for a call that is NumPy's to make, or NULL when memory ran out. */
+ * Returns the new (or reused) array, `Miss` for a call that is NumPy's to make, or NULL on error. */
 static PyObject *
-made_by_its_loop(PyObject *callable, PyObject *const *values, Py_ssize_t count)
+made_by_its_loop(PyObject *callable, PyObject *const *operands, PyObject *const *values, Py_ssize_t count,
+                 int strict, void **caller_fp, PyObject **reused_lazy)
 {
+    *reused_lazy = NULL;
     if (loop_ufuncs == NULL) {
         return Miss;
     }
@@ -5389,17 +5682,87 @@ made_by_its_loop(PyObject *callable, PyObject *const *values, Py_ssize_t count)
     if (row < 0) {
         return Miss;
     }
-    PyArray_Descr *result_dtype = (result_type == type_number)
-        ? (PyArray_Descr *)Py_NewRef((PyObject *)PyArray_DESCR(first))
-        : PyArray_DescrFromType(result_type);
-    if (result_dtype == NULL) {
-        return NULL;
+    PyArrayObject *made = NULL;
+    int elided = 0;
+#if CORE_ELIDE_PLATFORM
+    if (caller_fp != NULL) {
+        if (core_elide_probing) {
+            core_elide_record(caller_fp);
+        } else {
+            if (!core_elide_calibrated && !core_elide_calibrating) {
+                core_elide_calibrate();
+            }
+            if (core_elide_enabled && result_type == type_number && is_observed() == 0) {
+                PyArrayObject *cand = NULL;
+                PyObject *cand_lazy = NULL;
+                for (Py_ssize_t place = 0; place < count; place++) {
+                    if (Py_TYPE(values[place]) != Ndarray) {
+                        continue;
+                    }
+                    PyObject *op = operands[place];
+                    if (Py_REFCNT(op) != 1) {
+                        continue;
+                    }
+                    PyArrayObject *arr = (PyArrayObject *)values[place];
+                    if (((unsigned int)PyArray_FLAGS(arr)
+                         & (NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_OWNDATA | NPY_ARRAY_WRITEABLE | WARNS_ON_WRITE
+                            | NPY_ARRAY_WRITEBACKIFCOPY))
+                        != (NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_OWNDATA | NPY_ARRAY_WRITEABLE)
+                        || PyArray_BASE(arr) != NULL) {
+                        continue;
+                    }
+                    if (Py_TYPE(op) == Lazy) {
+                        /* Only a standalone `LazyArray` directly holding `arr` (no Cell/node/views),
+                         * with `arr` referenced solely by `op->held` and `ufunc_on`'s `held[place]`. */
+                        if (SLOT(op, lazy_at[L_HELD]) != (PyObject *)arr || Py_REFCNT(arr) != 2) {
+                            continue;
+                        }
+                        PyObject *seen = SLOT(op, lazy_at[L_SEEN]);
+                        if (seen == NULL || !PyTuple_CheckExact(seen) || PyTuple_GET_SIZE(seen) != 2) {
+                            continue;
+                        }
+                        if (PyTuple_GET_ITEM(seen, 0) != at_once_kind
+                            || (PyTuple_GET_ITEM(seen, 1) == Py_True) != strict) {
+                            continue;
+                        }
+                        cand = arr;
+                        cand_lazy = op;
+                        break;
+                    } else if (Py_TYPE(op) == Ndarray && op == (PyObject *)arr
+                               && (count == 1 || values[0] != values[1])) {
+                        cand = arr;
+                        break;
+                    }
+                }
+                if (cand != NULL && core_elide_caller_ok(caller_fp)) {
+                    made = (PyArrayObject *)Py_NewRef((PyObject *)cand);
+                    elided = 1;
+                    core_elide_hits++;
+                    if (cand_lazy != NULL && (!arrays_bare || strict)) {
+                        *reused_lazy = Py_NewRef(cand_lazy);
+                    }
+                }
+            }
+        }
     }
-    /* Steals the reference to `result_dtype`. */
-    PyArrayObject *made = (PyArrayObject *)PyArray_NewFromDescr(&PyArray_Type, result_dtype, PyArray_NDIM(first),
-                                                                PyArray_DIMS(first), NULL, NULL, 0, NULL);
+#else
+    (void)operands;
+    (void)strict;
+    (void)caller_fp;
+#endif
     if (made == NULL) {
-        return NULL;
+        PyArray_Descr *result_dtype = (result_type == type_number)
+            ? (PyArray_Descr *)Py_NewRef((PyObject *)PyArray_DESCR(first))
+            : PyArray_DescrFromType(result_type);
+        if (result_dtype == NULL) {
+            return NULL;
+        }
+        /* Steals the reference to `result_dtype`. */
+        made = (PyArrayObject *)PyArray_NewFromDescr(&PyArray_Type, result_dtype, PyArray_NDIM(first),
+                                                     PyArray_DIMS(first), NULL, NULL, 0, NULL);
+        if (made == NULL) {
+            return NULL;
+        }
     }
     /* What a loop is given: where each operand starts, inputs first; how many elements; the bytes from one
      * element of each operand to the next. */
@@ -5417,6 +5780,27 @@ made_by_its_loop(PyObject *callable, PyObject *const *values, Py_ssize_t count)
     }
     starts[count] = PyArray_BYTES(made);
     steps[count] = PyArray_ITEMSIZE(made);
+    if (elided) {
+        /* Overwriting a reused operand in place cannot fall back to re-running NumPy; report any
+         * floating-point exception directly through NumPy's handler, as `updated_by_its_loop` does. */
+        flags_clear();
+        ufunc->functions[row](starts, &elements, steps, ufunc->data != NULL ? ufunc->data[row] : NULL);
+        if (PyErr_Occurred()) {
+            Py_XDECREF(*reused_lazy);
+            *reused_lazy = NULL;
+            Py_DECREF(made);
+            return NULL;
+        }
+        int raised = flags_taken();
+        if (raised && PyUFunc_GiveFloatingpointErrors(ufunc->name ? ufunc->name : "", raised) < 0) {
+            Py_XDECREF(*reused_lazy);
+            *reused_lazy = NULL;
+            Py_DECREF(made);
+            return NULL;
+        }
+        made_by_loop++;
+        return (PyObject *)made;
+    }
     /* The flags are not cleared first: writing the register costs as much as reading it, and they are clear
      * unless something before this call left one, which costs one call given to NumPy for nothing. */
     ufunc->functions[row](starts, &elements, steps, ufunc->data != NULL ? ufunc->data[row] : NULL);
@@ -5446,7 +5830,7 @@ made_by_its_loop(PyObject *callable, PyObject *const *values, Py_ssize_t count)
  * came back through NumPy's protocol: 0.5 to 1.3 µs a call over NumPy's own on 20,000 elements, for 0.1 µs
  * here. Not while something observes the layer: a recording has a node for each array that came in. */
 static PyObject *
-ufunc_on(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int operator, int strict)
+ufunc_on_elide(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int operator, int strict, void **caller_fp)
 {
     if (small_limit == 0 || count < 1 || count > 3 || (!operator && Py_TYPE(ufunc) != Ufunc)) {
         return Miss;
@@ -5535,7 +5919,8 @@ ufunc_on(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int opera
             }
         }
     }
-    PyObject *value = large ? Miss : made_by_its_loop(ufunc, values, count);
+    PyObject *reused_lazy = NULL;
+    PyObject *value = large ? Miss : made_by_its_loop(ufunc, operands, values, count, strict, caller_fp, &reused_lazy);
     if (value == Miss && numbers_quick && count == 1 && ufunc == numpy_sqrt && Py_TYPE(values[0]) == &PyDoubleArrType_Type) {
         value = root_of_number(values[0]);
     }
@@ -5543,7 +5928,14 @@ ufunc_on(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int opera
         value = PyObject_Vectorcall(ufunc, values, (size_t)count, NULL);
     }
     if (value == NULL) {
+        Py_XDECREF(reused_lazy);
         result = NULL;
+        goto done;
+    }
+    if (reused_lazy != NULL) {
+        Py_DECREF(value);
+        made_at_once++;
+        result = reused_lazy;
         goto done;
     }
     if (!is_arraylike(value)) {
@@ -5557,6 +5949,12 @@ done:
     Py_XDECREF(held[1]);
     Py_XDECREF(held[2]);
     return result;
+}
+
+static PyObject *
+ufunc_on(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int operator, int strict)
+{
+    return ufunc_on_elide(ufunc, operands, count, operator, strict, NULL);
 }
 
 /* `ufunc_on` for operands whose strictness is all there is to say: every road but the stand-in's. */
@@ -7108,7 +7506,7 @@ quick_binary(int which, PyObject *left, PyObject *right)
                     return number_made(value, strict);
                 }
             }
-            PyObject *result = ufunc_now(binary_calls[which], pair, 2, 1);
+            PyObject *result = ufunc_on_elide(binary_calls[which], pair, 2, 1, 0, (void **)__builtin_frame_address(0));
             if (result != Miss) {
                 return result;
             }
@@ -7145,7 +7543,7 @@ quick_unary(int which, PyObject *operand)
                 Py_XDECREF(held);
                 return number_made(made, strict);
             }
-            PyObject *result = ufunc_now(unary_calls[which], &operand, 1, 1);
+            PyObject *result = ufunc_on_elide(unary_calls[which], &operand, 1, 1, 0, (void **)__builtin_frame_address(0));
             if (result != Miss) {
                 return result;
             }
@@ -7242,7 +7640,7 @@ quick_power(PyObject *base, PyObject *exponent, PyObject *modulus)
                 Py_XDECREF(held[1]);
                 return number_made(value, strict);
             }
-            PyObject *result = ufunc_now(power_call, pair, 2, 1);
+            PyObject *result = ufunc_on_elide(power_call, pair, 2, 1, 0, (void **)__builtin_frame_address(0));
             if (result != Miss) {
                 return result;
             }
@@ -9944,6 +10342,17 @@ module_lent_count(PyObject *module, PyObject *ignored)
     return PyLong_FromLongLong(lent);
 }
 
+/* `elide_count()`: small calls that reused a temporary operand since the module was loaded. */
+static PyObject *
+module_elide_count(PyObject *module, PyObject *ignored)
+{
+#if CORE_ELIDE_PLATFORM
+    return PyLong_FromSsize_t(core_elide_hits);
+#else
+    return PyLong_FromLong(0);
+#endif
+}
+
 /* `release_pending()`: give back the table of the pending set when nothing is pending. A set keeps the table of its
  * largest moment, and reading it walks the whole table (`graph.release_pending`). Finding the set empty and
  * clearing it are one step here, with no other thread of the interpreter between them: in Python they are two, and
@@ -10419,6 +10828,7 @@ static PyMethodDef methods[] = {
      "Name the ufuncs whose loop the core calls itself on small arrays, and np.square; None twice for none."},
     {"loop_count", module_loop_count, METH_NOARGS, "Calls made by their loop since the module was loaded."},
     {"lent_count", module_lent_count, METH_NOARGS, "Calls that wrote into an operand's memory since the module was loaded."},
+    {"elide_count", module_elide_count, METH_NOARGS, "Small calls that reused a temporary operand since the module was loaded."},
     {"small_reads", module_small_reads, METH_O,
      "Be told the function that computes a lazy array's node, for a small call that reads a pending one; None for none."},
     {"release_pending", module_release_pending, METH_NOARGS,
