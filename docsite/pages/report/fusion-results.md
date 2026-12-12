@@ -366,8 +366,9 @@ Ten more programs were run, on x86-64 and then on the Apple M1 Pro, each the Num
 
 - **What a call made at once costs,** which is what the programs on small arrays are behind by. [Issue 310](https://github.com/sofeikov/hotkernels/issues/310) lowered what it could without changing what the layer promises ([above](#what-a-call-made-at-once-costs-lowered-where-it-could-be)); what is left is a lazy array for each result, NumPy's own road for a NumPy scalar beside a lazy array, and two calls of the recurrent network that go through Python.
 
-What is parked is in three issues:
+What is parked is in two issues:
 
 - [Issue 309](https://github.com/sofeikov/hotkernels/issues/309): whether the limits set on the M1 Pro should move on x86-64.
 - [Issue 311](https://github.com/sofeikov/hotkernels/issues/311): the size at which a short expression is worth fusing.
-- [Issue 312](https://github.com/sofeikov/hotkernels/issues/312): the graph page showing what was fused: which operations a program of kernels made together, and which were given up.
+
+The graph page showing what fusion computed together and what it gave up ([issue 312](https://github.com/sofeikov/hotkernels/issues/312)) is built in the prototype (`prototypes/lazy/programs/pages.py --program fusion --fuse`).

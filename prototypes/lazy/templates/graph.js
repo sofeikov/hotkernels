@@ -31,6 +31,23 @@
     ['elementwise', 'element by element'], ['matmul', 'matrix product'], ['reduction', 'reduction'],
     ['view', 'view'], ['write', 'write into an array'], ['input', 'input'], ['atonce', 'made at once'], ['earlier', 'from an earlier graph'],
   ];
+  const FUSION_KINDS = {
+    program: 'fused kernel program',
+    store: 'fused store',
+    reduction: 'fused reduction',
+    row_sum: 'short-row sum',
+    stacked_row_sum: 'stacked row sum',
+  };
+  const FUSION_STATUS = {
+    ran: 'fused · ran',
+    planned: 'fused · planned',
+    replayed: 'fused · tail replayed',
+    given_up: 'given up',
+  };
+  const GROUPINGS = [
+    ['fusion', 'By fusion', 'Group operations by the fused kernel programs that compute them together (g)'],
+    ['code', 'By code', 'Group operations by line, function call and loop (g)'],
+  ];
   // Kinds of operation that have no colour of their own, and the kind each is
   // drawn as: a selection by arrays, a partition and the positions of what is
   // not zero as a view, a running total as a reduction, a search as the
@@ -71,10 +88,12 @@
     index: 0,            // Which graph is shown.
     order: 'recorded',   // The order of the list of graphs: 'recorded' or 'largest'.
     mode: 'code',        // 'code' for the program's lines, 'graph' for the drawing.
+    grouping: 'fusion',  // 'fusion' to box by fused groups when present, 'code' for line/call/repeat boxes.
     file: null,          // The file the code view shows.
     flash: null,         // A line the code view was asked to point at.
-    folds: new Map(),    // Graph index -> the set of folded group ids.
+    folds: new Map(),    // "graphIndex:grouping" -> the set of folded group ids.
     selected: null,      // Id of the selected node, or null.
+    selectedGroup: null, // Id of the selected FusedGroup, or null.
     query: '',           // The search text, lower case.
     matches: [],         // Ids of the nodes that match it.
     cursor: -1,          // Which match Enter last went to.
@@ -161,18 +180,157 @@
     return DRAWN_AS[node.category] || node.category || 'elementwise';
   }
 
+  function groupBadge(fg) {
+    return `${fg.status === 'given_up' ? 'G' : 'F'}${fg.id + 1}`;
+  }
+
+  function kernelSummary(fg) {
+    if (!fg.kernels || !fg.kernels.length) return FUSION_KINDS[fg.kind] || fg.kind;
+    if (fg.kernels.length === 1) return fg.kernels[0];
+    if (fg.kernels.length === 2 && fg.kernels[0].length + fg.kernels[1].length <= 32) {
+      return `${fg.kernels[0]} + ${fg.kernels[1]}`;
+    }
+    return `${plural(fg.kernels.length, 'kernel')} (${fg.kernels[0]}, …)`;
+  }
+
+  function bytesSavedOf(nodesMap, fg) {
+    return (fg.inner || []).reduce((total, id) => total + ((nodesMap.get(id) && nodesMap.get(id).nbytes) || 0), 0);
+  }
+
+  function hasFusionGroups(index) {
+    const graph = DATA.graphs[index];
+    return Boolean(graph && graph.fusion && graph.fusion.length);
+  }
+
+  function groupingFor(index) {
+    return hasFusionGroups(index) ? state.grouping : 'code';
+  }
+
+  function whereOfIds(nodesMap, ids) {
+    const byFile = new Map();
+    for (const id of ids) {
+      const node = nodesMap.get(id);
+      if (!node || !node.where) continue;
+      const { file, line } = placeOf(node.where);
+      push(byFile, file, line);
+    }
+    const parts = [];
+    for (const [file, numbers] of byFile) {
+      numbers.sort((a, b) => a - b);
+      const first = numbers[0], last = numbers[numbers.length - 1];
+      parts.push(first === last ? `${file}:${first}` : `${file}:${first}-${last}`);
+    }
+    return parts.join('; ');
+  }
+
+  // Build a group tree organised by fused groups while preserving loop containers
+  // (`repeat`, `step`, `rest`) whenever every fused group inside them stays local.
+  function buildFusionTree(graph, nodesMap, fusedByNode) {
+    const subtrees = new Map();
+    const collect = group => {
+      const ids = new Set();
+      for (const child of group.children) {
+        if (typeof child === 'number') ids.add(child);
+        else for (const id of collect(child)) ids.add(id);
+      }
+      subtrees.set(group, ids);
+      return ids;
+    };
+    collect(graph.groups);
+    const isClosed = group => {
+      const ids = subtrees.get(group);
+      for (const id of ids) {
+        const fg = fusedByNode.get(id);
+        if (fg && !fg.members.every(member => ids.has(member))) return false;
+      }
+      return true;
+    };
+    const makeFusionGroup = fg => {
+      const kind = fg.status === 'given_up' ? 'given_up' : 'fused';
+      const label = fg.status === 'given_up'
+        ? `${groupBadge(fg)} · Given up: ${fg.reason || 'fallback'}`
+        : `${groupBadge(fg)} · ${kernelSummary(fg)}`;
+      return {
+        kind,
+        label,
+        where: whereOfIds(nodesMap, fg.members),
+        code: '',
+        operations: fg.members.length,
+        repeats: 0,
+        signature: `fg_${fg.id}`,
+        children: [...fg.members],
+        fusionGroup: fg,
+      };
+    };
+    const placed = new Set();
+    const transform = group => {
+      const out = [];
+      for (const child of group.children) {
+        if (typeof child === 'number') {
+          const fg = fusedByNode.get(child);
+          if (fg) {
+            if (!placed.has(fg.id)) {
+              placed.add(fg.id);
+              out.push(makeFusionGroup(fg));
+            }
+          } else {
+            out.push(child);
+          }
+        } else if ((child.kind === 'repeat' || child.kind === 'step' || child.kind === 'rest') && isClosed(child)) {
+          const inner = transform(child);
+          const ops = inner.reduce((total, item) => total + (typeof item === 'number' ? 1 : item.operations), 0);
+          out.push({ ...child, operations: ops, children: inner });
+        } else {
+          out.push(...transform(child));
+        }
+      }
+      return out;
+    };
+    const children = transform(graph.groups);
+    const ops = children.reduce((total, item) => total + (typeof item === 'number' ? 1 : item.operations), 0);
+    return { ...graph.groups, operations: ops, children };
+  }
+
   // ---- The model: the graph's JSON with the lookups the script needs.
 
-  function modelOf(index) {
-    if (models.has(index)) return models.get(index);
+  function cloneGroupTree(group) {
+    return {
+      ...group,
+      children: group.children.map(child => (typeof child === 'number' ? child : cloneGroupTree(child))),
+    };
+  }
+
+  function modelOf(index, grouping) {
+    const activeGrouping = grouping || groupingFor(index);
+    const key = `${index}:${activeGrouping}`;
+    if (models.has(key)) return models.get(key);
     const graph = DATA.graphs[index];
+    const nodes = new Map(graph.nodes.map(node => [node.id, node]));
+    const fusion = graph.fusion || [];
+    const fusedByNode = new Map();
+    const innerNodes = new Set();
+    for (const fg of fusion) {
+      for (const id of fg.members) fusedByNode.set(id, fg);
+      if (fg.status !== 'given_up') for (const id of fg.inner || []) innerNodes.add(id);
+    }
+    const root = activeGrouping === 'fusion' && fusion.length
+      ? buildFusionTree(graph, nodes, fusedByNode)
+      : cloneGroupTree(graph.groups);
     const model = {
       graph,
-      nodes: new Map(graph.nodes.map(node => [node.id, node])),
+      grouping: activeGrouping,
+      nodes,
+      fusion,
+      fusionEnabled: Boolean(graph.fusion_enabled || fusion.length),
+      unfused: graph.unfused || {},
+      laws: graph.laws || {},
+      fusedByNode,
+      innerNodes,
+      fusionGid: new Map(),   // FusedGroup id -> gid of its group element in 'fusion' mode.
       consumers: new Map(),   // Node id -> ids of the nodes that read it.
       groups: new Map(),      // Group id -> group.
       parentOf: new Map(),    // Node id -> id of the group it is directly in.
-      root: graph.groups,
+      root,
       inputsIn: new Map(),    // Group id -> ids of the inputs drawn in that group.
       outputs: new Set(graph.outputs),
       counts: new Map(),      // Group id -> operations by name, worked out when first asked.
@@ -180,10 +338,12 @@
     };
     for (const node of graph.nodes) for (const operand of node.operands) push(model.consumers, operand, node.id);
     let serial = 0;
+    const prefix = activeGrouping === 'fusion' ? 'f' : 'g';
     const walk = (group, parent) => {
-      group.gid = `g${index}_${serial++}`;
+      group.gid = `${prefix}${index}_${serial++}`;
       group.parent = parent;
       model.groups.set(group.gid, group);
+      if (group.fusionGroup) model.fusionGid.set(group.fusionGroup.id, group.gid);
       for (const child of group.children) {
         if (typeof child === 'number') model.parentOf.set(child, group.gid);
         else walk(child, group.gid);
@@ -212,7 +372,7 @@
       model.parentOf.set(node.id, home);
       push(model.inputsIn, home, node.id);
     }
-    models.set(index, model);
+    models.set(key, model);
     return model;
   }
 
@@ -260,9 +420,11 @@
     return folded;
   }
 
-  function foldsOf(index) {
-    if (!state.folds.has(index)) state.folds.set(index, defaultFolds(modelOf(index)));
-    return state.folds.get(index);
+  function foldsOf(index, grouping) {
+    const activeGrouping = grouping || groupingFor(index);
+    const key = `${index}:${activeGrouping}`;
+    if (!state.folds.has(key)) state.folds.set(key, defaultFolds(modelOf(index, activeGrouping)));
+    return state.folds.get(key);
   }
 
   // ---- What is drawn: one element per visible node, folded group and open group,
@@ -323,8 +485,13 @@
         const source = stands.get(operand), target = stands.get(node.id);
         if (!source || !target || source === target) continue;
         const key = `${source}>${target}`;
-        if (!edges.has(key)) edges.set(key, { id: `e${edges.size}`, source, target, carries: [] });
-        edges.get(key).carries.push(operand);
+        const srcFg = model.fusedByNode.get(operand), dstFg = model.fusedByNode.get(node.id);
+        const inCache = Boolean(srcFg && dstFg && srcFg.id === dstFg.id && srcFg.status !== 'given_up'
+          && elements.get(source)?.type === 'node' && elements.get(target)?.type === 'node');
+        if (!edges.has(key)) edges.set(key, { id: `e${edges.size}`, source, target, carries: [], inCache });
+        const edge = edges.get(key);
+        edge.carries.push(operand);
+        edge.inCache = edge.inCache && inCache;
       }
     }
     return { elements, stands, edges: [...edges.values()] };
@@ -336,6 +503,16 @@
   }
 
   function subOfGroup(group) {
+    if (group.kind === 'fused' && group.fusionGroup) {
+      const fg = group.fusionGroup;
+      const saved = bytesSavedOf(state.model.nodes, fg);
+      const tail = fg.status === 'planned' ? 'planned' : (fg.status === 'replayed' ? 'tail replayed' : '1 pass');
+      const mem = saved > 0 ? ` · ${bytesText(saved)} ${fg.status === 'planned' ? 'to save' : 'saved'}` : '';
+      return `${plural(fg.members.length, 'op')} → ${tail}${mem}`;
+    }
+    if (group.kind === 'given_up' && group.fusionGroup) {
+      return `${plural(group.fusionGroup.members.length, 'op')} · fell back to NumPy`;
+    }
     const where = group.kind === 'repeat' || group.kind === 'block' ? '' : group.where;
     return plural(group.operations, 'operation') + (where ? ` · ${where}` : '');
   }
@@ -368,7 +545,23 @@
 
   function tagOf(node) {
     if (node.kind === 'earlier') return node.graph === null ? 'before' : `graph ${node.graph + 1}`;
-    if (state.model.outputs.has(node.id)) return 'out';
+    const fg = state.model.fusedByNode.get(node.id);
+    const out = state.model.outputs.has(node.id);
+    if (fg) {
+      if (fg.status === 'given_up') {
+        const label = state.model.grouping === 'fusion' ? 'given up' : `${groupBadge(fg)} ✕`;
+        return out ? `${label} · out` : label;
+      }
+      const isInner = state.model.innerNodes.has(node.id);
+      if (state.model.grouping === 'fusion') {
+        if (isInner) return 'in L1';
+        return out ? 'out' : 'group out';
+      }
+      const badge = groupBadge(fg);
+      if (out) return `${badge} · out`;
+      return isInner ? `${badge} · L1` : badge;
+    }
+    if (out) return 'out';
     return '';
   }
 
@@ -463,6 +656,11 @@
     const classes = ['node', `cat-${categoryOf(node)}`, `kind-${node.kind}`];
     if (state.model.outputs.has(node.id)) classes.push('output');
     if (node.state === 'failed') classes.push('failed');
+    const fg = state.model.fusedByNode.get(node.id);
+    if (fg) {
+      classes.push(fg.status === 'given_up' ? 'givenup-member' : 'fused-member');
+      if (state.model.innerNodes.has(node.id)) classes.push('fused-inner');
+    }
     const group = el('g', { class: classes.join(' '), 'data-el': element.id, transform: `translate(${at.x},${at.y})` });
     const round = node.kind === 'operation' ? 7 : at.h / 2;
     group.append(el('rect', { width: at.w, height: at.h, rx: round }));
@@ -490,9 +688,13 @@
     group.append(el('rect', { class: 'back', x: 2 * STACK, y: 2 * STACK, width, height, rx: 8 }));
     group.append(el('rect', { class: 'back', x: STACK, y: STACK, width, height, rx: 8 }));
     group.append(el('rect', { class: 'front', width, height, rx: 8 }));
+    if (element.group.kind === 'fused' || element.group.kind === 'given_up') {
+      group.append(el('rect', { class: 'stripe', x: 1, y: 4, width: 4, height: height - 8, rx: 2 }));
+    }
     const coded = element.group.kind === 'line';
-    group.append(el('text', { class: coded ? 'title code' : 'title', x: PAD, y: 19 }, cut(titleOfGroup(element.group), LONGEST_TITLE)));
-    group.append(el('text', { class: 'sub', x: PAD, y: 35 }, subOfGroup(element.group)));
+    const inset = element.group.kind === 'fused' || element.group.kind === 'given_up' ? PAD + 3 : PAD;
+    group.append(el('text', { class: coded ? 'title code' : 'title', x: inset, y: 19 }, cut(titleOfGroup(element.group), LONGEST_TITLE)));
+    group.append(el('text', { class: 'sub', x: inset, y: 35 }, subOfGroup(element.group)));
     group.append(el('text', { class: 'plus', x: width - 18, y: 28 }, '+'));
     return group;
   }
@@ -509,7 +711,7 @@
   }
 
   function drawEdge(edge, points) {
-    const group = el('g', { class: 'edge', 'data-edge': edge.id });
+    const group = el('g', { class: edge.inCache ? 'edge in-cache' : 'edge', 'data-edge': edge.id });
     const d = pathThrough(points);
     const line = el('path', { class: 'line', d, 'marker-end': 'url(#arrow)' });
     line.style.strokeWidth = String(1.3 + Math.min(3, Math.log2(edge.carries.length)) * 0.7);
@@ -545,7 +747,20 @@
 
   function mark() {
     const view = state.view;
+    if (!view) return;
     const chosen = state.selected === null ? null : view.stands.get(state.selected);
+    const activeFg = state.selectedGroup !== null
+      ? state.model.fusion[state.selectedGroup]
+      : (state.selected !== null ? state.model.fusedByNode.get(state.selected) : null);
+    const groupStands = new Set();
+    if (activeFg) {
+      for (const id of activeFg.members) {
+        const stand = view.stands.get(id);
+        if (stand) groupStands.add(stand);
+      }
+    }
+    const groupFocus = state.selectedGroup !== null && activeFg;
+    const groupGid = groupFocus ? state.model.fusionGid.get(activeFg.id) : null;
     let up = null, down = null;
     if (chosen) {
       const into = new Map(), out = new Map();
@@ -558,13 +773,23 @@
       const stand = view.stands.get(id);
       if (stand) hits.set(stand, (hits.get(stand) || 0) + 1);
     }
+    for (const drawn of layers.boxes.children) {
+      const id = drawn.getAttribute('data-el');
+      drawn.classList.toggle('group-selected', Boolean(groupGid && id === groupGid));
+    }
     for (const drawn of layers.nodes.children) {
       const id = drawn.getAttribute('data-el');
-      drawn.classList.toggle('dim', Boolean(chosen) && !up.has(id) && !down.has(id));
-      drawn.classList.toggle('selected', id === chosen && view.elements.get(id).type === 'node');
+      const element = view.elements.get(id);
+      const dimmed = chosen
+        ? (!up.has(id) && !down.has(id))
+        : (groupFocus ? (!groupStands.has(id) && id !== groupGid) : false);
+      drawn.classList.toggle('dim', dimmed);
+      drawn.classList.toggle('selected', id === chosen && element.type === 'node');
+      drawn.classList.toggle('same-group', Boolean(activeFg && element.type === 'node' && activeFg.members.includes(element.node.id)));
+      drawn.classList.toggle('group-selected', Boolean(groupGid && id === groupGid));
       drawn.classList.toggle('match', hits.has(id));
       drawn.querySelector('.badge')?.remove();
-      if (hits.has(id) && view.elements.get(id).type === 'folded') {
+      if (hits.has(id) && element.type === 'folded') {
         const badge = el('g', { class: 'badge', transform: `translate(${state.place.get(id).w - 2 * STACK - 2},2)` });
         badge.append(el('circle', { r: 9 }), el('text', { y: 3.5 }, String(hits.get(id))));
         drawn.append(badge);
@@ -572,9 +797,11 @@
     }
     for (const drawn of layers.edges.children) {
       const edge = view.edges.find(each => each.id === drawn.getAttribute('data-edge'));
-      const hot = Boolean(chosen) && ((up.has(edge.source) && up.has(edge.target)) || (down.has(edge.source) && down.has(edge.target)));
+      const hot = chosen
+        ? ((up.has(edge.source) && up.has(edge.target)) || (down.has(edge.source) && down.has(edge.target)))
+        : (groupFocus ? (groupStands.has(edge.source) || groupStands.has(edge.target)) : false);
       drawn.classList.toggle('hot', hot);
-      drawn.classList.toggle('dim', Boolean(chosen) && !hot);
+      drawn.classList.toggle('dim', Boolean(chosen || groupFocus) && !hot);
       drawn.querySelector('.line').setAttribute('marker-end', hot ? 'url(#arrow-hot)' : 'url(#arrow)');
     }
   }
@@ -584,11 +811,15 @@
     state.cursor = -1;
     state.matches = [];
     if (state.query) {
-      // An operation whose name matches comes before one that only stands on a line that does.
+      // An operation whose name matches comes before one that only stands on a line or kernel that does.
       const named = [], other = [];
       for (const node of state.model.graph.nodes) {
         const name = `${titleOf(node)} ${node.name}`.toLowerCase();
-        const rest = `${node.where} ${node.code} ${node.dtype} ${shapeText(node.shape)} ${node.category}`.toLowerCase();
+        const fg = state.model.fusedByNode.get(node.id);
+        const fusionText = fg
+          ? `${groupBadge(fg)} ${fg.kind} ${fg.status} ${FUSION_STATUS[fg.status] || ''} ${fg.reason} ${fg.detail} ${(fg.kernels || []).join(' ')}`
+          : (state.model.fusionEnabled && node.kind === 'operation' ? `unfused ${state.model.unfused[String(node.id)] || ''}` : '');
+        const rest = `${node.where} ${node.code} ${node.dtype} ${shapeText(node.shape)} ${node.category} ${fusionText}`.toLowerCase();
         if (name.includes(state.query)) named.push(node.id);
         else if (rest.includes(state.query)) other.push(node.id);
       }
@@ -708,9 +939,50 @@
     if (node) await reveal(node.id);
   }
 
+  function fusionOnLine(where) {
+    const model = state.model;
+    if (!model || !model.fusionEnabled) return null;
+    const ops = model.graph.nodes.filter(node => node.kind === 'operation' && node.where === where);
+    if (!ops.length) return null;
+    const groups = new Map();
+    const unfusedReasons = [];
+    for (const op of ops) {
+      const fg = model.fusedByNode.get(op.id);
+      if (fg) groups.set(fg.id, fg);
+      else if (model.unfused[String(op.id)]) unfusedReasons.push(model.unfused[String(op.id)]);
+    }
+    return { groups: [...groups.values()], unfusedReasons };
+  }
+
   function chipsOf(where, info) {
     const chips = html('span', 'chips');
     const times = count => (count > 1 ? ` × ${count.toLocaleString('en')}` : '');
+    const lineFusion = fusionOnLine(where);
+    if (lineFusion) {
+      const givenUp = lineFusion.groups.filter(fg => fg.status === 'given_up');
+      const active = lineFusion.groups.filter(fg => fg.status !== 'given_up');
+      for (const fg of givenUp.slice(0, 2)) {
+        chips.append(chipFor(`given up: ${fg.reason || 'fallback'}`, 'givenup',
+          `Planned with ${(fg.kernels || []).join(', ') || fg.kind}, then given up (${fg.reason}). Click to inspect ${groupBadge(fg)}`,
+          () => revealGroup(fg.id)));
+      }
+      if (active.length === 1) {
+        const fg = active[0];
+        const verb = fg.status === 'planned' ? 'would fuse' : 'fused';
+        chips.append(chipFor(`${verb} · ${groupBadge(fg)}`, 'fused',
+          `${kernelSummary(fg)} (${plural(fg.members.length, 'op')}). Click to inspect ${groupBadge(fg)}`,
+          () => revealGroup(fg.id)));
+      } else if (active.length > 1) {
+        const verb = active.every(fg => fg.status === 'planned') ? 'would fuse' : 'fused';
+        chips.append(chipFor(`${verb} · ${active.length} groups`, 'fused',
+          `Operations on this line join ${active.length} fused groups. Click to inspect ${groupBadge(active[0])}`,
+          () => revealGroup(active[0].id)));
+      } else if (!givenUp.length && lineFusion.unfusedReasons.length) {
+        chips.append(chipFor('not fused', 'unfused',
+          `Left to NumPy: ${lineFusion.unfusedReasons[0]}`,
+          () => openGraph(state.index, where)));
+      }
+    }
     // How often each call was made at once on this line. One that also made the
     // layer compute a graph gets one chip, below, that says both.
     const eager = new Map(info.eager.map(event => [event.call, event.count]));
@@ -773,7 +1045,12 @@
       const row = html('div', 'row');
       row.dataset.where = where;
       if (info && info.ops) row.classList.add('wrote');
-      if (current.has(where)) row.classList.add('in-graph');
+      if (current.has(where)) {
+        row.classList.add('in-graph');
+        const lineFusion = fusionOnLine(where);
+        if (lineFusion && lineFusion.groups.some(fg => fg.status === 'given_up')) row.classList.add('has-givenup');
+        else if (lineFusion && lineFusion.groups.length) row.classList.add('has-fused');
+      }
       if (info && info.computed.includes(state.index)) row.classList.add('computed-here');
       if (where === state.flash) row.classList.add('flash');
       const line = html('code', 'text', text.get(number));
@@ -821,8 +1098,9 @@
 
   async function draw(options) {
     const turn = ++state.draws;
-    const model = state.model = modelOf(state.index);
-    const view = visible(model, foldsOf(state.index));
+    const activeGrouping = groupingFor(state.index);
+    const model = state.model = modelOf(state.index, activeGrouping);
+    const view = visible(model, foldsOf(state.index, activeGrouping));
     if (!elk) {
       $('problem').hidden = false;
       $('problem').textContent = 'The layout library could not be loaded. This prototype\'s page loads it from a CDN and needs a network connection.';
@@ -880,15 +1158,59 @@
     centreOn(`n${id}`);
   }
 
+  async function revealGroup(fgId) {
+    if (state.mode !== 'graph') {
+      state.mode = 'graph';
+      applyMode();
+      banner();
+      await draw({ fit: 'top' });
+    }
+    const fg = state.model.fusion[fgId];
+    if (!fg) return;
+    const folded = foldsOf(state.index);
+    let changed = false;
+    const gid = state.model.fusionGid.get(fgId);
+    if (gid) {
+      for (let parent = state.model.groups.get(gid).parent; parent; parent = state.model.groups.get(parent).parent) {
+        if (folded.delete(parent)) changed = true;
+      }
+    } else {
+      for (let parent = state.model.parentOf.get(fg.root); parent; parent = state.model.groups.get(parent).parent) {
+        if (folded.delete(parent)) changed = true;
+      }
+    }
+    if (changed) await draw({});
+    selectGroup(fgId);
+    centreOn(gid || `n${fg.root}`);
+  }
+
   function select(id) {
     state.selected = id;
+    state.selectedGroup = null;
     mark();
+    describe();
+  }
+
+  function selectGroup(fgId) {
+    state.selected = null;
+    state.selectedGroup = fgId;
+    mark();
+    describe();
+  }
+
+  async function setGrouping(grouping) {
+    if (!hasFusionGroups(state.index) || state.grouping === grouping) return;
+    state.grouping = grouping;
+    banner();
+    await draw({ fit: 'top' });
+    search($('search').value);
     describe();
   }
 
   async function showGraph(index, selected) {
     state.index = clamp(index, 0, DATA.graphs.length - 1);
     state.selected = null;
+    state.selectedGroup = null;
     state.model = modelOf(state.index);
     if (selected !== undefined) state.mode = 'graph';
     listGraphs();
@@ -971,11 +1293,31 @@
       if (graph.trigger === 'needed') top.append(html('span', 'unasked', 'no gather'));
       if (family.members.length > 1) top.append(html('span', 'alike', `× ${family.members.length} alike`));
       const operations = SIZES[graph.index];
-      // A bar as long as the graph is large beside the largest, so a large one stands out in either order.
+      const groups = graph.fusion || [];
+      const fusedOps = groups.filter(fg => fg.status !== 'given_up').reduce((total, fg) => total + fg.members.length, 0);
+      const givenUp = groups.filter(fg => fg.status === 'given_up').length;
+      const plannedOnly = groups.length > 0 && groups.every(fg => fg.status === 'planned');
+      // A bar as long as the graph is large beside the largest, with the fused share overlaid in teal.
       const size = html('div', 'size');
       size.append(html('span'));
       size.firstChild.style.width = `${Math.max(1, Math.round(100 * operations / LARGEST))}%`;
-      entry.append(top, html('div', 'sub', `${graph.where || 'no line'} · ${plural(operations, 'operation')}`), size);
+      if (fusedOps > 0) {
+        const part = html('span', 'fused-part');
+        part.style.width = `${Math.max(1, Math.round(100 * fusedOps / LARGEST))}%`;
+        size.append(part);
+      }
+      entry.append(top, html('div', 'sub', `${graph.where || 'no line'} · ${plural(operations, 'operation')}`));
+      if (fusedOps > 0 || givenUp > 0) {
+        const badges = html('div', 'badges');
+        if (fusedOps > 0) {
+          badges.append(html('span', 'fbadge fused', `${fusedOps}/${operations} ${plannedOnly ? 'would fuse' : 'fused'}`));
+        }
+        if (givenUp > 0) {
+          badges.append(html('span', 'fbadge givenup', `${givenUp} given up`));
+        }
+        entry.append(badges);
+      }
+      entry.append(size);
       entry.title = family.members.length > 1
         ? `Graphs ${family.members.map(index => index + 1).join(', ')} are alike in every operation, shape, type and line. Click again for the next.`
         : graph.code;
@@ -996,6 +1338,17 @@
       tab.title = title;
       tab.addEventListener('click', () => { state.mode = mode; showGraph(state.index); });
       bar.append(tab);
+    }
+    if (state.mode === 'graph' && hasFusionGroups(state.index)) {
+      bar.append(html('span', 'sep'));
+      const toggle = html('span', 'group-toggle');
+      for (const [kind, text, title] of GROUPINGS) {
+        const button = html('button', state.grouping === kind ? 'current' : '', text);
+        button.title = title;
+        button.addEventListener('click', () => setGrouping(kind));
+        toggle.append(button);
+      }
+      bar.append(toggle);
     }
     const back = html('button', '', '‹'), on = html('button', '', '›');
     const largest = state.order === 'largest';
@@ -1019,6 +1372,20 @@
       box.append(item);
     }
     box.append(html('span', '', 'thick border: asked for'));
+    if ((DATA.fusion && DATA.fusion.enabled) || DATA.graphs.some(graph => (graph.fusion || []).length)) {
+      for (const [label, fill, line, dashed] of [
+        ['fused group', 'var(--fused-fill)', 'var(--fused-line)', false],
+        ['given up', 'var(--givenup-fill)', 'var(--givenup-line)', true],
+      ]) {
+        const item = html('span', '', label), swatch = html('i');
+        swatch.style.background = fill;
+        swatch.style.borderColor = line;
+        if (dashed) swatch.style.borderStyle = 'dashed';
+        item.prepend(swatch);
+        box.append(item);
+      }
+      box.append(html('span', '', 'dashed teal edge: L1 buffer'));
+    }
   }
 
   // ---- The details panel: the selected node, or the graph when nothing is selected.
@@ -1057,6 +1424,33 @@
       const there = html('button', 'link', `Show ${node.where} in the code`);
       there.addEventListener('click', () => showCode(node.where));
       panel.append(there);
+    }
+    if (model.fusionEnabled && node.kind === 'operation') {
+      panel.append(html('h3', '', 'Fusion'));
+      const fg = model.fusedByNode.get(node.id);
+      if (fg) {
+        const givenUp = fg.status === 'given_up';
+        panel.append(html('span', `chip ${givenUp ? 'givenup' : 'fused'}`, FUSION_STATUS[fg.status] || fg.status));
+        const role = givenUp
+          ? 'fell back to NumPy one by one'
+          : (model.innerNodes.has(node.id)
+            ? 'inner intermediate (kept in L1, never written to RAM)'
+            : 'group output (materialized array)');
+        const fpairs = [['group', `${groupBadge(fg)} · ${FUSION_KINDS[fg.kind] || fg.kind}`], ['role', role]];
+        const nodeLaws = model.laws[String(node.id)] || [];
+        if (fg.kernels && fg.kernels.length) fpairs.push(['kernels', fg.kernels.join(', ')]);
+        if (nodeLaws.length) fpairs.push(['reading laws', nodeLaws.join(', ')]);
+        if (fg.reason) fpairs.push(['reason', fg.reason]);
+        if (fg.detail) fpairs.push(['memory', fg.detail]);
+        panel.append(facts(fpairs));
+        const inspect = html('button', 'link', `Inspect ${groupBadge(fg)} (${plural(fg.members.length, 'operation')})`);
+        inspect.addEventListener('click', () => revealGroup(fg.id));
+        panel.append(inspect);
+      } else {
+        panel.append(html('span', 'chip unfused', 'left to NumPy'));
+        const why = model.unfused[String(node.id)] || 'not in any fused group';
+        panel.append(facts([['why', why]]));
+      }
     }
     if (node.kind === 'earlier') {
       if (node.graph === null) {
@@ -1097,6 +1491,83 @@
     }
   }
 
+  function describeGroup(panel, fg) {
+    const model = state.model;
+    const givenUp = fg.status === 'given_up';
+    const back = html('button', 'link', `← Back to Graph ${model.graph.index + 1}`);
+    back.addEventListener('click', () => select(null));
+    panel.append(back);
+    panel.append(html('span', `chip ${givenUp ? 'givenup' : 'fused'}`, FUSION_STATUS[fg.status] || fg.status));
+    panel.append(html('h2', '', `${givenUp ? 'Given-up' : 'Fused'} group ${groupBadge(fg)}`));
+    const saved = bytesSavedOf(model.nodes, fg);
+    const savedText = fg.inner.length
+      ? `${plural(fg.inner.length, 'array')}, ${bytesText(saved)} ${givenUp ? '(not saved — fell back)' : (fg.status === 'planned' ? 'would stay in L1' : 'kept in L1')}`
+      : 'none (single-op pass)';
+    const pairs = [
+      ['kind', FUSION_KINDS[fg.kind] || fg.kind],
+      ['operations', plural(fg.members.length, 'operation')],
+      ['intermediates', savedText],
+      ['written on', whereOfIds(model.nodes, fg.members) || 'no line known'],
+    ];
+    if (fg.reason) pairs.push(['reason', fg.reason]);
+    if (fg.detail) pairs.push(['memory', fg.detail]);
+    panel.append(facts(pairs));
+    if (givenUp) {
+      panel.append(html('div', 'callout givenup',
+        `Planned with ${plural(fg.kernels.length, 'kernel')}, then given up at runtime due to ${fg.reason || 'a runtime check'}. NumPy computed all ${plural(fg.members.length, 'operation')} one by one.`));
+    } else if (fg.status === 'replayed') {
+      panel.append(html('div', 'callout givenup',
+        'Ran block-by-block in place, hit a watched floating-point flag mid-way, and replayed only the remaining tail in NumPy.'));
+    } else if (fg.status === 'planned') {
+      panel.append(html('div', 'callout fused',
+        'Pending graph preview: the planner would compute these operations together in one fused pass when gathered.'));
+    }
+    if (fg.kernels && fg.kernels.length) {
+      panel.append(html('h3', '', `Kernels (${fg.kernels.length})`));
+      const kchips = html('div', 'kchips');
+      for (const name of fg.kernels) {
+        const button = html('button', 'kchip mono', name);
+        button.title = `Find every operation using ${name}`;
+        button.addEventListener('click', () => { $('search').value = name; search(name); });
+        kchips.append(button);
+      }
+      panel.append(kchips);
+    }
+    const rootNode = model.nodes.get(fg.root);
+    if (rootNode) {
+      panel.append(html('h3', '', givenUp ? 'Root operation' : 'Group output'));
+      panel.append(linkTo(rootNode));
+    }
+    if (fg.inner && fg.inner.length) {
+      panel.append(html('h3', '', givenUp ? `Inner operations (${fg.inner.length})` : `Eliminated intermediates (${fg.inner.length})`));
+      for (const id of fg.inner) {
+        const innerNode = model.nodes.get(id);
+        if (innerNode) panel.append(linkTo(innerNode));
+      }
+    }
+    const memberSet = new Set(fg.members);
+    const external = [];
+    const seenExt = new Set();
+    for (const id of fg.members) {
+      const node = model.nodes.get(id);
+      if (!node) continue;
+      for (const operand of node.operands) {
+        if (!memberSet.has(operand) && !seenExt.has(operand)) {
+          seenExt.add(operand);
+          external.push(operand);
+        }
+      }
+    }
+    if (external.length) {
+      panel.append(html('h3', '', `Inputs read (${external.length})`));
+      for (const id of external.slice(0, 30)) {
+        const inputNode = model.nodes.get(id);
+        if (inputNode) panel.append(linkTo(inputNode));
+      }
+      if (external.length > 30) panel.append(html('p', 'muted', `and ${external.length - 30} more`));
+    }
+  }
+
   function describeGraph(panel) {
     const model = state.model, graph = model.graph;
     const operations = graph.nodes.filter(node => node.kind === 'operation');
@@ -1113,23 +1584,90 @@
       ['results, if all were kept', bytesText(written)],
       ['written on', coverage(state.index) || 'no line known'],
     ]));
+    if (model.fusionEnabled) {
+      panel.append(html('h3', '', 'Fusion'));
+      const active = model.fusion.filter(fg => fg.status !== 'given_up');
+      const givenUp = model.fusion.filter(fg => fg.status === 'given_up');
+      const fusedOps = active.reduce((total, fg) => total + fg.members.length, 0);
+      const savedArrays = active.reduce((total, fg) => total + (fg.inner || []).length, 0);
+      const savedBytes = active.reduce((total, fg) => total + bytesSavedOf(model.nodes, fg), 0);
+      const pct = operations.length ? Math.round(100 * fusedOps / operations.length) : 0;
+      const plannedOnly = active.length > 0 && active.every(fg => fg.status === 'planned');
+      const parts = [];
+      if (active.length) parts.push(`${active.length} ${plannedOnly ? 'planned' : 'ran'}`);
+      if (givenUp.length) parts.push(`${givenUp.length} given up`);
+      const fpairs = [
+        [plannedOnly ? 'would fuse' : 'fused', `${fusedOps.toLocaleString('en')} / ${operations.length.toLocaleString('en')} ops (${pct}%)`],
+        ['groups', parts.length ? parts.join(', ') : 'none'],
+      ];
+      if (savedArrays > 0) {
+        fpairs.push([plannedOnly ? 'intermediates to save' : 'intermediates saved',
+          `${plural(savedArrays, 'array')}, ${bytesText(savedBytes)} ${plannedOnly ? 'would stay in L1' : 'kept in L1'}`]);
+      }
+      const fsum = DATA.fusion || {};
+      const smallTotal = (fsum.small_calls || 0) + (fsum.small_writes || 0) + (fsum.quick_ops || 0);
+      if (smallTotal > 0) {
+        fpairs.push(['small ops at once', `${smallTotal.toLocaleString('en')} (< ${(fsum.at_once_below || 0).toLocaleString('en')} elements, not in graph)`]);
+      }
+      panel.append(facts(fpairs));
+      if (model.fusion.length) {
+        // Show given-up groups first so debugging catches them right away.
+        const ordered = [...givenUp, ...active];
+        for (const fg of ordered) {
+          const row = html('button', `group-row${fg.status === 'given_up' ? ' givenup' : ''}`);
+          const title = fg.status === 'given_up'
+            ? `${groupBadge(fg)} · Given up: ${fg.reason || 'fallback'}`
+            : `${groupBadge(fg)} · ${kernelSummary(fg)}`;
+          const saved = bytesSavedOf(model.nodes, fg);
+          const sub = fg.status === 'given_up'
+            ? `${plural(fg.members.length, 'op')} · planned: ${(fg.kernels || []).join(', ') || fg.kind}`
+            : `${plural(fg.members.length, 'op')} → ${fg.status === 'planned' ? 'planned' : '1 pass'}${saved > 0 ? ' · ' + bytesText(saved) + (fg.status === 'planned' ? ' to save' : ' saved') : ''}${fg.detail ? ' · ' + fg.detail : ''}`;
+          row.append(html('span', 'gtitle', title), html('span', 'gsub', sub));
+          row.addEventListener('click', () => revealGroup(fg.id));
+          panel.append(row);
+        }
+        const kernelCounts = new Map();
+        for (const fg of active) for (const k of fg.kernels || []) kernelCounts.set(k, (kernelCounts.get(k) || 0) + 1);
+        if (kernelCounts.size) {
+          panel.append(html('h3', '', plannedOnly ? 'Planned kernels' : 'Kernels called'));
+          meters(panel, [...kernelCounts.entries()].sort((a, b) => b[1] - a[1]));
+        }
+      }
+      const reasonCounts = new Map();
+      for (const reason of Object.values(model.unfused)) reasonCounts.set(reason, (reasonCounts.get(reason) || 0) + 1);
+      if (reasonCounts.size) {
+        panel.append(html('h3', '', 'Left to NumPy (why unfused)'));
+        for (const [reason, count] of [...reasonCounts.entries()].sort((a, b) => b[1] - a[1])) {
+          const row = html('button', 'reason-row');
+          row.append(html('span', '', reason), html('span', 'muted', String(count)));
+          row.title = `Find every operation unfused due to: ${reason}`;
+          row.addEventListener('click', () => { $('search').value = reason; search(reason); });
+          panel.append(row);
+        }
+      }
+    }
     if (DATA.dropped) panel.append(html('p', 'muted', `${plural(DATA.dropped, 'operation')} of the block were written and dropped without being computed.`));
     panel.append(html('h3', '', 'Operations by name'));
     meters(panel, countsOf(model, model.root));
     panel.append(html('h3', '', 'Using the page'));
     const help = html('ul');
     for (const line of ['Code shows the program: the lines of this graph are marked, and each line says what it wrote and what it made the layer compute.',
+      'By fusion groups operations by the kernel programs that ran them together; g switches between By fusion and By code.',
       'Click a stacked box to unfold it; click the title of an open group to fold it.',
-      'Click a node for its line, its arguments and what reads it.',
+      'Click a node or a fused group for its line, kernels, memory handling, or why it was left to NumPy.',
       'Drag to move, scroll to zoom, f to fit.',
-      'Largest first, above the list, puts the graphs with the most operations at the top; s switches. The bar under an entry is its size beside the largest.',
-      'Type / to search; Enter goes to the next match and unfolds what hides it.']) help.append(html('li', '', line));
+      'Largest first, above the list, puts the graphs with the most operations at the top; s switches. The teal overlay shows the fused share.',
+      'Type / to search operations, kernels, or "given up"; Enter goes to the next match and unfolds what hides it.']) help.append(html('li', '', line));
     panel.append(help);
   }
 
   function describe() {
     const panel = $('details');
     panel.replaceChildren();
+    if (state.selectedGroup !== null && state.model.fusion[state.selectedGroup]) {
+      describeGroup(panel, state.model.fusion[state.selectedGroup]);
+      return;
+    }
     const node = state.selected === null ? null : state.model.nodes.get(state.selected);
     if (node) describeNode(panel, node); else describeGraph(panel);
   }
@@ -1144,6 +1682,7 @@
       const carried = [...new Set(edge.carries)].map(id => state.model.nodes.get(id));
       if (carried.length === 1) tip.append(html('b', '', titleOf(carried[0])), html('div', 'row', `${subOf(carried[0])} · ${bytesText(carried[0].nbytes)}`));
       else tip.append(html('b', '', plural(carried.length, 'array')), html('div', 'row', bytesText(carried.reduce((total, node) => total + node.nbytes, 0))));
+      if (edge.inCache) tip.append(html('div', 'row muted', 'Kept in L1 block buffer — never written to RAM'));
       return tip;
     }
     const holder = target.closest('[data-el]');
@@ -1152,6 +1691,14 @@
     if (element.type === 'node') {
       const node = element.node;
       tip.append(html('b', '', titleOf(node)), html('div', 'row', `${subOf(node)} · ${bytesText(node.nbytes)}`));
+      const fg = state.model.fusedByNode.get(node.id);
+      if (fg) {
+        tip.append(html('div', 'row', fg.status === 'given_up'
+          ? `${groupBadge(fg)} given up: ${fg.reason || 'fallback'}`
+          : `${groupBadge(fg)} · ${kernelSummary(fg)}${state.model.innerNodes.has(node.id) ? ' (in L1)' : ''}`));
+      } else if (state.model.fusionEnabled && node.kind === 'operation' && state.model.unfused[String(node.id)]) {
+        tip.append(html('div', 'row muted', `Left to NumPy: ${state.model.unfused[String(node.id)]}`));
+      }
       if (node.where) tip.append(html('div', 'row muted', node.where));
       if (node.code) tip.append(html('code', '', node.code));
       return tip;
@@ -1166,12 +1713,18 @@
     if (element.type === 'box' && !target.closest('.bar')) return null;
     const group = element.group;
     tip.append(html('b', '', titleOfGroup(group)), html('div', 'row', subOfGroup(group)));
+    if (group.fusionGroup) {
+      const fg = group.fusionGroup;
+      if (fg.kernels && fg.kernels.length) tip.append(html('div', 'row muted', `Kernels: ${fg.kernels.join(', ')}`));
+      if (fg.reason) tip.append(html('div', 'row', `Reason: ${fg.reason}`));
+      if (fg.detail) tip.append(html('div', 'row muted', `Memory: ${fg.detail}`));
+    }
     if (group.code && (group.kind === 'call' || group.kind === 'repeat')) tip.append(html('code', '', group.code));
     const counts = countsOf(state.model, group).slice(0, 6).map(([name, count]) => `${count} ${name}`).join(', ');
     tip.append(html('div', 'row muted', counts));
     const asked = askedIn(state.model, group);
     if (asked) tip.append(html('div', 'row muted', `holds ${asked} of the ${plural(state.model.outputs.size, 'array')} asked for`));
-    tip.append(html('div', 'row muted', element.type === 'box' ? 'Click to fold' : 'Click to unfold'));
+    tip.append(html('div', 'row muted', element.type === 'box' ? 'Click to fold and inspect' : 'Click to unfold and inspect'));
     return tip;
   }
 
@@ -1195,9 +1748,19 @@
     const folded = foldsOf(state.index);
     if (element && (element.type === 'folded' || element.type === 'inputs')) {
       folded.delete(element.group.gid);
+      if (element.group.fusionGroup) {
+        state.selected = null;
+        state.selectedGroup = element.group.fusionGroup.id;
+        describe();
+      }
       draw({ keep: element.group.gid });
     } else if (element && element.type === 'box' && target.closest('.bar')) {
       folded.add(element.id);
+      if (element.group.fusionGroup) {
+        state.selected = null;
+        state.selectedGroup = element.group.fusionGroup.id;
+        describe();
+      }
       draw({ keep: element.id });
     } else if (element && element.type === 'node') {
       select(element.node.id);
@@ -1241,7 +1804,7 @@
   // while the reader has not moved the drawing, keep it fitted.
   new ResizeObserver(() => { if (state.fitted && state.view) fit(state.fitted); }).observe(canvas);
   $('fit').addEventListener('click', () => fit('whole'));
-  $('reset').addEventListener('click', () => { state.folds.delete(state.index); draw({ fit: 'top' }); });
+  $('reset').addEventListener('click', () => { state.folds.delete(`${state.index}:${groupingFor(state.index)}`); draw({ fit: 'top' }); });
   $('unfold').addEventListener('click', () => {
     const folded = foldsOf(state.index);
     for (const group of state.model.groups.values()) if (group.kind !== 'rest') folded.delete(group.gid);
@@ -1249,7 +1812,7 @@
   });
   $('download').addEventListener('click', () => {
     const link = document.createElement('a');
-    link.href = URL.createObjectURL(new Blob([JSON.stringify({ graphs: DATA.graphs, dropped: DATA.dropped }, null, 1)], { type: 'application/json' }));
+    link.href = URL.createObjectURL(new Blob([JSON.stringify({ graphs: DATA.graphs, dropped: DATA.dropped, fusion: DATA.fusion }, null, 1)], { type: 'application/json' }));
     link.download = 'lazy-graphs.json';
     link.click();
     URL.revokeObjectURL(link.href);
@@ -1269,15 +1832,37 @@
     if (event.target.tagName === 'INPUT' || event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key === 'f') fit('whole');
     else if (event.key === 's') setOrder(state.order === 'largest' ? 'recorded' : 'largest');
+    else if (event.key === 'g' && state.mode === 'graph') setGrouping(state.grouping === 'fusion' ? 'code' : 'fusion');
     else if (event.key === '/') { event.preventDefault(); $('search').focus(); }
     else if (event.key === 'Escape') select(null);
   });
 
   // ---- Start.
 
+  const fusionSummary = DATA.fusion || {};
+  const smallTotal = (fusionSummary.small_calls || 0) + (fusionSummary.small_writes || 0) + (fusionSummary.quick_ops || 0);
   if (!DATA.graphs.length) {
-    $('problem').hidden = false;
-    $('problem').textContent = 'Nothing was recorded: the block made no lazy operation.';
+    const box = $('problem');
+    box.hidden = false;
+    if (fusionSummary.enabled) {
+      box.classList.add('notice');
+      const threshold = (fusionSummary.at_once_below || 0).toLocaleString('en');
+      box.replaceChildren(
+        html('h3', '', 'No deferred graphs were recorded (fusion was on)'),
+        html('p', '', `Under fuse.enable(), operations producing fewer than ${threshold} elements run immediately without writing graph nodes.`),
+      );
+      if (smallTotal > 0) {
+        box.append(html('p', '',
+          `Ran at once during this block: ${plural(fusionSummary.small_calls || 0, 'call')}, ${plural(fusionSummary.small_writes || 0, 'write')}, and ${plural(fusionSummary.quick_ops || 0, 'scalar/view op')}.`));
+      }
+      box.append(html('p', 'muted',
+        `To see the graph of small arrays as written, record with fuse.disable(); to inspect fused groups, run on arrays of ${threshold} elements or more.`));
+      $('summary').textContent = smallTotal > 0
+        ? `0 graphs · ${smallTotal.toLocaleString('en')} small ops at once (< ${threshold})`
+        : '0 graphs (fusion on)';
+    } else {
+      box.textContent = 'Nothing was recorded: the block made no lazy operation.';
+    }
     return;
   }
   const operations = SIZES.reduce((total, size) => total + size, 0);
@@ -1285,10 +1870,29 @@
     const kept = localStorage.getItem(ORDER_KEY);
     if (ORDERS.some(([order]) => order === kept)) state.order = kept;
   } catch (error) { /* No storage: the list opens as the program ran. */ }
-  $('summary').textContent = `${plural(DATA.graphs.length, 'graph')}, ${plural(operations, 'operation')}`;
+  const summaryParts = [plural(DATA.graphs.length, 'graph'), plural(operations, 'operation')];
+  if (fusionSummary.enabled || DATA.graphs.some(graph => (graph.fusion || []).length)) {
+    let totalFused = 0, totalGivenUp = 0, totalSavedBytes = 0;
+    for (const graph of DATA.graphs) {
+      const nodeBytes = new Map(graph.nodes.map(node => [node.id, node.nbytes || 0]));
+      for (const fg of graph.fusion || []) {
+        if (fg.status === 'given_up') {
+          totalGivenUp += 1;
+        } else {
+          totalFused += fg.members.length;
+          for (const id of fg.inner || []) totalSavedBytes += nodeBytes.get(id) || 0;
+        }
+      }
+    }
+    if (operations > 0) summaryParts.push(`${totalFused.toLocaleString('en')} fused (${Math.round(100 * totalFused / operations)}%)`);
+    if (totalGivenUp > 0) summaryParts.push(`${totalGivenUp} given up`);
+    if (totalSavedBytes > 0) summaryParts.push(`${bytesText(totalSavedBytes)} saved`);
+    if (smallTotal > 0) summaryParts.push(`${smallTotal.toLocaleString('en')} small ops at once`);
+  }
+  $('summary').textContent = summaryParts.join(' · ');
   legend();
   indexLines();
   if (!FILES.size) state.mode = 'graph';
-  window.lazyGraphs = { state, DATA, showGraph, reveal, fit, showCode };   // For looking around from the console.
+  window.lazyGraphs = { state, DATA, showGraph, reveal, revealGroup, setGrouping, fit, showCode };   // For looking around from the console.
   showGraph(0);
 })();

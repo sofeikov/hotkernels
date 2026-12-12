@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import json
 import sys
+import weakref
 
 import numpy
 import pytest
 
-from prototypes.lazy import LazyArray, gather, get_lazy, graph, record, record_graphs, view
+from prototypes.lazy import LazyArray, array, fuse, gather, get_lazy, graph, record, record_graphs, view
 from prototypes.lazy.record import BLOCK, CALL, EARLIER, INPUT, LINE, LINES, OPERATION, REPEAT, REST, STEP
 
 lazy = get_lazy()
@@ -364,3 +365,145 @@ def test_the_page_holds_the_graphs_and_survives_code_that_ends_a_script(tmp_path
     assert data["graphs"][0]["nodes"][1]["code"] == "y = x * 2  # </script><b>"
     assert data["graphs"][0]["groups"]["children"] == [data["graphs"][0]["nodes"][1]["id"]]
     assert recording._repr_html_().startswith("<iframe srcdoc=") and "<b>" not in recording._repr_html_().split("srcdoc=")[1][:200]
+
+
+@pytest.fixture
+def fusion_on():
+    """Enable fusion for one test and restore its prior state afterwards."""
+    was_enabled = fuse.is_enabled()
+    if not was_enabled:
+        assert fuse.enable(install=False)
+    fuse._flagged.clear()
+    try:
+        yield
+    finally:
+        fuse._flagged.clear()
+        if not was_enabled:
+            fuse.disable()
+
+
+# Large enough to exceed `fuse.AT_ONCE_BELOW` (`32,768`).
+FUSION_N = 40_000
+
+
+def test_recording_with_fusion_captures_ran_groups_and_unfused_reasons(fusion_on):
+    """A fused computation records its FusedGroups, kernels, inner intermediates and unfused explanations."""
+    rng = numpy.random.default_rng(1)
+    a_raw, b_raw, c_raw = rng.standard_normal(FUSION_N), rng.standard_normal(FUSION_N), rng.standard_normal(FUSION_N)
+    with record_graphs() as recording:
+        a, b, c = lazy.asarray(a_raw), lazy.asarray(b_raw), lazy.asarray(c_raw)
+        shared = a + b
+        out1 = shared ** 2 + c
+        out2 = lazy.exp(shared * 3.0 - c)
+        gather(out1, out2)
+    assert recording.fusion.enabled and recording.fusion.at_once_below == fuse.AT_ONCE_BELOW
+    (recorded,) = recording.graphs
+    assert recorded.fusion_enabled and len(recorded.fusion) == 2
+    by_id = {node.id: node for node in recorded.nodes}
+    assert all(group.status == fuse.STATUS_RAN and group.kind == fuse.KIND_PROGRAM for group in recorded.fusion)
+    assert all(group.kernels and group.inner for group in recorded.fusion)
+    assert all(group.root in group.members and set(group.inner).issubset(group.members) for group in recorded.fusion)
+    assert any("square" in names for names in recorded.laws.values())
+    unfused_by_name = {by_id[node_id].name: reason for node_id, reason in recorded.unfused.items()}
+    assert "read by 2 operations" in unfused_by_name["add"]
+    assert "exp" in unfused_by_name["exp"]
+    data = page_data(recording.page())
+    assert data["fusion"]["enabled"] is True and len(data["graphs"][0]["fusion"]) == 2
+    assert data["graphs"][0]["fusion_enabled"] is True and data["graphs"][0]["unfused"] and data["graphs"][0]["laws"]
+
+
+def test_recording_captures_given_up_groups_and_distinct_signatures(fusion_on):
+    """Given-up groups record their reason and planned kernels, and do not collapse with clean runs."""
+    rng = numpy.random.default_rng(2)
+    x_raw = rng.standard_normal(FUSION_N)
+    good_d = rng.uniform(0.5, 2.0, FUSION_N)
+    bad_d = good_d.copy()
+    bad_d[5] = 0.0
+
+    def step(denom):
+        """Run one expression whose division may raise a watched divide-by-zero."""
+        with numpy.errstate(divide="warn"):
+            return ((lazy.asarray(x_raw) * 2.0 + 1.0) / lazy.asarray(denom)).gather()
+
+    with record_graphs() as recording:
+        step(good_d)
+        step(bad_d)
+        # Strided slices with too few operations for the copies they need.
+        s1 = lazy.asarray(rng.standard_normal(FUSION_N * 2)[::2])
+        s2 = lazy.asarray(rng.standard_normal(FUSION_N * 2)[::2])
+        (s1 * 2.0 + s2).gather()
+        # Short-row sum on a Fortran-ordered (non-C-order) array is declined for array layout.
+        col_major = numpy.asfortranarray(rng.standard_normal((FUSION_N, 3)))
+        lazy.sum(lazy.asarray(col_major) + 0.0, axis=-1).gather()
+
+    clean, flagged, copies, layout = recording.graphs
+    assert clean.fusion[0].status == fuse.STATUS_RAN
+    assert flagged.fusion[0].status == fuse.STATUS_GIVEN_UP and flagged.fusion[0].reason == fuse.REASON_EXCEPTION
+    assert flagged.fusion[0].kernels
+    assert clean.signature != flagged.signature
+    assert copies.fusion[0].status == fuse.STATUS_GIVEN_UP and copies.fusion[0].reason == fuse.REASON_COPIES
+    assert layout.fusion[-1].status == fuse.STATUS_GIVEN_UP and layout.fusion[-1].reason == fuse.REASON_LAYOUT
+
+
+def test_pending_graph_preview_plans_without_computing_or_mutating(fusion_on):
+    """`x.graph()` and end-of-block pending graphs preview fusion without mutating nodes or STATS."""
+    rng = numpy.random.default_rng(3)
+    a_raw, b_raw, c_raw = rng.standard_normal(FUSION_N), rng.standard_normal(FUSION_N), rng.standard_normal(FUSION_N)
+    a, b, c = lazy.asarray(a_raw), lazy.asarray(b_raw), lazy.asarray(c_raw)
+    pending = (a * 2.0 + b) * c - 1.0
+    before_plans = fuse.STATS.plans
+    before_op, before_args = pending._node.operation, pending._node.args
+
+    preview = pending.graph()
+    assert pending._node.pending
+    assert pending._node.operation is before_op and pending._node.args == before_args
+    assert fuse.STATS.plans == before_plans
+    assert preview.fusion_enabled and len(preview.fusion) == 1
+    assert preview.fusion[0].status == fuse.STATUS_PLANNED and len(preview.fusion[0].members) == 4
+
+    # Gathering afterwards still fuses normally and matches NumPy bit for bit.
+    expected = (a_raw * 2.0 + b_raw) * c_raw - 1.0
+    got = pending.gather()
+    assert got.tobytes() == expected.tobytes()
+
+    # End-of-block pending graph also gets a planned fusion preview.
+    with record_graphs() as recording:
+        still = (lazy.asarray(a_raw) + 0.5 * lazy.asarray(b_raw)) * lazy.asarray(c_raw)
+    assert still._node.pending
+    (last,) = recording.graphs
+    assert last.trigger == graph.PENDING and len(last.fusion) == 1 and last.fusion[0].status == fuse.STATUS_PLANNED
+
+
+def test_small_array_recording_with_fusion_reports_at_once_counts(fusion_on):
+    """When fusion is on and arrays stay below AT_ONCE_BELOW, the C core bypasses the graph and counts them."""
+    with record_graphs() as recording:
+        x = lazy.arange(16.0)
+        for _ in range(5):
+            x = x * 2.0 + 1.0
+        x.gather()
+    assert recording.fusion.enabled is True
+    assert recording.fusion.at_once_below == fuse.AT_ONCE_BELOW
+    data = page_data(recording.page())
+    assert data["fusion"]["enabled"] is True
+    if array.core_in_use():
+        assert recording.graphs == []
+        assert recording.fusion.small_calls >= 10
+        assert data["graphs"] == [] and data["fusion"]["small_calls"] >= 10
+    else:
+        assert len(recording.graphs) == 1 and recording.graphs[0].fusion == ()
+        assert all("fewer than" in reason for reason in recording.graphs[0].unfused.values())
+
+
+def test_fusion_recording_keeps_no_live_node_alive(fusion_on):
+    """Recording fusion outcomes stores plain node IDs only and never retains intermediate Nodes."""
+    rng = numpy.random.default_rng(4)
+    a_raw, b_raw = rng.standard_normal(FUSION_N), rng.standard_normal(FUSION_N)
+    with record_graphs() as recording:
+        a, b = lazy.asarray(a_raw), lazy.asarray(b_raw)
+        mid = a * 2.0
+        ref = weakref.ref(mid._node)
+        out = mid + b
+        del mid
+        out.gather()
+    assert ref() is None
+    assert len(recording.graphs) == 1 and recording.graphs[0].fusion[0].status == fuse.STATUS_RAN

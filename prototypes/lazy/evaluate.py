@@ -243,8 +243,11 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
             return
         started = CLOCK.enter(len(todo))
         progress = _begin(todo)
+        plan: Plan | None = None
         try:
             plan = planner(todo) if planner is not None else None
+            if graph.observer is not None and plan is not None and hasattr(plan, "snapshot"):
+                plan.snapshot(todo)
             with _Quiet() as quiet:
                 if run_nodes is not None and meter is None:
                     run_nodes(todo, None if plan is None else plan.inner, None if plan is None else plan.groups, quiet,
@@ -258,7 +261,7 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
                     if quiet.found:
                         quiet.issue()
         finally:
-            _end(progress, roots, trigger)
+            _end(progress, roots, trigger, plan)
             CLOCK.leave(started)
         for root in roots:
             if root.failure is not None:
@@ -286,8 +289,11 @@ def compute_pending(trigger: Trigger) -> None:
         started = CLOCK.enter(len(todo))
         progress = _begin(todo)
         node = None
+        plan: Plan | None = None
         try:
             plan = planner(todo) if planner is not None else None
+            if graph.observer is not None and plan is not None and hasattr(plan, "snapshot"):
+                plan.snapshot(todo)
             # The nodes a plan computes inside a group have no value afterwards. Nothing should hold one, or the
             # plan would not have put it inside; if something does, it is computed below, since after this
             # function nothing may be pending.
@@ -316,7 +322,7 @@ def compute_pending(trigger: Trigger) -> None:
                     if node is not None and node.pending:
                         _compute_one(node, quiet)
         finally:
-            _end(progress, [], trigger)
+            _end(progress, [], trigger, plan)
             CLOCK.leave(started)
 
 
@@ -472,16 +478,18 @@ def _measured(node: Node, quiet: _Quiet) -> None:
     meter(node, time.perf_counter_ns() - started)
 
 
-def _end(progress: _Progress, roots: list[Node], trigger: Trigger) -> None:
+def _end(progress: _Progress, roots: list[Node], trigger: Trigger, plan: Plan | None = None) -> None:
     """Finish one computation, telling the observer what it took.
 
     Args:
         progress: The computation's record.
         roots: The nodes whose values were asked for.
         trigger: What made the layer compute.
+        plan: The computation's fusion plan, or None when fusion was off or planned nothing.
     """
     if graph.observer is not None and progress.numbers:
-        graph.observer.computed(progress.numbers, progress.failed, [root.number for root in roots], trigger)
+        fusion = plan.finish_recording(progress.failed) if plan is not None and hasattr(plan, "finish_recording") else None
+        graph.observer.computed(progress.numbers, progress.failed, [root.number for root in roots], trigger, fusion)
     graph.release_pending()
 
 

@@ -28,7 +28,7 @@ import linecache
 import os
 import sys
 import weakref
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import FrameType
 from typing import Any, Iterable
@@ -196,6 +196,57 @@ class Group:
 
 
 @dataclass(frozen=True)
+class FusedGroup:
+    """One group of operations planned or executed together by the fusion layer."""
+
+    # 0-based index of this group within its graph.
+    id: int
+    # Node id of the operation whose value this group produces.
+    root: int
+    # Sorted node ids of every operation in this group (inner intermediates plus root).
+    members: tuple[int, ...]
+    # Sorted node ids of intermediates computed inside the group without materializing arrays.
+    inner: tuple[int, ...]
+    # How the group executes: "program", "store", "reduction", "row_sum" or "stacked_row_sum".
+    kind: str
+    # Kernel names executed, or planned when pending or given up.
+    kernels: tuple[str, ...]
+    # Outcome: "ran", "replayed", "given_up" or "planned".
+    status: str
+    # Why the group was given up or tail-replayed; empty when clean.
+    reason: str = ""
+    # Memory or execution note (e.g. "in place", "reused operand buffer", "fallback row-array program").
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the fused group as built-in types, for JSON."""
+        return {"id": self.id, "root": self.root, "members": list(self.members), "inner": list(self.inner),
+                "kind": self.kind, "kernels": list(self.kernels), "status": self.status,
+                "reason": self.reason, "detail": self.detail}
+
+
+@dataclass(frozen=True)
+class FusionSummary:
+    """Recording-wide summary of fusion state and small-array operations that bypassed the graph."""
+
+    # Whether `fuse.enable()` was active during the recording or inspection.
+    enabled: bool = False
+    # Element-count threshold below which operations ran at once without writing nodes.
+    at_once_below: int = 0
+    # Calls run immediately under `at_once_below` during the recording.
+    small_calls: int = 0
+    # Writes run immediately under `at_once_below` during the recording.
+    small_writes: int = 0
+    # Scalar reads/writes, scalar arithmetic, direct views and small in-place updates run by the C core.
+    quick_ops: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the summary as built-in types, for JSON."""
+        return {"enabled": self.enabled, "at_once_below": self.at_once_below,
+                "small_calls": self.small_calls, "small_writes": self.small_writes, "quick_ops": self.quick_ops}
+
+
+@dataclass(frozen=True)
 class Graph:
     """The nodes one computation computed, or the pending nodes under one array."""
 
@@ -219,12 +270,24 @@ class Graph:
     groups: Group
     # The same for two graphs that are alike in every node, argument and line.
     signature: str
+    # Fused groups planned or executed in this graph, sorted by root node id.
+    fusion: tuple[FusedGroup, ...] = ()
+    # For operations left unfused while fusion was enabled, node id -> explanation string.
+    unfused: dict[int, str] = field(default_factory=dict)
+    # Whether fusion was enabled when this graph was computed or previewed.
+    fusion_enabled: bool = False
+    # Reading laws applied to grouped nodes (`fuse.laws_of`): node id -> tuple of law names.
+    laws: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the graph as built-in types, for JSON."""
         return {"index": self.index, "trigger": self.trigger, "call": self.call, "where": self.where,
                 "code": self.code, "nodes": [node.to_dict() for node in self.nodes],
-                "outputs": list(self.outputs), "groups": self.groups.to_dict(), "signature": self.signature}
+                "outputs": list(self.outputs), "groups": self.groups.to_dict(), "signature": self.signature,
+                "fusion": [group.to_dict() for group in self.fusion],
+                "unfused": {str(node_id): reason for node_id, reason in self.unfused.items()},
+                "fusion_enabled": self.fusion_enabled,
+                "laws": {str(node_id): list(applied) for node_id, applied in self.laws.items()}}
 
     def to_json(self) -> str:
         """Return the graph as JSON text."""
@@ -232,7 +295,9 @@ class Graph:
 
     def page(self) -> str:
         """Return the graph as one HTML page; see `view.py`. It carries the lines that wrote the graph, not whole files."""
-        return view.page(_page_data([self], 0, {}, (), WRITTEN_LINES), "Lazy graph")
+        summary = FusionSummary(enabled=self.fusion_enabled,
+                                at_once_below=_fusion_threshold() if self.fusion_enabled else 0)
+        return view.page(_page_data([self], 0, {}, (), WRITTEN_LINES, summary), "Lazy graph")
 
     def save(self, path: str | os.PathLike) -> Path:
         """Write the graph's page to a file.
@@ -336,6 +401,12 @@ class Recording:
         self._stack: list[tuple[FrameType, int]] = []
         # The frame of the `with` block. Frames above it are not the block's business.
         self._base: FrameType | None = None
+        # Recording-wide summary of fusion state and small-array operations that bypassed the graph.
+        self.fusion: FusionSummary = FusionSummary()
+        # Snapshots taken on `__enter__` so `__exit__` can compute small-array counter deltas.
+        self._fusion_on_enter: bool = False
+        self._at_once_start: tuple[int, int] = (0, 0)
+        self._quick_start: tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
 
     def __enter__(self) -> "Recording":
         """Start recording.
@@ -350,6 +421,8 @@ class Recording:
             if graph.observer is not None:
                 raise RuntimeError("graphs are already being recorded: one recording at a time")
             self._base = sys._getframe(1)
+            self._fusion_on_enter = _fusion_active()
+            self._at_once_start, self._quick_start = _array_counters()
             graph.observer = self
         return self
 
@@ -400,7 +473,8 @@ class Recording:
         with graph.LOCK:
             self._ensure(nodes)
 
-    def computed(self, numbers: list[int], failed: set[int], roots: list[int], trigger: Trigger) -> None:
+    def computed(self, numbers: list[int], failed: set[int], roots: list[int], trigger: Trigger,
+                 fusion: Any = None) -> None:
         """Turn the nodes one computation took into a graph.
 
         Args:
@@ -408,6 +482,7 @@ class Recording:
             failed: The numbers among them whose computation raised.
             roots: Numbers of the nodes whose values were asked for.
             trigger: What made the layer compute.
+            fusion: Plain-data summary from `fuse.Plan.finish_recording`, or None.
         """
         with graph.LOCK:
             index = len(self.graphs)
@@ -416,13 +491,16 @@ class Recording:
                 record.graph, record.state = index, FAILED if number in failed else COMPUTED
             origin = graph.caller()
             self._files.add(origin.filename)
-            self.graphs.append(self._graph(index, sorted(numbers), roots, trigger, origin.filename, origin.lineno))
+            fusion_enabled = fusion is not None or _fusion_active()
+            self.graphs.append(self._graph(index, sorted(numbers), roots, trigger, origin.filename, origin.lineno,
+                                           fusion_report=fusion, fusion_enabled=fusion_enabled))
 
     # ---- The result.
 
     def to_dict(self) -> dict[str, Any]:
         """Return every graph as built-in types, for JSON, with what was computed unasked and what was dropped."""
-        return {"graphs": [each.to_dict() for each in self.graphs], "events": _events(self.sites), "dropped": self.dropped}
+        return {"graphs": [each.to_dict() for each in self.graphs], "events": _events(self.sites),
+                "dropped": self.dropped, "fusion": self.fusion.to_dict()}
 
     def to_json(self) -> str:
         """Return every graph as JSON text."""
@@ -447,8 +525,8 @@ class Recording:
         Returns:
             The page's HTML.
         """
-        return view.page(_page_data(self.graphs, self.dropped, self.sites, sorted(self._files), source or self.source),
-                         "Lazy graphs")
+        return view.page(_page_data(self.graphs, self.dropped, self.sites, sorted(self._files),
+                                    source or self.source, self.fusion), "Lazy graphs")
 
     def save(self, path: str | os.PathLike, source: str | None = None) -> Path:
         """Write the page to a file.
@@ -494,26 +572,54 @@ class Recording:
         numbers = [node.number for node in pending]
         trigger = Trigger(graph.PENDING, "pending")
         if numbers:
-            return self._graph(NO_INDEX, numbers, [root.number], trigger, "", 0, PENDING_LABEL)
+            fusion_enabled = _fusion_active()
+            # Reverse in place so `pending` is the sole list holding node refs while `preview` checks refcounts.
+            pending.reverse()
+            preview = _preview_fusion(pending) if fusion_enabled else None
+            pending.clear()
+            return self._graph(NO_INDEX, numbers, [root.number], trigger, "", 0, PENDING_LABEL,
+                               fusion_report=preview, fusion_enabled=fusion_enabled)
+        pending.clear()
         only = _node(self._records[root.number], INPUT)
         return Graph(NO_INDEX, trigger.kind, trigger.call, "", "", (only,), (only.id,),
-                     _Tree({}).group(BLOCK, PENDING_LABEL, []), _digest((only.name, only.dtype, only.shape)))
+                     _Tree({}).group(BLOCK, PENDING_LABEL, []), _digest((only.name, only.dtype, only.shape)),
+                     fusion_enabled=_fusion_active())
 
     def _close(self) -> None:
         """End the recording: what is still pending becomes a last graph, and what was dropped is counted."""
-        alive, self.dropped = [], 0
+        alive: list[int] = []
+        alive_nodes: list[Node] = []
+        self.dropped = 0
         for record in self._records.values():
             if record.kind != OPERATION or record.graph is not None:
                 continue
             node = record.node()
             if node is not None and node.pending:
                 alive.append(record.id)
+                alive_nodes.append(node)
             else:
                 self.dropped += 1
+        node = None  # Drop the loop variable's reference before `preview` inspects refcounts.
+        fusion_now = _fusion_active()
         if alive:
+            # Newest first, matching `evaluate._needed` and `fuse.plan`.
+            alive_nodes.sort(key=lambda item: item.number, reverse=True)
+            preview = _preview_fusion(alive_nodes) if fusion_now else None
+            alive_nodes.clear()
             trigger = Trigger(graph.PENDING, "still pending when the block ended")
             path, line = (self._base.f_code.co_filename, self._base.f_lineno) if self._base is not None else ("", 0)
-            self.graphs.append(self._graph(len(self.graphs), sorted(alive), [], trigger, path, line))
+            self.graphs.append(self._graph(len(self.graphs), sorted(alive), [], trigger, path, line,
+                                           fusion_report=preview, fusion_enabled=fusion_now))
+        alive_nodes.clear()
+        at_once_end, quick_end = _array_counters()
+        enabled = self._fusion_on_enter or fusion_now or any(each.fusion_enabled for each in self.graphs)
+        self.fusion = FusionSummary(
+            enabled=enabled,
+            at_once_below=_fusion_threshold() if enabled else 0,
+            small_calls=max(0, at_once_end[0] - self._at_once_start[0]),
+            small_writes=max(0, at_once_end[1] - self._at_once_start[1]),
+            quick_ops=sum(max(0, end - start) for end, start in zip(quick_end, self._quick_start)),
+        )
         # Let go of the user's frames, and with them of their local variables.
         self._stack, self._base = [], None
 
@@ -658,7 +764,8 @@ class Recording:
         return tuple(frames)
 
     def _graph(self, index: int, numbers: list[int], roots: list[int], trigger: Trigger,
-               path: str, line: int, label: str = BLOCK_LABEL) -> Graph:
+               path: str, line: int, label: str = BLOCK_LABEL,
+               fusion_report: dict[str, Any] | None = None, fusion_enabled: bool = False) -> Graph:
         """Build the graph of some operations.
 
         Args:
@@ -669,6 +776,8 @@ class Recording:
             path: File of the trigger's line, or empty.
             line: The trigger's line.
             label: What to call the root group.
+            fusion_report: Plain-data summary from `fuse.Plan.finish_recording` or `fuse.preview`, or None.
+            fusion_enabled: Whether fusion was active for this graph.
 
         Returns:
             The graph: the operations, and before them every node they read
@@ -684,8 +793,10 @@ class Recording:
         outputs = tuple(asked or [number for number in numbers if number not in read])
         groups = _Tree({record.id: record for record in records}).build(records, label)
         where, code = _place(path, line)
+        fused_groups, unfused, applied_laws = _build_fusion(records, inside, fusion_report, fusion_enabled)
         return Graph(index, trigger.kind, trigger.call, where, code, nodes, outputs, groups,
-                     _graph_signature(trigger, where, nodes))
+                     _graph_signature(trigger, where, nodes, fused_groups),
+                     fused_groups, unfused, fusion_enabled, applied_laws)
 
 
 def record_graphs(path: str | os.PathLike | None = None, source: str = WHOLE_FILES) -> Recording:
@@ -836,13 +947,169 @@ def _digest(parts: Any) -> str:
     return hashlib.sha1(repr(parts).encode()).hexdigest()[:SIGNATURE_LENGTH]
 
 
-def _graph_signature(trigger: Trigger, where: str, nodes: tuple[GraphNode, ...]) -> str:
+def _fuse_module() -> Any | None:
+    """Return the loaded `fuse` module, or None if it has not been imported yet."""
+    return sys.modules.get("prototypes.lazy.fuse")
+
+
+def _fusion_active() -> bool:
+    """Say whether `fuse.enable()` is currently in effect without forcing an import of `fuse`."""
+    module = _fuse_module()
+    return bool(module is not None and module.is_enabled())
+
+
+def _fusion_threshold() -> int:
+    """Return `fuse.AT_ONCE_BELOW` when `fuse` is loaded, or 0 otherwise."""
+    module = _fuse_module()
+    return int(module.AT_ONCE_BELOW) if module is not None else 0
+
+
+def _array_counters() -> tuple[tuple[int, int], tuple[int, int, int, int, int, int]]:
+    """Read the C core's cumulative small-array and quick-road counters.
+
+    Returns:
+        (`array.at_once_counts()`, `array.quick_counts()`).
+    """
+    from . import array
+    return array.at_once_counts(), array.quick_counts()
+
+
+def _preview_fusion(pending: list[Node]) -> dict[str, Any] | None:
+    """Preview what fusion would plan for a pending graph without mutating nodes or `STATS`.
+
+    Args:
+        pending: Pending nodes, newest first (must be the sole list holding them).
+
+    Returns:
+        Plain-data summary as `fuse.preview` returns, or None when fusion is inactive.
+    """
+    module = _fuse_module()
+    if module is None or not module.is_enabled() or not pending:
+        return None
+    return module.preview(pending)
+
+
+def _element_count(shape: tuple[int | None, ...]) -> int | None:
+    """Return the total elements of a shape, or None when any axis length is unknown.
+
+    Args:
+        shape: Shape tuple with optional None entries for unknown lengths.
+
+    Returns:
+        Product of axis lengths, or None if any entry is None.
+    """
+    total = 1
+    for length in shape:
+        if length is None:
+            return None
+        total *= length
+    return total
+
+
+def _is_fusible_candidate(record: _Record, min_elements: int, fusible_ops: frozenset[str],
+                          comparisons: frozenset[str]) -> bool:
+    """Say whether a recorded operation meets the size, dtype and name prerequisites for fusion.
+
+    Args:
+        record: The operation's record.
+        min_elements: Minimum elements required by the fusion planner.
+        fusible_ops: Operation names covered by the fused kernel library.
+        comparisons: Comparison operation names that produce bool masks for `where`.
+
+    Returns:
+        True when the operation could in principle join a fused group.
+    """
+    elements = _element_count(record.shape)
+    if elements is None or elements < min_elements:
+        return False
+    if record.dtype != "float64" and not (record.dtype == "bool" and record.name in comparisons):
+        return False
+    return record.name in fusible_ops
+
+
+def _build_fusion(records: list[_Record], inside: set[int], fusion_report: dict[str, Any] | None,
+                  fusion_enabled: bool) -> tuple[tuple[FusedGroup, ...], dict[int, str], dict[int, tuple[str, ...]]]:
+    """Turn a fusion report into `FusedGroup`s, unfused explanations, and applied reading laws.
+
+    Args:
+        records: Operation records of the graph, ascending.
+        inside: Set of operation node ids in this graph.
+        fusion_report: Plain-data summary from `Plan.finish_recording` or `fuse.preview`, or None.
+        fusion_enabled: Whether fusion was active for this graph.
+
+    Returns:
+        (tuple of `FusedGroup`s, dict of unfused operation id -> reason, dict of node id -> reading-law names).
+    """
+    groups: list[FusedGroup] = []
+    covered: set[int] = set()
+    hints: dict[int, str] = {}
+    applied_laws: dict[int, tuple[str, ...]] = {}
+    if fusion_report is not None:
+        hints = {int(node_id): reason for node_id, reason in fusion_report.get("unfused_hints", {}).items()}
+        applied_laws = {int(node_id): tuple(names) for node_id, names in fusion_report.get("laws", {}).items()
+                        if int(node_id) in inside and names}
+        for item in fusion_report.get("groups", ()):
+            root = int(item["root"])
+            if root not in inside:
+                continue
+            members = tuple(node_id for node_id in item["members"] if node_id in inside)
+            inner = tuple(node_id for node_id in item["inner"] if node_id in inside)
+            groups.append(FusedGroup(
+                id=len(groups), root=root, members=members, inner=inner,
+                kind=str(item["kind"]), kernels=tuple(item["kernels"]),
+                status=str(item["status"]), reason=str(item.get("reason", "")), detail=str(item.get("detail", "")),
+            ))
+            covered.update(members)
+    if not fusion_enabled:
+        return tuple(groups), {}, applied_laws
+    module = _fuse_module()
+    if module is None:
+        return tuple(groups), {}, applied_laws
+    min_elements, fusible_ops, comparisons = module.fusible_info()
+    by_id = {record.id: record for record in records}
+    readers: dict[int, list[int]] = {record.id: [] for record in records}
+    for record in records:
+        for operand in record.operands:
+            if operand in readers:
+                readers[operand].append(record.id)
+    candidate = {record.id: _is_fusible_candidate(record, min_elements, fusible_ops, comparisons) for record in records}
+    unfused: dict[int, str] = {}
+    for record in records:
+        if record.id in covered:
+            continue
+        if record.id in hints:
+            unfused[record.id] = hints[record.id]
+            continue
+        elements = _element_count(record.shape)
+        if elements is None:
+            unfused[record.id] = "shape unknown when planned (pending mask)"
+        elif elements < min_elements:
+            unfused[record.id] = f"fewer than {min_elements:,} elements"
+        elif record.dtype != "float64" and not (record.dtype == "bool" and record.name in comparisons):
+            unfused[record.id] = f"dtype {record.dtype} (fused kernels are float64)"
+        elif record.name not in fusible_ops:
+            unfused[record.id] = f"'{record.name}' is not in the fused kernel library"
+        elif len(readers[record.id]) > 1:
+            unfused[record.id] = f"read by {len(readers[record.id])} operations (not shared across expressions)"
+        else:
+            has_neighbor = (any(operand not in covered and candidate.get(operand, False) for operand in record.operands)
+                            or any(reader not in covered and candidate.get(reader, False) for reader in readers[record.id]))
+            if not has_neighbor:
+                unfused[record.id] = "single operation (nothing to fuse with)"
+            else:
+                unfused[record.id] = "no matching fused kernel tile"
+    return tuple(groups), unfused, applied_laws
+
+
+def _graph_signature(trigger: Trigger, where: str, nodes: tuple[GraphNode, ...],
+                     fused_groups: tuple[FusedGroup, ...] = ()) -> str:
     """Name a graph so that two graphs alike in every respect but their node numbers get the same name.
 
     Args:
         trigger: What made the layer compute it.
         where: The trigger's line.
         nodes: Its nodes.
+        fused_groups: Fused groups of the graph, so a graph that gave up a group stays distinct from one that ran it.
 
     Returns:
         A signature. Node ids are replaced by positions in the graph, so the
@@ -851,7 +1118,11 @@ def _graph_signature(trigger: Trigger, where: str, nodes: tuple[GraphNode, ...])
     position = {node.id: place for place, node in enumerate(nodes)}
     described = [(node.kind, node.name, node.dtype, node.shape, node.where,
                   tuple(position[arg] if isinstance(arg, int) else arg for arg in node.arguments)) for node in nodes]
-    return _digest((trigger.kind, trigger.call, where, described))
+    if not fused_groups:
+        return _digest((trigger.kind, trigger.call, where, described))
+    fusion_sig = tuple((position[group.root], group.status, group.reason, group.kernels)
+                       for group in fused_groups if group.root in position)
+    return _digest((trigger.kind, trigger.call, where, described, fusion_sig))
 
 
 class _Tree:
@@ -1152,7 +1423,7 @@ def _events(sites: dict[tuple[str, str, str, int], int]) -> list[dict[str, Any]]
 
 
 def _page_data(graphs: list[Graph], dropped: int, sites: dict[tuple[str, str, str, int], int],
-               files: Iterable[str], source: str) -> dict[str, Any]:
+               files: Iterable[str], source: str, fusion: FusionSummary | None = None) -> dict[str, Any]:
     """Gather what the page needs.
 
     Args:
@@ -1161,16 +1432,17 @@ def _page_data(graphs: list[Graph], dropped: int, sites: dict[tuple[str, str, st
         sites: (kind, call, file, line) -> times the layer computed unasked.
         files: Full paths of the files that wrote an operation or made the layer compute.
         source: WHOLE_FILES, WRITTEN_LINES or NO_SOURCE.
+        fusion: Recording-wide fusion summary, or None for default (disabled).
 
     Returns:
         The graphs and events as built-in types, the constant the page folds
-        by, and `sources`: per file, the text of its lines by number. With
+        by, `fusion` summary, and `sources`: per file, the text of its lines by number. With
         WRITTEN_LINES only the lines that did something are there; with
         NO_SOURCE none are, and every text of a line is removed from the
         graphs as well.
     """
     data = {"graphs": [each.to_dict() for each in graphs], "events": _events(sites), "dropped": dropped,
-            "fold_above": FOLD_ABOVE, "sources": []}
+            "fold_above": FOLD_ABOVE, "fusion": (fusion or FusionSummary()).to_dict(), "sources": []}
     if source == NO_SOURCE:
         _remove_code(data)
         return data
