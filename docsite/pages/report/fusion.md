@@ -36,7 +36,7 @@ What an expression may contain is decided by one rule: **each operation must be 
 | A comparison, as the condition of `np.where(c, a, b)` | The comparison gives a mask, which a kernel keeps in a register and never writes to memory |
 | A sum or a mean of every element, at the top | NumPy's order of addition can be reproduced exactly ([below](#a-sum-adds-in-numpys-order)) |
 | A sum or a mean along a last axis of two to seven elements, of an array or of a product | NumPy adds a row that short from left to right, starting from 0.0 ([below](#a-sum-adds-in-numpys-order)) |
-| `np.dstack((a, b))`, as one side of the product such a sum adds | The stack's element is the element of `a` or of `b`, so the sum reads the two arrays where they are and the stack is never written |
+| `np.dstack((a, b))`, as one side of the product such a sum adds, with `a - 1` or `b + s` among its arrays | The stack's element is the element of `a` or of `b`, so the sum reads the two arrays where they are and the stack is never written. A subtraction of a number is the addition of its negation, one IEEE operation, made as the element is read |
 
 Everything else ends an expression, and each ending has a reason:
 

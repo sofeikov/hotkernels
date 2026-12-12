@@ -581,15 +581,19 @@ LAWS: tuple[Law, ...] = (
                     (((ROWS, PAIRWISE_ROW), (ROWS, PAIRWISE_ROW)),), False),
         )),
     Law(name="stack-fold", kind=Kind.FUSION,
-        statement="a sum along the last axis of a product with arrays put side by side reads each array where it is",
+        statement="a sum along the last axis of a product with arrays put side by side reads each array where it "
+                  "is, and makes an array plus or minus a number as it reads it",
         condition="two to seven float64 arrays of two dimensions, each walked in C order, as is the other side of "
-                  "the product",
+                  "the product; a number that is not NaN, and a difference or sum nothing else reads",
         unlimited="its bound of two to seven arrays is the bound of row-fold, where NumPy's order of addition "
                   "changes: a condition of its truth",
         programs=(
             Program("dot products with two arrays side by side", lambda a, b, g: np.sum(np.dstack((a, b)) * g, 2),
                     3, 0, ((SIDE_BY_SIDE, SIDE_BY_SIDE, (*SIDE_BY_SIDE, 2)),), True),
             Program("a mean of them, the arrays on the right", lambda a, b, g: np.mean(g * np.dstack((a, b - 1.0)), -1),
+                    3, 0, ((SIDE_BY_SIDE, SIDE_BY_SIDE, (*SIDE_BY_SIDE, 2)),), True),
+            Program("dot products with columns less and more a number",
+                    lambda a, b, g: np.sum(np.dstack((a - 1, 0.5 + b)) * g, 2),
                     3, 0, ((SIDE_BY_SIDE, SIDE_BY_SIDE, (*SIDE_BY_SIDE, 2)),), True),
             Program("arrays turned, which are not walked in C order", lambda a, b, g: np.sum(np.dstack((a.T, b.T)) * g, 2),
                     3, 0, ((SIDE_BY_SIDE[::-1], SIDE_BY_SIDE[::-1], (*SIDE_BY_SIDE, 2)),), False),
