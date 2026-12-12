@@ -38,12 +38,13 @@ class Plan(Protocol):
     # The groups, by the number of the node each gives the value of.
     groups: dict[int, Any]
 
-    def run(self, group: Any, node: Node) -> bool:
+    def run(self, group: Any, node: Node, quiet: Any = None) -> bool:
         """Compute a group's node from what the group reads.
 
         Args:
             group: A value of `groups`.
             node: The pending node it is under.
+            quiet: The active `_Quiet` context manager for warning/errstate handling during tail replay, or None.
 
         Returns:
             True when the node has its value and is settled. False when the
@@ -406,7 +407,7 @@ def _planned(plan: Plan, node: Node, progress: _Progress, quiet: _Quiet) -> bool
     if group is None:
         return False
     started = time.perf_counter_ns() if meter is not None else 0
-    if plan.run(group, node):
+    if plan.run(group, node, quiet):
         progress.numbers.append(number)
         if meter is not None:
             meter(node, time.perf_counter_ns() - started)

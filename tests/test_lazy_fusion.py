@@ -2581,3 +2581,288 @@ def test_reduce_program_falls_back_on_broadcast_and_on_exception():
     assert same(numpy.asarray(wanted), numpy.asarray(got_huge))
     assert [str(w.message) for w in caught_w] == [str(w.message) for w in expected_w]
     assert fuse.STATS.flagged >= 1
+
+
+def test_in_place_whole_array_under_default_errstate_reuses_memory_and_replays_on_fault(monkeypatch: pytest.MonkeyPatch):
+    """`w += s * y` writes into `w` in place when guarded whole-array writes are enabled, and replays cleanly on fault."""
+    monkeypatch.setattr(fuse, "GUARD_WHOLE", True)
+    monkeypatch.setattr(fuse, "LIBRARY_NON_TEMPORAL", set())
+    fuse._RECIPES.clear()
+    n = 10_003  # Spans three 4,096-element L1 blocks with a non-multiple-of-8 tail.
+    a, b = arrays(2, (n,))
+    w = lazy.array(a)
+    buf_ptr = w._node.value.__array_interface__["data"][0]
+    evaluate.WRITES.update(in_place=0, copied=0)
+    w += 2.5 * lazy.asarray(b)
+    got = w.gather()
+    expected = a + 2.5 * b
+    assert same(expected, got)
+    assert got.__array_interface__["data"][0] == buf_ptr
+    assert evaluate.WRITES == {"in_place": 1, "copied": 0} and fuse.STATS.declined == 0
+
+    # Fault in block 0 (nothing committed yet) and in block 2 (blocks 0 and 1 already committed into `w`).
+    for fault_at in (10, 4096, 8500):
+        fuse._flagged.clear()
+        fuse.STATS.reset()
+        a_bad, b_bad = a.copy(), b.copy()
+        b_bad[fault_at] = 1e308
+        with warnings.catch_warnings(record=True) as expected_w:
+            warnings.simplefilter("always")
+            want = a_bad.copy()
+            want += 10.0 * b_bad
+        with warnings.catch_warnings(record=True) as caught_w:
+            warnings.simplefilter("always")
+            lw = lazy.array(a_bad)
+            lw += 10.0 * lazy.asarray(b_bad); line = lw._node.origin.lineno  # noqa: E702
+            res = lw.gather()
+        assert same(want, res), fault_at
+        assert [str(w.message) for w in caught_w] == [str(w.message) for w in expected_w], fault_at
+        assert [w.lineno for w in caught_w] == [line] and caught_w[0].filename == __file__
+        assert fuse.STATS.flagged == 1 and calls() == 0
+
+    # Chained in-place whole-array writes with an overflow in block 2.
+    fuse._flagged.clear()
+    fuse.STATS.reset()
+    a_chain, b_chain = a.copy(), b.copy()
+    b_chain[5000] = 1e308
+    with warnings.catch_warnings(record=True) as expected_w:
+        warnings.simplefilter("always")
+        want_c = a_chain.copy()
+        want_c -= 0.5 * b_chain
+        want_c += 10.0 * b_chain
+    with warnings.catch_warnings(record=True) as caught_w:
+        warnings.simplefilter("always")
+        lc = lazy.array(a_chain)
+        lb = lazy.asarray(b_chain)
+        lc -= 0.5 * lb
+        lc += 10.0 * lb
+        res_c = lc.gather()
+    assert same(want_c, res_c)
+    assert [str(w.message) for w in caught_w] == [str(w.message) for w in expected_w]
+    assert fuse.STATS.flagged == 1
+
+    # Hard errstate (`over="raise"`) stays on THROUGH so the array is never half-mutated and re-gather re-raises.
+    fuse._flagged.clear()
+    b_raise = b.copy()
+    b_raise[5000] = 1e308
+    with numpy.errstate(over="raise"):
+        lr = lazy.array(a)
+        lr += 10.0 * lazy.asarray(b_raise)
+    for _ in range(2):
+        with pytest.raises(FloatingPointError, match="overflow encountered in multiply"):
+            lr.gather()
+
+
+def test_in_place_slice_updates_skip_assign_rows_and_replay_on_fault(monkeypatch: pytest.MonkeyPatch):
+    """In-place slice writes across all four `_fused.program` walks write in place without `assign_rows` and replay on fault."""
+    assigned = []
+    real_assign = fuse.assign_rows
+
+    def spy_assign(part: numpy.ndarray, values: numpy.ndarray) -> None:
+        """Record any fallback call to `assign_rows`."""
+        assigned.append(part.shape)
+        real_assign(part, values)
+
+    monkeypatch.setattr(fuse, "assign_rows", spy_assign)
+
+    # 1. Main run walk (2D interior slice).
+    u0, v0 = arrays(2, (120, 100))
+    lu = lazy.array(u0)
+    buf_ptr = lu._node.value.__array_interface__["data"][0]
+    lu[1:-1, 1:-1] += 2.0 * lazy.asarray(v0)[1:-1, 1:-1]
+    want = u0.copy()
+    want[1:-1, 1:-1] += 2.0 * v0[1:-1, 1:-1]
+    got = lu.gather()
+    assert same(want, got) and got.__array_interface__["data"][0] == buf_ptr and not assigned
+
+    # 2. `program_spanned` walk (`particles[:, :2] += particles[:, 2:] * dt`, short rows at shared pitch).
+    p0 = arrays(1, (6000, 4))[0]
+    lp = lazy.array(p0)
+    p_ptr = lp._node.value.__array_interface__["data"][0]
+    lp[:, :2] += lp[:, 2:] * 0.25
+    want_p = p0.copy()
+    want_p[:, :2] += want_p[:, 2:] * 0.25
+    got_p = lp.gather()
+    assert same(want_p, got_p) and got_p.__array_interface__["data"][0] == p_ptr and not assigned
+
+    # 3. `program_rows` walk (single-op short rows).
+    r0, s0 = arrays(2, (5000, 3))
+    lr = lazy.array(r0)
+    r_ptr = lr._node.value.__array_interface__["data"][0]
+    lr[:, :2] += lazy.asarray(s0)[:, :2]
+    want_r = r0.copy()
+    want_r[:, :2] += s0[:, :2]
+    got_r = lr.gather()
+    assert same(want_r, got_r) and got_r.__array_interface__["data"][0] == r_ptr and not assigned
+
+    # 4. `program_flat` walk (stepped column target and operand; 4 ops > 2 stepped arrays so it runs in `program_flat`).
+    g0, h0 = arrays(2, (30, 300, 3))
+    lg = lazy.array(g0)
+    g_ptr = lg._node.value.__array_interface__["data"][0]
+    fuse.STATS.reset()
+    lh = lazy.asarray(h0)[:, :, 0]
+    lg[:, :, 0] += (2.0 * lh + 1.0) * (lh - 0.5) + 0.25
+    want_g = g0.copy()
+    want_g[:, :, 0] += (2.0 * h0[:, :, 0] + 1.0) * (h0[:, :, 0] - 0.5) + 0.25
+    got_g = lg.gather()
+    assert same(want_g, got_g) and got_g.__array_interface__["data"][0] == g_ptr and not assigned
+    assert fuse.STATS.declined == 0 and calls() >= 1
+
+    # Mid-array faults across all four walks (plus a 3D multi-slab fault deduplicating warnings across slabs).
+    fault_cases = []
+    # Main walk 3D multi-slab fault (two overflows in distinct slabs: must emit exactly 1 warning, matching NumPy).
+    u3, v3 = arrays(2, (12, 22, 32))
+    v3[3, 5, 10] = 1e308
+    v3[8, 14, 20] = 1e308
+    fault_cases.append(("3d_main", u3, v3, lambda x, y: _add_scaled_slice(x, y, (slice(1, -1), slice(1, -1), slice(1, -1)), 10.0)))
+    # `program_spanned` mid-array fault at row 4000.
+    p_bad = p0.copy()
+    p_bad[4000, 2] = 1e308
+    fault_cases.append(("spanned", p_bad, None, lambda x, _: _spanned_update(x, 10.0)))
+    # `program_rows` mid-array fault at row 3000 (`1e308 + 1e308` overflows).
+    r_bad, s_bad = r0.copy(), s0.copy()
+    r_bad[3000, 1] = 1e308
+    s_bad[3000, 1] = 1e308
+    fault_cases.append(("rows", r_bad, s_bad, lambda x, y: _rows_update(x, y)))
+    # `program_flat` mid-array fault after block 0.
+    h_bad = h0.copy()
+    h_bad[20, 100, 0] = 1e308
+    fault_cases.append(("flat", g0.copy(), h_bad, lambda x, y: _flat_update(x, y)))
+
+    for label, target_arr, extra, fn in fault_cases:
+        fuse._flagged.clear()
+        fuse.STATS.reset()
+        with warnings.catch_warnings(record=True) as expected_w:
+            warnings.simplefilter("always")
+            want_f = fn(target_arr.copy(), extra)
+        with warnings.catch_warnings(record=True) as caught_w:
+            warnings.simplefilter("always")
+            extra_lazy = (tuple(lazy.asarray(e) for e in extra) if isinstance(extra, tuple)
+                          else (lazy.asarray(extra) if extra is not None else None))
+            got_f = fn(lazy.array(target_arr), extra_lazy).gather()
+        assert same(want_f, got_f), label
+        assert [str(w.message) for w in caught_w] == [str(w.message) for w in expected_w], label
+        assert fuse.STATS.flagged == 1, label
+
+    # Gap-element overflow in `program_spanned`: must replay silently with zero warnings, matching NumPy.
+    fuse._flagged.clear()
+    fuse.STATS.reset()
+    p_gap = p0.copy()
+    p_gap[3000, 3] = 1e308  # In the gap between rows of `p[:, :2]`.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        want_gap = p_gap.copy()
+        want_gap[:, :2] += 10.0 * want_gap[:, :2]
+        lp_gap = lazy.array(p_gap)
+        lp_gap[:, :2] += 10.0 * lp_gap[:, :2]
+        got_gap = lp_gap.gather()
+    assert same(want_gap, got_gap) and fuse.STATS.flagged == 1
+
+
+def _add_scaled_slice(x: Any, y: Any, sl: tuple, scale: float) -> Any:
+    """Apply `x[sl] += scale * y[sl]` and return `x`."""
+    x[sl] += scale * y[sl]
+    return x
+
+
+def _spanned_update(x: Any, scale: float) -> Any:
+    """Apply `x[:, :2] += scale * x[:, 2:]` and return `x`."""
+    x[:, :2] += scale * x[:, 2:]
+    return x
+
+
+def _rows_update(x: Any, y: Any) -> Any:
+    """Apply `x[:, :2] += y[:, :2]` on short rows and return `x`."""
+    x[:, :2] += y[:, :2]
+    return x
+
+
+def _flat_update(x: Any, h: Any) -> Any:
+    """Apply a stepped-column in-place update (more ops than stepped arrays) and return `x`."""
+    c = h[:, :, 0]
+    x[:, :, 0] += (10.0 * c + 1.0) * (c - 0.5) + 0.25
+    return x
+
+
+def test_can_raise_mask_skips_guards_for_non_raising_operations():
+    """Operations that cannot raise any watched exception take `Overwrite.INTO_ARRAY` even under hard `errstate`."""
+    assert fuse.LIBRARY_RAISES[fuse.LIBRARY["neg(V0)"].index] == 0
+    assert fuse.LIBRARY_RAISES[fuse.LIBRARY["abs(V0)"].index] == 0
+    assert (fuse.LIBRARY_RAISES[fuse.LIBRARY["add(V0,mul(S0,V1))"].index] & fuse._fused.DIVIDE) == 0
+    assert (fuse.LIBRARY_RAISES[fuse.LIBRARY["div(V0,V1)"].index] & fuse._fused.DIVIDE) != 0
+
+    a, b = arrays(2, (5000,))
+    # Only `divide="raise"` is active; `add` and `mul` cannot raise `divide`, so `w[1:-1] += 2.0 * b[1:-1]` and
+    # non-`ldnp` whole-array `w += b * b + 1.0` still write in place directly with no guard.
+    with numpy.errstate(divide="raise", over="ignore", invalid="ignore", under="ignore"):
+        lw = lazy.array(a)
+        ptr = lw._node.value.__array_interface__["data"][0]
+        lw[1:-1] += 2.0 * lazy.asarray(b)[1:-1]
+        got = lw.gather()
+    want = a.copy()
+    want[1:-1] += 2.0 * b[1:-1]
+    assert same(want, got) and got.__array_interface__["data"][0] == ptr
+
+
+def test_dead_operand_lending_in_fused_groups_reuses_buffer_and_replays_on_fault(monkeypatch: pytest.MonkeyPatch):
+    """Fused `_into_new` lends dead `>= LEND_BYTES` operands when enabled, respects live refs, and replays faults."""
+    monkeypatch.setattr(fuse, "GUARD_WHOLE", True)
+    monkeypatch.setattr(fuse, "LIBRARY_NON_TEMPORAL", set())
+    fuse._RECIPES.clear()
+    n = 40_000  # 320 KiB > LEND_BYTES (256 KiB), spans 10 L1 blocks.
+    a, b = arrays(2, (n,))
+    la, lb = lazy.asarray(a), lazy.asarray(b)
+
+    # Dead intermediate from `np.exp(a)` (not fused with what follows) is lent to the fused group after it.
+    fuse.STATS.reset()
+    res = lazy.exp(la) * 3.0 + lb
+    got = res.gather()
+    assert same(numpy.exp(a) * 3.0 + b, got)
+    assert fuse.STATS.lent == 1 and fuse.STATS.declined == 0
+
+    # When the intermediate IS kept alive by another variable, it is NOT lent and keeps its original values.
+    fuse.STATS.reset()
+    kept_exp = lazy.exp(la)
+    res2 = kept_exp * 3.0 + lb
+    got2 = res2.gather()
+    assert same(numpy.exp(a) * 3.0 + b, got2)
+    assert same(numpy.exp(a), kept_exp.gather())
+    assert fuse.STATS.lent == 0
+
+    # Dead-operand lending with a mid-array overflow at block 0 and at block 2: exact bits and warnings.
+    for fault_at in (5, 9000):
+        fuse._flagged.clear()
+        fuse.STATS.reset()
+        a_bad = a.copy()
+        a_bad[fault_at] = 708.0  # exp(708) ~ 3e307: clean in exp(), overflows when * 10.0!
+        with warnings.catch_warnings(record=True) as expected_w:
+            warnings.simplefilter("always")
+            want = numpy.exp(a_bad) * 10.0 + b
+        with warnings.catch_warnings(record=True) as caught_w:
+            warnings.simplefilter("always")
+            pending = lazy.exp(lazy.asarray(a_bad)) * 10.0 + lb
+            got_bad = pending.gather()
+        assert same(want, got_bad), fault_at
+        assert [str(w.message) for w in caught_w] == [str(w.message) for w in expected_w], fault_at
+        assert fuse.STATS.flagged == 1 and calls() == 0
+
+    # Under hard `errstate(over="raise")`, dead operand is NOT lent and FloatingPointError is raised cleanly.
+    fuse._flagged.clear()
+    fuse.STATS.reset()
+    a_raise = a.copy()
+    a_raise[9000] = 708.0
+    with numpy.errstate(over="raise"):
+        pending_r = lazy.exp(lazy.asarray(a_raise)) * 10.0 + lb
+    for _ in range(2):
+        with pytest.raises(FloatingPointError, match="overflow encountered in multiply"):
+            pending_r.gather()
+    assert fuse.STATS.lent == 0
+
+    # Transposed (out-of-order) dead operand lending preserves the transposed layout.
+    fuse._flagged.clear()
+    fuse.STATS.reset()
+    m0, m1 = arrays(2, (200, 200))  # 40,000 elements = 320 KiB > LEND_BYTES.
+    lt = lazy.exp(lazy.asarray(m0).T) * 2.0 + lazy.asarray(m1).T
+    got_t = lt.gather()
+    want_t = numpy.exp(m0.T) * 2.0 + m1.T
+    assert laid_the_same(want_t, got_t) and fuse.STATS.lent == 1

@@ -310,12 +310,13 @@ class _Watcher:
             self.groups[node.number] = (signature, largest)
         return self
 
-    def run(self, group: tuple[Signature, int], node: Node) -> bool:
+    def run(self, group: tuple[Signature, int], node: Node, quiet: Any = None) -> bool:
         """Compute one node by its own call, timed; and time the call in the cache if its like was not yet.
 
         Args:
             group: The node's signature and the elements of its largest operand or result.
             node: The pending node.
+            quiet: Unused; accepted for `evaluate.Plan.run` compatibility.
 
         Returns:
             True when the node has its value. False for a write or a node with an operand that has none, which

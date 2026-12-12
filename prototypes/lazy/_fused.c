@@ -91,6 +91,197 @@
 /* The exceptions a caller is told of. Inexact is not one: nearly every operation raises it. */
 #define REPORTED (FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW)
 
+/* Inline hardware floating-point status register helpers: avoids libc `feclearexcept`/`fetestexcept` call
+ * overhead and lets block-guarded in-place walks check watched flags after every 32 KiB L1 block in ~2 ns. */
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+/* ARM64 FPSR cumulative bits: IOC(0)=INVALID, DZC(1)=DIVBYZERO, OFC(2)=OVERFLOW, UFC(3)=UNDERFLOW. */
+static inline void
+hw_flags_clear(void)
+{
+    __asm__ __volatile__("msr fpsr, %0" : : "r"((uint64_t)0));
+}
+
+static inline unsigned int
+hw_flags_mask(int fe_mask)
+{
+    unsigned int hw = 0;
+    if (fe_mask & FE_INVALID) {
+        hw |= 0x01U;
+    }
+    if (fe_mask & FE_DIVBYZERO) {
+        hw |= 0x02U;
+    }
+    if (fe_mask & FE_OVERFLOW) {
+        hw |= 0x04U;
+    }
+    if (fe_mask & FE_UNDERFLOW) {
+        hw |= 0x08U;
+    }
+    return hw;
+}
+
+static inline int
+hw_flags_to_fe(unsigned int hw)
+{
+    int fe = 0;
+    if (hw & 0x01U) {
+        fe |= FE_INVALID;
+    }
+    if (hw & 0x02U) {
+        fe |= FE_DIVBYZERO;
+    }
+    if (hw & 0x04U) {
+        fe |= FE_OVERFLOW;
+    }
+    if (hw & 0x08U) {
+        fe |= FE_UNDERFLOW;
+    }
+    return fe;
+}
+
+static inline unsigned int
+hw_flags_read(void)
+{
+    uint64_t status;
+    __asm__ __volatile__("mrs %0, fpsr" : "=r"(status));
+    return (unsigned int)(status & 0x0fU);
+}
+#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+/* x86-64 MXCSR sticky bits: IE(0)=INVALID, ZE(2)=DIVBYZERO, OE(3)=OVERFLOW, UE(4)=UNDERFLOW; all sticky = 0x3f. */
+#define MXCSR_REPORTED 0x1dU
+#define MXCSR_STICKY 0x3fU
+
+static inline void
+hw_flags_clear(void)
+{
+    unsigned int mxcsr;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
+    mxcsr &= ~MXCSR_STICKY;
+    __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr));
+}
+
+static inline unsigned int
+hw_flags_mask(int fe_mask)
+{
+    unsigned int hw = 0;
+    if (fe_mask & FE_INVALID) {
+        hw |= 0x01U;
+    }
+    if (fe_mask & FE_DIVBYZERO) {
+        hw |= 0x04U;
+    }
+    if (fe_mask & FE_OVERFLOW) {
+        hw |= 0x08U;
+    }
+    if (fe_mask & FE_UNDERFLOW) {
+        hw |= 0x10U;
+    }
+    return hw;
+}
+
+static inline int
+hw_flags_to_fe(unsigned int hw)
+{
+    int fe = 0;
+    if (hw & 0x01U) {
+        fe |= FE_INVALID;
+    }
+    if (hw & 0x04U) {
+        fe |= FE_DIVBYZERO;
+    }
+    if (hw & 0x08U) {
+        fe |= FE_OVERFLOW;
+    }
+    if (hw & 0x10U) {
+        fe |= FE_UNDERFLOW;
+    }
+    return fe;
+}
+
+static inline unsigned int
+hw_flags_read(void)
+{
+    unsigned int mxcsr;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
+    return mxcsr & MXCSR_REPORTED;
+}
+#else
+static inline void
+hw_flags_clear(void)
+{
+    feclearexcept(FE_ALL_EXCEPT);
+}
+
+static inline unsigned int
+hw_flags_mask(int fe_mask)
+{
+    return (unsigned int)(fe_mask & REPORTED);
+}
+
+static inline int
+hw_flags_to_fe(unsigned int hw)
+{
+    return (int)(hw & REPORTED);
+}
+
+static inline unsigned int
+hw_flags_read(void)
+{
+    return (unsigned int)fetestexcept(REPORTED);
+}
+#endif
+
+/* What a block-guarded in-place walk records when a watched FP flag fires before committing a block. */
+typedef struct {
+    int raised;                       /* Non-zero FE_* flags raised. */
+    int committed;                    /* 1 if at least one earlier block was committed into `out`. */
+    npy_intp index[MOST_DIMENSIONS];  /* First untouched element in `walk_order`, when `committed == 1`. */
+} fault_info;
+
+/* Converts a linear element offset within `shape[from_axis .. dimensions - 1]` to its multi-index. */
+static void
+linear_to_index(npy_intp linear, int from_axis, int dimensions, const npy_intp *shape, npy_intp *index)
+{
+    for (int axis = dimensions - 1; axis >= from_axis; axis--) {
+        index[axis] = linear % shape[axis];
+        linear /= shape[axis];
+    }
+}
+
+/* Builds the Python return value for `fused_program`: a plain int of FE_* flags when complete or when nothing was
+ * committed yet, or `(flags, order_tuple, index_tuple)` when a guarded walk stopped after committing earlier blocks. */
+static PyObject *
+program_result(const fault_info *fault, int dimensions, const int *order)
+{
+    if (fault->raised) {
+        hw_flags_clear();
+    }
+    if (!fault->committed) {
+        return PyLong_FromLong(fault->raised);
+    }
+    PyObject *ord = PyTuple_New(dimensions);
+    PyObject *idx = PyTuple_New(dimensions);
+    if (ord == NULL || idx == NULL) {
+        Py_XDECREF(ord);
+        Py_XDECREF(idx);
+        return NULL;
+    }
+    for (int axis = 0; axis < dimensions; axis++) {
+        PyObject *a = PyLong_FromLong(order[axis]);
+        PyObject *p = PyLong_FromSsize_t(fault->index[axis]);
+        if (a == NULL || p == NULL) {
+            Py_XDECREF(a);
+            Py_XDECREF(p);
+            Py_DECREF(ord);
+            Py_DECREF(idx);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(ord, axis, a);
+        PyTuple_SET_ITEM(idx, axis, p);
+    }
+    return Py_BuildValue("(iNN)", fault->raised, ord, idx);
+}
+
 typedef void (*elementwise_kernel)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
                                    double, double, double, double, double, double, double, double);
 typedef double (*reduction_kernel)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
@@ -286,6 +477,34 @@ joins(const operand *read, int vector, int axis, npy_intp run)
     return read->strides[axis] == (vector ? run * ELEMENT : 0);
 }
 
+/* Returns 1 when two strided arrays of at least two dimensions share a row pitch and occupy strictly disjoint
+ * column ranges within every row (e.g. `particles[:, :2]` and `particles[:, 2:]`), so they share zero bytes. */
+static int
+disjoint_columns(const operand *first, const operand *second, int dimensions, const npy_intp *shape)
+{
+    if (dimensions < 2) {
+        return 0;
+    }
+    int last = dimensions - 1, along = dimensions - 2;
+    npy_intp pitch = first->strides[along];
+    npy_intp row_bytes = shape[last] * ELEMENT;
+    if (first->strides[last] != ELEMENT || second->strides[last] != ELEMENT
+        || pitch <= 0 || second->strides[along] != pitch || row_bytes * 2 > pitch) {
+        return 0;
+    }
+    for (int axis = 0; axis < along; axis++) {
+        if (first->strides[axis] % pitch != 0 || second->strides[axis] % pitch != 0) {
+            return 0;
+        }
+    }
+    npy_intp diff = (npy_intp)(second->data - first->data);
+    npy_intp rem = diff % pitch;
+    if (rem < 0) {
+        rem += pitch;
+    }
+    return rem >= row_bytes && rem + row_bytes <= pitch;
+}
+
 /* The first and the last byte an operand's walk touches, for an operand `read_operand` took: its strides are
  * positive or zero, so the walk starts at `data` and ends at the last element of the last step. */
 static void
@@ -410,7 +629,7 @@ fused_elementwise(PyObject *module, PyObject *const *args, Py_ssize_t count)
     npy_intp whole = in_place ? run - run % BLOCK : run;
     npy_intp lengths[2] = {whole, run - whole};
     npy_intp position[MOST_DIMENSIONS] = {0};
-    feclearexcept(FE_ALL_EXCEPT);
+    hw_flags_clear();
     for (;;) {
         for (int place = 0; place < scalars; place++) {
             floats[place] = numbers[place].is_array ? *(const double *)numbers[place].data : numbers[place].number;
@@ -452,9 +671,9 @@ fused_elementwise(PyObject *module, PyObject *const *args, Py_ssize_t count)
             break;
         }
     }
-    int raised = fetestexcept(REPORTED);
+    int raised = hw_flags_to_fe(hw_flags_read());
     if (raised) {
-        feclearexcept(FE_ALL_EXCEPT); /* So that nothing that runs next finds them and takes them for its own. */
+        hw_flags_clear(); /* So that nothing that runs next finds them and takes them for its own. */
     }
     return PyLong_FromLong(raised);
 }
@@ -575,13 +794,13 @@ fused_reduce(PyObject *module, PyObject *const *args, Py_ssize_t count)
     }
     integers[vectors] = (uintptr_t)PyArray_SIZE(first);
     reduction_kernel call = (reduction_kernel)kernel->function;
-    feclearexcept(FE_ALL_EXCEPT);
+    hw_flags_clear();
     double value = call(integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6],
                         integers[7], floats[0], floats[1], floats[2], floats[3], floats[4], floats[5], floats[6],
                         floats[7]);
-    int raised = fetestexcept(REPORTED);
+    int raised = hw_flags_to_fe(hw_flags_read());
     if (raised) {
-        feclearexcept(FE_ALL_EXCEPT);
+        hw_flags_clear();
     }
     return Py_BuildValue("(di)", value, raised);
 }
@@ -732,7 +951,8 @@ joined_from(operand **arrays, int count, int dimensions, const npy_intp *shape)
  * Returns 1 when the program was made, 0 when it was not and nothing was done, or -1 with an error set. */
 static int
 program_flat(const program_step *steps, Py_ssize_t step_count, operand *reads, int arrays, const double *floats,
-             int dimensions, const npy_intp *shape, npy_intp block, int buffers, int in_place)
+             int dimensions, const npy_intp *shape, npy_intp block, int buffers, int in_place,
+             unsigned int guarded_hw, fault_info *fault)
 {
     operand *target = &reads[arrays];
     int last = dimensions - 1;
@@ -868,6 +1088,17 @@ program_flat(const program_step *steps, Py_ssize_t step_count, operand *reads, i
                 integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6], integers[7],
                 values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7]);
         }
+        if (guarded_hw) {
+            unsigned int hw = hw_flags_read();
+            if (hw & guarded_hw) {
+                fault->raised = hw_flags_to_fe(hw);
+                if (start > 0) {
+                    fault->committed = 1;
+                    linear_to_index(start, 0, dimensions, shape, fault->index);
+                }
+                return 1;
+            }
+        }
         while (scattered && !writing.done && writing.start < start + length) {
             npy_intp from = writing.start > start ? writing.start : start;
             npy_intp upto = writing.start + width_out < start + length ? writing.start + width_out : start + length;
@@ -931,7 +1162,8 @@ program_flat(const program_step *steps, Py_ssize_t step_count, operand *reads, i
  * Returns 1 when the program was made this way, 0 when it does not apply and nothing was done, -1 with an error. */
 static int
 program_spanned(const program_step *steps, Py_ssize_t step_count, operand *reads, int arrays, operand *numbers,
-                int numbers_given, int dimensions, const npy_intp *shape, npy_intp block, int buffers)
+                int numbers_given, int dimensions, const npy_intp *shape, npy_intp block, int buffers,
+                unsigned int guarded_hw, fault_info *fault)
 {
     /* The longest row that may have more than `MOST_BETWEEN` between it and the next. */
     int slight = step_count == 1 && steps[0].kernel->vectors + steps[0].kernel->scalars < FEWEST_READ;
@@ -1022,6 +1254,7 @@ program_spanned(const program_step *steps, Py_ssize_t step_count, operand *reads
     npy_intp position[MOST_DIMENSIONS] = {0};
     double floats[MOST_OPERANDS];
     const char *copied[MOST_OPERANDS] = {NULL}; /* Where each repeating array was when its tile was filled. */
+    int committed_any = 0;
     for (;;) {
         for (int place = 0; place < numbers_given; place++) {
             floats[place] = numbers[place].is_array ? *(const double *)numbers[place].data : numbers[place].number;
@@ -1077,9 +1310,29 @@ program_spanned(const program_step *steps, Py_ssize_t step_count, operand *reads
                     integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6], integers[7],
                     values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7]);
             }
+            if (guarded_hw) {
+                unsigned int hw = hw_flags_read();
+                if (hw & guarded_hw) {
+                    fault->raised = hw_flags_to_fe(hw);
+                    if (committed_any) {
+                        fault->committed = 1;
+                        for (int a = 0; a < first; a++) {
+                            fault->index[a] = position[a];
+                        }
+                        for (int a = first; a < last; a++) {
+                            fault->index[a] = row[a];
+                        }
+                        fault->index[last] = row_at < start ? start - row_at : 0;
+                    }
+                    return 1;
+                }
+            }
             while (rows_left && row_at < start + length) {
                 npy_intp from = row_at > start ? row_at : start;
                 npy_intp upto = row_at + width < start + length ? row_at + width : start + length;
+                if (upto > from) {
+                    committed_any = 1;
+                }
                 if (out_step == ELEMENT && upto - from < SHORTEST_ROW) {
                     /* A few elements: a loop here, which a call to `memcpy` for each row would cost more than. */
                     double *to = (double *)(row_out + (from - row_at) * ELEMENT);
@@ -1209,7 +1462,7 @@ rows_made(const row_kernel *made, const char *pa, const char *pb, const char *px
  * `rows_made`, and the ones outside that are stepped here. Returns 0. */
 static int
 program_rows(const row_kernel *made, const program_step *step, operand *reads, int arrays, int numbers_given, int dimensions,
-             const npy_intp *shape)
+             const npy_intp *shape, npy_intp block, unsigned int guarded_hw, fault_info *fault)
 {
     operand *target = &reads[arrays], *numbers = &reads[arrays + 1];
     const operand *first = &reads[step->reads[0]];
@@ -1234,12 +1487,51 @@ program_rows(const row_kernel *made, const program_step *step, operand *reads, i
     }
     made = &as_made;
     double same = number != NULL && !number->is_array ? number->number : 0.0;
+    npy_intp width = shape[last], rows = shape[along];
+    npy_intp batch_rows = guarded_hw ? (block / width > 0 ? block / width : 1) : 0;
+    double *tmp = guarded_hw ? scratch_get((size_t)batch_rows * (size_t)width) : NULL;
+    if (guarded_hw && tmp == NULL) {
+        return -1;
+    }
+    int committed_any = 0;
     npy_intp position[MOST_DIMENSIONS] = {0};
     for (;;) {
         const char *px = number != NULL && number->is_array ? number->data : (const char *)&same;
         npy_intp sx = number != NULL && number->is_array ? number->strides[along] : 0;
-        rows_made(made, first->data, second->data, px, target->data, shape[along], shape[last], first->strides[along],
-                  second->strides[along], sx, target->strides[along]);
+        if (!guarded_hw) {
+            rows_made(made, first->data, second->data, px, target->data, rows, width, first->strides[along],
+                      second->strides[along], sx, target->strides[along]);
+        } else {
+            for (npy_intp r = 0; r < rows; r += batch_rows) {
+                npy_intp take = rows - r < batch_rows ? rows - r : batch_rows;
+                rows_made(made, first->data + r * first->strides[along], second->data + r * second->strides[along],
+                          px + r * sx, (char *)tmp, take, width, first->strides[along], second->strides[along], sx,
+                          width * ELEMENT);
+                unsigned int hw = hw_flags_read();
+                if (hw & guarded_hw) {
+                    fault->raised = hw_flags_to_fe(hw);
+                    if (committed_any) {
+                        fault->committed = 1;
+                        for (int a = 0; a < along; a++) {
+                            fault->index[a] = position[a];
+                        }
+                        fault->index[along] = r;
+                        fault->index[last] = 0;
+                    }
+                    return 0;
+                }
+                char *po = target->data + r * target->strides[along];
+                npy_intp so = target->strides[along];
+                for (npy_intp row = 0; row < take; row++) {
+                    double *dst = (double *)(po + row * so);
+                    const double *src = tmp + row * width;
+                    for (npy_intp each = 0; each < width; each++) {
+                        dst[each] = src[each];
+                    }
+                }
+                committed_any = 1;
+            }
+        }
         int axis = along - 1;
         for (; axis >= 0; axis--) {
             if (++position[axis] < shape[axis]) {
@@ -1462,7 +1754,7 @@ program_runs(const program_step *steps, Py_ssize_t step_count, operand *reads, i
     return 0;
 }
 
-/* program(steps, arrays, operands, out, block) -> flags, or DECLINED.
+/* program(steps, arrays, operands, out, block[, watched]) -> flags, or DECLINED, or (flags, order, index).
  *
  * An expression computed block by block. Every operation of it is a step, a
  * kernel call; a step reads the expression's operands or what earlier steps
@@ -1471,6 +1763,14 @@ program_runs(const program_step *steps, Py_ssize_t step_count, operand *reads, i
  * next, so what passes from step to step never leaves the cache: only the
  * operands are read from memory and only the result written to it, however
  * many operations lie between.
+ *
+ * When `out` aliases an input operand (`in_place == 1`) and `watched` is
+ * non-zero, each block's final step writes into an L1 scratch buffer, checks
+ * the watched hardware FP flags inline before committing that block to `out`,
+ * and stops on the first faulting block. If nothing has been committed yet it
+ * returns the plain integer flags; otherwise it returns `(flags, order, index)`
+ * giving the first untouched multi-index in `order` so the caller can replay
+ * only the untouched suffix through NumPy.
  *
  * Args:
  *   steps: A tuple of steps, each a tuple of whole numbers: the kernel's place in the table, where the result
@@ -1483,13 +1783,18 @@ program_runs(const program_step *steps, Py_ssize_t step_count, operand *reads, i
  *   out: A writable float64 array of the expression's shape. It is filled. It may be one of the operands
  *       exactly, as for `elementwise`, and is declined where it overlaps one otherwise.
  *   block: The elements of a block: a multiple of eight.
+ *   watched: Optional FE_* bitmask of exceptions to guard per block when `out` aliases an input. Default 0.
  */
 static PyObject *
 fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
 {
-    if (count != 5 || !PyTuple_CheckExact(args[0]) || !PyLong_CheckExact(args[1]) || !PyTuple_CheckExact(args[2])
-        || !PyArray_CheckExact(args[3]) || !PyLong_CheckExact(args[4])) {
-        PyErr_SetString(PyExc_TypeError, "program(steps, arrays, operands, out, block)");
+    if ((count != 5 && count != 6) || !PyTuple_CheckExact(args[0]) || !PyLong_CheckExact(args[1]) || !PyTuple_CheckExact(args[2])
+        || !PyArray_CheckExact(args[3]) || !PyLong_CheckExact(args[4]) || (count == 6 && !PyLong_CheckExact(args[5]))) {
+        PyErr_SetString(PyExc_TypeError, "program(steps, arrays, operands, out, block[, watched])");
+        return NULL;
+    }
+    long watched = count == 6 ? PyLong_AsLong(args[5]) : 0;
+    if (watched == -1 && PyErr_Occurred()) {
         return NULL;
     }
     Py_ssize_t step_count = PyTuple_GET_SIZE(args[0]);
@@ -1583,7 +1888,7 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
             }
             const char *low, *high;
             extent(read, dimensions, shape, &low, &high);
-            if (low >= out_high || out_low >= high) {
+            if (low >= out_high || out_low >= high || disjoint_columns(target, read, dimensions, shape)) {
                 continue;
             }
             if (place > arrays || read->data != target->data
@@ -1658,15 +1963,19 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
         }
         by_rows = by_rows && values < steps[0].kernel->vectors;
     }
+    unsigned int guarded_hw = (in_place && watched) ? hw_flags_mask((int)watched) : 0;
+    fault_info fault = {0, 0, {0}};
     if (by_rows) {
         /* One operation of arithmetic on rows of a few elements: the module's own loop; see `program_rows`. */
-        feclearexcept(FE_ALL_EXCEPT);
-        program_rows(row_kernel_of(steps[0].kernel), &steps[0], reads, (int)arrays, numbers_given, dimensions, shape);
-        int flags = fetestexcept(REPORTED);
-        if (flags) {
-            feclearexcept(FE_ALL_EXCEPT);
+        hw_flags_clear();
+        if (program_rows(row_kernel_of(steps[0].kernel), &steps[0], reads, (int)arrays, numbers_given, dimensions, shape,
+                         block, guarded_hw, &fault) < 0) {
+            return NULL;
         }
-        return PyLong_FromLong(flags);
+        if (!fault.raised) {
+            fault.raised = hw_flags_to_fe(hw_flags_read());
+        }
+        return program_result(&fault, dimensions, order);
     }
     int by_stored = step_count == 1 && target->stepped && !in_place && dimensions > 1 && outer == dimensions - 1
                     && run < SHORTEST_RUN && strcmp(steps[0].kernel->name, STORED_KERNEL) == 0;
@@ -1676,28 +1985,25 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
     if (by_stored) {
         /* A product of three arrays into short rows of a result that steps: the module's own loop; see
          * `program_stored`. */
-        feclearexcept(FE_ALL_EXCEPT);
+        hw_flags_clear();
         program_stored(&steps[0], reads, (int)arrays, numbers_given, dimensions, shape);
-        int flags = fetestexcept(REPORTED);
-        if (flags) {
-            feclearexcept(FE_ALL_EXCEPT);
-        }
-        return PyLong_FromLong(flags);
+        fault.raised = hw_flags_to_fe(hw_flags_read());
+        return program_result(&fault, dimensions, order);
     }
     if (!stepped && run < SHORTEST_RUN) {
         /* Rows too short to be worth a call each. Where they lie at one pitch in every array they are walked
          * straight through, the elements between them included: see `program_spanned`. */
-        feclearexcept(FE_ALL_EXCEPT);
-        int spanned = program_spanned(steps, step_count, reads, (int)arrays, numbers, numbers_given, dimensions, shape, block, buffers);
+        hw_flags_clear();
+        int spanned = program_spanned(steps, step_count, reads, (int)arrays, numbers, numbers_given, dimensions, shape, block, buffers,
+                                      guarded_hw, &fault);
         if (spanned < 0) {
             return NULL;
         }
         if (spanned) {
-            int flags = fetestexcept(REPORTED);
-            if (flags) {
-                feclearexcept(FE_ALL_EXCEPT);
+            if (!fault.raised) {
+                fault.raised = hw_flags_to_fe(hw_flags_read());
             }
-            return PyLong_FromLong(flags);
+            return program_result(&fault, dimensions, order);
         }
     }
     int slight = step_count == 1 && outer > 0 && steps[0].kernel->vectors + steps[0].kernel->scalars < FEWEST_READ;
@@ -1726,23 +2032,24 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
         for (int place = 0; place < numbers_given; place++) {
             constants[place] = numbers[place].is_array ? *(const double *)numbers[place].data : numbers[place].number;
         }
-        feclearexcept(FE_ALL_EXCEPT);
-        int made = program_flat(steps, step_count, reads, (int)arrays, constants, dimensions, shape, block, buffers, in_place);
+        hw_flags_clear();
+        int made = program_flat(steps, step_count, reads, (int)arrays, constants, dimensions, shape, block, buffers, in_place,
+                                guarded_hw, &fault);
         if (made < 0) {
             return NULL;
         }
         if (!made) {
             return PyLong_FromLong(DECLINED);
         }
-        int flags = fetestexcept(REPORTED);
-        if (flags) {
-            feclearexcept(FE_ALL_EXCEPT);
+        if (!fault.raised) {
+            fault.raised = hw_flags_to_fe(hw_flags_read());
         }
-        return PyLong_FromLong(flags);
+        return program_result(&fault, dimensions, order);
     }
-    if (block > run || (step_count == 1 && !longest)) {
-        /* No buffer longer than a run, rounded up to whole steps. And a program of one step has nothing to keep
-         * in the cache between steps: it is one call for the whole run, as a kernel is called by itself. */
+    if (block > run || (step_count == 1 && !longest && !guarded_hw)) {
+        /* No buffer longer than a run, rounded up to whole steps. And an unguarded program of one step has nothing
+         * to keep in the cache between steps: it is one call for the whole run, as a kernel is called by itself.
+         * A guarded in-place program stays L1-blocked so its scratch result buffer stays in L1 cache. */
         block = run + (BLOCK - run % BLOCK) % BLOCK;
     }
     if (longest) {
@@ -1750,21 +2057,24 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
          * last lengths, so each divides the longest. */
         block = block > longest ? block - block % longest : longest;
     }
-    /* The buffers of the steps, then one for each array that repeats, each a block long. */
+    /* The buffers of the steps, then the guarded result scratch (if needed), then one for each array that repeats. */
     int repeating[MOST_OPERANDS];
     int repeated = 0;
     for (int place = 0; place < arrays; place++) {
         repeating[place] = period[place] ? repeated++ : -1;
     }
-    double *memory = buffers + repeated ? scratch_get((size_t)(buffers + repeated) * (size_t)block) : NULL;
-    if (buffers + repeated && memory == NULL) {
+    int need_result = guarded_hw != 0;
+    double *memory = (buffers + need_result + repeated)
+        ? scratch_get((size_t)(buffers + need_result + repeated) * (size_t)block) : NULL;
+    if ((buffers + need_result + repeated) && memory == NULL) {
         return NULL;
     }
-    double *copies = memory + (size_t)buffers * (size_t)block;
+    double *result = memory + (size_t)buffers * (size_t)block;
+    double *copies = memory + (size_t)(buffers + need_result) * (size_t)block;
     double floats[MOST_OPERANDS];
     const char *copied[MOST_OPERANDS] = {NULL}; /* Where each repeating array was when its buffer was filled. */
     npy_intp position[MOST_DIMENSIONS] = {0};
-    feclearexcept(FE_ALL_EXCEPT);
+    hw_flags_clear();
     if (!in_place && block >= run && outer > 0) {
         /* Every run is one block, and there is more than one: the lean walk. */
         int walked = program_runs(steps, step_count, reads, (int)arrays, numbers_given, period, repeating, memory, copies,
@@ -1772,12 +2082,10 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
         if (walked < 0) {
             return NULL;
         }
-        int flags = fetestexcept(REPORTED);
-        if (flags) {
-            feclearexcept(FE_ALL_EXCEPT);
-        }
-        return PyLong_FromLong(flags);
+        fault.raised = hw_flags_to_fe(hw_flags_read());
+        return program_result(&fault, dimensions, order);
     }
+    int committed_any = 0;
     for (;;) {
         for (int place = 0; place < numbers_given; place++) {
             floats[place] = numbers[place].is_array ? *(const double *)numbers[place].data : numbers[place].number;
@@ -1796,17 +2104,9 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
                 copied[place] = reads[place].data;
             }
         }
-        for (npy_intp start = 0; start < run; start += block) {
-            npy_intp length = run - start < block ? run - start : block;
-            /* With the result written where an operand is, a block that is no multiple of eight is made as its
-             * whole steps and then the elements left over, each a pass of every step; see `elementwise`. */
-            npy_intp whole = in_place ? length - length % BLOCK : length;
-            npy_intp lengths[2] = {whole, length - whole};
-            npy_intp done = start;
-            for (int part = 0; part < 2; part++) {
-                if (lengths[part] == 0) {
-                    continue;
-                }
+        if (guarded_hw) {
+            for (npy_intp start = 0; start < run; start += block) {
+                npy_intp length = run - start < block ? run - start : block;
                 for (Py_ssize_t each = 0; each < step_count; each++) {
                     const program_step *step = &steps[each];
                     int vectors = step->kernel->vectors, scalars = step->kernel->scalars;
@@ -1817,15 +2117,15 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
                         if (from >= MOST_OPERANDS) {
                             integers[place] = (uintptr_t)(memory + (size_t)(from - MOST_OPERANDS) * (size_t)block);
                         } else if (period[from]) {
-                            /* A block starts where every stretch starts, so the copy is read from its own start. */
-                            integers[place] = (uintptr_t)(copies + (size_t)repeating[from] * (size_t)block + (done - start));
+                            integers[place] = (uintptr_t)(copies + (size_t)repeating[from] * (size_t)block);
                         } else {
-                            integers[place] = (uintptr_t)(reads[from].data + done * ELEMENT);
+                            integers[place] = (uintptr_t)(reads[from].data + start * ELEMENT);
                         }
                     }
-                    integers[vectors] = step->writes == RESULT ? (uintptr_t)(target->data + done * ELEMENT)
-                                                               : (uintptr_t)(memory + (size_t)(step->writes - MOST_OPERANDS) * (size_t)block);
-                    integers[vectors + 1] = (uintptr_t)lengths[part];
+                    integers[vectors] = step->writes == RESULT
+                        ? (uintptr_t)result
+                        : (uintptr_t)(memory + (size_t)(step->writes - MOST_OPERANDS) * (size_t)block);
+                    integers[vectors + 1] = (uintptr_t)length;
                     for (int place = 0; place < scalars; place++) {
                         values[place] = floats[step->numbers[place]];
                     }
@@ -1833,7 +2133,61 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
                         integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6], integers[7],
                         values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7]);
                 }
-                done += lengths[part];
+                unsigned int hw = hw_flags_read();
+                if (hw & guarded_hw) {
+                    fault.raised = hw_flags_to_fe(hw);
+                    if (committed_any) {
+                        fault.committed = 1;
+                        for (int a = 0; a < outer; a++) {
+                            fault.index[a] = position[a];
+                        }
+                        linear_to_index(start, outer, dimensions, shape, fault.index);
+                    }
+                    return program_result(&fault, dimensions, order);
+                }
+                memcpy(target->data + start * ELEMENT, result, (size_t)length * sizeof(double));
+                committed_any = 1;
+            }
+        } else {
+            for (npy_intp start = 0; start < run; start += block) {
+                npy_intp length = run - start < block ? run - start : block;
+                /* With the result written where an operand is, a block that is no multiple of eight is made as its
+                 * whole steps and then the elements left over, each a pass of every step; see `elementwise`. */
+                npy_intp whole = in_place ? length - length % BLOCK : length;
+                npy_intp lengths[2] = {whole, length - whole};
+                npy_intp done = start;
+                for (int part = 0; part < 2; part++) {
+                    if (lengths[part] == 0) {
+                        continue;
+                    }
+                    for (Py_ssize_t each = 0; each < step_count; each++) {
+                        const program_step *step = &steps[each];
+                        int vectors = step->kernel->vectors, scalars = step->kernel->scalars;
+                        uintptr_t integers[MOST_INTEGERS] = {0};
+                        double values[MOST_NUMBERS] = {0};
+                        for (int place = 0; place < vectors; place++) {
+                            int from = step->reads[place];
+                            if (from >= MOST_OPERANDS) {
+                                integers[place] = (uintptr_t)(memory + (size_t)(from - MOST_OPERANDS) * (size_t)block);
+                            } else if (period[from]) {
+                                /* A block starts where every stretch starts, so the copy is read from its own start. */
+                                integers[place] = (uintptr_t)(copies + (size_t)repeating[from] * (size_t)block + (done - start));
+                            } else {
+                                integers[place] = (uintptr_t)(reads[from].data + done * ELEMENT);
+                            }
+                        }
+                        integers[vectors] = step->writes == RESULT ? (uintptr_t)(target->data + done * ELEMENT)
+                                                                   : (uintptr_t)(memory + (size_t)(step->writes - MOST_OPERANDS) * (size_t)block);
+                        integers[vectors + 1] = (uintptr_t)lengths[part];
+                        for (int place = 0; place < scalars; place++) {
+                            values[place] = floats[step->numbers[place]];
+                        }
+                        ((elementwise_kernel)step->kernel->function)(
+                            integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6], integers[7],
+                            values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7]);
+                    }
+                    done += lengths[part];
+                }
             }
         }
         /* Step the outer dimensions as an odometer: the last one first, carrying into the one before. */
@@ -1858,11 +2212,8 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
             break;
         }
     }
-    int raised = fetestexcept(REPORTED);
-    if (raised) {
-        feclearexcept(FE_ALL_EXCEPT);
-    }
-    return PyLong_FromLong(raised);
+    fault.raised = hw_flags_to_fe(hw_flags_read());
+    return program_result(&fault, dimensions, order);
 }
 
 /* kernels() -> a tuple of (name, arrays, numbers, reduces), one per row of the table, in its order. */
@@ -2111,7 +2462,7 @@ fused_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count)
 #else
     int adjacent = sa[last] == sizeof(double) && (pb == NULL || sb[last] == sizeof(double));
 #endif
-    feclearexcept(FE_ALL_EXCEPT);
+    hw_flags_clear();
     for (;;) {
 #if defined(__aarch64__)
         if (adjacent) {
@@ -2201,9 +2552,9 @@ fused_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count)
             break;
         }
     }
-    int raised = fetestexcept(REPORTED);
+    int raised = hw_flags_to_fe(hw_flags_read());
     if (raised) {
-        feclearexcept(FE_ALL_EXCEPT);
+        hw_flags_clear();
     }
     return PyLong_FromLong(raised);
 }
@@ -2341,7 +2692,7 @@ fused_stacked_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count
     npy_intp rows = shape[1];
     int divide = divisor != 0;
     double by = divide ? (double)divisor : 1.0;
-    feclearexcept(FE_ALL_EXCEPT);
+    hw_flags_clear();
     for (npy_intp line = 0; line < shape[0]; line++) {
         if (adjacent) {
             sum_stacked_pairs(to, (const double *)columns[0], (const double *)columns[1], (const double *)pb, rows,
@@ -2371,9 +2722,9 @@ fused_stacked_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count
             columns[each] += lines[each];
         }
     }
-    int raised = fetestexcept(REPORTED);
+    int raised = hw_flags_to_fe(hw_flags_read());
     if (raised) {
-        feclearexcept(FE_ALL_EXCEPT);
+        hw_flags_clear();
     }
     return PyLong_FromLong(raised);
 }
@@ -2550,7 +2901,7 @@ fused_reduce_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
     w_off[w_top] = 0;
     w_len[w_top++] = total;
     npy_intp win_start = 0, win_end = 0;
-    feclearexcept(FE_ALL_EXCEPT);
+    hw_flags_clear();
     while (w_top > 0) {
         npy_intp off = w_off[--w_top];
         npy_intp len = w_len[w_top];
@@ -2602,9 +2953,9 @@ fused_reduce_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
         s_val[s_top++] = pairwise_leaf(result + (off - win_start), len);
     }
     double answer = 0.0 + s_val[0];
-    int raised = fetestexcept(REPORTED);
+    int raised = hw_flags_to_fe(hw_flags_read());
     if (raised) {
-        feclearexcept(FE_ALL_EXCEPT);
+        hw_flags_clear();
     }
     return Py_BuildValue("(di)", answer, raised);
 }
@@ -2617,7 +2968,7 @@ static PyMethodDef methods[] = {
     {"elementwise", (PyCFunction)(void (*)(void))fused_elementwise, METH_FASTCALL,
      "elementwise(kernel, operands, out) -> the exceptions raised, or DECLINED"},
     {"program", (PyCFunction)(void (*)(void))fused_program, METH_FASTCALL,
-     "program(steps, arrays, operands, out, block) -> the exceptions raised, or DECLINED"},
+     "program(steps, arrays, operands, out, block[, watched]) -> flags, DECLINED, or (flags, order, index)"},
     {"reduce_program", (PyCFunction)(void (*)(void))fused_reduce_program, METH_FASTCALL,
      "reduce_program(steps, arrays, operands, block) -> (value, the exceptions raised), or DECLINED"},
     {"reduce", (PyCFunction)(void (*)(void))fused_reduce, METH_FASTCALL,
