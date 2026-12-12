@@ -346,8 +346,9 @@ Every kernel whose spec has scalars draws them:
 | `nanmax`, `nanmin`, `nanmean` and `nanstd`, each `_rows_f64` and `_cols_f64` | A width (up to 4,096 for a kernel with one result per column, 2<sup>20</sup> otherwise) and a row step: rows that touch, rows with a gap of up to 1,000, rows that overlap (each element in at most 128 rows, which bounds the work of a call), or a step so long that one row fits. For `nanstd`, a `ddof` of either sign up to the size of a C int |
 | `nanstd_all_f64` | A `ddof` of either sign up to the size of a C int, all bottleneck takes |
 | `nanvar_f64` | A `ddof` of either sign up to 2<sup>32</sup>, all the binding takes |
+| the 49 fused kernels of the lazy layer (`prototypes/lazy/kernels/`) with scalars | Any float64 per number (`any_float(..., nan=True)`), with any NaN replaced by `DEFAULT_NAN` on the 48 specs whose domain is `one_nan` (`fuse_where_le_f64` takes any NaN directly) |
 
-The fused kernels of the lazy layer (`prototypes/lazy/kernels/`) have scalars too, and do not draw yet: their specs are written by `prototypes/lazy/make_kernel.py`, and that is a change of its own.
+The 49 fused kernels of the lazy layer (`prototypes/lazy/kernels/`) with scalars — 41 written by `prototypes/lazy/make_kernel.py` (via `prototypes/lazy/templates/kernel_spec.py.j2`) and 8 written by hand — all draw their numbers as well ([issue 425](https://github.com/sofeikov/hotkernels/issues/425)). All 49 pass `judge check` on ARM64; on x86-64, 48 pass and the 49th (`fuse_mul_s_mul_v_mul_abs_mul_s_v_add_mul_v_v_sub_s_v_f64`) still fails its pre-existing `scalars=nan_s1` reference check, documented in its `x86_64/attempts.md`.
 
 What it costs, on the Apple M1 Pro: four thin sweeps per kernel, each as large as a listed set's, and a few seconds. The times are those of `judge check --unlocked`, four kernels at a time, against `origin/main` without drawn sets, the drawn runs averaged over four seeds. Every one of the four runs passed on all 30 kernels.
 

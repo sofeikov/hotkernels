@@ -22,6 +22,9 @@ That is NumPy's `np.nan` on ARM64; on x86-64 it has the sign bit set as well.
 """
 import numpy as np
 
+{% if numbers %}
+from judge.draws import any_float
+{% endif %}
 from judge.spec import In, Kernel, Out{% if numbers %}, Scalar, ScalarSet{% endif %}, Size
 
 # The NaN this processor's invalid operations give: `np.nan`'s bits on ARM64, those with the sign bit set on x86-64.
@@ -80,6 +83,33 @@ def one_nan(x):
     y = x.copy()
     y[nan] = DEFAULT_NAN
     return y
+{% if numbers %}
+
+
+def draw_scalars(rng):
+    """Draw {{ "the number" if numbers|length == 1 else "each number" }} at random: any float64, a NaN as DEFAULT_NAN.
+
+    Args:
+        rng: The judge's NumPy random generator for this set.
+
+    Returns:
+{% if numbers|length == 1 %}
+        {"{{ numbers[0] }}": value}, exact in f64.
+{% else %}
+        A dict giving each of {{ numbers|join(", ") }} a float64 inside the domain.
+{% endif %}
+    """
+{% if numbers|length == 1 %}
+    value = any_float(rng, np.float64, nan=True)
+    return {"{{ numbers[0] }}": float(DEFAULT_NAN) if np.isnan(value) else value}
+{% else %}
+    drawn = {}
+    for name in ({{ numbers|map("tojson")|join(", ") }}):
+        value = any_float(rng, np.float64, nan=True)
+        drawn[name] = float(DEFAULT_NAN) if np.isnan(value) else value
+    return drawn
+{% endif %}
+{% endif %}
 
 
 KERNEL = Kernel(
@@ -98,5 +128,6 @@ KERNEL = Kernel(
     oracle=oracle,
 {% if numbers %}
     scalar_sets=SCALAR_SETS,
+    draw_scalars=draw_scalars,
 {% endif %}
 )
