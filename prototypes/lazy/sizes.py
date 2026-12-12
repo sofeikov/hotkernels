@@ -109,6 +109,49 @@ def length_of(size: Any) -> int | None:
     return graph.derived_length(size)
 
 
+def resolve_shape(shape: tuple[int, ...], known: dict[int, int], names: dict[str, int]) -> tuple[int, ...] | None:
+    """Substitute newly-known stand-in lengths into a pending node's shape.
+
+    Primary mask stand-ins and any derived stand-ins observed directly are
+    replaced from `known`; derived stand-ins whose formulas are still
+    remembered are evaluated via `shaperules.substitute` over `names`, and a
+    concrete integer result is cached in `known` for later nodes with the
+    same stand-in.
+
+    Args:
+        shape: A node's shape, containing at least one stand-in at or above `graph.UNKNOWN_FLOOR`.
+        known: Stand-in integer -> concrete length learned so far during one computation.
+            May gain entries for derived stand-ins whose formulas resolve here.
+        names: Mask stand-in name (such as `"k12"`) -> concrete length learned so far.
+
+    Returns:
+        The updated shape tuple when at least one axis resolved to a concrete integer,
+        or None when no axis changed.
+    """
+    changed = False
+    resolved: list[int] = []
+    for length in shape:
+        if length < graph.UNKNOWN_FLOOR:
+            resolved.append(length)
+            continue
+        direct = known.get(length)
+        if direct is not None:
+            resolved.append(direct)
+            changed = True
+            continue
+        if length >= graph.DERIVED_FLOOR and names:
+            formula = graph.formula_of(length)
+            if formula is not None:
+                value = shaperules.substitute(formula, names)
+                if type(value) is int and 0 <= value < graph.UNKNOWN_FLOOR:
+                    known[length] = value
+                    resolved.append(value)
+                    changed = True
+                    continue
+        resolved.append(length)
+    return tuple(resolved) if changed else None
+
+
 def _sizes(operand: Any) -> tuple:
     """Write an operand's shape as a shape of shaperules.
 

@@ -610,7 +610,7 @@ class _Remaining:
         self.planner, self.slopes = planner, slopes
         # The nodes of the computation at hand: their signature and largest operand, and those a program computes.
         self.known: dict[int, tuple[Signature, int]] = {}
-        self.grouped: set[int] = set()
+        self.grouped: Any = ()
         # By class: nanoseconds NumPy's calls took, and what the same loops take in the cache.
         self.ns: dict[str, int] = {}
         self.kept: dict[str, int] = {}
@@ -626,7 +626,7 @@ class _Remaining:
         """
         self._note(todo)
         plan = self.planner(todo)
-        self.grouped = set(plan.groups) if plan is not None else set()
+        self.grouped = plan.groups if plan is not None else ()
         return plan
 
     def _note(self, todo: list[Node]) -> None:
