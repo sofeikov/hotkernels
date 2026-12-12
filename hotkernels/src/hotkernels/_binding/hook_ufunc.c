@@ -472,14 +472,19 @@ static void elide_record_probe(void **fp0) {
     if (ret_hits != 1 || ret_off < scan_start) return;
 
     // Find the saved frame pointer of `PyNumber_*` (either preserved in `fp_op[0]`
-    // or pushed inside the NumPy frame(s) below `ret_off`).
+    // or pushed inside the NumPy frame(s) below `ret_off`). Stale stack slots
+    // may hold the same `%rbp` from an earlier iteration, so prefer `fp_op[0]`
+    // when valid, otherwise take the highest slot below `ret_off` (closest to
+    // the return address, where the prologue saves `%rbp`), and reject if two
+    // slots point to different frame pointers.
     int rbp_off = -1;
-    int rbp_hits = 0;
+    void **rbp_cand = NULL;
+    bool rbp_conflict = false;
     for (int roff = 0; roff < ret_off; roff += (int)sizeof(void *)) {
         if (roff == (int)sizeof(void *) || (inner_ret_off > 0 && roff == inner_ret_off)) continue;
         void **cand = *(void ***)((char *)fp_op + roff);
         if (!elide_valid_next_fp(fp_op, cand)) continue;
-        // Verify walking FP from `cand` matches every remaining frame up to `_PyEval_EvalFrameDefault`.
+        // Verify walking FP from `cand` matches every remaining frame up to the bytecode evaluator.
         void **cur = cand;
         bool chain_ok = true;
         for (int s = 1; s < n_suffix; s++) {
@@ -497,11 +502,18 @@ static void elide_record_probe(void **fp0) {
             }
         }
         if (chain_ok) {
-            rbp_off = roff;
-            rbp_hits++;
+            if (rbp_cand == NULL) {
+                rbp_cand = cand;
+                rbp_off = roff;
+            } else if (cand != rbp_cand) {
+                rbp_conflict = true;
+                break;
+            } else if (rbp_off != 0) {
+                rbp_off = roff;
+            }
         }
     }
-    if (rbp_hits != 1 || rbp_off < 0) return;
+    if (rbp_conflict || rbp_off < 0) return;
 
     const int grp = elide_find_or_add_group(&bt[bt_start], op_idx);
     elide_add_op(grp, bt[bt_start + op_idx], inner_ret_off, inner_ret_pc, ret_off, rbp_off,
