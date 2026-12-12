@@ -53,9 +53,11 @@ Try it from the repository's root with `uv run python`.
 
 ```bash
 uv run python -m prototypes.lazy.programs.pages --out lazy-graphs.html --show
+uv run python -m prototypes.lazy.programs.pages --program fusion --fuse --out lazy-fusion.html --show
+uv run python -m prototypes.lazy.programs.pages --program veros_eos --fuse --out veros-eos.html --show
 ```
 
-Runs the three example programs in one recorded block and opens the page of their graphs. The page loads its layout library from a CDN, so it needs a network connection. In your own code:
+Runs the three example programs in one recorded block (`--program examples`, default), the fusion debugging showcase (`--program fusion --fuse`), or any corpus/codebase/loop program by name (`--program <name> --fuse`) and opens the page of its graphs. With `fuse.enable()` active, the page shows fused kernel groups (`By fusion` and `By code`), eliminated L1 intermediates, given-up groups and their reasons, why unfused operations were left to NumPy, pending-graph previews, and counts of small-array operations that ran at once below `AT_ONCE_BELOW`. The page loads its layout library from a CDN, so it needs a network connection. In your own code:
 
 ```python
 from prototypes.lazy import get_lazy, record_graphs

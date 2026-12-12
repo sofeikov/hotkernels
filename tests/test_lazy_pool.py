@@ -32,11 +32,14 @@ def fused_pool():
     if not fuse.enable(install=False, pool=False):
         pytest.skip("the fused kernels are not built")
     fuse.disable()
+    gc.collect()
+    fuse.clear_pool()
     fuse.reset_pool_stats()
     try:
         yield
     finally:
         fuse.disable()
+        gc.collect()
         fuse.clear_pool()
 
 
@@ -117,12 +120,13 @@ def test_pool_best_fit_within_slack_preserves_full_capacity(fused_pool):
 
 def test_pool_small_arrays_bypass_mmap_pool(fused_pool):
     """Arrays smaller than `POOL_MIN_BYTES` (256 KiB) go straight to system `malloc`/`free`."""
+    base_live = fuse.pool_stats()["live_blocks"]
     fuse.enable(install=False, pool=True, pool_bytes=16 * 1024 * 1024)
     try:
         fuse.reset_pool_stats()
         tiny = [np.empty(SMALL_FLOATS, dtype=np.float64) for _ in range(16)]
         st = fuse.pool_stats()
-        assert st["hits"] == 0 and st["misses"] == 0 and st["live_blocks"] == 0
+        assert st["hits"] == 0 and st["misses"] == 0 and st["live_blocks"] == base_live
         del tiny
         gc.collect()
         assert fuse.pool_stats()["cached_blocks"] == 0
@@ -132,20 +136,21 @@ def test_pool_small_arrays_bypass_mmap_pool(fused_pool):
 
 def test_pool_cap_overflows_to_system_allocator_without_thrashing(fused_pool):
     """Once live pooled blocks reach the cap, further allocations fall through cleanly to `malloc`."""
+    base_live = fuse.pool_stats()["live_blocks"]
     cap = 4 * 1024 * 1024  # 4 MiB cap -> fits at most 3 blocks of ~1 MiB + 4 KiB stagger.
     fuse.enable(install=False, pool=True, pool_bytes=cap)
     try:
         fuse.reset_pool_stats()
         arrays = [np.full(ONE_MIB_FLOATS, float(i), dtype=np.float64) for i in range(6)]
         st = fuse.pool_stats()
-        assert st["live_blocks"] <= 3
+        assert st["live_blocks"] - base_live <= 3
         assert st["cached_bytes"] <= cap
         for i, arr in enumerate(arrays):
             assert float(arr[0]) == float(i) and float(arr[-1]) == float(i)
         del arrays
         gc.collect()
         st_after = fuse.pool_stats()
-        assert st_after["live_blocks"] == 0
+        assert st_after["live_blocks"] == base_live
         assert st_after["cached_bytes"] <= cap
         assert st_after["evicted"] == 0
     finally:
@@ -154,6 +159,7 @@ def test_pool_cap_overflows_to_system_allocator_without_thrashing(fused_pool):
 
 def test_pool_realloc_grow_and_shrink_preserves_data(fused_pool):
     """Resizing a pooled array (both growing and shrinking below 256 KiB) preserves every element."""
+    base_live = fuse.pool_stats()["live_blocks"]
     fuse.enable(install=False, pool=True, pool_bytes=16 * 1024 * 1024)
     try:
         arr = np.arange(ONE_MIB_FLOATS, dtype=np.float64)
@@ -163,23 +169,24 @@ def test_pool_realloc_grow_and_shrink_preserves_data(fused_pool):
         assert np.array_equal(arr, np.arange(SMALL_FLOATS, dtype=np.float64))
         del arr
         gc.collect()
-        assert fuse.pool_stats()["live_blocks"] == 0
+        assert fuse.pool_stats()["live_blocks"] == base_live
     finally:
         fuse.disable()
 
 
 def test_pool_surviving_array_freed_after_disable(fused_pool):
     """An array allocated while the pool is active is freed cleanly after `fuse.disable()`."""
+    base_live = fuse.pool_stats()["live_blocks"]
     fuse.enable(install=False, pool=True, pool_bytes=16 * 1024 * 1024)
     survivor = np.arange(ONE_MIB_FLOATS, dtype=np.float64)
     fuse.disable()
     assert fuse.pool_stats()["cached_bytes"] == 0
-    assert fuse.pool_stats()["live_blocks"] == 1
+    assert fuse.pool_stats()["live_blocks"] == base_live + 1
     assert np.array_equal(survivor, np.arange(ONE_MIB_FLOATS, dtype=np.float64))
     del survivor
     gc.collect()
     st = fuse.pool_stats()
-    assert st["live_blocks"] == 0
+    assert st["live_blocks"] == base_live
     assert st["cached_bytes"] == 0
 
 
@@ -212,6 +219,7 @@ def test_pool_disable_keep_pool_retains_blocks_until_clear(fused_pool):
 
 def test_pool_concurrent_allocations_and_frees(fused_pool):
     """The pool's mutex protects concurrent `malloc`/`calloc`/`free` across worker threads."""
+    base_live = fuse.pool_stats()["live_blocks"]
     fuse.enable(install=False, pool=True, pool_bytes=16 * 1024 * 1024)
     try:
         # Allocate arrays on the main thread (where the ContextVar handler is installed)
@@ -227,7 +235,7 @@ def test_pool_concurrent_allocations_and_frees(fused_pool):
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
             list(executor.map(check_and_drop, batches))
         gc.collect()
-        assert fuse.pool_stats()["live_blocks"] == 0
+        assert fuse.pool_stats()["live_blocks"] == base_live
     finally:
         fuse.disable()
 

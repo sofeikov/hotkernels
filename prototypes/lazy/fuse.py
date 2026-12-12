@@ -45,6 +45,7 @@ import enum
 import operator
 import sys
 import time
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator
 
@@ -58,6 +59,39 @@ from .graph import Node
 FLOAT64 = np.dtype(np.float64)
 # The element type a comparison inside an expression has.
 BOOLEAN = np.dtype(np.bool_)
+
+# Statuses of a planned fused group, recorded for the graph page (issue 312).
+STATUS_PLANNED = "planned"
+STATUS_RAN = "ran"
+STATUS_REPLAYED = "replayed"
+STATUS_GIVEN_UP = "given_up"
+
+# Kinds of fused group, describing how the group executes.
+KIND_PROGRAM = "program"
+KIND_STORE = "store"
+KIND_REDUCTION = "reduction"
+KIND_ROW_SUM = "row_sum"
+KIND_STACKED_ROW_SUM = "stacked_row_sum"
+
+# Reasons a planned group was given up at runtime (or tail-replayed).
+REASON_LAYOUT = "array layout"
+REASON_EXCEPTION = "floating-point exception"
+REASON_COPIES = "too many copies"
+REASON_FLAGGED = "previously flagged"
+REASON_MISSING = "missing operand"
+
+# Memory and execution notes attached to groups that ran.
+DETAIL_IN_PLACE = "in place"
+DETAIL_LENT = "reused operand buffer"
+DETAIL_THROUGH = "via temporary"
+DETAIL_COPIED = "copied target"
+DETAIL_OTHERWISE = "fallback row-array program"
+DETAIL_REPLAYED = "tail replayed in NumPy"
+DETAIL_DIRECT_STORE = "direct ufunc store"
+
+# Planner-side explanations for operations left unfused.
+HINT_FLAGGED = "line previously raised a floating-point exception"
+HINT_PROGRAM_LIMIT = "exceeded fused program limits"
 
 class Op(enum.StrEnum):
     """An operation by the name a pattern gives it. A member is that name, its own in lower case, so the text of
@@ -2075,7 +2109,7 @@ class _Group:
     """
 
     __slots__ = ("kernel", "steps", "arrays", "names", "sources", "members", "watched", "hard", "can_raise",
-                 "non_temporal", "result", "target", "shape", "otherwise")
+                 "non_temporal", "result", "target", "shape", "otherwise", "status", "reason", "detail", "ran_names")
 
     def __init__(self, kernel: Kernel | None, steps: tuple, arrays: int, names: tuple[str, ...], sources: list,
                  members: list[Node], watched: int, result: str, target: ViewOf | None, shape: tuple[int, ...],
@@ -2106,6 +2140,20 @@ class _Group:
         # kernels' names, and where each thing it reads is among `sources`: no reference to a node or an array, since
         # one more would be taken for a reader of them (`_held`). None for nearly every group.
         self.otherwise: tuple | None = None
+        # Execution outcome recorded for graph inspection: plain strings only.
+        self.status: str = STATUS_PLANNED
+        self.reason: str = ""
+        self.detail: str = ""
+        self.ran_names: tuple[str, ...] | None = None
+
+    @property
+    def kind(self) -> str:
+        """What kind of fused group this is, for graph recording."""
+        if self.kernel is not None or self.result in REDUCTIONS:
+            return KIND_REDUCTION
+        if self.result == Result.STORE:
+            return KIND_STORE
+        return KIND_PROGRAM
 
     def operands(self) -> tuple | None:
         """Collect the values the kernel reads.
@@ -2446,6 +2494,7 @@ class _Group:
             if used_lent and raised != _fused.DECLINED and not (raised & self.watched):
                 lent.value = None
                 STATS.lent += 1
+                self.detail = DETAIL_LENT
             return raised, out
         old = write.args[0]
         if (self.result != Result.STORE and type(old) is Node and old.operation is not None and old.failure is None
@@ -2462,6 +2511,7 @@ class _Group:
             if used_lent and raised != _fused.DECLINED and not (raised & self.watched):
                 lent.value = None
                 STATS.lent += 1
+                self.detail = DETAIL_LENT
             return raised, out
         if type(old) is not Node or old.operation is not None or old.failure is not None:
             return _fused.DECLINED, None
@@ -2513,8 +2563,10 @@ class _Group:
         if kept and through:
             if how == Overwrite.THROUGH:
                 value, part = memory, self.target.of(memory)
+                self.detail = DETAIL_THROUGH
             else:
                 value, part = _copy_for(self.target, memory)
+                self.detail = DETAIL_COPIED
                 if part.size != value.size:
                     evaluate.WRITES["copied"] += 1
             assign_rows(part, out)
@@ -2522,6 +2574,10 @@ class _Group:
             # The old node's memory is this node's now.
             old.value = None
             evaluate.WRITES["in_place"] += 1
+            if not self.detail:
+                self.detail = DETAIL_IN_PLACE
+        elif kept and how == Overwrite.COPIED and not self.detail:
+            self.detail = DETAIL_COPIED
         if kept and how == Overwrite.COPIED and origin is not None:
             if len(_kept) >= FLAGGED_LIMIT:
                 _kept.clear()
@@ -2544,6 +2600,7 @@ class _Group:
         """
         if node.origin in _flagged:
             # The line's kernel raised a reported exception after this plan was made, in this same computation.
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_FLAGGED
             return False
         # Asked before the operands are collected: a view of the array among them would count as a reader of it,
         # and the operands tuple itself would hold an extra reference to a lendable operand's array.
@@ -2557,18 +2614,21 @@ class _Group:
             lent = self._lendable(node, self.shape)
         operands = self.operands()
         if operands is None:
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_MISSING
             return False
         stepped, filled = _copies(operands) if self.steps else (0, 0)
         operations = len(self.members) + (0 if self.result == Result.STORE else 1)
         if stepped and (operations <= stepped if not filled else operations < OPERATIONS_A_COPY * (stepped + filled)):
             # As many arrays to copy as passes the program saves: NumPy's own calls are as quick.
             STATS.declined += 1
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_COPIES
             return False
         kernel = self.kernel
         if kernel is not None:
             answer = _fused.reduce(kernel.index, operands)
             if answer == _fused.DECLINED:
                 STATS.declined += 1
+                self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
                 return False
             total, raised = answer
             count = 1
@@ -2579,6 +2639,7 @@ class _Group:
             answer = _fused.reduce_program(self.steps, self.arrays, operands, BLOCK_ELEMENTS)
             if answer == _fused.DECLINED:
                 STATS.declined += 1
+                self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
                 return False
             total, raised = answer
             count = 1
@@ -2590,6 +2651,7 @@ class _Group:
             if raised == _REPLAYED:
                 node.value = value
                 graph.settle(node)
+                self.status, self.reason, self.detail = STATUS_REPLAYED, REASON_EXCEPTION, DETAIL_REPLAYED
                 self.sources, self.members = (), ()
                 return True
             if raised == _fused.DECLINED:
@@ -2600,18 +2662,25 @@ class _Group:
                                     self.watched, self.result, self.target, self.shape, self.hard, _program_raises(steps),
                                     any(step[0] in LIBRARY_NON_TEMPORAL for step in steps))
                     if not second.run(node, quiet):
+                        self.status, self.reason = second.status, second.reason
                         return False
                     # As after a program of this group's own: nothing here may keep the nodes alive past the call.
+                    self.status, self.reason = second.status, second.reason
+                    self.detail = f"{DETAIL_OTHERWISE} ({second.detail})" if second.detail else DETAIL_OTHERWISE
+                    self.ran_names = second.names
                     self.sources, self.members = (), ()
                     return True
                 STATS.declined += 1
+                self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
                 return False
         if raised & self.watched:
             STATS.flagged += 1
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_EXCEPTION
             _leave_to_numpy(node.origin)
             return False
         node.value = value
         graph.settle(node)
+        self.status = STATUS_RAN
         for name in self.names:
             STATS.calls[name] = STATS.calls.get(name, 0) + 1
         STATS.fused_nodes += len(self.members)
@@ -2659,14 +2728,89 @@ _GROUP_LENT_ALONE = _calibrated_group_lending()
 class Plan:
     """Which nodes of one computation are computed together: what `evaluate` asks a planner for."""
 
-    __slots__ = ("inner", "groups")
+    __slots__ = ("inner", "groups", "direct_stores", "unfused_hints", "_snapshots", "_laws")
 
     def __init__(self) -> None:
         """Start with nothing planned."""
         # The numbers of the nodes computed inside a group.
         self.inner: set[int] = set()
         # The groups, by the number of the node each gives the value of.
-        self.groups: dict[int, _Group] = {}
+        self.groups: dict[int, Any] = {}
+        # Direct part-store rewrites (`x[index] = op(...)`): write node id -> (inner node id, kernel label).
+        self.direct_stores: dict[int, tuple[int, str]] = {}
+        # Planner-side explanations for unfused nodes: node id -> reason string.
+        self.unfused_hints: dict[int, str] = {}
+        # Plain-int snapshots of planned groups captured before execution clears `members`.
+        self._snapshots: list[tuple[int, tuple[int, ...], tuple[int, ...], str, tuple[str, ...]]] = []
+        # Reading laws applied to nodes in planned groups (`fuse.laws_of`): node id -> tuple of law names.
+        self._laws: dict[int, tuple[str, ...]] = {}
+
+    def snapshot(self, todo: Iterable[Node] = ()) -> None:
+        """Capture plain node IDs, planned kernels and reading laws before execution frees `members`.
+
+        Args:
+            todo: Pending nodes of this computation, so `laws_of` can name reading laws on grouped nodes.
+        """
+        self._snapshots = []
+        grouped: set[int] = set()
+        for root, group in sorted(self.groups.items()):
+            inner = tuple(sorted(member.number for member in group.members))
+            members = tuple(sorted((*inner, root)))
+            self._snapshots.append((root, members, inner, group.kind, tuple(group.names)))
+            grouped.update(members)
+        for root, (inner_id, _) in self.direct_stores.items():
+            grouped.add(root)
+            grouped.add(inner_id)
+        self._laws = {}
+        for node in todo:
+            if node.number in grouped:
+                applied = laws_of(node)
+                if applied:
+                    self._laws[node.number] = applied
+
+    def finish_recording(self, failed: set[int] | None = None, preview: bool = False) -> dict[str, Any]:
+        """Summarise every planned group's outcome as plain data, holding no live nodes.
+
+        Args:
+            failed: Node IDs whose computation raised, or None.
+            preview: True for a pending graph where no group has executed yet.
+
+        Returns:
+            Dict with `groups` (list of plain group dicts sorted by root ID),
+            `unfused_hints` (node ID -> planner reason string), and
+            `laws` (node ID -> list of reading-law names applied).
+        """
+        entries: list[dict[str, Any]] = []
+        for root, members, inner, kind, names in self._snapshots:
+            group = self.groups[root]
+            if preview:
+                status, reason, detail, kernels = STATUS_PLANNED, "", "", names
+            else:
+                status, reason, detail = group.status, group.reason, group.detail
+                kernels = getattr(group, "ran_names", None) or names
+            entries.append({
+                "root": root, "members": list(members), "inner": list(inner), "kind": kind,
+                "kernels": list(kernels), "status": status, "reason": reason, "detail": detail,
+            })
+        for root, (inner_id, label) in sorted(self.direct_stores.items()):
+            if preview:
+                status, detail = STATUS_PLANNED, ""
+            elif failed and root in failed:
+                status, detail = STATUS_GIVEN_UP, ""
+            else:
+                status, detail = STATUS_RAN, DETAIL_DIRECT_STORE
+            entries.append({
+                "root": root, "members": sorted((inner_id, root)), "inner": [inner_id], "kind": KIND_STORE,
+                "kernels": [label], "status": status, "reason": "", "detail": detail,
+            })
+        entries.sort(key=lambda item: item["root"])
+        for index, entry in enumerate(entries):
+            entry["id"] = index
+        return {
+            "groups": entries,
+            "unfused_hints": dict(self.unfused_hints),
+            "laws": {node_id: list(applied) for node_id, applied in self._laws.items()},
+        }
 
     def run(self, group: _Group, node: Node, quiet: Any = None) -> bool:
         """Compute a group's node with its kernel. See `_Group.run`."""
@@ -2967,7 +3111,7 @@ class _RowSum:
     right from 0.0, which is NumPy's order for rows this short.
     """
 
-    __slots__ = ("sources", "members", "target", "watched", "mean")
+    __slots__ = ("sources", "members", "target", "watched", "mean", "names", "status", "reason", "detail")
 
     def __init__(self, sources: list, members: list[Node], watched: int, mean: bool) -> None:
         """Remember one planned sum.
@@ -2982,6 +3126,14 @@ class _RowSum:
         self.sources, self.members, self.watched, self.mean = sources, members, watched, mean
         # Nothing is written into part of an array here; `Plan.members` clears it with the rest.
         self.target = None
+        has_product = len(sources) > 1 or bool(members)
+        self.names = (ROW_SUMS_OF_PRODUCTS if has_product else ROW_SUMS,)
+        self.status, self.reason, self.detail = STATUS_PLANNED, "", ""
+
+    @property
+    def kind(self) -> str:
+        """What kind of fused group this is, for graph recording."""
+        return KIND_ROW_SUM
 
     def run(self, node: Node, quiet: Any = None) -> bool:
         """Compute the sum's node by one pass over what it adds.
@@ -2997,15 +3149,18 @@ class _RowSum:
             have reported. The nodes are then NumPy's calls.
         """
         if node.origin in _flagged:
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_FLAGGED
             return False
         values = []
         for source in self.sources:
             if type(source) is Node:
                 if source.operation is not None or source.failure is not None:
+                    self.status, self.reason = STATUS_GIVEN_UP, REASON_MISSING
                     return False
                 source = source.value
             if type(source) is not np.ndarray or not _in_c_order(source):
                 STATS.declined += 1
+                self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
                 return False
             values.append(source)
         first = values[0]
@@ -3016,13 +3171,16 @@ class _RowSum:
         raised = _fused.row_sums(sums, first, second, width if self.mean else 0)
         if raised == _fused.DECLINED:
             STATS.declined += 1
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
             return False
         if raised & self.watched:
             STATS.flagged += 1
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_EXCEPTION
             _leave_to_numpy(node.origin)
             return False
         node.value = sums
         graph.settle(node)
+        self.status = STATUS_RAN
         name = ROW_SUMS_OF_PRODUCTS if second is not None else ROW_SUMS
         STATS.calls[name] = STATS.calls.get(name, 0) + 1
         STATS.fused_nodes += len(self.members)
@@ -3044,7 +3202,8 @@ class _StackedRowSum:
     right from 0.0, as `_RowSum` does.
     """
 
-    __slots__ = ("sources", "members", "target", "watched", "mean", "first", "addends")
+    __slots__ = ("sources", "members", "target", "watched", "mean", "first", "addends",
+                 "names", "status", "reason", "detail")
 
     def __init__(self, columns: list, addends: tuple[float | None, ...] | None, other: Node | np.ndarray,
                  members: list[Node], watched: int, mean: bool, first: bool) -> None:
@@ -3065,6 +3224,13 @@ class _StackedRowSum:
         self.addends = addends
         # Nothing is written into part of an array here; `Plan.members` clears it with the rest.
         self.target = None
+        self.names = (STACKED_ROW_SUMS,)
+        self.status, self.reason, self.detail = STATUS_PLANNED, "", ""
+
+    @property
+    def kind(self) -> str:
+        """What kind of fused group this is, for graph recording."""
+        return KIND_STACKED_ROW_SUM
 
     def run(self, node: Node, quiet: Any = None) -> bool:
         """Compute the sum's node by one pass over the columns and the other side of the product.
@@ -3079,15 +3245,18 @@ class _StackedRowSum:
             sum are then NumPy's calls.
         """
         if node.origin in _flagged:
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_FLAGGED
             return False
         values = []
         for source in self.sources:
             if type(source) is Node:
                 if source.operation is not None or source.failure is not None:
+                    self.status, self.reason = STATUS_GIVEN_UP, REASON_MISSING
                     return False
                 source = source.value
             if type(source) is not np.ndarray or not _in_c_order(source):
                 STATS.declined += 1
+                self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
                 return False
             values.append(source)
         columns = tuple(values[:-1])
@@ -3097,13 +3266,16 @@ class _StackedRowSum:
                                          self.addends)
         if raised == _fused.DECLINED:
             STATS.declined += 1
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
             return False
         if raised & self.watched:
             STATS.flagged += 1
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_EXCEPTION
             _leave_to_numpy(node.origin)
             return False
         node.value = sums
         graph.settle(node)
+        self.status = STATUS_RAN
         STATS.calls[STACKED_ROW_SUMS] = STATS.calls.get(STACKED_ROW_SUMS, 0) + 1
         STATS.fused_nodes += len(self.members)
         self.sources, self.members = (), ()
@@ -3149,6 +3321,38 @@ def _plan_row_sum(total: Node, product: Node | None, stack: Node | None, columns
     planned.groups[total.number] = _RowSum(sources, members, watched, total.name == Op.MEAN)
 
 
+def _plan_nodes(todo: list[Node], dry_run: bool = False) -> Plan | None:
+    """Build a fusion plan over `todo`, optionally without updating `STATS` or mutating direct-store nodes.
+
+    Args:
+        todo: Pending nodes, newest first.
+        dry_run: When True, do not update `STATS` or mutate nodes for direct part stores.
+
+    Returns:
+        The plan, or None when nothing is fused and no unfused hints were recorded.
+    """
+    rewritten, large = _rewrite_writes(todo, MIN_ELEMENTS)
+    if not dry_run:
+        STATS.whole_writes += rewritten
+    if not large:
+        return None
+    # Before the expressions are read: a product a sum along rows adds is computed with the sum, not by itself.
+    row_sums = _short_row_sums(todo)
+    expressions, _ = find(todo, MIN_ELEMENTS, share=SHARE, in_one_run=SHARE_IN_ONE_RUN)
+    planned = Plan()
+    for total, product, stack, columns in row_sums:
+        _plan_row_sum(total, product, stack, columns, planned)
+    for expression in expressions:
+        if not dry_run:
+            STATS.shared += expression.shared
+        if expression.root.number in planned.inner:
+            continue  # A product a sum along rows makes.
+        if not dry_run:
+            STATS.expressions += 1
+        _plan_expression(expression, planned, bool(expression.shared), dry_run=dry_run)
+    return planned if planned.groups or planned.inner or planned.unfused_hints else None
+
+
 def plan(todo: list[Node]) -> Plan | None:
     """Plan one computation: which of its nodes a kernel call computes together.
 
@@ -3160,26 +3364,54 @@ def plan(todo: list[Node]) -> Plan | None:
     """
     started = time.perf_counter_ns()
     STATS.plans += 1
-    rewritten, large = _rewrite_writes(todo, MIN_ELEMENTS)
-    STATS.whole_writes += rewritten
-    if not large:
-        # Nothing here is large enough to be worth reading expressions off: the computation is NumPy's calls.
-        STATS.planning_ns += time.perf_counter_ns() - started
-        return None
-    # Before the expressions are read: a product a sum along rows adds is computed with the sum, not by itself.
-    row_sums = _short_row_sums(todo)
-    expressions, _ = find(todo, MIN_ELEMENTS, share=SHARE, in_one_run=SHARE_IN_ONE_RUN)
-    planned = Plan()
-    for total, product, stack, columns in row_sums:
-        _plan_row_sum(total, product, stack, columns, planned)
-    for expression in expressions:
-        STATS.shared += expression.shared
-        if expression.root.number in planned.inner:
-            continue  # A product a sum along rows makes.
-        STATS.expressions += 1
-        _plan_expression(expression, planned, bool(expression.shared))
+    planned = _plan_nodes(todo, dry_run=False)
     STATS.planning_ns += time.perf_counter_ns() - started
-    return planned if planned.groups or planned.inner else None
+    return planned if planned is not None and (planned.groups or planned.inner
+                                               or (graph.observer is not None and planned.unfused_hints)) else None
+
+
+def preview(todo: list[Node]) -> dict[str, Any]:
+    """Plan a pending graph without computing anything or mutating any node or `STATS`.
+
+    Args:
+        todo: Pending nodes, newest first. Must be the only local list holding
+            references to these nodes so `held_among` sees accurate refcounts.
+
+    Returns:
+        Plain-data summary as `Plan.finish_recording(preview=True)` returns,
+        holding no live nodes. Every group has `status == STATUS_PLANNED`.
+    """
+    # Hold weak references to write nodes so saving their original `(operation, args)`
+    # does not inflate `sys.getrefcount(node)` during `held_among`.
+    saved = [(weakref.ref(node), node.operation, node.args) for node in todo if node.kind == rules.WRITE]
+    planned: Plan | None = None
+    try:
+        planned = _plan_nodes(todo, dry_run=True)
+        if planned is None:
+            return {"groups": [], "unfused_hints": {}, "laws": {}}
+        planned.snapshot(todo)
+        return planned.finish_recording(preview=True)
+    finally:
+        if planned is not None:
+            for group in planned.groups.values():
+                group.sources, group.members, group.target = (), (), None
+        for ref, operation, args in saved:
+            node = ref()
+            if node is not None:
+                node.operation, node.args = operation, args
+
+
+def fusible_info() -> tuple[int, frozenset[str], frozenset[str]]:
+    """Return the size threshold and operation names that fusion kernels can cover.
+
+    Returns:
+        (`MIN_ELEMENTS`, node names that may join a fused group, comparison node names).
+    """
+    names: set[str] = {ufunc.__name__ for ufunc in (*ARITHMETIC, *UNARY, *SCALED, *COMPARISONS)}
+    names.update(IN_PLACE)
+    names.update({Op.WHERE, Op.SUM, Op.MEAN, "power", "pow", "dstack", "setitem"})
+    comparisons = frozenset(ufunc.__name__ for ufunc in COMPARISONS)
+    return MIN_ELEMENTS, frozenset(names), comparisons
 
 
 # Whether a sum along rows of a product with arrays put side by side reads the arrays themselves: the law
@@ -3679,13 +3911,14 @@ def _places_by_identity(operands: list) -> tuple[dict[int, int], tuple[tuple[int
     return place_of, tuple(shared)
 
 
-def _replayed(expression: Expression, key: tuple, planned: Plan) -> bool:
+def _replayed(expression: Expression, key: tuple, planned: Plan, dry_run: bool = False) -> bool:
     """Plan an expression from what an earlier one of the same shape was given, if there was one.
 
     Args:
         expression: The expression.
         key: Its result kind and the signature of its tree.
         planned: The computation's plan, which gains the expression's group.
+        dry_run: When True, do not update `STATS`.
 
     Returns:
         True when the expression is planned. False when its shape is new,
@@ -3708,6 +3941,7 @@ def _replayed(expression: Expression, key: tuple, planned: Plan) -> bool:
     top, root = expression.term, expression.root
     own = root if expression.result == Result.STORE else top.node
     if own.origin in _flagged:
+        planned.unfused_hints[own.number] = HINT_FLAGGED
         return False
     watched, hard = _errstate_flags(own.errstate)
     if expression.nodes is not None:
@@ -3728,7 +3962,8 @@ def _replayed(expression: Expression, key: tuple, planned: Plan) -> bool:
                                         expression.target if expression.result == Result.STORE else None, expression.shape,
                                         hard, can_raise, non_temporal)
     planned.inner.update(node.number for node in members)
-    STATS.tiled += 1
+    if not dry_run:
+        STATS.tiled += 1
     return True
 
 
@@ -3802,7 +4037,7 @@ def _as_arrays(top: Term, tiles: dict[int, Tile]) -> frozenset[int]:
                      for operand in term.operands if type(operand) is Term and operand.node.number in tiles)
 
 
-def _plan_expression(expression: Expression, planned: Plan, several: bool = False) -> None:
+def _plan_expression(expression: Expression, planned: Plan, several: bool = False, dry_run: bool = False) -> None:
     """Plan the kernel calls of one expression, and a second program for one whose first may be given up.
 
     The second is for an expression on rows shorter than `ROW_VALUES_BELOW`
@@ -3815,8 +4050,9 @@ def _plan_expression(expression: Expression, planned: Plan, several: bool = Fals
         expression: The expression.
         planned: The computation's plan, which gains the expression's groups.
         several: Whether an intermediate that is read more than once is inside the expression (`_share`).
+        dry_run: When True, do not update `STATS` or mutate direct-store nodes.
     """
-    _plan_as_read(expression, planned, several)
+    _plan_as_read(expression, planned, several, dry_run=dry_run)
     group = planned.groups.get(expression.root.number)
     if group is None or not group.steps or group.result in REDUCTIONS or not expression.shape or expression.shape[-1] >= ROW_VALUES_BELOW:
         return
@@ -3865,7 +4101,7 @@ def _plan_expression(expression: Expression, planned: Plan, several: bool = Fals
     group.otherwise = _seconds[key] = (program.finished(), len(program.arrays), tuple(program.names), tuple(places))
 
 
-def _plan_as_read(expression: Expression, planned: Plan, several: bool = False) -> None:
+def _plan_as_read(expression: Expression, planned: Plan, several: bool = False, dry_run: bool = False) -> None:
     """Plan the kernel calls of one expression.
 
     The tiles that feed one another become one group, a program: the
@@ -3878,14 +4114,15 @@ def _plan_as_read(expression: Expression, planned: Plan, several: bool = False) 
         expression: The expression.
         planned: The computation's plan, which gains the expression's groups.
         several: Whether an intermediate that is read more than once is inside the expression (`_share`).
+        dry_run: When True, do not update `STATS` or mutate nodes for direct part stores.
     """
     top, root = expression.term, expression.root
     stores = expression.result == Result.STORE
     key = (expression.result, expression.signature if expression.signature is not None else _signature(top))
-    if _replayed(expression, key, planned):
+    if _replayed(expression, key, planned, dry_run=dry_run):
         return
     _, tiles = tile(top, _BY_TOP)
-    if tiles:
+    if tiles and not dry_run:
         STATS.tiled += 1
     groups_before = len(planned.groups)
     # The tiles whose result has to be an array though a tile reads it: only where an intermediate is shared.
@@ -3907,6 +4144,7 @@ def _plan_as_read(expression: Expression, planned: Plan, several: bool = False) 
         # A stored expression's value is the write's: the node at the top of the tree is inside the group too.
         own = root if (at_top and stores) or folding else shape.top.node
         if own.origin in _flagged:
+            planned.unfused_hints[own.number] = HINT_FLAGGED
             continue  # This line's kernel raised an exception NumPy reports: its operations are NumPy's now.
         if kernel.reduces:
             read = [_source(expression, part) for part in shape.vectors]
@@ -3925,6 +4163,7 @@ def _plan_as_read(expression: Expression, planned: Plan, several: bool = False) 
             program.add(placed, RESULT)
             if len(program.steps) > MOST_STEPS or len(program.arrays) > MOST_OPERANDS \
                     or len(program.numbers) > MOST_OPERANDS or program.buffers > MOST_BUFFERS:
+                planned.unfused_hints[own.number] = HINT_PROGRAM_LIMIT
                 continue  # Larger than `_fused` takes: left to NumPy's calls.
             sources, covered = program.arrays + program.numbers, program.covered
             watched, hard, can_raise, non_temporal = program.watched, program.hard, program.can_raise, program.non_temporal
@@ -3934,15 +4173,16 @@ def _plan_as_read(expression: Expression, planned: Plan, several: bool = False) 
                 folding = False
                 own = shape.top.node
                 if own.origin in _flagged:
+                    planned.unfused_hints[own.number] = HINT_FLAGGED
                     continue
             if folding:
                 covered.append(root)
                 result, only = expression.result, None
-                if len(covered) == count_operations(top) and len(planned.groups) == groups_before:
+                if not dry_run and len(covered) == count_operations(top) and len(planned.groups) == groups_before:
                     _remember(key, expression, steps, arrays, names, sources, can_raise, non_temporal)
             else:
                 result, only = Result.STORE if at_top and stores else Result.ARRAY, None
-                if at_top and len(covered) == count_operations(top) and len(planned.groups) == groups_before:
+                if not dry_run and at_top and len(covered) == count_operations(top) and len(planned.groups) == groups_before:
                     # One program for the whole expression: the next expression of this shape is planned from here.
                     _remember(key, expression, steps, arrays, names, sources, can_raise, non_temporal)
         w, h = _errstate_flags(own.errstate)
@@ -3953,9 +4193,13 @@ def _plan_as_read(expression: Expression, planned: Plan, several: bool = False) 
                                             expression.target if result == Result.STORE else None, expression.shape,
                                             hard, can_raise, non_temporal)
         planned.inner.update(node.number for node in members)
-    if stores and top.node.number not in tiles and top.node is not root and _store_directly(expression):
-        planned.inner.add(top.node.number)
-        STATS.part_writes += 1
+    if stores and top.node.number not in tiles and top.node is not root:
+        direct_label = _store_directly(expression, dry_run=dry_run)
+        if direct_label is not None:
+            planned.inner.add(top.node.number)
+            planned.direct_stores[root.number] = (top.node.number, direct_label)
+            if not dry_run:
+                STATS.part_writes += 1
 
 
 def _source(expression: Expression, part: Term | Leaf) -> Any:
@@ -3971,7 +4215,7 @@ def _source(expression: Expression, part: Term | Leaf) -> Any:
     return expression.operands[part.place] if type(part) is Leaf else part.node
 
 
-def _store_directly(expression: Expression) -> bool:
+def _store_directly(expression: Expression, dry_run: bool = False) -> str | None:
     """Turn `x[index] = op(...)` into the operation made straight into the part, when no kernel covers its top.
 
     The write's node takes the operation's operands in place of the
@@ -3981,17 +4225,19 @@ def _store_directly(expression: Expression) -> bool:
 
     Args:
         expression: A stored expression whose top term no tile covers.
+        dry_run: When True, check eligibility and return the label without mutating `root`.
 
     Returns:
-        True when the write's node was rewritten.
+        Label for the direct store (e.g. `"store_add"`) when applicable, or None.
     """
     root, stored = expression.root, expression.term.node
     call = call_of(stored)
     # Equal, not the same object: two places on one line each have a record of their own.
     if call is None or not isinstance(call[0], np.ufunc) or stored.origin != root.origin or stored.errstate != root.errstate:
-        return False
-    root.operation, root.args = _StoreCall(expression.target, call[0]), (root.args[0],) + tuple(call[1])
-    return True
+        return None
+    if not dry_run:
+        root.operation, root.args = _StoreCall(expression.target, call[0]), (root.args[0],) + tuple(call[1])
+    return f"store_{call[0].__name__}"
 
 
 # Whether `enable()` was what installed the package's single-operation kernels, so that `disable()` takes them

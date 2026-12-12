@@ -18,6 +18,7 @@ That runs the prototype's three example programs in one recorded block and opens
 - **A large graph opens folded.** A group of more than five operations is one stacked box that says what it holds, and a click unfolds it one level. The 954 operations of a 50-step loop open as four operations, three inputs and one box for the loop.
 - **Nothing is hidden for good.** What a folded group reads from outside stays in sight beside it, search finds operations inside folded groups and unfolds what hides them, and the JSON holds every node.
 - **The graphs of a recording are a list down the side,** each with what made the layer compute it and on which line. Graphs that are alike share one entry. The list is in the order the program ran, or with the largest graphs first.
+- **When fusion is on, the page shows what fusion did.** Each fused group shows the kernels it ran (or would run on a pending graph), the intermediates it kept in cache without writing to memory, and how memory was handled. Groups that fusion planned and then gave up are marked with the reason they fell back to NumPy; unfused operations say why they were left to NumPy; and when small arrays ran at once below `AT_ONCE_BELOW`, the page reports how many operations bypassed the graph altogether.
 - **The prototype loads its layout library, ELK, from a CDN,** so its page needs a network connection when opened. The page of the package is to carry the library inside it. Which library ships is an [open question](#open-questions).
 
 ## The code first
@@ -34,6 +35,7 @@ Graph 5 of a loop that gathers its loss every fifth step is selected in the list
 | A marked background | The line wrote operations of the graph that is selected. A graph is found in the code by selecting it |
 | A rule under the line | The selected graph was computed because of this line |
 | `in graph 3`, `in 11 graphs` | Where the line's operations went. A click opens that graph with the line's operations selected |
+| `fused · F1`, `given up: array layout` | With fusion on: whether the line's operations in the selected graph ran in a fused group or were given up. A click opens that group in the graph view |
 | `gather → 10 graphs` | The line asked for values, and these graphs were computed for it |
 | `needed float() → graph 4`, `write x += y → 75 graphs` | The line made the layer compute a graph early, without `gather()` |
 | `eager np.median → graph 13`, `eager np.stack × 4` | The line made a call the layer cannot defer: NumPy made it at once, this many times. With an arrow, operations that were pending had to be computed for it |
@@ -151,6 +153,46 @@ Why a library for the layout and nothing else:
 
 What has to be settled before a library goes into the package: its licence and what the licence asks of a package that redistributes it, what it adds to the size of the wheel, and whether a smaller layout (dagre) is good enough for nested groups.
 
+## Showing what fusion does
+
+This answers [issue 312](https://github.com/sofeikov/hotkernels/issues/312). With `fuse.enable()` ([lazy-fusion-design.md](lazy-fusion-design.md)), the layer no longer computes every deferred node with a separate NumPy call: it plans expressions into fused kernel programs, runs short-row sums and stacked row sums in one pass, writes some results directly into target slices or dead operands, gives up groups whose runtime layout or floating-point flags disqualify them, and runs small operations immediately without writing nodes at all.
+
+To see a showcase covering all of these in one page (or any corpus program with fusion enabled):
+
+```bash
+uv run python -m prototypes.lazy.programs.pages --program fusion --fuse --out lazy-fusion.html --show
+uv run python -m prototypes.lazy.programs.pages --program veros_eos --fuse --out veros-eos.html --show
+```
+
+### What the recorder keeps
+
+All fusion metadata is plain data (integers and strings only): it holds no live `Node` and no `ndarray`, so recording never delays freeing intermediates.
+
+- **Per recording (`fusion`):** whether `fuse.is_enabled()` was active during the block, the active `at_once_below` threshold (`32,768` by default), and the deltas of `array.at_once_counts()` (calls and writes made at once on small arrays) and `array.quick_counts()` (scalar reads/writes, scalar arithmetic, direct views, and small in-place updates) over the block. Taking start/end counter deltas adds zero per-operation cost.
+- **Per computed graph (`Graph.fusion` and `Graph.unfused`):** when `evaluate.compute` or `evaluate.compute_pending` runs with a `Plan` while an observer is attached, the plan snapshots each planned group's plain node IDs before execution (because `_Group.run` and `Plan.members` release `Node` references as soon as a group finishes or falls back) and records each group's outcome as a `FusedGroup`:
+  - `id`: 0-based index of the group within the graph (`F1`, `F2`, … in the UI).
+  - `root`: node ID of the operation the group produces.
+  - `members`: sorted tuple of all operation node IDs in the group (`inner` plus `root`).
+  - `inner`: sorted tuple of intermediate node IDs computed inside the group without materializing their own arrays. Their summed `nbytes` is the exact intermediate write traffic eliminated by fusion.
+  - `kind`: `"program"` (tiled elementwise kernel program), `"store"` (fused write into an array or slice, including direct part-store rewrites), `"reduction"` (fused expression reduced to a scalar), `"row_sum"` (short last-axis sum/mean, optionally fused with a product), or `"stacked_row_sum"` (`dstack` + product + short last-axis sum/mean).
+  - `kernels`: tuple of kernel names executed (or planned, if pending/given up). When `_Group.otherwise` runs a fallback row-array program, `kernels` records the program that actually ran.
+  - `status`: `"ran"`, `"replayed"` (ran block-by-block in place, hit a watched floating-point flag mid-way, and replayed only the tail in NumPy), `"given_up"` (planned, then declined or dropped so NumPy computed its members one by one), or `"planned"` (for a pending graph that has not run yet).
+  - `reason`: empty for clean `"ran"` / `"planned"`; for `"given_up"`, one of `"array layout"`, `"floating-point exception"`, `"too many copies"`, `"previously flagged"`, or `"missing operand"`; for `"replayed"`, `"floating-point exception"`.
+  - `detail`: optional memory or execution note (`"in place"`, `"reused operand buffer"`, `"via temporary"`, `"copied target"`, `"fallback row-array program"`, `"tail replayed in NumPy"`).
+- **Why unfused (`Graph.unfused`) and reading laws (`Graph.laws`):** when fusion was enabled, `Graph.unfused` maps each operation in no `FusedGroup` to the reason the planner left it to NumPy (e.g. `"fewer than 32,768 elements"`, `"shape unknown when planned (pending mask)"`, `"dtype float32 (fused kernels are float64)"`, `"'exp' is not a fusible operation"`, `"read by 3 operations (not shared across expressions)"`, `"single operation (nothing to fuse with)"`, `"line previously raised a floating-point exception"`, `"exceeded fused program limits"`, or `"no matching fused kernel tile"`), and `Graph.laws` records the reading laws (`fuse.laws_of(node)`, such as `square` for `x ** 2` or `scale-radians` for `np.radians`) applied to grouped nodes ([lazy-laws-design.md](lazy-laws-design.md#what-a-run-reports)).
+- **Pending graphs (`x.graph()` and end-of-block pending work):** when `fuse.is_enabled()` is true, the recorder calls `fuse.preview(todo)` — a side-effect-free dry run that saves and restores any write-node rewrites and leaves `fuse.STATS` untouched — so a pending graph shows every group that *would* fuse (`status="planned"`) without computing or mutating anything.
+
+### How fused and given-up groups are drawn
+
+Fused groups routinely cross line and function-call boundaries (`t1 = a * b` on one line, `t2 = t1 + c` on the next, or across a helper call), so one tree of nested boxes cannot simultaneously group by code structure and by fusion. The page solves this with two complementary graph modes and a shared overlay:
+
+- **Two grouping modes (`By fusion` and `By code`):** whenever the selected graph has fusion groups, the banner shows a `By fusion` / `By code` switch (defaulting to `By fusion` so what fusion actually ran is visible immediately; `By code` stays one click away):
+  - **`By fusion`** groups every `FusedGroup`'s members into one box — a solid teal frame (`F1 · 2 kernels · 4 ops → 1 pass`) for groups that ran, were planned, or tail-replayed, and a dashed amber frame (`Given up · array layout · 3 ops`) for groups that fell back to NumPy. To keep loops legible, `REPEAT`, `STEP`, and `REST` containers are preserved whenever a fused group lies wholly inside one loop step, while `LINE`, `LINES`, and `CALL` wrappers are replaced by the fused groups. Large fused groups (`> fold_above` operations) open folded as one stacked card showing the kernel count, operation count, and intermediate bytes saved; clicking unfolds them to inspect each inner operation (`in L1`) and the group output.
+  - **`By code`** keeps the original `LINE`, `CALL`, and `REPEAT` hierarchy and overlays a compact fusion badge (`F1`, `G2 ✕`) on each operation and fusion counts on folded code groups. Hovering or selecting any member of a fused group outlines every sibling in that group across the drawing.
+- **What a given-up group shows:** everywhere in the page — as a dashed amber frame/card on the canvas, an amber chip (`given up: array layout`) on the code lines it came from, an amber badge in the left graph list, and at the top of the right panel's Fusion section — a given-up group states both the **reason** it fell back and the **kernels** that had been planned. Clicking it opens the Fused Group inspector in the right panel with clickable links to its output, inner operations, and inputs.
+- **Details panel and search:** with nothing selected, the right panel adds a **Fusion** summary (fused share, groups ran / given up / planned, intermediate arrays and bytes saved, clickable group list, kernels-called bar chart, and unfused breakdown). Selecting a fused group inspects that group; selecting an operation shows either its fused group (role, kernels, memory handling, link to inspect the group) or why it was left to NumPy. The search box (`/`) also matches kernel names (`fma`, `row_sums`), statuses (`fused`, `given up`, `unfused`), and decline reasons (`layout`, `exception`, `copies`).
+- **Small arrays made at once:** when `fuse.enable()` is active and `small_calls + small_writes + quick_ops > 0`, the header bar and graph details note how many small-array operations ran immediately below `at_once_below`. If no deferred graphs were recorded at all, the page displays an explanation with those exact counts rather than an empty-recording error.
+
 ## What was verified
 
 In one browser, the pane built into the Claude desktop app, on the page of the three example programs (15 graphs, 1,336 operations, a file of 551 kB):
@@ -171,6 +213,10 @@ In one browser, the pane built into the Claude desktop app, on the page of the t
 - The code view on the three example programs: the lines of a selected graph marked and its file brought up; a mark on a line opening the drawing with that line's operation selected; `Show … in the code` going back to the line; one mark, not two, for an eager call that also computed a graph.
 - The code view on Karpathy's `min-char-rnn.py`, 112 lines and 749 graphs, with 17 marks of eager calls.
 - Four of the pages of the ten programs of [lazy-design.md](lazy-design.md#ten-programs-with-one-changed-line), of 1, 4, 83 and 749 graphs, loading without an error in the console. The other six were written and not opened.
+- **Fusion views (issue 312), verified live in a browser with zero console errors:**
+  - The `--program fusion --fuse` showcase (5 graphs, 9 fused groups, 2 given up): Code-view fusion chips (`fused · F1`–`F4`, `given up`, `not fused`), left sidebar fused/given-up pills and teal fused-share bars, `By fusion` ELK layout (folded `F1` card unfolding to 8 operations connected by dashed teal L1 edges, `Fused group F1` inspector with 7 kernels and 3.7 MB kept in L1), `By code` toggle and back, given-up Graph 3 (`G1 · Given up: floating-point exception`), pending preview Graph 5 (`5/5 would fuse`, `planned`), `given up` search highlighting, and narrow 900 px layout.
+  - `veros_eos --size small --fuse` (1 graph, 363 operations, 319 fused across 38 groups, 162 MB saved): full 38-group `By fusion` DAG and `F38` (150 ops, 61 kernels, 86 MB saved).
+  - `seidel_2d --size small --fuse` (0 graphs): teal notice card reporting `54,416` small ops run at once (`12,464` calls, `11,704` writes, `30,248` scalar/view ops below `32,768` elements).
 
 One test in [`tests/test_lazy_graphs.py`](../tests/test_lazy_graphs.py) holds the file itself: that it contains the graphs as JSON that reads back, the library's URL, and exactly three script elements when a line of the recorded code contains `</script>`.
 
@@ -196,7 +242,7 @@ Two things were found by looking and changed:
 - **Whether a file of thousands of lines should be shown whole.** It is.
 - **The fold constant, and the four inputs above which a folded group's inputs are one pill.** Chosen by looking at three programs.
 - **A second direction.** The layout runs downwards, as code reads. A wide screen has more room across; left to right is one option of the library and was not tried.
-- **What fusion did.** With `fuse.enable()` the page draws the graphs as they were written. Which operations a program of kernels computed together, and which were given up, it does not show; that is [issue 312](https://github.com/sofeikov/hotkernels/issues/312) ([lazy-fusion-design.md](lazy-fusion-design.md#what-is-open-in-the-layer-and-is-not-fusion)).
+- **What fusion did.** Resolved for [issue 312](https://github.com/sofeikov/hotkernels/issues/312) — see [Showing what fusion does](#showing-what-fusion-does) above.
 - **Whether a notebook should get the page in a frame under the cell.** The prototype's objects have the method a notebook looks for; it was not tried in one.
 
 ## Not examined

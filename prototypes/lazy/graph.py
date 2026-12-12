@@ -177,7 +177,8 @@ class Observer(Protocol):
             origin: The line of the user's code where it happened.
         """
 
-    def computed(self, numbers: list[int], failed: set[int], roots: list[int], trigger: Trigger) -> None:
+    def computed(self, numbers: list[int], failed: set[int], roots: list[int], trigger: Trigger,
+                 fusion: Any = None) -> None:
         """Hear that one computation is over.
 
         Args:
@@ -185,6 +186,7 @@ class Observer(Protocol):
             failed: The numbers among them whose computation raised.
             roots: Numbers of the nodes whose values were asked for.
             trigger: What made the layer compute.
+            fusion: Plain-data summary of what the fusion planner planned and ran, or None when fusion was off.
         """
 
 
