@@ -323,6 +323,144 @@ Lstage0_loop:
     mov     x26, x25
     mov     x25, x8
 
+    // Specialized unrolled m = 4 stage when n >= 32 (4 * 4 < n):
+    // keeps w1_lo, w2_lo, w3_lo, w1_hi resident in v2..v7 and v0..v1,
+    // eliminates the inner j loop, and steps all 4 read/write pointers directly.
+    cmp     x23, #16
+    b.ls    Lradix4_m4_default
+
+    fmov    x19, d0                     // save scalar scale (v0,v1 overwritten below)
+    lsl     x16, x23, #2                // quarter_bytes = (n / 4) * 16 = n * 4
+    mov     x8, x26                     // pa
+    add     x9, x8, x16                 // pb
+    add     x10, x9, x16                // pc
+    add     x11, x10, x16               // pd
+
+    mov     x12, x25                    // d0
+    add     x13, x12, #64               // d1
+    add     x14, x13, #64               // d2
+    add     x15, x14, #64               // d3
+
+    // Load all j=0,1 twiddles and j=2,3 w1 once; j=2,3 w2,w3 stay warm in L1D.
+    add     x0, x20, #64                // twp + 64 (w2_lo)
+    add     x1, x20, #128               // twp + 128 (w3_lo)
+    ld2     {v2.2d, v3.2d}, [x20]       // w1_lo
+    ld2     {v4.2d, v5.2d}, [x0]        // w2_lo
+    ld2     {v6.2d, v7.2d}, [x1]        // w3_lo
+    add     x0, x20, #32                // twp + 32 (w1_hi)
+    ld2     {v0.2d, v1.2d}, [x0]        // w1_hi
+    add     x1, x20, #96                // twp + 96 (w2_hi)
+    add     x2, x20, #160               // twp + 160 (w3_hi)
+
+    mov     x17, #224                   // dst stride across k after j=2,3 store (256 - 32)
+    lsr     x3, x23, #4                 // k_cnt = n / 16 (>= 2)
+
+.p2align 4
+Lradix4_m4_k:
+    // j = 0, 1 using resident w1_lo (v2,v3), w2_lo (v4,v5), w3_lo (v6,v7)
+    ld2     {v16.2d, v17.2d}, [x8], #32
+    ld2     {v18.2d, v19.2d}, [x9], #32
+    ld2     {v20.2d, v21.2d}, [x10], #32
+    ld2     {v22.2d, v23.2d}, [x11], #32
+
+    fmul    v26.2d, v18.2d, v2.2d
+    fmul    v27.2d, v18.2d, v3.2d
+    fmul    v28.2d, v20.2d, v4.2d
+    fmul    v29.2d, v20.2d, v5.2d
+    fmul    v30.2d, v22.2d, v6.2d
+    fmul    v31.2d, v22.2d, v7.2d
+    fmls    v26.2d, v19.2d, v3.2d
+    fmla    v27.2d, v19.2d, v2.2d
+    fmls    v28.2d, v21.2d, v5.2d
+    fmla    v29.2d, v21.2d, v4.2d
+    fmls    v30.2d, v23.2d, v7.2d
+    fmla    v31.2d, v23.2d, v6.2d
+
+    fadd    v18.2d, v16.2d, v28.2d
+    fadd    v19.2d, v17.2d, v29.2d
+    fsub    v20.2d, v16.2d, v28.2d
+    fsub    v21.2d, v17.2d, v29.2d
+    fadd    v22.2d, v26.2d, v30.2d
+    fadd    v23.2d, v27.2d, v31.2d
+    fsub    v24.2d, v26.2d, v30.2d
+    fsub    v25.2d, v27.2d, v31.2d
+
+    fadd    v16.2d, v18.2d, v22.2d
+    fadd    v17.2d, v19.2d, v23.2d
+    st2     {v16.2d, v17.2d}, [x12], #32
+    fsub    v18.2d, v18.2d, v22.2d
+    fsub    v19.2d, v19.2d, v23.2d
+    st2     {v18.2d, v19.2d}, [x14], #32
+    fadd    v26.2d, v20.2d, v25.2d
+    fsub    v27.2d, v21.2d, v24.2d
+    st2     {v26.2d, v27.2d}, [x13], #32
+    fsub    v20.2d, v20.2d, v25.2d
+    fadd    v21.2d, v21.2d, v24.2d
+    st2     {v20.2d, v21.2d}, [x15], #32
+
+    // j = 2, 3 using resident w1_hi (v0,v1) + w2_hi ([x1]), w3_hi ([x2])
+    ld2     {v16.2d, v17.2d}, [x8], #32
+    ld2     {v18.2d, v19.2d}, [x9], #32
+    ld2     {v20.2d, v21.2d}, [x10], #32
+    ld2     {v22.2d, v23.2d}, [x11], #32
+
+    fmul    v26.2d, v18.2d, v0.2d
+    fmul    v27.2d, v18.2d, v1.2d
+    fmls    v26.2d, v19.2d, v1.2d
+    fmla    v27.2d, v19.2d, v0.2d
+
+    ld2     {v24.2d, v25.2d}, [x1]
+    fmul    v28.2d, v20.2d, v24.2d
+    fmul    v29.2d, v20.2d, v25.2d
+    fmls    v28.2d, v21.2d, v25.2d
+    fmla    v29.2d, v21.2d, v24.2d
+
+    ld2     {v24.2d, v25.2d}, [x2]
+    fmul    v30.2d, v22.2d, v24.2d
+    fmul    v31.2d, v22.2d, v25.2d
+    fmls    v30.2d, v23.2d, v25.2d
+    fmla    v31.2d, v23.2d, v24.2d
+
+    fadd    v18.2d, v16.2d, v28.2d
+    fadd    v19.2d, v17.2d, v29.2d
+    fsub    v20.2d, v16.2d, v28.2d
+    fsub    v21.2d, v17.2d, v29.2d
+    fadd    v22.2d, v26.2d, v30.2d
+    fadd    v23.2d, v27.2d, v31.2d
+    fsub    v24.2d, v26.2d, v30.2d
+    fsub    v25.2d, v27.2d, v31.2d
+
+    fadd    v16.2d, v18.2d, v22.2d
+    fadd    v17.2d, v19.2d, v23.2d
+    st2     {v16.2d, v17.2d}, [x12], x17
+    fsub    v18.2d, v18.2d, v22.2d
+    fsub    v19.2d, v19.2d, v23.2d
+    st2     {v18.2d, v19.2d}, [x14], x17
+    fadd    v26.2d, v20.2d, v25.2d
+    fsub    v27.2d, v21.2d, v24.2d
+    st2     {v26.2d, v27.2d}, [x13], x17
+    fsub    v20.2d, v20.2d, v25.2d
+    fadd    v21.2d, v21.2d, v24.2d
+    st2     {v20.2d, v21.2d}, [x15], x17
+
+    subs    x3, x3, #1
+    b.ne    Lradix4_m4_k
+
+    // Restore scale vectors v0, v1 and advance twp, m=16, swap src/dst.
+    fmov    d0, x19
+    dup     v0.2d, v0.d[0]
+    mov     v1.16b, v0.16b
+    cbz     x24, Lradix4_m4_scale_ok
+    fneg    v1.2d, v1.2d
+Lradix4_m4_scale_ok:
+    add     x20, x20, #192              // 3 * (4 * 16)
+    mov     x27, #16
+    mov     x8, x26
+    mov     x26, x25
+    mov     x25, x8
+    b       Lradix4_stage_check
+
+Lradix4_m4_default:
     // ---- Remaining radix-4 stages: m = 4, 16, ..., while 4*m <= n ----------
     // x27 = m
     mov     x27, #4
