@@ -19,7 +19,7 @@ import numpy
 import pytest
 
 from prototypes.lazy import fuse
-from prototypes.lazy.programs import corpus, fusion_time, limit
+from prototypes.lazy.programs import corpus, fusion_time, limit, memory
 
 # How many rounds the recorded timings are asked for, and how many the tools really run a program for.
 ROUNDS, REAL_RUNS = 3, 2
@@ -189,3 +189,63 @@ def test_limit_measures_a_program_in_either_order(program: corpus.Program, alter
     heading = limit.render([measured], corpus.SMALL, REAL_RUNS, alternate).splitlines()[0]
     assert ("the ways timed in turn" in heading) == alternate
     assert ("one way after another" in heading) != alternate
+
+
+# ---- Memory states (issue 326).
+
+@pytest.mark.parametrize("tool", [fusion_time, limit])
+def test_memory_both_is_the_default(tool: Any):
+    """Both timing tools default to `--memory both` so Linux prints both allocator states."""
+    option = inspect.signature(tool.main).parameters["memory"].default
+    assert option.default == memory.MemoryState.BOTH
+
+
+def test_memory_states_for_follows_platform_support(monkeypatch: pytest.MonkeyPatch):
+    """`states_for(BOTH)` returns both states when glibc `mallopt` is available and `[DEFAULT]` otherwise."""
+    monkeypatch.setattr(memory, "can_keep_memory", lambda: True)
+    assert memory.states_for(memory.MemoryState.BOTH) == [memory.MemoryState.DEFAULT, memory.MemoryState.KEPT]
+    assert memory.states_for(memory.MemoryState.DEFAULT) == [memory.MemoryState.DEFAULT]
+    assert memory.states_for(memory.MemoryState.KEPT) == [memory.MemoryState.KEPT]
+    assert memory.describe(memory.MemoryState.DEFAULT) == "pages given back"
+    assert "glibc memory kept" in memory.describe(memory.MemoryState.KEPT)
+
+    monkeypatch.setattr(memory, "can_keep_memory", lambda: False)
+    assert memory.states_for(memory.MemoryState.BOTH) == [memory.MemoryState.DEFAULT]
+    assert memory.describe(memory.MemoryState.DEFAULT) == "system allocator"
+
+
+def test_fusion_time_render_prints_both_tables_when_kept_rows_given(program: corpus.Program):
+    """Passing `kept_rows` to `fusion_time.render` prints a second table headed for kept memory."""
+    row = fusion_time.measure(program, corpus.SMALL, REAL_RUNS, enabled(), True, True)
+    assert fuse.pool_stats()["cached_bytes"] == 0
+    rendered = fusion_time.render([row], corpus.SMALL, REAL_RUNS, True, kept_rows=[row])
+    assert "glibc memory kept" in rendered
+    assert rendered.count("Each program four ways") == 2
+    assert rendered.count("What the graphs were") == 1
+
+
+def test_limit_render_prints_both_tables_when_kept_given(program: corpus.Program):
+    """Passing `kept` to `limit.render` prints a second summary table headed for kept memory."""
+    measured = limit.measure(program, corpus.SMALL, REAL_RUNS, enabled(), True)
+    assert fuse.pool_stats()["cached_bytes"] == 0
+    rendered = limit.render([measured], corpus.SMALL, REAL_RUNS, True, kept=[measured])
+    assert "glibc memory kept" in rendered
+    assert rendered.count("How far fusion could take each program") == 2
+
+
+def test_fusion_time_lazy_run_does_not_drain_fused_pool(program: corpus.Program):
+    """Running `LAZY` between two `FUSED` rounds must not drain the fused buffer pool."""
+    fuse.enable(install=False, pool=True, pool_bytes=16 * 1024 * 1024)
+    try:
+        big = numpy.empty(131_072, dtype=numpy.float64)
+        fuse.disable(keep_pool=True)
+        del big
+        import gc
+        gc.collect()
+        assert fuse.pool_stats()["cached_blocks"] == 1
+        inputs = program.make(corpus.SMALL)
+        fusion_time._run(program, inputs, fusion_time.LAZY, keep_pool=True)
+        assert fuse.pool_stats()["cached_blocks"] == 1
+    finally:
+        fuse.disable()
+        fuse.clear_pool()

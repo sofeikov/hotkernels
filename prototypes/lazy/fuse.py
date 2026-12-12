@@ -1651,6 +1651,14 @@ BARE_NUMBERS = True
 # Whether a fresh array with fewer than `AT_ONCE_BELOW` elements is handed to the program as NumPy's own `ndarray`
 # and not inside a lazy array (`array.bare_arrays`). Read by `enable`; False is for measuring.
 BARE_ARRAYS = True
+# Whether `enable()` installs the capped mmap buffer pool (`PyDataMem_Handler` in `_fused.c`) for large array
+# allocations (>= 256 KiB). On Linux (glibc), freed large arrays are returned to the OS and refaulted; on macOS,
+# libmalloc already caches freed large allocations with zero page faults. Read by `enable`; override via `pool=`.
+POOL = sys.platform != "darwin"
+# Default maximum bytes held in the buffer pool (live + cached) before overflow falls through to the system allocator.
+# 512 MiB covers `veros_eos`, `hdiff`, `veros_isoneutral`, `veros_tke`, `salib_sobol`, `astropy_models`, and
+# `black_scholes` at their large sizes while bounding resident pooled memory.
+POOL_CAP_BYTES = 512 * 1024 * 1024
 # Lines of the program remembered at most as ones whose kernel raised an exception NumPy reports.
 FLAGGED_LIMIT = 4096
 # The floating-point exceptions `_fused` reports, by the name `np.errstate` has for each. Filled by `enable`.
@@ -4028,7 +4036,8 @@ def _install_package(inexact: bool = False) -> None:
     _installed_here = hotkernels.report().installed
 
 
-def enable(install: bool = True, inexact: bool = False) -> bool:
+def enable(install: bool = True, inexact: bool = False, pool: bool | None = None,
+           pool_bytes: int | None = None) -> bool:
     """Have computations planned for fusion from now on, with the package's own kernels installed as well.
 
     Args:
@@ -4038,6 +4047,10 @@ def enable(install: bool = True, inexact: bool = False) -> bool:
             layer without it.
         inexact: Forwarded to `hotkernels.install(inexact=inexact)` when
             `install` is True and hotkernels is not already installed.
+        pool: Whether to install the capped mmap buffer pool for large
+            array allocations (>= 256 KiB). None uses `POOL`.
+        pool_bytes: Maximum bytes the buffer pool may retain. None uses
+            `POOL_CAP_BYTES`; 0 disables the pool.
 
     Returns:
         True when the fused kernels are built and in use. False when the
@@ -4073,17 +4086,32 @@ def enable(install: bool = True, inexact: bool = False) -> bool:
     array.call_loops(array.BY_LOOP if CALL_LOOPS else None)
     array.quick_numbers(QUICK_NUMBERS, BARE_NUMBERS)
     array.bare_arrays(BARE_ARRAYS)
+    use_pool = POOL if pool is None else pool
+    cap = POOL_CAP_BYTES if pool_bytes is None else pool_bytes
+    if use_pool and cap > 0:
+        _fused.pool_enable(cap)
+    else:
+        _fused.pool_disable(False)
     if install and not _installed_here:
         _install_package(inexact=inexact)
     return True
 
 
-def disable() -> None:
+def disable(keep_pool: bool = False) -> None:
     """Have every node computed by its own call again, and every operation written as a node.
 
     The package's kernels are taken out again if `enable()` installed them.
+
+    Args:
+        keep_pool: When False (default), drain every cached block from the
+            buffer pool and stop caching freed arrays. When True, restore
+            NumPy's previous data allocator for subsequent calls while keeping
+            cached blocks warm for the next `enable()` (used by timing tools
+            that alternate between NumPy and fused rounds of one program).
     """
     global _installed_here
+    if _fused is not None:
+        _fused.pool_disable(keep_pool)
     evaluate.planner = None
     array.assign_rows = None
     array.at_once_below(0)
@@ -4094,6 +4122,39 @@ def disable() -> None:
         import hotkernels
         hotkernels.uninstall()
         _installed_here = False
+
+
+def clear_pool() -> None:
+    """Unmap every cached block in the buffer pool immediately.
+
+    If fusion is currently disabled (after `disable(keep_pool=True)`), this
+    also stops caching newly freed arrays.
+    """
+    if _fused is not None:
+        _fused.pool_clear()
+
+
+def pool_stats() -> dict[str, int | bool]:
+    """Return buffer pool hit, miss, eviction and residency counters.
+
+    Returns:
+        Mapping with `hits`, `misses`, `returned`, `evicted`, `cached_bytes`,
+        `cached_blocks`, `peak_bytes`, `live_blocks`, `cap_bytes`, `active`,
+        and `caching`. Zeroed when `_fused` has not been loaded.
+    """
+    if _fused is None:
+        return {
+            "hits": 0, "misses": 0, "returned": 0, "evicted": 0,
+            "cached_bytes": 0, "cached_blocks": 0, "peak_bytes": 0, "live_blocks": 0,
+            "cap_bytes": 0, "active": False, "caching": False,
+        }
+    return _fused.pool_stats()
+
+
+def reset_pool_stats() -> None:
+    """Reset the buffer pool's cumulative hit, miss, return and eviction counters."""
+    if _fused is not None:
+        _fused.pool_reset_stats()
 
 
 def is_enabled() -> bool:

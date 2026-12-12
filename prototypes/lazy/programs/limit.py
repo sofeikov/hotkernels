@@ -71,6 +71,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from prototypes.lazy import array, evaluate, fuse, get_lazy, graph, rules
 from prototypes.lazy.graph import Node
 from prototypes.lazy.programs import corpus
+from prototypes.lazy.programs import memory as mem
 
 log = logging.getLogger(__name__)
 
@@ -469,7 +470,7 @@ def _timed_fused(program: corpus.Program, inputs: tuple, runs: int) -> int:
     try:
         return _timed(program, inputs, get_lazy(), runs)
     finally:
-        fuse.disable()
+        fuse.disable(keep_pool=True)
 
 
 def _installed_ways(program: corpus.Program, inputs: tuple, runs: int) -> dict[str, int]:
@@ -547,10 +548,13 @@ def measure(program: corpus.Program, size: str, runs: int, enabled: Callable[[],
     """
     inputs = program.make(size)
     limit = Limit(program.name)
-    times = (in_turn if alternate else one_after_another)(program, inputs, runs, enabled)
-    limit.numpy_ns, limit.eager_ns, limit.lazy_ns, limit.fused_ns = (times[way] for way in (NUMPY, INSTALLED, LAZY, FUSED))
-    with enabled():
-        _installed(program, inputs, limit)
+    try:
+        times = (in_turn if alternate else one_after_another)(program, inputs, runs, enabled)
+        limit.numpy_ns, limit.eager_ns, limit.lazy_ns, limit.fused_ns = (times[way] for way in (NUMPY, INSTALLED, LAZY, FUSED))
+        with enabled():
+            _installed(program, inputs, limit)
+    finally:
+        fuse.clear_pool()
     return limit
 
 
@@ -698,11 +702,11 @@ def _in_kernels(program: corpus.Program, inputs: tuple, lazy: Any) -> tuple[int,
     spent = [0]
     run = fuse.Plan.run
 
-    def timed(self: fuse.Plan, group: Any, node: Node) -> bool:
+    def timed(self: fuse.Plan, group: Any, node: Node, quiet: Any = None) -> bool:
         """Compute a group as the plan does, and add up the time."""
         started = time.perf_counter_ns()
         try:
-            return run(self, group, node)
+            return run(self, group, node, quiet)
         finally:
             spent[0] += time.perf_counter_ns() - started
 
@@ -715,14 +719,18 @@ def _in_kernels(program: corpus.Program, inputs: tuple, lazy: Any) -> tuple[int,
     return spent[0], fuse.STATS.fused_nodes
 
 
-def render(limits: list[Limit], size: str, runs: int, alternate: bool) -> str:
+def render(limits: list[Limit], size: str, runs: int, alternate: bool,
+           kept: list[Limit] | None = None,
+           memory_state: mem.MemoryState = mem.MemoryState.DEFAULT) -> str:
     """Write the tables as text.
 
     Args:
-        limits: One per program.
+        limits: One per program from the primary memory state.
         size: The size the programs were run at.
         runs: How many times each way was timed.
         alternate: Whether the ways were timed in turn and not one after another.
+        kept: Optional second set of measurements timed with glibc keeping freed memory.
+        memory_state: The allocator state `limits` were timed in (`DEFAULT` or `KEPT`).
 
     Returns:
         The tables.
@@ -730,7 +738,9 @@ def render(limits: list[Limit], size: str, runs: int, alternate: bool) -> str:
     environment = Environment(loader=FileSystemLoader(TEMPLATES), undefined=StrictUndefined, trim_blocks=True,
                               lstrip_blocks=True, keep_trailing_newline=True)
     return environment.get_template(TABLE_TEMPLATE).render(
-        limits=limits, size=size, runs=runs, alternate=alternate, ns_per_ms=NS_PER_MS, classes=CLASSES, reachable=REACHABLE, short=SHORT, long=LONG)
+        limits=limits, kept=kept or [], memory_label=mem.describe(memory_state),
+        kept_label=mem.describe(mem.MemoryState.KEPT),
+        size=size, runs=runs, alternate=alternate, ns_per_ms=NS_PER_MS, classes=CLASSES, reachable=REACHABLE, short=SHORT, long=LONG)
 
 
 @app.command()
@@ -739,7 +749,12 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
          runs: int = typer.Option(5, help="How many times each way is timed; the quickest counts."),
          alternate: bool = typer.Option(True, "--alternate/--one-after-another",
                                         help="Time the ways in turn, round after round, so that each meets the "
-                                             "process in the same state; or every run of one way before the next.")) -> None:
+                                             "process in the same state; or every run of one way before the next."),
+         memory: mem.MemoryState = typer.Option(mem.MemoryState.BOTH,
+                                                help="Allocator state on Linux/glibc: both (default, prints both "
+                                                     "tables), default (pages given back), or kept (glibc keeps "
+                                                     "freed memory via mallopt). On other platforms only the system "
+                                                     "allocator is timed.")) -> None:
     """Measure how far fusion could take each program, and print the tables.
 
     Args:
@@ -747,19 +762,31 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
         program: Names of the programs to measure; every program when empty.
         runs: How many times each way is timed.
         alternate: Whether the ways are timed in turn and not one after another.
+        memory: Which allocator state(s) to time (`both`, `default`, or `kept`).
     """
+    if memory == mem.MemoryState.KEPT and not mem.can_keep_memory():
+        raise typer.BadParameter("glibc mallopt is not available on this platform", param_hint="--memory")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger(PACKAGE).setLevel(logging.WARNING)
     import hotkernels
-    limits = []
+    chosen = []
     for asked in corpus.by_name(list(program) if program else None):
         if not asked.available:
             log.info("%s is skipped: it needs %s", asked.name, ", ".join(asked.requires))
             continue
         if not asked.eager:
             continue  # A program that gathers by name has no eager run to set its floor against.
-        limits.append(measure(asked, size, runs, hotkernels.enabled, alternate))
-    log.info("%s", render(limits, size, runs, alternate).rstrip("\n"))
+        chosen.append(asked)
+    states = mem.states_for(memory)
+    primary_state = states[0]
+    if primary_state == mem.MemoryState.KEPT:
+        mem.keep_memory()
+    limits = [measure(each, size, runs, hotkernels.enabled, alternate) for each in chosen]
+    kept_limits: list[Limit] | None = None
+    if len(states) > 1 and states[1] == mem.MemoryState.KEPT:
+        mem.keep_memory()
+        kept_limits = [measure(each, size, runs, hotkernels.enabled, alternate) for each in chosen]
+    log.info("%s", render(limits, size, runs, alternate, kept=kept_limits, memory_state=primary_state).rstrip("\n"))
 
 
 if __name__ == "__main__":
