@@ -2559,98 +2559,218 @@ fused_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count)
     return PyLong_FromLong(raised);
 }
 
-/* The sums of `rows` rows of `width` products into `to`: the k-th element of a row is at `columns[k]` in an array of
- * its own, which moves by `steps[k]` bytes from one row to the next, and is multiplied by the k-th element of the row
- * at `pb`, which moves by `sb` from one row to the next and by `eb` from one element to the next. `first` says which
- * side of the product the columns' element is on, as the program wrote it. Each sum starts from 0.0 and adds its
- * rounded products from left to right, as `sum_rows` does. Inlined with a constant `width`. */
-static inline __attribute__((always_inline)) void
-sum_stacked_rows(double *to, const char *const *columns, const npy_intp *steps, const char *pb, npy_intp rows,
-                 int width, npy_intp sb, npy_intp eb, int first, int divide, double by)
+#if defined(__aarch64__)
+/* A rounded product and a rounded sum with their operands in the order given. To the compiler both operations are
+ * commutative, and it may swap the operands of `a * b`: it did, in the loop of `sum_stacked_rows` for `g * stack`.
+ * On ARM64 that changes which of two NaNs the result has, the first operand's, a signalling NaN before a quiet one.
+ * These are the instructions themselves, which it does not swap. Not `volatile`: the compiler may still schedule
+ * them, and they are read before the exceptions are. */
+static inline double
+multiplied_in_order(double left, double right)
 {
+    double result;
+    __asm__("fmul %d0, %d1, %d2" : "=w"(result) : "w"(left), "w"(right));
+    return result;
+}
+
+static inline double
+added_in_order(double left, double right)
+{
+    double result;
+    __asm__("fadd %d0, %d1, %d2" : "=w"(result) : "w"(left), "w"(right));
+    return result;
+}
+#else
+/* On x86-64 which of two NaNs a result has is not specified (prototypes/lazy/kernels/README.md): plain C. */
+#define multiplied_in_order(left, right) ((left) * (right))
+#define added_in_order(left, right) ((left) + (right))
+#endif
+
+/* The sums of `rows` rows of `width` products into `to`: the k-th element of a row is at `columns[k]` in an array of
+ * its own, which moves by `steps[k]` bytes from one row to the next, plus `added[k]` when `adding` is 1, and is
+ * multiplied by the k-th element of the row at `pb`, which moves by `sb` from one row to the next and by `eb` from one
+ * element to the next. `first` says which side of the product the column's element is on, as the program wrote it.
+ * Each addition and product is rounded, and each row added from left to right starting from 0.0, as `sum_rows`
+ * does, with the operands in the program's order: the loop is not made into vectors either way, so the instructions
+ * written out cost nothing here, where a test of each sum for NaN cost a tenth. With `adding`, a column read as it
+ * is has -0.0 added, which gives back every float64 but a signalling NaN, made quiet before the product, which then
+ * may have the other operand's NaN. So on ARM64 it then returns whether any sum is NaN, for `redo_not_a_number_rows`;
+ * a test of which columns to add to, element by element, cost more. Inlined with constant `width`, `first`, `adding`
+ * and `divide`. */
+static inline __attribute__((always_inline)) int
+sum_stacked_rows(double *to, const char *const *columns, const npy_intp *steps, const double *added, const char *pb,
+                 npy_intp rows, int width, npy_intp sb, npy_intp eb, int first, int adding, int divide, double by)
+{
+    /* Copies the compiler keeps in registers. */
     const char *at[LONGEST_SUMMED_ROW];
+    npy_intp step[LONGEST_SUMMED_ROW];
+    double add[LONGEST_SUMMED_ROW];
     for (int each = 0; each < width; each++) {
         at[each] = columns[each];
+        step[each] = steps[each];
+        add[each] = added[each];
     }
+    int unordered = 0;
     for (npy_intp row = 0; row < rows; row++) {
         double total = 0.0;
         for (int each = 0; each < width; each++) {
             double stacked = *(const double *)at[each], other = *(const double *)(pb + each * eb);
-            double product = first ? stacked * other : other * stacked;
-            total += product;
-            at[each] += steps[each];
+            if (adding) {
+                /* The number is never NaN (`fuse._folded_column`), so either order gives the column's NaN. */
+                stacked += add[each];
+            }
+            double product = first ? multiplied_in_order(stacked, other) : multiplied_in_order(other, stacked);
+            total = added_in_order(total, product);
+            at[each] += step[each];
         }
-        if (divide) {
-            to[row] = total / by;
-        } else {
-            to[row] = total;
+        to[row] = divide ? total / by : total;
+#if defined(__aarch64__)
+        if (adding) {
+            unordered |= total != total;
         }
+#endif
         pb += sb;
     }
+    return unordered;
 }
 
 /* What `sum_stacked_rows` gives for rows of two, where each column's elements are adjacent and so are the other
  * operand's: a loop of constant strides, which the compiler turns into vectors. The arithmetic of each row is the
- * same two rounded products and two rounded additions. */
-static void
-sum_stacked_pairs(double *to, const double *c0, const double *c1, const double *other, npy_intp rows, int first,
-                  int divide, double by)
+ * same: `t0` and `t1` added to the columns' elements when `adding` is 1, two rounded products and two rounded
+ * additions, in the program's order as written, but the compiler may swap the operands of a product, which changes
+ * only which of two NaNs a result has. So on ARM64 it returns whether any sum is NaN, a test the vectors make at no
+ * cost here, and `redo_not_a_number_rows` makes such a row again. Inlined with constant `adding` and `divide`. */
+static inline __attribute__((always_inline)) int
+sum_stacked_pairs(double *to, const double *c0, const double *c1, double t0, double t1, const double *other,
+                  npy_intp rows, int first, int adding, int divide, double by)
 {
+    int unordered = 0;
     if (first) {
-        if (!divide) {
-            for (npy_intp row = 0; row < rows; row++) {
-                double total = 0.0;
-                double product = c0[row] * other[2 * row];
-                total += product;
-                product = c1[row] * other[2 * row + 1];
-                total += product;
-                to[row] = total;
+        for (npy_intp row = 0; row < rows; row++) {
+            double a = c0[row], b = c1[row];
+            if (adding) {
+                a += t0;
+                b += t1;
             }
-        } else {
-            for (npy_intp row = 0; row < rows; row++) {
-                double total = 0.0;
-                double product = c0[row] * other[2 * row];
-                total += product;
-                product = c1[row] * other[2 * row + 1];
-                total += product;
-                to[row] = total / by;
-            }
+            double total = 0.0;
+            double product = a * other[2 * row];
+            total += product;
+            product = b * other[2 * row + 1];
+            total += product;
+            to[row] = divide ? total / by : total;
+#if defined(__aarch64__)
+            unordered |= total != total;
+#endif
         }
-        return;
+        return unordered;
     }
-    if (!divide) {
-        for (npy_intp row = 0; row < rows; row++) {
-            double total = 0.0;
-            double product = other[2 * row] * c0[row];
-            total += product;
-            product = other[2 * row + 1] * c1[row];
-            total += product;
-            to[row] = total;
+    for (npy_intp row = 0; row < rows; row++) {
+        double a = c0[row], b = c1[row];
+        if (adding) {
+            a += t0;
+            b += t1;
         }
-    } else {
-        for (npy_intp row = 0; row < rows; row++) {
-            double total = 0.0;
-            double product = other[2 * row] * c0[row];
-            total += product;
-            product = other[2 * row + 1] * c1[row];
-            total += product;
-            to[row] = total / by;
-        }
+        double total = 0.0;
+        double product = other[2 * row] * a;
+        total += product;
+        product = other[2 * row + 1] * b;
+        total += product;
+        to[row] = divide ? total / by : total;
+#if defined(__aarch64__)
+        unordered |= total != total;
+#endif
+    }
+    return unordered;
+}
+
+/* `sum_stacked_rows` for a `width` that is not constant: a loop for each. Inlined with constant `first`, `adding`
+ * and `divide`. */
+static inline __attribute__((always_inline)) int
+sum_stacked_widths(double *to, const char *const *columns, const npy_intp *steps, const double *added,
+                   const char *pb, npy_intp rows, int width, npy_intp sb, npy_intp eb, int first, int adding,
+                   int divide, double by)
+{
+    switch (width) {
+    case 2: return sum_stacked_rows(to, columns, steps, added, pb, rows, 2, sb, eb, first, adding, divide, by);
+    case 3: return sum_stacked_rows(to, columns, steps, added, pb, rows, 3, sb, eb, first, adding, divide, by);
+    case 4: return sum_stacked_rows(to, columns, steps, added, pb, rows, 4, sb, eb, first, adding, divide, by);
+    case 5: return sum_stacked_rows(to, columns, steps, added, pb, rows, 5, sb, eb, first, adding, divide, by);
+    case 6: return sum_stacked_rows(to, columns, steps, added, pb, rows, 6, sb, eb, first, adding, divide, by);
+    default: return sum_stacked_rows(to, columns, steps, added, pb, rows, 7, sb, eb, first, adding, divide, by);
     }
 }
 
-/* `stacked_row_sums(out, columns, other, first, count)`: the sum along the last axis of `np.dstack(columns) * other`,
- * or of `other * np.dstack(columns)` when `first` is 0, into `out`, with no array of the columns side by side and
- * none of products; and each sum divided by `count` after, unless it is 0. `columns` is a tuple of 2 to
- * LONGEST_SUMMED_ROW float64 arrays of two dimensions and one shape, at any strides; `other` is a float64 array of
- * that shape with one more axis, as long as there are columns; `out` is a C-contiguous float64 array of as many
- * elements as a column has. Returns the exceptions raised, or DECLINED for arrays it does not take. */
+/* One line of `stacked_row_sums`: the rows of a column's first axis, by the loop for `width`, `adding` and `divide`,
+ * each constant where it is inlined. Returns whether any sum is to be made again (`sum_stacked_pairs`). */
+static inline __attribute__((always_inline)) int
+sum_stacked_line(double *to, const char *const *columns, const npy_intp *steps, const double *added, const char *pb,
+                 npy_intp rows, int width, npy_intp sb, npy_intp eb, int first, int adjacent, int adding,
+                 int divide, double by)
+{
+    if (adjacent) {
+        return sum_stacked_pairs(to, (const double *)columns[0], (const double *)columns[1], added[0], added[1],
+                                 (const double *)pb, rows, first, adding, divide, by);
+    }
+    /* `first` constant in each loop: with it a variable, the compiler made both products of every element, which it
+     * may do with instructions that only compute, and chose one. */
+    return first ? sum_stacked_widths(to, columns, steps, added, pb, rows, width, sb, eb, 1, adding, divide, by)
+                 : sum_stacked_widths(to, columns, steps, added, pb, rows, width, sb, eb, 0, adding, divide, by);
+}
+
+/* Each row of one line whose sum is NaN made again, its products and sums with their operands in the program's
+ * order, so that the NaN has NumPy's bits: for `sum_stacked_pairs`, whose vectors the compiler may make with the
+ * operands of a product swapped, and for `sum_stacked_rows` with numbers added. The arguments are those of
+ * `sum_stacked_rows`, but for `folded`, which has bit k set where the k-th column is made with its addend and clear
+ * where it is read as it is: a column read as it is gets no addition here, which would make a signalling NaN quiet
+ * before the product. A result that is not NaN is the same whichever way round its operations are written, and so
+ * are the exceptions, which this raises a second time and which are kept as the first raised them. On x86-64 which
+ * of two NaNs a result has is not specified (prototypes/lazy/kernels/README.md), and nothing is done. */
+static void
+redo_not_a_number_rows(double *to, const char *const *columns, const npy_intp *steps, const double *added,
+                       const char *pb, npy_intp rows, int width, npy_intp sb, npy_intp eb, int first, int folded,
+                       int divide, double by)
+{
+#if defined(__aarch64__)
+    for (npy_intp row = 0; row < rows; row++) {
+        if (to[row] == to[row]) {
+            continue;
+        }
+        const char *line = pb + row * sb;
+        double total = 0.0;
+        for (int each = 0; each < width; each++) {
+            double stacked = *(const double *)(columns[each] + row * steps[each]);
+            double other = *(const double *)(line + each * eb);
+            if (folded & (1 << each)) {
+                /* The number is never NaN (`fuse._folded_column`), so either order gives the column's NaN. */
+                stacked = added_in_order(stacked, added[each]);
+            }
+            double product = first ? multiplied_in_order(stacked, other) : multiplied_in_order(other, stacked);
+            total = added_in_order(total, product);
+        }
+        to[row] = divide ? total / by : total;
+    }
+#else
+    (void)to; (void)columns; (void)steps; (void)added; (void)pb; (void)rows; (void)width; (void)sb; (void)eb;
+    (void)first; (void)folded; (void)divide; (void)by;
+#endif
+}
+
+/* `stacked_row_sums(out, columns, other, first, count, addends)`: the sum along the last axis of
+ * `np.dstack(columns) * other`, or of `other * np.dstack(columns)` when `first` is 0, into `out`, with no array of
+ * the columns side by side and none of products; and each sum divided by `count` after, unless it is 0. `columns` is
+ * a tuple of 2 to LONGEST_SUMMED_ROW float64 arrays of two dimensions and one shape, at any strides; `other` is a
+ * float64 array of that shape with one more axis, as long as there are columns; `out` is a C-contiguous float64
+ * array of as many elements as a column has. `addends` is None, or a tuple of a float or None for each column: a
+ * float is added to each of the column's elements as it is read, and rounded, and None reads them as they are.
+ * `np.dstack((x - 1, y))` is the columns `x` and `y` with the addends -1.0 and None, and no array of `x - 1`.
+ * Returns the exceptions raised, the additions' among them, or DECLINED for arrays it does not take. */
 static PyObject *
 fused_stacked_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count)
 {
-    if (count != 5 || !PyArray_CheckExact(args[0]) || !PyTuple_CheckExact(args[1]) || !PyArray_CheckExact(args[2])
-        || !PyLong_CheckExact(args[3]) || !PyLong_CheckExact(args[4])) {
-        PyErr_SetString(PyExc_TypeError, "stacked_row_sums(out, columns, other, first, count)");
+    if (count != 6 || !PyArray_CheckExact(args[0]) || !PyTuple_CheckExact(args[1]) || !PyArray_CheckExact(args[2])
+        || !PyLong_CheckExact(args[3]) || !PyLong_CheckExact(args[4])
+        || (args[5] != Py_None && !PyTuple_CheckExact(args[5]))) {
+        PyErr_SetString(PyExc_TypeError, "stacked_row_sums(out, columns, other, first, count, addends)");
         return NULL;
     }
     long first = PyLong_AsLong(args[3]), divisor = PyLong_AsLong(args[4]);
@@ -2664,7 +2784,26 @@ fused_stacked_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count
         || !PyArray_IS_C_CONTIGUOUS(out) || !PyArray_ISWRITEABLE(out) || PyArray_SIZE(out) * stacked != PyArray_SIZE(other)) {
         return PyLong_FromLong(DECLINED);
     }
-    int width = (int)stacked;
+    int width = (int)stacked, adding = args[5] != Py_None, folded = 0;
+    double added[LONGEST_SUMMED_ROW];
+    if (adding && PyTuple_GET_SIZE(args[5]) != stacked) {
+        return PyLong_FromLong(DECLINED);
+    }
+    for (int each = 0; each < width; each++) {
+        PyObject *addend = adding ? PyTuple_GET_ITEM(args[5], each) : Py_None;
+        if (addend == Py_None) {
+            /* -0.0: its addition gives back every float64 with its bits, a zero of either sign included, but for
+             * a signalling NaN, which comes back quiet. A product of it then has another NaN's bits, if the other
+             * operand is one, and `redo_not_a_number_rows` makes such a row again without the addition. */
+            added[each] = -0.0;
+            continue;
+        }
+        added[each] = PyFloat_AsDouble(addend);
+        if (added[each] == -1.0 && PyErr_Occurred()) {
+            return NULL;
+        }
+        folded |= 1 << each;
+    }
     const npy_intp *shape = PyArray_DIMS(other), *sb = PyArray_STRIDES(other);
     const char *columns[LONGEST_SUMMED_ROW];
     npy_intp steps[LONGEST_SUMMED_ROW], lines[LONGEST_SUMMED_ROW];
@@ -2694,27 +2833,21 @@ fused_stacked_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count
     double by = divide ? (double)divisor : 1.0;
     hw_flags_clear();
     for (npy_intp line = 0; line < shape[0]; line++) {
-        if (adjacent) {
-            sum_stacked_pairs(to, (const double *)columns[0], (const double *)columns[1], (const double *)pb, rows,
-                              (int)first, divide, by);
-        } else if (!divide) {
-            switch (width) {
-            case 2: sum_stacked_rows(to, columns, steps, pb, rows, 2, sb[1], sb[2], (int)first, 0, 1.0); break;
-            case 3: sum_stacked_rows(to, columns, steps, pb, rows, 3, sb[1], sb[2], (int)first, 0, 1.0); break;
-            case 4: sum_stacked_rows(to, columns, steps, pb, rows, 4, sb[1], sb[2], (int)first, 0, 1.0); break;
-            case 5: sum_stacked_rows(to, columns, steps, pb, rows, 5, sb[1], sb[2], (int)first, 0, 1.0); break;
-            case 6: sum_stacked_rows(to, columns, steps, pb, rows, 6, sb[1], sb[2], (int)first, 0, 1.0); break;
-            default: sum_stacked_rows(to, columns, steps, pb, rows, 7, sb[1], sb[2], (int)first, 0, 1.0); break;
-            }
+        int unordered;
+        if (!divide) {
+            unordered = adding
+                ? sum_stacked_line(to, columns, steps, added, pb, rows, width, sb[1], sb[2], (int)first, adjacent, 1, 0, 1.0)
+                : sum_stacked_line(to, columns, steps, added, pb, rows, width, sb[1], sb[2], (int)first, adjacent, 0, 0, 1.0);
         } else {
-            switch (width) {
-            case 2: sum_stacked_rows(to, columns, steps, pb, rows, 2, sb[1], sb[2], (int)first, 1, by); break;
-            case 3: sum_stacked_rows(to, columns, steps, pb, rows, 3, sb[1], sb[2], (int)first, 1, by); break;
-            case 4: sum_stacked_rows(to, columns, steps, pb, rows, 4, sb[1], sb[2], (int)first, 1, by); break;
-            case 5: sum_stacked_rows(to, columns, steps, pb, rows, 5, sb[1], sb[2], (int)first, 1, by); break;
-            case 6: sum_stacked_rows(to, columns, steps, pb, rows, 6, sb[1], sb[2], (int)first, 1, by); break;
-            default: sum_stacked_rows(to, columns, steps, pb, rows, 7, sb[1], sb[2], (int)first, 1, by); break;
-            }
+            unordered = adding
+                ? sum_stacked_line(to, columns, steps, added, pb, rows, width, sb[1], sb[2], (int)first, adjacent, 1, 1, by)
+                : sum_stacked_line(to, columns, steps, added, pb, rows, width, sb[1], sb[2], (int)first, adjacent, 0, 1, by);
+        }
+        if (unordered) {
+            /* Rare: a line with a NaN among its sums, where the loop could not keep the program's order. A second
+             * pass over every line to find them cost a line of perlin-numpy half as much again. */
+            redo_not_a_number_rows(to, columns, steps, added, pb, rows, width, sb[1], sb[2], (int)first, folded,
+                                   divide, by);
         }
         to += rows;
         pb += sb[0];
@@ -2962,7 +3095,7 @@ fused_reduce_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
 
 static PyMethodDef methods[] = {
     {"stacked_row_sums", (PyCFunction)(void (*)(void))fused_stacked_row_sums, METH_FASTCALL,
-     "stacked_row_sums(out, columns, other, first, count) -> the exceptions raised, or DECLINED"},
+     "stacked_row_sums(out, columns, other, first, count, addends) -> the exceptions raised, or DECLINED"},
     {"assign",(PyCFunction)(void (*)(void))fused_assign, METH_FASTCALL,
      "assign(part, values) -> whether the rows of `values` were copied into `part`"},
     {"elementwise", (PyCFunction)(void (*)(void))fused_elementwise, METH_FASTCALL,

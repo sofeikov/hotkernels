@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import gc
 import itertools
+import math
 import platform
 import subprocess
 import tracemalloc
@@ -2473,16 +2474,27 @@ def test_what_a_sum_of_arrays_side_by_side_does_not_take_is_numpys():
                     reason="which of two NaNs a product has is not NumPy's to say on x86-64: prototypes/lazy/kernels/README.md")
 def test_a_product_of_two_not_a_numbers_with_arrays_side_by_side_is_numpys():
     """A product of two NaNs has the bits of one of them, by the side it is on: the pass multiplies in the order
-    the program wrote, so on ARM64 each result has the bits NumPy's has."""
+    the program wrote, so on ARM64 each result has the bits NumPy's has: with columns read as they are and with
+    columns made inside the pass, by the loop for adjacent elements and by the one for any strides."""
     marked = numpy.array([0x7FF8000000000123, 0xFFF8000000000456, 0x7FF0000000000789], numpy.uint64).view(numpy.float64)
     a, b = numpy.tile(marked, (20, 3)), numpy.tile(marked[::-1], (20, 3))
     g = numpy.dstack((numpy.tile(numpy.roll(marked, 1), (20, 3)), numpy.full((20, 9), 0.0)))
-    for write in (lambda np, a, b, g: np.sum(np.dstack((a, b)) * g, 2), lambda np, a, b, g: np.sum(g * np.dstack((a, b)), 2)):
-        with numpy.errstate(all="ignore"):
-            expected = write(numpy, a, b, g)
-            got = write(lazy, lazy.asarray(a), lazy.asarray(b), lazy.asarray(g)).gather()
-        assert laid_the_same(expected, got)
-    assert stacked_sums_made() == 2
+    # The same, each column every other element of an array twice as wide, and so not adjacent.
+    wide = numpy.repeat(numpy.dstack((a, b)), 2, axis=1)
+    writes = (
+        lambda np, a, b, g: np.sum(np.dstack((a, b)) * g, 2),
+        lambda np, a, b, g: np.sum(g * np.dstack((a, b)), 2),
+        lambda np, a, b, g: np.sum(np.dstack((a - 1, b + 2.5)) * g, 2),
+        lambda np, a, b, g: np.sum(g * np.dstack((a, 2.5 + b)), 2),
+        lambda np, a, b, g: np.sum(g * np.dstack((a - 0.0, b)), 2),
+    )
+    for write in writes:
+        for x, y in ((a, b), (wide[:, ::2, 0], wide[:, ::2, 1])):
+            with numpy.errstate(all="ignore"):
+                expected = write(numpy, x, y, g)
+                got = write(lazy, lazy.asarray(x), lazy.asarray(y), lazy.asarray(g)).gather()
+            assert laid_the_same(expected, got)
+    assert stacked_sums_made() == 2 * len(writes)
 
 
 def test_an_exception_of_a_sum_of_arrays_side_by_side_is_numpys():
@@ -2510,6 +2522,137 @@ def test_an_exception_of_a_sum_of_arrays_side_by_side_is_numpys():
     with numpy.errstate(over="ignore"):
         wanted = write(numpy, huge, g)
         pending = write(lazy, lazy.asarray(huge), lazy.asarray(g))
+    assert same(wanted, pending.gather()) and stacked_sums_made() == 1
+
+
+# The numbers a column of the stack is an array plus or minus: whole and fractional, of Python's and of NumPy's
+# types, both zeros, an infinity, and a whole number beyond 2**53 that NumPy rounds to a float64.
+FOLDED_NUMBERS = (1, 2.5, numpy.float64(-0.75), numpy.int64(3), numpy.int32(-2), 0.0, -0.0, math.inf,
+                  numpy.uint64(2 ** 53 + 1))
+
+
+@pytest.mark.parametrize("number", FOLDED_NUMBERS, ids=repr)
+@pytest.mark.parametrize("special", (False, True))
+def test_a_column_that_is_an_array_and_a_number_is_made_inside_the_pass(number: Any, special: bool):
+    """`np.dstack((x - 1, y))`, `x + s` and `s + x`, in any column, on either side of the product, with NaNs,
+    infinities and signed zeros among the elements: NumPy's bits and layout, by one pass that makes no array of
+    the column."""
+    a, b, c = arrays(3, (40, 50, 3), special)
+    (g,) = arrays(1, (40, 50, 3), special)
+    cases = (
+        (lambda np, a, b, c, g, s: np.sum(np.dstack((a[:, :, 0] - s, a[:, :, 1])) * g[:, :, :2], 2), 1),
+        (lambda np, a, b, c, g, s: np.sum(np.dstack((a[:, :, 0], a[:, :, 1] - s)) * g[:, :, :2], 2), 1),
+        (lambda np, a, b, c, g, s: np.sum(np.dstack((a[:, :, 0] - s, a[:, :, 1] - s)) * g[:, :, 1:], 2), 2),
+        (lambda np, a, b, c, g, s: np.sum(g[:, :, :2] * np.dstack((b[:, :, 2] + s, s + c[:, :, 0])), -1), 2),
+        (lambda np, a, b, c, g, s: np.mean(np.dstack((a[:, :, 0] - s, b[:, :, 0], c[:, :, 2] + s)) * g, 2), 2),
+        (lambda np, a, b, c, g, s: np.sum(np.dstack((np.ascontiguousarray(a[:, :, 0]) - s,
+                                                     np.ascontiguousarray(a[:, :, 1]))) * g[:, :, :2], 2), 1),
+    )
+    for write, folded in cases:
+        fuse.STATS.fused_nodes = 0
+        with numpy.errstate(all="ignore"):
+            expected = write(numpy, a, b, c, g, number)
+            got = write(lazy, *(lazy.asarray(each) for each in (a, b, c, g)), number).gather()
+        if special and platform.machine() not in ARM64_MACHINES:
+            assert (same_but_for_which_nan(expected, got) and expected.strides == got.strides
+                    and str(expected.flags) == str(got.flags))
+        else:
+            assert laid_the_same(expected, got)
+        # The stack, the product and each column made inside.
+        assert fuse.STATS.fused_nodes == 2 + folded
+    assert stacked_sums_made() == len(cases)
+
+
+def test_the_noise_programs_ramps_make_no_array_of_a_column():
+    """perlin-numpy's four ramps of one octave, `grid[:, :, 0] - 1` among their columns: NumPy's bits, and one
+    pass each that computes the differences inside."""
+    rng = numpy.random.default_rng(SEED)
+    grid, gradients = rng.random((64, 64, 2)), rng.standard_normal((72, 72, 2))
+    def ramps(np: Any, grid: Any, gradients: Any) -> Any:
+        """The four ramps."""
+        n00 = np.sum(np.dstack((grid[:, :, 0], grid[:, :, 1])) * gradients[:-8, :-8], 2)
+        n10 = np.sum(np.dstack((grid[:, :, 0] - 1, grid[:, :, 1])) * gradients[8:, :-8], 2)
+        n01 = np.sum(np.dstack((grid[:, :, 0], grid[:, :, 1] - 1)) * gradients[:-8, 8:], 2)
+        n11 = np.sum(np.dstack((grid[:, :, 0] - 1, grid[:, :, 1] - 1)) * gradients[8:, 8:], 2)
+        return (n00 + n10) * 0.5 + n01 * n11
+    assert laid_the_same(ramps(numpy, grid, gradients), ramps(lazy, lazy.asarray(grid), lazy.asarray(gradients)).gather())
+    assert stacked_sums_made() == 4 and fuse.STATS.fused_nodes >= 4 * 2 + 4
+
+
+def test_a_column_something_else_reads_is_computed_by_itself():
+    """A column the program holds, one another node reads as well, `s - x`, a number that is NaN, another
+    operation and a difference of two arrays: the column is NumPy's call, made before the pass, and the results
+    NumPy's."""
+    a, b = arrays(2, (30, 40))
+    (g,) = arrays(1, (30, 40, 2))
+    la, lb, lg = lazy.asarray(a), lazy.asarray(b), lazy.asarray(g)
+    held = la - 1
+    total = lazy.sum(lazy.dstack((held, lb)) * lg, 2)
+    assert laid_the_same(numpy.sum(numpy.dstack((a - 1, b)) * g, 2), total.gather())
+    assert same(a - 1, held.gather()) and fuse.STATS.fused_nodes == 2
+    def twice(np: Any, a: Any, b: Any, g: Any) -> Any:
+        """A column the sum reads, and a product reads too."""
+        column = a - 1
+        return np.sum(np.dstack((column, b)) * g, 2) * column
+    cases = (
+        twice,
+        lambda np, a, b, g: np.sum(np.dstack((1 - a, b)) * g, 2),
+        lambda np, a, b, g: np.sum(np.dstack((a, b - np.nan)) * g, 2),
+        lambda np, a, b, g: np.sum(np.dstack((a * 2.0, b)) * g, 2),
+        lambda np, a, b, g: np.sum(np.dstack((a - b, b)) * g, 2),
+    )
+    for write in cases:
+        fuse.STATS.fused_nodes = 0
+        assert laid_the_same(write(numpy, a, b, g), write(lazy, la, lb, lg).gather())
+        assert fuse.STATS.fused_nodes == 2
+    assert stacked_sums_made() == 1 + len(cases)
+
+
+@pytest.mark.parametrize("operation", ("subtract", "add"))
+def test_an_exception_of_a_column_made_inside_the_pass_is_numpys(operation: str):
+    """An overflow or an invalid operation in a column drops the pass, and NumPy's calls warn on the line of the
+    column, or raise; ignored where the column was written, while the product is watched, the results are NumPy's
+    all the same; ignored everywhere, the pass is made."""
+    big, inf = (1e308, math.inf) if operation == "subtract" else (-1e308, -math.inf)
+    x, y = numpy.full((30, 40), 1e308), numpy.full((30, 40), 0.5)
+    x[0, 0] = math.inf
+    g = numpy.full((30, 40, 2), 0.5)
+    def write(np: Any, x: Any, y: Any, g: Any, s: float) -> Any:
+        """The sum, on one line: a subtraction of the negated number is the addition."""
+        return np.sum(np.dstack((x - s if operation == "subtract" else x + s, y)) * g, 2)
+    for s in (-big, inf):
+        fuse._flagged.clear()
+        with warnings.catch_warnings(record=True) as expected:
+            warnings.simplefilter("always")
+            wanted = write(numpy, x, y, g, s)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            got = write(lazy, lazy.asarray(x), lazy.asarray(y), lazy.asarray(g), s)
+            got = got.gather()
+        assert same(wanted, got) and expected
+        assert [str(warning.message) for warning in caught] == [str(warning.message) for warning in expected]
+        assert operation in str(expected[0].message)
+    assert fuse.STATS.flagged == 2 and stacked_sums_made() == 0
+    fuse._flagged.clear()
+    with numpy.errstate(over="raise"):
+        pending = write(lazy, lazy.asarray(x), lazy.asarray(y), lazy.asarray(g), -big)
+    with pytest.raises(FloatingPointError, match=f"overflow encountered in {operation}"):
+        pending.gather()
+    fuse._flagged.clear()
+    with numpy.errstate(over="ignore"):
+        column = lazy.asarray(x) - (-big) if operation == "subtract" else lazy.asarray(x) + (-big)
+        with numpy.errstate(over="ignore"):
+            wanted = numpy.sum(numpy.dstack((x - (-big) if operation == "subtract" else x + (-big), y)) * g, 2)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got = lazy.sum(lazy.dstack((column, lazy.asarray(y))) * lazy.asarray(g), 2)
+        del column
+        got = got.gather()
+    assert same(wanted, got) and not caught and stacked_sums_made() == 0
+    fuse._flagged.clear()
+    with numpy.errstate(all="ignore"):
+        wanted = write(numpy, x, y, g, -big)
+        pending = write(lazy, lazy.asarray(x), lazy.asarray(y), lazy.asarray(g), -big)
     assert same(wanted, pending.gather()) and stacked_sums_made() == 1
 
 

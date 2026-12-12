@@ -920,11 +920,13 @@ The ten programs, the nine issues built and the corpus, on an Apple M1 Pro under
 
 ### The stack a sum reads
 
-Built later, for [lazy-shapes-design.md](lazy-shapes-design.md#arrays-side-by-side-summed-along-the-new-axis), on the Apple M1 Pro.
+Built later, for [lazy-shapes-design.md](lazy-shapes-design.md#arrays-side-by-side-summed-along-the-new-axis), on the Apple M1 Pro and timed on the Intel Core i5-14600KF as well ([issue 412](https://github.com/sofeikov/hotkernels/issues/412)).
 
 - **`np.dstack` was among the calls made at once,** 20 times in `perlin_noise`: each of its dot products, `np.sum(np.dstack((x, y)) * g, 2)`, wrote the two arrays side by side into 67 MB before the pass that multiplies and adds read them.
-- **It is a node now, and the pass reads the two arrays where they are.** The line is 1.8 to 2.6 times as fast as it was in the layer, with NumPy's bits; the law is the record `stack-fold`.
-- **`perlin_noise` is 250 ms fused where it was 316 ms,** at the large size, the quickest of seven rounds: 4.60x of plain NumPy from 3.52x, and 1.77x of the eager program under `install()` from 1.30x. The figures of the sections above are of their own rounds and are not taken again. On x86-64 it is not measured ([issue 412](https://github.com/sofeikov/hotkernels/issues/412)).
+- **It is a node now, and the pass reads the two arrays where they are.** The line is 1.8 to 2.6 times as fast as it was in the layer on the M1 Pro (and 2.9 to 3.4 times as fast on the i5-14600KF), with NumPy's bits; the law is the record `stack-fold`.
+- **`perlin_noise` on the M1 Pro is 250 ms fused where it was 316 ms,** at the large size, the quickest of seven rounds: 4.60x of plain NumPy from 3.52x, and 1.77x of the eager program under `install()` from 1.30x. The figures of the sections above are of their own rounds and are not taken again.
+- **A column `x - 1` is made as the pass reads it,** fifteen of the twenty lines having one or two: on the M1 Pro `perlin_noise` is 230 ms fused where the round beside it took 249 ms, 4.89x of plain NumPy, with 1,007 MB of new arrays where there were 1,678 ([lazy-shapes-design.md](lazy-shapes-design.md#what-it-gives)).
+- **On the Intel Core i5-14600KF** (pinned to one performance core, quickest of seven rounds in turn, loads 0.43–0.47): `perlin_noise` goes from 756.7 ms fused (2.78x of NumPy, 1.58x of `install()`, 3,020 MB) with `fuse.STACKED = False`, to 517.4 ms (4.06x / 2.30x, 1,678 MB) with `stack-fold`, to 430.8 ms (4.82x of plain NumPy, 2.78x of `install()`, 1,007 MB) with the `x - 1` columns computed inside the pass.
 
 ## What is open
 
