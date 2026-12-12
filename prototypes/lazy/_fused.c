@@ -39,10 +39,19 @@
 #include <Python.h>
 #include <fenv.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <numpy/arrayobject.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#endif
+#if !defined(_WIN32)
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 #endif
 
 /* The most dimensions an expression may have here. More are declined. */
@@ -3093,6 +3102,626 @@ fused_reduce_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
     return Py_BuildValue("(di)", answer, raised);
 }
 
+/* ---- Capped mmap buffer pool for NumPy array allocations (issue 326) ----
+ *
+ * On Linux with glibc, freeing large temporary arrays (>= mmap_threshold or at
+ * the top of the brk heap) returns their pages to the OS, so the next array of
+ * that size pays kernel zero-fill minor page faults (a quarter of `veros_eos`,
+ * a third of `hdiff`, a fifth of `prysm_zernike` and `veros_tke`).
+ *
+ * Installed as a NumPy `PyDataMem_Handler` while `fuse.enable()` is active,
+ * this pool backs allocations of `POOL_MIN_BYTES` (256 KiB) or more with
+ * anonymous `mmap` regions and caches freed regions up to `pool_cap_bytes`
+ * (LRU eviction via `munmap`). Using `mmap` directly instead of `malloc` keeps
+ * the pool completely isolated from glibc's `brk` heap (so alternating with
+ * plain NumPy does not pin glibc's heap top), handles arrays of any size
+ * (including > 32 MiB like `hdiff`), and keeps `arr.flags.owndata == True` and
+ * `arr.base is None` on every returned array. Each region gets a staggered
+ * 256-byte offset inside an extra 4 KiB page to avoid 4K-aliasing stalls on
+ * x86-64 while staying 256-byte aligned.
+ */
+
+#define POOL_MIN_BYTES ((size_t)256U * 1024U)
+#define POOL_DEFAULT_CAP_BYTES ((size_t)512U * 1024U * 1024U)
+#define POOL_STAGGER_BYTES ((size_t)4096U)
+#define POOL_STAGGER_SLOTS 16U
+#define POOL_STAGGER_STEP ((size_t)256U)
+#define POOL_SLACK_DENOM 4U
+#define POOL_MAX_BLOCKS 512U
+#define LIVE_INITIAL_CAP 256U
+#define LIVE_TOMBSTONE ((void *)(uintptr_t)1)
+
+#if !defined(_WIN32)
+
+typedef struct {
+    void *ptr;
+    void *base;
+    size_t mmap_size;
+    size_t offset;
+} pool_live_entry;
+
+typedef struct {
+    void *base;
+    size_t mmap_size;
+    size_t offset;
+} pool_cached_block;
+
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static size_t pool_page_size = 4096U;
+static size_t pool_cap_bytes = POOL_DEFAULT_CAP_BYTES;
+static int pool_caching = 0;
+static int pool_installed = 0;
+static PyObject *pool_capsule = NULL;
+static PyObject *pool_prev_handler = NULL;
+
+static pool_cached_block pool_cached[POOL_MAX_BLOCKS];
+static size_t pool_cached_count = 0;
+static size_t pool_cached_bytes = 0;
+static size_t pool_live_bytes = 0;
+static unsigned int pool_stagger = 0;
+
+static pool_live_entry *pool_live = NULL;
+static size_t pool_live_cap = 0;
+static size_t pool_live_count = 0;
+static size_t pool_live_used = 0;
+
+static unsigned long long pool_stat_hits = 0;
+static unsigned long long pool_stat_misses = 0;
+static unsigned long long pool_stat_returned = 0;
+static unsigned long long pool_stat_evicted = 0;
+static size_t pool_stat_peak_bytes = 0;
+
+static size_t
+pool_hash_ptr(void *ptr)
+{
+    uint64_t x = (uint64_t)(uintptr_t)ptr;
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return (size_t)x;
+}
+
+static int
+pool_live_rehash(size_t new_cap)
+{
+    pool_live_entry *fresh = (pool_live_entry *)calloc(new_cap, sizeof(pool_live_entry));
+    if (fresh == NULL) {
+        return 0;
+    }
+    size_t mask = new_cap - 1U;
+    for (size_t i = 0; i < pool_live_cap; i++) {
+        void *p = pool_live[i].ptr;
+        if (p == NULL || p == LIVE_TOMBSTONE) {
+            continue;
+        }
+        size_t slot = pool_hash_ptr(p) & mask;
+        while (fresh[slot].ptr != NULL) {
+            slot = (slot + 1U) & mask;
+        }
+        fresh[slot] = pool_live[i];
+    }
+    free(pool_live);
+    pool_live = fresh;
+    pool_live_cap = new_cap;
+    pool_live_used = pool_live_count;
+    return 1;
+}
+
+static int
+pool_live_insert(void *ptr, void *base, size_t mmap_size, size_t offset)
+{
+    if (pool_live_cap == 0) {
+        if (!pool_live_rehash(LIVE_INITIAL_CAP)) {
+            return 0;
+        }
+    } else if ((pool_live_used + 1U) * 2U > pool_live_cap) {
+        size_t new_cap = (pool_live_count * 4U >= pool_live_cap) ? (pool_live_cap * 2U) : pool_live_cap;
+        if (!pool_live_rehash(new_cap)) {
+            return 0;
+        }
+    }
+    size_t mask = pool_live_cap - 1U;
+    size_t slot = pool_hash_ptr(ptr) & mask;
+    size_t first_tomb = pool_live_cap;
+    while (pool_live[slot].ptr != NULL) {
+        if (pool_live[slot].ptr == LIVE_TOMBSTONE && first_tomb == pool_live_cap) {
+            first_tomb = slot;
+        }
+        slot = (slot + 1U) & mask;
+    }
+    if (first_tomb != pool_live_cap) {
+        slot = first_tomb;
+    } else {
+        pool_live_used++;
+    }
+    pool_live[slot].ptr = ptr;
+    pool_live[slot].base = base;
+    pool_live[slot].mmap_size = mmap_size;
+    pool_live[slot].offset = offset;
+    pool_live_count++;
+    return 1;
+}
+
+static int
+pool_live_find(void *ptr, pool_live_entry *out, int remove)
+{
+    if (pool_live_cap == 0 || pool_live_count == 0) {
+        return 0;
+    }
+    size_t mask = pool_live_cap - 1U;
+    size_t slot = pool_hash_ptr(ptr) & mask;
+    for (size_t probed = 0; probed < pool_live_cap; probed++) {
+        void *p = pool_live[slot].ptr;
+        if (p == NULL) {
+            return 0;
+        }
+        if (p == ptr) {
+            *out = pool_live[slot];
+            if (remove) {
+                pool_live[slot].ptr = LIVE_TOMBSTONE;
+                pool_live_count--;
+            }
+            return 1;
+        }
+        slot = (slot + 1U) & mask;
+    }
+    return 0;
+}
+
+static void
+pool_madvise_hugepage(void *ptr, size_t size)
+{
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    /* Match NumPy's default allocator (`alloc.c`): advise 2 MiB transparent huge pages
+     * on the 2 MiB-aligned interior of allocations >= 4 MiB so overflow blocks do not
+     * fall back to 4 KiB page faults on Linux systems with THP set to `madvise`. */
+    const size_t huge = (size_t)2U * 1024U * 1024U;
+    if (ptr == NULL || size < 2U * huge) {
+        return;
+    }
+    uintptr_t start = ((uintptr_t)ptr + huge - 1U) & ~(uintptr_t)(huge - 1U);
+    uintptr_t end = ((uintptr_t)ptr + size) & ~(uintptr_t)(huge - 1U);
+    if (end > start) {
+        (void)madvise((void *)start, (size_t)(end - start), MADV_HUGEPAGE);
+    }
+#else
+    (void)ptr;
+    (void)size;
+#endif
+}
+
+static void *
+pool_alloc_internal(size_t size, int zeroed)
+{
+    if (size < POOL_MIN_BYTES) {
+        return zeroed ? calloc(1U, size == 0 ? 1U : size) : malloc(size == 0 ? 1U : size);
+    }
+    size_t slack = size / POOL_SLACK_DENOM;
+    size_t max_usable = (size <= SIZE_MAX - slack) ? (size + slack) : SIZE_MAX;
+
+    pthread_mutex_lock(&pool_lock);
+    Py_ssize_t best = -1;
+    size_t best_usable = SIZE_MAX;
+    /* Scan from MRU (end) to LRU (0) so hot cache lines are reused first. */
+    for (Py_ssize_t i = (Py_ssize_t)pool_cached_count - 1; i >= 0; i--) {
+        size_t usable = pool_cached[i].mmap_size - pool_cached[i].offset;
+        if (usable >= size && usable <= max_usable) {
+            if (usable == size) {
+                best = i;
+                break;
+            }
+            if (best < 0 || usable < best_usable) {
+                best = i;
+                best_usable = usable;
+            }
+        }
+    }
+    if (best >= 0) {
+        pool_cached_block block = pool_cached[best];
+        if ((size_t)best + 1U < pool_cached_count) {
+            memmove(&pool_cached[best], &pool_cached[best + 1],
+                    (pool_cached_count - (size_t)best - 1U) * sizeof(pool_cached_block));
+        }
+        pool_cached_count--;
+        pool_cached_bytes -= block.mmap_size;
+        void *ptr = (char *)block.base + block.offset;
+        if (!pool_live_insert(ptr, block.base, block.mmap_size, block.offset)) {
+            pthread_mutex_unlock(&pool_lock);
+            munmap(block.base, block.mmap_size);
+            return NULL;
+        }
+        pool_live_bytes += block.mmap_size;
+        pool_stat_hits++;
+        pthread_mutex_unlock(&pool_lock);
+        if (zeroed) {
+            memset(ptr, 0, size);
+        }
+        return ptr;
+    }
+
+    size_t page = pool_page_size;
+    if (size > SIZE_MAX - POOL_STAGGER_BYTES - page) {
+        pthread_mutex_unlock(&pool_lock);
+        return NULL;
+    }
+    size_t mmap_size = (size + POOL_STAGGER_BYTES + page - 1U) & ~(page - 1U);
+
+    /* Keep `pool_live_bytes + pool_cached_bytes <= pool_cap_bytes`. If live pooled
+     * blocks already fill the cap, fall through to the system allocator instead of
+     * mmap/munmap thrashing. When cached blocks of other sizes occupy the budget,
+     * evict LRU cached blocks to make room for the new size. */
+    if (!pool_caching || mmap_size > pool_cap_bytes || pool_live_bytes > pool_cap_bytes - mmap_size) {
+        pthread_mutex_unlock(&pool_lock);
+        void *fallback = zeroed ? calloc(1U, size) : malloc(size);
+        pool_madvise_hugepage(fallback, size);
+        return fallback;
+    }
+
+    pool_cached_block evicted[POOL_MAX_BLOCKS];
+    size_t evicted_count = 0;
+    while (pool_cached_count > 0 && pool_live_bytes + pool_cached_bytes + mmap_size > pool_cap_bytes) {
+        evicted[evicted_count++] = pool_cached[0];
+        pool_cached_bytes -= pool_cached[0].mmap_size;
+        pool_cached_count--;
+        if (pool_cached_count > 0) {
+            memmove(&pool_cached[0], &pool_cached[1], pool_cached_count * sizeof(pool_cached_block));
+        }
+        pool_stat_evicted++;
+    }
+    size_t offset = (size_t)(pool_stagger++ & (POOL_STAGGER_SLOTS - 1U)) * POOL_STAGGER_STEP;
+    /* Reserve the budget before releasing the lock so concurrent allocations honor the cap. */
+    pool_live_bytes += mmap_size;
+    pool_stat_misses++;
+    pthread_mutex_unlock(&pool_lock);
+
+    for (size_t i = 0; i < evicted_count; i++) {
+        munmap(evicted[i].base, evicted[i].mmap_size);
+    }
+
+    void *base = mmap(NULL, mmap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        pthread_mutex_lock(&pool_lock);
+        pool_live_bytes -= mmap_size;
+        pthread_mutex_unlock(&pool_lock);
+        return NULL;
+    }
+    pool_madvise_hugepage(base, mmap_size);
+    void *ptr = (char *)base + offset;
+    pthread_mutex_lock(&pool_lock);
+    if (!pool_live_insert(ptr, base, mmap_size, offset)) {
+        pool_live_bytes -= mmap_size;
+        pthread_mutex_unlock(&pool_lock);
+        munmap(base, mmap_size);
+        return NULL;
+    }
+    pthread_mutex_unlock(&pool_lock);
+    /* Anonymous mmap pages from the OS are already zero-filled, so `zeroed` needs no memset. */
+    return ptr;
+}
+
+static void *
+pool_malloc(void *ctx, size_t size)
+{
+    (void)ctx;
+    if (size < POOL_MIN_BYTES) {
+        return malloc(size);
+    }
+    return pool_alloc_internal(size, 0);
+}
+
+static void *
+pool_calloc(void *ctx, size_t nelem, size_t elsize)
+{
+    (void)ctx;
+    if (nelem != 0 && elsize > SIZE_MAX / nelem) {
+        return NULL;
+    }
+    size_t size = nelem * elsize;
+    if (size < POOL_MIN_BYTES) {
+        return calloc(nelem, elsize);
+    }
+    return pool_alloc_internal(size, 1);
+}
+
+static void
+pool_free(void *ctx, void *ptr, size_t size)
+{
+    (void)ctx;
+    if (ptr == NULL) {
+        return;
+    }
+    if (size > 0 && size < POOL_MIN_BYTES) {
+        free(ptr);
+        return;
+    }
+    pool_live_entry entry;
+    pthread_mutex_lock(&pool_lock);
+    int found = pool_live_find(ptr, &entry, 1);
+    if (!found) {
+        pthread_mutex_unlock(&pool_lock);
+        free(ptr);
+        return;
+    }
+    pool_live_bytes -= entry.mmap_size;
+    if (!pool_caching || entry.mmap_size > pool_cap_bytes
+        || pool_cached_count >= POOL_MAX_BLOCKS
+        || pool_live_bytes + pool_cached_bytes + entry.mmap_size > pool_cap_bytes) {
+        pthread_mutex_unlock(&pool_lock);
+        munmap(entry.base, entry.mmap_size);
+        return;
+    }
+    pool_cached[pool_cached_count].base = entry.base;
+    pool_cached[pool_cached_count].mmap_size = entry.mmap_size;
+    pool_cached[pool_cached_count].offset = entry.offset;
+    pool_cached_count++;
+    pool_cached_bytes += entry.mmap_size;
+    pool_stat_returned++;
+    if (pool_cached_bytes > pool_stat_peak_bytes) {
+        pool_stat_peak_bytes = pool_cached_bytes;
+    }
+    pthread_mutex_unlock(&pool_lock);
+}
+
+static void *
+pool_realloc(void *ctx, void *ptr, size_t new_size)
+{
+    if (ptr == NULL) {
+        return pool_malloc(ctx, new_size);
+    }
+    if (new_size == 0) {
+        pool_free(ctx, ptr, 0);
+        return NULL;
+    }
+    pool_live_entry entry;
+    pthread_mutex_lock(&pool_lock);
+    int found = pool_live_find(ptr, &entry, 0);
+    pthread_mutex_unlock(&pool_lock);
+    if (!found) {
+        return realloc(ptr, new_size);
+    }
+    size_t old_usable = entry.mmap_size - entry.offset;
+    void *fresh = pool_malloc(ctx, new_size);
+    if (fresh == NULL) {
+        return NULL;
+    }
+    memcpy(fresh, ptr, old_usable < new_size ? old_usable : new_size);
+    pool_free(ctx, ptr, 0);
+    return fresh;
+}
+
+static void
+pool_drain_locked_to(size_t max_bytes, pool_cached_block *evicted, size_t *evicted_count)
+{
+    size_t n = 0;
+    while (pool_cached_count > 0 && pool_cached_bytes > max_bytes) {
+        evicted[n++] = pool_cached[0];
+        pool_cached_bytes -= pool_cached[0].mmap_size;
+        pool_cached_count--;
+        if (pool_cached_count > 0) {
+            memmove(&pool_cached[0], &pool_cached[1], pool_cached_count * sizeof(pool_cached_block));
+        }
+        pool_stat_evicted++;
+    }
+    *evicted_count = n;
+}
+
+static PyDataMem_Handler pool_handler = {
+    "hotkernels_lazy_pool",
+    1,
+    {NULL, pool_malloc, pool_calloc, pool_realloc, pool_free}
+};
+
+static PyObject *
+fused_pool_enable(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    size_t cap = POOL_DEFAULT_CAP_BYTES;
+    if (nargs > 1) {
+        PyErr_SetString(PyExc_TypeError, "pool_enable([cap_bytes])");
+        return NULL;
+    }
+    if (nargs == 1 && args[0] != Py_None) {
+        Py_ssize_t given = PyLong_AsSsize_t(args[0]);
+        if (given == -1 && PyErr_Occurred()) {
+            return NULL;
+        }
+        if (given < 0) {
+            PyErr_SetString(PyExc_ValueError, "cap_bytes must be non-negative");
+            return NULL;
+        }
+        cap = (size_t)given;
+    }
+    pool_cached_block evicted[POOL_MAX_BLOCKS];
+    size_t evicted_count = 0;
+    pthread_mutex_lock(&pool_lock);
+    pool_cap_bytes = cap;
+    pool_caching = cap > 0 ? 1 : 0;
+    size_t cached_limit = cap > pool_live_bytes ? cap - pool_live_bytes : 0;
+    pool_drain_locked_to(cached_limit, evicted, &evicted_count);
+    pthread_mutex_unlock(&pool_lock);
+    for (size_t i = 0; i < evicted_count; i++) {
+        munmap(evicted[i].base, evicted[i].mmap_size);
+    }
+    if (cap == 0) {
+        if (pool_installed) {
+            PyObject *prev = pool_prev_handler == Py_None ? NULL : pool_prev_handler;
+            PyObject *cur = PyDataMem_SetHandler(prev);
+            if (cur == NULL) {
+                return NULL;
+            }
+            Py_DECREF(cur);
+            Py_CLEAR(pool_prev_handler);
+            pool_installed = 0;
+        }
+        Py_RETURN_FALSE;
+    }
+    if (!pool_installed) {
+        PyObject *old = PyDataMem_SetHandler(pool_capsule);
+        if (old == NULL) {
+            return NULL;
+        }
+        pool_prev_handler = old;
+        pool_installed = 1;
+    }
+    Py_RETURN_TRUE;
+}
+
+static PyObject *
+fused_pool_disable(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    int keep_cached = 0;
+    if (nargs > 1) {
+        PyErr_SetString(PyExc_TypeError, "pool_disable([keep_cached])");
+        return NULL;
+    }
+    if (nargs == 1) {
+        keep_cached = PyObject_IsTrue(args[0]);
+        if (keep_cached < 0) {
+            return NULL;
+        }
+    }
+    if (pool_installed) {
+        PyObject *prev = pool_prev_handler == Py_None ? NULL : pool_prev_handler;
+        PyObject *cur = PyDataMem_SetHandler(prev);
+        if (cur == NULL) {
+            return NULL;
+        }
+        Py_DECREF(cur);
+        Py_CLEAR(pool_prev_handler);
+        pool_installed = 0;
+    }
+    if (!keep_cached) {
+        pool_cached_block evicted[POOL_MAX_BLOCKS];
+        size_t evicted_count = 0;
+        pthread_mutex_lock(&pool_lock);
+        pool_caching = 0;
+        for (size_t i = 0; i < pool_cached_count; i++) {
+            evicted[i] = pool_cached[i];
+        }
+        evicted_count = pool_cached_count;
+        pool_cached_count = 0;
+        pool_cached_bytes = 0;
+        pthread_mutex_unlock(&pool_lock);
+        for (size_t i = 0; i < evicted_count; i++) {
+            munmap(evicted[i].base, evicted[i].mmap_size);
+        }
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+fused_pool_clear(PyObject *module, PyObject *unused)
+{
+    (void)module;
+    (void)unused;
+    pool_cached_block evicted[POOL_MAX_BLOCKS];
+    size_t evicted_count = 0;
+    pthread_mutex_lock(&pool_lock);
+    if (!pool_installed) {
+        pool_caching = 0;
+    }
+    for (size_t i = 0; i < pool_cached_count; i++) {
+        evicted[i] = pool_cached[i];
+    }
+    evicted_count = pool_cached_count;
+    pool_cached_count = 0;
+    pool_cached_bytes = 0;
+    pthread_mutex_unlock(&pool_lock);
+    for (size_t i = 0; i < evicted_count; i++) {
+        munmap(evicted[i].base, evicted[i].mmap_size);
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+fused_pool_stats(PyObject *module, PyObject *unused)
+{
+    (void)module;
+    (void)unused;
+    pthread_mutex_lock(&pool_lock);
+    unsigned long long hits = pool_stat_hits;
+    unsigned long long misses = pool_stat_misses;
+    unsigned long long returned = pool_stat_returned;
+    unsigned long long evicted = pool_stat_evicted;
+    size_t cached_bytes = pool_cached_bytes;
+    size_t cached_blocks = pool_cached_count;
+    size_t peak_bytes = pool_stat_peak_bytes;
+    size_t live_blocks = pool_live_count;
+    size_t cap_bytes = pool_cap_bytes;
+    int caching = pool_caching;
+    int active = pool_installed;
+    pthread_mutex_unlock(&pool_lock);
+    return Py_BuildValue(
+        "{s:K,s:K,s:K,s:K,s:n,s:n,s:n,s:n,s:n,s:O,s:O}",
+        "hits", hits, "misses", misses, "returned", returned, "evicted", evicted,
+        "cached_bytes", (Py_ssize_t)cached_bytes, "cached_blocks", (Py_ssize_t)cached_blocks,
+        "peak_bytes", (Py_ssize_t)peak_bytes, "live_blocks", (Py_ssize_t)live_blocks,
+        "cap_bytes", (Py_ssize_t)cap_bytes,
+        "active", active ? Py_True : Py_False, "caching", caching ? Py_True : Py_False);
+}
+
+static PyObject *
+fused_pool_reset_stats(PyObject *module, PyObject *unused)
+{
+    (void)module;
+    (void)unused;
+    pthread_mutex_lock(&pool_lock);
+    pool_stat_hits = 0;
+    pool_stat_misses = 0;
+    pool_stat_returned = 0;
+    pool_stat_evicted = 0;
+    pool_stat_peak_bytes = pool_cached_bytes;
+    pthread_mutex_unlock(&pool_lock);
+    Py_RETURN_NONE;
+}
+
+#else
+
+static PyObject *
+fused_pool_enable(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module; (void)args; (void)nargs;
+    Py_RETURN_FALSE;
+}
+
+static PyObject *
+fused_pool_disable(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module; (void)args; (void)nargs;
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+fused_pool_clear(PyObject *module, PyObject *unused)
+{
+    (void)module; (void)unused;
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+fused_pool_stats(PyObject *module, PyObject *unused)
+{
+    (void)module; (void)unused;
+    return Py_BuildValue(
+        "{s:K,s:K,s:K,s:K,s:n,s:n,s:n,s:n,s:n,s:O,s:O}",
+        "hits", 0ULL, "misses", 0ULL, "returned", 0ULL, "evicted", 0ULL,
+        "cached_bytes", (Py_ssize_t)0, "cached_blocks", (Py_ssize_t)0,
+        "peak_bytes", (Py_ssize_t)0, "live_blocks", (Py_ssize_t)0,
+        "cap_bytes", (Py_ssize_t)0, "active", Py_False, "caching", Py_False);
+}
+
+static PyObject *
+fused_pool_reset_stats(PyObject *module, PyObject *unused)
+{
+    (void)module; (void)unused;
+    Py_RETURN_NONE;
+}
+
+#endif
+
 static PyMethodDef methods[] = {
     {"stacked_row_sums", (PyCFunction)(void (*)(void))fused_stacked_row_sums, METH_FASTCALL,
      "stacked_row_sums(out, columns, other, first, count, addends) -> the exceptions raised, or DECLINED"},
@@ -3109,6 +3738,16 @@ static PyMethodDef methods[] = {
     {"row_sums", (PyCFunction)(void (*)(void))fused_row_sums, METH_FASTCALL,
      "row_sums(out, first, second, count) -> the exceptions raised, or DECLINED"},
     {"kernels", fused_kernels, METH_NOARGS, "kernels() -> ((name, arrays, numbers, reduces), ...)"},
+    {"pool_enable", (PyCFunction)(void (*)(void))fused_pool_enable, METH_FASTCALL,
+     "pool_enable([cap_bytes]) -> whether the mmap buffer pool is active"},
+    {"pool_disable", (PyCFunction)(void (*)(void))fused_pool_disable, METH_FASTCALL,
+     "pool_disable([keep_cached]) -> restore the previous NumPy data allocator and optionally drain the pool"},
+    {"pool_clear", fused_pool_clear, METH_NOARGS,
+     "pool_clear() -> unmap every cached block in the buffer pool"},
+    {"pool_stats", fused_pool_stats, METH_NOARGS,
+     "pool_stats() -> dict of buffer pool hits, misses, cached bytes, and live blocks"},
+    {"pool_reset_stats", fused_pool_reset_stats, METH_NOARGS,
+     "pool_reset_stats() -> reset buffer pool hit/miss/eviction counters"},
     {NULL, NULL, 0, NULL},
 };
 
@@ -3120,6 +3759,18 @@ PyMODINIT_FUNC
 PyInit__fused(void)
 {
     import_array();
+#if !defined(_WIN32)
+    long page = sysconf(_SC_PAGESIZE);
+    if (page > 0) {
+        pool_page_size = (size_t)page;
+    }
+    if (pool_capsule == NULL) {
+        pool_capsule = PyCapsule_New(&pool_handler, "mem_handler", NULL);
+        if (pool_capsule == NULL) {
+            return NULL;
+        }
+    }
+#endif
     PyObject *module = PyModule_Create(&definition);
     if (module == NULL) {
         return NULL;
@@ -3129,7 +3780,9 @@ PyInit__fused(void)
         || PyModule_AddIntConstant(module, "INVALID", FE_INVALID) < 0
         || PyModule_AddIntConstant(module, "DIVIDE", FE_DIVBYZERO) < 0
         || PyModule_AddIntConstant(module, "OVER", FE_OVERFLOW) < 0
-        || PyModule_AddIntConstant(module, "UNDER", FE_UNDERFLOW) < 0) {
+        || PyModule_AddIntConstant(module, "UNDER", FE_UNDERFLOW) < 0
+        || PyModule_AddIntConstant(module, "POOL_MIN_BYTES", (long)POOL_MIN_BYTES) < 0
+        || PyModule_AddIntConstant(module, "POOL_DEFAULT_CAP_BYTES", (long)POOL_DEFAULT_CAP_BYTES) < 0) {
         Py_DECREF(module);
         return NULL;
     }

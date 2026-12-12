@@ -80,6 +80,7 @@ from delivery import timing as T
 from prototypes.lazy import array, evaluate, fuse, get_lazy, graph, rules
 from prototypes.lazy.graph import Node
 from prototypes.lazy.programs import corpus
+from prototypes.lazy.programs import memory as mem
 
 log = logging.getLogger(__name__)
 
@@ -196,13 +197,16 @@ def _finish(result: Any) -> list:
     return list(array.gather(*_values(result)))
 
 
-def _run(program: corpus.Program, inputs: tuple, way: str) -> list:
+def _run(program: corpus.Program, inputs: tuple, way: str, keep_pool: bool = False) -> list:
     """Run a program one way, to its values.
 
     Args:
         program: The program.
         inputs: What `program.make` returned.
         way: NUMPY, LAZY or FUSED.
+        keep_pool: Whether to keep the fused buffer pool warm when disabling
+            fusion at the end of a fused run, for alternating rounds of one
+            program.
 
     Returns:
         Its results as `ndarray`s and numbers.
@@ -214,7 +218,8 @@ def _run(program: corpus.Program, inputs: tuple, way: str) -> list:
     try:
         return _finish(program.run(get_lazy(), inputs))
     finally:
-        fuse.disable()
+        if way == FUSED:
+            fuse.disable(keep_pool=keep_pool)
 
 
 def _same(first: list, second: list) -> bool:
@@ -254,7 +259,7 @@ def quickest(program: corpus.Program, inputs: tuple, way: str, runs: int) -> Tim
         evaluate.CLOCK.reset()
         fuse.STATS.reset()
         started = time.perf_counter_ns()
-        values = _run(program, inputs, way)
+        values = _run(program, inputs, way, keep_pool=True)
         taken = Timing(time.perf_counter_ns() - started, evaluate.CLOCK.ns, fuse.STATS.planning_ns)
         del values
         if best is None or taken.total_ns < best.total_ns:
@@ -290,7 +295,7 @@ def shape_of(program: corpus.Program, inputs: tuple, way: str) -> tuple[Shape, f
     made, wrote = array.at_once_counts()
     before, evaluate.meter = graph.COUNTS.deferred, note
     try:
-        values = _run(program, inputs, way)
+        values = _run(program, inputs, way, keep_pool=True)
     finally:
         evaluate.meter = None
     shape.deferred = graph.COUNTS.deferred - before
@@ -370,32 +375,35 @@ def measure(program: corpus.Program, size: str, runs: int, enabled: Callable[[],
     """
     inputs = program.make(size)
     row = Row(program.name, program.sizes[size])
-    if not alternate:
-        row.timings[NUMPY] = quickest(program, inputs, NUMPY, runs)
-    with enabled():
-        served = _run(program, inputs, NUMPY)
-        row.lazy, _, lazily = shape_of(program, inputs, LAZY)
-        row.fused, row.stats, fused = shape_of(program, inputs, FUSED)
-        assert _same(served, lazily), f"{program.name}: under hotkernels.install() the lazy run does not give the eager program's results"
-        assert _same(served, fused), f"{program.name}: under hotkernels.install() the fused run does not give the eager program's results"
-        del served, lazily, fused  # As for `expected` below: no result is held while a run is timed.
+    try:
         if not alternate:
-            row.timings[INSTALLED] = quickest(program, inputs, NUMPY, runs)
+            row.timings[NUMPY] = quickest(program, inputs, NUMPY, runs)
+        with enabled():
+            served = _run(program, inputs, NUMPY)
+            row.lazy, _, lazily = shape_of(program, inputs, LAZY)
+            row.fused, row.stats, fused = shape_of(program, inputs, FUSED)
+            assert _same(served, lazily), f"{program.name}: under hotkernels.install() the lazy run does not give the eager program's results"
+            assert _same(served, fused), f"{program.name}: under hotkernels.install() the fused run does not give the eager program's results"
+            del served, lazily, fused  # As for `expected` below: no result is held while a run is timed.
+            if not alternate:
+                row.timings[INSTALLED] = quickest(program, inputs, NUMPY, runs)
+                for way in (LAZY, FUSED):
+                    row.timings[way] = quickest(program, inputs, way, runs)
+        if plain:
+            expected = _run(program, inputs, NUMPY)
             for way in (LAZY, FUSED):
-                row.timings[way] = quickest(program, inputs, way, runs)
-    if plain:
-        expected = _run(program, inputs, NUMPY)
-        for way in (LAZY, FUSED):
-            assert _same(expected, _run(program, inputs, way)), f"{program.name}: the {way} run does not give NumPy's results"
-        # Nothing of a result is held while a run is timed. An array still alive lies above the memory the next
-        # runs take and free, and the C library's allocator gives the top of its heap back to the system only:
-        # with a result held, every later run reused the memory under it and took no new pages, 20% to 28% less
-        # time on a program of large temporaries, and the ways timed before the result was made did not.
-        del expected
-        for way in (LAZY, FUSED) if not alternate else ():
-            row.plain[way] = quickest(program, inputs, way, runs)
-    if alternate:
-        row.timings, row.plain = alternately(program, inputs, runs, enabled, plain)
+                assert _same(expected, _run(program, inputs, way, keep_pool=True)), f"{program.name}: the {way} run does not give NumPy's results"
+            # Nothing of a result is held while a run is timed. An array still alive lies above the memory the next
+            # runs take and free, and the C library's allocator gives the top of its heap back to the system only:
+            # with a result held, every later run reused the memory under it and took no new pages, 20% to 28% less
+            # time on a program of large temporaries, and the ways timed before the result was made did not.
+            del expected
+            for way in (LAZY, FUSED) if not alternate else ():
+                row.plain[way] = quickest(program, inputs, way, runs)
+        if alternate:
+            row.timings, row.plain = alternately(program, inputs, runs, enabled, plain)
+    finally:
+        fuse.clear_pool()
     return row
 
 
@@ -440,18 +448,19 @@ def history_row(program: corpus.Program, size: str, row: Row | None) -> dict:
 
 
 def write_history(directory: Path, meta: dict, programs: list[corpus.Program], rows: list[dict], size: str,
-                  runs: int, source: str, started: datetime) -> Path:
+                  runs: int, source: str, started: datetime, kept_rows: list[dict] | None = None) -> Path:
     """Write one run's history file under DIR/fusion-history/<machine>/.
 
     Args:
         directory: The directory given to --history.
         meta: The machine's description, `delivery.timing.describe_machine()`, taken when the run started.
         programs: The programs run, for the versions of their libraries.
-        rows: One row per program, as `history_row` makes them.
+        rows: One row per program, as `history_row` makes them, from the default memory state.
         size: The size the programs ran at.
         runs: How many rounds each time is the quickest of.
         source: What started the run, one of `delivery.history.SOURCES`.
         started: When the run started, in UTC.
+        kept_rows: Optional rows timed with glibc keeping freed memory, recorded beside `rows`.
 
     Returns:
         The file written.
@@ -462,18 +471,25 @@ def write_history(directory: Path, meta: dict, programs: list[corpus.Program], r
                 core=array.core_in_use(), fused_kernels=len({kernel.name for kernel in fuse.LIBRARY.values()}))
     path = H.run_path(directory, H.slug(meta["cpu"]) or UNKNOWN_MACHINE, started, full["commit"], H.FUSION_DIR)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"meta": full, "rows": rows}, indent=2) + "\n")
+    payload: dict[str, Any] = {"meta": full, "rows": rows}
+    if kept_rows is not None:
+        payload["kept_rows"] = kept_rows
+    path.write_text(json.dumps(payload, indent=2) + "\n")
     return path
 
 
-def render(rows: list[Row], size: str, runs: int, alternate: bool) -> str:
+def render(rows: list[Row], size: str, runs: int, alternate: bool,
+           kept_rows: list[Row] | None = None,
+           memory_state: mem.MemoryState = mem.MemoryState.DEFAULT) -> str:
     """Write the tables as text.
 
     Args:
-        rows: One row per program.
+        rows: One row per program from the primary memory state.
         size: The size the programs were run at.
         runs: How many runs each timing is the quickest of.
         alternate: Whether the ways were timed in turn and not one after another.
+        kept_rows: Optional second set of rows timed with glibc keeping freed memory.
+        memory_state: The allocator state `rows` were timed in (`DEFAULT` or `KEPT`).
 
     Returns:
         The tables.
@@ -485,9 +501,41 @@ def render(rows: list[Row], size: str, runs: int, alternate: bool) -> str:
         for name, count in row.stats.calls.items():
             calls[name] = calls.get(name, 0) + count
     return environment.get_template(TABLE_TEMPLATE).render(
-        rows=rows, size=size, runs=runs, alternate=alternate, ns_per_ms=NS_PER_MS, bytes_per_mb=BYTES_PER_MB, core=array.core_in_use(),
+        rows=rows, kept_rows=kept_rows or [], memory_label=mem.describe(memory_state),
+        kept_label=mem.describe(mem.MemoryState.KEPT),
+        size=size, runs=runs, alternate=alternate, ns_per_ms=NS_PER_MS, bytes_per_mb=BYTES_PER_MB, core=array.core_in_use(),
         numpy=NUMPY, installed=INSTALLED, lazy=LAZY, fused=FUSED, calls=sorted(calls.items(), key=lambda item: item[1], reverse=True),
         kernels=len({kernel.name for kernel in fuse.LIBRARY.values()})).strip("\n")
+
+
+def _measure_all(chosen: list[corpus.Program], size: str, runs: int, enabled: Callable[[], Any], plain: bool,
+                 alternate: bool, keep_going: bool) -> list[Row | None]:
+    """Measure every chosen program in order, optionally continuing past bit-identity failures.
+
+    Args:
+        chosen: Programs to measure.
+        size: `corpus.SMALL` or `corpus.LARGE`.
+        runs: Rounds per program.
+        enabled: Context manager installing `hotkernels`.
+        plain: Whether to time the plain lazy ways too.
+        alternate: Whether to time the ways in turn.
+        keep_going: When True (history mode), log `AssertionError`s and append None instead of stopping.
+
+    Returns:
+        Measured rows aligned with `chosen` (None where a program differed under `keep_going`).
+    """
+    measured: list[Row | None] = []
+    for each in chosen:
+        if not keep_going:
+            measured.append(measure(each, size, runs, enabled, plain, alternate))
+            continue
+        # A history run keeps going past a program whose results differ: that is a result too.
+        try:
+            measured.append(measure(each, size, runs, enabled, plain, alternate))
+        except AssertionError as error:
+            log.error("%s", error)
+            measured.append(None)
+    return measured
 
 
 @app.command()
@@ -499,6 +547,11 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
          alternate: bool = typer.Option(True, "--alternate/--one-after-another",
                                         help="Time the ways in turn, round after round, so that each meets the "
                                              "process in the same state; or every run of one way before the next."),
+         memory: mem.MemoryState = typer.Option(mem.MemoryState.BOTH,
+                                                help="Allocator state on Linux/glibc: both (default, prints both "
+                                                     "tables), default (pages given back), or kept (glibc keeps "
+                                                     "freed memory via mallopt). On other platforms only the system "
+                                                     "allocator is timed."),
          history: Optional[Path] = typer.Option(None, help="Also write the run to DIR/fusion-history/<machine>/, for "
                                                 "the data branch. Large size only; refused from a dirty tree."),
          source: str = typer.Option(H.MANUAL, help="What started the run, as the history records it: "
@@ -512,11 +565,16 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
         plain: Whether to time the lazy and the fused run with nothing installed as well.
         inexact: Whether to pass `inexact=True` to `hotkernels.enabled()` for the installed, lazy and fused ways.
         alternate: Whether the ways are timed in turn and not one after another.
+        memory: Which allocator state(s) to time (`both`, `default`, or `kept`).
         history: Directory to write a history file under, or None.
         source: What started the run: nightly, manual or backfill.
     """
     if source not in H.SOURCES:
         raise typer.BadParameter(f"source must be one of {', '.join(H.SOURCES)}", param_hint="--source")
+    if memory == mem.MemoryState.KEPT and not mem.can_keep_memory():
+        raise typer.BadParameter("glibc mallopt is not available on this platform", param_hint="--memory")
+    if history is not None and memory == mem.MemoryState.KEPT:
+        raise typer.BadParameter("a history run must include the default memory state", param_hint="--memory")
     if history is not None and size != corpus.LARGE:
         # The history pairs a program that is a workload with the workloads' size M, the corpus's large size.
         raise typer.BadParameter(f"a history run is at size {corpus.LARGE}", param_hint="--history")
@@ -538,25 +596,28 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
             log.info("skipped %s: it needs %s (uv run --group apps ...)", each.name, ", ".join(each.requires))
     chosen = [each for each in asked if each.eager and each.available]
     meta = T.describe_machine() if history is not None else {}
-    measured: list[Row | None] = []
     enabled = partial(hotkernels.enabled, inexact=inexact)
+    states = mem.states_for(memory)
+    primary_state = states[0]
+    measured: list[Row | None] = []
+    kept_measured: list[Row | None] | None = None
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        for each in chosen:
-            if history is None:
-                measured.append(measure(each, size, runs, enabled, plain, alternate))
-                continue
-            # A history run keeps going past a program whose results differ: that is a result too.
-            try:
-                measured.append(measure(each, size, runs, enabled, plain, alternate))
-            except AssertionError as error:
-                log.error("%s", error)
-                measured.append(None)
-    log.info("%s", render([row for row in measured if row], size, runs, alternate))
+        if primary_state == mem.MemoryState.KEPT:
+            mem.keep_memory()
+        measured = _measure_all(chosen, size, runs, enabled, plain, alternate, history is not None)
+        if len(states) > 1 and states[1] == mem.MemoryState.KEPT:
+            mem.keep_memory()
+            kept_measured = _measure_all(chosen, size, runs, enabled, plain, alternate, history is not None)
+    primary_rows = [row for row in measured if row]
+    kept_rows = [row for row in kept_measured if row] if kept_measured is not None else None
+    log.info("%s", render(primary_rows, size, runs, alternate, kept_rows=kept_rows, memory_state=primary_state))
     if history is not None:
         rows = [history_row(each, size, row) for each, row in zip(chosen, measured)]
-        log.info("history in %s", write_history(history, meta, chosen, rows, size, runs, source, started))
-        if any(row is None for row in measured):
+        kept_hist = ([history_row(each, size, row) for each, row in zip(chosen, kept_measured)]
+                     if kept_measured is not None else None)
+        log.info("history in %s", write_history(history, meta, chosen, rows, size, runs, source, started, kept_hist))
+        if any(row is None for row in measured) or (kept_measured is not None and any(row is None for row in kept_measured)):
             raise typer.Exit(EXIT_DIFFERED)
 
 
