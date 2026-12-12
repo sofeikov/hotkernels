@@ -133,7 +133,7 @@ The straightforward vector method compares each element with all eight test valu
 
 Four table lookups replace eight compares, on vectors holding four times as many elements. It is an exact method, not a probabilistic filter: the tables encode the test set completely.
 
-**The catch: it depends on the test values.** The narrow path applies when all eight values lie between 0 and 65,534, or all lie within 32,767 of the first one. Then the kernel is 4.5x to 5.6x faster than the compiled C. Otherwise it falls back to 64-bit compares and ties the C.
+**The catch: it depends on the test values.** The narrow path applies when all eight values lie within 65,534 of each other (base 0 for `[0, 65534]`, otherwise subtracting the smallest test value). Then the kernel is 4.5x to 5.6x faster than the compiled C. Otherwise it falls back to 64-bit compares and ties the C.
 
 | Test values | Over naive C at 1M | Over NumPy at 1M |
 |---|---|---|
