@@ -5338,9 +5338,9 @@ root_of_number(PyObject *number)
  * operand can be overwritten in place without `PyArray_NewFromDescr`. */
 #if CORE_ELIDE_PLATFORM
 #define CORE_ELIDE_MAX_CHAINS 64
-#define CORE_ELIDE_MAX_DEPTH 5
+#define CORE_ELIDE_MAX_DEPTH 6
 #define CORE_ELIDE_MAX_STEP 65536U
-#define CORE_ELIDE_BT_MAX 16
+#define CORE_ELIDE_BT_MAX 20
 
 typedef struct {
     int depth;
@@ -5353,6 +5353,9 @@ static int core_elide_probing = 0;
 static int core_elide_enabled = 0;
 static Py_ssize_t core_elide_hits = 0;
 static void *core_elide_eval_saddr = NULL;
+static void *core_elide_eval_code_saddr = NULL;
+static void *core_elide_pynum_add_saddr = NULL;
+static void *core_elide_eval_caller_pc = NULL;
 static CoreElideChain core_elide_chains[CORE_ELIDE_MAX_CHAINS];
 static int core_elide_n_chains = 0;
 
@@ -5361,6 +5364,16 @@ core_valid_next_fp(void **fp, void **next)
 {
     uintptr_t cur = (uintptr_t)fp, nxt = (uintptr_t)next;
     return nxt > cur && (nxt - cur) < CORE_ELIDE_MAX_STEP && (nxt & (sizeof(void *) - 1)) == 0;
+}
+
+static inline int
+core_is_unique_temp(PyObject *obj)
+{
+#if PY_VERSION_HEX >= 0x030E0000
+    return Py_REFCNT(obj) == 1 && PyUnstable_Object_IsUniqueReferencedTemporary(obj) != 0;
+#else
+    return Py_REFCNT(obj) == 1;
+#endif
 }
 
 static int
@@ -5377,6 +5390,38 @@ core_is_eval_pc(void *pc)
         return 1;
     }
     return core_elide_eval_saddr != NULL && info.dli_saddr == core_elide_eval_saddr;
+}
+
+static int
+core_is_eval_code_pc(void *pc)
+{
+    Dl_info info;
+    if (!dladdr(pc, &info)) {
+        return 0;
+    }
+    if (info.dli_sname != NULL && strcmp(info.dli_sname, "PyEval_EvalCode") == 0) {
+        if (core_elide_eval_code_saddr == NULL) {
+            core_elide_eval_code_saddr = info.dli_saddr;
+        }
+        return 1;
+    }
+    return core_elide_eval_code_saddr != NULL && info.dli_saddr == core_elide_eval_code_saddr;
+}
+
+static int
+core_is_pynum_add_pc(void *pc)
+{
+    Dl_info info;
+    if (!dladdr(pc, &info)) {
+        return 0;
+    }
+    if (info.dli_sname != NULL && strcmp(info.dli_sname, "PyNumber_Add") == 0) {
+        if (core_elide_pynum_add_saddr == NULL) {
+            core_elide_pynum_add_saddr = info.dli_saddr;
+        }
+        return 1;
+    }
+    return core_elide_pynum_add_saddr != NULL && info.dli_saddr == core_elide_pynum_add_saddr;
 }
 
 static void
@@ -5400,10 +5445,35 @@ core_elide_record(void **fp0)
     if (max_eval >= nbt) {
         max_eval = nbt - 1;
     }
-    for (int i = bt_start; i <= max_eval; i++) {
-        if (core_is_eval_pc(bt[i])) {
-            bt_eval = i;
-            break;
+    if (core_elide_eval_caller_pc == NULL) {
+        for (int i = bt_start; i <= max_eval; i++) {
+            if (core_is_pynum_add_pc(bt[i]) && i + 2 < nbt) {
+                int max_ec = i + 4 < nbt ? i + 4 : nbt - 1;
+                for (int j = i + 2; j <= max_ec; j++) {
+                    if (core_is_eval_code_pc(bt[j])) {
+                        core_elide_eval_caller_pc = bt[i + 2];
+                        break;
+                    }
+                }
+                if (core_elide_eval_caller_pc != NULL) {
+                    break;
+                }
+            }
+        }
+    }
+    if (core_elide_eval_caller_pc != NULL) {
+        for (int i = bt_start; i <= max_eval && i + 1 < nbt; i++) {
+            if (bt[i + 1] == core_elide_eval_caller_pc) {
+                bt_eval = i;
+                break;
+            }
+        }
+    } else {
+        for (int i = bt_start; i <= max_eval; i++) {
+            if (core_is_eval_pc(bt[i])) {
+                bt_eval = i;
+                break;
+            }
         }
     }
     if (bt_eval < 0) {
@@ -5490,7 +5560,10 @@ core_elide_calibrate(void)
     core_elide_calibrated = 1;
     core_elide_enabled = 0;
     core_elide_n_chains = 0;
+    core_elide_eval_caller_pc = NULL;
     core_elide_eval_saddr = dlsym(RTLD_DEFAULT, "_PyEval_EvalFrameDefault");
+    core_elide_eval_code_saddr = dlsym(RTLD_DEFAULT, "PyEval_EvalCode");
+    core_elide_pynum_add_saddr = dlsym(RTLD_DEFAULT, "PyNumber_Add");
 
     int saved_bare = arrays_bare;
     long long saved_at_once = made_at_once;
@@ -5529,7 +5602,7 @@ core_elide_calibrate(void)
     }
 
     static const char probe_code[] =
-        "for _ in range(8):\n"
+        "for _ in range(64):\n"
         "    _ = _a + _b; _ = _a - _b; _ = _a * _b; _ = _a / _b; _ = _a // _b; _ = _a % _b\n"
         "    _ = _a ** 2; _ = _a ** 3.0; _ = _a ** _b\n"
         "    _ = 2.0 + _b; _ = 2.0 - _b; _ = 2.0 * _b; _ = 2.0 / _b\n"
@@ -5550,12 +5623,16 @@ core_elide_calibrate(void)
 
     static const char verify_code[] =
         "_r = (_a + _b) * _a - _b\n"
+        "def _local_check(src):\n"
+        "    _lv = src + 0.0\n"
+        "    _lv2 = _lv + 1.0\n"
+        "    return (_lv2 is not _lv) and bool(np.array_equal(np.asarray(_lv), np.asarray(src)))\n"
         "_obj = np.empty(1, dtype=object)\n"
         "_tmp = _a + _b\n"
         "_obj[0] = _tmp\n"
         "del _tmp\n"
         "_res = _obj + 1.0\n"
-        "_ok = (_res[0] is not _obj[0])\n";
+        "_ok = bool(_local_check(_a) and (_res[0] is not _obj[0]))\n";
 
     PyObject *vres = PyRun_String(verify_code, Py_file_input, ns, ns);
     int verified = 0;
@@ -5700,7 +5777,7 @@ made_by_its_loop(PyObject *callable, PyObject *const *operands, PyObject *const 
                         continue;
                     }
                     PyObject *op = operands[place];
-                    if (Py_REFCNT(op) != 1) {
+                    if (!core_is_unique_temp(op)) {
                         continue;
                     }
                     PyArrayObject *arr = (PyArrayObject *)values[place];

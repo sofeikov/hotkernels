@@ -1282,4 +1282,36 @@ def test_small_temporary_elision_never_mutates_live_or_aliased_arrays(by_loop: N
             with pytest.raises(FloatingPointError):
                 err_fn_lz()
 
+    # 6. Live local variables inside a function (`LOAD_FAST_BORROW` on CPython 3.14 passes them with refcnt == 1)
+    # must never be overwritten by subsequent arithmetic, both for plain arrays under install() and LazyArrays.
+    def _local_plain(src: numpy.ndarray) -> tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]:
+        """Run arithmetic on a refcount-1 local ndarray and return it alongside the derived results."""
+        local = src.copy()
+        scaled = local * 2.0
+        shifted = local + 1.0
+        return local, scaled, shifted
+
+    def _local_lazy(src: LazyArray) -> tuple[LazyArray, LazyArray, LazyArray]:
+        """Run arithmetic on a refcount-1 local LazyArray and return it alongside the derived results."""
+        local = src + 0.0
+        scaled = local * 2.0
+        shifted = local + 1.0
+        return local, scaled, shifted
+
+    was_enabled = hotkernels.enabled()
+    if not was_enabled:
+        hotkernels.install()
+    try:
+        loc_np, sc_np, sh_np = _local_plain(a_np)
+        assert loc_np is not sc_np and loc_np is not sh_np
+        assert same(a_np, loc_np) and same(a_np * 2.0, sc_np) and same(a_np + 1.0, sh_np)
+    finally:
+        if not was_enabled:
+            hotkernels.uninstall()
+
+    loc_lz, sc_lz, sh_lz = _local_lazy(lazy.asarray(a_np))
+    assert loc_lz is not sc_lz and loc_lz is not sh_lz
+    assert same(a_np, loc_lz.gather()) and same(a_np * 2.0, sc_lz.gather()) and same(a_np + 1.0, sh_lz.gather())
+
+
 

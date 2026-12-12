@@ -175,12 +175,12 @@ static PyObject *positional_deprecated[LANE_POSITIONAL_DEPRECATED];
 
 #define ELIDE_MAX_DIRECT 8
 #define ELIDE_MAX_GROUPS 6
-#define ELIDE_MAX_PREFIX 4
+#define ELIDE_MAX_PREFIX 5
 #define ELIDE_MAX_OPS 96
-#define ELIDE_MAX_SUFFIX 4
+#define ELIDE_MAX_SUFFIX 6
 #define ELIDE_MAX_FRAME_STEP 65536U
 #define ELIDE_SCAN_BYTES 256
-#define ELIDE_BT_MAX 16
+#define ELIDE_BT_MAX 20
 #define LANE_WARN_ON_WRITE 0x80000000U
 
 typedef struct {
@@ -205,6 +205,9 @@ static bool elide_probing = false;
 static uint64_t elide_hits = 0;
 
 static void *elide_eval_saddr = NULL;
+static void *elide_eval_code_saddr = NULL;
+static void *elide_pynum_add_saddr = NULL;
+static void *elide_eval_caller_pc = NULL;
 static void *elide_numpy_fbase = NULL;
 
 static void *elide_direct[ELIDE_MAX_DIRECT];
@@ -222,6 +225,18 @@ static inline bool elide_valid_next_fp(void **fp, void **next) {
     return nxt > cur && (nxt - cur) < ELIDE_MAX_FRAME_STEP && (nxt & (sizeof(void *) - 1)) == 0;
 }
 
+// On CPython 3.14+, `LOAD_FAST_BORROW` passes live local variables with
+// `Py_REFCNT == 1`. `PyUnstable_Object_IsUniqueReferencedTemporary` verifies
+// the operand is an owned temporary on the topmost interpreter frame rather
+// than a borrowed local.
+static inline bool elide_is_unique_temp(PyObject *obj) {
+#if PY_VERSION_HEX >= 0x030E0000
+    return Py_REFCNT(obj) == 1 && PyUnstable_Object_IsUniqueReferencedTemporary(obj) != 0;
+#else
+    return Py_REFCNT(obj) == 1;
+#endif
+}
+
 static bool elide_is_eval_pc(void *pc) {
     Dl_info info;
     if (!dladdr(pc, &info)) return false;
@@ -230,6 +245,26 @@ static bool elide_is_eval_pc(void *pc) {
         return true;
     }
     return elide_eval_saddr != NULL && info.dli_saddr == elide_eval_saddr;
+}
+
+static bool elide_is_eval_code_pc(void *pc) {
+    Dl_info info;
+    if (!dladdr(pc, &info)) return false;
+    if (info.dli_sname != NULL && strcmp(info.dli_sname, "PyEval_EvalCode") == 0) {
+        if (elide_eval_code_saddr == NULL) elide_eval_code_saddr = info.dli_saddr;
+        return true;
+    }
+    return elide_eval_code_saddr != NULL && info.dli_saddr == elide_eval_code_saddr;
+}
+
+static bool elide_is_pynum_add_pc(void *pc) {
+    Dl_info info;
+    if (!dladdr(pc, &info)) return false;
+    if (info.dli_sname != NULL && strcmp(info.dli_sname, "PyNumber_Add") == 0) {
+        if (elide_pynum_add_saddr == NULL) elide_pynum_add_saddr = info.dli_saddr;
+        return true;
+    }
+    return elide_pynum_add_saddr != NULL && info.dli_saddr == elide_pynum_add_saddr;
 }
 
 static int elide_find_or_add_group(void *const *rets, int depth) {
@@ -303,11 +338,40 @@ static void elide_record_probe(void **fp0) {
     }
     if (bt_start < 0) return;
     int bt_eval = -1;
-    const int max_eval = bt_start + 8 < nbt ? bt_start + 8 : nbt - 1;
-    for (int i = bt_start; i <= max_eval; i++) {
-        if (elide_is_eval_pc(bt[i])) {
-            bt_eval = i;
-            break;
+    const int max_eval = bt_start + 10 < nbt ? bt_start + 10 : nbt - 1;
+    // Identify the bytecode evaluator's caller PC once from the first
+    // `PyNumber_Add` call inside `PyRun_String`: `PyNumber_Add` is invoked
+    // directly by the bytecode evaluator (`_PyEval_EvalFrameDefault`, a BOLT-
+    // split hot block, or a CPython 3.14 `_TAIL_CALL_*` handler), so the frame
+    // two slots above `PyNumber_Add` is always the evaluator's own caller
+    // (verified by `PyEval_EvalCode` appearing at or just above it).
+    if (elide_eval_caller_pc == NULL) {
+        for (int i = bt_start; i <= max_eval; i++) {
+            if (elide_is_pynum_add_pc(bt[i]) && i + 2 < nbt) {
+                const int max_ec = i + 4 < nbt ? i + 4 : nbt - 1;
+                for (int j = i + 2; j <= max_ec; j++) {
+                    if (elide_is_eval_code_pc(bt[j])) {
+                        elide_eval_caller_pc = bt[i + 2];
+                        break;
+                    }
+                }
+                if (elide_eval_caller_pc != NULL) break;
+            }
+        }
+    }
+    if (elide_eval_caller_pc != NULL) {
+        for (int i = bt_start; i <= max_eval && i + 1 < nbt; i++) {
+            if (bt[i + 1] == elide_eval_caller_pc) {
+                bt_eval = i;
+                break;
+            }
+        }
+    } else {
+        for (int i = bt_start; i <= max_eval; i++) {
+            if (elide_is_eval_pc(bt[i])) {
+                bt_eval = i;
+                break;
+            }
         }
     }
     if (bt_eval < 0) return;
@@ -515,14 +579,15 @@ static void elide_reset(void) {
     elide_enabled = false;
     elide_probing = false;
     elide_hits = 0;
+    elide_eval_caller_pc = NULL;
     elide_n_direct = 0;
     elide_n_groups = 0;
     elide_n_ops = 0;
 }
 
 // Calibrate and self-verify temporary elision once when `ufunc.call` is
-// installed. On any unexpected build (omitted libpython FPs, tail-call
-// interpreter, failed negative test), leaves `elide_enabled = false`.
+// installed. On any unexpected build (omitted libpython FPs, unrecognized
+// frame layout, failed negative test), leaves `elide_enabled = false`.
 static void elide_calibrate(PyObject *numpy) {
     elide_reset();
     Dl_info np_info;
@@ -532,6 +597,8 @@ static void elide_calibrate(PyObject *numpy) {
         return;
     }
     elide_eval_saddr = dlsym(RTLD_DEFAULT, "_PyEval_EvalFrameDefault");
+    elide_eval_code_saddr = dlsym(RTLD_DEFAULT, "PyEval_EvalCode");
+    elide_pynum_add_saddr = dlsym(RTLD_DEFAULT, "PyNumber_Add");
 
     PyObject *ns = PyDict_New();
     if (ns == NULL) {
@@ -598,13 +665,17 @@ static void elide_calibrate(PyObject *numpy) {
         "_y = np.ones(16, dtype=np.float64) * 2.0\n"
         "_r = (_x + _y) * _x - _y\n"
         "_s = np.sqrt(_x + _y)\n"
+        "def _local_check():\n"
+        "    _lv = np.ones(16, dtype=np.float64)\n"
+        "    _lv2 = _lv + 1.0\n"
+        "    return bool(np.array_equal(_lv, np.ones(16)) and (_lv2 is not _lv))\n"
         "_obj = np.empty(1, dtype=object)\n"
         "_tmp = _x + _y\n"
         "_obj[0] = _tmp\n"
         "del _tmp\n"
         "_orig = _obj[0].copy()\n"
         "_res = _obj + 1.0\n"
-        "_ok = bool(np.array_equal(_obj[0], _orig) and (_res[0] is not _obj[0]) and np.array_equal(_r, np.ones(16)))\n";
+        "_ok = bool(_local_check() and np.array_equal(_obj[0], _orig) and (_res[0] is not _obj[0]) and np.array_equal(_r, np.ones(16)))\n";
 
     PyObject *vres = PyRun_String(verify_code, Py_file_input, ns, ns);
     bool verified = false;
@@ -1176,7 +1247,7 @@ static PyObject *call_lane(HK_VECTORCALL_PARAMETERS) {
             for (int i = 0; i < nin; i++) {
                 if (!is_array_kind(kinds[i])) continue;
                 PyArrayObject *arr = (PyArrayObject *)args[i];
-                if (Py_REFCNT(arr) == 1 && PyArray_TYPE(arr) == entry->out_descr->type_num &&
+                if (elide_is_unique_temp((PyObject *)arr) && PyArray_TYPE(arr) == entry->out_descr->type_num &&
                     ((unsigned int)PyArray_FLAGS(arr) &
                      (NPY_ARRAY_OWNDATA | NPY_ARRAY_WRITEABLE | LANE_WARN_ON_WRITE | NPY_ARRAY_WRITEBACKIFCOPY)) ==
                         (NPY_ARRAY_OWNDATA | NPY_ARRAY_WRITEABLE) &&
