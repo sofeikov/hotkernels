@@ -42,7 +42,7 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 47
+CORE_VERSION = 48
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -650,8 +650,8 @@ def _try_defer(operation: Callable[..., Any], name: str, args: tuple, kwargs: di
         evaluate.compute_pending(Trigger(graph.LIMIT, "the limit of pending nodes"))
     if nested and not strict:
         strict = _strict(args, kwargs)  # A lazy array inside a collection or behind a keyword counts too.
-    node = graph.deferred(operation, name, unwrapped, kwargs, signature.shape, signature.dtype, signature.kind,
-                          strict, None, signature.spec, frame)
+    node = graph.deferred(operation, name, _snapshot_bare(unwrapped), _snapshot_bare(kwargs), signature.shape,
+                          signature.dtype, signature.kind, strict, None, signature.spec, frame)
     if signature.kind != rules.VIEW:
         return LazyArray(node)
     base = args[0] if args and isinstance(args[0], LazyArray) else None
@@ -943,11 +943,14 @@ def _made_lazy(result: Any, name: str, strict: bool, exposed: bool = False) -> A
         NotGathered: For such a value when a strict array was involved.
     """
     if isinstance(result, (np.ndarray, np.generic)):
+        if not exposed and _hand_bare_array(result, strict):
+            return result
         return LazyArray(graph.leaf(result, name, graph.AT_ONCE, strict, exposed))
     if result is None:
         return None
     if isinstance(result, (list, tuple)) and all(isinstance(item, (np.ndarray, np.generic)) for item in result):
-        items = [LazyArray(graph.leaf(item, name, graph.AT_ONCE, strict, exposed)) for item in result]
+        items = [item if (not exposed and _hand_bare_array(item, strict))
+                 else LazyArray(graph.leaf(item, name, graph.AT_ONCE, strict, exposed)) for item in result]
         return type(result)(*items) if hasattr(result, "_fields") else type(result)(items)
     if strict:
         raise NotGathered(f"{name} gives a plain Python value ({type(result).__name__}) and its arguments are lazy: "
@@ -1616,8 +1619,8 @@ def _defer_write(target: "LazyArray", name: str, perform: Callable[..., Any], op
     if len(graph.NOT_COMPUTED) >= graph.PENDING_LIMIT:
         evaluate.compute_pending(Trigger(graph.LIMIT, "the limit of pending nodes"))
     held = cell.node
-    cell.node = graph.deferred(run, name, (held,) + read, {}, held.shape, held.dtype, rules.WRITE, strict, None,
-                               held.spec, frame)
+    cell.node = graph.deferred(run, name, (held,) + _snapshot_bare(read), {}, held.shape, held.dtype, rules.WRITE,
+                               strict, None, held.spec, frame)
 
 
 def _shape_of(operand: Any) -> tuple[int, ...] | None:
@@ -1888,7 +1891,7 @@ def _select(target: "LazyArray", parts: tuple, frame: FrameType | None = None) -
     else:
         signature = rules.Signature(*signature)
 
-    run = _Select(tuple(template), isinstance(index, tuple))
+    run = _Select(_snapshot_bare(tuple(template)), isinstance(index, tuple))
     if len(graph.NOT_COMPUTED) >= graph.PENDING_LIMIT:
         evaluate.compute_pending(Trigger(graph.LIMIT, "the limit of pending nodes"))
     # What `_strict(target, pending)` says, without its search: the lazy arrays are these and no others.
@@ -2825,7 +2828,7 @@ class LazyArray:
             return
         if _may_defer_write(self):
             if _plain_assignment_fits(self, index, value):
-                _defer_write(self, "setitem", _Assign(index), (value,), sys._getframe(1))
+                _defer_write(self, "setitem", _Assign(_snapshot_bare(index)), (value,), sys._getframe(1))
                 return
             parts = _index_parts(index)
             key = None if parts is None else _assignment_key(self, parts, value)
@@ -2834,7 +2837,7 @@ class LazyArray:
                     if len(_assignable) >= FIT_MEMORY_LIMIT:
                         _assignable.clear()
                     _assignable.add(key)
-                assign = _AssignThrough(tuple(parts[2]), isinstance(index, tuple))
+                assign = _AssignThrough(_snapshot_bare(tuple(parts[2])), isinstance(index, tuple))
                 _defer_write(self, "setitem", assign, (value, *parts[1]), sys._getframe(1))
                 return
         _write(operator.setitem, "x[index] = v", (self, index, value), {}, (self,))
@@ -3034,6 +3037,8 @@ _python_deferred = graph.deferred
 _core: Any = None
 # The limit `at_once_below` was last given, for the roads Python takes; 0 for none.
 _at_once_limit = 0
+# Whether fresh arrays smaller than `_at_once_limit` are handed to the program as plain `ndarray`s (`bare_arrays`).
+_bare_arrays = False
 # The Python methods of `LazyArray` that a road of the core stands in for at present, by name.
 _stood_in_for: dict[str, Callable[..., Any]] = {}
 # The same for the classes of the stand-in for the module: (the class, the name, the method).
@@ -3123,6 +3128,7 @@ def use_core(core: Any) -> None:
         at_once_below(0)
         call_loops(None)
         quick_numbers(False)
+        bare_arrays(False)
         _core.enable(False)
     _core = None
     if core is None or getattr(core, "VERSION", None) != CORE_VERSION:
@@ -3283,6 +3289,70 @@ def quick_numbers(on: bool, bare: bool = False) -> None:
     """
     if _core is not None:
         _core.quick_numbers(on, bare, np.sqrt)
+
+
+def bare_arrays(on: bool) -> None:
+    """Have fresh small arrays handed to the program as plain `ndarray`s, or stop doing so.
+
+    When enabled alongside `at_once_below(limit)`, a fresh `ndarray` with
+    fewer than `limit` elements is returned directly to the caller instead of
+    being wrapped in a `LazyArray`, so operations on small arrays run natively
+    in NumPy (and through `hotkernels.install()`) without wrapper overhead.
+    Views of a large `LazyArray` remain lazy so they never expose its memory,
+    strict stand-ins and active recordings keep everything lazy, and any small
+    plain `ndarray` captured by a pending node is copied so a later write into
+    it cannot alter the pending graph.
+
+    Args:
+        on: Whether to return small fresh arrays unwrapped. False is how the layer starts.
+    """
+    global _bare_arrays
+    _bare_arrays = bool(on)
+    if _core is not None:
+        _core.bare_arrays(_bare_arrays)
+
+
+def _hand_bare_array(value: Any, strict: bool) -> bool:
+    """Say whether a fresh array should be handed to the program unwrapped as NumPy's `ndarray`.
+
+    Args:
+        value: A value returned by NumPy.
+        strict: Whether the stand-in or operand is strict.
+
+    Returns:
+        True when `bare_arrays` and `at_once_below` are active, neither strict
+        mode nor an observer is in effect, and `value` is an exact `ndarray`
+        smaller than `_at_once_limit`.
+    """
+    return (_bare_arrays and _at_once_limit != 0 and not strict and graph.observer is None
+            and type(value) is np.ndarray and value.size < _at_once_limit)
+
+
+def _snapshot_bare(value: Any) -> Any:
+    """Copy any small plain `ndarray` inside a deferred node's arguments while `bare_arrays` is on.
+
+    Args:
+        value: An argument, tuple, list or dict about to be stored on a pending node.
+
+    Returns:
+        A copy of `value` where any exact `ndarray` smaller than `_at_once_limit`
+        has been copied; `value` itself unchanged when nothing needed copying.
+    """
+    if not _bare_arrays or _at_once_limit == 0:
+        return value
+    kind = type(value)
+    if kind is np.ndarray:
+        return value.copy(order=KEPT_ORDER) if value.size < _at_once_limit else value
+    if kind is tuple:
+        kept = tuple(_snapshot_bare(item) for item in value)
+        return kept if any(new is not old for new, old in zip(kept, value)) else value
+    if kind is list:
+        kept = [_snapshot_bare(item) for item in value]
+        return kept if any(new is not old for new, old in zip(kept, value)) else value
+    if kind is dict and value:
+        kept = {k: _snapshot_bare(v) for k, v in value.items()}
+        return kept if any(kept[k] is not value[k] for k in value) else value
+    return value
 
 
 def quick_counts() -> tuple[int, int, int, int, int, int]:

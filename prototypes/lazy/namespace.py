@@ -119,6 +119,8 @@ def _made_lazy(result: Any, source: str, strict: bool, owned: bool = False) -> A
         included: `np.sqrt(2.0)` stays an `np.float64`.
     """
     if type(result) is np.ndarray:
+        if array._hand_bare_array(result, strict):
+            return result
         return wrap(result, source, strict, owned)
     if type(result) in (list, tuple) and any(type(item) is np.ndarray for item in result):
         return type(result)(_made_lazy(item, source, strict, owned) for item in result)
@@ -425,8 +427,11 @@ class LazyNumPy:
         """
         def convert(*args, **kwargs):
             """Convert to a lazy array."""
-            if name in PASS_THROUGH and len(args) == 1 and not kwargs and isinstance(args[0], LazyArray):
-                return args[0]
+            if name in PASS_THROUGH and len(args) == 1 and not kwargs:
+                if isinstance(args[0], LazyArray):
+                    return args[0]
+                if type(args[0]) is np.ndarray and array._hand_bare_array(args[0], self._strict):
+                    return args[0]
             if args and isinstance(args[0], LazyArray):
                 return _at_once(function, f"np.{name}", args, kwargs)
             # `np.array` copies unless told not to; the others return an array they are given as it is.

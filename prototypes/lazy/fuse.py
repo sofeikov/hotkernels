@@ -1648,6 +1648,9 @@ QUICK_NUMBERS = True
 # Whether a number those roads make is handed to the program as NumPy's own scalar and not inside a lazy array.
 # Read by `enable`; False is for measuring.
 BARE_NUMBERS = True
+# Whether a fresh array with fewer than `AT_ONCE_BELOW` elements is handed to the program as NumPy's own `ndarray`
+# and not inside a lazy array (`array.bare_arrays`). Read by `enable`; False is for measuring.
+BARE_ARRAYS = True
 # Lines of the program remembered at most as ones whose kernel raised an exception NumPy reports.
 FLAGGED_LIMIT = 4096
 # The floating-point exceptions `_fused` reports, by the name `np.errstate` has for each. Filled by `enable`.
@@ -3984,6 +3987,7 @@ def enable(install: bool = True) -> bool:
     array.at_once_below(AT_ONCE_BELOW, _WAITS[0], FLOAT64, _WAITS[1])
     array.call_loops(array.BY_LOOP if CALL_LOOPS else None)
     array.quick_numbers(QUICK_NUMBERS, BARE_NUMBERS)
+    array.bare_arrays(BARE_ARRAYS)
     if install and not _installed_here:
         _install_package()
     return True
@@ -4000,6 +4004,7 @@ def disable() -> None:
     array.at_once_below(0)
     array.call_loops(None)
     array.quick_numbers(False)
+    array.bare_arrays(False)
     if _installed_here:
         import hotkernels
         hotkernels.uninstall()

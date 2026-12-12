@@ -2193,7 +2193,7 @@ def test_a_comparison_a_kernel_selects_by_waits_for_its_selection():
     assert same(values <= 0.5, mask.gather()) and graph.pending_count() == waiting
     for ours, theirs in zip(made, (values > 0.5, values[:100] <= 0.5, whole <= 5, values == 0.5, 0.5 <= values,
                                    values <= values)):
-        assert same(theirs, ours.gather())
+        assert same(theirs, array.gather(ours)[0])
     # What a program does with a mask that waited is NumPy's: a selection of elements, a count, another mask, a write.
     assert same(values[values <= 0.5], x[x <= 0.5].gather())
     assert numpy.sum(x <= 0.5) == numpy.sum(values <= 0.5)
