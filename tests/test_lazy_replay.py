@@ -1123,3 +1123,211 @@ def test_bare_small_arrays_preserve_errstate_and_random_programs(bare_small: Non
         for theirs, ours in zip(expected_rnd, got_rnd):
             assert same(theirs, ours), ("random", seed)
 
+
+# NumPy scalar values tested on the left of a `LazyArray` (issue 404).
+LEFT_SCALARS = (
+    numpy.float64(2.5),
+    numpy.float64(0.0),
+    numpy.float64(-0.0),
+    numpy.float64(numpy.nan),
+    numpy.float64(numpy.inf),
+    numpy.float64(1e308),
+    numpy.float64(1e-308),
+    numpy.bool_(True),
+    numpy.bool_(False),
+    numpy.float32(1.5),
+    numpy.int32(3),
+    numpy.int64(-2),
+    numpy.uint8(5),
+    numpy.complex128(1.5 - 2.0j),
+)
+# Operators routed through NumPy scalar type slots (`tp_as_number` and `tp_richcompare`).
+LEFT_SCALAR_OPERATORS: dict[str, Callable[[Any, Any], Any]] = {
+    "+": operator.add,
+    "-": operator.sub,
+    "*": operator.mul,
+    "/": operator.truediv,
+    "//": operator.floordiv,
+    "%": operator.mod,
+    "**": operator.pow,
+    "&": operator.and_,
+    "|": operator.or_,
+    "^": operator.xor,
+    "<": operator.lt,
+    "<=": operator.le,
+    "==": operator.eq,
+    "!=": operator.ne,
+    ">": operator.gt,
+    ">=": operator.ge,
+}
+# Matrix shape large enough to stay a `LazyArray` under `BARE_ARRAYS`, and row width sliced from it.
+LEFT_SCALAR_MATRIX_SHAPE = (200, 200)
+LEFT_SCALAR_ROW_WIDTH = 38
+
+
+def _gather_if_lazy(value: Any) -> Any:
+    """Gather a `LazyArray` result, leaving plain `ndarray`s and scalars as they are.
+
+    Args:
+        value: A `LazyArray`, `ndarray`, or scalar returned by an operator.
+
+    Returns:
+        The concrete NumPy value.
+    """
+    return value.gather() if isinstance(value, LazyArray) else value
+
+
+def _scalar_left_call(op: Callable[[Any, Any], Any], scalar: Any, target: Any) -> tuple[Any, list[tuple[type, str]], type | None]:
+    """Run `op(scalar, target)` under `all="warn"` and return its concrete result, warnings, and error type.
+
+    Args:
+        op: Binary operator from `LEFT_SCALAR_OPERATORS`.
+        scalar: NumPy scalar placed on the left.
+        target: NumPy array or `LazyArray` placed on the right.
+
+    Returns:
+        `(value, warnings, error_type)` where `value` is gathered when lazy and None on error.
+    """
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with numpy.errstate(all="warn"):
+            try:
+                value = _gather_if_lazy(op(scalar, target))
+            except Exception as error:
+                return None, [(w.category, str(w.message)) for w in caught], type(error)
+    return value, [(w.category, str(w.message)) for w in caught], None
+
+
+def test_numpy_scalar_on_left_of_lazy_array_matches_numpy():
+    """A NumPy scalar on the left of a `LazyArray` matches NumPy across operators, dtypes, views, large, strict, and recorded."""
+    if not array.core_in_use():
+        pytest.skip("scalar slot hooks are the C core's")
+    if not fuse.enable():
+        pytest.skip("fusion kernels not built")
+    try:
+        rng = numpy.random.default_rng(SEED)
+        large_f64 = rng.uniform(-3.0, 3.0, size=LEFT_SCALAR_MATRIX_SHAPE)
+        large_f64[1, 0] = 0.0
+        large_f64[1, 1] = numpy.nan
+        large_f64[1, 2] = numpy.inf
+        large_bool = large_f64 > 0.0
+        large_i64 = rng.integers(-4, 5, size=LEFT_SCALAR_MATRIX_SHAPE, dtype=numpy.int64)
+        large_f32 = large_f64.astype(numpy.float32)
+
+        lazy_f64 = lazy.asarray(large_f64)
+        lazy_bool = lazy.asarray(large_bool)
+        lazy_i64 = lazy.asarray(large_i64)
+        lazy_f32 = lazy.asarray(large_f32)
+        strict_f64 = get_lazy(strict=True).asarray(large_f64[1, :LEFT_SCALAR_ROW_WIDTH])
+
+        cases = (
+            ("row_f64", large_f64[1, :LEFT_SCALAR_ROW_WIDTH], lazy_f64[1, :LEFT_SCALAR_ROW_WIDTH]),
+            ("col_f64", large_f64[:LEFT_SCALAR_ROW_WIDTH, 1], lazy_f64[:LEFT_SCALAR_ROW_WIDTH, 1]),
+            ("row_bool", large_bool[1, :LEFT_SCALAR_ROW_WIDTH], lazy_bool[1, :LEFT_SCALAR_ROW_WIDTH]),
+            ("row_i64", large_i64[1, :LEFT_SCALAR_ROW_WIDTH], lazy_i64[1, :LEFT_SCALAR_ROW_WIDTH]),
+            ("row_f32", large_f32[1, :LEFT_SCALAR_ROW_WIDTH], lazy_f32[1, :LEFT_SCALAR_ROW_WIDTH]),
+            ("strict_row", large_f64[1, :LEFT_SCALAR_ROW_WIDTH], strict_f64),
+            ("large_f64", large_f64, lazy_f64),
+            ("pending_f64", large_f64 + 1.0, lazy_f64 + 1.0),
+        )
+        for label, plain, held in cases:
+            assert isinstance(held, LazyArray), label
+            for scalar in LEFT_SCALARS:
+                for sign, op in LEFT_SCALAR_OPERATORS.items():
+                    theirs = _scalar_left_call(op, scalar, plain)
+                    ours = _scalar_left_call(op, scalar, held)
+                    assert ours[2] == theirs[2], (label, type(scalar).__name__, scalar, sign, theirs, ours)
+                    if theirs[2] is None:
+                        assert same(theirs[0], ours[0]), (label, type(scalar).__name__, scalar, sign)
+                        assert ours[1] == theirs[1], (label, type(scalar).__name__, scalar, sign, theirs[1], ours[1])
+
+        # Non-numeric `LazyArray`s (`str` and structured `void`) fall back to NumPy's `==` / `!=` semantics.
+        str_arr = numpy.tile(numpy.array(["a", "b"]), 20_000)
+        void_arr = numpy.zeros(40_000, dtype=[("a", "f8")])
+        held_str = lazy.asarray(str_arr)
+        held_void = lazy.asarray(void_arr)
+        assert isinstance(held_str, LazyArray) and isinstance(held_void, LazyArray)
+        for scalar in (numpy.float64(2.0), numpy.bool_(True)):
+            for sign in ("==", "!=", "<"):
+                op = LEFT_SCALAR_OPERATORS[sign]
+                theirs = _scalar_left_call(op, scalar, str_arr)
+                ours = _scalar_left_call(op, scalar, held_str)
+                assert ours[2] == theirs[2], ("str", scalar, sign, theirs, ours)
+                if theirs[2] is None:
+                    assert same(theirs[0], ours[0]), ("str", scalar, sign)
+                ours_void = _scalar_left_call(op, scalar, held_void)
+                assert ours_void[2] is not None and issubclass(ours_void[2], TypeError), ("void", scalar, sign, ours_void)
+
+        # `errstate(all="raise")` raises NumPy's FloatingPointError on scalar-left division by zero.
+        with numpy.errstate(divide="raise"):
+            with pytest.raises(FloatingPointError):
+                numpy.float64(1.0) / lazy_f64[1, :LEFT_SCALAR_ROW_WIDTH]
+
+        # Active recordings still capture every scalar-left operation identically.
+        with record_graphs() as recording:
+            recorded_out = numpy.float64(2.5) * lazy_f64 + numpy.float64(1.0)
+        assert recording.report() is not None
+        assert same(numpy.float64(2.5) * large_f64 + numpy.float64(1.0), recorded_out.gather())
+    finally:
+        fuse.disable()
+
+
+def test_numpy_scalar_on_left_bypasses_array_ufunc_and_restores_cleanly(monkeypatch: pytest.MonkeyPatch):
+    """Scalar-left operations bypass `__array_ufunc__`, ignore subclasses, and restore scalar slots on disable."""
+    if not array.core_in_use():
+        pytest.skip("scalar slot hooks are the C core's")
+    if not fuse.enable():
+        pytest.skip("fusion kernels not built")
+    try:
+        large_f64 = numpy.arange(40_000, dtype=numpy.float64).reshape(200, 200)
+        large_bool = large_f64 > 100.0
+        lazy_f64 = lazy.asarray(large_f64)
+        lazy_bool = lazy.asarray(large_bool)
+        row_f64 = lazy_f64[1, :LEFT_SCALAR_ROW_WIDTH]
+        row_bool = lazy_bool[1, :LEFT_SCALAR_ROW_WIDTH]
+        assert isinstance(row_f64, LazyArray) and isinstance(row_bool, LazyArray)
+
+        def forbidden_ufunc(self: Any, *args: Any, **kwargs: Any) -> Any:
+            """Fail if NumPy's `__array_ufunc__` detour is taken for a hooked scalar-left operator."""
+            raise AssertionError(f"unexpected __array_ufunc__ call: {args}")
+
+        monkeypatch.setattr(LazyArray, "__array_ufunc__", forbidden_ufunc)
+        s = numpy.float64(2.5)
+        b = numpy.bool_(True)
+        # Small views of large lazy arrays and deferred large lazy arrays must all bypass `__array_ufunc__`.
+        assert same(s * large_f64[1, :LEFT_SCALAR_ROW_WIDTH], _gather_if_lazy(s * row_f64))
+        assert same(s - large_f64[1, :LEFT_SCALAR_ROW_WIDTH], _gather_if_lazy(s - row_f64))
+        assert same(s < large_f64[1, :LEFT_SCALAR_ROW_WIDTH], _gather_if_lazy(s < row_f64))
+        assert same(b & large_bool[1, :LEFT_SCALAR_ROW_WIDTH], _gather_if_lazy(b & row_bool))
+        deferred_prod = s * lazy_f64
+        deferred_cmp = s < lazy_f64
+        assert isinstance(deferred_prod, LazyArray) and isinstance(deferred_cmp, LazyArray)
+        assert same(s * large_f64, deferred_prod.gather())
+        assert same(s < large_f64, deferred_cmp.gather())
+
+        # Three-argument `pow` falls back cleanly to NumPy's `TypeError`.
+        with pytest.raises(TypeError):
+            pow(s, row_f64, 3)
+
+        # A subclass of `np.float64` keeps its own operator untouched.
+        class TaggedFloat(numpy.float64):
+            """A float64 subclass whose multiplication returns a sentinel."""
+
+            def __mul__(self, other: Any) -> str:
+                """Return a tag proving the subclass operator was not bypassed."""
+                return "tagged"
+
+        assert TaggedFloat(2.5) * row_f64 == "tagged"
+    finally:
+        fuse.disable()
+
+    # Toggling the core off and on restores NumPy's original scalar slots cleanly.
+    core = array._core
+    array.use_core(None)
+    try:
+        assert numpy.float64(2.0) * numpy.float64(3.0) == numpy.float64(6.0)
+        assert (numpy.float64(2.0) < numpy.float64(3.0)) is numpy.bool_(True)
+    finally:
+        array.use_core(core)
+    assert numpy.float64(2.0) * numpy.float64(3.0) == numpy.float64(6.0)
+
