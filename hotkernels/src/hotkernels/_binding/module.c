@@ -35,6 +35,10 @@ const char *const hk_kernel_names[HK_KERNEL_COUNT] = {
     "atan2_f64", "atan2_inexact_f64",
     "cos_inexact_f64", "sin_inexact_f64", "exp_inexact_f64", "cbrt_inexact_f64",
     "fft_inexact_c128", "ifft_inexact_c128", "rfft_inexact_f64", "irfft_inexact_c128",
+    "fft_cols_inexact_c128", "ifft_cols_inexact_c128",
+    "fft_smooth_inexact_c128", "ifft_smooth_inexact_c128",
+    "rfft_smooth_inexact_f64", "irfft_smooth_inexact_c128",
+    "fft_inexact_c64", "ifft_inexact_c64", "rfft_inexact_f32", "irfft_inexact_c64",
     "nonzero_from_bool",
     // Served through bottleneck's functions.
     "nanmean_cols_f64", "nanstd_cols_f64", "nanmin_cols_f64", "nanmax_cols_f64",
