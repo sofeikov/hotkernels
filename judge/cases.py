@@ -114,6 +114,10 @@ EXACT_SUM_MAX = 1000
 # edge, either side. Rounding moves a computed bin position or comparison by
 # a step or two; four is the reach a review's fuzzer found enough.
 EDGE_STEPS = 4
+# Complex value-class constants: constant value for DC-cancellation tests,
+# and large finite scale (below 2^768 decline threshold) for scaling tests.
+COMPLEX_CONST_VALUE = 1.5 - 0.75j
+COMPLEX_LARGE_SCALE = 1e150
 
 RANDOM = "random"
 EXACT_SUM = "exact_sum"
@@ -121,7 +125,7 @@ EXACT_SUM = "exact_sum"
 # which a class drawn from that data is tried at every size: a needle equal to
 # an element inside a run of equal ones shows which side of the run a search
 # answers, wherever the search cuts the run. Random booleans repeat already.
-REPEATED_CLASS = {"f": "ties", "i": "small", "b": RANDOM}
+REPEATED_CLASS = {"f": "ties", "i": "small", "b": RANDOM, "c": "const"}
 
 
 @dataclass
@@ -583,6 +587,121 @@ def _i_min_at(r):
     return a
 
 
+# --- Complex value classes --------------------------------------------------
+
+@_value_class("c", RANDOM)
+def _c_random(r):
+    """Standard normal real and imaginary components."""
+    return r.base
+
+
+@_value_class("c", "zeros")
+def _c_zeros(r):
+    """All zeros."""
+    return np.zeros(r.n, r.dt)
+
+
+@_value_class("c", "ones")
+def _c_ones(r):
+    """All 1+0j (DC spike, all other DFT bins cancel to zero)."""
+    return np.ones(r.n, r.dt)
+
+
+@_value_class("c", "const")
+def _c_const(r):
+    """Complex constant (DC spike with both components, all other bins zero)."""
+    return np.full(r.n, COMPLEX_CONST_VALUE, r.dt)
+
+
+@_value_class("c", "alternating")
+def _c_alternating(r):
+    """Alternating +1, -1 (Nyquist spike, all other DFT bins zero)."""
+    signs = np.where(np.arange(r.n) % 2 == 0, 1.0, -1.0)
+    return signs.astype(r.dt)
+
+
+@_value_class("c", "impulse")
+def _c_impulse(r):
+    """Unit impulse at index 0 (flat unit spectrum)."""
+    a = np.zeros(r.n, r.dt)
+    if r.n > 0:
+        a[0] = 1.0 + 0.0j
+    return a
+
+
+@_value_class("c", "pure_real")
+def _c_pure_real(r):
+    """Random real part, zero imaginary part."""
+    return r.base.real.astype(r.dt)
+
+
+@_value_class("c", "pure_imag")
+def _c_pure_imag(r):
+    """Zero real part, random imaginary part."""
+    return (1j * r.base.imag).astype(r.dt)
+
+
+@_value_class("c", "neg_zero")
+def _c_neg_zero(r):
+    """Negative zeros in both components."""
+    return np.full(r.n, complex(-0.0, -0.0), r.dt)
+
+
+@_value_class("c", "denormal")
+def _c_denormal(r):
+    """Subnormal real and imaginary components."""
+    fdt = np.dtype(r.dt.type(0).real.dtype)
+    tiny = np.finfo(fdt).smallest_subnormal
+    re = r.rng.integers(-DENORMAL_MULTIPLES, DENORMAL_MULTIPLES, r.n) * tiny
+    im = r.rng.integers(-DENORMAL_MULTIPLES, DENORMAL_MULTIPLES, r.n) * tiny
+    return (re + 1j * im).astype(r.dt)
+
+
+@_value_class("c", "large")
+def _c_large(r):
+    """Large finite complex values scaled to COMPLEX_LARGE_SCALE."""
+    return (r.base * COMPLEX_LARGE_SCALE).astype(r.dt)
+
+
+@_value_class("c", "nan_some")
+def _c_nan_some(r):
+    """Random values with NaNs scattered in real or imaginary parts."""
+    a = r.base.copy()
+    mask = r.rng.random(r.n) < NAN_SHARE
+    a[mask] = complex(np.nan, 0.0)
+    return a
+
+
+@_value_class("c", "inf_mix")
+def _c_inf_mix(r):
+    """Random values with positive and negative infinities."""
+    a = r.base.copy()
+    draw = r.rng.random(r.n)
+    a[draw < INF_SHARE] = complex(np.inf, 0.0)
+    a[draw > 1 - INF_SHARE] = complex(0.0, -np.inf)
+    return a
+
+
+@_value_class("c", "impulse_at", positional=True)
+def _c_impulse_at(r):
+    """Unit impulse at index p (pure complex sinusoid in spectrum)."""
+    a = np.zeros(r.n, r.dt)
+    a[r.p] = 1.0 + 0.0j
+    return a
+
+
+@_value_class("c", "nan_at", positional=True)
+def _c_nan_at(r):
+    """Random values with a single NaN at index p."""
+    return _with_value_at(r, complex(np.nan, 0.0))
+
+
+@_value_class("c", "inf_at", positional=True)
+def _c_inf_at(r):
+    """Random values with a single infinity at index p."""
+    return _with_value_at(r, complex(np.inf, 0.0))
+
+
 # --- Building inputs --------------------------------------------------------
 
 def _kind(dtype: np.dtype) -> str:
@@ -613,12 +732,15 @@ def arg_classes(arg: In | InOut) -> tuple[list[str], list[str]]:
         `arg.resolved_nan_patterns` (all of NAN_PATTERNS for float inputs
         unless opted out), then the classes the spec gives this argument alone,
         then EDGES_CLASS when it has `edges`, and last the class drawn from
-        another argument when it has `draws_from`.
+        another argument when it has `draws_from`. Returns empty lists for a
+        `fixed` input table.
 
     Raises:
         ValueError: If one of the argument's own classes has the name of a
             class of its type, which would make a case description ambiguous.
     """
+    if getattr(arg, "fixed", None) is not None:
+        return [], []
     plain, positional = classes(arg.dtype)
     if arg.dtype == "bool":
         plain.extend((DIRTY_SOME, DIRTY_ALL))
@@ -665,6 +787,8 @@ def base(dtype_name: str, n: int, seed: int, arg: str) -> np.ndarray:
     kind = _kind(dt)
     if kind == "f":
         return rng.standard_normal(n).astype(dt)
+    if kind == "c":
+        return (rng.standard_normal(n) + 1j * rng.standard_normal(n)).astype(dt)
     if kind == "b":
         return rng.random(n) < EVEN_SHARE
     info = np.iinfo(dt)
@@ -738,8 +862,9 @@ class Case:
         return Case(n, arr, seed, tuple(picks), scalars, unprepared, alias)
 
 
-# First element of the key under which `build_inputs` keeps a prepared array in its cache.
+# First element of the key under which `build_inputs` keeps a prepared or fixed array in its cache.
 _PREPARED = "prepared"
+_FIXED = "fixed"
 
 
 def _build_order(ins: list) -> list:
@@ -836,6 +961,18 @@ def build_inputs(k: Kernel, case: Case, cache: dict | None = None) -> dict[str, 
     inputs = {}
     for a in _build_order(k.ins):
         count = element_count(a, case.n, scalars=scalars)
+        if getattr(a, "fixed", None) is not None:
+            fixed_key = (_FIXED, a.name, count, case.scalars)
+            if cache is not None and fixed_key in cache:
+                inputs[a.name] = cache[fixed_key]
+            else:
+                made = np.ascontiguousarray(a.fixed(case.n, scalars), np_dtype(a.dtype))
+                if len(made) != count:
+                    raise ValueError(f"{k.name}: fixed input {a.name} returned {len(made)} elements, expected {count}")
+                inputs[a.name] = made
+                if cache is not None:
+                    cache[fixed_key] = made
+            continue
         key = (a.name, count, case.seed)
         if cache is not None and key in cache:
             base_arr = cache[key]
@@ -925,6 +1062,8 @@ def default_input(arg: In | InOut, n: int, seed: int,
         is given.
     """
     count = element_count(arg, n, scalars=scalars)
+    if getattr(arg, "fixed", None) is not None:
+        return np.ascontiguousarray(arg.fixed(n, scalars or {}), np_dtype(arg.dtype))
     made = base(arg.dtype, count, seed, arg.name)
     if cls != RANDOM:
         made = make(arg.dtype, cls, 0, count, seed, arg.name, made)
@@ -933,12 +1072,14 @@ def default_input(arg: In | InOut, n: int, seed: int,
 
 # --- Enumerating cases ------------------------------------------------------
 
-def sizes(min_n: int, max_n: int | None = None) -> list[int]:
+def sizes(min_n: int, max_n: int | None = None,
+          valid_n: Callable[[int], bool] | None = None) -> list[int]:
     """Return the element counts to test: every small size, then powers of two with neighbours, and OFF_POWER_SIZES.
 
     Args:
         min_n: Smallest count to include.
         max_n: Largest count to include, or None for no limit.
+        valid_n: Optional predicate restricting counts to a kernel's size domain.
 
     Returns:
         The counts, ascending.
@@ -946,7 +1087,8 @@ def sizes(min_n: int, max_n: int | None = None) -> list[int]:
     out = set(range(min_n, EXHAUSTIVE_MAX_N + 1)) | set(OFF_POWER_SIZES)
     for power in range(MIN_POWER, MAX_POWER + 1):
         out |= {2**power - 1, 2**power, 2**power + 1}
-    return sorted(s for s in out if s >= min_n and (max_n is None or s <= max_n))
+    return sorted(s for s in out if s >= min_n and (max_n is None or s <= max_n)
+                  and (valid_n is None or valid_n(s)))
 
 
 def is_large_power(n: int) -> bool:
@@ -965,7 +1107,7 @@ def is_large_power(n: int) -> bool:
     return n > LARGE_MIN_N and n & (n - 1) == 0
 
 
-def large_turn(n: int) -> int:
+def large_turn(n: int, valid_n: Callable[[int], bool] | None = None) -> int:
     """Return the turn of a size above LARGE_MIN_N in the rotation of value classes.
 
     Above LARGE_MIN_N each argument keeps few classes, and more of its
@@ -973,15 +1115,18 @@ def large_turn(n: int) -> int:
     large size (see _single_argument_cases). The turn counts the sizes the
     thinner sweeps keep there, LARGE_TURNS of them, so that a scalar set
     meets every class of a list no longer than that. A power of two takes
-    the turn of the size after it.
+    the turn of the size after it (unless `valid_n` restricts sizes, in which
+    case every valid size above LARGE_MIN_N counts).
 
     Args:
         n: An element count above LARGE_MIN_N.
+        valid_n: Optional predicate restricting sizes to the kernel's domain.
 
     Returns:
         How many sizes of the thinner sweep lie above LARGE_MIN_N and below `n`.
     """
-    return sum(1 for s in sizes(LARGE_MIN_N + 1, n - 1) if not is_large_power(s))
+    return sum(1 for s in sizes(LARGE_MIN_N + 1, n - 1, valid_n)
+               if valid_n is not None or not is_large_power(s))
 
 
 # How many turns the rotation of classes above LARGE_MIN_N has: the sizes
@@ -1083,14 +1228,14 @@ def _single_argument_cases(k: Kernel, n: int, seed: int, scalars: str, thin: boo
         thinner sweep adds one class, plain or positional (_thin_pick), a
         positional one at the middle index.
     """
-    ins = k.ins
+    ins = k.oracle_ins
     exhaustive, large = n <= EXHAUSTIVE_MAX_N, n > LARGE_MIN_N
     # Small sizes are tried in every arrangement; larger ones only flush
     # against each guard page, and with every element at an odd address
     # once per size, on random data (below).
     arrangements = ARRANGEMENTS if exhaustive else ARRANGEMENTS[:2]
     scalar_values = k.scalar_values(scalars)
-    turn = large_turn(n) - turn_from if large else 0
+    turn = large_turn(n, k.valid_n) - turn_from if large else 0
     emitted = 0
     for a in ins:
         plain, positional = arg_classes(a)
@@ -1175,7 +1320,7 @@ def _drawn_cases(k: Kernel, n: int, seed: int, scalars: str, thin: bool) -> Iter
     Returns:
         An iterator over the cases, one memory arrangement each.
     """
-    ins = k.ins
+    ins = k.oracle_ins
     paired = not thin and n <= CROSS_PRODUCT_MAX_N and len(ins) == 2
     by_name = {a.name: a for a in ins}
     for a in ins:
@@ -1241,14 +1386,15 @@ def fixed_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
     """
     check_exact_classes(k)
     check_timed_classes(k)
-    ins = k.ins
+    ins = k.oracle_ins
     alias_active = k.alias_active(arch)
-    # A spec's `check_max_n` can leave the rotation of classes fewer turns.
-    turns = sum(1 for n in sizes(k.min_n, k.check_max_n) if n > LARGE_MIN_N and not is_large_power(n))
-    for n in sizes(k.min_n, k.check_max_n):
+    # A spec's `check_max_n` or `valid_n` can leave the rotation of classes fewer turns.
+    checked = sizes(k.min_n, k.check_max_n, k.valid_n)
+    turns = sum(1 for n in checked if n > LARGE_MIN_N and (k.valid_n is not None or not is_large_power(n)))
+    for n in checked:
         for set_index, scalars in enumerate([*k.scalar_set_names, *drawn]):
             thin = scalars != DEFAULT_SCALARS
-            if thin and is_large_power(n):
+            if thin and k.valid_n is None and is_large_power(n):
                 # Large sizes near a power of two come in threes: the power,
                 # one less and one more. Generating them is most of what a
                 # scalar set costs, so the thin sweep keeps the two
@@ -1281,7 +1427,8 @@ def large_sizes(k: Kernel) -> list[int]:
     """
     if not k.large_checks or k.check_max_n is None:
         return []
-    return [n for n in sizes(k.min_n) if n > k.check_max_n and not is_large_power(n)]
+    return [n for n in sizes(k.min_n, valid_n=k.valid_n)
+            if n > k.check_max_n and (k.valid_n is not None or not is_large_power(n))]
 
 
 def _small_input_cases(k: Kernel, n: int, seed: int, scalars: str) -> Iterator[Case]:
@@ -1308,14 +1455,14 @@ def _small_input_cases(k: Kernel, n: int, seed: int, scalars: str) -> Iterator[C
     scalar_values = k.scalar_values(scalars)
     arrangements = ARRANGEMENTS[:2]
     emitted = 0
-    for a in k.ins:
+    for a in k.oracle_ins:
         if a.len == SIZE_N:
             continue
         plain, positional = arg_classes(a)
         count = element_count(a, n, scalars=scalar_values)
         chosen = [(cls, 0) for cls in plain] + [(cls, p) for cls in positional for p in _positions(count, thin=True)]
         for cls, p in chosen:
-            yield _case(k.ins, n, arrangements[emitted % len(arrangements)], seed, scalars, {a.name: (cls, p)})
+            yield _case(k.oracle_ins, n, arrangements[emitted % len(arrangements)], seed, scalars, {a.name: (cls, p)})
             emitted += 1
 
 
@@ -1354,7 +1501,7 @@ def large_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...] = (
     """
     alias_active = k.alias_active(arch)
     # The rotation of classes starts at the first size above the cap, and has as many turns as sizes there.
-    above = [large_turn(n) for n in large_sizes(k) if n > LARGE_MIN_N]
+    above = [large_turn(n, k.valid_n) for n in large_sizes(k) if n > LARGE_MIN_N]
     turn_from, turns = min(above, default=0), len(above)
     for n in large_sizes(k):
         for set_index, scalars in enumerate([*k.scalar_set_names, *drawn]):
@@ -1447,13 +1594,22 @@ def fresh_cases(k: Kernel, seed: int, count: int = FRESH_CASE_COUNT,
     # can be drawn. Every other kernel draws the set last, as it always did,
     # so its fresh cases are the ones the same seed always gave.
     set_first = _sized_by_scalar(k)
+    valid_small = [s for s in range(k.min_n, FRESH_SMALL_MAX_N) if k.valid_n(s)] if k.valid_n else None
+    valid_large = [s for s in range(k.min_n, FRESH_LARGE_MAX_N) if k.valid_n(s)] if k.valid_n else None
     for _ in range(count):
-        top = FRESH_LARGE_MAX_N if rng.random() < FRESH_LARGE_SHARE else FRESH_SMALL_MAX_N
-        n = int(rng.integers(k.min_n, top))
+        want_large = rng.random() < FRESH_LARGE_SHARE
+        if k.valid_n is not None:
+            pool_n = valid_large if want_large and valid_large else (valid_small or valid_large)
+            if not pool_n:
+                raise ValueError(f"{k.name}: valid_n accepts no size below {FRESH_LARGE_MAX_N}")
+            n = int(rng.choice(pool_n))
+        else:
+            top = FRESH_LARGE_MAX_N if want_large else FRESH_SMALL_MAX_N
+            n = int(rng.integers(k.min_n, top))
         scalars = str(rng.choice(scalar_sets)) if set_first else DEFAULT_SCALARS
         scalar_values = k.scalar_values(scalars)
         picks = []
-        for a in k.ins:
+        for a in k.oracle_ins:
             plain, positional = arg_classes(a)
             elements = element_count(a, n, scalars=scalar_values) if set_first else n
             # Positional classes need at least one element to place.
@@ -1514,10 +1670,11 @@ def unprepared_cases(k: Kernel, seed: int = 1, drawn: list[str] | tuple[str, ...
     Returns:
         An iterator over the cases; empty for a kernel with no unprepared input.
     """
-    ins, raw = k.ins, k.unprepared_ins
+    ins, raw = k.oracle_ins, k.unprepared_ins
     if not raw:
         return
-    for n in unprepared_sizes(k.min_n):
+    unp_sizes = [s for s in unprepared_sizes(k.min_n) if k.valid_n is None or k.valid_n(s)]
+    for n in unp_sizes:
         for scalars in [*k.scalar_set_names, *drawn]:
             emitted = 0
             for a in raw:

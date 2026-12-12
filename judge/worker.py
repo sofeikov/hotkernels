@@ -24,7 +24,7 @@ import typer
 from .cases import DRAWN_SET_COUNT, Case, build_inputs, fixed_cases, fresh_cases, large_cases, unprepared_cases
 from .build import ARCH, ARM64, X86_64
 from .memory import ArenaPool
-from .spec import (DECLINE_SENTINELS, FLOAT_SCALARS, USED_RETURN, In, InOut, Kernel, Out, Scalar, Size,
+from .spec import (DECLINE_SENTINELS, FLOAT_SCALARS, USED_RETURN, In, InOut, Kernel, Out, Scalar, Scratch, Size,
                    element_count, load_spec, np_dtype)
 
 # Failure categories reported to the parent.
@@ -105,7 +105,68 @@ def _show(value) -> str:
     if isinstance(value, (np.floating, np.ndarray)) and value.dtype.kind == "f" and np.isnan(value):
         bits = np.asarray(value).view(f"u{value.dtype.itemsize}").item()
         return f"nan (0x{bits:0{2 * value.dtype.itemsize}x})"
+    if isinstance(value, (np.complexfloating, np.ndarray)) and value.dtype.kind == "c":
+        val = value.item() if isinstance(value, np.generic) else value.item()
+        return repr(val)
     return repr(value.item() if isinstance(value, np.generic) else value)
+
+
+def _matches_rel_l2(got: np.ndarray, expected: np.ndarray, rtol: float) -> tuple[bool, str | None]:
+    """Compare two float or complex arrays under a relative L2 norm bound.
+
+    Non-finite entries must agree component-wise (both NaN or same-signed
+    infinity). Finite components are scaled by the largest magnitude in
+    `expected` before squaring so neither large magnitudes nor subnormals
+    overflow or underflow the norm. When every expected component is zero,
+    every received component must be zero.
+
+    Args:
+        got: What the kernel produced.
+        expected: The oracle's answer, same shape and dtype as `got`.
+        rtol: Maximum allowed relative L2 error `||got - expected||_2 / ||expected||_2`.
+
+    Returns:
+        (ok, detail): `(True, None)` when accepted, otherwise `(False, detail)`
+        describing the mismatch.
+    """
+    if got.dtype.kind == "c":
+        f_dt = np.dtype(f"f{got.dtype.itemsize // 2}")
+        g = np.ascontiguousarray(got).view(f_dt)
+        e = np.ascontiguousarray(expected).view(f_dt)
+    else:
+        g = np.ascontiguousarray(got)
+        e = np.ascontiguousarray(expected)
+    g_fin = np.isfinite(g)
+    e_fin = np.isfinite(e)
+    if not np.array_equal(g_fin, e_fin):
+        return False, "non-finite mismatch"
+    if not e_fin.all():
+        nf = ~e_fin
+        if not np.all((g[nf] == e[nf]) | (np.isnan(g[nf]) & np.isnan(e[nf]))):
+            return False, "non-finite value mismatch"
+        g = g[e_fin]
+        e = e[e_fin]
+    if e.size == 0:
+        return True, None
+    max_e = float(np.max(np.abs(e)))
+    if max_e == 0.0:
+        if np.all(g == 0.0):
+            return True, None
+        return False, f"expected all zeros, max abs error {float(np.max(np.abs(g))):.3e}"
+    # Scale by max(|e|), floored at the smallest normal magnitude (`tiny`) so
+    # subnormal arrays — where IEEE-754 spacing is fixed at `eps * tiny` rather
+    # than `eps * |e|` — are judged with gradual-underflow accuracy instead of
+    # demanding 53 bits of precision from subnormals that have fewer.
+    tiny = float(np.finfo(e.dtype).tiny)
+    scale = max(max_e, tiny)
+    diff = (g - e) / scale
+    ref = e / scale
+    err_norm = float(np.linalg.norm(diff))
+    ref_norm = max(float(np.linalg.norm(ref)), float(np.sqrt(e.size)) * (tiny / scale))
+    rel = err_norm / ref_norm
+    if rel <= rtol:
+        return True, None
+    return False, f"relative L2 error {rel:.3e} exceeds tolerance {rtol:.3e}"
 
 
 def _matches(got: np.ndarray, expected: np.ndarray, ulp: int | None,
@@ -200,9 +261,11 @@ class Runner:
         expected = scale = None
         may_decline = False
         # A tolerance kernel is compared exactly on data the spec names.
-        ulp = k.allowed_ulp({arg: cls for arg, cls, _p in case.picks})
+        pick_classes = {arg: cls for arg, cls, _p in case.picks}
+        ulp = k.allowed_ulp(pick_classes)
+        rel_l2 = k.allowed_rel_l2(pick_classes, case.n)
         if not case.unprepared:
-            oracle_args = [inputs[a.name] for a in k.ins] + k.oracle_scalars(case.scalars)
+            oracle_args = [inputs[a.name] for a in k.oracle_ins] + k.oracle_scalars(case.scalars)
             if k.declines is not None:
                 may_decline = bool(k.declines.when(*oracle_args))
             expected = k.oracle(*oracle_args)
@@ -235,7 +298,7 @@ class Runner:
             return self._failure(WRONG_RESULT, _DECLINED_OUTSIDE_DOMAIN, case)
         if k.out is None:
             return self._check_return_value(case, returned, expected, ulp, scale)
-        return self._check_output(case, returned, expected, ulp, scale, out_addr, out_bytes, capacity)
+        return self._check_output(case, returned, expected, ulp, rel_l2, scale, out_addr, out_bytes, capacity)
 
     def _place_arguments(self, case: Case, inputs: dict, scalars: dict) -> tuple:
         """Copy inputs into guarded memory and build the kernel's argument list.
@@ -297,6 +360,10 @@ class Runner:
             addr = arena.place(nbytes, case.arr, itemsize)
             int_args[int_slot] = addr
             int_slot += 1
+            if isinstance(a, Scratch):
+                if nbytes:
+                    ctypes.memset(addr, _FILL_BYTE, nbytes)
+                continue
             if isinstance(a, (In, InOut)) and nbytes:
                 ctypes.memmove(addr, inputs[a.name].ctypes.data, nbytes)
             if isinstance(a, In):
@@ -353,7 +420,7 @@ class Runner:
         return self._failure(WRONG_RESULT, "wrong return value", case,
                              expected=_show(want), got=_show(returned))
 
-    def _check_output(self, case: Case, returned, expected, ulp: int | None, scale,
+    def _check_output(self, case: Case, returned, expected, ulp: int | None, rel_l2: float | None, scale,
                       out_addr: int, out_bytes: int, capacity: int) -> dict | None:
         """Compare what the kernel wrote to its output buffer with the oracle.
 
@@ -368,8 +435,9 @@ class Runner:
             returned: The decoded return value, which is the element count
                 when the output reports how much of it was used.
             expected: The oracle's answer.
-            ulp: The tolerance this case is compared with, in units in the
-                last place, or None to compare exactly.
+            ulp: The ULP tolerance this case is compared with, or None.
+            rel_l2: The relative L2 norm tolerance this case is compared with,
+                or None.
             scale: The spec's tolerance scale for this case, one magnitude per
                 expected element, or None.
             out_addr: Address of the output buffer.
@@ -397,13 +465,23 @@ class Runner:
 
         raw = ctypes.string_at(out_addr, out_bytes) if out_bytes else b""
         got = np.frombuffer(raw, dtype=dt)
-        if scale is not None:
-            scale = np.asarray(scale).ravel()
-        matches = _matches(got[:used], want, ulp, scale)
-        if not matches.all():
-            i = int(np.argmin(matches))  # first mismatch
-            return self._failure(WRONG_RESULT, f"wrong value in {out.name}[{i}]", case,
-                                 expected=_show(want[i]), got=_show(got[i]))
+        if rel_l2 is not None:
+            ok, detail = _matches_rel_l2(got[:used], want, rel_l2)
+            if not ok:
+                with np.errstate(invalid="ignore", over="ignore"):
+                    diffs = np.abs(got[:used] - want)
+                bad = ~np.isfinite(diffs)
+                i = int(np.argmax(bad)) if bad.any() else int(np.argmax(diffs))
+                return self._failure(WRONG_RESULT, f"{detail} (worst at {out.name}[{i}])", case,
+                                     expected=_show(want[i]), got=_show(got[i]))
+        else:
+            if scale is not None:
+                scale = np.asarray(scale).ravel()
+            matches = _matches(got[:used], want, ulp, scale)
+            if not matches.all():
+                i = int(np.argmin(matches))  # first mismatch
+                return self._failure(WRONG_RESULT, f"wrong value in {out.name}[{i}]", case,
+                                     expected=_show(want[i]), got=_show(got[i]))
         if out.scratch:
             return None
         untouched = raw[used * dt.itemsize:]

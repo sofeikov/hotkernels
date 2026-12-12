@@ -78,7 +78,7 @@ Importing the package changes nothing; only `install()` does. Calling it twice w
 `print(hotkernels.report())` after your code has run:
 
 ```text
-hotkernels 0.4.0: installed, 69 of 77 kernels (NumPy 2.5.5)
+hotkernels 0.4.0: installed, 69 of 78 kernels (NumPy 2.5.5)
 
 NumPy call         Elements    Kernel    Result            Kernel calls  Left to NumPy
 np.argmax          float32     assembly  exact                        0              0
@@ -168,6 +168,7 @@ A kernel takes a call only when the array is a plain, contiguous `ndarray` of th
 | `x % c`, `x %= c`, `np.remainder(x, c)`, `np.mod(x, c)` | float64 | `c` is one number, finite and not zero: a Python float or int, an `np.float64`, or a column broadcast along each row; `x` is contiguous, of any shape and size; `out`, if given, is `x` itself or shares no memory with it. An array of divisors, a strided `x`, and a zero, infinite or NaN `c` go to NumPy. The result and the warnings are NumPy's: see below |
 | `np.arctan2(y, x)`, `np.arctan2(y, x, out=o)` | float64 (exact on Apple Silicon; within 1 ULP on both Apple Silicon and x86-64 with `inexact=True`) | Any shape and layout, a column of a matrix or a number for `y` or `x` included; `out`, if given, is `y` or `x` itself or shares no memory with them: see below |
 | `np.cos(x)`, `np.sin(x)`, `np.exp(x)`, `np.cbrt(x)`, and `out=o` spellings | float64, with `inexact=True` (within 1 ULP of exact on both Apple Silicon and x86-64) | Any shape and layout, strided or reversed views included; `out`, if given, is `x` itself or shares no memory with it. Not hooked under default `install()` |
+| `np.fft.fft(x)`, `np.fft.ifft(x)`, `np.fft.rfft(x)`, `np.fft.irfft(x)`, and `out=o` spellings | complex128 (`fft`, `ifft`, `irfft`), float64 (`rfft`), with `inexact=True` (within relative L2 error `16 * eps * max(1, log2(n))` on both Apple Silicon and x86-64) | Plain, C-contiguous, single-transform array (`size == shape[axis]`, 1D or singleton outer dimensions) of power-of-two length up to 1,048,576 (`n >= 1` for `fft`/`ifft`, `n >= 4` for `rfft`/`irfft`), `n` absent, None or matching the length, `norm` `"backward"`, `"ortho"`, `"forward"` or None, and `out`, if given, a plain C-contiguous writable array sharing no memory with `x`. Multi-slice batches, non-power-of-two lengths, padding/truncation and non-finite inputs go to NumPy. Not hooked under default `install()` |
 | `np.median(x)`, `np.median(x, axis=None)` | float64 | The array alone, of any shape, with no other argument than `axis=None`; no NaN. A zero median beside a negative zero, and a mean of the two middle elements that overflows, goes to NumPy: see below |
 | `np.nanargmax(x)` | float32, float64 | `x` is contiguous, of any shape, with at least one element and no NaN; `axis` left out or `None` (or 0 or -1 for one dimension); no `out` and no `keepdims=True`. An array that holds a NaN goes to NumPy: see below |
 | `np.mean(x)` | float64 | `x` is contiguous in C order and aligned, of any shape, with at least one element; `axis` left out or `None` (or 0 or -1 for one dimension); no `dtype`, `out`, `keepdims=True` or `where`. The result is NumPy's bit for bit; a sum that is not finite, and a mean too small to be a normal double, go to NumPy, which warns as it would |
@@ -274,7 +275,7 @@ From a clone of the repository:
 
 ```bash
 uv run delivery demo          # run examples/workload.py with and without hotkernels, and compare
-uv run delivery check         # 723,926 calls (724,073 on x86-64), NumPy's and bottleneck's, both ways; results, errors and warnings must agree
+uv run delivery check         # 724,362 calls (724,509 on x86-64), NumPy's and bottleneck's, both ways; results, errors and warnings must agree
 uv run delivery time          # time each statement from Python on your machine
 uv run delivery numpy-tests   # NumPy's own test suite, both ways; a minute or two
 ```

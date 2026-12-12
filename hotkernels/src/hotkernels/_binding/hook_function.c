@@ -26,12 +26,13 @@ enum {
     F_COMPRESS, F_EXTRACT, F_PUTMASK, F_COPYTO, F_WHERE, F_CLIP, F_ANY, F_ROUND, F_AROUND, F_MEDIAN,
     F_QUANTILE, F_PERCENTILE, F_UNIQUE, F_SORT, F_NANMEAN, F_NANVAR, F_NANSTD,
     F_NANARGMAX, F_MEAN, F_FLATNONZERO, F_IX,
+    F_FFT_FFT, F_FFT_IFFT, F_FFT_RFFT, F_FFT_IRFFT,
     F_COUNT
 };
 
 // One hooked function.
 typedef struct {
-    // Attribute of the `numpy` module that holds the function object.
+    // Attribute of `module` (default "numpy") that holds the function object.
     const char *attribute;
     // The binding's call function.
     vectorcallfunc wrapper;
@@ -42,6 +43,9 @@ typedef struct {
     PyObject *object;
     // NumPy's own call function, kept while the hook is applied.
     vectorcallfunc original;
+    // Module name to import when the function lives outside top-level `numpy`
+    // (for example, "numpy.fft"), or NULL for "numpy".
+    const char *module;
 } hk_function;
 
 static hk_function functions[F_COUNT];
@@ -4281,38 +4285,72 @@ static PyObject *call_ix(HK_VECTORCALL_PARAMETERS) {
     return functions[F_IX].original(callable, args, nargsf, kwnames);
 }
 
+// ---------------------------------------------------------------------- fft
+
+static PyObject *call_fft_fft(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = hk_try_fft_fft(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_FFT);
+    return functions[F_FFT_FFT].original(callable, args, nargsf, kwnames);
+}
+
+static PyObject *call_fft_ifft(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = hk_try_fft_ifft(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_IFFT);
+    return functions[F_FFT_IFFT].original(callable, args, nargsf, kwnames);
+}
+
+static PyObject *call_fft_rfft(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = hk_try_fft_rfft(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_RFFT);
+    return functions[F_FFT_RFFT].original(callable, args, nargsf, kwnames);
+}
+
+static PyObject *call_fft_irfft(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = hk_try_fft_irfft(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_IRFFT);
+    return functions[F_FFT_IRFFT].original(callable, args, nargsf, kwnames);
+}
+
 // ----------------------------------------------------------------- the hook
 
 static hk_function functions[F_COUNT] = {
-    [F_ARGMAX] = {"argmax", call_argmax, NULL, NULL, NULL},
-    [F_ARGMIN] = {"argmin", call_argmin, NULL, NULL, NULL},
-    [F_COUNT_NONZERO] = {"count_nonzero", call_count_nonzero, NULL, NULL, NULL},
-    [F_SUM] = {"sum", call_sum, NULL, NULL, NULL},
-    [F_HISTOGRAM] = {"histogram", call_histogram, NULL, NULL, NULL},
-    [F_BINCOUNT] = {"bincount", call_bincount, NULL, NULL, NULL},
-    [F_ISIN] = {"isin", call_isin, NULL, NULL, NULL},
-    [F_INTERP] = {"interp", call_interp, NULL, NULL, NULL},
-    [F_COMPRESS] = {"compress", call_compress, NULL, NULL, NULL},
-    [F_EXTRACT] = {"extract", call_extract, NULL, NULL, NULL},
-    [F_PUTMASK] = {"putmask", call_putmask, NULL, NULL, NULL},
-    [F_COPYTO] = {"copyto", call_copyto, NULL, NULL, NULL},
-    [F_WHERE] = {"where", call_where, NULL, NULL, NULL},
-    [F_CLIP] = {"clip", call_clip, prepare_clip, NULL, NULL},
-    [F_ANY] = {"any", call_any, NULL, NULL, NULL},
-    [F_ROUND] = {"round", call_round, NULL, NULL, NULL},
-    [F_AROUND] = {"around", call_around, NULL, NULL, NULL},
-    [F_MEDIAN] = {"median", call_median, NULL, NULL, NULL},
-    [F_QUANTILE] = {"quantile", call_quantile, NULL, NULL, NULL},
-    [F_PERCENTILE] = {"percentile", call_percentile, NULL, NULL, NULL},
-    [F_UNIQUE] = {"unique", call_unique, NULL, NULL, NULL},
-    [F_SORT] = {"sort", call_sort, NULL, NULL, NULL},
-    [F_NANMEAN] = {"nanmean", call_nanmean, prepare_nan_function, NULL, NULL},
-    [F_NANVAR] = {"nanvar", call_nanvar, prepare_nan_function, NULL, NULL},
-    [F_NANSTD] = {"nanstd", call_nanstd, prepare_nan_function, NULL, NULL},
-    [F_NANARGMAX] = {"nanargmax", call_nanargmax, prepare_nan_function, NULL, NULL},
-    [F_MEAN] = {"mean", call_mean, prepare_nan_function, NULL, NULL},
-    [F_FLATNONZERO] = {"flatnonzero", call_flatnonzero, NULL, NULL, NULL},
-    [F_IX] = {"ix_", call_ix, NULL, NULL, NULL},
+    [F_ARGMAX] = {"argmax", call_argmax, NULL, NULL, NULL, NULL},
+    [F_ARGMIN] = {"argmin", call_argmin, NULL, NULL, NULL, NULL},
+    [F_COUNT_NONZERO] = {"count_nonzero", call_count_nonzero, NULL, NULL, NULL, NULL},
+    [F_SUM] = {"sum", call_sum, NULL, NULL, NULL, NULL},
+    [F_HISTOGRAM] = {"histogram", call_histogram, NULL, NULL, NULL, NULL},
+    [F_BINCOUNT] = {"bincount", call_bincount, NULL, NULL, NULL, NULL},
+    [F_ISIN] = {"isin", call_isin, NULL, NULL, NULL, NULL},
+    [F_INTERP] = {"interp", call_interp, NULL, NULL, NULL, NULL},
+    [F_COMPRESS] = {"compress", call_compress, NULL, NULL, NULL, NULL},
+    [F_EXTRACT] = {"extract", call_extract, NULL, NULL, NULL, NULL},
+    [F_PUTMASK] = {"putmask", call_putmask, NULL, NULL, NULL, NULL},
+    [F_COPYTO] = {"copyto", call_copyto, NULL, NULL, NULL, NULL},
+    [F_WHERE] = {"where", call_where, NULL, NULL, NULL, NULL},
+    [F_CLIP] = {"clip", call_clip, prepare_clip, NULL, NULL, NULL},
+    [F_ANY] = {"any", call_any, NULL, NULL, NULL, NULL},
+    [F_ROUND] = {"round", call_round, NULL, NULL, NULL, NULL},
+    [F_AROUND] = {"around", call_around, NULL, NULL, NULL, NULL},
+    [F_MEDIAN] = {"median", call_median, NULL, NULL, NULL, NULL},
+    [F_QUANTILE] = {"quantile", call_quantile, NULL, NULL, NULL, NULL},
+    [F_PERCENTILE] = {"percentile", call_percentile, NULL, NULL, NULL, NULL},
+    [F_UNIQUE] = {"unique", call_unique, NULL, NULL, NULL, NULL},
+    [F_SORT] = {"sort", call_sort, NULL, NULL, NULL, NULL},
+    [F_NANMEAN] = {"nanmean", call_nanmean, prepare_nan_function, NULL, NULL, NULL},
+    [F_NANVAR] = {"nanvar", call_nanvar, prepare_nan_function, NULL, NULL, NULL},
+    [F_NANSTD] = {"nanstd", call_nanstd, prepare_nan_function, NULL, NULL, NULL},
+    [F_NANARGMAX] = {"nanargmax", call_nanargmax, prepare_nan_function, NULL, NULL, NULL},
+    [F_MEAN] = {"mean", call_mean, prepare_nan_function, NULL, NULL, NULL},
+    [F_FLATNONZERO] = {"flatnonzero", call_flatnonzero, NULL, NULL, NULL, NULL},
+    [F_IX] = {"ix_", call_ix, NULL, NULL, NULL, NULL},
+    [F_FFT_FFT] = {"fft", call_fft_fft, NULL, NULL, NULL, "numpy.fft"},
+    [F_FFT_IFFT] = {"ifft", call_fft_ifft, NULL, NULL, NULL, "numpy.fft"},
+    [F_FFT_RFFT] = {"rfft", call_fft_rfft, NULL, NULL, NULL, "numpy.fft"},
+    [F_FFT_IRFFT] = {"irfft", call_fft_irfft, NULL, NULL, NULL, "numpy.fft"},
 };
 
 // Return the address of the call pointer inside a callable object, or NULL
@@ -4328,10 +4366,11 @@ static vectorcallfunc *call_pointer(PyObject *object) {
 
 // Point the function at the binding. See hk_hook.apply.
 static int function_apply(int index) {
-    PyObject *numpy = PyImport_ImportModule("numpy");
-    if (numpy == NULL) return -1;
-    PyObject *object = PyObject_GetAttrString(numpy, functions[index].attribute);
-    Py_DECREF(numpy);
+    const char *mod_name = functions[index].module ? functions[index].module : "numpy";
+    PyObject *mod = PyImport_ImportModule(mod_name);
+    if (mod == NULL) return -1;
+    PyObject *object = PyObject_GetAttrString(mod, functions[index].attribute);
+    Py_DECREF(mod);
     if (object == NULL) return -1;
     vectorcallfunc *pointer = call_pointer(object);
     if (pointer == NULL || *pointer == NULL) {
@@ -4392,5 +4431,9 @@ hk_hook hk_function_hooks[] = {
     {"function.mean", function_apply, function_remove, F_MEAN, false},
     {"function.flatnonzero", function_apply, function_remove, F_FLATNONZERO, false},
     {"function.ix_", function_apply, function_remove, F_IX, false},
+    {"function.fft.fft", function_apply, function_remove, F_FFT_FFT, false},
+    {"function.fft.ifft", function_apply, function_remove, F_FFT_IFFT, false},
+    {"function.fft.rfft", function_apply, function_remove, F_FFT_RFFT, false},
+    {"function.fft.irfft", function_apply, function_remove, F_FFT_IRFFT, false},
     {NULL, NULL, NULL, 0, false},
 };

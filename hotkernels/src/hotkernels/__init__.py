@@ -96,16 +96,54 @@ def _answer(probe: Probe) -> object | None:
         probe: The probe to run.
 
     Returns:
-        The raw return value when `probe.ulp` is set (so `_probe_passes` can
-        compare floats within that ULP tolerance), the `describe` tuple
-        otherwise, or None when the call raised.
+        The raw return value when `probe.ulp` or `probe.rel_l2` is set (so
+        `_probe_passes` can compare arrays within that tolerance), the
+        `describe` tuple otherwise, or None when the call raised.
     """
     try:
         value = probe.call()
-        return value if probe.ulp is not None else describe(value)
+        return value if (probe.ulp is not None or probe.rel_l2 is not None) else describe(value)
     except Exception:  # A probe that raises has failed, whatever it raised.
         log.debug("probe for %s raised", probe.kernel, exc_info=True)
         return None
+
+
+def _arrays_within_rel_l2(got: object, expected: object, rel_l2: float) -> bool:
+    """Compare two probe results recursively, allowing `rel_l2` relative L2 error on float/complex arrays.
+
+    Args:
+        got: Result returned with the hook applied.
+        expected: Result returned by plain NumPy.
+        rel_l2: Maximum allowed relative L2 error `||got - expected||_2 / ||expected||_2`.
+
+    Returns:
+        True when every array matches within `rel_l2` and all metadata agree.
+    """
+    if type(got) is not type(expected):
+        return False
+    if isinstance(got, (list, tuple)):
+        return len(got) == len(expected) and all(_arrays_within_rel_l2(g, e, rel_l2) for g, e in zip(got, expected))
+    if isinstance(got, np.ndarray) and got.dtype.kind in ("f", "c"):
+        flags_g = (got.flags.c_contiguous, got.flags.f_contiguous, got.flags.writeable)
+        flags_e = (expected.flags.c_contiguous, expected.flags.f_contiguous, expected.flags.writeable)
+        if got.shape != expected.shape or got.dtype != expected.dtype or flags_g != flags_e:
+            return False
+        if got.dtype.kind == "c":
+            f_dt = np.dtype(f"f{got.dtype.itemsize // 2}")
+            g = np.ascontiguousarray(got).view(f_dt).ravel()
+            e = np.ascontiguousarray(expected).view(f_dt).ravel()
+        else:
+            g = np.ascontiguousarray(got).ravel()
+            e = np.ascontiguousarray(expected).ravel()
+        if not (np.all(np.isfinite(g)) and np.all(np.isfinite(e))):
+            return False
+        max_e = float(np.max(np.abs(e))) if e.size else 0.0
+        if max_e == 0.0:
+            return bool(np.all(g == 0.0))
+        err = float(np.linalg.norm((g - e) / max_e))
+        ref = float(np.linalg.norm(e / max_e))
+        return err <= rel_l2 * ref
+    return describe(got) == describe(expected)
 
 
 def _arrays_within_ulp(got: object, expected: object, ulp: int) -> bool:
@@ -174,6 +212,8 @@ def _probe_passes(binding, probe: Probe, expected: object | None) -> bool:
         return False
     if probe.ulp is not None:
         return _arrays_within_ulp(answer, expected, probe.ulp)
+    if probe.rel_l2 is not None:
+        return _arrays_within_rel_l2(answer, expected, probe.rel_l2)
     return answer == expected
 
 
@@ -388,11 +428,15 @@ def install(inexact: bool = False, bottleneck: bool = True) -> None:
         inexact: Also install the kernels whose results are not bit-identical
             to NumPy's. Today those are the float32 and float64 `cumsum`
             kernels (which regroup the additions and are not monotonic for
-            non-negative input) and the clean-room float64 math kernels
+            non-negative input), the clean-room float64 math kernels
             `atan2_inexact_f64`, `cos_inexact_f64`, `sin_inexact_f64`,
             `exp_inexact_f64`, and `cbrt_inexact_f64` for `np.arctan2`,
             `np.cos`, `np.sin`, `np.exp`, and `np.cbrt` (within 1 ULP of exact
-            on both ARM64 and x86-64).
+            on both ARM64 and x86-64), and the clean-room power-of-two FFT
+            kernel `fft_inexact_c128` for `np.fft.fft`, `np.fft.ifft`,
+            `np.fft.rfft`, and `np.fft.irfft` on `complex128`/`float64`
+            (within relative L2 error `16 * eps * max(1, log2(n))` on both
+            architectures).
         bottleneck: Also serve bottleneck's `nanmean`, `nanstd`, `nanmin`,
             `nanmax` and `nanmedian`, bit-identical to bottleneck's own
             results. If bottleneck

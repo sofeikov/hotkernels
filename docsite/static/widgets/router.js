@@ -61,6 +61,9 @@ const archMin = (min, rest = "") => ({
 });
 // Most columns the short-row sorts take (SORT_ROWS_MAX_COLS in sort_rows.c).
 const SORT_ROWS_MAX_COLS = 16;
+// Power-of-two transform size bounds for the inexact FFT hooks (fft.c).
+const FFT_MAX_N = 1048576;
+const FFT_RFFT_MIN_N = 4;
 // Fewest elements the in-place loops take, and their size,
 // by element type (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
 const INPLACE_MIN_N = { float64: 131072, float32: 65536 };
@@ -1113,6 +1116,66 @@ const STATEMENTS = [
         serve: (c) => kernel("cbrt_inexact_f64", c.layoutOk
           ? "clean-room div-3 + degree-5 poly + TwoProd Halley step within 0.51 ULP of exact, four elements at a time"
           : "clean-room cbrt within 0.51 ULP of exact, on blocks of 256 gathered from strided x") },
+    ],
+  },
+  { // hook_function.c call_fft_fft / fft.c under install(inexact=True) (docs/fft-design.md).
+    family: ELEM, code: "np.fft.fft(x)", array: "x", detour: "2 to 3 ns",
+    types: [T("complex128", inexactKernel("fft_inexact_c128")), OTHER],
+    typeText: "complex128 takes fft_inexact_c128 under install(inexact=True)",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: false, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "function", checks: (c) => [
+        check("install(inexact=True) was asked for: default install() does not hook function.fft.fft", Boolean(c.extra.inexact)),
+        ...common(c, { layout: "x is a plain, C-contiguous, single-transform array (size == shape[axis])",
+          size: { text: `power-of-two length from 1 to ${FFT_MAX_N.toLocaleString("en-US")}`, ok: (n) => n >= 1 && n <= FFT_MAX_N && (n & (n - 1)) === 0 },
+          given: ["n is absent, None, or matches the array length; norm is backward, ortho, forward, or None", "out, if given, shares no memory with x; all components finite and below 2^769"] }),
+      ],
+        serve: () => kernel("fft_inexact_c128", "clean-room Stockham radix-4/2 FFT within relative L2 error 16 * eps * max(1, log2(n))") },
+    ],
+  },
+  { // hook_function.c call_fft_ifft / fft.c under install(inexact=True) (docs/fft-design.md).
+    family: ELEM, code: "np.fft.ifft(x)", array: "x", detour: "2 to 3 ns",
+    types: [T("complex128", inexactKernel("ifft_inexact_c128")), OTHER],
+    typeText: "complex128 takes fft_inexact_c128 (counted as ifft_inexact_c128) under install(inexact=True)",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: false, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "function", checks: (c) => [
+        check("install(inexact=True) was asked for: default install() does not hook function.fft.ifft", Boolean(c.extra.inexact)),
+        ...common(c, { layout: "x is a plain, C-contiguous, single-transform array (size == shape[axis])",
+          size: { text: `power-of-two length from 1 to ${FFT_MAX_N.toLocaleString("en-US")}`, ok: (n) => n >= 1 && n <= FFT_MAX_N && (n & (n - 1)) === 0 },
+          given: ["n is absent, None, or matches the array length; norm is backward, ortho, forward, or None", "out, if given, shares no memory with x; all components finite and below 2^769"] }),
+      ],
+        serve: () => kernel("ifft_inexact_c128", "clean-room Stockham radix-4/2 IFFT (via fft_inexact_c128) within relative L2 error 16 * eps * max(1, log2(n))") },
+    ],
+  },
+  { // hook_function.c call_fft_rfft / fft.c under install(inexact=True) (docs/fft-design.md).
+    family: ELEM, code: "np.fft.rfft(x)", array: "x", detour: "2 to 3 ns",
+    types: [T("float64", inexactKernel("rfft_inexact_f64")), OTHER],
+    typeText: "float64 takes fft_inexact_c128 (counted as rfft_inexact_f64) under install(inexact=True)",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: false, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "function", checks: (c) => [
+        check("install(inexact=True) was asked for: default install() does not hook function.fft.rfft", Boolean(c.extra.inexact)),
+        ...common(c, { layout: "x is a plain, C-contiguous, single-transform array (size == shape[axis])",
+          size: { text: `power-of-two length from ${FFT_RFFT_MIN_N} to ${FFT_MAX_N.toLocaleString("en-US")}`, ok: (n) => n >= FFT_RFFT_MIN_N && n <= FFT_MAX_N && (n & (n - 1)) === 0 },
+          given: ["n is absent, None, or matches the array length; norm is backward, ortho, forward, or None", "out, if given, shares no memory with x; all components finite and below 2^769"] }),
+      ],
+        serve: () => kernel("rfft_inexact_f64", "half-length fft_inexact_c128 + in-place real-to-complex unpack pass") },
+    ],
+  },
+  { // hook_function.c call_fft_irfft / fft.c under install(inexact=True) (docs/fft-design.md).
+    family: ELEM, code: "np.fft.irfft(x)", array: "x", detour: "2 to 3 ns",
+    types: [T("complex128", inexactKernel("irfft_inexact_c128")), OTHER],
+    typeText: "complex128 takes fft_inexact_c128 (counted as irfft_inexact_c128) under install(inexact=True)",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: false, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "function", checks: (c) => [
+        check("install(inexact=True) was asked for: default install() does not hook function.fft.irfft", Boolean(c.extra.inexact)),
+        ...common(c, { layout: "x is a plain, C-contiguous, single-transform array (size == shape[axis])",
+          size: { text: `output power-of-two length 2*(len(x)-1) from ${FFT_RFFT_MIN_N} to ${FFT_MAX_N.toLocaleString("en-US")}`, ok: (n) => n >= FFT_RFFT_MIN_N && n <= FFT_MAX_N && (n & (n - 1)) === 0 },
+          given: ["n is absent, None, or matches 2*(len(x)-1); norm is backward, ortho, forward, or None", "out, if given, shares no memory with x; all components finite and below 2^769"] }),
+      ],
+        serve: () => kernel("irfft_inexact_c128", "Hermitian pack pass + half-length fft_inexact_c128 directly into real output") },
     ],
   },
   { // hook_bottleneck.c call_nanmean and the column kernels.

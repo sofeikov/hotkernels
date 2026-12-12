@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .render import render
 from .spec import (ARM64, DECLINE_C_EXPR, DTYPES, RETURNS, SCALARS, X86_64,
-                   In, InOut, Kernel, Out, Scalar, Size)
+                   In, InOut, Kernel, Out, Scalar, Scratch, Size)
 from .stack import parse_disassembly, parse_listing, stack_issues
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -166,18 +166,18 @@ def _run(cmd: list) -> str:
     return proc.stdout
 
 
-def _c_type(arg: In | Out | InOut | Size | Scalar) -> str:
+def _c_type(arg: In | Out | InOut | Scratch | Size | Scalar) -> str:
     """Return the C type of one kernel argument."""
     if isinstance(arg, In):
         return f"const {DTYPES[arg.dtype][1]} *"
-    if isinstance(arg, (Out, InOut)):
+    if isinstance(arg, (Out, InOut, Scratch)):
         return f"{DTYPES[arg.dtype][1]} *"
     if isinstance(arg, Scalar):
         return SCALARS[arg.dtype]
     return "size_t"
 
 
-def _call_arg(arg: In | Out | InOut | Size | Scalar) -> str:
+def _call_arg(arg: In | Out | InOut | Scratch | Size | Scalar) -> str:
     """Return the C expression the timing loop passes for one kernel argument.
 
     A buffer is taken from the pool of inputs. A scalar is a parameter of the
