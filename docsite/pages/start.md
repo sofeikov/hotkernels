@@ -58,7 +58,7 @@ That is the whole interface:
 | Call | What it does |
 |---|---|
 | `hotkernels.install()` | Points NumPy at every kernel that returns NumPy's result bit for bit |
-| `hotkernels.install(inexact=True)` | Also installs the seven that do not: `np.cumsum` on float32 and float64 (whose running sums can go down on non-negative data) and clean-room `np.arctan2`, `np.cos`, `np.sin`, `np.exp` and `np.cbrt` on float64 (within 1 ULP of exact on both Apple Silicon and x86-64): see below |
+| `hotkernels.install(inexact=True)` | Also installs the eleven that do not: `np.cumsum` on float32 and float64 (whose running sums can go down on non-negative data), clean-room `np.arctan2`, `np.cos`, `np.sin`, `np.exp` and `np.cbrt` on float64 (within 1 ULP of exact on both Apple Silicon and x86-64), and four clean-room FFT kernels serving `np.fft.fft`, `np.fft.ifft`, `np.fft.rfft` and `np.fft.irfft` (within relative L2 error `16 * eps * max(1, log2(n))` on both architectures): see below |
 | `hotkernels.install(bottleneck=False)` | Leaves bottleneck's functions alone: see [What gets faster](#what-gets-faster) |
 | `hotkernels.uninstall()` | Puts every pointer back |
 | `with hotkernels.enabled():` | Installs for the duration of a block, and on leaving it puts hotkernels back as the block found it. Takes `inexact` and `bottleneck` as `install()` does |
@@ -78,7 +78,7 @@ Importing the package changes nothing; only `install()` does. Calling it twice w
 `print(hotkernels.report())` after your code has run:
 
 ```text
-hotkernels 0.4.0: installed, 69 of 81 kernels (NumPy 2.5.5)
+hotkernels 0.5.0: installed, 69 of 81 kernels (NumPy 2.5.5)
 
 NumPy call         Elements    Kernel    Result            Kernel calls  Left to NumPy
 np.argmax          float32     assembly  exact                        0              0
