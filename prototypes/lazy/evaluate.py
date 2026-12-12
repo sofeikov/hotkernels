@@ -72,6 +72,14 @@ compute_plain: Callable[[Node], bool] | None = None
 run_nodes: Callable[..., None] | None = None
 # The C core's `_needed`, or None.
 needed: Callable[[list[Node]], list[Node]] | None = None
+# Whether `compute` and `compute_pending` install the 512-byte result-placement allocator (`hotkernels_lazy_align`)
+# when NumPy's default allocator is active (issue 339). Default on Linux, where glibc's 16-byte chunk header puts
+# consecutive MiB-multiple arrays +16 bytes apart mod 1 MiB; default off on macOS, where libmalloc already aligns
+# allocations >= 4 KiB to at least 1,024 bytes (and >= 16 KiB to 16 KiB pages).
+PLACE: bool = sys.platform == "linux"
+# The C core's result-placement enter/leave pair, or None: `array.use_core` sets them.
+place_enter: Callable[[], Any] | None = None
+place_leave: Callable[[Any], None] | None = None
 
 
 @dataclass
@@ -244,6 +252,7 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
         started = CLOCK.enter(len(todo))
         progress = _begin(todo)
         plan: Plan | None = None
+        placed = place_enter() if PLACE and place_enter is not None else False
         try:
             plan = planner(todo) if planner is not None else None
             if graph.observer is not None and plan is not None and hasattr(plan, "snapshot"):
@@ -261,6 +270,8 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
                     if quiet.found:
                         quiet.issue()
         finally:
+            if placed is not False and place_leave is not None:
+                place_leave(placed)
             _end(progress, roots, trigger, plan)
             CLOCK.leave(started)
         for root in roots:
@@ -290,6 +301,7 @@ def compute_pending(trigger: Trigger) -> None:
         progress = _begin(todo)
         node = None
         plan: Plan | None = None
+        placed = place_enter() if PLACE and place_enter is not None else False
         try:
             plan = planner(todo) if planner is not None else None
             if graph.observer is not None and plan is not None and hasattr(plan, "snapshot"):
@@ -322,6 +334,8 @@ def compute_pending(trigger: Trigger) -> None:
                     if node is not None and node.pending:
                         _compute_one(node, quiet)
         finally:
+            if placed is not False and place_leave is not None:
+                place_leave(placed)
             _end(progress, [], trigger, plan)
             CLOCK.leave(started)
 
