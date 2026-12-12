@@ -3722,6 +3722,21 @@ fused_pool_reset_stats(PyObject *module, PyObject *unused)
 
 #endif
 
+static PyObject *
+fused_kernel_ptr(PyObject *module, PyObject *arg)
+{
+    (void)module;
+    long index = PyLong_AsLong(arg);
+    if (index == -1 && PyErr_Occurred()) {
+        return NULL;
+    }
+    if (index < 0 || index >= KERNEL_COUNT) {
+        PyErr_SetString(PyExc_ValueError, "no such fused kernel index");
+        return NULL;
+    }
+    return PyCapsule_New((void *)(uintptr_t)KERNELS[index].function, "hotkernels_fused_fn", NULL);
+}
+
 static PyMethodDef methods[] = {
     {"stacked_row_sums", (PyCFunction)(void (*)(void))fused_stacked_row_sums, METH_FASTCALL,
      "stacked_row_sums(out, columns, other, first, count, addends) -> the exceptions raised, or DECLINED"},
@@ -3738,6 +3753,7 @@ static PyMethodDef methods[] = {
     {"row_sums", (PyCFunction)(void (*)(void))fused_row_sums, METH_FASTCALL,
      "row_sums(out, first, second, count) -> the exceptions raised, or DECLINED"},
     {"kernels", fused_kernels, METH_NOARGS, "kernels() -> ((name, arrays, numbers, reduces), ...)"},
+    {"kernel_ptr", fused_kernel_ptr, METH_O, "kernel_ptr(index) -> PyCapsule holding the kernel's C function pointer"},
     {"pool_enable", (PyCFunction)(void (*)(void))fused_pool_enable, METH_FASTCALL,
      "pool_enable([cap_bytes]) -> whether the mmap buffer pool is active"},
     {"pool_disable", (PyCFunction)(void (*)(void))fused_pool_disable, METH_FASTCALL,
