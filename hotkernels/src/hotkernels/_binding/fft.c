@@ -2,18 +2,18 @@
 // active only under `hotkernels.install(inexact=True)`. See docs/fft-design.md.
 //
 // Dispatch summary:
-// - `fft_inexact_c128`: C-contiguous power-of-two `complex128` and `float64`
-//   `fft` / `ifft` (`1 <= n <= HK_FFT_MAX_N`), plus even power-of-two `float64`
-//   `rfft` and `complex128` `irfft` (`HK_FFT_RFFT_MIN_N <= n <= HK_FFT_MAX_N`).
+// - `fft_inexact_c128`: single-transform C-contiguous power-of-two `complex128`
+//   and `float64` `fft` / `ifft` (`1 <= n <= HK_FFT_MAX_N`), plus single even
+//   power-of-two `float64` `rfft` and `complex128` `irfft` (`HK_FFT_RFFT_MIN_N
+//   <= n <= HK_FFT_MAX_N`).
 // - `fft_cols_inexact_c128`: zero-transpose cross-column batch `fft` / `ifft`
-//   along non-last axes (`outer, rows, inner` with `inner >= 2`, power-of-two
-//   `1 <= rows <= HK_FFT_COLS_MAX_ROWS`), and even power-of-two `axis=0` `rfft` /
-//   `irfft`.
-// - `fft_smooth_inexact_c128`: 2-3-5 smooth composite `complex128` and `float64`
-//   `fft` / `ifft` (`1 <= n <= HK_FFT_MAX_N`) and even smooth `rfft` / `irfft`
-//   (`HK_FFT_RFFT_MIN_N <= n <= HK_FFT_MAX_N`).
-// - `fft_inexact_c64`: single-precision power-of-two `complex64` and `float32`
-//   `fft` / `ifft` / `rfft` / `irfft` (`<= HK_FFT_MAX_N`).
+//   along non-last axes (`(outer, rows, inner)` with `inner >= 2`, power-of-two
+//   `1 <= rows <= HK_FFT_COLS_MAX_ROWS`, `complex128` and `float64`).
+// - `fft_smooth_inexact_c128`: single-transform 2-3-5 smooth composite
+//   `complex128` and `float64` `fft` / `ifft` (`1 <= n <= HK_FFT_MAX_N`) and
+//   even smooth `rfft` / `irfft` (`HK_FFT_RFFT_MIN_N <= n <= HK_FFT_MAX_N`).
+// - `fft_inexact_c64`: single and last-axis batched power-of-two `complex64`
+//   and `float32` `fft` / `ifft` / `rfft` / `irfft` (`<= HK_FFT_MAX_N`).
 // - Supports `n=` truncation and zero-padding for positive `n`.
 //
 // Twiddle tables are computed once lazily and published lock-free. Large scratch
@@ -771,86 +771,6 @@ static bool irfft_pack_f32(const float *inf, float *packf, const float *rtw, siz
     return true;
 }
 
-// ---- Cross-column unpack/pack for batched axis=0 rfft/irfft ---------------
-
-// Check raw IEEE-754 float64 exponent bits on `count` contiguous doubles before
-// modifying `dst` in `fft`/`rfft` real-pack passes.
-static inline bool any_f64_exp_too_large(const double *src, size_t count) {
-    for (size_t i = 0; i < count; i++) {
-        if (hk_fft_exp_too_large_f64(src[i])) return true;
-    }
-    return false;
-}
-
-static bool rfft_cols_pack_f64(const double *src, size_t in_rows, size_t half, size_t cols,
-                               double *dst_c128) {
-    const size_t n = 2 * half;
-    const size_t avail_rows = in_rows < n ? in_rows : n;
-    if (any_f64_exp_too_large(src, avail_rows * cols)) return false;
-    for (size_t r = 0; r < half; r++) {
-        const size_t r0 = 2 * r;
-        const size_t r1 = r0 + 1;
-        const double *row0 = (r0 < avail_rows) ? (src + r0 * cols) : NULL;
-        const double *row1 = (r1 < avail_rows) ? (src + r1 * cols) : NULL;
-        double *out_row = dst_c128 + 2 * r * cols;
-        for (size_t c = 0; c < cols; c++) {
-            out_row[2 * c] = row0 != NULL ? row0[c] : 0.0;
-            out_row[2 * c + 1] = row1 != NULL ? row1[c] : 0.0;
-        }
-    }
-    return true;
-}
-
-static void rfft_cols_unpack_f64(const double *z_c128, size_t half, size_t cols,
-                                 const double *rtw, double *out_c128, double scale) {
-    const double *z0 = z_c128;
-    double *y0 = out_c128;
-    double *yh = out_c128 + 2 * half * cols;
-    for (size_t c = 0; c < cols; c++) {
-        const double r = z0[2 * c];
-        const double i = z0[2 * c + 1];
-        y0[2 * c] = (r + i) * scale;
-        y0[2 * c + 1] = 0.0;
-        yh[2 * c] = (r - i) * scale;
-        yh[2 * c + 1] = 0.0;
-    }
-
-    const size_t quarter = half >> 1;
-    const double *zq = z_c128 + 2 * quarter * cols;
-    double *yq = out_c128 + 2 * quarter * cols;
-    for (size_t c = 0; c < cols; c++) {
-        yq[2 * c] = zq[2 * c] * scale;
-        yq[2 * c + 1] = -zq[2 * c + 1] * scale;
-    }
-
-    const double hscale = 0.5 * scale;
-    for (size_t k = 1; k < quarter; k++) {
-        const size_t mk = half - k;
-        const double *za = z_c128 + 2 * k * cols;
-        const double *zb = z_c128 + 2 * mk * cols;
-        double *yk = out_c128 + 2 * k * cols;
-        double *ymk = out_c128 + 2 * mk * cols;
-        const double wr = rtw[2 * k];
-        const double wi = rtw[2 * k + 1];
-        for (size_t c = 0; c < cols; c++) {
-            const double ar = za[2 * c];
-            const double ai = za[2 * c + 1];
-            const double br = zb[2 * c];
-            const double bi = zb[2 * c + 1];
-            const double er = (ar + br) * hscale;
-            const double ei = (ai - bi) * hscale;
-            const double or_ = (ai + bi) * hscale;
-            const double oi = (br - ar) * hscale;
-            const double tr = or_ * wr - oi * wi;
-            const double ti = or_ * wi + oi * wr;
-            yk[2 * c] = er + tr;
-            yk[2 * c + 1] = ei + ti;
-            ymk[2 * c] = er - tr;
-            ymk[2 * c + 1] = -(ei - ti);
-        }
-    }
-}
-
 // ---- Complex-to-complex: np.fft.fft and np.fft.ifft -----------------------
 
 static PyObject *try_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, bool is_inverse) {
@@ -888,12 +808,15 @@ static PyObject *try_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwna
     const bool use_cols = (inner >= 2);
 
     // Cross-column kernel handles power-of-two c128/f64 up to HK_FFT_COLS_MAX_ROWS.
+    // Along the last axis (inner == 1), multi-slice c128/f64 batches go to NumPy
+    // where pocketfft's cross-batch SIMD beats per-row looping; c64 batches beat
+    // NumPy cleanly on both architectures.
     if (use_cols) {
         if (!is_f64_family || !is_pow2 || n > HK_FFT_COLS_MAX_ROWS) HK_DECLINE(NULL);
     } else if (is_f32_family) {
         if (!is_pow2) HK_DECLINE(NULL);
     } else {
-        if (!is_pow2 && !use_smooth) HK_DECLINE(NULL);
+        if (outer != 1 || (!is_pow2 && !use_smooth)) HK_DECLINE(NULL);
     }
 
     double scale = 1.0;
@@ -1146,18 +1069,16 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
 
     size_t outer = 1, inner = 1;
     shape_products(a, axis, &outer, &inner);
+    if (inner != 1) HK_DECLINE(NULL);
 
     const size_t half = n >> 1;
     const bool is_pow2 = (n & (n - 1)) == 0;
     const bool use_smooth = !is_pow2 && hk_is_smooth_235(half, HK_FFT_MAX_N);
-    const bool use_cols = (inner >= 2);
 
-    if (use_cols) {
-        if (!is_f64 || !is_pow2 || half > HK_FFT_COLS_MAX_ROWS) HK_DECLINE(NULL);
-    } else if (is_f32) {
+    if (is_f32) {
         if (!is_pow2) HK_DECLINE(NULL);
     } else {
-        if (!is_pow2 && !use_smooth) HK_DECLINE(NULL);
+        if (outer != 1 || (!is_pow2 && !use_smooth)) HK_DECLINE(NULL);
     }
 
     double scale = 1.0;
@@ -1180,47 +1101,7 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
 
     double _Complex stack_buf[HK_FFT_STACK_SCRATCH_N];
 
-    if (use_cols) {
-        counter = HK_RFFT_INEXACT_F64;
-        const double _Complex *tw_half = get_c128_pow2_twiddles(half);
-        const double *rtw = get_c128_pow2_rfft_twiddles(n);
-        if (tw_half == NULL || rtw == NULL) {
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        // Pack (half, inner) pairs -> fft_cols_inexact_c128 -> unpack into (half+1, inner) out.
-        const size_t cap_cols = inner < HK_FFT_COLS_SCRATCH_CAP ? inner : HK_FFT_COLS_SCRATCH_CAP;
-        const size_t pack_elems = half * inner;
-        const size_t fft_elems = half * inner;
-        const size_t kern_elems = half * cap_cols;
-        double _Complex *work = alloc_work_c128(pack_elems + fft_elems + kern_elems, stack_buf);
-        if (work == NULL) {
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        double _Complex *pack_buf = work;
-        double _Complex *z_buf = work + pack_elems;
-        double _Complex *scratch = z_buf + fft_elems;
-
-        const double *in_base = (const double *)PyArray_DATA(a);
-        const size_t in_slice_elems = in_dim * inner;
-        double _Complex *out_base = (double _Complex *)PyArray_DATA(out);
-        const size_t out_slice_elems = (half + 1) * inner;
-
-        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
-        for (size_t o = 0; o < outer && status == 0; o++) {
-            if (!rfft_cols_pack_f64(in_base + o * in_slice_elems, in_dim, half, inner, (double *)pack_buf)) {
-                status = HK_KERNEL_DECLINED;
-                break;
-            }
-            status = fft_cols_inexact_c128(pack_buf, tw_half, z_buf, scratch, half, inner, -1, 1.0);
-            if (status == 0) {
-                rfft_cols_unpack_f64((const double *)z_buf, half, inner, rtw,
-                                     (double *)(out_base + o * out_slice_elems), scale);
-            }
-        }
-        if (saved != NULL) PyEval_RestoreThread(saved);
-    } else if (is_f32) {
+    if (is_f32) {
         counter = HK_RFFT_INEXACT_F32;
         const float _Complex *tw_half = get_c64_pow2_twiddles(half);
         const float *rtw = get_c64_pow2_rfft_twiddles(n);
@@ -1391,7 +1272,7 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
     if (is_c64) {
         if (!is_pow2) HK_DECLINE(NULL);
     } else {
-        if (!is_pow2 && !use_smooth) HK_DECLINE(NULL);
+        if (outer != 1 || (!is_pow2 && !use_smooth)) HK_DECLINE(NULL);
     }
 
     double scale = 1.0;

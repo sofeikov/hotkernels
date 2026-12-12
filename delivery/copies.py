@@ -303,6 +303,9 @@ LIMITS: tuple[Limit, ...] = (
     Limit("HK_FFT_MAX_N", mirrors=(Mirror(ROUTER_JS, "FFT_MAX_N"),),
           quotes=(Quote(START_MD, "np.fft.fft("), Quote(DESIGN_MD, "np.fft.fft"),
                   Quote(PACKAGE_README))),
+    Limit("HK_FFT_COLS_MAX_ROWS", mirrors=(Mirror(ROUTER_JS, "FFT_COLS_MAX_ROWS"),),
+          quotes=(Quote(START_MD, "np.fft.fft("), Quote(DESIGN_MD, "np.fft.fft"),
+                  Quote(PACKAGE_README))),
     Limit("HK_FFT_RFFT_MIN_N", mirrors=(Mirror(ROUTER_JS, "FFT_RFFT_MIN_N"),),
           quotes=(Quote(START_MD, "np.fft.fft("), Quote(PACKAGE_README))),
 )
@@ -1082,10 +1085,10 @@ def _row_kernels(cell: str, kernels: dict[str, Kernel]) -> set[str]:
     """The kernels whose operation or NumPy call the first cell of a hook-table row names.
 
     Each backticked call is reduced to its name (`np.where(mask, a, b)` to
-    `where`, `np.fmax.reduceat(x, starts)` to `fmax.reduceat`); a name that
-    starts with a dot continues the previous one's module (`bottleneck.nanmean`,
-    `.nanstd`). A name matches a kernel whose operation it is (`bottleneck.`
-    read as `bn.`) or whose NumPy call it is.
+    `where`, `np.fmax.reduceat(x, starts)` to `fmax.reduceat`, `np.fft.fft(x)` to
+    `fft`); a name that starts with a dot continues the previous one's module
+    (`bottleneck.nanmean`, `.nanstd`). A name matches a kernel whose operation
+    it is (`bottleneck.` read as `bn.`) or whose NumPy call it is.
 
     Args:
         cell: The first cell.
@@ -1100,7 +1103,8 @@ def _row_kernels(cell: str, kernels: dict[str, Kernel]) -> set[str]:
         if word.startswith("."):
             word = module + word
         module = word.rsplit(".", 1)[0] if "." in word else ""
-        names.update({word, word.removeprefix("np."), word.replace("bottleneck.", "bn.")})
+        names.update({word, word.removeprefix("np."), word.removeprefix("np.fft."),
+                      word.replace("bottleneck.", "bn.")})
     return {kernel.name for kernel in kernels.values() if kernel.operation in names or kernel.numpy_call in names}
 
 

@@ -11295,12 +11295,29 @@ def unary_inexact_cases(op: str) -> Iterator[Case]:
 FFT_C2C_SIZES = (1, 2, 4, 8, 16, 32, 64, 256, 1024, 4096, 16384)
 # Power-of-two output/input lengths checked for np.fft.rfft and np.fft.irfft.
 FFT_REAL_SIZES = (4, 8, 16, 32, 64, 256, 1024, 4096, 16384)
-# Non-power-of-two lengths that must fall back to NumPy.
-FFT_NON_POW2_SIZES = (3, 5, 6, 12, 15, 17, 100)
+# Smooth 2-3-5 composite sizes taken by fft_smooth_inexact_c128 (odd and even).
+FFT_SMOOTH_SIZES = (3, 5, 6, 9, 10, 12, 15, 18, 30, 60, 240, 1000, 4800)
+# Even smooth 2-3-5 sizes >= 6 (including odd-half lengths 6, 10, 18, 30) for rfft/irfft.
+FFT_SMOOTH_REAL_SIZES = (6, 10, 12, 18, 30, 60, 240, 1000, 4800)
+# Prime and non-2-3-5-smooth lengths that must fall back to NumPy.
+FFT_UNSUPPORTED_SIZES = (7, 11, 17, 26)
+# Power-of-two sizes checked for single-precision complex64 / float32 kernels.
+FFT_C64_SIZES = (1, 2, 4, 8, 16, 64, 256, 1024, 4096)
+# Cross-column batch widths checked for fft_cols_inexact_c128 (sub-strip, strip, >16 tiled).
+FFT_COLS_COUNTS = (2, 4, 8, 17)
+# Magnitude thresholds matching kernel decline guards (2^769 for f64, 2^97 for f32).
+FFT_C128_DECLINE_MAGNITUDE = float(2.0 ** 769)
+FFT_C64_DECLINE_MAGNITUDE = float(2.0 ** 97)
 # Valid norm values accepted by the FFT hooks.
 FFT_NORMS = (None, "backward", "ortho", "forward")
 # Seed offset for FFT delivery cases.
 FFT_CASE_SEED = 5070
+# Pad and truncate target sizes for mismatched-n= cases.
+FFT_PAD_TARGET = 128
+FFT_TRUNC_TARGET = 32
+FFT_SMOOTH_PAD_TARGET = 60
+FFT_SMOOTH_TRUNC_TARGET = 12
+FFT_C64_LARGE_SCALE = 1e18
 
 
 def _fft_c128(n: int, kind: str = "random") -> tuple[np.ndarray]:
@@ -11331,7 +11348,7 @@ def _fft_c128(n: int, kind: str = "random") -> tuple[np.ndarray]:
     if kind == "large_ok":
         return (base * 1e150,)
     if kind == "large_decline":
-        base[0] = complex(float(2.0 ** 769), 0.0)
+        base[0] = complex(FFT_C128_DECLINE_MAGNITUDE, 0.0)
         return (base,)
     if kind == "nan":
         base[n // 2] = complex(np.nan, 0.0)
@@ -11347,7 +11364,7 @@ def _fft_c128(n: int, kind: str = "random") -> tuple[np.ndarray]:
 
 
 def _fft_f64(n: int, kind: str = "random") -> tuple[np.ndarray]:
-    """Build one `float64` array of length `n` for `np.fft.rfft` cases.
+    """Build one `float64` array of length `n` for `np.fft.rfft` and real `fft`/`ifft` cases.
 
     Args:
         n: Element count.
@@ -11366,11 +11383,74 @@ def _fft_f64(n: int, kind: str = "random") -> tuple[np.ndarray]:
         return ((rng.integers(-20, 20, n) * tiny).astype(np.float64),)
     base = rng.standard_normal(n).astype(np.float64)
     if kind == "large_decline":
-        base[0] = float(2.0 ** 769)
+        base[0] = FFT_C128_DECLINE_MAGNITUDE
     elif kind == "nan":
         base[n // 2] = np.nan
     elif kind == "inf":
         base[n // 2] = np.inf
+    return (base,)
+
+
+def _fft_c64(n: int, kind: str = "random") -> tuple[np.ndarray]:
+    """Build one `complex64` array of length `n` in the named value class.
+
+    Args:
+        n: Element count.
+        kind: One of "random", "zeros", "const", "denormal", "large_ok",
+            "large_decline", "nan", "inf", "snan".
+
+    Returns:
+        1-tuple containing the contiguous `complex64` array.
+    """
+    rng = np.random.default_rng(FFT_CASE_SEED + 2000 + n)
+    if kind == "zeros":
+        return (np.zeros(n, dtype=np.complex64),)
+    if kind == "const":
+        return (np.full(n, np.complex64(1.5 - 0.75j), dtype=np.complex64),)
+    if kind == "denormal":
+        tiny = np.finfo(np.float32).smallest_subnormal
+        return (((rng.integers(-20, 20, n) + 1j * rng.integers(-20, 20, n)) * tiny).astype(np.complex64),)
+    base = (rng.standard_normal(n) + 1j * rng.standard_normal(n)).astype(np.complex64)
+    if kind == "large_ok":
+        return ((base * FFT_C64_LARGE_SCALE).astype(np.complex64),)
+    if kind == "large_decline":
+        base[0] = np.complex64(FFT_C64_DECLINE_MAGNITUDE + 0.0j)
+        return (base,)
+    if kind == "nan":
+        base[n // 2] = np.complex64(np.nan + 0.0j)
+        return (base,)
+    if kind == "inf":
+        base[n // 2] = np.complex64(np.inf - 1.0j)
+        return (base,)
+    if kind == "snan":
+        bits = base.view(np.uint32)
+        bits[0] = np.uint32(0x7F800001)
+        return (base,)
+    return (base,)
+
+
+def _fft_f32(n: int, kind: str = "random") -> tuple[np.ndarray]:
+    """Build one `float32` array of length `n` for single-precision `rfft`/`fft`.
+
+    Args:
+        n: Element count.
+        kind: One of "random", "zeros", "const", "large_decline", "nan", "inf".
+
+    Returns:
+        1-tuple containing the contiguous `float32` array.
+    """
+    rng = np.random.default_rng(FFT_CASE_SEED + 3000 + n)
+    if kind == "zeros":
+        return (np.zeros(n, dtype=np.float32),)
+    if kind == "const":
+        return (np.full(n, np.float32(2.25), dtype=np.float32),)
+    base = rng.standard_normal(n).astype(np.float32)
+    if kind == "large_decline":
+        base[0] = np.float32(FFT_C64_DECLINE_MAGNITUDE)
+    elif kind == "nan":
+        base[n // 2] = np.float32(np.nan)
+    elif kind == "inf":
+        base[n // 2] = np.float32(np.inf)
     return (base,)
 
 
@@ -11469,9 +11549,9 @@ def fft_inexact_cases(op: str) -> Iterator[Case]:
         op: One of "fft", "ifft", "rfft", "irfft".
 
     Yields:
-        Cases covering power-of-two lengths, norms, matching and mismatched `n=`,
-        axes, `out=` (fresh, wrong shape/dtype, aliased), value classes including
-        declines on non-finite and >= 2^769 values, and non-taken layouts/dtypes.
+        Cases covering power-of-two `complex128`/`float64`, cross-column non-last-axis
+        `fft`/`ifft`, smooth 2-3-5 composite lengths, single-precision `complex64`/`float32`,
+        mismatched `n=` padding/truncation, `out=`, decline guards, and NumPy fallbacks.
     """
     fn_map = {"fft": np.fft.fft, "ifft": np.fft.ifft, "rfft": np.fft.rfft, "irfft": np.fft.irfft}
     kernel_map = {
@@ -11480,9 +11560,27 @@ def fft_inexact_cases(op: str) -> Iterator[Case]:
         "rfft": "rfft_inexact_f64",
         "irfft": "irfft_inexact_c128",
     }
+    smooth_kernel_map = {
+        "fft": "fft_smooth_inexact_c128",
+        "ifft": "ifft_smooth_inexact_c128",
+        "rfft": "rfft_smooth_inexact_f64",
+        "irfft": "irfft_smooth_inexact_c128",
+    }
+    c64_kernel_map = {
+        "fft": "fft_inexact_c64",
+        "ifft": "ifft_inexact_c64",
+        "rfft": "rfft_inexact_f32",
+        "irfft": "irfft_inexact_c64",
+    }
     fn = fn_map[op]
     kernel = kernel_map[op] if HAS_FFT_INEXACT else None
-    tolerance = spec("fft_inexact_c128")
+    smooth_kernel = smooth_kernel_map[op] if HAS_FFT_INEXACT else None
+    c64_kernel = c64_kernel_map[op] if HAS_FFT_INEXACT else None
+    cols_kernel = ("ifft_cols_inexact_c128" if op == "ifft" else "fft_cols_inexact_c128") if HAS_FFT_INEXACT else None
+    tol_c128 = spec("fft_inexact_c128")
+    tol_cols = spec("fft_cols_inexact_c128")
+    tol_smooth = spec("fft_smooth_inexact_c128")
+    tol_c64 = spec("fft_inexact_c64")
     is_real_in = op == "rfft"
     is_irfft = op == "irfft"
     sizes = FFT_REAL_SIZES if (is_real_in or is_irfft) else FFT_C2C_SIZES
@@ -11490,108 +11588,218 @@ def fft_inexact_cases(op: str) -> Iterator[Case]:
     out_dtype = np.float64 if is_irfft else np.complex128
 
     def make_in(n: int, kind: str = "random") -> Callable[[], tuple[np.ndarray]]:
-        """Return a zero-arg builder for an input corresponding to transform length `n`."""
+        """Return a zero-arg builder for a `float64`/`complex128` input for length `n`.
+
+        Args:
+            n: Target transform length.
+            kind: Value class passed to the generator.
+
+        Returns:
+            Zero-argument callable returning a 1-tuple of the array.
+        """
         if is_real_in:
             return partial(_fft_f64, n, kind)
         return partial(_fft_c128, n // 2 + 1 if is_irfft else n, kind)
 
+    def make_c64_in(n: int, kind: str = "random") -> Callable[[], tuple[np.ndarray]]:
+        """Return a zero-arg builder for a `float32`/`complex64` input for length `n`.
+
+        Args:
+            n: Target transform length.
+            kind: Value class passed to the generator.
+
+        Returns:
+            Zero-argument callable returning a 1-tuple of the array.
+        """
+        if is_real_in:
+            return partial(_fft_f32, n, kind)
+        return partial(_fft_c64, n // 2 + 1 if is_irfft else n, kind)
+
     def out_len(n: int) -> int:
-        """Return the output length along the transformed axis for transform length `n`."""
+        """Return the output length along the transformed axis for length `n`.
+
+        Args:
+            n: Target transform length.
+
+        Returns:
+            Output axis extent (`n // 2 + 1` for `rfft`, else `n`).
+        """
         return n // 2 + 1 if is_real_in else n
 
-    # Power-of-two sizes and all norm modes.
+    # Power-of-two c128 / f64 sizes and all norm modes.
     for n in sizes:
         for norm in FFT_NORMS:
             kw = {} if norm is None else {"norm": norm}
             yield Case(op, f"np.fft.{op}(x) n={n} norm={norm}", make_in(n),
-                       partial(_fft_call, fn, kw), kernel, tolerance=tolerance)
-        # Explicit matching n= and explicit out=.
+                       partial(_fft_call, fn, kw), kernel, tolerance=tol_c128)
         yield Case(op, f"np.fft.{op}(x, n={n}) matching", make_in(n),
-                   partial(_fft_call, fn, {"n": n}), kernel, tolerance=tolerance)
+                   partial(_fft_call, fn, {"n": n}), kernel, tolerance=tol_c128)
         yield Case(op, f"np.fft.{op}(x, out=out) n={n}", make_in(n),
-                   partial(_fft_with_out, fn, (out_len(n),), out_dtype, {}), kernel, tolerance=tolerance)
+                   partial(_fft_with_out, fn, (out_len(n),), out_dtype, {}), kernel, tolerance=tol_c128)
 
-    # Value classes (taken: zeros, const, denormal, large_ok; declined: large_decline, nan, inf, snan).
+    # Real float64 inputs directly to fft / ifft (all sizes >= 1, including n=1, 2).
+    if not (is_real_in or is_irfft):
+        for n in (1, 2, 4, 16, 64, 256):
+            yield Case(op, f"np.fft.{op}(f64) n={n}", partial(_fft_f64, n),
+                       partial(_fft_call, fn, {}), kernel, tolerance=tol_c128)
+        yield Case(op, f"np.fft.{op}(f64) smooth n=15", partial(_fft_f64, 15),
+                   partial(_fft_call, fn, {}), smooth_kernel, tolerance=tol_smooth)
+        yield Case(op, f"np.fft.{op}(f64) smooth n=60", partial(_fft_f64, 60),
+                   partial(_fft_call, fn, {}), smooth_kernel, tolerance=tol_smooth)
+
+    # Smooth 2-3-5 composite c128 / f64 (odd & even for fft/ifft, even >= 6 incl. odd half for rfft/irfft).
+    smooth_sizes = FFT_SMOOTH_REAL_SIZES if (is_real_in or is_irfft) else FFT_SMOOTH_SIZES
+    for n in smooth_sizes:
+        for norm in FFT_NORMS[:3]:
+            kw = {"n": n} if is_irfft else {}
+            if norm is not None:
+                kw["norm"] = norm
+            yield Case(op, f"np.fft.{op}(x) smooth n={n} norm={norm}", make_in(n),
+                       partial(_fft_call, fn, kw), smooth_kernel, tolerance=tol_smooth)
+    yield Case(op, f"np.fft.{op}(x, out=out) smooth n=60", make_in(60),
+               partial(_fft_with_out, fn, (out_len(60),), out_dtype, {}), smooth_kernel, tolerance=tol_smooth)
+    yield Case(op, f"np.fft.{op}(x) smooth n=60 nan decline", make_in(60, "nan"),
+               partial(_fft_call, fn, {}), None, tolerance=tol_smooth)
+    yield Case(op, f"np.fft.{op}(x) smooth n=60 large_decline", make_in(60, "large_decline"),
+               partial(_fft_call, fn, {}), None, tolerance=tol_smooth)
+
+    # Single-precision complex64 / float32 power-of-two transforms (1D, norms, batched axis=-1, declines).
+    c64_sizes = FFT_REAL_SIZES[:6] if (is_real_in or is_irfft) else FFT_C64_SIZES
+    for n in c64_sizes:
+        yield Case(op, f"np.fft.{op}(x) c64/f32 n={n}", make_c64_in(n),
+                   partial(_fft_call, fn, {}), c64_kernel, tolerance=tol_c64)
+    c64_out_dtype = np.float32 if is_irfft else np.complex64
+    yield Case(op, f"np.fft.{op}(x, norm='ortho') c64/f32 n=256", make_c64_in(256),
+               partial(_fft_call, fn, {"norm": "ortho"}), c64_kernel, tolerance=tol_c64)
+    yield Case(op, f"np.fft.{op}(x, out=out) c64/f32 n=64", make_c64_in(64),
+               partial(_fft_with_out, fn, (out_len(64),), c64_out_dtype, {}), c64_kernel, tolerance=tol_c64)
+    c64_in_64 = 33 if is_irfft else 64
+    c64_gen_fn = _fft_f32 if is_real_in else _fft_c64
+    yield Case(op, f"np.fft.{op}(2d_rows, axis=-1) c64/f32",
+               partial(_fft_reshape, (4, c64_in_64), partial(c64_gen_fn, 4 * c64_in_64)),
+               partial(_fft_call, fn, {"axis": -1}), c64_kernel, tolerance=tol_c64)
+    if not (is_real_in or is_irfft):
+        yield Case(op, f"np.fft.{op}(f32) n=64", partial(_fft_f32, 64),
+                   partial(_fft_call, fn, {}), c64_kernel, tolerance=tol_c64)
+    for kind in ("large_decline", "nan", "inf") if is_real_in else ("large_decline", "nan", "inf", "snan"):
+        yield Case(op, f"np.fft.{op}(x) c64/f32 n=64 {kind} decline", make_c64_in(64, kind),
+                   partial(_fft_call, fn, {}), None, tolerance=tol_c64)
+    yield Case(op, f"np.fft.{op}(x) c64/f32 smooth n=12 fallback", make_c64_in(12),
+               partial(_fft_call, fn, {}), None, tolerance=tol_c64)
+
+    # Value classes for pow2 c128 / f64 (taken and declined).
     taken_kinds = ("zeros", "const", "denormal") if is_real_in else ("zeros", "const", "impulse", "denormal", "large_ok")
     for kind in taken_kinds:
         for n in (16, 256):
             yield Case(op, f"np.fft.{op}(x) n={n} {kind}", make_in(n, kind),
-                       partial(_fft_call, fn, {}), kernel, tolerance=tolerance)
+                       partial(_fft_call, fn, {}), kernel, tolerance=tol_c128)
     decline_kinds = ("large_decline", "nan", "inf") if is_real_in else ("large_decline", "nan", "inf", "snan")
     for kind in decline_kinds:
         for n in (16, 256):
             yield Case(op, f"np.fft.{op}(x) n={n} {kind} decline", make_in(n, kind),
-                       partial(_fft_call, fn, {}), None, tolerance=tolerance)
+                       partial(_fft_call, fn, {}), None, tolerance=tol_c128)
     if is_irfft:
         yield Case(op, "np.fft.irfft(x) nan in Y[0].imag decline", partial(_fft_irfft_special_imag, 64, 0),
-                   partial(_fft_call, fn, {}), None, tolerance=tolerance)
+                   partial(_fft_call, fn, {}), None, tolerance=tol_c128)
         yield Case(op, "np.fft.irfft(x) nan in Y[M].imag decline", partial(_fft_irfft_special_imag, 64, 32),
-                   partial(_fft_call, fn, {}), None, tolerance=tolerance)
+                   partial(_fft_call, fn, {}), None, tolerance=tol_c128)
 
     # Read-only input and singleton-batch 2D shapes are taken.
     yield Case(op, f"np.fft.{op}(readonly) n=64", partial(_fft_readonly, make_in(64)),
-               partial(_fft_call, fn, {}), kernel, tolerance=tolerance)
+               partial(_fft_call, fn, {}), kernel, tolerance=tol_c128)
     in_len_64 = 33 if is_irfft else 64
     yield Case(op, f"np.fft.{op}((1, {in_len_64}), axis=-1)", partial(_fft_reshape, (1, in_len_64), make_in(64)),
-               partial(_fft_call, fn, {"axis": -1}), kernel, tolerance=tolerance)
+               partial(_fft_call, fn, {"axis": -1}), kernel, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(({in_len_64}, 1), axis=0)", partial(_fft_reshape, (in_len_64, 1), make_in(64)),
-               partial(_fft_call, fn, {"axis": 0}), kernel, tolerance=tolerance)
+               partial(_fft_call, fn, {"axis": 0}), kernel, tolerance=tol_c128)
 
-    # Multi-slice batched 2D (falls back to NumPy's cross-batch SIMD pocketfft).
+    # Multi-slice batched shapes.
     yield Case(op, f"np.fft.{op}(2d_rows, axis=-1) fallback",
                partial(_fft_reshape, (4, in_len_64), partial(_fft_f64 if is_real_in else _fft_c128, 4 * in_len_64)),
-               partial(_fft_call, fn, {"axis": -1}), None, tolerance=tolerance)
-    yield Case(op, f"np.fft.{op}(2d_cols, axis=0) fallback",
-               partial(_fft_reshape, (in_len_64, 4), partial(_fft_f64 if is_real_in else _fft_c128, 4 * in_len_64)),
-               partial(_fft_call, fn, {"axis": 0}), None, tolerance=tolerance)
+               partial(_fft_call, fn, {"axis": -1}), None, tolerance=tol_c128)
+    if not (is_real_in or is_irfft):
+        for cols in FFT_COLS_COUNTS:
+            yield Case(op, f"np.fft.{op}(2d_cols (64, {cols}), axis=0)",
+                       partial(_fft_reshape, (64, cols), partial(_fft_c128, 64 * cols)),
+                       partial(_fft_call, fn, {"axis": 0}), cols_kernel, tolerance=tol_cols)
+        yield Case(op, f"np.fft.{op}(2d_cols (64, 8), axis=0, norm='ortho')",
+                   partial(_fft_reshape, (64, 8), partial(_fft_c128, 64 * 8)),
+                   partial(_fft_call, fn, {"axis": 0, "norm": "ortho"}), cols_kernel, tolerance=tol_cols)
+        yield Case(op, f"np.fft.{op}(2d_cols f64 (64, 8), axis=0)",
+                   partial(_fft_reshape, (64, 8), partial(_fft_f64, 64 * 8)),
+                   partial(_fft_call, fn, {"axis": 0}), cols_kernel, tolerance=tol_cols)
+        yield Case(op, f"np.fft.{op}(3d (3, 16, 4), axis=1)",
+                   partial(_fft_reshape, (3, 16, 4), partial(_fft_c128, 3 * 16 * 4)),
+                   partial(_fft_call, fn, {"axis": 1}), cols_kernel, tolerance=tol_cols)
+        yield Case(op, f"np.fft.{op}(2d_cols (64, 8), axis=0) nan decline",
+                   partial(_fft_reshape, (64, 8), partial(_fft_c128, 64 * 8, "nan")),
+                   partial(_fft_call, fn, {"axis": 0}), None, tolerance=tol_cols)
+        yield Case(op, f"np.fft.{op}(2d_cols (12, 4), axis=0) smooth fallback",
+                   partial(_fft_reshape, (12, 4), partial(_fft_c128, 12 * 4)),
+                   partial(_fft_call, fn, {"axis": 0}), None, tolerance=tol_cols)
+    else:
+        yield Case(op, f"np.fft.{op}(2d_cols, axis=0) fallback",
+                   partial(_fft_reshape, (in_len_64, 4), partial(_fft_f64 if is_real_in else _fft_c128, 4 * in_len_64)),
+                   partial(_fft_call, fn, {"axis": 0}), None, tolerance=tol_c128)
 
-    # Non-power-of-two lengths, mismatched n= (padding/truncation), small rfft/irfft lengths.
-    for n in FFT_NON_POW2_SIZES:
-        yield Case(op, f"np.fft.{op}(x) non-pow2 n={n}", make_in(n if not is_irfft else 2 * n),
-                   partial(_fft_call, fn, {}), None, tolerance=tolerance)
-    yield Case(op, f"np.fft.{op}(x, n=128) padded", make_in(64),
-               partial(_fft_call, fn, {"n": 128}), None, tolerance=tolerance)
-    yield Case(op, f"np.fft.{op}(x, n=32) truncated", make_in(64),
-               partial(_fft_call, fn, {"n": 32}), None, tolerance=tolerance)
+    # Mismatched n= (padding/truncation) for pow2 & smooth, plus unsupported prime/odd lengths.
+    yield Case(op, f"np.fft.{op}(x, n={FFT_PAD_TARGET}) padded", make_in(64),
+               partial(_fft_call, fn, {"n": FFT_PAD_TARGET}), kernel, tolerance=tol_c128)
+    yield Case(op, f"np.fft.{op}(x, n={FFT_TRUNC_TARGET}) truncated", make_in(64),
+               partial(_fft_call, fn, {"n": FFT_TRUNC_TARGET}), kernel, tolerance=tol_c128)
+    yield Case(op, f"np.fft.{op}(x, n={FFT_SMOOTH_PAD_TARGET}) smooth padded", make_in(24),
+               partial(_fft_call, fn, {"n": FFT_SMOOTH_PAD_TARGET}), smooth_kernel, tolerance=tol_smooth)
+    yield Case(op, f"np.fft.{op}(x, n={FFT_SMOOTH_TRUNC_TARGET}) smooth truncated", make_in(24),
+               partial(_fft_call, fn, {"n": FFT_SMOOTH_TRUNC_TARGET}), smooth_kernel, tolerance=tol_smooth)
+    yield Case(op, f"np.fft.{op}(x, n={FFT_PAD_TARGET}) c64/f32 padded", make_c64_in(64),
+               partial(_fft_call, fn, {"n": FFT_PAD_TARGET}), c64_kernel, tolerance=tol_c64)
+    for n in FFT_UNSUPPORTED_SIZES:
+        yield Case(op, f"np.fft.{op}(x) unsupported n={n}", make_in(n if not is_irfft else 2 * n),
+                   partial(_fft_call, fn, {}), None, tolerance=tol_c128)
     if is_real_in or is_irfft:
         yield Case(op, f"np.fft.{op}(x) n=2 below min", make_in(2),
-                   partial(_fft_call, fn, {}), None, tolerance=tolerance)
+                   partial(_fft_call, fn, {}), None, tolerance=tol_c128)
+        yield Case(op, f"np.fft.{op}(x) odd n=9 fallback", make_in(9),
+                   partial(_fft_call, fn, {"n": 9}), None, tolerance=tol_c128)
 
     # Invalid arguments (exceptions must match NumPy exactly).
     yield Case(op, f"np.fft.{op}(x, norm='bad')", make_in(16),
-               partial(_fft_call, fn, {"norm": "bad"}), None, tolerance=tolerance)
+               partial(_fft_call, fn, {"norm": "bad"}), None, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(x, axis=None)", make_in(16),
-               partial(_fft_call, fn, {"axis": None}), None, tolerance=tolerance)
+               partial(_fft_call, fn, {"axis": None}), None, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(x, axis=5)", make_in(16),
-               partial(_fft_call, fn, {"axis": 5}), None, tolerance=tolerance)
+               partial(_fft_call, fn, {"axis": 5}), None, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(x, n=0)", make_in(16),
-               partial(_fft_call, fn, {"n": 0}), None, tolerance=tolerance)
+               partial(_fft_call, fn, {"n": 0}), None, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(x, out=wrong_shape)", make_in(16),
-               partial(_fft_with_out, fn, (out_len(16) + 1,), out_dtype, {}), None, tolerance=tolerance)
+               partial(_fft_with_out, fn, (out_len(16) + 1,), out_dtype, {}), None, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(x, out=wrong_dtype)", make_in(16),
-               partial(_fft_with_out, fn, (out_len(16),), np.complex64, {}), None, tolerance=tolerance)
+               partial(_fft_with_out, fn, (out_len(16),), np.complex64, {}), None, tolerance=tol_c128)
     if not (is_real_in or is_irfft):
         yield Case(op, f"np.fft.{op}(x, out=x) aliased", make_in(64),
-                   partial(_fft_out_same, fn), None, tolerance=tolerance)
+                   partial(_fft_out_same, fn), None, tolerance=tol_c128)
 
-    # Non-contiguous, non-native, wrong dtype, empty, 0-d, subclass, list inputs.
+    # Non-contiguous, non-native, unsupported dtype, empty, 0-d, subclass, list inputs.
     yield Case(op, f"np.fft.{op}(strided)", partial(_fft_strided, make_in(128)),
-               partial(_fft_call, fn, {}), None, tolerance=tolerance)
+               partial(_fft_call, fn, {}), None, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(reversed)", partial(_fft_reversed, make_in(64)),
-               partial(_fft_call, fn, {}), None, tolerance=tolerance)
+               partial(_fft_call, fn, {}), None, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(byteswapped)", partial(_fft_byteswapped, make_in(64)),
-               partial(_fft_call, fn, {}), None, tolerance=tolerance)
+               partial(_fft_call, fn, {}), None, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(subclass)", partial(_fft_subclass, make_in(64)),
-               partial(_fft_call, fn, {}), None, tolerance=tolerance)
+               partial(_fft_call, fn, {}), None, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(list)", partial(_fft_list, 16),
-               partial(_fft_call, fn, {}), None, tolerance=tolerance)
+               partial(_fft_call, fn, {}), None, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(empty)", partial(_fft_empty, in_dtype),
-               partial(_fft_call, fn, {}), None, tolerance=tolerance)
+               partial(_fft_call, fn, {}), None, tolerance=tol_c128)
     yield Case(op, f"np.fft.{op}(0d)", partial(_fft_0d, in_dtype),
-               partial(_fft_call, fn, {}), None, tolerance=tolerance)
-    for other_dt in (np.float32, np.complex64, np.int64):
-        yield Case(op, f"np.fft.{op}({other_dt.__name__})", partial(_fft_cast, other_dt, make_in(64)),
-                   partial(_fft_call, fn, {}), None, tolerance=tolerance)
+               partial(_fft_call, fn, {}), None, tolerance=tol_c128)
+    yield Case(op, f"np.fft.{op}(int64)", partial(_fft_cast, np.int64, make_in(64)),
+               partial(_fft_call, fn, {}), None, tolerance=tol_c128)
+    if is_real_in or is_irfft:
+        wrong_dt = np.complex64 if is_real_in else np.float32
+        yield Case(op, f"np.fft.{op}({wrong_dt.__name__})", partial(_fft_cast, wrong_dt, make_in(64)),
+                   partial(_fft_call, fn, {}), None, tolerance=tol_c128)
 
 
 # --- bottleneck's nanmean, nanstd, nanmin and nanmax -----------------------
