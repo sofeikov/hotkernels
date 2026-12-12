@@ -618,15 +618,18 @@ def rewrite_write(node: Node) -> bool:
 class _Finder:
     """Reads the expressions off the nodes of one computation."""
 
-    def __init__(self, todo: list[Node], fewest: int) -> None:
+    def __init__(self, todo: list[Node], fewest: int, skip: set[int] | None = None) -> None:
         """Start on one computation.
 
         Args:
             todo: The pending nodes about to be computed.
             fewest: The fewest elements an expression's operations run over for it to be read.
+            skip: Node numbers already planned in an earlier pass of this computation, or None.
         """
         # The numbers of the nodes about to be computed.
         self.taking = {node.number for node in todo}
+        # Node numbers already planned in an earlier pass, never re-planned or absorbed as inner nodes.
+        self.skip: set[int] | tuple[()] = skip or ()
         # How often each node is read by the nodes of the computation.
         # How often each is kept, unread, as the old contents of an array a rewritten write gives the whole of.
         self.unread: dict[int, int] = {}
@@ -764,7 +767,7 @@ class _Finder:
         """
         number = node.number
         return (node.operation is not None and number in self.taking and self.uses.get(number) == 1
-                and node.shape == shape and number not in self.held)
+                and node.shape == shape and number not in self.held and number not in self.skip)
 
     def _term(self, node: Node, shape: tuple[int, ...], operands: list, inner: bool) -> Term | None:
         """Read a node and what it is computed from as a tree.
@@ -943,6 +946,41 @@ def worth_alone(expression: Expression) -> bool:
     return False
 
 
+def _find_python(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = False,
+                 in_one_run: bool = True, skip: set[int] | None = None) -> tuple[list[Expression], set[int]]:
+    """Read the expressions off `todo` using Python's `_Finder`, optionally skipping already-planned nodes.
+
+    Args:
+        todo: Pending nodes about to be computed, newest first. Must be the caller's one list of them.
+        fewest: The fewest elements an expression's operations run over for it to be read.
+        alone: Whether one operation by itself counts as an expression whatever its shape.
+        share: Whether an intermediate read more than once inside one expression is put inside it (`_share`).
+        in_one_run: When `share` is True, whether sharing is limited to expressions in one run of memory.
+        skip: Node numbers already planned in an earlier pass of this computation, or None.
+
+    Returns:
+        (the expressions found, the numbers of the nodes inside them).
+    """
+    finder = _Finder(todo, fewest, skip=skip)
+    found = []
+    for node in todo:
+        if node.number in finder.inside or node.number in finder.skip:
+            continue
+        mark = len(finder.journal)
+        expression = finder.expression(node)
+        if expression is not None and (alone or count_operations(expression.term) > 1 or expression.result == Result.STORE
+                                       or worth_alone(expression)):
+            found.append(expression)
+        else:
+            finder.give_up(mark)
+    if share:
+        shared = {number: count for number, count in finder.uses.items()
+                  if count >= 2 and number not in finder.held and number not in finder.skip}
+        if shared:
+            found = _share(found, shared, in_one_run, finder.inside)
+    return found, finder.inside
+
+
 def find(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = False,
          in_one_run: bool = True) -> tuple[list[Expression], set[int]]:
     """Read the expressions off the nodes one computation is about to take.
@@ -969,23 +1007,7 @@ def find(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = F
     core = _reading_core()
     if core is not None:
         return core.find(todo, fewest, alone, share, in_one_run)
-    finder = _Finder(todo, fewest)
-    found = []
-    for node in todo:
-        if node.number in finder.inside:
-            continue
-        mark = len(finder.journal)
-        expression = finder.expression(node)
-        if expression is not None and (alone or count_operations(expression.term) > 1 or expression.result == Result.STORE
-                                       or worth_alone(expression)):
-            found.append(expression)
-        else:
-            finder.give_up(mark)
-    if share:
-        shared = {number: count for number, count in finder.uses.items() if count >= 2 and number not in finder.held}
-        if shared:
-            found = _share(found, shared, in_one_run, finder.inside)
-    return found, finder.inside
+    return _find_python(todo, fewest, alone, share, in_one_run)
 
 
 def _number(node: Node) -> int:
@@ -2728,10 +2750,15 @@ _GROUP_LENT_ALONE = _calibrated_group_lending()
 class Plan:
     """Which nodes of one computation are computed together: what `evaluate` asks a planner for."""
 
-    __slots__ = ("inner", "groups", "direct_stores", "unfused_hints", "_snapshots", "_laws")
+    __slots__ = ("inner", "groups", "direct_stores", "unfused_hints", "_snapshots", "_laws", "has_unknown")
 
-    def __init__(self) -> None:
-        """Start with nothing planned."""
+    def __init__(self, has_unknown: bool = False) -> None:
+        """Start with nothing planned.
+
+        Args:
+            has_unknown: True when at least one pending node in the computation had an unknown shape
+                (a pending mask's selection), so remaining nodes are replanned once its length is known.
+        """
         # The numbers of the nodes computed inside a group.
         self.inner: set[int] = set()
         # The groups, by the number of the node each gives the value of.
@@ -2744,6 +2771,45 @@ class Plan:
         self._snapshots: list[tuple[int, tuple[int, ...], tuple[int, ...], str, tuple[str, ...]]] = []
         # Reading laws applied to nodes in planned groups (`fuse.laws_of`): node id -> tuple of law names.
         self._laws: dict[int, tuple[str, ...]] = {}
+        # Whether pending nodes with unknown shapes remain to be replanned once their lengths become known.
+        self.has_unknown: bool = has_unknown
+
+    def replan(self, todo: list[Node], record: bool = False) -> set[int]:
+        """Plan remaining pending nodes after an unknown length became known, merging into this plan in place.
+
+        Mutates `self.inner` and `self.groups` in place so an active `_core.run_nodes` loop sees the
+        newly-planned groups on its next iteration.
+
+        Args:
+            todo: Remaining pending nodes of this computation, newest first. Must be the caller's one
+                list of them so `held_among` sees accurate refcounts.
+            record: True when an observer is recording this computation, so newly-planned groups are
+                snapshotted before they execute.
+
+        Returns:
+            The node numbers newly added to `self.inner` (empty when nothing new was planned).
+        """
+        started = time.perf_counter_ns()
+        STATS.plans += 1
+        already = self.inner | self.groups.keys() | self.direct_stores.keys()
+        skip = already if already and any(pending.number in already for pending in todo) else None
+        more = _plan_nodes(todo, dry_run=False, skip=skip)
+        STATS.planning_ns += time.perf_counter_ns() - started
+        if more is None:
+            self.has_unknown = False
+            return set()
+        self.has_unknown = more.has_unknown
+        if not (more.groups or more.inner or (record and more.unfused_hints)):
+            return set()
+        if record:
+            more.snapshot(todo)
+            self._snapshots.extend(more._snapshots)
+            self._laws.update(more._laws)
+        self.inner.update(more.inner)
+        self.groups.update(more.groups)
+        self.direct_stores.update(more.direct_stores)
+        self.unfused_hints.update(more.unfused_hints)
+        return more.inner
 
     def snapshot(self, todo: Iterable[Node] = ()) -> None:
         """Capture plain node IDs, planned kernels and reading laws before execution frees `members`.
@@ -2933,7 +2999,7 @@ def _summed_along_short_rows(node: Node) -> bool:
     return along == (len(shape) - 1,)
 
 
-def _short_row_sums(todo: list[Node]) -> list[tuple[Node, Node | None, Node | None, list]]:
+def _short_row_sums(todo: list[Node], skip: set[int] | None = None) -> list[tuple[Node, Node | None, Node | None, list]]:
     """Find the sums along rows of a few elements in one computation, and the product each may be made with.
 
     A function of its own so that no name of it refers to a product when
@@ -2942,6 +3008,7 @@ def _short_row_sums(todo: list[Node]) -> list[tuple[Node, Node | None, Node | No
 
     Args:
         todo: The pending nodes about to be computed. The caller's one list of them.
+        skip: Node numbers already planned in an earlier pass of this computation, or None.
 
     Returns:
         (the sum or mean, the product it adds, the stack the product reads,
@@ -2955,13 +3022,16 @@ def _short_row_sums(todo: list[Node]) -> list[tuple[Node, Node | None, Node | No
         each of the stack's arrays, in order, and empty where there is no
         stack.
     """
-    sums = [node for node in todo if node.kind == rules.REDUCTION and _summed_along_short_rows(node)]
+    sums = [node for node in todo if node.kind == rules.REDUCTION and (not skip or node.number not in skip)
+            and _summed_along_short_rows(node)]
     if not sums:
         return []
     taking = {node.number for node in todo}
     unread: dict[int, int] = {}
     uses = count_uses(todo, unread)
     held = held_among(todo, uses, unread)
+    if skip:
+        held = held | skip
     found = []
     for total in sums:
         reduced = total.args[0]
@@ -3321,25 +3391,27 @@ def _plan_row_sum(total: Node, product: Node | None, stack: Node | None, columns
     planned.groups[total.number] = _RowSum(sources, members, watched, total.name == Op.MEAN)
 
 
-def _plan_nodes(todo: list[Node], dry_run: bool = False) -> Plan | None:
+def _plan_nodes(todo: list[Node], dry_run: bool = False, skip: set[int] | None = None) -> Plan | None:
     """Build a fusion plan over `todo`, optionally without updating `STATS` or mutating direct-store nodes.
 
     Args:
         todo: Pending nodes, newest first.
         dry_run: When True, do not update `STATS` or mutate nodes for direct part stores.
+        skip: Node numbers already planned in an earlier pass of this computation, or None.
 
     Returns:
-        The plan, or None when nothing is fused and no unfused hints were recorded.
+        The plan, or None when nothing is fused, no unfused hints were recorded, and no unknown-shape nodes exist.
     """
-    rewritten, large = _rewrite_writes(todo, MIN_ELEMENTS)
+    rewritten, large, unknown = _rewrite_writes(todo, MIN_ELEMENTS, skip=skip)
     if not dry_run:
         STATS.whole_writes += rewritten
     if not large:
-        return None
+        return Plan(has_unknown=True) if unknown else None
     # Before the expressions are read: a product a sum along rows adds is computed with the sum, not by itself.
-    row_sums = _short_row_sums(todo)
-    expressions, _ = find(todo, MIN_ELEMENTS, share=SHARE, in_one_run=SHARE_IN_ONE_RUN)
-    planned = Plan()
+    row_sums = _short_row_sums(todo, skip=skip)
+    expressions, _ = (_find_python(todo, MIN_ELEMENTS, share=SHARE, in_one_run=SHARE_IN_ONE_RUN, skip=skip)
+                      if skip else find(todo, MIN_ELEMENTS, share=SHARE, in_one_run=SHARE_IN_ONE_RUN))
+    planned = Plan(has_unknown=unknown)
     for total, product, stack, columns in row_sums:
         _plan_row_sum(total, product, stack, columns, planned)
     for expression in expressions:
@@ -3350,7 +3422,7 @@ def _plan_nodes(todo: list[Node], dry_run: bool = False) -> Plan | None:
         if not dry_run:
             STATS.expressions += 1
         _plan_expression(expression, planned, bool(expression.shared), dry_run=dry_run)
-    return planned if planned.groups or planned.inner or planned.unfused_hints else None
+    return planned if planned.groups or planned.inner or planned.unfused_hints or unknown else None
 
 
 def plan(todo: list[Node]) -> Plan | None:
@@ -3360,13 +3432,13 @@ def plan(todo: list[Node]) -> Plan | None:
         todo: The pending nodes about to be computed, newest first. The caller's one list of them.
 
     Returns:
-        The plan, or None when nothing in the computation is fused.
+        The plan, or None when nothing in the computation is fused and no unknown-shape nodes await replanning.
     """
     started = time.perf_counter_ns()
     STATS.plans += 1
     planned = _plan_nodes(todo, dry_run=False)
     STATS.planning_ns += time.perf_counter_ns() - started
-    return planned if planned is not None and (planned.groups or planned.inner
+    return planned if planned is not None and (planned.groups or planned.inner or planned.has_unknown
                                                or (graph.observer is not None and planned.unfused_hints)) else None
 
 
@@ -3665,7 +3737,7 @@ def _share(expressions: list[Expression], shared: dict[int, int], in_one_run: bo
     return [expression for expression in found if expression is not None]
 
 
-def _rewrite_writes(todo: list[Node], fewest: int) -> tuple[int, bool]:
+def _rewrite_writes(todo: list[Node], fewest: int, skip: set[int] | None = None) -> tuple[int, bool, bool]:
     """Turn every write into a whole float64 array among some nodes into its one call, and look at their sizes.
 
     A function of its own so that no name of this module still refers to a
@@ -3675,20 +3747,27 @@ def _rewrite_writes(todo: list[Node], fewest: int) -> tuple[int, bool]:
     Args:
         todo: The pending nodes about to be computed.
         fewest: The fewest elements an expression's operations run over for it to be read.
+        skip: Node numbers already planned in an earlier pass of this computation, or None.
 
     Returns:
-        (how many writes were rewritten, whether any node gives an array of
-        `fewest` elements or more). An expression's operations all give
-        arrays of its shape, so where no node does there is no expression
-        worth reading. A length that is not known counts as large.
+        (how many writes were rewritten, whether any unplanned node gives an array of
+        `fewest` elements or more, whether any node has a length that is not known).
+        An expression's operations all give arrays of its shape, so where no node does
+        there is no expression worth reading. A length that is not known counts as large.
     """
-    rewritten, large = 0, fewest <= 1
+    rewritten, large, unknown = 0, fewest <= 1, False
     for node in todo:
-        if node.kind == rules.WRITE and rewrite_write(node):
+        if node.kind == rules.WRITE and (not skip or node.number not in skip) and rewrite_write(node):
             rewritten += 1
-        if not large and _elements(node.shape) >= fewest:
+        shape = node.shape
+        if not unknown:
+            for length in shape:
+                if length >= graph.UNKNOWN_FLOOR:
+                    unknown = True
+                    break
+        if not large and (not skip or node.number not in skip) and _elements(shape) >= fewest:
             large = True
-    return rewritten, large
+    return rewritten, large, unknown
 
 
 class _Program:

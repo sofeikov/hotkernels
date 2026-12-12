@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterable, Protocol
 
 import numpy as np
 
-from . import graph, rules
+from . import graph, rules, sizes
 from .graph import Node, Trigger
 
 
@@ -72,6 +72,14 @@ compute_plain: Callable[[Node], bool] | None = None
 run_nodes: Callable[..., None] | None = None
 # The C core's `_needed`, or None.
 needed: Callable[[list[Node]], list[Node]] | None = None
+# Whether `compute` and `compute_pending` install the 512-byte result-placement allocator (`hotkernels_lazy_align`)
+# when NumPy's default allocator is active (issue 339). Default on Linux, where glibc's 16-byte chunk header puts
+# consecutive MiB-multiple arrays +16 bytes apart mod 1 MiB; default off on macOS, where libmalloc already aligns
+# allocations >= 4 KiB to at least 1,024 bytes (and >= 16 KiB to 16 KiB pages).
+PLACE: bool = sys.platform == "linux"
+# The C core's result-placement enter/leave pair, or None: `array.use_core` sets them.
+place_enter: Callable[[], Any] | None = None
+place_leave: Callable[[Any], None] | None = None
 
 
 @dataclass
@@ -244,23 +252,29 @@ def compute(roots: Iterable[Node], trigger: Trigger) -> None:
         started = CLOCK.enter(len(todo))
         progress = _begin(todo)
         plan: Plan | None = None
+        placed = place_enter() if PLACE and place_enter is not None else False
         try:
             plan = planner(todo) if planner is not None else None
             if graph.observer is not None and plan is not None and hasattr(plan, "snapshot"):
                 plan.snapshot(todo)
+            has_unknown = plan is not None and getattr(plan, "has_unknown", False)
+            known: dict[int, int] | None = {} if has_unknown else None
+            names: dict[str, int] | None = {} if has_unknown else None
             with _Quiet() as quiet:
+                take = _taker(plan, progress, quiet, todo, known, names)
                 if run_nodes is not None and meter is None:
                     run_nodes(todo, None if plan is None else plan.inner, None if plan is None else plan.groups, quiet,
-                              progress.numbers, _taker(plan, progress, quiet), _failer(progress), False)
+                              progress.numbers, take, _failer(progress), False)
                 while todo:
                     # pop() drops the list's reference, so an intermediate is freed as
                     # soon as its last consumer has been computed.
                     node = todo.pop()
-                    if plan is None or not _planned(plan, node, progress, quiet):
-                        _step(node, progress, quiet)
+                    take(node)
                     if quiet.found:
                         quiet.issue()
         finally:
+            if placed is not False and place_leave is not None:
+                place_leave(placed)
             _end(progress, roots, trigger, plan)
             CLOCK.leave(started)
         for root in roots:
@@ -290,6 +304,7 @@ def compute_pending(trigger: Trigger) -> None:
         progress = _begin(todo)
         node = None
         plan: Plan | None = None
+        placed = place_enter() if PLACE and place_enter is not None else False
         try:
             plan = planner(todo) if planner is not None else None
             if graph.observer is not None and plan is not None and hasattr(plan, "snapshot"):
@@ -299,40 +314,122 @@ def compute_pending(trigger: Trigger) -> None:
             # function nothing may be pending.
             skipped = [weakref.ref(node) for node in todo if node.number in plan.inner] if plan is not None else []
             node = None
+            has_unknown = plan is not None and getattr(plan, "has_unknown", False)
+            known: dict[int, int] | None = {} if has_unknown else None
+            names: dict[str, int] | None = {} if has_unknown else None
             with _Quiet() as quiet:
+                take = _pending_taker(plan, progress, quiet, todo, skipped, known, names)
                 if run_nodes is not None and meter is None:
                     run_nodes(todo, None if plan is None else plan.inner, None if plan is None else plan.groups, quiet,
-                              progress.numbers, _pending_taker(plan, progress, quiet), _failer(progress), True)
+                              progress.numbers, take, _failer(progress), True)
                 while todo:
                     node = todo.pop()
                     if not node.pending:
                         continue
-                    inherited = _inherited_failure(node)
-                    if inherited is not None:
-                        _fail(node, inherited)
-                        progress.numbers.append(node.number)
-                        progress.failed.add(node.number)
-                    elif plan is None or not _planned(plan, node, progress, quiet):
-                        _step(node, progress, quiet)
+                    take(node)
                     if quiet.found:
                         quiet.issue()
                 node = None  # The loop's last node must not be kept alive by this name while the skipped ones are looked at.
-                for reference in reversed(skipped):
-                    node = reference()
-                    if node is not None and node.pending:
+                pending_skipped = [alive for reference in skipped if (alive := reference()) is not None and alive.pending]
+                pending_skipped.sort(key=lambda item: item.number)
+                for node in pending_skipped:
+                    if node.pending:
                         _compute_one(node, quiet)
         finally:
+            if placed is not False and place_leave is not None:
+                place_leave(placed)
             _end(progress, [], trigger, plan)
             CLOCK.leave(started)
 
 
-def _taker(plan: Plan | None, progress: _Progress, quiet: _Quiet) -> Callable[[Node], None]:
-    """Build what takes one node of `compute`'s loop, for the C core's loop to call for a node it does not take.
+def _learn_lengths(old_shape: tuple[int, ...], new_shape: tuple[int, ...],
+                   known: dict[int, int], names: dict[str, int]) -> bool:
+    """Record concrete lengths learned when a node whose shape had stand-ins is computed.
+
+    Args:
+        old_shape: The node's shape before it was computed, containing at least one stand-in.
+        new_shape: The node's real concrete shape after it was computed.
+        known: Stand-in integer -> concrete length learned so far during this computation.
+        names: Mask stand-in name (such as `"k12"`) -> concrete length learned so far.
+
+    Returns:
+        True when at least one new stand-in length was learned.
+    """
+    if len(old_shape) != len(new_shape):
+        return False
+    learned = False
+    for old_len, new_len in zip(old_shape, new_shape):
+        if old_len >= graph.UNKNOWN_FLOOR and graph.is_issued(old_len) and old_len not in known:
+            known[old_len] = new_len
+            if old_len < graph.DERIVED_FLOOR:
+                names[f"{sizes.MASK_NAME}{old_len - graph.UNKNOWN_FLOOR}"] = new_len
+            learned = True
+    return learned
+
+
+def _resolve_pending(todo: list[Node], known: dict[int, int], names: dict[str, int]) -> bool:
+    """Substitute newly-known stand-in lengths into the shapes of remaining pending nodes.
+
+    Kept as its own function so its loop variable holds no reference to any node in `todo`
+    when the planner counts references afterwards (`fuse.held_among`).
+
+    Args:
+        todo: Remaining pending nodes of this computation.
+        known: Stand-in integer -> concrete length learned so far.
+        names: Mask stand-in name -> concrete length learned so far.
+
+    Returns:
+        True when at least one pending node's shape transitioned from unknown to fully known.
+    """
+    became_known = False
+    for pending in todo:
+        shape = pending.shape
+        if graph.is_known(shape):
+            continue
+        resolved = sizes.resolve_shape(shape, known, names)
+        if resolved is not None:
+            pending.shape = resolved
+            if graph.is_known(resolved):
+                became_known = True
+    return became_known
+
+
+def _after_step(node: Node, old_shape: tuple[int, ...], plan: Any, todo: list[Node],
+                known: dict[int, int], names: dict[str, int],
+                skipped: list[weakref.ref] | None = None) -> None:
+    """Resolve downstream unknown shapes and replan remaining nodes after a selection is computed.
+
+    Args:
+        node: The node that just finished computing.
+        old_shape: Its shape before it was computed.
+        plan: The active computation plan, supporting `replan(todo, record=...)`.
+        todo: Remaining pending nodes of this computation, newest first.
+        known: Stand-in integer -> concrete length learned so far.
+        names: Mask stand-in name -> concrete length learned so far.
+        skipped: In `compute_pending`, weak references to inner nodes; gains newly planned ones.
+    """
+    if graph.is_known(old_shape) or node.pending or node.failure is not None:
+        return
+    if not _learn_lengths(old_shape, node.shape, known, names):
+        return
+    if not _resolve_pending(todo, known, names):
+        return
+    added = plan.replan(todo, record=graph.observer is not None)
+    if skipped is not None and added:
+        skipped.extend(weakref.ref(pending) for pending in todo if pending.number in added)
+
+
+def _taker(plan: Plan | None, progress: _Progress, quiet: _Quiet, todo: list[Node],
+           known: dict[int, int] | None, names: dict[str, int] | None) -> Callable[[Node], None]:
+    """Build what takes one node of `compute`'s loop, for the C core's loop and Python's loop alike.
 
     Args:
         plan: The computation's plan, or None.
         progress: The computation's record.
         quiet: What the computation's calls run under.
+        todo: Remaining pending nodes of this computation, newest first.
+        known: Stand-in integer -> concrete length learned so far, or None when no shapes are unknown.
+        names: Mask stand-in name -> concrete length learned so far, or None when no shapes are unknown.
 
     Returns:
         A function of the node that does what one turn of the loop does but for the look at warnings found.
@@ -340,17 +437,26 @@ def _taker(plan: Plan | None, progress: _Progress, quiet: _Quiet) -> Callable[[N
     def take(node: Node) -> None:
         """Take one node: the plan's way if it has one, by its own call otherwise."""
         if plan is None or not _planned(plan, node, progress, quiet):
+            old_shape = node.shape if known is not None else None
             _step(node, progress, quiet)
+            if old_shape is not None and todo and plan.has_unknown:
+                _after_step(node, old_shape, plan, todo, known, names)
     return take
 
 
-def _pending_taker(plan: Plan | None, progress: _Progress, quiet: _Quiet) -> Callable[[Node], None]:
-    """Build what takes one node of `compute_pending`'s loop, for the C core's loop to call.
+def _pending_taker(plan: Plan | None, progress: _Progress, quiet: _Quiet, todo: list[Node],
+                   skipped: list[weakref.ref], known: dict[int, int] | None,
+                   names: dict[str, int] | None) -> Callable[[Node], None]:
+    """Build what takes one node of `compute_pending`'s loop, for the C core's loop and Python's loop alike.
 
     Args:
         plan: The computation's plan, or None.
         progress: The computation's record.
         quiet: What the computation's calls run under.
+        todo: Remaining pending nodes of this computation, newest first.
+        skipped: Weak references to inner nodes of this computation; gains newly planned ones.
+        known: Stand-in integer -> concrete length learned so far, or None when no shapes are unknown.
+        names: Mask stand-in name -> concrete length learned so far, or None when no shapes are unknown.
 
     Returns:
         A function of the node that does what one turn of that loop does but for the look at warnings found.
@@ -363,7 +469,10 @@ def _pending_taker(plan: Plan | None, progress: _Progress, quiet: _Quiet) -> Cal
             progress.numbers.append(node.number)
             progress.failed.add(node.number)
         elif plan is None or not _planned(plan, node, progress, quiet):
+            old_shape = node.shape if known is not None else None
             _step(node, progress, quiet)
+            if old_shape is not None and todo and plan.has_unknown:
+                _after_step(node, old_shape, plan, todo, known, names, skipped)
     return take
 
 

@@ -3117,15 +3117,21 @@ fused_reduce_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
  * plain NumPy does not pin glibc's heap top), handles arrays of any size
  * (including > 32 MiB like `hdiff`), and keeps `arr.flags.owndata == True` and
  * `arr.base is None` on every returned array. Each region gets a staggered
- * 256-byte offset inside an extra 4 KiB page to avoid 4K-aliasing stalls on
- * x86-64 while staying 256-byte aligned.
+ * 512-byte offset inside an extra 4 KiB page to avoid Intel 1 MiB store-to-load
+ * aliasing and L2-resident 256-byte stalls while staying 512-byte aligned
+ * (issue 339). On Linux, non-pooled allocations >= 64 KiB (both sub-pool
+ * 64-256 KiB arrays and cap-overflow fallbacks) use posix_memalign(512, size)
+ * so glibc's 16-byte chunk header never puts consecutive MiB-multiple arrays
+ * 16 bytes apart mod 1 MiB.
  */
 
 #define POOL_MIN_BYTES ((size_t)256U * 1024U)
+#define POOL_ALIGN_BYTES ((size_t)512U)
+#define POOL_ALIGN_MIN_BYTES ((size_t)64U * 1024U)
 #define POOL_DEFAULT_CAP_BYTES ((size_t)512U * 1024U * 1024U)
 #define POOL_STAGGER_BYTES ((size_t)4096U)
-#define POOL_STAGGER_SLOTS 16U
-#define POOL_STAGGER_STEP ((size_t)256U)
+#define POOL_STAGGER_SLOTS 8U
+#define POOL_STAGGER_STEP ((size_t)512U)
 #define POOL_SLACK_DENOM 4U
 #define POOL_MAX_BLOCKS 512U
 #define LIVE_INITIAL_CAP 256U
@@ -3293,6 +3299,24 @@ pool_madvise_hugepage(void *ptr, size_t size)
 }
 
 static void *
+pool_sys_malloc(size_t size)
+{
+#if defined(__linux__)
+    /* On Linux/glibc, align allocations >= 64 KiB to 512 bytes so consecutive
+     * MiB-multiple arrays never land +16 bytes apart mod 1 MiB (issue 339). */
+    if (size >= POOL_ALIGN_MIN_BYTES) {
+        void *ptr = NULL;
+        if (posix_memalign(&ptr, POOL_ALIGN_BYTES, size) != 0) {
+            return NULL;
+        }
+        pool_madvise_hugepage(ptr, size);
+        return ptr;
+    }
+#endif
+    return malloc(size);
+}
+
+static void *
 pool_alloc_internal(size_t size, int zeroed)
 {
     if (size < POOL_MIN_BYTES) {
@@ -3354,9 +3378,12 @@ pool_alloc_internal(size_t size, int zeroed)
      * evict LRU cached blocks to make room for the new size. */
     if (!pool_caching || mmap_size > pool_cap_bytes || pool_live_bytes > pool_cap_bytes - mmap_size) {
         pthread_mutex_unlock(&pool_lock);
-        void *fallback = zeroed ? calloc(1U, size) : malloc(size);
-        pool_madvise_hugepage(fallback, size);
-        return fallback;
+        if (zeroed) {
+            void *fallback = calloc(1U, size);
+            pool_madvise_hugepage(fallback, size);
+            return fallback;
+        }
+        return pool_sys_malloc(size);
     }
 
     pool_cached_block evicted[POOL_MAX_BLOCKS];
@@ -3406,7 +3433,7 @@ pool_malloc(void *ctx, size_t size)
 {
     (void)ctx;
     if (size < POOL_MIN_BYTES) {
-        return malloc(size);
+        return pool_sys_malloc(size);
     }
     return pool_alloc_internal(size, 0);
 }

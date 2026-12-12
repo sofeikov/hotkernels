@@ -42,7 +42,7 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 48
+CORE_VERSION = 49
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -3123,6 +3123,7 @@ def use_core(core: Any) -> None:
     _stood_in_for_elsewhere.clear()
     graph.deferred = _python_deferred
     evaluate.compute_plain = evaluate.run_nodes = evaluate.needed = None
+    evaluate.place_enter = evaluate.place_leave = None
     graph.release = None
     if _core is not None:
         at_once_below(0)
@@ -3158,6 +3159,7 @@ def use_core(core: Any) -> None:
     core.quick_slots()
     graph.deferred = core.deferred
     evaluate.compute_plain, evaluate.run_nodes, evaluate.needed = core.compute_plain, core.run_nodes, core.needed
+    evaluate.place_enter, evaluate.place_leave = core.place_enter, core.place_leave
     graph.release = core.release_pending
     core.small_reads(_compute_for_small)
     _core = core

@@ -507,3 +507,26 @@ def test_fusion_recording_keeps_no_live_node_alive(fusion_on):
         out.gather()
     assert ref() is None
     assert len(recording.graphs) == 1 and recording.graphs[0].fusion[0].status == fuse.STATUS_RAN
+
+
+def test_recording_captures_replanned_pending_mask_fused_group(fusion_on):
+    """Graph recording captures fused groups planned after a pending mask selection resolves, keeping no Node alive."""
+    rng = numpy.random.default_rng(5)
+    n = FUSION_N * 3  # Half selected (~1.5 * FUSION_N) stays well above MIN_ELEMENTS.
+    a_raw, b_raw, c_raw = rng.standard_normal(n), rng.standard_normal(n), rng.standard_normal(n)
+    with record_graphs() as recording:
+        a, b, c = lazy.asarray(a_raw) + 0.0, lazy.asarray(b_raw), lazy.asarray(c_raw)
+        m = a < 0.0
+        assert m._node.pending
+        mid = a[m] * 0.5
+        ref = weakref.ref(mid._node)
+        out = mid + b[m] * c[m]
+        del mid
+        got = out.gather()
+    want = a_raw[a_raw < 0.0] * 0.5 + b_raw[a_raw < 0.0] * c_raw[a_raw < 0.0]
+    assert got.tobytes() == want.tobytes()
+    assert ref() is None
+    assert len(recording.graphs) == 1
+    groups = recording.graphs[0].fusion
+    assert len(groups) == 1
+    assert groups[0].status == fuse.STATUS_RAN and len(groups[0].members) == 3 and groups[0].kernels
