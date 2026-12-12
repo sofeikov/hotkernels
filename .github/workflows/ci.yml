@@ -192,11 +192,6 @@ jobs:
       # copies` with each copy broken in turn. And the tests of the self-test
       # install() runs. They time nothing.
       - run: uv run --group dev pytest -n auto tests
-      # The lazy layer's tests again with its one law that is built and switched
-      # off, an intermediate read twice computed inside the expression that
-      # reads it, switched on: code nothing runs stops being right unseen. See
-      # "The seven, tried" in docs/lazy-laws-design.md.
-      - run: uv run --no-sync --group dev pytest -n auto tests/test_lazy_*.py --two-readers
 
   # Per-architecture `judge check` kernels on Linux x86-64, in parallel.
   judge-linux-kernels:

@@ -7513,9 +7513,9 @@ module_quick_slots(PyObject *module, PyObject *ignored)
 
 /* What `find_setup()` was given: the classes of fuse.py, their slots, its tables and its names. */
 static PyTypeObject *FExpression, *FTerm, *FLeaf, *FViewOf, *FWholeCall;
-enum { E_ROOT, E_TERM, E_OPERANDS, E_RESULT, E_SHAPE, E_TARGET, E_SIGNATURE, E_NODES, E_ERRSTATES, E_FIELDS };
+enum { E_ROOT, E_TERM, E_OPERANDS, E_RESULT, E_SHAPE, E_TARGET, E_SIGNATURE, E_NODES, E_ERRSTATES, E_SHARED, E_FIELDS };
 static const char *const EXPRESSION_FIELDS[E_FIELDS] = {"root", "term", "operands", "result", "shape", "target",
-                                                        "signature", "nodes", "errstates"};
+                                                        "signature", "nodes", "errstates", "shared"};
 enum { T_OP, T_OPERANDS, T_NODE, T_FIELDS };
 static const char *const TERM_FIELDS[T_FIELDS] = {"op", "operands", "node"};
 enum { LEAF_KIND, LEAF_PLACE, LEAF_FIELDS };
@@ -7534,12 +7534,13 @@ static PyObject *f_reductions;       /* `fuse.REDUCTIONS` */
 static PyObject *f_square_exponents; /* `fuse.SQUARE_EXPONENTS` */
 static PyObject *f_square, *f_where, *f_vector, *f_scalar, *f_array, *f_store, *f_mul; /* Its names, "mul" among them */
 static PyObject *f_float64, *f_boolean; /* `fuse.FLOAT64` and `fuse.BOOLEAN` */
-static PyObject *f_power, *f_pow;    /* `np.power` and `operator.pow` */
+static PyObject *f_power, *f_pow, *f_multiply; /* `np.power`, `operator.pow` and `np.multiply` */
 static PyObject *f_is_basic_index;   /* `rules.is_basic_index` */
 static long long f_exact_integer;    /* `fuse.EXACT_INTEGER` */
 static PyObject *f_whole_scalars;    /* `fuse.WHOLE_SCALARS` */
 static PyObject *f_scaled;           /* `fuse.SCALED`: `np.radians` and the others, by the constant each multiplies by */
 static Py_ssize_t f_most_depth;      /* `fuse.MOST_DEPTH` */
+static Py_ssize_t f_most_shared_paths; /* `fuse.MOST_SHARED_PATHS` */
 static Py_ssize_t f_short_row, f_slight_row; /* `fuse.SHORT_ROW`, `fuse.SLIGHT_ROW` */
 static PyObject *f_row_operations;           /* `fuse.ROW_OPERATIONS` */
 static PyObject *s_isnative;
@@ -7552,6 +7553,7 @@ typedef struct {
     int unread;       /* How often it is kept, unread, as the old contents of an array: `_Finder.unread`. */
     char held;        /* Whether something outside the computation will want its value: `_Finder.held`. */
     char inside;      /* Whether it is inside an expression found so far: `_Finder.inside`. */
+    Py_ssize_t expr;  /* Index + 1 in `found` when this node is the root of a shareable ARRAY expression; 0 otherwise. */
 } Taken;
 
 typedef struct {
@@ -7941,8 +7943,14 @@ new_viewof(PyObject *old, PyObject *steps)
 static PyObject *
 new_expression(PyObject *root, PyObject *term, PyObject *operands, PyObject *result, PyObject *shape, PyObject *target)
 {
+    PyObject *zero = PyLong_FromLong(0);
+    if (zero == NULL) {
+        Py_DECREF(term);
+        return NULL;
+    }
     PyObject *expression = FExpression->tp_alloc(FExpression, 0);
     if (expression == NULL) {
+        Py_DECREF(zero);
         Py_DECREF(term);
         return NULL;
     }
@@ -7955,15 +7963,131 @@ new_expression(PyObject *root, PyObject *term, PyObject *operands, PyObject *res
     SLOT(expression, expression_at[E_SIGNATURE]) = Py_NewRef(Py_None);
     SLOT(expression, expression_at[E_NODES]) = Py_NewRef(Py_None);
     SLOT(expression, expression_at[E_ERRSTATES]) = Py_NewRef(Py_None);
+    SLOT(expression, expression_at[E_SHARED]) = zero;
     return expression;
 }
 
-/* `fuse._signature(part)`: the shape of a tree as nested tuples. A new reference. */
+/* Open-addressing hash map keyed by object pointer, for DAG walks in `note_tree` and `share_expressions`. */
+typedef struct {
+    PyObject *key;
+    Py_ssize_t a;
+    Py_ssize_t b;
+    PyObject *obj; /* Owned reference when non-NULL; released by `termmap_free`. */
+} TermSlot;
+
+typedef struct {
+    TermSlot *slots;
+    size_t mask;
+    size_t count;
+} TermMap;
+
+static int
+termmap_init(TermMap *map, size_t initial)
+{
+    size_t size = 16;
+    while (size < initial) {
+        size *= 2;
+    }
+    map->slots = PyMem_Calloc(size, sizeof(TermSlot));
+    if (map->slots == NULL) {
+        map->mask = 0;
+        map->count = 0;
+        PyErr_NoMemory();
+        return -1;
+    }
+    map->mask = size - 1;
+    map->count = 0;
+    return 0;
+}
+
+static void
+termmap_free(TermMap *map)
+{
+    if (map->slots != NULL) {
+        for (size_t place = 0; place <= map->mask; place++) {
+            Py_XDECREF(map->slots[place].obj);
+        }
+        PyMem_Free(map->slots);
+        map->slots = NULL;
+    }
+    map->mask = 0;
+    map->count = 0;
+}
+
+static TermSlot *
+termmap_find(TermMap *map, PyObject *key)
+{
+    size_t place = (((uintptr_t)key >> 4) * (size_t)0x9E3779B97F4A7C15ULL) & map->mask;
+    while (map->slots[place].key != NULL && map->slots[place].key != key) {
+        place = (place + 1) & map->mask;
+    }
+    return &map->slots[place];
+}
+
+static int
+termmap_ensure(TermMap *map)
+{
+    if ((map->count + 1) * 2 <= map->mask + 1) {
+        return 0;
+    }
+    size_t old_size = map->mask + 1;
+    size_t new_size = old_size * 2;
+    TermSlot *grown = PyMem_Calloc(new_size, sizeof(TermSlot));
+    if (grown == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    size_t new_mask = new_size - 1;
+    for (size_t place = 0; place < old_size; place++) {
+        if (map->slots[place].key != NULL) {
+            size_t at = (((uintptr_t)map->slots[place].key >> 4) * (size_t)0x9E3779B97F4A7C15ULL) & new_mask;
+            while (grown[at].key != NULL) {
+                at = (at + 1) & new_mask;
+            }
+            grown[at] = map->slots[place];
+        }
+    }
+    PyMem_Free(map->slots);
+    map->slots = grown;
+    map->mask = new_mask;
+    return 0;
+}
+
+/* Walk an expression's tree or DAG once, building `fuse._signature(part)` while collecting each unique term's
+ * node and error state. A shared term visited again is written as `(None, first_visit_index)`. */
 static PyObject *
-signature_of(PyObject *part)
+walk_tree(PyObject *part, TermMap *seen, PyObject *nodes, PyObject *errstates)
 {
     if (Py_TYPE(part) != FTerm) {
         return PyTuple_Pack(2, SLOT(part, leaf_at[LEAF_KIND]), SLOT(part, leaf_at[LEAF_PLACE]));
+    }
+    TermSlot *slot = termmap_find(seen, part);
+    if (slot->key == part) {
+        PyObject *index = PyLong_FromSsize_t(slot->a);
+        if (index == NULL) {
+            return NULL;
+        }
+        PyObject *ref = PyTuple_Pack(2, Py_None, index);
+        Py_DECREF(index);
+        return ref;
+    }
+    if (termmap_ensure(seen) < 0) {
+        return NULL;
+    }
+    slot = termmap_find(seen, part);
+    slot->key = part;
+    slot->a = (Py_ssize_t)seen->count++;
+    PyObject *node = SLOT(part, term_at[T_NODE]);
+    if (PyList_Append(nodes, node) < 0) {
+        return NULL;
+    }
+    PyObject *settings = SLOT(node, node_at[N_ERRSTATE]);
+    int known = 0;
+    for (Py_ssize_t each = 0; !known && each < PyList_GET_SIZE(errstates); each++) {
+        known = PyList_GET_ITEM(errstates, each) == settings;
+    }
+    if (!known && PyList_Append(errstates, settings) < 0) {
+        return NULL;
     }
     PyObject *operands = SLOT(part, term_at[T_OPERANDS]);
     Py_ssize_t count = PyTuple_GET_SIZE(operands);
@@ -7973,7 +8097,7 @@ signature_of(PyObject *part)
     }
     PyTuple_SET_ITEM(written, 0, Py_NewRef(SLOT(part, term_at[T_OP])));
     for (Py_ssize_t place = 0; place < count; place++) {
-        PyObject *below = signature_of(PyTuple_GET_ITEM(operands, place));
+        PyObject *below = walk_tree(PyTuple_GET_ITEM(operands, place), seen, nodes, errstates);
         if (below == NULL) {
             Py_DECREF(written);
             return NULL;
@@ -7981,25 +8105,6 @@ signature_of(PyObject *part)
         PyTuple_SET_ITEM(written, place + 1, below);
     }
     return written;
-}
-
-/* Add the nodes of a tree's terms to a list. 0, or -1 with an error set. */
-static int
-nodes_of(PyObject *part, PyObject *nodes)
-{
-    if (Py_TYPE(part) != FTerm) {
-        return 0;
-    }
-    if (PyList_Append(nodes, SLOT(part, term_at[T_NODE])) < 0) {
-        return -1;
-    }
-    PyObject *operands = SLOT(part, term_at[T_OPERANDS]);
-    for (Py_ssize_t place = 0; place < PyTuple_GET_SIZE(operands); place++) {
-        if (nodes_of(PyTuple_GET_ITEM(operands, place), nodes) < 0) {
-            return -1;
-        }
-    }
-    return 0;
 }
 
 /* One node and its number, to sort by. */
@@ -8023,18 +8128,25 @@ static int
 note_tree(PyObject *expression)
 {
     PyObject *term = SLOT(expression, expression_at[E_TERM]);
-    PyObject *signature = signature_of(term);
-    PyObject *nodes = signature ? PyList_New(0) : NULL;
-    PyObject *errstates = NULL;
+    TermMap seen = {NULL, 0, 0};
+    PyObject *signature = NULL, *nodes = NULL, *errstates = NULL;
     Numbered *sorted = NULL;
     int done = -1;
-    if (nodes == NULL || nodes_of(term, nodes) < 0) {
+    if (termmap_init(&seen, 64) < 0) {
+        goto out;
+    }
+    nodes = PyList_New(0);
+    errstates = PyList_New(0);
+    if (nodes == NULL || errstates == NULL) {
+        goto out;
+    }
+    signature = walk_tree(term, &seen, nodes, errstates);
+    if (signature == NULL) {
         goto out;
     }
     Py_ssize_t count = PyList_GET_SIZE(nodes);
     sorted = PyMem_Malloc((size_t)(count ? count : 1) * sizeof(Numbered));
-    errstates = PyList_New(0);
-    if (sorted == NULL || errstates == NULL) {
+    if (sorted == NULL) {
         PyErr_NoMemory();
         goto out;
     }
@@ -8042,14 +8154,6 @@ note_tree(PyObject *expression)
         PyObject *node = PyList_GET_ITEM(nodes, place);
         sorted[place].node = node;
         sorted[place].number = PyLong_AsLongLong(SLOT(node, node_at[N_NUMBER]));
-        PyObject *settings = SLOT(node, node_at[N_ERRSTATE]);
-        int known = 0;
-        for (Py_ssize_t each = 0; !known && each < PyList_GET_SIZE(errstates); each++) {
-            known = PyList_GET_ITEM(errstates, each) == settings;
-        }
-        if (!known && PyList_Append(errstates, settings) < 0) {
-            goto out;
-        }
     }
     if (PyErr_Occurred()) {
         goto out;
@@ -8072,6 +8176,7 @@ note_tree(PyObject *expression)
     Py_SETREF(SLOT(expression, expression_at[E_ERRSTATES]), settings);
     done = 0;
 out:
+    termmap_free(&seen);
     PyMem_Free(sorted);
     Py_XDECREF(signature);
     Py_XDECREF(nodes);
@@ -8522,19 +8627,619 @@ worth_alone(PyObject *expression)
     return 0;
 }
 
-/* `find(todo, fewest, alone)`: `fuse.find`. Returns (the expressions, the numbers of the nodes inside them). */
+/* `fuse._paths(part, known)`: path count and depth of a tree/DAG. 0, or -1 on error. */
+static int
+paths_of(PyObject *part, TermMap *known, Py_ssize_t *out_paths, Py_ssize_t *out_depth)
+{
+    if (Py_TYPE(part) != FTerm) {
+        *out_paths = 0;
+        *out_depth = 0;
+        return 0;
+    }
+    TermSlot *slot = termmap_find(known, part);
+    if (slot->key == part) {
+        *out_paths = slot->a;
+        *out_depth = slot->b;
+        return 0;
+    }
+    PyObject *operands = SLOT(part, term_at[T_OPERANDS]);
+    Py_ssize_t count = PyTuple_GET_SIZE(operands);
+    Py_ssize_t paths = 1, depth = 0;
+    for (Py_ssize_t place = 0; place < count; place++) {
+        Py_ssize_t sub_paths = 0, sub_depth = 0;
+        if (paths_of(PyTuple_GET_ITEM(operands, place), known, &sub_paths, &sub_depth) < 0) {
+            return -1;
+        }
+        paths += sub_paths;
+        if (sub_depth > depth) {
+            depth = sub_depth;
+        }
+    }
+    depth += 1;
+    if (termmap_ensure(known) < 0) {
+        return -1;
+    }
+    slot = termmap_find(known, part);
+    slot->key = part;
+    slot->a = paths;
+    slot->b = depth;
+    known->count++;
+    *out_paths = paths;
+    *out_depth = depth;
+    return 0;
+}
+
+/* `fuse._reads(part, known, counts)`: count vector leaf reads per operand place across unique terms. 0, or -1 on error. */
+static int
+reads_of(PyObject *part, TermMap *known, Py_ssize_t *counts, Py_ssize_t n_operands)
+{
+    if (Py_TYPE(part) != FTerm) {
+        if (same_text(SLOT(part, leaf_at[LEAF_KIND]), f_vector)) {
+            Py_ssize_t place = PyLong_AsSsize_t(SLOT(part, leaf_at[LEAF_PLACE]));
+            if (place == -1 && PyErr_Occurred()) {
+                return -1;
+            }
+            if (place >= 0 && place < n_operands) {
+                counts[place]++;
+            }
+        }
+        return 0;
+    }
+    TermSlot *slot = termmap_find(known, part);
+    if (slot->key == part) {
+        return 0;
+    }
+    if (termmap_ensure(known) < 0) {
+        return -1;
+    }
+    slot = termmap_find(known, part);
+    slot->key = part;
+    known->count++;
+    PyObject *op = SLOT(part, term_at[T_OP]);
+    PyObject *operands = SLOT(part, term_at[T_OPERANDS]);
+    Py_ssize_t count = PyTuple_GET_SIZE(operands);
+    if (same_text(op, f_square) && count >= 1) {
+        PyObject *first = PyTuple_GET_ITEM(operands, 0);
+        if (Py_TYPE(first) == FLeaf) {
+            PyObject *operation, **items;
+            Py_ssize_t call_count;
+            if (call_of(SLOT(part, term_at[T_NODE]), &operation, &items, &call_count) && operation == f_multiply) {
+                Py_ssize_t place = PyLong_AsSsize_t(SLOT(first, leaf_at[LEAF_PLACE]));
+                if (place == -1 && PyErr_Occurred()) {
+                    return -1;
+                }
+                if (place >= 0 && place < n_operands) {
+                    counts[place] += 2;
+                }
+                return 0;
+            }
+        }
+    }
+    for (Py_ssize_t place = 0; place < count; place++) {
+        if (reads_of(PyTuple_GET_ITEM(operands, place), known, counts, n_operands) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* `fuse._in_one_run(operand)`: whether an expression operand is known to lie in one run of memory. */
+static int
+in_one_run_operand(PyObject *operand)
+{
+    if (Py_TYPE(operand) == Node) {
+        if (SLOT(operand, node_at[N_OPERATION]) != Py_None) {
+            return !same_text(SLOT(operand, node_at[N_KIND]), view_kind);
+        }
+        operand = SLOT(operand, node_at[N_VALUE]);
+    }
+    return Py_TYPE(operand) != Ndarray || PyArray_IS_C_CONTIGUOUS((PyArrayObject *)operand);
+}
+
+static int
+all_in_one_run(PyObject *operands)
+{
+    for (Py_ssize_t place = 0; place < PyList_GET_SIZE(operands); place++) {
+        if (!in_one_run_operand(PyList_GET_ITEM(operands, place))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* `fuse._one_operation(node)`: a single-operation `Expression`, `Miss` for None, or NULL on error. */
+static PyObject *
+one_operation(PyObject *node)
+{
+    PyObject *shape = SLOT(node, node_at[N_SHAPE]);
+    if (!same_text(SLOT(node, node_at[N_KIND]), elementwise_kind)
+        || !dtype_is(SLOT(node, node_at[N_DTYPE]), f_float64)
+        || PyTuple_GET_SIZE(shape) == 0 || !shape_known(shape)) {
+        return Miss;
+    }
+    PyObject *name, **items, *spare[2];
+    Py_ssize_t count;
+    int read = operation_of(node, &name, &items, &count, spare);
+    if (read <= 0) {
+        return read < 0 ? NULL : Miss;
+    }
+    int is_mask = PySet_Contains(f_masks, name);
+    if (is_mask < 0) {
+        return NULL;
+    }
+    if (is_mask || same_text(name, f_where)) {
+        return Miss;
+    }
+    PyObject *operands = PyList_New(0);
+    PyObject *parts = operands ? PyTuple_New(count) : NULL;
+    if (parts == NULL) {
+        Py_XDECREF(operands);
+        return NULL;
+    }
+    for (Py_ssize_t each = 0; each < count; each++) {
+        PyObject *arg = items[each];
+        PyObject *kind = leaf_kind(arg, shape);
+        if (kind == Miss) {
+            Py_DECREF(parts);
+            Py_DECREF(operands);
+            return Miss;
+        }
+        Py_ssize_t place = -1;
+        for (Py_ssize_t known = 0; known < PyList_GET_SIZE(operands); known++) {
+            if (PyList_GET_ITEM(operands, known) == arg) {
+                place = known;
+                break;
+            }
+        }
+        if (place < 0) {
+            place = PyList_GET_SIZE(operands);
+            if (PyList_Append(operands, arg) < 0) {
+                Py_DECREF(parts);
+                Py_DECREF(operands);
+                return NULL;
+            }
+        }
+        PyObject *leaf = new_leaf(kind, place);
+        if (leaf == NULL) {
+            Py_DECREF(parts);
+            Py_DECREF(operands);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(parts, each, leaf);
+    }
+    PyObject *term = NULL;
+    if (count == 2 && same_text(name, f_mul)) {
+        PyObject *first = PyTuple_GET_ITEM(parts, 0), *second = PyTuple_GET_ITEM(parts, 1);
+        if (same_text(SLOT(first, leaf_at[LEAF_KIND]), SLOT(second, leaf_at[LEAF_KIND]))
+            && PyObject_RichCompareBool(SLOT(first, leaf_at[LEAF_PLACE]), SLOT(second, leaf_at[LEAF_PLACE]), Py_EQ) == 1) {
+            PyObject *one = PyTuple_Pack(1, first);
+            Py_DECREF(parts);
+            term = one ? new_term(f_square, one, node) : NULL;
+        } else {
+            term = new_term(name, parts, node);
+        }
+    } else {
+        term = new_term(name, parts, node);
+    }
+    PyObject *expression = term ? new_expression(node, term, operands, f_array, shape, Py_None) : NULL;
+    Py_DECREF(operands);
+    return expression;
+}
+
+/* `fuse._written_again` when remapping leaf operand places by `moved[old_place]`. */
+static PyObject *
+written_again_remap(PyObject *part, const Py_ssize_t *moved, Py_ssize_t n_moved, TermMap *known)
+{
+    if (Py_TYPE(part) != FTerm) {
+        Py_ssize_t old_place = PyLong_AsSsize_t(SLOT(part, leaf_at[LEAF_PLACE]));
+        if (old_place == -1 && PyErr_Occurred()) {
+            return NULL;
+        }
+        Py_ssize_t new_place = (old_place >= 0 && old_place < n_moved) ? moved[old_place] : old_place;
+        return new_place == old_place ? Py_NewRef(part) : new_leaf(SLOT(part, leaf_at[LEAF_KIND]), new_place);
+    }
+    TermSlot *slot = termmap_find(known, part);
+    if (slot->key == part) {
+        return Py_NewRef(slot->obj);
+    }
+    PyObject *operands = SLOT(part, term_at[T_OPERANDS]);
+    Py_ssize_t count = PyTuple_GET_SIZE(operands);
+    PyObject *parts = PyTuple_New(count);
+    if (parts == NULL) {
+        return NULL;
+    }
+    int changed = 0;
+    for (Py_ssize_t place = 0; place < count; place++) {
+        PyObject *orig = PyTuple_GET_ITEM(operands, place);
+        PyObject *rewritten = written_again_remap(orig, moved, n_moved, known);
+        if (rewritten == NULL) {
+            Py_DECREF(parts);
+            return NULL;
+        }
+        if (rewritten != orig) {
+            changed = 1;
+        }
+        PyTuple_SET_ITEM(parts, place, rewritten);
+    }
+    PyObject *term;
+    if (!changed) {
+        Py_DECREF(parts);
+        term = Py_NewRef(part);
+    } else {
+        term = new_term(SLOT(part, term_at[T_OP]), parts, SLOT(part, term_at[T_NODE]));
+        if (term == NULL) {
+            return NULL;
+        }
+    }
+    if (termmap_ensure(known) < 0) {
+        Py_DECREF(term);
+        return NULL;
+    }
+    slot = termmap_find(known, part);
+    slot->key = part;
+    slot->obj = Py_NewRef(term);
+    known->count++;
+    return term;
+}
+
+/* `fuse._written_again` when substituting `replacement` at vector leaf `replace_place`. */
+static PyObject *
+written_again_replace(PyObject *part, Py_ssize_t replace_place, PyObject *replacement, TermMap *known)
+{
+    if (Py_TYPE(part) != FTerm) {
+        Py_ssize_t old_place = PyLong_AsSsize_t(SLOT(part, leaf_at[LEAF_PLACE]));
+        if (old_place == -1 && PyErr_Occurred()) {
+            return NULL;
+        }
+        if (old_place == replace_place && same_text(SLOT(part, leaf_at[LEAF_KIND]), f_vector)) {
+            return Py_NewRef(replacement);
+        }
+        return Py_NewRef(part);
+    }
+    TermSlot *slot = termmap_find(known, part);
+    if (slot->key == part) {
+        return Py_NewRef(slot->obj);
+    }
+    PyObject *operands = SLOT(part, term_at[T_OPERANDS]);
+    Py_ssize_t count = PyTuple_GET_SIZE(operands);
+    PyObject *parts = PyTuple_New(count);
+    if (parts == NULL) {
+        return NULL;
+    }
+    int changed = 0;
+    for (Py_ssize_t place = 0; place < count; place++) {
+        PyObject *orig = PyTuple_GET_ITEM(operands, place);
+        PyObject *rewritten = written_again_replace(orig, replace_place, replacement, known);
+        if (rewritten == NULL) {
+            Py_DECREF(parts);
+            return NULL;
+        }
+        if (rewritten != orig) {
+            changed = 1;
+        }
+        PyTuple_SET_ITEM(parts, place, rewritten);
+    }
+    PyObject *term;
+    if (!changed) {
+        Py_DECREF(parts);
+        term = Py_NewRef(part);
+    } else {
+        term = new_term(SLOT(part, term_at[T_OP]), parts, SLOT(part, term_at[T_NODE]));
+        if (term == NULL) {
+            return NULL;
+        }
+    }
+    if (termmap_ensure(known) < 0) {
+        Py_DECREF(term);
+        return NULL;
+    }
+    slot = termmap_find(known, part);
+    slot->key = part;
+    slot->obj = Py_NewRef(term);
+    known->count++;
+    return term;
+}
+
+/* `fuse._put_inside(reader, place, made, times)`: merged `Expression`, `Miss` if over bounds, or NULL on error. */
+static PyObject *
+put_inside_expr(PyObject *reader, Py_ssize_t place, PyObject *made, Py_ssize_t times)
+{
+    TermMap known = {NULL, 0, 0}, at = {NULL, 0, 0}, known_made = {NULL, 0, 0}, known_reader = {NULL, 0, 0};
+    Py_ssize_t *moved = NULL;
+    PyObject *operands = NULL, *made_term = NULL, *merged_term = NULL, *result = NULL;
+    Py_ssize_t outer_paths = 0, outer_depth = 0, inner_paths = 0, inner_depth = 0;
+    if (termmap_init(&known, 64) < 0
+        || paths_of(SLOT(reader, expression_at[E_TERM]), &known, &outer_paths, &outer_depth) < 0
+        || paths_of(SLOT(made, expression_at[E_TERM]), &known, &inner_paths, &inner_depth) < 0) {
+        goto out;
+    }
+    if (outer_paths + times * inner_paths > f_most_shared_paths || outer_depth + inner_depth > f_most_depth) {
+        result = Miss;
+        goto out;
+    }
+    PyObject *reader_ops = SLOT(reader, expression_at[E_OPERANDS]);
+    PyObject *made_ops = SLOT(made, expression_at[E_OPERANDS]);
+    Py_ssize_t n_reader = PyList_GET_SIZE(reader_ops), n_made = PyList_GET_SIZE(made_ops);
+    operands = PyList_New(n_reader);
+    if (operands == NULL || termmap_init(&at, (size_t)(n_reader + n_made) * 2 + 16) < 0) {
+        goto out;
+    }
+    for (Py_ssize_t index = 0; index < n_reader; index++) {
+        PyObject *operand = PyList_GET_ITEM(reader_ops, index);
+        PyList_SET_ITEM(operands, index, Py_NewRef(operand));
+        if (termmap_ensure(&at) < 0) {
+            goto out;
+        }
+        TermSlot *slot = termmap_find(&at, operand);
+        if (slot->key == NULL) {
+            slot->key = operand;
+            at.count++;
+        }
+        slot->a = index; /* Overwrite so the last index wins, matching Python dict comprehension. */
+    }
+    moved = PyMem_Malloc((size_t)(n_made ? n_made : 1) * sizeof(Py_ssize_t));
+    if (moved == NULL) {
+        PyErr_NoMemory();
+        goto out;
+    }
+    for (Py_ssize_t index = 0; index < n_made; index++) {
+        PyObject *operand = PyList_GET_ITEM(made_ops, index);
+        TermSlot *slot = termmap_find(&at, operand);
+        Py_ssize_t next;
+        if (slot->key == operand) {
+            next = slot->a;
+        } else {
+            next = PyList_GET_SIZE(operands);
+            if (PyList_Append(operands, operand) < 0 || termmap_ensure(&at) < 0) {
+                goto out;
+            }
+            slot = termmap_find(&at, operand);
+            slot->key = operand;
+            slot->a = next;
+            at.count++;
+        }
+        moved[index] = next;
+    }
+    if (termmap_init(&known_made, 32) < 0 || termmap_init(&known_reader, 64) < 0) {
+        goto out;
+    }
+    made_term = written_again_remap(SLOT(made, expression_at[E_TERM]), moved, n_made, &known_made);
+    if (made_term == NULL) {
+        goto out;
+    }
+    merged_term = written_again_replace(SLOT(reader, expression_at[E_TERM]), place, made_term, &known_reader);
+    if (merged_term == NULL) {
+        goto out;
+    }
+    Py_ssize_t reader_shared = PyLong_AsSsize_t(SLOT(reader, expression_at[E_SHARED]));
+    Py_ssize_t made_shared = PyLong_AsSsize_t(SLOT(made, expression_at[E_SHARED]));
+    if (PyErr_Occurred()) {
+        goto out;
+    }
+    PyObject *total_shared = PyLong_FromSsize_t(reader_shared + made_shared + 1);
+    if (total_shared == NULL) {
+        goto out;
+    }
+    result = new_expression(SLOT(reader, expression_at[E_ROOT]), merged_term, operands,
+                            SLOT(reader, expression_at[E_RESULT]), SLOT(reader, expression_at[E_SHAPE]),
+                            SLOT(reader, expression_at[E_TARGET]));
+    merged_term = NULL; /* Stolen by `new_expression`, or freed by it on failure. */
+    if (result == NULL) {
+        Py_DECREF(total_shared);
+        goto out;
+    }
+    Py_SETREF(SLOT(result, expression_at[E_SHARED]), total_shared);
+out:
+    termmap_free(&known);
+    termmap_free(&at);
+    termmap_free(&known_made);
+    termmap_free(&known_reader);
+    PyMem_Free(moved);
+    Py_XDECREF(operands);
+    Py_XDECREF(made_term);
+    Py_XDECREF(merged_term);
+    return result;
+}
+
+/* `fuse._share`: merge each intermediate read more than once by a single expression inside that expression.
+ * Updates `found` in place and records merged roots in `finder->journal`. 0, or -1 on error. */
+static int
+share_expressions(Finder *finder, PyObject *found, int in_one_run)
+{
+    Py_ssize_t n_found = PyList_GET_SIZE(found);
+    if (n_found == 0) {
+        return 0;
+    }
+    PyObject **slots = PyMem_Calloc((size_t)n_found, sizeof(PyObject *));
+    signed char *one_run_ok = PyMem_Malloc((size_t)n_found);
+    TermMap ones = {NULL, 0, 0};
+    Py_ssize_t *counts = NULL;
+    PyObject *old_operands = NULL;
+    int done = -1;
+    if (slots == NULL || one_run_ok == NULL) {
+        PyErr_NoMemory();
+        goto out;
+    }
+    if (termmap_init(&ones, 32) < 0) {
+        goto out;
+    }
+    for (Py_ssize_t index = 0; index < n_found; index++) {
+        PyObject *expr = PyList_GET_ITEM(found, index);
+        slots[index] = Py_NewRef(expr);
+        one_run_ok[index] = -1;
+        if (same_text(SLOT(expr, expression_at[E_RESULT]), f_array)) {
+            Taken *taken = taken_of(finder, SLOT(expr, expression_at[E_ROOT]));
+            if (taken != NULL && taken->uses >= 2 && !taken->held) {
+                taken->expr = index + 1;
+            }
+        }
+    }
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (Py_ssize_t index = 0; index < n_found; index++) {
+            PyObject *reader = slots[index];
+            if (reader == NULL) {
+                continue;
+            }
+            PyObject *res_kind = SLOT(reader, expression_at[E_RESULT]);
+            if (!same_text(res_kind, f_array) && !same_text(res_kind, f_store)) {
+                continue;
+            }
+            if (in_one_run) {
+                if (one_run_ok[index] == -1) {
+                    one_run_ok[index] = (signed char)all_in_one_run(SLOT(reader, expression_at[E_OPERANDS]));
+                }
+                if (!one_run_ok[index]) {
+                    continue;
+                }
+            }
+            Py_XSETREF(old_operands, Py_NewRef(SLOT(reader, expression_at[E_OPERANDS])));
+            Py_ssize_t old_count = PyList_GET_SIZE(old_operands);
+            PyMem_Free(counts);
+            counts = NULL;
+            Py_ssize_t counts_len = 0;
+            for (Py_ssize_t place = 0; place < old_count; place++) {
+                PyObject *operand = PyList_GET_ITEM(old_operands, place);
+                if (Py_TYPE(operand) != Node) {
+                    continue;
+                }
+                Taken *taken = taken_of(finder, operand);
+                if (taken == NULL || taken->uses < 2 || taken->held) {
+                    continue;
+                }
+                PyObject *op_shape = SLOT(operand, node_at[N_SHAPE]);
+                PyObject *rd_shape = SLOT(reader, expression_at[E_SHAPE]);
+                if (op_shape != rd_shape) {
+                    int same = PyObject_RichCompareBool(op_shape, rd_shape, Py_EQ);
+                    if (same < 0) {
+                        goto out;
+                    }
+                    if (!same) {
+                        continue;
+                    }
+                }
+                Py_ssize_t at = taken->expr - 1;
+                PyObject *made = NULL;
+                if (at >= 0) {
+                    made = slots[at];
+                } else if (SLOT(operand, node_at[N_OPERATION]) != Py_None) {
+                    TermSlot *cached = termmap_find(&ones, operand);
+                    if (cached->key != operand) {
+                        PyObject *built = one_operation(operand);
+                        if (built == NULL) {
+                            goto out;
+                        }
+                        if (termmap_ensure(&ones) < 0) {
+                            if (built != Miss) {
+                                Py_DECREF(built);
+                            }
+                            goto out;
+                        }
+                        cached = termmap_find(&ones, operand);
+                        cached->key = operand;
+                        cached->obj = built == Miss ? Py_NewRef(Miss) : built;
+                        ones.count++;
+                    }
+                    if (cached->obj != Miss) {
+                        made = cached->obj;
+                    }
+                }
+                if (made == NULL || made == reader) {
+                    continue;
+                }
+                if (counts == NULL) {
+                    counts_len = PyList_GET_SIZE(SLOT(reader, expression_at[E_OPERANDS]));
+                    counts = PyMem_Calloc((size_t)(counts_len ? counts_len : 1), sizeof(Py_ssize_t));
+                    if (counts == NULL) {
+                        PyErr_NoMemory();
+                        goto out;
+                    }
+                    TermMap read_seen = {NULL, 0, 0};
+                    if (termmap_init(&read_seen, 64) < 0
+                        || reads_of(SLOT(reader, expression_at[E_TERM]), &read_seen, counts, counts_len) < 0) {
+                        termmap_free(&read_seen);
+                        goto out;
+                    }
+                    termmap_free(&read_seen);
+                }
+                if (place >= counts_len || counts[place] != taken->uses) {
+                    continue;
+                }
+                if (in_one_run) {
+                    if (at >= 0) {
+                        if (one_run_ok[at] == -1) {
+                            one_run_ok[at] = (signed char)all_in_one_run(SLOT(made, expression_at[E_OPERANDS]));
+                        }
+                        if (!one_run_ok[at]) {
+                            continue;
+                        }
+                    } else if (!all_in_one_run(SLOT(made, expression_at[E_OPERANDS]))) {
+                        continue;
+                    }
+                }
+                PyObject *merged = put_inside_expr(reader, place, made, counts[place]);
+                if (merged == NULL) {
+                    goto out;
+                }
+                if (merged == Miss) {
+                    continue;
+                }
+                PyMem_Free(counts);
+                counts = NULL;
+                Py_SETREF(slots[index], merged);
+                if (at >= 0) {
+                    Py_CLEAR(slots[at]);
+                }
+                if (!taken->inside && put_inside(finder, taken) < 0) {
+                    goto out;
+                }
+                reader = merged;
+                changed = 1;
+            }
+            PyMem_Free(counts);
+            counts = NULL;
+            Py_CLEAR(old_operands);
+        }
+    }
+    if (PyList_SetSlice(found, 0, n_found, NULL) < 0) {
+        goto out;
+    }
+    for (Py_ssize_t index = 0; index < n_found; index++) {
+        if (slots[index] != NULL && PyList_Append(found, slots[index]) < 0) {
+            goto out;
+        }
+    }
+    done = 0;
+out:
+    PyMem_Free(counts);
+    Py_XDECREF(old_operands);
+    termmap_free(&ones);
+    if (slots != NULL) {
+        for (Py_ssize_t index = 0; index < n_found; index++) {
+            Py_XDECREF(slots[index]);
+        }
+        PyMem_Free(slots);
+    }
+    PyMem_Free(one_run_ok);
+    return done;
+}
+
+/* `find(todo, fewest, alone[, share, in_one_run])`: `fuse.find`. Returns (the expressions, the numbers of the nodes inside them). */
 static PyObject *
 module_find(PyObject *module, PyObject *const *args, Py_ssize_t count)
 {
-    if (count != 3 || !PyList_CheckExact(args[0]) || FExpression == NULL) {
-        PyErr_SetString(PyExc_TypeError, "find(todo, fewest, alone) takes a list of nodes, after find_setup()");
+    if ((count != 3 && count != 5) || !PyList_CheckExact(args[0]) || FExpression == NULL) {
+        PyErr_SetString(PyExc_TypeError, "find(todo, fewest, alone[, share, in_one_run]) takes a list of nodes, after find_setup()");
         return NULL;
     }
     PyObject *todo = args[0];
     Py_ssize_t nodes = PyList_GET_SIZE(todo);
     Finder finder = {NULL, 0, PyLong_AsSsize_t(args[1]), NULL, 0, 0, 0};
     int alone = PyObject_IsTrue(args[2]);
-    if (alone < 0 || (finder.fewest == -1 && PyErr_Occurred())) {
+    int share = count == 5 ? PyObject_IsTrue(args[3]) : 0;
+    int in_one_run = count == 5 ? PyObject_IsTrue(args[4]) : 1;
+    if (alone < 0 || share < 0 || in_one_run < 0 || (finder.fewest == -1 && PyErr_Occurred())) {
         return NULL;
     }
     size_t size = 16;
@@ -8580,10 +9285,14 @@ module_find(PyObject *module, PyObject *const *args, Py_ssize_t count)
     }
     /* `fuse.held_among`: a reference that the computation's nodes and the list do not account for. Nothing here
      * holds one of its own. */
+    int any_shared = 0;
     for (size_t place = 0; place < size; place++) {
         Taken *taken = &finder.table[place];
         if (taken->node != NULL) {
             taken->held = Py_REFCNT(taken->node) - 1 > (Py_ssize_t)taken->uses + taken->unread;
+            if (taken->uses >= 2 && !taken->held) {
+                any_shared = 1;
+            }
         }
     }
     found = PyList_New(0);
@@ -8604,7 +9313,7 @@ module_find(PyObject *module, PyObject *const *args, Py_ssize_t count)
         if (expression != Miss) {
             kept = alone || count_terms(SLOT(expression, expression_at[E_TERM])) > 1
                 || same_text(SLOT(expression, expression_at[E_RESULT]), f_store) || worth_alone(expression);
-            if (kept && (note_tree(expression) < 0 || PyList_Append(found, expression) < 0)) {
+            if (kept && PyList_Append(found, expression) < 0) {
                 Py_DECREF(expression);
                 goto done;
             }
@@ -8612,6 +9321,14 @@ module_find(PyObject *module, PyObject *const *args, Py_ssize_t count)
         }
         if (!kept) {
             give_up(&finder, mark);
+        }
+    }
+    if (share && any_shared && share_expressions(&finder, found, in_one_run) < 0) {
+        goto done;
+    }
+    for (Py_ssize_t place = 0; place < PyList_GET_SIZE(found); place++) {
+        if (note_tree(PyList_GET_ITEM(found, place)) < 0) {
+            goto done;
         }
     }
     inside = PySet_New(NULL);
@@ -8659,7 +9376,8 @@ module_find_setup(PyObject *module, PyObject *args, PyObject *given)
         || take(given, "vector", &PyUnicode_Type, &f_vector) || take(given, "scalar", &PyUnicode_Type, &f_scalar)
         || take(given, "array", &PyUnicode_Type, &f_array) || take(given, "store", &PyUnicode_Type, &f_store)
         || take(given, "mul", &PyUnicode_Type, &f_mul) || take(given, "float64", NULL, &f_float64)
-        || take(given, "boolean", NULL, &f_boolean) || take(given, "power", NULL, &f_power) || take(given, "pow", NULL, &f_pow)
+        || take(given, "boolean", NULL, &f_boolean) || take(given, "power", NULL, &f_power)
+        || take(given, "pow", NULL, &f_pow) || take(given, "multiply", NULL, &f_multiply)
         || take(given, "is_basic_index", NULL, &f_is_basic_index)
         || take(given, "whole_scalars", &PyFrozenSet_Type, &f_whole_scalars)
         || take(given, "scaled", &PyDict_Type, &f_scaled)) {
@@ -8671,13 +9389,15 @@ module_find_setup(PyObject *module, PyObject *args, PyObject *given)
         return NULL;
     }
     PyObject *exact = PyDict_GetItemString(given, "exact_integer"), *depth = PyDict_GetItemString(given, "most_depth");
+    PyObject *shared_paths = PyDict_GetItemString(given, "most_shared_paths");
     PyObject *short_row = PyDict_GetItemString(given, "short_row"), *slight_row = PyDict_GetItemString(given, "slight_row");
-    if (exact == NULL || depth == NULL || short_row == NULL || slight_row == NULL) {
-        PyErr_SetString(PyExc_KeyError, "find_setup() was not given 'exact_integer', 'most_depth', 'short_row' and 'slight_row'");
+    if (exact == NULL || depth == NULL || shared_paths == NULL || short_row == NULL || slight_row == NULL) {
+        PyErr_SetString(PyExc_KeyError, "find_setup() was not given 'exact_integer', 'most_depth', 'most_shared_paths', 'short_row' and 'slight_row'");
         return NULL;
     }
     f_exact_integer = PyLong_AsLongLong(exact);
     f_most_depth = PyLong_AsSsize_t(depth);
+    f_most_shared_paths = PyLong_AsSsize_t(shared_paths);
     f_short_row = PyLong_AsSsize_t(short_row);
     f_slight_row = PyLong_AsSsize_t(slight_row);
     PyObject *row_operations = PyDict_GetItemString(given, "row_operations");

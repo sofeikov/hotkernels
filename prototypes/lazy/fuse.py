@@ -284,6 +284,8 @@ class Expression:
     signature: tuple | None = None
     nodes: list | None = None
     errstates: tuple | None = None
+    # How many intermediates read more than once were put inside this expression (`_share`).
+    shared: int = 0
 
     @property
     def elements(self) -> int:
@@ -866,9 +868,9 @@ def _reading_core() -> Any:
                         operations=OPERATIONS, in_place=IN_PLACE, arithmetic=ARITHMETIC, unary=UNARY, masks=MASKS,
                         reductions=REDUCTIONS, square_exponents=SQUARE_EXPONENTS, square=Op.SQ, where=Op.WHERE,
                         vector=LeafKind.VECTOR, scalar=LeafKind.SCALAR, array=Result.ARRAY, store=Result.STORE, mul=Op.MUL,
-                        float64=FLOAT64, boolean=BOOLEAN, power=np.power, pow=operator.pow,
+                        float64=FLOAT64, boolean=BOOLEAN, power=np.power, pow=operator.pow, multiply=np.multiply,
                         is_basic_index=rules.is_basic_index, exact_integer=EXACT_INTEGER, most_depth=MOST_DEPTH,
-                        whole_scalars=WHOLE_SCALARS, scaled=SCALED,
+                        most_shared_paths=MOST_SHARED_PATHS, whole_scalars=WHOLE_SCALARS, scaled=SCALED,
                         short_row=SHORT_ROW, slight_row=SLIGHT_ROW,
                         row_operations=ROW_OPERATIONS)
         _told_core = core
@@ -941,7 +943,8 @@ def worth_alone(expression: Expression) -> bool:
     return False
 
 
-def find(todo: list[Node], fewest: int = 1, alone: bool = False) -> tuple[list[Expression], set[int]]:
+def find(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = False,
+         in_one_run: bool = True) -> tuple[list[Expression], set[int]]:
     """Read the expressions off the nodes one computation is about to take.
 
     Args:
@@ -952,6 +955,10 @@ def find(todo: list[Node], fewest: int = 1, alone: bool = False) -> tuple[list[E
         alone: Whether one operation by itself counts as an expression whatever its shape. Not for a
             computation, where NumPy's own call is the way to make one operation unless it would make it a
             row of a few elements at a time (`worth_alone`); it does for the oracle of a kernel of one operation.
+        share: Whether an intermediate read more than once, all of its readers in one expression and held by
+            nothing else, is put inside that expression (`_share`).
+        in_one_run: When `share` is True, whether sharing is limited to expressions whose operands are all known
+            to lie in one run of memory.
 
     Returns:
         (the expressions of two operations or more, with those of one
@@ -961,7 +968,7 @@ def find(todo: list[Node], fewest: int = 1, alone: bool = False) -> tuple[list[E
     """
     core = _reading_core()
     if core is not None:
-        return core.find(todo, fewest, alone)
+        return core.find(todo, fewest, alone, share, in_one_run)
     finder = _Finder(todo, fewest)
     found = []
     for node in todo:
@@ -974,6 +981,10 @@ def find(todo: list[Node], fewest: int = 1, alone: bool = False) -> tuple[list[E
             found.append(expression)
         else:
             finder.give_up(mark)
+    if share:
+        shared = {number: count for number, count in finder.uses.items() if count >= 2 and number not in finder.held}
+        if shared:
+            found = _share(found, shared, in_one_run, finder.inside)
     return found, finder.inside
 
 
@@ -3325,21 +3336,20 @@ def _plan_nodes(todo: list[Node], dry_run: bool = False) -> Plan | None:
         STATS.whole_writes += rewritten
     if not large:
         return None
-    shared = _read_more_than_once(todo) if SHARE else None
+    # Before the expressions are read: a product a sum along rows adds is computed with the sum, not by itself.
     row_sums = _short_row_sums(todo)
-    expressions, _ = find(todo, MIN_ELEMENTS)
-    several: set[int] = set()
-    if shared:
-        expressions, several = _share(expressions, shared)
+    expressions, _ = find(todo, MIN_ELEMENTS, share=SHARE, in_one_run=SHARE_IN_ONE_RUN)
     planned = Plan()
     for total, product, stack, columns in row_sums:
         _plan_row_sum(total, product, stack, columns, planned)
     for expression in expressions:
+        if not dry_run:
+            STATS.shared += expression.shared
         if expression.root.number in planned.inner:
             continue  # A product a sum along rows makes.
         if not dry_run:
             STATS.expressions += 1
-        _plan_expression(expression, planned, expression.root.number in several, dry_run=dry_run)
+        _plan_expression(expression, planned, bool(expression.shared), dry_run=dry_run)
     return planned if planned.groups or planned.inner or planned.unfused_hints else None
 
 
@@ -3408,35 +3418,13 @@ def fusible_info() -> tuple[int, frozenset[str], frozenset[str]]:
 # `stack-fold` of `laws.py`.
 STACKED = True
 # Whether an intermediate that is read more than once, all of its readers inside one expression, is computed inside
-# that expression: the law `two-readers` of `laws.py`, which is built and not applied. Off: on the M1 Pro it was
-# slower on every program it applied to (docs/lazy-laws-design.md, "The seven, tried"). The tests turn it on
-# (`pytest --two-readers`), so that it stays right while it is off.
-SHARE = False
+# that expression: the law `two-readers` of `laws.py`. Applied in C inside `_core.find` (and mirrored in Python
+# `find`), cutting 121 MB of temporaries on `veros_eos` for a 1.02x speedup on Apple Silicon and 1.15x on x86-64,
+# with no planning overhead on computations that have no shared intermediates (docs/lazy-laws-design.md, issue 389).
+SHARE = True
 # Whether that is done only where everything the two expressions read is known to lie in one run of memory. A
 # program on slices is walked a row at a time or gathered, and a longer program made every such walk longer.
 SHARE_IN_ONE_RUN = True
-
-
-def _read_more_than_once(todo: list[Node]) -> dict[int, int]:
-    """Find the nodes of a computation that its nodes read more than once and nothing else will want.
-
-    A function of its own, called before anything else of a plan refers to a node: references are counted
-    (`held_among`).
-
-    Args:
-        todo: The pending nodes about to be computed. The caller's one list of them.
-
-    Returns:
-        Node number -> how many operands of the computation's nodes it is, for each that is read twice or more
-        and that neither the program nor a node outside the computation holds.
-    """
-    unread: dict[int, int] = {}
-    uses = count_uses(todo, unread)
-    twice = {number: count for number, count in uses.items() if count >= 2}
-    if not twice:
-        return twice
-    held = held_among(todo, uses, unread)
-    return {number: count for number, count in twice.items() if number not in held}
 
 
 def _paths(part: Term | Leaf, known: dict[int, tuple[int, int]]) -> tuple[int, int]:
@@ -3589,10 +3577,12 @@ def _put_inside(reader: Expression, place: int, made: Expression, times: int) ->
             operands.append(operand)
         moved[index] = new
     term = _written_again(reader.term, {place: _written_again(made.term, moved, {})}, {})
-    return Expression(reader.root, term, operands, reader.result, reader.shape, reader.target)
+    return Expression(reader.root, term, operands, reader.result, reader.shape, reader.target,
+                      shared=reader.shared + made.shared + 1)
 
 
-def _share(expressions: list[Expression], shared: dict[int, int]) -> tuple[list[Expression], set[int]]:
+def _share(expressions: list[Expression], shared: dict[int, int], in_one_run: bool = True,
+           inside: set[int] | None = None) -> list[Expression]:
     """Put each intermediate that one expression alone reads, more than once, inside that expression.
 
     The readers of expressions make an operand of anything read twice, since a tree has one reader for each
@@ -3606,30 +3596,46 @@ def _share(expressions: list[Expression], shared: dict[int, int]) -> tuple[list[
     program with two results, which there is none of, and is left an array.
 
     Args:
-        expressions: The expressions of one computation, as `find` gave them.
+        expressions: The expressions of one computation, as `_Finder` gave them.
         shared: Node number -> how often the computation's nodes read it, for the nodes read twice or more
-            that nothing else holds (`_read_more_than_once`).
+            that nothing else holds.
+        in_one_run: Whether to merge only when every operand of both expressions is known to lie in one run.
+        inside: When given, gains the node number of each intermediate put inside another expression.
 
     Returns:
-        (the expressions, fewer where one was put inside another; the numbers of the roots of those that have
-        another inside them).
+        The expressions, fewer where one was put inside another; each merged expression records how many
+        intermediates were put inside it in `Expression.shared`.
     """
     found: list[Expression | None] = list(expressions)
-    several: set[int] = set()
     by_root = {expression.root.number: place for place, expression in enumerate(expressions)
                if expression.result == Result.ARRAY and expression.root.number in shared}
+    ones: dict[int, Expression | None] = {}
+    one_run_ok: dict[int, bool] = {}
     changed = True
     while changed:
         changed = False
         for index, reader in enumerate(found):
             if reader is None or reader.result not in (Result.ARRAY, Result.STORE):
                 continue
+            if in_one_run:
+                ok = one_run_ok.get(index)
+                if ok is None:
+                    ok = one_run_ok[index] = all(map(_in_one_run, reader.operands))
+                if not ok:
+                    continue
             counts: dict[int, int] | None = None
             for place, operand in enumerate(reader.operands):
                 if type(operand) is not Node or operand.number not in shared or operand.shape != reader.shape:
                     continue
                 at = by_root.get(operand.number)
-                made = found[at] if at is not None else _one_operation(operand) if operand.operation is not None else None
+                if at is not None:
+                    made = found[at]
+                elif operand.operation is not None:
+                    if operand.number not in ones:
+                        ones[operand.number] = _one_operation(operand)
+                    made = ones[operand.number]
+                else:
+                    made = None
                 if made is None or made is reader:
                     continue
                 if counts is None:
@@ -3637,8 +3643,15 @@ def _share(expressions: list[Expression], shared: dict[int, int]) -> tuple[list[
                     _reads(reader.term, set(), counts)
                 if counts.get(place) != shared[operand.number]:
                     continue  # Something else reads it too: it has to be an array.
-                if SHARE_IN_ONE_RUN and not (all(map(_in_one_run, reader.operands)) and all(map(_in_one_run, made.operands))):
-                    continue
+                if in_one_run:
+                    if at is not None:
+                        made_ok = one_run_ok.get(at)
+                        if made_ok is None:
+                            made_ok = one_run_ok[at] = all(map(_in_one_run, made.operands))
+                        if not made_ok:
+                            continue
+                    elif not all(map(_in_one_run, made.operands)):
+                        continue
                 merged = _put_inside(reader, place, made, counts[place])
                 if merged is None:
                     continue
@@ -3646,10 +3659,10 @@ def _share(expressions: list[Expression], shared: dict[int, int]) -> tuple[list[
                 found[index] = merged
                 if at is not None:
                     found[at] = None
+                if inside is not None:
+                    inside.add(made.root.number)
                 reader, changed = merged, True
-                several.add(reader.root.number)
-                STATS.shared += 1
-    return [expression for expression in found if expression is not None], several
+    return [expression for expression in found if expression is not None]
 
 
 def _rewrite_writes(todo: list[Node], fewest: int) -> tuple[int, bool]:
@@ -3814,20 +3827,30 @@ class _Program:
         return tuple(resolved)
 
 
-def _signature(part: Term | Leaf) -> tuple:
+def _signature(part: Term | Leaf, seen: dict[int, int] | None = None) -> tuple:
     """Write down the shape of a tree, with which of the expression's operands each leaf reads.
 
     Args:
         part: An expression's tree, or part of it.
+        seen: The terms visited so far, by `id`, -> their order of first visit; grows. A term under two
+            others (`_share`) is written in full once and as `(None, place)` at each later visit, so the
+            signature stays linear in unique terms and distinguishes shared subtrees from identical
+            unshared ones.
 
     Returns:
         Nested tuples that are equal for two trees exactly when they have
-        the same operations on the same pattern of operands: everything a
-        tiling and its program depend on, and nothing of the values.
+        the same operations on the same pattern of operands and sharing:
+        everything a tiling and its program depend on, and nothing of the values.
     """
     if type(part) is Leaf:
         return (part.kind, part.place)
-    return (part.op, *[_signature(operand) for operand in part.operands])
+    if seen is None:
+        seen = {}
+    found = seen.get(id(part))
+    if found is not None:
+        return (None, found)
+    seen[id(part)] = len(seen)
+    return (part.op, *[_signature(operand, seen) for operand in part.operands])
 
 
 def _remember(key: tuple, expression: Expression, steps: tuple, arrays: int, names: tuple[str, ...],
@@ -4034,7 +4057,8 @@ def _plan_expression(expression: Expression, planned: Plan, several: bool = Fals
     if group is None or not group.steps or group.result in REDUCTIONS or not expression.shape or expression.shape[-1] >= ROW_VALUES_BELOW:
         return
     top = expression.term
-    whole = count_operations(top) - (0 if expression.result == Result.STORE else 1)
+    whole = (len(expression.nodes) if expression.nodes is not None else count_operations(top)) - (
+        0 if expression.result == Result.STORE else 1)
     if len(group.members) != whole:
         return  # Not one program for the whole expression.
     values = tuple(index for index, operand in enumerate(expression.operands)
