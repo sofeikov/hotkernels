@@ -25,7 +25,9 @@ from typing import Callable, Iterator
 import numpy as np
 
 from . import bench as B
+from . import cores
 from . import placement as P
+from . import rounds as R
 from .build import ARCH, ARM64, ROOT, UNPROBED_C_FLAGS, X86_64, BuildError, _header, c_stack_issues
 from .cases import (DIRTY_ALL, DIRTY_AT, DIRTY_BYTES, DIRTY_CLASSES, DIRTY_MAX_BYTE, DIRTY_MIN_BYTE, DIRTY_SOME,
                     DRAWN_SET_COUNT, EDGE_STEPS, EXACT_SUM, FRESH_LARGE_MAX_N, LARGE_MIN_N, LARGE_TURNS,
@@ -1575,6 +1577,96 @@ def _run_steps(steps: list[Callable[[], list[Outcome]]]) -> list[Outcome]:
     return [outcome for step in steps for outcome in step()]
 
 
+# Parameters for the selftest check of multi-process rounds with a NumPy contender.
+_ROUNDS_TEST_SIZE = 64
+_ROUNDS_TEST_COUNT = 2
+_ROUNDS_TEST_SAMPLES = 4
+_ROUNDS_TEST_MIN_SAMPLES = 2
+_ROUNDS_TEST_NUMPY = "numpy"
+# Synthetic load averages used to check macOS/Linux busy-load warnings.
+_QUIET_LOAD_TEST = 0.5
+# Synthetic per-round speedups used to check `analyse_rounds` arithmetic.
+_SYNTHETIC_SPEEDUPS = (2.0, 2.0, 2.0)
+_SYNTHETIC_BASE_NS = 100.0
+_SYNTHETIC_ROUND_SAMPLES = 5
+
+
+def _load_and_rounds_outcomes() -> Iterator[Outcome]:
+    """Check load-average warnings and multi-round analysis without building a kernel.
+
+    Yields:
+        Outcomes verifying `cores.throttle_warnings` checks load on macOS too
+        (`core=None`), and `bench.analyse_rounds` pools synthetic rounds cleanly.
+    """
+    quiet = cores.throttle_warnings(None, load=_QUIET_LOAD_TEST)
+    busy = cores.throttle_warnings(None, load=cores._BUSY_LOAD)
+    load_ok = (not quiet) and len(busy) == 1 and "load average" in busy[0]
+    yield Outcome("load warnings (any platform)", load_ok,
+                  "warns at or above _BUSY_LOAD even without core pinning" if load_ok
+                  else f"quiet={quiet!r}, busy={busy!r}")
+
+    synthetic = [
+        {B.DEFAULT_DISTRIBUTION: {_ROUNDS_TEST_SIZE: {
+            KERNEL: np.full(_SYNTHETIC_ROUND_SAMPLES, _SYNTHETIC_BASE_NS / speedup),
+            NAIVE: np.full(_SYNTHETIC_ROUND_SAMPLES, _SYNTHETIC_BASE_NS),
+            _ROUNDS_TEST_NUMPY: np.full(_SYNTHETIC_ROUND_SAMPLES, _SYNTHETIC_BASE_NS * 2.0),
+        }}}
+        for speedup in _SYNTHETIC_SPEEDUPS
+    ]
+    report = B.analyse_rounds(synthetic, KERNEL, [NAIVE, _ROUNDS_TEST_NUMPY])
+    row = report["distributions"][B.DEFAULT_DISTRIBUTION]["sizes"][0]
+    expected_samples = len(_SYNTHETIC_SPEEDUPS) * _SYNTHETIC_ROUND_SAMPLES
+    stats_ok = (
+        row["samples"] == expected_samples
+        and abs(row["vs_naive"]["speedup"] - 2.0) < 1e-9
+        and abs(row["vs_numpy"]["speedup"] - 4.0) < 1e-9
+        and abs(report["overall"]["vs_naive"]["speedup"] - 2.0) < 1e-9
+    )
+    yield Outcome("analyse_rounds (multiple baselines)", stats_ok,
+                  f"pooled {len(_SYNTHETIC_SPEEDUPS)} rounds ({expected_samples} samples) for naive and NumPy"
+                  if stats_ok else f"unexpected report row: {row}")
+
+
+def _rounds_subprocess_list(shared: Built | None = None) -> list[Outcome]:
+    """Check that `judge.rounds.measure` runs compiled contenders alongside the NumPy oracle.
+
+    Args:
+        shared: Compiled artefacts of `PLACEMENT_KERNEL`, when available.
+
+    Returns:
+        One outcome verifying subprocess rounds return valid per-round timings
+        for kernel, naive C and NumPy, and `analyse_rounds` summarises them.
+    """
+    label = f"{PLACEMENT_KERNEL} (rounds with NumPy)"
+    if shared is None or shared.kernel is None:
+        return [Outcome(label, False, "shared build unavailable")]
+    libraries: dict[str, Path | None] = {
+        KERNEL: shared.kernel,
+        NAIVE: shared.naive,
+        _ROUNDS_TEST_NUMPY: None,
+    }
+    try:
+        measured = R.measure(
+            shared.k, shared.kernel_dir, shared.harness, libraries,
+            [_ROUNDS_TEST_SIZE], _ROUNDS_TEST_SAMPLES, _ROUNDS_TEST_COUNT,
+            None, min_samples=_ROUNDS_TEST_MIN_SAMPLES,
+        )
+    except RuntimeError as e:
+        return [Outcome(label, False, str(e))]
+    report = B.analyse_rounds(measured, KERNEL, [NAIVE, _ROUNDS_TEST_NUMPY])
+    first_dist = next(iter(report["distributions"].values()))
+    row = first_dist["sizes"][0]
+    ok = (
+        len(measured) == _ROUNDS_TEST_COUNT
+        and row["n"] == _ROUNDS_TEST_SIZE
+        and row["vs_naive"]["speedup"] > 0
+        and row["vs_numpy"]["speedup"] > 0
+    )
+    return [Outcome(label, ok,
+                    f"{_ROUNDS_TEST_COUNT} fresh processes timed kernel, naive C and NumPy"
+                    if ok else f"unexpected round report: {row}")]
+
+
 def _placement_list(shared: Built | None = None) -> list[Outcome]:
     """Return the timing-buffer placement outcomes as a list.
 
@@ -1623,6 +1715,7 @@ def _outcomes(speed: bool) -> list[Outcome]:
     slow_future = None
     placement_future = None
     numpy_pool_future = None
+    rounds_future = None
     with ThreadPoolExecutor(max_workers=workers) as pool:
         correct_futures = {pool.submit(_correct_outcome, name): name for name in expected}
         # Neither builds a library: they read specs and make inputs.
@@ -1630,7 +1723,7 @@ def _outcomes(speed: bool) -> list[Outcome]:
                    *_nan_pattern_outcomes(), *_dirty_bool_outcomes(), *_decline_alias_format_outcomes(),
                    *_edges_outcomes(), *_draw_format_outcomes(),
                    *_large_classes_outcomes(), *_timed_classes_outcomes(), *_set_distributions_outcomes(),
-                   *_stack_outcomes(), *_listing_outcomes()]
+                   *_stack_outcomes(), *_listing_outcomes(), *_load_and_rounds_outcomes()]
         for future in as_completed(correct_futures):
             name = correct_futures[future]
             outcome, shared = future.result()
@@ -1646,6 +1739,7 @@ def _outcomes(speed: bool) -> list[Outcome]:
             if name == PLACEMENT_KERNEL:
                 placement_future = pool.submit(_placement_list, shared)
                 numpy_pool_future = pool.submit(_numpy_pool_list, shared)
+                rounds_future = pool.submit(_rounds_subprocess_list, shared)
             if name == SLOW_KERNEL and not speed:
                 slow_future = pool.submit(_slow, False, shared)
         fixtures = [
@@ -1656,10 +1750,11 @@ def _outcomes(speed: bool) -> list[Outcome]:
         ]
         placement = placement_future.result() if placement_future else _placement_list()
         numpy_pool = numpy_pool_future.result() if numpy_pool_future else _numpy_pool_list()
+        rounds = rounds_future.result() if rounds_future else _rounds_subprocess_list()
         slow = slow_future.result() if slow_future is not None else None
     if slow is None:
         slow = _slow(speed, built_by_name.get(SLOW_KERNEL))
-    return fixtures + unbuilt + placement + numpy_pool + slow
+    return fixtures + unbuilt + placement + numpy_pool + rounds + slow
 
 
 def selftest(speed: bool = True) -> bool:

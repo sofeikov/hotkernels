@@ -44,6 +44,8 @@ _SAVE_POWER_PREFERENCE = "power"
 # One-minute load average at or above which other work was clearly running.
 # The judge's own timing thread accounts for about 1.
 _BUSY_LOAD = 2.0
+# Decimal places kept when recording a load average.
+_LOAD_DECIMALS = 2
 
 # One lock file per claimed CPU lives here. A lock is held for as long as the
 # claiming process keeps the file open, and is released when it exits.
@@ -185,34 +187,54 @@ def claim() -> Claim | None:
     return Claim(candidates[0], None)
 
 
-def throttle_warnings(core: Claim | None) -> list[str]:
-    """Describe anything on Linux that makes the timings unrepresentative.
+def load_average() -> float | None:
+    """Return the one-minute load average, or None where the platform does not report one.
+
+    Returns:
+        The one-minute load average rounded to _LOAD_DECIMALS decimal places,
+        or None if `os.getloadavg` is unavailable or fails.
+    """
+    if not hasattr(os, "getloadavg"):
+        return None
+    try:
+        return round(os.getloadavg()[0], _LOAD_DECIMALS)
+    except OSError:
+        return None
+
+
+def throttle_warnings(core: Claim | None, load: float | None = None) -> list[str]:
+    """Describe anything that makes the timings unrepresentative.
+
+    On Linux this checks core sharing, turbo, the frequency governor and the
+    energy preference. On both Linux and macOS it checks the one-minute load
+    average against `_BUSY_LOAD`.
 
     Args:
-        core: The claimed core, or None where there is none (macOS).
+        core: The claimed core, or None where threads are not pinned (macOS).
+        load: A load average already sampled for the run (such as the peak of
+            start and end). When None, `load_average()` is read now.
 
     Returns:
         One sentence per problem found: a core shared with another judge,
         turbo switched off, a power-saving frequency setting, or other work
-        running. Empty when nothing was found, and on macOS.
+        running. Empty when nothing was found.
     """
-    if core is None:
-        return []
     found = []
-    if core.lock is None and not core.inherited:
-        found.append("every performance core was already claimed by another judge run, "
-                     "so this one shared a core.")
-    if any(_read(path) == off for path, off in _TURBO_OFF.items()):
-        found.append("turbo is switched off, so the processor is held below its top speed.")
-    driver = _read(_CPUFREQ.format(cpu=core.cpu, name="scaling_driver"))
-    governor = _read(_CPUFREQ.format(cpu=core.cpu, name="scaling_governor"))
-    preference = _read(_CPUFREQ.format(cpu=core.cpu, name="energy_performance_preference"))
-    if governor == _POWERSAVE_GOVERNOR and driver not in _SELF_MANAGING_DRIVERS:
-        found.append(f"the frequency governor is '{governor}', which holds the processor "
-                     "at its lowest speed.")
-    if preference == _SAVE_POWER_PREFERENCE:
-        found.append("the energy preference is set to save power.")
-    load = os.getloadavg()[0]
-    if load >= _BUSY_LOAD:
-        found.append(f"the load average is {load:.1f}, so other work was running.")
+    if core is not None:
+        if core.lock is None and not core.inherited:
+            found.append("every performance core was already claimed by another judge run, "
+                         "so this one shared a core.")
+        if any(_read(path) == off for path, off in _TURBO_OFF.items()):
+            found.append("turbo is switched off, so the processor is held below its top speed.")
+        driver = _read(_CPUFREQ.format(cpu=core.cpu, name="scaling_driver"))
+        governor = _read(_CPUFREQ.format(cpu=core.cpu, name="scaling_governor"))
+        preference = _read(_CPUFREQ.format(cpu=core.cpu, name="energy_performance_preference"))
+        if governor == _POWERSAVE_GOVERNOR and driver not in _SELF_MANAGING_DRIVERS:
+            found.append(f"the frequency governor is '{governor}', which holds the processor "
+                         "at its lowest speed.")
+        if preference == _SAVE_POWER_PREFERENCE:
+            found.append("the energy preference is set to save power.")
+    observed = load if load is not None else load_average()
+    if observed is not None and observed >= _BUSY_LOAD:
+        found.append(f"the load average is {observed:.2f}, so other work was running.")
     return found

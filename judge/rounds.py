@@ -4,10 +4,12 @@ Within one process, where a library is loaded and where its buffers lie is
 fixed, and so is whatever that placement costs or saves each contender. To
 see how much of a difference is placement, the measurement is repeated in
 fresh processes: the operating system loads everything at new addresses each
-time. `judge compare` uses this; see COMPARE_ROUNDS in judge/bench.py.
+time. `judge compare`, `judge run` and `judge bench` use this; see
+COMPARE_ROUNDS and RUN_ROUNDS in judge/bench.py.
 
 Run as `python -m judge.rounds` this module is one round: it times the
-libraries it is given and writes the samples to a file.
+contenders it is given (compiled libraries and, optionally, the NumPy oracle)
+and writes the samples to a file.
 """
 from __future__ import annotations
 
@@ -69,9 +71,16 @@ def run(
     out: Path = typer.Argument(..., help="File that receives the samples as JSON."),
     sizes: str = typer.Argument(..., help="Element counts to time, separated by commas."),
     samples: int = typer.Argument(..., help="The most samples per contender per size."),
-    contender: list[str] = typer.Option(..., help="A contender as name=library; give one per contender."),
+    contender: list[str] = typer.Option(
+        ...,
+        help="A contender as name=library, or name= for the NumPy oracle; give one per contender.",
+    ),
+    min_samples: int = typer.Option(
+        B.MIN_SAMPLES, "--min-samples",
+        help="Fewest samples per contender at slow sizes.",
+    ),
 ) -> None:
-    """Time the given libraries against each other and write the samples to a file.
+    """Time the given contenders against each other and write the samples to a file.
 
     Args:
         kernel_dir: Directory holding the kernel's spec.py.
@@ -79,33 +88,44 @@ def run(
         out: File that receives the samples.
         sizes: Element counts to time, separated by commas.
         samples: The most samples per contender per size.
-        contender: Each contender as `name=library`.
+        contender: Each contender as `name=library`, or `name=` for the NumPy oracle.
+        min_samples: Fewest samples per contender at slow sizes.
     """
     k = load_spec(kernel_dir)
     loaded = B.Harness(k, harness)
-    # Each entry keeps its library object, which has to stay loaded while it is timed.
-    libraries = [(name, *B.function_address(Path(library), k.name))
-                 for name, library in (entry.split(_NAMED, 1) for entry in contender)]
-    addresses = {name: address for name, address, _ in libraries}
+    # Keep every loaded CDLL alive while its function address is timed.
+    kept = []
+    addresses: dict[str, int | None] = {}
+    for entry in contender:
+        name, library = entry.split(_NAMED, 1)
+        if library:
+            address, lib = B.function_address(Path(library), k.name)
+            addresses[name] = address
+            kept.append(lib)
+        else:
+            addresses[name] = None
     counts = [int(n) for n in sizes.split(_SIZE_SEPARATOR)]
-    out.write_text(_to_json(B.measure(k, loaded, addresses, counts, samples)))
+    out.write_text(_to_json(B.measure(k, loaded, addresses, counts, samples, min_samples=min_samples)))
 
 
-def measure(k: Kernel, kernel_dir: Path, harness: Path, libraries: dict[str, Path],
+def measure(k: Kernel, kernel_dir: Path, harness: Path, libraries: dict[str, Path | None],
             sizes: list[int], samples: int, rounds: int,
-            core: cores.Claim | None) -> list[B.Measurements]:
-    """Time compiled contenders in several rounds, each in a new process.
+            core: cores.Claim | None,
+            min_samples: int = B.MIN_SAMPLES) -> list[B.Measurements]:
+    """Time contenders in several rounds, each in a new process.
 
     Args:
         k: The kernel's spec.
         kernel_dir: Directory holding its spec.py.
         harness: The compiled harness library.
-        libraries: Contender name -> compiled library holding it.
+        libraries: Contender name -> compiled library holding it, or None for
+            the NumPy oracle.
         sizes: Element counts to time.
         samples: The most samples per contender per size, in each round.
         rounds: How many rounds to run.
         core: The core this process is pinned to. Every round is pinned to
             the same one; None where threads are not pinned.
+        min_samples: Fewest samples per contender at slow sizes, in each round.
 
     Returns:
         The measurements of each round, in the shape `judge.bench.measure`
@@ -119,9 +139,11 @@ def measure(k: Kernel, kernel_dir: Path, harness: Path, libraries: dict[str, Pat
         environment[cores.INHERITED_CPU] = str(core.cpu)
     out = BUILD / k.name / f"round-{os.getpid()}.json"
     command = [sys.executable, "-m", "judge.rounds", str(kernel_dir), str(harness), str(out),
-               _SIZE_SEPARATOR.join(str(n) for n in sizes), str(samples)]
+               _SIZE_SEPARATOR.join(str(n) for n in sizes), str(samples),
+               "--min-samples", str(min_samples)]
     for name, library in libraries.items():
-        command += ["--contender", f"{name}{_NAMED}{library}"]
+        value = str(library) if library is not None else ""
+        command += ["--contender", f"{name}{_NAMED}{value}"]
     measured = []
     for _ in range(rounds):
         done = subprocess.run(command, env=environment, capture_output=True, text=True)

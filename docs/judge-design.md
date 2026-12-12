@@ -705,8 +705,9 @@ There are no pass or fail thresholds on speed. For each size, and overall, the j
 
 - the median time of each contender
 - the speedup of the kernel over naive C and over NumPy
-- a 95% confidence interval for each speedup, computed by resampling the measured samples
-- whether the speedup is statistically significant, meaning the interval does not include 1.0
+- **a 95% confidence interval for each speedup**, computed across fresh-process rounds (Student's t on the log speedups) by default, or by paired bootstrap resampling when `--rounds 1` is passed
+- **whether the speedup is statistically significant**, meaning the interval does not include 1.0
+- **the machine's one-minute load average** at the start and end of the sweep, printed in the table header and saved in the JSON report (`load_average`, `load_average_end`)
 
 The overall figure is the geometric mean of the per-size speedups, with its own interval.
 
@@ -780,7 +781,7 @@ That is `cumsum_i64` as plain C on the Intel Core i5-14600KF. The cost shows whe
 
 ### Noise
 
-Before and after the sweep the judge times a small fixed reference loop. If the two disagree by more than 3%, or the platform says the machine is throttled (Low Power Mode on macOS), the report carries a prominent warning that the machine was noisy. The numbers are still shown; the reader decides whether to rerun.
+Before and after the sweep the judge times a small fixed reference loop and reads the machine's one-minute load average. The start and end load averages are printed in the timing table header (`load 0.85 -> 0.92`) and saved in the report's `environment` (`load_average`, `load_average_end`). If the canary drifts by more than 3%, the platform says the machine is throttled (Low Power Mode on macOS, or turbo off / power-saving governor on Linux), or the peak one-minute load average reaches `2.0` (on either macOS or Linux), the report carries a prominent warning that the machine was noisy. The numbers are still shown; the reader decides whether to rerun (or take more `--rounds`).
 
 ### Comparing two versions of a kernel
 
@@ -792,19 +793,19 @@ During iteration the question is narrower: is this edit faster than what we had?
 
 An agent in a `/goal` run keeps an edit only when `compare` says significantly faster. This is bookkeeping for the iteration loop, not a decision about shipping. Whether the finished kernel is worth shipping stays with a person.
 
-**Rounds.** *Added after the first x86-64 kernel.* `compare` takes its measurement in five rounds, each in a process of its own, with a fifth of the samples in each.
+**Rounds.** *Added for `compare` after the first x86-64 kernel, and extended to `run` and `bench` for [issue 12](https://github.com/sofeikov/hotkernels/issues/12) and [issue 51](https://github.com/sofeikov/hotkernels/issues/51).* `compare` takes five rounds (`COMPARE_ROUNDS = 5`), and `run` and `bench` take three rounds by default (`RUN_ROUNDS = 3`, configurable with `--rounds 1`..`10`), each in a process of its own, splitting both the sample limit and the slow-size minimum (`MIN_SAMPLES`) across the rounds.
 
-- **Why.** Two builds of the same source are not the same inside one process. They are loaded at different addresses, and that alone can cost one of them a mispredicted branch per call at one size. Every sample of that process carries the same offset, so an interval built from those samples does not contain it, and with [short samples](#short-samples) that interval is only a few tenths of a percent wide. On the x86-64 machine, 41 comparisons of a kernel with itself were off by up to 0.7% overall and by up to 4% at a single size, and most of them were called significant.
-- **What a round changes.** A new process loads both builds somewhere else and draws the offset again. The spread between rounds is therefore the uncertainty that matters.
-- **The statistics.** Within a round a speedup is the ratio of the two median times, as everywhere else. Across rounds it is the geometric mean of those ratios, and its 95% interval comes from how much the rounds differ (Student's t on the logarithms, four degrees of freedom). The overall figure is treated the same way: one geometric mean over the sizes per round, then the interval across rounds. No fixed margin is applied.
-- **What it costs.** The same measuring time, plus five process starts.
-- **`run` and `bench` are not changed.** They report one process. A single size of theirs can be off by a few percent for this reason, which is small against the speedups they report and is why an edit is judged by `compare`.
+- **Why.** Two builds of the same source are not the same inside one process. They are loaded at different addresses, and that alone can cost one of them a mispredicted branch per call at one size. Every sample of that process carries the same offset, so a within-process bootstrap interval does not contain it, and with [short samples](#short-samples) that interval is only a few tenths of a percent wide — tight enough that quiet re-runs fell outside it ([issue 12](https://github.com/sofeikov/hotkernels/issues/12)). On the x86-64 machine, 41 comparisons of a kernel with itself were off by up to 0.7% overall and by up to 4% at a single size, and most of them were called significant.
+- **What a round changes.** A new process loads every library somewhere else and draws the placement and run-to-run variation again. The spread between rounds is therefore the uncertainty that matters.
+- **The statistics.** Within a round a speedup is the ratio of the two median times, as everywhere else. Across rounds it is the geometric mean of those ratios, and its 95% interval comes from how much the rounds differ (Student's t on the logarithms, `rounds - 1` degrees of freedom). The overall figure is treated the same way: one geometric mean over the sizes per round, then the interval across rounds. No fixed margin is applied.
+- **What it costs.** The same measuring time (since both maximum and minimum samples are split across rounds), plus `rounds` process starts.
+- **Single-process and multi-round overrides.** Passing `--rounds 1` to `run` or `bench` runs in one process with the paired bootstrap interval as before; passing up to `--rounds 10` lets the judge pool up to ten fresh processes itself (for example on a noisy machine, [issue 51](https://github.com/sofeikov/hotkernels/issues/51)) instead of wrapping it in a shell loop.
 
 ## Results
 
 - Every `judge run` writes its full report as JSON under `.judge/`, which is not committed.
 - `judge run --record` also copies the report into `results/`, one file per kernel, architecture and machine. Recording is a deliberate step taken when a person decides the result is worth keeping. Recorded results are committed for now; this can be revisited.
-- A recorded result holds the timings and intervals per size, the processor model, the operating system, compiler and NumPy versions, and the git revisions of the kernel, its spec and the judge.
+- A recorded result holds the timings and intervals per size, the round count (`rounds`), the processor model, the operating system, compiler and NumPy versions, the start and end load averages (`load_average`, `load_average_end`), and the git revisions of the kernel, its spec and the judge.
 - `judge leaderboard` turns the recorded results into `LEADERBOARD.md`: one row per kernel with its speedup over naive C and over NumPy.
 
 The NumPy version is pinned in the lock file. Results are only comparable across the same NumPy version, since NumPy's own speed changes between releases.
@@ -847,6 +848,8 @@ An eighth fixture, `reverse_f32`, covers [aliased outputs](#aliased-outputs). It
 A sixth, `running_sum_f32`, covers [exact data for a tolerance](#exact-data-for-a-tolerance). It has `cumsum_f32`'s spec, tolerance and scale included, and adds two numbers left to right as NumPy does. Its broken variant leaves the element at index n / 2 + 1 out of the sum above 65,536 elements, where the float32 tolerance is wider than an element of random data. Not n / 2: a NaN placed in the middle would catch that without the exact cases. It passes every case but the exact ones, so it is caught only if the class the spec names in `exact_on` is tried at the large sizes and compared exactly there. A selftest step confirms that `exact_sum` keeps its promise for float32 and float64 at every size the judge checks and at the largest fresh size: nonzero whole numbers whose magnitudes add up to no more than 2<sup>digits</sup>.
 
 [Values at the scalars' edges](#values-at-the-scalars-edges) has no fixture of its own: a kernel wrong only near an edge needs a histogram's rule for edges in assembly, twice. A selftest step builds a histogram spec with `edges` and inspects the values the class gives it, as described in that section. `clip_f32`, `clip_f64` and `histogram_f64` are what run it against kernels.
+
+Three selftest steps also cover multi-process rounds and load warnings: `cores.throttle_warnings` warns at or above `_BUSY_LOAD` even when `core` is `None` (macOS), `bench.analyse_rounds` pools synthetic rounds across multiple baselines, and `rounds.measure` runs `compress_f32` in two fresh subprocesses alongside naive C and the NumPy oracle.
 
 [Above 65,536 elements](#above-65536-elements) is covered by `argmax_f32`'s variant `last_tie_large`, which takes the last of tied maxima from 1,048,576 elements on and is caught only by a class with ties at those sizes, and by a step that runs no kernel: on the histogram spec of the `edges` step, without its cap, whose input has 19 classes, `edges` among them, it confirms that in the default set every class meets a size above 65,536 and every positional class has its element in the middle of one; that each further set, the drawn ones included, meets all but one; that the further sets between them meet every class, positional ones in the middle; and that every size far from a power of two has cases in every set. Without the shift by set it fails: `neg_zero_at` would be the class every further set misses.
 

@@ -384,6 +384,7 @@ Each kernel's `x86_64/attempts.md` has every attempt, the judge's tables and wha
 - **Technique.** Dense blocks: load 16 elements, blend with the value through `bsl` under a mask widened by `tbl`, store all 16. Sparse blocks: no load; one store per selected element at an address chosen without branching.
 - **It rewrites elements it does not change.** A dense block stores unselected elements back with their own bits. The array must be writable throughout, and a write by another thread to an unselected element between the load and the store would be undone. NumPy's `x[mask] = v` does not touch unselected elements. This is why the compiler cannot do it and why it has to be a decision: see "Decisions".
 - **The jump at 65,536 elements is naive C slowing down**, not the kernel speeding up. Below that size the branch predictor memorises the judge's repeated input and naive C looks better than it is.
+- **The 19x "vs naive C" figure at 50% selected is against a branching loop** (`if (mask[i]) x[i] = value;`), which mispredicts half the elements ([issue 12](https://github.com/sofeikov/hotkernels/issues/12)). Plain C given the same rewrite licence — loading, blending and storing every element without a branch — runs at 0.64 to 0.66 ns per element instead of 3.3 ns (clang does not vectorise it), putting the ARM64 assembly at about 3.6x to 3.8x over branchless C. At 5% selected the branching `naive.c` is the faster of the two C versions (0.51 against 0.65 ns at 1,048,576 elements).
 
 #### On x86-64
 
