@@ -785,19 +785,28 @@ Before and after the sweep the judge times a small fixed reference loop and read
 
 ### Comparing two versions of a kernel
 
-During iteration the question is narrower: is this edit faster than what we had? `judge compare` builds the kernel from an earlier git revision alongside the working copy and times the two interleaved. It reports one of three outcomes:
+During iteration the question is narrower: is this edit enough faster than what we had to earn its code? `judge compare` builds the kernel from an earlier git revision alongside the working copy and times the two interleaved. It reports one of four outcomes:
 
-- significantly faster
-- significantly slower
-- no significant difference
+- `significantly faster` — 95% interval above 1.0 and overall speedup at least `1.02x` (`COMPARE_MIN_GAIN`)
+- `faster, below keep margin` — 95% interval above 1.0, but overall speedup below `1.02x`
+- `no significant difference` — 95% interval includes 1.0
+- `significantly slower` — 95% interval below 1.0 (any significant regression, with no margin)
 
-An agent in a `/goal` run keeps an edit only when `compare` says significantly faster. This is bookkeeping for the iteration loop, not a decision about shipping. Whether the finished kernel is worth shipping stays with a person.
+An agent in a `/goal` run keeps an edit only when `compare` says `significantly faster`. This is bookkeeping for the iteration loop, not a decision about shipping. Whether the finished kernel is worth shipping stays with a person (see principle 4 of [core-design.md](core-design.md#principles)).
 
 **Rounds.** *Added for `compare` after the first x86-64 kernel, and extended to `run` and `bench` for [issue 12](https://github.com/sofeikov/hotkernels/issues/12) and [issue 51](https://github.com/sofeikov/hotkernels/issues/51).* `compare` takes five rounds (`COMPARE_ROUNDS = 5`), and `run` and `bench` take three rounds by default (`RUN_ROUNDS = 3`, configurable with `--rounds 1`..`10`), each in a process of its own, splitting both the sample limit and the slow-size minimum (`MIN_SAMPLES`) across the rounds.
 
 - **Why.** Two builds of the same source are not the same inside one process. They are loaded at different addresses, and that alone can cost one of them a mispredicted branch per call at one size. Every sample of that process carries the same offset, so a within-process bootstrap interval does not contain it, and with [short samples](#short-samples) that interval is only a few tenths of a percent wide — tight enough that quiet re-runs fell outside it ([issue 12](https://github.com/sofeikov/hotkernels/issues/12)). On the x86-64 machine, 41 comparisons of a kernel with itself were off by up to 0.7% overall and by up to 4% at a single size, and most of them were called significant.
 - **What a round changes.** A new process loads every library somewhere else and draws the placement and run-to-run variation again. The spread between rounds is therefore the uncertainty that matters.
-- **The statistics.** Within a round a speedup is the ratio of the two median times, as everywhere else. Across rounds it is the geometric mean of those ratios, and its 95% interval comes from how much the rounds differ (Student's t on the logarithms, `rounds - 1` degrees of freedom). The overall figure is treated the same way: one geometric mean over the sizes per round, then the interval across rounds. No fixed margin is applied.
+- **The statistics.** Within a round a speedup is the ratio of the two median times, as everywhere else. Across rounds it is the geometric mean of those ratios, and its 95% interval comes from how much the rounds differ (Student's t on the logarithms, `rounds - 1` degrees of freedom). The overall figure is treated the same way: one geometric mean over the sizes per round, then the interval across rounds.
+- **Keep margin (`COMPARE_MIN_GAIN = 1.02`).** *Added for [issue 277](https://github.com/sofeikov/hotkernels/issues/277).* Forty five-round self-comparisons of four kernels (`argmax_f32`, `compress_f32`, `cumsum_i64`, `clip_f64`, five repeats each on both architectures) measured the empirical noise floor of the five-round method:
+
+| Machine | Load average | Self-comparisons | Called significant | Overall range | Worst single-size |
+|---|---|---|---|---|---|
+| Apple M1 Pro (ARM64) | 7.1 – 35.2 | 20 (4 × 5) | 0 / 20 | `0.9982x – 1.0021x` (max 0.21%) | `0.9700x – 1.0288x` (3.0%) |
+| Intel Core i5-14600KF (x86-64) | 0.61 – 1.28 | 20 (4 × 5) | 0 / 20 | `0.9953x – 1.0062x` (max 0.62%) | `0.9453x – 1.0746x` (7.5%) |
+
+  With five rounds, zero of forty self-comparisons were falsely called significant, and the largest overall point-estimate drift was 0.62%. Requiring at least **1.02x (2% overall)** sits roughly three times above the worst x86-64 self-comparison drift and filters out sub-2% micro-edits (38% of historical kept attempts in [issue 277](https://github.com/sofeikov/hotkernels/issues/277)) that add assembly complexity without user-visible gain.
 - **What it costs.** The same measuring time (since both maximum and minimum samples are split across rounds), plus `rounds` process starts.
 - **Single-process and multi-round overrides.** Passing `--rounds 1` to `run` or `bench` runs in one process with the paired bootstrap interval as before; passing up to `--rounds 10` lets the judge pool up to ten fresh processes itself (for example on a noisy machine, [issue 51](https://github.com/sofeikov/hotkernels/issues/51)) instead of wrapping it in a shell loop.
 
@@ -849,7 +858,7 @@ A sixth, `running_sum_f32`, covers [exact data for a tolerance](#exact-data-for-
 
 [Values at the scalars' edges](#values-at-the-scalars-edges) has no fixture of its own: a kernel wrong only near an edge needs a histogram's rule for edges in assembly, twice. A selftest step builds a histogram spec with `edges` and inspects the values the class gives it, as described in that section. `clip_f32`, `clip_f64` and `histogram_f64` are what run it against kernels.
 
-Three selftest steps also cover multi-process rounds and load warnings: `cores.throttle_warnings` warns at or above `_BUSY_LOAD` even when `core` is `None` (macOS), `bench.analyse_rounds` pools synthetic rounds across multiple baselines, and `rounds.measure` runs `compress_f32` in two fresh subprocesses alongside naive C and the NumPy oracle.
+Four selftest steps also cover multi-process rounds, load warnings and the keep margin: `cores.throttle_warnings` warns at or above `_BUSY_LOAD` even when `core` is `None` (macOS), `bench.analyse_rounds` pools synthetic rounds across multiple baselines, `bench.compare_outcome` enforces the `COMPARE_MIN_GAIN` (`1.02x`) verdict boundaries, and `rounds.measure` runs `compress_f32` in two fresh subprocesses alongside naive C and the NumPy oracle.
 
 [Above 65,536 elements](#above-65536-elements) is covered by `argmax_f32`'s variant `last_tie_large`, which takes the last of tied maxima from 1,048,576 elements on and is caught only by a class with ties at those sizes, and by a step that runs no kernel: on the histogram spec of the `edges` step, without its cap, whose input has 19 classes, `edges` among them, it confirms that in the default set every class meets a size above 65,536 and every positional class has its element in the middle of one; that each further set, the drawn ones included, meets all but one; that the further sets between them meet every class, positional ones in the middle; and that every size far from a power of two has cases in every set. Without the shift by set it fails: `neg_zero_at` would be the class every further set misses.
 

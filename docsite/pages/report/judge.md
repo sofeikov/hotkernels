@@ -184,15 +184,16 @@ Two more guards:
 
 ### One edit against the last
 
-During iteration the question is narrower: is this edit faster than the version before it? `judge compare` builds the kernel from the last commit alongside the working copy and times the two against each other, interleaved. It prints one of three verdicts:
+During iteration the question is narrower: is this edit faster than the version before it? `judge compare` builds the kernel from the last commit alongside the working copy and times the two against each other, interleaved. It prints one of four verdicts:
 
 ```text
-RESULT: significantly faster, 1.021x [1.017 – 1.032]
-RESULT: no significant difference, 1.002x [0.998 – 1.004]
-RESULT: significantly slower, 0.949x [0.943 – 0.956]
+RESULT: significantly faster (1.045x, 95% interval 1.038 – 1.052)
+RESULT: faster, below keep margin (1.008x, 95% interval 1.004 – 1.012; minimum 1.02x)
+RESULT: no significant difference (1.002x, 95% interval 0.998 – 1.004)
+RESULT: significantly slower (0.949x, 95% interval 0.943 – 0.956)
 ```
 
-Only the first lets an edit stay. The middle line is from a real attempt whose point estimate was above 1; a looser rule would have kept it.
+Only the first lets an edit stay. Requiring both statistical significance and at least `1.02x` overall sits roughly three times above the largest overall drift seen across 40 five-round self-comparisons (0.21% on the Apple M1 Pro, 0.62% on the Intel Core i5-14600KF; 0/40 called significant) and avoids keeping sub-2% micro-edits that add assembly without user-visible gain.
 
 The earlier tables in this report were each taken in one process. `compare` now takes five rounds and `run` / `bench` take three rounds by default (configurable with `--rounds 1`..`10`), each in a process of its own, and build their intervals from how much the rounds differ. Two builds of the same source are loaded at different addresses, which can cost one of them a mispredicted branch per call; within one process that offset is the same in every sample, so no amount of sampling shows it. A new process draws it again.
 
