@@ -46,6 +46,9 @@ ORDINARY = 21
 NUMBERS = (2.0, -0.5, 3, 0, 2, 2 ** 60, numpy.float64(1.5), numpy.float32(1.5), 1.5 + 2j, numpy.complex128(2j), True)
 # The step a column of these tests is taken with, and how many columns its matrix has.
 COLUMN_STEP, COLUMNS = 3, 5
+# Length wide enough to enter NumPy's SIMD float32 `exp` loop, and values that trigger its overflow and underflow paths.
+SIMD_FLOAT32_LENGTH = 32
+FLOAT32_EXP_OVERFLOW, FLOAT32_EXP_UNDERFLOW = 100.0, -100.0
 
 
 @pytest.fixture(params=(False, True), ids=("plain", "installed"))
@@ -240,6 +243,60 @@ def test_an_error_setting_is_numpys_when_a_call_is_made_by_its_loop(by_loop: Non
     with numpy.errstate(all="ignore"), warnings.catch_warnings():
         warnings.simplefilter("error")
         assert same(numpy.log(plain), array.gather(lazy.log(lazy.asarray(plain)))[0])
+
+
+def test_simd_float32_exp_flags_are_numpys_when_made_by_loop(by_loop: None):
+    """Vectorised float32 `exp` overflow and underflow match NumPy, including glibc's x87-only flags on x86-64."""
+    for value, setting in ((FLOAT32_EXP_OVERFLOW, "over"), (FLOAT32_EXP_UNDERFLOW, "under")):
+        plain = numpy.full(SIMD_FLOAT32_LENGTH, value, dtype=numpy.float32)
+        theirs = outcome(lambda: numpy.exp(plain))
+        ours = outcome(lambda: lazy.exp(lazy.asarray(plain)))
+        assert agree(theirs, ours), (value, theirs, ours)
+        assert theirs[2], f"expected warning for exp({value})"
+        with numpy.errstate(**{setting: "raise"}), pytest.raises(FloatingPointError) as np_err:
+            numpy.exp(plain)
+        with numpy.errstate(**{setting: "raise"}), pytest.raises(FloatingPointError) as lz_err:
+            lazy.exp(lazy.asarray(plain))
+        assert str(np_err.value) == str(lz_err.value)
+
+
+def test_in_place_part_update_reports_every_floating_point_flag(quick: bool):
+    """An in-place row update reports invalid, divide-by-zero, overflow and underflow, and leaves flags clear after."""
+    cases = (
+        ("invalid", "invalid", numpy.array([[0.0, 1.0], [0.0, 2.0]]), operator.itruediv),
+        ("divide", "divide", numpy.array([[0.0, 1.0], [1.0, 2.0]]), operator.itruediv),
+        ("over", "over", numpy.array([[1e308, 1.0], [1e308, 2.0]]), operator.imul),
+        ("under", "under", numpy.array([[1e-308, 1.0], [1e-308, 2.0]]), operator.imul),
+    )
+    for name, setting, plain, op in cases:
+        np_grid = plain.copy()
+        lz_grid = lazy.asarray(plain.copy())
+
+        def run_np(grid: numpy.ndarray = np_grid, apply: Callable = op) -> numpy.ndarray:
+            """Apply the in-place row update on NumPy's array."""
+            apply(grid[1, :], grid[0, :])
+            return grid
+
+        def run_lz(grid: LazyArray = lz_grid, apply: Callable = op) -> LazyArray:
+            """Apply the in-place row update on the lazy array."""
+            apply(grid[1, :], grid[0, :])
+            return grid
+
+        theirs = outcome(run_np)
+        ours = outcome(run_lz)
+        assert agree(theirs, ours), (name, theirs, ours)
+        assert theirs[2], f"expected warning for {name}"
+        np_raise = plain.copy()
+        lz_raise = lazy.asarray(plain.copy())
+        with numpy.errstate(**{setting: "raise"}), pytest.raises(FloatingPointError) as np_err:
+            op(np_raise[1, :], np_raise[0, :])
+        with numpy.errstate(**{setting: "raise"}), pytest.raises(FloatingPointError) as lz_err:
+            op(lz_raise[1, :], lz_raise[0, :])
+        assert str(np_err.value) == str(lz_err.value)
+        # Subsequent clean update must not see a stale flag from the failing one.
+        clean = lazy.asarray(numpy.ones((2, 4)))
+        with numpy.errstate(all="raise"):
+            clean[1, :] += clean[0, :]
 
 
 def test_a_kernel_put_in_a_ufuncs_table_is_the_loop_called():

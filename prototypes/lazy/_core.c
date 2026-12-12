@@ -4832,7 +4832,12 @@ small_pending(PyObject *operand, int *strict)
 
 /* The processor's floating-point flags, cleared and read around a loop. On ARM64 they are one register, read and
  * written here by its own two instructions: the C library's `feclearexcept` and `fetestexcept` are calls, and the
- * pair took 28% of a sum of two rows of 38 elements, five times the arithmetic. Elsewhere the library's are used. */
+ * pair took 28% of a sum of two rows of 38 elements, five times the arithmetic. On x86-64 NumPy's loops compute in
+ * SSE and AVX, but where a loop detects an error itself (such as a vectorised float32 `exp` overflowing or
+ * underflowing) it calls glibc's `feraiseexcept`, which sets overflow and underflow in the x87 status word rather than
+ * MXCSR. Both registers are therefore read and cleared, and each is written only when one of the four reported flags
+ * is set, avoiding serialising `ldmxcsr`/`fnclex` and glibc's `fnstenv`/`fldenv` on the clean path. Elsewhere the
+ * library's functions are used. */
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
 /* The four flags NumPy reports, as they are in the status register: invalid, division by zero, overflow, underflow. */
 #define REPORTED_FLAGS 0xfULL
@@ -4840,36 +4845,54 @@ small_pending(PyObject *operand, int *strict)
 static inline void
 flags_clear(void)
 {
-    __asm__ __volatile__("msr fpsr, %0" : : "r"((uint64_t)0));
+    __asm__ __volatile__("msr fpsr, %0" : : "r"((uint64_t)0) : "memory");
 }
 
 static inline int
 flags_raised(void)
 {
     uint64_t status;
-    __asm__ __volatile__("mrs %0, fpsr" : "=r"(status));
+    __asm__ __volatile__("mrs %0, fpsr" : "=r"(status) : : "memory");
     return (status & REPORTED_FLAGS) != 0;
 }
 #elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
-/* MXCSR sticky exception bits: IE(0), ZE(2), OE(3), UE(4) = 0x1d; all six sticky flags = 0x3f. */
-#define MXCSR_REPORTED 0x1dU
-#define MXCSR_STICKY 0x3fU
+/* MXCSR and the x87 status word share the same bit positions for the four flags NumPy reports:
+ * invalid (0x01), division by zero (0x04), overflow (0x08), underflow (0x10). */
+#define X86_REPORTED_FLAGS 0x1dU
+
+static inline unsigned int
+x86_mxcsr(void)
+{
+    unsigned int mxcsr;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr) : : "memory");
+    return mxcsr;
+}
+
+static inline unsigned int
+x86_x87_status(void)
+{
+    unsigned short status;
+    __asm__ __volatile__("fnstsw %0" : "=a"(status) : : "memory");
+    return status;
+}
 
 static inline void
 flags_clear(void)
 {
-    unsigned int mxcsr;
-    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
-    mxcsr &= ~MXCSR_STICKY;
-    __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr));
+    unsigned int mxcsr = x86_mxcsr();
+    if (mxcsr & X86_REPORTED_FLAGS) {
+        mxcsr &= ~X86_REPORTED_FLAGS;
+        __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr) : "memory");
+    }
+    if (x86_x87_status() & X86_REPORTED_FLAGS) {
+        __asm__ __volatile__("fnclex" : : : "memory");
+    }
 }
 
 static inline int
 flags_raised(void)
 {
-    unsigned int mxcsr;
-    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
-    return (mxcsr & MXCSR_REPORTED) != 0;
+    return ((x86_mxcsr() | x86_x87_status()) & X86_REPORTED_FLAGS) != 0;
 }
 #else
 static inline void
@@ -5020,10 +5043,14 @@ flags_taken(void)
     int reported = 0;
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
     uint64_t status;
-    __asm__ __volatile__("mrs %0, fpsr" : "=r"(status));
+    __asm__ __volatile__("mrs %0, fpsr" : "=r"(status) : : "memory");
     /* The register's low four bits, in its order: invalid, division by zero, overflow, underflow. */
     reported = ((status & 1) ? NPY_FPE_INVALID : 0) | ((status & 2) ? NPY_FPE_DIVIDEBYZERO : 0)
         | ((status & 4) ? NPY_FPE_OVERFLOW : 0) | ((status & 8) ? NPY_FPE_UNDERFLOW : 0);
+#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    unsigned int status = (x86_mxcsr() | x86_x87_status()) & X86_REPORTED_FLAGS;
+    reported = ((status & 0x01U) ? NPY_FPE_INVALID : 0) | ((status & 0x04U) ? NPY_FPE_DIVIDEBYZERO : 0)
+        | ((status & 0x08U) ? NPY_FPE_OVERFLOW : 0) | ((status & 0x10U) ? NPY_FPE_UNDERFLOW : 0);
 #else
     int raised = fetestexcept(FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INVALID);
     reported = ((raised & FE_INVALID) ? NPY_FPE_INVALID : 0) | ((raised & FE_DIVBYZERO) ? NPY_FPE_DIVIDEBYZERO : 0)
