@@ -67,6 +67,7 @@ import time
 import warnings
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -494,6 +495,7 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
          program: list[str] = typer.Option(None, help="A program to time; may be given several times. Default: all."),
          runs: int = typer.Option(5, help="How many times each way is timed; the quickest counts."),
          plain: bool = typer.Option(False, help="Also time the lazy ways with nothing installed."),
+         inexact: bool = typer.Option(False, help="Install hotkernels with inexact=True for the installed, lazy and fused ways."),
          alternate: bool = typer.Option(True, "--alternate/--one-after-another",
                                         help="Time the ways in turn, round after round, so that each meets the "
                                              "process in the same state; or every run of one way before the next."),
@@ -508,6 +510,7 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
         program: The names of the programs to time, or none for all of them that run with NumPy.
         runs: How many times each way is timed.
         plain: Whether to time the lazy and the fused run with nothing installed as well.
+        inexact: Whether to pass `inexact=True` to `hotkernels.enabled()` for the installed, lazy and fused ways.
         alternate: Whether the ways are timed in turn and not one after another.
         history: Directory to write a history file under, or None.
         source: What started the run: nightly, manual or backfill.
@@ -536,15 +539,16 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
     chosen = [each for each in asked if each.eager and each.available]
     meta = T.describe_machine() if history is not None else {}
     measured: list[Row | None] = []
+    enabled = partial(hotkernels.enabled, inexact=inexact)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for each in chosen:
             if history is None:
-                measured.append(measure(each, size, runs, hotkernels.enabled, plain, alternate))
+                measured.append(measure(each, size, runs, enabled, plain, alternate))
                 continue
             # A history run keeps going past a program whose results differ: that is a result too.
             try:
-                measured.append(measure(each, size, runs, hotkernels.enabled, plain, alternate))
+                measured.append(measure(each, size, runs, enabled, plain, alternate))
             except AssertionError as error:
                 log.error("%s", error)
                 measured.append(None)

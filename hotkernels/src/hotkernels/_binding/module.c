@@ -33,6 +33,7 @@ const char *const hk_kernel_names[HK_KERNEL_COUNT] = {
     "nanmean_f64", "nanvar_f64",
     "unique_counts_i64", "unique_inverse_i64",
     "atan2_f64", "atan2_inexact_f64",
+    "cos_inexact_f64", "sin_inexact_f64", "exp_inexact_f64", "cbrt_inexact_f64",
     "nonzero_from_bool",
     // Served through bottleneck's functions.
     "nanmean_cols_f64", "nanstd_cols_f64", "nanmin_cols_f64", "nanmax_cols_f64",

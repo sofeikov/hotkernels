@@ -37,6 +37,11 @@
 // within 1 ULP of NumPy that raises the same reported floating-point flags
 // (hooks.py, docs/atan2-design.md).
 //
+// Under install(inexact=True), both ARM64 and x86-64 also hook the float64
+// loops of `cos`, `sin`, `exp`, and `cbrt`: clean-room kernels (within 1 ULP
+// of exact) with no dependency on any C library (hooks.py,
+// docs/lazy-inexact-design.md).
+//
 // A replaced loop costs about 0.6 ns on every call it passes on to NumPy's,
 // which only ufunc.reduceat notices: it calls the loop once per run. So the
 // reduceat method hook asks hk_replaced_loop for NumPy's own loop of a ufunc
@@ -57,6 +62,9 @@ enum { CLIP_X, CLIP_LO, CLIP_HI, CLIP_OUT, CLIP_OPERANDS };
 
 // Operands of a binary arithmetic loop such as add's: in1, in2, out.
 enum { BINARY_IN1, BINARY_IN2, BINARY_OUT, BINARY_OPERANDS };
+
+// Operands of a unary loop such as cos's: in, out.
+enum { UNARY_IN, UNARY_OUT, UNARY_OPERANDS };
 
 // The most operands any hooked loop has.
 #define MAX_OPERANDS CLIP_OPERANDS
@@ -97,6 +105,7 @@ enum {
     LOOP_NOT_EQUAL_F64,
     LOOP_REMAINDER_F64,
     LOOP_ARCTAN2_F64,
+    LOOP_COS_F64, LOOP_SIN_F64, LOOP_EXP_F64, LOOP_CBRT_F64,
     LOOP_COUNT
 };
 
@@ -855,9 +864,88 @@ static void loop_arctan2_f64(char **args, npy_intp const *dimensions, npy_intp c
 }
 
 #define LOOP_ARCTAN2_F64_WRAPPER loop_arctan2_f64
+
+// -------------------------------------------------- unary inexact float64
+//
+// Under install(inexact=True), both ARM64 and x86-64 hook the float64 loops
+// of `cos`, `sin`, `exp`, and `cbrt`. Each kernel is a clean-room leaf
+// function (within 1 ULP of exact) that allows in-place aliasing (`out == x`),
+// handles arbitrary alignment, and raises the IEEE-754 floating-point flags
+// for special values (`±inf`, `sNaN`, overflow/underflow). Strided or
+// broadcast operands are processed in blocks of ARCTAN2_BLOCK elements on the
+// stack using the same clear-overlap check and gather/scatter helpers as
+// `arctan2`.
+
+// Signature of the unary float64 inexact kernels.
+typedef void (*unary_f64_kernel_fn)(const double *, double *, size_t);
+
+// Run a unary float64 kernel over strided or broadcast operands in blocks of
+// ARCTAN2_BLOCK elements on the stack.
+static void unary_f64_blocks(char **args, npy_intp n, npy_intp const *steps, unary_f64_kernel_fn kernel) {
+    double x_block[ARCTAN2_BLOCK], out_block[ARCTAN2_BLOCK];
+    const char *x = args[UNARY_IN];
+    char *out = args[UNARY_OUT];
+    const bool out_contiguous = steps[UNARY_OUT] == (npy_intp)sizeof(double);
+    for (npy_intp done = 0; done < n;) {
+        const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
+        const double *xp = arctan2_gather(x, steps[UNARY_IN], m, x_block);
+        double *op = out_contiguous ? (double *)out : out_block;
+        kernel(xp, op, (size_t)m);
+        if (!out_contiguous)
+            for (npy_intp i = 0; i < m; i++) memcpy(out + i * steps[UNARY_OUT], &out_block[i], sizeof(double));
+        x += m * steps[UNARY_IN];
+        out += m * steps[UNARY_OUT];
+        done += m;
+    }
+}
+
+// Shared dispatcher for the four unary inexact float64 ufunc loops.
+static void dispatch_unary_inexact_f64(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data,
+                                       int loop_index, unary_f64_kernel_fn kernel, hk_kernel id) {
+    if (!hk_inexact) {
+        HK_LEAVE();
+        loops[loop_index].original(args, dimensions, steps, data);
+        return;
+    }
+    const npy_intp n = dimensions[0];
+    const npy_intp size = (npy_intp)sizeof(double);
+    const npy_intp out_step = steps[UNARY_OUT];
+    char *out = args[UNARY_OUT];
+    if (n > 0 && out_step != 0 && arctan2_input_clear(args[UNARY_IN], steps[UNARY_IN], out, out_step, n)) {
+        if (steps[UNARY_IN] == size && out_step == size)
+            kernel((const double *)args[UNARY_IN], (double *)out, (size_t)n);
+        else
+            unary_f64_blocks(args, n, steps, kernel);
+        hk_take(id);
+        return;
+    }
+    HK_LEAVE();
+    loops[loop_index].original(args, dimensions, steps, data);
+}
+
+#define HK_UNARY_INEXACT_LOOP(wrapper, loop_index, kernel, kernel_id)                        \
+    static void wrapper(char **args, npy_intp const *dimensions, npy_intp const *steps,      \
+                        void *data) {                                                        \
+        dispatch_unary_inexact_f64(args, dimensions, steps, data, (loop_index), (kernel),    \
+                                   (kernel_id));                                             \
+    }
+
+HK_UNARY_INEXACT_LOOP(loop_cos_f64, LOOP_COS_F64, cos_inexact_f64, HK_COS_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_sin_f64, LOOP_SIN_F64, sin_inexact_f64, HK_SIN_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_exp_f64, LOOP_EXP_F64, exp_inexact_f64, HK_EXP_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_cbrt_f64, LOOP_CBRT_F64, cbrt_inexact_f64, HK_CBRT_INEXACT_F64)
+
+#define LOOP_COS_F64_WRAPPER loop_cos_f64
+#define LOOP_SIN_F64_WRAPPER loop_sin_f64
+#define LOOP_EXP_F64_WRAPPER loop_exp_f64
+#define LOOP_CBRT_F64_WRAPPER loop_cbrt_f64
 #else
-// Not installed on other architectures: see docs/atan2-design.md.
+// Not installed on other architectures: see docs/atan2-design.md and docs/lazy-inexact-design.md.
 #define LOOP_ARCTAN2_F64_WRAPPER NULL
+#define LOOP_COS_F64_WRAPPER NULL
+#define LOOP_SIN_F64_WRAPPER NULL
+#define LOOP_EXP_F64_WRAPPER NULL
+#define LOOP_CBRT_F64_WRAPPER NULL
 #endif
 
 #if defined(__aarch64__)
@@ -913,6 +1001,10 @@ static hk_loop loops[LOOP_COUNT] = {
     [LOOP_NOT_EQUAL_F64] = {"not_equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_NOT_EQUAL_F64_WRAPPER, NULL},
     [LOOP_REMAINDER_F64] = {"remainder", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_REMAINDER_F64_WRAPPER, NULL},
     [LOOP_ARCTAN2_F64] = {"arctan2", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_ARCTAN2_F64_WRAPPER, NULL},
+    [LOOP_COS_F64] = {"cos", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_COS_F64_WRAPPER, NULL},
+    [LOOP_SIN_F64] = {"sin", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_SIN_F64_WRAPPER, NULL},
+    [LOOP_EXP_F64] = {"exp", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_EXP_F64_WRAPPER, NULL},
+    [LOOP_CBRT_F64] = {"cbrt", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_CBRT_F64_WRAPPER, NULL},
 };
 
 // Return the ufunc numpy._core.umath.<name> as a new reference, or NULL with
@@ -1036,6 +1128,10 @@ hk_hook hk_loop_hooks[] = {
 #if defined(__aarch64__) || defined(__x86_64__)
     {"loop.remainder.f64", loop_apply, loop_remove, LOOP_REMAINDER_F64, false},
     {"loop.arctan2.f64", loop_apply, loop_remove, LOOP_ARCTAN2_F64, false},
+    {"loop.cos.f64", loop_apply, loop_remove, LOOP_COS_F64, false},
+    {"loop.sin.f64", loop_apply, loop_remove, LOOP_SIN_F64, false},
+    {"loop.exp.f64", loop_apply, loop_remove, LOOP_EXP_F64, false},
+    {"loop.cbrt.f64", loop_apply, loop_remove, LOOP_CBRT_F64, false},
 #endif
     {NULL, NULL, NULL, 0, false},
 };

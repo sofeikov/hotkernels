@@ -684,6 +684,11 @@ def installation_checks() -> Summary:
     np.arctan2(np.ones(1000), np.ones(1000))
     checks.append(("inexact arctan2 is taken under install(inexact=True)",
                    binding.counters()[0]["atan2_inexact_f64"] == 1))
+    for ufunc, kname in ((np.cos, "cos_inexact_f64"), (np.sin, "sin_inexact_f64"),
+                         (np.exp, "exp_inexact_f64"), (np.cbrt, "cbrt_inexact_f64")):
+        ufunc(np.ones(1000))
+        checks.append((f"inexact {ufunc.__name__} is taken under install(inexact=True)",
+                       binding.counters()[0][kname] == 1))
 
     hotkernels.uninstall()
     binding.reset_counters()

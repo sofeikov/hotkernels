@@ -4002,7 +4002,7 @@ def comparisons_selected_by(library: Iterable[str]) -> frozenset:
     return frozenset(found)
 
 
-def _install_package() -> None:
+def _install_package(inexact: bool = False) -> None:
     """Have `hotkernels.install()` in effect, unless it is already or the package is not there.
 
     The layer makes the calls the eager program makes, so the package's
@@ -4010,6 +4010,12 @@ def _install_package() -> None:
     (docs/lazy-design.md, "With `hotkernels.install()`"), and a program
     gains from both: the kernels of this module for its expressions, the
     package's for the single calls between them.
+
+    Args:
+        inexact: Forwarded to `hotkernels.install(inexact=inexact)` so callers
+            can opt in to the package's inexact float64 math kernels while
+            keeping lazy/fused results bit-identical to eager runs under the
+            same installation.
     """
     global _installed_here
     try:
@@ -4018,11 +4024,11 @@ def _install_package() -> None:
         return
     if hotkernels.report().installed:
         return
-    hotkernels.install()
+    hotkernels.install(inexact=inexact)
     _installed_here = hotkernels.report().installed
 
 
-def enable(install: bool = True) -> bool:
+def enable(install: bool = True, inexact: bool = False) -> bool:
     """Have computations planned for fusion from now on, with the package's own kernels installed as well.
 
     Args:
@@ -4030,6 +4036,8 @@ def enable(install: bool = True) -> bool:
             which is how the layer is meant to be run. False for a tool
             that sees to the installation itself, or that measures the
             layer without it.
+        inexact: Forwarded to `hotkernels.install(inexact=inexact)` when
+            `install` is True and hotkernels is not already installed.
 
     Returns:
         True when the fused kernels are built and in use. False when the
@@ -4066,7 +4074,7 @@ def enable(install: bool = True) -> bool:
     array.quick_numbers(QUICK_NUMBERS, BARE_NUMBERS)
     array.bare_arrays(BARE_ARRAYS)
     if install and not _installed_here:
-        _install_package()
+        _install_package(inexact=inexact)
     return True
 
 

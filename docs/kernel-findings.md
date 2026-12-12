@@ -1324,6 +1324,22 @@ Open, from the x86-64 kernels. Each is a person's to decide; the kernels as comm
 7. **Stores past the caches below 24 MB of output?** They are 1.3x faster from 2 MB in a micro-benchmark, and leave an output that would otherwise sit in the third-level cache out of every cache. The kernels use them from 24 MB, the size of that cache.
 8. **`interp_f64`'s reference.** Corrected in a pull request of its own ([issue 73](https://github.com/sofeikov/hotkernels/issues/73)) and merged. CI checks it on both architectures (157,062 cases pass on each), and the x86-64 kernel's figures are from a locked run. Nothing is left to decide.
 
+## Clean-room inexact float64 math (`cos_inexact_f64`, `sin_inexact_f64`, `exp_inexact_f64`, `cbrt_inexact_f64`)
+
+Built for [issue 315](https://github.com/sofeikov/hotkernels/issues/315) following `atan2_inexact_f64`: four clean-room, table-free leaf assembly kernels on both ARM64 NEON and x86-64 AVX2, installed only with `hotkernels.install(inexact=True)` (design and whole-program measurements in [docs/lazy-inexact-design.md](lazy-inexact-design.md#what-was-built)).
+
+| Kernel | Method | Accuracy vs exact | M1 Pro: 1M vs NumPy (overall vs C) | i5-14600KF: 1M vs NumPy (overall vs C) |
+|---|---|---|---|---|
+| `exp_inexact_f64` | 2-term $\ln 2$ reduction + degree-11 minimax polynomial + split $2^{k_1} \cdot 2^{k_2}$ scaling | $\le 1$ ULP | 5.43x (`random`) / 2.35x (`decay`), 3.08x vs C | 4.46x / 4.47x, 4.49x vs C |
+| `cbrt_inexact_f64` | Exponent divmod by 3 + $2^{54}$ subnormal norm + degree-4 seed + 2 Halley steps | $\le 0.51$ ULP (4 ULP vs glibc `cbrt`) | 1.43x (`random` / `lab`), 1.35x vs C | 9.89x / 10.2x, 9.94x vs C |
+| `cos_inexact_f64` | 3-term Cody–Waite with exact Knuth `TwoSum` + branchless unified single degree-7 polynomial (blending `sin`/`cos` coeffs by `q & 1`) + 192-bit Payne–Hanek scalar fallback for $|x| > 2^{20}$ | $\le 1$ ULP | 3.27x (`random`) / 3.29x (`solar`), 2.49x vs C | 6.95x / 7.74x, 5.20x vs C |
+| `sin_inexact_f64` | Same unified single-polynomial core with quadrant phase offset | $\le 1$ ULP | 3.23x (`random`) / 3.27x (`solar`), 2.54x vs C | 7.65x / 7.62x, 5.46x vs C |
+
+Two findings from building them:
+
+- **Branchless single-polynomial `cos`/`sin` beats evaluating both `sin` and `cos` by ~30% on ARM64.** Evaluating both degree-17 `sin` and degree-18 `cos` polynomials plus double-double `r^2`/`r^3` took 3.53 ms per million on the Apple M1 Pro — slower than Apple `libm` on monotonic arrays where quadrant branches predict (~3.2 ms). Blending the 8 coefficients `(s_i, c_i)` per lane by `q & 1` after exact Knuth `TwoSum` + `FastTwoSum` range reduction halves the FP ops per vector, bringing ARM64 down to 2.52–2.56 ms (3.27–3.29x vs NumPy) and x86-64 to 1.55–1.57 ms (7.6–8.1x vs NumPy) with zero errors above 1 ULP across all 35,780 judge cases and 10M random/adversarial inputs.
+- **Linux glibc `cbrt(double)` deviates by up to 3.6 ULP from exact.** Verified against 50-digit `Decimal` over 20,000 random float64 values, `cbrt_inexact_f64` is 99.61% exact (0 ULP), 0.39% 1 ULP, and 0 above 1 ULP, while glibc's scalar `cbrt` hits up to 3 ULP (3.6 ULP in glibc's `libm-test-ulps`). `kernels/cbrt_inexact_f64/spec.py` and `hooks.py` therefore allow 4 ULP when comparing against `np.cbrt`.
+
 ## What is next
 
 - Re-run every kernel locked after this is merged, record the results and generate the leaderboard.

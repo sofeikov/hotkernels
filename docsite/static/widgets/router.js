@@ -1019,6 +1019,102 @@ const STATEMENTS = [
             : "macOS's atan2, two elements at a time, on blocks of 256 gathered from the columns") },
     ],
   },
+  { // hook_ufunc.c call_lane; below it hook_loop.c loop_cos_f64 under install(inexact=True) (docs/lazy-inexact-design.md).
+    family: ELEM, code: "np.cos(x)", array: "x", detour: "3 to 4 ns",
+    layouts: [{ label: "contiguous", ok: true }, { label: "strided, x[::2]", ok: false }],
+    types: [T("float64", LANE, { inexact: inexactKernel("cos_inexact_f64") }), T("float32", LANE), OTHER],
+    typeText: "float64 takes cos_inexact_f64 under install(inexact=True); small arrays also go through the ufunc lane",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: true, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "ufunc", checks: (c) => common(c, { layout: "x is contiguous (any shape)",
+        size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
+        given: LANE_GIVEN }),
+        serve: (c) => (c.type.inexact && c.extra.inexact
+          ? kernel("cos_inexact_f64", "called by the lane as NumPy's float64 cos loop (inexact=True)")
+          : LANE) },
+      { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.inexact),
+        via: "The lane passes the call on. NumPy runs its cos ufunc, which calls its loop for float64.",
+        checks: (c) => [
+          check("install(inexact=True) was asked for: default install() does not hook loop.cos.f64", Boolean(c.extra.inexact)),
+          check("the output does not step by zero, and is x itself or shares no memory with it", true),
+        ],
+        serve: (c) => kernel("cos_inexact_f64", c.layoutOk
+          ? "clean-room Cody-Waite + unified Taylor + Payne-Hanek within 1 ULP, four elements at a time"
+          : "clean-room cos within 1 ULP, on blocks of 256 gathered from strided x") },
+    ],
+  },
+  { // hook_ufunc.c call_lane; below it hook_loop.c loop_sin_f64 under install(inexact=True) (docs/lazy-inexact-design.md).
+    family: ELEM, code: "np.sin(x)", array: "x", detour: "3 to 4 ns",
+    layouts: [{ label: "contiguous", ok: true }, { label: "strided, x[::2]", ok: false }],
+    types: [T("float64", LANE, { inexact: inexactKernel("sin_inexact_f64") }), T("float32", LANE), OTHER],
+    typeText: "float64 takes sin_inexact_f64 under install(inexact=True); small arrays also go through the ufunc lane",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: true, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "ufunc", checks: (c) => common(c, { layout: "x is contiguous (any shape)",
+        size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
+        given: LANE_GIVEN }),
+        serve: (c) => (c.type.inexact && c.extra.inexact
+          ? kernel("sin_inexact_f64", "called by the lane as NumPy's float64 sin loop (inexact=True)")
+          : LANE) },
+      { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.inexact),
+        via: "The lane passes the call on. NumPy runs its sin ufunc, which calls its loop for float64.",
+        checks: (c) => [
+          check("install(inexact=True) was asked for: default install() does not hook loop.sin.f64", Boolean(c.extra.inexact)),
+          check("the output does not step by zero, and is x itself or shares no memory with it", true),
+        ],
+        serve: (c) => kernel("sin_inexact_f64", c.layoutOk
+          ? "clean-room Cody-Waite + unified Taylor + Payne-Hanek within 1 ULP, four elements at a time"
+          : "clean-room sin within 1 ULP, on blocks of 256 gathered from strided x") },
+    ],
+  },
+  { // hook_ufunc.c call_lane; below it hook_loop.c loop_exp_f64 under install(inexact=True) (docs/lazy-inexact-design.md).
+    family: ELEM, code: "np.exp(x)", array: "x", detour: "3 to 4 ns",
+    layouts: [{ label: "contiguous", ok: true }, { label: "strided, x[::2]", ok: false }],
+    types: [T("float64", LANE, { inexact: inexactKernel("exp_inexact_f64") }), T("float32", LANE), OTHER],
+    typeText: "float64 takes exp_inexact_f64 under install(inexact=True); small arrays also go through the ufunc lane",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: true, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "ufunc", checks: (c) => common(c, { layout: "x is contiguous (any shape)",
+        size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
+        given: LANE_GIVEN }),
+        serve: (c) => (c.type.inexact && c.extra.inexact
+          ? kernel("exp_inexact_f64", "called by the lane as NumPy's float64 exp loop (inexact=True)")
+          : LANE) },
+      { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.inexact),
+        via: "The lane passes the call on. NumPy runs its exp ufunc, which calls its loop for float64.",
+        checks: (c) => [
+          check("install(inexact=True) was asked for: default install() does not hook loop.exp.f64", Boolean(c.extra.inexact)),
+          check("the output does not step by zero, and is x itself or shares no memory with it", true),
+        ],
+        serve: (c) => kernel("exp_inexact_f64", c.layoutOk
+          ? "clean-room Cody-Waite + Chebyshev degree-12 within 1 ULP, four elements at a time"
+          : "clean-room exp within 1 ULP, on blocks of 256 gathered from strided x") },
+    ],
+  },
+  { // hook_ufunc.c call_lane; below it hook_loop.c loop_cbrt_f64 under install(inexact=True) (docs/lazy-inexact-design.md).
+    family: ELEM, code: "np.cbrt(x)", array: "x", detour: "3 to 4 ns",
+    layouts: [{ label: "contiguous", ok: true }, { label: "strided, x[::2]", ok: false }],
+    types: [T("float64", LANE, { inexact: inexactKernel("cbrt_inexact_f64") }), T("float32", LANE), OTHER],
+    typeText: "float64 takes cbrt_inexact_f64 under install(inexact=True); small arrays also go through the ufunc lane",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: true, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "ufunc", checks: (c) => common(c, { layout: "x is contiguous (any shape)",
+        size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
+        given: LANE_GIVEN }),
+        serve: (c) => (c.type.inexact && c.extra.inexact
+          ? kernel("cbrt_inexact_f64", "called by the lane as NumPy's float64 cbrt loop (inexact=True)")
+          : LANE) },
+      { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.inexact),
+        via: "The lane passes the call on. NumPy runs its cbrt ufunc, which calls its loop for float64.",
+        checks: (c) => [
+          check("install(inexact=True) was asked for: default install() does not hook loop.cbrt.f64", Boolean(c.extra.inexact)),
+          check("the output does not step by zero, and is x itself or shares no memory with it", true),
+        ],
+        serve: (c) => kernel("cbrt_inexact_f64", c.layoutOk
+          ? "clean-room div-3 + degree-5 poly + TwoProd Halley step within 0.51 ULP of exact, four elements at a time"
+          : "clean-room cbrt within 0.51 ULP of exact, on blocks of 256 gathered from strided x") },
+    ],
+  },
   { // hook_bottleneck.c call_nanmean and the column kernels.
     family: BN, code: "bn.nanmean(a, axis=0)", array: "a", sizes: false, fallback: "bottleneck",
     types: [T("float64", kernel("nanmean_cols_f64")), OTHER], typeText: "elements are float64",
