@@ -86,10 +86,19 @@ The judge times one distribution, `mostly_misses`, whose test values are drawn f
 |---|---|---|---|
 | all in [0, 4096) | base 0, three tables (compare loop below n = 64) | 0.112 | 5.8x / 2.9x / 2.2x |
 | all in [0, 65535), not all below 4096 | base 0, four tables (compare loop below n = 96) | 0.134 | 4.9x / 2.6x / 2.1x |
-| all within 32,767 of `test[0]`, e.g. negative or large values close together | base `test[0] - 0x7FFF`, four tables (compare loop below n = 96) | 0.172–0.179 | 3.7x / 2.1x / 1.6x |
+| all within 65,534 of each other (any order), span < 4,096, outside `[0, 4096)` | base `min(test)`, three tables (compare loop below n = 64) | 0.191 | ~3.5x |
+| all within 65,534 of each other (any order), span 4,096..65,534 | base `min(test)`, four tables (compare loop below n = 96) | 0.205–0.219 | ~3.1x |
 | anything else, e.g. unrelated 64-bit values | 64-bit compares | 0.666 | 0.99x / 0.97x / 0.87x |
 
-So for test values that do not fit a 16-bit window the kernel is no faster than naive C, and at n = 16 it is about 13% slower, because it has tried and rejected the two narrow set-ups before starting. A set that fits a 16-bit window but is not within 32,767 of its first value (for example {0, 60000} shifted negative) also takes the 64-bit loop.
+So for test values that do not fit a 16-bit window (span > 65,534) the kernel is no faster than naive C, and at n = 16 it is about 13% slower, because it has tried and rejected the two narrow set-ups before starting.
+
+## 10. Base from the smallest test value (issue #12)
+
+- **Idea:** replace `base = test[0] - 0x7FFF` with `base = min(test[0..7])` (signed 64-bit) so any 8 test values spanning at most 65,534 take the narrow path regardless of their order, and sets spanning under 4,096 away from zero take a biased three-table loop (`Lbiased_table3`, from `n = 64`). Dispatch base 0 via the bitwise OR of the 8 test values so `q0..q3` stay intact on fallback; `Lbiased_setup` computes signed `min` and `max` in NEON without reloading `test` and tests `(uint64)max - (uint64)min <= 0xFFFE`, while `Lwide_setup` broadcasts directly from `q0..q3` with eight `dup` instead of eight `ld1r` reloads.
+- **check:** pass (22,125 cases), plus 17 boundary test sets across 12 sizes (spans 4,095 / 4,096 / 65,534 / 65,535, `0xFFFF` OR with and without `65,535`, `INT64_MIN` / `INT64_MAX`, negative/positive spans)
+- **compare:** no significant difference, 1.001x [1.000 – 1.002] (`mostly_misses`: 1.00x [1.00 – 1.00]; `wide_values`: 1.00x [1.00 – 1.00])
+- **Kept:** yes (removes the order dependence filed in issue #12 with no regression on either timed distribution)
+- **Notes:** On the order-dependent test set from issue #12 at `n = 65,536`, `[-10, 59990, 5, 100, 1000, 20000, 40000, 30000]` now runs at 0.205 ns/elem (down from 0.675 ns/elem), matching `[30000, 59990, ..., -10]` (0.219 ns/elem). A shifted `< 4096`-span set `[1000000..1004000]` runs at 0.191 ns/elem via the biased three-table loop.
 
 ## Final result
 
@@ -97,7 +106,6 @@ So for test values that do not fit a 16-bit window the kernel is no faster than 
 
 ## Not tried, and why
 
-- **Choosing the base as the smallest test value** instead of `test[0] - 0x7FFF`. It would accept any set that fits a 16-bit window and let close-together sets away from zero use the three-table loop. The judge's distribution never takes the biased path, so `compare` could not have shown a gain.
 - **A 32-bit key path** for sets that fit a 32-bit window but not a 16-bit one (8 compares on vectors of four keys, about 80 instructions per 16 elements against 128). Same reason.
 - **`eor3` instead of the OR tree** in the compare loops (four instructions instead of seven per vector). It needs the test keys arranged so that no value appears an even number of times among seven of them; the check costs more than it saves at n = 16, the only timed size that still uses a compare loop.
 - **A cheaper table build.** Several formulations were worked out on paper (bit-matrix transpose of one-hot rows, building two entries per compare, 64-bit variable shifts); all came to about 23 instructions per table, the same as the current one.

@@ -78,9 +78,9 @@ Three patterns are worth reading out of that table:
 
 ## Where a result is narrower than its number
 
-### `np.isin`: it depends on the test values, and on their order
+### `np.isin`: it depends on the test values
 
-The 75.6x over NumPy applies when all eight test values lie between 0 and 65,534, or within 32,767 of the first one. For arbitrary 64-bit values the kernel is the compiled C: 1.83x over NumPy. Because the second window is centred on the first test value, the same set of values can be fast in one order and slow in another. At 16 elements the kernel is slower than naive C on wide values (0.87x), because it has tried and rejected the fast set-ups first.
+The 75.6x over NumPy applies when all eight test values lie within 65,534 of each other (initially centred on the first test value, later changed to subtract the smallest test value so the order does not matter). For arbitrary 64-bit values the kernel is the compiled C: 1.83x over NumPy. At 16 elements the kernel is slower than naive C on wide values (0.87x), because it has tried and rejected the fast set-ups first.
 
 ### `np.clip`: it depends on the bounds, and with a zero bound on the data
 

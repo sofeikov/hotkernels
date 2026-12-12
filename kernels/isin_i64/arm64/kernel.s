@@ -5,22 +5,22 @@
 // the test values and n.
 //
 // Narrow keys, when there is a base for which every test value minus base is
-// below 0xFFFF. Base 0 is tried first, then test[0] - 0x7FFF, which works
-// when all 8 test values lie within 32,767 of test[0]. Each element (minus
-// the base, if it is not 0) is narrowed from 64 to 16 bits with unsigned
-// saturation (uqxtn twice), which keeps values below 0xFFFF exact and turns
-// everything else into 0xFFFF. An element is in the set exactly when its
-// 16-bit key equals a test key, because no test key is 0xFFFF. The keys are
-// then matched in one of two ways:
+// below 0xFFFF. Base 0 is tried first, then the smallest test value (signed),
+// which works for any 8 test values whose span is at most 65,534 regardless of
+// their order. Each element (minus the base, if it is not 0) is narrowed from
+// 64 to 16 bits with unsigned saturation (uqxtn twice), which keeps values
+// below 0xFFFF exact and turns everything else into 0xFFFF. An element is in
+// the set exactly when its 16-bit key equals a test key, because no test key
+// is 0xFFFF. The keys are then matched in one of two ways:
 //
-//   - Nibble tables (Ltable, Ltable3, Lbiased_table), from n = 96. Each key
-//     is split into four nibbles, and each nibble looks up, in a 16-entry
-//     table for its position, a byte with one bit per test key: set when that
-//     test key has the same nibble there. A key equals test key j exactly
-//     when bit j is set in all four lookups, so the AND of the four is
-//     non-zero exactly for members. When base 0 is used and every test value
-//     is below 4096, the high byte of a key is looked up whole, which makes
-//     three lookups and three tables, and the tables are used from n = 64.
+//   - Nibble tables (Ltable, Ltable3, Lbiased_table, Lbiased_table3), from
+//     n = 96. Each key is split into four nibbles, and each nibble looks up,
+//     in a 16-entry table for its position, a byte with one bit per test key:
+//     set when that test key has the same nibble there. A key equals test key j
+//     exactly when bit j is set in all four lookups, so the AND of the four is
+//     non-zero exactly for members. When every test key is below 4096, the
+//     high byte of a key is looked up whole, which makes three lookups and
+//     three tables, and the tables are used from n = 64.
 //
 //   - smaller n (Lnarrow, Lbiased): 8 compares and an OR tree on vectors of
 //     eight keys.
@@ -241,81 +241,120 @@ _isin_i64:
     add     x10, x2, x3             // end of out
     sub     x3, x3, #16             // elements left after the first block
 
-    // Test keys: the test values narrowed like the elements. A key of 0xFFFF
-    // means that value is out of range for that base. Try base 0 first.
+    // Try base 0 first via the bitwise OR of all 8 test values:
+    //   - OR <= 0xFFF: every test value is in [0, 4095] (3-table path).
+    //   - OR >> 16 == 0 and no value is 0xFFFF: every value is in [0, 65534] (4-table path).
+    //   - Otherwise q0..q3 stay intact for Lbiased_setup (and Lwide_setup).
     ldp     q0, q1, [x1]
     ldp     q2, q3, [x1, #32]
-    movi    v30.16b, #0xff
+    orr     v4.16b, v0.16b, v1.16b
+    orr     v5.16b, v2.16b, v3.16b
+    orr     v4.16b, v4.16b, v5.16b
+    ext     v5.16b, v4.16b, v4.16b, #8
+    orr     v4.16b, v4.16b, v5.16b
+    fmov    x8, d4
+    cmp     x8, #0xfff
+    b.hi    Lcheck_base0_64k
     NARROW8 v0, v1, v2, v3
-    cmeq    v1.8h, v0.8h, v30.8h
-    umaxv   h1, v1.8h
-    fmov    w8, s1
-    cbnz    w8, Lbiased_setup
     cmp     x3, #TABLE3_MIN_N - 16
     b.lo    Lnarrow_setup
     adrp    x8, Liota@PAGE
     ldr     q22, [x8, Liota@PAGEOFF]
     movi    v20.16b, #0x0f
     movi    v21.16b, #0x01
-    umaxv   h1, v0.8h
-    fmov    w8, s1
-    cmp     w8, #4096
-    b.lo    Ltable3_setup           // largest test key below 4096
-    cmp     x3, #TABLE4_MIN_N - 16
-    b.lo    Lnarrow_setup
-    BUILDTABLES v0, 0
-    TABLELOOP Ltable, 0, 0
-Ltable3_setup:
     BUILDTABLES v0, 1
     TABLELOOP Ltable3, 0, 1
-Lnarrow_setup:
-    DUPKEYS v0
-    NARROWLOOP Lnarrow, 0
 
-Lbiased_setup:
-    ldp     q0, q1, [x1]
-    ldp     q2, q3, [x1, #32]
-    ldr     x8, [x1]
-    sub     x8, x8, #0x7000
-    sub     x8, x8, #0xfff          // base = test[0] - 0x7FFF
-    dup     v31.2d, x8
-    sub     v0.2d, v0.2d, v31.2d
-    sub     v1.2d, v1.2d, v31.2d
-    sub     v2.2d, v2.2d, v31.2d
-    sub     v3.2d, v3.2d, v31.2d
+Lcheck_base0_64k:
+    lsr     x11, x8, #16
+    cbnz    x11, Lbiased_setup
+    mov     w11, #0xffff
+    cmp     x8, x11
+    b.ne    Lbase0_64k_ok
+    dup     v30.2d, x11
+    cmeq    v4.2d, v0.2d, v30.2d
+    cmeq    v5.2d, v1.2d, v30.2d
+    cmeq    v6.2d, v2.2d, v30.2d
+    cmeq    v7.2d, v3.2d, v30.2d
+    orr     v4.16b, v4.16b, v5.16b
+    orr     v6.16b, v6.16b, v7.16b
+    orr     v4.16b, v4.16b, v6.16b
+    umaxv   s4, v4.4s
+    fmov    w11, s4
+    cbnz    w11, Lbiased_setup
+Lbase0_64k_ok:
     NARROW8 v0, v1, v2, v3
-    cmeq    v1.8h, v0.8h, v30.8h
-    umaxv   h1, v1.8h
-    fmov    w8, s1
-    cbnz    w8, Lwide_setup
     cmp     x3, #TABLE4_MIN_N - 16
-    b.hs    Lbiased_table_setup
-    DUPKEYS v0
-    NARROWLOOP Lbiased, 1
-Lbiased_table_setup:
+    b.lo    Lnarrow_setup
     adrp    x8, Liota@PAGE
     ldr     q22, [x8, Liota@PAGEOFF]
     movi    v20.16b, #0x0f
     movi    v21.16b, #0x01
     BUILDTABLES v0, 0
+    TABLELOOP Ltable, 0, 0
+Lnarrow_setup:
+    DUPKEYS v0
+    NARROWLOOP Lnarrow, 0
+
+Lbiased_setup:
+    // Signed min (v31.2d) and max (v18.2d) of test[0..7], preserving q0..q3
+    // so Lwide_setup can broadcast directly from registers without reloading.
+    cmgt    v4.2d, v0.2d, v1.2d
+    mov     v5.16b, v1.16b
+    bit     v5.16b, v0.16b, v4.16b  // max(v0, v1)
+    bsl     v4.16b, v1.16b, v0.16b  // min(v0, v1)
+    cmgt    v6.2d, v2.2d, v3.2d
+    mov     v7.16b, v3.16b
+    bit     v7.16b, v2.16b, v6.16b  // max(v2, v3)
+    bsl     v6.16b, v3.16b, v2.16b  // min(v2, v3)
+    cmgt    v16.2d, v4.2d, v6.2d
+    bsl     v16.16b, v6.16b, v4.16b // 2-lane min
+    cmgt    v17.2d, v5.2d, v7.2d
+    bsl     v17.16b, v5.16b, v7.16b // 2-lane max
+    ext     v4.16b, v16.16b, v16.16b, #8
+    ext     v5.16b, v17.16b, v17.16b, #8
+    cmgt    v31.2d, v16.2d, v4.2d
+    bsl     v31.16b, v4.16b, v16.16b // {min, min}
+    cmgt    v18.2d, v17.2d, v5.2d
+    bsl     v18.16b, v17.16b, v5.16b // {max, max}
+    sub     d18, d18, d31           // span = (uint64)max - (uint64)min
+    fmov    x8, d18
+    mov     w11, #0xfffe
+    cmp     x8, x11
+    b.hi    Lwide_setup
+    sub     v0.2d, v0.2d, v31.2d
+    sub     v1.2d, v1.2d, v31.2d
+    sub     v2.2d, v2.2d, v31.2d
+    sub     v3.2d, v3.2d, v31.2d
+    NARROW8 v0, v1, v2, v3
+    cmp     x3, #TABLE3_MIN_N - 16
+    b.lo    Lbiased_narrow_setup
+    adrp    x11, Liota@PAGE
+    ldr     q22, [x11, Liota@PAGEOFF]
+    movi    v20.16b, #0x0f
+    movi    v21.16b, #0x01
+    cmp     x8, #4096
+    b.lo    Lbiased_table3_setup
+    cmp     x3, #TABLE4_MIN_N - 16
+    b.lo    Lbiased_narrow_setup
+    BUILDTABLES v0, 0
     TABLELOOP Lbiased_table, 1, 0
+Lbiased_table3_setup:
+    BUILDTABLES v0, 1
+    TABLELOOP Lbiased_table3, 1, 1
+Lbiased_narrow_setup:
+    DUPKEYS v0
+    NARROWLOOP Lbiased, 1
 
 Lwide_setup:
-    ld1r    {v16.2d}, [x1]
-    add     x8, x1, #8
-    ld1r    {v17.2d}, [x8]
-    add     x8, x1, #16
-    ld1r    {v18.2d}, [x8]
-    add     x8, x1, #24
-    ld1r    {v19.2d}, [x8]
-    add     x8, x1, #32
-    ld1r    {v20.2d}, [x8]
-    add     x8, x1, #40
-    ld1r    {v21.2d}, [x8]
-    add     x8, x1, #48
-    ld1r    {v22.2d}, [x8]
-    add     x8, x1, #56
-    ld1r    {v23.2d}, [x8]
+    dup     v16.2d, v0.d[0]
+    dup     v17.2d, v0.d[1]
+    dup     v18.2d, v1.d[0]
+    dup     v19.2d, v1.d[1]
+    dup     v20.2d, v2.d[0]
+    dup     v21.2d, v2.d[1]
+    dup     v22.2d, v3.d[0]
+    dup     v23.2d, v3.d[1]
 Lwide:
     ldp     q0, q7, [x0]
     MEMBER  v24, v0, 2d, v1, v2, v3, v4, v5, v6
