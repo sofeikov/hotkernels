@@ -995,7 +995,7 @@ def _check_c_kernels(root: Path, text: str, kernels: dict[str, Kernel]) -> list[
     match = re.search(r"const C_KERNELS = \{(.*?)\};", text, flags=re.S)
     if not match:
         return [Drift(ROUTER_JS, None, "C_KERNELS is missing")]
-    listed = dict(re.findall(r"(\w+): \"(\w+)\"", match.group(1)))
+    listed = dict(re.findall(r"(\w+): \"([\w-]+)\"", match.group(1)))
     arch_dirs = {ARM64: "arm64", X86_64: "x86_64"}
     expected = {}
     for kernel in kernels.values():

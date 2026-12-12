@@ -110,3 +110,7 @@ The candidates the design lists for `maskfill_f64` (`docs/x86-64-design.md`), as
 Left untried: a sparse path for blocks with no selected element (at 5% selected, one block of 32 in five is empty, too few to pay for a branch the predictor cannot learn).
 
 Found here and worth trying on ARM64: nothing; the kernel ships there as its naive C.
+
+## Principle 4 verdict (issue 277)
+
+Re-timed with 3-round `uv run judge run maskfill_f32` on the Intel Core i5-14600KF (load 1.24 -> 1.23): `1.13x [1.10 – 1.15]` overall vs naive C (`1.10x` half-selected with `1.00x n.s.` at 4M–16M and `0.86x` at `n = 64`; `1.15x` few-selected with `1.04x–1.06x` at 4M–16M). Clang already compiles `naive.c` to `vmaskmovps`. Below principle 4's `1.20x` bar with no large-size win; `x86_64/kernel.s` removed and this kernel now ships as C on both architectures.
