@@ -1748,7 +1748,7 @@ code_is_permanently_ineligible(PyCodeObject *code)
                 strstr(fn, "/numpy/") != NULL ||
                 strstr(fn, "/prototypes/lazy/") != NULL ||
                 strstr(fn, "/lib/python") != NULL ||
-                strstr(fn, "/hotkernels/") != NULL) {
+                strstr(fn, "/hotkernels/src/") != NULL) {
                 return 1;
             }
         }

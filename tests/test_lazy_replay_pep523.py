@@ -348,6 +348,20 @@ def test_output_ownership_aliasing_and_zero_refcount_leaks() -> None:
     assert replay.stats()["hits"] >= 5000
 
 
+def test_checkout_path_named_hotkernels_still_replays() -> None:
+    """A function whose filename lies under a directory named `hotkernels` is not rejected."""
+    ns: dict[str, object] = {"np": np}
+    code = compile("def f(x):\n    return np.exp(x) + 1.0\n", "/tmp/hotkernels/checkout/tests/example.py", "exec")
+    exec(code, ns)
+    f = ns["f"]
+    x = np.linspace(-1.0, 1.0, 16)
+    ref = f(x)
+    replay.enable()
+    for _ in range(3):
+        _assert_bit_exact(f(x), ref)
+    assert replay.stats()["hits"] == 1
+
+
 def test_debugger_trace_coexistence() -> None:
     """`sys.settrace` sees calls normally, and replay resumes after detach."""
     def f(x: np.ndarray) -> np.ndarray:
