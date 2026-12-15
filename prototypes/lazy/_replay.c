@@ -1,7 +1,7 @@
 /* Zero-friction PEP 523 straight-line tape replay for small/medium NumPy functions.
  *
- * Targets CPython 3.12 (PY_VERSION_HEX 0x030Cxxxx) and NumPy 2.x.
- * See docs/lazy-pep523-replay-design.md and issue #511.
+ * Targets CPython 3.12, 3.13 and 3.14 GIL builds and NumPy 2.x.
+ * See docs/lazy-pep523-replay-design.md and issues #511, #528.
  *
  * Architecture:
  *   1. PEP 523 frame evaluation hook (`_PyInterpreterState_SetEvalFrameFunc`) intercepts
@@ -19,14 +19,21 @@
  */
 #define PY_SSIZE_T_CLEAN
 #include <patchlevel.h>
-#if PY_VERSION_HEX >= 0x030C0000 && PY_VERSION_HEX < 0x030D0000
-#define REPLAY_SUPPORTED 1
+#if PY_VERSION_HEX >= 0x030C0000 && PY_VERSION_HEX < 0x030F0000
+#define REPLAY_VERSION_IN_RANGE 1
 #define Py_BUILD_CORE
+#else
+#define REPLAY_VERSION_IN_RANGE 0
+#endif
+#include <Python.h>
+/* Free-threaded builds use deferred/tagged stack references this shim does
+ * not reproduce; they compile the no-op module so replay.supported() is False. */
+#if REPLAY_VERSION_IN_RANGE && !defined(Py_GIL_DISABLED)
+#define REPLAY_SUPPORTED 1
 #else
 #define REPLAY_SUPPORTED 0
 #endif
 
-#include <Python.h>
 #include <fenv.h>
 #include <math.h>
 #include <stdint.h>
@@ -40,8 +47,15 @@
 #include <numpy/ufuncobject.h>
 
 #if REPLAY_SUPPORTED
-#include <internal/pycore_frame.h>
+#include <internal/pycore_interp.h>
 #include <internal/pycore_ceval.h>
+#if PY_VERSION_HEX >= 0x030E0000
+#include <internal/pycore_interpframe.h>
+#include <internal/pycore_stackref.h>
+#include <internal/pycore_instruments.h>
+#else
+#include <internal/pycore_frame.h>
+#endif
 #endif
 
 /* ------------------------------------------------------------------------- */
@@ -595,6 +609,216 @@ static struct {
 } g_stats;
 
 /* ------------------------------------------------------------------------- */
+/* CPython 3.12–3.14 PEP 523 frame shim (isolated for portability)           */
+/* ------------------------------------------------------------------------- */
+
+#if REPLAY_SUPPORTED
+
+#if PY_VERSION_HEX >= 0x030E0000
+static inline PyCodeObject *
+frame_get_code(struct _PyInterpreterFrame *frame)
+{
+    _PyStackRef executable = frame->f_executable;
+    if (PyStackRef_IsNull(executable) || PyStackRef_IsTaggedInt(executable)) {
+        return NULL;
+    }
+    PyObject *obj = PyStackRef_AsPyObjectBorrow(executable);
+    if (obj == NULL || !PyCode_Check(obj)) {
+        return NULL;
+    }
+    return (PyCodeObject *)obj;
+}
+
+static inline PyObject *
+frame_get_func_new_ref(struct _PyInterpreterFrame *frame)
+{
+    _PyStackRef func = frame->f_funcobj;
+    if (PyStackRef_IsNull(func) || PyStackRef_IsTaggedInt(func)) {
+        return NULL;
+    }
+    return PyStackRef_AsPyObjectNew(func);
+}
+
+static inline PyObject *
+frame_local_get(struct _PyInterpreterFrame *frame, int idx)
+{
+    _PyStackRef ref = frame->localsplus[idx];
+    if (PyStackRef_IsNull(ref) || PyStackRef_IsTaggedInt(ref)) {
+        return NULL;
+    }
+    return PyStackRef_AsPyObjectBorrow(ref);
+}
+
+static inline int
+frame_local_get_tagged_int(struct _PyInterpreterFrame *frame, int idx, int64_t *out)
+{
+    _PyStackRef ref = frame->localsplus[idx];
+    if (PyStackRef_IsTaggedInt(ref)) {
+        *out = (int64_t)PyStackRef_UntagInt(ref);
+        return 1;
+    }
+    return 0;
+}
+
+static inline PyObject *
+frame_local_new_ref(struct _PyInterpreterFrame *frame, int idx)
+{
+    _PyStackRef ref = frame->localsplus[idx];
+    if (PyStackRef_IsNull(ref)) {
+        return NULL;
+    }
+    if (PyStackRef_IsTaggedInt(ref)) {
+        return PyLong_FromLongLong((long long)PyStackRef_UntagInt(ref));
+    }
+    return PyStackRef_AsPyObjectNew(ref);
+}
+#else
+static inline PyCodeObject *
+frame_get_code(struct _PyInterpreterFrame *frame)
+{
+#if PY_VERSION_HEX >= 0x030D0000
+    PyObject *executable = frame->f_executable;
+    if (executable == NULL || !PyCode_Check(executable)) {
+        return NULL;
+    }
+    return (PyCodeObject *)executable;
+#else
+    return frame->f_code;
+#endif
+}
+
+static inline PyObject *
+frame_get_func_new_ref(struct _PyInterpreterFrame *frame)
+{
+    return Py_XNewRef(frame->f_funcobj);
+}
+
+static inline PyObject *
+frame_local_get(struct _PyInterpreterFrame *frame, int idx)
+{
+    return frame->localsplus[idx];
+}
+
+static inline int
+frame_local_get_tagged_int(struct _PyInterpreterFrame *frame, int idx, int64_t *out)
+{
+    (void)frame;
+    (void)idx;
+    (void)out;
+    return 0;
+}
+
+static inline PyObject *
+frame_local_new_ref(struct _PyInterpreterFrame *frame, int idx)
+{
+    PyObject *v = frame->localsplus[idx];
+    return v == NULL ? NULL : Py_NewRef(v);
+}
+#endif
+
+static inline int
+frame_can_pop_fast(PyThreadState *tstate, struct _PyInterpreterFrame *frame)
+{
+    if (frame->owner != FRAME_OWNED_BY_THREAD || frame->frame_obj != NULL) {
+        return 0;
+    }
+    _PyStackChunk *chunk = tstate->datastack_chunk;
+    if (chunk == NULL) {
+        return 0;
+    }
+    return (PyObject **)frame > &chunk->data[0] && (PyObject **)frame < tstate->datastack_top;
+}
+
+static inline int
+monitoring_is_active(PyThreadState *tstate, PyCodeObject *code)
+{
+    const uint8_t *global_tools = tstate->interp->monitors.tools;
+    for (size_t i = 0; i < sizeof(tstate->interp->monitors.tools); i++) {
+        if (global_tools[i] != 0) {
+            return 1;
+        }
+    }
+    _PyCoMonitoringData *mon = code->_co_monitoring;
+    if (mon != NULL) {
+        const uint8_t *local_tools = mon->local_monitors.tools;
+        for (size_t i = 0; i < sizeof(mon->local_monitors.tools); i++) {
+            if (local_tools[i] != 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline int
+frame_is_instrumented(PyThreadState *tstate, PyCodeObject *code)
+{
+    return tstate->c_tracefunc != NULL ||
+           tstate->c_profilefunc != NULL ||
+           tstate->tracing != 0 ||
+           monitoring_is_active(tstate, code);
+}
+
+static inline void
+frame_clear_and_pop_fast(PyThreadState *tstate, struct _PyInterpreterFrame *frame)
+{
+#if PY_VERSION_HEX >= 0x030E0000
+    _PyStackRef *sp = frame->stackpointer;
+    _PyStackRef *locals = frame->localsplus;
+    frame->stackpointer = locals;
+    while (sp > locals) {
+        sp--;
+        PyStackRef_XCLOSE(*sp);
+    }
+    Py_CLEAR(frame->f_locals);
+    PyStackRef_CLEAR(frame->f_funcobj);
+    PyStackRef_CLEAR(frame->f_executable);
+#elif PY_VERSION_HEX >= 0x030D0000
+    int stacktop = frame->stacktop;
+    frame->stacktop = 0;
+    for (int i = 0; i < stacktop; i++) {
+        Py_XDECREF(frame->localsplus[i]);
+    }
+    Py_CLEAR(frame->f_locals);
+    Py_XDECREF(frame->f_funcobj);
+    Py_XDECREF(frame->f_executable);
+#else
+    int n = frame->f_code->co_nlocalsplus;
+    for (int i = 0; i < n; i++) {
+        Py_CLEAR(frame->localsplus[i]);
+    }
+    frame->stacktop = 0;
+    Py_CLEAR(frame->f_funcobj);
+    Py_CLEAR(frame->f_locals);
+    Py_DECREF(frame->f_code);
+#endif
+    tstate->datastack_top = (PyObject **)frame;
+}
+
+#else /* !REPLAY_SUPPORTED */
+
+struct _PyInterpreterFrame;
+
+static inline PyObject *
+frame_local_get(struct _PyInterpreterFrame *frame, int idx)
+{
+    (void)frame;
+    (void)idx;
+    return NULL;
+}
+
+static inline int
+frame_local_get_tagged_int(struct _PyInterpreterFrame *frame, int idx, int64_t *out)
+{
+    (void)frame;
+    (void)idx;
+    (void)out;
+    return 0;
+}
+
+#endif /* REPLAY_SUPPORTED */
+
+/* ------------------------------------------------------------------------- */
 /* Tape teardown                                                             */
 /* ------------------------------------------------------------------------- */
 
@@ -895,7 +1119,7 @@ check_ndarray(PyObject *obj, const InputSpec *in, void **out_data)
 }
 
 static int
-tape_check_guards(Tape *t, PyObject **locals, PyObject *f_globals, PyObject *f_builtins)
+tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_globals, PyObject *f_builtins)
 {
     /* 1. Globals & builtins dict watches.
      * Fast path: 1 integer compare when dict was untouched.
@@ -941,14 +1165,14 @@ tape_check_guards(Tape *t, PyObject **locals, PyObject *f_globals, PyObject *f_b
         switch (in->kind) {
         case IN_ARG_ARRAY: {
             void *ptr = NULL;
-            if (!check_ndarray(locals[in->arg_idx], in, &ptr)) {
+            if (!check_ndarray(frame_local_get(frame, in->arg_idx), in, &ptr)) {
                 return 0;
             }
             t->live_ptrs[in->buf_id] = ptr;
             break;
         }
         case IN_DICT_FAST: {
-            PyObject *d = locals[in->arg_idx];
+            PyObject *d = frame_local_get(frame, in->arg_idx);
             if (d == NULL || !PyDict_CheckExact(d)) {
                 return 0;
             }
@@ -964,7 +1188,7 @@ tape_check_guards(Tape *t, PyObject **locals, PyObject *f_globals, PyObject *f_b
             if (in->dict_fast_idx >= 0 && in->arg_idx < MAX_ARGS && dict_fast_ok[in->arg_idx]) {
                 obj = (PyObject *)in->cached_arr;
             } else {
-                PyObject *d = locals[in->arg_idx];
+                PyObject *d = frame_local_get(frame, in->arg_idx);
                 if (d == NULL || !PyDict_CheckExact(d)) {
                     return 0;
                 }
@@ -991,7 +1215,7 @@ tape_check_guards(Tape *t, PyObject **locals, PyObject *f_globals, PyObject *f_b
             break;
         }
         case IN_INT_LIST: {
-            PyObject *lst = locals[in->arg_idx];
+            PyObject *lst = frame_local_get(frame, in->arg_idx);
             if (lst == NULL || !PyList_CheckExact(lst) || PyList_GET_SIZE(lst) != in->list_len) {
                 return 0;
             }
@@ -1014,7 +1238,14 @@ tape_check_guards(Tape *t, PyObject **locals, PyObject *f_globals, PyObject *f_b
             break;
         }
         case IN_SCALAR_INT: {
-            PyObject *v = locals[in->arg_idx];
+            int64_t tagged = 0;
+            if (frame_local_get_tagged_int(frame, in->arg_idx, &tagged)) {
+                if (tagged != in->expected_int) {
+                    return 0;
+                }
+                break;
+            }
+            PyObject *v = frame_local_get(frame, in->arg_idx);
             if (v == NULL || !PyLong_CheckExact(v)) {
                 return 0;
             }
@@ -1026,7 +1257,7 @@ tape_check_guards(Tape *t, PyObject **locals, PyObject *f_globals, PyObject *f_b
             break;
         }
         case IN_SCALAR_FLOAT: {
-            PyObject *v = locals[in->arg_idx];
+            PyObject *v = frame_local_get(frame, in->arg_idx);
             if (v == NULL || !PyFloat_CheckExact(v)) {
                 return 0;
             }
@@ -1495,46 +1726,10 @@ discard_and_fallback:
 }
 
 /* ------------------------------------------------------------------------- */
-/* CPython 3.12 PEP 523 frame helpers (isolated for future porting)          */
+/* CPython 3.12–3.14 PEP 523 frame evaluation hook                           */
 /* ------------------------------------------------------------------------- */
 
 #if REPLAY_SUPPORTED
-
-static inline int
-frame_can_pop_fast(PyThreadState *tstate, _PyInterpreterFrame *frame)
-{
-    if (frame->owner != FRAME_OWNED_BY_THREAD || frame->frame_obj != NULL) {
-        return 0;
-    }
-    _PyStackChunk *chunk = tstate->datastack_chunk;
-    if (chunk == NULL) {
-        return 0;
-    }
-    return (PyObject **)frame > &chunk->data[0] && (PyObject **)frame < tstate->datastack_top;
-}
-
-static inline int
-frame_is_instrumented(PyThreadState *tstate, PyCodeObject *code)
-{
-    (void)code;
-    return tstate->c_tracefunc != NULL ||
-           tstate->c_profilefunc != NULL ||
-           tstate->tracing != 0;
-}
-
-static inline void
-frame_clear_and_pop_fast(PyThreadState *tstate, _PyInterpreterFrame *frame)
-{
-    int n = frame->f_code->co_nlocalsplus;
-    for (int i = 0; i < n; i++) {
-        Py_CLEAR(frame->localsplus[i]);
-    }
-    frame->stacktop = 0;
-    Py_CLEAR(frame->f_funcobj);
-    Py_CLEAR(frame->f_locals);
-    Py_DECREF(frame->f_code);
-    tstate->datastack_top = (PyObject **)frame;
-}
 
 static int
 code_is_permanently_ineligible(PyCodeObject *code)
@@ -1562,10 +1757,10 @@ code_is_permanently_ineligible(PyCodeObject *code)
 }
 
 static int
-args_or_globals_suggest_numpy(PyCodeObject *code, PyObject **locals, PyObject *f_globals)
+args_or_globals_suggest_numpy(PyCodeObject *code, struct _PyInterpreterFrame *frame, PyObject *f_globals)
 {
     for (int i = 0; i < code->co_argcount; i++) {
-        PyObject *v = locals[i];
+        PyObject *v = frame_local_get(frame, i);
         if (v != NULL && (PyArray_CheckExact(v) || PyDict_CheckExact(v) || PyList_CheckExact(v))) {
             return 1;
         }
@@ -1583,33 +1778,38 @@ args_or_globals_suggest_numpy(PyCodeObject *code, PyObject **locals, PyObject *f
 }
 
 static PyObject *
-invoke_trace_callback(PyThreadState *tstate, _PyInterpreterFrame *frame, CodeEntry *entry)
+invoke_trace_callback(PyThreadState *tstate, struct _PyInterpreterFrame *frame, CodeEntry *entry)
 {
-    PyCodeObject *code = frame->f_code;
+    PyCodeObject *code = frame_get_code(frame);
     int nargs = code->co_argcount;
-    PyObject *func = frame->f_funcobj;
+    PyObject *func = frame_get_func_new_ref(frame);
     if (func == NULL || !PyFunction_Check(func) || trace_callback == NULL) {
+        Py_XDECREF(func);
         entry->rejected = 1;
         return _PyEval_EvalFrameDefault(tstate, frame, 0);
     }
 
     PyObject *args_tup = PyTuple_New(nargs);
     if (args_tup == NULL) {
+        Py_DECREF(func);
         return NULL;
     }
     for (int i = 0; i < nargs; i++) {
-        PyObject *v = frame->localsplus[i];
+        PyObject *v = frame_local_new_ref(frame, i);
         if (v == NULL) {
             Py_DECREF(args_tup);
+            Py_DECREF(func);
+            if (PyErr_Occurred()) {
+                return NULL;
+            }
             entry->rejected = 1;
             return _PyEval_EvalFrameDefault(tstate, frame, 0);
         }
-        PyTuple_SET_ITEM(args_tup, i, Py_NewRef(v));
+        PyTuple_SET_ITEM(args_tup, i, v);
     }
 
     PyObject *f_globals = frame->f_globals;
     PyObject *f_builtins = frame->f_builtins;
-    Py_INCREF(func);
     Py_XINCREF(f_globals);
     Py_XINCREF(f_builtins);
 
@@ -1636,13 +1836,16 @@ invoke_trace_callback(PyThreadState *tstate, _PyInterpreterFrame *frame, CodeEnt
 }
 
 static PyObject *
-replay_eval_frame(PyThreadState *tstate, _PyInterpreterFrame *frame, int throwflag)
+replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int throwflag)
 {
     if (throwflag || in_trace || !replay_enabled) {
         return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
     }
 
-    PyCodeObject *code = frame->f_code;
+    PyCodeObject *code = frame_get_code(frame);
+    if (code == NULL) {
+        return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
+    }
     void *extra = NULL;
     if (PyUnstable_Code_GetExtra((PyObject *)code, code_extra_index, &extra) < 0) {
         PyErr_Clear();
@@ -1671,7 +1874,7 @@ replay_eval_frame(PyThreadState *tstate, _PyInterpreterFrame *frame, int throwfl
             free(entry);
             return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
         }
-        if (!args_or_globals_suggest_numpy(code, frame->localsplus, frame->f_globals)) {
+        if (!args_or_globals_suggest_numpy(code, frame, frame->f_globals)) {
             entry->rejected = 1;
             return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
         }
@@ -1698,7 +1901,7 @@ replay_eval_frame(PyThreadState *tstate, _PyInterpreterFrame *frame, int throwfl
     if (entry->n_tapes > 0) {
         for (int i = 0; i < entry->n_tapes; i++) {
             Tape *tape = entry->tapes[i];
-            if (tape_check_guards(tape, frame->localsplus, frame->f_globals, frame->f_builtins)) {
+            if (tape_check_guards(tape, frame, frame->f_globals, frame->f_builtins)) {
                 PyObject *res = NULL;
                 int rc = tape_execute(tape, &res);
                 if (rc == 1) {
@@ -2170,7 +2373,7 @@ static PyMethodDef replay_methods[] = {
 static struct PyModuleDef replay_module = {
     PyModuleDef_HEAD_INIT,
     "_replay",
-    "Zero-friction PEP 523 straight-line tape replay for CPython 3.12 and NumPy 2.x.",
+    "Zero-friction PEP 523 straight-line tape replay for CPython 3.12-3.14 GIL builds and NumPy 2.x.",
     -1,
     replay_methods,
 };

@@ -1,7 +1,9 @@
 """Correctness, guard-safety, errstate, and hygiene tests for PEP 523 tape replay (#511)."""
 from __future__ import annotations
 
+import cProfile
 import gc
+import pstats
 import sys
 import warnings
 
@@ -10,7 +12,10 @@ import pytest
 
 from prototypes.lazy import fuse, get_lazy, replay
 
-pytestmark = pytest.mark.skipif(not replay.supported(), reason="PEP 523 replay MVP targets CPython 3.12")
+pytestmark = pytest.mark.skipif(
+    not replay.supported(),
+    reason="PEP 523 replay targets CPython 3.12-3.14 GIL builds",
+)
 
 
 def _assert_bit_exact(actual: object, expected: object) -> None:
@@ -344,11 +349,12 @@ def test_output_ownership_aliasing_and_zero_refcount_leaks() -> None:
 
 
 def test_debugger_trace_coexistence() -> None:
-    """`sys.settrace` sees calls normally even when replay is enabled."""
+    """`sys.settrace` sees calls normally, and replay resumes after detach."""
     def f(x: np.ndarray) -> np.ndarray:
         return x * 2.0 + 1.0
 
     x = np.ones(16)
+    ref = f(x)
     replay.enable()
     for _ in range(3):
         f(x)
@@ -361,13 +367,176 @@ def test_debugger_trace_coexistence() -> None:
             seen.append(frame.f_code.co_name)
         return None
 
+    hits_before = replay.stats()["hits"]
     sys.settrace(tracer)
     try:
         got = f(x)
     finally:
         sys.settrace(None)
-    _assert_bit_exact(got, x * 2.0 + 1.0)
+    _assert_bit_exact(got, ref)
     assert seen == ["f"]
+    assert replay.stats()["hits"] == hits_before
+    _assert_bit_exact(f(x), ref)
+    assert replay.stats()["hits"] == hits_before + 1
+
+
+def test_cprofile_coexistence() -> None:
+    """`cProfile` sees calls while attached, and replay resumes after detach."""
+    def f(x: np.ndarray) -> np.ndarray:
+        return x * 2.0 + 1.0
+
+    x = np.ones(16)
+    ref = f(x)
+    replay.enable()
+    for _ in range(3):
+        _assert_bit_exact(f(x), ref)
+    assert replay.stats()["hits"] == 1
+
+    hits_before = replay.stats()["hits"]
+    profiler = cProfile.Profile()
+    profiler.enable()
+    try:
+        got = f(x)
+    finally:
+        profiler.disable()
+    _assert_bit_exact(got, ref)
+    assert any(key[2] == "f" for key in pstats.Stats(profiler).stats)
+    assert replay.stats()["hits"] == hits_before
+    _assert_bit_exact(f(x), ref)
+    assert replay.stats()["hits"] == hits_before + 1
+
+
+def test_monitoring_coexistence_and_detach() -> None:
+    """`sys.monitoring` global and local events see frames, and replay resumes when cleared."""
+    monitoring = sys.monitoring
+    tool_id = next((tid for tid in range(6) if monitoring.get_tool(tid) is None), None)
+    if tool_id is None:
+        pytest.skip("no free sys.monitoring tool id")
+
+    monitoring.use_tool_id(tool_id, "replay-test")
+    try:
+        def f(x: np.ndarray) -> np.ndarray:
+            return np.exp(x) + 1.0
+
+        def helper(v: np.ndarray) -> np.ndarray:
+            return v * 2.0
+
+        def caller(x: np.ndarray) -> np.ndarray:
+            return helper(x) + 1.0
+
+        x = np.linspace(-1.0, 1.0, 16)
+        ref_f = f(x)
+        ref_caller = caller(x)
+        replay.enable()
+        for _ in range(3):
+            _assert_bit_exact(f(x), ref_f)
+        for _ in range(3):
+            _assert_bit_exact(caller(x), ref_caller)
+
+        # Global PY_START events must run instead of the compiled tape.
+        starts: list[object] = []
+        monitoring.register_callback(
+            tool_id,
+            monitoring.events.PY_START,
+            lambda code, offset: starts.append(code),
+        )
+        hits_before = replay.stats()["hits"]
+        monitoring.set_events(tool_id, monitoring.events.PY_START)
+        try:
+            got = f(x)
+        finally:
+            monitoring.set_events(tool_id, 0)
+        _assert_bit_exact(got, ref_f)
+        assert f.__code__ in starts
+        assert replay.stats()["hits"] == hits_before
+        _assert_bit_exact(f(x), ref_f)
+        assert replay.stats()["hits"] == hits_before + 1
+
+        # Global CALL events must see the inlined helper call.
+        calls: list[tuple[object, object]] = []
+        monitoring.register_callback(
+            tool_id,
+            monitoring.events.CALL,
+            lambda code, offset, callable_obj, arg0: calls.append((code, callable_obj)),
+        )
+        hits_before = replay.stats()["hits"]
+        monitoring.set_events(tool_id, monitoring.events.CALL)
+        try:
+            got = caller(x)
+        finally:
+            monitoring.set_events(tool_id, 0)
+        _assert_bit_exact(got, ref_caller)
+        assert any(code is caller.__code__ and fn is helper for code, fn in calls)
+        assert replay.stats()["hits"] == hits_before
+        _assert_bit_exact(caller(x), ref_caller)
+        assert replay.stats()["hits"] == hits_before + 1
+
+        # Per-code LINE events are tracked in the local monitoring table.
+        lines: list[object] = []
+        monitoring.register_callback(
+            tool_id,
+            monitoring.events.LINE,
+            lambda code, line: lines.append(code),
+        )
+        monitoring.set_local_events(tool_id, f.__code__, monitoring.events.LINE)
+        hits_before = replay.stats()["hits"]
+        try:
+            got = f(x)
+        finally:
+            monitoring.set_local_events(tool_id, f.__code__, 0)
+        _assert_bit_exact(got, ref_f)
+        assert f.__code__ in lines
+        assert replay.stats()["hits"] == hits_before
+        _assert_bit_exact(f(x), ref_f)
+        assert replay.stats()["hits"] == hits_before + 1
+    finally:
+        monitoring.set_events(tool_id, 0)
+        for event in (
+            monitoring.events.PY_START,
+            monitoring.events.CALL,
+            monitoring.events.LINE,
+        ):
+            monitoring.register_callback(tool_id, event, None)
+        monitoring.free_tool_id(tool_id)
+
+
+def test_default_arguments_scalar_guards_and_refcounts() -> None:
+    """Default arguments, scalar guards, and frame cleanup keep refcounts stable."""
+    x = np.linspace(-1.0, 1.0, 32)
+    default = float(3.0)
+
+    def defaulted(a: np.ndarray, unused: float = default) -> np.ndarray:
+        return a * 2.0 + 1.0
+
+    def scaled(a: np.ndarray, k: int = 3) -> np.ndarray:
+        return a * float(k) + 1.0
+
+    ref_default = defaulted(x)
+    ref_scaled = scaled(x)
+    ref_scaled4 = scaled(x, 4)
+
+    replay.enable()
+    for _ in range(3):
+        _assert_bit_exact(defaulted(x), ref_default)
+    for _ in range(3):
+        _assert_bit_exact(scaled(x), ref_scaled)
+    assert replay.stats()["hits"] >= 2
+
+    hits_before = replay.stats()["hits"]
+    _assert_bit_exact(scaled(x, 3), ref_scaled)
+    assert replay.stats()["hits"] == hits_before + 1
+
+    # A different scalar value misses the guard and specializes a new tape.
+    _assert_bit_exact(scaled(x, 4), ref_scaled4)
+    _assert_bit_exact(scaled(x, 4), ref_scaled4)
+    assert replay.stats()["tapes_compiled"] >= 3
+
+    gc.collect()
+    rc_default = sys.getrefcount(default)
+    for _ in range(5000):
+        defaulted(x)
+    gc.collect()
+    assert sys.getrefcount(default) == rc_default
 
 
 def test_signed_zero_and_nan_in_reductions_and_clip() -> None:

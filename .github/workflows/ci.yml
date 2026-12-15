@@ -102,6 +102,14 @@ jobs:
       # places. Builds the fused kernels and the layer's C core. See
       # docs/lazy-laws-design.md.
       - run: uv run --group dev pytest -n "$DELIVERY_JOBS" tests/test_lazy_laws.py
+      # PEP 523 tape replay on every supported CPython minor version, on ARM64.
+      # The frame shim and cleanup differ per version; see
+      # docs/lazy-pep523-replay-design.md.
+      - name: PEP 523 replay tests per Python version
+        run: |
+          for version in 3.12 3.13 3.14; do
+            uv run --python "$version" --group dev pytest tests/test_lazy_replay_pep523.py
+          done
       # Kernels whose reference C differs by architecture (interp_f64 against
       # NumPy's ARM64 FMA build; nanstd_*_f64 against bottleneck's ARM64 build).
       # Kept in `judge` rather than fanned out across extra macOS jobs so the
@@ -192,6 +200,14 @@ jobs:
       # copies` with each copy broken in turn. And the tests of the self-test
       # install() runs. They time nothing.
       - run: uv run --group dev pytest -n auto tests
+      # PEP 523 tape replay on every supported CPython minor version, on x86-64.
+      # The frame shim and cleanup differ per version; see
+      # docs/lazy-pep523-replay-design.md.
+      - name: PEP 523 replay tests per Python version
+        run: |
+          for version in 3.12 3.13 3.14; do
+            uv run --python "$version" --group dev pytest tests/test_lazy_replay_pep523.py
+          done
 
   # Per-architecture `judge check` kernels on Linux x86-64, in parallel.
   judge-linux-kernels:

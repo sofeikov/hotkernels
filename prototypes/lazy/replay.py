@@ -3,13 +3,14 @@
     from prototypes.lazy import replay
     replay.enable()
 
-When enabled on CPython 3.12 with NumPy 2.x, hot Python functions operating on
-small/medium NumPy arrays are traced once by dual execution (computing real
-NumPy results while recording a flat IR tape), statically checked for purity,
-optimised (CSE, AOT fused-kernel matching, dead-scratch buffer reuse), and
-compiled into a C tape replayed directly from the PEP 523 frame hook.
+When enabled on CPython 3.12, 3.13 or 3.14 GIL builds with NumPy 2.x, hot
+Python functions operating on small/medium NumPy arrays are traced once by dual
+execution (computing real NumPy results while recording a flat IR tape),
+statically checked for purity, optimised (CSE, AOT fused-kernel matching,
+dead-scratch buffer reuse), and compiled into a C tape replayed directly from
+the PEP 523 frame hook.
 
-See `docs/lazy-pep523-replay-design.md` and issue #511.
+See `docs/lazy-pep523-replay-design.md` and issues #511, #528.
 """
 from __future__ import annotations
 
@@ -30,17 +31,20 @@ from .namespace import LazyNumPy
 
 log = logging.getLogger(__name__)
 
-# Lazily load the CPython 3.12 PEP 523 extension and AOT fused kernel module.
+# CPython versions whose internal frame layout the PEP 523 extension supports.
+SUPPORTED_PYTHON_VERSIONS = frozenset({(3, 12), (3, 13), (3, 14)})
+
+# Lazily load the CPython 3.12–3.14 PEP 523 extension and AOT fused kernel module.
 _replay: Any = None
 _fused: Any = None
-if sys.version_info[:2] == (3, 12):
+if sys.version_info[:2] in SUPPORTED_PYTHON_VERSIONS:
     try:
         build_replay.build()
         _replay = importlib.import_module(".lazy._replay", package="prototypes")
     except (build_replay.NoCompiler, subprocess.CalledProcessError, ImportError) as _exc:
         log.debug("PEP 523 replay extension unavailable: %s", _exc)
         _replay = None
-    if _replay is not None:
+    if _replay is not None and _replay.supported():
         try:
             build_fused.build()
             _fused = importlib.import_module(".lazy._fused", package="prototypes")
