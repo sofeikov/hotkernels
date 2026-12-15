@@ -732,13 +732,13 @@ def test_signed_zero_nan_and_inf_reductions_bit_exact() -> None:
         )
 
     for arr in (base32, base64):
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), np.errstate(all="ignore"):
             warnings.simplefilter("ignore")
             ref = reduce_edges(arr)
         replay.clear()
         replay.enable()
         try:
-            with warnings.catch_warnings():
+            with warnings.catch_warnings(), np.errstate(all="ignore"):
                 warnings.simplefilter("ignore")
                 for _ in range(3):
                     got = reduce_edges(arr)
