@@ -1,6 +1,6 @@
 # Zero-friction straight-line tape replay via CPython frame interception (PEP 523)
 
-This design answers [issue 511](https://github.com/sofeikov/hotkernels/issues/511), following up on [docs/lazy-replay-design.md](lazy-replay-design.md) and [issue 405](https://github.com/sofeikov/hotkernels/issues/405). Nothing here is in the shipped `hotkernels` package; it lives in `prototypes/lazy/` as an MVP targeting **CPython 3.12** and **NumPy 2.x** (measured on CPython 3.12.7 / NumPy 2.5.5, Apple M1 Pro) to evaluate what is achievable before deciding whether multi-version CPython support is worth the maintenance cost.
+This design answers [issue 511](https://github.com/sofeikov/hotkernels/issues/511), following up on [docs/lazy-replay-design.md](lazy-replay-design.md) and [issue 405](https://github.com/sofeikov/hotkernels/issues/405), and its CPython 3.13 and 3.14 port answers [issue 528](https://github.com/sofeikov/hotkernels/issues/528). Nothing here is in the shipped `hotkernels` package; it lives in `prototypes/lazy/`. It targets **CPython 3.12, 3.13 and 3.14 GIL builds** and **NumPy 2.x** (the original measurements were taken on CPython 3.12.7 / NumPy 2.5.5, Apple M1 Pro). Free-threaded (`Py_GIL_DISABLED`) builds and other CPython versions are a clean no-op.
 
 ## Problem and motivation
 
@@ -17,14 +17,14 @@ In both programs, the hot function executes a **fixed straight-line sequence of 
 
 - **Zero friction:** works on plain `import numpy as np` code (or `np = get_lazy()`) with `replay.enable()` — no decorators, no source edits, no annotations.
 - **No bytecode compiler, no runtime JIT, no polyhedral loop lifting:** unlike TorchDynamo [[2]](#ref-2) or Numba, we do **not** parse or rewrite Python bytecodes, do **not** generate machine code at runtime, and do **not** lift scalar `for` loops (like `seidel_2d`). We intercept only at Python function entry and replay straight-line sequences of existing NumPy inner loops, BLAS (`np.matmul` gufunc loop), and AOT fused kernels (`_fused.c`).
-- **Fixed MVP target:** CPython 3.12 (`PY_VERSION_HEX` 3.12.x) and NumPy 2.x. On unsupported Python versions, `replay.enable()` is a clean no-op with zero risk.
+- **Supported targets:** CPython 3.12, 3.13 and 3.14 GIL builds and NumPy 2.x. On free-threaded builds, other Python versions, and platforms without a C compiler, `replay.enable()` is a clean no-op with zero risk.
 - **Exactness:** bit-identical results, types, warnings, and exceptions to NumPy — or silent, transactional fallback to `_PyEval_EvalFrameDefault`.
 
 ## Architecture overview
 
 The MVP consists of three small components in `prototypes/lazy/`:
 
-1. **`_replay.c`** (built by **`build_replay.py`**): the CPython 3.12 PEP 523 frame evaluation hook (`_PyInterpreterState_SetEvalFrameFunc` [[1]](#ref-1)), per-code-object cache (`PyUnstable_Code_GetExtra`), `PyDict_Watch` global/builtin/dict version watchers, fast guard checker, and flat C instruction-tape VM with pre-allocated scratch buffers.
+1. **`_replay.c`** (built by **`build_replay.py`**): the CPython 3.12–3.14 PEP 523 frame evaluation hook (`_PyInterpreterState_SetEvalFrameFunc` [[1]](#ref-1)) behind a per-version frame shim, per-code-object cache (`PyUnstable_Code_GetExtra`), `PyDict_Watch` global/builtin/dict version watchers, fast guard checker, and flat C instruction-tape VM with pre-allocated scratch buffers.
 2. **`replay.py`**: the dual-execution tracer (`TracedArray`, `_TracedFloat`, `_TracedInt`), static side-effect checker (`dis.get_instructions` run once at trace time), tape optimizer (dead-buffer reuse, AOT fused kernel matching), and public API (`enable()`, `disable()`, `stats()`, `clear()`).
 3. **`_fused.c` capsule export** (small addition): exports a `PyCapsule` table of the existing AOT fused kernel C function pointers (`fuse_sum_squares_f64`, `fuse_add_scaled_f64`, `fuse_max_s_v_f64`, `fuse_sum3_f64`, etc.) so `_replay.c` invokes them directly without Python overhead.
 
@@ -48,16 +48,37 @@ replay_eval_frame (PEP 523 hook in _replay.c)
 
 ## Key design decisions
 
-### 1. CPython 3.12 PEP 523 frame lifecycle (verified)
+### 1. CPython 3.12–3.14 PEP 523 frame lifecycle (verified)
 
 CPython 3.12 passes a `_PyInterpreterFrame *` to `_PyFrameEvalFunction`. Unlike CPython 3.10, `_PyEval_EvalFrameDefault` itself clears the frame's strong references and pops it from `tstate->datastack` before returning. When our hook short-circuits execution and returns a `PyObject *` directly without calling `_PyEval_EvalFrameDefault`:
 
 - **Eligibility check (`can_pop_fast`):** `frame->owner == FRAME_OWNED_BY_THREAD`, `frame->frame_obj == NULL`, `tstate->datastack_chunk != NULL`, and `(PyObject **)frame > &tstate->datastack_chunk->data[0]` (if `frame` sits at the start of a stack chunk, popping would need private `_PyThreadState_PopFrame` to free the chunk, so we simply fall back to `_PyEval_EvalFrameDefault`).
-- **Debugger/profiler safety:** if `tstate->c_tracefunc != NULL || tstate->c_profilefunc != NULL || code->_co_instrumentation_version != 0`, fall back immediately so `pdb`, `cProfile`, `coverage`, and `sys.monitoring` see every frame normally.
-- **Cleanup on early return:** `Py_CLEAR` each `frame->localsplus[0..co_nlocalsplus-1]`, set `frame->stacktop = 0`, `Py_CLEAR(frame->f_funcobj)`, `Py_CLEAR(frame->f_locals)`, `Py_DECREF(frame->f_code)`, and set `tstate->datastack_top = (PyObject **)frame`. Because we never link `frame` into `tstate->cframe->current_frame`, the caller's frame chain stays intact.
+- **Debugger/profiler safety:** fall back immediately while `tstate->c_tracefunc != NULL || tstate->c_profilefunc != NULL || tstate->tracing != 0` or a PEP 669 monitoring tool has active global or per-code events, so `pdb`, `cProfile`, `coverage`, and `sys.monitoring` see every frame normally. The check reads live state, not a sticky instrumentation version, so replay resumes after detach (section 2).
+- **Cleanup on early return:** `Py_CLEAR` each `frame->localsplus[0..co_nlocalsplus-1]`, set `frame->stacktop = 0`, `Py_CLEAR(frame->f_funcobj)`, `Py_CLEAR(frame->f_locals)`, `Py_DECREF(frame->f_code)`, and set `tstate->datastack_top = (PyObject **)frame`. Because we never link `frame` into `tstate->current_frame`, the caller's frame chain stays intact.
 - **Cold-path cost:** measured at **~5.7 ns/call** on 1,000,000 calls to an empty non-NumPy Python function.
 
-### 2. Dual-execution tracing (no bytecode interpreter)
+### 2. CPython 3.13 and 3.14 frame shim
+
+CPython 3.13 and 3.14 keep the PEP 523 entry point and the per-interpreter frame stack, but replace the fields of `_PyInterpreterFrame` and the code that clears a frame. `_replay.c` therefore compiles one small frame shim per supported version instead of accessing the frame struct directly. The build gate accepts `PY_VERSION_HEX >= 0x030C0000 && PY_VERSION_HEX < 0x030F0000` and `!defined(Py_GIL_DISABLED)`; a free-threaded build or any other version builds the module with `REPLAY_SUPPORTED == 0`, so `replay.supported()` is false and `replay.enable()` is a no-op.
+
+| CPython | Executable | Function | Locals and stack | Entry stack pointer | Internal headers | Cleanup on fast pop |
+|---|---|---|---|---|---|---|
+| 3.12 | `PyObject *f_code` (strong) | `PyObject *f_funcobj` (strong) | `PyObject *localsplus[]` | `int stacktop` | `pycore_frame.h`, `pycore_ceval.h` | `Py_CLEAR` locals, `stacktop = 0`, clear `f_funcobj`/`f_locals`, `Py_DECREF(f_code)` |
+| 3.13 | `PyObject *f_executable` (strong; code or non-code) | `PyObject *f_funcobj` (strong) | `PyObject *localsplus[]` | `int stacktop` | `pycore_frame.h`, `pycore_ceval.h`, `pycore_interp.h` | capture `stacktop`, set it to 0, `Py_XDECREF` each slot, `Py_CLEAR(f_locals)`, `Py_DECREF(f_funcobj)`, `Py_DECREF(f_executable)` |
+| 3.14 | `_PyStackRef f_executable` (deferred or strong; code or non-code) | `_PyStackRef f_funcobj` | `_PyStackRef localsplus[]` | `_PyStackRef *stackpointer` | `pycore_interpframe.h`, `pycore_stackref.h`, `pycore_ceval.h`, `pycore_interp.h` | save `stackpointer`, point it at `localsplus`, `PyStackRef_XCLOSE` each slot down to the base, `Py_CLEAR(f_locals)`, `PyStackRef_CLEAR(f_funcobj)`, `PyStackRef_CLEAR(f_executable)` |
+
+The shim supplies four operations used by the hook:
+
+- **`frame_get_code`** returns the `PyCodeObject *` or `NULL`. On 3.12 it reads `f_code`; on 3.13 it checks `PyCode_Check(f_executable)` without calling `_PyFrame_GetCode` (which asserts a code object); on 3.14 it rejects a null or tagged-integer `_PyStackRef`, borrows the object with `PyStackRef_AsPyObjectBorrow`, and checks `PyCode_Check`. A non-code frame falls back to `_PyEval_EvalFrameDefault` before the code-extra lookup.
+- **`frame_get_func`** returns the `PyObject *` function (borrowed) or `NULL`, using `f_funcobj` directly on 3.12/3.13 and checking null/tagged int then borrowing on 3.14.
+- **`frame_local_get`** reads a local slot as a borrowed `PyObject *`. On 3.14 a null or tagged-integer slot does not yield a pointer; the scalar-integer guard decodes `PyStackRef_UntagInt` directly so small integer arguments still specialize, while array/container args simply miss the guard and fall back.
+- **`frame_clear_and_pop_fast`** mirrors the version's clear-and-pop for a thread-owned frame with `frame_obj == NULL`. On 3.14 the saved `stackpointer` is the authoritative top, including default arguments and closure cells that `initialize_locals` filled into `localsplus`; every slot up to it is closed with `PyStackRef_XCLOSE`. All three versions finish by setting `tstate->datastack_top = (PyObject **)frame`. Because `_PyFrame_ClearLocals`, `_PyFrame_ClearExceptCode`, `_PyEval_FrameClearAndPop` and `_PyThreadState_PopFrame` are not exported, the cleanup is replicated; it is only used when `frame->owner == FRAME_OWNED_BY_THREAD`, `frame->frame_obj == NULL`, and the frame lies above the first slot of the current datastack chunk and below `tstate->datastack_top`. Frames at the chunk boundary, with a materialized frame object, or owned by a generator/C stack fall back to `_PyEval_EvalFrameDefault`. The frame is never linked into `tstate->current_frame`, so the caller's frame chain remains intact.
+
+**Debugger, profiler and PEP 669 monitoring coexistence.** A sticky per-code check such as `code->_co_instrumentation_version != 0` permanently disables replay after a tracer detaches once. Instead the hook checks live thread state on every entry: `tstate->c_tracefunc != NULL`, `tstate->c_profilefunc != NULL`, `tstate->tracing != 0`, and — on 3.12, 3.13 and 3.14 — whether any PEP 669 tool [[4]](#ref-4) is active. Active monitoring is read from the live tables: any non-zero byte in `tstate->interp->monitors.tools` (global events) or, when `code->_co_monitoring != NULL`, in `code->_co_monitoring->local_monitors.tools` (per-code events). The check does not cache its answer per code object, so `sys.settrace`, `cProfile` and `sys.monitoring` callbacks see every frame while attached, and replay resumes immediately when they detach or clear their events.
+
+**Verification and benchmarks.** `tests/test_lazy_replay_pep523.py` runs on CPython 3.12, 3.13 and 3.14 on Linux x86-64 and macOS ARM64, including `sys.settrace`, `cProfile`, `sys.monitoring` with detach/resume, default arguments, reference-count hygiene and full `perceptron`/`char_rnn` bit-exact runs. CI adds the 3.13 and 3.14 interpreters beside the existing 3.12 run on both architectures. Native benchmarks for `perceptron`, `char_rnn` and the corpus are recorded in this document.
+
+### 3. Dual-execution tracing (no bytecode interpreter)
 
 When a function reaches `WARMUP_CALLS` (default 2, so one-shot functions like `run()` are never traced):
 
@@ -75,7 +96,7 @@ When a function reaches `WARMUP_CALLS` (default 2, so one-shot functions like `r
    - A traced output escapes into an unsupported container or an exception is raised.
 5. **Return template:** recursively walks the function's return value (`TracedArray`, `_TracedFloat`, `tuple`, `dict`, `list`, immutable scalar constants) to build a compact C return template. `TracedArray` outputs always allocate fresh `np.ndarray`s on replay (sharing the same `PyArrayObject` if two return slots reference the same `buf_id`), while all non-returned intermediate buffers are pre-allocated scratch memory owned by the tape.
 
-### 3. Guards and bit-exactness
+### 4. Guards and bit-exactness
 
 Every replay executes a flat guard block in C before running instruction 0:
 
@@ -91,7 +112,7 @@ Every replay executes a flat guard block in C before running instruction 0:
    - Run the tape. Because the tape never mutates input or global arrays, execution is **100% transactional**.
    - After the tape, read the hardware FP flags (`mrs fpsr` — 1 instruction on ARM64). If `(raised & active_err_mask) != 0`, discard scratch results without allocating outputs and fall back to `_PyEval_EvalFrameDefault`, so NumPy delivers the exact warning/exception on the exact Python line.
 
-### 4. Flat C instruction tape ISA
+### 5. Flat C instruction tape ISA
 
 Each tape holds:
 - Pre-allocated 64-byte-aligned scratch buffers `double *scratch[n_scratch]` (with liveness-based reuse so dead intermediates share memory).
@@ -105,7 +126,7 @@ Each tape holds:
 
 ## Risks and CPython version coupling
 
-- **CPython internal headers:** `_replay.c` defines `Py_BUILD_CORE` and includes `<internal/pycore_frame.h>` for `_PyInterpreterFrame` (`f_code`, `f_globals`, `f_builtins`, `f_funcobj`, `f_locals`, `frame_obj`, `owner`, `stacktop`, `localsplus`). This struct changes across CPython minor releases (e.g., `_PyStackRef` tagged pointers in 3.14). Isolating frame access behind 5 small static inline helpers (~40 lines) keeps future porting localized, and gating on `#if PY_VERSION_HEX >= 0x030C0000 && PY_VERSION_HEX < 0x030D0000` ensures clean fallback elsewhere.
+- **CPython internal headers:** `_replay.c` defines `Py_BUILD_CORE` and includes the version's internal frame header for `_PyInterpreterFrame`. The fields moved from `f_code` (3.12) to `f_executable` (3.13) and to `_PyStackRef` tagged pointers and a `stackpointer` array (3.14), and frame cleanup is not exported on 3.13/3.14. Isolating frame access behind the per-version helpers in section 2 keeps future porting localized; the build gate covers 3.12–3.14 GIL builds and compiles a no-op elsewhere. Free-threaded builds are deliberately excluded because their tagged-reference and deferred-reference rules differ and cannot be reproduced by the GIL build's field layout.
 - **Interaction with `hotkernels.install()` and `fuse.enable()`:** orthogonal and composable. Large arrays (`>= 32_768`) continue to use the lazy graph fusion path; small-array hot functions use PEP 523 tape replay, which calls the same `hotkernels`-installed ufunc loops and `_fused.c` AOT kernels.
 
 ## Prototype evaluation results
@@ -178,10 +199,9 @@ The other 26 programs had 0 replay hits (large arrays above `MAX_TAPE_ELEMS = 65
 
 ## Recommendation and next steps
 
-The MVP demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on both `perceptron` and `char_rnn`, 100% bit-exact, with ~6–10 ns cold-path tax and only ~40 lines of CPython-3.12-specific frame helpers (`frame_can_pop_fast`, `frame_clear_and_pop_fast`, `frame_is_instrumented`).
+The MVP demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on both `perceptron` and `char_rnn`, 100% bit-exact, with ~6–10 ns cold-path tax. The frame-access code is isolated behind the per-version shim in section 2, which now covers CPython 3.12, 3.13 and 3.14 GIL builds.
 
-If we decide to graduate this beyond the CPython 3.12 MVP:
-- **CPython 3.13 / 3.14 portability:** port the ~40-line frame-access shim (`_PyStackRef` in 3.14) behind `#if PY_VERSION_HEX` guards and gate CI across supported Python versions.
+Next steps:
 - **Broader dtype & op coverage:** add `float32` (`attention`) and `complex128` (`make_decision`), plus general slice/reduction shapes so more small-array workloads hit replay automatically.
 - **Direct CBLAS / micro-GEMV for small `N == 1` matmuls:** `char_rnn`'s 3,750 `(100, 100) @ (100, 1)` calls still go through NumPy's `matmul` gufunc loop; evaluating whether direct `cblas_dgemv` or small-matrix kernels stay bit-exact could unlock further headroom.
 
@@ -190,3 +210,4 @@ If we decide to graduate this beyond the CPython 3.12 MVP:
 1. <a id="ref-1"></a>B. Cannon and D. Viehland. 2016. PEP 523 – Adding a frame evaluation API to CPython. Python Enhancement Proposals. <https://peps.python.org/pep-0523/>. Defines `_PyInterpreterState_SetEvalFrameFunc` and `PyCodeObject` extra storage used to intercept Python frame evaluation without modifying user code.
 2. <a id="ref-2"></a>J. Ansel, E. Yang, H. He, N. Gimelshein, A. Jain, M. Voznesensky, et al. 2024. PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation. In *Proceedings of the 29th ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 2 (ASPLOS '24)*, 929–947. <https://doi.org/10.1145/3620665.3640366>. TorchDynamo's PEP 523 frame interception and guard-based specialization design; this prototype takes the function-entry interception and guards while omitting bytecode rewriting and runtime codegen.
 3. <a id="ref-3"></a>A. Gal, B. Eich, M. Shaver, D. Anderson, D. Mandelin, M. R. Haghighat, B. Kaplan, G. Hoare, B. Zbarsky, J. Orendorff, J. Ruderman, E. W. Smith, R. Reitmaier, M. Bebenita, M. Chang and M. Franz. 2009. Trace-based just-in-time type specialization for dynamic languages. In *Programming Language Design and Implementation (PLDI '09)*, 465–478. <https://doi.org/10.1145/1542476.1542528>. Trace-once, guard-and-replay execution with silent fallback on guard failure.
+4. <a id="ref-4"></a>M. Shannon. 2021. PEP 669 – Low Impact Monitoring for CPython. Python Enhancement Proposals. <https://peps.python.org/pep-0669/>. Defines `sys.monitoring`'s global and per-code event tables and says PEP 523 plugins must respect its semantics; this design checks those live tables before replaying a frame.
