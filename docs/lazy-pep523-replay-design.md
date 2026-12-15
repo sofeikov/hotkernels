@@ -239,12 +239,42 @@ On CPython 3.13 `perceptron` drops from 37.23 ms under `install()` to **27.65 ms
 11. **Benchmark harnesses must bind one lazy stand-in.** `get_lazy()` returns a new `LazyNumPy` object on every call. A benchmark that calls `get_lazy()` inside each timed run changes the program's global `np` every round, invalidating each tape's globals guard; `MAX_TAPES = 4` then fills with dead specializations and later runs miss every batch. `replay_time` reuses one `get_lazy()` per program, matching `np = get_lazy()` in user code; on CPython 3.13 that restores 940 hits and the 1.30x speedup on `perceptron`.
 12. **The permanent-ineligibility path filter must not match the checkout root.** `code_is_permanently_ineligible` skipped any source filename containing `/hotkernels/`. In CI the checkout lives under `/home/runner/work/hotkernels/hotkernels/` and `/Users/runner/.../hotkernels/hotkernels/`, so every test function and corpus program was rejected before entering the hook: all counters stayed at zero while the same tests passed in a worktree whose path did not contain `hotkernels`. Narrowing the package check to `/hotkernels/src/` excludes the package's own modules without rejecting user and test code under a checkout directory of that name; `test_checkout_path_named_hotkernels_still_replays` covers it explicitly.
 
+## Broader dtype and op coverage (issue 529)
+
+The first prototype traced only `float64`/`int64` contiguous buffers and a small op set tailored to `perceptron` and `char_rnn`, so 26 of the 28 corpus programs recorded zero replay hits. The next increment extends the tape model to `float32`, `complex128` and `bool`, strided views, general broadcasting and axis reductions, with the goal of capturing small/medium-array programs such as `attention` (`float32`) and `make_decision` (`complex128`) while leaving non-hitting programs at ~1.00x and cold-path rejection near the current ~6–10 ns.
+
+### Typed buffer and scalar ABI
+
+- **Buffers are typed byte storage.** `BufSpec` records the NumPy typenum, shape, byte strides and an optional `BUF_VIEW` parent/offset. Scratch and output buffers remain contiguous 64-byte-aligned allocations sized in bytes from the typenum itemsize (`float64`/`int64` 8, `float32` 4, `bool` 1, `complex128` 16). A view is a `BUF_VIEW` slot pointing at `parent_ptr + offset` with its own shape/strides; resolving view pointers after input guards and scratch allocation is O(number of buffers) and needs no per-op fixup.
+- **Scalar slots and constants are typed.** `ScalarVal` carries a typenum plus a 16-byte payload, and `TapeOp.c0/c1` are typed constants. `float64` slots keep their existing layout and fast paths; `float32`, `complex128`, `int64` (including `argmin` indices) and `bool` use the same typed slot helpers. Scalar return nodes carry their NumPy typenum so `np.float32`, `np.complex128`, `np.int64` and `np.bool_` values come back with the exact type and bits of the traced call.
+- **Guards stay dtype- and stride-exact.** Array inputs/global arrays/dict leaves continue to verify `PyArray_CheckExact`, typenum, rank, dims and strides; mixed dtype guards fall back cleanly. Integer index slots written by reductions (`argmin`/`argmax`) share `dyn_ints[]` with input list slots and keep per-operation bounds checks, so no untrusted index can read or write outside a buffer.
+
+### Views, broadcasting and reductions
+
+- **Static slices, transpose/swapaxes and reshape views** produce `BUF_VIEW` descriptors (offset + strides), including a strided copy op when NumPy's `reshape` would copy. Views are read-only in this increment: in-place writes to a non-contiguous or offset view abort tracing to preserve input immutability and exact aliasing semantics.
+- **General strided ufunc execution** calls NumPy's own typed `PyUFuncGenericFunction` loop selected by the exact input/output typenums. Operands are described by their broadcast byte strides; contiguous cases make one loop call, while broadcast/3D/view cases iterate the outer output dimensions and call the same inner loop on each innermost row. This preserves NumPy's float32/complex128 rounding and NaN/signed-zero semantics without hand-written special cases.
+- **Typed matmul** selects the matmul gufunc loop for the operand dtypes and handles both 2D and batched 3D operands over arbitrary view strides (looping over the batch dimensions and invoking NumPy's existing matrix-multiply core).
+- **Last-axis reductions** (`sum`, `mean`, `max`, `min`, `var`, `argmin`/`argmax`) operate on contiguous rows for `float32`/`float64` (and `argmin`/`argmax` on float dtypes), matching NumPy's pairwise-sum accumulation order, NaN propagation and signed-zero rules. `keepdims` only changes the output shape; the row layout is identical. Scalar reductions write a typed scalar slot and return a typed NumPy scalar.
+- **Constant arrays** (`np.tri`, extended `np.zeros`/`zeros_like` dtypes) are materialized once into scratch by a byte-copy op, so values that depend only on guarded shape/dtype do not turn into per-call Python work. `np.power`/integer exponents needed by elementwise expressions use the selected ufunc loop rather than hand-coded exponentiation.
+- **Eligibility filter.** The permanent-ineligibility filter excluded every source file under `/prototypes/lazy/`, which also excluded the corpus's own user-level programs such as `attention.py`. The filter now excludes the layer internals but allows `/prototypes/lazy/programs/`, matching how tests and `delivery/` programs were already treated.
+
+### Corpus findings and limits
+
+- `attention` at the small size uses `float32` arrays and is bound only by the eligibility filter plus missing float32/view/3D/broadcast/reduction ops; it is the primary target for this increment. At the large size its input exceeds the bare-array threshold and stays lazy before replay sees an `ndarray`.
+- `make_decision` reaches replay at the small size and first fails on `complex128`; after dtype and view/argmin/scatter ops it is also bound by its Python `for i in range(L)` loop, which unrolls one tape op sequence per row and exceeds `MAX_TAPE_OPS = 4096` at the corpus size. That structural limit is recorded rather than replacing the straight-line tape VM with loop lifting in this increment; complex128 support is exercised by dedicated tests and smaller direct calls.
+- `MAX_TAPE_ELEMS = 65_536` is unchanged unless a target fits within it; non-hitting programs must remain within run-to-run noise of `lazy+fuse`.
+
+### Verification plan
+
+- Add bit-exact tests for `float32`, `complex128` and `bool` buffers/scalars, views, general broadcasting, 3D matmul and last-axis sum/mean/max/min/var/argmin, including NaN/Inf/signed-zero/denormal edge values, dtype-mismatch guards, FP-exception transactional fallback, and refcount/output-ownership checks.
+- Add corpus-level tests that `attention` (small) records replay hits and bit-exact results, and that `make_decision` (small) supports complex128 tracing up to its documented loop bound.
+- Measure native ARM64 and x86-64 timings for `perceptron`, `char_rnn`, `attention` and corpus hit/non-hit regressions, cold-path overhead, and record the tables in this document and `prototypes/lazy/README.md`.
+
 ## Recommendation and next steps
 
 The prototype demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on Apple M1 Pro (CPython 3.12), and **1.30x–1.35x** over `install()` (**1.49x–1.60x** over NumPy) on Linux x86-64 (CPython 3.13), on both `perceptron` and `char_rnn`, 100% bit-exact. The frame-access code is isolated behind the per-version shim in section 2, which covers CPython 3.12, 3.13 and 3.14 GIL builds.
 
 Next steps:
-- **Broader dtype & op coverage:** add `float32` (`attention`) and `complex128` (`make_decision`), plus general slice/reduction shapes so more small-array workloads hit replay automatically.
 - **Direct CBLAS / micro-GEMV for small `N == 1` matmuls:** `char_rnn`'s 3,750 `(100, 100) @ (100, 1)` calls still go through NumPy's `matmul` gufunc loop; evaluating whether direct `cblas_dgemv` or small-matrix kernels stay bit-exact could unlock further headroom.
 
 ## References
