@@ -76,7 +76,7 @@ The shim supplies four operations used by the hook:
 
 **Debugger, profiler and PEP 669 monitoring coexistence.** A sticky per-code check such as `code->_co_instrumentation_version != 0` permanently disables replay after a tracer detaches once. Instead the hook checks live thread state on every entry: `tstate->c_tracefunc != NULL`, `tstate->c_profilefunc != NULL`, `tstate->tracing != 0`, and — on 3.12, 3.13 and 3.14 — whether any PEP 669 tool [[4]](#ref-4) is active. Active monitoring is read from the live tables: any non-zero byte in `tstate->interp->monitors.tools` (global events) or, when `code->_co_monitoring != NULL`, in `code->_co_monitoring->local_monitors.tools` (per-code events). The check does not cache its answer per code object, so `sys.settrace`, `cProfile` and `sys.monitoring` callbacks see every frame while attached, and replay resumes immediately when they detach or clear their events.
 
-**Verification and benchmarks.** `tests/test_lazy_replay_pep523.py` runs on CPython 3.12, 3.13 and 3.14 on Linux x86-64 and macOS ARM64, including `sys.settrace`, `cProfile`, `sys.monitoring` with detach/resume, default arguments, reference-count hygiene and full `perceptron`/`char_rnn` bit-exact runs. CI adds the 3.13 and 3.14 interpreters beside the existing 3.12 run on both architectures. Native benchmarks for `perceptron`, `char_rnn` and the corpus are recorded in this document.
+**Verification and benchmarks.** `tests/test_lazy_replay_pep523.py` verifies CPython 3.12, 3.13 and 3.14, including `sys.settrace`, `cProfile`, `sys.monitoring` with detach/resume, default arguments, reference-count hygiene and full `perceptron`/`char_rnn` bit-exact runs. The suite passes on Linux x86-64 with CPython 3.12.14, 3.13.15 and 3.14.10; CI runs the same file for the three versions on Linux x86-64 and macOS ARM64. `python -m prototypes.lazy.programs.replay_time` is the reproducible benchmark tool for `perceptron`, `char_rnn` and the corpus; its native Linux x86-64 CPython 3.13 measurements are recorded below.
 
 ### 3. Dual-execution tracing (no bytecode interpreter)
 
@@ -187,19 +187,60 @@ Every eager program in `prototypes/lazy/programs/corpus.py` was timed across 5 a
 
 The other 26 programs had 0 replay hits (large arrays above `MAX_TAPE_ELEMS = 65_536`, library calls, `complex128`/`float32`, or top-level loops) and remained at **0.97x–1.07x** of current `lazy+fuse`, confirming negligible overhead when replay does not apply while preserving all existing large-array fusion gains (`cavity_flow` 2.76x, `hdiff` 2.42x, `veros_eos` 1.80x, `particle_filter` 1.59x, `gray_scott` 1.48x, `wave` 1.40x).
 
+### CPython 3.13 on Linux x86-64
+
+Measured on native hardware with `python -m prototypes.lazy.programs.replay_time --size large --runs 5`: Intel Core i5-14600KF (Linux x86-64), CPython 3.13.15, NumPy 2.5.5, 5 alternating rounds, load average 3.1–5.8. Every program was verified bit-for-bit against plain NumPy before timing; one `get_lazy()` stand-in was reused for all runs of a program, as a caller with `np = get_lazy()` does. `Replay hits` and `tapes` count the five timed replay rounds (the two warm-up runs that compile tapes are before them). macOS ARM64 runs the test suite for all three CPython versions in CI; its native benchmarks were not taken on this Linux host.
+
+| Program | NumPy (ms) | `install()` (ms) | `lazy+fuse` (ms) | `lazy+fuse+replay` (ms) | vs `install()` | vs NumPy | vs `lazy+fuse` | Replay hits | Tapes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `regression` | 37.87 | 37.79 | 31.96 | 30.48 | 1.24x | 1.24x | 1.05x | 0 | 0 |
+| `attention` | 46.25 | 46.69 | 46.05 | 44.60 | 1.05x | 1.04x | 1.03x | 0 | 0 |
+| **`perceptron`** | **44.18** | **37.23** | **36.04** | **27.65** | **1.35x** | **1.60x** | **1.30x** | **940** | **0** |
+| **`char_rnn`** | **22.31** | **19.39** | **19.82** | **14.95** | **1.30x** | **1.49x** | **1.33x** | **145** | **5** |
+| `particle_filter` | 388.38 | 323.41 | 295.59 | 296.44 | 1.09x | 1.31x | 1.00x | 0 | 0 |
+| `veros_eos` | 263.29 | 257.28 | 99.45 | 99.31 | 2.59x | 2.65x | 1.00x | 0 | 0 |
+| `veros_isoneutral` | 428.79 | 427.56 | 292.03 | 292.46 | 1.46x | 1.47x | 1.00x | 0 | 0 |
+| `veros_tke` | 220.95 | 207.96 | 146.46 | 146.50 | 1.42x | 1.51x | 1.00x | 0 | 0 |
+| `cavity_flow` | 191.90 | 188.52 | 63.94 | 64.24 | 2.93x | 2.99x | 1.00x | 0 | 0 |
+| `hdiff` | 222.70 | 222.98 | 62.62 | 62.85 | 3.55x | 3.54x | 1.00x | 0 | 0 |
+| `black_scholes` | 100.05 | 99.77 | 71.31 | 71.15 | 1.40x | 1.41x | 1.00x | 0 | 0 |
+| `gray_scott` | 96.20 | 96.53 | 72.76 | 73.04 | 1.32x | 1.32x | 1.00x | 0 | 0 |
+| `wave` | 80.36 | 81.09 | 63.26 | 63.98 | 1.27x | 1.26x | 0.99x | 0 | 0 |
+| `trimesh_mesh` | 151.63 | 119.52 | 114.13 | 112.99 | 1.06x | 1.34x | 1.01x | 0 | 0 |
+| `sklearn_metrics` | 1057.00 | 304.97 | 286.44 | 283.26 | 1.08x | 3.73x | 1.01x | 0 | 0 |
+| `empyrical_stats` | 1060.27 | 517.85 | 435.47 | 436.68 | 1.19x | 2.43x | 1.00x | 0 | 0 |
+| `skimage_pipeline` | 1148.02 | 1050.41 | 1027.65 | 1041.14 | 1.01x | 1.10x | 0.99x | 0 | 0 |
+| `pandas_sales` | 449.30 | 383.09 | 360.89 | 365.73 | 1.05x | 1.23x | 0.99x | 0 | 0 |
+| `astropy_timeseries` | 1644.86 | 1322.74 | 1159.03 | 1146.04 | 1.15x | 1.44x | 1.01x | 0 | 0 |
+| `example` | 37.73 | 14.36 | 14.97 | 14.96 | 0.96x | 2.52x | 1.00x | 0 | 0 |
+| `flame` | 115.76 | 69.60 | 70.97 | 70.96 | 0.98x | 1.63x | 1.00x | 0 | 0 |
+| `azimint_naive` | 65.12 | 65.90 | 67.92 | 67.48 | 0.98x | 0.96x | 1.01x | 0 | 0 |
+| `azimint_hist` | 93.83 | 57.95 | 57.51 | 57.73 | 1.00x | 1.63x | 1.00x | 0 | 0 |
+| `mandelbrot1` | 94.46 | 87.87 | 96.53 | 97.20 | 0.90x | 0.97x | 0.99x | 0 | 0 |
+| `mandelbrot2` | 145.00 | 136.13 | 143.57 | 143.59 | 0.95x | 1.01x | 1.00x | 0 | 0 |
+| `make_decision` | 119.30 | 72.69 | 61.71 | 61.89 | 1.17x | 1.93x | 1.00x | 0 | 0 |
+| `pandas_filter` | 162.16 | 67.41 | 49.83 | 49.69 | 1.36x | 3.26x | 1.00x | 0 | 0 |
+| `equalize_hist` | 113.97 | 104.30 | 104.38 | 104.27 | 1.00x | 1.09x | 1.00x | 0 | 0 |
+
+On CPython 3.13 `perceptron` drops from 37.23 ms under `install()` to **27.65 ms** with replay (**1.35x**; **1.60x** over NumPy; 940 hits) and `char_rnn` from 19.39 ms to **14.95 ms** (**1.30x**; **1.49x** over NumPy; 145 hits across 5 tapes, one per exec scope). The other 26 programs have 0 hits and stay within **0.99x–1.05x** of `lazy+fuse` (the sub-1.00x figures are run-to-run noise on programs replay never intercepts), preserving the large-array fusion gains: `hdiff` 3.55x, `cavity_flow` 2.93x, `veros_eos` 2.59x over `install()`.
+
 ## What changed in the building (empirical findings)
 
 1. **Per-key global guard re-validation is essential for script-level loops.** In `min-char-rnn.py`, top-level loop variables (`n`, `p`, `smooth_loss`, `inputs`, `targets`) live in the same `f_globals` dict as `lossFun`. Guarding only on the whole-dict `PyDict_Watch` version invalidated the tape on every single iteration (0 hits). Adding a slow-path re-check of only the specific keys referenced by the tape (advancing `globals_ver` when all referenced bindings still match) brought `char_rnn` from 0 hits to 100% hit rate while keeping the untouched-dict fast path at 1 integer comparison.
 2. **Branchless NEON for `OP_MASK_ZERO_LE` mattered by 5.4 ms.** A naïve `if (cond[j] <= thr) dst[j] = rep;` in `dhidden[hidden <= 0] = 0` suffered ~760,000 branch mispredictions across real mini-batches (+5.41 ms on Apple M1 Pro, completely erasing the replay win on real data while staying hidden on repeated identical batches!). A branchless `restrict` helper compiles to NEON `fcmge` + `bsl` and eliminates the stall; on quiet NaNs, ARM64 NEON's signaling `fcmge` sets `FPSR.IOC`, which our hardware FP check catches transactionally and falls back cleanly to NumPy.
 3. **Trace aborts must release `in_trace` before running the fallback call.** When an outer driver function like `mlp_train.run` hits `_TraceAbort` (e.g., on `np.random.default_rng`), running `func(*args)` inside Python while C's `in_trace == 1` suppressed replay for all nested calls (`loss_and_gradients`) for the entire epoch. Returning a `TRACE_ABORTED` sentinel so C clears `in_trace = 0` before invoking `func(*args)` eliminated that penalty.
-4. **CPython 3.12 `code->_co_instrumentation_version` persists after `sys.settrace(None)`.** Checking `code->_co_instrumentation_version != 0` permanently disabled replay after any tracer/debugger attached and detached once in the process. Checking `tstate->c_tracefunc != NULL || tstate->c_profilefunc != NULL || tstate->tracing != 0` preserves full debugger/profiler coexistence while resuming replay immediately after detach.
+4. **CPython 3.12 `code->_co_instrumentation_version` persists after `sys.settrace(None)`.** Checking `code->_co_instrumentation_version != 0` permanently disabled replay after any tracer/debugger attached and detached once in the process. Checking `tstate->c_tracefunc != NULL || tstate->c_profilefunc != NULL || tstate->tracing != 0` preserves full debugger/profiler coexistence while resuming replay immediately after detach; the 3.13/3.14 port extends the check to live PEP 669 monitoring tables (finding 10).
 5. **Dynamic negative indices cannot be pre-normalized per list slot.** The same `list[int]` element can index arrays of different leading dimensions inside one function (`x` of length 8 and `p` of length 16). Storing the raw signed integer and normalizing against each op's own `op->n` keeps negative indices and out-of-bounds checks 100% exact.
 6. **`fuse_sum3_f64` operand order.** `fuse_sum3_f64(a, b, c)` computes `a + (b + c)`, so `(a + b) + c` must pass `(c, a, b)` to stay bit-identical to NumPy.
 7. **`float(traced_scalar)` subclass stripping.** CPython's `float(...)` coerces a `float` subclass returned by `__float__` back to plain `float`; shadowing `float` in `f_globals` during the single tracing call (after capturing `global_guards`, restored in `finally`) preserves `_TracedFloat` cleanly for the return template.
+8. **The 3.13/3.14 frame cleanup routines are not exported.** `_PyFrame_ClearLocals`, `_PyFrame_ClearExceptCode`, `_PyEval_FrameClearAndPop` and `_PyThreadState_PopFrame` are internal-only, so the fast pop replicates each version's cleanup. On 3.14 the saved `stackpointer` is authoritative and every `localsplus` stackref up to it must be closed with `PyStackRef_XCLOSE`; default arguments are already filled into those slots by `initialize_locals`, so clearing only `co_nlocalsplus` slots or using raw `Py_DECREF` on tagged refs leaks one reference per replay. The default-argument test runs 5,000 replays and checks `sys.getrefcount` is unchanged on all three versions.
+9. **`f_executable` is not always a code object.** CPython 3.13 stores the executable in `f_executable` (with `Py_None` in trampoline/entry frames), and 3.14 stores it as a `_PyStackRef` that can be null, tagged-int, or non-code. `_PyFrame_GetCode` asserts `PyCode_Check`; the shim checks first and falls back to `_PyEval_EvalFrameDefault` instead of passing a non-code pointer to `PyUnstable_Code_GetExtra`. On 3.14 scalar-integer guards decode tagged integers with `PyStackRef_UntagInt`, and `frame_get_func_new_ref` uses `PyStackRef_AsPyObjectNew`.
+10. **Active PEP 669 monitoring has to be read live.** Checking only `c_tracefunc`/`c_profilefunc`/`tracing` left `sys.monitoring` callbacks bypassed when a compiled tape short-circuited the frame. Reading the live `interp->monitors.tools` and `code->_co_monitoring->local_monitors.tools` bytes on every intercepted frame makes global `PY_START`/`CALL` and per-code `LINE` events fire while attached, and clears the fallback immediately when events are cleared; tests cover all three on 3.12, 3.13 and 3.14.
+11. **Benchmark harnesses must bind one lazy stand-in.** `get_lazy()` returns a new `LazyNumPy` object on every call. A benchmark that calls `get_lazy()` inside each timed run changes the program's global `np` every round, invalidating each tape's globals guard; `MAX_TAPES = 4` then fills with dead specializations and later runs miss every batch. `replay_time` reuses one `get_lazy()` per program, matching `np = get_lazy()` in user code; on CPython 3.13 that restores 940 hits and the 1.30x speedup on `perceptron`.
 
 ## Recommendation and next steps
 
-The MVP demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on both `perceptron` and `char_rnn`, 100% bit-exact, with ~6–10 ns cold-path tax. The frame-access code is isolated behind the per-version shim in section 2, which now covers CPython 3.12, 3.13 and 3.14 GIL builds.
+The prototype demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on Apple M1 Pro (CPython 3.12), and **1.30x–1.35x** over `install()` (**1.49x–1.60x** over NumPy) on Linux x86-64 (CPython 3.13), on both `perceptron` and `char_rnn`, 100% bit-exact. The frame-access code is isolated behind the per-version shim in section 2, which covers CPython 3.12, 3.13 and 3.14 GIL builds.
 
 Next steps:
 - **Broader dtype & op coverage:** add `float32` (`attention`) and `complex128` (`make_decision`), plus general slice/reduction shapes so more small-array workloads hit replay automatically.
