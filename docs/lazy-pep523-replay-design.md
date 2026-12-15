@@ -96,7 +96,7 @@ Every replay executes a flat guard block in C before running instruction 0:
 Each tape holds:
 - Pre-allocated 64-byte-aligned scratch buffers `double *scratch[n_scratch]` (with liveness-based reuse so dead intermediates share memory).
 - A flat array `TapeOp ops[n_ops]` covering:
-  - **`OP_MATMUL`**: invokes NumPy's own `np.matmul` gufunc inner `float64` loop directly on raw pointers and strides (supporting C-contiguous and transposed `.T` 2D operands with zero copy, guaranteed bit-identical to `@` and `np.dot`).
+  - **`OP_MATMUL`**: invokes NumPy's own `np.matmul` gufunc inner `float64` loop directly on raw pointers and strides (supporting C-contiguous and transposed `.T` 2D operands with zero copy, guaranteed bit-identical to `@` and `np.dot`). For the `N == 1` matrix-vector shapes of `char_rnn`, that loop itself dispatches to the BLAS library's `cblas_dgemv`; a direct GEMV path was evaluated and declined in [Small-GEMV evaluation](#small-gemv-evaluation-issue-530) below.
   - **`OP_UFUNC_UNARY` / `OP_UFUNC_BINARY`**: invokes NumPy's `PyUFuncGenericFunction` loop pointer directly (picking up `hotkernels.install()` replacements automatically), supporting contiguous 1D/2D, scalar broadcast (`stride == 0`), row broadcast `(M, N) op (N,)`, and column broadcast `(M, N) op (M, 1)`.
   - **`OP_FUSED_ELEM` / `OP_FUSED_REDUCE`**: invokes existing AOT fused kernels from `_fused.c` (e.g., `fuse_add_scaled_f64` for `grad + PENALTY * w`, `fuse_sum_squares_f64` for `np.sum(w ** 2)`, `fuse_max_s_v_f64` for `np.maximum(0, z)`, `fuse_sum3_f64` for `a + b + c`).
   - **Bit-exact reductions**: `OP_SUM_ALL` (pairwise sum matching NumPy's `PW_BLOCKSIZE=128` / `hotkernels` bit-exact sum, or NumPy's `add.reduce` loop), `OP_MEAN_ALL`, `OP_SUM_AXIS0` (row-by-row `add` loop, exact match to `np.add.reduce` on axis 0), `OP_SUM_AXIS1` (pairwise/row sum), `OP_MAX_AXIS1` (NaN-propagating row max matching NumPy).
@@ -166,6 +166,52 @@ Every eager program in `prototypes/lazy/programs/corpus.py` was timed across 5 a
 
 The other 26 programs had 0 replay hits (large arrays above `MAX_TAPE_ELEMS = 65_536`, library calls, `complex128`/`float32`, or top-level loops) and remained at **0.97x–1.07x** of current `lazy+fuse`, confirming negligible overhead when replay does not apply while preserving all existing large-array fusion gains (`cavity_flow` 2.76x, `hdiff` 2.42x, `veros_eos` 1.80x, `particle_filter` 1.59x, `gray_scott` 1.48x, `wave` 1.40x).
 
+### Small-GEMV evaluation (issue 530)
+
+This evaluates whether `char_rnn`'s `(M, K) @ (K, 1)` products justify a direct small-GEMV path in `OP_MATMUL`, either through CBLAS `dgemv` or a bit-exact C micro-kernel. The answer is **no**: NumPy already calls CBLAS `dgemv` for these products, a direct CBLAS call saves less than 1.5% of `char_rnn` end-to-end, and simple C accumulation orders do not reproduce NumPy's bits on either architecture.
+
+**What NumPy already does.** In NumPy 2.5.5's `matmul` gufunc inner loop, `DOUBLE_matmul` takes its `matrix_vector` special case when `dp == 1`, the left operand is C- or F-contiguous in BLAS terms, and the right operand has a valid vector stride ([ref-4](#ref-4)). It calls `DOUBLE_gemv`, which calls `cblas_dgemv` on the active BLAS library (Apple Accelerate on macOS, `scipy-openblas` on x86-64 Linux) with `CblasTrans` and either `CblasColMajor` or `CblasRowMajor`. The current `OP_MATMUL` calls that same `DOUBLE_matmul` loop directly, so `char_rnn`'s `N == 1` matmuls are already running vendor BLAS, not a scalar gufunc inner loop. Degenerate shapes take other NumPy branches (`M == 1` uses `DOUBLE_dot`, `K == 1` uses the non-BLAS scalar-vector loop, non-BLAS-able strides fall back to `DOUBLE_matmul_inner_noblas`), which a direct path would also have to mirror exactly.
+
+**Where the time goes.** The `char_rnn` large program issues 3,750 `N == 1` float64 matmuls per run (30 iterations × 25 steps × 5 forward/backward products). One dead `dhnext = Whh.T @ dhraw` at the final time step is eliminated by tape DCE, leaving 124 per replayed `lossFun`; a timed replay round exercises 3,596 of them across 29 hits. Instrumentation around `OP_MATMUL` measured:
+
+| Architecture (native hardware) | `char_rnn` replay total | `OP_MATMUL` (`N == 1`) | Share |
+|---|---:|---:|---:|
+| Apple M1 Pro (ARM64, macOS, CPython 3.12.7, NumPy 2.5.5 / Accelerate) | ~21.5–22.4 ms (load average ~23) | ~3.7–4.0 ms | ~17–18% |
+| Intel Core i5-14600KF (x86-64, Linux, CPython 3.12.14, NumPy 2.5.5 / OpenBLAS, pinned to one core, single-threaded BLAS) | ~15.3 ms | ~1.8–2.0 ms | ~12–13% |
+
+The ~21 ms figure for `char_rnn` is its whole replay time on the M1 Pro; the `N == 1` `OP_MATMUL` slice is ~4 ms there and ~2 ms on x86-64. Per shape, in a timed round (calls, total time, average per call):
+
+| Shape | Calls | M1 Pro | i5-14600KF |
+|---|---:|---:|---:|
+| `(100, 100) @ (100, 1)` | 1,421 | 1.98 ms, 1,392 ns | 0.90 ms, 635 ns |
+| `(100, 58) @ (58, 1)` | 1,450 | 1.16 ms, 799 ns | 0.68 ms, 466 ns |
+| `(58, 100) @ (100, 1)` | 725 | 0.57 ms, 785 ns | 0.25 ms, 338 ns |
+| **Total** | **3,596** | **3.71 ms** | **1.82 ms** |
+
+**Direct CBLAS `dgemv`.** Calling the same `cblas_dgemv` directly (resolved with `dlsym`, using the exact `order`/`trans`/`lda`/`inc` arguments NumPy's `DOUBLE_gemv` passes, scoped to `M > 1 && K > 1` and BLAS-able strides) stayed bit-for-bit identical to NumPy on `char_rnn` and on random C-contiguous, transposed, and padded-column cases (`100×100`, `100×58`, `58×100`, `2×2`, `7×5`, plus NaN, infinities, `-0.0`, and denormals) on both machines. The exception proves the scoping requirement: a padded `(1, 5) @ (5, 1)` is handled by NumPy's `scalar_out` `DOUBLE_dot` branch on ARM64 and a direct `dgemv` call gave different bits there, so `M == 1` and `K == 1` must not enter a GEMV path. Timing, 9 alternating rounds after two warm-up runs, quickest of each way:
+
+| Measurement | M1 Pro current `OP_MATMUL` | M1 Pro direct `cblas_dgemv` | i5-14600KF current `OP_MATMUL` | i5-14600KF direct `cblas_dgemv` |
+|---|---:|---:|---:|---:|
+| `char_rnn` total (ms) | 21.71 | **21.45** | 15.25 | **15.12** |
+| `OP_MATMUL` slice (ms) | 3.78 | **3.70** | 1.97 | **1.82** |
+| Total saving | — | 0.26 ms (1.2%) | — | 0.13 ms (0.85%) |
+
+The direct call only removes NumPy's stride/blasability dispatch wrapper; the BLAS routine itself still dominates (~90% of the slice), so the end-to-end saving is <1.5% on both architectures and within run-to-run noise on the busy M1 Pro. It also needs fragile per-platform symbol discovery (`cblas_dgemv` on Accelerate vs the hidden ILP64 `scipy_cblas_dgemv64_` in NumPy's OpenBLAS wheel), matching ABI width per BLAS build, and exact mirroring of NumPy's special-case dispatch to stay bit-exact. That is not a material gain.
+
+**Small bit-exact C kernel.** None of the simple candidate accumulation orders matched NumPy's bits on random inputs on either machine. Tested on `100×100`, `100×58`, `58×100`, `5×7`, and `3×2` (compiled with `-ffp-contract=off` so the non-FMA variants round after every multiply):
+
+| Kernel variant | M1 Pro (ARM64) | i5-14600KF (x86-64) |
+|---|---|---|
+| sequential from `0.0` | fails `100×100`, `100×58`, `58×100`, `5×7`; matches `3×2` | same |
+| first product, then add | fails the same four; matches `3×2` | same |
+| scalar FMA sequential | fails all five including `3×2` | same |
+| 4-lane accumulator, sequential | fails the four larger; matches `3×2` | same |
+| 4-lane accumulator, FMA | fails all five including `3×2` | same |
+
+Every candidate that matched `3×2` still failed every `char_rnn` shape on both architectures. NumPy's bits are the vendor BLAS's blocked/vectorized accumulation order, which differs between Accelerate and OpenBLAS; reproducing it would mean reimplementing implementation-specific BLAS internals and would likely also lose to BLAS's vectorization. So a custom kernel cannot be both bit-exact and faster.
+
+**Decision.** Keep `OP_MATMUL` calling NumPy's `matmul` gufunc loop, which already dispatches `N == 1` contiguous matrix-vector products to CBLAS `dgemv`. No direct GEMV op, new runtime flag, or BLAS symbol dependency is added; behavior, warnings, and transactional FP fallback are unchanged, and `char_rnn` remains bit-exact on both architectures.
+
 ## What changed in the building (empirical findings)
 
 1. **Per-key global guard re-validation is essential for script-level loops.** In `min-char-rnn.py`, top-level loop variables (`n`, `p`, `smooth_loss`, `inputs`, `targets`) live in the same `f_globals` dict as `lossFun`. Guarding only on the whole-dict `PyDict_Watch` version invalidated the tape on every single iteration (0 hits). Adding a slow-path re-check of only the specific keys referenced by the tape (advancing `globals_ver` when all referenced bindings still match) brought `char_rnn` from 0 hits to 100% hit rate while keeping the untouched-dict fast path at 1 integer comparison.
@@ -175,6 +221,7 @@ The other 26 programs had 0 replay hits (large arrays above `MAX_TAPE_ELEMS = 65
 5. **Dynamic negative indices cannot be pre-normalized per list slot.** The same `list[int]` element can index arrays of different leading dimensions inside one function (`x` of length 8 and `p` of length 16). Storing the raw signed integer and normalizing against each op's own `op->n` keeps negative indices and out-of-bounds checks 100% exact.
 6. **`fuse_sum3_f64` operand order.** `fuse_sum3_f64(a, b, c)` computes `a + (b + c)`, so `(a + b) + c` must pass `(c, a, b)` to stay bit-identical to NumPy.
 7. **`float(traced_scalar)` subclass stripping.** CPython's `float(...)` coerces a `float` subclass returned by `__float__` back to plain `float`; shadowing `float` in `f_globals` during the single tracing call (after capturing `global_guards`, restored in `finally`) preserves `_TracedFloat` cleanly for the return template.
+8. **`N == 1` matmul already reaches CBLAS `dgemv`.** NumPy's `DOUBLE_matmul` gufunc loop dispatches BLAS-able matrix-vector products to `DOUBLE_gemv` → `cblas_dgemv`, so bypassing the gufunc wrapper with a direct CBLAS call saves only ~0.1–0.3 ms (<1.5%) on `char_rnn`, and simple C accumulation loops do not match vendor-BLAS bits on either architecture. Keeping the NumPy loop is bit-exact by construction and avoids BLAS-symbol portability; see [Small-GEMV evaluation](#small-gemv-evaluation-issue-530).
 
 ## Recommendation and next steps
 
@@ -183,10 +230,11 @@ The MVP demonstrates that zero-friction PEP 523 function-entry tape replay is **
 If we decide to graduate this beyond the CPython 3.12 MVP:
 - **CPython 3.13 / 3.14 portability:** port the ~40-line frame-access shim (`_PyStackRef` in 3.14) behind `#if PY_VERSION_HEX` guards and gate CI across supported Python versions.
 - **Broader dtype & op coverage:** add `float32` (`attention`) and `complex128` (`make_decision`), plus general slice/reduction shapes so more small-array workloads hit replay automatically.
-- **Direct CBLAS / micro-GEMV for small `N == 1` matmuls:** `char_rnn`'s 3,750 `(100, 100) @ (100, 1)` calls still go through NumPy's `matmul` gufunc loop; evaluating whether direct `cblas_dgemv` or small-matrix kernels stay bit-exact could unlock further headroom.
+- **Small-GEMV for `N == 1` matmuls — evaluated and declined ([issue 530](https://github.com/sofeikov/hotkernels/issues/530)):** NumPy's `matmul` gufunc loop already calls CBLAS `dgemv`; a direct CBLAS call saved <1.5% end-to-end and a custom bit-exact kernel did not match NumPy's bits on either architecture. See [Small-GEMV evaluation](#small-gemv-evaluation-issue-530).
 
 ## References
 
 1. <a id="ref-1"></a>B. Cannon and D. Viehland. 2016. PEP 523 – Adding a frame evaluation API to CPython. Python Enhancement Proposals. <https://peps.python.org/pep-0523/>. Defines `_PyInterpreterState_SetEvalFrameFunc` and `PyCodeObject` extra storage used to intercept Python frame evaluation without modifying user code.
 2. <a id="ref-2"></a>J. Ansel, E. Yang, H. He, N. Gimelshein, A. Jain, M. Voznesensky, et al. 2024. PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation. In *Proceedings of the 29th ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 2 (ASPLOS '24)*, 929–947. <https://doi.org/10.1145/3620665.3640366>. TorchDynamo's PEP 523 frame interception and guard-based specialization design; this prototype takes the function-entry interception and guards while omitting bytecode rewriting and runtime codegen.
 3. <a id="ref-3"></a>A. Gal, B. Eich, M. Shaver, D. Anderson, D. Mandelin, M. R. Haghighat, B. Kaplan, G. Hoare, B. Zbarsky, J. Orendorff, J. Ruderman, E. W. Smith, R. Reitmaier, M. Bebenita, M. Chang and M. Franz. 2009. Trace-based just-in-time type specialization for dynamic languages. In *Programming Language Design and Implementation (PLDI '09)*, 465–478. <https://doi.org/10.1145/1542476.1542528>. Trace-once, guard-and-replay execution with silent fallback on guard failure.
+4. <a id="ref-4"></a>NumPy Developers. 2026. NumPy 2.5.5, `numpy/_core/src/umath/matmul.c.src`. Source code, GitHub tag `v2.5.5`. <https://github.com/numpy/numpy/blob/v2.5.5/numpy/_core/src/umath/matmul.c.src>. Shows the `matmul` gufunc inner loop selecting the `matrix_vector` special case and calling `DOUBLE_gemv`/`cblas_dgemv` for `N == 1` BLAS-able operands.
