@@ -1,6 +1,6 @@
 # Loop-aware specialization and optimization in the lazy layer
 
-**Status: proposal for review; the Phase 0 benchmark suite, differential harness and baseline in [#541](https://github.com/sofeikov/hotkernels/issues/541), the Phase 2 transactional writes and writable views in [#543](https://github.com/sofeikov/hotkernels/issues/543), the Phase 1 loop-aware IR and counted-loop capture in [#542](https://github.com/sofeikov/hotkernels/issues/542), and the Phase 3 conservative affine dependence classifier in [#544](https://github.com/sofeikov/hotkernels/issues/544) are implemented. Per-class dependence optimizations are not built yet.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
+**Status: proposal for review; the Phase 0 benchmark suite, differential harness and baseline in [#541](https://github.com/sofeikov/hotkernels/issues/541), the Phase 2 transactional writes and writable views in [#543](https://github.com/sofeikov/hotkernels/issues/543), the Phase 1 loop-aware IR and counted-loop capture in [#542](https://github.com/sofeikov/hotkernels/issues/542), the Phase 3 conservative affine dependence classifier in [#544](https://github.com/sofeikov/hotkernels/issues/544), and the Phase 4 independent-loop batching lowerings in [#545](https://github.com/sofeikov/hotkernels/issues/545) are implemented. Dependent-loop per-class optimizations are not built yet.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
 
 ## Summary
 
@@ -1005,23 +1005,24 @@ independent):
 
 | Class | Captured loop nodes |
 |---|---|
-| **independent** | `loop_bench`: `mid_loop_divide`; `loops.py`: `wdist` (2 nodes, each with loop-local private scratch); `corpus`: none |
+| **independent** | `loop_bench`: `independent_elementwise`, `independent_row_reduction`, `mid_loop_divide`; `loops.py`: `wdist` (2 nodes, each with loop-local private scratch); `corpus`: none |
 | **reduction** | `loop_bench`: `order_sensitive_reduction`; `loops.py`: none; `corpus`: none |
-| **recurrence** | `loop_bench`: `scalar_recurrence`, `overlapping_views`; `loops.py`: `seidel_2d` inner `j` loop; `corpus`: none |
+| **recurrence** | `loop_bench`: `scalar_recurrence`, `array_recurrence`, `overlapping_views`; `loops.py`: `seidel_2d` inner `j` loop; `corpus`: none |
 | **stencil** | `loop_bench`: `stencil_1d` (1), `stencil_2d` (2), `stencil_3d` (3); `loops.py`: `seidel_2d` time and row loops; `corpus`: none |
 | **unknown** | `loop_bench`: none captured; `loops.py`: none; `corpus`: `make_decision` |
 
-The remaining `loop_bench` cases have no captured loop node in Phase 1
-(`independent_elementwise`, `independent_row_reduction`, `array_recurrence`,
-`double_buffered_step`, `invariant_if`, `data_dependent_if`, `indirect_index`,
-`rejected_while`, `rejected_break`, `rejected_dynamic_bound`,
-`rejected_list_iteration` are rejected before classification or execute as an
-unrolled straight-line tape).  The other 28 corpus programs likewise compile
-straight-line or unrolled tapes without loop nodes.  In `loops.py`, `syrk`
-falls back to an unrolled tape and `local_maxima` is rejected before replay;
-`seidel_2d` and `wdist` are classified.  This is the classifier coverage at
-the loop-aware IR boundary; classifying those currently uncaptured shapes is
-work for later phases.
+`independent_elementwise`, `independent_row_reduction` and `array_recurrence`
+became capturable in Phase 4 with `np.empty`/`np.empty_like` support.  The
+remaining eight `loop_bench` cases have no captured loop node
+(`double_buffered_step` and `rejected_while` execute as unrolled straight-line
+tapes; `invariant_if`, `data_dependent_if`, `indirect_index`,
+`rejected_break`, `rejected_dynamic_bound` and `rejected_list_iteration` are
+rejected before classification).  The other 28 corpus programs likewise
+compile straight-line or unrolled tapes without loop nodes.  In `loops.py`,
+`syrk` falls back to an unrolled tape and `local_maxima` is rejected before
+replay; `seidel_2d` and `wdist` are classified.  This is the classifier
+coverage at the loop-aware IR boundary; classifying those currently uncaptured
+shapes is work for later phases.
 
 ### Measurements
 
@@ -1049,6 +1050,137 @@ fresh traces on Apple M1 Pro (ARM64, macOS 27.2.0, CPython 3.13.12, NumPy
 The largest classification in the measured set is under 1.5 ms per compiled
 tape on both architectures.  The 144 loop/replay/dependence tests pass
 natively on ARM64 and x86-64.
+
+
+
+## Phase 4: independent-loop batching lowerings (#545)
+
+Implemented in `prototypes/lazy/loop_transforms.py`, wired into the loop-tape
+compile in `prototypes/lazy/replay.py` and tested by
+`tests/test_lazy_loop_transforms.py`.  The classifier runs first, records each
+loop's class, and then dependence-proven independent loops are lowered before
+their markers' jump indices are finalized.  `replay.loop_transforms(code)`
+reports the lowerings applied to each code object.  Every lowering preserves
+each output element's exact sequence of typed NumPy ufunc calls; no
+reassociation is introduced and no new C arithmetic kernel was needed.
+
+### Capturing empty allocations
+
+`np.empty(shape, dtype=...)` and `np.empty_like(array)` are now recorded as
+scratch buffers with no tape op.  A loop that fills such an array before
+returning it gets a normal `BUF_OUTPUT` allocation in the C tape VM, matching
+NumPy's uninitialized-buffer semantics while making the independent loop
+microbenchmarks capturable.  This is what brings `independent_elementwise`,
+`independent_row_reduction` and `array_recurrence` into the loop IR.
+
+### Lowered transformations
+
+The transformations are attempted bottom-up on independent loop nodes only;
+a nested loop already lowered inside an outer loop skips further lowering of
+that outer loop in this increment.  Each recognizes a narrow body shape and
+falls back to the original sequential loop when anything does not match.
+
+1. **`scalar-elementwise-batch`** (`OP_GET_DYN_IDX_SCALAR` loads from
+   1-D contiguous roots, an `OP_UFUNC_SCALAR_GEN` DAG, and a single affine
+   `OP_SET_DYN_ELEM` store).  It replaces the loop with static batch views of
+   shape `(count,)` over the input and output buffers, lowers the scalar DAG
+   to typed `OP_UFUNC_UNARY_GEN` / `OP_UFUNC_BINARY_GEN` over those views, and
+   writes the result view with `OP_COPY_VIEW`.  Positive output stride
+   coefficient and non-zero `range()` start are supported; invariant scalar
+   slots stay scalar operands and repeated input loads share one batch view.
+   Example: `out[i] = x[i] * 2.0 + y[i]` becomes 3 tape ops instead of 7 ops
+   executed per iteration.
+2. **`row-reduction-batch`** (a dynamic 1-D row view over a parent array, one
+   or more typed elementwise ufuncs, one `OP_SUM_ALL`, and an affine vector
+   store).  It widens the dynamic row view with a leading batch dimension
+   `(count, row_len)`, computes the elementwise chain into one batch scratch,
+   lowers the reduction to `OP_SUM_AXIS1` (pairwise row sums matching NumPy's
+   `OP_SUM_ALL` order), and copies the result vector with `OP_COPY_VIEW`.
+   Example: `out[i] = np.sum(row * row)` becomes 3 tape ops.
+3. **`vector-inner-batch`** (an independent inner nested loop over a dynamic
+   1-D view with typed array ufuncs, `OP_SUM_ALL`, scalar ufuncs such as
+   `np.sqrt`, and a final N-D affine `OP_SET_DYN_ELEM` store).  It widens the
+   target-dependent view to a leading batch dimension, keeps residual outer
+   induction terms as dynamic view terms, broadcasts loop-invariant views,
+   turns the elementwise chain into bulk typed ufuncs, lowers the reduction to
+   `OP_SUM_AXIS1`, lowers scalar ufuncs to vector unary/binary ops, and
+   writes the batch outputs into an N-D view that retains the outer loop's
+   dynamic terms.  Example: `wdist`'s inner `jj` loop is replaced by one
+   vectorized column batch per outer `ii`.
+
+### Measurements
+
+Native measurements use the same four `replay_time` commands as Phase 1
+(single-threaded BLAS; x86-64 pinned to one core with `taskset -c 0`,
+quickest of 5 rounds, all ways bit-exact).  The targeted independent loop
+programs after Phase 4:
+
+**ARM64 (Apple M1 Pro, macOS 27.2.0, CPython 3.13.12, NumPy 2.5.5)**
+
+| program | size | NumPy ms | lazy+fuse ms | replay ms | vs lazy | tape ops | exact |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | small | 0.11 | 0.15 | 0.07 | 2.07x | 3 | yes |
+| `independent_elementwise` | large | 0.67 | 0.73 | 0.08 | 9.15x | 3 | yes |
+| `independent_row_reduction` | small | 0.09 | 0.06 | 0.07 | 0.93x | 3 | yes |
+| `independent_row_reduction` | large | 0.22 | 0.11 | 0.07 | 1.62x | 3 | yes |
+| `wdist` | small | 0.72 | 0.52 | 0.07 | 7.24x | 9 | yes |
+| `wdist` | large | 6.29 | 4.20 | 0.39 | 10.80x | 9 | yes |
+
+**x86-64 (Intel Core i5-14600KF, Linux, CPython 3.13.15, NumPy 2.5.5, pinned)**
+
+| program | size | NumPy ms | lazy+fuse ms | replay ms | vs lazy | tape ops | exact |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | small | 0.09 | 0.11 | 0.06 | 1.93x | 3 | yes |
+| `independent_elementwise` | large | 0.53 | 0.56 | 0.07 | 8.18x | 3 | yes |
+| `independent_row_reduction` | small | 0.09 | 0.07 | 0.05 | 1.22x | 3 | yes |
+| `independent_row_reduction` | large | 0.19 | 0.09 | 0.06 | 1.49x | 3 | yes |
+| `wdist` | small | 0.57 | 0.43 | 0.07 | 6.48x | 9 | yes |
+| `wdist` | large | 4.93 | 3.57 | 0.37 | 9.66x | 9 | yes |
+
+Gains over the prior replay tapes, at the same sizes and commands:
+
+| attempt | target | baseline replay ms | after replay ms | gain |
+|---|---|---|---:|---:|---:|
+| `scalar-elementwise-batch` | `independent_elementwise` small/large ARM | 0.16 / 0.73 | 0.07 / 0.08 | 2.3x / 9.1x |
+| `scalar-elementwise-batch` | `independent_elementwise` small/large x86 | 0.11 / 0.56 | 0.06 / 0.07 | 1.8x / 8.0x |
+| `row-reduction-batch` | `independent_row_reduction` small/large ARM | 0.08 / 0.10 | 0.07 / 0.07 | 1.1x / 1.4x |
+| `row-reduction-batch` | `independent_row_reduction` small/large x86 | 0.06 / 0.10 | 0.05 / 0.06 | 1.2x / 1.7x |
+| `vector-inner-batch` | `wdist` small/large ARM | 0.12 / 0.93 | 0.07 / 0.39 | 1.7x / 2.4x |
+| `vector-inner-batch` | `wdist` small/large x86 | 0.09 / 0.48 | 0.07 / 0.37 | 1.3x / 1.3x |
+
+The scalar elementwise and row-reduction tape gains are larger on the C tape
+alone (direct calls without the lazy wrapper: `independent_elementwise` large
+0.211 ms -> 0.0024 ms; `independent_row_reduction` large 0.0048 ms ->
+0.0012 ms); `wdist` direct tape calls fall 0.063 ms -> 0.012 ms small and
+0.856 ms -> 0.330 ms large on ARM64.  The small ARM64
+`independent_row_reduction` case is at parity because the fixed lazy/replay
+wrapper cost dominates its 32-row tape.
+
+Capture support also makes `array_recurrence` replay (recurrence, not
+transformed) go from 0.15 ms / 0.74 ms (ARM64) and 0.11 ms / 0.57 ms (x86-64)
+to 0.09 ms / 0.31 ms and 0.07 ms / 0.25 ms.
+
+Rejected / unlowered shapes in this increment:
+
+- `mid_loop_divide` is classified independent but has two ordered stores per
+  iteration and is normally in the FP-flag fallback path; it stays on the
+  sequential tape.
+- `invariant_if` is still rejected before loop capture because its `bool`
+  argument is not guarded by the current scalar input spec.
+- `syrk` still cancels loop capture on its dynamic `:i+1` slice (small size is
+  unchanged at 2,430 unrolled ops / 3.46x-4.14x over `lazy+fuse`; large size
+  stays on the unrolled fallback) and `local_maxima` still falls back on
+  unsupported `np.ndindex`/`np.ones`/tuple operations.  Those need new capture
+  shapes or masked-view support and are left for a later increment; no
+  regression was introduced in their results or timings.
+- No new C arithmetic kernel was added: the existing typed ufunc,
+  pairwise-axis-sum and copy-view tape ops were sufficient for the measured
+  targets, so there was no custom-kernel candidate to keep.
+
+No corpus program with a captured loop changed: the corpus's only loop node is
+`make_decision`'s `unknown` loop, and all 158 loop/replay/transform tests pass
+natively on both ARM64 and x86-64 with identical outputs, warnings and
+exceptions.
 
 
 
