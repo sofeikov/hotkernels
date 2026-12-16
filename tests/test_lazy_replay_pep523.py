@@ -279,8 +279,8 @@ def test_errstate_and_fp_exception_transactional_fallback() -> None:
             exp_op(big_neg)
 
 
-def test_soundness_aborts_control_flow_mutations_and_random() -> None:
-    """Functions with branches, input mutation, global mutation, or RNG abort tracing cleanly."""
+def test_soundness_control_flow_mutations_and_random() -> None:
+    """Functions with branches, input mutation, closure mutation, or RNG stay sound (replay or fallback)."""
     def branchy(x: np.ndarray) -> np.ndarray:
         if x.sum() > 0:
             return x * 2.0
