@@ -1,6 +1,6 @@
 # Loop-aware specialization and optimization in the lazy layer
 
-**Status: proposal for review; the Phase 0 benchmark suite, differential harness and baseline in [#541](https://github.com/sofeikov/hotkernels/issues/541), the Phase 2 transactional writes and writable views in [#543](https://github.com/sofeikov/hotkernels/issues/543), the Phase 1 loop-aware IR and counted-loop capture in [#542](https://github.com/sofeikov/hotkernels/issues/542), the Phase 3 conservative affine dependence classifier in [#544](https://github.com/sofeikov/hotkernels/issues/544), the Phase 4 independent-loop batching lowerings in [#545](https://github.com/sofeikov/hotkernels/issues/545), and the Phase 5 dependent scalar-loop fusion in the C tape VM for reductions, recurrences and affine stencils in [#546](https://github.com/sofeikov/hotkernels/issues/546) are implemented. A full polyhedral tiling/skewing scheduler is not built.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
+**Status: proposal for review; the Phase 0 benchmark suite, differential harness and baseline in [#541](https://github.com/sofeikov/hotkernels/issues/541), the Phase 2 transactional writes and writable views in [#543](https://github.com/sofeikov/hotkernels/issues/543), the Phase 1 loop-aware IR and counted-loop capture in [#542](https://github.com/sofeikov/hotkernels/issues/542), the Phase 3 conservative affine dependence classifier in [#544](https://github.com/sofeikov/hotkernels/issues/544), the Phase 4 independent-loop batching lowerings in [#545](https://github.com/sofeikov/hotkernels/issues/545), the Phase 5 dependent scalar-loop fusion in the C tape VM for reductions, recurrences and affine stencils in [#546](https://github.com/sofeikov/hotkernels/issues/546), and the Phase 6 lazy-leaf replay convergence for large inputs in [#547](https://github.com/sofeikov/hotkernels/issues/547) are implemented. A full polyhedral tiling/skewing scheduler and explicit outer loop nodes in the lazy graph are not built.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
 
 ## Summary
 
@@ -1316,6 +1316,105 @@ Rejected attempts / deferred directions:
 - **Fusing dependent array-op bodies in `syrk`/`local_maxima`** is not
   possible without their capture shapes (dynamic slices, `np.ndindex`/tuple
   ops); they stay on their existing unrolled/fallback paths with no regression.
+
+
+
+## Phase 6: convergence of loop IR with lazy/fused path (#547)
+
+This phase records the convergence boundary and lands the large-input
+convergence path in the replay backend.
+
+### Convergence architecture and boundary
+
+- **One loop/dependence model, two execution backends.** The loop node model
+  and dependence classes of Phases 1–5 remain the shared vocabulary.  PEP 523
+  replay owns captured counted scalar/row/column loops and their proven tape
+  lowerings; the lazy/fused layer owns graph construction, expression finding,
+  kernel planning and `_fused.program` execution, which are the kernels and
+  program backend the loop IR calls rather than replaces.
+- **Large lazy array leaves do not materialize to enter replay.** A lazy input
+  above `AT_ONCE_BELOW` that already denotes a concrete `ndarray` leaf (the
+  array the user handed in) can now be handed directly to replay's loop tape.
+  Pending lazy arrays (operations still to compute) are never gathered or
+  materialized by the replay guard: the trace declines and the lazy/fused path
+  computes them as before.  The lazy graph keeps its operators and fusion
+  kernels for expressions inside a traced body; replay's lockstep tape and
+  loop capture serve loops whose inputs are already concrete leaves.
+- **Shared legality.** Every replay loop plan and lazy/fused plan keeps the
+  same bit-exactness rules: no reassociation, exact NumPy operation order per
+  element, NumPy warnings/exceptions, and transactional fallback on a watched
+  flag or guard failure.
+- **Outer loop nodes later.** Explicit loop nodes in the lazy graph, whole-plan
+  layout caching for lazy repeated bodies and a polyhedral stencil backend
+  remain later work; this phase establishes the lazy-leaf boundary and the
+  first large outer-loop target below.
+
+### Lazy leaf inputs in replay
+
+`prototypes/lazy/replay.py` and `prototypes/lazy/_replay.c` add a read-only
+replay input kind `IN_LAZY_ARRAY`:
+
+- `_replay_input_array(arg)` returns the underlying `ndarray` only for an
+  exact `ndarray`, a valued `LazyArray`, or a `LazyArray` cell whose node is a
+  computed leaf (`operation is None`, no failure, value is an `ndarray`).  It
+  does not call `gather()` or compute pending nodes; anything else returns
+  None and trace aborts to the safe lazy path.
+- `args_or_globals_suggest_numpy` in `_replay.c` recognises `LazyArray`
+  arguments/globals so the frame hook offers lazy-leaf calls to the tracer.
+- The compiled tape's input guard calls the extraction callback each replay
+  call, verifies the exact dtype, shape and strides against the traced input,
+  points the tape buffer at that ndarray, and keeps a strong reference to the
+  extracted array for the duration of the call.  No lazy intermediate is
+  materialized.
+- Writing through a lazy input and returning a lazy input unchanged are
+  rejected during tracing and fall back to the lazy path, preserving the
+  identity and writability semantics of the caller's lazy arrays.  Outputs are
+  fresh ndarrays as on the existing replay path.
+- The tape still runs the counted loop as a bounded C loop node with the
+  existing dependence classification and lowerings; only the input/guard
+  boundary changed.
+
+Attempted and rejected in this increment: a whole-computation plan-template
+cache in `prototypes/lazy/fuse.py` keyed by the graph structure.  Building a
+full structural blueprint costs about the same as planning, and Python
+validation of the repeated blueprint cost ~12 ms for `wave`'s ~250 plans
+against ~9.4 ms of actual planning there, so the attempt made `wave` slower
+and was reverted.  The existing expression-level recipe cache (`_RECIPES`)
+remains; whole-computation layout caching needs a lower-level or explicit
+outer-loop-node implementation.
+
+### Measurements
+
+Native `replay_time --size large --runs 3` measurements (single-threaded BLAS,
+x86-64 pinned with `taskset -c 0`, every way bit-exact):
+
+**`make_decision` large (81,920 complex samples):**
+
+| machine | NumPy ms | installed | lazy+fuse | replay | vs lazy | vs NumPy | hits | tape ops | warm ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Apple M1 Pro (ARM64) | 153.61 | 90.93 | 74.63 | 21.36 | 3.49x | 7.19x | 3 | 10 | 384.50 |
+| Intel i5-14600KF (x86-64) | 116.58 | 71.23 | 61.46 | 11.59 | 5.30x | 10.06x | 3 | 10 | 286.90 |
+
+The 10-op loop tape is compiled once during warm-up; timed replay calls hit the
+tape through the lazy leaf input.  Small `make_decision` remains on its
+existing 10-op tape (about 2.2 ms replay, unchanged).
+
+**Existing large fusion targets (replay vs lazy+fuse ratio on ARM64 / x86-64):**
+
+| program | ARM64 replay vs lazy | x86-64 replay vs lazy | exact |
+|---|---:|---:|:---:|
+| `attention` | 1.00x | 1.00x | yes |
+| `wave` | 0.98x | 0.99x | yes |
+| `gray_scott` | 0.99x | 0.99x | yes |
+| `cavity_flow` | 0.98x | 0.99x | yes |
+| `regression` | 0.94x | 0.99x | yes |
+| `veros_eos` | 1.05x | 1.00x | yes |
+| `veros_isoneutral` | 1.02x | 1.00x | yes |
+| `veros_tke` | 1.00x | 1.00x | yes |
+
+No existing fusion speedup changed: those programs produce no replay hits, and
+the lazy path is untouched unless a function is traced with lazy leaf inputs.
+The 172 loop/replay/convergence tests pass on both ARM64 and x86-64.
 
 
 
