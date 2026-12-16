@@ -22,6 +22,7 @@ import struct
 import subprocess
 import sys
 import types
+import weakref
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -130,6 +131,9 @@ MAX_TAPE_OPS = 65_536
 MAX_TAPE_ELEMS = 65_536
 # Maximum elements for a base input/output buffer when a counted loop only touches bounded views/rows.
 MAX_TAPE_BASE_ELEMS = 4_000_000
+# Dependence class names and full classifications of the loop nodes in each code object's tapes.
+_LOOP_CLASSES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_LOOP_CLASSIFICATIONS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 class _LoopCaptureFailed(Exception):
@@ -4455,6 +4459,19 @@ def _trace_and_compile_attempt(
         _finalize_loop_ops(tracer.ops)
         has_loops = any(op.get("opcode") in (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END)
                         for op in tracer.ops)
+        if has_loops:
+            from . import dependences
+            classes = dependences.classify_tape_loops(tracer.ops, tracer.bufs)
+            for cls in classes:
+                if 0 <= cls.begin < len(tracer.ops):
+                    tracer.ops[cls.begin]["loop_class"] = cls.kind
+                if 0 <= cls.end < len(tracer.ops):
+                    tracer.ops[cls.end]["loop_class"] = cls.kind
+            _LOOP_CLASSES[code] = [cls.kind for cls in classes]
+            _LOOP_CLASSIFICATIONS[code] = tuple(classes)
+        else:
+            _LOOP_CLASSES.pop(code, None)
+            _LOOP_CLASSIFICATIONS.pop(code, None)
         opt_ops = list(tracer.ops) if has_loops else _optimize_tape(tracer.ops, tracer.bufs, output_bufs)
 
         # Mark unused scratch buffers so C does not allocate memory for dead/reused slots.
@@ -4548,8 +4565,35 @@ def disable() -> None:
 def clear() -> None:
     """Clear all compiled tapes and reset replay counters."""
     _PURITY_CACHE.clear()
+    _LOOP_CLASSES.clear()
+    _LOOP_CLASSIFICATIONS.clear()
     if _replay is not None:
         _replay.clear()
+
+
+def loop_classes(code: types.CodeType) -> list[str]:
+    """Return the dependence class of each loop node compiled for a code object.
+
+    Args:
+        code: The Python code object.
+
+    Returns:
+        One class string per loop node in tape order, or an empty list when no loop tape exists.
+    """
+    return list(_LOOP_CLASSES.get(code, ()))
+
+
+def loop_classifications(code: types.CodeType) -> list[Any]:
+    """Return the full dependence classifications of the loop nodes compiled for a code object.
+
+    Args:
+        code: The Python code object.
+
+    Returns:
+        One `dependences.LoopClassification` per loop node in tape order, or an
+        empty list when no loop tape exists.
+    """
+    return list(_LOOP_CLASSIFICATIONS.get(code, ()))
 
 
 def is_enabled() -> bool:
