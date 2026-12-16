@@ -462,6 +462,7 @@ enum {
     IN_DICT_FAST = 6,      /* watched dict header for arg_idx */
     IN_MODULE = 7,         /* argument is the exact NumPy/LazyNumPy namespace object */
     IN_NP_FLOAT64 = 8,     /* np.float64 scalar argument (strong scalar, exact bits) */
+    IN_LAZY_ARRAY = 9,     /* LazyArray leaf or ndarray extracted by Python callback */
 };
 
 typedef struct {
@@ -489,6 +490,9 @@ typedef struct {
     uint64_t expected_float_bits;
     /* For IN_MODULE: strong ref to the exact module object passed at trace time. */
     PyObject *expected_module;
+    /* For IN_LAZY_ARRAY: callback extracting the concrete ndarray, and a strong ref to the last one. */
+    PyObject *extract;
+    PyObject *cached_owned;
 } InputSpec;
 
 enum {
@@ -987,6 +991,8 @@ tape_free(Tape *t)
     for (int i = 0; i < t->n_inputs; i++) {
         Py_XDECREF(t->inputs[i].key);
         Py_XDECREF(t->inputs[i].expected_module);
+        Py_XDECREF(t->inputs[i].extract);
+        Py_XDECREF(t->inputs[i].cached_owned);
         watched_dict_decref(t->inputs[i].dict_wd);
         free(t->inputs[i].dyn_bounds);
     }
@@ -2017,6 +2023,26 @@ tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_global
             }
             t->live_ptrs[in->buf_id] = ptr;
             in->cur_arr = (PyArrayObject *)arg;
+            break;
+        }
+        case IN_LAZY_ARRAY: {
+            PyObject *arg = frame_local_get(frame, in->arg_idx);
+            if (arg == NULL || in->extract == NULL) {
+                return 0;
+            }
+            PyObject *arr = PyObject_CallOneArg(in->extract, arg);
+            if (arr == NULL) {
+                PyErr_Clear();
+                return 0;
+            }
+            void *ptr = NULL;
+            if (!PyArray_CheckExact(arr) || !check_ndarray(arr, in, &ptr)) {
+                Py_DECREF(arr);
+                return 0;
+            }
+            Py_XSETREF(in->cached_owned, arr);
+            in->cached_arr = (PyArrayObject *)arr;
+            t->live_ptrs[in->buf_id] = ptr;
             break;
         }
         case IN_DICT_FAST: {
@@ -3051,11 +3077,22 @@ code_is_permanently_ineligible(PyCodeObject *code)
 }
 
 static int
+is_lazy_array_object(PyObject *v)
+{
+    if (v == NULL) {
+        return 0;
+    }
+    const char *name = Py_TYPE(v)->tp_name;
+    return strcmp(name, "LazyArray") == 0 || strcmp(name, "prototypes.lazy.LazyArray") == 0;
+}
+
+static int
 args_or_globals_suggest_numpy(PyCodeObject *code, struct _PyInterpreterFrame *frame, PyObject *f_globals)
 {
     for (int i = 0; i < code->co_argcount; i++) {
         PyObject *v = frame_local_get(frame, i);
-        if (v != NULL && (PyArray_CheckExact(v) || PyDict_CheckExact(v) || PyList_CheckExact(v))) {
+        if (v != NULL && (PyArray_CheckExact(v) || PyDict_CheckExact(v) || PyList_CheckExact(v)
+                          || is_lazy_array_object(v))) {
             return 1;
         }
     }
@@ -3063,7 +3100,7 @@ args_or_globals_suggest_numpy(PyCodeObject *code, struct _PyInterpreterFrame *fr
         Py_ssize_t pos = 0;
         PyObject *k, *v;
         while (PyDict_Next(f_globals, &pos, &k, &v)) {
-            if (v == numpy_module || PyArray_CheckExact(v)) {
+            if (v == numpy_module || PyArray_CheckExact(v) || is_lazy_array_object(v)) {
                 return 1;
             }
         }
@@ -3496,7 +3533,8 @@ py_register_tape(PyObject *self, PyObject *args)
         in->kind = (int)PyLong_AsLong(PyDict_GetItemString(d, "kind"));
         in->arg_idx = (int)PyLong_AsLong(PyDict_GetItemString(d, "arg_idx"));
         in->dict_fast_idx = -1;
-        if (in->kind == IN_ARG_ARRAY || in->kind == IN_DICT_ARRAY || in->kind == IN_GLOBAL_ARRAY) {
+        if (in->kind == IN_ARG_ARRAY || in->kind == IN_DICT_ARRAY || in->kind == IN_GLOBAL_ARRAY
+                || in->kind == IN_LAZY_ARRAY) {
             in->buf_id = (int)PyLong_AsLong(PyDict_GetItemString(d, "buf_id"));
             in->typenum = (int)PyLong_AsLong(PyDict_GetItemString(d, "typenum"));
             in->ndim = parse_int_tuple(PyDict_GetItemString(d, "shape"), in->dims, MAX_DIMS);
@@ -3513,6 +3551,11 @@ py_register_tape(PyObject *self, PyObject *args)
             PyObject *carr = PyDict_GetItemString(d, "cached_arr");
             if (carr != NULL && PyArray_CheckExact(carr)) {
                 in->cached_arr = (PyArrayObject *)carr; /* borrowed; valid while watched dict matches */
+            }
+            if (in->kind == IN_LAZY_ARRAY) {
+                PyObject *extract = PyDict_GetItemString(d, "extract");
+                if (extract == NULL) goto fail;
+                in->extract = Py_NewRef(extract);
             }
         } else if (in->kind == IN_DICT_FAST) {
             PyObject *dobj = PyDict_GetItemString(d, "dict_obj");
@@ -4066,6 +4109,7 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "IN_DICT_FAST", IN_DICT_FAST) < 0 ||
         PyModule_AddIntConstant(m, "IN_MODULE", IN_MODULE) < 0 ||
         PyModule_AddIntConstant(m, "IN_NP_FLOAT64", IN_NP_FLOAT64) < 0 ||
+        PyModule_AddIntConstant(m, "IN_LAZY_ARRAY", IN_LAZY_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "OP_MATMUL", OP_MATMUL) < 0 ||
         PyModule_AddIntConstant(m, "OP_UFUNC_UNARY", OP_UFUNC_UNARY) < 0 ||
         PyModule_AddIntConstant(m, "OP_UFUNC_BINARY", OP_UFUNC_BINARY) < 0 ||

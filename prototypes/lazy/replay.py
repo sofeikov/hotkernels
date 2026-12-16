@@ -28,6 +28,7 @@ from typing import Any
 
 import numpy as np
 
+from . import array as lazy_array
 from . import build_fused, build_replay
 from .namespace import LazyNumPy
 
@@ -676,6 +677,8 @@ class _Tracer:
     loop_frames: list[_LoopFrame] = field(default_factory=list)
     # Monotonic loop marker id source.
     loop_counter: int = 0
+    # Buffer roots whose frame argument is a LazyArray leaf; replay treats them as read-only arrays.
+    lazy_inputs: set[int] = field(default_factory=set)
 
     def current_mode(self) -> str:
         """Return the execution mode of the innermost active loop, or `record`."""
@@ -1104,6 +1107,8 @@ class _Tracer:
         """
         root = self.root_buf(buf_id)
         info = self.bufs[root]
+        if root in self.lazy_inputs:
+            raise _TraceAbort("in-place mutation of lazy input unsupported")
         if root in self.input_buf_ids:
             if not info.contiguous:
                 raise _TraceAbort("in-place mutation of non-contiguous input unsupported")
@@ -4063,6 +4068,8 @@ def _build_return_template(
             })
             val = TracedArray(out_val, tracer, out_buf)
         elif val._tracer.bufs[val._buf_id].kind == _replay.BUF_INPUT:
+            if val._tracer.root_buf(val._buf_id) in val._tracer.lazy_inputs:
+                raise _TraceAbort("returning lazy input array unsupported")
             origin = val._tracer.bufs[val._buf_id].origin
             if origin is None:
                 raise _TraceAbort("returning input buffer without origin unsupported")
@@ -4186,6 +4193,32 @@ def _unwrap_value(val: Any, tracer: _Tracer | None = None) -> Any:
     return val
 
 
+def _replay_input_array(arg: Any) -> Any:
+    """Return the concrete ndarray behind a replay input argument, without computing pending work.
+
+    Args:
+        arg: An exact ndarray, or a LazyArray leaf whose value is already an ndarray.
+
+    Returns:
+        The underlying ndarray, or None when the lazy array is pending or not an array leaf.
+    """
+    if type(arg) is np.ndarray:
+        return arg
+    if not isinstance(arg, lazy_array.LazyArray):
+        return None
+    held = getattr(arg, "_held", None)
+    if type(held) is lazy_array._Cell:
+        node = held.node
+        if node.operation is None and node.failure is None:
+            value = node.value
+            if type(value) is np.ndarray:
+                return value
+        return None
+    if type(held) is np.ndarray:
+        return held
+    return None
+
+
 def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[Any]:
     """Wrap incoming function arguments in dual-execution proxies and build guards.
 
@@ -4218,6 +4251,25 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[
                 "key": None,
                 "dict_fast_idx": None,
                 "cached_arr": None,
+            })
+            wrapped.append(TracedArray(shadow, tracer, bid))
+        elif isinstance(arg, lazy_array.LazyArray):
+            concrete = _replay_input_array(arg)
+            if concrete is None:
+                raise _TraceAbort("pending lazy array argument unsupported")
+            bid, shadow = tracer.new_input(concrete)
+            tracer.lazy_inputs.add(bid)
+            tracer.inputs.append({
+                "kind": _replay.IN_LAZY_ARRAY,
+                "arg_idx": arg_idx,
+                "buf_id": bid,
+                "typenum": _dtype_to_typenum(concrete.dtype),
+                "shape": tuple(int(d) for d in concrete.shape),
+                "strides": tuple(int(s) for s in concrete.strides),
+                "key": None,
+                "dict_fast_idx": None,
+                "cached_arr": None,
+                "extract": _replay_input_array,
             })
             wrapped.append(TracedArray(shadow, tracer, bid))
         elif type(arg) is dict and all(isinstance(k, str) and type(v) is np.ndarray for k, v in arg.items()):
