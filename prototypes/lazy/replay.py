@@ -3588,6 +3588,14 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
     """
     oc = op["opcode"]
     reads: list[int] = []
+    if oc == _replay.OP_FUSED_SCALAR_LOOP:
+        flap = op.get("flap", {})
+        for step in flap.get("steps", ()):
+            if int(step.get("kind", -1)) in (_replay.FLAP_LOAD, _replay.FLAP_STORE):
+                bid = step.get("buf")
+                if isinstance(bid, int) and bid >= 0:
+                    reads.append(bid)
+        return reads, None
     if oc == _replay.OP_UFUNC_BINARY:
         sub = op["subop"]
         if sub == _replay.BCAST_SCALAR_L:
@@ -4493,7 +4501,7 @@ def _trace_and_compile_attempt(
                     tracer.ops[cls.begin]["loop_class"] = cls.kind
                 if 0 <= cls.end < len(tracer.ops):
                     tracer.ops[cls.end]["loop_class"] = cls.kind
-            applied = loop_transforms.lower_independent_loops(tracer.ops, tracer.bufs, classes)
+            applied = loop_transforms.lower_loops(tracer.ops, tracer.bufs, classes)
             _LOOP_CLASSES[code] = [cls.kind for cls in classes]
             _LOOP_CLASSIFICATIONS[code] = tuple(classes)
             _LOOP_TRANSFORMS[code] = list(applied)

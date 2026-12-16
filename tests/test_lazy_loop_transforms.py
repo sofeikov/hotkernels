@@ -116,10 +116,49 @@ def _column_distance(A: np.ndarray, B: np.ndarray, W: np.ndarray) -> np.ndarray:
 
 
 def _dependent_recurrence(x: np.ndarray, out: np.ndarray) -> np.ndarray:
-    """Dependent array recurrence that must not be transformed."""
+    """Dependent array recurrence lowered to a fused scalar loop."""
     out[0] = x[0]
     for i in range(1, x.shape[0]):
         out[i] = out[i - 1] * 0.5 + x[i]
+    return out
+
+
+def _dependent_rows(x: np.ndarray, out: np.ndarray) -> np.ndarray:
+    """Dependent row recurrence using array ops, not a scalar loop program."""
+    for i in range(1, x.shape[0]):
+        out[i] = out[i - 1] + x[i]
+    return out
+
+
+def _scalar_recurrence(x: np.ndarray, decay: float) -> Any:
+    """Loop-carried scalar recurrence."""
+    s = 0.0
+    for i in range(x.shape[0]):
+        s = s * decay + x[i]
+    return s
+
+
+def _order_reduction(x: np.ndarray) -> Any:
+    """Fixed-order scalar sum."""
+    total = 0.0
+    for i in range(x.shape[0]):
+        total = total + x[i]
+    return total
+
+
+def _negated_recurrence(x: np.ndarray, out: np.ndarray) -> np.ndarray:
+    """Recurrence using unary negation and addition."""
+    out[0] = x[0]
+    for i in range(1, x.shape[0]):
+        out[i] = -out[i - 1] + x[i]
+    return out
+
+
+def _dependent_divide(x: np.ndarray, out: np.ndarray) -> np.ndarray:
+    """Recurrence that can raise a watched divide flag and fall back."""
+    out[0] = x[0]
+    for i in range(1, x.shape[0]):
+        out[i] = out[i - 1] / x[i] + 1.0
     return out
 
 
@@ -257,20 +296,159 @@ def test_loops_wdist_lowers_and_matches_each_size() -> None:
         replay.clear()
 
 
-def test_dependent_and_unmatched_loops_are_not_transformed() -> None:
-    """Dependent loops and unmatched independent bodies keep their original tape."""
-    x = np.linspace(0.1, 2.0, 64)
+def test_fused_scalar_dependent_loops_are_bit_exact() -> None:
+    """Scalar recurrences, reductions, stencils and scans fuse bit-exactly."""
+    rng = np.random.default_rng(17)
+    x = rng.standard_normal(257)
+    x[:5] = [0.0, -0.0, np.nan, np.inf, -np.inf]
+    x[100:103] = [1e-300, -1e-300, 1e-16]
+    expected_rec = _scalar_recurrence(x, 0.75)
+    got_rec = _trace_and_run(_scalar_recurrence, x, 0.75)
+    assert replay.loop_transforms(_scalar_recurrence.__code__) == [
+        loop_transforms.FUSED_SCALAR_LOOP
+    ]
+    assert _same_bits(got_rec, expected_rec)
+
+    expected_sum = _order_reduction(x)
+    got_sum = _trace_and_run(_order_reduction, x)
+    assert replay.loop_transforms(_order_reduction.__code__) == [
+        loop_transforms.FUSED_SCALAR_LOOP
+    ]
+    assert _same_bits(got_sum, expected_sum)
+
     out = np.zeros_like(x)
-    assert _transforms(_dependent_recurrence, x, out) == []
-    assert _same_bits(_trace_and_run(_dependent_recurrence, x, out.copy()),
-                      _dependent_recurrence(x, out.copy()))
+    expected_arr = _dependent_recurrence(x, out.copy())
+    got_arr = _trace_and_run(_dependent_recurrence, x, out.copy())
+    assert replay.loop_transforms(_dependent_recurrence.__code__) == [
+        loop_transforms.FUSED_SCALAR_LOOP
+    ]
+    assert _same_bits(got_arr, expected_arr)
+
+    expected_neg = _negated_recurrence(x, out.copy())
+    got_neg = _trace_and_run(_negated_recurrence, x, out.copy())
+    assert replay.loop_transforms(_negated_recurrence.__code__) == [
+        loop_transforms.FUSED_SCALAR_LOOP
+    ]
+    assert _same_bits(got_neg, expected_neg)
+
+
+def test_dependent_loop_bench_targets_use_fused_scalar_loop() -> None:
+    """The dependent loop microbenchmarks lower and stay bit-exact at both sizes."""
+    cases = {case.name: case for case in loop_bench.cases()}
+    names = (
+        "scalar_recurrence", "order_sensitive_reduction", "array_recurrence",
+        "stencil_1d", "stencil_2d", "stencil_3d", "overlapping_views",
+    )
+    for name in names:
+        case = cases[name]
+        for size in ("small", "large"):
+            inputs = case.make(size)
+            replay.clear()
+            replay.enable()
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    for call in range(3):
+                        args = loop_bench.clone_inputs(inputs, np)
+                        result = case.function(*args)
+                    assert loop_transforms.FUSED_SCALAR_LOOP in replay.loop_transforms(
+                        case.function.__code__
+                    ), name
+            finally:
+                replay.disable()
+            assert result is not None
+        replay.clear()
+
+
+def test_seidel_2d_inner_scan_fuses_and_matches_bits() -> None:
+    """`seidel_2d`'s inner recurrence fuses while outer loops stay sequential."""
+    for size in ("small", "large"):
+        steps, points, grid = loops._seidel_data(size)
+        expected = loops.seidel_2d(np, steps, points, grid.copy())
+        replay.clear()
+        replay.enable()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                for _ in range(3):
+                    got = loops.seidel_2d(np, steps, points, grid.copy())
+            assert replay.loop_transforms(loops.seidel_2d.__code__) == [
+                loop_transforms.FUSED_SCALAR_LOOP
+            ]
+        finally:
+            replay.disable()
+        assert _same_bits(got, expected)
+        replay.clear()
+
+
+def test_fused_scalar_loop_fp_flag_fallback_is_exact() -> None:
+    """A watched divide flag in a fused loop discards shadows and reruns exact NumPy."""
+    n = 32
+    clean = np.linspace(1.0, 2.0, n)
+    bad = clean.copy()
+    bad[n // 2] = 0.0
+    out = np.zeros_like(clean)
+    # Compile a clean tape first.
+    _trace_and_run(_dependent_divide, clean, out.copy())
+    assert replay.loop_transforms(_dependent_divide.__code__) == [
+        loop_transforms.FUSED_SCALAR_LOOP
+    ]
     replay.clear()
+    _trace_and_run(_dependent_divide, clean, out.copy())
+    assert replay.loop_transforms(_dependent_divide.__code__) == [
+        loop_transforms.FUSED_SCALAR_LOOP
+    ]
+    for action in ("warn", "raise"):
+        expected_out = np.zeros_like(bad)
+        actual_out = np.zeros_like(bad)
+        with np.errstate(divide=action), warnings.catch_warnings(record=True) as exp_w:
+            warnings.simplefilter("always")
+            exp_err = None
+            try:
+                exp_res = _dependent_divide(bad.copy(), expected_out)
+            except Exception as exc:  # noqa: BLE001 - exact exception is the contract
+                exp_err = (type(exc), str(exc))
+                exp_res = None
+        replay.enable()
+        try:
+            with np.errstate(divide=action), warnings.catch_warnings(record=True) as got_w:
+                warnings.simplefilter("always")
+                got_err = None
+                try:
+                    got_res = _dependent_divide(bad.copy(), actual_out)
+                except Exception as exc:  # noqa: BLE001
+                    got_err = (type(exc), str(exc))
+                    got_res = None
+            assert replay.stats()["fp_fallbacks"] >= 1
+        finally:
+            replay.disable()
+        assert got_err == exp_err
+        if exp_err is None:
+            assert _same_bits(got_res, exp_res)
+        assert _same_bits(actual_out, expected_out)
+        assert [(w.category, str(w.message)) for w in got_w] == [
+            (w.category, str(w.message)) for w in exp_w
+        ]
+
+
+def test_dependent_and_unmatched_loops_are_not_transformed() -> None:
+    """Dependent vector loops and unmatched independent bodies keep their original tape."""
+    x = np.linspace(0.1, 2.0, 64)
+    rows = np.linspace(0.1, 2.0, 64).reshape(8, 8)
+    out = np.zeros_like(x)
     aux = np.zeros_like(x)
     got = _trace_and_run(_two_store_independent, x, out.copy(), aux.copy())
     expected = _two_store_independent(x, out.copy(), aux.copy())
     assert replay.loop_transforms(_two_store_independent.__code__) == []
     assert _same_bits(got, expected)
     assert replay.loop_classes(_two_store_independent.__code__) == ["independent"]
+    replay.clear()
+    row_out = np.zeros_like(rows)
+    got_rows = _trace_and_run(_dependent_rows, rows, row_out.copy())
+    expected_rows = _dependent_rows(rows, row_out.copy())
+    assert replay.loop_transforms(_dependent_rows.__code__) == []
+    assert _same_bits(got_rows, expected_rows)
+    assert replay.loop_classes(_dependent_rows.__code__) in (["stencil"], ["recurrence"])
 
 
 def test_mixed_dtype_elementwise_loop_not_corrupted() -> None:

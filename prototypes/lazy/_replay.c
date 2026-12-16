@@ -532,6 +532,27 @@ enum {
     OP_LOOP_BEGIN = 37,
     OP_LOOP_END = 38,
     OP_COPY_VIEW = 39,
+    OP_FUSED_SCALAR_LOOP = 40,
+};
+
+/* Fused scalar dependent-loop program limits and step kinds. */
+#define MAX_FLAP_STEPS 48
+#define MAX_FLAP_REGS 32
+#define MAX_FLAP_TERMS 8
+
+enum {
+    FLAP_LOAD = 0,
+    FLAP_STORE = 1,
+    FLAP_BINARY = 2,
+    FLAP_UNARY = 3,
+};
+
+enum {
+    FLAP_ADD = 0,
+    FLAP_SUB = 1,
+    FLAP_MUL = 2,
+    FLAP_DIV = 3,
+    FLAP_NEG = 4,
 };
 
 enum {
@@ -573,6 +594,32 @@ enum {
 };
 
 typedef struct {
+    int kind;              /* FLAP_LOAD / FLAP_STORE / FLAP_BINARY / FLAP_UNARY */
+    int dst_reg;           /* destination register for LOAD/BINARY/UNARY */
+    int src0_reg;          /* first operand register, or -1 for c0 */
+    double c0;
+    int src1_reg;          /* second operand register, or -1 for c1 */
+    double c1;
+    int op;                /* binary/unary opcode */
+    int buf_id;            /* buffer id for LOAD/STORE */
+    npy_intp base_offset;  /* byte offset of the first iteration's element */
+    npy_intp step_bytes;   /* byte stride per target iteration */
+    int nterms;            /* residual outer-slot affine terms */
+    int term_slots[MAX_FLAP_TERMS];
+    npy_intp term_coeffs[MAX_FLAP_TERMS];
+} FlapStep;
+
+typedef struct {
+    int target_dyn;        /* induction slot of the lowered loop */
+    int start;
+    int count;
+    int n_regs;
+    int reg_slots[MAX_FLAP_REGS];
+    int n_steps;
+    FlapStep steps[MAX_FLAP_STEPS];
+} FlapProgram;
+
+typedef struct {
     int opcode;
     int subop;             /* bcast mode or scalar op kind */
     int out_buf;           /* destination buf_id (or scalar_id for scalar ops) */
@@ -601,6 +648,7 @@ typedef struct {
     int idx_slots[MAX_DIMS][MAX_DIM_TERMS];
     npy_intp idx_coeffs[MAX_DIMS][MAX_DIM_TERMS];
     npy_intp idx_const[MAX_DIMS];
+    int flap_index;        /* index into Tape.flaps for OP_FUSED_SCALAR_LOOP, else -1 */
 } TapeOp;
 
 enum {
@@ -654,6 +702,9 @@ typedef struct Tape {
 
     int n_ops;
     TapeOp *ops;
+
+    int n_flaps;
+    FlapProgram *flaps;
 
     int n_rets;
     int ret_root;
@@ -948,6 +999,7 @@ tape_free(Tape *t)
     free(t->out_arrs);
     free(t->scalars);
     free(t->dyn_ints);
+    free(t->flaps);
     for (int i = 0; i < t->n_ops; i++) {
         Py_XDECREF((PyObject *)t->ops[i].ufunc);
         Py_XDECREF(t->ops[i].const_bytes);
@@ -2264,6 +2316,89 @@ refresh_views(Tape *t)
     return 1;
 }
 
+static int
+exec_fused_scalar_loop(Tape *t, const TapeOp *op, void **ptrs)
+{
+    if (op->flap_index < 0 || op->flap_index >= t->n_flaps) {
+        return 0;
+    }
+    const FlapProgram *p = &t->flaps[op->flap_index];
+    char *base_ptr[MAX_FLAP_STEPS];
+    npy_intp base_off[MAX_FLAP_STEPS];
+    npy_intp cur_off[MAX_FLAP_STEPS];
+    npy_intp step_bytes[MAX_FLAP_STEPS];
+    double regs[MAX_FLAP_REGS];
+    for (int r = 0; r < p->n_regs; r++) {
+        int sid = p->reg_slots[r];
+        regs[r] = (sid >= 0 && sid < t->n_scalars) ? t->scalars[sid].u.d : 0.0;
+    }
+    for (int s = 0; s < p->n_steps; s++) {
+        const FlapStep *st = &p->steps[s];
+        if (st->kind != FLAP_LOAD && st->kind != FLAP_STORE) continue;
+        npy_intp off = st->base_offset;
+        for (int ti = 0; ti < st->nterms; ti++) {
+            int slot = st->term_slots[ti];
+            if (slot < 0 || slot >= t->n_dyn_ints) return 0;
+            off += st->term_coeffs[ti] * t->dyn_ints[slot];
+        }
+        base_ptr[s] = (char *)ptrs[st->buf_id];
+        base_off[s] = off;
+        cur_off[s] = 0;
+        step_bytes[s] = st->step_bytes;
+    }
+    npy_intp count = p->count;
+    for (npy_intp it = 0; it < count; it++) {
+        for (int s = 0; s < p->n_steps; s++) {
+            const FlapStep *st = &p->steps[s];
+            switch (st->kind) {
+            case FLAP_LOAD: {
+                double v = 0.0;
+                memcpy(&v, base_ptr[s] + base_off[s] + cur_off[s], sizeof(double));
+                regs[st->dst_reg] = v;
+                cur_off[s] += step_bytes[s];
+                break;
+            }
+            case FLAP_STORE: {
+                double v = (st->src0_reg >= 0) ? regs[st->src0_reg] : st->c0;
+                memcpy(base_ptr[s] + base_off[s] + cur_off[s], &v, sizeof(double));
+                cur_off[s] += step_bytes[s];
+                break;
+            }
+            case FLAP_BINARY: {
+                double a = (st->src0_reg >= 0) ? regs[st->src0_reg] : st->c0;
+                double b = (st->src1_reg >= 0) ? regs[st->src1_reg] : st->c1;
+                double r = 0.0;
+                switch (st->op) {
+                case FLAP_ADD: r = a + b; break;
+                case FLAP_SUB: r = a - b; break;
+                case FLAP_MUL: r = a * b; break;
+                case FLAP_DIV: r = a / b; break;
+                }
+                regs[st->dst_reg] = r;
+                break;
+            }
+            case FLAP_UNARY: {
+                double a = (st->src0_reg >= 0) ? regs[st->src0_reg] : st->c0;
+                double r = 0.0;
+                if (st->op == FLAP_NEG) r = -a;
+                regs[st->dst_reg] = r;
+                break;
+            }
+            }
+        }
+    }
+    for (int r = 0; r < p->n_regs; r++) {
+        int sid = p->reg_slots[r];
+        if (sid >= 0 && sid < t->n_scalars) {
+            scalar_set_double(&t->scalars[sid], regs[r]);
+        }
+    }
+    if (p->target_dyn >= 0 && p->target_dyn < t->n_dyn_ints) {
+        t->dyn_ints[p->target_dyn] = (count > 0) ? (p->start + p->count - 1) : p->start;
+    }
+    return 1;
+}
+
 /* Return codes for tape_execute:
  *   1 = success (result written to *out_result, shadows committed)
  *   0 = transactional fallback (FP exception or runtime bounds check, shadows discarded)
@@ -2830,6 +2965,10 @@ tape_execute(Tape *t, PyObject **out_result)
             } else {
                 scalar_to_bytes(&op->c0v, db->typenum, dst);
             }
+            break;
+        }
+        case OP_FUSED_SCALAR_LOOP: {
+            if (!exec_fused_scalar_loop(t, op, ptrs)) goto runtime_fallback;
             break;
         }
         }
@@ -3410,6 +3549,7 @@ py_register_tape(PyObject *self, PyObject *args)
         PyObject *o = PyList_GET_ITEM(ops_list, i);
         TapeOp *op = &t->ops[i];
         op->opcode = (int)PyLong_AsLong(PyDict_GetItemString(o, "opcode"));
+        op->flap_index = -1;
         PyObject *tmp;
         if ((tmp = PyDict_GetItemString(o, "subop")) != NULL) op->subop = (int)PyLong_AsLong(tmp);
         if ((tmp = PyDict_GetItemString(o, "out")) != NULL) op->out_buf = (int)PyLong_AsLong(tmp);
@@ -3555,6 +3695,110 @@ py_register_tape(PyObject *self, PyObject *args)
             if (cap == NULL || !PyCapsule_IsValid(cap, "hotkernels_fused_fn")) goto fail;
             op->fused_fn = PyCapsule_GetPointer(cap, "hotkernels_fused_fn");
             if (op->fused_fn == NULL) goto fail;
+        } else if (op->opcode == OP_FUSED_SCALAR_LOOP) {
+            PyObject *fd = PyDict_GetItemString(o, "flap");
+            if (fd == NULL || !PyDict_Check(fd)) goto fail;
+            FlapProgram *grown = (FlapProgram *)realloc(
+                t->flaps, (size_t)(t->n_flaps + 1) * sizeof(FlapProgram));
+            if (grown == NULL) goto oom;
+            t->flaps = grown;
+            FlapProgram *fp = &t->flaps[t->n_flaps];
+            memset(fp, 0, sizeof(*fp));
+            op->flap_index = t->n_flaps;
+            t->n_flaps++;
+            PyObject *fv = PyDict_GetItemString(fd, "target_dyn");
+            if (fv == NULL) goto fail;
+            fp->target_dyn = (int)PyLong_AsLong(fv);
+            fv = PyDict_GetItemString(fd, "start");
+            if (fv == NULL) goto fail;
+            fp->start = (int)PyLong_AsLong(fv);
+            fv = PyDict_GetItemString(fd, "count");
+            if (fv == NULL) goto fail;
+            fp->count = (int)PyLong_AsLong(fv);
+            fv = PyDict_GetItemString(fd, "reg_slots");
+            if (fv == NULL) goto fail;
+            PyObject *regs = PySequence_Fast(fv, "flap reg_slots must be a sequence");
+            if (regs == NULL) goto fail;
+            Py_ssize_t nregs = PySequence_Fast_GET_SIZE(regs);
+            if (nregs > MAX_FLAP_REGS) {
+                Py_DECREF(regs);
+                goto fail;
+            }
+            fp->n_regs = (int)nregs;
+            for (Py_ssize_t ri = 0; ri < nregs; ri++) {
+                fp->reg_slots[ri] = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(regs, ri));
+            }
+            Py_DECREF(regs);
+            fv = PyDict_GetItemString(fd, "steps");
+            if (fv == NULL) goto fail;
+            PyObject *steps = PySequence_Fast(fv, "flap steps must be a sequence");
+            if (steps == NULL) goto fail;
+            Py_ssize_t nsteps = PySequence_Fast_GET_SIZE(steps);
+            if (nsteps > MAX_FLAP_STEPS) {
+                Py_DECREF(steps);
+                goto fail;
+            }
+            fp->n_steps = (int)nsteps;
+            for (Py_ssize_t si = 0; si < nsteps; si++) {
+                PyObject *sd = PySequence_Fast_GET_ITEM(steps, si);
+                if (!PyDict_Check(sd)) {
+                    Py_DECREF(steps);
+                    goto fail;
+                }
+                FlapStep *st = &fp->steps[si];
+                memset(st, 0, sizeof(*st));
+                st->src0_reg = -1;
+                st->src1_reg = -1;
+                PyObject *sv = PyDict_GetItemString(sd, "kind");
+                if (sv == NULL) { Py_DECREF(steps); goto fail; }
+                st->kind = (int)PyLong_AsLong(sv);
+                if ((sv = PyDict_GetItemString(sd, "dst")) != NULL) st->dst_reg = (int)PyLong_AsLong(sv);
+                if ((sv = PyDict_GetItemString(sd, "src0")) != NULL) st->src0_reg = (int)PyLong_AsLong(sv);
+                if ((sv = PyDict_GetItemString(sd, "c0")) != NULL) st->c0 = PyFloat_AsDouble(sv);
+                if ((sv = PyDict_GetItemString(sd, "src1")) != NULL) st->src1_reg = (int)PyLong_AsLong(sv);
+                if ((sv = PyDict_GetItemString(sd, "c1")) != NULL) st->c1 = PyFloat_AsDouble(sv);
+                if ((sv = PyDict_GetItemString(sd, "op")) != NULL) st->op = (int)PyLong_AsLong(sv);
+                if ((sv = PyDict_GetItemString(sd, "buf")) != NULL) st->buf_id = (int)PyLong_AsLong(sv);
+                if ((sv = PyDict_GetItemString(sd, "base")) != NULL) st->base_offset = PyLong_AsSsize_t(sv);
+                if ((sv = PyDict_GetItemString(sd, "step")) != NULL) st->step_bytes = PyLong_AsSsize_t(sv);
+                PyObject *terms = PyDict_GetItemString(sd, "terms");
+                if (terms != NULL && terms != Py_None) {
+                    PyObject *terms_seq = PySequence_Fast(terms, "flap step terms must be a sequence");
+                    if (terms_seq == NULL) { Py_DECREF(steps); goto fail; }
+                    Py_ssize_t nterms = PySequence_Fast_GET_SIZE(terms_seq);
+                    if (nterms > MAX_FLAP_TERMS) {
+                        Py_DECREF(terms_seq);
+                        Py_DECREF(steps);
+                        goto fail;
+                    }
+                    st->nterms = (int)nterms;
+                    for (Py_ssize_t ti = 0; ti < nterms; ti++) {
+                        PyObject *pair = PySequence_Fast_GET_ITEM(terms_seq, ti);
+                        PyObject *slot_obj = PySequence_GetItem(pair, 0);
+                        PyObject *coeff_obj = PySequence_GetItem(pair, 1);
+                        if (slot_obj == NULL || coeff_obj == NULL) {
+                            Py_XDECREF(slot_obj);
+                            Py_XDECREF(coeff_obj);
+                            Py_DECREF(terms_seq);
+                            Py_DECREF(steps);
+                            goto fail;
+                        }
+                        st->term_slots[ti] = (int)PyLong_AsLong(slot_obj);
+                        st->term_coeffs[ti] = PyLong_AsSsize_t(coeff_obj);
+                        Py_DECREF(slot_obj);
+                        Py_DECREF(coeff_obj);
+                    }
+                    Py_DECREF(terms_seq);
+                }
+                if (st->kind == FLAP_LOAD || st->kind == FLAP_STORE) {
+                    if (st->buf_id < 0 || st->buf_id >= t->n_bufs) {
+                        Py_DECREF(steps);
+                        goto fail;
+                    }
+                }
+            }
+            Py_DECREF(steps);
+            if (PyErr_Occurred()) goto fail;
         }
     }
 
@@ -3857,6 +4101,16 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "OP_LOOP_BEGIN", OP_LOOP_BEGIN) < 0 ||
         PyModule_AddIntConstant(m, "OP_LOOP_END", OP_LOOP_END) < 0 ||
         PyModule_AddIntConstant(m, "OP_COPY_VIEW", OP_COPY_VIEW) < 0 ||
+        PyModule_AddIntConstant(m, "OP_FUSED_SCALAR_LOOP", OP_FUSED_SCALAR_LOOP) < 0 ||
+        PyModule_AddIntConstant(m, "FLAP_LOAD", FLAP_LOAD) < 0 ||
+        PyModule_AddIntConstant(m, "FLAP_STORE", FLAP_STORE) < 0 ||
+        PyModule_AddIntConstant(m, "FLAP_BINARY", FLAP_BINARY) < 0 ||
+        PyModule_AddIntConstant(m, "FLAP_UNARY", FLAP_UNARY) < 0 ||
+        PyModule_AddIntConstant(m, "FLAP_ADD", FLAP_ADD) < 0 ||
+        PyModule_AddIntConstant(m, "FLAP_SUB", FLAP_SUB) < 0 ||
+        PyModule_AddIntConstant(m, "FLAP_MUL", FLAP_MUL) < 0 ||
+        PyModule_AddIntConstant(m, "FLAP_DIV", FLAP_DIV) < 0 ||
+        PyModule_AddIntConstant(m, "FLAP_NEG", FLAP_NEG) < 0 ||
         PyModule_AddIntConstant(m, "RED_SUM", RED_SUM) < 0 ||
         PyModule_AddIntConstant(m, "RED_MEAN", RED_MEAN) < 0 ||
         PyModule_AddIntConstant(m, "RED_MAX", RED_MAX) < 0 ||
