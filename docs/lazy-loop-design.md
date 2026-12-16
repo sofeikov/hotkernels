@@ -1,6 +1,6 @@
 # Loop-aware specialization and optimization in the lazy layer
 
-**Status: proposal for review. Nothing described here is built.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
+**Status: proposal for review; the Phase 0 benchmark suite, differential harness and baseline in [#541](https://github.com/sofeikov/hotkernels/issues/541) are implemented. No loop capture or optimization is built yet.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
 
 ## Summary
 
@@ -117,6 +117,201 @@ Counted `for i in range(bound)` loops (nested), with:
 - silent fallback for `while`, generators, arbitrary Python objects/lists/dicts, library calls with opaque state, dynamic shapes/bounds and unsupported ops.
 
 The subset excludes exactly the cases where sound symbolic execution without annotations is not yet proven; they remain fallback, not wrong-answer risks.
+
+## Phase 0 contract and baseline (#541)
+
+This section is the semantics contract and starting point for every phase of
+[#540](https://github.com/sofeikov/hotkernels/issues/540). The suite is
+`prototypes/lazy/programs/loop_bench.py`; the differential harness is
+`tests/test_lazy_loop_bench.py`; the timing tool is
+`prototypes/lazy/programs/replay_time.py` (now reporting tape ops, warm-up
+time and bit-exact status). The expected behavior below is the target of the
+full loop-aware layer, not a claim that current straight-line replay already
+implements it; the baseline shows what the current unrolling tape actually
+does.
+
+### Case matrix: class and expected behavior
+
+| case | class | expected | what it exercises |
+|---|---|---|---|
+| `independent_elementwise` | independent | transform | elementwise loop with independent iterations |
+| `independent_row_reduction` | independent | transform | row loop with an independent per-row reduction |
+| `scalar_recurrence` | recurrence | replay | loop-carried scalar recurrence |
+| `array_recurrence` | recurrence | replay | carried array recurrence one element behind |
+| `stencil_1d` | stencil | replay | 1-D three-point affine stencil |
+| `stencil_2d` | stencil | replay | 2-D five-point affine stencil |
+| `stencil_3d` | stencil | replay | 3-D seven-point affine stencil |
+| `double_buffered_step` | stencil | replay | double-buffered time-stepping stencil |
+| `order_sensitive_reduction` | reduction | replay | float reduction whose left-to-right order matters |
+| `invariant_if` | independent | transform | loop-invariant branch inside a counted loop |
+| `data_dependent_if` | control_flow | fallback | data-dependent branch inside a counted loop |
+| `indirect_index` | unknown | fallback | scatter-add through an indirect index array |
+| `overlapping_views` | recurrence | replay | recurrence through an overlapping strided view |
+| `mid_loop_divide` | independent | replay | in-place loop hitting a watched divide flag mid-way |
+| `rejected_while` | control_flow | fallback | rejected `while` loop |
+| `rejected_break` | control_flow | fallback | rejected `for` loop with an early `break` |
+| `rejected_dynamic_bound` | control_flow | fallback | rejected loop whose bound comes from array data |
+| `rejected_list_iteration` | control_flow | fallback | rejected iteration over a Python list of arrays |
+
+### Contract every loop change must keep
+
+- **Supported subset.** Counted `for i in range(bound)` loops (nested) with
+  loop-invariant bounds, whitelisted typed numeric ops on arrays/scalars/views
+  already supported by the tape, no `break`/`continue`/`return` or
+  data-dependent branch inside the loop initially, and writes through the
+  transactional model. `while`, list iteration, dynamic/data-derived bounds,
+  opaque library calls and unsupported ops fall back silently to Python/NumPy;
+  unsupported cases are never assigned a wrong result.
+- **Guards and fallback.** Shape, dtype, stride, alias-range, global-binding and
+  scalar-value guards are checked before specialization. A guard miss, body
+  mismatch or unsupported control flow discards the tape/transform and runs
+  `_PyEval_EvalFrameDefault`; the cold path on rejected calls stays within
+  noise of the current baseline (~+12–17 ns/call on the native machines).
+- **Bit-exact results.** Results match NumPy in type, shape, dtype and every bit
+  (including NaN payloads, signed zeros and denormals). No reassociation or
+  contraction; each output element keeps its exact sequence of IEEE operations.
+  This applies to reductions and recurrences as well as elementwise loops.
+- **Warnings and exceptions.** Category, message and whether an operation
+  warns or raises match NumPy under the current `np.errstate`. A watched
+  floating-point flag discards the specialization before commit and lets
+  NumPy report its exact warning/exception on the exact line.
+- **Transactional side effects.** Writes to caller/global arrays go to a shadow
+  or write set and commit only after a clean replay. A failure or mid-loop
+  warning/exception leaves the program in the same state as NumPy and applies
+  each in-place update exactly once (no partial or double mutation). The
+  `mid_loop_divide` test covers warm/raise rollback on a compiled tape.
+- **Output ownership and aliasing.** Returned arrays are owned by the caller,
+  view/alias rules match NumPy, and overlapping read/write views are either
+  staged exactly or fall back.
+- **What counts as a kept optimization.** A change is kept only when
+  (1) the loop differential suite and existing replay/corpus tests pass bit-for-bit,
+  (2) it shows a measurable speedup over the baseline on at least one named loop
+  target at a named size on native hardware (quickest of alternating rounds),
+  and (3) no other loop/corpus program slows beyond run-to-run noise and existing
+  replay hits and cold-path overhead do not regress. Otherwise it is reverted and
+  recorded here with its numbers, as in the kernel attempts logs. Timings are
+  reported only from native ARM64/x86-64 hardware, never under emulation.
+
+### Baseline: native Apple M1 Pro (ARM64, macOS 27.2.0)
+
+Commands (Python 3.13.12, NumPy 2.5.5, quickest of 5 alternating rounds; all
+four ways verified bit-for-bit before timing):
+
+```bash
+uv run --group apps --group workloads python -m prototypes.lazy.programs.replay_time --program loop_bench --size small --runs 5
+uv run --group apps --group workloads python -m prototypes.lazy.programs.replay_time --program loop_bench --size large --runs 5
+uv run --group apps --group workloads python -m prototypes.lazy.programs.replay_time --program loops --program make_decision --program attention --program perceptron --program char_rnn --program wave --program gray_scott --program cavity_flow --program regression --size small --runs 5
+uv run --group apps --group workloads python -m prototypes.lazy.programs.replay_time --program loops --program make_decision --program attention --program perceptron --program char_rnn --program wave --program gray_scott --program cavity_flow --program regression --size large --runs 5
+```
+
+**Loop microbenchmarks, small size**
+
+| program | NumPy ms | installed | lazy+fuse | replay | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | 0.12 | 0.14 | 0.16 | 0.16 | 0 | 0 | 1.16 | yes |
+| `independent_row_reduction` | 0.09 | 0.06 | 0.09 | 0.08 | 0 | 0 | 0.97 | yes |
+| `scalar_recurrence` | 0.10 | 0.09 | 0.10 | 0.09 | 5 | 1535 | 23.28 | yes |
+| `array_recurrence` | 0.12 | 0.13 | 0.14 | 0.13 | 0 | 0 | 1.27 | yes |
+| `stencil_1d` | 0.19 | 0.18 | 0.19 | 0.12 | 5 | 4081 | 53.51 | yes |
+| `stencil_2d` | 0.14 | 0.15 | 0.17 | 0.16 | 0 | 0 | 1.38 | yes |
+| `stencil_3d` | 0.12 | 0.10 | 0.11 | 0.12 | 0 | 0 | 1.26 | yes |
+| `double_buffered_step` | 0.10 | 0.10 | 0.10 | 0.08 | 0 | 0 | 1.21 | yes |
+| `order_sensitive_reduction` | 0.08 | 0.08 | 0.10 | 0.09 | 5 | 1024 | 13.71 | yes |
+| `invariant_if` | 0.10 | 0.10 | 0.12 | 0.11 | 0 | 0 | 1.01 | yes |
+| `data_dependent_if` | 0.12 | 0.12 | 0.15 | 0.15 | 0 | 0 | 1.35 | yes |
+| `indirect_index` | 0.14 | 0.15 | 0.17 | 0.17 | 0 | 0 | 1.26 | yes |
+| `overlapping_views` | 0.08 | 0.08 | 0.10 | 0.10 | 0 | 0 | 1.30 | yes |
+| `mid_loop_divide` | 0.16 | 0.17 | 0.18 | 0.19 | 0 | 0 | 1.43 | yes |
+| `rejected_while` | 0.07 | 0.08 | 0.09 | 0.08 | 5 | 512 | 7.88 | yes |
+| `rejected_break` | 0.06 | 0.06 | 0.08 | 0.07 | 0 | 0 | 1.25 | yes |
+| `rejected_dynamic_bound` | 0.06 | 0.06 | 0.07 | 0.08 | 0 | 0 | 0.95 | yes |
+| `rejected_list_iteration` | 0.06 | 0.06 | 0.07 | 0.08 | 0 | 0 | 0.88 | yes |
+
+**Loop microbenchmarks, large size**
+
+| program | NumPy ms | installed | lazy+fuse | replay | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | 0.66 | 0.70 | 0.78 | 0.73 | 0 | 0 | 2.61 | yes |
+| `independent_row_reduction` | 0.23 | 0.10 | 0.11 | 0.12 | 0 | 0 | 0.99 | yes |
+| `scalar_recurrence` | 0.42 | 0.43 | 0.44 | 0.25 | 5 | 12287 | 177.82 | yes |
+| `array_recurrence` | 0.73 | 0.70 | 0.73 | 0.72 | 0 | 0 | 2.48 | yes |
+| `stencil_1d` | 1.12 | 1.15 | 1.14 | 0.48 | 5 | 32753 | 430.07 | yes |
+| `stencil_2d` | 0.46 | 0.48 | 0.49 | 0.49 | 0 | 0 | 2.02 | yes |
+| `stencil_3d` | 0.43 | 0.44 | 0.45 | 0.46 | 0 | 0 | 2.21 | yes |
+| `double_buffered_step` | 0.11 | 0.11 | 0.11 | 0.14 | 0 | 0 | 1.28 | yes |
+| `order_sensitive_reduction` | 0.33 | 0.33 | 0.35 | 0.17 | 5 | 8192 | 104.17 | yes |
+| `invariant_if` | 0.46 | 0.45 | 0.46 | 0.47 | 0 | 0 | 1.91 | yes |
+| `data_dependent_if` | 0.63 | 0.65 | 0.67 | 0.68 | 0 | 0 | 2.18 | yes |
+| `indirect_index` | 0.84 | 0.88 | 0.91 | 0.88 | 0 | 0 | 2.67 | yes |
+| `overlapping_views` | 0.38 | 0.38 | 0.40 | 0.40 | 0 | 0 | 1.63 | yes |
+| `mid_loop_divide` | 1.00 | 1.01 | 1.03 | 1.01 | 0 | 0 | 3.48 | yes |
+| `rejected_while` | 0.16 | 0.17 | 0.18 | 0.10 | 5 | 2048 | 26.40 | yes |
+| `rejected_break` | 0.09 | 0.09 | 0.10 | 0.12 | 0 | 0 | 1.03 | yes |
+| `rejected_dynamic_bound` | 0.10 | 0.10 | 0.12 | 0.12 | 0 | 0 | 1.07 | yes |
+| `rejected_list_iteration` | 0.11 | 0.07 | 0.13 | 0.13 | 0 | 0 | 1.14 | yes |
+
+**Loops, make_decision, attention, perceptron, char_rnn and outer-loop corpus programs, small size**
+
+| program | NumPy ms | installed | lazy+fuse | replay | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `regression` | 0.56 | 0.45 | 0.47 | 0.47 | 0 | 0 | 1.44 | yes |
+| `attention` | 1.32 | 1.35 | 1.29 | 0.91 | 50 | 127 | 6.15 | yes |
+| `perceptron` | 4.62 | 3.65 | 3.79 | 3.03 | 100 | 29 | 9.09 | yes |
+| `char_rnn` | 7.10 | 6.23 | 6.47 | 14.72 | 10 | 1472 | 33.03 | yes |
+| `cavity_flow` | 5.70 | 5.47 | 5.39 | 5.36 | 0 | 0 | 13.69 | yes |
+| `gray_scott` | 11.01 | 11.53 | 7.75 | 7.75 | 0 | 0 | 17.48 | yes |
+| `wave` | 4.04 | 4.07 | 3.16 | 3.20 | 0 | 0 | 8.48 | yes |
+| `make_decision` | 15.10 | 9.16 | 9.50 | 2.29 | 5 | 57345 | 721.13 | yes |
+| `seidel_2d` | 2.24 | 2.11 | 2.09 | 2.17 | 0 | 0 | 4.96 | yes |
+| `syrk` | 0.72 | 0.63 | 0.63 | 0.64 | 0 | 0 | 1.78 | yes |
+| `local_maxima` | 11.17 | 11.17 | 11.42 | 13.08 | 0 | 0 | 27.24 | yes |
+| `wdist` | 0.71 | 0.55 | 0.53 | 0.53 | 0 | 0 | 1.61 | yes |
+
+**Same corpus programs, large size**
+
+| program | NumPy ms | installed | lazy+fuse | replay | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `regression` | 38.79 | 39.21 | 35.74 | 34.92 | 0 | 0 | 78.78 | yes |
+| `attention` | 30.55 | 31.14 | 30.11 | 30.70 | 0 | 0 | 66.87 | yes |
+| `perceptron` | 33.68 | 22.78 | 22.94 | 16.92 | 940 | 58 | 38.41 | yes |
+| `char_rnn` | 33.84 | 29.84 | 30.21 | 23.45 | 145 | 1472 | 50.32 | yes |
+| `cavity_flow` | 175.90 | 167.35 | 64.69 | 65.53 | 0 | 0 | 134.10 | yes |
+| `gray_scott` | 113.30 | 112.05 | 80.83 | 80.71 | 0 | 0 | 166.98 | yes |
+| `wave` | 98.68 | 99.33 | 72.23 | 73.97 | 0 | 0 | 150.69 | yes |
+| `make_decision` | 150.31 | 91.17 | 74.47 | 74.87 | 0 | 0 | 150.46 | yes |
+| `seidel_2d` | 45.90 | 45.42 | 45.13 | 44.52 | 0 | 0 | 92.90 | yes |
+| `syrk` | 23.60 | 20.09 | 19.67 | 19.09 | 0 | 0 | 40.79 | yes |
+| `local_maxima` | 101.12 | 101.52 | 100.75 | 116.67 | 0 | 0 | 237.53 | yes |
+| `wdist` | 6.14 | 4.47 | 4.37 | 4.35 | 0 | 0 | 9.56 | yes |
+
+`warm ms` is the time spent in the two replay warm-up runs before timing;
+for a program that compiles tapes it is dominated by trace/compile work (for
+example `make_decision` small compiles a 57,345-op unrolled tape in ~721 ms),
+and for a program with no hits or tapes it is simply two full warm-up
+executions of the program. `hits` and `tapes` keep their earlier meaning: hits
+and tapes compiled during the timed replay rounds, while `tape ops` is the
+total ops across tapes compiled in warm-up. All `exact` entries are `yes` (the
+tool stops if any way differs from plain NumPy).
+
+Observations that define the work: the straight-line tape already unrolls
+`scalar_recurrence`, `stencil_1d`, `order_sensitive_reduction` and
+`rejected_while` into 512–32,753 ops (7.9–430 ms warm-up), spending its time
+compiling ops instead of being linear in iterations; `make_decision` small is
+57,345 ops (`~721 ms`); all four `loops.py` programs have zero replay hits at
+both sizes; `attention` and `make_decision` large have zero hits; `char_rnn`
+small recompiles per `exec` scope (issue #538) and is 0.44x of `lazy+fuse`.
+
+### Baseline: x86-64
+
+This branch was prepared on an Apple M1 Pro (ARM64) host; no native x86-64
+machine was available in the worktree, and timings taken under emulation are
+not reported. Before the x86-64 baseline is considered recorded, run the four
+commands above on the native Intel Core i5-14600KF (Linux x86-64) host and
+replace this paragraph with the two tables. Earlier native x86-64 large-corpus
+numbers for `attention`, `perceptron`, `char_rnn`, `wave`, `gray_scott`,
+`cavity_flow`, `regression` and `make_decision` are in
+[lazy-pep523-replay-design.md](lazy-pep523-replay-design.md); the loop suite and
+`loops.py` have not yet been timed there.
 
 ## Staged plan and subtasks
 

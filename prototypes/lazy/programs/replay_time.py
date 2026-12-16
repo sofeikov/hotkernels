@@ -62,6 +62,12 @@ class Row:
     # Replay hits and tapes compiled during the timed rounds of the replay way.
     replay_hits: int = 0
     replay_tapes: int = 0
+    # Nanoseconds spent in the two replay warm-up runs that trace/compile tapes.
+    warmup_ns: int = 0
+    # Tape ops across the tapes compiled during warm-up.
+    tape_ops: int = 0
+    # Whether every way's result matched plain NumPy bit for bit.
+    bit_exact: bool = False
 
     def ratio(self, slower: str, faster: str) -> float:
         """Return how many times quicker one way is than another.
@@ -189,10 +195,16 @@ def measure(
                 assert _same(expected, got), f"{program.name}: {way} differs from plain NumPy"
                 del got
             # Two replay warm-up runs compile the tapes before timing starts.
+            before_warmup = replay.stats()
             for _ in range(2):
+                started = time.perf_counter_ns()
                 got = _run_way(program, inputs, REPLAY, lazy_np)
+                row.warmup_ns += time.perf_counter_ns() - started
                 assert _same(expected, got), f"{program.name}: replay differs from plain NumPy"
                 del got
+            after_warmup = replay.stats()
+            row.tape_ops = after_warmup.get("tape_ops", 0) - before_warmup.get("tape_ops", 0)
+            row.bit_exact = True
         del expected
 
         before = replay.stats()
