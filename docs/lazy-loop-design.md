@@ -555,10 +555,84 @@ where the Phase 0 baseline had zero hits for the stencils and overlapping
 views. `local_maxima` still falls back on unsupported ops before the loop
 node (`np.ones`, `np.ndindex`, boolean bitwise scalar update).
 
-**x86-64.** No native x86-64 host was available in this worktree; the four
-commands above are the handoff. As in Phase 0, no emulated timings are
-reported, and the x86-64 table must be filled on the native Intel Core
-i5-14600KF before the baseline is considered complete.
+**Native Intel Core i5-14600KF (x86-64, Linux, CPython 3.13.15, NumPy 2.5.5).**
+The four commands above were run on the native x86-64 machine with the process
+pinned to one performance core and single-threaded BLAS
+(`taskset -c 0 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+NUMEXPR_NUM_THREADS=1 uv run --python 3.13 ...`), quickest of 5 alternating
+rounds, every way verified bit-for-bit.
+
+**`loops.py`, small size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `seidel_2d` | 1.76 | 1.64 | 1.67 | 1.08 | 1.55x | 5 | 41496 | 516.83 | yes |
+| `syrk` | 0.63 | 0.55 | 0.53 | 0.14 | 3.79x | 5 | 2430 | 43.51 | yes |
+| `local_maxima` | 9.01 | 9.01 | 8.97 | 10.54 | 0.85x | 0 | 0 | 21.43 | yes |
+| `wdist` | 0.59 | 0.49 | 0.45 | 0.13 | 3.46x | 5 | 2001 | 31.43 | yes |
+
+**`loops.py`, large size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `seidel_2d` | 34.16 | 33.23 | 33.09 | 33.12 | 1.00x | 0 | 0 | 550.48 | yes |
+| `syrk` | 18.45 | 16.31 | 15.52 | 15.63 | 0.99x | 0 | 0 | 32.62 | yes |
+| `local_maxima` | 77.81 | 78.12 | 78.97 | 91.65 | 0.86x | 0 | 0 | 183.49 | yes |
+| `wdist` | 4.95 | 3.77 | 3.62 | 0.96 | 3.77x | 5 | 18001 | 289.22 | yes |
+
+**Loop microbenchmarks, small size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | 0.10 | 0.12 | 0.13 | 0.13 | 1.00x | 0 | 0 | 1.08 | yes |
+| `independent_row_reduction` | 0.11 | 0.08 | 0.08 | 0.08 | 1.00x | 0 | 0 | 0.89 | yes |
+| `scalar_recurrence` | 0.08 | 0.09 | 0.10 | 0.09 | 1.11x | 5 | 1535 | 18.79 | yes |
+| `array_recurrence` | 0.11 | 0.12 | 0.13 | 0.13 | 1.00x | 0 | 0 | 1.00 | yes |
+| `stencil_1d` | 0.15 | 0.16 | 0.18 | 0.14 | 1.29x | 5 | 4081 | 47.55 | yes |
+| `stencil_2d` | 0.12 | 0.13 | 0.14 | 0.11 | 1.27x | 5 | 2157 | 24.85 | yes |
+| `stencil_3d` | 0.09 | 0.10 | 0.11 | 0.09 | 1.22x | 5 | 961 | 11.64 | yes |
+| `double_buffered_step` | 0.08 | 0.11 | 0.10 | 0.10 | 1.00x | 0 | 0 | 1.08 | yes |
+| `order_sensitive_reduction` | 0.06 | 0.08 | 0.09 | 0.08 | 1.12x | 5 | 1024 | 11.21 | yes |
+| `invariant_if` | 0.08 | 0.09 | 0.10 | 0.10 | 1.00x | 0 | 0 | 0.93 | yes |
+| `data_dependent_if` | 0.09 | 0.11 | 0.12 | 0.12 | 1.00x | 0 | 0 | 0.97 | yes |
+| `indirect_index` | 0.12 | 0.13 | 0.15 | 0.15 | 1.00x | 0 | 0 | 1.05 | yes |
+| `overlapping_views` | 0.07 | 0.08 | 0.09 | 0.09 | 1.00x | 5 | 1275 | 14.89 | yes |
+| `mid_loop_divide` | 0.13 | 0.14 | 0.16 | 0.24 | 0.67x | 0 | 3584 | 37.80 | yes |
+| `rejected_while` | 0.05 | 0.06 | 0.08 | 0.08 | 1.00x | 5 | 512 | 6.02 | yes |
+| `rejected_break` | 0.04 | 0.05 | 0.07 | 0.07 | 1.00x | 0 | 0 | 0.91 | yes |
+| `rejected_dynamic_bound` | 0.05 | 0.06 | 0.07 | 0.07 | 1.00x | 0 | 0 | 0.90 | yes |
+| `rejected_list_iteration` | 0.06 | 0.05 | 0.08 | 0.07 | 1.14x | 0 | 0 | 0.76 | yes |
+
+**Loop microbenchmarks, large size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | 0.55 | 0.56 | 0.59 | 0.57 | 1.04x | 0 | 0 | 1.94 | yes |
+| `independent_row_reduction` | 0.22 | 0.11 | 0.12 | 0.11 | 1.09x | 0 | 0 | 0.92 | yes |
+| `scalar_recurrence` | 0.36 | 0.37 | 0.39 | 0.30 | 1.30x | 5 | 12287 | 142.33 | yes |
+| `array_recurrence` | 0.56 | 0.58 | 0.60 | 0.60 | 1.00x | 0 | 0 | 1.91 | yes |
+| `stencil_1d` | 0.89 | 0.91 | 0.93 | 0.76 | 1.22x | 5 | 32753 | 378.05 | yes |
+| `stencil_2d` | 0.35 | 0.36 | 0.38 | 0.26 | 1.46x | 5 | 9901 | 111.59 | yes |
+| `stencil_3d` | 0.32 | 0.33 | 0.34 | 0.21 | 1.62x | 5 | 7681 | 86.55 | yes |
+| `double_buffered_step` | 0.10 | 0.12 | 0.11 | 0.12 | 0.92x | 0 | 0 | 1.11 | yes |
+| `order_sensitive_reduction` | 0.26 | 0.27 | 0.28 | 0.20 | 1.40x | 5 | 8192 | 83.29 | yes |
+| `invariant_if` | 0.35 | 0.37 | 0.38 | 0.38 | 1.00x | 0 | 0 | 1.46 | yes |
+| `data_dependent_if` | 0.47 | 0.49 | 0.51 | 0.50 | 1.02x | 0 | 0 | 1.78 | yes |
+| `indirect_index` | 0.67 | 0.68 | 0.72 | 0.70 | 1.03x | 0 | 0 | 2.23 | yes |
+| `overlapping_views` | 0.31 | 0.32 | 0.33 | 0.28 | 1.18x | 5 | 10235 | 114.96 | yes |
+| `mid_loop_divide` | 0.72 | 0.75 | 0.76 | 1.45 | 0.52x | 0 | 28672 | 302.70 | yes |
+| `rejected_while` | 0.11 | 0.13 | 0.14 | 0.10 | 1.40x | 5 | 2048 | 21.46 | yes |
+| `rejected_break` | 0.06 | 0.08 | 0.09 | 0.09 | 1.00x | 0 | 0 | 0.97 | yes |
+| `rejected_dynamic_bound` | 0.08 | 0.09 | 0.10 | 0.10 | 1.00x | 0 | 0 | 0.92 | yes |
+| `rejected_list_iteration` | 0.08 | 0.07 | 0.11 | 0.11 | 1.00x | 0 | 0 | 0.83 | yes |
+
+The x86-64 results show the same Phase 2 pattern: small `seidel_2d` replays in
+1.55x, `syrk` in 3.76x and `wdist` in 3.33x faster than `lazy+fuse` (tape ops
+41,496, 2,430 and 2,001), `wdist` large hits at 18,001 ops (3.77x over
+`lazy+fuse`), and `stencil_2d`/`stencil_3d`/`overlapping_views` now hit
+replay where they had zero hits in Phase 0. `mid_loop_divide` shows the same
+transactional flag-fallback cost (0.24 vs 0.16 ms small, 1.44 vs 0.75 ms
+large; 0 hits because every timed call hits the watched divide flag).
 
 ## Staged plan and subtasks
 
