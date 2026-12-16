@@ -798,7 +798,84 @@ on unsupported ops. The nested large `seidel_2d` warm-up is ~834 ms because
 the tracing call executes the remaining plain iterations through wrapper
 objects; tape ops stay 20.
 
-**x86-64.** X86_PLACEHOLDER
+Measured on the native Intel Core i5-14600KF (Linux x86-64, CPython 3.13.15, NumPy
+2.5.5), pinned to one performance core with single-threaded BLAS
+(`taskset -c 0 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+NUMEXPR_NUM_THREADS=1 uv run --python 3.13 ...`), quickest of 5 alternating
+rounds, every way bit-exact. The same four commands above were used.
+
+**Loop microbenchmarks, small size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | 0.09 | 0.11 | 0.11 | 0.11 | 1.00x | 0 | 0 | 1.04 | yes |
+| `independent_row_reduction` | 0.09 | 0.06 | 0.07 | 0.06 | 1.17x | 0 | 0 | 0.87 | yes |
+| `scalar_recurrence` | 0.07 | 0.08 | 0.09 | 0.07 | 1.29x | 5 | 8 | 1.34 | yes |
+| `array_recurrence` | 0.09 | 0.11 | 0.12 | 0.11 | 1.09x | 0 | 0 | 0.96 | yes |
+| `stencil_1d` | 0.14 | 0.15 | 0.16 | 0.09 | 1.78x | 5 | 11 | 1.96 | yes |
+| `stencil_2d` | 0.10 | 0.11 | 0.12 | 0.07 | 1.71x | 5 | 16 | 2.55 | yes |
+| `stencil_3d` | 0.07 | 0.08 | 0.10 | 0.06 | 1.67x | 5 | 22 | 3.10 | yes |
+| `double_buffered_step` | 0.06 | 0.09 | 0.08 | 0.06 | 1.33x | 5 | 21 | 1.71 | yes |
+| `order_sensitive_reduction` | 0.06 | 0.07 | 0.07 | 0.06 | 1.17x | 5 | 7 | 1.18 | yes |
+| `invariant_if` | 0.07 | 0.08 | 0.09 | 0.08 | 1.12x | 0 | 0 | 0.92 | yes |
+| `data_dependent_if` | 0.08 | 0.10 | 0.10 | 0.10 | 1.00x | 0 | 0 | 0.99 | yes |
+| `indirect_index` | 0.11 | 0.12 | 0.14 | 0.13 | 1.08x | 0 | 0 | 1.07 | yes |
+| `overlapping_views` | 0.06 | 0.07 | 0.08 | 0.06 | 1.33x | 5 | 7 | 1.32 | yes |
+| `mid_loop_divide` | 0.11 | 0.13 | 0.14 | 0.17 | 0.82x | 0 | 9 | 1.92 | yes |
+| `rejected_while` | 0.04 | 0.06 | 0.06 | 0.06 | 1.00x | 5 | 512 | 6.42 | yes |
+| `rejected_break` | 0.03 | 0.04 | 0.05 | 0.05 | 1.00x | 0 | 0 | 0.88 | yes |
+| `rejected_dynamic_bound` | 0.03 | 0.05 | 0.06 | 0.06 | 1.00x | 0 | 0 | 0.83 | yes |
+| `rejected_list_iteration` | 0.04 | 0.04 | 0.06 | 0.06 | 1.00x | 0 | 0 | 0.74 | yes |
+
+**Loop microbenchmarks, large size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | 0.53 | 0.54 | 0.56 | 0.56 | 1.00x | 0 | 0 | 1.90 | yes |
+| `independent_row_reduction` | 0.20 | 0.10 | 0.10 | 0.10 | 1.00x | 0 | 0 | 0.90 | yes |
+| `scalar_recurrence` | 0.35 | 0.36 | 0.38 | 0.19 | 2.00x | 5 | 8 | 3.15 | yes |
+| `array_recurrence` | 0.55 | 0.57 | 0.58 | 0.57 | 1.02x | 0 | 0 | 1.90 | yes |
+| `stencil_1d` | 0.88 | 0.91 | 0.90 | 0.35 | 2.57x | 5 | 11 | 7.30 | yes |
+| `stencil_2d` | 0.34 | 0.35 | 0.36 | 0.15 | 2.40x | 5 | 16 | 5.47 | yes |
+| `stencil_3d` | 0.31 | 0.32 | 0.32 | 0.13 | 2.46x | 5 | 22 | 6.38 | yes |
+| `double_buffered_step` | 0.08 | 0.10 | 0.09 | 0.07 | 1.29x | 5 | 31 | 1.93 | yes |
+| `order_sensitive_reduction` | 0.25 | 0.26 | 0.28 | 0.13 | 2.15x | 5 | 7 | 2.67 | yes |
+| `invariant_if` | 0.34 | 0.36 | 0.37 | 0.37 | 1.00x | 0 | 0 | 1.48 | yes |
+| `data_dependent_if` | 0.46 | 0.48 | 0.49 | 0.49 | 1.00x | 0 | 0 | 1.74 | yes |
+| `indirect_index` | 0.67 | 0.69 | 0.71 | 0.70 | 1.01x | 0 | 0 | 2.17 | yes |
+| `overlapping_views` | 0.29 | 0.31 | 0.31 | 0.15 | 2.07x | 5 | 7 | 3.31 | yes |
+| `mid_loop_divide` | 0.71 | 0.72 | 0.74 | 0.99 | 0.75x | 0 | 9 | 7.94 | yes |
+| `rejected_while` | 0.11 | 0.12 | 0.13 | 0.10 | 1.30x | 5 | 2048 | 23.76 | yes |
+| `rejected_break` | 0.06 | 0.07 | 0.08 | 0.07 | 1.14x | 0 | 0 | 0.96 | yes |
+| `rejected_dynamic_bound` | 0.07 | 0.08 | 0.09 | 0.08 | 1.12x | 0 | 0 | 0.90 | yes |
+| `rejected_list_iteration` | 0.08 | 0.05 | 0.10 | 0.10 | 1.00x | 0 | 0 | 0.83 | yes |
+
+**`loops.py` and `make_decision`, small size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `make_decision` | 11.80 | 7.24 | 7.39 | 1.24 | 5.96x | 5 | 10 | 30.37 | yes |
+| `seidel_2d` | 1.75 | 1.62 | 1.65 | 0.49 | 3.37x | 5 | 20 | 24.80 | yes |
+| `syrk` | 0.65 | 0.54 | 0.53 | 0.15 | 3.53x | 5 | 2430 | 49.31 | yes |
+| `local_maxima` | 8.90 | 8.93 | 8.90 | 10.36 | 0.86x | 0 | 0 | 21.37 | yes |
+| `wdist` | 0.57 | 0.45 | 0.44 | 0.09 | 4.89x | 5 | 11 | 3.46 | yes |
+
+**`loops.py` and `make_decision`, large size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `make_decision` | 117.67 | 72.78 | 62.55 | 62.28 | 1.00x | 0 | 0 | 125.47 | yes |
+| `seidel_2d` | 34.09 | 33.15 | 33.30 | 9.49 | 3.51x | 5 | 20 | 494.03 | yes |
+| `syrk` | 18.29 | 16.01 | 15.84 | 15.44 | 1.03x | 0 | 0 | 32.45 | yes |
+| `local_maxima` | 77.83 | 78.08 | 77.85 | 90.75 | 0.86x | 0 | 0 | 181.16 | yes |
+| `wdist` | 4.89 | 3.76 | 3.62 | 0.48 | 7.54x | 5 | 11 | 23.19 | yes |
+
+The x86-64 run mirrors ARM64: small `make_decision` is 10 ops / ~30 ms warm-up
+(1.24 ms replay, 5.93x over `lazy+fuse`); `seidel_2d` is 20 ops and 3.35x
+small / 3.51x large; `wdist` is 11 ops and 4.71x small / 7.52x large; the
+scalar-carried, nested-stencil and overlapping-view microbenchmarks all hit
+with single- to double-digit op counts.
+
 
 
 ## Staged plan and subtasks
