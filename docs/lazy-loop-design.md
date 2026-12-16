@@ -301,17 +301,93 @@ compiling ops instead of being linear in iterations; `make_decision` small is
 both sizes; `attention` and `make_decision` large have zero hits; `char_rnn`
 small recompiles per `exec` scope (issue #538) and is 0.44x of `lazy+fuse`.
 
-### Baseline: x86-64
+### Baseline: native Intel Core i5-14600KF (x86-64, Linux)
 
-This branch was prepared on an Apple M1 Pro (ARM64) host; no native x86-64
-machine was available in the worktree, and timings taken under emulation are
-not reported. Before the x86-64 baseline is considered recorded, run the four
-commands above on the native Intel Core i5-14600KF (Linux x86-64) host and
-replace this paragraph with the two tables. Earlier native x86-64 large-corpus
-numbers for `attention`, `perceptron`, `char_rnn`, `wave`, `gray_scott`,
-`cavity_flow`, `regression` and `make_decision` are in
-[lazy-pep523-replay-design.md](lazy-pep523-replay-design.md); the loop suite and
-`loops.py` have not yet been timed there.
+Commands identical to the ARM64 section, with Python 3.13.15 and NumPy 2.5.5 on
+Linux x86-64, pinned to one performance core and with single-threaded BLAS
+(`taskset -c 0 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+NUMEXPR_NUM_THREADS=1 uv run --python 3.13 ...`), quickest of 5 alternating
+rounds; all ways verified bit-for-bit.
+
+**Loop microbenchmarks, small size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | 0.10 | 0.12 | 0.13 | 0.13 | 0 | 0 | 2.81 | yes |
+| `independent_row_reduction` | 0.10 | 0.08 | 0.08 | 0.08 | 0 | 0 | 0.85 | yes |
+| `scalar_recurrence` | 0.08 | 0.09 | 0.10 | 0.09 | 5 | 1535 | 17.67 | yes |
+| `array_recurrence` | 0.10 | 0.12 | 0.13 | 0.13 | 0 | 0 | 0.94 | yes |
+| `stencil_1d` | 0.15 | 0.17 | 0.17 | 0.15 | 5 | 4081 | 41.55 | yes |
+| `stencil_2d` | 0.11 | 0.13 | 0.14 | 0.13 | 0 | 0 | 1.05 | yes |
+| `stencil_3d` | 0.08 | 0.10 | 0.11 | 0.11 | 0 | 0 | 1.03 | yes |
+| `double_buffered_step` | 0.08 | 0.10 | 0.10 | 0.10 | 0 | 0 | 1.04 | yes |
+| `order_sensitive_reduction` | 0.07 | 0.08 | 0.09 | 0.08 | 5 | 1024 | 10.57 | yes |
+| `invariant_if` | 0.08 | 0.09 | 0.10 | 0.10 | 0 | 0 | 0.93 | yes |
+| `data_dependent_if` | 0.09 | 0.11 | 0.12 | 0.12 | 0 | 0 | 0.92 | yes |
+| `indirect_index` | 0.12 | 0.13 | 0.15 | 0.15 | 0 | 0 | 1.03 | yes |
+| `overlapping_views` | 0.07 | 0.08 | 0.09 | 0.09 | 0 | 0 | 0.93 | yes |
+| `mid_loop_divide` | 0.12 | 0.14 | 0.16 | 0.15 | 0 | 0 | 1.03 | yes |
+| `rejected_while` | 0.05 | 0.07 | 0.08 | 0.07 | 5 | 512 | 5.73 | yes |
+| `rejected_break` | 0.04 | 0.05 | 0.07 | 0.07 | 0 | 0 | 0.87 | yes |
+| `rejected_dynamic_bound` | 0.05 | 0.06 | 0.07 | 0.07 | 0 | 0 | 0.84 | yes |
+| `rejected_list_iteration` | 0.06 | 0.05 | 0.07 | 0.07 | 0 | 0 | 0.76 | yes |
+
+**Loop microbenchmarks, large size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | 0.54 | 0.57 | 0.58 | 0.58 | 0 | 0 | 3.55 | yes |
+| `independent_row_reduction` | 0.22 | 0.11 | 0.11 | 0.11 | 0 | 0 | 0.90 | yes |
+| `scalar_recurrence` | 0.36 | 0.38 | 0.39 | 0.28 | 5 | 12287 | 136.18 | yes |
+| `array_recurrence` | 0.56 | 0.58 | 0.59 | 0.59 | 0 | 0 | 1.90 | yes |
+| `stencil_1d` | 0.89 | 0.91 | 0.92 | 0.73 | 5 | 32753 | 337.68 | yes |
+| `stencil_2d` | 0.36 | 0.37 | 0.38 | 0.37 | 0 | 0 | 1.54 | yes |
+| `stencil_3d` | 0.32 | 0.33 | 0.34 | 0.34 | 0 | 0 | 1.52 | yes |
+| `double_buffered_step` | 0.09 | 0.12 | 0.12 | 0.11 | 0 | 0 | 1.05 | yes |
+| `order_sensitive_reduction` | 0.26 | 0.27 | 0.28 | 0.19 | 5 | 8192 | 79.67 | yes |
+| `invariant_if` | 0.35 | 0.37 | 0.38 | 0.37 | 0 | 0 | 1.46 | yes |
+| `data_dependent_if` | 0.47 | 0.49 | 0.50 | 0.50 | 0 | 0 | 1.72 | yes |
+| `indirect_index` | 0.67 | 0.69 | 0.71 | 0.71 | 0 | 0 | 2.13 | yes |
+| `overlapping_views` | 0.30 | 0.31 | 0.33 | 0.33 | 0 | 0 | 1.41 | yes |
+| `mid_loop_divide` | 0.71 | 0.73 | 0.75 | 0.75 | 0 | 0 | 2.21 | yes |
+| `rejected_while` | 0.12 | 0.13 | 0.14 | 0.10 | 5 | 2048 | 20.38 | yes |
+| `rejected_break` | 0.06 | 0.08 | 0.09 | 0.09 | 0 | 0 | 0.92 | yes |
+| `rejected_dynamic_bound` | 0.08 | 0.09 | 0.10 | 0.10 | 0 | 0 | 0.89 | yes |
+| `rejected_list_iteration` | 0.09 | 0.07 | 0.11 | 0.12 | 0 | 0 | 0.82 | yes |
+
+**Loops, make_decision, attention, perceptron, char_rnn and outer-loop corpus programs, small size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `regression` | 0.49 | 0.42 | 0.40 | 0.40 | 0 | 0 | 1.18 | yes |
+| `attention` | 1.26 | 1.28 | 1.23 | 0.82 | 50 | 127 | 5.16 | yes |
+| `perceptron` | 6.85 | 6.16 | 6.29 | 5.61 | 100 | 29 | 12.94 | yes |
+| `char_rnn` | 4.96 | 4.48 | 4.55 | 11.53 | 10 | 1472 | 24.77 | yes |
+| `cavity_flow` | 5.55 | 5.28 | 5.25 | 5.26 | 0 | 0 | 12.59 | yes |
+| `gray_scott` | 9.91 | 9.94 | 7.57 | 7.69 | 0 | 0 | 15.47 | yes |
+| `wave` | 3.71 | 3.72 | 3.16 | 3.19 | 0 | 0 | 7.45 | yes |
+| `make_decision` | 12.04 | 7.42 | 7.63 | 1.49 | 5 | 57345 | 579.00 | yes |
+| `seidel_2d` | 1.76 | 1.65 | 1.66 | 1.67 | 0 | 0 | 3.74 | yes |
+| `syrk` | 0.60 | 0.55 | 0.55 | 0.54 | 0 | 0 | 1.39 | yes |
+| `local_maxima` | 8.98 | 8.96 | 9.01 | 10.46 | 0 | 0 | 21.19 | yes |
+| `wdist` | 0.59 | 0.47 | 0.48 | 0.48 | 0 | 0 | 1.30 | yes |
+
+**Same corpus programs, large size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `regression` | 63.77 | 63.15 | 61.68 | 61.35 | 0 | 0 | 124.91 | yes |
+| `attention` | 53.92 | 53.99 | 53.67 | 53.71 | 0 | 0 | 109.39 | yes |
+| `perceptron` | 42.53 | 36.23 | 36.08 | 30.48 | 940 | 58 | 64.42 | yes |
+| `char_rnn` | 22.41 | 19.53 | 19.72 | 17.11 | 145 | 1472 | 36.00 | yes |
+| `cavity_flow` | 198.55 | 196.59 | 66.77 | 67.17 | 0 | 0 | 133.87 | yes |
+| `gray_scott` | 97.41 | 97.57 | 69.53 | 70.04 | 0 | 0 | 140.06 | yes |
+| `wave` | 82.44 | 82.73 | 63.17 | 63.74 | 0 | 0 | 128.75 | yes |
+| `make_decision` | 119.17 | 73.06 | 62.59 | 62.50 | 0 | 0 | 125.79 | yes |
+| `seidel_2d` | 34.25 | 33.39 | 33.50 | 33.49 | 0 | 0 | 67.16 | yes |
+| `syrk` | 18.66 | 16.30 | 15.43 | 15.47 | 0 | 0 | 32.53 | yes |
+| `local_maxima` | 79.30 | 78.75 | 79.44 | 92.52 | 0 | 0 | 183.51 | yes |
+| `wdist` | 4.95 | 3.79 | 3.72 | 3.73 | 0 | 0 | 7.72 | yes |
 
 ## Staged plan and subtasks
 
