@@ -1,0 +1,220 @@
+"""Loop-aware IR and counted-loop capture tests for PEP 523 replay (#542)."""
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pytest
+
+from prototypes.lazy import replay
+
+pytestmark = pytest.mark.skipif(
+    not replay.supported(),
+    reason="counted-loop capture needs a CPython 3.12-3.14 GIL build",
+)
+
+
+def _same(actual: object, expected: object) -> bool:
+    """Compare values in type, shape, dtype and exact bytes."""
+    if isinstance(expected, np.ndarray):
+        return (isinstance(actual, np.ndarray) and actual.dtype == expected.dtype
+                and actual.shape == expected.shape and actual.tobytes() == expected.tobytes())
+    if isinstance(expected, (tuple, list)):
+        return (type(actual) is type(expected) and len(actual) == len(expected)
+                and all(_same(a, e) for a, e in zip(actual, expected)))
+    if isinstance(expected, np.generic):
+        return (type(actual) is type(expected)
+                and np.asarray(actual).tobytes() == np.asarray(expected).tobytes())
+    return type(actual) is type(expected) and actual == expected
+
+
+def _assert_same(actual: object, expected: object, where: str = "") -> None:
+    """Assert two values are bit-identical."""
+    assert _same(actual, expected), f"{where}: {actual!r} != {expected!r}"
+
+
+@pytest.fixture(autouse=True)
+def _clean_replay():
+    """Keep replay disabled and empty around every test."""
+    replay.disable()
+    replay.clear()
+    yield
+    replay.disable()
+    replay.clear()
+
+
+def test_counted_loop_captured_once_bounded_ops() -> None:
+    """A counted loop records body ops once instead of N unrolled copies."""
+    def sum_prefix(x: np.ndarray, n: int) -> float:
+        total = 0.0
+        for i in range(n):
+            total = total * 0.5 + x[i]
+        return float(total)
+
+    x = np.linspace(0.1, 2.0, 200)
+    refs = {n: sum_prefix(x, n) for n in (50, 150)}
+    replay.enable()
+    try:
+        for n, ref in refs.items():
+            got = None
+            for _ in range(3):
+                got = sum_prefix(x, n)
+            _assert_same(got, ref, f"n={n}")
+        st = replay.stats()
+        assert st["hits"] >= 2
+        assert st["tapes_compiled"] <= 2
+        assert st["tape_ops"] <= 40, st
+    finally:
+        replay.disable()
+
+
+def test_nested_counted_loops_captured_bounded_ops() -> None:
+    """Nested 2-D loops capture as nested loop nodes with bounded tape ops."""
+    def stencil(a: np.ndarray) -> np.ndarray:
+        n = a.shape[0]
+        out = np.zeros_like(a)
+        for i in range(1, n - 1):
+            for j in range(1, n - 1):
+                out[i, j] = (a[i - 1, j] + a[i + 1, j] + a[i, j - 1] + a[i, j + 1]) * 0.25
+        return out
+
+    rng = np.random.default_rng(4)
+    for n in (12, 24):
+        a = rng.standard_normal((n, n))
+        ref = stencil(a)
+        replay.clear()
+        replay.enable()
+        try:
+            for _ in range(3):
+                got = stencil(a)
+            st = replay.stats()
+        finally:
+            replay.disable()
+        _assert_same(got, ref, f"n={n}")
+        assert st["hits"] >= 1
+        assert st["tape_ops"] <= 60, st
+
+
+def test_large_base_buffer_row_loop_and_output_ownership() -> None:
+    """A base input/output larger than MAX_TAPE_ELEMS replays when each iteration touches one bounded row."""
+    def rows(x: np.ndarray) -> np.ndarray:
+        out = np.zeros_like(x)
+        for i in range(x.shape[0]):
+            out[i] = x[i] * 2.0 + 1.0
+        return out
+
+    x = np.arange(400_000.0, dtype=np.float64).reshape(100_000, 4)
+    ref = rows(x)
+    replay.enable()
+    try:
+        for _ in range(3):
+            got = rows(x)
+        st = replay.stats()
+        _assert_same(got, ref, "large rows result")
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        assert got is not x
+        # Returned output is owned by the caller and not overwritten by a later replay.
+        copy = got.copy()
+        got[0, 0] = -123.0
+        again = rows(x)
+        _assert_same(again, ref, "second output")
+        _assert_same(copy, ref, "first output untouched")
+        assert st["hits"] >= 1
+        assert st["tapes_compiled"] == 1
+        assert st["tape_ops"] <= 30, st
+    finally:
+        replay.disable()
+
+
+def test_array_carried_state_replays() -> None:
+    """A loop-carried array recurrence (element i reads i-1) replays with bounded ops."""
+    def recurrence(x: np.ndarray) -> np.ndarray:
+        out = np.zeros_like(x)
+        out[0] = x[0]
+        for i in range(1, x.shape[0]):
+            out[i] = out[i - 1] * 0.75 + x[i]
+        return out
+
+    x = np.linspace(0.1, 1.0, 300)
+    ref = recurrence(x)
+    replay.enable()
+    try:
+        for _ in range(3):
+            got = recurrence(x)
+        st = replay.stats()
+        _assert_same(got, ref, "recurrence")
+        assert st["hits"] >= 1
+        assert st["tapes_compiled"] == 1
+        assert st["tape_ops"] <= 40, st
+    finally:
+        replay.disable()
+
+
+def test_loop_transactional_fp_fallback() -> None:
+    """A counted-loop tape hitting a watched divide flag falls back with exact warning/exception and inputs."""
+    def divide_rows(x: np.ndarray, y: np.ndarray, out: np.ndarray) -> np.ndarray:
+        for i in range(x.shape[0]):
+            out[i] = x[i] / y[i]
+            x[i] = x[i] + 1.0
+        return out
+
+    n = 64
+    clean = (np.linspace(1.0, 2.0, n), np.ones(n), np.zeros(n))
+    bad = (clean[0].copy(), np.ones(n), np.zeros(n))
+    bad[1][n // 2] = 0.0
+
+    replay.enable()
+    try:
+        for _ in range(2):
+            loop_bench_like = clean[2].copy()
+            divide_rows(clean[0].copy(), clean[1].copy(), loop_bench_like)
+        assert replay.stats()["tapes_compiled"] == 1
+        fpb = replay.stats()["fp_fallbacks"]
+        for action in ("warn", "raise"):
+            expected = (bad[0].copy(), bad[1].copy(), bad[2].copy())
+            got_args = (bad[0].copy(), bad[1].copy(), bad[2].copy())
+            with np.errstate(divide=action), warnings.catch_warnings(record=True) as exp_w:
+                warnings.simplefilter("always")
+                exp_err = None
+                try:
+                    exp_res = divide_rows(*expected)
+                except Exception as exc:  # noqa: BLE001
+                    exp_err = (type(exc), str(exc))
+            with np.errstate(divide=action), warnings.catch_warnings(record=True) as got_w:
+                warnings.simplefilter("always")
+                got_err = None
+                try:
+                    got_res = divide_rows(*got_args)
+                except Exception as exc:  # noqa: BLE001
+                    got_err = (type(exc), str(exc))
+            assert got_err == exp_err
+            if exp_err is None:
+                _assert_same(got_res, exp_res, f"{action} result")
+            for name, got_i, exp_i in zip((0, 1, 2), got_args, expected):
+                _assert_same(got_i, exp_i, f"{action} input {name}")
+            assert [(w.category, str(w.message)) for w in got_w] == [(w.category, str(w.message)) for w in exp_w]
+            assert replay.stats()["fp_fallbacks"] > fpb
+            fpb = replay.stats()["fp_fallbacks"]
+    finally:
+        replay.disable()
+
+
+def test_uncapturable_loop_falls_back_safely() -> None:
+    """A loop with break / variable shape falls back unrolled and stays bit-exact."""
+    def break_light(x: np.ndarray) -> np.ndarray:
+        out = np.zeros_like(x)
+        for i in range(x.shape[0]):
+            out[i] = x[i] * 2.0
+            if x[i] > 3.0:
+                break
+        return out
+
+    x = np.linspace(0.0, 5.0, 100)
+    ref = break_light(x)
+    replay.enable()
+    try:
+        for _ in range(3):
+            got = break_light(x)
+        _assert_same(got, ref, "break loop")
+    finally:
+        replay.disable()
