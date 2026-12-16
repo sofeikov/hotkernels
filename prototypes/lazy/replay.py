@@ -131,9 +131,10 @@ MAX_TAPE_OPS = 65_536
 MAX_TAPE_ELEMS = 65_536
 # Maximum elements for a base input/output buffer when a counted loop only touches bounded views/rows.
 MAX_TAPE_BASE_ELEMS = 4_000_000
-# Dependence class names and full classifications of the loop nodes in each code object's tapes.
+# Dependence class names, full classifications and applied lowerings of loop nodes per code object.
 _LOOP_CLASSES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _LOOP_CLASSIFICATIONS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_LOOP_TRANSFORMS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 class _LoopCaptureFailed(Exception):
@@ -3466,6 +3467,31 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         })
         return TracedArray(out_val, tracer, out_buf)
 
+    if func is np.empty:
+        dtype = np.dtype(np.float64)
+        if kwargs:
+            dtype = np.dtype(kwargs.get("dtype", np.float64))
+            if set(kwargs) - {"dtype"}:
+                raise _TraceAbort(f"unsupported np.empty kwargs {kwargs}")
+        _dtype_to_typenum(dtype)
+        if len(args) != 1:
+            raise _TraceAbort("unsupported np.empty args")
+        try:
+            out_val = np.empty(args[0], dtype=dtype)
+        except (TypeError, ValueError) as exc:
+            raise _TraceAbort(f"unsupported np.empty shape: {exc}") from exc
+        out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
+        return TracedArray(out_val, tracer, out_buf)
+
+    if func is np.empty_like:
+        if kwargs or len(args) != 1 or not isinstance(args[0], TracedArray):
+            raise _TraceAbort("unsupported np.empty_like arguments")
+        src = args[0]
+        _dtype_to_typenum(src._val.dtype)
+        out_val = np.empty_like(src._val)
+        out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
+        return TracedArray(out_val, tracer, out_buf)
+
     if func is np.arange:
         if kwargs or len(args) != 1 or not isinstance(args[0], int) or isinstance(args[0], _TracedInt):
             raise _TraceAbort("unsupported np.arange arguments")
@@ -3534,7 +3560,8 @@ class _TracedNumPy:
         if isinstance(attr, np.ufunc):
             return attr
         if attr in (np.dot, np.sum, np.mean, np.max, np.amax, np.min, np.amin, np.var,
-                    np.argmin, np.argmax, np.copy, np.zeros, np.zeros_like, np.arange, np.clip, np.tri):
+                    np.argmin, np.argmax, np.copy, np.zeros, np.zeros_like, np.empty, np.empty_like,
+                    np.arange, np.clip, np.tri):
             tracer = self._tracer
 
             def _wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -4456,22 +4483,25 @@ def _trace_and_compile_attempt(
         for spec_idx, offset, length in tracer.int_list_specs:
             tracer.inputs[spec_idx]["bounds"] = tuple(tracer.dyn_bounds[offset : offset + length])
 
-        _finalize_loop_ops(tracer.ops)
         has_loops = any(op.get("opcode") in (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END)
                         for op in tracer.ops)
         if has_loops:
-            from . import dependences
+            from . import dependences, loop_transforms
             classes = dependences.classify_tape_loops(tracer.ops, tracer.bufs)
             for cls in classes:
                 if 0 <= cls.begin < len(tracer.ops):
                     tracer.ops[cls.begin]["loop_class"] = cls.kind
                 if 0 <= cls.end < len(tracer.ops):
                     tracer.ops[cls.end]["loop_class"] = cls.kind
+            applied = loop_transforms.lower_independent_loops(tracer.ops, tracer.bufs, classes)
             _LOOP_CLASSES[code] = [cls.kind for cls in classes]
             _LOOP_CLASSIFICATIONS[code] = tuple(classes)
+            _LOOP_TRANSFORMS[code] = list(applied)
         else:
             _LOOP_CLASSES.pop(code, None)
             _LOOP_CLASSIFICATIONS.pop(code, None)
+            _LOOP_TRANSFORMS.pop(code, None)
+        _finalize_loop_ops(tracer.ops)
         opt_ops = list(tracer.ops) if has_loops else _optimize_tape(tracer.ops, tracer.bufs, output_bufs)
 
         # Mark unused scratch buffers so C does not allocate memory for dead/reused slots.
@@ -4567,6 +4597,7 @@ def clear() -> None:
     _PURITY_CACHE.clear()
     _LOOP_CLASSES.clear()
     _LOOP_CLASSIFICATIONS.clear()
+    _LOOP_TRANSFORMS.clear()
     if _replay is not None:
         _replay.clear()
 
@@ -4594,6 +4625,18 @@ def loop_classifications(code: types.CodeType) -> list[Any]:
         empty list when no loop tape exists.
     """
     return list(_LOOP_CLASSIFICATIONS.get(code, ()))
+
+
+def loop_transforms(code: types.CodeType) -> list[str]:
+    """Return the names of loop transformations applied while compiling a code object.
+
+    Args:
+        code: The Python code object.
+
+    Returns:
+        Transformation names in application order, or an empty list.
+    """
+    return list(_LOOP_TRANSFORMS.get(code, ()))
 
 
 def is_enabled() -> bool:
