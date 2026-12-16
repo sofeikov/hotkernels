@@ -1027,25 +1027,28 @@ work for later phases.
 
 Classification is compile-time analysis; runtime results, warnings,
 exceptions, tape ops and replay hits are unchanged from Phase 1/2.  Native
-Apple M1 Pro (ARM64, macOS 27.2.0, CPython 3.13.12, NumPy 2.5.5) wall time of
-one `classify_tape_loops` call in the tape compile:
+wall time of one `classify_tape_loops` call during tape compile, median of 7
+fresh traces on Apple M1 Pro (ARM64, macOS 27.2.0, CPython 3.13.12, NumPy
+2.5.5) and Intel Core i5-14600KF (x86-64 Linux, CPython 3.13.15, pinned with
+`taskset -c 0` and single-threaded BLAS):
 
-| Tape | Classes | Classification ms |
-|---|---|---:|
-| `seidel_2d` small | stencil, stencil, recurrence | 0.97 |
-| `seidel_2d` large | stencil, stencil, recurrence | 1.39 |
-| `wdist` small/large | independent, independent | 0.15 / 0.14 |
-| `make_decision` small | unknown | 0.09 |
-| `stencil_2d` | stencil, stencil | 0.13 |
-| `stencil_3d` | stencil, stencil, stencil | 0.24 |
-| `scalar_recurrence` | recurrence | 0.03 |
-| `order_sensitive_reduction` | reduction | 0.03 |
-| `overlapping_views` | recurrence | 0.06 |
-| `mid_loop_divide` | independent | 0.07 |
+| Tape | Classes | ARM64 ms | x86-64 ms |
+|---|---|---:|---:|
+| `seidel_2d` small | stencil, stencil, recurrence | 0.82 | 0.75 |
+| `seidel_2d` large | stencil, stencil, recurrence | 1.32 | 1.02 |
+| `wdist` small | independent, independent | 0.14 | 0.15 |
+| `wdist` large | independent, independent | 0.14 | 0.17 |
+| `make_decision` small | unknown | 0.08 | 0.08 |
+| `stencil_2d` | stencil, stencil | 0.12 | 0.13 |
+| `stencil_3d` | stencil, stencil, stencil | 0.22 | 0.23 |
+| `scalar_recurrence` | recurrence | 0.03 | 0.03 |
+| `order_sensitive_reduction` | reduction | 0.02 | 0.03 |
+| `overlapping_views` | recurrence | 0.05 | 0.06 |
+| `mid_loop_divide` | independent | 0.06 | 0.07 |
 
 The largest classification in the measured set is under 1.5 ms per compiled
-tape; existing differential tests pass with identical replay timings and
-bit-exact outputs.
+tape on both architectures.  The 144 loop/replay/dependence tests pass
+natively on ARM64 and x86-64.
 
 
 
