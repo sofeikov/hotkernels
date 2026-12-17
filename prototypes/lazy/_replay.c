@@ -2328,12 +2328,17 @@ exec_fused_scalar_loop(Tape *t, const TapeOp *op, void **ptrs)
     npy_intp cur_off[MAX_FLAP_STEPS];
     npy_intp step_bytes[MAX_FLAP_STEPS];
     double regs[MAX_FLAP_REGS];
+    unsigned char reg_written[MAX_FLAP_REGS] = {0};
     for (int r = 0; r < p->n_regs; r++) {
         int sid = p->reg_slots[r];
-        regs[r] = (sid >= 0 && sid < t->n_scalars) ? t->scalars[sid].u.d : 0.0;
+        regs[r] = (sid >= 0 && sid < t->n_scalars) ? scalar_as_double(&t->scalars[sid]) : 0.0;
     }
     for (int s = 0; s < p->n_steps; s++) {
         const FlapStep *st = &p->steps[s];
+        if ((st->kind == FLAP_LOAD || st->kind == FLAP_BINARY || st->kind == FLAP_UNARY)
+                && st->dst_reg >= 0 && st->dst_reg < p->n_regs) {
+            reg_written[st->dst_reg] = 1;
+        }
         if (st->kind != FLAP_LOAD && st->kind != FLAP_STORE) continue;
         npy_intp off = st->base_offset;
         for (int ti = 0; ti < st->nterms; ti++) {
@@ -2389,7 +2394,7 @@ exec_fused_scalar_loop(Tape *t, const TapeOp *op, void **ptrs)
     }
     for (int r = 0; r < p->n_regs; r++) {
         int sid = p->reg_slots[r];
-        if (sid >= 0 && sid < t->n_scalars) {
+        if (reg_written[r] && sid >= 0 && sid < t->n_scalars) {
             scalar_set_double(&t->scalars[sid], regs[r]);
         }
     }

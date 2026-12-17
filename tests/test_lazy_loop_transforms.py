@@ -475,3 +475,22 @@ def test_mixed_dtype_elementwise_loop_not_corrupted() -> None:
     got2 = _trace_and_run(f32_plus_f64, a32, b64, np.empty(8, dtype=np.float64))
     assert _same_bits(got2, f32_plus_f64(a32, b64, np.empty(8, dtype=np.float64)))
     assert loop_transforms.SCALAR_ELEMENTWISE_BATCH not in replay.loop_transforms(f32_plus_f64.__code__)
+
+
+def test_fused_scalar_loop_with_f32_invariant_scalar() -> None:
+    """Fused scalar loops convert read-only non-double invariant scalars without corrupting them."""
+    def accum_with_f32_shift(a: np.ndarray, c32: np.ndarray) -> tuple[float, np.float32]:
+        s = c32[0]
+        acc = 0.0
+        for i in range(a.shape[0]):
+            acc = acc + a[i] + s
+        return acc, s
+
+    a = np.arange(8, dtype=np.float64)
+    c32 = np.array([2.5], dtype=np.float32)
+    expected = accum_with_f32_shift(a, c32)
+    got = _trace_and_run(accum_with_f32_shift, a, c32)
+    assert replay.loop_transforms(accum_with_f32_shift.__code__) == [
+        loop_transforms.FUSED_SCALAR_LOOP
+    ]
+    assert _same_bits(got, expected)
