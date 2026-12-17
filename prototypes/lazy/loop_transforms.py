@@ -242,7 +242,10 @@ def _scalar_elementwise_body(ops: list[dict[str, Any]], bufs: list[Any], target_
                 if scalar_key in op and int(op[scalar_key]) >= 0:
                     sid = int(op[scalar_key])
                     if sid in vector_of:
-                        in_bufs.append(vector_of[sid])
+                        vec_bid = vector_of[sid]
+                        if int(planned[vec_bid].typenum) != int(in_types[pos]):
+                            return None
+                        in_bufs.append(vec_bid)
                     else:
                         # A scalar loaded before the loop is loop-invariant.
                         in_bufs.append(-1)
@@ -283,6 +286,8 @@ def _scalar_elementwise_body(ops: list[dict[str, Any]], bufs: list[Any], target_
                 return None
             out_view = _append_view(planned, out_bid, (count,), (coeff * itemsize,),
                                     first * itemsize)
+            if int(planned[vector_of[out_sid]].typenum) != int(planned[out_view].typenum):
+                return None
             new_ops.append({
                 "opcode": int(codes.OP_COPY_VIEW),
                 "in_bufs": (vector_of[out_sid],),
@@ -476,6 +481,9 @@ def _row_reduction_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot:
             }
             if new_op["ufunc"] is None or len(new_op["in_typenums"]) != len(in_bufs_out):
                 return None
+            for pos, in_bid in enumerate(in_bufs_out):
+                if in_bid >= 0 and int(planned[in_bid].typenum) != new_op["in_typenums"][pos]:
+                    return None
             for key in ("in_scalar0", "in_scalar1", "c0v", "c1v", "c0_typenum", "c1_typenum",
                         "c0", "c1"):
                 if key in op:
@@ -495,6 +503,8 @@ def _row_reduction_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot:
                 mapped_bid = mapped[in_bid]
             batch_info = planned[mapped_bid]
             if list(batch_info.shape) != [count, row_len] or int(batch_info.typenum) != int(codes.NPY_DOUBLE):
+                return None
+            if tuple(int(s) for s in batch_info.strides) != (row_len * 8, 8):
                 return None
             sum_buf = add_scratch((count,), int(codes.NPY_DOUBLE))
             new_ops.append({
@@ -528,6 +538,8 @@ def _row_reduction_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot:
         return None
     out_view = _append_view(planned, out_bid, (count,), (coeff * store_itemsize,),
                             first * store_itemsize)
+    if int(planned[vector_of[out_sid]].typenum) != int(planned[out_view].typenum):
+        return None
     new_ops.append({
         "opcode": int(codes.OP_COPY_VIEW),
         "in_bufs": (vector_of[out_sid],),
@@ -711,6 +723,9 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
             }
             if new_op["ufunc"] is None or len(new_op["in_typenums"]) != len(in_bufs_out):
                 return None
+            for pos, in_bid in enumerate(in_bufs_out):
+                if in_bid >= 0 and int(planned[in_bid].typenum) != new_op["in_typenums"][pos]:
+                    return None
             for key in ("in_scalar0", "in_scalar1", "c0v", "c1v", "c0_typenum", "c1_typenum",
                         "c0", "c1"):
                 if key in op:
@@ -751,6 +766,8 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
             }
             if new_op["ufunc"] is None:
                 return None
+            if int(planned[mapped_in].typenum) != in_typenums[0]:
+                return None
             new_ops.append(new_op)
             continue
         if oc == sum_all:
@@ -770,6 +787,8 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
             if list(batch_info.shape) != [count, row_len]:
                 return None
             if int(batch_info.typenum) != int(codes.NPY_DOUBLE):
+                return None
+            if tuple(int(s) for s in batch_info.strides) != (row_len * 8, 8):
                 return None
             sum_buf = add_scratch((count,), int(codes.NPY_DOUBLE))
             new_ops.append({
@@ -804,7 +823,10 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
                 if skey in op and int(op[skey]) >= 0:
                     sid = int(op[skey])
                     if sid in vector_of:
-                        in_bufs_out.append(vector_of[sid])
+                        vec_bid = vector_of[sid]
+                        if int(planned[vec_bid].typenum) != int(in_types[pos]):
+                            return None
+                        in_bufs_out.append(vec_bid)
                     else:
                         in_bufs_out.append(-1)
                         new_op[skey] = sid
@@ -865,6 +887,8 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
         planned, out_bid, (count,), (target_coeff,), first_offset,
         dyn_terms=tuple(byte_terms.items()),
     )
+    if int(planned[vector_of[out_sid]].typenum) != int(planned[out_view].typenum):
+        return None
     new_ops.append({
         "opcode": int(codes.OP_COPY_VIEW),
         "in_bufs": (vector_of[out_sid],),

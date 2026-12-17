@@ -271,3 +271,29 @@ def test_dependent_and_unmatched_loops_are_not_transformed() -> None:
     assert replay.loop_transforms(_two_store_independent.__code__) == []
     assert _same_bits(got, expected)
     assert replay.loop_classes(_two_store_independent.__code__) == ["independent"]
+
+
+def test_mixed_dtype_elementwise_loop_not_corrupted() -> None:
+    """Mixed-dtype scalar elementwise loops never bypass casts or corrupt element strides."""
+    def f64_to_f32(a: np.ndarray, out: np.ndarray) -> np.ndarray:
+        for i in range(a.shape[0]):
+            out[i] = a[i] + 1.0
+        return out
+
+    def f32_plus_f64(a: np.ndarray, b: np.ndarray, out: np.ndarray) -> np.ndarray:
+        for i in range(a.shape[0]):
+            out[i] = a[i] + b[i]
+        return out
+
+    a64 = np.arange(8, dtype=np.float64)
+    a32 = np.arange(8, dtype=np.float32)
+    b64 = np.arange(8, dtype=np.float64)
+
+    got1 = _trace_and_run(f64_to_f32, a64, np.empty(8, dtype=np.float32))
+    assert _same_bits(got1, f64_to_f32(a64, np.empty(8, dtype=np.float32)))
+    assert loop_transforms.SCALAR_ELEMENTWISE_BATCH not in replay.loop_transforms(f64_to_f32.__code__)
+    replay.clear()
+
+    got2 = _trace_and_run(f32_plus_f64, a32, b64, np.empty(8, dtype=np.float64))
+    assert _same_bits(got2, f32_plus_f64(a32, b64, np.empty(8, dtype=np.float64)))
+    assert loop_transforms.SCALAR_ELEMENTWISE_BATCH not in replay.loop_transforms(f32_plus_f64.__code__)
