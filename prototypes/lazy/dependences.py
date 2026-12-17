@@ -650,12 +650,17 @@ def _collect_accesses(
     return accesses, scalar_ops, unknown
 
 
-def _private_scratch_roots(accesses: list[Access], bufs: list[Any]) -> tuple[int, ...]:
+def _private_scratch_roots(
+    accesses: list[Access],
+    bufs: list[Any],
+    live_out_roots: set[int] | None = None,
+) -> tuple[int, ...]:
     """Find scratch roots whose every iteration fully overwrites them before any read.
 
     Args:
         accesses: Accesses in body execution order.
         bufs: Buffer metadata list.
+        live_out_roots: Optional set of root buffer ids read after the loop ends.
 
     Returns:
         Sorted tuple of loop-local scratch root buffer ids.
@@ -666,6 +671,8 @@ def _private_scratch_roots(accesses: list[Access], bufs: list[Any]) -> tuple[int
         by_root.setdefault(access.root, []).append(access)
     private: list[int] = []
     for root, items in by_root.items():
+        if live_out_roots and root in live_out_roots:
+            continue
         if not (0 <= root < len(bufs)) or int(bufs[root].kind) != scratch_kind:
             continue
         first = items[0]
@@ -990,6 +997,31 @@ def _access_dependence(
     return _solve_interval(const, terms, bounds, int(target_slot), low, high)
 
 
+def _live_out_roots(post_ops: list[dict[str, Any]], bufs: list[Any]) -> set[int]:
+    """Return root buffer ids read by any instruction after a loop ends.
+
+    Args:
+        post_ops: Tape ops after the loop's END marker.
+        bufs: Buffer metadata list.
+
+    Returns:
+        Set of root buffer ids referenced as reads after the loop.
+    """
+    replay = _replay()
+    roots: set[int] = set()
+    for op in post_ops:
+        if not isinstance(op, dict):
+            continue
+        try:
+            read_bids, _written = replay._op_reads_writes(op)
+        except Exception:  # noqa: BLE001
+            continue
+        for bid in read_bids:
+            if isinstance(bid, int) and 0 <= bid < len(bufs):
+                roots.add(_root_offset(bufs, bid)[0])
+    return roots
+
+
 def _classify_one(
     body_ops: list[dict[str, Any]],
     bufs: list[Any],
@@ -997,6 +1029,7 @@ def _classify_one(
     bop: dict[str, Any],
     slot_bounds: dict[int, tuple[int, int]],
     all_loop_slots: set[int],
+    live_out_roots: set[int] | None = None,
 ) -> LoopClassification:
     """Classify one loop body marker and build its access summary.
 
@@ -1007,6 +1040,7 @@ def _classify_one(
         bop: The OP_LOOP_BEGIN op dict.
         slot_bounds: `(start, count)` for the target and nested induction slots.
         all_loop_slots: Every loop induction slot in the tape.
+        live_out_roots: Optional root buffer ids read after this loop ends.
 
     Returns:
         The classification result (with begin/end filled by the caller).
@@ -1015,7 +1049,7 @@ def _classify_one(
     count = int(bop.get("n", 0))
     scope_slots = set(slot_bounds)
     accesses, scalar_ops, unknown = _collect_accesses(body_ops, bufs, scope_slots, all_loop_slots)
-    private_roots = _private_scratch_roots(accesses, bufs)
+    private_roots = _private_scratch_roots(accesses, bufs, live_out_roots)
     private_set = set(private_roots)
     _derive_range_neighbors(accesses, scope_slots, private_set)
     carried, all_reductions = _scalar_state(scalar_ops)
@@ -1048,8 +1082,6 @@ def _classify_one(
             continue
         for w in writes:
             for r in reads + writes:
-                if r is w:
-                    continue
                 status, witness = _access_dependence(w, r, target_slot, slot_bounds)
                 if status is True:
                     dependence = True
@@ -1163,7 +1195,9 @@ def classify_tape_loops(ops: list[dict[str, Any]], bufs: list[Any]) -> list[Loop
         target_slot = int(target) if isinstance(target, int) else -1
         slot_bounds = {target_slot: (int(bop.get("m", 0)), int(bop.get("n", 0)))}
         slot_bounds.update(nested)
-        cls = _classify_one(ops[bpos + 1:epos], bufs, target_slot, bop, slot_bounds, all_loop_slots)
+        live_out = _live_out_roots(ops[epos + 1:], bufs)
+        cls = _classify_one(ops[bpos + 1:epos], bufs, target_slot, bop, slot_bounds,
+                            all_loop_slots, live_out_roots=live_out)
         cls.begin = bpos
         cls.end = epos
         results.append(cls)

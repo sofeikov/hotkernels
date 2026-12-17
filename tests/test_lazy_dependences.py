@@ -559,3 +559,53 @@ def test_dependent_loop_rejects_reordered_oracle_execution() -> None:
     for i in range(x.shape[0] - 1, -1, -1):
         rev_sum = rev_sum + x[i]
     assert not _bytes_same(np.float64(rev_sum), np.float64(ref_sum))
+
+
+def test_self_waw_loop_invariant_write_not_independent() -> None:
+    """Overwriting the same output slot across iterations is a WAW dependence, never independent."""
+    def overwrite_zero(a: np.ndarray, out: np.ndarray) -> np.ndarray:
+        """Overwrite out[0] on every iteration."""
+        for i in range(a.shape[0]):
+            out[0] = a[i]
+        return out
+
+    a = np.arange(10, dtype=np.float64)
+    out = np.zeros(4, dtype=np.float64)
+    assert _classes(overwrite_zero, a, out) == [dependences.RECURRENCE]
+
+
+def test_self_waw_nested_outer_not_independent() -> None:
+    """An outer loop overwriting the same row across iterations is never independent."""
+    def overwrite_cols(a: np.ndarray, out: np.ndarray) -> np.ndarray:
+        """Write each row into out[j], overwriting across outer iterations."""
+        for i in range(4):
+            for j in range(4):
+                out[j] = a[i, j]
+        return out
+
+    a = np.arange(16, dtype=np.float64).reshape(4, 4)
+    out = np.zeros(4, dtype=np.float64)
+    assert _classes(overwrite_cols, a, out) == [dependences.RECURRENCE, dependences.INDEPENDENT]
+
+
+def test_live_out_scratch_not_private() -> None:
+    """A scratch buffer overwritten each iteration and read after the loop is not private."""
+    def live_out(a: np.ndarray) -> np.ndarray:
+        """Keep the last iteration's scratch array and add 1 after the loop."""
+        for i in range(2):
+            tmp = a[i] * 2.0
+        return tmp + 1.0
+
+    a = np.arange(6, dtype=np.float64).reshape(2, 3)
+    replay.clear()
+    replay.enable(warmup=1)
+    try:
+        ref = live_out(a)
+        got = live_out(a)
+        assert _bytes_same(got, ref)
+        classes = replay.loop_classifications(live_out.__code__)
+        assert len(classes) == 1
+        assert classes[0].kind != dependences.INDEPENDENT
+        assert classes[0].private_buffers == ()
+    finally:
+        replay.disable()
