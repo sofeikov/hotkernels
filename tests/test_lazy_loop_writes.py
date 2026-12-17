@@ -353,3 +353,40 @@ def test_loops_programs_replay_eligible_and_bit_exact() -> None:
         if name in eligible:
             assert st["hits"] > 0, f"{name} did not hit replay: {st}"
             assert st["tapes_compiled"] > 0
+
+
+def test_dict_input_alternating_dicts_no_stale_cache() -> None:
+    """Alternating dict arguments never read or return a stale cached array pointer."""
+    def add_one(d: dict[str, np.ndarray]) -> np.ndarray:
+        return d["x"] + 1.0
+
+    def bump_and_return(d: dict[str, np.ndarray]) -> np.ndarray:
+        d["x"][0] += 1.0
+        return d["x"]
+
+    d1 = {"x": np.array([1.0, 2.0, 3.0])}
+    d2 = {"x": np.array([100.0, 200.0, 300.0])}
+    replay.enable(warmup=1)
+    try:
+        _assert_same(add_one(d1), np.array([2.0, 3.0, 4.0]), "d1 warmup")
+        _assert_same(add_one(d2), np.array([101.0, 201.0, 301.0]), "d2 miss")
+        del d2
+        gc.collect()
+        _assert_same(add_one(d1), np.array([2.0, 3.0, 4.0]), "d1 after d2")
+
+        replay.clear()
+        d1b = {"x": np.array([1.0, 2.0, 3.0])}
+        d2b = {"x": np.array([100.0, 200.0, 300.0])}
+        r1 = bump_and_return(d1b)
+        assert r1 is d1b["x"]
+        _assert_same(r1, np.array([2.0, 2.0, 3.0]), "d1b mut")
+        r2 = bump_and_return(d2b)
+        assert r2 is d2b["x"]
+        _assert_same(r2, np.array([101.0, 200.0, 300.0]), "d2b mut")
+        del r2, d2b
+        gc.collect()
+        r3 = bump_and_return(d1b)
+        assert r3 is d1b["x"]
+        _assert_same(r3, np.array([3.0, 2.0, 3.0]), "d1b mut after d2b")
+    finally:
+        replay.disable()

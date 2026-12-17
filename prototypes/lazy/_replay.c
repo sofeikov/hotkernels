@@ -474,6 +474,7 @@ typedef struct {
     PyObject *cached_dict; /* borrowed; valid iff dict_wd->alive */
     int dict_fast_idx;     /* index into InputSpec of associated IN_DICT_FAST, or -1 */
     PyArrayObject *cached_arr; /* borrowed when fast dict matches */
+    PyArrayObject *cur_arr;    /* borrowed pointer for the current call only (for RET_INPUT_ARRAY) */
     /* For IN_INT_LIST: */
     int list_len;
     int dyn_offset;
@@ -1910,7 +1911,7 @@ tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_global
                 return 0;
             }
             t->live_ptrs[in->buf_id] = ptr;
-            in->cached_arr = (PyArrayObject *)arg;
+            in->cur_arr = (PyArrayObject *)arg;
             break;
         }
         case IN_DICT_FAST: {
@@ -1945,7 +1946,7 @@ tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_global
                 return 0;
             }
             t->live_ptrs[in->buf_id] = ptr;
-            in->cached_arr = (PyArrayObject *)obj;
+            in->cur_arr = (PyArrayObject *)obj;
             break;
         }
         case IN_GLOBAL_ARRAY: {
@@ -1955,6 +1956,7 @@ tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_global
                 return 0;
             }
             t->live_ptrs[in->buf_id] = ptr;
+            in->cur_arr = in->cached_arr;
             break;
         }
         case IN_INT_LIST: {
@@ -2081,10 +2083,10 @@ build_return_node(Tape *t, int idx)
             InputSpec *in = &t->inputs[i];
             if ((in->kind == IN_ARG_ARRAY || in->kind == IN_DICT_ARRAY || in->kind == IN_GLOBAL_ARRAY)
                     && in->buf_id == r->slot) {
-                if (in->cached_arr == NULL) {
+                if (in->cur_arr == NULL) {
                     return NULL;
                 }
-                return Py_NewRef((PyObject *)in->cached_arr);
+                return Py_NewRef((PyObject *)in->cur_arr);
             }
         }
         return NULL;

@@ -1824,7 +1824,10 @@ class TracedArray:
         # `view = a.__getitem__(key); view = view.__iadd__(e); a.__setitem__(key, view)`.
         # The in-place op already updated the view's storage and emitted its tape op;
         # writing the same view back to the same addresses is a no-op.
-        if isinstance(value, TracedArray):
+        has_dyn_key = isinstance(key, _TracedInt) or (
+            isinstance(key, tuple) and any(isinstance(p, _TracedInt) for p in key)
+        )
+        if isinstance(value, TracedArray) and not has_dyn_key:
             try:
                 target = self._val[key]
             except Exception:  # noqa: BLE001 - unsupported keys fall through to the patterns below
