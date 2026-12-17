@@ -1,6 +1,8 @@
 """Convergence of counted-loop replay with large lazy array inputs (#547)."""
 from __future__ import annotations
 
+import gc
+import sys
 import warnings
 
 import numpy as np
@@ -118,7 +120,7 @@ def test_replay_rejects_pending_lazy_array_and_falls_back_exact() -> None:
             finally:
                 replay.disable()
         assert st["hits"] == 0
-        assert abs(got - expected) <= 1e-12
+        assert _same_bits(got, expected)
     finally:
         fuse.disable(keep_pool=True)
         replay.disable()
@@ -146,6 +148,35 @@ def test_make_decision_large_replays_through_lazy_input() -> None:
                 replay.disable()
         assert st["hits"] >= 1 and st["tapes_compiled"] == 1
         assert _same_bits(tuple(got), expected)
+    finally:
+        fuse.disable(keep_pool=True)
+        replay.disable()
+
+
+def test_lazy_leaf_replay_does_not_retain_input_references() -> None:
+    """Compiled lazy-leaf tapes release extracted input array references after each call."""
+    n = 40_000
+    x = np.linspace(0.1, 2.0, n)
+    base_rc = sys.getrefcount(x)
+    lazy_np = get_lazy()
+    fuse.enable(install=False)
+    try:
+        with hotkernels.enabled():
+            lazy_x = lazy_np.asarray(x)
+            out = np.zeros(n)
+            replay.clear()
+            replay.enable()
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    for _ in range(4):
+                        _scaled_loop(lazy_x, out)
+                assert replay.stats()["hits"] >= 1
+                del lazy_x
+                gc.collect()
+                assert sys.getrefcount(x) == base_rc
+            finally:
+                replay.disable()
     finally:
         fuse.disable(keep_pool=True)
         replay.disable()

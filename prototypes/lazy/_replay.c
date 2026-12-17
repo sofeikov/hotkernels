@@ -1970,8 +1970,19 @@ buf_byte_span(const BufSpec *b, const void *data, uintptr_t *lo, uintptr_t *hi)
     *hi = (uintptr_t)((intptr_t)base + max_off + (npy_intp)dtype_itemsize(b->typenum));
 }
 
+static void
+tape_release_lazy_refs(Tape *t)
+{
+    for (int i = 0; i < t->n_inputs; i++) {
+        Py_CLEAR(t->inputs[i].cached_owned);
+        if (t->inputs[i].kind == IN_LAZY_ARRAY) {
+            t->inputs[i].cur_arr = NULL;
+        }
+    }
+}
+
 static int
-tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_globals, PyObject *f_builtins)
+tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_globals, PyObject *f_builtins)
 {
     /* 1. Globals & builtins dict watches.
      * Fast path: 1 integer compare when dict was untouched.
@@ -2042,6 +2053,7 @@ tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_global
             }
             Py_XSETREF(in->cached_owned, arr);
             in->cached_arr = (PyArrayObject *)arr;
+            in->cur_arr = (PyArrayObject *)arr;
             t->live_ptrs[in->buf_id] = ptr;
             break;
         }
@@ -2198,6 +2210,16 @@ tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_global
     return 1;
 }
 
+static int
+tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_globals, PyObject *f_builtins)
+{
+    if (tape_check_guards_inner(t, frame, f_globals, f_builtins)) {
+        return 1;
+    }
+    tape_release_lazy_refs(t);
+    return 0;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Return value materialization                                              */
 /* ------------------------------------------------------------------------- */
@@ -2321,6 +2343,7 @@ tape_discard_outputs(Tape *t)
         Py_CLEAR(t->out_arrs[i]);
     }
     tape_free_shadows(t);
+    tape_release_lazy_refs(t);
 }
 
 static int
@@ -3033,6 +3056,7 @@ tape_execute(Tape *t, PyObject **out_result)
     for (int i = 0; i < t->n_bufs; i++) {
         Py_CLEAR(t->out_arrs[i]);
     }
+    tape_release_lazy_refs(t);
     *out_result = ret;
     return 1;
 
