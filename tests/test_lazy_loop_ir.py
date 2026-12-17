@@ -218,3 +218,89 @@ def test_uncapturable_loop_falls_back_safely() -> None:
         _assert_same(got, ref, "break loop")
     finally:
         replay.disable()
+
+
+def test_loop_index_equality_branch_not_silently_dropped() -> None:
+    """An equality check on the induction variable aborts loop capture rather than dropping the branch."""
+    def f(a: np.ndarray) -> np.ndarray:
+        out = np.empty_like(a)
+        for i in range(10):
+            if i == 5:
+                out[i] = 999.0
+            else:
+                out[i] = a[i] + 1.0
+        return out
+
+    x = np.arange(10, dtype=np.float64)
+    ref = f(x)
+    replay.enable(warmup=1)
+    try:
+        for _ in range(4):
+            _assert_same(f(x), ref, "eq branch")
+    finally:
+        replay.disable()
+
+
+def test_loop_index_floordiv_not_silently_frozen() -> None:
+    """Integer floor-division on the induction variable cannot fold as affine and stays exact."""
+    def f(a: np.ndarray) -> np.ndarray:
+        out = np.empty_like(a)
+        for i in range(10):
+            out[i] = a[i // 2]
+        return out
+
+    x = np.arange(10, dtype=np.float64)
+    ref = f(x)
+    replay.enable(warmup=1)
+    try:
+        for _ in range(4):
+            _assert_same(f(x), ref, "floordiv index")
+    finally:
+        replay.disable()
+
+
+def test_scalar_carried_noncommutative_sub_and_div_trace_and_replay() -> None:
+    """Carried scalar subtraction and division match NumPy on both the trace call and replay hits."""
+    def sub_loop(a: np.ndarray) -> float:
+        s = 100.0
+        for i in range(6):
+            s = s - a[i]
+        return float(s)
+
+    def div_loop(a: np.ndarray) -> float:
+        s = 100.0
+        for i in range(6):
+            s = s / a[i]
+        return float(s)
+
+    x = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float64)
+    for fn in (sub_loop, div_loop):
+        ref = fn(x)
+        replay.clear()
+        replay.enable(warmup=1)
+        try:
+            for call_idx in range(4):
+                _assert_same(fn(x), ref, f"{fn.__name__} call {call_idx}")
+        finally:
+            replay.disable()
+
+
+def test_overlapping_view_copy_falls_back_exact() -> None:
+    """Overlapping slice writes on the same root buffer fall back cleanly without corruption."""
+    def shift_2d(a: np.ndarray) -> np.ndarray:
+        a[1:, :] = a[:-1, :]
+        return a
+
+    def shift_1d(a: np.ndarray) -> np.ndarray:
+        a[1:] = a[:-1]
+        return a
+
+    ref_2d = shift_2d(np.arange(16, dtype=np.float64).reshape(4, 4).copy())
+    ref_1d = shift_1d(np.arange(8, dtype=np.float64))
+    replay.enable(warmup=1)
+    try:
+        for _ in range(4):
+            _assert_same(shift_2d(np.arange(16, dtype=np.float64).reshape(4, 4).copy()), ref_2d, "2d")
+            _assert_same(shift_1d(np.arange(8, dtype=np.float64)), ref_1d, "1d")
+    finally:
+        replay.disable()

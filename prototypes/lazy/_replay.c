@@ -1450,12 +1450,11 @@ exec_copy_view(const BufSpec *src, BufSpec *dst)
     npy_intp es = (npy_intp)dtype_itemsize(dst->typenum);
     int nd = dst->ndim;
     if (nd == 0) {
-        memcpy(dst->base_ptr, src->base_ptr, (size_t)es);
+        memmove(dst->base_ptr, src->base_ptr, (size_t)es);
         return;
     }
-    if (src->nelems != dst->nelems) return;
-    npy_intp *st = (npy_intp *)calloc((size_t)nd, sizeof(npy_intp));
-    if (st == NULL) return;
+    if (src->nelems != dst->nelems || nd > MAX_DIMS) return;
+    npy_intp st[MAX_DIMS] = {0};
     aligned_strides(src, dst, st);
     npy_intp inner = dst->dims[nd - 1];
     npy_intp dst_inner = dst->strides[nd - 1];
@@ -1473,14 +1472,13 @@ exec_copy_view(const BufSpec *src, BufSpec *dst)
             doff += coord * dst->strides[d];
         }
         if (dst_inner == es && src_inner == es) {
-            memcpy(dp + doff, sp + soff, (size_t)inner * (size_t)es);
+            memmove(dp + doff, sp + soff, (size_t)inner * (size_t)es);
         } else {
             for (npy_intp j = 0; j < inner; j++) {
-                memcpy(dp + doff + j * dst_inner, sp + soff + j * src_inner, (size_t)es);
+                memmove(dp + doff + j * dst_inner, sp + soff + j * src_inner, (size_t)es);
             }
         }
     }
-    free(st);
 }
 
 static void

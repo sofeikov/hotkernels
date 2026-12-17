@@ -1180,19 +1180,38 @@ class _TracedInt(int):
         return _TracedInt(plain if plain is not None else self._concrete() + const,
                           self._tracer, np_scalar=self._np_scalar, const=const, terms=terms)
 
+    def _bin_arith(self, other: Any, fn: Any, op_name: str, swap: bool = False) -> Any:
+        """Evaluate an unsupported arithmetic/bitwise op in plain mode or fail loop capture."""
+        plain = self._plain_or_raise()
+        if plain is not None:
+            rhs = other._concrete() if isinstance(other, _TracedInt) else other
+            return fn(rhs, plain) if swap else fn(plain, rhs)
+        self._capture_fail(f"{op_name} on loop index unsupported")
+        return NotImplemented
+
+    def _unary_op(self, fn: Any, op_name: str) -> Any:
+        """Evaluate an unsupported unary op in plain mode or fail loop capture."""
+        plain = self._plain_or_raise()
+        if plain is not None:
+            return fn(plain)
+        self._capture_fail(f"{op_name} on loop index unsupported")
+        return NotImplemented
+
     def __add__(self, other: Any) -> Any:
         """Add an integer constant to the affine index expression."""
         if isinstance(other, _TracedInt):
             if self._tracer.current_mode() == "plain":
                 return self._concrete() + other._concrete()
             self._capture_fail("sum of two dynamic loop indices unsupported")
-        if isinstance(other, int):
+        if isinstance(other, int) and not isinstance(other, bool):
             plain = self._plain_or_raise()
             if plain is not None:
                 return plain + other
             c = self._const + int(other)
             return _TracedInt(self._concrete() + int(other), self._tracer, np_scalar=self._np_scalar,
                               const=c, terms=self._terms)
+        if isinstance(other, (bool, float, complex, np.generic)):
+            return self._bin_arith(other, operator.add, "addition")
         return NotImplemented
 
     def __radd__(self, other: Any) -> Any:
@@ -1205,23 +1224,27 @@ class _TracedInt(int):
             if self._tracer.current_mode() == "plain":
                 return self._concrete() - other._concrete()
             self._capture_fail("difference of two dynamic loop indices unsupported")
-        if isinstance(other, int):
+        if isinstance(other, int) and not isinstance(other, bool):
             plain = self._plain_or_raise()
             if plain is not None:
                 return plain - other
             return _TracedInt(self._concrete() - int(other), self._tracer, np_scalar=self._np_scalar,
                               const=self._const - int(other), terms=self._terms)
+        if isinstance(other, (bool, float, complex, np.generic)):
+            return self._bin_arith(other, operator.sub, "subtraction")
         return NotImplemented
 
     def __rsub__(self, other: Any) -> Any:
         """Subtract the affine expression from an integer constant."""
-        if isinstance(other, int):
+        if isinstance(other, int) and not isinstance(other, bool):
             plain = self._plain_or_raise()
             if plain is not None:
                 return other - plain
             neg_terms = tuple((slot, -coeff) for slot, coeff in self._terms)
             return _TracedInt(int(other) - self._concrete(), self._tracer, np_scalar=self._np_scalar,
                               const=int(other) - self._const, terms=neg_terms)
+        if isinstance(other, (bool, float, complex, np.generic)):
+            return self._bin_arith(other, operator.sub, "subtraction", swap=True)
         return NotImplemented
 
     def __mul__(self, other: Any) -> Any:
@@ -1230,7 +1253,7 @@ class _TracedInt(int):
             if self._tracer.current_mode() == "plain":
                 return self._concrete() * other._concrete()
             self._capture_fail("product of two dynamic loop indices unsupported")
-        if isinstance(other, int):
+        if isinstance(other, int) and not isinstance(other, bool):
             plain = self._plain_or_raise()
             if plain is not None:
                 return plain * other
@@ -1238,6 +1261,8 @@ class _TracedInt(int):
             terms = tuple((slot, coeff * k) for slot, coeff in self._terms)
             return _TracedInt(self._concrete() * k, self._tracer, np_scalar=False,
                               const=self._const * k, terms=terms)
+        if isinstance(other, (bool, float, complex, np.generic)):
+            return self._bin_arith(other, operator.mul, "multiplication")
         return NotImplemented
 
     def __rmul__(self, other: Any) -> Any:
@@ -1251,6 +1276,130 @@ class _TracedInt(int):
             return -plain
         return _TracedInt(-self._concrete(), self._tracer, np_scalar=False,
                           const=-self._const, terms=tuple((s, -c) for s, c in self._terms))
+
+    def __pos__(self) -> Any:
+        """Unary plus on the affine index expression."""
+        plain = self._plain_or_raise()
+        if plain is not None:
+            return +plain
+        return self
+
+    def __abs__(self) -> Any:
+        """Absolute value (concrete in plain mode, rejects loop capture)."""
+        return self._unary_op(abs, "abs()")
+
+    def __invert__(self) -> Any:
+        """Bitwise inversion (concrete in plain mode, rejects loop capture)."""
+        return self._unary_op(operator.invert, "~")
+
+    def __float__(self) -> float:
+        """Float conversion (concrete in plain mode, rejects loop capture)."""
+        return self._unary_op(float, "float()")
+
+    def __trunc__(self) -> int:
+        """Truncation (concrete in plain mode, rejects loop capture)."""
+        return self._unary_op(int.__trunc__, "trunc()")
+
+    def __floor__(self) -> int:
+        """Floor (concrete in plain mode, rejects loop capture)."""
+        return self._unary_op(int.__floor__, "floor()")
+
+    def __ceil__(self) -> int:
+        """Ceiling (concrete in plain mode, rejects loop capture)."""
+        return self._unary_op(int.__ceil__, "ceil()")
+
+    def __round__(self, ndigits: int | None = None) -> Any:
+        """Rounding (concrete in plain mode, rejects loop capture)."""
+        plain = self._plain_or_raise()
+        if plain is not None:
+            return round(plain) if ndigits is None else round(plain, ndigits)
+        self._capture_fail("round() on loop index unsupported")
+        return 0
+
+    def __floordiv__(self, other: Any) -> Any:
+        """Floor division (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.floordiv, "//")
+
+    def __rfloordiv__(self, other: Any) -> Any:
+        """Reflected floor division (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.floordiv, "//", swap=True)
+
+    def __truediv__(self, other: Any) -> Any:
+        """True division (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.truediv, "/")
+
+    def __rtruediv__(self, other: Any) -> Any:
+        """Reflected true division (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.truediv, "/", swap=True)
+
+    def __mod__(self, other: Any) -> Any:
+        """Modulo (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.mod, "%")
+
+    def __rmod__(self, other: Any) -> Any:
+        """Reflected modulo (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.mod, "%", swap=True)
+
+    def __divmod__(self, other: Any) -> Any:
+        """Divmod (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, divmod, "divmod()")
+
+    def __rdivmod__(self, other: Any) -> Any:
+        """Reflected divmod (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, divmod, "divmod()", swap=True)
+
+    def __pow__(self, other: Any, mod: Any = None) -> Any:
+        """Power (concrete in plain mode, rejects loop capture)."""
+        if mod is not None:
+            plain = self._plain_or_raise()
+            if plain is not None:
+                return pow(plain, other._concrete() if isinstance(other, _TracedInt) else other, mod)
+            self._capture_fail("pow() on loop index unsupported")
+        return self._bin_arith(other, operator.pow, "**")
+
+    def __rpow__(self, other: Any) -> Any:
+        """Reflected power (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.pow, "**", swap=True)
+
+    def __and__(self, other: Any) -> Any:
+        """Bitwise AND (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.and_, "&")
+
+    def __rand__(self, other: Any) -> Any:
+        """Reflected bitwise AND (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.and_, "&", swap=True)
+
+    def __or__(self, other: Any) -> Any:
+        """Bitwise OR (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.or_, "|")
+
+    def __ror__(self, other: Any) -> Any:
+        """Reflected bitwise OR (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.or_, "|", swap=True)
+
+    def __xor__(self, other: Any) -> Any:
+        """Bitwise XOR (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.xor, "^")
+
+    def __rxor__(self, other: Any) -> Any:
+        """Reflected bitwise XOR (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.xor, "^", swap=True)
+
+    def __lshift__(self, other: Any) -> Any:
+        """Bitwise left shift (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.lshift, "<<")
+
+    def __rlshift__(self, other: Any) -> Any:
+        """Reflected bitwise left shift (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.lshift, "<<", swap=True)
+
+    def __rshift__(self, other: Any) -> Any:
+        """Bitwise right shift (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.rshift, ">>")
+
+    def __rrshift__(self, other: Any) -> Any:
+        """Reflected bitwise right shift (concrete in plain mode, rejects loop capture)."""
+        return self._bin_arith(other, operator.rshift, ">>", swap=True)
 
     def __index__(self) -> int:
         """Use concrete value in plain mode; reject Python container/control indexing while capturing."""
@@ -1306,15 +1455,15 @@ class _TracedInt(int):
         return self._ordered(other, operator.ge)
 
     def __eq__(self, other: Any) -> bool:
-        """Compare identity/concrete equality; support tracing internals."""
+        """Compare identity in plain mode; reject equality comparisons on dynamic indices."""
         if self is other:
             return True
         plain = self._plain_or_raise()
         if plain is not None:
             return plain == (other._concrete() if isinstance(other, _TracedInt) else other)
-        if isinstance(other, _TracedInt):
-            return self._concrete() == other._concrete() and self._const == other._const and self._terms == other._terms
-        return int.__eq__(self, other)
+        if isinstance(other, (_TracedInt, int, float, complex, bool, np.generic)):
+            self._capture_fail("equality comparison on loop index")
+        return False
 
     def __ne__(self, other: Any) -> bool:
         """Negation of equality."""
@@ -1744,7 +1893,7 @@ class _TracedScalar:
         }
         ufunc = ufunc_map[subop]
         if self._tracer.current_mode() == "plain":
-            left, right = _unwrap_plain(other), self._val
+            left, right = self._val, _unwrap_plain(other)
             if reverse:
                 left, right = right, left
             return py_op(left, right)
@@ -2989,12 +3138,19 @@ class TracedArray:
         has_dyn_key = isinstance(key, _TracedInt) or (
             isinstance(key, tuple) and any(isinstance(p, _TracedInt) for p in key)
         )
-        if isinstance(value, TracedArray) and not has_dyn_key:
+        if isinstance(value, TracedArray):
             try:
                 target = self._val[_unwrap_plain(key)]
             except Exception:  # noqa: BLE001 - unsupported keys fall through to the patterns below
                 target = None
-            if (isinstance(target, np.ndarray)
+            val_buf = self._tracer.bufs[value._buf_id]
+            is_inplace_writeback = (
+                (not has_dyn_key and not val_buf.dyn_terms)
+                or (has_dyn_key and bool(val_buf.dyn_terms)
+                    and val_buf.parent == self._buf_id and val_buf.mutated)
+            )
+            if (is_inplace_writeback
+                    and isinstance(target, np.ndarray)
                     and target.dtype == value._val.dtype
                     and target.shape == value._val.shape
                     and target.strides == value._val.strides
@@ -3006,6 +3162,11 @@ class TracedArray:
                 if (isinstance(target_ta, TracedArray) and target_ta._view
                         and target_ta._val.dtype == value._val.dtype
                         and target_ta._val.shape == value._val.shape):
+                    t_buf = self._tracer.bufs[target_ta._buf_id]
+                    if self._tracer.root_buf(target_ta._buf_id) == self._tracer.root_buf(value._buf_id):
+                        if (t_buf.dyn_terms or val_buf.dyn_terms
+                                or np.shares_memory(target_ta._val, value._val)):
+                            raise _TraceAbort("overlapping view copy unsupported")
                     self._tracer.check_writable(target_ta._buf_id)
                     target_ta._val[...] = value._val
                     self._tracer.emit({
