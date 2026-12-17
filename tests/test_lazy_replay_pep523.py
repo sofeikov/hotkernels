@@ -828,3 +828,24 @@ def test_attention_and_make_decision_corpus_small_bit_exact() -> None:
         _assert_bit_exact(got, ref)
         assert st["hits"] > 0, f"{name} had zero replay hits: {st}"
         assert st["tapes_compiled"] > 0
+
+
+def test_noncontiguous_input_all_element_reduction() -> None:
+    """All-element reductions on non-contiguous input views fall back or handle strides bit-exactly."""
+    view = np.arange(20, dtype=np.float64)[::2]
+
+    def sum_all(x: np.ndarray) -> np.float64:
+        return x.sum()
+
+    def mean_all(x: np.ndarray) -> np.float64:
+        return x.mean()
+
+    for fn in (sum_all, mean_all):
+        ref = fn(view)
+        replay.clear()
+        replay.enable(warmup=1)
+        try:
+            for _ in range(3):
+                _assert_bit_exact(fn(view), ref)
+        finally:
+            replay.disable()
