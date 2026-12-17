@@ -1329,8 +1329,8 @@ class TracedArray:
         if self._val.dtype not in (np.float32, np.float64):
             raise _TraceAbort(f"reduction unsupported for dtype {self._val.dtype}")
         if axis is None:
-            if self._view and not self._val.flags.c_contiguous:
-                raise _TraceAbort("all-element reduction on non-contiguous view unsupported")
+            if not self._val.flags.c_contiguous:
+                raise _TraceAbort("all-element reduction on non-contiguous input unsupported")
             flat = self._val.ravel()
             rowlen = flat.size
             func = {

@@ -1239,8 +1239,8 @@ exec_unary_gen(BufSpec *in, BufSpec *out, PyUFuncGenericFunction fn, void *data,
         fn(args, dims, steps, data);
         return;
     }
-    npy_intp *ist = (npy_intp *)calloc((size_t)nd, sizeof(npy_intp));
-    if (ist == NULL) return;
+    if (nd > MAX_DIMS) return;
+    npy_intp ist[MAX_DIMS] = {0};
     aligned_strides(in, out, ist);
     npy_intp inner = out->dims[nd - 1];
     npy_intp out_inner = out->strides[nd - 1];
@@ -1261,7 +1261,6 @@ exec_unary_gen(BufSpec *in, BufSpec *out, PyUFuncGenericFunction fn, void *data,
         npy_intp steps[2] = {in_inner, out_inner};
         fn(args, dims, steps, data);
     }
-    free(ist);
 }
 
 static void
@@ -1303,9 +1302,9 @@ exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out,
         fn(args, dims, steps, data);
         return;
     }
-    npy_intp *st0 = (npy_intp *)calloc((size_t)nd, sizeof(npy_intp));
-    npy_intp *st1 = (npy_intp *)calloc((size_t)nd, sizeof(npy_intp));
-    if (st0 == NULL || st1 == NULL) { free(st0); free(st1); return; }
+    if (nd > MAX_DIMS) return;
+    npy_intp st0[MAX_DIMS] = {0};
+    npy_intp st1[MAX_DIMS] = {0};
     if (scalar0) {
         for (int d = 0; d < nd; d++) st0[d] = 0;
     } else {
@@ -1337,8 +1336,6 @@ exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out,
         npy_intp steps[3] = {a_inner, b_inner, out_inner};
         fn(args, dims, steps, data);
     }
-    free(st0);
-    free(st1);
 }
 
 static void
@@ -1497,22 +1494,23 @@ exec_matmul_gen(BufSpec *a, BufSpec *b, BufSpec *c, PyUFuncGenericFunction fn, v
     }
 }
 
-static void
+static int
 exec_reduce_last(BufSpec *in, BufSpec *out, int subop, int typenum, npy_intp rowlen)
 {
     if (rowlen <= 0) rowlen = in->nelems;
+    if (in->nelems <= 0 || rowlen <= 0) return 0;
     npy_intp nrows = in->nelems / rowlen;
     npy_intp es = (npy_intp)dtype_itemsize(typenum);
     const char *base = (const char *)in->base_ptr;
     char *dst = (char *)out->base_ptr;
     int nd = in->ndim;
-    int flat_all = (rowlen == in->nelems);
+    int flat_all = (rowlen == in->nelems && buf_is_c_contiguous(in));
     int inner_contig = (nd > 0 && in->strides[nd - 1] == es && in->dims[nd - 1] == rowlen);
     char *tmp = NULL;
     int need_tmp = (!flat_all && !inner_contig && nd > 0);
     if (need_tmp) {
         tmp = (char *)malloc((size_t)rowlen * (size_t)es);
-        if (tmp == NULL) return;
+        if (tmp == NULL) return 0;
     }
     for (npy_intp r = 0; r < nrows; r++) {
         const char *row = NULL;
@@ -1604,12 +1602,14 @@ exec_reduce_last(BufSpec *in, BufSpec *out, int subop, int typenum, npy_intp row
         }
     }
     free(tmp);
+    return 1;
 }
 
-static void
+static int
 exec_argmin_last(BufSpec *in, npy_intp *dyn_ints, int dyn_idx, int subop, int typenum)
 {
     npy_intp n = in->nelems;
+    if (n <= 0) return 0;
     npy_intp best = 0;
     if (typenum == NPY_FLOAT) {
         const float *src = (const float *)in->base_ptr;
@@ -1638,6 +1638,7 @@ exec_argmin_last(BufSpec *in, npy_intp *dyn_ints, int dyn_idx, int subop, int ty
     }
 done:
     dyn_ints[dyn_idx] = best;
+    return 1;
 }
 
 /* Branchless NEON/SIMD-friendly helpers (compiled with -ffp-contract=off).
@@ -2463,13 +2464,17 @@ tape_execute(Tape *t, PyObject **out_result)
             break;
         }
         case OP_REDUCE_LAST: {
-            exec_reduce_last(&t->bufs[op->in_bufs[0]], &t->bufs[op->out_buf],
-                             op->subop, op->in_typenums[0], op->n);
+            if (!exec_reduce_last(&t->bufs[op->in_bufs[0]], &t->bufs[op->out_buf],
+                                  op->subop, op->in_typenums[0], op->n)) {
+                goto runtime_fallback;
+            }
             break;
         }
         case OP_ARGMIN_LAST: {
-            exec_argmin_last(&t->bufs[op->in_bufs[0]], dyn, op->dyn_idx,
-                             op->subop, op->in_typenums[0]);
+            if (!exec_argmin_last(&t->bufs[op->in_bufs[0]], dyn, op->dyn_idx,
+                                  op->subop, op->in_typenums[0])) {
+                goto runtime_fallback;
+            }
             break;
         }
         case OP_COPY_STRIDED: {
@@ -2958,8 +2963,8 @@ py_register_tape(PyObject *self, PyObject *args)
     t->n_dyn_ints = (int)PyLong_AsLong(PyDict_GetItemString(spec, "n_dyn_ints"));
     if (t->n_scalars > 0) {
         t->scalars = (ScalarVal *)calloc((size_t)t->n_scalars, sizeof(ScalarVal));
-        for (int si = 0; si < t->n_scalars; si++) scalar_set_double(&t->scalars[si], 0.0);
         if (t->scalars == NULL) goto oom;
+        for (int si = 0; si < t->n_scalars; si++) scalar_set_double(&t->scalars[si], 0.0);
     }
     if (t->n_dyn_ints > 0) {
         t->dyn_ints = (npy_intp *)calloc((size_t)t->n_dyn_ints, sizeof(npy_intp));
