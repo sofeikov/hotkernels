@@ -777,11 +777,11 @@ frame_clear_and_pop_fast(PyThreadState *tstate, struct _PyInterpreterFrame *fram
     int stacktop = frame->stacktop;
     frame->stacktop = 0;
     for (int i = 0; i < stacktop; i++) {
-        Py_XDECREF(frame->localsplus[i]);
+        Py_CLEAR(frame->localsplus[i]);
     }
     Py_CLEAR(frame->f_locals);
-    Py_XDECREF(frame->f_funcobj);
-    Py_XDECREF(frame->f_executable);
+    Py_CLEAR(frame->f_funcobj);
+    Py_CLEAR(frame->f_executable);
 #else
     int n = frame->f_code->co_nlocalsplus;
     for (int i = 0; i < n; i++) {
@@ -1159,7 +1159,7 @@ tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_global
     }
 
     /* Track which IN_DICT_FAST headers matched on fast path. */
-    int dict_fast_ok[MAX_ARGS];
+    int dict_fast_ok[MAX_ARGS] = {0};
     for (int i = 0; i < t->n_inputs; i++) {
         const InputSpec *in = &t->inputs[i];
         switch (in->kind) {
