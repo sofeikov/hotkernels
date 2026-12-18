@@ -14,13 +14,17 @@ It needs clang and NumPy's headers.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import logging
+import os
 import platform
 import shutil
 import subprocess
 import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 import numpy
 import typer
@@ -43,6 +47,8 @@ SOURCE, MODULE = LAYER / "_fused.c", "_fused"
 BUILD = LAYER / "build"
 # The table `_fused.c` includes, and the template it is written from.
 TABLE, TABLE_TEMPLATE = "_fused_kernels.h", "fused_kernels.h.j2"
+# Advisory lock file held while rendering the table, compiling objects, and linking `_fused`.
+LOCK_FILE = ".build.lock"
 # Where the layer keeps its templates.
 TEMPLATES = LAYER / "templates"
 # Flags for the module: optimised, position-independent, a shared library, with the warnings on.
@@ -140,6 +146,22 @@ def _is_fresh(built: Path, sources: list[Path]) -> bool:
     return built.exists() and all(built.stat().st_mtime >= source.stat().st_mtime for source in sources)
 
 
+@contextlib.contextmanager
+def _build_lock() -> Iterator[None]:
+    """Serialize builds across processes using an exclusive advisory file lock.
+
+    Yields:
+        Control to the caller while holding the lock on `BUILD / LOCK_FILE`.
+    """
+    BUILD.mkdir(exist_ok=True)
+    with (BUILD / LOCK_FILE).open("a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def build(force: bool = False) -> Path:
     """Build the module if it is not built, or is older than a source.
 
@@ -165,19 +187,31 @@ def build(force: bool = False) -> Path:
         return built
     if shutil.which(CC) is None:
         raise NoCompiler(f"{CC} is not installed")
-    BUILD.mkdir(exist_ok=True)
-    environment = Environment(loader=FileSystemLoader(TEMPLATES), undefined=StrictUndefined, trim_blocks=True,
-                              lstrip_blocks=True)
-    (BUILD / TABLE).write_text(environment.get_template(TABLE_TEMPLATE).render(kernels=fused))
-    objects = []
-    for kernel in fused:
-        compiled = BUILD / f"{kernel.name}.o"
-        flags = [] if kernel.source.suffix == ".s" else [*C_FLAGS, *(part for header in NAIVE_HEADERS for part in ("-include", header))]
-        subprocess.run([CC, "-c", *flags, str(kernel.source), "-o", str(compiled)], check=True, capture_output=True, text=True)
-        objects.append(str(compiled))
-    flags = [*FLAGS, *(MACOS_FLAGS if platform.system() == "Darwin" else ())]
-    includes = [f"-I{sysconfig.get_paths()['include']}", f"-I{numpy.get_include()}", f"-I{BUILD}"]
-    subprocess.run([CC, *flags, *includes, str(SOURCE), *objects, "-o", str(built)], check=True, capture_output=True, text=True)
+    with _build_lock():
+        # Another process may have finished building while we waited for the lock.
+        if not force and _is_fresh(built, sources):
+            return built
+        environment = Environment(loader=FileSystemLoader(TEMPLATES), undefined=StrictUndefined, trim_blocks=True,
+                                  lstrip_blocks=True)
+        (BUILD / TABLE).write_text(environment.get_template(TABLE_TEMPLATE).render(kernels=fused))
+        objects = []
+        for kernel in fused:
+            compiled = BUILD / f"{kernel.name}.o"
+            flags = [] if kernel.source.suffix == ".s" else [*C_FLAGS, *(part for header in NAIVE_HEADERS for part in ("-include", header))]
+            subprocess.run([CC, "-c", *flags, str(kernel.source), "-o", str(compiled)], check=True, capture_output=True, text=True)
+            objects.append(str(compiled))
+        flags = [*FLAGS, *(MACOS_FLAGS if platform.system() == "Darwin" else ())]
+        includes = [f"-I{sysconfig.get_paths()['include']}", f"-I{numpy.get_include()}", f"-I{BUILD}"]
+        # Link to a per-process path and rename atomically so parallel readers
+        # cannot observe a half-written shared library.
+        staged = built.with_name(f".{built.name}.{os.getpid()}.tmp")
+        command = [CC, *flags, *includes, str(SOURCE), *objects, "-o", str(staged)]
+        try:
+            subprocess.run(command, check=True, capture_output=True, text=True)
+            os.replace(staged, built)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
     return built
 
 
