@@ -291,7 +291,6 @@ def _rewrite_scalar_ids(ops: list[dict[str, Any]], mapping: dict[int, int]) -> N
         _replay.OP_UFUNC_SCALAR_GEN, _replay.OP_SCALAR_UNARY, _replay.OP_SCALAR_BINARY,
         _replay.OP_BUF_TO_SCALAR, _replay.OP_GET_DYN_IDX_SCALAR, _replay.OP_GET_DYN_ELEM,
         _replay.OP_FUSED_REDUCE, _replay.OP_SUM_ALL, _replay.OP_MEAN_ALL,
-        _replay.OP_REDUCE_LAST,
     }
     for op in ops:
         if "_loop_role" in op:
@@ -694,6 +693,7 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
         _replay.OP_UFUNC_TERNARY_GEN,
         _replay.OP_GATHER_2D,
         _replay.OP_SCATTER_AXIS,
+        _replay.OP_REDUCE_GEN,
     ):
         reads.extend(b for b in op.get("in_bufs", ()) if b >= 0)
     elif oc in (
@@ -717,6 +717,8 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
         _replay.OP_MATMUL_GEN,
         _replay.OP_REDUCE_LAST,
         _replay.OP_ARGMIN_LAST,
+        _replay.OP_ARGMIN_GEN,
+        _replay.OP_CHECK_COUNT,
         _replay.OP_COPY_STRIDED,
         _replay.OP_COPY_VIEW,
         _replay.OP_CAST_GEN,
@@ -743,6 +745,7 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
         _replay.OP_BUF_TO_SCALAR,
         _replay.OP_ARGMIN_LAST,
         _replay.OP_UFUNC_SCALAR_GEN,
+        _replay.OP_CHECK_COUNT,
     )
     if oc in scalar_out_ops:
         return reads, None

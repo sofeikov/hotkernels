@@ -1038,6 +1038,23 @@ replay_py_register_tape(PyObject *self, PyObject *args)
             if (idx < 0) goto fail;
             op->ufunc = (PyUFuncObject *)Py_NewRef(uobj);
             op->ufunc_type_idx = idx;
+        } else if (op->opcode == OP_REDUCE_GEN) {
+            if (op->in_bufs[0] < 0 || op->in_bufs[0] >= t->n_bufs) goto fail;
+            if (op->in_bufs[1] < -1 || op->in_bufs[1] >= t->n_bufs) goto fail;
+            if (op->out_buf < 0 || op->out_buf >= t->n_bufs) goto fail;
+            PyObject *uobj = PyDict_GetItemString(o, "ufunc");
+            if (uobj == NULL || !PyObject_TypeCheck(uobj, &PyUFunc_Type)) goto fail;
+            PyUFuncObject *u = (PyUFuncObject *)uobj;
+            int r_in[2] = {op->out_typenum, op->out_typenum};
+            int idx = replay_find_ufunc_typed_loop(u, r_in, op->out_typenum, 2);
+            if (idx < 0) goto fail;
+            op->ufunc = (PyUFuncObject *)Py_NewRef(uobj);
+            op->ufunc_type_idx = idx;
+        } else if (op->opcode == OP_ARGMIN_GEN) {
+            if (op->in_bufs[0] < 0 || op->in_bufs[0] >= t->n_bufs) goto fail;
+            if (op->out_buf < 0 || op->out_buf >= t->n_bufs) goto fail;
+        } else if (op->opcode == OP_CHECK_COUNT) {
+            if (op->in_bufs[0] < 0 || op->in_bufs[0] >= t->n_bufs) goto fail;
         } else if (op->opcode == OP_FUSED_ELEM || op->opcode == OP_FUSED_REDUCE) {
             PyObject *cap = PyDict_GetItemString(o, "fused_cap");
             if (cap == NULL || !PyCapsule_IsValid(cap, "hotkernels_fused_fn")) goto fail;

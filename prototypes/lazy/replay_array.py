@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import operator
 import types
+import warnings
 from typing import Any
 
 import numpy as np
@@ -31,6 +32,188 @@ from .replay_ir import (
     _ufunc_loop_index,
 )
 from .replay_tracer import _TracedArange, _TracedInt, _Tracer, _concrete_int, _unwrap_plain
+
+# Sentinel distinguishing omitted reduction keyword arguments from explicit None/False.
+_NO_VALUE = object()
+
+# Reduction subop -> (NumPy function, binary combine ufunc) for OP_REDUCE_GEN.
+_REDUCE_GEN_SPEC: dict[int, tuple[Any, Any]] = (
+    {
+        _replay.RED_SUM: (np.sum, np.add),
+        _replay.RED_MAX: (np.max, np.maximum),
+        _replay.RED_MIN: (np.min, np.minimum),
+    }
+    if _replay is not None
+    else {}
+)
+
+
+def _normalize_reduce_axes(ndim: int, axis: Any) -> tuple[int, ...]:
+    """Normalize a NumPy reduction `axis` argument into unique non-negative axes.
+
+    Args:
+        ndim: Input array rank.
+        axis: `None`, an integer axis, or a tuple of integer axes.
+
+    Returns:
+        Tuple of unique normalized axes in `[0, ndim)`.
+    """
+    if axis is None:
+        return tuple(range(ndim))
+    if isinstance(axis, (int, np.integer)) and not isinstance(axis, bool):
+        ax = int(axis)
+        if ax < 0:
+            ax += ndim
+        if not (0 <= ax < ndim):
+            raise _TraceAbort(f"reduction axis {axis} out of bounds for ndim {ndim}")
+        return (ax,)
+    if isinstance(axis, tuple):
+        out: list[int] = []
+        seen: set[int] = set()
+        for item in axis:
+            if not isinstance(item, (int, np.integer)) or isinstance(item, bool):
+                raise _TraceAbort("unsupported non-integer axis element")
+            ax = int(item)
+            if ax < 0:
+                ax += ndim
+            if not (0 <= ax < ndim) or ax in seen:
+                raise _TraceAbort(f"invalid or duplicate reduction axis {axis}")
+            seen.add(ax)
+            out.append(ax)
+        return tuple(out)
+    raise _TraceAbort(f"unsupported reduction axis type {type(axis)}")
+
+
+def _wrap_where_mask(
+    tracer: _Tracer,
+    where: Any,
+    target_shape: tuple[int, ...],
+) -> tuple[TracedArray | None, bool]:
+    """Validate and wrap a reduction `where` mask into a `TracedArray` or constant flag.
+
+    Args:
+        tracer: Active trace recorder.
+        where: `True`, `False`, a bool `TracedArray`/`_TracedMask`, or a bool `np.ndarray`.
+        target_shape: Shape of the input array being reduced.
+
+    Returns:
+        Pair `(where_ta, where_false)` where `where_false=True` means `where is False`.
+    """
+    if where is True:
+        return None, False
+    if where is False:
+        return None, True
+    if isinstance(where, _TracedMask):
+        where = where._materialize()
+    if isinstance(where, TracedArray):
+        w_ta = where._as_view()
+    elif isinstance(where, np.ndarray):
+        if where.dtype != np.dtype(np.bool_):
+            raise _TraceAbort("reduction where mask must have bool dtype")
+        w_arr = np.ascontiguousarray(where)
+        w_buf = tracer.new_buf(_replay.BUF_SCRATCH, w_arr)
+        tracer.emit({
+            "opcode": _replay.OP_CONST_BYTES,
+            "out": w_buf,
+            "data": w_arr.tobytes(),
+        })
+        w_ta = TracedArray(w_arr, tracer, w_buf)
+    else:
+        raise _TraceAbort(f"unsupported reduction where argument {type(where)}")
+    if w_ta._val.dtype != np.dtype(np.bool_):
+        raise _TraceAbort("reduction where mask must have bool dtype")
+    if w_ta._val.ndim > MAX_DIMS:
+        raise _TraceAbort("reduction where mask exceeds MAX_DIMS")
+    try:
+        bshape = np.broadcast_shapes(target_shape, w_ta._val.shape)
+    except ValueError:
+        raise _TraceAbort("reduction where mask not broadcastable") from None
+    if bshape != target_shape:
+        raise _TraceAbort("reduction where mask expands input shape")
+    return w_ta, False
+
+
+def _default_sum_dtype(in_dtype: np.dtype) -> np.dtype:
+    """Return NumPy's default accumulator dtype for `np.sum`."""
+    if in_dtype in (np.dtype(np.bool_), np.dtype(np.int8), np.dtype(np.int16), np.dtype(np.int32)):
+        return np.dtype(np.int64)
+    if in_dtype in (np.dtype(np.uint8), np.dtype(np.uint16), np.dtype(np.uint32)):
+        return np.dtype(np.uint64)
+    return in_dtype
+
+
+def _emit_checked_cast_to(
+    tracer: _Tracer,
+    src_ta: TracedArray,
+    dst_dtype: np.dtype,
+    out_ta: TracedArray | None = None,
+) -> TracedArray:
+    """Cast `src_ta` to `dst_dtype` (or into `out_ta`), rejecting complex narrowing."""
+    if np.issubdtype(src_ta._val.dtype, np.complexfloating) and not np.issubdtype(dst_dtype, np.complexfloating):
+        raise _TraceAbort("complex-to-real narrowing emits ComplexWarning")
+    src = src_ta._as_view()
+    src_t = _dtype_to_typenum(src._val.dtype)
+    dst_t = _dtype_to_typenum(dst_dtype)
+    if out_ta is not None:
+        out_ta = out_ta._as_view()
+        if src._buf_id == out_ta._buf_id and src_t == dst_t:
+            return out_ta
+        if src_t == dst_t and src._val.shape == out_ta._val.shape:
+            src = src._materialize_if_overlapping(out_ta, allow_identical_view=True)
+            opcode = _replay.OP_COPY_VIEW if (src._view or out_ta._view or not src._val.flags.c_contiguous or not out_ta._val.flags.c_contiguous) else _replay.OP_COPY
+            op_dict: dict[str, Any] = {
+                "opcode": opcode,
+                "in_bufs": (src._buf_id,),
+                "out": out_ta._buf_id,
+            }
+            if opcode == _replay.OP_COPY:
+                op_dict["n"] = int(out_ta._val.nbytes)
+            tracer.emit(op_dict)
+            return out_ta
+        src = src._materialize_if_overlapping(out_ta, allow_identical_view=False)
+        tracer.emit({
+            "opcode": _replay.OP_CAST_GEN,
+            "in_bufs": (src._buf_id,),
+            "out": out_ta._buf_id,
+            "in_typenums": (src_t,),
+            "out_typenum": dst_t,
+        })
+        return out_ta
+    if src_t == dst_t:
+        return src
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out_val = src._val.astype(dst_dtype, copy=True)
+    if caught:
+        raise _TraceAbort("cast emitted warning")
+    out_val = np.ascontiguousarray(out_val)
+    out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
+    tracer.emit({
+        "opcode": _replay.OP_CAST_GEN,
+        "in_bufs": (src._buf_id,),
+        "out": out_buf,
+        "in_typenums": (src_t,),
+        "out_typenum": dst_t,
+    })
+    return TracedArray(out_val, tracer, out_buf)
+
+
+def _scalar_or_array_return(
+    tracer: _Tracer,
+    res_ta: TracedArray,
+    return_scalar: bool,
+) -> TracedArray | _TracedScalar:
+    """Return `res_ta` directly or wrap a 0-D buffer as `_TracedScalar`."""
+    if not return_scalar:
+        return res_ta
+    sid = tracer.new_scalar()
+    tracer.emit({
+        "opcode": _replay.OP_BUF_TO_SCALAR,
+        "in_bufs": (res_ta._buf_id,),
+        "out": sid,
+    })
+    return _TracedScalar(res_ta._val.dtype.type(res_ta._val.item()), tracer, sid)
+
 
 class _TracedFloat(float):
     """Concrete Python float returned by `float(traced_scalar)`."""
@@ -722,6 +905,11 @@ class TracedArray:
         if self._tracer.current_mode() == "plain":
             return self._val.real
         src = self._as_view()
+        if isinstance(src._val, np.generic) and np.issubdtype(src._val.dtype, np.complexfloating):
+            comp_dt = np.dtype(np.float32 if src._val.dtype == np.dtype(np.complex64) else np.float64)
+            arr_val = np.asarray(src._val.real, dtype=comp_dt)
+            bid = src._tracer.new_view(src._buf_id, np.asarray(src._val), arr_val, 0)
+            return TracedArray(arr_val, src._tracer, bid, view=True)
         return src._typed_view(src._val.real)
 
     @property
@@ -731,6 +919,11 @@ class TracedArray:
             return self._val.imag
         src = self._as_view()
         if np.issubdtype(src._val.dtype, np.complexfloating):
+            if isinstance(src._val, np.generic):
+                comp_dt = np.dtype(np.float32 if src._val.dtype == np.dtype(np.complex64) else np.float64)
+                arr_val = np.asarray(src._val.imag, dtype=comp_dt)
+                bid = src._tracer.new_view(src._buf_id, np.asarray(src._val), arr_val, int(comp_dt.itemsize))
+                return TracedArray(arr_val, src._tracer, bid, view=True)
             return src._typed_view(src._val.imag)
         out_val = np.zeros_like(src._val)
         out_buf = src._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
@@ -1408,6 +1601,599 @@ class TracedArray:
         })
         return TracedArray(out_val, lhs._tracer, out_buf)
 
+    def _reduce_gen(
+        self,
+        subop: int,
+        axis: Any = None,
+        dtype: Any = None,
+        out: Any = None,
+        keepdims: bool = False,
+        initial: Any = _NO_VALUE,
+        where: Any = True,
+        *,
+        keep_array: bool = False,
+    ) -> TracedArray | _TracedScalar:
+        """Emit `OP_REDUCE_GEN` for typed `sum`, `max`, or `min` over arbitrary axes and kwargs.
+
+        Args:
+            subop: `_replay.RED_SUM`, `RED_MAX`, or `RED_MIN`.
+            axis: Reduction axis or tuple of axes (`None` reduces all axes).
+            dtype: Optional accumulator dtype override (`sum` only).
+            out: Optional destination `TracedArray`.
+            keepdims: Whether to keep reduced dimensions of size 1.
+            initial: Optional starting value (`_NO_VALUE` when omitted).
+            where: Boolean mask or scalar bool.
+            keep_array: When True, always return a `TracedArray` even for 0-D results.
+
+        Returns:
+            Destination `out`, a `_TracedScalar` for scalar results, or a `TracedArray`.
+        """
+        if self._tracer.current_mode() == "plain":
+            func, _ = _REDUCE_GEN_SPEC[subop]
+            kw: dict[str, Any] = {"axis": axis, "keepdims": keepdims, "where": _unwrap_plain(where)}
+            if subop == _replay.RED_SUM and dtype is not None:
+                kw["dtype"] = dtype
+            if out is not None:
+                kw["out"] = _unwrap_plain(out)
+            if initial is not _NO_VALUE:
+                kw["initial"] = _unwrap_plain(initial)
+            return func(self._val, **kw)
+
+        src = self._as_view()
+        if src._val.ndim > MAX_DIMS:
+            raise _TraceAbort("reduction input exceeds MAX_DIMS")
+        in_dtype = np.dtype(src._val.dtype)
+        in_t = _dtype_to_typenum(in_dtype)
+        axes = _normalize_reduce_axes(src._val.ndim, axis)
+        axis_mask = 0
+        for ax in axes:
+            axis_mask |= (1 << ax)
+
+        w_ta, where_false = _wrap_where_mask(self._tracer, where, src._val.shape)
+        if subop in (_replay.RED_MAX, _replay.RED_MIN) and (w_ta is not None or where_false) and initial is _NO_VALUE:
+            raise _TraceAbort("max/min with where requires initial")
+        if subop in (_replay.RED_MAX, _replay.RED_MIN) and src._val.size == 0 and initial is _NO_VALUE:
+            raise _TraceAbort("zero-size max/min without initial raises ValueError")
+
+        out_ta: TracedArray | None = None
+        if out is not None:
+            if not isinstance(out, TracedArray):
+                raise _TraceAbort("reduction out must be a TracedArray")
+            out_ta = out._as_view()
+            self._tracer.check_writable(out_ta._buf_id)
+            if out_ta._val.ndim > MAX_DIMS:
+                raise _TraceAbort("reduction out exceeds MAX_DIMS")
+            _dtype_to_typenum(out_ta._val.dtype)
+
+        if subop == _replay.RED_SUM:
+            default_acc = _default_sum_dtype(in_dtype)
+            if dtype is not None:
+                try:
+                    acc_dtype = np.dtype(dtype)
+                except TypeError:
+                    raise _TraceAbort("invalid reduction dtype") from None
+                _dtype_to_typenum(acc_dtype)
+                if np.issubdtype(in_dtype, np.complexfloating) and not np.issubdtype(acc_dtype, np.complexfloating):
+                    raise _TraceAbort("complex-to-real reduction dtype emits ComplexWarning")
+            elif out_ta is not None:
+                out_dt = np.dtype(out_ta._val.dtype)
+                if np.issubdtype(in_dtype, np.complexfloating) and not np.issubdtype(out_dt, np.complexfloating):
+                    raise _TraceAbort("complex-to-real reduction out emits ComplexWarning")
+                acc_dtype = out_dt if np.can_cast(in_dtype, out_dt, casting="safe") else default_acc
+            else:
+                acc_dtype = default_acc
+        else:
+            if dtype is not None:
+                raise _TraceAbort("max/min does not accept dtype")
+            acc_dtype = in_dtype
+            if out_ta is not None:
+                out_dt = np.dtype(out_ta._val.dtype)
+                if np.issubdtype(in_dtype, np.complexfloating) and not np.issubdtype(out_dt, np.complexfloating):
+                    raise _TraceAbort("complex-to-real reduction out emits ComplexWarning")
+
+        acc_t = _dtype_to_typenum(acc_dtype)
+
+        # Multi-axis non-contiguous float/complex sums depend on NpyIter internal buffering order.
+        if (subop == _replay.RED_SUM and np.issubdtype(acc_dtype, np.inexact)
+                and len(axes) > 1
+                and not (src._val.flags.c_contiguous or src._val.flags.f_contiguous)):
+            raise _TraceAbort("multi-axis non-contiguous float sum uses NumPy fallback")
+
+        # Validate initial scalar before emitting anything.
+        init_is_traced = False
+        init_sid = -1
+        init_c0v: Any = None
+        if initial is not _NO_VALUE:
+            if isinstance(initial, _TracedScalar):
+                if (np.issubdtype(initial._val.dtype, np.complexfloating)
+                        and not np.issubdtype(acc_dtype, np.complexfloating)):
+                    raise _TraceAbort("complex initial for real reduction emits ComplexWarning")
+                init_is_traced = True
+                init_sid = initial._scalar_id
+            elif _is_plain_scalar(initial):
+                if isinstance(initial, (complex, np.complexfloating)) and not np.issubdtype(acc_dtype, np.complexfloating):
+                    raise _TraceAbort("complex initial for real reduction emits ComplexWarning")
+                try:
+                    init_c0v = _cast_scalar(initial, acc_t)
+                except (OverflowError, TypeError, ValueError):
+                    raise _TraceAbort("initial value cannot cast to accumulator dtype") from None
+            else:
+                raise _TraceAbort(f"unsupported reduction initial type {type(initial)}")
+
+        func, combine_ufunc = _REDUCE_GEN_SPEC[subop]
+        ref_kw: dict[str, Any] = {
+            "axis": axis,
+            "keepdims": bool(keepdims),
+            "where": w_ta._val if w_ta is not None else (not where_false),
+        }
+        if subop == _replay.RED_SUM and dtype is not None:
+            ref_kw["dtype"] = acc_dtype
+        elif subop == _replay.RED_SUM and out_ta is not None and dtype is None:
+            ref_kw["dtype"] = acc_dtype
+        if initial is not _NO_VALUE:
+            ref_kw["initial"] = _unwrap_plain(initial)
+
+        # Compute reference without mutating out_ta._val so warnings/exceptions abort cleanly.
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                ref_val = func(src._val, **ref_kw)
+        except Exception as exc:
+            raise _TraceAbort(f"NumPy reduction raised {type(exc).__name__}") from None
+        if caught:
+            raise _TraceAbort("NumPy reduction emitted warning")
+
+        if out_ta is not None:
+            try:
+                dummy_out = np.empty_like(out_ta._val)
+                with warnings.catch_warnings(record=True) as caught_out:
+                    warnings.simplefilter("always")
+                    out_kw = dict(ref_kw)
+                    out_kw["out"] = dummy_out
+                    if subop == _replay.RED_SUM and dtype is None:
+                        out_kw.pop("dtype", None)
+                    func(src._val, **out_kw)
+            except Exception as exc:
+                raise _TraceAbort(f"NumPy reduction out= raised {type(exc).__name__}") from None
+            if caught_out:
+                raise _TraceAbort("NumPy reduction out= emitted warning")
+            src = src._materialize_if_overlapping(out_ta, allow_identical_view=False)
+            if w_ta is not None:
+                w_ta = w_ta._materialize_if_overlapping(out_ta, allow_identical_view=False)
+
+        flags = 0
+        if initial is not _NO_VALUE:
+            flags |= _replay.RED_FLAG_HAS_INITIAL
+        if keepdims:
+            flags |= _replay.RED_FLAG_KEEPDIMS
+        if where_false:
+            flags |= _replay.RED_FLAG_WHERE_FALSE
+
+        scalar_out = isinstance(ref_val, np.generic)
+        ref_arr = np.asarray(ref_val, dtype=acc_dtype)
+        if not scalar_out:
+            ref_arr = np.ascontiguousarray(ref_arr)
+
+        direct_out = out_ta is not None and np.dtype(out_ta._val.dtype) == acc_dtype
+        if direct_out:
+            assert out_ta is not None
+            dst_buf = out_ta._buf_id
+        else:
+            dst_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, ref_arr)
+
+        op_dict: dict[str, Any] = {
+            "opcode": _replay.OP_REDUCE_GEN,
+            "subop": subop,
+            "ufunc": combine_ufunc,
+            "in_bufs": (src._buf_id, w_ta._buf_id if w_ta is not None else -1),
+            "out": dst_buf,
+            "n": axis_mask,
+            "k": flags,
+            "in_typenums": (in_t,),
+            "out_typenum": acc_t,
+        }
+        if init_is_traced:
+            op_dict["in_scalar0"] = init_sid
+        elif initial is not _NO_VALUE:
+            op_dict["c0v"] = init_c0v
+            op_dict["c0_typenum"] = acc_t
+        self._tracer.emit(op_dict)
+
+        if out_ta is not None:
+            if not direct_out:
+                self._tracer.emit({
+                    "opcode": _replay.OP_CAST_GEN,
+                    "in_bufs": (dst_buf,),
+                    "out": out_ta._buf_id,
+                    "in_typenums": (acc_t,),
+                    "out_typenum": _dtype_to_typenum(out_ta._val.dtype),
+                })
+            out_ta._val[...] = dummy_out
+            return out_ta
+
+        res_ta = TracedArray(ref_arr, self._tracer, dst_buf)
+        return _scalar_or_array_return(self._tracer, res_ta, scalar_out and not keep_array)
+
+    def _reduce_count(
+        self,
+        axis: Any,
+        keepdims: bool,
+        w_ta: TracedArray | None,
+        where_false: bool,
+        threshold: float,
+    ) -> tuple[TracedArray | np.integer, bool]:
+        """Compute reduction element count (constant or dynamic `int64` `TracedArray`).
+
+        Args:
+            axis: Reduction axis or tuple of axes.
+            keepdims: Whether reduced axes remain as size-1 dimensions.
+            w_ta: Optional validated bool mask `TracedArray`.
+            where_false: True when `where is False`.
+            threshold: Minimum valid count is strictly greater than `threshold`.
+
+        Returns:
+            Pair `(count_obj, is_dynamic)`.
+        """
+        if where_false:
+            raise _TraceAbort("reduction with where=False has zero count")
+        src = self._as_view()
+        axes = _normalize_reduce_axes(src._val.ndim, axis)
+        if w_ta is None:
+            count = 1
+            for ax in axes:
+                count *= int(src._val.shape[ax])
+            if float(count) <= threshold:
+                raise _TraceAbort("reduction count <= threshold emits RuntimeWarning")
+            return np.intp(count), False
+        bval = np.broadcast_to(w_ta._val, src._val.shape)
+        if bval.shape == w_ta._val.shape:
+            w_bcast = w_ta
+        else:
+            bid = self._tracer.new_view(w_ta._buf_id, w_ta._val, bval, 0)
+            w_bcast = TracedArray(bval, self._tracer, bid, view=True)
+        rcount_ta = w_bcast._reduce_gen(
+            _replay.RED_SUM, axis=axis, dtype=np.int64, out=None,
+            keepdims=keepdims, initial=_NO_VALUE, where=True, keep_array=True,
+        )
+        assert isinstance(rcount_ta, TracedArray)
+        if np.any(rcount_ta._val <= threshold):
+            raise _TraceAbort("dynamic where mask has count <= threshold")
+        self._tracer.emit({
+            "opcode": _replay.OP_CHECK_COUNT,
+            "in_bufs": (rcount_ta._buf_id,),
+            "c0": float(threshold),
+        })
+        return rcount_ta, True
+
+    def _mean_gen(
+        self,
+        axis: Any = None,
+        dtype: Any = None,
+        out: Any = None,
+        keepdims: bool = False,
+        where: Any = True,
+    ) -> TracedArray | _TracedScalar:
+        """Compute typed `mean` matching `numpy._core._methods._mean` exactly."""
+        src = self._as_view()
+        in_dtype = np.dtype(src._val.dtype)
+        _dtype_to_typenum(in_dtype)
+        if src._val.ndim > MAX_DIMS:
+            raise _TraceAbort("mean input exceeds MAX_DIMS")
+        w_ta, where_false = _wrap_where_mask(self._tracer, where, src._val.shape)
+        is_f16_res = False
+        if dtype is not None:
+            try:
+                acc_dtype = np.dtype(dtype)
+            except TypeError:
+                raise _TraceAbort("invalid mean dtype") from None
+            _dtype_to_typenum(acc_dtype)
+            if not np.issubdtype(acc_dtype, np.inexact):
+                raise _TraceAbort("mean with non-inexact dtype uses NumPy fallback")
+            if np.issubdtype(in_dtype, np.complexfloating) and not np.issubdtype(acc_dtype, np.complexfloating):
+                raise _TraceAbort("complex-to-real mean dtype emits ComplexWarning")
+        elif np.issubdtype(in_dtype, np.integer) or in_dtype == np.dtype(np.bool_):
+            acc_dtype = np.dtype(np.float64)
+        elif in_dtype == np.dtype(np.float16):
+            acc_dtype = np.dtype(np.float32)
+            is_f16_res = True
+        else:
+            acc_dtype = in_dtype
+
+        out_ta: TracedArray | None = None
+        if out is not None:
+            if not isinstance(out, TracedArray):
+                raise _TraceAbort("mean out must be a TracedArray")
+            out_ta = out._as_view()
+            self._tracer.check_writable(out_ta._buf_id)
+            _dtype_to_typenum(out_ta._val.dtype)
+            if np.issubdtype(acc_dtype, np.complexfloating) and not np.issubdtype(out_ta._val.dtype, np.complexfloating):
+                raise _TraceAbort("complex-to-real mean out emits ComplexWarning")
+
+        rcount, _ = self._reduce_count(axis, keepdims, w_ta, where_false, 0.0)
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                ref_kw: dict[str, Any] = {
+                    "axis": axis,
+                    "keepdims": bool(keepdims),
+                    "where": w_ta._val if w_ta is not None else True,
+                }
+                if dtype is not None:
+                    ref_kw["dtype"] = acc_dtype
+                ref_val = np.mean(src._val, **ref_kw)
+        except Exception as exc:
+            raise _TraceAbort(f"NumPy mean raised {type(exc).__name__}") from None
+        if caught:
+            raise _TraceAbort("NumPy mean emitted warning")
+
+        dummy_out: np.ndarray | None = None
+        if out_ta is not None:
+            try:
+                dummy_out = np.empty_like(out_ta._val)
+                with warnings.catch_warnings(record=True) as caught_out:
+                    warnings.simplefilter("always")
+                    out_kw = dict(ref_kw)
+                    out_kw["out"] = dummy_out
+                    np.mean(src._val, **out_kw)
+            except Exception as exc:
+                raise _TraceAbort(f"NumPy mean out= raised {type(exc).__name__}") from None
+            if caught_out:
+                raise _TraceAbort("NumPy mean out= emitted warning")
+            src = src._materialize_if_overlapping(out_ta, allow_identical_view=False)
+            if w_ta is not None:
+                w_ta = w_ta._materialize_if_overlapping(out_ta, allow_identical_view=False)
+
+        if out_ta is not None:
+            assert dummy_out is not None
+            # Match numpy._core._methods._mean: reduce into out first, then divide out in place.
+            s_ta = src._reduce_gen(
+                _replay.RED_SUM, axis=axis, dtype=dtype, out=out_ta,
+                keepdims=keepdims, initial=_NO_VALUE,
+                where=(w_ta if w_ta is not None else True), keep_array=True,
+            )
+            assert isinstance(s_ta, TracedArray)
+            quot = s_ta._generic_binary_ufunc(np.true_divide, rcount)
+            _emit_checked_cast_to(self._tracer, quot, np.dtype(out_ta._val.dtype), out_ta=out_ta)
+            out_ta._val[...] = dummy_out
+            return out_ta
+        s_ta = src._reduce_gen(
+            _replay.RED_SUM, axis=axis, dtype=acc_dtype, out=None,
+            keepdims=keepdims, initial=_NO_VALUE,
+            where=(w_ta if w_ta is not None else True), keep_array=True,
+        )
+        assert isinstance(s_ta, TracedArray)
+        quot = s_ta._generic_binary_ufunc(np.true_divide, rcount)
+        ret_dtype = in_dtype if is_f16_res else acc_dtype
+        res_ta = _emit_checked_cast_to(self._tracer, quot, ret_dtype)
+        return _scalar_or_array_return(self._tracer, res_ta, isinstance(ref_val, np.generic))
+
+    def _var_gen(
+        self,
+        axis: Any = None,
+        dtype: Any = None,
+        out: Any = None,
+        ddof: Any = 0,
+        keepdims: bool = False,
+        where: Any = True,
+        mean: Any = _NO_VALUE,
+        correction: Any = _NO_VALUE,
+    ) -> TracedArray | _TracedScalar:
+        """Compute typed `var` matching `numpy._core._methods._var` exactly."""
+        if correction is not _NO_VALUE:
+            if ddof != 0:
+                raise _TraceAbort("var cannot specify both ddof and correction")
+            ddof = correction
+        if isinstance(ddof, bool) or not isinstance(ddof, (int, float, np.integer, np.floating)):
+            raise _TraceAbort(f"unsupported var ddof type {type(ddof)}")
+        ddof_f = float(ddof)
+        if not math.isfinite(ddof_f):
+            raise _TraceAbort("non-finite var ddof uses NumPy fallback")
+        ddof_val: int | float = int(ddof) if isinstance(ddof, (int, np.integer)) else ddof_f
+
+        src = self._as_view()
+        in_dtype = np.dtype(src._val.dtype)
+        _dtype_to_typenum(in_dtype)
+        if src._val.ndim > MAX_DIMS:
+            raise _TraceAbort("var input exceeds MAX_DIMS")
+        w_ta, where_false = _wrap_where_mask(self._tracer, where, src._val.shape)
+        # Preserve NumPy KEEPORDER accumulation for F-contiguous arrays by transposing to C-order.
+        if (src._val.ndim >= 2 and src._val.flags.f_contiguous
+                and not src._val.flags.c_contiguous):
+            nd = src._val.ndim
+            perm = tuple(range(nd - 1, -1, -1))
+            rev_val = src._val.transpose(perm)
+            rev_bid = self._tracer.new_view(src._buf_id, src._val, rev_val, 0)
+            rev_src = TracedArray(rev_val, self._tracer, rev_bid, view=True)
+            if axis is None:
+                rev_axis: Any = None
+            else:
+                norm_axes = _normalize_reduce_axes(nd, axis)
+                if isinstance(axis, (int, np.integer)) and not isinstance(axis, bool):
+                    rev_axis = nd - 1 - norm_axes[0]
+                else:
+                    rev_axis = tuple(nd - 1 - a for a in norm_axes)
+            if w_ta is not None:
+                w_bval = np.broadcast_to(w_ta._val, src._val.shape)
+                w_rev_val = w_bval.transpose(perm)
+                w_rev_bid = self._tracer.new_view(w_ta._buf_id, w_ta._val, w_rev_val, 0)
+                rev_where: Any = TracedArray(w_rev_val, self._tracer, w_rev_bid, view=True)
+            else:
+                rev_where = where
+            if isinstance(mean, TracedArray) and mean._val.ndim == nd:
+                m_ta = mean._as_view()
+                m_rev_val = m_ta._val.transpose(perm)
+                m_rev_bid = self._tracer.new_view(m_ta._buf_id, m_ta._val, m_rev_val, 0)
+                rev_mean: Any = TracedArray(m_rev_val, self._tracer, m_rev_bid, view=True)
+            else:
+                rev_mean = mean
+            if isinstance(out, TracedArray) and out._val.ndim > 1:
+                o_ta = out._as_view()
+                o_perm = tuple(range(o_ta._val.ndim - 1, -1, -1))
+                o_rev_val = o_ta._val.transpose(o_perm)
+                o_rev_bid = self._tracer.new_view(o_ta._buf_id, o_ta._val, o_rev_val, 0)
+                rev_out: Any = TracedArray(o_rev_val, self._tracer, o_rev_bid, view=True)
+            else:
+                rev_out = out
+            res = rev_src._var_gen(
+                rev_axis, dtype, rev_out, ddof, keepdims, rev_where, rev_mean, correction,
+            )
+            if out is not None:
+                return out
+            if isinstance(res, TracedArray) and res._val.ndim > 1:
+                r_perm = tuple(range(res._val.ndim - 1, -1, -1))
+                tr_val = res._val.transpose(r_perm)
+                tr_bid = self._tracer.new_view(res._buf_id, res._val, tr_val, 0)
+                out_arr = np.ascontiguousarray(tr_val)
+                out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_arr)
+                self._tracer.emit({
+                    "opcode": _replay.OP_COPY_STRIDED,
+                    "in_bufs": (tr_bid,),
+                    "out": out_buf,
+                })
+                return TracedArray(out_arr, self._tracer, out_buf)
+            return res
+        if dtype is not None:
+            try:
+                eff_dtype = np.dtype(dtype)
+            except TypeError:
+                raise _TraceAbort("invalid var dtype") from None
+            _dtype_to_typenum(eff_dtype)
+            if not np.issubdtype(eff_dtype, np.inexact):
+                raise _TraceAbort("var with non-inexact dtype uses NumPy fallback")
+            if np.issubdtype(in_dtype, np.complexfloating) and not np.issubdtype(eff_dtype, np.complexfloating):
+                raise _TraceAbort("complex-to-real var dtype emits ComplexWarning")
+        elif np.issubdtype(in_dtype, np.integer) or in_dtype == np.dtype(np.bool_):
+            eff_dtype = np.dtype(np.float64)
+        else:
+            eff_dtype = in_dtype
+
+        # Result dtype for var is real float matching complex component width.
+        if np.issubdtype(in_dtype, np.complexfloating) and dtype is None:
+            ret_dtype = np.dtype(np.float32) if in_dtype == np.dtype(np.complex64) else np.dtype(np.float64)
+        else:
+            ret_dtype = eff_dtype
+
+        out_ta: TracedArray | None = None
+        if out is not None:
+            if not isinstance(out, TracedArray):
+                raise _TraceAbort("var out must be a TracedArray")
+            out_ta = out._as_view()
+            self._tracer.check_writable(out_ta._buf_id)
+            _dtype_to_typenum(out_ta._val.dtype)
+            if np.issubdtype(ret_dtype, np.complexfloating) and not np.issubdtype(out_ta._val.dtype, np.complexfloating):
+                raise _TraceAbort("complex-to-real var out emits ComplexWarning")
+
+        mean_given = mean is not _NO_VALUE and mean is not None
+        mean_arg: Any = None
+        if mean_given:
+            if isinstance(mean, TracedArray):
+                mean_arg = mean._as_view()
+            elif isinstance(mean, _TracedScalar) or _is_plain_scalar(mean):
+                mean_arg = mean
+            else:
+                raise _TraceAbort(f"unsupported var mean type {type(mean)}")
+
+        rcount_kd, is_dyn_cnt = self._reduce_count(axis, True, w_ta, where_false, ddof_f)
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                ref_kw: dict[str, Any] = {
+                    "axis": axis,
+                    "ddof": ddof_val,
+                    "keepdims": bool(keepdims),
+                    "where": w_ta._val if w_ta is not None else True,
+                }
+                if dtype is not None:
+                    ref_kw["dtype"] = eff_dtype
+                if mean_given:
+                    ref_kw["mean"] = _unwrap_plain(mean_arg)
+                ref_val = np.var(src._val, **ref_kw)
+        except Exception as exc:
+            raise _TraceAbort(f"NumPy var raised {type(exc).__name__}") from None
+        if caught:
+            raise _TraceAbort("NumPy var emitted warning")
+
+        dummy_out: np.ndarray | None = None
+        if out_ta is not None:
+            try:
+                dummy_out = np.empty_like(out_ta._val)
+                with warnings.catch_warnings(record=True) as caught_out:
+                    warnings.simplefilter("always")
+                    out_kw = dict(ref_kw)
+                    out_kw["out"] = dummy_out
+                    np.var(src._val, **out_kw)
+            except Exception as exc:
+                raise _TraceAbort(f"NumPy var out= raised {type(exc).__name__}") from None
+            if caught_out:
+                raise _TraceAbort("NumPy var out= emitted warning")
+            src = src._materialize_if_overlapping(out_ta, allow_identical_view=False)
+            if w_ta is not None:
+                w_ta = w_ta._materialize_if_overlapping(out_ta, allow_identical_view=False)
+            if isinstance(mean_arg, TracedArray):
+                mean_arg = mean_arg._materialize_if_overlapping(out_ta, allow_identical_view=False)
+
+        if mean_given:
+            arrmean: Any = mean_arg
+        else:
+            mean_sum = src._reduce_gen(
+                _replay.RED_SUM, axis=axis, dtype=eff_dtype, out=None,
+                keepdims=True, initial=_NO_VALUE,
+                where=(w_ta if w_ta is not None else True), keep_array=True,
+            )
+            assert isinstance(mean_sum, TracedArray)
+            mean_quot = mean_sum._generic_binary_ufunc(np.true_divide, rcount_kd)
+            arrmean = _emit_checked_cast_to(self._tracer, mean_quot, eff_dtype)
+
+        diff = src._generic_binary_ufunc(np.subtract, arrmean)
+        if np.issubdtype(diff._val.dtype, np.complexfloating):
+            re_part = diff.real
+            im_part = diff.imag
+            sq = re_part._generic_binary_ufunc(np.multiply, re_part)._generic_binary_ufunc(
+                np.add, im_part._generic_binary_ufunc(np.multiply, im_part),
+            )
+            ss_dtype = dtype
+        else:
+            sq = diff._generic_unary_ufunc(np.square)
+            ss_dtype = dtype if dtype is not None else (
+                np.dtype(np.float64) if (np.issubdtype(in_dtype, np.integer) or in_dtype == np.dtype(np.bool_))
+                else None
+            )
+
+        if out_ta is not None:
+            assert dummy_out is not None
+            # Match numpy._core._methods._var: reduce squared deviations into out first, then divide.
+            ss_ta = sq._reduce_gen(
+                _replay.RED_SUM, axis=axis, dtype=dtype, out=out_ta,
+                keepdims=keepdims, initial=_NO_VALUE,
+                where=(w_ta if w_ta is not None else True), keep_array=True,
+            )
+            assert isinstance(ss_ta, TracedArray)
+            if is_dyn_cnt:
+                assert isinstance(rcount_kd, TracedArray)
+                rcount_out = rcount_kd if keepdims else rcount_kd.reshape(ss_ta._val.shape)
+                denom: Any = rcount_out._generic_binary_ufunc(np.subtract, ddof_val)
+            else:
+                denom = rcount_kd - ddof_val
+            quot = ss_ta._generic_binary_ufunc(np.true_divide, denom)
+            _emit_checked_cast_to(self._tracer, quot, np.dtype(out_ta._val.dtype), out_ta=out_ta)
+            out_ta._val[...] = dummy_out
+            return out_ta
+        ss_ta = sq._reduce_gen(
+            _replay.RED_SUM, axis=axis, dtype=ss_dtype, out=None,
+            keepdims=keepdims, initial=_NO_VALUE,
+            where=(w_ta if w_ta is not None else True), keep_array=True,
+        )
+        assert isinstance(ss_ta, TracedArray)
+        if is_dyn_cnt:
+            assert isinstance(rcount_kd, TracedArray)
+            rcount_out = rcount_kd if keepdims else rcount_kd.reshape(ss_ta._val.shape)
+            denom = rcount_out._generic_binary_ufunc(np.subtract, ddof_val)
+        else:
+            denom = rcount_kd - ddof_val
+        quot = ss_ta._generic_binary_ufunc(np.true_divide, denom)
+        res_ta = _emit_checked_cast_to(self._tracer, quot, ret_dtype)
+        return _scalar_or_array_return(self._tracer, res_ta, isinstance(ref_val, np.generic))
+
     def _generic_reduce(
         self,
         subop: int,
@@ -1475,49 +2261,164 @@ class TracedArray:
             return _TracedScalar(out_val, self._tracer, sid)
         return TracedArray(out_arr, self._tracer, out_buf)
 
-    def _argmin(self, subop: int, axis: int | None = None) -> _TracedInt:
-        """Record argmin/argmax over all elements (or the last axis of 1D) as a dynamic index."""
+    def _argmin(
+        self,
+        subop: int,
+        axis: Any = None,
+        out: Any = None,
+        keepdims: bool = False,
+    ) -> _TracedInt | TracedArray:
+        """Record `argmin`/`argmax` over all elements or any single axis."""
         if self._tracer.current_mode() == "plain":
-            return (np.argmin if subop == _replay.ARG_MIN else np.argmax)(self._val, axis=axis)
-        if self._transposed or not self._val.flags.c_contiguous:
-            raise _TraceAbort("argmin requires a logically contiguous array")
-        if self._view and not self._val.flags.c_contiguous:
-            raise _TraceAbort("argmin on non-contiguous view unsupported")
-        if self._val.dtype not in (np.float32, np.float64):
-            raise _TraceAbort(f"argmin unsupported dtype {self._val.dtype}")
+            func = np.argmin if subop == _replay.ARG_MIN else np.argmax
+            kw: dict[str, Any] = {"axis": axis, "keepdims": keepdims}
+            if out is not None:
+                kw["out"] = _unwrap_plain(out)
+            return func(self._val, **kw)
+        src = self._as_view()
+        if src._val.ndim > MAX_DIMS:
+            raise _TraceAbort("argmin input exceeds MAX_DIMS")
+        typenum = _dtype_to_typenum(src._val.dtype)
+        if src._val.size == 0:
+            raise _TraceAbort("argmin/argmax on empty array raises ValueError")
         if axis is not None:
-            norm = axis + self._val.ndim if axis < 0 else axis
-            if self._val.ndim != 1 or norm != 0:
+            if not isinstance(axis, (int, np.integer)) or isinstance(axis, bool):
                 raise _TraceAbort(f"argmin axis {axis} unsupported")
+            norm_axis = int(axis) + src._val.ndim if int(axis) < 0 else int(axis)
+            if not (0 <= norm_axis < src._val.ndim):
+                raise _TraceAbort(f"argmin axis {axis} out of bounds")
+        else:
+            norm_axis = -1
+
         func = np.argmin if subop == _replay.ARG_MIN else np.argmax
-        out_val = func(self._val)
-        typenum = _dtype_to_typenum(self._val.dtype)
-        slot = self._tracer.new_dyn_slot(int(self._val.size))
+
+        # Scalar fast path preserves `_TracedInt` for dynamic indexing (e.g. `other[a.argmin()]`).
+        if out is None and not keepdims and (norm_axis < 0 or src._val.ndim == 1):
+            out_val = func(src._val)
+            slot = self._tracer.new_dyn_slot(int(src._val.size))
+            self._tracer.emit({
+                "opcode": _replay.OP_ARGMIN_LAST,
+                "subop": subop,
+                "in_bufs": (src._buf_id,),
+                "dyn_idx": slot,
+                "in_typenums": (typenum,),
+            })
+            return _TracedInt(int(out_val), self._tracer, slot, np_scalar=True)
+
+        out_ta: TracedArray | None = None
+        if out is not None:
+            if not isinstance(out, TracedArray):
+                raise _TraceAbort("argmin out must be a TracedArray")
+            out_ta = out._as_view()
+            self._tracer.check_writable(out_ta._buf_id)
+            _dtype_to_typenum(out_ta._val.dtype)
+
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                ref_val = func(src._val, axis=axis, keepdims=bool(keepdims))
+        except Exception as exc:
+            raise _TraceAbort(f"NumPy argmin raised {type(exc).__name__}") from None
+        if caught:
+            raise _TraceAbort("NumPy argmin emitted warning")
+
+        dummy_out: np.ndarray | None = None
+        if out_ta is not None:
+            try:
+                dummy_out = np.empty_like(out_ta._val)
+                with warnings.catch_warnings(record=True) as caught_out:
+                    warnings.simplefilter("always")
+                    func(src._val, axis=axis, keepdims=bool(keepdims), out=dummy_out)
+            except Exception as exc:
+                raise _TraceAbort(f"NumPy argmin out= raised {type(exc).__name__}") from None
+            if caught_out:
+                raise _TraceAbort("NumPy argmin out= emitted warning")
+            src = src._materialize_if_overlapping(out_ta, allow_identical_view=False)
+
+        ref_arr = np.asarray(ref_val, dtype=np.int64)
+        if ref_arr.ndim > 0:
+            ref_arr = np.ascontiguousarray(ref_arr)
+
+        int64_t = _dtype_to_typenum(np.dtype(np.int64))
+        direct_out = out_ta is not None and _dtype_to_typenum(np.dtype(out_ta._val.dtype)) == int64_t
+        if direct_out:
+            assert out_ta is not None
+            dst_buf = out_ta._buf_id
+        else:
+            dst_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, ref_arr)
+
         self._tracer.emit({
-            "opcode": _replay.OP_ARGMIN_LAST,
+            "opcode": _replay.OP_ARGMIN_GEN,
             "subop": subop,
-            "in_bufs": (self._buf_id,),
-            "dyn_idx": slot,
+            "in_bufs": (src._buf_id,),
+            "out": dst_buf,
+            "n": norm_axis,
+            "k": 1 if keepdims else 0,
             "in_typenums": (typenum,),
         })
-        return _TracedInt(int(out_val), self._tracer, slot, np_scalar=True)
 
-    def argmin(self, axis: int | None = None) -> _TracedInt:
-        """Record `arr.argmin(...)` over all elements or a 1D last axis."""
-        return self._argmin(_replay.ARG_MIN, axis=axis)
+        if out_ta is not None:
+            assert dummy_out is not None
+            if not direct_out:
+                self._tracer.emit({
+                    "opcode": _replay.OP_CAST_GEN,
+                    "in_bufs": (dst_buf,),
+                    "out": out_ta._buf_id,
+                    "in_typenums": (int64_t,),
+                    "out_typenum": _dtype_to_typenum(np.dtype(out_ta._val.dtype)),
+                })
+            out_ta._val[...] = dummy_out
+            return out_ta
+        return TracedArray(ref_arr, self._tracer, dst_buf)
 
-    def argmax(self, axis: int | None = None) -> _TracedInt:
-        """Record `arr.argmax(...)` over all elements or a 1D last axis."""
-        return self._argmin(_replay.ARG_MAX, axis=axis)
+    def argmin(self, axis: Any = None, out: Any = None, *, keepdims: bool = False) -> _TracedInt | TracedArray:
+        """Record `arr.argmin(axis=..., out=..., keepdims=...)`."""
+        return self._argmin(_replay.ARG_MIN, axis=axis, out=out, keepdims=keepdims)
 
-    def sum(self, axis: int | None = None, keepdims: bool = False) -> TracedArray | _TracedScalar:
-        """Record `arr.sum(axis=..., keepdims=...)`."""
+    def argmax(self, axis: Any = None, out: Any = None, *, keepdims: bool = False) -> _TracedInt | TracedArray:
+        """Record `arr.argmax(axis=..., out=..., keepdims=...)`."""
+        return self._argmin(_replay.ARG_MAX, axis=axis, out=out, keepdims=keepdims)
+
+    def _can_use_legacy_reduce_last(self, axis: Any) -> bool:
+        """Return True if `self` and `axis` match the existing `OP_REDUCE_LAST` fast path."""
+        if self._transposed or self._val.dtype not in (np.float32, np.float64):
+            return False
+        if axis is None:
+            return bool(self._val.flags.c_contiguous)
+        if not isinstance(axis, (int, np.integer)) or isinstance(axis, bool):
+            return False
+        norm = int(axis) + self._val.ndim if int(axis) < 0 else int(axis)
+        return (
+            self._val.ndim > 0
+            and norm == self._val.ndim - 1
+            and self._val.strides[-1] == self._val.dtype.itemsize
+        )
+
+    def sum(
+        self,
+        axis: Any = None,
+        dtype: Any = None,
+        out: Any = None,
+        keepdims: bool = False,
+        initial: Any = _NO_VALUE,
+        where: Any = True,
+    ) -> TracedArray | _TracedScalar:
+        """Record `arr.sum(axis=..., dtype=..., out=..., keepdims=..., initial=..., where=...)`."""
         if self._tracer.current_mode() == "plain":
-            return self._val.sum(axis=axis, keepdims=keepdims)
+            kw: dict[str, Any] = {"axis": axis, "dtype": dtype, "out": _unwrap_plain(out), "keepdims": keepdims}
+            if initial is not _NO_VALUE:
+                kw["initial"] = _unwrap_plain(initial)
+            if where is not True:
+                kw["where"] = _unwrap_plain(where)
+            return self._val.sum(**kw)
+        if dtype is not None or out is not None or initial is not _NO_VALUE or where is not True:
+            return self._reduce_gen(_replay.RED_SUM, axis, dtype, out, keepdims, initial, where)
         old = (not self._view and not self._transposed and self._val.dtype == np.float64
                and self._val.flags.c_contiguous)
         if not old:
-            return self._generic_reduce(_replay.RED_SUM, axis, keepdims)
+            if self._can_use_legacy_reduce_last(axis):
+                return self._generic_reduce(_replay.RED_SUM, axis, keepdims)
+            return self._reduce_gen(_replay.RED_SUM, axis, dtype, out, keepdims, initial, where)
         if axis is None:
             if keepdims:
                 return self._generic_reduce(_replay.RED_SUM, axis, keepdims)
@@ -1531,12 +2432,15 @@ class TracedArray:
                 "n": self._val.size,
             })
             return _TracedScalar(out_val, self._tracer, sid)
-        if self._val.ndim != 2:
-            return self._generic_reduce(_replay.RED_SUM, axis, keepdims)
+        if (self._val.ndim != 2 or not isinstance(axis, (int, np.integer))
+                or isinstance(axis, bool)):
+            if self._can_use_legacy_reduce_last(axis):
+                return self._generic_reduce(_replay.RED_SUM, axis, keepdims)
+            return self._reduce_gen(_replay.RED_SUM, axis, dtype, out, keepdims, initial, where)
         M, N = self._val.shape
-        norm_axis = axis + 2 if axis < 0 else axis
+        norm_axis = int(axis) + 2 if int(axis) < 0 else int(axis)
         if norm_axis not in (0, 1):
-            return self._generic_reduce(_replay.RED_SUM, axis, keepdims)
+            return self._reduce_gen(_replay.RED_SUM, axis, dtype, out, keepdims, initial, where)
         out_val = self._val.sum(axis=axis, keepdims=keepdims)
         out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         if norm_axis == 0:
@@ -1557,20 +2461,26 @@ class TracedArray:
         })
         return TracedArray(out_val, self._tracer, out_buf)
 
-    def mean(self, axis: int | None = None, keepdims: bool = False) -> TracedArray | _TracedScalar:
-        """Record `arr.mean(axis=..., keepdims=...)`.
-
-        Args:
-            axis: Optional reduction axis.
-            keepdims: Whether to keep reduced dimensions of size 1.
-
-        Returns:
-            Reduced `_TracedScalar` or `TracedArray`.
-        """
+    def mean(
+        self,
+        axis: Any = None,
+        dtype: Any = None,
+        out: Any = None,
+        keepdims: bool = False,
+        *,
+        where: Any = True,
+    ) -> TracedArray | _TracedScalar:
+        """Record `arr.mean(axis=..., dtype=..., out=..., keepdims=..., where=...)`."""
         if self._tracer.current_mode() == "plain":
-            return self._val.mean(axis=axis, keepdims=keepdims)
+            kw: dict[str, Any] = {"axis": axis, "dtype": dtype, "out": _unwrap_plain(out), "keepdims": keepdims}
+            if where is not True:
+                kw["where"] = _unwrap_plain(where)
+            return self._val.mean(**kw)
+        if dtype is not None or out is not None or where is not True:
+            return self._mean_gen(axis, dtype, out, keepdims, where)
         if (axis is None and not keepdims and not self._view and not self._transposed
-                and self._val.dtype == np.float64 and self._val.flags.c_contiguous):
+                and self._val.dtype == np.float64 and self._val.flags.c_contiguous
+                and self._val.size > 0):
             self._require_contiguous_f64()
             out_val = self._val.mean()
             sid = self._tracer.new_scalar()
@@ -1581,22 +2491,31 @@ class TracedArray:
                 "n": self._val.size,
             })
             return _TracedScalar(out_val, self._tracer, sid)
-        return self._generic_reduce(_replay.RED_MEAN, axis, keepdims)
+        if self._can_use_legacy_reduce_last(axis):
+            return self._generic_reduce(_replay.RED_MEAN, axis, keepdims)
+        return self._mean_gen(axis, dtype, out, keepdims, where)
 
-    def max(self, axis: int | None = None, keepdims: bool = False) -> TracedArray | _TracedScalar:
-        """Record `arr.max(axis=..., keepdims=...)`.
-
-        Args:
-            axis: Optional reduction axis.
-            keepdims: Whether to keep reduced dimensions of size 1.
-
-        Returns:
-            Reduced `_TracedScalar` or `TracedArray`.
-        """
+    def max(
+        self,
+        axis: Any = None,
+        out: Any = None,
+        keepdims: bool = False,
+        initial: Any = _NO_VALUE,
+        where: Any = True,
+    ) -> TracedArray | _TracedScalar:
+        """Record `arr.max(axis=..., out=..., keepdims=..., initial=..., where=...)`."""
         if self._tracer.current_mode() == "plain":
-            return self._val.max(axis=axis, keepdims=keepdims)
+            kw: dict[str, Any] = {"axis": axis, "out": _unwrap_plain(out), "keepdims": keepdims}
+            if initial is not _NO_VALUE:
+                kw["initial"] = _unwrap_plain(initial)
+            if where is not True:
+                kw["where"] = _unwrap_plain(where)
+            return self._val.max(**kw)
+        if out is not None or initial is not _NO_VALUE or where is not True:
+            return self._reduce_gen(_replay.RED_MAX, axis, None, out, keepdims, initial, where)
         if (not self._view and not self._transposed and self._val.ndim == 2
-                and axis in (1, -1) and self._val.dtype == np.float64
+                and isinstance(axis, (int, np.integer)) and not isinstance(axis, bool)
+                and int(axis) in (1, -1) and self._val.dtype == np.float64
                 and self._val.flags.c_contiguous):
             self._require_contiguous_f64()
             M, N = self._val.shape
@@ -1610,35 +2529,60 @@ class TracedArray:
                 "k": N,
             })
             return TracedArray(out_val, self._tracer, out_buf)
-        return self._generic_reduce(_replay.RED_MAX, axis, keepdims)
+        if self._can_use_legacy_reduce_last(axis):
+            return self._generic_reduce(_replay.RED_MAX, axis, keepdims)
+        return self._reduce_gen(_replay.RED_MAX, axis, None, out, keepdims, initial, where)
 
-    def min(self, axis: int | None = None, keepdims: bool = False) -> TracedArray | _TracedScalar:
-        """Record `arr.min(axis=..., keepdims=...)`.
-
-        Args:
-            axis: Optional reduction axis.
-            keepdims: Whether to keep reduced dimensions of size 1.
-
-        Returns:
-            Reduced `_TracedScalar` or `TracedArray`.
-        """
+    def min(
+        self,
+        axis: Any = None,
+        out: Any = None,
+        keepdims: bool = False,
+        initial: Any = _NO_VALUE,
+        where: Any = True,
+    ) -> TracedArray | _TracedScalar:
+        """Record `arr.min(axis=..., out=..., keepdims=..., initial=..., where=...)`."""
         if self._tracer.current_mode() == "plain":
-            return self._val.min(axis=axis, keepdims=keepdims)
-        return self._generic_reduce(_replay.RED_MIN, axis, keepdims)
+            kw: dict[str, Any] = {"axis": axis, "out": _unwrap_plain(out), "keepdims": keepdims}
+            if initial is not _NO_VALUE:
+                kw["initial"] = _unwrap_plain(initial)
+            if where is not True:
+                kw["where"] = _unwrap_plain(where)
+            return self._val.min(**kw)
+        if out is not None or initial is not _NO_VALUE or where is not True:
+            return self._reduce_gen(_replay.RED_MIN, axis, None, out, keepdims, initial, where)
+        if self._can_use_legacy_reduce_last(axis):
+            return self._generic_reduce(_replay.RED_MIN, axis, keepdims)
+        return self._reduce_gen(_replay.RED_MIN, axis, None, out, keepdims, initial, where)
 
-    def var(self, axis: int | None = None, keepdims: bool = False) -> TracedArray | _TracedScalar:
-        """Record `arr.var(axis=..., keepdims=...)`.
-
-        Args:
-            axis: Optional reduction axis.
-            keepdims: Whether to keep reduced dimensions of size 1.
-
-        Returns:
-            Reduced `_TracedScalar` or `TracedArray`.
-        """
+    def var(
+        self,
+        axis: Any = None,
+        dtype: Any = None,
+        out: Any = None,
+        ddof: Any = 0,
+        keepdims: bool = False,
+        *,
+        where: Any = True,
+        mean: Any = _NO_VALUE,
+        correction: Any = _NO_VALUE,
+    ) -> TracedArray | _TracedScalar:
+        """Record `arr.var(axis=..., dtype=..., out=..., ddof=..., keepdims=..., ...)`."""
         if self._tracer.current_mode() == "plain":
-            return self._val.var(axis=axis, keepdims=keepdims)
-        return self._generic_reduce(_replay.RED_VAR, axis, keepdims)
+            kw: dict[str, Any] = {"axis": axis, "dtype": dtype, "out": _unwrap_plain(out), "ddof": ddof, "keepdims": keepdims}
+            if where is not True:
+                kw["where"] = _unwrap_plain(where)
+            if mean is not _NO_VALUE:
+                kw["mean"] = _unwrap_plain(mean)
+            if correction is not _NO_VALUE:
+                kw["correction"] = correction
+            return self._val.var(**kw)
+        if (dtype is not None or out is not None or ddof != 0 or where is not True
+                or mean is not _NO_VALUE or correction is not _NO_VALUE):
+            return self._var_gen(axis, dtype, out, ddof, keepdims, where, mean, correction)
+        if self._can_use_legacy_reduce_last(axis):
+            return self._generic_reduce(_replay.RED_VAR, axis, keepdims)
+        return self._var_gen(axis, dtype, out, ddof, keepdims, where, mean, correction)
 
     def __le__(self, other: Any) -> Any:
         """Record `arr <= scalar` as a symbolic mask, or a bool comparison for other dtypes."""
@@ -2671,35 +3615,35 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         return args[0]._matmul(args[1])
 
     if func is np.sum:
-        if len(args) != 1 or not isinstance(args[0], TracedArray):
+        if len(args) < 1 or not isinstance(args[0], TracedArray):
             raise _TraceAbort("unsupported np.sum arguments")
-        return args[0].sum(**kwargs)
+        return args[0].sum(*args[1:], **kwargs)
 
     if func is np.mean:
-        if len(args) != 1 or not isinstance(args[0], TracedArray):
+        if len(args) < 1 or not isinstance(args[0], TracedArray):
             raise _TraceAbort("unsupported np.mean arguments")
-        return args[0].mean(**kwargs)
+        return args[0].mean(*args[1:], **kwargs)
 
     if func is np.max or func is np.amax:
-        if len(args) != 1 or not isinstance(args[0], TracedArray):
+        if len(args) < 1 or not isinstance(args[0], TracedArray):
             raise _TraceAbort("unsupported np.max arguments")
-        return args[0].max(**kwargs)
+        return args[0].max(*args[1:], **kwargs)
 
     if func is np.min or func is np.amin:
-        if len(args) != 1 or not isinstance(args[0], TracedArray):
+        if len(args) < 1 or not isinstance(args[0], TracedArray):
             raise _TraceAbort("unsupported np.min arguments")
-        return args[0].min(**kwargs)
+        return args[0].min(*args[1:], **kwargs)
 
     if func is np.var:
-        if len(args) != 1 or not isinstance(args[0], TracedArray):
+        if len(args) < 1 or not isinstance(args[0], TracedArray):
             raise _TraceAbort("unsupported np.var arguments")
-        return args[0].var(**kwargs)
+        return args[0].var(*args[1:], **kwargs)
 
     if func is np.argmin or func is np.argmax:
-        if len(args) != 1 or not isinstance(args[0], TracedArray):
+        if len(args) < 1 or not isinstance(args[0], TracedArray):
             raise _TraceAbort("unsupported np.argmin arguments")
         subop = _replay.ARG_MIN if func is np.argmin else _replay.ARG_MAX
-        return args[0]._argmin(subop, axis=kwargs.pop("axis", None))
+        return args[0]._argmin(subop, *args[1:], **kwargs)
 
     if func is np.tri:
         out_val = np.tri(*args, **kwargs)

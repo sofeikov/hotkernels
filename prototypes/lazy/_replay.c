@@ -745,6 +745,12 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "OP_TAKE_AXIS", OP_TAKE_AXIS) < 0 ||
         PyModule_AddIntConstant(m, "OP_GATHER_2D", OP_GATHER_2D) < 0 ||
         PyModule_AddIntConstant(m, "OP_SCATTER_AXIS", OP_SCATTER_AXIS) < 0 ||
+        PyModule_AddIntConstant(m, "OP_REDUCE_GEN", OP_REDUCE_GEN) < 0 ||
+        PyModule_AddIntConstant(m, "OP_ARGMIN_GEN", OP_ARGMIN_GEN) < 0 ||
+        PyModule_AddIntConstant(m, "OP_CHECK_COUNT", OP_CHECK_COUNT) < 0 ||
+        PyModule_AddIntConstant(m, "RED_FLAG_HAS_INITIAL", RED_FLAG_HAS_INITIAL) < 0 ||
+        PyModule_AddIntConstant(m, "RED_FLAG_KEEPDIMS", RED_FLAG_KEEPDIMS) < 0 ||
+        PyModule_AddIntConstant(m, "RED_FLAG_WHERE_FALSE", RED_FLAG_WHERE_FALSE) < 0 ||
         PyModule_AddIntConstant(m, "FLAP_LOAD", FLAP_LOAD) < 0 ||
         PyModule_AddIntConstant(m, "FLAP_STORE", FLAP_STORE) < 0 ||
         PyModule_AddIntConstant(m, "FLAP_BINARY", FLAP_BINARY) < 0 ||

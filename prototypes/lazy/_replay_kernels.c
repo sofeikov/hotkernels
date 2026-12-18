@@ -815,39 +815,803 @@ replay_exec_reduce_last(BufSpec *in, BufSpec *out, int subop, int typenum, npy_i
     return 1;
 }
 
-int
-replay_exec_argmin_last(BufSpec *in, npy_intp *dyn_ints, int dyn_idx, int subop, int typenum)
+static int
+replay_is_int_or_bool(int norm_t)
 {
-    npy_intp n = in->nelems;
-    if (n <= 0) return 0;
-    npy_intp best = 0;
-    if (typenum == NPY_FLOAT) {
-        const float *src = (const float *)in->base_ptr;
-        float bestv = src[0];
-        if (!isnan(bestv)) {
-            for (npy_intp j = 1; j < n; j++) {
-                float v = src[j];
-                if (isnan(v)) { best = j; goto done; }
-                if ((subop == ARGMIN_SUB && v < bestv) || (subop == ARGMAX_SUB && v > bestv)) {
-                    bestv = v; best = j;
+    switch (norm_t) {
+    case NPY_BOOL:
+    case NPY_BYTE:
+    case NPY_UBYTE:
+    case NPY_SHORT:
+    case NPY_USHORT:
+    case NPY_INT32:
+    case NPY_UINT32:
+    case NPY_INT64:
+    case NPY_UINT64:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static uint64_t
+replay_read_int_as_u64(const char *p, int norm_t)
+{
+    switch (norm_t) {
+    case NPY_BOOL:   { uint8_t v; memcpy(&v, p, 1); return v ? 1ULL : 0ULL; }
+    case NPY_BYTE:   { int8_t v; memcpy(&v, p, 1); return (uint64_t)(int64_t)v; }
+    case NPY_UBYTE:  { uint8_t v; memcpy(&v, p, 1); return (uint64_t)v; }
+    case NPY_SHORT:  { int16_t v; memcpy(&v, p, 2); return (uint64_t)(int64_t)v; }
+    case NPY_USHORT: { uint16_t v; memcpy(&v, p, 2); return (uint64_t)v; }
+    case NPY_INT32:  { int32_t v; memcpy(&v, p, 4); return (uint64_t)(int64_t)v; }
+    case NPY_UINT32: { uint32_t v; memcpy(&v, p, 4); return (uint64_t)v; }
+    case NPY_INT64:  { int64_t v; memcpy(&v, p, 8); return (uint64_t)v; }
+    case NPY_UINT64: { uint64_t v; memcpy(&v, p, 8); return v; }
+    default: return 0ULL;
+    }
+}
+
+static void
+replay_write_u64_as_int(char *p, uint64_t v, int norm_t)
+{
+    switch (norm_t) {
+    case NPY_BYTE:
+    case NPY_UBYTE:  { uint8_t x = (uint8_t)v; memcpy(p, &x, 1); break; }
+    case NPY_SHORT:
+    case NPY_USHORT: { uint16_t x = (uint16_t)v; memcpy(p, &x, 2); break; }
+    case NPY_INT32:
+    case NPY_UINT32: { uint32_t x = (uint32_t)v; memcpy(p, &x, 4); break; }
+    case NPY_INT64:
+    case NPY_UINT64: { memcpy(p, &v, 8); break; }
+    default: break;
+    }
+}
+
+typedef struct {
+    npy_intp dim;
+    npy_intp in_st;
+    npy_intp out_st;
+    npy_intp w_st;
+    int is_red;
+} ReduceAxis;
+
+static void
+replay_fill_buf_bytes(BufSpec *out, const unsigned char *val, npy_intp es)
+{
+    char *dst = (char *)out->base_ptr;
+    if (out->nelems <= 0) return;
+    if (buf_is_c_contiguous(out)) {
+        for (npy_intp i = 0; i < out->nelems; i++) {
+            memcpy(dst + i * es, val, (size_t)es);
+        }
+        return;
+    }
+    int nd = out->ndim;
+    npy_intp coords[MAX_DIMS] = {0};
+    for (npy_intp i = 0; i < out->nelems; i++) {
+        npy_intp off = 0;
+        for (int d = 0; d < nd; d++) off += coords[d] * out->strides[d];
+        memcpy(dst + off, val, (size_t)es);
+        for (int d = nd - 1; d >= 0; d--) {
+            coords[d]++;
+            if (coords[d] < out->dims[d]) break;
+            coords[d] = 0;
+        }
+    }
+}
+
+#define REDUCE_CAST_CHUNK 8192
+
+static int
+replay_reduce_inner_seg(const char *in_p, char *out_p, npy_intp len,
+                        npy_intp in_st, npy_intp out_st,
+                        int inner_is_red, int first_init,
+                        int in_t, int acc_t, npy_intp in_es, npy_intp acc_es,
+                        unsigned char *cast_buf,
+                        PyUFuncGenericFunction fn, void *data)
+{
+    if (len <= 0) return 1;
+    if (in_t == acc_t) {
+        if (first_init) {
+            if (inner_is_red) {
+                memcpy(out_p, in_p, (size_t)acc_es);
+                if (len > 1) {
+                    char *args[3] = {out_p, (char *)(in_p + in_st), out_p};
+                    npy_intp n1 = len - 1;
+                    npy_intp steps[3] = {0, in_st, 0};
+                    fn(args, &n1, steps, data);
+                }
+            } else if (in_st == acc_es && out_st == acc_es) {
+                memcpy(out_p, in_p, (size_t)(len * acc_es));
+            } else {
+                for (npy_intp k = 0; k < len; k++) {
+                    memcpy(out_p + k * out_st, in_p + k * in_st, (size_t)acc_es);
                 }
             }
+        } else {
+            char *args[3] = {out_p, (char *)in_p, out_p};
+            npy_intp steps[3] = {out_st, in_st, out_st};
+            fn(args, &len, steps, data);
         }
-    } else if (typenum == NPY_DOUBLE) {
-        const double *src = (const double *)in->base_ptr;
-        double bestv = src[0];
-        if (!isnan(bestv)) {
-            for (npy_intp j = 1; j < n; j++) {
-                double v = src[j];
-                if (isnan(v)) { best = j; goto done; }
-                if ((subop == ARGMIN_SUB && v < bestv) || (subop == ARGMAX_SUB && v > bestv)) {
-                    bestv = v; best = j;
+        return 1;
+    }
+
+    /* Casting path: chunk in REDUCE_CAST_CHUNK blocks matching NPY_BUFSIZE. */
+    for (npy_intp off = 0; off < len; off += REDUCE_CAST_CHUNK) {
+        npy_intp cnt = len - off;
+        if (cnt > REDUCE_CAST_CHUNK) cnt = REDUCE_CAST_CHUNK;
+        for (npy_intp k = 0; k < cnt; k++) {
+            if (!replay_cast_bytes(in_p + (off + k) * in_st, in_t,
+                                   cast_buf + k * acc_es, acc_t)) {
+                return 0;
+            }
+        }
+        char *op = inner_is_red ? out_p : (out_p + off * out_st);
+        if (first_init && off == 0) {
+            if (inner_is_red) {
+                memcpy(op, cast_buf, (size_t)acc_es);
+                if (cnt > 1) {
+                    char *args[3] = {op, (char *)(cast_buf + acc_es), op};
+                    npy_intp n1 = cnt - 1;
+                    npy_intp steps[3] = {0, acc_es, 0};
+                    fn(args, &n1, steps, data);
                 }
+            } else if (out_st == acc_es) {
+                memcpy(op, cast_buf, (size_t)(cnt * acc_es));
+            } else {
+                for (npy_intp k = 0; k < cnt; k++) {
+                    memcpy(op + k * out_st, cast_buf + k * acc_es, (size_t)acc_es);
+                }
+            }
+        } else {
+            char *args[3] = {op, (char *)cast_buf, op};
+            npy_intp steps[3] = {out_st, acc_es, out_st};
+            fn(args, &cnt, steps, data);
+        }
+    }
+    return 1;
+}
+
+int
+replay_exec_reduce_gen(const BufSpec *in, const BufSpec *where_buf, BufSpec *out,
+                       int subop, int flags, int axis_mask, int in_typenum, int acc_typenum,
+                       const unsigned char *init_bytes, PyUFuncGenericFunction fn, void *data)
+{
+    if (out->nelems <= 0) return 1;
+    int in_norm = replay_normalize_typenum(in_typenum);
+    int acc_norm = replay_normalize_typenum(acc_typenum);
+    npy_intp in_es = (npy_intp)dtype_itemsize(in_typenum);
+    npy_intp acc_es = (npy_intp)dtype_itemsize(acc_typenum);
+    int has_init = (flags & RED_FLAG_HAS_INITIAL) != 0;
+    int keepdims = (flags & RED_FLAG_KEEPDIMS) != 0;
+    int where_false = (flags & RED_FLAG_WHERE_FALSE) != 0;
+
+    unsigned char zero_init[16];
+    memset(zero_init, 0, sizeof(zero_init));
+    const unsigned char *fill_val = NULL;
+    int need_first_init = 0;
+
+    if (subop == RED_SUM) {
+        fill_val = has_init ? init_bytes : zero_init;
+    } else if (subop == RED_MAX || subop == RED_MIN) {
+        if (has_init) {
+            fill_val = init_bytes;
+        } else {
+            if (in->nelems <= 0 || where_false || where_buf != NULL) return 0;
+            need_first_init = 1;
+        }
+    } else {
+        return 0;
+    }
+
+    if (!need_first_init) {
+        replay_fill_buf_bytes(out, fill_val, acc_es);
+        if (where_false || in->nelems <= 0) return 1;
+    }
+
+    const char *in_base = (const char *)in->base_ptr;
+    char *out_base = (char *)out->base_ptr;
+    const char *w_base = where_buf ? (const char *)where_buf->base_ptr : NULL;
+    npy_intp w_strides[MAX_DIMS] = {0};
+    if (where_buf != NULL) {
+        if (where_buf->ndim > in->ndim || in->ndim > MAX_DIMS) return 0;
+        int shift = in->ndim - where_buf->ndim;
+        for (int d = 0; d < in->ndim; d++) {
+            int wd = d - shift;
+            if (wd < 0 || (where_buf->dims[wd] == 1 && in->dims[d] != 1)) {
+                w_strides[d] = 0;
+            } else {
+                w_strides[d] = where_buf->strides[wd];
             }
         }
     }
-done:
+
+    /* axis=() or 0-D input: combine each element individually into its matching output slot. */
+    if (axis_mask == 0 || in->ndim == 0) {
+        int nd = in->ndim;
+        npy_intp coords[MAX_DIMS] = {0};
+        for (npy_intp i = 0; i < in->nelems; i++) {
+            npy_intp ioff = 0, ooff = 0, woff = 0;
+            for (int d = 0; d < nd; d++) {
+                ioff += coords[d] * in->strides[d];
+                ooff += coords[d] * out->strides[d];
+                if (where_buf != NULL) woff += coords[d] * w_strides[d];
+            }
+            if (where_buf == NULL || ((uint8_t)w_base[woff]) != 0) {
+                unsigned char val_buf[16];
+                if (!replay_cast_bytes(in_base + ioff, in_typenum, val_buf, acc_typenum)) return 0;
+                if (need_first_init) {
+                    memcpy(out_base + ooff, val_buf, (size_t)acc_es);
+                } else {
+                    char *op = out_base + ooff;
+                    char *args[3] = {op, (char *)val_buf, op};
+                    npy_intp n1 = 1;
+                    npy_intp steps[3] = {0, 0, 0};
+                    fn(args, &n1, steps, data);
+                }
+            }
+            for (int d = nd - 1; d >= 0; d--) {
+                coords[d]++;
+                if (coords[d] < in->dims[d]) break;
+                coords[d] = 0;
+            }
+        }
+        return 1;
+    }
+
+    /* Build KEEPORDER axis schedule: drop size-1, stable-sort descending by |in_st| (0 first). */
+    int nd = in->ndim;
+    if (nd > MAX_DIMS) return 0;
+    ReduceAxis axes[MAX_DIMS];
+    int nax = 0;
+    int out_d = 0;
+    for (int d = 0; d < nd; d++) {
+        int is_red = (axis_mask >> d) & 1;
+        npy_intp ost = 0;
+        if (is_red) {
+            if (keepdims) out_d++;
+        } else {
+            if (out_d >= out->ndim) return 0;
+            ost = out->strides[out_d++];
+        }
+        if (in->dims[d] == 1) continue;
+        axes[nax].dim = in->dims[d];
+        axes[nax].in_st = in->strides[d];
+        axes[nax].out_st = ost;
+        axes[nax].w_st = where_buf ? w_strides[d] : 0;
+        axes[nax].is_red = is_red;
+        nax++;
+    }
+    if (nax == 0) {
+        axes[0].dim = 1;
+        axes[0].in_st = 0;
+        axes[0].out_st = 0;
+        axes[0].w_st = 0;
+        axes[0].is_red = 1;
+        nax = 1;
+    }
+
+    /* Stable insertion sort descending by |in_st|; treat in_st == 0 as largest (outermost). */
+    for (int i = 1; i < nax; i++) {
+        ReduceAxis key = axes[i];
+        uint64_t key_mag = (key.in_st == 0) ? UINT64_MAX : (uint64_t)(key.in_st < 0 ? -key.in_st : key.in_st);
+        int j = i - 1;
+        while (j >= 0) {
+            npy_intp js = axes[j].in_st;
+            uint64_t j_mag = (js == 0) ? UINT64_MAX : (uint64_t)(js < 0 ? -js : js);
+            if (j_mag < key_mag) {
+                axes[j + 1] = axes[j];
+                j--;
+            } else {
+                break;
+            }
+        }
+        axes[j + 1] = key;
+    }
+
+    /* Coalesce adjacent axes sharing is_red with contiguous strides. */
+    int c_nax = 1;
+    for (int i = 1; i < nax; i++) {
+        ReduceAxis *prev = &axes[c_nax - 1];
+        ReduceAxis *cur = &axes[i];
+        int can_merge = (prev->is_red == cur->is_red)
+            && (prev->in_st == cur->dim * cur->in_st)
+            && (prev->out_st == cur->dim * cur->out_st)
+            && (where_buf == NULL || prev->w_st == cur->dim * cur->w_st);
+        if (can_merge) {
+            prev->dim *= cur->dim;
+            prev->in_st = cur->in_st;
+            prev->out_st = cur->out_st;
+            prev->w_st = cur->w_st;
+        } else {
+            axes[c_nax++] = *cur;
+        }
+    }
+    nax = c_nax;
+
+    ReduceAxis *inner = &axes[nax - 1];
+    int n_outer = nax - 1;
+    npy_intp outer_total = 1;
+    for (int d = 0; d < n_outer; d++) outer_total *= axes[d].dim;
+
+    /* Integer/bool RED_SUM fast path: accumulate in uint64_t to avoid signed overflow UB. */
+    if (subop == RED_SUM && replay_is_int_or_bool(in_norm)
+        && replay_is_int_or_bool(acc_norm) && acc_norm != NPY_BOOL) {
+        npy_intp coords[MAX_DIMS] = {0};
+        for (npy_intp oi = 0; oi < outer_total; oi++) {
+            npy_intp ioff = 0, ooff = 0, woff = 0;
+            for (int d = 0; d < n_outer; d++) {
+                ioff += coords[d] * axes[d].in_st;
+                ooff += coords[d] * axes[d].out_st;
+                if (where_buf != NULL) woff += coords[d] * axes[d].w_st;
+            }
+            const char *ip = in_base + ioff;
+            char *op = out_base + ooff;
+            const char *wp = where_buf ? (w_base + woff) : NULL;
+            if (inner->is_red) {
+                uint64_t acc = replay_read_int_as_u64(op, acc_norm);
+                if (where_buf == NULL) {
+                    for (npy_intp k = 0; k < inner->dim; k++) {
+                        acc += replay_read_int_as_u64(ip + k * inner->in_st, in_norm);
+                    }
+                } else {
+                    for (npy_intp k = 0; k < inner->dim; k++) {
+                        if ((uint8_t)wp[k * inner->w_st]) {
+                            acc += replay_read_int_as_u64(ip + k * inner->in_st, in_norm);
+                        }
+                    }
+                }
+                replay_write_u64_as_int(op, acc, acc_norm);
+            } else if (where_buf == NULL) {
+                for (npy_intp k = 0; k < inner->dim; k++) {
+                    char *dst = op + k * inner->out_st;
+                    uint64_t acc = replay_read_int_as_u64(dst, acc_norm);
+                    acc += replay_read_int_as_u64(ip + k * inner->in_st, in_norm);
+                    replay_write_u64_as_int(dst, acc, acc_norm);
+                }
+            } else {
+                for (npy_intp k = 0; k < inner->dim; k++) {
+                    if ((uint8_t)wp[k * inner->w_st]) {
+                        char *dst = op + k * inner->out_st;
+                        uint64_t acc = replay_read_int_as_u64(dst, acc_norm);
+                        acc += replay_read_int_as_u64(ip + k * inner->in_st, in_norm);
+                        replay_write_u64_as_int(dst, acc, acc_norm);
+                    }
+                }
+            }
+            for (int d = n_outer - 1; d >= 0; d--) {
+                coords[d]++;
+                if (coords[d] < axes[d].dim) break;
+                coords[d] = 0;
+            }
+        }
+        return 1;
+    }
+
+    unsigned char *cast_buf = NULL;
+    int ok = 1;
+    if (in_norm != acc_norm) {
+        npy_intp chunk = inner->dim < REDUCE_CAST_CHUNK ? inner->dim : REDUCE_CAST_CHUNK;
+        cast_buf = (unsigned char *)malloc((size_t)(chunk * acc_es));
+        if (cast_buf == NULL) return 0;
+    }
+
+    npy_intp coords[MAX_DIMS] = {0};
+    for (npy_intp oi = 0; oi < outer_total; oi++) {
+        npy_intp ioff = 0, ooff = 0, woff = 0;
+        int is_first_red_slice = need_first_init;
+        for (int d = 0; d < n_outer; d++) {
+            ioff += coords[d] * axes[d].in_st;
+            ooff += coords[d] * axes[d].out_st;
+            if (where_buf != NULL) woff += coords[d] * axes[d].w_st;
+            if (axes[d].is_red && coords[d] != 0) is_first_red_slice = 0;
+        }
+        const char *ip = in_base + ioff;
+        char *op = out_base + ooff;
+        if (where_buf == NULL) {
+            if (!replay_reduce_inner_seg(ip, op, inner->dim, inner->in_st, inner->out_st,
+                                         inner->is_red, is_first_red_slice,
+                                         in_typenum, acc_typenum, in_es, acc_es,
+                                         cast_buf, fn, data)) {
+                ok = 0;
+                break;
+            }
+        } else {
+            const char *wp = w_base + woff;
+            if (inner->w_st == 0) {
+                if ((uint8_t)wp[0]) {
+                    if (!replay_reduce_inner_seg(ip, op, inner->dim, inner->in_st, inner->out_st,
+                                                 inner->is_red, 0,
+                                                 in_typenum, acc_typenum, in_es, acc_es,
+                                                 cast_buf, fn, data)) {
+                        ok = 0;
+                        break;
+                    }
+                }
+            } else {
+                npy_intp step_blk = (in_norm != acc_norm && inner->dim > REDUCE_CAST_CHUNK)
+                    ? REDUCE_CAST_CHUNK : inner->dim;
+                for (npy_intp c0 = 0; c0 < inner->dim; c0 += step_blk) {
+                    npy_intp c1 = c0 + step_blk;
+                    if (c1 > inner->dim) c1 = inner->dim;
+                    npy_intp k = c0;
+                    while (k < c1) {
+                        while (k < c1 && (uint8_t)wp[k * inner->w_st] == 0) k++;
+                        if (k >= c1) break;
+                        npy_intp r0 = k;
+                        while (k < c1 && (uint8_t)wp[k * inner->w_st] != 0) k++;
+                        npy_intp rlen = k - r0;
+                        char *seg_op = inner->is_red ? op : (op + r0 * inner->out_st);
+                        if (!replay_reduce_inner_seg(ip + r0 * inner->in_st, seg_op, rlen,
+                                                     inner->in_st, inner->out_st,
+                                                     inner->is_red, 0,
+                                                     in_typenum, acc_typenum, in_es, acc_es,
+                                                     cast_buf, fn, data)) {
+                            ok = 0;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
+                }
+                if (!ok) break;
+            }
+        }
+        for (int d = n_outer - 1; d >= 0; d--) {
+            coords[d]++;
+            if (coords[d] < axes[d].dim) break;
+            coords[d] = 0;
+        }
+    }
+    free(cast_buf);
+    return ok;
+}
+
+static npy_intp
+replay_argmin_1d_strided(const char *src, npy_intp len, npy_intp stride, int subop, int norm_t)
+{
+    int is_max = (subop == ARGMAX_SUB);
+    npy_intp best = 0;
+    switch (norm_t) {
+    case NPY_BOOL: {
+        uint8_t b0; memcpy(&b0, src, 1);
+        int bv = (b0 != 0);
+        if ((is_max && bv) || (!is_max && !bv)) return 0;
+        for (npy_intp j = 1; j < len; j++) {
+            uint8_t bj; memcpy(&bj, src + j * stride, 1);
+            int v = (bj != 0);
+            if (is_max ? v : !v) return j;
+        }
+        return 0;
+    }
+    case NPY_BYTE: {
+        int8_t bv; memcpy(&bv, src, 1);
+        for (npy_intp j = 1; j < len; j++) {
+            int8_t v; memcpy(&v, src + j * stride, 1);
+            if (is_max ? (v > bv) : (v < bv)) { bv = v; best = j; }
+        }
+        return best;
+    }
+    case NPY_UBYTE: {
+        uint8_t bv; memcpy(&bv, src, 1);
+        for (npy_intp j = 1; j < len; j++) {
+            uint8_t v; memcpy(&v, src + j * stride, 1);
+            if (is_max ? (v > bv) : (v < bv)) { bv = v; best = j; }
+        }
+        return best;
+    }
+    case NPY_SHORT: {
+        int16_t bv; memcpy(&bv, src, 2);
+        for (npy_intp j = 1; j < len; j++) {
+            int16_t v; memcpy(&v, src + j * stride, 2);
+            if (is_max ? (v > bv) : (v < bv)) { bv = v; best = j; }
+        }
+        return best;
+    }
+    case NPY_USHORT: {
+        uint16_t bv; memcpy(&bv, src, 2);
+        for (npy_intp j = 1; j < len; j++) {
+            uint16_t v; memcpy(&v, src + j * stride, 2);
+            if (is_max ? (v > bv) : (v < bv)) { bv = v; best = j; }
+        }
+        return best;
+    }
+    case NPY_INT32: {
+        int32_t bv; memcpy(&bv, src, 4);
+        for (npy_intp j = 1; j < len; j++) {
+            int32_t v; memcpy(&v, src + j * stride, 4);
+            if (is_max ? (v > bv) : (v < bv)) { bv = v; best = j; }
+        }
+        return best;
+    }
+    case NPY_UINT32: {
+        uint32_t bv; memcpy(&bv, src, 4);
+        for (npy_intp j = 1; j < len; j++) {
+            uint32_t v; memcpy(&v, src + j * stride, 4);
+            if (is_max ? (v > bv) : (v < bv)) { bv = v; best = j; }
+        }
+        return best;
+    }
+    case NPY_INT64: {
+        int64_t bv; memcpy(&bv, src, 8);
+        for (npy_intp j = 1; j < len; j++) {
+            int64_t v; memcpy(&v, src + j * stride, 8);
+            if (is_max ? (v > bv) : (v < bv)) { bv = v; best = j; }
+        }
+        return best;
+    }
+    case NPY_UINT64: {
+        uint64_t bv; memcpy(&bv, src, 8);
+        for (npy_intp j = 1; j < len; j++) {
+            uint64_t v; memcpy(&v, src + j * stride, 8);
+            if (is_max ? (v > bv) : (v < bv)) { bv = v; best = j; }
+        }
+        return best;
+    }
+    case NPY_HALF: {
+        uint16_t h0; memcpy(&h0, src, 2);
+        float bv = replay_half_to_float(h0);
+        if (isnan(bv)) return 0;
+        for (npy_intp j = 1; j < len; j++) {
+            uint16_t hj; memcpy(&hj, src + j * stride, 2);
+            float v = replay_half_to_float(hj);
+            if (isnan(v)) return j;
+            if (is_max ? (v > bv) : (v < bv)) { bv = v; best = j; }
+        }
+        return best;
+    }
+    case NPY_FLOAT: {
+        float bv; memcpy(&bv, src, 4);
+        if (isnan(bv)) return 0;
+        for (npy_intp j = 1; j < len; j++) {
+            float v; memcpy(&v, src + j * stride, 4);
+            if (isnan(v)) return j;
+            if (is_max ? (v > bv) : (v < bv)) { bv = v; best = j; }
+        }
+        return best;
+    }
+    case NPY_DOUBLE: {
+        double bv; memcpy(&bv, src, 8);
+        if (isnan(bv)) return 0;
+        for (npy_intp j = 1; j < len; j++) {
+            double v; memcpy(&v, src + j * stride, 8);
+            if (isnan(v)) return j;
+            if (is_max ? (v > bv) : (v < bv)) { bv = v; best = j; }
+        }
+        return best;
+    }
+    case NPY_CFLOAT: {
+        float b[2]; memcpy(b, src, 8);
+        if (isnan(b[0]) || isnan(b[1])) return 0;
+        for (npy_intp j = 1; j < len; j++) {
+            float v[2]; memcpy(v, src + j * stride, 8);
+            if (isnan(v[0]) || isnan(v[1])) return j;
+            int better = is_max
+                ? (v[0] > b[0] || (v[0] == b[0] && v[1] > b[1]))
+                : (v[0] < b[0] || (v[0] == b[0] && v[1] < b[1]));
+            if (better) { b[0] = v[0]; b[1] = v[1]; best = j; }
+        }
+        return best;
+    }
+    case NPY_CDOUBLE: {
+        double b[2]; memcpy(b, src, 16);
+        if (isnan(b[0]) || isnan(b[1])) return 0;
+        for (npy_intp j = 1; j < len; j++) {
+            double v[2]; memcpy(v, src + j * stride, 16);
+            if (isnan(v[0]) || isnan(v[1])) return j;
+            int better = is_max
+                ? (v[0] > b[0] || (v[0] == b[0] && v[1] > b[1]))
+                : (v[0] < b[0] || (v[0] == b[0] && v[1] < b[1]));
+            if (better) { b[0] = v[0]; b[1] = v[1]; best = j; }
+        }
+        return best;
+    }
+    default:
+        return -1;
+    }
+}
+
+static int
+replay_elem_is_better_or_nan(const char *vp, const char *bp, int subop, int norm_t, int *is_nan)
+{
+    int is_max = (subop == ARGMAX_SUB);
+    *is_nan = 0;
+    switch (norm_t) {
+    case NPY_BOOL: {
+        uint8_t v, b; memcpy(&v, vp, 1); memcpy(&b, bp, 1);
+        int iv = v != 0, ib = b != 0;
+        if (is_max) { if (iv) { *is_nan = 1; return 1; } return 0; }
+        if (!iv) { *is_nan = 1; return 1; }
+        return iv != ib;
+    }
+    case NPY_BYTE:   { int8_t v, b; memcpy(&v, vp, 1); memcpy(&b, bp, 1); return is_max ? v > b : v < b; }
+    case NPY_UBYTE:  { uint8_t v, b; memcpy(&v, vp, 1); memcpy(&b, bp, 1); return is_max ? v > b : v < b; }
+    case NPY_SHORT:  { int16_t v, b; memcpy(&v, vp, 2); memcpy(&b, bp, 2); return is_max ? v > b : v < b; }
+    case NPY_USHORT: { uint16_t v, b; memcpy(&v, vp, 2); memcpy(&b, bp, 2); return is_max ? v > b : v < b; }
+    case NPY_INT32:  { int32_t v, b; memcpy(&v, vp, 4); memcpy(&b, bp, 4); return is_max ? v > b : v < b; }
+    case NPY_UINT32: { uint32_t v, b; memcpy(&v, vp, 4); memcpy(&b, bp, 4); return is_max ? v > b : v < b; }
+    case NPY_INT64:  { int64_t v, b; memcpy(&v, vp, 8); memcpy(&b, bp, 8); return is_max ? v > b : v < b; }
+    case NPY_UINT64: { uint64_t v, b; memcpy(&v, vp, 8); memcpy(&b, bp, 8); return is_max ? v > b : v < b; }
+    case NPY_HALF: {
+        uint16_t hv, hb; memcpy(&hv, vp, 2); memcpy(&hb, bp, 2);
+        float v = replay_half_to_float(hv), b = replay_half_to_float(hb);
+        if (isnan(v)) { *is_nan = 1; return 1; }
+        return is_max ? v > b : v < b;
+    }
+    case NPY_FLOAT: {
+        float v, b; memcpy(&v, vp, 4); memcpy(&b, bp, 4);
+        if (isnan(v)) { *is_nan = 1; return 1; }
+        return is_max ? v > b : v < b;
+    }
+    case NPY_DOUBLE: {
+        double v, b; memcpy(&v, vp, 8); memcpy(&b, bp, 8);
+        if (isnan(v)) { *is_nan = 1; return 1; }
+        return is_max ? v > b : v < b;
+    }
+    case NPY_CFLOAT: {
+        float v[2], b[2]; memcpy(v, vp, 8); memcpy(b, bp, 8);
+        if (isnan(v[0]) || isnan(v[1])) { *is_nan = 1; return 1; }
+        return is_max
+            ? (v[0] > b[0] || (v[0] == b[0] && v[1] > b[1]))
+            : (v[0] < b[0] || (v[0] == b[0] && v[1] < b[1]));
+    }
+    case NPY_CDOUBLE: {
+        double v[2], b[2]; memcpy(v, vp, 16); memcpy(b, bp, 16);
+        if (isnan(v[0]) || isnan(v[1])) { *is_nan = 1; return 1; }
+        return is_max
+            ? (v[0] > b[0] || (v[0] == b[0] && v[1] > b[1]))
+            : (v[0] < b[0] || (v[0] == b[0] && v[1] < b[1]));
+    }
+    default:
+        return 0;
+    }
+}
+
+static int
+replay_elem_is_early_stop(const char *vp, int subop, int norm_t)
+{
+    int is_max = (subop == ARGMAX_SUB);
+    switch (norm_t) {
+    case NPY_BOOL: {
+        uint8_t v; memcpy(&v, vp, 1);
+        return is_max ? (v != 0) : (v == 0);
+    }
+    case NPY_HALF: {
+        uint16_t hv; memcpy(&hv, vp, 2);
+        return isnan(replay_half_to_float(hv));
+    }
+    case NPY_FLOAT: {
+        float v; memcpy(&v, vp, 4);
+        return isnan(v);
+    }
+    case NPY_DOUBLE: {
+        double v; memcpy(&v, vp, 8);
+        return isnan(v);
+    }
+    case NPY_CFLOAT: {
+        float v[2]; memcpy(v, vp, 8);
+        return isnan(v[0]) || isnan(v[1]);
+    }
+    case NPY_CDOUBLE: {
+        double v[2]; memcpy(v, vp, 16);
+        return isnan(v[0]) || isnan(v[1]);
+    }
+    default:
+        return 0;
+    }
+}
+
+int
+replay_argmin_all_c_order(const BufSpec *in, int subop, int typenum, npy_intp *out_idx)
+{
+    npy_intp n = in->nelems;
+    if (n <= 0) return 0;
+    int norm_t = replay_normalize_typenum(typenum);
+    npy_intp es = (npy_intp)dtype_itemsize(typenum);
+    if (buf_is_c_contiguous(in) || in->ndim <= 1) {
+        npy_intp st = (in->ndim == 1) ? in->strides[0] : es;
+        npy_intp idx = replay_argmin_1d_strided((const char *)in->base_ptr, n, st, subop, norm_t);
+        if (idx < 0) return 0;
+        *out_idx = idx;
+        return 1;
+    }
+    int nd = in->ndim;
+    if (nd > MAX_DIMS) return 0;
+    const char *base = (const char *)in->base_ptr;
+    npy_intp coords[MAX_DIMS] = {0};
+    unsigned char best_val[16];
+    memcpy(best_val, base, (size_t)es);
+    npy_intp best = 0;
+    if (replay_elem_is_early_stop((const char *)best_val, subop, norm_t)) {
+        *out_idx = 0;
+        return 1;
+    }
+    for (npy_intp i = 1; i < n; i++) {
+        for (int d = nd - 1; d >= 0; d--) {
+            coords[d]++;
+            if (coords[d] < in->dims[d]) break;
+            coords[d] = 0;
+        }
+        npy_intp off = 0;
+        for (int d = 0; d < nd; d++) off += coords[d] * in->strides[d];
+        const char *vp = base + off;
+        int is_stop = 0;
+        if (replay_elem_is_better_or_nan(vp, (const char *)best_val, subop, norm_t, &is_stop)) {
+            best = i;
+            if (is_stop) break;
+            memcpy(best_val, vp, (size_t)es);
+        }
+    }
+    *out_idx = best;
+    return 1;
+}
+
+int
+replay_exec_argmin_last(BufSpec *in, npy_intp *dyn_ints, int dyn_idx, int subop, int typenum)
+{
+    npy_intp best = 0;
+    if (!replay_argmin_all_c_order(in, subop, typenum, &best)) return 0;
     dyn_ints[dyn_idx] = best;
+    return 1;
+}
+
+int
+replay_exec_argmin_gen(const BufSpec *in, BufSpec *out, int subop, int typenum, int axis, int keepdims)
+{
+    (void)keepdims;
+    if (in->nelems <= 0) return 0;
+    int norm_t = replay_normalize_typenum(typenum);
+    if (axis < 0) {
+        npy_intp idx = 0;
+        if (!replay_argmin_all_c_order(in, subop, typenum, &idx)) return 0;
+        int64_t val = (int64_t)idx;
+        memcpy(out->base_ptr, &val, sizeof(val));
+        return 1;
+    }
+    int nd = in->ndim;
+    if (axis >= nd || nd > MAX_DIMS) return 0;
+    npy_intp ax_len = in->dims[axis];
+    npy_intp ax_st = in->strides[axis];
+    const char *in_base = (const char *)in->base_ptr;
+    char *out_base = (char *)out->base_ptr;
+    int out_is_contig = buf_is_c_contiguous(out);
+    int out_keep = (out->ndim == nd);
+
+    int outer_axes[MAX_DIMS];
+    int out_ax_map[MAX_DIMS];
+    int n_outer = 0;
+    int od = 0;
+    for (int d = 0; d < nd; d++) {
+        if (d == axis) {
+            if (out_keep) od++;
+            continue;
+        }
+        outer_axes[n_outer] = d;
+        out_ax_map[n_outer] = od++;
+        n_outer++;
+    }
+    npy_intp outer_total = out->nelems;
+    npy_intp coords[MAX_DIMS] = {0};
+    for (npy_intp oi = 0; oi < outer_total; oi++) {
+        npy_intp ioff = 0, ooff = 0;
+        for (int k = 0; k < n_outer; k++) {
+            int d = outer_axes[k];
+            ioff += coords[k] * in->strides[d];
+            if (!out_is_contig) ooff += coords[k] * out->strides[out_ax_map[k]];
+        }
+        npy_intp idx = replay_argmin_1d_strided(in_base + ioff, ax_len, ax_st, subop, norm_t);
+        if (idx < 0) return 0;
+        int64_t val = (int64_t)idx;
+        if (out_is_contig) {
+            memcpy(out_base + oi * (npy_intp)sizeof(int64_t), &val, sizeof(val));
+        } else {
+            memcpy(out_base + ooff, &val, sizeof(val));
+        }
+        for (int k = n_outer - 1; k >= 0; k--) {
+            coords[k]++;
+            if (coords[k] < in->dims[outer_axes[k]]) break;
+            coords[k] = 0;
+        }
+    }
     return 1;
 }
 

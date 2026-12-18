@@ -123,6 +123,9 @@ _KNOWN_OP_NAMES = (
     "OP_TAKE_AXIS",
     "OP_GATHER_2D",
     "OP_SCATTER_AXIS",
+    "OP_REDUCE_GEN",
+    "OP_ARGMIN_GEN",
+    "OP_CHECK_COUNT",
 )
 
 _OPCODE_CACHE: dict[str, int] | None = None
