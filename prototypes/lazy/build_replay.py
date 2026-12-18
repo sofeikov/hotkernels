@@ -25,8 +25,15 @@ log = logging.getLogger(__name__)
 CC = "clang"
 # Directory containing the lazy prototype sources and built extensions.
 LAYER = Path(__file__).resolve().parent
-# C source file and Python extension module name.
-SOURCE, MODULE = LAYER / "_replay.c", "_replay"
+# C source and header files and Python extension module name.
+SOURCES = (
+    LAYER / "_replay.c",
+    LAYER / "_replay_parse.c",
+    LAYER / "_replay_kernels.c",
+    LAYER / "_replay_exec.c",
+)
+HEADERS = (LAYER / "_replay_internal.h",)
+MODULE = "_replay"
 # Compiler flags: optimised, PIC, shared library, strict FP rounding (no FMA contraction), warnings on.
 FLAGS = ("-O2", "-fPIC", "-shared", "-ffp-contract=off", "-Wall")
 # On macOS, extension symbols resolve against the hosting Python process at load time.
@@ -58,7 +65,8 @@ def build(force: bool = False) -> Path:
         subprocess.CalledProcessError: When compilation fails.
     """
     built = target()
-    if not force and built.exists() and built.stat().st_mtime >= SOURCE.stat().st_mtime:
+    newest_source = max(p.stat().st_mtime for p in (*SOURCES, *HEADERS))
+    if not force and built.exists() and built.stat().st_mtime >= newest_source:
         return built
     if shutil.which(CC) is None:
         raise NoCompiler(f"{CC} is not installed")
@@ -66,7 +74,7 @@ def build(force: bool = False) -> Path:
     inc = sysconfig.get_paths()["include"]
     includes = [f"-I{inc}", f"-I{os.path.join(inc, 'internal')}", f"-I{numpy.get_include()}"]
     staged = built.with_name(f".{built.name}.{os.getpid()}.tmp")
-    command = [CC, *flags, *includes, str(SOURCE), "-o", str(staged)]
+    command = [CC, *flags, *includes, *(str(s) for s in SOURCES), "-o", str(staged)]
     try:
         subprocess.run(command, check=True, capture_output=True, text=True)
         os.replace(staged, built)

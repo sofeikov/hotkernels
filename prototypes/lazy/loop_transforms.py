@@ -10,6 +10,7 @@ works on synthesized contiguous views of the input and output buffers.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from . import dependences
@@ -21,6 +22,18 @@ SCALAR_ELEMENTWISE_BATCH = "scalar-elementwise-batch"
 ROW_REDUCTION_BATCH = "row-reduction-batch"
 VECTOR_INNER_BATCH = "vector-inner-batch"
 FUSED_SCALAR_LOOP = "fused-scalar-loop"
+
+
+@dataclass
+class _VectorBatchState:
+    """Explicit mutable state tracked while lowering an inner vector loop."""
+
+    # Common inner row length across operands, once discovered.
+    row_len: int | None = None
+    # Common element typenum across operands, once discovered.
+    row_type: int | None = None
+    # Number of scratch buffers appended during lowering.
+    scratch_count: int = 0
 
 
 def _replay():
@@ -185,14 +198,10 @@ def _scalar_elementwise_body(ops: list[dict[str, Any]], bufs: list[Any], target_
     vector_of: dict[int, int] = {}
     loaded_views: dict[int, int] = {}
     new_ops: list[dict[str, Any]] = []
-    scratch_count = 0
 
     def add_scratch(typenum: int) -> int:
         """Append one batch scratch buffer in the planned buffer list."""
-        nonlocal scratch_count
-        bid = _append_scratch(planned, typenum, count)
-        scratch_count += 1
-        return bid
+        return _append_scratch(planned, typenum, count)
 
     for op in ops:
         oc = int(op.get("opcode", -1))
@@ -297,6 +306,7 @@ def _scalar_elementwise_body(ops: list[dict[str, Any]], bufs: list[Any], target_
             continue
         return None
 
+    scratch_count = sum(1 for b in planned[len(bufs):] if int(b.kind) == int(codes.BUF_SCRATCH))
     bufs[:] = planned
     return new_ops, scratch_count
 
@@ -406,14 +416,12 @@ def _row_reduction_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot:
     if total > replay.MAX_TAPE_ELEMS:
         return None
 
-    scratch_count = 0
     mapped: dict[int, int] = {}
     vector_of: dict[int, int] = {}
     new_ops: list[dict[str, Any]] = []
 
     def add_scratch(shape: tuple[int, ...], typenum: int) -> int:
         """Append one scratch buffer with the given shape and type."""
-        nonlocal scratch_count
         itemsize = int(replay._typenum_to_dtype(typenum).itemsize)
         strides = []
         step = itemsize
@@ -423,7 +431,6 @@ def _row_reduction_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot:
         kind = int(codes.BUF_SCRATCH)
         planned.append(_make_buf(kind, typenum, shape, tuple(reversed(strides)),
                                  contiguous=True))
-        scratch_count += 1
         return len(planned) - 1
 
     def map_input(bid: int) -> int | None:
@@ -546,6 +553,7 @@ def _row_reduction_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot:
         "in_bufs": (vector_of[out_sid],),
         "out": out_view,
     })
+    scratch_count = sum(1 for b in planned[len(bufs):] if int(b.kind) == int(codes.BUF_SCRATCH))
     bufs[:] = planned
     return new_ops, scratch_count
 
@@ -589,16 +597,13 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
         return None
 
     planned = list(bufs)
-    row_len: int | None = None
-    row_type: int | None = None
+    state = _VectorBatchState()
     mapped: dict[int, int] = {}
     vector_of: dict[int, int] = {}
     new_ops: list[dict[str, Any]] = []
-    scratch_count = 0
 
     def add_scratch(shape: tuple[int, ...], typenum: int) -> int:
         """Append one contiguous scratch buffer with the given shape and typenum."""
-        nonlocal scratch_count
         itemsize = int(replay._typenum_to_dtype(typenum).itemsize)
         strides: list[int] = []
         step = itemsize
@@ -609,7 +614,7 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
             raise ValueError("batch scratch exceeds MAX_TAPE_ELEMS")
         planned.append(_make_buf(int(codes.BUF_SCRATCH), typenum, shape,
                                  tuple(reversed(strides)), contiguous=True))
-        scratch_count += 1
+        state.scratch_count += 1
         return len(planned) - 1
 
     def batch_view(bid: int) -> int | None:
@@ -625,8 +630,8 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
         coeff = terms.pop(int(target_slot))
         if coeff <= 0 or len(info.shape) != 1 or len(info.strides) != 1:
             return None
-        if row_len is not None and (int(info.shape[0]) != row_len
-                                    or int(info.typenum) != row_type):
+        if state.row_len is not None and (int(info.shape[0]) != state.row_len
+                                          or int(info.typenum) != state.row_type):
             return None
         parent = int(info.parent)
         if parent < 0 or parent >= len(planned):
@@ -642,7 +647,6 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
 
     def map_input(bid: int) -> int | None:
         """Map an elementwise input buffer into the batched address space."""
-        nonlocal row_len, row_type
         if bid in mapped:
             return mapped[bid]
         info = bufs[bid]
@@ -652,45 +656,44 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
                 view = batch_view(bid)
                 if view is None:
                     return None
-                if row_len is None:
-                    row_len = int(info.shape[0])
-                    row_type = int(info.typenum)
+                if state.row_len is None:
+                    state.row_len = int(info.shape[0])
+                    state.row_type = int(info.typenum)
                 return view
             # A loop-invariant view (for example the outer column) broadcasts.
             if len(info.shape) != 1:
                 return None
-            if row_len is None:
-                row_len = int(info.shape[0])
-                row_type = int(info.typenum)
-            elif int(info.shape[0]) != row_len or int(info.typenum) != row_type:
+            if state.row_len is None:
+                state.row_len = int(info.shape[0])
+                state.row_type = int(info.typenum)
+            elif int(info.shape[0]) != state.row_len or int(info.typenum) != state.row_type:
                 return None
             return bid
         if len(info.shape) == 1:
-            if row_len is None:
-                row_len = int(info.shape[0])
-                row_type = int(info.typenum)
-            elif int(info.shape[0]) != row_len or int(info.typenum) != row_type:
+            if state.row_len is None:
+                state.row_len = int(info.shape[0])
+                state.row_type = int(info.typenum)
+            elif int(info.shape[0]) != state.row_len or int(info.typenum) != state.row_type:
                 return None
             return bid
         return None
 
     def output_scratch(op_bid: int, typenum: int) -> int | None:
         """Allocate the batch scratch for an elementwise op output buffer."""
-        nonlocal row_len, row_type
         if op_bid < 0 or op_bid >= len(bufs):
             return None
         out_info = bufs[op_bid]
         if (int(out_info.parent) >= 0 or int(out_info.kind) != int(codes.BUF_SCRATCH)
                 or len(out_info.shape) != 1):
             return None
-        if row_len is not None and int(out_info.shape[0]) != row_len:
+        if state.row_len is not None and int(out_info.shape[0]) != state.row_len:
             return None
-        if row_len is None:
-            row_len = int(out_info.shape[0])
-            row_type = int(out_info.typenum)
-        if row_type is None or int(out_info.typenum) != row_type:
+        if state.row_len is None:
+            state.row_len = int(out_info.shape[0])
+            state.row_type = int(out_info.typenum)
+        if state.row_type is None or int(out_info.typenum) != state.row_type:
             return None
-        new_out = add_scratch((count, row_len), typenum)
+        new_out = add_scratch((count, state.row_len), typenum)
         mapped[op_bid] = new_out
         return new_out
 
@@ -772,7 +775,7 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
             new_ops.append(new_op)
             continue
         if oc == sum_all:
-            if row_len is None:
+            if state.row_len is None:
                 return None
             in_bids = op.get("in_bufs", ())
             if len(in_bids) != 1:
@@ -785,11 +788,11 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
             else:
                 mapped_in = mapped[in_bid]
             batch_info = planned[mapped_in]
-            if list(batch_info.shape) != [count, row_len]:
+            if list(batch_info.shape) != [count, state.row_len]:
                 return None
             if int(batch_info.typenum) != int(codes.NPY_DOUBLE):
                 return None
-            if tuple(int(s) for s in batch_info.strides) != (row_len * 8, 8):
+            if tuple(int(s) for s in batch_info.strides) != (state.row_len * 8, 8):
                 return None
             sum_buf = add_scratch((count,), int(codes.NPY_DOUBLE))
             new_ops.append({
@@ -797,7 +800,7 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
                 "in_bufs": (mapped_in,),
                 "out": sum_buf,
                 "n": count,
-                "k": row_len,
+                "k": state.row_len,
             })
             vector_of[int(op.get("out", -1))] = sum_buf
             continue
@@ -849,7 +852,7 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
             continue
         return None
 
-    if row_len is None or row_type is None:
+    if state.row_len is None or state.row_type is None:
         return None
     store = ops[-1]
     out_sid = int(store.get("in_scalar0", -1))
@@ -896,7 +899,7 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
         "out": out_view,
     })
     bufs[:] = planned
-    return new_ops, scratch_count
+    return new_ops, state.scratch_count
 
 
 def _scalar_access(bufs: list[Any], bid: int, opcode: int, op: dict[str, Any],
