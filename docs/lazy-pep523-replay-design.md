@@ -412,6 +412,41 @@ For example, in `attention` at `--size large`, `block` runs four times in a chai
 - **Identity and view returns:** `RET_INPUT_ARRAY` returns `in->cur_obj`, so returning a mutated `LazyArray` leaf preserves object identity (`res is a`). Returning a view of a `LazyArray` input remains aborted (`RET_VIEW`).
 - **Large-tensor kernel fast paths:** Profiling large `attention` (`256 × 1024`) showed two bottlenecks in generic C loops: `replay_exec_cast_gen` ran a per-element switch for every N-D contiguous cast, and `replay_exec_reduce_last` ran a single-lane scalar branch for `RED_MAX`/`RED_MIN`. We add N-D contiguous and inner-contiguous typed loops to `replay_exec_cast_gen` for common exact widening/narrowing pairs (`float32 <-> float64`, `int32/int64/bool -> float32/float64`, `float32/float64/complex64 -> complex128`), and a 4-lane fast path for finite non-zero `RED_MAX`/`RED_MIN` that delegates any row containing `NaN` or `0.0` to the exact scalar NaN/signed-zero handler.
 
+### What changed in the building (issue 535)
+
+- **Immediate tape teardown on `replay.clear()`:** `CodeEntry` nodes are tracked on an intrusive `replay_live_entries` list so `replay.clear()` immediately frees every compiled tape and its `scratch_arena`, returning `stats()["scratch_bytes"]` to `0` instead of waiting for code re-entry or garbage collection.
+- **CPython 3.12–3.14 exclusive-ownership calibration:** CPython 3.14 uses borrowed stack references, so `_lazy_input_is_mutable()` calibrates `_UNSHARED_SLOT_RC` at import time (`sys.getrefcount` of an object held by one slot and one local) alongside the C `Py_REFCNT == 2` check on `_Cell` and `Node`.
+- **Zero-op and lazy-input post-trace fallback:** When post-trace compilation aborts with zero recorded ops or with `lazy_inputs`, `_trace_and_compile_attempt()` returns `TRACE_ABORTED` instead of `_unwrap_value()` so CPython re-runs the function with the caller's original `LazyArray` objects.
+- **Outer-loop convergence test thresholds:** `tests/test_lazy_loop_convergence.py` raises its large-vector and grid test sizes (`_OUTER_VEC = 270_000`, `_OUTER_GRID = (520, 520)`) to stay above the new `MAX_TAPE_ELEMS = 262_144` limit.
+
+### Native benchmarks (issue 535)
+
+Single-threaded native `replay_time` (`--size large`, quickest of 3 rounds, `OPENBLAS_NUM_THREADS=1`; x86-64 pinned with `taskset -c 0`, all results bit-exact against plain NumPy):
+
+| Program | ARM64 `lazy+fuse` (ms) | ARM64 `replay` (ms) | ARM64 vs `lazy+fuse` | ARM64 vs NumPy | x86-64 `lazy+fuse` (ms) | x86-64 `replay` (ms) | x86-64 vs `lazy+fuse` | x86-64 vs NumPy | `hits` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `attention` | 31.35 | 27.59 | **1.14x** | 1.09x | 69.36 | 63.18 | **1.10x** | 1.07x | 12 |
+| `make_decision` | 68.79 | 22.41 | **3.07x** | 6.41x | 103.91 | 16.37 | **6.35x** | 12.04x | 3 |
+| `seidel_2d` | 48.57 | 2.50 | **19.39x** | 20.54x | 50.80 | 1.94 | **26.24x** | 27.29x | 3 |
+| `wdist` | 4.16 | 0.40 | **10.46x** | 14.54x | 5.70 | 0.51 | **11.24x** | 15.34x | 3 |
+| `perceptron` | 24.04 | 16.59 | 1.45x | 2.08x | 39.77 | 36.72 | 1.08x | 1.44x | 570 |
+| `cavity_flow` | 62.78 | 41.10 | 1.53x | 3.97x | 74.40 | 44.86 | 1.66x | 5.58x | 3 |
+| `gray_scott` | 75.20 | 46.79 | 1.61x | 2.39x | 77.99 | 40.57 | 1.92x | 3.43x | 3 |
+| `wave` | 67.21 | 24.25 | 2.77x | 3.96x | 75.77 | 16.52 | 4.59x | 6.69x | 3 |
+| `regression` | 33.03 | 33.19 | 1.00x | 1.18x | 72.88 | 74.14 | 0.98x | 1.08x | 0 |
+| `veros_eos` | 73.72 | 74.16 | 0.99x | 1.80x | 119.10 | 120.80 | 0.99x | 3.09x | 0 |
+| `veros_isoneutral` | 197.60 | 209.04 | 0.95x | 1.10x | 375.66 | 376.67 | 1.00x | 1.53x | 0 |
+| `veros_tke` | 104.66 | 110.06 | 0.95x | 1.00x | 170.89 | 174.60 | 0.98x | 1.43x | 0 |
+| `hdiff` | 31.57 | 35.08 | 0.90x | 2.21x | 77.65 | 77.57 | 1.00x | 4.10x | 0 |
+| `black_scholes` | 93.81 | 92.49 | 1.01x | 1.04x | 95.85 | 95.05 | 1.01x | 1.39x | 0 |
+
+Nightly `fusion_time --size large --runs 3 --replay` (`--memory default` on x86-64, C core + fused kernels + replay enabled, matching `.github/workflows/nightly.yml`):
+
+- **ARM64 (Apple M1 Pro, Python 3.14.6):** `attention` **28.96 ms** vs `32.73 ms` `lazy` (**1.13x** vs `lazy`, **1.06x** vs NumPy, **1.11x** vs `installed`); `make_decision` **22.92 ms** (**6.32x** vs NumPy); `seidel_2d` **2.62 ms** (**19.19x** vs NumPy); `wdist` **0.41 ms** (**14.20x** vs NumPy); `veros_eos` **77.37 ms** (**1.91x** vs NumPy); `veros_isoneutral` **204.54 ms** (**1.14x** vs NumPy); `veros_tke` **96.26 ms** (**1.11x** vs NumPy).
+- **x86-64 (Intel Core i5-14600KF, Python 3.14.10):** `attention` **65.83 ms** vs `68.50 ms` `installed` (**1.06x** vs NumPy); `make_decision` **16.09 ms** (**11.99x** vs NumPy); `seidel_2d` **1.63 ms** (**21.32x** vs NumPy); `wdist` **0.54 ms** (**13.65x** vs NumPy); `veros_eos` **115.55 ms** (**3.25x** vs NumPy); `veros_isoneutral` **373.56 ms** (**1.53x** vs NumPy); `veros_tke` **172.65 ms** (**1.60x** vs NumPy).
+- **Scratch arena footprint (`attention.block`):** Naive scratch sum of **20,475,904 bytes** packs into **9,967,616 bytes** (**2.05x** reduction; **11,022,336 bytes** total across both `block` and `layer_norm` tapes, under the **32 MiB** per-tape and **128 MiB** global caps).
+- **Cold-path rejected-call overhead:** On 200,000 calls to an uneligible Python function, overhead is **+15.19 ns** (`41.64 ns -> 56.83 ns`) on ARM64 and **+33.63 ns** (`41.46 ns -> 75.09 ns`) on x86-64.
+
 ## Recommendation and next steps
 
 The prototype demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on Apple M1 Pro (CPython 3.12), and **1.30x–1.35x** over `install()` (**1.49x–1.60x** over NumPy) on Linux x86-64 (CPython 3.13), on both `perceptron` and `char_rnn`, 100% bit-exact. The frame-access code is isolated behind the per-version shim in section 2, which covers CPython 3.12, 3.13 and 3.14 GIL builds.
