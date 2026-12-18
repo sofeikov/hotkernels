@@ -269,6 +269,7 @@ replay_code_entry_clear_tapes(CodeEntry *e)
         e->tapes[i] = NULL;
     }
     e->n_tapes = 0;
+    Py_CLEAR(e->outer_runner);
 }
 
 void
