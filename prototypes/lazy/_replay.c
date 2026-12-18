@@ -442,6 +442,9 @@ typedef struct {
     void *base_ptr;        /* working pointer during tape_execute */
     int parent;            /* parent buffer id for BUF_VIEW, else -1 */
     npy_intp offset;       /* byte offset from parent pointer for BUF_VIEW */
+    int mutated;           /* 1 if this BUF_INPUT root is transactionally shadowed */
+    void *shadow_ptr;      /* transient shadow allocation during one tape_execute */
+    void *orig_ptr;        /* caller's data pointer saved for commit during one execution */
 } BufSpec;
 
 enum {
@@ -452,6 +455,8 @@ enum {
     IN_SCALAR_INT = 4,     /* exact int argument == expected_int */
     IN_SCALAR_FLOAT = 5,   /* exact float argument == expected_float (bits) */
     IN_DICT_FAST = 6,      /* watched dict header for arg_idx */
+    IN_MODULE = 7,         /* argument is the exact NumPy/LazyNumPy namespace object */
+    IN_NP_FLOAT64 = 8,     /* np.float64 scalar argument (strong scalar, exact bits) */
 };
 
 typedef struct {
@@ -469,6 +474,7 @@ typedef struct {
     PyObject *cached_dict; /* borrowed; valid iff dict_wd->alive */
     int dict_fast_idx;     /* index into InputSpec of associated IN_DICT_FAST, or -1 */
     PyArrayObject *cached_arr; /* borrowed when fast dict matches */
+    PyArrayObject *cur_arr;    /* borrowed pointer for the current call only (for RET_INPUT_ARRAY) */
     /* For IN_INT_LIST: */
     int list_len;
     int dyn_offset;
@@ -476,6 +482,8 @@ typedef struct {
     /* For IN_SCALAR_INT / IN_SCALAR_FLOAT: */
     int64_t expected_int;
     uint64_t expected_float_bits;
+    /* For IN_MODULE: strong ref to the exact module object passed at trace time. */
+    PyObject *expected_module;
 } InputSpec;
 
 enum {
@@ -589,6 +597,7 @@ enum {
     RET_DICT = 6,
     RET_NP_SCALAR = 7,
     RET_DYN_INT = 8,
+    RET_INPUT_ARRAY = 9,
 };
 
 typedef struct {
@@ -910,6 +919,7 @@ tape_free(Tape *t)
     }
     for (int i = 0; i < t->n_inputs; i++) {
         Py_XDECREF(t->inputs[i].key);
+        Py_XDECREF(t->inputs[i].expected_module);
         watched_dict_decref(t->inputs[i].dict_wd);
         free(t->inputs[i].dyn_bounds);
     }
@@ -1823,6 +1833,32 @@ check_ndarray(PyObject *obj, const InputSpec *in, void **out_data)
     return 1;
 }
 
+static void
+buf_byte_span(const BufSpec *b, const void *data, uintptr_t *lo, uintptr_t *hi)
+{
+    if (b->nelems <= 0 || data == NULL) {
+        *lo = 0;
+        *hi = 0;
+        return;
+    }
+    npy_intp min_off = 0;
+    npy_intp max_off = 0;
+    for (int d = 0; d < b->ndim; d++) {
+        if (b->dims[d] <= 1) {
+            continue;
+        }
+        npy_intp extent = (b->dims[d] - 1) * b->strides[d];
+        if (extent < 0) {
+            min_off += extent;
+        } else {
+            max_off += extent;
+        }
+    }
+    uintptr_t base = (uintptr_t)data;
+    *lo = (uintptr_t)((intptr_t)base + min_off);
+    *hi = (uintptr_t)((intptr_t)base + max_off + (npy_intp)dtype_itemsize(b->typenum));
+}
+
 static int
 tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_globals, PyObject *f_builtins)
 {
@@ -1866,14 +1902,16 @@ tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_global
     /* Track which IN_DICT_FAST headers matched on fast path. */
     int dict_fast_ok[MAX_ARGS] = {0};
     for (int i = 0; i < t->n_inputs; i++) {
-        const InputSpec *in = &t->inputs[i];
+        InputSpec *in = &t->inputs[i];
         switch (in->kind) {
         case IN_ARG_ARRAY: {
+            PyObject *arg = frame_local_get(frame, in->arg_idx);
             void *ptr = NULL;
-            if (!check_ndarray(frame_local_get(frame, in->arg_idx), in, &ptr)) {
+            if (!check_ndarray(arg, in, &ptr)) {
                 return 0;
             }
             t->live_ptrs[in->buf_id] = ptr;
+            in->cur_arr = (PyArrayObject *)arg;
             break;
         }
         case IN_DICT_FAST: {
@@ -1908,6 +1946,7 @@ tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_global
                 return 0;
             }
             t->live_ptrs[in->buf_id] = ptr;
+            in->cur_arr = (PyArrayObject *)obj;
             break;
         }
         case IN_GLOBAL_ARRAY: {
@@ -1917,6 +1956,7 @@ tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_global
                 return 0;
             }
             t->live_ptrs[in->buf_id] = ptr;
+            in->cur_arr = in->cached_arr;
             break;
         }
         case IN_INT_LIST: {
@@ -1974,6 +2014,54 @@ tape_check_guards(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_global
             }
             break;
         }
+        case IN_MODULE: {
+            PyObject *v = frame_local_get(frame, in->arg_idx);
+            if (v == NULL || v != in->expected_module) {
+                return 0;
+            }
+            break;
+        }
+        case IN_NP_FLOAT64: {
+            PyObject *v = frame_local_get(frame, in->arg_idx);
+            if (v == NULL || !PyArray_IsScalar(v, Double)) {
+                return 0;
+            }
+            double dv = PyFloat_AsDouble(v);
+            if (dv == -1.0 && PyErr_Occurred()) {
+                PyErr_Clear();
+                return 0;
+            }
+            uint64_t bits;
+            memcpy(&bits, &dv, sizeof(bits));
+            if (bits != in->expected_float_bits) {
+                return 0;
+            }
+            break;
+        }
+        }
+    }
+    /* A shadowed input root cannot be staged exactly if another input root
+     * overlaps it at run time (the alias relation is not fixed by shape/strides). */
+    for (int i = 0; i < t->n_bufs; i++) {
+        const BufSpec *bi = &t->bufs[i];
+        if (bi->kind != BUF_INPUT || !bi->mutated || bi->nelems <= 0) {
+            continue;
+        }
+        uintptr_t ilo, ihi;
+        buf_byte_span(bi, t->live_ptrs[i], &ilo, &ihi);
+        for (int j = 0; j < t->n_bufs; j++) {
+            if (j == i) {
+                continue;
+            }
+            const BufSpec *bj = &t->bufs[j];
+            if (bj->kind != BUF_INPUT || bj->nelems <= 0) {
+                continue;
+            }
+            uintptr_t jlo, jhi;
+            buf_byte_span(bj, t->live_ptrs[j], &jlo, &jhi);
+            if (ilo < jhi && jlo < ihi) {
+                return 0;
+            }
         }
     }
     return 1;
@@ -1990,6 +2078,19 @@ build_return_node(Tape *t, int idx)
     switch (r->kind) {
     case RET_ARRAY:
         return Py_NewRef((PyObject *)t->out_arrs[r->slot]);
+    case RET_INPUT_ARRAY: {
+        for (int i = 0; i < t->n_inputs; i++) {
+            InputSpec *in = &t->inputs[i];
+            if ((in->kind == IN_ARG_ARRAY || in->kind == IN_DICT_ARRAY || in->kind == IN_GLOBAL_ARRAY)
+                    && in->buf_id == r->slot) {
+                if (in->cur_arr == NULL) {
+                    return NULL;
+                }
+                return Py_NewRef((PyObject *)in->cur_arr);
+            }
+        }
+        return NULL;
+    }
     case RET_FLOAT:
         return PyFloat_FromDouble(scalar_as_double(&t->scalars[r->slot]));
     case RET_NP_FLOAT64: {
@@ -2069,37 +2170,70 @@ build_return_node(Tape *t, int idx)
 /* Flat C Tape VM execution                                                  */
 /* ------------------------------------------------------------------------- */
 
+static void
+tape_free_shadows(Tape *t)
+{
+    for (int i = 0; i < t->n_bufs; i++) {
+        BufSpec *b = &t->bufs[i];
+        if (b->shadow_ptr != NULL) {
+            free(b->shadow_ptr);
+            b->shadow_ptr = NULL;
+        }
+        b->orig_ptr = NULL;
+    }
+}
+
+static void
+tape_discard_outputs(Tape *t)
+{
+    for (int i = 0; i < t->n_bufs; i++) {
+        Py_CLEAR(t->out_arrs[i]);
+    }
+    tape_free_shadows(t);
+}
+
 /* Return codes for tape_execute:
- *   1 = success (result written to *out_result)
- *   0 = transactional fallback (FP exception or runtime bounds check)
- *  -1 = allocation error (Python exception set)
+ *   1 = success (result written to *out_result, shadows committed)
+ *   0 = transactional fallback (FP exception or runtime bounds check, shadows discarded)
+ *  -1 = allocation error (Python exception set, shadows discarded)
  */
 static int
 tape_execute(Tape *t, PyObject **out_result)
 {
     unsigned int err_mask = current_err_mask();
 
-    /* Prepare buffer pointers: scratch is pre-allocated, outputs get fresh ndarrays. */
+    /* Prepare buffer pointers: scratch is pre-allocated, outputs get fresh ndarrays,
+     * and mutated input roots get private shadow buffers copied from the caller. */
     for (int i = 0; i < t->n_bufs; i++) {
         BufSpec *b = &t->bufs[i];
         t->out_arrs[i] = NULL;
+        b->shadow_ptr = NULL;
+        b->orig_ptr = NULL;
         if (b->kind == BUF_SCRATCH) {
             t->live_ptrs[i] = b->scratch_ptr;
         } else if (b->kind == BUF_OUTPUT) {
             PyArrayObject *arr = (PyArrayObject *)PyArray_SimpleNew(b->ndim, b->dims, b->typenum);
             if (arr == NULL) {
-                for (int j = 0; j < i; j++) {
-                    Py_CLEAR(t->out_arrs[j]);
-                }
+                tape_discard_outputs(t);
                 return -1;
             }
             t->out_arrs[i] = arr;
             t->live_ptrs[i] = PyArray_DATA(arr);
+        } else if (b->kind == BUF_INPUT && b->mutated && b->nelems > 0) {
+            size_t alloc_sz = ((b->nbytes + SCRATCH_ALIGN - 1) / SCRATCH_ALIGN) * SCRATCH_ALIGN;
+            void *shadow = NULL;
+            if (posix_memalign(&shadow, SCRATCH_ALIGN, alloc_sz) != 0 || shadow == NULL) {
+                tape_discard_outputs(t);
+                PyErr_NoMemory();
+                return -1;
+            }
+            memcpy(shadow, t->live_ptrs[i], b->nbytes);
+            b->orig_ptr = t->live_ptrs[i];
+            b->shadow_ptr = shadow;
+            t->live_ptrs[i] = shadow;
         } else if (b->kind == BUF_VIEW) {
             if (b->parent < 0 || b->parent >= i) {
-                for (int j = 0; j < i; j++) {
-                    Py_CLEAR(t->out_arrs[j]);
-                }
+                tape_discard_outputs(t);
                 return 0;
             }
             t->live_ptrs[i] = (char *)t->live_ptrs[b->parent] + b->offset;
@@ -2521,10 +2655,14 @@ tape_execute(Tape *t, PyObject **out_result)
             const BufSpec *db = &t->bufs[op->out_buf];
             npy_intp es = (npy_intp)dtype_itemsize(db->typenum);
             char *dst = (char *)ptrs[op->out_buf] + op->m * es;
-            const ScalarVal *sv = &scalars[op->in_scalar0];
-            unsigned char tmp[16];
-            scalar_to_bytes(sv, db->typenum, tmp);
-            memcpy(dst, tmp, (size_t)es);
+            if (op->in_scalar0 >= 0) {
+                const ScalarVal *sv = &scalars[op->in_scalar0];
+                unsigned char tmp[16];
+                scalar_to_bytes(sv, db->typenum, tmp);
+                memcpy(dst, tmp, (size_t)es);
+            } else {
+                scalar_to_bytes(&op->c0v, db->typenum, dst);
+            }
             break;
         }
         case OP_CAST_GEN: {
@@ -2560,11 +2698,24 @@ tape_execute(Tape *t, PyObject **out_result)
     }
 
     PyObject *ret = build_return_node(t, t->ret_root);
+    if (ret == NULL) {
+        tape_discard_outputs(t);
+        return -1;
+    }
+    /* Clean replay: commit mutated input roots and release all transient storage. */
+    for (int i = 0; i < t->n_bufs; i++) {
+        BufSpec *b = &t->bufs[i];
+        if (b->kind == BUF_INPUT && b->mutated && b->shadow_ptr != NULL) {
+            if (b->nelems > 0) {
+                memcpy(b->orig_ptr, b->shadow_ptr, b->nbytes);
+            }
+            free(b->shadow_ptr);
+            b->shadow_ptr = NULL;
+            b->orig_ptr = NULL;
+        }
+    }
     for (int i = 0; i < t->n_bufs; i++) {
         Py_CLEAR(t->out_arrs[i]);
-    }
-    if (ret == NULL) {
-        return -1;
     }
     *out_result = ret;
     return 1;
@@ -2572,9 +2723,7 @@ tape_execute(Tape *t, PyObject **out_result)
 runtime_fallback:
     g_stats.runtime_fallbacks++;
 discard_and_fallback:
-    for (int i = 0; i < t->n_bufs; i++) {
-        Py_CLEAR(t->out_arrs[i]);
-    }
+    tape_discard_outputs(t);
     return 0;
 }
 
@@ -3007,6 +3156,7 @@ py_register_tape(PyObject *self, PyObject *args)
         }
         if ((tmp_kind = PyDict_GetItemString(b, "parent")) != NULL) bs->parent = (int)PyLong_AsLong(tmp_kind);
         if ((tmp_kind = PyDict_GetItemString(b, "offset")) != NULL) bs->offset = PyLong_AsSsize_t(tmp_kind);
+        if ((tmp_kind = PyDict_GetItemString(b, "mutated")) != NULL) bs->mutated = PyObject_IsTrue(tmp_kind);
         if (bs->kind == BUF_SCRATCH) {
             size_t alloc_sz = ((bs->nbytes + SCRATCH_ALIGN - 1) / SCRATCH_ALIGN) * SCRATCH_ALIGN;
             if (posix_memalign(&bs->scratch_ptr, SCRATCH_ALIGN, alloc_sz) != 0) {
@@ -3053,6 +3203,10 @@ py_register_tape(PyObject *self, PyObject *args)
                 in->dict_ver = in->dict_wd->ver;
                 in->cached_dict = dobj;
             }
+        } else if (in->kind == IN_MODULE) {
+            PyObject *mobj = PyDict_GetItemString(d, "module_obj");
+            if (mobj == NULL) goto fail;
+            in->expected_module = Py_NewRef(mobj);
         } else if (in->kind == IN_INT_LIST) {
             in->list_len = (int)PyLong_AsLong(PyDict_GetItemString(d, "list_len"));
             in->dyn_offset = (int)PyLong_AsLong(PyDict_GetItemString(d, "dyn_offset"));
@@ -3067,7 +3221,7 @@ py_register_tape(PyObject *self, PyObject *args)
             }
         } else if (in->kind == IN_SCALAR_INT) {
             in->expected_int = (int64_t)PyLong_AsLongLong(PyDict_GetItemString(d, "value"));
-        } else if (in->kind == IN_SCALAR_FLOAT) {
+        } else if (in->kind == IN_SCALAR_FLOAT || in->kind == IN_NP_FLOAT64) {
             double dv = PyFloat_AsDouble(PyDict_GetItemString(d, "value"));
             memcpy(&in->expected_float_bits, &dv, sizeof(dv));
         }
@@ -3431,6 +3585,8 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "IN_SCALAR_INT", IN_SCALAR_INT) < 0 ||
         PyModule_AddIntConstant(m, "IN_SCALAR_FLOAT", IN_SCALAR_FLOAT) < 0 ||
         PyModule_AddIntConstant(m, "IN_DICT_FAST", IN_DICT_FAST) < 0 ||
+        PyModule_AddIntConstant(m, "IN_MODULE", IN_MODULE) < 0 ||
+        PyModule_AddIntConstant(m, "IN_NP_FLOAT64", IN_NP_FLOAT64) < 0 ||
         PyModule_AddIntConstant(m, "OP_MATMUL", OP_MATMUL) < 0 ||
         PyModule_AddIntConstant(m, "OP_UFUNC_UNARY", OP_UFUNC_UNARY) < 0 ||
         PyModule_AddIntConstant(m, "OP_UFUNC_BINARY", OP_UFUNC_BINARY) < 0 ||
@@ -3489,6 +3645,7 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "SBIN_MUL", SBIN_MUL) < 0 ||
         PyModule_AddIntConstant(m, "SBIN_DIV", SBIN_DIV) < 0 ||
         PyModule_AddIntConstant(m, "RET_ARRAY", RET_ARRAY) < 0 ||
+        PyModule_AddIntConstant(m, "RET_INPUT_ARRAY", RET_INPUT_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "RET_FLOAT", RET_FLOAT) < 0 ||
         PyModule_AddIntConstant(m, "RET_NP_FLOAT64", RET_NP_FLOAT64) < 0 ||
         PyModule_AddIntConstant(m, "RET_CONST", RET_CONST) < 0 ||

@@ -1,6 +1,6 @@
 # Loop-aware specialization and optimization in the lazy layer
 
-**Status: proposal for review; the Phase 0 benchmark suite, differential harness and baseline in [#541](https://github.com/sofeikov/hotkernels/issues/541) are implemented. No loop capture or optimization is built yet.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
+**Status: proposal for review; the Phase 0 benchmark suite, differential harness and baseline in [#541](https://github.com/sofeikov/hotkernels/issues/541), and the Phase 2 transactional writes and writable views in [#543](https://github.com/sofeikov/hotkernels/issues/543) are implemented. No loop capture or optimization is built yet.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
 
 ## Summary
 
@@ -19,7 +19,7 @@
 Loops are where that stops:
 
 - The tape is straight-line. Small `make_decision` works only because its 8,192-row loop is unrolled into ~49k ops and compiled in ~0.7 s; the large 81,920-row version needs ~491k ops and gets 0 hits. Any real loop-shaped function hits the same wall.
-- Mutating loops and views generally abort tracing: replay requires pure functions, and views are read-only in the current increment. All four `loops.py` programs (from issue 298) write into arrays or views and still read no replay benefit; they sit at parity with eager `hotkernels.install()`.
+- Before #543, mutating loops and views aborted tracing: replay required pure functions, and views were read-only. All four `loops.py` programs (from issue 298) write into arrays or views and read no replay benefit at parity with eager `hotkernels.install()`. #543 now stages caller and global writes in shadows with transactional fallback and supports writable static views, so the small mutating loops replay (see [Phase 2](#phase-2-transactional-writes-and-writable-views-543)).
 - The lazy/fused path handles large-array time loops but has no loop or dependence model: it builds/plans per iteration, and loops over rows or elements below `AT_ONCE_BELOW` are made at once with no graph. There is no notion of an independent iteration, a reduction or a stencil dependence.
 
 Writing a loop down as thousands of unrolled nodes costs compile time, tape memory and code size, and throws away the object an optimizer needs: the loop itself. The same loop body could be executed in C with the induction variable as a slot and the per-iteration operations fused, with loop-invariant guards hoisted once.
@@ -388,6 +388,251 @@ rounds; all ways verified bit-for-bit.
 | `syrk` | 18.66 | 16.30 | 15.43 | 15.47 | 0 | 0 | 32.53 | yes |
 | `local_maxima` | 79.30 | 78.75 | 79.44 | 92.52 | 0 | 0 | 183.51 | yes |
 | `wdist` | 4.95 | 3.79 | 3.72 | 3.73 | 0 | 0 | 7.72 | yes |
+
+## Phase 2: transactional writes and writable views (#543)
+
+Implemented in `prototypes/lazy/replay.py`, `prototypes/lazy/_replay.c` and
+`tests/test_lazy_loop_writes.py`. The loop node of #542 is not built yet, so
+counted loops are still unrolled until `MAX_TAPE_OPS`; this phase makes small
+mutating loops and their views replay-eligible without raising those caps.
+
+### Shadow / commit model
+
+- **Trace-time isolation.** Every `BUF_INPUT` root (array argument, dict leaf,
+  module-global array) is copied to a private layout-preserving `_shadow_array`
+  before dual execution. Tracing executes on the copies. On a successful trace
+  the mutated roots are copied back to the caller's arrays (`commit_inputs`)
+  and a direct input return maps to the caller's original object. On a trace
+  abort or any Python exception, the originals were never touched; the C hook
+  reruns the original function on the untouched inputs, so exceptions,
+  warnings and partial mutations match eager NumPy exactly once.
+- **Replay-time transaction.** A root reached by any write (directly or through
+  a view) is marked `mutated` in its buffer spec. `tape_execute` allocates a
+  64-byte-aligned shadow buffer for each mutated `BUF_INPUT` root, copies the
+  root's bytes in, and points the root and all its `BUF_VIEW`s into the
+  shadow. Read-only roots get no shadow. After a clean execution and successful
+  return construction, the shadow is copied back to the caller's pointer
+  (commit) and freed. On a watched floating-point flag, runtime bounds
+  fallback or allocation failure, the shadow is discarded and freed without
+  commit, and `_PyEval_EvalFrameDefault` runs NumPy's path on the untouched
+  originals.
+- **Returning inputs.** `RET_INPUT_ARRAY` returns the exact caller array object
+  (`Py_NewRef`) after commit, so `x[0] = ...; return x` returns the same object
+  as eager code; returning `None` with in-place updates commits the shadow too.
+  Returning a view still materializes a contiguous copy, as before.
+- **Writable views.** Static row/slice/index views use the existing
+  `BUF_VIEW` offset and strides; in-place strided ops go through the generic
+  per-dimension `OP_UFUNC_BINARY_GEN`/unary loops. Static scalar reads and
+  writes on N-D arrays and views use a one-element `BUF_VIEW` plus
+  `OP_BUF_TO_SCALAR`/`OP_SET_STATIC_IDX_SCALAR` (which also accepts a typed
+  constant now). The writeback half of Python's augmented assignment on a
+  view (`a[i, 1:-1] += e`) is recognized as a no-op because the in-place op
+  already updated that storage and emitted its tape op. Mask, gather and
+  dynamic-row writes still require a contiguous target, and writes through a
+  transposed shared-buffer flag are rejected.
+- **Module and NumPy-scalar arguments.** A NumPy module or `LazyNumPy`
+  argument is guarded by exact object identity (`IN_MODULE`) and traced through
+  the proxy; an `np.float64` argument is guarded by exact value and type
+  (`IN_NP_FLOAT64`, a strong scalar unlike Python `float`). This brings the
+  `loops.py` functions with an `np` parameter and `np.float64` weights into
+  replay.
+
+### Alias rules
+
+- If two different input roots share memory when one is mutated, tracing aborts
+  and the call falls back; a whole-root shadow cannot stage two aliased roots.
+- At replay-guard time every shadowed input root's byte span is checked to be
+  disjoint from every other input root's span. A tape compiled on non-aliased
+  arguments misses its guard and falls back when later called with aliased
+  arguments (for example the same array passed twice).
+- A non-contiguous input root cannot be mutated and falls back; read-only
+  non-contiguous inputs remain supported. A read-only array (`writeable=False`)
+  is rejected at trace time so eager NumPy's error is preserved.
+- Overlapping in-place operand views inside one root (`a[1:] += a[:-1]`) are
+  rejected at trace time and fall back; identical source/destination views
+  (`x += x`) and disjoint sibling views are allowed, and the shadow makes their
+  read/write order exactly the program's.
+
+### Cost limits
+
+- The shadow is a **whole-root copy in and whole-root commit out for each
+  mutated input root per replay call**: two memory passes plus one aligned
+  allocation per mutated root. There is no dirty-page or touched-range
+  tracking in this increment. Read-only roots pay nothing.
+- Work remains bounded by the existing `MAX_TAPE_ELEMS` and `MAX_TAPE_OPS`:
+  large unrolled loops still fall back until the loop node of #542.
+- When every call raises a watched floating-point flag, the tape runs to the
+  flag check, discards its shadow and reruns Python, so the transactional
+  check has a visible cost: `mid_loop_divide` takes 0.25 ms replay vs 0.18 ms
+  `lazy+fuse` small and 1.48 ms vs 1.00 ms large (0 hits; the tape compiles in
+  warm-up, then falls back every timed call). Clean mutating loops win when
+  the flag does not fire (next section).
+
+### Measurements
+
+Native Apple M1 Pro (ARM64, macOS 27.2.0, CPython 3.13.12, NumPy 2.5.5),
+quickest of 5 alternating rounds, all ways verified bit-for-bit before timing:
+
+```bash
+uv run --group apps --group workloads python -m prototypes.lazy.programs.replay_time --program loops --size small --runs 5
+uv run --group apps --group workloads python -m prototypes.lazy.programs.replay_time --program loops --size large --runs 5
+uv run --group apps --group workloads python -m prototypes.lazy.programs.replay_time --program loop_bench --size small --runs 5
+uv run --group apps --group workloads python -m prototypes.lazy.programs.replay_time --program loop_bench --size large --runs 5
+```
+
+**`loops.py`, small size**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `seidel_2d` | 2.25 | 2.08 | 2.13 | 0.75 | 2.84x | 5 | 41496 | 639.17 | yes |
+| `syrk` | 0.71 | 0.62 | 0.63 | 0.15 | 4.20x | 5 | 2430 | 54.99 | yes |
+| `local_maxima` | 11.19 | 11.35 | 11.32 | 13.08 | 0.87x | 0 | 0 | 27.02 | yes |
+| `wdist` | 0.70 | 0.54 | 0.54 | 0.15 | 3.60x | 5 | 2001 | 38.73 | yes |
+
+**`loops.py`, large size**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `seidel_2d` | 45.25 | 44.43 | 44.48 | 43.80 | 1.02x | 0 | 0 | 640.93 | yes |
+| `syrk` | 22.33 | 19.26 | 18.92 | 19.09 | 0.99x | 0 | 0 | 42.55 | yes |
+| `local_maxima` | 100.93 | 102.62 | 100.55 | 117.42 | 0.86x | 0 | 0 | 236.84 | yes |
+| `wdist` | 6.18 | 4.58 | 4.26 | 0.98 | 4.35x | 5 | 18001 | 354.82 | yes |
+
+**Loop microbenchmarks, small size**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | 0.12 | 0.13 | 0.14 | 0.14 | 1.00x | 0 | 0 | 1.17 | yes |
+| `independent_row_reduction` | 0.10 | 0.07 | 0.07 | 0.07 | 1.00x | 0 | 0 | 1.02 | yes |
+| `scalar_recurrence` | 0.08 | 0.09 | 0.10 | 0.08 | 1.25x | 5 | 1535 | 24.04 | yes |
+| `array_recurrence` | 0.12 | 0.13 | 0.14 | 0.13 | 1.08x | 0 | 0 | 1.10 | yes |
+| `stencil_1d` | 0.18 | 0.19 | 0.20 | 0.13 | 1.54x | 5 | 4081 | 56.79 | yes |
+| `stencil_2d` | 0.14 | 0.14 | 0.16 | 0.09 | 1.78x | 5 | 2157 | 28.86 | yes |
+| `stencil_3d` | 0.10 | 0.10 | 0.12 | 0.08 | 1.50x | 5 | 961 | 14.11 | yes |
+| `double_buffered_step` | 0.07 | 0.09 | 0.09 | 0.09 | 1.00x | 0 | 0 | 1.20 | yes |
+| `order_sensitive_reduction` | 0.06 | 0.08 | 0.09 | 0.07 | 1.29x | 5 | 1024 | 13.86 | yes |
+| `invariant_if` | 0.08 | 0.09 | 0.11 | 0.10 | 1.10x | 0 | 0 | 1.10 | yes |
+| `data_dependent_if` | 0.11 | 0.12 | 0.14 | 0.14 | 1.00x | 0 | 0 | 1.09 | yes |
+| `indirect_index` | 0.14 | 0.15 | 0.16 | 0.16 | 1.00x | 0 | 0 | 1.29 | yes |
+| `overlapping_views` | 0.07 | 0.08 | 0.09 | 0.08 | 1.12x | 5 | 1275 | 18.04 | yes |
+| `mid_loop_divide` | 0.15 | 0.16 | 0.18 | 0.25 | 0.72x | 0 | 3584 | 44.51 | yes |
+| `rejected_while` | 0.06 | 0.07 | 0.08 | 0.07 | 1.14x | 5 | 512 | 7.98 | yes |
+| `rejected_break` | 0.04 | 0.05 | 0.06 | 0.07 | 0.86x | 0 | 0 | 1.17 | yes |
+| `rejected_dynamic_bound` | 0.05 | 0.06 | 0.07 | 0.07 | 1.00x | 0 | 0 | 0.97 | yes |
+| `rejected_list_iteration` | 0.05 | 0.04 | 0.06 | 0.07 | 0.86x | 0 | 0 | 0.88 | yes |
+
+**Loop microbenchmarks, large size**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | 0.65 | 0.72 | 0.74 | 0.73 | 1.01x | 0 | 0 | 2.49 | yes |
+| `independent_row_reduction` | 0.22 | 0.10 | 0.10 | 0.10 | 1.00x | 0 | 0 | 1.15 | yes |
+| `scalar_recurrence` | 0.41 | 0.43 | 0.43 | 0.24 | 1.79x | 5 | 12287 | 185.48 | yes |
+| `array_recurrence` | 0.69 | 0.70 | 0.72 | 0.72 | 1.00x | 0 | 0 | 2.43 | yes |
+| `stencil_1d` | 1.17 | 1.16 | 1.17 | 0.58 | 2.02x | 5 | 32753 | 462.75 | yes |
+| `stencil_2d` | 0.49 | 0.49 | 0.53 | 0.24 | 2.21x | 5 | 9901 | 140.25 | yes |
+| `stencil_3d` | 0.44 | 0.45 | 0.47 | 0.20 | 2.35x | 5 | 7681 | 112.25 | yes |
+| `double_buffered_step` | 0.10 | 0.12 | 0.12 | 0.11 | 1.09x | 0 | 0 | 1.29 | yes |
+| `order_sensitive_reduction` | 0.31 | 0.32 | 0.33 | 0.18 | 1.83x | 5 | 8192 | 109.39 | yes |
+| `invariant_if` | 0.43 | 0.45 | 0.46 | 0.46 | 1.00x | 0 | 0 | 1.87 | yes |
+| `data_dependent_if` | 0.61 | 0.65 | 0.66 | 0.65 | 1.02x | 0 | 0 | 2.28 | yes |
+| `indirect_index` | 0.85 | 0.86 | 0.87 | 0.87 | 1.00x | 0 | 0 | 2.80 | yes |
+| `overlapping_views` | 0.36 | 0.37 | 0.38 | 0.26 | 1.46x | 5 | 10235 | 137.77 | yes |
+| `mid_loop_divide` | 0.97 | 1.00 | 1.00 | 1.48 | 0.68x | 0 | 28672 | 369.70 | yes |
+| `rejected_while` | 0.15 | 0.16 | 0.17 | 0.09 | 1.89x | 5 | 2048 | 26.86 | yes |
+| `rejected_break` | 0.07 | 0.09 | 0.10 | 0.09 | 1.11x | 0 | 0 | 1.08 | yes |
+| `rejected_dynamic_bound` | 0.09 | 0.10 | 0.11 | 0.10 | 1.10x | 0 | 0 | 1.07 | yes |
+| `rejected_list_iteration` | 0.08 | 0.05 | 0.11 | 0.11 | 1.00x | 0 | 0 | 1.01 | yes |
+
+`seidel_2d`, `syrk` and `wdist` at the small size now replay in 2.84x, 4.20x
+and 3.60x faster than `lazy+fuse` (tape ops 41,496, 2,430 and 2,001; warm-up
+639 ms, 55 ms and 39 ms respectively). `wdist` large also fits (18,001 ops,
+4.35x over `lazy+fuse`); `seidel_2d` and `syrk` large still exceed the
+unrolled op cap and need the loop node. `stencil_2d`, `stencil_3d` and
+`overlapping_views` now hit replay at both sizes (up to 2.35x over
+`lazy+fuse` for `stencil_3d` large and 1.46x for `overlapping_views` large)
+where the Phase 0 baseline had zero hits for the stencils and overlapping
+views. `local_maxima` still falls back on unsupported ops before the loop
+node (`np.ones`, `np.ndindex`, boolean bitwise scalar update).
+
+**Native Intel Core i5-14600KF (x86-64, Linux, CPython 3.13.15, NumPy 2.5.5).**
+The four commands above were run on the native x86-64 machine with the process
+pinned to one performance core and single-threaded BLAS
+(`taskset -c 0 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+NUMEXPR_NUM_THREADS=1 uv run --python 3.13 ...`), quickest of 5 alternating
+rounds, every way verified bit-for-bit.
+
+**`loops.py`, small size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `seidel_2d` | 1.76 | 1.64 | 1.67 | 1.08 | 1.55x | 5 | 41496 | 516.83 | yes |
+| `syrk` | 0.63 | 0.55 | 0.53 | 0.14 | 3.79x | 5 | 2430 | 43.51 | yes |
+| `local_maxima` | 9.01 | 9.01 | 8.97 | 10.54 | 0.85x | 0 | 0 | 21.43 | yes |
+| `wdist` | 0.59 | 0.49 | 0.45 | 0.13 | 3.46x | 5 | 2001 | 31.43 | yes |
+
+**`loops.py`, large size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `seidel_2d` | 34.16 | 33.23 | 33.09 | 33.12 | 1.00x | 0 | 0 | 550.48 | yes |
+| `syrk` | 18.45 | 16.31 | 15.52 | 15.63 | 0.99x | 0 | 0 | 32.62 | yes |
+| `local_maxima` | 77.81 | 78.12 | 78.97 | 91.65 | 0.86x | 0 | 0 | 183.49 | yes |
+| `wdist` | 4.95 | 3.77 | 3.62 | 0.96 | 3.77x | 5 | 18001 | 289.22 | yes |
+
+**Loop microbenchmarks, small size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | 0.10 | 0.12 | 0.13 | 0.13 | 1.00x | 0 | 0 | 1.08 | yes |
+| `independent_row_reduction` | 0.11 | 0.08 | 0.08 | 0.08 | 1.00x | 0 | 0 | 0.89 | yes |
+| `scalar_recurrence` | 0.08 | 0.09 | 0.10 | 0.09 | 1.11x | 5 | 1535 | 18.79 | yes |
+| `array_recurrence` | 0.11 | 0.12 | 0.13 | 0.13 | 1.00x | 0 | 0 | 1.00 | yes |
+| `stencil_1d` | 0.15 | 0.16 | 0.18 | 0.14 | 1.29x | 5 | 4081 | 47.55 | yes |
+| `stencil_2d` | 0.12 | 0.13 | 0.14 | 0.11 | 1.27x | 5 | 2157 | 24.85 | yes |
+| `stencil_3d` | 0.09 | 0.10 | 0.11 | 0.09 | 1.22x | 5 | 961 | 11.64 | yes |
+| `double_buffered_step` | 0.08 | 0.11 | 0.10 | 0.10 | 1.00x | 0 | 0 | 1.08 | yes |
+| `order_sensitive_reduction` | 0.06 | 0.08 | 0.09 | 0.08 | 1.12x | 5 | 1024 | 11.21 | yes |
+| `invariant_if` | 0.08 | 0.09 | 0.10 | 0.10 | 1.00x | 0 | 0 | 0.93 | yes |
+| `data_dependent_if` | 0.09 | 0.11 | 0.12 | 0.12 | 1.00x | 0 | 0 | 0.97 | yes |
+| `indirect_index` | 0.12 | 0.13 | 0.15 | 0.15 | 1.00x | 0 | 0 | 1.05 | yes |
+| `overlapping_views` | 0.07 | 0.08 | 0.09 | 0.09 | 1.00x | 5 | 1275 | 14.89 | yes |
+| `mid_loop_divide` | 0.13 | 0.14 | 0.16 | 0.24 | 0.67x | 0 | 3584 | 37.80 | yes |
+| `rejected_while` | 0.05 | 0.06 | 0.08 | 0.08 | 1.00x | 5 | 512 | 6.02 | yes |
+| `rejected_break` | 0.04 | 0.05 | 0.07 | 0.07 | 1.00x | 0 | 0 | 0.91 | yes |
+| `rejected_dynamic_bound` | 0.05 | 0.06 | 0.07 | 0.07 | 1.00x | 0 | 0 | 0.90 | yes |
+| `rejected_list_iteration` | 0.06 | 0.05 | 0.08 | 0.07 | 1.14x | 0 | 0 | 0.76 | yes |
+
+**Loop microbenchmarks, large size (x86-64)**
+
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | hits | tape ops | warm ms | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `independent_elementwise` | 0.55 | 0.56 | 0.59 | 0.57 | 1.04x | 0 | 0 | 1.94 | yes |
+| `independent_row_reduction` | 0.22 | 0.11 | 0.12 | 0.11 | 1.09x | 0 | 0 | 0.92 | yes |
+| `scalar_recurrence` | 0.36 | 0.37 | 0.39 | 0.30 | 1.30x | 5 | 12287 | 142.33 | yes |
+| `array_recurrence` | 0.56 | 0.58 | 0.60 | 0.60 | 1.00x | 0 | 0 | 1.91 | yes |
+| `stencil_1d` | 0.89 | 0.91 | 0.93 | 0.76 | 1.22x | 5 | 32753 | 378.05 | yes |
+| `stencil_2d` | 0.35 | 0.36 | 0.38 | 0.26 | 1.46x | 5 | 9901 | 111.59 | yes |
+| `stencil_3d` | 0.32 | 0.33 | 0.34 | 0.21 | 1.62x | 5 | 7681 | 86.55 | yes |
+| `double_buffered_step` | 0.10 | 0.12 | 0.11 | 0.12 | 0.92x | 0 | 0 | 1.11 | yes |
+| `order_sensitive_reduction` | 0.26 | 0.27 | 0.28 | 0.20 | 1.40x | 5 | 8192 | 83.29 | yes |
+| `invariant_if` | 0.35 | 0.37 | 0.38 | 0.38 | 1.00x | 0 | 0 | 1.46 | yes |
+| `data_dependent_if` | 0.47 | 0.49 | 0.51 | 0.50 | 1.02x | 0 | 0 | 1.78 | yes |
+| `indirect_index` | 0.67 | 0.68 | 0.72 | 0.70 | 1.03x | 0 | 0 | 2.23 | yes |
+| `overlapping_views` | 0.31 | 0.32 | 0.33 | 0.28 | 1.18x | 5 | 10235 | 114.96 | yes |
+| `mid_loop_divide` | 0.72 | 0.75 | 0.76 | 1.45 | 0.52x | 0 | 28672 | 302.70 | yes |
+| `rejected_while` | 0.11 | 0.13 | 0.14 | 0.10 | 1.40x | 5 | 2048 | 21.46 | yes |
+| `rejected_break` | 0.06 | 0.08 | 0.09 | 0.09 | 1.00x | 0 | 0 | 0.97 | yes |
+| `rejected_dynamic_bound` | 0.08 | 0.09 | 0.10 | 0.10 | 1.00x | 0 | 0 | 0.92 | yes |
+| `rejected_list_iteration` | 0.08 | 0.07 | 0.11 | 0.11 | 1.00x | 0 | 0 | 0.83 | yes |
+
+The x86-64 results show the same Phase 2 pattern: small `seidel_2d` replays in
+1.55x, `syrk` in 3.76x and `wdist` in 3.33x faster than `lazy+fuse` (tape ops
+41,496, 2,430 and 2,001), `wdist` large hits at 18,001 ops (3.77x over
+`lazy+fuse`), and `stencil_2d`/`stencil_3d`/`overlapping_views` now hit
+replay where they had zero hits in Phase 0. `mid_loop_divide` shows the same
+transactional flag-fallback cost (0.24 vs 0.16 ms small, 1.44 vs 0.75 ms
+large; 0 hits because every timed call hits the watched divide flag).
 
 ## Staged plan and subtasks
 

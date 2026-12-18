@@ -330,6 +330,38 @@ def _resolve_ufunc_types(ufunc: Any, input_typenums: tuple[int, ...]) -> tuple[i
     return tuple(result)
 
 
+def _shadow_array(arr: np.ndarray) -> np.ndarray:
+    """Copy an input array for tracing, preserving its shape, strides and layout.
+
+    The tracer executes the traced call once on these copies, so an aborted
+    trace never leaves the caller's array partly mutated and a mutation that
+    is later replayed cannot be applied twice.
+
+    Args:
+        arr: The caller's or global array to copy.
+
+    Returns:
+        A writable ndarray over private storage with the same shape, dtype and
+        byte strides as `arr`.
+    """
+    itemsize = arr.dtype.itemsize
+    min_off = 0
+    max_off = 0
+    for dim, stride in zip(arr.shape, arr.strides):
+        if dim <= 1:
+            continue
+        if stride < 0:
+            min_off += (dim - 1) * stride
+        else:
+            max_off += (dim - 1) * stride
+    span = max(max_off - min_off, 0) + itemsize
+    storage = bytearray(span)
+    shadow = np.ndarray(arr.shape, dtype=arr.dtype, buffer=storage, offset=-min_off, strides=arr.strides)
+    if arr.size:
+        shadow[...] = arr
+    return shadow
+
+
 @dataclass
 class _BufInfo:
     """Metadata for one buffer slot in the tape being recorded."""
@@ -348,6 +380,10 @@ class _BufInfo:
     offset: int = 0
     # Whether this buffer has been mutated after creation.
     mutated: bool = False
+    # Whether the concrete array is C-contiguous with positive strides.
+    contiguous: bool = False
+    # Original caller/global array for a BUF_INPUT root, else None.
+    origin: np.ndarray | None = None
 
 
 @dataclass
@@ -372,8 +408,10 @@ class _Tracer:
     dyn_bounds: list[int] = field(default_factory=list)
     # Map from IN_INT_LIST input spec index to its (offset, length) in `dyn_bounds`.
     int_list_specs: list[tuple[int, int, int]] = field(default_factory=list)
-    # Set of buffer IDs that belong to caller inputs or globals (immutable in MVP).
+    # Set of buffer IDs that belong to caller inputs or globals (read-only unless mutated).
     input_buf_ids: set[int] = field(default_factory=set)
+    # Private tracing copy for each BUF_INPUT root, keyed by buffer ID.
+    input_shadows: dict[int, np.ndarray] = field(default_factory=dict)
     # Set of code objects checked for purity during this trace (including helpers).
     checked_codes: set[int] = field(default_factory=set)
     # Reason string if tracing aborted cleanly.
@@ -393,11 +431,54 @@ class _Tracer:
             raise _TraceAbort(f"array shape {arr.shape} out of replay limits")
         typenum = _dtype_to_typenum(arr.dtype)
         bid = len(self.bufs)
-        self.bufs.append(_BufInfo(kind=kind, typenum=typenum, shape=tuple(int(d) for d in arr.shape),
-                                  strides=tuple(int(s) for s in arr.strides)))
+        self.bufs.append(_BufInfo(
+            kind=kind,
+            typenum=typenum,
+            shape=tuple(int(d) for d in arr.shape),
+            strides=tuple(int(s) for s in arr.strides),
+            contiguous=bool(arr.flags.c_contiguous),
+            origin=arr if kind == _replay.BUF_INPUT else None,
+        ))
         if kind == _replay.BUF_INPUT:
             self.input_buf_ids.add(bid)
         return bid
+
+    def new_input(self, arr: np.ndarray) -> tuple[int, np.ndarray]:
+        """Allocate a BUF_INPUT root and return its private tracing copy.
+
+        Args:
+            arr: The caller's or global array to read and potentially mutate.
+
+        Returns:
+            `(buf_id, shadow)` where `shadow` has the same shape, strides and
+            values as `arr` and is the array tracing writes modify.
+        """
+        bid = self.new_buf(_replay.BUF_INPUT, arr)
+        shadow = _shadow_array(arr)
+        self.input_shadows[bid] = shadow
+        return bid, shadow
+
+    def root_buf(self, buf_id: int) -> int:
+        """Return the root buffer ID of a buffer or nested view.
+
+        Args:
+            buf_id: Buffer slot ID.
+
+        Returns:
+            The ancestor buffer ID whose parent is -1.
+        """
+        seen: set[int] = set()
+        while self.bufs[buf_id].parent >= 0 and buf_id not in seen:
+            seen.add(buf_id)
+            buf_id = self.bufs[buf_id].parent
+        return buf_id
+
+    def commit_inputs(self) -> None:
+        """Copy tracing shadows of mutated input roots back to the caller's arrays."""
+        for bid, shadow in self.input_shadows.items():
+            info = self.bufs[bid]
+            if info.mutated and info.origin is not None and info.origin.size:
+                info.origin[...] = shadow
 
     def new_view(self, parent: int, parent_val: np.ndarray, view: np.ndarray, delta: int) -> int:
         """Allocate a strided view buffer referencing an earlier buffer.
@@ -422,6 +503,7 @@ class _Tracer:
             strides=tuple(int(s) for s in view.strides),
             parent=parent,
             offset=int(delta),
+            contiguous=bool(view.flags.c_contiguous),
         ))
         return bid
 
@@ -471,13 +553,36 @@ class _Tracer:
             self.dyn_bounds[dyn_idx] = bound
 
     def check_writable(self, buf_id: int) -> None:
-        """Abort tracing if an in-place operation attempts to mutate an input buffer.
+        """Mark a target (and its input root, if any) as transactionally written.
+
+        Input and global root arrays are allowed to be written now: replay keeps
+        a shadow copy of each mutated root, commits it only after a clean run,
+        and leaves the caller's arrays untouched on fallback. Non-contiguous
+        input roots and aliasing between different input roots are still
+        rejected because a whole-root shadow copy cannot stage them exactly.
 
         Args:
-            buf_id: Target buffer slot ID.
+            buf_id: Target buffer slot ID (a root or a strided/offset view).
+
+        Raises:
+            _TraceAbort: When the root cannot be shadowed exactly.
         """
-        if buf_id in self.input_buf_ids:
-            raise _TraceAbort("in-place mutation of input/global array")
+        root = self.root_buf(buf_id)
+        info = self.bufs[root]
+        if root in self.input_buf_ids:
+            if not info.contiguous:
+                raise _TraceAbort("in-place mutation of non-contiguous input unsupported")
+            if not info.mutated:
+                origin = info.origin
+                if origin is not None and not origin.flags.writeable:
+                    raise _TraceAbort("in-place mutation of readonly input unsupported")
+                for other_id in self.input_buf_ids:
+                    if other_id == root:
+                        continue
+                    other = self.bufs[other_id]
+                    if origin is not None and other.origin is not None and np.shares_memory(origin, other.origin):
+                        raise _TraceAbort("in-place mutation of aliased inputs unsupported")
+            info.mutated = True
         self.bufs[buf_id].mutated = True
 
 
@@ -1032,6 +1137,17 @@ class TracedArray:
             if reverse:
                 raise _TraceAbort("reverse in-place binary op unsupported")
             self._tracer.check_writable(self._buf_id)
+            target_root = self._tracer.root_buf(self._buf_id)
+            for operand in (lhs, rhs):
+                if not isinstance(operand, TracedArray) or operand is self:
+                    continue
+                if self._tracer.root_buf(operand._buf_id) != target_root:
+                    continue
+                same_view = (operand._buf_id == self._buf_id
+                             and operand._val.shape == self._val.shape
+                             and operand._val.strides == self._val.strides)
+                if not same_view:
+                    raise _TraceAbort("in-place ufunc with overlapping operand view unsupported")
         a_val = lhs._val if isinstance(lhs, TracedArray) else (lhs._val if isinstance(lhs, _TracedScalar) else lhs)
         b_val = rhs._val if isinstance(rhs, TracedArray) else (rhs._val if isinstance(rhs, _TracedScalar) else rhs)
         if inplace:
@@ -1623,16 +1739,20 @@ class TracedArray:
             raise _TraceAbort(f"unsupported __getitem__ key {type(key)}")
         view_val = self._val[key]
         if isinstance(view_val, np.generic):
-            # Static integer index returning a scalar: take a one-element view and copy it to a scalar slot.
-            if self._val.ndim != 1 or not isinstance(key, (int, np.integer)):
-                raise _TraceAbort("static scalar indexing on ndim > 1 unsupported")
-            idx = int(key)
-            if idx < 0:
-                idx += self._val.shape[0]
-            if not (0 <= idx < self._val.shape[0]):
-                raise _TraceAbort("static scalar index out of bounds")
-            row_view = self._val[idx:idx + 1]
-            ta = self._typed_view(row_view)
+            parts = key if isinstance(key, tuple) else (key,)
+            if len(parts) != self._val.ndim or not all(
+                    isinstance(part, (int, np.integer)) and not isinstance(part, (bool, np.bool_)) for part in parts):
+                raise _TraceAbort("static scalar indexing requires one integer per axis")
+            slices = []
+            for part, dim in zip(parts, self._val.shape):
+                idx = int(part)
+                if idx < 0:
+                    idx += dim
+                if not (0 <= idx < dim):
+                    raise _TraceAbort("static scalar index out of bounds")
+                slices.append(slice(idx, idx + 1))
+            elem_view = self._val[tuple(slices)]
+            ta = self._typed_view(elem_view)
             sid = self._tracer.new_scalar()
             self._tracer.emit({
                 "opcode": _replay.OP_BUF_TO_SCALAR,
@@ -1644,27 +1764,85 @@ class TracedArray:
             raise _TraceAbort(f"unsupported __getitem__ result {type(view_val)}")
         return self._typed_view(view_val)
 
-    def __setitem__(self, key: Any, value: Any) -> None:
-        """Record supported in-place indexed assignments."""
-        if self._view or self._transposed or not self._val.flags.c_contiguous:
-            raise _TraceAbort("in-place indexed assignment on view unsupported")
-        self._tracer.check_writable(self._buf_id)
-        # Pattern 0a: static integer index assignment of a typed scalar on a 1D array.
-        if (isinstance(key, (int, np.integer)) and not isinstance(key, (bool, np.bool_, _TracedInt))
-                and isinstance(value, _TracedScalar) and self._val.ndim == 1):
-            idx = int(key)
+    def _static_write(self, key: Any, value: Any) -> bool:
+        """Record a static scalar assignment on any dtype, including on a strided view.
+
+        Args:
+            key: Index expression.
+            value: Assigned `_TracedScalar` or plain number.
+
+        Returns:
+            True when the assignment was recorded, False when it is not a
+            static scalar write and should go through the other patterns.
+        """
+        parts = key if isinstance(key, tuple) else (key,)
+        if len(parts) != self._val.ndim or not all(
+                isinstance(part, (int, np.integer)) and not isinstance(part, (bool, np.bool_, _TracedInt))
+                for part in parts):
+            return False
+        is_scalar = isinstance(value, _TracedScalar)
+        is_plain = _is_plain_number(value) or isinstance(value, (bool, np.bool_))
+        if not (is_scalar or is_plain):
+            return False
+        slices = []
+        for part, dim in zip(parts, self._val.shape):
+            idx = int(part)
             if idx < 0:
-                idx += self._val.shape[0]
-            if not (0 <= idx < self._val.shape[0]):
+                idx += dim
+            if not (0 <= idx < dim):
                 raise _TraceAbort("static index out of bounds")
-            self._val[idx] = value._val
+            slices.append(slice(idx, idx + 1))
+        self._tracer.check_writable(self._buf_id)
+        elem_view = self._val[tuple(slices)]
+        ta = self._typed_view(elem_view)
+        if is_scalar:
+            self._val[key] = value._val
             self._tracer.emit({
                 "opcode": _replay.OP_SET_STATIC_IDX_SCALAR,
                 "in_scalar0": value._scalar_id,
-                "out": self._buf_id,
-                "m": idx,
+                "out": ta._buf_id,
+                "m": 0,
             })
+        else:
+            self._val[key] = value
+            target_t = _dtype_to_typenum(self._val.dtype)
+            self._tracer.emit({
+                "opcode": _replay.OP_SET_STATIC_IDX_SCALAR,
+                "in_scalar0": -1,
+                "c0v": _cast_scalar(value, target_t),
+                "c0_typenum": target_t,
+                "out": ta._buf_id,
+                "m": 0,
+            })
+        return True
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        """Record supported in-place indexed assignments."""
+        if self._transposed:
+            raise _TraceAbort("in-place indexed assignment on transposed view unsupported")
+        # Augmented assignment to a basic-index view (`a[i, 1:-1] += e`) lowers to
+        # `view = a.__getitem__(key); view = view.__iadd__(e); a.__setitem__(key, view)`.
+        # The in-place op already updated the view's storage and emitted its tape op;
+        # writing the same view back to the same addresses is a no-op.
+        has_dyn_key = isinstance(key, _TracedInt) or (
+            isinstance(key, tuple) and any(isinstance(p, _TracedInt) for p in key)
+        )
+        if isinstance(value, TracedArray) and not has_dyn_key:
+            try:
+                target = self._val[key]
+            except Exception:  # noqa: BLE001 - unsupported keys fall through to the patterns below
+                target = None
+            if (isinstance(target, np.ndarray)
+                    and target.dtype == value._val.dtype
+                    and target.shape == value._val.shape
+                    and target.strides == value._val.strides
+                    and target.__array_interface__["data"][0] == value._val.__array_interface__["data"][0]):
+                return
+        if self._static_write(key, value):
             return
+        if self._view or not self._val.flags.c_contiguous:
+            raise _TraceAbort("in-place indexed assignment on view unsupported")
+        self._tracer.check_writable(self._buf_id)
         # Pattern 0: typed dynamic scalar assignment on a 1D array (complex128 symbols in make_decision).
         if isinstance(key, _TracedInt) and isinstance(value, _TracedScalar) and self._val.ndim == 1:
             self._tracer.record_dyn_bound(key._dyn_idx, self._val.shape[0])
@@ -2100,6 +2278,23 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
     return reads, written
 
 
+def _root_of(bufs: list[_BufInfo], bid: int) -> int:
+    """Return the root buffer ID of a buffer or nested view.
+
+    Args:
+        bufs: Buffer metadata list.
+        bid: Buffer slot ID.
+
+    Returns:
+        The ancestor buffer ID whose parent is -1.
+    """
+    seen: set[int] = set()
+    while bufs[bid].parent >= 0 and bid not in seen:
+        seen.add(bid)
+        bid = bufs[bid].parent
+    return bid
+
+
 def _optimize_tape(
     ops: list[dict[str, Any]],
     bufs: list[_BufInfo],
@@ -2116,6 +2311,10 @@ def _optimize_tape(
         Optimised list of tape instructions.
     """
     fused = _fused_table()
+    side_effect_roots = {
+        bid for bid, info in enumerate(bufs)
+        if info.kind == _replay.BUF_INPUT and info.mutated
+    }
 
     # Pass 1: Local CSE for pure unary ufuncs on unmodified buffers (e.g., double `np.exp(ys[t])`).
     unary_cache: dict[tuple[Any, int], int] = {}
@@ -2142,8 +2341,12 @@ def _optimize_tape(
                 continue
             unary_cache[key] = out_b
         if written is not None:
-            # Invalidate any cached unary results depending on `written`.
-            stale = [k for k, v in unary_cache.items() if k[1] == written or v == written]
+            # Invalidate any cached unary results depending on `written` or its aliasing views.
+            written_root = _root_of(bufs, written)
+            stale = [
+                k for k, v in unary_cache.items()
+                if _root_of(bufs, k[1]) == written_root or _root_of(bufs, v) == written_root
+            ]
             for k in stale:
                 del unary_cache[k]
 
@@ -2197,6 +2400,7 @@ def _optimize_tape(
             and ops[i + 1]["subop"] == _replay.BCAST_CONTIG
             and op["out"] not in output_buf_ids
             and not bufs[op["out"]].mutated
+            and _root_of(bufs, ops[i + 1]["out"]) not in side_effect_roots
             and read_counts.get(op["out"], 0) == 1
             and "fuse_add_scaled_f64" in fused
         ):
@@ -2239,6 +2443,7 @@ def _optimize_tape(
             and ops[i + 1]["in_bufs"][0] == op["out"]
             and op["out"] not in output_buf_ids
             and not bufs[op["out"]].mutated
+            and _root_of(bufs, ops[i + 1]["out"]) not in side_effect_roots
             and read_counts.get(op["out"], 0) == 1
             and "fuse_sum3_f64" in fused
         ):
@@ -2262,6 +2467,7 @@ def _optimize_tape(
             op["opcode"] == _replay.OP_UFUNC_BINARY
             and op["ufunc"] is np.maximum
             and op["subop"] in (_replay.BCAST_SCALAR_L, _replay.BCAST_SCALAR_R)
+            and _root_of(bufs, op["out"]) not in side_effect_roots
             and "fuse_max_s_v_f64" in fused
         ):
             if op["subop"] == _replay.BCAST_SCALAR_L:
@@ -2301,6 +2507,7 @@ def _optimize_tape(
             and ops[i + 1]["subop"] == _replay.BCAST_CONTIG
             and op["out"] not in output_buf_ids
             and not bufs[op["out"]].mutated
+            and _root_of(bufs, ops[i + 1]["out"]) not in side_effect_roots
             and read_counts.get(op["out"], 0) == 1
         ):
             nxt = ops[i + 1]
@@ -2351,9 +2558,12 @@ def _optimize_tape(
         kept: list[dict[str, Any]] = []
         for op in ops:
             _, written = _op_reads_writes(op)
-            if written is not None and written not in live_bufs:
-                changed = True
-                continue
+            if written is not None:
+                written_root = _root_of(bufs, written)
+                if (written not in live_bufs and written_root not in live_bufs
+                        and written_root not in side_effect_roots):
+                    changed = True
+                    continue
             kept.append(op)
         ops = kept
 
@@ -2441,6 +2651,13 @@ def _build_return_template(
                 "out": out_buf,
             })
             val = TracedArray(out_val, tracer, out_buf)
+        elif val._tracer.bufs[val._buf_id].kind == _replay.BUF_INPUT:
+            origin = val._tracer.bufs[val._buf_id].origin
+            if origin is None:
+                raise _TraceAbort("returning input buffer without origin unsupported")
+            idx = len(rets)
+            rets.append({"kind": _replay.RET_INPUT_ARRAY, "slot": val._buf_id})
+            return idx, origin
         output_bufs.add(val._buf_id)
         idx = len(rets)
         rets.append({"kind": _replay.RET_ARRAY, "slot": val._buf_id})
@@ -2521,9 +2738,23 @@ def _build_return_template(
     raise _TraceAbort(f"unsupported return type {type(val)}")
 
 
-def _unwrap_value(val: Any) -> Any:
-    """Recursively unwrap any tracing proxies into plain Python/NumPy values."""
+def _unwrap_value(val: Any, tracer: _Tracer | None = None) -> Any:
+    """Recursively unwrap any tracing proxies into plain Python/NumPy values.
+
+    Args:
+        val: The traced return value to unwrap.
+        tracer: Active tracer, when available, so a returned input root maps
+            back to the caller's array object rather than its tracing copy.
+
+    Returns:
+        The unwrapped Python/NumPy value.
+    """
     if isinstance(val, TracedArray):
+        if (tracer is not None and not val._view
+                and tracer.bufs[val._buf_id].kind == _replay.BUF_INPUT):
+            origin = tracer.bufs[val._buf_id].origin
+            if origin is not None:
+                return origin
         return val._val
     if isinstance(val, _TracedFloat):
         return float(val)
@@ -2536,28 +2767,36 @@ def _unwrap_value(val: Any) -> Any:
     if isinstance(val, _TracedInt):
         return np.int64(int(val)) if val._np_scalar else int(val)
     if isinstance(val, tuple):
-        return tuple(_unwrap_value(v) for v in val)
+        return tuple(_unwrap_value(v, tracer) for v in val)
     if isinstance(val, list):
-        return [_unwrap_value(v) for v in val]
+        return [_unwrap_value(v, tracer) for v in val]
     if isinstance(val, dict):
-        return {k: _unwrap_value(v) for k, v in val.items()}
+        return {k: _unwrap_value(v, tracer) for k, v in val.items()}
     return val
 
 
-def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...]) -> list[Any]:
+def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[Any]:
     """Wrap incoming function arguments in dual-execution proxies and build guards.
 
     Args:
         tracer: Active trace recorder.
         args: Bound positional arguments from the intercepted frame.
+        proxy_np: Tracing NumPy proxy substituted for a module/stand-in argument.
 
     Returns:
         List of wrapped arguments to pass into `func(*wrapped)`.
     """
     wrapped: list[Any] = []
     for arg_idx, arg in enumerate(args):
-        if type(arg) is np.ndarray:
-            bid = tracer.new_buf(_replay.BUF_INPUT, arg)
+        if arg is np or isinstance(arg, LazyNumPy):
+            tracer.inputs.append({
+                "kind": _replay.IN_MODULE,
+                "arg_idx": arg_idx,
+                "module_obj": arg,
+            })
+            wrapped.append(proxy_np)
+        elif type(arg) is np.ndarray:
+            bid, shadow = tracer.new_input(arg)
             tracer.inputs.append({
                 "kind": _replay.IN_ARG_ARRAY,
                 "arg_idx": arg_idx,
@@ -2569,7 +2808,7 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...]) -> list[Any]:
                 "dict_fast_idx": None,
                 "cached_arr": None,
             })
-            wrapped.append(TracedArray(arg, tracer, bid))
+            wrapped.append(TracedArray(shadow, tracer, bid))
         elif type(arg) is dict and all(isinstance(k, str) and type(v) is np.ndarray for k, v in arg.items()):
             fast_idx = len(tracer.inputs)
             tracer.inputs.append({
@@ -2579,7 +2818,7 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...]) -> list[Any]:
             })
             w_dict = {}
             for k, v in arg.items():
-                bid = tracer.new_buf(_replay.BUF_INPUT, v)
+                bid, shadow = tracer.new_input(v)
                 tracer.inputs.append({
                     "kind": _replay.IN_DICT_ARRAY,
                     "arg_idx": arg_idx,
@@ -2591,7 +2830,7 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...]) -> list[Any]:
                     "dict_fast_idx": fast_idx,
                     "cached_arr": v,
                 })
-                w_dict[k] = TracedArray(v, tracer, bid)
+                w_dict[k] = TracedArray(shadow, tracer, bid)
             wrapped.append(w_dict)
         elif type(arg) is list and len(arg) > 0 and all(type(x) is int for x in arg):
             offset = len(tracer.dyn_bounds)
@@ -2621,6 +2860,13 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...]) -> list[Any]:
                 "kind": _replay.IN_SCALAR_FLOAT,
                 "arg_idx": arg_idx,
                 "value": arg,
+            })
+            wrapped.append(arg)
+        elif type(arg) is np.float64:
+            tracer.inputs.append({
+                "kind": _replay.IN_NP_FLOAT64,
+                "arg_idx": arg_idx,
+                "value": float(arg),
             })
             wrapped.append(arg)
         else:
@@ -2687,7 +2933,8 @@ def _trace_and_compile(
     added_global_keys: list[str] = []
 
     try:
-        wrapped_args = _wrap_inputs(tracer, args)
+        proxy_np = _TracedNumPy(tracer)
+        wrapped_args = _wrap_inputs(tracer, args, proxy_np)
 
         # Wrap NumPy modules and referenced global float64/int64 ndarrays in `f_globals`.
         referenced_names = set(code.co_names)
@@ -2698,7 +2945,6 @@ def _trace_and_compile(
 
         global_array_names: set[str] = set()
         global_guards: list[tuple[str, Any]] = []
-        proxy_np = _TracedNumPy(tracer)
 
         # Capture global guards BEFORE temporarily shadowing `float` / `np` / global arrays.
         for name in sorted(referenced_names):
@@ -2713,7 +2959,7 @@ def _trace_and_compile(
             elif type(val) is np.ndarray and val.size <= MAX_TAPE_ELEMS and val.dtype in (
                     np.float64, np.int64, np.float32, np.complex128, np.bool_):
                 global_array_names.add(name)
-                bid = tracer.new_buf(_replay.BUF_INPUT, val)
+                bid, shadow = tracer.new_input(val)
                 tracer.inputs.append({
                     "kind": _replay.IN_GLOBAL_ARRAY,
                     "arg_idx": -1,
@@ -2726,7 +2972,7 @@ def _trace_and_compile(
                     "cached_arr": val,
                 })
                 saved_globals[name] = val
-                f_globals[name] = TracedArray(val, tracer, bid)
+                f_globals[name] = TracedArray(shadow, tracer, bid)
             else:
                 global_guards.append((name, val))
 
@@ -2751,11 +2997,24 @@ def _trace_and_compile(
         added_global_keys.clear()
         _replay.reject_code(code, False)
         return _replay.TRACE_ABORTED
+    except Exception as exc:  # noqa: BLE001 - rerun the original call so exceptions keep NumPy's side effects
+        log.debug("replay trace raised for %s: %s", code.co_qualname, exc)
+        for k, v in saved_globals.items():
+            f_globals[k] = v
+        saved_globals.clear()
+        for k in added_global_keys:
+            f_globals.pop(k, None)
+        added_global_keys.clear()
+        _replay.reject_code(code, False)
+        return _replay.TRACE_ABORTED
     finally:
         for k, v in saved_globals.items():
             f_globals[k] = v
         for k in added_global_keys:
             f_globals.pop(k, None)
+
+    # The traced call completed: apply its staged input/global writes to the caller's arrays.
+    tracer.commit_inputs()
 
     # Finalize return template & optimise tape (with globals already restored!).
     try:
@@ -2797,8 +3056,10 @@ def _trace_and_compile(
         for bid, b in enumerate(tracer.bufs):
             if bid in used_bufs:
                 kind = b.kind
+                mutated = bool(b.mutated)
             else:
                 kind = _replay.BUF_INPUT
+                mutated = False
             buf_specs.append({
                 "kind": kind,
                 "typenum": b.typenum,
@@ -2806,6 +3067,7 @@ def _trace_and_compile(
                 "strides": b.strides,
                 "parent": b.parent,
                 "offset": b.offset,
+                "mutated": mutated,
             })
 
         spec = {
@@ -2827,7 +3089,7 @@ def _trace_and_compile(
     except _TraceAbort as exc:
         log.debug("replay compile aborted for %s: %s", code.co_qualname, exc)
         _replay.reject_code(code, False)
-        return _unwrap_value(raw_result)
+        return _unwrap_value(raw_result, tracer)
 
     return real_result
 
