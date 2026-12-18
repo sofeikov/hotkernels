@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 
 from .replay_ir import (
+    MAX_DIM_TERMS,
     SCALAR_BINARY_OPS,
     SCALAR_UNARY_OPS,
     SUPPORTED_BINARY_UFUNCS,
@@ -1173,6 +1174,10 @@ class TracedArray:
         # Include nested validation frames too (their start/count are authoritative).
         for f in self._tracer.loop_frames:
             frames[f.dyn_idx] = (f.start, f.count)
+        if len(expr._terms) > MAX_DIM_TERMS:
+            if self._tracer.capture_loops and self._tracer.loop_frames:
+                raise _LoopCaptureFailed("dynamic index exceeds MAX_DIM_TERMS")
+            raise _TraceAbort("dynamic index exceeds MAX_DIM_TERMS")
         lo = hi = expr._const
         for slot, coeff in expr._terms:
             span = frames.get(slot)
@@ -1289,6 +1294,10 @@ class TracedArray:
                 for slot, coeff in part._terms:
                     term_map[slot] = term_map.get(slot, 0) + int(coeff) * int(stride)
         terms = tuple(sorted((slot, coeff) for slot, coeff in term_map.items() if coeff))
+        if len(terms) > MAX_DIM_TERMS:
+            if self._tracer.capture_loops and self._tracer.loop_frames:
+                raise _LoopCaptureFailed("dynamic view exceeds MAX_DIM_TERMS")
+            raise _TraceAbort("dynamic view exceeds MAX_DIM_TERMS")
         bid = self._tracer.new_view(self._buf_id, self._val, view_val, offset_const, dyn_terms=terms)
         return TracedArray(view_val, self._tracer, bid, view=True)
 
