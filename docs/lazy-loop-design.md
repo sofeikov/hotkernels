@@ -1,6 +1,6 @@
 # Loop-aware specialization and optimization in the lazy layer
 
-**Status: proposal for review; the Phase 0 benchmark suite, differential harness and baseline in [#541](https://github.com/sofeikov/hotkernels/issues/541), the Phase 2 transactional writes and writable views in [#543](https://github.com/sofeikov/hotkernels/issues/543), the Phase 1 loop-aware IR and counted-loop capture in [#542](https://github.com/sofeikov/hotkernels/issues/542), the Phase 3 conservative affine dependence classifier in [#544](https://github.com/sofeikov/hotkernels/issues/544), the Phase 4 independent-loop batching lowerings in [#545](https://github.com/sofeikov/hotkernels/issues/545), the Phase 5 dependent scalar-loop fusion in the C tape VM for reductions, recurrences and affine stencils in [#546](https://github.com/sofeikov/hotkernels/issues/546), and the Phase 6 lazy-leaf replay convergence for large inputs in [#547](https://github.com/sofeikov/hotkernels/issues/547) are implemented. A full polyhedral tiling/skewing scheduler and explicit outer loop nodes in the lazy graph are not built.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
+**Status: implemented through Phase 5 ([#541](https://github.com/sofeikov/hotkernels/issues/541)–[#546](https://github.com/sofeikov/hotkernels/issues/546)) plus the lazy-leaf replay hand-off slice of Phase 6 ([#535](https://github.com/sofeikov/hotkernels/issues/535) / [#547](https://github.com/sofeikov/hotkernels/issues/547)). Explicit outer loop nodes in `fuse.py` ([#547](https://github.com/sofeikov/hotkernels/issues/547)) and a full polyhedral tiling/skewing scheduler remain open.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
 
 ## Summary
 
@@ -85,7 +85,7 @@ The classifier is a conservative lattice:
 | **Affine stencil** | Multi-dimensional distance vector | `A[i,j]` from `A[i-1,j]`, `A[i,j-1]` | Tile/wavefront/skew along axes dependence allows |
 | **Unknown** | Indirect/gather, non-affine, unknown alias, data-dependent | `a[idx[i]] += v[i]` | Conservative sequential or runtime-versioned fallback |
 
-For affine cases the first implementation uses simple Banerjee/GCD-style dependence tests [[7]](#ref-7) and explicit distance vectors. Polyhedral scheduling (Pluto-style affine transforms [[5]](#ref-5)) is the mature theory for the stencil subset, but is not required for the first classifier: it can be a later backend once the IR and tests exist. Indirect loops later may use speculative runtime conflict checks and rollback, the LRPD/TLS idea [[6]](#ref-6).
+For affine cases the first implementation uses simple Banerjee/GCD-style dependence tests [[3]](#ref-3) and explicit distance vectors. Polyhedral scheduling (Pluto-style affine transforms [[4]](#ref-4)) is the mature theory for the stencil subset, but is not required for the first classifier: it can be a later backend once the IR and tests exist. Indirect loops later may use speculative runtime conflict checks and rollback, the LRPD/TLS idea [[5]](#ref-5).
 
 ### 5. Execution and per-class optimizations
 
@@ -392,9 +392,9 @@ rounds; all ways verified bit-for-bit.
 ## Phase 2: transactional writes and writable views (#543)
 
 Implemented in `prototypes/lazy/replay.py`, `prototypes/lazy/_replay.c` and
-`tests/test_lazy_loop_writes.py`. The loop node of #542 is not built yet, so
-counted loops are still unrolled until `MAX_TAPE_OPS`; this phase makes small
-mutating loops and their views replay-eligible without raising those caps.
+`tests/test_lazy_loop_writes.py`. This phase landed first, establishing the
+transactional shadow and writable-view model over straight-line unrolled tapes
+before Phase 1 (`#542`) added structured counted-loop capture on top of it.
 
 ### Shadow / commit model
 
@@ -925,15 +925,18 @@ and their reduction/recurrence classification are reported in
 
 A root buffer of kind `BUF_SCRATCH` is classified **private** only when its
 first body access is a write of the whole root span from the root buffer
-itself with no dynamic terms.  Such a scratch root is overwritten before any
-read every iteration, so no value flows between iterations; it is listed in
-`LoopClassification.private_buffers` so a later transformation that
-parallelises iterations can privatise it explicitly.  Any other scratch
-(including a first partial write or a first read) is analysed like an
-ordinary buffer.  Views resolve to their root, so overlapping views on the
-same input/output buffer are compared in the same root address space.
-Distinct input roots are assumed disjoint; the replay runtime already rejects
-a mutated input root that overlaps another input root at call time.
+itself with no dynamic terms, and the root is not live-out (read after the
+loop exits).  Such a scratch root is overwritten before any read every
+iteration and never observed outside the loop, so no value flows between
+iterations; it is listed in `LoopClassification.private_buffers` so a later
+transformation that parallelises iterations can privatise it explicitly.  Any
+other scratch (including a first partial write, a first read, or a live-out
+scratch buffer) is analysed like an ordinary buffer.  Views resolve to their
+root, so overlapping views on the same input/output buffer are compared in the
+same root address space, including same-root self-WAW checks on loop-invariant
+or aliased write addresses.  Distinct input roots are assumed disjoint; the
+replay runtime already rejects a mutated input root that overlaps another input
+root at call time.
 
 ### Classifier lattice and rules
 
@@ -960,7 +963,7 @@ scope slots and private buffers.
 
 ### Affine dependence tests
 
-The dependence tests follow Banerjee's bounded affine test family [[7]](#ref-7)
+The dependence tests follow Banerjee's bounded affine test family [[3]](#ref-3)
 with two safeguards beyond the simple test:
 
 - For each pair of same-root write and read/write accesses, equal affine
@@ -1048,8 +1051,8 @@ fresh traces on Apple M1 Pro (ARM64, macOS 27.2.0, CPython 3.13.12, NumPy
 | `mid_loop_divide` | independent | 0.06 | 0.07 |
 
 The largest classification in the measured set is under 1.5 ms per compiled
-tape on both architectures.  The 144 loop/replay/dependence tests pass
-natively on ARM64 and x86-64.
+tape on both architectures.  The loop/replay/dependence tests pass natively on
+ARM64 and x86-64.
 
 
 
@@ -1178,7 +1181,7 @@ Rejected / unlowered shapes in this increment:
   targets, so there was no custom-kernel candidate to keep.
 
 No corpus program with a captured loop changed: the corpus's only loop node is
-`make_decision`'s `unknown` loop, and all 158 loop/replay/transform tests pass
+`make_decision`'s `unknown` loop, and the loop/replay/transform tests pass
 natively on both ARM64 and x86-64 with identical outputs, warnings and
 exceptions.
 
@@ -1234,11 +1237,13 @@ start/count, one register per referenced scalar slot, and steps for loads,
 stores, binary and unary scalar operations.  Each memory access carries a
 constant byte offset (with the target slot's start folded in), residual affine
 terms for outer induction slots, and a per-iteration byte stride.  At execution
-the C VM computes each access base pointer once, initializes registers from
-the existing scalar slots, runs the iteration loop executing the steps in
-source order (advancing each load/store pointer by its stride per iteration),
-then writes registers back and leaves the induction slot at the last iteration
-value.  The C build uses `-ffp-contract=off`, so no contraction changes the
+the C VM computes each access base pointer once, initializes each register from
+its starting scalar slot with `scalar_as_double`, runs the iteration loop
+executing the steps in source order (advancing each load/store pointer by its
+stride per iteration), then writes back only the registers modified by the loop
+(`reg_written`, so non-`float64` invariant scalar slots are neither misread nor
+clobbered) and leaves the induction slot at the last iteration value.  The C
+build uses `-ffp-contract=off`, so no contraction changes the
 rounding or operand order; hardware FP flags are still checked at the end of
 the tape for transactional fallback with exact NumPy warnings and exceptions.
 
@@ -1364,8 +1369,10 @@ replay input kind `IN_LAZY_ARRAY`:
 - The compiled tape's input guard calls the extraction callback each replay
   call, verifies the exact dtype, shape and strides against the traced input,
   points the tape buffer at that ndarray, and keeps a strong reference to the
-  extracted array for the duration of the call.  No lazy intermediate is
-  materialized.
+  extracted array only for the duration of the call (`tape_release_lazy_refs`
+  clears all `IN_LAZY_ARRAY` references on guard failure, output discard, and
+  clean tape exit so inputs are never retained past a call).  No lazy
+  intermediate is materialized.
 - Writing through a lazy input and returning a lazy input unchanged are
   rejected during tracing and fall back to the lazy path, preserving the
   identity and writability semantics of the caller's lazy arrays.  Outputs are
@@ -1414,7 +1421,10 @@ existing 10-op tape (about 2.2 ms replay, unchanged).
 
 No existing fusion speedup changed: those programs produce no replay hits, and
 the lazy path is untouched unless a function is traced with lazy leaf inputs.
-The 172 loop/replay/convergence tests pass on both ARM64 and x86-64.
+This phase lands the [#535](https://github.com/sofeikov/hotkernels/issues/535)
+lazy-leaf hand-off slice; explicit outer loop nodes in `fuse.py` remain open
+in [#547](https://github.com/sofeikov/hotkernels/issues/547).  The 196 replay
+and loop tests across the 7 test suites pass.
 
 
 
@@ -1442,26 +1452,26 @@ Existing narrower issues remain relevant: #536 (loop support in the tape VM), #5
 
 ## Relationship to polyhedral compilation and other approaches
 
-- **Polyhedral compilation** is the theory of affine static-control loop nests: polytope iteration domains, dependence distance vectors, legal tiling/skewing/fusion/vectorization, as in Pluto [[5]](#ref-5) and its descendants. It is directly useful for the affine stencil subset and for classifying dependences, but cannot ingest arbitrary Python control flow, opaque NumPy/library calls or dynamic shapes directly. Guarded specialization fixes shapes/bounds per tape, making a useful affine subset available; full polyhedral scheduling is an optional later backend, not a prerequisite.
-- **Tracing JITs** (Gal et al. [[3]](#ref-3)) and **TorchDynamo** [[4]](#ref-4) motivate trace-once/guard-and-replay with speculative paths, but they generally rely on Python-level bytecode rewriting or unrolling loops; this design keeps the frame-entry tracer and adds a structured loop node so loops are not unrolled. No runtime machine-code generation is proposed initially; the C tape/loop interpreter plus fused kernels is the backend.
+- **Polyhedral compilation** is the theory of affine static-control loop nests: polytope iteration domains, dependence distance vectors, legal tiling/skewing/fusion/vectorization, as in Pluto [[4]](#ref-4) and its descendants. It is directly useful for the affine stencil subset and for classifying dependences, but cannot ingest arbitrary Python control flow, opaque NumPy/library calls or dynamic shapes directly. Guarded specialization fixes shapes/bounds per tape, making a useful affine subset available; full polyhedral scheduling is an optional later backend, not a prerequisite.
+- **Tracing JITs** (Gal et al. [[6]](#ref-6)) and **TorchDynamo** [[7]](#ref-7) motivate trace-once/guard-and-replay with speculative paths, but they generally rely on Python-level bytecode rewriting or unrolling loops; this design keeps the frame-entry tracer and adds a structured loop node so loops are not unrolled. No runtime machine-code generation is proposed initially; the C tape/loop interpreter plus fused kernels is the backend.
 - **Why not annotations (JAX `scan`, Numba decorators, Cython):** they require changing user code. The runtime trace + guards gives the same loop IR without them; the price is conservative fallback whenever a loop is not uniform.
 - **Alternatives rejected initially:** raising `MAX_TAPE_OPS`/unrolling (already shows the 0.7 s / 491k-op wall); a flat `OP_LOOP` without explicit carried state/transaction (cannot express reductions, recurrences or rollback); full bytecode CFG immediately (large semantics/portability risk before the affine subset proves its value).
 
-## Risks and open questions for review
+## What changed in the building
 
-1. **Loop detection mechanism:** runtime monitoring/temporary trace hook during one tracing call versus instrumented `range`/iterator versus static `dis` bytecode spans. Which is reliable across CPython 3.12–3.14 without slowing normal calls?
-2. **Transaction cost:** whole-array shadow copies can cost as much as the work saved for large arrays. Per-block commit/rollback with checkpoints or copy-on-write for written ranges needs measurement in #543.
-3. **Loop-classification scope:** do we start with single-level scalar/row loops and simple 2D affine stencils, or include outer loops over bulk array operations in the same first IR? The plan builds the same node for both but phases 4/5 focus on the scalar/row loops, phase 6 on outer loops.
-4. **Reduction bit-exactness:** NumPy reductions sometimes use pairwise/tree orders; a Python loop accumulates in its own left-to-right order. The IR must preserve the Python loop's order, not switch to a kernel's NumPy-reduction order.
-5. **Convergence boundary:** whether large lazy arrays should become replay inputs (gather/hand-off) or whether the loop node lives in the lazy planner is the main choice left to #547.
-6. **Speculation:** runtime independence checks and data-dependent branches are deliberately later; we should only add them if measured fallback/unknown cases matter on real code.
+1. **Loop detection mechanism:** instrumented `range` yielding affine `_TracedInt` induction values during the single trace call was chosen over `sys.monitoring`/bytecode CFG rewriting, preserving zero cold-path cost while validating the first iteration body before accepting a loop node.
+2. **Transaction cost:** whole-root 64-byte-aligned shadow buffers in `#543` (`commit_inputs` on trace, shadow alloc/copy/commit in `tape_execute`) gave exact NumPy mutation and FP-flag rollback semantics with net speedups on `loops.py`; touched-range checkpoints were not needed.
+3. **Loop-classification scope:** Phases 1–5 cover single and nested counted scalar/row/stencil loops in the replay VM, leaving explicit outer-loop nodes inside `fuse.py` open in `#547`.
+4. **Reduction bit-exactness:** dependent reductions compile to `OP_FUSED_SCALAR_LOOP` executing in strict left-to-right Python source order with `-ffp-contract=off`, preserving NaNs, signed zeros, and NumPy rounding bits.
+5. **Convergence boundary:** Phase 6 chose read-only concrete lazy-leaf hand-off (`IN_LAZY_ARRAY`, `#535`) so large-array loops such as large `make_decision` enter replay directly without materializing pending lazy nodes, while a whole-computation blueprint cache in `fuse.py` regressed `wave` and was reverted (`#547` keeps explicit outer-loop nodes open).
+6. **Speculation:** LRPD-style runtime independence speculation and data-dependent intra-loop branches remain deferred; non-affine or branching loops fall back silently.
 
 ## References
 
 1. <a id="ref-1"></a>B. Cannon and D. Viehland. 2016. PEP 523 – Adding a frame evaluation API to CPython. Python Enhancement Proposals. <https://peps.python.org/pep-0523/>. Defines `_PyInterpreterState_SetEvalFrameFunc` and code-object extra storage used to intercept frame evaluation without modifying user code.
-2. <a id="ref-2"></a>M. Shannon. 2021. PEP 669 – Low Impact Monitoring for CPython. Python Enhancement Proposals. <https://peps.python.org/pep-0669/>. Defines `sys.monitoring` events also used here as a possible trace-time loop-boundary detector and whose live state replay must respect.
-3. <a id="ref-3"></a>A. Gal, B. Eich, M. Shaver, D. Anderson, M. Mandelin, M. R. Haghighat, B. Kaplan, G. Hoare, D. Zbarsky, J. Orendorff, J. Ruderman, E. W. Smith, R. Reitmaier, M. Bebenita, M. Chang and M. Franz. 2009. Trace-based just-in-time type specialization for dynamic languages. In *Proceedings of the 34th ACM SIGPLAN Conference on Programming Language Design and Implementation (PLDI '09)*, 465–478. <https://doi.org/10.1145/1542476.1542528>. Trace-once, guard-and-replay execution with silent fallback on guard failure.
-4. <a id="ref-4"></a>J. Ansel, E. Yang, H. He, Z. Gimelshein, A. Jain, M. Voznesensky, et al. 2024. PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation. In *Proceedings of the 29th ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 2 (ASPLOS '24)*, 929–947. <https://doi.org/10.1145/3620665.3640366>. TorchDynamo's PEP 523 interception and guard-based specialization; this proposal takes the interception/guards and avoids unrolling loops.
-5. <a id="ref-5"></a>U. Bondhugula, A. Hartono, J. Ramanujam and P. Sadayappan. 2008. A practical automatic polyhedral parallelizer and locality optimizer. In *Proceedings of the 29th ACM SIGPLAN Conference on Programming Language Design and Implementation (PLDI '08)*, 101–113. <https://doi.org/10.1145/1375581.1375595>. Pluto, the reference point for affine loop dependence analysis and tiling/skewing transformations of static control parts.
-6. <a id="ref-6"></a>L. Rauchwerger and D. Padua. 1995. The LRPD test: speculative run-time parallelization of loops with privatization and reduction parallelization. In *Proceedings of the ACM SIGPLAN 1995 Conference on Programming Language Design and Implementation (PLDI '95)*, ACM SIGPLAN Notices 30(6), 218–232. <https://doi.org/10.1145/223428.207148>. Speculative runtime dependence/conflict checking with fallback for loops whose independence cannot be proven statically.
-7. <a id="ref-7"></a>U. Banerjee. 1988. *Dependence Analysis for Supercomputing*. Kluwer Academic Publishers, Boston. <https://doi.org/10.1007/978-1-4684-6894-6>. Classical dependence tests for affine array subscripts used as the basis for the simple classifier.
+2. <a id="ref-2"></a>M. Shannon. 2021. PEP 669 – Low Impact Monitoring for CPython. Python Enhancement Proposals. <https://peps.python.org/pep-0669/>. Defines `sys.monitoring` events considered here as a trace-time loop-boundary detector and whose live state replay respects.
+3. <a id="ref-3"></a>U. Banerjee. 1988. *Dependence Analysis for Supercomputing*. Kluwer Academic Publishers, Boston. <https://doi.org/10.1007/978-1-4684-6894-6>. Classical dependence tests for affine array subscripts used as the basis for the simple classifier.
+4. <a id="ref-4"></a>U. Bondhugula, A. Hartono, J. Ramanujam and P. Sadayappan. 2008. A practical automatic polyhedral parallelizer and locality optimizer. In *Proceedings of the 29th ACM SIGPLAN Conference on Programming Language Design and Implementation (PLDI '08)*, 101–113. <https://doi.org/10.1145/1375581.1375595>. Pluto, the reference point for affine loop dependence analysis and tiling/skewing transformations of static control parts.
+5. <a id="ref-5"></a>L. Rauchwerger and D. Padua. 1995. The LRPD test: speculative run-time parallelization of loops with privatization and reduction parallelization. In *Proceedings of the ACM SIGPLAN 1995 Conference on Programming Language Design and Implementation (PLDI '95)*, ACM SIGPLAN Notices 30(6), 218–232. <https://doi.org/10.1145/223428.207148>. Speculative runtime dependence/conflict checking with fallback for loops whose independence cannot be proven statically.
+6. <a id="ref-6"></a>A. Gal, B. Eich, M. Shaver, D. Anderson, M. Mandelin, M. R. Haghighat, B. Kaplan, G. Hoare, B. Zbarsky, J. Orendorff, J. Ruderman, E. W. Smith, R. Reitmaier, M. Bebenita, M. Chang and M. Franz. 2009. Trace-based just-in-time type specialization for dynamic languages. In *Proceedings of the 30th ACM SIGPLAN Conference on Programming Language Design and Implementation (PLDI '09)*, 465–478. <https://doi.org/10.1145/1542476.1542528>. Trace-once, guard-and-replay execution with silent fallback on guard failure.
+7. <a id="ref-7"></a>J. Ansel, E. Yang, H. He, N. Gimelshein, A. Jain, M. Voznesensky, et al. 2024. PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation. In *Proceedings of the 29th ACM International Conference on Architectural Support for Programming Languages and Operating Systems, Volume 2 (ASPLOS '24)*, 929–947. <https://doi.org/10.1145/3620665.3640366>. TorchDynamo's PEP 523 interception and guard-based specialization; this proposal takes the interception/guards and avoids unrolling loops.
