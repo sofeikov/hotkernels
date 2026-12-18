@@ -447,6 +447,96 @@ Nightly `fusion_time --size large --runs 3 --replay` (`--memory default` on x86-
 - **Scratch arena footprint (`attention.block`):** Naive scratch sum of **20,475,904 bytes** packs into **9,967,616 bytes** (**2.05x** reduction; **11,022,336 bytes** total across both `block` and `layer_norm` tapes, under the **32 MiB** per-tape and **128 MiB** global caps).
 - **Cold-path rejected-call overhead:** On 200,000 calls to an uneligible Python function, overhead is **+15.19 ns** (`41.64 ns -> 56.83 ns`) on ARM64 and **+33.63 ns** (`41.46 ns -> 75.09 ns`) on x86-64.
 
+## Tape reuse across recreated code objects and exec (issue 538)
+
+Compiled replay tapes live in `PyCodeObject` extra storage (`PyUnstable_Code_GetExtra`). That per-code-object attachment causes two distinct misses during repeated `exec` runs:
+
+1. **Fresh `f_globals` dict on a reused `PyCodeObject`.** Harnesses such as `char_rnn` in `prototypes/lazy/programs/corpus.py` compile the script once and run `exec(compiled, scope)` with a new `scope` dict each time. `lossFun.__code__` is the same object across runs, so `CodeEntry` already holds the compiled 1,472-op tape, but `replay_tape_check_guards` requires `f_globals == t->expected_globals && t->globals_wd->alive`. Every run therefore misses on its first call and re-traces and recompiles the tape (~8–10 ms), leaving small `char_rnn` slower under `replay` (~14.7 ms on ARM64, ~11.5 ms on x86-64) than `lazy+fuse` (~6.5 ms and ~4.55 ms).
+2. **Fresh `PyCodeObject` from repeated `compile()` or `exec(source, scope)`.** Recompiling the same source text creates a new `PyCodeObject` whose extra slot is `NULL`. Every run pays full warmup calls and full re-tracing even when the bytecode, constants, names, and signature are identical.
+
+[Issue 538](https://github.com/sofeikov/hotkernels/issues/538) solves both problems in C (`_replay_cache.c`, `_replay_parse.c`, `_replay_exec.c`, `_replay.c`) without touching the Python dual-execution tracer.
+
+### Canonical `CodeKey`
+
+Each cacheable tape is indexed by a canonical `CodeKey` serialized from the immutable structure of a `PyCodeObject`:
+
+- Signature counts and flags (`co_argcount`, `co_posonlyargcount`, `co_kwonlyargcount`, `co_flags`).
+- Function identity strings (`co_name`, `co_qualname`).
+- Unspecialized bytecode bytes from `PyCode_GetCode(code)` (never `co_code_adaptive`, which mutates during adaptive specialization).
+- Name tuples (`co_names`, `PyCode_GetVarnames(code)`, `PyCode_GetCellvars(code)`, `PyCode_GetFreevars(code)`) and `co_exceptiontable`.
+- Type-tagged and bit-exact `co_consts`: `None`, `bool` (distinct from `int`), `int` (`int64` fast path or canonical decimal digits for big ints), `float` (64-bit IEEE-754 representation so `+0.0`, `-0.0`, and NaN payloads stay distinct), `complex` (128-bit representation), `str` (UTF-8 bytes), `bytes`, `Ellipsis`, recursive `tuple`, canonicalized `frozenset` (elements serialized and sorted lexicographically), and nested `PyCodeObject` up to depth 8. Any unknown constant object or key exceeding 256 KiB returns `NULL` and opts out of cross-code caching cleanly.
+
+`CodeKey` omits `co_filename`, `co_firstlineno`, and `co_linetable` because warnings, exceptions, and tracebacks fall back to the live Python frame (`_PyEval_EvalFrameDefault`). Lookup compares both a 64-bit FNV-1a hash and full byte equality (`memcmp`), so hash collisions never alias distinct code objects.
+
+### Four-kind `GlobalGuard` and atomic `f_globals` rebinding
+
+To validate a tape safely against a new `f_globals` dict (or mutated globals on the same dict), each referenced global entry is classified at registration time into one of four guard kinds:
+
+| Guard kind | Matches | Validation rule | Held reference |
+|---|---|---|---|
+| `GG_ABSENT` | Name not in `f_globals` | Key absent in `f_globals` | None (`obj == NULL`) |
+| `GG_EXACT_REF` | Immutable primitive (`None`, `bool`, `int`, `float`, `complex`, `str`, `bytes`, primitive `tuple` up to depth 4), or non-weakrefable custom object | Type + exact value/bits match (`replay_primitive_equal`) for primitives; pointer identity for non-weakrefable custom objects (`t->cacheable = 0`) | Strong ref to guard value |
+| `GG_WEAKREF` | Modules, `LazyNumPy`, imported functions, classes, and any other weakrefable object | `PyWeakref_GetRef` (CPython 3.13+) / `PyWeakref_GetObject` (3.12) yields live pointer `== cur` | Weakref only (zero strong ref to user object) |
+| `GG_HELPER` | Same-module pure helper `PyFunctionObject` (`__globals__ is f_globals`, empty `__closure__`, empty `__dict__`, primitive `__defaults__`/`__kwdefaults__`) | `cur` is a `PyFunctionObject` in the current `f_globals` with empty closure and `__dict__`, matching `CodeKey`, and equal defaults/kwdefaults | `CodeKey` + primitive defaults/kwdefaults (zero strong ref to helper or its `__globals__`) |
+
+`IN_MODULE` inputs use the same weakref rule: weakrefable module/namespace objects (including `LazyNumPy`) store a weakref so a cached tape never keeps user namespace instances alive; non-weakrefable stand-ins fall back to a strong ref and set `t->cacheable = 0`.
+
+When `replay_tape_check_guards` sees either `f_globals != t->expected_globals` or a stale `globals_wd->ver`, it runs a **two-pass check**:
+
+1. **Read-only validation:** Verify every `GlobalGuard` against `f_globals` and verify every `IN_GLOBAL_ARRAY` key exists in `f_globals` with matching exact `ndarray` dtype, shape, strides, and writeability. Return `0` immediately on any mismatch without mutating `t`.
+2. **Atomic rebind:** Once all checks pass, acquire `WatchedDict` for `f_globals` (replacing `t->globals_wd` when `f_globals` changed and incrementing `globals_rebinds`), update `t->globals_ver`, and refresh each `IN_GLOBAL_ARRAY`'s `cached_arr`.
+
+### Reference-counted `Tape` and bounded LRU code-content cache
+
+`Tape` carries an intrusive reference count (`refs`), `cacheable`, and a reentrancy guard (`in_use`) so the same compiled tape can live in both `CodeEntry.tapes[]` and the global code-content cache (`CODE_CACHE_MAX_ENTRIES = 128`, up to `MAX_TAPES = 4` specializations per key):
+
+- **Cold-path preservation:** `replay_eval_frame` checks `code_is_permanently_ineligible`, `frame_is_instrumented`, `frame_can_pop_fast`, and `args_or_globals_suggest_numpy` before touching the cache. Functions with `co_nfreevars > 0` or `func->__closure__ != NULL` never attach from or insert into the code-content cache.
+- **Zero-warmup reuse:** When a fresh `CodeEntry` (or one reset after `replay_generation` bump) passes `args_or_globals_suggest_numpy` and `replay_cache_size() > 0`, `replay_cache_attach` hashes the function's `CodeKey`, prunes any dead tapes (`replay_tape_is_dead`), attaches matching live tapes into `entry->tapes[]` with `replay_tape_incref`, increments `code_cache_hits`, and runs the fast path on call 1.
+- **Dead-tape and LRU eviction:** A tape is dead when its `builtins_wd` died or changed version, or when any `GG_WEAKREF` or weakref `IN_MODULE` target was collected. Dead tapes are evicted first on attach or insert; full cache keys are evicted least-recently-used.
+- **Lifecycle:** `replay.clear()` clears the code-content cache (`replay_cache_clear()`) and increments `replay_generation`. `replay.disable()` preserves the cache across enable/disable rounds, matching the `replay_time.py` contract.
+- **Stats:** `replay.stats()` exposes `code_cache_hits`, `code_cache_entries`, and `globals_rebinds`.
+
+### What changed in the building (issue 538)
+
+1. **Weakrefable `LazyNumPy` stand-ins:** `LazyNumPy` in `prototypes/lazy/namespace.py` used `__slots__` without `"__weakref__"`, which prevented `PyWeakref_NewRef` from referencing `get_lazy()` instances passed into `exec` scopes (such as `char_rnn`). Adding `"__weakref__"` at the end of `LazyNumPy.__slots__` keeps `_core.c`'s name-resolved slot offsets intact and lets `LazyNumPy` namespaces use `GG_WEAKREF` and weakref `IN_MODULE` guards without keeping stand-ins alive.
+2. **Helper function attributes:** In addition to checking empty `__closure__`, matching `__globals__`, and primitive `__defaults__`/`__kwdefaults__`, `GG_HELPER` requires an empty helper `__dict__` so custom function attributes cannot bypass guards.
+
+### Verification and native measurements (issue 538)
+
+`tests/test_lazy_replay_cache.py` (24 cases across Python and C core modes) passes alongside `tests/test_lazy_replay_pep523.py` (56 cases) on macOS ARM64 and Linux x86-64.
+
+**Native ARM64 `replay_time` (Apple M1 Pro, CPython 3.13.12, NumPy 2.5.5, quickest of 5 rounds, `OPENBLAS_NUM_THREADS=1`, bit-exact):**
+
+| Program | Size | NumPy ms | `install()` ms | `lazy+fuse` ms | `replay` ms | vs `install()` | vs NumPy | vs `lazy+fuse` | Hits | Tapes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `char_rnn` | `small` | 7.15 | 5.94 | 6.38 | **4.58** | 1.30x | 1.56x | **1.39x** | 15 | 0 |
+| `char_rnn` | `large` | 32.30 | 27.61 | 28.20 | **12.71** | 2.17x | 2.54x | **2.22x** | 150 | 0 |
+| `attention` | `small` | 1.29 | 1.32 | 1.30 | **1.27** | 1.04x | 1.02x | **1.02x** | 100 | 0 |
+| `perceptron` | `small` | 4.54 | 3.55 | 3.74 | **3.03** | 1.17x | 1.50x | **1.23x** | 100 | 0 |
+| `make_decision` | `small` | 14.86 | 8.16 | 8.42 | **2.17** | 3.77x | 6.86x | **3.89x** | 5 | 0 |
+
+**Native x86-64 `replay_time` (Intel Core i5-14600KF, CPython 3.14.10, NumPy 2.5.5, quickest of 5 rounds, `taskset -c 0`, `OPENBLAS_NUM_THREADS=1`, bit-exact):**
+
+| Program | Size | NumPy ms | `install()` ms | `lazy+fuse` ms | `replay` ms | vs `install()` | vs NumPy | vs `lazy+fuse` | Hits | Tapes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `char_rnn` | `small` | 7.08 | 6.04 | 6.18 | **4.74** | 1.27x | 1.49x | **1.30x** | 15 | 0 |
+| `char_rnn` | `large` | 30.99 | 25.47 | 25.19 | **12.04** | 2.11x | 2.57x | **2.09x** | 150 | 0 |
+| `attention` | `small` | 1.70 | 1.27 | 1.69 | **1.53** | 0.83x | 1.11x | **1.10x** | 100 | 0 |
+| `perceptron` | `small` | 8.06 | 7.59 | 7.29 | **6.49** | 1.17x | 1.24x | **1.12x** | 100 | 0 |
+| `make_decision` | `small` | 18.24 | 11.44 | 8.63 | **1.83** | 6.26x | 9.97x | **4.72x** | 5 | 0 |
+
+**Repeated `exec(source, fresh_scope)` microbenchmark (3 calls per fresh `PyCodeObject`, mean ms per `exec` round, `OPENBLAS_NUM_THREADS=1`):**
+
+| Workload | ARM64 uncached ms | ARM64 cached ms | ARM64 speedup | x86-64 uncached ms | x86-64 cached ms | x86-64 speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| 10-step RNN block (straight-line) | 4.70 | **0.42** | **11.3x** | 8.53 | **1.09** | **7.84x** |
+| `row_energy` `(128, 64)` (loop IR) | 1.55 | **0.066** | **23.4x** | 3.54 | **0.052** | **68.7x** |
+
+**Cold-path rejected-call overhead (`noop` over 1,000,000 calls, quickest of 5 rounds):**
+
+- **ARM64:** disabled `24.52 ns`, empty cache `39.82 ns` (`+15.30 ns`), 64-entry populated cache `38.63 ns` (`+14.10 ns`); with `np` in `f_globals`: disabled `24.54 ns`, empty cache `41.86 ns` (`+17.32 ns`), populated `38.19 ns` (`+13.65 ns`).
+- **x86-64 (`taskset -c 0`):** disabled `19.05 ns`, empty cache `40.69 ns` (`+21.64 ns`), 64-entry populated cache `38.07 ns` (`+19.02 ns`); with `np` in `f_globals`: disabled `17.79 ns`, empty cache `36.59 ns` (`+18.80 ns`), populated `39.16 ns` (`+21.37 ns`).
+
 ## Recommendation and next steps
 
 The prototype demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on Apple M1 Pro (CPython 3.12), and **1.30x–1.35x** over `install()` (**1.49x–1.60x** over NumPy) on Linux x86-64 (CPython 3.13), on both `perceptron` and `char_rnn`, 100% bit-exact. The frame-access code is isolated behind the per-version shim in section 2, which covers CPython 3.12, 3.13 and 3.14 GIL builds.

@@ -29,6 +29,7 @@ LAYER = Path(__file__).resolve().parent
 SOURCES = (
     LAYER / "_replay.c",
     LAYER / "_replay_parse.c",
+    LAYER / "_replay_cache.c",
     LAYER / "_replay_kernels.c",
     LAYER / "_replay_exec.c",
 )

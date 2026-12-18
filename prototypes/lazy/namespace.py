@@ -346,7 +346,7 @@ class LazyNumPy:
     """Stands where a NumPy module stands, and answers every name the module has."""
 
     # Slots, so that the C core can read them where it stands in for `__getattr__`.
-    __slots__ = ("_module", "_strict", "_answers")
+    __slots__ = ("_module", "_strict", "_answers", "__weakref__")
 
     def __init__(self, module: ModuleType, strict: bool) -> None:
         """Stand in for one module.

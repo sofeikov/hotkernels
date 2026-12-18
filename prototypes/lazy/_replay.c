@@ -260,7 +260,7 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
         }
         if (PyUnstable_Code_SetExtra((PyObject *)code, replay_code_extra_index, entry) < 0) {
             PyErr_Clear();
-            free(entry);
+            replay_code_entry_free(entry);
             return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
         }
         if (!args_or_globals_suggest_numpy(code, frame, frame->f_globals)) {
@@ -273,6 +273,19 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
                 entry->rejected = 1;
             }
             return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
+        }
+        if (replay_cache_size() > 0) {
+            PyObject *func = frame_get_func_new_ref(frame);
+            if (func != NULL && PyFunction_Check(func) && PyFunction_GetClosure(func) == NULL) {
+                int attached = replay_cache_attach(code, entry);
+                Py_DECREF(func);
+                if (attached > 0) {
+                    replay_g_stats.code_cache_hits++;
+                    goto try_tapes;
+                }
+            } else {
+                Py_XDECREF(func);
+            }
         }
         entry->calls = 1;
         if (replay_warmup_calls > 1) {
@@ -288,6 +301,30 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
         entry->pending_skips = 0;
         entry->rejected = 0;
         entry->trace_fails = 0;
+        if (!args_or_globals_suggest_numpy(code, frame, frame->f_globals)) {
+            entry->rejected = 1;
+            return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
+        }
+        if (frame_has_pending_lazy_arg(code, frame)) {
+            entry->pending_skips++;
+            if (entry->pending_skips >= MAX_PENDING_SKIPS) {
+                entry->rejected = 1;
+            }
+            return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
+        }
+        if (replay_cache_size() > 0) {
+            PyObject *func = frame_get_func_new_ref(frame);
+            if (func != NULL && PyFunction_Check(func) && PyFunction_GetClosure(func) == NULL) {
+                int attached = replay_cache_attach(code, entry);
+                Py_DECREF(func);
+                if (attached > 0) {
+                    replay_g_stats.code_cache_hits++;
+                    goto try_tapes;
+                }
+            } else {
+                Py_XDECREF(func);
+            }
+        }
     }
 
     if (entry->rejected) {
@@ -339,6 +376,7 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
         return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
     }
 
+try_tapes:
     /* Fast path: try compiled tapes first. */
     if (entry->n_tapes > 0) {
         for (int i = 0; i < entry->n_tapes; i++) {
@@ -362,7 +400,7 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
         replay_g_stats.misses++;
         int has_dead = 0;
         for (int i = 0; i < entry->n_tapes; i++) {
-            if (entry->tapes[i]->globals_wd == NULL || !entry->tapes[i]->globals_wd->alive) {
+            if (replay_tape_is_dead(entry->tapes[i])) {
                 has_dead = 1;
                 break;
             }
@@ -452,6 +490,7 @@ py_clear(PyObject *self, PyObject *Py_UNUSED(ignored))
     }
     memset(&replay_g_stats, 0, sizeof(replay_g_stats));
     replay_clear_err_cache();
+    replay_cache_clear();
     Py_RETURN_NONE;
 }
 
@@ -517,7 +556,7 @@ py_stats(PyObject *self, PyObject *Py_UNUSED(ignored))
 {
     (void)self;
     return Py_BuildValue(
-        "{s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K}",
+        "{s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K}",
         "hits", (unsigned long long)replay_g_stats.hits,
         "misses", (unsigned long long)replay_g_stats.misses,
         "traces", (unsigned long long)replay_g_stats.traces,
@@ -526,7 +565,10 @@ py_stats(PyObject *self, PyObject *Py_UNUSED(ignored))
         "runtime_fallbacks", (unsigned long long)replay_g_stats.runtime_fallbacks,
         "tapes_compiled", (unsigned long long)replay_g_stats.tapes_compiled,
         "tape_ops", (unsigned long long)replay_g_stats.tape_ops,
-        "scratch_bytes", (unsigned long long)replay_total_scratch_bytes);
+        "scratch_bytes", (unsigned long long)replay_total_scratch_bytes,
+        "code_cache_hits", (unsigned long long)replay_g_stats.code_cache_hits,
+        "code_cache_entries", (unsigned long long)replay_cache_size(),
+        "globals_rebinds", (unsigned long long)replay_g_stats.globals_rebinds);
 }
 
 static PyMethodDef replay_methods[] = {

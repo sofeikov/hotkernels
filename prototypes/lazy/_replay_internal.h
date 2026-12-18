@@ -83,6 +83,9 @@
 #define WATCH_TOMBSTONE ((PyObject *)(uintptr_t)1)
 
 #define MAX_DIM_TERMS 4
+#define CODE_CACHE_MAX_ENTRIES 128
+#define MAX_CODE_KEY_BYTES (256 * 1024)
+#define MAX_CODE_KEY_DEPTH 8
 
 /* Fused scalar dependent-loop program limits and step kinds. */
 #define MAX_FLAP_STEPS 48
@@ -183,6 +186,73 @@ typedef struct WatchedDict {
     int alive;        /* 1 until PyDict_EVENT_DEALLOCATED */
     int refs;         /* 1 owned by hash table while alive + 1 per Tape reference */
 } WatchedDict;
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    uint64_t hash;
+} CodeKey;
+
+enum {
+    GG_ABSENT = 0,
+    GG_EXACT_REF = 1,
+    GG_WEAKREF = 2,
+    GG_HELPER = 3,
+};
+
+typedef struct {
+    PyObject *key;               /* strong ref to str key */
+    int kind;                    /* GG_ABSENT / GG_EXACT_REF / GG_WEAKREF / GG_HELPER */
+    PyObject *obj;               /* strong ref to exact value or weakref, or NULL */
+    CodeKey *helper_key;         /* canonical code key for GG_HELPER */
+    PyObject *helper_defaults;   /* strong ref to tuple or NULL for GG_HELPER */
+    PyObject *helper_kwdefaults; /* strong ref to dict or NULL for GG_HELPER */
+} GlobalGuard;
+
+static inline int
+weakref_matches_ptr(PyObject *wr, PyObject *target)
+{
+    if (wr == NULL || target == NULL) {
+        return 0;
+    }
+#if PY_VERSION_HEX >= 0x030D0000
+    PyObject *obj = NULL;
+    int rc = PyWeakref_GetRef(wr, &obj);
+    if (rc > 0) {
+        int match = (obj == target);
+        Py_DECREF(obj);
+        return match;
+    }
+    if (rc < 0) {
+        PyErr_Clear();
+    }
+    return 0;
+#else
+    return PyWeakref_GetObject(wr) == target;
+#endif
+}
+
+static inline int
+weakref_is_dead(PyObject *wr)
+{
+    if (wr == NULL) {
+        return 1;
+    }
+#if PY_VERSION_HEX >= 0x030D0000
+    PyObject *obj = NULL;
+    int rc = PyWeakref_GetRef(wr, &obj);
+    if (rc > 0) {
+        Py_DECREF(obj);
+        return 0;
+    }
+    if (rc < 0) {
+        PyErr_Clear();
+    }
+    return 1;
+#else
+    return PyWeakref_GetObject(wr) == Py_None;
+#endif
+}
 
 typedef struct {
     PyObject *key;    /* NULL = empty, TOMBSTONE = deleted */
@@ -763,8 +833,9 @@ typedef struct {
     PyObject *expected_scalar_type;
     unsigned char expected_scalar_bytes[16];
     int expected_scalar_size;
-    /* For IN_MODULE: strong ref to the exact module object passed at trace time. */
+    /* For IN_MODULE: weakref or strong ref to the exact module/namespace object. */
     PyObject *expected_module;
+    int expected_module_is_weakref;
     /* For IN_LAZY_ARRAY / IN_DICT_LAZY_ARRAY / IN_GLOBAL_LAZY_ARRAY:
      * cached LazyArray/_Cell/graph objects, borrowed cached lazy obj, and strong ref to extracted array. */
     PyObject *lazy_array_type;
@@ -965,13 +1036,15 @@ typedef struct {
 } RetNode;
 
 typedef struct Tape {
+    int refs;
+    int cacheable;
+    int in_use;
     int n_args;
     WatchedDict *globals_wd;
     uint64_t globals_ver;
     PyObject *expected_globals; /* borrowed; valid iff globals_wd->alive */
     int n_global_guards;
-    PyObject **global_guard_keys; /* strong refs to str keys */
-    PyObject **global_guard_vals; /* strong refs to expected values, or NULL if must be absent */
+    GlobalGuard *global_guards;
     WatchedDict *builtins_wd;
     uint64_t builtins_ver;
     PyObject *expected_builtins;
@@ -1025,6 +1098,8 @@ typedef struct {
     uint64_t runtime_fallbacks;
     uint64_t tapes_compiled;
     uint64_t tape_ops;
+    uint64_t code_cache_hits;
+    uint64_t globals_rebinds;
 } ReplayStats;
 
 /* ------------------------------------------------------------------------- */
@@ -1343,10 +1418,25 @@ WatchedDict *replay_watch_dict_acquire(PyObject *dict);
 int replay_dict_watch_callback(PyDict_WatchEvent event, PyObject *dict, PyObject *key, PyObject *new_value);
 #endif
 void replay_tape_free(Tape *t);
+void replay_tape_incref(Tape *t);
+void replay_tape_decref(Tape *t);
+int replay_tape_is_dead(const Tape *t);
 void replay_code_entry_clear_tapes(CodeEntry *e);
 void replay_code_entry_free(void *ptr);
 PyObject *replay_py_register_tape(PyObject *self, PyObject *args);
 PyObject *replay_py_reject_code(PyObject *self, PyObject *args);
 PyObject *replay_py_make_view(PyObject *self, PyObject *args);
+
+/* _replay_cache.c */
+CodeKey *replay_code_key_build(PyCodeObject *code);
+void replay_code_key_free(CodeKey *k);
+int replay_code_key_equal(const CodeKey *a, const CodeKey *b);
+int replay_is_immutable_primitive(PyObject *obj, int depth);
+int replay_primitive_equal(PyObject *a, PyObject *b, int depth);
+int replay_helper_snapshot_matches(const GlobalGuard *g, PyObject *cur, PyObject *f_globals);
+size_t replay_cache_size(void);
+void replay_cache_insert(PyCodeObject *code, Tape *t);
+int replay_cache_attach(PyCodeObject *code, CodeEntry *entry);
+void replay_cache_clear(void);
 
 #endif /* HOTKERNELS_REPLAY_INTERNAL_H */

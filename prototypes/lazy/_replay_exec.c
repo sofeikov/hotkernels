@@ -238,30 +238,114 @@ tape_release_lazy_refs(Tape *t)
 static int
 tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_globals, PyObject *f_builtins)
 {
-    /* 1. Globals & builtins dict watches.
-     * Fast path: 1 integer compare when dict was untouched.
-     * Slow path (e.g., top-level loop mutating unrelated globals like `n += 1`):
-     * re-verify only the specific global keys referenced by this tape; if all
-     * still match, advance `globals_ver` and hit! */
-    if (t->globals_wd == NULL || !t->globals_wd->alive || f_globals != t->expected_globals) {
+    if (t->in_use) {
         return 0;
     }
-    if (t->globals_wd->ver != t->globals_ver) {
+
+    /* 1. Builtins & globals dict watches.
+     * Fast path: 1 integer compare when dict was untouched.
+     * Slow path (fresh exec scope or mutated globals): two-pass validation and
+     * atomic rebind so a failed guard check never mutates t. */
+    if (t->builtins_wd == NULL || !t->builtins_wd->alive ||
+        f_builtins != t->expected_builtins || t->builtins_wd->ver != t->builtins_ver) {
+        return 0;
+    }
+
+    int globals_rebind = (t->globals_wd == NULL || !t->globals_wd->alive || f_globals != t->expected_globals);
+    if (globals_rebind || t->globals_wd->ver != t->globals_ver) {
+        if (f_globals == NULL || !PyDict_Check(f_globals)) {
+            return 0;
+        }
+        /* Pass 1: read-only validation of all global guards and IN_GLOBAL_ARRAY bindings. */
         for (int i = 0; i < t->n_global_guards; i++) {
-            PyObject *cur = PyDict_GetItemWithError(f_globals, t->global_guard_keys[i]);
+            const GlobalGuard *g = &t->global_guards[i];
+            PyObject *cur = PyDict_GetItemWithError(f_globals, g->key);
             if (cur == NULL && PyErr_Occurred()) {
                 PyErr_Clear();
                 return 0;
             }
-            if (cur != t->global_guard_vals[i]) {
+            switch (g->kind) {
+            case GG_ABSENT:
+                if (cur != NULL) {
+                    return 0;
+                }
+                break;
+            case GG_EXACT_REF:
+                if (cur == NULL) {
+                    return 0;
+                }
+                if (cur != g->obj && !replay_primitive_equal(cur, g->obj, 0)) {
+                    return 0;
+                }
+                break;
+            case GG_WEAKREF:
+                if (!weakref_matches_ptr(g->obj, cur)) {
+                    return 0;
+                }
+                break;
+            case GG_HELPER:
+                if (!replay_helper_snapshot_matches(g, cur, f_globals)) {
+                    return 0;
+                }
+                break;
+            default:
                 return 0;
             }
         }
-        /* Also check IN_GLOBAL_ARRAY / IN_GLOBAL_LAZY_ARRAY bindings still point to valid arrays. */
+        for (int i = 0; i < t->n_inputs; i++) {
+            const InputSpec *in = &t->inputs[i];
+            if (in->kind == IN_GLOBAL_ARRAY) {
+                PyObject *cur = PyDict_GetItemWithError(f_globals, in->key);
+                if (cur == NULL) {
+                    if (PyErr_Occurred()) PyErr_Clear();
+                    return 0;
+                }
+                void *ptr = NULL;
+                if (!check_ndarray(cur, in, &ptr)) {
+                    return 0;
+                }
+                if (in->buf_id >= 0 && in->buf_id < t->n_bufs && t->bufs[in->buf_id].mutated) {
+                    if (!PyArray_ISWRITEABLE((PyArrayObject *)cur)) {
+                        return 0;
+                    }
+                }
+            } else if (in->kind == IN_GLOBAL_LAZY_ARRAY) {
+                PyObject *cur = PyDict_GetItemWithError(f_globals, in->key);
+                if (cur == NULL) {
+                    if (PyErr_Occurred()) PyErr_Clear();
+                    return 0;
+                }
+                int req_mut = (in->buf_id >= 0 && in->buf_id < t->n_bufs) ? t->bufs[in->buf_id].mutated : 0;
+                PyObject *arr = extract_lazy_array_c(cur, in, req_mut);
+                if (arr == NULL) {
+                    return 0;
+                }
+                void *ptr = NULL;
+                int ok = check_ndarray(arr, in, &ptr);
+                Py_DECREF(arr);
+                if (!ok) {
+                    return 0;
+                }
+            }
+        }
+        /* Pass 2: atomic rebind once all checks passed. */
+        if (globals_rebind) {
+            WatchedDict *new_wd = replay_watch_dict_acquire(f_globals);
+            if (new_wd == NULL) {
+                return 0;
+            }
+            replay_watched_dict_decref(t->globals_wd);
+            t->globals_wd = new_wd;
+            t->expected_globals = f_globals;
+            t->globals_ver = new_wd->ver;
+            replay_g_stats.globals_rebinds++;
+        } else {
+            t->globals_ver = t->globals_wd->ver;
+        }
         for (int i = 0; i < t->n_inputs; i++) {
             if (t->inputs[i].kind == IN_GLOBAL_ARRAY) {
                 PyObject *cur = PyDict_GetItemWithError(f_globals, t->inputs[i].key);
-                if (cur == NULL || !PyArray_CheckExact(cur)) {
+                if (cur == NULL) {
                     if (PyErr_Occurred()) PyErr_Clear();
                     return 0;
                 }
@@ -275,11 +359,6 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
                 t->inputs[i].cached_lazy_obj = cur;
             }
         }
-        t->globals_ver = t->globals_wd->ver;
-    }
-    if (t->builtins_wd == NULL || !t->builtins_wd->alive ||
-        f_builtins != t->expected_builtins || t->builtins_wd->ver != t->builtins_ver) {
-        return 0;
     }
 
     /* Track which IN_DICT_FAST headers matched on fast path. */
@@ -481,7 +560,14 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
         }
         case IN_MODULE: {
             PyObject *v = frame_local_get(frame, in->arg_idx);
-            if (v == NULL || v != in->expected_module) {
+            if (v == NULL) {
+                return 0;
+            }
+            if (in->expected_module_is_weakref) {
+                if (!weakref_matches_ptr(in->expected_module, v)) {
+                    return 0;
+                }
+            } else if (v != in->expected_module) {
                 return 0;
             }
             break;
@@ -803,6 +889,7 @@ int
 replay_tape_execute(Tape *t, PyObject **out_result)
 {
     unsigned int err_mask = replay_current_err_mask();
+    t->in_use = 1;
 
     /* Prepare buffer pointers: scratch is pre-allocated, outputs get fresh ndarrays,
      * and mutated input roots get private shadow buffers copied from the caller. */
@@ -817,6 +904,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             PyArrayObject *arr = (PyArrayObject *)PyArray_SimpleNew(b->ndim, b->dims, b->typenum);
             if (arr == NULL) {
                 tape_discard_outputs(t);
+                t->in_use = 0;
                 return -1;
             }
             t->out_arrs[i] = arr;
@@ -828,6 +916,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             void *shadow = NULL;
             if (posix_memalign(&shadow, SCRATCH_ALIGN, alloc_sz) != 0 || shadow == NULL) {
                 tape_discard_outputs(t);
+                t->in_use = 0;
                 PyErr_NoMemory();
                 return -1;
             }
@@ -850,6 +939,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
     }
     if (!refresh_views(t)) {
         tape_discard_outputs(t);
+        t->in_use = 0;
         return 0;
     }
 
@@ -1493,6 +1583,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
     PyObject *ret = build_return_node(t, t->ret_root);
     if (ret == NULL) {
         tape_discard_outputs(t);
+        t->in_use = 0;
         return -1;
     }
     /* Clean replay: commit mutated input roots and release all transient storage. */
@@ -1516,6 +1607,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         Py_CLEAR(t->out_arrs[i]);
     }
     tape_release_lazy_refs(t);
+    t->in_use = 0;
     *out_result = ret;
     return 1;
 
@@ -1523,5 +1615,6 @@ runtime_fallback:
     replay_g_stats.runtime_fallbacks++;
 discard_and_fallback:
     tape_discard_outputs(t);
+    t->in_use = 0;
     return 0;
 }
