@@ -28,15 +28,15 @@ The documentation and the explanations written for users are part of the change,
 |---|---|
 | Which NumPy calls a kernel takes, or the conditions for it | `docsite/pages/start.md` ("What gets faster", "Things worth knowing"), `hotkernels/README.md`, the hook table in `docs/delivery-design.md`, `docsite/pages/report/delivery.md` (the table in "One call, several hooks"), and the figure that traces a call through the hooks, `docsite/static/widgets/router.js`: a new call gets an entry there, and a changed condition, element type or kernel changes its entry |
 | A hook: one added or removed, a new kind of hook, what a hook changes inside NumPy, CPython or another library, which spellings reach it, or whether it releases the interpreter lock | `docsite/pages/report/delivery.md` (the diagram and the table of kinds in "Where the hooks sit", "Each hook, exactly", "One call, several hooks", "Threads", "Installing is a test"), the kinds and entries in `docsite/static/widgets/router.js`, the hook table in `docs/delivery-design.md`, the header comment of the hook's file in `hotkernels/src/hotkernels/_binding/` |
-| The Python interface: an argument or behaviour of `install()`, `uninstall()`, `enabled()` or `report()`, a field of `Report`, what is logged | The interface table and "See what it did" in `docsite/pages/start.md`, `hotkernels/README.md`, the "Using hotkernels" section of `README.md`, "What the user gets" in `docs/delivery-design.md`, "Installing is a test" in `docsite/pages/report/delivery.md` |
-| What `delivery check` runs: cases or operations added or removed | The total it prints, in `README.md` ("Checked from Python"), `docsite/pages/start.md` ("Checking it yourself"), `docsite/pages/report/delivery.md` ("Testing the binding") and the diagram in `docsite/pages/report/index.md` |
-| How many kernels exist, are installed, or are bit-identical | `README.md`, `hotkernels/README.md`, `docsite/pages/index.md`, the report chapters under `docsite/pages/report/` that quote the count |
-| A speed figure | `README.md` (the docsite reads its tables from there), `docs/kernel-findings.md`, `delivery/results/` for figures taken from Python. Only figures from native hardware, with the size they were measured at |
+| The Python interface: an argument or behaviour of `install()`, `uninstall()`, `enabled()` or `report()`, a field of `Report`, what is logged | The interface table and "See what it did" in `docsite/pages/start.md`, `hotkernels/README.md`, the "Install & quickstart" section of `README.md`, "What the user gets" in `docs/delivery-design.md`, "Installing is a test" in `docsite/pages/report/delivery.md` |
+| What `delivery check` runs: cases or operations added or removed | The total it prints, in `README.md` ("Why trust it"), `docs/benchmarks.md` ("Checked from Python"), `docsite/pages/start.md` ("Checking it yourself"), `docsite/pages/report/delivery.md` ("Testing the binding") and the diagram in `docsite/pages/report/index.md` |
+| How many kernels exist, are installed, or are bit-identical | `README.md`, `hotkernels/README.md`, `CONTRIBUTING.md`, `docsite/pages/index.md`, the report chapters under `docsite/pages/report/` that quote the count |
+| A speed figure | `docs/benchmarks.md` (the docsite reads its tables from there), highlight tables in `README.md`, `docs/kernel-findings.md`, `delivery/results/` for figures taken from Python. Only figures from native hardware, with the size they were measured at |
 | How a kernel works, what it requires of its caller, or a limit it has | `docs/kernel-findings.md`, the kernel's chapter under `docsite/pages/report/`, the header comment of its `kernel.s` |
 | The judge: the spec format, a command, a field of a case description | `docs/judge-design.md`, `kernels/README.md`, the kernel half of this file, `docsite/pages/report/judge.md` |
 | What `report()` prints | The sample output in `docsite/pages/start.md` |
 | An interactive figure's subject: anything a figure in `docsite/static/widgets/` encodes, which its header comment names | The figure itself. Open the page after `uv run docsite serve` and try the controls, on a narrow window as well, and the Play button where there is one |
-| The tools: a command added, renamed or removed | The "Using ..." section of `README.md` |
+| The tools: a command added, renamed or removed | The "Using ..." sections of `CONTRIBUTING.md` |
 
 **Part of this is checked.** `uv run delivery copies` reads the kernel names, element types, counts and limits of `router.js`, the hook table of `docs/delivery-design.md`, the lists of `start.md` and `hotkernels/README.md`, the binding's name lists and the limits copied into `hooks.py`, `delivery/cases.py` and `delivery/timing.py`, and compares them with `KERNELS` and `HOOKS` in `hooks.py` and the binding's `#define`s. A binding pull request that adds a kernel, an element type or a limit and forgets a copy fails it, and each line of its output names the copy to change. A new limit, or a new copy of one, is added to `LIMITS` in `delivery/copies.py`. Prose conditions, the README's element types and the other documents in the table are not checked: search for them as above. What it checks is in "Copies of the binding's rules" in `docs/delivery-design.md`.
 
@@ -57,7 +57,7 @@ The documentation and the explanations written for users are part of the change,
 
 **Say what you updated.** The pull request description lists the documents changed, or says that the change makes no existing statement untrue and how that was checked.
 
-`uv run docsite build` must succeed after any change to `docsite/`, to `README.md`, or to a file the site reads its figures from.
+`uv run docsite build` must succeed after any change to `docsite/`, to `docs/benchmarks.md`, or to a file the site reads its figures from.
 
 ## Python code standards
 

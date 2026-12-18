@@ -2,7 +2,7 @@
 
 Nothing here is typed in by hand. Every figure on the site that comes from a
 measurement is parsed out of the file that records it: the kernels' attempts
-logs, the results tables in the README and in docs/kernel-findings.md, and the
+logs, the results tables in docs/benchmarks.md and docs/kernel-findings.md, and the
 recorded Python timings. A file whose layout has changed fails the build
 instead of producing a page with holes in it.
 
@@ -32,7 +32,7 @@ log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
 KERNELS = ROOT / "kernels"
-README = ROOT / "README.md"
+BENCHMARKS = ROOT / "docs" / "benchmarks.md"
 FINDINGS = ROOT / "docs" / "kernel-findings.md"
 PYTHON_TIMINGS = ROOT / "delivery" / "results" / "apple-m1-pro.json"
 PYTHON_TIMINGS_X86_64 = ROOT / "delivery" / "results" / "intel-r-core-tm-i5-14600kf.json"
@@ -80,7 +80,7 @@ _FIRST_ATTEMPT = 1
 
 # Header cells that identify the two results tables.
 _FINDINGS_HEADER = "| Kernel | Input | vs naive C |"
-_README_HEADER = "| NumPy call | Elements | M1 Pro: vs NumPy |"
+_BENCHMARKS_HEADER = "| NumPy call | Elements | M1 Pro: vs NumPy |"
 # Marks a difference the judge did not find statistically significant.
 _NOT_SIGNIFICANT = "n.s."
 # Sizes of the four single-size columns of the findings table, in order.
@@ -290,7 +290,7 @@ def findings() -> list[dict]:
 
 
 def _range_cell(cell: str) -> dict | None:
-    """Read one cell of the README's results table.
+    """Read one cell of the benchmarks results table.
 
     Args:
         cell: A cell holding one speedup ("29.0x"), two ("8.82x, 8.86x" or
@@ -304,18 +304,18 @@ def _range_cell(cell: str) -> dict | None:
 
 
 def headline() -> list[dict]:
-    """The headline results per NumPy call, from the README.
+    """The headline results per NumPy call, from docs/benchmarks.md.
 
     Returns:
-        One entry per row of the README's kernel table that has a figure for
-        the Apple M1 Pro: the call, its element type, and its speedup over
-        NumPy and over `clang -O3` at 1,048,576 elements on that machine, each
-        as a range.
+        One entry per row of the kernel table in docs/benchmarks.md that has a
+        figure for the Apple M1 Pro: the call, its element type, and its speedup
+        over NumPy and over `clang -O3` at 1,048,576 elements on that machine,
+        each as a range.
     """
     rows = []
     # The table also has a column for the Apple M4 Max and one for the Intel
     # Core i5-14600KF; the site's chart is of the Apple M1 Pro alone.
-    for call, elements, vs_numpy, vs_c, _m4_max, _x86_64 in _table(README, _README_HEADER):
+    for call, elements, vs_numpy, vs_c, _m4_max, _x86_64 in _table(BENCHMARKS, _BENCHMARKS_HEADER):
         if _range_cell(vs_numpy) is None:
             # A kernel that ships as its C on ARM64 and was timed on x86-64 only.
             continue
