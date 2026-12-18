@@ -279,3 +279,14 @@ def test_fusion_time_records_replay_hits_when_supported():
     assert fuse.pool_stats()["cached_bytes"] == 0
     assert without_replay.replay_hits == 0
     assert fusion_time.history_row(decision, corpus.SMALL, without_replay)["replay_hits"] == 0
+
+
+def test_corpus_includes_loops_without_duplicates():
+    """The default corpus includes all four `loops.py` programs once each, and `--program loops` still selects them."""
+    default_names = [program.name for program in corpus.programs()]
+    assert len(default_names) == len(set(default_names))
+    for loop_name in ("seidel_2d", "syrk", "local_maxima", "wdist"):
+        assert loop_name in default_names
+        assert len(corpus.by_name([loop_name])) == 1
+    assert [program.name for program in corpus.by_name(["loops"])] == ["seidel_2d", "syrk", "local_maxima", "wdist"]
+    assert [program.name for program in corpus.by_name(None)] == default_names
