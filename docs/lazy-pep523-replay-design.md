@@ -342,6 +342,47 @@ The previous section covered `float32`, `complex128`, `bool`, and static slice v
 - **Scalar input guards:** `IN_SCALAR_BOOL`, `IN_SCALAR_COMPLEX`, and `IN_NP_SCALAR` guard Python `bool`, `complex`, and any supported `np.generic` scalar argument by exact type and bytes.
 - **Explicitly unsupported dtypes:** `longdouble`/`clongdouble` (platform-dependent ABI), `datetime64`/`timedelta64`, `object`, string/bytes, and structured dtypes abort tracing cleanly.
 
+### What changed in the building
+
+- **Volatile FP sinks for software binary16 casts:** `replay_fp_raise_invalid()`, `replay_fp_raise_overflow()`, and `replay_fp_raise_underflow()` store to a `volatile double` sink so `-O3` compilers never optimize away hardware `FPSR`/`MXCSR` flags during inline `float64`/`float32` ↔ `float16` conversions.
+- **Zero-op view tapes:** Functions that only slice or transpose an input array (`return x[::2]`, `return x.T`) pass the empty-op gate when `RET_VIEW` return nodes are present and compile as view-returning tapes; `_unwrap_value()` also reconstructs input-rooted views on trace fallback so ownership matches NumPy.
+- **Raw `float64` scalar payloads in `loop_transforms.py`:** `_constant_double()` unpacks 8-byte IEEE-754 `bytes` payloads alongside numeric constants emitted by `_cast_scalar()`.
+- **Cross-platform fallback test dtype:** Because `np.longdouble` aliases `float64` on macOS ARM64, the cross-platform unsupported-dtype factory fallback test uses `np.timedelta64` alongside `float64`/`float32`/`int64`/`uint8`/`complex128`/`bool`.
+
+### Parity verification and native benchmarks
+
+`tests/test_lazy_replay_parity.py` verifies bit-exact results, dtypes, shapes, strides, memory sharing, writeability, warnings, `errstate(all='raise')` exceptions, refcounts, and fallback cases across 78 test parameterizations (with `tests/test_lazy_replay_pep523.py` and the loop test suites totaling 292 cases locally).
+
+Native single-threaded corpus measurements (`replay_time`, `small` size, quickest of 5 rounds, `OPENBLAS_NUM_THREADS=1`):
+
+| Program | ARM64 NumPy (ms) | ARM64 replay (ms) | ARM64 vs NumPy | x86-64 NumPy (ms) | x86-64 replay (ms) | x86-64 vs NumPy |
+|---|---:|---:|---:|---:|---:|---:|
+| `attention` | 1.22 | 0.96 | 1.27x | 1.28 | 0.96 | 1.33x |
+| `perceptron` | 4.42 | 2.88 | 1.54x | 8.41 | 6.78 | 1.24x |
+| `char_rnn` | 6.62 | 18.91 | 0.35x | 6.91 | 23.72 | 0.29x |
+| `make_decision` | 13.62 | 2.19 | 6.21x | 20.52 | 1.73 | 11.85x |
+| `seidel_2d` | 2.33 | 0.17 | 13.51x | 2.34 | 0.16 | 14.17x |
+| `syrk` | 0.68 | 0.25 | 2.66x | 0.66 | 0.24 | 2.71x |
+| `local_maxima` | 11.72 | 13.20 | 0.89x | 11.90 | 14.31 | 0.83x |
+| `wdist` | 0.67 | 0.06 | 10.57x | 0.60 | 0.11 | 5.31x |
+
+ARM64 was measured on Apple M1 Pro (Python 3.12.7, NumPy 2.5.5); x86-64 on Intel Core i5-14600KF (`taskset -c 0`, Python 3.14.10, NumPy 2.5.5). Every program matched plain NumPy bit-for-bit (`exact = yes`).
+
+Parity feature microbenchmarks (median of 7 rounds x 100 calls, 1024 elements or 256 x 16):
+
+| Case | ARM64 NumPy (µs) | ARM64 replay (µs) | ARM64 speedup | x86-64 NumPy (µs) | x86-64 replay (µs) | x86-64 speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| Boolean mask + `np.where` (`float64`, 1024) | 7.76 | 5.54 | 1.40x | 6.60 | 3.80 | 1.74x |
+| Typed `np.clip` (`float32`, 1024) | 2.43 | 0.97 | 2.50x | 1.49 | 0.28 | 5.41x |
+| Typed `np.clip` (`complex128`, 1024) | 4.57 | 3.23 | 1.41x | 2.53 | 1.50 | 1.68x |
+| Strided view mutation (`float64`, 1024) | 0.89 | 5.14 | 0.17x | 0.96 | 2.62 | 0.37x |
+| `np.take` + 2D gather (`float32`, 256 x 16) | 3.82 | 21.40 | 0.18x | 2.72 | 12.95 | 0.21x |
+| Mixed `float16`/`int32`/`complex64` casts (1024) | 4.30 | 13.68 | 0.31x | 10.10 | 15.87 | 0.64x |
+| `loop_bench.invariant_if` (small, 64) | 46.70 | 0.32 | 144.25x | 72.45 | 0.47 | 155.22x |
+| `loop_bench.invariant_if` (large, 1024) | 407.69 | 1.07 | 380.87x | 622.59 | 1.30 | 480.60x |
+
+Elementwise `np.clip`, masked `np.where`, and `invariant_if` (previously rejected on `bool` scalars and now lowered cleanly) show 1.40x–5.41x and 144x–481x speedups. The three cold-path cases (`strided_view_mut`, `take_gather`, `mixed_f16_i32_c64`) trade single-op throughput for transactional strided-shadow safety and exact generic per-element cast/gather semantics when used standalone, while keeping straight-line multi-op functions eligible for replay.
+
 ## Recommendation and next steps
 
 The prototype demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on Apple M1 Pro (CPython 3.12), and **1.30x–1.35x** over `install()` (**1.49x–1.60x** over NumPy) on Linux x86-64 (CPython 3.13), on both `perceptron` and `char_rnn`, 100% bit-exact. The frame-access code is isolated behind the per-version shim in section 2, which covers CPython 3.12, 3.13 and 3.14 GIL builds.
