@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator
 import numpy
 import pytest
 
-from prototypes.lazy import fuse
+from prototypes.lazy import fuse, replay
 from prototypes.lazy.programs import corpus, fusion_time, limit, memory
 
 # How many rounds the recorded timings are asked for, and how many the tools really run a program for.
@@ -249,3 +249,33 @@ def test_fusion_time_lazy_run_does_not_drain_fused_pool(program: corpus.Program)
     finally:
         fuse.disable()
         fuse.clear_pool()
+
+
+# ---- PEP 523 replay in fusion_time.
+
+def test_fusion_time_replay_is_on_by_default():
+    """`fusion_time.main` enables PEP 523 tape replay by default via `--replay/--no-replay`."""
+    option = inspect.signature(fusion_time.main).parameters["replay_enabled"].default
+    assert option.default is True
+    assert option.param_decls == ("--replay/--no-replay",)
+
+
+def test_fusion_time_records_replay_hits_when_supported():
+    """`fusion_time.measure` hits compiled tapes on `make_decision` when replay is enabled, and skips them when off."""
+    pytest.importorskip("hotkernels")
+    if not fuse.enable(install=False):
+        pytest.skip("the fused kernels are not built")
+    fuse.disable()
+    if not replay.supported():
+        pytest.skip("PEP 523 replay is not supported on this Python build")
+    decision = corpus.by_name(["make_decision"])[0]
+
+    with_replay = fusion_time.measure(decision, corpus.SMALL, REAL_RUNS, enabled(), plain=False, use_replay=True)
+    assert fuse.pool_stats()["cached_bytes"] == 0
+    assert with_replay.replay_hits > 0
+    assert fusion_time.history_row(decision, corpus.SMALL, with_replay)["replay_hits"] == with_replay.replay_hits
+
+    without_replay = fusion_time.measure(decision, corpus.SMALL, REAL_RUNS, enabled(), plain=False, use_replay=False)
+    assert fuse.pool_stats()["cached_bytes"] == 0
+    assert without_replay.replay_hits == 0
+    assert fusion_time.history_row(decision, corpus.SMALL, without_replay)["replay_hits"] == 0
