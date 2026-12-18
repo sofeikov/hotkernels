@@ -295,6 +295,53 @@ The remaining non-hitting small programs remained within `0.93x–1.06x` of `laz
 17. **NumPy's `var` uses a pairwise sum of squared deviations; sequential accumulation is off by an ulp.** `np.var` on the second (float64) layer norm of `attention` differed by one ulp (4.4e-16) when accumulated sequentially; a pairwise helper matching NumPy's `pairwise_sum` recursion restores bit-exactness for both `float32` and `float64`.
 18. **Class and module body code objects need an explicit filter.** After allowing `/prototypes/lazy/programs/`, CPython 3.13's frame hook encountered `_Input`'s class-body frame (co_flags 0) in the small `char_rnn` harness; the trace callback's permanent-reject path returned a result without executing the class body, leaving a class with no `read` method. Permanent ineligibility now requires `CO_OPTIMIZED`, and nested generator-expression/local-cell stores are checked recursively rather than rejected wholesale.
 
+## Op, indexing, view, and dtype parity (#537)
+
+The previous section covered `float32`, `complex128`, `bool`, and static slice views. Common NumPy code still hits silent trace aborts on non-contiguous input mutations, overlapping view updates, boolean masks, `np.where`, typed `np.clip`, bitwise operators, integer-array indexing, and smaller/unsigned/half numeric types. This section specifies the parity additions for non-reduction operations in PEP 523 replay, the ownership contract for returned views, and the cases that remain NumPy fallbacks.
+
+### Views and transactional mutations
+
+- **Strided, offset, and reversed input mutations:** A writable non-contiguous `BUF_INPUT` root (such as `a[::2]` or `a[::-1]`) is now shadowed transactionally when it has no zero-stride broadcast axis (`stride == 0` with `dim > 1`) and its total byte span from minimum to maximum offset does not exceed `MAX_SHADOW_SPAN_BYTES = 64 MiB`. Before execution, `replay_tape_execute` allocates a 64-byte-aligned shadow spanning `[min_off, max_off + itemsize)` and copies only the logical elements of `b` with `replay_copy_strided_same_layout`. After FP-flag checks pass, only those logical elements are copied back to the caller's array, leaving untouched stride gaps intact.
+- **Overlapping same-root views:** When an in-place binary ufunc (`a[1:] += a[:-1]`), `ufunc(..., out=view)`, or slice assignment (`a[1:] = a[:-1]`, `a[:] = a[::-1]`) reads and writes overlapping views of the same root buffer (except an identical same-address view such as `a[1:] += a[1:]`), the tracer materializes the overlapping source operand into a fresh scratch buffer via `OP_COPY_STRIDED` before writing. Dynamic-loop views whose runtime address offset changes across iterations still abort if they alias on the same root.
+- **View return ownership (`RET_VIEW`):** Returning a view preserves NumPy's ownership, strides, writeability, and memory sharing instead of copying into a new contiguous array:
+  - Views whose root is `BUF_INPUT` (`IN_ARG_ARRAY`, `IN_DICT_ARRAY`, `IN_GLOBAL_ARRAY`) materialize with `PyArray_NewFromDescr` and `PyArray_SetBaseObject` pointing to the caller's `cur_arr`. Mutating the returned view mutates the caller's array, and `shares_memory(out, arg)` is `True`.
+  - Views whose root is an internal `BUF_SCRATCH` buffer promote that root to `BUF_OUTPUT` and add it to `output_bufs`, so the returned view points into the fresh `out_arrs[root]` with `base is out_arrs[root]`.
+  - Views of `IN_LAZY_ARRAY` inputs continue to abort tracing so lazy identity semantics stay unchanged.
+  - `arr.T` converts lazily via `_as_view()` into a zero-copy `BUF_VIEW` for all non-`OP_MATMUL` operations and returns, and `arr.real` / `arr.imag` expose zero-copy `BUF_VIEW` views on `complex64` and `complex128` arrays (and on real arrays).
+  - Transactional input commits happen after `build_return_node` succeeds, so OOM during view object creation never leaks a partial mutation.
+
+### Indexing
+
+- **Rank and basic indexing:** `MAX_DIMS` increases from `4` to `8`. Basic indexing supports `Ellipsis` (`...`), `np.newaxis` (`None`), negative/stepped slices, scalar view fill (`OP_FILL_VIEW`), and broadcast or type-casting view assignment (`OP_COPY_VIEW`, checking broadcast compatibility instead of equal element counts).
+- **Boolean masks:**
+  - `_TracedMask` (used for the `OP_MASK_ZERO_LE` fast path on contiguous `float64` `dhidden[hidden <= 0] = 0`) now materializes on demand via `_TracedMask._materialize()` when combined with `&`, `|`, `^`, `~`, or `np.where`.
+  - `a[mask]` returns a `_TracedMaskedSlice` proxy that supports `a[mask] = scalar` (`OP_MASK_SET_SCALAR`, accepting `mask.ndim <= a.ndim` matching leading dimensions), `a[mask] = b[mask]` (`OP_WHERE`), and `a[mask] += s` / `-=` / `*=` / `/=` (`OP_MASK_UFUNC_SCALAR`). `OP_MASK_UFUNC_SCALAR` invokes NumPy's typed ufunc loop only on `True` elements so masked-out elements never raise spurious floating-point warnings or exceptions.
+  - Variable-length boolean mask extraction (`y = a[mask]`), `np.where(cond)` (1-arg), `np.nonzero`, and `np.argwhere` remain unsupported and abort tracing because their output shape is data-dependent.
+- **Integer-array indexing:**
+  - 1-axis gather (`a[idx]`, `a[:, idx]`, `np.take(a, idx, axis=...)`) records `OP_TAKE_AXIS` for `int32` and `int64` N-D index arrays over strided sources.
+  - 2-axis paired gather (`a[i_arr, j_arr]`, `a[np.arange(n), idx]`) records `OP_GATHER_2D` across all supported dtypes (preserving the `OP_GATHER_2D_ARANGE` fast path for contiguous `float64`).
+  - Axis-0 scatter (`a[idx] = val`, including trailing broadcast or scalar values) records `OP_SCATTER_AXIS` with last-write-wins semantics.
+  - All three normalize negative indices against the indexed dimension and trigger `runtime_fallback` if any index is out of bounds. General N-D multi-array broadcast fancy indexing beyond 1D paired gather remains unsupported.
+- **Static and dynamic scalar writes:** `OP_SET_STATIC_IDX_SCALAR` and `OP_SET_DYN_ELEM` extend to all 14 dtypes, including complex scalars and 0-D `arr[()] = val`. Variable-extent slice bounds inside loops (such as `syrk`'s `:i+1`) remain uncaptured and fall back to unrolled/plain execution.
+
+### Operations
+
+- **Bitwise and logical operators:** `&`, `|`, `^`, `~`, `&=`, `|=`, `^=`, `<<`, `>>`, `np.logical_and`, `np.logical_or`, `np.logical_xor`, and `np.logical_not` on `TracedArray`, `_TracedMask`, and `_TracedScalar` (all routed through NumPy's typed ufunc loops).
+- **Conditional selection:** 3-argument `np.where(cond, x, y)` emits `OP_WHERE` with arbitrary N-D broadcasting, exact `np.result_type` promotion (casting operands when needed via `OP_CAST_GEN`), and raw-byte selection that preserves `-0.0` and NaN bit patterns.
+- **Typed `np.clip` and `arr.clip`:** Supports all 14 dtypes (`float32`, `complex128`, `float16`, `complex64`, signed/unsigned integers, `bool`), `None` bounds (lowering one-sided clips to `np.maximum` / `np.minimum`), array bounds, strided views, and distinct `out=`. General `clip` emits `OP_UFUNC_TERNARY_GEN` calling NumPy's exact `np._core.umath.clip` loop (`nin=3`), preserving exact NumPy NaN, signed-zero, complex lexicographical order, and `lo > hi` behavior. Finite-bound contiguous `float64` `np.clip` retains the existing `OP_CLIP_INPLACE` fast path.
+- **Expanded ufunc and array-function coverage:** Adds unary `positive`, `fabs`, `sign`, `rint`, `floor`, `ceil`, `trunc`, `exp2`, `expm1`, `log2`, `log10`, `log1p`, `cbrt`, `reciprocal`, `tan`, `arcsin`, `arccos`, `arctan`, `sinh`, `cosh`, `arcsinh`, `arccosh`, `arctanh`, `radians`, `degrees`, `conj`/`conjugate`, `isnan`, `isinf`, `isfinite`, `signbit`; binary `floor_divide`, `remainder`, `fmod`, `copysign`, `hypot`, `arctan2`, `fmax`, `fmin`, `left_shift`, `right_shift`; `out=` on 1-arg and 2-arg `__array_ufunc__` (copying overlapping `out=` operands safely); scalar comparisons (`<`, `<=`, `>`, `>=`) on `_TracedScalar` returning `_TracedScalar(np.bool_)` (still aborting on Python truthiness); and `np.ones`, `np.ones_like`, `np.full`, `np.full_like`, `np.take`, `np.real`, `np.imag`, `np.ndindex`, `arr.astype()`, and `arr.copy()`.
+
+### Element types and cast semantics
+
+- **14 numeric and boolean dtypes:** `bool`, `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `int64`, `uint64`, `float16`, `float32`, `float64`, `complex64`, and `complex128`.
+- **Direct bit-exact conversions (`OP_CAST_GEN` and scalar writes):**
+  - IEEE-754 binary16 conversions (`replay_half_to_float`, `replay_half_to_double`, `replay_float_to_half`, `replay_double_to_half`) use round-to-nearest-even without double rounding, preserve sign of zero and quiet NaN payloads, and raise hardware `FE_OVERFLOW`/`FE_UNDERFLOW` on narrowing float-to-half conversions.
+  - Integer-to-float conversions (`int64`/`uint64` to `float32` or `float16`) convert directly without intermediate `double` rounding.
+  - Float-to-integer casts check for `NaN`, `Inf`, and out-of-range values at runtime and trigger `runtime_fallback` (so NumPy emits its exact `RuntimeWarning` and clamped/platform result when enabled).
+  - Complex-to-real `astype` aborts tracing so NumPy preserves `ComplexWarning`.
+- **Scalar input guards:** `IN_SCALAR_BOOL`, `IN_SCALAR_COMPLEX`, and `IN_NP_SCALAR` guard Python `bool`, `complex`, and any supported `np.generic` scalar argument by exact type and bytes.
+- **Explicitly unsupported dtypes:** `longdouble`/`clongdouble` (platform-dependent ABI), `datetime64`/`timedelta64`, `object`, string/bytes, and structured dtypes abort tracing cleanly.
+
 ## Recommendation and next steps
 
 The prototype demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on Apple M1 Pro (CPython 3.12), and **1.30x–1.35x** over `install()` (**1.49x–1.60x** over NumPy) on Linux x86-64 (CPython 3.13), on both `perceptron` and `char_rnn`, 100% bit-exact. The frame-access code is isolated behind the per-version shim in section 2, which covers CPython 3.12, 3.13 and 3.14 GIL builds.
