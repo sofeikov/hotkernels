@@ -115,13 +115,14 @@ jobs:
         run: |
           uv run --group workloads --group apps python -m prototypes.lazy.build_core
           uv run --group workloads --group apps python -m prototypes.lazy.build_fused
+          uv run --group workloads --group apps python -m prototypes.lazy.build_replay
       # After the workloads, so that their run is the same as before. A program
       # whose lazy or fused results differ fails this step, and its file is kept.
       - id: fusion
         name: Run the fusion corpus
         if: steps.build_lazy.outcome == 'success'
         continue-on-error: true
-        run: uv run --group workloads --group apps python -m prototypes.lazy.programs.fusion_time --size large --history "$HISTORY" --source nightly
+        run: uv run --group workloads --group apps python -m prototypes.lazy.programs.fusion_time --size large --replay --history "$HISTORY" --source nightly
       - name: Push the runs to perf-history
         working-directory: ${{ env.HISTORY }}
         env:

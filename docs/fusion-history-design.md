@@ -121,3 +121,7 @@ No release note: nothing under `hotkernels/` changes.
 1. **Which line is the corpus headline.** Proposed: installed and fused, both against NumPy. The alternative is one line, fused against installed, which is the layer's own contribution but hides a change in the package that moves both.
 2. **The `lazy` time.** It is recorded but not drawn. Proposed: in the night's table only.
 3. **Rounds.** Five, the tool's default, or as many as `delivery workloads` would choose for about a second a side. To be set from the first week's bands.
+
+## What changed in the building
+
+- **PEP 523 tape replay in `fusion_time` and `nightly.yml`.** `nightly.yml` also builds `_replay` (`prototypes.lazy.build_replay`), and `fusion_time` enables `replay.enable()` during the fused run by default (`--replay/--no-replay`) when the Python build supports it. Warm-up calls reach `DEFAULT_WARMUP` before timing starts so compiled tapes are verified bit-exact and timed. The history JSON records `replay` in `meta` and `replay_hits` per row.

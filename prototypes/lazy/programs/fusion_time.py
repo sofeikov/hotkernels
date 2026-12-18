@@ -13,8 +13,10 @@ served by the kernel. For each program:
   and what a lazy run has to beat to be worth its graph.
 - **Lazy** is the same program with the stand-in for `np`, its graph
   computed one node at a time, each with the call the program wrote.
-- **Fused** is the lazy run with `fuse.enable()`: expressions the library
-  has kernels for are computed by one kernel call each. Its time against
+- **Fused** is the lazy run with `fuse.enable()` (and `replay.enable()` by
+  default when supported, controlled by `--replay/--no-replay`): expressions
+  the library has kernels for are computed by one kernel call each, and hot
+  functions/loops are replayed through PEP 523 tapes. Its time against
   NumPy's is the figure the layer is judged by.
 
 The results of the three installed ways are compared bit for bit before
@@ -77,7 +79,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from delivery import history as H
 from delivery import timing as T
-from prototypes.lazy import array, evaluate, fuse, get_lazy, graph, rules
+from prototypes.lazy import array, evaluate, fuse, get_lazy, graph, replay, rules
 from prototypes.lazy.graph import Node
 from prototypes.lazy.programs import corpus
 from prototypes.lazy.programs import memory as mem
@@ -158,6 +160,8 @@ class Row:
     fused: Shape = field(default_factory=Shape)
     # What fusion did in the fused run that was not timed.
     stats: fuse.Stats = field(default_factory=fuse.Stats)
+    # Replay hits recorded across the timed rounds of the fused run.
+    replay_hits: int = 0
 
     def ratio(self, slower: str, faster: str) -> float:
         """Return how many times quicker one way is than another."""
@@ -197,7 +201,8 @@ def _finish(result: Any) -> list:
     return list(array.gather(*_values(result)))
 
 
-def _run(program: corpus.Program, inputs: tuple, way: str, keep_pool: bool = False) -> list:
+def _run(program: corpus.Program, inputs: tuple, way: str, keep_pool: bool = False,
+         lazy_np: Any = None, use_replay: bool = False) -> list:
     """Run a program one way, to its values.
 
     Args:
@@ -207,18 +212,26 @@ def _run(program: corpus.Program, inputs: tuple, way: str, keep_pool: bool = Fal
         keep_pool: Whether to keep the fused buffer pool warm when disabling
             fusion at the end of a fused run, for alternating rounds of one
             program.
+        lazy_np: Optional `LazyNumPy` stand-in to reuse across runs, preserving
+            object identity for PEP 523 replay module guards.
+        use_replay: Whether to enable PEP 523 tape replay during a FUSED run.
 
     Returns:
         Its results as `ndarray`s and numbers.
     """
     if way == NUMPY:
         return _finish(program.run(numpy, inputs))
+    stand_in = get_lazy() if lazy_np is None else lazy_np
     if way == FUSED:
         fuse.enable(install=False)  # `measure` sees to what is installed for each way.
+        if use_replay:
+            replay.enable()
     try:
-        return _finish(program.run(get_lazy(), inputs))
+        return _finish(program.run(stand_in, inputs))
     finally:
         if way == FUSED:
+            if use_replay:
+                replay.disable()
             fuse.disable(keep_pool=keep_pool)
 
 
@@ -241,7 +254,8 @@ def _same(first: list, second: list) -> bool:
     return True
 
 
-def quickest(program: corpus.Program, inputs: tuple, way: str, runs: int) -> Timing:
+def quickest(program: corpus.Program, inputs: tuple, way: str, runs: int, *,
+             lazy_np: Any = None, use_replay: bool = False) -> Timing:
     """Time a program one way several times and keep the quickest run.
 
     Args:
@@ -249,6 +263,8 @@ def quickest(program: corpus.Program, inputs: tuple, way: str, runs: int) -> Tim
         inputs: What `program.make` returned.
         way: NUMPY, LAZY or FUSED.
         runs: How many times to run it.
+        lazy_np: Optional `LazyNumPy` stand-in to reuse across runs.
+        use_replay: Whether to enable PEP 523 tape replay during a FUSED run.
 
     Returns:
         The quickest run's times.
@@ -259,7 +275,7 @@ def quickest(program: corpus.Program, inputs: tuple, way: str, runs: int) -> Tim
         evaluate.CLOCK.reset()
         fuse.STATS.reset()
         started = time.perf_counter_ns()
-        values = _run(program, inputs, way, keep_pool=True)
+        values = _run(program, inputs, way, keep_pool=True, lazy_np=lazy_np, use_replay=use_replay)
         taken = Timing(time.perf_counter_ns() - started, evaluate.CLOCK.ns, fuse.STATS.planning_ns)
         del values
         if best is None or taken.total_ns < best.total_ns:
@@ -268,13 +284,37 @@ def quickest(program: corpus.Program, inputs: tuple, way: str, runs: int) -> Tim
     return best
 
 
-def shape_of(program: corpus.Program, inputs: tuple, way: str) -> tuple[Shape, fuse.Stats, list]:
+def _time_one(program: corpus.Program, inputs: tuple, way: str, runs: int,
+              lazy_np: Any, use_replay: bool) -> Timing:
+    """Call `quickest` with its four-argument signature unless lazy stand-in or replay options are set.
+
+    Args:
+        program: The program.
+        inputs: What `program.make` returned.
+        way: NUMPY, LAZY or FUSED.
+        runs: How many times to run it.
+        lazy_np: Optional `LazyNumPy` stand-in to reuse across runs.
+        use_replay: Whether to enable PEP 523 tape replay during the run.
+
+    Returns:
+        The quickest run's times.
+    """
+    # Keep the 4-positional-argument call when neither option is set so test_lazy_timing's monkeypatch works.
+    if lazy_np is None and not use_replay:
+        return quickest(program, inputs, way, runs)
+    return quickest(program, inputs, way, runs, lazy_np=lazy_np, use_replay=use_replay)
+
+
+def shape_of(program: corpus.Program, inputs: tuple, way: str,
+             lazy_np: Any = None, use_replay: bool = False) -> tuple[Shape, fuse.Stats, list]:
     """Run a program lazily once, not timed, and note what its graphs were.
 
     Args:
         program: The program.
         inputs: What `program.make` returned.
         way: LAZY or FUSED.
+        lazy_np: Optional `LazyNumPy` stand-in to reuse across runs.
+        use_replay: Whether to enable PEP 523 tape replay during a FUSED run.
 
     Returns:
         (what the graphs were, what fusion did, the program's values).
@@ -295,7 +335,7 @@ def shape_of(program: corpus.Program, inputs: tuple, way: str) -> tuple[Shape, f
     made, wrote = array.at_once_counts()
     before, evaluate.meter = graph.COUNTS.deferred, note
     try:
-        values = _run(program, inputs, way, keep_pool=True)
+        values = _run(program, inputs, way, keep_pool=True, lazy_np=lazy_np, use_replay=use_replay)
     finally:
         evaluate.meter = None
     shape.deferred = graph.COUNTS.deferred - before
@@ -321,7 +361,7 @@ def _quicker(first: Timing | None, second: Timing) -> Timing:
 
 
 def alternately(program: corpus.Program, inputs: tuple, runs: int, enabled: Callable[[], Any],
-                plain: bool) -> tuple[dict[str, Timing], dict[str, Timing]]:
+                plain: bool, *, lazy_np: Any = None, use_replay: bool = False) -> tuple[dict[str, Timing], dict[str, Timing]]:
     """Time a program every way in turn, round after round, and keep the quickest run of each way.
 
     Timed one way after another, whatever lasts a few seconds falls on all the runs of one way: a slow stretch
@@ -336,6 +376,8 @@ def alternately(program: corpus.Program, inputs: tuple, runs: int, enabled: Call
         runs: How many rounds; each times every way once.
         enabled: `hotkernels.enabled`: a block inside which the single-operation kernels are installed.
         plain: Whether to time the lazy ways with nothing installed as well.
+        lazy_np: Optional `LazyNumPy` stand-in to reuse across runs.
+        use_replay: Whether to enable PEP 523 tape replay during the FUSED way.
 
     Returns:
         (the quickest run by NUMPY, INSTALLED, LAZY and FUSED, the last three installed; the quickest by LAZY and
@@ -344,18 +386,20 @@ def alternately(program: corpus.Program, inputs: tuple, runs: int, enabled: Call
     timings: dict[str, Timing] = {}
     bare: dict[str, Timing] = {}
     for _ in range(runs):
-        timings[NUMPY] = _quicker(timings.get(NUMPY), quickest(program, inputs, NUMPY, 1))
+        timings[NUMPY] = _quicker(timings.get(NUMPY), _time_one(program, inputs, NUMPY, 1, None, False))
         with enabled():
-            timings[INSTALLED] = _quicker(timings.get(INSTALLED), quickest(program, inputs, NUMPY, 1))
+            timings[INSTALLED] = _quicker(timings.get(INSTALLED), _time_one(program, inputs, NUMPY, 1, None, False))
             for way in (LAZY, FUSED):
-                timings[way] = _quicker(timings.get(way), quickest(program, inputs, way, 1))
+                timings[way] = _quicker(timings.get(way),
+                                        _time_one(program, inputs, way, 1, lazy_np, use_replay and way == FUSED))
         for way in (LAZY, FUSED) if plain else ():
-            bare[way] = _quicker(bare.get(way), quickest(program, inputs, way, 1))
+            bare[way] = _quicker(bare.get(way),
+                                 _time_one(program, inputs, way, 1, lazy_np, use_replay and way == FUSED))
     return timings, bare
 
 
 def measure(program: corpus.Program, size: str, runs: int, enabled: Callable[[], Any], plain: bool,
-            alternate: bool = True) -> Row:
+            alternate: bool = True, use_replay: bool = True) -> Row:
     """Measure one program every way.
 
     Args:
@@ -365,6 +409,7 @@ def measure(program: corpus.Program, size: str, runs: int, enabled: Callable[[],
         enabled: `hotkernels.enabled`: a block inside which the single-operation kernels are installed.
         plain: Whether to time the lazy ways with nothing installed as well.
         alternate: Whether the ways are timed in turn, round after round (`alternately`), and not one after another.
+        use_replay: Whether to enable PEP 523 tape replay during the FUSED way when supported.
 
     Returns:
         The program's row.
@@ -375,34 +420,60 @@ def measure(program: corpus.Program, size: str, runs: int, enabled: Callable[[],
     """
     inputs = program.make(size)
     row = Row(program.name, program.sizes[size])
+    active_replay = use_replay and replay.supported()
+    lazy_np = get_lazy()
+    if active_replay:
+        replay.clear()
     try:
         if not alternate:
             row.timings[NUMPY] = quickest(program, inputs, NUMPY, runs)
         with enabled():
             served = _run(program, inputs, NUMPY)
-            row.lazy, _, lazily = shape_of(program, inputs, LAZY)
-            row.fused, row.stats, fused = shape_of(program, inputs, FUSED)
+            row.lazy, _, lazily = shape_of(program, inputs, LAZY, lazy_np=lazy_np)
+            row.fused, row.stats, fused = shape_of(program, inputs, FUSED, lazy_np=lazy_np, use_replay=active_replay)
             assert _same(served, lazily), f"{program.name}: under hotkernels.install() the lazy run does not give the eager program's results"
             assert _same(served, fused), f"{program.name}: under hotkernels.install() the fused run does not give the eager program's results"
+            if active_replay:
+                # A second warm-up call reaches DEFAULT_WARMUP = 2 for functions called once per program run.
+                tapes_before = replay.stats()["tapes_compiled"]
+                warm = _run(program, inputs, FUSED, keep_pool=True, lazy_np=lazy_np, use_replay=True)
+                assert _same(served, warm), f"{program.name}: under hotkernels.install() the replay warm-up run does not give the eager program's results"
+                del warm
+                if replay.stats()["tapes_compiled"] > tapes_before:
+                    verified = _run(program, inputs, FUSED, keep_pool=True, lazy_np=lazy_np, use_replay=True)
+                    assert _same(served, verified), f"{program.name}: under hotkernels.install() the replayed tape does not give the eager program's results"
+                    del verified
             del served, lazily, fused  # As for `expected` below: no result is held while a run is timed.
+            before_hits = replay.stats()["hits"] if active_replay else 0
             if not alternate:
                 row.timings[INSTALLED] = quickest(program, inputs, NUMPY, runs)
                 for way in (LAZY, FUSED):
-                    row.timings[way] = quickest(program, inputs, way, runs)
+                    row.timings[way] = quickest(program, inputs, way, runs,
+                                                lazy_np=lazy_np, use_replay=active_replay and way == FUSED)
         if plain:
             expected = _run(program, inputs, NUMPY)
             for way in (LAZY, FUSED):
-                assert _same(expected, _run(program, inputs, way, keep_pool=True)), f"{program.name}: the {way} run does not give NumPy's results"
+                assert _same(expected, _run(program, inputs, way, keep_pool=True,
+                                            lazy_np=lazy_np, use_replay=active_replay and way == FUSED)), (
+                    f"{program.name}: the {way} run does not give NumPy's results"
+                )
             # Nothing of a result is held while a run is timed. An array still alive lies above the memory the next
             # runs take and free, and the C library's allocator gives the top of its heap back to the system only:
             # with a result held, every later run reused the memory under it and took no new pages, 20% to 28% less
             # time on a program of large temporaries, and the ways timed before the result was made did not.
             del expected
             for way in (LAZY, FUSED) if not alternate else ():
-                row.plain[way] = quickest(program, inputs, way, runs)
+                row.plain[way] = quickest(program, inputs, way, runs,
+                                          lazy_np=lazy_np, use_replay=active_replay and way == FUSED)
         if alternate:
-            row.timings, row.plain = alternately(program, inputs, runs, enabled, plain)
+            row.timings, row.plain = alternately(program, inputs, runs, enabled, plain,
+                                                 lazy_np=lazy_np, use_replay=active_replay)
+        if active_replay:
+            row.replay_hits = replay.stats()["hits"] - before_hits
     finally:
+        if active_replay:
+            replay.disable()
+            replay.clear()
         fuse.clear_pool()
     return row
 
@@ -444,11 +515,13 @@ def history_row(program: corpus.Program, size: str, row: Row | None) -> dict:
         **{f"{way}_ns": timings[way].total_ns if row else 0 for way in (NUMPY, INSTALLED, LAZY, FUSED)},
         "fused_building_ns": fused.building_ns, "fused_planning_ns": fused.planning_ns,
         "kernel_nodes": row.stats.fused_nodes if row else 0, "at_once": row.fused.at_once if row else 0,
+        "replay_hits": row.replay_hits if row else 0,
     }
 
 
 def write_history(directory: Path, meta: dict, programs: list[corpus.Program], rows: list[dict], size: str,
-                  runs: int, source: str, started: datetime, kept_rows: list[dict] | None = None) -> Path:
+                  runs: int, source: str, started: datetime, kept_rows: list[dict] | None = None,
+                  use_replay: bool = False) -> Path:
     """Write one run's history file under DIR/fusion-history/<machine>/.
 
     Args:
@@ -461,6 +534,7 @@ def write_history(directory: Path, meta: dict, programs: list[corpus.Program], r
         source: What started the run, one of `delivery.history.SOURCES`.
         started: When the run started, in UTC.
         kept_rows: Optional rows timed with glibc keeping freed memory, recorded beside `rows`.
+        use_replay: Whether PEP 523 tape replay was enabled during the fused run.
 
     Returns:
         The file written.
@@ -468,7 +542,8 @@ def write_history(directory: Path, meta: dict, programs: list[corpus.Program], r
     import hotkernels
     full = H.run_meta(meta, [size], source, started, hotkernels.__version__)
     full.update(load_average_end=T.load_average(), libraries=_library_versions(programs), runs=runs,
-                core=array.core_in_use(), fused_kernels=len({kernel.name for kernel in fuse.LIBRARY.values()}))
+                core=array.core_in_use(), fused_kernels=len({kernel.name for kernel in fuse.LIBRARY.values()}),
+                replay=use_replay)
     path = H.run_path(directory, H.slug(meta["cpu"]) or UNKNOWN_MACHINE, started, full["commit"], H.FUSION_DIR)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {"meta": full, "rows": rows}
@@ -480,7 +555,8 @@ def write_history(directory: Path, meta: dict, programs: list[corpus.Program], r
 
 def render(rows: list[Row], size: str, runs: int, alternate: bool,
            kept_rows: list[Row] | None = None,
-           memory_state: mem.MemoryState = mem.MemoryState.DEFAULT) -> str:
+           memory_state: mem.MemoryState = mem.MemoryState.DEFAULT,
+           use_replay: bool = False) -> str:
     """Write the tables as text.
 
     Args:
@@ -490,6 +566,7 @@ def render(rows: list[Row], size: str, runs: int, alternate: bool,
         alternate: Whether the ways were timed in turn and not one after another.
         kept_rows: Optional second set of rows timed with glibc keeping freed memory.
         memory_state: The allocator state `rows` were timed in (`DEFAULT` or `KEPT`).
+        use_replay: Whether PEP 523 tape replay was enabled during the fused run.
 
     Returns:
         The tables.
@@ -504,12 +581,13 @@ def render(rows: list[Row], size: str, runs: int, alternate: bool,
         rows=rows, kept_rows=kept_rows or [], memory_label=mem.describe(memory_state),
         kept_label=mem.describe(mem.MemoryState.KEPT),
         size=size, runs=runs, alternate=alternate, ns_per_ms=NS_PER_MS, bytes_per_mb=BYTES_PER_MB, core=array.core_in_use(),
-        numpy=NUMPY, installed=INSTALLED, lazy=LAZY, fused=FUSED, calls=sorted(calls.items(), key=lambda item: item[1], reverse=True),
+        replay=use_replay, numpy=NUMPY, installed=INSTALLED, lazy=LAZY, fused=FUSED,
+        calls=sorted(calls.items(), key=lambda item: item[1], reverse=True),
         kernels=len({kernel.name for kernel in fuse.LIBRARY.values()})).strip("\n")
 
 
 def _measure_all(chosen: list[corpus.Program], size: str, runs: int, enabled: Callable[[], Any], plain: bool,
-                 alternate: bool, keep_going: bool) -> list[Row | None]:
+                 alternate: bool, keep_going: bool, use_replay: bool = True) -> list[Row | None]:
     """Measure every chosen program in order, optionally continuing past bit-identity failures.
 
     Args:
@@ -520,6 +598,7 @@ def _measure_all(chosen: list[corpus.Program], size: str, runs: int, enabled: Ca
         plain: Whether to time the plain lazy ways too.
         alternate: Whether to time the ways in turn.
         keep_going: When True (history mode), log `AssertionError`s and append None instead of stopping.
+        use_replay: Whether to enable PEP 523 tape replay during the fused run when supported.
 
     Returns:
         Measured rows aligned with `chosen` (None where a program differed under `keep_going`).
@@ -527,11 +606,11 @@ def _measure_all(chosen: list[corpus.Program], size: str, runs: int, enabled: Ca
     measured: list[Row | None] = []
     for each in chosen:
         if not keep_going:
-            measured.append(measure(each, size, runs, enabled, plain, alternate))
+            measured.append(measure(each, size, runs, enabled, plain, alternate, use_replay=use_replay))
             continue
         # A history run keeps going past a program whose results differ: that is a result too.
         try:
-            measured.append(measure(each, size, runs, enabled, plain, alternate))
+            measured.append(measure(each, size, runs, enabled, plain, alternate, use_replay=use_replay))
         except AssertionError as error:
             log.error("%s", error)
             measured.append(None)
@@ -544,6 +623,8 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
          runs: int = typer.Option(5, help="How many times each way is timed; the quickest counts."),
          plain: bool = typer.Option(False, help="Also time the lazy ways with nothing installed."),
          inexact: bool = typer.Option(False, help="Install hotkernels with inexact=True for the installed, lazy and fused ways."),
+         replay_enabled: bool = typer.Option(True, "--replay/--no-replay",
+                                             help="Also enable PEP 523 tape replay during the fused run when supported on this Python build."),
          alternate: bool = typer.Option(True, "--alternate/--one-after-another",
                                         help="Time the ways in turn, round after round, so that each meets the "
                                              "process in the same state; or every run of one way before the next."),
@@ -564,6 +645,7 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
         runs: How many times each way is timed.
         plain: Whether to time the lazy and the fused run with nothing installed as well.
         inexact: Whether to pass `inexact=True` to `hotkernels.enabled()` for the installed, lazy and fused ways.
+        replay_enabled: Whether to enable PEP 523 tape replay during the fused run when supported.
         alternate: Whether the ways are timed in turn and not one after another.
         memory: Which allocator state(s) to time (`both`, `default`, or `kept`).
         history: Directory to write a history file under, or None.
@@ -595,6 +677,9 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
         if not each.available:
             log.info("skipped %s: it needs %s (uv run --group apps ...)", each.name, ", ".join(each.requires))
     chosen = [each for each in asked if each.eager and each.available]
+    use_replay = replay_enabled and replay.supported()
+    if replay_enabled and not use_replay:
+        log.warning("PEP 523 replay is not supported on this Python build; running without replay")
     meta = T.describe_machine() if history is not None else {}
     enabled = partial(hotkernels.enabled, inexact=inexact)
     states = mem.states_for(memory)
@@ -605,18 +690,21 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
         warnings.simplefilter("ignore")
         if primary_state == mem.MemoryState.KEPT:
             mem.keep_memory()
-        measured = _measure_all(chosen, size, runs, enabled, plain, alternate, history is not None)
+        measured = _measure_all(chosen, size, runs, enabled, plain, alternate, history is not None, use_replay=use_replay)
         if len(states) > 1 and states[1] == mem.MemoryState.KEPT:
             mem.keep_memory()
-            kept_measured = _measure_all(chosen, size, runs, enabled, plain, alternate, history is not None)
+            kept_measured = _measure_all(chosen, size, runs, enabled, plain, alternate, history is not None,
+                                         use_replay=use_replay)
     primary_rows = [row for row in measured if row]
     kept_rows = [row for row in kept_measured if row] if kept_measured is not None else None
-    log.info("%s", render(primary_rows, size, runs, alternate, kept_rows=kept_rows, memory_state=primary_state))
+    log.info("%s", render(primary_rows, size, runs, alternate, kept_rows=kept_rows, memory_state=primary_state,
+                          use_replay=use_replay))
     if history is not None:
         rows = [history_row(each, size, row) for each, row in zip(chosen, measured)]
         kept_hist = ([history_row(each, size, row) for each, row in zip(chosen, kept_measured)]
                      if kept_measured is not None else None)
-        log.info("history in %s", write_history(history, meta, chosen, rows, size, runs, source, started, kept_hist))
+        log.info("history in %s", write_history(history, meta, chosen, rows, size, runs, source, started, kept_hist,
+                                                use_replay=use_replay))
         if any(row is None for row in measured) or (kept_measured is not None and any(row is None for row in kept_measured)):
             raise typer.Exit(EXIT_DIFFERED)
 
