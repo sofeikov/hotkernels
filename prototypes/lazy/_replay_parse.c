@@ -215,13 +215,15 @@ replay_tape_free(Tape *t)
     }
     replay_watched_dict_decref(t->globals_wd);
     replay_watched_dict_decref(t->builtins_wd);
-    if (t->global_guard_keys != NULL) {
+    if (t->global_guards != NULL) {
         for (int i = 0; i < t->n_global_guards; i++) {
-            Py_XDECREF(t->global_guard_keys[i]);
-            Py_XDECREF(t->global_guard_vals[i]);
+            Py_XDECREF(t->global_guards[i].key);
+            Py_XDECREF(t->global_guards[i].obj);
+            replay_code_key_free(t->global_guards[i].helper_key);
+            Py_XDECREF(t->global_guards[i].helper_defaults);
+            Py_XDECREF(t->global_guards[i].helper_kwdefaults);
         }
-        free(t->global_guard_keys);
-        free(t->global_guard_vals);
+        free(t->global_guards);
     }
     for (int i = 0; i < t->n_inputs; i++) {
         Py_XDECREF(t->inputs[i].key);
@@ -295,10 +297,52 @@ replay_code_entry_alloc(void)
 }
 
 void
+replay_tape_incref(Tape *t)
+{
+    if (t != NULL) {
+        t->refs++;
+    }
+}
+
+void
+replay_tape_decref(Tape *t)
+{
+    if (t != NULL && --t->refs == 0) {
+        replay_tape_free(t);
+    }
+}
+
+int
+replay_tape_is_dead(const Tape *t)
+{
+    if (t == NULL) {
+        return 1;
+    }
+    if (t->builtins_wd == NULL || !t->builtins_wd->alive ||
+        t->builtins_wd->ver != t->builtins_ver) {
+        return 1;
+    }
+    for (int i = 0; i < t->n_global_guards; i++) {
+        if (t->global_guards[i].kind == GG_WEAKREF &&
+            weakref_is_dead(t->global_guards[i].obj)) {
+            return 1;
+        }
+    }
+    for (int i = 0; i < t->n_inputs; i++) {
+        if (t->inputs[i].kind == IN_MODULE &&
+            t->inputs[i].expected_module_is_weakref &&
+            weakref_is_dead(t->inputs[i].expected_module)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void
 replay_code_entry_clear_tapes(CodeEntry *e)
 {
     for (int i = 0; i < e->n_tapes; i++) {
-        replay_tape_free(e->tapes[i]);
+        replay_tape_decref(e->tapes[i]);
         e->tapes[i] = NULL;
     }
     e->n_tapes = 0;
@@ -477,15 +521,15 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         }
     }
     if (entry->n_tapes >= MAX_TAPES) {
-        /* Evict any stale tape whose globals dict died, or oldest tape (FIFO). */
+        /* Evict any dead tape first, or oldest tape (FIFO). */
         int evict = 0;
         for (int i = 0; i < entry->n_tapes; i++) {
-            if (entry->tapes[i]->globals_wd == NULL || !entry->tapes[i]->globals_wd->alive) {
+            if (replay_tape_is_dead(entry->tapes[i])) {
                 evict = i;
                 break;
             }
         }
-        replay_tape_free(entry->tapes[evict]);
+        replay_tape_decref(entry->tapes[evict]);
         for (int i = evict; i < entry->n_tapes - 1; i++) {
             entry->tapes[i] = entry->tapes[i + 1];
         }
@@ -494,13 +538,16 @@ replay_py_register_tape(PyObject *self, PyObject *args)
 
     Tape *t = (Tape *)calloc(1, sizeof(Tape));
     if (t == NULL) return PyErr_NoMemory();
+    t->refs = 1;
+    t->cacheable = 1;
+    t->in_use = 0;
 
     PyObject *f_globals = PyDict_GetItemString(spec, "globals");
     PyObject *f_builtins = PyDict_GetItemString(spec, "builtins");
     t->globals_wd = replay_watch_dict_acquire(f_globals);
     t->builtins_wd = replay_watch_dict_acquire(f_builtins);
     if (t->globals_wd == NULL || t->builtins_wd == NULL) {
-        replay_tape_free(t);
+        replay_tape_decref(t);
         Py_RETURN_FALSE;
     }
     t->globals_ver = t->globals_wd->ver;
@@ -509,16 +556,71 @@ replay_py_register_tape(PyObject *self, PyObject *args)
     if (gg != NULL && PyList_Check(gg)) {
         t->n_global_guards = (int)PyList_GET_SIZE(gg);
         if (t->n_global_guards > 0) {
-            t->global_guard_keys = (PyObject **)calloc((size_t)t->n_global_guards, sizeof(PyObject *));
-            t->global_guard_vals = (PyObject **)calloc((size_t)t->n_global_guards, sizeof(PyObject *));
-            if (!t->global_guard_keys || !t->global_guard_vals) goto oom;
+            t->global_guards = (GlobalGuard *)calloc((size_t)t->n_global_guards, sizeof(GlobalGuard));
+            if (!t->global_guards) goto oom;
             for (int i = 0; i < t->n_global_guards; i++) {
                 PyObject *pair = PyList_GET_ITEM(gg, i);
                 PyObject *k = PyTuple_GET_ITEM(pair, 0);
                 PyObject *v = PyTuple_GET_ITEM(pair, 1);
-                t->global_guard_keys[i] = Py_NewRef(k);
+                GlobalGuard *g = &t->global_guards[i];
+                g->key = Py_NewRef(k);
                 /* Sentinel Py_NotImplemented means key must be absent from f_globals. */
-                t->global_guard_vals[i] = (v == Py_NotImplemented) ? NULL : Py_NewRef(v);
+                if (v == Py_NotImplemented) {
+                    g->kind = GG_ABSENT;
+                    continue;
+                }
+                if (replay_is_immutable_primitive(v, 0)) {
+                    g->kind = GG_EXACT_REF;
+                    g->obj = Py_NewRef(v);
+                    continue;
+                }
+                if (PyFunction_Check(v) && PyFunction_GetGlobals(v) == f_globals &&
+                    PyFunction_GetClosure(v) == NULL) {
+                    PyObject *fd = ((PyFunctionObject *)v)->func_dict;
+                    int fd_empty = (fd == NULL || (PyDict_Check(fd) && PyDict_GET_SIZE(fd) == 0));
+                    PyObject *defs = PyFunction_GetDefaults(v);
+                    int defs_ok = (defs == NULL || replay_is_immutable_primitive(defs, 0));
+                    PyObject *kwdefs = PyFunction_GetKwDefaults(v);
+                    int kwdefs_ok = 1;
+                    if (kwdefs != NULL) {
+                        if (!PyDict_CheckExact(kwdefs)) {
+                            kwdefs_ok = 0;
+                        } else {
+                            Py_ssize_t pos = 0;
+                            PyObject *dk = NULL, *dv = NULL;
+                            while (PyDict_Next(kwdefs, &pos, &dk, &dv)) {
+                                if (!replay_is_immutable_primitive(dk, 0) ||
+                                    !replay_is_immutable_primitive(dv, 0)) {
+                                    kwdefs_ok = 0;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    CodeKey *hk = (fd_empty && defs_ok && kwdefs_ok)
+                        ? replay_code_key_build((PyCodeObject *)PyFunction_GetCode(v))
+                        : NULL;
+                    if (hk != NULL) {
+                        g->kind = GG_HELPER;
+                        g->helper_key = hk;
+                        g->helper_defaults = Py_XNewRef(defs);
+                        if (kwdefs != NULL) {
+                            g->helper_kwdefaults = PyDict_Copy(kwdefs);
+                            if (g->helper_kwdefaults == NULL) goto oom;
+                        }
+                        continue;
+                    }
+                }
+                PyObject *wr = PyWeakref_NewRef(v, NULL);
+                if (wr != NULL) {
+                    g->kind = GG_WEAKREF;
+                    g->obj = wr;
+                } else {
+                    PyErr_Clear();
+                    g->kind = GG_EXACT_REF;
+                    g->obj = Py_NewRef(v);
+                    t->cacheable = 0;
+                }
             }
         }
     }
@@ -730,7 +832,16 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         } else if (in->kind == IN_MODULE) {
             PyObject *mobj = PyDict_GetItemString(d, "module_obj");
             if (mobj == NULL) goto fail;
-            in->expected_module = Py_NewRef(mobj);
+            PyObject *wr = PyWeakref_NewRef(mobj, NULL);
+            if (wr != NULL) {
+                in->expected_module = wr;
+                in->expected_module_is_weakref = 1;
+            } else {
+                PyErr_Clear();
+                in->expected_module = Py_NewRef(mobj);
+                in->expected_module_is_weakref = 0;
+                t->cacheable = 0;
+            }
         } else if (in->kind == IN_INT_LIST) {
             in->list_len = (int)PyLong_AsLong(PyDict_GetItemString(d, "list_len"));
             in->dyn_offset = (int)PyLong_AsLong(PyDict_GetItemString(d, "dyn_offset"));
@@ -1077,15 +1188,18 @@ replay_py_register_tape(PyObject *self, PyObject *args)
 
     if (PyErr_Occurred()) goto fail;
     entry->tapes[entry->n_tapes++] = t;
+    if (t->cacheable) {
+        replay_cache_insert((PyCodeObject *)code_obj, t);
+    }
     replay_g_stats.tapes_compiled++;
     replay_g_stats.tape_ops += (uint64_t)t->n_ops;
     Py_RETURN_TRUE;
 
 oom:
-    replay_tape_free(t);
+    replay_tape_decref(t);
     return PyErr_NoMemory();
 fail:
-    replay_tape_free(t);
+    replay_tape_decref(t);
     if (PyErr_Occurred()) PyErr_Clear();
     Py_RETURN_FALSE;
 #endif
