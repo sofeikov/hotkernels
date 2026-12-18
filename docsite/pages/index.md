@@ -34,7 +34,7 @@ Each bar is one NumPy call on an array of 1,048,576 elements, timed as a native 
 
 <figure class="widget">
 <div data-widget="speedups"></div>
-<figcaption>Speedup of each kernel at 1,048,576 elements. Read from the kernel table in the repository's README when this site was built. The <a href="[[ root ]]report/results/">results chapter</a> has every size, the confidence intervals, and the timings from Python.</figcaption>
+<figcaption>Speedup of each kernel at 1,048,576 elements. Read from the kernel table in <code>docs/benchmarks.md</code> when this site was built. The <a href="[[ root ]]report/results/">results chapter</a> has every size, the confidence intervals, and the timings from Python.</figcaption>
 </figure>
 
 ## What stands behind the numbers

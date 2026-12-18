@@ -4,7 +4,7 @@
 // kernel is timed in two cases, the solid bar ends at the lower figure and a
 // lighter extension reaches the higher one.
 //
-// Data: data/headline.json, read from the README's results table by the build.
+// Data: data/headline.json, read from docs/benchmarks.md by the build.
 // Attributes: data-against="numpy" (default) or "c" picks the initial comparison.
 
 import { h, loadData, seg, fmtX } from "./util.js";
