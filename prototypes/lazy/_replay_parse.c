@@ -226,6 +226,7 @@ replay_tape_free(Tape *t)
     for (int i = 0; i < t->n_inputs; i++) {
         Py_XDECREF(t->inputs[i].key);
         Py_XDECREF(t->inputs[i].expected_module);
+        Py_XDECREF(t->inputs[i].expected_scalar_type);
         Py_XDECREF(t->inputs[i].lazy_array_type);
         Py_XDECREF(t->inputs[i].lazy_cell_type);
         Py_XDECREF(t->inputs[i].cached_owned);
@@ -288,15 +289,94 @@ parse_scalar_value(PyObject *obj, int typenum, ScalarVal *out)
 {
     memset(out, 0, sizeof(*out));
     out->typenum = typenum;
-    switch (typenum) {
-    case NPY_DOUBLE:
-        out->u.d = PyFloat_AsDouble(obj);
-        if (out->u.d == -1.0 && PyErr_Occurred()) return -1;
+    if (obj == NULL) return -1;
+    if (PyBytes_Check(obj) && PyBytes_GET_SIZE(obj) == (Py_ssize_t)dtype_itemsize(typenum)) {
+        memcpy(&out->u, PyBytes_AS_STRING(obj), (size_t)dtype_itemsize(typenum));
         return 0;
+    }
+    switch (typenum) {
+    case NPY_BOOL: {
+        int b = PyObject_IsTrue(obj);
+        if (b < 0) return -1;
+        out->u.b = (npy_bool)b;
+        return 0;
+    }
+    case NPY_INT8: {
+        long long v = PyLong_AsLongLong(obj);
+        if (v == -1 && PyErr_Occurred()) return -1;
+        out->u.i8 = (int8_t)v;
+        return 0;
+    }
+    case NPY_UINT8: {
+        unsigned long long v = PyLong_AsUnsignedLongLongMask(obj);
+        if (v == (unsigned long long)-1 && PyErr_Occurred()) return -1;
+        out->u.u8 = (uint8_t)v;
+        return 0;
+    }
+    case NPY_INT16: {
+        long long v = PyLong_AsLongLong(obj);
+        if (v == -1 && PyErr_Occurred()) return -1;
+        out->u.i16 = (int16_t)v;
+        return 0;
+    }
+    case NPY_UINT16: {
+        unsigned long long v = PyLong_AsUnsignedLongLongMask(obj);
+        if (v == (unsigned long long)-1 && PyErr_Occurred()) return -1;
+        out->u.u16 = (uint16_t)v;
+        return 0;
+    }
+    case NPY_INT32: {
+        long long v = PyLong_AsLongLong(obj);
+        if (v == -1 && PyErr_Occurred()) return -1;
+        out->u.i32 = (int32_t)v;
+        return 0;
+    }
+    case NPY_UINT32: {
+        unsigned long long v = PyLong_AsUnsignedLongLongMask(obj);
+        if (v == (unsigned long long)-1 && PyErr_Occurred()) return -1;
+        out->u.u32 = (uint32_t)v;
+        return 0;
+    }
+    case NPY_INT64: {
+        long long v = PyLong_AsLongLong(obj);
+        if (v == -1 && PyErr_Occurred()) return -1;
+        out->u.i64 = (int64_t)v;
+        return 0;
+    }
+    case NPY_UINT64: {
+        unsigned long long v = PyLong_AsUnsignedLongLongMask(obj);
+        if (v == (unsigned long long)-1 && PyErr_Occurred()) return -1;
+        out->u.u64 = (uint64_t)v;
+        return 0;
+    }
+    case NPY_HALF: {
+        double v = PyFloat_AsDouble(obj);
+        if (v == -1.0 && PyErr_Occurred()) return -1;
+        out->u.f16 = replay_double_to_half(v);
+        return 0;
+    }
     case NPY_FLOAT: {
         double v = PyFloat_AsDouble(obj);
         if (v == -1.0 && PyErr_Occurred()) return -1;
         out->u.f = (float)v;
+        return 0;
+    }
+    case NPY_DOUBLE:
+        out->u.d = PyFloat_AsDouble(obj);
+        if (out->u.d == -1.0 && PyErr_Occurred()) return -1;
+        return 0;
+    case NPY_CFLOAT: {
+        Py_complex z;
+        if (PyComplex_Check(obj)) {
+            z = PyComplex_AsCComplex(obj);
+        } else {
+            double re = PyFloat_AsDouble(obj);
+            if (re == -1.0 && PyErr_Occurred()) return -1;
+            z.real = re; z.imag = 0.0;
+        }
+        if (PyErr_Occurred()) return -1;
+        out->u.cf.re = (float)z.real;
+        out->u.cf.im = (float)z.imag;
         return 0;
     }
     case NPY_CDOUBLE: {
@@ -311,16 +391,6 @@ parse_scalar_value(PyObject *obj, int typenum, ScalarVal *out)
         if (PyErr_Occurred()) return -1;
         out->u.z.re = z.real;
         out->u.z.im = z.imag;
-        return 0;
-    }
-    case NPY_INT64:
-        out->u.i = (int64_t)PyLong_AsLongLong(obj);
-        if (out->u.i == -1 && PyErr_Occurred()) return -1;
-        return 0;
-    case NPY_BOOL: {
-        int b = PyObject_IsTrue(obj);
-        if (b < 0) return -1;
-        out->u.b = (npy_bool)b;
         return 0;
     }
     default:
@@ -462,6 +532,20 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         if ((tmp_kind = PyDict_GetItemString(b, "parent")) != NULL) bs->parent = (int)PyLong_AsLong(tmp_kind);
         if ((tmp_kind = PyDict_GetItemString(b, "offset")) != NULL) bs->offset = PyLong_AsSsize_t(tmp_kind);
         if ((tmp_kind = PyDict_GetItemString(b, "mutated")) != NULL) bs->mutated = PyObject_IsTrue(tmp_kind);
+        if (bs->kind == BUF_INPUT && bs->mutated && bs->nelems > 0 && !buf_is_c_contiguous(bs)) {
+            npy_intp min_off = 0, max_off = 0;
+            for (int d = 0; d < bs->ndim; d++) {
+                if (bs->dims[d] <= 1) continue;
+                npy_intp ext = (bs->dims[d] - 1) * bs->strides[d];
+                if (ext < 0) min_off += ext;
+                else max_off += ext;
+            }
+            size_t span = (size_t)(max_off - min_off) + esz;
+            if (span > (64ULL * 1024ULL * 1024ULL)) goto fail;
+            bs->shadow_strided = 1;
+            bs->shadow_min_off = min_off;
+            bs->shadow_span = span;
+        }
         bs->dyn_nterms = 0;
         PyObject *dyn_terms = PyDict_GetItemString(b, "dyn_terms");
         if (dyn_terms != NULL && dyn_terms != Py_None) {
@@ -565,6 +649,23 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         } else if (in->kind == IN_SCALAR_FLOAT || in->kind == IN_NP_FLOAT64) {
             double dv = PyFloat_AsDouble(PyDict_GetItemString(d, "value"));
             memcpy(&in->expected_float_bits, &dv, sizeof(dv));
+        } else if (in->kind == IN_SCALAR_BOOL) {
+            in->expected_bool = PyObject_IsTrue(PyDict_GetItemString(d, "value"));
+            if (in->expected_bool < 0) goto fail;
+        } else if (in->kind == IN_SCALAR_COMPLEX) {
+            Py_complex z = PyComplex_AsCComplex(PyDict_GetItemString(d, "value"));
+            if (PyErr_Occurred()) goto fail;
+            memcpy(&in->expected_float_bits, &z.real, sizeof(z.real));
+            memcpy(&in->expected_imag_bits, &z.imag, sizeof(z.imag));
+        } else if (in->kind == IN_NP_SCALAR) {
+            PyObject *st = PyDict_GetItemString(d, "scalar_type");
+            PyObject *sb = PyDict_GetItemString(d, "scalar_bytes");
+            if (st == NULL || !PyType_Check(st) || sb == NULL || !PyBytes_Check(sb)) goto fail;
+            Py_ssize_t sz = PyBytes_GET_SIZE(sb);
+            if (sz <= 0 || sz > 16) goto fail;
+            in->expected_scalar_type = Py_NewRef(st);
+            in->expected_scalar_size = (int)sz;
+            memcpy(in->expected_scalar_bytes, PyBytes_AS_STRING(sb), (size_t)sz);
         }
     }
 
@@ -583,8 +684,10 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         if ((tmp = PyDict_GetItemString(o, "out")) != NULL) op->out_buf = (int)PyLong_AsLong(tmp);
         op->in_scalar0 = -1;
         op->in_scalar1 = -1;
+        op->in_scalar2 = -1;
         if ((tmp = PyDict_GetItemString(o, "in_scalar0")) != NULL && tmp != Py_None) op->in_scalar0 = (int)PyLong_AsLong(tmp);
         if ((tmp = PyDict_GetItemString(o, "in_scalar1")) != NULL && tmp != Py_None) op->in_scalar1 = (int)PyLong_AsLong(tmp);
+        if ((tmp = PyDict_GetItemString(o, "in_scalar2")) != NULL && tmp != Py_None) op->in_scalar2 = (int)PyLong_AsLong(tmp);
         if ((tmp = PyDict_GetItemString(o, "c0")) != NULL) {
             op->c0 = PyFloat_AsDouble(tmp);
             scalar_set_double(&op->c0v, op->c0);
@@ -601,9 +704,13 @@ replay_py_register_tape(PyObject *self, PyObject *args)
             int tn = (int)PyLong_AsLong(tmp);
             if (parse_scalar_value(PyDict_GetItemString(o, "c1v"), tn, &op->c1v) < 0) goto fail;
         }
+        if ((tmp = PyDict_GetItemString(o, "c2_typenum")) != NULL && tmp != Py_None) {
+            int tn = (int)PyLong_AsLong(tmp);
+            if (parse_scalar_value(PyDict_GetItemString(o, "c2v"), tn, &op->c2v) < 0) goto fail;
+        }
         if ((tmp = PyDict_GetItemString(o, "in_typenums")) != NULL) {
             Py_ssize_t nb = PySequence_Fast_GET_SIZE(tmp);
-            if (nb > 2) goto fail;
+            if (nb > 3) goto fail;
             for (Py_ssize_t j = 0; j < nb; j++) {
                 op->in_typenums[j] = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(tmp, j));
             }
@@ -708,12 +815,15 @@ replay_py_register_tape(PyObject *self, PyObject *args)
             op->ufunc = (PyUFuncObject *)Py_NewRef(uobj);
             op->ufunc_type_idx = idx;
         } else if (op->opcode == OP_UFUNC_UNARY_GEN || op->opcode == OP_UFUNC_BINARY_GEN ||
-                   op->opcode == OP_UFUNC_SCALAR_GEN) {
+                   op->opcode == OP_UFUNC_SCALAR_GEN || op->opcode == OP_UFUNC_TERNARY_GEN ||
+                   op->opcode == OP_MASK_UFUNC_SCALAR) {
             PyObject *uobj = PyDict_GetItemString(o, "ufunc");
             if (uobj == NULL || !PyObject_TypeCheck(uobj, &PyUFunc_Type)) goto fail;
             PyUFuncObject *u = (PyUFuncObject *)uobj;
-            int nin = (op->opcode == OP_UFUNC_UNARY_GEN) ? 1 : 2;
-            if (op->opcode == OP_UFUNC_SCALAR_GEN) nin = op->subop;
+            int nin = 2;
+            if (op->opcode == OP_UFUNC_UNARY_GEN) nin = 1;
+            else if (op->opcode == OP_UFUNC_TERNARY_GEN) nin = 3;
+            else if (op->opcode == OP_UFUNC_SCALAR_GEN) nin = op->subop;
             int idx = replay_find_ufunc_typed_loop(u, op->in_typenums, op->out_typenum, nin);
             if (idx < 0) goto fail;
             op->ufunc = (PyUFuncObject *)Py_NewRef(uobj);
@@ -840,8 +950,10 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         PyObject *r = PyList_GET_ITEM(rets_list, i);
         RetNode *rn = &t->rets[i];
         rn->kind = (int)PyLong_AsLong(PyDict_GetItemString(r, "kind"));
+        rn->base_slot = -1;
         PyObject *tmp;
         if ((tmp = PyDict_GetItemString(r, "slot")) != NULL) rn->slot = (int)PyLong_AsLong(tmp);
+        if ((tmp = PyDict_GetItemString(r, "base_slot")) != NULL && tmp != Py_None) rn->base_slot = (int)PyLong_AsLong(tmp);
         if ((tmp = PyDict_GetItemString(r, "typenum")) != NULL && tmp != Py_None) rn->typenum = (int)PyLong_AsLong(tmp);
         if (rn->kind == RET_CONST) {
             rn->const_obj = Py_NewRef(PyDict_GetItemString(r, "value"));
@@ -907,4 +1019,56 @@ replay_py_reject_code(PyObject *self, PyObject *args)
     }
 #endif
     Py_RETURN_NONE;
+}
+
+PyObject *
+replay_py_make_view(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *base_obj, *shape_obj, *strides_obj;
+    Py_ssize_t offset;
+    int typenum;
+    if (!PyArg_ParseTuple(args, "O!OOni", &PyArray_Type, &base_obj, &shape_obj, &strides_obj, &offset, &typenum)) {
+        return NULL;
+    }
+    npy_intp dims[MAX_DIMS], strides[MAX_DIMS];
+    PyObject *shape_fast = PySequence_Fast(shape_obj, "shape must be a sequence");
+    PyObject *strides_fast = PySequence_Fast(strides_obj, "strides must be a sequence");
+    if (shape_fast == NULL || strides_fast == NULL) {
+        Py_XDECREF(shape_fast);
+        Py_XDECREF(strides_fast);
+        return NULL;
+    }
+    int ndim = parse_int_tuple(shape_fast, dims, MAX_DIMS);
+    int ndim_s = parse_int_tuple(strides_fast, strides, MAX_DIMS);
+    Py_DECREF(shape_fast);
+    Py_DECREF(strides_fast);
+    if (ndim < 0 || ndim_s != ndim) {
+        PyErr_SetString(PyExc_ValueError, "invalid view shape or strides");
+        return NULL;
+    }
+    PyArray_Descr *descr = PyArray_DescrFromType(typenum);
+    if (descr == NULL) {
+        return NULL;
+    }
+    int writeable = (PyArray_FLAGS((PyArrayObject *)base_obj) & NPY_ARRAY_WRITEABLE)
+                        ? NPY_ARRAY_WRITEABLE : 0;
+    char *data_ptr = (char *)PyArray_DATA((PyArrayObject *)base_obj) + offset;
+    PyObject *view = PyArray_NewFromDescr(
+        &PyArray_Type,
+        descr,
+        ndim,
+        ndim > 0 ? dims : NULL,
+        ndim > 0 ? strides : NULL,
+        data_ptr,
+        writeable,
+        NULL);
+    if (view == NULL) {
+        return NULL;
+    }
+    if (PyArray_SetBaseObject((PyArrayObject *)view, Py_NewRef(base_obj)) < 0) {
+        Py_DECREF(view);
+        return NULL;
+    }
+    return view;
 }

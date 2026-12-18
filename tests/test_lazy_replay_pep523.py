@@ -889,10 +889,13 @@ def test_numpy_scalar_dtype_classes_in_factories() -> None:
         zb = np.zeros(a.shape[0], dtype=np.bool_)
         return zi + 1, zc + (1.0 + 2.0j), zb
 
-    def unsupported_uint8(a: np.ndarray) -> np.ndarray:
+    def supported_uint8(a: np.ndarray) -> np.ndarray:
         return np.zeros(a.shape[0], dtype=np.uint8) + 1
 
-    for fn, arg in ((fill_empty_f64, x), (add_zeros_f32, x32), (zeros_i64_c128_bool, x)):
+    def unsupported_timedelta(a: np.ndarray) -> np.ndarray:
+        return np.zeros(a.shape[0], dtype=np.timedelta64)
+
+    for fn, arg in ((fill_empty_f64, x), (add_zeros_f32, x32), (zeros_i64_c128_bool, x), (supported_uint8, x)):
         ref = fn(arg)
         replay.clear()
         replay.enable(warmup=1)
@@ -905,12 +908,12 @@ def test_numpy_scalar_dtype_classes_in_factories() -> None:
         finally:
             replay.disable()
 
-    ref_u8 = unsupported_uint8(x)
+    ref_td = unsupported_timedelta(x)
     replay.clear()
     replay.enable(warmup=1)
     try:
         for _ in range(3):
-            _assert_bit_exact(unsupported_uint8(x), ref_u8)
+            _assert_bit_exact(unsupported_timedelta(x), ref_td)
         assert replay.stats()["hits"] == 0
     finally:
         replay.disable()

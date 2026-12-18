@@ -26,6 +26,7 @@ from .replay_array import (
     TracedArray,
     _TracedFloat,
     _TracedMask,
+    _TracedMaskedSlice,
     _TracedNumPy,
     _TracedScalar,
 )
@@ -35,6 +36,7 @@ from .replay_ir import (
     MAX_TAPE_BASE_ELEMS,
     MAX_TAPE_ELEMS,
     MAX_TAPE_OPS,
+    SUPPORTED_DTYPES,
     _LOOP_CLASSES,
     _LOOP_CLASSIFICATIONS,
     _LOOP_TRANSFORMS,
@@ -60,6 +62,7 @@ def _build_return_template(
     val: Any,
     rets: list[dict[str, Any]],
     output_bufs: set[int],
+    view_bufs: set[int],
 ) -> tuple[int, Any]:
     """Build C return template nodes and unwrap the real Python return value.
 
@@ -67,28 +70,49 @@ def _build_return_template(
         val: Return value produced by dual execution.
         rets: Accumulator list of C return template node dicts.
         output_bufs: Set populated with buffer IDs returned to the caller.
+        view_bufs: Set populated with `RET_VIEW` buffer IDs returned to the caller.
 
     Returns:
         `(root_node_index, unwrapped_real_value)`.
     """
     if isinstance(val, TracedArray):
         if val._transposed:
-            raise _TraceAbort("returning transposed view unsupported in MVP")
+            val = val._as_view()
+        tracer = val._tracer
         if val._view:
-            # Materialize a fresh contiguous array so returning a slice never aliases an input buffer.
-            tracer = val._tracer
-            out_val = np.ascontiguousarray(val._val)
-            out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
-            tracer.emit({
-                "opcode": _replay.OP_COPY_STRIDED,
-                "in_bufs": (val._buf_id,),
-                "out": out_buf,
-            })
-            val = TracedArray(out_val, tracer, out_buf)
-        elif val._tracer.bufs[val._buf_id].kind == _replay.BUF_INPUT:
-            if val._tracer.root_buf(val._buf_id) in val._tracer.lazy_inputs:
+            root_bid = tracer.root_buf(val._buf_id)
+            if root_bid in tracer.lazy_inputs:
+                raise _TraceAbort("returning view of lazy input array unsupported")
+            cur = val._buf_id
+            total_off = 0
+            while cur != root_bid:
+                b = tracer.bufs[cur]
+                if b.dyn_terms:
+                    raise _TraceAbort("returning dynamic-loop view unsupported")
+                total_off += b.offset
+                cur = b.parent
+            if tracer.bufs[root_bid].kind == _replay.BUF_INPUT:
+                origin = tracer.bufs[root_bid].origin
+                if origin is None:
+                    raise _TraceAbort("returning input view without origin unsupported")
+                real_view = _replay.make_view(
+                    origin,
+                    tuple(int(d) for d in val._val.shape),
+                    tuple(int(s) for s in val._val.strides),
+                    int(total_off),
+                    _dtype_to_typenum(val._val.dtype),
+                )
+            else:
+                output_bufs.add(root_bid)
+                real_view = val._val
+            view_bufs.add(val._buf_id)
+            idx = len(rets)
+            rets.append({"kind": _replay.RET_VIEW, "slot": val._buf_id, "base_slot": root_bid})
+            return idx, real_view
+        elif tracer.bufs[val._buf_id].kind == _replay.BUF_INPUT:
+            if tracer.root_buf(val._buf_id) in tracer.lazy_inputs:
                 raise _TraceAbort("returning lazy input array unsupported")
-            origin = val._tracer.bufs[val._buf_id].origin
+            origin = tracer.bufs[val._buf_id].origin
             if origin is None:
                 raise _TraceAbort("returning input buffer without origin unsupported")
             idx = len(rets)
@@ -103,23 +127,7 @@ def _build_return_template(
         rets.append({"kind": _replay.RET_FLOAT, "slot": val._scalar_id})
         return idx, float(val)
     if isinstance(val, _TracedMask):
-        tracer = val._tracer
-        out_val = val._val
-        out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
-        in_t = _dtype_to_typenum(np.dtype(np.float64))
-        loop_types = _resolve_ufunc_types(np.less_equal, (in_t, in_t))
-        loop_in0, loop_in1, loop_out = loop_types
-        tracer.emit({
-            "opcode": _replay.OP_UFUNC_BINARY_GEN,
-            "ufunc": np.less_equal,
-            "in_bufs": (val._cond_buf, -1),
-            "out": out_buf,
-            "c1v": float(val._threshold),
-            "c1_typenum": loop_in1,
-            "in_typenums": (loop_in0, loop_in1),
-            "out_typenum": loop_out,
-        })
-        return _build_return_template(TracedArray(out_val, tracer, out_buf), rets, output_bufs)
+        return _build_return_template(val._materialize(), rets, output_bufs, view_bufs)
     if isinstance(val, _TracedScalar):
         idx = len(rets)
         typenum = _dtype_to_typenum(val._val.dtype)
@@ -137,7 +145,7 @@ def _build_return_template(
         children = []
         unwrapped = []
         for item in val:
-            ci, ui = _build_return_template(item, rets, output_bufs)
+            ci, ui = _build_return_template(item, rets, output_bufs, view_bufs)
             children.append(ci)
             unwrapped.append(ui)
         idx = len(rets)
@@ -147,7 +155,7 @@ def _build_return_template(
         children = []
         unwrapped = []
         for item in val:
-            ci, ui = _build_return_template(item, rets, output_bufs)
+            ci, ui = _build_return_template(item, rets, output_bufs, view_bufs)
             children.append(ci)
             unwrapped.append(ui)
         idx = len(rets)
@@ -160,14 +168,14 @@ def _build_return_template(
         for k, v in val.items():
             if not isinstance(k, str):
                 raise _TraceAbort("non-string key in return dict")
-            ci, ui = _build_return_template(v, rets, output_bufs)
+            ci, ui = _build_return_template(v, rets, output_bufs, view_bufs)
             keys.append(k)
             children.append(ci)
             unwrapped_dict[k] = ui
         idx = len(rets)
         rets.append({"kind": _replay.RET_DICT, "keys": tuple(keys), "children": tuple(children)})
         return idx, unwrapped_dict
-    if val is None or isinstance(val, (bool, int, float, str)):
+    if val is None or isinstance(val, (bool, int, float, complex, str, np.generic)):
         idx = len(rets)
         rets.append({"kind": _replay.RET_CONST, "value": val})
         return idx, val
@@ -186,11 +194,33 @@ def _unwrap_value(val: Any, tracer: _Tracer | None = None) -> Any:
         The unwrapped Python/NumPy value.
     """
     if isinstance(val, TracedArray):
-        if (tracer is not None and not val._view
-                and tracer.bufs[val._buf_id].kind == _replay.BUF_INPUT):
-            origin = tracer.bufs[val._buf_id].origin
-            if origin is not None:
-                return origin
+        if tracer is not None:
+            if val._transposed and not val._view:
+                val = val._as_view()
+            root_bid = tracer.root_buf(val._buf_id)
+            if tracer.bufs[root_bid].kind == _replay.BUF_INPUT:
+                origin = tracer.bufs[root_bid].origin
+                if origin is not None:
+                    if not val._view:
+                        return origin
+                    cur = val._buf_id
+                    total_off = 0
+                    has_dyn = False
+                    while cur != root_bid:
+                        b = tracer.bufs[cur]
+                        if b.dyn_terms:
+                            has_dyn = True
+                            break
+                        total_off += b.offset
+                        cur = b.parent
+                    if not has_dyn:
+                        return _replay.make_view(
+                            origin,
+                            tuple(int(d) for d in val._val.shape),
+                            tuple(int(s) for s in val._val.strides),
+                            int(total_off),
+                            _dtype_to_typenum(val._val.dtype),
+                        )
         return val._val
     if isinstance(val, _TracedFloat):
         return float(val)
@@ -199,6 +229,8 @@ def _unwrap_value(val: Any, tracer: _Tracer | None = None) -> Any:
     if isinstance(val, _TracedArange):
         return val._val
     if isinstance(val, _TracedMask):
+        return val._val
+    if isinstance(val, _TracedMaskedSlice):
         return val._val
     if isinstance(val, _TracedInt):
         return np.int64(int(val)) if val._np_scalar else int(val)
@@ -330,6 +362,13 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[
             })
             tracer.int_list_specs.append((spec_idx, offset, len(arg)))
             wrapped.append(w_list)
+        elif type(arg) is bool:
+            tracer.inputs.append({
+                "kind": _replay.IN_SCALAR_BOOL,
+                "arg_idx": arg_idx,
+                "value": arg,
+            })
+            wrapped.append(arg)
         elif type(arg) is int:
             tracer.inputs.append({
                 "kind": _replay.IN_SCALAR_INT,
@@ -344,11 +383,26 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[
                 "value": arg,
             })
             wrapped.append(arg)
+        elif type(arg) is complex:
+            tracer.inputs.append({
+                "kind": _replay.IN_SCALAR_COMPLEX,
+                "arg_idx": arg_idx,
+                "value": arg,
+            })
+            wrapped.append(arg)
         elif type(arg) is np.float64:
             tracer.inputs.append({
                 "kind": _replay.IN_NP_FLOAT64,
                 "arg_idx": arg_idx,
                 "value": float(arg),
+            })
+            wrapped.append(arg)
+        elif isinstance(arg, np.generic) and np.dtype(arg.dtype) in SUPPORTED_DTYPES:
+            tracer.inputs.append({
+                "kind": _replay.IN_NP_SCALAR,
+                "arg_idx": arg_idx,
+                "scalar_type": type(arg),
+                "scalar_bytes": arg.tobytes(),
             })
             wrapped.append(arg)
         else:
@@ -527,8 +581,7 @@ def _trace_and_compile_attempt(
                 global_guards.append((name, val))
                 saved_globals[name] = val
                 f_globals[name] = proxy_np
-            elif type(val) is np.ndarray and val.size <= MAX_TAPE_BASE_ELEMS and val.dtype in (
-                    np.float64, np.int64, np.float32, np.complex128, np.bool_):
+            elif type(val) is np.ndarray and val.size <= MAX_TAPE_BASE_ELEMS and val.dtype in SUPPORTED_DTYPES:
                 global_array_names.add(name)
                 bid, shadow = tracer.new_input(val)
                 tracer.inputs.append({
@@ -607,11 +660,12 @@ def _trace_and_compile_attempt(
     # Finalize return template & optimise tape BEFORE committing caller inputs, so if
     # post-trace checks abort we can still hand off cleanly to `_try_outer_loop`.
     try:
-        if not tracer.ops:
-            raise _TraceAbort("no NumPy ops recorded")
         rets: list[dict[str, Any]] = []
         output_bufs: set[int] = set()
-        ret_root, real_result = _build_return_template(raw_result, rets, output_bufs)
+        view_bufs: set[int] = set()
+        ret_root, real_result = _build_return_template(raw_result, rets, output_bufs, view_bufs)
+        if not tracer.ops and not view_bufs:
+            raise _TraceAbort("no NumPy ops recorded")
 
         # Mark returned buffers as BUF_OUTPUT (fresh ndarray per replay).
         for bid in output_bufs:
@@ -652,7 +706,7 @@ def _trace_and_compile_attempt(
         _finalize_loop_ops(opt_ops)
 
         # Mark unused scratch buffers so C does not allocate memory for dead/reused slots.
-        used_bufs: set[int] = set(output_bufs) | tracer.input_buf_ids
+        used_bufs: set[int] = set(output_bufs) | view_bufs | tracer.input_buf_ids
         for op in opt_ops:
             reads, written = _op_reads_writes(op)
             used_bufs.update(reads)

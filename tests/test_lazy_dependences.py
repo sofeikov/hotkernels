@@ -407,6 +407,7 @@ def test_classifier_loop_bench_coverage() -> None:
         "stencil_2d": ["stencil", "stencil"],
         "stencil_3d": ["stencil", "stencil", "stencil"],
         "order_sensitive_reduction": ["reduction"],
+        "invariant_if": ["independent"],
         "overlapping_views": ["recurrence"],
         "mid_loop_divide": ["independent"],
     }

@@ -115,6 +115,14 @@ _KNOWN_OP_NAMES = (
     "OP_LOOP_BEGIN",
     "OP_LOOP_END",
     "OP_COPY_VIEW",
+    "OP_WHERE",
+    "OP_UFUNC_TERNARY_GEN",
+    "OP_FILL_VIEW",
+    "OP_MASK_SET_SCALAR",
+    "OP_MASK_UFUNC_SCALAR",
+    "OP_TAKE_AXIS",
+    "OP_GATHER_2D",
+    "OP_SCATTER_AXIS",
 )
 
 _OPCODE_CACHE: dict[str, int] | None = None
@@ -453,7 +461,7 @@ def _scalar_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
         `(read_slots, written_slot_or_None)`.
     """
     reads: list[int] = []
-    for key in ("in_scalar0", "in_scalar1"):
+    for key in ("in_scalar0", "in_scalar1", "in_scalar2"):
         val = op.get(key)
         if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
             reads.append(int(val))
@@ -507,6 +515,7 @@ def _collect_accesses(
     argmin = codes["OP_ARGMIN_LAST"]
     gather = codes["OP_GATHER_2D_ARANGE"]
     scatter = codes["OP_SCATTER_ADD_2D_ARANGE"]
+    indirect_ops = (gather, scatter, codes["OP_TAKE_AXIS"], codes["OP_GATHER_2D"], codes["OP_SCATTER_AXIS"])
     buf_to_scalar = codes["OP_BUF_TO_SCALAR"]
     set_static = codes["OP_SET_STATIC_IDX_SCALAR"]
 
@@ -607,7 +616,7 @@ def _collect_accesses(
                 accesses.append(_make_range_access(bufs, int(bids[0]), "read", all_loop_slots, op_index))
             continue
 
-        if oc in (gather, scatter):
+        if oc in indirect_ops:
             unknown = True
 
         if oc == buf_to_scalar:

@@ -10,6 +10,7 @@ works on synthesized contiguous views of the input and output buffers.
 from __future__ import annotations
 
 import logging
+import struct
 from dataclasses import dataclass
 from typing import Any
 
@@ -990,8 +991,11 @@ def _constant_double(op: dict[str, Any], pos: int) -> float | None:
         return None
     if type_key in op and int(op[type_key]) != int(codes.NPY_DOUBLE):
         return None
+    val = op[value_key]
+    if isinstance(val, (bytes, bytearray)) and len(val) == 8:
+        return struct.unpack("d", val)[0]
     try:
-        return float(op[value_key])
+        return float(val)
     except (TypeError, ValueError):
         return None
 

@@ -60,7 +60,7 @@
 
 #define MAX_TAPES 4
 #define MAX_ARGS 16
-#define MAX_DIMS 4
+#define MAX_DIMS 8
 #define MAX_FUSED_VECS 4
 #define MAX_FUSED_SCALARS 2
 #define WARMUP_CALLS 2
@@ -197,11 +197,20 @@ enum {
 typedef struct {
     int typenum;
     union {
-        double d;
-        float f;
-        struct { double re; double im; } z;
-        int64_t i;
         npy_bool b;
+        int8_t i8;
+        uint8_t u8;
+        int16_t i16;
+        uint16_t u16;
+        int32_t i32;
+        uint32_t u32;
+        int64_t i64;
+        uint64_t u64;
+        uint16_t f16;
+        float f;
+        double d;
+        struct { float re; float im; } cf;
+        struct { double re; double im; } z;
     } u;
 } ScalarVal;
 
@@ -209,13 +218,190 @@ static inline int
 dtype_itemsize(int typenum)
 {
     switch (typenum) {
-    case NPY_BOOL: return 1;
-    case NPY_FLOAT: return 4;
-    case NPY_DOUBLE: return 8;
-    case NPY_CDOUBLE: return 16;
-    case NPY_INT64: return 8;
-    default: return 8;
+    case NPY_BOOL:
+    case NPY_BYTE:
+    case NPY_UBYTE:
+        return 1;
+    case NPY_SHORT:
+    case NPY_USHORT:
+    case NPY_HALF:
+        return 2;
+    case NPY_INT:
+    case NPY_UINT:
+    case NPY_FLOAT:
+        return 4;
+    case NPY_LONG:
+    case NPY_ULONG:
+    case NPY_LONGLONG:
+    case NPY_ULONGLONG:
+    case NPY_DOUBLE:
+    case NPY_CFLOAT:
+        return 8;
+    case NPY_CDOUBLE:
+        return 16;
+    default:
+        return 8;
     }
+}
+
+static inline int
+dtype_is_int64_like(int typenum)
+{
+    return typenum == NPY_INT64;
+}
+
+static inline int
+dtype_is_uint64_like(int typenum)
+{
+    return typenum == NPY_UINT64;
+}
+
+static inline void
+replay_fp_raise_invalid(void)
+{
+    volatile double z = 0.0;
+    volatile double sink = z / z;
+    (void)sink;
+}
+
+static inline void
+replay_fp_raise_overflow(void)
+{
+    volatile double big = 1e300;
+    volatile double sink = big * big;
+    (void)sink;
+}
+
+static inline void
+replay_fp_raise_underflow(void)
+{
+    volatile double tiny = 1e-300;
+    volatile double sink = tiny * tiny;
+    (void)sink;
+}
+
+static inline float
+replay_half_to_float(uint16_t h)
+{
+    uint32_t sign = ((uint32_t)(h & 0x8000U)) << 16;
+    uint32_t exp = (uint32_t)((h >> 10) & 0x1fU);
+    uint32_t mant = (uint32_t)(h & 0x03ffU);
+    uint32_t bits;
+    if (exp == 0U) {
+        if (mant == 0U) {
+            bits = sign;
+        } else {
+            uint32_t shift = 0U;
+            while ((mant & 0x0400U) == 0U) {
+                mant <<= 1;
+                shift++;
+            }
+            uint32_t exp_f = 113U - shift;
+            bits = sign | (exp_f << 23) | ((mant & 0x03ffU) << 13);
+        }
+    } else if (exp == 0x1fU) {
+        if (mant == 0U) {
+            bits = sign | 0x7f800000U;
+        } else {
+            if ((mant & 0x0200U) == 0U) {
+                replay_fp_raise_invalid();
+            }
+            bits = sign | 0x7fc00000U | (mant << 13);
+        }
+    } else {
+        bits = sign | ((exp + 112U) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static inline double
+replay_half_to_double(uint16_t h)
+{
+    return (double)replay_half_to_float(h);
+}
+
+static inline uint16_t
+replay_double_to_half(double dv)
+{
+    uint64_t b;
+    memcpy(&b, &dv, sizeof(b));
+    uint16_t sign = (uint16_t)((b >> 48) & 0x8000U);
+    int exp = (int)((b >> 52) & 0x7ffU);
+    uint64_t mant = b & 0x000fffffffffffffULL;
+
+    if (exp == 0x7ff) {
+        if (mant == 0ULL) {
+            return (uint16_t)(sign | 0x7c00U);
+        }
+        if ((mant & 0x0008000000000000ULL) == 0ULL) {
+            replay_fp_raise_invalid();
+        }
+        uint16_t hm = (uint16_t)((mant >> 42) & 0x03ffU) | 0x0200U;
+        return (uint16_t)(sign | 0x7c00U | hm);
+    }
+    if (exp == 0) {
+        if (mant != 0ULL) {
+            replay_fp_raise_underflow();
+        }
+        return sign;
+    }
+    int e = exp - 1023;
+    if (e > 15) {
+        replay_fp_raise_overflow();
+        return (uint16_t)(sign | 0x7c00U);
+    }
+    if (e >= -14) {
+        uint16_t hm = (uint16_t)(mant >> 42);
+        uint64_t rem = mant & ((1ULL << 42) - 1ULL);
+        uint64_t rb = 1ULL << 41;
+        int hexp = e + 15;
+        if (rem > rb || (rem == rb && (hm & 1U))) {
+            hm++;
+            if (hm == 0x0400U) {
+                hm = 0;
+                hexp++;
+                if (hexp >= 31) {
+                    replay_fp_raise_overflow();
+                    return (uint16_t)(sign | 0x7c00U);
+                }
+            }
+        }
+        return (uint16_t)(sign | (uint16_t)(hexp << 10) | hm);
+    }
+    if (e >= -25) {
+        uint64_t sig = (1ULL << 52) | mant;
+        int shift = 28 - e; /* 43 .. 53 */
+        uint16_t hm = (uint16_t)(sig >> shift);
+        uint64_t rem = sig & ((1ULL << shift) - 1ULL);
+        uint64_t rb = 1ULL << (shift - 1);
+        if (rem != 0ULL) {
+            replay_fp_raise_underflow();
+        }
+        if (rem > rb || (rem == rb && (hm & 1U))) {
+            hm++;
+        }
+        return (uint16_t)(sign | hm);
+    }
+    replay_fp_raise_underflow();
+    return sign;
+}
+
+static inline uint16_t
+replay_float_to_half(float fv)
+{
+    uint32_t fb;
+    memcpy(&fb, &fv, sizeof(fb));
+    if ((fb & 0x7fffffffU) > 0x7f800000U) {
+        uint16_t sign = (uint16_t)((fb >> 16) & 0x8000U);
+        if ((fb & 0x00400000U) == 0U) {
+            replay_fp_raise_invalid();
+        }
+        uint16_t hm = (uint16_t)((fb >> 13) & 0x03ffU) | 0x0200U;
+        return (uint16_t)(sign | 0x7c00U | hm);
+    }
+    return replay_double_to_half((double)fv);
 }
 
 static inline void
@@ -238,33 +424,255 @@ static inline double
 scalar_as_double(const ScalarVal *s)
 {
     switch (s->typenum) {
-    case NPY_DOUBLE: return s->u.d;
-    case NPY_FLOAT: return (double)s->u.f;
-    case NPY_INT64: return (double)s->u.i;
     case NPY_BOOL: return s->u.b ? 1.0 : 0.0;
+    case NPY_BYTE: return (double)s->u.i8;
+    case NPY_UBYTE: return (double)s->u.u8;
+    case NPY_SHORT: return (double)s->u.i16;
+    case NPY_USHORT: return (double)s->u.u16;
+    case NPY_INT: return (double)s->u.i32;
+    case NPY_UINT: return (double)s->u.u32;
+    case NPY_LONG:
+    case NPY_LONGLONG:
+        if (s->typenum == NPY_INT64) return (double)s->u.i64;
+        return (sizeof(long) == 4) ? (double)s->u.i32 : (double)s->u.i64;
+    case NPY_ULONG:
+    case NPY_ULONGLONG:
+        if (s->typenum == NPY_UINT64) return (double)s->u.u64;
+        return (sizeof(unsigned long) == 4) ? (double)s->u.u32 : (double)s->u.u64;
+    case NPY_HALF: return replay_half_to_double(s->u.f16);
+    case NPY_FLOAT: return (double)s->u.f;
+    case NPY_DOUBLE: return s->u.d;
+    case NPY_CFLOAT: return (double)s->u.cf.re;
     case NPY_CDOUBLE: return s->u.z.re;
     default: return 0.0;
     }
 }
 
-static inline void
+static inline int
+replay_cast_bytes(const void *src, int st, void *dst, int dt)
+{
+    if (st == dt) {
+        memcpy(dst, src, (size_t)dtype_itemsize(dt));
+        return 1;
+    }
+    /* Normalize platform int64/uint64 typenum aliases (NPY_LONG vs NPY_LONGLONG). */
+    int st_norm = st;
+    int dt_norm = dt;
+    if (st == NPY_INT64) st_norm = NPY_INT64;
+    else if (st == NPY_INT32) st_norm = NPY_INT32;
+    if (st == NPY_UINT64) st_norm = NPY_UINT64;
+    else if (st == NPY_UINT32) st_norm = NPY_UINT32;
+    if (dt == NPY_INT64) dt_norm = NPY_INT64;
+    else if (dt == NPY_INT32) dt_norm = NPY_INT32;
+    if (dt == NPY_UINT64) dt_norm = NPY_UINT64;
+    else if (dt == NPY_UINT32) dt_norm = NPY_UINT32;
+    if (st_norm == dt_norm) {
+        memcpy(dst, src, (size_t)dtype_itemsize(dt));
+        return 1;
+    }
+
+    int is_signed_int = 0, is_unsigned_int = 0, is_float = 0, is_complex = 0;
+    int64_t si = 0;
+    uint64_t ui = 0;
+    double re = 0.0, im = 0.0;
+    float fre = 0.0f, fim = 0.0f;
+    int src_is_f32 = 0, src_is_f16 = 0;
+    uint16_t hval = 0;
+
+    switch (st_norm) {
+    case NPY_BOOL: {
+        npy_bool b; memcpy(&b, src, 1);
+        is_unsigned_int = 1; ui = b ? 1ULL : 0ULL; re = b ? 1.0 : 0.0;
+        break;
+    }
+    case NPY_BYTE: { int8_t v; memcpy(&v, src, 1); is_signed_int = 1; si = v; re = (double)v; break; }
+    case NPY_UBYTE: { uint8_t v; memcpy(&v, src, 1); is_unsigned_int = 1; ui = v; re = (double)v; break; }
+    case NPY_SHORT: { int16_t v; memcpy(&v, src, 2); is_signed_int = 1; si = v; re = (double)v; break; }
+    case NPY_USHORT: { uint16_t v; memcpy(&v, src, 2); is_unsigned_int = 1; ui = v; re = (double)v; break; }
+    case NPY_INT32: { int32_t v; memcpy(&v, src, 4); is_signed_int = 1; si = v; re = (double)v; break; }
+    case NPY_UINT32: { uint32_t v; memcpy(&v, src, 4); is_unsigned_int = 1; ui = v; re = (double)v; break; }
+    case NPY_INT64: { memcpy(&si, src, 8); is_signed_int = 1; re = (double)si; break; }
+    case NPY_UINT64: { memcpy(&ui, src, 8); is_unsigned_int = 1; re = (double)ui; break; }
+    case NPY_HALF: {
+        memcpy(&hval, src, 2);
+        fre = replay_half_to_float(hval);
+        re = (double)fre;
+        is_float = 1; src_is_f16 = 1;
+        break;
+    }
+    case NPY_FLOAT: {
+        memcpy(&fre, src, 4);
+        re = (double)fre;
+        is_float = 1; src_is_f32 = 1;
+        break;
+    }
+    case NPY_DOUBLE: { memcpy(&re, src, 8); is_float = 1; break; }
+    case NPY_CFLOAT: {
+        float cf[2]; memcpy(cf, src, 8);
+        fre = cf[0]; fim = cf[1]; re = (double)cf[0]; im = (double)cf[1];
+        is_complex = 1; src_is_f32 = 1;
+        break;
+    }
+    case NPY_CDOUBLE: {
+        double zd[2]; memcpy(zd, src, 16);
+        re = zd[0]; im = zd[1]; is_complex = 1;
+        break;
+    }
+    default: return 0;
+    }
+
+    switch (dt_norm) {
+    case NPY_BOOL: {
+        npy_bool b;
+        if (is_signed_int) b = (si != 0);
+        else if (is_unsigned_int) b = (ui != 0);
+        else if (is_complex) b = (re != 0.0 || im != 0.0);
+        else b = (re != 0.0);
+        memcpy(dst, &b, 1);
+        return 1;
+    }
+    case NPY_BYTE: {
+        int8_t v;
+        if (is_signed_int) v = (int8_t)si;
+        else if (is_unsigned_int) v = (int8_t)ui;
+        else {
+            if (!isfinite(re) || re <= -129.0 || re >= 128.0) return 0;
+            v = (int8_t)re;
+        }
+        memcpy(dst, &v, 1);
+        return 1;
+    }
+    case NPY_UBYTE: {
+        uint8_t v;
+        if (is_signed_int) v = (uint8_t)si;
+        else if (is_unsigned_int) v = (uint8_t)ui;
+        else {
+            if (!isfinite(re) || re <= -1.0 || re >= 256.0) return 0;
+            v = (uint8_t)re;
+        }
+        memcpy(dst, &v, 1);
+        return 1;
+    }
+    case NPY_SHORT: {
+        int16_t v;
+        if (is_signed_int) v = (int16_t)si;
+        else if (is_unsigned_int) v = (int16_t)ui;
+        else {
+            if (!isfinite(re) || re <= -32769.0 || re >= 32768.0) return 0;
+            v = (int16_t)re;
+        }
+        memcpy(dst, &v, 2);
+        return 1;
+    }
+    case NPY_USHORT: {
+        uint16_t v;
+        if (is_signed_int) v = (uint16_t)si;
+        else if (is_unsigned_int) v = (uint16_t)ui;
+        else {
+            if (!isfinite(re) || re <= -1.0 || re >= 65536.0) return 0;
+            v = (uint16_t)re;
+        }
+        memcpy(dst, &v, 2);
+        return 1;
+    }
+    case NPY_INT32: {
+        int32_t v;
+        if (is_signed_int) v = (int32_t)si;
+        else if (is_unsigned_int) v = (int32_t)ui;
+        else {
+            if (!isfinite(re) || re <= -2147483649.0 || re >= 2147483648.0) return 0;
+            v = (int32_t)re;
+        }
+        memcpy(dst, &v, 4);
+        return 1;
+    }
+    case NPY_UINT32: {
+        uint32_t v;
+        if (is_signed_int) v = (uint32_t)si;
+        else if (is_unsigned_int) v = (uint32_t)ui;
+        else {
+            if (!isfinite(re) || re <= -1.0 || re >= 4294967296.0) return 0;
+            v = (uint32_t)re;
+        }
+        memcpy(dst, &v, 4);
+        return 1;
+    }
+    case NPY_INT64: {
+        int64_t v;
+        if (is_signed_int) v = si;
+        else if (is_unsigned_int) v = (int64_t)ui;
+        else {
+            if (!isfinite(re) || re < -9223372036854775808.0 || re >= 9223372036854775808.0) return 0;
+            v = (int64_t)re;
+        }
+        memcpy(dst, &v, 8);
+        return 1;
+    }
+    case NPY_UINT64: {
+        uint64_t v;
+        if (is_signed_int) v = (uint64_t)si;
+        else if (is_unsigned_int) v = ui;
+        else {
+            if (!isfinite(re) || re <= -1.0 || re >= 18446744073709551616.0) return 0;
+            v = (uint64_t)re;
+        }
+        memcpy(dst, &v, 8);
+        return 1;
+    }
+    case NPY_HALF: {
+        uint16_t h;
+        if (is_signed_int) h = replay_double_to_half((double)si);
+        else if (is_unsigned_int) h = replay_double_to_half((double)ui);
+        else if (src_is_f32) h = replay_float_to_half(fre);
+        else h = replay_double_to_half(re);
+        memcpy(dst, &h, 2);
+        return 1;
+    }
+    case NPY_FLOAT: {
+        float f;
+        if (is_signed_int) f = (float)si;
+        else if (is_unsigned_int) f = (float)ui;
+        else if (src_is_f16) f = fre;
+        else if (src_is_f32) f = fre;
+        else f = (float)re;
+        memcpy(dst, &f, 4);
+        return 1;
+    }
+    case NPY_DOUBLE: {
+        double d;
+        if (is_signed_int) d = (double)si;
+        else if (is_unsigned_int) d = (double)ui;
+        else d = re;
+        memcpy(dst, &d, 8);
+        return 1;
+    }
+    case NPY_CFLOAT: {
+        float cf[2];
+        if (is_signed_int) { cf[0] = (float)si; cf[1] = 0.0f; }
+        else if (is_unsigned_int) { cf[0] = (float)ui; cf[1] = 0.0f; }
+        else if (src_is_f32 && is_complex) { cf[0] = fre; cf[1] = fim; }
+        else if (src_is_f32 || src_is_f16) { cf[0] = fre; cf[1] = 0.0f; }
+        else { cf[0] = (float)re; cf[1] = (float)im; }
+        memcpy(dst, cf, 8);
+        return 1;
+    }
+    case NPY_CDOUBLE: {
+        double zd[2];
+        if (is_signed_int) { zd[0] = (double)si; zd[1] = 0.0; }
+        else if (is_unsigned_int) { zd[0] = (double)ui; zd[1] = 0.0; }
+        else { zd[0] = re; zd[1] = is_complex ? im : 0.0; }
+        memcpy(dst, zd, 16);
+        return 1;
+    }
+    default: return 0;
+    }
+    (void)is_float;
+}
+
+static inline int
 scalar_to_bytes(const ScalarVal *src, int typenum, void *dst)
 {
-    memset(dst, 0, (size_t)dtype_itemsize(typenum));
-    if (src->typenum == typenum) {
-        memcpy(dst, &src->u, (size_t)dtype_itemsize(typenum));
-        return;
-    }
-    double re = scalar_as_double(src);
-    double im = (src->typenum == NPY_CDOUBLE) ? src->u.z.im : 0.0;
-    switch (typenum) {
-    case NPY_DOUBLE: { double d = re; memcpy(dst, &d, sizeof(d)); break; }
-    case NPY_FLOAT: { float f = (float)re; memcpy(dst, &f, sizeof(f)); break; }
-    case NPY_INT64: { int64_t i = (int64_t)re; memcpy(dst, &i, sizeof(i)); break; }
-    case NPY_BOOL: { npy_bool b = (src->typenum == NPY_CDOUBLE) ? (re != 0.0 || im != 0.0) : (re != 0.0); memcpy(dst, &b, sizeof(b)); break; }
-    case NPY_CDOUBLE: { double z[2] = {re, im}; memcpy(dst, z, sizeof(z)); break; }
-    default: break;
-    }
+    return replay_cast_bytes(&src->u, src->typenum, dst, typenum);
 }
 
 typedef struct {
@@ -280,12 +688,28 @@ typedef struct {
     int parent;            /* parent buffer id for BUF_VIEW, else -1 */
     npy_intp offset;       /* byte offset from parent pointer for BUF_VIEW */
     int mutated;           /* 1 if this BUF_INPUT root is transactionally shadowed */
+    int shadow_strided;    /* 1 if mutated input root requires strided span shadow */
+    npy_intp shadow_min_off; /* minimum byte offset relative to base pointer */
+    size_t shadow_span;    /* total byte span [min_off, max_off + itemsize) */
     void *shadow_ptr;      /* transient shadow allocation during one tape_execute */
     void *orig_ptr;        /* caller's data pointer saved for commit during one execution */
     int dyn_nterms;        /* dynamic offset terms for a loop-dependent BUF_VIEW */
     int dyn_slots[MAX_DIM_TERMS];
     npy_intp dyn_coeffs[MAX_DIM_TERMS];
 } BufSpec;
+
+static inline int
+buf_is_c_contiguous(const BufSpec *b)
+{
+    npy_intp stride = (npy_intp)dtype_itemsize(b->typenum);
+    for (int d = b->ndim - 1; d >= 0; d--) {
+        if (b->dims[d] != 1 && b->strides[d] != stride) {
+            return 0;
+        }
+        stride *= b->dims[d];
+    }
+    return 1;
+}
 
 enum {
     IN_ARG_ARRAY = 0,      /* direct ndarray argument localsplus[arg_idx] */
@@ -298,13 +722,16 @@ enum {
     IN_MODULE = 7,         /* argument is the exact NumPy/LazyNumPy namespace object */
     IN_NP_FLOAT64 = 8,     /* np.float64 scalar argument (strong scalar, exact bits) */
     IN_LAZY_ARRAY = 9,     /* LazyArray leaf or ndarray extracted directly in C */
+    IN_SCALAR_BOOL = 10,   /* exact Python bool argument == expected_bool */
+    IN_SCALAR_COMPLEX = 11,/* exact Python complex argument == (expected_float_bits, expected_imag_bits) */
+    IN_NP_SCALAR = 12,     /* exact NumPy scalar argument (type + raw bytes) */
 };
 
 typedef struct {
     int kind;
     int arg_idx;
     int buf_id;            /* target buffer slot for array inputs */
-    int typenum;           /* NPY_DOUBLE / NPY_INT64 */
+    int typenum;           /* NumPy type number */
     int ndim;
     npy_intp dims[MAX_DIMS];
     npy_intp strides[MAX_DIMS];
@@ -315,14 +742,19 @@ typedef struct {
     PyObject *cached_dict; /* borrowed; valid iff dict_wd->alive */
     int dict_fast_idx;     /* index into InputSpec of associated IN_DICT_FAST, or -1 */
     PyArrayObject *cached_arr; /* borrowed when fast dict matches */
-    PyArrayObject *cur_arr;    /* borrowed pointer for the current call only (for RET_INPUT_ARRAY) */
+    PyArrayObject *cur_arr;    /* borrowed pointer for the current call only (for RET_INPUT_ARRAY/RET_VIEW) */
     /* For IN_INT_LIST: */
     int list_len;
     int dyn_offset;
     npy_intp *dyn_bounds;  /* array of length list_len; 0 means unchecked */
-    /* For IN_SCALAR_INT / IN_SCALAR_FLOAT: */
+    /* For IN_SCALAR_INT / IN_SCALAR_FLOAT / IN_SCALAR_BOOL / IN_SCALAR_COMPLEX / IN_NP_SCALAR: */
     int64_t expected_int;
     uint64_t expected_float_bits;
+    uint64_t expected_imag_bits;
+    int expected_bool;
+    PyObject *expected_scalar_type;
+    unsigned char expected_scalar_bytes[16];
+    int expected_scalar_size;
     /* For IN_MODULE: strong ref to the exact module object passed at trace time. */
     PyObject *expected_module;
     /* For IN_LAZY_ARRAY: cached LazyArray/_Cell type objects and strong ref to last extracted array. */
@@ -373,6 +805,14 @@ enum {
     OP_LOOP_END = 38,
     OP_COPY_VIEW = 39,
     OP_FUSED_SCALAR_LOOP = 40,
+    OP_WHERE = 41,
+    OP_UFUNC_TERNARY_GEN = 42,
+    OP_FILL_VIEW = 43,
+    OP_MASK_SET_SCALAR = 44,
+    OP_MASK_UFUNC_SCALAR = 45,
+    OP_TAKE_AXIS = 46,
+    OP_GATHER_2D = 47,
+    OP_SCATTER_AXIS = 48,
 };
 
 enum {
@@ -461,11 +901,13 @@ typedef struct {
     int in_bufs[MAX_FUSED_VECS];
     int in_scalar0;        /* >= 0 to read scalars[idx], -1 to use c0 */
     int in_scalar1;        /* >= 0 to read scalars[idx], -1 to use c1 */
+    int in_scalar2;        /* >= 0 to read scalars[idx], -1 to use c2 */
     double c0;
     double c1;
     ScalarVal c0v;         /* typed constants for generic ops */
     ScalarVal c1v;
-    int in_typenums[2];    /* resolved loop input typenums for generic ops */
+    ScalarVal c2v;
+    int in_typenums[3];    /* resolved loop input typenums for generic ops */
     int out_typenum;       /* resolved output typenum for generic ops */
     npy_intp n;            /* element count or M */
     npy_intp k;            /* K (matmul) or N (2D ops) */
@@ -497,11 +939,13 @@ enum {
     RET_NP_SCALAR = 7,
     RET_DYN_INT = 8,
     RET_INPUT_ARRAY = 9,
+    RET_VIEW = 10,
 };
 
 typedef struct {
     int kind;
     int slot;              /* buf_id or scalar_id */
+    int base_slot;         /* root buffer id for RET_VIEW */
     int typenum;           /* NumPy type number for RET_NP_SCALAR */
     PyObject *const_obj;   /* strong ref for RET_CONST */
     int n_children;
@@ -818,9 +1262,25 @@ void replay_exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out
                             const void *s0, const void *s1, int scalar0, int scalar1,
                             PyUFuncGenericFunction fn, void *data,
                             int t0, int t1, int tout);
-void replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_type);
+int replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_type);
+void replay_copy_strided_same_layout(const void *src_base, void *dst_base, const BufSpec *b);
 void replay_exec_copy_view(const BufSpec *src, BufSpec *dst);
 void replay_exec_copy_strided(const BufSpec *src, BufSpec *dst);
+void replay_exec_where(const BufSpec *cond, const BufSpec *x, const BufSpec *y, BufSpec *out,
+                       const void *sx, const void *sy, int scalar_x, int scalar_y, int out_type);
+void replay_exec_ternary_gen(const BufSpec *in0, const BufSpec *in1, const BufSpec *in2, BufSpec *out,
+                             const void *s0, const void *s1, const void *s2,
+                             int scalar0, int scalar1, int scalar2,
+                             PyUFuncGenericFunction fn, void *data,
+                             int t0, int t1, int t2, int tout);
+void replay_exec_fill_view(BufSpec *dst, const void *scalar_bytes, int itemsize);
+void replay_exec_mask_set_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes, int itemsize);
+void replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes,
+                                   PyUFuncGenericFunction fn, void *data, int dst_type);
+int replay_exec_take_axis(const BufSpec *src, const BufSpec *idx, BufSpec *out, int axis);
+int replay_exec_gather_2d(const BufSpec *src, const BufSpec *row_idx, const BufSpec *col_idx, BufSpec *out);
+int replay_exec_scatter_axis(const BufSpec *idx, const BufSpec *val, BufSpec *dst,
+                             const void *scalar_bytes, int is_scalar);
 void replay_exec_matmul_gen(BufSpec *a, BufSpec *b, BufSpec *c, PyUFuncGenericFunction fn, void *data);
 int replay_exec_reduce_last(BufSpec *in, BufSpec *out, int subop, int typenum, npy_intp rowlen);
 int replay_exec_argmin_last(BufSpec *in, npy_intp *dyn_ints, int dyn_idx, int subop, int typenum);
@@ -861,5 +1321,6 @@ void replay_code_entry_clear_tapes(CodeEntry *e);
 void replay_code_entry_free(void *ptr);
 PyObject *replay_py_register_tape(PyObject *self, PyObject *args);
 PyObject *replay_py_reject_code(PyObject *self, PyObject *args);
+PyObject *replay_py_make_view(PyObject *self, PyObject *args);
 
 #endif /* HOTKERNELS_REPLAY_INTERNAL_H */

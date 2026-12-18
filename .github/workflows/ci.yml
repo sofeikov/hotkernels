@@ -132,7 +132,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
-      - run: uv run --python ${{ matrix.python }} --group dev pytest tests/test_lazy_replay_pep523.py tests/test_lazy_loop_bench.py tests/test_lazy_loop_writes.py tests/test_lazy_loop_ir.py tests/test_lazy_dependences.py tests/test_lazy_loop_transforms.py tests/test_lazy_loop_convergence.py
+      - run: uv run --python ${{ matrix.python }} --group dev pytest tests/test_lazy_replay_pep523.py tests/test_lazy_replay_parity.py tests/test_lazy_loop_bench.py tests/test_lazy_loop_writes.py tests/test_lazy_loop_ir.py tests/test_lazy_dependences.py tests/test_lazy_loop_transforms.py tests/test_lazy_loop_convergence.py
 
   # Every hooked NumPy call and NumPy's own test suite on ARM64 macOS, on the
   # NumPy in uv.lock. Runs alongside `judge` and `numpy-range`.
@@ -227,7 +227,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - run: uv run --python ${{ matrix.python }} --group dev pytest tests/test_lazy_replay_pep523.py tests/test_lazy_loop_bench.py tests/test_lazy_loop_writes.py tests/test_lazy_loop_ir.py tests/test_lazy_dependences.py tests/test_lazy_loop_transforms.py tests/test_lazy_loop_convergence.py
+      - run: uv run --python ${{ matrix.python }} --group dev pytest tests/test_lazy_replay_pep523.py tests/test_lazy_replay_parity.py tests/test_lazy_loop_bench.py tests/test_lazy_loop_writes.py tests/test_lazy_loop_ir.py tests/test_lazy_dependences.py tests/test_lazy_loop_transforms.py tests/test_lazy_loop_convergence.py
 
   # Per-architecture `judge check` kernels on Linux x86-64, in parallel.
   judge-linux-kernels:

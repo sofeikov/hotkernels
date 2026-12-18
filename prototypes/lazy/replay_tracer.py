@@ -11,6 +11,8 @@ import numpy as np
 
 from .replay_ir import (
     MAX_DIM_TERMS,
+    MAX_DIMS,
+    MAX_SHADOW_SPAN_BYTES,
     MAX_TAPE_BASE_ELEMS,
     MAX_TAPE_ELEMS,
     MAX_TAPE_OPS,
@@ -40,9 +42,9 @@ def _unwrap_plain(value: Any) -> Any:
     Returns:
         The underlying concrete value(s).
     """
-    from .replay_array import TracedArray, _TracedFloat, _TracedScalar
+    from .replay_array import TracedArray, _TracedFloat, _TracedMask, _TracedMaskedSlice, _TracedScalar
 
-    if isinstance(value, TracedArray):
+    if isinstance(value, (TracedArray, _TracedMask, _TracedMaskedSlice)):
         return value._val
     if isinstance(value, _TracedScalar):
         return value._val
@@ -437,7 +439,7 @@ class _Tracer:
         Returns:
             Newly allocated buffer ID.
         """
-        if arr.ndim > 4 or arr.size > MAX_TAPE_BASE_ELEMS:
+        if arr.ndim > MAX_DIMS or arr.size > MAX_TAPE_BASE_ELEMS:
             raise _TraceAbort(f"array shape {arr.shape} out of replay limits")
         typenum = _dtype_to_typenum(arr.dtype)
         shape = tuple(int(d) for d in arr.shape)
@@ -517,7 +519,7 @@ class _Tracer:
         Returns:
             Newly allocated view buffer ID.
         """
-        if view.ndim > 4 or view.size > MAX_TAPE_ELEMS:
+        if view.ndim > MAX_DIMS or view.size > MAX_TAPE_ELEMS:
             raise _TraceAbort(f"array shape {view.shape} out of replay limits")
         typenum = _dtype_to_typenum(view.dtype)
         shape = tuple(int(d) for d in view.shape)
@@ -643,7 +645,25 @@ class _Tracer:
             raise _TraceAbort("in-place mutation of lazy input unsupported")
         if root in self.input_buf_ids:
             if not info.contiguous:
-                raise _TraceAbort("in-place mutation of non-contiguous input unsupported")
+                for dim, stride in zip(info.shape, info.strides):
+                    if stride == 0 and dim > 1:
+                        raise _TraceAbort("in-place mutation of broadcast zero-stride input unsupported")
+                if info.shape and info.strides:
+                    from .replay_ir import _typenum_to_dtype
+                    itemsize = _typenum_to_dtype(info.typenum).itemsize
+                    min_off = 0
+                    max_off = 0
+                    for dim, stride in zip(info.shape, info.strides):
+                        if dim <= 1:
+                            continue
+                        ext = (dim - 1) * stride
+                        if ext < 0:
+                            min_off += ext
+                        else:
+                            max_off += ext
+                    span = max_off - min_off + itemsize
+                    if span > MAX_SHADOW_SPAN_BYTES:
+                        raise _TraceAbort("strided input shadow span exceeds limit")
             if not info.mutated:
                 origin = info.origin
                 if origin is not None and not origin.flags.writeable:

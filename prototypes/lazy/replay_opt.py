@@ -20,6 +20,10 @@ _PARTIAL_WRITE_OPCODES = (
     _replay.OP_CLIP_INPLACE,
     _replay.OP_OUTER_ADD_K1,
     _replay.OP_FUSED_SCALAR_LOOP,
+    _replay.OP_FILL_VIEW,
+    _replay.OP_MASK_SET_SCALAR,
+    _replay.OP_MASK_UFUNC_SCALAR,
+    _replay.OP_SCATTER_AXIS,
 ) if _replay is not None else ()
 
 
