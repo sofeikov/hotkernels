@@ -399,7 +399,10 @@ def test_classifier_loop_bench_coverage() -> None:
     from prototypes.lazy import replay
     from prototypes.lazy.programs import loop_bench
     expected = {
+        "independent_elementwise": ["independent"],
+        "independent_row_reduction": ["independent"],
         "scalar_recurrence": ["recurrence"],
+        "array_recurrence": ["recurrence"],
         "stencil_1d": ["stencil"],
         "stencil_2d": ["stencil", "stencil"],
         "stencil_3d": ["stencil", "stencil", "stencil"],
@@ -509,8 +512,19 @@ def test_independent_affine_loop_property_oracle(n: int, stride: int, scale: flo
     rng = np.random.default_rng(seed)
     x = rng.standard_normal(n)
     out = np.zeros(n * stride)
-    classes = _classes(_affine_scatter, x, out.copy(), n, stride, scale)
-    assert classes == ["independent"]
+    replay.clear()
+    replay.enable()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for _ in range(3):
+                _affine_scatter(x, out.copy(), n, stride, scale)
+        assert replay.loop_classes(_affine_scatter.__code__) == ["independent"]
+        assert replay.loop_transforms(_affine_scatter.__code__) == [
+            "scalar-elementwise-batch"
+        ]
+    finally:
+        replay.disable()
     ref = _affine_scatter(x, np.zeros(n * stride), n, stride, scale)
     # Oracle: reversed tiled order of the same independent iteration body.
     oracle = np.zeros(n * stride)
