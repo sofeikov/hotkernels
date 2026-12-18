@@ -537,6 +537,69 @@ When `replay_tape_check_guards` sees either `f_globals != t->expected_globals` o
 - **ARM64:** disabled `24.52 ns`, empty cache `39.82 ns` (`+15.30 ns`), 64-entry populated cache `38.63 ns` (`+14.10 ns`); with `np` in `f_globals`: disabled `24.54 ns`, empty cache `41.86 ns` (`+17.32 ns`), populated `38.19 ns` (`+13.65 ns`).
 - **x86-64 (`taskset -c 0`):** disabled `19.05 ns`, empty cache `40.69 ns` (`+21.64 ns`), 64-entry populated cache `38.07 ns` (`+19.02 ns`); with `np` in `f_globals`: disabled `17.79 ns`, empty cache `36.59 ns` (`+18.80 ns`), populated `39.16 ns` (`+21.37 ns`).
 
+## Complete typed reduction coverage (issue 539)
+
+This section covers the design for complete typed reduction support in PEP 523 replay across all 14 standard NumPy dtypes (`bool`, `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `int64`, `uint64`, `float16`, `float32`, `float64`, `complex64`, `complex128`).
+
+### Scope
+
+- Operations: `sum`, `mean`, `max`/`amax`, `min`/`amin`, `var`, `argmin`, and `argmax`.
+- Call forms: both `ndarray` methods and `np.*` functions, including positional arguments such as `np.sum(x, 0)` and `np.argmax(x, 1)`.
+- Axes: `None`, positive or negative `int`, `tuple[int, ...]`, and empty tuple `()`, with `keepdims=True` or `keepdims=False`.
+- Layouts: C-order, F-order / `.T`, strided slices, negative strides, and broadcast (zero-stride) views.
+- Keyword arguments: `dtype`, `initial`, `where`, `out`, `ddof`, `mean`, and `correction` (matching NumPy 2.x signatures).
+
+### Existing fast paths preserved
+
+The existing fast paths stay unchanged when default kwargs hold:
+
+- `OP_SUM_ALL` and `OP_MEAN_ALL` for contiguous `float64` `axis=None`, `keepdims=False`.
+- `OP_SUM_AXIS0` and `OP_SUM_AXIS1` for 2D contiguous `float64`.
+- `OP_MAX_AXIS1` for 2D contiguous `float64` with `axis in (1, -1)`.
+- `OP_FUSED_REDUCE` fused kernel matching.
+- `OP_REDUCE_LAST` for `float32`/`float64` last-axis or contiguous all-element reductions with default kwargs.
+- `OP_ARGMIN_LAST` is extended to all 14 dtypes and strided/transposed views so scalar `_TracedInt` dynamic indexing works uniformly.
+
+### New tape VM opcodes
+
+Three opcodes extend the VM without touching the straight-line fast paths:
+
+1. `OP_REDUCE_GEN` executes general typed `sum`, `max`, and `min`.
+   - Calls NumPy's own `PyUFuncGenericFunction` for `np.add`, `np.maximum`, or `np.minimum` on `acc_typenum`.
+   - Schedules axes in `NpyIter` `KEEPORDER` order: drop size-1 axes, stable-sort descending by `|in_stride|` (treating zero-stride broadcast axes as outermost), and coalesce adjacent axes that share `is_red` and have contiguous `in`/`out`/`where` strides.
+   - Chunks casts in blocks of 8,192 elements (`NPY_BUFSIZE`) when `in_typenum != acc_typenum` using `replay_cast_elem`, matching NumPy's buffered conversion order.
+   - Handles `where` masks with maximal contiguous `True` runs along the inner axis, matching `PyUFunc_MaskedStridedLoop` (for example, `np.sum(x, where=mask)` splits at `False` entries). Every boolean byte `!= 0` counts as `True`.
+   - Accumulates integer and boolean `RED_SUM` in `uint64_t` and truncates modularly to `acc_typenum` to avoid signed overflow undefined behavior.
+   - Supports `RED_FLAG_HAS_INITIAL`, `RED_FLAG_KEEPDIMS`, and `RED_FLAG_WHERE_FALSE`. For `axis=()`, casts each element to `acc_typenum` and combines with the initial value (or copies when `max`/`min` has no `initial`) so `sum([-0.0], axis=())` gives `+0.0` and `initial=-0.0` preserves `-0.0`.
+2. `OP_ARGMIN_GEN` executes N-D `argmin` and `argmax` over any single axis or C-order flattened `axis=None`, producing `int64` (`NPY_INTP`) outputs (or casting to `out` when `out` has another dtype).
+   - Supports all 14 dtypes, strided/transposed views, `keepdims`, and `out`.
+   - Checks `isnan` before `<` or `>` for `float16`, `float32`, `float64`, `complex64`, and `complex128` so quiet NaNs do not raise `FE_INVALID`. The first NaN (in either real or imaginary part for complex) wins immediately.
+   - Uses lexicographic `(real, imag)` order for complex values and treats every non-zero byte as `True` for `bool`.
+   - Keeps the first index on ties.
+3. `OP_CHECK_COUNT` guards dynamic `where` counts for `mean` (`rcount > 0`) and `var` (`rcount > ddof`).
+   - Falls back unconditionally to Python/NumPy when any element violates the count condition, so `"Mean of empty slice"` and `"Degrees of freedom <= 0 for slice"` warnings match NumPy even under `np.errstate(all='ignore')`.
+
+### Exact `mean` and `var` composition
+
+`mean` and `var` compose `OP_REDUCE_GEN` with typed ufuncs to match `numpy._core._methods`:
+
+- Both divide by `np.intp(rcount)` (or `np.intp(rcount) - ddof`) so `float16`, `float32`, and `complex64` divide at NumPy's resolved precision (`float64` or `complex128`) before casting back.
+- `mean` uses `float64` accumulation for `bool`/integer inputs and `float32` accumulation with a `float16` cast back for `float16` inputs.
+- `var` computes squared deviations as `diff.real * diff.real + diff.imag * diff.imag` for complex inputs and `np.square(diff)` for real and integer inputs.
+- Concrete scalar `rcount` values are validated at trace time. Dynamic `where` array counts are validated at trace time and guarded at runtime by `OP_CHECK_COUNT`.
+
+### Explicit NumPy-fallback cases
+
+The tracer aborts to plain NumPy (preserving exact results, dtypes, warnings, and exceptions) for:
+
+1. Multi-axis non-contiguous or mixed-sign-stride floating-point or complex `sum`, `mean`, or `var` (neither C-contiguous nor F-contiguous, with more than one reduced axis), where `NpyIter` internal multi-axis buffering controls rounding order.
+2. Complex-to-real or complex-to-integer narrowing via `dtype=` or `out=` (emits `ComplexWarning`).
+3. Explicit non-inexact `dtype=` (integer or `bool`) on `mean` or `var`.
+4. `mean` with `rcount == 0` or `var` with `ddof >= rcount` (emits `RuntimeWarning`; checked at trace time and via `OP_CHECK_COUNT` at runtime for dynamic `where`).
+5. Zero-size `max`/`min` without `initial`, `max`/`min` with `where` and no `initial`, zero-size `argmin`/`argmax`, tuple `axis` on `argmin`/`argmax`, or invalid arguments/shapes/axes (raises NumPy `ValueError`, `TypeError`, or `AxisError`).
+6. Non-standard dtypes outside the 14 replay dtypes, conflicting `ddof=` and `correction=` kwargs on `var`, or `where` masks with non-bool dtype.
+7. Any watched floating-point exception flag via the existing transactional rollback path.
+
 ## Recommendation and next steps
 
 The prototype demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on Apple M1 Pro (CPython 3.12), and **1.30x–1.35x** over `install()` (**1.49x–1.60x** over NumPy) on Linux x86-64 (CPython 3.13), on both `perceptron` and `char_rnn`, 100% bit-exact. The frame-access code is isolated behind the per-version shim in section 2, which covers CPython 3.12, 3.13 and 3.14 GIL builds.
