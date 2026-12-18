@@ -383,6 +383,35 @@ Parity feature microbenchmarks (median of 7 rounds x 100 calls, 1024 elements or
 
 Elementwise `np.clip`, masked `np.where`, and `invariant_if` (previously rejected on `bool` scalars and now lowered cleanly) show 1.40x–5.41x and 144x–481x speedups. The three cold-path cases (`strided_view_mut`, `take_gather`, `mixed_f16_i32_c64`) trade single-op throughput for transactional strided-shadow safety and exact generic per-element cast/gather semantics when used standalone, while keeping straight-line multi-op functions eligible for replay.
 
+## Lazy and large-input eligibility (issue 535)
+
+Under `fuse.enable()`, values larger than `AT_ONCE_BELOW = 32_768` arrive as `LazyArray`s rather than bare `ndarray`s. Before this change, two limits blocked large corpus targets from hitting tape replay:
+
+1. `MAX_TAPE_ELEMS = 65_536` rejected intermediates like `attention` large's `(4, 256, 256)` scores (`65_536` elements passed, but `w_up` `(256, 1024)` with `262_144` elements aborted).
+2. Replay accepted only top-level concrete `LazyArray` leaves (`IN_LAZY_ARRAY`). Dict arguments (`params` in `attention.block`), module globals, and in-place mutations on concrete `LazyArray` leaves all aborted, while pending `LazyArray` arguments burned warmup calls and `trace_fails`.
+
+### Design choice: concrete-leaf hand-off without forcing pending graphs
+
+We compare two designs for `LazyArray` arguments above `AT_ONCE_BELOW`:
+
+- **Approach A (chosen) — concrete-leaf hand-off with pending-argument warmup skips:** Replay extracts the underlying `ndarray` in C whenever a `LazyArray` is already a computed, non-strict, non-view leaf (`_steps == ()`), across positional arguments (`IN_LAZY_ARRAY`), dict values (`IN_DICT_LAZY_ARRAY`), and module globals (`IN_GLOBAL_LAZY_ARRAY`). Pending `LazyArray` arguments are skipped during warmup (up to `MAX_PENDING_SKIPS = 32` per code object) without incrementing `calls` or `trace_fails` and without forcing graph cuts.
+- **Approach B (rejected) — eagerly calling `gather()` on pending `LazyArray` arguments at function entry:** Breaks cross-function fusion in `veros_isoneutral` (`get_drhodT`), `veros_tke` (`_adv_superbee`, `_calc_cr`, `limiter`), and `hdiff`, and risks computing unused, strict, or failing nodes prematurely.
+
+For example, in `attention` at `--size large`, `block` runs four times in a chain. Call 0 receives a concrete `float32` `LazyArray` leaf `x` and a dict of `float32` `LazyArray` weights; block 0 compiles and returns a concrete `float64` `ndarray`. Call 1 promotes `x` to `float64` (because `attention` divides by `np.sqrt(width)`), so calls 1–3 compile and hit a second `float64` `ndarray` tape while `block` 0 reuses its `float32` leaf tape on later runs. Meanwhile, `veros_eos` (`1,081,600` elements) and `veros_tke` (pending helper args) stay on `lazy+fuse` with zero forced graph cuts.
+
+### Size and scratch arena budgets
+
+- **`MAX_TAPE_ELEMS = 262_144`:** Raises the per-array tape element cap from `65_536` to `262_144` (`1 MiB` for `float32`, `2 MiB` for `float64`), fitting large `attention` (`(4, 256, 256)` and `(256, 1024)`) inside L2/L3 cache while excluding `veros_eos` (`1.08M` elements) and `hdiff` (`10.8M` elements) where `lazy+fuse` tiled kernels belong. `MAX_TAPE_BASE_ELEMS = 4_000_000` remains the cap for counted-loop base arrays.
+- **Live-range-packed `Tape.scratch_arena`:** `_plan_scratch_arena()` packs `BUF_SCRATCH` slots with non-overlapping loop-aware live ranges into a single 64-byte-aligned allocation (`t->scratch_arena`). A `BUF_SCRATCH` slot whose first access is not a full write keeps the conservative `[0, len(ops)]` span so dirty bytes are never aliased.
+- **Memory caps:** Each tape is capped at `MAX_TAPE_SCRATCH_BYTES = 32 MiB`, and total live scratch memory across all compiled tapes is tracked in `replay_total_scratch_bytes` (`stats()["scratch_bytes"]`) and capped at `MAX_TOTAL_SCRATCH_BYTES = 128 MiB`. Exceeding either limit rejects tape registration cleanly and falls back to NumPy / `lazy+fuse`.
+
+### Safety invariants for lazy inputs and fast large-tensor kernels
+
+- **Strictness and view rejection:** Strict `LazyArray`s (`node.strict` or `_seen[1]`) and lazy views (`_steps != ()`) are rejected during both tracing and C guard checking.
+- **Exclusive ownership for mutable `LazyArray` leaves:** A `LazyArray` leaf may be mutated in place (for example `seidel_2d` on a large concrete `LazyArray`) only when `graph.observer is None`, the underlying `ndarray` is writeable, `held.doubted` is False and `held.doubtful is None`, and no pending graph node or view holds another reference (`Py_REFCNT(held) == 2` and `Py_REFCNT(node) == 2` in C). If any consumer or view shares the cell, replay rejects and falls back to `lazy+fuse`, preserving pre-mutation values for pending reads.
+- **Identity and view returns:** `RET_INPUT_ARRAY` returns `in->cur_obj`, so returning a mutated `LazyArray` leaf preserves object identity (`res is a`). Returning a view of a `LazyArray` input remains aborted (`RET_VIEW`).
+- **Large-tensor kernel fast paths:** Profiling large `attention` (`256 × 1024`) showed two bottlenecks in generic C loops: `replay_exec_cast_gen` ran a per-element switch for every N-D contiguous cast, and `replay_exec_reduce_last` ran a single-lane scalar branch for `RED_MAX`/`RED_MIN`. We add N-D contiguous and inner-contiguous typed loops to `replay_exec_cast_gen` for common exact widening/narrowing pairs (`float32 <-> float64`, `int32/int64/bool -> float32/float64`, `float32/float64/complex64 -> complex128`), and a 4-lane fast path for finite non-zero `RED_MAX`/`RED_MIN` that delegates any row containing `NaN` or `0.0` to the exact scalar NaN/signed-zero handler.
+
 ## Recommendation and next steps
 
 The prototype demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on Apple M1 Pro (CPython 3.12), and **1.30x–1.35x** over `install()` (**1.49x–1.60x** over NumPy) on Linux x86-64 (CPython 3.13), on both `perceptron` and `char_rnn`, 100% bit-exact. The frame-access code is isolated behind the per-version shim in section 2, which covers CPython 3.12, 3.13 and 3.14 GIL builds.
