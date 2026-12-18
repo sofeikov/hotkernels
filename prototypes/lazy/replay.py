@@ -87,6 +87,13 @@ SUPPORTED_BINARY_UFUNCS = frozenset({
     np.true_divide,
     np.maximum,
     np.minimum,
+    np.power,
+    np.less,
+    np.less_equal,
+    np.greater,
+    np.greater_equal,
+    np.equal,
+    np.not_equal,
 })
 
 # Scalar unary ufunc -> _replay subop mapping.
@@ -117,7 +124,7 @@ SCALAR_BINARY_OPS = (
 # Default number of calls before tracing a hot function.
 DEFAULT_WARMUP = 2
 # Maximum trace length accepted by the MVP (guards against huge unrolled loops).
-MAX_TAPE_OPS = 4096
+MAX_TAPE_OPS = 65_536
 # Maximum elements for a single array in a small/medium replay tape.
 MAX_TAPE_ELEMS = 65_536
 
@@ -144,7 +151,12 @@ def _fused_table() -> dict[str, tuple[Any, int, int, int]]:
 
 
 def _code_is_pure(code: types.CodeType) -> bool:
-    """Check once whether a code object's bytecode avoids global/closure mutations.
+    """Check once whether a code object's bytecode avoids external state mutations.
+
+    Local cell stores (which CPython emits for variables captured by a nested
+    generator expression or comprehension) are allowed when the function has no
+    free variables of its own. Nested code objects are checked recursively;
+    generator frames may yield during dual-execution tracing.
 
     Args:
         code: The Python code object to inspect.
@@ -157,8 +169,18 @@ def _code_is_pure(code: types.CodeType) -> bool:
     if cached is not None:
         return cached
     ok = True
+    local_cells = not code.co_freevars
+    is_generator = bool(code.co_flags & 0x20)
     for instr in dis.get_instructions(code):
-        if instr.opname in IMPURE_OPNAMES:
+        opname = instr.opname
+        if opname in ("STORE_DEREF", "DELETE_DEREF") and local_cells:
+            continue
+        if opname in ("YIELD_VALUE", "YIELD_FROM", "SEND") and is_generator:
+            continue
+        if opname in IMPURE_OPNAMES:
+            ok = False
+            break
+        if isinstance(instr.argval, types.CodeType) and not _code_is_pure(instr.argval):
             ok = False
             break
     _PURITY_CACHE[key] = ok
@@ -177,28 +199,153 @@ def _dtype_to_typenum(dtype: np.dtype) -> int:
         dtype: NumPy dtype object.
 
     Returns:
-        `_replay.NPY_DOUBLE` or `_replay.NPY_INT64`.
+        The corresponding `_replay.NPY_*` typenum.
 
     Raises:
-        _TraceAbort: If the dtype is not supported by the MVP.
+        _TraceAbort: If the dtype is not supported by the replay engine.
     """
+    dtype = np.dtype(dtype)
     if dtype == np.float64:
         return _replay.NPY_DOUBLE
     if dtype == np.int64:
         return _replay.NPY_INT64
+    if dtype == np.float32:
+        return _replay.NPY_FLOAT
+    if dtype == np.complex128:
+        return _replay.NPY_CDOUBLE
+    if dtype == np.bool_:
+        return _replay.NPY_BOOL
     raise _TraceAbort(f"unsupported dtype {dtype}")
+
+
+def _typenum_to_dtype(typenum: int) -> np.dtype:
+    """Return the NumPy dtype for one of the replay engine's typenums.
+
+    Args:
+        typenum: A `_replay.NPY_*` type number.
+
+    Returns:
+        The matching NumPy dtype.
+
+    Raises:
+        _TraceAbort: If the typenum is unknown.
+    """
+    mapping = {
+        _replay.NPY_DOUBLE: np.dtype(np.float64),
+        _replay.NPY_INT64: np.dtype(np.int64),
+        _replay.NPY_FLOAT: np.dtype(np.float32),
+        _replay.NPY_CDOUBLE: np.dtype(np.complex128),
+        _replay.NPY_BOOL: np.dtype(np.bool_),
+    }
+    try:
+        return mapping[typenum]
+    except KeyError as exc:
+        raise _TraceAbort(f"unsupported typenum {typenum}") from exc
+
+
+def _cast_scalar(value: Any, typenum: int) -> Any:
+    """Cast a scalar constant to the resolved loop dtype for a tape constant.
+
+    Args:
+        value: Python or NumPy scalar value.
+        typenum: Resolved NumPy typenum of the ufunc loop input.
+
+    Returns:
+        A Python/NumPy scalar suitable for `_replay` typed constant parsing.
+    """
+    dtype = _typenum_to_dtype(typenum)
+    if dtype == np.dtype(np.complex128):
+        return complex(value)
+    if dtype == np.dtype(np.bool_):
+        return bool(value)
+    if dtype == np.dtype(np.int64):
+        return int(value)
+    if dtype == np.dtype(np.float32):
+        return float(np.float32(value))
+    return float(value)
+
+
+def _resolve_scalar_typenum(array_dtype: np.dtype, scalar: Any) -> int:
+    """Resolve the ufunc loop input dtype NumPy gives a scalar beside an array.
+
+    Args:
+        array_dtype: The dtype of the array operand.
+        scalar: The scalar operand (Python weak scalar or NumPy scalar).
+
+    Returns:
+        The resolved NumPy typenum.
+    """
+    if isinstance(scalar, np.generic):
+        return _dtype_to_typenum(scalar.dtype)
+    result = np.result_type(np.dtype(array_dtype), scalar)
+    return _dtype_to_typenum(result)
+
+
+def _ufunc_loop_index(ufunc: Any, in_typenums: tuple[int, ...], out_typenum: int) -> int:
+    """Find the index of the ufunc loop matching exact input/output typenums.
+
+    Args:
+        ufunc: NumPy ufunc object.
+        in_typenums: Resolved loop input typenums.
+        out_typenum: Resolved loop output typenum.
+
+    Returns:
+        Index into `ufunc.types` / `ufunc.functions`.
+
+    Raises:
+        _TraceAbort: If no matching loop exists.
+    """
+    chars = {int(t): _typenum_to_dtype(int(t)).char for t in in_typenums}
+    out_char = _typenum_to_dtype(out_typenum).char
+    for idx, signature in enumerate(ufunc.types):
+        if len(signature) < len(in_typenums) + 2:
+            continue
+        if signature[-2] != ">" or signature[-1] != out_char:
+            continue
+        if all(signature[i] == chars[t] for i, t in enumerate(in_typenums)):
+            return idx
+    raise _TraceAbort(f"no {ufunc.__name__} loop for inputs {in_typenums} -> {out_typenum}")
+
+
+def _resolve_ufunc_types(ufunc: Any, input_typenums: tuple[int, ...]) -> tuple[int, ...]:
+    """Resolve the exact ufunc loop input/output typenums via NumPy.
+
+    Args:
+        ufunc: NumPy ufunc object.
+        input_typenums: Actual operand typenums (already resolved for weak scalars).
+
+    Returns:
+        A tuple of `nin + 1` typenums: loop input types followed by output type.
+
+    Raises:
+        _TraceAbort: If NumPy cannot resolve or this engine does not support the loop.
+    """
+    dtypes = tuple(_typenum_to_dtype(t) for t in input_typenums) + (None,)
+    resolved = ufunc.resolve_dtypes(dtypes)
+    result = []
+    for dtype in resolved:
+        if dtype is None:
+            raise _TraceAbort(f"unresolved dtype for {ufunc.__name__}")
+        result.append(_dtype_to_typenum(np.dtype(dtype)))
+    return tuple(result)
 
 
 @dataclass
 class _BufInfo:
     """Metadata for one buffer slot in the tape being recorded."""
 
-    # Buffer role: BUF_INPUT, BUF_SCRATCH, or BUF_OUTPUT.
+    # Buffer role: BUF_INPUT, BUF_SCRATCH, BUF_OUTPUT, or BUF_VIEW.
     kind: int
-    # NumPy typenum: NPY_DOUBLE or NPY_INT64.
+    # NumPy typenum: NPY_DOUBLE, NPY_FLOAT, NPY_CDOUBLE, NPY_INT64 or NPY_BOOL.
     typenum: int
     # Concrete array shape.
     shape: tuple[int, ...]
+    # Byte strides relative to the buffer/parent pointer.
+    strides: tuple[int, ...] = ()
+    # Parent buffer id for BUF_VIEW, or -1.
+    parent: int = -1
+    # Byte offset from parent pointer for BUF_VIEW.
+    offset: int = 0
     # Whether this buffer has been mutated after creation.
     mutated: bool = False
 
@@ -246,10 +393,50 @@ class _Tracer:
             raise _TraceAbort(f"array shape {arr.shape} out of replay limits")
         typenum = _dtype_to_typenum(arr.dtype)
         bid = len(self.bufs)
-        self.bufs.append(_BufInfo(kind=kind, typenum=typenum, shape=tuple(int(d) for d in arr.shape)))
+        self.bufs.append(_BufInfo(kind=kind, typenum=typenum, shape=tuple(int(d) for d in arr.shape),
+                                  strides=tuple(int(s) for s in arr.strides)))
         if kind == _replay.BUF_INPUT:
             self.input_buf_ids.add(bid)
         return bid
+
+    def new_view(self, parent: int, parent_val: np.ndarray, view: np.ndarray, delta: int) -> int:
+        """Allocate a strided view buffer referencing an earlier buffer.
+
+        Args:
+            parent: Parent buffer slot ID.
+            parent_val: Real NumPy array of the parent view for validation.
+            view: Real NumPy view giving the new shape and strides.
+            delta: Byte offset of `view`'s first element from `parent_val`'s first element.
+
+        Returns:
+            Newly allocated view buffer ID.
+        """
+        if view.ndim > 4 or view.size > MAX_TAPE_ELEMS:
+            raise _TraceAbort(f"array shape {view.shape} out of replay limits")
+        typenum = _dtype_to_typenum(view.dtype)
+        bid = len(self.bufs)
+        self.bufs.append(_BufInfo(
+            kind=_replay.BUF_VIEW,
+            typenum=typenum,
+            shape=tuple(int(d) for d in view.shape),
+            strides=tuple(int(s) for s in view.strides),
+            parent=parent,
+            offset=int(delta),
+        ))
+        return bid
+
+    def new_dyn_slot(self, bound: int = 0) -> int:
+        """Allocate a new dynamic integer slot shared by inputs and computed indices.
+
+        Args:
+            bound: Optional checked dimension bound (0 means unchecked).
+
+        Returns:
+            Slot index in the tape's `dyn_ints[]` array.
+        """
+        idx = len(self.dyn_bounds)
+        self.dyn_bounds.append(bound)
+        return idx
 
     def new_scalar(self) -> int:
         """Allocate and return a new float64 scalar slot ID."""
@@ -297,13 +484,14 @@ class _Tracer:
 class _TracedInt(int):
     """Concrete Python int carrying its symbolic dynamic-index slot in the tape."""
 
-    def __new__(cls, val: int, tracer: _Tracer, dyn_idx: int) -> _TracedInt:
+    def __new__(cls, val: int, tracer: _Tracer, dyn_idx: int, np_scalar: bool = False) -> _TracedInt:
         """Create a traced integer subclass instance.
 
         Args:
             val: Concrete integer value for dual execution.
             tracer: Active trace recorder.
             dyn_idx: Index into the tape's `dyn_ints[]` array.
+            np_scalar: True when the value should return as a NumPy `int64` scalar.
 
         Returns:
             A `_TracedInt` behaving as a normal `int`.
@@ -311,6 +499,7 @@ class _TracedInt(int):
         obj = super().__new__(cls, val)
         obj._tracer = tracer
         obj._dyn_idx = dyn_idx
+        obj._np_scalar = np_scalar
         return obj
 
 
@@ -435,15 +624,15 @@ class _TracedScalar:
 
     __array_priority__ = 1000.0
 
-    def __init__(self, val: np.float64 | float, tracer: _Tracer, scalar_id: int) -> None:
+    def __init__(self, val: Any, tracer: _Tracer, scalar_id: int) -> None:
         """Initialise a traced scalar.
 
         Args:
-            val: Real NumPy float64 value.
+            val: Real NumPy scalar value.
             tracer: Active trace recorder.
             scalar_id: Tape scalar slot ID.
         """
-        self._val = np.float64(val)
+        self._val = val if isinstance(val, np.generic) else np.asarray(val)[()]
         self._tracer = tracer
         self._scalar_id = scalar_id
 
@@ -461,6 +650,8 @@ class _TracedScalar:
 
     def __float__(self) -> _TracedFloat:
         """Return a `_TracedFloat` preserving the scalar slot for return templates."""
+        if self._val.dtype == np.complex128:
+            raise _TraceAbort("float() on complex scalar")
         return _TracedFloat(float(self._val), self._tracer, self._scalar_id)
 
     def __lt__(self, other: Any) -> bool:
@@ -479,77 +670,100 @@ class _TracedScalar:
         """Abort tracing on data-dependent scalar comparison."""
         raise _TraceAbort("data-dependent scalar comparison")
 
+    def _emit_scalar_ufunc(self, ufunc: Any, operands: tuple[Any, ...]) -> _TracedScalar:
+        """Record a typed ufunc call over scalar operands and return a scalar slot.
+
+        Args:
+            ufunc: NumPy ufunc object.
+            operands: Scalar operands (`_TracedScalar` or Python/NumPy numbers).
+
+        Returns:
+            New `_TracedScalar` holding the dual-executed result.
+        """
+        vals = [op._val if isinstance(op, _TracedScalar) else op for op in operands]
+        out_val = ufunc(*vals)
+        if isinstance(out_val, np.ndarray) and out_val.ndim != 0:
+            raise _TraceAbort("scalar ufunc produced an array")
+        if not isinstance(out_val, np.generic):
+            out_val = np.asarray(out_val)[()]
+        actual: list[int] = []
+        first_scalar_dtype = None
+        for op in operands:
+            if isinstance(op, _TracedScalar):
+                actual.append(_dtype_to_typenum(op._val.dtype))
+                if first_scalar_dtype is None:
+                    first_scalar_dtype = op._val.dtype
+        for op in operands:
+            if isinstance(op, _TracedScalar):
+                continue
+            if not (_is_plain_number(op) or isinstance(op, (bool, complex))):
+                raise _TraceAbort(f"unsupported scalar operand {type(op)}")
+            if first_scalar_dtype is not None:
+                actual.append(_resolve_scalar_typenum(first_scalar_dtype, op))
+            else:
+                actual.append(_dtype_to_typenum(np.asarray(op).dtype))
+        # Keep operand order intact when resolving plain scalars.
+        actual_ordered: list[int] = []
+        for pos, op in enumerate(operands):
+            if isinstance(op, _TracedScalar):
+                actual_ordered.append(_dtype_to_typenum(op._val.dtype))
+            else:
+                base = next((q._val.dtype for q in operands if isinstance(q, _TracedScalar)), np.asarray(op).dtype)
+                actual_ordered.append(_resolve_scalar_typenum(base, op))
+        loop_types = _resolve_ufunc_types(ufunc, tuple(actual_ordered))
+        loop_out = loop_types[-1]
+        if loop_out != _dtype_to_typenum(out_val.dtype):
+            raise _TraceAbort(f"scalar ufunc output dtype mismatch for {ufunc.__name__}")
+        out_sid = self._tracer.new_scalar()
+        op_dict: dict[str, Any] = {
+            "opcode": _replay.OP_UFUNC_SCALAR_GEN,
+            "ufunc": ufunc,
+            "subop": len(operands),
+            "out": out_sid,
+            "in_typenums": tuple(loop_types[:-1]),
+            "out_typenum": loop_out,
+        }
+        for pos, operand in enumerate(operands):
+            if isinstance(operand, _TracedScalar):
+                op_dict[f"in_scalar{pos}"] = operand._scalar_id
+            else:
+                op_dict[f"c{pos}v"] = _cast_scalar(operand, loop_types[pos])
+                op_dict[f"c{pos}_typenum"] = loop_types[pos]
+        _ufunc_loop_index(ufunc, tuple(loop_types[:-1]), loop_out)
+        self._tracer.emit(op_dict)
+        return _TracedScalar(out_val, self._tracer, out_sid)
+
     def _binop(self, other: Any, subop: int, py_op: Any, reverse: bool = False) -> Any:
         """Record a binary operation between this scalar and another value.
 
         Args:
             other: The second operand.
             subop: `_replay.SBIN_*` constant.
-            py_op: Python operator for dual execution.
+            py_op: Python operator for dual execution (or ufunc for scalar/array).
             reverse: True when `other` is on the left.
 
         Returns:
             `_TracedScalar` or `TracedArray` (if `other` is an array).
         """
+        ufunc_map = {
+            _replay.SBIN_ADD: np.add,
+            _replay.SBIN_SUB: np.subtract,
+            _replay.SBIN_MUL: np.multiply,
+            _replay.SBIN_DIV: np.true_divide,
+        }
+        ufunc = ufunc_map[subop]
         if isinstance(other, TracedArray):
-            ufunc_map = {
-                _replay.SBIN_ADD: np.add,
-                _replay.SBIN_SUB: np.subtract,
-                _replay.SBIN_MUL: np.multiply,
-                _replay.SBIN_DIV: np.true_divide,
-            }
             if reverse:
-                return other._binary_ufunc(ufunc_map[subop], self, reverse=False)
-            return other._binary_ufunc(ufunc_map[subop], self, reverse=True)
-        if isinstance(other, _TracedScalar):
-            a_val, b_val = (other._val, self._val) if reverse else (self._val, other._val)
-            a_sid, b_sid = (other._scalar_id, self._scalar_id) if reverse else (self._scalar_id, other._scalar_id)
-            out_val = py_op(a_val, b_val)
-            out_sid = self._tracer.new_scalar()
-            self._tracer.emit({
-                "opcode": _replay.OP_SCALAR_BINARY,
-                "subop": subop,
-                "out": out_sid,
-                "in_scalar0": a_sid,
-                "in_scalar1": b_sid,
-            })
-            return _TracedScalar(out_val, self._tracer, out_sid)
-        if _is_plain_number(other):
-            c = float(other)
-            a_val, b_val = (np.float64(c), self._val) if reverse else (self._val, np.float64(c))
-            out_val = py_op(a_val, b_val)
-            out_sid = self._tracer.new_scalar()
-            if reverse:
-                self._tracer.emit({
-                    "opcode": _replay.OP_SCALAR_BINARY,
-                    "subop": subop,
-                    "out": out_sid,
-                    "in_scalar0": None,
-                    "in_scalar1": self._scalar_id,
-                    "c0": c,
-                })
-            else:
-                self._tracer.emit({
-                    "opcode": _replay.OP_SCALAR_BINARY,
-                    "subop": subop,
-                    "out": out_sid,
-                    "in_scalar0": self._scalar_id,
-                    "in_scalar1": None,
-                    "c1": c,
-                })
-            return _TracedScalar(out_val, self._tracer, out_sid)
+                return other._binary_ufunc(ufunc, self, reverse=False)
+            return other._binary_ufunc(ufunc, self, reverse=True)
+        if isinstance(other, _TracedScalar) or _is_plain_number(other) or isinstance(other, (bool, complex)):
+            operands = (other, self) if reverse else (self, other)
+            return self._emit_scalar_ufunc(ufunc, operands)
         raise _TraceAbort(f"unsupported scalar operand {type(other)}")
 
     def __neg__(self) -> _TracedScalar:
         """Record unary negation."""
-        out_sid = self._tracer.new_scalar()
-        self._tracer.emit({
-            "opcode": _replay.OP_SCALAR_UNARY,
-            "subop": _replay.SUNARY_NEG,
-            "out": out_sid,
-            "in_scalar0": self._scalar_id,
-        })
-        return _TracedScalar(-self._val, self._tracer, out_sid)
+        return self._emit_scalar_ufunc(np.negative, (self,))
 
     def __add__(self, other: Any) -> Any:
         """Record scalar addition."""
@@ -587,23 +801,13 @@ class _TracedScalar:
         """Intercept NumPy ufuncs applied to a `_TracedScalar`."""
         if method != "__call__" or kwargs:
             raise _TraceAbort(f"unsupported scalar ufunc method {ufunc}.{method}")
-        if len(inputs) == 1 and ufunc in SCALAR_UNARY_OPS:
-            out_val = ufunc(self._val)
-            out_sid = self._tracer.new_scalar()
-            self._tracer.emit({
-                "opcode": _replay.OP_SCALAR_UNARY,
-                "subop": SCALAR_UNARY_OPS[ufunc],
-                "out": out_sid,
-                "in_scalar0": self._scalar_id,
-            })
-            return _TracedScalar(out_val, self._tracer, out_sid)
-        if len(inputs) == 2 and ufunc in SCALAR_BINARY_OPS:
-            lhs, rhs = inputs
-            if lhs is self:
-                return self._binop(rhs, SCALAR_BINARY_OPS[ufunc], ufunc)
-            return self._binop(lhs, SCALAR_BINARY_OPS[ufunc], ufunc, reverse=True)
+        if any(isinstance(item, TracedArray) for item in inputs):
+            raise _TraceAbort("mixed scalar/array ufunc dispatch order unexpected")
+        if len(inputs) == 1 and ufunc in SUPPORTED_UNARY_UFUNCS:
+            return self._emit_scalar_ufunc(ufunc, inputs)
+        if len(inputs) == 2 and ufunc in SUPPORTED_BINARY_UFUNCS:
+            return self._emit_scalar_ufunc(ufunc, inputs)
         raise _TraceAbort(f"unsupported scalar ufunc {ufunc}")
-
 
 class TracedArray:
     """Dual-execution proxy holding a real `np.ndarray` and its tape `buf_id`."""
@@ -618,6 +822,7 @@ class TracedArray:
         transposed: bool = False,
         gather_meta: tuple[int, int, int, int, int] | None = None,
         gather_delta: float = 0.0,
+        view: bool = False,
     ) -> None:
         """Initialise a traced array.
 
@@ -630,6 +835,7 @@ class TracedArray:
                 produced by `src[np.arange(n), idx]`, enabling scatter-add fusion.
             gather_delta: Cumulative constant added to a gathered slice before
                 being written back via `src[np.arange(n), idx] -= c`.
+            view: True when backed by a `BUF_VIEW` slot.
         """
         self._val = val
         self._tracer = tracer
@@ -637,6 +843,7 @@ class TracedArray:
         self._transposed = transposed
         self._gather_meta = gather_meta
         self._gather_delta = gather_delta
+        self._view = view or (tracer.bufs[buf_id].kind == _replay.BUF_VIEW)
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -665,6 +872,49 @@ class TracedArray:
             raise _TraceAbort("transpose only supported on 2D arrays")
         return TracedArray(self._val.T, self._tracer, self._buf_id, transposed=not self._transposed)
 
+    def reshape(self, *shape: Any) -> TracedArray:
+        """Record `arr.reshape(...)` as a view when possible, else a strided copy.
+
+        Args:
+            *shape: New shape arguments accepted by NumPy, or one tuple.
+
+        Returns:
+            A `TracedArray` with the reshaped value.
+        """
+        if self._transposed:
+            raise _TraceAbort("reshape on transposed shared-buffer flag unsupported")
+        view_val = self._val.reshape(*shape)
+        return self._typed_view(view_val)
+
+    def swapaxes(self, axis1: int, axis2: int) -> TracedArray:
+        """Record `arr.swapaxes(axis1, axis2)` as a strided view.
+
+        Args:
+            axis1: First axis to swap.
+            axis2: Second axis to swap.
+
+        Returns:
+            A `TracedArray` viewing the swapped axes.
+        """
+        if self._transposed:
+            raise _TraceAbort("swapaxes on transposed shared-buffer flag unsupported")
+        view_val = self._val.swapaxes(axis1, axis2)
+        return self._typed_view(view_val)
+
+    def transpose(self, *axes: Any) -> TracedArray:
+        """Record `arr.transpose(...)` as a strided view.
+
+        Args:
+            *axes: Axis order accepted by NumPy.
+
+        Returns:
+            A `TracedArray` viewing the transposed axes.
+        """
+        if self._transposed:
+            raise _TraceAbort("transpose on transposed shared-buffer flag unsupported")
+        view_val = self._val.transpose(*axes)
+        return self._typed_view(view_val)
+
     def __bool__(self) -> bool:
         """Abort tracing on data-dependent control flow."""
         raise _TraceAbort("data-dependent branch on TracedArray")
@@ -674,14 +924,176 @@ class TracedArray:
         return len(self._val)
 
     def _require_contiguous_f64(self) -> None:
-        """Verify this array is C-contiguous float64 and not a transposed view."""
-        if self._transposed or self._val.dtype != np.float64 or not self._val.flags.c_contiguous:
+        """Verify this array is C-contiguous float64 and not a view."""
+        if self._transposed or self._view or self._val.dtype != np.float64 or not self._val.flags.c_contiguous:
             raise _TraceAbort(f"expected contiguous float64, got dtype={self._val.dtype}, T={self._transposed}")
+
+    def _require_contiguous(self) -> None:
+        """Verify this array is C-contiguous, not a transposed or strided view."""
+        if self._transposed or self._view or not self._val.flags.c_contiguous:
+            raise _TraceAbort(f"expected contiguous array, got dtype={self._val.dtype}, view={self._view}")
+
+    def _typed_view(self, view_val: np.ndarray) -> TracedArray:
+        """Return a view buffer for a NumPy view or copy it into scratch if NumPy copied.
+
+        Args:
+            view_val: Real NumPy array returned by a view-producing operation.
+
+        Returns:
+            A `TracedArray` backed by a `BUF_VIEW` when `view_val` shares memory, else a copy op.
+        """
+        if view_val.dtype != self._val.dtype:
+            raise _TraceAbort("view with changed dtype unsupported")
+        shares = view_val is self._val or np.may_share_memory(view_val, self._val)
+        if not shares:
+            out_val = np.ascontiguousarray(view_val)
+            out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
+            self._tracer.emit({
+                "opcode": _replay.OP_COPY_STRIDED,
+                "in_bufs": (self._buf_id,),
+                "out": out_buf,
+            })
+            return TracedArray(out_val, self._tracer, out_buf)
+        base_ptr = self._val.__array_interface__["data"][0] if self._val.size else 0
+        view_ptr = view_val.__array_interface__["data"][0] if view_val.size else 0
+        delta = int(view_ptr) - int(base_ptr)
+        bid = self._tracer.new_view(self._buf_id, self._val, view_val, delta)
+        return TracedArray(view_val, self._tracer, bid, view=True)
+
+    def _cast_operand(self, target_typenum: int) -> int:
+        """Return a buffer ID holding this array cast to `target_typenum`.
+
+        Args:
+            target_typenum: Loop input typenum required by the ufunc.
+
+        Returns:
+            Buffer ID (a new cast scratch buffer when a cast is needed).
+        """
+        src_t = _dtype_to_typenum(self._val.dtype)
+        if src_t == target_typenum:
+            return self._buf_id
+        target_dtype = _typenum_to_dtype(target_typenum)
+        cast_val = np.ascontiguousarray(self._val.astype(target_dtype, copy=False))
+        out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, cast_val)
+        self._tracer.emit({
+            "opcode": _replay.OP_CAST_GEN,
+            "in_bufs": (self._buf_id,),
+            "out": out_buf,
+            "in_typenums": (src_t,),
+            "out_typenum": target_typenum,
+        })
+        return out_buf
+
+    def _generic_unary_ufunc(self, ufunc: Any) -> TracedArray:
+        """Record a typed unary ufunc on any dtype/contiguous or strided view."""
+        if ufunc not in SUPPORTED_UNARY_UFUNCS:
+            raise _TraceAbort(f"unsupported unary ufunc {ufunc}")
+        if self._transposed:
+            raise _TraceAbort("unary ufunc on transposed shared-buffer view unsupported")
+        out_val = ufunc(self._val)
+        if isinstance(out_val, np.ndarray):
+            out_val = np.ascontiguousarray(out_val)
+        actual_t = _dtype_to_typenum(self._val.dtype)
+        loop_types = _resolve_ufunc_types(ufunc, (actual_t,))
+        loop_in_t, loop_out_t = loop_types
+        if loop_out_t != _dtype_to_typenum(out_val.dtype):
+            raise _TraceAbort(f"ufunc output dtype mismatch for {ufunc.__name__}")
+        in_buf = self._cast_operand(loop_in_t)
+        _ufunc_loop_index(ufunc, (loop_in_t,), loop_out_t)
+        out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
+        self._tracer.emit({
+            "opcode": _replay.OP_UFUNC_UNARY_GEN,
+            "ufunc": ufunc,
+            "in_bufs": (in_buf,),
+            "out": out_buf,
+            "in_typenums": (loop_in_t,),
+            "out_typenum": loop_out_t,
+        })
+        return TracedArray(out_val, self._tracer, out_buf)
+
+    def _generic_binary_ufunc(
+        self,
+        ufunc: Any,
+        other: Any,
+        reverse: bool = False,
+        inplace: bool = False,
+    ) -> TracedArray:
+        """Record a typed binary ufunc with arbitrary NumPy broadcasting and views."""
+        if ufunc not in SUPPORTED_BINARY_UFUNCS:
+            raise _TraceAbort(f"unsupported binary ufunc {ufunc}")
+        if self._transposed:
+            raise _TraceAbort("binary ufunc on transposed shared-buffer view unsupported")
+        lhs, rhs = (other, self) if reverse else (self, other)
+        if isinstance(lhs, TracedArray) and lhs._transposed:
+            raise _TraceAbort("binary ufunc left operand is transposed view")
+        if isinstance(rhs, TracedArray) and rhs._transposed:
+            raise _TraceAbort("binary ufunc right operand is transposed view")
+        if inplace:
+            if reverse:
+                raise _TraceAbort("reverse in-place binary op unsupported")
+            self._tracer.check_writable(self._buf_id)
+        a_val = lhs._val if isinstance(lhs, TracedArray) else (lhs._val if isinstance(lhs, _TracedScalar) else lhs)
+        b_val = rhs._val if isinstance(rhs, TracedArray) else (rhs._val if isinstance(rhs, _TracedScalar) else rhs)
+        if inplace:
+            out_val = ufunc(a_val, b_val, out=self._val)
+            out_buf = self._buf_id
+        else:
+            out_val = ufunc(a_val, b_val)
+            if isinstance(out_val, np.ndarray):
+                out_val = np.ascontiguousarray(out_val)
+            out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
+
+        # Actual operand dtypes (weak scalar resolves against the array dtype).
+        arr_dtype = self._val.dtype
+        actual: list[tuple[str, Any, int]] = []
+        for operand in (lhs, rhs):
+            if isinstance(operand, TracedArray):
+                actual.append(("array", operand, _dtype_to_typenum(operand._val.dtype)))
+            elif isinstance(operand, _TracedScalar):
+                actual.append(("slot", operand, _dtype_to_typenum(operand._val.dtype)))
+            elif _is_plain_number(operand) or isinstance(operand, (bool, complex)):
+                tn = _resolve_scalar_typenum(arr_dtype, operand)
+                actual.append(("const", operand, tn))
+            else:
+                raise _TraceAbort(f"unsupported binary operand {type(operand)}")
+
+        loop_types = _resolve_ufunc_types(ufunc, (actual[0][2], actual[1][2]))
+        loop_in = loop_types[:2]
+        loop_out = loop_types[2]
+        if loop_out != _dtype_to_typenum(out_val.dtype):
+            raise _TraceAbort(f"ufunc output dtype mismatch for {ufunc.__name__}")
+
+        in_bufs: list[int] = []
+        op_dict: dict[str, Any] = {
+            "opcode": _replay.OP_UFUNC_BINARY_GEN,
+            "ufunc": ufunc,
+            "out": out_buf,
+        }
+        for pos, (kind, operand, _actual_t) in enumerate(actual):
+            if kind == "array":
+                in_bufs.append(operand._cast_operand(loop_in[pos]))
+            elif kind == "slot":
+                in_bufs.append(-1)
+                op_dict[f"in_scalar{pos}"] = operand._scalar_id
+            else:
+                in_bufs.append(-1)
+                cast = _cast_scalar(operand, loop_in[pos])
+                op_dict[f"c{pos}v"] = cast
+                op_dict[f"c{pos}_typenum"] = loop_in[pos]
+        op_dict["in_bufs"] = tuple(in_bufs)
+        op_dict["in_typenums"] = tuple(loop_in)
+        op_dict["out_typenum"] = loop_out
+        _ufunc_loop_index(ufunc, tuple(loop_in), loop_out)
+        self._tracer.emit(op_dict)
+        return self if inplace else TracedArray(out_val, self._tracer, out_buf)
 
     def _unary_ufunc(self, ufunc: Any) -> TracedArray:
         """Record a contiguous float64 unary ufunc."""
         if ufunc not in SUPPORTED_UNARY_UFUNCS:
             raise _TraceAbort(f"unsupported unary ufunc {ufunc}")
+        if (self._view or self._transposed or self._val.dtype != np.float64
+                or not self._val.flags.c_contiguous):
+            return self._generic_unary_ufunc(ufunc)
         self._require_contiguous_f64()
         out_val = ufunc(self._val)
         out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
@@ -714,6 +1126,23 @@ class TracedArray:
         """
         if ufunc not in SUPPORTED_BINARY_UFUNCS:
             raise _TraceAbort(f"unsupported binary ufunc {ufunc}")
+        old_compatible = (
+            not self._view and not self._transposed
+            and self._val.dtype == np.float64 and self._val.flags.c_contiguous
+        )
+        if isinstance(other, TracedArray):
+            old_compatible = (
+                old_compatible and not other._view and not other._transposed
+                and other._val.dtype == np.float64 and other._val.flags.c_contiguous
+            )
+        elif isinstance(other, _TracedScalar):
+            old_compatible = old_compatible and other._val.dtype == np.float64
+        elif _is_plain_number(other):
+            old_compatible = old_compatible and type(other) in (int, float)
+        else:
+            old_compatible = False
+        if not old_compatible:
+            return self._generic_binary_ufunc(ufunc, other, reverse, inplace)
         self._require_contiguous_f64()
         if inplace:
             self._tracer.check_writable(self._buf_id)
@@ -825,45 +1254,172 @@ class TracedArray:
                 "k": rs[1],
             })
         else:
-            raise _TraceAbort(f"unsupported broadcast shapes {ls} op {rs}")
+            if inplace:
+                raise _TraceAbort(f"unsupported broadcast shapes {ls} op {rs}")
+            return self._generic_binary_ufunc(ufunc, other, reverse, inplace)
         return self if inplace else TracedArray(out_val, self._tracer, out_buf)
 
     def _matmul(self, other: Any) -> TracedArray:
-        """Record 2D float64 matrix multiplication `self @ other` / `np.dot(self, other)`."""
+        """Record matrix multiplication for 2D or batched 3D arrays and any dtype."""
         if not isinstance(other, TracedArray):
             raise _TraceAbort(f"unsupported matmul operand {type(other)}")
-        if self._val.ndim != 2 or other._val.ndim != 2:
-            raise _TraceAbort("only 2D matmul/dot supported in MVP")
-        if self._val.dtype != np.float64 or other._val.dtype != np.float64:
-            raise _TraceAbort("only float64 matmul/dot supported in MVP")
+        if (not self._view and not other._view
+                and self._val.ndim == 2 and other._val.ndim == 2
+                and self._val.dtype == np.float64 and other._val.dtype == np.float64):
+            out_val = self._val @ other._val
+            out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
+            M, K = self._val.shape
+            _, N = other._val.shape
+            self._tracer.emit({
+                "opcode": _replay.OP_MATMUL,
+                "in_bufs": (self._buf_id, other._buf_id),
+                "out": out_buf,
+                "n": M,
+                "k": K,
+                "m": N,
+                "strides": (
+                    self._val.strides[0],
+                    self._val.strides[1],
+                    other._val.strides[0],
+                    other._val.strides[1],
+                    out_val.strides[0],
+                    out_val.strides[1],
+                ),
+            })
+            return TracedArray(out_val, self._tracer, out_buf)
+        if self._transposed or other._transposed:
+            raise _TraceAbort("matmul on transposed shared-buffer flag unsupported")
+        if self._val.ndim not in (2, 3) or other._val.ndim != self._val.ndim:
+            raise _TraceAbort(f"unsupported matmul ranks {self._val.ndim}, {other._val.ndim}")
+        if self._val.ndim == 3 and self._val.shape[0] != other._val.shape[0]:
+            raise _TraceAbort("batched matmul broadcast unsupported")
         out_val = self._val @ other._val
+        if isinstance(out_val, np.ndarray):
+            out_val = np.ascontiguousarray(out_val)
+        t0 = _dtype_to_typenum(self._val.dtype)
+        t1 = _dtype_to_typenum(other._val.dtype)
+        loop_types = _resolve_ufunc_types(np.matmul, (t0, t1))
+        loop_in0, loop_in1, out_t = loop_types
+        if out_t != _dtype_to_typenum(out_val.dtype):
+            raise _TraceAbort("matmul output dtype mismatch")
+        in0 = self._cast_operand(loop_in0)
+        in1 = other._cast_operand(loop_in1)
+        _ufunc_loop_index(np.matmul, (loop_in0, loop_in1), out_t)
         out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
-        M, K = self._val.shape
-        _, N = other._val.shape
         self._tracer.emit({
-            "opcode": _replay.OP_MATMUL,
-            "in_bufs": (self._buf_id, other._buf_id),
+            "opcode": _replay.OP_MATMUL_GEN,
+            "ufunc": np.matmul,
+            "in_bufs": (in0, in1),
             "out": out_buf,
-            "n": M,
-            "k": K,
-            "m": N,
-            "strides": (
-                self._val.strides[0],
-                self._val.strides[1],
-                other._val.strides[0],
-                other._val.strides[1],
-                out_val.strides[0],
-                out_val.strides[1],
-            ),
+            "in_typenums": (loop_in0, loop_in1),
+            "out_typenum": out_t,
         })
         return TracedArray(out_val, self._tracer, out_buf)
 
+    def _generic_reduce(
+        self,
+        subop: int,
+        axis: int | None,
+        keepdims: bool,
+    ) -> TracedArray | _TracedScalar:
+        """Record a typed last-axis or all-element reduction on an array or strided view."""
+        if self._transposed:
+            raise _TraceAbort("reduction on transposed shared-buffer flag unsupported")
+        typenum = _dtype_to_typenum(self._val.dtype)
+        if self._val.dtype not in (np.float32, np.float64):
+            raise _TraceAbort(f"reduction unsupported for dtype {self._val.dtype}")
+        if axis is None:
+            if not self._val.flags.c_contiguous:
+                raise _TraceAbort("all-element reduction on non-contiguous input unsupported")
+            flat = self._val.ravel()
+            rowlen = flat.size
+            func = {
+                _replay.RED_SUM: np.sum,
+                _replay.RED_MEAN: np.mean,
+                _replay.RED_MAX: np.max,
+                _replay.RED_MIN: np.min,
+                _replay.RED_VAR: np.var,
+            }[subop]
+            out_val = func(self._val, axis=None, keepdims=keepdims)
+        else:
+            norm = axis + self._val.ndim if axis < 0 else axis
+            if norm != self._val.ndim - 1:
+                raise _TraceAbort(f"reduction axis {axis} unsupported")
+            rowlen = self._val.shape[-1]
+            func = {
+                _replay.RED_SUM: np.sum,
+                _replay.RED_MEAN: np.mean,
+                _replay.RED_MAX: np.max,
+                _replay.RED_MIN: np.min,
+                _replay.RED_VAR: np.var,
+            }[subop]
+            out_val = func(self._val, axis=axis, keepdims=keepdims)
+        scalar_out = isinstance(out_val, np.generic) or (isinstance(out_val, np.ndarray) and out_val.ndim == 0)
+        out_arr = np.asarray(out_val)
+        if not scalar_out:
+            out_arr = np.ascontiguousarray(out_arr)
+        out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_arr)
+        self._tracer.emit({
+            "opcode": _replay.OP_REDUCE_LAST,
+            "subop": subop,
+            "in_bufs": (self._buf_id,),
+            "out": out_buf,
+            "n": int(rowlen),
+            "in_typenums": (typenum,),
+        })
+        if scalar_out:
+            sid = self._tracer.new_scalar()
+            self._tracer.emit({
+                "opcode": _replay.OP_BUF_TO_SCALAR,
+                "in_bufs": (out_buf,),
+                "out": sid,
+            })
+            return _TracedScalar(out_val, self._tracer, sid)
+        return TracedArray(out_arr, self._tracer, out_buf)
+
+    def _argmin(self, subop: int, axis: int | None = None) -> _TracedInt:
+        """Record argmin/argmax over all elements (or the last axis of 1D) as a dynamic index."""
+        if self._transposed or not self._val.flags.c_contiguous:
+            raise _TraceAbort("argmin requires a logically contiguous array")
+        if self._view and not self._val.flags.c_contiguous:
+            raise _TraceAbort("argmin on non-contiguous view unsupported")
+        if self._val.dtype not in (np.float32, np.float64):
+            raise _TraceAbort(f"argmin unsupported dtype {self._val.dtype}")
+        if axis is not None:
+            norm = axis + self._val.ndim if axis < 0 else axis
+            if self._val.ndim != 1 or norm != 0:
+                raise _TraceAbort(f"argmin axis {axis} unsupported")
+        func = np.argmin if subop == _replay.ARG_MIN else np.argmax
+        out_val = func(self._val)
+        typenum = _dtype_to_typenum(self._val.dtype)
+        slot = self._tracer.new_dyn_slot(int(self._val.size))
+        self._tracer.emit({
+            "opcode": _replay.OP_ARGMIN_LAST,
+            "subop": subop,
+            "in_bufs": (self._buf_id,),
+            "dyn_idx": slot,
+            "in_typenums": (typenum,),
+        })
+        return _TracedInt(int(out_val), self._tracer, slot, np_scalar=True)
+
+    def argmin(self, axis: int | None = None) -> _TracedInt:
+        """Record `arr.argmin(...)` over all elements or a 1D last axis."""
+        return self._argmin(_replay.ARG_MIN, axis=axis)
+
+    def argmax(self, axis: int | None = None) -> _TracedInt:
+        """Record `arr.argmax(...)` over all elements or a 1D last axis."""
+        return self._argmin(_replay.ARG_MAX, axis=axis)
+
     def sum(self, axis: int | None = None, keepdims: bool = False) -> TracedArray | _TracedScalar:
         """Record `arr.sum(axis=..., keepdims=...)`."""
-        self._require_contiguous_f64()
+        old = (not self._view and not self._transposed and self._val.dtype == np.float64
+               and self._val.flags.c_contiguous)
+        if not old:
+            return self._generic_reduce(_replay.RED_SUM, axis, keepdims)
         if axis is None:
             if keepdims:
-                raise _TraceAbort("sum(axis=None, keepdims=True) unsupported")
+                return self._generic_reduce(_replay.RED_SUM, axis, keepdims)
+            self._require_contiguous_f64()
             out_val = self._val.sum()
             sid = self._tracer.new_scalar()
             self._tracer.emit({
@@ -874,9 +1430,11 @@ class TracedArray:
             })
             return _TracedScalar(out_val, self._tracer, sid)
         if self._val.ndim != 2:
-            raise _TraceAbort("axis reduction only supported on 2D arrays")
+            return self._generic_reduce(_replay.RED_SUM, axis, keepdims)
         M, N = self._val.shape
         norm_axis = axis + 2 if axis < 0 else axis
+        if norm_axis not in (0, 1):
+            return self._generic_reduce(_replay.RED_SUM, axis, keepdims)
         out_val = self._val.sum(axis=axis, keepdims=keepdims)
         out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         if norm_axis == 0:
@@ -888,42 +1446,8 @@ class TracedArray:
                 "k": N,
             })
             return TracedArray(out_val, self._tracer, out_buf)
-        if norm_axis == 1:
-            self._tracer.emit({
-                "opcode": _replay.OP_SUM_AXIS1,
-                "in_bufs": (self._buf_id,),
-                "out": out_buf,
-                "n": M,
-                "k": N,
-            })
-            return TracedArray(out_val, self._tracer, out_buf)
-        raise _TraceAbort(f"unsupported sum axis {axis}")
-
-    def mean(self, axis: int | None = None, keepdims: bool = False) -> _TracedScalar:
-        """Record `arr.mean()` over all elements."""
-        if axis is not None or keepdims:
-            raise _TraceAbort("mean with axis/keepdims unsupported in MVP")
-        self._require_contiguous_f64()
-        out_val = self._val.mean()
-        sid = self._tracer.new_scalar()
         self._tracer.emit({
-            "opcode": _replay.OP_MEAN_ALL,
-            "in_bufs": (self._buf_id,),
-            "out": sid,
-            "n": self._val.size,
-        })
-        return _TracedScalar(out_val, self._tracer, sid)
-
-    def max(self, axis: int | None = None, keepdims: bool = False) -> TracedArray:
-        """Record `arr.max(axis=1, keepdims=...)` on 2D arrays."""
-        self._require_contiguous_f64()
-        if self._val.ndim != 2 or axis not in (1, -1):
-            raise _TraceAbort(f"max(axis={axis}) on ndim={self._val.ndim} unsupported")
-        M, N = self._val.shape
-        out_val = self._val.max(axis=axis, keepdims=keepdims)
-        out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
-        self._tracer.emit({
-            "opcode": _replay.OP_MAX_AXIS1,
+            "opcode": _replay.OP_SUM_AXIS1,
             "in_bufs": (self._buf_id,),
             "out": out_buf,
             "n": M,
@@ -931,28 +1455,79 @@ class TracedArray:
         })
         return TracedArray(out_val, self._tracer, out_buf)
 
-    def __le__(self, other: Any) -> _TracedMask:
-        """Record `arr <= scalar` as a symbolic mask for masked assignment."""
-        self._require_contiguous_f64()
-        if not _is_plain_number(other):
-            raise _TraceAbort("only arr <= scalar comparison supported")
-        return _TracedMask(self._val <= other, self._tracer, self._buf_id, "le", float(other))
+    def mean(self, axis: int | None = None, keepdims: bool = False) -> TracedArray | _TracedScalar:
+        """Record `arr.mean(axis=..., keepdims=...)`."""
+        if (axis is None and not keepdims and not self._view and not self._transposed
+                and self._val.dtype == np.float64 and self._val.flags.c_contiguous):
+            self._require_contiguous_f64()
+            out_val = self._val.mean()
+            sid = self._tracer.new_scalar()
+            self._tracer.emit({
+                "opcode": _replay.OP_MEAN_ALL,
+                "in_bufs": (self._buf_id,),
+                "out": sid,
+                "n": self._val.size,
+            })
+            return _TracedScalar(out_val, self._tracer, sid)
+        return self._generic_reduce(_replay.RED_MEAN, axis, keepdims)
+
+    def max(self, axis: int | None = None, keepdims: bool = False) -> TracedArray | _TracedScalar:
+        """Record `arr.max(axis=..., keepdims=...)`."""
+        if (not self._view and not self._transposed and self._val.ndim == 2
+                and axis in (1, -1) and self._val.dtype == np.float64
+                and self._val.flags.c_contiguous):
+            self._require_contiguous_f64()
+            M, N = self._val.shape
+            out_val = self._val.max(axis=axis, keepdims=keepdims)
+            out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
+            self._tracer.emit({
+                "opcode": _replay.OP_MAX_AXIS1,
+                "in_bufs": (self._buf_id,),
+                "out": out_buf,
+                "n": M,
+                "k": N,
+            })
+            return TracedArray(out_val, self._tracer, out_buf)
+        return self._generic_reduce(_replay.RED_MAX, axis, keepdims)
+
+    def min(self, axis: int | None = None, keepdims: bool = False) -> TracedArray | _TracedScalar:
+        """Record `arr.min(axis=..., keepdims=...)`."""
+        return self._generic_reduce(_replay.RED_MIN, axis, keepdims)
+
+    def var(self, axis: int | None = None, keepdims: bool = False) -> TracedArray | _TracedScalar:
+        """Record `arr.var(axis=..., keepdims=...)`."""
+        return self._generic_reduce(_replay.RED_VAR, axis, keepdims)
+
+    def __le__(self, other: Any) -> Any:
+        """Record `arr <= scalar` as a symbolic mask, or a bool comparison for other dtypes."""
+        if (not self._view and not self._transposed and self._val.dtype == np.float64
+                and self._val.flags.c_contiguous and _is_plain_number(other)):
+            self._require_contiguous_f64()
+            return _TracedMask(self._val <= other, self._tracer, self._buf_id, "le", float(other))
+        return self._generic_binary_ufunc(np.less_equal, other)
 
     def __lt__(self, other: Any) -> Any:
-        """Abort tracing on unsupported array comparison."""
-        raise _TraceAbort("unsupported array < comparison")
+        """Record `arr < other` as a bool array."""
+        return self._generic_binary_ufunc(np.less, other)
 
     def __gt__(self, other: Any) -> Any:
-        """Abort tracing on unsupported array comparison."""
-        raise _TraceAbort("unsupported array > comparison")
+        """Record `arr > other` as a bool array."""
+        return self._generic_binary_ufunc(np.greater, other)
 
     def __ge__(self, other: Any) -> Any:
-        """Abort tracing on unsupported array comparison."""
-        raise _TraceAbort("unsupported array >= comparison")
+        """Record `arr >= other` as a bool array."""
+        return self._generic_binary_ufunc(np.greater_equal, other)
+
+    def __eq__(self, other: Any) -> Any:
+        """Record `arr == other` as a bool array."""
+        return self._generic_binary_ufunc(np.equal, other)
+
+    def __ne__(self, other: Any) -> Any:
+        """Record `arr != other` as a bool array."""
+        return self._generic_binary_ufunc(np.not_equal, other)
 
     def __getitem__(self, key: Any) -> Any:
-        """Record supported indexing patterns (2D arange gather, dynamic int index)."""
-        self._require_contiguous_f64()
+        """Record supported indexing patterns and static/strided views."""
         # Pattern 1: probs[np.arange(n), y]
         if (
             isinstance(key, tuple)
@@ -965,6 +1540,7 @@ class TracedArray:
             and key[1]._val.dtype == np.int64
             and key[1]._val.shape[0] == self._val.shape[0]
         ):
+            self._require_contiguous_f64()
             M, N = self._val.shape
             out_val = self._val[key[0]._val, key[1]._val]
             out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
@@ -990,6 +1566,7 @@ class TracedArray:
             and not isinstance(key[1], _TracedInt)
             and self._val.ndim == 2
         ):
+            self._require_contiguous()
             M, N = self._val.shape
             col = key[1] + N if key[1] < 0 else key[1]
             if not (0 <= col < N):
@@ -1009,14 +1586,100 @@ class TracedArray:
             return _TracedScalar(out_val, self._tracer, sid)
         # Pattern 3: dy[targets[t]] on (M, 1) -> _TracedDynRowView for `dy[k] -= 1`
         if isinstance(key, _TracedInt) and self._val.ndim == 2 and self._val.shape[1] == 1:
+            self._require_contiguous_f64()
             self._tracer.record_dyn_bound(key._dyn_idx, self._val.shape[0])
             return _TracedDynRowView(self._val[int(key)], self._tracer, self._buf_id, key._dyn_idx, self._val.shape[0], 1)
-        raise _TraceAbort(f"unsupported __getitem__ key {type(key)}")
+        # Pattern 4: symbols[im] on a 1D array -> typed scalar via dynamic index
+        if isinstance(key, _TracedInt) and self._val.ndim == 1:
+            self._require_contiguous()
+            self._tracer.record_dyn_bound(key._dyn_idx, self._val.shape[0])
+            out_val = self._val[int(key)]
+            sid = self._tracer.new_scalar()
+            self._tracer.emit({
+                "opcode": _replay.OP_GET_DYN_IDX_SCALAR,
+                "in_bufs": (self._buf_id,),
+                "out": sid,
+                "dyn_idx": key._dyn_idx,
+                "n": self._val.shape[0],
+                "k": 1,
+                "m": 0,
+            })
+            return _TracedScalar(out_val, self._tracer, sid)
+        # Generic static basic indexing -> strided view (or strided copy if NumPy copied).
+        if self._transposed:
+            raise _TraceAbort("indexing on transposed shared-buffer flag unsupported")
+
+        def _basic(part: Any) -> bool:
+            """Say whether a key part is basic integer/slice indexing."""
+            return isinstance(part, slice) or (
+                isinstance(part, (int, np.integer)) and not isinstance(part, (bool, np.bool_, _TracedInt))
+            )
+
+        if isinstance(key, tuple):
+            basic = all(_basic(part) for part in key)
+        else:
+            basic = _basic(key)
+        if not basic:
+            raise _TraceAbort(f"unsupported __getitem__ key {type(key)}")
+        view_val = self._val[key]
+        if isinstance(view_val, np.generic):
+            # Static integer index returning a scalar: take a one-element view and copy it to a scalar slot.
+            if self._val.ndim != 1 or not isinstance(key, (int, np.integer)):
+                raise _TraceAbort("static scalar indexing on ndim > 1 unsupported")
+            idx = int(key)
+            if idx < 0:
+                idx += self._val.shape[0]
+            if not (0 <= idx < self._val.shape[0]):
+                raise _TraceAbort("static scalar index out of bounds")
+            row_view = self._val[idx:idx + 1]
+            ta = self._typed_view(row_view)
+            sid = self._tracer.new_scalar()
+            self._tracer.emit({
+                "opcode": _replay.OP_BUF_TO_SCALAR,
+                "in_bufs": (ta._buf_id,),
+                "out": sid,
+            })
+            return _TracedScalar(view_val, self._tracer, sid)
+        if not isinstance(view_val, np.ndarray):
+            raise _TraceAbort(f"unsupported __getitem__ result {type(view_val)}")
+        return self._typed_view(view_val)
 
     def __setitem__(self, key: Any, value: Any) -> None:
         """Record supported in-place indexed assignments."""
-        self._require_contiguous_f64()
+        if self._view or self._transposed or not self._val.flags.c_contiguous:
+            raise _TraceAbort("in-place indexed assignment on view unsupported")
         self._tracer.check_writable(self._buf_id)
+        # Pattern 0a: static integer index assignment of a typed scalar on a 1D array.
+        if (isinstance(key, (int, np.integer)) and not isinstance(key, (bool, np.bool_, _TracedInt))
+                and isinstance(value, _TracedScalar) and self._val.ndim == 1):
+            idx = int(key)
+            if idx < 0:
+                idx += self._val.shape[0]
+            if not (0 <= idx < self._val.shape[0]):
+                raise _TraceAbort("static index out of bounds")
+            self._val[idx] = value._val
+            self._tracer.emit({
+                "opcode": _replay.OP_SET_STATIC_IDX_SCALAR,
+                "in_scalar0": value._scalar_id,
+                "out": self._buf_id,
+                "m": idx,
+            })
+            return
+        # Pattern 0: typed dynamic scalar assignment on a 1D array (complex128 symbols in make_decision).
+        if isinstance(key, _TracedInt) and isinstance(value, _TracedScalar) and self._val.ndim == 1:
+            self._tracer.record_dyn_bound(key._dyn_idx, self._val.shape[0])
+            self._val[int(key)] = value._val
+            self._tracer.emit({
+                "opcode": _replay.OP_SET_DYN_IDX_SCALAR,
+                "in_scalar0": value._scalar_id,
+                "out": self._buf_id,
+                "dyn_idx": key._dyn_idx,
+                "n": self._val.shape[0],
+                "k": 1,
+                "m": 0,
+            })
+            return
+        self._require_contiguous_f64()
         # Pattern 1: dhidden[hidden <= 0] = 0
         if isinstance(key, _TracedMask) and key._op == "le" and _is_plain_number(value):
             if key._val.shape != self._val.shape:
@@ -1107,14 +1770,20 @@ class TracedArray:
         return self._binary_ufunc(np.true_divide, other, reverse=True)
 
     def __pow__(self, other: Any) -> TracedArray:
-        """Record `self ** 2` via `np.square`."""
+        """Record `self ** other` via `np.square` for 2 or `np.power` otherwise."""
         if _is_plain_number(other) and float(other) == 2.0:
             return self._unary_ufunc(np.square)
+        if _is_plain_number(other) or isinstance(other, _TracedScalar):
+            return self._binary_ufunc(np.power, other)
         raise _TraceAbort(f"unsupported power exponent {other}")
 
     def __neg__(self) -> TracedArray:
         """Record `-self`."""
         return self._unary_ufunc(np.negative)
+
+    def __abs__(self) -> TracedArray:
+        """Record `abs(self)` via `np.absolute`."""
+        return self._unary_ufunc(np.absolute)
 
     def __matmul__(self, other: Any) -> TracedArray:
         """Record `self @ other`."""
@@ -1193,29 +1862,67 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
             raise _TraceAbort("unsupported np.max arguments")
         return args[0].max(**kwargs)
 
+    if func is np.min or func is np.amin:
+        if len(args) != 1 or not isinstance(args[0], TracedArray):
+            raise _TraceAbort("unsupported np.min arguments")
+        return args[0].min(**kwargs)
+
+    if func is np.var:
+        if len(args) != 1 or not isinstance(args[0], TracedArray):
+            raise _TraceAbort("unsupported np.var arguments")
+        return args[0].var(**kwargs)
+
+    if func is np.argmin or func is np.argmax:
+        if len(args) != 1 or not isinstance(args[0], TracedArray):
+            raise _TraceAbort("unsupported np.argmin arguments")
+        subop = _replay.ARG_MIN if func is np.argmin else _replay.ARG_MAX
+        return args[0]._argmin(subop, axis=kwargs.pop("axis", None))
+
+    if func is np.tri:
+        out_val = np.tri(*args, **kwargs)
+        if not isinstance(out_val, np.ndarray):
+            raise _TraceAbort("np.tri did not return an array")
+        _dtype_to_typenum(out_val.dtype)
+        out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
+        tracer.emit({
+            "opcode": _replay.OP_CONST_BYTES,
+            "out": out_buf,
+            "data": out_val.tobytes(),
+        })
+        return TracedArray(out_val, tracer, out_buf)
+
     if func is np.copy:
         if kwargs or len(args) != 1 or not isinstance(args[0], TracedArray):
             raise _TraceAbort("unsupported np.copy arguments")
         src = args[0]
-        src._require_contiguous_f64()
-        out_val = np.copy(src._val)
+        _dtype_to_typenum(src._val.dtype)
+        out_val = np.ascontiguousarray(np.copy(src._val))
         out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
-        tracer.emit({
-            "opcode": _replay.OP_COPY,
-            "in_bufs": (src._buf_id,),
-            "out": out_buf,
-            "n": out_val.nbytes,
-        })
+        if src._view or src._transposed or not src._val.flags.c_contiguous:
+            tracer.emit({
+                "opcode": _replay.OP_COPY_STRIDED,
+                "in_bufs": (src._buf_id,),
+                "out": out_buf,
+            })
+        else:
+            tracer.emit({
+                "opcode": _replay.OP_COPY,
+                "in_bufs": (src._buf_id,),
+                "out": out_buf,
+                "n": out_val.nbytes,
+            })
         return TracedArray(out_val, tracer, out_buf)
 
     if func is np.zeros:
+        dtype = np.dtype(np.float64)
         if kwargs:
-            dtype = kwargs.get("dtype", np.float64)
-            if set(kwargs) - {"dtype"} or np.dtype(dtype) != np.float64:
+            dtype = np.dtype(kwargs.get("dtype", np.float64))
+            if set(kwargs) - {"dtype"}:
                 raise _TraceAbort(f"unsupported np.zeros kwargs {kwargs}")
+        _dtype_to_typenum(dtype)
         if len(args) != 1:
             raise _TraceAbort("unsupported np.zeros args")
-        out_val = np.zeros(args[0], dtype=np.float64)
+        out_val = np.zeros(args[0], dtype=dtype)
         out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         tracer.emit({
             "opcode": _replay.OP_ZEROS,
@@ -1228,8 +1935,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         if kwargs or len(args) != 1 or not isinstance(args[0], TracedArray):
             raise _TraceAbort("unsupported np.zeros_like arguments")
         src = args[0]
-        if src._val.dtype != np.float64:
-            raise _TraceAbort("only float64 zeros_like supported")
+        _dtype_to_typenum(src._val.dtype)
         out_val = np.zeros_like(src._val)
         out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         tracer.emit({
@@ -1304,7 +2010,8 @@ class _TracedNumPy:
         attr = getattr(np, name)
         if isinstance(attr, np.ufunc):
             return attr
-        if attr in (np.dot, np.sum, np.mean, np.max, np.amax, np.copy, np.zeros, np.zeros_like, np.arange, np.clip):
+        if attr in (np.dot, np.sum, np.mean, np.max, np.amax, np.min, np.amin, np.var,
+                    np.argmin, np.argmax, np.copy, np.zeros, np.zeros_like, np.arange, np.clip, np.tri):
             tracer = self._tracer
 
             def _wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -1339,6 +2046,8 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
             reads.append(op["in_bufs"][0])
         else:
             reads.extend(op["in_bufs"][:2])
+    elif oc == _replay.OP_UFUNC_BINARY_GEN:
+        reads.extend(b for b in op.get("in_bufs", ()) if b >= 0)
     elif oc in (
         _replay.OP_MATMUL,
         _replay.OP_UFUNC_UNARY,
@@ -1356,6 +2065,12 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
         _replay.OP_MASK_ZERO_LE,
         _replay.OP_BUF_TO_SCALAR,
         _replay.OP_OUTER_ADD_K1,
+        _replay.OP_UFUNC_UNARY_GEN,
+        _replay.OP_MATMUL_GEN,
+        _replay.OP_REDUCE_LAST,
+        _replay.OP_ARGMIN_LAST,
+        _replay.OP_COPY_STRIDED,
+        _replay.OP_CAST_GEN,
     ):
         reads.extend(op.get("in_bufs", ()))
 
@@ -1367,6 +2082,8 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
         _replay.OP_SCALAR_UNARY,
         _replay.OP_SCALAR_BINARY,
         _replay.OP_BUF_TO_SCALAR,
+        _replay.OP_ARGMIN_LAST,
+        _replay.OP_UFUNC_SCALAR_GEN,
     )
     if oc in scalar_out_ops:
         return reads, None
@@ -1605,6 +2322,22 @@ def _optimize_tape(
         i += 1
     ops = fused_ops
 
+    def _expand_reads(ids: list[int]) -> list[int]:
+        """Expand buffer ids through BUF_VIEW parents for liveness and reuse."""
+        out: list[int] = []
+        seen: set[int] = set()
+        stack = list(ids)
+        while stack:
+            bid = stack.pop()
+            if bid in seen:
+                continue
+            seen.add(bid)
+            out.append(bid)
+            parent = bufs[bid].parent
+            if parent >= 0:
+                stack.append(parent)
+        return out
+
     # Pass 3: Dead buffer-op elimination (e.g., dead gather+sub replaced by OP_SCATTER_ADD_2D_ARANGE).
     changed = True
     while changed:
@@ -1612,7 +2345,7 @@ def _optimize_tape(
         live_bufs: set[int] = set(output_buf_ids)
         for op in ops:
             reads, written = _op_reads_writes(op)
-            for b in reads:
+            for b in _expand_reads(reads):
                 if b != written:
                     live_bufs.add(b)
         kept: list[dict[str, Any]] = []
@@ -1629,7 +2362,7 @@ def _optimize_tape(
     last_use: dict[int, int] = {}
     for idx, op in enumerate(ops):
         reads, written = _op_reads_writes(op)
-        for b in reads:
+        for b in _expand_reads(reads):
             if b not in first_use:
                 first_use[b] = idx
             last_use[b] = idx
@@ -1670,6 +2403,11 @@ def _optimize_tape(
             _, written = _op_reads_writes(op)
             if written is not None and written in buf_remap:
                 op["out"] = buf_remap[written]
+        for b in bufs:
+            seen: set[int] = set()
+            while b.parent in buf_remap and b.parent not in seen:
+                seen.add(b.parent)
+                b.parent = buf_remap[b.parent]
 
     return ops
 
@@ -1692,6 +2430,17 @@ def _build_return_template(
     if isinstance(val, TracedArray):
         if val._transposed:
             raise _TraceAbort("returning transposed view unsupported in MVP")
+        if val._view:
+            # Materialize a fresh contiguous array so returning a slice never aliases an input buffer.
+            tracer = val._tracer
+            out_val = np.ascontiguousarray(val._val)
+            out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
+            tracer.emit({
+                "opcode": _replay.OP_COPY_STRIDED,
+                "in_bufs": (val._buf_id,),
+                "out": out_buf,
+            })
+            val = TracedArray(out_val, tracer, out_buf)
         output_bufs.add(val._buf_id)
         idx = len(rets)
         rets.append({"kind": _replay.RET_ARRAY, "slot": val._buf_id})
@@ -1700,10 +2449,37 @@ def _build_return_template(
         idx = len(rets)
         rets.append({"kind": _replay.RET_FLOAT, "slot": val._scalar_id})
         return idx, float(val)
+    if isinstance(val, _TracedMask):
+        tracer = val._tracer
+        out_val = val._val
+        out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
+        in_t = _dtype_to_typenum(np.dtype(np.float64))
+        loop_types = _resolve_ufunc_types(np.less_equal, (in_t, in_t))
+        loop_in0, loop_in1, loop_out = loop_types
+        tracer.emit({
+            "opcode": _replay.OP_UFUNC_BINARY_GEN,
+            "ufunc": np.less_equal,
+            "in_bufs": (val._cond_buf, -1),
+            "out": out_buf,
+            "c1v": float(val._threshold),
+            "c1_typenum": loop_in1,
+            "in_typenums": (loop_in0, loop_in1),
+            "out_typenum": loop_out,
+        })
+        return _build_return_template(TracedArray(out_val, tracer, out_buf), rets, output_bufs)
     if isinstance(val, _TracedScalar):
         idx = len(rets)
-        rets.append({"kind": _replay.RET_NP_FLOAT64, "slot": val._scalar_id})
-        return idx, np.float64(val._val)
+        typenum = _dtype_to_typenum(val._val.dtype)
+        rets.append({"kind": _replay.RET_NP_SCALAR, "slot": val._scalar_id, "typenum": typenum})
+        return idx, np.asarray(val._val)[()]
+    if isinstance(val, _TracedInt):
+        idx = len(rets)
+        rets.append({
+            "kind": _replay.RET_DYN_INT,
+            "slot": val._dyn_idx,
+            "typenum": _replay.NPY_INT64 if val._np_scalar else 0,
+        })
+        return idx, (np.int64(int(val)) if val._np_scalar else int(val))
     if isinstance(val, tuple):
         children = []
         unwrapped = []
@@ -1752,13 +2528,13 @@ def _unwrap_value(val: Any) -> Any:
     if isinstance(val, _TracedFloat):
         return float(val)
     if isinstance(val, _TracedScalar):
-        return np.float64(val._val)
+        return np.asarray(val._val)[()]
     if isinstance(val, _TracedArange):
         return val._val
     if isinstance(val, _TracedMask):
         return val._val
     if isinstance(val, _TracedInt):
-        return int(val)
+        return np.int64(int(val)) if val._np_scalar else int(val)
     if isinstance(val, tuple):
         return tuple(_unwrap_value(v) for v in val)
     if isinstance(val, list):
@@ -1934,7 +2710,8 @@ def _trace_and_compile(
                 global_guards.append((name, val))
                 saved_globals[name] = val
                 f_globals[name] = proxy_np
-            elif type(val) is np.ndarray and val.size <= MAX_TAPE_ELEMS and val.dtype in (np.float64, np.int64):
+            elif type(val) is np.ndarray and val.size <= MAX_TAPE_ELEMS and val.dtype in (
+                    np.float64, np.int64, np.float32, np.complex128, np.bool_):
                 global_array_names.add(name)
                 bid = tracer.new_buf(_replay.BUF_INPUT, val)
                 tracer.inputs.append({
@@ -2007,14 +2784,28 @@ def _trace_and_compile(
             used_bufs.update(reads)
             if written is not None:
                 used_bufs.add(written)
+        # A view keeps its parent alive and referenced by the tape.
+        work = list(used_bufs)
+        while work:
+            bid = work.pop()
+            b = tracer.bufs[bid]
+            if b.parent >= 0 and b.parent not in used_bufs:
+                used_bufs.add(b.parent)
+                work.append(b.parent)
 
         buf_specs = []
         for bid, b in enumerate(tracer.bufs):
-            kind = b.kind if bid in used_bufs else _replay.BUF_INPUT
+            if bid in used_bufs:
+                kind = b.kind
+            else:
+                kind = _replay.BUF_INPUT
             buf_specs.append({
                 "kind": kind,
                 "typenum": b.typenum,
                 "shape": b.shape,
+                "strides": b.strides,
+                "parent": b.parent,
+                "offset": b.offset,
             })
 
         spec = {
@@ -2031,6 +2822,7 @@ def _trace_and_compile(
             "ret_root": ret_root,
         }
         if not _replay.register_tape(code, spec):
+            log.debug("replay register_tape rejected tape for %s", code.co_qualname)
             _replay.reject_code(code, False)
     except _TraceAbort as exc:
         log.debug("replay compile aborted for %s: %s", code.co_qualname, exc)

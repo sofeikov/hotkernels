@@ -239,12 +239,65 @@ On CPython 3.13 `perceptron` drops from 37.23 ms under `install()` to **27.65 ms
 11. **Benchmark harnesses must bind one lazy stand-in.** `get_lazy()` returns a new `LazyNumPy` object on every call. A benchmark that calls `get_lazy()` inside each timed run changes the program's global `np` every round, invalidating each tape's globals guard; `MAX_TAPES = 4` then fills with dead specializations and later runs miss every batch. `replay_time` reuses one `get_lazy()` per program, matching `np = get_lazy()` in user code; on CPython 3.13 that restores 940 hits and the 1.30x speedup on `perceptron`.
 12. **The permanent-ineligibility path filter must not match the checkout root.** `code_is_permanently_ineligible` skipped any source filename containing `/hotkernels/`. In CI the checkout lives under `/home/runner/work/hotkernels/hotkernels/` and `/Users/runner/.../hotkernels/hotkernels/`, so every test function and corpus program was rejected before entering the hook: all counters stayed at zero while the same tests passed in a worktree whose path did not contain `hotkernels`. Narrowing the package check to `/hotkernels/src/` excludes the package's own modules without rejecting user and test code under a checkout directory of that name; `test_checkout_path_named_hotkernels_still_replays` covers it explicitly.
 
+## Broader dtype and op coverage (issue 529)
+
+The first prototype traced only `float64`/`int64` contiguous buffers and a small op set tailored to `perceptron` and `char_rnn`, so 26 of the 28 corpus programs recorded zero replay hits. The next increment extends the tape model to `float32`, `complex128` and `bool`, strided views, general broadcasting and axis reductions, with the goal of capturing small/medium-array programs such as `attention` (`float32`) and `make_decision` (`complex128`) while leaving non-hitting programs at ~1.00x and cold-path rejection near the current ~6–10 ns.
+
+### Typed buffer and scalar ABI
+
+- **Buffers are typed byte storage.** `BufSpec` records the NumPy typenum, shape, byte strides and an optional `BUF_VIEW` parent/offset. Scratch and output buffers remain contiguous 64-byte-aligned allocations sized in bytes from the typenum itemsize (`float64`/`int64` 8, `float32` 4, `bool` 1, `complex128` 16). A view is a `BUF_VIEW` slot pointing at `parent_ptr + offset` with its own shape/strides; resolving view pointers after input guards and scratch allocation is O(number of buffers) and needs no per-op fixup.
+- **Scalar slots and constants are typed.** `ScalarVal` carries a typenum plus a 16-byte payload; `TapeOp.c0v/c1v` are typed constants (the old double `c0/c1` stay for the existing float64 fast paths). `float64` slots keep their existing layout and fast paths; `float32`, `complex128`, `int64` (including `argmin` indices) and `bool` use the same typed slot helpers, and scalar ufunc operations run NumPy's selected loop on scalar-sized buffers. Scalar return nodes carry their NumPy typenum so `np.float32`, `np.complex128`, `np.int64` and `np.bool_` values come back with the exact type and bits of the traced call.
+- **Guards stay dtype- and stride-exact.** Array inputs/global arrays/dict leaves continue to verify `PyArray_CheckExact`, typenum, rank, dims and strides; mixed dtype guards fall back cleanly. Integer index slots written by reductions (`argmin`/`argmax`) share `dyn_ints[]` with input list slots and keep per-operation bounds checks, so no untrusted index can read or write outside a buffer.
+
+### Views, broadcasting and reductions
+
+- **Static slices, transpose/swapaxes and reshape views** produce `BUF_VIEW` descriptors (offset + strides), including a strided copy op when NumPy's `reshape` would copy. Views are read-only in this increment: in-place writes to a non-contiguous or offset view abort tracing to preserve input immutability and exact aliasing semantics.
+- **General strided ufunc execution** calls NumPy's own typed `PyUFuncGenericFunction` loop selected by the exact input/output typenums, resolving promotions with `ufunc.resolve_dtypes` and casting operands into scratch buffers when a mixed-type loop requires it. Operands are described by their broadcast byte strides; contiguous cases make one loop call, while broadcast/3D/view cases iterate the outer output dimensions and call the same inner loop on each innermost row. This preserves NumPy's float32/complex128 rounding and NaN/signed-zero semantics without hand-written special cases.
+- **Typed matmul** selects the matmul gufunc loop for the operand dtypes and handles both 2D and batched 3D operands over arbitrary view strides (looping over the batch dimensions and invoking NumPy's existing matrix-multiply core).
+- **Last-axis reductions** (`sum`, `mean`, `max`, `min`, `var`, `argmin`/`argmax`) operate over contiguous or strided view rows for `float32`/`float64` (and `argmin`/`argmax` on float dtypes), matching NumPy's pairwise-sum accumulation order, pairwise squared-deviation variance, NaN propagation and signed-zero rules. `keepdims` only changes the output shape; scratch outputs are materialized C-contiguous so a reduction over a swapped view cannot inherit a non-standard output layout. Scalar reductions write a typed scalar slot and return a typed NumPy scalar.
+- **Constant arrays** (`np.tri`, extended `np.zeros`/`zeros_like` dtypes) are materialized once into scratch by a byte-copy op, so values that depend only on guarded shape/dtype do not turn into per-call Python work. `np.power`/integer exponents needed by elementwise expressions use the selected ufunc loop rather than hand-coded exponentiation.
+- **Eligibility filter.** The permanent-ineligibility filter excluded every source file under `/prototypes/lazy/`, which also excluded the corpus's own user-level programs such as `attention.py`. The filter now excludes the layer internals but allows `/prototypes/lazy/programs/`, matching how tests and `delivery/` programs were already treated.
+
+### Corpus findings and limits
+
+- `attention` at the small size uses `float32` arrays and now hits replay for its transformer block (`block` is traced with its helpers inlined). At the large size its input exceeds the bare-array threshold and stays lazy before replay sees an `ndarray`, so it remains at 1.00x of `lazy+fuse` with no hits.
+- `make_decision` at the small size reaches replay and records complex128 hits once `MAX_TAPE_OPS` is raised from 4,096 to 65,536: its `for i in range(L)` loop unrolls 8,192 rows into ~49k straight-line ops, compiled once (~0.7 s warm-up) and then replayed 4x faster than `lazy+fuse`. At the large size its input stays lazy and its 81,920-row loop would exceed the unroll budget; the straight-line tape VM still does not lift loops, so that size remains at 1.00x with no hits.
+- `MAX_TAPE_ELEMS = 65_536` is unchanged; the small corpus targets fit within it, and all remaining non-hitting small programs stay within run-to-run noise of `lazy+fuse`.
+
+### Verification results
+
+`tests/test_lazy_replay_pep523.py` adds bit-exact tests for `float32`, `complex128` and `bool`, strided views, general broadcasts, 3D matmul, last-axis `sum`/`mean`/`max`/`min`/`var`/`argmin`/`argmax`, NaN/Inf/signed-zero/denormal edge values, dtype-mismatch fallbacks, float32/complex FP-exception transactional fallback, view-returning functions, and the small `attention` and `make_decision` corpus programs. The suite passes on CPython 3.12–3.14.
+
+Native ARM64 measurements (Apple M1 Pro, macOS 27.2.1, CPython 3.13.12, NumPy 2.5.5; quickest of 7 rounds at `--size small`; bit-exact verified against plain NumPy):
+
+| Program | NumPy ms | `install()` ms | `lazy+fuse` ms | `replay` ms | vs `install()` | vs NumPy | vs `lazy+fuse` | Hits |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `attention` | 1.23 | 1.26 | 1.19 | **0.89** | 1.41x | 1.38x | **1.33x** | 70 |
+| `perceptron` | 4.37 | 3.21 | 3.70 | **2.89** | 1.11x | 1.51x | **1.28x** | 140 |
+| `make_decision` | 14.61 | 8.72 | 9.00 | **2.29** | 3.81x | 6.38x | **3.93x** | 7 |
+
+Native x86-64 measurements (Intel Core i5-14600KF, Linux x86-64, CPython 3.14.10, NumPy 2.5.5; quickest of 7 rounds at `--size small`):
+
+| Program | NumPy ms | `install()` ms | `lazy+fuse` ms | `replay` ms | vs `install()` | vs NumPy | vs `lazy+fuse` | Hits |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `attention` | 1.27 | 1.26 | 1.25 | **0.81** | 1.57x | 1.57x | **1.55x** | 70 |
+| `perceptron` | 5.65 | 4.97 | 4.90 | **4.00** | 1.24x | 1.41x | **1.22x** | 140 |
+| `make_decision` | 11.63 | 6.96 | 7.23 | **1.45** | 4.79x | 8.01x | **4.98x** | 7 |
+
+The remaining non-hitting small programs remained within `0.93x–1.06x` of `lazy+fuse` on ARM64 and `0.96x–1.08x` on x86-64 (the 0.25 ms `black_scholes` case was 1.00x/1.03x over 7 rounds). At large size, `perceptron` and `char_rnn` retained **1.36x/1.28x** (ARM64) and **1.29x/1.13x** (x86-64) over `lazy+fuse`, while `attention` and `make_decision` recorded 0 hits and stayed at 1.00x. Cold-path overhead for rejected non-NumPy calls was unchanged from the branch baseline on the same benchmark loop: **+16.4 ns vs +16.7 ns** on ARM64, and **+12.3 ns** on x86-64.
+
+13. **Ufunc loop types must be resolved, not guessed.** Mixed `float32`/`float64` operands and strong NumPy scalar promotions (e.g. `attention`'s `float32` scores divided by `np.sqrt(width)`, a `float64` scalar) need a `double` loop: passing the `float32` buffer directly to that loop reads wrong bytes. `ufunc.resolve_dtypes` selects the exact loop input/output typenums and the tracer emits `OP_CAST_GEN` scratch casts when an operand's storage type differs from the loop input type.
+14. **Reductions over swapped views can return non-standard output strides.** `np.max(w, axis=-1, keepdims=True)` on a `(4, 12, 4)` swapped view returns shape `(4, 12, 1)` with strides `(4, 16, 4)` on NumPy 2.5, not C-order. The tape scratch must normalize reduction outputs to C-contiguous storage before the next strided op reads them; otherwise the write order and the consumer's stride view disagree.
+15. **View buffers need parent expansion in liveness.** A read through a `BUF_VIEW` must count as a read of its ancestor buffer in DCE and scratch-reuse tracking. Without this, `attention(...).swapaxes(0, 1).reshape(tokens, width)` copied from a view whose parent scratch had been eliminated as dead, producing garbage outputs despite every individual op passing its own test.
+16. **Scalar slots must be typed for ufunc loops.** Reusing the double-only scalar slots for `float32`/`complex128` scalars misread the union payload and returned the wrong bits/types from `x.sum()`/`x.mean()`/`x.imag`-style scalar paths. `OP_UFUNC_SCALAR_GEN` runs the resolved ufunc loop on scalar-sized buffers, and `RET_FLOAT` converts through the scalar's typenum rather than assuming `double`.
+17. **NumPy's `var` uses a pairwise sum of squared deviations; sequential accumulation is off by an ulp.** `np.var` on the second (float64) layer norm of `attention` differed by one ulp (4.4e-16) when accumulated sequentially; a pairwise helper matching NumPy's `pairwise_sum` recursion restores bit-exactness for both `float32` and `float64`.
+18. **Class and module body code objects need an explicit filter.** After allowing `/prototypes/lazy/programs/`, CPython 3.13's frame hook encountered `_Input`'s class-body frame (co_flags 0) in the small `char_rnn` harness; the trace callback's permanent-reject path returned a result without executing the class body, leaving a class with no `read` method. Permanent ineligibility now requires `CO_OPTIMIZED`, and nested generator-expression/local-cell stores are checked recursively rather than rejected wholesale.
+
 ## Recommendation and next steps
 
 The prototype demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on Apple M1 Pro (CPython 3.12), and **1.30x–1.35x** over `install()` (**1.49x–1.60x** over NumPy) on Linux x86-64 (CPython 3.13), on both `perceptron` and `char_rnn`, 100% bit-exact. The frame-access code is isolated behind the per-version shim in section 2, which covers CPython 3.12, 3.13 and 3.14 GIL builds.
 
 Next steps:
-- **Broader dtype & op coverage:** add `float32` (`attention`) and `complex128` (`make_decision`), plus general slice/reduction shapes so more small-array workloads hit replay automatically.
 - **Direct CBLAS / micro-GEMV for small `N == 1` matmuls:** `char_rnn`'s 3,750 `(100, 100) @ (100, 1)` calls still go through NumPy's `matmul` gufunc loop; evaluating whether direct `cblas_dgemv` or small-matrix kernels stay bit-exact could unlock further headroom.
 
 ## References

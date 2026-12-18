@@ -32,6 +32,10 @@ def _assert_bit_exact(actual: object, expected: object) -> None:
         assert np.array_equal(actual, expected, equal_nan=True)
         if expected.dtype == np.float64:
             assert np.array_equal(actual.view(np.uint64), expected.view(np.uint64))
+        elif expected.dtype == np.float32:
+            assert np.array_equal(actual.view(np.uint32), expected.view(np.uint32))
+        elif expected.dtype == np.complex128:
+            assert np.array_equal(actual.view(np.uint64), expected.view(np.uint64))
     elif isinstance(expected, (tuple, list)):
         assert type(actual) is type(expected)
         assert len(actual) == len(expected)
@@ -628,3 +632,220 @@ def test_perceptron_and_char_rnn_bit_exact() -> None:
         _assert_bit_exact(got, ref)
         assert st["hits"] > 0, f"{name} had zero replay hits: {st}"
         assert st["tapes_compiled"] > 0
+
+
+def test_float32_views_broadcast_and_reductions_bit_exact() -> None:
+    """float32 slices, swapaxes/reshape, tri constants, broadcasts and last-axis reductions replay exactly."""
+    rng = np.random.default_rng(11)
+    x = rng.standard_normal((12, 24)).astype(np.float32)
+    y = rng.standard_normal(16).astype(np.float32)
+
+    def f(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        z = x[:, :16] - y
+        w = z.reshape(12, 4, 4).swapaxes(0, 1)
+        m = np.max(w, axis=-1, keepdims=True)
+        e = np.exp(w - m)
+        p = e / np.sum(e, axis=-1, keepdims=True)
+        mask = (1 - np.tri(12, dtype=x.dtype)) * -1e10
+        s = p.sum(axis=-1, keepdims=True) + np.mean(z, axis=-1, keepdims=True)
+        return s, p, np.var(w, axis=-1, keepdims=True), mask[:4, :4] + 0.5
+
+    ref = f(x, y)
+    replay.enable()
+    for _ in range(4):
+        got = f(x, y)
+        _assert_bit_exact(got, ref)
+    st = replay.stats()
+    assert st["tapes_compiled"] >= 1
+    assert st["hits"] >= 2
+
+
+def test_complex128_dynamic_symbol_lookup_bit_exact() -> None:
+    """complex128 views, abs/square, argmin and dynamic symbol indexing/scatter replay bit-for-bit."""
+    rng = np.random.default_rng(12)
+    samples = rng.standard_normal((24, 16)) + 1j * rng.standard_normal((24, 16))
+    symbols = rng.standard_normal(16) + 1j * rng.standard_normal(16)
+
+    def choose(e: np.ndarray, syms: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        length = e.shape[0]
+        out = np.zeros(length, dtype=e.dtype)
+        for i in range(length):
+            im = np.argmin(abs(e[i] - syms) ** 2)
+            out[i] = syms[im]
+        return out, np.copy(out[::-1])
+
+    ref = choose(samples, symbols)
+    replay.enable()
+    for _ in range(4):
+        got = choose(samples, symbols)
+        _assert_bit_exact(got, ref)
+    st = replay.stats()
+    assert st["tapes_compiled"] >= 1
+    assert st["hits"] >= 2
+
+
+def test_bool_comparisons_and_typed_scalar_reductions() -> None:
+    """Comparisons return bool arrays and float32/float64 scalar reductions keep NumPy scalar types."""
+    rng = np.random.default_rng(13)
+    x32 = rng.standard_normal((5, 7)).astype(np.float32)
+    x64 = rng.standard_normal((5, 7))
+    flags = rng.integers(0, 2, size=(5, 7)).astype(np.bool_)
+
+    def cmp_f32(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return x > 0.0, x <= 1.0, np.abs(x) > 0.5
+
+    def bool_eq(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return a == b
+
+    def scalars(x: np.ndarray) -> tuple[object, object, object, object, object, object]:
+        return x.sum(), x.mean(), x.max(), x.min(), x.var(), x.argmin()
+
+    for fn, args in ((cmp_f32, (x32,)), (bool_eq, (flags, flags[::-1])), (scalars, (x32,)), (scalars, (x64,))):
+        ref = fn(*args)
+        replay.clear()
+        replay.enable()
+        try:
+            for _ in range(4):
+                got = fn(*args)
+                _assert_bit_exact(got, ref)
+            assert replay.stats()["tapes_compiled"] >= 1
+        finally:
+            replay.disable()
+
+
+def test_signed_zero_nan_and_inf_reductions_bit_exact() -> None:
+    """float32/float64 sum/mean/max/min/var/argmin edge cases match NumPy bits and warnings."""
+    edges = np.array([np.nan, np.inf, -np.inf, 0.0, -0.0, 5e-324, 1.5, -2.5], dtype=np.float64)
+    rng = np.random.default_rng(14)
+    base64 = np.concatenate([edges, rng.standard_normal(124)]).reshape(4, -1)
+    base32 = base64.astype(np.float32)
+
+    def reduce_edges(a: np.ndarray) -> tuple[object, ...]:
+        return (
+            np.sum(a, axis=-1, keepdims=True),
+            np.mean(a, axis=-1, keepdims=True),
+            np.max(a, axis=-1, keepdims=True),
+            np.min(a, axis=-1, keepdims=True),
+            np.var(a, axis=-1, keepdims=True),
+            np.argmin(a[0]),
+            np.argmax(a[0]),
+        )
+
+    for arr in (base32, base64):
+        with warnings.catch_warnings(), np.errstate(all="ignore"):
+            warnings.simplefilter("ignore")
+            ref = reduce_edges(arr)
+        replay.clear()
+        replay.enable()
+        try:
+            with warnings.catch_warnings(), np.errstate(all="ignore"):
+                warnings.simplefilter("ignore")
+                for _ in range(3):
+                    got = reduce_edges(arr)
+                _assert_bit_exact(got, ref)
+            assert replay.stats()["hits"] >= 1
+        finally:
+            replay.disable()
+
+
+def test_float32_and_complex_fp_exception_transactional_fallback() -> None:
+    """Active errstate FP flags on float32 exp and complex divide fall back transactionally like NumPy."""
+    x32 = np.array([100.0, -100.0, 0.0], dtype=np.float32)
+    c1 = np.array([1.0 + 0.0j, 2.0 + 0.0j], dtype=np.complex128)
+    c2 = np.array([1.0 + 0.0j, 0.0 + 0.0j], dtype=np.complex128)
+
+    def e32(x: np.ndarray) -> np.ndarray:
+        return np.exp(x) + 1.0
+
+    def cdiv(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return a / b
+
+    for fn, args, setting in ((e32, (x32,), "over"), (cdiv, (c1, c2), "divide")):
+        with warnings.catch_warnings(record=True) as expected_warnings, np.errstate(all="warn"):
+            warnings.simplefilter("always")
+            ref = fn(*args)
+        replay.clear()
+        replay.enable()
+        try:
+            with warnings.catch_warnings(record=True) as got_warnings, np.errstate(all="warn"):
+                warnings.simplefilter("always")
+                for _ in range(4):
+                    got = fn(*args)
+                _assert_bit_exact(got, ref)
+            expected_pairs = [(w.category, str(w.message)) for w in expected_warnings]
+            got_pairs = [(w.category, str(w.message)) for w in got_warnings]
+            assert len(got_pairs) == len(expected_pairs) * 4
+            assert got_pairs == expected_pairs * 4
+            assert replay.stats()["fp_fallbacks"] >= 1
+            with np.errstate(**{setting: "raise"}), pytest.raises(FloatingPointError) as theirs:
+                fn(*args)
+            with np.errstate(**{setting: "raise"}), pytest.raises(FloatingPointError) as ours:
+                fn(*args)
+            assert str(ours.value) == str(theirs.value)
+        finally:
+            replay.disable()
+
+
+def test_float32_specialization_and_view_return() -> None:
+    """Changing float32 shape specializes a tape, dtype mismatch falls back, and returned slices copy correctly."""
+    rng = np.random.default_rng(15)
+    a = rng.standard_normal((4, 5)).astype(np.float32)
+    b = rng.standard_normal((4, 6)).astype(np.float32)
+    c = rng.standard_normal((4, 5))
+
+    def f(x: np.ndarray) -> np.ndarray:
+        return x[1:, 1:] * 2.0
+
+    refs = [f(a), f(b), f(c)]
+    replay.enable()
+    try:
+        for arr, ref in zip((a, b, c), refs):
+            for _ in range(3):
+                _assert_bit_exact(f(arr), ref)
+        st = replay.stats()
+        assert st["tapes_compiled"] >= 2
+        assert st["hits"] >= 4
+    finally:
+        replay.disable()
+
+
+def test_attention_and_make_decision_corpus_small_bit_exact() -> None:
+    """Small `attention` (float32) and `make_decision` (complex128) corpus programs hit replay bit-exactly."""
+    from prototypes.lazy.programs import corpus
+
+    for name, runs in (("attention", 1), ("make_decision", 3)):
+        prog = corpus.by_name([name])[0]
+        inp = prog.make("small")
+        ref = prog.run(np, inp)
+        replay.clear()
+        replay.enable()
+        try:
+            for _ in range(runs):
+                got = prog.run(np, inp)
+            st = replay.stats()
+        finally:
+            replay.disable()
+        _assert_bit_exact(got, ref)
+        assert st["hits"] > 0, f"{name} had zero replay hits: {st}"
+        assert st["tapes_compiled"] > 0
+
+
+def test_noncontiguous_input_all_element_reduction() -> None:
+    """All-element reductions on non-contiguous input views fall back or handle strides bit-exactly."""
+    view = np.arange(20, dtype=np.float64)[::2]
+
+    def sum_all(x: np.ndarray) -> np.float64:
+        return x.sum()
+
+    def mean_all(x: np.ndarray) -> np.float64:
+        return x.mean()
+
+    for fn in (sum_all, mean_all):
+        ref = fn(view)
+        replay.clear()
+        replay.enable(warmup=1)
+        try:
+            for _ in range(3):
+                _assert_bit_exact(fn(view), ref)
+        finally:
+            replay.disable()
