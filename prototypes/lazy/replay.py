@@ -15,12 +15,14 @@ See `docs/lazy-pep523-replay-design.md` and issues #511, #528.
 from __future__ import annotations
 
 import logging
+import sys
 import types
 from typing import Any
 
 import numpy as np
 
 from . import array as lazy_array
+from . import graph as lazy_graph
 from .namespace import LazyNumPy
 from .replay_array import (
     TracedArray,
@@ -36,6 +38,7 @@ from .replay_ir import (
     MAX_TAPE_BASE_ELEMS,
     MAX_TAPE_ELEMS,
     MAX_TAPE_OPS,
+    MAX_TAPE_SCRATCH_BYTES,
     SUPPORTED_DTYPES,
     _LOOP_CLASSES,
     _LOOP_CLASSIFICATIONS,
@@ -53,10 +56,21 @@ from .replay_ir import (
     _resolve_ufunc_types,
     _typenum_to_dtype,
 )
-from .replay_opt import _optimize_tape
+from .replay_opt import _optimize_tape, _plan_scratch_arena
 from .replay_tracer import _TracedArange, _TracedInt, _TracedRange, _Tracer
 
 log = logging.getLogger(__name__)
+
+
+def _calibrate_unshared_slot_refcount() -> int:
+    """Measure `sys.getrefcount` for an object held by one slot and one local variable."""
+    owner = [object()]
+    local = owner[0]
+    return sys.getrefcount(local)
+
+
+# Expected refcount of an unshared `_Cell` or `Node` when bound to a single local.
+_UNSHARED_SLOT_RC = _calibrate_unshared_slot_refcount()
 
 def _build_return_template(
     val: Any,
@@ -110,14 +124,12 @@ def _build_return_template(
             rets.append({"kind": _replay.RET_VIEW, "slot": val._buf_id, "base_slot": root_bid})
             return idx, real_view
         elif tracer.bufs[val._buf_id].kind == _replay.BUF_INPUT:
-            if tracer.root_buf(val._buf_id) in tracer.lazy_inputs:
-                raise _TraceAbort("returning lazy input array unsupported")
-            origin = tracer.bufs[val._buf_id].origin
-            if origin is None:
+            origin_obj = tracer.bufs[val._buf_id].origin_obj
+            if origin_obj is None:
                 raise _TraceAbort("returning input buffer without origin unsupported")
             idx = len(rets)
             rets.append({"kind": _replay.RET_INPUT_ARRAY, "slot": val._buf_id})
-            return idx, origin
+            return idx, origin_obj
         output_bufs.add(val._buf_id)
         idx = len(rets)
         rets.append({"kind": _replay.RET_ARRAY, "slot": val._buf_id})
@@ -199,10 +211,10 @@ def _unwrap_value(val: Any, tracer: _Tracer | None = None) -> Any:
                 val = val._as_view()
             root_bid = tracer.root_buf(val._buf_id)
             if tracer.bufs[root_bid].kind == _replay.BUF_INPUT:
-                origin = tracer.bufs[root_bid].origin
-                if origin is not None:
+                origin_obj = tracer.bufs[root_bid].origin_obj
+                if origin_obj is not None and not isinstance(origin_obj, lazy_array.LazyArray):
                     if not val._view:
-                        return origin
+                        return origin_obj
                     cur = val._buf_id
                     total_off = 0
                     has_dyn = False
@@ -215,12 +227,14 @@ def _unwrap_value(val: Any, tracer: _Tracer | None = None) -> Any:
                         cur = b.parent
                     if not has_dyn:
                         return _replay.make_view(
-                            origin,
+                            origin_obj,
                             tuple(int(d) for d in val._val.shape),
                             tuple(int(s) for s in val._val.strides),
                             int(total_off),
                             _dtype_to_typenum(val._val.dtype),
                         )
+                elif origin_obj is not None and not val._view:
+                    return origin_obj
         return val._val
     if isinstance(val, _TracedFloat):
         return float(val)
@@ -247,26 +261,78 @@ def _replay_input_array(arg: Any) -> Any:
     """Return the concrete ndarray behind a replay input argument, without computing pending work.
 
     Args:
-        arg: An exact ndarray, or a LazyArray leaf whose value is already an ndarray.
+        arg: An exact ndarray, or a non-strict, non-view LazyArray leaf whose value is already an ndarray.
 
     Returns:
-        The underlying ndarray, or None when the lazy array is pending or not an array leaf.
+        The underlying ndarray, or None when the lazy array is pending, strict, a view, or not an array leaf.
     """
     if type(arg) is np.ndarray:
         return arg
     if not isinstance(arg, lazy_array.LazyArray):
         return None
+    if getattr(arg, "_steps", ()) != ():
+        return None
     held = getattr(arg, "_held", None)
     if type(held) is lazy_array._Cell:
         node = held.node
-        if node.operation is None and node.failure is None:
+        if node.operation is None and node.failure is None and not node.strict:
             value = node.value
             if type(value) is np.ndarray:
                 return value
         return None
     if type(held) is np.ndarray:
+        seen = getattr(arg, "_seen", None)
+        if seen is not None and isinstance(seen, tuple) and len(seen) >= 2 and seen[1]:
+            return None
         return held
     return None
+
+
+def _lazy_input_is_mutable(arg: lazy_array.LazyArray, concrete: np.ndarray) -> bool:
+    """Return True when a concrete `LazyArray` leaf can be safely mutated in place.
+
+    Args:
+        arg: The `LazyArray` input object.
+        concrete: Concrete `ndarray` extracted from `arg`.
+
+    Returns:
+        True when `arg` has no views, no observer, a writable buffer, and no
+        other references to its `_Cell` or leaf `Node`.
+    """
+    if lazy_graph.observer is not None or not concrete.flags.writeable:
+        return False
+    if getattr(arg, "_steps", ()) != ():
+        return False
+    held = getattr(arg, "_held", None)
+    if type(held) is lazy_array._Cell:
+        if held.doubted or held.doubtful is not None:
+            return False
+        node = held.node
+        if node.strict or node.operation is not None or node.failure is not None:
+            return False
+        # Unshared check: `held` / `node` has no extra references beyond its single owner slot.
+        if sys.getrefcount(held) != _UNSHARED_SLOT_RC or sys.getrefcount(node) != _UNSHARED_SLOT_RC:
+            return False
+        return True
+    if type(held) is np.ndarray:
+        seen = getattr(arg, "_seen", None)
+        return seen is None or not (isinstance(seen, tuple) and len(seen) >= 2 and seen[1])
+    return False
+
+
+def _is_replay_dict(arg: Any) -> bool:
+    """Return True when `arg` is a plain `dict` mapping `str` keys to `ndarray` or concrete `LazyArray` leaves."""
+    if type(arg) is not dict:
+        return False
+    for k, v in arg.items():
+        if not isinstance(k, str):
+            return False
+        if type(v) is np.ndarray:
+            continue
+        if isinstance(v, lazy_array.LazyArray) and _replay_input_array(v) is not None:
+            continue
+        return False
+    return True
 
 
 def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[Any]:
@@ -307,8 +373,10 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[
             concrete = _replay_input_array(arg)
             if concrete is None:
                 raise _TraceAbort("pending lazy array argument unsupported")
-            bid, shadow = tracer.new_input(concrete)
+            bid, shadow = tracer.new_input(concrete, origin_obj=arg)
             tracer.lazy_inputs.add(bid)
+            if _lazy_input_is_mutable(arg, concrete):
+                tracer.mutable_lazy_inputs.add(bid)
             tracer.inputs.append({
                 "kind": _replay.IN_LAZY_ARRAY,
                 "arg_idx": arg_idx,
@@ -321,9 +389,10 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[
                 "cached_arr": None,
                 "lazy_array_type": lazy_array.LazyArray,
                 "lazy_cell_type": lazy_array._Cell,
+                "lazy_graph_mod": lazy_graph,
             })
             wrapped.append(TracedArray(shadow, tracer, bid))
-        elif type(arg) is dict and all(isinstance(k, str) and type(v) is np.ndarray for k, v in arg.items()):
+        elif _is_replay_dict(arg):
             fast_idx = len(tracer.inputs)
             tracer.inputs.append({
                 "kind": _replay.IN_DICT_FAST,
@@ -332,18 +401,41 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[
             })
             w_dict = {}
             for k, v in arg.items():
-                bid, shadow = tracer.new_input(v)
-                tracer.inputs.append({
-                    "kind": _replay.IN_DICT_ARRAY,
-                    "arg_idx": arg_idx,
-                    "buf_id": bid,
-                    "typenum": _dtype_to_typenum(v.dtype),
-                    "shape": tuple(int(d) for d in v.shape),
-                    "strides": tuple(int(s) for s in v.strides),
-                    "key": k,
-                    "dict_fast_idx": fast_idx,
-                    "cached_arr": v,
-                })
+                if type(v) is np.ndarray:
+                    bid, shadow = tracer.new_input(v)
+                    tracer.inputs.append({
+                        "kind": _replay.IN_DICT_ARRAY,
+                        "arg_idx": arg_idx,
+                        "buf_id": bid,
+                        "typenum": _dtype_to_typenum(v.dtype),
+                        "shape": tuple(int(d) for d in v.shape),
+                        "strides": tuple(int(s) for s in v.strides),
+                        "key": k,
+                        "dict_fast_idx": fast_idx,
+                        "cached_arr": v,
+                    })
+                else:
+                    concrete = _replay_input_array(v)
+                    assert concrete is not None
+                    bid, shadow = tracer.new_input(concrete, origin_obj=v)
+                    tracer.lazy_inputs.add(bid)
+                    if _lazy_input_is_mutable(v, concrete):
+                        tracer.mutable_lazy_inputs.add(bid)
+                    tracer.inputs.append({
+                        "kind": _replay.IN_DICT_LAZY_ARRAY,
+                        "arg_idx": arg_idx,
+                        "buf_id": bid,
+                        "typenum": _dtype_to_typenum(concrete.dtype),
+                        "shape": tuple(int(d) for d in concrete.shape),
+                        "strides": tuple(int(s) for s in concrete.strides),
+                        "key": k,
+                        "dict_fast_idx": fast_idx,
+                        "cached_arr": None,
+                        "cached_lazy_obj": v,
+                        "lazy_array_type": lazy_array.LazyArray,
+                        "lazy_cell_type": lazy_array._Cell,
+                        "lazy_graph_mod": lazy_graph,
+                    })
                 w_dict[k] = TracedArray(shadow, tracer, bid)
             wrapped.append(w_dict)
         elif type(arg) is list and len(arg) > 0 and all(type(x) is int for x in arg):
@@ -597,6 +689,34 @@ def _trace_and_compile_attempt(
                 })
                 saved_globals[name] = val
                 f_globals[name] = TracedArray(shadow, tracer, bid)
+            elif isinstance(val, lazy_array.LazyArray):
+                concrete = _replay_input_array(val)
+                if (concrete is not None and concrete.size <= MAX_TAPE_BASE_ELEMS
+                        and concrete.dtype in SUPPORTED_DTYPES):
+                    global_array_names.add(name)
+                    bid, shadow = tracer.new_input(concrete, origin_obj=val)
+                    tracer.lazy_inputs.add(bid)
+                    if _lazy_input_is_mutable(val, concrete):
+                        tracer.mutable_lazy_inputs.add(bid)
+                    tracer.inputs.append({
+                        "kind": _replay.IN_GLOBAL_LAZY_ARRAY,
+                        "arg_idx": -1,
+                        "buf_id": bid,
+                        "typenum": _dtype_to_typenum(concrete.dtype),
+                        "shape": tuple(int(d) for d in concrete.shape),
+                        "strides": tuple(int(s) for s in concrete.strides),
+                        "key": name,
+                        "dict_fast_idx": None,
+                        "cached_arr": None,
+                        "cached_lazy_obj": val,
+                        "lazy_array_type": lazy_array.LazyArray,
+                        "lazy_cell_type": lazy_array._Cell,
+                        "lazy_graph_mod": lazy_graph,
+                    })
+                    saved_globals[name] = val
+                    f_globals[name] = TracedArray(shadow, tracer, bid)
+                else:
+                    global_guards.append((name, val))
             else:
                 global_guards.append((name, val))
 
@@ -659,10 +779,10 @@ def _trace_and_compile_attempt(
 
     # Finalize return template & optimise tape BEFORE committing caller inputs, so if
     # post-trace checks abort we can still hand off cleanly to `_try_outer_loop`.
+    view_bufs: set[int] = set()
     try:
         rets: list[dict[str, Any]] = []
         output_bufs: set[int] = set()
-        view_bufs: set[int] = set()
         ret_root, real_result = _build_return_template(raw_result, rets, output_bufs, view_bufs)
         if not tracer.ops and not view_bufs:
             raise _TraceAbort("no NumPy ops recorded")
@@ -721,6 +841,12 @@ def _trace_and_compile_attempt(
                 used_bufs.add(b.parent)
                 work.append(b.parent)
 
+        scratch_offsets, arena_bytes = _plan_scratch_arena(
+            opt_ops, tracer.bufs, output_bufs, used_bufs,
+        )
+        if arena_bytes > MAX_TAPE_SCRATCH_BYTES:
+            raise _TraceAbort("tape scratch memory exceeds budget")
+
         buf_specs = []
         for bid, b in enumerate(tracer.bufs):
             if bid in used_bufs:
@@ -738,6 +864,7 @@ def _trace_and_compile_attempt(
                 "offset": b.offset,
                 "mutated": mutated,
                 "dyn_terms": b.dyn_terms,
+                "scratch_offset": scratch_offsets.get(bid, 0),
             })
 
         spec = {
@@ -748,6 +875,7 @@ def _trace_and_compile_attempt(
             "n_scalars": tracer.n_scalars,
             "n_dyn_ints": len(tracer.dyn_bounds),
             "bufs": buf_specs,
+            "scratch_arena_bytes": arena_bytes,
             "inputs": tracer.inputs,
             "ops": opt_ops,
             "rets": rets,
@@ -761,6 +889,9 @@ def _trace_and_compile_attempt(
         ok, outer_res = _try_outer_loop(func, args, f_globals, f_builtins)
         if ok:
             return outer_res
+        if (not tracer.ops and not view_bufs) or tracer.lazy_inputs:
+            _replay.reject_code(code, False)
+            return _replay.TRACE_ABORTED
         tracer.commit_inputs()
         _replay.reject_code(code, False)
         return _unwrap_value(raw_result, tracer)

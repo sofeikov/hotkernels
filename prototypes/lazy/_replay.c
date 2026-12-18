@@ -33,6 +33,14 @@ PyObject *replay_str_node = NULL;
 PyObject *replay_str_operation = NULL;
 PyObject *replay_str_failure = NULL;
 PyObject *replay_str_value = NULL;
+PyObject *replay_str__steps = NULL;
+PyObject *replay_str__seen = NULL;
+PyObject *replay_str_strict = NULL;
+PyObject *replay_str_doubted = NULL;
+PyObject *replay_str_doubtful = NULL;
+PyObject *replay_str_observer = NULL;
+size_t replay_total_scratch_bytes = 0;
+CodeEntry *replay_live_entries = NULL;
 
 #if REPLAY_SUPPORTED
 static _PyFrameEvalFunction prev_eval_frame = NULL;
@@ -79,6 +87,62 @@ is_lazy_array_object(PyObject *v)
     }
     const char *name = Py_TYPE(v)->tp_name;
     return strcmp(name, "LazyArray") == 0 || strcmp(name, "prototypes.lazy.LazyArray") == 0;
+}
+
+static int
+is_pending_lazy_array_c(PyObject *v)
+{
+    if (!is_lazy_array_object(v)) {
+        return 0;
+    }
+    PyObject *held = PyObject_GetAttr(v, replay_str__held);
+    if (held == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    if (PyArray_CheckExact(held)) {
+        Py_DECREF(held);
+        return 0;
+    }
+    PyObject *node = PyObject_GetAttr(held, replay_str_node);
+    Py_DECREF(held);
+    if (node == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    PyObject *op = PyObject_GetAttr(node, replay_str_operation);
+    Py_DECREF(node);
+    if (op == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    int pending = (op != Py_None);
+    Py_DECREF(op);
+    return pending;
+}
+
+static int
+frame_has_pending_lazy_arg(PyCodeObject *code, struct _PyInterpreterFrame *frame)
+{
+    for (int i = 0; i < code->co_argcount; i++) {
+        PyObject *v = frame_local_get(frame, i);
+        if (v == NULL) {
+            continue;
+        }
+        if (is_pending_lazy_array_c(v)) {
+            return 1;
+        }
+        if (PyDict_CheckExact(v) && PyDict_GET_SIZE(v) <= 64) {
+            Py_ssize_t pos = 0;
+            PyObject *dk, *dv;
+            while (PyDict_Next(v, &pos, &dk, &dv)) {
+                if (is_pending_lazy_array_c(dv)) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
 }
 
 static int
@@ -190,11 +254,10 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
             PyUnstable_Code_SetExtra((PyObject *)code, replay_code_extra_index, REJECTED_SENTINEL);
             return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
         }
-        entry = (CodeEntry *)calloc(1, sizeof(CodeEntry));
+        entry = replay_code_entry_alloc();
         if (entry == NULL) {
             return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
         }
-        entry->gen = replay_generation;
         if (PyUnstable_Code_SetExtra((PyObject *)code, replay_code_extra_index, entry) < 0) {
             PyErr_Clear();
             free(entry);
@@ -202,6 +265,13 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
         }
         if (!args_or_globals_suggest_numpy(code, frame, frame->f_globals)) {
             entry->rejected = 1;
+            return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
+        }
+        if (frame_has_pending_lazy_arg(code, frame)) {
+            entry->pending_skips++;
+            if (entry->pending_skips >= MAX_PENDING_SKIPS) {
+                entry->rejected = 1;
+            }
             return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
         }
         entry->calls = 1;
@@ -215,6 +285,7 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
         replay_code_entry_clear_tapes(entry);
         entry->gen = replay_generation;
         entry->calls = 0;
+        entry->pending_skips = 0;
         entry->rejected = 0;
         entry->trace_fails = 0;
     }
@@ -303,6 +374,15 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
     }
 
     /* Warmup counter: trigger trace once calls reaches replay_warmup_calls. */
+    if (frame_has_pending_lazy_arg(code, frame)) {
+        if (entry->pending_skips < MAX_PENDING_SKIPS) {
+            entry->pending_skips++;
+        }
+        if (entry->pending_skips >= MAX_PENDING_SKIPS) {
+            entry->rejected = 1;
+        }
+        return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
+    }
     entry->calls++;
     if (entry->calls == (uint32_t)replay_warmup_calls) {
         return invoke_trace_callback(tstate, frame, entry);
@@ -362,6 +442,14 @@ py_clear(PyObject *self, PyObject *Py_UNUSED(ignored))
 {
     (void)self;
     replay_generation++;
+    for (CodeEntry *e = replay_live_entries; e != NULL; e = e->next) {
+        replay_code_entry_clear_tapes(e);
+        e->gen = replay_generation;
+        e->calls = 0;
+        e->pending_skips = 0;
+        e->rejected = 0;
+        e->trace_fails = 0;
+    }
     memset(&replay_g_stats, 0, sizeof(replay_g_stats));
     replay_clear_err_cache();
     Py_RETURN_NONE;
@@ -402,13 +490,12 @@ py_register_outer_loop(PyObject *self, PyObject *args)
     }
     CodeEntry *entry = (extra == NULL || extra == REJECTED_SENTINEL) ? NULL : (CodeEntry *)extra;
     if (entry == NULL) {
-        entry = (CodeEntry *)calloc(1, sizeof(CodeEntry));
+        entry = replay_code_entry_alloc();
         if (entry == NULL) {
             return PyErr_NoMemory();
         }
-        entry->gen = replay_generation;
         if (PyUnstable_Code_SetExtra(code_obj, replay_code_extra_index, entry) < 0) {
-            free(entry);
+            replay_code_entry_free(entry);
             return NULL;
         }
     }
@@ -430,7 +517,7 @@ py_stats(PyObject *self, PyObject *Py_UNUSED(ignored))
 {
     (void)self;
     return Py_BuildValue(
-        "{s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K}",
+        "{s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K}",
         "hits", (unsigned long long)replay_g_stats.hits,
         "misses", (unsigned long long)replay_g_stats.misses,
         "traces", (unsigned long long)replay_g_stats.traces,
@@ -438,7 +525,8 @@ py_stats(PyObject *self, PyObject *Py_UNUSED(ignored))
         "fp_fallbacks", (unsigned long long)replay_g_stats.fp_fallbacks,
         "runtime_fallbacks", (unsigned long long)replay_g_stats.runtime_fallbacks,
         "tapes_compiled", (unsigned long long)replay_g_stats.tapes_compiled,
-        "tape_ops", (unsigned long long)replay_g_stats.tape_ops);
+        "tape_ops", (unsigned long long)replay_g_stats.tape_ops,
+        "scratch_bytes", (unsigned long long)replay_total_scratch_bytes);
 }
 
 static PyMethodDef replay_methods[] = {
@@ -494,8 +582,17 @@ PyInit__replay(void)
     replay_str_operation = PyUnicode_InternFromString("operation");
     replay_str_failure = PyUnicode_InternFromString("failure");
     replay_str_value = PyUnicode_InternFromString("value");
+    replay_str__steps = PyUnicode_InternFromString("_steps");
+    replay_str__seen = PyUnicode_InternFromString("_seen");
+    replay_str_strict = PyUnicode_InternFromString("strict");
+    replay_str_doubted = PyUnicode_InternFromString("doubted");
+    replay_str_doubtful = PyUnicode_InternFromString("doubtful");
+    replay_str_observer = PyUnicode_InternFromString("observer");
     if (replay_str__held == NULL || replay_str_node == NULL || replay_str_operation == NULL ||
-        replay_str_failure == NULL || replay_str_value == NULL) {
+        replay_str_failure == NULL || replay_str_value == NULL ||
+        replay_str__steps == NULL || replay_str__seen == NULL ||
+        replay_str_strict == NULL || replay_str_doubted == NULL ||
+        replay_str_doubtful == NULL || replay_str_observer == NULL) {
         return NULL;
     }
 
@@ -553,6 +650,10 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "IN_SCALAR_BOOL", IN_SCALAR_BOOL) < 0 ||
         PyModule_AddIntConstant(m, "IN_SCALAR_COMPLEX", IN_SCALAR_COMPLEX) < 0 ||
         PyModule_AddIntConstant(m, "IN_NP_SCALAR", IN_NP_SCALAR) < 0 ||
+        PyModule_AddIntConstant(m, "IN_DICT_LAZY_ARRAY", IN_DICT_LAZY_ARRAY) < 0 ||
+        PyModule_AddIntConstant(m, "IN_GLOBAL_LAZY_ARRAY", IN_GLOBAL_LAZY_ARRAY) < 0 ||
+        PyModule_AddIntConstant(m, "MAX_TAPE_SCRATCH_BYTES", (long)MAX_TAPE_SCRATCH_BYTES) < 0 ||
+        PyModule_AddIntConstant(m, "MAX_TOTAL_SCRATCH_BYTES", (long)MAX_TOTAL_SCRATCH_BYTES) < 0 ||
         PyModule_AddIntConstant(m, "OP_MATMUL", OP_MATMUL) < 0 ||
         PyModule_AddIntConstant(m, "OP_UFUNC_UNARY", OP_UFUNC_UNARY) < 0 ||
         PyModule_AddIntConstant(m, "OP_UFUNC_BINARY", OP_UFUNC_BINARY) < 0 ||
