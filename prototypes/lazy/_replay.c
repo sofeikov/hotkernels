@@ -675,6 +675,7 @@ static struct {
     uint64_t fp_fallbacks;
     uint64_t runtime_fallbacks;
     uint64_t tapes_compiled;
+    uint64_t tape_ops;
 } g_stats;
 
 /* ------------------------------------------------------------------------- */
@@ -3210,6 +3211,7 @@ py_register_tape(PyObject *self, PyObject *args)
     if (PyErr_Occurred()) goto fail;
     entry->tapes[entry->n_tapes++] = t;
     g_stats.tapes_compiled++;
+    g_stats.tape_ops += (uint64_t)t->n_ops;
     Py_RETURN_TRUE;
 
 oom:
@@ -3325,14 +3327,15 @@ py_stats(PyObject *self, PyObject *Py_UNUSED(ignored))
 {
     (void)self;
     return Py_BuildValue(
-        "{s:K,s:K,s:K,s:K,s:K,s:K,s:K}",
+        "{s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K}",
         "hits", (unsigned long long)g_stats.hits,
         "misses", (unsigned long long)g_stats.misses,
         "traces", (unsigned long long)g_stats.traces,
         "trace_rejects", (unsigned long long)g_stats.trace_rejects,
         "fp_fallbacks", (unsigned long long)g_stats.fp_fallbacks,
         "runtime_fallbacks", (unsigned long long)g_stats.runtime_fallbacks,
-        "tapes_compiled", (unsigned long long)g_stats.tapes_compiled);
+        "tapes_compiled", (unsigned long long)g_stats.tapes_compiled,
+        "tape_ops", (unsigned long long)g_stats.tape_ops);
 }
 
 static PyMethodDef replay_methods[] = {

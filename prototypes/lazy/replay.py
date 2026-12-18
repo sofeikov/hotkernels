@@ -2874,7 +2874,7 @@ def is_enabled() -> bool:
 
 
 def stats() -> dict[str, int]:
-    """Return replay counters (hits, misses, traces, fallbacks, tapes_compiled)."""
+    """Return replay counters (hits, misses, traces, fallbacks, tapes_compiled, tape_ops)."""
     if _replay is None:
         return {
             "hits": 0,
@@ -2884,5 +2884,6 @@ def stats() -> dict[str, int]:
             "fp_fallbacks": 0,
             "runtime_fallbacks": 0,
             "tapes_compiled": 0,
+            "tape_ops": 0,
         }
     return dict(_replay.stats())

@@ -590,11 +590,11 @@ def by_name(names: list[str] | None = None) -> list[Program]:
 
     Args:
         names: The names wanted, or None for every program of the corpus. A name may also be one of the ten
-            programs of `codebases.py` or of the four loops of `loops.py`, which are not in the corpus, or
-            `codebases` for all ten, or `loops` for all four.
+            programs of `codebases.py`, the four loops of `loops.py`, or the loop microbenchmarks of
+            `loop_bench.py`, which are not in the corpus, or `codebases`, `loops` or `loop_bench` for all of one.
 
     Returns:
-        The programs, in the corpus's order, those of `codebases.py` and then those of `loops.py` after them.
+        The programs, in the corpus's order, those of `codebases.py`, `loops.py` and `loop_bench.py` after them.
 
     Raises:
         KeyError: For a name that is not a program's.
@@ -602,15 +602,16 @@ def by_name(names: list[str] | None = None) -> list[Program]:
     everything = programs()
     if not names:
         return everything
-    # Imported here: both are built on this module.
-    from prototypes.lazy.programs import codebases, loops
+    # Imported here: all are built on this module.
+    from prototypes.lazy.programs import codebases, loop_bench, loops
+    collections = (codebases, loops, loop_bench)
     wanted: set[str] = set()
-    for collection in (codebases, loops):
+    for collection in collections:
         more = collection.programs()
         if collection.SET in names:
             wanted.update(program.name for program in more)
         everything += more
-    wanted.update(name for name in names if name not in (codebases.SET, loops.SET))
+    wanted.update(name for name in names if name not in {collection.SET for collection in collections})
     known = {program.name for program in everything}
     for name in wanted:
         if name not in known:

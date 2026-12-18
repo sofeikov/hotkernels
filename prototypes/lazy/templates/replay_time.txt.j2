@@ -1,13 +1,15 @@
 Each program four ways ({{ size }} size, the quickest of {{ runs }} rounds, Python {{ python }}, NumPy {{ numpy_version }}, {{ machine }})
 
-{{ "%-16s %9s %9s %9s %9s %8s %8s %8s %8s %6s"|format("program", "NumPy ms", "installed", "lazy+fuse", "replay", "vs inst.", "vs NumPy", "vs lazy", "hits", "tapes") }}
+{{ "%-24s %9s %9s %9s %9s %8s %8s %8s %7s %6s %9s %7s %5s"|format("program", "NumPy ms", "installed", "lazy+fuse", "replay", "vs inst.", "vs NumPy", "vs lazy", "hits", "tapes", "tape ops", "warm ms", "exact") }}
 {% for row in rows %}
 {% set numpy_ns = row.timings[numpy_way] %}
 {% set installed_ns = row.timings[installed] %}
 {% set lazy_ns = row.timings[lazy_fused] %}
 {% set replay_ns = row.timings[replay_way] %}
-{{ "%-16s %9.2f %9.2f %9.2f %9.2f %7.2fx %7.2fx %7.2fx %8d %6d"|format(row.name, numpy_ns / ns_per_ms, installed_ns / ns_per_ms, lazy_ns / ns_per_ms, replay_ns / ns_per_ms, installed_ns / replay_ns, numpy_ns / replay_ns, lazy_ns / replay_ns, row.replay_hits, row.replay_tapes) }}
+{{ "%-24s %9.2f %9.2f %9.2f %9.2f %7.2fx %7.2fx %7.2fx %7d %6d %9d %7.2f %5s"|format(row.name, numpy_ns / ns_per_ms, installed_ns / ns_per_ms, lazy_ns / ns_per_ms, replay_ns / ns_per_ms, installed_ns / replay_ns, numpy_ns / replay_ns, lazy_ns / replay_ns, row.replay_hits, row.replay_tapes, row.tape_ops, row.warmup_ns / ns_per_ms, "yes" if row.bit_exact else "no") }}
 {% endfor %}
 `NumPy` is plain NumPy with nothing installed. `installed` is the eager program under `hotkernels.install()`;
 `lazy+fuse` and `replay` are the lazy layer with `fuse.enable()`, the last with `replay.enable()` too, all under
-`hotkernels.install()`. `hits` and `tapes` are replay hits and compiled tapes during the timed replay rounds.
+`hotkernels.install()`. `hits` and `tapes` are replay hits and compiled tapes during the timed replay rounds;
+`tape ops` and `warm ms` are the ops across and the time spent in the two replay warm-up runs that compile them;
+`exact` says whether every way's result matched plain NumPy bit for bit.
