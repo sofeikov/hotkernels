@@ -196,19 +196,6 @@ aligned_strides(const BufSpec *in, const BufSpec *out, npy_intp *strides)
     }
 }
 
-static int
-buf_is_c_contiguous(const BufSpec *b)
-{
-    npy_intp stride = (npy_intp)dtype_itemsize(b->typenum);
-    for (int d = b->ndim - 1; d >= 0; d--) {
-        if (b->dims[d] != 1 && b->strides[d] != stride) {
-            return 0;
-        }
-        stride *= b->dims[d];
-    }
-    return 1;
-}
-
 void
 replay_exec_unary_gen(BufSpec *in, BufSpec *out, PyUFuncGenericFunction fn, void *data,
                int in_type, int out_type)
@@ -336,41 +323,7 @@ replay_exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out,
     }
 }
 
-static void
-cast_value(const void *src, int st, void *dst, int dt)
-{
-    if (st == dt) {
-        memcpy(dst, src, (size_t)dtype_itemsize(dt));
-        return;
-    }
-    double re = 0.0, im = 0.0;
-    int is_complex = 0;
-    switch (st) {
-    case NPY_BOOL: re = (*(const npy_bool *)src) ? 1.0 : 0.0; break;
-    case NPY_FLOAT: re = (double)(*(const float *)src); break;
-    case NPY_DOUBLE: re = *(const double *)src; break;
-    case NPY_INT64: re = (double)(*(const int64_t *)src); break;
-    case NPY_CDOUBLE: {
-        const double *p = (const double *)src;
-        re = p[0]; im = p[1]; is_complex = 1; break;
-    }
-    default: break;
-    }
-    switch (dt) {
-    case NPY_BOOL: { npy_bool b = (is_complex ? (re != 0.0 || im != 0.0) : re != 0.0); memcpy(dst, &b, 1); break; }
-    case NPY_FLOAT: { float f = (float)re; memcpy(dst, &f, sizeof(f)); break; }
-    case NPY_DOUBLE: { double d = re; memcpy(dst, &d, sizeof(d)); break; }
-    case NPY_INT64: { int64_t i = (int64_t)re; memcpy(dst, &i, sizeof(i)); break; }
-    case NPY_CDOUBLE: {
-        double z[2] = {re, is_complex ? im : 0.0};
-        memcpy(dst, z, sizeof(z));
-        break;
-    }
-    default: break;
-    }
-}
-
-void
+int
 replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_type)
 {
     npy_intp se = (npy_intp)dtype_itemsize(src_type);
@@ -379,14 +332,14 @@ replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_typ
     char *dp = (char *)dst->base_ptr;
     npy_intp n = src->nelems;
     if (src->ndim == 0 || n <= 0) {
-        if (n > 0) cast_value(sp, src_type, dp, dst_type);
-        return;
+        if (n > 0) return replay_cast_bytes(sp, src_type, dp, dst_type);
+        return 1;
     }
     if (src->ndim == 1 && src->strides[0] == se) {
         for (npy_intp i = 0; i < n; i++) {
-            cast_value(sp + i * se, src_type, dp + i * de, dst_type);
+            if (!replay_cast_bytes(sp + i * se, src_type, dp + i * de, dst_type)) return 0;
         }
-        return;
+        return 1;
     }
     if (src->strides[src->ndim - 1] == se && src->dims[src->ndim - 1] > 1) {
         npy_intp inner = src->dims[src->ndim - 1];
@@ -399,10 +352,12 @@ replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_typ
                 off += coord * src->strides[d];
             }
             for (npy_intp j = 0; j < inner; j++) {
-                cast_value(sp + off + j * se, src_type, dp + (oi * inner + j) * de, dst_type);
+                if (!replay_cast_bytes(sp + off + j * se, src_type, dp + (oi * inner + j) * de, dst_type)) {
+                    return 0;
+                }
             }
         }
-        return;
+        return 1;
     }
     for (npy_intp oi = 0; oi < n; oi++) {
         npy_intp rem = oi, off = 0;
@@ -411,7 +366,43 @@ replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_typ
             rem /= src->dims[d];
             off += coord * src->strides[d];
         }
-        cast_value(sp + off, src_type, dp + oi * de, dst_type);
+        if (!replay_cast_bytes(sp + off, src_type, dp + oi * de, dst_type)) return 0;
+    }
+    return 1;
+}
+
+void
+replay_copy_strided_same_layout(const void *src_base, void *dst_base, const BufSpec *b)
+{
+    if (b->nelems <= 0) return;
+    size_t es = (size_t)dtype_itemsize(b->typenum);
+    const char *sp = (const char *)src_base;
+    char *dp = (char *)dst_base;
+    int nd = b->ndim;
+    if (nd == 0) {
+        memcpy(dp, sp, es);
+        return;
+    }
+    if (nd > MAX_DIMS) return;
+    npy_intp inner = b->dims[nd - 1];
+    npy_intp s_inner = b->strides[nd - 1];
+    npy_intp outer = 1;
+    for (int d = 0; d < nd - 1; d++) outer *= b->dims[d];
+    for (npy_intp oi = 0; oi < outer; oi++) {
+        npy_intp rem = oi, off = 0;
+        for (int d = nd - 2; d >= 0; d--) {
+            npy_intp coord = rem % b->dims[d];
+            rem /= b->dims[d];
+            off += coord * b->strides[d];
+        }
+        if (s_inner == (npy_intp)es) {
+            memcpy(dp + off, sp + off, (size_t)inner * es);
+        } else {
+            for (npy_intp j = 0; j < inner; j++) {
+                npy_intp eoff = off + j * s_inner;
+                memcpy(dp + eoff, sp + eoff, es);
+            }
+        }
     }
 }
 
@@ -420,11 +411,18 @@ replay_exec_copy_view(const BufSpec *src, BufSpec *dst)
 {
     npy_intp es = (npy_intp)dtype_itemsize(dst->typenum);
     int nd = dst->ndim;
+    if (dst->nelems == 0) return;
     if (nd == 0) {
         memmove(dst->base_ptr, src->base_ptr, (size_t)es);
         return;
     }
-    if (src->nelems != dst->nelems || nd > MAX_DIMS) return;
+    if (src->ndim > nd || nd > MAX_DIMS) return;
+    int shift = nd - src->ndim;
+    for (int d = 0; d < src->ndim; d++) {
+        npy_intp sd = src->dims[d];
+        npy_intp dd = dst->dims[d + shift];
+        if (sd != dd && sd != 1) return;
+    }
     npy_intp st[MAX_DIMS] = {0};
     aligned_strides(src, dst, st);
     npy_intp inner = dst->dims[nd - 1];
@@ -936,7 +934,9 @@ replay_find_ufunc_dd_loop(PyUFuncObject *u, int nin)
 int
 replay_find_ufunc_typed_loop(PyUFuncObject *u, const int *in_types, int out_type, int nin)
 {
+    if (u->functions == NULL) return -1;
     for (int i = 0; i < u->ntypes; i++) {
+        if (u->functions[i] == NULL) continue;
         const char *t = u->types + i * u->nargs;
         int ok = ((int)(unsigned char)t[nin] == out_type);
         for (int j = 0; ok && j < nin; j++) {
@@ -945,4 +945,454 @@ replay_find_ufunc_typed_loop(PyUFuncObject *u, const int *in_types, int out_type
         if (ok) return i;
     }
     return -1;
+}
+
+static inline int64_t
+read_index_elem(const char *p, int typenum)
+{
+    if (typenum == NPY_INT32) {
+        int32_t v;
+        memcpy(&v, p, sizeof(v));
+        return (int64_t)v;
+    }
+    int64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+void
+replay_exec_where(const BufSpec *cond, const BufSpec *x, const BufSpec *y, BufSpec *out,
+                  const void *sx, const void *sy, int scalar_x, int scalar_y, int out_type)
+{
+    if (out->nelems <= 0) return;
+    size_t es = (size_t)dtype_itemsize(out_type);
+    const char *cp = (const char *)cond->base_ptr;
+    const char *xp = scalar_x ? (const char *)sx : (const char *)x->base_ptr;
+    const char *yp = scalar_y ? (const char *)sy : (const char *)y->base_ptr;
+    char *op = (char *)out->base_ptr;
+
+    int fast = buf_is_c_contiguous(out) &&
+               cond->ndim == out->ndim && cond->nelems == out->nelems && buf_is_c_contiguous(cond);
+    if (fast && !scalar_x) {
+        if (x->ndim != out->ndim || x->nelems != out->nelems || !buf_is_c_contiguous(x)) fast = 0;
+    }
+    if (fast && !scalar_y) {
+        if (y->ndim != out->ndim || y->nelems != out->nelems || !buf_is_c_contiguous(y)) fast = 0;
+    }
+    if (fast) {
+        npy_intp n = out->nelems;
+        npy_intp x_step = scalar_x ? 0 : (npy_intp)es;
+        npy_intp y_step = scalar_y ? 0 : (npy_intp)es;
+        for (npy_intp i = 0; i < n; i++) {
+            const char *src = ((const npy_bool *)cp)[i] ? (xp + i * x_step) : (yp + i * y_step);
+            char *dst_p = op + i * (npy_intp)es;
+            if (dst_p != src) memcpy(dst_p, src, es);
+        }
+        return;
+    }
+    int nd = out->ndim;
+    if (nd == 0) {
+        const char *src = (*(const npy_bool *)cp) ? xp : yp;
+        memcpy(op, src, es);
+        return;
+    }
+    if (nd > MAX_DIMS) return;
+    npy_intp stc[MAX_DIMS] = {0}, stx[MAX_DIMS] = {0}, sty[MAX_DIMS] = {0};
+    aligned_strides(cond, out, stc);
+    if (!scalar_x) aligned_strides(x, out, stx);
+    if (!scalar_y) aligned_strides(y, out, sty);
+    npy_intp inner = out->dims[nd - 1];
+    npy_intp c_in = stc[nd - 1], x_in = stx[nd - 1], y_in = sty[nd - 1], o_in = out->strides[nd - 1];
+    npy_intp outer = 1;
+    for (int d = 0; d < nd - 1; d++) outer *= out->dims[d];
+    for (npy_intp oi = 0; oi < outer; oi++) {
+        npy_intp rem = oi, coff = 0, xoff = 0, yoff = 0, ooff = 0;
+        for (int d = nd - 2; d >= 0; d--) {
+            npy_intp coord = rem % out->dims[d];
+            rem /= out->dims[d];
+            coff += coord * stc[d];
+            xoff += coord * stx[d];
+            yoff += coord * sty[d];
+            ooff += coord * out->strides[d];
+        }
+        const char *cr = cp + coff, *xr = xp + xoff, *yr = yp + yoff;
+        char *orr = op + ooff;
+        for (npy_intp j = 0; j < inner; j++) {
+            const char *src = (*(const npy_bool *)(cr + j * c_in)) ? (xr + j * x_in) : (yr + j * y_in);
+            char *dst_p = orr + j * o_in;
+            if (dst_p != src) memcpy(dst_p, src, es);
+        }
+    }
+}
+
+void
+replay_exec_ternary_gen(const BufSpec *in0, const BufSpec *in1, const BufSpec *in2, BufSpec *out,
+                        const void *s0, const void *s1, const void *s2,
+                        int scalar0, int scalar1, int scalar2,
+                        PyUFuncGenericFunction fn, void *data,
+                        int t0, int t1, int t2, int tout)
+{
+    if (out->nelems <= 0) return;
+    char *base0 = scalar0 ? (char *)s0 : (char *)in0->base_ptr;
+    char *base1 = scalar1 ? (char *)s1 : (char *)in1->base_ptr;
+    char *base2 = scalar2 ? (char *)s2 : (char *)in2->base_ptr;
+    char *outp = (char *)out->base_ptr;
+    npy_intp es0 = (npy_intp)dtype_itemsize(t0);
+    npy_intp es1 = (npy_intp)dtype_itemsize(t1);
+    npy_intp es2 = (npy_intp)dtype_itemsize(t2);
+    npy_intp esout = (npy_intp)dtype_itemsize(tout);
+
+    int fast = buf_is_c_contiguous(out);
+    if (!scalar0 && (in0->nelems != out->nelems || in0->ndim != out->ndim || !buf_is_c_contiguous(in0))) fast = 0;
+    if (!scalar1 && (in1->nelems != out->nelems || in1->ndim != out->ndim || !buf_is_c_contiguous(in1))) fast = 0;
+    if (!scalar2 && (in2->nelems != out->nelems || in2->ndim != out->ndim || !buf_is_c_contiguous(in2))) fast = 0;
+    if (fast) {
+        char *args[4] = {base0, base1, base2, outp};
+        npy_intp dims[1] = {out->nelems};
+        npy_intp steps[4] = {scalar0 ? 0 : es0, scalar1 ? 0 : es1, scalar2 ? 0 : es2, esout};
+        fn(args, dims, steps, data);
+        return;
+    }
+    int nd = out->ndim;
+    if (nd == 0) {
+        char *args[4] = {base0, base1, base2, outp};
+        npy_intp dims[1] = {1};
+        npy_intp steps[4] = {0, 0, 0, 0};
+        fn(args, dims, steps, data);
+        return;
+    }
+    if (nd > MAX_DIMS) return;
+    npy_intp st0[MAX_DIMS] = {0}, st1[MAX_DIMS] = {0}, st2[MAX_DIMS] = {0};
+    if (!scalar0) aligned_strides(in0, out, st0);
+    if (!scalar1) aligned_strides(in1, out, st1);
+    if (!scalar2) aligned_strides(in2, out, st2);
+    npy_intp inner = out->dims[nd - 1];
+    npy_intp steps[4] = {st0[nd - 1], st1[nd - 1], st2[nd - 1], out->strides[nd - 1]};
+    npy_intp outer = 1;
+    for (int d = 0; d < nd - 1; d++) outer *= out->dims[d];
+    for (npy_intp oi = 0; oi < outer; oi++) {
+        npy_intp rem = oi, off0 = 0, off1 = 0, off2 = 0, ooff = 0;
+        for (int d = nd - 2; d >= 0; d--) {
+            npy_intp coord = rem % out->dims[d];
+            rem /= out->dims[d];
+            off0 += coord * st0[d];
+            off1 += coord * st1[d];
+            off2 += coord * st2[d];
+            ooff += coord * out->strides[d];
+        }
+        char *args[4] = {base0 + off0, base1 + off1, base2 + off2, outp + ooff};
+        npy_intp dims[1] = {inner};
+        fn(args, dims, steps, data);
+    }
+}
+
+void
+replay_exec_fill_view(BufSpec *dst, const void *scalar_bytes, int itemsize)
+{
+    if (dst->nelems <= 0) return;
+    int nd = dst->ndim;
+    char *dp = (char *)dst->base_ptr;
+    if (nd == 0) {
+        memcpy(dp, scalar_bytes, (size_t)itemsize);
+        return;
+    }
+    if (nd > MAX_DIMS) return;
+    npy_intp inner = dst->dims[nd - 1];
+    npy_intp d_in = dst->strides[nd - 1];
+    npy_intp outer = 1;
+    for (int d = 0; d < nd - 1; d++) outer *= dst->dims[d];
+    for (npy_intp oi = 0; oi < outer; oi++) {
+        npy_intp rem = oi, doff = 0;
+        for (int d = nd - 2; d >= 0; d--) {
+            npy_intp coord = rem % dst->dims[d];
+            rem /= dst->dims[d];
+            doff += coord * dst->strides[d];
+        }
+        char *row = dp + doff;
+        for (npy_intp j = 0; j < inner; j++) {
+            memcpy(row + j * d_in, scalar_bytes, (size_t)itemsize);
+        }
+    }
+}
+
+static void
+mask_leading_strides(const BufSpec *mask, const BufSpec *dst, npy_intp *mst)
+{
+    for (int d = 0; d < dst->ndim; d++) {
+        if (d < mask->ndim) {
+            mst[d] = (mask->dims[d] == 1 && dst->dims[d] != 1) ? 0 : mask->strides[d];
+        } else {
+            mst[d] = 0;
+        }
+    }
+}
+
+void
+replay_exec_mask_set_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes, int itemsize)
+{
+    if (dst->nelems <= 0) return;
+    const char *mp = (const char *)mask->base_ptr;
+    char *dp = (char *)dst->base_ptr;
+    if (mask->ndim == dst->ndim && mask->nelems == dst->nelems &&
+        buf_is_c_contiguous(mask) && buf_is_c_contiguous(dst)) {
+        npy_intp n = dst->nelems;
+        for (npy_intp i = 0; i < n; i++) {
+            if (((const npy_bool *)mp)[i]) {
+                memcpy(dp + i * (npy_intp)itemsize, scalar_bytes, (size_t)itemsize);
+            }
+        }
+        return;
+    }
+    int nd = dst->ndim;
+    if (nd == 0) {
+        if (*(const npy_bool *)mp) memcpy(dp, scalar_bytes, (size_t)itemsize);
+        return;
+    }
+    if (nd > MAX_DIMS) return;
+    npy_intp mst[MAX_DIMS] = {0};
+    mask_leading_strides(mask, dst, mst);
+    npy_intp inner = dst->dims[nd - 1];
+    npy_intp m_in = mst[nd - 1], d_in = dst->strides[nd - 1];
+    npy_intp outer = 1;
+    for (int d = 0; d < nd - 1; d++) outer *= dst->dims[d];
+    for (npy_intp oi = 0; oi < outer; oi++) {
+        npy_intp rem = oi, moff = 0, doff = 0;
+        for (int d = nd - 2; d >= 0; d--) {
+            npy_intp coord = rem % dst->dims[d];
+            rem /= dst->dims[d];
+            moff += coord * mst[d];
+            doff += coord * dst->strides[d];
+        }
+        const char *mr = mp + moff;
+        char *dr = dp + doff;
+        for (npy_intp j = 0; j < inner; j++) {
+            if (*(const npy_bool *)(mr + j * m_in)) {
+                memcpy(dr + j * d_in, scalar_bytes, (size_t)itemsize);
+            }
+        }
+    }
+}
+
+void
+replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void *scalar_bytes,
+                              PyUFuncGenericFunction fn, void *data, int dst_type)
+{
+    if (dst->nelems <= 0) return;
+    const char *mp = (const char *)mask->base_ptr;
+    char *dp = (char *)dst->base_ptr;
+    npy_intp es = (npy_intp)dtype_itemsize(dst_type);
+    npy_intp one = 1;
+    npy_intp steps[3] = {es, 0, es};
+    int nd = dst->ndim;
+    if (nd == 0) {
+        if (*(const npy_bool *)mp) {
+            char *args[3] = {dp, (char *)scalar_bytes, dp};
+            fn(args, &one, steps, data);
+        }
+        return;
+    }
+    if (nd > MAX_DIMS) return;
+    npy_intp mst[MAX_DIMS] = {0};
+    mask_leading_strides(mask, dst, mst);
+    npy_intp inner = dst->dims[nd - 1];
+    npy_intp m_in = mst[nd - 1], d_in = dst->strides[nd - 1];
+    npy_intp outer = 1;
+    for (int d = 0; d < nd - 1; d++) outer *= dst->dims[d];
+    for (npy_intp oi = 0; oi < outer; oi++) {
+        npy_intp rem = oi, moff = 0, doff = 0;
+        for (int d = nd - 2; d >= 0; d--) {
+            npy_intp coord = rem % dst->dims[d];
+            rem /= dst->dims[d];
+            moff += coord * mst[d];
+            doff += coord * dst->strides[d];
+        }
+        const char *mr = mp + moff;
+        char *dr = dp + doff;
+        for (npy_intp j = 0; j < inner; j++) {
+            if (*(const npy_bool *)(mr + j * m_in)) {
+                char *elem = dr + j * d_in;
+                char *args[3] = {elem, (char *)scalar_bytes, elem};
+                fn(args, &one, steps, data);
+            }
+        }
+    }
+}
+
+int
+replay_exec_take_axis(const BufSpec *src, const BufSpec *idx, BufSpec *out, int axis)
+{
+    if (axis < 0 || axis >= src->ndim) return 0;
+    npy_intp dim_ax = src->dims[axis];
+    if (dim_ax <= 0 && idx->nelems > 0) return 0;
+    if (out->nelems == 0) return 1;
+
+    size_t es = (size_t)dtype_itemsize(src->typenum);
+    const char *sp = (const char *)src->base_ptr;
+    const char *ip = (const char *)idx->base_ptr;
+    char *op = (char *)out->base_ptr;
+    int idx_t = idx->typenum;
+
+    npy_intp n_pre = 1, n_post = 1;
+    for (int d = 0; d < axis; d++) n_pre *= src->dims[d];
+    for (int d = axis + 1; d < src->ndim; d++) n_post *= src->dims[d];
+    npy_intp n_idx = idx->nelems;
+
+    /* Validate all indices first so runtime_fallback leaves no partial state. */
+    for (npy_intp ii = 0; ii < n_idx; ii++) {
+        npy_intp rem = ii, ioff = 0;
+        for (int d = idx->ndim - 1; d >= 0; d--) {
+            npy_intp coord = rem % idx->dims[d];
+            rem /= idx->dims[d];
+            ioff += coord * idx->strides[d];
+        }
+        int64_t ix = read_index_elem(ip + ioff, idx_t);
+        if (ix < 0) ix += dim_ax;
+        if (ix < 0 || ix >= dim_ax) return 0;
+    }
+
+    npy_intp out_idx_stride = n_post * (npy_intp)es;
+    npy_intp out_pre_stride = n_idx * out_idx_stride;
+    npy_intp stride_ax = src->strides[axis];
+    int post_contig = (n_post == 1 ||
+                       (axis + 1 < src->ndim && src->strides[src->ndim - 1] == (npy_intp)es));
+
+    for (npy_intp p = 0; p < n_pre; p++) {
+        npy_intp rem = p, pre_off = 0;
+        for (int d = axis - 1; d >= 0; d--) {
+            npy_intp coord = rem % src->dims[d];
+            rem /= src->dims[d];
+            pre_off += coord * src->strides[d];
+        }
+        char *dst_pre = op + p * out_pre_stride;
+        for (npy_intp ii = 0; ii < n_idx; ii++) {
+            npy_intp rem_i = ii, ioff = 0;
+            for (int d = idx->ndim - 1; d >= 0; d--) {
+                npy_intp coord = rem_i % idx->dims[d];
+                rem_i /= idx->dims[d];
+                ioff += coord * idx->strides[d];
+            }
+            int64_t ix = read_index_elem(ip + ioff, idx_t);
+            if (ix < 0) ix += dim_ax;
+            const char *src_slice = sp + pre_off + (npy_intp)ix * stride_ax;
+            char *dst_slice = dst_pre + ii * out_idx_stride;
+            if (post_contig && axis == src->ndim - 1) {
+                memcpy(dst_slice, src_slice, es);
+            } else {
+                for (npy_intp q = 0; q < n_post; q++) {
+                    npy_intp rem_q = q, post_off = 0;
+                    for (int d = src->ndim - 1; d > axis; d--) {
+                        npy_intp coord = rem_q % src->dims[d];
+                        rem_q /= src->dims[d];
+                        post_off += coord * src->strides[d];
+                    }
+                    memcpy(dst_slice + q * (npy_intp)es, src_slice + post_off, es);
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+int
+replay_exec_gather_2d(const BufSpec *src, const BufSpec *row_idx, const BufSpec *col_idx, BufSpec *out)
+{
+    if (src->ndim != 2) return 0;
+    npy_intp M = src->dims[0], N = src->dims[1];
+    npy_intp s0 = src->strides[0], s1 = src->strides[1];
+    npy_intp L = out->nelems;
+    if (L == 0) return 1;
+    size_t es = (size_t)dtype_itemsize(src->typenum);
+    const char *sp = (const char *)src->base_ptr;
+    char *op = (char *)out->base_ptr;
+    const char *rp = row_idx ? (const char *)row_idx->base_ptr : NULL;
+    const char *cp = col_idx ? (const char *)col_idx->base_ptr : NULL;
+    npy_intp rs = row_idx ? row_idx->strides[0] : 0;
+    npy_intp cs = col_idx ? col_idx->strides[0] : 0;
+    int rt = row_idx ? row_idx->typenum : NPY_INT64;
+    int ct = col_idx ? col_idx->typenum : NPY_INT64;
+
+    for (npy_intp k = 0; k < L; k++) {
+        int64_t r = row_idx ? read_index_elem(rp + k * rs, rt) : (int64_t)k;
+        int64_t c = col_idx ? read_index_elem(cp + k * cs, ct) : (int64_t)k;
+        if (r < 0) r += M;
+        if (c < 0) c += N;
+        if (r < 0 || r >= M || c < 0 || c >= N) return 0;
+        memcpy(op + k * (npy_intp)es, sp + (npy_intp)r * s0 + (npy_intp)c * s1, es);
+    }
+    return 1;
+}
+
+int
+replay_exec_scatter_axis(const BufSpec *idx, const BufSpec *val, BufSpec *dst,
+                         const void *scalar_bytes, int is_scalar)
+{
+    if (dst->ndim < 1 || idx->ndim != 1) return 0;
+    npy_intp M = dst->dims[0];
+    npy_intp L = idx->dims[0];
+    if (L == 0) return 1;
+    size_t es = (size_t)dtype_itemsize(dst->typenum);
+    const char *ip = (const char *)idx->base_ptr;
+    npy_intp istride = idx->strides[0];
+    int itype = idx->typenum;
+
+    for (npy_intp k = 0; k < L; k++) {
+        int64_t ix = read_index_elem(ip + k * istride, itype);
+        if (ix < 0) ix += M;
+        if (ix < 0 || ix >= M) return 0;
+    }
+
+    char *dp = (char *)dst->base_ptr;
+    npy_intp row_nelems = 1;
+    for (int d = 1; d < dst->ndim; d++) row_nelems *= dst->dims[d];
+    if (row_nelems == 0) return 1;
+
+    if (is_scalar) {
+        for (npy_intp k = 0; k < L; k++) {
+            int64_t ix = read_index_elem(ip + k * istride, itype);
+            if (ix < 0) ix += M;
+            char *dst_row = dp + (npy_intp)ix * dst->strides[0];
+            if (dst->ndim == 1) {
+                memcpy(dst_row, scalar_bytes, es);
+            } else {
+                for (npy_intp q = 0; q < row_nelems; q++) {
+                    npy_intp rem = q, doff = 0;
+                    for (int d = dst->ndim - 1; d >= 1; d--) {
+                        npy_intp coord = rem % dst->dims[d];
+                        rem /= dst->dims[d];
+                        doff += coord * dst->strides[d];
+                    }
+                    memcpy(dst_row + doff, scalar_bytes, es);
+                }
+            }
+        }
+        return 1;
+    }
+
+    const char *vp = (const char *)val->base_ptr;
+    BufSpec target = *dst;
+    target.dims[0] = L;
+    npy_intp vst[MAX_DIMS] = {0};
+    aligned_strides(val, &target, vst);
+    npy_intp v_row_stride = vst[0];
+    for (npy_intp k = 0; k < L; k++) {
+        int64_t ix = read_index_elem(ip + k * istride, itype);
+        if (ix < 0) ix += M;
+        char *dst_row = dp + (npy_intp)ix * dst->strides[0];
+        const char *val_row = vp + k * v_row_stride;
+        if (dst->ndim == 1) {
+            memcpy(dst_row, val_row, es);
+        } else {
+            for (npy_intp q = 0; q < row_nelems; q++) {
+                npy_intp rem = q, doff = 0, voff = 0;
+                for (int d = dst->ndim - 1; d >= 1; d--) {
+                    npy_intp coord = rem % dst->dims[d];
+                    rem /= dst->dims[d];
+                    doff += coord * dst->strides[d];
+                    voff += coord * vst[d];
+                }
+                memcpy(dst_row + doff, val_row + voff, es);
+            }
+        }
+    }
+    return 1;
 }

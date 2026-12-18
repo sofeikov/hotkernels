@@ -165,7 +165,7 @@ def test_writable_strided_offset_and_scalar_views() -> None:
 
 
 def test_overlapping_views_and_aliased_inputs_fall_back_safely() -> None:
-    """Overlapping shifts and aliased inputs never produce a wrong commit and stay bit-exact."""
+    """Overlapping shifts/reversed views replay bit-exactly while aliased/zero-stride roots fall back."""
     def shift(a: np.ndarray) -> np.ndarray:
         a[1:] += a[:-1]
         return a
@@ -180,8 +180,7 @@ def test_overlapping_views_and_aliased_inputs_fall_back_safely() -> None:
             got = shift(inp)
             _assert_same(got, expected, "shift result")
             _assert_same(inp, expected_input, "shift input")
-        assert replay.stats()["hits"] == 0
-        assert replay.stats()["trace_rejects"] >= 1
+        assert replay.stats()["hits"] >= 1
     finally:
         replay.disable()
 
@@ -206,7 +205,7 @@ def test_overlapping_views_and_aliased_inputs_fall_back_safely() -> None:
     finally:
         replay.disable()
 
-    # A non-contiguous input root cannot be shadowed by a contiguous copy and falls back.
+    # A non-contiguous or reversed input root is shadowed transactionally via strided shadow copy.
     def bump(x: np.ndarray) -> np.ndarray:
         x[0] = x[0] + 1.0
         return x
@@ -221,6 +220,24 @@ def test_overlapping_views_and_aliased_inputs_fall_back_safely() -> None:
             got = bump(rev)
             _assert_same(got, expected_rev, "reverse result")
             _assert_same(rev, expected_rev, "reverse input")
+        assert replay.stats()["hits"] >= 1
+    finally:
+        replay.disable()
+
+    # A writeable zero-stride broadcast view cannot be shadowed safely and falls back to NumPy.
+    def fill_view(x: np.ndarray) -> np.ndarray:
+        x[:] = 7.0
+        return x
+
+    replay.clear()
+    replay.enable()
+    try:
+        for _ in range(3):
+            backing = np.zeros(1, dtype=np.float64)
+            zero_stride = np.lib.stride_tricks.as_strided(backing, shape=(4,), strides=(0,), writeable=True)
+            got = fill_view(zero_stride)
+            _assert_same(got, np.full(4, 7.0), "zero-stride view")
+            _assert_same(backing, np.array([7.0]), "zero-stride backing")
         assert replay.stats()["hits"] == 0
     finally:
         replay.disable()

@@ -20,6 +20,8 @@ log = logging.getLogger(__name__)
 
 # Maximum dynamic affine index terms supported per axis in C TapeOp / BufSpec.
 MAX_DIM_TERMS = 4
+# Maximum byte span allowed when transactionally shadowing a strided/reversed input root.
+MAX_SHADOW_SPAN_BYTES = 64 * 1024 * 1024
 
 # CPython versions whose internal frame layout the PEP 523 extension supports.
 SUPPORTED_PYTHON_VERSIONS = frozenset({(3, 12), (3, 13), (3, 14)})
@@ -42,6 +44,9 @@ if sys.version_info[:2] in SUPPORTED_PYTHON_VERSIONS:
             log.debug("fused kernel extension unavailable for replay: %s", _exc)
             _fused = None
 
+# Maximum array rank supported by the C replay engine.
+MAX_DIMS = _replay.MAX_DIMS if _replay is not None else 8
+
 # Bytecode opnames that can mutate external state or suspend a frame.
 IMPURE_OPNAMES = frozenset({
     "STORE_GLOBAL",
@@ -56,8 +61,8 @@ IMPURE_OPNAMES = frozenset({
     "LOAD_BUILD_CLASS",
 })
 
-# Elementwise float64 unary ufuncs supported by OP_UFUNC_UNARY.
-SUPPORTED_UNARY_UFUNCS = frozenset({
+# Elementwise float64 unary ufuncs served by the legacy OP_UFUNC_UNARY fast path.
+LEGACY_F64_UNARY_UFUNCS = frozenset({
     np.exp,
     np.log,
     np.tanh,
@@ -69,8 +74,8 @@ SUPPORTED_UNARY_UFUNCS = frozenset({
     np.cos,
 })
 
-# Elementwise float64 binary ufuncs supported by OP_UFUNC_BINARY.
-SUPPORTED_BINARY_UFUNCS = frozenset({
+# Elementwise float64 binary ufuncs served by the legacy OP_UFUNC_BINARY fast path.
+LEGACY_F64_BINARY_UFUNCS = frozenset({
     np.add,
     np.subtract,
     np.multiply,
@@ -78,12 +83,68 @@ SUPPORTED_BINARY_UFUNCS = frozenset({
     np.maximum,
     np.minimum,
     np.power,
+})
+
+# All elementwise unary ufuncs supported by the replay engine.
+SUPPORTED_UNARY_UFUNCS = LEGACY_F64_UNARY_UFUNCS | frozenset({
+    np.positive,
+    np.fabs,
+    np.sign,
+    np.rint,
+    np.floor,
+    np.ceil,
+    np.trunc,
+    np.exp2,
+    np.expm1,
+    np.log2,
+    np.log10,
+    np.log1p,
+    np.cbrt,
+    np.reciprocal,
+    np.tan,
+    np.arcsin,
+    np.arccos,
+    np.arctan,
+    np.sinh,
+    np.cosh,
+    np.arcsinh,
+    np.arccosh,
+    np.arctanh,
+    np.radians,
+    np.degrees,
+    np.conjugate,
+    np.invert,
+    np.logical_not,
+    np.isnan,
+    np.isinf,
+    np.isfinite,
+    np.signbit,
+})
+
+# All elementwise binary ufuncs supported by the replay engine.
+SUPPORTED_BINARY_UFUNCS = LEGACY_F64_BINARY_UFUNCS | frozenset({
     np.less,
     np.less_equal,
     np.greater,
     np.greater_equal,
     np.equal,
     np.not_equal,
+    np.floor_divide,
+    np.remainder,
+    np.fmod,
+    np.copysign,
+    np.hypot,
+    np.arctan2,
+    np.fmax,
+    np.fmin,
+    np.bitwise_and,
+    np.bitwise_or,
+    np.bitwise_xor,
+    np.left_shift,
+    np.right_shift,
+    np.logical_and,
+    np.logical_or,
+    np.logical_xor,
 })
 
 # Scalar unary ufunc -> _replay subop mapping.
@@ -187,8 +248,14 @@ def _code_is_pure(code: types.CodeType) -> bool:
 
 
 def _is_plain_number(val: Any) -> bool:
-    """Return True for Python int/float or NumPy scalar numbers (excluding bool)."""
-    return isinstance(val, (int, float, np.floating, np.integer)) and not isinstance(val, (bool, np.bool_))
+    """Return True for Python int/float or real NumPy scalar numbers (excluding bool/complex)."""
+    return (isinstance(val, (int, float, np.floating, np.integer))
+            and not isinstance(val, (bool, np.bool_, complex, np.complexfloating)))
+
+
+def _is_plain_scalar(val: Any) -> bool:
+    """Return True for any Python or NumPy numeric/boolean/complex scalar value."""
+    return isinstance(val, (bool, int, float, complex, np.generic))
 
 
 def _set_frame_local(frame: Any, name: str, value: Any) -> None:
@@ -233,12 +300,41 @@ def _rewrite_scalar_ids(ops: list[dict[str, Any]], mapping: dict[int, int]) -> N
             op["_peeled_carried"] = {
                 name: mapping.get(sid, sid) for name, sid in op["_peeled_carried"].items()
             }
-        for key in ("in_scalar0", "in_scalar1"):
+        for key in ("in_scalar0", "in_scalar1", "in_scalar2"):
             if key in op and op[key] in mapping:
                 op[key] = mapping[op[key]]
         if op.get("opcode") in scalar_out_names and op.get("out") in mapping:
             op["out"] = mapping[op["out"]]
 
+
+
+# Mapping from supported NumPy dtype objects to `_replay` typenum constants.
+_DTYPE_TO_TYPENUM: dict[np.dtype, int] = (
+    {
+        np.dtype(np.bool_): _replay.NPY_BOOL,
+        np.dtype(np.int8): _replay.NPY_INT8,
+        np.dtype(np.uint8): _replay.NPY_UINT8,
+        np.dtype(np.int16): _replay.NPY_INT16,
+        np.dtype(np.uint16): _replay.NPY_UINT16,
+        np.dtype(np.int32): _replay.NPY_INT32,
+        np.dtype(np.uint32): _replay.NPY_UINT32,
+        np.dtype(np.int64): _replay.NPY_INT64,
+        np.dtype(np.uint64): _replay.NPY_UINT64,
+        np.dtype(np.float16): _replay.NPY_HALF,
+        np.dtype(np.float32): _replay.NPY_FLOAT,
+        np.dtype(np.float64): _replay.NPY_DOUBLE,
+        np.dtype(np.complex64): _replay.NPY_CFLOAT,
+        np.dtype(np.complex128): _replay.NPY_CDOUBLE,
+    }
+    if _replay is not None
+    else {}
+)
+
+# Reverse mapping from `_replay` typenum constants to NumPy dtypes.
+_TYPENUM_TO_DTYPE: dict[int, np.dtype] = {tn: dt for dt, tn in _DTYPE_TO_TYPENUM.items()}
+
+# Set of all NumPy dtypes supported by PEP 523 replay.
+SUPPORTED_DTYPES = frozenset(_DTYPE_TO_TYPENUM.keys())
 
 
 def _dtype_to_typenum(dtype: np.dtype) -> int:
@@ -253,18 +349,11 @@ def _dtype_to_typenum(dtype: np.dtype) -> int:
     Raises:
         _TraceAbort: If the dtype is not supported by the replay engine.
     """
-    dtype = np.dtype(dtype)
-    if dtype == np.float64:
-        return _replay.NPY_DOUBLE
-    if dtype == np.int64:
-        return _replay.NPY_INT64
-    if dtype == np.float32:
-        return _replay.NPY_FLOAT
-    if dtype == np.complex128:
-        return _replay.NPY_CDOUBLE
-    if dtype == np.bool_:
-        return _replay.NPY_BOOL
-    raise _TraceAbort(f"unsupported dtype {dtype}")
+    dt = np.dtype(dtype)
+    tn = _DTYPE_TO_TYPENUM.get(dt)
+    if tn is None:
+        raise _TraceAbort(f"unsupported dtype {dt}")
+    return tn
 
 
 def _typenum_to_dtype(typenum: int) -> np.dtype:
@@ -279,39 +368,24 @@ def _typenum_to_dtype(typenum: int) -> np.dtype:
     Raises:
         _TraceAbort: If the typenum is unknown.
     """
-    mapping = {
-        _replay.NPY_DOUBLE: np.dtype(np.float64),
-        _replay.NPY_INT64: np.dtype(np.int64),
-        _replay.NPY_FLOAT: np.dtype(np.float32),
-        _replay.NPY_CDOUBLE: np.dtype(np.complex128),
-        _replay.NPY_BOOL: np.dtype(np.bool_),
-    }
-    try:
-        return mapping[typenum]
-    except KeyError as exc:
-        raise _TraceAbort(f"unsupported typenum {typenum}") from exc
+    dt = _TYPENUM_TO_DTYPE.get(typenum)
+    if dt is None:
+        raise _TraceAbort(f"unsupported typenum {typenum}")
+    return dt
 
 
-def _cast_scalar(value: Any, typenum: int) -> Any:
-    """Cast a scalar constant to the resolved loop dtype for a tape constant.
+def _cast_scalar(value: Any, typenum: int) -> bytes:
+    """Cast a scalar constant to exact raw bytes of `typenum` for C tape parsing.
 
     Args:
         value: Python or NumPy scalar value.
-        typenum: Resolved NumPy typenum of the ufunc loop input.
+        typenum: Resolved NumPy typenum of the ufunc loop input or target buffer.
 
     Returns:
-        A Python/NumPy scalar suitable for `_replay` typed constant parsing.
+        Raw bytes matching `dtype.itemsize` for `_replay` constant parsing.
     """
     dtype = _typenum_to_dtype(typenum)
-    if dtype == np.dtype(np.complex128):
-        return complex(value)
-    if dtype == np.dtype(np.bool_):
-        return bool(value)
-    if dtype == np.dtype(np.int64):
-        return int(value)
-    if dtype == np.dtype(np.float32):
-        return float(np.float32(value))
-    return float(value)
+    return np.asarray(value, dtype=dtype).tobytes()
 
 
 def _resolve_scalar_typenum(array_dtype: np.dtype, scalar: Any) -> int:
@@ -608,7 +682,13 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
             reads.append(op["in_bufs"][0])
         else:
             reads.extend(op["in_bufs"][:2])
-    elif oc == _replay.OP_UFUNC_BINARY_GEN:
+    elif oc in (
+        _replay.OP_UFUNC_BINARY_GEN,
+        _replay.OP_WHERE,
+        _replay.OP_UFUNC_TERNARY_GEN,
+        _replay.OP_GATHER_2D,
+        _replay.OP_SCATTER_AXIS,
+    ):
         reads.extend(b for b in op.get("in_bufs", ()) if b >= 0)
     elif oc in (
         _replay.OP_MATMUL,
@@ -634,6 +714,9 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
         _replay.OP_COPY_STRIDED,
         _replay.OP_COPY_VIEW,
         _replay.OP_CAST_GEN,
+        _replay.OP_MASK_SET_SCALAR,
+        _replay.OP_MASK_UFUNC_SCALAR,
+        _replay.OP_TAKE_AXIS,
     ):
         reads.extend(op.get("in_bufs", ()))
 
@@ -665,6 +748,9 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
         _replay.OP_MASK_ZERO_LE,
         _replay.OP_CLIP_INPLACE,
         _replay.OP_OUTER_ADD_K1,
+        _replay.OP_MASK_SET_SCALAR,
+        _replay.OP_MASK_UFUNC_SCALAR,
+        _replay.OP_SCATTER_AXIS,
     ):
         reads.append(written)
     return reads, written

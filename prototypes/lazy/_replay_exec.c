@@ -326,6 +326,47 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
             }
             break;
         }
+        case IN_SCALAR_BOOL: {
+            PyObject *v = frame_local_get(frame, in->arg_idx);
+            if (v == NULL || !PyBool_Check(v)) {
+                return 0;
+            }
+            int b = (v == Py_True) ? 1 : 0;
+            if (b != in->expected_bool) {
+                return 0;
+            }
+            break;
+        }
+        case IN_SCALAR_COMPLEX: {
+            PyObject *v = frame_local_get(frame, in->arg_idx);
+            if (v == NULL || !PyComplex_CheckExact(v)) {
+                return 0;
+            }
+            Py_complex z = PyComplex_AsCComplex(v);
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+                return 0;
+            }
+            uint64_t rb, ib;
+            memcpy(&rb, &z.real, sizeof(rb));
+            memcpy(&ib, &z.imag, sizeof(ib));
+            if (rb != in->expected_float_bits || ib != in->expected_imag_bits) {
+                return 0;
+            }
+            break;
+        }
+        case IN_NP_SCALAR: {
+            PyObject *v = frame_local_get(frame, in->arg_idx);
+            if (v == NULL || (PyObject *)Py_TYPE(v) != in->expected_scalar_type) {
+                return 0;
+            }
+            unsigned char buf[16] = {0};
+            PyArray_ScalarAsCtype(v, buf);
+            if (memcmp(buf, in->expected_scalar_bytes, (size_t)in->expected_scalar_size) != 0) {
+                return 0;
+            }
+            break;
+        }
         }
     }
     /* A shadowed input root cannot be staged exactly if another input root
@@ -408,10 +449,75 @@ build_return_node(Tape *t, int idx)
             ScalarVal sv;
             memset(&sv, 0, sizeof(sv));
             sv.typenum = NPY_INT64;
-            sv.u.i = v;
+            sv.u.i64 = v;
             return replay_make_numpy_scalar_from_slot(&sv, NPY_INT64);
         }
         return PyLong_FromLongLong((long long)v);
+    }
+    case RET_VIEW: {
+        if (r->slot < 0 || r->slot >= t->n_bufs || r->base_slot < 0 || r->base_slot >= t->n_bufs) {
+            return NULL;
+        }
+        PyObject *base_obj = NULL;
+        const BufSpec *base_spec = &t->bufs[r->base_slot];
+        if (base_spec->kind == BUF_INPUT) {
+            for (int i = 0; i < t->n_inputs; i++) {
+                InputSpec *in = &t->inputs[i];
+                if ((in->kind == IN_ARG_ARRAY || in->kind == IN_DICT_ARRAY || in->kind == IN_GLOBAL_ARRAY)
+                        && in->buf_id == r->base_slot) {
+                    base_obj = (PyObject *)in->cur_arr;
+                    break;
+                }
+            }
+        } else if (base_spec->kind == BUF_OUTPUT) {
+            base_obj = (PyObject *)t->out_arrs[r->base_slot];
+        }
+        if (base_obj == NULL) {
+            return NULL;
+        }
+        intptr_t total_off = 0;
+        int cur = r->slot;
+        int steps_guard = 0;
+        while (cur != r->base_slot) {
+            if (cur < 0 || cur >= t->n_bufs || steps_guard++ > t->n_bufs) {
+                return NULL;
+            }
+            const BufSpec *bs = &t->bufs[cur];
+            total_off += (intptr_t)bs->offset;
+            for (int k = 0; k < bs->dyn_nterms; k++) {
+                int slot = bs->dyn_slots[k];
+                if (slot < 0 || slot >= t->n_dyn_ints) {
+                    return NULL;
+                }
+                total_off += (intptr_t)bs->dyn_coeffs[k] * (intptr_t)t->dyn_ints[slot];
+            }
+            cur = bs->parent;
+        }
+        const BufSpec *vb = &t->bufs[r->slot];
+        PyArray_Descr *descr = PyArray_DescrFromType(vb->typenum);
+        if (descr == NULL) {
+            return NULL;
+        }
+        int writeable = (PyArray_FLAGS((PyArrayObject *)base_obj) & NPY_ARRAY_WRITEABLE)
+                            ? NPY_ARRAY_WRITEABLE : 0;
+        char *data_ptr = (char *)PyArray_DATA((PyArrayObject *)base_obj) + total_off;
+        PyObject *view_arr = PyArray_NewFromDescr(
+            &PyArray_Type,
+            descr,
+            vb->ndim,
+            vb->ndim > 0 ? (npy_intp *)vb->dims : NULL,
+            vb->ndim > 0 ? (npy_intp *)vb->strides : NULL,
+            data_ptr,
+            writeable,
+            NULL);
+        if (view_arr == NULL) {
+            return NULL;
+        }
+        if (PyArray_SetBaseObject((PyArrayObject *)view_arr, Py_NewRef(base_obj)) < 0) {
+            Py_DECREF(view_arr);
+            return NULL;
+        }
+        return view_arr;
     }
     case RET_CONST:
         return Py_NewRef(r->const_obj);
@@ -537,17 +643,27 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             t->out_arrs[i] = arr;
             t->live_ptrs[i] = PyArray_DATA(arr);
         } else if (b->kind == BUF_INPUT && b->mutated && b->nelems > 0) {
-            size_t alloc_sz = ((b->nbytes + SCRATCH_ALIGN - 1) / SCRATCH_ALIGN) * SCRATCH_ALIGN;
+            size_t raw_sz = b->shadow_strided ? b->shadow_span : b->nbytes;
+            size_t alloc_sz = ((raw_sz + SCRATCH_ALIGN - 1) / SCRATCH_ALIGN) * SCRATCH_ALIGN;
+            if (alloc_sz == 0) alloc_sz = SCRATCH_ALIGN;
             void *shadow = NULL;
             if (posix_memalign(&shadow, SCRATCH_ALIGN, alloc_sz) != 0 || shadow == NULL) {
                 tape_discard_outputs(t);
                 PyErr_NoMemory();
                 return -1;
             }
-            memcpy(shadow, t->live_ptrs[i], b->nbytes);
-            b->orig_ptr = t->live_ptrs[i];
-            b->shadow_ptr = shadow;
-            t->live_ptrs[i] = shadow;
+            if (b->shadow_strided) {
+                void *shadow_base = (char *)shadow - b->shadow_min_off;
+                replay_copy_strided_same_layout(t->live_ptrs[i], shadow_base, b);
+                b->orig_ptr = t->live_ptrs[i];
+                b->shadow_ptr = shadow;
+                t->live_ptrs[i] = shadow_base;
+            } else {
+                memcpy(shadow, t->live_ptrs[i], b->nbytes);
+                b->orig_ptr = t->live_ptrs[i];
+                b->shadow_ptr = shadow;
+                t->live_ptrs[i] = shadow;
+            }
         }
         if (b->kind != BUF_VIEW) {
             b->base_ptr = t->live_ptrs[i];
@@ -628,10 +744,10 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             char *dst = (char *)ptrs[op->out_buf] + off;
             if (op->in_scalar0 >= 0) {
                 unsigned char tmp[16];
-                scalar_to_bytes(&scalars[op->in_scalar0], db->typenum, tmp);
+                if (!scalar_to_bytes(&scalars[op->in_scalar0], db->typenum, tmp)) goto runtime_fallback;
                 memcpy(dst, tmp, (size_t)dtype_itemsize(db->typenum));
             } else {
-                scalar_to_bytes(&op->c0v, db->typenum, dst);
+                if (!scalar_to_bytes(&op->c0v, db->typenum, dst)) goto runtime_fallback;
             }
             pc += 1;
             continue;
@@ -966,11 +1082,11 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             const BufSpec *in1 = scalar1 ? NULL : &t->bufs[op->in_bufs[1]];
             if (scalar0) {
                 const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
-                scalar_to_bytes(sv, op->in_typenums[0], s0buf);
+                if (!scalar_to_bytes(sv, op->in_typenums[0], s0buf)) goto runtime_fallback;
             }
             if (scalar1) {
                 const ScalarVal *sv = op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v;
-                scalar_to_bytes(sv, op->in_typenums[1], s1buf);
+                if (!scalar_to_bytes(sv, op->in_typenums[1], s1buf)) goto runtime_fallback;
             }
             replay_exec_binary_gen(in0, in1, &t->bufs[op->out_buf],
                             s0buf, s1buf, scalar0, scalar1, fn, data,
@@ -1023,14 +1139,14 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             char *args[3] = {NULL, NULL, NULL};
             if (nin == 1) {
                 const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
-                scalar_to_bytes(sv, op->in_typenums[0], inbuf[0]);
+                if (!scalar_to_bytes(sv, op->in_typenums[0], inbuf[0])) goto runtime_fallback;
                 args[0] = (char *)inbuf[0];
                 args[1] = (char *)outbuf;
             } else {
                 const ScalarVal *sv0 = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
                 const ScalarVal *sv1 = op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v;
-                scalar_to_bytes(sv0, op->in_typenums[0], inbuf[0]);
-                scalar_to_bytes(sv1, op->in_typenums[1], inbuf[1]);
+                if (!scalar_to_bytes(sv0, op->in_typenums[0], inbuf[0])) goto runtime_fallback;
+                if (!scalar_to_bytes(sv1, op->in_typenums[1], inbuf[1])) goto runtime_fallback;
                 args[0] = (char *)inbuf[0];
                 args[1] = (char *)inbuf[1];
                 args[2] = (char *)outbuf;
@@ -1048,16 +1164,18 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             if (op->in_scalar0 >= 0) {
                 const ScalarVal *sv = &scalars[op->in_scalar0];
                 unsigned char tmp[16];
-                scalar_to_bytes(sv, db->typenum, tmp);
+                if (!scalar_to_bytes(sv, db->typenum, tmp)) goto runtime_fallback;
                 memcpy(dst, tmp, (size_t)es);
             } else {
-                scalar_to_bytes(&op->c0v, db->typenum, dst);
+                if (!scalar_to_bytes(&op->c0v, db->typenum, dst)) goto runtime_fallback;
             }
             break;
         }
         case OP_CAST_GEN: {
-            replay_exec_cast_gen(&t->bufs[op->in_bufs[0]], &t->bufs[op->out_buf],
-                          op->in_typenums[0], op->out_typenum);
+            if (!replay_exec_cast_gen(&t->bufs[op->in_bufs[0]], &t->bufs[op->out_buf],
+                                      op->in_typenums[0], op->out_typenum)) {
+                goto runtime_fallback;
+            }
             break;
         }
         case OP_SET_DYN_IDX_SCALAR: {
@@ -1070,15 +1188,116 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             if (op->in_scalar0 >= 0) {
                 const ScalarVal *sv = &scalars[op->in_scalar0];
                 unsigned char tmp[16];
-                scalar_to_bytes(sv, db->typenum, tmp);
+                if (!scalar_to_bytes(sv, db->typenum, tmp)) goto runtime_fallback;
                 memcpy(dst, tmp, (size_t)es);
             } else {
-                scalar_to_bytes(&op->c0v, db->typenum, dst);
+                if (!scalar_to_bytes(&op->c0v, db->typenum, dst)) goto runtime_fallback;
             }
             break;
         }
         case OP_FUSED_SCALAR_LOOP: {
             if (!replay_exec_fused_scalar_loop(t, op, ptrs)) goto runtime_fallback;
+            break;
+        }
+        case OP_WHERE: {
+            const BufSpec *cond = &t->bufs[op->in_bufs[0]];
+            int scalar_x = op->in_bufs[1] < 0;
+            int scalar_y = op->in_bufs[2] < 0;
+            unsigned char sx[16], sy[16];
+            const BufSpec *x = scalar_x ? NULL : &t->bufs[op->in_bufs[1]];
+            const BufSpec *y = scalar_y ? NULL : &t->bufs[op->in_bufs[2]];
+            if (scalar_x) {
+                const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+                if (!scalar_to_bytes(sv, op->out_typenum, sx)) goto runtime_fallback;
+            }
+            if (scalar_y) {
+                const ScalarVal *sv = op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v;
+                if (!scalar_to_bytes(sv, op->out_typenum, sy)) goto runtime_fallback;
+            }
+            replay_exec_where(cond, x, y, &t->bufs[op->out_buf], sx, sy, scalar_x, scalar_y, op->out_typenum);
+            break;
+        }
+        case OP_UFUNC_TERNARY_GEN: {
+            PyUFuncGenericFunction fn = op->ufunc->functions[op->ufunc_type_idx];
+            void *data = op->ufunc->data ? op->ufunc->data[op->ufunc_type_idx] : NULL;
+            int scalar0 = op->in_bufs[0] < 0;
+            int scalar1 = op->in_bufs[1] < 0;
+            int scalar2 = op->in_bufs[2] < 0;
+            unsigned char s0buf[16], s1buf[16], s2buf[16];
+            const BufSpec *in0 = scalar0 ? NULL : &t->bufs[op->in_bufs[0]];
+            const BufSpec *in1 = scalar1 ? NULL : &t->bufs[op->in_bufs[1]];
+            const BufSpec *in2 = scalar2 ? NULL : &t->bufs[op->in_bufs[2]];
+            if (scalar0) {
+                const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+                if (!scalar_to_bytes(sv, op->in_typenums[0], s0buf)) goto runtime_fallback;
+            }
+            if (scalar1) {
+                const ScalarVal *sv = op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v;
+                if (!scalar_to_bytes(sv, op->in_typenums[1], s1buf)) goto runtime_fallback;
+            }
+            if (scalar2) {
+                const ScalarVal *sv = op->in_scalar2 >= 0 ? &scalars[op->in_scalar2] : &op->c2v;
+                if (!scalar_to_bytes(sv, op->in_typenums[2], s2buf)) goto runtime_fallback;
+            }
+            replay_exec_ternary_gen(in0, in1, in2, &t->bufs[op->out_buf],
+                                    s0buf, s1buf, s2buf, scalar0, scalar1, scalar2,
+                                    fn, data, op->in_typenums[0], op->in_typenums[1],
+                                    op->in_typenums[2], op->out_typenum);
+            break;
+        }
+        case OP_FILL_VIEW: {
+            BufSpec *db = &t->bufs[op->out_buf];
+            unsigned char sbuf[16];
+            const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+            if (!scalar_to_bytes(sv, db->typenum, sbuf)) goto runtime_fallback;
+            replay_exec_fill_view(db, sbuf, dtype_itemsize(db->typenum));
+            break;
+        }
+        case OP_MASK_SET_SCALAR: {
+            BufSpec *db = &t->bufs[op->out_buf];
+            unsigned char sbuf[16];
+            const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+            if (!scalar_to_bytes(sv, db->typenum, sbuf)) goto runtime_fallback;
+            replay_exec_mask_set_scalar(&t->bufs[op->in_bufs[0]], db, sbuf, dtype_itemsize(db->typenum));
+            break;
+        }
+        case OP_MASK_UFUNC_SCALAR: {
+            PyUFuncGenericFunction fn = op->ufunc->functions[op->ufunc_type_idx];
+            void *data = op->ufunc->data ? op->ufunc->data[op->ufunc_type_idx] : NULL;
+            BufSpec *db = &t->bufs[op->out_buf];
+            unsigned char sbuf[16];
+            const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+            if (!scalar_to_bytes(sv, op->in_typenums[1], sbuf)) goto runtime_fallback;
+            replay_exec_mask_ufunc_scalar(&t->bufs[op->in_bufs[0]], db, sbuf, fn, data, db->typenum);
+            break;
+        }
+        case OP_TAKE_AXIS: {
+            if (!replay_exec_take_axis(&t->bufs[op->in_bufs[0]], &t->bufs[op->in_bufs[1]],
+                                       &t->bufs[op->out_buf], (int)op->m)) {
+                goto runtime_fallback;
+            }
+            break;
+        }
+        case OP_GATHER_2D: {
+            const BufSpec *row_idx = op->in_bufs[1] >= 0 ? &t->bufs[op->in_bufs[1]] : NULL;
+            const BufSpec *col_idx = op->in_bufs[2] >= 0 ? &t->bufs[op->in_bufs[2]] : NULL;
+            if (!replay_exec_gather_2d(&t->bufs[op->in_bufs[0]], row_idx, col_idx, &t->bufs[op->out_buf])) {
+                goto runtime_fallback;
+            }
+            break;
+        }
+        case OP_SCATTER_AXIS: {
+            int is_scalar = op->in_bufs[1] < 0;
+            unsigned char sbuf[16];
+            BufSpec *db = &t->bufs[op->out_buf];
+            const BufSpec *val = is_scalar ? NULL : &t->bufs[op->in_bufs[1]];
+            if (is_scalar) {
+                const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+                if (!scalar_to_bytes(sv, db->typenum, sbuf)) goto runtime_fallback;
+            }
+            if (!replay_exec_scatter_axis(&t->bufs[op->in_bufs[0]], val, db, sbuf, is_scalar)) {
+                goto runtime_fallback;
+            }
             break;
         }
         }
@@ -1102,7 +1321,12 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         BufSpec *b = &t->bufs[i];
         if (b->kind == BUF_INPUT && b->mutated && b->shadow_ptr != NULL) {
             if (b->nelems > 0) {
-                memcpy(b->orig_ptr, b->shadow_ptr, b->nbytes);
+                if (b->shadow_strided) {
+                    void *shadow_base = (char *)b->shadow_ptr - b->shadow_min_off;
+                    replay_copy_strided_same_layout(shadow_base, b->orig_ptr, b);
+                } else {
+                    memcpy(b->orig_ptr, b->shadow_ptr, b->nbytes);
+                }
             }
             free(b->shadow_ptr);
             b->shadow_ptr = NULL;

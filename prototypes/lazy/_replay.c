@@ -360,6 +360,7 @@ static PyMethodDef replay_methods[] = {
     {"supported", py_supported, METH_NOARGS, "supported() -> bool"},
     {"register_tape", replay_py_register_tape, METH_VARARGS, "register_tape(code, spec) -> bool"},
     {"reject_code", replay_py_reject_code, METH_VARARGS, "reject_code(code, permanent=False) -> None"},
+    {"make_view", replay_py_make_view, METH_VARARGS, "make_view(base, shape, strides, offset, typenum) -> ndarray"},
     {"stats", py_stats, METH_NOARGS, "stats() -> dict"},
     {NULL, NULL, 0, NULL},
 };
@@ -456,8 +457,12 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "IN_SCALAR_FLOAT", IN_SCALAR_FLOAT) < 0 ||
         PyModule_AddIntConstant(m, "IN_DICT_FAST", IN_DICT_FAST) < 0 ||
         PyModule_AddIntConstant(m, "IN_MODULE", IN_MODULE) < 0 ||
+        PyModule_AddIntConstant(m, "MAX_DIMS", MAX_DIMS) < 0 ||
         PyModule_AddIntConstant(m, "IN_NP_FLOAT64", IN_NP_FLOAT64) < 0 ||
         PyModule_AddIntConstant(m, "IN_LAZY_ARRAY", IN_LAZY_ARRAY) < 0 ||
+        PyModule_AddIntConstant(m, "IN_SCALAR_BOOL", IN_SCALAR_BOOL) < 0 ||
+        PyModule_AddIntConstant(m, "IN_SCALAR_COMPLEX", IN_SCALAR_COMPLEX) < 0 ||
+        PyModule_AddIntConstant(m, "IN_NP_SCALAR", IN_NP_SCALAR) < 0 ||
         PyModule_AddIntConstant(m, "OP_MATMUL", OP_MATMUL) < 0 ||
         PyModule_AddIntConstant(m, "OP_UFUNC_UNARY", OP_UFUNC_UNARY) < 0 ||
         PyModule_AddIntConstant(m, "OP_UFUNC_BINARY", OP_UFUNC_BINARY) < 0 ||
@@ -499,6 +504,14 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "OP_LOOP_END", OP_LOOP_END) < 0 ||
         PyModule_AddIntConstant(m, "OP_COPY_VIEW", OP_COPY_VIEW) < 0 ||
         PyModule_AddIntConstant(m, "OP_FUSED_SCALAR_LOOP", OP_FUSED_SCALAR_LOOP) < 0 ||
+        PyModule_AddIntConstant(m, "OP_WHERE", OP_WHERE) < 0 ||
+        PyModule_AddIntConstant(m, "OP_UFUNC_TERNARY_GEN", OP_UFUNC_TERNARY_GEN) < 0 ||
+        PyModule_AddIntConstant(m, "OP_FILL_VIEW", OP_FILL_VIEW) < 0 ||
+        PyModule_AddIntConstant(m, "OP_MASK_SET_SCALAR", OP_MASK_SET_SCALAR) < 0 ||
+        PyModule_AddIntConstant(m, "OP_MASK_UFUNC_SCALAR", OP_MASK_UFUNC_SCALAR) < 0 ||
+        PyModule_AddIntConstant(m, "OP_TAKE_AXIS", OP_TAKE_AXIS) < 0 ||
+        PyModule_AddIntConstant(m, "OP_GATHER_2D", OP_GATHER_2D) < 0 ||
+        PyModule_AddIntConstant(m, "OP_SCATTER_AXIS", OP_SCATTER_AXIS) < 0 ||
         PyModule_AddIntConstant(m, "FLAP_LOAD", FLAP_LOAD) < 0 ||
         PyModule_AddIntConstant(m, "FLAP_STORE", FLAP_STORE) < 0 ||
         PyModule_AddIntConstant(m, "FLAP_BINARY", FLAP_BINARY) < 0 ||
@@ -541,11 +554,21 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "RET_DICT", RET_DICT) < 0 ||
         PyModule_AddIntConstant(m, "RET_NP_SCALAR", RET_NP_SCALAR) < 0 ||
         PyModule_AddIntConstant(m, "RET_DYN_INT", RET_DYN_INT) < 0 ||
+        PyModule_AddIntConstant(m, "RET_VIEW", RET_VIEW) < 0 ||
         PyModule_AddIntConstant(m, "NPY_BOOL", NPY_BOOL) < 0 ||
+        PyModule_AddIntConstant(m, "NPY_INT8", NPY_INT8) < 0 ||
+        PyModule_AddIntConstant(m, "NPY_UINT8", NPY_UINT8) < 0 ||
+        PyModule_AddIntConstant(m, "NPY_INT16", NPY_INT16) < 0 ||
+        PyModule_AddIntConstant(m, "NPY_UINT16", NPY_UINT16) < 0 ||
+        PyModule_AddIntConstant(m, "NPY_INT32", NPY_INT32) < 0 ||
+        PyModule_AddIntConstant(m, "NPY_UINT32", NPY_UINT32) < 0 ||
+        PyModule_AddIntConstant(m, "NPY_INT64", NPY_INT64) < 0 ||
+        PyModule_AddIntConstant(m, "NPY_UINT64", NPY_UINT64) < 0 ||
+        PyModule_AddIntConstant(m, "NPY_HALF", NPY_HALF) < 0 ||
         PyModule_AddIntConstant(m, "NPY_FLOAT", NPY_FLOAT) < 0 ||
         PyModule_AddIntConstant(m, "NPY_DOUBLE", NPY_DOUBLE) < 0 ||
-        PyModule_AddIntConstant(m, "NPY_CDOUBLE", NPY_CDOUBLE) < 0 ||
-        PyModule_AddIntConstant(m, "NPY_INT64", NPY_INT64) < 0) {
+        PyModule_AddIntConstant(m, "NPY_CFLOAT", NPY_CFLOAT) < 0 ||
+        PyModule_AddIntConstant(m, "NPY_CDOUBLE", NPY_CDOUBLE) < 0) {
         Py_DECREF(m);
         return NULL;
     }
