@@ -226,7 +226,8 @@ replay_tape_free(Tape *t)
     for (int i = 0; i < t->n_inputs; i++) {
         Py_XDECREF(t->inputs[i].key);
         Py_XDECREF(t->inputs[i].expected_module);
-        Py_XDECREF(t->inputs[i].extract);
+        Py_XDECREF(t->inputs[i].lazy_array_type);
+        Py_XDECREF(t->inputs[i].lazy_cell_type);
         Py_XDECREF(t->inputs[i].cached_owned);
         replay_watched_dict_decref(t->inputs[i].dict_wd);
         free(t->inputs[i].dyn_bounds);
@@ -529,9 +530,11 @@ replay_py_register_tape(PyObject *self, PyObject *args)
                 in->cached_arr = (PyArrayObject *)carr; /* borrowed; valid while watched dict matches */
             }
             if (in->kind == IN_LAZY_ARRAY) {
-                PyObject *extract = PyDict_GetItemString(d, "extract");
-                if (extract == NULL) goto fail;
-                in->extract = Py_NewRef(extract);
+                PyObject *lat = PyDict_GetItemString(d, "lazy_array_type");
+                PyObject *lct = PyDict_GetItemString(d, "lazy_cell_type");
+                if (lat == NULL || !PyType_Check(lat) || lct == NULL || !PyType_Check(lct)) goto fail;
+                in->lazy_array_type = Py_NewRef(lat);
+                in->lazy_cell_type = Py_NewRef(lct);
             }
         } else if (in->kind == IN_DICT_FAST) {
             PyObject *dobj = PyDict_GetItemString(d, "dict_obj");

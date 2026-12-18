@@ -849,3 +849,129 @@ def test_noncontiguous_input_all_element_reduction() -> None:
                 _assert_bit_exact(fn(view), ref)
         finally:
             replay.disable()
+
+
+_HELPER_SCALE = 2.0
+
+
+def _helper_leaf(x: np.ndarray) -> np.ndarray:
+    """Leaf helper referencing module globals for transitive guard test."""
+    return x * _HELPER_SCALE
+
+
+def _helper_mid(x: np.ndarray) -> np.ndarray:
+    """Intermediate helper calling `_helper_leaf`."""
+    return _helper_leaf(x) + 1.0
+
+
+def _helper_top(x: np.ndarray) -> np.ndarray:
+    """Top-level function reaching `_helper_leaf` through two hops."""
+    return _helper_mid(x) * 0.5
+
+
+def test_numpy_scalar_dtype_classes_in_factories() -> None:
+    """NumPy scalar dtype classes (`np.float64`, `np.float32`, etc.) work in `empty`/`zeros`."""
+    x = np.array([1.0, -2.5, 3.25], dtype=np.float64)
+    x32 = x.astype(np.float32)
+
+    def fill_empty_f64(a: np.ndarray) -> np.ndarray:
+        out = np.empty(a.shape[0], dtype=np.float64)
+        out[:] = a * 2.0
+        return out
+
+    def add_zeros_f32(a: np.ndarray) -> np.ndarray:
+        z = np.zeros(a.shape[0], dtype=np.float32)
+        return z + a
+
+    def zeros_i64_c128_bool(a: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        zi = np.zeros(a.shape[0], dtype=np.int64)
+        zc = np.zeros(a.shape[0], dtype=np.complex128)
+        zb = np.zeros(a.shape[0], dtype=np.bool_)
+        return zi + 1, zc + (1.0 + 2.0j), zb
+
+    def unsupported_uint8(a: np.ndarray) -> np.ndarray:
+        return np.zeros(a.shape[0], dtype=np.uint8) + 1
+
+    for fn, arg in ((fill_empty_f64, x), (add_zeros_f32, x32), (zeros_i64_c128_bool, x)):
+        ref = fn(arg)
+        replay.clear()
+        replay.enable(warmup=1)
+        try:
+            for _ in range(3):
+                _assert_bit_exact(fn(arg), ref)
+            st = replay.stats()
+            assert st["tapes_compiled"] >= 1
+            assert st["hits"] >= 2
+        finally:
+            replay.disable()
+
+    ref_u8 = unsupported_uint8(x)
+    replay.clear()
+    replay.enable(warmup=1)
+    try:
+        for _ in range(3):
+            _assert_bit_exact(unsupported_uint8(x), ref_u8)
+        assert replay.stats()["hits"] == 0
+    finally:
+        replay.disable()
+
+
+def test_purity_cache_uses_weak_references() -> None:
+    """`_PURITY_CACHE` drops dynamically created code objects once garbage-collected."""
+    replay.clear()
+    ns: dict[str, object] = {"np": np}
+    exec("def dyn(x):\n    return np.exp(x) + 1.0\n", ns)
+    fn = ns["dyn"]
+    code = fn.__code__
+    assert replay._code_is_pure(code) is True
+    assert code in replay._PURITY_CACHE
+    del fn, code, ns
+    gc.collect()
+    assert len(replay._PURITY_CACHE) == 0
+
+
+def test_transitive_helper_global_guards() -> None:
+    """Transitive same-module helper globals are guarded and invalidate cleanly when modified."""
+    global _HELPER_SCALE
+    x = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    _HELPER_SCALE = 2.0
+    replay.clear()
+    replay.enable(warmup=1)
+    try:
+        for _ in range(3):
+            _assert_bit_exact(_helper_top(x), (x * 2.0 + 1.0) * 0.5)
+        st1 = replay.stats()
+        assert st1["tapes_compiled"] == 1
+        assert st1["hits"] >= 2
+
+        _HELPER_SCALE = 5.0
+        _assert_bit_exact(_helper_top(x), (x * 5.0 + 1.0) * 0.5)
+        st2 = replay.stats()
+        assert st2["misses"] >= 1
+        assert st2["tapes_compiled"] >= 2
+    finally:
+        _HELPER_SCALE = 2.0
+        replay.disable()
+
+
+def test_buf_unused_exported_and_pruned_scratch() -> None:
+    """`_replay.BUF_UNUSED` is exported and pruned CSE scratch slots execute safely."""
+    assert hasattr(replay._replay, "BUF_UNUSED")
+    assert replay._replay.BUF_UNUSED != replay._replay.BUF_INPUT
+
+    x = np.array([0.1, 0.2, 0.3, 0.4], dtype=np.float64)
+
+    def dup_exp(a: np.ndarray) -> np.ndarray:
+        return np.exp(a) + np.exp(a)
+
+    ref = dup_exp(x)
+    replay.clear()
+    replay.enable(warmup=1)
+    try:
+        for _ in range(3):
+            _assert_bit_exact(dup_exp(x), ref)
+        st = replay.stats()
+        assert st["tapes_compiled"] == 1
+        assert st["hits"] >= 2
+    finally:
+        replay.disable()
