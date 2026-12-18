@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 SCALAR_ELEMENTWISE_BATCH = "scalar-elementwise-batch"
 ROW_REDUCTION_BATCH = "row-reduction-batch"
 VECTOR_INNER_BATCH = "vector-inner-batch"
+FUSED_SCALAR_LOOP = "fused-scalar-loop"
 
 
 def _replay():
@@ -898,6 +899,275 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
     return new_ops, scratch_count
 
 
+def _scalar_access(bufs: list[Any], bid: int, opcode: int, op: dict[str, Any],
+                   target_slot: int, start: int, count: int) -> tuple[int, int, list[tuple[int, int]]] | None:
+    """Build the byte-offset descriptor for one scalar loop load/store.
+
+    Args:
+        bufs: Tape buffer metadata list.
+        bid: Accessed buffer id.
+        opcode: Buffer op constant (`GET/SET_DYN_ELEM` or `GET/SET_DYN_IDX_SCALAR`).
+        op: The original tape op dict.
+        target_slot: Loop induction slot id.
+        start: First induction value.
+        count: Trip count.
+
+    Returns:
+        `(base_offset, step_bytes, residual_terms)` or None when unsupported.
+    """
+    replay = _replay()
+    codes = replay._replay
+    if bid < 0 or bid >= len(bufs):
+        return None
+    info = bufs[bid]
+    if int(info.typenum) != int(codes.NPY_DOUBLE):
+        return None
+    if any(int(slot) == int(target_slot) for slot, _coeff in info.dyn_terms):
+        return None
+    if opcode in (int(codes.OP_GET_DYN_ELEM), int(codes.OP_SET_DYN_ELEM)):
+        ex = op.get("idx_exprs")
+        if not isinstance(ex, (tuple, list)) or len(ex) != len(info.shape):
+            return None
+        # Validate the per-axis expression shape before folding to bytes.
+        const_bytes = 0
+        terms: dict[int, int] = {}
+        for axis, item in enumerate(ex):
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                return None
+            axis_const, axis_terms = item
+            stride = int(info.strides[axis])
+            const_bytes += int(axis_const) * stride
+            for slot, coeff in axis_terms:
+                value = terms.get(int(slot), 0) + int(coeff) * stride
+                if value:
+                    terms[int(slot)] = value
+                elif int(slot) in terms:
+                    del terms[int(slot)]
+    else:
+        # Dynamic 1-D scalar indexing: prove bounds from the loop trip count.
+        if (int(info.parent) >= 0 or len(info.shape) != 1 or not info.contiguous):
+            return None
+        es = int(replay._typenum_to_dtype(info.typenum).itemsize)
+        if list(info.strides) != [es]:
+            return None
+        if int(op.get("dyn_idx", -1)) != int(target_slot):
+            return None
+        k = int(op.get("k", 1))
+        m = int(op.get("m", 0))
+        if k <= 0:
+            return None
+        first = int(start) * k + m
+        last = (int(start) + int(count) - 1) * k + m
+        if first < 0 or last >= int(info.shape[0]):
+            return None
+        const_bytes = m * es
+        terms = {int(target_slot): k * es}
+    target_coeff = terms.pop(int(target_slot), 0)
+    base_offset = const_bytes + target_coeff * int(start)
+    residual = [(slot, coeff) for slot, coeff in sorted(terms.items()) if coeff]
+    return base_offset, target_coeff, residual
+
+
+def _constant_double(op: dict[str, Any], pos: int) -> float | None:
+    """Return a typed float64 constant operand from a scalar ufunc op.
+
+    Args:
+        op: Scalar ufunc tape op dict.
+        pos: Operand position (0 or 1).
+
+    Returns:
+        The constant as a Python float, or None when the operand is not a
+        typed `NPY_DOUBLE` constant.
+    """
+    replay = _replay()
+    codes = replay._replay
+    value_key = f"c{pos}v"
+    type_key = f"c{pos}_typenum"
+    if value_key not in op:
+        return None
+    if type_key in op and int(op[type_key]) != int(codes.NPY_DOUBLE):
+        return None
+    try:
+        return float(op[value_key])
+    except (TypeError, ValueError):
+        return None
+
+
+def _fused_scalar_loop_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
+                            start: int, count: int) -> list[dict[str, Any]] | None:
+    """Compile a closed scalar element loop body into one `OP_FUSED_SCALAR_LOOP`.
+
+    Args:
+        ops: Body ops between the loop markers.
+        bufs: Tape buffer metadata list.
+        target_slot: Loop induction slot id.
+        start: First induction value.
+        count: Trip count.
+
+    Returns:
+        A single-op list containing the fused scalar loop, or None when the
+        body does not match the supported scalar program.
+    """
+    replay = _replay()
+    codes = replay._replay
+    get_elem = int(codes.OP_GET_DYN_ELEM)
+    set_elem = int(codes.OP_SET_DYN_ELEM)
+    get_idx = int(codes.OP_GET_DYN_IDX_SCALAR)
+    set_idx = int(codes.OP_SET_DYN_IDX_SCALAR)
+    scalar_ufunc = int(codes.OP_UFUNC_SCALAR_GEN)
+    load_codes = (get_elem, get_idx)
+    store_codes = (set_elem, set_idx)
+    allowed = {get_elem, set_elem, get_idx, set_idx, scalar_ufunc}
+    if not ops or any(int(op.get("opcode", -1)) not in allowed for op in ops):
+        return None
+    if count < 1 or count > 2**31 - 1 or start < -2**31 or start > 2**31 - 1:
+        return None
+    if len(ops) > 48:
+        return None
+
+    reg_slots: list[int] = []
+    reg_of: dict[int, int] = {}
+
+    def reg_for(sid: int) -> int:
+        """Return or allocate the register index for a scalar slot."""
+        if sid not in reg_of:
+            reg_of[sid] = len(reg_slots)
+            reg_slots.append(int(sid))
+        return reg_of[sid]
+
+    steps: list[dict[str, Any]] = []
+    binary_ops = {
+        "add": int(codes.FLAP_ADD),
+        "subtract": int(codes.FLAP_SUB),
+        "multiply": int(codes.FLAP_MUL),
+        "divide": int(codes.FLAP_DIV),
+        "true_divide": int(codes.FLAP_DIV),
+    }
+
+    for op in ops:
+        oc = int(op.get("opcode", -1))
+        if oc in load_codes:
+            out_sid = int(op.get("out", -1))
+            if out_sid < 0:
+                return None
+            bids = op.get("in_bufs", ())
+            if len(bids) != 1 or int(bids[0]) < 0:
+                return None
+            access = _scalar_access(bufs, int(bids[0]), oc, op, target_slot, start, count)
+            if access is None:
+                return None
+            base_offset, step_bytes, terms = access
+            if len(terms) > 8:
+                return None
+            steps.append({
+                "kind": int(codes.FLAP_LOAD),
+                "dst": reg_for(out_sid),
+                "buf": int(bids[0]),
+                "base": int(base_offset),
+                "step": int(step_bytes),
+                "terms": terms,
+            })
+            continue
+        if oc in store_codes:
+            out_bid = int(op.get("out", -1))
+            access = _scalar_access(bufs, out_bid, oc, op, target_slot, start, count)
+            if access is None:
+                return None
+            base_offset, step_bytes, terms = access
+            if len(terms) > 8:
+                return None
+            in_sid = op.get("in_scalar0")
+            if in_sid is not None and int(in_sid) >= 0:
+                src0 = reg_for(int(in_sid))
+                const = 0.0
+            else:
+                const = _constant_double(op, 0)
+                if const is None:
+                    return None
+                src0 = -1
+            steps.append({
+                "kind": int(codes.FLAP_STORE),
+                "src0": src0,
+                "c0": float(const),
+                "buf": out_bid,
+                "base": int(base_offset),
+                "step": int(step_bytes),
+                "terms": terms,
+            })
+            continue
+        if oc == scalar_ufunc:
+            nin = int(op.get("subop", 0))
+            in_types = op.get("in_typenums", ())
+            out_type = op.get("out_typenum")
+            if nin not in (1, 2) or out_type is None:
+                return None
+            if int(out_type) != int(codes.NPY_DOUBLE) or len(in_types) != nin:
+                return None
+            if any(int(t) != int(codes.NPY_DOUBLE) for t in in_types):
+                return None
+            ufunc = op.get("ufunc")
+            name = getattr(ufunc, "__name__", "")
+            if nin == 1:
+                if name != "negative":
+                    return None
+                dst = reg_for(int(op.get("out", -1)))
+                src0: int
+                if (sid_obj := op.get("in_scalar0")) is not None and int(sid_obj) >= 0:
+                    src0 = reg_for(int(sid_obj))
+                    c0 = 0.0
+                else:
+                    c0_val = _constant_double(op, 0)
+                    if c0_val is None:
+                        return None
+                    src0 = -1
+                    c0 = c0_val
+                steps.append({
+                    "kind": int(codes.FLAP_UNARY),
+                    "op": int(codes.FLAP_NEG),
+                    "dst": dst,
+                    "src0": src0,
+                    "c0": float(c0),
+                })
+                continue
+            if name not in binary_ops:
+                return None
+            dst = reg_for(int(op.get("out", -1)))
+            operands: list[tuple[int, float]] = []
+            for pos in range(2):
+                sid_obj = op.get(f"in_scalar{pos}")
+                if sid_obj is not None and int(sid_obj) >= 0:
+                    operands.append((reg_for(int(sid_obj)), 0.0))
+                else:
+                    const = _constant_double(op, pos)
+                    if const is None:
+                        return None
+                    operands.append((-1, const))
+            steps.append({
+                "kind": int(codes.FLAP_BINARY),
+                "op": binary_ops[name],
+                "dst": dst,
+                "src0": operands[0][0],
+                "c0": float(operands[0][1]),
+                "src1": operands[1][0],
+                "c1": float(operands[1][1]),
+            })
+            continue
+        return None
+
+    if len(steps) > 48 or len(reg_slots) > 32:
+        return None
+    return [{
+        "opcode": int(codes.OP_FUSED_SCALAR_LOOP),
+        "flap": {
+            "target_dyn": int(target_slot),
+            "start": int(start),
+            "count": int(count),
+            "reg_slots": list(reg_slots),
+            "steps": steps,
+        },
+    }]
+
+
 def _pair_loops(ops: list[dict[str, Any]]) -> list[tuple[int, int, dict[str, Any], dict[str, Any]]]:
     """Pair loop BEGIN/END markers in tape order.
 
@@ -925,15 +1195,15 @@ def _pair_loops(ops: list[dict[str, Any]]) -> list[tuple[int, int, dict[str, Any
     return pairs
 
 
-def lower_independent_loops(ops: list[dict[str, Any]], bufs: list[Any],
-                            classes: list[Any]) -> list[str]:
-    """Apply dependence-proven independent-loop transformations in place.
+def lower_loops(ops: list[dict[str, Any]], bufs: list[Any],
+                classes: list[Any]) -> list[str]:
+    """Apply dependence-proven loop transformations in place.
 
     Args:
-        ops: Finalized-before-marker-loop-index tape ops list, modified in place.
+        ops: Tape ops list before loop marker jump indices are finalized; modified in place.
         bufs: Tape buffer metadata list, modified in place with synthesized buffers.
-        classes: Classifications for the original loop nodes, aligned with the
-            paired markers in tape order.
+        classes: Classifications for the original loop nodes, aligned with
+            the paired markers in tape order.
 
     Returns:
         Names of the transformations applied, in application order.
@@ -950,7 +1220,7 @@ def lower_independent_loops(ops: list[dict[str, Any]], bufs: list[Any],
         if any(bpos <= ts and te <= epos for ts, te in transformed_spans):
             continue
         cls = class_by_begin_obj.get(bpos)
-        if cls is None or cls.kind != dependences.INDEPENDENT:
+        if cls is None:
             continue
         if int(bop.get("opcode", -1)) != int(replay._replay.OP_LOOP_BEGIN):
             continue
@@ -964,22 +1234,46 @@ def lower_independent_loops(ops: list[dict[str, Any]], bufs: list[Any],
                                              int(replay._replay.OP_LOOP_END))
                for op in body):
             continue
+        result: tuple[list[dict[str, Any]], int] | list[dict[str, Any]] | None = None
+        kind = ""
         try:
-            result = _scalar_elementwise_body(body, bufs, target_slot, start, count)
-            kind = SCALAR_ELEMENTWISE_BATCH
-            if result is None:
-                result = _row_reduction_body(body, bufs, target_slot, start, count)
-                kind = ROW_REDUCTION_BATCH
-            if result is None:
-                result = _vector_body(body, bufs, target_slot, start, count)
-                kind = VECTOR_INNER_BATCH
+            if cls.kind == dependences.INDEPENDENT:
+                result = _scalar_elementwise_body(body, bufs, target_slot, start, count)
+                kind = SCALAR_ELEMENTWISE_BATCH
+                if result is None:
+                    result = _row_reduction_body(body, bufs, target_slot, start, count)
+                    kind = ROW_REDUCTION_BATCH
+                if result is None:
+                    result = _vector_body(body, bufs, target_slot, start, count)
+                    kind = VECTOR_INNER_BATCH
+            elif cls.kind in (dependences.RECURRENCE, dependences.STENCIL, dependences.REDUCTION):
+                result = _fused_scalar_loop_body(body, bufs, target_slot, start, count)
+                kind = FUSED_SCALAR_LOOP
         except ValueError:
             result = None
             kind = ""
         if result is None:
             continue
-        new_ops, _scratch_count = result
+        if isinstance(result, tuple):
+            new_ops, _scratch_count = result
+        else:
+            new_ops = result
         ops[bpos:epos + 1] = new_ops
         transformed_spans.append((bpos, epos))
         applied.append(kind)
     return applied
+
+
+def lower_independent_loops(ops: list[dict[str, Any]], bufs: list[Any],
+                            classes: list[Any]) -> list[str]:
+    """Backward-compatible wrapper for callers asking only for loop lowering.
+
+    Args:
+        ops: Tape ops list, modified in place.
+        bufs: Tape buffer metadata list, modified in place.
+        classes: Loop classifications aligned with the tape markers.
+
+    Returns:
+        Names of the transformations applied.
+    """
+    return lower_loops(ops, bufs, classes)

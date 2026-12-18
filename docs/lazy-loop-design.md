@@ -1,6 +1,6 @@
 # Loop-aware specialization and optimization in the lazy layer
 
-**Status: proposal for review; the Phase 0 benchmark suite, differential harness and baseline in [#541](https://github.com/sofeikov/hotkernels/issues/541), the Phase 2 transactional writes and writable views in [#543](https://github.com/sofeikov/hotkernels/issues/543), the Phase 1 loop-aware IR and counted-loop capture in [#542](https://github.com/sofeikov/hotkernels/issues/542), the Phase 3 conservative affine dependence classifier in [#544](https://github.com/sofeikov/hotkernels/issues/544), and the Phase 4 independent-loop batching lowerings in [#545](https://github.com/sofeikov/hotkernels/issues/545) are implemented. Dependent-loop per-class optimizations are not built yet.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
+**Status: proposal for review; the Phase 0 benchmark suite, differential harness and baseline in [#541](https://github.com/sofeikov/hotkernels/issues/541), the Phase 2 transactional writes and writable views in [#543](https://github.com/sofeikov/hotkernels/issues/543), the Phase 1 loop-aware IR and counted-loop capture in [#542](https://github.com/sofeikov/hotkernels/issues/542), the Phase 3 conservative affine dependence classifier in [#544](https://github.com/sofeikov/hotkernels/issues/544), the Phase 4 independent-loop batching lowerings in [#545](https://github.com/sofeikov/hotkernels/issues/545), and the Phase 5 dependent scalar-loop fusion in the C tape VM for reductions, recurrences and affine stencils in [#546](https://github.com/sofeikov/hotkernels/issues/546) are implemented. A full polyhedral tiling/skewing scheduler is not built.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
 
 ## Summary
 
@@ -1181,6 +1181,141 @@ No corpus program with a captured loop changed: the corpus's only loop node is
 `make_decision`'s `unknown` loop, and all 158 loop/replay/transform tests pass
 natively on both ARM64 and x86-64 with identical outputs, warnings and
 exceptions.
+
+
+
+## Phase 5: dependent-loop compiled execution, reductions, recurrences and affine stencils (#546)
+
+Implemented in the C tape VM (`prototypes/lazy/_replay.c`) with the lowering
+pass in `prototypes/lazy/loop_transforms.py` and tests in
+`tests/test_lazy_loop_transforms.py` and the differential loop tests.
+
+### Legal transformations per dependent class
+
+The transformations below are proved legal by the dependence classifier and
+by preserving the exact sequential order of every operation:
+
+- **Reduction** (`order_sensitive_reduction`, scalar reductions): keep the
+  carried scalar in a double register for the duration of the loop and execute
+  the same `add`/`multiply`/`maximum`/`minimum` combine order left to right.
+  No reassociation, pairwise tree or vector accumulator is introduced; the
+  result keeps NumPy's bits for NaN, signed zero and rounding.
+- **Recurrence / scan** (`scalar_recurrence`, `array_recurrence`,
+  `overlapping_views`, `seidel_2d` inner scan): preserve the sequential order
+  along the carried axis.  Carried scalars live in registers across the internal
+  loop, and carried array elements use one base pointer per affine access that
+  advances by the element's affine byte stride each iteration.  No iteration is
+  reordered or tiled across a proven carried distance.
+- **Affine stencil** (`stencil_1d`, `stencil_2d`, `stencil_3d`, `seidel_2d`
+  outer/row loops): lower innermost scalar element loops whose affine
+  neighbour loads and output store are all expressible as base pointer plus
+  constant byte stride per iteration.  Each iteration executes the identical
+  sequence of scalar operations and loads/stores, so every output element keeps
+  its exact operation sequence; outer loops and their dependence order stay in
+  place.  Multi-axis tiling/skewing/wavefront scheduling is left to a later
+  optional backend once the simple fused scan shows where more is needed.
+- **Unknown**: no transformation; stays on the conservative sequential VM or
+  fallback.
+
+### Implementation
+
+The lowering recognizes a loop whose entire body is a closed scalar element
+program over `NPY_DOUBLE` buffers and scalar slots:
+
+- `OP_GET_DYN_ELEM` / `OP_GET_DYN_IDX_SCALAR` loads,
+- `OP_UFUNC_SCALAR_GEN` unary/binary `add`, `subtract`, `multiply`,
+  `true_divide` (with `NPY_DOUBLE` loop types and typed constants),
+- `OP_SET_DYN_ELEM` / `OP_SET_DYN_IDX_SCALAR` stores,
+
+with no nested loop markers or vector operations.  The pass replaces the loop
+markers and body with one `OP_FUSED_SCALAR_LOOP` tape op referencing a
+`FlapProgram` in the tape.  The program stores the target induction slot,
+start/count, one register per referenced scalar slot, and steps for loads,
+stores, binary and unary scalar operations.  Each memory access carries a
+constant byte offset (with the target slot's start folded in), residual affine
+terms for outer induction slots, and a per-iteration byte stride.  At execution
+the C VM computes each access base pointer once, initializes registers from
+the existing scalar slots, runs the iteration loop executing the steps in
+source order (advancing each load/store pointer by its stride per iteration),
+then writes registers back and leaves the induction slot at the last iteration
+value.  The C build uses `-ffp-contract=off`, so no contraction changes the
+rounding or operand order; hardware FP flags are still checked at the end of
+the tape for transactional fallback with exact NumPy warnings and exceptions.
+
+### Measurements
+
+Native measurements use the same `replay_time` commands as Phase 1/4
+(quickest of 5 rounds, single-threaded BLAS, x86-64 pinned with `taskset -c 0`,
+all ways bit-exact).  The kept transformation is `fused-scalar-loop`; prior
+replay times are the Phase 4 baselines on the same machines.
+
+**ARM64 (Apple M1 Pro, macOS 27.2.0, CPython 3.13.12, NumPy 2.5.5)**
+
+| program | size | lazy+fuse ms | replay ms | vs lazy | before replay -> after | tape ops | exact |
+|---|---:|---:|---:|---:|---|---:|---:|
+| `scalar_recurrence` | small | 0.12 | 0.07 | 1.65x | 0.09 -> 0.07 | 4 | yes |
+| `scalar_recurrence` | large | 0.50 | 0.11 | 4.40x | 0.24 -> 0.11 | 4 | yes |
+| `array_recurrence` | small | 0.17 | 0.07 | 2.35x | 0.09 -> 0.07 | 3 | yes |
+| `array_recurrence` | large | 0.75 | 0.12 | 6.31x | 0.31 -> 0.12 | 3 | yes |
+| `order_sensitive_reduction` | small | 0.10 | 0.08 | 1.31x | 0.08 -> 0.08 | 4 | yes |
+| `order_sensitive_reduction` | large | 0.34 | 0.09 | 3.84x | 0.16 -> 0.09 | 4 | yes |
+| `stencil_1d` | small | 0.21 | 0.07 | 3.05x | 0.11 -> 0.07 | 2 | yes |
+| `stencil_1d` | large | 1.20 | 0.13 | 9.14x | 0.47 -> 0.13 | 2 | yes |
+| `stencil_2d` | small | 0.17 | 0.07 | 2.42x | 0.08 -> 0.07 | 4 | yes |
+| `stencil_2d` | large | 0.49 | 0.08 | 6.03x | 0.19 -> 0.08 | 4 | yes |
+| `stencil_3d` | small | 0.12 | 0.08 | 1.51x | 0.07 -> 0.08 | 6 | yes |
+| `stencil_3d` | large | 0.44 | 0.08 | 5.49x | 0.16 -> 0.08 | 6 | yes |
+| `overlapping_views` | small | 0.11 | 0.07 | 1.54x | 0.08 -> 0.07 | 1 | yes |
+| `overlapping_views` | large | 0.39 | 0.09 | 4.35x | 0.21 -> 0.09 | 1 | yes |
+| `seidel_2d` | small | 2.14 | 0.18 | 11.85x | 0.62 -> 0.18 | 12 | yes |
+| `seidel_2d` | large | 45.82 | 2.52 | 18.21x | 12.94 -> 2.52 | 12 | yes |
+
+**x86-64 (Intel Core i5-14600KF, Linux, CPython 3.13.15, NumPy 2.5.5, pinned)**
+
+| program | size | lazy+fuse ms | replay ms | vs lazy | before replay -> after | tape ops | exact |
+|---|---:|---:|---:|---:|---|---:|---:|
+| `scalar_recurrence` | small | 0.09 | 0.05 | 1.82x | 0.07 -> 0.05 | 4 | yes |
+| `scalar_recurrence` | large | 0.37 | 0.06 | 5.91x | 0.20 -> 0.06 | 4 | yes |
+| `array_recurrence` | small | 0.11 | 0.05 | 2.14x | 0.07 -> 0.05 | 3 | yes |
+| `array_recurrence` | large | 0.58 | 0.08 | 6.90x | 0.25 -> 0.08 | 3 | yes |
+| `order_sensitive_reduction` | small | 0.07 | 0.05 | 1.40x | 0.06 -> 0.05 | 4 | yes |
+| `order_sensitive_reduction` | large | 0.27 | 0.06 | 4.63x | 0.14 -> 0.06 | 4 | yes |
+| `stencil_1d` | small | 0.16 | 0.05 | 2.93x | 0.10 -> 0.05 | 2 | yes |
+| `stencil_1d` | large | 0.90 | 0.09 | 9.89x | 0.36 -> 0.09 | 2 | yes |
+| `stencil_2d` | small | 0.12 | 0.05 | 2.46x | 0.07 -> 0.05 | 4 | yes |
+| `stencil_2d` | large | 0.36 | 0.06 | 6.05x | 0.16 -> 0.06 | 4 | yes |
+| `stencil_3d` | small | 0.08 | 0.05 | 1.71x | 0.07 -> 0.05 | 6 | yes |
+| `stencil_3d` | large | 0.32 | 0.06 | 5.06x | 0.15 -> 0.06 | 6 | yes |
+| `overlapping_views` | small | 0.07 | 0.05 | 1.63x | 0.07 -> 0.05 | 1 | yes |
+| `overlapping_views` | large | 0.31 | 0.06 | 4.80x | 0.16 -> 0.06 | 1 | yes |
+| `seidel_2d` | small | 1.63 | 0.14 | 11.57x | 0.48 -> 0.14 | 12 | yes |
+| `seidel_2d` | large | 33.20 | 1.57 | 21.09x | 18.85 -> 1.57 | 12 | yes |
+
+Capture/transformation coverage: all scalar-dependent loop microbenchmarks
+(`scalar_recurrence`, `order_sensitive_reduction`, `array_recurrence`,
+`stencil_1d`, `stencil_2d`, `stencil_3d`, `overlapping_views`) lower to one
+`OP_FUSED_SCALAR_LOOP` plus their surrounding setup ops; `seidel_2d` replaces
+its inner recurrence loop only (12 ops total) while the two outer loops stay
+sequential in the VM.  `wdist` remains on the Phase 4 `vector-inner-batch`
+lowering; `independent_elementwise`/`independent_row_reduction` remain on
+their Phase 4 lowerings.  Corpus programs are unchanged: the only corpus loop
+node is `make_decision`'s `unknown` loop, so no corpus tape is rewritten.
+
+Rejected attempts / deferred directions:
+
+- **Reassociating reductions or vectorizing recurrences/scans** was rejected:
+  `order_sensitive_reduction` and `seidel_2d`'s inner `A[i,j] += A[i,j-1]`
+  depend on exact left-to-right floating-point order; pairwise or prefix
+  vector forms change bits.  They keep the sequential order and are fused only
+  at the scalar-operation/pointer-advance level.
+- **A full polyhedral tiling/skewing/wavefront scheduler** was deferred: the
+  measured stencil inner extents are short (6–32 cells) and the fused scalar
+  loop already gives 5–9x over prior replay on large microbenchmarks and
+  ~5x on `seidel_2d` large; a scheduler remains an optional later backend if
+  larger outer-loop extracts need it.
+- **Fusing dependent array-op bodies in `syrk`/`local_maxima`** is not
+  possible without their capture shapes (dynamic slices, `np.ndindex`/tuple
+  ops); they stay on their existing unrolled/fallback paths with no regression.
 
 
 
