@@ -137,8 +137,10 @@ class _Tracer:
     loop_frames: list[_LoopFrame] = field(default_factory=list)
     # Monotonic loop marker id source.
     loop_counter: int = 0
-    # Buffer roots whose frame argument is a LazyArray leaf; replay treats them as read-only arrays.
+    # Buffer roots whose frame argument is a LazyArray leaf.
     lazy_inputs: set[int] = field(default_factory=set)
+    # Subset of `lazy_inputs` that are unshared, writable, and eligible for transactional in-place mutation.
+    mutable_lazy_inputs: set[int] = field(default_factory=set)
 
     def current_mode(self) -> str:
         """Return the execution mode of the innermost active loop, or `record`."""
@@ -429,12 +431,13 @@ class _Tracer:
         self.ops.insert(frame.op_start, begin)
         self.ops.append(end)
 
-    def new_buf(self, kind: int, arr: np.ndarray) -> int:
+    def new_buf(self, kind: int, arr: np.ndarray, origin_obj: Any = None) -> int:
         """Allocate a buffer slot for an array.
 
         Args:
             kind: Buffer role (`BUF_INPUT` or `BUF_SCRATCH`).
             arr: Real NumPy array giving concrete shape and dtype.
+            origin_obj: Optional original Python input object (`ndarray` or `LazyArray`).
 
         Returns:
             Newly allocated buffer ID.
@@ -463,22 +466,24 @@ class _Tracer:
             strides=strides,
             contiguous=bool(arr.flags.c_contiguous),
             origin=arr if kind == _replay.BUF_INPUT else None,
+            origin_obj=(arr if origin_obj is None else origin_obj) if kind == _replay.BUF_INPUT else None,
         ))
         if kind == _replay.BUF_INPUT:
             self.input_buf_ids.add(bid)
         return bid
 
-    def new_input(self, arr: np.ndarray) -> tuple[int, np.ndarray]:
+    def new_input(self, arr: np.ndarray, origin_obj: Any = None) -> tuple[int, np.ndarray]:
         """Allocate a BUF_INPUT root and return its private tracing copy.
 
         Args:
             arr: The caller's or global array to read and potentially mutate.
+            origin_obj: Original Python argument (`ndarray` or `LazyArray` leaf).
 
         Returns:
             `(buf_id, shadow)` where `shadow` has the same shape, strides and
             values as `arr` and is the array tracing writes modify.
         """
-        bid = self.new_buf(_replay.BUF_INPUT, arr)
+        bid = self.new_buf(_replay.BUF_INPUT, arr, origin_obj=origin_obj)
         shadow = _shadow_array(arr)
         self.input_shadows[bid] = shadow
         return bid, shadow
@@ -641,7 +646,7 @@ class _Tracer:
         """
         root = self.root_buf(buf_id)
         info = self.bufs[root]
-        if root in self.lazy_inputs:
+        if root in self.lazy_inputs and root not in self.mutable_lazy_inputs:
             raise _TraceAbort("in-place mutation of lazy input unsupported")
         if root in self.input_buf_ids:
             if not info.contiguous:

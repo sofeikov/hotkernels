@@ -5,7 +5,16 @@ from typing import Any
 
 import numpy as np
 
-from .replay_ir import _BufInfo, _fused_table, _op_reads_writes, _op_writes, _replay, _root_of
+from .replay_ir import (
+    SCRATCH_ALIGN,
+    _BufInfo,
+    _fused_table,
+    _op_reads_writes,
+    _op_writes,
+    _replay,
+    _root_of,
+    _typenum_to_dtype,
+)
 
 # Opcodes that perform elementwise, partial, or read-modify-write updates rather than
 # overwriting an entire destination buffer in one instruction.
@@ -468,4 +477,137 @@ def _optimize_tape(
                 b.parent = _resolve_remap(buf_remap, b.parent)
 
     return ops
+
+
+def _plan_scratch_arena(
+    ops: list[dict[str, Any]],
+    bufs: list[_BufInfo],
+    output_buf_ids: set[int],
+    used_bufs: set[int],
+) -> tuple[dict[int, int], int]:
+    """Pack non-overlapping scratch buffers into one 64-byte-aligned arena.
+
+    Args:
+        ops: Final optimised tape instruction list.
+        bufs: Tape buffer metadata list.
+        output_buf_ids: Buffer IDs returned directly to callers.
+        used_bufs: Set of buffer IDs kept live after DCE and view expansion.
+
+    Returns:
+        `(offsets, arena_bytes)` where `offsets` maps each live `BUF_SCRATCH` ID
+        to its byte offset inside the shared arena and `arena_bytes` is the
+        aligned total arena size in bytes.
+    """
+    def _expand_ancestors(ids: list[int]) -> list[int]:
+        """Return `ids` plus all `BUF_VIEW` ancestor buffer IDs."""
+        out: list[int] = []
+        seen: set[int] = set()
+        stack = list(ids)
+        while stack:
+            bid = stack.pop()
+            if bid in seen:
+                continue
+            seen.add(bid)
+            out.append(bid)
+            parent = bufs[bid].parent
+            if parent >= 0:
+                stack.append(parent)
+        return out
+
+    first_use: dict[int, int] = {}
+    last_use: dict[int, int] = {}
+    first_full_write: dict[int, bool] = {}
+    has_partial_write: set[int] = set()
+
+    for idx, op in enumerate(ops):
+        reads, written = _op_reads_writes(op)
+        writes = _op_writes(op)
+        for b in _expand_ancestors(reads):
+            if b not in first_use:
+                first_use[b] = idx
+                first_full_write[b] = False
+            last_use[b] = idx
+        for w in writes:
+            is_full = (
+                written == w
+                and w not in reads
+                and op["opcode"] not in _PARTIAL_WRITE_OPCODES
+                and bufs[w].kind == _replay.BUF_SCRATCH
+            )
+            if not is_full:
+                has_partial_write.update(_expand_ancestors([w]))
+            for anc in _expand_ancestors([w]):
+                if anc not in first_use:
+                    first_use[anc] = idx
+                    first_full_write[anc] = (anc == w and is_full)
+                last_use[anc] = idx
+
+    # Returned view bases must remain intact until return materialisation.
+    for bid in used_bufs:
+        if bid not in first_use and bufs[bid].kind == _replay.BUF_SCRATCH:
+            first_use[bid] = 0
+            last_use[bid] = len(ops)
+            first_full_write[bid] = False
+
+    # Extend live ranges across enclosing loops and conservatively pin partially
+    # initialised buffers so dirty bytes are never overwritten by another slot.
+    for loop_begin, loop_end in _loop_spans(ops):
+        for bid, b in enumerate(bufs):
+            if b.kind != _replay.BUF_SCRATCH or bid not in first_use:
+                continue
+            fu = first_use[bid]
+            lu = last_use[bid]
+            if not (fu < loop_end and lu > loop_begin):
+                continue
+            if (
+                fu < loop_begin
+                or lu > loop_end
+                or not first_full_write.get(bid, False)
+                or bid in has_partial_write
+            ):
+                first_use[bid] = min(fu, loop_begin)
+                last_use[bid] = max(lu, loop_end)
+
+    for bid in list(first_use):
+        if bufs[bid].kind == _replay.BUF_SCRATCH and (
+            not first_full_write.get(bid, False) or bid in has_partial_write
+        ):
+            first_use[bid] = 0
+            last_use[bid] = max(last_use[bid], len(ops))
+
+    scratch_ids = [
+        bid for bid, b in enumerate(bufs)
+        if bid in used_bufs and b.kind == _replay.BUF_SCRATCH and bid not in output_buf_ids
+    ]
+    scratch_ids.sort(key=lambda bid: (first_use.get(bid, 0), bid))
+
+    # Placed intervals: list of (start_op, end_op, offset, aligned_size).
+    placed: list[tuple[int, int, int, int]] = []
+    offsets: dict[int, int] = {}
+    arena_bytes = 0
+
+    for bid in scratch_ids:
+        b = bufs[bid]
+        nelems = 1
+        for d in b.shape:
+            nelems *= d
+        nbytes = max(nelems, 1) * _typenum_to_dtype(b.typenum).itemsize
+        aligned = ((nbytes + SCRATCH_ALIGN - 1) // SCRATCH_ALIGN) * SCRATCH_ALIGN
+        start = first_use.get(bid, 0)
+        end = last_use.get(bid, len(ops))
+        conflicts = sorted(
+            ((poff, poff + psize) for (ps, pe, poff, psize) in placed if not (pe < start or end < ps)),
+            key=lambda iv: iv[0],
+        )
+        candidate = 0
+        for c_start, c_end in conflicts:
+            if candidate + aligned <= c_start:
+                break
+            if candidate < c_end:
+                candidate = ((c_end + SCRATCH_ALIGN - 1) // SCRATCH_ALIGN) * SCRATCH_ALIGN
+        offsets[bid] = candidate
+        placed.append((start, end, candidate, aligned))
+        arena_bytes = max(arena_bytes, candidate + aligned)
+
+    return offsets, arena_bytes
 

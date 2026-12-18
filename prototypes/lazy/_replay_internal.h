@@ -67,6 +67,9 @@
 #define MAX_TRACE_FAILS 2
 #define SCRATCH_ALIGN 64
 #define PW_BLOCKSIZE 128
+#define MAX_PENDING_SKIPS 32
+#define MAX_TAPE_SCRATCH_BYTES (32ULL * 1024ULL * 1024ULL)
+#define MAX_TOTAL_SCRATCH_BYTES (128ULL * 1024ULL * 1024ULL)
 
 /* Normalized 4-bit FP exception mask matching ARM64 FPSR bits 0..3. */
 #define FP_INVALID   0x1U
@@ -684,6 +687,8 @@ typedef struct {
     npy_intp nelems;
     size_t nbytes;
     void *scratch_ptr;     /* 64-byte aligned, non-NULL iff kind == BUF_SCRATCH */
+    size_t scratch_offset; /* byte offset within Tape.scratch_arena for BUF_SCRATCH */
+    int owns_scratch;      /* 1 if scratch_ptr is a standalone malloc, 0 if inside scratch_arena */
     void *base_ptr;        /* working pointer during tape_execute */
     int parent;            /* parent buffer id for BUF_VIEW, else -1 */
     npy_intp offset;       /* byte offset from parent pointer for BUF_VIEW */
@@ -725,6 +730,8 @@ enum {
     IN_SCALAR_BOOL = 10,   /* exact Python bool argument == expected_bool */
     IN_SCALAR_COMPLEX = 11,/* exact Python complex argument == (expected_float_bits, expected_imag_bits) */
     IN_NP_SCALAR = 12,     /* exact NumPy scalar argument (type + raw bytes) */
+    IN_DICT_LAZY_ARRAY = 13,   /* concrete LazyArray leaf or ndarray at localsplus[arg_idx][key] */
+    IN_GLOBAL_LAZY_ARRAY = 14, /* concrete LazyArray leaf or ndarray at f_globals[key] */
 };
 
 typedef struct {
@@ -743,6 +750,7 @@ typedef struct {
     int dict_fast_idx;     /* index into InputSpec of associated IN_DICT_FAST, or -1 */
     PyArrayObject *cached_arr; /* borrowed when fast dict matches */
     PyArrayObject *cur_arr;    /* borrowed pointer for the current call only (for RET_INPUT_ARRAY/RET_VIEW) */
+    PyObject *cur_obj;         /* borrowed original input object for RET_INPUT_ARRAY (may be LazyArray) */
     /* For IN_INT_LIST: */
     int list_len;
     int dyn_offset;
@@ -757,9 +765,12 @@ typedef struct {
     int expected_scalar_size;
     /* For IN_MODULE: strong ref to the exact module object passed at trace time. */
     PyObject *expected_module;
-    /* For IN_LAZY_ARRAY: cached LazyArray/_Cell type objects and strong ref to last extracted array. */
+    /* For IN_LAZY_ARRAY / IN_DICT_LAZY_ARRAY / IN_GLOBAL_LAZY_ARRAY:
+     * cached LazyArray/_Cell/graph objects, borrowed cached lazy obj, and strong ref to extracted array. */
     PyObject *lazy_array_type;
     PyObject *lazy_cell_type;
+    PyObject *lazy_graph_mod;
+    PyObject *cached_lazy_obj; /* borrowed when watched dict matches */
     PyObject *cached_owned;
 } InputSpec;
 
@@ -970,6 +981,8 @@ typedef struct Tape {
 
     int n_bufs;
     BufSpec *bufs;
+    void *scratch_arena;      /* single 64-byte-aligned arena shared by BUF_SCRATCH slots */
+    size_t scratch_arena_bytes;
     void **live_ptrs;      /* working pointer table during replay */
     PyArrayObject **out_arrs; /* freshly allocated outputs for BUF_OUTPUT slots */
 
@@ -993,11 +1006,14 @@ typedef struct Tape {
 typedef struct CodeEntry {
     uint64_t gen;
     uint32_t calls;
+    uint8_t pending_skips;
     int rejected;
     int trace_fails;
     int n_tapes;
     Tape *tapes[MAX_TAPES];
     PyObject *outer_runner;
+    struct CodeEntry *prev;
+    struct CodeEntry *next;
 } CodeEntry;
 
 typedef struct {
@@ -1038,6 +1054,16 @@ extern PyObject *replay_str_node;
 extern PyObject *replay_str_operation;
 extern PyObject *replay_str_failure;
 extern PyObject *replay_str_value;
+extern PyObject *replay_str__steps;
+extern PyObject *replay_str__seen;
+extern PyObject *replay_str_strict;
+extern PyObject *replay_str_doubted;
+extern PyObject *replay_str_doubtful;
+extern PyObject *replay_str_observer;
+extern size_t replay_total_scratch_bytes;
+extern CodeEntry *replay_live_entries;
+
+CodeEntry *replay_code_entry_alloc(void);
 
 /* ------------------------------------------------------------------------- */
 /* CPython 3.12-3.14 PEP 523 frame shim                                      */

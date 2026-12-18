@@ -229,13 +229,28 @@ replay_tape_free(Tape *t)
         Py_XDECREF(t->inputs[i].expected_scalar_type);
         Py_XDECREF(t->inputs[i].lazy_array_type);
         Py_XDECREF(t->inputs[i].lazy_cell_type);
+        Py_XDECREF(t->inputs[i].lazy_graph_mod);
         Py_XDECREF(t->inputs[i].cached_owned);
         replay_watched_dict_decref(t->inputs[i].dict_wd);
         free(t->inputs[i].dyn_bounds);
     }
     free(t->inputs);
     for (int i = 0; i < t->n_bufs; i++) {
-        free(t->bufs[i].scratch_ptr);
+        if (t->bufs[i].owns_scratch) {
+            free(t->bufs[i].scratch_ptr);
+        }
+    }
+    if (t->scratch_arena != NULL) {
+        free(t->scratch_arena);
+        t->scratch_arena = NULL;
+    }
+    if (t->scratch_arena_bytes > 0) {
+        if (replay_total_scratch_bytes >= t->scratch_arena_bytes) {
+            replay_total_scratch_bytes -= t->scratch_arena_bytes;
+        } else {
+            replay_total_scratch_bytes = 0;
+        }
+        t->scratch_arena_bytes = 0;
     }
     free(t->bufs);
     free(t->live_ptrs);
@@ -262,6 +277,23 @@ replay_tape_free(Tape *t)
     free(t);
 }
 
+CodeEntry *
+replay_code_entry_alloc(void)
+{
+    CodeEntry *e = (CodeEntry *)calloc(1, sizeof(CodeEntry));
+    if (e == NULL) {
+        return NULL;
+    }
+    e->gen = replay_generation;
+    e->prev = NULL;
+    e->next = replay_live_entries;
+    if (replay_live_entries != NULL) {
+        replay_live_entries->prev = e;
+    }
+    replay_live_entries = e;
+    return e;
+}
+
 void
 replay_code_entry_clear_tapes(CodeEntry *e)
 {
@@ -280,6 +312,16 @@ replay_code_entry_free(void *ptr)
         return;
     }
     CodeEntry *e = (CodeEntry *)ptr;
+    if (e->prev != NULL) {
+        e->prev->next = e->next;
+    } else if (replay_live_entries == e) {
+        replay_live_entries = e->next;
+    }
+    if (e->next != NULL) {
+        e->next->prev = e->prev;
+    }
+    e->prev = NULL;
+    e->next = NULL;
     replay_code_entry_clear_tapes(e);
     free(e);
 }
@@ -427,11 +469,10 @@ replay_py_register_tape(PyObject *self, PyObject *args)
     }
     CodeEntry *entry = (extra == NULL || extra == REJECTED_SENTINEL) ? NULL : (CodeEntry *)extra;
     if (entry == NULL) {
-        entry = (CodeEntry *)calloc(1, sizeof(CodeEntry));
+        entry = replay_code_entry_alloc();
         if (entry == NULL) return PyErr_NoMemory();
-        entry->gen = replay_generation;
         if (PyUnstable_Code_SetExtra(code_obj, replay_code_extra_index, entry) < 0) {
-            free(entry);
+            replay_code_entry_free(entry);
             return NULL;
         }
     }
@@ -575,12 +616,58 @@ replay_py_register_tape(PyObject *self, PyObject *args)
             Py_DECREF(terms_seq);
         }
         if (bs->kind == BUF_SCRATCH) {
-            size_t alloc_sz = ((bs->nbytes + SCRATCH_ALIGN - 1) / SCRATCH_ALIGN) * SCRATCH_ALIGN;
-            if (posix_memalign(&bs->scratch_ptr, SCRATCH_ALIGN, alloc_sz) != 0) {
-                bs->scratch_ptr = NULL;
-                goto oom;
+            PyObject *off_obj = PyDict_GetItemString(b, "scratch_offset");
+            if (off_obj != NULL && off_obj != Py_None) {
+                Py_ssize_t off = PyLong_AsSsize_t(off_obj);
+                if (off < 0 || (size_t)off % SCRATCH_ALIGN != 0) goto fail;
+                bs->scratch_offset = (size_t)off;
             }
-            memset(bs->scratch_ptr, 0, alloc_sz);
+        }
+    }
+
+    /* Single shared 64-byte-aligned scratch arena bounded per-tape and globally. */
+    size_t arena_req = 0;
+    PyObject *arena_obj = PyDict_GetItemString(spec, "scratch_arena_bytes");
+    if (arena_obj != NULL && arena_obj != Py_None) {
+        Py_ssize_t val = PyLong_AsSsize_t(arena_obj);
+        if (val < 0) goto fail;
+        arena_req = (size_t)val;
+    } else {
+        for (int i = 0; i < t->n_bufs; i++) {
+            if (t->bufs[i].kind == BUF_SCRATCH) {
+                size_t aligned = ((t->bufs[i].nbytes + SCRATCH_ALIGN - 1) / SCRATCH_ALIGN) * SCRATCH_ALIGN;
+                t->bufs[i].scratch_offset = arena_req;
+                arena_req += aligned;
+            }
+        }
+    }
+    for (int i = 0; i < t->n_bufs; i++) {
+        if (t->bufs[i].kind == BUF_SCRATCH) {
+            if (t->bufs[i].scratch_offset > arena_req ||
+                t->bufs[i].nbytes > arena_req - t->bufs[i].scratch_offset) {
+                goto fail;
+            }
+        }
+    }
+    if (arena_req > 0) {
+        size_t alloc_sz = ((arena_req + SCRATCH_ALIGN - 1) / SCRATCH_ALIGN) * SCRATCH_ALIGN;
+        if (alloc_sz > MAX_TAPE_SCRATCH_BYTES) goto fail;
+        if (alloc_sz > MAX_TOTAL_SCRATCH_BYTES ||
+            replay_total_scratch_bytes > MAX_TOTAL_SCRATCH_BYTES - alloc_sz) {
+            goto fail;
+        }
+        if (posix_memalign(&t->scratch_arena, SCRATCH_ALIGN, alloc_sz) != 0) {
+            t->scratch_arena = NULL;
+            goto oom;
+        }
+        memset(t->scratch_arena, 0, alloc_sz);
+        t->scratch_arena_bytes = alloc_sz;
+        replay_total_scratch_bytes += alloc_sz;
+        for (int i = 0; i < t->n_bufs; i++) {
+            if (t->bufs[i].kind == BUF_SCRATCH) {
+                t->bufs[i].scratch_ptr = (char *)t->scratch_arena + t->bufs[i].scratch_offset;
+                t->bufs[i].owns_scratch = 0;
+            }
         }
     }
 
@@ -596,7 +683,8 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         in->arg_idx = (int)PyLong_AsLong(PyDict_GetItemString(d, "arg_idx"));
         in->dict_fast_idx = -1;
         if (in->kind == IN_ARG_ARRAY || in->kind == IN_DICT_ARRAY || in->kind == IN_GLOBAL_ARRAY
-                || in->kind == IN_LAZY_ARRAY) {
+                || in->kind == IN_LAZY_ARRAY || in->kind == IN_DICT_LAZY_ARRAY
+                || in->kind == IN_GLOBAL_LAZY_ARRAY) {
             in->buf_id = (int)PyLong_AsLong(PyDict_GetItemString(d, "buf_id"));
             in->typenum = (int)PyLong_AsLong(PyDict_GetItemString(d, "typenum"));
             in->ndim = parse_int_tuple(PyDict_GetItemString(d, "shape"), in->dims, MAX_DIMS);
@@ -614,12 +702,23 @@ replay_py_register_tape(PyObject *self, PyObject *args)
             if (carr != NULL && PyArray_CheckExact(carr)) {
                 in->cached_arr = (PyArrayObject *)carr; /* borrowed; valid while watched dict matches */
             }
-            if (in->kind == IN_LAZY_ARRAY) {
+            PyObject *clazy = PyDict_GetItemString(d, "cached_lazy_obj");
+            if (clazy != NULL && clazy != Py_None) {
+                in->cached_lazy_obj = clazy; /* borrowed; valid while watched dict matches */
+            }
+            if (in->kind == IN_LAZY_ARRAY || in->kind == IN_DICT_LAZY_ARRAY
+                    || in->kind == IN_GLOBAL_LAZY_ARRAY) {
                 PyObject *lat = PyDict_GetItemString(d, "lazy_array_type");
                 PyObject *lct = PyDict_GetItemString(d, "lazy_cell_type");
                 if (lat == NULL || !PyType_Check(lat) || lct == NULL || !PyType_Check(lct)) goto fail;
                 in->lazy_array_type = Py_NewRef(lat);
                 in->lazy_cell_type = Py_NewRef(lct);
+                PyObject *lgm = PyDict_GetItemString(d, "lazy_graph_mod");
+                if (lgm != NULL && lgm != Py_None) {
+                    in->lazy_graph_mod = Py_NewRef(lgm);
+                } else if (in->buf_id >= 0 && in->buf_id < t->n_bufs && t->bufs[in->buf_id].mutated) {
+                    goto fail;
+                }
             }
         } else if (in->kind == IN_DICT_FAST) {
             PyObject *dobj = PyDict_GetItemString(d, "dict_obj");

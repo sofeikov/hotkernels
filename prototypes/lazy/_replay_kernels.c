@@ -323,6 +323,81 @@ replay_exec_binary_gen(const BufSpec *in0, const BufSpec *in1, BufSpec *out,
     }
 }
 
+static int
+cast_row_fast(const char *sp, int src_type, char *dp, int dst_type, npy_intp n)
+{
+    if (src_type == NPY_FLOAT && dst_type == NPY_DOUBLE) {
+        const float *s = (const float *)sp;
+        double *d = (double *)dp;
+        for (npy_intp i = 0; i < n; i++) d[i] = (double)s[i];
+        return 1;
+    }
+    if (src_type == NPY_DOUBLE && dst_type == NPY_FLOAT) {
+        const double *s = (const double *)sp;
+        float *d = (float *)dp;
+        for (npy_intp i = 0; i < n; i++) d[i] = (float)s[i];
+        return 1;
+    }
+    if (src_type == NPY_INT64 && dst_type == NPY_DOUBLE) {
+        const int64_t *s = (const int64_t *)sp;
+        double *d = (double *)dp;
+        for (npy_intp i = 0; i < n; i++) d[i] = (double)s[i];
+        return 1;
+    }
+    if (src_type == NPY_INT32 && dst_type == NPY_DOUBLE) {
+        const int32_t *s = (const int32_t *)sp;
+        double *d = (double *)dp;
+        for (npy_intp i = 0; i < n; i++) d[i] = (double)s[i];
+        return 1;
+    }
+    if (src_type == NPY_INT32 && dst_type == NPY_FLOAT) {
+        const int32_t *s = (const int32_t *)sp;
+        float *d = (float *)dp;
+        for (npy_intp i = 0; i < n; i++) d[i] = (float)s[i];
+        return 1;
+    }
+    if (src_type == NPY_BOOL && dst_type == NPY_FLOAT) {
+        const npy_bool *s = (const npy_bool *)sp;
+        float *d = (float *)dp;
+        for (npy_intp i = 0; i < n; i++) d[i] = s[i] ? 1.0f : 0.0f;
+        return 1;
+    }
+    if (src_type == NPY_BOOL && dst_type == NPY_DOUBLE) {
+        const npy_bool *s = (const npy_bool *)sp;
+        double *d = (double *)dp;
+        for (npy_intp i = 0; i < n; i++) d[i] = s[i] ? 1.0 : 0.0;
+        return 1;
+    }
+    if (src_type == NPY_FLOAT && dst_type == NPY_CDOUBLE) {
+        const float *s = (const float *)sp;
+        double *d = (double *)dp;
+        for (npy_intp i = 0; i < n; i++) {
+            d[2 * i] = (double)s[i];
+            d[2 * i + 1] = 0.0;
+        }
+        return 1;
+    }
+    if (src_type == NPY_DOUBLE && dst_type == NPY_CDOUBLE) {
+        const double *s = (const double *)sp;
+        double *d = (double *)dp;
+        for (npy_intp i = 0; i < n; i++) {
+            d[2 * i] = s[i];
+            d[2 * i + 1] = 0.0;
+        }
+        return 1;
+    }
+    if (src_type == NPY_CFLOAT && dst_type == NPY_CDOUBLE) {
+        const float *s = (const float *)sp;
+        double *d = (double *)dp;
+        for (npy_intp i = 0; i < n; i++) {
+            d[2 * i] = (double)s[2 * i];
+            d[2 * i + 1] = (double)s[2 * i + 1];
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int
 replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_type)
 {
@@ -335,7 +410,10 @@ replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_typ
         if (n > 0) return replay_cast_bytes(sp, src_type, dp, dst_type);
         return 1;
     }
-    if (src->ndim == 1 && src->strides[0] == se) {
+    if (buf_is_c_contiguous(src)) {
+        if (cast_row_fast(sp, src_type, dp, dst_type, n)) {
+            return 1;
+        }
         for (npy_intp i = 0; i < n; i++) {
             if (!replay_cast_bytes(sp + i * se, src_type, dp + i * de, dst_type)) return 0;
         }
@@ -350,6 +428,9 @@ replay_exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_typ
                 npy_intp coord = rem % src->dims[d];
                 rem /= src->dims[d];
                 off += coord * src->strides[d];
+            }
+            if (cast_row_fast(sp + off, src_type, dp + (oi * inner) * de, dst_type, inner)) {
+                continue;
             }
             for (npy_intp j = 0; j < inner; j++) {
                 if (!replay_cast_bytes(sp + off + j * se, src_type, dp + (oi * inner + j) * de, dst_type)) {
@@ -603,34 +684,130 @@ replay_exec_reduce_last(BufSpec *in, BufSpec *out, int subop, int typenum, npy_i
                 const float *rf = (const float *)row;
                 float *df = (float *)(dst + r * (npy_intp)sizeof(float));
                 float m = rf[0];
-                if (!isnan(m)) {
-                    for (npy_intp j = 1; j < rowlen; j++) {
-                        float v = rf[j];
-                        if (isnan(v)) { m = v; break; }
-                        if (subop == RED_MAX) {
-                            if (v > m || (v == 0.0f && m == 0.0f && !signbit(v))) m = v;
-                        } else {
-                            if (v < m || (v == 0.0f && m == 0.0f && signbit(v))) m = v;
+                int exact_done = 0;
+                if (rowlen >= 8) {
+                    float m0 = rf[0], m1 = rf[1], m2 = rf[2], m3 = rf[3];
+                    int special = (m0 != m0) | (m1 != m1) | (m2 != m2) | (m3 != m3);
+                    npy_intp j = 4;
+                    if (subop == RED_MAX) {
+                        for (; j + 4 <= rowlen; j += 4) {
+                            float v0 = rf[j], v1 = rf[j + 1], v2 = rf[j + 2], v3 = rf[j + 3];
+                            special |= (v0 != v0) | (v1 != v1) | (v2 != v2) | (v3 != v3);
+                            m0 = v0 > m0 ? v0 : m0;
+                            m1 = v1 > m1 ? v1 : m1;
+                            m2 = v2 > m2 ? v2 : m2;
+                            m3 = v3 > m3 ? v3 : m3;
+                        }
+                        m0 = m0 > m1 ? m0 : m1;
+                        m2 = m2 > m3 ? m2 : m3;
+                        m = m0 > m2 ? m0 : m2;
+                        for (; j < rowlen; j++) {
+                            float v = rf[j];
+                            special |= (v != v);
+                            m = v > m ? v : m;
+                        }
+                    } else {
+                        for (; j + 4 <= rowlen; j += 4) {
+                            float v0 = rf[j], v1 = rf[j + 1], v2 = rf[j + 2], v3 = rf[j + 3];
+                            special |= (v0 != v0) | (v1 != v1) | (v2 != v2) | (v3 != v3);
+                            m0 = v0 < m0 ? v0 : m0;
+                            m1 = v1 < m1 ? v1 : m1;
+                            m2 = v2 < m2 ? v2 : m2;
+                            m3 = v3 < m3 ? v3 : m3;
+                        }
+                        m0 = m0 < m1 ? m0 : m1;
+                        m2 = m2 < m3 ? m2 : m3;
+                        m = m0 < m2 ? m0 : m2;
+                        for (; j < rowlen; j++) {
+                            float v = rf[j];
+                            special |= (v != v);
+                            m = v < m ? v : m;
                         }
                     }
+                    if (!special && m != 0.0f) {
+                        *df = m;
+                        exact_done = 1;
+                    }
                 }
-                *df = m;
+                if (!exact_done) {
+                    m = rf[0];
+                    if (!isnan(m)) {
+                        for (npy_intp j = 1; j < rowlen; j++) {
+                            float v = rf[j];
+                            if (isnan(v)) { m = v; break; }
+                            if (subop == RED_MAX) {
+                                if (v > m || (v == 0.0f && m == 0.0f && !signbit(v))) m = v;
+                            } else {
+                                if (v < m || (v == 0.0f && m == 0.0f && signbit(v))) m = v;
+                            }
+                        }
+                    }
+                    *df = m;
+                }
             } else if (typenum == NPY_DOUBLE) {
                 const double *rd = (const double *)row;
                 double *dd = (double *)(dst + r * (npy_intp)sizeof(double));
                 double m = rd[0];
-                if (!isnan(m)) {
-                    for (npy_intp j = 1; j < rowlen; j++) {
-                        double v = rd[j];
-                        if (isnan(v)) { m = v; break; }
-                        if (subop == RED_MAX) {
-                            if (v > m || (v == 0.0 && m == 0.0 && !signbit(v))) m = v;
-                        } else {
-                            if (v < m || (v == 0.0 && m == 0.0 && signbit(v))) m = v;
+                int exact_done = 0;
+                if (rowlen >= 8) {
+                    double m0 = rd[0], m1 = rd[1], m2 = rd[2], m3 = rd[3];
+                    int special = (m0 != m0) | (m1 != m1) | (m2 != m2) | (m3 != m3);
+                    npy_intp j = 4;
+                    if (subop == RED_MAX) {
+                        for (; j + 4 <= rowlen; j += 4) {
+                            double v0 = rd[j], v1 = rd[j + 1], v2 = rd[j + 2], v3 = rd[j + 3];
+                            special |= (v0 != v0) | (v1 != v1) | (v2 != v2) | (v3 != v3);
+                            m0 = v0 > m0 ? v0 : m0;
+                            m1 = v1 > m1 ? v1 : m1;
+                            m2 = v2 > m2 ? v2 : m2;
+                            m3 = v3 > m3 ? v3 : m3;
+                        }
+                        m0 = m0 > m1 ? m0 : m1;
+                        m2 = m2 > m3 ? m2 : m3;
+                        m = m0 > m2 ? m0 : m2;
+                        for (; j < rowlen; j++) {
+                            double v = rd[j];
+                            special |= (v != v);
+                            m = v > m ? v : m;
+                        }
+                    } else {
+                        for (; j + 4 <= rowlen; j += 4) {
+                            double v0 = rd[j], v1 = rd[j + 1], v2 = rd[j + 2], v3 = rd[j + 3];
+                            special |= (v0 != v0) | (v1 != v1) | (v2 != v2) | (v3 != v3);
+                            m0 = v0 < m0 ? v0 : m0;
+                            m1 = v1 < m1 ? v1 : m1;
+                            m2 = v2 < m2 ? v2 : m2;
+                            m3 = v3 < m3 ? v3 : m3;
+                        }
+                        m0 = m0 < m1 ? m0 : m1;
+                        m2 = m2 < m3 ? m2 : m3;
+                        m = m0 < m2 ? m0 : m2;
+                        for (; j < rowlen; j++) {
+                            double v = rd[j];
+                            special |= (v != v);
+                            m = v < m ? v : m;
                         }
                     }
+                    if (!special && m != 0.0) {
+                        *dd = m;
+                        exact_done = 1;
+                    }
                 }
-                *dd = m;
+                if (!exact_done) {
+                    m = rd[0];
+                    if (!isnan(m)) {
+                        for (npy_intp j = 1; j < rowlen; j++) {
+                            double v = rd[j];
+                            if (isnan(v)) { m = v; break; }
+                            if (subop == RED_MAX) {
+                                if (v > m || (v == 0.0 && m == 0.0 && !signbit(v))) m = v;
+                            } else {
+                                if (v < m || (v == 0.0 && m == 0.0 && signbit(v))) m = v;
+                            }
+                        }
+                    }
+                    *dd = m;
+                }
             }
         }
     }

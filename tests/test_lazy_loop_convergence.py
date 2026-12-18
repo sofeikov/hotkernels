@@ -229,8 +229,8 @@ def test_lazy_array_c_extraction_direct_held_and_plain_fallback() -> None:
 
 # Test sizes and constants for `_fused` and `outer_loop` convergence checks (#547).
 _SMALL_VEC = 128
-_OUTER_VEC = 70_000
-_OUTER_GRID = (260, 260)
+_OUTER_VEC = 270_000
+_OUTER_GRID = (520, 520)
 _WAVE_SIZE = 64
 _WAVE_SPACING = 0.05
 _GRAY_SCOTT_SIDE = 34

@@ -176,10 +176,14 @@ SCALAR_BINARY_OPS = (
 DEFAULT_WARMUP = 2
 # Maximum trace length accepted by the MVP (guards against huge unrolled loops).
 MAX_TAPE_OPS = 65_536
-# Maximum elements for a single loop-local/scratch array in a small/medium replay tape.
-MAX_TAPE_ELEMS = 65_536
+# Maximum elements for a single loop-local/scratch array in a small/medium replay tape
+# (262,144 elements = 1 MiB float32 / 2 MiB float64, fitting L2/L3 cache).
+MAX_TAPE_ELEMS = 262_144
 # Maximum elements for a base input/output buffer when a counted loop only touches bounded views/rows.
 MAX_TAPE_BASE_ELEMS = 4_000_000
+# Byte alignment and per-tape scratch arena cap (32 MiB).
+SCRATCH_ALIGN = 64
+MAX_TAPE_SCRATCH_BYTES = 32 * 1024 * 1024
 # Dependence class names, full classifications and applied lowerings of loop nodes per code object.
 _LOOP_CLASSES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _LOOP_CLASSIFICATIONS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -553,6 +557,8 @@ class _BufInfo:
     contiguous: bool = False
     # Original caller/global array for a BUF_INPUT root, else None.
     origin: np.ndarray | None = None
+    # Original Python input object for RET_INPUT_ARRAY (preserves LazyArray identity).
+    origin_obj: Any = None
     # Dynamic byte-offset terms for a dynamic BUF_VIEW: (dyn_idx, byte_coeff) pairs.
     dyn_terms: tuple[tuple[int, int], ...] = ()
 

@@ -52,13 +52,45 @@ buf_byte_span(const BufSpec *b, const void *data, uintptr_t *lo, uintptr_t *hi)
     *hi = (uintptr_t)((intptr_t)base + max_off + (npy_intp)dtype_itemsize(b->typenum));
 }
 
+static int
+lazy_observer_active(const InputSpec *in)
+{
+    if (in->lazy_graph_mod == NULL) {
+        return 1;
+    }
+    PyObject *obs = PyObject_GetAttr(in->lazy_graph_mod, replay_str_observer);
+    if (obs == NULL) {
+        PyErr_Clear();
+        return 1;
+    }
+    int active = (obs != Py_None);
+    Py_DECREF(obs);
+    return active;
+}
+
 static PyObject *
-extract_lazy_array_c(PyObject *arg, const InputSpec *in)
+extract_lazy_array_c(PyObject *arg, const InputSpec *in, int require_mutable)
 {
     if (PyArray_CheckExact(arg)) {
+        if (require_mutable && !PyArray_ISWRITEABLE((PyArrayObject *)arg)) {
+            return NULL;
+        }
         return Py_NewRef(arg);
     }
     if (in->lazy_array_type == NULL || !PyObject_TypeCheck(arg, (PyTypeObject *)in->lazy_array_type)) {
+        return NULL;
+    }
+    PyObject *steps = PyObject_GetAttr(arg, replay_str__steps);
+    if (steps == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    int no_steps = (PyTuple_CheckExact(steps) && PyTuple_GET_SIZE(steps) == 0);
+    Py_DECREF(steps);
+    if (!no_steps) {
+        return NULL;
+    }
+    if (require_mutable && lazy_observer_active(in)) {
         return NULL;
     }
     PyObject *held = PyObject_GetAttr(arg, replay_str__held);
@@ -67,46 +99,120 @@ extract_lazy_array_c(PyObject *arg, const InputSpec *in)
         return NULL;
     }
     if (PyArray_CheckExact(held)) {
+        PyObject *seen = PyObject_GetAttr(arg, replay_str__seen);
+        if (seen == NULL) {
+            PyErr_Clear();
+            Py_DECREF(held);
+            return NULL;
+        }
+        int not_strict = (seen == Py_None) ||
+            (PyTuple_CheckExact(seen) && PyTuple_GET_SIZE(seen) >= 2 &&
+             PyTuple_GET_ITEM(seen, 1) == Py_False);
+        Py_DECREF(seen);
+        if (!not_strict) {
+            Py_DECREF(held);
+            return NULL;
+        }
+        if (require_mutable && !PyArray_ISWRITEABLE((PyArrayObject *)held)) {
+            Py_DECREF(held);
+            return NULL;
+        }
         return held;
     }
     if (in->lazy_cell_type != NULL && (PyObject *)Py_TYPE(held) == in->lazy_cell_type) {
         PyObject *node = PyObject_GetAttr(held, replay_str_node);
-        Py_DECREF(held);
         if (node == NULL) {
             PyErr_Clear();
+            Py_DECREF(held);
             return NULL;
         }
         PyObject *op = PyObject_GetAttr(node, replay_str_operation);
         if (op == NULL) {
             PyErr_Clear();
             Py_DECREF(node);
+            Py_DECREF(held);
             return NULL;
         }
         int op_ok = (op == Py_None);
         Py_DECREF(op);
         if (!op_ok) {
             Py_DECREF(node);
+            Py_DECREF(held);
             return NULL;
         }
         PyObject *fail = PyObject_GetAttr(node, replay_str_failure);
         if (fail == NULL) {
             PyErr_Clear();
             Py_DECREF(node);
+            Py_DECREF(held);
             return NULL;
         }
         int fail_ok = (fail == Py_None);
         Py_DECREF(fail);
         if (!fail_ok) {
             Py_DECREF(node);
+            Py_DECREF(held);
             return NULL;
         }
+        PyObject *strict = PyObject_GetAttr(node, replay_str_strict);
+        if (strict == NULL) {
+            PyErr_Clear();
+            Py_DECREF(node);
+            Py_DECREF(held);
+            return NULL;
+        }
+        int not_strict = (strict == Py_False);
+        Py_DECREF(strict);
+        if (!not_strict) {
+            Py_DECREF(node);
+            Py_DECREF(held);
+            return NULL;
+        }
+        if (require_mutable) {
+            /* Exclusive ownership: held is referenced only by arg._held + local held,
+             * and node is referenced only by held.node + local node. */
+            if (Py_REFCNT(held) != 2 || Py_REFCNT(node) != 2) {
+                Py_DECREF(node);
+                Py_DECREF(held);
+                return NULL;
+            }
+            PyObject *doubted = PyObject_GetAttr(held, replay_str_doubted);
+            if (doubted == NULL) {
+                PyErr_Clear();
+                Py_DECREF(node);
+                Py_DECREF(held);
+                return NULL;
+            }
+            int doubted_ok = (doubted == Py_False);
+            Py_DECREF(doubted);
+            if (!doubted_ok) {
+                Py_DECREF(node);
+                Py_DECREF(held);
+                return NULL;
+            }
+            PyObject *doubtful = PyObject_GetAttr(held, replay_str_doubtful);
+            if (doubtful == NULL) {
+                PyErr_Clear();
+                Py_DECREF(node);
+                Py_DECREF(held);
+                return NULL;
+            }
+            int doubtful_ok = (doubtful == Py_None);
+            Py_DECREF(doubtful);
+            if (!doubtful_ok) {
+                Py_DECREF(node);
+                Py_DECREF(held);
+                return NULL;
+            }
+        }
+        Py_DECREF(held);
         PyObject *val = PyObject_GetAttr(node, replay_str_value);
         Py_DECREF(node);
         if (val == NULL) {
             PyErr_Clear();
             return NULL;
         }
-        if (PyArray_CheckExact(val)) {
+        if (PyArray_CheckExact(val) && (!require_mutable || PyArray_ISWRITEABLE((PyArrayObject *)val))) {
             return val;
         }
         Py_DECREF(val);
@@ -121,7 +227,9 @@ tape_release_lazy_refs(Tape *t)
 {
     for (int i = 0; i < t->n_inputs; i++) {
         Py_CLEAR(t->inputs[i].cached_owned);
-        if (t->inputs[i].kind == IN_LAZY_ARRAY) {
+        t->inputs[i].cur_obj = NULL;
+        if (t->inputs[i].kind == IN_LAZY_ARRAY || t->inputs[i].kind == IN_DICT_LAZY_ARRAY ||
+            t->inputs[i].kind == IN_GLOBAL_LAZY_ARRAY) {
             t->inputs[i].cur_arr = NULL;
         }
     }
@@ -149,7 +257,7 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
                 return 0;
             }
         }
-        /* Also check IN_GLOBAL_ARRAY bindings still point to valid arrays. */
+        /* Also check IN_GLOBAL_ARRAY / IN_GLOBAL_LAZY_ARRAY bindings still point to valid arrays. */
         for (int i = 0; i < t->n_inputs; i++) {
             if (t->inputs[i].kind == IN_GLOBAL_ARRAY) {
                 PyObject *cur = PyDict_GetItemWithError(f_globals, t->inputs[i].key);
@@ -158,6 +266,13 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
                     return 0;
                 }
                 t->inputs[i].cached_arr = (PyArrayObject *)cur;
+            } else if (t->inputs[i].kind == IN_GLOBAL_LAZY_ARRAY) {
+                PyObject *cur = PyDict_GetItemWithError(f_globals, t->inputs[i].key);
+                if (cur == NULL) {
+                    if (PyErr_Occurred()) PyErr_Clear();
+                    return 0;
+                }
+                t->inputs[i].cached_lazy_obj = cur;
             }
         }
         t->globals_ver = t->globals_wd->ver;
@@ -180,6 +295,7 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
             }
             t->live_ptrs[in->buf_id] = ptr;
             in->cur_arr = (PyArrayObject *)arg;
+            in->cur_obj = arg;
             break;
         }
         case IN_LAZY_ARRAY: {
@@ -187,7 +303,8 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
             if (arg == NULL) {
                 return 0;
             }
-            PyObject *arr = extract_lazy_array_c(arg, in);
+            int req_mut = t->bufs[in->buf_id].mutated;
+            PyObject *arr = extract_lazy_array_c(arg, in, req_mut);
             if (arr == NULL) {
                 return 0;
             }
@@ -199,6 +316,7 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
             Py_XSETREF(in->cached_owned, arr);
             in->cached_arr = (PyArrayObject *)arr;
             in->cur_arr = (PyArrayObject *)arr;
+            in->cur_obj = arg;
             t->live_ptrs[in->buf_id] = ptr;
             break;
         }
@@ -235,6 +353,42 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
             }
             t->live_ptrs[in->buf_id] = ptr;
             in->cur_arr = (PyArrayObject *)obj;
+            in->cur_obj = obj;
+            break;
+        }
+        case IN_DICT_LAZY_ARRAY: {
+            PyObject *obj;
+            if (in->dict_fast_idx >= 0 && in->arg_idx < MAX_ARGS && dict_fast_ok[in->arg_idx]) {
+                obj = in->cached_lazy_obj;
+            } else {
+                PyObject *d = frame_local_get(frame, in->arg_idx);
+                if (d == NULL || !PyDict_CheckExact(d)) {
+                    return 0;
+                }
+                obj = PyDict_GetItemWithError(d, in->key);
+                if (obj == NULL) {
+                    if (PyErr_Occurred()) PyErr_Clear();
+                    return 0;
+                }
+            }
+            if (obj == NULL) {
+                return 0;
+            }
+            int req_mut = t->bufs[in->buf_id].mutated;
+            PyObject *arr = extract_lazy_array_c(obj, in, req_mut);
+            if (arr == NULL) {
+                return 0;
+            }
+            void *ptr = NULL;
+            if (!check_ndarray(arr, in, &ptr)) {
+                Py_DECREF(arr);
+                return 0;
+            }
+            Py_XSETREF(in->cached_owned, arr);
+            in->cached_arr = (PyArrayObject *)arr;
+            in->cur_arr = (PyArrayObject *)arr;
+            in->cur_obj = obj;
+            t->live_ptrs[in->buf_id] = ptr;
             break;
         }
         case IN_GLOBAL_ARRAY: {
@@ -245,6 +399,29 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
             }
             t->live_ptrs[in->buf_id] = ptr;
             in->cur_arr = in->cached_arr;
+            in->cur_obj = (PyObject *)in->cached_arr;
+            break;
+        }
+        case IN_GLOBAL_LAZY_ARRAY: {
+            PyObject *obj = in->cached_lazy_obj;
+            if (obj == NULL) {
+                return 0;
+            }
+            int req_mut = t->bufs[in->buf_id].mutated;
+            PyObject *arr = extract_lazy_array_c(obj, in, req_mut);
+            if (arr == NULL) {
+                return 0;
+            }
+            void *ptr = NULL;
+            if (!check_ndarray(arr, in, &ptr)) {
+                Py_DECREF(arr);
+                return 0;
+            }
+            Py_XSETREF(in->cached_owned, arr);
+            in->cached_arr = (PyArrayObject *)arr;
+            in->cur_arr = (PyArrayObject *)arr;
+            in->cur_obj = obj;
+            t->live_ptrs[in->buf_id] = ptr;
             break;
         }
         case IN_INT_LIST: {
@@ -420,12 +597,14 @@ build_return_node(Tape *t, int idx)
     case RET_INPUT_ARRAY: {
         for (int i = 0; i < t->n_inputs; i++) {
             InputSpec *in = &t->inputs[i];
-            if ((in->kind == IN_ARG_ARRAY || in->kind == IN_DICT_ARRAY || in->kind == IN_GLOBAL_ARRAY)
+            if ((in->kind == IN_ARG_ARRAY || in->kind == IN_DICT_ARRAY || in->kind == IN_GLOBAL_ARRAY ||
+                 in->kind == IN_LAZY_ARRAY || in->kind == IN_DICT_LAZY_ARRAY || in->kind == IN_GLOBAL_LAZY_ARRAY)
                     && in->buf_id == r->slot) {
-                if (in->cur_arr == NULL) {
+                PyObject *ret_obj = in->cur_obj != NULL ? in->cur_obj : (PyObject *)in->cur_arr;
+                if (ret_obj == NULL) {
                     return NULL;
                 }
-                return Py_NewRef((PyObject *)in->cur_arr);
+                return Py_NewRef(ret_obj);
             }
         }
         return NULL;
