@@ -24,8 +24,9 @@ writes a graph: every call is small and is made where the program wrote it.
 
 The loops and their NumPy calls are the sources'; the inputs are built as
 each suite builds them. A program is run by `Program.run(np, inputs)` like
-those of `corpus.py`, and the timing tools take these by name, or all four
-as `loops`.
+those of `corpus.py`. These four programs are part of the default corpus
+(`corpus.programs()`), and the timing tools also select all four together
+with `--program loops`.
 """
 from __future__ import annotations
 

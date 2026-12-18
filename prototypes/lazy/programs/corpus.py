@@ -1,12 +1,13 @@
 """The programs fusion is studied on: each can be run with NumPy or with the lazy stand-in for it.
 
-Twenty-nine programs, twenty-eight of which run eagerly as well and are timed
+Thirty-three programs, thirty-two of which run eagerly as well and are timed
 four ways. Three are this directory's examples, three are published
 benchmarks copied unchanged into `vendor/`, two are simulations on grids of
 39,204 and 65,536 elements written here after published code (the Gray-Scott
 model of Rougier's *From Python to Numpy* and the wave equation of Langtangen
 and Linge), added for issue 311 so that the corpus has arrays between 32,768
-and 100,000 elements, where the limit of fusion is set, and the rest are every program
+and 100,000 elements, where the limit of fusion is set, four are the loop
+programs of `loops.py`, and the rest are every program
 the repository times with and without `hotkernels.install()`: the ten
 applications of `delivery/apps/` (the three Veros routines count one each)
 and the nine workloads of `delivery/workloads/`. One of the examples,
@@ -540,6 +541,8 @@ def _described(table: dict[str, tuple], text: str) -> dict[str, str]:
 
 def programs() -> list[Program]:
     """Return the corpus, in the order its tables are written."""
+    # Imported here: `loops` is built on this module.
+    from prototypes.lazy.programs import loops
     veros = {name: _veros(routine) for name, routine in VEROS_ROUTINES.items()}
     grids = {size: "a grid of {:,} × {:,} × {:,} points".format(*veros_ocean._shape(points))
              for size, points in veros_ocean.GRID_POINTS.items()}
@@ -582,6 +585,7 @@ def programs() -> list[Program]:
                 _wave_data, _run_wave, _described(WAVE, "a grid of {0} × {0}, {1} steps")),
         *(_application(name) for name in APPLICATIONS),
         *(_workload(workload) for workload in workloads.load()),
+        *loops.programs(),
     ]
 
 
@@ -589,12 +593,13 @@ def by_name(names: list[str] | None = None) -> list[Program]:
     """Pick programs of the corpus by name.
 
     Args:
-        names: The names wanted, or None for every program of the corpus. A name may also be one of the ten
-            programs of `codebases.py`, the four loops of `loops.py`, or the loop microbenchmarks of
-            `loop_bench.py`, which are not in the corpus, or `codebases`, `loops` or `loop_bench` for all of one.
+        names: The names wanted, or None for every program of the corpus (which includes the four loops of
+            `loops.py`). A name may also be one of the ten programs of `codebases.py` or the loop microbenchmarks
+            of `loop_bench.py`, which are not in the default corpus, or `codebases`, `loops` or `loop_bench` for
+            all of one.
 
     Returns:
-        The programs, in the corpus's order, those of `codebases.py`, `loops.py` and `loop_bench.py` after them.
+        The programs, in the corpus's order, with those of `codebases.py` and `loop_bench.py` after them.
 
     Raises:
         KeyError: For a name that is not a program's.
@@ -604,14 +609,16 @@ def by_name(names: list[str] | None = None) -> list[Program]:
         return everything
     # Imported here: all are built on this module.
     from prototypes.lazy.programs import codebases, loop_bench, loops
-    collections = (codebases, loops, loop_bench)
+    collections = (codebases, loop_bench)
     wanted: set[str] = set()
+    if loops.SET in names:
+        wanted.update(program.name for program in loops.programs())
     for collection in collections:
         more = collection.programs()
         if collection.SET in names:
             wanted.update(program.name for program in more)
         everything += more
-    wanted.update(name for name in names if name not in {collection.SET for collection in collections})
+    wanted.update(name for name in names if name not in {loops.SET, *(collection.SET for collection in collections)})
     known = {program.name for program in everything}
     for name in wanted:
         if name not in known:
