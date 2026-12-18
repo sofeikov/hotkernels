@@ -876,18 +876,16 @@ def _solve_interval(
     for pos in range(len(items) - 1, -1, -1):
         slot, coeff = items[pos]
         suffix[pos] = suffix[pos + 1] + abs(coeff) * int(bounds[slot][1])
-    steps = 0
-
-    def solve(pos: int, value: int, assign: dict[int, int]) -> tuple[bool | None, dict[int, int] | None]:
+    def solve(pos: int, value: int, assign: dict[int, int],
+              steps: int) -> tuple[bool | None, dict[int, int] | None, int]:
         """Recursively choose a bounded delta for `items[pos]` and finally the target."""
-        nonlocal steps
         if pos >= len(items):
             if target_coeff is None:
                 if low <= value <= high:
                     out = dict(assign)
                     out[int(target_slot)] = 1
-                    return True, out
-                return False, None
+                    return True, out, steps
+                return False, None, steps
             a = low - value
             b = high - value
             if target_coeff > 0:
@@ -899,13 +897,13 @@ def _solve_interval(
             d_lo = max(d_lo, -target_bound)
             d_hi = min(d_hi, target_bound)
             if d_lo > d_hi:
-                return False, None
+                return False, None, steps
             if d_lo == 0 and d_hi == 0:
-                return False, None
+                return False, None, steps
             d = 1 if d_lo <= 1 <= d_hi else (-1 if d_lo <= -1 <= d_hi else (d_lo if d_lo > 0 else d_hi))
             out = dict(assign)
             out[int(target_slot)] = d
-            return True, out
+            return True, out, steps
         slot, coeff = items[pos]
         bound = int(bounds[slot][1])
         remaining_max = suffix[pos + 1] + target_cap
@@ -920,18 +918,18 @@ def _solve_interval(
         d_lo = max(d_lo, -bound)
         d_hi = min(d_hi, bound)
         if d_lo > d_hi:
-            return False, None
+            return False, None, steps
         for d in _ordered_candidates(d_lo, d_hi):
             steps += 1
             if steps > MAX_SOLVER_STEPS:
-                return None, None
+                return None, None, steps
             next_assign = assign if d == 0 else {**assign, slot: d}
-            status, witness = solve(pos + 1, value + coeff * d, next_assign)
+            status, witness, steps = solve(pos + 1, value + coeff * d, next_assign, steps)
             if status is not False:
-                return status, witness
-        return False, None
+                return status, witness, steps
+        return False, None, steps
 
-    status, witness = solve(0, const, {})
+    status, witness, _steps = solve(0, const, {}, 0)
     if witness is not None:
         witness = {slot: value for slot, value in witness.items() if value != 0}
     return status, witness

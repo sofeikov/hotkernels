@@ -1,0 +1,906 @@
+/* Errstate tracking, PyDict_Watch registry, tape teardown, and spec parsing. */
+#include "_replay_internal.h"
+
+static PyObject *cached_extobj = NULL;     /* last seen capsule from _extobj_contextvar */
+static unsigned int cached_err_mask = FP_INVALID | FP_DIVBYZERO | FP_OVERFLOW;
+
+static unsigned int
+refresh_err_mask(PyObject *cur_capsule)
+{
+    unsigned int mask = FP_ALL; /* conservative fallback */
+    if (replay_np_get_extobj_dict != NULL) {
+        PyObject *d = PyObject_CallNoArgs(replay_np_get_extobj_dict);
+        if (d != NULL && PyDict_Check(d)) {
+            mask = 0;
+            static const char *const keys[4] = {"invalid", "divide", "over", "under"};
+            static const unsigned int bits[4] = {FP_INVALID, FP_DIVBYZERO, FP_OVERFLOW, FP_UNDERFLOW};
+            for (int i = 0; i < 4; i++) {
+                PyObject *v = PyDict_GetItemString(d, keys[i]);
+                if (v == NULL || !PyUnicode_Check(v) || PyUnicode_CompareWithASCIIString(v, "ignore") != 0) {
+                    mask |= bits[i];
+                }
+            }
+        } else {
+            PyErr_Clear();
+        }
+        Py_XDECREF(d);
+    }
+    Py_XSETREF(cached_extobj, Py_XNewRef(cur_capsule));
+    cached_err_mask = mask;
+    return mask;
+}
+
+unsigned int
+replay_current_err_mask(void)
+{
+    if (replay_np_extobj_cvar == NULL) {
+        return FP_ALL;
+    }
+    PyObject *cur = NULL;
+    if (PyContextVar_Get(replay_np_extobj_cvar, NULL, &cur) < 0) {
+        PyErr_Clear();
+        return FP_ALL;
+    }
+    if (cur == cached_extobj && cur != NULL) {
+        Py_DECREF(cur);
+        return cached_err_mask;
+    }
+    unsigned int m = refresh_err_mask(cur);
+    Py_XDECREF(cur);
+    return m;
+}
+
+void
+replay_clear_err_cache(void)
+{
+    Py_CLEAR(cached_extobj);
+    cached_err_mask = FP_INVALID | FP_DIVBYZERO | FP_OVERFLOW;
+}
+
+static WatchSlot *watch_table = NULL;
+static size_t watch_cap = 0;
+static size_t watch_used = 0;
+
+static inline size_t
+ptr_hash(const void *p)
+{
+    uintptr_t x = (uintptr_t)p;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
+void
+replay_watched_dict_decref(WatchedDict *wd)
+{
+    if (wd != NULL && --wd->refs == 0) {
+        free(wd);
+    }
+}
+
+static int
+watch_table_grow(void)
+{
+    size_t new_cap = watch_cap ? watch_cap * 2 : 64;
+    WatchSlot *nt = (WatchSlot *)calloc(new_cap, sizeof(WatchSlot));
+    if (nt == NULL) {
+        return -1;
+    }
+    size_t mask = new_cap - 1;
+    size_t live = 0;
+    for (size_t i = 0; i < watch_cap; i++) {
+        PyObject *k = watch_table[i].key;
+        if (k != NULL && k != WATCH_TOMBSTONE) {
+            size_t idx = ptr_hash(k) & mask;
+            while (nt[idx].key != NULL) {
+                idx = (idx + 1) & mask;
+            }
+            nt[idx] = watch_table[i];
+            live++;
+        }
+    }
+    free(watch_table);
+    watch_table = nt;
+    watch_cap = new_cap;
+    watch_used = live;
+    return 0;
+}
+
+static WatchedDict *
+watch_table_find(PyObject *dict)
+{
+    if (watch_cap == 0) {
+        return NULL;
+    }
+    size_t mask = watch_cap - 1;
+    size_t idx = ptr_hash(dict) & mask;
+    for (;;) {
+        PyObject *k = watch_table[idx].key;
+        if (k == NULL) {
+            return NULL;
+        }
+        if (k == dict) {
+            return watch_table[idx].val;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+WatchedDict *
+replay_watch_dict_acquire(PyObject *dict)
+{
+    if (dict == NULL || !PyDict_Check(dict) || replay_dict_watcher_id < 0) {
+        return NULL;
+    }
+    WatchedDict *existing = watch_table_find(dict);
+    if (existing != NULL) {
+        existing->refs++;
+        return existing;
+    }
+    if (watch_cap == 0 || (watch_used + 1) * 2 >= watch_cap) {
+        if (watch_table_grow() < 0) {
+            return NULL;
+        }
+    }
+#if REPLAY_SUPPORTED
+    if (PyDict_Watch(replay_dict_watcher_id, dict) < 0) {
+        PyErr_Clear();
+        return NULL;
+    }
+#endif
+    WatchedDict *wd = (WatchedDict *)malloc(sizeof(WatchedDict));
+    if (wd == NULL) {
+        return NULL;
+    }
+    wd->dict = dict;
+    wd->ver = 1;
+    wd->alive = 1;
+    wd->refs = 2; /* 1 for table, 1 for caller */
+
+    size_t mask = watch_cap - 1;
+    size_t idx = ptr_hash(dict) & mask;
+    while (watch_table[idx].key != NULL && watch_table[idx].key != WATCH_TOMBSTONE) {
+        idx = (idx + 1) & mask;
+    }
+    if (watch_table[idx].key == NULL) {
+        watch_used++;
+    }
+    watch_table[idx].key = dict;
+    watch_table[idx].val = wd;
+    return wd;
+}
+
+#if REPLAY_SUPPORTED
+int
+replay_dict_watch_callback(PyDict_WatchEvent event, PyObject *dict, PyObject *key, PyObject *new_value)
+{
+    (void)key;
+    (void)new_value;
+    if (watch_cap == 0) {
+        return 0;
+    }
+    size_t mask = watch_cap - 1;
+    size_t idx = ptr_hash(dict) & mask;
+    for (;;) {
+        PyObject *k = watch_table[idx].key;
+        if (k == NULL) {
+            return 0;
+        }
+        if (k == dict) {
+            WatchedDict *wd = watch_table[idx].val;
+            wd->ver++;
+            if (event == PyDict_EVENT_DEALLOCATED) {
+                wd->alive = 0;
+                wd->dict = NULL;
+                watch_table[idx].key = WATCH_TOMBSTONE;
+                watch_table[idx].val = NULL;
+                replay_watched_dict_decref(wd);
+            }
+            return 0;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+#endif
+/* ------------------------------------------------------------------------- */
+/* Tape teardown                                                             */
+/* ------------------------------------------------------------------------- */
+
+void
+replay_tape_free(Tape *t)
+{
+    if (t == NULL) {
+        return;
+    }
+    replay_watched_dict_decref(t->globals_wd);
+    replay_watched_dict_decref(t->builtins_wd);
+    if (t->global_guard_keys != NULL) {
+        for (int i = 0; i < t->n_global_guards; i++) {
+            Py_XDECREF(t->global_guard_keys[i]);
+            Py_XDECREF(t->global_guard_vals[i]);
+        }
+        free(t->global_guard_keys);
+        free(t->global_guard_vals);
+    }
+    for (int i = 0; i < t->n_inputs; i++) {
+        Py_XDECREF(t->inputs[i].key);
+        Py_XDECREF(t->inputs[i].expected_module);
+        Py_XDECREF(t->inputs[i].extract);
+        Py_XDECREF(t->inputs[i].cached_owned);
+        replay_watched_dict_decref(t->inputs[i].dict_wd);
+        free(t->inputs[i].dyn_bounds);
+    }
+    free(t->inputs);
+    for (int i = 0; i < t->n_bufs; i++) {
+        free(t->bufs[i].scratch_ptr);
+    }
+    free(t->bufs);
+    free(t->live_ptrs);
+    free(t->out_arrs);
+    free(t->scalars);
+    free(t->dyn_ints);
+    free(t->flaps);
+    for (int i = 0; i < t->n_ops; i++) {
+        Py_XDECREF((PyObject *)t->ops[i].ufunc);
+        Py_XDECREF(t->ops[i].const_bytes);
+    }
+    free(t->ops);
+    for (int i = 0; i < t->n_rets; i++) {
+        Py_XDECREF(t->rets[i].const_obj);
+        free(t->rets[i].children);
+        if (t->rets[i].keys != NULL) {
+            for (int j = 0; j < t->rets[i].n_children; j++) {
+                Py_XDECREF(t->rets[i].keys[j]);
+            }
+            free(t->rets[i].keys);
+        }
+    }
+    free(t->rets);
+    free(t);
+}
+
+void
+replay_code_entry_clear_tapes(CodeEntry *e)
+{
+    for (int i = 0; i < e->n_tapes; i++) {
+        replay_tape_free(e->tapes[i]);
+        e->tapes[i] = NULL;
+    }
+    e->n_tapes = 0;
+}
+
+void
+replay_code_entry_free(void *ptr)
+{
+    if (ptr == NULL || ptr == REJECTED_SENTINEL) {
+        return;
+    }
+    CodeEntry *e = (CodeEntry *)ptr;
+    replay_code_entry_clear_tapes(e);
+    free(e);
+}
+
+static int
+parse_scalar_value(PyObject *obj, int typenum, ScalarVal *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->typenum = typenum;
+    switch (typenum) {
+    case NPY_DOUBLE:
+        out->u.d = PyFloat_AsDouble(obj);
+        if (out->u.d == -1.0 && PyErr_Occurred()) return -1;
+        return 0;
+    case NPY_FLOAT: {
+        double v = PyFloat_AsDouble(obj);
+        if (v == -1.0 && PyErr_Occurred()) return -1;
+        out->u.f = (float)v;
+        return 0;
+    }
+    case NPY_CDOUBLE: {
+        Py_complex z;
+        if (PyComplex_Check(obj)) {
+            z = PyComplex_AsCComplex(obj);
+        } else {
+            double re = PyFloat_AsDouble(obj);
+            if (re == -1.0 && PyErr_Occurred()) return -1;
+            z.real = re; z.imag = 0.0;
+        }
+        if (PyErr_Occurred()) return -1;
+        out->u.z.re = z.real;
+        out->u.z.im = z.imag;
+        return 0;
+    }
+    case NPY_INT64:
+        out->u.i = (int64_t)PyLong_AsLongLong(obj);
+        if (out->u.i == -1 && PyErr_Occurred()) return -1;
+        return 0;
+    case NPY_BOOL: {
+        int b = PyObject_IsTrue(obj);
+        if (b < 0) return -1;
+        out->u.b = (npy_bool)b;
+        return 0;
+    }
+    default:
+        return -1;
+    }
+}
+
+static int
+parse_int_tuple(PyObject *seq, npy_intp *out, int max_n)
+{
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    if (n > max_n) return -1;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        out[i] = PyLong_AsSsize_t(PySequence_Fast_GET_ITEM(seq, i));
+        if (out[i] == -1 && PyErr_Occurred()) return -1;
+    }
+    return (int)n;
+}
+
+PyObject *
+replay_py_register_tape(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *code_obj, *spec;
+    if (!PyArg_ParseTuple(args, "O!O!", &PyCode_Type, &code_obj, &PyDict_Type, &spec)) {
+        return NULL;
+    }
+#if !REPLAY_SUPPORTED
+    Py_RETURN_FALSE;
+#else
+    void *extra = NULL;
+    if (PyUnstable_Code_GetExtra(code_obj, replay_code_extra_index, &extra) < 0) {
+        return NULL;
+    }
+    CodeEntry *entry = (extra == NULL || extra == REJECTED_SENTINEL) ? NULL : (CodeEntry *)extra;
+    if (entry == NULL) {
+        entry = (CodeEntry *)calloc(1, sizeof(CodeEntry));
+        if (entry == NULL) return PyErr_NoMemory();
+        entry->gen = replay_generation;
+        if (PyUnstable_Code_SetExtra(code_obj, replay_code_extra_index, entry) < 0) {
+            free(entry);
+            return NULL;
+        }
+    }
+    if (entry->n_tapes >= MAX_TAPES) {
+        /* Evict any stale tape whose globals dict died, or oldest tape (FIFO). */
+        int evict = 0;
+        for (int i = 0; i < entry->n_tapes; i++) {
+            if (entry->tapes[i]->globals_wd == NULL || !entry->tapes[i]->globals_wd->alive) {
+                evict = i;
+                break;
+            }
+        }
+        replay_tape_free(entry->tapes[evict]);
+        for (int i = evict; i < entry->n_tapes - 1; i++) {
+            entry->tapes[i] = entry->tapes[i + 1];
+        }
+        entry->n_tapes--;
+    }
+
+    Tape *t = (Tape *)calloc(1, sizeof(Tape));
+    if (t == NULL) return PyErr_NoMemory();
+
+    PyObject *f_globals = PyDict_GetItemString(spec, "globals");
+    PyObject *f_builtins = PyDict_GetItemString(spec, "builtins");
+    t->globals_wd = replay_watch_dict_acquire(f_globals);
+    t->builtins_wd = replay_watch_dict_acquire(f_builtins);
+    if (t->globals_wd == NULL || t->builtins_wd == NULL) {
+        replay_tape_free(t);
+        Py_RETURN_FALSE;
+    }
+    t->globals_ver = t->globals_wd->ver;
+    t->expected_globals = f_globals;
+    PyObject *gg = PyDict_GetItemString(spec, "global_guards");
+    if (gg != NULL && PyList_Check(gg)) {
+        t->n_global_guards = (int)PyList_GET_SIZE(gg);
+        if (t->n_global_guards > 0) {
+            t->global_guard_keys = (PyObject **)calloc((size_t)t->n_global_guards, sizeof(PyObject *));
+            t->global_guard_vals = (PyObject **)calloc((size_t)t->n_global_guards, sizeof(PyObject *));
+            if (!t->global_guard_keys || !t->global_guard_vals) goto oom;
+            for (int i = 0; i < t->n_global_guards; i++) {
+                PyObject *pair = PyList_GET_ITEM(gg, i);
+                PyObject *k = PyTuple_GET_ITEM(pair, 0);
+                PyObject *v = PyTuple_GET_ITEM(pair, 1);
+                t->global_guard_keys[i] = Py_NewRef(k);
+                /* Sentinel Py_NotImplemented means key must be absent from f_globals. */
+                t->global_guard_vals[i] = (v == Py_NotImplemented) ? NULL : Py_NewRef(v);
+            }
+        }
+    }
+    t->builtins_ver = t->builtins_wd->ver;
+    t->expected_builtins = f_builtins;
+    t->n_args = (int)PyLong_AsLong(PyDict_GetItemString(spec, "n_args"));
+    t->n_scalars = (int)PyLong_AsLong(PyDict_GetItemString(spec, "n_scalars"));
+    t->n_dyn_ints = (int)PyLong_AsLong(PyDict_GetItemString(spec, "n_dyn_ints"));
+    if (t->n_scalars > 0) {
+        t->scalars = (ScalarVal *)calloc((size_t)t->n_scalars, sizeof(ScalarVal));
+        if (t->scalars == NULL) goto oom;
+        for (int si = 0; si < t->n_scalars; si++) scalar_set_double(&t->scalars[si], 0.0);
+    }
+    if (t->n_dyn_ints > 0) {
+        t->dyn_ints = (npy_intp *)calloc((size_t)t->n_dyn_ints, sizeof(npy_intp));
+        if (t->dyn_ints == NULL) goto oom;
+    }
+
+    /* Buffers */
+    PyObject *bufs_list = PyDict_GetItemString(spec, "bufs");
+    t->n_bufs = (int)PyList_GET_SIZE(bufs_list);
+    t->bufs = (BufSpec *)calloc((size_t)(t->n_bufs ? t->n_bufs : 1), sizeof(BufSpec));
+    t->live_ptrs = (void **)calloc((size_t)(t->n_bufs ? t->n_bufs : 1), sizeof(void *));
+    t->out_arrs = (PyArrayObject **)calloc((size_t)(t->n_bufs ? t->n_bufs : 1), sizeof(PyArrayObject *));
+    if (!t->bufs || !t->live_ptrs || !t->out_arrs) goto oom;
+    PyObject *tmp_kind = NULL;
+    for (int i = 0; i < t->n_bufs; i++) {
+        PyObject *b = PyList_GET_ITEM(bufs_list, i);
+        BufSpec *bs = &t->bufs[i];
+        bs->kind = (int)PyLong_AsLong(PyDict_GetItemString(b, "kind"));
+        bs->typenum = (int)PyLong_AsLong(PyDict_GetItemString(b, "typenum"));
+        bs->parent = -1;
+        bs->offset = 0;
+        PyObject *shape = PyDict_GetItemString(b, "shape");
+        bs->ndim = parse_int_tuple(shape, bs->dims, MAX_DIMS);
+        if (bs->ndim < 0) goto fail;
+        npy_intp ne = 1;
+        for (int d = 0; d < bs->ndim; d++) ne *= bs->dims[d];
+        bs->nelems = ne;
+        size_t esz = (size_t)dtype_itemsize(bs->typenum);
+        bs->nbytes = (size_t)(ne > 0 ? ne : 1) * esz;
+        PyObject *bstrides = PyDict_GetItemString(b, "strides");
+        if (bstrides != NULL && bstrides != Py_None) {
+            if (parse_int_tuple(bstrides, bs->strides, MAX_DIMS) != bs->ndim) goto fail;
+        } else {
+            npy_intp stride = (npy_intp)esz;
+            for (int d = bs->ndim - 1; d >= 0; d--) {
+                bs->strides[d] = stride;
+                stride *= bs->dims[d];
+            }
+        }
+        if ((tmp_kind = PyDict_GetItemString(b, "parent")) != NULL) bs->parent = (int)PyLong_AsLong(tmp_kind);
+        if ((tmp_kind = PyDict_GetItemString(b, "offset")) != NULL) bs->offset = PyLong_AsSsize_t(tmp_kind);
+        if ((tmp_kind = PyDict_GetItemString(b, "mutated")) != NULL) bs->mutated = PyObject_IsTrue(tmp_kind);
+        bs->dyn_nterms = 0;
+        PyObject *dyn_terms = PyDict_GetItemString(b, "dyn_terms");
+        if (dyn_terms != NULL && dyn_terms != Py_None) {
+            PyObject *terms_seq = PySequence_Fast(dyn_terms, "dyn_terms must be a sequence");
+            if (terms_seq == NULL) goto fail;
+            Py_ssize_t nt = PySequence_Fast_GET_SIZE(terms_seq);
+            if (nt > MAX_DIM_TERMS) {
+                Py_DECREF(terms_seq);
+                goto fail;
+            }
+            for (Py_ssize_t ti = 0; ti < nt; ti++) {
+                PyObject *pair = PySequence_Fast_GET_ITEM(terms_seq, ti);
+                PyObject *slot_obj = PySequence_GetItem(pair, 0);
+                PyObject *coeff_obj = PySequence_GetItem(pair, 1);
+                if (slot_obj == NULL || coeff_obj == NULL) {
+                    Py_XDECREF(slot_obj);
+                    Py_XDECREF(coeff_obj);
+                    Py_DECREF(terms_seq);
+                    goto fail;
+                }
+                bs->dyn_slots[ti] = (int)PyLong_AsLong(slot_obj);
+                bs->dyn_coeffs[ti] = PyLong_AsSsize_t(coeff_obj);
+                Py_DECREF(slot_obj);
+                Py_DECREF(coeff_obj);
+                bs->dyn_nterms = ti + 1;
+            }
+            Py_DECREF(terms_seq);
+        }
+        if (bs->kind == BUF_SCRATCH) {
+            size_t alloc_sz = ((bs->nbytes + SCRATCH_ALIGN - 1) / SCRATCH_ALIGN) * SCRATCH_ALIGN;
+            if (posix_memalign(&bs->scratch_ptr, SCRATCH_ALIGN, alloc_sz) != 0) {
+                bs->scratch_ptr = NULL;
+                goto oom;
+            }
+            memset(bs->scratch_ptr, 0, alloc_sz);
+        }
+    }
+
+    /* Inputs */
+    PyObject *ins_list = PyDict_GetItemString(spec, "inputs");
+    t->n_inputs = (int)PyList_GET_SIZE(ins_list);
+    t->inputs = (InputSpec *)calloc((size_t)(t->n_inputs ? t->n_inputs : 1), sizeof(InputSpec));
+    if (!t->inputs) goto oom;
+    for (int i = 0; i < t->n_inputs; i++) {
+        PyObject *d = PyList_GET_ITEM(ins_list, i);
+        InputSpec *in = &t->inputs[i];
+        in->kind = (int)PyLong_AsLong(PyDict_GetItemString(d, "kind"));
+        in->arg_idx = (int)PyLong_AsLong(PyDict_GetItemString(d, "arg_idx"));
+        in->dict_fast_idx = -1;
+        if (in->kind == IN_ARG_ARRAY || in->kind == IN_DICT_ARRAY || in->kind == IN_GLOBAL_ARRAY
+                || in->kind == IN_LAZY_ARRAY) {
+            in->buf_id = (int)PyLong_AsLong(PyDict_GetItemString(d, "buf_id"));
+            in->typenum = (int)PyLong_AsLong(PyDict_GetItemString(d, "typenum"));
+            in->ndim = parse_int_tuple(PyDict_GetItemString(d, "shape"), in->dims, MAX_DIMS);
+            if (in->ndim < 0) goto fail;
+            if (parse_int_tuple(PyDict_GetItemString(d, "strides"), in->strides, MAX_DIMS) != in->ndim) goto fail;
+            PyObject *key = PyDict_GetItemString(d, "key");
+            if (key != NULL && key != Py_None) {
+                in->key = Py_NewRef(key);
+            }
+            PyObject *dfi = PyDict_GetItemString(d, "dict_fast_idx");
+            if (dfi != NULL && dfi != Py_None) {
+                in->dict_fast_idx = (int)PyLong_AsLong(dfi);
+            }
+            PyObject *carr = PyDict_GetItemString(d, "cached_arr");
+            if (carr != NULL && PyArray_CheckExact(carr)) {
+                in->cached_arr = (PyArrayObject *)carr; /* borrowed; valid while watched dict matches */
+            }
+            if (in->kind == IN_LAZY_ARRAY) {
+                PyObject *extract = PyDict_GetItemString(d, "extract");
+                if (extract == NULL) goto fail;
+                in->extract = Py_NewRef(extract);
+            }
+        } else if (in->kind == IN_DICT_FAST) {
+            PyObject *dobj = PyDict_GetItemString(d, "dict_obj");
+            in->dict_wd = replay_watch_dict_acquire(dobj);
+            if (in->dict_wd != NULL) {
+                in->dict_ver = in->dict_wd->ver;
+                in->cached_dict = dobj;
+            }
+        } else if (in->kind == IN_MODULE) {
+            PyObject *mobj = PyDict_GetItemString(d, "module_obj");
+            if (mobj == NULL) goto fail;
+            in->expected_module = Py_NewRef(mobj);
+        } else if (in->kind == IN_INT_LIST) {
+            in->list_len = (int)PyLong_AsLong(PyDict_GetItemString(d, "list_len"));
+            in->dyn_offset = (int)PyLong_AsLong(PyDict_GetItemString(d, "dyn_offset"));
+            PyObject *bounds = PyDict_GetItemString(d, "bounds");
+            if (bounds != NULL && PySequence_Check(bounds)) {
+                in->dyn_bounds = (npy_intp *)calloc((size_t)(in->list_len ? in->list_len : 1), sizeof(npy_intp));
+                if (!in->dyn_bounds) goto oom;
+                for (int j = 0; j < in->list_len; j++) {
+                    PyObject *item = PySequence_Fast_GET_ITEM(bounds, j);
+                    in->dyn_bounds[j] = PyLong_AsSsize_t(item);
+                }
+            }
+        } else if (in->kind == IN_SCALAR_INT) {
+            in->expected_int = (int64_t)PyLong_AsLongLong(PyDict_GetItemString(d, "value"));
+        } else if (in->kind == IN_SCALAR_FLOAT || in->kind == IN_NP_FLOAT64) {
+            double dv = PyFloat_AsDouble(PyDict_GetItemString(d, "value"));
+            memcpy(&in->expected_float_bits, &dv, sizeof(dv));
+        }
+    }
+
+    /* Ops */
+    PyObject *ops_list = PyDict_GetItemString(spec, "ops");
+    t->n_ops = (int)PyList_GET_SIZE(ops_list);
+    t->ops = (TapeOp *)calloc((size_t)(t->n_ops ? t->n_ops : 1), sizeof(TapeOp));
+    if (!t->ops) goto oom;
+    for (int i = 0; i < t->n_ops; i++) {
+        PyObject *o = PyList_GET_ITEM(ops_list, i);
+        TapeOp *op = &t->ops[i];
+        op->opcode = (int)PyLong_AsLong(PyDict_GetItemString(o, "opcode"));
+        op->flap_index = -1;
+        PyObject *tmp;
+        if ((tmp = PyDict_GetItemString(o, "subop")) != NULL) op->subop = (int)PyLong_AsLong(tmp);
+        if ((tmp = PyDict_GetItemString(o, "out")) != NULL) op->out_buf = (int)PyLong_AsLong(tmp);
+        op->in_scalar0 = -1;
+        op->in_scalar1 = -1;
+        if ((tmp = PyDict_GetItemString(o, "in_scalar0")) != NULL && tmp != Py_None) op->in_scalar0 = (int)PyLong_AsLong(tmp);
+        if ((tmp = PyDict_GetItemString(o, "in_scalar1")) != NULL && tmp != Py_None) op->in_scalar1 = (int)PyLong_AsLong(tmp);
+        if ((tmp = PyDict_GetItemString(o, "c0")) != NULL) {
+            op->c0 = PyFloat_AsDouble(tmp);
+            scalar_set_double(&op->c0v, op->c0);
+        }
+        if ((tmp = PyDict_GetItemString(o, "c1")) != NULL) {
+            op->c1 = PyFloat_AsDouble(tmp);
+            scalar_set_double(&op->c1v, op->c1);
+        }
+        if ((tmp = PyDict_GetItemString(o, "c0_typenum")) != NULL && tmp != Py_None) {
+            int tn = (int)PyLong_AsLong(tmp);
+            if (parse_scalar_value(PyDict_GetItemString(o, "c0v"), tn, &op->c0v) < 0) goto fail;
+        }
+        if ((tmp = PyDict_GetItemString(o, "c1_typenum")) != NULL && tmp != Py_None) {
+            int tn = (int)PyLong_AsLong(tmp);
+            if (parse_scalar_value(PyDict_GetItemString(o, "c1v"), tn, &op->c1v) < 0) goto fail;
+        }
+        if ((tmp = PyDict_GetItemString(o, "in_typenums")) != NULL) {
+            Py_ssize_t nb = PySequence_Fast_GET_SIZE(tmp);
+            if (nb > 2) goto fail;
+            for (Py_ssize_t j = 0; j < nb; j++) {
+                op->in_typenums[j] = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(tmp, j));
+            }
+        }
+        if ((tmp = PyDict_GetItemString(o, "out_typenum")) != NULL && tmp != Py_None) {
+            op->out_typenum = (int)PyLong_AsLong(tmp);
+        }
+        if ((tmp = PyDict_GetItemString(o, "data")) != NULL && tmp != Py_None) {
+            if (!PyBytes_Check(tmp)) goto fail;
+            op->const_bytes = Py_NewRef(tmp);
+        }
+        if ((tmp = PyDict_GetItemString(o, "n")) != NULL) op->n = PyLong_AsSsize_t(tmp);
+        if ((tmp = PyDict_GetItemString(o, "k")) != NULL) op->k = PyLong_AsSsize_t(tmp);
+        if ((tmp = PyDict_GetItemString(o, "m")) != NULL) op->m = PyLong_AsSsize_t(tmp);
+        if ((tmp = PyDict_GetItemString(o, "dyn_idx")) != NULL) op->dyn_idx = (int)PyLong_AsLong(tmp);
+        if ((tmp = PyDict_GetItemString(o, "n_vecs")) != NULL) op->n_vecs = (int)PyLong_AsLong(tmp);
+        if ((tmp = PyDict_GetItemString(o, "n_scalars")) != NULL) op->n_scalars = (int)PyLong_AsLong(tmp);
+        if ((tmp = PyDict_GetItemString(o, "in_bufs")) != NULL) {
+            Py_ssize_t nb = PySequence_Fast_GET_SIZE(tmp);
+            if (nb > MAX_FUSED_VECS) goto fail;
+            for (Py_ssize_t j = 0; j < nb; j++) {
+                op->in_bufs[j] = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(tmp, j));
+            }
+        }
+        if ((tmp = PyDict_GetItemString(o, "strides")) != NULL) {
+            if (parse_int_tuple(tmp, op->strides, 6) < 0) goto fail;
+        }
+        op->idx_ndim = 0;
+        PyObject *idx_exprs = PyDict_GetItemString(o, "idx_exprs");
+        if (idx_exprs != NULL && idx_exprs != Py_None) {
+            PyObject *axes = PySequence_Fast(idx_exprs, "idx_exprs must be a sequence");
+            if (axes == NULL) goto fail;
+            Py_ssize_t na = PySequence_Fast_GET_SIZE(axes);
+            if (na > MAX_DIMS) {
+                Py_DECREF(axes);
+                goto fail;
+            }
+            op->idx_ndim = (int)na;
+            for (Py_ssize_t ax = 0; ax < na; ax++) {
+                PyObject *item = PySequence_Fast_GET_ITEM(axes, ax);
+                PyObject *const_obj = PySequence_GetItem(item, 0);
+                PyObject *terms_obj = PySequence_GetItem(item, 1);
+                if (const_obj == NULL || terms_obj == NULL) {
+                    Py_XDECREF(const_obj);
+                    Py_XDECREF(terms_obj);
+                    Py_DECREF(axes);
+                    goto fail;
+                }
+                op->idx_const[ax] = PyLong_AsSsize_t(const_obj);
+                Py_DECREF(const_obj);
+                PyObject *terms = PySequence_Fast(terms_obj, "idx terms must be a sequence");
+                Py_DECREF(terms_obj);
+                if (terms == NULL) {
+                    Py_DECREF(axes);
+                    goto fail;
+                }
+                Py_ssize_t nt = PySequence_Fast_GET_SIZE(terms);
+                if (nt > MAX_DIM_TERMS) {
+                    Py_DECREF(terms);
+                    Py_DECREF(axes);
+                    goto fail;
+                }
+                op->idx_nterms[ax] = (int)nt;
+                for (Py_ssize_t ti = 0; ti < nt; ti++) {
+                    PyObject *pair = PySequence_Fast_GET_ITEM(terms, ti);
+                    PyObject *slot_obj = PySequence_GetItem(pair, 0);
+                    PyObject *coeff_obj = PySequence_GetItem(pair, 1);
+                    if (slot_obj == NULL || coeff_obj == NULL) {
+                        Py_XDECREF(slot_obj);
+                        Py_XDECREF(coeff_obj);
+                        Py_DECREF(terms);
+                        Py_DECREF(axes);
+                        goto fail;
+                    }
+                    op->idx_slots[ax][ti] = (int)PyLong_AsLong(slot_obj);
+                    op->idx_coeffs[ax][ti] = PyLong_AsSsize_t(coeff_obj);
+                    Py_DECREF(slot_obj);
+                    Py_DECREF(coeff_obj);
+                }
+                Py_DECREF(terms);
+            }
+            Py_DECREF(axes);
+        }
+        if (op->opcode == OP_MATMUL) {
+            if (replay_np_matmul_ufunc == NULL || replay_np_matmul_dd_idx < 0) goto fail;
+            op->ufunc = (PyUFuncObject *)Py_NewRef((PyObject *)replay_np_matmul_ufunc);
+            op->ufunc_type_idx = replay_np_matmul_dd_idx;
+        } else if (op->opcode == OP_MATMUL_GEN) {
+            PyObject *uobj = PyDict_GetItemString(o, "ufunc");
+            if (uobj == NULL || !PyObject_TypeCheck(uobj, &PyUFunc_Type)) goto fail;
+            PyUFuncObject *u = (PyUFuncObject *)uobj;
+            int idx = replay_find_ufunc_typed_loop(u, op->in_typenums, op->out_typenum, 2);
+            if (idx < 0) goto fail;
+            op->ufunc = (PyUFuncObject *)Py_NewRef(uobj);
+            op->ufunc_type_idx = idx;
+        } else if (op->opcode == OP_UFUNC_UNARY || op->opcode == OP_UFUNC_BINARY) {
+            PyObject *uobj = PyDict_GetItemString(o, "ufunc");
+            if (uobj == NULL || !PyObject_TypeCheck(uobj, &PyUFunc_Type)) goto fail;
+            PyUFuncObject *u = (PyUFuncObject *)uobj;
+            int idx = replay_find_ufunc_dd_loop(u, op->opcode == OP_UFUNC_UNARY ? 1 : 2);
+            if (idx < 0) goto fail;
+            op->ufunc = (PyUFuncObject *)Py_NewRef(uobj);
+            op->ufunc_type_idx = idx;
+        } else if (op->opcode == OP_UFUNC_UNARY_GEN || op->opcode == OP_UFUNC_BINARY_GEN ||
+                   op->opcode == OP_UFUNC_SCALAR_GEN) {
+            PyObject *uobj = PyDict_GetItemString(o, "ufunc");
+            if (uobj == NULL || !PyObject_TypeCheck(uobj, &PyUFunc_Type)) goto fail;
+            PyUFuncObject *u = (PyUFuncObject *)uobj;
+            int nin = (op->opcode == OP_UFUNC_UNARY_GEN) ? 1 : 2;
+            if (op->opcode == OP_UFUNC_SCALAR_GEN) nin = op->subop;
+            int idx = replay_find_ufunc_typed_loop(u, op->in_typenums, op->out_typenum, nin);
+            if (idx < 0) goto fail;
+            op->ufunc = (PyUFuncObject *)Py_NewRef(uobj);
+            op->ufunc_type_idx = idx;
+        } else if (op->opcode == OP_FUSED_ELEM || op->opcode == OP_FUSED_REDUCE) {
+            PyObject *cap = PyDict_GetItemString(o, "fused_cap");
+            if (cap == NULL || !PyCapsule_IsValid(cap, "hotkernels_fused_fn")) goto fail;
+            op->fused_fn = PyCapsule_GetPointer(cap, "hotkernels_fused_fn");
+            if (op->fused_fn == NULL) goto fail;
+        } else if (op->opcode == OP_FUSED_SCALAR_LOOP) {
+            PyObject *fd = PyDict_GetItemString(o, "flap");
+            if (fd == NULL || !PyDict_Check(fd)) goto fail;
+            FlapProgram *grown = (FlapProgram *)realloc(
+                t->flaps, (size_t)(t->n_flaps + 1) * sizeof(FlapProgram));
+            if (grown == NULL) goto oom;
+            t->flaps = grown;
+            FlapProgram *fp = &t->flaps[t->n_flaps];
+            memset(fp, 0, sizeof(*fp));
+            op->flap_index = t->n_flaps;
+            t->n_flaps++;
+            PyObject *fv = PyDict_GetItemString(fd, "target_dyn");
+            if (fv == NULL) goto fail;
+            fp->target_dyn = (int)PyLong_AsLong(fv);
+            fv = PyDict_GetItemString(fd, "start");
+            if (fv == NULL) goto fail;
+            fp->start = (int)PyLong_AsLong(fv);
+            fv = PyDict_GetItemString(fd, "count");
+            if (fv == NULL) goto fail;
+            fp->count = (int)PyLong_AsLong(fv);
+            fv = PyDict_GetItemString(fd, "reg_slots");
+            if (fv == NULL) goto fail;
+            PyObject *regs = PySequence_Fast(fv, "flap reg_slots must be a sequence");
+            if (regs == NULL) goto fail;
+            Py_ssize_t nregs = PySequence_Fast_GET_SIZE(regs);
+            if (nregs > MAX_FLAP_REGS) {
+                Py_DECREF(regs);
+                goto fail;
+            }
+            fp->n_regs = (int)nregs;
+            for (Py_ssize_t ri = 0; ri < nregs; ri++) {
+                fp->reg_slots[ri] = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(regs, ri));
+            }
+            Py_DECREF(regs);
+            fv = PyDict_GetItemString(fd, "steps");
+            if (fv == NULL) goto fail;
+            PyObject *steps = PySequence_Fast(fv, "flap steps must be a sequence");
+            if (steps == NULL) goto fail;
+            Py_ssize_t nsteps = PySequence_Fast_GET_SIZE(steps);
+            if (nsteps > MAX_FLAP_STEPS) {
+                Py_DECREF(steps);
+                goto fail;
+            }
+            fp->n_steps = (int)nsteps;
+            for (Py_ssize_t si = 0; si < nsteps; si++) {
+                PyObject *sd = PySequence_Fast_GET_ITEM(steps, si);
+                if (!PyDict_Check(sd)) {
+                    Py_DECREF(steps);
+                    goto fail;
+                }
+                FlapStep *st = &fp->steps[si];
+                memset(st, 0, sizeof(*st));
+                st->src0_reg = -1;
+                st->src1_reg = -1;
+                PyObject *sv = PyDict_GetItemString(sd, "kind");
+                if (sv == NULL) { Py_DECREF(steps); goto fail; }
+                st->kind = (int)PyLong_AsLong(sv);
+                if ((sv = PyDict_GetItemString(sd, "dst")) != NULL) st->dst_reg = (int)PyLong_AsLong(sv);
+                if ((sv = PyDict_GetItemString(sd, "src0")) != NULL) st->src0_reg = (int)PyLong_AsLong(sv);
+                if ((sv = PyDict_GetItemString(sd, "c0")) != NULL) st->c0 = PyFloat_AsDouble(sv);
+                if ((sv = PyDict_GetItemString(sd, "src1")) != NULL) st->src1_reg = (int)PyLong_AsLong(sv);
+                if ((sv = PyDict_GetItemString(sd, "c1")) != NULL) st->c1 = PyFloat_AsDouble(sv);
+                if ((sv = PyDict_GetItemString(sd, "op")) != NULL) st->op = (int)PyLong_AsLong(sv);
+                if ((sv = PyDict_GetItemString(sd, "buf")) != NULL) st->buf_id = (int)PyLong_AsLong(sv);
+                if ((sv = PyDict_GetItemString(sd, "base")) != NULL) st->base_offset = PyLong_AsSsize_t(sv);
+                if ((sv = PyDict_GetItemString(sd, "step")) != NULL) st->step_bytes = PyLong_AsSsize_t(sv);
+                PyObject *terms = PyDict_GetItemString(sd, "terms");
+                if (terms != NULL && terms != Py_None) {
+                    PyObject *terms_seq = PySequence_Fast(terms, "flap step terms must be a sequence");
+                    if (terms_seq == NULL) { Py_DECREF(steps); goto fail; }
+                    Py_ssize_t nterms = PySequence_Fast_GET_SIZE(terms_seq);
+                    if (nterms > MAX_FLAP_TERMS) {
+                        Py_DECREF(terms_seq);
+                        Py_DECREF(steps);
+                        goto fail;
+                    }
+                    st->nterms = (int)nterms;
+                    for (Py_ssize_t ti = 0; ti < nterms; ti++) {
+                        PyObject *pair = PySequence_Fast_GET_ITEM(terms_seq, ti);
+                        PyObject *slot_obj = PySequence_GetItem(pair, 0);
+                        PyObject *coeff_obj = PySequence_GetItem(pair, 1);
+                        if (slot_obj == NULL || coeff_obj == NULL) {
+                            Py_XDECREF(slot_obj);
+                            Py_XDECREF(coeff_obj);
+                            Py_DECREF(terms_seq);
+                            Py_DECREF(steps);
+                            goto fail;
+                        }
+                        st->term_slots[ti] = (int)PyLong_AsLong(slot_obj);
+                        st->term_coeffs[ti] = PyLong_AsSsize_t(coeff_obj);
+                        Py_DECREF(slot_obj);
+                        Py_DECREF(coeff_obj);
+                    }
+                    Py_DECREF(terms_seq);
+                }
+                if (st->kind == FLAP_LOAD || st->kind == FLAP_STORE) {
+                    if (st->buf_id < 0 || st->buf_id >= t->n_bufs) {
+                        Py_DECREF(steps);
+                        goto fail;
+                    }
+                }
+            }
+            Py_DECREF(steps);
+            if (PyErr_Occurred()) goto fail;
+        }
+    }
+
+    /* Return template */
+    PyObject *rets_list = PyDict_GetItemString(spec, "rets");
+    t->ret_root = (int)PyLong_AsLong(PyDict_GetItemString(spec, "ret_root"));
+    t->n_rets = (int)PyList_GET_SIZE(rets_list);
+    t->rets = (RetNode *)calloc((size_t)(t->n_rets ? t->n_rets : 1), sizeof(RetNode));
+    if (!t->rets) goto oom;
+    for (int i = 0; i < t->n_rets; i++) {
+        PyObject *r = PyList_GET_ITEM(rets_list, i);
+        RetNode *rn = &t->rets[i];
+        rn->kind = (int)PyLong_AsLong(PyDict_GetItemString(r, "kind"));
+        PyObject *tmp;
+        if ((tmp = PyDict_GetItemString(r, "slot")) != NULL) rn->slot = (int)PyLong_AsLong(tmp);
+        if ((tmp = PyDict_GetItemString(r, "typenum")) != NULL && tmp != Py_None) rn->typenum = (int)PyLong_AsLong(tmp);
+        if (rn->kind == RET_CONST) {
+            rn->const_obj = Py_NewRef(PyDict_GetItemString(r, "value"));
+        } else if (rn->kind == RET_TUPLE || rn->kind == RET_LIST || rn->kind == RET_DICT) {
+            PyObject *ch = PyDict_GetItemString(r, "children");
+            rn->n_children = (int)PySequence_Fast_GET_SIZE(ch);
+            rn->children = (int *)calloc((size_t)(rn->n_children ? rn->n_children : 1), sizeof(int));
+            if (!rn->children) goto oom;
+            for (int j = 0; j < rn->n_children; j++) {
+                rn->children[j] = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(ch, j));
+            }
+            if (rn->kind == RET_DICT) {
+                PyObject *ks = PyDict_GetItemString(r, "keys");
+                rn->keys = (PyObject **)calloc((size_t)(rn->n_children ? rn->n_children : 1), sizeof(PyObject *));
+                if (!rn->keys) goto oom;
+                for (int j = 0; j < rn->n_children; j++) {
+                    rn->keys[j] = Py_NewRef(PySequence_Fast_GET_ITEM(ks, j));
+                }
+            }
+        }
+    }
+
+    if (PyErr_Occurred()) goto fail;
+    entry->tapes[entry->n_tapes++] = t;
+    replay_g_stats.tapes_compiled++;
+    replay_g_stats.tape_ops += (uint64_t)t->n_ops;
+    Py_RETURN_TRUE;
+
+oom:
+    replay_tape_free(t);
+    return PyErr_NoMemory();
+fail:
+    replay_tape_free(t);
+    if (PyErr_Occurred()) PyErr_Clear();
+    Py_RETURN_FALSE;
+#endif
+}
+
+PyObject *
+replay_py_reject_code(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *code_obj;
+    int permanent = 0;
+    if (!PyArg_ParseTuple(args, "O!|p", &PyCode_Type, &code_obj, &permanent)) {
+        return NULL;
+    }
+#if REPLAY_SUPPORTED
+    void *extra = NULL;
+    if (PyUnstable_Code_GetExtra(code_obj, replay_code_extra_index, &extra) == 0) {
+        if (extra != NULL && extra != REJECTED_SENTINEL) {
+            CodeEntry *e = (CodeEntry *)extra;
+            e->trace_fails++;
+            if (permanent || e->trace_fails >= MAX_TRACE_FAILS) {
+                e->rejected = 1;
+            }
+        } else if (extra == NULL && permanent) {
+            PyUnstable_Code_SetExtra(code_obj, replay_code_extra_index, REJECTED_SENTINEL);
+        }
+        replay_g_stats.trace_rejects++;
+    } else {
+        PyErr_Clear();
+    }
+#endif
+    Py_RETURN_NONE;
+}
