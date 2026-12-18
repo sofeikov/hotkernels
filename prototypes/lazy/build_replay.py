@@ -2,8 +2,9 @@
 
     uv run python -m prototypes.lazy.build_replay
 
-The module targets CPython 3.12 and NumPy 2.x. It compiles with `-ffp-contract=off`
-so floating-point operations inside C loops keep NumPy's exact rounding.
+The module targets CPython 3.12, 3.13 and 3.14 GIL builds and NumPy 2.x. It
+compiles with `-ffp-contract=off` so floating-point operations inside C loops
+keep NumPy's exact rounding.
 """
 from __future__ import annotations
 

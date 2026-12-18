@@ -116,6 +116,24 @@ jobs:
             uv run --no-sync judge check "$kernel" --unlocked
           done
 
+  # PEP 523 tape replay on ARM64 macOS, one parallel job per supported CPython
+  # version. The frame shim and cleanup differ per version; see
+  # docs/lazy-pep523-replay-design.md.
+  replay:
+    needs: [runner, scope]
+    if: needs.scope.outputs.tests == 'true'
+    runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
+      - run: uv run --python ${{ matrix.python }} --group dev pytest tests/test_lazy_replay_pep523.py
+
   # Every hooked NumPy call and NumPy's own test suite on ARM64 macOS, on the
   # NumPy in uv.lock. Runs alongside `judge` and `numpy-range`.
   delivery:
@@ -144,8 +162,9 @@ jobs:
   # on PyPI. hotkernels is built against the newest NumPy in both, as a wheel
   # is, so the first step also shows that such a build runs on the oldest.
   # Kept as one macOS job so `judge`, `delivery`, and `numpy-range` use three
-  # macOS slots total (leaving room on both the 10-core self-hosted Mac and
-  # GitHub's 5-runner hosted macOS cap for `release.yml`).
+  # macOS jobs, beside the per-version `replay` jobs (leaving room on both the
+  # 10-core self-hosted Mac and GitHub's 5-runner hosted macOS cap for
+  # `release.yml`).
   numpy-range:
     needs: [runner, scope]
     # Every run on main that is not documentation; on a pull request, only
@@ -192,6 +211,23 @@ jobs:
       # copies` with each copy broken in turn. And the tests of the self-test
       # install() runs. They time nothing.
       - run: uv run --group dev pytest -n auto tests
+
+  # The same PEP 523 replay tests on Linux x86-64, one parallel job per
+  # supported CPython version.
+  replay-linux:
+    needs: scope
+    if: needs.scope.outputs.tests == 'true'
+    runs-on: ubuntu-latest # x86-64, with clang installed
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv run --python ${{ matrix.python }} --group dev pytest tests/test_lazy_replay_pep523.py
 
   # Per-architecture `judge check` kernels on Linux x86-64, in parallel.
   judge-linux-kernels:
