@@ -1569,6 +1569,43 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             }
             break;
         }
+        case OP_REDUCE_GEN: {
+            PyUFuncGenericFunction fn = op->ufunc->functions[op->ufunc_type_idx];
+            void *data = op->ufunc->data ? op->ufunc->data[op->ufunc_type_idx] : NULL;
+            const BufSpec *where_buf = op->in_bufs[1] >= 0 ? &t->bufs[op->in_bufs[1]] : NULL;
+            unsigned char init_bytes[16];
+            memset(init_bytes, 0, sizeof(init_bytes));
+            int flags = (int)op->k;
+            if (flags & RED_FLAG_HAS_INITIAL) {
+                const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+                if (!scalar_to_bytes(sv, op->out_typenum, init_bytes)) goto runtime_fallback;
+            }
+            if (!replay_exec_reduce_gen(&t->bufs[op->in_bufs[0]], where_buf, &t->bufs[op->out_buf],
+                                        op->subop, flags, (int)op->n,
+                                        op->in_typenums[0], op->out_typenum,
+                                        (flags & RED_FLAG_HAS_INITIAL) ? init_bytes : NULL,
+                                        fn, data)) {
+                goto runtime_fallback;
+            }
+            break;
+        }
+        case OP_ARGMIN_GEN: {
+            if (!replay_exec_argmin_gen(&t->bufs[op->in_bufs[0]], &t->bufs[op->out_buf],
+                                        op->subop, op->in_typenums[0],
+                                        (int)op->n, (int)op->k)) {
+                goto runtime_fallback;
+            }
+            break;
+        }
+        case OP_CHECK_COUNT: {
+            const BufSpec *cb = &t->bufs[op->in_bufs[0]];
+            const int64_t *cnt = (const int64_t *)ptrs[op->in_bufs[0]];
+            double thr = op->c0;
+            for (npy_intp j = 0; j < cb->nelems; j++) {
+                if ((double)cnt[j] <= thr) goto runtime_fallback;
+            }
+            break;
+        }
         }
         pc++;
     }

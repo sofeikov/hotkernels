@@ -522,6 +522,16 @@ scalar_as_double(const ScalarVal *s)
 }
 
 static inline int
+replay_normalize_typenum(int t)
+{
+    if (t == NPY_INT64) return NPY_INT64;
+    if (t == NPY_INT32) return NPY_INT32;
+    if (t == NPY_UINT64) return NPY_UINT64;
+    if (t == NPY_UINT32) return NPY_UINT32;
+    return t;
+}
+
+static inline int
 replay_cast_bytes(const void *src, int st, void *dst, int dt)
 {
     if (st == dt) {
@@ -529,16 +539,8 @@ replay_cast_bytes(const void *src, int st, void *dst, int dt)
         return 1;
     }
     /* Normalize platform int64/uint64 typenum aliases (NPY_LONG vs NPY_LONGLONG). */
-    int st_norm = st;
-    int dt_norm = dt;
-    if (st == NPY_INT64) st_norm = NPY_INT64;
-    else if (st == NPY_INT32) st_norm = NPY_INT32;
-    if (st == NPY_UINT64) st_norm = NPY_UINT64;
-    else if (st == NPY_UINT32) st_norm = NPY_UINT32;
-    if (dt == NPY_INT64) dt_norm = NPY_INT64;
-    else if (dt == NPY_INT32) dt_norm = NPY_INT32;
-    if (dt == NPY_UINT64) dt_norm = NPY_UINT64;
-    else if (dt == NPY_UINT32) dt_norm = NPY_UINT32;
+    int st_norm = replay_normalize_typenum(st);
+    int dt_norm = replay_normalize_typenum(dt);
     if (st_norm == dt_norm) {
         memcpy(dst, src, (size_t)dtype_itemsize(dt));
         return 1;
@@ -895,6 +897,15 @@ enum {
     OP_TAKE_AXIS = 46,
     OP_GATHER_2D = 47,
     OP_SCATTER_AXIS = 48,
+    OP_REDUCE_GEN = 49,
+    OP_ARGMIN_GEN = 50,
+    OP_CHECK_COUNT = 51,
+};
+
+enum {
+    RED_FLAG_HAS_INITIAL = 1,
+    RED_FLAG_KEEPDIMS = 2,
+    RED_FLAG_WHERE_FALSE = 4,
 };
 
 enum {
@@ -1385,6 +1396,11 @@ int replay_exec_scatter_axis(const BufSpec *idx, const BufSpec *val, BufSpec *ds
 void replay_exec_matmul_gen(BufSpec *a, BufSpec *b, BufSpec *c, PyUFuncGenericFunction fn, void *data);
 int replay_exec_reduce_last(BufSpec *in, BufSpec *out, int subop, int typenum, npy_intp rowlen);
 int replay_exec_argmin_last(BufSpec *in, npy_intp *dyn_ints, int dyn_idx, int subop, int typenum);
+int replay_argmin_all_c_order(const BufSpec *in, int subop, int typenum, npy_intp *out_idx);
+int replay_exec_reduce_gen(const BufSpec *in, const BufSpec *where_buf, BufSpec *out,
+                           int subop, int flags, int axis_mask, int in_typenum, int acc_typenum,
+                           const unsigned char *init_bytes, PyUFuncGenericFunction fn, void *data);
+int replay_exec_argmin_gen(const BufSpec *in, BufSpec *out, int subop, int typenum, int axis, int keepdims);
 void replay_mask_zero_le_restrict(double * restrict dst, const double * restrict cond,
                                   npy_intp n, double thr, double rep);
 void replay_clip_inplace_vec(double * restrict dst, npy_intp n, double lo, double hi);
