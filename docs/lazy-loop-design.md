@@ -1,6 +1,6 @@
 # Loop-aware specialization and optimization in the lazy layer
 
-**Status: implemented through Phase 5 ([#541](https://github.com/sofeikov/hotkernels/issues/541)–[#546](https://github.com/sofeikov/hotkernels/issues/546)) plus the lazy-leaf replay hand-off slice of Phase 6 ([#535](https://github.com/sofeikov/hotkernels/issues/535) / [#547](https://github.com/sofeikov/hotkernels/issues/547)). Explicit outer loop nodes in `fuse.py` ([#547](https://github.com/sofeikov/hotkernels/issues/547)) and a full polyhedral tiling/skewing scheduler remain open.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
+**Status: implemented through Phase 6 ([#541](https://github.com/sofeikov/hotkernels/issues/541)–[#547](https://github.com/sofeikov/hotkernels/issues/547)). A full polyhedral tiling/skewing scheduler and speculative runtime conflict checking remain optional future backends.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
 
 ## Summary
 
@@ -1326,33 +1326,55 @@ Rejected attempts / deferred directions:
 
 ## Phase 6: convergence of loop IR with lazy/fused path (#547)
 
-This phase records the convergence boundary and lands the large-input
-convergence path in the replay backend.
+This phase completes the convergence between the loop IR and the lazy/fused execution path in two parts: the lazy-leaf input boundary (`IN_LAZY_ARRAY`) plus C-level fused program plan/layout caching and explicit `OuterLoopNode` compilation/execution (`prototypes/lazy/outer_loop.py` + `_fused.run_loop`).
 
 ### Convergence architecture and boundary
 
 - **One loop/dependence model, two execution backends.** The loop node model
-  and dependence classes of Phases 1–5 remain the shared vocabulary.  PEP 523
-  replay owns captured counted scalar/row/column loops and their proven tape
-  lowerings; the lazy/fused layer owns graph construction, expression finding,
-  kernel planning and `_fused.program` execution, which are the kernels and
-  program backend the loop IR calls rather than replaces.
-- **Large lazy array leaves do not materialize to enter replay.** A lazy input
-  above `AT_ONCE_BELOW` that already denotes a concrete `ndarray` leaf (the
-  array the user handed in) can now be handed directly to replay's loop tape.
-  Pending lazy arrays (operations still to compute) are never gathered or
-  materialized by the replay guard: the trace declines and the lazy/fused path
-  computes them as before.  The lazy graph keeps its operators and fusion
-  kernels for expressions inside a traced body; replay's lockstep tape and
-  loop capture serve loops whose inputs are already concrete leaves.
-- **Shared legality.** Every replay loop plan and lazy/fused plan keeps the
-  same bit-exactness rules: no reassociation, exact NumPy operation order per
-  element, NumPy warnings/exceptions, and transactional fallback on a watched
-  flag or guard failure.
-- **Outer loop nodes later.** Explicit loop nodes in the lazy graph, whole-plan
-  layout caching for lazy repeated bodies and a polyhedral stencil backend
-  remain later work; this phase establishes the lazy-leaf boundary and the
-  first large outer-loop target below.
+  and dependence classes of Phases 1–5 (`dependences.py`: `INDEPENDENT`,
+  `REDUCTION`, `RECURRENCE`, `STENCIL`, `UNKNOWN`) remain the shared vocabulary.
+  PEP 523 scalar/row replay (`replay.py` / `_replay.c`) owns counted
+  scalar/row/column loops and their proven tape lowerings; `outer_loop.py`
+  owns explicit counted outer array-loop nodes whose bodies contain
+  `fuse.py`-planned `_fused.CompiledProgram` expressions, strided slice
+  copies/fills, and cyclic buffer rotations; `fuse.py` owns graph
+  construction, expression finding, tiler/laws, and `_fused` execution.
+- **Large lazy array leaves do not materialize to enter replay or outer loops.**
+  A lazy input above `AT_ONCE_BELOW` that already denotes a concrete `ndarray`
+  leaf can enter both `replay.py` and `outer_loop.py` directly without forcing
+  any pending graph work. Pending lazy arrays are never gathered by the guard:
+  tracing declines and the lazy/fused path evaluates them normally.
+- **C-level `CompiledProgram` plan & scratch-layout cache (`_fused.c` + `fuse.py`).**
+  Repeated expressions in `fuse.py` and `outer_loop.py` pre-parse their kernel
+  steps once into a `CompiledProgram` capsule (`_fused.compile_program`), cache
+  the last walk-order/blocking layout across calls with matching shapes and
+  strides, and reuse a single 64-byte-aligned block scratch buffer. Pointer
+  aliasing/overlap checks still run on every call because buffer base addresses
+  rotate across loop iterations. `_copies` skips set/dict allocation when no
+  operand steps across elements.
+- **Explicit `OuterLoopNode` IR (`prototypes/lazy/outer_loop.py` + `_fused.run_loop`).**
+  When `replay.py` declines a function containing a Python `for` loop and
+  `fuse` is active, `outer_loop.try_compile` traces the function on shadow
+  buffers with an unindexed `_OuterRange` iterator:
+  - Captures nested `LoopStep` nodes (`FOR` up to depth 8) containing
+    `FusedProgramStep` (compiled via `fuse.py`), `CopyStep` (strided view
+    copy), `FillStep` (strided scalar fill), and `RotateStep` (cyclic buffer
+    pointer permutation detected automatically across iterations 0, 1, 2).
+  - Enforces a mutation-invalidation rule before every write (materializing any
+    live unmaterialized intermediate other than the RHS root whose expression
+    reads the written buffer, e.g., `uvv` before `u += ...` in `gray_scott`) and
+    stages shifted self-aliased writes through a loop-local scratch buffer.
+  - Classifies each captured `LoopStep` conservatively using
+    `dependences.LoopClassification` (`STENCIL`, `INDEPENDENT`, `RECURRENCE`,
+    `REDUCTION`, `UNKNOWN`) and identifies loop-local private scratch buffers.
+  - Executes the full loop nest in C (`_fused.run_loop`) with zero Python
+    per-iteration graph construction, planning, or `ndarray` allocations.
+- **Shared legality and transactional fallback.** Both `CompiledProgram` and
+  `outer_loop.py` preserve bit-exact NumPy operation order, check `watched`
+  floating-point flags (`fpsr` / `mxcsr`), shadow mutated caller arrays, commit
+  only on a clean exit (`status == 0`), discard shadows and fall back cleanly to
+  Python/NumPy on any guard miss or watched flag, and release all input
+  references immediately after each call.
 
 ### Lazy leaf inputs in replay
 
@@ -1395,36 +1417,35 @@ outer-loop-node implementation.
 Native `replay_time --size large --runs 3` measurements (single-threaded BLAS,
 x86-64 pinned with `taskset -c 0`, every way bit-exact):
 
-**`make_decision` large (81,920 complex samples):**
+**Outer-loop targets and `make_decision` large (ARM64 Apple M1 Pro, CPython 3.13.12, NumPy 2.5.5):**
 
-| machine | NumPy ms | installed | lazy+fuse | replay | vs lazy | vs NumPy | hits | tape ops | warm ms |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Apple M1 Pro (ARM64) | 153.61 | 90.93 | 74.63 | 21.36 | 3.49x | 7.19x | 3 | 10 | 384.50 |
-| Intel i5-14600KF (x86-64) | 116.58 | 71.23 | 61.46 | 11.59 | 5.30x | 10.06x | 3 | 10 | 286.90 |
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | vs NumPy | hits | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `cavity_flow` | 169.05 | 160.79 | 56.86 | 39.68 | 1.43x | 4.26x | 3 | yes |
+| `gray_scott` | 109.97 | 110.91 | 71.41 | 45.19 | 1.58x | 2.43x | 3 | yes |
+| `wave` | 98.27 | 95.63 | 68.78 | 24.20 | 2.84x | 4.06x | 3 | yes |
+| `make_decision` | 150.56 | 84.26 | 72.01 | 21.21 | 3.39x | 7.10x | 3 | yes |
 
-The 10-op loop tape is compiled once during warm-up; timed replay calls hit the
-tape through the lazy leaf input.  Small `make_decision` remains on its
-existing 10-op tape (about 2.2 ms replay, unchanged).
+**Outer-loop targets and `make_decision` large (x86-64 Intel Core i5-14600KF, CPython 3.14.10, NumPy 2.5.5, pinned):**
 
-**Existing large fusion targets (replay vs lazy+fuse ratio on ARM64 / x86-64):**
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | vs NumPy | hits | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `cavity_flow` | 250.30 | 249.24 | 74.90 | 46.53 | 1.61x | 5.38x | 3 | yes |
+| `gray_scott` | 131.38 | 131.20 | 80.49 | 37.14 | 2.17x | 3.54x | 3 | yes |
+| `wave` | 108.66 | 110.69 | 78.66 | 16.46 | 4.78x | 6.60x | 3 | yes |
+| `make_decision` | 192.05 | 112.53 | 81.79 | 16.51 | 4.95x | 11.63x | 3 | yes |
 
-| program | ARM64 replay vs lazy | x86-64 replay vs lazy | exact |
-|---|---:|---:|:---:|
-| `attention` | 1.00x | 1.00x | yes |
-| `wave` | 0.98x | 0.99x | yes |
-| `gray_scott` | 0.99x | 0.99x | yes |
-| `cavity_flow` | 0.98x | 0.99x | yes |
-| `regression` | 0.94x | 0.99x | yes |
-| `veros_eos` | 1.05x | 1.00x | yes |
-| `veros_isoneutral` | 1.02x | 1.00x | yes |
-| `veros_tke` | 1.00x | 1.00x | yes |
+**Other large fusion targets (non-hitting, `hits = 0`, all bit-exact):**
 
-No existing fusion speedup changed: those programs produce no replay hits, and
-the lazy path is untouched unless a function is traced with lazy leaf inputs.
-This phase lands the [#535](https://github.com/sofeikov/hotkernels/issues/535)
-lazy-leaf hand-off slice; explicit outer loop nodes in `fuse.py` remain open
-in [#547](https://github.com/sofeikov/hotkernels/issues/547).  The 196 replay
-and loop tests across the 7 test suites pass.
+| program | ARM64 lazy+fuse ms | ARM64 replay ms | vs lazy | x86-64 lazy+fuse ms | x86-64 replay ms | vs lazy | exact |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| `regression` | 37.04 | 33.63 | 1.10x | 78.84 | 78.98 | 1.00x | yes |
+| `attention` | 30.19 | 30.28 | 1.00x | 69.35 | 67.90 | 1.02x | yes |
+| `veros_eos` | 80.37 | 76.85 | 1.05x | 122.69 | 124.33 | 0.99x | yes |
+| `veros_isoneutral` | 203.58 | 203.96 | 1.00x | 378.86 | 380.37 | 1.00x | yes |
+| `veros_tke` | 96.92 | 92.27 | 1.05x | 172.74 | 171.91 | 1.00x | yes |
+
+Pure `fusion_time --size large --runs 3 --no-replay` runs confirm that C-level `CompiledProgram` caching in `_fused.c` keeps non-replay fusion at `76.63 ms` on `veros_eos`, `59.19 ms` on `cavity_flow`, `76.91 ms` on `gray_scott`, and `65.44 ms` on `wave` on ARM64 (`119.37 ms`, `75.28 ms`, `80.73 ms`, and `76.49 ms` under `--memory default` on pinned x86-64). Small `make_decision` stays on its 10-op loop tape, and non-hitting fusion targets remain within measurement noise. All 24 tests in `tests/test_lazy_loop_convergence.py` pass on both ARM64 (Python 3.13) and x86-64 (Python 3.14).
 
 
 
@@ -1463,7 +1484,7 @@ Existing narrower issues remain relevant: #536 (loop support in the tape VM), #5
 2. **Transaction cost:** whole-root 64-byte-aligned shadow buffers in `#543` (`commit_inputs` on trace, shadow alloc/copy/commit in `tape_execute`) gave exact NumPy mutation and FP-flag rollback semantics with net speedups on `loops.py`; touched-range checkpoints were not needed.
 3. **Loop-classification scope:** Phases 1–5 cover single and nested counted scalar/row/stencil loops in the replay VM, leaving explicit outer-loop nodes inside `fuse.py` open in `#547`.
 4. **Reduction bit-exactness:** dependent reductions compile to `OP_FUSED_SCALAR_LOOP` executing in strict left-to-right Python source order with `-ffp-contract=off`, preserving NaNs, signed zeros, and NumPy rounding bits.
-5. **Convergence boundary:** Phase 6 chose read-only concrete lazy-leaf hand-off (`IN_LAZY_ARRAY`, `#535`) so large-array loops such as large `make_decision` enter replay directly without materializing pending lazy nodes, while a whole-computation blueprint cache in `fuse.py` regressed `wave` and was reverted (`#547` keeps explicit outer-loop nodes open).
+5. **Convergence boundary:** Phase 6 combines read-only concrete lazy-leaf hand-off (`IN_LAZY_ARRAY`, `#535`), C-level `CompiledProgram` plan/layout caching in `_fused.c` + `fuse.py` (replacing the reverted Python blueprint cache), and explicit `OuterLoopNode` capture/execution in `outer_loop.py` + `_fused.run_loop` (`#547`).
 6. **Speculation:** LRPD-style runtime independence speculation and data-dependent intra-loop branches remain deferred; non-affine or branching loops fall back silently.
 
 ## References

@@ -464,6 +464,41 @@ def _collect_helper_codes(func: types.FunctionType, f_globals: dict[str, Any]) -
     return _collect_helper_codes_and_names(func, f_globals) is not None
 
 
+def _try_outer_loop(
+    func: types.FunctionType,
+    args: tuple[Any, ...],
+    f_globals: dict[str, Any],
+    f_builtins: dict[str, Any],
+) -> tuple[bool, Any]:
+    """Attempt outer-loop compilation when `fuse` is active and tape replay declined.
+
+    Args:
+        func: The Python function intercepted at frame entry.
+        args: Concrete positional arguments from the frame.
+        f_globals: Function globals dictionary.
+        f_builtins: Function builtins dictionary.
+
+    Returns:
+        `(True, result)` when compiled and executed cleanly, else `(False, None)`.
+    """
+    from . import evaluate, outer_loop
+
+    if evaluate.planner is None:
+        return False, None
+    compiled = outer_loop.try_compile(func, args, f_globals, f_builtins, _replay.TRACE_ABORTED)
+    if compiled is None:
+        return False, None
+    plan, result = compiled
+    code = func.__code__
+    _replay.register_outer_loop(code, plan.run)
+    classes = outer_loop.loop_classes(code)
+    if classes:
+        _LOOP_CLASSES[code] = list(classes)
+        _LOOP_CLASSIFICATIONS[code] = outer_loop.loop_classifications(code)
+        _LOOP_TRANSFORMS[code] = []
+    return True, result
+
+
 def _trace_and_compile(
     func: types.FunctionType,
     args: tuple[Any, ...],
@@ -484,6 +519,9 @@ def _trace_and_compile(
     try:
         return _trace_and_compile_attempt(func, args, f_globals, f_builtins, True)
     except _LoopCaptureFailed as exc:
+        ok, outer_res = _try_outer_loop(func, args, f_globals, f_builtins)
+        if ok:
+            return outer_res
         log.debug("loop capture failed for %s: %s; retrying unrolled", func.__code__.co_qualname, exc)
         return _trace_and_compile_attempt(func, args, f_globals, f_builtins, False)
 
@@ -515,6 +553,9 @@ def _trace_and_compile_attempt(
         return _replay.TRACE_ABORTED
     referenced_names = _collect_helper_codes_and_names(func, f_globals)
     if referenced_names is None:
+        ok, outer_res = _try_outer_loop(func, args, f_globals, f_builtins)
+        if ok:
+            return outer_res
         _replay.reject_code(code, True)
         return _replay.TRACE_ABORTED
 
@@ -585,13 +626,16 @@ def _trace_and_compile_attempt(
         raise
     except _TraceAbort as exc:
         log.debug("replay trace aborted for %s: %s", code.co_qualname, exc)
-        # Restore globals BEFORE executing the clean fallback call!
+        # Restore globals BEFORE executing outer-loop capture or clean fallback call!
         for k, v in saved_globals.items():
             f_globals[k] = v
         saved_globals.clear()
         for k in added_global_keys:
             f_globals.pop(k, None)
         added_global_keys.clear()
+        ok, outer_res = _try_outer_loop(func, args, f_globals, f_builtins)
+        if ok:
+            return outer_res
         _replay.reject_code(code, False)
         return _replay.TRACE_ABORTED
     except Exception as exc:  # noqa: BLE001 - rerun the original call so exceptions keep NumPy's side effects
@@ -602,6 +646,9 @@ def _trace_and_compile_attempt(
         for k in added_global_keys:
             f_globals.pop(k, None)
         added_global_keys.clear()
+        ok, outer_res = _try_outer_loop(func, args, f_globals, f_builtins)
+        if ok:
+            return outer_res
         _replay.reject_code(code, False)
         return _replay.TRACE_ABORTED
     finally:
@@ -610,10 +657,8 @@ def _trace_and_compile_attempt(
         for k in added_global_keys:
             f_globals.pop(k, None)
 
-    # The traced call completed: apply its staged input/global writes to the caller's arrays.
-    tracer.commit_inputs()
-
-    # Finalize return template & optimise tape (with globals already restored!).
+    # Finalize return template & optimise tape BEFORE committing caller inputs, so if
+    # post-trace checks abort we can still hand off cleanly to `_try_outer_loop`.
     try:
         rets: list[dict[str, Any]] = []
         output_bufs: set[int] = set()
@@ -713,9 +758,14 @@ def _trace_and_compile_attempt(
             _replay.reject_code(code, False)
     except _TraceAbort as exc:
         log.debug("replay compile aborted for %s: %s", code.co_qualname, exc)
+        ok, outer_res = _try_outer_loop(func, args, f_globals, f_builtins)
+        if ok:
+            return outer_res
+        tracer.commit_inputs()
         _replay.reject_code(code, False)
         return _unwrap_value(raw_result, tracer)
 
+    tracer.commit_inputs()
     return real_result
 
 
@@ -750,10 +800,13 @@ def disable() -> None:
 
 def clear() -> None:
     """Clear all compiled tapes and reset replay counters."""
+    from . import outer_loop
+
     _PURITY_CACHE.clear()
     _LOOP_CLASSES.clear()
     _LOOP_CLASSIFICATIONS.clear()
     _LOOP_TRANSFORMS.clear()
+    outer_loop.clear()
     if _replay is not None:
         _replay.clear()
 

@@ -223,6 +223,51 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
         return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
     }
 
+    /* Fast path: try compiled outer-loop runner if registered for this code object. */
+    if (entry->outer_runner != NULL) {
+        int nargs = code->co_argcount;
+        PyObject *args_tup = PyTuple_New(nargs);
+        if (args_tup == NULL) {
+            return NULL;
+        }
+        int ok = 1;
+        for (int i = 0; i < nargs; i++) {
+            PyObject *v = frame_local_new_ref(frame, i);
+            if (v == NULL) {
+                if (PyErr_Occurred()) {
+                    Py_DECREF(args_tup);
+                    return NULL;
+                }
+                ok = 0;
+                break;
+            }
+            PyTuple_SET_ITEM(args_tup, i, v);
+        }
+        if (ok) {
+            PyObject *f_globals = frame->f_globals ? frame->f_globals : Py_None;
+            PyObject *f_builtins = frame->f_builtins ? frame->f_builtins : Py_None;
+            PyObject *cb_args[3] = {args_tup, f_globals, f_builtins};
+            replay_in_trace = 1;
+            PyObject *res = PyObject_Vectorcall(entry->outer_runner, cb_args, 3, NULL);
+            replay_in_trace = 0;
+            Py_DECREF(args_tup);
+            if (res == replay_trace_aborted_sentinel) {
+                Py_DECREF(res);
+                replay_g_stats.runtime_fallbacks++;
+                return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
+            }
+            if (res == NULL) {
+                frame_clear_and_pop_fast(tstate, frame);
+                return NULL;
+            }
+            replay_g_stats.hits++;
+            frame_clear_and_pop_fast(tstate, frame);
+            return res;
+        }
+        Py_DECREF(args_tup);
+        return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
+    }
+
     /* Fast path: try compiled tapes first. */
     if (entry->n_tapes > 0) {
         for (int i = 0; i < entry->n_tapes; i++) {
@@ -337,6 +382,50 @@ py_supported(PyObject *self, PyObject *Py_UNUSED(ignored))
 }
 
 static PyObject *
+py_register_outer_loop(PyObject *self, PyObject *args)
+{
+    (void)self;
+    PyObject *code_obj, *runner;
+    if (!PyArg_ParseTuple(args, "O!O", &PyCode_Type, &code_obj, &runner)) {
+        return NULL;
+    }
+    if (!PyCallable_Check(runner)) {
+        PyErr_SetString(PyExc_TypeError, "runner must be callable");
+        return NULL;
+    }
+#if !REPLAY_SUPPORTED
+    Py_RETURN_FALSE;
+#else
+    void *extra = NULL;
+    if (PyUnstable_Code_GetExtra(code_obj, replay_code_extra_index, &extra) < 0) {
+        return NULL;
+    }
+    CodeEntry *entry = (extra == NULL || extra == REJECTED_SENTINEL) ? NULL : (CodeEntry *)extra;
+    if (entry == NULL) {
+        entry = (CodeEntry *)calloc(1, sizeof(CodeEntry));
+        if (entry == NULL) {
+            return PyErr_NoMemory();
+        }
+        entry->gen = replay_generation;
+        if (PyUnstable_Code_SetExtra(code_obj, replay_code_extra_index, entry) < 0) {
+            free(entry);
+            return NULL;
+        }
+    }
+    if (entry->gen != replay_generation) {
+        replay_code_entry_clear_tapes(entry);
+        entry->gen = replay_generation;
+        entry->calls = 0;
+        entry->trace_fails = 0;
+    }
+    entry->rejected = 0;
+    Py_XSETREF(entry->outer_runner, Py_NewRef(runner));
+    replay_g_stats.tapes_compiled++;
+    Py_RETURN_TRUE;
+#endif
+}
+
+static PyObject *
 py_stats(PyObject *self, PyObject *Py_UNUSED(ignored))
 {
     (void)self;
@@ -359,6 +448,7 @@ static PyMethodDef replay_methods[] = {
     {"is_enabled", py_is_enabled, METH_NOARGS, "is_enabled() -> bool"},
     {"supported", py_supported, METH_NOARGS, "supported() -> bool"},
     {"register_tape", replay_py_register_tape, METH_VARARGS, "register_tape(code, spec) -> bool"},
+    {"register_outer_loop", py_register_outer_loop, METH_VARARGS, "register_outer_loop(code, runner) -> bool"},
     {"reject_code", replay_py_reject_code, METH_VARARGS, "reject_code(code, permanent=False) -> None"},
     {"make_view", replay_py_make_view, METH_VARARGS, "make_view(base, shape, strides, offset, typenum) -> ndarray"},
     {"stats", py_stats, METH_NOARGS, "stats() -> dict"},

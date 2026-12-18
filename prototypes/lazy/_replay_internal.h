@@ -997,6 +997,7 @@ typedef struct CodeEntry {
     int trace_fails;
     int n_tapes;
     Tape *tapes[MAX_TAPES];
+    PyObject *outer_runner;
 } CodeEntry;
 
 typedef struct {
