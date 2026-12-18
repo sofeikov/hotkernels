@@ -1,6 +1,6 @@
 # Loop-aware specialization and optimization in the lazy layer
 
-**Status: proposal for review; the Phase 0 benchmark suite, differential harness and baseline in [#541](https://github.com/sofeikov/hotkernels/issues/541), the Phase 2 transactional writes and writable views in [#543](https://github.com/sofeikov/hotkernels/issues/543), and the Phase 1 loop-aware IR and counted-loop capture in [#542](https://github.com/sofeikov/hotkernels/issues/542) are implemented. Dependence optimization is not built yet.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
+**Status: proposal for review; the Phase 0 benchmark suite, differential harness and baseline in [#541](https://github.com/sofeikov/hotkernels/issues/541), the Phase 2 transactional writes and writable views in [#543](https://github.com/sofeikov/hotkernels/issues/543), the Phase 1 loop-aware IR and counted-loop capture in [#542](https://github.com/sofeikov/hotkernels/issues/542), and the Phase 3 conservative affine dependence classifier in [#544](https://github.com/sofeikov/hotkernels/issues/544) are implemented. Per-class dependence optimizations are not built yet.** This is the design for the umbrella issue [#540](https://github.com/sofeikov/hotkernels/issues/540), following [lazy-pep523-replay-design.md](lazy-pep523-replay-design.md), [lazy-replay-design.md](lazy-replay-design.md) and [lazy-fusion-design.md](lazy-fusion-design.md). It stays inside the prototype in [`prototypes/lazy/`](../prototypes/lazy/) and adds nothing to the shipped `hotkernels` package.
 
 ## Summary
 
@@ -875,6 +875,180 @@ The x86-64 run mirrors ARM64: small `make_decision` is 10 ops / ~30 ms warm-up
 small / 3.51x large; `wdist` is 11 ops and 4.71x small / 7.52x large; the
 scalar-carried, nested-stencil and overlapping-view microbenchmarks all hit
 with single- to double-digit op counts.
+
+## Phase 3: conservative affine dependence classifier (#544)
+
+Implemented in `prototypes/lazy/dependences.py`, integrated into the loop tape
+compile in `prototypes/lazy/replay.py` and tested by
+`tests/test_lazy_dependences.py`.  The classifier runs once per captured tape
+before the C tape is registered.  It changes no execution path and no bits;
+it records the class on each loop marker and exposes full classifications
+through `replay.loop_classifications(code)` (and class names through
+`replay.loop_classes(code)`).
+
+### Access summaries
+
+Every buffer operation in a loop body is summarized relative to its **root**
+buffer, with static views folded through their parent chain:
+
+```text
+byte_offset = const + sum(coeff[k] * induction_value[k])
+```
+
+An exact element access (`OP_GET_DYN_ELEM`, `OP_SET_DYN_ELEM`,
+`OP_GET_DYN_IDX_SCALAR`, `OP_SET_DYN_IDX_SCALAR`, `OP_SET_DYN_IDX_CONST`,
+`OP_ADD_DYN_IDX_CONST`, static scalar read/write) records its itemsize width,
+constant byte offset and affine byte coefficients per dynamic slot.
+A whole-view or strided operation is summarized as a conservative contiguous
+byte interval `[min_offset, max_offset + itemsize)` covering the view's span;
+its stride gaps are included so an interval test can only over-approximate
+overlap.  `Access` also carries the accessed buffer id, its root id, the
+operation order, neighbour offsets in iteration units and an `unknown` flag.
+
+The classifier rejects an access as non-affine when an index expression uses a
+dynamic slot that is not a loop induction variable (for example an `argmin`
+slot or an input-list slot), when an index descriptor is malformed, or when
+an opcode is `OP_GATHER_2D_ARANGE` / `OP_SCATTER_ADD_2D_ARANGE` /
+`OP_ARGMIN_LAST` or otherwise unknown.  Loop-invariant ancestor induction
+slots remain affine and cancel in comparisons when both accesses share their
+coefficient; differing ancestor/outer coefficients conservatively imply a
+possible dependence.
+
+Scalar state is tracked separately from buffers.  A scalar slot is
+**carried** when an operation reads it before its first write in the body (or
+reads and writes it in the same combine operation) and the body writes it
+somewhere.  Read-only invariant scalars are not carried.  The carried slots
+and their reduction/recurrence classification are reported in
+`LoopClassification`.
+
+### Loop-local scratch and alias rules
+
+A root buffer of kind `BUF_SCRATCH` is classified **private** only when its
+first body access is a write of the whole root span from the root buffer
+itself with no dynamic terms.  Such a scratch root is overwritten before any
+read every iteration, so no value flows between iterations; it is listed in
+`LoopClassification.private_buffers` so a later transformation that
+parallelises iterations can privatise it explicitly.  Any other scratch
+(including a first partial write or a first read) is analysed like an
+ordinary buffer.  Views resolve to their root, so overlapping views on the
+same input/output buffer are compared in the same root address space.
+Distinct input roots are assumed disjoint; the replay runtime already rejects
+a mutated input root that overlaps another input root at call time.
+
+### Classifier lattice and rules
+
+Classes are assigned conservatively in this order:
+
+1. **Unknown** if any access/op is non-affine or indirect, or if a bounded
+   dependence test exhausts its search budget.
+2. If there is cross-iteration buffer dependence, **stencil** when neighbour
+   offsets are present and either the access uses more than one induction slot
+   in scope or neighbour offsets span multiple sides; otherwise **recurrence**.
+3. If there is no buffer dependence but a carried scalar exists, **reduction**
+   when every carried slot is a single fixed-order `add`, `multiply`,
+   `maximum` or `minimum` combine that reads and writes the slot once;
+   otherwise **recurrence**.
+4. If there is no dependence and a non-private access has nonzero affine
+   neighbour offsets, **stencil** (out-of-place stencils have neighbour reads
+   without a cross-iteration dependence).
+5. Otherwise **independent**.
+
+For each class the classification also records deduplicated reasons, the
+symbolic `Access` list, carried scalar slots, witness `Dependence` records
+(with sink-minus-source distance vectors when solved), neighbour offsets,
+scope slots and private buffers.
+
+### Affine dependence tests
+
+The dependence tests follow Banerjee's bounded affine test family [[7]](#ref-7)
+with two safeguards beyond the simple test:
+
+- For each pair of same-root write and read/write accesses, equal affine
+  slopes on every induction slot reduce the equality (exact accesses, equal
+  width) or byte-interval overlap (range accesses) to one bounded integer
+  linear constraint `low <= const + sum(coeff[k] * delta[k]) <= high` over
+  `delta[k] = sink_iteration[k] - source_iteration[k]` with
+  `-(count[k] - 1) <= delta[k] <= count[k] - 1`, requiring
+  `delta[target] != 0`.  Exact equality applies a GCD divisibility rejection
+  before search; the bounded solver enumerates near-zero candidates with
+  interval pruning and returns a witness distance vector.
+- Access pairs with different affine slopes are conservatively treated as
+  possibly dependent (witness distance `None`) rather than solved or called
+  independent.  Root/dynamic-slot misuse, unequal exact widths, or solver
+  step-budget exhaustion also stay conservative (`Unknown`).
+
+This proves no false-independent classification while keeping the solved
+affine cases exact for all iteration bounds of the current tape.
+
+### Property tests and coverage
+
+`tests/test_lazy_dependences.py` checks:
+
+- `_solve_interval` against exhaustive bounded enumeration on random generated
+  linear systems: no false negative/positive, every witness is in bounds and
+  satisfies the interval with `delta[target] != 0` (Hypothesis);
+- random access pairs: a false `_access_dependence` result means no concrete
+  overlap exists under exhaustive iteration enumeration, and every witness
+  reproduces an actual overlap with `delta[target] != 0`;
+- independent affine-scatter loops (Hypothesis over trip count, stride, scale
+  and input seed) survive a shuffled/tiled oracle execution bit-for-bit;
+  dependent recurrence/reduction loops are not independent and reversal
+  changes bits;
+- private scratch needs a full first write; invariant scalars are not
+  carried; solver budget exhaustion / unproven tests yield `unknown`;
+- capture coverage and classes for `loop_bench`, `loops.py` and
+  `make_decision`.
+
+Coverage over the loop microbenchmarks and corpus at the small size (native
+runs on ARM64 and x86-64 agree; the classification is architecture
+independent):
+
+| Class | Captured loop nodes |
+|---|---|
+| **independent** | `loop_bench`: `mid_loop_divide`; `loops.py`: `wdist` (2 nodes, each with loop-local private scratch); `corpus`: none |
+| **reduction** | `loop_bench`: `order_sensitive_reduction`; `loops.py`: none; `corpus`: none |
+| **recurrence** | `loop_bench`: `scalar_recurrence`, `overlapping_views`; `loops.py`: `seidel_2d` inner `j` loop; `corpus`: none |
+| **stencil** | `loop_bench`: `stencil_1d` (1), `stencil_2d` (2), `stencil_3d` (3); `loops.py`: `seidel_2d` time and row loops; `corpus`: none |
+| **unknown** | `loop_bench`: none captured; `loops.py`: none; `corpus`: `make_decision` |
+
+The remaining `loop_bench` cases have no captured loop node in Phase 1
+(`independent_elementwise`, `independent_row_reduction`, `array_recurrence`,
+`double_buffered_step`, `invariant_if`, `data_dependent_if`, `indirect_index`,
+`rejected_while`, `rejected_break`, `rejected_dynamic_bound`,
+`rejected_list_iteration` are rejected before classification or execute as an
+unrolled straight-line tape).  The other 28 corpus programs likewise compile
+straight-line or unrolled tapes without loop nodes.  In `loops.py`, `syrk`
+falls back to an unrolled tape and `local_maxima` is rejected before replay;
+`seidel_2d` and `wdist` are classified.  This is the classifier coverage at
+the loop-aware IR boundary; classifying those currently uncaptured shapes is
+work for later phases.
+
+### Measurements
+
+Classification is compile-time analysis; runtime results, warnings,
+exceptions, tape ops and replay hits are unchanged from Phase 1/2.  Native
+wall time of one `classify_tape_loops` call during tape compile, median of 7
+fresh traces on Apple M1 Pro (ARM64, macOS 27.2.0, CPython 3.13.12, NumPy
+2.5.5) and Intel Core i5-14600KF (x86-64 Linux, CPython 3.13.15, pinned with
+`taskset -c 0` and single-threaded BLAS):
+
+| Tape | Classes | ARM64 ms | x86-64 ms |
+|---|---|---:|---:|
+| `seidel_2d` small | stencil, stencil, recurrence | 0.82 | 0.75 |
+| `seidel_2d` large | stencil, stencil, recurrence | 1.32 | 1.02 |
+| `wdist` small | independent, independent | 0.14 | 0.15 |
+| `wdist` large | independent, independent | 0.14 | 0.17 |
+| `make_decision` small | unknown | 0.08 | 0.08 |
+| `stencil_2d` | stencil, stencil | 0.12 | 0.13 |
+| `stencil_3d` | stencil, stencil, stencil | 0.22 | 0.23 |
+| `scalar_recurrence` | recurrence | 0.03 | 0.03 |
+| `order_sensitive_reduction` | reduction | 0.02 | 0.03 |
+| `overlapping_views` | recurrence | 0.05 | 0.06 |
+| `mid_loop_divide` | independent | 0.06 | 0.07 |
+
+The largest classification in the measured set is under 1.5 ms per compiled
+tape on both architectures.  The 144 loop/replay/dependence tests pass
+natively on ARM64 and x86-64.
 
 
 
