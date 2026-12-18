@@ -618,13 +618,15 @@ def rewrite_write(node: Node) -> bool:
 class _Finder:
     """Reads the expressions off the nodes of one computation."""
 
-    def __init__(self, todo: list[Node], fewest: int, skip: set[int] | None = None) -> None:
+    def __init__(self, todo: list[Node], fewest: int, skip: set[int] | None = None,
+                 held: set[int] | None = None) -> None:
         """Start on one computation.
 
         Args:
             todo: The pending nodes about to be computed.
             fewest: The fewest elements an expression's operations run over for it to be read.
             skip: Node numbers already planned in an earlier pass of this computation, or None.
+            held: Optional explicit set of held node numbers instead of refcount inspection.
         """
         # The numbers of the nodes about to be computed.
         self.taking = {node.number for node in todo}
@@ -635,7 +637,7 @@ class _Finder:
         self.unread: dict[int, int] = {}
         self.uses = count_uses(todo, self.unread)
         # The numbers of the nodes whose value something outside the computation will want.
-        self.held = held_among(todo, self.uses, self.unread)
+        self.held = held_among(todo, self.uses, self.unread) if held is None else held
         self.fewest = fewest
         # The numbers of the nodes that are inside an expression found so far, and not its root.
         self.inside: set[int] = set()
@@ -947,7 +949,8 @@ def worth_alone(expression: Expression) -> bool:
 
 
 def _find_python(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = False,
-                 in_one_run: bool = True, skip: set[int] | None = None) -> tuple[list[Expression], set[int]]:
+                 in_one_run: bool = True, skip: set[int] | None = None,
+                 held: set[int] | None = None) -> tuple[list[Expression], set[int]]:
     """Read the expressions off `todo` using Python's `_Finder`, optionally skipping already-planned nodes.
 
     Args:
@@ -957,11 +960,12 @@ def _find_python(todo: list[Node], fewest: int = 1, alone: bool = False, share: 
         share: Whether an intermediate read more than once inside one expression is put inside it (`_share`).
         in_one_run: When `share` is True, whether sharing is limited to expressions in one run of memory.
         skip: Node numbers already planned in an earlier pass of this computation, or None.
+        held: Optional explicit set of held node numbers instead of refcount inspection.
 
     Returns:
         (the expressions found, the numbers of the nodes inside them).
     """
-    finder = _Finder(todo, fewest, skip=skip)
+    finder = _Finder(todo, fewest, skip=skip, held=held)
     found = []
     for node in todo:
         if node.number in finder.inside or node.number in finder.skip:
@@ -1660,6 +1664,31 @@ RESULT, BUFFERS = -1, -2
 # many arrays, the kernels' names, where each thing read is among the expression's operands). At most this many.
 _RECIPES: dict[tuple, tuple] = {}
 RECIPE_LIMIT = 4096
+# Cached `_fused.compile_program` capsules keyed by `(steps, arrays, numbers_given)`.
+_COMPILED_PROGRAMS: dict[tuple, Any] = {}
+
+
+def compile_steps(steps: tuple, arrays: int, numbers_given: int) -> Any:
+    """Return a cached C `CompiledProgram` capsule for `steps`, or None if unavailable.
+
+    Args:
+        steps: Program steps tuple as `_fused.program` takes them.
+        arrays: Number of array operands read by the program.
+        numbers_given: Number of scalar operands read by the program.
+
+    Returns:
+        A `hotkernels_fused_program` PyCapsule, or None when `_fused.compile_program` is unavailable.
+    """
+    if _fused is None or not steps or not hasattr(_fused, "compile_program"):
+        return None
+    key = (steps, arrays, numbers_given)
+    compiled = _COMPILED_PROGRAMS.get(key)
+    if compiled is None:
+        if len(_COMPILED_PROGRAMS) >= RECIPE_LIMIT:
+            _COMPILED_PROGRAMS.clear()
+        compiled = _fused.compile_program(steps, arrays, numbers_given)
+        _COMPILED_PROGRAMS[key] = compiled
+    return compiled
 # The place of something a program reads that is none of its expression's operands.
 UNPLACED = -1
 # How many arrays each kernel reads, by its place in the table of `_fused`. Filled by `enable`.
@@ -1903,19 +1932,23 @@ def _copies(operands: tuple) -> tuple[int, int]:
         and with no array that steps a value for each row is a number to a
         kernel and nothing to copy.
     """
-    seen, filled = set(), set()
+    seen: set | None = None
+    filled: set | None = None
     for operand in operands:
         if type(operand) is not np.ndarray or not operand.ndim:
             continue
-        where = (operand.__array_interface__["data"][0], operand.strides)
         if operand.shape[-1] == 1:
             if operand.size > 1:
-                filled.add(where)
+                if filled is None:
+                    filled = set()
+                filled.add((operand.__array_interface__["data"][0], operand.strides))
         elif operand.strides[-1] != operand.itemsize and operand.itemsize not in operand.strides:
             # No dimension of it is a run of elements side by side. One that has such a dimension elsewhere than
             # last is an array left out of order (`a.T`), which the module walks in the order of memory.
-            seen.add(where)
-    return (len(seen), len(filled)) if seen else (0, 0)
+            if seen is None:
+                seen = set()
+            seen.add((operand.__array_interface__["data"][0], operand.strides))
+    return (len(seen), len(filled) if filled is not None else 0) if seen else (0, 0)
 
 
 def _out_of_order(operands: tuple, shape: tuple[int, ...]) -> np.ndarray | None:
@@ -2131,7 +2164,8 @@ class _Group:
     """
 
     __slots__ = ("kernel", "steps", "arrays", "names", "sources", "members", "watched", "hard", "can_raise",
-                 "non_temporal", "result", "target", "shape", "otherwise", "status", "reason", "detail", "ran_names")
+                 "non_temporal", "result", "target", "shape", "otherwise", "compiled", "status", "reason", "detail",
+                 "ran_names")
 
     def __init__(self, kernel: Kernel | None, steps: tuple, arrays: int, names: tuple[str, ...], sources: list,
                  members: list[Node], watched: int, result: str, target: ViewOf | None, shape: tuple[int, ...],
@@ -2162,6 +2196,7 @@ class _Group:
         # kernels' names, and where each thing it reads is among `sources`: no reference to a node or an array, since
         # one more would be taken for a reader of them (`_held`). None for nearly every group.
         self.otherwise: tuple | None = None
+        self.compiled = compile_steps(steps, arrays, len(sources) - arrays) if kernel is None and steps else None
         # Execution outcome recorded for graph inspection: plain strings only.
         self.status: str = STATUS_PLANNED
         self.reason: str = ""
@@ -2476,12 +2511,18 @@ class _Group:
         like = _out_of_order(operands, shape)
         used_lent = lent is not None
         out = lent.value if used_lent else (np.empty_like(like) if like is not None else np.empty(shape))
-        raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS, guard if used_lent else 0)
+        if self.compiled is not None:
+            raised = _fused.run_compiled(self.compiled, operands, out, BLOCK_ELEMENTS, guard if used_lent else 0)
+        else:
+            raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS, guard if used_lent else 0)
         if raised == _fused.DECLINED and like is not None and 1 in shape:
             used_lent = False
             out = None
             out = np.empty(shape)
-            raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS, 0)
+            if self.compiled is not None:
+                raised = _fused.run_compiled(self.compiled, operands, out, BLOCK_ELEMENTS, 0)
+            else:
+                raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS, 0)
         return raised, out, used_lent
 
     def _elementwise(self, node: Node, write: Node | None, operands: tuple, how: Overwrite, lent: Node | None,
@@ -2560,15 +2601,22 @@ class _Group:
             value = None
             made, out, _ = self._into_new(operands, self.target.of(memory).shape)
         if made is None:
-            raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS,
-                                    guard if how == Overwrite.INTO_ARRAY else 0)
+            if self.compiled is not None:
+                raised = _fused.run_compiled(self.compiled, operands, out, BLOCK_ELEMENTS,
+                                             guard if how == Overwrite.INTO_ARRAY else 0)
+            else:
+                raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS,
+                                        guard if how == Overwrite.INTO_ARRAY else 0)
             if raised == _fused.DECLINED and how == Overwrite.INTO_ARRAY and _partially_overlaps(operands, out):
                 # Partial overlap (e.g. `u[1:-1] += 2.0 * u[:-2]` or `x += x.T`): cannot write directly into `out`,
                 # so fall back to computing into a temporary and assigning from there.
                 how = Overwrite.THROUGH
                 if self.result != Result.STORE:
                     value = out = np.empty_like(memory)
-                    raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS, 0)
+                    if self.compiled is not None:
+                        raised = _fused.run_compiled(self.compiled, operands, out, BLOCK_ELEMENTS, 0)
+                    else:
+                        raised = _fused.program(self.steps, self.arrays, operands, out, BLOCK_ELEMENTS, 0)
                 else:
                     through = True
                     value = None
@@ -3423,6 +3471,25 @@ def _plan_nodes(todo: list[Node], dry_run: bool = False, skip: set[int] | None =
             STATS.expressions += 1
         _plan_expression(expression, planned, bool(expression.shared), dry_run=dry_run)
     return planned if planned.groups or planned.inner or planned.unfused_hints or unknown else None
+
+
+def plan_for_outer(todo: list[Node]) -> Plan | None:
+    """Plan a standalone outer-loop body expression DAG with no minimum element threshold.
+
+    Args:
+        todo: Pending `Node` objects forming the expression DAG, newest first, with no
+            external references outside `todo` so all intermediates can inline.
+
+    Returns:
+        A `Plan` covering the DAG's expressions (including single-op expressions), or None.
+    """
+    expressions, _ = _find_python(todo, fewest=1, alone=True, share=SHARE, in_one_run=SHARE_IN_ONE_RUN, held=set())
+    if not expressions:
+        return None
+    planned = Plan()
+    for expression in expressions:
+        _plan_expression(expression, planned, bool(expression.shared), dry_run=True)
+    return planned if planned.groups else None
 
 
 def plan(todo: list[Node]) -> Plan | None:
