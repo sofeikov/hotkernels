@@ -338,19 +338,30 @@ typedef struct {
  * dimension in the order then depends on which of its loops an operation takes, and with it the strides of the
  * result: not something to get nearly right.
  */
+/* Raw layout helpers shared by `fused_program`, `compiled_program`, and `compiled_loop`. */
+typedef struct {
+    int is_array;
+    char *data;
+    int ndim;
+    const npy_intp *dims;
+    const npy_intp *strides;
+    double number;
+} raw_op_desc;
+
+/* Finds the walk order of an output array from its raw shape and strides. */
 static int
-walk_order(PyArrayObject *out, int dimensions, int *order, npy_intp *shape, int *sorted)
+walk_order_raw(int dimensions, const npy_intp *dims, const npy_intp *strides, int *order, npy_intp *shape, int *sorted)
 {
     int rises = 0;
     npy_intp previous = NPY_MAX_INTP;
     for (int axis = 0; axis < dimensions; axis++) {
         order[axis] = axis;
-        shape[axis] = PyArray_DIM(out, axis);
+        shape[axis] = dims[axis];
         if (shape[axis] == 0) {
             return 0;
         }
         if (shape[axis] != 1) {
-            npy_intp stride = PyArray_STRIDE(out, axis);
+            npy_intp stride = strides[axis];
             rises = rises || stride > previous;
             previous = stride;
         }
@@ -360,54 +371,75 @@ walk_order(PyArrayObject *out, int dimensions, int *order, npy_intp *shape, int 
         return 1;
     }
     for (int axis = 0; axis < dimensions; axis++) {
-        if (shape[axis] == 1 || PyArray_STRIDE(out, axis) <= 0) {
+        if (shape[axis] == 1 || strides[axis] <= 0) {
             return 0;
         }
     }
-    /* An insertion sort, largest stride first. A dimension moves only past a smaller stride, never past an equal
-     * one, so dimensions of one stride stay in the order they are written in. */
     for (int place = 1; place < dimensions; place++) {
         int axis = order[place], at = place;
-        npy_intp stride = PyArray_STRIDE(out, axis);
-        for (; at > 0 && PyArray_STRIDE(out, order[at - 1]) < stride; at--) {
+        npy_intp stride = strides[axis];
+        for (; at > 0 && strides[order[at - 1]] < stride; at--) {
             order[at] = order[at - 1];
         }
         order[at] = axis;
     }
     for (int axis = 0; axis < dimensions; axis++) {
-        shape[axis] = PyArray_DIM(out, order[axis]);
+        shape[axis] = dims[order[axis]];
     }
     return 1;
 }
 
-/* Reads an operand's layout against the shape walked.
- *
- * Args:
- *   object: A float64 array, or a Python float.
- *   dimensions, shape: The shape the expression runs over, in the order of the walk.
- *   order: For each dimension of the walk, which dimension of the expression it is; from `walk_order`.
- *   sorted: 1 when that is another order than the dimensions are written in.
- *   vector: 1 for an operand the kernel reads along the innermost dimension, 0 for a number.
- *   read: Filled in, its strides in the order of the walk.
- *
- * Returns 1 when the operand can be walked, 0 when the call is to be declined.
- * An array is taken when it is a plain `ndarray` of native aligned float64
- * that broadcasts to the shape: each of its dimensions is the shape's or 1.
- * Its strides must be positive and must not grow from one dimension of the
- * walk to the next: then NumPy's own result for it is laid out in the order
- * of the walk, as `out` is. A vector moves by one element along the innermost
- * dimension; a number that is an array has length 1 there.
- *
- * In a walk that is sorted the rule is narrower, because the layout NumPy
- * gives a result is then decided by every operation of the expression, of
- * which this module sees only the arrays. An array has every dimension of the
- * shape, or is one element. One that is the same along a dimension would
- * leave the order of that dimension to the other operand of its operation,
- * and `row + column` is in C order whatever a third array is. And where two
- * dimensions are walked in the other order than they are written in, the
- * outer one's stride is the larger and not merely as large: of two equal
- * strides NumPy takes the order written.
- */
+static int
+walk_order(PyArrayObject *out, int dimensions, int *order, npy_intp *shape, int *sorted)
+{
+    return walk_order_raw(dimensions, PyArray_DIMS(out), PyArray_STRIDES(out), order, shape, sorted);
+}
+
+/* Validates and fills an `operand` from raw array metadata against the walk shape. */
+static int
+read_array_raw(char *data, int own, const npy_intp *dims, const npy_intp *strides, int dimensions,
+               const npy_intp *shape, const int *order, int sorted, int vector, operand *read)
+{
+    if (own > dimensions) {
+        return 0;
+    }
+    read->is_array = 1;
+    read->stepped = 0;
+    read->data = data;
+    npy_intp previous = NPY_MAX_INTP;
+    int same = 0;
+    for (int axis = 0; axis < dimensions; axis++) {
+        int theirs = order[axis] - (dimensions - own);
+        npy_intp length = theirs < 0 ? 1 : dims[theirs];
+        if (length == 1) {
+            read->strides[axis] = 0;
+            same++;
+            continue;
+        }
+        if (length != shape[axis]) {
+            return 0;
+        }
+        npy_intp stride = strides[theirs];
+        if (stride <= 0 || stride > previous) {
+            return 0;
+        }
+        if (sorted && axis > 0 && stride == previous && order[axis - 1] > order[axis]) {
+            return 0;
+        }
+        previous = stride;
+        read->strides[axis] = stride;
+    }
+    if (sorted && same != 0 && same != dimensions) {
+        return 0;
+    }
+    npy_intp inner = read->strides[dimensions - 1];
+    if (vector) {
+        read->stepped = inner != ELEMENT && inner != 0 && shape[dimensions - 1] != 1;
+        return 1;
+    }
+    return inner == 0;
+}
+
 static int
 read_operand(PyObject *object, int dimensions, const npy_intp *shape, const int *order, int sorted, int vector,
              operand *read)
@@ -428,47 +460,8 @@ read_operand(PyObject *object, int dimensions, const npy_intp *shape, const int 
     if (PyArray_TYPE(array) != NPY_DOUBLE || !PyArray_ISBEHAVED_RO(array)) {
         return 0;
     }
-    int own = PyArray_NDIM(array);
-    if (own > dimensions) {
-        return 0;
-    }
-    read->is_array = 1;
-    read->stepped = 0;
-    read->data = PyArray_BYTES(array);
-    npy_intp previous = NPY_MAX_INTP;
-    int same = 0; /* The dimensions of the walk along which the array is one element. */
-    for (int axis = 0; axis < dimensions; axis++) {
-        int theirs = order[axis] - (dimensions - own);
-        npy_intp length = theirs < 0 ? 1 : PyArray_DIM(array, theirs);
-        if (length == 1) {
-            read->strides[axis] = 0; /* Broadcast, or a dimension with nothing to step over. */
-            same++;
-            continue;
-        }
-        if (length != shape[axis]) {
-            return 0;
-        }
-        npy_intp stride = PyArray_STRIDE(array, theirs);
-        if (stride <= 0 || stride > previous) {
-            return 0;
-        }
-        if (sorted && axis > 0 && stride == previous && order[axis - 1] > order[axis]) {
-            return 0;
-        }
-        previous = stride;
-        read->strides[axis] = stride;
-    }
-    if (sorted && same != 0 && same != dimensions) {
-        return 0; /* No dimension of a sorted walk has length one, so this array is the same along one of them. */
-    }
-    npy_intp inner = read->strides[dimensions - 1];
-    if (vector) {
-        /* One value for the whole row is not an array that steps: it is one element over and over, which the walks
-         * read from a buffer (`period`), and the walk that gathers fills in. */
-        read->stepped = inner != ELEMENT && inner != 0 && shape[dimensions - 1] != 1;
-        return 1;
-    }
-    return inner == 0;
+    return read_array_raw(PyArray_BYTES(array), PyArray_NDIM(array), PyArray_DIMS(array), PyArray_STRIDES(array),
+                          dimensions, shape, order, sorted, vector, read);
 }
 
 /* Says whether the last outer dimension can be walked as part of the inner run.
@@ -1794,49 +1787,106 @@ program_runs(const program_step *steps, Py_ssize_t step_count, operand *reads, i
  *   block: The elements of a block: a multiple of eight.
  *   watched: Optional FE_* bitmask of exceptions to guard per block when `out` aliases an input. Default 0.
  */
-static PyObject *
-fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
-{
-    if ((count != 5 && count != 6) || !PyTuple_CheckExact(args[0]) || !PyLong_CheckExact(args[1]) || !PyTuple_CheckExact(args[2])
-        || !PyArray_CheckExact(args[3]) || !PyLong_CheckExact(args[4]) || (count == 6 && !PyLong_CheckExact(args[5]))) {
-        PyErr_SetString(PyExc_TypeError, "program(steps, arrays, operands, out, block[, watched])");
-        return NULL;
-    }
-    long watched = count == 6 ? PyLong_AsLong(args[5]) : 0;
-    if (watched == -1 && PyErr_Occurred()) {
-        return NULL;
-    }
-    Py_ssize_t step_count = PyTuple_GET_SIZE(args[0]);
-    long arrays = PyLong_AsLong(args[1]);
-    Py_ssize_t given = PyTuple_GET_SIZE(args[2]);
-    npy_intp block = PyLong_AsSsize_t(args[4]);
-    if (step_count < 1 || step_count > MOST_STEPS || arrays < 0 || arrays > MOST_OPERANDS || given - arrays < 0
-        || given - arrays > MOST_OPERANDS || block < BLOCK || block % BLOCK) {
-        PyErr_SetString(PyExc_ValueError, "program: too many steps or operands, or a block that is no multiple of eight");
-        return NULL;
-    }
-    int numbers_given = (int)(given - arrays);
+/* Persistent scratch buffer for a `compiled_program`, aligned to 64 bytes. */
+typedef struct {
+    int valid;
+    npy_intp block;
+    int dimensions;
+    npy_intp out_shape[MOST_DIMENSIONS];
+    npy_intp out_strides[MOST_DIMENSIONS];
+    int op_is_array[2 * MOST_OPERANDS + 1];
+    int op_ndim[2 * MOST_OPERANDS + 1];
+    npy_intp op_shape[2 * MOST_OPERANDS + 1][MOST_DIMENSIONS];
+    npy_intp op_strides[2 * MOST_OPERANDS + 1][MOST_DIMENSIONS];
+    int order[MOST_DIMENSIONS];
+    npy_intp walk_shape[MOST_DIMENSIONS];
+    int sorted;
+    operand template_reads[2 * MOST_OPERANDS + 1];
+    int outer;
+    npy_intp run;
+    npy_intp period[MOST_OPERANDS];
+    npy_intp longest;
+    int valued;
+    int stepped;
+} program_layout_cache;
+
+typedef struct {
+    Py_ssize_t step_count;
+    int arrays;
+    int numbers_given;
+    int buffers;
     program_step steps[MOST_STEPS];
+    void *scratch_raw;
+    double *scratch;
+    size_t scratch_cap;
+    program_layout_cache cache;
+} compiled_program;
+
+static const char *COMPILED_PROGRAM_CAPSULE = "hotkernels_fused_program";
+
+static void
+compiled_program_destructor(PyObject *capsule)
+{
+    compiled_program *cp = (compiled_program *)PyCapsule_GetPointer(capsule, COMPILED_PROGRAM_CAPSULE);
+    if (cp != NULL) {
+        PyMem_Free(cp->scratch_raw);
+        PyMem_Free(cp);
+    }
+}
+
+static double *
+cp_scratch_get(compiled_program *cp, size_t count)
+{
+    if (cp == NULL) {
+        return scratch_get(count);
+    }
+    if (count > cp->scratch_cap) {
+        size_t grown = count < 16384 ? 16384 : count;
+        /* Allocate 64 extra bytes to align the base pointer to a 64-byte cache line. */
+        void *raw = PyMem_Malloc(grown * sizeof(double) + 64);
+        if (raw == NULL) {
+            PyErr_NoMemory();
+            return NULL;
+        }
+        PyMem_Free(cp->scratch_raw);
+        cp->scratch_raw = raw;
+        cp->scratch = (double *)(((uintptr_t)raw + 63) & ~(uintptr_t)63);
+        cp->scratch_cap = grown;
+    }
+    return cp->scratch;
+}
+
+static int
+parse_program_steps(PyObject *steps_obj, long arrays, int numbers_given, Py_ssize_t *out_step_count,
+                    program_step *steps, int *out_buffers)
+{
+    Py_ssize_t step_count = PyTuple_GET_SIZE(steps_obj);
+    if (step_count < 1 || step_count > MOST_STEPS || arrays < 0 || arrays > MOST_OPERANDS
+        || numbers_given < 0 || numbers_given > MOST_OPERANDS) {
+        PyErr_SetString(PyExc_ValueError, "program: too many steps or operands");
+        return -1;
+    }
     int buffers = 0;
     for (Py_ssize_t place = 0; place < step_count; place++) {
-        PyObject *written = PyTuple_GET_ITEM(args[0], place);
+        PyObject *written = PyTuple_GET_ITEM(steps_obj, place);
         program_step *step = &steps[place];
-        long index = PyTuple_CheckExact(written) && PyTuple_GET_SIZE(written) >= 2 ? PyLong_AsLong(PyTuple_GET_ITEM(written, 0)) : -1;
+        long index = PyTuple_CheckExact(written) && PyTuple_GET_SIZE(written) >= 2
+            ? PyLong_AsLong(PyTuple_GET_ITEM(written, 0)) : -1;
         if (index < 0 || index >= KERNEL_COUNT || KERNELS[index].reduces) {
             PyErr_SetString(PyExc_ValueError, "program: a step names no elementwise kernel");
-            return NULL;
+            return -1;
         }
         step->kernel = &KERNELS[index];
         int vectors = step->kernel->vectors, scalars = step->kernel->scalars;
         if (PyTuple_GET_SIZE(written) != 2 + vectors + scalars || vectors + 2 > MOST_INTEGERS || scalars > MOST_NUMBERS) {
             PyErr_SetString(PyExc_ValueError, "program: a step has another number of operands than its kernel");
-            return NULL;
+            return -1;
         }
         long writes = PyLong_AsLong(PyTuple_GET_ITEM(written, 1));
         int last = place == step_count - 1;
         if ((last && writes != RESULT) || (!last && (writes < arrays || writes >= arrays + MOST_BUFFERS))) {
             PyErr_SetString(PyExc_ValueError, "program: only the last step writes the result, and every other a buffer");
-            return NULL;
+            return -1;
         }
         step->writes = last ? RESULT : (int)(writes - arrays) + MOST_OPERANDS;
         if (!last && writes - arrays + 1 > buffers) {
@@ -1846,7 +1896,7 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
             long reads = PyLong_AsLong(PyTuple_GET_ITEM(written, 2 + each));
             if (reads < 0 || reads >= arrays + buffers || reads == writes) {
                 PyErr_SetString(PyExc_ValueError, "program: a step reads what is not there, or what it writes");
-                return NULL;
+                return -1;
             }
             step->reads[each] = reads < arrays ? (int)reads : (int)(reads - arrays) + MOST_OPERANDS;
         }
@@ -1854,38 +1904,223 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
             long number = PyLong_AsLong(PyTuple_GET_ITEM(written, 2 + vectors + each));
             if (number < 0 || number >= numbers_given) {
                 PyErr_SetString(PyExc_ValueError, "program: a step names a number that is not there");
-                return NULL;
+                return -1;
             }
             step->numbers[each] = (int)number;
         }
     }
-    PyArrayObject *out = (PyArrayObject *)args[3];
-    int dimensions = PyArray_NDIM(out);
-    if (dimensions < 1 || dimensions > MOST_DIMENSIONS || PyArray_TYPE(out) != NPY_DOUBLE || !PyArray_ISBEHAVED(out)) {
-        return PyLong_FromLong(DECLINED);
+    *out_step_count = step_count;
+    *out_buffers = buffers;
+    return 0;
+}
+
+static int
+program_cache_matches(const compiled_program *cp, npy_intp block, int arrays, int numbers_given,
+                      const raw_op_desc *op_descs, const raw_op_desc *out_desc)
+{
+    const program_layout_cache *c = &cp->cache;
+    if (!c->valid || c->block != block || c->dimensions != out_desc->ndim) {
+        return 0;
     }
+    int dimensions = out_desc->ndim;
+    for (int d = 0; d < dimensions; d++) {
+        if (c->out_shape[d] != out_desc->dims[d] || c->out_strides[d] != out_desc->strides[d]) {
+            return 0;
+        }
+    }
+    for (int place = 0; place < arrays; place++) {
+        if (op_descs[place].is_array != c->op_is_array[place] || op_descs[place].ndim != c->op_ndim[place]) {
+            return 0;
+        }
+        for (int d = 0; d < op_descs[place].ndim; d++) {
+            if (op_descs[place].dims[d] != c->op_shape[place][d]
+                || op_descs[place].strides[d] != c->op_strides[place][d]) {
+                return 0;
+            }
+        }
+    }
+    for (int place = 0; place < numbers_given; place++) {
+        int idx = arrays + 1 + place;
+        if (op_descs[idx].is_array != c->op_is_array[idx]) {
+            return 0;
+        }
+        if (op_descs[idx].is_array) {
+            if (op_descs[idx].ndim != c->op_ndim[idx]) {
+                return 0;
+            }
+            for (int d = 0; d < op_descs[idx].ndim; d++) {
+                if (op_descs[idx].dims[d] != c->op_shape[idx][d]
+                    || op_descs[idx].strides[d] != c->op_strides[idx][d]) {
+                    return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+/* Executes a parsed fused program on raw operand descriptors.
+ * Returns 1 on success (with `fault->raised` set), 0 on DECLINED, or -1 on Python error. */
+static int
+exec_program_raw(compiled_program *cp, const program_step *steps, Py_ssize_t step_count, int arrays, int numbers_given,
+                 int buffers, const raw_op_desc *op_descs, const raw_op_desc *out_desc, npy_intp block, long watched,
+                 fault_info *fault, int *out_dimensions, int *out_order)
+{
+    int dimensions = out_desc->ndim;
+    if (dimensions < 1 || dimensions > MOST_DIMENSIONS) {
+        return 0;
+    }
+    *out_dimensions = dimensions;
     npy_intp shape[MOST_DIMENSIONS];
     int order[MOST_DIMENSIONS], sorted;
-    if (!walk_order(out, dimensions, order, shape, &sorted)) {
-        return PyLong_FromLong(DECLINED);
-    }
-    /* The operands as the walk sees them: the arrays, then `out`, then the numbers. */
     operand reads[2 * MOST_OPERANDS + 1];
-    for (int place = 0; place < arrays; place++) {
-        if (!read_operand(PyTuple_GET_ITEM(args[2], place), dimensions, shape, order, sorted, 1, &reads[place])) {
-            return PyLong_FromLong(DECLINED);
-        }
-    }
     operand *target = &reads[arrays];
-    if (!read_operand((PyObject *)out, dimensions, shape, order, sorted, 1, target)) {
-        return PyLong_FromLong(DECLINED);
-    }
     operand *numbers = &reads[arrays + 1];
-    for (int place = 0; place < numbers_given; place++) {
-        if (!read_operand(PyTuple_GET_ITEM(args[2], arrays + place), dimensions, shape, order, sorted, 0, &numbers[place])) {
-            return PyLong_FromLong(DECLINED);
+    int outer, valued, stepped;
+    npy_intp run, period[MOST_OPERANDS], longest;
+
+    if (cp != NULL && program_cache_matches(cp, block, arrays, numbers_given, op_descs, out_desc)) {
+        const program_layout_cache *c = &cp->cache;
+        memcpy(order, c->order, (size_t)dimensions * sizeof(int));
+        memcpy(shape, c->walk_shape, (size_t)dimensions * sizeof(npy_intp));
+        sorted = c->sorted;
+        outer = c->outer;
+        run = c->run;
+        memcpy(period, c->period, (size_t)arrays * sizeof(npy_intp));
+        longest = c->longest;
+        valued = c->valued;
+        stepped = c->stepped;
+        memcpy(reads, c->template_reads, (size_t)(arrays + 1 + numbers_given) * sizeof(operand));
+        for (int place = 0; place < arrays; place++) {
+            reads[place].data = op_descs[place].data;
+        }
+        target->data = out_desc->data;
+        for (int place = 0; place < numbers_given; place++) {
+            int idx = arrays + 1 + place;
+            if (op_descs[idx].is_array) {
+                numbers[place].data = op_descs[idx].data;
+            } else {
+                numbers[place].number = op_descs[idx].number;
+            }
+        }
+    } else {
+        if (!walk_order_raw(dimensions, out_desc->dims, out_desc->strides, order, shape, &sorted)) {
+            return 0;
+        }
+        for (int place = 0; place < arrays; place++) {
+            if (!op_descs[place].is_array ||
+                !read_array_raw(op_descs[place].data, op_descs[place].ndim, op_descs[place].dims,
+                                op_descs[place].strides, dimensions, shape, order, sorted, 1, &reads[place])) {
+                return 0;
+            }
+        }
+        if (!read_array_raw(out_desc->data, out_desc->ndim, out_desc->dims, out_desc->strides,
+                            dimensions, shape, order, sorted, 1, target)) {
+            return 0;
+        }
+        for (int place = 0; place < numbers_given; place++) {
+            int idx = arrays + 1 + place;
+            if (!op_descs[idx].is_array) {
+                numbers[place].is_array = 0;
+                numbers[place].stepped = 0;
+                numbers[place].number = op_descs[idx].number;
+            } else if (!read_array_raw(op_descs[idx].data, op_descs[idx].ndim, op_descs[idx].dims,
+                                       op_descs[idx].strides, dimensions, shape, order, sorted, 0, &numbers[place])) {
+                return 0;
+            }
+        }
+        outer = dimensions - 1;
+        run = shape[outer];
+        memset(period, 0, (size_t)arrays * sizeof(npy_intp));
+        longest = 0;
+        valued = 0;
+        for (int place = 0; place < arrays; place++) {
+            if (reads[place].strides[outer] == 0 && shape[outer] != 1) {
+                period[place] = 1;
+                longest = 1;
+                valued = 1;
+            }
+        }
+        while (outer > 0) {
+            int axis = outer - 1, joined = 1;
+            npy_intp repeats[MOST_OPERANDS] = {0};
+            if (shape[axis] != 1) {
+                joined = joins(target, 1, axis, run);
+                for (int place = 0; place < arrays && joined; place++) {
+                    if (period[place]) {
+                        joined = reads[place].strides[axis] == 0;
+                    } else if (!joins(&reads[place], 1, axis, run)) {
+                        if (reads[place].strides[axis] == 0 && run <= LONGEST_PERIOD) {
+                            repeats[place] = run;
+                        } else {
+                            joined = 0;
+                        }
+                    }
+                }
+                for (int place = 0; place < numbers_given && joined; place++) {
+                    joined = joins(&numbers[place], 0, axis, run);
+                }
+            }
+            if (!joined) {
+                break;
+            }
+            for (int place = 0; place < arrays; place++) {
+                if (repeats[place]) {
+                    period[place] = repeats[place];
+                    longest = repeats[place] > longest ? repeats[place] : longest;
+                }
+            }
+            run *= shape[axis];
+            outer = axis;
+        }
+        stepped = target->stepped;
+        for (int place = 0; place < arrays; place++) {
+            stepped = stepped || reads[place].stepped;
+        }
+        if (cp != NULL) {
+            program_layout_cache *c = &cp->cache;
+            c->valid = 1;
+            c->block = block;
+            c->dimensions = dimensions;
+            for (int d = 0; d < dimensions; d++) {
+                c->out_shape[d] = out_desc->dims[d];
+                c->out_strides[d] = out_desc->strides[d];
+            }
+            for (int place = 0; place < arrays; place++) {
+                c->op_is_array[place] = 1;
+                c->op_ndim[place] = op_descs[place].ndim;
+                for (int d = 0; d < op_descs[place].ndim; d++) {
+                    c->op_shape[place][d] = op_descs[place].dims[d];
+                    c->op_strides[place][d] = op_descs[place].strides[d];
+                }
+            }
+            c->op_is_array[arrays] = 1;
+            for (int place = 0; place < numbers_given; place++) {
+                int idx = arrays + 1 + place;
+                c->op_is_array[idx] = op_descs[idx].is_array;
+                if (op_descs[idx].is_array) {
+                    c->op_ndim[idx] = op_descs[idx].ndim;
+                    for (int d = 0; d < op_descs[idx].ndim; d++) {
+                        c->op_shape[idx][d] = op_descs[idx].dims[d];
+                        c->op_strides[idx][d] = op_descs[idx].strides[d];
+                    }
+                }
+            }
+            memcpy(c->order, order, (size_t)dimensions * sizeof(int));
+            memcpy(c->walk_shape, shape, (size_t)dimensions * sizeof(npy_intp));
+            c->sorted = sorted;
+            memcpy(c->template_reads, reads, (size_t)(arrays + 1 + numbers_given) * sizeof(operand));
+            c->outer = outer;
+            c->run = run;
+            memcpy(c->period, period, (size_t)arrays * sizeof(npy_intp));
+            c->longest = longest;
+            c->valued = valued;
+            c->stepped = stepped;
         }
     }
+    memcpy(out_order, order, (size_t)dimensions * sizeof(int));
+
+    /* Always check pointer-extent aliasing per call: base pointers may rotate or overlap differently. */
     int in_place = 0;
     {
         const char *out_low, *out_high;
@@ -1902,68 +2137,14 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
             }
             if (place > arrays || read->data != target->data
                 || memcmp(read->strides, target->strides, (size_t)dimensions * sizeof(npy_intp)) != 0) {
-                return PyLong_FromLong(DECLINED);
+                return 0;
             }
             in_place = 1;
         }
     }
-    /* Lengthen the inner run by every outer dimension that every operand walks straight through. An array that
-     * does not, because it is the same along that dimension (`dzt[None, None, :]` beside a grid), repeats: the run
-     * is lengthened all the same, and the array is read from a buffer that holds its stretch over and over. Without
-     * that a run would be as short as that array, and every step a call for a handful of elements. */
-    int outer = dimensions - 1;
-    npy_intp run = shape[outer];
-    npy_intp period[MOST_OPERANDS] = {0}; /* For an array that repeats: the elements of its stretch. Else 0. */
-    npy_intp longest = 0;
-    int valued = 0; /* 1 when an array is one value for each row. */
-    for (int place = 0; place < arrays; place++) {
-        if (reads[place].strides[outer] == 0 && shape[outer] != 1) {
-            /* One value for each row (`dx[:, :, None]`): a stretch of one element. The rows it differs between do
-             * not join, so each row is a run, and its value is put into the array's buffer when the run begins. */
-            period[place] = 1;
-            longest = 1;
-            valued = 1;
-        }
-    }
-    while (outer > 0) {
-        int axis = outer - 1, joined = 1;
-        npy_intp repeats[MOST_OPERANDS] = {0};
-        if (shape[axis] != 1) {
-            joined = joins(target, 1, axis, run);
-            for (int place = 0; place < arrays && joined; place++) {
-                if (period[place]) {
-                    joined = reads[place].strides[axis] == 0; /* Repeats on: only if it is the same along this one too. */
-                } else if (!joins(&reads[place], 1, axis, run)) {
-                    if (reads[place].strides[axis] == 0 && run <= LONGEST_PERIOD) {
-                        repeats[place] = run;
-                    } else {
-                        joined = 0;
-                    }
-                }
-            }
-            for (int place = 0; place < numbers_given && joined; place++) {
-                joined = joins(&numbers[place], 0, axis, run);
-            }
-        }
-        if (!joined) {
-            break;
-        }
-        for (int place = 0; place < arrays; place++) {
-            if (repeats[place]) {
-                period[place] = repeats[place];
-                longest = repeats[place] > longest ? repeats[place] : longest;
-            }
-        }
-        run *= shape[axis];
-        outer = axis;
-    }
-    int stepped = target->stepped;
-    for (int place = 0; place < arrays; place++) {
-        stepped = stepped || reads[place].stepped;
-    }
+
     int by_rows = run < SHORTEST_ROW && outer > 0 && step_count == 1 && !target->stepped && row_kernel_of(steps[0].kernel) != NULL;
     if (by_rows) {
-        /* Every array the kernel reads is a row where it lies, but that one of two may be a value for each row. */
         int values = 0;
         for (int place = 0; place < steps[0].kernel->vectors; place++) {
             npy_intp inner = reads[steps[0].reads[place]].strides[dimensions - 1];
@@ -1973,18 +2154,17 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
         by_rows = by_rows && values < steps[0].kernel->vectors;
     }
     unsigned int guarded_hw = (in_place && watched) ? hw_flags_mask((int)watched) : 0;
-    fault_info fault = {0, 0, {0}};
+    memset(fault, 0, sizeof(*fault));
     if (by_rows) {
-        /* One operation of arithmetic on rows of a few elements: the module's own loop; see `program_rows`. */
         hw_flags_clear();
-        if (program_rows(row_kernel_of(steps[0].kernel), &steps[0], reads, (int)arrays, numbers_given, dimensions, shape,
-                         block, guarded_hw, &fault) < 0) {
-            return NULL;
+        if (program_rows(row_kernel_of(steps[0].kernel), &steps[0], reads, arrays, numbers_given, dimensions, shape,
+                         block, guarded_hw, fault) < 0) {
+            return -1;
         }
-        if (!fault.raised) {
-            fault.raised = hw_flags_to_fe(hw_flags_read());
+        if (!fault->raised) {
+            fault->raised = hw_flags_to_fe(hw_flags_read());
         }
-        return program_result(&fault, dimensions, order);
+        return 1;
     }
     int by_stored = step_count == 1 && target->stepped && !in_place && dimensions > 1 && outer == dimensions - 1
                     && run < SHORTEST_RUN && strcmp(steps[0].kernel->name, STORED_KERNEL) == 0;
@@ -1992,40 +2172,29 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
         by_stored = reads[steps[0].reads[place]].strides[dimensions - 1] == ELEMENT;
     }
     if (by_stored) {
-        /* A product of three arrays into short rows of a result that steps: the module's own loop; see
-         * `program_stored`. */
         hw_flags_clear();
-        program_stored(&steps[0], reads, (int)arrays, numbers_given, dimensions, shape);
-        fault.raised = hw_flags_to_fe(hw_flags_read());
-        return program_result(&fault, dimensions, order);
+        program_stored(&steps[0], reads, arrays, numbers_given, dimensions, shape);
+        fault->raised = hw_flags_to_fe(hw_flags_read());
+        return 1;
     }
     if (!stepped && run < SHORTEST_RUN) {
-        /* Rows too short to be worth a call each. Where they lie at one pitch in every array they are walked
-         * straight through, the elements between them included: see `program_spanned`. */
         hw_flags_clear();
-        int spanned = program_spanned(steps, step_count, reads, (int)arrays, numbers, numbers_given, dimensions, shape, block, buffers,
-                                      guarded_hw, &fault);
+        int spanned = program_spanned(steps, step_count, reads, arrays, numbers, numbers_given, dimensions, shape, block,
+                                      buffers, guarded_hw, fault);
         if (spanned < 0) {
-            return NULL;
+            return -1;
         }
         if (spanned) {
-            if (!fault.raised) {
-                fault.raised = hw_flags_to_fe(hw_flags_read());
+            if (!fault->raised) {
+                fault->raised = hw_flags_to_fe(hw_flags_read());
             }
-            return program_result(&fault, dimensions, order);
+            return 1;
         }
     }
     int slight = step_count == 1 && outer > 0 && steps[0].kernel->vectors + steps[0].kernel->scalars < FEWEST_READ;
     if (stepped || (run < SHORTEST_ROW && (step_count > 1 || slight)) || (run < SHORTEST_CALL && outer > 0)) {
-        /* Arrays a kernel cannot read where they lie: the shape is walked in the order of its rows and the arrays
-         * that lie otherwise are gathered; see `program_flat`, which leaves rows of a few elements to NumPy. Left
-         * to NumPy as well are rows a kernel can read where they lie but that are shorter than `SHORTEST_ROW`, at
-         * a pitch the arrays do not share: every step would be a call for a handful of elements. A program of one
-         * step is a call for each row down to `SHORTEST_CALL` elements, and left to NumPy below; one whose kernel
-         * reads fewer than `FEWEST_READ` is left to NumPy on every row shorter than `SHORTEST_ROW`. A number that
-         * is not the same for every row cannot be gathered: a call has one value for each number. */
         if (!stepped && !(valued && step_count > 1)) {
-            return PyLong_FromLong(DECLINED);
+            return 0;
         }
         for (int place = 0; place < numbers_given; place++) {
             if (!numbers[place].is_array) {
@@ -2033,7 +2202,7 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
             }
             for (int axis = 0; axis < dimensions; axis++) {
                 if (numbers[place].strides[axis] != 0) {
-                    return PyLong_FromLong(DECLINED);
+                    return 0;
                 }
             }
         }
@@ -2042,31 +2211,25 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
             constants[place] = numbers[place].is_array ? *(const double *)numbers[place].data : numbers[place].number;
         }
         hw_flags_clear();
-        int made = program_flat(steps, step_count, reads, (int)arrays, constants, dimensions, shape, block, buffers, in_place,
-                                guarded_hw, &fault);
+        int made = program_flat(steps, step_count, reads, arrays, constants, dimensions, shape, block, buffers, in_place,
+                                guarded_hw, fault);
         if (made < 0) {
-            return NULL;
+            return -1;
         }
         if (!made) {
-            return PyLong_FromLong(DECLINED);
+            return 0;
         }
-        if (!fault.raised) {
-            fault.raised = hw_flags_to_fe(hw_flags_read());
+        if (!fault->raised) {
+            fault->raised = hw_flags_to_fe(hw_flags_read());
         }
-        return program_result(&fault, dimensions, order);
+        return 1;
     }
     if (block > run || (step_count == 1 && !longest && !guarded_hw)) {
-        /* No buffer longer than a run, rounded up to whole steps. And an unguarded program of one step has nothing
-         * to keep in the cache between steps: it is one call for the whole run, as a kernel is called by itself.
-         * A guarded in-place program stays L1-blocked so its scratch result buffer stays in L1 cache. */
         block = run + (BLOCK - run % BLOCK) % BLOCK;
     }
     if (longest) {
-        /* A block holds each repeating stretch a whole number of times. Every stretch is a product of the shape's
-         * last lengths, so each divides the longest. */
         block = block > longest ? block - block % longest : longest;
     }
-    /* The buffers of the steps, then the guarded result scratch (if needed), then one for each array that repeats. */
     int repeating[MOST_OPERANDS];
     int repeated = 0;
     for (int place = 0; place < arrays; place++) {
@@ -2074,25 +2237,24 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
     }
     int need_result = guarded_hw != 0;
     double *memory = (buffers + need_result + repeated)
-        ? scratch_get((size_t)(buffers + need_result + repeated) * (size_t)block) : NULL;
+        ? cp_scratch_get(cp, (size_t)(buffers + need_result + repeated) * (size_t)block) : NULL;
     if ((buffers + need_result + repeated) && memory == NULL) {
-        return NULL;
+        return -1;
     }
     double *result = memory + (size_t)buffers * (size_t)block;
     double *copies = memory + (size_t)(buffers + need_result) * (size_t)block;
     double floats[MOST_OPERANDS];
-    const char *copied[MOST_OPERANDS] = {NULL}; /* Where each repeating array was when its buffer was filled. */
+    const char *copied[MOST_OPERANDS] = {NULL};
     npy_intp position[MOST_DIMENSIONS] = {0};
     hw_flags_clear();
     if (!in_place && block >= run && outer > 0) {
-        /* Every run is one block, and there is more than one: the lean walk. */
-        int walked = program_runs(steps, step_count, reads, (int)arrays, numbers_given, period, repeating, memory, copies,
+        int walked = program_runs(steps, step_count, reads, arrays, numbers_given, period, repeating, memory, copies,
                                   block, run, outer, shape);
         if (walked < 0) {
-            return NULL;
+            return -1;
         }
-        fault.raised = hw_flags_to_fe(hw_flags_read());
-        return program_result(&fault, dimensions, order);
+        fault->raised = hw_flags_to_fe(hw_flags_read());
+        return 1;
     }
     int committed_any = 0;
     for (;;) {
@@ -2101,7 +2263,6 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
         }
         for (int place = 0; place < arrays; place++) {
             if (period[place] && reads[place].data != copied[place]) {
-                /* The stretch as it is at this run, over and over for the length of a block. */
                 double *copy = copies + (size_t)repeating[place] * (size_t)block;
                 npy_intp held = period[place] < block ? period[place] : block;
                 memcpy(copy, reads[place].data, (size_t)held * sizeof(double));
@@ -2144,15 +2305,15 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
                 }
                 unsigned int hw = hw_flags_read();
                 if (hw & guarded_hw) {
-                    fault.raised = hw_flags_to_fe(hw);
+                    fault->raised = hw_flags_to_fe(hw);
                     if (committed_any) {
-                        fault.committed = 1;
+                        fault->committed = 1;
                         for (int a = 0; a < outer; a++) {
-                            fault.index[a] = position[a];
+                            fault->index[a] = position[a];
                         }
-                        linear_to_index(start, outer, dimensions, shape, fault.index);
+                        linear_to_index(start, outer, dimensions, shape, fault->index);
                     }
-                    return program_result(&fault, dimensions, order);
+                    return 1;
                 }
                 memcpy(target->data + start * ELEMENT, result, (size_t)length * sizeof(double));
                 committed_any = 1;
@@ -2160,8 +2321,6 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
         } else {
             for (npy_intp start = 0; start < run; start += block) {
                 npy_intp length = run - start < block ? run - start : block;
-                /* With the result written where an operand is, a block that is no multiple of eight is made as its
-                 * whole steps and then the elements left over, each a pass of every step; see `elementwise`. */
                 npy_intp whole = in_place ? length - length % BLOCK : length;
                 npy_intp lengths[2] = {whole, length - whole};
                 npy_intp done = start;
@@ -2179,7 +2338,6 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
                             if (from >= MOST_OPERANDS) {
                                 integers[place] = (uintptr_t)(memory + (size_t)(from - MOST_OPERANDS) * (size_t)block);
                             } else if (period[from]) {
-                                /* A block starts where every stretch starts, so the copy is read from its own start. */
                                 integers[place] = (uintptr_t)(copies + (size_t)repeating[from] * (size_t)block + (done - start));
                             } else {
                                 integers[place] = (uintptr_t)(reads[from].data + done * ELEMENT);
@@ -2199,7 +2357,6 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
                 }
             }
         }
-        /* Step the outer dimensions as an odometer: the last one first, carrying into the one before. */
         int axis = outer - 1;
         for (; axis >= 0; axis--) {
             if (++position[axis] < shape[axis]) {
@@ -2221,8 +2378,1044 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
             break;
         }
     }
-    fault.raised = hw_flags_to_fe(hw_flags_read());
+    fault->raised = hw_flags_to_fe(hw_flags_read());
+    return 1;
+}
+
+/* Extracts raw operand descriptors from Python operands and out array; returns 1, or 0 for DECLINED. */
+static int
+extract_py_op_descs(PyObject *operands_tup, int arrays, int numbers_given, PyArrayObject *out,
+                    raw_op_desc *op_descs, raw_op_desc *out_desc)
+{
+    int dimensions = PyArray_NDIM(out);
+    if (dimensions < 1 || dimensions > MOST_DIMENSIONS || PyArray_TYPE(out) != NPY_DOUBLE || !PyArray_ISBEHAVED(out)) {
+        return 0;
+    }
+    out_desc->is_array = 1;
+    out_desc->data = PyArray_BYTES(out);
+    out_desc->ndim = dimensions;
+    out_desc->dims = PyArray_DIMS(out);
+    out_desc->strides = PyArray_STRIDES(out);
+    out_desc->number = 0.0;
+    for (int place = 0; place < arrays; place++) {
+        PyObject *obj = PyTuple_GET_ITEM(operands_tup, place);
+        if (!PyArray_CheckExact(obj)) {
+            return 0;
+        }
+        PyArrayObject *arr = (PyArrayObject *)obj;
+        if (PyArray_TYPE(arr) != NPY_DOUBLE || !PyArray_ISBEHAVED_RO(arr)) {
+            return 0;
+        }
+        op_descs[place].is_array = 1;
+        op_descs[place].data = PyArray_BYTES(arr);
+        op_descs[place].ndim = PyArray_NDIM(arr);
+        op_descs[place].dims = PyArray_DIMS(arr);
+        op_descs[place].strides = PyArray_STRIDES(arr);
+        op_descs[place].number = 0.0;
+    }
+    for (int place = 0; place < numbers_given; place++) {
+        PyObject *obj = PyTuple_GET_ITEM(operands_tup, arrays + place);
+        int idx = arrays + 1 + place;
+        if (PyFloat_CheckExact(obj)) {
+            op_descs[idx].is_array = 0;
+            op_descs[idx].data = NULL;
+            op_descs[idx].ndim = 0;
+            op_descs[idx].dims = NULL;
+            op_descs[idx].strides = NULL;
+            op_descs[idx].number = PyFloat_AS_DOUBLE(obj);
+        } else if (PyArray_CheckExact(obj)) {
+            PyArrayObject *arr = (PyArrayObject *)obj;
+            if (PyArray_TYPE(arr) != NPY_DOUBLE || !PyArray_ISBEHAVED_RO(arr)) {
+                return 0;
+            }
+            op_descs[idx].is_array = 1;
+            op_descs[idx].data = PyArray_BYTES(arr);
+            op_descs[idx].ndim = PyArray_NDIM(arr);
+            op_descs[idx].dims = PyArray_DIMS(arr);
+            op_descs[idx].strides = PyArray_STRIDES(arr);
+            op_descs[idx].number = 0.0;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static PyObject *
+fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
+{
+    if ((count != 5 && count != 6) || !PyTuple_CheckExact(args[0]) || !PyLong_CheckExact(args[1]) || !PyTuple_CheckExact(args[2])
+        || !PyArray_CheckExact(args[3]) || !PyLong_CheckExact(args[4]) || (count == 6 && !PyLong_CheckExact(args[5]))) {
+        PyErr_SetString(PyExc_TypeError, "program(steps, arrays, operands, out, block[, watched])");
+        return NULL;
+    }
+    long watched = count == 6 ? PyLong_AsLong(args[5]) : 0;
+    if (watched == -1 && PyErr_Occurred()) {
+        return NULL;
+    }
+    long arrays = PyLong_AsLong(args[1]);
+    Py_ssize_t given = PyTuple_GET_SIZE(args[2]);
+    npy_intp block = PyLong_AsSsize_t(args[4]);
+    if (arrays < 0 || arrays > MOST_OPERANDS || given - arrays < 0 || given - arrays > MOST_OPERANDS
+        || block < BLOCK || block % BLOCK) {
+        PyErr_SetString(PyExc_ValueError, "program: too many steps or operands, or a block that is no multiple of eight");
+        return NULL;
+    }
+    int numbers_given = (int)(given - arrays);
+    program_step steps[MOST_STEPS];
+    Py_ssize_t step_count = 0;
+    int buffers = 0;
+    if (parse_program_steps(args[0], arrays, numbers_given, &step_count, steps, &buffers) < 0) {
+        return NULL;
+    }
+    raw_op_desc op_descs[2 * MOST_OPERANDS + 1];
+    raw_op_desc out_desc;
+    if (!extract_py_op_descs(args[2], (int)arrays, numbers_given, (PyArrayObject *)args[3], op_descs, &out_desc)) {
+        return PyLong_FromLong(DECLINED);
+    }
+    fault_info fault;
+    int dimensions = 0, order[MOST_DIMENSIONS] = {0};
+    int rc = exec_program_raw(NULL, steps, step_count, (int)arrays, numbers_given, buffers, op_descs, &out_desc,
+                              block, watched, &fault, &dimensions, order);
+    if (rc < 0) {
+        return NULL;
+    }
+    if (rc == 0) {
+        return PyLong_FromLong(DECLINED);
+    }
     return program_result(&fault, dimensions, order);
+}
+
+/* compile_program(steps, arrays, numbers_given) -> capsule holding pre-parsed steps & layout/scratch cache. */
+static PyObject *
+fused_compile_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
+{
+    (void)module;
+    if (count != 3 || !PyTuple_CheckExact(args[0]) || !PyLong_CheckExact(args[1]) || !PyLong_CheckExact(args[2])) {
+        PyErr_SetString(PyExc_TypeError, "compile_program(steps, arrays, numbers_given)");
+        return NULL;
+    }
+    long arrays = PyLong_AsLong(args[1]);
+    long numbers_given = PyLong_AsLong(args[2]);
+    if ((arrays == -1 || numbers_given == -1) && PyErr_Occurred()) {
+        return NULL;
+    }
+    if (arrays < 0 || arrays > MOST_OPERANDS || numbers_given < 0 || numbers_given > MOST_OPERANDS) {
+        PyErr_SetString(PyExc_ValueError, "compile_program: operand count out of range");
+        return NULL;
+    }
+    compiled_program *cp = (compiled_program *)PyMem_Calloc(1, sizeof(compiled_program));
+    if (cp == NULL) {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    cp->arrays = (int)arrays;
+    cp->numbers_given = (int)numbers_given;
+    if (parse_program_steps(args[0], arrays, (int)numbers_given, &cp->step_count, cp->steps, &cp->buffers) < 0) {
+        PyMem_Free(cp);
+        return NULL;
+    }
+    PyObject *cap = PyCapsule_New(cp, COMPILED_PROGRAM_CAPSULE, compiled_program_destructor);
+    if (cap == NULL) {
+        PyMem_Free(cp);
+        return NULL;
+    }
+    return cap;
+}
+
+/* run_compiled(capsule, operands, out, block[, watched]) -> flags, DECLINED, or (flags, order, index). */
+static PyObject *
+fused_run_compiled(PyObject *module, PyObject *const *args, Py_ssize_t count)
+{
+    (void)module;
+    if ((count != 4 && count != 5) || !PyCapsule_CheckExact(args[0]) || !PyTuple_CheckExact(args[1])
+        || !PyArray_CheckExact(args[2]) || !PyLong_CheckExact(args[3]) || (count == 5 && !PyLong_CheckExact(args[4]))) {
+        PyErr_SetString(PyExc_TypeError, "run_compiled(capsule, operands, out, block[, watched])");
+        return NULL;
+    }
+    compiled_program *cp = (compiled_program *)PyCapsule_GetPointer(args[0], COMPILED_PROGRAM_CAPSULE);
+    if (cp == NULL) {
+        return NULL;
+    }
+    long watched = count == 5 ? PyLong_AsLong(args[4]) : 0;
+    if (watched == -1 && PyErr_Occurred()) {
+        return NULL;
+    }
+    npy_intp block = PyLong_AsSsize_t(args[3]);
+    if (block < BLOCK || block % BLOCK) {
+        PyErr_SetString(PyExc_ValueError, "run_compiled: block must be a multiple of eight");
+        return NULL;
+    }
+    if (PyTuple_GET_SIZE(args[1]) != (Py_ssize_t)(cp->arrays + cp->numbers_given)) {
+        PyErr_SetString(PyExc_ValueError, "run_compiled: operand count mismatch");
+        return NULL;
+    }
+    raw_op_desc op_descs[2 * MOST_OPERANDS + 1];
+    raw_op_desc out_desc;
+    if (!extract_py_op_descs(args[1], cp->arrays, cp->numbers_given, (PyArrayObject *)args[2], op_descs, &out_desc)) {
+        return PyLong_FromLong(DECLINED);
+    }
+    fault_info fault;
+    int dimensions = 0, order[MOST_DIMENSIONS] = {0};
+    int rc = exec_program_raw(cp, cp->steps, cp->step_count, cp->arrays, cp->numbers_given, cp->buffers,
+                              op_descs, &out_desc, block, watched, &fault, &dimensions, order);
+    if (rc < 0) {
+        return NULL;
+    }
+    if (rc == 0) {
+        return PyLong_FromLong(DECLINED);
+    }
+    return program_result(&fault, dimensions, order);
+}
+
+/* ---------------- Explicit outer loop IR compiler & C runner ---------------- */
+
+#define LOOP_MAX_BUFS 128
+#define LOOP_MAX_VIEWS 512
+#define LOOP_MAX_SCALARS 128
+#define LOOP_MAX_COUNTS 32
+#define LOOP_MAX_DEPTH 8
+
+enum {
+    LOOP_OP_PROGRAM = 0,
+    LOOP_OP_COPY = 1,
+    LOOP_OP_FILL = 2,
+    LOOP_OP_ROTATE = 3,
+    LOOP_OP_FOR = 4,
+};
+
+typedef struct {
+    int buf_idx;
+    npy_intp offset_bytes;
+    int ndim;
+    npy_intp shape[MOST_DIMENSIONS];
+    npy_intp strides[MOST_DIMENSIONS];
+    npy_intp total_elems;
+    npy_intp max_byte; /* max byte offset + ELEMENT from buffer base, or 0 if empty */
+    int c_contig;
+} loop_view;
+
+typedef struct loop_step_s {
+    int op;
+    union {
+        struct {
+            PyObject *cap;
+            compiled_program *cp;
+            int *array_views;
+            int *scalar_is_view;
+            int *scalar_idxs;
+            int out_view;
+            npy_intp block;
+        } prog;
+        struct {
+            int dst_view;
+            int src_view;
+        } copy;
+        struct {
+            int dst_view;
+            int scalar_idx;
+        } fill;
+        struct {
+            int count;
+            int *from_bufs;
+            int *to_bufs;
+        } rot;
+        struct {
+            int count_slot;
+            Py_ssize_t n_steps;
+            struct loop_step_s *steps;
+        } loop;
+    } u;
+} loop_step;
+
+typedef struct {
+    int n_bufs;
+    int n_views;
+    int n_scalars;
+    int n_counts;
+    npy_intp buf_min_bytes[LOOP_MAX_BUFS];
+    char buf_written[LOOP_MAX_BUFS];
+    loop_view *views;
+    Py_ssize_t n_steps;
+    loop_step *steps;
+} compiled_loop;
+
+static const char *COMPILED_LOOP_CAPSULE = "hotkernels_fused_loop";
+
+static void
+free_loop_steps(loop_step *steps, Py_ssize_t n_steps)
+{
+    if (steps == NULL) {
+        return;
+    }
+    for (Py_ssize_t i = 0; i < n_steps; i++) {
+        loop_step *s = &steps[i];
+        if (s->op == LOOP_OP_PROGRAM) {
+            Py_XDECREF(s->u.prog.cap);
+            PyMem_Free(s->u.prog.array_views);
+            PyMem_Free(s->u.prog.scalar_is_view);
+            PyMem_Free(s->u.prog.scalar_idxs);
+        } else if (s->op == LOOP_OP_ROTATE) {
+            PyMem_Free(s->u.rot.from_bufs);
+            PyMem_Free(s->u.rot.to_bufs);
+        } else if (s->op == LOOP_OP_FOR) {
+            free_loop_steps(s->u.loop.steps, s->u.loop.n_steps);
+        }
+    }
+    PyMem_Free(steps);
+}
+
+static void
+compiled_loop_destructor(PyObject *capsule)
+{
+    compiled_loop *cl = (compiled_loop *)PyCapsule_GetPointer(capsule, COMPILED_LOOP_CAPSULE);
+    if (cl != NULL) {
+        free_loop_steps(cl->steps, cl->n_steps);
+        PyMem_Free(cl->views);
+        PyMem_Free(cl);
+    }
+}
+
+static int
+parse_loop_body(PyObject *body_seq, compiled_loop *cl, int depth, Py_ssize_t *out_n, loop_step **out_steps)
+{
+    if (depth > LOOP_MAX_DEPTH) {
+        PyErr_SetString(PyExc_ValueError, "compile_loop: nesting depth exceeds limit");
+        return -1;
+    }
+    if (!PyTuple_CheckExact(body_seq) && !PyList_CheckExact(body_seq)) {
+        PyErr_SetString(PyExc_TypeError, "compile_loop: body must be a tuple or list");
+        return -1;
+    }
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(body_seq);
+    loop_step *steps = n > 0 ? (loop_step *)PyMem_Calloc((size_t)n, sizeof(loop_step)) : NULL;
+    if (n > 0 && steps == NULL) {
+        PyErr_NoMemory();
+        return -1;
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *item = PySequence_Fast_GET_ITEM(body_seq, i);
+        if (!PyTuple_CheckExact(item) || PyTuple_GET_SIZE(item) < 2) {
+            PyErr_SetString(PyExc_TypeError, "compile_loop: step must be a tuple");
+            free_loop_steps(steps, n);
+            return -1;
+        }
+        long op = PyLong_AsLong(PyTuple_GET_ITEM(item, 0));
+        if (op == -1 && PyErr_Occurred()) {
+            free_loop_steps(steps, n);
+            return -1;
+        }
+        loop_step *s = &steps[i];
+        s->op = (int)op;
+        if (op == LOOP_OP_PROGRAM) {
+            if (PyTuple_GET_SIZE(item) != 6) {
+                PyErr_SetString(PyExc_ValueError, "compile_loop: PROGRAM step needs 6 items");
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            PyObject *cap = PyTuple_GET_ITEM(item, 1);
+            compiled_program *cp = (compiled_program *)PyCapsule_GetPointer(cap, COMPILED_PROGRAM_CAPSULE);
+            if (cp == NULL) {
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            PyObject *arr_tup = PyTuple_GET_ITEM(item, 2);
+            PyObject *scal_tup = PyTuple_GET_ITEM(item, 3);
+            long out_view = PyLong_AsLong(PyTuple_GET_ITEM(item, 4));
+            npy_intp block = PyLong_AsSsize_t(PyTuple_GET_ITEM(item, 5));
+            if (!PyTuple_CheckExact(arr_tup) || !PyTuple_CheckExact(scal_tup)
+                || PyTuple_GET_SIZE(arr_tup) != cp->arrays || PyTuple_GET_SIZE(scal_tup) != cp->numbers_given
+                || out_view < 0 || out_view >= cl->n_views || block < BLOCK || block % BLOCK) {
+                PyErr_SetString(PyExc_ValueError, "compile_loop: invalid PROGRAM step spec");
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            s->u.prog.cap = Py_NewRef(cap);
+            s->u.prog.cp = cp;
+            s->u.prog.out_view = (int)out_view;
+            cl->buf_written[cl->views[out_view].buf_idx] = 1;
+            s->u.prog.block = block;
+            s->u.prog.array_views = cp->arrays > 0 ? (int *)PyMem_Malloc((size_t)cp->arrays * sizeof(int)) : NULL;
+            s->u.prog.scalar_is_view = cp->numbers_given > 0 ? (int *)PyMem_Malloc((size_t)cp->numbers_given * sizeof(int)) : NULL;
+            s->u.prog.scalar_idxs = cp->numbers_given > 0 ? (int *)PyMem_Malloc((size_t)cp->numbers_given * sizeof(int)) : NULL;
+            if ((cp->arrays > 0 && s->u.prog.array_views == NULL)
+                || (cp->numbers_given > 0 && (s->u.prog.scalar_is_view == NULL || s->u.prog.scalar_idxs == NULL))) {
+                PyErr_NoMemory();
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            for (int k = 0; k < cp->arrays; k++) {
+                long vid = PyLong_AsLong(PyTuple_GET_ITEM(arr_tup, k));
+                if (vid < 0 || vid >= cl->n_views) {
+                    PyErr_SetString(PyExc_ValueError, "compile_loop: array view id out of range");
+                    free_loop_steps(steps, n);
+                    return -1;
+                }
+                s->u.prog.array_views[k] = (int)vid;
+            }
+            for (int k = 0; k < cp->numbers_given; k++) {
+                PyObject *pair = PyTuple_GET_ITEM(scal_tup, k);
+                if (!PyTuple_CheckExact(pair) || PyTuple_GET_SIZE(pair) != 2) {
+                    PyErr_SetString(PyExc_ValueError, "compile_loop: scalar operand must be (is_view, idx)");
+                    free_loop_steps(steps, n);
+                    return -1;
+                }
+                long is_v = PyLong_AsLong(PyTuple_GET_ITEM(pair, 0));
+                long idx = PyLong_AsLong(PyTuple_GET_ITEM(pair, 1));
+                if ((is_v != 0 && is_v != 1) || idx < 0 || idx >= (is_v ? cl->n_views : cl->n_scalars)) {
+                    PyErr_SetString(PyExc_ValueError, "compile_loop: scalar operand out of range");
+                    free_loop_steps(steps, n);
+                    return -1;
+                }
+                s->u.prog.scalar_is_view[k] = (int)is_v;
+                s->u.prog.scalar_idxs[k] = (int)idx;
+            }
+        } else if (op == LOOP_OP_COPY) {
+            if (PyTuple_GET_SIZE(item) != 3) {
+                PyErr_SetString(PyExc_ValueError, "compile_loop: COPY step needs 3 items");
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            long dst = PyLong_AsLong(PyTuple_GET_ITEM(item, 1));
+            long src = PyLong_AsLong(PyTuple_GET_ITEM(item, 2));
+            if (dst < 0 || dst >= cl->n_views || src < 0 || src >= cl->n_views) {
+                PyErr_SetString(PyExc_ValueError, "compile_loop: COPY view id out of range");
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            const loop_view *dv = &cl->views[dst], *sv = &cl->views[src];
+            if (dv->ndim != sv->ndim || memcmp(dv->shape, sv->shape, (size_t)dv->ndim * sizeof(npy_intp)) != 0) {
+                PyErr_SetString(PyExc_ValueError, "compile_loop: COPY view shape mismatch");
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            s->u.copy.dst_view = (int)dst;
+            s->u.copy.src_view = (int)src;
+            cl->buf_written[dv->buf_idx] = 1;
+        } else if (op == LOOP_OP_FILL) {
+            if (PyTuple_GET_SIZE(item) != 3) {
+                PyErr_SetString(PyExc_ValueError, "compile_loop: FILL step needs 3 items");
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            long dst = PyLong_AsLong(PyTuple_GET_ITEM(item, 1));
+            long scal = PyLong_AsLong(PyTuple_GET_ITEM(item, 2));
+            if (dst < 0 || dst >= cl->n_views || scal < 0 || scal >= cl->n_scalars) {
+                PyErr_SetString(PyExc_ValueError, "compile_loop: FILL id out of range");
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            s->u.fill.dst_view = (int)dst;
+            s->u.fill.scalar_idx = (int)scal;
+            cl->buf_written[cl->views[dst].buf_idx] = 1;
+        } else if (op == LOOP_OP_ROTATE) {
+            if (PyTuple_GET_SIZE(item) != 3) {
+                PyErr_SetString(PyExc_ValueError, "compile_loop: ROTATE step needs 3 items");
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            PyObject *from_t = PyTuple_GET_ITEM(item, 1);
+            PyObject *to_t = PyTuple_GET_ITEM(item, 2);
+            if (!PyTuple_CheckExact(from_t) || !PyTuple_CheckExact(to_t)
+                || PyTuple_GET_SIZE(from_t) != PyTuple_GET_SIZE(to_t)) {
+                PyErr_SetString(PyExc_ValueError, "compile_loop: ROTATE tuple mismatch");
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            Py_ssize_t k = PyTuple_GET_SIZE(from_t);
+            if (k < 1 || k > cl->n_bufs) {
+                PyErr_SetString(PyExc_ValueError, "compile_loop: ROTATE count out of range");
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            s->u.rot.count = (int)k;
+            s->u.rot.from_bufs = (int *)PyMem_Malloc((size_t)k * sizeof(int));
+            s->u.rot.to_bufs = (int *)PyMem_Malloc((size_t)k * sizeof(int));
+            if (s->u.rot.from_bufs == NULL || s->u.rot.to_bufs == NULL) {
+                PyErr_NoMemory();
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            char seen_to[LOOP_MAX_BUFS] = {0};
+            for (Py_ssize_t j = 0; j < k; j++) {
+                long fb = PyLong_AsLong(PyTuple_GET_ITEM(from_t, j));
+                long tb = PyLong_AsLong(PyTuple_GET_ITEM(to_t, j));
+                if (fb < 0 || fb >= cl->n_bufs || tb < 0 || tb >= cl->n_bufs || seen_to[tb]) {
+                    PyErr_SetString(PyExc_ValueError, "compile_loop: invalid ROTATE buffer id");
+                    free_loop_steps(steps, n);
+                    return -1;
+                }
+                seen_to[tb] = 1;
+                s->u.rot.from_bufs[j] = (int)fb;
+                s->u.rot.to_bufs[j] = (int)tb;
+            }
+        } else if (op == LOOP_OP_FOR) {
+            if (PyTuple_GET_SIZE(item) != 3) {
+                PyErr_SetString(PyExc_ValueError, "compile_loop: FOR step needs 3 items");
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            long cslot = PyLong_AsLong(PyTuple_GET_ITEM(item, 1));
+            if (cslot < 0 || cslot >= cl->n_counts) {
+                PyErr_SetString(PyExc_ValueError, "compile_loop: count slot out of range");
+                free_loop_steps(steps, n);
+                return -1;
+            }
+            s->u.loop.count_slot = (int)cslot;
+            if (parse_loop_body(PyTuple_GET_ITEM(item, 2), cl, depth + 1, &s->u.loop.n_steps, &s->u.loop.steps) < 0) {
+                free_loop_steps(steps, n);
+                return -1;
+            }
+        } else {
+            PyErr_SetString(PyExc_ValueError, "compile_loop: unknown opcode");
+            free_loop_steps(steps, n);
+            return -1;
+        }
+    }
+    *out_n = n;
+    *out_steps = steps;
+    return 0;
+}
+
+static void
+view_extent(const char *base, const loop_view *v, const char **low, const char **high)
+{
+    npy_intp span = 0;
+    for (int d = 0; d < v->ndim; d++) {
+        span += v->strides[d] * (v->shape[d] - 1);
+    }
+    *low = base;
+    *high = base + span + ELEMENT;
+}
+
+static int
+views_disjoint(const char *dp, const loop_view *dv, const char *sp, const loop_view *sv)
+{
+    const char *dl, *dh, *sl, *sh;
+    view_extent(dp, dv, &dl, &dh);
+    view_extent(sp, sv, &sl, &sh);
+    if (dl >= sh || sl >= dh) {
+        return 1;
+    }
+    /* Disjoint columns/slices sharing row pitch (handles both 1D column slices like p[:, -1] and 2D+ views). */
+    int ndim = dv->ndim;
+    if (ndim == 1 && dv->strides[0] == sv->strides[0] && dv->strides[0] >= 2 * ELEMENT) {
+        npy_intp pitch = dv->strides[0];
+        npy_intp rem = (npy_intp)(sp - dp) % pitch;
+        if (rem < 0) {
+            rem += pitch;
+        }
+        return rem >= ELEMENT && rem + ELEMENT <= pitch;
+    }
+    if (ndim >= 2) {
+        int last = ndim - 1, along = ndim - 2;
+        npy_intp pitch = dv->strides[along];
+        npy_intp row_bytes = dv->shape[last] * ELEMENT;
+        if (dv->strides[last] == ELEMENT && sv->strides[last] == ELEMENT
+            && pitch > 0 && sv->strides[along] == pitch && row_bytes * 2 <= pitch) {
+            int aligned = 1;
+            for (int d = 0; d < along; d++) {
+                if (dv->strides[d] % pitch != 0 || sv->strides[d] % pitch != 0) {
+                    aligned = 0;
+                    break;
+                }
+            }
+            if (aligned) {
+                npy_intp rem = (npy_intp)(sp - dp) % pitch;
+                if (rem < 0) {
+                    rem += pitch;
+                }
+                if (rem >= row_bytes && rem + row_bytes <= pitch) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int
+exec_loop_copy(const loop_view *dv, char *dp, const loop_view *sv, const char *sp)
+{
+    if (dv->total_elems == 0) {
+        return 1;
+    }
+    if (dp == sp && dv->ndim == sv->ndim && memcmp(dv->strides, sv->strides, (size_t)dv->ndim * sizeof(npy_intp)) == 0) {
+        return 1;
+    }
+    if (!views_disjoint(dp, dv, sp, sv)) {
+        return 0; /* Overlapping non-identical copy declines safely to NumPy. */
+    }
+    if (dv->c_contig && sv->c_contig) {
+        memcpy(dp, sp, (size_t)dv->total_elems * ELEMENT);
+        return 1;
+    }
+    if (dv->ndim == 1) {
+        npy_intp n0 = dv->shape[0], ds0 = dv->strides[0], ss0 = sv->strides[0];
+        for (npy_intp i = 0; i < n0; i++) {
+            *(double *)(dp + i * ds0) = *(const double *)(sp + i * ss0);
+        }
+        return 1;
+    }
+    if (dv->ndim == 2) {
+        npy_intp n0 = dv->shape[0], n1 = dv->shape[1];
+        npy_intp ds0 = dv->strides[0], ds1 = dv->strides[1];
+        npy_intp ss0 = sv->strides[0], ss1 = sv->strides[1];
+        if (ds1 == ELEMENT && ss1 == ELEMENT) {
+            size_t row_bytes = (size_t)n1 * ELEMENT;
+            for (npy_intp i = 0; i < n0; i++) {
+                memcpy(dp + i * ds0, sp + i * ss0, row_bytes);
+            }
+        } else {
+            for (npy_intp i = 0; i < n0; i++) {
+                char *dr = dp + i * ds0;
+                const char *sr = sp + i * ss0;
+                for (npy_intp j = 0; j < n1; j++) {
+                    *(double *)(dr + j * ds1) = *(const double *)(sr + j * ss1);
+                }
+            }
+        }
+        return 1;
+    }
+    npy_intp pos[MOST_DIMENSIONS] = {0};
+    int ndim = dv->ndim;
+    for (;;) {
+        *(double *)dp = *(const double *)sp;
+        int axis = ndim - 1;
+        for (; axis >= 0; axis--) {
+            if (++pos[axis] < dv->shape[axis]) {
+                dp += dv->strides[axis];
+                sp += sv->strides[axis];
+                break;
+            }
+            dp -= dv->strides[axis] * (dv->shape[axis] - 1);
+            sp -= sv->strides[axis] * (sv->shape[axis] - 1);
+            pos[axis] = 0;
+        }
+        if (axis < 0) {
+            break;
+        }
+    }
+    return 1;
+}
+
+static void
+exec_loop_fill(const loop_view *dv, char *dp, double val)
+{
+    if (dv->total_elems == 0) {
+        return;
+    }
+    if (dv->c_contig) {
+        double *out = (double *)dp;
+        for (npy_intp i = 0; i < dv->total_elems; i++) {
+            out[i] = val;
+        }
+        return;
+    }
+    if (dv->ndim == 1) {
+        npy_intp n0 = dv->shape[0], ds0 = dv->strides[0];
+        for (npy_intp i = 0; i < n0; i++) {
+            *(double *)(dp + i * ds0) = val;
+        }
+        return;
+    }
+    if (dv->ndim == 2) {
+        npy_intp n0 = dv->shape[0], n1 = dv->shape[1];
+        npy_intp ds0 = dv->strides[0], ds1 = dv->strides[1];
+        if (ds1 == ELEMENT) {
+            for (npy_intp i = 0; i < n0; i++) {
+                double *row = (double *)(dp + i * ds0);
+                for (npy_intp j = 0; j < n1; j++) {
+                    row[j] = val;
+                }
+            }
+        } else {
+            for (npy_intp i = 0; i < n0; i++) {
+                char *dr = dp + i * ds0;
+                for (npy_intp j = 0; j < n1; j++) {
+                    *(double *)(dr + j * ds1) = val;
+                }
+            }
+        }
+        return;
+    }
+    npy_intp pos[MOST_DIMENSIONS] = {0};
+    int ndim = dv->ndim;
+    for (;;) {
+        *(double *)dp = val;
+        int axis = ndim - 1;
+        for (; axis >= 0; axis--) {
+            if (++pos[axis] < dv->shape[axis]) {
+                dp += dv->strides[axis];
+                break;
+            }
+            dp -= dv->strides[axis] * (dv->shape[axis] - 1);
+            pos[axis] = 0;
+        }
+        if (axis < 0) {
+            break;
+        }
+    }
+}
+
+/* Executes loop body steps. Returns 0 on clean finish, > 0 for watched FP flags, -1 for DECLINED, -2 for Py error. */
+static int
+exec_loop_body(const compiled_loop *cl, const loop_step *steps, Py_ssize_t n_steps, char **buf_ptrs,
+               int *buf_perm, const double *scalars, const npy_intp *counts, long watched)
+{
+    raw_op_desc op_descs[2 * MOST_OPERANDS + 1];
+    raw_op_desc out_desc;
+    fault_info fault;
+    int dimensions = 0, order[MOST_DIMENSIONS] = {0};
+    for (Py_ssize_t i = 0; i < n_steps; i++) {
+        const loop_step *s = &steps[i];
+        switch (s->op) {
+        case LOOP_OP_PROGRAM: {
+            compiled_program *cp = s->u.prog.cp;
+            const loop_view *ov = &cl->views[s->u.prog.out_view];
+            out_desc.is_array = 1;
+            out_desc.data = buf_ptrs[ov->buf_idx] + ov->offset_bytes;
+            out_desc.ndim = ov->ndim;
+            out_desc.dims = ov->shape;
+            out_desc.strides = ov->strides;
+            out_desc.number = 0.0;
+            for (int k = 0; k < cp->arrays; k++) {
+                const loop_view *av = &cl->views[s->u.prog.array_views[k]];
+                op_descs[k].is_array = 1;
+                op_descs[k].data = buf_ptrs[av->buf_idx] + av->offset_bytes;
+                op_descs[k].ndim = av->ndim;
+                op_descs[k].dims = av->shape;
+                op_descs[k].strides = av->strides;
+                op_descs[k].number = 0.0;
+            }
+            for (int k = 0; k < cp->numbers_given; k++) {
+                int idx = cp->arrays + 1 + k;
+                if (s->u.prog.scalar_is_view[k]) {
+                    const loop_view *sv = &cl->views[s->u.prog.scalar_idxs[k]];
+                    op_descs[idx].is_array = 1;
+                    op_descs[idx].data = buf_ptrs[sv->buf_idx] + sv->offset_bytes;
+                    op_descs[idx].ndim = sv->ndim;
+                    op_descs[idx].dims = sv->shape;
+                    op_descs[idx].strides = sv->strides;
+                    op_descs[idx].number = 0.0;
+                } else {
+                    op_descs[idx].is_array = 0;
+                    op_descs[idx].data = NULL;
+                    op_descs[idx].ndim = 0;
+                    op_descs[idx].dims = NULL;
+                    op_descs[idx].strides = NULL;
+                    op_descs[idx].number = scalars[s->u.prog.scalar_idxs[k]];
+                }
+            }
+            /* Outer loops execute on shadow buffers with full rollback on any watched FP flag, so per-block
+             * L1 scratch guarding inside `exec_program_raw` is unnecessary here; flags are checked below. */
+            int rc = exec_program_raw(cp, cp->steps, cp->step_count, cp->arrays, cp->numbers_given, cp->buffers,
+                                      op_descs, &out_desc, s->u.prog.block, 0, &fault, &dimensions, order);
+            if (rc < 0) {
+                return -2;
+            }
+            if (rc == 0) {
+                return -1;
+            }
+            if (fault.raised & watched) {
+                return fault.raised;
+            }
+            break;
+        }
+        case LOOP_OP_COPY: {
+            const loop_view *dv = &cl->views[s->u.copy.dst_view];
+            const loop_view *sv = &cl->views[s->u.copy.src_view];
+            if (!exec_loop_copy(dv, buf_ptrs[dv->buf_idx] + dv->offset_bytes,
+                                sv, buf_ptrs[sv->buf_idx] + sv->offset_bytes)) {
+                return -1;
+            }
+            break;
+        }
+        case LOOP_OP_FILL: {
+            const loop_view *dv = &cl->views[s->u.fill.dst_view];
+            exec_loop_fill(dv, buf_ptrs[dv->buf_idx] + dv->offset_bytes, scalars[s->u.fill.scalar_idx]);
+            break;
+        }
+        case LOOP_OP_ROTATE: {
+            char *old_ptrs[LOOP_MAX_BUFS];
+            int old_perm[LOOP_MAX_BUFS];
+            int count = s->u.rot.count;
+            for (int k = 0; k < count; k++) {
+                int fb = s->u.rot.from_bufs[k];
+                old_ptrs[k] = buf_ptrs[fb];
+                old_perm[k] = buf_perm[fb];
+            }
+            for (int k = 0; k < count; k++) {
+                int tb = s->u.rot.to_bufs[k];
+                buf_ptrs[tb] = old_ptrs[k];
+                buf_perm[tb] = old_perm[k];
+            }
+            break;
+        }
+        case LOOP_OP_FOR: {
+            npy_intp n_iters = counts[s->u.loop.count_slot];
+            for (npy_intp it = 0; it < n_iters; it++) {
+                int rc = exec_loop_body(cl, s->u.loop.steps, s->u.loop.n_steps, buf_ptrs, buf_perm,
+                                        scalars, counts, watched);
+                if (rc != 0) {
+                    return rc;
+                }
+            }
+            break;
+        }
+        default:
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* compile_loop((n_bufs, views, n_scalars, n_counts, body)) -> PyCapsule. */
+static PyObject *
+fused_compile_loop(PyObject *module, PyObject *arg)
+{
+    (void)module;
+    if (!PyTuple_CheckExact(arg) || PyTuple_GET_SIZE(arg) != 5) {
+        PyErr_SetString(PyExc_TypeError, "compile_loop((n_bufs, views, n_scalars, n_counts, body))");
+        return NULL;
+    }
+    long n_bufs = PyLong_AsLong(PyTuple_GET_ITEM(arg, 0));
+    PyObject *views_seq = PyTuple_GET_ITEM(arg, 1);
+    long n_scalars = PyLong_AsLong(PyTuple_GET_ITEM(arg, 2));
+    long n_counts = PyLong_AsLong(PyTuple_GET_ITEM(arg, 3));
+    PyObject *body_seq = PyTuple_GET_ITEM(arg, 4);
+    if ((n_bufs == -1 || n_scalars == -1 || n_counts == -1) && PyErr_Occurred()) {
+        return NULL;
+    }
+    if (n_bufs < 1 || n_bufs > LOOP_MAX_BUFS || (!PyTuple_CheckExact(views_seq) && !PyList_CheckExact(views_seq))
+        || n_scalars < 0 || n_scalars > LOOP_MAX_SCALARS || n_counts < 0 || n_counts > LOOP_MAX_COUNTS) {
+        PyErr_SetString(PyExc_ValueError, "compile_loop: counts out of range");
+        return NULL;
+    }
+    Py_ssize_t n_views = PySequence_Fast_GET_SIZE(views_seq);
+    if (n_views < 0 || n_views > LOOP_MAX_VIEWS) {
+        PyErr_SetString(PyExc_ValueError, "compile_loop: too many views");
+        return NULL;
+    }
+    compiled_loop *cl = (compiled_loop *)PyMem_Calloc(1, sizeof(compiled_loop));
+    if (cl == NULL) {
+        PyErr_NoMemory();
+        return NULL;
+    }
+    cl->n_bufs = (int)n_bufs;
+    cl->n_views = (int)n_views;
+    cl->n_scalars = (int)n_scalars;
+    cl->n_counts = (int)n_counts;
+    cl->views = n_views > 0 ? (loop_view *)PyMem_Calloc((size_t)n_views, sizeof(loop_view)) : NULL;
+    if (n_views > 0 && cl->views == NULL) {
+        PyErr_NoMemory();
+        PyMem_Free(cl);
+        return NULL;
+    }
+    for (Py_ssize_t i = 0; i < n_views; i++) {
+        PyObject *v = PySequence_Fast_GET_ITEM(views_seq, i);
+        if (!PyTuple_CheckExact(v) || PyTuple_GET_SIZE(v) != 4) {
+            PyErr_SetString(PyExc_ValueError, "compile_loop: view must be (buf_idx, offset_bytes, shape, strides)");
+            PyMem_Free(cl->views);
+            PyMem_Free(cl);
+            return NULL;
+        }
+        long bidx = PyLong_AsLong(PyTuple_GET_ITEM(v, 0));
+        npy_intp off = PyLong_AsSsize_t(PyTuple_GET_ITEM(v, 1));
+        PyObject *sh_t = PyTuple_GET_ITEM(v, 2);
+        PyObject *st_t = PyTuple_GET_ITEM(v, 3);
+        if (bidx < 0 || bidx >= cl->n_bufs || off < 0 || !PyTuple_CheckExact(sh_t) || !PyTuple_CheckExact(st_t)
+            || PyTuple_GET_SIZE(sh_t) != PyTuple_GET_SIZE(st_t)
+            || PyTuple_GET_SIZE(sh_t) < 1 || PyTuple_GET_SIZE(sh_t) > MOST_DIMENSIONS) {
+            PyErr_SetString(PyExc_ValueError, "compile_loop: invalid view metadata");
+            PyMem_Free(cl->views);
+            PyMem_Free(cl);
+            return NULL;
+        }
+        loop_view *lv = &cl->views[i];
+        lv->buf_idx = (int)bidx;
+        lv->offset_bytes = off;
+        lv->ndim = (int)PyTuple_GET_SIZE(sh_t);
+        lv->total_elems = 1;
+        npy_intp span = 0;
+        for (int d = 0; d < lv->ndim; d++) {
+            lv->shape[d] = PyLong_AsSsize_t(PyTuple_GET_ITEM(sh_t, d));
+            lv->strides[d] = PyLong_AsSsize_t(PyTuple_GET_ITEM(st_t, d));
+            if (lv->shape[d] < 0 || lv->strides[d] < 0) {
+                PyErr_SetString(PyExc_ValueError, "compile_loop: negative view shape or stride");
+                PyMem_Free(cl->views);
+                PyMem_Free(cl);
+                return NULL;
+            }
+            lv->total_elems *= lv->shape[d];
+            if (lv->shape[d] > 1) {
+                span += lv->strides[d] * (lv->shape[d] - 1);
+            }
+        }
+        if (PyErr_Occurred()) {
+            PyMem_Free(cl->views);
+            PyMem_Free(cl);
+            return NULL;
+        }
+        npy_intp expected_stride = ELEMENT;
+        int contig = 1;
+        for (int d = lv->ndim - 1; d >= 0; d--) {
+            if (lv->shape[d] > 1 && lv->strides[d] != expected_stride) {
+                contig = 0;
+                break;
+            }
+            expected_stride *= lv->shape[d];
+        }
+        lv->c_contig = contig;
+        if (lv->total_elems > 0) {
+            lv->max_byte = off + span + ELEMENT;
+            if (lv->max_byte > cl->buf_min_bytes[bidx]) {
+                cl->buf_min_bytes[bidx] = lv->max_byte;
+            }
+        }
+    }
+    if (parse_loop_body(body_seq, cl, 0, &cl->n_steps, &cl->steps) < 0) {
+        PyMem_Free(cl->views);
+        PyMem_Free(cl);
+        return NULL;
+    }
+    /* Propagate writability backwards along any ROTATE edges so every buffer entering a written slot is writable. */
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        const loop_step *stack_steps[LOOP_MAX_DEPTH + 1];
+        Py_ssize_t stack_len[LOOP_MAX_DEPTH + 1];
+        Py_ssize_t stack_idx[LOOP_MAX_DEPTH + 1];
+        int sp = 0;
+        stack_steps[0] = cl->steps;
+        stack_len[0] = cl->n_steps;
+        stack_idx[0] = 0;
+        while (sp >= 0) {
+            if (stack_idx[sp] >= stack_len[sp]) {
+                sp--;
+                continue;
+            }
+            const loop_step *st = &stack_steps[sp][stack_idx[sp]++];
+            if (st->op == LOOP_OP_ROTATE) {
+                for (int k = 0; k < st->u.rot.count; k++) {
+                    if (cl->buf_written[st->u.rot.to_bufs[k]] && !cl->buf_written[st->u.rot.from_bufs[k]]) {
+                        cl->buf_written[st->u.rot.from_bufs[k]] = 1;
+                        changed = 1;
+                    }
+                }
+            } else if (st->op == LOOP_OP_FOR) {
+                sp++;
+                stack_steps[sp] = st->u.loop.steps;
+                stack_len[sp] = st->u.loop.n_steps;
+                stack_idx[sp] = 0;
+            }
+        }
+    }
+    PyObject *cap = PyCapsule_New(cl, COMPILED_LOOP_CAPSULE, compiled_loop_destructor);
+    if (cap == NULL) {
+        free_loop_steps(cl->steps, cl->n_steps);
+        PyMem_Free(cl->views);
+        PyMem_Free(cl);
+        return NULL;
+    }
+    return cap;
+}
+
+/* run_loop(capsule, buffers, scalars, counts, watched) -> (status, final_perm_tuple_or_None). */
+static PyObject *
+fused_run_loop(PyObject *module, PyObject *const *args, Py_ssize_t count)
+{
+    (void)module;
+    if (count != 5 || !PyCapsule_CheckExact(args[0])
+        || (!PyTuple_CheckExact(args[1]) && !PyList_CheckExact(args[1]))
+        || (!PyTuple_CheckExact(args[2]) && !PyList_CheckExact(args[2]))
+        || (!PyTuple_CheckExact(args[3]) && !PyList_CheckExact(args[3]))
+        || !PyLong_CheckExact(args[4])) {
+        PyErr_SetString(PyExc_TypeError, "run_loop(capsule, buffers, scalars, counts, watched)");
+        return NULL;
+    }
+    compiled_loop *cl = (compiled_loop *)PyCapsule_GetPointer(args[0], COMPILED_LOOP_CAPSULE);
+    if (cl == NULL) {
+        return NULL;
+    }
+    long watched = PyLong_AsLong(args[4]);
+    if (watched == -1 && PyErr_Occurred()) {
+        return NULL;
+    }
+    if (PySequence_Fast_GET_SIZE(args[1]) != cl->n_bufs
+        || PySequence_Fast_GET_SIZE(args[2]) != cl->n_scalars
+        || PySequence_Fast_GET_SIZE(args[3]) != cl->n_counts) {
+        PyErr_SetString(PyExc_ValueError, "run_loop: argument length mismatch");
+        return NULL;
+    }
+    char *buf_ptrs[LOOP_MAX_BUFS];
+    int buf_perm[LOOP_MAX_BUFS];
+    for (int i = 0; i < cl->n_bufs; i++) {
+        PyObject *obj = PySequence_Fast_GET_ITEM(args[1], i);
+        if (!PyArray_CheckExact(obj)) {
+            return Py_BuildValue("(iO)", DECLINED, Py_None);
+        }
+        PyArrayObject *arr = (PyArrayObject *)obj;
+        if (PyArray_TYPE(arr) != NPY_DOUBLE
+            || (cl->buf_written[i] ? !PyArray_ISBEHAVED(arr) : !PyArray_ISBEHAVED_RO(arr))) {
+            return Py_BuildValue("(iO)", DECLINED, Py_None);
+        }
+        npy_intp span = PyArray_SIZE(arr) > 0 ? ELEMENT : 0;
+        for (int d = 0; d < PyArray_NDIM(arr); d++) {
+            npy_intp dim = PyArray_DIM(arr, d);
+            npy_intp st = PyArray_STRIDE(arr, d);
+            if (st < 0) {
+                return Py_BuildValue("(iO)", DECLINED, Py_None);
+            }
+            if (dim > 1 && PyArray_SIZE(arr) > 0) {
+                span += st * (dim - 1);
+            }
+        }
+        if (span < cl->buf_min_bytes[i]) {
+            return Py_BuildValue("(iO)", DECLINED, Py_None);
+        }
+        buf_ptrs[i] = PyArray_BYTES(arr);
+        buf_perm[i] = i;
+    }
+    double scalars[LOOP_MAX_SCALARS];
+    for (int i = 0; i < cl->n_scalars; i++) {
+        scalars[i] = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(args[2], i));
+        if (scalars[i] == -1.0 && PyErr_Occurred()) {
+            return NULL;
+        }
+    }
+    npy_intp counts[LOOP_MAX_COUNTS];
+    for (int i = 0; i < cl->n_counts; i++) {
+        counts[i] = PyLong_AsSsize_t(PySequence_Fast_GET_ITEM(args[3], i));
+        if (counts[i] < 0) {
+            if (PyErr_Occurred()) {
+                return NULL;
+            }
+            PyErr_SetString(PyExc_ValueError, "run_loop: negative iteration count");
+            return NULL;
+        }
+    }
+    int status = exec_loop_body(cl, cl->steps, cl->n_steps, buf_ptrs, buf_perm, scalars, counts, watched);
+    if (status == -2) {
+        return NULL;
+    }
+    if (status != 0) {
+        hw_flags_clear();
+        return Py_BuildValue("(iO)", status, Py_None);
+    }
+    PyObject *perm_tup = PyTuple_New(cl->n_bufs);
+    if (perm_tup == NULL) {
+        return NULL;
+    }
+    for (int i = 0; i < cl->n_bufs; i++) {
+        PyObject *v = PyLong_FromLong(buf_perm[i]);
+        if (v == NULL) {
+            Py_DECREF(perm_tup);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(perm_tup, i, v);
+    }
+    return Py_BuildValue("(iN)", 0, perm_tup);
 }
 
 /* kernels() -> a tuple of (name, arrays, numbers, reduces), one per row of the table, in its order. */
@@ -3773,6 +4966,14 @@ static PyMethodDef methods[] = {
      "elementwise(kernel, operands, out) -> the exceptions raised, or DECLINED"},
     {"program", (PyCFunction)(void (*)(void))fused_program, METH_FASTCALL,
      "program(steps, arrays, operands, out, block[, watched]) -> flags, DECLINED, or (flags, order, index)"},
+    {"compile_program", (PyCFunction)(void (*)(void))fused_compile_program, METH_FASTCALL,
+     "compile_program(steps, arrays, numbers_given) -> capsule holding pre-parsed steps & layout/scratch cache"},
+    {"run_compiled", (PyCFunction)(void (*)(void))fused_run_compiled, METH_FASTCALL,
+     "run_compiled(capsule, operands, out, block[, watched]) -> flags, DECLINED, or (flags, order, index)"},
+    {"compile_loop", fused_compile_loop, METH_O,
+     "compile_loop((n_bufs, views, n_scalars, n_counts, body)) -> capsule for C outer-loop execution"},
+    {"run_loop", (PyCFunction)(void (*)(void))fused_run_loop, METH_FASTCALL,
+     "run_loop(capsule, buffers, scalars, counts, watched) -> (status, final_perm_tuple_or_None)"},
     {"reduce_program", (PyCFunction)(void (*)(void))fused_reduce_program, METH_FASTCALL,
      "reduce_program(steps, arrays, operands, block) -> (value, the exceptions raised), or DECLINED"},
     {"reduce", (PyCFunction)(void (*)(void))fused_reduce, METH_FASTCALL,
@@ -3825,7 +5026,12 @@ PyInit__fused(void)
         || PyModule_AddIntConstant(module, "OVER", FE_OVERFLOW) < 0
         || PyModule_AddIntConstant(module, "UNDER", FE_UNDERFLOW) < 0
         || PyModule_AddIntConstant(module, "POOL_MIN_BYTES", (long)POOL_MIN_BYTES) < 0
-        || PyModule_AddIntConstant(module, "POOL_DEFAULT_CAP_BYTES", (long)POOL_DEFAULT_CAP_BYTES) < 0) {
+        || PyModule_AddIntConstant(module, "POOL_DEFAULT_CAP_BYTES", (long)POOL_DEFAULT_CAP_BYTES) < 0
+        || PyModule_AddIntConstant(module, "LOOP_OP_PROGRAM", LOOP_OP_PROGRAM) < 0
+        || PyModule_AddIntConstant(module, "LOOP_OP_COPY", LOOP_OP_COPY) < 0
+        || PyModule_AddIntConstant(module, "LOOP_OP_FILL", LOOP_OP_FILL) < 0
+        || PyModule_AddIntConstant(module, "LOOP_OP_ROTATE", LOOP_OP_ROTATE) < 0
+        || PyModule_AddIntConstant(module, "LOOP_OP_FOR", LOOP_OP_FOR) < 0) {
         Py_DECREF(module);
         return NULL;
     }
