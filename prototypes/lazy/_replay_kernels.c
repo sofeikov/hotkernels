@@ -901,6 +901,50 @@ replay_fill_buf_bytes(BufSpec *out, const unsigned char *val, npy_intp es)
 }
 
 #define REDUCE_CAST_CHUNK 8192
+#define REDUCE_STACK_CAST_ELEMS 128
+
+static int
+replay_cast_chunk_fast(const char *in_p, npy_intp in_st, int in_norm,
+                       unsigned char *cast_buf, int acc_norm,
+                       npy_intp cnt, int in_t, int acc_t, npy_intp acc_es)
+{
+    if (acc_norm == NPY_DOUBLE && in_norm == NPY_BOOL && in_st == 1) {
+        double *dst = (double *)cast_buf;
+        const uint8_t *src = (const uint8_t *)in_p;
+        for (npy_intp k = 0; k < cnt; k++) dst[k] = src[k] ? 1.0 : 0.0;
+        return 1;
+    }
+    if (acc_norm == NPY_DOUBLE && in_norm == NPY_INT64 && in_st == 8) {
+        double *dst = (double *)cast_buf;
+        const int64_t *src = (const int64_t *)in_p;
+        for (npy_intp k = 0; k < cnt; k++) dst[k] = (double)src[k];
+        return 1;
+    }
+    if (acc_norm == NPY_DOUBLE && in_norm == NPY_INT32 && in_st == 4) {
+        double *dst = (double *)cast_buf;
+        const int32_t *src = (const int32_t *)in_p;
+        for (npy_intp k = 0; k < cnt; k++) dst[k] = (double)src[k];
+        return 1;
+    }
+    if (acc_norm == NPY_DOUBLE && in_norm == NPY_FLOAT && in_st == 4) {
+        double *dst = (double *)cast_buf;
+        const float *src = (const float *)in_p;
+        for (npy_intp k = 0; k < cnt; k++) dst[k] = (double)src[k];
+        return 1;
+    }
+    if (acc_norm == NPY_FLOAT && in_norm == NPY_DOUBLE && in_st == 8) {
+        float *dst = (float *)cast_buf;
+        const double *src = (const double *)in_p;
+        for (npy_intp k = 0; k < cnt; k++) dst[k] = (float)src[k];
+        return 1;
+    }
+    for (npy_intp k = 0; k < cnt; k++) {
+        if (!replay_cast_bytes(in_p + k * in_st, in_t, cast_buf + k * acc_es, acc_t)) {
+            return 0;
+        }
+    }
+    return 1;
+}
 
 static int
 replay_reduce_inner_seg(const char *in_p, char *out_p, npy_intp len,
@@ -910,6 +954,7 @@ replay_reduce_inner_seg(const char *in_p, char *out_p, npy_intp len,
                         unsigned char *cast_buf,
                         PyUFuncGenericFunction fn, void *data)
 {
+    (void)in_es;
     if (len <= 0) return 1;
     if (in_t == acc_t) {
         if (first_init) {
@@ -936,15 +981,15 @@ replay_reduce_inner_seg(const char *in_p, char *out_p, npy_intp len,
         return 1;
     }
 
+    int in_norm = replay_normalize_typenum(in_t);
+    int acc_norm = replay_normalize_typenum(acc_t);
     /* Casting path: chunk in REDUCE_CAST_CHUNK blocks matching NPY_BUFSIZE. */
     for (npy_intp off = 0; off < len; off += REDUCE_CAST_CHUNK) {
         npy_intp cnt = len - off;
         if (cnt > REDUCE_CAST_CHUNK) cnt = REDUCE_CAST_CHUNK;
-        for (npy_intp k = 0; k < cnt; k++) {
-            if (!replay_cast_bytes(in_p + (off + k) * in_st, in_t,
-                                   cast_buf + k * acc_es, acc_t)) {
-                return 0;
-            }
+        if (!replay_cast_chunk_fast(in_p + off * in_st, in_st, in_norm,
+                                    cast_buf, acc_norm, cnt, in_t, acc_t, acc_es)) {
+            return 0;
         }
         char *op = inner_is_red ? out_p : (out_p + off * out_st);
         if (first_init && off == 0) {
@@ -1137,6 +1182,9 @@ replay_exec_reduce_gen(const BufSpec *in, const BufSpec *where_buf, BufSpec *out
     /* Integer/bool RED_SUM fast path: accumulate in uint64_t to avoid signed overflow UB. */
     if (subop == RED_SUM && replay_is_int_or_bool(in_norm)
         && replay_is_int_or_bool(acc_norm) && acc_norm != NPY_BOOL) {
+        int fast_i8_acc = (acc_norm == NPY_INT64 || acc_norm == NPY_UINT64);
+        int inner_contig_in = (inner->in_st == in_es);
+        int inner_contig_out = (inner->out_st == 8);
         npy_intp coords[MAX_DIMS] = {0};
         for (npy_intp oi = 0; oi < outer_total; oi++) {
             npy_intp ioff = 0, ooff = 0, woff = 0;
@@ -1148,29 +1196,67 @@ replay_exec_reduce_gen(const BufSpec *in, const BufSpec *where_buf, BufSpec *out
             const char *ip = in_base + ioff;
             char *op = out_base + ooff;
             const char *wp = where_buf ? (w_base + woff) : NULL;
+            npy_intp len = inner->dim;
             if (inner->is_red) {
                 uint64_t acc = replay_read_int_as_u64(op, acc_norm);
-                if (where_buf == NULL) {
-                    for (npy_intp k = 0; k < inner->dim; k++) {
+                if (where_buf == NULL && inner_contig_in && fast_i8_acc) {
+                    if (in_norm == NPY_BOOL) {
+                        const uint8_t *bp = (const uint8_t *)ip;
+                        for (npy_intp k = 0; k < len; k++) acc += (uint64_t)(bp[k] != 0);
+                    } else if (in_norm == NPY_INT64 || in_norm == NPY_UINT64) {
+                        const uint64_t *up = (const uint64_t *)ip;
+                        for (npy_intp k = 0; k < len; k++) acc += up[k];
+                    } else if (in_norm == NPY_INT32) {
+                        const int32_t *sp = (const int32_t *)ip;
+                        for (npy_intp k = 0; k < len; k++) acc += (uint64_t)(int64_t)sp[k];
+                    } else if (in_norm == NPY_UINT32) {
+                        const uint32_t *up = (const uint32_t *)ip;
+                        for (npy_intp k = 0; k < len; k++) acc += (uint64_t)up[k];
+                    } else {
+                        for (npy_intp k = 0; k < len; k++) {
+                            acc += replay_read_int_as_u64(ip + k * inner->in_st, in_norm);
+                        }
+                    }
+                } else if (where_buf == NULL) {
+                    for (npy_intp k = 0; k < len; k++) {
                         acc += replay_read_int_as_u64(ip + k * inner->in_st, in_norm);
                     }
                 } else {
-                    for (npy_intp k = 0; k < inner->dim; k++) {
+                    for (npy_intp k = 0; k < len; k++) {
                         if ((uint8_t)wp[k * inner->w_st]) {
                             acc += replay_read_int_as_u64(ip + k * inner->in_st, in_norm);
                         }
                     }
                 }
                 replay_write_u64_as_int(op, acc, acc_norm);
+            } else if (where_buf == NULL && inner_contig_in && inner_contig_out && fast_i8_acc) {
+                uint64_t *dp = (uint64_t *)op;
+                if (in_norm == NPY_BOOL) {
+                    const uint8_t *bp = (const uint8_t *)ip;
+                    for (npy_intp k = 0; k < len; k++) dp[k] += (uint64_t)(bp[k] != 0);
+                } else if (in_norm == NPY_INT64 || in_norm == NPY_UINT64) {
+                    const uint64_t *up = (const uint64_t *)ip;
+                    for (npy_intp k = 0; k < len; k++) dp[k] += up[k];
+                } else if (in_norm == NPY_INT32) {
+                    const int32_t *sp = (const int32_t *)ip;
+                    for (npy_intp k = 0; k < len; k++) dp[k] += (uint64_t)(int64_t)sp[k];
+                } else if (in_norm == NPY_UINT32) {
+                    const uint32_t *up = (const uint32_t *)ip;
+                    for (npy_intp k = 0; k < len; k++) dp[k] += (uint64_t)up[k];
+                } else {
+                    for (npy_intp k = 0; k < len; k++) {
+                        dp[k] += replay_read_int_as_u64(ip + k * inner->in_st, in_norm);
+                    }
+                }
             } else if (where_buf == NULL) {
-                for (npy_intp k = 0; k < inner->dim; k++) {
+                for (npy_intp k = 0; k < len; k++) {
                     char *dst = op + k * inner->out_st;
                     uint64_t acc = replay_read_int_as_u64(dst, acc_norm);
                     acc += replay_read_int_as_u64(ip + k * inner->in_st, in_norm);
                     replay_write_u64_as_int(dst, acc, acc_norm);
                 }
             } else {
-                for (npy_intp k = 0; k < inner->dim; k++) {
+                for (npy_intp k = 0; k < len; k++) {
                     if ((uint8_t)wp[k * inner->w_st]) {
                         char *dst = op + k * inner->out_st;
                         uint64_t acc = replay_read_int_as_u64(dst, acc_norm);
@@ -1188,12 +1274,19 @@ replay_exec_reduce_gen(const BufSpec *in, const BufSpec *where_buf, BufSpec *out
         return 1;
     }
 
+    unsigned char stack_cast[REDUCE_STACK_CAST_ELEMS * 16];
     unsigned char *cast_buf = NULL;
+    int cast_heap = 0;
     int ok = 1;
     if (in_norm != acc_norm) {
         npy_intp chunk = inner->dim < REDUCE_CAST_CHUNK ? inner->dim : REDUCE_CAST_CHUNK;
-        cast_buf = (unsigned char *)malloc((size_t)(chunk * acc_es));
-        if (cast_buf == NULL) return 0;
+        if (chunk <= REDUCE_STACK_CAST_ELEMS) {
+            cast_buf = stack_cast;
+        } else {
+            cast_buf = (unsigned char *)malloc((size_t)(chunk * acc_es));
+            if (cast_buf == NULL) return 0;
+            cast_heap = 1;
+        }
     }
 
     npy_intp coords[MAX_DIMS] = {0};
@@ -1262,7 +1355,7 @@ replay_exec_reduce_gen(const BufSpec *in, const BufSpec *where_buf, BufSpec *out
             coords[d] = 0;
         }
     }
-    free(cast_buf);
+    if (cast_heap) free(cast_buf);
     return ok;
 }
 
