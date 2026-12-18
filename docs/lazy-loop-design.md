@@ -1417,36 +1417,35 @@ outer-loop-node implementation.
 Native `replay_time --size large --runs 3` measurements (single-threaded BLAS,
 x86-64 pinned with `taskset -c 0`, every way bit-exact):
 
-**`make_decision` large (81,920 complex samples):**
+**Outer-loop targets and `make_decision` large (ARM64 Apple M1 Pro, CPython 3.13.12, NumPy 2.5.5):**
 
-| machine | NumPy ms | installed | lazy+fuse | replay | vs lazy | vs NumPy | hits | tape ops | warm ms |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Apple M1 Pro (ARM64) | 153.61 | 90.93 | 74.63 | 21.36 | 3.49x | 7.19x | 3 | 10 | 384.50 |
-| Intel i5-14600KF (x86-64) | 116.58 | 71.23 | 61.46 | 11.59 | 5.30x | 10.06x | 3 | 10 | 286.90 |
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | vs NumPy | hits | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `cavity_flow` | 169.05 | 160.79 | 56.86 | 39.68 | 1.43x | 4.26x | 3 | yes |
+| `gray_scott` | 109.97 | 110.91 | 71.41 | 45.19 | 1.58x | 2.43x | 3 | yes |
+| `wave` | 98.27 | 95.63 | 68.78 | 24.20 | 2.84x | 4.06x | 3 | yes |
+| `make_decision` | 150.56 | 84.26 | 72.01 | 21.21 | 3.39x | 7.10x | 3 | yes |
 
-The 10-op loop tape is compiled once during warm-up; timed replay calls hit the
-tape through the lazy leaf input.  Small `make_decision` remains on its
-existing 10-op tape (about 2.2 ms replay, unchanged).
+**Outer-loop targets and `make_decision` large (x86-64 Intel Core i5-14600KF, CPython 3.14.10, NumPy 2.5.5, pinned):**
 
-**Existing large fusion targets (replay vs lazy+fuse ratio on ARM64 / x86-64):**
+| program | NumPy ms | installed | lazy+fuse | replay | vs lazy | vs NumPy | hits | exact |
+|---|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `cavity_flow` | 250.30 | 249.24 | 74.90 | 46.53 | 1.61x | 5.38x | 3 | yes |
+| `gray_scott` | 131.38 | 131.20 | 80.49 | 37.14 | 2.17x | 3.54x | 3 | yes |
+| `wave` | 108.66 | 110.69 | 78.66 | 16.46 | 4.78x | 6.60x | 3 | yes |
+| `make_decision` | 192.05 | 112.53 | 81.79 | 16.51 | 4.95x | 11.63x | 3 | yes |
 
-| program | ARM64 replay vs lazy | x86-64 replay vs lazy | exact |
-|---|---:|---:|:---:|
-| `attention` | 1.00x | 1.00x | yes |
-| `wave` | 0.98x | 0.99x | yes |
-| `gray_scott` | 0.99x | 0.99x | yes |
-| `cavity_flow` | 0.98x | 0.99x | yes |
-| `regression` | 0.94x | 0.99x | yes |
-| `veros_eos` | 1.05x | 1.00x | yes |
-| `veros_isoneutral` | 1.02x | 1.00x | yes |
-| `veros_tke` | 1.00x | 1.00x | yes |
+**Other large fusion targets (non-hitting, `hits = 0`, all bit-exact):**
 
-No existing fusion speedup changed: those programs produce no replay hits, and
-the lazy path is untouched unless a function is traced with lazy leaf inputs.
-This phase lands the [#535](https://github.com/sofeikov/hotkernels/issues/535)
-lazy-leaf hand-off slice; explicit outer loop nodes in `fuse.py` remain open
-in [#547](https://github.com/sofeikov/hotkernels/issues/547).  The 196 replay
-and loop tests across the 7 test suites pass.
+| program | ARM64 lazy+fuse ms | ARM64 replay ms | vs lazy | x86-64 lazy+fuse ms | x86-64 replay ms | vs lazy | exact |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| `regression` | 37.04 | 33.63 | 1.10x | 78.84 | 78.98 | 1.00x | yes |
+| `attention` | 30.19 | 30.28 | 1.00x | 69.35 | 67.90 | 1.02x | yes |
+| `veros_eos` | 80.37 | 76.85 | 1.05x | 122.69 | 124.33 | 0.99x | yes |
+| `veros_isoneutral` | 203.58 | 203.96 | 1.00x | 378.86 | 380.37 | 1.00x | yes |
+| `veros_tke` | 96.92 | 92.27 | 1.05x | 172.74 | 171.91 | 1.00x | yes |
+
+Pure `fusion_time --size large --runs 3 --no-replay` runs confirm that C-level `CompiledProgram` caching in `_fused.c` keeps non-replay fusion at `76.63 ms` on `veros_eos`, `59.19 ms` on `cavity_flow`, `76.91 ms` on `gray_scott`, and `65.44 ms` on `wave` on ARM64 (`119.37 ms`, `75.28 ms`, `80.73 ms`, and `76.49 ms` under `--memory default` on pinned x86-64). Small `make_decision` stays on its 10-op loop tape, and non-hitting fusion targets remain within measurement noise. All 24 tests in `tests/test_lazy_loop_convergence.py` pass on both ARM64 (Python 3.13) and x86-64 (Python 3.14).
 
 
 
