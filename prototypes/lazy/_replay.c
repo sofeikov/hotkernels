@@ -430,6 +430,8 @@ scalar_set_double(ScalarVal *s, double v)
     s->u.d = v;
 }
 
+#define MAX_DIM_TERMS 4
+
 typedef struct {
     int kind;              /* BUF_INPUT / BUF_SCRATCH / BUF_OUTPUT / BUF_VIEW */
     int typenum;           /* NumPy type number */
@@ -445,6 +447,9 @@ typedef struct {
     int mutated;           /* 1 if this BUF_INPUT root is transactionally shadowed */
     void *shadow_ptr;      /* transient shadow allocation during one tape_execute */
     void *orig_ptr;        /* caller's data pointer saved for commit during one execution */
+    int dyn_nterms;        /* dynamic offset terms for a loop-dependent BUF_VIEW */
+    int dyn_slots[MAX_DIM_TERMS];
+    npy_intp dyn_coeffs[MAX_DIM_TERMS];
 } BufSpec;
 
 enum {
@@ -521,6 +526,12 @@ enum {
     OP_CAST_GEN = 31,
     OP_SET_STATIC_IDX_SCALAR = 32,
     OP_UFUNC_SCALAR_GEN = 33,
+    OP_GET_DYN_ELEM = 34,
+    OP_SET_DYN_ELEM = 35,
+    OP_SET_DYN_CONST = 36,
+    OP_LOOP_BEGIN = 37,
+    OP_LOOP_END = 38,
+    OP_COPY_VIEW = 39,
 };
 
 enum {
@@ -585,6 +596,11 @@ typedef struct {
     PyObject *const_bytes; /* strong ref for OP_CONST_BYTES byte payload */
     int n_vecs;
     int n_scalars;
+    int idx_ndim;          /* number of axes for dynamic element op */
+    int idx_nterms[MAX_DIMS];
+    int idx_slots[MAX_DIMS][MAX_DIM_TERMS];
+    npy_intp idx_coeffs[MAX_DIMS][MAX_DIM_TERMS];
+    npy_intp idx_const[MAX_DIMS];
 } TapeOp;
 
 enum {
@@ -1429,6 +1445,43 @@ exec_cast_gen(const BufSpec *src, BufSpec *dst, int src_type, int dst_type)
 }
 
 static void
+exec_copy_view(const BufSpec *src, BufSpec *dst)
+{
+    npy_intp es = (npy_intp)dtype_itemsize(dst->typenum);
+    int nd = dst->ndim;
+    if (nd == 0) {
+        memmove(dst->base_ptr, src->base_ptr, (size_t)es);
+        return;
+    }
+    if (src->nelems != dst->nelems || nd > MAX_DIMS) return;
+    npy_intp st[MAX_DIMS] = {0};
+    aligned_strides(src, dst, st);
+    npy_intp inner = dst->dims[nd - 1];
+    npy_intp dst_inner = dst->strides[nd - 1];
+    npy_intp src_inner = st[nd - 1];
+    npy_intp outer = 1;
+    for (int d = 0; d < nd - 1; d++) outer *= dst->dims[d];
+    const char *sp = (const char *)src->base_ptr;
+    char *dp = (char *)dst->base_ptr;
+    for (npy_intp oi = 0; oi < outer; oi++) {
+        npy_intp rem = oi, soff = 0, doff = 0;
+        for (int d = nd - 2; d >= 0; d--) {
+            npy_intp coord = rem % dst->dims[d];
+            rem /= dst->dims[d];
+            soff += coord * st[d];
+            doff += coord * dst->strides[d];
+        }
+        if (dst_inner == es && src_inner == es) {
+            memmove(dp + doff, sp + soff, (size_t)inner * (size_t)es);
+        } else {
+            for (npy_intp j = 0; j < inner; j++) {
+                memmove(dp + doff + j * dst_inner, sp + soff + j * src_inner, (size_t)es);
+            }
+        }
+    }
+}
+
+static void
 exec_copy_strided(const BufSpec *src, BufSpec *dst)
 {
     npy_intp es = (npy_intp)dtype_itemsize(src->typenum);
@@ -2192,6 +2245,25 @@ tape_discard_outputs(Tape *t)
     tape_free_shadows(t);
 }
 
+static int
+refresh_views(Tape *t)
+{
+    for (int i = 0; i < t->n_bufs; i++) {
+        BufSpec *b = &t->bufs[i];
+        if (b->kind != BUF_VIEW) continue;
+        if (b->parent < 0 || b->parent >= i) return 0;
+        intptr_t p = (intptr_t)t->live_ptrs[b->parent] + (intptr_t)b->offset;
+        for (int k = 0; k < b->dyn_nterms; k++) {
+            int slot = b->dyn_slots[k];
+            if (slot < 0 || slot >= t->n_dyn_ints) return 0;
+            p += (intptr_t)b->dyn_coeffs[k] * (intptr_t)t->dyn_ints[slot];
+        }
+        t->live_ptrs[i] = (void *)p;
+        b->base_ptr = t->live_ptrs[i];
+    }
+    return 1;
+}
+
 /* Return codes for tape_execute:
  *   1 = success (result written to *out_result, shadows committed)
  *   0 = transactional fallback (FP exception or runtime bounds check, shadows discarded)
@@ -2231,14 +2303,14 @@ tape_execute(Tape *t, PyObject **out_result)
             b->orig_ptr = t->live_ptrs[i];
             b->shadow_ptr = shadow;
             t->live_ptrs[i] = shadow;
-        } else if (b->kind == BUF_VIEW) {
-            if (b->parent < 0 || b->parent >= i) {
-                tape_discard_outputs(t);
-                return 0;
-            }
-            t->live_ptrs[i] = (char *)t->live_ptrs[b->parent] + b->offset;
         }
-        b->base_ptr = t->live_ptrs[i];
+        if (b->kind != BUF_VIEW) {
+            b->base_ptr = t->live_ptrs[i];
+        }
+    }
+    if (!refresh_views(t)) {
+        tape_discard_outputs(t);
+        return 0;
     }
 
     fp_flags_clear();
@@ -2247,9 +2319,78 @@ tape_execute(Tape *t, PyObject **out_result)
     ScalarVal *scalars = t->scalars;
     npy_intp *dyn = t->dyn_ints;
 
-    for (int i = 0; i < t->n_ops; i++) {
-        const TapeOp *op = &t->ops[i];
+    int pc = 0;
+    while (pc < t->n_ops) {
+        const TapeOp *op = &t->ops[pc];
         switch (op->opcode) {
+        case OP_SET_DYN_CONST: {
+            dyn[op->dyn_idx] = op->m;
+            pc += 1;
+            continue;
+        }
+        case OP_LOOP_BEGIN: {
+            dyn[op->dyn_idx] = op->m;
+            if (op->n <= 0) {
+                pc = (int)op->k + 1;
+                continue;
+            }
+            if (!refresh_views(t)) goto runtime_fallback;
+            pc += 1;
+            continue;
+        }
+        case OP_LOOP_END: {
+            npy_intp cur = dyn[op->dyn_idx];
+            if (cur - op->m + 1 < op->n) {
+                dyn[op->dyn_idx] = cur + 1;
+                if (!refresh_views(t)) goto runtime_fallback;
+                pc = (int)op->k + 1;
+                continue;
+            }
+            pc += 1;
+            continue;
+        }
+        case OP_GET_DYN_ELEM: {
+            const BufSpec *sb = &t->bufs[op->in_bufs[0]];
+            if (op->idx_ndim != sb->ndim) goto runtime_fallback;
+            intptr_t off = 0;
+            for (int d = 0; d < sb->ndim; d++) {
+                npy_intp idx = op->idx_const[d];
+                for (int k = 0; k < op->idx_nterms[d]; k++) {
+                    idx += op->idx_coeffs[d][k] * dyn[op->idx_slots[d][k]];
+                }
+                if (idx < 0) idx += sb->dims[d];
+                if (idx < 0 || idx >= sb->dims[d]) goto runtime_fallback;
+                off += (intptr_t)idx * (intptr_t)sb->strides[d];
+            }
+            const char *src = (const char *)ptrs[op->in_bufs[0]] + off;
+            copy_scalar_bytes(&scalars[op->out_buf], src, sb->typenum);
+            pc += 1;
+            continue;
+        }
+        case OP_SET_DYN_ELEM: {
+            const BufSpec *db = &t->bufs[op->out_buf];
+            if (op->idx_ndim != db->ndim) goto runtime_fallback;
+            intptr_t off = 0;
+            for (int d = 0; d < db->ndim; d++) {
+                npy_intp idx = op->idx_const[d];
+                for (int k = 0; k < op->idx_nterms[d]; k++) {
+                    idx += op->idx_coeffs[d][k] * dyn[op->idx_slots[d][k]];
+                }
+                if (idx < 0) idx += db->dims[d];
+                if (idx < 0 || idx >= db->dims[d]) goto runtime_fallback;
+                off += (intptr_t)idx * (intptr_t)db->strides[d];
+            }
+            char *dst = (char *)ptrs[op->out_buf] + off;
+            if (op->in_scalar0 >= 0) {
+                unsigned char tmp[16];
+                scalar_to_bytes(&scalars[op->in_scalar0], db->typenum, tmp);
+                memcpy(dst, tmp, (size_t)dtype_itemsize(db->typenum));
+            } else {
+                scalar_to_bytes(&op->c0v, db->typenum, dst);
+            }
+            pc += 1;
+            continue;
+        }
         case OP_MATMUL: {
             if (op->k == 1 &&
                 op->strides[0] == (npy_intp)sizeof(double) &&
@@ -2616,6 +2757,10 @@ tape_execute(Tape *t, PyObject **out_result)
             exec_copy_strided(&t->bufs[op->in_bufs[0]], &t->bufs[op->out_buf]);
             break;
         }
+        case OP_COPY_VIEW: {
+            exec_copy_view(&t->bufs[op->in_bufs[0]], &t->bufs[op->out_buf]);
+            break;
+        }
         case OP_CONST_BYTES: {
             if (op->const_bytes != NULL) {
                 Py_ssize_t n = PyBytes_GET_SIZE(op->const_bytes);
@@ -2688,6 +2833,7 @@ tape_execute(Tape *t, PyObject **out_result)
             break;
         }
         }
+        pc++;
     }
 
     /* Check hardware FP flags against active np.errstate mask. */
@@ -3157,6 +3303,34 @@ py_register_tape(PyObject *self, PyObject *args)
         if ((tmp_kind = PyDict_GetItemString(b, "parent")) != NULL) bs->parent = (int)PyLong_AsLong(tmp_kind);
         if ((tmp_kind = PyDict_GetItemString(b, "offset")) != NULL) bs->offset = PyLong_AsSsize_t(tmp_kind);
         if ((tmp_kind = PyDict_GetItemString(b, "mutated")) != NULL) bs->mutated = PyObject_IsTrue(tmp_kind);
+        bs->dyn_nterms = 0;
+        PyObject *dyn_terms = PyDict_GetItemString(b, "dyn_terms");
+        if (dyn_terms != NULL && dyn_terms != Py_None) {
+            PyObject *terms_seq = PySequence_Fast(dyn_terms, "dyn_terms must be a sequence");
+            if (terms_seq == NULL) goto fail;
+            Py_ssize_t nt = PySequence_Fast_GET_SIZE(terms_seq);
+            if (nt > MAX_DIM_TERMS) {
+                Py_DECREF(terms_seq);
+                goto fail;
+            }
+            for (Py_ssize_t ti = 0; ti < nt; ti++) {
+                PyObject *pair = PySequence_Fast_GET_ITEM(terms_seq, ti);
+                PyObject *slot_obj = PySequence_GetItem(pair, 0);
+                PyObject *coeff_obj = PySequence_GetItem(pair, 1);
+                if (slot_obj == NULL || coeff_obj == NULL) {
+                    Py_XDECREF(slot_obj);
+                    Py_XDECREF(coeff_obj);
+                    Py_DECREF(terms_seq);
+                    goto fail;
+                }
+                bs->dyn_slots[ti] = (int)PyLong_AsLong(slot_obj);
+                bs->dyn_coeffs[ti] = PyLong_AsSsize_t(coeff_obj);
+                Py_DECREF(slot_obj);
+                Py_DECREF(coeff_obj);
+                bs->dyn_nterms = ti + 1;
+            }
+            Py_DECREF(terms_seq);
+        }
         if (bs->kind == BUF_SCRATCH) {
             size_t alloc_sz = ((bs->nbytes + SCRATCH_ALIGN - 1) / SCRATCH_ALIGN) * SCRATCH_ALIGN;
             if (posix_memalign(&bs->scratch_ptr, SCRATCH_ALIGN, alloc_sz) != 0) {
@@ -3288,6 +3462,62 @@ py_register_tape(PyObject *self, PyObject *args)
         }
         if ((tmp = PyDict_GetItemString(o, "strides")) != NULL) {
             if (parse_int_tuple(tmp, op->strides, 6) < 0) goto fail;
+        }
+        op->idx_ndim = 0;
+        PyObject *idx_exprs = PyDict_GetItemString(o, "idx_exprs");
+        if (idx_exprs != NULL && idx_exprs != Py_None) {
+            PyObject *axes = PySequence_Fast(idx_exprs, "idx_exprs must be a sequence");
+            if (axes == NULL) goto fail;
+            Py_ssize_t na = PySequence_Fast_GET_SIZE(axes);
+            if (na > MAX_DIMS) {
+                Py_DECREF(axes);
+                goto fail;
+            }
+            op->idx_ndim = (int)na;
+            for (Py_ssize_t ax = 0; ax < na; ax++) {
+                PyObject *item = PySequence_Fast_GET_ITEM(axes, ax);
+                PyObject *const_obj = PySequence_GetItem(item, 0);
+                PyObject *terms_obj = PySequence_GetItem(item, 1);
+                if (const_obj == NULL || terms_obj == NULL) {
+                    Py_XDECREF(const_obj);
+                    Py_XDECREF(terms_obj);
+                    Py_DECREF(axes);
+                    goto fail;
+                }
+                op->idx_const[ax] = PyLong_AsSsize_t(const_obj);
+                Py_DECREF(const_obj);
+                PyObject *terms = PySequence_Fast(terms_obj, "idx terms must be a sequence");
+                Py_DECREF(terms_obj);
+                if (terms == NULL) {
+                    Py_DECREF(axes);
+                    goto fail;
+                }
+                Py_ssize_t nt = PySequence_Fast_GET_SIZE(terms);
+                if (nt > MAX_DIM_TERMS) {
+                    Py_DECREF(terms);
+                    Py_DECREF(axes);
+                    goto fail;
+                }
+                op->idx_nterms[ax] = (int)nt;
+                for (Py_ssize_t ti = 0; ti < nt; ti++) {
+                    PyObject *pair = PySequence_Fast_GET_ITEM(terms, ti);
+                    PyObject *slot_obj = PySequence_GetItem(pair, 0);
+                    PyObject *coeff_obj = PySequence_GetItem(pair, 1);
+                    if (slot_obj == NULL || coeff_obj == NULL) {
+                        Py_XDECREF(slot_obj);
+                        Py_XDECREF(coeff_obj);
+                        Py_DECREF(terms);
+                        Py_DECREF(axes);
+                        goto fail;
+                    }
+                    op->idx_slots[ax][ti] = (int)PyLong_AsLong(slot_obj);
+                    op->idx_coeffs[ax][ti] = PyLong_AsSsize_t(coeff_obj);
+                    Py_DECREF(slot_obj);
+                    Py_DECREF(coeff_obj);
+                }
+                Py_DECREF(terms);
+            }
+            Py_DECREF(axes);
         }
         if (op->opcode == OP_MATMUL) {
             if (np_matmul_ufunc == NULL || np_matmul_dd_idx < 0) goto fail;
@@ -3621,6 +3851,12 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "OP_CAST_GEN", OP_CAST_GEN) < 0 ||
         PyModule_AddIntConstant(m, "OP_SET_STATIC_IDX_SCALAR", OP_SET_STATIC_IDX_SCALAR) < 0 ||
         PyModule_AddIntConstant(m, "OP_UFUNC_SCALAR_GEN", OP_UFUNC_SCALAR_GEN) < 0 ||
+        PyModule_AddIntConstant(m, "OP_GET_DYN_ELEM", OP_GET_DYN_ELEM) < 0 ||
+        PyModule_AddIntConstant(m, "OP_SET_DYN_ELEM", OP_SET_DYN_ELEM) < 0 ||
+        PyModule_AddIntConstant(m, "OP_SET_DYN_CONST", OP_SET_DYN_CONST) < 0 ||
+        PyModule_AddIntConstant(m, "OP_LOOP_BEGIN", OP_LOOP_BEGIN) < 0 ||
+        PyModule_AddIntConstant(m, "OP_LOOP_END", OP_LOOP_END) < 0 ||
+        PyModule_AddIntConstant(m, "OP_COPY_VIEW", OP_COPY_VIEW) < 0 ||
         PyModule_AddIntConstant(m, "RED_SUM", RED_SUM) < 0 ||
         PyModule_AddIntConstant(m, "RED_MEAN", RED_MEAN) < 0 ||
         PyModule_AddIntConstant(m, "RED_MAX", RED_MAX) < 0 ||

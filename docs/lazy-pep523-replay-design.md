@@ -16,7 +16,7 @@ In both programs, the hot function executes a **fixed straight-line sequence of 
 ## Scope and non-goals
 
 - **Zero friction:** works on plain `import numpy as np` code (or `np = get_lazy()`) with `replay.enable()` — no decorators, no source edits, no annotations.
-- **No bytecode compiler, no runtime JIT, no polyhedral loop lifting:** unlike TorchDynamo [[2]](#ref-2) or Numba, we do **not** parse or rewrite Python bytecodes, do **not** generate machine code at runtime, and do **not** lift scalar `for` loops (like `seidel_2d`). We intercept only at Python function entry and replay straight-line sequences of existing NumPy inner loops, BLAS (`np.matmul` gufunc loop), and AOT fused kernels (`_fused.c`).
+- **No bytecode compiler, no runtime JIT, no general polyhedral loop lifting:** unlike TorchDynamo [[2]](#ref-2) or Numba, we do **not** parse or rewrite Python bytecodes and do **not** generate machine code at runtime. This document describes the straight-line tape and its measured results; the later loop-aware IR ([lazy-loop-design.md](lazy-loop-design.md)) adds counted-loop capture (`for i in range(...)`) around the same tape VM, while unsupported loops still unroll or fall back. We intercept only at Python function entry and replay sequences of existing NumPy inner loops, BLAS (`np.matmul` gufunc loop), and AOT fused kernels (`_fused.c`).
 - **Supported targets:** CPython 3.12, 3.13 and 3.14 GIL builds and NumPy 2.x. On free-threaded builds, other Python versions, and platforms without a C compiler, `replay.enable()` is a clean no-op with zero risk.
 - **Exactness:** bit-identical results, types, warnings, and exceptions to NumPy — or silent, transactional fallback to `_PyEval_EvalFrameDefault`.
 
@@ -263,7 +263,7 @@ The first prototype traced only `float64`/`int64` contiguous buffers and a small
 ### Corpus findings and limits
 
 - `attention` at the small size uses `float32` arrays and now hits replay for its transformer block (`block` is traced with its helpers inlined). At the large size its input exceeds the bare-array threshold and stays lazy before replay sees an `ndarray`, so it remains at 1.00x of `lazy+fuse` with no hits.
-- `make_decision` at the small size reaches replay and records complex128 hits once `MAX_TAPE_OPS` is raised from 4,096 to 65,536: its `for i in range(L)` loop unrolls 8,192 rows into ~49k straight-line ops, compiled once (~0.7 s warm-up) and then replayed 4x faster than `lazy+fuse`. At the large size its input stays lazy and its 81,920-row loop would exceed the unroll budget; the straight-line tape VM still does not lift loops, so that size remains at 1.00x with no hits.
+- `make_decision` at the small size reaches replay and records complex128 hits. In this straight-line increment its `for i in range(L)` loop unrolled 8,192 rows into ~49k ops (~0.7 s warm-up); the loop-aware IR of #542 ([lazy-loop-design.md](lazy-loop-design.md)) now captures the counted loop as 10 ops (~42 ms warm-up), and replay remains ~2.2 ms (~4.25x over `lazy+fuse`). At the large size its input stays lazy and remains at 1.00x with no hits until #535.
 - `MAX_TAPE_ELEMS = 65_536` is unchanged; the small corpus targets fit within it, and all remaining non-hitting small programs stay within run-to-run noise of `lazy+fuse`.
 
 ### Verification results
