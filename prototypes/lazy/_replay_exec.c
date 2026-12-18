@@ -52,6 +52,70 @@ buf_byte_span(const BufSpec *b, const void *data, uintptr_t *lo, uintptr_t *hi)
     *hi = (uintptr_t)((intptr_t)base + max_off + (npy_intp)dtype_itemsize(b->typenum));
 }
 
+static PyObject *
+extract_lazy_array_c(PyObject *arg, const InputSpec *in)
+{
+    if (PyArray_CheckExact(arg)) {
+        return Py_NewRef(arg);
+    }
+    if (in->lazy_array_type == NULL || !PyObject_TypeCheck(arg, (PyTypeObject *)in->lazy_array_type)) {
+        return NULL;
+    }
+    PyObject *held = PyObject_GetAttr(arg, replay_str__held);
+    if (held == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    if (PyArray_CheckExact(held)) {
+        return held;
+    }
+    if (in->lazy_cell_type != NULL && (PyObject *)Py_TYPE(held) == in->lazy_cell_type) {
+        PyObject *node = PyObject_GetAttr(held, replay_str_node);
+        Py_DECREF(held);
+        if (node == NULL) {
+            PyErr_Clear();
+            return NULL;
+        }
+        PyObject *op = PyObject_GetAttr(node, replay_str_operation);
+        if (op == NULL) {
+            PyErr_Clear();
+            Py_DECREF(node);
+            return NULL;
+        }
+        int op_ok = (op == Py_None);
+        Py_DECREF(op);
+        if (!op_ok) {
+            Py_DECREF(node);
+            return NULL;
+        }
+        PyObject *fail = PyObject_GetAttr(node, replay_str_failure);
+        if (fail == NULL) {
+            PyErr_Clear();
+            Py_DECREF(node);
+            return NULL;
+        }
+        int fail_ok = (fail == Py_None);
+        Py_DECREF(fail);
+        if (!fail_ok) {
+            Py_DECREF(node);
+            return NULL;
+        }
+        PyObject *val = PyObject_GetAttr(node, replay_str_value);
+        Py_DECREF(node);
+        if (val == NULL) {
+            PyErr_Clear();
+            return NULL;
+        }
+        if (PyArray_CheckExact(val)) {
+            return val;
+        }
+        Py_DECREF(val);
+        return NULL;
+    }
+    Py_DECREF(held);
+    return NULL;
+}
+
 static void
 tape_release_lazy_refs(Tape *t)
 {
@@ -120,16 +184,15 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
         }
         case IN_LAZY_ARRAY: {
             PyObject *arg = frame_local_get(frame, in->arg_idx);
-            if (arg == NULL || in->extract == NULL) {
+            if (arg == NULL) {
                 return 0;
             }
-            PyObject *arr = PyObject_CallOneArg(in->extract, arg);
+            PyObject *arr = extract_lazy_array_c(arg, in);
             if (arr == NULL) {
-                PyErr_Clear();
                 return 0;
             }
             void *ptr = NULL;
-            if (!PyArray_CheckExact(arr) || !check_ndarray(arr, in, &ptr)) {
+            if (!check_ndarray(arr, in, &ptr)) {
                 Py_DECREF(arr);
                 return 0;
             }

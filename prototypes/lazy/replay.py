@@ -287,7 +287,8 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[
                 "key": None,
                 "dict_fast_idx": None,
                 "cached_arr": None,
-                "extract": _replay_input_array,
+                "lazy_array_type": lazy_array.LazyArray,
+                "lazy_cell_type": lazy_array._Cell,
             })
             wrapped.append(TracedArray(shadow, tracer, bid))
         elif type(arg) is dict and all(isinstance(k, str) and type(v) is np.ndarray for k, v in arg.items()):
@@ -355,6 +356,47 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[
     return wrapped
 
 
+def _collect_helper_codes_and_names(func: types.FunctionType, f_globals: dict[str, Any]) -> set[str] | None:
+    """Verify static purity and collect referenced global names transitively across helpers.
+
+    Args:
+        func: Top-level function being traced.
+        f_globals: Module globals dict of `func`.
+
+    Returns:
+        Set of global/attribute names referenced by `func`, its nested code objects,
+        and any transitively reachable same-module helper functions, or None if
+        any reachable code object fails static purity.
+    """
+    seen_funcs: set[types.CodeType] = set()
+    func_stack = [func.__code__]
+    names: set[str] = set()
+    while func_stack:
+        code = func_stack.pop()
+        if code in seen_funcs:
+            continue
+        seen_funcs.add(code)
+        if not _code_is_pure(code):
+            return None
+        code_stack = [code]
+        seen_inner: set[types.CodeType] = set()
+        while code_stack:
+            inner = code_stack.pop()
+            if inner in seen_inner:
+                continue
+            seen_inner.add(inner)
+            names.update(inner.co_names)
+            for const in inner.co_consts:
+                if isinstance(const, types.CodeType):
+                    code_stack.append(const)
+            for name in inner.co_names:
+                obj = f_globals.get(name)
+                if isinstance(obj, types.FunctionType) and obj.__globals__ is f_globals:
+                    if obj.__code__ not in seen_funcs:
+                        func_stack.append(obj.__code__)
+    return names
+
+
 def _collect_helper_codes(func: types.FunctionType, f_globals: dict[str, Any]) -> bool:
     """Verify static purity of `func` and any same-module Python functions it names.
 
@@ -365,20 +407,7 @@ def _collect_helper_codes(func: types.FunctionType, f_globals: dict[str, Any]) -
     Returns:
         True if `func` and all referenced same-module helpers are statically pure.
     """
-    seen: set[int] = set()
-    stack = [func.__code__]
-    while stack:
-        code = stack.pop()
-        if id(code) in seen:
-            continue
-        seen.add(id(code))
-        if not _code_is_pure(code):
-            return False
-        for name in code.co_names:
-            obj = f_globals.get(name)
-            if isinstance(obj, types.FunctionType) and obj.__globals__ is f_globals:
-                stack.append(obj.__code__)
-    return True
+    return _collect_helper_codes_and_names(func, f_globals) is not None
 
 
 def _trace_and_compile(
@@ -430,7 +459,8 @@ def _trace_and_compile_attempt(
     if func.__closure__ is not None or not isinstance(f_globals, dict) or not isinstance(f_builtins, dict):
         _replay.reject_code(code, True)
         return _replay.TRACE_ABORTED
-    if not _collect_helper_codes(func, f_globals):
+    referenced_names = _collect_helper_codes_and_names(func, f_globals)
+    if referenced_names is None:
         _replay.reject_code(code, True)
         return _replay.TRACE_ABORTED
 
@@ -442,13 +472,6 @@ def _trace_and_compile_attempt(
     try:
         proxy_np = _TracedNumPy(tracer)
         wrapped_args = _wrap_inputs(tracer, args, proxy_np)
-
-        # Wrap NumPy modules and referenced global float64/int64 ndarrays in `f_globals`.
-        referenced_names = set(code.co_names)
-        for name in list(referenced_names):
-            obj = f_globals.get(name)
-            if isinstance(obj, types.FunctionType) and obj.__globals__ is f_globals:
-                referenced_names.update(obj.__code__.co_names)
 
         global_array_names: set[str] = set()
         global_guards: list[tuple[str, Any]] = []
@@ -605,7 +628,7 @@ def _trace_and_compile_attempt(
                 kind = b.kind
                 mutated = bool(b.mutated)
             else:
-                kind = _replay.BUF_INPUT
+                kind = _replay.BUF_UNUSED
                 mutated = False
             buf_specs.append({
                 "kind": kind,

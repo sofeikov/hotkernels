@@ -180,3 +180,49 @@ def test_lazy_leaf_replay_does_not_retain_input_references() -> None:
     finally:
         fuse.disable(keep_pool=True)
         replay.disable()
+
+
+def test_lazy_array_c_extraction_direct_held_and_plain_fallback() -> None:
+    """C `IN_LAZY_ARRAY` extracts direct-held `LazyArray`s and `ndarray`s without leaking refs."""
+    n = 40_000
+    x = np.linspace(0.1, 2.0, n)
+    base_rc = sys.getrefcount(x)
+    lazy_np = get_lazy()
+    fuse.enable(install=False)
+    try:
+        with hotkernels.enabled():
+            leaf = lazy_np.asarray(x)
+            # Construct a direct-ndarray `_held` LazyArray (matching C core's VALUED form).
+            direct_lazy = array.LazyArray.__new__(array.LazyArray)
+            direct_lazy._held = x
+            direct_lazy._steps = ()
+            direct_lazy._seen = None
+            pending = leaf * 1.0
+            out = np.zeros(n)
+            expected = _scaled_loop(x, np.zeros(n))
+
+            replay.clear()
+            replay.enable(warmup=1)
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    _assert_bit_exact_arr = _scaled_loop(leaf, out)
+                    assert _same_bits(_assert_bit_exact_arr, expected)
+                    # Hit via Cell-backed LazyArray, direct-held LazyArray, and plain ndarray.
+                    assert _same_bits(_scaled_loop(leaf, out), expected)
+                    assert _same_bits(_scaled_loop(direct_lazy, out), expected)
+                    assert _same_bits(_scaled_loop(x, out), expected)
+                    st_before_pending = replay.stats()
+                    assert st_before_pending["hits"] >= 3
+                    assert st_before_pending["tapes_compiled"] == 1
+                    # Pending LazyArray must be rejected cleanly without executing tape or crash.
+                    got_pending = _scaled_loop(pending, np.zeros(n))
+                    assert _same_bits(got_pending, expected)
+                del leaf, direct_lazy, pending, _assert_bit_exact_arr, got_pending
+                gc.collect()
+                assert sys.getrefcount(x) == base_rc
+            finally:
+                replay.disable()
+    finally:
+        fuse.disable(keep_pool=True)
+        replay.disable()

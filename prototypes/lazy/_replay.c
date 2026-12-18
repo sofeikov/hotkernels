@@ -28,6 +28,11 @@ PyObject *replay_np_extobj_cvar = NULL;
 PyObject *replay_np_get_extobj_dict = NULL;
 int replay_dict_watcher_id = -1;
 ReplayStats replay_g_stats = {0};
+PyObject *replay_str__held = NULL;
+PyObject *replay_str_node = NULL;
+PyObject *replay_str_operation = NULL;
+PyObject *replay_str_failure = NULL;
+PyObject *replay_str_value = NULL;
 
 #if REPLAY_SUPPORTED
 static _PyFrameEvalFunction prev_eval_frame = NULL;
@@ -393,6 +398,15 @@ PyInit__replay(void)
         PyErr_Clear();
     }
     replay_trace_aborted_sentinel = PyObject_CallNoArgs((PyObject *)&PyBaseObject_Type);
+    replay_str__held = PyUnicode_InternFromString("_held");
+    replay_str_node = PyUnicode_InternFromString("node");
+    replay_str_operation = PyUnicode_InternFromString("operation");
+    replay_str_failure = PyUnicode_InternFromString("failure");
+    replay_str_value = PyUnicode_InternFromString("value");
+    if (replay_str__held == NULL || replay_str_node == NULL || replay_str_operation == NULL ||
+        replay_str_failure == NULL || replay_str_value == NULL) {
+        return NULL;
+    }
 
     PyObject *uc = PyImport_ImportModule("numpy._core._ufunc_config");
     if (uc != NULL) {
@@ -433,6 +447,7 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "BUF_SCRATCH", BUF_SCRATCH) < 0 ||
         PyModule_AddIntConstant(m, "BUF_OUTPUT", BUF_OUTPUT) < 0 ||
         PyModule_AddIntConstant(m, "BUF_VIEW", BUF_VIEW) < 0 ||
+        PyModule_AddIntConstant(m, "BUF_UNUSED", BUF_UNUSED) < 0 ||
         PyModule_AddIntConstant(m, "IN_ARG_ARRAY", IN_ARG_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "IN_DICT_ARRAY", IN_DICT_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "IN_GLOBAL_ARRAY", IN_GLOBAL_ARRAY) < 0 ||

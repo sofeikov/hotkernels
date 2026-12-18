@@ -1968,6 +1968,8 @@ class _TracedNumPy:
         attr = getattr(np, name)
         if isinstance(attr, np.ufunc):
             return attr
+        if isinstance(attr, type) and issubclass(attr, np.generic):
+            return attr
         if attr in (np.dot, np.sum, np.mean, np.max, np.amax, np.min, np.amin, np.var,
                     np.argmin, np.argmax, np.copy, np.zeros, np.zeros_like, np.empty, np.empty_like,
                     np.arange, np.clip, np.tri):

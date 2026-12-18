@@ -131,7 +131,7 @@ class _LoopCaptureFailed(Exception):
 # Cached mapping of AOT fused kernel name -> (capsule, vectors, scalars, reduces).
 _FUSED_CAPSULES: dict[str, tuple[Any, int, int, int]] | None = None
 # Cache of code objects that passed/failed static bytecode purity check.
-_PURITY_CACHE: dict[int, bool] = {}
+_PURITY_CACHE: weakref.WeakKeyDictionary[types.CodeType, bool] = weakref.WeakKeyDictionary()
 
 
 class _TraceAbort(Exception):
@@ -164,8 +164,7 @@ def _code_is_pure(code: types.CodeType) -> bool:
     Returns:
         True if no impure bytecode instruction is present.
     """
-    key = id(code)
-    cached = _PURITY_CACHE.get(key)
+    cached = _PURITY_CACHE.get(code)
     if cached is not None:
         return cached
     ok = True
@@ -183,7 +182,7 @@ def _code_is_pure(code: types.CodeType) -> bool:
         if isinstance(instr.argval, types.CodeType) and not _code_is_pure(instr.argval):
             ok = False
             break
-    _PURITY_CACHE[key] = ok
+    _PURITY_CACHE[code] = ok
     return ok
 
 

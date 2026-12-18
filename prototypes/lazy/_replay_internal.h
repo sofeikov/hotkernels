@@ -191,6 +191,7 @@ enum {
     BUF_SCRATCH = 1,
     BUF_OUTPUT = 2,
     BUF_VIEW = 3,
+    BUF_UNUSED = 4,
 };
 
 typedef struct {
@@ -267,7 +268,7 @@ scalar_to_bytes(const ScalarVal *src, int typenum, void *dst)
 }
 
 typedef struct {
-    int kind;              /* BUF_INPUT / BUF_SCRATCH / BUF_OUTPUT / BUF_VIEW */
+    int kind;              /* BUF_INPUT / BUF_SCRATCH / BUF_OUTPUT / BUF_VIEW / BUF_UNUSED */
     int typenum;           /* NumPy type number */
     int ndim;
     npy_intp dims[MAX_DIMS];
@@ -296,7 +297,7 @@ enum {
     IN_DICT_FAST = 6,      /* watched dict header for arg_idx */
     IN_MODULE = 7,         /* argument is the exact NumPy/LazyNumPy namespace object */
     IN_NP_FLOAT64 = 8,     /* np.float64 scalar argument (strong scalar, exact bits) */
-    IN_LAZY_ARRAY = 9,     /* LazyArray leaf or ndarray extracted by Python callback */
+    IN_LAZY_ARRAY = 9,     /* LazyArray leaf or ndarray extracted directly in C */
 };
 
 typedef struct {
@@ -324,8 +325,9 @@ typedef struct {
     uint64_t expected_float_bits;
     /* For IN_MODULE: strong ref to the exact module object passed at trace time. */
     PyObject *expected_module;
-    /* For IN_LAZY_ARRAY: callback extracting the concrete ndarray, and a strong ref to the last one. */
-    PyObject *extract;
+    /* For IN_LAZY_ARRAY: cached LazyArray/_Cell type objects and strong ref to last extracted array. */
+    PyObject *lazy_array_type;
+    PyObject *lazy_cell_type;
     PyObject *cached_owned;
 } InputSpec;
 
@@ -586,6 +588,11 @@ extern PyObject *replay_np_extobj_cvar;
 extern PyObject *replay_np_get_extobj_dict;
 extern int replay_dict_watcher_id;
 extern ReplayStats replay_g_stats;
+extern PyObject *replay_str__held;
+extern PyObject *replay_str_node;
+extern PyObject *replay_str_operation;
+extern PyObject *replay_str_failure;
+extern PyObject *replay_str_value;
 
 /* ------------------------------------------------------------------------- */
 /* CPython 3.12-3.14 PEP 523 frame shim                                      */
