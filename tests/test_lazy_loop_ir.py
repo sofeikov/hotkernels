@@ -304,3 +304,115 @@ def test_overlapping_view_copy_falls_back_exact() -> None:
             _assert_same(shift_1d(np.arange(8, dtype=np.float64)), ref_1d, "1d")
     finally:
         replay.disable()
+
+
+def test_multislot_traced_int_arithmetic() -> None:
+    """Affine multi-slot `_TracedInt` expressions (`i + j`, `i - j`, cancellation, bounds) replay cleanly."""
+    def sum_idx(a: np.ndarray, out: np.ndarray) -> np.ndarray:
+        for i in range(out.shape[0]):
+            for j in range(out.shape[1]):
+                out[i, j] = a[i + j] + a[i + j + 1]
+        return out
+
+    def diff_idx(a: np.ndarray, out: np.ndarray) -> np.ndarray:
+        for i in range(4, 8):
+            for j in range(4):
+                out[i - 4, j] = a[i - j] + a[i - i]
+        return out
+
+    def oob_sum_idx(a: np.ndarray) -> float:
+        total = 0.0
+        for i in range(3):
+            for j in range(3):
+                if i + j < a.shape[0]:
+                    total = total + a[i + j]
+        return float(total)
+
+    def too_many_terms(a: np.ndarray) -> float:
+        total = 0.0
+        for i0 in range(2):
+            for i1 in range(2):
+                for i2 in range(2):
+                    for i3 in range(2):
+                        for i4 in range(2):
+                            total = total + a[i0 + i1 + i2 + i3 + i4]
+        return float(total)
+
+    vec = np.arange(16, dtype=np.float64) * 1.25 + 0.5
+    for fn, out_shape in ((sum_idx, (4, 5)), (diff_idx, (4, 4))):
+        ref = fn(vec, np.zeros(out_shape, dtype=np.float64))
+        replay.clear()
+        replay.enable(warmup=1)
+        try:
+            for call_idx in range(4):
+                got = fn(vec, np.zeros(out_shape, dtype=np.float64))
+                _assert_same(got, ref, f"{fn.__name__} call {call_idx}")
+            st = replay.stats()
+            assert st["tapes_compiled"] == 1
+            assert st["hits"] >= 2
+            assert replay.loop_classes(fn.__code__)
+        finally:
+            replay.disable()
+
+    small_vec = np.arange(4, dtype=np.float64)
+    for fn, arg in ((oob_sum_idx, small_vec), (too_many_terms, vec)):
+        ref = fn(arg)
+        replay.clear()
+        replay.enable(warmup=1)
+        try:
+            for call_idx in range(4):
+                _assert_same(fn(arg), ref, f"{fn.__name__} call {call_idx}")
+        finally:
+            replay.disable()
+
+
+def test_nested_peeled_loops_capture_and_replay() -> None:
+    """Nested scalar-carried (peeled) loops validate, capture, and replay bit-exactly."""
+    def row_sums(x: np.ndarray, out: np.ndarray) -> np.ndarray:
+        for i in range(x.shape[0]):
+            acc = 0.0
+            for j in range(x.shape[1]):
+                acc = acc + x[i, j]
+            out[i] = acc
+        return out
+
+    def doubly_peeled(x: np.ndarray) -> float:
+        acc = 0.0
+        for i in range(x.shape[0]):
+            for j in range(x.shape[1]):
+                acc = acc + x[i, j]
+        return float(acc)
+
+    def offset_inner(x: np.ndarray, out: np.ndarray) -> np.ndarray:
+        for i in range(x.shape[0]):
+            acc = 1.0
+            for j in range(1, x.shape[1]):
+                acc = acc + x[i, j - 1]
+            out[i] = acc
+        return out
+
+    rng = np.random.default_rng(77)
+    for cols in (2, 5):
+        mat = rng.standard_normal((4, cols))
+        ref_rows = row_sums(mat, np.zeros(4, dtype=np.float64))
+        ref_dbl = doubly_peeled(mat)
+        ref_off = offset_inner(mat, np.zeros(4, dtype=np.float64))
+
+        for fn, args, ref in (
+            (row_sums, (mat, np.zeros(4, dtype=np.float64)), ref_rows),
+            (doubly_peeled, (mat,), ref_dbl),
+            (offset_inner, (mat, np.zeros(4, dtype=np.float64)), ref_off),
+        ):
+            replay.clear()
+            replay.enable(warmup=1)
+            try:
+                for call_idx in range(4):
+                    call_args = tuple(a.copy() if isinstance(a, np.ndarray) else a for a in args)
+                    got = fn(*call_args)
+                    _assert_same(got, ref, f"{fn.__name__} cols={cols} call={call_idx}")
+                st = replay.stats()
+                assert st["tapes_compiled"] == 1
+                assert st["hits"] >= 2
+                assert replay.loop_classes(fn.__code__), f"{fn.__name__} did not capture loops"
+            finally:
+                replay.disable()

@@ -225,6 +225,14 @@ def _rewrite_scalar_ids(ops: list[dict[str, Any]], mapping: dict[int, int]) -> N
     for op in ops:
         if "_loop_role" in op:
             continue
+        if "_peeled_scalar_map" in op:
+            op["_peeled_scalar_map"] = {
+                k: mapping.get(v, v) for k, v in op["_peeled_scalar_map"].items()
+            }
+        if "_peeled_carried" in op:
+            op["_peeled_carried"] = {
+                name: mapping.get(sid, sid) for name, sid in op["_peeled_carried"].items()
+            }
         for key in ("in_scalar0", "in_scalar1"):
             if key in op and op[key] in mapping:
                 op[key] = mapping[op[key]]
@@ -505,6 +513,8 @@ class _ValidationState:
     dyn_cursor: int = 0
     # Nested loop span map: begin op index -> (index after END, child template).
     spans: dict[int, tuple[int, _LoopTemplate]] = field(default_factory=dict)
+    # Temporary scalar slot remap active while validating a nested peeled loop's prologue.
+    scalar_alias: dict[int, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Index nested loop markers in the template ops."""
@@ -562,6 +572,12 @@ class _LoopFrame:
     locals_before: dict[str, Any] | None = None
     # Carried scalar locals to re-wrap at loop exit: local name -> canonical scalar slot.
     carried_scalars: dict[str, int] = field(default_factory=dict)
+    # True while validating iteration 0 (the peeled prologue) of a nested peeled loop.
+    peel_phase: bool = False
+    # Carried scalar remap applied during `finish_peel_record`, saved for nested validation.
+    peel_scalar_map: dict[int, int] = field(default_factory=dict)
+    # Parent validation's `scalar_alias` saved before entering a nested peeled prologue.
+    saved_scalar_alias: dict[int, int] = field(default_factory=dict)
 
 
 
@@ -652,6 +668,28 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
     ):
         reads.append(written)
     return reads, written
+
+
+def _op_writes(op: dict[str, Any]) -> list[int]:
+    """Return all buffer IDs written by a tape instruction.
+
+    Args:
+        op: Tape instruction dictionary.
+
+    Returns:
+        List of destination buffer IDs (including `FLAP_STORE` targets).
+    """
+    if op["opcode"] == _replay.OP_FUSED_SCALAR_LOOP:
+        writes: list[int] = []
+        flap = op.get("flap", {})
+        for step in flap.get("steps", ()):
+            if int(step.get("kind", -1)) == _replay.FLAP_STORE:
+                bid = step.get("buf")
+                if isinstance(bid, int) and bid >= 0:
+                    writes.append(bid)
+        return writes
+    _reads, written = _op_reads_writes(op)
+    return [written] if written is not None else []
 
 
 def _finalize_loop_ops(ops: list[dict[str, Any]]) -> None:

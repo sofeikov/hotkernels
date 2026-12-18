@@ -494,3 +494,82 @@ def test_fused_scalar_loop_with_f32_invariant_scalar() -> None:
         loop_transforms.FUSED_SCALAR_LOOP
     ]
     assert _same_bits(got, expected)
+
+
+def test_loop_bearing_tape_runs_optimizer_passes() -> None:
+    """Loop-bearing functions still receive CSE, AOT fusion, and loop-aware jump finalization."""
+    def loop_plus_straight(x: np.ndarray, v: np.ndarray, out: np.ndarray) -> tuple[np.ndarray, float]:
+        e0 = np.exp(v)
+        e1 = np.exp(v)
+        sq = np.square(e0 + e1)
+        s = float(sq.sum())
+        for i in range(x.shape[0]):
+            out[i] = x[i] * 2.0 + s
+        return out, s
+
+    x = np.linspace(0.1, 1.0, 16)
+    v = np.linspace(-0.5, 0.5, 8)
+    expected = loop_plus_straight(x, v, np.zeros_like(x))
+    got = _trace_and_run(loop_plus_straight, x, v, np.zeros_like(x))
+    assert _same_bits(got, expected)
+    assert replay.loop_classes(loop_plus_straight.__code__) == ["independent"]
+
+
+def test_loop_aware_optimize_tape_preserves_carried_scratch_and_remaps_flap() -> None:
+    """`_optimize_tape` keeps cross-loop scratch live and remaps `OP_FUSED_SCALAR_LOOP` buffers."""
+    from prototypes.lazy import replay_ir, replay_opt
+
+    c = replay._replay
+    bufs = [
+        replay_ir._BufInfo(kind=c.BUF_INPUT, typenum=c.NPY_DOUBLE, shape=(8,), strides=(8,), contiguous=True),
+        replay_ir._BufInfo(kind=c.BUF_SCRATCH, typenum=c.NPY_DOUBLE, shape=(8,), strides=(8,), contiguous=True),
+        replay_ir._BufInfo(kind=c.BUF_SCRATCH, typenum=c.NPY_DOUBLE, shape=(8,), strides=(8,), contiguous=True),
+        replay_ir._BufInfo(kind=c.BUF_SCRATCH, typenum=c.NPY_DOUBLE, shape=(8,), strides=(8,), contiguous=True),
+        replay_ir._BufInfo(kind=c.BUF_OUTPUT, typenum=c.NPY_DOUBLE, shape=(8,), strides=(8,), contiguous=True),
+    ]
+    ops = [
+        # Duplicate unary CSE before loop (buf 2 eliminated in favor of buf 1).
+        {"opcode": c.OP_UFUNC_UNARY, "ufunc": np.exp, "in_bufs": (0,), "out": 1, "n": 8},
+        {"opcode": c.OP_UFUNC_UNARY, "ufunc": np.exp, "in_bufs": (0,), "out": 2, "n": 8},
+        # Loop reads buf 1 and overwrites buf 3 inside the loop.
+        {"opcode": c.OP_LOOP_BEGIN, "dyn_idx": 0, "m": 0, "n": 4, "k": 0, "loop_id": 1, "_loop_role": "begin"},
+        {"opcode": c.OP_UFUNC_UNARY, "ufunc": np.negative, "in_bufs": (1,), "out": 3, "n": 8},
+        {"opcode": c.OP_LOOP_END, "dyn_idx": 0, "m": 0, "n": 4, "k": 0, "loop_id": 1, "_loop_role": "end"},
+        # Read buf 1 after the loop so buf 1 stays live across the whole loop (buf 3 must NOT reuse buf 1!).
+        {"opcode": c.OP_UFUNC_BINARY, "ufunc": np.add, "subop": c.BCAST_CONTIG, "in_bufs": (1, 3), "out": 4, "n": 8},
+    ]
+    opt = replay_opt._optimize_tape(ops, bufs, {4})
+    replay_ir._finalize_loop_ops(opt)
+    # CSE removed one pre-loop op, so loop markers shifted from (2, 4) to (1, 3).
+    assert opt[1]["opcode"] == c.OP_LOOP_BEGIN and opt[1]["k"] == 3
+    assert opt[3]["opcode"] == c.OP_LOOP_END and opt[3]["k"] == 1
+    # Inside the loop, negative(buf 1) must NOT overwrite buf 1 because buf 1 is live across the loop.
+    assert opt[2]["in_bufs"] == (1,)
+    assert opt[2]["out"] == 3
+
+    # Verify OP_FUSED_SCALAR_LOOP invalidates CSE on its FLAP_STORE buffer and remaps scratch slots.
+    bufs2 = [
+        replay_ir._BufInfo(kind=c.BUF_INPUT, typenum=c.NPY_DOUBLE, shape=(8,), strides=(8,), contiguous=True),
+        replay_ir._BufInfo(kind=c.BUF_SCRATCH, typenum=c.NPY_DOUBLE, shape=(8,), strides=(8,), contiguous=True),
+        replay_ir._BufInfo(kind=c.BUF_SCRATCH, typenum=c.NPY_DOUBLE, shape=(8,), strides=(8,), contiguous=True),
+        replay_ir._BufInfo(kind=c.BUF_SCRATCH, typenum=c.NPY_DOUBLE, shape=(8,), strides=(8,), contiguous=True),
+        replay_ir._BufInfo(kind=c.BUF_OUTPUT, typenum=c.NPY_DOUBLE, shape=(8,), strides=(8,), contiguous=True),
+    ]
+    ops2 = [
+        {"opcode": c.OP_UFUNC_UNARY, "ufunc": np.exp, "in_bufs": (0,), "out": 1, "n": 8},
+        {"opcode": c.OP_UFUNC_UNARY, "ufunc": np.negative, "in_bufs": (1,), "out": 2, "n": 8},
+        # buf 1 is dead after op 1; op 2 uses buf 3 which can reuse slot 1!
+        {"opcode": c.OP_FUSED_SCALAR_LOOP, "flap": {
+            "target_dyn": 0, "start": 0, "count": 4, "reg_slots": (),
+            "steps": [
+                {"kind": c.FLAP_LOAD, "dst": 0, "buf": 2, "base": 0, "step": 8},
+                {"kind": c.FLAP_STORE, "src0": 0, "buf": 3, "base": 0, "step": 8},
+            ],
+        }},
+        {"opcode": c.OP_UFUNC_UNARY, "ufunc": np.exp, "in_bufs": (0,), "out": 4, "n": 8},
+    ]
+    opt2 = replay_opt._optimize_tape(ops2, bufs2, {4})
+    flap_steps = opt2[2]["flap"]["steps"]
+    assert flap_steps[0]["buf"] == 2
+    assert flap_steps[1]["buf"] == 1
+    assert opt2[3]["opcode"] == c.OP_UFUNC_UNARY and opt2[3]["out"] == 4

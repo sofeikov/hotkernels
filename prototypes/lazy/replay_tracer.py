@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 
 from .replay_ir import (
+    MAX_DIM_TERMS,
     MAX_TAPE_BASE_ELEMS,
     MAX_TAPE_ELEMS,
     MAX_TAPE_OPS,
@@ -227,6 +228,7 @@ class _Tracer:
             elif isinstance(b, TracedArray) and isinstance(a, TracedArray) and b._buf_id != a._buf_id:
                 raise _LoopCaptureFailed("carried array rebinding unsupported")
         _rewrite_scalar_ids(self.ops[frame.prologue_start:], mapping)
+        frame.peel_scalar_map = dict(mapping)
         frame.start += 1
         frame.count -= 1
 
@@ -289,6 +291,31 @@ class _Tracer:
         if idx >= len(template.ops):
             raise _LoopCaptureFailed("nested loop missing from parent template")
         marker = template.ops[idx]
+        if marker.get("opcode") == _replay.OP_SET_DYN_CONST and "_peeled_loop_id" in marker:
+            if (marker.get("_peeled_start") != start
+                    or marker.get("_peeled_count") != count
+                    or marker.get("m") != start):
+                raise _LoopCaptureFailed("nested peeled loop bounds changed between iterations")
+            val.op_cursor += 1
+            val.dyn_cursor += 1
+            prev_alias = dict(val.scalar_alias)
+            peel_map = marker.get("_peeled_scalar_map", {})
+            val.scalar_alias = {**prev_alias, **peel_map}
+            frame = _LoopFrame(
+                dyn_idx=int(marker["dyn_idx"]),
+                start=start,
+                count=count,
+                mode="validate",
+                nested=True,
+                peeled=True,
+                peel_phase=True,
+                validation=val,
+                loop_id=int(marker["_peeled_loop_id"]),
+                carried_scalars=dict(marker.get("_peeled_carried", {})),
+                saved_scalar_alias=prev_alias,
+            )
+            self.loop_frames.append(frame)
+            return frame
         if marker.get("_loop_role") != "begin":
             raise _LoopCaptureFailed("nested loop marker missing")
         if marker.get("n") != count or marker.get("m") != start:
@@ -314,6 +341,43 @@ class _Tracer:
         self.loop_frames.append(frame)
         return frame
 
+    def advance_nested_peel_validation(self, frame: _LoopFrame) -> None:
+        """Transition a nested peeled loop from prologue validation to steady-state body validation.
+
+        Args:
+            frame: Active nested loop frame in `peel_phase`.
+        """
+        if len(self.loop_frames) < 2 or self.loop_frames[-1] is not frame or not frame.peel_phase:
+            raise _LoopCaptureFailed("nested peel validation state mismatch")
+        parent = self.loop_frames[-2]
+        pval = parent.validation
+        template = parent.template
+        if pval is None or template is None:
+            raise _LoopCaptureFailed("parent validation state missing")
+        pval.scalar_alias = dict(frame.saved_scalar_alias)
+        idx = pval.op_cursor
+        if idx >= len(template.ops):
+            raise _LoopCaptureFailed("nested peeled body missing from parent template")
+        marker = template.ops[idx]
+        if (marker.get("_loop_role") != "begin"
+                or int(marker.get("loop_id", -1)) != frame.loop_id
+                or int(marker.get("m", -1)) != frame.start + 1
+                or int(marker.get("n", -1)) != frame.count - 1):
+            raise _LoopCaptureFailed("nested peeled loop header mismatch")
+        span = pval.spans.get(idx)
+        if span is None:
+            raise _LoopCaptureFailed("nested peeled loop span missing")
+        after_end, child = span
+        pval.op_cursor = after_end
+        pval.buf_cursor += len(child.buf_ids)
+        pval.scalar_cursor += len(child.scalar_ids)
+        pval.dyn_cursor += len(child.dyn_ids)
+        frame.peel_phase = False
+        frame.start += 1
+        frame.count -= 1
+        frame.template = child
+        frame.validation = _ValidationState(child)
+
     def close_loop_frame(self, frame: _LoopFrame, wrap_loop: bool = True) -> None:
         """Pop a finished loop frame and optionally wrap its body ops in loop markers.
 
@@ -334,6 +398,13 @@ class _Tracer:
         frame.frame_obj = None
         if not wrap_loop or frame.template is None:
             return
+        if frame.peeled:
+            prologue_op = self.ops[frame.prologue_start]
+            prologue_op["_peeled_loop_id"] = frame.loop_id
+            prologue_op["_peeled_start"] = int(frame.start - 1)
+            prologue_op["_peeled_count"] = int(frame.count + 1)
+            prologue_op["_peeled_scalar_map"] = dict(frame.peel_scalar_map)
+            prologue_op["_peeled_carried"] = dict(frame.carried_scalars)
         begin = {
             "opcode": _replay.OP_LOOP_BEGIN,
             "dyn_idx": int(frame.dyn_idx),
@@ -504,6 +575,8 @@ class _Tracer:
             if val.scalar_cursor >= len(val.template.scalar_ids):
                 raise _LoopCaptureFailed("extra scalar slot in loop iteration")
             sid = val.template.scalar_ids[val.scalar_cursor]
+            if val.scalar_alias:
+                sid = val.scalar_alias.get(sid, sid)
             val.scalar_cursor += 1
             return sid
         sid = self.n_scalars
@@ -659,11 +732,22 @@ class _TracedInt(int):
         return NotImplemented
 
     def __add__(self, other: Any) -> Any:
-        """Add an integer constant to the affine index expression."""
+        """Add an integer constant or another traced affine index expression."""
         if isinstance(other, _TracedInt):
             if self._tracer.current_mode() == "plain":
                 return self._concrete() + other._concrete()
-            self._capture_fail("sum of two dynamic loop indices unsupported")
+            if self._tracer is not other._tracer:
+                self._capture_fail("mismatched tracers in dynamic index sum")
+            res = _TracedInt(
+                self._concrete() + other._concrete(),
+                self._tracer,
+                np_scalar=False,
+                const=self._const + other._const,
+                terms=self._terms + other._terms,
+            )
+            if len(res._terms) > MAX_DIM_TERMS:
+                self._capture_fail("dynamic index exceeds MAX_DIM_TERMS")
+            return res
         if isinstance(other, int) and not isinstance(other, bool):
             plain = self._plain_or_raise()
             if plain is not None:
@@ -680,11 +764,23 @@ class _TracedInt(int):
         return self.__add__(other)
 
     def __sub__(self, other: Any) -> Any:
-        """Subtract an integer constant from the affine index expression."""
+        """Subtract an integer constant or another traced affine index expression."""
         if isinstance(other, _TracedInt):
             if self._tracer.current_mode() == "plain":
                 return self._concrete() - other._concrete()
-            self._capture_fail("difference of two dynamic loop indices unsupported")
+            if self._tracer is not other._tracer:
+                self._capture_fail("mismatched tracers in dynamic index difference")
+            neg_terms = tuple((slot, -coeff) for slot, coeff in other._terms)
+            res = _TracedInt(
+                self._concrete() - other._concrete(),
+                self._tracer,
+                np_scalar=False,
+                const=self._const - other._const,
+                terms=self._terms + neg_terms,
+            )
+            if len(res._terms) > MAX_DIM_TERMS:
+                self._capture_fail("dynamic index exceeds MAX_DIM_TERMS")
+            return res
         if isinstance(other, int) and not isinstance(other, bool):
             plain = self._plain_or_raise()
             if plain is not None:
@@ -989,6 +1085,12 @@ class _TracedRangeIter:
                 self._tracer.finish_record_step(frame)
             self._tracer.close_loop_frame(frame, wrap_loop=not frame.nested)
         elif frame.mode == "validate":
+            if frame.peel_phase:
+                if len(self._tracer.loop_frames) >= 2:
+                    parent = self._tracer.loop_frames[-2]
+                    if parent.validation is not None:
+                        parent.validation.scalar_alias = dict(frame.saved_scalar_alias)
+                raise _LoopCaptureFailed("nested peeled loop ended during prologue")
             self._tracer.finish_validation_step(frame)
             self._tracer.close_loop_frame(frame, wrap_loop=not frame.nested)
         else:
@@ -1012,10 +1114,11 @@ class _TracedRangeIter:
             else:
                 raise _LoopCaptureFailed("loop started in unexpected mode")
             self._frame = frame
-            if frame.mode == "record":
+            if frame.mode == "record" or frame.carried_scalars:
                 try:
                     frame.frame_obj = sys._getframe(1)
-                    frame.locals_before = dict(frame.frame_obj.f_locals)
+                    if frame.mode == "record":
+                        frame.locals_before = dict(frame.frame_obj.f_locals)
                 except ValueError:
                     frame.frame_obj = None
             self._index = 1
@@ -1035,8 +1138,11 @@ class _TracedRangeIter:
                 self._index = 2
                 return _TracedInt(self._start + 1, tracer, frame.dyn_idx)
             if frame.mode == "validate":
-                tracer.finish_validation_step(frame)
-                tracer.reset_validation_step(frame)
+                if frame.peel_phase:
+                    tracer.advance_nested_peel_validation(frame)
+                else:
+                    tracer.finish_validation_step(frame)
+                    tracer.reset_validation_step(frame)
                 self._index = 2
                 return _TracedInt(self._start + 1, tracer, frame.dyn_idx)
             raise _LoopCaptureFailed("unexpected loop mode at second iteration")

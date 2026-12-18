@@ -603,8 +603,8 @@ def _trace_and_compile_attempt(
             _LOOP_CLASSES.pop(code, None)
             _LOOP_CLASSIFICATIONS.pop(code, None)
             _LOOP_TRANSFORMS.pop(code, None)
-        _finalize_loop_ops(tracer.ops)
-        opt_ops = list(tracer.ops) if has_loops else _optimize_tape(tracer.ops, tracer.bufs, output_bufs)
+        opt_ops = _optimize_tape(tracer.ops, tracer.bufs, output_bufs)
+        _finalize_loop_ops(opt_ops)
 
         # Mark unused scratch buffers so C does not allocate memory for dead/reused slots.
         used_bufs: set[int] = set(output_bufs) | tracer.input_buf_ids
