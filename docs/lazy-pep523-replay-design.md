@@ -600,6 +600,46 @@ The tracer aborts to plain NumPy (preserving exact results, dtypes, warnings, an
 6. Non-standard dtypes outside the 14 replay dtypes, conflicting `ddof=` and `correction=` kwargs on `var`, or `where` masks with non-bool dtype.
 7. Any watched floating-point exception flag via the existing transactional rollback path.
 
+### What changed in the building (issue 539)
+
+1. **`out=` accumulation order for `mean` and `var`:** `numpy._core._methods._mean` and `_var` reduce into `out` first (converting to `out`'s dtype) and then divide `out` in place. Reducing in `float64` and casting afterward differed by 1 ULP on `np.mean(f64, out=f32)`. `_mean_gen` and `_var_gen` now reduce into `out_ta` first when `out` is provided.
+2. **F-contiguous `var` order:** NumPy computes `arr - arrmean` preserving F-order (`KEEPORDER`). `_var_gen` transposes F-contiguous rank >= 2 inputs (along with `axis`, `where`, `mean`, and `out`) to C-order views, computes `var`, and copies multi-dimensional results back to C-order via `OP_COPY_STRIDED`.
+3. **0-D complex `.real` and `.imag` views:** `np.subtract` on two 0-D `complex128` arrays produces a `np.complex128` scalar (`np.generic`). `TracedArray.real` and `.imag` now construct 0-D `BUF_VIEW` offsets directly over complex scalars so 0-D `np.var` replays without aborting.
+4. **Inner-contiguous guard on `OP_REDUCE_LAST`:** `_can_use_legacy_reduce_last` now checks `strides[-1] == dtype.itemsize` for last-axis reductions so F-contiguous inputs route to `OP_REDUCE_GEN` and match NumPy's `KEEPORDER` accumulation order bit-for-bit.
+5. **Typed fast loops in `OP_REDUCE_GEN`:** Contiguous integer/bool `RED_SUM` (`bool`/`int32`/`uint32`/`int64`/`uint64` -> `int64`/`uint64`) and contiguous cast chunks (`bool`/`int32`/`int64`/`float32` -> `float64`, `float64` -> `float32`) use direct typed loops plus a 128-element stack cast buffer, turning `bool+int64 sum/mean/var` from `0.43x` (`102.76 us`) into `2.21x` (`19.93 us`) on ARM64.
+
+### Verification and native measurements (issue 539)
+
+`tests/test_lazy_replay_reductions.py` (490 cases across Python and C core modes) passes alongside the full replay and loop test suite (**842 passed, 0 failed**) on both macOS ARM64 (CPython 3.14.6) and Linux x86-64 (CPython 3.14.10).
+
+**Typed reduction microbenchmarks (`OPENBLAS_NUM_THREADS=1`, quickest of 5 rounds, bit-exact):**
+
+| Workload | ARM64 NumPy µs | ARM64 replay µs | ARM64 speedup | x86-64 NumPy µs | x86-64 replay µs | x86-64 speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `c128` 3D `sum(0,2)+mean+var` | 37.23 | **33.54** | **1.11x** | 30.35 | **21.97** | **1.38x** |
+| `bool+int64` `sum/mean/var` | 43.98 | **19.93** | **2.21x** | 30.38 | **16.15** | **1.88x** |
+| `f64` `axis=0` `sum+mean+var(ddof=1)` | 24.19 | **13.26** | **1.82x** | 20.42 | **8.25** | **2.47x** |
+| `dlfs` `argmax(1)+sum(pred==t)` | 3.51 | **1.80** | **1.95x** | 2.44 | **1.46** | **1.68x** |
+| `f64` `where` `sum+mean` | 66.50 | **49.12** | **1.35x** | 61.34 | **27.32** | **2.25x** |
+| `f64` `sum(axis=1, out=o)` | 3.70 | **3.11** | **1.19x** | 3.19 | **1.96** | **1.63x** |
+
+**Native `replay_time --size small --runs 5` regression check (bit-exact, `OPENBLAS_NUM_THREADS=1`, x86-64 with `taskset -c 0`):**
+
+| Program | ARM64 NumPy ms | ARM64 replay ms | ARM64 vs `lazy+fuse` | x86-64 NumPy ms | x86-64 replay ms | x86-64 vs `lazy+fuse` | Hits |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `attention` | 1.29 | **0.61** | **1.96x** | 1.25 | **0.64** | **1.96x** | 50 |
+| `perceptron` | 4.55 | **2.65** | **1.36x** | 6.73 | **5.24** | **1.17x** | 110 |
+| `char_rnn` | 6.55 | **4.34** | **1.37x** | 4.86 | **3.38** | **1.30x** | 15 |
+| `veros_eos` | 6.64 | **6.12** | **1.00x** | 18.70 | **6.94** | **0.99x** | 0 |
+| `make_decision` | 13.39 | **1.69** | **4.70x** | 11.33 | **1.07** | **6.51x** | 5 |
+| `seidel_2d` | 2.24 | **0.18** | **12.15x** | 1.80 | **0.15** | **10.62x** | 5 |
+| `wdist` | 0.69 | **0.08** | **6.49x** | 0.57 | **0.07** | **5.91x** | 5 |
+
+**Cold-path rejected-call overhead (`noop` over 500,000 calls, quickest of 5 rounds):**
+
+- **ARM64:** disabled `38.72 ns`, enabled `62.80 ns` (`+24.08 ns`).
+- **x86-64 (`taskset -c 0`):** disabled `23.67 ns`, enabled `40.13 ns` (`+16.46 ns`).
+
 ## Recommendation and next steps
 
 The prototype demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on Apple M1 Pro (CPython 3.12), and **1.30x–1.35x** over `install()` (**1.49x–1.60x** over NumPy) on Linux x86-64 (CPython 3.13), on both `perceptron` and `char_rnn`, 100% bit-exact. The frame-access code is isolated behind the per-version shim in section 2, which covers CPython 3.12, 3.13 and 3.14 GIL builds.
