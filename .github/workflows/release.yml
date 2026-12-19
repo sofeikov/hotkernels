@@ -203,14 +203,16 @@ jobs:
       DELIVERY_JOBS: 3
     strategy:
       fail-fast: false
-      # On a pull request, shard `delivery check` across the oldest and newest
-      # Python on macOS (3.11 and 3.14) and let `ci.yml` `delivery` run the
-      # full `numpy-tests` suite on macOS (while `build` smoke-tests all four
-      # macOS wheels and `test-linux` runs the full suite on all four Python
-      # versions). Tags and rehearsals run unsharded `delivery check` and
-      # `numpy-tests` on all four Python versions on both platforms.
+      # On a pull request, shard `delivery check` unevenly across the oldest
+      # and newest Python on macOS (2/5 on slower 3.11 and 3/5 on faster 3.14,
+      # which also runs `installation_checks()` as the last slice) and let
+      # `ci.yml` `numpy-tests` run the full suite on macOS (while `build`
+      # smoke-tests all four macOS wheels and `test-linux` runs the full suite
+      # on all four Python versions). Tags and rehearsals run unsharded
+      # `delivery check` and `numpy-tests` on all four Python versions on both
+      # platforms.
       matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"python":"3.11","tag":"cp311","shard":"1/2"},{"python":"3.14","tag":"cp314","shard":"2/2"}]' || '[{"python":"3.11","tag":"cp311","shard":""},{"python":"3.12","tag":"cp312","shard":""},{"python":"3.13","tag":"cp313","shard":""},{"python":"3.14","tag":"cp314","shard":""}]') }}
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"python":"3.11","tag":"cp311","shard":"1-2/5"},{"python":"3.14","tag":"cp314","shard":"3-5/5"}]' || '[{"python":"3.11","tag":"cp311","shard":""},{"python":"3.12","tag":"cp312","shard":""},{"python":"3.13","tag":"cp313","shard":""},{"python":"3.14","tag":"cp314","shard":""}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -241,7 +243,7 @@ jobs:
             uv run --no-sync delivery check --jobs "$DELIVERY_JOBS"
           fi
           # NumPy's own test suite, both ways, against each wheel on tags and
-          # rehearsals. On pull requests, ci.yml `delivery` runs it on macOS
+          # rehearsals. On pull requests, ci.yml `numpy-tests` runs it on macOS
           # and `test-linux` runs it on all four Linux wheels.
           if [ "$EVENT_NAME" != pull_request ]; then
             uv run --no-sync delivery numpy-tests

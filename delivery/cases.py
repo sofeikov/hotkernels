@@ -23,6 +23,7 @@ import operator
 import platform
 import tempfile
 import warnings
+import weakref
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -195,11 +196,26 @@ class _Subclass(np.ndarray):
 _MEMMAP_DIR = tempfile.TemporaryDirectory(prefix="delivery-memmap-")
 atexit.register(_MEMMAP_DIR.cleanup)
 _memmap_counter = itertools.count()
+# Idle backing files `(path, size_bytes)` returned once their memmap (and all
+# views holding a reference to it) are garbage-collected.
+_memmap_pool: list[tuple[Path, int]] = []
+
+
+def _release_memmap(path: Path, size: int) -> None:
+    """Return an unused memmap backing file to the process pool.
+
+    Args:
+        path: Path inside `_MEMMAP_DIR` that no live `np.memmap` references.
+        size: Current size of the file in bytes.
+    """
+    _memmap_pool.append((path, size))
 
 
 def _strided(a: np.ndarray) -> np.ndarray:
     """Return `a`'s values as every second element of an array twice as long."""
-    return np.repeat(a, 2)[::2]
+    out = np.empty(2 * len(a), dtype=a.dtype)
+    out[::2] = a
+    return out[::2]
 
 
 def _reversed(a: np.ndarray) -> np.ndarray:
@@ -210,7 +226,7 @@ def _reversed(a: np.ndarray) -> np.ndarray:
 def _misaligned(a: np.ndarray) -> np.ndarray:
     """Return a writable copy of `a` that starts one byte off any alignment."""
     buffer = bytearray(1 + a.nbytes)
-    buffer[1:] = a.tobytes()
+    buffer[1:] = memoryview(a).cast("B") if a.flags.c_contiguous else a.tobytes()
     return np.frombuffer(buffer, dtype=a.dtype, count=len(a), offset=1)
 
 
@@ -227,16 +243,37 @@ def _byteswapped(a: np.ndarray) -> np.ndarray:
 
 
 def _memmap(a: np.ndarray) -> np.ndarray:
-    """Return `a`'s values in a memory-mapped file."""
-    path = Path(_MEMMAP_DIR.name) / f"{next(_memmap_counter)}.bin"
-    mapped = np.memmap(path, dtype=a.dtype, mode="w+", shape=a.shape)
+    """Return `a`'s values in a memory-mapped file.
+
+    Reuses an idle backing file from `_memmap_pool` when one is available and
+    large enough, avoiding repeated file creation and truncation. A weakref
+    finalizer ensures no two live memmaps (or views referencing one) ever share
+    a file.
+    """
+    if _memmap_pool:
+        path, file_size = _memmap_pool.pop()
+    else:
+        path = Path(_MEMMAP_DIR.name) / f"{next(_memmap_counter)}.bin"
+        file_size = 0
+    if a.nbytes > 0 and file_size >= a.nbytes:
+        mode = "r+"
+    else:
+        mode = "w+"
+        file_size = a.nbytes
+    mapped = np.memmap(path, dtype=a.dtype, mode=mode, shape=a.shape)
     mapped[:] = a
+    weakref.finalize(mapped, _release_memmap, path, file_size)
     return mapped
 
 
 def _rows(a: np.ndarray) -> np.ndarray:
     """Return the first whole rows of `a` as a C-ordered two-dimensional array."""
     return a[: len(a) // COLUMNS * COLUMNS].reshape(-1, COLUMNS).copy()
+
+
+def _fortran_rows(a: np.ndarray) -> np.ndarray:
+    """Return the first whole rows of `a` as a Fortran-ordered two-dimensional array."""
+    return np.array(a[: len(a) // COLUMNS * COLUMNS].reshape(-1, COLUMNS), order="F", copy=True)
 
 
 VARIANTS: tuple[Variant, ...] = (
@@ -251,7 +288,7 @@ VARIANTS: tuple[Variant, ...] = (
     Variant("memmap", _memmap, plain=False, min_n=1),
     Variant("list", lambda a: a.tolist(), plain=False),
     Variant("rows", _rows, plain=True, dims=2, min_n=2 * COLUMNS),
-    Variant("fortran_rows", lambda a: np.asfortranarray(_rows(a)), plain=False, dims=2, min_n=2 * COLUMNS),
+    Variant("fortran_rows", _fortran_rows, plain=False, dims=2, min_n=2 * COLUMNS),
     Variant("zero_d", lambda a: np.array(a[0]), plain=False, dims=0, min_n=1),
 )
 CONTIGUOUS = VARIANTS[0]
@@ -340,6 +377,78 @@ def _cached_hit_picks(table_len: int, count: int) -> np.ndarray:
     return picks
 
 
+@functools.lru_cache(maxsize=_ARRAY_CACHE_SIZE)
+def _cached_list(dtype: str, n: int, cls: str, pos: int, arg: str) -> tuple:
+    """Build and cache an immutable Python tuple matching `_cached_values(...).tolist()`.
+
+    Args:
+        dtype: Element type as a spec name, such as "f64".
+        n: Element count.
+        cls: Value class name, such as "random".
+        pos: Normalized index of the interesting element for positional classes.
+        arg: Argument name.
+
+    Returns:
+        Immutable tuple of Python scalars; callers wrap in `list(...)`.
+    """
+    return tuple(_cached_values(dtype, n, cls, pos, arg).tolist())
+
+
+@functools.lru_cache(maxsize=_ARRAY_CACHE_SIZE)
+def _cached_sorted_list(dtype: str, n: int, cls: str, arg: str) -> tuple:
+    """Build and cache an immutable Python tuple matching `_cached_sorted_values(...).tolist()`.
+
+    Args:
+        dtype: Element type as a spec name, such as "f64".
+        n: Element count.
+        cls: Value class name.
+        arg: Argument name.
+
+    Returns:
+        Immutable sorted tuple of Python scalars; callers wrap in `list(...)`.
+    """
+    return tuple(_cached_sorted_values(dtype, n, cls, arg).tolist())
+
+
+def _build_values(variant: Variant, dtype: str, n: int, cls: str = judge_cases.RANDOM,
+                  position: int = 0, arg: str = "x") -> object:
+    """Build a fresh variant directly from the read-only value or list template cache.
+
+    Args:
+        variant: Layout or container variant to construct.
+        dtype: Element type as a spec name, such as "f64".
+        n: Element count.
+        cls: Value class name.
+        position: Index of the interesting element for positional classes.
+        arg: Argument name.
+
+    Returns:
+        A fresh writable array, wrapper, or Python list isolated from the cache.
+    """
+    pos = position % n if n else 0
+    if variant.name == "list":
+        return list(_cached_list(dtype, n, cls, pos, arg))
+    return variant.build(_cached_values(dtype, n, cls, pos, arg))
+
+
+def _build_table(variant: Variant, n: int, cls: str = judge_cases.RANDOM,
+                 dtype: str = "f64") -> object:
+    """Build a fresh sorted-table variant directly from the read-only template cache.
+
+    Args:
+        variant: Layout or container variant to construct.
+        n: Element count.
+        cls: Value class name.
+        dtype: Element type as a spec name.
+
+    Returns:
+        A fresh writable sorted array, wrapper, or Python list isolated from the cache.
+    """
+    if variant.name == "list":
+        return list(_cached_sorted_list(dtype, n, cls, "a"))
+    return variant.build(_cached_sorted_values(dtype, n, cls, "a"))
+
+
 def values(dtype: str, n: int, cls: str = judge_cases.RANDOM, position: int = 0, arg: str = "x") -> np.ndarray:
     """Build one array from a value class of the judge.
 
@@ -392,7 +501,7 @@ def variants_for(dtype: str, n: int) -> Iterator[Variant]:
 
 def _built(dtype: str, n: int, variant: Variant, arg: str = "x") -> tuple:
     """Build the one argument of a unary case: random values in a variant."""
-    return (variant.build(values(dtype, n, arg=arg)),)
+    return (_build_values(variant, dtype, n, arg=arg),)
 
 
 def _made(maker: Callable[[], np.ndarray]) -> tuple:
@@ -3217,7 +3326,7 @@ def _bad_mask(n: int, byte: int) -> np.ndarray:
 
 def _x_and_mask(dtype: str, n: int, x_variant: Variant, mask_maker: Callable[[], object]) -> tuple:
     """Build the two arguments of a mask case."""
-    return (x_variant.build(values(dtype, n)), mask_maker())
+    return (_build_values(x_variant, dtype, n), mask_maker())
 
 
 def _mask_makers(n: int) -> Iterator[tuple[str, Callable[[], np.ndarray]]]:
@@ -3503,7 +3612,7 @@ def _values_and_mask(dtype: str, n: int, x_class: str, mask_maker: Callable[[], 
 
 def _variant_of(dtype: str, n: int, variant: Variant, arg: str) -> object:
     """Build random values of `dtype` in a variant."""
-    return variant.build(values(dtype, n, arg=arg))
+    return _build_values(variant, dtype, n, arg=arg)
 
 
 def _assign(value, x, mask):
@@ -6320,7 +6429,7 @@ def _hits(table: np.ndarray, count: int) -> np.ndarray:
     """
     if len(table) == 0:
         return np.zeros(count, table.dtype)
-    return table[_cached_hit_picks(len(table), count)].copy()
+    return table[_cached_hit_picks(len(table), count)]
 
 
 def _search_arguments(n: int, table_class: str, count: int, needle_class: str, dtype: str = "f64") -> tuple:
@@ -6797,7 +6906,7 @@ def searchsorted_edge_cases() -> Iterator[Case]:
             expect = None if variant.name == "list" else _search_layout_expectation(rights, variant, count, any_shape=True)
             yield Case("searchsorted", f"np.searchsorted(a, v, side='right') {label} short n={n} needles={count} v layout={variant.name}",
                        lambda variant=variant, short_table=short_table, needle_type=needle_type: (
-                           short_table()[0], variant.build(values(needle_type, count, arg="v"))),
+                           short_table()[0], _build_values(variant, needle_type, count, arg="v")),
                        _search_right, expect)
 
 
@@ -6863,11 +6972,11 @@ def searchsorted_float_cases() -> Iterator[Case]:
             # method of the array it made.
             expect = ANY if variant.name == "list" else _search_layout_expectation(_search_taker(kernel, size), variant, size, any_shape=False)
             yield Case("searchsorted", f"{text} n={size} needles={count} a layout={variant.name}",
-                       lambda size=size, variant=variant: (variant.build(_table(size)), values("f64", count, arg="v")),
+                       lambda size=size, variant=variant: (_build_table(variant, size), values("f64", count, arg="v")),
                        search, expect)
             expect = None if variant.name == "list" else _search_layout_expectation(kernel, variant, size, any_shape=True)
             yield Case("searchsorted", f"{text} n={n} needles={size} v layout={variant.name}",
-                       lambda size=size, variant=variant: (_table(n), variant.build(values("f64", size, arg="v"))),
+                       lambda size=size, variant=variant: (_table(n), _build_values(variant, "f64", size, arg="v")),
                        search, expect)
 
 
@@ -6953,7 +7062,7 @@ def searchsorted_f32_needle_cases() -> Iterator[Case]:
             for variant in variants_for("f32", size):
                 expect = None if variant.name == "list" else _search_layout_expectation(kernel, variant, size, any_shape=True)
                 yield Case("searchsorted", f"{text} n={ORDINARY_N} needles={size} v32 layout={variant.name}",
-                           lambda size=size, variant=variant: (_table(ORDINARY_N), variant.build(values("f32", size, arg="v"))),
+                           lambda size=size, variant=variant: (_table(ORDINARY_N), _build_values(variant, "f32", size, arg="v")),
                            search, expect)
 
     n, count = ORDINARY_N, SPELLING_NEEDLES
@@ -7148,11 +7257,11 @@ def searchsorted_float32_cases() -> Iterator[Case]:
             # kernels may take with the float32 needles converted.
             expect = ANY if variant.name == "list" else _search_layout_expectation(_search_taker(side_kernel, size), variant, size, any_shape=False)
             yield Case("searchsorted", f"{text} float32 n={size} needles={count} a layout={variant.name}",
-                       lambda size=size, variant=variant: (variant.build(_table(size, dtype="f32")), values("f32", count, arg="v")),
+                       lambda size=size, variant=variant: (_build_table(variant, size, dtype="f32"), values("f32", count, arg="v")),
                        search, expect)
             expect = None if variant.name == "list" else _search_layout_expectation(side_kernel, variant, size, any_shape=True)
             yield Case("searchsorted", f"{text} float32 n={n} needles={size} v layout={variant.name}",
-                       lambda size=size, variant=variant: (_table(n, dtype="f32"), variant.build(values("f32", size, arg="v"))),
+                       lambda size=size, variant=variant: (_table(n, dtype="f32"), _build_values(variant, "f32", size, arg="v")),
                        search, expect)
 
 
@@ -7288,11 +7397,11 @@ def searchsorted_int_cases() -> Iterator[Case]:
             # method of the array it made.
             expect = ANY if variant.name == "list" else _search_layout_expectation(_search_taker(kernel, size), variant, size, any_shape=False)
             yield Case("searchsorted", f"{text} int64 n={size} needles={count} a layout={variant.name}",
-                       lambda size=size, variant=variant: (variant.build(_table(size, dtype="i64")), values("i64", count, arg="v")),
+                       lambda size=size, variant=variant: (_build_table(variant, size, dtype="i64"), values("i64", count, arg="v")),
                        search, expect)
             expect = None if variant.name == "list" else _search_layout_expectation(kernel, variant, size, any_shape=True)
             yield Case("searchsorted", f"{text} int64 n={n} needles={size} v layout={variant.name}",
-                       lambda size=size, variant=variant: (_table(n, dtype="i64"), variant.build(values("i64", size, arg="v"))),
+                       lambda size=size, variant=variant: (_table(n, dtype="i64"), _build_values(variant, "i64", size, arg="v")),
                        search, expect)
 
 
@@ -7383,7 +7492,7 @@ def interp_cases() -> Iterator[Case]:
         for variant in variants_for("f64", size):
             expect = None if variant.name == "list" else _search_layout_expectation(kernel, variant, size, any_shape=True)
             yield Case("interp", f"np.interp(x, xp, fp) n={n} queries={size} x layout={variant.name}",
-                       lambda size=size, variant=variant: (variant.build(values("f64", size, arg="x")), _table(n), values("f64", n, arg="fp")),
+                       lambda size=size, variant=variant: (_build_values(variant, "f64", size, arg="x"), _table(n), values("f64", n, arg="fp")),
                        np.interp, expect if _interp_takes(n, size) else None)
             if size == 0:
                 continue
@@ -7392,8 +7501,8 @@ def interp_cases() -> Iterator[Case]:
                 yield Case("interp", f"np.interp(x, xp, fp) n={size} queries={size} {which} layout={variant.name}",
                            lambda size=size, variant=variant, which=which: (
                                values("f64", size, arg="x"),
-                               variant.build(_table(size)) if which == "xp" else _table(size),
-                               variant.build(values("f64", size, arg="fp")) if which == "fp" else values("f64", size, arg="fp")),
+                               _build_table(variant, size) if which == "xp" else _table(size),
+                               _build_values(variant, "f64", size, arg="fp") if which == "fp" else values("f64", size, arg="fp")),
                            np.interp, expect)
 
     yield from _interp_type_cases()
@@ -10272,8 +10381,8 @@ def _pair(dtype: str, n: int, w_class: str, b_class: str, w_variant: Variant = C
     Returns:
         (w, b).
     """
-    w = w_variant.build(values(dtype, n, w_class, n // 2, "w"))
-    b = b_variant.build(values(dtype, n, b_class, n // 3, "b"))
+    w = _build_values(w_variant, dtype, n, w_class, n // 2, "w")
+    b = _build_values(b_variant, dtype, n, b_class, n // 3, "b")
     return w, b
 
 
@@ -10725,8 +10834,8 @@ def _compare_pair(n: int, x_class: str, y_class: str, x_variant: Variant = CONTI
     Returns:
         (x, y).
     """
-    x = x_variant.build(values("f64", n, x_class, n // 2, "x"))
-    y = y_variant.build(values("f64", n, y_class, n // 3, "y"))
+    x = _build_values(x_variant, "f64", n, x_class, n // 2, "x")
+    y = _build_values(y_variant, "f64", n, y_class, n // 3, "y")
     return x, y
 
 
@@ -11881,7 +11990,7 @@ def _atan2_layout_cases(kernel: str | None, tolerance: Kernel | None, inexact: b
 
 def _atan2_built(dtype: str, n: int, variant: Variant, arg: str) -> object:
     """Build one operand of a layout case: random values of `dtype` in a variant."""
-    return variant.build(values(dtype, n, arg=arg))
+    return _build_values(variant, dtype, n, arg=arg)
 
 
 # ------------------------------------------- unary inexact float64 & float32
@@ -12023,7 +12132,7 @@ def _unary_large(op: str, n: int, dtype: object = np.float64) -> tuple[np.ndarra
 
 def _unary_built(dtype: str, n: int, variant: Variant) -> tuple[object]:
     """Build one operand of a unary layout case."""
-    return (variant.build(values(dtype, n, arg="x")),)
+    return (_build_values(variant, dtype, n, arg="x"),)
 
 
 def unary_inexact_cases(op: str) -> Iterator[Case]:
@@ -12277,7 +12386,7 @@ def _pow_large_pair(n: int) -> tuple[np.ndarray, np.ndarray]:
 
 def _pow_pair_built(dtype: str, n: int, variant: Variant) -> tuple[object, object]:
     """Build two operands of a layout case for `np.power`."""
-    return (variant.build(values(dtype, n, arg="x")), variant.build(values(dtype, n, arg="y")))
+    return (_build_values(variant, dtype, n, arg="x"), _build_values(variant, dtype, n, arg="y"))
 
 
 def _pow_broadcast_row(n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -15172,7 +15281,7 @@ def _lane_variant_inputs(ufunc: np.ufunc, dtype: str, n: int, variant: Variant, 
     Returns:
         The inputs.
     """
-    x = variant.build(values(dtype, n, arg="x"))
+    x = _build_values(variant, dtype, n, arg="x")
     if ufunc.nin == 1:
         return (x,)
     y = values(dtype, n, arg="y")
@@ -15521,7 +15630,7 @@ def _take_index_variant(dtype: str, n: int, variant: Variant) -> tuple:
 
 def _take_array_variant(dtype: str, n: int, variant: Variant) -> tuple:
     """Build an array in a variant's layout or kind, and an index in range for its rows and its flat elements."""
-    return (variant.build(values(dtype, n)), _take_index("random", max(n // COLUMNS, 1), n))
+    return (_build_values(variant, dtype, n), _take_index("random", max(n // COLUMNS, 1), n))
 
 
 def _take_into(a, index):

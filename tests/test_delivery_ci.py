@@ -37,16 +37,26 @@ ctypes.c_uint8.from_address(arr.ctypes.data + arr.nbytes).value
 
 
 def test_parse_shard_valid() -> None:
-    """Valid 1-based INDEX/TOTAL specs parse to (index, total)."""
-    assert C.parse_shard("1/1") == (1, 1)
-    assert C.parse_shard("1/3") == (1, 3)
-    assert C.parse_shard("3/3") == (3, 3)
-    assert C.parse_shard("2/12") == (2, 12)
+    """Valid 1-based shard specs (single, range, comma list) parse to ShardSpec."""
+    assert C.parse_shard("1/1") == C.ShardSpec((1,), 1)
+    assert C.parse_shard("1/3") == C.ShardSpec((1,), 3)
+    assert C.parse_shard("3/3") == C.ShardSpec((3,), 3)
+    assert C.parse_shard("2/12") == C.ShardSpec((2,), 12)
+    assert C.parse_shard("1-2/5") == C.ShardSpec((1, 2), 5)
+    assert C.parse_shard("3-5/5") == C.ShardSpec((3, 4, 5), 5)
+    assert C.parse_shard("1,3/4") == C.ShardSpec((1, 3), 4)
+    assert C.parse_shard("4,1-2/5") == C.ShardSpec((1, 2, 4), 5)
 
 
-@pytest.mark.parametrize("bad", ["", "1", "0/3", "4/3", "1/0", "-1/3", "1/3/1", "a/b"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "", "1", "0/3", "4/3", "1/0", "-1/3", "1/3/1", "a/b",
+        "3-2/3", "1,1/3", "1-2,2-3/3", "1-/3", "-2/3", ",1/3", "1,/3", "1-2-3/5",
+    ],
+)
 def test_parse_shard_rejects_invalid(bad: str) -> None:
-    """Malformed or out-of-range shard specs raise ValueError."""
+    """Malformed, out-of-range, or overlapping shard specs raise ValueError."""
     with pytest.raises(ValueError):
         C.parse_shard(bad)
 
@@ -56,13 +66,24 @@ def test_select_tasks_partitions_all_blocks_without_overlap(total: int) -> None:
     """Shards 1/N .. N/N form a disjoint partition of every (operation, inexact, block)."""
     work = [("argmax", False), ("clip", False), ("cumsum", True)]
     full = C._select_tasks(work, None)
-    by_shard = [C._select_tasks(work, (index, total)) for index in range(1, total + 1)]
+    by_shard = [C._select_tasks(work, C.ShardSpec((index,), total)) for index in range(1, total + 1)]
     combined = [task for part in by_shard for task in part]
     assert len(combined) == len(full)
     assert set(combined) == set(full)
     # Every shard receives nearly the same number of blocks (within 1).
     sizes = [len(part) for part in by_shard]
     assert max(sizes) - min(sizes) <= 1
+
+
+@pytest.mark.parametrize("specs", [("1-2/5", "3-5/5"), ("1/4", "2-4/4")])
+def test_select_tasks_weighted_partitions(specs: tuple[str, ...]) -> None:
+    """Weighted multi-slice shard specs partition all blocks without overlap or gaps."""
+    work = [("argmax", False), ("clip", False), ("cumsum", True)]
+    full = C._select_tasks(work, None)
+    parts = [C._select_tasks(work, C.parse_shard(spec)) for spec in specs]
+    combined = [task for part in parts for task in part]
+    assert len(combined) == len(full)
+    assert set(combined) == set(full)
 
 
 def test_guard_pages_active_toggles_handler_and_catches_overread() -> None:
@@ -128,9 +149,9 @@ def test_describe_preserves_exact_semantics() -> None:
     assert C.describe(pos_small) != C.describe(neg_small)
     assert C.describe(pos_small) == C.describe(pos_small.copy())
 
-    pos_large = np.zeros(32, dtype=np.float64)
+    pos_large = np.zeros(64, dtype=np.float64)
     neg_large = pos_large.copy()
-    neg_large[17] = -0.0
+    neg_large[41] = -0.0
     assert C.describe(pos_large) != C.describe(neg_large)
     assert C.describe(pos_large) == C.describe(pos_large.copy())
 
@@ -182,6 +203,98 @@ def test_cases_template_cache_returns_isolated_writable_copies() -> None:
     t2 = DC._table(16, "random", "f64")
     assert np.array_equal(t2, t_expected)
     assert t2 is not t1
+
+
+def test_describe_homogeneous_sequences() -> None:
+    """Fast sequence hashing preserves signed zeros, container type, bool/int distinction, and bigints."""
+    n = C._SEQUENCE_FAST_MIN + 8
+    pos_floats = [0.0] * n
+    neg_floats = [0.0] * (n - 1) + [-0.0]
+    assert C.describe(pos_floats) != C.describe(neg_floats)
+    assert C.describe(pos_floats) == C.describe(list(pos_floats))
+    assert C.describe(pos_floats) != C.describe(tuple(pos_floats))
+
+    bools = [True, False] * (n // 2)
+    ints = [1, 0] * (n // 2)
+    assert C.describe(bools) != C.describe(ints)
+    assert C.describe(bools) == C.describe(list(bools))
+
+    u64_ints = [0] * (n - 1) + [1 << 63]
+    u64_ints_other = [0] * (n - 1) + [(1 << 63) + 1]
+    assert C.describe(u64_ints) != C.describe(u64_ints_other)
+
+    big_ints = [1 << 80] * n
+    big_ints_other = [1 << 80] * (n - 1) + [(1 << 80) + 1]
+    assert C.describe(big_ints) != C.describe(big_ints_other)
+
+    mixed_a = [0] * (n - 1) + [0.0]
+    mixed_b = [0] * n
+    assert C.describe(mixed_a) != C.describe(mixed_b)
+
+
+def test_memmap_pool_isolates_live_views_and_reuses_files() -> None:
+    """Live memmaps and slice views never share a backing file, and released files are reused."""
+    import gc
+    from delivery import cases as DC
+
+    DC._memmap_pool.clear()
+    a1 = np.arange(32, dtype=np.float64)
+    a2 = np.arange(32, 64, dtype=np.float64)
+    m1 = DC._memmap(a1)
+    m2 = DC._memmap(a2)
+    assert m1.filename != m2.filename
+    assert np.array_equal(m1, a1)
+    assert np.array_equal(m2, a2)
+
+    view = m1[4:12]
+    path1 = m1.filename
+    del m1
+    gc.collect()
+    # Backing file must stay checked out while `view` still references `m1`.
+    assert all(str(path) != path1 for path, _ in DC._memmap_pool)
+    assert np.array_equal(view, a1[4:12])
+
+    del view, m2
+    gc.collect()
+    assert len(DC._memmap_pool) == 2
+
+    # Reusing a smaller array uses mode r+ without corrupting data.
+    small = np.arange(8, dtype=np.int32)
+    m_small = DC._memmap(small)
+    assert m_small.mode == "r+"
+    assert np.array_equal(m_small, small)
+    del m_small
+    gc.collect()
+
+    # Reusing a larger array upgrades to w+ and preserves full contents.
+    large = np.arange(256, dtype=np.float64)
+    m_large = DC._memmap(large)
+    assert m_large.mode == "w+"
+    assert np.array_equal(m_large, large)
+    del m_large
+    gc.collect()
+
+
+def test_build_values_returns_isolated_variants() -> None:
+    """`_build_values` returns fresh mutable lists and arrays isolated from the template cache."""
+    from delivery import cases as DC
+
+    list_var = next(v for v in DC.VARIANTS if v.name == "list")
+    l1 = DC._build_values(list_var, "f64", 16, "random", 0, "x")
+    expected_list = list(l1)
+    l1[0] = -999.0
+    l2 = DC._build_values(list_var, "f64", 16, "random", 0, "x")
+    assert l2 == expected_list
+    assert l2 is not l1
+
+    for name in ("contiguous", "strided", "misaligned", "fortran_rows"):
+        variant = next(v for v in DC.VARIANTS if v.name == name)
+        arr1 = DC._build_values(variant, "f64", 16, "random", 0, "x")
+        expected_arr = arr1.copy()
+        arr1.ravel()[0] = -777.0
+        arr2 = DC._build_values(variant, "f64", 16, "random", 0, "x")
+        assert np.array_equal(arr2, expected_arr)
+        assert arr2.flags.writeable
 
 
 def test_pytest_plugin_skips_write_on_xdist_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -27,7 +27,7 @@ set -euo pipefail
 DOCS='(\.md$|^docs/|^docsite/|^LICENSE$)'
 # Shared lock, build, workflow, and scope files that can affect every job.
 SHARED_ENV='(uv\.lock$|pyproject\.toml$|\.github/workflows/(ci|pick-runner)\.yml$|\.github/scripts/ci-scope\.sh$)'
-# What package jobs (delivery, numpy-tests-linux, guard pages, sanitize) test.
+# What package jobs (delivery, numpy-tests, delivery-linux, numpy-tests-linux, guard pages, sanitize) test.
 PACKAGE_TESTS="^(hotkernels/|kernels/|delivery/|judge/|${SHARED_ENV})"
 # What lazy prototype jobs (replay, replay-linux, lazy fusion laws) test.
 LAZY_TESTS="^(prototypes/lazy/|tests/(test_lazy_[^/]+\.py|conftest\.py)$|judge/|${SHARED_ENV})"
