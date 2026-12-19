@@ -60,74 +60,6 @@ MAX_SOLVER_STEPS = 200_000
 # Reduction combine ufuncs recognised for a loop-carried scalar reduction.
 REDUCTION_UFUNCS = frozenset(("add", "multiply", "maximum", "minimum"))
 
-# Names of the scalar-writing tape opcodes (the `out` field is a scalar slot).
-_SCALAR_OUT_NAMES = (
-    "OP_UFUNC_SCALAR_GEN",
-    "OP_SCALAR_UNARY",
-    "OP_SCALAR_BINARY",
-    "OP_BUF_TO_SCALAR",
-    "OP_GET_DYN_IDX_SCALAR",
-    "OP_GET_DYN_ELEM",
-    "OP_FUSED_REDUCE",
-    "OP_SUM_ALL",
-    "OP_MEAN_ALL",
-)
-
-# Names of every tape opcode that can appear in a loop body (markers excluded).
-_KNOWN_OP_NAMES = (
-    "OP_MATMUL",
-    "OP_UFUNC_UNARY",
-    "OP_UFUNC_BINARY",
-    "OP_FUSED_ELEM",
-    "OP_FUSED_REDUCE",
-    "OP_SUM_ALL",
-    "OP_MEAN_ALL",
-    "OP_SUM_AXIS0",
-    "OP_SUM_AXIS1",
-    "OP_MAX_AXIS1",
-    "OP_COPY",
-    "OP_ZEROS",
-    "OP_SET_DYN_IDX_CONST",
-    "OP_ADD_DYN_IDX_CONST",
-    "OP_GET_DYN_IDX_SCALAR",
-    "OP_GATHER_2D_ARANGE",
-    "OP_SCATTER_ADD_2D_ARANGE",
-    "OP_MASK_ZERO_LE",
-    "OP_CLIP_INPLACE",
-    "OP_SCALAR_UNARY",
-    "OP_SCALAR_BINARY",
-    "OP_BUF_TO_SCALAR",
-    "OP_OUTER_ADD_K1",
-    "OP_UFUNC_UNARY_GEN",
-    "OP_UFUNC_BINARY_GEN",
-    "OP_MATMUL_GEN",
-    "OP_REDUCE_LAST",
-    "OP_ARGMIN_LAST",
-    "OP_COPY_STRIDED",
-    "OP_CONST_BYTES",
-    "OP_SET_DYN_IDX_SCALAR",
-    "OP_CAST_GEN",
-    "OP_SET_STATIC_IDX_SCALAR",
-    "OP_UFUNC_SCALAR_GEN",
-    "OP_GET_DYN_ELEM",
-    "OP_SET_DYN_ELEM",
-    "OP_SET_DYN_CONST",
-    "OP_LOOP_BEGIN",
-    "OP_LOOP_END",
-    "OP_COPY_VIEW",
-    "OP_WHERE",
-    "OP_UFUNC_TERNARY_GEN",
-    "OP_FILL_VIEW",
-    "OP_MASK_SET_SCALAR",
-    "OP_MASK_UFUNC_SCALAR",
-    "OP_TAKE_AXIS",
-    "OP_GATHER_2D",
-    "OP_SCATTER_AXIS",
-    "OP_REDUCE_GEN",
-    "OP_ARGMIN_GEN",
-    "OP_CHECK_COUNT",
-)
-
 _OPCODE_CACHE: dict[str, int] | None = None
 
 
@@ -213,8 +145,10 @@ def _opcodes() -> dict[str, int]:
     """Return the integer tape opcode constants from the replay extension."""
     global _OPCODE_CACHE
     if _OPCODE_CACHE is None:
+        from . import replay_ir
+
         replay = _replay()
-        names = _KNOWN_OP_NAMES + ("BUF_SCRATCH", "SBIN_ADD", "SBIN_MUL")
+        names = replay_ir.KNOWN_OP_NAMES + ("BUF_SCRATCH", "SET_ADD")
         _OPCODE_CACHE = {name: int(getattr(replay._replay, name)) for name in names}
     return _OPCODE_CACHE
 
@@ -463,15 +397,15 @@ def _scalar_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
     Returns:
         `(read_slots, written_slot_or_None)`.
     """
+    from . import replay_ir
+
     reads: list[int] = []
     for key in ("in_scalar0", "in_scalar1", "in_scalar2"):
         val = op.get(key)
         if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
             reads.append(int(val))
-    oc = int(op.get("opcode", -1))
-    codes = _opcodes()
     written: int | None = None
-    if oc in {codes[name] for name in _SCALAR_OUT_NAMES}:
+    if replay_ir._op_writes_scalar(op):
         out = op.get("out")
         if isinstance(out, int) and not isinstance(out, bool) and out >= 0:
             written = int(out)
@@ -496,38 +430,32 @@ def _collect_accesses(
         `(accesses, scalar_ops, unknown)` where `scalar_ops` entries are
         `(op_index, read_slots, written_slot_or_None, op)` in body order.
     """
+    from . import replay_ir
+
     replay = _replay()
     codes = _opcodes()
-    known_codes = {codes[name] for name in _KNOWN_OP_NAMES}
+    known_codes = {codes[name] for name in replay_ir.KNOWN_OP_NAMES}
     accesses: list[Access] = []
     scalar_ops: list[tuple[int, tuple[int, ...], int | None, dict[str, Any]]] = []
     unknown = False
     non_affine_dyn: set[int] = set()
     loop_begin = codes["OP_LOOP_BEGIN"]
     loop_end = codes["OP_LOOP_END"]
+    rotate_op = codes.get("OP_ROTATE", -1)
     set_dyn_const = codes["OP_SET_DYN_CONST"]
-    get_elem = codes["OP_GET_DYN_ELEM"]
-    set_elem = codes["OP_SET_DYN_ELEM"]
-    dyn_idx_ops = {
-        codes["OP_GET_DYN_IDX_SCALAR"],
-        codes["OP_SET_DYN_IDX_SCALAR"],
-        codes["OP_SET_DYN_IDX_CONST"],
-        codes["OP_ADD_DYN_IDX_CONST"],
-    }
-    add_dyn_const = codes["OP_ADD_DYN_IDX_CONST"]
-    argmin = codes["OP_ARGMIN_LAST"]
-    gather = codes["OP_GATHER_2D_ARANGE"]
-    scatter = codes["OP_SCATTER_ADD_2D_ARANGE"]
-    indirect_ops = (gather, scatter, codes["OP_TAKE_AXIS"], codes["OP_GATHER_2D"], codes["OP_SCATTER_AXIS"])
+    get_elem = codes["OP_GET_ELEM"]
+    set_elem = codes["OP_SET_ELEM"]
+    set_add_subop = codes["SET_ADD"]
+    argmin = codes["OP_ARGMIN"]
+    indirect_ops = (codes["OP_TAKE_AXIS"], codes["OP_GATHER_2D"], codes["OP_SCATTER"])
     buf_to_scalar = codes["OP_BUF_TO_SCALAR"]
-    set_static = codes["OP_SET_STATIC_IDX_SCALAR"]
 
     for op_index, op in enumerate(body_ops):
         if not isinstance(op, dict):
             unknown = True
             continue
         oc = int(op.get("opcode", -1))
-        if oc in (loop_begin, loop_end):
+        if oc in (loop_begin, loop_end, rotate_op):
             continue
         if oc == set_dyn_const:
             slot = op.get("dyn_idx")
@@ -548,13 +476,30 @@ def _collect_accesses(
                 continue
             bid = int(bids[0])
             info = bufs[bid]
-            const, terms, ok = _index_expr_terms(op.get("idx_exprs"), info)
-            nbrs = _neighbors_from_exprs(op.get("idx_exprs"), scope_slots)
+            if op.get("idx_exprs") is not None:
+                const, terms, ok = _index_expr_terms(op.get("idx_exprs"), info)
+                nbrs = _neighbors_from_exprs(op.get("idx_exprs"), scope_slots)
+                accesses.append(_make_exact_access(
+                    bufs, bid, "read", const, terms, nbrs, all_loop_slots, op_index,
+                    unknown=not ok,
+                ))
+                if not ok:
+                    unknown = True
+                continue
+            slot = op.get("dyn_idx")
+            if not isinstance(slot, int) or slot < 0:
+                unknown = True
+                continue
+            slot = int(slot)
+            es = _itemsize(info)
+            k = int(op.get("k", 1))
+            m = int(op.get("m", 0))
+            slot_unknown = slot not in all_loop_slots or slot in non_affine_dyn
             accesses.append(_make_exact_access(
-                bufs, bid, "read", const, terms, nbrs, all_loop_slots, op_index,
-                unknown=not ok,
+                bufs, bid, "read", m * es, {slot: k * es}, {},
+                all_loop_slots, op_index, unknown=slot_unknown,
             ))
-            if not ok:
+            if slot_unknown:
                 unknown = True
             continue
 
@@ -565,40 +510,33 @@ def _collect_accesses(
                 continue
             bid = int(out)
             info = bufs[bid]
-            const, terms, ok = _index_expr_terms(op.get("idx_exprs"), info)
-            nbrs = _neighbors_from_exprs(op.get("idx_exprs"), scope_slots)
-            accesses.append(_make_exact_access(
-                bufs, bid, "write", const, terms, nbrs, all_loop_slots, op_index,
-                unknown=not ok,
-            ))
-            if not ok:
-                unknown = True
-            continue
-
-        if oc in dyn_idx_ops:
+            if op.get("idx_exprs") is not None:
+                const, terms, ok = _index_expr_terms(op.get("idx_exprs"), info)
+                nbrs = _neighbors_from_exprs(op.get("idx_exprs"), scope_slots)
+                accesses.append(_make_exact_access(
+                    bufs, bid, "write", const, terms, nbrs, all_loop_slots, op_index,
+                    unknown=not ok,
+                ))
+                if not ok:
+                    unknown = True
+                continue
             slot = op.get("dyn_idx")
-            if not isinstance(slot, int) or slot < 0:
+            if slot is None or (isinstance(slot, int) and slot < 0):
+                # Static scalar store at constant offset `m` elements.
+                es = _itemsize(info)
+                m = int(op.get("m", 0))
+                accesses.append(_make_exact_access(
+                    bufs, bid, "write", m * es, {}, {}, all_loop_slots, op_index,
+                ))
+                continue
+            if not isinstance(slot, int):
                 unknown = True
                 continue
             slot = int(slot)
-            if oc == codes["OP_GET_DYN_IDX_SCALAR"]:
-                bids = op.get("in_bufs", ())
-                if not bids or int(bids[0]) >= len(bufs):
-                    unknown = True
-                    continue
-                bid = int(bids[0])
-                modes = ("read",)
-            else:
-                out = op.get("out")
-                if not isinstance(out, int) or out < 0 or out >= len(bufs):
-                    unknown = True
-                    continue
-                bid = int(out)
-                modes = ("read", "write") if oc == add_dyn_const else ("write",)
-            info = bufs[bid]
             es = _itemsize(info)
             k = int(op.get("k", 1))
             m = int(op.get("m", 0))
+            modes = ("read", "write") if int(op.get("subop", 0)) == set_add_subop else ("write",)
             slot_unknown = slot not in all_loop_slots or slot in non_affine_dyn
             for mode in modes:
                 accesses.append(_make_exact_access(
@@ -628,17 +566,6 @@ def _collect_accesses(
                 bid = int(bids[0])
                 accesses.append(_make_exact_access(
                     bufs, bid, "read", 0, {}, {}, all_loop_slots, op_index,
-                ))
-            else:
-                unknown = True
-            continue
-
-        if oc == set_static:
-            out = op.get("out")
-            if isinstance(out, int) and 0 <= out < len(bufs):
-                bid = int(out)
-                accesses.append(_make_exact_access(
-                    bufs, bid, "write", 0, {}, {}, all_loop_slots, op_index,
                 ))
             else:
                 unknown = True
@@ -768,8 +695,7 @@ def _scalar_state(
     if not carried:
         return (), True
     codes = _opcodes()
-    scalar_ufunc = codes["OP_UFUNC_SCALAR_GEN"]
-    legacy_binary = codes["OP_SCALAR_BINARY"]
+    scalar_ufunc = codes["OP_UFUNC_SCALAR"]
     all_reductions = True
     for slot in carried:
         slot_writes = writes.get(slot, [])
@@ -779,14 +705,11 @@ def _scalar_state(
             break
         op = scalar_ops[slot_writes[0]][3]
         oc = int(op.get("opcode", -1))
-        if oc not in (scalar_ufunc, legacy_binary):
+        if oc != scalar_ufunc:
             all_reductions = False
             break
         ufunc = op.get("ufunc")
         name = getattr(ufunc, "__name__", "")
-        if oc == legacy_binary:
-            subop = int(op.get("subop", -1))
-            name = {codes.get("SBIN_ADD", -1): "add", codes.get("SBIN_MUL", -1): "multiply"}.get(subop, "")
         if name not in REDUCTION_UFUNCS:
             all_reductions = False
             break
@@ -1059,7 +982,18 @@ def _classify_one(
     count = int(bop.get("n", 0))
     scope_slots = set(slot_bounds)
     accesses, scalar_ops, unknown = _collect_accesses(body_ops, bufs, scope_slots, all_loop_slots)
-    private_roots = _private_scratch_roots(accesses, bufs, live_out_roots)
+    rotated_roots: set[int] = set()
+    rot_code = _opcodes().get("OP_ROTATE", -1)
+    for op in body_ops:
+        if isinstance(op, dict) and int(op.get("opcode", -1)) == rot_code:
+            for key in ("from_bufs", "to_bufs"):
+                for bid in op.get(key, ()):
+                    if isinstance(bid, int) and 0 <= bid < len(bufs):
+                        rotated_roots.add(_root_offset(bufs, bid)[0])
+    private_roots = tuple(
+        r for r in _private_scratch_roots(accesses, bufs, live_out_roots)
+        if r not in rotated_roots
+    )
     private_set = set(private_roots)
     _derive_range_neighbors(accesses, scope_slots, private_set)
     carried, all_reductions = _scalar_state(scalar_ops)
@@ -1122,10 +1056,42 @@ def _classify_one(
     }
     multi_slot = len(term_slots) > 1
 
+    for root in sorted(rotated_roots):
+        dependence = True
+        key = (root, "write", "read", None)
+        if key not in seen_dep:
+            seen_dep.add(key)
+            dependences.append(Dependence(root=root, source="write", sink="read", distance=None))
+        add_reason(f"cyclic buffer rotation on root {root}")
+
+    has_view_stencil = False
+    if rotated_roots:
+        rot_read_layouts = {
+            (a.const, bufs[a.source].shape, bufs[a.source].strides)
+            for a in public_accesses if a.root in rotated_roots and a.mode == "read"
+        }
+        rot_write_layouts = {
+            (a.const, bufs[a.source].shape, bufs[a.source].strides)
+            for a in public_accesses if a.root in rotated_roots and a.mode == "write"
+        }
+        if len(rot_read_layouts) > 1 or (rot_read_layouts and rot_write_layouts and rot_read_layouts != rot_write_layouts):
+            has_view_stencil = True
+    if not has_view_stencil:
+        for root, items in by_root.items():
+            writes = [a for a in items if a.mode == "write"]
+            reads = [a for a in items if a.mode == "read"]
+            if not writes or not reads:
+                continue
+            write_layouts = {(a.const, bufs[a.source].shape, bufs[a.source].strides) for a in writes}
+            read_layouts = {(a.const, bufs[a.source].shape, bufs[a.source].strides) for a in reads}
+            if read_layouts != write_layouts:
+                has_view_stencil = True
+                break
+
     if unknown:
         kind = UNKNOWN
     elif dependence:
-        if has_neighbor and (multi_slot or multi_side):
+        if (has_neighbor and (multi_slot or multi_side)) or (has_view_stencil and target_slot not in term_slots):
             kind = STENCIL
             add_reason("multi-axis or multi-sided affine neighbour dependence")
         else:

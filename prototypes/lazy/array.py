@@ -3373,6 +3373,90 @@ def at_once_counts() -> tuple[int, int]:
     return _core.at_once_counts() if _core is not None else (0, 0)
 
 
+def _calibrate_unshared_slot_refcount() -> int:
+    """Measure ``sys.getrefcount`` for an object held by one slot and one local variable."""
+    owner = [object()]
+    local = owner[0]
+    return sys.getrefcount(local)
+
+
+# Expected refcount of an unshared `_Cell` or leaf `Node` when bound to a single local.
+_UNSHARED_SLOT_RC = _calibrate_unshared_slot_refcount()
+
+
+def concrete_leaf(obj: Any) -> np.ndarray | None:
+    """Return the concrete ``ndarray`` behind a replay/loop input without forcing pending work.
+
+    Inspects ``_held`` directly rather than ``_node``/``_cell`` so C-core fast-path
+    arrays do not allocate a ``Node`` on lookup.
+
+    Args:
+        obj: An exact ``ndarray``, or a non-strict, non-view ``LazyArray`` leaf
+            whose value is already an ``ndarray``.
+
+    Returns:
+        The underlying ``ndarray``, or ``None`` when ``obj`` is pending, strict,
+        a view, or not an array leaf.
+    """
+    if type(obj) is np.ndarray:
+        return obj
+    if not isinstance(obj, LazyArray):
+        return None
+    if getattr(obj, "_steps", ()) != ():
+        return None
+    held = getattr(obj, "_held", None)
+    if type(held) is _Cell:
+        node = held.node
+        if node.operation is None and node.failure is None and not node.strict:
+            value = node.value
+            if type(value) is np.ndarray:
+                return value
+        return None
+    if type(held) is np.ndarray:
+        seen = getattr(obj, "_seen", None)
+        if seen is not None and isinstance(seen, tuple) and len(seen) >= 2 and seen[1]:
+            return None
+        return held
+    return None
+
+
+def mutable_concrete_leaf(obj: Any) -> np.ndarray | None:
+    """Return the concrete ``ndarray`` behind ``obj`` only when in-place mutation is safe.
+
+    Enforces the single leaf-ownership contract shared by ``replay.py`` and
+    ``_replay_exec.c``: no views, no active
+    ``graph.observer``, non-strict, writable buffer, no doubted/live-doubtful
+    aliasing, and exclusive ownership of any backing ``_Cell`` and leaf ``Node``.
+
+    Args:
+        obj: Candidate input array or ``LazyArray``.
+
+    Returns:
+        The writable underlying ``ndarray`` when mutation is safe, else ``None``.
+    """
+    concrete = concrete_leaf(obj)
+    if concrete is None or graph.observer is not None or not concrete.flags.writeable:
+        return None
+    if type(obj) is np.ndarray:
+        return concrete
+    held = getattr(obj, "_held", None)
+    if type(held) is _Cell:
+        if held.doubted or held.shared_in_doubt():
+            return None
+        node = held.node
+        if node.exposed:
+            return None
+        # Unshared check: `held`, `node`, and `node.value` have no extra references beyond their single owner slot.
+        if (sys.getrefcount(held) != _UNSHARED_SLOT_RC
+                or sys.getrefcount(node) != _UNSHARED_SLOT_RC
+                or sys.getrefcount(concrete) != _UNSHARED_SLOT_RC):
+            return None
+        return concrete
+    if type(held) is np.ndarray:
+        return concrete
+    return None
+
+
 def core_in_use() -> bool:
     """Say whether nodes are being written by the C core."""
     return _core is not None

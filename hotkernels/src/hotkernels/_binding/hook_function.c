@@ -26,6 +26,7 @@ enum {
     F_COMPRESS, F_EXTRACT, F_PUTMASK, F_COPYTO, F_WHERE, F_CLIP, F_ANY, F_ROUND, F_AROUND, F_MEDIAN,
     F_QUANTILE, F_PERCENTILE, F_UNIQUE, F_SORT, F_NANMEAN, F_NANVAR, F_NANSTD,
     F_NANARGMAX, F_MEAN, F_FLATNONZERO, F_IX,
+    F_TAKE_ALONG_AXIS,
     F_FFT_FFT, F_FFT_IFFT, F_FFT_RFFT, F_FFT_IRFFT,
     F_COUNT
 };
@@ -4285,6 +4286,207 @@ static PyObject *call_ix(HK_VECTORCALL_PARAMETERS) {
     return functions[F_IX].original(callable, args, nargsf, kwnames);
 }
 
+// ---------------------------------------------------------- take_along_axis
+
+// True when this NumPy's np.take_along_axis defines default axis=-1 (NumPy
+// 2.3 and later). Checked once at install time by prepare_take_along_axis.
+static bool take_along_axis_has_default_axis;
+
+static void prepare_take_along_axis(PyObject *object) {
+    take_along_axis_has_default_axis = false;
+    PyObject *implementation = PyObject_GetAttrString(object, "_implementation");
+    PyObject *defaults = implementation ? PyObject_GetAttrString(implementation, "__defaults__") : NULL;
+    if (defaults != NULL && PyTuple_Check(defaults) && PyTuple_GET_SIZE(defaults) == 1) {
+        PyObject *def = PyTuple_GET_ITEM(defaults, 0);
+        if (PyLong_CheckExact(def)) {
+            int overflow = 0;
+            const long value = PyLong_AsLongAndOverflow(def, &overflow);
+            if (overflow == 0 && value == -1) take_along_axis_has_default_axis = true;
+        }
+    }
+    Py_XDECREF(defaults);
+    Py_XDECREF(implementation);
+    PyErr_Clear();
+}
+
+// Gather loop for np.take_along_axis, specialized by element width and index
+// type. Each index is read once into a local variable before the unsigned
+// bounds check so a concurrent writer cannot cause an out-of-bounds read.
+#define DEFINE_TAA_LOOP(NAME, ELEM, IDX, SIGNED)                                                       \
+    static inline bool NAME(const ELEM *src, const IDX *idx, ELEM *dst, size_t outer, size_t m,        \
+                            size_t j, size_t inner) {                                                  \
+        if (inner == 1) {                                                                              \
+            for (size_t o = 0; o < outer; o++) {                                                       \
+                const ELEM *s = src + o * m;                                                           \
+                ELEM *d = dst + o * j;                                                                 \
+                const IDX *ix = idx + o * j;                                                           \
+                for (size_t p = 0; p < j; p++) {                                                       \
+                    const uint64_t pos = (SIGNED) ? (uint64_t)(int64_t)ix[p] : (uint64_t)ix[p];        \
+                    if (pos >= m) return false;                                                        \
+                    d[p] = s[pos];                                                                     \
+                }                                                                                      \
+            }                                                                                          \
+            return true;                                                                               \
+        }                                                                                              \
+        for (size_t o = 0; o < outer; o++) {                                                           \
+            const ELEM *s_base = src + o * m * inner;                                                  \
+            ELEM *d_base = dst + o * j * inner;                                                        \
+            const IDX *ix_base = idx + o * j * inner;                                                  \
+            for (size_t p = 0; p < j; p++) {                                                           \
+                ELEM *d_row = d_base + p * inner;                                                      \
+                const IDX *ix_row = ix_base + p * inner;                                               \
+                for (size_t k = 0; k < inner; k++) {                                                   \
+                    const uint64_t pos = (SIGNED) ? (uint64_t)(int64_t)ix_row[k] : (uint64_t)ix_row[k]; \
+                    if (pos >= m) return false;                                                        \
+                    d_row[k] = s_base[pos * inner + k];                                                \
+                }                                                                                      \
+            }                                                                                          \
+        }                                                                                              \
+        return true;                                                                                   \
+    }
+
+DEFINE_TAA_LOOP(taa_64_u8, hk_any_u64, uint8_t, false)
+DEFINE_TAA_LOOP(taa_64_i8, hk_any_u64, int8_t, true)
+DEFINE_TAA_LOOP(taa_64_u16, hk_any_u64, hk_any_u16, false)
+DEFINE_TAA_LOOP(taa_64_i16, hk_any_u64, hk_any_i16, true)
+DEFINE_TAA_LOOP(taa_64_u32, hk_any_u64, hk_any_u32, false)
+DEFINE_TAA_LOOP(taa_64_i32, hk_any_u64, hk_any_i32, true)
+DEFINE_TAA_LOOP(taa_64_u64, hk_any_u64, hk_any_u64, false)
+DEFINE_TAA_LOOP(taa_64_i64, hk_any_u64, hk_any_i64, true)
+
+DEFINE_TAA_LOOP(taa_32_u8, hk_any_u32, uint8_t, false)
+DEFINE_TAA_LOOP(taa_32_i8, hk_any_u32, int8_t, true)
+DEFINE_TAA_LOOP(taa_32_u16, hk_any_u32, hk_any_u16, false)
+DEFINE_TAA_LOOP(taa_32_i16, hk_any_u32, hk_any_i16, true)
+DEFINE_TAA_LOOP(taa_32_u32, hk_any_u32, hk_any_u32, false)
+DEFINE_TAA_LOOP(taa_32_i32, hk_any_u32, hk_any_i32, true)
+DEFINE_TAA_LOOP(taa_32_u64, hk_any_u32, hk_any_u64, false)
+DEFINE_TAA_LOOP(taa_32_i64, hk_any_u32, hk_any_i64, true)
+
+#undef DEFINE_TAA_LOOP
+
+static HK_NOINLINE bool taa_dispatch(const char *src, const char *idx, char *dst, size_t elem, size_t idx_size,
+                                     bool idx_signed, size_t outer, size_t m, size_t j, size_t inner) {
+    if (elem == 8) {
+        const hk_any_u64 *s = (const hk_any_u64 *)src;
+        hk_any_u64 *d = (hk_any_u64 *)dst;
+        switch (idx_size) {
+        case 1: return idx_signed ? taa_64_i8(s, (const int8_t *)idx, d, outer, m, j, inner)
+                                  : taa_64_u8(s, (const uint8_t *)idx, d, outer, m, j, inner);
+        case 2: return idx_signed ? taa_64_i16(s, (const hk_any_i16 *)idx, d, outer, m, j, inner)
+                                  : taa_64_u16(s, (const hk_any_u16 *)idx, d, outer, m, j, inner);
+        case 4: return idx_signed ? taa_64_i32(s, (const hk_any_i32 *)idx, d, outer, m, j, inner)
+                                  : taa_64_u32(s, (const hk_any_u32 *)idx, d, outer, m, j, inner);
+        default: return idx_signed ? taa_64_i64(s, (const hk_any_i64 *)idx, d, outer, m, j, inner)
+                                   : taa_64_u64(s, (const hk_any_u64 *)idx, d, outer, m, j, inner);
+        }
+    } else {
+        const hk_any_u32 *s = (const hk_any_u32 *)src;
+        hk_any_u32 *d = (hk_any_u32 *)dst;
+        switch (idx_size) {
+        case 1: return idx_signed ? taa_32_i8(s, (const int8_t *)idx, d, outer, m, j, inner)
+                                  : taa_32_u8(s, (const uint8_t *)idx, d, outer, m, j, inner);
+        case 2: return idx_signed ? taa_32_i16(s, (const hk_any_i16 *)idx, d, outer, m, j, inner)
+                                  : taa_32_u16(s, (const hk_any_u16 *)idx, d, outer, m, j, inner);
+        case 4: return idx_signed ? taa_32_i32(s, (const hk_any_i32 *)idx, d, outer, m, j, inner)
+                                  : taa_32_u32(s, (const hk_any_u32 *)idx, d, outer, m, j, inner);
+        default: return idx_signed ? taa_32_i64(s, (const hk_any_i64 *)idx, d, outer, m, j, inner)
+                                   : taa_32_u64(s, (const hk_any_u64 *)idx, d, outer, m, j, inner);
+        }
+    }
+}
+
+static HK_NOINLINE PyObject *try_take_along_axis(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    enum { ARR, INDICES, AXIS, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"arr", "indices", "axis"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) HK_DECLINE(NULL);
+    PyObject *arr_obj = bound[ARR], *idx_obj = bound[INDICES], *axis_obj = bound[AXIS];
+    if (arr_obj == NULL || idx_obj == NULL) HK_DECLINE(NULL);
+    if (axis_obj == NULL && !take_along_axis_has_default_axis) HK_DECLINE(NULL);
+    if (!hk_is_plain_array(arr_obj) || !hk_is_plain_array(idx_obj)) HK_DECLINE(NULL);
+    PyArrayObject *a = (PyArrayObject *)arr_obj, *idx = (PyArrayObject *)idx_obj;
+    const int a_type = PyArray_TYPE(a);
+    const size_t elem = (size_t)PyArray_ITEMSIZE(a);
+    if (!(PyTypeNum_ISINTEGER(a_type) || PyTypeNum_ISFLOAT(a_type)) || (elem != 4 && elem != 8) ||
+        !PyArray_ISNOTSWAPPED(a) || PyArray_NDIM(a) < 1 || !PyArray_IS_C_CONTIGUOUS(a)) {
+        HK_DECLINE(NULL);
+    }
+    const int idx_type = PyArray_TYPE(idx);
+    const size_t idx_size = (size_t)PyArray_ITEMSIZE(idx);
+    if (!PyTypeNum_ISINTEGER(idx_type) || (idx_size != 1 && idx_size != 2 && idx_size != 4 && idx_size != 8) ||
+        !PyArray_ISNOTSWAPPED(idx) || PyArray_NDIM(idx) < 1 || !PyArray_IS_C_CONTIGUOUS(idx)) {
+        HK_DECLINE(NULL);
+    }
+    if (PyArray_SIZE(a) < 1 || PyArray_SIZE(idx) < 1) HK_DECLINE(NULL);
+
+    size_t outer = 1, m = 1, j = 1, inner = 1;
+    int out_ndim = 0;
+    npy_intp out_shape[NPY_MAXDIMS];
+    if (axis_obj == Py_None) {
+        if (PyArray_NDIM(idx) != 1) HK_DECLINE(NULL);
+        m = (size_t)PyArray_SIZE(a);
+        j = (size_t)PyArray_DIM(idx, 0);
+        out_ndim = 1;
+        out_shape[0] = (npy_intp)j;
+    } else {
+        long ax;
+        if (axis_obj == NULL) {
+            ax = -1;
+        } else if (PyLong_CheckExact(axis_obj)) {
+            int overflow = 0;
+            ax = PyLong_AsLongAndOverflow(axis_obj, &overflow);
+            if (overflow != 0) HK_DECLINE(NULL);
+        } else {
+            HK_DECLINE(NULL);
+        }
+        const int a_dims = PyArray_NDIM(a);
+        if (ax < 0) ax += a_dims;
+        if (ax < 0 || ax >= a_dims) HK_DECLINE(NULL);
+        if (PyArray_NDIM(idx) != a_dims) HK_DECLINE(NULL);
+        for (int d = 0; d < a_dims; d++) {
+            if (d != ax && PyArray_DIM(idx, d) != PyArray_DIM(a, d)) HK_DECLINE(NULL);
+            out_shape[d] = (d == ax) ? PyArray_DIM(idx, d) : PyArray_DIM(a, d);
+            if (d < ax) outer *= (size_t)PyArray_DIM(a, d);
+            else if (d == ax) {
+                m = (size_t)PyArray_DIM(a, d);
+                j = (size_t)PyArray_DIM(idx, d);
+            } else inner *= (size_t)PyArray_DIM(a, d);
+        }
+        out_ndim = a_dims;
+    }
+
+    PyArray_Descr *descr = PyArray_DESCR(a);
+    Py_INCREF(descr);
+    PyObject *result = PyArray_NewFromDescr(&PyArray_Type, descr, out_ndim, out_shape, NULL, NULL, 0, NULL);
+    if (result == NULL) {
+        PyErr_Clear();
+        HK_DECLINE(NULL);
+    }
+    const bool idx_signed = PyTypeNum_ISSIGNED(idx_type);
+    const npy_intp out_size = PyArray_SIZE((PyArrayObject *)result);
+    bool done;
+    {
+        HK_BEGIN_NOGIL(out_size)
+        done = taa_dispatch(PyArray_DATA(a), PyArray_DATA(idx), PyArray_DATA((PyArrayObject *)result), elem, idx_size,
+                            idx_signed, outer, m, j, inner);
+        HK_END_NOGIL
+    }
+    if (!done) {
+        Py_DECREF(result);
+        HK_DECLINE(NULL);
+    }
+    hk_take(elem == 4 ? HK_TAKE_ALONG_AXIS_32 : HK_TAKE_ALONG_AXIS_64);
+    return result;
+}
+
+static PyObject *call_take_along_axis(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = try_take_along_axis(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_TAKE_ALONG_AXIS);
+    return functions[F_TAKE_ALONG_AXIS].original(callable, args, nargsf, kwnames);
+}
+
 // ---------------------------------------------------------------------- fft
 
 static PyObject *call_fft_fft(HK_VECTORCALL_PARAMETERS) {
@@ -4347,6 +4549,7 @@ static hk_function functions[F_COUNT] = {
     [F_MEAN] = {"mean", call_mean, prepare_nan_function, NULL, NULL, NULL},
     [F_FLATNONZERO] = {"flatnonzero", call_flatnonzero, NULL, NULL, NULL, NULL},
     [F_IX] = {"ix_", call_ix, NULL, NULL, NULL, NULL},
+    [F_TAKE_ALONG_AXIS] = {"take_along_axis", call_take_along_axis, prepare_take_along_axis, NULL, NULL, NULL},
     [F_FFT_FFT] = {"fft", call_fft_fft, NULL, NULL, NULL, "numpy.fft"},
     [F_FFT_IFFT] = {"ifft", call_fft_ifft, NULL, NULL, NULL, "numpy.fft"},
     [F_FFT_RFFT] = {"rfft", call_fft_rfft, NULL, NULL, NULL, "numpy.fft"},
@@ -4431,6 +4634,7 @@ hk_hook hk_function_hooks[] = {
     {"function.mean", function_apply, function_remove, F_MEAN, false},
     {"function.flatnonzero", function_apply, function_remove, F_FLATNONZERO, false},
     {"function.ix_", function_apply, function_remove, F_IX, false},
+    {"function.take_along_axis", function_apply, function_remove, F_TAKE_ALONG_AXIS, false},
     {"function.fft.fft", function_apply, function_remove, F_FFT_FFT, false},
     {"function.fft.ifft", function_apply, function_remove, F_FFT_IFFT, false},
     {"function.fft.rfft", function_apply, function_remove, F_FFT_RFFT, false},

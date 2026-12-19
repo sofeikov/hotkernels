@@ -521,3 +521,192 @@ def test_veros_eos_large_stays_non_hitting_and_exact() -> None:
         replay.disable()
         replay.clear()
         fuse.disable(keep_pool=True)
+
+
+def test_leaf_ownership_contract_cases() -> None:
+    """`array.concrete_leaf` and `array.mutable_concrete_leaf` enforce one ownership contract."""
+    import weakref
+
+    from prototypes.lazy import graph
+
+    arr = np.arange(8, dtype=np.float64)
+    assert array.concrete_leaf(arr) is arr
+    assert array.mutable_concrete_leaf(arr) is arr
+
+    ro = arr.copy()
+    ro.setflags(write=False)
+    assert array.concrete_leaf(ro) is ro
+    assert array.mutable_concrete_leaf(ro) is None
+
+    lazy_np = get_lazy()
+    strict_np = get_lazy(strict=True)
+
+    # Owned leaf LazyArray: concrete and mutable (no extra local ref to node.value).
+    owned = lazy_np.array(arr.copy())
+    owned_arr = array.concrete_leaf(owned)
+    assert owned_arr is not None
+    owned_id = id(owned_arr)
+    del owned_arr
+    assert id(array.mutable_concrete_leaf(owned)) == owned_id
+
+    # Exposed leaf (asarray of external ndarray): concrete, not mutable.
+    ext = lazy_np.asarray(arr)
+    assert array.concrete_leaf(ext) is arr
+    assert array.mutable_concrete_leaf(ext) is None
+
+    # Strict leaf: rejected by both.
+    strict_la = strict_np.array(arr.copy())
+    assert array.concrete_leaf(strict_la) is None
+    assert array.mutable_concrete_leaf(strict_la) is None
+
+    # Pending array: rejected by both.
+    pending = owned + 1.0
+    assert array.concrete_leaf(pending) is None
+    assert array.mutable_concrete_leaf(pending) is None
+    del pending
+
+    # View sharing `owned`'s buffer: view rejected by both; `owned` stays concrete but not mutable.
+    view = owned[::2]
+    assert array.concrete_leaf(view) is None
+    assert array.mutable_concrete_leaf(view) is None
+    assert array.mutable_concrete_leaf(owned) is None
+    del view
+    assert id(array.mutable_concrete_leaf(owned)) == owned_id
+
+    # Active graph.observer: concrete ok, mutable rejected.
+    saved_obs = graph.observer
+    try:
+        graph.observer = object()
+        assert id(array.concrete_leaf(owned)) == owned_id
+        assert array.mutable_concrete_leaf(owned) is None
+    finally:
+        graph.observer = saved_obs
+
+    # Doubted cell / live doubtful weakref: mutable rejected; dead weakref: mutable allowed.
+    owned_cell = owned._held
+    if type(owned_cell) is array._Cell:
+        owned_cell.doubted = True
+        assert array.mutable_concrete_leaf(owned) is None
+        owned_cell.doubted = False
+
+        class _Temp:
+            pass
+
+        tmp = _Temp()
+        owned_cell.doubtful = [weakref.ref(tmp)]
+        del owned_cell
+        assert array.mutable_concrete_leaf(owned) is None
+        del tmp
+        assert id(array.mutable_concrete_leaf(owned)) == owned_id
+
+        # Shared cell reference: mutable rejected.
+        extra_ref = owned._held
+        assert array.mutable_concrete_leaf(owned) is None
+        del extra_ref
+
+    # Non-array input: rejected by both.
+    assert array.concrete_leaf(3.14) is None
+    assert array.mutable_concrete_leaf("nope") is None
+
+
+def test_replay_fuses_multi_op_dags_and_preserves_fp_flags() -> None:
+    """`replay_opt` routes multi-op float64 DAGs through `fuse.py` and preserves FP flags."""
+    _skip_if_unsupported()
+
+    def multi_op(a, b, c, d):
+        """Four-vector expression not covered by the legacy pair peepholes."""
+        return a * b + c * d
+
+    def where_le(x, a, b):
+        """Selection by `<=` scalar fused via `fuse.plan_for_outer`."""
+        return np.where(x <= 0.5, a, b)
+
+    def strided_dag(a, b, c):
+        """Strided float64 view expression fused into `OP_FUSED_PROGRAM`."""
+        return a[::2] * b[::2] + c[::2]
+
+    def fp_before_fused(z, a, b, c, d):
+        """FP exception raised BEFORE `OP_FUSED_PROGRAM` must still roll back."""
+        q = 1.0 / z
+        r = a * b + c * d
+        return q, r
+
+    def fp_inside_fused(a, b, c, d):
+        """FP exception raised INSIDE `OP_FUSED_PROGRAM` must roll back."""
+        return a / b + c * d
+
+    n = fuse.BLOCK_ELEMENTS * 2 + 17
+    rng = np.random.default_rng(42)
+    a = rng.standard_normal(n)
+    b = rng.standard_normal(n)
+    c = rng.standard_normal(n)
+    d = rng.standard_normal(n)
+    x = rng.random(n)
+    z_ok = np.ones(n)
+    z_bad = np.ones(n)
+    z_bad[n // 2] = 0.0
+    b_bad = b.copy()
+    b_bad[n - 5] = 0.0
+
+    seen_opcodes: list[int] = []
+    orig_reg = replay_ir._replay.register_tape
+
+    def _spy_register(code, spec):
+        seen_opcodes.extend(op["opcode"] for op in spec["ops"])
+        return orig_reg(code, spec)
+
+    fuse.enable(install=False)
+    try:
+        replay.clear()
+        replay_ir._replay.register_tape = _spy_register
+        replay.enable(warmup=1)
+        try:
+            # 1. Multi-op DAG -> OP_FUSED_PROGRAM
+            seen_opcodes.clear()
+            ref = multi_op(a, b, c, d)
+            multi_op(a, b, c, d)
+            got = multi_op(a, b, c, d)
+            assert _same_bits(got, ref)
+            assert replay_ir._replay.OP_FUSED_PROGRAM in seen_opcodes
+
+            # 2. np.where(x <= s, a, b) -> fused
+            seen_opcodes.clear()
+            ref_w = where_le(x, a, b)
+            where_le(x, a, b)
+            got_w = where_le(x, a, b)
+            assert _same_bits(got_w, ref_w)
+            assert replay_ir._replay.OP_FUSED_PROGRAM in seen_opcodes
+
+            # 3. Strided view DAG -> OP_FUSED_PROGRAM
+            seen_opcodes.clear()
+            ref_s = strided_dag(a, b, c)
+            strided_dag(a, b, c)
+            got_s = strided_dag(a, b, c)
+            assert _same_bits(got_s, ref_s)
+            assert replay_ir._replay.OP_FUSED_PROGRAM in seen_opcodes
+
+            # 4. FP exception before OP_FUSED_PROGRAM is NOT swallowed when fused op runs.
+            fp_before_fused(z_ok, a, b, c, d)
+            fp_before_fused(z_ok, a, b, c, d)
+            fb0 = replay.stats()["fp_fallbacks"]
+            with np.errstate(all="ignore", divide="raise"):
+                with pytest.raises(FloatingPointError):
+                    fp_before_fused(z_bad, a, b, c, d)
+            assert replay.stats()["fp_fallbacks"] > fb0
+
+            # 5. FP exception inside OP_FUSED_PROGRAM rolls back cleanly.
+            fp_inside_fused(a, z_ok, c, d)
+            fp_inside_fused(a, z_ok, c, d)
+            fb1 = replay.stats()["fp_fallbacks"]
+            with np.errstate(all="ignore", divide="raise"):
+                with pytest.raises(FloatingPointError):
+                    fp_inside_fused(a, b_bad, c, d)
+            assert replay.stats()["fp_fallbacks"] > fb1
+        finally:
+            replay_ir._replay.register_tape = orig_reg
+            replay.disable()
+    finally:
+        replay_ir._replay.register_tape = orig_reg
+        replay.disable()
+        replay.clear()
+        fuse.disable(keep_pool=True)

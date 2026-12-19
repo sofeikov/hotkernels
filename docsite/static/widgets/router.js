@@ -108,8 +108,8 @@ const HOOKS = {
 
 // Kernels written in C rather than assembly, and on which architecture.
 const C_KERNELS = {
-  cast_u8_f32: "ARM64", compress_i16: "ARM64", compress_u8: "ARM64", isin_i32: "ARM64",
-  maskfill_f32: "both", bincount_u8: "x86-64", count_nonzero_f64: "x86-64", clip_f64: "x86-64",
+  cast_u8_f32: "ARM64",
+  maskfill_f32: "x86-64", bincount_u8: "x86-64", count_nonzero_f64: "x86-64", clip_f64: "x86-64",
   argsort_f64: "both", argsort_i64: "both", argsort_u64: "both",
   nanmean_cols_f64: "both", nanstd_cols_f64: "both",
   nanmean_all_f64: "ARM64", nanstd_all_f64: "ARM64",
@@ -145,8 +145,14 @@ const MASK_TYPES = [
   T("int16 or uint16", kernel("compress_i16")), T("uint8, int8 or bool", kernel("compress_u8")), OTHER,
 ];
 const MASK_TYPE_TEXT = "elements are float64, int64, float32, int32, int16, uint16, uint8, int8 or bool: the compress kernels move them as 8-, 4-, 2- and 1-byte patterns";
-const FILL_TYPES = [T("float64 or int64", kernel("maskfill_f64")), T("float32 or int32", kernel("maskfill_f32")), OTHER];
-const FILL_TYPE_TEXT = "elements are float64, int64, float32 or int32: the maskfill kernels move them as 8- and 4-byte patterns";
+const FILL_TYPES = [
+  T("float64 or int64 (scalar v)", kernel("maskfill_f64")),
+  T("float32 or int32 (scalar v)", kernel("maskfill_f32")),
+  T("float64, int64 or uint64 (1D array v)", builtin("maskscatter_64", "two-pass scatter over non-zero mask chunks")),
+  T("float32, int32 or uint32 (1D array v)", builtin("maskscatter_32", "two-pass scatter over non-zero mask chunks")),
+  OTHER,
+];
+const FILL_TYPE_TEXT = "elements are float64, int64, float32 or int32 for scalar v (maskfill kernels), or float64, int64, uint64, float32, int32 or uint32 for a 1D array v of x's exact type (maskscatter loops)";
 const FILL_VALUE = "v is a value it takes for x's type: a Python float or int for float64; for int64 and int32 a Python int in range or the array's own scalar type (see Get started)";
 const SCATTER_TYPES = [T("float64, int64 or uint64", builtin("scatter_f64", "in the index's order")), T("float32, int32 or uint32", builtin("scatter_f32", "in the index's order")), OTHER];
 const SCATTER_TYPE_TEXT = "elements are float64, int64, uint64, float32, int32 or uint32: the binding's scatter loops move them as 8- and 4-byte patterns";
@@ -412,6 +418,19 @@ const STATEMENTS = [
     path: [
       { hook: "method", via: "np.take(a, idx) is a Python function that calls a.take(idx, axis=None, out=None, mode='raise').",
         checks: (c) => common(c, { layout: "a is in C order, of any number of dimensions: read flattened, or by rows with axis=0", given: [TAKE_INDEX, "axis left out or None, or the number 0 or -a.ndim; out left out or None; mode left out or 'raise'"] }) },
+    ],
+  },
+  { // hook_function.c call_take_along_axis and try_take_along_axis.
+    family: GATHER, code: "np.take_along_axis(arr, indices, axis=-1)", array: "arr",
+    types: [
+      T("float64, int64 or uint64", builtin("take_along_axis_64", "gathered along axis with unsigned bounds check")),
+      T("float32, int32 or uint32", builtin("take_along_axis_32", "gathered along axis with unsigned bounds check")),
+      OTHER,
+    ],
+    typeText: "elements of arr are integers or floats of 4 or 8 bytes; indices are any integer type (int8..uint64, not bool)",
+    extra: TAKE_EXTRA, detour: TAKE_DETOUR,
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "arr and indices are C-contiguous; non-axis dimensions match without broadcasting (or axis=None with 1D indices)", given: ["indices is a plain integer ndarray of at least one element; axis is None, an exact Python int, or omitted where NumPy defaults to -1"] }) },
     ],
   },
   { // hook_function.c call_ix, try_ix and ix_flat.

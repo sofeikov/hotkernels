@@ -38,6 +38,7 @@ PyObject *replay_str__seen = NULL;
 PyObject *replay_str_strict = NULL;
 PyObject *replay_str_doubted = NULL;
 PyObject *replay_str_doubtful = NULL;
+PyObject *replay_str_exposed = NULL;
 PyObject *replay_str_observer = NULL;
 size_t replay_total_scratch_bytes = 0;
 CodeEntry *replay_live_entries = NULL;
@@ -331,51 +332,6 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
         return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
     }
 
-    /* Fast path: try compiled outer-loop runner if registered for this code object. */
-    if (entry->outer_runner != NULL) {
-        int nargs = code->co_argcount;
-        PyObject *args_tup = PyTuple_New(nargs);
-        if (args_tup == NULL) {
-            return NULL;
-        }
-        int ok = 1;
-        for (int i = 0; i < nargs; i++) {
-            PyObject *v = frame_local_new_ref(frame, i);
-            if (v == NULL) {
-                if (PyErr_Occurred()) {
-                    Py_DECREF(args_tup);
-                    return NULL;
-                }
-                ok = 0;
-                break;
-            }
-            PyTuple_SET_ITEM(args_tup, i, v);
-        }
-        if (ok) {
-            PyObject *f_globals = frame->f_globals ? frame->f_globals : Py_None;
-            PyObject *f_builtins = frame->f_builtins ? frame->f_builtins : Py_None;
-            PyObject *cb_args[3] = {args_tup, f_globals, f_builtins};
-            replay_in_trace = 1;
-            PyObject *res = PyObject_Vectorcall(entry->outer_runner, cb_args, 3, NULL);
-            replay_in_trace = 0;
-            Py_DECREF(args_tup);
-            if (res == replay_trace_aborted_sentinel) {
-                Py_DECREF(res);
-                replay_g_stats.runtime_fallbacks++;
-                return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
-            }
-            if (res == NULL) {
-                frame_clear_and_pop_fast(tstate, frame);
-                return NULL;
-            }
-            replay_g_stats.hits++;
-            frame_clear_and_pop_fast(tstate, frame);
-            return res;
-        }
-        Py_DECREF(args_tup);
-        return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
-    }
-
 try_tapes:
     /* Fast path: try compiled tapes first. */
     if (entry->n_tapes > 0) {
@@ -405,7 +361,8 @@ try_tapes:
                 break;
             }
         }
-        if ((entry->n_tapes < MAX_TAPES || has_dead) && entry->trace_fails < MAX_TRACE_FAILS) {
+        if ((entry->n_tapes < MAX_TAPES || has_dead) && entry->trace_fails < MAX_TRACE_FAILS &&
+            !frame_has_pending_lazy_arg(code, frame)) {
             return invoke_trace_callback(tstate, frame, entry);
         }
         return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
@@ -509,49 +466,6 @@ py_supported(PyObject *self, PyObject *Py_UNUSED(ignored))
 }
 
 static PyObject *
-py_register_outer_loop(PyObject *self, PyObject *args)
-{
-    (void)self;
-    PyObject *code_obj, *runner;
-    if (!PyArg_ParseTuple(args, "O!O", &PyCode_Type, &code_obj, &runner)) {
-        return NULL;
-    }
-    if (!PyCallable_Check(runner)) {
-        PyErr_SetString(PyExc_TypeError, "runner must be callable");
-        return NULL;
-    }
-#if !REPLAY_SUPPORTED
-    Py_RETURN_FALSE;
-#else
-    void *extra = NULL;
-    if (PyUnstable_Code_GetExtra(code_obj, replay_code_extra_index, &extra) < 0) {
-        return NULL;
-    }
-    CodeEntry *entry = (extra == NULL || extra == REJECTED_SENTINEL) ? NULL : (CodeEntry *)extra;
-    if (entry == NULL) {
-        entry = replay_code_entry_alloc();
-        if (entry == NULL) {
-            return PyErr_NoMemory();
-        }
-        if (PyUnstable_Code_SetExtra(code_obj, replay_code_extra_index, entry) < 0) {
-            replay_code_entry_free(entry);
-            return NULL;
-        }
-    }
-    if (entry->gen != replay_generation) {
-        replay_code_entry_clear_tapes(entry);
-        entry->gen = replay_generation;
-        entry->calls = 0;
-        entry->trace_fails = 0;
-    }
-    entry->rejected = 0;
-    Py_XSETREF(entry->outer_runner, Py_NewRef(runner));
-    replay_g_stats.tapes_compiled++;
-    Py_RETURN_TRUE;
-#endif
-}
-
-static PyObject *
 py_stats(PyObject *self, PyObject *Py_UNUSED(ignored))
 {
     (void)self;
@@ -578,7 +492,6 @@ static PyMethodDef replay_methods[] = {
     {"is_enabled", py_is_enabled, METH_NOARGS, "is_enabled() -> bool"},
     {"supported", py_supported, METH_NOARGS, "supported() -> bool"},
     {"register_tape", replay_py_register_tape, METH_VARARGS, "register_tape(code, spec) -> bool"},
-    {"register_outer_loop", py_register_outer_loop, METH_VARARGS, "register_outer_loop(code, runner) -> bool"},
     {"reject_code", replay_py_reject_code, METH_VARARGS, "reject_code(code, permanent=False) -> None"},
     {"make_view", replay_py_make_view, METH_VARARGS, "make_view(base, shape, strides, offset, typenum) -> ndarray"},
     {"stats", py_stats, METH_NOARGS, "stats() -> dict"},
@@ -629,12 +542,14 @@ PyInit__replay(void)
     replay_str_strict = PyUnicode_InternFromString("strict");
     replay_str_doubted = PyUnicode_InternFromString("doubted");
     replay_str_doubtful = PyUnicode_InternFromString("doubtful");
+    replay_str_exposed = PyUnicode_InternFromString("exposed");
     replay_str_observer = PyUnicode_InternFromString("observer");
     if (replay_str__held == NULL || replay_str_node == NULL || replay_str_operation == NULL ||
         replay_str_failure == NULL || replay_str_value == NULL ||
         replay_str__steps == NULL || replay_str__seen == NULL ||
         replay_str_strict == NULL || replay_str_doubted == NULL ||
-        replay_str_doubtful == NULL || replay_str_observer == NULL) {
+        replay_str_doubtful == NULL || replay_str_exposed == NULL ||
+        replay_str_observer == NULL) {
         return NULL;
     }
 
@@ -678,6 +593,7 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "BUF_OUTPUT", BUF_OUTPUT) < 0 ||
         PyModule_AddIntConstant(m, "BUF_VIEW", BUF_VIEW) < 0 ||
         PyModule_AddIntConstant(m, "BUF_UNUSED", BUF_UNUSED) < 0 ||
+        PyModule_AddIntConstant(m, "BUF_LARGE_SCRATCH", BUF_LARGE_SCRATCH) < 0 ||
         PyModule_AddIntConstant(m, "IN_ARG_ARRAY", IN_ARG_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "IN_DICT_ARRAY", IN_DICT_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "IN_GLOBAL_ARRAY", IN_GLOBAL_ARRAY) < 0 ||
@@ -694,63 +610,51 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "IN_NP_SCALAR", IN_NP_SCALAR) < 0 ||
         PyModule_AddIntConstant(m, "IN_DICT_LAZY_ARRAY", IN_DICT_LAZY_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "IN_GLOBAL_LAZY_ARRAY", IN_GLOBAL_LAZY_ARRAY) < 0 ||
+        PyModule_AddIntConstant(m, "IN_DYN_INT", IN_DYN_INT) < 0 ||
         PyModule_AddIntConstant(m, "MAX_TAPE_SCRATCH_BYTES", (long)MAX_TAPE_SCRATCH_BYTES) < 0 ||
         PyModule_AddIntConstant(m, "MAX_TOTAL_SCRATCH_BYTES", (long)MAX_TOTAL_SCRATCH_BYTES) < 0 ||
         PyModule_AddIntConstant(m, "OP_MATMUL", OP_MATMUL) < 0 ||
         PyModule_AddIntConstant(m, "OP_UFUNC_UNARY", OP_UFUNC_UNARY) < 0 ||
         PyModule_AddIntConstant(m, "OP_UFUNC_BINARY", OP_UFUNC_BINARY) < 0 ||
-        PyModule_AddIntConstant(m, "OP_FUSED_ELEM", OP_FUSED_ELEM) < 0 ||
-        PyModule_AddIntConstant(m, "OP_FUSED_REDUCE", OP_FUSED_REDUCE) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SUM_ALL", OP_SUM_ALL) < 0 ||
-        PyModule_AddIntConstant(m, "OP_MEAN_ALL", OP_MEAN_ALL) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SUM_AXIS0", OP_SUM_AXIS0) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SUM_AXIS1", OP_SUM_AXIS1) < 0 ||
-        PyModule_AddIntConstant(m, "OP_MAX_AXIS1", OP_MAX_AXIS1) < 0 ||
+        PyModule_AddIntConstant(m, "OP_UFUNC_TERNARY", OP_UFUNC_TERNARY) < 0 ||
+        PyModule_AddIntConstant(m, "OP_UFUNC_SCALAR", OP_UFUNC_SCALAR) < 0 ||
+        PyModule_AddIntConstant(m, "OP_REDUCE", OP_REDUCE) < 0 ||
+        PyModule_AddIntConstant(m, "OP_ARGMIN", OP_ARGMIN) < 0 ||
         PyModule_AddIntConstant(m, "OP_COPY", OP_COPY) < 0 ||
-        PyModule_AddIntConstant(m, "OP_ZEROS", OP_ZEROS) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SET_DYN_IDX_CONST", OP_SET_DYN_IDX_CONST) < 0 ||
-        PyModule_AddIntConstant(m, "OP_ADD_DYN_IDX_CONST", OP_ADD_DYN_IDX_CONST) < 0 ||
-        PyModule_AddIntConstant(m, "OP_GET_DYN_IDX_SCALAR", OP_GET_DYN_IDX_SCALAR) < 0 ||
-        PyModule_AddIntConstant(m, "OP_GATHER_2D_ARANGE", OP_GATHER_2D_ARANGE) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SCATTER_ADD_2D_ARANGE", OP_SCATTER_ADD_2D_ARANGE) < 0 ||
-        PyModule_AddIntConstant(m, "OP_MASK_ZERO_LE", OP_MASK_ZERO_LE) < 0 ||
-        PyModule_AddIntConstant(m, "OP_CLIP_INPLACE", OP_CLIP_INPLACE) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SCALAR_UNARY", OP_SCALAR_UNARY) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SCALAR_BINARY", OP_SCALAR_BINARY) < 0 ||
-        PyModule_AddIntConstant(m, "OP_BUF_TO_SCALAR", OP_BUF_TO_SCALAR) < 0 ||
-        PyModule_AddIntConstant(m, "OP_OUTER_ADD_K1", OP_OUTER_ADD_K1) < 0 ||
-        PyModule_AddIntConstant(m, "OP_UFUNC_UNARY_GEN", OP_UFUNC_UNARY_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_UFUNC_BINARY_GEN", OP_UFUNC_BINARY_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_MATMUL_GEN", OP_MATMUL_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_REDUCE_LAST", OP_REDUCE_LAST) < 0 ||
-        PyModule_AddIntConstant(m, "OP_ARGMIN_LAST", OP_ARGMIN_LAST) < 0 ||
-        PyModule_AddIntConstant(m, "OP_COPY_STRIDED", OP_COPY_STRIDED) < 0 ||
+        PyModule_AddIntConstant(m, "OP_FILL", OP_FILL) < 0 ||
+        PyModule_AddIntConstant(m, "OP_CAST", OP_CAST) < 0 ||
         PyModule_AddIntConstant(m, "OP_CONST_BYTES", OP_CONST_BYTES) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SET_DYN_IDX_SCALAR", OP_SET_DYN_IDX_SCALAR) < 0 ||
-        PyModule_AddIntConstant(m, "OP_CAST_GEN", OP_CAST_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SET_STATIC_IDX_SCALAR", OP_SET_STATIC_IDX_SCALAR) < 0 ||
-        PyModule_AddIntConstant(m, "OP_UFUNC_SCALAR_GEN", OP_UFUNC_SCALAR_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_GET_DYN_ELEM", OP_GET_DYN_ELEM) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SET_DYN_ELEM", OP_SET_DYN_ELEM) < 0 ||
+        PyModule_AddIntConstant(m, "OP_WHERE", OP_WHERE) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BUF_TO_SCALAR", OP_BUF_TO_SCALAR) < 0 ||
+        PyModule_AddIntConstant(m, "OP_GET_ELEM", OP_GET_ELEM) < 0 ||
+        PyModule_AddIntConstant(m, "OP_SET_ELEM", OP_SET_ELEM) < 0 ||
+        PyModule_AddIntConstant(m, "OP_TAKE_AXIS", OP_TAKE_AXIS) < 0 ||
+        PyModule_AddIntConstant(m, "OP_GATHER_2D", OP_GATHER_2D) < 0 ||
+        PyModule_AddIntConstant(m, "OP_SCATTER", OP_SCATTER) < 0 ||
+        PyModule_AddIntConstant(m, "OP_MASK_ASSIGN", OP_MASK_ASSIGN) < 0 ||
+        PyModule_AddIntConstant(m, "OP_CHECK_COUNT", OP_CHECK_COUNT) < 0 ||
         PyModule_AddIntConstant(m, "OP_SET_DYN_CONST", OP_SET_DYN_CONST) < 0 ||
         PyModule_AddIntConstant(m, "OP_LOOP_BEGIN", OP_LOOP_BEGIN) < 0 ||
         PyModule_AddIntConstant(m, "OP_LOOP_END", OP_LOOP_END) < 0 ||
-        PyModule_AddIntConstant(m, "OP_COPY_VIEW", OP_COPY_VIEW) < 0 ||
+        PyModule_AddIntConstant(m, "OP_FUSED_ELEM", OP_FUSED_ELEM) < 0 ||
+        PyModule_AddIntConstant(m, "OP_FUSED_REDUCE", OP_FUSED_REDUCE) < 0 ||
+        PyModule_AddIntConstant(m, "OP_OUTER_ADD_K1", OP_OUTER_ADD_K1) < 0 ||
         PyModule_AddIntConstant(m, "OP_FUSED_SCALAR_LOOP", OP_FUSED_SCALAR_LOOP) < 0 ||
-        PyModule_AddIntConstant(m, "OP_WHERE", OP_WHERE) < 0 ||
-        PyModule_AddIntConstant(m, "OP_UFUNC_TERNARY_GEN", OP_UFUNC_TERNARY_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_FILL_VIEW", OP_FILL_VIEW) < 0 ||
-        PyModule_AddIntConstant(m, "OP_MASK_SET_SCALAR", OP_MASK_SET_SCALAR) < 0 ||
-        PyModule_AddIntConstant(m, "OP_MASK_UFUNC_SCALAR", OP_MASK_UFUNC_SCALAR) < 0 ||
-        PyModule_AddIntConstant(m, "OP_TAKE_AXIS", OP_TAKE_AXIS) < 0 ||
-        PyModule_AddIntConstant(m, "OP_GATHER_2D", OP_GATHER_2D) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SCATTER_AXIS", OP_SCATTER_AXIS) < 0 ||
-        PyModule_AddIntConstant(m, "OP_REDUCE_GEN", OP_REDUCE_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_ARGMIN_GEN", OP_ARGMIN_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_CHECK_COUNT", OP_CHECK_COUNT) < 0 ||
+        PyModule_AddIntConstant(m, "OP_FUSED_PROGRAM", OP_FUSED_PROGRAM) < 0 ||
+        PyModule_AddIntConstant(m, "OP_ROTATE", OP_ROTATE) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_HAS_INITIAL", RED_FLAG_HAS_INITIAL) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_KEEPDIMS", RED_FLAG_KEEPDIMS) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_WHERE_FALSE", RED_FLAG_WHERE_FALSE) < 0 ||
+        PyModule_AddIntConstant(m, "RED_FLAG_SCALAR_OUT", RED_FLAG_SCALAR_OUT) < 0 ||
+        PyModule_AddIntConstant(m, "ARGMIN_FLAG_KEEPDIMS", ARGMIN_FLAG_KEEPDIMS) < 0 ||
+        PyModule_AddIntConstant(m, "ARGMIN_FLAG_DYN_OUT", ARGMIN_FLAG_DYN_OUT) < 0 ||
+        PyModule_AddIntConstant(m, "SET_STORE", SET_STORE) < 0 ||
+        PyModule_AddIntConstant(m, "SET_ADD", SET_ADD) < 0 ||
+        PyModule_AddIntConstant(m, "SCATTER_SET", SCATTER_SET) < 0 ||
+        PyModule_AddIntConstant(m, "SCATTER_ADD_2D_ARANGE", SCATTER_ADD_2D_ARANGE) < 0 ||
+        PyModule_AddIntConstant(m, "MASK_SET", MASK_SET) < 0 ||
+        PyModule_AddIntConstant(m, "MASK_UFUNC", MASK_UFUNC) < 0 ||
+        PyModule_AddIntConstant(m, "MASK_ZERO_LE", MASK_ZERO_LE) < 0 ||
         PyModule_AddIntConstant(m, "FLAP_LOAD", FLAP_LOAD) < 0 ||
         PyModule_AddIntConstant(m, "FLAP_STORE", FLAP_STORE) < 0 ||
         PyModule_AddIntConstant(m, "FLAP_BINARY", FLAP_BINARY) < 0 ||
@@ -774,15 +678,6 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "BCAST_ROW_L", BCAST_ROW_L) < 0 ||
         PyModule_AddIntConstant(m, "BCAST_COL_R", BCAST_COL_R) < 0 ||
         PyModule_AddIntConstant(m, "BCAST_COL_L", BCAST_COL_L) < 0 ||
-        PyModule_AddIntConstant(m, "SUNARY_NEG", SUNARY_NEG) < 0 ||
-        PyModule_AddIntConstant(m, "SUNARY_LOG", SUNARY_LOG) < 0 ||
-        PyModule_AddIntConstant(m, "SUNARY_EXP", SUNARY_EXP) < 0 ||
-        PyModule_AddIntConstant(m, "SUNARY_SQRT", SUNARY_SQRT) < 0 ||
-        PyModule_AddIntConstant(m, "SUNARY_TANH", SUNARY_TANH) < 0 ||
-        PyModule_AddIntConstant(m, "SBIN_ADD", SBIN_ADD) < 0 ||
-        PyModule_AddIntConstant(m, "SBIN_SUB", SBIN_SUB) < 0 ||
-        PyModule_AddIntConstant(m, "SBIN_MUL", SBIN_MUL) < 0 ||
-        PyModule_AddIntConstant(m, "SBIN_DIV", SBIN_DIV) < 0 ||
         PyModule_AddIntConstant(m, "RET_ARRAY", RET_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "RET_INPUT_ARRAY", RET_INPUT_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "RET_FLOAT", RET_FLOAT) < 0 ||

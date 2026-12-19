@@ -195,7 +195,7 @@ def test_noncontiguous_and_broadcast_layouts(layout):
 
 
 def test_legacy_float64_fast_paths_preserved():
-    """Default-kwarg float64/float32 reductions still emit legacy opcodes rather than OP_REDUCE_GEN."""
+    """Default-kwarg float64/float32 reductions emit canonical `OP_REDUCE` ops."""
     from prototypes.lazy.replay_array import TracedArray
     from prototypes.lazy.replay_ir import _replay
     from prototypes.lazy.replay_tracer import _Tracer
@@ -209,14 +209,14 @@ def test_legacy_float64_fast_paths_preserved():
         call(TracedArray(arr, tr, bid))
         return [op["opcode"] for op in tr.ops]
 
-    assert _opcodes_for(x64, lambda a: a.sum()) == [_replay.OP_SUM_ALL]
-    assert _opcodes_for(x64, lambda a: a.mean()) == [_replay.OP_MEAN_ALL]
-    assert _opcodes_for(x64, lambda a: a.sum(axis=0)) == [_replay.OP_SUM_AXIS0]
-    assert _opcodes_for(x64, lambda a: a.sum(axis=1)) == [_replay.OP_SUM_AXIS1]
-    assert _opcodes_for(x64, lambda a: a.max(axis=1)) == [_replay.OP_MAX_AXIS1]
-    assert _replay.OP_REDUCE_LAST in _opcodes_for(x32, lambda a: a.sum(axis=-1))
-    assert _replay.OP_REDUCE_LAST in _opcodes_for(x32, lambda a: a.mean())
-    assert _replay.OP_REDUCE_LAST in _opcodes_for(x32, lambda a: a.var(axis=-1))
+    assert _opcodes_for(x64, lambda a: a.sum()) == [_replay.OP_REDUCE]
+    assert _opcodes_for(x64, lambda a: a.mean()) == [_replay.OP_REDUCE]
+    assert _opcodes_for(x64, lambda a: a.sum(axis=0)) == [_replay.OP_REDUCE]
+    assert _opcodes_for(x64, lambda a: a.sum(axis=1)) == [_replay.OP_REDUCE]
+    assert _opcodes_for(x64, lambda a: a.max(axis=1)) == [_replay.OP_REDUCE]
+    assert _replay.OP_REDUCE in _opcodes_for(x32, lambda a: a.sum(axis=-1))
+    assert _replay.OP_REDUCE in _opcodes_for(x32, lambda a: a.mean())
+    assert _replay.OP_REDUCE in _opcodes_for(x32, lambda a: a.var(axis=-1))
 
 
 def test_integer_wraparound_and_dirty_bools():

@@ -52,6 +52,14 @@ What the compiler does with `naive.c` (`clang -O3 -march=native`): the scalar lo
 - **Kept:** no
 - **Notes:** the verdict passes the rule and the change is still not worth having: few_selected 1.04x (1.07x to 1.09x from 65,536 to 1,048,576, but 0.81x at 1,024), half_selected 0.97x at every size, because every block pays the count and the branch. Four table steps for 32 `float32` cost 28 instruction slots and the four single copies 20, so there is little to win here; on `float64` the table path costs twice as much per block and the same change gave 1.24x.
 
+## 7. Skip empty 32-element blocks without touching `x` or `out`
+
+- **Idea:** mirror `compress_f64` attempt 3 (`test eax, eax; jz .Lnext_block` after `not eax`).
+- **check:** pass (50,327 cases)
+- **compare:** no significant difference, 1.009x [0.997 – 1.021]
+- **Kept:** no
+- **Notes:** `few_selected` gained 1.07x–1.19x at 64..262,144 elements but regressed to 0.86x–0.87x at 1M–4M; `half_selected` was 0.98x [0.96 – 1.00]. Reverted.
+
 ## Where it stands
 
 Final `judge run`:

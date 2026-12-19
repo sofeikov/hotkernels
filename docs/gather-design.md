@@ -110,7 +110,7 @@ Two forms are level, and are taken all the same, since they lose nothing: `float
 
 ## What is left
 
-- **`np.take_along_axis`**, which `skimage`'s CLAHE spends 87 ms of a 1,200 ms run in, builds a tuple of index arrays and calls `arr[...]` with it: a subscript of more than one part, which this hook passes on.
+- **`np.take_along_axis`**, which `skimage`'s CLAHE spends 87 ms of a 1,200 ms run in, builds a tuple of index arrays and calls `arr[...]` with it: a subscript of more than one part, which this hook passes on. It is now served by its own function hook (`function.take_along_axis`; see [indexing-parity-design.md](indexing-parity-design.md)).
 - **`AB[r, j]`**, the other half of SALib's resampling, is such a subscript too.
 - **An int32 index**, and bool and one-byte columns (the second comment on the issue). A narrower index would need a loop per index type; one-byte rows a piece of one byte.
 - **x86-64's figures**, above.

@@ -3441,6 +3441,129 @@ def maskfill_cases() -> Iterator[Case]:
     for spelling, function, _ in _ASSIGNMENTS[:3]:
         yield Case("maskfill", f"{spelling} with v=1.5 where mask is a view of x", partial(_overlapping, ORDINARY_N),
                    partial(function, 1.5), None)
+    yield from _maskscatter_cases()
+
+
+_MASKSCATTER_LOOPS = {
+    "f64": "maskscatter_64", "i64": "maskscatter_64", "u64": "maskscatter_64",
+    "f32": "maskscatter_32", "i32": "maskscatter_32", "u32": "maskscatter_32",
+    "u8": None, "i16": None,
+}
+
+
+def _assign_array(x: np.ndarray, mask: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Assign `x[mask] = v` in place and return `x`."""
+    x[mask] = v
+    return x
+
+
+def _maskscatter_make(dtype: str, shape: tuple[int, ...], mask_mode: str, seed: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build `(x, mask, v)` for an array-valued `x[mask] = v` case."""
+    rng = np.random.default_rng(seed)
+    n = int(np.prod(shape))
+    dt = np_dtype(dtype)
+    if np.issubdtype(dt, np.floating):
+        x = rng.standard_normal(n).astype(dt).reshape(shape)
+    else:
+        high = min(1000, int(np.iinfo(dt).max))
+        x = rng.integers(0, high, size=n, dtype=dt).reshape(shape)
+    if mask_mode == "all_false":
+        mask = np.zeros(shape, dtype=np.bool_)
+    elif mask_mode == "all_true":
+        mask = np.ones(shape, dtype=np.bool_)
+    elif mask_mode == "sparse":
+        mask = (rng.random(n) < 0.05).reshape(shape)
+    elif mask_mode == "dirty":
+        raw = (rng.random(n) < 0.5).astype(np.uint8)
+        raw[raw == 1] = rng.choice(np.array([1, 2, 127, 128, 255], dtype=np.uint8), int(raw.sum()))
+        mask = raw.view(np.bool_).reshape(shape)
+    else:
+        mask = (rng.random(n) < 0.5).reshape(shape)
+    count = int(mask.sum())
+    if np.issubdtype(dt, np.floating):
+        v = rng.standard_normal(count).astype(dt)
+    else:
+        high = min(1000, int(np.iinfo(dt).max))
+        v = rng.integers(0, high, size=count, dtype=dt)
+    return x, mask, v
+
+
+def _maskscatter_cases() -> Iterator[Case]:
+    """Yield test cases for `x[mask] = array_v`."""
+    for dtype, expected in _MASKSCATTER_LOOPS.items():
+        for n in (0, 1, 7, 16, 100, 8192, 8193):
+            for mode in ("all_false", "all_true", "sparse", "dense", "dirty"):
+                if n == 0 and mode != "dense":
+                    continue
+                yield Case("maskfill", f"x[mask] = array_v {dtype} n={n} {mode}",
+                           partial(_maskscatter_make, dtype, (n,), mode, seed=n + len(mode)),
+                           _assign_array, expected)
+        yield Case("maskfill", f"x[mask] = array_v {dtype} 2D",
+                   partial(_maskscatter_make, dtype, (19, 13), "dense", seed=7),
+                   _assign_array, expected)
+        yield Case("maskfill", f"x[mask] = array_v {dtype} 3D",
+                   partial(_maskscatter_make, dtype, (5, 7, 9), "dirty", seed=11),
+                   _assign_array, expected)
+
+    # Declined cases: broadcast len(v)==1, wrong len(v), wrong dtype, 2D v,
+    # overlapping views, read-only x, odd-byte offset views (taken), and
+    # np.putmask / np.copyto with array v (must not hit maskscatter).
+    def _bcast_one():
+        x, mask, _ = _maskscatter_make("f64", (20,), "all_true", seed=1)
+        return x, mask, np.array([3.5], dtype=np.float64)
+
+    def _wrong_len():
+        x, mask, v = _maskscatter_make("f64", (20,), "all_true", seed=2)
+        return x, mask, v[:-1]
+
+    def _wrong_dtype():
+        x, mask, v = _maskscatter_make("f64", (20,), "dense", seed=3)
+        return x, mask, v.astype(np.float32)
+
+    def _v_2d():
+        x, mask, v = _maskscatter_make("f64", (20,), "all_true", seed=4)
+        return x, mask, v.reshape(1, -1)
+
+    def _overlap_v():
+        buf = np.arange(32, dtype=np.float64)
+        mask = np.zeros(32, dtype=np.bool_)
+        mask[:8] = True
+        return buf, mask, buf[4:12]
+
+    def _readonly_x():
+        x, mask, v = _maskscatter_make("f64", (20,), "dense", seed=5)
+        x.flags.writeable = False
+        return x, mask, v
+
+    def _odd_offset():
+        xb = np.zeros(20 * 8 + 1, dtype=np.uint8)
+        x = xb[1:].view(np.float64)
+        x[:] = np.arange(20, dtype=np.float64)
+        mask = (np.arange(20) % 2) == 0
+        vb = np.zeros(10 * 8 + 3, dtype=np.uint8)
+        v = vb[3:].view(np.float64)
+        v[:] = np.arange(10, dtype=np.float64) * 10.0
+        return x, mask, v
+
+    def _putmask_array(x, mask, v):
+        np.putmask(x, mask, v)
+        return x
+
+    def _copyto_array(x, mask, v):
+        np.copyto(x, v, where=mask)
+        return x
+
+    yield Case("maskfill", "x[mask] = array_v len(v)==1 broadcast", _bcast_one, _assign_array, None)
+    yield Case("maskfill", "x[mask] = array_v wrong len(v) raises", _wrong_len, _assign_array, None)
+    yield Case("maskfill", "x[mask] = array_v wrong v dtype", _wrong_dtype, _assign_array, None)
+    yield Case("maskfill", "x[mask] = array_v 2D v", _v_2d, _assign_array, None)
+    yield Case("maskfill", "x[mask] = array_v overlapping x and v", _overlap_v, _assign_array, None)
+    yield Case("maskfill", "x[mask] = array_v readonly x", _readonly_x, _assign_array, None)
+    yield Case("maskfill", "x[mask] = array_v odd-byte offset", _odd_offset, _assign_array, "maskscatter_64")
+    yield Case("maskfill", "np.putmask(x, mask, array_v) declined",
+               partial(_maskscatter_make, "f64", (20,), "dense", seed=6), _putmask_array, None)
+    yield Case("maskfill", "np.copyto(x, array_v, where=mask) declined",
+               partial(_maskscatter_make, "f64", (20,), "all_true", seed=8), _copyto_array, None)
 
 
 # Element types of the scatter cases, and the loop that takes each. The loops
@@ -14734,6 +14857,125 @@ def _take_layout_cases() -> Iterator[Case]:
                lambda index: index.view(np.float64)[index], "take_64")
 
 
+_TAA_LOOPS = {
+    "f64": "take_along_axis_64", "i64": "take_along_axis_64", "u64": "take_along_axis_64",
+    "f32": "take_along_axis_32", "i32": "take_along_axis_32", "u32": "take_along_axis_32",
+    "u8": None, "i16": None,
+}
+_TAA_INDEX_DTYPES = ("i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64")
+
+
+def _taa_make(dtype: str, a_shape: tuple[int, ...], idx_dtype: str, idx_shape: tuple[int, ...],
+              axis: int | None, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """Build `(arr, indices)` for a valid `np.take_along_axis` case."""
+    rng = np.random.default_rng(seed)
+    dt = np_dtype(dtype)
+    idt = np_dtype(idx_dtype)
+    n = int(np.prod(a_shape))
+    if np.issubdtype(dt, np.floating):
+        arr = rng.standard_normal(n).astype(dt).reshape(a_shape)
+    else:
+        high = min(1000, int(np.iinfo(dt).max))
+        arr = rng.integers(0, high, size=n, dtype=dt).reshape(a_shape)
+    bound = n if axis is None else a_shape[axis]
+    idx = rng.integers(0, bound, size=int(np.prod(idx_shape)), dtype=idt).reshape(idx_shape)
+    return arr, idx
+
+
+def _taa_call(axis, arr, idx):
+    """Call `np.take_along_axis(arr, idx, axis=axis)`."""
+    return np.take_along_axis(arr, idx, axis=axis)
+
+
+def _taa_default(arr, idx):
+    """Call `np.take_along_axis(arr, idx)` with default `axis`."""
+    return np.take_along_axis(arr, idx)
+
+
+def _taa_keywords(arr, idx):
+    """Call `np.take_along_axis` with keyword arguments."""
+    return np.take_along_axis(arr=arr, indices=idx, axis=-1)
+
+
+def take_along_axis_cases() -> Iterator[Case]:
+    """Yield test cases for `np.take_along_axis`."""
+    for dtype, expected in _TAA_LOOPS.items():
+        for idx_dtype in _TAA_INDEX_DTYPES:
+            yield Case("take_along_axis", f"{dtype} idx={idx_dtype} 2D axis=-1",
+                       partial(_taa_make, dtype, (17, 23), idx_dtype, (17, 31), -1, seed=1),
+                       partial(_taa_call, -1), expected)
+        yield Case("take_along_axis", f"{dtype} idx=i64 2D axis=0",
+                   partial(_taa_make, dtype, (19, 13), "i64", (25, 13), 0, seed=2),
+                   partial(_taa_call, 0), expected)
+        yield Case("take_along_axis", f"{dtype} idx=u16 3D axis=1",
+                   partial(_taa_make, dtype, (4, 9, 11), "u16", (4, 7, 11), 1, seed=3),
+                   partial(_taa_call, 1), expected)
+        yield Case("take_along_axis", f"{dtype} idx=i32 axis=None",
+                   partial(_taa_make, dtype, (5, 7), "i32", (15,), None, seed=4),
+                   partial(_taa_call, None), expected)
+        yield Case("take_along_axis", f"{dtype} idx=u16 default axis",
+                   partial(_taa_make, dtype, (7, 13), "u16", (7, 5), -1, seed=5),
+                   _taa_default, expected)
+        yield Case("take_along_axis", f"{dtype} keepdims (17, 1)",
+                   partial(_taa_make, dtype, (17, 23), "i64", (17, 1), -1, seed=6),
+                   partial(_taa_call, -1), expected)
+
+    # CLAHE shape from skimage_pipeline.
+    yield Case("take_along_axis", "CLAHE (81,256) x (81,1024) u16",
+               partial(_taa_make, "i64", (81, 256), "u16", (81, 1024), -1, seed=9),
+               partial(_taa_call, -1), "take_along_axis_64")
+    # Keyword arguments.
+    yield Case("take_along_axis", "keyword args f64 u16",
+               partial(_taa_make, "f64", (11, 17), "u16", (11, 29), -1, seed=10),
+               _taa_keywords, "take_along_axis_64")
+
+    # Negative and out-of-range indices (first, middle, last) must decline to NumPy.
+    for pos_name, pos in (("first", 0), ("mid", 5), ("last", 9)):
+        for bad_val in (-1, 100):
+            def _bad_idx(pos=pos, bad_val=bad_val):
+                arr, idx = _taa_make("f64", (4, 10), "i64", (4, 10), -1, seed=12)
+                idx.ravel()[pos] = bad_val
+                return arr, idx
+            yield Case("take_along_axis", f"bad idx {bad_val} at {pos_name}", _bad_idx, partial(_taa_call, -1), None)
+
+    # Odd-byte offset views (taken).
+    def _odd_taa():
+        ab = np.zeros(4 * 8 * 8 + 1, dtype=np.uint8)
+        arr = ab[1:].view(np.float64).reshape(4, 8)
+        arr[:] = np.arange(32, dtype=np.float64).reshape(4, 8)
+        ib = np.zeros(4 * 12 * 2 + 1, dtype=np.uint8)
+        idx = ib[1:].view(np.uint16).reshape(4, 12)
+        idx[:] = (np.arange(48, dtype=np.uint16) % 8).reshape(4, 12)
+        return arr, idx
+
+    yield Case("take_along_axis", "odd-byte offset f64 u16", _odd_taa, partial(_taa_call, -1), "take_along_axis_64")
+
+    # Declined: broadcast mismatch, non-integer/bool index, Fortran order, empty, subclass, np.int64 axis.
+    yield Case("take_along_axis", "broadcast mismatch declined",
+               lambda: (np.zeros((4, 10), np.float64), np.zeros((1, 5), np.int64)),
+               partial(_taa_call, -1), None)
+    yield Case("take_along_axis", "bool index declined",
+               lambda: (np.zeros((4, 10), np.float64), np.zeros((4, 2), np.bool_)),
+               partial(_taa_call, -1), None)
+    yield Case("take_along_axis", "float index declined",
+               lambda: (np.zeros((4, 10), np.float64), np.zeros((4, 2), np.float64)),
+               partial(_taa_call, -1), None)
+    yield Case("take_along_axis", "Fortran arr declined",
+               lambda: (np.asfortranarray(np.arange(40, dtype=np.float64).reshape(4, 10)),
+                        np.zeros((4, 5), np.int64)),
+               partial(_taa_call, -1), None)
+    yield Case("take_along_axis", "empty arr declined",
+               lambda: (np.zeros((4, 0), np.float64), np.zeros((4, 0), np.int64)),
+               partial(_taa_call, -1), None)
+    yield Case("take_along_axis", "subclass declined",
+               lambda: (np.arange(40, dtype=np.float64).reshape(4, 10).view(_Subclass),
+                        np.zeros((4, 5), np.int64)),
+               partial(_taa_call, -1), None)
+    yield Case("take_along_axis", "np.int64 axis declined",
+               partial(_taa_make, "f64", (4, 10), "i64", (4, 5), 0, seed=13),
+               partial(_taa_call, np.int64(0)), None)
+
+
 def take_cases() -> Iterator[Case]:
     """Yield the cases of gathering by an integer index: `a[idx]`, `np.take(a, idx)` and `a.take(idx)`."""
     yield from _take_value_cases()
@@ -15140,6 +15382,7 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "lexsort": lexsort_cases,
     "ufunc": ufunc_cases,
     "take": take_cases,
+    "take_along_axis": take_along_axis_cases,
     "nanargmax": nanargmax_cases,
     "mean": mean_cases,
     "flatnonzero": flatnonzero_cases,
