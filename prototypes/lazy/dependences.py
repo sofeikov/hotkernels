@@ -441,6 +441,7 @@ def _collect_accesses(
     non_affine_dyn: set[int] = set()
     loop_begin = codes["OP_LOOP_BEGIN"]
     loop_end = codes["OP_LOOP_END"]
+    rotate_op = codes.get("OP_ROTATE", -1)
     set_dyn_const = codes["OP_SET_DYN_CONST"]
     get_elem = codes["OP_GET_ELEM"]
     set_elem = codes["OP_SET_ELEM"]
@@ -454,7 +455,7 @@ def _collect_accesses(
             unknown = True
             continue
         oc = int(op.get("opcode", -1))
-        if oc in (loop_begin, loop_end):
+        if oc in (loop_begin, loop_end, rotate_op):
             continue
         if oc == set_dyn_const:
             slot = op.get("dyn_idx")
@@ -981,7 +982,18 @@ def _classify_one(
     count = int(bop.get("n", 0))
     scope_slots = set(slot_bounds)
     accesses, scalar_ops, unknown = _collect_accesses(body_ops, bufs, scope_slots, all_loop_slots)
-    private_roots = _private_scratch_roots(accesses, bufs, live_out_roots)
+    rotated_roots: set[int] = set()
+    rot_code = _opcodes().get("OP_ROTATE", -1)
+    for op in body_ops:
+        if isinstance(op, dict) and int(op.get("opcode", -1)) == rot_code:
+            for key in ("from_bufs", "to_bufs"):
+                for bid in op.get(key, ()):
+                    if isinstance(bid, int) and 0 <= bid < len(bufs):
+                        rotated_roots.add(_root_offset(bufs, bid)[0])
+    private_roots = tuple(
+        r for r in _private_scratch_roots(accesses, bufs, live_out_roots)
+        if r not in rotated_roots
+    )
     private_set = set(private_roots)
     _derive_range_neighbors(accesses, scope_slots, private_set)
     carried, all_reductions = _scalar_state(scalar_ops)
@@ -1044,10 +1056,42 @@ def _classify_one(
     }
     multi_slot = len(term_slots) > 1
 
+    for root in sorted(rotated_roots):
+        dependence = True
+        key = (root, "write", "read", None)
+        if key not in seen_dep:
+            seen_dep.add(key)
+            dependences.append(Dependence(root=root, source="write", sink="read", distance=None))
+        add_reason(f"cyclic buffer rotation on root {root}")
+
+    has_view_stencil = False
+    if rotated_roots:
+        rot_read_layouts = {
+            (a.const, bufs[a.source].shape, bufs[a.source].strides)
+            for a in public_accesses if a.root in rotated_roots and a.mode == "read"
+        }
+        rot_write_layouts = {
+            (a.const, bufs[a.source].shape, bufs[a.source].strides)
+            for a in public_accesses if a.root in rotated_roots and a.mode == "write"
+        }
+        if len(rot_read_layouts) > 1 or (rot_read_layouts and rot_write_layouts and rot_read_layouts != rot_write_layouts):
+            has_view_stencil = True
+    if not has_view_stencil:
+        for root, items in by_root.items():
+            writes = [a for a in items if a.mode == "write"]
+            reads = [a for a in items if a.mode == "read"]
+            if not writes or not reads:
+                continue
+            write_layouts = {(a.const, bufs[a.source].shape, bufs[a.source].strides) for a in writes}
+            read_layouts = {(a.const, bufs[a.source].shape, bufs[a.source].strides) for a in reads}
+            if read_layouts != write_layouts:
+                has_view_stencil = True
+                break
+
     if unknown:
         kind = UNKNOWN
     elif dependence:
-        if has_neighbor and (multi_slot or multi_side):
+        if (has_neighbor and (multi_slot or multi_side)) or (has_view_stencil and target_slot not in term_slots):
             kind = STENCIL
             add_reason("multi-axis or multi-sided affine neighbour dependence")
         else:

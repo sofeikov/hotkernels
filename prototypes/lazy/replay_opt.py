@@ -140,7 +140,34 @@ def _fuse_elementwise_dags(
     out_ops: list[dict[str, Any]] = []
     n_ops = len(ops)
     seg_start = 0
-    barriers = (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END, _replay.OP_SET_DYN_CONST)
+    barriers = (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END, _replay.OP_SET_DYN_CONST, _replay.OP_ROTATE)
+
+    def _c_strides(shape: tuple[int, ...], itemsize: int = 8) -> tuple[int, ...]:
+        """Compute C-contiguous byte strides for a shape."""
+        strides = [0] * len(shape)
+        acc = itemsize
+        for axis in range(len(shape) - 1, -1, -1):
+            strides[axis] = acc
+            acc *= shape[axis]
+        return tuple(strides)
+
+    def _leaf_layout_key(bid: int) -> tuple[Any, ...]:
+        """Compute a canonical view-identity key for deduplicating identical leaf views."""
+        total_off = 0
+        dyn_terms: dict[int, int] = {}
+        cur = bid
+        seen: set[int] = set()
+        while 0 <= cur < len(bufs) and bufs[cur].parent >= 0 and cur not in seen:
+            seen.add(cur)
+            info = bufs[cur]
+            total_off += info.offset
+            for slot, coeff in info.dyn_terms:
+                if coeff:
+                    dyn_terms[slot] = dyn_terms.get(slot, 0) + coeff
+            cur = info.parent
+        b = bufs[bid]
+        dyn_key = tuple(sorted((s, c) for s, c in dyn_terms.items() if c))
+        return (cur, total_off, dyn_key, b.typenum, b.shape, b.strides)
 
     def _safe_inplace_overlap(out_bid: int, leaf_bids: list[int]) -> bool:
         """Return True if `out_bid` either avoids aliasing `leaf_bids` or matches identically."""
@@ -204,35 +231,62 @@ def _fuse_elementwise_dags(
             return True
 
         consumed: set[int] = set()
-        replacements: dict[int, dict[str, Any]] = {}
+        replacements: dict[int, list[dict[str, Any]]] = {}
 
         # Walk backwards from potential root ops to build maximal fusable DAGs.
         for root_idx in range(len(seg) - 1, -1, -1):
             if root_idx in consumed:
                 continue
             root_op = seg[root_idx]
-            if not _is_elementwise_fusable(root_op, bufs, fuse):
-                continue
-            out_b = root_op["out"]
-            if _root_of(bufs, out_b) in side_effect_roots:
-                continue
-            # Do not fuse a pure `np.where` whose condition is already a standalone array
-            # unless something else fuses with it; handle `maximum(s, v)` for parity too.
-            if bufs[out_b].typenum != _replay.NPY_DOUBLE:
+            trailing_copy = False
+            copy_src_b = -1
+            copy_dst_b = -1
+            dag_root_idx = root_idx
+            if root_op["opcode"] == _replay.OP_COPY:
+                in_b = root_op.get("in_bufs", ())
+                if len(in_b) != 1:
+                    continue
+                copy_src_b = in_b[0]
+                copy_dst_b = root_op["out"]
+                if (not _can_inline(copy_src_b, root_idx)
+                        or def_pos[copy_src_b] in consumed
+                        or not _is_f64_buf(bufs, copy_src_b)
+                        or not _is_f64_buf(bufs, copy_dst_b)
+                        or bufs[copy_src_b].shape != bufs[copy_dst_b].shape):
+                    continue
+                trailing_copy = True
+                dag_root_idx = def_pos[copy_src_b]
+                out_b = copy_dst_b
+            elif _is_elementwise_fusable(root_op, bufs, fuse):
+                out_b = root_op["out"]
+                if bufs[out_b].typenum != _replay.NPY_DOUBLE:
+                    continue
+            else:
                 continue
 
             todo: list[Any] = []
             node_to_op_idx: dict[int, int] = {}
             leaf_bufs: dict[int, int] = {}
+            leaf_by_key: dict[tuple[Any, ...], Any] = {}
+            leaf_first_use: dict[int, int] = {}
             op_idx_to_node: dict[int, Any] = {}
             counter = [0]
 
-            def _make_leaf(bid: int) -> Any:
-                """Create a `fuse.Node` leaf placeholder for tape buffer `bid`."""
+            def _make_leaf(bid: int, use_idx: int) -> Any:
+                """Create (or reuse) a `fuse.Node` leaf placeholder for tape buffer `bid`."""
+                root = _root_of(bufs, bid)
+                prev_use = leaf_first_use.get(root)
+                if prev_use is None or use_idx < prev_use:
+                    leaf_first_use[root] = use_idx
+                key = _leaf_layout_key(bid)
+                existing = leaf_by_key.get(key)
+                if existing is not None:
+                    return existing
                 counter[0] += 1
                 dtype = _typenum_to_dtype(bufs[bid].typenum)
                 node = fuse.Node(counter[0], "array", None, (), {}, bufs[bid].shape, dtype, value=None)
                 leaf_bufs[id(node)] = bid
+                leaf_by_key[key] = node
                 return node
 
             def _build_node(idx: int) -> Any:
@@ -249,7 +303,7 @@ def _fuse_elementwise_dags(
                     if _can_inline(in_b, idx) and def_pos[in_b] not in consumed:
                         args.append(_build_node(def_pos[in_b]))
                     else:
-                        args.append(_make_leaf(in_b))
+                        args.append(_make_leaf(in_b, idx))
                     call_op = op["ufunc"]
                 elif oc == _replay.OP_UFUNC_BINARY:
                     sub = op.get("subop")
@@ -261,13 +315,13 @@ def _fuse_elementwise_dags(
                         if _can_inline(in_b, idx) and def_pos[in_b] not in consumed:
                             args.append(_build_node(def_pos[in_b]))
                         else:
-                            args.append(_make_leaf(in_b))
+                            args.append(_make_leaf(in_b, idx))
                     elif sub == _replay.BCAST_SCALAR_R or in_bufs[1] < 0:
                         in_b = in_bufs[0]
                         if _can_inline(in_b, idx) and def_pos[in_b] not in consumed:
                             args.append(_build_node(def_pos[in_b]))
                         else:
-                            args.append(_make_leaf(in_b))
+                            args.append(_make_leaf(in_b, idx))
                         k, s, cv = _scalar_desc_of(op, 1)
                         args.append(_alloc_placeholder(s) if k == 1 else cv)
                     else:
@@ -275,7 +329,7 @@ def _fuse_elementwise_dags(
                             if _can_inline(b, idx) and def_pos[b] not in consumed:
                                 args.append(_build_node(def_pos[b]))
                             else:
-                                args.append(_make_leaf(b))
+                                args.append(_make_leaf(b, idx))
                     call_op = op["ufunc"]
                 else:
                     # OP_WHERE
@@ -283,7 +337,7 @@ def _fuse_elementwise_dags(
                     if _can_inline(cond_b, idx) and def_pos[cond_b] not in consumed:
                         args.append(_build_node(def_pos[cond_b]))
                     else:
-                        args.append(_make_leaf(cond_b))
+                        args.append(_make_leaf(cond_b, idx))
                     for side, b in ((0, x_b), (1, y_b)):
                         if b < 0:
                             k, s, cv = _scalar_desc_of(op, side)
@@ -291,7 +345,7 @@ def _fuse_elementwise_dags(
                         elif _can_inline(b, idx) and def_pos[b] not in consumed:
                             args.append(_build_node(def_pos[b]))
                         else:
-                            args.append(_make_leaf(b))
+                            args.append(_make_leaf(b, idx))
                     call_op = np.where
                 counter[0] += 1
                 node = fuse.Node(
@@ -303,30 +357,46 @@ def _fuse_elementwise_dags(
                 todo.append(node)
                 return node
 
-            _build_node(root_idx)
-            # Only fuse multi-op DAGs, or `maximum(s, v)` (matches existing `fuse_max_s_v_f64` fast path).
-            if len(todo) < 2 and not (
-                root_op["opcode"] == _replay.OP_UFUNC_BINARY
-                and root_op.get("ufunc") is np.maximum
-                and root_op.get("subop") in (_replay.BCAST_SCALAR_L, _replay.BCAST_SCALAR_R)
+            _build_node(dag_root_idx)
+            # Only fuse multi-op DAGs, trailing copies of elementwise ops, `maximum(s, v)`,
+            # or large/non-contiguous single ops.
+            dag_root_op = seg[dag_root_idx]
+            nelems_est = int(np.prod(bufs[out_b].shape)) if bufs[out_b].shape else 1
+            is_large_or_strided = (
+                nelems_est > fuse.BLOCK_ELEMENTS
+                or not bufs[out_b].contiguous
+                or any(not bufs[b].contiguous for b in leaf_bufs.values())
+            )
+            if len(todo) < 2 and not trailing_copy and not is_large_or_strided and not (
+                dag_root_op["opcode"] == _replay.OP_UFUNC_BINARY
+                and dag_root_op.get("ufunc") is np.maximum
+                and dag_root_op.get("subop") in (_replay.BCAST_SCALAR_L, _replay.BCAST_SCALAR_R)
             ):
                 continue
 
             # Ensure no intervening op between min(dag) and root_idx writes to any leaf root or out_b.
             dag_indices = set(op_idx_to_node.keys())
+            if trailing_copy:
+                dag_indices.add(root_idx)
             op_idx_to_node.clear()
             todo.reverse()
             min_idx = min(dag_indices)
             leaf_id_list = list(leaf_bufs.values())
-            watched_roots = {_root_of(bufs, b) for b in leaf_id_list}
+            need_copy_out = False
             if not _safe_inplace_overlap(out_b, leaf_id_list):
-                continue
+                if trailing_copy:
+                    # Keep the original scratch buffer + OP_COPY instead of overwriting aliased dst.
+                    out_b = copy_src_b
+                    need_copy_out = True
+                else:
+                    need_copy_out = True
             blocked = False
             for mid in range(min_idx, root_idx):
                 if mid in dag_indices:
                     continue
                 for w in _op_writes(seg[mid]):
-                    if _root_of(bufs, w) in watched_roots or _root_of(bufs, w) == _root_of(bufs, out_b):
+                    wr = _root_of(bufs, w)
+                    if wr in leaf_first_use and mid > leaf_first_use[wr]:
                         blocked = True
                         break
                 if blocked:
@@ -376,7 +446,8 @@ def _fuse_elementwise_dags(
 
             nelems = int(np.prod(bufs[out_b].shape)) if bufs[out_b].shape else 1
             # Small single-kernel contiguous fast path: invoke kernel directly via OP_FUSED_ELEM.
-            if (len(group.steps) == 1
+            if (not need_copy_out
+                    and len(group.steps) == 1
                     and nelems <= fuse.BLOCK_ELEMENTS
                     and len(array_bufs) <= 4
                     and len(scalar_kinds) <= 2
@@ -406,7 +477,7 @@ def _fuse_elementwise_dags(
                                 new_op[f"in_scalar{pos}"] = scalar_slots[si]
                             else:
                                 new_op[f"c{pos}"] = scalar_consts[si]
-                        replacements[root_idx] = new_op
+                        replacements[root_idx] = [new_op]
                         consumed.update(dag_indices - {root_idx})
                         continue
 
@@ -418,10 +489,25 @@ def _fuse_elementwise_dags(
                 prog_cap = _fused.compile_program(group.steps, group.arrays, len(scalar_kinds))
             except Exception:  # noqa: BLE001 - fall back to unfused ops if compile_program declines
                 continue
-            replacements[root_idx] = {
+            target_b = out_b
+            emitted: list[dict[str, Any]] = []
+            copy_dst_final = copy_dst_b if trailing_copy else out_b
+            if need_copy_out and not trailing_copy:
+                # Shifted-alias in-place root op: write to fresh contiguous scratch, then OP_COPY back.
+                shape = bufs[out_b].shape
+                tmp_b = len(bufs)
+                bufs.append(_BufInfo(
+                    kind=_replay.BUF_SCRATCH,
+                    typenum=_replay.NPY_DOUBLE,
+                    shape=shape,
+                    strides=_c_strides(shape),
+                    contiguous=True,
+                ))
+                target_b = tmp_b
+            prog_op = {
                 "opcode": _replay.OP_FUSED_PROGRAM,
                 "in_bufs": tuple(array_bufs),
-                "out": out_b,
+                "out": target_b,
                 "fused_prog": {
                     "prog_cap": prog_cap,
                     "exec_cap": exec_cap,
@@ -432,13 +518,25 @@ def _fuse_elementwise_dags(
                     "block": fuse.BLOCK_ELEMENTS,
                 },
             }
+            emitted.append(prog_op)
+            if need_copy_out:
+                emitted.append({
+                    "opcode": _replay.OP_COPY,
+                    "in_bufs": (target_b,),
+                    "out": copy_dst_final,
+                })
+            replacements[root_idx] = emitted
             consumed.update(dag_indices - {root_idx})
 
-        return [
-            replacements[idx] if idx in replacements else op
-            for idx, op in enumerate(seg)
-            if idx not in consumed
-        ]
+        out_seg: list[dict[str, Any]] = []
+        for idx, op in enumerate(seg):
+            if idx in consumed:
+                continue
+            if idx in replacements:
+                out_seg.extend(replacements[idx])
+            else:
+                out_seg.append(op)
+        return out_seg
 
     for idx in range(n_ops):
         if ops[idx]["opcode"] in barriers:
@@ -506,6 +604,11 @@ def _remap_op_bufs(op: dict[str, Any], remap: dict[int, int], remap_writes: bool
         fp = op.get("fused_prog")
         if fp is not None and "array_bufs" in fp:
             fp["array_bufs"] = tuple(_resolve_remap(remap, b) if b >= 0 else b for b in fp["array_bufs"])
+    if op["opcode"] == _replay.OP_ROTATE:
+        if "from_bufs" in op:
+            op["from_bufs"] = tuple(_resolve_remap(remap, b) if b >= 0 else b for b in op["from_bufs"])
+        if "to_bufs" in op:
+            op["to_bufs"] = tuple(_resolve_remap(remap, b) if b >= 0 else b for b in op["to_bufs"])
     if op["opcode"] == _replay.OP_FUSED_SCALAR_LOOP:
         flap = op.get("flap", {})
         for step in flap.get("steps", ()):
@@ -550,7 +653,7 @@ def _optimize_tape(
     for op in ops:
         _remap_op_bufs(op, remap, remap_writes=False)
         oc = op["opcode"]
-        if oc in (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END, _replay.OP_SET_DYN_CONST):
+        if oc in (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END, _replay.OP_SET_DYN_CONST, _replay.OP_ROTATE):
             unary_cache.clear()
             continue
         if oc == _replay.OP_UFUNC_UNARY:
@@ -785,12 +888,18 @@ def _optimize_tape(
                 last_use[bid] = max(lu, loop_end)
 
     # Map each dead scratch buffer to a reusable canonical scratch slot of identical (typenum, shape).
+    rotated_bufs: set[int] = set()
+    for op in ops:
+        if op["opcode"] == _replay.OP_ROTATE:
+            rotated_bufs.update(op.get("from_bufs", ()))
+            rotated_bufs.update(op.get("to_bufs", ()))
     scratch_pool: dict[tuple[int, tuple[int, ...]], list[tuple[int, int]]] = {}
     buf_remap: dict[int, int] = {}
     scratch_ids = sorted(
         (
             bid for bid, b in enumerate(bufs)
-            if b.kind == _replay.BUF_SCRATCH and bid in first_use and bid not in output_buf_ids
+            if (b.kind == _replay.BUF_SCRATCH and bid in first_use
+                and bid not in output_buf_ids and bid not in rotated_bufs)
         ),
         key=lambda bid: first_use[bid],
     )

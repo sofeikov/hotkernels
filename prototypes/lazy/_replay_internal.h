@@ -276,6 +276,7 @@ enum {
     BUF_OUTPUT = 2,
     BUF_VIEW = 3,
     BUF_UNUSED = 4,
+    BUF_LARGE_SCRATCH = 5,
 };
 
 typedef struct {
@@ -815,6 +816,7 @@ enum {
     IN_NP_SCALAR = 12,     /* exact NumPy scalar argument (type + raw bytes) */
     IN_DICT_LAZY_ARRAY = 13,   /* concrete LazyArray leaf or ndarray at localsplus[arg_idx][key] */
     IN_GLOBAL_LAZY_ARRAY = 14, /* concrete LazyArray leaf or ndarray at f_globals[key] */
+    IN_DYN_INT = 15,           /* non-negative int arg stored into dyn_ints[dyn_offset] */
 };
 
 typedef struct {
@@ -887,7 +889,16 @@ enum {
     OP_OUTER_ADD_K1 = 25,
     OP_FUSED_SCALAR_LOOP = 26,
     OP_FUSED_PROGRAM = 27,
+    OP_ROTATE = 28,
 };
+
+#define MAX_ROTATE_BUFS 16
+
+typedef struct {
+    int count;
+    int from_bufs[MAX_ROTATE_BUFS];
+    int to_bufs[MAX_ROTATE_BUFS];
+} RotateSpec;
 
 enum {
     RED_FLAG_HAS_INITIAL = 1,
@@ -1078,6 +1089,8 @@ typedef struct {
     npy_intp idx_const[MAX_DIMS];
     int flap_index;        /* index into Tape.flaps for OP_FUSED_SCALAR_LOOP, else -1 */
     int fused_prog_idx;    /* index into Tape.fused_progs for OP_FUSED_PROGRAM, else -1 */
+    int count_dyn_idx;     /* dyn_ints slot holding dynamic trip count for OP_LOOP_BEGIN/END, else -1 */
+    int rotate_idx;        /* index into Tape.rotates for OP_ROTATE, else -1 */
 } TapeOp;
 
 enum {
@@ -1144,6 +1157,9 @@ typedef struct Tape {
     int n_fused_progs;
     FusedProgSpec *fused_progs;
 
+    int n_rotates;
+    RotateSpec *rotates;
+
     int n_rets;
     int ret_root;
     RetNode *rets;
@@ -1157,7 +1173,6 @@ typedef struct CodeEntry {
     int trace_fails;
     int n_tapes;
     Tape *tapes[MAX_TAPES];
-    PyObject *outer_runner;
     struct CodeEntry *prev;
     struct CodeEntry *next;
 } CodeEntry;

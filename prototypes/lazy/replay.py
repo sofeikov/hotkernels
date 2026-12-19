@@ -56,7 +56,7 @@ from .replay_ir import (
     _typenum_to_dtype,
 )
 from .replay_opt import _optimize_tape, _plan_scratch_arena
-from .replay_tracer import _TracedArange, _TracedInt, _TracedRange, _Tracer
+from .replay_tracer import _CountInt, _TracedArange, _TracedInt, _TracedRange, _Tracer
 
 log = logging.getLogger(__name__)
 
@@ -176,6 +176,11 @@ def _build_return_template(
         idx = len(rets)
         rets.append({"kind": _replay.RET_DICT, "keys": tuple(keys), "children": tuple(children)})
         return idx, unwrapped_dict
+    if isinstance(val, _CountInt):
+        val._used_outside_range = True
+        idx = len(rets)
+        rets.append({"kind": _replay.RET_CONST, "value": int.__int__(val)})
+        return idx, int.__int__(val)
     if val is None or isinstance(val, (bool, int, float, complex, str, np.generic)):
         idx = len(rets)
         rets.append({"kind": _replay.RET_CONST, "value": val})
@@ -237,6 +242,8 @@ def _unwrap_value(val: Any, tracer: _Tracer | None = None) -> Any:
         return val._val
     if isinstance(val, _TracedInt):
         return np.int64(int(val)) if val._np_scalar else int(val)
+    if isinstance(val, _CountInt):
+        return int.__int__(val)
     if isinstance(val, tuple):
         return tuple(_unwrap_value(v, tracer) for v in val)
     if isinstance(val, list):
@@ -413,12 +420,20 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[
             })
             wrapped.append(arg)
         elif type(arg) is int:
+            spec_idx = len(tracer.inputs)
             tracer.inputs.append({
                 "kind": _replay.IN_SCALAR_INT,
                 "arg_idx": arg_idx,
                 "value": arg,
             })
-            wrapped.append(arg)
+            if tracer.capture_loops and arg >= 0:
+                dyn_idx = len(tracer.dyn_bounds)
+                tracer.dyn_bounds.append(0)
+                ci = _CountInt(arg, arg_idx, spec_idx, dyn_idx)
+                tracer.count_int_candidates.append(ci)
+                wrapped.append(ci)
+            else:
+                wrapped.append(arg)
         elif type(arg) is float:
             tracer.inputs.append({
                 "kind": _replay.IN_SCALAR_FLOAT,
@@ -507,41 +522,6 @@ def _collect_helper_codes(func: types.FunctionType, f_globals: dict[str, Any]) -
     return _collect_helper_codes_and_names(func, f_globals) is not None
 
 
-def _try_outer_loop(
-    func: types.FunctionType,
-    args: tuple[Any, ...],
-    f_globals: dict[str, Any],
-    f_builtins: dict[str, Any],
-) -> tuple[bool, Any]:
-    """Attempt outer-loop compilation when `fuse` is active and tape replay declined.
-
-    Args:
-        func: The Python function intercepted at frame entry.
-        args: Concrete positional arguments from the frame.
-        f_globals: Function globals dictionary.
-        f_builtins: Function builtins dictionary.
-
-    Returns:
-        `(True, result)` when compiled and executed cleanly, else `(False, None)`.
-    """
-    from . import evaluate, outer_loop
-
-    if evaluate.planner is None:
-        return False, None
-    compiled = outer_loop.try_compile(func, args, f_globals, f_builtins, _replay.TRACE_ABORTED)
-    if compiled is None:
-        return False, None
-    plan, result = compiled
-    code = func.__code__
-    _replay.register_outer_loop(code, plan.run)
-    classes = outer_loop.loop_classes(code)
-    if classes:
-        _LOOP_CLASSES[code] = list(classes)
-        _LOOP_CLASSIFICATIONS[code] = outer_loop.loop_classifications(code)
-        _LOOP_TRANSFORMS[code] = []
-    return True, result
-
-
 def _trace_and_compile(
     func: types.FunctionType,
     args: tuple[Any, ...],
@@ -562,9 +542,6 @@ def _trace_and_compile(
     try:
         return _trace_and_compile_attempt(func, args, f_globals, f_builtins, True)
     except _LoopCaptureFailed as exc:
-        ok, outer_res = _try_outer_loop(func, args, f_globals, f_builtins)
-        if ok:
-            return outer_res
         log.debug("loop capture failed for %s: %s; retrying unrolled", func.__code__.co_qualname, exc)
         return _trace_and_compile_attempt(func, args, f_globals, f_builtins, False)
 
@@ -596,9 +573,6 @@ def _trace_and_compile_attempt(
         return _replay.TRACE_ABORTED
     referenced_names = _collect_helper_codes_and_names(func, f_globals)
     if referenced_names is None:
-        ok, outer_res = _try_outer_loop(func, args, f_globals, f_builtins)
-        if ok:
-            return outer_res
         _replay.reject_code(code, True)
         return _replay.TRACE_ABORTED
 
@@ -697,16 +671,12 @@ def _trace_and_compile_attempt(
         raise
     except _TraceAbort as exc:
         log.debug("replay trace aborted for %s: %s", code.co_qualname, exc)
-        # Restore globals BEFORE executing outer-loop capture or clean fallback call!
         for k, v in saved_globals.items():
             f_globals[k] = v
         saved_globals.clear()
         for k in added_global_keys:
             f_globals.pop(k, None)
         added_global_keys.clear()
-        ok, outer_res = _try_outer_loop(func, args, f_globals, f_builtins)
-        if ok:
-            return outer_res
         _replay.reject_code(code, False)
         return _replay.TRACE_ABORTED
     except Exception as exc:  # noqa: BLE001 - rerun the original call so exceptions keep NumPy's side effects
@@ -717,9 +687,6 @@ def _trace_and_compile_attempt(
         for k in added_global_keys:
             f_globals.pop(k, None)
         added_global_keys.clear()
-        ok, outer_res = _try_outer_loop(func, args, f_globals, f_builtins)
-        if ok:
-            return outer_res
         _replay.reject_code(code, False)
         return _replay.TRACE_ABORTED
     finally:
@@ -728,8 +695,7 @@ def _trace_and_compile_attempt(
         for k in added_global_keys:
             f_globals.pop(k, None)
 
-    # Finalize return template & optimise tape BEFORE committing caller inputs, so if
-    # post-trace checks abort we can still hand off cleanly to `_try_outer_loop`.
+    # Finalize return template & optimise tape BEFORE committing caller inputs.
     view_bufs: set[int] = set()
     try:
         rets: list[dict[str, Any]] = []
@@ -743,13 +709,6 @@ def _trace_and_compile_attempt(
             if tracer.bufs[bid].kind == _replay.BUF_INPUT:
                 raise _TraceAbort("returning input buffer directly unsupported")
             tracer.bufs[bid].kind = _replay.BUF_OUTPUT
-        for b in tracer.bufs:
-            if b.kind == _replay.BUF_SCRATCH:
-                nelems = 1
-                for d in b.shape:
-                    nelems *= d
-                if nelems > MAX_TAPE_ELEMS:
-                    raise _TraceAbort("loop-local scratch array too large")
 
         # Populate bounds arrays for IN_INT_LIST inputs.
         for spec_idx, offset, length in tracer.int_list_specs:
@@ -757,6 +716,15 @@ def _trace_and_compile_attempt(
 
         has_loops = any(op.get("opcode") in (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END)
                         for op in tracer.ops)
+        if not has_loops:
+            for b in tracer.bufs:
+                if b.kind in (_replay.BUF_SCRATCH, _replay.BUF_VIEW):
+                    nelems = 1
+                    for d in b.shape:
+                        nelems *= d
+                    if nelems > MAX_TAPE_ELEMS:
+                        raise _TraceAbort("scratch array too large")
+
         if has_loops:
             from . import dependences, loop_transforms
             classes = dependences.classify_tape_loops(tracer.ops, tracer.bufs)
@@ -773,9 +741,52 @@ def _trace_and_compile_attempt(
             _LOOP_CLASSES.pop(code, None)
             _LOOP_CLASSIFICATIONS.pop(code, None)
             _LOOP_TRANSFORMS.pop(code, None)
+
+        # Promote qualifying `_CountInt` args to IN_DYN_INT only when a surviving
+        # OP_LOOP_BEGIN in the tape still reads that slot (peeled or lowered loops do not).
+        surviving_dyn = {
+            int(op.get("count_dyn_idx", -1))
+            for op in tracer.ops
+            if op.get("opcode") == _replay.OP_LOOP_BEGIN and int(op.get("count_dyn_idx", -1)) >= 0
+        }
+        disqualified_dyn: set[int] = set()
+        min_val_by_dyn: dict[int, int] = {}
+        for body_bid, dyn_idx in tracer.rebound_after_dyn_loop:
+            if body_bid in output_bufs or body_bid in view_bufs:
+                min_val_by_dyn[dyn_idx] = 1
+        for ci in tracer.count_int_candidates:
+            if (ci._used_as_range_count and not ci._used_outside_range
+                    and has_loops and ci._dyn_idx in surviving_dyn):
+                tracer.inputs[ci._input_spec_idx] = {
+                    "kind": _replay.IN_DYN_INT,
+                    "arg_idx": ci._arg_idx,
+                    "dyn_offset": ci._dyn_idx,
+                    "min_val": min_val_by_dyn.get(ci._dyn_idx, 0),
+                }
+            else:
+                disqualified_dyn.add(ci._dyn_idx)
+        if disqualified_dyn:
+            for op in tracer.ops:
+                if op.get("opcode") in (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END):
+                    if int(op.get("count_dyn_idx", -1)) in disqualified_dyn:
+                        op["count_dyn_idx"] = -1
         opt_ops = _optimize_tape(tracer.ops, tracer.bufs, output_bufs)
         _finalize_loop_ops(opt_ops)
 
+        # Promote rotated or oversized loop scratch buffers to per-call BUF_LARGE_SCRATCH.
+        if has_loops:
+            rotated_bufs: set[int] = set()
+            for op in opt_ops:
+                if op["opcode"] == _replay.OP_ROTATE:
+                    rotated_bufs.update(op.get("from_bufs", ()))
+                    rotated_bufs.update(op.get("to_bufs", ()))
+            for bid, b in enumerate(tracer.bufs):
+                if b.kind == _replay.BUF_SCRATCH:
+                    nelems = 1
+                    for d in b.shape:
+                        nelems *= d
+                    if bid in rotated_bufs or nelems > MAX_TAPE_ELEMS:
+                        b.kind = _replay.BUF_LARGE_SCRATCH
         # Mark unused scratch buffers so C does not allocate memory for dead/reused slots.
         used_bufs: set[int] = set(output_bufs) | view_bufs | tracer.input_buf_ids
         for op in opt_ops:
@@ -837,9 +848,6 @@ def _trace_and_compile_attempt(
             _replay.reject_code(code, False)
     except _TraceAbort as exc:
         log.debug("replay compile aborted for %s: %s", code.co_qualname, exc)
-        ok, outer_res = _try_outer_loop(func, args, f_globals, f_builtins)
-        if ok:
-            return outer_res
         if (not tracer.ops and not view_bufs) or tracer.lazy_inputs:
             _replay.reject_code(code, False)
             return _replay.TRACE_ABORTED
@@ -882,13 +890,10 @@ def disable() -> None:
 
 def clear() -> None:
     """Clear all compiled tapes and reset replay counters."""
-    from . import outer_loop
-
     _PURITY_CACHE.clear()
     _LOOP_CLASSES.clear()
     _LOOP_CLASSIFICATIONS.clear()
     _LOOP_TRANSFORMS.clear()
-    outer_loop.clear()
     if _replay is not None:
         _replay.clear()
 

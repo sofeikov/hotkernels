@@ -3423,8 +3423,8 @@ def concrete_leaf(obj: Any) -> np.ndarray | None:
 def mutable_concrete_leaf(obj: Any) -> np.ndarray | None:
     """Return the concrete ``ndarray`` behind ``obj`` only when in-place mutation is safe.
 
-    Enforces the single leaf-ownership contract shared by ``replay.py``,
-    ``outer_loop.py``, and ``_replay_exec.c``: no views, no active
+    Enforces the single leaf-ownership contract shared by ``replay.py`` and
+    ``_replay_exec.c``: no views, no active
     ``graph.observer``, non-strict, writable buffer, no doubted/live-doubtful
     aliasing, and exclusive ownership of any backing ``_Cell`` and leaf ``Node``.
 

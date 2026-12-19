@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import hotkernels
-from prototypes.lazy import _fused, array, dependences, fuse, get_lazy, outer_loop, replay
+from prototypes.lazy import _fused, array, dependences, fuse, get_lazy, replay
 from prototypes.lazy.programs import corpus, gray_scott, wave
 
 pytestmark = pytest.mark.skipif(
@@ -227,7 +227,7 @@ def test_lazy_array_c_extraction_direct_held_and_plain_fallback() -> None:
         replay.disable()
 
 
-# Test sizes and constants for `_fused` and `outer_loop` convergence checks (#547).
+# Test sizes and constants for `_fused` and unified replay loop convergence checks.
 _SMALL_VEC = 128
 _OUTER_VEC = 270_000
 _OUTER_GRID = (520, 520)
@@ -254,18 +254,18 @@ def _div_loop_fn(u: np.ndarray, denom: np.ndarray, steps: int) -> np.ndarray:
 
 
 def _independent_loop_fn(a: np.ndarray, b: np.ndarray, steps: int) -> np.ndarray:
-    """Repeatedly write an elementwise expression without cross-iteration reads.
+    """Write distinct rows of ``b`` from ``a`` with no cross-iteration overlap.
 
     Args:
         a: First read-only input.
-        b: Mutable output overwritten each iteration.
-        steps: Iteration count.
+        b: Mutable output written row by row.
+        steps: Iteration count matching the leading dimension.
 
     Returns:
         ``b``.
     """
-    for _ in range(steps):
-        b[:] = a * 2.0 + 1.0
+    for i in range(steps):
+        b[i] = a[i] * 2.0 + 1.0
     return b
 
 
@@ -338,123 +338,103 @@ def test_fused_compile_program_and_run_compiled() -> None:
         fuse.disable(keep_pool=True)
 
 
-def test_fused_compile_loop_ops_and_guards() -> None:
-    """`_fused.compile_loop` executes program, 1D disjoint column copy, fill, rotate, and nested loops."""
+def test_replay_outer_loop_ops_and_guards() -> None:
+    """Unified `_replay` executes `OP_ROTATE`, `IN_DYN_INT`, column copy, fill, nested loops, and guards."""
+    def rotating_nested(p0: np.ndarray, steps: int, inner: int) -> np.ndarray:
+        """Exercise dynamic outer/inner counts, fill, 1D column copy, and buffer rotation."""
+        a = p0.copy()
+        b = np.zeros_like(a)
+        for _ in range(steps):
+            for _ in range(inner):
+                a[:, 0] = 3.0
+                b[1:-1, 1:-1] = a[1:-1, 1:-1] * 2.0
+                b[:, -1] = b[:, -2]
+                a, b = b, a
+        return a
+
+    p = np.linspace(1.0, 4.0, 32 * 64, dtype=np.float64).reshape(32, 64)
+    den_ok = np.full_like(p, 2.0)
+    den_bad = den_ok.copy()
+    den_bad[3, 7] = 0.0
+
+    ref_3_2 = rotating_nested(p, 3, 2)
+    ref_0_2 = rotating_nested(p, 0, 2)
+    ref_1_3 = rotating_nested(p, 1, 3)
+
     fuse.enable(install=False)
     try:
-        mul_idx = fuse.LIBRARY["mul(S0,V0)"].index
-        div_idx = fuse.LIBRARY["div(V0,V1)"].index
-        prog_cap = _fused.compile_program(((mul_idx, fuse.RESULT, 0, 0),), 1, 1)
+        replay.clear()
+        replay.enable(warmup=1)
+        try:
+            # 1. Dynamic outer/inner trip counts reuse a single compiled tape.
+            got_3_2 = rotating_nested(p, 3, 2)
+            got_0_2 = rotating_nested(p, 0, 2)
+            got_1_3 = rotating_nested(p, 1, 3)
+            assert _same_bits(got_3_2, ref_3_2)
+            assert _same_bits(got_0_2, ref_0_2)
+            assert _same_bits(got_1_3, ref_1_3)
+            st = replay.stats()
+            assert st["tapes_compiled"] == 1 and st["hits"] == 2
 
-        # Buffers: 0=p (4x6), 1=q (4x6) for swap, 2=den (4x6).
-        shape = (4, 6)
-        p = np.arange(24.0).reshape(shape)
-        q = np.zeros(shape)
-        den = np.ones(shape)
-        f8 = outer_loop.FLOAT64_BYTES
-        views = (
-            (0, 0, shape, (6 * f8, f8)),          # 0: full p
-            (1, 0, shape, (6 * f8, f8)),          # 1: full q
-            (1, 5 * f8, (4,), (6 * f8,)),         # 2: q[:, -1]
-            (1, 4 * f8, (4,), (6 * f8,)),         # 3: q[:, -2]
-            (0, 0, (4,), (6 * f8,)),              # 4: p[:, 0]
-            (2, 0, shape, (6 * f8, f8)),          # 5: full den
-        )
-        inner_loop = (
-            _fused.LOOP_OP_FOR,
-            1,
-            (
-                (_fused.LOOP_OP_FILL, 4, 1),      # p[:, 0] = 3.0
-            ),
-        )
-        outer_step = (
-            _fused.LOOP_OP_FOR,
-            0,
-            (
-                (_fused.LOOP_OP_PROGRAM, prog_cap, (0,), ((0, 0),), 1, fuse.BLOCK_ELEMENTS),
-                inner_loop,
-                (_fused.LOOP_OP_COPY, 2, 3),      # 1D column copy: q[:, -1] = q[:, -2]
-                (_fused.LOOP_OP_ROTATE, (1, 0), (0, 1)),
-            ),
-        )
-        cl = _fused.compile_loop((3, views, 2, 2, (outer_step,)))
+            # 2. Mutating a read-only input aborts replay cleanly without partial writes.
+            u_ro = p.copy()
+            u_ro.setflags(write=False)
+            with pytest.raises(ValueError):
+                _div_loop_fn(u_ro, den_ok, 2)
 
-        ref_p = p.copy()
-        ref_q = q.copy()
-        for _ in range(3):
-            ref_q = ref_p * 2.0
-            ref_p[:, 0] = 3.0
-            ref_q[:, -1] = ref_q[:, -2]
-            ref_p, ref_q = ref_q, ref_p
-
-        run_p = p.copy()
-        run_q = q.copy()
-        status, perm = _fused.run_loop(cl, [run_p, run_q, den], (2.0, 3.0), (3, 2), 0)
-        assert status == 0 and perm == (1, 0, 2)
-        final_p = [run_p, run_q, den][perm[0]]
-        final_q = [run_p, run_q, den][perm[1]]
-        assert _same_bits(final_p, ref_p)
-        assert _same_bits(final_q, ref_q)
-
-        # Read-only written buffer must decline cleanly (`-1`).
-        ro_p = p.copy()
-        ro_p.setflags(write=False)
-        rc_ro, perm_ro = _fused.run_loop(cl, [ro_p, q.copy(), den], (2.0, 3.0), (3, 2), 0)
-        assert rc_ro == -1 and perm_ro is None
-
-        # Watched FP exception inside loop returns non-zero mask without altering read-only inputs.
-        div_cap = _fused.compile_program(((div_idx, fuse.RESULT, 0, 1),), 2, 0)
-        err_loop = (
-            _fused.LOOP_OP_FOR,
-            0,
-            ((_fused.LOOP_OP_PROGRAM, div_cap, (0, 2), (), 1, fuse.BLOCK_ELEMENTS),),
-        )
-        cl_err = _fused.compile_loop((3, views[:2] + views[5:], 0, 1, (err_loop,)))
-        div_watch = fuse._watched_under(_DIV_ERRSTATE)
-        bad_den = np.ones(shape)
-        bad_den[2, 3] = 0.0
-        out_shadow = np.full(shape, 7.0)
-        rc_err, _ = _fused.run_loop(cl_err, [p.copy(), out_shadow, bad_den], (), (2,), div_watch)
-        assert (rc_err & div_watch) != 0
+            # 3. Watched FP flag inside a dynamic loop rolls back and raises FloatingPointError.
+            replay.clear()
+            ref_div = _div_loop_fn(p.copy(), den_ok, 2)
+            u_ok = p.copy()
+            assert _same_bits(_div_loop_fn(u_ok, den_ok, 2), ref_div)
+            fb0 = replay.stats()["fp_fallbacks"]
+            u_bad = p.copy()
+            with np.errstate(all="ignore", divide="raise"):
+                with pytest.raises(FloatingPointError):
+                    _div_loop_fn(u_bad, den_bad, 2)
+            assert replay.stats()["fp_fallbacks"] > fb0
+            assert _same_bits(u_bad, p)
+        finally:
+            replay.disable()
     finally:
         fuse.disable(keep_pool=True)
 
 
 def test_outer_loop_classifications() -> None:
-    """`classify_outer_loop` and `replay.loop_classes` report independent, recurrence, and stencil."""
+    """`replay.loop_classes` reports independent, recurrence, and stencil on large arrays."""
     fuse.enable(install=False)
     try:
         with hotkernels.enabled():
+            # Compute plain-NumPy references before enabling replay.
+            a = np.linspace(0.0, 1.0, 4 * 68_000).reshape(4, 68_000)
+            ref_b = _independent_loop_fn(a, np.zeros_like(a), 4)
+            x = np.linspace(0.0, 1.0, _OUTER_VEC)
+            ref_x = _recurrence_loop_fn(x.copy(), 3)
+            u_ref = np.linspace(0.0, 1.0, _OUTER_GRID[0] * _OUTER_GRID[1]).reshape(_OUTER_GRID)
+            den = np.full(_OUTER_GRID, 2.0)
+            expected = _div_loop_fn(u_ref.copy(), den, 3)
+
             replay.clear()
             replay.enable(warmup=1)
             try:
-                # 1. Independent loop above `MAX_TAPE_ELEMS`: overwrite from untouched input.
-                a = np.linspace(0.0, 1.0, _OUTER_VEC)
-                b = np.zeros(_OUTER_VEC)
-                ref_b = _independent_loop_fn(a, np.zeros(_OUTER_VEC), 3)
-                replay.clear()
-                got_b = _independent_loop_fn(a, b, 3)
+                # 1. Independent row loop over a large array (> MAX_TAPE_ELEMS).
+                b = np.zeros_like(a)
+                got_b = _independent_loop_fn(a, b, 4)
                 assert _same_bits(got_b, ref_b)
                 assert replay.loop_classes(_independent_loop_fn.__code__) == [dependences.INDEPENDENT]
                 ind_cls = replay.loop_classifications(_independent_loop_fn.__code__)
                 assert len(ind_cls) == 1 and not ind_cls[0].dependence
 
                 # 2. Recurrence loop above `MAX_TAPE_ELEMS`: in-place same-offset accumulation.
-                x = np.linspace(0.0, 1.0, _OUTER_VEC)
-                ref_x = _recurrence_loop_fn(x.copy(), 3)
                 replay.clear()
-                got_x = _recurrence_loop_fn(x, 3)
+                got_x = _recurrence_loop_fn(x.copy(), 3)
                 assert _same_bits(got_x, ref_x)
                 assert replay.loop_classes(_recurrence_loop_fn.__code__) == [dependences.RECURRENCE]
                 assert replay.loop_classifications(_recurrence_loop_fn.__code__)[0].dependence
 
                 # 3. Stencil loop above `MAX_TAPE_ELEMS`: shifted neighbor reads with mutation.
-                u_ref = np.linspace(0.0, 1.0, _OUTER_GRID[0] * _OUTER_GRID[1]).reshape(_OUTER_GRID)
-                den = np.full(_OUTER_GRID, 2.0)
-                expected = _div_loop_fn(u_ref.copy(), den, 3)
-                u_run = u_ref.copy()
                 replay.clear()
-                got = _div_loop_fn(u_run, den, 3)
+                got = _div_loop_fn(u_ref.copy(), den, 3)
                 assert _same_bits(got, expected)
                 assert replay.loop_classes(_div_loop_fn.__code__) == [dependences.STENCIL]
             finally:
@@ -464,11 +444,14 @@ def test_outer_loop_classifications() -> None:
 
 
 def test_wave_small_and_dynamic_steps_replay_bit_exact() -> None:
-    """`wave.solve` converges to one outer-loop plan that handles changing `steps` without recompile."""
+    """`wave.solve` compiles one replay tape that handles changing `steps` without recompile."""
     rng = np.random.default_rng(7)
     initial = rng.standard_normal((_WAVE_SIZE, _WAVE_SIZE))
     initial[0, :] = initial[-1, :] = initial[:, 0] = initial[:, -1] = 0.0
     lazy_np = get_lazy()
+    expected_20 = wave.solve(np, initial, _WAVE_SPACING, 20)
+    expected_5 = wave.solve(np, initial, _WAVE_SPACING, 5)
+    expected_12 = wave.solve(np, initial, _WAVE_SPACING, 12)
 
     fuse.enable(install=False)
     try:
@@ -476,10 +459,6 @@ def test_wave_small_and_dynamic_steps_replay_bit_exact() -> None:
             replay.clear()
             replay.enable(warmup=1)
             try:
-                expected_20 = wave.solve(np, initial, _WAVE_SPACING, 20)
-                expected_5 = wave.solve(np, initial, _WAVE_SPACING, 5)
-                expected_12 = wave.solve(np, initial, _WAVE_SPACING, 12)
-
                 got_20 = array.gather(wave.solve(lazy_np, initial, _WAVE_SPACING, 20))[0]
                 got_5 = array.gather(wave.solve(lazy_np, initial, _WAVE_SPACING, 5))[0]
                 got_12 = array.gather(wave.solve(lazy_np, initial, _WAVE_SPACING, 12))[0]
@@ -497,7 +476,7 @@ def test_wave_small_and_dynamic_steps_replay_bit_exact() -> None:
 
 
 def test_gray_scott_outer_loop_identity_and_bit_exact() -> None:
-    """`gray_scott.simulate` replays through outer-loop IR, preserves input identity, and matches bits."""
+    """`gray_scott.simulate` replays through `_replay`, preserves input identity, and matches bits."""
     rng = np.random.default_rng(11)
     u0 = rng.uniform(0.5, 1.0, (_GRAY_SCOTT_SIDE, _GRAY_SCOTT_SIDE))
     v0 = rng.uniform(0.0, 0.3, (_GRAY_SCOTT_SIDE, _GRAY_SCOTT_SIDE))
@@ -510,7 +489,7 @@ def test_gray_scott_outer_loop_identity_and_bit_exact() -> None:
             replay.clear()
             replay.enable(warmup=1)
             try:
-                for call_idx in range(3):
+                for _call_idx in range(3):
                     lu = lazy_np.array(u0)
                     lv = lazy_np.array(v0)
                     out_u, out_v = gray_scott.simulate(lazy_np, lu, lv, 6)
@@ -550,13 +529,16 @@ def test_cavity_flow_nested_outer_loop_bit_exact() -> None:
             finally:
                 replay.disable()
         assert st["hits"] == 2 and st["tapes_compiled"] == 1
-        assert replay.loop_classes(cavity_flow_numpy.cavity_flow.__code__) == [dependences.STENCIL]
+        assert replay.loop_classes(cavity_flow_numpy.cavity_flow.__code__) == [
+            dependences.STENCIL,
+            dependences.STENCIL,
+        ]
     finally:
         fuse.disable(keep_pool=True)
 
 
 def test_outer_loop_pending_lazy_input_and_fp_rollback_and_clear() -> None:
-    """Pending lazy inputs decline cleanly, watched FP flags fall back safely, refs stay zero, and clear resets."""
+    """Pending lazy inputs decline cleanly, watched FP flags roll back safely, refs stay zero, and clear resets."""
     rng = np.random.default_rng(19)
     u_init = rng.uniform(1.0, 2.0, _OUTER_GRID)
     den_good = rng.uniform(1.5, 3.0, _OUTER_GRID)
@@ -567,16 +549,16 @@ def test_outer_loop_pending_lazy_input_and_fp_rollback_and_clear() -> None:
     fuse.enable(install=False)
     try:
         with hotkernels.enabled():
+            u_ref = _div_loop_fn(u_init.copy(), den_good, 3)
             replay.clear()
             replay.enable(warmup=1)
             try:
                 # 1. Compile cleanly with a concrete array.
-                u_ref = _div_loop_fn(u_init.copy(), den_good, 3)
                 u_compile = u_init.copy()
                 assert _same_bits(_div_loop_fn(u_compile, den_good, 3), u_ref)
                 assert replay.stats()["tapes_compiled"] == 1
 
-                # 2. Replay hit while tracking weakref / refcount of transient inputs.
+                # 2. Replay hit while tracking refcount of transient inputs.
                 u_hit = u_init.copy()
                 base_rc = sys.getrefcount(u_hit)
                 assert _same_bits(_div_loop_fn(u_hit, den_good, 3), u_ref)
@@ -596,17 +578,14 @@ def test_outer_loop_pending_lazy_input_and_fp_rollback_and_clear() -> None:
                 # 4. Mid-loop watched FP exception must trigger NumPy's FloatingPointError
                 #    via clean fallback (and shadow abort before fallback never leaks partial writes).
                 u_err = u_init.copy()
-                with np.errstate(divide="raise"):
+                with np.errstate(all="ignore", divide="raise"):
                     with pytest.raises(FloatingPointError):
                         _div_loop_fn(u_err, den_bad, 3)
-                assert replay.stats()["runtime_fallbacks"] >= 1
+                assert replay.stats()["fp_fallbacks"] >= 1
 
-                # 5. `replay.clear()` clears outer-loop stats and stored loop classifications.
+                # 5. `replay.clear()` clears stored loop classifications.
                 assert replay.loop_classes(_div_loop_fn.__code__) == [dependences.STENCIL]
                 replay.clear()
-                assert outer_loop.stats() == {"compiles": 0, "compile_aborts": 0}
-                assert outer_loop.loop_classes(_div_loop_fn.__code__) == ()
-                assert outer_loop.loop_classifications(_div_loop_fn.__code__) == ()
                 assert replay.loop_classes(_div_loop_fn.__code__) == []
             finally:
                 replay.disable()
