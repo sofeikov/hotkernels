@@ -168,6 +168,7 @@ sin_inexact_f32:
     vaddss  xmm0, xmm0, xmm3
     vfnmadd231ss xmm0, xmm2, [rip + .Lpi2_4]
     vaddss  xmm1, xmm4, xmm0
+    vmulss  xmm3, xmm1, xmm1            # match .Lvec8 FE_UNDERFLOW on tiny/subnormal r
     vsubss  xmm4, xmm4, xmm1
     vaddss  xmm2, xmm4, xmm0
     vcvtss2sd xmm0, xmm0, xmm1
