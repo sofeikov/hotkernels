@@ -127,4 +127,51 @@ In `hotkernels/src/hotkernels/hooks.py`, each hook has a flag-free self-test pro
 
 ## Native verification and measurements
 
-To be populated after implementing and benchmarking all six kernels on native Apple M1 Pro (ARM64) and Intel Core i5-14600KF (x86-64).
+All six kernels pass `uv run judge check --unlocked` on both Apple M1 Pro (ARM64) and Intel Core i5-14600KF (x86-64): 35,780 cases each for the five unary kernels and 88,797 cases for `arctan2_inexact_f32`. Full `uv run delivery check` passes **738,265** calls on ARM64 and **738,412** calls on x86-64.
+
+### Dense accuracy vs `float64` reference
+
+Checked across random, small, wide, and extreme inputs on both architectures (`NaN` and `±inf` exact on every kernel):
+
+| Kernel | ARM64 max ULP | ARM64 exact | ARM64 > 1 ULP | x86-64 max ULP | x86-64 exact | x86-64 > 1 ULP |
+|---|---:|---:|---:|---:|---:|---:|
+| `cos_inexact_f32` | 1 | 98.57% | 0 | 1 | 97.18% | 0 |
+| `sin_inexact_f32` | 1 | 98.57% | 0 | 1 | 97.17% | 0 |
+| `exp_inexact_f32` | 1 | 94.81% | 0 | 1 | 90.89% | 0 |
+| `log_inexact_f32` | 1 | 99.44% | 0 | 1 | 95.74% | 0 |
+| `tanh_inexact_f32` | 1 | 99.04% | 0 | 1 | 94.21% | 0 |
+| `arctan2_inexact_f32` | 1 | 93.12% | 0 | 1 | 94.51% | 0 |
+
+### Native kernel timings (`uv run judge run`, 1,048,576 elements)
+
+| Kernel | M1 Pro random | M1 Pro vs NumPy (vs C) | M1 Pro workload | i5-14600KF random | i5-14600KF vs NumPy (vs C) | i5-14600KF workload |
+|---|---:|---:|---:|---:|---:|---:|
+| `cos_inexact_f32` | 1.08 ms | 1.91x (7.54x) | `solar` 1.89x | 651 us | 1.26x (9.01x) | `solar` 1.26x |
+| `sin_inexact_f32` | 1.11 ms | 1.85x (6.78x) | `solar` 1.83x | 656 us | 1.20x (8.66x) | `solar` 1.54x |
+| `exp_inexact_f32` | 360 us | 4.98x (4.72x) | `decay` 4.97x | 173 us | 3.71x (12.8x) | `decay` 3.71x |
+| `log_inexact_f32` | 467 us | 5.06x (4.67x) | `wide` 5.08x | 218 us | 4.23x (8.48x) | `wide` 4.26x |
+| `tanh_inexact_f32` | 1.02 ms | 1.20x (3.76x) | `activations` 1.21x | 532 us | 2.56x (5.82x) | `activations` 2.77x |
+| `arctan2_inexact_f32` | 1.28 ms | 8.64x (8.48x) | `gradients` 9.68x | 780 us | 8.98x (9.58x) | `gradients` 9.82x |
+
+On ARM64, every kernel reports 1.00x in the close-output table (output 16 bytes behind input). On x86-64, all six kernels stay at 0.98x–1.08x up to 1M elements and slow to 0.25x–0.53x at 4M–16M elements (still 1.84x–3.74x faster than naive C); `attempts.md` logs each table.
+
+### End-to-end Python timings (`uv run delivery time`, 1,048,576 `float32` elements)
+
+| Statement | M1 Pro NumPy | M1 Pro `hotkernels` | Speedup | i5-14600KF NumPy | i5-14600KF `hotkernels` | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `np.cos(x)` | 2.02 ms | 1.06 ms | **1.90x** | 758 us | 641 us | **1.18x** |
+| `np.sin(x)` | 2.00 ms | 1.10 ms | **1.82x** | 725 us | 631 us | **1.15x** |
+| `np.exp(x)` | 1.75 ms | 354 us | **4.94x** | 561 us | 165 us | **3.40x** |
+| `np.log(x)` | 2.33 ms | 462 us | **5.04x** | 866 us | 212 us | **4.09x** |
+| `np.tanh(x)` | 1.21 ms | 1.01 ms | **1.19x** | 1.31 ms | 529 us | **2.48x** |
+| `np.arctan2(y, x)` | 10.7 ms | 1.25 ms | **8.52x** | 6.99 ms | 768 us | **9.11x** |
+
+At 16 elements from Python, the speedups are 1.70x–1.96x on M1 Pro and 1.72x–2.98x on i5-14600KF.
+
+## What changed in the building
+
+- **Cyclic tolerance for `np.rad2deg(np.arctan2(y, x)) % 180`.** On ARM64 macOS, Apple `libm` returns `0x40490fda` (`3.1415925f`, 179.99998° mod 180) for `atan2f(0.0f, -x)`, while Linux glibc and the correctly rounded `float32` value of $\pi$ give `0x40490fdb` (`3.1415927f`, 0.0° mod 180). Both kernels keep `0x40490fdb`. `_DegreesTolerance` in `delivery/cases.py` adds `tolerance_wrap = 180.0` so `delivery/check.py` compares wrapped angles modulo 180°.
+- **Subnormal `FE_UNDERFLOW` in x86-64 `cos`/`sin` scalar tail.** The x86-64 `.Lscalar` path in `cos_inexact_f32` and `sin_inexact_f32` promoted `r` to `float64` before squaring, skipping the `FE_UNDERFLOW` flag that `.Lvec8` and glibc `cosf`/`sinf` raise on subnormal and tiny inputs (`1e-40`, `1e-20`). Adding `vmulss xmm3, xmm1, xmm1` right after computing `r` aligns `.Lscalar` with `.Lvec8` and glibc.
+- **ARM64 `tanh_inexact_f32` reciprocal tuning.** Two attempts replacing `fdiv.4s` with `frecpe.4s` plus two Newton-Raphson `frecps.4s` steps (both 8-wide and 4-wide) regressed on Apple M1 Pro (3.76x → 3.35x and 3.22x vs naive C), so the kernel keeps `Lvec4` with `fdiv.4s`.
+- **Promoted Python `list` layouts in `delivery/cases.py`.** `unary_inexact_cases` now selects the `float64` tolerance whenever a `list` layout promotes elements to `float64` (matching `cbrt_inexact_f64`).
+- **Odd-length strided slice in `_arctan2_f32_probe`.** `hooks.py` trims `y` to an even length (`n_even`) before pairing `y[:n_even:2]` with `x[1:n_even:2]`.
