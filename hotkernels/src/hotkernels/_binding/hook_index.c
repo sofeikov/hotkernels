@@ -619,11 +619,10 @@ static PyObject *index_get(PyObject *self, PyObject *index) {
 // The maskfill kernels. See binding.h. Shared with the function hooks for
 // np.putmask and np.copyto.
 //
-// On ARM64 maskfill_f64 rewrites elements the mask does not select with their
-// own bits. There the interpreter lock stays held throughout, so no other
-// Python thread can write one of them in between and have its write undone;
-// maskfill_f32, which does not rewrite them, keeps the lock as well, so that
-// the four element types behave alike. On x86-64 neither kernel writes an
+// On ARM64 both maskfill_f64 and maskfill_f32 rewrite elements the mask does
+// not select with their own bits in their dense path. There the interpreter
+// lock stays held throughout, so no other Python thread can write one of them
+// in between and have its write undone. On x86-64 neither kernel writes an
 // element the mask does not select (both store with masked stores), so the
 // lock is released above HK_NOGIL_MIN_N elements, as the other hooks do. The
 // mask was found clean with the lock held; a thread that changes it meanwhile
@@ -682,11 +681,112 @@ static inline bool try_maskfill(PyObject *self, PyObject *index, PyObject *value
     return hk_try_maskfill(self, index, value);
 }
 
-// `a[mask] = v` with a boolean array as the index: take the kernel if the
-// call meets its conditions, and count it and pass it on if not.
+static size_t scatter_width(int type_num);
+
+// Scatter `m` elements of `v` into `x` wherever `mask` is non-zero, skipping
+// all-zero 8-byte mask chunks and copying all-ones chunks directly. Checks
+// `k < m` on every write so a concurrent writer mutating `mask` while the GIL
+// is released cannot read past `v`.
+static HK_NOINLINE void mask_scatter_64(hk_any_u64 *x, const uint8_t *mask, size_t n, const hk_any_u64 *v, size_t m) {
+    size_t i = 0, k = 0;
+    while (i + 8 <= n && k < m) {
+        uint64_t word;
+        memcpy(&word, mask + i, sizeof word);
+        if (word == 0) {
+            i += 8;
+            continue;
+        }
+        if (word == 0x0101010101010101ULL && k + 8 <= m) {
+            memcpy(x + i, v + k, 8 * sizeof(uint64_t));
+            i += 8;
+            k += 8;
+            continue;
+        }
+        for (size_t b = 0; b < 8 && k < m; b++) {
+            if (mask[i + b] != 0) x[i + b] = v[k++];
+        }
+        i += 8;
+    }
+    while (i < n && k < m) {
+        if (mask[i] != 0) x[i] = v[k++];
+        i++;
+    }
+}
+
+static HK_NOINLINE void mask_scatter_32(hk_any_u32 *x, const uint8_t *mask, size_t n, const hk_any_u32 *v, size_t m) {
+    size_t i = 0, k = 0;
+    while (i + 8 <= n && k < m) {
+        uint64_t word;
+        memcpy(&word, mask + i, sizeof word);
+        if (word == 0) {
+            i += 8;
+            continue;
+        }
+        if (word == 0x0101010101010101ULL && k + 8 <= m) {
+            memcpy(x + i, v + k, 8 * sizeof(uint32_t));
+            i += 8;
+            k += 8;
+            continue;
+        }
+        for (size_t b = 0; b < 8 && k < m; b++) {
+            if (mask[i + b] != 0) x[i + b] = v[k++];
+        }
+        i += 8;
+    }
+    while (i < n && k < m) {
+        if (mask[i] != 0) x[i] = v[k++];
+        i++;
+    }
+}
+
+// x[mask] = array_v: serve a 1D array of selected values only through
+// index.set (np.putmask tiles v cyclically and np.copyto indexes v[i]).
+// Counts mask nonzeros first; if count != len(v), declines without writing x
+// so NumPy handles length-1 broadcasting and raises ValueError itself.
+static HK_NOINLINE bool try_mask_scatter(PyObject *self, PyObject *index, PyObject *value) {
+    if (!hk_same_shape((PyArrayObject *)self, (PyArrayObject *)index)) HK_DECLINE(false);
+    PyArrayObject *x = (PyArrayObject *)self, *mask = (PyArrayObject *)index, *v = (PyArrayObject *)value;
+    const int type_num = PyArray_TYPE(x);
+    const size_t width = scatter_width(type_num);
+    if (width == 0 || !hk_is_flat(self, type_num) || !PyArray_ISWRITEABLE(x)) HK_DECLINE(false);
+    if (!hk_is_flat(index, NPY_BOOL)) HK_DECLINE(false);
+    if (!hk_is_flat(value, type_num) || PyArray_NDIM(v) != 1) HK_DECLINE(false);
+    const size_t n = (size_t)PyArray_SIZE(x);
+    const size_t m = (size_t)PyArray_SIZE(v);
+    char *x_data = PyArray_DATA(x);
+    const uint8_t *mask_data = PyArray_DATA(mask);
+    const char *v_data = PyArray_DATA(v);
+    if (!hk_disjoint(x_data, n * width, mask_data, n)) HK_DECLINE(false);
+    if (!hk_disjoint(x_data, n * width, v_data, m * width)) HK_DECLINE(false);
+    bool matched;
+    {
+        HK_BEGIN_NOGIL(n)
+        const size_t count = hk_mask_count_nonzero(mask_data, n);
+        matched = count == m;
+        if (matched && m > 0) {
+            if (width == sizeof(uint64_t)) {
+                mask_scatter_64((hk_any_u64 *)x_data, mask_data, n, (const hk_any_u64 *)v_data, m);
+            } else {
+                mask_scatter_32((hk_any_u32 *)x_data, mask_data, n, (const hk_any_u32 *)v_data, m);
+            }
+        }
+        HK_END_NOGIL
+    }
+    if (!matched) HK_DECLINE(false);
+    hk_take(width == sizeof(uint64_t) ? HK_MASKSCATTER_64 : HK_MASKSCATTER_32);
+    return true;
+}
+
+// `a[mask] = v` with a boolean array as the index: take the kernel or array
+// scatter loop if the call meets its conditions, and count it and pass it on
+// if not.
 static HK_NOINLINE int set_by_mask(PyObject *self, PyObject *index, PyObject *value) {
     if (hk_is_plain_array(self)) {
-        if (try_maskfill(self, index, value)) return 0;
+        if (hk_is_plain_array(value)) {
+            if (try_mask_scatter(self, index, value)) return 0;
+        } else if (try_maskfill(self, index, value)) {
+            return 0;
+        }
         hk_pass(HK_OP_MASKFILL);
     }
     return original_set(self, index, value);

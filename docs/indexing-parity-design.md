@@ -102,4 +102,35 @@ In `kernels/compress_f64/x86_64/kernel.s`, when a 32-element block has zero sele
 
 ### Fix
 
-Add a zero-block fast path (`test eax, eax; jz .Lnext_block`) immediately after `not eax` in `kernels/compress_f64/x86_64/kernel.s` (and evaluate an exact-count sparse loop for 1–4 selected elements), gated by `uv run judge check` and `uv run judge compare` on `sofeikov-mp`.
+Add a zero-block fast path (`test eax, eax; jz .Lnext_block`) immediately after `not eax` in `kernels/compress_f64/x86_64/kernel.s`, gated by `uv run judge check` and `uv run judge compare` on `sofeikov-mp`.
+
+## Measured results
+
+### ARM64 parity kernels (Apple M1 Pro, NumPy 2.5.5)
+
+| Kernel | Judge check | vs naive C (overall) | vs NumPy (overall) | Distribution highlights |
+|---|---:|---:|---:|---|
+| `compress_u8` | PASS (22,379 cases) | 4.02x [4.02 – 4.03] | 35.0x [34.63 – 35.45] | `half_selected` 3.22x / 54.1x; `few_selected` 5.03x / 22.7x |
+| `compress_i16` | PASS (22,379 cases) | 3.73x [3.69 – 3.77] | 33.4x [32.93 – 33.80] | `half_selected` 2.93x / 51.5x; `few_selected` 4.76x / 21.6x |
+| `maskfill_f32` | PASS (103,706 cases) | 6.38x [6.30 – 6.47] | 31.7x [31.53 – 31.79] | `half_selected` 13.0x (37.6x at 1M) / 61.0x; `few_selected` 3.13x / 16.4x |
+| `isin_i32` | PASS (22,125 cases) | 1.85x [1.84 – 1.87] | 53.3x [51.32 – 55.28] | `mostly_misses` 3.50x / 188x; `wide_values` 0.98x / 15.1x |
+
+### `np.take_along_axis` and `x[mask] = array_v` (Apple M1 Pro, NumPy 2.5.5)
+
+| Call | Plain NumPy | `hotkernels.install()` | Speedup |
+|---|---:|---:|---:|
+| `np.take_along_axis((81, 256), (81, 16384), axis=-1)` (`int64` × `uint16`) | 4.579 ms | 0.423 ms | 10.82x |
+| `x[mask] = array_v` (200,000 `float64`, `p = 0.2`) | 0.551 ms | 0.306 ms | 1.80x |
+| `skimage_pipeline` small (4 × 256 × 256) | 102.95 ms | 81.99 ms | 1.26x |
+| `skimage_pipeline` large (4 × 1,024 × 1,024) | 1,237.60 ms | 976.51 ms | 1.27x |
+
+### x86-64 `compress_f64` zero-block fix (Intel Core i5-14600KF, pinned `taskset -c 0`)
+
+- `uv run judge check compress_f64`: PASS (50,327 cases)
+- `uv run judge compare compress_f64 --against HEAD`: **significantly faster, 1.054x [1.049 – 1.059]** (`few_selected` 1.12x overall, 1.14x–1.26x at 64..262,144; `half_selected` 0.99x)
+- `uv run judge run compress_f64`: 1.96x [1.89 – 2.03] over naive C, 19.4x [19.08 – 19.77] over NumPy
+- `azimint_naive` (M, 200,000 elements): 60.85 ms plain → **47.04 ms (1.29x)**; `data[mask]` fell from 19.27 ms to 4.58 ms (4.21x) and `mask` returned to 39.90 ms vs 40.00 ms plain
+- `mandelbrot2` (M, 950 × 950): 138.64 ms plain → **123.48 ms (1.12x)**
+- Direct `x[mask]` (`n = 200,000`, `float64`): `p = 0.0` went from 11.4 µs (0.46x) to **2.2 µs (2.34x)**; `p = 0.001` from 11.2 µs (1.53x) to **3.6 µs (4.81x)**
+
+The same zero-block skip was tested on `compress_f32` (`x86_64`) and reverted (`no significant difference, 1.009x [0.997 – 1.021]`).

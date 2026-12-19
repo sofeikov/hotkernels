@@ -2137,6 +2137,53 @@ def _take_index(dtype: type) -> tuple[np.ndarray, np.ndarray]:
     return x[flat_index], m[row_index]
 
 
+def _maskscatter(dtype: type) -> tuple[np.ndarray, np.ndarray]:
+    """Probe `x[mask] = array_v`: 1D and 2D arrays with a 1D array of selected values, including a dirty mask byte.
+
+    Args:
+        dtype: Element type of the probe arrays.
+
+    Returns:
+        The modified 1D and 2D arrays.
+    """
+    x1 = _selection_values(dtype)
+    mask1 = _stride_mask()
+    mask1[1] = PROBE_TRUE_BYTE
+    v1 = np.arange(int(mask1.sum()), dtype=dtype) + dtype(1)
+    x1[mask1] = v1
+    rows = PROBE_N // PROBE_TAKE_COLS
+    x2 = _selection_values(dtype)[: rows * PROBE_TAKE_COLS].reshape(rows, PROBE_TAKE_COLS)
+    mask2 = _stride_mask()[: rows * PROBE_TAKE_COLS].reshape(rows, PROBE_TAKE_COLS)
+    v2 = np.arange(int(mask2.sum()), dtype=dtype) + dtype(2)
+    x2[mask2] = v2
+    return x1, x2
+
+
+def _take_along_axis(dtype: type) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Probe `np.take_along_axis`: last-axis `uint16`, axis-0 `int64`, and `axis=None`.
+
+    Args:
+        dtype: Element type of the source array.
+
+    Returns:
+        Results of the three calls.
+    """
+    rows = PROBE_N // PROBE_TAKE_COLS
+    m = _selection_values(dtype)[: rows * PROBE_TAKE_COLS].reshape(rows, PROBE_TAKE_COLS)
+    idx_last = (np.arange(rows * PROBE_TAKE_COLS * 2, dtype=np.uint16) * 3 % PROBE_TAKE_COLS).reshape(
+        rows, PROBE_TAKE_COLS * 2
+    )
+    idx_first = (np.arange(rows * PROBE_TAKE_COLS, dtype=np.int64) * PROBE_SORT_STEP % rows).reshape(
+        rows, PROBE_TAKE_COLS
+    )
+    idx_flat = np.arange(PROBE_TAKE_COLS, dtype=np.int32) * 7 % m.size
+    return (
+        np.take_along_axis(m, idx_last, axis=-1),
+        np.take_along_axis(m, idx_first, axis=0),
+        np.take_along_axis(m, idx_flat, axis=None),
+    )
+
+
 def _take_method(dtype: type) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Probe the method hook: `np.take(x, idx)`, `x.take(idx)` and `np.take(m, idx, axis=0)`.
 
@@ -2365,6 +2412,10 @@ HOOKS: tuple[Hook, ...] = (
     Hook("function.mean", FUNCTION, (Probe("mean_f64", _mean),)),
     Hook("function.flatnonzero", FUNCTION, (Probe("flatnonzero_bool", _flatnonzero),)),
     Hook("function.ix_", FUNCTION, (Probe("ix_i64", _ix),)),
+    Hook("function.take_along_axis", FUNCTION, (
+        Probe("take_along_axis_32", partial(_take_along_axis, np.float32)),
+        Probe("take_along_axis_64", partial(_take_along_axis, np.float64)),
+    )),
     Hook("function.fft.fft", FUNCTION, (
         *((
             Probe("fft_inexact_c128", partial(_fft_c2c_probe, np.fft.fft),
@@ -2532,6 +2583,8 @@ HOOKS: tuple[Hook, ...] = (
         # float32 one.
         Probe("maskfill_f64", partial(_maskfill, _assign, np.int64, PROBE_INT_FILL)),
         Probe("maskfill_f32", partial(_maskfill, _assign, np.int32, PROBE_INT_FILL)),
+        Probe("maskscatter_64", partial(_maskscatter, np.float64)),
+        Probe("maskscatter_32", partial(_maskscatter, np.float32)),
         Probe("scatter_f64", partial(_scatter, _assign_at)),
         Probe("scatter_f32", partial(_scatter, _assign_at, np.float32)),
         # The loops move bits as well, and take a scalar.
@@ -2600,8 +2653,14 @@ KERNELS: tuple[KernelInfo, ...] = (
     # matrix included.
     KernelInfo("take_32", "a[idx], np.take", "32-bit", "take", ("index.get", "method.take"), builtin=True),
     KernelInfo("take_64", "a[idx], np.take", "64-bit", "take", ("index.get", "method.take"), builtin=True),
+    KernelInfo("take_along_axis_32", "np.take_along_axis", "32-bit", "take_along_axis",
+               ("function.take_along_axis",), builtin=True),
+    KernelInfo("take_along_axis_64", "np.take_along_axis", "64-bit", "take_along_axis",
+               ("function.take_along_axis",), builtin=True),
     KernelInfo("maskfill_f32", "x[mask] = v", "float32", "maskfill", ("index.set", "function.putmask", "function.copyto")),
     KernelInfo("maskfill_f64", "x[mask] = v", "float64", "maskfill", ("index.set", "function.putmask", "function.copyto")),
+    KernelInfo("maskscatter_32", "x[mask] = array_v", "32-bit", "maskfill", ("index.set",), builtin=True),
+    KernelInfo("maskscatter_64", "x[mask] = array_v", "64-bit", "maskfill", ("index.set",), builtin=True),
     # Loops built into the binding: writes through an integer index, x[idx] =
     # v and np.put. Each moves bits, so each also counts the integer types of
     # its width.
