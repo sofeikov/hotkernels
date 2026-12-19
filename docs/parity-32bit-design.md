@@ -114,8 +114,77 @@ Execution:
 - Because the result starts at `+0.0`, `0.0 + (-0.0) == +0.0`, matching NumPy's signed-zero output.
 - **Example.** For `x = [0, 0, 0]` and `w = [1e16, 1.0, -1e16]`, strict left-to-right accumulation computes `((0.0 + 1e16) + 1.0) + (-1e16) == 0.0`, matching NumPy identically.
 
+## Measured results
+
+All numbers are native hardware timings with NumPy 2.5.5. ARM64 was measured on an Apple M1 Pro; x86-64 was measured on an Intel Core i5-14600KF pinned to core 0 (`taskset -c 0`).
+
+### End-to-end Python timings (`n = 1,000,000`)
+
+| Call | ARM64 NumPy | ARM64 hotkernels | ARM64 speedup | x86-64 NumPy | x86-64 hotkernels | x86-64 speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `np.argsort(f32, kind="stable")` | 115.92 ms | 4.14 ms | 27.97x | 67.17 ms | 8.50 ms | 7.90x |
+| `np.argsort(f32)` (default, ties) | 84.70 ms | 89.45 ms | 0.95x | 18.85 ms | 18.82 ms | 1.00x |
+| `np.sort(f32, kind="stable")` | 102.70 ms | 4.74 ms | 21.69x | 54.41 ms | 9.02 ms | 6.03x |
+| `np.lexsort((f32,))` | 115.34 ms | 4.81 ms | 23.96x | 67.61 ms | 8.90 ms | 7.59x |
+| `np.argsort(i32, kind="stable")` | 92.93 ms | 3.65 ms | 25.46x | 62.26 ms | 6.76 ms | 9.21x |
+| `np.argsort(i32)` (default, ties) | 66.68 ms | 71.04 ms | 0.94x | 18.56 ms | 18.55 ms | 1.00x |
+| `np.sort(i32, kind="stable")` | 50.93 ms | 4.12 ms | 12.35x | 48.54 ms | 7.24 ms | 6.71x |
+| `np.lexsort((i32,))` | 93.30 ms | 4.12 ms | 22.67x | 62.20 ms | 7.25 ms | 8.58x |
+| `np.argsort(u32, kind="stable")` | 93.44 ms | 3.47 ms | 26.96x | 62.07 ms | 6.80 ms | 9.13x |
+| `np.argsort(u32)` (default, ties) | 65.52 ms | 70.61 ms | 0.93x | 18.73 ms | 18.75 ms | 1.00x |
+| `np.sort(u32, kind="stable")` | 52.18 ms | 3.96 ms | 13.17x | 48.38 ms | 7.31 ms | 6.62x |
+| `np.lexsort((u32,))` | 93.12 ms | 4.02 ms | 23.16x | 62.22 ms | 7.34 ms | 8.48x |
+| `np.median(f32)` | 9.65 ms | 0.70 ms | 13.80x | 6.46 ms | 1.00 ms | 6.47x |
+| `np.quantile(f32, deciles f64)` | 20.41 ms | 1.57 ms | 13.04x | 15.92 ms | 1.73 ms | 9.22x |
+| `np.quantile(f32, deciles f32)` | 20.61 ms | 1.55 ms | 13.27x | 15.80 ms | 1.73 ms | 9.12x |
+| `np.percentile(f32, 50)` | 10.11 ms | 0.69 ms | 14.60x | 8.37 ms | 1.00 ms | 8.34x |
+| `np.percentile(f32, np.float32(50))` | 10.10 ms | 0.69 ms | 14.56x | 8.53 ms | 1.00 ms | 8.55x |
+| `np.unique(i32, 10 vals)` | 4.43 ms | 0.28 ms | 15.92x | 5.17 ms | 0.24 ms | 21.26x |
+| `np.unique(i32, 10 vals, return_counts=True)` | 2.25 ms | 0.49 ms | 4.57x | 0.83 ms | 0.37 ms | 2.26x |
+| `np.unique(i32, 10 vals, return_inverse=True)` | 24.52 ms | 0.87 ms | 28.28x | 7.58 ms | 0.61 ms | 12.44x |
+| `np.unique(i32, 10 vals, return_index=True)` | 64.02 ms | 0.49 ms | 130.17x | 22.89 ms | 0.36 ms | 62.86x |
+| `np.unique(i32, wide uniform)` | 118.18 ms | 4.37 ms | 27.03x | 150.70 ms | 6.48 ms | 23.25x |
+| `np.unique(i32, wide uniform, return_counts=True)` | 13.93 ms | 4.45 ms | 3.13x | 6.10 ms | 5.74 ms | 1.06x (NumPy) |
+| `np.unique(i32, wide uniform, return_inverse=True)` | 70.71 ms | 6.64 ms | 10.64x | 25.80 ms | 13.61 ms | 1.90x |
+| `np.unique(i32, wide uniform, return_index=True)` | 92.26 ms | 5.44 ms | 16.97x | 64.94 ms | 8.99 ms | 7.23x |
+| `np.unique(i64, wide uniform)` | 146.08 ms | 10.32 ms | 14.16x | 169.75 ms | 15.06 ms | 11.27x |
+| `np.unique(i64, wide uniform, return_counts=True)` | 29.27 ms | 10.37 ms | 2.82x | 12.38 ms | 12.50 ms | 0.99x (NumPy) |
+| `np.unique(i64, wide uniform, return_inverse=True)` | 71.63 ms | 13.64 ms | 5.25x | 32.13 ms | 21.76 ms | 1.48x |
+| `np.unique(i64, wide uniform, return_index=True)` | 101.89 ms | 12.18 ms | 8.36x | 67.46 ms | 16.94 ms | 3.98x |
+| `np.unique(i64, wide 10k vals)` | 13.10 ms | 14.02 ms | 0.93x | 18.28 ms | 6.39 ms | 2.86x |
+| `np.unique(i64, wide 10k vals, return_counts=True)` | 17.34 ms | 14.05 ms | 1.23x | 6.35 ms | 6.20 ms | 1.02x (NumPy) |
+| `np.unique(i64, wide 10k vals, return_inverse=True)` | 58.26 ms | 17.22 ms | 3.38x | 30.06 ms | 10.96 ms | 2.74x |
+| `np.unique(i64, wide 10k vals, return_index=True)` | 101.31 ms | 15.88 ms | 6.38x | 55.16 ms | 8.24 ms | 6.70x |
+| `np.bincount(i64, bins=10, weights=f64)` | 2.27 ms | 0.78 ms | 2.92x | 0.72 ms | 0.46 ms | 1.56x |
+| `np.bincount(i64, bins=200, weights=f64)` | 1.46 ms | 0.58 ms | 2.53x | 0.73 ms | 0.45 ms | 1.64x |
+| `np.bincount(i64, bins=10000, weights=f64)` | 1.46 ms | 0.61 ms | 2.38x | 0.85 ms | 0.57 ms | 1.49x |
+| `np.bincount(i32, bins=10, weights=f64)` | 2.41 ms | 0.69 ms | 3.49x | 0.98 ms | 0.38 ms | 2.59x |
+| `np.bincount(i32, bins=200, weights=f64)` | 1.61 ms | 0.49 ms | 3.31x | 0.98 ms | 0.32 ms | 3.04x |
+| `np.bincount(i32, bins=10000, weights=f64)` | 1.60 ms | 0.51 ms | 3.12x | 1.11 ms | 0.46 ms | 2.39x |
+| `np.bincount(i16, bins=10, weights=f64)` | 2.42 ms | 0.65 ms | 3.75x | 0.93 ms | 0.34 ms | 2.74x |
+| `np.bincount(i16, bins=200, weights=f64)` | 1.62 ms | 0.44 ms | 3.69x | 0.92 ms | 0.28 ms | 3.26x |
+| `np.bincount(i16, bins=10000, weights=f64)` | 1.61 ms | 0.46 ms | 3.49x | 1.06 ms | 0.42 ms | 2.55x |
+| `np.bincount(u8, bins=10, weights=f64)` | 2.41 ms | 0.63 ms | 3.84x | 0.94 ms | 0.34 ms | 2.75x |
+| `np.bincount(u8, bins=200, weights=f64)` | 1.61 ms | 0.42 ms | 3.83x | 0.96 ms | 0.27 ms | 3.51x |
+
+### Standalone kernel judge reports (`uv run judge run <k> --unlocked`)
+
+| Kernel | Cases | ARM64 overall vs NumPy | ARM64 `n=1,048,576` | x86-64 overall vs NumPy | x86-64 `n=1,048,576` |
+|---|---:|---:|---:|---:|---:|
+| `argsort_f32` | 32,541 | 16.4x | 26.0x–27.2x | 9.63x | 11.4x–13.1x |
+| `argsort_i32` | 10,115 | 24.8x | 27.3x full / 60.6x small | 13.0x | 9.55x full / 20.2x small |
+| `argsort_u32` | 10,115 | 26.4x | 27.7x full / 67.1x small | 13.3x | 9.66x full / 20.7x small |
+| `unique_i32` | 28,661 | 23.3x | 19.8x–20.4x | 32.0x | 23.6x–35.2x |
+| `unique_counts_i32` | 32,033 | 4.96x | 0.37x binary / 5.30x 10-class | 6.57x | 0.76x binary / 3.07x 10-class |
+| `unique_inverse_i32` | 61,968 | 96.1x | 45.8x–67.7x | 50.0x | 10.9x–17.0x |
+
+## What changed in the building
+
+- **Scalar type for `unique_*_i32`.** `judge/spec.py` defines scalar types `usize`, `i64`, `f32`, and `f64` (no `i32`). `unique_i32`, `unique_counts_i32`, and `unique_inverse_i32` take `int64_t lo` instead of `int32_t lo` and test `(uint64_t)(int64_t)x[i] - (uint64_t)lo < span`.
+- **Wide-range `np.unique(x, return_counts=True)` on x86-64.** On x86-64, NumPy 2.5 serves wide `return_counts=True` alone via `x86-simd-sort` (4.85 ms for 1M uniform `int32`, 11.37 ms for 1M uniform `int64`), beating the radix sort (7.27 ms / 16.03 ms, 0.67x / 0.71x). `unique_radix` therefore declines `parts.counts && !need_order` on x86-64 (`#if !defined(__aarch64__)`), leaving it to NumPy (~0.99x–1.06x). On ARM64, where NumPy has no SIMD sort, wide `return_counts=True` gains 2.82x–3.13x and stays enabled. Plain `np.unique(x)` (NumPy hash table: 11x–23x) and `return_index`/`return_inverse` (timsort: 1.5x–17x) stay enabled on both architectures.
+- **32-bit default `argsort` birthday-paradox ties.** At `n = 1,000,000`, random 32-bit uniform `int32`/`uint32` arrays contain ~116 ties and normal `float32` arrays contain ~10,000 ties. Under default `argsort` on ARM64, the sample catches dense ties and late ties decline after sorting (~0.93x–0.95x, within the 10–21% late-tie budget of [argsort-default-design.md](argsort-default-design.md)), while unique 32-bit arrays and smaller sizes gain cleanly.
+
 ## Documentation and verification
 
-- New C kernels are verified with `uv run judge check <kernel> --unlocked` and `uv run judge run <kernel> --unlocked` on both ARM64 and x86-64.
-- All hooks and builtins are verified with `uv run delivery check`, `uv run delivery copies`, and `uv run docsite build` on both architectures.
-- Native ARM64 (Apple M1 Pro) and x86-64 (Intel Core i5-14600KF, pinned `taskset -c 0`) timings are recorded in this document, `docs/benchmarks.md`, and the kernel `attempts.md` logs.
+- New C kernels passed `uv run judge check <kernel> --unlocked` and `uv run judge run <kernel> --unlocked` on both ARM64 (Apple M1 Pro) and x86-64 (Intel Core i5-14600KF, pinned `taskset -c 0`).
+- All 8 affected operations passed `uv run delivery check --only <op>` on both architectures (141,748 cases, 0 failures), along with `uv run delivery copies` (0 drifts), `tests/test_copies.py` (18/18), and `uv run docsite build` (16 pages).
