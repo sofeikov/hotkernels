@@ -147,31 +147,6 @@ SUPPORTED_BINARY_UFUNCS = LEGACY_F64_BINARY_UFUNCS | frozenset({
     np.logical_xor,
 })
 
-# Scalar unary ufunc -> _replay subop mapping.
-SCALAR_UNARY_OPS = (
-    {
-        np.negative: _replay.SUNARY_NEG,
-        np.log: _replay.SUNARY_LOG,
-        np.exp: _replay.SUNARY_EXP,
-        np.sqrt: _replay.SUNARY_SQRT,
-        np.tanh: _replay.SUNARY_TANH,
-    }
-    if _replay is not None
-    else {}
-)
-
-# Scalar binary ufunc -> _replay subop mapping.
-SCALAR_BINARY_OPS = (
-    {
-        np.add: _replay.SBIN_ADD,
-        np.subtract: _replay.SBIN_SUB,
-        np.multiply: _replay.SBIN_MUL,
-        np.true_divide: _replay.SBIN_DIV,
-    }
-    if _replay is not None
-    else {}
-)
-
 # Default number of calls before tracing a hot function.
 DEFAULT_WARMUP = 2
 # Maximum trace length accepted by the MVP (guards against huge unrolled loops).
@@ -287,11 +262,6 @@ def _rewrite_scalar_ids(ops: list[dict[str, Any]], mapping: dict[int, int]) -> N
     """
     if not mapping:
         return
-    scalar_out_names = {
-        _replay.OP_UFUNC_SCALAR_GEN, _replay.OP_SCALAR_UNARY, _replay.OP_SCALAR_BINARY,
-        _replay.OP_BUF_TO_SCALAR, _replay.OP_GET_DYN_IDX_SCALAR, _replay.OP_GET_DYN_ELEM,
-        _replay.OP_FUSED_REDUCE, _replay.OP_SUM_ALL, _replay.OP_MEAN_ALL,
-    }
     for op in ops:
         if "_loop_role" in op:
             continue
@@ -306,7 +276,7 @@ def _rewrite_scalar_ids(ops: list[dict[str, Any]], mapping: dict[int, int]) -> N
         for key in ("in_scalar0", "in_scalar1", "in_scalar2"):
             if key in op and op[key] in mapping:
                 op[key] = mapping[op[key]]
-        if op.get("opcode") in scalar_out_names and op.get("out") in mapping:
+        if _op_writes_scalar(op) and op.get("out") in mapping:
             op["out"] = mapping[op["out"]]
 
 
@@ -660,6 +630,109 @@ class _LoopFrame:
 
 
 
+@dataclass(frozen=True, slots=True)
+class OpSpec:
+    """Declarative metadata for one canonical `_replay` IR opcode."""
+
+    # C constant name exported by `_replay` (e.g. `"OP_UFUNC_BINARY"`).
+    name: str
+    # True when `in_bufs` entries >= 0 are read as buffer IDs.
+    reads_in_bufs: bool = False
+    # True when `out` names a buffer ID written by this op (False for markers/scalar-out).
+    writes_out_buf: bool = False
+    # True when the op also reads its destination buffer (read-modify-write).
+    rmw_out_buf: bool = False
+    # True when the op may leave parts of its destination buffer untouched.
+    partial_write: bool = False
+    # True when `out` always names a scalar slot rather than a buffer ID.
+    scalar_out: bool = False
+    # True when `out` names a scalar slot iff the op's `k` has `RED_FLAG_SCALAR_OUT`.
+    maybe_reduce_scalar_out: bool = False
+    # True when the op writes no buffer (either scalar-out or dyn-int-out).
+    no_buf_write: bool = False
+    # True when this opcode is recognized by `dependences.classify_tape_loops`.
+    dep_known: bool = True
+
+
+# Single source of truth for canonical tape opcode read/write/classification metadata.
+OP_SPECS: dict[int, OpSpec] = (
+    {
+        _replay.OP_MATMUL: OpSpec("OP_MATMUL", reads_in_bufs=True, writes_out_buf=True),
+        _replay.OP_UFUNC_UNARY: OpSpec("OP_UFUNC_UNARY", reads_in_bufs=True, writes_out_buf=True),
+        _replay.OP_UFUNC_BINARY: OpSpec("OP_UFUNC_BINARY", reads_in_bufs=True, writes_out_buf=True),
+        _replay.OP_UFUNC_TERNARY: OpSpec("OP_UFUNC_TERNARY", reads_in_bufs=True, writes_out_buf=True),
+        _replay.OP_UFUNC_SCALAR: OpSpec("OP_UFUNC_SCALAR", scalar_out=True, no_buf_write=True),
+        _replay.OP_REDUCE: OpSpec(
+            "OP_REDUCE", reads_in_bufs=True, writes_out_buf=True, maybe_reduce_scalar_out=True,
+        ),
+        _replay.OP_ARGMIN: OpSpec("OP_ARGMIN", reads_in_bufs=True, writes_out_buf=True),
+        _replay.OP_COPY: OpSpec("OP_COPY", reads_in_bufs=True, writes_out_buf=True),
+        _replay.OP_FILL: OpSpec("OP_FILL", writes_out_buf=True, partial_write=True),
+        _replay.OP_CAST: OpSpec("OP_CAST", reads_in_bufs=True, writes_out_buf=True),
+        _replay.OP_CONST_BYTES: OpSpec("OP_CONST_BYTES", writes_out_buf=True),
+        _replay.OP_WHERE: OpSpec("OP_WHERE", reads_in_bufs=True, writes_out_buf=True),
+        _replay.OP_BUF_TO_SCALAR: OpSpec(
+            "OP_BUF_TO_SCALAR", reads_in_bufs=True, scalar_out=True, no_buf_write=True,
+        ),
+        _replay.OP_GET_ELEM: OpSpec(
+            "OP_GET_ELEM", reads_in_bufs=True, scalar_out=True, no_buf_write=True,
+        ),
+        _replay.OP_SET_ELEM: OpSpec("OP_SET_ELEM", writes_out_buf=True, partial_write=True),
+        _replay.OP_TAKE_AXIS: OpSpec("OP_TAKE_AXIS", reads_in_bufs=True, writes_out_buf=True),
+        _replay.OP_GATHER_2D: OpSpec("OP_GATHER_2D", reads_in_bufs=True, writes_out_buf=True),
+        _replay.OP_SCATTER: OpSpec(
+            "OP_SCATTER", reads_in_bufs=True, writes_out_buf=True, rmw_out_buf=True, partial_write=True,
+        ),
+        _replay.OP_MASK_ASSIGN: OpSpec(
+            "OP_MASK_ASSIGN", reads_in_bufs=True, writes_out_buf=True, rmw_out_buf=True, partial_write=True,
+        ),
+        _replay.OP_CHECK_COUNT: OpSpec("OP_CHECK_COUNT", reads_in_bufs=True, no_buf_write=True),
+        _replay.OP_SET_DYN_CONST: OpSpec("OP_SET_DYN_CONST", no_buf_write=True),
+        _replay.OP_LOOP_BEGIN: OpSpec("OP_LOOP_BEGIN", no_buf_write=True),
+        _replay.OP_LOOP_END: OpSpec("OP_LOOP_END", no_buf_write=True),
+        _replay.OP_FUSED_ELEM: OpSpec("OP_FUSED_ELEM", reads_in_bufs=True, writes_out_buf=True),
+        _replay.OP_FUSED_REDUCE: OpSpec(
+            "OP_FUSED_REDUCE", reads_in_bufs=True, scalar_out=True, no_buf_write=True,
+        ),
+        _replay.OP_OUTER_ADD_K1: OpSpec(
+            "OP_OUTER_ADD_K1", reads_in_bufs=True, writes_out_buf=True, rmw_out_buf=True, partial_write=True,
+        ),
+        _replay.OP_FUSED_SCALAR_LOOP: OpSpec(
+            "OP_FUSED_SCALAR_LOOP", partial_write=True, dep_known=False,
+        ),
+    }
+    if _replay is not None
+    else {}
+)
+
+# Derived opcode sets consumed by `replay_opt.py` and `dependences.py`.
+PARTIAL_WRITE_OPCODES: tuple[int, ...] = tuple(
+    oc for oc, spec in OP_SPECS.items() if spec.partial_write
+)
+KNOWN_OP_NAMES: tuple[str, ...] = tuple(
+    spec.name for spec in OP_SPECS.values() if spec.dep_known
+)
+
+
+def _op_writes_scalar(op: dict[str, Any]) -> bool:
+    """Return True when `op` stores its result into a scalar slot (`op['out']`).
+
+    Args:
+        op: Tape instruction dictionary.
+
+    Returns:
+        True for scalar-writing ops (including `OP_REDUCE` with `RED_FLAG_SCALAR_OUT`).
+    """
+    spec = OP_SPECS.get(op["opcode"])
+    if spec is None:
+        return False
+    if spec.scalar_out:
+        return True
+    if spec.maybe_reduce_scalar_out:
+        return bool(int(op.get("k", 0)) & _replay.RED_FLAG_SCALAR_OUT)
+    return False
+
+
 def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
     """Return `(read_bufs, written_buf)` for a tape instruction.
 
@@ -667,7 +740,7 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
         op: Tape instruction dictionary.
 
     Returns:
-        Tuple of buffer IDs read and optional buffer ID written (None for scalar outputs).
+        Tuple of buffer IDs read and optional buffer ID written (None for scalar/marker outputs).
     """
     oc = op["opcode"]
     reads: list[int] = []
@@ -679,88 +752,21 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
                 if isinstance(bid, int) and bid >= 0:
                     reads.append(bid)
         return reads, None
-    if oc == _replay.OP_UFUNC_BINARY:
-        sub = op["subop"]
-        if sub == _replay.BCAST_SCALAR_L:
-            reads.append(op["in_bufs"][1])
-        elif sub == _replay.BCAST_SCALAR_R:
-            reads.append(op["in_bufs"][0])
-        else:
-            reads.extend(op["in_bufs"][:2])
-    elif oc in (
-        _replay.OP_UFUNC_BINARY_GEN,
-        _replay.OP_WHERE,
-        _replay.OP_UFUNC_TERNARY_GEN,
-        _replay.OP_GATHER_2D,
-        _replay.OP_SCATTER_AXIS,
-        _replay.OP_REDUCE_GEN,
-    ):
+    spec = OP_SPECS.get(oc)
+    if spec is None:
+        return reads, op.get("out")
+    if spec.reads_in_bufs:
         reads.extend(b for b in op.get("in_bufs", ()) if b >= 0)
-    elif oc in (
-        _replay.OP_MATMUL,
-        _replay.OP_UFUNC_UNARY,
-        _replay.OP_FUSED_ELEM,
-        _replay.OP_FUSED_REDUCE,
-        _replay.OP_SUM_ALL,
-        _replay.OP_MEAN_ALL,
-        _replay.OP_SUM_AXIS0,
-        _replay.OP_SUM_AXIS1,
-        _replay.OP_MAX_AXIS1,
-        _replay.OP_COPY,
-        _replay.OP_GET_DYN_IDX_SCALAR,
-        _replay.OP_GATHER_2D_ARANGE,
-        _replay.OP_SCATTER_ADD_2D_ARANGE,
-        _replay.OP_MASK_ZERO_LE,
-        _replay.OP_BUF_TO_SCALAR,
-        _replay.OP_OUTER_ADD_K1,
-        _replay.OP_UFUNC_UNARY_GEN,
-        _replay.OP_MATMUL_GEN,
-        _replay.OP_REDUCE_LAST,
-        _replay.OP_ARGMIN_LAST,
-        _replay.OP_ARGMIN_GEN,
-        _replay.OP_CHECK_COUNT,
-        _replay.OP_COPY_STRIDED,
-        _replay.OP_COPY_VIEW,
-        _replay.OP_CAST_GEN,
-        _replay.OP_MASK_SET_SCALAR,
-        _replay.OP_MASK_UFUNC_SCALAR,
-        _replay.OP_TAKE_AXIS,
-    ):
-        reads.extend(op.get("in_bufs", ()))
-
-    if oc in (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END, _replay.OP_SET_DYN_CONST):
-        return [], None
-    if oc == _replay.OP_GET_DYN_ELEM:
-        return list(op.get("in_bufs", ())), None
-    if oc == _replay.OP_SET_DYN_ELEM:
-        return [], op["out"]
-
-    scalar_out_ops = (
-        _replay.OP_FUSED_REDUCE,
-        _replay.OP_SUM_ALL,
-        _replay.OP_MEAN_ALL,
-        _replay.OP_GET_DYN_IDX_SCALAR,
-        _replay.OP_SCALAR_UNARY,
-        _replay.OP_SCALAR_BINARY,
-        _replay.OP_BUF_TO_SCALAR,
-        _replay.OP_ARGMIN_LAST,
-        _replay.OP_UFUNC_SCALAR_GEN,
-        _replay.OP_CHECK_COUNT,
-    )
-    if oc in scalar_out_ops:
+    if spec.no_buf_write:
+        return reads, None
+    if spec.maybe_reduce_scalar_out and (int(op.get("k", 0)) & _replay.RED_FLAG_SCALAR_OUT):
+        return reads, None
+    if oc == _replay.OP_ARGMIN and (int(op.get("k", 0)) & _replay.ARGMIN_FLAG_DYN_OUT):
+        return reads, None
+    if not spec.writes_out_buf:
         return reads, None
     written = op["out"]
-    # In-place read-modify-write ops also read their destination buffer.
-    if oc in (
-        _replay.OP_ADD_DYN_IDX_CONST,
-        _replay.OP_SCATTER_ADD_2D_ARANGE,
-        _replay.OP_MASK_ZERO_LE,
-        _replay.OP_CLIP_INPLACE,
-        _replay.OP_OUTER_ADD_K1,
-        _replay.OP_MASK_SET_SCALAR,
-        _replay.OP_MASK_UFUNC_SCALAR,
-        _replay.OP_SCATTER_AXIS,
-    ):
+    if spec.rmw_out_buf or (oc == _replay.OP_SET_ELEM and int(op.get("subop", 0)) == _replay.SET_ADD):
         reads.append(written)
     return reads, written
 

@@ -851,61 +851,87 @@ enum {
     OP_MATMUL = 0,
     OP_UFUNC_UNARY = 1,
     OP_UFUNC_BINARY = 2,
-    OP_FUSED_ELEM = 3,
-    OP_FUSED_REDUCE = 4,
-    OP_SUM_ALL = 5,
-    OP_MEAN_ALL = 6,
-    OP_SUM_AXIS0 = 7,
-    OP_SUM_AXIS1 = 8,
-    OP_MAX_AXIS1 = 9,
-    OP_COPY = 10,
-    OP_ZEROS = 11,
-    OP_SET_DYN_IDX_CONST = 12,
-    OP_ADD_DYN_IDX_CONST = 13,
-    OP_GET_DYN_IDX_SCALAR = 14,
-    OP_GATHER_2D_ARANGE = 15,
-    OP_SCATTER_ADD_2D_ARANGE = 16,
-    OP_MASK_ZERO_LE = 17,
-    OP_CLIP_INPLACE = 18,
-    OP_SCALAR_UNARY = 19,
-    OP_SCALAR_BINARY = 20,
-    OP_BUF_TO_SCALAR = 21,
-    OP_OUTER_ADD_K1 = 22,
-    OP_UFUNC_UNARY_GEN = 23,
-    OP_UFUNC_BINARY_GEN = 24,
-    OP_MATMUL_GEN = 25,
-    OP_REDUCE_LAST = 26,
-    OP_ARGMIN_LAST = 27,
-    OP_COPY_STRIDED = 28,
-    OP_CONST_BYTES = 29,
-    OP_SET_DYN_IDX_SCALAR = 30,
-    OP_CAST_GEN = 31,
-    OP_SET_STATIC_IDX_SCALAR = 32,
-    OP_UFUNC_SCALAR_GEN = 33,
-    OP_GET_DYN_ELEM = 34,
-    OP_SET_DYN_ELEM = 35,
-    OP_SET_DYN_CONST = 36,
-    OP_LOOP_BEGIN = 37,
-    OP_LOOP_END = 38,
-    OP_COPY_VIEW = 39,
-    OP_FUSED_SCALAR_LOOP = 40,
-    OP_WHERE = 41,
-    OP_UFUNC_TERNARY_GEN = 42,
-    OP_FILL_VIEW = 43,
-    OP_MASK_SET_SCALAR = 44,
-    OP_MASK_UFUNC_SCALAR = 45,
-    OP_TAKE_AXIS = 46,
-    OP_GATHER_2D = 47,
-    OP_SCATTER_AXIS = 48,
-    OP_REDUCE_GEN = 49,
-    OP_ARGMIN_GEN = 50,
-    OP_CHECK_COUNT = 51,
+    OP_UFUNC_TERNARY = 3,
+    OP_UFUNC_SCALAR = 4,
+    OP_REDUCE = 5,
+    OP_ARGMIN = 6,
+    OP_COPY = 7,
+    OP_FILL = 8,
+    OP_CAST = 9,
+    OP_CONST_BYTES = 10,
+    OP_WHERE = 11,
+    OP_BUF_TO_SCALAR = 12,
+    OP_GET_ELEM = 13,
+    OP_SET_ELEM = 14,
+    OP_TAKE_AXIS = 15,
+    OP_GATHER_2D = 16,
+    OP_SCATTER = 17,
+    OP_MASK_ASSIGN = 18,
+    OP_CHECK_COUNT = 19,
+    OP_SET_DYN_CONST = 20,
+    OP_LOOP_BEGIN = 21,
+    OP_LOOP_END = 22,
+    OP_FUSED_ELEM = 23,
+    OP_FUSED_REDUCE = 24,
+    OP_OUTER_ADD_K1 = 25,
+    OP_FUSED_SCALAR_LOOP = 26,
 };
 
 enum {
     RED_FLAG_HAS_INITIAL = 1,
     RED_FLAG_KEEPDIMS = 2,
     RED_FLAG_WHERE_FALSE = 4,
+    RED_FLAG_SCALAR_OUT = 8,
+};
+
+enum {
+    ARGMIN_FLAG_KEEPDIMS = 1,
+    ARGMIN_FLAG_DYN_OUT = 2,
+};
+
+enum {
+    SET_STORE = 0,
+    SET_ADD = 1,
+};
+
+enum {
+    SCATTER_SET = 0,
+    SCATTER_ADD_2D_ARANGE = 1,
+};
+
+enum {
+    MASK_SET = 0,
+    MASK_UFUNC = 1,
+    MASK_ZERO_LE = 2,
+};
+
+enum {
+    FAST_GENERIC = 0,
+    FAST_UNARY_F64_CONTIG = 1,
+    FAST_BIN_F64_CONTIG = 2,
+    FAST_BIN_F64_SCALAR_L = 3,
+    FAST_BIN_F64_SCALAR_R = 4,
+    FAST_BIN_F64_ROW_L = 5,
+    FAST_BIN_F64_ROW_R = 6,
+    FAST_BIN_F64_COL_L = 7,
+    FAST_BIN_F64_COL_R = 8,
+    FAST_CLIP_INPLACE_F64 = 9,
+    FAST_MATMUL_K1_F64 = 10,
+    FAST_MATMUL_2D_F64 = 11,
+    FAST_RED_SUM_ALL_F64 = 12,
+    FAST_RED_MEAN_ALL_F64 = 13,
+    FAST_RED_SUM_AXIS0_F64 = 14,
+    FAST_RED_SUM_AXIS1_F64 = 15,
+    FAST_RED_MAX_AXIS1_F64 = 16,
+    FAST_RED_LAST = 17,
+    FAST_COPY_MEMCPY = 18,
+    FAST_COPY_STRIDED = 19,
+    FAST_FILL_ZERO_CONTIG = 20,
+    FAST_GET_ELEM_1D_AFFINE = 21,
+    FAST_SET_ELEM_STATIC = 22,
+    FAST_SET_ELEM_1D_AFFINE = 23,
+    FAST_SET_ELEM_ADD_1D_AFFINE = 24,
+    FAST_GATHER_2D_ARANGE_F64 = 25,
 };
 
 enum {
@@ -946,21 +972,6 @@ enum {
     BCAST_COL_L = 6,       /* (M, 1) op (M, N) */
 };
 
-enum {
-    SUNARY_NEG = 0,
-    SUNARY_LOG = 1,
-    SUNARY_EXP = 2,
-    SUNARY_SQRT = 3,
-    SUNARY_TANH = 4,
-};
-
-enum {
-    SBIN_ADD = 0,
-    SBIN_SUB = 1,
-    SBIN_MUL = 2,
-    SBIN_DIV = 3,
-};
-
 typedef struct {
     int kind;              /* FLAP_LOAD / FLAP_STORE / FLAP_BINARY / FLAP_UNARY */
     int dst_reg;           /* destination register for LOAD/BINARY/UNARY */
@@ -989,7 +1000,8 @@ typedef struct {
 
 typedef struct {
     int opcode;
-    int subop;             /* bcast mode or scalar op kind */
+    int subop;             /* bcast mode / reduce kind / argmin kind / set,scatter,mask mode */
+    int fast_kind;         /* FAST_* specialization selected at tape-parse time */
     int out_buf;           /* destination buf_id (or scalar_id for scalar ops) */
     int in_bufs[MAX_FUSED_VECS];
     int in_scalar0;        /* >= 0 to read scalars[idx], -1 to use c0 */

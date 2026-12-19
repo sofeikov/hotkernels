@@ -2,7 +2,7 @@
 
 Verifies views, transactional strided/reversed input shadows, overlapping view
 materialization, indexing up to rank 8 (`MAX_DIMS=8`), boolean masks, integer
-indexing (`OP_TAKE_AXIS`, `OP_GATHER_2D`, `OP_SCATTER_AXIS`), bitwise/logical
+indexing (`OP_TAKE_AXIS`, `OP_GATHER_2D`, `OP_SCATTER`), bitwise/logical
 ops, `np.where`, typed `np.clip`, expanded ufuncs and `out=`, array factories,
 all 14 standard numeric/bool dtypes, IEEE-754 binary16 conversions, FP
 warning/errstate parity, scalar input guards, refcounts, and fallback cases.
@@ -420,7 +420,7 @@ def test_returned_view_ownership_aliasing_and_lazy_input_fallback() -> None:
 
 
 def test_high_rank_indexing_ellipsis_newaxis_and_view_fill_copy() -> None:
-    """Rank 5-8 tensors, `...`, `None`, stepped slices, `OP_FILL_VIEW`, and `OP_COPY_VIEW` replay."""
+    """Rank 5-8 tensors, `...`, `None`, stepped slices, `OP_FILL`, and `OP_COPY` replay."""
     shape8 = (2, 1, 2, 1, 2, 1, 2, 2)
     arr8 = np.arange(int(np.prod(shape8)), dtype=np.float32).reshape(shape8)
 
@@ -449,7 +449,7 @@ def test_high_rank_indexing_ellipsis_newaxis_and_view_fill_copy() -> None:
     finally:
         replay.disable()
 
-    # Scalar view fill (`OP_FILL_VIEW`), cross-dtype broadcast write (`OP_COPY_VIEW`), and 0-D writes.
+    # Scalar view fill (`OP_FILL`), cross-dtype broadcast write (`OP_COPY`), and 0-D writes.
     def view_fill_and_copy(
         dst: np.ndarray,
         src_col: np.ndarray,
@@ -539,7 +539,7 @@ def test_boolean_masks_empty_mask_fp_safety_and_fallbacks() -> None:
 
 
 def test_integer_take_gather_scatter_and_oob_fallback() -> None:
-    """`OP_TAKE_AXIS`, `OP_GATHER_2D`, `OP_SCATTER_AXIS`, duplicate writes, and OOB fallback."""
+    """`OP_TAKE_AXIS`, `OP_GATHER_2D`, `OP_SCATTER`, duplicate writes, and OOB fallback."""
     mat0 = np.arange(15, dtype=np.float32).reshape(5, 3)
     idx_i32 = np.array([2, -1, 0, 2], dtype=np.int32)
     idx_col = np.array([1, 2, 0, 1, 2], dtype=np.int64)

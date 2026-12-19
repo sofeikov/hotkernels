@@ -702,58 +702,43 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "OP_MATMUL", OP_MATMUL) < 0 ||
         PyModule_AddIntConstant(m, "OP_UFUNC_UNARY", OP_UFUNC_UNARY) < 0 ||
         PyModule_AddIntConstant(m, "OP_UFUNC_BINARY", OP_UFUNC_BINARY) < 0 ||
-        PyModule_AddIntConstant(m, "OP_FUSED_ELEM", OP_FUSED_ELEM) < 0 ||
-        PyModule_AddIntConstant(m, "OP_FUSED_REDUCE", OP_FUSED_REDUCE) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SUM_ALL", OP_SUM_ALL) < 0 ||
-        PyModule_AddIntConstant(m, "OP_MEAN_ALL", OP_MEAN_ALL) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SUM_AXIS0", OP_SUM_AXIS0) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SUM_AXIS1", OP_SUM_AXIS1) < 0 ||
-        PyModule_AddIntConstant(m, "OP_MAX_AXIS1", OP_MAX_AXIS1) < 0 ||
+        PyModule_AddIntConstant(m, "OP_UFUNC_TERNARY", OP_UFUNC_TERNARY) < 0 ||
+        PyModule_AddIntConstant(m, "OP_UFUNC_SCALAR", OP_UFUNC_SCALAR) < 0 ||
+        PyModule_AddIntConstant(m, "OP_REDUCE", OP_REDUCE) < 0 ||
+        PyModule_AddIntConstant(m, "OP_ARGMIN", OP_ARGMIN) < 0 ||
         PyModule_AddIntConstant(m, "OP_COPY", OP_COPY) < 0 ||
-        PyModule_AddIntConstant(m, "OP_ZEROS", OP_ZEROS) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SET_DYN_IDX_CONST", OP_SET_DYN_IDX_CONST) < 0 ||
-        PyModule_AddIntConstant(m, "OP_ADD_DYN_IDX_CONST", OP_ADD_DYN_IDX_CONST) < 0 ||
-        PyModule_AddIntConstant(m, "OP_GET_DYN_IDX_SCALAR", OP_GET_DYN_IDX_SCALAR) < 0 ||
-        PyModule_AddIntConstant(m, "OP_GATHER_2D_ARANGE", OP_GATHER_2D_ARANGE) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SCATTER_ADD_2D_ARANGE", OP_SCATTER_ADD_2D_ARANGE) < 0 ||
-        PyModule_AddIntConstant(m, "OP_MASK_ZERO_LE", OP_MASK_ZERO_LE) < 0 ||
-        PyModule_AddIntConstant(m, "OP_CLIP_INPLACE", OP_CLIP_INPLACE) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SCALAR_UNARY", OP_SCALAR_UNARY) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SCALAR_BINARY", OP_SCALAR_BINARY) < 0 ||
-        PyModule_AddIntConstant(m, "OP_BUF_TO_SCALAR", OP_BUF_TO_SCALAR) < 0 ||
-        PyModule_AddIntConstant(m, "OP_OUTER_ADD_K1", OP_OUTER_ADD_K1) < 0 ||
-        PyModule_AddIntConstant(m, "OP_UFUNC_UNARY_GEN", OP_UFUNC_UNARY_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_UFUNC_BINARY_GEN", OP_UFUNC_BINARY_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_MATMUL_GEN", OP_MATMUL_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_REDUCE_LAST", OP_REDUCE_LAST) < 0 ||
-        PyModule_AddIntConstant(m, "OP_ARGMIN_LAST", OP_ARGMIN_LAST) < 0 ||
-        PyModule_AddIntConstant(m, "OP_COPY_STRIDED", OP_COPY_STRIDED) < 0 ||
+        PyModule_AddIntConstant(m, "OP_FILL", OP_FILL) < 0 ||
+        PyModule_AddIntConstant(m, "OP_CAST", OP_CAST) < 0 ||
         PyModule_AddIntConstant(m, "OP_CONST_BYTES", OP_CONST_BYTES) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SET_DYN_IDX_SCALAR", OP_SET_DYN_IDX_SCALAR) < 0 ||
-        PyModule_AddIntConstant(m, "OP_CAST_GEN", OP_CAST_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SET_STATIC_IDX_SCALAR", OP_SET_STATIC_IDX_SCALAR) < 0 ||
-        PyModule_AddIntConstant(m, "OP_UFUNC_SCALAR_GEN", OP_UFUNC_SCALAR_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_GET_DYN_ELEM", OP_GET_DYN_ELEM) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SET_DYN_ELEM", OP_SET_DYN_ELEM) < 0 ||
+        PyModule_AddIntConstant(m, "OP_WHERE", OP_WHERE) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BUF_TO_SCALAR", OP_BUF_TO_SCALAR) < 0 ||
+        PyModule_AddIntConstant(m, "OP_GET_ELEM", OP_GET_ELEM) < 0 ||
+        PyModule_AddIntConstant(m, "OP_SET_ELEM", OP_SET_ELEM) < 0 ||
+        PyModule_AddIntConstant(m, "OP_TAKE_AXIS", OP_TAKE_AXIS) < 0 ||
+        PyModule_AddIntConstant(m, "OP_GATHER_2D", OP_GATHER_2D) < 0 ||
+        PyModule_AddIntConstant(m, "OP_SCATTER", OP_SCATTER) < 0 ||
+        PyModule_AddIntConstant(m, "OP_MASK_ASSIGN", OP_MASK_ASSIGN) < 0 ||
+        PyModule_AddIntConstant(m, "OP_CHECK_COUNT", OP_CHECK_COUNT) < 0 ||
         PyModule_AddIntConstant(m, "OP_SET_DYN_CONST", OP_SET_DYN_CONST) < 0 ||
         PyModule_AddIntConstant(m, "OP_LOOP_BEGIN", OP_LOOP_BEGIN) < 0 ||
         PyModule_AddIntConstant(m, "OP_LOOP_END", OP_LOOP_END) < 0 ||
-        PyModule_AddIntConstant(m, "OP_COPY_VIEW", OP_COPY_VIEW) < 0 ||
+        PyModule_AddIntConstant(m, "OP_FUSED_ELEM", OP_FUSED_ELEM) < 0 ||
+        PyModule_AddIntConstant(m, "OP_FUSED_REDUCE", OP_FUSED_REDUCE) < 0 ||
+        PyModule_AddIntConstant(m, "OP_OUTER_ADD_K1", OP_OUTER_ADD_K1) < 0 ||
         PyModule_AddIntConstant(m, "OP_FUSED_SCALAR_LOOP", OP_FUSED_SCALAR_LOOP) < 0 ||
-        PyModule_AddIntConstant(m, "OP_WHERE", OP_WHERE) < 0 ||
-        PyModule_AddIntConstant(m, "OP_UFUNC_TERNARY_GEN", OP_UFUNC_TERNARY_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_FILL_VIEW", OP_FILL_VIEW) < 0 ||
-        PyModule_AddIntConstant(m, "OP_MASK_SET_SCALAR", OP_MASK_SET_SCALAR) < 0 ||
-        PyModule_AddIntConstant(m, "OP_MASK_UFUNC_SCALAR", OP_MASK_UFUNC_SCALAR) < 0 ||
-        PyModule_AddIntConstant(m, "OP_TAKE_AXIS", OP_TAKE_AXIS) < 0 ||
-        PyModule_AddIntConstant(m, "OP_GATHER_2D", OP_GATHER_2D) < 0 ||
-        PyModule_AddIntConstant(m, "OP_SCATTER_AXIS", OP_SCATTER_AXIS) < 0 ||
-        PyModule_AddIntConstant(m, "OP_REDUCE_GEN", OP_REDUCE_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_ARGMIN_GEN", OP_ARGMIN_GEN) < 0 ||
-        PyModule_AddIntConstant(m, "OP_CHECK_COUNT", OP_CHECK_COUNT) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_HAS_INITIAL", RED_FLAG_HAS_INITIAL) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_KEEPDIMS", RED_FLAG_KEEPDIMS) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_WHERE_FALSE", RED_FLAG_WHERE_FALSE) < 0 ||
+        PyModule_AddIntConstant(m, "RED_FLAG_SCALAR_OUT", RED_FLAG_SCALAR_OUT) < 0 ||
+        PyModule_AddIntConstant(m, "ARGMIN_FLAG_KEEPDIMS", ARGMIN_FLAG_KEEPDIMS) < 0 ||
+        PyModule_AddIntConstant(m, "ARGMIN_FLAG_DYN_OUT", ARGMIN_FLAG_DYN_OUT) < 0 ||
+        PyModule_AddIntConstant(m, "SET_STORE", SET_STORE) < 0 ||
+        PyModule_AddIntConstant(m, "SET_ADD", SET_ADD) < 0 ||
+        PyModule_AddIntConstant(m, "SCATTER_SET", SCATTER_SET) < 0 ||
+        PyModule_AddIntConstant(m, "SCATTER_ADD_2D_ARANGE", SCATTER_ADD_2D_ARANGE) < 0 ||
+        PyModule_AddIntConstant(m, "MASK_SET", MASK_SET) < 0 ||
+        PyModule_AddIntConstant(m, "MASK_UFUNC", MASK_UFUNC) < 0 ||
+        PyModule_AddIntConstant(m, "MASK_ZERO_LE", MASK_ZERO_LE) < 0 ||
         PyModule_AddIntConstant(m, "FLAP_LOAD", FLAP_LOAD) < 0 ||
         PyModule_AddIntConstant(m, "FLAP_STORE", FLAP_STORE) < 0 ||
         PyModule_AddIntConstant(m, "FLAP_BINARY", FLAP_BINARY) < 0 ||
@@ -777,15 +762,6 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "BCAST_ROW_L", BCAST_ROW_L) < 0 ||
         PyModule_AddIntConstant(m, "BCAST_COL_R", BCAST_COL_R) < 0 ||
         PyModule_AddIntConstant(m, "BCAST_COL_L", BCAST_COL_L) < 0 ||
-        PyModule_AddIntConstant(m, "SUNARY_NEG", SUNARY_NEG) < 0 ||
-        PyModule_AddIntConstant(m, "SUNARY_LOG", SUNARY_LOG) < 0 ||
-        PyModule_AddIntConstant(m, "SUNARY_EXP", SUNARY_EXP) < 0 ||
-        PyModule_AddIntConstant(m, "SUNARY_SQRT", SUNARY_SQRT) < 0 ||
-        PyModule_AddIntConstant(m, "SUNARY_TANH", SUNARY_TANH) < 0 ||
-        PyModule_AddIntConstant(m, "SBIN_ADD", SBIN_ADD) < 0 ||
-        PyModule_AddIntConstant(m, "SBIN_SUB", SBIN_SUB) < 0 ||
-        PyModule_AddIntConstant(m, "SBIN_MUL", SBIN_MUL) < 0 ||
-        PyModule_AddIntConstant(m, "SBIN_DIV", SBIN_DIV) < 0 ||
         PyModule_AddIntConstant(m, "RET_ARRAY", RET_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "RET_INPUT_ARRAY", RET_INPUT_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "RET_FLOAT", RET_FLOAT) < 0 ||
