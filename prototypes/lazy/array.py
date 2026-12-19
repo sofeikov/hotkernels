@@ -42,7 +42,7 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 49
+CORE_VERSION = 50
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -621,6 +621,8 @@ def _try_defer(operation: Callable[..., Any], name: str, args: tuple, kwargs: di
     Raises:
         Exception: NumPy's own, when the shapes or types are wrong.
     """
+    if graph._flush_armed:
+        graph.run_armed_flush()
     if _core is not None:
         # A lazy array; or None, when the core has just asked the rules about this very call and they said it is
         # not deferred; or MISS, when the call is one the core leaves to the lines below.
@@ -653,19 +655,26 @@ def _try_defer(operation: Callable[..., Any], name: str, args: tuple, kwargs: di
     node = graph.deferred(operation, name, _snapshot_bare(unwrapped), _snapshot_bare(kwargs), signature.shape,
                           signature.dtype, signature.kind, strict, None, signature.spec, frame)
     if signature.kind != rules.VIEW:
-        return LazyArray(node)
-    base = args[0] if args and isinstance(args[0], LazyArray) else None
-    if base is None or (operation is operator.getitem and signature.shape == ()):
-        # A new array. An index that leaves no dimension gives a number, which is a copy, not a view.
-        return LazyArray(node)
-    if operation is operator.getitem or operation in rules.SURE_VIEWS:
-        step = _Step(operation, name, unwrapped[1:], kwargs, signature.shape, signature.dtype, node.origin,
-                     not kwargs and _is_plain_step(unwrapped))
-        return LazyArray(node, base._cell, base._steps + (step,))
-    # `np.reshape`: a view or a copy, which is not known yet.
-    made = LazyArray(node)
-    made._cell.doubted = True
-    base._cell.doubt(made)
+        made = LazyArray(node)
+    else:
+        base = args[0] if args and isinstance(args[0], LazyArray) else None
+        if base is None or (operation is operator.getitem and signature.shape == ()):
+            # A new array. An index that leaves no dimension gives a number, which is a copy, not a view.
+            made = LazyArray(node)
+        elif operation is operator.getitem or operation in rules.SURE_VIEWS:
+            step = _Step(operation, name, unwrapped[1:], kwargs, signature.shape, signature.dtype, node.origin,
+                         not kwargs and _is_plain_step(unwrapped))
+            made = LazyArray(node, base._cell, base._steps + (step,))
+        else:
+            # `np.reshape`: a view or a copy, which is not known yet.
+            made = LazyArray(node)
+            made._cell.doubted = True
+            base._cell.doubt(made)
+    wm = graph.MEMORY_WATERMARK
+    if wm > 0 and node.operation is not None:
+        hard = graph.WATERMARK_HARD_MULTIPLIER * wm
+        if (graph._approx_leaf_bytes + graph._approx_boundary_bytes) >= max(hard, graph._audit_cooldown_bytes):
+            graph.maybe_flush_watermark(is_write=False, is_boundary=graph.is_boundary_operation(node.operation, node.kind))
     return made
 
 
@@ -891,6 +900,8 @@ def _at_once(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict
         NotGathered: When NumPy answers with a plain Python value and a
             strict array is among the arguments.
     """
+    if graph._flush_armed:
+        graph.run_armed_flush()
     graph.fallback(graph.AT_ONCE, name)
     strict = _strict(args, kwargs)
     lazies = _lazies_in((args, kwargs))
@@ -1610,6 +1621,8 @@ def _defer_write(target: "LazyArray", name: str, perform: Callable[..., Any], op
         frame: The frame that called into the layer, when the caller has it; see `graph.deferred`.
     """
     cell = target._cell
+    if graph._flush_armed:
+        graph.run_armed_flush()
     run = _Write(target._steps, perform)
     # Read before the cell changes: an operand that is a view of this array is a view of what it held.
     read, strict = _read(operands)
@@ -1621,6 +1634,12 @@ def _defer_write(target: "LazyArray", name: str, perform: Callable[..., Any], op
     held = cell.node
     cell.node = graph.deferred(run, name, (held,) + _snapshot_bare(read), {}, held.shape, held.dtype, rules.WRITE,
                                strict, None, held.spec, frame)
+    # Drop `held` and flush strictly AFTER `cell.node` releases the old node so
+    # `_old_contents` sees no extra reference and writes in place without copying.
+    held = None
+    wm = graph.MEMORY_WATERMARK
+    if wm > 0 and (graph._approx_leaf_bytes + graph._approx_boundary_bytes) >= max(wm, graph._audit_cooldown_bytes):
+        graph.maybe_flush_watermark(is_write=True, is_boundary=True)
 
 
 def _shape_of(operand: Any) -> tuple[int, ...] | None:
@@ -1881,6 +1900,8 @@ def _select(target: "LazyArray", parts: tuple, frame: FrameType | None = None) -
         IndexError: NumPy's, for a mask of the wrong shape or index arrays that do not broadcast.
     """
     fill, pending, template = parts
+    if graph._flush_armed:
+        graph.run_armed_flush()
     nodes = tuple(lazy._node for lazy in pending)
     index = fill(nodes)
     signature = _core.plan(operator.getitem, (target._node, index), {}) if _core is not None else None
@@ -1905,6 +1926,11 @@ def _select(target: "LazyArray", parts: tuple, frame: FrameType | None = None) -
         # `x[np.argmax(w)]`: a view of a row if the index is a number when computed. Not known yet.
         made._cell.doubted = True
         target._cell.doubt(made)
+    wm = graph.MEMORY_WATERMARK
+    if wm > 0 and node.operation is not None:
+        hard = graph.WATERMARK_HARD_MULTIPLIER * wm
+        if (graph._approx_leaf_bytes + graph._approx_boundary_bytes) >= max(hard, graph._audit_cooldown_bytes):
+            graph.maybe_flush_watermark(is_write=False, is_boundary=True)
     return made
 
 
@@ -1970,6 +1996,8 @@ def _plain_item(target: "LazyArray", index: Any, frame: FrameType) -> "LazyArray
     element = _element(target, index)
     if element is not None:
         return element
+    if graph._flush_armed:
+        graph.run_armed_flush()
     node = target._node
     if not (node.spec or graph.spec(node)) or not rules.is_admissible(node):
         return None
@@ -2108,6 +2136,9 @@ def _in_place(apply: Callable[[Any, Any], Any], symbol: str, ufunc: np.ufunc) ->
                 return _on_numbers(NUMBER_OPERATORS[ufunc], ufunc, (self, other), sys._getframe(1), apply)
             return _defer_or_call(ufunc, ufunc.__name__, f"np.{ufunc.__name__}", (self, other), sys._getframe(1))
         if _may_defer_write(self) and _fits_elementwise(apply, self, (other,)):
+            # Drop our local ref to the old node before `_defer_write` can run a
+            # watermark flush, so `_old_contents` sees no spare ref and writes in place.
+            node = None
             _defer_write(self, symbol, perform, (other,), sys._getframe(1))
             return self
         graph.fallback(graph.WRITE, symbol)
@@ -3071,7 +3102,9 @@ def _set_up(core: Any) -> None:
                write_kind=rules.WRITE, LazyCallable=namespace.LazyCallable, LazyNumPy=namespace.LazyNumPy,
                at_once=graph.AT_ONCE, handled_apart=HANDLED_APART, shaped_like=SHAPED_LIKE,
                fresh_functions=FRESH_FUNCTIONS, never_deferred=NEVER_DEFERRED, at_once_result=_made_lazy, valued=VALUED, generic=np.generic, in_place_ufuncs=IN_PLACE_UFUNCS,
-               deferred_kinds="".join(sorted(rules.DEFERRED_KINDS)), out_places=_out_places)
+               deferred_kinds="".join(sorted(rules.DEFERRED_KINDS)), out_places=_out_places,
+               fusable_ops=set(graph._FUSABLE_OPERATIONS) | {rules.stack_last}, maybe_flush=graph.maybe_flush_watermark,
+               run_armed_flush=graph.run_armed_flush)
 
 
 def _unspecialise(method: Callable[..., Any]) -> None:
@@ -3125,6 +3158,8 @@ def use_core(core: Any) -> None:
     evaluate.compute_plain = evaluate.run_nodes = evaluate.needed = None
     evaluate.place_enter = evaluate.place_leave = None
     graph.release = None
+    graph.sync_watermark_bytes = None
+    graph.set_flush_armed = None
     if _core is not None:
         at_once_below(0)
         call_loops(None)
@@ -3161,6 +3196,8 @@ def use_core(core: Any) -> None:
     evaluate.compute_plain, evaluate.run_nodes, evaluate.needed = core.compute_plain, core.run_nodes, core.needed
     evaluate.place_enter, evaluate.place_leave = core.place_enter, core.place_leave
     graph.release = core.release_pending
+    graph.sync_watermark_bytes = core.sync_watermark_bytes
+    graph.set_flush_armed = core.set_flush_armed
     core.small_reads(_compute_for_small)
     _core = core
 

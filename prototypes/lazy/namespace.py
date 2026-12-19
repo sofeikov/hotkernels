@@ -29,7 +29,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from . import array
+from . import array, graph
 from .array import LazyArray, _at_once, wrap
 
 # Functions that turn their first argument into an array and have no protocol
@@ -382,6 +382,8 @@ class LazyNumPy:
         Raises:
             AttributeError: For a name the module lacks.
         """
+        if graph._flush_armed:
+            graph.run_armed_flush()
         attribute = getattr(self._module, name)
         answered = self._answers.get(name)
         if answered is not None and answered[0] is attribute:
