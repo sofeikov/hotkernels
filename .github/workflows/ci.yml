@@ -74,10 +74,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
-      - run: uv run delivery copies
+      - run: |
+          uv sync --no-install-package hotkernels
+          uv run --no-sync python -m delivery.copies
 
   # The maintainer's Mac when it is online, a hosted macOS runner otherwise.
   runner:
@@ -94,9 +96,12 @@ jobs:
       DELIVERY_JOBS: 3
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
+      - name: Use persistent uv cache on self-hosted Mac
+        if: needs.runner.outputs.runner == 'hotkernels-mac'
+        run: echo "UV_CACHE_DIR=$HOME/.cache/uv" >> "$GITHUB_ENV"
       # Shared runners are too noisy to time anything, so the speed fixture is skipped.
       - run: uv run judge selftest --no-speed
       # The laws of the lazy layer's fusion, on this architecture. `pytest tests`
@@ -107,19 +112,53 @@ jobs:
       - name: lazy fusion laws
         if: github.event_name != 'pull_request' || needs.scope.outputs.lazy_tests == 'true'
         run: uv run --group dev pytest -n "$DELIVERY_JOBS" tests/test_lazy_laws.py
-      # Kernels whose reference C differs by architecture (interp_f64 against
-      # NumPy's ARM64 FMA build; nanstd_*_f64 against bottleneck's ARM64 build).
-      # Kept in `judge` rather than fanned out across extra macOS jobs so the
-      # self-hosted 10-core Mac stays uncontended alongside `delivery` and
-      # `numpy-range`. Skipped on pull requests that touch none of them.
-      # `--unlocked` because CI checks what the pull request holds, a changed
-      # reference included; the lock is for kernel runs.
+
+  # Kernels whose reference C differs by architecture (interp_f64 against
+  # NumPy's ARM64 FMA build; nanstd_*_f64 against bottleneck's ARM64 build).
+  # Runs in parallel with `judge` in two balanced lanes to stay off the
+  # critical path without overcommitting the 10-core Mac.
+  # `--unlocked` because CI checks what the pull request holds, a changed
+  # reference included; the lock is for kernel runs.
+  judge-kernels:
+    needs: [runner, scope]
+    if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.judge_kernels == 'true')
+    runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
+      - name: Use persistent uv cache on self-hosted Mac
+        if: needs.runner.outputs.runner == 'hotkernels-mac'
+        run: echo "UV_CACHE_DIR=$HOME/.cache/uv" >> "$GITHUB_ENV"
       - name: judge check per-architecture kernels
-        if: github.event_name != 'pull_request' || needs.scope.outputs.judge_kernels == 'true'
         run: |
-          for kernel in interp_f64 nanstd_cols_f64 nanstd_rows_f64 nanstd_all_f64; do
-            uv run --no-sync judge check "$kernel" --unlocked
+          uv sync --no-install-package hotkernels
+          log_dir=$(mktemp -d)
+          trap 'rm -rf "$log_dir"' EXIT
+          run_lane() {
+            local name="$1"; shift
+            local status=0
+            for kernel in "$@"; do
+              if ! uv run --no-sync judge check "$kernel" --unlocked; then
+                status=1
+                break
+              fi
+            done
+            echo "$status" > "$log_dir/$name.status"
+          }
+          run_lane cols_all nanstd_cols_f64 nanstd_all_f64 > "$log_dir/cols_all.log" 2>&1 &
+          run_lane interp_rows interp_f64 nanstd_rows_f64 > "$log_dir/interp_rows.log" 2>&1 &
+          wait
+          failed=0
+          for lane in cols_all interp_rows; do
+            echo "=== lane: $lane ==="
+            cat "$log_dir/$lane.log"
+            if [ "$(cat "$log_dir/$lane.status")" != "0" ]; then
+              failed=1
+            fi
           done
+          exit "$failed"
 
   # PEP 523 tape replay on ARM64 macOS, one parallel job per supported CPython
   # version. The frame shim and cleanup differ per version; see
@@ -134,10 +173,16 @@ jobs:
         python: ["3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
-      - run: uv run --python ${{ matrix.python }} --group dev pytest tests/test_lazy_replay_pep523.py tests/test_lazy_replay_parity.py tests/test_lazy_replay_large.py tests/test_lazy_replay_cache.py tests/test_lazy_replay_reductions.py tests/test_lazy_loop_bench.py tests/test_lazy_loop_writes.py tests/test_lazy_loop_ir.py tests/test_lazy_dependences.py tests/test_lazy_loop_transforms.py tests/test_lazy_loop_convergence.py
+      - name: Use persistent uv cache on self-hosted Mac
+        if: needs.runner.outputs.runner == 'hotkernels-mac'
+        run: echo "UV_CACHE_DIR=$HOME/.cache/uv" >> "$GITHUB_ENV"
+      - run: |
+          uv run --python ${{ matrix.python }} --group dev python -m prototypes.lazy.build_core
+          uv run --python ${{ matrix.python }} --group dev --no-sync python -m prototypes.lazy.build_replay
+          uv run --python ${{ matrix.python }} --group dev --no-sync pytest -n 2 tests/test_lazy_replay_pep523.py tests/test_lazy_replay_parity.py tests/test_lazy_replay_large.py tests/test_lazy_replay_cache.py tests/test_lazy_replay_reductions.py tests/test_lazy_loop_bench.py tests/test_lazy_loop_writes.py tests/test_lazy_loop_ir.py tests/test_lazy_dependences.py tests/test_lazy_loop_transforms.py tests/test_lazy_loop_convergence.py
 
   # Every hooked NumPy call and NumPy's own test suite on ARM64 macOS, on the
   # NumPy in uv.lock. Runs alongside `judge` and `numpy-range`.
@@ -151,9 +196,12 @@ jobs:
       DELIVERY_JOBS: 3
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
+      - name: Use persistent uv cache on self-hosted Mac
+        if: needs.runner.outputs.runner == 'hotkernels-mac'
+        run: echo "UV_CACHE_DIR=$HOME/.cache/uv" >> "$GITHUB_ENV"
       # Every hooked NumPy call, with and without hotkernels installed, on the
       # NumPy in uv.lock.
       - run: uv run delivery check --jobs "$DELIVERY_JOBS"
@@ -173,30 +221,41 @@ jobs:
   numpy-range:
     needs: [runner, scope]
     # Every run on main that is not documentation; on a pull request, only
-    # when it touches what this job checks.
+    # when it touches what this job checks. Runs on ubuntu-latest for pull
+    # requests to keep the self-hosted Mac uncontended, and on ARM64 macOS on
+    # main pushes and manual runs.
     if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.numpy_range == 'true')
-    runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || needs.runner.outputs.runner }}
     env:
       VERSIONS: 'import sys, numpy; print(f"Python {sys.version.split()[0]}, NumPy {numpy.__version__}")'
-      # As in the delivery job.
-      DELIVERY_JOBS: 3
+      DELIVERY_JOBS: ${{ github.event_name == 'pull_request' && '4' || '3' }}
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
+          enable-cache: ${{ github.event_name == 'pull_request' || needs.runner.outputs.runner == 'macos-15' }}
+      - name: Use persistent uv cache on self-hosted Mac
+        if: github.event_name != 'pull_request' && needs.runner.outputs.runner == 'hotkernels-mac'
+        run: echo "UV_CACHE_DIR=$HOME/.cache/uv" >> "$GITHUB_ENV"
       # `--with` lays the old NumPy over the locked one when the check runs.
       # Python 3.13 is the newest that NumPy 2.3.0 has wheels for, so it is the
       # last to lose a newer NumPy to build against.
       - name: delivery check on the oldest NumPy hotkernels claims
         run: |
           oldest=$(sed -nE 's/^ *"numpy>=([0-9.]+)",$/\1/p' hotkernels/pyproject.toml)
-          uv run --python 3.13 --with "numpy==$oldest" python -c "$VERSIONS"
-          uv run --python 3.13 --with "numpy==$oldest" delivery check --jobs "$DELIVERY_JOBS"
+          uv run --python 3.13 --with "numpy==$oldest" bash -c 'python -c "$VERSIONS" && delivery check --jobs "$DELIVERY_JOBS"'
       # Relocks NumPy to its newest release, on the newest Python the wheels
-      # are built for, which a new NumPy supports first.
+      # are built for, which a new NumPy supports first. Skipped when PyPI's
+      # newest release is already present in uv.lock, since `delivery` checks it.
       - name: delivery check on the newest NumPy
         run: |
+          locked_versions=$(python3 -c 'import tomllib; lock = tomllib.load(open("uv.lock", "rb")); print(" ".join(p["version"] for p in lock["package"] if p["name"] == "numpy"))')
+          newest=$(uv run --python 3.14 --upgrade-package numpy python -c "import numpy; print(numpy.__version__)")
+          echo "locked NumPy versions: $locked_versions; newest NumPy: $newest"
+          if [[ " $locked_versions " == *" $newest "* ]]; then
+            echo "NumPy $newest is already in uv.lock; already checked by delivery."
+            exit 0
+          fi
           uv run --python 3.14 --upgrade-package numpy python -c "$VERSIONS"
           uv run --python 3.14 --upgrade-package numpy delivery check --jobs "$DELIVERY_JOBS"
 
@@ -207,7 +266,7 @@ jobs:
     runs-on: ubuntu-latest # x86-64, with clang and GNU binutils installed
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
       - run: uv run judge selftest --no-speed
@@ -229,10 +288,14 @@ jobs:
         python: ["3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
-      - run: uv run --python ${{ matrix.python }} --group dev pytest tests/test_lazy_replay_pep523.py tests/test_lazy_replay_parity.py tests/test_lazy_replay_large.py tests/test_lazy_replay_cache.py tests/test_lazy_replay_reductions.py tests/test_lazy_loop_bench.py tests/test_lazy_loop_writes.py tests/test_lazy_loop_ir.py tests/test_lazy_dependences.py tests/test_lazy_loop_transforms.py tests/test_lazy_loop_convergence.py
+          cache-suffix: replay-linux-${{ matrix.python }}
+      - run: |
+          uv run --python ${{ matrix.python }} --group dev python -m prototypes.lazy.build_core
+          uv run --python ${{ matrix.python }} --group dev --no-sync python -m prototypes.lazy.build_replay
+          uv run --python ${{ matrix.python }} --group dev --no-sync pytest -n auto tests/test_lazy_replay_pep523.py tests/test_lazy_replay_parity.py tests/test_lazy_replay_large.py tests/test_lazy_replay_cache.py tests/test_lazy_replay_reductions.py tests/test_lazy_loop_bench.py tests/test_lazy_loop_writes.py tests/test_lazy_loop_ir.py tests/test_lazy_dependences.py tests/test_lazy_loop_transforms.py tests/test_lazy_loop_convergence.py
 
   # Per-architecture `judge check` kernels on Linux x86-64, in parallel.
   judge-linux-kernels:
@@ -251,14 +314,15 @@ jobs:
             kernels: "nanstd_rows_f64 nanstd_all_f64"
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
       - env:
           KERNELS: ${{ matrix.kernels }}
         run: |
+          uv sync --no-install-package hotkernels
           for kernel in $KERNELS; do
-            uv run judge check "$kernel" --unlocked
+            uv run --no-sync judge check "$kernel" --unlocked
           done
 
   # Every hooked NumPy call on Linux x86-64, with and without hotkernels
@@ -271,7 +335,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
       - run: uv run delivery check
@@ -283,7 +347,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
       - run: uv run delivery numpy-tests
@@ -304,7 +368,7 @@ jobs:
         shard: ["1/3", "2/3", "3/3"]
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
       - run: uv run delivery check --guard-pages --memory-only --shard "${{ matrix.shard }}"
@@ -313,7 +377,7 @@ jobs:
   # UndefinedBehaviorSanitizer into build/sanitize (issue 274): an access
   # outside any buffer the C code owns or is given, its own scratch on the
   # stack and from malloc included, or undefined behaviour, stops the run with
-  # the sanitizer's report. Sharded across two runners in `--memory-only` mode.
+  # the sanitizer's report. Sharded across three runners in `--memory-only` mode.
   binding-sanitize:
     needs: scope
     if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.package_tests == 'true')
@@ -321,10 +385,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/2", "2/2"]
+        shard: ["1/3", "2/3", "3/3"]
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
-      - run: uv run delivery sanitize --memory-only --shard "${{ matrix.shard }}"
+      - run: |
+          uv sync --no-install-package hotkernels
+          uv run --no-sync python -m delivery.sanitize --memory-only --shard "${{ matrix.shard }}"

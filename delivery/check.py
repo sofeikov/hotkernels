@@ -40,6 +40,8 @@ log = logging.getLogger(__name__)
 
 # Bytes of a digest that stands in for an array's contents.
 DIGEST_BYTES = 16
+# Largest buffer (bytes) compared directly as raw bytes instead of hashing with blake2b.
+_INLINE_BYTES = 64
 # Longest description of a value shown in a failure.
 SHOWN_CHARACTERS = 300
 
@@ -52,6 +54,16 @@ X87_SIGNIFICAND_BITS = 63
 # NumPy stores it in 16 bytes and leaves the 6 after these as they were, so
 # they differ from run to run and say nothing about the value.
 X87_VALUE_BYTES = 10
+# True on platforms whose `longdouble` is the padded x87 80-bit format.
+_IS_X87 = np.finfo(np.longdouble).nmant == X87_SIGNIFICAND_BITS
+# Item size of `longdouble`, cached alongside `_IS_X87` for fast x87 slicing.
+_LONGDOUBLE_ITEMSIZE = np.dtype(np.longdouble).itemsize
+# Element types whose x87 padding bytes must be stripped before comparing.
+_X87_DTYPES = (np.longdouble, np.clongdouble)
+# Exact-type tuple used by fast scalar/array checks in `describe()`.
+_NDARRAY_TYPE = np.ndarray
+_MASKED_TYPE = np.ma.MaskedArray
+_GENERIC_TYPE = np.generic
 
 # What a case ended in.
 RETURNED = "returned"
@@ -136,22 +148,53 @@ def _value_bytes(array: np.ndarray) -> bytes:
         The bytes to compare: equal for two arrays of one element type and
         shape exactly when their elements have the same bits.
     """
-    contiguous = np.ascontiguousarray(array)
-    x87 = np.finfo(np.longdouble).nmant == X87_SIGNIFICAND_BITS
-    if x87 and contiguous.dtype.type in (np.longdouble, np.clongdouble):
+    contiguous = array if array.flags.c_contiguous else np.ascontiguousarray(array)
+    if _IS_X87 and contiguous.dtype.type in _X87_DTYPES:
         # A complex long double is two long doubles, each padded the same way.
-        elements = contiguous.view(np.uint8).reshape(-1, np.dtype(np.longdouble).itemsize)
+        # ravel() promotes 0-d arrays to 1-d so changing itemsize via view() succeeds.
+        elements = contiguous.ravel().view(np.uint8).reshape(-1, _LONGDOUBLE_ITEMSIZE)
         return elements[:, :X87_VALUE_BYTES].tobytes()
     return contiguous.tobytes()
+
+
+def _array_contents(array: np.ndarray) -> bytes | str:
+    """Return comparable contents for an ndarray: repr for object arrays, raw bytes if small, or blake2b digest.
+
+    Because `describe()` also includes `dtype.str` and `shape`, two descriptions
+    compared for equality always have identical byte counts and therefore always
+    take the same raw-vs-digest branch.
+
+    Args:
+        array: Any non-masked ndarray.
+
+    Returns:
+        `repr(array.tolist())` for object arrays, raw value bytes when at most
+        `_INLINE_BYTES`, or a `DIGEST_BYTES`-byte blake2b digest otherwise.
+    """
+    if array.dtype.hasobject:
+        return repr(array.tolist())
+    contiguous = array if array.flags.c_contiguous else np.ascontiguousarray(array)
+    if _IS_X87 and contiguous.dtype.type in _X87_DTYPES:
+        # ravel() promotes 0-d arrays to 1-d so changing itemsize via view() succeeds.
+        data = contiguous.ravel().view(np.uint8).reshape(-1, _LONGDOUBLE_ITEMSIZE)[:, :X87_VALUE_BYTES].tobytes()
+        return data if len(data) <= _INLINE_BYTES else hashlib.blake2b(data, digest_size=DIGEST_BYTES).digest()
+    if contiguous.nbytes <= _INLINE_BYTES:
+        return contiguous.tobytes()
+    view = contiguous if contiguous.ndim == 1 else contiguous.ravel()
+    try:
+        return hashlib.blake2b(view, digest_size=DIGEST_BYTES).digest()
+    except (BufferError, TypeError):
+        return hashlib.blake2b(contiguous.tobytes(), digest_size=DIGEST_BYTES).digest()
 
 
 def describe(value: object) -> tuple:
     """Reduce a value to a comparable description.
 
-    An array becomes its type, element type, shape, flags and a hash of its
-    bytes, so +0.0 differs from -0.0 and NaNs are compared by their bits. A
-    masked array adds its mask. Containers are described element by element.
-    An x87 long double is compared by its value bytes only (`_value_bytes`).
+    An array becomes its type, element type, shape, flags and either raw bytes
+    (for small buffers) or a hash of its bytes, so +0.0 differs from -0.0 and
+    NaNs are compared by their bits. A masked array adds its mask. Containers
+    are described element by element. An x87 long double is compared by its
+    value bytes only (`_value_bytes`).
 
     Args:
         value: A result, or an argument after a call.
@@ -160,20 +203,34 @@ def describe(value: object) -> tuple:
         A nested tuple that is equal for two values exactly when a caller
         could not tell them apart.
     """
-    if isinstance(value, np.ma.MaskedArray):
-        return ("masked", type(value).__name__, describe(np.asarray(value.data)), describe(np.ma.getmaskarray(value)))
-    if isinstance(value, np.ndarray):
-        contents = repr(value.tolist()) if value.dtype.hasobject else _digest(_value_bytes(value))
-        flags = (value.flags.c_contiguous, value.flags.f_contiguous, value.flags.writeable)
-        return ("array", type(value).__name__, value.dtype.str, value.shape, flags, contents)
-    if isinstance(value, np.generic):
-        return ("scalar", type(value).__name__, value.dtype.str, _digest(_value_bytes(np.asarray(value))))
+    value_type = type(value)
+    if value_type is _NDARRAY_TYPE:
+        flags = value.flags
+        return ("array", "ndarray", value.dtype.str, value.shape,
+                (flags.c_contiguous, flags.f_contiguous, flags.writeable),
+                _array_contents(value))
+    if isinstance(value, _MASKED_TYPE):
+        return ("masked", value_type.__name__, describe(np.asarray(value.data)), describe(np.ma.getmaskarray(value)))
+    if isinstance(value, _NDARRAY_TYPE):
+        flags = value.flags
+        return ("array", value_type.__name__, value.dtype.str, value.shape,
+                (flags.c_contiguous, flags.f_contiguous, flags.writeable),
+                _array_contents(value))
+    if isinstance(value, _GENERIC_TYPE):
+        if _IS_X87 and value_type in _X87_DTYPES:
+            data = _value_bytes(np.asarray(value))
+        else:
+            data = value.tobytes()
+        return ("scalar", value_type.__name__, value.dtype.str, data)
+    if value_type is tuple or value_type is list:
+        return (value_type.__name__, tuple(describe(item) for item in value))
     if isinstance(value, (tuple, list)):
-        return (type(value).__name__, tuple(describe(item) for item in value))
-    return ("object", type(value).__name__, repr(value))
+        return (value_type.__name__, tuple(describe(item) for item in value))
+    return ("object", value_type.__name__, repr(value))
 
 
-def capture(case: Case, arguments: tuple | None = None, guarded: bool = False) -> Outcome:
+def capture(case: Case, arguments: tuple | None = None, guarded: bool = False,
+            _issued: list[tuple[str, str]] | None = None) -> Outcome:
     """Run one case and record everything observable about it.
 
     Args:
@@ -185,6 +242,10 @@ def capture(case: Case, arguments: tuple | None = None, guarded: bool = False) -
         guarded: Whether to enable the loaded guard-page allocator around
             `case.make()` and `case.call()`, leaving `describe()` on NumPy's
             default allocator.
+        _issued: Optional reusable warning list owned by an outer
+            `warnings.catch_warnings()` block in `run_operation()`. Cleared
+            right before `case.call()` so warnings from `case.make()` are not
+            attributed to the call.
 
     Returns:
         The outcome, with the raw result kept when the case has a tolerance.
@@ -196,8 +257,8 @@ def capture(case: Case, arguments: tuple | None = None, guarded: bool = False) -
         else:
             arguments = case.make()
     raw = None
-    with warnings.catch_warnings(record=True) as issued:
-        warnings.simplefilter("always")
+    if _issued is not None:
+        _issued.clear()
         try:
             if guarded:
                 with G.active():
@@ -207,7 +268,20 @@ def capture(case: Case, arguments: tuple | None = None, guarded: bool = False) -
             ending = (RETURNED, describe(raw))
         except Exception as error:  # Any exception is a result to compare.
             ending = (RAISED, type(error).__name__, str(error))
-    recorded = tuple((w.category.__name__, str(w.message)) for w in issued)
+        recorded = tuple(_issued) if _issued else ()
+    else:
+        with warnings.catch_warnings(record=True) as issued:
+            warnings.simplefilter("always")
+            try:
+                if guarded:
+                    with G.active():
+                        raw = case.call(*arguments)
+                else:
+                    raw = case.call(*arguments)
+                ending = (RETURNED, describe(raw))
+            except Exception as error:  # Any exception is a result to compare.
+                ending = (RAISED, type(error).__name__, str(error))
+        recorded = tuple((w.category.__name__, str(w.message)) for w in issued)
     return Outcome(ending, recorded, describe(arguments), raw if case.tolerance else None,
                    arguments if case.tolerance else None)
 
@@ -434,6 +508,67 @@ def summary_name(operation: str, inexact: bool) -> str:
     return f"{operation} (inexact)" if inexact else operation
 
 
+def _expectation_failure_counts(case: Case, own_kernels: tuple[str, ...], own_count: int,
+                                expect_pos: dict[str, int], before: tuple[int, ...],
+                                after: tuple[int, ...]) -> Failure | None:
+    """Check compact counter tuples against what a case expects.
+
+    Args:
+        case: The case.
+        own_kernels: The kernels of the case's operation, matching the first
+            `own_count` positions of `before` and `after`.
+        own_count: Number of leading positions belonging to `own_kernels`.
+        expect_pos: Kernel name -> index in `before` and `after`.
+        before: Counts read via `binding.taken_at()` before the call.
+        after: Counts read via `binding.taken_at()` after the call.
+
+    Returns:
+        A Failure when the expected kernel did not run, or when one of the
+        operation's kernels ran for a call that must be left to NumPy.
+    """
+    expect = case.expect
+    if expect == ANY:
+        return None
+    if before == after:
+        if expect is None:
+            return None
+        return Failure(case.label, "the kernel did not take the call", expect, "no kernel")
+    if expect is None:
+        ran = [own_kernels[i] for i in range(own_count) if after[i] > before[i]]
+        if ran:
+            return Failure(case.label, "a kernel took a call that belongs to NumPy", "no kernel", ", ".join(ran))
+        return None
+    pos = expect_pos[expect]
+    if after[pos] <= before[pos]:
+        ran = [own_kernels[i] for i in range(own_count) if after[i] > before[i]]
+        return Failure(case.label, "the kernel did not take the call", expect, ", ".join(ran) or "no kernel")
+    return None
+
+
+def _counter_reader(binding: object, own_kernels: tuple[str, ...],
+                    selected: list[Case]) -> tuple[Callable[[], tuple[int, ...]], int, dict[str, int]] | None:
+    """Return a fast tuple-based counter reader when supported by the binding.
+
+    Args:
+        binding: The imported `_binding` module.
+        own_kernels: Kernels serving the current operation.
+        selected: Cases that will be checked in this operation.
+
+    Returns:
+        `(read, own_count, expect_pos)` where `read()` returns a tuple of
+        `hk_taken` counts, or None if the binding lacks `taken_at`.
+    """
+    taken_at = getattr(binding, "taken_at", None)
+    kernel_names = getattr(binding, "kernel_names", None)
+    if taken_at is None or kernel_names is None:
+        return None
+    watched = tuple(dict.fromkeys((*own_kernels, *(c.expect for c in selected if c.expect not in (None, ANY)))))
+    name_to_idx = {name: idx for idx, name in enumerate(kernel_names())}
+    indices = tuple(name_to_idx[name] for name in watched)
+    expect_pos = {name: idx for idx, name in enumerate(watched)}
+    return (lambda: taken_at(indices)), len(own_kernels), expect_pos
+
+
 def _run_memory_only(operation: str, selected: list[Case], inexact: bool) -> Summary:
     """Run one operation's cases with hotkernels installed, checking only crashes and dispatch.
 
@@ -453,23 +588,60 @@ def _run_memory_only(operation: str, selected: list[Case], inexact: bool) -> Sum
     hotkernels.install(inexact=inexact)
     binding = importlib.import_module(BINDING_MODULE)
     own_kernels = operation_kernels(operation)
+    reader = _counter_reader(binding, own_kernels, selected)
+    guarded = G.is_loaded()
     failures, taken = [], 0
     try:
-        for case in selected:
-            with G.active():
-                arguments = case.make()
-                before = binding.counters()[0]
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    try:
-                        case.call(*arguments)
-                    except Exception:  # Negative cases intentionally raise.
-                        pass
-                after = binding.counters()[0]
-            taken += any(after[kernel] > before[kernel] for kernel in own_kernels)
-            failure = _expectation_failure(case, own_kernels, before, after)
-            if failure:
-                failures.append(failure)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if reader is not None:
+                read_counters, own_count, expect_pos = reader
+                for case in selected:
+                    if guarded:
+                        with G.active():
+                            arguments = case.make()
+                            before = read_counters()
+                            try:
+                                case.call(*arguments)
+                            except Exception:  # Negative cases intentionally raise.
+                                pass
+                            after = read_counters()
+                    else:
+                        arguments = case.make()
+                        before = read_counters()
+                        try:
+                            case.call(*arguments)
+                        except Exception:  # Negative cases intentionally raise.
+                            pass
+                        after = read_counters()
+                    if before != after:
+                        taken += any(after[i] > before[i] for i in range(own_count))
+                    failure = _expectation_failure_counts(case, own_kernels, own_count, expect_pos, before, after)
+                    if failure:
+                        failures.append(failure)
+            else:
+                for case in selected:
+                    if guarded:
+                        with G.active():
+                            arguments = case.make()
+                            before = binding.counters()[0]
+                            try:
+                                case.call(*arguments)
+                            except Exception:  # Negative cases intentionally raise.
+                                pass
+                            after = binding.counters()[0]
+                    else:
+                        arguments = case.make()
+                        before = binding.counters()[0]
+                        try:
+                            case.call(*arguments)
+                        except Exception:  # Negative cases intentionally raise.
+                            pass
+                        after = binding.counters()[0]
+                    taken += any(after[kernel] > before[kernel] for kernel in own_kernels)
+                    failure = _expectation_failure(case, own_kernels, before, after)
+                    if failure:
+                        failures.append(failure)
     finally:
         hotkernels.uninstall()
     return Summary(summary_name(operation, inexact), len(selected), taken, tuple(failures))
@@ -494,24 +666,51 @@ def run_operation(operation: str, cases: Iterable[Case], inexact: bool, keep: Ca
     hotkernels.uninstall()
     if memory_only:
         return _run_memory_only(operation, selected, inexact)
-    expected = [capture(case) for case in selected]
-    hotkernels.install(inexact=inexact)
-    binding = importlib.import_module(BINDING_MODULE)
-    own_kernels = operation_kernels(operation)
-    failures, taken = [], 0
-    try:
-        for case, want in zip(selected, expected):
-            with G.active():
-                arguments = case.make()
-            before = binding.counters()[0]
-            got = capture(case, arguments, guarded=True)
-            after = binding.counters()[0]
-            taken += any(after[kernel] > before[kernel] for kernel in own_kernels)
-            failure = _disagreement(case, want, got) or _expectation_failure(case, own_kernels, before, after)
-            if failure:
-                failures.append(failure)
-    finally:
-        hotkernels.uninstall()
+    issued: list[tuple[str, str]] = []
+    guarded = G.is_loaded()
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.showwarning = lambda msg, cat, *_: issued.append((cat.__name__, str(msg)))
+        expected = [capture(case, _issued=issued) for case in selected]
+        hotkernels.install(inexact=inexact)
+        binding = importlib.import_module(BINDING_MODULE)
+        own_kernels = operation_kernels(operation)
+        reader = _counter_reader(binding, own_kernels, selected)
+        failures, taken = [], 0
+        try:
+            if reader is not None:
+                read_counters, own_count, expect_pos = reader
+                for case, want in zip(selected, expected):
+                    if guarded:
+                        with G.active():
+                            arguments = case.make()
+                    else:
+                        arguments = case.make()
+                    before = read_counters()
+                    got = capture(case, arguments, guarded=guarded, _issued=issued)
+                    after = read_counters()
+                    if before != after:
+                        taken += any(after[i] > before[i] for i in range(own_count))
+                    failure = (_disagreement(case, want, got)
+                               or _expectation_failure_counts(case, own_kernels, own_count, expect_pos, before, after))
+                    if failure:
+                        failures.append(failure)
+            else:
+                for case, want in zip(selected, expected):
+                    if guarded:
+                        with G.active():
+                            arguments = case.make()
+                    else:
+                        arguments = case.make()
+                    before = binding.counters()[0]
+                    got = capture(case, arguments, guarded=guarded, _issued=issued)
+                    after = binding.counters()[0]
+                    taken += any(after[kernel] > before[kernel] for kernel in own_kernels)
+                    failure = _disagreement(case, want, got) or _expectation_failure(case, own_kernels, before, after)
+                    if failure:
+                        failures.append(failure)
+        finally:
+            hotkernels.uninstall()
     return Summary(summary_name(operation, inexact), len(selected), taken, tuple(failures))
 
 

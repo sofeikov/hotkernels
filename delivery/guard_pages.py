@@ -44,6 +44,11 @@ HANDLER_NAME = "hotkernels_guard_pages"
 _loaded = None
 
 
+def is_loaded() -> bool:
+    """Return whether the guard-page extension has been loaded in this process."""
+    return _loaded is not None
+
+
 def build() -> Path:
     """Compile guard_pages.c into a temporary directory removed at exit.
 

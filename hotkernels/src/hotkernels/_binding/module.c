@@ -179,6 +179,52 @@ static PyObject *counter_dict(const char *const *names, _Atomic uint64_t *counte
     return result;
 }
 
+// kernel_names() -> tuple[str, ...]: the names of all kernel counters, in index order.
+static PyObject *binding_kernel_names(PyObject *module, PyObject *unused) {
+    PyObject *result = PyTuple_New(HK_KERNEL_COUNT);
+    if (result == NULL) return NULL;
+    for (int i = 0; i < HK_KERNEL_COUNT; i++) {
+        PyObject *name = PyUnicode_FromString(hk_kernel_names[i]);
+        if (name == NULL) {
+            Py_DECREF(result);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(result, i, name);
+    }
+    return result;
+}
+
+// taken_at(indices) -> tuple[int, ...]: read hk_taken for the requested tuple of kernel indices.
+static PyObject *binding_taken_at(PyObject *module, PyObject *indices) {
+    if (!PyTuple_Check(indices)) {
+        PyErr_SetString(PyExc_TypeError, "taken_at() expects a tuple of kernel indices");
+        return NULL;
+    }
+    const Py_ssize_t count = PyTuple_GET_SIZE(indices);
+    PyObject *result = PyTuple_New(count);
+    if (result == NULL) return NULL;
+    for (Py_ssize_t i = 0; i < count; i++) {
+        PyObject *item = PyTuple_GET_ITEM(indices, i);
+        const long index = PyLong_AsLong(item);
+        if (index == -1 && PyErr_Occurred()) {
+            Py_DECREF(result);
+            return NULL;
+        }
+        if (index < 0 || index >= HK_KERNEL_COUNT) {
+            PyErr_Format(PyExc_IndexError, "kernel index %ld out of range (0..%d)", index, HK_KERNEL_COUNT - 1);
+            Py_DECREF(result);
+            return NULL;
+        }
+        PyObject *value = PyLong_FromUnsignedLongLong(atomic_load_explicit(&hk_taken[index], memory_order_relaxed));
+        if (value == NULL) {
+            Py_DECREF(result);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(result, i, value);
+    }
+    return result;
+}
+
 // counters() -> (taken, passed): calls each kernel took, by kernel name, and
 // calls each operation's hooks passed on to NumPy, by operation name.
 static PyObject *binding_counters(PyObject *module, PyObject *unused) {
@@ -232,6 +278,8 @@ static PyMethodDef binding_methods[] = {
     {"apply", binding_apply, METH_O, "Point NumPy at the binding for one hook."},
     {"remove", binding_remove, METH_O, "Put NumPy's own pointer back for one hook."},
     {"applied", binding_applied, METH_O, "Return whether a hook is in place."},
+    {"kernel_names", binding_kernel_names, METH_NOARGS, "Return kernel counter names in index order."},
+    {"taken_at", binding_taken_at, METH_O, "Return taken counts for a tuple of kernel indices."},
     {"counters", binding_counters, METH_NOARGS, "Return (calls taken per kernel, calls passed on per operation)."},
     {"reset_counters", binding_reset_counters, METH_NOARGS, "Set every counter to zero."},
     {"forget", (PyCFunction)(void (*)(void))binding_forget, METH_FASTCALL, "Take calls off a kernel's counter."},
