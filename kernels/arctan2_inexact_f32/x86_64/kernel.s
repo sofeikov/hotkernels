@@ -43,7 +43,8 @@ arctan2_inexact_f32:
     # Domain check: (u == 0 || u in [2^-60, 2^60)) && (v == 0 || u - v < 30<<23).
     vpxor   ymm9, ymm9, ymm9            # 0
     vpcmpgtd ymm11, ymm5, ymm9          # u_nz
-    vpcmpgtd ymm7, [rip + .Llo_b_v], ymm5 # u < LO_B
+    vmovdqa ymm7, [rip + .Llo_b_v]
+    vpcmpgtd ymm7, ymm7, ymm5           # u < LO_B
     vpand   ymm7, ymm7, ymm11
     vpcmpgtd ymm8, ymm5, [rip + .Lhi_b_m1_v] # u >= HI_B (incl inf, NaN)
     vpor    ymm7, ymm7, ymm8
