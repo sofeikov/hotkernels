@@ -72,7 +72,7 @@
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 49
+#define CORE_VERSION 50
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
@@ -229,7 +229,7 @@ static char deferred_kinds[MOST_KINDS];
 static PyObject *Miss;
 /* Constants made once. */
 static PyObject *zero, *one, *empty_tuple;
-static PyObject *s_node, *s_made, *s_deferred, *s_observer, *s_limit, *s_settings, *s_last, *s_registry, *s_name,
+static PyObject *s_node, *s_made, *s_deferred, *s_observer, *s_on_deferred, *s_limit, *s_settings, *s_last, *s_registry, *s_name,
     *s_unknown, *s_shape, *s_dtype, *s_doubt, *s_call, *s_getitem, *s_basic_shape, *s_out, *s_dunder_name, *s_kind, *s_b,
     *s_setitem, *s_plan, *s_origin_limit, *s_resolve, *s_spec_limit, *s_plan_limit, *s_type_limit, *s_nin, *s_nout, *s_signature,
     *s_type, *s_fallback;
@@ -485,6 +485,7 @@ static Py_ssize_t cached_pending_limit = -1;
 static PyObject *cached_settings_var = NULL; /* Borrowed from `graph_names`. */
 static PyObject *cached_last_tuple = NULL;   /* Borrowed from `graph_names`. */
 static PyObject *cached_observer = NULL;     /* Borrowed from `graph_names`, NULL when None/missing. */
+static PyObject *cached_on_deferred = NULL;  /* Borrowed from `graph_names`, NULL when None/missing. */
 static uint64_t plans_generation = 1;
 static uint64_t specs_generation = 1;
 
@@ -507,6 +508,8 @@ refresh_graph_cache(void)
     cached_last_tuple = (last != NULL && PyTuple_CheckExact(last) && PyTuple_GET_SIZE(last) == 2) ? last : NULL;
     PyObject *obs = PyDict_GetItemWithError(graph_names, s_observer);
     cached_observer = (obs != NULL && obs != Py_None) ? obs : NULL;
+    PyObject *on_def = PyDict_GetItemWithError(graph_names, s_on_deferred);
+    cached_on_deferred = (on_def != NULL && on_def != Py_None) ? on_def : NULL;
     if (PyErr_Occurred()) {
         PyErr_Clear();
         graph_cache_valid = 0;
@@ -1633,6 +1636,20 @@ deferred(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, 
         Py_DECREF(heard);
     } else if (!graph_cache_valid && PyErr_Occurred()) {
         goto fail;
+    }
+    if (kind != write_kind) {
+        PyObject *on_def = graph_cache_valid ? cached_on_deferred : PyDict_GetItemWithError(graph_names, s_on_deferred);
+        if (on_def != NULL && on_def != Py_None) {
+            Py_INCREF(on_def);
+            PyObject *res = PyObject_CallOneArg(on_def, node);
+            Py_DECREF(on_def);
+            if (res == NULL) {
+                goto fail;
+            }
+            Py_DECREF(res);
+        } else if (!graph_cache_valid && PyErr_Occurred()) {
+            goto fail;
+        }
     }
     return node;
 fail:
@@ -3393,7 +3410,25 @@ defer_write(PyObject *target, PyObject *name, PyObject *perform, PyObject *reads
     if (node == NULL) {
         return -1;
     }
+    Py_INCREF(node);
     Py_SETREF(SLOT(cell, cell_at[C_NODE]), node);
+    /* Notify after `cell.node` replaces `held` so refcount checks inside the callback see exact counts. */
+    PyObject *on_def = graph_cache_valid ? cached_on_deferred : PyDict_GetItemWithError(graph_names, s_on_deferred);
+    if (on_def != NULL && on_def != Py_None) {
+        Py_INCREF(on_def);
+        PyObject *res = PyObject_CallOneArg(on_def, node);
+        Py_DECREF(on_def);
+        Py_DECREF(node);
+        if (res == NULL) {
+            return -1;
+        }
+        Py_DECREF(res);
+    } else {
+        Py_DECREF(node);
+        if (!graph_cache_valid && PyErr_Occurred()) {
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -11450,6 +11485,7 @@ PyInit__core(void)
     s_made = PyUnicode_InternFromString("made");
     s_deferred = PyUnicode_InternFromString("deferred");
     s_observer = PyUnicode_InternFromString("observer");
+    s_on_deferred = PyUnicode_InternFromString("on_deferred");
     s_limit = PyUnicode_InternFromString("PENDING_LIMIT");
     s_settings = PyUnicode_InternFromString("_error_settings");
     s_last = PyUnicode_InternFromString("_last_errstate");
@@ -11494,7 +11530,7 @@ PyInit__core(void)
         Py_DECREF(module);
         return NULL;
     }
-    if (!Miss || !zero || !one || !empty_tuple || !s_node || !s_made || !s_deferred || !s_observer || !s_limit || !s_settings
+    if (!Miss || !zero || !one || !empty_tuple || !s_node || !s_made || !s_deferred || !s_observer || !s_on_deferred || !s_limit || !s_settings
         || !s_last || !s_registry || !s_name || !s_unknown || !s_shape || !s_dtype || !s_doubt || !s_call || !s_getitem
         || !s_basic_shape || !s_out || !s_kind || !s_b || !s_setitem || !s_plan || !s_origin_limit || !s_resolve || !own_dtypes || !s_spec_limit || !s_plan_limit
         || !s_type_limit || !s_nin || !s_nout || !s_signature || !s_type || !s_array || !no_keywords || !empty_string || !s_transpose || !s_isnative || !s_active || !s_caught || !s_found

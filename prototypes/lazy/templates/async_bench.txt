@@ -1,0 +1,11 @@
+Async background dispatch benchmark (best of {{ rounds }} rounds, bit-exactness verified)
+
+{% for row in rows -%}
+{{ "%-34s" | format(row.name) }}  numpy={{ "%7.2f" | format(row.numpy_ms) }} ms  t1_sync={{ "%7.2f" | format(row.t1_sync_ms) }} ms  t4_sync={{ "%7.2f" | format(row.t4_sync_ms) }} ms  t1_async={{ "%7.2f" | format(row.t1_async_ms) }} ms ({{ "%.2fx" | format(row.t1_gain) }})  t4_async={{ "%7.2f" | format(row.t4_async_ms) }} ms ({{ "%.2fx" | format(row.t4_gain) }})  jobs={{ row.submitted }}/{{ row.completed }}  wait={{ "%.2f" | format(row.waited_ms) }} ms
+{% endfor -%}
+{% if zero_overhead %}
+Zero-overhead check (async_dispatch=False vs baseline, best of {{ rounds }} rounds)
+{% for z in zero_overhead -%}
+{{ "%-24s" | format(z.name) }}  t1_ms={{ "%7.2f" | format(z.t1_ms) }} ms  submitted={{ z.submitted }}
+{% endfor -%}
+{% endif %}
