@@ -67,6 +67,7 @@ WATERMARK_DEPTH_CUT = 200
 # Rule kind strings duplicated here so `graph.py` does not import `rules.py`.
 _WRITE_KIND = "write"
 _VIEW_KIND = "view"
+_STACK_KIND = "stack"
 # Elementwise callables that fuse into registers and therefore are not
 # treated as non-fusable boundaries for watermark byte accounting.
 _FUSABLE_OPERATIONS: frozenset[Any] = frozenset({
@@ -791,7 +792,7 @@ def is_boundary_operation(operation: Any, kind: str) -> bool:
     """
     if kind == _WRITE_KIND:
         return True
-    if kind == _VIEW_KIND:
+    if kind == _VIEW_KIND or kind == _STACK_KIND:
         return False
     return operation not in _FUSABLE_OPERATIONS
 
@@ -987,11 +988,15 @@ def pending_memory_audit() -> tuple[int, int, int]:
 def maybe_flush_watermark(is_write: bool, is_boundary: bool) -> bool:
     """Audit live pending memory and flush pending nodes if the watermark policy triggers.
 
-    Policy tiers (with `wm = MEMORY_WATERMARK`, `hard = WATERMARK_HARD_MULTIPLIER * wm`):
-    - Tier 1 (`is_write=True`): flush when `pinned + boundary >= wm`.
-    - Tier 2 (`is_boundary=True, is_write=False`): flush when `pinned + boundary >= hard`.
+    Policy tiers (with `wm = MEMORY_WATERMARK`, `hard = WATERMARK_HARD_MULTIPLIER * wm`,
+    and `reclaimable = unheld + boundary`):
+    - Tier 1 (`is_write=True`): flush when `reclaimable >= wm`.
+    - Tier 2 (`is_boundary=True, is_write=False`): flush when `reclaimable >= hard`.
     - Tier 3 (elementwise/view): flush when `unheld >= hard`, or when
-      `len(_pending) >= WATERMARK_DEPTH_CUT` and `pinned + boundary >= hard`.
+      `len(_pending) >= WATERMARK_DEPTH_CUT` and `reclaimable >= hard`.
+
+    Using `unheld` rather than `pinned` avoids flushing early when large
+    user-held inputs remain pinned outside the graph regardless of a flush.
 
     Args:
         is_write: True when called immediately after a deferred write replaced `cell.node`.
@@ -1006,25 +1011,25 @@ def maybe_flush_watermark(is_write: bool, is_boundary: bool) -> bool:
     if wm <= 0 or _in_watermark_flush or _flush_armed or len(_pending) < 2 or flush_pending is None:
         return False
     _watermark_audits += 1
-    pinned, unheld, boundary = pending_memory_audit()
-    total = pinned + boundary
+    _pinned, unheld, boundary = pending_memory_audit()
+    reclaimable = unheld + boundary
     hard = WATERMARK_HARD_MULTIPLIER * wm
     should_flush = False
     if is_write:
-        should_flush = total >= wm
+        should_flush = reclaimable >= wm
     elif is_boundary:
-        should_flush = total >= hard
+        should_flush = reclaimable >= hard
     else:
-        should_flush = unheld >= hard or (len(_pending) >= WATERMARK_DEPTH_CUT and total >= hard)
+        should_flush = unheld >= hard or (len(_pending) >= WATERMARK_DEPTH_CUT and reclaimable >= hard)
 
     if not should_flush:
-        cooldown = total + max(wm // 4, WATERMARK_MIN_BYTES)
-        _approx_leaf_bytes = pinned
+        cooldown = reclaimable + max(wm // 2, WATERMARK_MIN_BYTES)
+        _approx_leaf_bytes = unheld
         _approx_boundary_bytes = boundary
         _audit_cooldown_bytes = cooldown
         sync = sync_watermark_bytes
         if sync is not None:
-            sync(pinned, boundary, cooldown)
+            sync(unheld, boundary, cooldown)
         return False
 
     _flush_armed = True

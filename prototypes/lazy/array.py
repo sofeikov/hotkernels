@@ -3103,7 +3103,7 @@ def _set_up(core: Any) -> None:
                at_once=graph.AT_ONCE, handled_apart=HANDLED_APART, shaped_like=SHAPED_LIKE,
                fresh_functions=FRESH_FUNCTIONS, never_deferred=NEVER_DEFERRED, at_once_result=_made_lazy, valued=VALUED, generic=np.generic, in_place_ufuncs=IN_PLACE_UFUNCS,
                deferred_kinds="".join(sorted(rules.DEFERRED_KINDS)), out_places=_out_places,
-               fusable_ops=set(graph._FUSABLE_OPERATIONS), maybe_flush=graph.maybe_flush_watermark,
+               fusable_ops=set(graph._FUSABLE_OPERATIONS) | {rules.stack_last}, maybe_flush=graph.maybe_flush_watermark,
                run_armed_flush=graph.run_armed_flush)
 
 
