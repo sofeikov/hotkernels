@@ -276,8 +276,13 @@ Ls_compute:
     fadd    d2, d2, d4                      // (u2 - s) + v2
     fadd    d3, d3, d5                      // u2_lo + v2_lo
     fadd    d2, d2, d3                      // s_lo
-    fadd    d0, d0, d2
-    fsqrt   d0, d0
+    fadd    d1, d0, d2                      // s + s_lo
+    fsqrt   d1, d1                          // r
+    fmsub   d0, d1, d1, d0                  // s - r*r
+    fadd    d0, d0, d2                      // e = (s - r*r) + s_lo
+    fadd    d2, d1, d1                      // 2*r
+    fdiv    d0, d0, d2                      // e / (2*r)
+    fadd    d0, d1, d0                      // r + e / (2*r)
     fmul    d0, d0, d6
     br      x16
 

@@ -192,9 +192,14 @@ hypot_inexact_f64:
     vsubsd      xmm2, xmm2, xmm4
     vaddsd      xmm2, xmm2, xmm3
     vaddsd      xmm0, xmm0, xmm1
-    vaddsd      xmm2, xmm2, xmm0
-    vaddsd      xmm4, xmm4, xmm2
-    vsqrtsd     xmm0, xmm4, xmm4
+    vaddsd      xmm2, xmm2, xmm0            # s_lo
+    vaddsd      xmm0, xmm4, xmm2            # s + s_lo
+    vsqrtsd     xmm0, xmm0, xmm0            # r
+    vfnmadd231sd xmm4, xmm0, xmm0           # s - r*r
+    vaddsd      xmm4, xmm4, xmm2            # e = (s - r*r) + s_lo
+    vaddsd      xmm2, xmm0, xmm0            # 2*r
+    vdivsd      xmm4, xmm4, xmm2            # e / (2*r)
+    vaddsd      xmm0, xmm0, xmm4            # r + e / (2*r)
     vmulsd      xmm0, xmm0, xmm6
     jmp         r11
 
