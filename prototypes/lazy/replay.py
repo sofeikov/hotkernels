@@ -15,7 +15,6 @@ See `docs/lazy-pep523-replay-design.md` and issues #511, #528.
 from __future__ import annotations
 
 import logging
-import sys
 import types
 from typing import Any
 
@@ -61,16 +60,6 @@ from .replay_tracer import _TracedArange, _TracedInt, _TracedRange, _Tracer
 
 log = logging.getLogger(__name__)
 
-
-def _calibrate_unshared_slot_refcount() -> int:
-    """Measure `sys.getrefcount` for an object held by one slot and one local variable."""
-    owner = [object()]
-    local = owner[0]
-    return sys.getrefcount(local)
-
-
-# Expected refcount of an unshared `_Cell` or `Node` when bound to a single local.
-_UNSHARED_SLOT_RC = _calibrate_unshared_slot_refcount()
 
 def _build_return_template(
     val: Any,
@@ -266,26 +255,7 @@ def _replay_input_array(arg: Any) -> Any:
     Returns:
         The underlying ndarray, or None when the lazy array is pending, strict, a view, or not an array leaf.
     """
-    if type(arg) is np.ndarray:
-        return arg
-    if not isinstance(arg, lazy_array.LazyArray):
-        return None
-    if getattr(arg, "_steps", ()) != ():
-        return None
-    held = getattr(arg, "_held", None)
-    if type(held) is lazy_array._Cell:
-        node = held.node
-        if node.operation is None and node.failure is None and not node.strict:
-            value = node.value
-            if type(value) is np.ndarray:
-                return value
-        return None
-    if type(held) is np.ndarray:
-        seen = getattr(arg, "_seen", None)
-        if seen is not None and isinstance(seen, tuple) and len(seen) >= 2 and seen[1]:
-            return None
-        return held
-    return None
+    return lazy_array.concrete_leaf(arg)
 
 
 def _lazy_input_is_mutable(arg: lazy_array.LazyArray, concrete: np.ndarray) -> bool:
@@ -296,28 +266,9 @@ def _lazy_input_is_mutable(arg: lazy_array.LazyArray, concrete: np.ndarray) -> b
         concrete: Concrete `ndarray` extracted from `arg`.
 
     Returns:
-        True when `arg` has no views, no observer, a writable buffer, and no
-        other references to its `_Cell` or leaf `Node`.
+        True when `arg` satisfies `lazy_array.mutable_concrete_leaf` and returns `concrete`.
     """
-    if lazy_graph.observer is not None or not concrete.flags.writeable:
-        return False
-    if getattr(arg, "_steps", ()) != ():
-        return False
-    held = getattr(arg, "_held", None)
-    if type(held) is lazy_array._Cell:
-        if held.doubted or held.doubtful is not None:
-            return False
-        node = held.node
-        if node.strict or node.operation is not None or node.failure is not None:
-            return False
-        # Unshared check: `held` / `node` has no extra references beyond its single owner slot.
-        if sys.getrefcount(held) != _UNSHARED_SLOT_RC or sys.getrefcount(node) != _UNSHARED_SLOT_RC:
-            return False
-        return True
-    if type(held) is np.ndarray:
-        seen = getattr(arg, "_seen", None)
-        return seen is None or not (isinstance(seen, tuple) and len(seen) >= 2 and seen[1])
-    return False
+    return lazy_array.mutable_concrete_leaf(arg) is concrete
 
 
 def _is_replay_dict(arg: Any) -> bool:

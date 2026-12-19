@@ -1145,6 +1145,7 @@ extern PyObject *replay_str__seen;
 extern PyObject *replay_str_strict;
 extern PyObject *replay_str_doubted;
 extern PyObject *replay_str_doubtful;
+extern PyObject *replay_str_exposed;
 extern PyObject *replay_str_observer;
 extern size_t replay_total_scratch_bytes;
 extern CodeEntry *replay_live_entries;

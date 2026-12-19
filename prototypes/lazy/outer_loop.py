@@ -1740,20 +1740,16 @@ class OuterLoopPlan:
 
         for guard in self.array_guards:
             raw_arg = args_tup[guard.arg_idx]
-            if type(raw_arg) is np.ndarray:
-                arr = raw_arg
-            elif isinstance(raw_arg, array.LazyArray):
-                if raw_arg._steps:
+            if guard.mutated:
+                arr = array.mutable_concrete_leaf(raw_arg)
+                if arr is None or (isinstance(raw_arg, array.LazyArray) and graph._pending):
                     return self._abort_sentinel
-                node = raw_arg._node
-                if node.operation is not None or node.failure is not None or type(node.value) is not np.ndarray:
-                    return self._abort_sentinel
-                if guard.mutated and (graph._pending or node.exposed or raw_arg._cell.shared_in_doubt()):
-                    return self._abort_sentinel
-                arr = node.value
-                has_lazy_input = True
             else:
-                return self._abort_sentinel
+                arr = array.concrete_leaf(raw_arg)
+                if arr is None:
+                    return self._abort_sentinel
+            if isinstance(raw_arg, array.LazyArray):
+                has_lazy_input = True
 
             if (arr.dtype != FLOAT64 or arr.shape != guard.shape or arr.strides != guard.strides
                     or not arr.flags.aligned):
@@ -1840,16 +1836,10 @@ def _code_has_loop(code: types.CodeType, f_globals: dict[str, Any], seen: set[in
 
 def _extract_input_ndarray(arg: Any) -> tuple[np.ndarray | None, bool]:
     """Return ``(ndarray, is_lazy)`` for an ndarray or non-pending concrete leaf LazyArray."""
-    if type(arg) is np.ndarray:
-        return arg, False
-    if isinstance(arg, array.LazyArray):
-        if arg._steps:
-            return None, True
-        node = arg._node
-        if node.operation is not None or node.failure is not None or type(node.value) is not np.ndarray:
-            return None, True
-        return node.value, True
-    return None, False
+    concrete = array.concrete_leaf(arg)
+    if concrete is not None:
+        return concrete, isinstance(arg, array.LazyArray)
+    return None, isinstance(arg, array.LazyArray)
 
 
 def _resolve_initial_slot(buf_id: int, tracer: _OuterTracer) -> int:
@@ -1973,11 +1963,10 @@ def try_compile(
     for arg_idx, buf_id, _, _ in array_guards_meta:
         if buf_id in tracer.mutated_bufs:
             orig_arg = args[arg_idx]
-            real_arr, is_lazy = _extract_input_ndarray(orig_arg)
-            assert real_arr is not None
-            if not real_arr.flags.writeable or not real_arr.flags.c_contiguous:
+            real_arr = array.mutable_concrete_leaf(orig_arg)
+            if real_arr is None or not real_arr.flags.c_contiguous:
                 return None
-            if is_lazy and (graph._pending or orig_arg._node.exposed or orig_arg._cell.shared_in_doubt()):
+            if isinstance(orig_arg, array.LazyArray) and graph._pending:
                 return None
 
     has_lazy_input = has_lazy_input or any(isinstance(orig, namespace.LazyNumPy) for orig in saved_globals.values())
