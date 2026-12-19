@@ -72,7 +72,7 @@
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 49
+#define CORE_VERSION 50
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
@@ -229,7 +229,7 @@ static char deferred_kinds[MOST_KINDS];
 static PyObject *Miss;
 /* Constants made once. */
 static PyObject *zero, *one, *empty_tuple;
-static PyObject *s_node, *s_made, *s_deferred, *s_observer, *s_limit, *s_settings, *s_last, *s_registry, *s_name,
+static PyObject *s_node, *s_made, *s_deferred, *s_observer, *s_limit, *s_memory_watermark, *s_settings, *s_last, *s_registry, *s_name,
     *s_unknown, *s_shape, *s_dtype, *s_doubt, *s_call, *s_getitem, *s_basic_shape, *s_out, *s_dunder_name, *s_kind, *s_b,
     *s_setitem, *s_plan, *s_origin_limit, *s_resolve, *s_spec_limit, *s_plan_limit, *s_type_limit, *s_nin, *s_nout, *s_signature,
     *s_type, *s_fallback;
@@ -482,6 +482,19 @@ static Py_ssize_t counts_deferred_at = -1;
 static int dict_watcher_id = -1;
 static int graph_cache_valid = 0;
 static Py_ssize_t cached_pending_limit = -1;
+static Py_ssize_t cached_memory_watermark = -1;
+/* Approximate pending byte counters for watermark flushing (plain ints only: zero object retention). */
+static int64_t pending_leaf_ref_bytes = 0;
+static int64_t pending_boundary_bytes = 0;
+static int64_t watermark_cooldown_bytes = 0;
+static int watermark_flush_armed = 0;
+/* Matches `graph.WATERMARK_MIN_BYTES`, `evaluate.LEND_BYTES`, and `_fused.c`'s `POOL_MIN_BYTES`. */
+#define WATERMARK_MIN_BYTES (256 * 1024)
+/* Matches `graph.WATERMARK_HARD_MULTIPLIER`. */
+#define WATERMARK_HARD_MULTIPLIER 2
+static PyObject *fusable_ops_set = NULL;
+static PyObject *python_maybe_flush = NULL;
+static PyObject *python_run_armed_flush = NULL;
 static PyObject *cached_settings_var = NULL; /* Borrowed from `graph_names`. */
 static PyObject *cached_last_tuple = NULL;   /* Borrowed from `graph_names`. */
 static PyObject *cached_observer = NULL;     /* Borrowed from `graph_names`, NULL when None/missing. */
@@ -500,6 +513,12 @@ refresh_graph_cache(void)
     if (PyErr_Occurred()) {
         PyErr_Clear();
         cached_pending_limit = -1;
+    }
+    PyObject *wm = PyDict_GetItemWithError(graph_names, s_memory_watermark);
+    cached_memory_watermark = (wm != NULL && PyLong_CheckExact(wm)) ? PyLong_AsSsize_t(wm) : -1;
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        cached_memory_watermark = -1;
     }
     PyObject *settings = PyDict_GetItemWithError(graph_names, s_settings);
     cached_settings_var = (settings != NULL && PyContextVar_CheckExact(settings)) ? settings : NULL;
@@ -1173,6 +1192,157 @@ errstate_now(void)
     return PyObject_CallNoArgs(python_errstate);
 }
 
+/* Current value of `graph.MEMORY_WATERMARK`, cached via `PyDict_Watch` on Python 3.12+. */
+static int64_t
+memory_watermark_bytes(void)
+{
+    if (!graph_cache_valid && dict_watcher_id >= 0) {
+        refresh_graph_cache();
+    }
+    if (graph_cache_valid && cached_memory_watermark >= 0) {
+        return (int64_t)cached_memory_watermark;
+    }
+    PyObject *wm = PyDict_GetItemWithError(graph_names, s_memory_watermark);
+    if (wm == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    Py_ssize_t value = PyLong_AsSsize_t(wm);
+    if (value == -1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        return 0;
+    }
+    return value > 0 ? (int64_t)value : 0;
+}
+
+/* Backing allocation size in bytes for an `ndarray` or a view of one. */
+static int64_t
+array_base_nbytes(PyArrayObject *arr)
+{
+    PyObject *base = PyArray_BASE(arr);
+    if (base != NULL && PyArray_Check(base)) {
+        return (int64_t)PyArray_NBYTES((PyArrayObject *)base);
+    }
+    return (int64_t)PyArray_NBYTES(arr);
+}
+
+/* Estimated output buffer size in bytes for a known shape and dtype; 0 if unknown or invalid. */
+static int64_t
+shape_nbytes(PyObject *shape, PyObject *dtype)
+{
+    if (!PyTuple_CheckExact(shape) || !PyArray_DescrCheck(dtype)) {
+        return 0;
+    }
+    int64_t size = (int64_t)((PyArray_Descr *)dtype)->elsize;
+    Py_ssize_t ndim = PyTuple_GET_SIZE(shape);
+    for (Py_ssize_t axis = 0; axis < ndim; axis++) {
+        PyObject *item = PyTuple_GET_ITEM(shape, axis);
+        if (!PyLong_CheckExact(item)) {
+            return 0;
+        }
+        long long length = PyLong_AsLongLong(item);
+        if (length < 0 || (length == -1 && PyErr_Occurred())) {
+            PyErr_Clear();
+            return 0;
+        }
+        if (length >= unknown_floor) {
+            return 0;
+        }
+        if (length > 0 && size > INT64_MAX / length) {
+            return INT64_MAX / 2;
+        }
+        size *= length;
+    }
+    return size;
+}
+
+/* Whether a non-view operation is outside `fusable_ops_set` (acts as a watermark boundary). */
+static int
+is_nonfusable_op(PyObject *operation)
+{
+    if (fusable_ops_set == NULL) {
+        return 1;
+    }
+    int found = PySet_Contains(fusable_ops_set, operation);
+    if (found < 0) {
+        PyErr_Clear();
+        return 1;
+    }
+    return !found;
+}
+
+/* Record approximate pinned-leaf and boundary bytes for a newly added pending node. */
+static void
+note_pending_bytes(PyObject *operation, PyObject *args, PyObject *shape, PyObject *dtype, PyObject *kind)
+{
+    if (PyTuple_CheckExact(args)) {
+        Py_ssize_t nargs = PyTuple_GET_SIZE(args);
+        for (Py_ssize_t i = 0; i < nargs; i++) {
+            PyObject *arg = PyTuple_GET_ITEM(args, i);
+            PyObject *val = NULL;
+            if (Py_TYPE(arg) == Node && has_value(arg)) {
+                val = SLOT(arg, node_at[N_VALUE]);
+            } else if (PyArray_Check(arg)) {
+                val = arg;
+            }
+            if (val != NULL && PyArray_Check(val)) {
+                PyArrayObject *arr = (PyArrayObject *)val;
+                if (PyArray_NBYTES(arr) >= WATERMARK_MIN_BYTES) {
+                    pending_leaf_ref_bytes += array_base_nbytes(arr);
+                }
+            }
+        }
+    }
+    int is_boundary = (kind == write_kind) || (kind != view_kind && is_nonfusable_op(operation));
+    if (is_boundary) {
+        int64_t out_bytes = shape_nbytes(shape, dtype);
+        if (out_bytes >= WATERMARK_MIN_BYTES) {
+            pending_boundary_bytes += out_bytes;
+        }
+    }
+}
+
+/* Run a previously armed watermark flush at a clean entry boundary.
+ * Returns 0 on success, -1 with an exception set. */
+static int
+flush_if_armed(void)
+{
+    if (!watermark_flush_armed || python_run_armed_flush == NULL) {
+        return 0;
+    }
+    PyObject *res = PyObject_CallNoArgs(python_run_armed_flush);
+    if (res == NULL) {
+        return -1;
+    }
+    Py_DECREF(res);
+    return 0;
+}
+
+/* Trigger `graph.maybe_flush_watermark(is_write, is_boundary)` if approximate bytes exceed the threshold.
+ * Returns 0 on success (armed or not), -1 with an exception set. */
+static int
+check_watermark_flush(int is_write, int is_boundary)
+{
+    int64_t wm = memory_watermark_bytes();
+    if (wm <= 0 || watermark_flush_armed || python_maybe_flush == NULL) {
+        return 0;
+    }
+    int64_t threshold = is_write ? wm : (WATERMARK_HARD_MULTIPLIER * wm);
+    if (watermark_cooldown_bytes > threshold) {
+        threshold = watermark_cooldown_bytes;
+    }
+    if (pending_leaf_ref_bytes + pending_boundary_bytes < threshold) {
+        return 0;
+    }
+    PyObject *res = PyObject_CallFunctionObjArgs(python_maybe_flush, is_write ? Py_True : Py_False,
+                                                 is_boundary ? Py_True : Py_False, NULL);
+    if (res == NULL) {
+        return -1;
+    }
+    Py_DECREF(res);
+    return 0;
+}
+
 /* Whether the pending set has reached `graph.PENDING_LIMIT`. 1, 0, or -1 with an error set. */
 static int
 at_the_limit(void)
@@ -1603,6 +1773,9 @@ deferred(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, 
         goto fail;
     }
     Py_CLEAR(reference);
+    if (memory_watermark_bytes() > 0) {
+        note_pending_bytes(operation, SLOT(node, node_at[N_ARGS]), shape, dtype, kind);
+    }
     if (counts_deferred_at >= 0) {
         PyObject *count = SLOT(counts, counts_deferred_at);
         int overflow = 0;
@@ -2696,6 +2869,9 @@ try_defer_args(PyObject *operation, PyObject *name, PyObject *const *items, Py_s
     if (!enabled || frame == NULL) {
         return Miss;
     }
+    if (watermark_flush_armed && flush_if_armed() < 0) {
+        return NULL;
+    }
     PyObject *result = Miss, *key = NULL, *node = NULL;
     int strict = 0;
     PyObject *unwrapped = PyTuple_New(count);
@@ -2809,6 +2985,12 @@ try_defer_args(PyObject *operation, PyObject *name, PyObject *const *items, Py_s
         }
     }
     Py_DECREF(signature);
+    if (result != NULL && SLOT(node, node_at[N_OPERATION]) != Py_None) {
+        int is_boundary = (kind != view_kind) && is_nonfusable_op(operation);
+        if (check_watermark_flush(0, is_boundary) < 0) {
+            Py_CLEAR(result);
+        }
+    }
 done:
     Py_XDECREF(key);
     Py_XDECREF(node);
@@ -3011,6 +3193,9 @@ plain_item(PyObject *target, PyObject *index, PyFrameObject *frame)
         /* One element of a computed array: Python's `_element` reads it on the spot. */
         goto done;
     }
+    if (watermark_flush_armed && flush_if_armed() < 0) {
+        goto fail;
+    }
     int full = at_the_limit();
     if (full < 0) {
         goto fail;
@@ -3159,6 +3344,9 @@ select_item(PyObject *target, PyObject *index, PyFrameObject *frame)
         signature = NULL;
         goto done;
     }
+    if (watermark_flush_armed && flush_if_armed() < 0) {
+        goto fail;
+    }
     int full = at_the_limit();
     if (full < 0) {
         goto fail;
@@ -3197,6 +3385,11 @@ select_item(PyObject *target, PyObject *index, PyFrameObject *frame)
             Py_CLEAR(result);
         } else {
             Py_DECREF(noted);
+        }
+    }
+    if (result != NULL && SLOT(node, node_at[N_OPERATION]) != Py_None) {
+        if (check_watermark_flush(0, 1) < 0) {
+            Py_CLEAR(result);
         }
     }
 done:
@@ -3357,6 +3550,9 @@ out:
 static int
 defer_write(PyObject *target, PyObject *name, PyObject *perform, PyObject *reads, PyFrameObject *frame, PyObject *direct)
 {
+    if (watermark_flush_armed && flush_if_armed() < 0) {
+        return -1;
+    }
     int full = at_the_limit();
     if (full != 0) {
         return full;
@@ -3394,7 +3590,7 @@ defer_write(PyObject *target, PyObject *name, PyObject *perform, PyObject *reads
         return -1;
     }
     Py_SETREF(SLOT(cell, cell_at[C_NODE]), node);
-    return 0;
+    return check_watermark_flush(1, 1);
 }
 
 /* `x += y` and its like, for a write that is known to fit: the quick road of the method `array._in_place` builds.
@@ -3604,6 +3800,9 @@ in_place(PyObject *target, PyObject *other, PyObject *apply, PyObject *name, PyO
         goto fail;
     }
     if (fits) {
+        /* Release our local ref to the old node before `defer_write` can run a
+         * watermark flush, so `_old_contents` sees no spare ref and writes in place. */
+        Py_CLEAR(node);
         PyObject *reads = PyTuple_Pack(1, read);
         int written = reads ? defer_write(target, name, perform, reads, frame, apply) : -1;
         Py_XDECREF(reads);
@@ -3617,12 +3816,12 @@ in_place(PyObject *target, PyObject *other, PyObject *apply, PyObject *name, PyO
 done:
     Py_XDECREF(read);
     Py_XDECREF(key);
-    Py_DECREF(node);
+    Py_XDECREF(node);
     return result;
 fail:
     Py_XDECREF(read);
     Py_XDECREF(key);
-    Py_DECREF(node);
+    Py_XDECREF(node);
     return NULL;
 }
 
@@ -10218,6 +10417,9 @@ static getattrofunc standin_getattr_before;
 static PyObject *
 standin_getattr(PyObject *self, PyObject *name)
 {
+    if (watermark_flush_armed && flush_if_armed() < 0) {
+        return NULL;
+    }
     if (enabled && Py_TYPE(self) == StandInModule && PyUnicode_CheckExact(name)) {
         PyObject *module = SLOT(self, module_at[M_MODULE]), *answers = SLOT(self, module_at[M_ANSWERS]);
         if (module != NULL && answers != NULL && PyModule_CheckExact(module) && PyDict_CheckExact(answers)) {
@@ -10435,7 +10637,10 @@ module_setup(PyObject *module, PyObject *args, PyObject *given)
         || take(given, "LazyNumPy", &PyType_Type, &standin_module) || take(given, "slots", &PyTuple_Type, &slots)
         || take(given, "valued", &PyTuple_Type, &valued) || take(given, "in_place_ufuncs", &PyDict_Type, &in_place_ufuncs)
         || take(given, "never_deferred", &PyFrozenSet_Type, &never_deferred) || take(given, "at_once_result", NULL, &at_once_result)
-        || take(given, "out_places", &PyDict_Type, &out_places)) {
+        || take(given, "out_places", &PyDict_Type, &out_places)
+        || take(given, "fusable_ops", &PySet_Type, &fusable_ops_set)
+        || take(given, "maybe_flush", NULL, &python_maybe_flush)
+        || take(given, "run_armed_flush", NULL, &python_run_armed_flush)) {
         return NULL;
     }
     PyObject *generic = PyDict_GetItemString(given, "generic"), *kinds = PyDict_GetItemString(given, "deferred_kinds");
@@ -10765,7 +10970,45 @@ module_release_pending(PyObject *module, PyObject *ignored)
     if (PySet_Clear(pending) < 0) {
         return NULL;
     }
+    pending_leaf_ref_bytes = 0;
+    pending_boundary_bytes = 0;
+    watermark_cooldown_bytes = 0;
+    watermark_flush_armed = 0;
     Py_RETURN_TRUE;
+}
+
+/* `set_flush_armed(flag)`: mirror `graph._flush_armed` in the C core. */
+static PyObject *
+module_set_flush_armed(PyObject *module, PyObject *flag)
+{
+    (void)module;
+    int armed = PyObject_IsTrue(flag);
+    if (armed < 0) {
+        return NULL;
+    }
+    watermark_flush_armed = armed;
+    Py_RETURN_NONE;
+}
+
+/* `sync_watermark_bytes(leaf, boundary, cooldown)`: overwrite C approximate byte counters from Python's audit/reset. */
+static PyObject *
+module_sync_watermark_bytes(PyObject *module, PyObject *const *args, Py_ssize_t count)
+{
+    (void)module;
+    if (count != 3) {
+        PyErr_SetString(PyExc_TypeError, "sync_watermark_bytes() takes exactly 3 arguments");
+        return NULL;
+    }
+    long long leaf = PyLong_AsLongLong(args[0]);
+    long long boundary = PyLong_AsLongLong(args[1]);
+    long long cooldown = PyLong_AsLongLong(args[2]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    pending_leaf_ref_bytes = (int64_t)leaf;
+    pending_boundary_bytes = (int64_t)boundary;
+    watermark_cooldown_bytes = (int64_t)cooldown;
+    Py_RETURN_NONE;
 }
 
 /* The most operands a node is computed with on the C stack; one of more is left to Python. */
@@ -11401,6 +11644,10 @@ static PyMethodDef methods[] = {
      "Be told the function that computes a lazy array's node, for a small call that reads a pending one; None for none."},
     {"release_pending", module_release_pending, METH_NOARGS,
      "Give back the table of the pending set when nothing is pending. True when the set was empty."},
+    {"sync_watermark_bytes", (PyCFunction)(void (*)(void))module_sync_watermark_bytes, METH_FASTCALL,
+     "Synchronize the C core's approximate pending byte counters from Python's audit/reset."},
+    {"set_flush_armed", module_set_flush_armed, METH_O,
+     "Mirror graph._flush_armed in the C core."},
     {"setup", (PyCFunction)(void (*)(void))module_setup, METH_VARARGS | METH_KEYWORDS,
      "Be told the layer's classes, memories and constants."},
     {"enable", module_enable, METH_O, "Take the quick roads (True) or hand every call to Python (False). Returns what it was."},
@@ -11451,6 +11698,7 @@ PyInit__core(void)
     s_deferred = PyUnicode_InternFromString("deferred");
     s_observer = PyUnicode_InternFromString("observer");
     s_limit = PyUnicode_InternFromString("PENDING_LIMIT");
+    s_memory_watermark = PyUnicode_InternFromString("MEMORY_WATERMARK");
     s_settings = PyUnicode_InternFromString("_error_settings");
     s_last = PyUnicode_InternFromString("_last_errstate");
     s_registry = PyUnicode_InternFromString("__warningregistry__");
@@ -11494,7 +11742,7 @@ PyInit__core(void)
         Py_DECREF(module);
         return NULL;
     }
-    if (!Miss || !zero || !one || !empty_tuple || !s_node || !s_made || !s_deferred || !s_observer || !s_limit || !s_settings
+    if (!Miss || !zero || !one || !empty_tuple || !s_node || !s_made || !s_deferred || !s_observer || !s_limit || !s_memory_watermark || !s_settings
         || !s_last || !s_registry || !s_name || !s_unknown || !s_shape || !s_dtype || !s_doubt || !s_call || !s_getitem
         || !s_basic_shape || !s_out || !s_kind || !s_b || !s_setitem || !s_plan || !s_origin_limit || !s_resolve || !own_dtypes || !s_spec_limit || !s_plan_limit
         || !s_type_limit || !s_nin || !s_nout || !s_signature || !s_type || !s_array || !no_keywords || !empty_string || !s_transpose || !s_isnative || !s_active || !s_caught || !s_found
