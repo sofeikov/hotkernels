@@ -541,11 +541,13 @@ def test_leaf_ownership_contract_cases() -> None:
     lazy_np = get_lazy()
     strict_np = get_lazy(strict=True)
 
-    # Owned leaf LazyArray: concrete and mutable.
+    # Owned leaf LazyArray: concrete and mutable (no extra local ref to node.value).
     owned = lazy_np.array(arr.copy())
     owned_arr = array.concrete_leaf(owned)
     assert owned_arr is not None
-    assert array.mutable_concrete_leaf(owned) is owned_arr
+    owned_id = id(owned_arr)
+    del owned_arr
+    assert id(array.mutable_concrete_leaf(owned)) == owned_id
 
     # Exposed leaf (asarray of external ndarray): concrete, not mutable.
     ext = lazy_np.asarray(arr)
@@ -563,17 +565,19 @@ def test_leaf_ownership_contract_cases() -> None:
     assert array.mutable_concrete_leaf(pending) is None
     del pending
 
-    # View: rejected by both.
+    # View sharing `owned`'s buffer: view rejected by both; `owned` stays concrete but not mutable.
     view = owned[::2]
     assert array.concrete_leaf(view) is None
     assert array.mutable_concrete_leaf(view) is None
+    assert array.mutable_concrete_leaf(owned) is None
     del view
+    assert id(array.mutable_concrete_leaf(owned)) == owned_id
 
     # Active graph.observer: concrete ok, mutable rejected.
     saved_obs = graph.observer
     try:
         graph.observer = object()
-        assert array.concrete_leaf(owned) is owned_arr
+        assert id(array.concrete_leaf(owned)) == owned_id
         assert array.mutable_concrete_leaf(owned) is None
     finally:
         graph.observer = saved_obs
@@ -593,7 +597,7 @@ def test_leaf_ownership_contract_cases() -> None:
         del owned_cell
         assert array.mutable_concrete_leaf(owned) is None
         del tmp
-        assert array.mutable_concrete_leaf(owned) is owned_arr
+        assert id(array.mutable_concrete_leaf(owned)) == owned_id
 
         # Shared cell reference: mutable rejected.
         extra_ref = owned._held

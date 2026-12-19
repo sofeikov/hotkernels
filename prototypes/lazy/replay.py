@@ -265,17 +265,18 @@ def _replay_input_array(arg: Any) -> Any:
     return lazy_array.concrete_leaf(arg)
 
 
-def _lazy_input_is_mutable(arg: lazy_array.LazyArray, concrete: np.ndarray) -> bool:
+def _lazy_input_is_mutable(arg: lazy_array.LazyArray) -> bool:
     """Return True when a concrete `LazyArray` leaf can be safely mutated in place.
+
+    Called before binding `concrete` so no extra local reference inflates `node.value`'s refcount.
 
     Args:
         arg: The `LazyArray` input object.
-        concrete: Concrete `ndarray` extracted from `arg`.
 
     Returns:
-        True when `arg` satisfies `lazy_array.mutable_concrete_leaf` and returns `concrete`.
+        True when `lazy_array.mutable_concrete_leaf(arg)` succeeds.
     """
-    return lazy_array.mutable_concrete_leaf(arg) is concrete
+    return lazy_array.mutable_concrete_leaf(arg) is not None
 
 
 def _is_replay_dict(arg: Any) -> bool:
@@ -328,12 +329,13 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[
             })
             wrapped.append(TracedArray(shadow, tracer, bid))
         elif isinstance(arg, lazy_array.LazyArray):
+            is_mut = _lazy_input_is_mutable(arg)
             concrete = _replay_input_array(arg)
             if concrete is None:
                 raise _TraceAbort("pending lazy array argument unsupported")
             bid, shadow = tracer.new_input(concrete, origin_obj=arg)
             tracer.lazy_inputs.add(bid)
-            if _lazy_input_is_mutable(arg, concrete):
+            if is_mut:
                 tracer.mutable_lazy_inputs.add(bid)
             tracer.inputs.append({
                 "kind": _replay.IN_LAZY_ARRAY,
@@ -373,11 +375,12 @@ def _wrap_inputs(tracer: _Tracer, args: tuple[Any, ...], proxy_np: Any) -> list[
                         "cached_arr": v,
                     })
                 else:
+                    is_mut = _lazy_input_is_mutable(v)
                     concrete = _replay_input_array(v)
                     assert concrete is not None
                     bid, shadow = tracer.new_input(concrete, origin_obj=v)
                     tracer.lazy_inputs.add(bid)
-                    if _lazy_input_is_mutable(v, concrete):
+                    if is_mut:
                         tracer.mutable_lazy_inputs.add(bid)
                     tracer.inputs.append({
                         "kind": _replay.IN_DICT_LAZY_ARRAY,
@@ -615,13 +618,14 @@ def _trace_and_compile_attempt(
                 saved_globals[name] = val
                 f_globals[name] = TracedArray(shadow, tracer, bid)
             elif isinstance(val, lazy_array.LazyArray):
+                is_mut = _lazy_input_is_mutable(val)
                 concrete = _replay_input_array(val)
                 if (concrete is not None and concrete.size <= MAX_TAPE_BASE_ELEMS
                         and concrete.dtype in SUPPORTED_DTYPES):
                     global_array_names.add(name)
                     bid, shadow = tracer.new_input(concrete, origin_obj=val)
                     tracer.lazy_inputs.add(bid)
-                    if _lazy_input_is_mutable(val, concrete):
+                    if is_mut:
                         tracer.mutable_lazy_inputs.add(bid)
                     tracer.inputs.append({
                         "kind": _replay.IN_GLOBAL_LAZY_ARRAY,

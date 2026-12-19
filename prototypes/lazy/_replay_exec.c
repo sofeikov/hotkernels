@@ -238,6 +238,11 @@ extract_lazy_array_c(PyObject *arg, const InputSpec *in, int require_mutable)
             PyErr_Clear();
             return NULL;
         }
+        /* Mirror `mutable_concrete_leaf`: reject if a direct ndarray view shares `node.value`. */
+        if (require_mutable && Py_REFCNT(val) != 2) {
+            Py_DECREF(val);
+            return NULL;
+        }
         if (PyArray_CheckExact(val) && (!require_mutable || PyArray_ISWRITEABLE((PyArrayObject *)val))) {
             return val;
         }

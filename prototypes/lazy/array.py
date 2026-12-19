@@ -3446,8 +3446,10 @@ def mutable_concrete_leaf(obj: Any) -> np.ndarray | None:
         node = held.node
         if node.exposed:
             return None
-        # Unshared check: `held` / `node` has no extra references beyond its single owner slot.
-        if sys.getrefcount(held) != _UNSHARED_SLOT_RC or sys.getrefcount(node) != _UNSHARED_SLOT_RC:
+        # Unshared check: `held`, `node`, and `node.value` have no extra references beyond their single owner slot.
+        if (sys.getrefcount(held) != _UNSHARED_SLOT_RC
+                or sys.getrefcount(node) != _UNSHARED_SLOT_RC
+                or sys.getrefcount(concrete) != _UNSHARED_SLOT_RC):
             return None
         return concrete
     if type(held) is np.ndarray:
