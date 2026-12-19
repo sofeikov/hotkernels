@@ -15,6 +15,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import ctypes.util
+import functools
 import importlib
 import itertools
 import math
@@ -77,6 +78,9 @@ X86_64_MACHINES = ("x86_64", "AMD64")
 
 # Seed of all generated data. A case builds the same arguments every time.
 SEED = 1
+# Maximum entries retained in each deterministic array template cache.
+# Large enough to keep >99% hit rate during sequential sweeps while bounding RAM.
+_ARRAY_CACHE_SIZE = 64
 
 # Sizes for the sweep over values: every power of two a kernel changes path
 # at, and its neighbours, up to a size no kernel treats as small.
@@ -260,8 +264,87 @@ def spec(kernel: str) -> Kernel:
     return load_spec(KERNELS_DIR / kernel)
 
 
+@functools.lru_cache(maxsize=_ARRAY_CACHE_SIZE)
+def _cached_base(dtype: str, n: int, arg: str) -> np.ndarray:
+    """Build and cache a read-only base random array for `(dtype, n, arg)`.
+
+    Args:
+        dtype: Element type as a spec name, such as "f64".
+        n: Element count.
+        arg: Argument name.
+
+    Returns:
+        Read-only cached template array. Callers must copy before returning or
+        mutating it.
+    """
+    arr = judge_cases.base(dtype, n, SEED, arg)
+    arr.flags.writeable = False
+    return arr
+
+
+@functools.lru_cache(maxsize=_ARRAY_CACHE_SIZE)
+def _cached_values(dtype: str, n: int, cls: str, pos: int, arg: str) -> np.ndarray:
+    """Build and cache a read-only value-class array for `(dtype, n, cls, pos, arg)`.
+
+    Args:
+        dtype: Element type as a spec name, such as "f64".
+        n: Element count.
+        cls: Value class name, such as "nan_some".
+        pos: Normalized index of the interesting element for positional classes.
+        arg: Argument name.
+
+    Returns:
+        Read-only cached template array. Callers must copy before returning or
+        mutating it.
+    """
+    base = _cached_base(dtype, n, arg)
+    arr = judge_cases.make(dtype, cls, pos, n, SEED, arg, base)
+    if arr is base:
+        arr = arr.copy()
+    arr.flags.writeable = False
+    return arr
+
+
+@functools.lru_cache(maxsize=_ARRAY_CACHE_SIZE)
+def _cached_sorted_values(dtype: str, n: int, cls: str, arg: str) -> np.ndarray:
+    """Build and cache a read-only sorted array for `(dtype, n, cls, arg)`.
+
+    Args:
+        dtype: Element type as a spec name, such as "f64".
+        n: Element count.
+        cls: Value class name.
+        arg: Argument name.
+
+    Returns:
+        Read-only sorted cached template array. Callers must copy before
+        returning or mutating it.
+    """
+    arr = np.sort(_cached_values(dtype, n, cls, 0, arg))
+    arr.flags.writeable = False
+    return arr
+
+
+@functools.lru_cache(maxsize=_ARRAY_CACHE_SIZE)
+def _cached_hit_picks(table_len: int, count: int) -> np.ndarray:
+    """Build and cache read-only random hit indices into a table of length `table_len`.
+
+    Args:
+        table_len: Positive length of the source table.
+        count: Number of indices to draw.
+
+    Returns:
+        Read-only cached integer index array.
+    """
+    picks = np.random.default_rng([SEED, table_len, count]).integers(0, table_len, count)
+    picks.flags.writeable = False
+    return picks
+
+
 def values(dtype: str, n: int, cls: str = judge_cases.RANDOM, position: int = 0, arg: str = "x") -> np.ndarray:
     """Build one array from a value class of the judge.
+
+    Returns a fresh writable copy from a bounded read-only template cache so
+    guard-page allocations and caller mutations remain isolated.
 
     Args:
         dtype: Element type as a spec name, such as "f64".
@@ -271,11 +354,10 @@ def values(dtype: str, n: int, cls: str = judge_cases.RANDOM, position: int = 0,
         arg: Argument name. Different names give different random data.
 
     Returns:
-        A contiguous one-dimensional array. The same arguments always give
-        the same array.
+        A contiguous one-dimensional writable array. The same arguments always
+        give the same array bits.
     """
-    base = judge_cases.base(dtype, n, SEED, arg)
-    return judge_cases.make(dtype, cls, position % n if n else 0, n, SEED, arg, base)
+    return _cached_values(dtype, n, cls, position % n if n else 0, arg).copy()
 
 
 def value_arrays(dtype: str, sizes: tuple[int, ...] = VALUE_SIZES, arg: str = "x") -> Iterator[tuple[int, str, str, Callable[[], np.ndarray]]]:
@@ -5789,7 +5871,7 @@ def _not_runnable(x: np.ndarray) -> bool:
 
 def _spec_class(build: Callable[[np.ndarray], np.ndarray], dtype: str, n: int) -> np.ndarray:
     """Build an array from one of a spec's own value classes, which derive their values from the default array."""
-    return build(judge_cases.base(dtype, n, SEED, "x"))
+    return build(_cached_base(dtype, n, "x").copy())
 
 
 def _bincount_guard_cases(dtype: str) -> Iterator[Case]:
@@ -6222,7 +6304,7 @@ def _table(n: int, cls: str = judge_cases.RANDOM, dtype: str = "f64") -> np.ndar
     Returns:
         A sorted array of `n` elements; NaNs are last.
     """
-    return np.sort(values(dtype, n, cls, arg="a"))
+    return _cached_sorted_values(dtype, n, cls, "a").copy()
 
 
 def _hits(table: np.ndarray, count: int) -> np.ndarray:
@@ -6238,8 +6320,7 @@ def _hits(table: np.ndarray, count: int) -> np.ndarray:
     """
     if len(table) == 0:
         return np.zeros(count, table.dtype)
-    picks = np.random.default_rng([SEED, len(table), count]).integers(0, len(table), count)
-    return table[picks].copy()
+    return table[_cached_hit_picks(len(table), count)].copy()
 
 
 def _search_arguments(n: int, table_class: str, count: int, needle_class: str, dtype: str = "f64") -> tuple:
@@ -7229,7 +7310,7 @@ def _interp_arguments(n: int, count: int, x_class: str, xp_class: str, fp_class:
     Returns:
         (x, xp, fp).
     """
-    xp = np.sort(values("f64", n, xp_class, arg="xp"))
+    xp = _cached_sorted_values("f64", n, xp_class, "xp").copy()
     x = _hits(xp, count) if x_class == "hits" else values("f64", count, x_class, arg="x")
     return x, xp, values("f64", n, fp_class, arg="fp")
 

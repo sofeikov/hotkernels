@@ -154,6 +154,35 @@ def test_describe_preserves_exact_semantics() -> None:
     masked_b = np.ma.array([1.0, 2.0], mask=[False, False])
     assert C.describe(masked_a) != C.describe(masked_b)
 
+    # 0-d and 1-d longdouble / clongdouble (exercises x87 ravel+view path on Linux).
+    for dt in (np.longdouble, np.clongdouble):
+        zero_d = np.array(1.5, dtype=dt)
+        one_d = np.array([1.5, 2.5], dtype=dt)
+        assert C.describe(zero_d) == C.describe(zero_d.copy())
+        assert C.describe(one_d) == C.describe(one_d.copy())
+        assert C.describe(zero_d) != C.describe(np.array(2.5, dtype=dt))
+
+
+def test_cases_template_cache_returns_isolated_writable_copies() -> None:
+    """Cached `values()` and `_table()` templates stay deterministic and isolated from caller mutation."""
+    from delivery import cases as DC
+
+    first = DC.values("f64", 16, "random", 0, "x")
+    assert first.flags.writeable
+    expected = first.copy()
+    first[:] = -999.0
+    second = DC.values("f64", 16, "random", 0, "x")
+    assert np.array_equal(second, expected)
+    assert second is not first
+
+    t1 = DC._table(16, "random", "f64")
+    assert t1.flags.writeable
+    t_expected = t1.copy()
+    t1[:] = 123.0
+    t2 = DC._table(16, "random", "f64")
+    assert np.array_equal(t2, t_expected)
+    assert t2 is not t1
+
 
 def test_pytest_plugin_skips_write_on_xdist_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Under pytest-xdist, worker processes must not overwrite the controller's outcome JSON."""

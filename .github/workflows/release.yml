@@ -190,9 +190,10 @@ jobs:
     needs: [build, runner]
     runs-on: ${{ needs.runner.outputs.runner }}
     env:
-      # Worker processes of `delivery check`. Ten cores on the maintainer's Mac;
-      # a hosted macOS runner has three.
-      DELIVERY_JOBS: ${{ needs.runner.outputs.runner == 'hotkernels-mac' && '4' || '3' }}
+      # Worker processes of `delivery check`. On a pull request the jobs can
+      # share the maintainer's Mac with other runners; a hosted macOS runner
+      # has three cores.
+      DELIVERY_JOBS: 3
     strategy:
       fail-fast: false
       # On a pull request, test the oldest and newest Python on macOS (3.11 and
@@ -224,7 +225,7 @@ jobs:
           uv pip install --no-deps dist/hotkernels-*-"$WHEEL_TAG"-"$WHEEL_TAG"-*.whl
           uv run --no-sync delivery check --jobs "$DELIVERY_JOBS"
           # NumPy's own test suite, both ways, against the same wheel.
-          uv run --no-sync delivery numpy-tests --jobs 2
+          uv run --no-sync delivery numpy-tests
 
   # The same checks against each Linux wheel.
   test-linux:

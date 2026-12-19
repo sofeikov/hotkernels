@@ -91,9 +91,9 @@ jobs:
     if: needs.scope.outputs.tests == 'true'
     runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
     env:
-      # Worker processes on macOS. Ten cores on the maintainer's Mac; a hosted
-      # macOS runner has three.
-      DELIVERY_JOBS: ${{ needs.runner.outputs.runner == 'hotkernels-mac' && '4' || '3' }}
+      # Worker processes on macOS. Six runners share the maintainer's Mac and
+      # its ten cores; a hosted macOS runner has three.
+      DELIVERY_JOBS: 3
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -114,9 +114,9 @@ jobs:
         run: uv run --group dev pytest -n "$DELIVERY_JOBS" tests/test_lazy_laws.py
       # Kernels whose reference C differs by architecture (interp_f64 against
       # NumPy's ARM64 FMA build; nanstd_*_f64 against bottleneck's ARM64 build).
-      # Run in three balanced lanes inside this job so we stay on one runner
-      # slot while cutting wall time roughly in half.
-      # Skipped on pull requests that touch none of them.
+      # Run in two balanced lanes inside this job so we stay on one runner
+      # slot and avoid overcommitting the 10-core Mac while roughly halving
+      # wall time. Skipped on pull requests that touch none of them.
       # `--unlocked` because CI checks what the pull request holds, a changed
       # reference included; the lock is for kernel runs.
       - name: judge check per-architecture kernels
@@ -135,12 +135,11 @@ jobs:
             done
             echo "$status" > "$log_dir/$name.status"
           }
-          run_lane interp interp_f64 > "$log_dir/interp.log" 2>&1 &
-          run_lane cols nanstd_cols_f64 > "$log_dir/cols.log" 2>&1 &
-          run_lane rows_all nanstd_rows_f64 nanstd_all_f64 > "$log_dir/rows_all.log" 2>&1 &
+          run_lane cols_all nanstd_cols_f64 nanstd_all_f64 > "$log_dir/cols_all.log" 2>&1 &
+          run_lane interp_rows interp_f64 nanstd_rows_f64 > "$log_dir/interp_rows.log" 2>&1 &
           wait
           failed=0
-          for lane in interp cols rows_all; do
+          for lane in cols_all interp_rows; do
             echo "=== lane: $lane ==="
             cat "$log_dir/$lane.log"
             if [ "$(cat "$log_dir/$lane.status")" != "0" ]; then
@@ -180,9 +179,9 @@ jobs:
     if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.package_tests == 'true')
     runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
     env:
-      # Worker processes of `delivery check`. Ten cores on the maintainer's Mac;
-      # a hosted macOS runner has three.
-      DELIVERY_JOBS: ${{ needs.runner.outputs.runner == 'hotkernels-mac' && '4' || '3' }}
+      # Worker processes of `delivery check`. Six runners share the
+      # maintainer's Mac and its ten cores; a hosted macOS runner has three.
+      DELIVERY_JOBS: 3
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -197,7 +196,7 @@ jobs:
       # NumPy's own test suite, with and without hotkernels installed; a test
       # whose outcome differs is run again before it fails the job. The two
       # runs are made at the same time. See docs/numpy-tests-ci-design.md.
-      - run: uv run --no-sync delivery numpy-tests --jobs 2
+      - run: uv run --no-sync delivery numpy-tests
 
   # The same check at both ends of the NumPy range hotkernels claims: exactly
   # the floor of `numpy` in hotkernels/pyproject.toml, and the newest release
@@ -216,7 +215,7 @@ jobs:
     env:
       VERSIONS: 'import sys, numpy; print(f"Python {sys.version.split()[0]}, NumPy {numpy.__version__}")'
       # As in the delivery job.
-      DELIVERY_JOBS: ${{ needs.runner.outputs.runner == 'hotkernels-mac' && '4' || '3' }}
+      DELIVERY_JOBS: 3
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -231,8 +230,7 @@ jobs:
       - name: delivery check on the oldest NumPy hotkernels claims
         run: |
           oldest=$(sed -nE 's/^ *"numpy>=([0-9.]+)",$/\1/p' hotkernels/pyproject.toml)
-          uv run --python 3.13 --with "numpy==$oldest" python -c "$VERSIONS"
-          uv run --python 3.13 --with "numpy==$oldest" delivery check --jobs "$DELIVERY_JOBS"
+          uv run --python 3.13 --with "numpy==$oldest" bash -c 'python -c "$VERSIONS" && delivery check --jobs "$DELIVERY_JOBS"'
       # Relocks NumPy to its newest release, on the newest Python the wheels
       # are built for, which a new NumPy supports first. Skipped when PyPI's
       # newest release matches uv.lock, since `delivery` already checks it.

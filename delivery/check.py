@@ -151,7 +151,8 @@ def _value_bytes(array: np.ndarray) -> bytes:
     contiguous = array if array.flags.c_contiguous else np.ascontiguousarray(array)
     if _IS_X87 and contiguous.dtype.type in _X87_DTYPES:
         # A complex long double is two long doubles, each padded the same way.
-        elements = contiguous.view(np.uint8).reshape(-1, _LONGDOUBLE_ITEMSIZE)
+        # ravel() promotes 0-d arrays to 1-d so changing itemsize via view() succeeds.
+        elements = contiguous.ravel().view(np.uint8).reshape(-1, _LONGDOUBLE_ITEMSIZE)
         return elements[:, :X87_VALUE_BYTES].tobytes()
     return contiguous.tobytes()
 
@@ -174,7 +175,8 @@ def _array_contents(array: np.ndarray) -> bytes | str:
         return repr(array.tolist())
     contiguous = array if array.flags.c_contiguous else np.ascontiguousarray(array)
     if _IS_X87 and contiguous.dtype.type in _X87_DTYPES:
-        data = contiguous.view(np.uint8).reshape(-1, _LONGDOUBLE_ITEMSIZE)[:, :X87_VALUE_BYTES].tobytes()
+        # ravel() promotes 0-d arrays to 1-d so changing itemsize via view() succeeds.
+        data = contiguous.ravel().view(np.uint8).reshape(-1, _LONGDOUBLE_ITEMSIZE)[:, :X87_VALUE_BYTES].tobytes()
         return data if len(data) <= _INLINE_BYTES else hashlib.blake2b(data, digest_size=DIGEST_BYTES).digest()
     if contiguous.nbytes <= _INLINE_BYTES:
         return contiguous.tobytes()

@@ -635,7 +635,7 @@ def apps_report(
 @app.command(name="numpy-tests")
 def numpy_tests(
     select: Optional[str] = typer.Option(None, help="A pytest -k expression, to run part of the suite."),
-    jobs: int = typer.Option(max(1, (os.cpu_count() or 2) // 2), min=1,
+    jobs: int = typer.Option(1, min=1,
                              help="pytest-xdist workers per suite run (two runs execute concurrently)."),
 ) -> None:
     """Run NumPy's own tests with and without hotkernels and compare every outcome.
