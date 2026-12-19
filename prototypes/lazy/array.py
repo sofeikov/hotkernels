@@ -42,7 +42,7 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 50
+CORE_VERSION = 51
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -1632,11 +1632,14 @@ def _defer_write(target: "LazyArray", name: str, perform: Callable[..., Any], op
     if len(graph.NOT_COMPUTED) >= graph.PENDING_LIMIT:
         evaluate.compute_pending(Trigger(graph.LIMIT, "the limit of pending nodes"))
     held = cell.node
-    cell.node = graph.deferred(run, name, (held,) + _snapshot_bare(read), {}, held.shape, held.dtype, rules.WRITE,
-                               strict, None, held.spec, frame)
-    # Drop `held` and flush strictly AFTER `cell.node` releases the old node so
-    # `_old_contents` sees no extra reference and writes in place without copying.
+    node = graph.deferred(run, name, (held,) + _snapshot_bare(read), {}, held.shape, held.dtype, rules.WRITE,
+                          strict, None, held.spec, frame)
+    cell.node = node
+    # Drop `held` before notifying so `evaluate.reusable()` sees exact refcounts on the old contents.
     held = None
+    graph.notify_deferred(node)
+    # Drop `node` before the watermark check so only `cell.node` holds it.
+    node = None
     wm = graph.MEMORY_WATERMARK
     if wm > 0 and (graph._approx_leaf_bytes + graph._approx_boundary_bytes) >= max(wm, graph._audit_cooldown_bytes):
         graph.maybe_flush_watermark(is_write=True, is_boundary=True)
