@@ -238,6 +238,11 @@ extract_lazy_array_c(PyObject *arg, const InputSpec *in, int require_mutable)
             PyErr_Clear();
             return NULL;
         }
+        /* Mirror `mutable_concrete_leaf`: reject if a direct ndarray view shares `node.value`. */
+        if (require_mutable && Py_REFCNT(val) != 2) {
+            Py_DECREF(val);
+            return NULL;
+        }
         if (PyArray_CheckExact(val) && (!require_mutable || PyArray_ISWRITEABLE((PyArrayObject *)val))) {
             return val;
         }
@@ -552,6 +557,29 @@ tape_check_guards_inner(Tape *t, struct _PyInterpreterFrame *frame, PyObject *f_
             }
             break;
         }
+        case IN_DYN_INT: {
+            int64_t val = 0;
+            int64_t tagged = 0;
+            if (frame_local_get_tagged_int(frame, in->arg_idx, &tagged)) {
+                val = tagged;
+            } else {
+                PyObject *v = frame_local_get(frame, in->arg_idx);
+                if (v == NULL || !PyLong_CheckExact(v)) {
+                    return 0;
+                }
+                int overflow = 0;
+                long long iv = PyLong_AsLongLongAndOverflow(v, &overflow);
+                if (overflow) {
+                    return 0;
+                }
+                val = (int64_t)iv;
+            }
+            if (val < in->expected_int) {
+                return 0;
+            }
+            t->dyn_ints[in->dyn_offset] = (npy_intp)val;
+            break;
+        }
         case IN_SCALAR_INT: {
             int64_t tagged = 0;
             if (frame_local_get_tagged_int(frame, in->arg_idx, &tagged)) {
@@ -760,7 +788,7 @@ build_return_node(Tape *t, int idx)
                     break;
                 }
             }
-        } else if (base_spec->kind == BUF_OUTPUT) {
+        } else if (base_spec->kind == BUF_OUTPUT || base_spec->kind == BUF_LARGE_SCRATCH) {
             base_obj = (PyObject *)t->out_arrs[r->base_slot];
         }
         if (base_obj == NULL) {
@@ -926,7 +954,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         b->orig_ptr = NULL;
         if (b->kind == BUF_SCRATCH) {
             t->live_ptrs[i] = b->scratch_ptr;
-        } else if (b->kind == BUF_OUTPUT) {
+        } else if (b->kind == BUF_OUTPUT || b->kind == BUF_LARGE_SCRATCH) {
             PyArrayObject *arr = (PyArrayObject *)PyArray_SimpleNew(b->ndim, b->dims, b->typenum);
             if (arr == NULL) {
                 tape_discard_outputs(t);
@@ -987,7 +1015,8 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         }
         case OP_LOOP_BEGIN: {
             dyn[op->dyn_idx] = op->m;
-            if (op->n <= 0) {
+            npy_intp trip = (op->count_dyn_idx >= 0) ? dyn[op->count_dyn_idx] : op->n;
+            if (trip <= 0) {
                 pc = (int)op->k + 1;
                 continue;
             }
@@ -997,7 +1026,8 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         }
         case OP_LOOP_END: {
             npy_intp cur = dyn[op->dyn_idx];
-            if (cur - op->m + 1 < op->n) {
+            npy_intp trip = (op->count_dyn_idx >= 0) ? dyn[op->count_dyn_idx] : op->n;
+            if (cur - op->m + 1 < trip) {
                 dyn[op->dyn_idx] = cur + 1;
                 if (!refresh_views(t)) goto runtime_fallback;
                 pc = (int)op->k + 1;
@@ -1005,6 +1035,24 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             }
             pc += 1;
             continue;
+        }
+        case OP_ROTATE: {
+            const RotateSpec *rs = &t->rotates[op->rotate_idx];
+            void *old_ptrs[MAX_ROTATE_BUFS];
+            PyArrayObject *old_arrs[MAX_ROTATE_BUFS];
+            for (int r = 0; r < rs->count; r++) {
+                int fb = rs->from_bufs[r];
+                old_ptrs[r] = ptrs[fb];
+                old_arrs[r] = t->out_arrs[fb];
+            }
+            for (int r = 0; r < rs->count; r++) {
+                int tb = rs->to_bufs[r];
+                ptrs[tb] = old_ptrs[r];
+                t->out_arrs[tb] = old_arrs[r];
+                t->bufs[tb].base_ptr = old_ptrs[r];
+            }
+            if (!refresh_views(t)) goto runtime_fallback;
+            break;
         }
         case OP_GET_ELEM: {
             const BufSpec *sb = &t->bufs[op->in_bufs[0]];

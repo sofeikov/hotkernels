@@ -636,6 +636,12 @@ class _LoopFrame:
     peel_scalar_map: dict[int, int] = field(default_factory=dict)
     # Parent validation's `scalar_alias` saved before entering a nested peeled prologue.
     saved_scalar_alias: dict[int, int] = field(default_factory=dict)
+    # Dynamic input slot holding the loop trip count, or -1 for static count.
+    count_dyn_idx: int = -1
+    # Detected cyclic buffer rotation: local name -> (canonical_slot, next_slot).
+    rotations: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Loop-local rebound array locals overwritten each iteration: local name -> body buf_id.
+    loop_local_rebound: dict[str, int] = field(default_factory=dict)
 
 
 
@@ -712,6 +718,7 @@ OP_SPECS: dict[int, OpSpec] = (
         _replay.OP_FUSED_PROGRAM: OpSpec(
             "OP_FUSED_PROGRAM", reads_in_bufs=True, writes_out_buf=True,
         ),
+        _replay.OP_ROTATE: OpSpec("OP_ROTATE", no_buf_write=True),
     }
     if _replay is not None
     else {}
@@ -764,6 +771,10 @@ def _op_reads_writes(op: dict[str, Any]) -> tuple[list[int], int | None]:
                 if isinstance(bid, int) and bid >= 0:
                     reads.append(bid)
         return reads, None
+    if oc == _replay.OP_ROTATE:
+        reads.extend(b for b in op.get("from_bufs", ()) if isinstance(b, int) and b >= 0)
+        reads.extend(b for b in op.get("to_bufs", ()) if isinstance(b, int) and b >= 0)
+        return reads, None
     spec = OP_SPECS.get(oc)
     if spec is None:
         return reads, op.get("out")
@@ -801,6 +812,8 @@ def _op_writes(op: dict[str, Any]) -> list[int]:
                 if isinstance(bid, int) and bid >= 0:
                     writes.append(bid)
         return writes
+    if op["opcode"] == _replay.OP_ROTATE:
+        return [b for b in op.get("to_bufs", ()) if isinstance(b, int) and b >= 0]
     _reads, written = _op_reads_writes(op)
     return [written] if written is not None else []
 
@@ -822,8 +835,10 @@ def _finalize_loop_ops(ops: list[dict[str, Any]]) -> None:
         role = op.get("_loop_role")
         if role == "begin":
             op["k"] = pairs[op["loop_id"]]["end"]
+            op.setdefault("count_dyn_idx", -1)
         elif role == "end":
             op["k"] = pairs[op["loop_id"]]["begin"]
+            op.setdefault("count_dyn_idx", -1)
         for key in [k for k in op if isinstance(k, str) and k.startswith("_")]:
             op.pop(key, None)
 

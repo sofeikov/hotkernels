@@ -640,6 +640,12 @@ The tracer aborts to plain NumPy (preserving exact results, dtypes, warnings, an
 - **ARM64:** disabled `38.72 ns`, enabled `62.80 ns` (`+24.08 ns`).
 - **x86-64 (`taskset -c 0`):** disabled `23.67 ns`, enabled `40.13 ns` (`+16.46 ns`).
 
+### What changed in the building (replay VM unification)
+
+1. **Canonical IR opcodes and `OP_SPECS`:** The replay VM collapsed redundant opcode variants into 28 canonical IR opcodes (`TapeOp.fast_kind` selects the specialized C kernel once at parse time in `_replay_parse.c`), driven by `OpSpec` metadata in `replay_ir.py`.
+2. **Direct `fuse.py` DAG planning:** `replay_opt.py` replaced hardcoded elementwise pair peepholes with `fuse.plan_for_outer`, compiling multi-op and strided float64 DAGs into `OP_FUSED_PROGRAM` executed directly in C via `_fused.exec_compiled_ptr()`. `OP_FUSED_PROGRAM` translates `_fused.c` `FE_*` flags to normalized `FP_*` flags so watched exceptions roll back cleanly on ARM64 and x86-64.
+3. **Single loop execution engine:** The VM now handles dynamic trip counts (`IN_DYN_INT`), cyclic buffer rotations (`OP_ROTATE`), loop-local array rebinding, and per-call oversized/rotated scratch (`BUF_LARGE_SCRATCH`), replacing the separate `outer_loop.py` tracer and `_fused.compile_loop`/`run_loop` runner.
+
 ## Recommendation and next steps
 
 The prototype demonstrates that zero-friction PEP 523 function-entry tape replay is **both feasible and high-impact**: **1.38x–1.39x** over eager `hotkernels.install()` (**1.60x–2.06x** over plain NumPy) on Apple M1 Pro (CPython 3.12), and **1.30x–1.35x** over `install()` (**1.49x–1.60x** over NumPy) on Linux x86-64 (CPython 3.13), on both `perceptron` and `char_rnn`, 100% bit-exact. The frame-access code is isolated behind the per-version shim in section 2, which covers CPython 3.12, 3.13 and 3.14 GIL builds.

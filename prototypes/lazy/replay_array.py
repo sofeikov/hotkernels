@@ -3591,6 +3591,28 @@ class TracedArray:
         return _dispatch_traced_np_func(self._tracer, func, args, kwargs)
 
 
+def _mark_count_ints(obj: Any) -> None:
+    """Recursively mark any `_CountInt` used outside `range(...)` as value-guarded.
+
+    Args:
+        obj: Value, tuple, list, dict, or slice passed into a NumPy op.
+    """
+    from .replay_tracer import _CountInt
+
+    if isinstance(obj, _CountInt):
+        obj._used_outside_range = True
+    elif isinstance(obj, (tuple, list)):
+        for item in obj:
+            _mark_count_ints(item)
+    elif isinstance(obj, dict):
+        for val in obj.values():
+            _mark_count_ints(val)
+    elif isinstance(obj, slice):
+        _mark_count_ints(obj.start)
+        _mark_count_ints(obj.stop)
+        _mark_count_ints(obj.step)
+
+
 def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: dict) -> Any:
     """Handle high-level NumPy functions during dual execution.
 
@@ -3607,6 +3629,33 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         plain_args = tuple(_unwrap_plain(a) for a in args)
         plain_kwargs = {k: _unwrap_plain(v) for k, v in kwargs.items()}
         return func(*plain_args, **plain_kwargs)
+    _mark_count_ints(args)
+    if kwargs:
+        kwargs = dict(kwargs)
+        _mark_count_ints(kwargs)
+    if func is np.array:
+        dtype = kwargs.pop("dtype", None)
+        copy = kwargs.pop("copy", True)
+        if kwargs or len(args) != 1 or not isinstance(args[0], TracedArray):
+            raise _TraceAbort("unsupported np.array arguments")
+        src = args[0]
+        if copy is False:
+            if dtype is None or np.dtype(dtype) == src._val.dtype:
+                return src
+            return src.astype(dtype, copy=False)
+        if dtype is None or np.dtype(dtype) == src._val.dtype:
+            return src._copy_contiguous()
+        return src.astype(dtype, copy=True)
+
+    if func is np.asarray:
+        dtype = kwargs.pop("dtype", None)
+        if kwargs or len(args) != 1 or not isinstance(args[0], TracedArray):
+            raise _TraceAbort("unsupported np.asarray arguments")
+        src = args[0]
+        if dtype is None or np.dtype(dtype) == src._val.dtype:
+            return src
+        return src.astype(dtype, copy=False)
+
     if func is np.dot:
         if kwargs or len(args) != 2 or not isinstance(args[0], TracedArray):
             raise _TraceAbort("unsupported np.dot signature")
@@ -4093,7 +4142,7 @@ class _TracedNumPy:
         if isinstance(attr, type) and issubclass(attr, np.generic):
             return attr
         if attr in (np.dot, np.sum, np.mean, np.max, np.amax, np.min, np.amin, np.var,
-                    np.argmin, np.argmax, np.copy, np.zeros, np.zeros_like, np.empty, np.empty_like,
+                    np.argmin, np.argmax, np.array, np.asarray, np.copy, np.zeros, np.zeros_like, np.empty, np.empty_like,
                     np.ones, np.ones_like, np.full, np.full_like, np.arange, np.clip, np.tri,
                     np.where, np.take, np.real, np.imag, np.ndindex):
             tracer = self._tracer

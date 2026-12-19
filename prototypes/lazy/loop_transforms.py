@@ -1268,8 +1268,10 @@ def lower_loops(ops: list[dict[str, Any]], bufs: list[Any],
         if count < 2 or [int(s) for s in cls.scope_slots] != [target_slot]:
             continue
         body = ops[bpos + 1:epos]
+        rotate_code = int(getattr(replay._replay, "OP_ROTATE", -1))
         if any(int(op.get("opcode", -1)) in (int(replay._replay.OP_LOOP_BEGIN),
-                                             int(replay._replay.OP_LOOP_END))
+                                             int(replay._replay.OP_LOOP_END),
+                                             rotate_code)
                for op in body):
             continue
         result: tuple[list[dict[str, Any]], int] | list[dict[str, Any]] | None = None

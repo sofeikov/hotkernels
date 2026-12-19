@@ -3423,8 +3423,8 @@ def concrete_leaf(obj: Any) -> np.ndarray | None:
 def mutable_concrete_leaf(obj: Any) -> np.ndarray | None:
     """Return the concrete ``ndarray`` behind ``obj`` only when in-place mutation is safe.
 
-    Enforces the single leaf-ownership contract shared by ``replay.py``,
-    ``outer_loop.py``, and ``_replay_exec.c``: no views, no active
+    Enforces the single leaf-ownership contract shared by ``replay.py`` and
+    ``_replay_exec.c``: no views, no active
     ``graph.observer``, non-strict, writable buffer, no doubted/live-doubtful
     aliasing, and exclusive ownership of any backing ``_Cell`` and leaf ``Node``.
 
@@ -3446,8 +3446,10 @@ def mutable_concrete_leaf(obj: Any) -> np.ndarray | None:
         node = held.node
         if node.exposed:
             return None
-        # Unshared check: `held` / `node` has no extra references beyond its single owner slot.
-        if sys.getrefcount(held) != _UNSHARED_SLOT_RC or sys.getrefcount(node) != _UNSHARED_SLOT_RC:
+        # Unshared check: `held`, `node`, and `node.value` have no extra references beyond their single owner slot.
+        if (sys.getrefcount(held) != _UNSHARED_SLOT_RC
+                or sys.getrefcount(node) != _UNSHARED_SLOT_RC
+                or sys.getrefcount(concrete) != _UNSHARED_SLOT_RC):
             return None
         return concrete
     if type(held) is np.ndarray:

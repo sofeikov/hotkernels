@@ -1484,7 +1484,7 @@ Existing narrower issues remain relevant: #536 (loop support in the tape VM), #5
 2. **Transaction cost:** whole-root 64-byte-aligned shadow buffers in `#543` (`commit_inputs` on trace, shadow alloc/copy/commit in `tape_execute`) gave exact NumPy mutation and FP-flag rollback semantics with net speedups on `loops.py`; touched-range checkpoints were not needed.
 3. **Loop-classification scope:** Phases 1–5 cover single and nested counted scalar/row/stencil loops in the replay VM, leaving explicit outer-loop nodes inside `fuse.py` open in `#547`.
 4. **Reduction bit-exactness:** dependent reductions compile to `OP_FUSED_SCALAR_LOOP` executing in strict left-to-right Python source order with `-ffp-contract=off`, preserving NaNs, signed zeros, and NumPy rounding bits.
-5. **Convergence boundary:** Phase 6 combines read-only concrete lazy-leaf hand-off (`IN_LAZY_ARRAY`, `#535`), C-level `CompiledProgram` plan/layout caching in `_fused.c` + `fuse.py` (replacing the reverted Python blueprint cache), and explicit `OuterLoopNode` capture/execution in `outer_loop.py` + `_fused.run_loop` (`#547`).
+5. **Convergence boundary:** Phase 6 initially added a separate `outer_loop.py` tracer and `_fused.compile_loop`/`run_loop` runner (`#547`). Those were later unified into the single PEP 523 `_replay` VM using `OP_FUSED_PROGRAM` (calling `_fused.c`'s `exec_program_raw` via a C capsule), `OP_ROTATE`, `IN_DYN_INT`, `BUF_LARGE_SCRATCH`, and loop-local array rebinding in `replay_tracer.py`. `outer_loop.py` and `_fused.compile_loop`/`run_loop` were deleted.
 6. **Speculation:** LRPD-style runtime independence speculation and data-dependent intra-loop branches remain deferred; non-affine or branching loops fall back silently.
 
 ## References
