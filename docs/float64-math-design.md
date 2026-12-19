@@ -103,6 +103,7 @@ When `inexact=False`, none of these hooks are applied. All probes in `hooks.py` 
 - **`log_inexact_f64` and `log1p_inexact_f64` rounding:** `s = m + 1.0` rounded off the low bit of `m` (up to `1.34 ULP` at `m = 1.2696`). Replacing it with exact `FastTwoSum(2.0, f)` and folding `-u * s_lo` into `u_lo` lowered max error to `<= 1.0001 ULP`.
 - **Platform `libm` tolerances:** raised `tan_inexact_f64` to `ALLOWED_ULP = 4` / `TAN_INEXACT_ULP = 4` (macOS ARM64 `libm` error up to `2.49 ULP`) and `tanh_inexact_f64` to `ALLOWED_ULP = 3` / `TANH_INEXACT_ULP = 2` (glibc error up to `1.97 ULP`, Linux NumPy up to `1.13 ULP`).
 - **`hypot_inexact_f64` overflow-boundary rounding:** at `x = 2.285271003868904e+300, y = DBL_MAX`, exact `hypot` is `DBL_MAX + 0.728 ULP` and overflows to `+inf`. A 1-step refined scalar `sqrt` now rounds to `+inf`, matching Linux `np.hypot` and macOS `math.hypot`. Because macOS ARM64 `np.hypot` returns `DBL_MAX`, `judge/worker.py` and `delivery/check.py` treat same-sign `±max` and `±inf` as 1 ULP apart in tolerance mode (`scale is None`, tested by `judge/selftest.py`).
+- **AVX-512 SVML subnormal `FE_UNDERFLOW`:** on Linux AVX-512 runners, NumPy's SVML loops do not raise `FE_UNDERFLOW` on subnormal `np.log1p` and `np.tan` inputs, while glibc and macOS `libm` do. `delivery/cases.py` omits subnormal errstate cases for `LOG1P` and `TAN` (matching the existing `EXP` float32 precedent) so the kernels keep matching glibc and macOS `libm`.
 
 ## Native verification and measurements
 

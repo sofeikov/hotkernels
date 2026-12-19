@@ -11823,7 +11823,9 @@ UNARY_INEXACT_TAKEN_LAYOUTS = ("contiguous", "unaligned", "strided", "reversed",
 # Large sizes checked for each unary inexact kernel.
 UNARY_INEXACT_LARGE_SIZES = (4096, 16384)
 # Edge values per operation for float64 errstate checks where IEEE-754, glibc,
-# and Apple libm agree on reported floating-point flags.
+# Apple libm, and AVX-512 SVML agree on reported floating-point flags (omits
+# subnormal inputs for log1p and tan, where glibc and Apple libm raise
+# FE_UNDERFLOW while AVX-512 SVML does not).
 UNARY_INEXACT_ERRSTATE_VALUES: dict[str, tuple[tuple[str, tuple[float, ...]], ...]] = {
     COS: (
         ("ordinary+huge", (0.0, -0.0, 0.5, -1.5, np.pi / 2.0, float(2**20), -1e50, 1e200, float("nan"))),
@@ -11850,7 +11852,6 @@ UNARY_INEXACT_ERRSTATE_VALUES: dict[str, tuple[tuple[str, tuple[float, ...]], ..
     ),
     LOG1P: (
         ("ordinary+huge", (0.0, -0.0, 1e-15, -1e-15, 0.25, -0.25, 2.0**53, 1e100, float("inf"), float("nan"))),
-        ("subnormal", (5e-324, -5e-324, 0.0, 1.0)),
         ("minus-one", (-1.0, 0.0, 1.0)),
         ("below-minus-one", (-2.0, float("-inf"), 0.0)),
     ),
@@ -11862,7 +11863,6 @@ UNARY_INEXACT_ERRSTATE_VALUES: dict[str, tuple[tuple[str, tuple[float, ...]], ..
     TAN: (
         ("ordinary+huge", (0.0, -0.0, 0.5, -1.5, np.pi / 4.0, np.pi / 2.0, float(2**20), -1e50, 1e200, float("nan"))),
         ("infinities", (float("inf"), float("-inf"), 0.0, 1.0)),
-        ("subnormal", (5e-324, -5e-324, 0.0, 1.0)),
     ),
 }
 # Edge values per operation for float32 errstate checks where macOS ARM64 and
