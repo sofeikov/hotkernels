@@ -210,10 +210,13 @@ jobs:
 
   # NumPy's own test suite on ARM64 macOS, with and without hotkernels; a test
   # whose outcome differs is run again before it fails the job. The two runs
-  # are made at the same time. See docs/numpy-tests-ci-design.md.
+  # are made at the same time. Waits for `judge` so the initial macOS burst
+  # stays at six jobs on the six-runner Mac (keeping `judge` and release.yml's
+  # `build` out of the queue) while still running in parallel with `delivery`
+  # and finishing before it. See docs/numpy-tests-ci-design.md.
   numpy-tests:
-    needs: [runner, scope]
-    if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.package_tests == 'true')
+    needs: [runner, scope, judge]
+    if: always() && needs.runner.result == 'success' && needs.scope.result == 'success' && needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.package_tests == 'true')
     runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
     steps:
       - uses: actions/checkout@v4
