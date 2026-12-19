@@ -276,18 +276,36 @@ DEFINE_SHORT_SUM_ROWS(short_sum_rows_f32, float)
 // out=ret, casting='unsafe')` promotes (float32, intp) to float64, divides in
 // float64, and rounds back to float32. Always dividing in double and casting
 // to CTYPE matches NumPy even when denom > 2^24.
+// Exact bit-for-bit division by `mid` (or `mid - ddof`):
+// For float64, `double(x) / double(d)`.
+// For float32 with d <= 2^24 (exact in float32), `float(x) / float(d)` matches
+// `float(double(x) / double(d))` bit for bit for all normal quotients (no
+// double rounding is possible when the denominator is an exact float32 int).
+// For d > 2^24, NumPy promotes (float32, intp) to float64 and divides there.
+#define FLOAT_EXACT_INT_LIMIT ((size_t)1 << 24)
+
 // Specialized short-row mean loop for inner == 1 and 1 <= mid <= 7.
+// Runs the row sums first (so clang vectorizes them like `short_sum_rows`),
+// then divides in a clean branchless loop (vectorized `vdivps`/`vdivpd`).
 #define SHORT_MEAN_ROWS_FIXED(CTYPE, W, MIN_NORMAL)                                        \
-    for (size_t r = 0; r < outer; r++) {                                                   \
-        const CTYPE *row = x + r * (W);                                                    \
-        CTYPE s = (CTYPE)(-0.0);                                                           \
-        for (size_t j = 0; j < (W); j++) s += row[j];                                      \
-        CTYPE total = (CTYPE)0.0 + s;                                                      \
-        CTYPE m = (CTYPE)((double)total / inv_n);                                          \
-        bad |= !isfinite(total) ||                                                         \
-               (total != (CTYPE)0.0 && (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL));   \
-        out[r] = m;                                                                        \
-    }
+    do {                                                                                   \
+        for (size_t r = 0; r < outer; r++) {                                               \
+            const CTYPE *row = x + r * (W);                                                \
+            CTYPE s = (CTYPE)(-0.0);                                                       \
+            for (size_t j = 0; j < (W); j++) s += row[j];                                  \
+            CTYPE total = (CTYPE)0.0 + s;                                                  \
+            out[r] = total;                                                                \
+            bad |= !isfinite(total);                                                       \
+        }                                                                                  \
+        if (bad) return true;                                                              \
+        const CTYPE div_c = (CTYPE)mid;                                                    \
+        for (size_t r = 0; r < outer; r++) {                                               \
+            const CTYPE total = out[r];                                                    \
+            const CTYPE m = total / div_c;                                                 \
+            bad |= (total != (CTYPE)0.0 && (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL)); \
+            out[r] = m;                                                                    \
+        }                                                                                  \
+    } while (0)
 
 #define DEFINE_REDUCE_INNER1(NAME, CTYPE, MIN_NORMAL, SHORT_SUM, FIXED_SUM, SUM_KERNEL, PAIR_SQ, SQRT_FN) \
     static HK_TARGET_KERNEL_LEVEL bool NAME(const CTYPE * __restrict x, size_t outer, size_t mid, \
@@ -305,34 +323,50 @@ DEFINE_SHORT_SUM_ROWS(short_sum_rows_f32, float)
                 if (SUM_KERNEL(x + o * mid, &total, mid) == HK_KERNEL_DECLINED) return true; \
                 out[o] = total;                                                            \
             }                                                                              \
+            hk_clear_reported_float_flags();                                               \
             return false;                                                                  \
         }                                                                                  \
         if (kind == HK_RED_MEAN) {                                                         \
-            const double inv_n = (double)mid;                                              \
             if (mid <= SUM_ROWS_MAX_COLS) {                                                \
                 bool bad = false;                                                          \
                 switch (mid) {                                                             \
-                    case 1: SHORT_MEAN_ROWS_FIXED(CTYPE, 1, MIN_NORMAL) break;             \
-                    case 2: SHORT_MEAN_ROWS_FIXED(CTYPE, 2, MIN_NORMAL) break;             \
-                    case 3: SHORT_MEAN_ROWS_FIXED(CTYPE, 3, MIN_NORMAL) break;             \
-                    case 4: SHORT_MEAN_ROWS_FIXED(CTYPE, 4, MIN_NORMAL) break;             \
-                    case 5: SHORT_MEAN_ROWS_FIXED(CTYPE, 5, MIN_NORMAL) break;             \
-                    case 6: SHORT_MEAN_ROWS_FIXED(CTYPE, 6, MIN_NORMAL) break;             \
-                    default: SHORT_MEAN_ROWS_FIXED(CTYPE, 7, MIN_NORMAL) break;            \
+                    case 1: SHORT_MEAN_ROWS_FIXED(CTYPE, 1, MIN_NORMAL); break;            \
+                    case 2: SHORT_MEAN_ROWS_FIXED(CTYPE, 2, MIN_NORMAL); break;            \
+                    case 3: SHORT_MEAN_ROWS_FIXED(CTYPE, 3, MIN_NORMAL); break;            \
+                    case 4: SHORT_MEAN_ROWS_FIXED(CTYPE, 4, MIN_NORMAL); break;            \
+                    case 5: SHORT_MEAN_ROWS_FIXED(CTYPE, 5, MIN_NORMAL); break;            \
+                    case 6: SHORT_MEAN_ROWS_FIXED(CTYPE, 6, MIN_NORMAL); break;            \
+                    default: SHORT_MEAN_ROWS_FIXED(CTYPE, 7, MIN_NORMAL); break;           \
                 }                                                                          \
                 return bad;                                                                \
             }                                                                              \
+            const bool exact_c = (sizeof(CTYPE) == 8 || mid <= FLOAT_EXACT_INT_LIMIT);     \
+            const double inv_n = (double)mid;                                              \
+            const CTYPE div_c = (CTYPE)mid;                                                \
             for (size_t o = 0; o < outer; o++) {                                           \
                 const CTYPE *row = x + o * mid;                                            \
                 CTYPE total;                                                               \
                 if (SUM_KERNEL(row, &total, mid) == HK_KERNEL_DECLINED) return true;       \
-                CTYPE m = (CTYPE)((double)total / inv_n);                                  \
-                if (total != (CTYPE)0.0 && (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL)) { \
-                    return true;                                                           \
-                }                                                                          \
-                out[o] = m;                                                                \
+                out[o] = total;                                                            \
             }                                                                              \
-            return false;                                                                  \
+            hk_clear_reported_float_flags();                                               \
+            bool bad = false;                                                              \
+            if (exact_c) {                                                                 \
+                for (size_t o = 0; o < outer; o++) {                                       \
+                    const CTYPE total = out[o];                                            \
+                    const CTYPE m = total / div_c;                                         \
+                    bad |= (total != (CTYPE)0.0 && (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL)); \
+                    out[o] = m;                                                            \
+                }                                                                          \
+            } else {                                                                       \
+                for (size_t o = 0; o < outer; o++) {                                       \
+                    const CTYPE total = out[o];                                            \
+                    const CTYPE m = (CTYPE)((double)total / inv_n);                        \
+                    bad |= (total != (CTYPE)0.0 && (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL)); \
+                    out[o] = m;                                                            \
+                }                                                                          \
+            }                                                                              \
+            return bad;                                                                    \
         }                                                                                  \
         const double mean_div = (double)mid;                                               \
         const double var_div = (double)denom;                                              \
@@ -345,6 +379,7 @@ DEFINE_SHORT_SUM_ROWS(short_sum_rows_f32, float)
                 if (!isfinite(total)) return true;                                         \
             } else {                                                                       \
                 if (SUM_KERNEL(row, &total, mid) == HK_KERNEL_DECLINED) return true;       \
+                hk_clear_reported_float_flags();                                           \
             }                                                                              \
             CTYPE m = (CTYPE)((double)total / mean_div);                                   \
             if (total != (CTYPE)0.0 && (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL)) {  \
@@ -380,96 +415,133 @@ DEFINE_REDUCE_INNER1(reduce_inner1_f32, float, FLT_MIN, short_sum_rows_f32, row_
         const bool is_sum = (kind == HK_RED_SUM);                                          \
         const bool is_mean = (kind == HK_RED_MEAN);                                        \
         const bool do_sqrt = (kind == HK_RED_STD);                                         \
-        const double mean_div = (double)mid;                                               \
-        const double var_div = (double)denom;                                              \
-        CTYPE mean_buf[TILE];                                                              \
-        bool bad = false;                                                                  \
-        for (size_t o = 0; o < outer; o++) {                                               \
-            const CTYPE *slab = x + o * mid * inner;                                       \
-            CTYPE *out_slab = out + o * inner;                                             \
-            for (size_t c0 = 0; c0 < inner; c0 += (TILE)) {                                \
-                const size_t w = (inner - c0 < (TILE)) ? (inner - c0) : (TILE);            \
-                CTYPE * __restrict o_tile = out_slab + c0;                                 \
-                if (is_sum || is_mean) {                                                   \
-                    for (size_t k = 0; k < w; k++) o_tile[k] = (CTYPE)0.0;                 \
-                    size_t r = 0;                                                          \
-                    for (; r + 4 <= mid; r += 4) {                                         \
-                        const CTYPE * __restrict row0 = slab + r * inner + c0;             \
-                        const CTYPE * __restrict row1 = row0 + inner;                      \
-                        const CTYPE * __restrict row2 = row1 + inner;                      \
-                        const CTYPE * __restrict row3 = row2 + inner;                      \
-                        for (size_t k = 0; k < w; k++) {                                   \
+        const bool exact_mean_c = (sizeof(CTYPE) == 8 || mid <= FLOAT_EXACT_INT_LIMIT);        \
+        const bool exact_var_c = (sizeof(CTYPE) == 8 || denom <= FLOAT_EXACT_INT_LIMIT);       \
+        const double mean_div = (double)mid;                                                   \
+        const double var_div = (double)denom;                                                  \
+        const CTYPE mean_div_c = (CTYPE)mid;                                                   \
+        const CTYPE var_div_c = (CTYPE)denom;                                                  \
+        CTYPE mean_buf[TILE];                                                                  \
+        bool bad = false;                                                                      \
+        for (size_t o = 0; o < outer; o++) {                                                   \
+            const CTYPE *slab = x + o * mid * inner;                                           \
+            CTYPE *out_slab = out + o * inner;                                                 \
+            for (size_t c0 = 0; c0 < inner; c0 += (TILE)) {                                    \
+                const size_t w = (inner - c0 < (TILE)) ? (inner - c0) : (TILE);                \
+                CTYPE * __restrict o_tile = out_slab + c0;                                     \
+                if (is_sum || is_mean) {                                                       \
+                    for (size_t k = 0; k < w; k++) o_tile[k] = (CTYPE)0.0;                     \
+                    size_t r = 0;                                                              \
+                    for (; r + 4 <= mid; r += 4) {                                             \
+                        const CTYPE * __restrict row0 = slab + r * inner + c0;                 \
+                        const CTYPE * __restrict row1 = row0 + inner;                          \
+                        const CTYPE * __restrict row2 = row1 + inner;                          \
+                        const CTYPE * __restrict row3 = row2 + inner;                          \
+                        for (size_t k = 0; k < w; k++) {                                       \
                             o_tile[k] = (((o_tile[k] + row0[k]) + row1[k]) + row2[k]) + row3[k]; \
-                        }                                                                  \
-                    }                                                                      \
-                    for (; r < mid; r++) {                                                 \
-                        const CTYPE * __restrict row = slab + r * inner + c0;              \
-                        for (size_t k = 0; k < w; k++) o_tile[k] += row[k];                \
-                    }                                                                      \
-                    for (size_t k = 0; k < w; k++) {                                       \
-                        const CTYPE total = o_tile[k];                                     \
-                        bad |= !isfinite(total);                                           \
-                        if (is_mean) {                                                     \
-                            const CTYPE m = (CTYPE)((double)total / mean_div);             \
-                            bad |= (total != (CTYPE)0.0 &&                                 \
-                                    (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL));      \
-                            o_tile[k] = m;                                                 \
-                        }                                                                  \
-                    }                                                                      \
-                } else {                                                                   \
-                    for (size_t k = 0; k < w; k++) mean_buf[k] = (CTYPE)0.0;               \
-                    size_t r = 0;                                                          \
-                    for (; r + 4 <= mid; r += 4) {                                         \
-                        const CTYPE * __restrict row0 = slab + r * inner + c0;             \
-                        const CTYPE * __restrict row1 = row0 + inner;                      \
-                        const CTYPE * __restrict row2 = row1 + inner;                      \
-                        const CTYPE * __restrict row3 = row2 + inner;                      \
-                        for (size_t k = 0; k < w; k++) {                                   \
+                        }                                                                      \
+                    }                                                                          \
+                    for (; r < mid; r++) {                                                     \
+                        const CTYPE * __restrict row = slab + r * inner + c0;                  \
+                        for (size_t k = 0; k < w; k++) o_tile[k] += row[k];                    \
+                    }                                                                          \
+                    for (size_t k = 0; k < w; k++) bad |= !isfinite(o_tile[k]);                \
+                    if (bad) return true;                                                      \
+                    if (is_mean) {                                                             \
+                        if (exact_mean_c) {                                                    \
+                            for (size_t k = 0; k < w; k++) {                                   \
+                                const CTYPE total = o_tile[k];                                 \
+                                const CTYPE m = total / mean_div_c;                            \
+                                bad |= (total != (CTYPE)0.0 &&                                 \
+                                        (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL));      \
+                                o_tile[k] = m;                                                 \
+                            }                                                                  \
+                        } else {                                                               \
+                            for (size_t k = 0; k < w; k++) {                                   \
+                                const CTYPE total = o_tile[k];                                 \
+                                const CTYPE m = (CTYPE)((double)total / mean_div);             \
+                                bad |= (total != (CTYPE)0.0 &&                                 \
+                                        (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL));      \
+                                o_tile[k] = m;                                                 \
+                            }                                                                  \
+                        }                                                                      \
+                    }                                                                          \
+                } else {                                                                       \
+                    for (size_t k = 0; k < w; k++) mean_buf[k] = (CTYPE)0.0;                   \
+                    size_t r = 0;                                                              \
+                    for (; r + 4 <= mid; r += 4) {                                             \
+                        const CTYPE * __restrict row0 = slab + r * inner + c0;                 \
+                        const CTYPE * __restrict row1 = row0 + inner;                          \
+                        const CTYPE * __restrict row2 = row1 + inner;                          \
+                        const CTYPE * __restrict row3 = row2 + inner;                          \
+                        for (size_t k = 0; k < w; k++) {                                       \
                             mean_buf[k] = (((mean_buf[k] + row0[k]) + row1[k]) + row2[k]) + row3[k]; \
-                        }                                                                  \
-                    }                                                                      \
-                    for (; r < mid; r++) {                                                 \
-                        const CTYPE * __restrict row = slab + r * inner + c0;              \
-                        for (size_t k = 0; k < w; k++) mean_buf[k] += row[k];              \
-                    }                                                                      \
-                    for (size_t k = 0; k < w; k++) {                                       \
-                        const CTYPE total = mean_buf[k];                                   \
-                        bad |= !isfinite(total);                                           \
-                        const CTYPE m = (CTYPE)((double)total / mean_div);                 \
-                        bad |= (total != (CTYPE)0.0 &&                                     \
-                                (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL));          \
-                        mean_buf[k] = m;                                                   \
-                    }                                                                      \
-                    if (bad) return true;                                                  \
-                    for (size_t k = 0; k < w; k++) o_tile[k] = (CTYPE)0.0;                 \
-                    r = 0;                                                                 \
-                    for (; r + 2 <= mid; r += 2) {                                         \
-                        const CTYPE * __restrict row0 = slab + r * inner + c0;             \
-                        const CTYPE * __restrict row1 = row0 + inner;                      \
-                        for (size_t k = 0; k < w; k++) {                                   \
-                            const CTYPE m = mean_buf[k];                                   \
-                            const CTYPE d0 = row0[k] - m;                                  \
-                            const CTYPE d1 = row1[k] - m;                                  \
-                            o_tile[k] = (o_tile[k] + d0 * d0) + d1 * d1;                   \
-                        }                                                                  \
-                    }                                                                      \
-                    for (; r < mid; r++) {                                                 \
-                        const CTYPE * __restrict row = slab + r * inner + c0;              \
-                        for (size_t k = 0; k < w; k++) {                                   \
-                            const CTYPE d = row[k] - mean_buf[k];                          \
-                            o_tile[k] += d * d;                                            \
-                        }                                                                  \
-                    }                                                                      \
-                    for (size_t k = 0; k < w; k++) {                                       \
-                        const CTYPE ss = o_tile[k];                                        \
-                        bad |= !isfinite(ss);                                              \
-                        const CTYPE v = (CTYPE)((double)ss / var_div);                     \
-                        bad |= (ss != (CTYPE)0.0 &&                                        \
-                                (v < (CTYPE)0.0 ? -v : v) < (CTYPE)(MIN_NORMAL));          \
-                        o_tile[k] = do_sqrt ? SQRT_FN(v) : v;                              \
-                    }                                                                      \
-                }                                                                          \
-                if (bad) return true;                                                      \
+                        }                                                                      \
+                    }                                                                          \
+                    for (; r < mid; r++) {                                                     \
+                        const CTYPE * __restrict row = slab + r * inner + c0;                  \
+                        for (size_t k = 0; k < w; k++) mean_buf[k] += row[k];                  \
+                    }                                                                          \
+                    for (size_t k = 0; k < w; k++) bad |= !isfinite(mean_buf[k]);              \
+                    if (bad) return true;                                                      \
+                    if (exact_mean_c) {                                                        \
+                        for (size_t k = 0; k < w; k++) {                                       \
+                            const CTYPE total = mean_buf[k];                                   \
+                            const CTYPE m = total / mean_div_c;                                \
+                            bad |= (total != (CTYPE)0.0 &&                                     \
+                                    (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL));          \
+                            mean_buf[k] = m;                                                   \
+                        }                                                                      \
+                    } else {                                                                   \
+                        for (size_t k = 0; k < w; k++) {                                       \
+                            const CTYPE total = mean_buf[k];                                   \
+                            const CTYPE m = (CTYPE)((double)total / mean_div);                 \
+                            bad |= (total != (CTYPE)0.0 &&                                     \
+                                    (m < (CTYPE)0.0 ? -m : m) < (CTYPE)(MIN_NORMAL));          \
+                            mean_buf[k] = m;                                                   \
+                        }                                                                      \
+                    }                                                                          \
+                    if (bad) return true;                                                      \
+                    for (size_t k = 0; k < w; k++) o_tile[k] = (CTYPE)0.0;                     \
+                    r = 0;                                                                     \
+                    for (; r + 2 <= mid; r += 2) {                                             \
+                        const CTYPE * __restrict row0 = slab + r * inner + c0;                 \
+                        const CTYPE * __restrict row1 = row0 + inner;                          \
+                        for (size_t k = 0; k < w; k++) {                                       \
+                            const CTYPE m = mean_buf[k];                                       \
+                            const CTYPE d0 = row0[k] - m;                                      \
+                            const CTYPE d1 = row1[k] - m;                                      \
+                            o_tile[k] = (o_tile[k] + d0 * d0) + d1 * d1;                       \
+                        }                                                                      \
+                    }                                                                          \
+                    for (; r < mid; r++) {                                                     \
+                        const CTYPE * __restrict row = slab + r * inner + c0;                  \
+                        for (size_t k = 0; k < w; k++) {                                       \
+                            const CTYPE d = row[k] - mean_buf[k];                              \
+                            o_tile[k] += d * d;                                                \
+                        }                                                                      \
+                    }                                                                          \
+                    for (size_t k = 0; k < w; k++) bad |= !isfinite(o_tile[k]);                \
+                    if (bad) return true;                                                      \
+                    if (exact_var_c) {                                                         \
+                        for (size_t k = 0; k < w; k++) {                                       \
+                            const CTYPE ss = o_tile[k];                                        \
+                            const CTYPE v = ss / var_div_c;                                    \
+                            bad |= (ss != (CTYPE)0.0 &&                                        \
+                                    (v < (CTYPE)0.0 ? -v : v) < (CTYPE)(MIN_NORMAL));          \
+                            o_tile[k] = do_sqrt ? SQRT_FN(v) : v;                              \
+                        }                                                                      \
+                    } else {                                                                   \
+                        for (size_t k = 0; k < w; k++) {                                       \
+                            const CTYPE ss = o_tile[k];                                        \
+                            const CTYPE v = (CTYPE)((double)ss / var_div);                     \
+                            bad |= (ss != (CTYPE)0.0 &&                                        \
+                                    (v < (CTYPE)0.0 ? -v : v) < (CTYPE)(MIN_NORMAL));          \
+                            o_tile[k] = do_sqrt ? SQRT_FN(v) : v;                              \
+                        }                                                                      \
+                    }                                                                          \
+                }                                                                              \
+                if (bad) return true;                                                          \
             }                                                                              \
         }                                                                                  \
         return false;                                                                      \
