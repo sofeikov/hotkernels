@@ -710,6 +710,11 @@ def installation_checks() -> Summary:
                    _counted_once(binding, lambda: columns.argmax(axis=0), 0)))
     np.cumsum(np.ones(1000))
     checks.append(("float cumsum is left to NumPy by install()", binding.counters()[0]["cumsum_f64"] == 0))
+    np.power(np.full(1000, 1.5), 3)
+    np.power(np.full(1000, 1.5), 2.4)
+    checks.append(("inexact power is left to NumPy by install()",
+                   binding.counters()[0]["pow_int_inexact_f64"] == 0
+                   and binding.counters()[0]["pow_inexact_f64"] == 0))
     with hotkernels.enabled():
         pass
     checks.append(("enabled() leaves an existing installation in place", hotkernels.report().installed))
@@ -740,6 +745,13 @@ def installation_checks() -> Summary:
         ufunc(np.ones(1000))
         checks.append((f"inexact {ufunc.__name__} is taken under install(inexact=True)",
                        binding.counters()[0][kname] == 1))
+    np.power(np.full(1000, 1.5), 3)
+    checks.append(("inexact power (int k) is taken under install(inexact=True)",
+                   binding.counters()[0]["pow_int_inexact_f64"] == 1))
+    np.power(np.full(1000, 1.5), 2.4)
+    np.power(np.full(1000, 1.5), np.full(1000, 2.4))
+    checks.append(("inexact power (general) is taken under install(inexact=True)",
+                   binding.counters()[0]["pow_inexact_f64"] == 2))
     np.fft.fft(np.ones(64, dtype=np.complex128))
     checks.append(("inexact np.fft.fft is taken under install(inexact=True)",
                    binding.counters()[0]["fft_inexact_c128"] == 1))

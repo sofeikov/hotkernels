@@ -65,6 +65,8 @@ const SORT_ROWS_MAX_COLS = 16;
 const FFT_MAX_N = 1048576;
 const FFT_COLS_MAX_ROWS = 262144;
 const FFT_RFFT_MIN_N = 4;
+// Largest |k| routed to pow_int_inexact_f64 (POW_INT_MAX_ABS_K in hook_loop.c).
+const POW_INT_MAX_ABS_K = 16;
 // Fewest elements the in-place loops take, and their size,
 // by element type (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
 const INPLACE_MIN_N = { float64: 131072, float32: 65536 };
@@ -1136,6 +1138,28 @@ const STATEMENTS = [
         serve: (c) => kernel("cbrt_inexact_f64", c.layoutOk
           ? "clean-room div-3 + degree-5 poly + TwoProd Halley step within 0.51 ULP of exact, four elements at a time"
           : "clean-room cbrt within 0.51 ULP of exact, on blocks of 256 gathered from strided x") },
+    ],
+  },
+  { // hook_ufunc.c call_lane; below it hook_loop.c loop_power_f64 under install(inexact=True) (docs/power-design.md).
+    family: ELEM, code: "np.power(x, y)", array: "x", detour: "3 to 4 ns",
+    layouts: [{ label: "contiguous", ok: true }, { label: "strided, x[::2]", ok: false }],
+    types: [T("float64", LANE, { inexact: inexactKernel("pow_inexact_f64") }), T("float32", LANE), OTHER],
+    typeText: "float64 takes pow_int_inexact_f64 (integer |k| in 2.." + POW_INT_MAX_ABS_K + ") or pow_inexact_f64 under install(inexact=True)",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: true, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "ufunc", checks: (c) => common(c, { layout: "x and y are contiguous (any shape)",
+        size: { text: `at most ${LANE_MAX_N.toLocaleString("en-US")} elements: above that NumPy's call path is under 5% of the call`, ok: (n) => n <= LANE_MAX_N },
+        given: LANE_GIVEN }),
+        serve: (c) => (c.type.inexact && c.extra.inexact
+          ? kernel("pow_inexact_f64", "called by the lane as NumPy's float64 power loop (inexact=True)")
+          : LANE) },
+      { hook: "loop", note: LOOP_NOTE, applies: (c) => Boolean(c.type.inexact),
+        via: "The lane passes the call on. NumPy runs its power ufunc, which calls its loop for float64.",
+        checks: (c) => [
+          check("install(inexact=True) was asked for: default install() does not hook loop.power.f64", Boolean(c.extra.inexact)),
+          check("the output does not step by zero, and each input is the output itself or shares no memory with it", true),
+        ],
+        serve: (c) => kernel("pow_inexact_f64", `exact scalar integer |k| in 2..${POW_INT_MAX_ABS_K} takes pow_int_inexact_f64; other exponents take pow_inexact_f64 (both <= 1 ULP; -1, 0, 0.5, 1 stay with NumPy)`) },
     ],
   },
   { // hook_function.c call_fft_fft / fft.c under install(inexact=True) (docs/fft-design.md).

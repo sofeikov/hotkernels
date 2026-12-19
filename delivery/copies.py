@@ -308,6 +308,9 @@ LIMITS: tuple[Limit, ...] = (
                   Quote(PACKAGE_README))),
     Limit("HK_FFT_RFFT_MIN_N", mirrors=(Mirror(ROUTER_JS, "FFT_RFFT_MIN_N"),),
           quotes=(Quote(START_MD, "np.fft.fft("), Quote(PACKAGE_README))),
+    Limit("POW_INT_MAX_ABS_K",
+          mirrors=(Mirror(ROUTER_JS, "POW_INT_MAX_ABS_K"), Mirror(HOOKS_PY, "POW_INT_MAX_ABS_K")),
+          quotes=(Quote(START_MD, "np.power("), Quote(DESIGN_MD, "np.power("), Quote(PACKAGE_README))),
 )
 
 # What the check compares, copy by copy, as its report lists it.

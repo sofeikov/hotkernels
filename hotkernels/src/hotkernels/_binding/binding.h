@@ -93,6 +93,9 @@ typedef enum {
     // np.cos, np.sin, np.exp, np.cbrt on float64: clean-room <= 1 ULP on both
     // architectures under install(inexact=True) (hook_loop.c).
     HK_COS_INEXACT_F64, HK_SIN_INEXACT_F64, HK_EXP_INEXACT_F64, HK_CBRT_INEXACT_F64,
+    // np.power / ** on float64: clean-room <= 1 ULP on both architectures under
+    // install(inexact=True) (hook_loop.c, docs/power-design.md).
+    HK_POW_INT_INEXACT_F64, HK_POW_INEXACT_F64,
     // np.fft.fft, ifft, rfft, irfft: clean-room Stockham radix-4/2, cross-column
     // batch, smooth 2-3-5, and single-precision leaf kernels on both
     // architectures under install(inexact=True) (fft.c).
@@ -948,6 +951,8 @@ PyObject *hk_try_clip(PyObject *array, PyObject *lo, PyObject *hi, PyObject *out
 #define HK_SIN_INEXACT_F64_ALIAS 1
 #define HK_EXP_INEXACT_F64_ALIAS 1
 #define HK_CBRT_INEXACT_F64_ALIAS 1
+#define HK_POW_INT_INEXACT_F64_ALIAS 1
+#define HK_POW_INEXACT_F64_ALIAS 1
 
 // Clip the `n` elements at `data` to [lo, hi] in place with the clip kernel
 // `kernel` (HK_CLIP_F32 or HK_CLIP_F64; for float32 the bounds are float32

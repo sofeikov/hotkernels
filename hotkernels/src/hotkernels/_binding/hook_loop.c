@@ -38,9 +38,9 @@
 // (hooks.py, docs/atan2-design.md).
 //
 // Under install(inexact=True), both ARM64 and x86-64 also hook the float64
-// loops of `cos`, `sin`, `exp`, and `cbrt`: clean-room kernels (within 1 ULP
-// of exact) with no dependency on any C library (hooks.py,
-// docs/lazy-inexact-design.md).
+// loops of `cos`, `sin`, `exp`, `cbrt`, and `power`: clean-room kernels
+// (within 1 ULP of exact) with no dependency on any C library (hooks.py,
+// docs/lazy-inexact-design.md, docs/power-design.md).
 //
 // A replaced loop costs about 0.6 ns on every call it passes on to NumPy's,
 // which only ufunc.reduceat notices: it calls the loop once per run. So the
@@ -106,6 +106,7 @@ enum {
     LOOP_REMAINDER_F64,
     LOOP_ARCTAN2_F64,
     LOOP_COS_F64, LOOP_SIN_F64, LOOP_EXP_F64, LOOP_CBRT_F64,
+    LOOP_POWER_F64,
     LOOP_COUNT
 };
 
@@ -939,13 +940,122 @@ HK_UNARY_INEXACT_LOOP(loop_cbrt_f64, LOOP_CBRT_F64, cbrt_inexact_f64, HK_CBRT_IN
 #define LOOP_SIN_F64_WRAPPER loop_sin_f64
 #define LOOP_EXP_F64_WRAPPER loop_exp_f64
 #define LOOP_CBRT_F64_WRAPPER loop_cbrt_f64
+
+// -------------------------------------------------- inexact float64 power
+//
+// Under install(inexact=True), both ARM64 and x86-64 hook the float64 `dd->d`
+// loop of `power`. Scalar exponents in {-1.0, 0.0, 0.5, 1.0} stay with NumPy's
+// own fast paths. Other exact integer scalar exponents with
+// 2 <= |k| <= POW_INT_MAX_ABS_K take `pow_int_inexact_f64`; all other finite,
+// fractional, large, or array exponents take `pow_inexact_f64`. Both kernels
+// are clean-room leaf assembly within 1 ULP of exact and allow `out == x`.
+
+// Largest |k| routed to the double-double integer exponentiation kernel.
+#define POW_INT_MAX_ABS_K 16
+
+// Run `pow_int_inexact_f64` over strided operands in 256-element stack blocks.
+static void pow_int_blocks(char **args, npy_intp n, npy_intp const *steps, int64_t k) {
+    double x_block[ARCTAN2_BLOCK], out_block[ARCTAN2_BLOCK];
+    const char *x = args[BINARY_IN1];
+    char *out = args[BINARY_OUT];
+    const bool out_contiguous = steps[BINARY_OUT] == (npy_intp)sizeof(double);
+    for (npy_intp done = 0; done < n;) {
+        const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
+        const double *xp = arctan2_gather(x, steps[BINARY_IN1], m, x_block);
+        double *op = out_contiguous ? (double *)out : out_block;
+        pow_int_inexact_f64(xp, op, (size_t)m, k);
+        if (!out_contiguous)
+            for (npy_intp i = 0; i < m; i++) memcpy(out + i * steps[BINARY_OUT], &out_block[i], sizeof(double));
+        x += m * steps[BINARY_IN1];
+        out += m * steps[BINARY_OUT];
+        done += m;
+    }
+}
+
+// Run `pow_inexact_f64` with a broadcast scalar exponent `y_val`, filling
+// `y_block` once and reusing it across all 256-element chunks.
+static void pow_scalar_blocks(char **args, npy_intp n, npy_intp const *steps, double y_val) {
+    double x_block[ARCTAN2_BLOCK], y_block[ARCTAN2_BLOCK], out_block[ARCTAN2_BLOCK];
+    const npy_intp fill = n < ARCTAN2_BLOCK ? n : ARCTAN2_BLOCK;
+    for (npy_intp i = 0; i < fill; i++) y_block[i] = y_val;
+    const char *x = args[BINARY_IN1];
+    char *out = args[BINARY_OUT];
+    const bool out_contiguous = steps[BINARY_OUT] == (npy_intp)sizeof(double);
+    for (npy_intp done = 0; done < n;) {
+        const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
+        const double *xp = arctan2_gather(x, steps[BINARY_IN1], m, x_block);
+        double *op = out_contiguous ? (double *)out : out_block;
+        pow_inexact_f64(xp, y_block, op, (size_t)m);
+        if (!out_contiguous)
+            for (npy_intp i = 0; i < m; i++) memcpy(out + i * steps[BINARY_OUT], &out_block[i], sizeof(double));
+        x += m * steps[BINARY_IN1];
+        out += m * steps[BINARY_OUT];
+        done += m;
+    }
+}
+
+// Inner-loop hook for float64 `power` (`np.power`, `**`).
+static void loop_power_f64(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data) {
+    if (!hk_inexact) {
+        HK_LEAVE();
+        loops[LOOP_POWER_F64].original(args, dimensions, steps, data);
+        return;
+    }
+    const npy_intp n = dimensions[0];
+    const npy_intp size = (npy_intp)sizeof(double);
+    const npy_intp x_step = steps[BINARY_IN1];
+    const npy_intp y_step = steps[BINARY_IN2];
+    const npy_intp out_step = steps[BINARY_OUT];
+    char *out = args[BINARY_OUT];
+    if (n > 0 && out_step != 0 &&
+        arctan2_input_clear(args[BINARY_IN1], x_step, out, out_step, n) &&
+        arctan2_input_clear(args[BINARY_IN2], y_step, out, out_step, n)) {
+        if (y_step == 0) {
+            double y_val;
+            memcpy(&y_val, args[BINARY_IN2], sizeof y_val);
+            uint64_t y_bits;
+            memcpy(&y_bits, &y_val, sizeof y_bits);
+            const bool y_finite = (y_bits & UINT64_C(0x7ff0000000000000)) != UINT64_C(0x7ff0000000000000);
+            if (y_finite) {
+                if (y_val == 0.0 || y_val == 1.0 || y_val == -1.0 || y_val == 0.5) {
+                    HK_LEAVE();
+                    loops[LOOP_POWER_F64].original(args, dimensions, steps, data);
+                    return;
+                }
+                if (y_val >= -(double)POW_INT_MAX_ABS_K && y_val <= (double)POW_INT_MAX_ABS_K && trunc(y_val) == y_val) {
+                    const int64_t k = (int64_t)y_val;
+                    if (x_step == size && out_step == size)
+                        pow_int_inexact_f64((const double *)args[BINARY_IN1], (double *)out, (size_t)n, k);
+                    else
+                        pow_int_blocks(args, n, steps, k);
+                    hk_take(HK_POW_INT_INEXACT_F64);
+                    return;
+                }
+            }
+            pow_scalar_blocks(args, n, steps, y_val);
+            hk_take(HK_POW_INEXACT_F64);
+            return;
+        }
+        if (x_step == size && y_step == size && out_step == size)
+            pow_inexact_f64((const double *)args[BINARY_IN1], (const double *)args[BINARY_IN2], (double *)out, (size_t)n);
+        else
+            arctan2_blocks(args, n, steps, pow_inexact_f64);
+        hk_take(HK_POW_INEXACT_F64);
+        return;
+    }
+    HK_LEAVE();
+    loops[LOOP_POWER_F64].original(args, dimensions, steps, data);
+}
+
+#define LOOP_POWER_F64_WRAPPER loop_power_f64
 #else
-// Not installed on other architectures: see docs/atan2-design.md and docs/lazy-inexact-design.md.
+// Not installed on other architectures: see docs/atan2-design.md, docs/lazy-inexact-design.md, and docs/power-design.md.
 #define LOOP_ARCTAN2_F64_WRAPPER NULL
 #define LOOP_COS_F64_WRAPPER NULL
 #define LOOP_SIN_F64_WRAPPER NULL
 #define LOOP_EXP_F64_WRAPPER NULL
 #define LOOP_CBRT_F64_WRAPPER NULL
+#define LOOP_POWER_F64_WRAPPER NULL
 #endif
 
 #if defined(__aarch64__)
@@ -1005,6 +1115,7 @@ static hk_loop loops[LOOP_COUNT] = {
     [LOOP_SIN_F64] = {"sin", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_SIN_F64_WRAPPER, NULL},
     [LOOP_EXP_F64] = {"exp", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_EXP_F64_WRAPPER, NULL},
     [LOOP_CBRT_F64] = {"cbrt", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_CBRT_F64_WRAPPER, NULL},
+    [LOOP_POWER_F64] = {"power", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_POWER_F64_WRAPPER, NULL},
 };
 
 // Return the ufunc numpy._core.umath.<name> as a new reference, or NULL with
@@ -1132,6 +1243,7 @@ hk_hook hk_loop_hooks[] = {
     {"loop.sin.f64", loop_apply, loop_remove, LOOP_SIN_F64, false},
     {"loop.exp.f64", loop_apply, loop_remove, LOOP_EXP_F64, false},
     {"loop.cbrt.f64", loop_apply, loop_remove, LOOP_CBRT_F64, false},
+    {"loop.power.f64", loop_apply, loop_remove, LOOP_POWER_F64, false},
 #endif
     {NULL, NULL, NULL, 0, false},
 };
