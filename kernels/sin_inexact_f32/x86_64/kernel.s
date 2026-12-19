@@ -69,17 +69,22 @@ sin_inexact_f32:
     vmulps  ymm6, ymm2, ymm2            # r4
     vmulps  ymm7, ymm5, ymm2            # r3
 
-    vblendvps ymm8,  [rip + .Lc10_v], [rip + .Ls9_v], ymm3
-    vblendvps ymm9,  [rip + .Lc6_v],  [rip + .Ls5_v], ymm3
+    vmovaps ymm8,  [rip + .Lc10_v]
+    vblendvps ymm8,  ymm8,  [rip + .Ls9_v], ymm3
+    vmovaps ymm9,  [rip + .Lc6_v]
+    vblendvps ymm9,  ymm9,  [rip + .Ls5_v], ymm3
     vfmadd213ps ymm8, ymm6, ymm9
-    vblendvps ymm9,  [rip + .Lc8_v],  [rip + .Ls7_v], ymm3
-    vblendvps ymm10, [rip + .Lc4_v],  [rip + .Ls3_v], ymm3
+    vmovaps ymm9,  [rip + .Lc8_v]
+    vblendvps ymm9,  ymm9,  [rip + .Ls7_v], ymm3
+    vmovaps ymm10, [rip + .Lc4_v]
+    vblendvps ymm10, ymm10, [rip + .Ls3_v], ymm3
     vfmadd213ps ymm9, ymm6, ymm10
     vfmadd213ps ymm8, ymm2, ymm9
 
     vmulps  ymm2, ymm2, [rip + .Lneg_half_v]
-    vaddps  ymm9, ymm2, [rip + .Lone_v]
-    vsubps  ymm10, [rip + .Lone_v], ymm9
+    vmovaps ymm10, [rip + .Lone_v]
+    vaddps  ymm9, ymm10, ymm2
+    vsubps  ymm10, ymm10, ymm9
     vaddps  ymm10, ymm10, ymm2
     vfnmadd231ps ymm10, ymm5, ymm0
 
