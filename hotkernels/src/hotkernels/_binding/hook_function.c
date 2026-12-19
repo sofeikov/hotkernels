@@ -25,7 +25,7 @@ enum {
     F_ARGMAX, F_ARGMIN, F_COUNT_NONZERO, F_SUM, F_HISTOGRAM, F_BINCOUNT, F_ISIN, F_INTERP,
     F_COMPRESS, F_EXTRACT, F_PUTMASK, F_COPYTO, F_WHERE, F_CLIP, F_ANY, F_ROUND, F_AROUND, F_MEDIAN,
     F_QUANTILE, F_PERCENTILE, F_UNIQUE, F_SORT, F_NANMEAN, F_NANVAR, F_NANSTD,
-    F_NANARGMAX, F_MEAN, F_FLATNONZERO, F_IX,
+    F_NANARGMAX, F_MEAN, F_VAR, F_STD, F_FLATNONZERO, F_IX,
     F_TAKE_ALONG_AXIS,
     F_FFT_FFT, F_FFT_IFFT, F_FFT_RFFT, F_FFT_IRFFT,
     F_COUNT
@@ -508,138 +508,38 @@ PyObject *hk_try_sum(PyObject *array) {
     return result;
 }
 
-// ------------------------------------------------ sum along the last axis
+// ------------------------------------------------------- general axis sums
+//
+// `np.sum(x, axis=..., keepdims=...)` and `x.sum(...)` on plain, aligned,
+// native-endian, C-contiguous float64 and float32 arrays are implemented in
+// reduce_axis.c (docs/axis-reductions-design.md). numpy_no_value is defined
+// below and filled by prepare_nan_function.
+static PyObject *numpy_no_value;
 
-// Widest row np.sum(x, axis=-1) is taken for. NumPy's reduction starts each
-// row's result at the identity of addition, +0.0, and its float add loop
-// adds the row to it as `out += pairwise_sum(row)`. Its pairwise sum
-// (loops_utils.h.src) adds a run of fewer than eight elements one after
-// another from -0.0, and a longer one in eight running sums and a tree. So a
-// row of 1 to 7 elements is +0.0 + (((-0.0 + x0) + x1) + ... + x[n-1]): the
-// row added from left to right, a sum of -0.0 made +0.0. float32 is added in
-// float32 the same way. Eight and more are another order and stay NumPy's.
-// Shown for every width, both types and the spellings np.sum, x.sum and
-// np.add.reduce by docs/short-row-sum-design.md.
-#define SUM_ROWS_MAX_COLS 7
-
-// One row width of the loop: out[r] = +0.0 + the `COLS` elements of row r,
-// added from -0.0 one after another. COLS is a constant, so the compiler
-// unrolls the row and may run several rows at once in vector lanes, which
-// keeps every row's additions in their order. -0.0 + x is x, but for a
-// signalling NaN, which both this loop and NumPy's raise the invalid flag
-// for. The +0.0 is kept: it changes a sum of -0.0. `nan` is set when a row's
-// sum is NaN (see SUM_ROWS_LOOP).
-#define SUM_ROWS_FIXED(c_type, COLS)                    \
-    for (size_t r = 0; r < rows; r++) {                  \
-        const c_type *x = m + r * (COLS);                \
-        c_type total = (c_type)-0.0;                     \
-        for (size_t j = 0; j < (COLS); j++) total += x[j]; \
-        out[r] = (c_type)0.0 + total;                    \
-        nan |= out[r] != out[r];                         \
-    }
-
-// The binding's loop: out[r] = NumPy's sum of row r of the `rows` rows of
-// `cols` elements at `m`, for 1 <= cols <= SUM_ROWS_MAX_COLS. It reads each
-// element once and touches no Python object. Returns true when a sum is NaN.
-// Which NaN an addition of two NaNs gives depends on the order of its
-// operands, which the C does not fix (the compiler may swap them, and x86-64
-// keeps the first operand's NaN where it swapped them), so such a call is
-// NumPy's: a row with two NaNs of different bits must give NumPy's one.
-#define SUM_ROWS_LOOP(name, c_type)                                                                \
-    static HK_TARGET_KERNEL_LEVEL bool name(const c_type *m, size_t rows, size_t cols, c_type *out) { \
-        bool nan = false;                                                                          \
-        switch (cols) {                                                                            \
-            case 1: SUM_ROWS_FIXED(c_type, 1) break;                                               \
-            case 2: SUM_ROWS_FIXED(c_type, 2) break;                                               \
-            case 3: SUM_ROWS_FIXED(c_type, 3) break;                                               \
-            case 4: SUM_ROWS_FIXED(c_type, 4) break;                                               \
-            case 5: SUM_ROWS_FIXED(c_type, 5) break;                                               \
-            case 6: SUM_ROWS_FIXED(c_type, 6) break;                                               \
-            default: SUM_ROWS_FIXED(c_type, 7) break;                                              \
-        }                                                                                          \
-        return nan;                                                                                \
-    }
-
-SUM_ROWS_LOOP(sum_rows_f64, double)
-SUM_ROWS_LOOP(sum_rows_f32, float)
-
-// True when `axis` names the last axis of an array of `ndim` dimensions as a
-// Python int: ndim - 1 or -1. None, a tuple, a bool and NumPy integers are
-// NumPy's to interpret.
-static bool names_last_axis(PyObject *axis, int ndim) {
-    if (!PyLong_CheckExact(axis)) HK_DECLINE(false);
-    int overflow = 0;
-    const long value = PyLong_AsLongAndOverflow(axis, &overflow);
-    return overflow == 0 && (value == ndim - 1 || value == -1);
-}
-
-PyObject *hk_try_sum_rows(PyObject *array, PyObject *axis) {
-    if (!hk_is_plain_array(array)) HK_DECLINE(NULL);
-    PyArrayObject *a = (PyArrayObject *)array;
-    const int type_num = PyArray_TYPE(a);
-    const int ndim = PyArray_NDIM(a);
-    // An array whose elements are not aligned to their size is copied by
-    // NumPy in blocks of its buffer size, which may cut a row in two and add
-    // the two parts' sums: another order.
-    if (ndim < 2 || !(type_num == NPY_DOUBLE || type_num == NPY_FLOAT) || !PyArray_ISNOTSWAPPED(a) ||
-        !PyArray_IS_C_CONTIGUOUS(a) || !PyArray_ISALIGNED(a) || !names_last_axis(axis, ndim)) {
-        HK_DECLINE(NULL);
-    }
-    const npy_intp cols = PyArray_DIM(a, ndim - 1);
-    if (cols < 1 || cols > SUM_ROWS_MAX_COLS) HK_DECLINE(NULL);
-    const npy_intp n = PyArray_SIZE(a);
-    PyObject *result = PyArray_SimpleNew(ndim - 1, PyArray_DIMS(a), type_num);
-    if (result == NULL) {
-        PyErr_Clear();
-        HK_DECLINE(NULL);
-    }
-    // NumPy clears the four flags it reports before its loop and warns or
-    // raises for any its additions set: an overflow, infinities of both
-    // signs, a signalling NaN. A call whose additions set one is NumPy's, so
-    // that the warning and the NaN's bits are its own.
-    hk_clear_reported_float_flags();
-    bool nan;
-    {
-        HK_BEGIN_NOGIL(n)
-        if (type_num == NPY_DOUBLE) {
-            nan = sum_rows_f64(PyArray_DATA(a), (size_t)(n / cols), (size_t)cols, PyArray_DATA((PyArrayObject *)result));
-        } else {
-            nan = sum_rows_f32(PyArray_DATA(a), (size_t)(n / cols), (size_t)cols, PyArray_DATA((PyArrayObject *)result));
-        }
-        HK_END_NOGIL
-    }
-    if (nan || hk_float_flags_reported()) {
-        hk_clear_reported_float_flags();
-        Py_DECREF(result);
-        HK_DECLINE(NULL);
-    }
-    hk_take(type_num == NPY_DOUBLE ? HK_SUM_ROWS_F64 : HK_SUM_ROWS_F32);
-    return result;
-}
-
-// np.sum(a, axis, dtype, out) with `axis` the last axis and `dtype` and `out`
-// absent or None, by position or by keyword. keepdims, initial and where,
-// given at all, leave the call to NumPy.
-static HK_NOINLINE PyObject *try_sum_rows_function(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-    enum { A, AXIS, DTYPE, OUT, PARAMETERS };
-    static const char *const names[PARAMETERS] = {"a", "axis", "dtype", "out"};
+// np.sum(a, axis, dtype, out, keepdims, initial, where): `dtype` and `out`
+// absent or None, `initial` and `where` unset. Delegates to hk_try_sum_axis.
+static HK_NOINLINE PyObject *try_sum_axis_function(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    enum { A, AXIS, DTYPE, OUT, KEEPDIMS, INITIAL, WHERE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"a", "axis", "dtype", "out", "keepdims", "initial", "where"};
     PyObject *bound[PARAMETERS];
     if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) HK_DECLINE(NULL);
-    if (bound[A] == NULL || bound[AXIS] == NULL || !hk_is_absent(bound[DTYPE]) || !hk_is_absent(bound[OUT])) {
+    if (bound[A] == NULL || !hk_is_absent(bound[DTYPE]) || !hk_is_absent(bound[OUT]) ||
+        !(bound[INITIAL] == NULL || (numpy_no_value != NULL && bound[INITIAL] == numpy_no_value)) ||
+        !(bound[WHERE] == NULL || (numpy_no_value != NULL && bound[WHERE] == numpy_no_value))) {
         HK_DECLINE(NULL);
     }
-    return hk_try_sum_rows(bound[A], bound[AXIS]);
+    return hk_try_sum_axis(bound[A], bound[AXIS], bound[KEEPDIMS], numpy_no_value);
 }
 
-// np.sum(x) on a flat array (hk_try_sum), and np.sum(x, axis=-1) along short
-// rows (hk_try_sum_rows).
+// np.sum(x) on a flat array (hk_try_sum), and np.sum(x, axis=..., keepdims=...)
+// along any single axis or contiguous tuple of axes (hk_try_sum_axis).
 static PyObject *call_sum(HK_VECTORCALL_PARAMETERS) {
     const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     if (nargs == 1 && kwnames == NULL) {
         PyObject *result = hk_try_sum(args[0]);
         if (result != NULL) return result;
     } else {
-        PyObject *result = try_sum_rows_function(args, nargs, kwnames);
+        PyObject *result = try_sum_axis_function(args, nargs, kwnames);
         if (result != NULL) return result;
     }
     hk_pass(HK_OP_SUM);
@@ -5483,13 +5383,8 @@ static PyObject *call_sort(HK_VECTORCALL_PARAMETERS) {
 // in int64 and in a double. Larger ones are NumPy's.
 #define NAN_DDOF_LIMIT ((long long)1 << 32)
 
-// numpy._NoValue: what NumPy's own code passes for a keyword it leaves at its
-// default, as np.nanstd does for every keyword of its call of np.nanvar. Read
-// when a hook is applied; NULL if NumPy has none.
-static PyObject *numpy_no_value;
-
-// Read numpy._NoValue for the hooks of np.nanmean, np.nanvar and np.nanstd.
-// Takes the function object, which it does not need; raises nothing.
+// Read numpy._NoValue for the hooks of np.nanmean, np.nanvar, np.nanstd, np.sum,
+// np.mean, np.var, and np.std. Takes the function object, which it does not need.
 static void prepare_nan_function(PyObject *object) {
     (void)object;
     if (numpy_no_value != NULL) return;
@@ -5757,37 +5652,88 @@ static HK_NOINLINE PyObject *mean_of(PyArrayObject *a) {
 }
 
 // np.mean(a, axis, dtype, out, keepdims, *, where): an aligned C-contiguous
-// float64 array of any number of dimensions, the axis as axis_is_whole
-// says, dtype and out absent or None, keepdims unset or False, where unset.
-// An unaligned array is reduced by NumPy in blocks of its buffer, another
-// order (hk_try_sum). The parameters are NumPy 2.3 to 2.5's.
+// float64 or float32 array, single axis or contiguous tuple of axes, dtype and
+// out absent or None, keepdims unset or bool, where unset.
 static HK_NOINLINE PyObject *try_mean(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     enum { A, AXIS, DTYPE, OUT, KEEPDIMS, WHERE, PARAMETERS };
     static const char *const names[PARAMETERS] = {"a", "axis", "dtype", "out", "keepdims", "where"};
     PyObject *bound[PARAMETERS];
     if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, WHERE, bound)) HK_DECLINE(NULL);
     PyObject *a = bound[A];
-    if (a == NULL || !hk_is_flat(a, NPY_DOUBLE) || !PyArray_ISALIGNED((PyArrayObject *)a)) HK_DECLINE(NULL);
-    if (!axis_is_whole(bound[AXIS], PyArray_NDIM((PyArrayObject *)a)) || !hk_is_absent(bound[DTYPE]) ||
-        !hk_is_absent(bound[OUT]) || !nan_keepdims_off(bound[KEEPDIMS]) || !nan_keyword_unset(bound[WHERE])) {
+    if (a == NULL || !hk_is_absent(bound[DTYPE]) || !hk_is_absent(bound[OUT]) ||
+        !nan_keyword_unset(bound[WHERE])) {
         HK_DECLINE(NULL);
     }
-    return mean_of((PyArrayObject *)a);
+    return hk_try_mean_axis(a, bound[AXIS], bound[KEEPDIMS], numpy_no_value);
 }
 
 // Every call not taken is counted here. np.mean on any other element type,
-// and on a float64 array it leaves, is NumPy's. The element type of an array
-// given by position is tested first: most calls of np.mean are on other
-// types or on lists, and those leave after it.
+// and on arrays it leaves, is NumPy's. The element type of an array given by
+// position is tested first.
 static PyObject *call_mean(HK_VECTORCALL_PARAMETERS) {
     const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
-    if (nargs >= 1 ? hk_is_plain_array(args[0]) && PyArray_TYPE((PyArrayObject *)args[0]) == NPY_DOUBLE
+    if (nargs >= 1 ? hk_is_plain_array(args[0]) &&
+                         (PyArray_TYPE((PyArrayObject *)args[0]) == NPY_DOUBLE ||
+                          PyArray_TYPE((PyArrayObject *)args[0]) == NPY_FLOAT)
                    : kwnames != NULL) {
-        PyObject *result = try_mean(args, nargs, kwnames);
-        if (result != NULL) return result;
+        if (nargs == 1 && kwnames == NULL && hk_is_flat(args[0], NPY_DOUBLE) &&
+            PyArray_ISALIGNED((PyArrayObject *)args[0])) {
+            PyObject *result = mean_of((PyArrayObject *)args[0]);
+            if (result != NULL) return result;
+        } else {
+            PyObject *result = try_mean(args, nargs, kwnames);
+            if (result != NULL) return result;
+        }
     }
     hk_pass(HK_OP_MEAN);
     return functions[F_MEAN].original(callable, args, nargsf, kwnames);
+}
+
+// np.var(a, axis, dtype, out, ddof, keepdims, *, where, mean, correction) and
+// np.std(...) share the same parameter list.
+static HK_NOINLINE PyObject *try_var_std(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, bool is_std) {
+    enum { A, AXIS, DTYPE, OUT, DDOF, KEEPDIMS, WHERE, MEAN, CORRECTION, PARAMETERS };
+    static const char *const names[PARAMETERS] = {
+        "a", "axis", "dtype", "out", "ddof", "keepdims", "where", "mean", "correction",
+    };
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, WHERE, bound)) HK_DECLINE(NULL);
+    PyObject *a = bound[A];
+    if (a == NULL || !hk_is_absent(bound[DTYPE]) || !hk_is_absent(bound[OUT]) ||
+        !nan_keyword_unset(bound[WHERE]) || !nan_keyword_unset(bound[MEAN]) ||
+        !nan_keyword_unset(bound[CORRECTION])) {
+        HK_DECLINE(NULL);
+    }
+    if (is_std) {
+        return hk_try_std_axis(a, bound[AXIS], bound[DDOF], bound[KEEPDIMS], numpy_no_value);
+    }
+    return hk_try_var_axis(a, bound[AXIS], bound[DDOF], bound[KEEPDIMS], numpy_no_value);
+}
+
+static PyObject *call_var(HK_VECTORCALL_PARAMETERS) {
+    const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    if (nargs >= 1 ? hk_is_plain_array(args[0]) &&
+                         (PyArray_TYPE((PyArrayObject *)args[0]) == NPY_DOUBLE ||
+                          PyArray_TYPE((PyArrayObject *)args[0]) == NPY_FLOAT)
+                   : kwnames != NULL) {
+        PyObject *result = try_var_std(args, nargs, kwnames, false);
+        if (result != NULL) return result;
+    }
+    hk_pass(HK_OP_VAR);
+    return functions[F_VAR].original(callable, args, nargsf, kwnames);
+}
+
+static PyObject *call_std(HK_VECTORCALL_PARAMETERS) {
+    const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    if (nargs >= 1 ? hk_is_plain_array(args[0]) &&
+                         (PyArray_TYPE((PyArrayObject *)args[0]) == NPY_DOUBLE ||
+                          PyArray_TYPE((PyArrayObject *)args[0]) == NPY_FLOAT)
+                   : kwnames != NULL) {
+        PyObject *result = try_var_std(args, nargs, kwnames, true);
+        if (result != NULL) return result;
+    }
+    hk_pass(HK_OP_STD);
+    return functions[F_STD].original(callable, args, nargsf, kwnames);
 }
 
 // np.flatnonzero(mask) on a C-contiguous boolean array of any number of
@@ -6134,7 +6080,7 @@ static hk_function functions[F_COUNT] = {
     [F_ARGMAX] = {"argmax", call_argmax, NULL, NULL, NULL, NULL},
     [F_ARGMIN] = {"argmin", call_argmin, NULL, NULL, NULL, NULL},
     [F_COUNT_NONZERO] = {"count_nonzero", call_count_nonzero, NULL, NULL, NULL, NULL},
-    [F_SUM] = {"sum", call_sum, NULL, NULL, NULL, NULL},
+    [F_SUM] = {"sum", call_sum, prepare_nan_function, NULL, NULL, NULL},
     [F_HISTOGRAM] = {"histogram", call_histogram, NULL, NULL, NULL, NULL},
     [F_BINCOUNT] = {"bincount", call_bincount, NULL, NULL, NULL, NULL},
     [F_ISIN] = {"isin", call_isin, NULL, NULL, NULL, NULL},
@@ -6158,6 +6104,8 @@ static hk_function functions[F_COUNT] = {
     [F_NANSTD] = {"nanstd", call_nanstd, prepare_nan_function, NULL, NULL, NULL},
     [F_NANARGMAX] = {"nanargmax", call_nanargmax, prepare_nan_function, NULL, NULL, NULL},
     [F_MEAN] = {"mean", call_mean, prepare_nan_function, NULL, NULL, NULL},
+    [F_VAR] = {"var", call_var, prepare_nan_function, NULL, NULL, NULL},
+    [F_STD] = {"std", call_std, prepare_nan_function, NULL, NULL, NULL},
     [F_FLATNONZERO] = {"flatnonzero", call_flatnonzero, NULL, NULL, NULL, NULL},
     [F_IX] = {"ix_", call_ix, NULL, NULL, NULL, NULL},
     [F_TAKE_ALONG_AXIS] = {"take_along_axis", call_take_along_axis, prepare_take_along_axis, NULL, NULL, NULL},
@@ -6243,6 +6191,8 @@ hk_hook hk_function_hooks[] = {
     {"function.nanstd", function_apply, function_remove, F_NANSTD, false},
     {"function.nanargmax", function_apply, function_remove, F_NANARGMAX, false},
     {"function.mean", function_apply, function_remove, F_MEAN, false},
+    {"function.var", function_apply, function_remove, F_VAR, false},
+    {"function.std", function_apply, function_remove, F_STD, false},
     {"function.flatnonzero", function_apply, function_remove, F_FLATNONZERO, false},
     {"function.ix_", function_apply, function_remove, F_IX, false},
     {"function.take_along_axis", function_apply, function_remove, F_TAKE_ALONG_AXIS, false},

@@ -1888,6 +1888,55 @@ def _sum_rows(dtype: type, call: Callable[[np.ndarray], np.ndarray]) -> np.ndarr
     return call(m)
 
 
+def _reduce_axis_matrix(dtype: type, seed: int = 41) -> np.ndarray:
+    """Build a 2D matrix of mixed-magnitude floats for axis-reduction probes.
+
+    Args:
+        dtype: np.float32 or np.float64.
+        seed: Random seed for reproducible probe values.
+
+    Returns:
+        A contiguous array of shape (17, 19) with finite values.
+    """
+    rng = np.random.default_rng(seed)
+    exps = rng.integers(-6, 6, size=(17, 19))
+    return (rng.standard_normal((17, 19)) * (2.0 ** exps)).astype(dtype)
+
+
+def _mean_axis_probe(dtype: type, call: Callable[..., object]) -> list:
+    """Probe mean across axis=0, axis=-1 (width > 7), and keepdims=True.
+
+    Args:
+        dtype: np.float32 or np.float64.
+        call: Function or method wrapper accepting (m, axis=..., keepdims=...).
+
+    Returns:
+        List of reduction outputs covering inner == 1 and inner > 1.
+    """
+    m = _reduce_axis_matrix(dtype, seed=41)
+    return [call(m, axis=0), call(m, axis=-1), call(m, axis=0, keepdims=True)]
+
+
+def _var_std_axis_probe(dtype: type, call: Callable[..., object]) -> list:
+    """Probe var or std across whole array, axis=0, axis=-1 (width > 7), ddof=1, and keepdims=True.
+
+    Args:
+        dtype: np.float32 or np.float64.
+        call: Function or method wrapper accepting (m, axis=..., ddof=..., keepdims=...).
+
+    Returns:
+        List of reduction outputs covering inner == 1, inner > 1, ddof, and keepdims.
+    """
+    m = _reduce_axis_matrix(dtype, seed=47)
+    return [
+        call(m),
+        call(m, axis=0),
+        call(m, axis=-1),
+        call(m, axis=0, ddof=1, keepdims=True),
+        call(m, axis=-1, ddof=1),
+    ]
+
+
 def _count_nonzero(dtype: type) -> object:
     """Probe the function hook: `np.count_nonzero(x)` on the stride mask as `dtype`."""
     return np.count_nonzero(_stride_mask().astype(dtype))
@@ -2598,6 +2647,8 @@ HOOKS: tuple[Hook, ...] = (
         Probe("sum_f64", partial(_sum_float, np.float64, np.sum)),
         Probe("sum_rows_f64", partial(_sum_rows, np.float64, lambda m: np.sum(m, axis=-1))),
         Probe("sum_rows_f32", partial(_sum_rows, np.float32, lambda m: np.sum(m, axis=-1))),
+        Probe("sum_rows_f64", partial(_mean_axis_probe, np.float64, np.sum)),
+        Probe("sum_rows_f32", partial(_mean_axis_probe, np.float32, np.sum)),
         Probe("sum_i64", partial(_sum_i64, np.sum)),
     )),
     Hook("function.histogram", FUNCTION, (Probe("histogram_f64", _histogram),)),
@@ -2680,7 +2731,19 @@ HOOKS: tuple[Hook, ...] = (
         Probe("nanargmax_f32", partial(_nanargmax, np.float32)),
         Probe("nanargmax_f64", partial(_nanargmax, np.float64)),
     )),
-    Hook("function.mean", FUNCTION, (Probe("mean_f64", _mean),)),
+    Hook("function.mean", FUNCTION, (
+        Probe("mean_f64", _mean),
+        Probe("mean_f64", partial(_mean_axis_probe, np.float64, np.mean)),
+        Probe("mean_f32", partial(_mean_axis_probe, np.float32, np.mean)),
+    )),
+    Hook("function.var", FUNCTION, (
+        Probe("var_f64", partial(_var_std_axis_probe, np.float64, np.var)),
+        Probe("var_f32", partial(_var_std_axis_probe, np.float32, np.var)),
+    )),
+    Hook("function.std", FUNCTION, (
+        Probe("std_f64", partial(_var_std_axis_probe, np.float64, np.std)),
+        Probe("std_f32", partial(_var_std_axis_probe, np.float32, np.std)),
+    )),
     Hook("function.flatnonzero", FUNCTION, (Probe("flatnonzero_bool", _flatnonzero),)),
     Hook("function.ix_", FUNCTION, (Probe("ix_i64", _ix),)),
     Hook("function.take_along_axis", FUNCTION, (
@@ -2742,7 +2805,21 @@ HOOKS: tuple[Hook, ...] = (
         Probe("sum_f64", partial(_sum_float, np.float64, _sum_method_of)),
         Probe("sum_rows_f64", partial(_sum_rows, np.float64, lambda m: m.sum(axis=-1))),
         Probe("sum_rows_f32", partial(_sum_rows, np.float32, lambda m: m.sum(axis=-1))),
+        Probe("sum_rows_f64", partial(_mean_axis_probe, np.float64, lambda m, **kw: m.sum(**kw))),
+        Probe("sum_rows_f32", partial(_mean_axis_probe, np.float32, lambda m, **kw: m.sum(**kw))),
         Probe("sum_i64", partial(_sum_i64, _sum_method_of)),
+    )),
+    Hook("method.mean", METHOD, (
+        Probe("mean_f64", partial(_mean_axis_probe, np.float64, lambda m, **kw: m.mean(**kw))),
+        Probe("mean_f32", partial(_mean_axis_probe, np.float32, lambda m, **kw: m.mean(**kw))),
+    )),
+    Hook("method.var", METHOD, (
+        Probe("var_f64", partial(_var_std_axis_probe, np.float64, lambda m, **kw: m.var(**kw))),
+        Probe("var_f32", partial(_var_std_axis_probe, np.float32, lambda m, **kw: m.var(**kw))),
+    )),
+    Hook("method.std", METHOD, (
+        Probe("std_f64", partial(_var_std_axis_probe, np.float64, lambda m, **kw: m.std(**kw))),
+        Probe("std_f32", partial(_var_std_axis_probe, np.float32, lambda m, **kw: m.std(**kw))),
     )),
     Hook("method.nonzero", METHOD, (
         Probe(NONZERO_1D, partial(_nonzero, _nonzero_method)),
@@ -2971,15 +3048,21 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("sum_u8", "np.sum", "uint8", "sum", ("function.sum", "method.sum")),
     KernelInfo("sum_f32", "np.sum", "float32", "sum", ("function.sum", "method.sum"), declines=True),
     KernelInfo("sum_f64", "np.sum", "float64", "sum", ("function.sum", "method.sum"), declines=True),
-    # Loops built into the binding: the sum along a last axis of 1 to 7
-    # elements, np.sum(x, axis=-1) and x.sum(axis=-1).
-    KernelInfo("sum_rows_f32", "np.sum(x, axis=-1)", "float32", "sum", ("function.sum", "method.sum"), builtin=True),
-    KernelInfo("sum_rows_f64", "np.sum(x, axis=-1)", "float64", "sum", ("function.sum", "method.sum"), builtin=True),
+    # Loops built into the binding: reductions along any single axis or
+    # contiguous tuple of axes (and whole-array for mean/var/std).
+    KernelInfo("sum_rows_f32", "np.sum(x, axis=...)", "float32", "sum", ("function.sum", "method.sum"), builtin=True),
+    KernelInfo("sum_rows_f64", "np.sum(x, axis=...)", "float64", "sum", ("function.sum", "method.sum"), builtin=True),
     # A loop built into the binding for short arrays: np.sum and x.sum() on
     # int64, whose compiled C no kernel could beat.
     KernelInfo("sum_i64", "np.sum", "int64", "sum", ("function.sum", "method.sum"), builtin=True),
-    # The sum kernel serving np.mean, which divides its sum by the count, counted apart.
-    KernelInfo("mean_f64", "np.mean", "float64", "mean", ("function.mean",), served_by="sum_f64"),
+    # General axis reductions for mean, var, and std (reusing sum_f64/sum_f32
+    # on inner == 1 and column-tiled C loops on inner > 1).
+    KernelInfo("mean_f64", "np.mean", "float64", "mean", ("function.mean", "method.mean"), builtin=True),
+    KernelInfo("mean_f32", "np.mean", "float32", "mean", ("function.mean", "method.mean"), builtin=True),
+    KernelInfo("var_f64", "np.var", "float64", "var", ("function.var", "method.var"), builtin=True),
+    KernelInfo("var_f32", "np.var", "float32", "var", ("function.var", "method.var"), builtin=True),
+    KernelInfo("std_f64", "np.std", "float64", "std", ("function.std", "method.std"), builtin=True),
+    KernelInfo("std_f32", "np.std", "float32", "std", ("function.std", "method.std"), builtin=True),
     KernelInfo("nanmean_f64", "np.nanmean", "float64", "nanmean", ("function.nanmean",)),
     # np.nanstd is the square root of np.nanvar, taken by the binding.
     KernelInfo("nanvar_f64", "np.nanvar, nanstd", "float64", "nanvar", ("function.nanvar", "function.nanstd")),

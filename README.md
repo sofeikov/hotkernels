@@ -112,7 +112,7 @@ Full dtype, shape, and fallback rules are in [What gets faster](https://sofeikov
 | Check | Evidence |
 |---|---|
 | **Bit-identical by default** | 76 of 95 kernels match NumPy (64) or `bottleneck` (12) bit for bit, including NaN, infinities, signed zeros, ties, and denormals; the 19 inexact kernels require `install(inexact=True)`. |
-| **Checked from Python** | **762,609** calls on ARM64 and **762,756** on x86-64 match NumPy outputs, exceptions, and warnings; all **47,234** tests in NumPy's own test suite give the same outcome with `hotkernels` installed. |
+| **Checked from Python** | **763,169** calls on ARM64 and **763,364** on x86-64 match NumPy outputs, exceptions, and warnings; all **47,234** tests in NumPy's own test suite give the same outcome with `hotkernels` installed. |
 | **Memory-safe by test** | Every kernel runs in CI with input/output buffers against inaccessible guard pages, plus AddressSanitizer and UBSan builds (`uv run delivery sanitize`). |
 | **Assembly only where it wins** | Kernels are generated and tuned by coding agents against an automated judge; plain C ships wherever hand-written assembly does not beat `clang -O3`. |
 

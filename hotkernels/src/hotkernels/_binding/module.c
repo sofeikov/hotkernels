@@ -71,7 +71,8 @@ const char *const hk_kernel_names[HK_KERNEL_COUNT] = {
     "scatter_f64", "scatter_f32",
     "searchsorted_edges_f64", "searchsorted_edges_f32", "searchsorted_edges_i64",
     "ufunc_lane",
-    "nanargmax_f32", "nanargmax_f64", "mean_f64", "flatnonzero_bool", "ix_i64",
+    "nanargmax_f32", "nanargmax_f64", "mean_f64", "mean_f32", "var_f64", "var_f32", "std_f64", "std_f32",
+    "flatnonzero_bool", "ix_i64",
     "sum_i64", "cast_f64_f32", "cast_i16_i64",
     "argsort_default_f64", "argsort_default_i64", "argsort_default_u64",
     "argsort_default_f32", "argsort_default_i32", "argsort_default_u32",
@@ -85,7 +86,7 @@ const char *const hk_operation_names[HK_OPERATION_COUNT] = {
     "histogram", "bincount", "isin", "searchsorted", "interp",
     "where", "accumulate", "reduceat", "any", "round", "median", "quantile", "percentile",
     "unique", "argsort", "ufunc", "compare", "sort", "take", "take_along_axis", "nanmean", "nanvar", "scatter", "lexsort",
-    "nanargmax", "mean", "flatnonzero", "ix_",
+    "nanargmax", "mean", "var", "std", "flatnonzero", "ix_",
     "fft", "ifft", "rfft", "irfft",
     "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax", "bn.nanmedian",
 };

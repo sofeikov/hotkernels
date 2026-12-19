@@ -4986,27 +4986,62 @@ def _sum_out(x: object) -> object:
     return np.sum(x, out=np.empty((), np.asarray(x).dtype))
 
 
+_FLOAT_SUM_AXIS_TAKING = (
+    Spelling("np.sum(x, axis=0)", lambda x: np.sum(x, axis=0), any_shape=False, sweep_values=False),
+    Spelling("np.sum(x, axis=None)", lambda x: np.sum(x, axis=None), sweep_values=False),
+    Spelling("np.sum(x, keepdims=True)", lambda x: np.sum(x, keepdims=True), sweep_values=False),
+    Spelling("np.sum(a=x)", lambda x: np.sum(a=x), sweep_values=False),
+    Spelling("x.sum(0)", lambda x: x.sum(0), any_shape=False, sweep_values=False),
+)
+_FLOAT_SUM_AXIS_LEFT = (
+    Spelling("x.sum(dtype=np.uint8)", lambda x: x.sum(dtype=np.uint8), NEVER),
+    Spelling("np.sum(x, initial=5)", lambda x: np.sum(x, initial=5), NEVER),
+    Spelling("np.add.reduce(x)", np.add.reduce, NEVER),
+    Spelling("np.sum(x, where=True)", lambda x: np.sum(x, where=True), NEVER),
+)
+
+
 def _float_sum_cases() -> Iterator[Case]:
     """Yield the cases of `sum` on float32 and float64.
 
-    A kernel takes `np.sum(x)` and `x.sum()` on a contiguous one-dimensional
-    array with no other argument, and only when the sum is finite; a matrix,
-    a strided array and every other spelling go to NumPy. On x86-64 no kernel
-    takes float64.
+    Covers flat 1D `np.sum(x)`/`x.sum()` (sum_f32/sum_f64) and axis/keepdims
+    spellings handled by reduce_axis.c (sum_rows_f32/sum_rows_f64 for array
+    outputs, sum_f32/sum_f64 for scalar outputs).
     """
     spellings = (
         Spelling("np.sum(x)", np.sum, any_shape=False, sweep_values=False),
         Spelling("x.sum()", lambda x: x.sum(), any_shape=False, sweep_values=False),
-        *_SUM_LEFT_SPELLINGS,
+        *_FLOAT_SUM_AXIS_TAKING,
+        *_FLOAT_SUM_AXIS_LEFT,
         Spelling("np.sum(x, out=o)", _sum_out, NEVER),
     )
     neighbours = tuple(dtype for dtype in ("f32", "f64") if dtype not in SUM_FLOAT_KERNELS)
     for case in unary_cases("sum", SUM_FLOAT_KERNELS, neighbours, spellings):
-        # NumPy sums an array whose elements are not aligned to their size in
-        # blocks of its buffer size, another order, so the binding leaves it
-        # to NumPy.
         if f"layout={_MISALIGNED.name}" in case.label:
             case = replace(case, expect=None)
+        elif " f32 " in case.label or " f64 " in case.label:
+            dtype = "f32" if " f32 " in case.label else "f64"
+            is_left = any(s in case.label for s in ("dtype=", "initial=", "np.add.reduce", "where=", " out="))
+            if not is_left:
+                if "keepdims=True" in case.label and "layout=zero_d" not in case.label and case.expect is not None:
+                    case = replace(case, expect=SUM_ROWS_LOOPS[dtype])
+                elif case.expect is None and ("layout=rows" in case.label or "layout=zero_d" in case.label):
+                    if "layout=rows" in case.label and ("axis=0" in case.label or "x.sum(0)" in case.label):
+                        case = replace(case, expect=SUM_ROWS_LOOPS[dtype])
+                    elif "layout=zero_d" in case.label and any(
+                        s in case.label for s in ("axis=None", "keepdims=True", "np.sum(a=x)")
+                    ):
+                        case = replace(case, expect=SUM_FLOAT_KERNELS[dtype])
+                elif "layout=rows" in case.label and ("np.sum(x)" in case.label or "x.sum()" in case.label):
+                    case = replace(case, expect=SUM_FLOAT_KERNELS[dtype])
+                elif "layout=masked_array" in case.label and any(
+                    s in case.label for s in ("axis=0", "axis=None", "keepdims=True", "np.sum(a=x)", "x.sum(0)")
+                ):
+                    case = replace(case, expect=ANY)
+        elif "layout=masked_array" in case.label and any(
+            s in case.label for s in ("axis=0", "axis=None", "keepdims=True", "np.sum(a=x)", "x.sum(0)")
+        ):
+            case = replace(case, expect=ANY)
         yield case
     for dtype, kernel in SUM_FLOAT_KERNELS.items():
         for spelling in spellings[:2]:
@@ -5125,16 +5160,16 @@ SUM_ROWS_MAGNITUDES = (-30, 30)
 
 
 def _sum_rows_kernel(dtype: str, cols: int) -> str | None:
-    """Return the loop that takes a sum along rows of `cols` elements of `dtype`, or None when NumPy must.
+    """Return the loop that takes a sum along an axis for `dtype`, or None when NumPy must.
 
     Args:
         dtype: Element type as a spec name: "f64" and "f32" have a loop.
-        cols: Elements per row.
+        cols: Elements per row along the reduced axis.
 
     Returns:
         The loop's name, or None.
     """
-    return SUM_ROWS_LOOPS.get(dtype) if 1 <= cols <= SUM_ROWS_MAX_COLS else None
+    return SUM_ROWS_LOOPS.get(dtype) if cols >= 1 else None
 
 
 def _sum_rows_expect(dtype: str, cols: int, maker: Callable[[], np.ndarray]) -> str | None:
@@ -5162,7 +5197,7 @@ def _sum_rows_expect(dtype: str, cols: int, maker: Callable[[], np.ndarray]) -> 
             sums = np.add.reduce(maker(), axis=-1)
         except FloatingPointError:
             return None
-    return None if np.isnan(sums).any() else kernel
+    return None if (~np.isfinite(sums)).any() else kernel
 
 
 def _sum_rows_mixed(dtype: str, rows: int, cols: int) -> np.ndarray:
@@ -5292,20 +5327,14 @@ _SUM_ROWS_TAKING: tuple[tuple[str, Callable], ...] = (
     ("m.sum(-1, None, None)", lambda m: m.sum(-1, None, None)),
     ("m.sum(axis=1, dtype=None, out=None)", lambda m: m.sum(axis=1, dtype=None, out=None)),
 )
-# The spellings the loop must leave to NumPy, whatever the matrix: another
-# axis, an argument the loop does not implement, even at its default, and
+# The spellings the loop must leave to NumPy, whatever the matrix: an argument
+# the loop does not implement, even at its default, a non-Python-int axis, and
 # np.add.reduce, which has no hook.
 _SUM_ROWS_NEVER: tuple[tuple[str, Callable], ...] = (
     ("np.add.reduce(m, axis=-1)", lambda m: np.add.reduce(m, axis=-1)),
     ("np.add.reduce(m, -1)", lambda m: np.add.reduce(m, -1)),
-    ("np.sum(m, axis=0)", lambda m: np.sum(m, axis=0)),
-    ("m.sum(axis=-2)", lambda m: m.sum(axis=-2)),
-    ("np.sum(m, axis=None)", lambda m: np.sum(m, axis=None)),
-    ("np.sum(m, axis=(-1,))", lambda m: np.sum(m, axis=(-1,))),
     ("np.sum(m, axis=np.int64(-1))", lambda m: np.sum(m, axis=np.int64(-1))),
     ("m.sum(axis=True)", lambda m: m.sum(axis=True)),
-    ("np.sum(m, axis=-1, keepdims=True)", lambda m: np.sum(m, axis=-1, keepdims=True)),
-    ("m.sum(axis=-1, keepdims=False)", lambda m: m.sum(axis=-1, keepdims=False)),
     ("np.sum(m, axis=-1, dtype=m.dtype)", lambda m: np.sum(m, axis=-1, dtype=m.dtype)),
     ("m.sum(axis=-1, dtype=np.float64)", lambda m: m.sum(axis=-1, dtype=np.float64)),
     ("np.sum(m, axis=-1, out=o)", _sum_rows_out),
@@ -5313,7 +5342,6 @@ _SUM_ROWS_NEVER: tuple[tuple[str, Callable], ...] = (
     ("m.sum(axis=-1, initial=1.0)", lambda m: m.sum(axis=-1, initial=1.0)),
     ("np.sum(m, axis=-1, where=True)", lambda m: np.sum(m, axis=-1, where=True)),
     ("m.sum(axis=-1, bogus=1)", lambda m: m.sum(axis=-1, bogus=1)),
-    ("np.mean(m, axis=-1)", lambda m: np.mean(m, axis=-1)),
 )
 # Ways a matrix can be laid out or wrapped, built from a C-ordered one, and
 # whether the loop takes it: True, False, or ANY for a wrapper whose own
@@ -5416,11 +5444,11 @@ def _sum_rows_layout_cases() -> Iterator[Case]:
             for text, call in taking:
                 yield _sum_rows_case(f"{text} {dtype} {label}", cube, call, _sum_rows_kernel(dtype, shape[-1]))
             for text, call in (("np.sum(m, 1)", lambda m: np.sum(m, 1)), ("m.sum(axis=-2)", lambda m: m.sum(axis=-2))):
-                yield _sum_rows_case(f"{text} {dtype} {label}", cube, call, None)
+                yield _sum_rows_case(f"{text} {dtype} {label}", cube, call, SUM_ROWS_LOOPS.get(dtype))
         for text, call in _SUM_ROWS_TAKING[:2]:
             for rows, cols in ((3, 0), (0, 0)):
                 yield _sum_rows_case(f"{text} {dtype} {rows}x{cols}", partial(_argext_matrix, dtype, rows, cols),
-                                     call, None)
+                                     call, SUM_ROWS_LOOPS.get(dtype))
     for other in ("i64", "i32", "u8", "bool"):
         for text, call in _SUM_ROWS_TAKING[:2]:
             yield _sum_rows_case(f"{text} {other} 9x3", partial(_argext_matrix, other, 9, 3), call, None)
@@ -5450,6 +5478,7 @@ def sum_cases() -> Iterator[Case]:
     yield from _float_sum_cases()
     yield from _int64_sum_cases()
     yield from sum_rows_cases()
+    yield from _axis_extra_cases("sum")
     # A mask holding a byte other than 0 or 1 counts once per element in NumPy; hk_mask_count_nonzero handles it.
     for n, byte, spelling in itertools.product(LAYOUT_SIZES, BAD_MASK_BYTES, spellings[:2]):
         yield Case("sum", f"{spelling.text} bool n={n} mask bytes are {byte}",
@@ -15593,8 +15622,10 @@ def take_cases() -> Iterator[Case]:
 # stay NumPy's.
 NANARGMAX_KERNELS = {"f64": "nanargmax_f64", "f32": "nanargmax_f32"}
 NANARGMAX_NEIGHBOURS = ("i64", "i32")
-MEAN_KERNELS = {"f64": "mean_f64"}
-MEAN_NEIGHBOURS = ("f32", "i64", "bool")
+MEAN_KERNELS = {"f64": "mean_f64", "f32": "mean_f32"}
+MEAN_NEIGHBOURS = ("i64", "bool")
+VAR_KERNELS = {"f64": "var_f64", "f32": "var_f32"}
+STD_KERNELS = {"f64": "std_f64", "f32": "std_f32"}
 FLATNONZERO_KERNELS = {"bool": "flatnonzero_bool"}
 FLATNONZERO_NEIGHBOURS = ("u8", "f64", "i64")
 # The shapes of more than one dimension the sweeps reshape an array of a
@@ -15804,16 +15835,226 @@ def mean_cases() -> Iterator[Case]:
         Spelling("np.mean(x, axis=-1)", lambda x: np.mean(x, axis=-1), any_shape=False),
         Spelling("np.mean(x, None, None, None)", lambda x: np.mean(x, None, None, None)),
         Spelling("np.mean(x, keepdims=False)", lambda x: np.mean(x, keepdims=False)),
-        Spelling("np.mean(x, keepdims=True)", lambda x: np.mean(x, keepdims=True), NEVER),
+        Spelling("np.mean(x, keepdims=True)", lambda x: np.mean(x, keepdims=True)),
         Spelling("np.mean(x, dtype=np.float64)", lambda x: np.mean(x, dtype=np.float64), NEVER),
         Spelling("np.mean(x, out=o)", lambda x: np.mean(x, out=np.empty((), np.float64)), NEVER),
         Spelling("np.mean(x, where=True)", lambda x: np.mean(x, where=True), NEVER),
-        Spelling("np.mean(x, axis=(0,))", lambda x: np.mean(x, axis=(0,)), NEVER),
+        Spelling("np.mean(x, axis=(0,))", lambda x: np.mean(x, axis=(0,)), any_shape=False),
         Spelling("np.mean(x, bogus=1)", lambda x: np.mean(x, bogus=1), NEVER),
-        Spelling("x.mean()", lambda x: x.mean(), NEVER),
-        Spelling("np.average(x)", np.average, NEVER),
+        Spelling("x.mean()", lambda x: x.mean()),
+        Spelling("x.mean(axis=None, keepdims=True)", lambda x: x.mean(axis=None, keepdims=True)),
+        Spelling("np.average(x)", np.average, ANY),
     )
-    yield from _short_layout_cases("mean", MEAN_KERNELS, MEAN_NEIGHBOURS, spellings, aligned_only=True)
+    for case in _short_layout_cases("mean", MEAN_KERNELS, MEAN_NEIGHBOURS, spellings, aligned_only=True):
+        if case.expect is None and (" f64 " in case.label or " f32 " in case.label):
+            dtype = "f64" if " f64 " in case.label else "f32"
+            if "np.average" in case.label and ("layout=list" in case.label or "layout=zero_d" in case.label):
+                case = replace(case, expect=ANY)
+            elif "layout=zero_d" in case.label and "axis=0" not in case.label and "axis=-1" not in case.label \
+               and "axis=(0,)" not in case.label and "dtype=" not in case.label and " out=" not in case.label \
+               and "where=" not in case.label and "bogus=" not in case.label and "np.average" not in case.label:
+                case = replace(case, expect=MEAN_KERNELS[dtype])
+            elif "layout=rows" in case.label and ("axis=0" in case.label or "axis=-1" in case.label or "axis=(0,)" in case.label):
+                case = replace(case, expect=MEAN_KERNELS[dtype])
+        yield case
+    yield from _axis_extra_cases("mean")
+
+
+# Shapes and axes exercised by the general axis-reduction sweeps for sum, mean,
+# var, and std (widths <= 7, widths >= 8, axis=0, middle axes, contiguous
+# tuple axes, and empty shapes).
+AXIS_REDUCE_SHAPES_AXES: tuple[tuple[tuple[int, ...], object, bool], ...] = (
+    ((9, 1), 0, True),
+    ((9, 5), 0, True),
+    ((16, 19), 0, True),
+    ((16, 19), -1, True),
+    ((16, 128), -1, True),
+    ((16, 129), -1, True),
+    ((16, 257), -1, True),
+    ((100, 12), 0, True),
+    ((4, 5, 7), 1, True),
+    ((4, 5, 7), (0, 1), True),
+    ((4, 5, 7), (1, 2), True),
+    ((4, 5, 7), (0, 2), False),
+    ((4, 5, 7), (), False),
+    ((2, 3, 4, 5), (1, 2), True),
+    ((0, 5), 1, True),
+    ((5, 0), 0, True),
+)
+
+
+def _axis_reduce_expect(op: str, dtype: str, x: np.ndarray, axis: object, ddof: int = 0) -> str | None:
+    """Predict whether the binding takes a general axis reduction on `x`.
+
+    Args:
+        op: One of "sum", "mean", "var", "std".
+        dtype: "f64" or "f32".
+        x: Input array.
+        axis: Single int, tuple of ints, or None.
+        ddof: Degrees of freedom for var/std.
+
+    Returns:
+        Expected counter name, or None when NumPy must handle the call.
+    """
+    table = {"sum": SUM_ROWS_LOOPS, "mean": MEAN_KERNELS, "var": VAR_KERNELS, "std": STD_KERNELS}
+    if op == "sum":
+        if axis == () or axis == (0, 2):
+            return None
+        with np.errstate(all="raise"):
+            try:
+                res = np.sum(x, axis=axis)
+            except FloatingPointError:
+                return None
+        if np.any(~np.isfinite(res)):
+            return None
+        return table[op][dtype]
+    if axis == () or axis == (0, 2):
+        return None
+    axes = (axis,) if isinstance(axis, int) else tuple(axis) if isinstance(axis, tuple) else tuple(range(x.ndim))
+    mid = math.prod(x.shape[a] for a in axes)
+    if mid < 1 or (op in ("var", "std") and (ddof < 0 or ddof >= mid)):
+        return None
+    if x.size == 0:
+        return table[op][dtype]
+    min_normal = _DBL_MIN if dtype == "f64" else np.finfo(np.float32).tiny
+    with np.errstate(all="raise"):
+        try:
+            s = np.sum(x, axis=axis)
+            if np.any(~np.isfinite(s)):
+                return None
+            m = s / np.float64(mid)
+            if np.any((s != 0) & (np.abs(m.astype(x.dtype)) < min_normal)):
+                return None
+            if op in ("var", "std"):
+                m_kd = np.mean(x, axis=axis, keepdims=True)
+                ss = np.sum((x - m_kd) ** 2, axis=axis)
+                if np.any(~np.isfinite(ss)):
+                    return None
+                v = ss / np.float64(mid - ddof)
+                if np.any((ss != 0) & (np.abs(v.astype(x.dtype)) < min_normal)):
+                    return None
+        except FloatingPointError:
+            return None
+    return table[op][dtype]
+
+
+def _axis_reduce_mixed(dtype: str, shape: tuple[int, ...], seed: int = 19) -> np.ndarray:
+    """Build a C-ordered array of mixed magnitudes for axis-reduction checks.
+
+    Args:
+        dtype: "f64" or "f32".
+        shape: Target shape.
+        seed: Generator seed.
+
+    Returns:
+        Array of random normals scaled by powers of two in [-10, 10].
+    """
+    if 0 in shape:
+        return np.empty(shape, np_dtype(dtype))
+    rng = np.random.default_rng(seed)
+    scale = np.exp2(rng.integers(-10, 10, size=shape))
+    return (rng.standard_normal(shape) * scale).astype(np_dtype(dtype))
+
+
+def _var_std_cases(op: str, kernels: dict[str, str]) -> Iterator[Case]:
+    """Yield delivery check cases for `np.var`/`x.var` or `np.std`/`x.std`.
+
+    Args:
+        op: "var" or "std".
+        kernels: Mapping from spec dtype name to counter name.
+    """
+    fn = getattr(np, op)
+    for dtype, kernel in kernels.items():
+        for shape, axis, takes_axis in AXIS_REDUCE_SHAPES_AXES:
+            maker = partial(_axis_reduce_mixed, dtype, shape)
+            x = maker()
+            for keepdims in (False, True):
+                ddofs = (0, 1) if op in ("var", "std") else (0,)
+                for ddof in ddofs:
+                    expect = _axis_reduce_expect(op, dtype, x, axis, ddof) if takes_axis else None
+                    yield Case(op, f"np.{op} {dtype} shape={shape} axis={axis} ddof={ddof} kd={keepdims}",
+                               partial(_made, maker),
+                               lambda a, ax=axis, d=ddof, kd=keepdims: fn(a, axis=ax, ddof=d, keepdims=kd),
+                               expect)
+                    yield Case(op, f"x.{op} {dtype} shape={shape} axis={axis} ddof={ddof} kd={keepdims}",
+                               partial(_made, maker),
+                               lambda a, ax=axis, d=ddof, kd=keepdims: getattr(a, op)(axis=ax, ddof=d, keepdims=kd),
+                               expect)
+        # Whole-array, ddof edge cases, declined kwargs, non-finite values, and errstate.
+        base = partial(_axis_reduce_mixed, dtype, (13, 17))
+        yield Case(op, f"np.{op}(x) {dtype} whole", partial(_made, base), fn, kernel)
+        yield Case(op, f"x.{op}() {dtype} whole", partial(_made, base), lambda a: getattr(a, op)(), kernel)
+        yield Case(op, f"np.{op}(x, ddof=1) {dtype}", partial(_made, base), lambda a: fn(a, ddof=1), kernel)
+        yield Case(op, f"np.{op}(x, ddof=-1) {dtype}", partial(_made, base), lambda a: fn(a, ddof=-1), None)
+        yield Case(op, f"np.{op}(x, ddof=True) {dtype}", partial(_made, base), lambda a: fn(a, ddof=True), None)
+        yield Case(op, f"np.{op}(x, ddof=1.0) {dtype}", partial(_made, base), lambda a: fn(a, ddof=1.0), None)
+        yield Case(op, f"np.{op}(x, ddof=221) {dtype}", partial(_made, base), lambda a: fn(a, ddof=221), None)
+        yield Case(op, f"np.{op}(x, dtype=x.dtype) {dtype}", partial(_made, base),
+                   lambda a: fn(a, dtype=a.dtype), None)
+        yield Case(op, f"np.{op}(x, out=o) {dtype}", partial(_made, base),
+                   lambda a: fn(a, out=np.empty((), a.dtype)), None)
+        yield Case(op, f"np.{op}(x, where=True) {dtype}", partial(_made, base),
+                   lambda a: fn(a, where=True), None)
+        yield Case(op, f"np.{op}(x, mean=0.0) {dtype}", partial(_made, base),
+                   lambda a: fn(a, mean=0.0), None)
+        yield Case(op, f"np.{op}(x, correction=1) {dtype}", partial(_made, base),
+                   lambda a: fn(a, correction=1), None)
+        yield Case(op, f"np.{op}(x) {dtype} misaligned", partial(_made, lambda b=base: _misaligned_matrix(b())),
+                   fn, None)
+        yield Case(op, f"np.{op}(x) {dtype} fortran", partial(_made, lambda b=base: np.asfortranarray(b())),
+                   fn, None)
+        yield Case(op, f"np.{op}(x, axis=0) {dtype} nan",
+                   partial(_made, lambda dt=dtype: np.array([[1.0, np.nan], [2.0, 3.0]], np_dtype(dt))),
+                   lambda a: fn(a, axis=0), None)
+        yield Case(op, f"np.{op}(x, axis=0) {dtype} inf",
+                   partial(_made, lambda dt=dtype: np.array([[1.0, np.inf], [2.0, 3.0]], np_dtype(dt))),
+                   lambda a: fn(a, axis=0), None)
+        yield Case(op, f"np.{op}(x, axis=0) {dtype} empty slice",
+                   partial(_made, lambda dt=dtype: np.empty((0, 4), np_dtype(dt))),
+                   lambda a: fn(a, axis=0), None)
+        for setting in ("raise", "warn", "ignore"):
+            yield Case(op, f"np.errstate(all={setting!r}) np.{op}(x, axis=0) {dtype}",
+                       partial(_made, base),
+                       lambda a, s=setting: _call_with_errstate(s, fn, a, axis=0), kernel)
+    for other in ("i64", "bool"):
+        yield Case(op, f"np.{op}(x) {other}", partial(_made, lambda dt=other: np.ones((4, 5), np_dtype(dt))),
+                   fn, None)
+
+
+def _call_with_errstate(setting: str, fn: Callable, *args, **kwargs):
+    """Call `fn(*args, **kwargs)` inside `np.errstate(all=setting)`."""
+    with np.errstate(all=setting):
+        return fn(*args, **kwargs)
+
+
+def var_cases() -> Iterator[Case]:
+    """Yield delivery check cases for `np.var` and `x.var`."""
+    yield from _var_std_cases("var", VAR_KERNELS)
+
+
+def std_cases() -> Iterator[Case]:
+    """Yield delivery check cases for `np.std` and `x.std`."""
+    yield from _var_std_cases("std", STD_KERNELS)
+
+
+def _axis_extra_cases(op: str) -> Iterator[Case]:
+    """Yield general axis cases for `sum` or `mean` covering widths > 7, axis=0, tuples, and keepdims."""
+    kernels = SUM_ROWS_LOOPS if op == "sum" else MEAN_KERNELS
+    fn = getattr(np, op)
+    for dtype in kernels:
+        for shape, axis, takes_axis in AXIS_REDUCE_SHAPES_AXES:
+            maker = partial(_axis_reduce_mixed, dtype, shape)
+            x = maker()
+            for keepdims in (False, True):
+                expect = _axis_reduce_expect(op, dtype, x, axis) if takes_axis else None
+                yield Case(op, f"np.{op} {dtype} shape={shape} axis={axis} kd={keepdims}",
+                           partial(_made, maker),
+                           lambda a, f=fn, ax=axis, kd=keepdims: f(a, axis=ax, keepdims=kd),
+                           expect)
+                yield Case(op, f"x.{op} {dtype} shape={shape} axis={axis} kd={keepdims}",
+                           partial(_made, maker),
+                           lambda a, o=op, ax=axis, kd=keepdims: getattr(a, o)(axis=ax, keepdims=kd),
+                           expect)
 
 
 def flatnonzero_cases() -> Iterator[Case]:
@@ -15985,6 +16226,8 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "take_along_axis": take_along_axis_cases,
     "nanargmax": nanargmax_cases,
     "mean": mean_cases,
+    "var": var_cases,
+    "std": std_cases,
     "flatnonzero": flatnonzero_cases,
     "ix_": ix_cases,
 }
