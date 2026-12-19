@@ -17,16 +17,16 @@ All six kernels stay within 1 ULP of the exact mathematical result across the fu
 
 Each kernel itself achieves at most 1 ULP error against the correctly rounded `float64` mathematical reference across its full domain. NumPy 2.5.5 uses platform scalar `libm` or SIMD loops whose own `float32` results differ from exact on some inputs:
 
-| Operation | ARM64 NumPy max ULP vs exact | x86-64 NumPy max ULP vs exact | Kernel max ULP vs exact | `ALLOWED_ULP` vs NumPy (`spec.py`, `hooks.py`) |
+| Operation | ARM64 NumPy max ULP vs exact | x86-64 NumPy max ULP vs exact (non-AVX-512 / AVX-512 SVML `_la`) | Kernel max ULP vs exact | `ALLOWED_ULP` vs NumPy (`spec.py`, `hooks.py`) |
 |---|---|---|---|---|
-| `np.cos` (`float32`) | 1 | 1 | 1 | 2 |
-| `np.sin` (`float32`) | 1 | 1 | 1 | 2 |
-| `np.exp` (`float32`) | 1 | 2 | 1 | 3 |
-| `np.log` (`float32`) | 1 | 3 | 1 | 4 |
-| `np.tanh` (`float32`) | 1 | 1 | 1 | 2 |
-| `np.arctan2` (`float32`) | 1 | 0 | 1 | 2 |
+| `np.cos` (`float32`) | 1 | 1 / up to 4 | 1 | 5 |
+| `np.sin` (`float32`) | 1 | 1 / up to 4 | 1 | 5 |
+| `np.exp` (`float32`) | 1 | 2 / up to 4 | 1 | 5 |
+| `np.log` (`float32`) | 1 | 3 / up to 4 | 1 | 5 |
+| `np.tanh` (`float32`) | 1 | 1 / up to 4 | 1 | 5 |
+| `np.arctan2` (`float32`) | 1 | 0 / up to 4 | 1 | 5 |
 
-Following the `cbrt_inexact_f64` precedent in [lazy-inexact-design.md](lazy-inexact-design.md), the judge specs and install-time probes allow `1 + (NumPy's worst observed ULP error)` so a kernel within 1 ULP of exact passes against NumPy on both architectures. We tighten or confirm these bounds after running full-domain checks on both native machines.
+Following the `cbrt_inexact_f64` precedent in [lazy-inexact-design.md](lazy-inexact-design.md), the judge specs and install-time probes allow `1 + 4 = 5` ULP so a kernel within 1 ULP of exact passes against NumPy on ARM64, non-AVX-512 x86-64, and AVX-512 x86-64 (where NumPy 2.5.5 dispatches all six `float32` math ufuncs to Intel SVML low-accuracy `_la` loops, `svml_z0_*_s_la.s`).
 
 ## Baseline NumPy timings
 
@@ -174,4 +174,5 @@ At 16 elements from Python, the speedups are 1.70x–1.96x on M1 Pro and 1.72x�
 - **Subnormal `FE_UNDERFLOW` in x86-64 `cos`/`sin` scalar tail.** The x86-64 `.Lscalar` path in `cos_inexact_f32` and `sin_inexact_f32` promoted `r` to `float64` before squaring, skipping the `FE_UNDERFLOW` flag that `.Lvec8` and glibc `cosf`/`sinf` raise on subnormal and tiny inputs (`1e-40`, `1e-20`). Adding `vmulss xmm3, xmm1, xmm1` right after computing `r` aligns `.Lscalar` with `.Lvec8` and glibc.
 - **ARM64 `tanh_inexact_f32` reciprocal tuning.** Two attempts replacing `fdiv.4s` with `frecpe.4s` plus two Newton-Raphson `frecps.4s` steps (both 8-wide and 4-wide) regressed on Apple M1 Pro (3.76x → 3.35x and 3.22x vs naive C), so the kernel keeps `Lvec4` with `fdiv.4s`.
 - **Promoted Python `list` layouts in `delivery/cases.py`.** `unary_inexact_cases` now selects the `float64` tolerance whenever a `list` layout promotes elements to `float64` (matching `cbrt_inexact_f64`).
+- **AVX-512 Intel SVML `_la` tolerance against NumPy.** On AVX-512 x86-64 CI runners, NumPy 2.5.5 dispatches all six `float32` math ufuncs to Intel SVML low-accuracy (`_la`) loops (`svml_z0_*_s_la.s`, such as `__svml_atan2f16`), which deviate up to 4 ULP from exact. Because our kernels stay within 1 ULP of exact, all six specs and `hooks.py` probes allow `5` ULP against NumPy (`_DegreesTolerance` allows `6` ULP of `180.0` degrees).
 - **Odd-length strided slice in `_arctan2_f32_probe`.** `hooks.py` trims `y` to an even length (`n_even`) before pairing `y[:n_even:2]` with `x[1:n_even:2]`.

@@ -133,18 +133,19 @@ UNARY_INEXACT_NOT_BUILT = "ARM64 and x86-64 only: see docs/lazy-inexact-design.m
 # Maximum ULP difference from NumPy allowed by each unary inexact probe.
 # cbrt_inexact_f64 is <= 0.51 ULP from exact cbrt, while glibc's cbrt on x86-64
 # deviates up to 3.6 ULP from exact (4 ULP bound). Each float32 kernel is <= 1
-# ULP from exact; NumPy's float32 loops deviate up to 1 ULP (cos, sin, tanh,
-# atan2f), 2 ULP (exp on x86-64), and 3 ULP (log on x86-64).
+# ULP from exact; on AVX-512 x86-64 CPUs, NumPy 2.5.5 dispatches float32 math
+# ufuncs to Intel SVML low-accuracy (`_la`) loops (`svml_z0_*_s_la.s`), which
+# deviate up to 4 ULP from exact (1 + 4 = 5 ULP bound against NumPy).
 COS_INEXACT_ULP = 1
 SIN_INEXACT_ULP = 1
 EXP_INEXACT_ULP = 1
 CBRT_INEXACT_ULP = 4
-COS_F32_INEXACT_ULP = 2
-SIN_F32_INEXACT_ULP = 2
-EXP_F32_INEXACT_ULP = 3
-LOG_F32_INEXACT_ULP = 4
-TANH_F32_INEXACT_ULP = 2
-ATAN2_F32_INEXACT_ULP = 2
+COS_F32_INEXACT_ULP = 5
+SIN_F32_INEXACT_ULP = 5
+EXP_F32_INEXACT_ULP = 5
+LOG_F32_INEXACT_ULP = 5
+TANH_F32_INEXACT_ULP = 5
+ATAN2_F32_INEXACT_ULP = 5
 # Seed and sample count for the unary inexact float64/float32 probes.
 PROBE_UNARY_SEED = 315
 PROBE_UNARY_N = 256

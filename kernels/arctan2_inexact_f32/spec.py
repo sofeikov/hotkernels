@@ -4,8 +4,9 @@
 in [-pi, pi]. Mirrors `atan2_inexact_f64` with a clean-room degree-9 odd
 minimax polynomial over `[-tan(pi/8), tan(pi/8)]`, one division residual
 `r_lo`, and float64 promotion for extreme/tiny finite ratios. No lookup table
-and no dependency on any C library. NumPy's float32 `np.arctan2` on macOS
-ARM64 can differ by up to 1 ULP from exact, so `ALLOWED_ULP` is 2.
+and no dependency on any C library. The kernel is within 1 ULP of exact;
+NumPy 2.5.5's AVX-512 Intel SVML `_la` loop (`svml_z0_atan2_s_la.s`) deviates
+up to 4 ULP from exact, so `ALLOWED_ULP` is 5 when comparing against NumPy.
 
 Special values (zeros of both signs, infinities, NaNs, axes and diagonals) give
 exact IEEE-754 results and matching floating-point flags.
@@ -20,7 +21,8 @@ import numpy as np
 from judge.spec import TOLERANCE_ULP, In, Kernel, Out, Size
 
 # Allowed difference from NumPy's `np.arctan2` on float32, in units in the last place.
-ALLOWED_ULP = 2
+# The kernel is <= 1 ULP from exact; AVX-512 NumPy SVML `_la` deviates up to 4 ULP.
+ALLOWED_ULP = 5
 # Bits of a float32.
 BITS = 32
 # Odd multiplier (2^32 / phi) and shift used to scramble random bits uniformly.

@@ -11163,8 +11163,10 @@ ATAN2_SPELLINGS = (
 class _DegreesTolerance:
     """Tolerance spec for the `rad2deg(arctan2) % 180` spelling under inexact=True."""
 
-    # Allowed error in units in the last place of 180.0 degrees.
-    tolerance_ulp: int = 2
+    # Allowed error in units in the last place of 180.0 degrees: 5 ULP in
+    # radians (1 ULP kernel + up to 4 ULP Intel SVML AVX-512 `_la` in NumPy)
+    # plus 1 ULP rounding from multiplying by 180/pi and wrapping mod 180.
+    tolerance_ulp: int = 6
     # Unused relative-L2 bound (this tolerance is ULP-based).
     tolerance_rel_l2: object = None
     # Modulus for cyclic angle comparison: on ARM64 macOS, atan2f(0, -x) rounds pi

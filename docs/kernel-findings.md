@@ -1384,6 +1384,7 @@ Key findings:
 - **Platform `atan2f(0.0f, -x)` rounding differs by 1 ULP.** macOS ARM64 `libm` returns `0x40490fda` (`3.1415925f`), whereas Linux glibc and correctly rounded `float32` $\pi$ give `0x40490fdb` (`3.1415927f`). Both kernels return `0x40490fdb`, and `delivery/cases.py` compares `rad2deg(arctan2) % 180` modulo 180°.
 - **x86-64 scalar `cos`/`sin` must square `r` in `float32` for `FE_UNDERFLOW`.** Promoting `r` to `float64` before squaring suppresses the underflow flag that `.Lvec8` and glibc raise on subnormal inputs (`1e-40`, `1e-20`). One `vmulss xmm3, xmm1, xmm1` aligns `.Lscalar` with `.Lvec8`.
 - **x86-64 close-output stall at 4M–16M.** On Intel Core i5-14600KF, placing the output 16 bytes behind the input stays near 1.0x up to 1M elements and drops to 0.25x–0.53x at 4M–16M elements (even for `exp` and `log` with `.Lvec16` load-ahead), while remaining 1.84x–3.74x faster than naive C.
+- **NumPy 2.5.5 uses Intel SVML `_la` on AVX-512 CPUs.** On AVX-512 x86-64 runners, NumPy dispatches `float32` `cos`, `sin`, `exp`, `log`, `tanh`, and `arctan2` to low-accuracy SVML loops (`svml_z0_*_s_la.s`), which deviate up to 4 ULP from exact. The specs and install-time probes therefore allow 5 ULP against NumPy while all six kernels stay within 1 ULP of exact.
 
 ## What is next
 

@@ -4,8 +4,9 @@
 1 ULP of exact across the full float32 domain using a clean-room 4-term exact
 Cody-Waite reduction with degree-4-in-`r^2` unified polynomial for `|x| < 2^14`
 and a 192-bit Payne-Hanek exact modular reduction for larger finite arguments,
-with no dependency on any C library. NumPy's float32 `np.sin` can differ by up
-to 1 ULP from exact, so `ALLOWED_ULP` is 2 when comparing against NumPy.
+with no dependency on any C library. The kernel is within 1 ULP of exact;
+NumPy 2.5.5's AVX-512 Intel SVML `_la` loop (`svml_z0_sin_s_la.s`) deviates
+up to 4 ULP from exact, so `ALLOWED_ULP` is 5 when comparing against NumPy.
 
 Special values (`±0.0`, `±inf`, NaNs) give exact IEEE-754 results, and `±inf`
 raises `FE_INVALID` as `np.sin` does.
@@ -20,7 +21,8 @@ import numpy as np
 from judge.spec import TOLERANCE_ULP, In, Kernel, Out, Size
 
 # Allowed difference from NumPy's `np.sin` on float32, in units in the last place.
-ALLOWED_ULP = 2
+# The kernel is <= 1 ULP from exact; AVX-512 NumPy SVML `_la` deviates up to 4 ULP.
+ALLOWED_ULP = 5
 # Bits of a float32.
 BITS = 32
 # Odd multiplier (2^32 / phi) and shift used to scramble random bits uniformly.
