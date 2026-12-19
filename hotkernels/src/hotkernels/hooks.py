@@ -1317,8 +1317,9 @@ def _fft2_c2c_probe(fn: Callable) -> list[np.ndarray]:
         results.append(fn(x, norm="ortho"))
     xr = rng.standard_normal(PROBE_FFT2_SHAPES[0])
     results.append(fn(xr))
-    xs = rng.standard_normal(PROBE_FFT2_SMOOTH_SHAPE) + 1j * rng.standard_normal(PROBE_FFT2_SMOOTH_SHAPE)
-    results.append(fn(xs))
+    if ON_X86_64:
+        xs = rng.standard_normal(PROBE_FFT2_SMOOTH_SHAPE) + 1j * rng.standard_normal(PROBE_FFT2_SMOOTH_SHAPE)
+        results.append(fn(xs))
     return results
 
 
@@ -1339,10 +1340,11 @@ def _fft2_c64_probe(fn: Callable) -> list[np.ndarray]:
 
 
 def _rfft2_f64_probe() -> list[np.ndarray]:
-    """Probe 2D `np.fft.rfft2` on `float64` pow2 and smooth shapes."""
+    """Probe 2D `np.fft.rfft2` on `float64` pow2 (and smooth on x86-64) shapes."""
     rng = np.random.default_rng(PROBE_FFT_SEED + 14)
     results = [np.fft.rfft2(rng.standard_normal(s), norm="ortho") for s in PROBE_FFT2_SHAPES]
-    results.append(np.fft.rfft2(rng.standard_normal(PROBE_FFT2_SMOOTH_SHAPE)))
+    if ON_X86_64:
+        results.append(np.fft.rfft2(rng.standard_normal(PROBE_FFT2_SMOOTH_SHAPE)))
     return results
 
 
@@ -1353,10 +1355,11 @@ def _rfft2_f32_probe() -> list[np.ndarray]:
 
 
 def _irfft2_c128_probe() -> list[np.ndarray]:
-    """Probe 2D `np.fft.irfft2` on `complex128` pow2 and smooth shapes."""
+    """Probe 2D `np.fft.irfft2` on `complex128` pow2 (and smooth on x86-64) shapes."""
     rng = np.random.default_rng(PROBE_FFT_SEED + 16)
     results: list[np.ndarray] = []
-    for r, c in (*PROBE_FFT2_SHAPES, PROBE_FFT2_SMOOTH_SHAPE):
+    shapes = (*PROBE_FFT2_SHAPES, PROBE_FFT2_SMOOTH_SHAPE) if ON_X86_64 else PROBE_FFT2_SHAPES
+    for r, c in shapes:
         m = c // 2 + 1
         x = rng.standard_normal((r, m)) + 1j * rng.standard_normal((r, m))
         results.append(np.fft.irfft2(x, s=(r, c), norm="ortho"))

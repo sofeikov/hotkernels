@@ -52,6 +52,7 @@ from hotkernels.hooks import (
     LOG1P,
     NONZERO_1D,
     ON_ARM64,
+    ON_X86_64,
     POW_INT_MAX_ABS_K,
     POWER,
     REDUCEAT_ANY_RUN_MAX_N,
@@ -13126,10 +13127,10 @@ def fft2_inexact_cases(op: str) -> Iterator[Case]:
     large_shape = (1024, 512) if not is_real_in else (1024, 1024)
     yield Case(op, f"np.fft.{op}{large_shape} transpose path", make_2d(large_shape),
                partial(_fft_call, fn, {"norm": "ortho"}), k_c128, tolerance=tol_c128)
-    # Smooth 2-3-5 shapes.
+    # Smooth 2-3-5 shapes (taken on x86-64; left to NumPy on ARM64).
     for shape in ((12, 30), (24, 15 if not (is_real_in or is_irfft) else 20)):
         yield Case(op, f"np.fft.{op}{shape} smooth", make_2d(shape),
-                   partial(_fft_call, fn, {}), k_c128, tolerance=tol_c128)
+                   partial(_fft_call, fn, {}), k_c128 if ON_X86_64 else None, tolerance=tol_c128)
     # Single-precision complex64 / float32.
     for shape in ((16, 32), (64, 64)):
         yield Case(op, f"np.fft.{op}{shape} c64/f32", make_2d(shape, single=True),
