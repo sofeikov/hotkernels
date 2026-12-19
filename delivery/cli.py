@@ -92,7 +92,7 @@ def check(
                                                  "so a read or write past one crashes."),
     memory_only: bool = typer.Option(False, help="Skip plain-NumPy comparison and result hashing; exercise "
                                                  "hotkernels for memory safety and dispatch counts only."),
-    shard: Optional[str] = typer.Option(None, help="Run one 1-based slice of the cases, e.g. `1/3`."),
+    shard: Optional[str] = typer.Option(None, help="Run one or more 1-based slices of the cases, e.g. `1/3` or `1-2/5`."),
 ) -> None:
     """Run every hooked NumPy call with and without hotkernels and compare them.
 
@@ -105,7 +105,7 @@ def check(
             (delivery/guard_pages.c) around hotkernels calls in every process
             that runs cases.
         memory_only: Whether to skip the plain-NumPy pass and result hashing.
-        shard: Optional 1-based `INDEX/TOTAL` slice for splitting across runners.
+        shard: Optional 1-based `INDICES/TOTAL` slice (e.g. `1/3`, `1-2/5`) for splitting across runners.
     """
     parsed_shard = None
     if shard is not None:
@@ -121,7 +121,7 @@ def check(
         # This process runs the checks of install() and, with --jobs 1, every case.
         GP.load(allocator)
         log.info("guard pages: every hotkernels array ends at an inaccessible page")
-    run_install_checks = not only and not case and (parsed_shard is None or parsed_shard[0] == 1)
+    run_install_checks = not only and not case and (parsed_shard is None or parsed_shard.total in parsed_shard.indices)
     if run_install_checks:
         with GP.active():
             installation = [C.installation_checks()]
@@ -152,7 +152,7 @@ def sanitize(
                              help="Worker processes. Default: one per core. 1 runs everything in one process."),
     memory_only: bool = typer.Option(False, help="Skip plain-NumPy comparison and result hashing; exercise "
                                                  "hotkernels under the sanitizers only."),
-    shard: Optional[str] = typer.Option(None, help="Run one 1-based slice of the cases, e.g. `1/2`."),
+    shard: Optional[str] = typer.Option(None, help="Run one or more 1-based slices of the cases, e.g. `1/2` or `1-2/5`."),
 ) -> None:
     """Build hotkernels with AddressSanitizer and UndefinedBehaviorSanitizer and run `delivery check` on it.
 
@@ -164,7 +164,7 @@ def sanitize(
         case: Text a case's label must contain.
         jobs: Number of worker processes of the check.
         memory_only: Whether to skip the plain-NumPy pass and result hashing.
-        shard: Optional 1-based `INDEX/TOTAL` slice for splitting across runners.
+        shard: Optional 1-based `INDICES/TOTAL` slice (e.g. `1/3`, `1-2/5`) for splitting across runners.
     """
     if shard is not None:
         try:

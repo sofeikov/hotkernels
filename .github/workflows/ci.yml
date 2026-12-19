@@ -184,8 +184,9 @@ jobs:
           uv run --python ${{ matrix.python }} --group dev --no-sync python -m prototypes.lazy.build_replay
           uv run --python ${{ matrix.python }} --group dev --no-sync pytest -n 2 tests/test_lazy_replay_pep523.py tests/test_lazy_replay_parity.py tests/test_lazy_replay_large.py tests/test_lazy_replay_cache.py tests/test_lazy_replay_reductions.py tests/test_lazy_loop_bench.py tests/test_lazy_loop_writes.py tests/test_lazy_loop_ir.py tests/test_lazy_dependences.py tests/test_lazy_loop_transforms.py tests/test_lazy_loop_convergence.py
 
-  # Every hooked NumPy call and NumPy's own test suite on ARM64 macOS, on the
-  # NumPy in uv.lock. Runs alongside `judge` and `numpy-range`.
+  # Every hooked NumPy call on ARM64 macOS, on the NumPy in uv.lock and Python
+  # 3.14 (matching release.yml's cache). Runs alongside `numpy-tests`, `judge`,
+  # and `numpy-range`.
   delivery:
     needs: [runner, scope]
     if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.package_tests == 'true')
@@ -199,16 +200,34 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
+          cache-suffix: delivery-3.14
       - name: Use persistent uv cache on self-hosted Mac
         if: needs.runner.outputs.runner == 'hotkernels-mac'
         run: echo "UV_CACHE_DIR=$HOME/.cache/uv" >> "$GITHUB_ENV"
       # Every hooked NumPy call, with and without hotkernels installed, on the
       # NumPy in uv.lock.
-      - run: uv run delivery check --jobs "$DELIVERY_JOBS"
-      # NumPy's own test suite, with and without hotkernels installed; a test
-      # whose outcome differs is run again before it fails the job. The two
-      # runs are made at the same time. See docs/numpy-tests-ci-design.md.
-      - run: uv run --no-sync delivery numpy-tests
+      - run: uv run --python 3.14 delivery check --jobs "$DELIVERY_JOBS"
+
+  # NumPy's own test suite on ARM64 macOS, with and without hotkernels; a test
+  # whose outcome differs is run again before it fails the job. The two runs
+  # are made at the same time. Waits for `judge` so the initial macOS burst
+  # stays at six jobs on the six-runner Mac (keeping `judge` and release.yml's
+  # `build` out of the queue) while still running in parallel with `delivery`
+  # and finishing before it. See docs/numpy-tests-ci-design.md.
+  numpy-tests:
+    needs: [runner, scope, judge]
+    if: always() && needs.runner.result == 'success' && needs.scope.result == 'success' && needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.package_tests == 'true')
+    runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
+          cache-suffix: delivery-3.14
+      - name: Use persistent uv cache on self-hosted Mac
+        if: needs.runner.outputs.runner == 'hotkernels-mac'
+        run: echo "UV_CACHE_DIR=$HOME/.cache/uv" >> "$GITHUB_ENV"
+      - run: uv run --python 3.14 delivery numpy-tests
 
   # The same check at both ends of the NumPy range hotkernels claims: exactly
   # the floor of `numpy` in hotkernels/pyproject.toml, and the newest release

@@ -40,14 +40,12 @@ The README says "about ten minutes"; that figure is older than the current machi
 
 | Workflow | Job | Runs on | What it tests |
 |---|---|---|---|
-| `ci.yml` | `delivery` | Apple Silicon, chosen by `pick-runner.yml` | The package built from the checkout |
+| `ci.yml` | `numpy-tests` | Apple Silicon, chosen by `pick-runner.yml` (Python 3.14) | The package built from the checkout |
 | `ci.yml` | `numpy-tests-linux` | `ubuntu-latest`, x86-64 | The package built from the checkout |
-| `release.yml` | `test` | Apple Silicon, per Python 3.11 to 3.14 (tags / rehearsals; PRs use `ci.yml` `delivery` on macOS and `test-linux` on all four Python versions) | Each macOS release wheel |
+| `release.yml` | `test` | Apple Silicon, per Python 3.11 to 3.14 (tags / rehearsals; PRs use `ci.yml` `numpy-tests` on macOS and `test-linux` on all four Python versions) | Each macOS release wheel |
 | `release.yml` | `test-linux` | `ubuntu-latest`, per Python 3.11 to 3.14 | Each Linux release wheel |
 
-On macOS and in the release jobs it runs right after `delivery check` (`uv run --no-sync delivery numpy-tests`), sharing the runner; on Linux `ci.yml` runs it in its own parallel `numpy-tests-linux` job. The initial pair of runs accepts `--jobs` to run each suite with `pytest-xdist` workers when available (defaulting to `1` per concurrent suite, since xdist collection overhead offsets the gain on the full suite); differing-test reruns always execute serially in a single process. The `pypi` and `testpypi` jobs already need `test` and `test-linux`, so a release cannot skip the suite.
-
-A step in an existing job, not a job of its own: a new macOS job waits for a runner of its own, which on GitHub's hosted runners can take a quarter of an hour (see `pick-runner.yml`). A step adds two to three minutes to a job that has its runner already.
+In `ci.yml`, both macOS (`numpy-tests` on Python 3.14) and Linux (`numpy-tests-linux`) run the suite in parallel with `delivery check` on a runner of their own (on macOS, `numpy-tests` waits for `judge` first so the initial burst stays at six jobs on the six-runner Mac while still finishing before `delivery`); in the release jobs it runs right after `delivery check` (`uv run --no-sync delivery numpy-tests`), sharing the runner. The initial pair of runs accepts `--jobs` to run each suite with `pytest-xdist` workers when available (defaulting to `1` per concurrent suite, since xdist collection overhead offsets the gain on the full suite); differing-test reruns always execute serially in a single process. The `pypi` and `testpypi` jobs already need `test` and `test-linux`, so a release cannot skip the suite.
 
 The suite runs on the NumPy in `uv.lock`, on the Python the job uses. The `numpy-range` job keeps checking both ends of the supported range with `delivery check`.
 

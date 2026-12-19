@@ -12,6 +12,7 @@ delivering nothing.
 """
 from __future__ import annotations
 
+import array
 import functools
 import hashlib
 import logging
@@ -41,7 +42,9 @@ log = logging.getLogger(__name__)
 # Bytes of a digest that stands in for an array's contents.
 DIGEST_BYTES = 16
 # Largest buffer (bytes) compared directly as raw bytes instead of hashing with blake2b.
-_INLINE_BYTES = 64
+_INLINE_BYTES = 256
+# Minimum length for hashing homogeneous Python float/bool/int sequences through a C buffer.
+_SEQUENCE_FAST_MIN = 16
 # Longest description of a value shown in a failure.
 SHOWN_CHARACTERS = 300
 
@@ -187,6 +190,40 @@ def _array_contents(array: np.ndarray) -> bytes | str:
         return hashlib.blake2b(contiguous.tobytes(), digest_size=DIGEST_BYTES).digest()
 
 
+def _describe_homogeneous_sequence(type_name: str, seq: list | tuple) -> tuple | None:
+    """Hash a homogeneous float, bool, or fixed-width int sequence via a C buffer.
+
+    Returns None for mixed types, object elements, or arbitrary-precision ints
+    that do not fit in int64 or uint64, so `describe()` falls back to recursive
+    per-element descriptions.
+
+    Args:
+        type_name: `"list"` or `"tuple"`.
+        seq: Non-empty sequence longer than `_SEQUENCE_FAST_MIN`.
+
+    Returns:
+        A comparable descriptor tuple, or None to use element-wise comparison.
+    """
+    types = set(map(type, seq))
+    if len(types) != 1:
+        return None
+    elem_type = next(iter(types))
+    if elem_type is float:
+        buf = array.array("d", seq)
+        return (type_name, "float_seq", len(seq), hashlib.blake2b(buf, digest_size=DIGEST_BYTES).digest())
+    if elem_type is bool:
+        buf = bytes(seq)
+        return (type_name, "bool_seq", len(seq), hashlib.blake2b(buf, digest_size=DIGEST_BYTES).digest())
+    if elem_type is int:
+        for typecode in ("q", "Q"):
+            try:
+                buf = array.array(typecode, seq)
+            except OverflowError:
+                continue
+            return (type_name, "int_seq", len(seq), typecode, hashlib.blake2b(buf, digest_size=DIGEST_BYTES).digest())
+    return None
+
+
 def describe(value: object) -> tuple:
     """Reduce a value to a comparable description.
 
@@ -223,6 +260,10 @@ def describe(value: object) -> tuple:
             data = value.tobytes()
         return ("scalar", value_type.__name__, value.dtype.str, data)
     if value_type is tuple or value_type is list:
+        if len(value) > _SEQUENCE_FAST_MIN:
+            fast = _describe_homogeneous_sequence(value_type.__name__, value)
+            if fast is not None:
+                return fast
         return (value_type.__name__, tuple(describe(item) for item in value))
     if isinstance(value, (tuple, list)):
         return (value_type.__name__, tuple(describe(item) for item in value))
@@ -1011,34 +1052,74 @@ def installation_checks() -> Summary:
     return Summary(INSTALLATION, len(checks), 0, failures)
 
 
-# Separator between index and total in a `--shard` argument such as "1/3".
+# Separator between index spec and total in a `--shard` argument such as "1/3".
 SHARD_SEPARATOR = "/"
+# Separator between start and end of an inclusive slice range such as "1-2/5".
+SHARD_RANGE_SEPARATOR = "-"
+# Separator between disjoint indices or ranges such as "1,3/4".
+SHARD_LIST_SEPARATOR = ","
 
 
-def parse_shard(spec: str) -> tuple[int, int]:
-    """Parse a 1-based shard specification of the form `INDEX/TOTAL`.
+@dataclass(frozen=True)
+class ShardSpec:
+    """One or more 1-based slices drawn from a partition of `total` equal shards."""
+
+    # Sorted, unique 1-based shard indices in `1..total`.
+    indices: tuple[int, ...]
+    # Total number of shards in the partition, at least 1.
+    total: int
+
+
+def parse_shard(spec: str) -> ShardSpec:
+    """Parse a 1-based shard specification such as `1/3`, `1-2/5`, or `1,3/4`.
 
     Args:
-        spec: Text such as `"1/3"`.
+        spec: Text of the form `INDICES/TOTAL`, where `INDICES` is a
+            comma-separated list of positive integers or inclusive `START-END`
+            ranges, and `TOTAL` is a positive integer.
 
     Returns:
-        `(index, total)` where `1 <= index <= total`.
+        A `ShardSpec` with sorted, unique indices in `1..total`.
 
     Raises:
-        ValueError: `spec` is not two positive integers separated by `/`, or
-            `index` exceeds `total`.
+        ValueError: `spec` is malformed, contains empty/non-digit tokens,
+            out-of-range indices, descending ranges, or overlapping/duplicate
+            indices.
     """
     parts = spec.split(SHARD_SEPARATOR)
-    if len(parts) != 2 or not all(part.isdigit() for part in parts):
-        raise ValueError(f"expected INDEX/TOTAL, got {spec!r}")
-    index, total = int(parts[0]), int(parts[1])
-    if total < 1 or index < 1 or index > total:
-        raise ValueError(f"shard index must be between 1 and total (>= 1), got {spec!r}")
-    return index, total
+    if len(parts) != 2 or not parts[1].isdigit():
+        raise ValueError(f"expected INDICES/TOTAL, got {spec!r}")
+    index_spec, total_text = parts
+    total = int(total_text)
+    if total < 1:
+        raise ValueError(f"shard total must be at least 1, got {spec!r}")
+    tokens = index_spec.split(SHARD_LIST_SEPARATOR)
+    if not index_spec or any(not token for token in tokens):
+        raise ValueError(f"expected INDICES/TOTAL, got {spec!r}")
+    seen: set[int] = set()
+    for token in tokens:
+        bounds = token.split(SHARD_RANGE_SEPARATOR)
+        if len(bounds) == 1:
+            if not bounds[0].isdigit():
+                raise ValueError(f"invalid shard index {token!r} in {spec!r}")
+            start = end = int(bounds[0])
+        elif len(bounds) == 2 and bounds[0].isdigit() and bounds[1].isdigit():
+            start, end = int(bounds[0]), int(bounds[1])
+            if start > end:
+                raise ValueError(f"shard range start exceeds end in {spec!r}")
+        else:
+            raise ValueError(f"invalid shard token {token!r} in {spec!r}")
+        if start < 1 or end > total:
+            raise ValueError(f"shard index must be between 1 and {total}, got {spec!r}")
+        for index in range(start, end + 1):
+            if index in seen:
+                raise ValueError(f"duplicate or overlapping shard index {index} in {spec!r}")
+            seen.add(index)
+    return ShardSpec(tuple(sorted(seen)), total)
 
 
 def _select_tasks(work: list[tuple[str, bool]],
-                  shard: tuple[int, int] | None) -> list[tuple[str, bool, int]]:
+                  shard: ShardSpec | None) -> list[tuple[str, bool, int]]:
     """Return the `(operation, inexact, block)` slices assigned to this shard.
 
     Blocks are interleaved across operations before slicing so every shard gets
@@ -1047,7 +1128,7 @@ def _select_tasks(work: list[tuple[str, bool]],
 
     Args:
         work: Ordered `(operation, inexact)` pairs.
-        shard: Optional 1-based `(index, total)` slice.
+        shard: Optional parsed `ShardSpec`.
 
     Returns:
         Ordered `(operation, inexact, block)` tuples to execute.
@@ -1057,12 +1138,12 @@ def _select_tasks(work: list[tuple[str, bool]],
              for operation, inexact in work]
     if shard is None:
         return tasks
-    index, total = shard
-    return tasks[index - 1::total]
+    chosen = {index - 1 for index in shard.indices}
+    return [task for pos, task in enumerate(tasks) if pos % shard.total in chosen]
 
 
 def run(operations: dict, inexact_operations: dict, keep: Callable[[Case], bool],
-        memory_only: bool = False, shard: tuple[int, int] | None = None) -> Iterator[Summary]:
+        memory_only: bool = False, shard: ShardSpec | None = None) -> Iterator[Summary]:
     """Run every operation, the exact kernels first.
 
     Args:
@@ -1071,7 +1152,7 @@ def run(operations: dict, inexact_operations: dict, keep: Callable[[Case], bool]
         inexact_operations: The same for cases run under install(inexact=True).
         keep: Says which cases to run.
         memory_only: When True, skip the plain-NumPy pass and result hashing.
-        shard: Optional 1-based `(index, total)` slice of the work.
+        shard: Optional parsed `ShardSpec` selecting slices of the work.
 
     Yields:
         One summary per operation that had at least one case to run.
@@ -1163,7 +1244,7 @@ def _merge(parts: list[Summary]) -> Summary:
 
 def run_parallel(operations: dict, inexact_operations: dict, keep: CaseFilter, jobs: int,
                  guard_pages: Path | None = None, memory_only: bool = False,
-                 shard: tuple[int, int] | None = None) -> Iterator[Summary]:
+                 shard: ShardSpec | None = None) -> Iterator[Summary]:
     """Run every operation in worker processes, each split into shares.
 
     Each share installs and uninstalls hotkernels in its own process, as
@@ -1180,7 +1261,7 @@ def run_parallel(operations: dict, inexact_operations: dict, keep: CaseFilter, j
             each worker loads and enables around hotkernels calls; None for
             NumPy's own.
         memory_only: When True, skip the plain-NumPy pass and result hashing.
-        shard: Optional 1-based `(index, total)` slice of the work.
+        shard: Optional parsed `ShardSpec` selecting slices of the work.
 
     Yields:
         One summary per operation that had at least one case to run, in the
