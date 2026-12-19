@@ -4061,6 +4061,54 @@ static bool quantile_lerp_f32_to_f64(float a, float b, double t, double *result)
     return true;
 }
 
+// Set by prepare_quantile / prepare_percentile to match NumPy 2.3 vs 2.4+ scalar
+// q casting for float32 inputs.
+static bool quantile_f32_casts_scalar_q = false;
+static bool percentile_f32_casts_weak_q = false;
+
+static void prepare_quantile(PyObject *object) {
+    quantile_f32_casts_scalar_q = false;
+    const npy_intp n = 2;
+    PyObject *arr = PyArray_SimpleNew(1, &n, NPY_FLOAT);
+    PyObject *q = PyArrayScalar_New(Float64);
+    if (arr != NULL && q != NULL) {
+        float *p = PyArray_DATA((PyArrayObject *)arr);
+        p[0] = 1.0f;
+        p[1] = 2.0f;
+        PyArrayScalar_ASSIGN(q, Float64, 0.3);
+        PyObject *args[2] = {arr, q};
+        PyObject *res = PyObject_Vectorcall(object, args, 2, NULL);
+        if (res != NULL) {
+            quantile_f32_casts_scalar_q = Py_IS_TYPE(res, &PyFloat32ArrType_Type);
+            Py_DECREF(res);
+        }
+    }
+    Py_XDECREF(q);
+    Py_XDECREF(arr);
+    PyErr_Clear();
+}
+
+static void prepare_percentile(PyObject *object) {
+    percentile_f32_casts_weak_q = false;
+    const npy_intp n = 49;
+    PyObject *arr = PyArray_SimpleNew(1, &n, NPY_FLOAT);
+    PyObject *q = PyFloat_FromDouble(30.0);
+    if (arr != NULL && q != NULL) {
+        float *p = PyArray_DATA((PyArrayObject *)arr);
+        for (npy_intp i = 0; i < n; i++) p[i] = (float)i;
+        PyObject *args[2] = {arr, q};
+        PyObject *res = PyObject_Vectorcall(object, args, 2, NULL);
+        if (res != NULL && Py_IS_TYPE(res, &PyFloat32ArrType_Type)) {
+            const float expected_cast = 48.0f * (30.0f / 100.0f);
+            percentile_f32_casts_weak_q = PyArrayScalar_VAL(res, Float32) == expected_cast;
+        }
+        Py_XDECREF(res);
+    }
+    Py_XDECREF(q);
+    Py_XDECREF(arr);
+    PyErr_Clear();
+}
+
 static bool quantile_read(PyObject *given, bool percent, bool input_f32, quantile_q *q) {
     const long whole_max = percent ? PERCENTILE_WHOLE_MAX : QUANTILE_WHOLE_MAX;
     PyObject *const *items = NULL;
@@ -4097,6 +4145,30 @@ static bool quantile_read(PyObject *given, bool percent, bool input_f32, quantil
         }
     } else if (input_f32 && Py_IS_TYPE(given, &PyFloat32ArrType_Type)) {
         f32_scalar = PyArrayScalar_VAL(given, Float32);
+        f32_numbers = &f32_scalar;
+        count = 1;
+        q->dims = 0;
+        q->q_is_f32 = true;
+    } else if (input_f32 && !percent && quantile_f32_casts_scalar_q &&
+               (PyFloat_CheckExact(given) || Py_IS_TYPE(given, &PyFloat64ArrType_Type))) {
+        double given_value;
+        bool whole;
+        if (!quantile_number(given, whole_max, &given_value, &whole)) HK_DECLINE(false);
+        const double mag = fabs(given_value);
+        if (given_value != 0.0 && (mag < (double)FLT_MIN || mag >= HK_FLOAT32_OVERFLOW)) HK_DECLINE(false);
+        f32_scalar = (float)given_value;
+        f32_numbers = &f32_scalar;
+        count = 1;
+        q->dims = 0;
+        q->q_is_f32 = true;
+    } else if (input_f32 && percent && percentile_f32_casts_weak_q &&
+               (PyFloat_CheckExact(given) || PyLong_CheckExact(given))) {
+        double given_value;
+        bool whole;
+        if (!quantile_number(given, whole_max, &given_value, &whole)) HK_DECLINE(false);
+        const double mag = fabs(given_value);
+        if (given_value != 0.0 && (mag < (double)FLT_MIN || mag >= HK_FLOAT32_OVERFLOW)) HK_DECLINE(false);
+        f32_scalar = (float)given_value;
         f32_numbers = &f32_scalar;
         count = 1;
         q->dims = 0;
@@ -6077,8 +6149,8 @@ static hk_function functions[F_COUNT] = {
     [F_ROUND] = {"round", call_round, NULL, NULL, NULL, NULL},
     [F_AROUND] = {"around", call_around, NULL, NULL, NULL, NULL},
     [F_MEDIAN] = {"median", call_median, NULL, NULL, NULL, NULL},
-    [F_QUANTILE] = {"quantile", call_quantile, NULL, NULL, NULL, NULL},
-    [F_PERCENTILE] = {"percentile", call_percentile, NULL, NULL, NULL, NULL},
+    [F_QUANTILE] = {"quantile", call_quantile, prepare_quantile, NULL, NULL, NULL},
+    [F_PERCENTILE] = {"percentile", call_percentile, prepare_percentile, NULL, NULL, NULL},
     [F_UNIQUE] = {"unique", call_unique, NULL, NULL, NULL, NULL},
     [F_SORT] = {"sort", call_sort, NULL, NULL, NULL, NULL},
     [F_NANMEAN] = {"nanmean", call_nanmean, prepare_nan_function, NULL, NULL, NULL},

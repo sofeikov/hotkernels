@@ -2331,6 +2331,16 @@ _EXACT_FLOAT32_INT_LIMIT = 1 << 24
 _FLOAT32_OVERFLOW = 3.4028235677973366e38
 
 
+# NumPy 2.3 casts scalar float/np.float64 q in np.quantile and weak scalar q
+# in np.percentile to float32 for float32 inputs; NumPy 2.4+ uses weak-scalar
+# promotion instead. Mirror prepare_quantile / prepare_percentile.
+_QUANTILE_F32_CASTS_SCALAR_Q = np.quantile(np.array([1.0, 2.0], np.float32), np.float64(0.3)).dtype == np.float32
+_PERCENTILE_F32_CASTS_WEAK_Q = (
+    np.percentile(np.arange(49, dtype=np.float32), 30.0)
+    == np.float32(np.float32(48.0) * (np.float32(30.0) / np.float32(100.0)))
+)
+
+
 def _quantile_q_values(q: object, percent: bool, input_f32: bool = False) -> tuple[list[float], bool, bool, bool] | None:
     """Read q as the binding reads it (quantile_read in hook_function.c).
 
@@ -2362,6 +2372,20 @@ def _quantile_q_values(q: object, percent: bool, input_f32: bool = False) -> tup
     elif input_f32 and type(q) is np.float32:
         q_is_f32 = True
         items = [q]
+    elif input_f32 and not percent and _QUANTILE_F32_CASTS_SCALAR_Q and type(q) in (float, np.float64):
+        d = float(q)
+        if d != 0.0 and (abs(d) < _FLT_MIN or abs(d) >= _FLOAT32_OVERFLOW):
+            return None
+        q_is_f32 = True
+        items = [np.float32(d)]
+    elif input_f32 and percent and _PERCENTILE_F32_CASTS_WEAK_Q and type(q) in (float, int):
+        if type(q) is int and not 0 <= q <= whole_max:
+            return None
+        d = float(q)
+        if d != 0.0 and (abs(d) < _FLT_MIN or abs(d) >= _FLOAT32_OVERFLOW):
+            return None
+        q_is_f32 = True
+        items = [np.float32(d)]
     else:
         items = [q]
         weak_q = type(q) in (float, int)

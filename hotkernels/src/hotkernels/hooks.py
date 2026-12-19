@@ -1268,11 +1268,12 @@ def _quantile() -> list:
 
 
 def _quantile_f32() -> list:
-    """Probe `np.quantile` on float32 covering weak_q, float64 list, int list, and float32 q array."""
+    """Probe `np.quantile` on float32 covering weak_q, np.float64, float64 list, int list, and float32 q array."""
     x = _shuffled_halves(PROBE_N).astype(np.float32)
     x_odd = _shuffled_halves(PROBE_N - 1).astype(np.float32)
     return [
         np.quantile(x, PROBE_QUANTILE),
+        np.quantile(x_odd, np.float64(PROBE_QUANTILE)),
         np.quantile(x_odd, list(PROBE_QUANTILES)),
         np.quantile(x, [0, 1]),
         np.quantile(x_odd, np.array(PROBE_QUANTILES, dtype=np.float32)),
@@ -1290,11 +1291,13 @@ def _percentile() -> list:
 
 
 def _percentile_f32() -> list:
-    """Probe `np.percentile` on float32 covering weak_q, int list, and float32 q array."""
+    """Probe `np.percentile` on float32 covering weak_q, np.float64, int list, and float32 q array."""
     x = _shuffled_halves(PROBE_N).astype(np.float32)
     x_odd = _shuffled_halves(PROBE_N - 1).astype(np.float32)
     return [
         np.percentile(x, PROBE_PERCENTILE),
+        np.percentile(np.arange(49, dtype=np.float32), 30.0),
+        np.percentile(x_odd, np.float64(30.0)),
         np.percentile(x_odd, list(PROBE_PERCENTILES)),
         np.percentile(x_odd, np.array(PROBE_PERCENTILES, dtype=np.float32)),
     ]
