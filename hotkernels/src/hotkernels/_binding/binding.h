@@ -119,6 +119,9 @@ typedef enum {
     HK_FFT_SMOOTH_INEXACT_C128, HK_IFFT_SMOOTH_INEXACT_C128,
     HK_RFFT_SMOOTH_INEXACT_F64, HK_IRFFT_SMOOTH_INEXACT_C128,
     HK_FFT_INEXACT_C64, HK_IFFT_INEXACT_C64, HK_RFFT_INEXACT_F32, HK_IRFFT_INEXACT_C64,
+    HK_RFFT_COLS_INEXACT_F64, HK_IRFFT_COLS_INEXACT_C128,
+    HK_FFT2_INEXACT_C128, HK_IFFT2_INEXACT_C128, HK_RFFT2_INEXACT_F64, HK_IRFFT2_INEXACT_C128,
+    HK_FFT2_INEXACT_C64, HK_IFFT2_INEXACT_C64, HK_RFFT2_INEXACT_F32, HK_IRFFT2_INEXACT_C64,
     // One-dimensional np.nonzero on ARM64, in place of HK_NONZERO_BOOL, which
     // serves it on x86-64 (hook_method.c).
     HK_NONZERO_FROM_BOOL,
@@ -189,6 +192,7 @@ typedef enum {
     HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_TAKE, HK_OP_TAKE_ALONG_AXIS, HK_OP_NANMEAN, HK_OP_NANVAR, HK_OP_SCATTER, HK_OP_LEXSORT,
     HK_OP_NANARGMAX, HK_OP_MEAN, HK_OP_VAR, HK_OP_STD, HK_OP_FLATNONZERO, HK_OP_IX,
     HK_OP_FFT, HK_OP_IFFT, HK_OP_RFFT, HK_OP_IRFFT,
+    HK_OP_FFT2, HK_OP_IFFT2, HK_OP_RFFT2, HK_OP_IRFFT2,
     // bottleneck's functions: a call counted here was left to bottleneck.
     HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX, HK_OP_BN_NANMEDIAN,
     HK_OPERATION_COUNT
@@ -1184,6 +1188,10 @@ PyObject *hk_try_fft_fft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwna
 PyObject *hk_try_fft_ifft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
 PyObject *hk_try_fft_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
 PyObject *hk_try_fft_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
+PyObject *hk_try_fft_fft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
+PyObject *hk_try_fft_ifft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
+PyObject *hk_try_fft_rfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
+PyObject *hk_try_fft_irfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames);
 
 // The hooks of each kind, each array ended by an entry with a NULL name.
 extern hk_hook hk_slot_hooks[];

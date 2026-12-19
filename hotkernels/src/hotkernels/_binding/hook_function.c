@@ -28,6 +28,7 @@ enum {
     F_NANARGMAX, F_MEAN, F_VAR, F_STD, F_FLATNONZERO, F_IX,
     F_TAKE_ALONG_AXIS,
     F_FFT_FFT, F_FFT_IFFT, F_FFT_RFFT, F_FFT_IRFFT,
+    F_FFT_FFT2, F_FFT_IFFT2, F_FFT_RFFT2, F_FFT_IRFFT2,
     F_COUNT
 };
 
@@ -6074,6 +6075,34 @@ static PyObject *call_fft_irfft(HK_VECTORCALL_PARAMETERS) {
     return functions[F_FFT_IRFFT].original(callable, args, nargsf, kwnames);
 }
 
+static PyObject *call_fft_fft2(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = hk_try_fft_fft2(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_FFT2);
+    return functions[F_FFT_FFT2].original(callable, args, nargsf, kwnames);
+}
+
+static PyObject *call_fft_ifft2(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = hk_try_fft_ifft2(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_IFFT2);
+    return functions[F_FFT_IFFT2].original(callable, args, nargsf, kwnames);
+}
+
+static PyObject *call_fft_rfft2(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = hk_try_fft_rfft2(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_RFFT2);
+    return functions[F_FFT_RFFT2].original(callable, args, nargsf, kwnames);
+}
+
+static PyObject *call_fft_irfft2(HK_VECTORCALL_PARAMETERS) {
+    PyObject *result = hk_try_fft_irfft2(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL) return result;
+    hk_pass(HK_OP_IRFFT2);
+    return functions[F_FFT_IRFFT2].original(callable, args, nargsf, kwnames);
+}
+
 // ----------------------------------------------------------------- the hook
 
 static hk_function functions[F_COUNT] = {
@@ -6113,6 +6142,10 @@ static hk_function functions[F_COUNT] = {
     [F_FFT_IFFT] = {"ifft", call_fft_ifft, NULL, NULL, NULL, "numpy.fft"},
     [F_FFT_RFFT] = {"rfft", call_fft_rfft, NULL, NULL, NULL, "numpy.fft"},
     [F_FFT_IRFFT] = {"irfft", call_fft_irfft, NULL, NULL, NULL, "numpy.fft"},
+    [F_FFT_FFT2] = {"fft2", call_fft_fft2, NULL, NULL, NULL, "numpy.fft"},
+    [F_FFT_IFFT2] = {"ifft2", call_fft_ifft2, NULL, NULL, NULL, "numpy.fft"},
+    [F_FFT_RFFT2] = {"rfft2", call_fft_rfft2, NULL, NULL, NULL, "numpy.fft"},
+    [F_FFT_IRFFT2] = {"irfft2", call_fft_irfft2, NULL, NULL, NULL, "numpy.fft"},
 };
 
 // Return the address of the call pointer inside a callable object, or NULL
@@ -6200,5 +6233,9 @@ hk_hook hk_function_hooks[] = {
     {"function.fft.ifft", function_apply, function_remove, F_FFT_IFFT, false},
     {"function.fft.rfft", function_apply, function_remove, F_FFT_RFFT, false},
     {"function.fft.irfft", function_apply, function_remove, F_FFT_IRFFT, false},
+    {"function.fft.fft2", function_apply, function_remove, F_FFT_FFT2, false},
+    {"function.fft.ifft2", function_apply, function_remove, F_FFT_IFFT2, false},
+    {"function.fft.rfft2", function_apply, function_remove, F_FFT_RFFT2, false},
+    {"function.fft.irfft2", function_apply, function_remove, F_FFT_IRFFT2, false},
     {NULL, NULL, NULL, 0, false},
 };

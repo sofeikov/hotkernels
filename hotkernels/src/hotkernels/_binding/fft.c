@@ -1,4 +1,5 @@
-// FFT hooks for `np.fft.fft`, `np.fft.ifft`, `np.fft.rfft`, and `np.fft.irfft`,
+// FFT hooks for `np.fft.fft`, `np.fft.ifft`, `np.fft.rfft`, `np.fft.irfft`,
+// `np.fft.fft2`, `np.fft.ifft2`, `np.fft.rfft2`, and `np.fft.irfft2`,
 // active only under `hotkernels.install(inexact=True)`. See docs/fft-design.md.
 //
 // Dispatch summary:
@@ -8,13 +9,20 @@
 //   <= n <= HK_FFT_MAX_N`).
 // - `fft_cols_inexact_c128`: zero-transpose cross-column batch `fft` / `ifft`
 //   along non-last axes (`(outer, rows, inner)` with `inner >= 2`, power-of-two
-//   `1 <= rows <= HK_FFT_COLS_MAX_ROWS`, `complex128` and `float64`).
+//   `1 <= rows <= HK_FFT_COLS_MAX_ROWS`, `complex128` and `float64`), plus
+//   non-last-axis `rfft` / `irfft` (`HK_FFT_RFFT_MIN_N <= rows <=
+//   HK_FFT_COLS_MAX_ROWS`, pair-of-columns packing for even `inner` and
+//   even/odd row packing for odd `inner`).
 // - `fft_smooth_inexact_c128`: single-transform 2-3-5 smooth composite
 //   `complex128` and `float64` `fft` / `ifft` (`1 <= n <= HK_FFT_MAX_N`) and
 //   even smooth `rfft` / `irfft` (`HK_FFT_RFFT_MIN_N <= n <= HK_FFT_MAX_N`).
 // - `fft_inexact_c64`: single and last-axis batched power-of-two `complex64`
 //   and `float32` `fft` / `ifft` / `rfft` / `irfft` (`<= HK_FFT_MAX_N`).
-// - Supports `n=` truncation and zero-padding for positive `n`.
+// - Direct 2D `fft2` / `ifft2` / `rfft2` / `irfft2`: chains row 1D FFTs and
+//   `fft_cols_inexact_c128` below the transpose threshold, and uses
+//   padded-stride cache-blocked transposes + 1D row FFTs above it (and for
+//   smooth `s[0]` and `complex64` / `float32`).
+// - Supports `n=` / `s=` truncation and zero-padding for positive lengths.
 //
 // Twiddle tables are computed once lazily and published lock-free. Large scratch
 // buffers live in a thread-local buffer offset away from 4K page boundaries to
@@ -45,6 +53,18 @@ _Static_assert(HK_FFT_MAX_N == ((size_t)1 << HK_FFT_MAX_LOG2),
 #define HK_FFT_STACK_SCRATCH_N 256
 // Minimum complex elements for releasing the Python GIL.
 #define HK_FFT_GIL_MIN_ELEMENTS 256
+// Thresholds for switching direct 2D `c128`/`f64` transforms from the
+// zero-transpose `row_fft + fft_cols` path to padded-stride cache-blocked
+// transpose + 1D row FFT. On ARM64, keeping pow2 2D transforms on
+// `fft_cols_inexact_c128` avoids the extra transpose pass over M1 Pro's SLC.
+#if defined(__aarch64__)
+#define HK_FFT2_TRANSPOSE_MIN_ROWS (HK_FFT_COLS_MAX_ROWS + 1)
+#else
+#define HK_FFT2_TRANSPOSE_MIN_ROWS 1024
+#endif
+#define HK_FFT2_TRANSPOSE_MIN_COLS 512
+// Row/column tile width for cache-blocked 2D transposes.
+#define HK_FFT2_TILE_B 16
 // Open-addressed hash cache slots for smooth 2-3-5 twiddle tables.
 #define HK_FFT_SMOOTH_CACHE_SLOTS 512
 #define HK_FFT_SMOOTH_PROBE_STEPS 16
@@ -97,10 +117,26 @@ static inline bool hk_fft_exp_too_large_f64(double v) {
     return ((bits >> 52) & 0x7FFULL) >= 0x700ULL;
 }
 
+// Stricter threshold for pack loops that add/subtract two values before
+// passing the result to a leaf kernel whose threshold is 0x700.
+static inline bool hk_fft_pack_exp_too_large_f64(double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return ((bits >> 52) & 0x7FFULL) >= 0x6FEULL;
+}
+
 static inline bool hk_fft_exp_too_large_f32(float v) {
     uint32_t bits;
     memcpy(&bits, &v, sizeof(bits));
     return (bits & 0x7FFFFFFFu) >= 0x70000000u;
+}
+
+static inline bool hk_fft_mul_ok(size_t a, size_t b, size_t *out) {
+    return !__builtin_mul_overflow(a, b, out);
+}
+
+static inline bool hk_fft_add_ok(size_t a, size_t b, size_t *out) {
+    return !__builtin_add_overflow(a, b, out);
 }
 
 // Return a 64-byte-aligned reusable scratch buffer of at least `min_bytes` bytes,
@@ -443,15 +479,36 @@ static bool parse_norm_scale(PyObject *norm_obj, bool is_inverse, size_t n, doub
     HK_DECLINE(false);
 }
 
+// Accept Python exact int or NumPy int64/int32 scalars (rejecting bool and
+// overflow). NumPy's `_cook_nd_args` passes `np.int64` to 1D FFT hooks when
+// called from `fftn`/`rfftn`.
+static bool parse_int_arg(PyObject *obj, long long *out) {
+    if (PyLong_CheckExact(obj)) {
+        int overflow = 0;
+        const long long v = PyLong_AsLongLongAndOverflow(obj, &overflow);
+        if (overflow != 0) return false;
+        *out = v;
+        return true;
+    }
+    if (Py_IS_TYPE(obj, &PyInt64ArrType_Type)) {
+        *out = (long long)PyArrayScalar_VAL(obj, Int64);
+        return true;
+    }
+    if (Py_IS_TYPE(obj, &PyInt32ArrType_Type)) {
+        *out = (long long)PyArrayScalar_VAL(obj, Int32);
+        return true;
+    }
+    return false;
+}
+
 static bool parse_axis(PyObject *axis_obj, int ndim, int *axis_out) {
     if (axis_obj == NULL) {
         *axis_out = ndim - 1;
         return true;
     }
-    if (!PyLong_CheckExact(axis_obj)) HK_DECLINE(false);
-    int overflow = 0;
-    const long ax = PyLong_AsLongAndOverflow(axis_obj, &overflow);
-    if (overflow != 0 || ax < -ndim || ax >= ndim) HK_DECLINE(false);
+    long long ax = 0;
+    if (!parse_int_arg(axis_obj, &ax)) HK_DECLINE(false);
+    if (ax < -(long long)ndim || ax >= (long long)ndim) HK_DECLINE(false);
     *axis_out = (int)(ax < 0 ? ax + ndim : ax);
     return true;
 }
@@ -462,10 +519,8 @@ static bool parse_n_target(PyObject *n_obj, npy_intp default_n, size_t *n_out) {
         *n_out = (size_t)default_n;
         return true;
     }
-    if (!PyLong_CheckExact(n_obj)) HK_DECLINE(false);
-    int overflow = 0;
-    const long long val = PyLong_AsLongLongAndOverflow(n_obj, &overflow);
-    if (overflow != 0 || val <= 0) HK_DECLINE(false);
+    long long val = 0;
+    if (!parse_int_arg(n_obj, &val) || val <= 0) HK_DECLINE(false);
     *n_out = (size_t)val;
     return true;
 }
@@ -551,6 +606,7 @@ static void prepare_c64_input(const void *in_ptr, bool is_real_in,
 
 // ---- Real/complex half-spectrum helpers (supports both even and odd half) ---
 
+HK_TARGET_KERNEL_LEVEL
 static void rfft_unpack_f64(double *outd, const double *rtw, size_t half, double scale) {
     const double z0_r = outd[0];
     const double z0_i = outd[1];
@@ -591,6 +647,7 @@ static void rfft_unpack_f64(double *outd, const double *rtw, size_t half, double
     }
 }
 
+HK_TARGET_KERNEL_LEVEL
 static void rfft_unpack_f32(float *outf, const float *rtw, size_t half, float scale) {
     const float z0_r = outf[0];
     const float z0_i = outf[1];
@@ -671,6 +728,7 @@ static void mirror_real_c2c_f32(float *outf, size_t n, size_t half, bool is_inve
     }
 }
 
+HK_TARGET_KERNEL_LEVEL
 static bool irfft_pack_f64(const double *ind, double *packd, const double *rtw, size_t half) {
     const double y0_r = ind[0];
     const double y0_i = ind[1];
@@ -693,16 +751,27 @@ static bool irfft_pack_f64(const double *ind, double *packd, const double *rtw, 
     }
 
     const size_t pair_end = (half + 1u) >> 1;
+    uint64_t max_exp = 0;
     for (size_t k = 1; k < pair_end; k++) {
         const size_t mk = half - k;
         const double ar = ind[2 * k];
         const double ai = ind[2 * k + 1];
         const double br = ind[2 * mk];
         const double bi = ind[2 * mk + 1];
-        if (hk_fft_exp_too_large_f64(ar) || hk_fft_exp_too_large_f64(ai) ||
-            hk_fft_exp_too_large_f64(br) || hk_fft_exp_too_large_f64(bi)) {
-            return false;
-        }
+        uint64_t b0, b1, b2, b3;
+        memcpy(&b0, &ar, sizeof(b0));
+        memcpy(&b1, &ai, sizeof(b1));
+        memcpy(&b2, &br, sizeof(b2));
+        memcpy(&b3, &bi, sizeof(b3));
+        const uint64_t e0 = b0 & 0x7FF0000000000000ULL;
+        const uint64_t e1 = b1 & 0x7FF0000000000000ULL;
+        const uint64_t e2 = b2 & 0x7FF0000000000000ULL;
+        const uint64_t e3 = b3 & 0x7FF0000000000000ULL;
+        const uint64_t m01 = e0 > e1 ? e0 : e1;
+        const uint64_t m23 = e2 > e3 ? e2 : e3;
+        const uint64_t m03 = m01 > m23 ? m01 : m23;
+        if (m03 > max_exp) max_exp = m03;
+
         const double er = 0.5 * (ar + br);
         const double ei = 0.5 * (ai - bi);
         const double dr = 0.5 * (ar - br);
@@ -718,9 +787,10 @@ static bool irfft_pack_f64(const double *ind, double *packd, const double *rtw, 
         packd[2 * mk] = er - or_;
         packd[2 * mk + 1] = -(ei - oi);
     }
-    return true;
+    return max_exp < 0x7000000000000000ULL;
 }
 
+HK_TARGET_KERNEL_LEVEL
 static bool irfft_pack_f32(const float *inf, float *packf, const float *rtw, size_t half) {
     const float y0_r = inf[0];
     const float y0_i = inf[1];
@@ -743,16 +813,27 @@ static bool irfft_pack_f32(const float *inf, float *packf, const float *rtw, siz
     }
 
     const size_t pair_end = (half + 1u) >> 1;
+    uint32_t max_exp = 0;
     for (size_t k = 1; k < pair_end; k++) {
         const size_t mk = half - k;
         const float ar = inf[2 * k];
         const float ai = inf[2 * k + 1];
         const float br = inf[2 * mk];
         const float bi = inf[2 * mk + 1];
-        if (hk_fft_exp_too_large_f32(ar) || hk_fft_exp_too_large_f32(ai) ||
-            hk_fft_exp_too_large_f32(br) || hk_fft_exp_too_large_f32(bi)) {
-            return false;
-        }
+        uint32_t b0, b1, b2, b3;
+        memcpy(&b0, &ar, sizeof(b0));
+        memcpy(&b1, &ai, sizeof(b1));
+        memcpy(&b2, &br, sizeof(b2));
+        memcpy(&b3, &bi, sizeof(b3));
+        const uint32_t e0 = b0 & 0x7FFFFFFFu;
+        const uint32_t e1 = b1 & 0x7FFFFFFFu;
+        const uint32_t e2 = b2 & 0x7FFFFFFFu;
+        const uint32_t e3 = b3 & 0x7FFFFFFFu;
+        const uint32_t m01 = e0 > e1 ? e0 : e1;
+        const uint32_t m23 = e2 > e3 ? e2 : e3;
+        const uint32_t m03 = m01 > m23 ? m01 : m23;
+        if (m03 > max_exp) max_exp = m03;
+
         const float er = 0.5f * (ar + br);
         const float ei = 0.5f * (ai - bi);
         const float dr = 0.5f * (ar - br);
@@ -768,7 +849,552 @@ static bool irfft_pack_f32(const float *inf, float *packf, const float *rtw, siz
         packf[2 * mk] = er - or_;
         packf[2 * mk + 1] = -(ei - oi);
     }
+    return max_exp < 0x70000000u;
+}
+
+// ---- Non-last-axis rfft / irfft pack and unpack helpers -------------------
+
+// Unpack complex spectrum W[n, M] (from pair-of-columns packing of M pairs of
+// real columns) into half-spectrum out[half + 1, 2 * M].
+HK_TARGET_KERNEL_LEVEL
+static void rfft_cols_pair_unpack_f64(const double *wd, hk_any_f64 *outd,
+                                      size_t n, size_t m_pairs, double scale) {
+    const size_t half = n >> 1;
+    const size_t out_row_d = 4 * m_pairs;
+    const size_t w_row_d = 2 * m_pairs;
+    const double hscale = 0.5 * scale;
+
+    // k = 0 (DC)
+    hk_any_f64 *o0 = outd;
+    const double *w0 = wd;
+    for (size_t m = 0; m < m_pairs; m++) {
+        o0[4 * m]     = w0[2 * m] * scale;
+        o0[4 * m + 1] = 0.0;
+        o0[4 * m + 2] = w0[2 * m + 1] * scale;
+        o0[4 * m + 3] = 0.0;
+    }
+
+    // k = half (Nyquist)
+    hk_any_f64 *oh = outd + half * out_row_d;
+    const double *wh = wd + half * w_row_d;
+    for (size_t m = 0; m < m_pairs; m++) {
+        oh[4 * m]     = wh[2 * m] * scale;
+        oh[4 * m + 1] = 0.0;
+        oh[4 * m + 2] = wh[2 * m + 1] * scale;
+        oh[4 * m + 3] = 0.0;
+    }
+
+    // 1 <= k < half
+    for (size_t k = 1; k < half; k++) {
+        const size_t mk = n - k;
+        const double *wk = wd + k * w_row_d;
+        const double *wmk = wd + mk * w_row_d;
+        hk_any_f64 *ok = outd + k * out_row_d;
+        for (size_t m = 0; m < m_pairs; m++) {
+            const double wr1 = wk[2 * m];
+            const double wi1 = wk[2 * m + 1];
+            const double wr2 = wmk[2 * m];
+            const double wi2 = wmk[2 * m + 1];
+            ok[4 * m]     = (wr1 + wr2) * hscale;
+            ok[4 * m + 1] = (wi1 - wi2) * hscale;
+            ok[4 * m + 2] = (wi1 + wi2) * hscale;
+            ok[4 * m + 3] = (wr2 - wr1) * hscale;
+        }
+    }
+}
+
+// Pack M pairs of Hermitian half-spectra in[in_bins, 2 * M] into W[n, M].
+// Checks all input components (including ignored DC/Nyquist imaginary parts)
+// against the stricter 0x6FE exponent threshold before combining them.
+HK_TARGET_KERNEL_LEVEL
+static bool irfft_cols_pair_pack_f64(const hk_any_f64 *ind, double *wd,
+                                     size_t in_bins, size_t n, size_t m_pairs) {
+    const size_t half = n >> 1;
+    const size_t in_row_d = 4 * m_pairs;
+    const size_t w_row_d = 2 * m_pairs;
+
+    // k = 0 (DC)
+    double *w0 = wd;
+    for (size_t m = 0; m < m_pairs; m++) {
+        const double xr = ind[4 * m];
+        const double xi = ind[4 * m + 1];
+        const double yr = ind[4 * m + 2];
+        const double yi = ind[4 * m + 3];
+        if (hk_fft_pack_exp_too_large_f64(xr) || hk_fft_pack_exp_too_large_f64(xi) ||
+            hk_fft_pack_exp_too_large_f64(yr) || hk_fft_pack_exp_too_large_f64(yi)) {
+            return false;
+        }
+        w0[2 * m]     = xr;
+        w0[2 * m + 1] = yr;
+    }
+
+    // k = half (Nyquist)
+    double *wh = wd + half * w_row_d;
+    if (half < in_bins) {
+        const hk_any_f64 *ih = ind + half * in_row_d;
+        for (size_t m = 0; m < m_pairs; m++) {
+            const double xr = ih[4 * m];
+            const double xi = ih[4 * m + 1];
+            const double yr = ih[4 * m + 2];
+            const double yi = ih[4 * m + 3];
+            if (hk_fft_pack_exp_too_large_f64(xr) || hk_fft_pack_exp_too_large_f64(xi) ||
+                hk_fft_pack_exp_too_large_f64(yr) || hk_fft_pack_exp_too_large_f64(yi)) {
+                return false;
+            }
+            wh[2 * m]     = xr;
+            wh[2 * m + 1] = yr;
+        }
+    } else {
+        memset(wh, 0, w_row_d * sizeof(double));
+    }
+
+    // 1 <= k < half
+    for (size_t k = 1; k < half; k++) {
+        const size_t mk = n - k;
+        double *wk = wd + k * w_row_d;
+        double *wmk = wd + mk * w_row_d;
+        if (k < in_bins) {
+            const hk_any_f64 *ik = ind + k * in_row_d;
+            for (size_t m = 0; m < m_pairs; m++) {
+                const double xr = ik[4 * m];
+                const double xi = ik[4 * m + 1];
+                const double yr = ik[4 * m + 2];
+                const double yi = ik[4 * m + 3];
+                if (hk_fft_pack_exp_too_large_f64(xr) || hk_fft_pack_exp_too_large_f64(xi) ||
+                    hk_fft_pack_exp_too_large_f64(yr) || hk_fft_pack_exp_too_large_f64(yi)) {
+                    return false;
+                }
+                wk[2 * m]      = xr - yi;
+                wk[2 * m + 1]  = xi + yr;
+                wmk[2 * m]     = xr + yi;
+                wmk[2 * m + 1] = yr - xi;
+            }
+        } else {
+            memset(wk, 0, w_row_d * sizeof(double));
+            memset(wmk, 0, w_row_d * sizeof(double));
+        }
+    }
     return true;
+}
+
+// Even/odd row pack for odd-column `rfft(..., axis!=last)`:
+// z[r, c] = (a[2*r, c], a[2*r+1, c]) with zero padding when 2*r+i >= in_rows.
+HK_TARGET_KERNEL_LEVEL
+static void rfft_cols_odd_pack_f64(const hk_any_f64 *ind, double *zd,
+                                   size_t in_rows, size_t n, size_t cols) {
+    const size_t half = n >> 1;
+    const size_t full_pairs = (in_rows < n ? in_rows : n) >> 1;
+    for (size_t r = 0; r < full_pairs; r++) {
+        const hk_any_f64 *r0 = ind + (2 * r) * cols;
+        const hk_any_f64 *r1 = r0 + cols;
+        double *dst = zd + r * (2 * cols);
+        for (size_t c = 0; c < cols; c++) {
+            dst[2 * c]     = r0[c];
+            dst[2 * c + 1] = r1[c];
+        }
+    }
+    size_t r = full_pairs;
+    if (r < half && (2 * r) < in_rows) {
+        const hk_any_f64 *r0 = ind + (2 * r) * cols;
+        double *dst = zd + r * (2 * cols);
+        for (size_t c = 0; c < cols; c++) {
+            dst[2 * c]     = r0[c];
+            dst[2 * c + 1] = 0.0;
+        }
+        r++;
+    }
+    if (r < half) {
+        memset(zd + r * (2 * cols), 0, (half - r) * 2 * cols * sizeof(double));
+    }
+}
+
+// In-place cross-column Sorensen unpack on out[half + 1, cols] for even `half`.
+HK_TARGET_KERNEL_LEVEL
+static void rfft_cols_odd_unpack_f64(hk_any_f64 *outd, const double *rtw,
+                                     size_t half, size_t cols, double scale) {
+    const size_t row_d = 2 * cols;
+    const double hscale = 0.5 * scale;
+
+    hk_any_f64 *o0 = outd;
+    hk_any_f64 *oh = outd + half * row_d;
+    for (size_t c = 0; c < cols; c++) {
+        const double z0_r = o0[2 * c];
+        const double z0_i = o0[2 * c + 1];
+        o0[2 * c]     = (z0_r + z0_i) * scale;
+        o0[2 * c + 1] = 0.0;
+        oh[2 * c]     = (z0_r - z0_i) * scale;
+        oh[2 * c + 1] = 0.0;
+    }
+
+    const size_t q = half >> 1;
+    hk_any_f64 *oq = outd + q * row_d;
+    for (size_t c = 0; c < cols; c++) {
+        oq[2 * c]     = oq[2 * c] * scale;
+        oq[2 * c + 1] = -oq[2 * c + 1] * scale;
+    }
+
+    for (size_t k = 1; k < q; k++) {
+        const size_t mk = half - k;
+        const double wr = rtw[2 * k];
+        const double wi = rtw[2 * k + 1];
+        hk_any_f64 *ok = outd + k * row_d;
+        hk_any_f64 *omk = outd + mk * row_d;
+        for (size_t c = 0; c < cols; c++) {
+            const double ar = ok[2 * c];
+            const double ai = ok[2 * c + 1];
+            const double br = omk[2 * c];
+            const double bi = omk[2 * c + 1];
+
+            const double er = (ar + br) * hscale;
+            const double ei = (ai - bi) * hscale;
+            const double or_ = (ai + bi) * hscale;
+            const double oi = (br - ar) * hscale;
+
+            const double tr = or_ * wr - oi * wi;
+            const double ti = or_ * wi + oi * wr;
+
+            ok[2 * c]      = er + tr;
+            ok[2 * c + 1]  = ei + ti;
+            omk[2 * c]     = er - tr;
+            omk[2 * c + 1] = -(ei - ti);
+        }
+    }
+}
+
+// Cross-column Hermitian pack for odd-column `irfft(..., axis!=last)`.
+// Checks all input components against the stricter 0x6FE exponent threshold.
+HK_TARGET_KERNEL_LEVEL
+static bool irfft_cols_odd_pack_f64(const hk_any_f64 *ind, double *zd, const double *rtw,
+                                    size_t in_bins, size_t half, size_t cols) {
+    const size_t row_d = 2 * cols;
+
+    // k = 0 and k = half
+    double *z0 = zd;
+    const hk_any_f64 *ih = (half < in_bins) ? (ind + half * row_d) : NULL;
+    for (size_t c = 0; c < cols; c++) {
+        const double y0_r = ind[2 * c];
+        const double y0_i = ind[2 * c + 1];
+        if (hk_fft_pack_exp_too_large_f64(y0_r) || hk_fft_pack_exp_too_large_f64(y0_i)) {
+            return false;
+        }
+        double ym_r = 0.0;
+        if (ih != NULL) {
+            ym_r = ih[2 * c];
+            const double ym_i = ih[2 * c + 1];
+            if (hk_fft_pack_exp_too_large_f64(ym_r) || hk_fft_pack_exp_too_large_f64(ym_i)) {
+                return false;
+            }
+        }
+        z0[2 * c]     = 0.5 * (y0_r + ym_r);
+        z0[2 * c + 1] = 0.5 * (y0_r - ym_r);
+    }
+
+    // k = q = half / 2 (even half for pow2 n >= 4)
+    const size_t q = half >> 1;
+    double *zq = zd + q * row_d;
+    if (q < in_bins) {
+        const hk_any_f64 *iq = ind + q * row_d;
+        for (size_t c = 0; c < cols; c++) {
+            const double yq_r = iq[2 * c];
+            const double yq_i = iq[2 * c + 1];
+            if (hk_fft_pack_exp_too_large_f64(yq_r) || hk_fft_pack_exp_too_large_f64(yq_i)) {
+                return false;
+            }
+            zq[2 * c]     = yq_r;
+            zq[2 * c + 1] = -yq_i;
+        }
+    } else {
+        memset(zq, 0, row_d * sizeof(double));
+    }
+
+    // 1 <= k < q
+    for (size_t k = 1; k < q; k++) {
+        const size_t mk = half - k;
+        const double wr = rtw[2 * k];
+        const double wi = rtw[2 * k + 1];
+        const hk_any_f64 *ik = (k < in_bins) ? (ind + k * row_d) : NULL;
+        const hk_any_f64 *imk = (mk < in_bins) ? (ind + mk * row_d) : NULL;
+        double *zk = zd + k * row_d;
+        double *zmk = zd + mk * row_d;
+        for (size_t c = 0; c < cols; c++) {
+            double ar = 0.0, ai = 0.0, br = 0.0, bi = 0.0;
+            if (ik != NULL) {
+                ar = ik[2 * c];
+                ai = ik[2 * c + 1];
+                if (hk_fft_pack_exp_too_large_f64(ar) || hk_fft_pack_exp_too_large_f64(ai)) {
+                    return false;
+                }
+            }
+            if (imk != NULL) {
+                br = imk[2 * c];
+                bi = imk[2 * c + 1];
+                if (hk_fft_pack_exp_too_large_f64(br) || hk_fft_pack_exp_too_large_f64(bi)) {
+                    return false;
+                }
+            }
+            const double er = 0.5 * (ar + br);
+            const double ei = 0.5 * (ai - bi);
+            const double dr = 0.5 * (ar - br);
+            const double di = 0.5 * (ai + bi);
+
+            const double or_ = dr * wi - di * wr;
+            const double oi = dr * wr + di * wi;
+
+            zk[2 * c]      = er + or_;
+            zk[2 * c + 1]  = ei + oi;
+            zmk[2 * c]     = er - or_;
+            zmk[2 * c + 1] = -(ei - oi);
+        }
+    }
+    return true;
+}
+
+HK_TARGET_KERNEL_LEVEL
+static void irfft_cols_odd_unpack_f64(const double *tmpd, hk_any_f64 *outd,
+                                      size_t half, size_t cols) {
+    for (size_t r = 0; r < half; r++) {
+        const double *src = tmpd + r * (2 * cols);
+        hk_any_f64 *d0 = outd + (2 * r) * cols;
+        hk_any_f64 *d1 = d0 + cols;
+        for (size_t c = 0; c < cols; c++) {
+            d0[c] = src[2 * c];
+            d1[c] = src[2 * c + 1];
+        }
+    }
+}
+
+// ---- Direct 2D transpose helpers ------------------------------------------
+
+// L1-resident staging block sizes: 8x8 complex128 (1 KB) and 16x16 complex64
+// (2 KB) give unit-stride reads from `src` and unit-stride writes to `dst`.
+HK_TARGET_KERNEL_LEVEL
+static void transpose_rows_to_ld_c128(const double _Complex *src, size_t src_rows, size_t src_cols,
+                                      size_t src_ld, double _Complex *dst, size_t dst_col_off,
+                                      size_t dst_ld) {
+    const size_t B = 8;
+    double _Complex blk[8][8];
+    for (size_t r0 = 0; r0 < src_rows; r0 += B) {
+        const size_t nr = (r0 + B < src_rows) ? B : (src_rows - r0);
+        for (size_t c0 = 0; c0 < src_cols; c0 += B) {
+            const size_t nc = (c0 + B < src_cols) ? B : (src_cols - c0);
+            for (size_t r = 0; r < nr; r++) {
+                const double _Complex *sr = src + (r0 + r) * src_ld + c0;
+                for (size_t c = 0; c < nc; c++) {
+                    blk[r][c] = sr[c];
+                }
+            }
+            for (size_t c = 0; c < nc; c++) {
+                double _Complex *dr = dst + (c0 + c) * dst_ld + dst_col_off + r0;
+                for (size_t r = 0; r < nr; r++) {
+                    dr[r] = blk[r][c];
+                }
+            }
+        }
+    }
+}
+
+HK_TARGET_KERNEL_LEVEL
+static void transpose_tile_to_out_c128(const double _Complex *src, size_t src_cols_tile,
+                                       size_t src_ld, size_t rows, hk_any_f64 *outd,
+                                       size_t out_cols, size_t c_base) {
+    const size_t B = 8;
+    double _Complex blk[8][8];
+    const size_t out_row_d = 2 * out_cols;
+    for (size_t dc0 = 0; dc0 < src_cols_tile; dc0 += B) {
+        const size_t nc = (dc0 + B < src_cols_tile) ? B : (src_cols_tile - dc0);
+        for (size_t r0 = 0; r0 < rows; r0 += B) {
+            const size_t nr = (r0 + B < rows) ? B : (rows - r0);
+            for (size_t dc = 0; dc < nc; dc++) {
+                const double _Complex *sr = src + (dc0 + dc) * src_ld + r0;
+                for (size_t r = 0; r < nr; r++) {
+                    blk[dc][r] = sr[r];
+                }
+            }
+            for (size_t r = 0; r < nr; r++) {
+                hk_any_f64 *od = outd + (r0 + r) * out_row_d + 2 * (c_base + dc0);
+                for (size_t dc = 0; dc < nc; dc++) {
+                    const double *sv = (const double *)&blk[dc][r];
+                    od[2 * dc]     = sv[0];
+                    od[2 * dc + 1] = sv[1];
+                }
+            }
+        }
+    }
+}
+
+HK_TARGET_KERNEL_LEVEL
+static void transpose_rows_to_ld_c64(const float _Complex *src, size_t src_rows, size_t src_cols,
+                                     size_t src_ld, float _Complex *dst, size_t dst_col_off,
+                                     size_t dst_ld) {
+    const size_t B = 16;
+    float _Complex blk[16][16];
+    for (size_t r0 = 0; r0 < src_rows; r0 += B) {
+        const size_t nr = (r0 + B < src_rows) ? B : (src_rows - r0);
+        for (size_t c0 = 0; c0 < src_cols; c0 += B) {
+            const size_t nc = (c0 + B < src_cols) ? B : (src_cols - c0);
+            for (size_t r = 0; r < nr; r++) {
+                const float _Complex *sr = src + (r0 + r) * src_ld + c0;
+                for (size_t c = 0; c < nc; c++) {
+                    blk[r][c] = sr[c];
+                }
+            }
+            for (size_t c = 0; c < nc; c++) {
+                float _Complex *dr = dst + (c0 + c) * dst_ld + dst_col_off + r0;
+                for (size_t r = 0; r < nr; r++) {
+                    dr[r] = blk[r][c];
+                }
+            }
+        }
+    }
+}
+
+HK_TARGET_KERNEL_LEVEL
+static void transpose_tile_to_out_c64(const float _Complex *src, size_t src_cols_tile,
+                                      size_t src_ld, size_t rows, hk_any_f32 *outf,
+                                      size_t out_cols, size_t c_base) {
+    const size_t B = 16;
+    float _Complex blk[16][16];
+    const size_t out_row_f = 2 * out_cols;
+    for (size_t dc0 = 0; dc0 < src_cols_tile; dc0 += B) {
+        const size_t nc = (dc0 + B < src_cols_tile) ? B : (src_cols_tile - dc0);
+        for (size_t r0 = 0; r0 < rows; r0 += B) {
+            const size_t nr = (r0 + B < rows) ? B : (rows - r0);
+            for (size_t dc = 0; dc < nc; dc++) {
+                const float _Complex *sr = src + (dc0 + dc) * src_ld + r0;
+                for (size_t r = 0; r < nr; r++) {
+                    blk[dc][r] = sr[r];
+                }
+            }
+            for (size_t r = 0; r < nr; r++) {
+                hk_any_f32 *of = outf + (r0 + r) * out_row_f + 2 * (c_base + dc0);
+                for (size_t dc = 0; dc < nc; dc++) {
+                    const float *sv = (const float *)&blk[dc][r];
+                    of[2 * dc]     = sv[0];
+                    of[2 * dc + 1] = sv[1];
+                }
+            }
+        }
+    }
+}
+
+HK_TARGET_KERNEL_LEVEL
+static void gather_cols_c128(const hk_any_f64 *ind, size_t in_rows, size_t in_cols,
+                             size_t c_base, size_t bc, size_t s0,
+                             double _Complex *dst, size_t dst_ld) {
+    const size_t copy_rows = in_rows < s0 ? in_rows : s0;
+    const size_t in_row_d = 2 * in_cols;
+    const size_t B = 8;
+    double _Complex blk[8][8];
+    for (size_t r0 = 0; r0 < copy_rows; r0 += B) {
+        const size_t nr = (r0 + B < copy_rows) ? B : (copy_rows - r0);
+        for (size_t dc0 = 0; dc0 < bc; dc0 += B) {
+            const size_t nc = (dc0 + B < bc) ? B : (bc - dc0);
+            for (size_t r = 0; r < nr; r++) {
+                const hk_any_f64 *sr = ind + (r0 + r) * in_row_d + 2 * (c_base + dc0);
+                for (size_t dc = 0; dc < nc; dc++) {
+                    double *bv = (double *)&blk[r][dc];
+                    bv[0] = sr[2 * dc];
+                    bv[1] = sr[2 * dc + 1];
+                }
+            }
+            for (size_t dc = 0; dc < nc; dc++) {
+                double _Complex *dr = dst + (dc0 + dc) * dst_ld + r0;
+                for (size_t r = 0; r < nr; r++) {
+                    dr[r] = blk[r][dc];
+                }
+            }
+        }
+    }
+    if (s0 > copy_rows) {
+        for (size_t dc = 0; dc < bc; dc++) {
+            memset(dst + dc * dst_ld + copy_rows, 0, (s0 - copy_rows) * sizeof(double _Complex));
+        }
+    }
+}
+
+HK_TARGET_KERNEL_LEVEL
+static void scatter_cols_c128(const double _Complex *src, size_t src_ld, size_t bc, size_t s0,
+                              double _Complex *tmp, size_t need_cols, size_t c_base) {
+    const size_t B = 8;
+    double _Complex blk[8][8];
+    for (size_t dc0 = 0; dc0 < bc; dc0 += B) {
+        const size_t nc = (dc0 + B < bc) ? B : (bc - dc0);
+        for (size_t r0 = 0; r0 < s0; r0 += B) {
+            const size_t nr = (r0 + B < s0) ? B : (s0 - r0);
+            for (size_t dc = 0; dc < nc; dc++) {
+                const double _Complex *sr = src + (dc0 + dc) * src_ld + r0;
+                for (size_t r = 0; r < nr; r++) {
+                    blk[dc][r] = sr[r];
+                }
+            }
+            for (size_t r = 0; r < nr; r++) {
+                double _Complex *tr = tmp + (r0 + r) * need_cols + c_base + dc0;
+                for (size_t dc = 0; dc < nc; dc++) {
+                    tr[dc] = blk[dc][r];
+                }
+            }
+        }
+    }
+}
+
+HK_TARGET_KERNEL_LEVEL
+static void gather_cols_c64(const hk_any_f32 *inf, size_t in_rows, size_t in_cols,
+                            size_t c_base, size_t bc, size_t s0,
+                            float _Complex *dst, size_t dst_ld) {
+    const size_t copy_rows = in_rows < s0 ? in_rows : s0;
+    const size_t in_row_f = 2 * in_cols;
+    const size_t B = 16;
+    float _Complex blk[16][16];
+    for (size_t r0 = 0; r0 < copy_rows; r0 += B) {
+        const size_t nr = (r0 + B < copy_rows) ? B : (copy_rows - r0);
+        for (size_t dc0 = 0; dc0 < bc; dc0 += B) {
+            const size_t nc = (dc0 + B < bc) ? B : (bc - dc0);
+            for (size_t r = 0; r < nr; r++) {
+                const hk_any_f32 *sr = inf + (r0 + r) * in_row_f + 2 * (c_base + dc0);
+                for (size_t dc = 0; dc < nc; dc++) {
+                    float *bv = (float *)&blk[r][dc];
+                    bv[0] = sr[2 * dc];
+                    bv[1] = sr[2 * dc + 1];
+                }
+            }
+            for (size_t dc = 0; dc < nc; dc++) {
+                float _Complex *dr = dst + (dc0 + dc) * dst_ld + r0;
+                for (size_t r = 0; r < nr; r++) {
+                    dr[r] = blk[r][dc];
+                }
+            }
+        }
+    }
+    if (s0 > copy_rows) {
+        for (size_t dc = 0; dc < bc; dc++) {
+            memset(dst + dc * dst_ld + copy_rows, 0, (s0 - copy_rows) * sizeof(float _Complex));
+        }
+    }
+}
+
+HK_TARGET_KERNEL_LEVEL
+static void scatter_cols_c64(const float _Complex *src, size_t src_ld, size_t bc, size_t s0,
+                             float _Complex *tmp, size_t need_cols, size_t c_base) {
+    const size_t B = 16;
+    float _Complex blk[16][16];
+    for (size_t dc0 = 0; dc0 < bc; dc0 += B) {
+        const size_t nc = (dc0 + B < bc) ? B : (bc - dc0);
+        for (size_t r0 = 0; r0 < s0; r0 += B) {
+            const size_t nr = (r0 + B < s0) ? B : (s0 - r0);
+            for (size_t dc = 0; dc < nc; dc++) {
+                const float _Complex *sr = src + (dc0 + dc) * src_ld + r0;
+                for (size_t r = 0; r < nr; r++) {
+                    blk[dc][r] = sr[r];
+                }
+            }
+            for (size_t r = 0; r < nr; r++) {
+                float _Complex *tr = tmp + (r0 + r) * need_cols + c_base + dc0;
+                for (size_t dc = 0; dc < nc; dc++) {
+                    tr[dc] = blk[dc][r];
+                }
+            }
+        }
+    }
 }
 
 // ---- Complex-to-complex: np.fft.fft and np.fft.ifft -----------------------
@@ -1069,13 +1695,15 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
 
     size_t outer = 1, inner = 1;
     shape_products(a, axis, &outer, &inner);
-    if (inner != 1) HK_DECLINE(NULL);
 
     const size_t half = n >> 1;
     const bool is_pow2 = (n & (n - 1)) == 0;
+    const bool use_cols = (inner >= 2);
     const bool use_smooth = !is_pow2 && hk_is_smooth_235(half, HK_FFT_MAX_N);
 
-    if (is_f32) {
+    if (use_cols) {
+        if (!is_f64 || !is_pow2 || n > HK_FFT_COLS_MAX_ROWS) HK_DECLINE(NULL);
+    } else if (is_f32) {
         if (!is_pow2) HK_DECLINE(NULL);
     } else {
         if (outer != 1 || (!is_pow2 && !use_smooth)) HK_DECLINE(NULL);
@@ -1094,14 +1722,87 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
     if (out == NULL) HK_DECLINE(NULL);
 
     const size_t in_dim = (size_t)dim_in;
-    const size_t total_elems = outer * half * inner;
+    size_t total_elems = 0;
+    if (!hk_fft_mul_ok(outer, half, &total_elems) || !hk_fft_mul_ok(total_elems, inner, &total_elems)) {
+        Py_DECREF(out);
+        HK_DECLINE(NULL);
+    }
     const bool release_gil = total_elems >= HK_FFT_GIL_MIN_ELEMENTS;
     size_t status = 0;
     hk_kernel counter = HK_RFFT_INEXACT_F64;
 
     double _Complex stack_buf[HK_FFT_STACK_SCRATCH_N];
 
-    if (is_f32) {
+    if (use_cols) {
+        counter = HK_RFFT_COLS_INEXACT_F64;
+        const bool even_cols = (inner & 1u) == 0;
+        const size_t k_n = even_cols ? n : half;
+        const size_t k_cols = even_cols ? (inner >> 1) : inner;
+        const double _Complex *tw = get_c128_pow2_twiddles(k_n);
+        const double *rtw = even_cols ? NULL : get_c128_pow2_rfft_twiddles(n);
+        if (tw == NULL || (!even_cols && rtw == NULL)) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        const size_t cap_cols = k_cols < HK_FFT_COLS_SCRATCH_CAP ? k_cols : HK_FFT_COLS_SCRATCH_CAP;
+        size_t kern_scratch_elems = 0, extra_elems = 0, work_elems = 0;
+        const bool need_buf = !even_cols || (in_dim < n);
+        if (!hk_fft_mul_ok(k_n, cap_cols, &kern_scratch_elems) ||
+            !hk_fft_mul_ok(k_n, k_cols, &extra_elems) ||
+            !hk_fft_add_ok(kern_scratch_elems, extra_elems, &work_elems)) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        if (even_cols && need_buf) {
+            if (!hk_fft_add_ok(work_elems, extra_elems, &work_elems)) {
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+        }
+        double _Complex *work = alloc_work_c128(work_elems, stack_buf);
+        if (work == NULL) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        double _Complex *scratch = work;
+        double _Complex *aux_buf = work + kern_scratch_elems;
+        double _Complex *in_buf = (even_cols && need_buf) ? (aux_buf + extra_elems) : NULL;
+
+        const double *in_base = (const double *)PyArray_DATA(a);
+        const size_t in_slice_d = in_dim * inner;
+        double _Complex *out_base = (double _Complex *)PyArray_DATA(out);
+        const size_t out_slice_elems = (half + 1) * inner;
+
+        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+        for (size_t o = 0; o < outer && status == 0; o++) {
+            const double *slice_raw = in_base + o * in_slice_d;
+            double _Complex *slice_out = out_base + o * out_slice_elems;
+            if (even_cols) {
+                const double _Complex *z_in;
+                if (in_dim < n) {
+                    const size_t copy_elems = in_dim * k_cols;
+                    memcpy(in_buf, slice_raw, copy_elems * sizeof(double _Complex));
+                    memset(in_buf + copy_elems, 0, (extra_elems - copy_elems) * sizeof(double _Complex));
+                    z_in = in_buf;
+                } else {
+                    z_in = (const double _Complex *)slice_raw;
+                }
+                status = fft_cols_inexact_c128(z_in, tw, aux_buf, scratch, n, k_cols, -1, 1.0);
+                if (status == 0) {
+                    rfft_cols_pair_unpack_f64((const double *)aux_buf, (hk_any_f64 *)slice_out,
+                                              n, k_cols, scale);
+                }
+            } else {
+                rfft_cols_odd_pack_f64((const hk_any_f64 *)slice_raw, (double *)aux_buf,
+                                       in_dim, n, inner);
+                status = fft_cols_inexact_c128(aux_buf, tw, slice_out, scratch, half, inner, -1, 1.0);
+                if (status == 0) {
+                    rfft_cols_odd_unpack_f64((hk_any_f64 *)slice_out, rtw, half, inner, scale);
+                }
+            }
+        }
+        if (saved != NULL) PyEval_RestoreThread(saved);
+    } else if (is_f32) {
         counter = HK_RFFT_INEXACT_F32;
         const float _Complex *tw_half = get_c64_pow2_twiddles(half);
         const float *rtw = get_c64_pow2_rfft_twiddles(n);
@@ -1264,12 +1965,14 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
 
     size_t outer = 1, inner = 1;
     shape_products(a, axis, &outer, &inner);
-    if (inner != 1) HK_DECLINE(NULL);
 
     const size_t half = n >> 1;
     const bool is_pow2 = (n & (n - 1)) == 0;
+    const bool use_cols = (inner >= 2);
     const bool use_smooth = !is_pow2 && hk_is_smooth_235(half, HK_FFT_MAX_N);
-    if (is_c64) {
+    if (use_cols) {
+        if (!is_c128 || !is_pow2 || n > HK_FFT_COLS_MAX_ROWS) HK_DECLINE(NULL);
+    } else if (is_c64) {
         if (!is_pow2) HK_DECLINE(NULL);
     } else {
         if (outer != 1 || (!is_pow2 && !use_smooth)) HK_DECLINE(NULL);
@@ -1290,13 +1993,84 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
     const size_t in_bins = (size_t)m_in;
     const bool need_pad = (in_bins < half + 1);
     const size_t pad_elems = need_pad ? (half + 1) : 0;
-    const bool release_gil = (outer * half) >= HK_FFT_GIL_MIN_ELEMENTS;
+    size_t total_elems = 0;
+    if (!hk_fft_mul_ok(outer, half, &total_elems) || !hk_fft_mul_ok(total_elems, inner, &total_elems)) {
+        Py_DECREF(out);
+        HK_DECLINE(NULL);
+    }
+    const bool release_gil = total_elems >= HK_FFT_GIL_MIN_ELEMENTS;
     size_t status = 0;
     hk_kernel counter = HK_IRFFT_INEXACT_C128;
 
     double _Complex stack_buf[HK_FFT_STACK_SCRATCH_N];
 
-    if (is_c64) {
+    if (use_cols) {
+        counter = HK_IRFFT_COLS_INEXACT_C128;
+        const bool even_cols = (inner & 1u) == 0;
+        const size_t k_n = even_cols ? n : half;
+        const size_t k_cols = even_cols ? (inner >> 1) : inner;
+        const double _Complex *tw = get_c128_pow2_twiddles(k_n);
+        const double *rtw = even_cols ? NULL : get_c128_pow2_rfft_twiddles(n);
+        if (tw == NULL || (!even_cols && rtw == NULL)) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        const size_t cap_cols = k_cols < HK_FFT_COLS_SCRATCH_CAP ? k_cols : HK_FFT_COLS_SCRATCH_CAP;
+        size_t kern_scratch_elems = 0, pack_elems = 0, work_elems = 0;
+        if (!hk_fft_mul_ok(k_n, cap_cols, &kern_scratch_elems) ||
+            !hk_fft_mul_ok(k_n, k_cols, &pack_elems) ||
+            !hk_fft_add_ok(kern_scratch_elems, pack_elems, &work_elems)) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        if (!even_cols) {
+            if (!hk_fft_add_ok(work_elems, pack_elems, &work_elems)) {
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+        }
+        double _Complex *work = alloc_work_c128(work_elems, stack_buf);
+        if (work == NULL) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        double _Complex *scratch = work;
+        double _Complex *pack_buf = work + kern_scratch_elems;
+        double _Complex *tmp_buf = even_cols ? NULL : (pack_buf + pack_elems);
+
+        const double _Complex *in_base = (const double _Complex *)PyArray_DATA(a);
+        const size_t in_slice_elems = in_bins * inner;
+        double *out_base = (double *)PyArray_DATA(out);
+        const size_t out_slice_d = n * inner;
+
+        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+        for (size_t o = 0; o < outer && status == 0; o++) {
+            const double _Complex *slice_in = in_base + o * in_slice_elems;
+            double *slice_out = out_base + o * out_slice_d;
+            if (even_cols) {
+                if (!irfft_cols_pair_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
+                                             in_bins, n, k_cols)) {
+                    status = HK_KERNEL_DECLINED;
+                    break;
+                }
+                status = fft_cols_inexact_c128(pack_buf, tw, (double _Complex *)slice_out,
+                                               scratch, n, k_cols, 1, scale);
+            } else {
+                if (!irfft_cols_odd_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
+                                             rtw, in_bins, half, inner)) {
+                    status = HK_KERNEL_DECLINED;
+                    break;
+                }
+                status = fft_cols_inexact_c128(pack_buf, tw, tmp_buf, scratch,
+                                               half, inner, 1, scale * 2.0);
+                if (status == 0) {
+                    irfft_cols_odd_unpack_f64((const double *)tmp_buf, (hk_any_f64 *)slice_out,
+                                              half, inner);
+                }
+            }
+        }
+        if (saved != NULL) PyEval_RestoreThread(saved);
+    } else if (is_c64) {
         counter = HK_IRFFT_INEXACT_C64;
         const float _Complex *tw_half = get_c64_pow2_twiddles(half);
         const float *rtw = get_c64_pow2_rfft_twiddles(n);
@@ -1434,6 +2208,1143 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
     return (PyObject *)out;
 }
 
+// ---- Direct 2D helpers: np.fft.fft2, ifft2, rfft2, irfft2 -----------------
+
+static bool parse_fft2_axes_s(PyObject *s_obj, PyObject *axes_obj,
+                              int ndim, npy_intp in_rows, npy_intp in_cols, bool is_irfft,
+                              size_t *s0_out, size_t *s1_out) {
+    if (axes_obj == NULL) {
+        // Default axes=(-2, -1) matches the last two dimensions.
+    } else if (axes_obj == Py_None) {
+        // Keep NumPy DeprecationWarning on (s != None, axes=None) and ND axes=None.
+        if ((s_obj != NULL && s_obj != Py_None) || ndim != 2) HK_DECLINE(false);
+    } else {
+        Py_ssize_t len = -1;
+        PyObject *a0_obj = NULL, *a1_obj = NULL;
+        if (PyTuple_CheckExact(axes_obj)) {
+            len = PyTuple_GET_SIZE(axes_obj);
+            if (len == 2) {
+                a0_obj = PyTuple_GET_ITEM(axes_obj, 0);
+                a1_obj = PyTuple_GET_ITEM(axes_obj, 1);
+            }
+        } else if (PyList_CheckExact(axes_obj)) {
+            len = PyList_GET_SIZE(axes_obj);
+            if (len == 2) {
+                a0_obj = PyList_GET_ITEM(axes_obj, 0);
+                a1_obj = PyList_GET_ITEM(axes_obj, 1);
+            }
+        } else {
+            HK_DECLINE(false);
+        }
+        if (len != 2) HK_DECLINE(false);
+        long long ax0 = 0, ax1 = 0;
+        if (!parse_int_arg(a0_obj, &ax0) || !parse_int_arg(a1_obj, &ax1)) HK_DECLINE(false);
+        if (ax0 < -(long long)ndim || ax0 >= (long long)ndim ||
+            ax1 < -(long long)ndim || ax1 >= (long long)ndim) {
+            HK_DECLINE(false);
+        }
+        if (ax0 < 0) ax0 += ndim;
+        if (ax1 < 0) ax1 += ndim;
+        if (ax0 != ndim - 2 || ax1 != ndim - 1) HK_DECLINE(false);
+    }
+
+    if (s_obj == NULL || s_obj == Py_None) {
+        const npy_intp d1 = is_irfft ? 2 * (in_cols - 1) : in_cols;
+        if (in_rows <= 0 || d1 <= 0) HK_DECLINE(false);
+        *s0_out = (size_t)in_rows;
+        *s1_out = (size_t)d1;
+        return true;
+    }
+
+    Py_ssize_t len = -1;
+    PyObject *s0_obj = NULL, *s1_obj = NULL;
+    if (PyTuple_CheckExact(s_obj)) {
+        len = PyTuple_GET_SIZE(s_obj);
+        if (len == 2) {
+            s0_obj = PyTuple_GET_ITEM(s_obj, 0);
+            s1_obj = PyTuple_GET_ITEM(s_obj, 1);
+        }
+    } else if (PyList_CheckExact(s_obj)) {
+        len = PyList_GET_SIZE(s_obj);
+        if (len == 2) {
+            s0_obj = PyList_GET_ITEM(s_obj, 0);
+            s1_obj = PyList_GET_ITEM(s_obj, 1);
+        }
+    } else {
+        HK_DECLINE(false);
+    }
+    if (len != 2) HK_DECLINE(false);
+    long long v0 = 0, v1 = 0;
+    if (!parse_int_arg(s0_obj, &v0) || !parse_int_arg(s1_obj, &v1)) HK_DECLINE(false);
+    if (v0 <= 0 || v1 <= 0) HK_DECLINE(false);
+    *s0_out = (size_t)v0;
+    *s1_out = (size_t)v1;
+    return true;
+}
+
+static size_t run_1d_c128_step(const double _Complex *in, const double _Complex *tw,
+                               double _Complex *out, double _Complex *scratch,
+                               size_t n, bool use_smooth, int64_t direction, double scale) {
+    if (use_smooth) {
+        return fft_smooth_inexact_c128(in, tw, out, scratch, n, direction, scale);
+    }
+    return fft_inexact_c128(in, tw, out, scratch, n, direction, scale);
+}
+
+static void copy_pad_2d_c128(const hk_any_f64 *ind, size_t in_rows, size_t in_cols,
+                             size_t s0, size_t need_cols, double _Complex *dst) {
+    const size_t copy_rows = in_rows < s0 ? in_rows : s0;
+    const size_t copy_cols = in_cols < need_cols ? in_cols : need_cols;
+    for (size_t r = 0; r < copy_rows; r++) {
+        double _Complex *dr = dst + r * need_cols;
+        memcpy(dr, ind + r * (2 * in_cols), copy_cols * sizeof(double _Complex));
+        if (need_cols > copy_cols) {
+            memset(dr + copy_cols, 0, (need_cols - copy_cols) * sizeof(double _Complex));
+        }
+    }
+    if (s0 > copy_rows) {
+        memset(dst + copy_rows * need_cols, 0, (s0 - copy_rows) * need_cols * sizeof(double _Complex));
+    }
+}
+
+static PyObject *try_fft2_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, bool is_inverse) {
+    if (!hk_inexact) HK_DECLINE(NULL);
+
+    static const char *const names[] = {"a", "s", "axes", "norm", "out"};
+    PyObject *bound[5];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, 5, 5, bound)) HK_DECLINE(NULL);
+    if (bound[0] == NULL || !PyArray_CheckExact(bound[0])) HK_DECLINE(NULL);
+
+    PyArrayObject *a = (PyArrayObject *)bound[0];
+    if (!PyArray_ISCARRAY_RO(a)) HK_DECLINE(NULL);
+    const int in_type = PyArray_TYPE(a);
+    const bool is_f64_family = (in_type == NPY_CDOUBLE || in_type == NPY_DOUBLE);
+    const bool is_f32_family = (in_type == NPY_CFLOAT || in_type == NPY_FLOAT);
+    if (!is_f64_family && !is_f32_family) HK_DECLINE(NULL);
+    const bool is_real_in = (in_type == NPY_DOUBLE || in_type == NPY_FLOAT);
+
+    const int ndim = PyArray_NDIM(a);
+    if (ndim < 2 || PyArray_SIZE(a) == 0) HK_DECLINE(NULL);
+
+    const npy_intp dim0 = PyArray_DIM(a, ndim - 2);
+    const npy_intp dim1 = PyArray_DIM(a, ndim - 1);
+    size_t s0 = 0, s1 = 0;
+    if (!parse_fft2_axes_s(bound[1], bound[2], ndim, dim0, dim1, false, &s0, &s1)) HK_DECLINE(NULL);
+    if (s0 < 1 || s0 > HK_FFT_MAX_N || s1 < 1 || s1 > HK_FFT_MAX_N) HK_DECLINE(NULL);
+
+    // NumPy's `_raw_fftnd` passes `out` to the first 1D pass, so `s[0] != a.shape[-2]`
+    // raises ValueError when `out` is given.
+    if (bound[4] != NULL && bound[4] != Py_None && s0 != (size_t)dim0) HK_DECLINE(NULL);
+
+    const bool is_pow2_0 = (s0 & (s0 - 1)) == 0;
+    const bool is_pow2_1 = (s1 & (s1 - 1)) == 0;
+    const bool use_smooth_0 = !is_pow2_0 && hk_is_smooth_235(s0, HK_FFT_MAX_N);
+    const bool use_smooth_1 = !is_pow2_1 && hk_is_smooth_235(s1, HK_FFT_MAX_N);
+
+    if (is_f32_family) {
+        if (!is_pow2_0 || !is_pow2_1) HK_DECLINE(NULL);
+    } else {
+#if defined(__aarch64__)
+        if (!is_pow2_0 || !is_pow2_1) HK_DECLINE(NULL);
+#else
+        if ((!is_pow2_0 && !use_smooth_0) || (!is_pow2_1 && !use_smooth_1)) HK_DECLINE(NULL);
+#endif
+    }
+
+    double scale_row = 1.0, scale_col = 1.0;
+    if (!parse_norm_scale(bound[3], is_inverse, s1, &scale_row) ||
+        !parse_norm_scale(bound[3], is_inverse, s0, &scale_col)) {
+        HK_DECLINE(NULL);
+    }
+
+    size_t outer = 1;
+    for (int d = 0; d < ndim - 2; d++) {
+        if (!hk_fft_mul_ok(outer, (size_t)PyArray_DIM(a, d), &outer)) HK_DECLINE(NULL);
+    }
+
+    const int out_type = is_f64_family ? NPY_CDOUBLE : NPY_CFLOAT;
+    npy_intp out_shape[NPY_MAXDIMS];
+    for (int d = 0; d < ndim; d++) out_shape[d] = PyArray_DIM(a, d);
+    out_shape[ndim - 2] = (npy_intp)s0;
+    out_shape[ndim - 1] = (npy_intp)s1;
+
+    bool allocated = false;
+    PyArrayObject *out = prepare_output(bound[4], a, ndim, out_shape, out_type, &allocated);
+    if (out == NULL) HK_DECLINE(NULL);
+
+    const size_t in_rows = (size_t)dim0;
+    const size_t in_cols = (size_t)dim1;
+    const size_t copy_rows = in_rows < s0 ? in_rows : s0;
+    size_t total_elems = 0;
+    if (!hk_fft_mul_ok(outer, s0, &total_elems) || !hk_fft_mul_ok(total_elems, s1, &total_elems)) {
+        Py_DECREF(out);
+        HK_DECLINE(NULL);
+    }
+    const bool release_gil = total_elems >= HK_FFT_GIL_MIN_ELEMENTS;
+    const int64_t direction = is_inverse ? 1 : -1;
+    size_t status = 0;
+    hk_kernel counter;
+    double _Complex stack_buf[HK_FFT_STACK_SCRATCH_N];
+
+    if (is_f32_family) {
+        counter = is_inverse ? HK_IFFT2_INEXACT_C64 : HK_FFT2_INEXACT_C64;
+        const bool rfft_fast_1 = is_real_in && in_cols >= s1 && s1 >= HK_FFT_RFFT_MIN_N;
+        const size_t k_n1 = rfft_fast_1 ? (s1 >> 1) : s1;
+        const float _Complex *tw0 = get_c64_pow2_twiddles(s0);
+        const float _Complex *tw1 = get_c64_pow2_twiddles(k_n1);
+        const float *rtw1 = rfft_fast_1 ? get_c64_pow2_rfft_twiddles(s1) : NULL;
+        if (tw0 == NULL || tw1 == NULL || (rfft_fast_1 && rtw1 == NULL)) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        const bool need_row_copy = !rfft_fast_1 && (is_real_in || in_cols < s1);
+        size_t ld = 0, row_ld = 0, tmp_elems = 0, tile_r = 0, tile_c = 0, row_work = 0, scratch_elems = 0, work_elems = 0;
+        if (!hk_fft_add_ok(s0, 8u, &ld) ||
+            !hk_fft_add_ok(s1, 8u, &row_ld) ||
+            !hk_fft_mul_ok(s1, ld, &tmp_elems) ||
+            !hk_fft_mul_ok(HK_FFT2_TILE_B, row_ld, &tile_r) ||
+            !hk_fft_mul_ok(HK_FFT2_TILE_B, ld, &tile_c) ||
+            !hk_fft_add_ok(k_n1, need_row_copy ? s1 : 0u, &row_work)) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        const size_t tile_elems = tile_r > tile_c ? tile_r : tile_c;
+        scratch_elems = row_work > s0 ? row_work : s0;
+        if (!hk_fft_add_ok(tmp_elems, tile_elems, &work_elems) ||
+            !hk_fft_add_ok(work_elems, scratch_elems, &work_elems)) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        float _Complex *work = alloc_work_c64(work_elems, stack_buf);
+        if (work == NULL) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        float _Complex *tmp = work;
+        float _Complex *tile = work + tmp_elems;
+        float _Complex *scratch = tile + tile_elems;
+        float _Complex *row_in_buf = need_row_copy ? (scratch + k_n1) : NULL;
+
+        const char *in_base = (const char *)PyArray_DATA(a);
+        const size_t in_elem_bytes = (size_t)PyArray_ITEMSIZE(a);
+        const size_t in_row_bytes = in_cols * in_elem_bytes;
+        const size_t in_slice_bytes = in_rows * in_row_bytes;
+        float _Complex *out_base = (float _Complex *)PyArray_DATA(out);
+        const size_t out_slice_elems = s0 * s1;
+
+        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+        for (size_t o = 0; o < outer && status == 0; o++) {
+            const char *slice_in = in_base + o * in_slice_bytes;
+            float _Complex *slice_out = out_base + o * out_slice_elems;
+            for (size_t r0 = 0; r0 < copy_rows && status == 0; r0 += HK_FFT2_TILE_B) {
+                const size_t br = (r0 + HK_FFT2_TILE_B < copy_rows) ? HK_FFT2_TILE_B : (copy_rows - r0);
+                for (size_t dr = 0; dr < br && status == 0; dr++) {
+                    const void *row_raw = slice_in + (r0 + dr) * in_row_bytes;
+                    float _Complex *row_dst = tile + dr * row_ld;
+                    if (rfft_fast_1) {
+                        status = fft_inexact_c64((const float _Complex *)row_raw, tw1, row_dst,
+                                                 scratch, k_n1, -1, 1.0f);
+                        if (status == 0) {
+                            rfft_unpack_f32((float *)row_dst, rtw1, k_n1, (float)scale_row);
+                            mirror_real_c2c_f32((float *)row_dst, s1, k_n1, is_inverse);
+                        }
+                    } else {
+                        const float _Complex *rin;
+                        if (need_row_copy) {
+                            prepare_c64_input(row_raw, is_real_in, in_cols, s1, row_in_buf);
+                            rin = row_in_buf;
+                        } else {
+                            rin = (const float _Complex *)row_raw;
+                        }
+                        status = fft_inexact_c64(rin, tw1, row_dst, scratch, s1, direction, (float)scale_row);
+                    }
+                }
+                if (status == 0) {
+                    transpose_rows_to_ld_c64(tile, br, s1, row_ld, tmp, r0, ld);
+                }
+            }
+            if (status == 0 && s0 > copy_rows) {
+                for (size_t c = 0; c < s1; c++) {
+                    memset(tmp + c * ld + copy_rows, 0, (s0 - copy_rows) * sizeof(float _Complex));
+                }
+            }
+            for (size_t c0 = 0; c0 < s1 && status == 0; c0 += HK_FFT2_TILE_B) {
+                const size_t bc = (c0 + HK_FFT2_TILE_B < s1) ? HK_FFT2_TILE_B : (s1 - c0);
+                for (size_t dc = 0; dc < bc && status == 0; dc++) {
+                    status = fft_inexact_c64(tmp + (c0 + dc) * ld, tw0, tile + dc * ld,
+                                             scratch, s0, direction, (float)scale_col);
+                }
+                if (status == 0) {
+                    transpose_tile_to_out_c64(tile, bc, ld, s0, (hk_any_f32 *)slice_out, s1, c0);
+                }
+            }
+        }
+        if (saved != NULL) PyEval_RestoreThread(saved);
+    } else {
+        counter = is_inverse ? HK_IFFT2_INEXACT_C128 : HK_FFT2_INEXACT_C128;
+        const bool use_transpose = !is_pow2_0 || s0 > HK_FFT_COLS_MAX_ROWS ||
+                                   (s0 >= HK_FFT2_TRANSPOSE_MIN_ROWS && s1 >= HK_FFT2_TRANSPOSE_MIN_COLS);
+        const bool rfft_fast_1 = is_real_in && in_cols >= s1 && s1 >= HK_FFT_RFFT_MIN_N && (s1 & 1u) == 0;
+        const size_t k_n1 = rfft_fast_1 ? (s1 >> 1) : s1;
+        bool own_tw0 = false, own_tw1 = false, own_rtw1 = false;
+        const double _Complex *tw0 = is_pow2_0 ? get_c128_pow2_twiddles(s0)
+                                               : get_smooth_c2c_twiddles(s0, &own_tw0);
+        const bool k_n1_pow2 = (k_n1 & (k_n1 - 1)) == 0;
+        const double _Complex *tw1 = k_n1_pow2 ? get_c128_pow2_twiddles(k_n1)
+                                               : get_smooth_c2c_twiddles(k_n1, &own_tw1);
+        const double *rtw1 = NULL;
+        if (rfft_fast_1) {
+            rtw1 = is_pow2_1 ? get_c128_pow2_rfft_twiddles(s1)
+                             : get_smooth_rfft_twiddles(s1, &own_rtw1);
+        }
+        if (tw0 == NULL || tw1 == NULL || (rfft_fast_1 && rtw1 == NULL)) {
+            if (own_tw0) free((void *)tw0);
+            if (own_tw1) free((void *)tw1);
+            if (own_rtw1) free((void *)rtw1);
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+
+        const bool need_row_copy = !rfft_fast_1 && (is_real_in || in_cols < s1);
+        size_t row_work = 0;
+        if (!hk_fft_add_ok(k_n1, need_row_copy ? s1 : 0u, &row_work)) {
+            if (own_tw0) free((void *)tw0);
+            if (own_tw1) free((void *)tw1);
+            if (own_rtw1) free((void *)rtw1);
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+
+        const char *in_base = (const char *)PyArray_DATA(a);
+        const size_t in_elem_bytes = (size_t)PyArray_ITEMSIZE(a);
+        const size_t in_row_bytes = in_cols * in_elem_bytes;
+        const size_t in_slice_bytes = in_rows * in_row_bytes;
+        double _Complex *out_base = (double _Complex *)PyArray_DATA(out);
+        const size_t out_slice_elems = s0 * s1;
+
+        if (!use_transpose) {
+            const size_t cap_cols = s1 < HK_FFT_COLS_SCRATCH_CAP ? s1 : HK_FFT_COLS_SCRATCH_CAP;
+            size_t tmp_elems = 0, cols_scratch_elems = 0, work_elems = 0;
+            if (!hk_fft_mul_ok(s0, s1, &tmp_elems) ||
+                !hk_fft_mul_ok(s0, cap_cols, &cols_scratch_elems) ||
+                !hk_fft_add_ok(tmp_elems, cols_scratch_elems, &work_elems) ||
+                !hk_fft_add_ok(work_elems, row_work, &work_elems)) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            double _Complex *work = alloc_work_c128(work_elems, stack_buf);
+            if (work == NULL) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            double _Complex *tmp = work;
+            double _Complex *cols_scratch = work + tmp_elems;
+            double _Complex *row_scratch = cols_scratch + cols_scratch_elems;
+            double _Complex *row_in_buf = need_row_copy ? (row_scratch + k_n1) : NULL;
+
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const char *slice_in = in_base + o * in_slice_bytes;
+                double _Complex *slice_out = out_base + o * out_slice_elems;
+                for (size_t r = 0; r < copy_rows && status == 0; r++) {
+                    const void *row_raw = slice_in + r * in_row_bytes;
+                    double _Complex *row_dst = tmp + r * s1;
+                    if (rfft_fast_1) {
+                        status = run_1d_c128_step((const double _Complex *)row_raw, tw1, row_dst,
+                                                  row_scratch, k_n1, !k_n1_pow2, -1, 1.0);
+                        if (status == 0) {
+                            rfft_unpack_f64((double *)row_dst, rtw1, k_n1, scale_row);
+                            mirror_real_c2c_f64((double *)row_dst, s1, k_n1, is_inverse);
+                        }
+                    } else {
+                        const double _Complex *rin;
+                        if (need_row_copy) {
+                            prepare_c128_input(row_raw, is_real_in, in_cols, 1, s1, row_in_buf);
+                            rin = row_in_buf;
+                        } else {
+                            rin = (const double _Complex *)row_raw;
+                        }
+                        status = run_1d_c128_step(rin, tw1, row_dst, row_scratch,
+                                                  s1, !k_n1_pow2, direction, scale_row);
+                    }
+                }
+                if (status == 0 && s0 > copy_rows) {
+                    memset(tmp + copy_rows * s1, 0, (s0 - copy_rows) * s1 * sizeof(double _Complex));
+                }
+                if (status == 0) {
+                    status = fft_cols_inexact_c128(tmp, tw0, slice_out, cols_scratch,
+                                                   s0, s1, direction, scale_col);
+                }
+            }
+            if (saved != NULL) PyEval_RestoreThread(saved);
+        } else {
+            size_t ld = 0, row_ld = 0, tmp_elems = 0, tile_r = 0, tile_c = 0, scratch_elems = 0, work_elems = 0;
+            if (!hk_fft_add_ok(s0, 4u, &ld) ||
+                !hk_fft_add_ok(s1, 4u, &row_ld) ||
+                !hk_fft_mul_ok(s1, ld, &tmp_elems) ||
+                !hk_fft_mul_ok(HK_FFT2_TILE_B, row_ld, &tile_r) ||
+                !hk_fft_mul_ok(HK_FFT2_TILE_B, ld, &tile_c)) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            const size_t tile_elems = tile_r > tile_c ? tile_r : tile_c;
+            scratch_elems = row_work > s0 ? row_work : s0;
+            if (!hk_fft_add_ok(tmp_elems, tile_elems, &work_elems) ||
+                !hk_fft_add_ok(work_elems, scratch_elems, &work_elems)) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            double _Complex *work = alloc_work_c128(work_elems, stack_buf);
+            if (work == NULL) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            double _Complex *tmp = work;
+            double _Complex *tile = work + tmp_elems;
+            double _Complex *scratch = tile + tile_elems;
+            double _Complex *row_in_buf = need_row_copy ? (scratch + k_n1) : NULL;
+
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const char *slice_in = in_base + o * in_slice_bytes;
+                double _Complex *slice_out = out_base + o * out_slice_elems;
+                for (size_t r0 = 0; r0 < copy_rows && status == 0; r0 += HK_FFT2_TILE_B) {
+                    const size_t br = (r0 + HK_FFT2_TILE_B < copy_rows) ? HK_FFT2_TILE_B : (copy_rows - r0);
+                    for (size_t dr = 0; dr < br && status == 0; dr++) {
+                        const void *row_raw = slice_in + (r0 + dr) * in_row_bytes;
+                        double _Complex *row_dst = tile + dr * row_ld;
+                        if (rfft_fast_1) {
+                            status = run_1d_c128_step((const double _Complex *)row_raw, tw1, row_dst,
+                                                      scratch, k_n1, !k_n1_pow2, -1, 1.0);
+                            if (status == 0) {
+                                rfft_unpack_f64((double *)row_dst, rtw1, k_n1, scale_row);
+                                mirror_real_c2c_f64((double *)row_dst, s1, k_n1, is_inverse);
+                            }
+                        } else {
+                            const double _Complex *rin;
+                            if (need_row_copy) {
+                                prepare_c128_input(row_raw, is_real_in, in_cols, 1, s1, row_in_buf);
+                                rin = row_in_buf;
+                            } else {
+                                rin = (const double _Complex *)row_raw;
+                            }
+                            status = run_1d_c128_step(rin, tw1, row_dst, scratch,
+                                                      s1, !k_n1_pow2, direction, scale_row);
+                        }
+                    }
+                    if (status == 0) {
+                        transpose_rows_to_ld_c128(tile, br, s1, row_ld, tmp, r0, ld);
+                    }
+                }
+                if (status == 0 && s0 > copy_rows) {
+                    for (size_t c = 0; c < s1; c++) {
+                        memset(tmp + c * ld + copy_rows, 0, (s0 - copy_rows) * sizeof(double _Complex));
+                    }
+                }
+                for (size_t c0 = 0; c0 < s1 && status == 0; c0 += HK_FFT2_TILE_B) {
+                    const size_t bc = (c0 + HK_FFT2_TILE_B < s1) ? HK_FFT2_TILE_B : (s1 - c0);
+                    for (size_t dc = 0; dc < bc && status == 0; dc++) {
+                        status = run_1d_c128_step(tmp + (c0 + dc) * ld, tw0, tile + dc * ld,
+                                                  scratch, s0, !is_pow2_0, direction, scale_col);
+                    }
+                    if (status == 0) {
+                        transpose_tile_to_out_c128(tile, bc, ld, s0, (hk_any_f64 *)slice_out, s1, c0);
+                    }
+                }
+            }
+            if (saved != NULL) PyEval_RestoreThread(saved);
+        }
+
+        if (own_tw0) free((void *)tw0);
+        if (own_tw1) free((void *)tw1);
+        if (own_rtw1) free((void *)rtw1);
+    }
+
+    if (status != 0) {
+        Py_DECREF(out);
+        HK_DECLINE(NULL);
+    }
+
+    (void)allocated;
+    hk_take(counter);
+    return (PyObject *)out;
+}
+
+static PyObject *try_rfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    if (!hk_inexact) HK_DECLINE(NULL);
+
+    static const char *const names[] = {"a", "s", "axes", "norm", "out"};
+    PyObject *bound[5];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, 5, 5, bound)) HK_DECLINE(NULL);
+    if (bound[0] == NULL || !PyArray_CheckExact(bound[0])) HK_DECLINE(NULL);
+
+    PyArrayObject *a = (PyArrayObject *)bound[0];
+    if (!PyArray_ISCARRAY_RO(a)) HK_DECLINE(NULL);
+    const int in_type = PyArray_TYPE(a);
+    const bool is_f64 = (in_type == NPY_DOUBLE);
+    const bool is_f32 = (in_type == NPY_FLOAT);
+    if (!is_f64 && !is_f32) HK_DECLINE(NULL);
+
+    const int ndim = PyArray_NDIM(a);
+    if (ndim < 2 || PyArray_SIZE(a) == 0) HK_DECLINE(NULL);
+
+    const npy_intp dim0 = PyArray_DIM(a, ndim - 2);
+    const npy_intp dim1 = PyArray_DIM(a, ndim - 1);
+    size_t s0 = 0, s1 = 0;
+    if (!parse_fft2_axes_s(bound[1], bound[2], ndim, dim0, dim1, false, &s0, &s1)) HK_DECLINE(NULL);
+    if (s0 < 1 || s0 > HK_FFT_MAX_N || s1 < HK_FFT_RFFT_MIN_N || s1 > HK_FFT_MAX_N || (s1 & 1u) != 0) {
+        HK_DECLINE(NULL);
+    }
+    if (bound[4] != NULL && bound[4] != Py_None && s0 != (size_t)dim0) HK_DECLINE(NULL);
+
+    const size_t half1 = s1 >> 1;
+    const size_t out_cols = half1 + 1;
+    const bool is_pow2_0 = (s0 & (s0 - 1)) == 0;
+    const bool is_pow2_1 = (s1 & (s1 - 1)) == 0;
+    const bool use_smooth_0 = !is_pow2_0 && hk_is_smooth_235(s0, HK_FFT_MAX_N);
+    const bool use_smooth_1 = !is_pow2_1 && hk_is_smooth_235(half1, HK_FFT_MAX_N);
+
+    if (is_f32) {
+        if (!is_pow2_0 || !is_pow2_1) HK_DECLINE(NULL);
+    } else {
+#if defined(__aarch64__)
+        if (!is_pow2_0 || !is_pow2_1) HK_DECLINE(NULL);
+#else
+        if ((!is_pow2_0 && !use_smooth_0) || (!is_pow2_1 && !use_smooth_1)) HK_DECLINE(NULL);
+#endif
+    }
+
+    double scale_row = 1.0, scale_col = 1.0;
+    if (!parse_norm_scale(bound[3], false, s1, &scale_row) ||
+        !parse_norm_scale(bound[3], false, s0, &scale_col)) {
+        HK_DECLINE(NULL);
+    }
+
+    size_t outer = 1;
+    for (int d = 0; d < ndim - 2; d++) {
+        if (!hk_fft_mul_ok(outer, (size_t)PyArray_DIM(a, d), &outer)) HK_DECLINE(NULL);
+    }
+
+    const int out_type = is_f64 ? NPY_CDOUBLE : NPY_CFLOAT;
+    npy_intp out_shape[NPY_MAXDIMS];
+    for (int d = 0; d < ndim; d++) out_shape[d] = PyArray_DIM(a, d);
+    out_shape[ndim - 2] = (npy_intp)s0;
+    out_shape[ndim - 1] = (npy_intp)out_cols;
+
+    bool allocated = false;
+    PyArrayObject *out = prepare_output(bound[4], a, ndim, out_shape, out_type, &allocated);
+    if (out == NULL) HK_DECLINE(NULL);
+
+    const size_t in_rows = (size_t)dim0;
+    const size_t in_cols = (size_t)dim1;
+    const size_t copy_rows = in_rows < s0 ? in_rows : s0;
+    const bool need_pad_1 = (in_cols < s1);
+    size_t total_elems = 0;
+    if (!hk_fft_mul_ok(outer, s0, &total_elems) || !hk_fft_mul_ok(total_elems, out_cols, &total_elems)) {
+        Py_DECREF(out);
+        HK_DECLINE(NULL);
+    }
+    const bool release_gil = total_elems >= HK_FFT_GIL_MIN_ELEMENTS;
+    size_t status = 0;
+    hk_kernel counter;
+    double _Complex stack_buf[HK_FFT_STACK_SCRATCH_N];
+
+    if (is_f32) {
+        counter = HK_RFFT2_INEXACT_F32;
+        const float _Complex *tw0 = get_c64_pow2_twiddles(s0);
+        const float _Complex *tw1 = get_c64_pow2_twiddles(half1);
+        const float *rtw1 = get_c64_pow2_rfft_twiddles(s1);
+        if (tw0 == NULL || tw1 == NULL || rtw1 == NULL) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        size_t ld = 0, row_ld = 0, tmp_elems = 0, tile_r = 0, tile_c = 0, row_work = 0, scratch_elems = 0, work_elems = 0;
+        if (!hk_fft_add_ok(s0, 8u, &ld) ||
+            !hk_fft_add_ok(out_cols, 8u, &row_ld) ||
+            !hk_fft_mul_ok(out_cols, ld, &tmp_elems) ||
+            !hk_fft_mul_ok(HK_FFT2_TILE_B, row_ld, &tile_r) ||
+            !hk_fft_mul_ok(HK_FFT2_TILE_B, ld, &tile_c) ||
+            !hk_fft_add_ok(half1, need_pad_1 ? half1 : 0u, &row_work)) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        const size_t tile_elems = tile_r > tile_c ? tile_r : tile_c;
+        scratch_elems = row_work > s0 ? row_work : s0;
+        if (!hk_fft_add_ok(tmp_elems, tile_elems, &work_elems) ||
+            !hk_fft_add_ok(work_elems, scratch_elems, &work_elems)) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        float _Complex *work = alloc_work_c64(work_elems, stack_buf);
+        if (work == NULL) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        float _Complex *tmp = work;
+        float _Complex *tile = work + tmp_elems;
+        float _Complex *scratch = tile + tile_elems;
+        float *pad_f32 = need_pad_1 ? (float *)(scratch + half1) : NULL;
+
+        const float *in_base = (const float *)PyArray_DATA(a);
+        const size_t in_slice_f = in_rows * in_cols;
+        float _Complex *out_base = (float _Complex *)PyArray_DATA(out);
+        const size_t out_slice_elems = s0 * out_cols;
+
+        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+        for (size_t o = 0; o < outer && status == 0; o++) {
+            const float *slice_in = in_base + o * in_slice_f;
+            float _Complex *slice_out = out_base + o * out_slice_elems;
+            for (size_t r0 = 0; r0 < copy_rows && status == 0; r0 += HK_FFT2_TILE_B) {
+                const size_t br = (r0 + HK_FFT2_TILE_B < copy_rows) ? HK_FFT2_TILE_B : (copy_rows - r0);
+                for (size_t dr = 0; dr < br && status == 0; dr++) {
+                    const float *row_raw = slice_in + (r0 + dr) * in_cols;
+                    const float _Complex *z_in;
+                    if (need_pad_1) {
+                        memcpy(pad_f32, row_raw, in_cols * sizeof(float));
+                        memset(pad_f32 + in_cols, 0, (s1 - in_cols) * sizeof(float));
+                        z_in = (const float _Complex *)pad_f32;
+                    } else {
+                        z_in = (const float _Complex *)row_raw;
+                    }
+                    float _Complex *row_dst = tile + dr * row_ld;
+                    status = fft_inexact_c64(z_in, tw1, row_dst, scratch, half1, -1, 1.0f);
+                    if (status == 0) rfft_unpack_f32((float *)row_dst, rtw1, half1, (float)scale_row);
+                }
+                if (status == 0) {
+                    transpose_rows_to_ld_c64(tile, br, out_cols, row_ld, tmp, r0, ld);
+                }
+            }
+            if (status == 0 && s0 > copy_rows) {
+                for (size_t c = 0; c < out_cols; c++) {
+                    memset(tmp + c * ld + copy_rows, 0, (s0 - copy_rows) * sizeof(float _Complex));
+                }
+            }
+            for (size_t c0 = 0; c0 < out_cols && status == 0; c0 += HK_FFT2_TILE_B) {
+                const size_t bc = (c0 + HK_FFT2_TILE_B < out_cols) ? HK_FFT2_TILE_B : (out_cols - c0);
+                for (size_t dc = 0; dc < bc && status == 0; dc++) {
+                    status = fft_inexact_c64(tmp + (c0 + dc) * ld, tw0, tile + dc * ld,
+                                             scratch, s0, -1, (float)scale_col);
+                }
+                if (status == 0) {
+                    transpose_tile_to_out_c64(tile, bc, ld, s0, (hk_any_f32 *)slice_out, out_cols, c0);
+                }
+            }
+        }
+        if (saved != NULL) PyEval_RestoreThread(saved);
+    } else {
+        counter = HK_RFFT2_INEXACT_F64;
+        const bool use_transpose = !is_pow2_0 || s0 > HK_FFT_COLS_MAX_ROWS ||
+                                   (s0 >= HK_FFT2_TRANSPOSE_MIN_ROWS && out_cols >= HK_FFT2_TRANSPOSE_MIN_COLS);
+        bool own_tw0 = false, own_tw1 = false, own_rtw1 = false;
+        const double _Complex *tw0 = is_pow2_0 ? get_c128_pow2_twiddles(s0)
+                                               : get_smooth_c2c_twiddles(s0, &own_tw0);
+        const double _Complex *tw1 = is_pow2_1 ? get_c128_pow2_twiddles(half1)
+                                               : get_smooth_c2c_twiddles(half1, &own_tw1);
+        const double *rtw1 = is_pow2_1 ? get_c128_pow2_rfft_twiddles(s1)
+                                       : get_smooth_rfft_twiddles(s1, &own_rtw1);
+        if (tw0 == NULL || tw1 == NULL || rtw1 == NULL) {
+            if (own_tw0) free((void *)tw0);
+            if (own_tw1) free((void *)tw1);
+            if (own_rtw1) free((void *)rtw1);
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+
+        size_t row_work = 0;
+        if (!hk_fft_add_ok(half1, need_pad_1 ? half1 : 0u, &row_work)) {
+            if (own_tw0) free((void *)tw0);
+            if (own_tw1) free((void *)tw1);
+            if (own_rtw1) free((void *)rtw1);
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+
+        const double *in_base = (const double *)PyArray_DATA(a);
+        const size_t in_slice_d = in_rows * in_cols;
+        double _Complex *out_base = (double _Complex *)PyArray_DATA(out);
+        const size_t out_slice_elems = s0 * out_cols;
+
+        if (!use_transpose) {
+            const size_t cap_cols = out_cols < HK_FFT_COLS_SCRATCH_CAP ? out_cols : HK_FFT_COLS_SCRATCH_CAP;
+            size_t tmp_elems = 0, cols_scratch_elems = 0, work_elems = 0;
+            if (!hk_fft_mul_ok(s0, out_cols, &tmp_elems) ||
+                !hk_fft_mul_ok(s0, cap_cols, &cols_scratch_elems) ||
+                !hk_fft_add_ok(tmp_elems, cols_scratch_elems, &work_elems) ||
+                !hk_fft_add_ok(work_elems, row_work, &work_elems)) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            double _Complex *work = alloc_work_c128(work_elems, stack_buf);
+            if (work == NULL) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            double _Complex *tmp = work;
+            double _Complex *cols_scratch = work + tmp_elems;
+            double _Complex *row_scratch = cols_scratch + cols_scratch_elems;
+            double *pad_f64 = need_pad_1 ? (double *)(row_scratch + half1) : NULL;
+
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const double *slice_in = in_base + o * in_slice_d;
+                double _Complex *slice_out = out_base + o * out_slice_elems;
+                for (size_t r = 0; r < copy_rows && status == 0; r++) {
+                    const double *row_raw = slice_in + r * in_cols;
+                    const double _Complex *z_in;
+                    if (need_pad_1) {
+                        memcpy(pad_f64, row_raw, in_cols * sizeof(double));
+                        memset(pad_f64 + in_cols, 0, (s1 - in_cols) * sizeof(double));
+                        z_in = (const double _Complex *)pad_f64;
+                    } else {
+                        z_in = (const double _Complex *)row_raw;
+                    }
+                    double _Complex *row_dst = tmp + r * out_cols;
+                    status = run_1d_c128_step(z_in, tw1, row_dst, row_scratch,
+                                              half1, !is_pow2_1, -1, 1.0);
+                    if (status == 0) rfft_unpack_f64((double *)row_dst, rtw1, half1, scale_row);
+                }
+                if (status == 0 && s0 > copy_rows) {
+                    memset(tmp + copy_rows * out_cols, 0,
+                           (s0 - copy_rows) * out_cols * sizeof(double _Complex));
+                }
+                if (status == 0) {
+                    status = fft_cols_inexact_c128(tmp, tw0, slice_out, cols_scratch,
+                                                   s0, out_cols, -1, scale_col);
+                }
+            }
+            if (saved != NULL) PyEval_RestoreThread(saved);
+        } else {
+            size_t ld = 0, row_ld = 0, tmp_elems = 0, tile_r = 0, tile_c = 0, scratch_elems = 0, work_elems = 0;
+            if (!hk_fft_add_ok(s0, 4u, &ld) ||
+                !hk_fft_add_ok(out_cols, 4u, &row_ld) ||
+                !hk_fft_mul_ok(out_cols, ld, &tmp_elems) ||
+                !hk_fft_mul_ok(HK_FFT2_TILE_B, row_ld, &tile_r) ||
+                !hk_fft_mul_ok(HK_FFT2_TILE_B, ld, &tile_c)) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            const size_t tile_elems = tile_r > tile_c ? tile_r : tile_c;
+            scratch_elems = row_work > s0 ? row_work : s0;
+            if (!hk_fft_add_ok(tmp_elems, tile_elems, &work_elems) ||
+                !hk_fft_add_ok(work_elems, scratch_elems, &work_elems)) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            double _Complex *work = alloc_work_c128(work_elems, stack_buf);
+            if (work == NULL) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            double _Complex *tmp = work;
+            double _Complex *tile = work + tmp_elems;
+            double _Complex *scratch = tile + tile_elems;
+            double *pad_f64 = need_pad_1 ? (double *)(scratch + half1) : NULL;
+
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const double *slice_in = in_base + o * in_slice_d;
+                double _Complex *slice_out = out_base + o * out_slice_elems;
+                for (size_t r0 = 0; r0 < copy_rows && status == 0; r0 += HK_FFT2_TILE_B) {
+                    const size_t br = (r0 + HK_FFT2_TILE_B < copy_rows) ? HK_FFT2_TILE_B : (copy_rows - r0);
+                    for (size_t dr = 0; dr < br && status == 0; dr++) {
+                        const double *row_raw = slice_in + (r0 + dr) * in_cols;
+                        const double _Complex *z_in;
+                        if (need_pad_1) {
+                            memcpy(pad_f64, row_raw, in_cols * sizeof(double));
+                            memset(pad_f64 + in_cols, 0, (s1 - in_cols) * sizeof(double));
+                            z_in = (const double _Complex *)pad_f64;
+                        } else {
+                            z_in = (const double _Complex *)row_raw;
+                        }
+                        double _Complex *row_dst = tile + dr * row_ld;
+                        status = run_1d_c128_step(z_in, tw1, row_dst, scratch,
+                                                  half1, !is_pow2_1, -1, 1.0);
+                        if (status == 0) rfft_unpack_f64((double *)row_dst, rtw1, half1, scale_row);
+                    }
+                    if (status == 0) {
+                        transpose_rows_to_ld_c128(tile, br, out_cols, row_ld, tmp, r0, ld);
+                    }
+                }
+                if (status == 0 && s0 > copy_rows) {
+                    for (size_t c = 0; c < out_cols; c++) {
+                        memset(tmp + c * ld + copy_rows, 0, (s0 - copy_rows) * sizeof(double _Complex));
+                    }
+                }
+                for (size_t c0 = 0; c0 < out_cols && status == 0; c0 += HK_FFT2_TILE_B) {
+                    const size_t bc = (c0 + HK_FFT2_TILE_B < out_cols) ? HK_FFT2_TILE_B : (out_cols - c0);
+                    for (size_t dc = 0; dc < bc && status == 0; dc++) {
+                        status = run_1d_c128_step(tmp + (c0 + dc) * ld, tw0, tile + dc * ld,
+                                                  scratch, s0, !is_pow2_0, -1, scale_col);
+                    }
+                    if (status == 0) {
+                        transpose_tile_to_out_c128(tile, bc, ld, s0, (hk_any_f64 *)slice_out, out_cols, c0);
+                    }
+                }
+            }
+            if (saved != NULL) PyEval_RestoreThread(saved);
+        }
+
+        if (own_tw0) free((void *)tw0);
+        if (own_tw1) free((void *)tw1);
+        if (own_rtw1) free((void *)rtw1);
+    }
+
+    if (status != 0) {
+        Py_DECREF(out);
+        HK_DECLINE(NULL);
+    }
+
+    (void)allocated;
+    hk_take(counter);
+    return (PyObject *)out;
+}
+
+static PyObject *try_irfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    if (!hk_inexact) HK_DECLINE(NULL);
+
+    static const char *const names[] = {"a", "s", "axes", "norm", "out"};
+    PyObject *bound[5];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, 5, 5, bound)) HK_DECLINE(NULL);
+    if (bound[0] == NULL || !PyArray_CheckExact(bound[0])) HK_DECLINE(NULL);
+
+    PyArrayObject *a = (PyArrayObject *)bound[0];
+    if (!PyArray_ISCARRAY_RO(a)) HK_DECLINE(NULL);
+    const int in_type = PyArray_TYPE(a);
+    const bool is_c128 = (in_type == NPY_CDOUBLE);
+    const bool is_c64 = (in_type == NPY_CFLOAT);
+    if (!is_c128 && !is_c64) HK_DECLINE(NULL);
+
+    const int ndim = PyArray_NDIM(a);
+    if (ndim < 2 || PyArray_SIZE(a) == 0) HK_DECLINE(NULL);
+
+    const npy_intp dim0 = PyArray_DIM(a, ndim - 2);
+    const npy_intp dim1 = PyArray_DIM(a, ndim - 1);
+    size_t s0 = 0, s1 = 0;
+    if (!parse_fft2_axes_s(bound[1], bound[2], ndim, dim0, dim1, true, &s0, &s1)) HK_DECLINE(NULL);
+    if (s0 < 1 || s0 > HK_FFT_MAX_N || s1 < HK_FFT_RFFT_MIN_N || s1 > HK_FFT_MAX_N || (s1 & 1u) != 0) {
+        HK_DECLINE(NULL);
+    }
+
+    const size_t half1 = s1 >> 1;
+    const size_t need_cols = half1 + 1;
+    const bool is_pow2_0 = (s0 & (s0 - 1)) == 0;
+    const bool is_pow2_1 = (s1 & (s1 - 1)) == 0;
+    const bool use_smooth_0 = !is_pow2_0 && hk_is_smooth_235(s0, HK_FFT_MAX_N);
+    const bool use_smooth_1 = !is_pow2_1 && hk_is_smooth_235(half1, HK_FFT_MAX_N);
+
+    if (is_c64) {
+        if (!is_pow2_0 || !is_pow2_1) HK_DECLINE(NULL);
+    } else {
+#if defined(__aarch64__)
+        if (!is_pow2_0 || !is_pow2_1) HK_DECLINE(NULL);
+#else
+        if ((!is_pow2_0 && !use_smooth_0) || (!is_pow2_1 && !use_smooth_1)) HK_DECLINE(NULL);
+#endif
+    }
+
+    double scale_row = 1.0, scale_col = 1.0;
+    if (!parse_norm_scale(bound[3], true, s1, &scale_row) ||
+        !parse_norm_scale(bound[3], true, s0, &scale_col)) {
+        HK_DECLINE(NULL);
+    }
+
+    size_t outer = 1;
+    for (int d = 0; d < ndim - 2; d++) {
+        if (!hk_fft_mul_ok(outer, (size_t)PyArray_DIM(a, d), &outer)) HK_DECLINE(NULL);
+    }
+
+    const int out_type = is_c128 ? NPY_DOUBLE : NPY_FLOAT;
+    npy_intp out_shape[NPY_MAXDIMS];
+    for (int d = 0; d < ndim; d++) out_shape[d] = PyArray_DIM(a, d);
+    out_shape[ndim - 2] = (npy_intp)s0;
+    out_shape[ndim - 1] = (npy_intp)s1;
+
+    bool allocated = false;
+    PyArrayObject *out = prepare_output(bound[4], a, ndim, out_shape, out_type, &allocated);
+    if (out == NULL) HK_DECLINE(NULL);
+
+    const size_t in_rows = (size_t)dim0;
+    const size_t in_cols = (size_t)dim1;
+    const size_t copy_cols = in_cols < need_cols ? in_cols : need_cols;
+    size_t total_elems = 0;
+    if (!hk_fft_mul_ok(outer, s0, &total_elems) || !hk_fft_mul_ok(total_elems, need_cols, &total_elems)) {
+        Py_DECREF(out);
+        HK_DECLINE(NULL);
+    }
+    const bool release_gil = total_elems >= HK_FFT_GIL_MIN_ELEMENTS;
+    size_t status = 0;
+    hk_kernel counter;
+    double _Complex stack_buf[HK_FFT_STACK_SCRATCH_N];
+
+    if (is_c64) {
+        counter = HK_IRFFT2_INEXACT_C64;
+        const float _Complex *tw0 = get_c64_pow2_twiddles(s0);
+        const float _Complex *tw1 = get_c64_pow2_twiddles(half1);
+        const float *rtw1 = get_c64_pow2_rfft_twiddles(s1);
+        if (tw0 == NULL || tw1 == NULL || rtw1 == NULL) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        size_t col_ld = 0, tmp_elems = 0, tile_elems = 0, scratch_elems = 0, work_elems = 0;
+        if (!hk_fft_add_ok(s0, 8u, &col_ld) ||
+            !hk_fft_mul_ok(s0, need_cols, &tmp_elems) ||
+            !hk_fft_mul_ok(HK_FFT2_TILE_B, col_ld, &tile_elems)) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        scratch_elems = s1 > s0 ? s1 : s0;
+        if (!hk_fft_add_ok(tmp_elems, tile_elems, &work_elems) ||
+            !hk_fft_add_ok(work_elems, tile_elems, &work_elems) ||
+            !hk_fft_add_ok(work_elems, scratch_elems, &work_elems)) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        float _Complex *work = alloc_work_c64(work_elems, stack_buf);
+        if (work == NULL) {
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+        float _Complex *tmp = work;
+        float _Complex *col_in = work + tmp_elems;
+        float _Complex *col_out = col_in + tile_elems;
+        float _Complex *scratch = col_out + tile_elems;
+
+        const float _Complex *in_base = (const float _Complex *)PyArray_DATA(a);
+        const size_t in_slice_elems = in_rows * in_cols;
+        float *out_base = (float *)PyArray_DATA(out);
+        const size_t out_slice_f = s0 * s1;
+
+        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+        for (size_t o = 0; o < outer && status == 0; o++) {
+            const float _Complex *slice_in = in_base + o * in_slice_elems;
+            float *slice_out = out_base + o * out_slice_f;
+            for (size_t c0 = 0; c0 < copy_cols && status == 0; c0 += HK_FFT2_TILE_B) {
+                const size_t bc = (c0 + HK_FFT2_TILE_B < copy_cols) ? HK_FFT2_TILE_B : (copy_cols - c0);
+                gather_cols_c64((const hk_any_f32 *)slice_in, in_rows, in_cols, c0, bc, s0, col_in, col_ld);
+                for (size_t dc = 0; dc < bc && status == 0; dc++) {
+                    status = fft_inexact_c64(col_in + dc * col_ld, tw0, col_out + dc * col_ld,
+                                             scratch, s0, 1, (float)scale_col);
+                }
+                if (status == 0) {
+                    scatter_cols_c64(col_out, col_ld, bc, s0, tmp, need_cols, c0);
+                }
+            }
+            if (status == 0 && need_cols > copy_cols) {
+                for (size_t r = 0; r < s0; r++) {
+                    memset(tmp + r * need_cols + copy_cols, 0,
+                           (need_cols - copy_cols) * sizeof(float _Complex));
+                }
+            }
+            float _Complex *pack_buf = scratch;
+            float _Complex *row_scratch = scratch + half1;
+            for (size_t r = 0; r < s0 && status == 0; r++) {
+                if (!irfft_pack_f32((const float *)(tmp + r * need_cols), (float *)pack_buf, rtw1, half1)) {
+                    status = HK_KERNEL_DECLINED;
+                    break;
+                }
+                status = fft_inexact_c64(pack_buf, tw1, (float _Complex *)(slice_out + r * s1),
+                                         row_scratch, half1, 1, (float)(scale_row * 2.0));
+            }
+        }
+        if (saved != NULL) PyEval_RestoreThread(saved);
+    } else {
+        counter = HK_IRFFT2_INEXACT_C128;
+        const bool use_transpose = !is_pow2_0 || s0 > HK_FFT_COLS_MAX_ROWS ||
+                                   (s0 >= HK_FFT2_TRANSPOSE_MIN_ROWS && need_cols >= HK_FFT2_TRANSPOSE_MIN_COLS);
+        bool own_tw0 = false, own_tw1 = false, own_rtw1 = false;
+        const double _Complex *tw0 = is_pow2_0 ? get_c128_pow2_twiddles(s0)
+                                               : get_smooth_c2c_twiddles(s0, &own_tw0);
+        const double _Complex *tw1 = is_pow2_1 ? get_c128_pow2_twiddles(half1)
+                                               : get_smooth_c2c_twiddles(half1, &own_tw1);
+        const double *rtw1 = is_pow2_1 ? get_c128_pow2_rfft_twiddles(s1)
+                                       : get_smooth_rfft_twiddles(s1, &own_rtw1);
+        if (tw0 == NULL || tw1 == NULL || rtw1 == NULL) {
+            if (own_tw0) free((void *)tw0);
+            if (own_tw1) free((void *)tw1);
+            if (own_rtw1) free((void *)rtw1);
+            Py_DECREF(out);
+            HK_DECLINE(NULL);
+        }
+
+        const double _Complex *in_base = (const double _Complex *)PyArray_DATA(a);
+        const size_t in_slice_elems = in_rows * in_cols;
+        double *out_base = (double *)PyArray_DATA(out);
+        const size_t out_slice_d = s0 * s1;
+
+        if (!use_transpose) {
+            const size_t cap_cols = need_cols < HK_FFT_COLS_SCRATCH_CAP ? need_cols : HK_FFT_COLS_SCRATCH_CAP;
+            const bool need_in_buf = (in_rows < s0 || in_cols != need_cols);
+            size_t tmp_elems = 0, cols_scratch_elems = 0, work_elems = 0;
+            if (!hk_fft_mul_ok(s0, need_cols, &tmp_elems) ||
+                !hk_fft_mul_ok(s0, cap_cols, &cols_scratch_elems) ||
+                !hk_fft_add_ok(tmp_elems, cols_scratch_elems, &work_elems) ||
+                !hk_fft_add_ok(work_elems, s1, &work_elems)) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            if (need_in_buf) {
+                if (!hk_fft_add_ok(work_elems, tmp_elems, &work_elems)) {
+                    if (own_tw0) free((void *)tw0);
+                    if (own_tw1) free((void *)tw1);
+                    if (own_rtw1) free((void *)rtw1);
+                    Py_DECREF(out);
+                    HK_DECLINE(NULL);
+                }
+            }
+            double _Complex *work = alloc_work_c128(work_elems, stack_buf);
+            if (work == NULL) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            double _Complex *tmp = work;
+            double _Complex *cols_scratch = work + tmp_elems;
+            double _Complex *pack_buf = cols_scratch + cols_scratch_elems;
+            double _Complex *row_scratch = pack_buf + half1;
+            double _Complex *in_buf = need_in_buf ? (pack_buf + s1) : NULL;
+
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const double _Complex *slice_in = in_base + o * in_slice_elems;
+                double *slice_out = out_base + o * out_slice_d;
+                const double _Complex *pass1_in;
+                if (need_in_buf) {
+                    copy_pad_2d_c128((const hk_any_f64 *)slice_in, in_rows, in_cols, s0, need_cols, in_buf);
+                    pass1_in = in_buf;
+                } else {
+                    pass1_in = slice_in;
+                }
+                status = fft_cols_inexact_c128(pass1_in, tw0, tmp, cols_scratch,
+                                               s0, need_cols, 1, scale_col);
+                for (size_t r = 0; r < s0 && status == 0; r++) {
+                    if (!irfft_pack_f64((const double *)(tmp + r * need_cols), (double *)pack_buf, rtw1, half1)) {
+                        status = HK_KERNEL_DECLINED;
+                        break;
+                    }
+                    status = run_1d_c128_step(pack_buf, tw1, (double _Complex *)(slice_out + r * s1),
+                                              row_scratch, half1, !is_pow2_1, 1, scale_row * 2.0);
+                }
+            }
+            if (saved != NULL) PyEval_RestoreThread(saved);
+        } else {
+            size_t col_ld = 0, tmp_elems = 0, tile_elems = 0, scratch_elems = 0, work_elems = 0;
+            if (!hk_fft_add_ok(s0, 4u, &col_ld) ||
+                !hk_fft_mul_ok(s0, need_cols, &tmp_elems) ||
+                !hk_fft_mul_ok(HK_FFT2_TILE_B, col_ld, &tile_elems)) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            scratch_elems = s1 > s0 ? s1 : s0;
+            if (!hk_fft_add_ok(tmp_elems, tile_elems, &work_elems) ||
+                !hk_fft_add_ok(work_elems, tile_elems, &work_elems) ||
+                !hk_fft_add_ok(work_elems, scratch_elems, &work_elems)) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            double _Complex *work = alloc_work_c128(work_elems, stack_buf);
+            if (work == NULL) {
+                if (own_tw0) free((void *)tw0);
+                if (own_tw1) free((void *)tw1);
+                if (own_rtw1) free((void *)rtw1);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            double _Complex *tmp = work;
+            double _Complex *col_in = work + tmp_elems;
+            double _Complex *col_out = col_in + tile_elems;
+            double _Complex *scratch = col_out + tile_elems;
+
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const double _Complex *slice_in = in_base + o * in_slice_elems;
+                double *slice_out = out_base + o * out_slice_d;
+                for (size_t c0 = 0; c0 < copy_cols && status == 0; c0 += HK_FFT2_TILE_B) {
+                    const size_t bc = (c0 + HK_FFT2_TILE_B < copy_cols) ? HK_FFT2_TILE_B : (copy_cols - c0);
+                    gather_cols_c128((const hk_any_f64 *)slice_in, in_rows, in_cols, c0, bc, s0, col_in, col_ld);
+                    for (size_t dc = 0; dc < bc && status == 0; dc++) {
+                        status = run_1d_c128_step(col_in + dc * col_ld, tw0, col_out + dc * col_ld,
+                                                  scratch, s0, !is_pow2_0, 1, scale_col);
+                    }
+                    if (status == 0) {
+                        scatter_cols_c128(col_out, col_ld, bc, s0, tmp, need_cols, c0);
+                    }
+                }
+                if (status == 0 && need_cols > copy_cols) {
+                    for (size_t r = 0; r < s0; r++) {
+                        memset(tmp + r * need_cols + copy_cols, 0,
+                               (need_cols - copy_cols) * sizeof(double _Complex));
+                    }
+                }
+                double _Complex *pack_buf = scratch;
+                double _Complex *row_scratch = scratch + half1;
+                for (size_t r = 0; r < s0 && status == 0; r++) {
+                    if (!irfft_pack_f64((const double *)(tmp + r * need_cols), (double *)pack_buf, rtw1, half1)) {
+                        status = HK_KERNEL_DECLINED;
+                        break;
+                    }
+                    status = run_1d_c128_step(pack_buf, tw1, (double _Complex *)(slice_out + r * s1),
+                                              row_scratch, half1, !is_pow2_1, 1, scale_row * 2.0);
+                }
+            }
+            if (saved != NULL) PyEval_RestoreThread(saved);
+        }
+
+        if (own_tw0) free((void *)tw0);
+        if (own_tw1) free((void *)tw1);
+        if (own_rtw1) free((void *)rtw1);
+    }
+
+    if (status != 0) {
+        Py_DECREF(out);
+        HK_DECLINE(NULL);
+    }
+
+    (void)allocated;
+    hk_take(counter);
+    return (PyObject *)out;
+}
+
 // ---- Entry points called by hook_function.c -------------------------------
 
 PyObject *hk_try_fft_fft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
@@ -1450,4 +3361,20 @@ PyObject *hk_try_fft_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
 
 PyObject *hk_try_fft_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     return try_irfft(args, nargs, kwnames);
+}
+
+PyObject *hk_try_fft_fft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    return try_fft2_c2c(args, nargs, kwnames, false);
+}
+
+PyObject *hk_try_fft_ifft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    return try_fft2_c2c(args, nargs, kwnames, true);
+}
+
+PyObject *hk_try_fft_rfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    return try_rfft2(args, nargs, kwnames);
+}
+
+PyObject *hk_try_fft_irfft2(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    return try_irfft2(args, nargs, kwnames);
 }

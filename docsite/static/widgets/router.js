@@ -1398,21 +1398,26 @@ const STATEMENTS = [
       T("float32", inexactKernel("rfft_inexact_f32")),
       OTHER,
     ],
-    typeText: "float64 takes fft_inexact_c128 (or fft_smooth_inexact_c128 on even 2-3-5 lengths); float32 takes fft_inexact_c64",
+    typeText: "float64 takes fft_inexact_c128 (or fft_smooth_inexact_c128 / fft_cols_inexact_c128); float32 takes fft_inexact_c64",
+    layouts: [{ label: "1D contiguous", ok: true }, { label: "2D axis=0 (f64)", ok: true, cols: true }, { label: "strided, x[::2]", ok: false }],
     extra: { label: "Installed with", options: [{ label: "install()", ok: false, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
     path: [
       { hook: "function", checks: (c) => [
         check("install(inexact=True) was asked for: default install() does not hook function.fft.rfft", Boolean(c.extra.inexact)),
-        ...common(c, { layout: "x is plain and C-contiguous (single slice for float64; single or last-axis batched for float32)",
-          size: { text: `even power-of-two (or even 2-3-5 smooth for float64) length ${FFT_RFFT_MIN_N} to ${FFT_MAX_N.toLocaleString("en-US")}`,
+        check("when on a non-last axis (inner >= 2), element type is float64 and even power-of-two rows <= FFT_COLS_MAX_ROWS",
+              !c.layout.cols || (c.type.name === "float64" && c.n <= FFT_COLS_MAX_ROWS)),
+        ...common(c, { layout: "x is plain and C-contiguous (single slice for float64, non-last axis for rfft_cols_inexact_f64, or single/last-axis batched for float32)",
+          size: { text: `even power-of-two (or even 2-3-5 smooth for 1D float64) length ${FFT_RFFT_MIN_N} to ${FFT_MAX_N.toLocaleString("en-US")}; non-last-axis pow2 up to ${FFT_COLS_MAX_ROWS.toLocaleString("en-US")} rows`,
                   ok: (n) => n >= FFT_RFFT_MIN_N && n <= FFT_MAX_N && (n & (n - 1)) === 0 },
           given: ["n, if given, is even within the range (truncates or zero-pads); norm is backward, ortho, forward, or None",
                   "out, if given, shares no memory with x; all components finite and below 2^769 (2^97 for float32)"] }),
       ],
-        serve: (c) => (c.type.name === "float32"
-          ? kernel("rfft_inexact_f32", "half-length fft_inexact_c64 + single-precision real-to-complex unpack pass")
-          : kernel("rfft_inexact_f64", "half-length fft_inexact_c128 (or rfft_smooth_inexact_f64 on even 2-3-5 smooth lengths) + unpack")),
-        note: "Even 2-3-5 smooth float64 transforms route to " + inexactKernel("rfft_smooth_inexact_f64") + "." },
+        serve: (c) => {
+          if (c.layout.cols) return kernel("rfft_cols_inexact_f64", "zero-transpose pair-of-columns (even cols) or even/odd row packing (odd cols) via fft_cols_inexact_c128");
+          if (c.type.name === "float32") return kernel("rfft_inexact_f32", "half-length fft_inexact_c64 + single-precision real-to-complex unpack pass");
+          return kernel("rfft_inexact_f64", "half-length fft_inexact_c128 (or rfft_smooth_inexact_f64 on even 2-3-5 smooth lengths) + unpack");
+        },
+        note: "Even 2-3-5 smooth 1D float64 transforms route to " + inexactKernel("rfft_smooth_inexact_f64") + "." },
     ],
   },
   { // hook_function.c call_fft_irfft / fft.c under install(inexact=True) (docs/fft-design.md).
@@ -1422,21 +1427,126 @@ const STATEMENTS = [
       T("complex64", inexactKernel("irfft_inexact_c64")),
       OTHER,
     ],
-    typeText: "complex128 takes fft_inexact_c128 (or fft_smooth_inexact_c128 on even 2-3-5 output lengths); complex64 takes fft_inexact_c64",
+    typeText: "complex128 takes fft_inexact_c128 (or fft_smooth_inexact_c128 / fft_cols_inexact_c128); complex64 takes fft_inexact_c64",
+    layouts: [{ label: "1D contiguous", ok: true }, { label: "2D axis=0 (c128)", ok: true, cols: true }, { label: "strided, x[::2]", ok: false }],
     extra: { label: "Installed with", options: [{ label: "install()", ok: false, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
     path: [
       { hook: "function", checks: (c) => [
         check("install(inexact=True) was asked for: default install() does not hook function.fft.irfft", Boolean(c.extra.inexact)),
-        ...common(c, { layout: "x is plain and C-contiguous (single slice for complex128; single or last-axis batched for complex64)",
-          size: { text: `output even power-of-two (or even 2-3-5 smooth for complex128) length ${FFT_RFFT_MIN_N} to ${FFT_MAX_N.toLocaleString("en-US")}`,
+        check("when on a non-last axis (inner >= 2), element type is complex128 and output even power-of-two rows <= FFT_COLS_MAX_ROWS",
+              !c.layout.cols || (c.type.name === "complex128" && c.n <= FFT_COLS_MAX_ROWS)),
+        ...common(c, { layout: "x is plain and C-contiguous (single slice for complex128, non-last axis for irfft_cols_inexact_c128, or single/last-axis batched for complex64)",
+          size: { text: `output even power-of-two (or even 2-3-5 smooth for 1D complex128) length ${FFT_RFFT_MIN_N} to ${FFT_MAX_N.toLocaleString("en-US")}; non-last-axis pow2 up to ${FFT_COLS_MAX_ROWS.toLocaleString("en-US")} rows`,
                   ok: (n) => n >= FFT_RFFT_MIN_N && n <= FFT_MAX_N && (n & (n - 1)) === 0 },
           given: ["n, if given, is even within the range (else 2*(len(x)-1); truncates or zero-pads bins); norm is backward, ortho, forward, or None",
+                  "out, if given, shares no memory with x; all components finite and below 2^769 (2^767 for non-last-axis packing; 2^97 for complex64)"] }),
+      ],
+        serve: (c) => {
+          if (c.layout.cols) return kernel("irfft_cols_inexact_c128", "zero-transpose pair-of-columns (even cols) or Hermitian row packing (odd cols) via fft_cols_inexact_c128");
+          if (c.type.name === "complex64") return kernel("irfft_inexact_c64", "Hermitian pack pass + half-length fft_inexact_c64 into float32 output");
+          return kernel("irfft_inexact_c128", "Hermitian pack pass + half-length fft_inexact_c128 (or irfft_smooth_inexact_c128) into float64 output");
+        },
+        note: "Even 2-3-5 smooth 1D output lengths on complex128 route to " + inexactKernel("irfft_smooth_inexact_c128") + "." },
+    ],
+  },
+  { // hook_function.c call_fft_fft2 / fft.c under install(inexact=True) (docs/fft-design.md).
+    family: ELEM, code: "np.fft.fft2(x)", array: "x", detour: "2 to 3 ns",
+    types: [
+      T("complex128", inexactKernel("fft2_inexact_c128")),
+      T("float64", inexactKernel("fft2_inexact_c128")),
+      T("complex64", inexactKernel("fft2_inexact_c64")),
+      T("float32", inexactKernel("fft2_inexact_c64")),
+      OTHER,
+    ],
+    typeText: "complex128 and float64 take fft2_inexact_c128; complex64 and float32 take fft2_inexact_c64",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: false, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "function", checks: (c) => [
+        check("install(inexact=True) was asked for: default install() does not hook function.fft.fft2", Boolean(c.extra.inexact)),
+        ...common(c, { layout: "x is plain and C-contiguous with ndim >= 2; axes absent, (-2, -1), or None (for 2D without s)",
+          size: { text: `power-of-two (or 2-3-5 smooth on x86-64 for c128/f64) lengths 1 to ${FFT_MAX_N.toLocaleString("en-US")}`,
+                  ok: (n) => n >= 1 && n <= FFT_MAX_N && (n & (n - 1)) === 0 },
+          given: ["s, if given, is a 2-tuple/list of positive ints; norm is backward, ortho, forward, or None",
+                  "out, if given, shares no memory with x and s[0] matches a.shape[-2]; all components finite and below 2^769 (2^97 for float32/complex64)"] }),
+      ],
+        serve: (c) => (c.type.name === "complex64" || c.type.name === "float32"
+          ? kernel("fft2_inexact_c64", "padded-stride cache-blocked transpose + 1D fft_inexact_c64")
+          : kernel("fft2_inexact_c128", "zero-transpose row FFT + fft_cols_inexact_c128 (or cache-blocked transpose for large/smooth on x86-64)")),
+        note: "On ARM64, power-of-two 2D transforms stay on fft_cols_inexact_c128 and non-power-of-two smooth 2D shapes go to NumPy." },
+    ],
+  },
+  { // hook_function.c call_fft_ifft2 / fft.c under install(inexact=True) (docs/fft-design.md).
+    family: ELEM, code: "np.fft.ifft2(x)", array: "x", detour: "2 to 3 ns",
+    types: [
+      T("complex128", inexactKernel("ifft2_inexact_c128")),
+      T("float64", inexactKernel("ifft2_inexact_c128")),
+      T("complex64", inexactKernel("ifft2_inexact_c64")),
+      T("float32", inexactKernel("ifft2_inexact_c64")),
+      OTHER,
+    ],
+    typeText: "complex128 and float64 take ifft2_inexact_c128; complex64 and float32 take ifft2_inexact_c64",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: false, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "function", checks: (c) => [
+        check("install(inexact=True) was asked for: default install() does not hook function.fft.ifft2", Boolean(c.extra.inexact)),
+        ...common(c, { layout: "x is plain and C-contiguous with ndim >= 2; axes absent, (-2, -1), or None (for 2D without s)",
+          size: { text: `power-of-two (or 2-3-5 smooth on x86-64 for c128/f64) lengths 1 to ${FFT_MAX_N.toLocaleString("en-US")}`,
+                  ok: (n) => n >= 1 && n <= FFT_MAX_N && (n & (n - 1)) === 0 },
+          given: ["s, if given, is a 2-tuple/list of positive ints; norm is backward, ortho, forward, or None",
+                  "out, if given, shares no memory with x and s[0] matches a.shape[-2]; all components finite and below 2^769 (2^97 for float32/complex64)"] }),
+      ],
+        serve: (c) => (c.type.name === "complex64" || c.type.name === "float32"
+          ? kernel("ifft2_inexact_c64", "padded-stride cache-blocked transpose + 1D fft_inexact_c64")
+          : kernel("ifft2_inexact_c128", "zero-transpose row IFFT + fft_cols_inexact_c128 (or cache-blocked transpose for large/smooth on x86-64)")),
+        note: "On ARM64, power-of-two 2D transforms stay on fft_cols_inexact_c128 and non-power-of-two smooth 2D shapes go to NumPy." },
+    ],
+  },
+  { // hook_function.c call_fft_rfft2 / fft.c under install(inexact=True) (docs/fft-design.md).
+    family: ELEM, code: "np.fft.rfft2(x)", array: "x", detour: "2 to 3 ns",
+    types: [
+      T("float64", inexactKernel("rfft2_inexact_f64")),
+      T("float32", inexactKernel("rfft2_inexact_f32")),
+      OTHER,
+    ],
+    typeText: "float64 takes rfft2_inexact_f64; float32 takes rfft2_inexact_f32",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: false, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "function", checks: (c) => [
+        check("install(inexact=True) was asked for: default install() does not hook function.fft.rfft2", Boolean(c.extra.inexact)),
+        ...common(c, { layout: "x is plain and C-contiguous with ndim >= 2; axes absent, (-2, -1), or None (for 2D without s)",
+          size: { text: `power-of-two rows 1 to ${FFT_MAX_N.toLocaleString("en-US")} and even cols ${FFT_RFFT_MIN_N} to ${FFT_MAX_N.toLocaleString("en-US")} (smooth on x86-64 for float64)`,
+                  ok: (n) => n >= FFT_RFFT_MIN_N && n <= FFT_MAX_N && (n & (n - 1)) === 0 },
+          given: ["s, if given, is a 2-tuple/list of positive ints with even s[1]; norm is backward, ortho, forward, or None",
+                  "out, if given, shares no memory with x and s[0] matches a.shape[-2]; all components finite and below 2^769 (2^97 for float32)"] }),
+      ],
+        serve: (c) => (c.type.name === "float32"
+          ? kernel("rfft2_inexact_f32", "row rfft (fft_inexact_c64) + cache-blocked transpose + column fft_inexact_c64")
+          : kernel("rfft2_inexact_f64", "row rfft + fft_cols_inexact_c128 (or cache-blocked transpose for large/smooth on x86-64)")),
+        note: "On ARM64, non-power-of-two smooth 2D shapes go to NumPy." },
+    ],
+  },
+  { // hook_function.c call_fft_irfft2 / fft.c under install(inexact=True) (docs/fft-design.md).
+    family: ELEM, code: "np.fft.irfft2(x)", array: "x", detour: "2 to 3 ns",
+    types: [
+      T("complex128", inexactKernel("irfft2_inexact_c128")),
+      T("complex64", inexactKernel("irfft2_inexact_c64")),
+      OTHER,
+    ],
+    typeText: "complex128 takes irfft2_inexact_c128; complex64 takes irfft2_inexact_c64",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: false, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "function", checks: (c) => [
+        check("install(inexact=True) was asked for: default install() does not hook function.fft.irfft2", Boolean(c.extra.inexact)),
+        ...common(c, { layout: "x is plain and C-contiguous with ndim >= 2; axes absent, (-2, -1), or None (for 2D without s)",
+          size: { text: `power-of-two rows 1 to ${FFT_MAX_N.toLocaleString("en-US")} and even output cols ${FFT_RFFT_MIN_N} to ${FFT_MAX_N.toLocaleString("en-US")} (smooth on x86-64 for complex128)`,
+                  ok: (n) => n >= FFT_RFFT_MIN_N && n <= FFT_MAX_N && (n & (n - 1)) === 0 },
+          given: ["s, if given, is a 2-tuple/list of positive ints with even s[1]; norm is backward, ortho, forward, or None",
                   "out, if given, shares no memory with x; all components finite and below 2^769 (2^97 for complex64)"] }),
       ],
         serve: (c) => (c.type.name === "complex64"
-          ? kernel("irfft_inexact_c64", "Hermitian pack pass + half-length fft_inexact_c64 into float32 output")
-          : kernel("irfft_inexact_c128", "Hermitian pack pass + half-length fft_inexact_c128 (or irfft_smooth_inexact_c128) into float64 output")),
-        note: "Even 2-3-5 smooth output lengths on complex128 route to " + inexactKernel("irfft_smooth_inexact_c128") + "." },
+          ? kernel("irfft2_inexact_c64", "cache-blocked column IFFT (fft_inexact_c64) + row irfft into float32 output")
+          : kernel("irfft2_inexact_c128", "column fft_cols_inexact_c128 + row irfft (or cache-blocked transpose for large/smooth on x86-64) into float64 output")),
+        note: "On ARM64, non-power-of-two smooth 2D shapes go to NumPy." },
     ],
   },
   { // hook_bottleneck.c call_nanmean and the column kernels.
