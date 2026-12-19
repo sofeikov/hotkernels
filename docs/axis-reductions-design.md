@@ -83,4 +83,46 @@ All counters are marked `builtin=True` (C, exact) in `hooks.py`.
 
 ## Native benchmarks
 
-To be populated after native ARM64 (Apple M1 Pro) and x86-64 (Intel Core i5-14600KF) measurements.
+Measured on Apple M1 Pro (ARM64) and Intel Core i5-14600KF (x86-64, Linux), best of 7 runs per call.
+
+### Real-program end-to-end timings
+
+| Program | Size | M1 Pro NumPy | M1 Pro `hotkernels` | Speedup | i5-14600KF NumPy | i5-14600KF `hotkernels` | Speedup | Reduction calls taken |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `dlfs_convnet` | small | 87.9 ms | 76.5 ms | **1.15x** | 163.8 ms | 119.8 ms | **1.37x** | 120 `sum_f64`, 300 `sum_rows_f64` |
+| `dlfs_convnet` | large | 617.7 ms | 534.4 ms | **1.16x** | 1155.4 ms | 816.5 ms | **1.41x** | 18 `sum_u8`, 96 `sum_f64`, 240 `sum_rows_f64` |
+| `sklearn_mlp` | small | 6.3 ms | 3.8 ms | **1.66x** | 5.4 ms | 4.0 ms | **1.33x** | 150 `sum_f64`, 450 `sum_rows_f64`, 150 `mean_f64` |
+| `sklearn_mlp` | large | 159.6 ms | 129.7 ms | **1.23x** | 164.6 ms | 153.6 ms | **1.07x** | 900 `sum_f64`, 2700 `sum_rows_f64`, 900 `mean_f64` |
+| `salib_sobol` | small | 10.5 ms | 7.5 ms | **1.41x** | 10.6 ms | 7.4 ms | **1.42x** | 186 `mean_f64`, 180 `var_f64`, 60 `std_f64` |
+| `salib_sobol` | large | 358.2 ms | 290.1 ms | **1.23x** | 1138.5 ms | 928.2 ms | **1.23x** | 186 `mean_f64`, 180 `var_f64`, 60 `std_f64` |
+| `perlin_noise` | small | 14.4 ms | 5.4 ms | **2.66x** | 17.3 ms | 5.4 ms | **3.19x** | 96 `sum_rows_f64` |
+| `perlin_noise` | large | 1150.4 ms | 433.4 ms | **2.65x** | 2474.3 ms | 1576.4 ms | **1.57x** | 120 `sum_rows_f64` |
+
+### Selected microbenchmarks
+
+| Op | Type | Shape | Axis | M1 Pro NumPy | M1 Pro `hk` | Speedup | i5-14600KF NumPy | i5-14600KF `hk` | Speedup |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| `sum` | `float64` | `(1000, 16)` | `-1` | 10.0 us | 2.5 us | **4.05x** | 13.7 us | 2.0 us | **6.76x** |
+| `mean` | `float64` | `(1000, 16)` | `-1` | 11.3 us | 2.5 us | **4.52x** | 18.3 us | 3.1 us | **5.91x** |
+| `var` | `float64` | `(1000, 16)` | `-1` | 32.7 us | 8.0 us | **4.12x** | 37.5 us | 10.1 us | **3.73x** |
+| `std` | `float64` | `(1000, 16)` | `-1` | 33.5 us | 8.9 us | **3.77x** | 38.3 us | 11.0 us | **3.49x** |
+| `sum` | `float32` | `(10000, 64)` | `-1` | 179.2 us | 32.9 us | **5.45x** | 167.9 us | 31.0 us | **5.41x** |
+| `mean` | `float32` | `(10000, 64)` | `-1` | 184.0 us | 34.6 us | **5.31x** | 176.5 us | 62.4 us | **2.83x** |
+| `sum` | `float64` | `(1000, 32)` | `0` | 19.7 us | 4.2 us | **4.74x** | 18.6 us | 3.0 us | **6.23x** |
+| `var` | `float32` | `(1000, 32)` | `0` | 36.6 us | 5.3 us | **6.87x** | 41.1 us | 3.5 us | **11.71x** |
+| `std` | `float32` | `(1000, 32)` | `0` | 35.7 us | 5.5 us | **6.45x** | 41.4 us | 3.5 us | **11.76x** |
+| `var` | `float64` | `(1000, 1024)` | `0` | 881.0 us | 326.7 us | **2.70x** | 1090.8 us | 180.0 us | **6.06x** |
+| `std` | `float64` | `(1000, 1024)` | `0` | 881.7 us | 302.3 us | **2.92x** | 1092.5 us | 181.4 us | **6.02x** |
+| `var` | `float32` | `(10000, 64)` | `0` | 464.0 us | 88.7 us | **5.23x** | 579.4 us | 73.2 us | **7.92x** |
+| `sum` | `float64` | `(2048, 2048, 2)` | `-1` | 24046.2 us | 1943.7 us | **12.37x** | 37545.8 us | 5820.7 us | **6.45x** |
+| `sum` | `float32` | `(2048, 2048, 2)` | `-1` | 23747.6 us | 805.4 us | **29.48x** | 37583.8 us | 2297.5 us | **16.36x** |
+
+On ARM64, all 72 microbenchmark cases are faster than NumPy (1.20x–29.48x). On x86-64, 71 of 72 cases are faster than NumPy (1.02x–16.36x); `mean` on `(64, 10000)` `float32` along `axis=0` measures 66.9 us vs 55.2 us (0.82x) due to the separate division/check pass over the 40 KB output buffer.
+
+## What changed in the building
+
+- **Clear reported FP flags after `sum_f64`/`sum_f32`:** On x86-64, `sum_f32` can leave `FE_INVALID` set even when returning a finite result (seen on `f32 5x9 m=extremes`); `try_sum_f32` already calls `hk_clear_reported_float_flags()` after `sum_f32` succeeds, and `reduce_axis.c` now does the same.
+- **Exact single-precision division for `denom <= 2^24`:** When `denom` is exact in `float32`, `float(x) / float(denom)` matches `float(double(x) / double(denom))` bit for bit for all normal quotients (no double rounding is possible), allowing clang to emit vectorized `vdivps` instead of scalar `vdivsd` conversions.
+- **Row unrolling and tile width:** `REDUCE_COL_TILE_F64 = 2048` and `REDUCE_COL_TILE_F32 = 4096` with 4-row unrolling for `sum`/`mean` and 2-row unrolling for `var`/`std` (keeping exact sequential addition order) eliminated the extra memory passes and store-forwarding stalls seen at smaller tile widths.
+- **Non-finite decline for short rows:** `reduce_axis.c` declines any non-finite row sum (`!isfinite`, both `NaN` and `±inf`) instead of only `NaN`, matching `sum_f64`/`sum_f32`.
+- **`ndarray.var`/`ndarray.std` omit `correction`:** Verified on NumPy 2.5 that `ndarray.var`/`ndarray.std` reject the `correction` keyword (only `np.var`/`np.std` accept it), so `method.var`/`method.std` omit it from their argument table.

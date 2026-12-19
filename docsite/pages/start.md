@@ -281,7 +281,7 @@ From a clone of the repository:
 
 ```bash
 uv run delivery demo          # run examples/workload.py with and without hotkernels, and compare
-uv run delivery check         # 762,609 calls (762,756 on x86-64), NumPy's and bottleneck's, both ways; results, errors and warnings must agree
+uv run delivery check         # 763,169 calls (763,364 on x86-64), NumPy's and bottleneck's, both ways; results, errors and warnings must agree
 uv run delivery time          # time each statement from Python on your machine
 uv run delivery numpy-tests   # NumPy's own test suite, both ways; a minute or two
 ```
