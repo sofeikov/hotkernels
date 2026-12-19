@@ -13,7 +13,10 @@ import numpy as np
 from judge.spec import TOLERANCE_ULP, In, Kernel, Out, Size
 
 # Allowed difference from NumPy's `np.tanh`, in units in the last place.
-ALLOWED_ULP = 1
+# The kernel itself is <= 1 ULP from exact tanh(x); on Linux x86-64, glibc
+# tanh(double) (used by naive.c) deviates up to 1.97 ULP from exact while
+# NumPy deviates up to 1.13 ULP, so naive.c vs NumPy reaches 2 ULP.
+ALLOWED_ULP = 3
 # Bits of a float64.
 BITS = 64
 # Odd multiplier and shift for uniform bit scrambling.

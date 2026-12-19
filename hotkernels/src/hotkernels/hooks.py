@@ -140,7 +140,9 @@ COS_INEXACT_ULP = 1
 SIN_INEXACT_ULP = 1
 EXP_INEXACT_ULP = 1
 CBRT_INEXACT_ULP = 4
-TANH_INEXACT_ULP = 1
+# On Linux x86-64, NumPy's np.tanh deviates up to 1.13 ULP from exact while
+# tanh_inexact_f64 stays <= 1 ULP, so allow 2 ULP against NumPy.
+TANH_INEXACT_ULP = 2
 LOG_INEXACT_ULP = 1
 LOG1P_INEXACT_ULP = 1
 # tan_inexact_f64 is <= 0.66 ULP from exact tan(x); macOS ARM64 libm deviates
