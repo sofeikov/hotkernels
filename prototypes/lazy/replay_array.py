@@ -14,8 +14,6 @@ from .replay_ir import (
     LEGACY_F64_UNARY_UFUNCS,
     MAX_DIM_TERMS,
     MAX_DIMS,
-    SCALAR_BINARY_OPS,
-    SCALAR_UNARY_OPS,
     SUPPORTED_BINARY_UFUNCS,
     SUPPORTED_DTYPES,
     SUPPORTED_UNARY_UFUNCS,
@@ -36,7 +34,7 @@ from .replay_tracer import _TracedArange, _TracedInt, _Tracer, _concrete_int, _u
 # Sentinel distinguishing omitted reduction keyword arguments from explicit None/False.
 _NO_VALUE = object()
 
-# Reduction subop -> (NumPy function, binary combine ufunc) for OP_REDUCE_GEN.
+# Reduction subop -> (NumPy function, binary combine ufunc) for OP_REDUCE.
 _REDUCE_GEN_SPEC: dict[int, tuple[Any, Any]] = (
     {
         _replay.RED_SUM: (np.sum, np.add),
@@ -160,7 +158,7 @@ def _emit_checked_cast_to(
             return out_ta
         if src_t == dst_t and src._val.shape == out_ta._val.shape:
             src = src._materialize_if_overlapping(out_ta, allow_identical_view=True)
-            opcode = _replay.OP_COPY_VIEW if (src._view or out_ta._view or not src._val.flags.c_contiguous or not out_ta._val.flags.c_contiguous) else _replay.OP_COPY
+            opcode = _replay.OP_COPY if (src._view or out_ta._view or not src._val.flags.c_contiguous or not out_ta._val.flags.c_contiguous) else _replay.OP_COPY
             op_dict: dict[str, Any] = {
                 "opcode": opcode,
                 "in_bufs": (src._buf_id,),
@@ -172,7 +170,7 @@ def _emit_checked_cast_to(
             return out_ta
         src = src._materialize_if_overlapping(out_ta, allow_identical_view=False)
         tracer.emit({
-            "opcode": _replay.OP_CAST_GEN,
+            "opcode": _replay.OP_CAST,
             "in_bufs": (src._buf_id,),
             "out": out_ta._buf_id,
             "in_typenums": (src_t,),
@@ -189,7 +187,7 @@ def _emit_checked_cast_to(
     out_val = np.ascontiguousarray(out_val)
     out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
     tracer.emit({
-        "opcode": _replay.OP_CAST_GEN,
+        "opcode": _replay.OP_CAST,
         "in_bufs": (src._buf_id,),
         "out": out_buf,
         "in_typenums": (src_t,),
@@ -286,7 +284,7 @@ class _TracedMask:
         in_t = _dtype_to_typenum(np.dtype(np.float64))
         loop_in0, loop_in1, loop_out = _resolve_ufunc_types(np.less_equal, (in_t, in_t))
         self._tracer.emit({
-            "opcode": _replay.OP_UFUNC_BINARY_GEN,
+            "opcode": _replay.OP_UFUNC_BINARY,
             "ufunc": np.less_equal,
             "in_bufs": (self._cond_buf, -1),
             "out": out_buf,
@@ -360,7 +358,7 @@ class _TracedMaskedSlice:
         self._mask = mask
 
     def _masked_inplace(self, ufunc: Any, other: Any) -> _TracedMaskedSlice:
-        """Record `arr[mask] op= scalar` via `OP_MASK_UFUNC_SCALAR`.
+        """Record `arr[mask] op= scalar` via `OP_MASK_ASSIGN` (`MASK_UFUNC`).
 
         Args:
             ufunc: Binary NumPy ufunc (`add`, `subtract`, `multiply`, `true_divide`).
@@ -389,7 +387,8 @@ class _TracedMaskedSlice:
         self._val = ufunc(self._val, other_val)
         self._target._val[self._mask._val] = self._val
         op_dict: dict[str, Any] = {
-            "opcode": _replay.OP_MASK_UFUNC_SCALAR,
+            "opcode": _replay.OP_MASK_ASSIGN,
+            "subop": _replay.MASK_UFUNC,
             "ufunc": ufunc,
             "in_bufs": (self._mask._buf_id,),
             "out": self._target._buf_id,
@@ -468,13 +467,14 @@ class _TracedDynRowView:
         self._row_stride = row_stride
 
     def __isub__(self, other: Any) -> _TracedDynRowView:
-        """Record `arr[dyn_idx] -= c` as `OP_ADD_DYN_IDX_CONST`."""
+        """Record `arr[dyn_idx] -= c` as `OP_SET_ELEM` (`SET_ADD`)."""
         if not _is_plain_number(other) or self._row_stride != 1:
             raise _TraceAbort("unsupported in-place sub on dynamic row view")
         self._tracer.check_writable(self._parent_buf)
         self._val -= other
         self._tracer.emit({
-            "opcode": _replay.OP_ADD_DYN_IDX_CONST,
+            "opcode": _replay.OP_SET_ELEM,
+            "subop": _replay.SET_ADD,
             "out": self._parent_buf,
             "dyn_idx": self._dyn_idx,
             "n": self._n_rows,
@@ -485,13 +485,14 @@ class _TracedDynRowView:
         return self
 
     def __iadd__(self, other: Any) -> _TracedDynRowView:
-        """Record `arr[dyn_idx] += c` as `OP_ADD_DYN_IDX_CONST`."""
+        """Record `arr[dyn_idx] += c` as `OP_SET_ELEM` (`SET_ADD`)."""
         if not _is_plain_number(other) or self._row_stride != 1:
             raise _TraceAbort("unsupported in-place add on dynamic row view")
         self._tracer.check_writable(self._parent_buf)
         self._val += other
         self._tracer.emit({
-            "opcode": _replay.OP_ADD_DYN_IDX_CONST,
+            "opcode": _replay.OP_SET_ELEM,
+            "subop": _replay.SET_ADD,
             "out": self._parent_buf,
             "dyn_idx": self._dyn_idx,
             "n": self._n_rows,
@@ -638,7 +639,7 @@ class _TracedScalar:
             raise _TraceAbort(f"scalar ufunc output dtype mismatch for {ufunc.__name__}")
         out_sid = self._tracer.new_scalar()
         op_dict: dict[str, Any] = {
-            "opcode": _replay.OP_UFUNC_SCALAR_GEN,
+            "opcode": _replay.OP_UFUNC_SCALAR,
             "ufunc": ufunc,
             "subop": len(operands),
             "out": out_sid,
@@ -681,26 +682,6 @@ class _TracedScalar:
             return self._emit_scalar_ufunc(ufunc, operands)
         raise _TraceAbort(f"unsupported scalar operand {type(other)}")
 
-    def _binop(self, other: Any, subop: int, py_op: Any, reverse: bool = False) -> Any:
-        """Record a basic arithmetic binary operation between this scalar and another value.
-
-        Args:
-            other: The second operand.
-            subop: `_replay.SBIN_*` constant.
-            py_op: Python operator for dual execution.
-            reverse: True when `other` is on the left.
-
-        Returns:
-            `_TracedScalar` or `TracedArray` (if `other` is an array).
-        """
-        ufunc_map = {
-            _replay.SBIN_ADD: np.add,
-            _replay.SBIN_SUB: np.subtract,
-            _replay.SBIN_MUL: np.multiply,
-            _replay.SBIN_DIV: np.true_divide,
-        }
-        return self._binop_ufunc(ufunc_map[subop], other, py_op, reverse=reverse)
-
     def __neg__(self) -> _TracedScalar:
         """Record unary negation, or negate concretely in plain mode."""
         if self._tracer.current_mode() == "plain":
@@ -727,35 +708,35 @@ class _TracedScalar:
 
     def __add__(self, other: Any) -> Any:
         """Record scalar addition."""
-        return self._binop(other, _replay.SBIN_ADD, operator.add)
+        return self._binop_ufunc(np.add, other, operator.add)
 
     def __radd__(self, other: Any) -> Any:
         """Record reflected scalar addition."""
-        return self._binop(other, _replay.SBIN_ADD, operator.add, reverse=True)
+        return self._binop_ufunc(np.add, other, operator.add, reverse=True)
 
     def __sub__(self, other: Any) -> Any:
         """Record scalar subtraction."""
-        return self._binop(other, _replay.SBIN_SUB, operator.sub)
+        return self._binop_ufunc(np.subtract, other, operator.sub)
 
     def __rsub__(self, other: Any) -> Any:
         """Record reflected scalar subtraction."""
-        return self._binop(other, _replay.SBIN_SUB, operator.sub, reverse=True)
+        return self._binop_ufunc(np.subtract, other, operator.sub, reverse=True)
 
     def __mul__(self, other: Any) -> Any:
         """Record scalar multiplication."""
-        return self._binop(other, _replay.SBIN_MUL, operator.mul)
+        return self._binop_ufunc(np.multiply, other, operator.mul)
 
     def __rmul__(self, other: Any) -> Any:
         """Record reflected scalar multiplication."""
-        return self._binop(other, _replay.SBIN_MUL, operator.mul, reverse=True)
+        return self._binop_ufunc(np.multiply, other, operator.mul, reverse=True)
 
     def __truediv__(self, other: Any) -> Any:
         """Record scalar division."""
-        return self._binop(other, _replay.SBIN_DIV, operator.truediv)
+        return self._binop_ufunc(np.true_divide, other, operator.truediv)
 
     def __rtruediv__(self, other: Any) -> Any:
         """Record reflected scalar division."""
-        return self._binop(other, _replay.SBIN_DIV, operator.truediv, reverse=True)
+        return self._binop_ufunc(np.true_divide, other, operator.truediv, reverse=True)
 
     def __floordiv__(self, other: Any) -> Any:
         """Record scalar floor division."""
@@ -928,9 +909,11 @@ class TracedArray:
         out_val = np.zeros_like(src._val)
         out_buf = src._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         src._tracer.emit({
-            "opcode": _replay.OP_ZEROS,
+            "opcode": _replay.OP_FILL,
             "out": out_buf,
-            "n": out_val.nbytes,
+            "in_scalar0": -1,
+            "c0v": _cast_scalar(0, _dtype_to_typenum(out_val.dtype)),
+            "c0_typenum": _dtype_to_typenum(out_val.dtype),
         })
         return TracedArray(out_val, src._tracer, out_buf)
 
@@ -942,7 +925,7 @@ class TracedArray:
         out_buf = src._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         if src._view or not src._val.flags.c_contiguous:
             src._tracer.emit({
-                "opcode": _replay.OP_COPY_STRIDED,
+                "opcode": _replay.OP_COPY,
                 "in_bufs": (src._buf_id,),
                 "out": out_buf,
             })
@@ -987,7 +970,7 @@ class TracedArray:
         out_val = np.ascontiguousarray(src._val.astype(dst_dt, copy=True))
         out_buf = src._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         src._tracer.emit({
-            "opcode": _replay.OP_CAST_GEN,
+            "opcode": _replay.OP_CAST,
             "in_bufs": (src._buf_id,),
             "out": out_buf,
             "in_typenums": (src_t,),
@@ -1085,7 +1068,7 @@ class TracedArray:
             out_val = np.ascontiguousarray(view_val)
             out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
             self._tracer.emit({
-                "opcode": _replay.OP_COPY_STRIDED,
+                "opcode": _replay.OP_COPY,
                 "in_bufs": (self._buf_id,),
                 "out": out_buf,
             })
@@ -1148,7 +1131,7 @@ class TracedArray:
         cast_val = np.ascontiguousarray(self._val.astype(target_dtype, copy=False))
         out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, cast_val)
         self._tracer.emit({
-            "opcode": _replay.OP_CAST_GEN,
+            "opcode": _replay.OP_CAST,
             "in_bufs": (self._buf_id,),
             "out": out_buf,
             "in_typenums": (src_t,),
@@ -1193,7 +1176,7 @@ class TracedArray:
                 raise _TraceAbort(f"ufunc output dtype mismatch for {ufunc.__name__}")
             out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
             self._tracer.emit({
-                "opcode": _replay.OP_UFUNC_UNARY_GEN,
+                "opcode": _replay.OP_UFUNC_UNARY,
                 "ufunc": ufunc,
                 "in_bufs": (in_buf,),
                 "out": out_buf,
@@ -1204,7 +1187,7 @@ class TracedArray:
         dst_t = _dtype_to_typenum(out_ta._val.dtype)
         if loop_out_t == dst_t:
             self._tracer.emit({
-                "opcode": _replay.OP_UFUNC_UNARY_GEN,
+                "opcode": _replay.OP_UFUNC_UNARY,
                 "ufunc": ufunc,
                 "in_bufs": (in_buf,),
                 "out": out_ta._buf_id,
@@ -1215,7 +1198,7 @@ class TracedArray:
         tmp_val = np.empty(out_ta._val.shape, dtype=_typenum_to_dtype(loop_out_t))
         tmp_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, tmp_val)
         self._tracer.emit({
-            "opcode": _replay.OP_UFUNC_UNARY_GEN,
+            "opcode": _replay.OP_UFUNC_UNARY,
             "ufunc": ufunc,
             "in_bufs": (in_buf,),
             "out": tmp_buf,
@@ -1224,14 +1207,14 @@ class TracedArray:
         })
         cast_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, np.empty(out_ta._val.shape, dtype=out_ta._val.dtype))
         self._tracer.emit({
-            "opcode": _replay.OP_CAST_GEN,
+            "opcode": _replay.OP_CAST,
             "in_bufs": (tmp_buf,),
             "out": cast_buf,
             "in_typenums": (loop_out_t,),
             "out_typenum": dst_t,
         })
         self._tracer.emit({
-            "opcode": _replay.OP_COPY_VIEW,
+            "opcode": _replay.OP_COPY,
             "in_bufs": (cast_buf,),
             "out": out_ta._buf_id,
         })
@@ -1322,7 +1305,7 @@ class TracedArray:
 
         in_bufs: list[int] = []
         op_dict: dict[str, Any] = {
-            "opcode": _replay.OP_UFUNC_BINARY_GEN,
+            "opcode": _replay.OP_UFUNC_BINARY,
             "ufunc": ufunc,
             "out": target_buf,
         }
@@ -1347,14 +1330,14 @@ class TracedArray:
             dst_t = _dtype_to_typenum(out_ta._val.dtype)
             cast_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, np.empty(out_ta._val.shape, dtype=out_ta._val.dtype))
             self._tracer.emit({
-                "opcode": _replay.OP_CAST_GEN,
+                "opcode": _replay.OP_CAST,
                 "in_bufs": (target_buf,),
                 "out": cast_buf,
                 "in_typenums": (loop_out,),
                 "out_typenum": dst_t,
             })
             self._tracer.emit({
-                "opcode": _replay.OP_COPY_VIEW,
+                "opcode": _replay.OP_COPY,
                 "in_bufs": (cast_buf,),
                 "out": out_ta._buf_id,
             })
@@ -1457,14 +1440,14 @@ class TracedArray:
             }
             if reverse:
                 op["subop"] = _replay.BCAST_SCALAR_L
-                op["in_bufs"] = (0, self._buf_id)
+                op["in_bufs"] = (-1, self._buf_id)
                 if is_ts:
                     op["in_scalar0"] = other._scalar_id
                 else:
                     op["c0"] = float(other)
             else:
                 op["subop"] = _replay.BCAST_SCALAR_R
-                op["in_bufs"] = (self._buf_id, 0)
+                op["in_bufs"] = (self._buf_id, -1)
                 if is_ts:
                     op["in_scalar1"] = other._scalar_id
                 else:
@@ -1549,6 +1532,7 @@ class TracedArray:
         if not isinstance(other, TracedArray):
             raise _TraceAbort(f"unsupported matmul operand {type(other)}")
         if (not self._view and not other._view
+                and not self._transposed and not other._transposed
                 and self._val.ndim == 2 and other._val.ndim == 2
                 and self._val.dtype == np.float64 and other._val.dtype == np.float64):
             out_val = self._val @ other._val
@@ -1592,7 +1576,7 @@ class TracedArray:
         _ufunc_loop_index(np.matmul, (loop_in0, loop_in1), out_t)
         out_buf = lhs._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         lhs._tracer.emit({
-            "opcode": _replay.OP_MATMUL_GEN,
+            "opcode": _replay.OP_MATMUL,
             "ufunc": np.matmul,
             "in_bufs": (in0, in1),
             "out": out_buf,
@@ -1613,7 +1597,7 @@ class TracedArray:
         *,
         keep_array: bool = False,
     ) -> TracedArray | _TracedScalar:
-        """Emit `OP_REDUCE_GEN` for typed `sum`, `max`, or `min` over arbitrary axes and kwargs.
+        """Emit `OP_REDUCE` for typed `sum`, `max`, or `min` over arbitrary axes and kwargs.
 
         Args:
             subop: `_replay.RED_SUM`, `RED_MAX`, or `RED_MIN`.
@@ -1782,7 +1766,7 @@ class TracedArray:
             dst_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, ref_arr)
 
         op_dict: dict[str, Any] = {
-            "opcode": _replay.OP_REDUCE_GEN,
+            "opcode": _replay.OP_REDUCE,
             "subop": subop,
             "ufunc": combine_ufunc,
             "in_bufs": (src._buf_id, w_ta._buf_id if w_ta is not None else -1),
@@ -1802,7 +1786,7 @@ class TracedArray:
         if out_ta is not None:
             if not direct_out:
                 self._tracer.emit({
-                    "opcode": _replay.OP_CAST_GEN,
+                    "opcode": _replay.OP_CAST,
                     "in_bufs": (dst_buf,),
                     "out": out_ta._buf_id,
                     "in_typenums": (acc_t,),
@@ -2046,7 +2030,7 @@ class TracedArray:
                 out_arr = np.ascontiguousarray(tr_val)
                 out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_arr)
                 self._tracer.emit({
-                    "opcode": _replay.OP_COPY_STRIDED,
+                    "opcode": _replay.OP_COPY,
                     "in_bufs": (tr_bid,),
                     "out": out_buf,
                 })
@@ -2243,13 +2227,17 @@ class TracedArray:
         if not scalar_out:
             out_arr = np.ascontiguousarray(out_arr)
         out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_arr)
+        axis_mask = ((1 << self._val.ndim) - 1) if axis is None else (1 << (int(axis) + self._val.ndim if int(axis) < 0 else int(axis)))
+        flags = _replay.RED_FLAG_KEEPDIMS if keepdims else 0
         self._tracer.emit({
-            "opcode": _replay.OP_REDUCE_LAST,
+            "opcode": _replay.OP_REDUCE,
             "subop": subop,
-            "in_bufs": (self._buf_id,),
+            "in_bufs": (self._buf_id, -1),
             "out": out_buf,
-            "n": int(rowlen),
+            "n": axis_mask,
+            "k": flags,
             "in_typenums": (typenum,),
+            "out_typenum": typenum,
         })
         if scalar_out:
             sid = self._tracer.new_scalar()
@@ -2297,10 +2285,11 @@ class TracedArray:
             out_val = func(src._val)
             slot = self._tracer.new_dyn_slot(int(src._val.size))
             self._tracer.emit({
-                "opcode": _replay.OP_ARGMIN_LAST,
+                "opcode": _replay.OP_ARGMIN,
                 "subop": subop,
                 "in_bufs": (src._buf_id,),
                 "dyn_idx": slot,
+                "k": _replay.ARGMIN_FLAG_DYN_OUT,
                 "in_typenums": (typenum,),
             })
             return _TracedInt(int(out_val), self._tracer, slot, np_scalar=True)
@@ -2348,12 +2337,12 @@ class TracedArray:
             dst_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, ref_arr)
 
         self._tracer.emit({
-            "opcode": _replay.OP_ARGMIN_GEN,
+            "opcode": _replay.OP_ARGMIN,
             "subop": subop,
             "in_bufs": (src._buf_id,),
             "out": dst_buf,
             "n": norm_axis,
-            "k": 1 if keepdims else 0,
+            "k": _replay.ARGMIN_FLAG_KEEPDIMS if keepdims else 0,
             "in_typenums": (typenum,),
         })
 
@@ -2361,7 +2350,7 @@ class TracedArray:
             assert dummy_out is not None
             if not direct_out:
                 self._tracer.emit({
-                    "opcode": _replay.OP_CAST_GEN,
+                    "opcode": _replay.OP_CAST,
                     "in_bufs": (dst_buf,),
                     "out": out_ta._buf_id,
                     "in_typenums": (int64_t,),
@@ -2380,7 +2369,7 @@ class TracedArray:
         return self._argmin(_replay.ARG_MAX, axis=axis, out=out, keepdims=keepdims)
 
     def _can_use_legacy_reduce_last(self, axis: Any) -> bool:
-        """Return True if `self` and `axis` match the existing `OP_REDUCE_LAST` fast path."""
+        """Return True if `self` and `axis` match the existing `FAST_RED_LAST` fast path."""
         if self._transposed or self._val.dtype not in (np.float32, np.float64):
             return False
         if axis is None:
@@ -2426,10 +2415,14 @@ class TracedArray:
             out_val = self._val.sum()
             sid = self._tracer.new_scalar()
             self._tracer.emit({
-                "opcode": _replay.OP_SUM_ALL,
-                "in_bufs": (self._buf_id,),
+                "opcode": _replay.OP_REDUCE,
+                "subop": _replay.RED_SUM,
+                "in_bufs": (self._buf_id, -1),
                 "out": sid,
-                "n": self._val.size,
+                "n": (1 << self._val.ndim) - 1,
+                "k": _replay.RED_FLAG_SCALAR_OUT,
+                "in_typenums": (_replay.NPY_DOUBLE,),
+                "out_typenum": _replay.NPY_DOUBLE,
             })
             return _TracedScalar(out_val, self._tracer, sid)
         if (self._val.ndim != 2 or not isinstance(axis, (int, np.integer))
@@ -2443,21 +2436,16 @@ class TracedArray:
             return self._reduce_gen(_replay.RED_SUM, axis, dtype, out, keepdims, initial, where)
         out_val = self._val.sum(axis=axis, keepdims=keepdims)
         out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
-        if norm_axis == 0:
-            self._tracer.emit({
-                "opcode": _replay.OP_SUM_AXIS0,
-                "in_bufs": (self._buf_id,),
-                "out": out_buf,
-                "n": M,
-                "k": N,
-            })
-            return TracedArray(out_val, self._tracer, out_buf)
         self._tracer.emit({
-            "opcode": _replay.OP_SUM_AXIS1,
-            "in_bufs": (self._buf_id,),
+            "opcode": _replay.OP_REDUCE,
+            "subop": _replay.RED_SUM,
+            "ufunc": np.add,
+            "in_bufs": (self._buf_id, -1),
             "out": out_buf,
-            "n": M,
-            "k": N,
+            "n": 1 << norm_axis,
+            "k": _replay.RED_FLAG_KEEPDIMS if keepdims else 0,
+            "in_typenums": (_replay.NPY_DOUBLE,),
+            "out_typenum": _replay.NPY_DOUBLE,
         })
         return TracedArray(out_val, self._tracer, out_buf)
 
@@ -2485,10 +2473,14 @@ class TracedArray:
             out_val = self._val.mean()
             sid = self._tracer.new_scalar()
             self._tracer.emit({
-                "opcode": _replay.OP_MEAN_ALL,
-                "in_bufs": (self._buf_id,),
+                "opcode": _replay.OP_REDUCE,
+                "subop": _replay.RED_MEAN,
+                "in_bufs": (self._buf_id, -1),
                 "out": sid,
-                "n": self._val.size,
+                "n": (1 << self._val.ndim) - 1,
+                "k": _replay.RED_FLAG_SCALAR_OUT,
+                "in_typenums": (_replay.NPY_DOUBLE,),
+                "out_typenum": _replay.NPY_DOUBLE,
             })
             return _TracedScalar(out_val, self._tracer, sid)
         if self._can_use_legacy_reduce_last(axis):
@@ -2522,11 +2514,15 @@ class TracedArray:
             out_val = self._val.max(axis=axis, keepdims=keepdims)
             out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
             self._tracer.emit({
-                "opcode": _replay.OP_MAX_AXIS1,
-                "in_bufs": (self._buf_id,),
+                "opcode": _replay.OP_REDUCE,
+                "subop": _replay.RED_MAX,
+                "ufunc": np.maximum,
+                "in_bufs": (self._buf_id, -1),
                 "out": out_buf,
-                "n": M,
-                "k": N,
+                "n": 2,
+                "k": _replay.RED_FLAG_KEEPDIMS if keepdims else 0,
+                "in_typenums": (_replay.NPY_DOUBLE,),
+                "out_typenum": _replay.NPY_DOUBLE,
             })
             return TracedArray(out_val, self._tracer, out_buf)
         if self._can_use_legacy_reduce_last(axis):
@@ -2718,7 +2714,7 @@ class TracedArray:
             out_val = self._val[tuple(normalized)]
             sid = self._tracer.new_scalar()
             self._tracer.emit({
-                "opcode": _replay.OP_GET_DYN_ELEM,
+                "opcode": _replay.OP_GET_ELEM,
                 "in_bufs": (self._buf_id,),
                 "out": sid,
                 "idx_exprs": exprs,
@@ -2845,11 +2841,9 @@ class TracedArray:
             out_val = self._val[key[0]._val, key[1]._val]
             out_buf = self._tracer.new_buf(_replay.BUF_SCRATCH, out_val)
             op_idx = self._tracer.emit({
-                "opcode": _replay.OP_GATHER_2D_ARANGE,
-                "in_bufs": (self._buf_id, key[1]._buf_id),
+                "opcode": _replay.OP_GATHER_2D,
+                "in_bufs": (self._buf_id, -1, key[1]._buf_id),
                 "out": out_buf,
-                "n": M,
-                "k": N,
             })
             return TracedArray(
                 out_val,
@@ -2877,7 +2871,7 @@ class TracedArray:
             out_val = self._val[key[0]._concrete(), col]
             sid = self._tracer.new_scalar()
             self._tracer.emit({
-                "opcode": _replay.OP_GET_DYN_IDX_SCALAR,
+                "opcode": _replay.OP_GET_ELEM,
                 "in_bufs": (self._buf_id,),
                 "out": sid,
                 "dyn_idx": key[0]._dyn_idx,
@@ -2902,7 +2896,7 @@ class TracedArray:
             out_val = self._val[key._concrete()]
             sid = self._tracer.new_scalar()
             self._tracer.emit({
-                "opcode": _replay.OP_GET_DYN_IDX_SCALAR,
+                "opcode": _replay.OP_GET_ELEM,
                 "in_bufs": (self._buf_id,),
                 "out": sid,
                 "dyn_idx": key._dyn_idx,
@@ -3055,7 +3049,7 @@ class TracedArray:
         self._val[tuple(concrete)] = value_val
         if is_scalar:
             self._tracer.emit({
-                "opcode": _replay.OP_SET_DYN_ELEM,
+                "opcode": _replay.OP_SET_ELEM,
                 "out": self._buf_id,
                 "in_scalar0": value._scalar_id,
                 "idx_exprs": exprs,
@@ -3063,7 +3057,7 @@ class TracedArray:
         else:
             target_t = _dtype_to_typenum(self._val.dtype)
             self._tracer.emit({
-                "opcode": _replay.OP_SET_DYN_ELEM,
+                "opcode": _replay.OP_SET_ELEM,
                 "out": self._buf_id,
                 "in_scalar0": -1,
                 "c0v": _cast_scalar(value, target_t),
@@ -3110,7 +3104,7 @@ class TracedArray:
         if is_scalar:
             self._val[key] = value._val
             self._tracer.emit({
-                "opcode": _replay.OP_SET_STATIC_IDX_SCALAR,
+                "opcode": _replay.OP_SET_ELEM,
                 "in_scalar0": value._scalar_id,
                 "out": ta._buf_id,
                 "m": 0,
@@ -3119,7 +3113,7 @@ class TracedArray:
             self._val[key] = value
             target_t = _dtype_to_typenum(self._val.dtype)
             self._tracer.emit({
-                "opcode": _replay.OP_SET_STATIC_IDX_SCALAR,
+                "opcode": _replay.OP_SET_ELEM,
                 "in_scalar0": -1,
                 "c0v": _cast_scalar(value, target_t),
                 "c0_typenum": target_t,
@@ -3213,7 +3207,7 @@ class TracedArray:
                             src_bid = src._cast_operand(dst_t)
                             target_ta._val[...] = val_ta._val
                             self._tracer.emit({
-                                "opcode": _replay.OP_COPY_VIEW,
+                                "opcode": _replay.OP_COPY,
                                 "in_bufs": (src_bid,),
                                 "out": target_ta._buf_id,
                             })
@@ -3232,7 +3226,8 @@ class TracedArray:
             self._tracer.check_writable(self._buf_id)
             self._val[key._val] = value
             self._tracer.emit({
-                "opcode": _replay.OP_MASK_ZERO_LE,
+                "opcode": _replay.OP_MASK_ASSIGN,
+                "subop": _replay.MASK_ZERO_LE,
                 "in_bufs": (key._cond_buf,),
                 "out": self._buf_id,
                 "n": self._val.size,
@@ -3252,7 +3247,8 @@ class TracedArray:
             val_obj = value._val if isinstance(value, _TracedScalar) else value
             self._val[mask_ta._val] = val_obj
             op_dict: dict[str, Any] = {
-                "opcode": _replay.OP_MASK_SET_SCALAR,
+                "opcode": _replay.OP_MASK_ASSIGN,
+                "subop": _replay.MASK_SET,
                 "in_bufs": (mask_ta._buf_id,),
                 "out": self._buf_id,
             }
@@ -3277,7 +3273,7 @@ class TracedArray:
                 val_obj = value._val if isinstance(value, _TracedScalar) else value
                 self._val[idx_ta._val] = val_obj
                 op_dict = {
-                    "opcode": _replay.OP_SCATTER_AXIS,
+                    "opcode": _replay.OP_SCATTER,
                     "in_bufs": (idx_ta._buf_id, -1),
                     "out": self._buf_id,
                 }
@@ -3301,7 +3297,7 @@ class TracedArray:
                 src_bid = src._cast_operand(dst_t)
                 self._val[idx_ta._val] = value._val
                 self._tracer.emit({
-                    "opcode": _replay.OP_SCATTER_AXIS,
+                    "opcode": _replay.OP_SCATTER,
                     "in_bufs": (idx_ta._buf_id, src_bid),
                     "out": self._buf_id,
                 })
@@ -3323,7 +3319,7 @@ class TracedArray:
                     val_obj = value._val if isinstance(value, _TracedScalar) else value
                     target_ta._val[...] = val_obj
                     op_dict = {
-                        "opcode": _replay.OP_FILL_VIEW,
+                        "opcode": _replay.OP_FILL,
                         "out": target_ta._buf_id,
                     }
                     if isinstance(value, _TracedScalar):
@@ -3345,7 +3341,8 @@ class TracedArray:
             self._tracer.record_dyn_bound(key._dyn_idx, self._val.shape[0])
             self._val[int(key)] = value
             self._tracer.emit({
-                "opcode": _replay.OP_SET_DYN_IDX_CONST,
+                "opcode": _replay.OP_SET_ELEM,
+                "subop": _replay.SET_STORE,
                 "out": self._buf_id,
                 "dyn_idx": key._dyn_idx,
                 "n": self._val.shape[0],
@@ -3372,7 +3369,8 @@ class TracedArray:
             if src_buf == self._buf_id and idx_buf == key[1]._buf_id and key[0]._n == M:
                 self._val[key[0]._val, key[1]._val] = value._val
                 self._tracer.emit({
-                    "opcode": _replay.OP_SCATTER_ADD_2D_ARANGE,
+                    "opcode": _replay.OP_SCATTER,
+                    "subop": _replay.SCATTER_ADD_2D_ARANGE,
                     "in_bufs": (idx_buf,),
                     "out": self._buf_id,
                     "n": M,
@@ -3699,7 +3697,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         t_out = _dtype_to_typenum(dtype)
         tracer.emit({
-            "opcode": _replay.OP_FILL_VIEW,
+            "opcode": _replay.OP_FILL,
             "out": out_buf,
             "in_scalar0": -1,
             "c0v": _cast_scalar(1, t_out),
@@ -3717,7 +3715,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         out_val = np.ones_like(src._val, dtype=dt)
         out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         tracer.emit({
-            "opcode": _replay.OP_FILL_VIEW,
+            "opcode": _replay.OP_FILL,
             "out": out_buf,
             "in_scalar0": -1,
             "c0v": _cast_scalar(1, t_out),
@@ -3737,7 +3735,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         t_out = _dtype_to_typenum(dt)
         out_val = np.full(shape_arg, real_fill, dtype=dt)
         out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
-        op_dict: dict[str, Any] = {"opcode": _replay.OP_FILL_VIEW, "out": out_buf}
+        op_dict: dict[str, Any] = {"opcode": _replay.OP_FILL, "out": out_buf}
         if isinstance(fill_val, _TracedScalar):
             op_dict["in_scalar0"] = fill_val._scalar_id
         else:
@@ -3759,7 +3757,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         t_out = _dtype_to_typenum(dt)
         out_val = np.full_like(src._val, real_fill, dtype=dt)
         out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
-        op_dict = {"opcode": _replay.OP_FILL_VIEW, "out": out_buf}
+        op_dict = {"opcode": _replay.OP_FILL, "out": out_buf}
         if isinstance(fill_val, _TracedScalar):
             op_dict["in_scalar0"] = fill_val._scalar_id
         else:
@@ -3784,7 +3782,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
             cond_arr = np.empty((), dtype=np.bool_)
             cond_bid = tracer.new_buf(_replay.BUF_SCRATCH, cond_arr)
             tracer.emit({
-                "opcode": _replay.OP_SET_STATIC_IDX_SCALAR,
+                "opcode": _replay.OP_SET_ELEM,
                 "in_scalar0": cond_raw._scalar_id,
                 "out": cond_bid,
                 "m": 0,
@@ -3794,7 +3792,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
             cond_arr = np.empty((), dtype=np.bool_)
             cond_bid = tracer.new_buf(_replay.BUF_SCRATCH, cond_arr)
             tracer.emit({
-                "opcode": _replay.OP_FILL_VIEW,
+                "opcode": _replay.OP_FILL,
                 "out": cond_bid,
                 "in_scalar0": -1,
                 "c0v": _cast_scalar(c_val, _replay.NPY_BOOL),
@@ -3856,9 +3854,11 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         out_val = np.zeros(args[0], dtype=dtype)
         out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         tracer.emit({
-            "opcode": _replay.OP_ZEROS,
+            "opcode": _replay.OP_FILL,
             "out": out_buf,
-            "n": out_val.nbytes,
+            "in_scalar0": -1,
+            "c0v": _cast_scalar(0, _dtype_to_typenum(out_val.dtype)),
+            "c0_typenum": _dtype_to_typenum(out_val.dtype),
         })
         return TracedArray(out_val, tracer, out_buf)
 
@@ -3870,9 +3870,11 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
         out_val = np.zeros_like(src._val)
         out_buf = tracer.new_buf(_replay.BUF_SCRATCH, out_val)
         tracer.emit({
-            "opcode": _replay.OP_ZEROS,
+            "opcode": _replay.OP_FILL,
             "out": out_buf,
-            "n": out_val.nbytes,
+            "in_scalar0": -1,
+            "c0v": _cast_scalar(0, _dtype_to_typenum(out_val.dtype)),
+            "c0_typenum": _dtype_to_typenum(out_val.dtype),
         })
         return TracedArray(out_val, tracer, out_buf)
 
@@ -3933,25 +3935,27 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
             src = arr._materialize_if_overlapping(out_ta, allow_identical_view=True)
             src_bid = src._cast_operand(_dtype_to_typenum(out_ta._val.dtype))
             out_ta._val[...] = arr._val
-            tracer.emit({"opcode": _replay.OP_COPY_VIEW, "in_bufs": (src_bid,), "out": out_ta._buf_id})
+            tracer.emit({"opcode": _replay.OP_COPY, "in_bufs": (src_bid,), "out": out_ta._buf_id})
             return out_ta
         if lo is None:
             return arr._generic_binary_ufunc(np.minimum, hi, out_ta=out_ta)
         if hi is None:
             return arr._generic_binary_ufunc(np.maximum, lo, out_ta=out_ta)
 
-        # Keep existing OP_CLIP_INPLACE fast path for finite-bound contiguous float64.
+        # Finite-bound contiguous float64 clip fast path selected in `_replay_parse.c`.
         if (not arr._view and not arr._transposed and arr._val.dtype == np.float64
                 and arr._val.flags.c_contiguous and _is_plain_number(lo) and _is_plain_number(hi)
                 and not math.isnan(float(lo)) and not math.isnan(float(hi))
+                and math.isfinite(float(lo)) and math.isfinite(float(hi))
                 and float(lo) <= float(hi) and (out is None or out is arr)):
             if out is arr:
                 tracer.check_writable(arr._buf_id)
                 np.clip(arr._val, lo, hi, out=arr._val)
                 tracer.emit({
-                    "opcode": _replay.OP_CLIP_INPLACE,
+                    "opcode": _replay.OP_UFUNC_TERNARY,
+                    "subop": 1,
+                    "in_bufs": (arr._buf_id, -1, -1),
                     "out": arr._buf_id,
-                    "n": arr._val.size,
                     "c0": float(lo),
                     "c1": float(hi),
                 })
@@ -3962,12 +3966,12 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
                 "opcode": _replay.OP_COPY,
                 "in_bufs": (arr._buf_id,),
                 "out": out_buf,
-                "n": out_val.nbytes,
             })
             tracer.emit({
-                "opcode": _replay.OP_CLIP_INPLACE,
+                "opcode": _replay.OP_UFUNC_TERNARY,
+                "subop": 1,
+                "in_bufs": (out_buf, -1, -1),
                 "out": out_buf,
-                "n": out_val.size,
                 "c0": float(lo),
                 "c1": float(hi),
             })
@@ -4028,7 +4032,7 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
 
         in_bufs: list[int] = []
         op_dict = {
-            "opcode": _replay.OP_UFUNC_TERNARY_GEN,
+            "opcode": _replay.OP_UFUNC_TERNARY,
             "ufunc": clip_ufunc,
             "out": target_buf,
         }
@@ -4052,14 +4056,14 @@ def _dispatch_traced_np_func(tracer: _Tracer, func: Any, args: tuple, kwargs: di
             dst_t = _dtype_to_typenum(out_ta._val.dtype)
             cast_buf = tracer.new_buf(_replay.BUF_SCRATCH, np.empty(out_ta._val.shape, dtype=out_ta._val.dtype))
             tracer.emit({
-                "opcode": _replay.OP_CAST_GEN,
+                "opcode": _replay.OP_CAST,
                 "in_bufs": (target_buf,),
                 "out": cast_buf,
                 "in_typenums": (loop_out,),
                 "out_typenum": dst_t,
             })
             tracer.emit({
-                "opcode": _replay.OP_COPY_VIEW,
+                "opcode": _replay.OP_COPY,
                 "in_bufs": (cast_buf,),
                 "out": out_ta._buf_id,
             })

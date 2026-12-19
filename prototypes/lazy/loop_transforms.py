@@ -141,7 +141,7 @@ def _parse_store_index(op: dict[str, Any], target_slot: int) -> tuple[int, int] 
     """Parse an output store's affine index as `(const, coeff)` in the induction slot.
 
     Args:
-        op: `OP_SET_DYN_ELEM` op dict.
+        op: `OP_SET_ELEM` op dict.
         target_slot: Loop induction slot id.
 
     Returns:
@@ -181,13 +181,13 @@ def _scalar_elementwise_body(ops: list[dict[str, Any]], bufs: list[Any], target_
     """
     replay = _replay()
     codes = replay._replay
-    get_scalar = int(codes.OP_GET_DYN_IDX_SCALAR)
-    scalar_ufunc = int(codes.OP_UFUNC_SCALAR_GEN)
-    set_elem = int(codes.OP_SET_DYN_ELEM)
+    get_scalar = int(codes.OP_GET_ELEM)
+    scalar_ufunc = int(codes.OP_UFUNC_SCALAR)
+    set_elem = int(codes.OP_SET_ELEM)
     if not ops or any(int(op.get("opcode", -1)) not in (get_scalar, scalar_ufunc, set_elem)
                       for op in ops):
         return None
-    if int(ops[-1].get("opcode", -1)) != set_elem:
+    if int(ops[-1].get("opcode", -1)) != set_elem or ops[-1].get("idx_exprs") is None:
         return None
     if any(int(op.get("opcode", -1)) == set_elem for op in ops[:-1]):
         return None
@@ -207,6 +207,8 @@ def _scalar_elementwise_body(ops: list[dict[str, Any]], bufs: list[Any], target_
     for op in ops:
         oc = int(op.get("opcode", -1))
         if oc == get_scalar:
+            if op.get("idx_exprs") is not None:
+                return None
             if int(op.get("dyn_idx", -1)) != target_slot:
                 return None
             if int(op.get("k", 1)) != 1 or int(op.get("m", 0)) != 0:
@@ -240,7 +242,7 @@ def _scalar_elementwise_body(ops: list[dict[str, Any]], bufs: list[Any], target_
             out_type = int(out_type)
             in_bufs: list[int] = []
             new_op: dict[str, Any] = {
-                "opcode": int(codes.OP_UFUNC_UNARY_GEN if nin == 1 else codes.OP_UFUNC_BINARY_GEN),
+                "opcode": int(codes.OP_UFUNC_UNARY if nin == 1 else codes.OP_UFUNC_BINARY),
                 "ufunc": op.get("ufunc"),
                 "in_typenums": in_types,
                 "out_typenum": out_type,
@@ -300,7 +302,7 @@ def _scalar_elementwise_body(ops: list[dict[str, Any]], bufs: list[Any], target_
             if int(planned[vector_of[out_sid]].typenum) != int(planned[out_view].typenum):
                 return None
             new_ops.append({
-                "opcode": int(codes.OP_COPY_VIEW),
+                "opcode": int(codes.OP_COPY),
                 "in_bufs": (vector_of[out_sid],),
                 "out": out_view,
             })
@@ -372,19 +374,31 @@ def _row_reduction_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot:
     """
     replay = _replay()
     codes = replay._replay
-    unary_gen = int(codes.OP_UFUNC_UNARY_GEN)
-    binary_gen = int(codes.OP_UFUNC_BINARY_GEN)
-    sum_all = int(codes.OP_SUM_ALL)
-    set_elem = int(codes.OP_SET_DYN_ELEM)
-    if not ops or int(ops[-1].get("opcode", -1)) != set_elem:
+    unary_gen = int(codes.OP_UFUNC_UNARY)
+    binary_gen = int(codes.OP_UFUNC_BINARY)
+    reduce_code = int(codes.OP_REDUCE)
+    red_sum = int(codes.RED_SUM)
+    red_scalar_flag = int(codes.RED_FLAG_SCALAR_OUT)
+    set_elem = int(codes.OP_SET_ELEM)
+
+    def is_sum_all(op: dict[str, Any]) -> bool:
+        """Return True for a scalar-returning float64 sum reduction."""
+        return (
+            int(op.get("opcode", -1)) == reduce_code
+            and int(op.get("subop", -1)) == red_sum
+            and bool(int(op.get("k", 0)) & red_scalar_flag)
+        )
+
+    if not ops or int(ops[-1].get("opcode", -1)) != set_elem or ops[-1].get("idx_exprs") is None:
         return None
-    if any(int(op.get("opcode", -1)) not in (unary_gen, binary_gen, sum_all)
+    if any(int(op.get("opcode", -1)) not in (unary_gen, binary_gen, reduce_code)
            for op in ops[:-1]):
         return None
-    if sum(int(op.get("opcode", -1)) == sum_all for op in ops[:-1]) != 1:
+    if sum(1 for op in ops[:-1] if is_sum_all(op)) != 1:
         return None
-    sum_pos = next(pos for pos, op in enumerate(ops[:-1])
-                   if int(op.get("opcode", -1)) == sum_all)
+    if any(int(op.get("opcode", -1)) == reduce_code and not is_sum_all(op) for op in ops[:-1]):
+        return None
+    sum_pos = next(pos for pos, op in enumerate(ops[:-1]) if is_sum_all(op))
     if sum_pos != len(ops) - 2:
         return None
     if any(int(op.get("opcode", -1)) == set_elem for op in ops[:-1]):
@@ -499,9 +513,9 @@ def _row_reduction_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot:
                     new_op[key] = op[key]
             new_ops.append(new_op)
             continue
-        if oc == sum_all:
+        if is_sum_all(op):
             in_bids = op.get("in_bufs", ())
-            if len(in_bids) != 1:
+            if len(in_bids) < 1:
                 return None
             in_bid = int(in_bids[0])
             if in_bid not in mapped:
@@ -517,11 +531,14 @@ def _row_reduction_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot:
                 return None
             sum_buf = add_scratch((count,), int(codes.NPY_DOUBLE))
             new_ops.append({
-                "opcode": int(codes.OP_SUM_AXIS1),
-                "in_bufs": (mapped_bid,),
+                "opcode": reduce_code,
+                "subop": red_sum,
+                "in_bufs": (mapped_bid, -1),
                 "out": sum_buf,
-                "n": count,
-                "k": row_len,
+                "n": 2,
+                "k": 0,
+                "in_typenums": (int(codes.NPY_DOUBLE),),
+                "out_typenum": int(codes.NPY_DOUBLE),
             })
             vector_of[int(op.get("out", -1))] = sum_buf
             continue
@@ -550,7 +567,7 @@ def _row_reduction_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot:
     if int(planned[vector_of[out_sid]].typenum) != int(planned[out_view].typenum):
         return None
     new_ops.append({
-        "opcode": int(codes.OP_COPY_VIEW),
+        "opcode": int(codes.OP_COPY),
         "in_bufs": (vector_of[out_sid],),
         "out": out_view,
     })
@@ -581,16 +598,29 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
     """
     replay = _replay()
     codes = replay._replay
-    unary_gen = int(codes.OP_UFUNC_UNARY_GEN)
-    binary_gen = int(codes.OP_UFUNC_BINARY_GEN)
-    unary_old = int(codes.OP_UFUNC_UNARY)
-    scalar_ufunc = int(codes.OP_UFUNC_SCALAR_GEN)
-    sum_all = int(codes.OP_SUM_ALL)
-    set_elem = int(codes.OP_SET_DYN_ELEM)
-    allowed = {unary_gen, binary_gen, unary_old, scalar_ufunc, sum_all, set_elem}
+    unary_gen = int(codes.OP_UFUNC_UNARY)
+    binary_gen = int(codes.OP_UFUNC_BINARY)
+    unary_old = unary_gen
+    scalar_ufunc = int(codes.OP_UFUNC_SCALAR)
+    reduce_code = int(codes.OP_REDUCE)
+    red_sum = int(codes.RED_SUM)
+    red_scalar_flag = int(codes.RED_FLAG_SCALAR_OUT)
+    set_elem = int(codes.OP_SET_ELEM)
+
+    def is_sum_all(op: dict[str, Any]) -> bool:
+        """Return True for a scalar-returning float64 sum reduction."""
+        return (
+            int(op.get("opcode", -1)) == reduce_code
+            and int(op.get("subop", -1)) == red_sum
+            and bool(int(op.get("k", 0)) & red_scalar_flag)
+        )
+
+    allowed = {unary_gen, binary_gen, scalar_ufunc, reduce_code, set_elem}
     if not ops or any(int(op.get("opcode", -1)) not in allowed for op in ops):
         return None
-    if int(ops[-1].get("opcode", -1)) != set_elem:
+    if any(int(op.get("opcode", -1)) == reduce_code and not is_sum_all(op) for op in ops):
+        return None
+    if int(ops[-1].get("opcode", -1)) != set_elem or ops[-1].get("idx_exprs") is None:
         return None
     if any(int(op.get("opcode", -1)) == set_elem for op in ops[:-1]):
         return None
@@ -775,11 +805,11 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
                 return None
             new_ops.append(new_op)
             continue
-        if oc == sum_all:
+        if is_sum_all(op):
             if state.row_len is None:
                 return None
             in_bids = op.get("in_bufs", ())
-            if len(in_bids) != 1:
+            if len(in_bids) < 1:
                 return None
             in_bid = int(in_bids[0])
             if in_bid not in mapped:
@@ -797,11 +827,14 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
                 return None
             sum_buf = add_scratch((count,), int(codes.NPY_DOUBLE))
             new_ops.append({
-                "opcode": int(codes.OP_SUM_AXIS1),
-                "in_bufs": (mapped_in,),
+                "opcode": reduce_code,
+                "subop": red_sum,
+                "in_bufs": (mapped_in, -1),
                 "out": sum_buf,
-                "n": count,
-                "k": state.row_len,
+                "n": 2,
+                "k": 0,
+                "in_typenums": (int(codes.NPY_DOUBLE),),
+                "out_typenum": int(codes.NPY_DOUBLE),
             })
             vector_of[int(op.get("out", -1))] = sum_buf
             continue
@@ -816,7 +849,7 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
             out_type = int(out_type_obj)
             in_bufs_out: list[int] = []
             new_op = {
-                "opcode": int(codes.OP_UFUNC_UNARY_GEN if nin == 1 else codes.OP_UFUNC_BINARY_GEN),
+                "opcode": int(codes.OP_UFUNC_UNARY if nin == 1 else codes.OP_UFUNC_BINARY),
                 "ufunc": op.get("ufunc"),
                 "in_typenums": in_types,
                 "out_typenum": out_type,
@@ -895,7 +928,7 @@ def _vector_body(ops: list[dict[str, Any]], bufs: list[Any], target_slot: int,
     if int(planned[vector_of[out_sid]].typenum) != int(planned[out_view].typenum):
         return None
     new_ops.append({
-        "opcode": int(codes.OP_COPY_VIEW),
+        "opcode": int(codes.OP_COPY),
         "in_bufs": (vector_of[out_sid],),
         "out": out_view,
     })
@@ -928,7 +961,7 @@ def _scalar_access(bufs: list[Any], bid: int, opcode: int, op: dict[str, Any],
         return None
     if any(int(slot) == int(target_slot) for slot, _coeff in info.dyn_terms):
         return None
-    if opcode in (int(codes.OP_GET_DYN_ELEM), int(codes.OP_SET_DYN_ELEM)):
+    if op.get("idx_exprs") is not None:
         ex = op.get("idx_exprs")
         if not isinstance(ex, (tuple, list)) or len(ex) != len(info.shape):
             return None
@@ -1017,14 +1050,12 @@ def _fused_scalar_loop_body(ops: list[dict[str, Any]], bufs: list[Any], target_s
     """
     replay = _replay()
     codes = replay._replay
-    get_elem = int(codes.OP_GET_DYN_ELEM)
-    set_elem = int(codes.OP_SET_DYN_ELEM)
-    get_idx = int(codes.OP_GET_DYN_IDX_SCALAR)
-    set_idx = int(codes.OP_SET_DYN_IDX_SCALAR)
-    scalar_ufunc = int(codes.OP_UFUNC_SCALAR_GEN)
-    load_codes = (get_elem, get_idx)
-    store_codes = (set_elem, set_idx)
-    allowed = {get_elem, set_elem, get_idx, set_idx, scalar_ufunc}
+    get_elem = int(codes.OP_GET_ELEM)
+    set_elem = int(codes.OP_SET_ELEM)
+    scalar_ufunc = int(codes.OP_UFUNC_SCALAR)
+    load_codes = (get_elem,)
+    store_codes = (set_elem,)
+    allowed = {get_elem, set_elem, scalar_ufunc}
     if not ops or any(int(op.get("opcode", -1)) not in allowed for op in ops):
         return None
     if count < 1 or count > 2**31 - 1 or start < -2**31 or start > 2**31 - 1:

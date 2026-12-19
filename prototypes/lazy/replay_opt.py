@@ -6,6 +6,7 @@ from typing import Any
 import numpy as np
 
 from .replay_ir import (
+    PARTIAL_WRITE_OPCODES,
     SCRATCH_ALIGN,
     _BufInfo,
     _fused_table,
@@ -16,24 +17,13 @@ from .replay_ir import (
     _typenum_to_dtype,
 )
 
-# Opcodes that perform elementwise, partial, or read-modify-write updates rather than
-# overwriting an entire destination buffer in one instruction.
-_PARTIAL_WRITE_OPCODES = (
-    _replay.OP_SET_DYN_ELEM,
-    _replay.OP_SET_DYN_IDX_CONST,
-    _replay.OP_SET_DYN_IDX_SCALAR,
-    _replay.OP_SET_STATIC_IDX_SCALAR,
-    _replay.OP_ADD_DYN_IDX_CONST,
-    _replay.OP_SCATTER_ADD_2D_ARANGE,
-    _replay.OP_MASK_ZERO_LE,
-    _replay.OP_CLIP_INPLACE,
-    _replay.OP_OUTER_ADD_K1,
-    _replay.OP_FUSED_SCALAR_LOOP,
-    _replay.OP_FILL_VIEW,
-    _replay.OP_MASK_SET_SCALAR,
-    _replay.OP_MASK_UFUNC_SCALAR,
-    _replay.OP_SCATTER_AXIS,
-) if _replay is not None else ()
+
+def _is_f64_contig(bufs: list[_BufInfo], bid: int) -> bool:
+    """Return True when `bufs[bid]` is a contiguous float64 buffer."""
+    if bid < 0 or bid >= len(bufs):
+        return False
+    b = bufs[bid]
+    return b.typenum == _replay.NPY_DOUBLE and b.contiguous
 
 
 def _loop_spans(ops: list[dict[str, Any]]) -> list[tuple[int, int]]:
@@ -137,10 +127,13 @@ def _optimize_tape(
             unary_cache.clear()
             continue
         if oc == _replay.OP_UFUNC_UNARY:
-            key = (op["ufunc"], op["in_bufs"][0])
+            in_b = op["in_bufs"][0]
             out_b = op["out"]
+            key = (op["ufunc"], in_b, tuple(op.get("in_typenums", ())), op.get("out_typenum"))
             if (
                 key in unary_cache
+                and _is_f64_contig(bufs, in_b)
+                and _is_f64_contig(bufs, out_b)
                 and out_b not in output_buf_ids
                 and not bufs[out_b].mutated
                 and bufs[out_b].kind == _replay.BUF_SCRATCH
@@ -150,7 +143,8 @@ def _optimize_tape(
                 remap[out_b] = unary_cache[key]
                 op["_dead"] = True
                 continue
-            unary_cache[key] = out_b
+            if _is_f64_contig(bufs, in_b) and _is_f64_contig(bufs, out_b):
+                unary_cache[key] = out_b
         for written in _op_writes(op):
             # Invalidate any cached unary results depending on `written` or its aliasing views.
             written_root = _root_of(bufs, written)
@@ -183,7 +177,11 @@ def _optimize_tape(
             i + 1 < len(ops)
             and op["opcode"] == _replay.OP_UFUNC_UNARY
             and op["ufunc"] is np.square
-            and ops[i + 1]["opcode"] == _replay.OP_SUM_ALL
+            and _is_f64_contig(bufs, op["in_bufs"][0])
+            and _is_f64_contig(bufs, op["out"])
+            and ops[i + 1]["opcode"] == _replay.OP_REDUCE
+            and ops[i + 1].get("subop") == _replay.RED_SUM
+            and bool(int(ops[i + 1].get("k", 0)) & _replay.RED_FLAG_SCALAR_OUT)
             and ops[i + 1]["in_bufs"][0] == op["out"]
             and op["out"] not in output_buf_ids
             and not bufs[op["out"]].mutated
@@ -194,6 +192,7 @@ def _optimize_tape(
             and "fuse_sum_squares_f64" in fused
         ):
             cap, n_vecs, n_scals, _ = fused["fuse_sum_squares_f64"]
+            nelems = int(np.prod(bufs[op["in_bufs"][0]].shape)) if bufs[op["in_bufs"][0]].shape else 1
             fused_ops.append({
                 "opcode": _replay.OP_FUSED_REDUCE,
                 "fused_cap": cap,
@@ -201,7 +200,7 @@ def _optimize_tape(
                 "n_scalars": n_scals,
                 "in_bufs": (op["in_bufs"][0],),
                 "out": ops[i + 1]["out"],
-                "n": op["n"],
+                "n": nelems,
             })
             i += 2
             continue
@@ -211,10 +210,14 @@ def _optimize_tape(
             i + 1 < len(ops)
             and op["opcode"] == _replay.OP_UFUNC_BINARY
             and op["ufunc"] is np.multiply
-            and op["subop"] in (_replay.BCAST_SCALAR_L, _replay.BCAST_SCALAR_R)
+            and op.get("subop") in (_replay.BCAST_SCALAR_L, _replay.BCAST_SCALAR_R)
+            and _is_f64_contig(bufs, op["out"])
             and ops[i + 1]["opcode"] == _replay.OP_UFUNC_BINARY
             and ops[i + 1]["ufunc"] is np.add
-            and ops[i + 1]["subop"] == _replay.BCAST_CONTIG
+            and ops[i + 1].get("subop") == _replay.BCAST_CONTIG
+            and _is_f64_contig(bufs, ops[i + 1]["out"])
+            and _is_f64_contig(bufs, ops[i + 1]["in_bufs"][0])
+            and _is_f64_contig(bufs, ops[i + 1]["in_bufs"][1])
             and op["out"] not in output_buf_ids
             and not bufs[op["out"]].mutated
             and bufs[op["out"]].kind == _replay.BUF_SCRATCH
@@ -226,9 +229,10 @@ def _optimize_tape(
         ):
             nxt = ops[i + 1]
             a_in, b_in = nxt["in_bufs"][0], nxt["in_bufs"][1]
-            if a_in == op["out"] or b_in == op["out"]:
+            vec_in = op["in_bufs"][1] if op.get("subop") == _replay.BCAST_SCALAR_L else op["in_bufs"][0]
+            if (a_in == op["out"] or b_in == op["out"]) and _is_f64_contig(bufs, vec_in):
                 v0 = b_in if a_in == op["out"] else a_in
-                if op["subop"] == _replay.BCAST_SCALAR_L:
+                if op.get("subop") == _replay.BCAST_SCALAR_L:
                     v1 = op["in_bufs"][1]
                     s_id = op.get("in_scalar0")
                     s_val = op.get("c0", 0.0)
@@ -237,6 +241,7 @@ def _optimize_tape(
                     s_id = op.get("in_scalar1")
                     s_val = op.get("c1", 0.0)
                 cap, n_vecs, n_scals, _ = fused["fuse_add_scaled_f64"]
+                nelems = int(np.prod(bufs[nxt["out"]].shape)) if bufs[nxt["out"]].shape else 1
                 fused_ops.append({
                     "opcode": _replay.OP_FUSED_ELEM,
                     "fused_cap": cap,
@@ -244,7 +249,7 @@ def _optimize_tape(
                     "n_scalars": n_scals,
                     "in_bufs": (v0, v1),
                     "out": nxt["out"],
-                    "n": nxt["n"],
+                    "n": nelems,
                     "in_scalar0": s_id,
                     "c0": s_val,
                 })
@@ -256,10 +261,15 @@ def _optimize_tape(
             i + 1 < len(ops)
             and op["opcode"] == _replay.OP_UFUNC_BINARY
             and op["ufunc"] is np.add
-            and op["subop"] == _replay.BCAST_CONTIG
+            and op.get("subop") == _replay.BCAST_CONTIG
+            and _is_f64_contig(bufs, op["in_bufs"][0])
+            and _is_f64_contig(bufs, op["in_bufs"][1])
+            and _is_f64_contig(bufs, op["out"])
             and ops[i + 1]["opcode"] == _replay.OP_UFUNC_BINARY
             and ops[i + 1]["ufunc"] is np.add
-            and ops[i + 1]["subop"] == _replay.BCAST_CONTIG
+            and ops[i + 1].get("subop") == _replay.BCAST_CONTIG
+            and _is_f64_contig(bufs, ops[i + 1]["in_bufs"][1])
+            and _is_f64_contig(bufs, ops[i + 1]["out"])
             and ops[i + 1]["in_bufs"][0] == op["out"]
             and op["out"] not in output_buf_ids
             and not bufs[op["out"]].mutated
@@ -272,6 +282,7 @@ def _optimize_tape(
         ):
             nxt = ops[i + 1]
             cap, n_vecs, n_scals, _ = fused["fuse_sum3_f64"]
+            nelems = int(np.prod(bufs[nxt["out"]].shape)) if bufs[nxt["out"]].shape else 1
             # `fuse_sum3_f64(a, b, c)` computes `a + (b + c)`, so pass `(c, a, b)` for `(a + b) + c`.
             fused_ops.append({
                 "opcode": _replay.OP_FUSED_ELEM,
@@ -280,54 +291,54 @@ def _optimize_tape(
                 "n_scalars": n_scals,
                 "in_bufs": (nxt["in_bufs"][1], op["in_bufs"][0], op["in_bufs"][1]),
                 "out": nxt["out"],
-                "n": nxt["n"],
+                "n": nelems,
             })
             i += 2
             continue
 
-        # Pattern D: maximum(s, v) => fuse_max_s_v_f64(v, s) (only when s is finite non-zero or +0.0)
+        # Pattern D: maximum(s, v) => fuse_max_s_v_f64(v, s)
         if (
             op["opcode"] == _replay.OP_UFUNC_BINARY
             and op["ufunc"] is np.maximum
-            and op["subop"] in (_replay.BCAST_SCALAR_L, _replay.BCAST_SCALAR_R)
+            and op.get("subop") in (_replay.BCAST_SCALAR_L, _replay.BCAST_SCALAR_R)
+            and _is_f64_contig(bufs, op["out"])
             and _root_of(bufs, op["out"]) not in side_effect_roots
             and "fuse_max_s_v_f64" in fused
         ):
-            if op["subop"] == _replay.BCAST_SCALAR_L:
-                v0 = op["in_bufs"][1]
-                s_id = op.get("in_scalar0")
-                s_val = op.get("c0", 0.0)
-            else:
-                v0 = op["in_bufs"][0]
-                s_id = op.get("in_scalar1")
-                s_val = op.get("c1", 0.0)
-            cap, n_vecs, n_scals, _ = fused["fuse_max_s_v_f64"]
-            fused_ops.append({
-                "opcode": _replay.OP_FUSED_ELEM,
-                "fused_cap": cap,
-                "n_vecs": n_vecs,
-                "n_scalars": n_scals,
-                "in_bufs": (v0,),
-                "out": op["out"],
-                "n": op["n"],
-                "in_scalar0": s_id,
-                "c0": s_val,
-            })
-            i += 1
-            continue
+            v0 = op["in_bufs"][1] if op.get("subop") == _replay.BCAST_SCALAR_L else op["in_bufs"][0]
+            if _is_f64_contig(bufs, v0):
+                if op.get("subop") == _replay.BCAST_SCALAR_L:
+                    s_id = op.get("in_scalar0")
+                    s_val = op.get("c0", 0.0)
+                else:
+                    s_id = op.get("in_scalar1")
+                    s_val = op.get("c1", 0.0)
+                cap, n_vecs, n_scals, _ = fused["fuse_max_s_v_f64"]
+                nelems = int(np.prod(bufs[op["out"]].shape)) if bufs[op["out"]].shape else 1
+                fused_ops.append({
+                    "opcode": _replay.OP_FUSED_ELEM,
+                    "fused_cap": cap,
+                    "n_vecs": n_vecs,
+                    "n_scalars": n_scals,
+                    "in_bufs": (v0,),
+                    "out": op["out"],
+                    "n": nelems,
+                    "in_scalar0": s_id,
+                    "c0": s_val,
+                })
+                i += 1
+                continue
 
         # Pattern E: matmul(K=1 outer product, a, b -> tmp) + add(acc, tmp -> acc) => OP_OUTER_ADD_K1
         if (
             i + 1 < len(ops)
             and op["opcode"] == _replay.OP_MATMUL
-            and op["k"] == 1
-            and op["strides"][0] == 8
-            and op["strides"][3] == 8
-            and op["strides"][4] == op["m"] * 8
-            and op["strides"][5] == 8
+            and len(op.get("in_bufs", ())) >= 2
+            and _is_f64_contig(bufs, op["out"])
             and ops[i + 1]["opcode"] == _replay.OP_UFUNC_BINARY
             and ops[i + 1]["ufunc"] is np.add
-            and ops[i + 1]["subop"] == _replay.BCAST_CONTIG
+            and ops[i + 1].get("subop") == _replay.BCAST_CONTIG
+            and _is_f64_contig(bufs, ops[i + 1]["out"])
             and op["out"] not in output_buf_ids
             and not bufs[op["out"]].mutated
             and bufs[op["out"]].kind == _replay.BUF_SCRATCH
@@ -336,10 +347,26 @@ def _optimize_tape(
             and _root_of(bufs, ops[i + 1]["out"]) not in side_effect_roots
             and read_counts.get(op["out"], 0) == 1
         ):
+            ba = bufs[op["in_bufs"][0]]
+            bb = bufs[op["in_bufs"][1]]
+            bc = bufs[op["out"]]
+            is_k1_outer = (
+                ba.typenum == _replay.NPY_DOUBLE
+                and bb.typenum == _replay.NPY_DOUBLE
+                and len(ba.shape) == 2
+                and len(bb.shape) == 2
+                and len(bc.shape) == 2
+                and ba.shape[1] == 1
+                and bb.shape[0] == 1
+                and bc.shape == (ba.shape[0], bb.shape[1])
+                and ba.strides[0] == 8
+                and bb.strides[1] == 8
+                and bc.strides == (bb.shape[1] * 8, 8)
+            )
             nxt = ops[i + 1]
             acc = nxt["out"]
             a_in, b_in = nxt["in_bufs"][0], nxt["in_bufs"][1]
-            if (a_in == acc and b_in == op["out"]) or (b_in == acc and a_in == op["out"]):
+            if is_k1_outer and ((a_in == acc and b_in == op["out"]) or (b_in == acc and a_in == op["out"])):
                 acc_root = _root_of(bufs, acc)
                 if (acc_root != _root_of(bufs, op["in_bufs"][0])
                         and acc_root != _root_of(bufs, op["in_bufs"][1])):
@@ -347,8 +374,8 @@ def _optimize_tape(
                         "opcode": _replay.OP_OUTER_ADD_K1,
                         "in_bufs": (op["in_bufs"][0], op["in_bufs"][1]),
                         "out": acc,
-                        "n": op["n"],
-                        "m": op["m"],
+                        "n": ba.shape[0],
+                        "m": bb.shape[1],
                     })
                     i += 2
                     continue
@@ -373,7 +400,7 @@ def _optimize_tape(
                 stack.append(parent)
         return out
 
-    # Pass 3: Dead buffer-op elimination (e.g., dead gather+sub replaced by OP_SCATTER_ADD_2D_ARANGE).
+    # Pass 3: Dead buffer-op elimination (e.g., dead gather+sub replaced by OP_SCATTER).
     changed = True
     while changed:
         changed = False
@@ -412,7 +439,7 @@ def _optimize_tape(
             is_full = (
                 written == w
                 and w not in reads
-                and op["opcode"] not in _PARTIAL_WRITE_OPCODES
+                and op["opcode"] not in PARTIAL_WRITE_OPCODES
                 and bufs[w].kind == _replay.BUF_SCRATCH
             )
             if not is_full:
@@ -531,7 +558,7 @@ def _plan_scratch_arena(
             is_full = (
                 written == w
                 and w not in reads
-                and op["opcode"] not in _PARTIAL_WRITE_OPCODES
+                and op["opcode"] not in PARTIAL_WRITE_OPCODES
                 and bufs[w].kind == _replay.BUF_SCRATCH
             )
             if not is_full:
