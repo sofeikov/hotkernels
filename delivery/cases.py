@@ -9725,13 +9725,15 @@ def _unique_takes(x: np.ndarray) -> bool:
     return int(x.max()) - int(x.min()) < max(x.size, UNIQUE_FREE_SPAN)
 
 
-def _unique_radix_taken(x: np.ndarray, want_index: bool, want_inverse: bool) -> bool:
+def _unique_radix_taken(x: np.ndarray, want_index: bool, want_inverse: bool, want_counts: bool = False) -> bool:
     """Mirror unique_radix routing in hook_function.c for wide-range int64/int32."""
     n = x.size
     if n < UNIQUE_RADIX_MIN_N or n >= (1 << 26):
         return False
     if want_index or want_inverse:
         return True
+    if want_counts and not ON_ARM64:
+        return False
     flat = np.ascontiguousarray(x).ravel()
     step = n // UNIQUE_RADIX_SAMPLE
     sample = flat[np.arange(UNIQUE_RADIX_SAMPLE) * step]
@@ -9746,10 +9748,11 @@ def _unique_expect_for(dtype: str, x: np.ndarray, kernel: str) -> str | None:
         return kernel if dtype == "i64" else kernel.replace("_i64", "_i32")
     want_index = kernel == UNIQUE_COUNTS or kernel == UNIQUE_INVERSE
     want_inverse = kernel == UNIQUE_INVERSE
+    want_counts = kernel == UNIQUE_COUNTS
     # Note: UNIQUE_COUNTS is shared by return_counts=True and return_index=True in
     # _UNIQUE_SWEEP; callers wanting exact wide-range routing for return_counts
     # alone call _unique_expect_flags directly.
-    if _unique_radix_taken(x, want_index, want_inverse):
+    if _unique_radix_taken(x, want_index, want_inverse, want_counts):
         return f"unique_radix_{dtype}"
     return None
 
@@ -9765,7 +9768,7 @@ def _unique_expect_flags(dtype: str, x: np.ndarray, want_index: bool, want_inver
         if want_index or want_counts:
             return f"unique_counts_{dtype}"
         return f"unique_{dtype}"
-    if _unique_radix_taken(x, want_index, want_inverse):
+    if _unique_radix_taken(x, want_index, want_inverse, want_counts):
         return f"unique_radix_{dtype}"
     return None
 

@@ -674,8 +674,8 @@ const STATEMENTS = [
   { // hook_function.c unique_with_parts and unique_radix.
     family: COUNT, code: "np.unique(x, return_counts=True)", array: "x", anyLayout: true,
     types: [T("int64", kernel("unique_counts_i64")), T("int32", kernel("unique_counts_i32")), OTHER], typeText: "elements are int64 or int32",
-    extra: { label: "Values", options: [{ label: "labels, close together", ok: true }, { label: "far apart, high cardinality", ok: true }, { label: "far apart, few values", ok: false }],
-      check: `narrow span takes unique_counts_i64/unique_counts_i32; wider span takes unique_radix_i64/unique_radix_i32 when n >= ${UNIQUE_RADIX_MIN_N} and at least ${UNIQUE_RADIX_MIN_DISTINCT} of ${UNIQUE_RADIX_SAMPLE} sampled values are distinct` },
+    extra: { label: "Values", options: [{ label: "labels, close together", ok: true }, { label: "far apart, high cardinality (Apple Silicon)", ok: true }, { label: "far apart, few values (or x86-64)", ok: false }],
+      check: `narrow span takes unique_counts_i64/unique_counts_i32; wider span takes unique_radix_i64/unique_radix_i32 on Apple Silicon only when n >= ${UNIQUE_RADIX_MIN_N} and at least ${UNIQUE_RADIX_MIN_DISTINCT} of ${UNIQUE_RADIX_SAMPLE} sampled values are distinct (on x86-64 NumPy's x86-simd-sort is faster for return_counts=True alone)` },
     path: [
       { hook: "function", skips: true, note: "np.unique_counts(x) makes this call.", checks: (c) => common(c, { layout: "x has at least one element, of any shape or layout: one that is not contiguous is copied first", given: ["return_index, return_inverse and return_counts each True or False; no axis; sorted left at True"] }) },
     ],

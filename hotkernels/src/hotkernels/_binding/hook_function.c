@@ -5046,6 +5046,13 @@ static HK_NOINLINE PyObject *unique_radix(PyArrayObject *x, unique_parts parts, 
     if (n < UNIQUE_RADIX_MIN_N || !hk_stable_fits(n)) HK_DECLINE(NULL);
     const bool plain = !parts.index && !parts.inverse && !parts.counts;
     const bool need_order = parts.index || parts.inverse;
+#if !defined(__aarch64__)
+    // On x86-64, NumPy 2.5 serves wide np.unique(x, return_counts=True) alone
+    // via x86-simd-sort (~4.8 ms for 1M int32, ~11.4 ms for 1M int64), faster
+    // than our radix sort (~7.3 ms / ~16.0 ms). Plain np.unique(x) hits NumPy's
+    // hash table (144-167 ms) and return_index/return_inverse hit timsort.
+    if (parts.counts && !need_order) HK_DECLINE(NULL);
+#endif
     const int elem_type = is_i32 ? NPY_INT32 : NPY_INT64;
     const hk_kernel taken = is_i32 ? HK_UNIQUE_RADIX_I32 : HK_UNIQUE_RADIX_I64;
 
