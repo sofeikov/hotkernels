@@ -945,6 +945,12 @@ def pending_memory_audit() -> tuple[int, int, int]:
                         holders.add(number)
                     if value is base:
                         node_value_refs[bid] = node_value_refs.get(bid, 0) + 1
+                    else:
+                        views = base_view_ids.get(bid)
+                        if views is None:
+                            base_view_ids[bid] = {id(value)}
+                        else:
+                            views.add(id(value))
             elif isinstance(arg, np.ndarray) and arg.nbytes >= WATERMARK_MIN_BYTES:
                 base = arg.base if isinstance(arg.base, np.ndarray) else arg
                 bid = id(base)
@@ -960,6 +966,8 @@ def pending_memory_audit() -> tuple[int, int, int]:
                     else:
                         views.add(id(arg))
 
+    # Drop loop locals so they do not inflate `_count_ref` below.
+    node = arg = value = base = None
     pinned_bytes = 0
     unheld_bytes = 0
     for bid, nbytes in base_bytes.items():
