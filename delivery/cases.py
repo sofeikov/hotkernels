@@ -11507,22 +11507,30 @@ def unary_inexact_cases(op: str) -> Iterator[Case]:
     f32_tol = spec(by_dtype["f32"]) if "f32" in by_dtype else None
     has_any = HAS_UNARY_INEXACT
     for dtype in UNARY_INEXACT_SWEPT_TYPES:
-        dtype_tol = f32_tol if dtype == "f32" else (f64_tol or f32_tol)
         for n in (0, *LAYOUT_SIZES):
             for variant in variants_for(dtype, n):
                 if not has_any or n == 0:
                     expect = None
+                    case_tol = None
                 elif dtype in by_dtype:
                     expect = by_dtype[dtype] if variant.name in UNARY_INEXACT_TAKEN_LAYOUTS else ANY
+                    # Python list layouts promote elements to float64, so they run the f64 kernel when present.
+                    if "list" in variant.name:
+                        case_tol = f64_tol
+                    else:
+                        case_tol = f32_tol if dtype == "f32" else f64_tol
                 elif dtype == "f32":
                     expect = ANY if ("f64" in by_dtype and "list" in variant.name) else None
+                    case_tol = f64_tol if expect is not None else None
                 elif dtype == "f64":
                     expect = None
+                    case_tol = None
                 else:
                     expect = ANY if "f64" in by_dtype else (ANY if "list" in variant.name else None)
+                    case_tol = f64_tol if expect is not None else None
                 yield Case(op, f"np.{op}(x) {dtype} n={n} layout={variant.name}",
                            partial(_unary_built, dtype, n, variant), partial(_unary_call, ufunc), expect,
-                           tolerance=dtype_tol)
+                           tolerance=case_tol)
 
 
 # -------------------------------------------------- inexact float64 power
