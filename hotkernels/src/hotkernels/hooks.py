@@ -299,6 +299,7 @@ TIME_ELEMENTS = ("datetime", "timedelta")
 # NumPy's NaN, and a negative one with a payload. A stable sort keeps them in
 # their order, bits and all.
 PROBE_SORT_NANS = (0x7FF8000000000000, 0xFFF8000000000123)
+PROBE_SORT_NANS_F32 = (0x7FC00000, 0xFFC00123)
 # The second key of the lexsort probes groups the probe's values this many
 # to a group, so each of its values is held by many elements.
 PROBE_LEXSORT_GROUP = 50
@@ -1220,6 +1221,16 @@ def _median() -> list:
     return answers
 
 
+def _median_f32() -> list:
+    """Probe `np.median` on float32 arrays (short sort and large bit-radix selection)."""
+    answers = []
+    for n in (SMALL_PROBE_N, SMALL_PROBE_N - 1, PROBE_N, PROBE_N - 1):
+        order = np.arange(n, 0, -1) if n <= SMALL_PROBE_N else np.arange(n) * PROBE_SORT_STEP % n + 1
+        x = (order * 0.5).astype(np.float32)
+        answers.append(np.median(x, axis=None) if n % 2 == 0 else np.median(x))
+    return answers
+
+
 def _nan_values() -> np.ndarray:
     """Return the array the nanmean, nanvar and nanstd probes reduce: _sum_float's float64 values with NaNs.
 
@@ -1370,6 +1381,19 @@ def _quantile() -> list:
             np.quantile(_shuffled_halves(PROBE_N - 1), list(PROBE_QUANTILES))]
 
 
+def _quantile_f32() -> list:
+    """Probe `np.quantile` on float32 covering weak_q, np.float64, float64 list, int list, and float32 q array."""
+    x = _shuffled_halves(PROBE_N).astype(np.float32)
+    x_odd = _shuffled_halves(PROBE_N - 1).astype(np.float32)
+    return [
+        np.quantile(x, PROBE_QUANTILE),
+        np.quantile(x_odd, np.float64(PROBE_QUANTILE)),
+        np.quantile(x_odd, list(PROBE_QUANTILES)),
+        np.quantile(x, [0, 1]),
+        np.quantile(x_odd, np.array(PROBE_QUANTILES, dtype=np.float32)),
+    ]
+
+
 def _percentile() -> list:
     """Probe the function hook: `np.percentile` of shuffled halves, a whole percentage and quartiles.
 
@@ -1378,6 +1402,19 @@ def _percentile() -> list:
     """
     return [np.percentile(_shuffled_halves(PROBE_N), PROBE_PERCENTILE),
             np.percentile(_shuffled_halves(PROBE_N - 1), list(PROBE_PERCENTILES))]
+
+
+def _percentile_f32() -> list:
+    """Probe `np.percentile` on float32 covering weak_q, np.float64, int list, and float32 q array."""
+    x = _shuffled_halves(PROBE_N).astype(np.float32)
+    x_odd = _shuffled_halves(PROBE_N - 1).astype(np.float32)
+    return [
+        np.percentile(x, PROBE_PERCENTILE),
+        np.percentile(np.arange(49, dtype=np.float32), 30.0),
+        np.percentile(x_odd, np.float64(30.0)),
+        np.percentile(x_odd, list(PROBE_PERCENTILES)),
+        np.percentile(x_odd, np.array(PROBE_PERCENTILES, dtype=np.float32)),
+    ]
 
 
 def _bn_nanmedian() -> list:
@@ -1878,6 +1915,14 @@ def _bincount_codes(dtype: type) -> np.ndarray:
     return np.bincount(np.arange(PROBE_N, dtype=dtype) % PROBE_CODES)
 
 
+def _bincount_weights(dtype: type) -> list:
+    """Probe weighted `np.bincount(x, weights=w)` with fractional/negative weights and minlength."""
+    bins = PROBE_CODES if dtype != np.uint8 else 32
+    x = (np.arange(PROBE_N, dtype=dtype) * 7) % bins
+    w = (np.arange(PROBE_N, dtype=np.float64) - PROBE_N / 2.0) * 0.125
+    return [np.bincount(x, weights=w), np.bincount(x, weights=w, minlength=bins + 5)]
+
+
 def _unique() -> np.ndarray:
     """Probe the function hook: `np.unique` on PROBE_N int64 values with gaps, below zero and above it.
 
@@ -1885,6 +1930,11 @@ def _unique() -> np.ndarray:
     of the range, or lost the sign, or did not sort, fails.
     """
     return np.unique(np.resize(np.array([7, -3, 0], np.int64), PROBE_N))
+
+
+def _unique_i32() -> np.ndarray:
+    """Probe `np.unique` on narrow-range int32 labels."""
+    return np.unique(np.resize(np.array([7, -3, 0], np.int32), PROBE_N))
 
 
 def _unique_counts() -> tuple:
@@ -1897,6 +1947,11 @@ def _unique_counts() -> tuple:
     return np.unique(np.resize(np.array([7, -3, 0, 7, 0, 7], np.int64), PROBE_N), return_counts=True)
 
 
+def _unique_counts_i32() -> tuple:
+    """Probe `np.unique(x, return_counts=True)` on narrow-range int32 labels."""
+    return np.unique(np.resize(np.array([7, -3, 0, 7, 0, 7], np.int32), PROBE_N), return_counts=True)
+
+
 def _unique_inverse() -> tuple:
     """Probe the function hook: `np.unique` with every flag on a matrix of PROBE_N int64 values with gaps.
 
@@ -1906,6 +1961,22 @@ def _unique_inverse() -> tuple:
     """
     x = np.resize(np.array([0, 7, 0, -3], np.int64), PROBE_N).reshape(PROBE_ROWS, -1)
     return np.unique(x, return_index=True, return_inverse=True, return_counts=True)
+
+
+def _unique_inverse_i32() -> tuple:
+    """Probe `np.unique` with every flag on a narrow-range int32 matrix."""
+    x = np.resize(np.array([0, 7, 0, -3], np.int32), PROBE_N).reshape(PROBE_ROWS, -1)
+    return np.unique(x, return_index=True, return_inverse=True, return_counts=True)
+
+
+def _unique_radix(dtype: type) -> list:
+    """Probe wide-range radix `np.unique` across plain, counts, and index+inverse+counts."""
+    x = ((np.arange(PROBE_N, dtype=dtype) * PROBE_SORT_STEP % 500) * 10000 - 2500000).astype(dtype)
+    return [
+        np.unique(x),
+        np.unique(x, return_counts=True),
+        np.unique(x, return_index=True, return_inverse=True, return_counts=True),
+    ]
 
 
 def _isin(dtype: type = np.int64) -> np.ndarray:
@@ -2182,12 +2253,19 @@ def _stable_sort_values(dtype: type) -> np.ndarray:
         nans = np.flatnonzero(groups == groups.max())
         for k, pattern in enumerate(PROBE_SORT_NANS):
             bits[nans[k::len(PROBE_SORT_NANS)]] = pattern
+    elif dtype == np.float32:
+        zeros = np.flatnonzero(groups == 0)
+        x[zeros[::2]] = np.float32(-0.0)
+        bits = x.view(np.uint32)
+        nans = np.flatnonzero(groups == groups.max())
+        for k, pattern in enumerate(PROBE_SORT_NANS_F32):
+            bits[nans[k::len(PROBE_SORT_NANS_F32)]] = pattern
     return x
 
 
-def _sort_stable_function() -> np.ndarray:
-    """Probe the function hook: `np.sort(x, kind="stable")` on the float64 stable-sort probe array."""
-    return np.sort(_stable_sort_values(np.float64), kind="stable")
+def _sort_stable_function(dtype: type = np.float64) -> np.ndarray:
+    """Probe the function hook: `np.sort(x, kind="stable")` on the stable-sort probe array."""
+    return np.sort(_stable_sort_values(dtype), kind="stable")
 
 
 def _sort_stable_method(dtype: type) -> np.ndarray:
@@ -2456,6 +2534,9 @@ HOOKS: tuple[Hook, ...] = (
     Hook("slot.argsort.u64", TYPE_SLOT, (Probe("lexsort_u64", partial(_lexsort, np.uint64)),)),
     Hook("slot.argsort.longlong", TYPE_SLOT, (Probe("lexsort_i64", partial(_lexsort, np.longlong)),)),
     Hook("slot.argsort.ulonglong", TYPE_SLOT, (Probe("lexsort_u64", partial(_lexsort, np.ulonglong)),)),
+    Hook("slot.argsort.f32", TYPE_SLOT, (Probe("lexsort_f32", partial(_lexsort, np.float32)),)),
+    Hook("slot.argsort.i32", TYPE_SLOT, (Probe("lexsort_i32", partial(_lexsort, np.int32)),)),
+    Hook("slot.argsort.u32", TYPE_SLOT, (Probe("lexsort_u32", partial(_lexsort, np.uint32)),)),
     Hook("loop.clip.f32", INNER_LOOP, (Probe("clip_f32", partial(_clip, np.float32)),)),
     Hook("loop.clip.f64", INNER_LOOP, (Probe("clip_f64", partial(_clip, np.float64)),)),
     *((
@@ -2524,6 +2605,10 @@ HOOKS: tuple[Hook, ...] = (
         Probe("bincount_u8", _bincount),
         Probe("bincount_i16", partial(_bincount_codes, np.int16)),
         Probe("bincount_i64", partial(_bincount_codes, np.int64)),
+        Probe("bincount_weights_i64", partial(_bincount_weights, np.int64)),
+        Probe("bincount_weights_i32", partial(_bincount_weights, np.int32)),
+        Probe("bincount_weights_i16", partial(_bincount_weights, np.int16)),
+        Probe("bincount_weights_u8", partial(_bincount_weights, np.uint8)),
     )),
     Hook("function.isin", FUNCTION, (
         Probe("isin_i64", _isin),
@@ -2567,14 +2652,26 @@ HOOKS: tuple[Hook, ...] = (
     )),
     Hook("function.round", FUNCTION, (Probe("round_f64", partial(_round_with, np.round)),)),
     Hook("function.around", FUNCTION, (Probe("round_f64", partial(_round_with, np.around)),)),
-    Hook("function.median", FUNCTION, (Probe("median_f64", _median),)),
-    Hook("function.quantile", FUNCTION, (Probe("quantile_f64", _quantile),)),
-    Hook("function.percentile", FUNCTION, (Probe("percentile_f64", _percentile),)),
-    Hook("function.unique", FUNCTION, (Probe("unique_i64", _unique), Probe("unique_counts_i64", _unique_counts),
-                                       Probe("unique_inverse_i64", _unique_inverse))),
+    Hook("function.median", FUNCTION, (Probe("median_f64", _median), Probe("median_f32", _median_f32))),
+    Hook("function.quantile", FUNCTION, (Probe("quantile_f64", _quantile), Probe("quantile_f32", _quantile_f32))),
+    Hook("function.percentile", FUNCTION, (
+        Probe("percentile_f64", _percentile),
+        Probe("percentile_f32", _percentile_f32),
+    )),
+    Hook("function.unique", FUNCTION, (
+        Probe("unique_i64", _unique),
+        Probe("unique_counts_i64", _unique_counts),
+        Probe("unique_inverse_i64", _unique_inverse),
+        Probe("unique_i32", _unique_i32),
+        Probe("unique_counts_i32", _unique_counts_i32),
+        Probe("unique_inverse_i32", _unique_inverse_i32),
+        Probe("unique_radix_i64", partial(_unique_radix, np.int64)),
+        Probe("unique_radix_i32", partial(_unique_radix, np.int32)),
+    )),
     Hook("function.sort", FUNCTION, (
         Probe("sort_rows_f64", _sort_rows_function),
         Probe("sort_stable_f64", _sort_stable_function),
+        Probe("sort_stable_f32", partial(_sort_stable_function, np.float32)),
     )),
     Hook("function.nanmean", FUNCTION, (Probe("nanmean_f64", _nanmean),)),
     Hook("function.nanvar", FUNCTION, (Probe("nanvar_f64", partial(_nanvar, np.nanvar)),)),
@@ -2713,9 +2810,15 @@ HOOKS: tuple[Hook, ...] = (
         Probe("argsort_f64", partial(_argsort, np.float64)),
         Probe("argsort_i64", partial(_argsort, np.int64)),
         Probe("argsort_u64", partial(_argsort, np.uint64)),
+        Probe("argsort_f32", partial(_argsort, np.float32)),
+        Probe("argsort_i32", partial(_argsort, np.int32)),
+        Probe("argsort_u32", partial(_argsort, np.uint32)),
         *((Probe("argsort_default_f64", partial(_argsort_default, np.float64)),
            Probe("argsort_default_i64", partial(_argsort_default, np.int64)),
-           Probe("argsort_default_u64", partial(_argsort_default, np.uint64))) if ON_ARM64 else ()),
+           Probe("argsort_default_u64", partial(_argsort_default, np.uint64)),
+           Probe("argsort_default_f32", partial(_argsort_default, np.float32)),
+           Probe("argsort_default_i32", partial(_argsort_default, np.int32)),
+           Probe("argsort_default_u32", partial(_argsort_default, np.uint32))) if ON_ARM64 else ()),
         *(Probe(f"argsort_{elements}", partial(_argsort_time, f"{elements}64[s]", "stable"))
           for elements in TIME_ELEMENTS),
         *(Probe(f"argsort_default_{elements}", partial(_argsort_time, f"{elements}64[ns]", None))
@@ -2729,6 +2832,9 @@ HOOKS: tuple[Hook, ...] = (
         Probe("sort_stable_f64", partial(_sort_stable_method, np.float64)),
         Probe("sort_stable_i64", partial(_sort_stable_method, np.int64)),
         Probe("sort_stable_u64", partial(_sort_stable_method, np.uint64)),
+        Probe("sort_stable_f32", partial(_sort_stable_method, np.float32)),
+        Probe("sort_stable_i32", partial(_sort_stable_method, np.int32)),
+        Probe("sort_stable_u32", partial(_sort_stable_method, np.uint32)),
     )),
     Hook("method.take", METHOD, (
         Probe("take_32", partial(_take_method, np.float32)),
@@ -2883,6 +2989,10 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("bincount_u8", "np.bincount", "uint8", "bincount", ("function.bincount",)),
     KernelInfo("bincount_i16", "np.bincount", "int16", "bincount", ("function.bincount",)),
     KernelInfo("bincount_i64", "np.bincount", "int64", "bincount", ("function.bincount",)),
+    KernelInfo("bincount_weights_i64", "bincount(weights)", "int64", "bincount", ("function.bincount",), builtin=True),
+    KernelInfo("bincount_weights_i32", "bincount(weights)", "int32", "bincount", ("function.bincount",), builtin=True),
+    KernelInfo("bincount_weights_i16", "bincount(weights)", "int16", "bincount", ("function.bincount",), builtin=True),
+    KernelInfo("bincount_weights_u8", "bincount(weights)", "uint8", "bincount", ("function.bincount",), builtin=True),
     KernelInfo("isin_i64", "np.isin", "int64", "isin", ("function.isin",)),
     KernelInfo("isin_i32", "np.isin", "int32", "isin", ("function.isin",)),
     KernelInfo("searchsorted_f64", "np.searchsorted", "float64", "searchsorted", ("method.searchsorted",)),
@@ -2931,6 +3041,11 @@ KERNELS: tuple[KernelInfo, ...] = (
     # inverse kernel runs as well when the inverse is asked for.
     KernelInfo("unique_counts_i64", "  counts, inverse", "int64", "unique", ("function.unique",)),
     KernelInfo("unique_inverse_i64", "  return_inverse", "int64", "unique", ("function.unique",)),
+    KernelInfo("unique_i32", "np.unique", "int32", "unique", ("function.unique",)),
+    KernelInfo("unique_counts_i32", "  counts, inverse", "int32", "unique", ("function.unique",)),
+    KernelInfo("unique_inverse_i32", "  return_inverse", "int32", "unique", ("function.unique",)),
+    KernelInfo("unique_radix_i64", "np.unique (wide)", "int64", "unique", ("function.unique",), builtin=True),
+    KernelInfo("unique_radix_i32", "np.unique (wide)", "int32", "unique", ("function.unique",), builtin=True),
     # The C library's atan2 as macOS computes it, on ARM64; install() keeps it
     # only where the C library gives the same bits (docs/atan2-design.md).
     KernelInfo("atan2_f64", "np.arctan2", "float64", ATAN2, ("loop.arctan2.f64",),
@@ -3005,6 +3120,9 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("argsort_f64", "np.argsort, stable", "float64", "argsort", ("method.argsort",)),
     KernelInfo("argsort_i64", "np.argsort, stable", "int64", "argsort", ("method.argsort",)),
     KernelInfo("argsort_u64", "np.argsort, stable", "uint64", "argsort", ("method.argsort",)),
+    KernelInfo("argsort_f32", "np.argsort, stable", "float32", "argsort", ("method.argsort",)),
+    KernelInfo("argsort_i32", "np.argsort, stable", "int32", "argsort", ("method.argsort",)),
+    KernelInfo("argsort_u32", "np.argsort, stable", "uint32", "argsort", ("method.argsort",)),
     # Loops built into the binding: sorts along the rows of a matrix of 1 to
     # 16 columns, np.sort(m, axis=1), m.sort(axis=1) and np.argsort(m, axis=1).
     KernelInfo("argsort_rows_f64", "argsort(axis=1)", "float64", "argsort", ("method.argsort",), builtin=True),
@@ -3017,13 +3135,15 @@ KERNELS: tuple[KernelInfo, ...] = (
     # np.lexsort, counted once per key.
     *(KernelInfo(f"sort_stable_{suffix}", "np.sort, stable", elements, "sort", ("function.sort", "method.sort"),
                  served_by=f"argsort_{suffix}")
-      for suffix, elements in (("f64", "float64"), ("i64", "int64"), ("u64", "uint64"))),
+      for suffix, elements in (("f64", "float64"), ("i64", "int64"), ("u64", "uint64"),
+                               ("f32", "float32"), ("i32", "int32"), ("u32", "uint32"))),
     # The default kind, and kind='quicksort', of an array with no two equal
     # elements; one with ties is NumPy's. ARM64 only: on x86-64 NumPy's
     # vector argsort is faster (argsort_default_taken in hook_method.c).
     *(KernelInfo(f"argsort_default_{suffix}", "np.argsort", elements, "argsort", ("method.argsort",),
                  unbound_reason=None if ON_ARM64 else ARGSORT_DEFAULT_ARM64_ONLY, served_by=f"argsort_{suffix}")
-      for suffix, elements in (("f64", "float64"), ("i64", "int64"), ("u64", "uint64"))),
+      for suffix, elements in (("f64", "float64"), ("i64", "int64"), ("u64", "uint64"),
+                               ("f32", "float32"), ("i32", "int32"), ("u32", "uint32"))),
     # datetime64 and timedelta64 of any unit, NaT included, by the int64
     # kernel on keys that put NaT last: the stable kinds, and on ARM64 the
     # default kind without ties.
@@ -3038,13 +3158,19 @@ KERNELS: tuple[KernelInfo, ...] = (
                served_by="argsort_i64"),
     KernelInfo("lexsort_u64", "np.lexsort", "uint64", "lexsort", ("slot.argsort.u64", "slot.argsort.ulonglong"),
                served_by="argsort_u64"),
+    KernelInfo("lexsort_f32", "np.lexsort", "float32", "lexsort", ("slot.argsort.f32",), served_by="argsort_f32"),
+    KernelInfo("lexsort_i32", "np.lexsort", "int32", "lexsort", ("slot.argsort.i32",), served_by="argsort_i32"),
+    KernelInfo("lexsort_u32", "np.lexsort", "uint32", "lexsort", ("slot.argsort.u32",), served_by="argsort_u32"),
     # A loop built into the binding, for short arrays.
     KernelInfo("round_f64", "np.round", "float64", "round", ("function.round", "function.around", "method.round"),
                builtin=True),
     KernelInfo("median_f64", "np.median", "float64", "median", ("function.median",), builtin=True),
+    KernelInfo("median_f32", "np.median", "float32", "median", ("function.median",), builtin=True),
     # The same selection, for the default method, 'linear'.
     KernelInfo("quantile_f64", "np.quantile", "float64", "quantile", ("function.quantile",), builtin=True),
+    KernelInfo("quantile_f32", "np.quantile", "float32", "quantile", ("function.quantile",), builtin=True),
     KernelInfo("percentile_f64", "np.percentile", "float64", "percentile", ("function.percentile",), builtin=True),
+    KernelInfo("percentile_f32", "np.percentile", "float32", "percentile", ("function.percentile",), builtin=True),
     # Loops built into the binding for adds, subtracts, multiplies and divides in place, on ARM64 and x86-64.
     KernelInfo("add_inplace_f64", "x += y", "float64", INPLACE, ("loop.add.f64",),
                unbound_reason=None if HAS_INPLACE_LOOPS else INPLACE_NOT_BUILT, builtin=True),

@@ -136,6 +136,8 @@ UNIQUE_LABELS = (2, 10)
 # Range of the np.unique array that is left to NumPy after the binding's scan:
 # wider than any array timed, so the range test fails at every size.
 UNIQUE_WIDE = 1 << 40
+# Minimum element count for wide-range unique radix deduplication (UNIQUE_RADIX_MIN_N in hook_function.c).
+UNIQUE_RADIX_MIN_N = 256
 # Length of the runs of the timed np.fmax.reduceat, and the share of its
 # elements that are NaN.
 REDUCEAT_RUN = 16
@@ -190,6 +192,8 @@ NEVER = 1 << 62
 # statements are timed as calls left to NumPy.
 ARGSORT_DEFAULT_F64, ARGSORT_DEFAULT_I64, ARGSORT_DEFAULT_U64 = (
     ("argsort_default_f64", "argsort_default_i64", "argsort_default_u64") if ON_ARM64 else (None, None, None))
+ARGSORT_DEFAULT_F32, ARGSORT_DEFAULT_I32, ARGSORT_DEFAULT_U32 = (
+    ("argsort_default_f32", "argsort_default_i32", "argsort_default_u32") if ON_ARM64 else (None, None, None))
 ARGSORT_DEFAULT_DATETIME, ARGSORT_DEFAULT_TIMEDELTA = (
     ("argsort_default_datetime", "argsort_default_timedelta") if ON_ARM64 else (None, None))
 # The times of the time argsorts: a year in nanoseconds, from 2026-01-01.
@@ -370,9 +374,9 @@ def _ints(dtype: type, n: int) -> tuple:
     return (_rng(n).integers(0, 10, n).astype(dtype),)
 
 
-def _unsigned(n: int) -> tuple:
-    """Build uint64 values drawn from the whole range of the type, as hashes are."""
-    return (_rng(n).integers(0, np.iinfo(np.uint64).max, n, dtype=np.uint64, endpoint=True),)
+def _unsigned(n: int, dtype: type = np.uint64) -> tuple:
+    """Build unsigned integer values drawn from the whole range of `dtype`."""
+    return (_rng(n).integers(0, np.iinfo(dtype).max, n, dtype=dtype, endpoint=True),)
 
 
 def _sorted_floats(n: int) -> tuple:
@@ -460,10 +464,27 @@ def _lexsort_keys(n: int) -> tuple:
     return x, y
 
 
-def _spread_ints(n: int) -> tuple:
-    """Build int64 values drawn from the whole range of the type, so that a new maximum is rare after the start."""
-    info = np.iinfo(np.int64)
-    return (_rng(n).integers(info.min, info.max, n, dtype=np.int64, endpoint=True),)
+def _spread_ints(n: int, dtype: type = np.int64) -> tuple:
+    """Build signed integer values drawn from the whole range of `dtype`."""
+    info = np.iinfo(dtype)
+    return (_rng(n).integers(info.min, info.max, n, dtype=dtype, endpoint=True),)
+
+
+def _weighted_codes(dtype: type, n: int) -> tuple:
+    """Build integer codes in [0, BINCOUNT_CODES) and float64 weights."""
+    rng = _rng(n)
+    return (rng.integers(0, BINCOUNT_CODES, n).astype(dtype), rng.standard_normal(n))
+
+
+def _unique_ids_typed(dtype: type, n: int) -> tuple:
+    """Build shuffled distinct values of `dtype` for default argsort timing."""
+    return (_rng(n).permutation(n).astype(dtype),)
+
+
+def _wide_low_card_i64(n: int) -> tuple:
+    """Build int64 values drawn from 10 distinct values spanning UNIQUE_WIDE."""
+    palette = np.arange(10, dtype=np.int64) * (UNIQUE_WIDE // 9)
+    return (palette[_rng(n).integers(0, 10, n)],)
 
 
 def _runs(n: int, nan: float, dtype: type = np.float64, run: int = REDUCEAT_RUN) -> tuple:
@@ -1232,6 +1253,7 @@ TAKEN: tuple[Timed, ...] = (
           inexact=True),
     Timed("irfft", "np.fft.irfft(x)", "complex128", _rfft_spectrum, np.fft.irfft, IRFFT_INEXACT_C128, inexact=True),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
+    Timed("median", "np.median(x)", "float32", partial(_floats, np.float32), np.median, "median_f32"),
     Timed("nanargmax", "np.nanargmax(x)", "float64", partial(_floats, np.float64), np.nanargmax, "nanargmax_f64",
           sizes=NANARGMAX_SIZES),
     Timed("mean", "np.mean(x)", "float64", partial(_floats, np.float64), np.mean, "mean_f64", sizes=MEAN_SIZES),
@@ -1246,8 +1268,12 @@ TAKEN: tuple[Timed, ...] = (
           lambda x: np.nanstd(x, ddof=1), "nanvar_f64"),
     Timed("quantile", "np.quantile(x, deciles)", "float64", partial(_floats, np.float64),
           lambda x: np.quantile(x, DECILES), "quantile_f64"),
+    Timed("quantile", "np.quantile(x, deciles)", "float32", partial(_floats, np.float32),
+          lambda x: np.quantile(x, DECILES), "quantile_f32"),
     Timed("percentile", "np.percentile(x, 50)", "float64", partial(_floats, np.float64),
           lambda x: np.percentile(x, MIDDLE_PERCENT), "percentile_f64"),
+    Timed("percentile", "np.percentile(x, 50)", "float32", partial(_floats, np.float32),
+          lambda x: np.percentile(x, MIDDLE_PERCENT), "percentile_f32"),
     Timed("compress", "x[mask]", "float32, half selected", partial(_masked, np.float32, HALF), lambda x, m: x[m], "compress_f32"),
     Timed("compress", "x[mask]", "float64, half selected", partial(_masked, np.float64, HALF), lambda x, m: x[m], "compress_f64"),
     Timed("compress", "x[mask]", "float64, few selected", partial(_masked, np.float64, FEW), lambda x, m: x[m], "compress_f64"),
@@ -1367,6 +1393,9 @@ TAKEN: tuple[Timed, ...] = (
           np.bincount, "bincount_i16"),
     Timed("bincount", "np.bincount(x)", f"int64, codes 0 to {BINCOUNT_CODES - 1}", partial(_codes, np.int64),
           np.bincount, "bincount_i64"),
+    *(Timed("bincount", "np.bincount(x, weights=w)", f"{np.dtype(dtype).name}, codes 0 to {BINCOUNT_CODES - 1}, float64 weights",
+            partial(_weighted_codes, dtype), lambda x, w: np.bincount(x, weights=w), f"bincount_weights_{short}")
+      for dtype, short in ((np.uint8, "u8"), (np.int16, "i16"), (np.int32, "i32"), (np.int64, "i64"))),
     *(Timed("unique", "np.unique(x)", f"int64, {classes} values", partial(_labels, classes), np.unique, "unique_i64")
       for classes in UNIQUE_LABELS),
     *(Timed("unique", "np.unique(x, return_counts=True)", f"int64, {classes} values", partial(_labels, classes),
@@ -1375,6 +1404,18 @@ TAKEN: tuple[Timed, ...] = (
     *(Timed("unique", "np.unique(x, return_inverse=True)", f"int64, {classes} values", partial(_labels, classes),
             partial(np.unique, return_inverse=True), "unique_inverse_i64")
       for classes in UNIQUE_LABELS),
+    Timed("unique", "np.unique(x)", "int32, 10 values", lambda n: (_rng(n).integers(0, 10, n, dtype=np.int32),),
+          np.unique, "unique_i32"),
+    Timed("unique", "np.unique(x, return_counts=True)", "int32, 10 values",
+          lambda n: (_rng(n).integers(0, 10, n, dtype=np.int32),), partial(np.unique, return_counts=True),
+          "unique_counts_i32"),
+    Timed("unique", "np.unique(x, return_inverse=True)", "int32, 10 values",
+          lambda n: (_rng(n).integers(0, 10, n, dtype=np.int32),), partial(np.unique, return_inverse=True),
+          "unique_inverse_i32"),
+    Timed("unique", "np.unique(x)", "int64, wide high-cardinality", partial(_spread_ints, dtype=np.int64),
+          np.unique, "unique_radix_i64", min_n=UNIQUE_RADIX_MIN_N),
+    Timed("unique", "np.unique(x)", "int32, wide high-cardinality", partial(_spread_ints, dtype=np.int32),
+          np.unique, "unique_radix_i32", min_n=UNIQUE_RADIX_MIN_N),
     Timed("isin", "np.isin(x, eight_values)", "int64, values close together", _narrow_ints, lambda x: np.isin(x, ISIN_TEST), "isin_i64"),
     Timed("isin", "np.isin(x, eight_values)", "int32, values close together", partial(_narrow_ints, dtype=np.int32),
           lambda x: np.isin(x, ISIN_TEST), "isin_i32"),
@@ -1411,6 +1452,12 @@ TAKEN: tuple[Timed, ...] = (
           "argsort_i64", min_n=ARGSORT_MIN_N),
     Timed("argsort", "np.argsort(x, kind='stable')", "uint64, the whole range", _unsigned, _stable_argsort,
           "argsort_u64", min_n=ARGSORT_MIN_N),
+    Timed("argsort", "np.argsort(x, kind='stable')", "float32", partial(_floats, np.float32), _stable_argsort,
+          "argsort_f32", min_n=ARGSORT_MIN_N),
+    Timed("argsort", "np.argsort(x, kind='stable')", "int32, the whole range", partial(_spread_ints, dtype=np.int32),
+          _stable_argsort, "argsort_i32", min_n=ARGSORT_MIN_N),
+    Timed("argsort", "np.argsort(x, kind='stable')", "uint32, the whole range", partial(_unsigned, dtype=np.uint32),
+          _stable_argsort, "argsort_u32", min_n=ARGSORT_MIN_N),
     Timed("argsort", "np.argsort(x, kind='stable')", "float64, already sorted", _sorted_floats, _stable_argsort,
           "argsort_f64", min_n=ARGSORT_MIN_N),
     # What scikit-learn's ranking metrics call on their scores.
@@ -1422,6 +1469,12 @@ TAKEN: tuple[Timed, ...] = (
           min_n=ARGSORT_DEFAULT_MIN_N),
     Timed("argsort", "np.argsort(x)", "int64, unique ids", _unique_ids, np.argsort, ARGSORT_DEFAULT_I64,
           min_n=ARGSORT_DEFAULT_MIN_N),
+    Timed("argsort", "np.argsort(x)", "float32, unique ids", partial(_unique_ids_typed, np.float32), np.argsort,
+          ARGSORT_DEFAULT_F32, min_n=ARGSORT_DEFAULT_MIN_N),
+    Timed("argsort", "np.argsort(x)", "int32, unique ids", partial(_unique_ids_typed, np.int32), np.argsort,
+          ARGSORT_DEFAULT_I32, min_n=ARGSORT_DEFAULT_MIN_N),
+    Timed("argsort", "np.argsort(x)", "uint32, unique ids", partial(_unique_ids_typed, np.uint32), np.argsort,
+          ARGSORT_DEFAULT_U32, min_n=ARGSORT_DEFAULT_MIN_N),
     Timed("argsort", "x.argsort(kind='quicksort')", "int64, the whole range", _spread_ints, _quicksort_argsort,
           ARGSORT_DEFAULT_I64, min_n=ARGSORT_DEFAULT_MIN_N),
     Timed("argsort", "np.argsort(x)", "uint64, the whole range", _unsigned, np.argsort, ARGSORT_DEFAULT_U64,
@@ -1446,11 +1499,23 @@ TAKEN: tuple[Timed, ...] = (
           "sort_stable_i64", min_n=SORT_STABLE_MIN_N),
     Timed("sort", "np.sort(x, kind='stable')", "uint64, the whole range", _unsigned, _stable_sort,
           "sort_stable_u64", min_n=SORT_STABLE_MIN_N),
+    Timed("sort", "np.sort(x, kind='stable')", "float32", partial(_floats, np.float32), _stable_sort,
+          "sort_stable_f32", min_n=SORT_STABLE_MIN_N),
+    Timed("sort", "np.sort(x, kind='stable')", "int32, the whole range", partial(_spread_ints, dtype=np.int32),
+          _stable_sort, "sort_stable_i32", min_n=SORT_STABLE_MIN_N),
+    Timed("sort", "np.sort(x, kind='stable')", "uint32, the whole range", partial(_unsigned, dtype=np.uint32),
+          _stable_sort, "sort_stable_u32", min_n=SORT_STABLE_MIN_N),
     # In place, on a fresh copy each time: the copy is timed on both sides.
     Timed("sort", "x.copy().sort(kind='stable')", "float64", partial(_floats, np.float64),
           lambda x: x.copy().sort(kind="stable"), "sort_stable_f64", min_n=SORT_STABLE_MIN_N),
     Timed("lexsort", "np.lexsort((x,))", "float64", partial(_floats, np.float64), lambda x: np.lexsort((x,)),
           "lexsort_f64", min_n=LEXSORT_MIN_N),
+    Timed("lexsort", "np.lexsort((x,))", "float32", partial(_floats, np.float32), lambda x: np.lexsort((x,)),
+          "lexsort_f32", min_n=LEXSORT_MIN_N),
+    Timed("lexsort", "np.lexsort((x,))", "int32, the whole range", partial(_spread_ints, dtype=np.int32),
+          lambda x: np.lexsort((x,)), "lexsort_i32", min_n=LEXSORT_MIN_N),
+    Timed("lexsort", "np.lexsort((x,))", "uint32, the whole range", partial(_unsigned, dtype=np.uint32),
+          lambda x: np.lexsort((x,)), "lexsort_u32", min_n=LEXSORT_MIN_N),
     # The issue's example: rows ordered by a key of ten values, ties by a float.
     Timed("lexsort", "np.lexsort((x, y))", "float64, then int64 of ten values", _lexsort_keys,
           lambda x, y: np.lexsort((x, y)), "lexsort_i64", min_n=LEXSORT_MIN_N),
@@ -1492,7 +1557,6 @@ LEFT: tuple[Timed, ...] = (
     Timed("clip", "np.clip(x[::2], -0.5, 0.5)", "float64, strided", partial(_floats, np.float64), lambda x: np.clip(x[::2], LO, HI), None),
     Timed("clip", "np.clip(x, -0.5, None)", "float64", partial(_floats, np.float64), lambda x: np.clip(x, LO, None), None),
     Timed("round", "np.round(x, 2)", "float32", partial(_floats, np.float32), lambda x: np.round(x, DECIMALS), None),
-    Timed("median", "np.median(x)", "float32", partial(_floats, np.float32), np.median, None),
     Timed("nanmean", "np.nanmean(x)", "float32", partial(_floats, np.float32), np.nanmean, None),
     Timed("nanargmax", "np.nanargmax(x)", "float64, one NaN", _floats_with_nan, np.nanargmax, None,
           sizes=NANARGMAX_SIZES),
@@ -1523,7 +1587,7 @@ LEFT: tuple[Timed, ...] = (
           partial(_runs, nan=0.0), np.add.reduceat, None),
     Timed("histogram", "np.histogram(x, 50, (-3.0, 3.0), density=False)", "float64", partial(_floats, np.float64), lambda x: np.histogram(x, BINS, RANGE, density=False), None),
     Timed("bincount", "np.bincount(x)", "int32", partial(_ints, np.int32), np.bincount, None),
-    Timed("unique", "np.unique(x)", "int64, wide range", partial(_labels, UNIQUE_WIDE), np.unique, None),
+    Timed("unique", "np.unique(x)", "int64, wide 10 values", _wide_low_card_i64, np.unique, None),
     Timed("isin", "np.isin(x, nine_values)", "int64", _narrow_ints, lambda x: np.isin(x, ISIN_TEST + [3]), None),
     Timed("searchsorted", "np.searchsorted(a, v)", "int64 array, int32 needles", _int_search_int32_needles, np.searchsorted, None),
     Timed("interp", "np.interp(x, xp, fp, left=0.0)", "float64", partial(_interp, None), lambda x, xp, fp: np.interp(x, xp, fp, left=0.0), None),
@@ -1551,7 +1615,6 @@ LEFT: tuple[Timed, ...] = (
           np.argsort, None),
     Timed("argsort", "np.argsort(x, kind='stable')", "float64, nearly sorted",
           _nearly_sorted_floats, _stable_argsort, None),
-    Timed("argsort", "np.argsort(x, kind='stable')", "float32", partial(_floats, np.float32), _stable_argsort, None),
     Timed("sort", "np.sort(x, kind='stable')", "float64, nearly sorted", _nearly_sorted_floats, _stable_sort, None),
     Timed("sort", "np.sort(x)", "float64, the default kind", partial(_floats, np.float64), np.sort, None),
     Timed("ufunc", "a + b", "float64, strided", _strided_pair, np.add, None),

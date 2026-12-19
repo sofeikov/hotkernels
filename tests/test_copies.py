@@ -26,7 +26,7 @@ READ_FILES = (copies.HOOKS_PY, copies.ROUTER_JS, copies.DESIGN_MD, copies.START_
 BROKEN = {
     # The drift issue 275 found: a statement offering fewer types than the binding takes.
     "router.js drops a type": (
-        copies.ROUTER_JS, 'T("int16", kernel("bincount_i16"),', 'T("int16", null,', "no int16 kernel for it"),
+        copies.ROUTER_JS, 'T("int32", builtin("bincount_weights_i32"),', 'T("int32", null,', "no int32 kernel for it"),
     "router.js limit": (copies.ROUTER_JS, "const LANE_MAX_N = 16384;", "const LANE_MAX_N = 8192;",
                         "LANE_MAX_N is 8192 and LANE_MAX_ELEMENTS in the binding is 16384"),
     "router.js unknown kernel": (copies.ROUTER_JS, 'kernel("histogram_f64")', 'kernel("histogram_f32")',
@@ -34,12 +34,12 @@ BROKEN = {
     "router.js new constant": (copies.ROUTER_JS, "const LANE_MAX_N = 16384;",
                                "const LANE_MAX_N = 16384;\nconst NEW_MAX_N = 7;", "NEW_MAX_N is no limit"),
     "start.md element types": (
-        copies.START_MD, "| `np.bincount(x)`, `np.bincount(x, minlength=m)` | uint8, int16, int64 |",
-        "| `np.bincount(x)`, `np.bincount(x, minlength=m)` | uint8, int64 |", "bincount_i16 takes np.bincount on int16"),
+        copies.START_MD, "| `np.bincount(x)`, `np.bincount(x, minlength=m)`, `np.bincount(x, weights=w, minlength=m)` | uint8, int16, int64 (and int32 with float64 weights) |",
+        "| `np.bincount(x)`, `np.bincount(x, minlength=m)`, `np.bincount(x, weights=w, minlength=m)` | uint8, int64 (and int32 with float64 weights) |", "bincount_i16 takes np.bincount on int16"),
     "start.md limit": (copies.START_MD, "| float32, float64; int64 on arrays of up to 4,096 elements |",
                        "| float32, float64; int64 on arrays of up to 2,048 elements |",
                        "CLIP_I64_MAX_N is 4,096 in the binding, and the row for 'np.clip(' does not say 4,096"),
-    "design count": (copies.DESIGN_MD, "| `bincount` | 3 |", "| `bincount` | 2 |",
+    "design count": (copies.DESIGN_MD, "| `bincount` | 3, plus four loops of the binding's own,", "| `bincount` | 2, plus four loops of the binding's own,",
                      "counts 2 kernels, and KERNELS has 3"),
     "design unknown kernel": (copies.DESIGN_MD, "counted as `take_32` and", "counted as `take_16` and",
                               "`take_16` is no kernel"),

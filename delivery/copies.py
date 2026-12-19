@@ -244,6 +244,12 @@ LIMITS: tuple[Limit, ...] = (
                   Quote(PACKAGE_README))),
     Limit("BINCOUNT_FREE_BINS", mirrors=(Mirror(CASES_PY, "BINCOUNT_FREE_BINS"),),
           quotes=(Quote(START_MD, "np.bincount("),)),
+    Limit("UNIQUE_RADIX_MIN_N", mirrors=(Mirror(ROUTER_JS, "UNIQUE_RADIX_MIN_N"), Mirror(CASES_PY, "UNIQUE_RADIX_MIN_N"),
+                                         Mirror(TIMING_PY, "UNIQUE_RADIX_MIN_N")),
+          quotes=(Quote(START_MD, "np.unique("), Quote(DESIGN_MD, "`unique`"))),
+    Limit("UNIQUE_RADIX_SAMPLE", mirrors=(Mirror(ROUTER_JS, "UNIQUE_RADIX_SAMPLE"), Mirror(CASES_PY, "UNIQUE_RADIX_SAMPLE"))),
+    Limit("UNIQUE_RADIX_MIN_DISTINCT", mirrors=(Mirror(ROUTER_JS, "UNIQUE_RADIX_MIN_DISTINCT"),
+                                                Mirror(CASES_PY, "UNIQUE_RADIX_MIN_DISTINCT"))),
     # The sorts' bounds differ by architecture: 128 on ARM64, measured on a
     # pool of arrays (docs/pool-timing-design.md), 256 on x86-64. cases.py and
     # timing.py import them from hooks.py, which is checked as each machine.

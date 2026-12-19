@@ -1400,6 +1400,10 @@ MEDIAN_IMAGE_SIZES = (1_048_576, 1_048_575)
 MEDIAN_LARGE_COLUMNS = 8
 # The smallest positive subnormal, normal and largest float64.
 _DBL_TRUE_MIN, _DBL_MIN, _DBL_MAX = 5e-324, 2.2250738585072014e-308, 1.7976931348623157e308
+# The smallest positive subnormal, normal and largest float32.
+_FLT_TRUE_MIN = float(np.finfo(np.float32).smallest_subnormal)
+_FLT_MIN = float(np.finfo(np.float32).tiny)
+_FLT_MAX = float(np.finfo(np.float32).max)
 # Share of the elements set to a special value by the large makers that mix
 # one in, and of those that mix two.
 MEDIAN_SPECIAL_SHARE = 0.1
@@ -1421,8 +1425,10 @@ MEDIAN_SUBNORMAL_SCALE = 1e-310
 MEDIAN_ORDERED_ZEROS_SHARE = 8
 # The bits of +inf: every magnitude below it is a finite number.
 F64_INF_BITS = 0x7FF0000000000000
-# Element types beside float64 that the loop must leave to NumPy.
-MEDIAN_NEIGHBOURS = ("f32", "i64", "i32")
+# Element types beside float64 and float32 that np.median must leave to NumPy.
+MEDIAN_NEIGHBOURS = ("i64", "i32")
+# Element types beside float64 that bn.nanmedian must leave to bottleneck.
+NANMEDIAN_NEIGHBOURS = ("f32", "i64", "i32")
 # Small arrays that probe each guard and the cases on either side of it, as
 # (label, values, whether the loop takes it). A zero median goes to NumPy
 # when a negative zero is present, wherever it is; sums that overflow or
@@ -1460,28 +1466,31 @@ MEDIAN_GUARDS = (
 
 
 def _median_expect(x: np.ndarray) -> str | None:
-    """Say whether the binding's loop takes np.median on a plain contiguous float64 array.
+    """Say whether the binding's loop takes np.median on a plain contiguous float64 or float32 array.
 
     Args:
         x: The array, as the call receives it.
 
     Returns:
-        "median_f64" when the array has 1 to MEDIAN_F64_MAX_N elements, no
-        NaN, a mean of its middle elements that raises no floating-point
-        error, and no negative zero when the median is a zero; else None.
+        "median_f64" or "median_f32" when the array has 1 to MEDIAN_F64_MAX_N
+        elements, no NaN, a mean of its middle elements that raises no
+        floating-point error, and no negative zero when the median is a zero;
+        else None.
     """
     n = x.size
     if not 1 <= n <= MEDIAN_F64_MAX_N or np.isnan(x).any():
         return None
+    is_f32 = x.dtype == np.float32
+    two = np.float32(2) if is_f32 else np.float64(2)
     middle = np.sort(x.ravel())[(n - 1) // 2:n // 2 + 1]
     try:
         with np.errstate(all="raise"):
-            median = middle[0] if n % 2 else (middle[0] + middle[1]) / np.float64(2)
+            median = middle[0] if n % 2 else (middle[0] + middle[1]) / two
     except FloatingPointError:
         return None
     if median == 0 and np.signbit(x[x == 0]).any():
         return None
-    return "median_f64"
+    return "median_f32" if is_f32 else "median_f64"
 
 
 def _median_errstate(setting: str, x):
@@ -1890,9 +1899,43 @@ def median_cases() -> Iterator[Case]:
         for setting in ("raise", "warn", "ignore"):
             yield Case("median", f"np.errstate(all={setting!r}) np.median(x) f64 {label}", make,
                        partial(_median_errstate, setting), expect)
+    f32_guards = (
+        ("one -0.0", (-0.0,), False),
+        ("one 0.0", (0.0,), True),
+        ("-0.0 and 0.0", (-0.0, 0.0), False),
+        ("-1 and 1", (-1.0, 1.0), True),
+        ("-1, -0.0, 0.0, 1", (-1.0, -0.0, 0.0, 1.0), False),
+        ("the largest two", (_FLT_MAX, _FLT_MAX), False),
+        ("the largest and its negative", (_FLT_MAX, -_FLT_MAX), True),
+        ("the largest three", (_FLT_MAX, _FLT_MAX, _FLT_MAX), True),
+        ("inf and -inf", (np.inf, -np.inf), False),
+        ("inf and 1", (np.inf, 1.0), True),
+        ("the smallest subnormal and 0", (_FLT_TRUE_MIN, 0.0), False),
+        ("the smallest normal and 0", (_FLT_MIN, 0.0), True),
+        ("the smallest normal and subnormal", (_FLT_MIN, _FLT_TRUE_MIN), False),
+        ("a NaN", (1.0, np.nan, 2.0), False),
+    )
+    for label, numbers, taken in f32_guards:
+        x = np.array(numbers, np.float32)
+        expect = "median_f32" if taken else None
+        make = partial(_made, x.copy)
+        yield Case("median", f"np.median(x) f32 {label}", make, np.median, expect)
+        for setting in ("raise", "warn", "ignore"):
+            yield Case("median", f"np.errstate(all={setting!r}) np.median(x) f32 {label}", make,
+                       partial(_median_errstate, setting), expect)
+    for n, _, label, maker in value_arrays("f32", MEDIAN_SIZES):
+        yield Case("median", f"np.median(x) f32 {label}", partial(_made, maker), np.median, _median_expect(maker()))
+    for n in MEDIAN_LARGE_SIZES:
+        make = lambda n=n: np.random.default_rng(SEED).standard_normal(n).astype(np.float32)
+        yield Case("median", f"np.median(x) f32 n={n} x=normal", partial(_made, make), np.median, _median_expect(make()))
+        make_ord = lambda n=n: np.sort(np.random.default_rng(SEED).standard_normal(n).astype(np.float32))
+        yield Case("median", f"np.median(x) f32 n={n} x=ascending", partial(_made, make_ord), np.median,
+                   _median_expect(make_ord()))
     for n in (1, 2, 16, MEDIAN_F64_SORT_MAX_N, MEDIAN_F64_SORT_MAX_N + 1, *MEDIAN_LARGE_SIZES):
         yield Case("median", f"np.median(x) f64 n={n} x=signalling and negative NaNs",
                    partial(_made, partial(unusual_nans, "f64", n)), np.median, None)
+        yield Case("median", f"np.median(x) f32 n={n} x=signalling and negative NaNs",
+                   partial(_made, partial(unusual_nans, "f32", n)), np.median, None)
     spellings = (
         Spelling("np.median(x)", np.median),
         Spelling("np.median(a=x)", lambda x: np.median(a=x), NEVER),
@@ -1912,8 +1955,8 @@ def median_cases() -> Iterator[Case]:
         Spelling("np.nanmedian(x)", np.nanmedian, NEVER),
         Spelling("np.percentile(x, 50)", lambda x: np.percentile(x, 50), NEVER),
     )
-    for dtype in ("f64", *MEDIAN_NEIGHBOURS):
-        kernel = "median_f64" if dtype == "f64" else None
+    for dtype in ("f64", "f32", *MEDIAN_NEIGHBOURS):
+        kernel = "median_f64" if dtype == "f64" else "median_f32" if dtype == "f32" else None
         for n, spelling in itertools.product(MEDIAN_LAYOUT_SIZES, spellings):
             for variant in variants_for(dtype, n):
                 expect = expectation(kernel, spelling, variant, n)
@@ -2284,33 +2327,85 @@ QUANTILE_CURVE_STEP = 0.001
 QUANTILE_PANDAS_N = 20000
 
 
-def _quantile_q_values(q: object, percent: bool) -> tuple[list[float], bool] | None:
+# Largest integer represented exactly in float32 (HK_EXACT_FLOAT32_INT_LIMIT).
+_EXACT_FLOAT32_INT_LIMIT = 1 << 24
+# Smallest float64 magnitude that overflows float32 when cast.
+_FLOAT32_OVERFLOW = 3.4028235677973366e38
+
+
+# NumPy 2.3 casts scalar float/np.float64 q in np.quantile and weak scalar q
+# in np.percentile to float32 for float32 inputs; NumPy 2.4+ uses weak-scalar
+# promotion instead. Mirror prepare_quantile / prepare_percentile.
+_QUANTILE_F32_CASTS_SCALAR_Q = np.quantile(np.array([1.0, 2.0], np.float32), np.float64(0.3)).dtype == np.float32
+_PERCENTILE_F32_CASTS_WEAK_Q = (
+    np.percentile(np.arange(49, dtype=np.float32), 30.0)
+    == np.float32(np.float32(48.0) * (np.float32(30.0) / np.float32(100.0)))
+)
+
+
+def _quantile_q_values(q: object, percent: bool, input_f32: bool = False) -> tuple[list[float], bool, bool, bool] | None:
     """Read q as the binding reads it (quantile_read in hook_function.c).
 
     Args:
         q: The quantiles as the call gives them.
         percent: True for np.percentile, whose q is in hundredths.
+        input_f32: True when the data array is float32.
 
     Returns:
-        The quantiles, divided by 100 for np.percentile, and whether
-        np.quantile was given whole numbers only; None when the binding
-        leaves the call to NumPy for its q.
+        (values, whole, weak_q, q_is_f32), or None when the binding leaves
+        the call to NumPy for its q.
     """
     whole_max = 100 if percent else 1
     array = type(q) is np.ndarray
+    weak_q = False
+    q_is_f32 = False
     if type(q) in (list, tuple):
         items = list(q)
     elif array:
-        if (q.dtype != np.float64 or not q.dtype.isnative or q.ndim > 1 or not q.flags.c_contiguous):
+        if q.ndim > 1 or not q.flags.c_contiguous or not q.dtype.isnative:
             return None
-        items = [float(v) for v in q.ravel()]
+        if input_f32 and q.dtype == np.float32:
+            q_is_f32 = True
+            items = [np.float32(v) for v in q.ravel()]
+        elif q.dtype == np.float64:
+            items = [float(v) for v in q.ravel()]
+        else:
+            return None
+    elif input_f32 and type(q) is np.float32:
+        q_is_f32 = True
+        items = [q]
+    elif input_f32 and not percent and _QUANTILE_F32_CASTS_SCALAR_Q and type(q) in (float, np.float64):
+        d = float(q)
+        if d != 0.0 and (abs(d) < _FLT_MIN or abs(d) >= _FLOAT32_OVERFLOW):
+            return None
+        q_is_f32 = True
+        items = [np.float32(d)]
+    elif input_f32 and percent and _PERCENTILE_F32_CASTS_WEAK_Q and type(q) in (float, int):
+        if type(q) is int and not 0 <= q <= whole_max:
+            return None
+        d = float(q)
+        if d != 0.0 and (abs(d) < _FLT_MIN or abs(d) >= _FLOAT32_OVERFLOW):
+            return None
+        q_is_f32 = True
+        items = [np.float32(d)]
     else:
         items = [q]
+        weak_q = type(q) in (float, int)
     if not 1 <= len(items) <= QUANTILE_MAX_COUNT:
         return None
     numbers = []
-    all_whole = not array
+    all_whole = not array and not q_is_f32
     for item in items:
+        if q_is_f32:
+            given_f32 = np.float32(item)
+            with np.errstate(all="ignore"):
+                val_f32 = np.float32(given_f32 / np.float32(100.0)) if percent else given_f32
+            if np.isnan(val_f32) or not np.float32(0.0) <= val_f32 <= np.float32(1.0):
+                return None
+            if given_f32 != 0.0 and (abs(float(val_f32)) <= _FLT_MIN if percent else abs(float(val_f32)) < _FLT_MIN):
+                return None
+            numbers.append(float(val_f32))
+            continue
         if type(item) in (float, np.float64):
             given, whole = float(item), False
         elif type(item) is int and 0 <= item <= whole_max:
@@ -2325,11 +2420,16 @@ def _quantile_q_values(q: object, percent: bool) -> tuple[list[float], bool] | N
         if given != 0.0 and (abs(value) <= _DBL_MIN if percent else abs(value) < _DBL_MIN):
             return None
         numbers.append(value)
-    return numbers, all_whole and not percent
+    return numbers, all_whole and not percent, weak_q, q_is_f32
 
 
 def _add_raises(a: np.float64, b: np.float64, result: np.float64) -> bool:
     """Mirror quantile_add_raises: a NaN, or an infinity from two finite numbers."""
+    return bool(np.isnan(result) or (np.isinf(result) and np.isfinite(a) and np.isfinite(b)))
+
+
+def _add_raises_f32(a: np.float32, b: np.float32, result: np.float32) -> bool:
+    """Mirror quantile_add_raises_f32: a NaN, or an infinity from two finite float32 numbers."""
     return bool(np.isnan(result) or (np.isinf(result) and np.isfinite(a) and np.isfinite(b)))
 
 
@@ -2340,6 +2440,15 @@ def _multiply_raises(a: np.float64, b: np.float64, result: np.float64) -> bool:
     if np.isinf(result):
         return bool(np.isfinite(a) and np.isfinite(b))
     return bool(a != 0 and b != 0 and abs(result) <= _DBL_MIN)
+
+
+def _multiply_raises_f32(a: np.float32, b: np.float32, result: np.float32) -> bool:
+    """Mirror quantile_multiply_raises_f32: as _add_raises_f32, or a tiny product of two non-zero finite float32s."""
+    if np.isnan(result):
+        return True
+    if np.isinf(result):
+        return bool(np.isfinite(a) and np.isfinite(b))
+    return bool(a != 0 and b != 0 and abs(float(result)) <= _FLT_MIN)
 
 
 def _lerp_raises(a: np.float64, b: np.float64, t: np.float64) -> bool:
@@ -2368,14 +2477,63 @@ def _lerp_raises(a: np.float64, b: np.float64, t: np.float64) -> bool:
         return bool(t >= 0.5 and _add_raises(b, high, b - high))
 
 
+def _lerp_raises_f32(a: np.float32, b: np.float32, t: float, weak_q: bool, q_is_f32: bool) -> bool:
+    """Mirror quantile_lerp_f32, quantile_lerp_f32_weak, and quantile_lerp_f32_to_f64."""
+    with np.errstate(all="ignore"):
+        diff_f32 = np.float32(b - a)
+        if _add_raises_f32(b, a, diff_f32):
+            return True
+        if q_is_f32:
+            tf = np.float32(t)
+            low = np.float32(diff_f32 * tf)
+            if _multiply_raises_f32(diff_f32, tf, low) or _add_raises_f32(a, low, np.float32(a + low)):
+                return True
+            rest = np.float32(np.float32(1.0) - tf)
+            high = np.float32(diff_f32 * rest)
+            if _multiply_raises_f32(diff_f32, rest, high):
+                return True
+            return bool(tf >= np.float32(0.5) and _add_raises_f32(b, high, np.float32(b - high)))
+        if weak_q:
+            t_mag = abs(t)
+            if t != 0.0 and (t_mag < _FLT_MIN or t_mag >= _FLOAT32_OVERFLOW):
+                return True
+            tf = np.float32(t)
+            low = np.float32(diff_f32 * tf)
+            if _multiply_raises_f32(diff_f32, tf, low) or _add_raises_f32(a, low, np.float32(a + low)):
+                return True
+            rest_d = 1.0 - t
+            rest_mag = abs(rest_d)
+            if rest_d != 0.0 and (rest_mag < _FLT_MIN or rest_mag >= _FLOAT32_OVERFLOW):
+                return True
+            rest_f = np.float32(rest_d)
+            high = np.float32(diff_f32 * rest_f)
+            if _multiply_raises_f32(diff_f32, rest_f, high):
+                return True
+            return bool(t >= 0.5 and _add_raises_f32(b, high, np.float32(b - high)))
+        diff_d = np.float64(diff_f32)
+        ad, bd = np.float64(a), np.float64(b)
+        td = np.float64(t)
+        low = diff_d * td
+        if _multiply_raises(diff_d, td, low) or _add_raises(ad, low, ad + low):
+            return True
+        rest = np.float64(1.0) - td
+        high = diff_d * rest
+        if _multiply_raises(diff_d, rest, high):
+            return True
+        return bool(td >= 0.5 and _add_raises(bd, high, bd - high))
+
+
 def _has_both_zeros(x: np.ndarray) -> bool:
-    """Say whether a float64 array holds a zero of each sign."""
+    """Say whether a float64 or float32 array holds a zero of each sign."""
+    if x.dtype == np.float32:
+        bits = np.ascontiguousarray(x).view(np.uint32)
+        return bool((bits == 0).any() and (bits == np.uint32(1 << 31)).any())
     bits = np.ascontiguousarray(x).view(np.uint64)
     return bool((bits == 0).any() and (bits == np.uint64(1 << 63)).any())
 
 
 def _quantile_expect(x: np.ndarray, q: object, percent: bool) -> str | None:
-    """Say whether the binding takes np.quantile or np.percentile of a plain float64 array.
+    """Say whether the binding takes np.quantile or np.percentile of a plain float64 or float32 array.
 
     Args:
         x: The array, exactly an ndarray, C-contiguous, as the call receives it.
@@ -2383,17 +2541,17 @@ def _quantile_expect(x: np.ndarray, q: object, percent: bool) -> str | None:
         percent: True for np.percentile.
 
     Returns:
-        "quantile_f64" or "percentile_f64" when the array has 1 to
-        MEDIAN_F64_MAX_N elements and no NaN, q is one the binding reads, the
-        interpolation between the neighbours of every quantile raises nothing
-        NumPy reports, and no neighbour is a zero when the array holds zeros
-        of both signs; else None.
+        "quantile_f64", "percentile_f64", "quantile_f32", or "percentile_f32"
+        when the binding takes the call; else None.
     """
     n = x.size
-    read = _quantile_q_values(q, percent)
+    input_f32 = x.dtype == np.float32
+    read = _quantile_q_values(q, percent, input_f32=input_f32)
     if not 1 <= n <= MEDIAN_F64_MAX_N or read is None or np.isnan(x).any():
         return None
-    numbers, whole = read
+    numbers, whole, weak_q, q_is_f32 = read
+    if input_f32 and q_is_f32 and n - 1 > _EXACT_FLOAT32_INT_LIMIT:
+        return None
     ordered = np.sort(x.ravel())
     last = np.float64(n - 1)
     zero = False
@@ -2402,7 +2560,11 @@ def _quantile_expect(x: np.ndarray, q: object, percent: bool) -> str | None:
             if whole:
                 zero |= bool(ordered[0 if value == 0 else n - 1] == 0)
                 continue
-            virtual = last * np.float64(value)
+            if input_f32 and q_is_f32:
+                last_f = np.float32(n - 1)
+                virtual = np.float64(np.float32(last_f * np.float32(value)))
+            else:
+                virtual = last * np.float64(value)
             if virtual >= last:
                 low = high = n - 1
                 previous = np.float64(-1.0)
@@ -2412,11 +2574,15 @@ def _quantile_expect(x: np.ndarray, q: object, percent: bool) -> str | None:
                 previous = np.float64(low)
             a, b = ordered[low], ordered[high]
             zero |= bool(a == 0 or b == 0)
-            if _lerp_raises(a, b, virtual - previous):
+            if input_f32:
+                if _lerp_raises_f32(a, b, float(virtual - previous), weak_q, q_is_f32):
+                    return None
+            elif _lerp_raises(a, b, virtual - previous):
                 return None
     if zero and _has_both_zeros(x):
         return None
-    return "percentile_f64" if percent else "quantile_f64"
+    prefix = "percentile" if percent else "quantile"
+    return f"{prefix}_f32" if input_f32 else f"{prefix}_f64"
 
 
 def _quantile_call(percent: bool, q: object, x, **keywords):
@@ -2680,18 +2846,67 @@ def _quantile_spellings(percent: bool) -> tuple[Spelling, ...]:
 
 
 def _quantile_layout_cases(percent: bool) -> Iterator[Case]:
-    """Yield every spelling over every layout, for float64 and the element types beside it."""
+    """Yield every spelling over every layout, for float64, float32, and the element types beside them."""
     name = "percentile" if percent else "quantile"
-    kernel = f"{name}_f64"
     q = np.linspace(0, 100 if percent else 1, 11)
-    for dtype in ("f64", *MEDIAN_NEIGHBOURS):
+    for dtype in ("f64", "f32", *MEDIAN_NEIGHBOURS):
+        kernel = f"{name}_f64" if dtype == "f64" else f"{name}_f32" if dtype == "f32" else None
         for n, spelling in itertools.product((0, *LAYOUT_SIZES), _quantile_spellings(percent)):
             for variant in variants_for(dtype, n):
-                expect = expectation(kernel if dtype == "f64" else None, spelling, variant, n)
-                if expect == kernel:
+                expect = expectation(kernel, spelling, variant, n)
+                if expect == kernel and kernel is not None:
                     expect = _quantile_expect(_built(dtype, n, variant)[0], q, percent)
                 yield Case(name, f"{spelling.text} {dtype} n={n} layout={variant.name}",
                            partial(_built, dtype, n, variant), spelling.call, expect)
+
+
+def _quantile_f32_cases(percent: bool) -> Iterator[Case]:
+    """Yield float32-specific quantile/percentile cases covering weak_q, float64 q, and float32 q."""
+    name = "percentile" if percent else "quantile"
+    scale = 100 if percent else 1
+    f32_qs = (
+        ("weak float", 0.3 * scale),
+        ("weak int", scale),
+        ("np.float64", np.float64(0.3 * scale)),
+        ("float64 array", np.linspace(0, scale, 11)),
+        ("list of floats", [0.1 * scale, 0.5 * scale, 0.9 * scale]),
+        ("list of ints", [0, scale]),
+        ("np.float32", np.float32(0.3 * scale)),
+        ("0d float32 array", np.array(0.3 * scale, np.float32)),
+        ("1d float32 array", np.linspace(0, scale, 11, dtype=np.float32)),
+    )
+    for n in (1, 2, 16, 49, 1000, MEDIAN_LARGE_SIZES[0]):
+        maker = lambda n=n: np.random.default_rng(SEED).standard_normal(n).astype(np.float32)
+        x = maker()
+        for qlabel, q in f32_qs:
+            yield Case(name, f"np.{name}(x, {qlabel}) f32 n={n}", partial(_made, maker),
+                       partial(_quantile_call, percent, q), _quantile_expect(x, q, percent))
+    f32_guards = (
+        ("diff overflows float32 with weak q", (-_FLT_MAX, _FLT_MAX), 0.5 * scale),
+        ("diff overflows float32 with float64 q", (-_FLT_MAX, _FLT_MAX), np.float64(0.5 * scale)),
+        ("diff overflows float32 with float32 q", (-_FLT_MAX, _FLT_MAX), np.float32(0.5 * scale)),
+        ("-0.0 and 0.0", (-0.0, 0.0), 0.5 * scale),
+        ("-0.0 and 1.0 at 0.0", (-0.0, 1.0), 0.0),
+        ("0 and FLT_TRUE_MIN", (0.0, _FLT_TRUE_MIN), np.float32(0.5 * scale)),
+        ("0 and FLT_MIN", (0.0, _FLT_MIN), np.float32(0.5 * scale)),
+        ("0 and 4*FLT_MIN", (0.0, 4 * _FLT_MIN), np.float32(0.5 * scale)),
+        ("inf and 1", (1.0, np.inf), 0.5 * scale),
+        ("a NaN", (1.0, np.nan, 2.0), 0.5 * scale),
+        ("q float32 subnormal", (1.0, 2.0, 3.0), np.float32(_FLT_TRUE_MIN * scale)),
+        ("q float32 out of range", (1.0, 2.0, 3.0), np.float32(1.5 * scale)),
+    )
+    for label, nums, q in f32_guards:
+        x = np.array(nums, np.float32)
+        make = partial(_made, x.copy)
+        expect = _quantile_expect(x, q, percent)
+        yield Case(name, f"np.{name}(x, q) f32 {label}", make, partial(_quantile_call, percent, q), expect)
+        yield Case(name, f"np.errstate(all='raise') np.{name}(x, q) f32 {label}", make,
+                   partial(_quantile_errstate, "raise", percent, q), expect)
+    for n, _, label, maker in value_arrays("f32", QUANTILE_SIZES):
+        x = maker()
+        for qlabel, q in (("0.5", 0.5 * scale), ("np.float32(0.25)", np.float32(0.25 * scale))):
+            yield Case(name, f"np.{name}(x, {qlabel}) f32 {label}", partial(_made, maker),
+                       partial(_quantile_call, percent, q), _quantile_expect(x, q, percent))
 
 
 def _pandas_shaped(shape: tuple[int, ...]) -> np.ndarray:
@@ -2747,6 +2962,7 @@ def quantile_cases(percent: bool = False) -> Iterator[Case]:
     yield from _quantile_guard_cases(percent)
     yield from _quantile_form_cases(percent)
     yield from _quantile_layout_cases(percent)
+    yield from _quantile_f32_cases(percent)
     yield from _quantile_axis_cases(percent)
 
 
@@ -2883,7 +3099,7 @@ def nanmedian_cases() -> Iterator[Case]:
         make = partial(unusual_nans, "f64", n)
         yield Case(operation, f"bn.nanmedian(x) f64 n={n} x=signalling and negative NaNs", partial(_made, make),
                    _nanmedian_call, _nanmedian_expect(make()))
-    for dtype in ("f64", *MEDIAN_NEIGHBOURS):
+    for dtype in ("f64", *NANMEDIAN_NEIGHBOURS):
         kernel = "nanmedian_f64" if dtype == "f64" else None
         for n, spelling in itertools.product((0, *LAYOUT_SIZES), _nanmedian_spellings()):
             for variant in variants_for(dtype, n):
@@ -5352,7 +5568,8 @@ def _bincount_spellings(sweep_extra: bool) -> tuple[Spelling, ...]:
                  sweep_values=sweep_extra),
         Spelling("np.bincount(x, weights=None)", lambda x: np.bincount(x, weights=None), any_shape=False,
                  sweep_values=sweep_extra),
-        Spelling("np.bincount(x, weights=w)", lambda x: np.bincount(x, weights=np.ones(np.shape(x))), NEVER),
+        Spelling("np.bincount(x, weights=f32)", lambda x: np.bincount(x, weights=np.ones(np.shape(x), np.float32)),
+                 NEVER),
         Spelling("np.bincount(x, minlength=-1)", lambda x: np.bincount(x, minlength=-1), NEVER),
         Spelling("np.bincount(x, minlength=None)", lambda x: np.bincount(x, minlength=None), NEVER),
         Spelling("np.bincount(x, minlength=5.0)", lambda x: np.bincount(x, minlength=5.0), NEVER),
@@ -5607,12 +5824,108 @@ def _variant_codes(maker: Callable[[], np.ndarray], variant: Variant) -> tuple:
     return (variant.build(maker()),)
 
 
+def _bincount_weighted_expect(dtype: str, x: np.ndarray, w: np.ndarray, minlength: int = 0) -> str | None:
+    """Return the weighted bincount loop expected for `x` and `w`, or None."""
+    if x.ndim != 1 or w.ndim != 1 or x.size == 0 or w.size != x.size:
+        return None
+    if w.dtype != np.float64 or not w.dtype.isnative or not w.flags.c_contiguous:
+        return None
+    if dtype not in ("i64", "i32", "i16", "u8"):
+        return None
+    if dtype != "u8" and int(x.min()) < 0:
+        return None
+    if dtype == "i64" and int(x.max()) == _INT64_MAX:
+        return None
+    bins = max(int(x.max()) + 1, minlength)
+    if bins > max(BINCOUNT_FREE_BINS, x.size):
+        return None
+    return f"bincount_weights_{dtype}"
+
+
+def _bincount_weighted_cases() -> Iterator[Case]:
+    """Yield weighted np.bincount cases for int64, int32, int16, and uint8 with float64 weights."""
+    rng = np.random.default_rng(SEED)
+    for dtype in ("i64", "i32", "i16", "u8"):
+        for n in (1, 16, 1000, 8192, 20000):
+            for span in (1, 10, 200):
+                x = _codes(dtype, n, span)
+                w = rng.standard_normal(n)
+                for minlength in (0, span + 10):
+                    def call_kw(arr, wt=w, ml=minlength):
+                        """Call np.bincount with keyword weights and minlength."""
+                        return np.bincount(arr, weights=wt, minlength=ml)
+                    expect = _bincount_weighted_expect(dtype, x, w, minlength)
+                    yield Case("bincount", f"np.bincount(x, weights=w, minlength={minlength}) {dtype} n={n} span={span}",
+                               lambda x=x: (x.copy(),), call_kw, expect)
+            # Positional weights argument.
+            x = _codes(dtype, n, 16)
+            w = rng.standard_normal(n)
+            yield Case("bincount", f"np.bincount(x, w) {dtype} n={n} positional",
+                       lambda x=x: (x.copy(),), lambda arr, wt=w: np.bincount(arr, wt),
+                       _bincount_weighted_expect(dtype, x, w))
+        # Exact left-to-right non-associative accumulation: 1e16 + 1.0 - 1e16 == 0.0.
+        x_na = np.array([0, 0, 0, 1, 1, 1], np.dtype(np_dtype(dtype)))
+        w_na = np.array([1e16, 1.0, -1e16, -0.0, 0.0, -0.0], np.float64)
+        yield Case("bincount", f"np.bincount(x, weights=w) {dtype} non-associative and signed zeros",
+                   lambda x=x_na: (x.copy(),), lambda arr, wt=w_na: np.bincount(arr, weights=wt),
+                   f"bincount_weights_{dtype}")
+        # Single -0.0 weight and NaN/inf weights without raising warnings.
+        x_sp = np.array([0, 1, 1, 2, 2, 3], np.dtype(np_dtype(dtype)))
+        w_sp = np.array([-0.0, np.inf, -np.inf, np.nan, 1.0, np.inf], np.float64)
+        yield Case("bincount", f"np.bincount(x, weights=w) {dtype} nan and inf weights",
+                   lambda x=x_sp: (x.copy(),), lambda arr, wt=w_sp: np.bincount(arr, weights=wt),
+                   f"bincount_weights_{dtype}")
+        # Odd-byte unaligned views of both x and weights.
+        xb = np.empty(16 * np.dtype(np_dtype(dtype)).itemsize + 1, np.uint8)
+        x_un = xb[1:].view(np_dtype(dtype))
+        x_un[:] = _codes(dtype, 16, 8)
+        wb = np.empty(16 * 8 + 1, np.uint8)
+        w_un = wb[1:].view(np.float64)
+        w_un[:] = rng.standard_normal(16)
+        yield Case("bincount", f"np.bincount(x, weights=w) {dtype} odd-byte unaligned",
+                   lambda x=x_un: (x,), lambda arr, wt=w_un: np.bincount(arr, weights=wt),
+                   f"bincount_weights_{dtype}")
+        # Declined cases: empty x (returns int64 zeros in NumPy), length mismatch,
+        # 2D weights, strided weights, int64 weights, subclass weights, bins too large.
+        yield Case("bincount", f"np.bincount(x, weights=w) {dtype} n=0",
+                   lambda d=dtype: (np.empty(0, np_dtype(d)),),
+                   lambda arr: np.bincount(arr, weights=np.empty(0, np.float64)), None)
+        if dtype != "u8":
+            x_neg = _with_negative(dtype, 16, 8)
+            yield Case("bincount", f"np.bincount(x, weights=w) {dtype} negative",
+                       lambda x=x_neg: (x.copy(),),
+                       lambda arr: np.bincount(arr, weights=np.ones(16, np.float64)), None)
+        yield Case("bincount", f"np.bincount(x, weights=w) {dtype} minlength > FREE_BINS",
+                   lambda d=dtype: (_codes(d, 16, 4),),
+                   lambda arr: np.bincount(arr, weights=np.ones(16, np.float64), minlength=BINCOUNT_FREE_BINS + 1), None)
+        yield Case("bincount", f"np.bincount(x, weights=w) {dtype} weight len mismatch",
+                   lambda d=dtype: (_codes(d, 16, 4),),
+                   lambda arr: np.bincount(arr, weights=np.ones(15, np.float64)), None)
+        yield Case("bincount", f"np.bincount(x, weights=w) {dtype} 2d weights",
+                   lambda d=dtype: (_codes(d, 16, 4),),
+                   lambda arr: np.bincount(arr, weights=np.ones((4, 4), np.float64)), None)
+        yield Case("bincount", f"np.bincount(x, weights=w) {dtype} strided weights",
+                   lambda d=dtype: (_codes(d, 16, 4),),
+                   lambda arr: np.bincount(arr, weights=np.ones(32, np.float64)[::2]), None)
+        yield Case("bincount", f"np.bincount(x, weights=w) {dtype} int64 weights",
+                   lambda d=dtype: (_codes(d, 16, 4),),
+                   lambda arr: np.bincount(arr, weights=np.ones(16, np.int64)), None)
+        yield Case("bincount", f"np.bincount(x, weights=w) {dtype} subclass weights",
+                   lambda d=dtype: (_codes(d, 16, 4),),
+                   lambda arr: np.bincount(arr, weights=np.ones(16, np.float64).view(_Subclass)), None)
+    for dtype in ("u16", "i8", "bool"):
+        yield Case("bincount", f"np.bincount(x, weights=w) {dtype} neighbour",
+                   lambda d=dtype: (np.zeros(16, np_dtype(d)),),
+                   lambda arr: np.bincount(arr, weights=np.ones(16, np.float64)), None)
+
+
 def bincount_cases() -> Iterator[Case]:
-    """Yield the cases of `bincount`: uint8, int16 and int64, and the element types that stay with NumPy.
+    """Yield the cases of `bincount`: uint8, int16 and int64, weighted variants, and neighbouring element types.
 
     uint8 is taken whatever its values. int16 and int64 are taken when no
     element is negative and the result is not far longer than the array; see
-    the binding's bincount_codes.
+    the binding's bincount_codes. Weighted np.bincount is taken for uint8,
+    int16, int32 and int64 with float64 weights.
     """
     spellings = _bincount_spellings(sweep_extra=True)
     yield from unary_cases("bincount", {"u8": "bincount_u8"}, (), spellings)
@@ -5624,6 +5937,7 @@ def bincount_cases() -> Iterator[Case]:
         yield from _bincount_range_cases(dtype)
         yield from _bincount_guard_cases(dtype)
     yield from _bincount_layout_cases()
+    yield from _bincount_weighted_cases()
 
 
 def _isin_x(spread: str, n: int, dtype: type = np.int64) -> np.ndarray:
@@ -9364,10 +9678,14 @@ def argext_rows_cases(name: str) -> Iterator[Case]:
 
 # ------------------------------------------------------------------ unique
 
-# The widest range of values np.unique's kernel is always given: the
+# The widest range of values np.unique's narrow kernel is always given: the
 # binding's UNIQUE_FREE_SPAN. Above it the range may be as wide as the array
 # is long.
 UNIQUE_FREE_SPAN = 256
+# Wide-range radix deduplication thresholds (UNIQUE_RADIX_* in hook_function.c).
+UNIQUE_RADIX_MIN_N = 256
+UNIQUE_RADIX_SAMPLE = 64
+UNIQUE_RADIX_MIN_DISTINCT = 16
 # Element counts of the sweep over ranges: either side of the free range, of
 # the size from which the lock is released, and of the kernel's chunk of 64.
 UNIQUE_SIZES = (1, 2, 16, 63, 64, 65, 255, 256, 257, 1000, 8191, 8192, 8193, 100003)
@@ -9406,8 +9724,8 @@ _UNIQUE_SWEEP: tuple[tuple[str, Callable, str], ...] = (
     ("np.unique(x, True, True, True)",
      partial(np.unique, return_index=True, return_inverse=True, return_counts=True), UNIQUE_INVERSE),
 )
-# Element types next to int64 that np.unique accepts and that have no kernel.
-_UNIQUE_NEIGHBOURS = ("i32", "u64", "u8", "i16", "bool", "f64")
+# Element types next to int64 and int32 that np.unique accepts and that have no kernel.
+_UNIQUE_NEIGHBOURS = ("u64", "u8", "i16", "bool", "f64")
 # Layouts that reach the kernel: plain arrays, and arrays the binding copies
 # in C order first, as NumPy's flatten() does. The others (another byte
 # order, a subclass, a memory map, a list, a 0-d array) are NumPy's; a
@@ -9416,7 +9734,7 @@ _UNIQUE_COPIED = frozenset({"strided", "reversed", "fortran_rows"})
 
 
 def _unique_takes(x: np.ndarray) -> bool:
-    """Say whether the binding takes `np.unique(x)` for an int64 array of a layout it serves.
+    """Say whether the binding takes `np.unique(x)` narrow kernel for an int64/int32 array.
 
     It is the binding's rule written again in NumPy: at least one element,
     and the largest minus the smallest less than the element count or
@@ -9426,11 +9744,59 @@ def _unique_takes(x: np.ndarray) -> bool:
         x: The array's values, of any shape.
 
     Returns:
-        True when the kernel must take the call.
+        True when the narrow kernel must take the call.
     """
     if x.size == 0:
         return False
     return int(x.max()) - int(x.min()) < max(x.size, UNIQUE_FREE_SPAN)
+
+
+def _unique_radix_taken(x: np.ndarray, want_index: bool, want_inverse: bool, want_counts: bool = False) -> bool:
+    """Mirror unique_radix routing in hook_function.c for wide-range int64/int32."""
+    n = x.size
+    if n < UNIQUE_RADIX_MIN_N or n >= (1 << 26):
+        return False
+    if want_index or want_inverse:
+        return True
+    if want_counts and not ON_ARM64:
+        return False
+    flat = np.ascontiguousarray(x).ravel()
+    step = n // UNIQUE_RADIX_SAMPLE
+    sample = flat[np.arange(UNIQUE_RADIX_SAMPLE) * step]
+    return int(np.unique(sample).size) >= UNIQUE_RADIX_MIN_DISTINCT
+
+
+def _unique_expect_for(dtype: str, x: np.ndarray, kernel: str) -> str | None:
+    """Return the exact unique kernel/loop name for `x` given its narrow kernel name `kernel`."""
+    if dtype not in ("i64", "i32") or x.size == 0:
+        return None
+    if _unique_takes(x):
+        return kernel if dtype == "i64" else kernel.replace("_i64", "_i32")
+    want_index = kernel == UNIQUE_COUNTS or kernel == UNIQUE_INVERSE
+    want_inverse = kernel == UNIQUE_INVERSE
+    want_counts = kernel == UNIQUE_COUNTS
+    # Note: UNIQUE_COUNTS is shared by return_counts=True and return_index=True in
+    # _UNIQUE_SWEEP; callers wanting exact wide-range routing for return_counts
+    # alone call _unique_expect_flags directly.
+    if _unique_radix_taken(x, want_index, want_inverse, want_counts):
+        return f"unique_radix_{dtype}"
+    return None
+
+
+def _unique_expect_flags(dtype: str, x: np.ndarray, want_index: bool, want_inverse: bool,
+                         want_counts: bool) -> str | None:
+    """Return the exact unique kernel or radix loop name for explicit return flags."""
+    if dtype not in ("i64", "i32") or x.size == 0:
+        return None
+    if _unique_takes(x):
+        if want_inverse:
+            return f"unique_inverse_{dtype}"
+        if want_index or want_counts:
+            return f"unique_counts_{dtype}"
+        return f"unique_{dtype}"
+    if _unique_radix_taken(x, want_index, want_inverse, want_counts):
+        return f"unique_radix_{dtype}"
+    return None
 
 
 def _unique_expect(dtype: str, variant: Variant, x: np.ndarray, kernel: str) -> str | None:
@@ -9445,14 +9811,15 @@ def _unique_expect(dtype: str, variant: Variant, x: np.ndarray, kernel: str) -> 
             flags.
 
     Returns:
-        `kernel`, None when NumPy must answer, or ANY for a masked array.
+        `kernel` (or its i32 / radix counterpart), None when NumPy must answer,
+        or ANY for a masked array.
     """
     if not variant.predictable:
         return ANY
-    if dtype != "i64" or not (variant.plain or variant.name in _UNIQUE_COPIED):
+    if dtype not in ("i64", "i32") or not (variant.plain or variant.name in _UNIQUE_COPIED):
         return None
     built = variant.build(x)
-    return kernel if _unique_takes(np.asarray(built)) else None
+    return _unique_expect_for(dtype, np.asarray(built), kernel)
 
 
 def _labels(n: int, width: int, start: int) -> np.ndarray:
@@ -9476,31 +9843,76 @@ def _unique_range_cases() -> Iterator[Case]:
     """Yield the calls of _UNIQUE_SWEEP on int64 values of each range width and start, at every size of UNIQUE_SIZES.
 
     Yields:
-        The cases, each taken when its range is narrow enough.
+        The cases, each taken when its range is narrow enough or wide radix applies.
     """
+    flags_of = {
+        "unique_i64": (False, False, False),
+        UNIQUE_COUNTS: (False, False, True),
+        UNIQUE_INVERSE: (True, True, True),
+    }
     for n, (width_name, width_of), (start_name, start_of), (text, call, kernel) in itertools.product(
             UNIQUE_SIZES, _UNIQUE_WIDTHS.items(), _UNIQUE_STARTS.items(), _UNIQUE_SWEEP):
         width = width_of(n)
         maker = partial(_labels, n, width, start_of(width))
+        wi, wv, wc = flags_of[kernel]
         yield Case("unique", f"{text} i64 n={n} width={width_name} from={start_name}", partial(_made, maker),
-                   call, kernel if _unique_takes(maker()) else None)
+                   call, _unique_expect_flags("i64", maker(), wi, wv, wc))
 
 
 def _unique_value_cases() -> Iterator[Case]:
     """Yield the calls of _UNIQUE_SWEEP on every value class of the judge, and of the kernel's spec, at every size.
 
     Yields:
-        The cases. Most of the judge's integer classes are spread over the
-        whole of int64 and are NumPy's after the scan.
+        The cases. Wide-range high-cardinality arrays route to unique_radix_*.
     """
-    for (_, _, label, maker), (text, call, kernel) in itertools.product(value_arrays("i64"), _UNIQUE_SWEEP):
-        yield Case("unique", f"{text} i64 {label}", partial(_made, maker), call,
-                   kernel if _unique_takes(maker()) else None)
-    own = spec("unique_i64").args[0].classes
-    for (cls, build), n, (text, call, kernel) in itertools.product(own.items(), VALUE_SIZES, _UNIQUE_SWEEP):
-        maker = partial(_spec_class, build, "i64", n)
-        yield Case("unique", f"{text} i64 n={n} x={cls}", partial(_made, maker), call,
-                   kernel if _unique_takes(maker()) else None)
+    flags_of = {
+        "unique_i64": (False, False, False),
+        UNIQUE_COUNTS: (False, False, True),
+        UNIQUE_INVERSE: (True, True, True),
+    }
+    for dtype in ("i64", "i32"):
+        for (_, _, label, maker), (text, call, kernel) in itertools.product(value_arrays(dtype), _UNIQUE_SWEEP):
+            wi, wv, wc = flags_of[kernel]
+            yield Case("unique", f"{text} {dtype} {label}", partial(_made, maker), call,
+                       _unique_expect_flags(dtype, maker(), wi, wv, wc))
+        own = spec(f"unique_{dtype}").args[0].classes
+        for (cls, build), n, (text, call, kernel) in itertools.product(own.items(), VALUE_SIZES, _UNIQUE_SWEEP):
+            maker = partial(_spec_class, build, dtype, n)
+            wi, wv, wc = flags_of[kernel]
+            yield Case("unique", f"{text} {dtype} n={n} x={cls}", partial(_made, maker), call,
+                       _unique_expect_flags(dtype, maker(), wi, wv, wc))
+
+
+def _unique_wide_cases() -> Iterator[Case]:
+    """Yield explicit wide-range int64 and int32 cases covering unique_radix_* routing boundaries."""
+    rng = np.random.default_rng(SEED)
+    flag_combos = (
+        ("np.unique(x)", np.unique, False, False, False),
+        ("np.unique(x, return_counts=True)", partial(np.unique, return_counts=True), False, False, True),
+        ("np.unique(x, return_index=True)", partial(np.unique, return_index=True), True, False, False),
+        ("np.unique(x, return_inverse=True)", partial(np.unique, return_inverse=True), False, True, False),
+        ("np.unique(x, True, True, True)",
+         partial(np.unique, return_index=True, return_inverse=True, return_counts=True), True, True, True),
+    )
+    for dtype in ("i64", "i32"):
+        info = np.iinfo(np_dtype(dtype))
+        for n in (UNIQUE_RADIX_MIN_N - 1, UNIQUE_RADIX_MIN_N, 1000, 10000):
+            # Wide high-cardinality: taken when n >= UNIQUE_RADIX_MIN_N.
+            hi = rng.integers(info.min, info.max, n, dtype=np_dtype(dtype), endpoint=True)
+            # Wide low-cardinality: 10 distinct values spread over >10^9 range.
+            step = (int(info.max) - int(info.min)) // 9
+            palette = np.array([int(info.min) + k * step for k in range(10)], dtype=np_dtype(dtype))
+            lo = palette[rng.integers(0, 10, n)]
+            lo[0], lo[-1] = info.min, info.max
+            for label, arr in (("wide high-card", hi), ("wide 10 vals", lo)):
+                for text, call, wi, wv, wc in flag_combos:
+                    yield Case("unique", f"{text} {dtype} n={n} {label}", lambda a=arr: (a.copy(),), call,
+                               _unique_expect_flags(dtype, arr, wi, wv, wc))
+        # Extreme pair: INT_MIN and INT_MAX repeated across 512 elements (low-card wide).
+        extremes = np.where((np.arange(512) & 1) == 0, info.min, info.max).astype(np_dtype(dtype))
+        for text, call, wi, wv, wc in flag_combos:
+            yield Case("unique", f"{text} {dtype} n=512 extremes", lambda a=extremes: (a.copy(),), call,
+                       _unique_expect_flags(dtype, extremes, wi, wv, wc))
 
 
 def _unique_spellings() -> tuple[tuple[Spelling, str | None], ...]:
@@ -9602,13 +10014,13 @@ def _ten_labels(dtype: str, n: int) -> np.ndarray:
 def unique_cases() -> Iterator[Case]:
     """Yield the cases of `np.unique`.
 
-    The function hook takes the call on an int64 ndarray of any layout with
-    at least one element and a narrow range, with each of return_index,
-    return_inverse and return_counts absent, True or False; see the
-    binding's try_unique. Everything else is NumPy's.
+    The function hook takes narrow-range int64/int32 arrays via unique*_i64 /
+    unique*_i32 and wide-range int64/int32 arrays via unique_radix_i64 /
+    unique_radix_i32; see the binding's try_unique. Everything else is NumPy's.
     """
     yield from _unique_value_cases()
     yield from _unique_range_cases()
+    yield from _unique_wide_cases()
     yield from _unique_layout_cases()
 # ---------------------------------------------------------------- inplace
 
@@ -12509,7 +12921,10 @@ ARGSORT_TIE_SAMPLE = 1024
 _ARM64_ARGSORT_SPREAD_MIN_N = 4096
 ARGSORT_SPREAD_SIZES = (_ARM64_ARGSORT_SPREAD_MIN_N - 1, _ARM64_ARGSORT_SPREAD_MIN_N, 100003)
 # Element type (spec name) -> the counter of the default kind's calls.
-ARGSORT_DEFAULT_KERNELS = {"f64": "argsort_default_f64", "i64": "argsort_default_i64", "u64": "argsort_default_u64"}
+ARGSORT_DEFAULT_KERNELS = {
+    "f64": "argsort_default_f64", "i64": "argsort_default_i64", "u64": "argsort_default_u64",
+    "f32": "argsort_default_f32", "i32": "argsort_default_i32", "u32": "argsort_default_u32",
+}
 # Whether the default kind is taken at all: on ARM64 only. On x86-64 every
 # such call is NumPy's, whose vector argsort is faster there
 # (argsort_default_taken in hook_method.c).
@@ -12520,9 +12935,12 @@ ARGSORT_DEFAULT_TAKEN = ON_ARM64
 ARGSORT_TIE_SIZES = (ARGSORT_DEFAULT_MIN_N, ARGSORT_TIE_SAMPLE, ARGSORT_TIE_SAMPLE + 1, 100003)
 ARGSORT_RUN_REMAINDER = 32
 # Element type (spec name) -> the kernel that sorts it.
-ARGSORT_KERNELS = {"f64": "argsort_f64", "i64": "argsort_i64", "u64": "argsort_u64"}
+ARGSORT_KERNELS = {
+    "f64": "argsort_f64", "i64": "argsort_i64", "u64": "argsort_u64",
+    "f32": "argsort_f32", "i32": "argsort_i32", "u32": "argsort_u32",
+}
 # Element types no argsort kernel sorts.
-ARGSORT_NEIGHBOURS = ("f32", "i32", "u8", "bool")
+ARGSORT_NEIGHBOURS = ("u8", "bool")
 # Sizes of the cases built to sit either side of the order tests: just above
 # the smallest array taken, an ordinary one, and one sorted with the
 # interpreter lock released.
@@ -12556,7 +12974,11 @@ def _stable(x):
 def _argsort_sorted(dtype: str, n: int) -> np.ndarray:
     """Build `n` distinct elements of `dtype` in ascending order."""
     steps = np.arange(n) * ARGSORT_VALUE_STEP
-    return steps.astype(np.uint64) if dtype == "u64" else (steps - n).astype(np_dtype(dtype))
+    if dtype == "u64":
+        return steps.astype(np.uint64)
+    if dtype == "u32":
+        return steps.astype(np.uint32)
+    return (steps - n).astype(np_dtype(dtype))
 
 
 def _argsort_with_falls(dtype: str, n: int, falls: int) -> tuple:
@@ -12811,13 +13233,15 @@ def _argsort_unique(dtype: str, n: int) -> np.ndarray:
     rng = np.random.default_rng(SEED)
     if dtype == "f64":
         x = rng.standard_normal(n)
+    elif dtype == "f32":
+        x = rng.standard_normal(n).astype(np.float32)
     else:
         info = np.iinfo(np_dtype(dtype))
         x = rng.integers(info.min, info.max, n, dtype=np_dtype(dtype), endpoint=True)
-    # Random draws over 64 bits repeat with a chance of about n² / 2^65; drop any.
+    # Random draws may repeat by birthday paradox (especially in 32 bits); drop any.
     x = np.unique(x)
     while x.size < n:
-        x = np.unique(np.concatenate([x, x[: n - x.size] + 1]))
+        x = np.unique(np.concatenate([x, x[: n - x.size] + np.dtype(np_dtype(dtype)).type(1)]))
     return rng.permutation(x[:n])
 
 
@@ -12890,8 +13314,11 @@ _ARGSORT_SPECIALS = {
     "inf and a NaN": ((np.inf, _ARGSORT_NAN), False, True),
 }
 # Integers whose bits are all ones, the largest key the test before the sort
-# holds apart from the others: -1 for int64, the largest uint64.
-_ARGSORT_ALL_ONES = {"i64": -1, "u64": np.iinfo(np.uint64).max}
+# holds apart from the others: -1 for signed ints, max for unsigned ints.
+_ARGSORT_ALL_ONES = {
+    "i64": -1, "u64": np.iinfo(np.uint64).max,
+    "i32": -1, "u32": np.iinfo(np.uint32).max,
+}
 
 
 def _argsort_all_ones(dtype: str, n: int, count: int) -> tuple:
@@ -12952,6 +13379,27 @@ def argsort_default_cases() -> Iterator[Case]:
                 for label, (specials, tie_largest, distinct) in _ARGSORT_SPECIALS.items():
                     yield Case("argsort", f"x.argsort() f64 n={n} {label}",
                                partial(_argsort_with_specials, n, specials, tie_largest), _default,
+                               taken if distinct else None)
+            elif dtype == "f32":
+                # Float32 specials: signed zeros, NaNs, infinities.
+                f32_nan = np.uint32(0x7FC00000)
+                f32_other_nan = np.uint32(0xFFC00123)
+                for label, vals, distinct in (
+                    ("one NaN", (f32_nan,), True),
+                    ("two NaNs of other bits", (f32_nan, f32_other_nan), False),
+                    ("-0.0 alone", (-0.0,), True),
+                    ("0.0 and -0.0", (0.0, -0.0), False),
+                    ("inf and -inf", (np.inf, -np.inf), True),
+                    ("inf twice", (np.inf, np.inf), False),
+                ):
+                    def make_f32_sp(n=n, vals=vals):
+                        """Build distinct float32 with special values placed randomly."""
+                        arr = _argsort_unique("f32", n)
+                        places = np.random.default_rng(SEED + 1).choice(n, size=len(vals), replace=False)
+                        for p, v in zip(places, vals):
+                            arr[p] = v.view(np.float32) if isinstance(v, np.uint32) else np.float32(v)
+                        return (arr,)
+                    yield Case("argsort", f"x.argsort() f32 n={n} {label}", make_f32_sp, _default,
                                taken if distinct else None)
             else:
                 for count in (1, 2):
@@ -13217,6 +13665,12 @@ def argsort_cases() -> Iterator[Case]:
             elements = int(size.removeprefix("n="))
             yield replace(case, expect=ARGSORT_KERNELS[dtype] if elements >= ARGSORT_MIN_N else None) if takes else case
         else:
+            if case.label.endswith(" x=desc") and case.expect in ARGSORT_KERNELS.values():
+                (arr,) = case.make()
+                rises = int(np.sum(arr[1:] >= arr[:-1]))
+                if 1 <= rises <= ARGSORT_FALL_LIMIT:
+                    yield replace(case, expect=None)
+                    continue
             yield case
     yield from unusual_nan_cases("argsort", {"f64": "argsort_f64"}, "x.argsort(kind='stable')", _stable,
                                  min_n=ARGSORT_MIN_N)
@@ -13643,7 +14097,10 @@ def sort_rows_cases(operation: str) -> Iterator[Case]:
 # Element type (spec name) -> the name the binding counts a stable sort of a
 # one-dimensional array's values under: the argsort kernel of the type,
 # counted apart (sort_stable.c).
-SORT_STABLE_KERNELS = {"f64": "sort_stable_f64", "i64": "sort_stable_i64", "u64": "sort_stable_u64"}
+SORT_STABLE_KERNELS = {
+    "f64": "sort_stable_f64", "i64": "sort_stable_i64", "u64": "sort_stable_u64",
+    "f32": "sort_stable_f32", "i32": "sort_stable_i32", "u32": "sort_stable_u32",
+}
 # The element count from which the kernels take it, HK_SORT_STABLE_MIN_N in
 # binding.h, differs by architecture: SORT_STABLE_MIN_N from hotkernels.hooks.
 # NaNs of four bit patterns: NumPy's, and the three of the short-row sorts.
@@ -13747,6 +14204,12 @@ def _sort_stable_sweep() -> Iterator[Case]:
     for case in unary_cases("sort", SORT_STABLE_KERNELS, ARGSORT_NEIGHBOURS, spellings, empty_takes=False):
         layout = case.label.rsplit(" ", 1)[-1]
         if not layout.startswith("layout="):
+            if case.label.endswith(" x=desc") and case.expect in SORT_STABLE_KERNELS.values():
+                (arr,) = case.make()
+                rises = int(np.sum(arr[1:] >= arr[:-1]))
+                if 1 <= rises <= ARGSORT_FALL_LIMIT:
+                    yield replace(case, expect=None)
+                    continue
             yield case
             continue
         text, dtype, size, _layout = case.label.rsplit(" ", 3)
@@ -13768,6 +14231,12 @@ def _sort_stable_sweep() -> Iterator[Case]:
             # A masked array's own sort argsorts the filled data and takes it.
             yield replace(case, expect=ANY)
         else:
+            if case.label.endswith(" x=desc") and case.expect in ARGSORT_KERNELS.values():
+                (arr,) = case.make()
+                rises = int(np.sum(arr[1:] >= arr[:-1]))
+                if 1 <= rises <= ARGSORT_FALL_LIMIT:
+                    yield replace(case, expect=None)
+                    continue
             yield case
 
 
@@ -13870,11 +14339,14 @@ def sort_cases() -> Iterator[Case]:
 
 # Element type (spec name) -> the name the binding counts a key of np.lexsort
 # under: the argsort kernel of the type, reached through its type slot.
-LEXSORT_KERNELS = {"f64": "lexsort_f64", "i64": "lexsort_i64", "u64": "lexsort_u64"}
+LEXSORT_KERNELS = {
+    "f64": "lexsort_f64", "i64": "lexsort_i64", "u64": "lexsort_u64",
+    "f32": "lexsort_f32", "i32": "lexsort_i32", "u32": "lexsort_u32",
+}
 # The element count from which they take a key, LEXSORT_MIN_N in
 # sort_stable.c, differs by architecture: LEXSORT_MIN_N from hotkernels.hooks.
 # Element types of keys whose slot is not hooked.
-LEXSORT_NEIGHBOURS = ("f32", "i32", "u8", "bool")
+LEXSORT_NEIGHBOURS = ("u8", "bool")
 # Sizes of the sweeps of key types and layouts: either side of the limit, an
 # ordinary size, and one sorted by a kernel with more than one digit pass.
 LEXSORT_SIZES = (2, LEXSORT_MIN_N - 1, LEXSORT_MIN_N, 1000, 20000)
@@ -13953,10 +14425,18 @@ def _lexsort_value_cases() -> Iterator[Case]:
     for dtype, kernel in LEXSORT_KERNELS.items():
         for n, _cls, label, maker in value_arrays(dtype):
             expect = kernel if n >= LEXSORT_MIN_N else None
+            if expect is not None and _cls == "desc":
+                arr = maker()
+                rises = int(np.sum(arr[1:] >= arr[:-1]))
+                if 1 <= rises <= ARGSORT_FALL_LIMIT:
+                    expect = None
             yield Case("lexsort", f"np.lexsort((x,)) {dtype} {label}", partial(_made, maker), _lexsort_one, expect)
             # Sorted by a key of ties first, so this key's indices come out of order.
+            # When the first key `t` has ties, `x` is seen in `t`'s order, which
+            # shuffles any descending tie runs of `x` back into unsorted data.
+            expect_two = kernel if n >= LEXSORT_MIN_N else None
             yield Case("lexsort", f"np.lexsort((x, t)) {dtype} {label}",
-                       lambda maker=maker, n=n, dtype=dtype: (maker(), _lexsort_ties(dtype, n)), _lexsort_two, expect)
+                       lambda maker=maker, n=n, dtype=dtype: (maker(), _lexsort_ties(dtype, n)), _lexsort_two, expect_two)
 
 
 # Ways a key can be laid out or wrapped before np.lexsort converts it, and
