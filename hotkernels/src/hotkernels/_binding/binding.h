@@ -123,6 +123,12 @@ typedef enum {
     // elements: 4 bytes (float32, int32, uint32) or 8 (float64, int64,
     // uint64). In hook_index.c.
     HK_TAKE_32, HK_TAKE_64,
+    // np.take_along_axis on contiguous 4- or 8-byte arrays with integer
+    // indices, in hook_function.c.
+    HK_TAKE_ALONG_AXIS_32, HK_TAKE_ALONG_AXIS_64,
+    // x[mask] = array_v for 4- or 8-byte arrays and 1D value arrays, in
+    // hook_index.c.
+    HK_MASKSCATTER_32, HK_MASKSCATTER_64,
     HK_SCATTER_F64, HK_SCATTER_F32,
     // np.searchsorted on a sorted array of a few elements, such as bin
     // edges, answered by counting on ARM64, both sides (hook_method.c).
@@ -159,7 +165,7 @@ typedef enum {
     HK_OP_NONZERO, HK_OP_CUMSUM, HK_OP_ASTYPE, HK_OP_SUM, HK_OP_COUNT_NONZERO,
     HK_OP_HISTOGRAM, HK_OP_BINCOUNT, HK_OP_ISIN, HK_OP_SEARCHSORTED, HK_OP_INTERP,
     HK_OP_WHERE, HK_OP_ACCUMULATE, HK_OP_REDUCEAT, HK_OP_ANY, HK_OP_ROUND, HK_OP_MEDIAN, HK_OP_QUANTILE, HK_OP_PERCENTILE,
-    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_TAKE, HK_OP_NANMEAN, HK_OP_NANVAR, HK_OP_SCATTER, HK_OP_LEXSORT,
+    HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_TAKE, HK_OP_TAKE_ALONG_AXIS, HK_OP_NANMEAN, HK_OP_NANVAR, HK_OP_SCATTER, HK_OP_LEXSORT,
     HK_OP_NANARGMAX, HK_OP_MEAN, HK_OP_FLATNONZERO, HK_OP_IX,
     HK_OP_FFT, HK_OP_IFFT, HK_OP_RFFT, HK_OP_IRFFT,
     // bottleneck's functions: a call counted here was left to bottleneck.
@@ -371,7 +377,10 @@ typedef double hk_any_f64 __attribute__((aligned(1)));
 typedef float hk_any_f32 __attribute__((aligned(1)));
 typedef int64_t hk_any_i64 __attribute__((aligned(1)));
 typedef uint64_t hk_any_u64 __attribute__((aligned(1)));
+typedef int32_t hk_any_i32 __attribute__((aligned(1)));
+typedef uint32_t hk_any_u32 __attribute__((aligned(1)));
 typedef int16_t hk_any_i16 __attribute__((aligned(1)));
+typedef uint16_t hk_any_u16 __attribute__((aligned(1)));
 typedef npy_intp hk_any_intp __attribute__((aligned(1)));
 
 // The ndarray type. NumPy's headers reach it through a table of pointers; it
