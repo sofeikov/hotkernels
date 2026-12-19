@@ -1234,3 +1234,20 @@ def find_drifts(root: Path = ROOT) -> list[Drift]:
         *check_start(root, kernels, compare_operators),
         *check_readme(root, kernels, compare_operators),
     ]
+
+
+def main() -> None:
+    """Run the hand-kept copies check without importing or building `hotkernels`."""
+    from .render import render
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    drifts = find_drifts()
+    by_copy: dict[str, list[Drift]] = {}
+    for drift in drifts:
+        by_copy.setdefault(drift.copy, []).append(drift)
+    log.info("%s", render("copies.txt.j2", by_copy=by_copy, total=len(drifts), checks=CHECKED).rstrip("\n"))
+    raise SystemExit(0 if not drifts else 1)
+
+
+if __name__ == "__main__":
+    main()

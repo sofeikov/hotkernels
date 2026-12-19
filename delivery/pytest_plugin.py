@@ -52,10 +52,15 @@ def pytest_runtest_logreport(report) -> None:
 def pytest_sessionfinish(session, exitstatus) -> None:
     """Write every recorded outcome to the file the environment names.
 
+    Under pytest-xdist, only the controller process writes the JSON file;
+    workers forward their reports to the controller automatically.
+
     Args:
-        session: The pytest session. Unused.
+        session: The pytest session.
         exitstatus: pytest's exit status. Unused.
     """
+    if hasattr(session.config, "workerinput"):
+        return
     path = os.environ.get(OUTCOMES_VARIABLE)
     if path:
         Path(path).write_text(json.dumps(_outcomes, indent=0, sort_keys=True))

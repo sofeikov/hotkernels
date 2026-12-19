@@ -1,15 +1,23 @@
 """Tests for delivery check sharding, memory-only mode, and scoped guard pages."""
 from __future__ import annotations
 
+import importlib
+import json
 import signal
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+import hotkernels
+from hotkernels.environment import BINDING_MODULE
+
 from delivery import check as C
 from delivery import guard_pages as GP
+from delivery import pytest_plugin
 
 # Subprocess snippet that allocates an array inside guard_pages.active() and
 # reads one byte past its end after restoring the default allocator, proving
@@ -77,3 +85,86 @@ def test_guard_pages_active_toggles_handler_and_catches_overread() -> None:
     )
     assert proc.returncode < 0
     assert -proc.returncode in (signal.SIGSEGV, signal.SIGBUS)
+
+
+def test_guard_pages_is_loaded_tracks_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`guard_pages.is_loaded()` reflects whether a module is currently loaded."""
+    monkeypatch.setattr(GP, "_loaded", None)
+    assert not GP.is_loaded()
+    module_path = GP.build()
+    GP.load(module_path)
+    assert GP.is_loaded()
+
+
+def test_binding_kernel_names_and_taken_at() -> None:
+    """`binding.kernel_names()` and `binding.taken_at()` match `counters()[0]` and validate indices."""
+    binding = importlib.import_module(BINDING_MODULE)
+    names = binding.kernel_names()
+    assert isinstance(names, tuple)
+    assert len(names) > 0
+    assert names == tuple(binding.counters()[0].keys())
+
+    idx = names.index("argmax_f64")
+    with hotkernels.enabled():
+        before = binding.taken_at((idx,))
+        np.argmax(np.arange(100, dtype=np.float64))
+        after = binding.taken_at((idx,))
+    assert len(before) == 1 and len(after) == 1
+    assert after[0] == before[0] + 1
+
+    with pytest.raises(TypeError):
+        binding.taken_at([idx])
+    with pytest.raises(IndexError):
+        binding.taken_at((-1,))
+    with pytest.raises(IndexError):
+        binding.taken_at((len(names),))
+
+
+def test_describe_preserves_exact_semantics() -> None:
+    """`describe()` distinguishes signed zeros, NaN payloads, flags, dtypes, shapes, and masked arrays."""
+    # Small (<= _INLINE_BYTES) and large (> _INLINE_BYTES) arrays.
+    pos_small = np.array([0.0, 1.0], dtype=np.float64)
+    neg_small = np.array([-0.0, 1.0], dtype=np.float64)
+    assert C.describe(pos_small) != C.describe(neg_small)
+    assert C.describe(pos_small) == C.describe(pos_small.copy())
+
+    pos_large = np.zeros(32, dtype=np.float64)
+    neg_large = pos_large.copy()
+    neg_large[17] = -0.0
+    assert C.describe(pos_large) != C.describe(neg_large)
+    assert C.describe(pos_large) == C.describe(pos_large.copy())
+
+    # Distinct quiet NaN payloads.
+    nan_a = np.frombuffer(np.uint64(0x7FF8000000000001).tobytes(), dtype=np.float64)
+    nan_b = np.frombuffer(np.uint64(0x7FF8000000000002).tobytes(), dtype=np.float64)
+    assert C.describe(nan_a) != C.describe(nan_b)
+
+    # 0-d, non-contiguous 2-d, float16, complex128.
+    assert C.describe(np.array(3.5, dtype=np.float16)) == C.describe(np.array(3.5, dtype=np.float16))
+    mat = np.arange(20, dtype=np.complex128).reshape(4, 5)
+    assert C.describe(mat.T) == C.describe(mat.T.copy(order="F"))
+    assert C.describe(mat.T) != C.describe(np.ascontiguousarray(mat.T))
+
+    # Scalars preserve exact bit pattern.
+    assert C.describe(np.float64(0.0)) != C.describe(np.float64(-0.0))
+    assert C.describe(np.int32(7)) != C.describe(np.int64(7))
+
+    # Masked arrays include mask.
+    masked_a = np.ma.array([1.0, 2.0], mask=[False, True])
+    masked_b = np.ma.array([1.0, 2.0], mask=[False, False])
+    assert C.describe(masked_a) != C.describe(masked_b)
+
+
+def test_pytest_plugin_skips_write_on_xdist_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under pytest-xdist, worker processes must not overwrite the controller's outcome JSON."""
+    out = tmp_path / "outcomes.json"
+    monkeypatch.setenv(pytest_plugin.OUTCOMES_VARIABLE, str(out))
+    monkeypatch.setattr(pytest_plugin, "_outcomes", {"test_a": "call:passed"})
+
+    worker_session = SimpleNamespace(config=SimpleNamespace(workerinput={"workerid": "gw0"}))
+    pytest_plugin.pytest_sessionfinish(worker_session, 0)
+    assert not out.exists()
+
+    controller_session = SimpleNamespace(config=SimpleNamespace())
+    pytest_plugin.pytest_sessionfinish(controller_session, 0)
+    assert json.loads(out.read_text()) == {"test_a": "call:passed"}

@@ -18,6 +18,7 @@ another run shares the machine then agrees when run again, and is not reported.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -80,7 +81,8 @@ class Comparison:
     rerun: bool
 
 
-def _start_suite(install: bool, outcomes: Path, select: str | None, tests: Path | None = None) -> subprocess.Popen:
+def _start_suite(install: bool, outcomes: Path, select: str | None, tests: Path | None = None,
+                 workers: int = 1) -> subprocess.Popen:
     """Start one run of NumPy's tests in a subprocess that records every outcome.
 
     Args:
@@ -92,6 +94,8 @@ def _start_suite(install: bool, outcomes: Path, select: str | None, tests: Path 
             tests; None for the whole suite. Node ids are relative to the
             current directory, as the first run recorded them, so both runs
             must start in the same directory.
+        workers: Number of pytest-xdist workers for full-suite runs when xdist
+            is installed; ignored for single-file differing-test reruns.
 
     Returns:
         The running subprocess. Its exit status says whether tests failed,
@@ -105,6 +109,8 @@ def _start_suite(install: bool, outcomes: Path, select: str | None, tests: Path 
         # the length of a command line.
         command.append(f"{ARGUMENTS_FILE_PREFIX}{tests}")
     else:
+        if workers > 1 and importlib.util.find_spec("xdist") is not None:
+            command += ["-n", str(workers)]
         command += ["--pyargs", "numpy", "-m", MARKER, "--continue-on-collection-errors",
                     f"--ignore={Path(np.__file__).parent / SKIPPED_PACKAGE}"]
         if select:
@@ -146,7 +152,7 @@ def _differences(plain: dict[str, str], installed: dict[str, str],
 
 
 def _run_both(directory: Path, name: str, select: str | None, tests: Path | None = None,
-              together: bool = False) -> tuple[dict[str, str], dict[str, str]]:
+              together: bool = False, workers: int = 1) -> tuple[dict[str, str], dict[str, str]]:
     """Run the suite, or some of its tests, plain and with hotkernels.
 
     Args:
@@ -156,37 +162,41 @@ def _run_both(directory: Path, name: str, select: str | None, tests: Path | None
         tests: A file of node ids to run only those tests, or None.
         together: Whether the two runs are made at the same time rather than
             one after the other.
+        workers: Number of pytest-xdist workers per run when running together.
 
     Returns:
         The outcomes on plain NumPy and with hotkernels installed.
     """
     plain_file, installed_file = directory / f"{name}-plain.json", directory / f"{name}-installed.json"
     if together:
-        runs = [_start_suite(False, plain_file, select, tests), _start_suite(True, installed_file, select, tests)]
+        runs = [_start_suite(False, plain_file, select, tests, workers=workers),
+                _start_suite(True, installed_file, select, tests, workers=workers)]
         for run in runs:
             run.wait()
     else:
-        _start_suite(False, plain_file, select, tests).wait()
-        _start_suite(True, installed_file, select, tests).wait()
+        _start_suite(False, plain_file, select, tests, workers=1).wait()
+        _start_suite(True, installed_file, select, tests, workers=1).wait()
     return _read_outcomes(plain_file), _read_outcomes(installed_file)
 def _passed(outcomes: dict[str, str]) -> int:
     """Count the tests whose call phase passed."""
     return sum(1 for outcome in outcomes.values() if outcome == "call:passed")
 
 
-def compare(select: str | None = None) -> Comparison:
+def compare(select: str | None = None, workers: int = 1) -> Comparison:
     """Run the suite twice, run any differing test twice again, and compare.
 
     Args:
         select: A pytest `-k` expression to run part of the suite, or None
             for all of it.
+        workers: Number of pytest-xdist workers per initial run. Differing-test
+            reruns always execute serially in a single process.
 
     Returns:
         The comparison. A test missing from one run counts as a difference.
     """
     with tempfile.TemporaryDirectory(prefix="delivery-numpy-") as name:
         directory = Path(name)
-        plain, installed = _run_both(directory, "suite", select, together=True)
+        plain, installed = _run_both(directory, "suite", select, together=True, workers=workers)
         tests = sorted(set(plain) | set(installed))
         first = _differences(plain, installed, tests)
         if not first or len(first) > RERUN_LIMIT:

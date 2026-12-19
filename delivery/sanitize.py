@@ -24,6 +24,9 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Optional
+
+import typer
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +62,13 @@ UBSAN_OPTIONS = "halt_on_error=1:print_stacktrace=1"
 # What starts `delivery check` in the environment's Python: the command line's
 # arguments follow it, as they follow the `delivery` script.
 CHECK_PROGRAM = "from delivery.cli import app; app(prog_name='delivery')"
+# Separator between index and total in `--shard`.
+_SHARD_SEPARATOR = "/"
+# Exit codes returned by the standalone CLI.
+_EXIT_OK = 0
+_EXIT_FAILED = 1
+
+app = typer.Typer(add_completion=False, help=__doc__)
 
 
 def _uv() -> str:
@@ -125,3 +135,62 @@ def run_check(python: Path, arguments: list[str]) -> int:
     env["UBSAN_OPTIONS"] = UBSAN_OPTIONS
     log.info("%s=%s", variable, path)
     return subprocess.run([str(python), "-c", CHECK_PROGRAM, *arguments], cwd=ROOT, env=env, check=False).returncode
+
+
+def _validate_shard(spec: str) -> None:
+    """Validate a 1-based `INDEX/TOTAL` shard string without importing `delivery.check`.
+
+    Args:
+        spec: Shard string such as `"1/3"`.
+
+    Raises:
+        ValueError: When `spec` is malformed or out of bounds.
+    """
+    parts = spec.split(_SHARD_SEPARATOR)
+    if len(parts) != 2 or not all(part.isdigit() for part in parts):
+        raise ValueError(f"expected INDEX/TOTAL, got {spec!r}")
+    index, total = int(parts[0]), int(parts[1])
+    if total < 1 or index < 1 or index > total:
+        raise ValueError(f"shard index must be between 1 and total (>= 1), got {spec!r}")
+
+
+@app.command()
+def main(
+    only: Optional[str] = typer.Option(None, help="Run one operation, for example `clip`."),
+    case: Optional[str] = typer.Option(None, help="Run only cases whose label contains this text."),
+    jobs: int = typer.Option(os.cpu_count() or 1, min=1,
+                             help="Worker processes. Default: one per core. 1 runs everything in one process."),
+    memory_only: bool = typer.Option(False, help="Skip plain-NumPy comparison and result hashing; exercise "
+                                                 "hotkernels under the sanitizers only."),
+    shard: Optional[str] = typer.Option(None, help="Run one 1-based slice of the cases, e.g. `1/3`."),
+) -> None:
+    """Build hotkernels with ASan/UBSan and run `delivery check` without building plain `hotkernels`.
+
+    Args:
+        only: Operation to restrict the run to.
+        case: Text a case's label must contain.
+        jobs: Number of worker processes of the check.
+        memory_only: Whether to skip the plain-NumPy pass and result hashing.
+        shard: Optional 1-based `INDEX/TOTAL` slice for splitting across runners.
+    """
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    if shard is not None:
+        try:
+            _validate_shard(shard)
+        except ValueError as error:
+            raise typer.BadParameter(str(error), param_hint="--shard") from error
+    python = build()
+    arguments = ["check", "--jobs", str(jobs)]
+    if only is not None:
+        arguments += ["--only", only]
+    if case is not None:
+        arguments += ["--case", case]
+    if memory_only:
+        arguments.append("--memory-only")
+    if shard is not None:
+        arguments += ["--shard", shard]
+    raise typer.Exit(_EXIT_OK if run_check(python, arguments) == 0 else _EXIT_FAILED)
+
+
+if __name__ == "__main__":
+    app()

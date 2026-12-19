@@ -61,6 +61,7 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
+          cache-suffix: test-linux-${{ matrix.python }}
       # For a tag: the tag names the version in meson.build, the commit is on
       # main, and the release notes are finished. Otherwise only reads the version.
       - id: verify
@@ -87,6 +88,9 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
+      - name: Use persistent uv cache on self-hosted Mac
+        if: needs.runner.outputs.runner == 'hotkernels-mac'
+        run: echo "UV_CACHE_DIR=$HOME/.cache/uv" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist-sdist
@@ -112,9 +116,18 @@ jobs:
           SDIST: ${{ steps.sdist.outputs.path }}
           MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
+          pids=()
           for python in 3.11 3.12 3.13 3.14; do
-            uv build --wheel --python "$python" -C setup-args=-Dkernel_cpu=apple-m1 --out-dir dist "$SDIST"
+            uv build --wheel --python "$python" -C setup-args=-Dkernel_cpu=apple-m1 --out-dir dist "$SDIST" &
+            pids+=($!)
           done
+          failed=0
+          for pid in "${pids[@]}"; do
+            if ! wait "$pid"; then
+              failed=1
+            fi
+          done
+          exit "$failed"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-macos
@@ -177,10 +190,9 @@ jobs:
     needs: [build, runner]
     runs-on: ${{ needs.runner.outputs.runner }}
     env:
-      # Worker processes of `delivery check`. On a pull request the jobs can
-      # share the maintainer's Mac with other runners; a hosted macOS runner
-      # has three cores.
-      DELIVERY_JOBS: 3
+      # Worker processes of `delivery check`. Ten cores on the maintainer's Mac;
+      # a hosted macOS runner has three.
+      DELIVERY_JOBS: ${{ needs.runner.outputs.runner == 'hotkernels-mac' && '4' || '3' }}
     strategy:
       fail-fast: false
       # On a pull request, test the oldest and newest Python on macOS (3.11 and
@@ -195,6 +207,9 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: ${{ needs.runner.outputs.runner == 'macos-15' }}
+      - name: Use persistent uv cache on self-hosted Mac
+        if: needs.runner.outputs.runner == 'hotkernels-mac'
+        run: echo "UV_CACHE_DIR=$HOME/.cache/uv" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist-macos
@@ -209,7 +224,7 @@ jobs:
           uv pip install --no-deps dist/hotkernels-*-"$WHEEL_TAG"-"$WHEEL_TAG"-*.whl
           uv run --no-sync delivery check --jobs "$DELIVERY_JOBS"
           # NumPy's own test suite, both ways, against the same wheel.
-          uv run --no-sync delivery numpy-tests
+          uv run --no-sync delivery numpy-tests --jobs 2
 
   # The same checks against each Linux wheel.
   test-linux:
@@ -230,6 +245,7 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
+          cache-suffix: test-linux-${{ matrix.python }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist-linux

@@ -45,7 +45,7 @@ The README says "about ten minutes"; that figure is older than the current machi
 | `release.yml` | `test` | Apple Silicon, per Python 3.11 to 3.14 (3.11 and 3.14 on PRs) | Each macOS release wheel |
 | `release.yml` | `test-linux` | `ubuntu-latest`, per Python 3.11 to 3.14 | Each Linux release wheel |
 
-On macOS and in the release jobs it runs right after `delivery check` (`uv run --no-sync delivery numpy-tests`), sharing the runner; on Linux `ci.yml` runs it in its own parallel `numpy-tests-linux` job. The `pypi` and `testpypi` jobs already need `test` and `test-linux`, so a release cannot skip the suite.
+On macOS and in the release jobs it runs right after `delivery check` (`uv run --no-sync delivery numpy-tests`), sharing the runner; on Linux `ci.yml` runs it in its own parallel `numpy-tests-linux` job. The initial pair of runs accepts `--jobs` to run each suite with `pytest-xdist` workers when available (defaulting to half the host core count so the two concurrent suites share the machine cleanly); differing-test reruns always execute serially in a single process. The `pypi` and `testpypi` jobs already need `test` and `test-linux`, so a release cannot skip the suite.
 
 A step in an existing job, not a job of its own: a new macOS job waits for a runner of its own, which on GitHub's hosted runners can take a quarter of an hour (see `pick-runner.yml`). A step adds two to three minutes to a job that has its runner already.
 
