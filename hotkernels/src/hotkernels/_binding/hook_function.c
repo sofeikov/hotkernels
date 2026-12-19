@@ -804,7 +804,9 @@ static PyObject *call_histogram(HK_VECTORCALL_PARAMETERS) {
 // long as the kernel itself takes. Several independent maxima leave the loop
 // bound by its loads.
 typedef uint16_t bincount_u16x16 __attribute__((vector_size(32)));
+typedef uint32_t bincount_u32x8 __attribute__((vector_size(32)));
 typedef uint64_t bincount_u64x4 __attribute__((vector_size(32)));
+typedef uint8_t bincount_u8x32 __attribute__((vector_size(32)));
 #define BINCOUNT_SCAN_VECTORS 4
 // Bytes of one vector, and of the array one step of a scan reads.
 #define BINCOUNT_SCAN_VECTOR_BYTES 32
@@ -846,6 +848,48 @@ static uint64_t bincount_top_i16(const hk_any_i16 *x, size_t n) {
     }
     for (size_t k = 1; k < BINCOUNT_NEON_VECTORS; k++) top[0] = vmaxq_u16(top[0], top[k]);
     return vmaxvq_u16(top[0]);
+}
+
+// Largest of `n` uint8 elements at `x` using NEON unsigned max.
+static uint64_t bincount_top_u8(const uint8_t *x, size_t n) {
+    const size_t step = BINCOUNT_NEON_STEP_BYTES;
+    uint8_t largest = 0;
+    if (n < step) {
+        for (size_t i = 0; i < n; i++) largest = x[i] > largest ? x[i] : largest;
+        return largest;
+    }
+    uint8x16_t top[BINCOUNT_NEON_VECTORS];
+    for (size_t k = 0; k < BINCOUNT_NEON_VECTORS; k++) top[k] = vdupq_n_u8(0);
+    for (size_t i = 0;; i += step) {
+        if (i > n - step) i = n - step;
+        for (size_t k = 0; k < BINCOUNT_NEON_VECTORS; k++) {
+            top[k] = vmaxq_u8(top[k], vld1q_u8(x + i + 16 * k));
+        }
+        if (i == n - step) break;
+    }
+    for (size_t k = 1; k < BINCOUNT_NEON_VECTORS; k++) top[0] = vmaxq_u8(top[0], top[k]);
+    return vmaxvq_u8(top[0]);
+}
+
+// Largest of `n` int32 elements at `x`, each read as unsigned, using NEON vmaxq_u32.
+static uint64_t bincount_top_i32(const hk_any_i32 *x, size_t n) {
+    const size_t step = BINCOUNT_NEON_STEP_BYTES / sizeof(int32_t);
+    uint32_t largest = 0;
+    if (n < step) {
+        for (size_t i = 0; i < n; i++) largest = (uint32_t)x[i] > largest ? (uint32_t)x[i] : largest;
+        return largest;
+    }
+    uint32x4_t top[BINCOUNT_NEON_VECTORS];
+    for (size_t k = 0; k < BINCOUNT_NEON_VECTORS; k++) top[k] = vdupq_n_u32(0);
+    for (size_t i = 0;; i += step) {
+        if (i > n - step) i = n - step;
+        for (size_t k = 0; k < BINCOUNT_NEON_VECTORS; k++) {
+            top[k] = vmaxq_u32(top[k], vreinterpretq_u32_s32(vld1q_s32(x + i + 4 * k)));
+        }
+        if (i == n - step) break;
+    }
+    for (size_t k = 1; k < BINCOUNT_NEON_VECTORS; k++) top[0] = vmaxq_u32(top[0], top[k]);
+    return vmaxvq_u32(top[0]);
 }
 
 // As the x86-64 bincount_top_i64 below: the largest of the `n` int64
@@ -903,6 +947,52 @@ static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i16(const hk_any_i16 *x, siz
     }
     uint16_t largest = 0;
     for (; i < n; i++) largest = (uint16_t)x[i] > largest ? (uint16_t)x[i] : largest;
+    for (size_t k = 0; k < BINCOUNT_SCAN_VECTORS; k++) {
+        for (size_t j = 0; j < sizeof top[k] / sizeof top[k][0]; j++) {
+            largest = top[k][j] > largest ? top[k][j] : largest;
+        }
+    }
+    return largest;
+}
+
+// Largest of `n` uint8 elements at `x` using AVX2 vectors.
+static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_u8(const uint8_t *x, size_t n) {
+    const size_t step = BINCOUNT_SCAN_STEP_BYTES;
+    bincount_u8x32 top[BINCOUNT_SCAN_VECTORS] = {{0}};
+    size_t i = 0;
+    for (; i + step <= n; i += step) {
+        for (size_t k = 0; k < BINCOUNT_SCAN_VECTORS; k++) {
+            bincount_u8x32 v;
+            memcpy(&v, (const char *)(x + i) + k * BINCOUNT_SCAN_VECTOR_BYTES, sizeof v);
+            const bincount_u8x32 more = (bincount_u8x32)(v > top[k]);
+            top[k] = (v & more) | (top[k] & ~more);
+        }
+    }
+    uint8_t largest = 0;
+    for (; i < n; i++) largest = x[i] > largest ? x[i] : largest;
+    for (size_t k = 0; k < BINCOUNT_SCAN_VECTORS; k++) {
+        for (size_t j = 0; j < sizeof top[k] / sizeof top[k][0]; j++) {
+            largest = top[k][j] > largest ? top[k][j] : largest;
+        }
+    }
+    return largest;
+}
+
+// Largest of `n` int32 elements at `x`, each read as unsigned, using AVX2 vectors.
+static HK_TARGET_KERNEL_LEVEL uint64_t bincount_top_i32(const hk_any_i32 *x, size_t n) {
+    const size_t step = BINCOUNT_SCAN_STEP_BYTES / sizeof(int32_t);
+    bincount_u32x8 top[BINCOUNT_SCAN_VECTORS] = {{0}};
+    size_t i = 0;
+    for (; i + step <= n; i += step) {
+        for (size_t k = 0; k < BINCOUNT_SCAN_VECTORS; k++) {
+            bincount_u32x8 v;
+            memcpy(&v, (const char *)(x + i) + k * BINCOUNT_SCAN_VECTOR_BYTES, sizeof v);
+            const bincount_u32x8 more = (bincount_u32x8)(v > top[k]);
+            top[k] = (v & more) | (top[k] & ~more);
+        }
+    }
+    uint32_t largest = 0;
+    for (; i < n; i++) largest = (uint32_t)x[i] > largest ? (uint32_t)x[i] : largest;
     for (size_t k = 0; k < BINCOUNT_SCAN_VECTORS; k++) {
         for (size_t j = 0; j < sizeof top[k] / sizeof top[k][0]; j++) {
             largest = top[k][j] > largest ? top[k][j] : largest;
@@ -998,22 +1088,108 @@ static HK_NOINLINE PyObject *bincount_codes(PyArrayObject *x, npy_intp minimum) 
     return result;
 }
 
-// np.bincount(x, minlength=m) for a contiguous one-dimensional uint8, int16
-// or int64 array without weights. For uint8 the kernel always fills 256
-// counters. NumPy's result has one entry more than the largest value present,
-// or `minlength` entries if that is more, so the counters are cut or padded
-// to that length. int16 and int64 go to bincount_codes.
+// Strict left-to-right weighted bincount accumulation for one index type.
+// Concurrent writes to `x` by another thread cannot write past `out[bins - 1]`
+// because every index is checked against `ubins` as an unsigned integer.
+#define BINCOUNT_ACC(fn, any_type, utype)                                               \
+    static void fn(const any_type *x, const hk_any_f64 *w, double *restrict out,        \
+                   size_t n, size_t bins) {                                             \
+        const uint64_t ubins = (uint64_t)bins;                                          \
+        if (bins == 1) {                                                                \
+            double acc = 0.0;                                                           \
+            for (size_t i = 0; i < n; i++) {                                            \
+                if ((utype)x[i] == 0) acc += w[i];                                      \
+            }                                                                           \
+            out[0] = acc;                                                               \
+            return;                                                                     \
+        }                                                                               \
+        size_t i = 0;                                                                   \
+        for (; i + 4 <= n; i += 4) {                                                    \
+            const uint64_t i0 = (uint64_t)(utype)x[i];                                  \
+            const uint64_t i1 = (uint64_t)(utype)x[i + 1];                              \
+            const uint64_t i2 = (uint64_t)(utype)x[i + 2];                              \
+            const uint64_t i3 = (uint64_t)(utype)x[i + 3];                              \
+            const double w0 = w[i], w1 = w[i + 1], w2 = w[i + 2], w3 = w[i + 3];        \
+            if (i0 < ubins) out[i0] += w0;                                              \
+            if (i1 < ubins) out[i1] += w1;                                              \
+            if (i2 < ubins) out[i2] += w2;                                              \
+            if (i3 < ubins) out[i3] += w3;                                              \
+        }                                                                               \
+        for (; i < n; i++) {                                                            \
+            const uint64_t idx = (uint64_t)(utype)x[i];                                 \
+            if (idx < ubins) out[idx] += w[i];                                          \
+        }                                                                               \
+    }
+
+BINCOUNT_ACC(bincount_acc_i64, hk_any_i64, uint64_t)
+BINCOUNT_ACC(bincount_acc_i32, hk_any_i32, uint32_t)
+BINCOUNT_ACC(bincount_acc_i16, hk_any_i16, uint16_t)
+BINCOUNT_ACC(bincount_acc_u8, uint8_t, uint8_t)
+
+// Weighted np.bincount(x, weights=w, minlength=m) for 1D contiguous int64,
+// int32, int16, or uint8 indices and matching float64 weights.
+static HK_NOINLINE PyObject *bincount_weighted(PyArrayObject *x, PyArrayObject *w, npy_intp minimum) {
+    const npy_intp n = PyArray_SIZE(x);
+    if (n == 0 || PyArray_SIZE(w) != n) HK_DECLINE(NULL);
+    const int type = PyArray_TYPE(x);
+    uint64_t top;
+    {
+        HK_BEGIN_NOGIL(n)
+        if (type == NPY_INT64) top = bincount_top_i64(PyArray_DATA(x), (size_t)n);
+        else if (type == NPY_INT32) top = bincount_top_i32(PyArray_DATA(x), (size_t)n);
+        else if (type == NPY_INT16) top = bincount_top_i16(PyArray_DATA(x), (size_t)n);
+        else top = bincount_top_u8(PyArray_DATA(x), (size_t)n);
+        HK_END_NOGIL
+    }
+    if (type == NPY_INT64 && (top >= ((uint64_t)1 << 63) || top >= (uint64_t)NPY_MAX_INTP)) HK_DECLINE(NULL);
+    if (type == NPY_INT32 && top >= ((uint64_t)1 << 31)) HK_DECLINE(NULL);
+    if (type == NPY_INT16 && top >= ((uint64_t)1 << 15)) HK_DECLINE(NULL);
+    npy_intp bins = (npy_intp)top + 1;
+    if (bins < minimum) bins = minimum;
+    if (bins > BINCOUNT_FREE_BINS && bins > n) HK_DECLINE(NULL);
+    PyObject *result = PyArray_ZEROS(1, &bins, NPY_DOUBLE, 0);
+    if (result == NULL) {
+        PyErr_Clear();
+        HK_DECLINE(NULL);
+    }
+    double *out = PyArray_DATA((PyArrayObject *)result);
+    const hk_any_f64 *weights = PyArray_DATA(w);
+    {
+        HK_BEGIN_NOGIL(n)
+        if (type == NPY_INT64) bincount_acc_i64(PyArray_DATA(x), weights, out, (size_t)n, (size_t)bins);
+        else if (type == NPY_INT32) bincount_acc_i32(PyArray_DATA(x), weights, out, (size_t)n, (size_t)bins);
+        else if (type == NPY_INT16) bincount_acc_i16(PyArray_DATA(x), weights, out, (size_t)n, (size_t)bins);
+        else bincount_acc_u8(PyArray_DATA(x), weights, out, (size_t)n, (size_t)bins);
+        HK_END_NOGIL
+    }
+    hk_clear_float_flags();
+    const hk_kernel k = type == NPY_INT64   ? HK_BINCOUNT_WEIGHTS_I64
+                        : type == NPY_INT32 ? HK_BINCOUNT_WEIGHTS_I32
+                        : type == NPY_INT16 ? HK_BINCOUNT_WEIGHTS_I16
+                                            : HK_BINCOUNT_WEIGHTS_U8;
+    hk_take(k);
+    return result;
+}
+
+// np.bincount(x, weights=w, minlength=m) for a contiguous one-dimensional
+// uint8, int16, int32, or int64 array with optional float64 weights.
 static HK_NOINLINE PyObject *try_bincount(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     enum { X, WEIGHTS, MINLENGTH, PARAMETERS };
     // `x` can only be given by position.
     static const char *const names[PARAMETERS] = {NULL, "weights", "minlength"};
     PyObject *bound[PARAMETERS];
     if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) HK_DECLINE(NULL);
-    if (bound[X] == NULL || !hk_is_absent(bound[WEIGHTS])) HK_DECLINE(NULL);
-    // The element types with a kernel. Every other one, bool and int32
-    // included, which NumPy converts to intp, stays with NumPy.
+    if (bound[X] == NULL) HK_DECLINE(NULL);
+    const bool weighted = !hk_is_absent(bound[WEIGHTS]);
     const bool bytes = hk_is_flat_1d(bound[X], NPY_UINT8);
-    if (!bytes && !hk_is_flat_1d(bound[X], NPY_INT16) && !hk_is_flat_1d(bound[X], NPY_INT64)) HK_DECLINE(NULL);
+    const bool i16 = hk_is_flat_1d(bound[X], NPY_INT16);
+    const bool i32 = hk_is_flat_1d(bound[X], NPY_INT32);
+    const bool i64 = hk_is_flat_1d(bound[X], NPY_INT64);
+    if (weighted) {
+        if ((!bytes && !i16 && !i32 && !i64) || !hk_is_flat_1d(bound[WEIGHTS], NPY_DOUBLE)) HK_DECLINE(NULL);
+    } else if (!bytes && !i16 && !i64) {
+        HK_DECLINE(NULL);
+    }
 
     Py_ssize_t minimum = 0;
     if (bound[MINLENGTH] != NULL) {
@@ -1027,6 +1203,7 @@ static HK_NOINLINE PyObject *try_bincount(PyObject *const *args, Py_ssize_t narg
     }
 
     PyArrayObject *x = (PyArrayObject *)bound[X];
+    if (weighted) return bincount_weighted(x, (PyArrayObject *)bound[WEIGHTS], minimum);
     if (!bytes) return bincount_codes(x, minimum);
     const npy_intp n = PyArray_SIZE(x);
     int64_t counters[BYTE_VALUES];
@@ -2742,14 +2919,540 @@ static inline bool median_arguments_are_plain(PyObject *const *args, Py_ssize_t 
     return args[1] == Py_None && (keywords == 0 || hk_text_is(PyTuple_GET_ITEM(kwnames, 0), "axis"));
 }
 
+// ------------------------------------------------------- float32 selection
+
+#define MEDIAN_F32_KEY_TOP ((uint32_t)1 << 31)
+#define MEDIAN_F32_KEY_PLUS_INF ((uint32_t)0xff800000u)
+#define MEDIAN_F32_KEY_MINUS_INF ((uint32_t)0x007fffffu)
+#define MEDIAN_F32_SIGNED_KEY_PLUS_INF ((int32_t)0x7f800000u)
+#define MEDIAN_F32_SIGNED_KEY_MINUS_INF ((int32_t)0x807fffffu)
+
+typedef int32_t median_i32xv __attribute__((vector_size(MEDIAN_VECTOR_BYTES)));
+typedef uint32_t median_u32xv __attribute__((vector_size(MEDIAN_VECTOR_BYTES)));
+#define MEDIAN_F32_LANES (MEDIAN_VECTOR_BYTES / sizeof(uint32_t))
+#define MEDIAN_F32_SCAN_STEP (MEDIAN_SCAN_VECTORS * MEDIAN_F32_LANES)
+// 8 elements per block: divisible by both 4 (ARM64 NEON) and 8 (x86-64 AVX2).
+#define MEDIAN_F32_BLOCK 8
+
+static inline uint32_t median_key_f32(uint32_t bits) {
+    return bits ^ ((uint32_t)((int32_t)bits >> 31) | MEDIAN_F32_KEY_TOP);
+}
+
+static inline HK_TARGET_KERNEL_LEVEL median_u32xv median_vector_key_f32(median_u32xv bits) {
+    return bits ^ ((median_u32xv)((median_i32xv)bits >> 31) | MEDIAN_F32_KEY_TOP);
+}
+
+static inline float median_value_f32(uint32_t key) {
+    const uint32_t bits = key & MEDIAN_F32_KEY_TOP ? key ^ MEDIAN_F32_KEY_TOP : ~key;
+    float value;
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+typedef struct {
+    // Smallest uint32_t key.
+    uint32_t low;
+    // Largest uint32_t key.
+    uint32_t high;
+} median_range_f32;
+
+static inline HK_TARGET_KERNEL_LEVEL median_i32xv median_signed_keys_f32(median_i32xv bits) {
+    return bits ^ ((bits >> 31) & (int32_t)~MEDIAN_F32_KEY_TOP);
+}
+
+static HK_TARGET_KERNEL_LEVEL bool median_scan_f32(const hk_any_u32 *x, size_t n, median_range_f32 *range,
+                                                   bool *in_order, bool *ascending) {
+    int32_t first;
+    memcpy(&first, x, sizeof first);
+    first ^= (first >> 31) & (int32_t)~MEDIAN_F32_KEY_TOP;
+    int32_t lo = first, hi = first;
+    bool falls = false, rises = false;
+    if (n > MEDIAN_F32_SCAN_STEP) {
+        median_i32xv low[MEDIAN_SCAN_VECTORS], high[MEDIAN_SCAN_VECTORS];
+        median_i32xv fell = {0}, rose = {0};
+        for (size_t k = 0; k < MEDIAN_SCAN_VECTORS; k++) low[k] = high[k] = (median_i32xv){0} + first;
+        for (size_t i = 1;; i += MEDIAN_F32_SCAN_STEP) {
+            if (i > n - MEDIAN_F32_SCAN_STEP) i = n - MEDIAN_F32_SCAN_STEP;
+            const bool ordering = !(falls && rises);
+            for (size_t k = 0; k < MEDIAN_SCAN_VECTORS; k++) {
+                median_i32xv v;
+                memcpy(&v, x + i + k * MEDIAN_F32_LANES, sizeof v);
+                v = median_signed_keys_f32(v);
+                if (ordering) {
+                    median_i32xv before;
+                    memcpy(&before, x + i + k * MEDIAN_F32_LANES - 1, sizeof before);
+                    before = median_signed_keys_f32(before);
+                    fell |= (median_i32xv)(v < before);
+                    rose |= (median_i32xv)(v > before);
+                }
+                const median_i32xv below = (median_i32xv)(v < low[k]), above = (median_i32xv)(v > high[k]);
+                low[k] = (v & below) | (low[k] & ~below);
+                high[k] = (v & above) | (high[k] & ~above);
+            }
+            if (ordering) {
+                for (size_t j = 0; j < MEDIAN_F32_LANES; j++) {
+                    falls |= fell[j] != 0;
+                    rises |= rose[j] != 0;
+                }
+            }
+            if (i == n - MEDIAN_F32_SCAN_STEP) break;
+        }
+        for (size_t k = 0; k < MEDIAN_SCAN_VECTORS; k++) {
+            for (size_t j = 0; j < MEDIAN_F32_LANES; j++) {
+                lo = low[k][j] < lo ? low[k][j] : lo;
+                hi = high[k][j] > hi ? high[k][j] : hi;
+            }
+        }
+    } else {
+        int32_t before = first;
+        for (size_t i = 1; i < n; i++) {
+            int32_t v;
+            memcpy(&v, x + i, sizeof v);
+            v ^= (v >> 31) & (int32_t)~MEDIAN_F32_KEY_TOP;
+            falls |= v < before;
+            rises |= v > before;
+            before = v;
+            lo = v < lo ? v : lo;
+            hi = v > hi ? v : hi;
+        }
+    }
+    if (lo < MEDIAN_F32_SIGNED_KEY_MINUS_INF || hi > MEDIAN_F32_SIGNED_KEY_PLUS_INF) HK_DECLINE(false);
+    range->low = (uint32_t)lo ^ MEDIAN_F32_KEY_TOP;
+    range->high = (uint32_t)hi ^ MEDIAN_F32_KEY_TOP;
+    *in_order = !falls || !rises;
+    *ascending = !falls;
+    return true;
+}
+
+static HK_TARGET_KERNEL_LEVEL void median_key_range_f32(const uint32_t *x, size_t n, median_range_f32 *range) {
+    const int32_t flip = (int32_t)MEDIAN_F32_KEY_TOP;
+    int32_t lo = (int32_t)x[0] ^ flip, hi = lo;
+    if (n >= MEDIAN_F32_SCAN_STEP) {
+        median_i32xv low[MEDIAN_SCAN_VECTORS], high[MEDIAN_SCAN_VECTORS];
+        for (size_t k = 0; k < MEDIAN_SCAN_VECTORS; k++) low[k] = high[k] = (median_i32xv){0} + lo;
+        for (size_t i = 0;; i += MEDIAN_F32_SCAN_STEP) {
+            if (i > n - MEDIAN_F32_SCAN_STEP) i = n - MEDIAN_F32_SCAN_STEP;
+            for (size_t k = 0; k < MEDIAN_SCAN_VECTORS; k++) {
+                median_i32xv v;
+                memcpy(&v, x + i + k * MEDIAN_F32_LANES, sizeof v);
+                v ^= flip;
+                const median_i32xv below = (median_i32xv)(v < low[k]), above = (median_i32xv)(v > high[k]);
+                low[k] = (v & below) | (low[k] & ~below);
+                high[k] = (v & above) | (high[k] & ~above);
+            }
+            if (i == n - MEDIAN_F32_SCAN_STEP) break;
+        }
+        for (size_t k = 0; k < MEDIAN_SCAN_VECTORS; k++) {
+            for (size_t j = 0; j < MEDIAN_F32_LANES; j++) {
+                lo = low[k][j] < lo ? low[k][j] : lo;
+                hi = high[k][j] > hi ? high[k][j] : hi;
+            }
+        }
+    } else {
+        for (size_t i = 1; i < n; i++) {
+            const int32_t v = (int32_t)x[i] ^ flip;
+            lo = v < lo ? v : lo;
+            hi = v > hi ? v : hi;
+        }
+    }
+    range->low = (uint32_t)(lo ^ flip);
+    range->high = (uint32_t)(hi ^ flip);
+}
+
+typedef struct {
+    // Elements (unaligned raw float32 bits or key buffer).
+    const hk_any_u32 *elements;
+    // Element count.
+    size_t count;
+    // True when elements are raw float32 bits rather than keys.
+    bool raw;
+} median_source_f32;
+
+static inline uint32_t median_source_key_f32(median_source_f32 source, size_t i) {
+    uint32_t value;
+    memcpy(&value, source.elements + i, sizeof value);
+    return source.raw ? median_key_f32(value) : value;
+}
+
+static inline HK_TARGET_KERNEL_LEVEL median_u32xv median_source_keys_f32(median_source_f32 source, size_t i) {
+    median_u32xv value;
+    memcpy(&value, source.elements + i, sizeof value);
+    return source.raw ? median_vector_key_f32(value) : value;
+}
+
+static inline size_t median_digit_f32(uint32_t key, unsigned shift) {
+    return (size_t)(key >> shift) & (MEDIAN_DIGITS - 1);
+}
+
+static HK_TARGET_KERNEL_LEVEL void median_count_f32(median_source_f32 source, unsigned shift, uint32_t *counts) {
+    const size_t n = source.count;
+    const bool ways = n >= MEDIAN_WAYS_MIN_N;
+    memset(counts, 0, (ways ? MEDIAN_WAYS : 1) * MEDIAN_DIGITS * sizeof counts[0]);
+    size_t i = 0;
+    for (; i + MEDIAN_F32_BLOCK <= n; i += MEDIAN_F32_BLOCK) {
+        uint32_t digits[MEDIAN_F32_BLOCK];
+        for (size_t k = 0; k < MEDIAN_F32_BLOCK; k += MEDIAN_F32_LANES) {
+            const median_u32xv digit = (median_source_keys_f32(source, i + k) >> shift) & (MEDIAN_DIGITS - 1);
+            memcpy(digits + k, &digit, sizeof digit);
+        }
+        if (ways) {
+            for (size_t k = 0; k < MEDIAN_F32_BLOCK; k++) counts[k * MEDIAN_DIGITS + digits[k]]++;
+        } else {
+            for (size_t k = 0; k < MEDIAN_F32_BLOCK; k++) counts[digits[k]]++;
+        }
+    }
+    for (; i < n; i++) counts[median_digit_f32(median_source_key_f32(source, i), shift)]++;
+    if (!ways) return;
+    for (size_t w = 1; w < MEDIAN_WAYS; w++) {
+        for (size_t d = 0; d < MEDIAN_DIGITS; d++) counts[d] += counts[w * MEDIAN_DIGITS + d];
+    }
+}
+
+static HK_TARGET_KERNEL_LEVEL bool median_edges_f32(median_source_f32 source, unsigned shift, size_t low_digit,
+                                                    size_t high_digit, uint32_t keys[2]) {
+    uint32_t largest = 0, smallest = UINT32_MAX;
+    bool low_seen = false, high_seen = false;
+    for (size_t i = 0; i < source.count; i++) {
+        const uint32_t key = median_source_key_f32(source, i);
+        const size_t digit = median_digit_f32(key, shift);
+        if (digit == low_digit) {
+            low_seen = true;
+            largest = key > largest ? key : largest;
+        } else if (digit == high_digit) {
+            high_seen = true;
+            smallest = key < smallest ? key : smallest;
+        }
+    }
+    keys[0] = largest;
+    keys[1] = smallest;
+    return low_seen && high_seen;
+}
+
+static HK_TARGET_KERNEL_LEVEL size_t median_gather_f32(median_source_f32 source, unsigned shift, size_t digit,
+                                                       uint32_t *out, size_t capacity) {
+    const size_t n = source.count;
+    const bool dense = capacity > n >> MEDIAN_DENSE_SHIFT;
+    size_t kept = 0, i = 0;
+    for (; i + MEDIAN_F32_BLOCK <= n; i += MEDIAN_F32_BLOCK) {
+        if (dense) {
+            for (size_t k = 0; k < MEDIAN_F32_BLOCK; k++) {
+                const uint32_t key = median_source_key_f32(source, i + k);
+                out[kept] = key;
+                kept += median_digit_f32(key, shift) == digit;
+            }
+            if (kept > capacity) return capacity + 1;
+            continue;
+        }
+        median_u32xv hits = {0};
+        for (size_t k = 0; k < MEDIAN_F32_BLOCK; k += MEDIAN_F32_LANES) {
+            hits |= (median_u32xv)(((median_source_keys_f32(source, i + k) >> shift) & (MEDIAN_DIGITS - 1)) ==
+                                   (uint32_t)digit);
+        }
+        uint32_t any = 0;
+        for (size_t j = 0; j < MEDIAN_F32_LANES; j++) any |= hits[j];
+        if (!any) continue;
+        for (size_t k = 0; k < MEDIAN_F32_BLOCK; k++) {
+            const uint32_t key = median_source_key_f32(source, i + k);
+            if (median_digit_f32(key, shift) != digit) continue;
+            if (kept == capacity) return capacity + 1;
+            out[kept++] = key;
+        }
+    }
+    for (; i < n; i++) {
+        const uint32_t key = median_source_key_f32(source, i);
+        if (median_digit_f32(key, shift) != digit) continue;
+        if (kept == capacity) return capacity + 1;
+        out[kept++] = key;
+    }
+    return kept;
+}
+
+static void median_sort_keys_f32(uint32_t *v, size_t n) {
+    for (size_t i = 1; i < n; i++) {
+        const uint32_t value = v[i];
+        size_t j = i;
+        for (; j > 0 && v[j - 1] > value; j--) v[j] = v[j - 1];
+        v[j] = value;
+    }
+}
+
+static median_outcome median_select_set_f32(median_source_f32 source, median_range_f32 range, size_t ranks[2],
+                                            uint32_t keys[2]) {
+    uint32_t *counts = malloc(MEDIAN_WAYS * MEDIAN_DIGITS * sizeof(uint32_t));
+    if (counts == NULL) return MEDIAN_NO_MEMORY;
+    uint32_t *owned = NULL;
+    uint32_t *candidates = source.raw ? NULL : (uint32_t *)source.elements;
+    median_outcome outcome = MEDIAN_SELECTED;
+    for (;;) {
+        if (range.low == range.high) {
+            keys[0] = keys[1] = range.low;
+            break;
+        }
+        if (!source.raw && source.count <= MEDIAN_SORT_CANDIDATES) {
+            median_sort_keys_f32(candidates, source.count);
+            keys[0] = candidates[ranks[0]];
+            keys[1] = candidates[ranks[1]];
+            break;
+        }
+        const unsigned varying = 32 - (unsigned)__builtin_clz(range.low ^ range.high);
+        const unsigned shift = varying > MEDIAN_DIGIT_BITS ? varying - MEDIAN_DIGIT_BITS : 0;
+        median_count_f32(source, shift, counts);
+        size_t low_digit = 0, below = 0;
+        while (below + counts[low_digit] <= ranks[0]) below += counts[low_digit++];
+        size_t high_digit = low_digit, below_high = below;
+        while (below_high + counts[high_digit] <= ranks[1]) below_high += counts[high_digit++];
+        if (high_digit != low_digit) {
+            if (!median_edges_f32(source, shift, low_digit, high_digit, keys)) outcome = MEDIAN_CHANGED;
+            break;
+        }
+        const size_t kept = counts[low_digit];
+        if (source.raw) {
+            owned = candidates = malloc((kept + MEDIAN_F32_BLOCK) * sizeof candidates[0]);
+            if (candidates == NULL) {
+                outcome = MEDIAN_NO_MEMORY;
+                break;
+            }
+        }
+        if (median_gather_f32(source, shift, low_digit, candidates, kept) != kept) {
+            outcome = MEDIAN_CHANGED;
+            break;
+        }
+        source = (median_source_f32){candidates, kept, false};
+        median_key_range_f32(candidates, kept, &range);
+        ranks[0] -= below;
+        ranks[1] -= below;
+    }
+    free(owned);
+    free(counts);
+    return outcome;
+}
+
+static bool median_sample_ordered_f32(const hk_any_u32 *x, size_t n, uint32_t sample[MEDIAN_SAMPLE]) {
+    size_t falls = 0, rises = 0;
+    for (size_t j = 0; j < MEDIAN_SAMPLE; j++) {
+        uint32_t bits;
+        memcpy(&bits, x + (2 * j + 1) * n / (2 * MEDIAN_SAMPLE), sizeof bits);
+        sample[j] = median_key_f32(bits);
+        if (j > 0) {
+            falls += sample[j] < sample[j - 1];
+            rises += sample[j] > sample[j - 1];
+        }
+    }
+    if ((falls < rises ? falls : rises) > MEDIAN_SAMPLE_DISORDER) HK_DECLINE(false);
+    if (falls > rises) {
+        for (size_t j = 0; j < MEDIAN_SAMPLE / 2; j++) {
+            const uint32_t swap = sample[j];
+            sample[j] = sample[MEDIAN_SAMPLE - 1 - j];
+            sample[MEDIAN_SAMPLE - 1 - j] = swap;
+        }
+    }
+    median_sort_keys_f32(sample, MEDIAN_SAMPLE);
+    return true;
+}
+
+static HK_TARGET_KERNEL_LEVEL bool median_band_f32(const hk_any_u32 *x, size_t n, uint32_t low, uint32_t high,
+                                                   uint32_t *out, size_t capacity, size_t *below, size_t *kept) {
+    const median_u32xv low_v = (median_u32xv){0} + low, width_v = (median_u32xv){0} + (high - low);
+    const median_u32xv numbers_v = (median_u32xv){0} + MEDIAN_F32_KEY_MINUS_INF;
+    const median_u32xv numbers_width_v = (median_u32xv){0} + (MEDIAN_F32_KEY_PLUS_INF - MEDIAN_F32_KEY_MINUS_INF);
+    median_u32xv nan = {0};
+    median_u32xv under = {0};
+    size_t taken = 0;
+    bool copying = true;
+    size_t i = 0;
+    for (; i + MEDIAN_F32_BLOCK <= n; i += MEDIAN_F32_BLOCK) {
+        median_u32xv hits = {0};
+        for (size_t k = 0; k < MEDIAN_F32_BLOCK; k += MEDIAN_F32_LANES) {
+            median_u32xv v;
+            memcpy(&v, x + i + k, sizeof v);
+            v = median_vector_key_f32(v);
+            nan |= (median_u32xv)(v - numbers_v > numbers_width_v);
+            under += (median_u32xv)(v < low_v);
+            hits |= (median_u32xv)(v - low_v <= width_v);
+        }
+        uint32_t any = 0;
+        for (size_t j = 0; j < MEDIAN_F32_LANES; j++) any |= hits[j];
+        if (!any || !copying) continue;
+        for (size_t k = 0; k < MEDIAN_F32_BLOCK; k++) {
+            uint32_t bits;
+            memcpy(&bits, x + i + k, sizeof bits);
+            const uint32_t key = median_key_f32(bits);
+            out[taken] = key;
+            taken += key - low <= high - low;
+        }
+        if (taken > capacity) copying = false;
+    }
+    uint32_t nans = 0, count = 0;
+    for (size_t j = 0; j < MEDIAN_F32_LANES; j++) {
+        nans |= nan[j];
+        count -= under[j];
+    }
+    for (; i < n; i++) {
+        uint32_t bits;
+        memcpy(&bits, x + i, sizeof bits);
+        const uint32_t key = median_key_f32(bits);
+        nans |= key - MEDIAN_F32_KEY_MINUS_INF > MEDIAN_F32_KEY_PLUS_INF - MEDIAN_F32_KEY_MINUS_INF;
+        count += key < low;
+        if (copying && key - low <= high - low) {
+            if (taken == capacity) {
+                copying = false;
+                continue;
+            }
+            out[taken++] = key;
+        }
+    }
+    if (nans) HK_DECLINE(false);
+    *below = (size_t)count;
+    *kept = copying ? taken : capacity + 1;
+    return true;
+}
+
+static median_band_result median_select_band_f32(const hk_any_u32 *x, size_t n,
+                                                 const uint32_t sample[MEDIAN_SAMPLE], size_t ranks[2],
+                                                 uint32_t keys[2], median_outcome *outcome) {
+    const uint32_t low = sample[MEDIAN_SAMPLE / 2 - 1 - MEDIAN_BAND_MARGIN];
+    const uint32_t high = sample[MEDIAN_SAMPLE / 2 + MEDIAN_BAND_MARGIN];
+    const size_t capacity = n >> MEDIAN_BAND_SHARE_SHIFT;
+    uint32_t *band = malloc((capacity + MEDIAN_F32_BLOCK) * sizeof band[0]);
+    if (band == NULL) {
+        *outcome = MEDIAN_NO_MEMORY;
+        return MEDIAN_BAND_DONE;
+    }
+    size_t below, kept;
+    median_band_result result = MEDIAN_BAND_DONE;
+    if (!median_band_f32(x, n, low, high, band, capacity, &below, &kept)) {
+        *outcome = MEDIAN_HAS_NAN;
+    } else if (kept > capacity || ranks[0] < below || ranks[1] >= below + kept) {
+        result = MEDIAN_BAND_MISSED;
+    } else {
+        size_t band_ranks[2] = {ranks[0] - below, ranks[1] - below};
+        bool falls = false, rises = false;
+        for (size_t i = 1; i < kept && !(falls && rises); i++) {
+            falls |= band[i] < band[i - 1];
+            rises |= band[i] > band[i - 1];
+        }
+        if (!falls || !rises) {
+            for (size_t r = 0; r < 2; r++) keys[r] = band[falls ? kept - 1 - band_ranks[r] : band_ranks[r]];
+            *outcome = MEDIAN_SELECTED;
+        } else {
+            median_range_f32 range;
+            median_key_range_f32(band, kept, &range);
+            *outcome = median_select_set_f32((median_source_f32){band, kept, false}, range, band_ranks, keys);
+        }
+    }
+    free(band);
+    return result;
+}
+
+static median_outcome median_select_f32(const hk_any_u32 *x, size_t n, size_t ranks[2], uint32_t keys[2]) {
+    if (n >= MEDIAN_BAND_MIN_N) {
+        uint32_t sample[MEDIAN_SAMPLE];
+        median_outcome outcome;
+        if (median_sample_ordered_f32(x, n, sample) &&
+            median_select_band_f32(x, n, sample, ranks, keys, &outcome) == MEDIAN_BAND_DONE) {
+            return outcome;
+        }
+    }
+    median_range_f32 range;
+    bool in_order, ascending;
+    if (!median_scan_f32(x, n, &range, &in_order, &ascending)) return MEDIAN_HAS_NAN;
+    if (in_order) {
+        uint32_t first, second;
+        memcpy(&first, x + ranks[0], sizeof first);
+        memcpy(&second, x + ranks[1], sizeof second);
+        first = median_key_f32(first);
+        second = median_key_f32(second);
+        keys[0] = first < second ? first : second;
+        keys[1] = first < second ? second : first;
+        return MEDIAN_SELECTED;
+    }
+    return median_select_set_f32((median_source_f32){x, n, true}, range, ranks, keys);
+}
+
+static bool hk_has_nan_f32(const hk_any_f32 *values, size_t n) {
+    bool seen = false;
+    for (size_t i = 0; i < n; i++) seen |= values[i] != values[i];
+    return seen;
+}
+
+static void median_sort_f32(float *v, size_t n) {
+    for (size_t i = 1; i < n; i++) {
+        const float value = v[i];
+        size_t j = i;
+        for (; j > 0 && v[j - 1] > value; j--) v[j] = v[j - 1];
+        v[j] = value;
+    }
+}
+
+static bool median_raises_f32(float low, float high, float sum, float median) {
+    if (isnan(sum) || (isinf(sum) && !isinf(low) && !isinf(high))) return true;
+    return fabsf(median) <= FLT_MIN && median * 2.0f != sum;
+}
+
+static bool median_has_negative_zero_f32(const hk_any_f32 *v, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (v[i] == 0.0f && signbit(v[i])) return true;
+    }
+    HK_DECLINE(false);
+}
+
+static bool median_middle_by_sort_f32(const hk_any_f32 *data, size_t n, float middle[2]) {
+    if (hk_has_nan_f32(data, n)) HK_DECLINE(false);
+    float sorted[MEDIAN_F64_SORT_MAX_N];
+    memcpy(sorted, data, n * sizeof sorted[0]);
+    median_sort_f32(sorted, n);
+    middle[0] = sorted[(n - 1) / 2];
+    middle[1] = sorted[n / 2];
+    return true;
+}
+
+static bool median_middle_by_select_f32(const hk_any_f32 *data, size_t n, float middle[2]) {
+    size_t ranks[2] = {(n - 1) / 2, n / 2};
+    uint32_t keys[2];
+    median_outcome outcome;
+    HK_BEGIN_NOGIL(n)
+    outcome = median_select_f32((const hk_any_u32 *)data, n, ranks, keys);
+    HK_END_NOGIL
+    if (outcome != MEDIAN_SELECTED) HK_DECLINE(false);
+    middle[0] = median_value_f32(keys[0]);
+    middle[1] = median_value_f32(keys[1]);
+    return true;
+}
+
+static HK_NOINLINE PyObject *try_median_f32(PyArrayObject *x) {
+    const npy_intp n = PyArray_SIZE(x);
+    if (n < 1 || n > MEDIAN_F64_MAX_N) HK_DECLINE(NULL);
+    const hk_any_f32 *data = PyArray_DATA(x);
+    float middle[2];
+    const bool found = n <= MEDIAN_F64_SORT_MAX_N ? median_middle_by_sort_f32(data, (size_t)n, middle)
+                                                  : median_middle_by_select_f32(data, (size_t)n, middle);
+    if (!found) HK_DECLINE(NULL);
+    float median = middle[0];
+    if (n % 2 == 0) {
+        const float sum = middle[0] + middle[1];
+        median = sum / 2.0f;
+        if (median_raises_f32(middle[0], middle[1], sum, median)) HK_DECLINE(NULL);
+        hk_clear_float_flags();
+    }
+    if (median == 0.0f && median_has_negative_zero_f32(data, (size_t)n)) HK_DECLINE(NULL);
+    PyObject *result = hk_scalar(NPY_FLOAT, (void *)&median);
+    if (result != NULL) hk_take(HK_MEDIAN_F32);
+    return result;
+}
+
 // np.median(x) and np.median(x, axis=None). The array's type is tested
 // first, so that a call left to NumPy costs that test, at most a look at the
 // arguments, and a count. Every call not taken is counted.
 static PyObject *call_median(HK_VECTORCALL_PARAMETERS) {
     const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
-    if (nargs >= 1 && hk_is_flat(args[0], NPY_DOUBLE) && median_arguments_are_plain(args, nargs, kwnames)) {
-        PyObject *result = try_median((PyArrayObject *)args[0]);
-        if (result != NULL) return result;
+    if (nargs >= 1 && median_arguments_are_plain(args, nargs, kwnames)) {
+        if (hk_is_flat(args[0], NPY_DOUBLE)) {
+            PyObject *result = try_median((PyArrayObject *)args[0]);
+            if (result != NULL) return result;
+        } else if (hk_is_flat(args[0], NPY_FLOAT)) {
+            PyObject *result = try_median_f32((PyArrayObject *)args[0]);
+            if (result != NULL) return result;
+        }
     }
     hk_pass(HK_OP_MEDIAN);
     return functions[F_MEDIAN].original(callable, args, nargsf, kwnames);
@@ -2812,6 +3515,10 @@ typedef struct {
     // True when np.quantile was given whole numbers only, each 0 or 1: NumPy
     // then takes the element of rank (n - 1) * q, without interpolating.
     bool whole;
+    // True when q was a Python float or int scalar (NumPy's weak_q=True).
+    bool weak_q;
+    // True when q was an np.float32 scalar or 0D/1D float32 array.
+    bool q_is_f32;
 } quantile_q;
 
 // One quantile as NumPy's _get_indexes and _get_gamma give it: the ranks of
@@ -3122,11 +3829,247 @@ static bool quantile_number(PyObject *item, long whole_max, double *value, bool 
 // smallest normal number: (n - 1) * q, or the division, could underflow,
 // which NumPy reports under np.errstate. False for anything
 // else, with nothing allocated.
-static bool quantile_read(PyObject *given, bool percent, quantile_q *q) {
+static HK_TARGET_KERNEL_LEVEL bool quantile_gather_f32(median_source_f32 source, unsigned shift,
+                                                       const quantile_group *groups, size_t count, uint32_t *out,
+                                                       size_t total, quantile_work *work) {
+    const size_t n = source.count;
+    const size_t ways = n >= MEDIAN_WAYS_MIN_N ? MEDIAN_WAYS : 1;
+    const size_t runs = count + 1;
+    uint64_t *next = malloc(2 * ways * runs * sizeof *next);
+    if (next == NULL) HK_DECLINE(false);
+    uint64_t *end = next + ways * runs;
+    memset(work->run, 0, sizeof work->run);
+    size_t offset = 0;
+    for (size_t w = 0; w < ways; w++) next[w * runs] = end[w * runs] = total;
+    for (size_t g = 0; g < count; g++) {
+        const size_t digit = groups[g].digit;
+        work->run[digit] = (uint32_t)(g + 1);
+        size_t others = 0;
+        for (size_t w = 1; w < ways; w++) others += work->counts[w * MEDIAN_DIGITS + digit];
+        for (size_t w = 0; w < ways; w++) {
+            const size_t length = w == 0 ? groups[g].size - others : work->counts[w * MEDIAN_DIGITS + digit];
+            next[w * runs + g + 1] = offset;
+            offset += length;
+            end[w * runs + g + 1] = offset;
+        }
+    }
+    const uint32_t *run = work->run;
+    size_t i = 0;
+    for (; i + MEDIAN_F32_BLOCK <= n; i += MEDIAN_F32_BLOCK) {
+        uint32_t keys[MEDIAN_F32_BLOCK], digits[MEDIAN_F32_BLOCK];
+        for (size_t k = 0; k < MEDIAN_F32_BLOCK; k += MEDIAN_F32_LANES) {
+            const median_u32xv key = median_source_keys_f32(source, i + k);
+            const median_u32xv digit = (key >> shift) & (MEDIAN_DIGITS - 1);
+            memcpy(keys + k, &key, sizeof key);
+            memcpy(digits + k, &digit, sizeof digit);
+        }
+        for (size_t k = 0; k < MEDIAN_F32_BLOCK; k++) {
+            const size_t at = (ways == 1 ? 0 : k * runs) + run[digits[k]];
+            const uint64_t place = next[at], last = end[at];
+            out[place < last ? place : last] = keys[k];
+            next[at] = place + 1;
+        }
+    }
+    for (; i < n; i++) {
+        const uint32_t key = median_source_key_f32(source, i);
+        const size_t at = run[median_digit_f32(key, shift)];
+        const uint64_t place = next[at], last = end[at];
+        out[place < last ? place : last] = key;
+        next[at] = place + 1;
+    }
+    bool exact = true;
+    for (size_t w = 0; w < ways; w++) {
+        for (size_t r = 1; r < runs; r++) exact &= next[w * runs + r] == end[w * runs + r];
+    }
+    free(next);
+    return exact;
+}
+
+static median_outcome quantile_select_set_f32(median_source_f32 source, median_range_f32 range, const size_t *ranks,
+                                              size_t count, size_t base, uint32_t *keys, quantile_work *work) {
+    if (range.low == range.high) {
+        for (size_t i = 0; i < count; i++) keys[i] = range.low;
+        return MEDIAN_SELECTED;
+    }
+    if (!source.raw && source.count <= MEDIAN_SORT_CANDIDATES) {
+        uint32_t *set = (uint32_t *)source.elements;
+        median_sort_keys_f32(set, source.count);
+        for (size_t i = 0; i < count; i++) keys[i] = set[ranks[i] - base];
+        return MEDIAN_SELECTED;
+    }
+    const unsigned varying = 32 - (unsigned)__builtin_clz(range.low ^ range.high);
+    const unsigned shift = varying > MEDIAN_DIGIT_BITS ? varying - MEDIAN_DIGIT_BITS : 0;
+    median_count_f32(source, shift, work->counts);
+    quantile_group *groups = malloc(count * sizeof *groups);
+    if (groups == NULL) return MEDIAN_NO_MEMORY;
+    size_t found = 0, digit = 0, below = 0;
+    for (size_t i = 0; i < count; i++) {
+        const size_t rank = ranks[i] - base;
+        while (below + work->counts[digit] <= rank) below += work->counts[digit++];
+        if (found == 0 || groups[found - 1].digit != digit) {
+            groups[found++] = (quantile_group){digit, below, work->counts[digit], i, 0};
+        }
+        groups[found - 1].ranks++;
+    }
+    median_outcome outcome = MEDIAN_SELECTED;
+    uint32_t *buffer;
+    bool owned;
+    if (found == 1) {
+        const size_t size = groups[0].size;
+        owned = source.raw;
+        buffer = owned ? malloc((size + MEDIAN_F32_BLOCK) * sizeof *buffer) : (uint32_t *)source.elements;
+        if (buffer == NULL) outcome = MEDIAN_NO_MEMORY;
+        else if (median_gather_f32(source, shift, groups[0].digit, buffer, size) != size) outcome = MEDIAN_CHANGED;
+    } else {
+        size_t total = 0;
+        for (size_t g = 0; g < found; g++) total += groups[g].size;
+        owned = true;
+        buffer = malloc((total + 1) * sizeof *buffer);
+        if (buffer == NULL) outcome = MEDIAN_NO_MEMORY;
+        else if (!quantile_gather_f32(source, shift, groups, found, buffer, total, work)) outcome = MEDIAN_CHANGED;
+    }
+    size_t offset = 0;
+    for (size_t g = 0; outcome == MEDIAN_SELECTED && g < found; g++) {
+        const quantile_group group = groups[g];
+        median_range_f32 sub;
+        median_key_range_f32(buffer + offset, group.size, &sub);
+        outcome = quantile_select_set_f32((median_source_f32){buffer + offset, group.size, false}, sub,
+                                          ranks + group.first, group.ranks, base + group.below, keys + group.first,
+                                          work);
+        offset += group.size;
+    }
+    if (owned) free(buffer);
+    free(groups);
+    return outcome;
+}
+
+static median_outcome quantile_select_f32(const hk_any_u32 *x, size_t n, const size_t *ranks, size_t count,
+                                          uint32_t *keys) {
+    median_range_f32 range;
+    bool in_order, ascending;
+    if (!median_scan_f32(x, n, &range, &in_order, &ascending)) return MEDIAN_HAS_NAN;
+    if (in_order) {
+        for (size_t i = 0; i < count; i++) {
+            uint32_t bits;
+            memcpy(&bits, x + (ascending ? ranks[i] : n - 1 - ranks[i]), sizeof bits);
+            keys[i] = median_key_f32(bits);
+        }
+        return MEDIAN_SELECTED;
+    }
+    quantile_work *work = malloc(sizeof *work);
+    if (work == NULL) return MEDIAN_NO_MEMORY;
+    const median_outcome outcome =
+        quantile_select_set_f32((median_source_f32){x, n, true}, range, ranks, count, 0, keys, work);
+    free(work);
+    return outcome;
+}
+
+static bool quantile_has_both_zeros_f32(const hk_any_u32 *x, size_t n) {
+    bool plus = false, minus = false;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t bits;
+        memcpy(&bits, x + i, sizeof bits);
+        plus |= bits == 0;
+        minus |= bits == MEDIAN_F32_KEY_TOP;
+    }
+    return plus && minus;
+}
+
+static inline bool quantile_add_raises_f32(float a, float b, float result) {
+    return isnan(result) || (isinf(result) && isfinite(a) && isfinite(b));
+}
+
+static inline bool quantile_multiply_raises_f32(float a, float b, float result) {
+    if (isnan(result)) return true;
+    if (isinf(result)) return isfinite(a) && isfinite(b);
+    return a != 0.0f && b != 0.0f && fabsf(result) <= FLT_MIN;
+}
+
+static bool quantile_lerp_f32(float a, float b, float t, float *result) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const float difference = b - a;
+    if (quantile_add_raises_f32(b, a, difference)) HK_DECLINE(false);
+    const float low_part = difference * t;
+    if (quantile_multiply_raises_f32(difference, t, low_part)) HK_DECLINE(false);
+    float value = a + low_part;
+    if (quantile_add_raises_f32(a, low_part, value)) HK_DECLINE(false);
+    const float rest = 1.0f - t;
+    const float high_part = difference * rest;
+    if (quantile_multiply_raises_f32(difference, rest, high_part)) HK_DECLINE(false);
+    if (t >= 0.5f) {
+        value = b - high_part;
+        if (quantile_add_raises_f32(b, high_part, value)) HK_DECLINE(false);
+    }
+    *result = value;
+    return true;
+}
+
+// NumPy's _lerp for float32 input with weak_q (Python float or int scalar):
+// diff, t_f, rest_f and interpolation run in float32, while `t >= 0.5` is
+// evaluated on the float64 weight `t`.
+static bool quantile_lerp_f32_weak(float a, float b, double t, float *result) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const float difference = b - a;
+    if (quantile_add_raises_f32(b, a, difference)) HK_DECLINE(false);
+    const double t_mag = fabs(t);
+    if (t != 0.0 && (t_mag < (double)FLT_MIN || t_mag >= HK_FLOAT32_OVERFLOW)) HK_DECLINE(false);
+    const float t_f = (float)t;
+    const float low_part = difference * t_f;
+    if (quantile_multiply_raises_f32(difference, t_f, low_part)) HK_DECLINE(false);
+    float value = a + low_part;
+    if (quantile_add_raises_f32(a, low_part, value)) HK_DECLINE(false);
+    const double rest_d = 1.0 - t;
+    const double rest_mag = fabs(rest_d);
+    if (rest_d != 0.0 && (rest_mag < (double)FLT_MIN || rest_mag >= HK_FLOAT32_OVERFLOW)) HK_DECLINE(false);
+    const float rest_f = (float)rest_d;
+    const float high_part = difference * rest_f;
+    if (quantile_multiply_raises_f32(difference, rest_f, high_part)) HK_DECLINE(false);
+    if (t >= 0.5) {
+        value = b - high_part;
+        if (quantile_add_raises_f32(b, high_part, value)) HK_DECLINE(false);
+    }
+    *result = value;
+    return true;
+}
+
+// NumPy's _lerp for float32 input with non-weak float64 q: diff_b_a is computed
+// in float32 first, then promoted with a and b to float64 for interpolation.
+static bool quantile_lerp_f32_to_f64(float a, float b, double t, double *result) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const float diff_f32 = b - a;
+    if (quantile_add_raises_f32(b, a, diff_f32)) HK_DECLINE(false);
+    const double difference = (double)diff_f32;
+    const double ad = (double)a, bd = (double)b;
+    const double low_part = difference * t;
+    if (quantile_multiply_raises(difference, t, low_part)) HK_DECLINE(false);
+    double value = ad + low_part;
+    if (quantile_add_raises(ad, low_part, value)) HK_DECLINE(false);
+    const double rest = 1.0 - t;
+    const double high_part = difference * rest;
+    if (quantile_multiply_raises(difference, rest, high_part)) HK_DECLINE(false);
+    if (t >= 0.5) {
+        value = bd - high_part;
+        if (quantile_add_raises(bd, high_part, value)) HK_DECLINE(false);
+    }
+    *result = value;
+    return true;
+}
+
+static bool quantile_read(PyObject *given, bool percent, bool input_f32, quantile_q *q) {
     const long whole_max = percent ? PERCENTILE_WHOLE_MAX : QUANTILE_WHOLE_MAX;
     PyObject *const *items = NULL;
     const double *numbers = NULL;
+    const float *f32_numbers = NULL;
+    float f32_scalar = 0.0f;
     size_t count;
+    q->weak_q = false;
+    q->q_is_f32 = false;
     if (PyList_CheckExact(given) || PyTuple_CheckExact(given)) {
         const Py_ssize_t length = PySequence_Fast_GET_SIZE(given);
         if (length < 1 || length > QUANTILE_MAX_COUNT) HK_DECLINE(false);
@@ -3135,25 +4078,49 @@ static bool quantile_read(PyObject *given, bool percent, quantile_q *q) {
         q->dims = 1;
     } else if (hk_is_plain_array(given)) {
         PyArrayObject *array = (PyArrayObject *)given;
-        if (!hk_is_flat_or_0d(given, NPY_DOUBLE) || PyArray_NDIM(array) > 1) HK_DECLINE(false);
-        const npy_intp length = PyArray_SIZE(array);
-        if (length < 1 || length > QUANTILE_MAX_COUNT) HK_DECLINE(false);
-        numbers = PyArray_DATA(array);
-        count = (size_t)length;
-        q->dims = PyArray_NDIM(array);
+        if (PyArray_NDIM(array) > 1) HK_DECLINE(false);
+        if (input_f32 && hk_is_flat_or_0d(given, NPY_FLOAT)) {
+            const npy_intp length = PyArray_SIZE(array);
+            if (length < 1 || length > QUANTILE_MAX_COUNT) HK_DECLINE(false);
+            f32_numbers = PyArray_DATA(array);
+            count = (size_t)length;
+            q->dims = PyArray_NDIM(array);
+            q->q_is_f32 = true;
+        } else if (hk_is_flat_or_0d(given, NPY_DOUBLE)) {
+            const npy_intp length = PyArray_SIZE(array);
+            if (length < 1 || length > QUANTILE_MAX_COUNT) HK_DECLINE(false);
+            numbers = PyArray_DATA(array);
+            count = (size_t)length;
+            q->dims = PyArray_NDIM(array);
+        } else {
+            HK_DECLINE(false);
+        }
+    } else if (input_f32 && Py_IS_TYPE(given, &PyFloat32ArrType_Type)) {
+        f32_scalar = PyArrayScalar_VAL(given, Float32);
+        f32_numbers = &f32_scalar;
+        count = 1;
+        q->dims = 0;
+        q->q_is_f32 = true;
     } else {
         items = &given;
         count = 1;
         q->dims = 0;
+        q->weak_q = PyFloat_CheckExact(given) || PyLong_CheckExact(given);
     }
     q->values = malloc(count * sizeof q->values[0]);
     if (q->values == NULL) HK_DECLINE(false);
     q->count = count;
-    // A sequence of whole numbers only becomes an int64 array; one float
-    // among them makes it float64.
-    bool all_whole = numbers == NULL;
+    bool all_whole = numbers == NULL && f32_numbers == NULL;
     size_t i = 0;
     for (; i < count; i++) {
+        if (f32_numbers != NULL) {
+            const float given_f32 = f32_numbers[i];
+            const float value_f32 = percent ? given_f32 / 100.0f : given_f32;
+            if (isnan(value_f32) || value_f32 < 0.0f || value_f32 > 1.0f) break;
+            if (given_f32 != 0.0f && (percent ? fabsf(value_f32) <= FLT_MIN : fabsf(value_f32) < FLT_MIN)) break;
+            q->values[i] = (double)value_f32;
+            continue;
+        }
         double given_value;
         bool whole = false;
         if (numbers != NULL) given_value = numbers[i];
@@ -3161,9 +4128,6 @@ static bool quantile_read(PyObject *given, bool percent, quantile_q *q) {
         all_whole &= whole;
         const double value = percent ? given_value / PERCENT : given_value;
         if (isnan(value) || value < 0.0 || value > 1.0) break;
-        // (n - 1) * q of a q from the smallest normal number up is not tiny.
-        // A quotient that is the smallest normal number may have been tiny
-        // before it was rounded, which is when some processors detect it.
         if (given_value != 0.0 && (percent ? fabs(value) <= DBL_MIN : fabs(value) < DBL_MIN)) break;
         q->values[i] = value;
     }
@@ -3171,8 +4135,6 @@ static bool quantile_read(PyObject *given, bool percent, quantile_q *q) {
         free(q->values);
         HK_DECLINE(false);
     }
-    // np.percentile divides whole numbers too, so its quantiles are never
-    // whole.
     q->whole = all_whole && !percent;
     return true;
 }
@@ -3313,42 +4275,126 @@ static bool quantile_values_with(const double *data, size_t n, const quantile_q 
 // quantile of the whole array, else a new float64 array of the quantiles'
 // shape followed by the axes of length 1 NumPy keeps. NULL with no exception
 // set for a call that is NumPy's.
+// Compute virtual indexes and weights for float32 q against float32 input.
+static void quantile_points_f32(const quantile_q *q, size_t n, quantile_point *points) {
+    const float last = (float)(n - 1);
+    for (size_t i = 0; i < q->count; i++) {
+        const float virtual_index = last * (float)q->values[i];
+        double previous;
+        if (virtual_index >= last) {
+            points[i].low = points[i].high = n - 1;
+            previous = -1.0;
+        } else {
+            points[i].low = (size_t)floorf(virtual_index);
+            points[i].high = points[i].low + 1;
+            previous = (double)points[i].low;
+        }
+        // NumPy's _get_gamma subtracts intp (promoting to float64) then casts back to float32.
+        points[i].gamma = (double)(float)((double)virtual_index - previous);
+    }
+}
+
+static bool quantile_values_f32_with(const float *data, size_t n, const quantile_q *q, quantile_point *points,
+                                     size_t *ranks, uint32_t *keys, void *results, bool out_f32) {
+    const size_t count = q->count;
+    if (q->q_is_f32) quantile_points_f32(q, n, points);
+    else quantile_points(q, n, points);
+    for (size_t i = 0; i < count; i++) {
+        ranks[2 * i] = points[i].low;
+        ranks[2 * i + 1] = points[i].high;
+    }
+    qsort(ranks, 2 * count, sizeof *ranks, quantile_compare_ranks);
+    size_t distinct = 1;
+    for (size_t i = 1; i < 2 * count; i++) {
+        if (ranks[i] != ranks[distinct - 1]) ranks[distinct++] = ranks[i];
+    }
+    median_outcome outcome;
+    HK_BEGIN_NOGIL(n)
+    outcome = quantile_select_f32((const hk_any_u32 *)data, n, ranks, distinct, keys);
+    HK_END_NOGIL
+    if (outcome != MEDIAN_SELECTED) HK_DECLINE(false);
+    bool zero = false, raises = false;
+    float *rf = out_f32 ? (float *)results : NULL;
+    double *rd = out_f32 ? NULL : (double *)results;
+    for (size_t i = 0; i < count && !raises; i++) {
+        const float low = median_value_f32(keys[quantile_find(ranks, distinct, points[i].low)]);
+        const float high = median_value_f32(keys[quantile_find(ranks, distinct, points[i].high)]);
+        zero |= low == 0.0f || high == 0.0f;
+        if (q->whole) rf[i] = low;
+        else if (q->q_is_f32) raises = !quantile_lerp_f32(low, high, (float)points[i].gamma, &rf[i]);
+        else if (q->weak_q) raises = !quantile_lerp_f32_weak(low, high, points[i].gamma, &rf[i]);
+        else raises = !quantile_lerp_f32_to_f64(low, high, points[i].gamma, &rd[i]);
+    }
+    hk_clear_float_flags();
+    return !raises && !(zero && quantile_has_both_zeros_f32((const hk_any_u32 *)data, n));
+}
+
+static bool quantile_values_f32(const float *data, size_t n, const quantile_q *q, void *results, bool out_f32) {
+    const size_t count = q->count;
+    quantile_point *points = malloc(count * sizeof *points);
+    size_t *ranks = malloc(2 * count * sizeof *ranks);
+    uint32_t *keys = malloc(2 * count * sizeof *keys);
+    const bool done = points != NULL && ranks != NULL && keys != NULL &&
+                      quantile_values_f32_with(data, n, q, points, ranks, keys, results, out_f32);
+    free(points);
+    free(ranks);
+    free(keys);
+    return done;
+}
+
 static HK_NOINLINE PyObject *try_quantile(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, bool percent) {
     PyObject *bound[Q_PARAMETERS];
     if (!hk_bind_arguments(args, nargs, kwnames, QUANTILE_PARAMETER_NAMES, Q_PARAMETERS, QUANTILE_MAX_POSITIONAL,
                            bound)) {
         HK_DECLINE(NULL);
     }
-    if (bound[Q_A] == NULL || bound[Q_Q] == NULL || !hk_is_flat(bound[Q_A], NPY_DOUBLE)) HK_DECLINE(NULL);
+    if (bound[Q_A] == NULL || bound[Q_Q] == NULL) HK_DECLINE(NULL);
+    const bool input_f32 = hk_is_flat(bound[Q_A], NPY_FLOAT);
+    if (!input_f32 && !hk_is_flat(bound[Q_A], NPY_DOUBLE)) HK_DECLINE(NULL);
     PyObject *method = bound[Q_METHOD];
     if (method != NULL && !(PyUnicode_CheckExact(method) && hk_text_is(method, QUANTILE_METHOD))) HK_DECLINE(NULL);
     PyArrayObject *x = (PyArrayObject *)bound[Q_A];
     const npy_intp n = PyArray_SIZE(x);
-    // NumPy raises for an empty array; the selection counts in 32 bits.
     if (n < 1 || n > MEDIAN_F64_MAX_N) HK_DECLINE(NULL);
     int ones;
     if (!quantile_axis(x, bound[Q_AXIS], &ones)) HK_DECLINE(NULL);
     quantile_q q;
-    if (!quantile_read(bound[Q_Q], percent, &q)) HK_DECLINE(NULL);
+    if (!quantile_read(bound[Q_Q], percent, input_f32, &q)) HK_DECLINE(NULL);
+    if (input_f32 && q.q_is_f32 && n - 1 > HK_EXACT_FLOAT32_INT_LIMIT) {
+        free(q.values);
+        HK_DECLINE(NULL);
+    }
+    const bool out_f32 = input_f32 && (q.whole || q.weak_q || q.q_is_f32);
+    const int out_type = out_f32 ? NPY_FLOAT : NPY_DOUBLE;
+    const size_t out_elem = out_f32 ? sizeof(float) : sizeof(double);
     PyObject *result = NULL;
-    double single;
-    double *results = q.dims + ones == 0 ? &single : malloc(q.count * sizeof *results);
-    if (results != NULL && quantile_values(PyArray_DATA(x), (size_t)n, &q, results)) {
+    double single_d;
+    float single_f;
+    void *single_ptr = out_f32 ? (void *)&single_f : (void *)&single_d;
+    void *results = q.dims + ones == 0 ? single_ptr : malloc(q.count * out_elem);
+    const bool ok = results != NULL &&
+                    (input_f32 ? quantile_values_f32(PyArray_DATA(x), (size_t)n, &q, results, out_f32)
+                               : quantile_values(PyArray_DATA(x), (size_t)n, &q, (double *)results));
+    if (ok) {
         if (q.dims + ones == 0) {
-            result = hk_scalar(NPY_DOUBLE, &single);
+            result = hk_scalar(out_type, single_ptr);
         } else {
             npy_intp shape[NPY_MAXDIMS];
             int dims = 0;
             if (q.dims == 1) shape[dims++] = (npy_intp)q.count;
             for (int d = 0; d < ones; d++) shape[dims++] = 1;
-            result = PyArray_SimpleNew(dims, shape, NPY_DOUBLE);
+            result = PyArray_SimpleNew(dims, shape, out_type);
             if (result == NULL) PyErr_Clear();
-            else memcpy(PyArray_DATA((PyArrayObject *)result), results, q.count * sizeof *results);
+            else memcpy(PyArray_DATA((PyArrayObject *)result), results, q.count * out_elem);
         }
     }
-    if (results != &single) free(results);
+    if (results != single_ptr) free(results);
     free(q.values);
-    if (result != NULL) hk_take(percent ? HK_PERCENTILE_F64 : HK_QUANTILE_F64);
+    if (result != NULL) {
+        const hk_kernel k = input_f32 ? (percent ? HK_PERCENTILE_F32 : HK_QUANTILE_F32)
+                                      : (percent ? HK_PERCENTILE_F64 : HK_QUANTILE_F64);
+        hk_take(k);
+    }
     return result;
 }
 
@@ -3581,6 +4627,174 @@ static HK_NOINLINE PyObject *unique_values(PyArrayObject *x) {
     return result;
 }
 
+// Minimum element count for the wide-range radix np.unique path.
+#define UNIQUE_RADIX_MIN_N 256
+// Evenly-spaced sample size used to gate plain/counts wide-range radix unique.
+#define UNIQUE_RADIX_SAMPLE 64
+// Minimum distinct count in the sample before plain/counts takes radix sort.
+#define UNIQUE_RADIX_MIN_DISTINCT 16
+
+typedef int32_t unique_i32xv __attribute__((vector_size(UNIQUE_SCAN_VECTOR_BYTES)));
+#define UNIQUE_SCAN_LANES_I32 (UNIQUE_SCAN_VECTOR_BYTES / sizeof(int32_t))
+#define UNIQUE_SCAN_STEP_I32 (UNIQUE_SCAN_VECTORS * UNIQUE_SCAN_LANES_I32)
+
+static HK_TARGET_KERNEL_LEVEL void unique_range_i32(const hk_any_i32 *x, size_t n, int32_t *smallest,
+                                                    int32_t *largest) {
+    int32_t lo = x[0], hi = x[0];
+    if (n >= UNIQUE_SCAN_STEP_I32) {
+        unique_i32xv low[UNIQUE_SCAN_VECTORS], high[UNIQUE_SCAN_VECTORS];
+        for (size_t k = 0; k < UNIQUE_SCAN_VECTORS; k++) {
+            memcpy(&low[k], x + k * UNIQUE_SCAN_LANES_I32, sizeof low[k]);
+            high[k] = low[k];
+        }
+        for (size_t i = 0;; i += UNIQUE_SCAN_STEP_I32) {
+            if (i > n - UNIQUE_SCAN_STEP_I32) i = n - UNIQUE_SCAN_STEP_I32;
+            for (size_t k = 0; k < UNIQUE_SCAN_VECTORS; k++) {
+                unique_i32xv v;
+                memcpy(&v, x + i + k * UNIQUE_SCAN_LANES_I32, sizeof v);
+                const unique_i32xv below = (unique_i32xv)(v < low[k]), above = (unique_i32xv)(v > high[k]);
+                low[k] = (v & below) | (low[k] & ~below);
+                high[k] = (v & above) | (high[k] & ~above);
+            }
+            if (i == n - UNIQUE_SCAN_STEP_I32) break;
+        }
+        for (size_t k = 0; k < UNIQUE_SCAN_VECTORS; k++) {
+            for (size_t j = 0; j < UNIQUE_SCAN_LANES_I32; j++) {
+                lo = low[k][j] < lo ? low[k][j] : lo;
+                hi = high[k][j] > hi ? high[k][j] : hi;
+            }
+        }
+    } else {
+        for (size_t i = 1; i < n; i++) {
+            lo = x[i] < lo ? x[i] : lo;
+            hi = x[i] > hi ? x[i] : hi;
+        }
+    }
+    *smallest = lo;
+    *largest = hi;
+}
+
+static bool unique_narrow_range_i32(const hk_any_i32 *x, npy_intp n, int64_t *smallest, npy_intp *span) {
+    int32_t lo, hi;
+    {
+        HK_BEGIN_NOGIL(n)
+        unique_range_i32(x, (size_t)n, &lo, &hi);
+        HK_END_NOGIL
+    }
+    const uint64_t width = (uint64_t)(int64_t)hi - (uint64_t)(int64_t)lo;
+    const npy_intp limit = n > UNIQUE_FREE_SPAN ? n : UNIQUE_FREE_SPAN;
+    if (width >= (uint64_t)limit) HK_DECLINE(false);
+    *smallest = (int64_t)lo;
+    *span = (npy_intp)width + 1;
+    return true;
+}
+
+static HK_NOINLINE PyObject *unique_values_i32(PyArrayObject *x, int64_t smallest, npy_intp span) {
+    const npy_intp n = PyArray_SIZE(x);
+    const hk_any_i32 *data = PyArray_DATA(x);
+    int32_t on_stack[UNIQUE_FREE_SPAN];
+    int32_t *table = span <= UNIQUE_FREE_SPAN ? on_stack : malloc((size_t)span * sizeof(int32_t));
+    if (table == NULL) HK_DECLINE(NULL);
+    npy_intp count;
+    {
+        HK_BEGIN_NOGIL(n)
+        count = (npy_intp)unique_i32((const int32_t *)data, table, (size_t)n, smallest, (size_t)span);
+        HK_END_NOGIL
+    }
+    PyObject *result = PyArray_SimpleNew(1, &count, NPY_INT32);
+    if (result != NULL) memcpy(PyArray_DATA((PyArrayObject *)result), table, (size_t)count * sizeof(int32_t));
+    if (table != on_stack) free(table);
+    if (result == NULL) {
+        PyErr_Clear();
+        HK_DECLINE(NULL);
+    }
+    hk_take(HK_UNIQUE_I32);
+    return result;
+}
+
+// Value-only LSD radix sort for wide-range unique on uint64_t or uint32_t keys.
+// Sorts `buf0[0..n)` in place using `buf1[0..n)` as scratch.
+#define UNIQUE_RADIX_SORT_IMPL(fn, utype, bits_total, max_passes, ctz_fn, clz_fn)            \
+    static void fn(utype *buf0, utype *buf1, size_t n) {                                     \
+        utype any = 0, all = ~(utype)0;                                                      \
+        for (size_t i = 0; i < n; i++) {                                                     \
+            any |= buf0[i];                                                                  \
+            all &= buf0[i];                                                                  \
+        }                                                                                    \
+        const utype differ = any ^ all;                                                      \
+        if (!differ) return;                                                                 \
+        const int lo = ctz_fn(differ), w = (bits_total - clz_fn(differ)) - lo;               \
+        const int target = n < 2048 ? 8 : 11;                                                \
+        int bits[max_passes], off[max_passes], passes = 0;                                   \
+        for (int rest = w; rest > 0;) {                                                      \
+            const int left = (rest + target - 1) / target, d = (rest + left - 1) / left;     \
+            bits[passes++] = d;                                                              \
+            rest -= d;                                                                       \
+        }                                                                                    \
+        off[0] = 0;                                                                          \
+        for (int j = 1; j < passes; j++) off[j] = off[j - 1] + bits[j - 1];                  \
+        uint32_t h[max_passes][1 << 11];                                                     \
+        utype m[max_passes];                                                                 \
+        for (int j = 0; j < passes; j++) {                                                   \
+            m[j] = ((utype)1 << bits[j]) - 1;                                                \
+            memset(h[j], 0, (size_t)(m[j] + 1) * sizeof(uint32_t));                          \
+        }                                                                                    \
+        for (size_t i = 0; i < n; i++) {                                                     \
+            const utype kw = buf0[i] >> lo;                                                  \
+            for (int j = 0; j < passes; j++) h[j][(kw >> off[j]) & m[j]]++;                  \
+        }                                                                                    \
+        const utype first_kw = buf0[0] >> lo;                                                \
+        int live[max_passes], nlive = 0;                                                     \
+        for (int j = 0; j < passes; j++) {                                                   \
+            if (h[j][(first_kw >> off[j]) & m[j]] == n) continue;                            \
+            live[nlive++] = j;                                                               \
+            uint32_t start = 0;                                                              \
+            for (size_t v = 0; v <= (size_t)m[j]; v++) {                                     \
+                const uint32_t c = h[j][v];                                                  \
+                h[j][v] = start;                                                             \
+                start += c;                                                                  \
+            }                                                                                \
+        }                                                                                    \
+        utype *src = buf0, *dst = buf1;                                                      \
+        for (int q = 0; q < nlive; q++) {                                                    \
+            const int j = live[q];                                                           \
+            uint32_t *c = h[j];                                                              \
+            const utype mj = m[j];                                                           \
+            const int sh = lo + off[j];                                                      \
+            for (size_t i = 0; i < n; i++) {                                                 \
+                const utype v = src[i];                                                      \
+                dst[c[(v >> sh) & mj]++] = v;                                                \
+            }                                                                                \
+            utype *tmp = src;                                                                \
+            src = dst;                                                                       \
+            dst = tmp;                                                                       \
+        }                                                                                    \
+        if (src != buf0) memcpy(buf0, src, n * sizeof(utype));                               \
+    }
+
+UNIQUE_RADIX_SORT_IMPL(unique_radix_sort_u64, uint64_t, 64, 8, __builtin_ctzll, __builtin_clzll)
+UNIQUE_RADIX_SORT_IMPL(unique_radix_sort_u32, uint32_t, 32, 4, __builtin_ctz, __builtin_clz)
+
+// Return true when an evenly-spaced sample of UNIQUE_RADIX_SAMPLE elements has
+// at least UNIQUE_RADIX_MIN_DISTINCT distinct values.
+#define UNIQUE_RADIX_SAMPLE_HIGH(fn, any_type, c_type)                                       \
+    static bool fn(const any_type *x, npy_intp n) {                                          \
+        c_type sample[UNIQUE_RADIX_SAMPLE];                                                  \
+        const npy_intp step = n / UNIQUE_RADIX_SAMPLE;                                       \
+        for (int j = 0; j < UNIQUE_RADIX_SAMPLE; j++) {                                      \
+            const c_type v = x[j * step];                                                    \
+            int k = j;                                                                       \
+            for (; k > 0 && sample[k - 1] > v; k--) sample[k] = sample[k - 1];               \
+            sample[k] = v;                                                                   \
+        }                                                                                    \
+        int distinct = 1;                                                                    \
+        for (int j = 1; j < UNIQUE_RADIX_SAMPLE; j++) distinct += sample[j] != sample[j - 1];\
+        return distinct >= UNIQUE_RADIX_MIN_DISTINCT;                                        \
+    }
+
+UNIQUE_RADIX_SAMPLE_HIGH(unique_sample_high_i64, hk_any_i64, int64_t)
+UNIQUE_RADIX_SAMPLE_HIGH(unique_sample_high_i32, hk_any_i32, int32_t)
+
 // The parts of np.unique's answer a call asks for beyond the distinct values,
 // by its flags return_index, return_inverse and return_counts.
 typedef struct {
@@ -3607,6 +4821,21 @@ static void unique_first(const hk_any_i64 *x, npy_intp n, const int64_t *rank, i
     npy_intp seen = 0;
     for (npy_intp i = 0; i < n && seen < count; i++) {
         const uint64_t offset = (uint64_t)x[i] - (uint64_t)lo;
+        if (offset >= (uint64_t)span) continue;
+        const int64_t r = rank[offset];
+        if (r >= 0 && first[r] < 0) {
+            first[r] = i;
+            seen++;
+        }
+    }
+}
+
+static void unique_first_i32(const hk_any_i32 *x, npy_intp n, const int64_t *rank, int64_t lo, npy_intp span,
+                             npy_intp *first, npy_intp count) {
+    for (npy_intp r = 0; r < count; r++) first[r] = -1;
+    npy_intp seen = 0;
+    for (npy_intp i = 0; i < n && seen < count; i++) {
+        const uint64_t offset = (uint64_t)(int64_t)x[i] - (uint64_t)lo;
         if (offset >= (uint64_t)span) continue;
         const int64_t r = rank[offset];
         if (r >= 0 && first[r] < 0) {
@@ -3745,19 +4974,323 @@ static inline bool unique_flag(PyObject *flag, bool *on) {
 //
 // An array of any layout is taken: one that is not C-contiguous is copied in
 // C order first, as NumPy's own flatten() copies every array.
+static HK_NOINLINE PyObject *unique_with_parts_i32(PyArrayObject *x, unique_parts parts, int64_t lo, npy_intp span) {
+    _Static_assert(sizeof(npy_intp) == sizeof(int64_t), "the kernels write np.intp as int64");
+    const npy_intp n = PyArray_SIZE(x);
+    const hk_any_i32 *data = PyArray_DATA(x);
+    int64_t on_stack[UNIQUE_FREE_SPAN];
+    int64_t *table = span <= UNIQUE_FREE_SPAN ? on_stack : malloc((size_t)span * sizeof(int64_t));
+    if (table == NULL) HK_DECLINE(NULL);
+    {
+        HK_BEGIN_NOGIL(n)
+        unique_counts_i32((const int32_t *)data, table, (size_t)n, lo, (size_t)span);
+        HK_END_NOGIL
+    }
+    npy_intp count = 0;
+    for (npy_intp j = 0; j < span; j++) count += table[j] != 0;
+
+    PyObject *values = PyArray_SimpleNew(1, &count, NPY_INT32);
+    PyObject *index = parts.index ? PyArray_SimpleNew(1, &count, NPY_INTP) : NULL;
+    PyObject *inverse = parts.inverse ? PyArray_SimpleNew(PyArray_NDIM(x), PyArray_DIMS(x), NPY_INTP) : NULL;
+    PyObject *counts = parts.counts ? PyArray_SimpleNew(1, &count, NPY_INTP) : NULL;
+    if (values == NULL || (parts.index && index == NULL) || (parts.inverse && inverse == NULL) ||
+        (parts.counts && counts == NULL)) {
+        if (table != on_stack) free(table);
+        unique_drop(values, index, inverse, counts);
+        HK_DECLINE(NULL);
+    }
+
+    int32_t *value_out = PyArray_DATA((PyArrayObject *)values);
+    npy_intp *count_out = counts != NULL ? PyArray_DATA((PyArrayObject *)counts) : NULL;
+    npy_intp rank = 0;
+    for (npy_intp j = 0; j < span; j++) {
+        if (table[j] == 0) {
+            table[j] = -1;
+            continue;
+        }
+        value_out[rank] = (int32_t)(lo + (int64_t)j);
+        if (count_out != NULL) count_out[rank] = (npy_intp)table[j];
+        table[j] = rank++;
+    }
+    if (inverse != NULL || index != NULL) {
+        HK_BEGIN_NOGIL(n)
+        if (inverse != NULL) {
+            unique_inverse_i32((const int32_t *)data, table, PyArray_DATA((PyArrayObject *)inverse), (size_t)n, lo,
+                               (size_t)span);
+        }
+        if (index != NULL) unique_first_i32(data, n, table, lo, span, PyArray_DATA((PyArrayObject *)index), count);
+        HK_END_NOGIL
+    }
+    if (table != on_stack) free(table);
+
+    PyObject *result = PyTuple_New(1 + parts.index + parts.inverse + parts.counts);
+    if (result == NULL) {
+        unique_drop(values, index, inverse, counts);
+        HK_DECLINE(NULL);
+    }
+    Py_ssize_t slot = 0;
+    PyTuple_SET_ITEM(result, slot++, values);
+    if (index != NULL) PyTuple_SET_ITEM(result, slot++, index);
+    if (inverse != NULL) PyTuple_SET_ITEM(result, slot++, inverse);
+    if (counts != NULL) PyTuple_SET_ITEM(result, slot++, counts);
+    hk_take(HK_UNIQUE_COUNTS_I32);
+    if (inverse != NULL) hk_take(HK_UNIQUE_INVERSE_I32);
+    return result;
+}
+
+// Wide-range np.unique on int64 or int32 via LSD radix sort (value-only for
+// plain/return_counts when the 64-element sample has >= 16 distinct values, or
+// argsort_* for return_index/return_inverse). Copies `x` under the GIL first.
+static HK_NOINLINE PyObject *unique_radix(PyArrayObject *x, unique_parts parts, bool is_i32) {
+    const npy_intp n = PyArray_SIZE(x);
+    if (n < UNIQUE_RADIX_MIN_N || !hk_stable_fits(n)) HK_DECLINE(NULL);
+    const bool plain = !parts.index && !parts.inverse && !parts.counts;
+    const bool need_order = parts.index || parts.inverse;
+    const int elem_type = is_i32 ? NPY_INT32 : NPY_INT64;
+    const hk_kernel taken = is_i32 ? HK_UNIQUE_RADIX_I32 : HK_UNIQUE_RADIX_I64;
+
+    if (!need_order) {
+        const bool high = is_i32 ? unique_sample_high_i32(PyArray_DATA(x), n)
+                                 : unique_sample_high_i64(PyArray_DATA(x), n);
+        if (!high) HK_DECLINE(NULL);
+        const size_t elem_size = is_i32 ? sizeof(uint32_t) : sizeof(uint64_t);
+        void *buf = malloc(2 * (size_t)n * elem_size);
+        if (buf == NULL) HK_DECLINE(NULL);
+        npy_intp distinct = 1;
+        npy_intp *cnt_tmp = NULL;
+        if (parts.counts) {
+            cnt_tmp = malloc((size_t)n * sizeof(npy_intp));
+            if (cnt_tmp == NULL) {
+                free(buf);
+                HK_DECLINE(NULL);
+            }
+        }
+        if (is_i32) {
+            uint32_t *b0 = buf, *b1 = b0 + n;
+            const hk_any_i32 *src = PyArray_DATA(x);
+            for (npy_intp i = 0; i < n; i++) b0[i] = (uint32_t)src[i] ^ 0x80000000u;
+            HK_BEGIN_NOGIL(n)
+            unique_radix_sort_u32(b0, b1, (size_t)n);
+            npy_intp w = 0, run = 1;
+            uint32_t cur = b0[0];
+            for (npy_intp i = 1; i < n; i++) {
+                if (b0[i] != cur) {
+                    b0[w] = cur ^ 0x80000000u;
+                    if (cnt_tmp != NULL) cnt_tmp[w] = run;
+                    w++;
+                    cur = b0[i];
+                    run = 1;
+                } else {
+                    run++;
+                }
+            }
+            b0[w] = cur ^ 0x80000000u;
+            if (cnt_tmp != NULL) cnt_tmp[w] = run;
+            distinct = w + 1;
+            HK_END_NOGIL
+        } else {
+            uint64_t *b0 = buf, *b1 = b0 + n;
+            const hk_any_i64 *src = PyArray_DATA(x);
+            for (npy_intp i = 0; i < n; i++) b0[i] = (uint64_t)src[i] ^ ((uint64_t)1 << 63);
+            HK_BEGIN_NOGIL(n)
+            unique_radix_sort_u64(b0, b1, (size_t)n);
+            npy_intp w = 0, run = 1;
+            uint64_t cur = b0[0];
+            for (npy_intp i = 1; i < n; i++) {
+                if (b0[i] != cur) {
+                    b0[w] = cur ^ ((uint64_t)1 << 63);
+                    if (cnt_tmp != NULL) cnt_tmp[w] = run;
+                    w++;
+                    cur = b0[i];
+                    run = 1;
+                } else {
+                    run++;
+                }
+            }
+            b0[w] = cur ^ ((uint64_t)1 << 63);
+            if (cnt_tmp != NULL) cnt_tmp[w] = run;
+            distinct = w + 1;
+            HK_END_NOGIL
+        }
+        PyObject *values = PyArray_SimpleNew(1, &distinct, elem_type);
+        if (values == NULL) {
+            free(cnt_tmp);
+            free(buf);
+            PyErr_Clear();
+            HK_DECLINE(NULL);
+        }
+        memcpy(PyArray_DATA((PyArrayObject *)values), buf, (size_t)distinct * elem_size);
+        free(buf);
+        if (plain) {
+            free(cnt_tmp);
+            hk_take(taken);
+            return values;
+        }
+        PyObject *counts = PyArray_SimpleNew(1, &distinct, NPY_INTP);
+        if (counts == NULL) {
+            free(cnt_tmp);
+            Py_DECREF(values);
+            PyErr_Clear();
+            HK_DECLINE(NULL);
+        }
+        memcpy(PyArray_DATA((PyArrayObject *)counts), cnt_tmp, (size_t)distinct * sizeof(npy_intp));
+        free(cnt_tmp);
+        PyObject *result = PyTuple_Pack(2, values, counts);
+        Py_DECREF(values);
+        Py_DECREF(counts);
+        if (result == NULL) {
+            PyErr_Clear();
+            HK_DECLINE(NULL);
+        }
+        hk_take(taken);
+        return result;
+    }
+
+    // return_index=True or return_inverse=True: stable argsort guarantees
+    // order[run_start] is the exact first occurrence of each distinct value.
+    const hk_sort_keys keys = is_i32 ? HK_KEYS_I32 : HK_KEYS_I64;
+    uint64_t *memory = hk_stable_memory(keys, n);
+    if (memory == NULL) HK_DECLINE(NULL);
+    // `x` is already C-contiguous (flattened copy made by try_unique if needed),
+    // so copy all n flat elements directly rather than using PyArray_STRIDES(x)[0].
+    memcpy(memory, PyArray_DATA(x), (size_t)n * hk_sort_elem_size(keys));
+    const int64_t *order;
+    npy_intp distinct = 1;
+    {
+        HK_BEGIN_NOGIL(n)
+        order = hk_stable_argsort(keys, memory, n);
+        if (is_i32) {
+            const int32_t *copy = (const int32_t *)memory;
+            int32_t prev = copy[order[0]];
+            for (npy_intp i = 1; i < n; i++) {
+                const int32_t v = copy[order[i]];
+                if (v != prev) {
+                    distinct++;
+                    prev = v;
+                }
+            }
+        } else {
+            const int64_t *copy = (const int64_t *)memory;
+            int64_t prev = copy[order[0]];
+            for (npy_intp i = 1; i < n; i++) {
+                const int64_t v = copy[order[i]];
+                if (v != prev) {
+                    distinct++;
+                    prev = v;
+                }
+            }
+        }
+        HK_END_NOGIL
+    }
+    PyObject *values = PyArray_SimpleNew(1, &distinct, elem_type);
+    PyObject *index = parts.index ? PyArray_SimpleNew(1, &distinct, NPY_INTP) : NULL;
+    PyObject *inverse = parts.inverse ? PyArray_SimpleNew(PyArray_NDIM(x), PyArray_DIMS(x), NPY_INTP) : NULL;
+    PyObject *counts = parts.counts ? PyArray_SimpleNew(1, &distinct, NPY_INTP) : NULL;
+    if (values == NULL || (parts.index && index == NULL) || (parts.inverse && inverse == NULL) ||
+        (parts.counts && counts == NULL)) {
+        free(memory);
+        unique_drop(values, index, inverse, counts);
+        HK_DECLINE(NULL);
+    }
+    npy_intp *idx_out = index != NULL ? PyArray_DATA((PyArrayObject *)index) : NULL;
+    npy_intp *inv_out = inverse != NULL ? PyArray_DATA((PyArrayObject *)inverse) : NULL;
+    npy_intp *cnt_out = counts != NULL ? PyArray_DATA((PyArrayObject *)counts) : NULL;
+    {
+        HK_BEGIN_NOGIL(n)
+        npy_intp r = 0, run = 1;
+        if (is_i32) {
+            const int32_t *copy = (const int32_t *)memory;
+            int32_t *val_out = PyArray_DATA((PyArrayObject *)values);
+            int32_t cur = copy[order[0]];
+            val_out[0] = cur;
+            if (idx_out != NULL) idx_out[0] = (npy_intp)order[0];
+            if (inv_out != NULL) inv_out[order[0]] = 0;
+            for (npy_intp i = 1; i < n; i++) {
+                const int64_t pos = order[i];
+                const int32_t v = copy[pos];
+                if (v != cur) {
+                    if (cnt_out != NULL) cnt_out[r] = run;
+                    r++;
+                    cur = v;
+                    val_out[r] = cur;
+                    if (idx_out != NULL) idx_out[r] = (npy_intp)pos;
+                    run = 1;
+                } else {
+                    run++;
+                }
+                if (inv_out != NULL) inv_out[pos] = r;
+            }
+            if (cnt_out != NULL) cnt_out[r] = run;
+        } else {
+            const int64_t *copy = (const int64_t *)memory;
+            int64_t *val_out = PyArray_DATA((PyArrayObject *)values);
+            int64_t cur = copy[order[0]];
+            val_out[0] = cur;
+            if (idx_out != NULL) idx_out[0] = (npy_intp)order[0];
+            if (inv_out != NULL) inv_out[order[0]] = 0;
+            for (npy_intp i = 1; i < n; i++) {
+                const int64_t pos = order[i];
+                const int64_t v = copy[pos];
+                if (v != cur) {
+                    if (cnt_out != NULL) cnt_out[r] = run;
+                    r++;
+                    cur = v;
+                    val_out[r] = cur;
+                    if (idx_out != NULL) idx_out[r] = (npy_intp)pos;
+                    run = 1;
+                } else {
+                    run++;
+                }
+                if (inv_out != NULL) inv_out[pos] = r;
+            }
+            if (cnt_out != NULL) cnt_out[r] = run;
+        }
+        HK_END_NOGIL
+    }
+    free(memory);
+    PyObject *result = PyTuple_New(1 + parts.index + parts.inverse + parts.counts);
+    if (result == NULL) {
+        unique_drop(values, index, inverse, counts);
+        HK_DECLINE(NULL);
+    }
+    Py_ssize_t slot = 0;
+    PyTuple_SET_ITEM(result, slot++, values);
+    if (index != NULL) PyTuple_SET_ITEM(result, slot++, index);
+    if (inverse != NULL) PyTuple_SET_ITEM(result, slot++, inverse);
+    if (counts != NULL) PyTuple_SET_ITEM(result, slot++, counts);
+    hk_take(taken);
+    return result;
+}
+
+static HK_NOINLINE PyObject *unique_dispatch(PyArrayObject *x, unique_parts parts, bool is_i32) {
+    const bool plain = !parts.index && !parts.inverse && !parts.counts;
+    if (is_i32) {
+        int64_t lo;
+        npy_intp span;
+        if (unique_narrow_range_i32(PyArray_DATA(x), PyArray_SIZE(x), &lo, &span)) {
+            return plain ? unique_values_i32(x, lo, span) : unique_with_parts_i32(x, parts, lo, span);
+        }
+        return unique_radix(x, parts, true);
+    }
+    PyObject *narrow = plain ? unique_values(x) : unique_with_parts(x, parts);
+    if (narrow != NULL) return narrow;
+    return unique_radix(x, parts, false);
+}
+
 static HK_NOINLINE PyObject *try_unique(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     enum { AR, RETURN_INDEX, RETURN_INVERSE, RETURN_COUNTS, AXIS, EQUAL_NAN, SORTED, PARAMETERS };
     static const char *const names[PARAMETERS] = {
         "ar", "return_index", "return_inverse", "return_counts", "axis", "equal_nan", "sorted",
     };
-    // Parameters that may be given by position: all but the two keyword-only ones.
     const Py_ssize_t positional = EQUAL_NAN;
     PyObject *bound[PARAMETERS];
     if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, positional, bound)) HK_DECLINE(NULL);
     PyObject *array = bound[AR];
     if (array == NULL || !hk_is_plain_array(array)) HK_DECLINE(NULL);
     PyArrayObject *x = (PyArrayObject *)array;
-    if (PyArray_TYPE(x) != NPY_INT64 || !PyArray_ISNOTSWAPPED(x) || PyArray_NDIM(x) < 1 || PyArray_SIZE(x) < 1) {
+    const int type = PyArray_TYPE(x);
+    if ((type != NPY_INT64 && type != NPY_INT32) || !PyArray_ISNOTSWAPPED(x) ||
+        PyArray_NDIM(x) < 1 || PyArray_SIZE(x) < 1) {
         HK_DECLINE(NULL);
     }
     unique_parts parts;
@@ -3767,15 +5300,14 @@ static HK_NOINLINE PyObject *try_unique(PyObject *const *args, Py_ssize_t nargs,
     }
     if (bound[EQUAL_NAN] != NULL && !PyBool_Check(bound[EQUAL_NAN])) HK_DECLINE(NULL);
     if (bound[SORTED] != NULL && bound[SORTED] != Py_True) HK_DECLINE(NULL);
-    const bool plain = !parts.index && !parts.inverse && !parts.counts;
-    if (PyArray_IS_C_CONTIGUOUS(x)) return plain ? unique_values(x) : unique_with_parts(x, parts);
-    // The copy keeps the array's shape, which the inverse takes.
+    const bool is_i32 = type == NPY_INT32;
+    if (PyArray_IS_C_CONTIGUOUS(x)) return unique_dispatch(x, parts, is_i32);
     PyObject *copy = PyArray_NewCopy(x, NPY_CORDER);
     if (copy == NULL) {
         PyErr_Clear();
         HK_DECLINE(NULL);
     }
-    PyObject *result = plain ? unique_values((PyArrayObject *)copy) : unique_with_parts((PyArrayObject *)copy, parts);
+    PyObject *result = unique_dispatch((PyArrayObject *)copy, parts, is_i32);
     Py_DECREF(copy);
     return result;
 }

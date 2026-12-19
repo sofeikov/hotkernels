@@ -61,6 +61,11 @@ const archMin = (min, rest = "") => ({
 });
 // Most columns the short-row sorts take (SORT_ROWS_MAX_COLS in sort_rows.c).
 const SORT_ROWS_MAX_COLS = 16;
+// Fewest elements and sampling parameters for wide-range unique radix deduplication
+// (UNIQUE_RADIX_* in hook_function.c).
+const UNIQUE_RADIX_MIN_N = 256;
+const UNIQUE_RADIX_SAMPLE = 64;
+const UNIQUE_RADIX_MIN_DISTINCT = 16;
 // Transform size bounds for the inexact FFT hooks (fft.c).
 const FFT_MAX_N = 1048576;
 const FFT_COLS_MAX_ROWS = 262144;
@@ -111,6 +116,8 @@ const C_KERNELS = {
   cast_u8_f32: "ARM64",
   maskfill_f32: "x86-64", bincount_u8: "x86-64", count_nonzero_f64: "x86-64", clip_f64: "x86-64",
   argsort_f64: "both", argsort_i64: "both", argsort_u64: "both",
+  argsort_f32: "both", argsort_i32: "both", argsort_u32: "both",
+  unique_i32: "both", unique_counts_i32: "both", unique_inverse_i32: "both",
   nanmean_cols_f64: "both", nanstd_cols_f64: "both",
   nanmean_all_f64: "ARM64", nanstd_all_f64: "ARM64",
 };
@@ -364,8 +371,8 @@ const STATEMENTS = [
   },
   { // hook_function.c call_median.
     family: CLIP, code: "np.median(x)", array: "x",
-    types: [T("float64", builtin("median_f64")), OTHER],
-    typeText: "elements are float64",
+    types: [T("float64", builtin("median_f64")), T("float32", builtin("median_f32")), OTHER],
+    typeText: "elements are float64 or float32",
     extra: { label: "Values", options: [{ label: "no NaN", ok: true }, { label: "a NaN", ok: false }], check: "x holds no NaN (it is read once to check)" },
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["the array alone, or with axis=None", "no zero median beside a negative zero, and no overflow in the mean of the two middle elements"] }) },
@@ -373,24 +380,24 @@ const STATEMENTS = [
   },
   { // hook_function.c call_quantile and try_quantile.
     family: CLIP, code: "np.quantile(x, q)", array: "x",
-    types: [T("float64", builtin("quantile_f64")), OTHER],
-    typeText: "elements are float64",
+    types: [T("float64", builtin("quantile_f64")), T("float32", builtin("quantile_f32")), OTHER],
+    typeText: "elements are float64 or float32",
     extra: { label: "Values", options: [{ label: "no NaN", ok: true }, { label: "a NaN", ok: false }], check: "x holds no NaN (it is read once to check)" },
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: [
-        "q is a number, a float64 array of at most one dimension, or a list or tuple of numbers, each from 0 to 1",
+        "q is a number, a float64 (or for float32 input, float32) array of at most one dimension, or a list or tuple of numbers, each from 0 to 1",
         "axis is None, or names an axis when every other axis has length 1 (pandas' (1, n) blocks); method, if given, is 'linear'; no other argument",
         "no infinity, overflow or tiny product in the interpolation, and no zero neighbour beside zeros of both signs: otherwise NumPy computes the call and warns"] }) },
     ],
   },
   { // hook_function.c call_percentile and try_quantile.
     family: CLIP, code: "np.percentile(x, q)", array: "x",
-    types: [T("float64", builtin("percentile_f64")), OTHER],
-    typeText: "elements are float64",
+    types: [T("float64", builtin("percentile_f64")), T("float32", builtin("percentile_f32")), OTHER],
+    typeText: "elements are float64 or float32",
     extra: { label: "Values", options: [{ label: "no NaN", ok: true }, { label: "a NaN", ok: false }], check: "x holds no NaN (it is read once to check)" },
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: [
-        "q is a number, a float64 array of at most one dimension, or a list or tuple of numbers, each from 0 to 100",
+        "q is a number, a float64 (or for float32 input, float32) array of at most one dimension, or a list or tuple of numbers, each from 0 to 100",
         "axis is None, or names an axis when every other axis has length 1; method, if given, is 'linear'; no other argument",
         "no infinity, overflow or tiny product in the interpolation, and no zero neighbour beside zeros of both signs: otherwise NumPy computes the call and warns"] }) },
     ],
@@ -621,6 +628,19 @@ const STATEMENTS = [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is one-dimensional and contiguous", given: ["no weights; minlength, if given, is a Python int"] }) },
     ],
   },
+  { // hook_function.c try_bincount and bincount_weighted.
+    family: COUNT, code: "np.bincount(x, weights=w)", array: "x",
+    types: [
+      T("uint8", builtin("bincount_weights_u8")),
+      T("int16", builtin("bincount_weights_i16"), { given: ["no element is negative, and the result is no longer than 65,536 bins or than x"] }),
+      T("int32", builtin("bincount_weights_i32"), { given: ["no element is negative, and the result is no longer than 65,536 bins or than x"] }),
+      T("int64", builtin("bincount_weights_i64"), { given: ["no element is negative, and the result is no longer than 65,536 bins or than x"] }),
+      OTHER],
+    typeText: "elements are uint8, int16, int32 or int64, with float64 weights",
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x and w are one-dimensional, contiguous, non-empty and the same length", given: ["w is float64; minlength, if given, is a non-negative Python int"] }) },
+    ],
+  },
   { // hook_function.c try_histogram, histogram_range, histogram_edges.
     family: COUNT, code: "np.histogram(x, 50, (lo, hi))", array: "x",
     types: [T("float64", kernel("histogram_f64")), OTHER], typeText: "elements are float64",
@@ -629,26 +649,33 @@ const STATEMENTS = [
         "the range is a pair of finite numbers with lo < hi, and the bin edges, built as NumPy builds them, are strictly increasing"] }) },
     ],
   },
-  { // hook_function.c call_unique; a layout other than C order is copied first, as NumPy's flatten does.
+  { // hook_function.c call_unique; narrow range uses unique_i64/i32, wide range uses unique_radix_i64/i32.
     family: COUNT, code: "np.unique(x)", array: "x", anyLayout: true,
-    types: [T("int64", kernel("unique_i64")), OTHER], typeText: "elements are int64",
-    extra: { label: "Values", options: [{ label: "labels, close together", ok: true }, { label: "far apart", ok: false }], check: "the largest element minus the smallest is under 256 or under the element count (x is read once to check)" },
+    types: [T("int64", kernel("unique_i64")), T("int32", kernel("unique_i32")), OTHER], typeText: "elements are int64 or int32",
+    extra: { label: "Values", options: [{ label: "labels, close together", ok: true }, { label: "far apart, high cardinality", ok: true }, { label: "far apart, few values", ok: false }],
+      check: `narrow span (under 256 or element count) takes unique_i64/unique_i32; wider span takes unique_radix_i64/unique_radix_i32 when n >= ${UNIQUE_RADIX_MIN_N} and at least ${UNIQUE_RADIX_MIN_DISTINCT} of ${UNIQUE_RADIX_SAMPLE} sampled values are distinct` },
     path: [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x has at least one element, of any shape or layout: one that is not contiguous is copied first", given: ["no return_index, return_inverse or return_counts; no axis; sorted left at True"] }) },
     ],
   },
-  { // hook_function.c unique_with_parts: the counts kernel, then a table of ranks and the inverse kernel.
+  { // hook_function.c unique_with_parts and unique_radix.
     family: COUNT, code: "np.unique(x, return_inverse=True)", array: "x", anyLayout: true,
-    types: [T("int64", kernel("unique_inverse_i64", "after unique_counts_i64 has counted the range")), OTHER], typeText: "elements are int64",
-    extra: { label: "Values", options: [{ label: "labels, close together", ok: true }, { label: "far apart", ok: false }], check: "the largest element minus the smallest is under 256 or under the element count (x is read once to check)" },
+    types: [
+      T("int64", kernel("unique_inverse_i64", "after unique_counts_i64 (or unique_radix_i64 on a wide range)")),
+      T("int32", kernel("unique_inverse_i32", "after unique_counts_i32 (or unique_radix_i32 on a wide range)")),
+      OTHER],
+    typeText: "elements are int64 or int32",
+    extra: { label: "Values", options: [{ label: "labels, close together", ok: true }, { label: "far apart", ok: true }],
+      check: `narrow span takes unique_counts + unique_inverse; wider span takes unique_radix_i64/unique_radix_i32 from ${UNIQUE_RADIX_MIN_N} elements` },
     path: [
       { hook: "function", skips: true, note: "scikit-learn's LabelEncoder().fit_transform(y), and np.unique_inverse(x) and np.unique_all(x), make this call.", checks: (c) => common(c, { layout: "x has at least one element, of any shape or layout: one that is not contiguous is copied first; the inverse has x's shape", given: ["return_index, return_inverse and return_counts each True or False; no axis; sorted left at True"] }) },
     ],
   },
-  { // hook_function.c unique_with_parts: the counts kernel alone.
+  { // hook_function.c unique_with_parts and unique_radix.
     family: COUNT, code: "np.unique(x, return_counts=True)", array: "x", anyLayout: true,
-    types: [T("int64", kernel("unique_counts_i64")), OTHER], typeText: "elements are int64",
-    extra: { label: "Values", options: [{ label: "labels, close together", ok: true }, { label: "far apart", ok: false }], check: "the largest element minus the smallest is under 256 or under the element count (x is read once to check)" },
+    types: [T("int64", kernel("unique_counts_i64")), T("int32", kernel("unique_counts_i32")), OTHER], typeText: "elements are int64 or int32",
+    extra: { label: "Values", options: [{ label: "labels, close together", ok: true }, { label: "far apart, high cardinality", ok: true }, { label: "far apart, few values", ok: false }],
+      check: `narrow span takes unique_counts_i64/unique_counts_i32; wider span takes unique_radix_i64/unique_radix_i32 when n >= ${UNIQUE_RADIX_MIN_N} and at least ${UNIQUE_RADIX_MIN_DISTINCT} of ${UNIQUE_RADIX_SAMPLE} sampled values are distinct` },
     path: [
       { hook: "function", skips: true, note: "np.unique_counts(x) makes this call.", checks: (c) => common(c, { layout: "x has at least one element, of any shape or layout: one that is not contiguous is copied first", given: ["return_index, return_inverse and return_counts each True or False; no axis; sorted left at True"] }) },
     ],
@@ -749,14 +776,15 @@ const STATEMENTS = [
   { // hook_method.c method_argsort; a strided view is copied element by element.
     family: SEARCH, code: "np.argsort(x, kind=\"stable\")", array: "x", anyLayout: true,
     types: [T("float64", kernel("argsort_f64")), T("int64", kernel("argsort_i64")), T("uint64", kernel("argsort_u64")),
+      T("float32", kernel("argsort_f32")), T("int32", kernel("argsort_i32")), T("uint32", kernel("argsort_u32")),
       T("datetime64", kernel("argsort_i64", TIME_HOW)), T("timedelta64", kernel("argsort_i64", TIME_HOW)), OTHER],
-    typeText: "elements are float64, int64, uint64, or datetime64 or timedelta64 of any unit",
+    typeText: "elements are float64, int64, uint64, float32, int32, uint32, or datetime64 or timedelta64 of any unit",
     extra: { label: "Sort kind", options: [{ label: "kind=\"stable\"", ok: true }, { label: "kind=\"heapsort\"", ok: false }], check: "the sort is stable: kind is \"stable\" or \"mergesort\", or stable=True. The default kind is the statement np.argsort(x)" },
     path: [
       { hook: "method", via: "np.argsort(x, kind=...) is a Python function that calls x.argsort(kind=...).",
         checks: (c) => common(c, { layout: "x is one-dimensional; it need not be contiguous: a view with a step is copied first",
           size: archMin(ARGSORT_MIN_N),
-          given: ["no order or descending; axis left out, 0 or -1", "the memory it borrows, 32 bytes an element, can be had; an array already sorted is answered without sorting"] }) },
+          given: ["no order or descending; axis left out, 0 or -1", "the memory it borrows (32 bytes per 64-bit element, 20 bytes per 32-bit element) can be had; an array already sorted is answered without sorting"] }) },
     ],
   },
   { // hook_method.c method_argsort, the default kind; the tests for ties in sort_stable.c.
@@ -764,9 +792,12 @@ const STATEMENTS = [
     types: [T("float64", kernel("argsort_f64", "the stable sort, whose order is the only one when no two elements are equal")),
       T("int64", kernel("argsort_i64", "the stable sort, whose order is the only one when no two elements are equal")),
       T("uint64", kernel("argsort_u64", "the stable sort, whose order is the only one when no two elements are equal")),
+      T("float32", kernel("argsort_f32", "the stable sort, whose order is the only one when no two elements are equal")),
+      T("int32", kernel("argsort_i32", "the stable sort, whose order is the only one when no two elements are equal")),
+      T("uint32", kernel("argsort_u32", "the stable sort, whose order is the only one when no two elements are equal")),
       T("datetime64", kernel("argsort_i64", `the stable sort, ${TIME_HOW}`)),
       T("timedelta64", kernel("argsort_i64", `the stable sort, ${TIME_HOW}`)), OTHER],
-    typeText: "elements are float64, int64, uint64, or datetime64 or timedelta64 of any unit",
+    typeText: "elements are float64, int64, uint64, float32, int32, uint32, or datetime64 or timedelta64 of any unit",
     // On x86-64 every call of the default kind is NumPy's (argsort_default_taken).
     extra: { label: "Equal elements", options: [{ label: "none, Apple Silicon", ok: true }, { label: "none, x86-64", ok: false },
       { label: "two or more", ok: false }],
@@ -778,14 +809,15 @@ const STATEMENTS = [
           size: { text: `at least ${ARGSORT_DEFAULT_MIN_N.arm.toLocaleString("en-US")} elements`,
             ok: (n) => n >= ARGSORT_DEFAULT_MIN_N.arm },
           given: ["kind left out, None or \"quicksort\", or stable=False; no order or descending; axis left out, 0 or -1",
-            `the memory it borrows, 32 bytes an element, can be had; an array already sorted is answered without sorting, and one nearly in order is NumPy's, except from ${ARGSORT_DEFAULT_SPREAD_MIN_N.toLocaleString("en-US")} elements when some of its stray elements belong far from where they are: NumPy's quicksort is slow on those`] }) },
+            `the memory it borrows can be had; an array already sorted is answered without sorting, and one nearly in order is NumPy's, except from ${ARGSORT_DEFAULT_SPREAD_MIN_N.toLocaleString("en-US")} elements when some of its stray elements belong far from where they are: NumPy's quicksort is slow on those`] }) },
     ],
   },
   { // hook_function.c call_sort, hook_method.c method_sort; the sort itself in sort_stable.c.
     family: SEARCH, code: "np.sort(x, kind=\"stable\")", array: "x", anyLayout: true,
     types: [T("float64", kernel("argsort_f64", STABLE_SORT_HOW)), T("int64", kernel("argsort_i64", STABLE_SORT_HOW)),
-      T("uint64", kernel("argsort_u64", STABLE_SORT_HOW)), OTHER],
-    typeText: "elements are float64, int64 or uint64",
+      T("uint64", kernel("argsort_u64", STABLE_SORT_HOW)), T("float32", kernel("argsort_f32", STABLE_SORT_HOW)),
+      T("int32", kernel("argsort_i32", STABLE_SORT_HOW)), T("uint32", kernel("argsort_u32", STABLE_SORT_HOW)), OTHER],
+    typeText: "elements are float64, int64, uint64, float32, int32 or uint32",
     extra: STABLE_KIND,
     path: [
       { hook: "function", skips: true,
@@ -798,11 +830,12 @@ const STATEMENTS = [
           given: STABLE_SORT_GIVEN }) },
     ],
   },
-  { // hook_slot.c, the stable kind's argsort entry of each 64-bit type; the sort of a key in sort_stable.c.
+  { // hook_slot.c, the stable kind's argsort entry of each 64-bit and 32-bit type; the sort of a key in sort_stable.c.
     family: SEARCH, code: "np.lexsort((x, y))", array: "x", anyLayout: true,
     types: [T("float64", kernel("argsort_f64", "once per key")), T("int64", kernel("argsort_i64", "once per key")),
-      T("uint64", kernel("argsort_u64", "once per key")), OTHER],
-    typeText: "the key's elements are float64, int64 or uint64; each key is looked at on its own, so y may be of another type",
+      T("uint64", kernel("argsort_u64", "once per key")), T("float32", kernel("argsort_f32", "once per key")),
+      T("int32", kernel("argsort_i32", "once per key")), T("uint32", kernel("argsort_u32", "once per key")), OTHER],
+    typeText: "the key's elements are float64, int64, uint64, float32, int32 or uint32; each key is looked at on its own, so y may be of another type",
     path: [
       { hook: "slot", note: "NumPy calls this entry with the key as one contiguous run in native order, having copied it first if it was laid out any other way, and with the indices to sort by it: 0, 1, 2, ... for the first key, the order the keys before it left for each later one. The key's class no longer matters here.",
         viaTitle: "NumPy's own code", via: "np.lexsort is NumPy's C code. It converts each key to an array and calls the stable argsort entry of the key's element type once per key, x first, y last, with the interpreter lock released.",
@@ -810,7 +843,7 @@ const STATEMENTS = [
           check(c.statement.typeText, c.typeOk),
           check(`${archMin(LEXSORT_MIN_N).text}, along the axis`, archMin(LEXSORT_MIN_N).ok(c.n)),
           check("the key, read in the order the keys before it left, is not nearly in order already: NumPy's timsort is quicker there", true),
-          check("the memory it borrows, 32 bytes an element, can be had", true),
+          check("the memory it borrows can be had", true),
         ] },
     ],
   },

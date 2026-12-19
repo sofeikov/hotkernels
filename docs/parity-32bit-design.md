@@ -65,9 +65,9 @@ The `float64` bit-radix selection from [median-large-design.md](median-large-des
 ### 3a. Narrow `int32` labels
 Three new C kernels mirror the `int64` kernels from [unique-design.md](unique-design.md):
 
-- `size_t unique_i32(const int32_t *x, int32_t *out, size_t n, int32_t lo, size_t span)` (`scratch=True`, `lo + span - 1 <= INT32_MAX`).
-- `void unique_counts_i32(const int32_t *x, int64_t *counts, size_t n, int32_t lo, size_t span)`.
-- `void unique_inverse_i32(const int32_t *x, const int64_t *table, int64_t *out, size_t n, int32_t lo, size_t span)`.
+- `size_t unique_i32(const int32_t *x, int32_t *out, size_t n, int64_t lo, size_t span)` (`scratch=True`, `lo + span - 1 <= INT32_MAX`).
+- `void unique_counts_i32(const int32_t *x, int64_t *counts, size_t n, int64_t lo, size_t span)`.
+- `void unique_inverse_i32(const int32_t *x, const int64_t *table, int64_t *out, size_t n, int64_t lo, size_t span)`.
 
 The binding scans `x` with a SIMD `int32_t` min/max (`unique_range_i32`). When `span <= max(n, 256)`, the narrow kernels run exactly as the `int64` ones do. Output `values` keep dtype `int32`; `index`, `inverse`, and `counts` use `np.intp` (`int64`).
 

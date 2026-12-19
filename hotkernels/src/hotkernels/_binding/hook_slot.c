@@ -134,7 +134,7 @@ typedef struct {
     PyArray_ArgSortFunc *original;
 } hk_argsort_slot;
 
-static hk_argsort_slot argsort_slots[5];
+static hk_argsort_slot argsort_slots[8];
 
 #define HK_ARGSORT_SLOT_FUNCTION(function, index, keys, kernel_id)                       \
     static int function(void *v, npy_intp *tosort, npy_intp n, void *array) {           \
@@ -151,17 +151,24 @@ HK_ARGSORT_SLOT_FUNCTION(slot_argsort_long, 1, HK_KEYS_I64, HK_LEXSORT_I64)
 HK_ARGSORT_SLOT_FUNCTION(slot_argsort_ulong, 2, HK_KEYS_U64, HK_LEXSORT_U64)
 HK_ARGSORT_SLOT_FUNCTION(slot_argsort_longlong, 3, HK_KEYS_I64, HK_LEXSORT_I64)
 HK_ARGSORT_SLOT_FUNCTION(slot_argsort_ulonglong, 4, HK_KEYS_U64, HK_LEXSORT_U64)
+HK_ARGSORT_SLOT_FUNCTION(slot_argsort_f32, 5, HK_KEYS_F32, HK_LEXSORT_F32)
+HK_ARGSORT_SLOT_FUNCTION(slot_argsort_i32, 6, HK_KEYS_I32, HK_LEXSORT_I32)
+HK_ARGSORT_SLOT_FUNCTION(slot_argsort_u32, 7, HK_KEYS_U32, HK_LEXSORT_U32)
 
 // C's `long` and `long long` are two NumPy types, each with its own table;
 // both are 64 bits on the platforms the binding is built for.
 _Static_assert(NPY_SIZEOF_LONG == 8 && NPY_SIZEOF_LONGLONG == 8, "the argsort kernels sort 64-bit integers");
+_Static_assert(NPY_SIZEOF_INT == 4, "the 32-bit argsort kernels sort 32-bit integers");
 
-static hk_argsort_slot argsort_slots[5] = {
+static hk_argsort_slot argsort_slots[8] = {
     {NPY_DOUBLE, slot_argsort_f64, NULL},
     {NPY_LONG, slot_argsort_long, NULL},
     {NPY_ULONG, slot_argsort_ulong, NULL},
     {NPY_LONGLONG, slot_argsort_longlong, NULL},
     {NPY_ULONGLONG, slot_argsort_ulonglong, NULL},
+    {NPY_FLOAT, slot_argsort_f32, NULL},
+    {NPY_INT, slot_argsort_i32, NULL},
+    {NPY_UINT, slot_argsort_u32, NULL},
 };
 
 // Return the address of the stable kind's argsort entry for argsort slot `index`.
@@ -202,5 +209,8 @@ hk_hook hk_slot_hooks[] = {
     {"slot.argsort.u64", argsort_slot_apply, argsort_slot_remove, 2, false},
     {"slot.argsort.longlong", argsort_slot_apply, argsort_slot_remove, 3, false},
     {"slot.argsort.ulonglong", argsort_slot_apply, argsort_slot_remove, 4, false},
+    {"slot.argsort.f32", argsort_slot_apply, argsort_slot_remove, 5, false},
+    {"slot.argsort.i32", argsort_slot_apply, argsort_slot_remove, 6, false},
+    {"slot.argsort.u32", argsort_slot_apply, argsort_slot_remove, 7, false},
     {NULL, NULL, NULL, 0, false},
 };
