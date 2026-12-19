@@ -138,6 +138,18 @@ CBRT_INEXACT_ULP = 4
 # Seed and sample count for the unary inexact float64 probes.
 PROBE_UNARY_SEED = 315
 PROBE_UNARY_N = 256
+# Float64 inexact power loop (`np.power`, `**`): clean-room kernels on both
+# ARM64 and x86-64 under install(inexact=True) (docs/power-design.md).
+POWER = "power"
+HAS_POWER_INEXACT = ON_ARM64 or ON_X86_64
+POWER_INEXACT_NOT_BUILT = "ARM64 and x86-64 only: see docs/power-design.md"
+# Largest |k| routed to pow_int_inexact_f64 (POW_INT_MAX_ABS_K in hook_loop.c).
+POW_INT_MAX_ABS_K = 16
+# Maximum ULP difference from NumPy allowed by the power probes.
+POW_INT_INEXACT_ULP = 1
+POW_INEXACT_ULP = 1
+# Seed for the float64 power probes.
+PROBE_POWER_SEED = 573
 # Inexact FFT hooks (`np.fft.fft`, `ifft`, `rfft`, `irfft`) served by
 # `fft_inexact_c128`, `fft_cols_inexact_c128`, `fft_smooth_inexact_c128`, and
 # `fft_inexact_c64` on ARM64 and x86-64 under install(inexact=True)
@@ -815,6 +827,44 @@ def _cbrt_probe() -> list[np.ndarray]:
     ], dtype=np.float64)
     x = np.concatenate([ordinary, edges])
     return [np.cbrt(x), np.cbrt(x[::2]), np.cbrt(x[::-1]), np.cbrt(x, out=x)]
+
+
+def _pow_int_probe() -> list[np.ndarray]:
+    """Probe `pow_int_inexact_f64` on integer exponents, strided views, and in-place calls.
+
+    Stays clear of overflow, underflow, divide-by-zero, and invalid flags so
+    `install(inexact=True)` is clean under any `np.errstate`.
+
+    Returns:
+        Results of `x ** 3`, `np.power(x, 7)`, `x ** -3`, `np.power(x[::2], 4)`,
+        and `np.power(x, 3, out=x)`, in that order.
+    """
+    rng = np.random.default_rng(PROBE_POWER_SEED)
+    signs = rng.choice(np.array([-1.0, 1.0]), PROBE_UNARY_N)
+    ordinary = signs * rng.uniform(0.25, 10.0, PROBE_UNARY_N)
+    edges = np.array([1.0, -1.0, 2.0, -2.0, 0.5, -0.5, 1.0 + 2**-52, float("nan")], dtype=np.float64)
+    x = np.concatenate([ordinary, edges])
+    return [x**3, np.power(x, 7), x**-3, np.power(x[::2], 4), np.power(x, 3, out=x)]
+
+
+def _pow_probe() -> list[np.ndarray]:
+    """Probe `pow_inexact_f64` on scalar fractional, array, strided, broadcast, and in-place calls.
+
+    Stays clear of overflow, underflow, divide-by-zero, and invalid flags so
+    `install(inexact=True)` is clean under any `np.errstate`.
+
+    Returns:
+        Results of `x ** 2.4`, `np.power(x, y)`, `np.power(x[::2], y[::2])`,
+        `np.power(x[::-1], 2.4)`, and `np.power(x, y, out=x)`, in that order.
+    """
+    rng = np.random.default_rng(PROBE_POWER_SEED + 1)
+    x_pos = rng.uniform(0.05, 100.0, PROBE_UNARY_N)
+    y_pos = rng.uniform(-2.5, 2.5, PROBE_UNARY_N)
+    x_edge = np.array([-2.0, -2.0, 0.0, 1.0, 0.5, 2.0, 1.0 + 2**-20, float("nan")], dtype=np.float64)
+    y_edge = np.array([3.0, 2.0, 2.5, 1e10, 2.4, 20.0, 1000.0, 2.4], dtype=np.float64)
+    x = np.concatenate([x_pos, x_edge])
+    y = np.concatenate([y_pos, y_edge])
+    return [x_pos**2.4, np.power(x, y), np.power(x[::2], y[::2]), np.power(x_pos[::-1], 2.4), np.power(x, y, out=x)]
 
 
 def _fft_c2c_probe(fn: Callable) -> list[np.ndarray]:
@@ -2274,6 +2324,10 @@ HOOKS: tuple[Hook, ...] = (
         Hook("loop.exp.f64", INNER_LOOP, (Probe("exp_inexact_f64", _exp_probe, inexact=True, ulp=EXP_INEXACT_ULP),)),
         Hook("loop.cbrt.f64", INNER_LOOP, (Probe("cbrt_inexact_f64", _cbrt_probe, inexact=True, ulp=CBRT_INEXACT_ULP),)),
     ) if HAS_UNARY_INEXACT else ()),
+    *((Hook("loop.power.f64", INNER_LOOP, (
+        Probe("pow_int_inexact_f64", _pow_int_probe, inexact=True, ulp=POW_INT_INEXACT_ULP),
+        Probe("pow_inexact_f64", _pow_probe, inexact=True, ulp=POW_INEXACT_ULP),
+    )),) if HAS_POWER_INEXACT else ()),
     Hook("function.argmax", FUNCTION, (
         Probe("argmax_f32", partial(_argext_function, np.float32, np.argmax, 1.0)),
         Probe("argmax_f64", partial(_argext_function, np.float64, np.argmax, 1.0)),
@@ -2717,6 +2771,12 @@ KERNELS: tuple[KernelInfo, ...] = (
                unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
     KernelInfo("cbrt_inexact_f64", "np.cbrt", "float64", CBRT, ("loop.cbrt.f64",),
                unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
+    # Clean-room float64 power kernels (<= 1 ULP from exact) on ARM64 and
+    # x86-64 under install(inexact=True) (docs/power-design.md).
+    KernelInfo("pow_int_inexact_f64", "np.power (int k)", "float64", POWER, ("loop.power.f64",),
+               unbound_reason=None if HAS_POWER_INEXACT else POWER_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("pow_inexact_f64", "np.power", "float64", POWER, ("loop.power.f64",),
+               unbound_reason=None if HAS_POWER_INEXACT else POWER_INEXACT_NOT_BUILT, alias=True),
     # Clean-room FFT/IFFT/RFFT/IRFFT (1D pow2 c128, cross-column batch c128,
     # smooth 2-3-5 c128, and pow2 c64) on ARM64 and x86-64 under
     # install(inexact=True) (docs/fft-design.md).

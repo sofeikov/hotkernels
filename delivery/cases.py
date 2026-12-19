@@ -42,10 +42,13 @@ from hotkernels.hooks import (
     HAS_ATAN2_INEXACT,
     HAS_FFT_INEXACT,
     HAS_INPLACE_LOOPS,
+    HAS_POWER_INEXACT,
     HAS_UNARY_INEXACT,
     LEXSORT_MIN_N,
     NONZERO_1D,
     ON_ARM64,
+    POW_INT_MAX_ABS_K,
+    POWER,
     REDUCEAT_ANY_RUN_MAX_N,
     REDUCEAT_MAX_MEAN_RUN,
     SIN,
@@ -11289,6 +11292,170 @@ def unary_inexact_cases(op: str) -> Iterator[Case]:
                            tolerance=tolerance)
 
 
+# -------------------------------------------------- inexact float64 power
+
+# Exact scalar exponents left to NumPy's own fast paths.
+POWER_PASSTHROUGH_EXPONENTS = (-1.0, 0.0, 0.5, 1.0)
+# Non-integer and large scalar exponents routed to `pow_inexact_f64`.
+POWER_GENERAL_EXPONENTS = (2.4, -0.5, -2.5, 1.0 / 3.0, 20.0, -20.0, float("inf"), float("-inf"), float("nan"))
+# Edge-case (x, y) tuples for errstate flag checks.
+POWER_ERRSTATE_CASES: tuple[tuple[str, tuple[float, ...], tuple[float, ...]], ...] = (
+    ("specials", (0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, 2.0, 0.5),
+     (0.0, 0.0, np.inf, np.inf, 0.0, 0.0, 3.0, 2.4)),
+    ("neg_base", (-2.0, -2.0, -2.0, -2.0, -0.5, -3.0), (2.0, 3.0, -2.0, -3.0, 2.5, 2.5)),
+    ("divbyzero", (0.0, -0.0, 0.0, -0.0), (-1.0, -1.0, -2.0, -3.0)),
+    ("overflow", (1e200, -1e200, 2.0), (3.0, 3.0, 1024.0)),
+    ("underflow", (1e-200, -1e-200, 2.0), (3.0, 3.0, -1075.0)),
+)
+# Large sizes checked for power kernels.
+POWER_LARGE_SIZES = (4096, 16384)
+# Layouts where `loop.power.f64` takes a float64 call directly or via blocks.
+POWER_TAKEN_LAYOUTS = ("contiguous", "unaligned", "strided", "reversed", "readonly", "2d_c", "2d_f")
+
+
+def _pow_scalar_np(k: float, x: np.ndarray) -> np.ndarray:
+    """Call `np.power(x, k)`."""
+    return np.power(x, k)
+
+
+def _pow_scalar_op(k: float, x: np.ndarray) -> np.ndarray:
+    """Call `x ** k`."""
+    return x**k
+
+
+def _pow_array(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Call `np.power(x, y)`."""
+    return np.power(x, y)
+
+
+def _pow_inplace_x(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Call `np.power(x, y, out=x)`."""
+    return np.power(x, y, out=x)
+
+
+def _pow_inplace_y(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Call `np.power(x, y, out=y)`."""
+    return np.power(x, y, out=y)
+
+
+def _pow_overlap(x: np.ndarray) -> np.ndarray:
+    """Call `np.power(x[1:], 3.0, out=x[:-1])` with partial overlap (must fall back to NumPy)."""
+    return np.power(x[1:], 3.0, out=x[:-1])
+
+
+def _pow_reduce(x: np.ndarray) -> np.ndarray:
+    """Call `np.power.reduce(x)` (output step is 0, must fall back to NumPy)."""
+    return np.power.reduce(x)
+
+
+def _pow_errstate(setting: str, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Call `np.power(x, y)` under `np.errstate(all=setting)`."""
+    with np.errstate(all=setting):
+        return np.power(x, y)
+
+
+def _pow_pair_arr(xs: tuple[float, ...], ys: tuple[float, ...]) -> tuple[np.ndarray, np.ndarray]:
+    """Build a pair of float64 arrays from tuples."""
+    return (np.array(xs, dtype=np.float64), np.array(ys, dtype=np.float64))
+
+
+def _pow_large_x(n: int) -> tuple[np.ndarray]:
+    """Build a large positive float64 base array."""
+    rng = np.random.default_rng(SEED + n)
+    return (rng.uniform(0.05, 10.0, n),)
+
+
+def _pow_large_pair(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build a large positive float64 base and signed exponent array."""
+    rng = np.random.default_rng(SEED + n)
+    return (rng.uniform(0.05, 100.0, n), rng.uniform(-2.5, 2.5, n))
+
+
+def _pow_pair_built(dtype: str, n: int, variant: Variant) -> tuple[object, object]:
+    """Build two operands of a layout case for `np.power`."""
+    return (variant.build(values(dtype, n, arg="x")), variant.build(values(dtype, n, arg="y")))
+
+
+def _pow_broadcast_row(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build `(n, 4)` base and `(4,)` exponent arrays to test broadcasting."""
+    rng = np.random.default_rng(SEED + n)
+    return (rng.uniform(0.1, 5.0, (n, 4)), np.array([2.4, -0.5, 3.0, -2.5], dtype=np.float64))
+
+
+def _pow_broadcast_col(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build `(n, 4)` base and `(n, 1)` exponent arrays to test broadcasting."""
+    rng = np.random.default_rng(SEED + n)
+    return (rng.uniform(0.1, 5.0, (n, 4)), rng.uniform(-2.0, 2.0, (n, 1)))
+
+
+def power_inexact_cases() -> Iterator[Case]:
+    """Yield `delivery check` cases for float64 `np.power` / `**` under `install(inexact=True)`."""
+    k_int = "pow_int_inexact_f64" if HAS_POWER_INEXACT else None
+    k_gen = "pow_inexact_f64" if HAS_POWER_INEXACT else None
+    tol_int = spec("pow_int_inexact_f64")
+    tol_gen = spec("pow_inexact_f64")
+
+    for _n, _cls, label, make in value_arrays("f64", arg="x"):
+        yield Case(POWER, f"np.power(x, 3) f64 {label}", partial(_made, make), partial(_pow_scalar_np, 3), k_int,
+                   tolerance=tol_int)
+        yield Case(POWER, f"np.power(x, -3) f64 {label}", partial(_made, make), partial(_pow_scalar_np, -3), k_int,
+                   tolerance=tol_int)
+        yield Case(POWER, f"np.power(x, 2.4) f64 {label}", partial(_made, make), partial(_pow_scalar_np, 2.4), k_gen,
+                   tolerance=tol_gen)
+
+    for k in range(-POW_INT_MAX_ABS_K, POW_INT_MAX_ABS_K + 1):
+        if abs(k) < 2:
+            continue
+        # NumPy's `x ** 2` operator dispatches to `np.square`, not `np.power`.
+        yield Case(POWER, f"x ** {k} f64 n=256", partial(_pow_large_x, 256), partial(_pow_scalar_op, k),
+                   None if k == 2 else k_int, tolerance=tol_int)
+        yield Case(POWER, f"np.power(x, {k}) f64 n=256", partial(_pow_large_x, 256), partial(_pow_scalar_np, k), k_int,
+                   tolerance=tol_int)
+
+    for k in POWER_PASSTHROUGH_EXPONENTS:
+        yield Case(POWER, f"np.power(x, {k}) f64 passthrough", partial(_pow_large_x, 256), partial(_pow_scalar_np, k),
+                   None, tolerance=tol_gen)
+
+    for k in POWER_GENERAL_EXPONENTS:
+        yield Case(POWER, f"np.power(x, {k}) f64 general", partial(_pow_large_x, 256), partial(_pow_scalar_np, k),
+                   k_gen, tolerance=tol_gen)
+
+    for label, xs, ys in POWER_ERRSTATE_CASES:
+        for setting in ("raise", "warn", "ignore"):
+            yield Case(POWER, f"np.errstate(all={setting!r}) np.power f64 {label}",
+                       partial(_pow_pair_arr, xs, ys), partial(_pow_errstate, setting), k_gen, tolerance=tol_gen)
+
+    for n in POWER_LARGE_SIZES:
+        yield Case(POWER, f"np.power(x, 3) f64 n={n} large", partial(_pow_large_x, n), partial(_pow_scalar_np, 3),
+                   k_int, tolerance=tol_int)
+        yield Case(POWER, f"np.power(x, y) f64 n={n} large", partial(_pow_large_pair, n), _pow_array, k_gen,
+                   tolerance=tol_gen)
+        yield Case(POWER, f"np.power(x, y, out=x) f64 n={n} in place", partial(_pow_large_pair, n), _pow_inplace_x,
+                   k_gen, tolerance=tol_gen)
+        yield Case(POWER, f"np.power(x, y, out=y) f64 n={n} in place", partial(_pow_large_pair, n), _pow_inplace_y,
+                   k_gen, tolerance=tol_gen)
+
+    yield Case(POWER, "np.power(x, y) f64 broadcast row", partial(_pow_broadcast_row, 64), _pow_array, k_gen,
+               tolerance=tol_gen)
+    yield Case(POWER, "np.power(x, y) f64 broadcast col", partial(_pow_broadcast_col, 64), _pow_array, k_gen,
+               tolerance=tol_gen)
+    yield Case(POWER, "np.power(x[1:], 3, out=x[:-1]) f64 overlap", partial(_pow_large_x, 64), _pow_overlap, None,
+               tolerance=tol_int)
+    yield Case(POWER, "np.power.reduce(x) f64", partial(_pow_large_x, 8), _pow_reduce, None, tolerance=tol_gen)
+
+    for dtype in ("f64", "f32", "i64"):
+        for n in (0, *LAYOUT_SIZES):
+            for variant in variants_for(dtype, n):
+                if k_gen is None or n == 0:
+                    expect = None
+                elif dtype == "f64":
+                    expect = k_gen if variant.name in POWER_TAKEN_LAYOUTS else ANY
+                else:
+                    expect = ANY if "list" in variant.name else None
+                yield Case(POWER, f"np.power(x, y) {dtype} n={n} layout={variant.name}",
+                           partial(_pow_pair_built, dtype, n, variant), _pow_array, expect, tolerance=tol_gen)
+
+
 # -------------------------------------------------- inexact np.fft
 
 # Power-of-two sizes checked for np.fft.fft and np.fft.ifft.
@@ -14988,6 +15155,7 @@ INEXACT_OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "sin": partial(unary_inexact_cases, SIN),
     "exp": partial(unary_inexact_cases, EXP),
     "cbrt": partial(unary_inexact_cases, CBRT),
+    "power": power_inexact_cases,
     "fft": partial(fft_inexact_cases, "fft"),
     "ifft": partial(fft_inexact_cases, "ifft"),
     "rfft": partial(fft_inexact_cases, "rfft"),

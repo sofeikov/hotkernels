@@ -42,10 +42,10 @@ The binding calls `pow_int_inexact_f64` when the exponent is a scalar (`steps[1]
 
 In the vector loop, each lane checks the unsigned magnitude bits of `x` against a per-`|k|` safe interval `[lo_bits, hi_bits]`:
 
-- `hi_exp = floor(960 / |k|)`
-- `lo_exp = ceil(-960 / |k|)`
+- `hi_exp = floor(800 / |k|)`
+- `lo_exp = -hi_exp`
 
-For example, for `|k| = 3`, the safe interval is `[2^-320, 2^320]`. Every intermediate product and square in binary exponentiation stays well inside normal float64 range, so no lane overflows, underflows, or forms a subnormal in the vector loop.
+For example, for `|k| = 3`, the safe interval is `[2^-266, 2^266]`. Every intermediate product and square in binary exponentiation stays well inside normal float64 range, so no lane overflows, underflows, or forms a subnormal in the vector loop.
 
 ### Double-double arithmetic
 
@@ -91,7 +91,7 @@ void pow_inexact_f64(const double *x, const double *y, double *out, size_t n);
 The vector fast path handles finite lanes where:
 
 - `x` is normal and strictly positive (`0x0010000000000000 <= bits(x) < 0x7ff0000000000000`), and
-- `|y|` is small enough that `|y * log2(x)|` cannot overflow, underflow, or form a subnormal (`bits(|y|) < 2^30`, or a tighter bound verified with the polynomial).
+- `|y| < 2^30` (`bits(|y|) < 0x41d0000000000000`).
 
 Before evaluating `exp2`, the vector path also checks the computed `t = y * log2(x)` against `[-1020.0, 1020.0]`. Any lane that fails either check goes to the scalar fallback.
 
@@ -112,9 +112,11 @@ Because `c_i` has at most 8 significant bits, Sterbenz's lemma guarantees `u = m
 
 Because `|e| <= 1023` and `TBL_LOG_HI[i]` is rounded to multiples of `2^-41`, the sum `B_hi = e + TBL_LOG_HI[i]` is exact in float64 with no rounding error.
 
-For `log2(1 + r)` on `|r| <= 2^-8`, the kernel evaluates a degree-8 minimax polynomial using split coefficients `C1_HI + C1_LO` for `1 / ln(2)` and `C2_HI + C2_LO` for `-1 / (2 ln(2))`, followed by Horner evaluation for `c3..c8`:
+For `log2(1 + r)` on `|r| <= 2^-8`, the kernel evaluates a degree-9 minimax polynomial using split coefficients `C1_HI + C1_LO` for `1 / ln(2)` and `C2_HI + C2_LO` for `-1 / (2 ln(2))`, followed by 2-way Horner evaluation in `r^2` for `c3..c9`. Because `|t1_hi| >= |t2_hi|` holds across the reduced interval, the kernel combines the first two terms with `FastTwoSum(t1_hi, t2_hi)` before adding `t1_lo + t2_lo`:
 
 - `L_hi + L_lo = (e + TBL_LOG_HI[i]) + (TBL_LOG_LO[i] + poly(r_hi, r_lo))`
+
+On ARM64, the main loop `Lquad` processes four elements per iteration as two independent 2-lane NEON vectors with NEON domain checks and decomposition to saturate four NEON pipes. On x86-64, the main loop processes four elements per AVX2 vector and gathers `TBL_INV_C`, `TBL_LOG_HI`, and `TBL_LOG_LO` from the 3 KB L1-resident table with `vgatherqpd`.
 
 The resulting pair `(L_hi, L_lo)` approximates `log2(x)` to more than 65 bits even when `x` is close to `1.0` (where `e = 0` and `i = 0` give `TBL_LOG_HI[0] = TBL_LOG_LO[0] = 0`).
 
@@ -134,7 +136,7 @@ Following Tang's table-driven exponential design [[4]](#ref-4), the vector path 
 - `f_hi = f0 + p_lo`
 - `f_lo = (f0 - f_hi) + p_lo`
 
-Using split `ln(2) = LN2_HI + LN2_LO`, the kernel computes `z = (f_hi * LN2_HI) + (f_hi * LN2_LO + f_lo * LN2_HI)` and evaluates a degree-11 minimax polynomial for `e^z` on `[-ln(2)/2, ln(2)/2]`. Because `|k| <= 1020`, scaling by `2^k` is a single shift `((k + 1023) << 52)` and float64 multiply.
+Using split `ln(2) = LN2_HI + LN2_LO`, the kernel computes `z = (f_hi * LN2_HI) + (f_hi * LN2_LO + f_lo * LN2_HI)` and evaluates a degree-14 minimax polynomial (2-way Horner in `z^2`) for `e^z` on `[-ln(2)/2, ln(2)/2]`, reconstructed as `FastTwoSum(1.0, z_hi) + z_lo + z^2 * ep`. Because `|k| <= 1020`, scaling by `2^k` is a single shift `((k + 1023) << 52)` and float64 multiply.
 
 For example, `x = 0.5` and `y = 2.4` yields `e = -1`, `i = 0`, `L_hi = -1.0`, `p_hi = -2.4`, `k = -2`, `f_hi = -0.4`, and `2^-2 * 2^-0.4 = 0.18946457081379978`.
 
@@ -170,8 +172,9 @@ A single inner-loop hook `loop.power.f64` replaces NumPy's `dd->d` loop for `np.
 When called with `n > 0`, `out_step != 0`, and each input either equal to `out` (same pointer and step) or disjoint from `out`:
 
 1. If `steps[1] == 0` (scalar exponent `y_val`):
-   - If `y_val` is `0.0`, `1.0`, `-1.0`, or `0.5`, leave the call to NumPy's scalar fast path.
-   - Else if `-16 <= y_val <= 16` and `trunc(y_val) == y_val`, call `pow_int_inexact_f64` directly (contiguous `x` and `out`) or via 256-element stack gather/scatter blocks (`pow_int_blocks`), and count `pow_int_inexact_f64`.
+   - Check finiteness in integer bits first: `(y_bits & 0x7ff0000000000000) != 0x7ff0000000000000`. Ordered float comparisons on `NaN` emit `comisd` on x86-64 and raise a spurious `FE_INVALID` warning (`RuntimeWarning: invalid value encountered in power`).
+   - If `y_val` is finite and equal to `0.0`, `1.0`, `-1.0`, or `0.5`, leave the call to NumPy's scalar fast path.
+   - Else if `y_val` is finite, `-16 <= y_val <= 16`, and `trunc(y_val) == y_val`, call `pow_int_inexact_f64` directly (contiguous `x` and `out`) or via 256-element stack gather/scatter blocks (`pow_int_blocks`), and count `pow_int_inexact_f64`. Note that Python's `x ** 2` operator dispatches to `np.square`, not `np.power`; `np.power(x, 2)` takes `loop.power.f64`.
    - Else fill one 256-element `y_block` with `y_val`, call `pow_inexact_f64` per block (`pow_scalar_blocks`), and count `pow_inexact_f64`.
 2. Else (array exponent `steps[1] != 0`):
    - Call `pow_inexact_f64` directly (all contiguous) or via `arctan2_blocks(..., pow_inexact_f64)`, and count `pow_inexact_f64`.
@@ -187,7 +190,78 @@ Calls with `n == 0`, `out_step == 0` (such as `np.power.reduce`), or partial ove
 
 ## Native measurements
 
-Pending implementation and benchmarking on Apple M1 Pro (ARM64) and Intel Core i5-14600KF (x86-64).
+All measurements below ran on native hardware with NumPy 2.5.5: Apple M1 Pro (ARM64, macOS, Python 3.13.12) and Intel Core i5-14600KF (x86-64, Linux, Python 3.14).
+
+### Judge runs (1,048,576 elements)
+
+`pow_int_inexact_f64` passed 173,270 cases on both architectures.
+
+| Case (1M) | M1 Pro (load 78.81→52.62) | i5-14600KF (load 1.86→1.29) |
+|---|---|---|
+| `positive` `k = 3` | 1.31 vs 7.98 ms (**6.13x** vs NumPy, 6.28x vs C) | 573.1 µs vs 7.06 ms (**12.3x** vs NumPy, 12.1x vs C) |
+| `positive` `k = 7` | 2.18 vs 8.13 ms (**3.74x** vs NumPy, 3.82x vs C) | 918.9 µs vs 7.01 ms (**7.68x** vs NumPy, 7.61x vs C) |
+| `positive` `k = -3` | 1.51 vs 8.99 ms (**5.96x** vs NumPy, 5.96x vs C) | 657.3 µs vs 7.05 ms (**10.3x** vs NumPy, 10.2x vs C) |
+| `signed` `k = 3` | 1.31 vs 11.75 ms (**8.90x** vs NumPy, 8.92x vs C) | 569.0 µs vs 9.38 ms (**16.4x** vs NumPy, 16.5x vs C) |
+| `signed` `k = 7` | 2.19 vs 11.62 ms (**5.35x** vs NumPy, 5.44x vs C) | 907.5 µs vs 9.36 ms (**10.3x** vs NumPy, 10.3x vs C) |
+| `signed` `k = -3` | 1.54 vs 12.60 ms (**8.20x** vs NumPy, 8.29x vs C) | 655.3 µs vs 9.40 ms (**14.3x** vs NumPy, 14.4x vs C) |
+| Overall | **7.57x** vs NumPy / **5.98x** vs C (close: 1.00x) | **14.4x** vs NumPy / **11.2x** vs C (close: 1.01x) |
+
+`pow_inexact_f64` passed 102,115 cases on both architectures.
+
+| Case (1M) | M1 Pro (load 57.34→50.36) | i5-14600KF (load 2.94→1.66) |
+|---|---|---|
+| `skimage` | 6.69 vs 8.09 ms (**1.21x** vs NumPy, 1.26x vs C) | 3.49 vs 7.09 ms (**2.04x** vs NumPy, 2.05x vs C; 2.27x at 16M) |
+| `astropy` | 6.58 vs 10.53 ms (**1.60x** vs NumPy, 1.60x vs C) | 3.30 vs 7.02 ms (**2.11x** vs NumPy, 2.13x vs C; 2.28x at 16M) |
+| `general` | 6.61 vs 12.05 ms (**1.84x** vs NumPy, 1.80x vs C) | 3.32 vs 6.99 ms (**2.07x** vs NumPy, 2.08x vs C; 2.27x at 16M) |
+| Overall | **1.79x** vs NumPy / **1.48x** vs C (close: 1.00x) | **2.53x** vs NumPy / **2.13x** vs C (close: 0.97x) |
+
+Upgrading `pow_inexact_f64` from the first version (2-element `Lpair` on ARM64, serial Horner without `FastTwoSum` on both) improved ARM64 overall speedup from 1.64x to 1.79x vs NumPy (1.35x to 1.48x vs C) and x86-64 overall speedup from 2.43x to 2.53x vs NumPy (2.06x to 2.13x vs C).
+
+### Delivery checks and Python calls (`uv run delivery time --only power`)
+
+`uv run delivery check` passed 728,642 cases on ARM64 (448,216 took, 0 failed) and 728,789 cases on x86-64 (414,198 took, 0 failed). In both runs, `power (inexact)` passed 4,042 cases (3,933 took, 0 failed).
+
+| Call | Size | M1 Pro (load 34.3) | i5-14600KF (load 10.16) |
+|---|---|---|---|
+| `x ** 3` | 16 | 186 vs 654 ns (**3.51x**) | 129 vs 499 ns (**3.86x**) |
+| `x ** 3` | 4,096 | 5.26 vs 31.6 µs (**6.02x**) | 2.13 vs 27.8 µs (**13.06x**) |
+| `x ** 3` | 1,048,576 | 1.28 vs 7.96 ms (**6.23x**) | 522 µs vs 6.98 ms (**13.37x**) |
+| `x ** 7` | 16 | 197 vs 661 ns (**3.36x**) | 132 vs 498 ns (**3.77x**) |
+| `x ** 7` | 4,096 | 8.66 vs 31.6 µs (**3.65x**) | 3.48 vs 27.8 µs (**7.98x**) |
+| `x ** 7` | 1,048,576 | 2.16 vs 8.02 ms (**3.71x**) | 1.57 vs 9.21 ms (**5.88x**) |
+| `x ** 2.4` | 16 | 264 vs 536 ns (**2.03x**) | 172 vs 421 ns (**2.45x**) |
+| `x ** 2.4` | 4,096 | 25.6 vs 31.4 µs (**1.23x**) | 12.9 vs 27.6 µs (**2.15x**) |
+| `x ** 2.4` | 1,048,576 | 6.50 vs 8.02 ms (**1.23x**) | 4.68 vs 8.11 ms (**1.73x**) |
+| `np.power(x, y)` | 16 | 221 vs 373 ns (**1.69x**) | 135 vs 277 ns (**2.06x**) |
+| `np.power(x, y)` | 4,096 | 26.6 vs 39.6 µs (**1.49x**) | 12.8 vs 27.5 µs (**2.15x**) |
+| `np.power(x, y)` | 1,048,576 | 6.58 vs 10.4 ms (**1.58x**) | 5.14 vs 7.13 ms (**1.39x**) |
+
+The M1 Pro timings were taken on a busy machine (load averages listed above), and the i5-14600KF `delivery time` run had load 10.16; treat large-size figures there as rough.
+
+### Whole-program impact (`fusion_time --size large --inexact --no-replay`)
+
+Ran with `--group apps --group codebases` (system allocator on M1 Pro; `--memory default` with `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 taskset -c 6` on i5-14600KF). All four programs matched `fused == eager` bit-for-bit on both architectures.
+
+| Program | M1 Pro: NumPy | Installed | Lazy | Fused (vs NumPy / vs inst) |
+|---|---|---|---|---|
+| `pvlib_solar` | 2,096.64 ms | 1,626.28 ms (**1.29x**) | 1,601.14 ms | 1,494.96 ms (**1.40x** / 1.09x) |
+| `skimage_delta_e` | 289.01 ms | 180.53 ms (**1.60x**) | 180.79 ms | 170.64 ms (**1.69x** / 1.06x) |
+| `prysm_zernike` | 279.71 ms | 232.61 ms (**1.20x**) | 200.11 ms | 203.04 ms (**1.38x** / 1.15x) |
+| `astropy_models` | 153.51 ms | 114.42 ms (**1.34x**) | 114.10 ms | 109.93 ms (**1.40x** / 1.04x) |
+
+| Program | i5-14600KF: NumPy | Installed | Lazy | Fused (vs NumPy / vs inst) |
+|---|---|---|---|---|
+| `pvlib_solar` | 2,902.71 ms | 1,692.98 ms (**1.71x**) | 1,344.40 ms | 1,207.83 ms (**2.40x** / 1.40x) |
+| `skimage_delta_e` | 425.84 ms | 270.90 ms (**1.57x**) | 237.47 ms | 200.62 ms (**2.12x** / 1.35x) |
+| `prysm_zernike` | 423.71 ms | 360.69 ms (**1.17x**) | 292.93 ms | 246.02 ms (**1.72x** / 1.47x) |
+| `astropy_models` | 215.83 ms | 178.82 ms (**1.21x**) | 138.52 ms | 98.75 ms (**2.19x** / 1.81x) |
+
+### What changed in the building
+
+- **Safe magnitude bound:** Changed from `floor(960 / |k|)` to `floor(800 / |k|)` for extra headroom on intermediate double-double squares.
+- **Polynomials and error-free sum:** Upgraded `log2(1 + r)` to degree-9 with 2-way Horner in `r^2` and `FastTwoSum(t1_hi, t2_hi)`, used `TwoSum(f0, p_lo)` in fractional reduction, and upgraded `exp(z)` to degree-14 with 2-way Horner in `z^2` to eliminate 2-ULP cases.
+- **Integer finiteness guard:** Added `(y_bits & 0x7ff0000000000000) != 0x7ff0000000000000` in `loop_power_f64` before ordered float comparisons so scalar `NaN` does not emit `FE_INVALID` on x86-64.
+- **Python `x ** 2` dispatch:** NumPy sends `x ** 2` to `np.square`, not `np.power`; only `np.power(x, 2)` takes `loop.power.f64`.
 
 ## References
 

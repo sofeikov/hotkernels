@@ -47,7 +47,7 @@ hotkernels.uninstall()          # restores NumPy
 ```
 
 - **Run unmodified scripts or test suites:** `python -m hotkernels script.py` (or `-m pytest`, `--report`, `--profile usage.json`).
-- **Opt-in inexact kernels:** `hotkernels.install(inexact=True)` adds 11 within-tolerance kernels (float32/float64 `np.cumsum`, clean-room float64 `arctan2`/`cos`/`sin`/`exp`/`cbrt` within 1 ULP, and power-of-two/smooth `np.fft.fft`/`ifft`/`rfft`/`irfft`).
+- **Opt-in inexact kernels:** `hotkernels.install(inexact=True)` adds 13 within-tolerance kernels (float32/float64 `np.cumsum`, clean-room float64 `arctan2`/`cos`/`sin`/`exp`/`cbrt`/`power` within 1 ULP, and power-of-two/smooth `np.fft.fft`/`ifft`/`rfft`/`irfft`).
 - **Scoped activation:** `with hotkernels.enabled():` installs kernels for one block and restores the prior state on exit.
 - **Portable everywhere:** Prebuilt wheels target macOS Apple Silicon (ARM64) and Linux x86-64 (`x86-64-v3`: AVX2, FMA, BMI1/2, LZCNT, MOVBE, POPCNT). On older CPUs or other platforms, `install()` is a safe no-op and `report()` explains why.
 
@@ -95,14 +95,14 @@ On x86-64, NumPy already ships AVX2 loops for `argmax`, `clip`, and `astype`, so
 
 ## What it covers
 
-81 kernels serve **34 NumPy operations** and **4 `bottleneck` functions** (when `bottleneck` is imported):
+83 kernels serve **35 NumPy operations** and **4 `bottleneck` functions** (when `bottleneck` is imported):
 
 | Area | Operations |
 |---|---|
 | **Selection & masking** | `x[mask]`, `np.compress`, `np.extract`, `x[mask] = v`, `np.putmask`, `np.copyto`, `x[idx]`, `x[idx] = v`, `np.take`, `np.put`, `np.nonzero`, `np.flatnonzero`, `np.argwhere`, `np.where` |
 | **Reductions & scans** | `np.sum`, `np.mean`, `np.count_nonzero`, `m.any`, `np.cumsum`, `np.cumprod` (`axis=0`), `np.maximum.accumulate`, `np.fmax.accumulate`, `np.fmax.reduceat` / `np.maximum.reduceat` |
 | **Sorting, search & stats** | `np.sort`, `np.argsort`, `np.lexsort`, `np.argmax`, `np.argmin`, `np.nanargmax`, `np.median`, `np.quantile`, `np.percentile`, `np.histogram`, `np.bincount`, `np.unique`, `np.isin`, `np.searchsorted`, `np.digitize`, `np.interp` |
-| **Math & FFT (`inexact=True`)** | `np.arctan2`, `np.cos`, `np.sin`, `np.exp`, `np.cbrt` (float64, ≤ 1 ULP), `np.fft.fft`, `ifft`, `rfft`, `irfft` (complex128/float64/complex64/float32), float `np.cumsum` |
+| **Math & FFT (`inexact=True`)** | `np.arctan2`, `np.cos`, `np.sin`, `np.exp`, `np.cbrt`, `np.power` / `**` (float64, ≤ 1 ULP), `np.fft.fft`, `ifft`, `rfft`, `irfft` (complex128/float64/complex64/float32), float `np.cumsum` |
 | **Small arrays & bottleneck** | Fast C loops and ufunc dispatch bypassing NumPy wrapper overhead on small arrays; `bottleneck.nanmean`, `nanstd`, `nanmin`, `nanmax`, `nanmedian` |
 
 Full dtype, shape, and fallback rules are in [What gets faster](https://sofeikov.github.io/hotkernels/start/#what-gets-faster).
@@ -111,8 +111,8 @@ Full dtype, shape, and fallback rules are in [What gets faster](https://sofeikov
 
 | Check | Evidence |
 |---|---|
-| **Bit-identical by default** | 70 of 81 kernels match NumPy (58) or `bottleneck` (12) bit for bit, including NaN, infinities, signed zeros, ties, and denormals; the 11 inexact kernels require `install(inexact=True)`. |
-| **Checked from Python** | **724,597** calls on ARM64 and **724,744** on x86-64 match NumPy outputs, exceptions, and warnings; all **47,234** tests in NumPy's own test suite give the same outcome with `hotkernels` installed. |
+| **Bit-identical by default** | 70 of 83 kernels match NumPy (58) or `bottleneck` (12) bit for bit, including NaN, infinities, signed zeros, ties, and denormals; the 13 inexact kernels require `install(inexact=True)`. |
+| **Checked from Python** | **728,642** calls on ARM64 and **728,789** on x86-64 match NumPy outputs, exceptions, and warnings; all **47,234** tests in NumPy's own test suite give the same outcome with `hotkernels` installed. |
 | **Memory-safe by test** | Every kernel runs in CI with input/output buffers against inaccessible guard pages, plus AddressSanitizer and UBSan builds (`uv run delivery sanitize`). |
 | **Assembly only where it wins** | Kernels are generated and tuned by coding agents against an automated judge; plain C ships wherever hand-written assembly does not beat `clang -O3`. |
 

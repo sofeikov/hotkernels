@@ -1340,6 +1340,22 @@ Two findings from building them:
 - **Branchless single-polynomial `cos`/`sin` beats evaluating both `sin` and `cos` by ~30% on ARM64.** Evaluating both degree-17 `sin` and degree-18 `cos` polynomials plus double-double `r^2`/`r^3` took 3.53 ms per million on the Apple M1 Pro — slower than Apple `libm` on monotonic arrays where quadrant branches predict (~3.2 ms). Blending the 8 coefficients `(s_i, c_i)` per lane by `q & 1` after exact Knuth `TwoSum` + `FastTwoSum` range reduction halves the FP ops per vector, bringing ARM64 down to 2.52–2.56 ms (3.27–3.29x vs NumPy) and x86-64 to 1.55–1.57 ms (7.6–8.1x vs NumPy) with zero errors above 1 ULP across all 35,780 judge cases and 10M random/adversarial inputs.
 - **Linux glibc `cbrt(double)` deviates by up to 3.6 ULP from exact.** Verified against 50-digit `Decimal` over 20,000 random float64 values, `cbrt_inexact_f64` is 99.61% exact (0 ULP), 0.39% 1 ULP, and 0 above 1 ULP, while glibc's scalar `cbrt` hits up to 3 ULP (3.6 ULP in glibc's `libm-test-ulps`). `kernels/cbrt_inexact_f64/spec.py` and `hooks.py` therefore allow 4 ULP when comparing against `np.cbrt`.
 
+## Clean-room inexact float64 power (`pow_int_inexact_f64`, `pow_inexact_f64`)
+
+Built for [issue 573](https://github.com/sofeikov/hotkernels/issues/573) on both ARM64 NEON and x86-64 AVX2+FMA, installed only with `hotkernels.install(inexact=True)` (design and measurements in [docs/power-design.md](power-design.md)).
+
+| Kernel | Method | Accuracy vs exact | M1 Pro: 1M vs NumPy (overall vs C) | i5-14600KF: 1M vs NumPy (overall vs C) |
+|---|---|---|---|---|
+| `pow_int_inexact_f64` | Double-double FMA binary exponentiation for `\|k\|` in `2..16` (+ DD reciprocal for `k < 0`, `fmul` fast path for `k = 2`), per-`\|k\|` safe-range check | $\le 1$ ULP | 6.13x (`k=3`) / 3.74x (`k=7`) / 5.96x (`k=-3`) / 8.90x (`signed`), 5.98x vs C | 12.3x / 7.68x / 10.3x / 16.4x, 11.2x vs C |
+| `pow_inexact_f64` | 128-entry `log2(x)` table with Sterbenz-exact `u = m - c_i`, DD `r = u / c_i`, 2-way degree-9 `log2(1+r)`, `FastTwoSum(t1h, t2h)`, FMA `TwoProd`, `TwoSum(f0, p_lo)`, 2-way degree-14 `exp(z)` | $\le 1$ ULP | 1.21x (`skimage`) / 1.60x (`astropy`) / 1.84x (`general`), 1.48x vs C | 2.04x / 2.11x / 2.07x, 2.13x vs C |
+
+Key findings:
+
+- **Ordered float comparisons on `NaN` raise `FE_INVALID` in C dispatch.** Inside `loop_power_f64`, checking `y_val >= -16.0 && y_val <= 16.0` on scalar `nan` emitted `comisd` on x86-64 and raised a spurious `RuntimeWarning: invalid value encountered in power`. Checking finite exponent bits in integers first (`(y_bits & 0x7ff0000000000000) != 0x7ff0000000000000`) fixes it completely.
+- **Platform `sNaN` divergence in `pow`.** macOS ARM64 `libm` returns `1.0` with no flag for `pow(sNaN, 0.0)` and `pow(1.0, sNaN)`, whereas Linux glibc 2.43 returns `qNaN` with `FE_INVALID`. Each architecture's scalar fallback matches its platform rule.
+- **Unrolling + 2-way Horner + `FastTwoSum` cut latency on both CPUs.** Upgrading `pow_inexact_f64` from 2-element `Lpair` to 4-element `Lquad` with NEON decomposition, 2-way `c3..c9` Horner, and `FastTwoSum(t1h, t2h)` improved ARM64 overall speedup from 1.64x to 1.79x vs NumPy (1.35x to 1.48x vs C) and x86-64 overall speedup from 2.43x to 2.53x vs NumPy (2.06x to 2.13x vs C).
+- **Beats NumPy on Astropy where glibc `libmvec` regressed.** On x86-64, `pow_inexact_f64` hits 2.11x on Astropy's fractional distribution and `pow_int_inexact_f64` hits 12.3x–16.4x on `x**3`, lifting `astropy_models` from 1.39x to 2.19x and `pvlib_solar` from 1.95x to 2.40x under `fusion_time --size large --inexact`.
+
 ## Clean-room inexact FFT (`fft_inexact_c128`, `fft_cols_inexact_c128`, `fft_smooth_inexact_c128`, `fft_inexact_c64`)
 
 Built for [issue 507](https://github.com/sofeikov/hotkernels/issues/507) on both ARM64 NEON and x86-64 AVX2+FMA, installed only under `hotkernels.install(inexact=True)` (design and measurements in [docs/fft-design.md](fft-design.md)). Serves `np.fft.fft`, `np.fft.ifft`, `np.fft.rfft`, and `np.fft.irfft` across `complex128`, `float64`, `complex64`, and `float32`:

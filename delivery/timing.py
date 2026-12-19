@@ -36,6 +36,7 @@ from hotkernels.hooks import (
     HAS_ATAN2_INEXACT,
     HAS_FFT_INEXACT,
     HAS_INPLACE_LOOPS,
+    HAS_POWER_INEXACT,
     HAS_REMAINDER_LOOP,
     HAS_UNARY_INEXACT,
     LEXSORT_MIN_N,
@@ -974,6 +975,19 @@ COS_INEXACT_F64 = "cos_inexact_f64" if HAS_UNARY_INEXACT else None
 SIN_INEXACT_F64 = "sin_inexact_f64" if HAS_UNARY_INEXACT else None
 EXP_INEXACT_F64 = "exp_inexact_f64" if HAS_UNARY_INEXACT else None
 CBRT_INEXACT_F64 = "cbrt_inexact_f64" if HAS_UNARY_INEXACT else None
+POW_INT_INEXACT_F64 = "pow_int_inexact_f64" if HAS_POWER_INEXACT else None
+POW_INEXACT_F64 = "pow_inexact_f64" if HAS_POWER_INEXACT else None
+
+
+def _positive_floats(n: int) -> tuple[np.ndarray]:
+    """Build positive float64 values in `[0.05, 1.5]` for timing `x ** k` and `x ** 2.4`."""
+    return (_rng(n).uniform(0.05, 1.5, n),)
+
+
+def _pow_pair(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build positive bases and fractional exponents matching astropy for timing `np.power(x, y)`."""
+    rng = _rng(n)
+    return (rng.uniform(0.01, 1103.0, n), rng.uniform(-2.5, 0.85, n))
 FFT_INEXACT_C128 = "fft_inexact_c128" if HAS_FFT_INEXACT else None
 IFFT_INEXACT_C128 = "ifft_inexact_c128" if HAS_FFT_INEXACT else None
 RFFT_INEXACT_F64 = "rfft_inexact_f64" if HAS_FFT_INEXACT else None
@@ -1178,6 +1192,10 @@ TAKEN: tuple[Timed, ...] = (
     Timed("sin", "np.sin(x)", "float64", partial(_floats, np.float64), np.sin, SIN_INEXACT_F64, inexact=True),
     Timed("exp", "np.exp(x)", "float64", partial(_floats, np.float64), np.exp, EXP_INEXACT_F64, inexact=True),
     Timed("cbrt", "np.cbrt(x)", "float64", partial(_floats, np.float64), np.cbrt, CBRT_INEXACT_F64, inexact=True),
+    Timed("power", "x ** 3", "float64", _positive_floats, lambda x: x**3, POW_INT_INEXACT_F64, inexact=True),
+    Timed("power", "x ** 7", "float64", _positive_floats, lambda x: x**7, POW_INT_INEXACT_F64, inexact=True),
+    Timed("power", "x ** 2.4", "float64", _positive_floats, lambda x: x**2.4, POW_INEXACT_F64, inexact=True),
+    Timed("power", "np.power(x, y)", "float64", _pow_pair, np.power, POW_INEXACT_F64, inexact=True),
     Timed("fft", "np.fft.fft(x)", "complex128", _complex128, np.fft.fft, FFT_INEXACT_C128, inexact=True),
     Timed("fft", "np.fft.fft(m, axis=0)", f"complex128, {FFT_COLS_WIDTH} columns", _fft_cols_c128,
           lambda m: np.fft.fft(m, axis=0), FFT_COLS_INEXACT_C128, sizes=FFT_COLS_SIZES, inexact=True),
