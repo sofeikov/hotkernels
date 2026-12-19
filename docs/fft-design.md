@@ -132,12 +132,53 @@ In NumPy 2.x, `np.fft.fft`, `np.fft.ifft`, `np.fft.rfft`, and `np.fft.irfft` are
   - Judge support for `c128`, `Scratch`, `In(..., fixed=...)`, `Kernel(..., valid_n=...)`, and `tolerance_rel_l2`, verified by `uv run judge selftest`.
   - Clean-room leaf assembly kernel `fft_inexact_c128` on both ARM64 (NEON) and x86-64 (AVX2+FMA), verified by `uv run judge check` and timed on both native machines.
   - Function hooks for `np.fft.fft`, `np.fft.ifft`, `np.fft.rfft`, and `np.fft.irfft` on power-of-two lengths (`complex128` / `float64`), supporting all `norm` modes (`"backward"`, `"ortho"`, `"forward"`), `out=`, and single transforms, gated behind `install(inexact=True)`.
-- **Phase 2 (this PR, closing [#507](https://github.com/sofeikov/hotkernels/issues/507)):**
+- **Phase 2 (PR #526, closing [#507](https://github.com/sofeikov/hotkernels/issues/507)):**
   - Zero-transpose cross-column kernel `fft_cols_inexact_c128` (`1 <= rows <= 262,144` power-of-two, arbitrary `cols >= 1`) serving non-last-axis `np.fft.fft` and `np.fft.ifft` on `complex128` and `float64` (1D/2D `axis=0` and ND non-last axes).
   - Mixed-radix 2-3-5 smooth composite kernel `fft_smooth_inexact_c128` (`1 <= n <= 1,048,576`, all radix-4 stages, optional radix-2, radix-3, radix-5) serving 2-3-5 smooth `fft`, `ifft`, and even smooth `rfft`/`irfft` (including odd half-lengths such as `n = 6, 10, 18, 30`).
   - Single-precision kernel `fft_inexact_c64` (`1 <= n <= 1,048,576` power-of-two, `|component| >= 2^97` decline) serving 1D and last-axis batched `complex64`/`float32` `fft`, `ifft`, `rfft`, and `irfft`.
   - Binding support for real `float64`/`float32` inputs to `fft`/`ifft` (half-length `rfft` + conjugate mirror when even and unpadded; widening otherwise), `n=` zero-copy truncation and TLS-scratch zero-padding for positive `n`, and `+512B` page-offset skewing on heap TLS scratch to avoid 4K L1D set aliasing on x86-64.
   - Evaluation of Bailey's four-step decomposition [[7]](#ref-7) at $N = 262{,}144$ and $N = 1{,}048{,}576$ against straight `fft_inexact_c128` (not kept; measured results below).
+- **Phase 3 (this PR, closing [#585](https://github.com/sofeikov/hotkernels/issues/585)):**
+  - Non-last-axis `rfft` and `irfft` on power-of-two `float64`/`complex128` arrays (`4 <= n <= 262,144`) via `fft_cols_inexact_c128` with pair-of-columns packing for even column counts and even/odd row packing for odd column counts.
+  - Direct 2D hooks for `np.fft.fft2`, `np.fft.ifft2`, `np.fft.rfft2`, and `np.fft.irfft2` (functions `function.fft.fft2`, `function.fft.ifft2`, `function.fft.rfft2`, `function.fft.irfft2`), chaining row and column kernels without intermediate Python dispatch.
+
+## Phase 3 design: non-last-axis `rfft`/`irfft` and direct 2D transforms
+
+Phase 2 left two patterns on NumPy or paying extra passes:
+
+1. **Non-last-axis `np.fft.rfft` and `np.fft.irfft`** (for example, `axis=0` on 2D `(N, K)` arrays).
+2. **Direct 2D transforms** (`np.fft.fft2`, `np.fft.ifft2`, `np.fft.rfft2`, `np.fft.irfft2`). In NumPy 2.x, these functions run `_cook_nd_args` and then call `fft`/`ifft`/`rfft`/`irfft` in Python, passing `np.int64` values for `n=`.
+
+Phase 3 handles both patterns in `hotkernels/src/hotkernels/_binding/fft.c` under `hotkernels.install(inexact=True)` by reusing the existing verified leaf kernels (`fft_inexact_c128`, `fft_cols_inexact_c128`, `fft_smooth_inexact_c128`, and `fft_inexact_c64`). No new assembly kernel is required.
+
+### 1. Non-last-axis `rfft` and `irfft` (`fft_cols_inexact_c128`)
+
+Both hooks accept plain C-contiguous `float64` (`rfft`) or `complex128` (`irfft`) arrays with `inner >= 2` and power-of-two `4 <= n <= 262,144`. Two packing identities let `fft_cols_inexact_c128` do the transform with zero matrix transpose:
+
+- **Even column count (`inner = 2M`): pair-of-columns complex packing.** Two adjacent real columns `(x[:, 2m], x[:, 2m+1])` sit directly in memory as one interleaved `complex128` column `z[:, m] = x[:, 2m] + i x[:, 2m+1]`.
+  - `rfft`: When `in_dim >= n`, `fft_cols_inexact_c128` reads the `float64` input buffer directly as `complex128[n, M]` (zero copy) and writes `W[n, M]` to TLS scratch. One sequential unpack pass separates the two real spectra via conjugate symmetry: DC (`k = 0`) and Nyquist (`k = n/2`) take the real and imaginary parts of `W[k, m]`, and interior bins `1 <= k < n/2` combine `W[k, m]` and `W[n-k, m]` with no twiddle multiplications.
+  - `irfft`: One sequential pack pass combines the two Hermitian half-spectra into `W[n, M]`. `fft_cols_inexact_c128` runs the inverse transform of length `n` on `M` columns and writes directly into the `float64` output array (zero post-copy).
+- **Odd column count (`inner >= 3`): even/odd row complex packing.** Using Sorensen et al. [[8]](#ref-8) with `half = n/2`:
+  - `rfft`: Pack even/odd rows `z[r, c] = x[2r, c] + i x[2r+1, c]` into `z_buf[half, inner]`, call `fft_cols_inexact_c128` directly into `out`, and run one in-place cross-column unpack pass with broadcast twiddles `rtw[k]`.
+  - `irfft`: Run one cross-column Hermitian pack pass into `z_buf[half, inner]`, call `fft_cols_inexact_c128` into `tmp_buf[half, inner]`, and interleave rows `2r` and `2r+1` into `out`.
+
+Before any `irfft` pack pass combines two components, it checks IEEE-754 biased exponents against `0x6FE` (stricter than `fft_cols_inexact_c128`'s `0x700` threshold) so sums cannot overflow into `inf` or drop past the decline check. Both real and imaginary parts of DC (`k = 0`) and Nyquist (`k = n/2`) are checked so non-finite values in ignored imaginary parts decline cleanly to NumPy.
+
+The new counters are `rfft_cols_inexact_f64` and `irfft_cols_inexact_c128` (both `served_by="fft_cols_inexact_c128"`).
+
+### 2. Direct 2D transforms (`fft2`, `ifft2`, `rfft2`, `irfft2`)
+
+Four function hooks (`function.fft.fft2`, `function.fft.ifft2`, `function.fft.rfft2`, `function.fft.irfft2`) bind `(a, s, axes, norm, out)`.
+
+- **Argument rules.** `a` must be a plain C-contiguous array with `ndim >= 2` and positive size. `axes` must be absent, `None` (only when `s` is absent/`None` and `ndim == 2`, keeping NumPy deprecation warnings untouched), or a length-2 tuple/list normalizing to `(ndim - 2, ndim - 1)`. `s`, if given, must be a length-2 tuple/list of positive integers. `parse_axis` and `parse_n_target` accept both Python `int` and NumPy `int64`/`int32` scalars (fixing `_cook_nd_args` calling 1D hooks with `np.int64`).
+- **`out=` compatibility.** For `fft2`, `ifft2`, and `rfft2`, NumPy's `_raw_fftnd`/`rfftn` passes `out` to the first 1D pass, so `out` with `s[0] != a.shape[-2]` raises `ValueError`; the hook declines those calls to NumPy. For `irfft2`, `out` only needs to match the final `(..., s[0], s[1])` shape.
+- **Two execution paths.** The binding computes independent axis scales `scale_row` (from `s[1]`) and `scale_col` (from `s[0]`) and releases the GIL when total work reaches `256` complex elements:
+  1. **Zero-transpose chained path** (power-of-two `s[0] <= 262,144` on `complex128`/`float64`, below the transpose threshold `s[0] >= 1024 && out_cols >= 512`): chains 1D row FFT/`rfft` and `fft_cols_inexact_c128` with zero matrix transpose. For `irfft2`, it runs `fft_cols_inexact_c128` first and 1D row `irfft` directly into `out`.
+  2. **Padded-stride cache-blocked transpose path** (large `complex128`/`float64` matrices such as `(2048, 2048)` in `prysm_zernike`, smooth 2-3-5 `s[0]`, and all `complex64`/`float32` 2D transforms): uses a padded leading dimension (`ld = s[0] + 4` for `c128`, `ld = s[0] + 8` for `c64`) to break power-of-two L1D cache-set aliasing, processes tiles of `TB` rows at a time, and runs 16×16 blocked transposes between row and column 1D FFT passes.
+
+All unaligned user buffers are read and written through `hk_any_f64` / `hk_any_f32`. Hot C pack/unpack/transpose loops carry `HK_TARGET_KERNEL_LEVEL` so x86-64 builds compile them with AVX2. Every buffer size calculation checks for overflow with `__builtin_mul_overflow` / `__builtin_add_overflow`.
+
+The eight new counters are `fft2_inexact_c128`, `ifft2_inexact_c128`, `rfft2_inexact_f64`, `irfft2_inexact_c128`, `fft2_inexact_c64`, `ifft2_inexact_c64`, `rfft2_inexact_f32`, and `irfft2_inexact_c64`.
 
 ## What was built
 
