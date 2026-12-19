@@ -51,6 +51,9 @@ const char *const hk_kernel_names[HK_KERNEL_COUNT] = {
     "fft_smooth_inexact_c128", "ifft_smooth_inexact_c128",
     "rfft_smooth_inexact_f64", "irfft_smooth_inexact_c128",
     "fft_inexact_c64", "ifft_inexact_c64", "rfft_inexact_f32", "irfft_inexact_c64",
+    "rfft_cols_inexact_f64", "irfft_cols_inexact_c128",
+    "fft2_inexact_c128", "ifft2_inexact_c128", "rfft2_inexact_f64", "irfft2_inexact_c128",
+    "fft2_inexact_c64", "ifft2_inexact_c64", "rfft2_inexact_f32", "irfft2_inexact_c64",
     "nonzero_from_bool",
     // Served through bottleneck's functions.
     "nanmean_cols_f64", "nanstd_cols_f64", "nanmin_cols_f64", "nanmax_cols_f64",
@@ -90,6 +93,7 @@ const char *const hk_operation_names[HK_OPERATION_COUNT] = {
     "unique", "argsort", "ufunc", "compare", "sort", "take", "take_along_axis", "nanmean", "nanvar", "scatter", "lexsort",
     "nanargmax", "mean", "var", "std", "flatnonzero", "ix_",
     "fft", "ifft", "rfft", "irfft",
+    "fft2", "ifft2", "rfft2", "irfft2",
     "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax", "bn.nanmedian",
 };
 

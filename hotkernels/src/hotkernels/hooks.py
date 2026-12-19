@@ -170,23 +170,29 @@ POW_INT_INEXACT_ULP = 1
 POW_INEXACT_ULP = 1
 # Seed for the float64 power probes.
 PROBE_POWER_SEED = 573
-# Inexact FFT hooks (`np.fft.fft`, `ifft`, `rfft`, `irfft`) served by
-# `fft_inexact_c128`, `fft_cols_inexact_c128`, `fft_smooth_inexact_c128`, and
-# `fft_inexact_c64` on ARM64 and x86-64 under install(inexact=True)
-# (docs/fft-design.md).
+# Inexact FFT hooks (`np.fft.fft`, `ifft`, `rfft`, `irfft`, `fft2`, `ifft2`,
+# `rfft2`, `irfft2`) served by `fft_inexact_c128`, `fft_cols_inexact_c128`,
+# `fft_smooth_inexact_c128`, and `fft_inexact_c64` on ARM64 and x86-64 under
+# install(inexact=True) (docs/fft-design.md).
 HAS_FFT_INEXACT = ON_ARM64 or ON_X86_64
 FFT_INEXACT_NOT_BUILT = "ARM64 and x86-64 only: see docs/fft-design.md"
 # Relative L2 tolerances allowed by the install-time FFT probes (16 * eps * 8
 # for complex128/float64 and complex64/float32 at probe lengths <= 256).
 FFT_INEXACT_REL_L2 = 16.0 * float(np.finfo(np.float64).eps) * 8.0
 FFT_INEXACT_C64_REL_L2 = 16.0 * float(np.finfo(np.float32).eps) * 8.0
-# Seed and power-of-two / smooth / cross-column probe sizes for install(inexact=True).
+# Two-pass 2D FFT relative L2 tolerances (two 1D transforms combine bounds).
+FFT2_INEXACT_REL_L2 = 2.0 * FFT_INEXACT_REL_L2
+FFT2_INEXACT_C64_REL_L2 = 2.0 * FFT_INEXACT_C64_REL_L2
+# Seed and power-of-two / smooth / cross-column / 2D probe sizes for install(inexact=True).
 PROBE_FFT_SEED = 507
 PROBE_FFT_SIZES = (16, 64, 256)
 PROBE_FFT_SMOOTH_SIZES = (12, 60, 240)
 PROBE_FFT_COLS = 8
+PROBE_FFT_ODD_COLS = 5
 PROBE_FFT_TRUNC_N = 32
 PROBE_FFT_PAD_N = 64
+PROBE_FFT2_SHAPES = ((16, 32), (64, 64))
+PROBE_FFT2_SMOOTH_SHAPE = (12, 30)
 
 # The kernel that serves np.nonzero on a one-dimensional mask, and
 # np.flatnonzero: nonzero_from_bool, which writes the indices of a piece of
@@ -1265,6 +1271,106 @@ def _irfft_c64_probe() -> list[np.ndarray]:
         m = n // 2 + 1
         x = (rng.standard_normal(m) + 1j * rng.standard_normal(m)).astype(np.complex64)
         results.append(np.fft.irfft(x))
+    return results
+
+
+def _rfft_cols_probe() -> list[np.ndarray]:
+    """Probe non-last-axis `np.fft.rfft` on even and odd column counts.
+
+    Returns:
+        List of `complex128` half-spectrum arrays along `axis=0`.
+    """
+    rng = np.random.default_rng(PROBE_FFT_SEED + 10)
+    rows = PROBE_FFT_SIZES[1]
+    x_even = rng.standard_normal((rows, PROBE_FFT_COLS))
+    x_odd = rng.standard_normal((rows, PROBE_FFT_ODD_COLS))
+    return [np.fft.rfft(x_even, axis=0, norm="ortho"), np.fft.rfft(x_odd, axis=0)]
+
+
+def _irfft_cols_probe() -> list[np.ndarray]:
+    """Probe non-last-axis `np.fft.irfft` on even and odd column counts.
+
+    Returns:
+        List of `float64` inverse real-FFT arrays along `axis=0`.
+    """
+    rng = np.random.default_rng(PROBE_FFT_SEED + 11)
+    m = PROBE_FFT_SIZES[1] // 2 + 1
+    x_even = rng.standard_normal((m, PROBE_FFT_COLS)) + 1j * rng.standard_normal((m, PROBE_FFT_COLS))
+    x_odd = rng.standard_normal((m, PROBE_FFT_ODD_COLS)) + 1j * rng.standard_normal((m, PROBE_FFT_ODD_COLS))
+    return [np.fft.irfft(x_even, axis=0, norm="ortho"), np.fft.irfft(x_odd, axis=0)]
+
+
+def _fft2_c2c_probe(fn: Callable) -> list[np.ndarray]:
+    """Probe 2D `np.fft.fft2` or `np.fft.ifft2` on `complex128` and `float64`.
+
+    Args:
+        fn: `np.fft.fft2` or `np.fft.ifft2`.
+
+    Returns:
+        List of `complex128` 2D outputs across pow2, smooth, real, and `norm='ortho'`.
+    """
+    rng = np.random.default_rng(PROBE_FFT_SEED + 12)
+    results: list[np.ndarray] = []
+    for shape in PROBE_FFT2_SHAPES:
+        x = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+        results.append(fn(x))
+        results.append(fn(x, norm="ortho"))
+    xr = rng.standard_normal(PROBE_FFT2_SHAPES[0])
+    results.append(fn(xr))
+    xs = rng.standard_normal(PROBE_FFT2_SMOOTH_SHAPE) + 1j * rng.standard_normal(PROBE_FFT2_SMOOTH_SHAPE)
+    results.append(fn(xs))
+    return results
+
+
+def _fft2_c64_probe(fn: Callable) -> list[np.ndarray]:
+    """Probe 2D `np.fft.fft2` or `np.fft.ifft2` on `complex64` and `float32`.
+
+    Args:
+        fn: `np.fft.fft2` or `np.fft.ifft2`.
+
+    Returns:
+        List of `complex64` 2D outputs.
+    """
+    rng = np.random.default_rng(PROBE_FFT_SEED + 13)
+    shape = PROBE_FFT2_SHAPES[0]
+    x = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)).astype(np.complex64)
+    xr = rng.standard_normal(shape).astype(np.float32)
+    return [fn(x), fn(x, norm="ortho"), fn(xr)]
+
+
+def _rfft2_f64_probe() -> list[np.ndarray]:
+    """Probe 2D `np.fft.rfft2` on `float64` pow2 and smooth shapes."""
+    rng = np.random.default_rng(PROBE_FFT_SEED + 14)
+    results = [np.fft.rfft2(rng.standard_normal(s), norm="ortho") for s in PROBE_FFT2_SHAPES]
+    results.append(np.fft.rfft2(rng.standard_normal(PROBE_FFT2_SMOOTH_SHAPE)))
+    return results
+
+
+def _rfft2_f32_probe() -> list[np.ndarray]:
+    """Probe 2D `np.fft.rfft2` on `float32` pow2 shapes."""
+    rng = np.random.default_rng(PROBE_FFT_SEED + 15)
+    return [np.fft.rfft2(rng.standard_normal(s).astype(np.float32)) for s in PROBE_FFT2_SHAPES]
+
+
+def _irfft2_c128_probe() -> list[np.ndarray]:
+    """Probe 2D `np.fft.irfft2` on `complex128` pow2 and smooth shapes."""
+    rng = np.random.default_rng(PROBE_FFT_SEED + 16)
+    results: list[np.ndarray] = []
+    for r, c in (*PROBE_FFT2_SHAPES, PROBE_FFT2_SMOOTH_SHAPE):
+        m = c // 2 + 1
+        x = rng.standard_normal((r, m)) + 1j * rng.standard_normal((r, m))
+        results.append(np.fft.irfft2(x, s=(r, c), norm="ortho"))
+    return results
+
+
+def _irfft2_c64_probe() -> list[np.ndarray]:
+    """Probe 2D `np.fft.irfft2` on `complex64` pow2 shapes."""
+    rng = np.random.default_rng(PROBE_FFT_SEED + 17)
+    results: list[np.ndarray] = []
+    for r, c in PROBE_FFT2_SHAPES:
+        m = c // 2 + 1
+        x = (rng.standard_normal((r, m)) + 1j * rng.standard_normal((r, m))).astype(np.complex64)
+        results.append(np.fft.irfft2(x, s=(r, c)))
     return results
 
 
@@ -2892,6 +2998,8 @@ HOOKS: tuple[Hook, ...] = (
         *((
             Probe("rfft_inexact_f64", _rfft_probe,
                   inexact=True, rel_l2=FFT_INEXACT_REL_L2),
+            Probe("rfft_cols_inexact_f64", _rfft_cols_probe,
+                  inexact=True, rel_l2=FFT_INEXACT_REL_L2),
             Probe("rfft_smooth_inexact_f64", _rfft_smooth_probe,
                   inexact=True, rel_l2=FFT_INEXACT_REL_L2),
             Probe("rfft_inexact_f32", _rfft_f32_probe,
@@ -2902,10 +3010,44 @@ HOOKS: tuple[Hook, ...] = (
         *((
             Probe("irfft_inexact_c128", _irfft_probe,
                   inexact=True, rel_l2=FFT_INEXACT_REL_L2),
+            Probe("irfft_cols_inexact_c128", _irfft_cols_probe,
+                  inexact=True, rel_l2=FFT_INEXACT_REL_L2),
             Probe("irfft_smooth_inexact_c128", _irfft_smooth_probe,
                   inexact=True, rel_l2=FFT_INEXACT_REL_L2),
             Probe("irfft_inexact_c64", _irfft_c64_probe,
                   inexact=True, rel_l2=FFT_INEXACT_C64_REL_L2),
+        ) if HAS_FFT_INEXACT else ()),
+    )),
+    Hook("function.fft.fft2", FUNCTION, (
+        *((
+            Probe("fft2_inexact_c128", partial(_fft2_c2c_probe, np.fft.fft2),
+                  inexact=True, rel_l2=FFT2_INEXACT_REL_L2),
+            Probe("fft2_inexact_c64", partial(_fft2_c64_probe, np.fft.fft2),
+                  inexact=True, rel_l2=FFT2_INEXACT_C64_REL_L2),
+        ) if HAS_FFT_INEXACT else ()),
+    )),
+    Hook("function.fft.ifft2", FUNCTION, (
+        *((
+            Probe("ifft2_inexact_c128", partial(_fft2_c2c_probe, np.fft.ifft2),
+                  inexact=True, rel_l2=FFT2_INEXACT_REL_L2),
+            Probe("ifft2_inexact_c64", partial(_fft2_c64_probe, np.fft.ifft2),
+                  inexact=True, rel_l2=FFT2_INEXACT_C64_REL_L2),
+        ) if HAS_FFT_INEXACT else ()),
+    )),
+    Hook("function.fft.rfft2", FUNCTION, (
+        *((
+            Probe("rfft2_inexact_f64", _rfft2_f64_probe,
+                  inexact=True, rel_l2=FFT2_INEXACT_REL_L2),
+            Probe("rfft2_inexact_f32", _rfft2_f32_probe,
+                  inexact=True, rel_l2=FFT2_INEXACT_C64_REL_L2),
+        ) if HAS_FFT_INEXACT else ()),
+    )),
+    Hook("function.fft.irfft2", FUNCTION, (
+        *((
+            Probe("irfft2_inexact_c128", _irfft2_c128_probe,
+                  inexact=True, rel_l2=FFT2_INEXACT_REL_L2),
+            Probe("irfft2_inexact_c64", _irfft2_c64_probe,
+                  inexact=True, rel_l2=FFT2_INEXACT_C64_REL_L2),
         ) if HAS_FFT_INEXACT else ()),
     )),
     Hook("method.astype", METHOD, (
@@ -3322,6 +3464,26 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("rfft_inexact_f32", "np.fft.rfft", "float32", "rfft", ("function.fft.rfft",),
                unbound_reason=None if HAS_FFT_INEXACT else FFT_INEXACT_NOT_BUILT, served_by="fft_inexact_c64"),
     KernelInfo("irfft_inexact_c64", "np.fft.irfft", "complex64", "irfft", ("function.fft.irfft",),
+               unbound_reason=None if HAS_FFT_INEXACT else FFT_INEXACT_NOT_BUILT, served_by="fft_inexact_c64"),
+    KernelInfo("rfft_cols_inexact_f64", "np.fft.rfft (axis=0)", "float64", "rfft", ("function.fft.rfft",),
+               unbound_reason=None if HAS_FFT_INEXACT else FFT_INEXACT_NOT_BUILT, served_by="fft_cols_inexact_c128"),
+    KernelInfo("irfft_cols_inexact_c128", "np.fft.irfft (axis=0)", "complex128", "irfft", ("function.fft.irfft",),
+               unbound_reason=None if HAS_FFT_INEXACT else FFT_INEXACT_NOT_BUILT, served_by="fft_cols_inexact_c128"),
+    KernelInfo("fft2_inexact_c128", "np.fft.fft2", "complex128", "fft2", ("function.fft.fft2",),
+               unbound_reason=None if HAS_FFT_INEXACT else FFT_INEXACT_NOT_BUILT, served_by="fft_inexact_c128"),
+    KernelInfo("ifft2_inexact_c128", "np.fft.ifft2", "complex128", "ifft2", ("function.fft.ifft2",),
+               unbound_reason=None if HAS_FFT_INEXACT else FFT_INEXACT_NOT_BUILT, served_by="fft_inexact_c128"),
+    KernelInfo("rfft2_inexact_f64", "np.fft.rfft2", "float64", "rfft2", ("function.fft.rfft2",),
+               unbound_reason=None if HAS_FFT_INEXACT else FFT_INEXACT_NOT_BUILT, served_by="fft_inexact_c128"),
+    KernelInfo("irfft2_inexact_c128", "np.fft.irfft2", "complex128", "irfft2", ("function.fft.irfft2",),
+               unbound_reason=None if HAS_FFT_INEXACT else FFT_INEXACT_NOT_BUILT, served_by="fft_inexact_c128"),
+    KernelInfo("fft2_inexact_c64", "np.fft.fft2", "complex64", "fft2", ("function.fft.fft2",),
+               unbound_reason=None if HAS_FFT_INEXACT else FFT_INEXACT_NOT_BUILT, served_by="fft_inexact_c64"),
+    KernelInfo("ifft2_inexact_c64", "np.fft.ifft2", "complex64", "ifft2", ("function.fft.ifft2",),
+               unbound_reason=None if HAS_FFT_INEXACT else FFT_INEXACT_NOT_BUILT, served_by="fft_inexact_c64"),
+    KernelInfo("rfft2_inexact_f32", "np.fft.rfft2", "float32", "rfft2", ("function.fft.rfft2",),
+               unbound_reason=None if HAS_FFT_INEXACT else FFT_INEXACT_NOT_BUILT, served_by="fft_inexact_c64"),
+    KernelInfo("irfft2_inexact_c64", "np.fft.irfft2", "complex64", "irfft2", ("function.fft.irfft2",),
                unbound_reason=None if HAS_FFT_INEXACT else FFT_INEXACT_NOT_BUILT, served_by="fft_inexact_c64"),
     # The stable kinds only: kind='stable', kind='mergesort' and stable=True.
     KernelInfo("argsort_f64", "np.argsort, stable", "float64", "argsort", ("method.argsort",)),

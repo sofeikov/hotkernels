@@ -1044,12 +1044,21 @@ FFT_COLS_INEXACT_C128 = "fft_cols_inexact_c128" if HAS_FFT_INEXACT else None
 FFT_SMOOTH_INEXACT_C128 = "fft_smooth_inexact_c128" if HAS_FFT_INEXACT else None
 FFT_INEXACT_C64 = "fft_inexact_c64" if HAS_FFT_INEXACT else None
 RFFT_INEXACT_F32 = "rfft_inexact_f32" if HAS_FFT_INEXACT else None
+RFFT_COLS_INEXACT_F64 = "rfft_cols_inexact_f64" if HAS_FFT_INEXACT else None
+IRFFT_COLS_INEXACT_C128 = "irfft_cols_inexact_c128" if HAS_FFT_INEXACT else None
+FFT2_INEXACT_C128 = "fft2_inexact_c128" if HAS_FFT_INEXACT else None
+IFFT2_INEXACT_C128 = "ifft2_inexact_c128" if HAS_FFT_INEXACT else None
+RFFT2_INEXACT_F64 = "rfft2_inexact_f64" if HAS_FFT_INEXACT else None
+IRFFT2_INEXACT_C128 = "irfft2_inexact_c128" if HAS_FFT_INEXACT else None
+FFT2_INEXACT_C64 = "fft2_inexact_c64" if HAS_FFT_INEXACT else None
+RFFT2_INEXACT_F32 = "rfft2_inexact_f32" if HAS_FFT_INEXACT else None
 FFT_COLS_WIDTH = 8
 # Row counts timed for cross-column `np.fft.fft(m, axis=0)`: at 131,072 rows by
 # 8 columns the matrix holds 1,048,576 elements and stays within
 # `HK_FFT_COLS_MAX_ROWS` (262,144).
 FFT_COLS_SIZES = (16, 4096, 131072)
 FFT_SMOOTH_SIZES = (60, 1000, 15000, 240000)
+FFT2_SIZES = (64, 256, 1024)
 
 
 def _complex128(n: int) -> tuple[np.ndarray]:
@@ -1088,6 +1097,32 @@ def _rfft_spectrum(n: int) -> tuple[np.ndarray]:
     """Return one Hermitian `complex128` half-spectrum of length `n // 2 + 1` for `np.fft.irfft`."""
     rng = np.random.default_rng(SEED + n)
     return (np.fft.rfft(rng.standard_normal(n)),)
+
+
+def _rfft_cols_f64(n: int) -> tuple[np.ndarray]:
+    """Return an `(n, FFT_COLS_WIDTH)` `float64` matrix for `axis=0` `rfft` timing."""
+    rng = np.random.default_rng(SEED + n)
+    return (rng.standard_normal((n, FFT_COLS_WIDTH)),)
+
+
+def _irfft_cols_c128(n: int) -> tuple[np.ndarray]:
+    """Return an `(n // 2 + 1, FFT_COLS_WIDTH)` `complex128` half-spectrum for `axis=0` `irfft` timing."""
+    rng = np.random.default_rng(SEED + n)
+    return (np.fft.rfft(rng.standard_normal((n, FFT_COLS_WIDTH)), axis=0),)
+
+
+def _fft2_mat(dtype: type, n: int) -> tuple[np.ndarray]:
+    """Return an `(n, n)` matrix of `dtype` for 2D FFT timing."""
+    rng = np.random.default_rng(SEED + n)
+    if np.issubdtype(dtype, np.complexfloating):
+        return ((rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))).astype(dtype),)
+    return (rng.standard_normal((n, n)).astype(dtype),)
+
+
+def _irfft2_spec(n: int) -> tuple[np.ndarray]:
+    """Return an `(n, n // 2 + 1)` `complex128` half-spectrum for `np.fft.irfft2` timing."""
+    rng = np.random.default_rng(SEED + n)
+    return (np.fft.rfft2(rng.standard_normal((n, n))),)
 
 
 def _gradients(n: int) -> tuple:
@@ -1267,6 +1302,22 @@ TAKEN: tuple[Timed, ...] = (
     Timed("rfft", "np.fft.rfft(x)", "float32", partial(_floats, np.float32), np.fft.rfft, RFFT_INEXACT_F32,
           inexact=True),
     Timed("irfft", "np.fft.irfft(x)", "complex128", _rfft_spectrum, np.fft.irfft, IRFFT_INEXACT_C128, inexact=True),
+    Timed("rfft", "np.fft.rfft(m, axis=0)", f"float64, {FFT_COLS_WIDTH} columns", _rfft_cols_f64,
+          lambda m: np.fft.rfft(m, axis=0), RFFT_COLS_INEXACT_F64, sizes=FFT_COLS_SIZES, inexact=True),
+    Timed("irfft", "np.fft.irfft(m, axis=0)", f"complex128, {FFT_COLS_WIDTH} columns", _irfft_cols_c128,
+          lambda m: np.fft.irfft(m, axis=0), IRFFT_COLS_INEXACT_C128, sizes=FFT_COLS_SIZES, inexact=True),
+    Timed("fft2", "np.fft.fft2(m)", "complex128", partial(_fft2_mat, np.complex128), np.fft.fft2,
+          FFT2_INEXACT_C128, sizes=FFT2_SIZES, inexact=True),
+    Timed("ifft2", "np.fft.ifft2(m)", "complex128", partial(_fft2_mat, np.complex128), np.fft.ifft2,
+          IFFT2_INEXACT_C128, sizes=FFT2_SIZES, inexact=True),
+    Timed("rfft2", "np.fft.rfft2(m)", "float64", partial(_fft2_mat, np.float64), np.fft.rfft2,
+          RFFT2_INEXACT_F64, sizes=FFT2_SIZES, inexact=True),
+    Timed("irfft2", "np.fft.irfft2(m)", "complex128", _irfft2_spec, np.fft.irfft2,
+          IRFFT2_INEXACT_C128, sizes=FFT2_SIZES, inexact=True),
+    Timed("fft2", "np.fft.fft2(m)", "complex64", partial(_fft2_mat, np.complex64), np.fft.fft2,
+          FFT2_INEXACT_C64, sizes=FFT2_SIZES, inexact=True),
+    Timed("rfft2", "np.fft.rfft2(m)", "float32", partial(_fft2_mat, np.float32), np.fft.rfft2,
+          RFFT2_INEXACT_F32, sizes=FFT2_SIZES, inexact=True),
     Timed("median", "np.median(x)", "float64", partial(_floats, np.float64), np.median, "median_f64"),
     Timed("median", "np.median(x)", "float32", partial(_floats, np.float32), np.median, "median_f32"),
     Timed("nanargmax", "np.nanargmax(x)", "float64", partial(_floats, np.float64), np.nanargmax, "nanargmax_f64",
