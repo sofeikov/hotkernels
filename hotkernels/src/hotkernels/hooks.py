@@ -3271,7 +3271,7 @@ KERNELS: tuple[KernelInfo, ...] = (
     KernelInfo("tan_inexact_f64", "np.tan", "float64", TAN, ("loop.tan.f64",),
                unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
     KernelInfo("hypot_inexact_f64", "np.hypot", "float64", HYPOT, ("loop.hypot.f64",),
-               unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT),
+               unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
     # Clean-room float32 math kernels (<= 1 ULP from exact) on ARM64 and
     # x86-64 under install(inexact=True) (docs/float32-math-design.md).
     KernelInfo("cos_inexact_f32", "np.cos", "float32", COS, ("loop.cos.f32",),

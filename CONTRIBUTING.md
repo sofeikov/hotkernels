@@ -7,7 +7,7 @@ Developer, benchmarking, and release guide for [hotkernels](README.md). If you a
 | Path | What it is |
 |---|---|
 | `hotkernels/` | The Python package and C extension that hooks NumPy (`install()`, `uninstall()`, `enabled()`, `report()`, `profile()`). |
-| `kernels/` | 95 kernels for 37 NumPy operations and four functions of bottleneck, each with a `spec.py`, `naive.c`, and architecture-specific `arm64/` (81 assembly) and `x86_64/` (79 assembly) implementations plus `attempts.md` logs. |
+| `kernels/` | 100 kernels for 40 NumPy operations and four functions of bottleneck, each with a `spec.py`, `naive.c`, and architecture-specific `arm64/` (86 assembly) and `x86_64/` (84 assembly) implementations plus `attempts.md` logs. |
 | `judge/` | Correctness, memory-safety, and timing harness (`uv run judge`). Runs on macOS ARM64 and Linux x86-64. |
 | `judge/fixtures/` | Fixture kernels (`argmax_f32`, `compress_f32`, `compress_scratch_f32`, `tally_u8`, `rank_u8`) used by `judge selftest`. |
 | `survey/` | Measures NumPy against naive C per operation to decide which kernels to write; recorded results in `survey/results/`. |

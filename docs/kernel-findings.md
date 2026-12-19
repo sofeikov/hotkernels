@@ -1338,6 +1338,24 @@ Built for [issue 315](https://github.com/sofeikov/hotkernels/issues/315) followi
 Two findings from building them:
 
 - **Branchless single-polynomial `cos`/`sin` beats evaluating both `sin` and `cos` by ~30% on ARM64.** Evaluating both degree-17 `sin` and degree-18 `cos` polynomials plus double-double `r^2`/`r^3` took 3.53 ms per million on the Apple M1 Pro — slower than Apple `libm` on monotonic arrays where quadrant branches predict (~3.2 ms). Blending the 8 coefficients `(s_i, c_i)` per lane by `q & 1` after exact Knuth `TwoSum` + `FastTwoSum` range reduction halves the FP ops per vector, bringing ARM64 down to 2.52–2.56 ms (3.27–3.29x vs NumPy) and x86-64 to 1.55–1.57 ms (7.6–8.1x vs NumPy) with zero errors above 1 ULP across all 35,780 judge cases and 10M random/adversarial inputs.
+
+## Additional clean-room inexact float64 math (`tanh`, `log`, `log1p`, `tan`, `hypot`)
+
+Built for [issue 572](https://github.com/sofeikov/hotkernels/issues/572) behind `hotkernels.install(inexact=True)` on both ARM64 NEON and x86-64 AVX2+FMA ([docs/float64-math-design.md](float64-math-design.md)):
+
+| Kernel | Method | Accuracy vs exact | M1 Pro: 1M vs NumPy (overall vs C) | i5-14600KF: 1M vs NumPy (overall vs C) |
+|---|---|---|---|---|
+| `tanh_inexact_f64` | Padé `[5/5]` below `0.75` + deg-13 `exp(2|x|)` above `0.75` | $\le 1.0012$ ULP (3 vs glibc) | 0.91x (`random`) / 2.96x (`small`), 3.01x vs C | 3.05x (`random`) / 9.25x (`small`), 9.21x vs C |
+| `log_inexact_f64` | `FastTwoSum(2.0, f)` + deg-21 odd poly in `u^2` | $\le 1.0001$ ULP | 1.54x (`random` / `wide`), 1.46x vs C | 2.05x (`random`) / 2.75x n.s. (`wide`), 2.07x vs C |
+| `log1p_inexact_f64` | Small fast path (`|x| <= 0.25`) + Knuth `TwoSum(1, x)` general path | $\le 0.9993$ ULP | 1.82x (`random`) / 3.57x (`small`), 2.38x vs C | 5.54x (`random`) / 3.24x (`small`), 3.93x vs C |
+| `tan_inexact_f64` | 4-piece Cody–Waite + parallel deg-15/16 `sin`/`cos` + refined div + Payne–Hanek | $\le 0.6534$ ULP (4 vs macOS `libm`) | 1.36x (`random`) / 1.03x (`wide`), 1.15x vs C | 5.12x (`random`) / 6.43x (`wide`), 4.43x vs C |
+| `hypot_inexact_f64` | Zero-division `TwoProd` + `FastTwoSum` + `sqrt`, `2^±600` scaling | $\le 0.8231$ ULP | 1.63x (`random`) / 3.24x (`gradients`), 2.02x vs C | 9.55x (`random`) / 11.5x (`gradients`), 9.84x vs C |
+
+Key findings:
+
+- **Exact `FastTwoSum(2.0, f)` removes a 1.34 ULP `log` rounding bump.** Rounding `s = m + 1.0` dropped the low bit of `m`; folding `-u * s_lo` into `u_lo` lowered max error to `1.0001 ULP`.
+- **Platform `libm` exceeds 1 ULP on `tan` and `tanh`.** macOS ARM64 `libm` `tan` deviates up to `2.49 ULP` from exact, and Linux glibc `tanh` up to `1.97 ULP` (NumPy `1.13 ULP`).
+- **Overflow-boundary rounding on `hypot`.** At `x = 2.285271003868904e+300, y = DBL_MAX` (exact `DBL_MAX + 0.728 ULP`), a refined scalar `sqrt` returns `+inf`, matching Linux `np.hypot` and macOS `math.hypot`, while macOS ARM64 `np.hypot` returns `DBL_MAX`. `judge/worker.py` and `delivery/check.py` accept same-sign `±max` / `±inf` within tolerance mode (`scale is None`).
 - **Linux glibc `cbrt(double)` deviates by up to 3.6 ULP from exact.** Verified against 50-digit `Decimal` over 20,000 random float64 values, `cbrt_inexact_f64` is 99.61% exact (0 ULP), 0.39% 1 ULP, and 0 above 1 ULP, while glibc's scalar `cbrt` hits up to 3 ULP (3.6 ULP in glibc's `libm-test-ulps`). `kernels/cbrt_inexact_f64/spec.py` and `hooks.py` therefore allow 4 ULP when comparing against `np.cbrt`.
 
 ## Clean-room inexact float64 power (`pow_int_inexact_f64`, `pow_inexact_f64`)

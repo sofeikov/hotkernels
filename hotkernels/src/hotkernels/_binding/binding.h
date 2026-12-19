@@ -989,6 +989,11 @@ PyObject *hk_try_clip(PyObject *array, PyObject *lo, PyObject *hi, PyObject *out
 #define HK_TANH_INEXACT_F32_ALIAS 1
 #define HK_POW_INT_INEXACT_F64_ALIAS 1
 #define HK_POW_INEXACT_F64_ALIAS 1
+#define HK_TANH_INEXACT_F64_ALIAS 1
+#define HK_LOG_INEXACT_F64_ALIAS 1
+#define HK_LOG1P_INEXACT_F64_ALIAS 1
+#define HK_TAN_INEXACT_F64_ALIAS 1
+#define HK_HYPOT_INEXACT_F64_ALIAS 1
 
 // Clip the `n` elements at `data` to [lo, hi] in place with the clip kernel
 // `kernel` (HK_CLIP_F32 or HK_CLIP_F64; for float32 the bounds are float32

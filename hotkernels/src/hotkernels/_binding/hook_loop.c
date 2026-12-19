@@ -38,11 +38,11 @@
 // (hooks.py, docs/atan2-design.md).
 //
 // Under install(inexact=True), both ARM64 and x86-64 also hook the float64
-// loops of `cos`, `sin`, `exp`, `cbrt`, and `power`, and the float32 loops of
-// `cos`, `sin`, `exp`, `log`, `tanh`, and `arctan2`: clean-room kernels
-// (within 1 ULP of exact) with no dependency on any C library (hooks.py,
-// docs/lazy-inexact-design.md, docs/power-design.md,
-// docs/float32-math-design.md).
+// loops of `cos`, `sin`, `exp`, `cbrt`, `tanh`, `log`, `log1p`, `tan`, `hypot`,
+// and `power`, and the float32 loops of `cos`, `sin`, `exp`, `log`, `tanh`, and
+// `arctan2`: clean-room kernels (within 1 ULP of exact) with no dependency on
+// any C library (hooks.py, docs/lazy-inexact-design.md, docs/power-design.md,
+// docs/float32-math-design.md, docs/float64-math-design.md).
 //
 // A replaced loop costs about 0.6 ns on every call it passes on to NumPy's,
 // which only ufunc.reduceat notices: it calls the loop once per run. So the
