@@ -685,7 +685,7 @@ def test_replay_fuses_multi_op_dags_and_preserves_fp_flags() -> None:
             fp_before_fused(z_ok, a, b, c, d)
             fp_before_fused(z_ok, a, b, c, d)
             fb0 = replay.stats()["fp_fallbacks"]
-            with np.errstate(divide="raise"):
+            with np.errstate(all="ignore", divide="raise"):
                 with pytest.raises(FloatingPointError):
                     fp_before_fused(z_bad, a, b, c, d)
             assert replay.stats()["fp_fallbacks"] > fb0
@@ -694,7 +694,7 @@ def test_replay_fuses_multi_op_dags_and_preserves_fp_flags() -> None:
             fp_inside_fused(a, z_ok, c, d)
             fp_inside_fused(a, z_ok, c, d)
             fb1 = replay.stats()["fp_fallbacks"]
-            with np.errstate(divide="raise"):
+            with np.errstate(all="ignore", divide="raise"):
                 with pytest.raises(FloatingPointError):
                     fp_inside_fused(a, b_bad, c, d)
             assert replay.stats()["fp_fallbacks"] > fb1

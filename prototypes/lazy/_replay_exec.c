@@ -1551,11 +1551,13 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             out_desc.dims = ob->dims;
             out_desc.strides = ob->strides;
             out_desc.number = 0.0;
-            /* Preserve any FP flags raised by earlier ops before `exec_program_raw` clears them. */
+            /* Preserve any FP flags raised by earlier ops before `exec_program_raw` clears them.
+             * Full-tape rollback already runs on shadow/scratch/output buffers, so pass watched=0
+             * to avoid per-block guarding overhead; `prog_flags` still reports `fault.raised`. */
             acc_fp_flags |= fp_flags_read();
             unsigned int prog_flags = 0;
             int frc = fp->exec_fn(fp->cp_ptr, descs_stack, total_descs, &out_desc,
-                                  fp->block, (long)err_mask, &prog_flags);
+                                  fp->block, 0, &prog_flags);
             if (frc < 0) {
                 tape_discard_outputs(t);
                 t->in_use = 0;
@@ -1563,14 +1565,15 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             }
             if (frc == 0) {
                 fp_flags_clear();
-                if ((prog_flags & err_mask) != 0) {
-                    replay_g_stats.fp_fallbacks++;
-                    goto discard_and_fallback;
-                }
                 goto runtime_fallback;
             }
-            acc_fp_flags |= prog_flags;
+            unsigned int norm_flags = fp_mask_from_fe(prog_flags);
+            acc_fp_flags |= norm_flags;
             fp_flags_clear();
+            if ((norm_flags & err_mask) != 0) {
+                replay_g_stats.fp_fallbacks++;
+                goto discard_and_fallback;
+            }
             break;
         }
         case OP_WHERE: {

@@ -176,6 +176,17 @@ fp_flags_read(void)
 }
 #endif
 
+static inline unsigned int
+fp_mask_from_fe(unsigned int fe)
+{
+    unsigned int out = 0;
+    if (fe & (unsigned int)FE_INVALID) out |= FP_INVALID;
+    if (fe & (unsigned int)FE_DIVBYZERO) out |= FP_DIVBYZERO;
+    if (fe & (unsigned int)FE_OVERFLOW) out |= FP_OVERFLOW;
+    if (fe & (unsigned int)FE_UNDERFLOW) out |= FP_UNDERFLOW;
+    return out;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Dict watcher and Tape IR data structures                                  */
 /* ------------------------------------------------------------------------- */
