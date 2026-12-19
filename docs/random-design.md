@@ -110,7 +110,29 @@ From the hook probe (best of 15 calls, `rng.standard_normal(n)` with fresh alloc
 | 400,000 | 4.77 → 1.68 ns (**2.84x**) | 6.75 → 1.62 ns (**4.16x**) |
 | 1,000,000 | 4.81 → 1.69 ns (**2.85x**) | 6.79 → 1.63 ns (**4.16x**) |
 
-Measured `uv run delivery time --only standard_normal` and `particle_filter` end-to-end figures are recorded below after verification on both machines.
+Measured with `uv run delivery time --only standard_normal` and `uv run --group apps delivery apps --only particle_filter` on both native machines (results bit-for-bit identical under `install()`):
+
+### `delivery time --only standard_normal`
+
+| Call | Elements | Apple M1 Pro (ARM64)* | Intel Core i5-14600KF (x86-64)** |
+|---|---:|---:|---:|
+| `rng.standard_normal(n)` | 4,096 | 20.3 µs → 7.17 µs (**2.84x**) | 28.8 µs → 6.96 µs (**4.14x**) |
+| `rng.standard_normal(n)` | 1,048,576 | 5.06 ms → 1.77 ms (**2.86x**) | 7.14 ms → 1.71 ms (**4.17x**) |
+| `rng.standard_normal((n // 4, 4))` | 4,096 | 20.1 µs → 7.18 µs (**2.80x**) | 28.8 µs → 6.98 µs (**4.13x**) |
+| `rng.standard_normal((n // 4, 4))` | 1,048,576 | 5.06 ms → 1.76 ms (**2.87x**) | 7.13 ms → 1.71 ms (**4.17x**) |
+| `rng.standard_normal(n)` (declined) | 16 | 483 ns → 500 ns (+3.6%) | 422 ns → 438 ns (+3.7%) |
+| `rng.standard_normal((n // 4, 4))` (declined) | 16 | 510 ns → 532 ns (+4.3%) | 434 ns → 457 ns (+5.3%) |
+
+### `delivery apps --only particle_filter`
+
+| Size | Plain NumPy | `install()` (exact) | `install(inexact=True)` | Taken calls |
+|---|---:|---:|---:|---:|
+| Apple M1 Pro, small (2,000 × 100)* | 20.7 ms | 14.0 ms (**1.48x**) | 12.6 ms (**1.64x**) | 101 |
+| Apple M1 Pro, large (100,000 × 100)* | 919.5 ms | 623.7 ms (**1.47x**) | 571.9 ms (**1.61x**) | 101 |
+| Core i5-14600KF, small (2,000 × 100)** | 19.9 ms | 11.4 ms (**1.75x**) | 8.8 ms (**2.26x**) | 101 |
+| Core i5-14600KF, large (100,000 × 100)** | 995.0 ms | 631.0 ms (**1.58x**) | 517.3 ms (**1.92x**) | 101 |
+
+\* Load average 6.01 (`delivery time`) / 5.51 (`delivery apps`). \*\* Load average 10.39.
 
 ## Related work and follow-ups
 
