@@ -4495,6 +4495,8 @@ def _store_directly(expression: Expression, dry_run: bool = False) -> str | None
 # Whether `enable()` was what installed the package's single-operation kernels, so that `disable()` takes them
 # out again and leaves an installation the program made itself alone.
 _installed_here = False
+# Saved `graph.MEMORY_WATERMARK` when `enable(memory_watermark=...)` overrides it.
+_saved_watermark: int | None = None
 
 
 def comparisons_selected_by(library: Iterable[str]) -> frozenset:
@@ -5301,7 +5303,8 @@ def reset_async_stats() -> None:
 
 def enable(install: bool = True, inexact: bool = False, pool: bool | None = None,
            pool_bytes: int | None = None, threads: int | None = None,
-           async_dispatch: bool | None = None, async_min_elements: int | None = None) -> bool:
+           async_dispatch: bool | None = None, async_min_elements: int | None = None,
+           memory_watermark: int | None = None) -> bool:
     """Have computations planned for fusion from now on, with the package's own kernels installed as well.
 
     Args:
@@ -5324,13 +5327,16 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
             Defaults to False (or `HOTKERNELS_ASYNC=1` when None).
         async_min_elements: Minimum element count for async background dispatch.
             None uses `DEFAULT_ASYNC_MIN_ELEMENTS`.
+        memory_watermark: Override `graph.MEMORY_WATERMARK` while fusion is
+            enabled (`0` disables watermark flushing). None leaves the current
+            watermark unchanged.
 
     Returns:
         True when the fused kernels are built and in use. False when the
         module that calls them is not built (`python -m
         prototypes.lazy.build_fused`): nothing changes then.
     """
-    global _fused, _WAITS
+    global _fused, _WAITS, _saved_watermark
     if _fused is None:
         try:
             from . import _fused as module
@@ -5365,6 +5371,10 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
         _fused.pool_enable(cap)
     else:
         _fused.pool_disable(False)
+    if memory_watermark is not None:
+        if _saved_watermark is None:
+            _saved_watermark = graph.MEMORY_WATERMARK
+        graph.MEMORY_WATERMARK = memory_watermark
     if hasattr(_fused, "set_threads"):
         _fused.set_threads(_resolve_threads(threads))
     if async_min_elements is not None:
@@ -5388,8 +5398,11 @@ def disable(keep_pool: bool = False) -> None:
             cached blocks warm for the next `enable()` (used by timing tools
             that alternate between NumPy and fused rounds of one program).
     """
-    global _installed_here
+    global _installed_here, _saved_watermark
     _async_cancel_all()
+    if _saved_watermark is not None:
+        graph.MEMORY_WATERMARK = _saved_watermark
+        _saved_watermark = None
     if _fused is not None:
         _fused.pool_disable(keep_pool)
         if hasattr(_fused, "set_threads"):

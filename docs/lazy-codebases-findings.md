@@ -658,7 +658,7 @@ Six programs of the corpus, at the large size with the kernels installed, the fu
 
 **What was not done.**
 
-- **The memory pending work holds.** Lowering it means computing a graph before the program asks, when the operands its pending nodes hold pass a size: the noise program's octave by octave. That would cut the noise program's fused programs, the largest of which spans the whole sum of octaves, and is a decision about fusion, not about memory.
+- **The memory pending work holds.** Lowering it means computing a graph before the program asks, when the operands its pending nodes hold pass a size: the noise program's octave by octave. That would cut the noise program's fused programs, the largest of which spans the whole sum of octaves, and is a decision about fusion, not about memory. Built later as memory-watermarked armed flushing of closed subgraphs: [docs/lazy-watermark-design.md](lazy-watermark-design.md).
 - **Writes through an index, `x[r] = v`,** still have the shape and the bounds checked by NumPy's walk on stand-ins without memory. None of the sixteen programs makes such a write with a large table.
 - **A ufunc whose operands lie in another order than C's,** or that is called with a keyword, makes a new array as before: NumPy's result could lie otherwise than the operand lent.
 

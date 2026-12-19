@@ -966,3 +966,7 @@ def _fail(node: Node, error: BaseException) -> None:
     """
     node.failure = error
     graph.settle(node)
+
+
+# Register `compute_pending` on `graph` for memory-watermarked flushing without circular imports.
+graph.flush_pending = compute_pending

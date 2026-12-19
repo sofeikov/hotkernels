@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import operator
 import os
 import sys
 import threading
@@ -48,6 +49,33 @@ _NUMPY_DIRECTORY = os.path.dirname(os.path.abspath(np.__file__)) + os.sep
 # Pending nodes above which everything pending is computed before another is
 # added, so a long loop that never gathers cannot hold an unbounded graph.
 PENDING_LIMIT = 100_000
+
+# Approximate pending memory above which closed subgraphs are flushed
+# synchronously. Default is 256 MiB (half of `fuse.POOL_CAP_BYTES = 512 MiB`);
+# 0 disables watermark flushing.
+MEMORY_WATERMARK = 256 * 1024 * 1024
+# Smallest array or estimated output buffer tracked toward the watermark
+# (matches `evaluate.LEND_BYTES` and `_fused.c`'s `POOL_MIN_BYTES`).
+WATERMARK_MIN_BYTES = 256 * 1024
+# Hard-watermark multiplier for write-free loops, non-fusable boundaries, and
+# unheld-leaf backstops (default 512 MiB, matching `fuse.POOL_CAP_BYTES`).
+WATERMARK_HARD_MULTIPLIER = 2
+# Trigger `call` text recorded for watermark flushes.
+WATERMARK_TRIGGER_CALL = "the memory watermark"
+# Operation count threshold matching `fuse.MOST_DEPTH` for Tier 3 backstop.
+WATERMARK_DEPTH_CUT = 200
+# Rule kind strings duplicated here so `graph.py` does not import `rules.py`.
+_WRITE_KIND = "write"
+_VIEW_KIND = "view"
+_STACK_KIND = "stack"
+# Elementwise callables that fuse into registers and therefore are not
+# treated as non-fusable boundaries for watermark byte accounting.
+_FUSABLE_OPERATIONS: frozenset[Any] = frozenset({
+    np.add, np.subtract, np.multiply, np.divide, np.true_divide,
+    np.maximum, np.minimum, np.negative, np.sqrt, np.where,
+    np.greater, np.greater_equal, np.less, np.less_equal, np.equal, np.not_equal,
+    np.radians, np.degrees, operator.pow, np.power,
+})
 
 # Guards every evaluation. Re-entrant, because computing everything pending
 # computes nodes one by one under the same lock. Making a node does not take
@@ -302,6 +330,41 @@ NOT_COMPUTED = _pending
 _forget = _pending.discard
 # The C core's `release_pending`, while the core is in use: see `release_pending` below.
 release: Callable[[], bool] | None = None
+# Bound by `evaluate.py` to `evaluate.compute_pending` to avoid a circular import.
+flush_pending: Callable[[Trigger], None] | None = None
+# Bound by `array.py` when `_core` is active so C counters stay synchronized.
+sync_watermark_bytes: Callable[[int, int, int], None] | None = None
+# Bound by `array.py` when `_core` is active so C mirrors `_flush_armed`.
+set_flush_armed: Callable[[bool], None] | None = None
+
+# Approximate pending byte counters (plain ints only: zero object retention).
+_approx_leaf_bytes = 0
+_approx_boundary_bytes = 0
+# Next approximate byte total at which `maybe_flush_watermark` may re-audit.
+_audit_cooldown_bytes = 0
+# Set when a watermark check decides to flush; cleared and executed on the next
+# lazy entry so the current statement's RHS is no longer on CPython's stack.
+_flush_armed = False
+# Re-entrancy guard preventing recursive watermark flushes.
+_in_watermark_flush = False
+# Lifetime counters for `watermark_stats()`.
+_watermark_flushes = 0
+_watermark_audits = 0
+
+
+def _count_ref(obj: Any) -> int:
+    """Return `sys.getrefcount(obj)` through one fixed call shape for calibration."""
+    return sys.getrefcount(obj)
+
+
+def _calibrate_dict_alone() -> int:
+    """Measure `_count_ref(d[k])` for an object held only as a dict value."""
+    sample = {0: object()}
+    return _count_ref(sample[0])
+
+
+# Expected refcount of an object held only in a local dict when passed via `d[k]`.
+_DICT_ALONE = _calibrate_dict_alone()
 
 # Whether each file seen on the stack is the layer's own code or NumPy's, by
 # the name its code objects carry. A name that is not a path (`<stdin>`) is
@@ -423,6 +486,8 @@ def deferred(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict
                 None, None, kind, strict, False, spec)
     _pending.add(weakref.ref(node, _forget))
     COUNTS.deferred += 1
+    if MEMORY_WATERMARK > 0:
+        note_pending_bytes(node)
     if observer is not None:
         observer.made(node, name)
     if kind != "write" and on_deferred is not None:
@@ -728,6 +793,298 @@ def release_pending() -> None:
     """
     if release is not None:
         release()
+    if not _pending:
+        reset_pending_bytes()
+
+
+def is_boundary_operation(operation: Any, kind: str) -> bool:
+    """Return whether a deferred operation acts as a watermark boundary.
+
+    Args:
+        operation: The node's callable.
+        kind: The node's rule kind (e.g. "write", "view", "elementwise").
+
+    Returns:
+        True for writes and for non-view operations outside `_FUSABLE_OPERATIONS`.
+    """
+    if kind == _WRITE_KIND:
+        return True
+    if kind == _VIEW_KIND or kind == _STACK_KIND:
+        return False
+    return operation not in _FUSABLE_OPERATIONS
+
+
+def _shape_nbytes(shape: tuple[int, ...], dtype: np.dtype) -> int:
+    """Estimate the output buffer size in bytes for a node with a known shape.
+
+    Args:
+        shape: Result shape, possibly containing unknown-length stand-ins.
+        dtype: Element type of the result.
+
+    Returns:
+        Estimated size in bytes, or 0 when the shape contains an unknown length.
+    """
+    size = dtype.itemsize
+    for length in shape:
+        if length >= UNKNOWN_FLOOR:
+            return 0
+        size *= length
+    return size
+
+
+def _array_base_nbytes(value: np.ndarray) -> int:
+    """Return the backing allocation size of an `ndarray` or a view of one.
+
+    Args:
+        value: An `ndarray` operand.
+
+    Returns:
+        `nbytes` of `value.base` when `value` is a view of another `ndarray`,
+        otherwise `value.nbytes`.
+    """
+    base = value.base
+    return base.nbytes if isinstance(base, np.ndarray) else value.nbytes
+
+
+def note_pending_bytes(node: Node) -> None:
+    """Add a newly created pending node's approximate pinned and boundary bytes.
+
+    Only plain integers are updated; no references to nodes or arrays are kept.
+
+    Args:
+        node: A pending node created on the Python path.
+    """
+    global _approx_leaf_bytes, _approx_boundary_bytes
+    leaf_add = 0
+    for arg in node.args:
+        if type(arg) is Node and arg.operation is None:
+            value = arg.value
+            if isinstance(value, np.ndarray) and value.nbytes >= WATERMARK_MIN_BYTES:
+                leaf_add += _array_base_nbytes(value)
+        elif isinstance(arg, np.ndarray) and arg.nbytes >= WATERMARK_MIN_BYTES:
+            leaf_add += _array_base_nbytes(arg)
+    if leaf_add:
+        _approx_leaf_bytes += leaf_add
+    if is_boundary_operation(node.operation, node.kind):
+        out_bytes = _shape_nbytes(node.shape, node.dtype)
+        if out_bytes >= WATERMARK_MIN_BYTES:
+            _approx_boundary_bytes += out_bytes
+
+
+def reset_pending_bytes() -> None:
+    """Clear approximate watermark byte counters and armed flag in Python and C."""
+    global _approx_leaf_bytes, _approx_boundary_bytes, _audit_cooldown_bytes, _flush_armed
+    _approx_leaf_bytes = 0
+    _approx_boundary_bytes = 0
+    _audit_cooldown_bytes = 0
+    _flush_armed = False
+    arm = set_flush_armed
+    if arm is not None:
+        arm(False)
+    sync = sync_watermark_bytes
+    if sync is not None:
+        sync(0, 0, 0)
+
+
+def run_armed_flush() -> bool:
+    """Execute a previously armed watermark flush at a clean statement boundary.
+
+    Running on the next lazy entry (after the triggering statement has returned)
+    ensures CPython's bytecode stack holds no spare reference to the RHS, so
+    `fuse.held_among()` still fuses the RHS directly into the write.
+
+    Returns:
+        True when a watermark flush ran, False otherwise.
+    """
+    global _flush_armed, _in_watermark_flush, _watermark_flushes
+    if not _flush_armed or _in_watermark_flush or flush_pending is None:
+        return False
+    _flush_armed = False
+    arm = set_flush_armed
+    if arm is not None:
+        arm(False)
+    if len(_pending) < 2:
+        if not _pending:
+            reset_pending_bytes()
+        return False
+    _in_watermark_flush = True
+    try:
+        flush_pending(Trigger(LIMIT, WATERMARK_TRIGGER_CALL))
+        _watermark_flushes += 1
+        reset_pending_bytes()
+        return True
+    finally:
+        _in_watermark_flush = False
+
+
+def pending_memory_audit() -> tuple[int, int, int]:
+    """Audit live pending nodes to measure deduplicated pinned and boundary bytes.
+
+    All temporary references are local and released when this function returns.
+
+    Returns:
+        `(pinned_bytes, unheld_pinned_bytes, boundary_bytes)` across all live
+        pending nodes, counting only arrays and boundary outputs at or above
+        `WATERMARK_MIN_BYTES`.
+    """
+    live = [node for ref in list(_pending) if (node := ref()) is not None and node.pending]
+    node_refs: dict[int, int] = {}
+    leaf_map: dict[int, Node] = {}
+    base_map: dict[int, np.ndarray] = {}
+    base_bytes: dict[int, int] = {}
+    base_node_ids: dict[int, set[int]] = {}
+    base_direct_raw: dict[int, int] = {}
+    base_view_ids: dict[int, set[int]] = {}
+    node_value_refs: dict[int, int] = {}
+    boundary_bytes = 0
+
+    for node in live:
+        if is_boundary_operation(node.operation, node.kind):
+            out_bytes = _shape_nbytes(node.shape, node.dtype)
+            if out_bytes >= WATERMARK_MIN_BYTES:
+                boundary_bytes += out_bytes
+        for arg in node.args:
+            if type(arg) is Node and arg.operation is None:
+                number = arg.number
+                node_refs[number] = node_refs.get(number, 0) + 1
+                value = arg.value
+                if isinstance(value, np.ndarray) and value.nbytes >= WATERMARK_MIN_BYTES:
+                    leaf_map[number] = arg
+                    base = value.base if isinstance(value.base, np.ndarray) else value
+                    bid = id(base)
+                    if bid not in base_map:
+                        base_map[bid] = base
+                        base_bytes[bid] = base.nbytes
+                    holders = base_node_ids.get(bid)
+                    if holders is None:
+                        base_node_ids[bid] = {number}
+                    else:
+                        holders.add(number)
+                    if value is base:
+                        node_value_refs[bid] = node_value_refs.get(bid, 0) + 1
+                    else:
+                        views = base_view_ids.get(bid)
+                        if views is None:
+                            base_view_ids[bid] = {id(value)}
+                        else:
+                            views.add(id(value))
+            elif isinstance(arg, np.ndarray) and arg.nbytes >= WATERMARK_MIN_BYTES:
+                base = arg.base if isinstance(arg.base, np.ndarray) else arg
+                bid = id(base)
+                if bid not in base_map:
+                    base_map[bid] = base
+                    base_bytes[bid] = base.nbytes
+                if arg is base:
+                    base_direct_raw[bid] = base_direct_raw.get(bid, 0) + 1
+                else:
+                    views = base_view_ids.get(bid)
+                    if views is None:
+                        base_view_ids[bid] = {id(arg)}
+                    else:
+                        views.add(id(arg))
+
+    # Drop loop locals so they do not inflate `_count_ref` below.
+    node = arg = value = base = None
+    pinned_bytes = 0
+    unheld_bytes = 0
+    for bid, nbytes in base_bytes.items():
+        pinned_bytes += nbytes
+        node_ids = base_node_ids.get(bid)
+        unheld = True
+        if node_ids:
+            for number in node_ids:
+                # A computed leaf node held only by `live` (once per arg slot) and `leaf_map`.
+                if _count_ref(leaf_map[number]) > node_refs[number] + _DICT_ALONE:
+                    unheld = False
+                    break
+        if unheld:
+            expected = (
+                node_value_refs.get(bid, 0)
+                + base_direct_raw.get(bid, 0)
+                + len(base_view_ids.get(bid, ()))
+                + _DICT_ALONE
+            )
+            if _count_ref(base_map[bid]) <= expected:
+                unheld_bytes += nbytes
+
+    return pinned_bytes, unheld_bytes, boundary_bytes
+
+
+def maybe_flush_watermark(is_write: bool, is_boundary: bool) -> bool:
+    """Audit live pending memory and flush pending nodes if the watermark policy triggers.
+
+    Policy tiers (with `wm = MEMORY_WATERMARK`, `hard = WATERMARK_HARD_MULTIPLIER * wm`,
+    and `reclaimable = unheld + boundary`):
+    - Tier 1 (`is_write=True`): flush when `reclaimable >= wm`.
+    - Tier 2 (`is_boundary=True, is_write=False`): flush when `reclaimable >= hard`.
+    - Tier 3 (elementwise/view): flush when `unheld >= hard`, or when
+      `len(_pending) >= WATERMARK_DEPTH_CUT` and `reclaimable >= hard`.
+
+    Using `unheld` rather than `pinned` avoids flushing early when large
+    user-held inputs remain pinned outside the graph regardless of a flush.
+
+    Args:
+        is_write: True when called immediately after a deferred write replaced `cell.node`.
+        is_boundary: True when the triggering node is a write or non-fusable boundary.
+
+    Returns:
+        True when a watermark flush was armed for the next lazy entry, False otherwise.
+    """
+    global _approx_leaf_bytes, _approx_boundary_bytes, _audit_cooldown_bytes
+    global _flush_armed, _watermark_audits
+    wm = MEMORY_WATERMARK
+    if wm <= 0 or _in_watermark_flush or _flush_armed or len(_pending) < 2 or flush_pending is None:
+        return False
+    _watermark_audits += 1
+    _pinned, unheld, boundary = pending_memory_audit()
+    reclaimable = unheld + boundary
+    hard = WATERMARK_HARD_MULTIPLIER * wm
+    should_flush = False
+    if is_write:
+        should_flush = reclaimable >= wm
+    elif is_boundary:
+        should_flush = reclaimable >= hard
+    else:
+        should_flush = unheld >= hard or (len(_pending) >= WATERMARK_DEPTH_CUT and reclaimable >= hard)
+
+    if not should_flush:
+        cooldown = reclaimable + max(wm // 2, WATERMARK_MIN_BYTES)
+        _approx_leaf_bytes = unheld
+        _approx_boundary_bytes = boundary
+        _audit_cooldown_bytes = cooldown
+        sync = sync_watermark_bytes
+        if sync is not None:
+            sync(unheld, boundary, cooldown)
+        return False
+
+    _flush_armed = True
+    arm = set_flush_armed
+    if arm is not None:
+        arm(True)
+    return True
+
+
+def watermark_stats() -> dict[str, int]:
+    """Return watermark flush and audit counters alongside current approximate bytes.
+
+    Returns:
+        Mapping with `flushes`, `audits`, `approx_leaf_bytes`,
+        `approx_boundary_bytes`, and `watermark_bytes`.
+    """
+    return {
+        "flushes": _watermark_flushes,
+        "audits": _watermark_audits,
+        "approx_leaf_bytes": _approx_leaf_bytes,
+        "approx_boundary_bytes": _approx_boundary_bytes,
+        "watermark_bytes": MEMORY_WATERMARK,
+    }
+
+
+def reset_watermark_stats() -> None:
+    """Reset lifetime watermark flush and audit counters."""
+    global _watermark_flushes, _watermark_audits
+    _watermark_flushes = 0
+    _watermark_audits = 0
 
 
 def settle(node: Node) -> None:
