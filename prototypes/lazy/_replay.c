@@ -38,6 +38,7 @@ PyObject *replay_str__seen = NULL;
 PyObject *replay_str_strict = NULL;
 PyObject *replay_str_doubted = NULL;
 PyObject *replay_str_doubtful = NULL;
+PyObject *replay_str_exposed = NULL;
 PyObject *replay_str_observer = NULL;
 size_t replay_total_scratch_bytes = 0;
 CodeEntry *replay_live_entries = NULL;
@@ -629,12 +630,14 @@ PyInit__replay(void)
     replay_str_strict = PyUnicode_InternFromString("strict");
     replay_str_doubted = PyUnicode_InternFromString("doubted");
     replay_str_doubtful = PyUnicode_InternFromString("doubtful");
+    replay_str_exposed = PyUnicode_InternFromString("exposed");
     replay_str_observer = PyUnicode_InternFromString("observer");
     if (replay_str__held == NULL || replay_str_node == NULL || replay_str_operation == NULL ||
         replay_str_failure == NULL || replay_str_value == NULL ||
         replay_str__steps == NULL || replay_str__seen == NULL ||
         replay_str_strict == NULL || replay_str_doubted == NULL ||
-        replay_str_doubtful == NULL || replay_str_observer == NULL) {
+        replay_str_doubtful == NULL || replay_str_exposed == NULL ||
+        replay_str_observer == NULL) {
         return NULL;
     }
 

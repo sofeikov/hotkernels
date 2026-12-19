@@ -68,6 +68,8 @@ lazy_observer_active(const InputSpec *in)
     return active;
 }
 
+/* C mirror of `prototypes.lazy.array.concrete_leaf` / `mutable_concrete_leaf`.
+ * Keep checks aligned with that single ownership contract in `array.py`. */
 static PyObject *
 extract_lazy_array_c(PyObject *arg, const InputSpec *in, int require_mutable)
 {
@@ -190,6 +192,20 @@ extract_lazy_array_c(PyObject *arg, const InputSpec *in, int require_mutable)
                 Py_DECREF(held);
                 return NULL;
             }
+            PyObject *exposed = PyObject_GetAttr(node, replay_str_exposed);
+            if (exposed == NULL) {
+                PyErr_Clear();
+                Py_DECREF(node);
+                Py_DECREF(held);
+                return NULL;
+            }
+            int not_exposed = (exposed == Py_False);
+            Py_DECREF(exposed);
+            if (!not_exposed) {
+                Py_DECREF(node);
+                Py_DECREF(held);
+                return NULL;
+            }
             PyObject *doubtful = PyObject_GetAttr(held, replay_str_doubtful);
             if (doubtful == NULL) {
                 PyErr_Clear();
@@ -198,6 +214,16 @@ extract_lazy_array_c(PyObject *arg, const InputSpec *in, int require_mutable)
                 return NULL;
             }
             int doubtful_ok = (doubtful == Py_None);
+            if (!doubtful_ok && PyList_CheckExact(doubtful)) {
+                doubtful_ok = 1;
+                Py_ssize_t n_d = PyList_GET_SIZE(doubtful);
+                for (Py_ssize_t di = 0; di < n_d; di++) {
+                    if (!weakref_is_dead(PyList_GET_ITEM(doubtful, di))) {
+                        doubtful_ok = 0;
+                        break;
+                    }
+                }
+            }
             Py_DECREF(doubtful);
             if (!doubtful_ok) {
                 Py_DECREF(node);

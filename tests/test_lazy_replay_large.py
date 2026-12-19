@@ -521,3 +521,85 @@ def test_veros_eos_large_stays_non_hitting_and_exact() -> None:
         replay.disable()
         replay.clear()
         fuse.disable(keep_pool=True)
+
+
+def test_leaf_ownership_contract_cases() -> None:
+    """`array.concrete_leaf` and `array.mutable_concrete_leaf` enforce one ownership contract."""
+    import weakref
+
+    from prototypes.lazy import graph
+
+    arr = np.arange(8, dtype=np.float64)
+    assert array.concrete_leaf(arr) is arr
+    assert array.mutable_concrete_leaf(arr) is arr
+
+    ro = arr.copy()
+    ro.setflags(write=False)
+    assert array.concrete_leaf(ro) is ro
+    assert array.mutable_concrete_leaf(ro) is None
+
+    lazy_np = get_lazy()
+    strict_np = get_lazy(strict=True)
+
+    # Owned leaf LazyArray: concrete and mutable.
+    owned = lazy_np.array(arr.copy())
+    owned_arr = array.concrete_leaf(owned)
+    assert owned_arr is not None
+    assert array.mutable_concrete_leaf(owned) is owned_arr
+
+    # Exposed leaf (asarray of external ndarray): concrete, not mutable.
+    ext = lazy_np.asarray(arr)
+    assert array.concrete_leaf(ext) is arr
+    assert array.mutable_concrete_leaf(ext) is None
+
+    # Strict leaf: rejected by both.
+    strict_la = strict_np.array(arr.copy())
+    assert array.concrete_leaf(strict_la) is None
+    assert array.mutable_concrete_leaf(strict_la) is None
+
+    # Pending array: rejected by both.
+    pending = owned + 1.0
+    assert array.concrete_leaf(pending) is None
+    assert array.mutable_concrete_leaf(pending) is None
+    del pending
+
+    # View: rejected by both.
+    view = owned[::2]
+    assert array.concrete_leaf(view) is None
+    assert array.mutable_concrete_leaf(view) is None
+    del view
+
+    # Active graph.observer: concrete ok, mutable rejected.
+    saved_obs = graph.observer
+    try:
+        graph.observer = object()
+        assert array.concrete_leaf(owned) is owned_arr
+        assert array.mutable_concrete_leaf(owned) is None
+    finally:
+        graph.observer = saved_obs
+
+    # Doubted cell / live doubtful weakref: mutable rejected; dead weakref: mutable allowed.
+    owned_cell = owned._held
+    if type(owned_cell) is array._Cell:
+        owned_cell.doubted = True
+        assert array.mutable_concrete_leaf(owned) is None
+        owned_cell.doubted = False
+
+        class _Temp:
+            pass
+
+        tmp = _Temp()
+        owned_cell.doubtful = [weakref.ref(tmp)]
+        del owned_cell
+        assert array.mutable_concrete_leaf(owned) is None
+        del tmp
+        assert array.mutable_concrete_leaf(owned) is owned_arr
+
+        # Shared cell reference: mutable rejected.
+        extra_ref = owned._held
+        assert array.mutable_concrete_leaf(owned) is None
+        del extra_ref
+
+    # Non-array input: rejected by both.
+    assert array.concrete_leaf(3.14) is None
+    assert array.mutable_concrete_leaf("nope") is None
