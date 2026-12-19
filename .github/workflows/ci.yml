@@ -77,7 +77,9 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
-      - run: uv run --no-install-package hotkernels python -m delivery.copies
+      - run: |
+          uv sync --no-install-package hotkernels
+          uv run --no-sync python -m delivery.copies
 
   # The maintainer's Mac when it is online, a hosted macOS runner otherwise.
   runner:
@@ -307,8 +309,9 @@ jobs:
       - env:
           KERNELS: ${{ matrix.kernels }}
         run: |
+          uv sync --no-install-package hotkernels
           for kernel in $KERNELS; do
-            uv run --no-install-package hotkernels judge check "$kernel" --unlocked
+            uv run --no-sync judge check "$kernel" --unlocked
           done
 
   # Every hooked NumPy call on Linux x86-64, with and without hotkernels
@@ -377,4 +380,6 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
-      - run: uv run --no-install-package hotkernels python -m delivery.sanitize --memory-only --shard "${{ matrix.shard }}"
+      - run: |
+          uv sync --no-install-package hotkernels
+          uv run --no-sync python -m delivery.sanitize --memory-only --shard "${{ matrix.shard }}"
