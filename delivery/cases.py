@@ -44,8 +44,10 @@ from hotkernels.hooks import (
     HAS_INPLACE_LOOPS,
     HAS_POWER_INEXACT,
     HAS_UNARY_INEXACT,
+    HYPOT,
     LEXSORT_MIN_N,
     LOG,
+    LOG1P,
     NONZERO_1D,
     ON_ARM64,
     POW_INT_MAX_ABS_K,
@@ -55,6 +57,7 @@ from hotkernels.hooks import (
     SIN,
     SORT_STABLE_MIN_N,
     SUM_I64_MAX_N,
+    TAN,
     TANH,
 )
 from judge import cases as judge_cases
@@ -11808,8 +11811,10 @@ UNARY_INEXACT_OPS: dict[str, tuple[np.ufunc, dict[str, str]]] = {
     SIN: (np.sin, {"f64": "sin_inexact_f64", "f32": "sin_inexact_f32"}),
     EXP: (np.exp, {"f64": "exp_inexact_f64", "f32": "exp_inexact_f32"}),
     CBRT: (np.cbrt, {"f64": "cbrt_inexact_f64"}),
-    LOG: (np.log, {"f32": "log_inexact_f32"}),
-    TANH: (np.tanh, {"f32": "tanh_inexact_f32"}),
+    LOG: (np.log, {"f64": "log_inexact_f64", "f32": "log_inexact_f32"}),
+    LOG1P: (np.log1p, {"f64": "log1p_inexact_f64"}),
+    TANH: (np.tanh, {"f64": "tanh_inexact_f64", "f32": "tanh_inexact_f32"}),
+    TAN: (np.tan, {"f64": "tan_inexact_f64"}),
 }
 # Types swept in the unary inexact layout sweep.
 UNARY_INEXACT_SWEPT_TYPES = ("f64", "f32", "i64")
@@ -11818,7 +11823,9 @@ UNARY_INEXACT_TAKEN_LAYOUTS = ("contiguous", "unaligned", "strided", "reversed",
 # Large sizes checked for each unary inexact kernel.
 UNARY_INEXACT_LARGE_SIZES = (4096, 16384)
 # Edge values per operation for float64 errstate checks where IEEE-754, glibc,
-# and Apple libm agree on reported floating-point flags.
+# Apple libm, and AVX-512 SVML agree on reported floating-point flags (omits
+# subnormal inputs for log1p and tan, where glibc and Apple libm raise
+# FE_UNDERFLOW while AVX-512 SVML does not).
 UNARY_INEXACT_ERRSTATE_VALUES: dict[str, tuple[tuple[str, tuple[float, ...]], ...]] = {
     COS: (
         ("ordinary+huge", (0.0, -0.0, 0.5, -1.5, np.pi / 2.0, float(2**20), -1e50, 1e200, float("nan"))),
@@ -11836,6 +11843,26 @@ UNARY_INEXACT_ERRSTATE_VALUES: dict[str, tuple[tuple[str, tuple[float, ...]], ..
     ),
     CBRT: (
         ("all-classes", (0.0, -0.0, 1.0, -8.0, 27.0, 1e-315, -1e-315, 1e300, float("inf"), float("-inf"), float("nan"))),
+    ),
+    LOG: (
+        ("positive+subnormal", (1.0, 0.5, 2.0, 1e-315, float(np.finfo(np.float64).smallest_subnormal),
+                                float("inf"), float("nan"))),
+        ("zero", (0.0, -0.0, 1.0)),
+        ("negative", (-1.0, -1e-315, float("-inf"), 1.0)),
+    ),
+    LOG1P: (
+        ("ordinary+huge", (0.0, -0.0, 1e-15, -1e-15, 0.25, -0.25, 2.0**53, 1e100, float("inf"), float("nan"))),
+        ("minus-one", (-1.0, 0.0, 1.0)),
+        ("below-minus-one", (-2.0, float("-inf"), 0.0)),
+    ),
+    TANH: (
+        ("all-classes", (0.0, -0.0, 2.0**-28, -2.0**-28, 0.25, -0.25,
+                         19.061547465398498, -19.061547465398498, 20.0, -20.0,
+                         5e-324, -5e-324, float("inf"), float("-inf"), float("nan"))),
+    ),
+    TAN: (
+        ("ordinary+huge", (0.0, -0.0, 0.5, -1.5, np.pi / 4.0, np.pi / 2.0, float(2**20), -1e50, 1e200, float("nan"))),
+        ("infinities", (float("inf"), float("-inf"), 0.0, 1.0)),
     ),
 }
 # Edge values per operation for float32 errstate checks where macOS ARM64 and
@@ -11904,6 +11931,8 @@ def _unary_large(op: str, n: int, dtype: object = np.float64) -> tuple[np.ndarra
         return (rng.uniform(-hi, hi, n).astype(dtype),)
     if op == LOG:
         return (rng.uniform(0.01, 100.0, n).astype(dtype),)
+    if op == LOG1P:
+        return (rng.uniform(-0.5, 10.0, n).astype(dtype),)
     if op == TANH:
         return (rng.uniform(-10.0, 10.0, n).astype(dtype),)
     if op == CBRT:
@@ -11995,6 +12024,116 @@ POWER_ERRSTATE_CASES: tuple[tuple[str, tuple[float, ...], tuple[float, ...]], ..
 POWER_LARGE_SIZES = (4096, 16384)
 # Layouts where `loop.power.f64` takes a float64 call directly or via blocks.
 POWER_TAKEN_LAYOUTS = ("contiguous", "unaligned", "strided", "reversed", "readonly", "2d_c", "2d_f")
+
+
+def _hypot_pair(x_make: Callable[[], np.ndarray], y_make: Callable[[], np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Build an `(x, y)` operand pair for `np.hypot`."""
+    return x_make(), y_make()
+
+
+def _hypot_call(x: object, y: object) -> object:
+    """Call `np.hypot(x, y)`."""
+    return np.hypot(x, y)
+
+
+def _hypot_errstate(setting: str, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Call `np.hypot(x, y)` under `np.errstate(all=setting)`."""
+    with np.errstate(all=setting):
+        return np.hypot(x, y)
+
+
+def _hypot_out_x(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Call `np.hypot(x, y, out=x)` in place on x."""
+    return np.hypot(x, y, out=x), x
+
+
+def _hypot_out_y(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Call `np.hypot(x, y, out=y)` in place on y."""
+    return np.hypot(x, y, out=y), y
+
+
+def _hypot_overlap(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Call `np.hypot(x[1:], y[1:], out=x[:-1])` with partial overlap."""
+    return np.hypot(x[1:], y[1:], out=x[:-1]), x
+
+
+def _hypot_large(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build two random float64 arrays for large `np.hypot` checks."""
+    rng = np.random.default_rng(SEED + n)
+    return rng.standard_normal(n) * 10.0, rng.standard_normal(n) * 10.0
+
+
+def _hypot_errstate_pairs() -> tuple[tuple[str, tuple[float, ...], tuple[float, ...]], ...]:
+    """Return `(label, xs, ys)` tuples covering IEEE-754 `hypot` special values and flags."""
+    snan = float(np.uint64(0x7FF0000000000001).view(np.float64))
+    qnan = float("nan")
+    inf = float("inf")
+    sub = float(np.finfo(np.float64).smallest_subnormal)
+    dmax = float(np.finfo(np.float64).max)
+    return (
+        ("ordinary+scaled", (0.0, -0.0, 3.0, 1e200, 1e-200, 1e100), (0.0, -0.0, 4.0, 1e200, 1e-200, 1e-100)),
+        ("infinities+qnan", (inf, -inf, qnan, 1.0, inf), (1.0, qnan, inf, -inf, inf)),
+        ("snan", (snan, inf, snan, 1.0), (1.0, snan, inf, snan)),
+        ("subnormal+zero", (sub, 0.0, -sub, 0.0), (0.0, sub, 0.0, -sub)),
+        ("subnormal+subnormal", (sub, sub), (sub, -sub)),
+        ("overflow", (dmax, dmax), (dmax, 1.0)),
+    )
+
+
+def hypot_inexact_cases() -> Iterator[Case]:
+    """Yield `delivery check` cases for `np.hypot` under `install(inexact=True)`.
+
+    Yields:
+        Cases covering value classes, errstate flags, large arrays, in-place
+        aliasing, partial overlap, scalar broadcast, and layout sweeps.
+    """
+    kernel = "hypot_inexact_f64" if HAS_UNARY_INEXACT else None
+    tolerance = spec("hypot_inexact_f64")
+    random_x = {n: partial(values, "f64", n, arg="x") for n in VALUE_SIZES}
+    random_y = {n: partial(values, "f64", n, arg="y") for n in VALUE_SIZES}
+    for n, _cls, label, make in value_arrays("f64", arg="x"):
+        yield Case(HYPOT, f"np.hypot(x, y) f64 {label} y=random", partial(_hypot_pair, make, random_y[n]),
+                   _hypot_call, kernel, tolerance=tolerance)
+    for n, _cls, label, make in value_arrays("f64", arg="y"):
+        yield Case(HYPOT, f"np.hypot(x, y) f64 {label} x=random", partial(_hypot_pair, random_x[n], make),
+                   _hypot_call, kernel, tolerance=tolerance)
+    for label, xs, ys in _hypot_errstate_pairs():
+        for setting in ("raise", "warn", "ignore"):
+            yield Case(HYPOT, f"np.errstate(all={setting!r}) np.hypot(x, y) f64 {label}",
+                       partial(lambda a, b: (np.array(a, dtype=np.float64), np.array(b, dtype=np.float64)), xs, ys),
+                       partial(_hypot_errstate, setting), kernel, tolerance=tolerance)
+    for n in UNARY_INEXACT_LARGE_SIZES:
+        yield Case(HYPOT, f"np.hypot(x, y) f64 n={n} large", partial(_hypot_large, n), _hypot_call, kernel,
+                   tolerance=tolerance)
+        yield Case(HYPOT, f"np.hypot(x, y, out=x) f64 n={n} in place x", partial(_hypot_large, n), _hypot_out_x, kernel,
+                   tolerance=tolerance)
+        yield Case(HYPOT, f"np.hypot(x, y, out=y) f64 n={n} in place y", partial(_hypot_large, n), _hypot_out_y, kernel,
+                   tolerance=tolerance)
+    yield Case(HYPOT, "np.hypot(x[1:], y[1:], out=x[:-1]) f64 overlap", partial(_hypot_large, 64), _hypot_overlap,
+               ANY, tolerance=tolerance)
+    yield Case(HYPOT, "np.hypot(x, 3.0) f64 scalar broadcast",
+               lambda: (np.linspace(-5.0, 5.0, 128), 3.0), _hypot_call, kernel, tolerance=tolerance)
+    yield Case(HYPOT, "np.hypot(3.0, y) f64 scalar broadcast",
+               lambda: (3.0, np.linspace(-5.0, 5.0, 128)), _hypot_call, kernel, tolerance=tolerance)
+    for dtype in UNARY_INEXACT_SWEPT_TYPES:
+        for n in (0, *LAYOUT_SIZES):
+            for variant in variants_for(dtype, n):
+                if not HAS_UNARY_INEXACT or n == 0:
+                    expect = None
+                    case_tol = None
+                elif dtype == "f64":
+                    expect = kernel if variant.name in UNARY_INEXACT_TAKEN_LAYOUTS else ANY
+                    case_tol = tolerance
+                elif dtype == "i64":
+                    expect = ANY
+                    case_tol = tolerance
+                else:
+                    expect = ANY if "list" in variant.name else None
+                    case_tol = tolerance if expect is not None else None
+                yield Case(HYPOT, f"np.hypot(x, y) {dtype} n={n} layout={variant.name}",
+                           partial(_hypot_pair, partial(_atan2_built, dtype, n, variant, "x"),
+                                   partial(_atan2_built, dtype, n, variant, "y")),
+                           _hypot_call, expect, tolerance=case_tol)
 
 
 def _pow_scalar_np(k: float, x: np.ndarray) -> np.ndarray:
@@ -16241,7 +16380,10 @@ INEXACT_OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "sin": partial(unary_inexact_cases, SIN),
     "exp": partial(unary_inexact_cases, EXP),
     "log": partial(unary_inexact_cases, LOG),
+    "log1p": partial(unary_inexact_cases, LOG1P),
     "tanh": partial(unary_inexact_cases, TANH),
+    "tan": partial(unary_inexact_cases, TAN),
+    "hypot": hypot_inexact_cases,
     "cbrt": partial(unary_inexact_cases, CBRT),
     "power": power_inexact_cases,
     "fft": partial(fft_inexact_cases, "fft"),

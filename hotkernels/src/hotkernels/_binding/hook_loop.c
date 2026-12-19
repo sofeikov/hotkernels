@@ -38,11 +38,11 @@
 // (hooks.py, docs/atan2-design.md).
 //
 // Under install(inexact=True), both ARM64 and x86-64 also hook the float64
-// loops of `cos`, `sin`, `exp`, `cbrt`, and `power`, and the float32 loops of
-// `cos`, `sin`, `exp`, `log`, `tanh`, and `arctan2`: clean-room kernels
-// (within 1 ULP of exact) with no dependency on any C library (hooks.py,
-// docs/lazy-inexact-design.md, docs/power-design.md,
-// docs/float32-math-design.md).
+// loops of `cos`, `sin`, `exp`, `cbrt`, `tanh`, `log`, `log1p`, `tan`, `hypot`,
+// and `power`, and the float32 loops of `cos`, `sin`, `exp`, `log`, `tanh`, and
+// `arctan2`: clean-room kernels (within 1 ULP of exact) with no dependency on
+// any C library (hooks.py, docs/lazy-inexact-design.md, docs/power-design.md,
+// docs/float32-math-design.md, docs/float64-math-design.md).
 //
 // A replaced loop costs about 0.6 ns on every call it passes on to NumPy's,
 // which only ufunc.reduceat notices: it calls the loop once per run. So the
@@ -108,6 +108,7 @@ enum {
     LOOP_REMAINDER_F64,
     LOOP_ARCTAN2_F64,
     LOOP_COS_F64, LOOP_SIN_F64, LOOP_EXP_F64, LOOP_CBRT_F64,
+    LOOP_TANH_F64, LOOP_LOG_F64, LOOP_LOG1P_F64, LOOP_TAN_F64, LOOP_HYPOT_F64,
     LOOP_ARCTAN2_F32,
     LOOP_COS_F32, LOOP_SIN_F32, LOOP_EXP_F32, LOOP_LOG_F32, LOOP_TANH_F32,
     LOOP_POWER_F64,
@@ -939,11 +940,45 @@ HK_UNARY_INEXACT_LOOP(loop_cos_f64, LOOP_COS_F64, cos_inexact_f64, HK_COS_INEXAC
 HK_UNARY_INEXACT_LOOP(loop_sin_f64, LOOP_SIN_F64, sin_inexact_f64, HK_SIN_INEXACT_F64)
 HK_UNARY_INEXACT_LOOP(loop_exp_f64, LOOP_EXP_F64, exp_inexact_f64, HK_EXP_INEXACT_F64)
 HK_UNARY_INEXACT_LOOP(loop_cbrt_f64, LOOP_CBRT_F64, cbrt_inexact_f64, HK_CBRT_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_tanh_f64, LOOP_TANH_F64, tanh_inexact_f64, HK_TANH_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_log_f64, LOOP_LOG_F64, log_inexact_f64, HK_LOG_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_log1p_f64, LOOP_LOG1P_F64, log1p_inexact_f64, HK_LOG1P_INEXACT_F64)
+HK_UNARY_INEXACT_LOOP(loop_tan_f64, LOOP_TAN_F64, tan_inexact_f64, HK_TAN_INEXACT_F64)
+
+static void loop_hypot_f64(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data) {
+    if (!hk_inexact) {
+        HK_LEAVE();
+        loops[LOOP_HYPOT_F64].original(args, dimensions, steps, data);
+        return;
+    }
+    const npy_intp n = dimensions[0];
+    const npy_intp size = (npy_intp)sizeof(double);
+    const npy_intp out_step = steps[BINARY_OUT];
+    char *out = args[BINARY_OUT];
+    if (n > 0 && out_step != 0 &&
+        arctan2_input_clear(args[BINARY_IN1], steps[BINARY_IN1], out, out_step, n) &&
+        arctan2_input_clear(args[BINARY_IN2], steps[BINARY_IN2], out, out_step, n)) {
+        if (steps[BINARY_IN1] == size && steps[BINARY_IN2] == size && out_step == size)
+            hypot_inexact_f64((const double *)args[BINARY_IN1], (const double *)args[BINARY_IN2], (double *)out,
+                              (size_t)n);
+        else
+            arctan2_blocks(args, n, steps, hypot_inexact_f64);
+        hk_take(HK_HYPOT_INEXACT_F64);
+        return;
+    }
+    HK_LEAVE();
+    loops[LOOP_HYPOT_F64].original(args, dimensions, steps, data);
+}
 
 #define LOOP_COS_F64_WRAPPER loop_cos_f64
 #define LOOP_SIN_F64_WRAPPER loop_sin_f64
 #define LOOP_EXP_F64_WRAPPER loop_exp_f64
 #define LOOP_CBRT_F64_WRAPPER loop_cbrt_f64
+#define LOOP_TANH_F64_WRAPPER loop_tanh_f64
+#define LOOP_LOG_F64_WRAPPER loop_log_f64
+#define LOOP_LOG1P_F64_WRAPPER loop_log1p_f64
+#define LOOP_TAN_F64_WRAPPER loop_tan_f64
+#define LOOP_HYPOT_F64_WRAPPER loop_hypot_f64
 
 // -------------------------------------------------- inexact float32 math
 //
@@ -1199,6 +1234,11 @@ static void loop_power_f64(char **args, npy_intp const *dimensions, npy_intp con
 #define LOOP_SIN_F64_WRAPPER NULL
 #define LOOP_EXP_F64_WRAPPER NULL
 #define LOOP_CBRT_F64_WRAPPER NULL
+#define LOOP_TANH_F64_WRAPPER NULL
+#define LOOP_LOG_F64_WRAPPER NULL
+#define LOOP_LOG1P_F64_WRAPPER NULL
+#define LOOP_TAN_F64_WRAPPER NULL
+#define LOOP_HYPOT_F64_WRAPPER NULL
 #define LOOP_ARCTAN2_F32_WRAPPER NULL
 #define LOOP_COS_F32_WRAPPER NULL
 #define LOOP_SIN_F32_WRAPPER NULL
@@ -1265,6 +1305,11 @@ static hk_loop loops[LOOP_COUNT] = {
     [LOOP_SIN_F64] = {"sin", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_SIN_F64_WRAPPER, NULL},
     [LOOP_EXP_F64] = {"exp", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_EXP_F64_WRAPPER, NULL},
     [LOOP_CBRT_F64] = {"cbrt", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_CBRT_F64_WRAPPER, NULL},
+    [LOOP_TANH_F64] = {"tanh", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_TANH_F64_WRAPPER, NULL},
+    [LOOP_LOG_F64] = {"log", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_LOG_F64_WRAPPER, NULL},
+    [LOOP_LOG1P_F64] = {"log1p", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_LOG1P_F64_WRAPPER, NULL},
+    [LOOP_TAN_F64] = {"tan", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_TAN_F64_WRAPPER, NULL},
+    [LOOP_HYPOT_F64] = {"hypot", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_HYPOT_F64_WRAPPER, NULL},
     [LOOP_ARCTAN2_F32] = {"arctan2", BINARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_ARCTAN2_F32_WRAPPER, NULL},
     [LOOP_COS_F32] = {"cos", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_COS_F32_WRAPPER, NULL},
     [LOOP_SIN_F32] = {"sin", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_SIN_F32_WRAPPER, NULL},
@@ -1399,6 +1444,11 @@ hk_hook hk_loop_hooks[] = {
     {"loop.sin.f64", loop_apply, loop_remove, LOOP_SIN_F64, false},
     {"loop.exp.f64", loop_apply, loop_remove, LOOP_EXP_F64, false},
     {"loop.cbrt.f64", loop_apply, loop_remove, LOOP_CBRT_F64, false},
+    {"loop.tanh.f64", loop_apply, loop_remove, LOOP_TANH_F64, false},
+    {"loop.log.f64", loop_apply, loop_remove, LOOP_LOG_F64, false},
+    {"loop.log1p.f64", loop_apply, loop_remove, LOOP_LOG1P_F64, false},
+    {"loop.tan.f64", loop_apply, loop_remove, LOOP_TAN_F64, false},
+    {"loop.hypot.f64", loop_apply, loop_remove, LOOP_HYPOT_F64, false},
     {"loop.arctan2.f32", loop_apply, loop_remove, LOOP_ARCTAN2_F32, false},
     {"loop.cos.f32", loop_apply, loop_remove, LOOP_COS_F32, false},
     {"loop.sin.f32", loop_apply, loop_remove, LOOP_SIN_F32, false},

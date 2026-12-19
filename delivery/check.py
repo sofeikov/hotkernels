@@ -244,6 +244,16 @@ def _arrays_match_tolerance(a: object, b: object, ulp: int, scale: np.ndarray | 
         return describe(a) == describe(b)
     special = ~np.isfinite(a) | ~np.isfinite(b)
     identical = (a == b) | (np.isnan(a) & np.isnan(b))
+    if scale is None and wrap is None:
+        # In IEEE-754 bit order, ±inf is 1 ULP past ±DBL_MAX / ±FLT_MAX.
+        one_inf = (np.isinf(a) & np.isfinite(b)) | (np.isinf(b) & np.isfinite(a))
+        if np.any(one_inf):
+            unsigned = f"u{a.dtype.itemsize}"
+            mag_mask = np.uint64((1 << (8 * a.dtype.itemsize - 1)) - 1)
+            a_mag = (np.ascontiguousarray(a).view(unsigned).astype(np.uint64) & mag_mask).astype(np.int64)
+            b_mag = (np.ascontiguousarray(b).view(unsigned).astype(np.uint64) & mag_mask).astype(np.int64)
+            overflow_close = one_inf & (np.signbit(a) == np.signbit(b)) & (np.abs(a_mag - b_mag) <= ulp)
+            identical = identical | overflow_close
     with np.errstate(invalid="ignore", over="ignore"):
         if scale is None:
             magnitude = np.maximum(np.abs(a), np.abs(b))
