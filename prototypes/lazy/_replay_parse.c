@@ -260,6 +260,15 @@ replay_tape_free(Tape *t)
     free(t->scalars);
     free(t->dyn_ints);
     free(t->flaps);
+    for (int i = 0; i < t->n_fused_progs; i++) {
+        FusedProgSpec *fp = &t->fused_progs[i];
+        Py_XDECREF(fp->prog_cap);
+        free(fp->array_bufs);
+        free(fp->scalar_kinds);
+        free(fp->scalar_slots);
+        free(fp->scalar_consts);
+    }
+    free(t->fused_progs);
     for (int i = 0; i < t->n_ops; i++) {
         Py_XDECREF((PyObject *)t->ops[i].ufunc);
         Py_XDECREF(t->ops[i].const_bytes);
@@ -889,6 +898,7 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         TapeOp *op = &t->ops[i];
         op->opcode = (int)PyLong_AsLong(PyDict_GetItemString(o, "opcode"));
         op->flap_index = -1;
+        op->fused_prog_idx = -1;
         op->in_typenums[0] = -1;
         op->in_typenums[1] = -1;
         op->in_typenums[2] = -1;
@@ -948,8 +958,9 @@ replay_py_register_tape(PyObject *self, PyObject *args)
         if ((tmp = PyDict_GetItemString(o, "n_scalars")) != NULL) op->n_scalars = (int)PyLong_AsLong(tmp);
         if ((tmp = PyDict_GetItemString(o, "in_bufs")) != NULL) {
             Py_ssize_t nb = PySequence_Fast_GET_SIZE(tmp);
-            if (nb > MAX_FUSED_VECS) goto fail;
-            for (Py_ssize_t j = 0; j < nb; j++) {
+            if (op->opcode != OP_FUSED_PROGRAM && nb > MAX_FUSED_VECS) goto fail;
+            Py_ssize_t copy_nb = nb > MAX_FUSED_VECS ? MAX_FUSED_VECS : nb;
+            for (Py_ssize_t j = 0; j < copy_nb; j++) {
                 op->in_bufs[j] = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(tmp, j));
             }
         }
@@ -1306,6 +1317,80 @@ replay_py_register_tape(PyObject *self, PyObject *args)
             if (cap == NULL || !PyCapsule_IsValid(cap, "hotkernels_fused_fn")) goto fail;
             op->fused_fn = PyCapsule_GetPointer(cap, "hotkernels_fused_fn");
             if (op->fused_fn == NULL) goto fail;
+        } else if (op->opcode == OP_FUSED_PROGRAM) {
+            PyObject *pd = PyDict_GetItemString(o, "fused_prog");
+            if (pd == NULL || !PyDict_Check(pd)) goto fail;
+            PyObject *prog_cap = PyDict_GetItemString(pd, "prog_cap");
+            PyObject *exec_cap = PyDict_GetItemString(pd, "exec_cap");
+            if (prog_cap == NULL || !PyCapsule_IsValid(prog_cap, "hotkernels_fused_program")) goto fail;
+            if (exec_cap == NULL || !PyCapsule_IsValid(exec_cap, "hotkernels_fused_exec_compiled")) goto fail;
+            void *cp_ptr = PyCapsule_GetPointer(prog_cap, "hotkernels_fused_program");
+            fused_exec_compiled_fn exec_fn = (fused_exec_compiled_fn)(uintptr_t)PyCapsule_GetPointer(
+                exec_cap, "hotkernels_fused_exec_compiled");
+            if (cp_ptr == NULL || exec_fn == NULL) goto fail;
+            PyObject *arr_seq = PySequence_Fast(PyDict_GetItemString(pd, "array_bufs"), "array_bufs");
+            if (arr_seq == NULL) goto fail;
+            PyObject *sk_seq = PySequence_Fast(PyDict_GetItemString(pd, "scalar_kinds"), "scalar_kinds");
+            if (sk_seq == NULL) { Py_DECREF(arr_seq); goto fail; }
+            PyObject *ss_seq = PySequence_Fast(PyDict_GetItemString(pd, "scalar_slots"), "scalar_slots");
+            if (ss_seq == NULL) { Py_DECREF(sk_seq); Py_DECREF(arr_seq); goto fail; }
+            PyObject *sc_seq = PySequence_Fast(PyDict_GetItemString(pd, "scalar_consts"), "scalar_consts");
+            if (sc_seq == NULL) { Py_DECREF(ss_seq); Py_DECREF(sk_seq); Py_DECREF(arr_seq); goto fail; }
+            Py_ssize_t na = PySequence_Fast_GET_SIZE(arr_seq);
+            Py_ssize_t ns = PySequence_Fast_GET_SIZE(sk_seq);
+            if (na < 0 || ns < 0 || na > 128 || ns > 128 ||
+                PySequence_Fast_GET_SIZE(ss_seq) != ns ||
+                PySequence_Fast_GET_SIZE(sc_seq) != ns ||
+                op->out_buf < 0 || op->out_buf >= t->n_bufs) {
+                Py_DECREF(sc_seq); Py_DECREF(ss_seq); Py_DECREF(sk_seq); Py_DECREF(arr_seq);
+                goto fail;
+            }
+            FusedProgSpec *grown = (FusedProgSpec *)realloc(
+                t->fused_progs, (size_t)(t->n_fused_progs + 1) * sizeof(FusedProgSpec));
+            if (grown == NULL) {
+                Py_DECREF(sc_seq); Py_DECREF(ss_seq); Py_DECREF(sk_seq); Py_DECREF(arr_seq);
+                goto oom;
+            }
+            t->fused_progs = grown;
+            FusedProgSpec *fp = &t->fused_progs[t->n_fused_progs];
+            memset(fp, 0, sizeof(*fp));
+            fp->prog_cap = Py_NewRef(prog_cap);
+            fp->cp_ptr = cp_ptr;
+            fp->exec_fn = exec_fn;
+            fp->n_arrays = (int)na;
+            fp->n_scalars = (int)ns;
+            fp->out_buf = op->out_buf;
+            PyObject *blk = PyDict_GetItemString(pd, "block");
+            fp->block = blk != NULL ? PyLong_AsSsize_t(blk) : 4096;
+            fp->array_bufs = (int *)calloc((size_t)(na ? na : 1), sizeof(int));
+            fp->scalar_kinds = (int *)calloc((size_t)(ns ? ns : 1), sizeof(int));
+            fp->scalar_slots = (int *)calloc((size_t)(ns ? ns : 1), sizeof(int));
+            fp->scalar_consts = (double *)calloc((size_t)(ns ? ns : 1), sizeof(double));
+            if (!fp->array_bufs || !fp->scalar_kinds || !fp->scalar_slots || !fp->scalar_consts) {
+                op->fused_prog_idx = t->n_fused_progs;
+                t->n_fused_progs++;
+                Py_DECREF(sc_seq); Py_DECREF(ss_seq); Py_DECREF(sk_seq); Py_DECREF(arr_seq);
+                goto oom;
+            }
+            for (Py_ssize_t j = 0; j < na; j++) {
+                int bid = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(arr_seq, j));
+                if (bid < 0 || bid >= t->n_bufs) {
+                    op->fused_prog_idx = t->n_fused_progs;
+                    t->n_fused_progs++;
+                    Py_DECREF(sc_seq); Py_DECREF(ss_seq); Py_DECREF(sk_seq); Py_DECREF(arr_seq);
+                    goto fail;
+                }
+                fp->array_bufs[j] = bid;
+            }
+            for (Py_ssize_t j = 0; j < ns; j++) {
+                fp->scalar_kinds[j] = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(sk_seq, j));
+                fp->scalar_slots[j] = (int)PyLong_AsLong(PySequence_Fast_GET_ITEM(ss_seq, j));
+                fp->scalar_consts[j] = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(sc_seq, j));
+            }
+            Py_DECREF(sc_seq); Py_DECREF(ss_seq); Py_DECREF(sk_seq); Py_DECREF(arr_seq);
+            op->fused_prog_idx = t->n_fused_progs;
+            t->n_fused_progs++;
+            if (PyErr_Occurred()) goto fail;
         } else if (op->opcode == OP_FUSED_SCALAR_LOOP) {
             PyObject *fd = PyDict_GetItemString(o, "flap");
             if (fd == NULL || !PyDict_Check(fd)) goto fail;

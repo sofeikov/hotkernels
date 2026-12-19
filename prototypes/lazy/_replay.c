@@ -726,6 +726,7 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "OP_FUSED_REDUCE", OP_FUSED_REDUCE) < 0 ||
         PyModule_AddIntConstant(m, "OP_OUTER_ADD_K1", OP_OUTER_ADD_K1) < 0 ||
         PyModule_AddIntConstant(m, "OP_FUSED_SCALAR_LOOP", OP_FUSED_SCALAR_LOOP) < 0 ||
+        PyModule_AddIntConstant(m, "OP_FUSED_PROGRAM", OP_FUSED_PROGRAM) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_HAS_INITIAL", RED_FLAG_HAS_INITIAL) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_KEEPDIMS", RED_FLAG_KEEPDIMS) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_WHERE_FALSE", RED_FLAG_WHERE_FALSE) < 0 ||

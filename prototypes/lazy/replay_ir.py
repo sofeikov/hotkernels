@@ -170,6 +170,7 @@ class _LoopCaptureFailed(Exception):
 
 # Cached mapping of AOT fused kernel name -> (capsule, vectors, scalars, reduces).
 _FUSED_CAPSULES: dict[str, tuple[Any, int, int, int]] | None = None
+_FUSED_EXEC_COMPILED_CAP: Any = None
 # Cache of code objects that passed/failed static bytecode purity check.
 _PURITY_CACHE: weakref.WeakKeyDictionary[types.CodeType, bool] = weakref.WeakKeyDictionary()
 
@@ -188,6 +189,14 @@ def _fused_table() -> dict[str, tuple[Any, int, int, int]]:
                 table[name] = (_fused.kernel_ptr(idx), vecs, scals, reduces)
         _FUSED_CAPSULES = table
     return _FUSED_CAPSULES
+
+
+def _fused_exec_compiled_cap() -> Any:
+    """Load and cache the C-callable `fused_exec_compiled_c` capsule from `_fused`."""
+    global _FUSED_EXEC_COMPILED_CAP
+    if _FUSED_EXEC_COMPILED_CAP is None and _fused is not None and hasattr(_fused, "exec_compiled_ptr"):
+        _FUSED_EXEC_COMPILED_CAP = _fused.exec_compiled_ptr()
+    return _FUSED_EXEC_COMPILED_CAP
 
 
 def _code_is_pure(code: types.CodeType) -> bool:
@@ -699,6 +708,9 @@ OP_SPECS: dict[int, OpSpec] = (
         ),
         _replay.OP_FUSED_SCALAR_LOOP: OpSpec(
             "OP_FUSED_SCALAR_LOOP", partial_write=True, dep_known=False,
+        ),
+        _replay.OP_FUSED_PROGRAM: OpSpec(
+            "OP_FUSED_PROGRAM", reads_in_bufs=True, writes_out_buf=True,
         ),
     }
     if _replay is not None

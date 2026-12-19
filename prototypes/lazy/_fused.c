@@ -4957,6 +4957,65 @@ fused_kernel_ptr(PyObject *module, PyObject *arg)
     return PyCapsule_New((void *)(uintptr_t)KERNELS[index].function, "hotkernels_fused_fn", NULL);
 }
 
+/* C-callable wrapper for executing a `compiled_program` without Python tuple overhead.
+ *
+ * Args:
+ *   cp_ptr: Pointer extracted from a `"hotkernels_fused_program"` capsule.
+ *   op_descs_ptr: Array of `raw_op_desc` with length `cp->arrays + 1 + cp->numbers_given`
+ *     (`op_descs[cp->arrays]` unused; scalars start at `cp->arrays + 1`).
+ *   n_op_descs: Length of `op_descs_ptr` for bounds checking.
+ *   out_desc_ptr: Pointer to `raw_op_desc` describing the destination array.
+ *   block: Block length (multiple of `BLOCK`).
+ *   watched: Bitmask of watched `FE_*` flags.
+ *   out_flags: Optional output pointer receiving `fault.raised`.
+ *
+ * Returns:
+ *   1 on clean execution, 0 if declined or watched FP flag fired, -1 on error. */
+static int
+fused_exec_compiled_c(void *cp_ptr, const void *op_descs_ptr, int n_op_descs,
+                      const void *out_desc_ptr, npy_intp block, long watched,
+                      unsigned int *out_flags)
+{
+    if (out_flags != NULL) {
+        *out_flags = 0;
+    }
+    if (cp_ptr == NULL || op_descs_ptr == NULL || out_desc_ptr == NULL) {
+        return 0;
+    }
+    compiled_program *cp = (compiled_program *)cp_ptr;
+    if (n_op_descs < cp->arrays + 1 + cp->numbers_given || block < BLOCK || block % BLOCK) {
+        return 0;
+    }
+    const raw_op_desc *op_descs = (const raw_op_desc *)op_descs_ptr;
+    const raw_op_desc *out_desc = (const raw_op_desc *)out_desc_ptr;
+    fault_info fault;
+    int dimensions = 0, order[MOST_DIMENSIONS] = {0};
+    int rc = exec_program_raw(cp, cp->steps, cp->step_count, cp->arrays, cp->numbers_given,
+                              cp->buffers, op_descs, out_desc, block, watched,
+                              &fault, &dimensions, order);
+    if (rc < 0) {
+        return -1;
+    }
+    if (rc == 0) {
+        return 0;
+    }
+    if (out_flags != NULL) {
+        *out_flags = (unsigned int)fault.raised;
+    }
+    if (fault.raised & (int)watched) {
+        return 0;
+    }
+    return 1;
+}
+
+static PyObject *
+fused_exec_compiled_ptr(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    (void)module;
+    return PyCapsule_New((void *)(uintptr_t)fused_exec_compiled_c,
+                         "hotkernels_fused_exec_compiled", NULL);
+}
+
 static PyMethodDef methods[] = {
     {"stacked_row_sums", (PyCFunction)(void (*)(void))fused_stacked_row_sums, METH_FASTCALL,
      "stacked_row_sums(out, columns, other, first, count, addends) -> the exceptions raised, or DECLINED"},
@@ -4982,6 +5041,8 @@ static PyMethodDef methods[] = {
      "row_sums(out, first, second, count) -> the exceptions raised, or DECLINED"},
     {"kernels", fused_kernels, METH_NOARGS, "kernels() -> ((name, arrays, numbers, reduces), ...)"},
     {"kernel_ptr", fused_kernel_ptr, METH_O, "kernel_ptr(index) -> PyCapsule holding the kernel's C function pointer"},
+    {"exec_compiled_ptr", fused_exec_compiled_ptr, METH_NOARGS,
+     "exec_compiled_ptr() -> PyCapsule holding fused_exec_compiled_c"},
     {"pool_enable", (PyCFunction)(void (*)(void))fused_pool_enable, METH_FASTCALL,
      "pool_enable([cap_bytes]) -> whether the mmap buffer pool is active"},
     {"pool_disable", (PyCFunction)(void (*)(void))fused_pool_disable, METH_FASTCALL,
