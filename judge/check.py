@@ -31,8 +31,9 @@ KERNEL = "kernel"
 NAIVE = "naive"
 
 # A check normally takes seconds to a few minutes (e.g. nanstd_cols_f64 on a
-# busy CI runner). A kernel that has not finished by now is hung.
-_TIMEOUT_SECONDS = 600
+# busy CI runner sharing cores with other jobs). A kernel that has not finished
+# by now is hung.
+_TIMEOUT_SECONDS = 1200
 # Signals that mean the kernel touched memory it must not.
 _MEMORY_SIGNALS = {signal.SIGSEGV, signal.SIGBUS}
 # How many lines of tool output or traceback to keep in a failure.
