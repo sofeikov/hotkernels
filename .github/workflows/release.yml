@@ -127,7 +127,14 @@ jobs:
               failed=1
             fi
           done
-          exit "$failed"
+          if [ "$failed" != "0" ]; then exit "$failed"; fi
+          # Smoke-test every built wheel in an isolated environment (mirroring
+          # cibuildwheel's test-command).
+          for python in 3.11 3.12 3.13 3.14; do
+            tag="cp${python/./}"
+            uv run --isolated --python "$python" --with dist/hotkernels-*-"$tag"-"$tag"-*.whl \
+              python -c "import hotkernels; hotkernels.install(); r = hotkernels.report(); assert r.installed_count > 0 and not r.problems, r"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-macos
@@ -196,11 +203,14 @@ jobs:
       DELIVERY_JOBS: 3
     strategy:
       fail-fast: false
-      # On a pull request, test the oldest and newest Python on macOS (3.11 and
-      # 3.14) to stay within the hosted macOS runner cap alongside ci.yml; Linux
-      # still tests all four, and tags / rehearsals test all four on macOS too.
+      # On a pull request, shard `delivery check` across the oldest and newest
+      # Python on macOS (3.11 and 3.14) and let `ci.yml` `delivery` run the
+      # full `numpy-tests` suite on macOS (while `build` smoke-tests all four
+      # macOS wheels and `test-linux` runs the full suite on all four Python
+      # versions). Tags and rehearsals run unsharded `delivery check` and
+      # `numpy-tests` on all four Python versions on both platforms.
       matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"python":"3.11","tag":"cp311"},{"python":"3.14","tag":"cp314"}]' || '[{"python":"3.11","tag":"cp311"},{"python":"3.12","tag":"cp312"},{"python":"3.13","tag":"cp313"},{"python":"3.14","tag":"cp314"}]') }}
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"python":"3.11","tag":"cp311","shard":"1/2"},{"python":"3.14","tag":"cp314","shard":"2/2"}]' || '[{"python":"3.11","tag":"cp311","shard":""},{"python":"3.12","tag":"cp312","shard":""},{"python":"3.13","tag":"cp313","shard":""},{"python":"3.14","tag":"cp314","shard":""}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -218,14 +228,24 @@ jobs:
       - env:
           PYTHON: ${{ matrix.python }}
           WHEEL_TAG: ${{ matrix.tag }}
+          SHARD: ${{ matrix.shard }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           uv sync --python "$PYTHON" --no-install-package hotkernels
           # Install the release wheel directly without building from the checkout
           # or disturbing the locked dependencies.
           uv pip install --no-deps dist/hotkernels-*-"$WHEEL_TAG"-"$WHEEL_TAG"-*.whl
-          uv run --no-sync delivery check --jobs "$DELIVERY_JOBS"
-          # NumPy's own test suite, both ways, against the same wheel.
-          uv run --no-sync delivery numpy-tests
+          if [ -n "$SHARD" ]; then
+            uv run --no-sync delivery check --jobs "$DELIVERY_JOBS" --shard "$SHARD"
+          else
+            uv run --no-sync delivery check --jobs "$DELIVERY_JOBS"
+          fi
+          # NumPy's own test suite, both ways, against each wheel on tags and
+          # rehearsals. On pull requests, ci.yml `delivery` runs it on macOS
+          # and `test-linux` runs it on all four Linux wheels.
+          if [ "$EVENT_NAME" != pull_request ]; then
+            uv run --no-sync delivery numpy-tests
+          fi
 
   # The same checks against each Linux wheel.
   test-linux:
