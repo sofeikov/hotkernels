@@ -3143,21 +3143,24 @@ static HK_NOINLINE PyObject *try_argsort(PyObject *self, hk_sort_keys keys, PyOb
     const bool watch_ties = kind == ARGSORT_DEFAULT;
     const char *data = PyArray_BYTES(x);
     const npy_intp stride = PyArray_STRIDES(x)[0];
-    const bool in_place = stride == (npy_intp)sizeof(uint64_t) && PyArray_ISALIGNED(x);
+    const bool in_place = stride == (npy_intp)hk_sort_elem_size(keys) && PyArray_ISALIGNED(x);
     // The counter, by kind and keys; times are counted by their type, the
     // last column for timedelta64.
     static const hk_kernel kernels[2][HK_KEYS_TIME + 2] = {
-        {HK_ARGSORT_F64, HK_ARGSORT_I64, HK_ARGSORT_U64, HK_ARGSORT_DATETIME, HK_ARGSORT_TIMEDELTA},
-        {HK_ARGSORT_DEFAULT_F64, HK_ARGSORT_DEFAULT_I64, HK_ARGSORT_DEFAULT_U64, HK_ARGSORT_DEFAULT_DATETIME,
-         HK_ARGSORT_DEFAULT_TIMEDELTA},
+        {HK_ARGSORT_F64, HK_ARGSORT_I64, HK_ARGSORT_U64,
+         HK_ARGSORT_F32, HK_ARGSORT_I32, HK_ARGSORT_U32,
+         HK_ARGSORT_DATETIME, HK_ARGSORT_TIMEDELTA},
+        {HK_ARGSORT_DEFAULT_F64, HK_ARGSORT_DEFAULT_I64, HK_ARGSORT_DEFAULT_U64,
+         HK_ARGSORT_DEFAULT_F32, HK_ARGSORT_DEFAULT_I32, HK_ARGSORT_DEFAULT_U32,
+         HK_ARGSORT_DEFAULT_DATETIME, HK_ARGSORT_DEFAULT_TIMEDELTA},
     };
     const hk_kernel kernel = kernels[watch_ties][keys + (PyArray_TYPE(x) == NPY_TIMEDELTA)];
 
     uint64_t *memory = NULL;
     if (!in_place) {
-        memory = hk_stable_memory(n);
+        memory = hk_stable_memory(keys, n);
         if (memory == NULL) HK_DECLINE(NULL);
-        hk_stable_copy(memory, data, stride, n);
+        hk_stable_copy(keys, memory, data, stride, n);
     }
     const void *keys_at = in_place ? (const void *)data : (const void *)memory;
     // A sample with two equal elements: the call is NumPy's before the sort,
@@ -3189,12 +3192,12 @@ static HK_NOINLINE PyObject *try_argsort(PyObject *self, hk_sort_keys keys, PyOb
         for (npy_intp i = 0; i < n; i++) indices[i] = n - 1 - i;
     } else {
         if (memory == NULL) {
-            memory = hk_stable_memory(n);
+            memory = hk_stable_memory(keys, n);
             if (memory == NULL) {
                 Py_DECREF(result);
                 HK_DECLINE(NULL);
             }
-            hk_stable_copy(memory, data, stride, n);
+            hk_stable_copy(keys, memory, data, stride, n);
         }
         bool tied = false;
         HK_BEGIN_NOGIL(n)
@@ -3251,7 +3254,7 @@ static PyObject *method_argsort(PyObject *self, PyObject *const *args, Py_ssize_
             if (PyArray_NDIM(x) == 1 && PyArray_ISNOTSWAPPED(x)) {
                 PyObject *result = try_argsort(self, keys, args, nargs, kwnames);
                 if (result != NULL) return result;
-            } else if (PyArray_NDIM(x) == 2 && keys != HK_KEYS_TIME) {
+            } else if (PyArray_NDIM(x) == 2 && (keys == HK_KEYS_F64 || keys == HK_KEYS_I64)) {
                 PyObject *result = try_argsort_rows(self, args, nargs, kwnames);
                 if (result != NULL) return result;
             }
@@ -3309,7 +3312,7 @@ static PyObject *method_sort(PyObject *self, PyObject *const *args, Py_ssize_t n
                                        ? try_sort_stable(self, keys, args, nargs, kwnames)
                                        : NULL;
                 if (result != NULL) return result;
-            } else if (PyArray_NDIM(x) == 2 && keys != HK_KEYS_U64) {
+            } else if (PyArray_NDIM(x) == 2 && (keys == HK_KEYS_F64 || keys == HK_KEYS_I64)) {
                 PyObject *result = try_sort_rows(self, args, nargs, kwnames);
                 if (result != NULL) return result;
             }

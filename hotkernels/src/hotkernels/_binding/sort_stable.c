@@ -186,6 +186,12 @@ STABLE_ORDER_TEST(stable_next_fall_i64, stable_ascending_i64, int64_t, STABLE_FA
 STABLE_ORDER_TEST(stable_next_rise_i64, stable_descending_i64, int64_t, STABLE_RISES_INT, STABLE_BELOW)
 STABLE_ORDER_TEST(stable_next_fall_u64, stable_ascending_u64, uint64_t, STABLE_FALLS_INT, STABLE_NOT_BELOW)
 STABLE_ORDER_TEST(stable_next_rise_u64, stable_descending_u64, uint64_t, STABLE_RISES_INT, STABLE_BELOW)
+STABLE_ORDER_TEST(stable_next_fall_f32, stable_ascending_f32, float, STABLE_FALLS_FLOAT, STABLE_NOT_BELOW)
+STABLE_ORDER_TEST(stable_next_rise_f32, stable_descending_f32, float, STABLE_RISES_FLOAT, STABLE_BELOW)
+STABLE_ORDER_TEST(stable_next_fall_i32, stable_ascending_i32, int32_t, STABLE_FALLS_INT, STABLE_NOT_BELOW)
+STABLE_ORDER_TEST(stable_next_rise_i32, stable_descending_i32, int32_t, STABLE_RISES_INT, STABLE_BELOW)
+STABLE_ORDER_TEST(stable_next_fall_u32, stable_ascending_u32, uint32_t, STABLE_FALLS_INT, STABLE_NOT_BELOW)
+STABLE_ORDER_TEST(stable_next_rise_u32, stable_descending_u32, uint32_t, STABLE_RISES_INT, STABLE_BELOW)
 
 // Defines `spread_function`: whether an element outside the long run `run`
 // of an array nearly in order belongs far inside it, past the run's middle
@@ -214,6 +220,9 @@ STABLE_ORDER_TEST(stable_next_rise_u64, stable_descending_u64, uint64_t, STABLE_
 STABLE_SPREAD_TEST(stable_spread_f64, double, STABLE_LESS_FLOAT)
 STABLE_SPREAD_TEST(stable_spread_i64, int64_t, STABLE_LESS_INT)
 STABLE_SPREAD_TEST(stable_spread_u64, uint64_t, STABLE_LESS_INT)
+STABLE_SPREAD_TEST(stable_spread_f32, float, STABLE_LESS_FLOAT)
+STABLE_SPREAD_TEST(stable_spread_i32, int32_t, STABLE_LESS_INT)
+STABLE_SPREAD_TEST(stable_spread_u32, uint32_t, STABLE_LESS_INT)
 
 // ------------------------------------------------------------------ times
 
@@ -267,6 +276,11 @@ STABLE_SPREAD_TEST(stable_spread_time, int64_t, STABLE_LESS_TIME)
 hk_sort_keys hk_sort_keys_of(int type_num) {
     switch (type_num) {
     case NPY_DOUBLE: return HK_KEYS_F64;
+    case NPY_FLOAT: return HK_KEYS_F32;
+#if NPY_SIZEOF_INT == 4
+    case NPY_INT: return HK_KEYS_I32;
+    case NPY_UINT: return HK_KEYS_U32;
+#endif
 #if NPY_SIZEOF_LONG == 8
     case NPY_LONG: return HK_KEYS_I64;
     case NPY_ULONG: return HK_KEYS_U64;
@@ -279,6 +293,16 @@ hk_sort_keys hk_sort_keys_of(int type_num) {
     }
 }
 
+// Words (uint64_t) holding the copy of `n` keys at the start of hk_stable_memory.
+static inline size_t stable_copy_words(hk_sort_keys keys, npy_intp n) {
+    return hk_sort_keys_is_32(keys) ? ((size_t)n + 1) / 2 : (size_t)n;
+}
+
+// Words (uint64_t) of scratch output the argsort kernel expects for `keys`.
+static inline size_t stable_scratch_words(hk_sort_keys keys, npy_intp n) {
+    return hk_sort_keys_is_32(keys) ? 2 * (size_t)n : 3 * (size_t)n;
+}
+
 hk_sort_keys hk_argsort_keys_of(int type_num) {
     return type_num == NPY_DATETIME || type_num == NPY_TIMEDELTA ? HK_KEYS_TIME : hk_sort_keys_of(type_num);
 }
@@ -288,24 +312,33 @@ hk_stable_plan hk_stable_look_spread(hk_sort_keys keys, const void *data, npy_in
     *spread = false;
     const stable_order ascending = keys == HK_KEYS_F64    ? stable_ascending_f64(data, n, &run)
                                    : keys == HK_KEYS_I64  ? stable_ascending_i64(data, n, &run)
-                                   : keys == HK_KEYS_TIME ? stable_ascending_time(data, n, &run)
-                                                          : stable_ascending_u64(data, n, &run);
+                                   : keys == HK_KEYS_U64  ? stable_ascending_u64(data, n, &run)
+                                   : keys == HK_KEYS_F32  ? stable_ascending_f32(data, n, &run)
+                                   : keys == HK_KEYS_I32  ? stable_ascending_i32(data, n, &run)
+                                   : keys == HK_KEYS_U32  ? stable_ascending_u32(data, n, &run)
+                                                          : stable_ascending_time(data, n, &run);
     bool descending = false;
     stable_order order = ascending;
     if (ascending == STABLE_SHUFFLED) {
         descending = true;
         order = keys == HK_KEYS_F64    ? stable_descending_f64(data, n, &run)
                 : keys == HK_KEYS_I64  ? stable_descending_i64(data, n, &run)
-                : keys == HK_KEYS_TIME ? stable_descending_time(data, n, &run)
-                                       : stable_descending_u64(data, n, &run);
+                : keys == HK_KEYS_U64  ? stable_descending_u64(data, n, &run)
+                : keys == HK_KEYS_F32  ? stable_descending_f32(data, n, &run)
+                : keys == HK_KEYS_I32  ? stable_descending_i32(data, n, &run)
+                : keys == HK_KEYS_U32  ? stable_descending_u32(data, n, &run)
+                                       : stable_descending_time(data, n, &run);
     }
     if (order == STABLE_SHUFFLED) return HK_STABLE_SORT;
     if (order == STABLE_IN_ORDER) return descending ? HK_STABLE_DESCENDING : HK_STABLE_ASCENDING;
     if (run.end > run.start) {
         *spread = keys == HK_KEYS_F64    ? stable_spread_f64(data, n, run, descending)
                   : keys == HK_KEYS_I64  ? stable_spread_i64(data, n, run, descending)
-                  : keys == HK_KEYS_TIME ? stable_spread_time(data, n, run, descending)
-                                         : stable_spread_u64(data, n, run, descending);
+                  : keys == HK_KEYS_U64  ? stable_spread_u64(data, n, run, descending)
+                  : keys == HK_KEYS_F32  ? stable_spread_f32(data, n, run, descending)
+                  : keys == HK_KEYS_I32  ? stable_spread_i32(data, n, run, descending)
+                  : keys == HK_KEYS_U32  ? stable_spread_u32(data, n, run, descending)
+                                         : stable_spread_time(data, n, run, descending);
     }
     return HK_STABLE_LEAVE;
 }
@@ -319,27 +352,33 @@ bool hk_stable_fits(npy_intp n) {
     return n < STABLE_MAX_N;
 }
 
-uint64_t *hk_stable_memory(npy_intp n) {
-    return malloc((size_t)n * STABLE_WORDS_PER_ELEMENT * sizeof(uint64_t));
+uint64_t *hk_stable_memory(hk_sort_keys keys, npy_intp n) {
+    const size_t words = stable_copy_words(keys, n) + stable_scratch_words(keys, n);
+    return malloc(words * sizeof(uint64_t));
 }
 
-void hk_stable_copy(uint64_t *copy, const char *data, npy_intp stride, npy_intp n) {
-    if (stride == (npy_intp)sizeof(uint64_t)) {
-        memcpy(copy, data, (size_t)n * sizeof(uint64_t));
+void hk_stable_copy(hk_sort_keys keys, uint64_t *copy, const char *data, npy_intp stride, npy_intp n) {
+    const size_t elem = hk_sort_elem_size(keys);
+    if (stride == (npy_intp)elem) {
+        memcpy(copy, data, (size_t)n * elem);
         return;
     }
-    for (npy_intp i = 0; i < n; i++) memcpy(&copy[i], data + i * stride, sizeof(uint64_t));
+    char *dst = (char *)copy;
+    for (npy_intp i = 0; i < n; i++) memcpy(dst + (size_t)i * elem, data + i * stride, elem);
 }
 
 const int64_t *hk_stable_argsort(hk_sort_keys keys, uint64_t *memory, npy_intp n) {
-    int64_t *out = (int64_t *)(memory + n);
+    int64_t *out = (int64_t *)(memory + stable_copy_words(keys, n));
     if (keys == HK_KEYS_TIME) {
         time_keys(memory, n);
         keys = HK_KEYS_I64;
     }
     if (keys == HK_KEYS_F64) argsort_f64((const double *)memory, out, (size_t)n);
     else if (keys == HK_KEYS_I64) argsort_i64((const int64_t *)memory, out, (size_t)n);
-    else argsort_u64(memory, out, (size_t)n);
+    else if (keys == HK_KEYS_U64) argsort_u64(memory, out, (size_t)n);
+    else if (keys == HK_KEYS_F32) argsort_f32((const float *)memory, out, (size_t)n);
+    else if (keys == HK_KEYS_I32) argsort_i32((const int32_t *)memory, out, (size_t)n);
+    else argsort_u32((const uint32_t *)memory, out, (size_t)n);
     return out;
 }
 
@@ -446,9 +485,45 @@ _Static_assert(TIE_TABLE_SLOTS >= 2 * HK_TIE_SAMPLE, "the tie table must be at l
 TIE_SAMPLE_TEST(sample_ties_f64, tie_key_f64)
 TIE_SAMPLE_TEST(sample_ties_int, tie_key_int)
 
+// The 32-bit float key matching argsort_f32's sort_key.
+#define TIE_SIGN_32 0x80000000u
+#define TIE_INF_BITS_32 0x7f800000u
+static inline uint32_t tie_key_f32(uint32_t bits) {
+    const uint32_t magnitude = bits & ~TIE_SIGN_32;
+    const uint32_t negative = (uint32_t)((int32_t)bits >> 31);
+    const uint32_t key = TIE_SIGN_32 + ((magnitude ^ negative) - negative);
+    return magnitude > TIE_INF_BITS_32 ? ~0u : key;
+}
+
+static inline uint32_t tie_key_int32(uint32_t bits) {
+    return bits;
+}
+
+// 32-bit version of TIE_SAMPLE_TEST.
+#define TIE_SAMPLE_TEST_32(function, KEY)                                                      \
+    static bool function(const uint32_t *x, npy_intp n) {                                      \
+        uint32_t table[TIE_TABLE_SLOTS];                                                       \
+        const npy_intp count = n < HK_TIE_SAMPLE ? n : HK_TIE_SAMPLE;                          \
+        const int bits = 65 - __builtin_clzll((unsigned long long)count - 1);                  \
+        memset(table, 0xff, sizeof table[0] << bits);                                          \
+        const npy_intp step = n / count;                                                       \
+        uint32_t tied = 0, all_ones = 0;                                                       \
+        for (npy_intp s = 0; s < count; s++) {                                                 \
+            const uint32_t key = KEY(x[s * step]);                                             \
+            const uint32_t slot = (uint32_t)(((uint64_t)key * TIE_HASH) >> (64 - bits));       \
+            all_ones += key == ~0u;                                                            \
+            tied |= (table[slot] == key) & (key != ~0u);                                       \
+            table[slot] = key;                                                                 \
+        }                                                                                      \
+        return tied || all_ones > 1;                                                           \
+    }
+TIE_SAMPLE_TEST_32(sample_ties_f32, tie_key_f32)
+TIE_SAMPLE_TEST_32(sample_ties_i32, tie_key_int32)
+
 bool hk_stable_sample_ties(hk_sort_keys keys, const void *data, npy_intp n) {
     // One element has no tie, and the table's size needs two.
     if (n < 2) return false;
+    if (hk_sort_keys_is_32(keys)) return keys == HK_KEYS_F32 ? sample_ties_f32(data, n) : sample_ties_i32(data, n);
     return keys == HK_KEYS_F64 ? sample_ties_f64(data, n) : sample_ties_int(data, n);
 }
 
@@ -474,14 +549,38 @@ bool hk_stable_sample_ties(hk_sort_keys keys, const void *data, npy_intp n) {
         }                                                                                      \
         return false;                                                                          \
     }
+#define TIE_SORTED_TEST_32(function, KEY, AT)                                                  \
+    static bool function(const uint32_t *x, const int64_t *order, npy_intp n) {                \
+        (void)order;                                                                           \
+        uint32_t previous = KEY(AT(0));                                                        \
+        for (npy_intp i = 1; i < n;) {                                                         \
+            const npy_intp end = n - i < TIE_BLOCK ? n : i + TIE_BLOCK;                        \
+            uint32_t tied = 0;                                                                 \
+            for (; i < end; i++) {                                                             \
+                const uint32_t key = KEY(AT(i));                                               \
+                tied |= key == previous;                                                       \
+                previous = key;                                                                \
+            }                                                                                  \
+            if (tied) return true;                                                             \
+        }                                                                                      \
+        return false;                                                                          \
+    }
 #define TIE_IN_ORDER(i) x[order[i]]
 #define TIE_AS_THEY_LIE(i) x[i]
 TIE_SORTED_TEST(sorted_ties_f64, tie_key_f64, TIE_IN_ORDER)
 TIE_SORTED_TEST(sorted_ties_int, tie_key_int, TIE_IN_ORDER)
 TIE_SORTED_TEST(lying_ties_f64, tie_key_f64, TIE_AS_THEY_LIE)
 TIE_SORTED_TEST(lying_ties_int, tie_key_int, TIE_AS_THEY_LIE)
+TIE_SORTED_TEST_32(sorted_ties_f32, tie_key_f32, TIE_IN_ORDER)
+TIE_SORTED_TEST_32(sorted_ties_i32, tie_key_int32, TIE_IN_ORDER)
+TIE_SORTED_TEST_32(lying_ties_f32, tie_key_f32, TIE_AS_THEY_LIE)
+TIE_SORTED_TEST_32(lying_ties_i32, tie_key_int32, TIE_AS_THEY_LIE)
 
 bool hk_stable_sorted_ties(hk_sort_keys keys, const void *data, const int64_t *order, npy_intp n) {
+    if (hk_sort_keys_is_32(keys)) {
+        if (order == NULL) return keys == HK_KEYS_F32 ? lying_ties_f32(data, NULL, n) : lying_ties_i32(data, NULL, n);
+        return keys == HK_KEYS_F32 ? sorted_ties_f32(data, order, n) : sorted_ties_i32(data, order, n);
+    }
     if (order == NULL) return keys == HK_KEYS_F64 ? lying_ties_f64(data, NULL, n) : lying_ties_int(data, NULL, n);
     return keys == HK_KEYS_F64 ? sorted_ties_f64(data, order, n) : sorted_ties_int(data, order, n);
 }
@@ -490,50 +589,51 @@ bool hk_stable_sorted_ties(hk_sort_keys keys, const void *data, const int64_t *o
 
 // The counter of the stable sort of values for each element type.
 static hk_kernel sort_stable_kernel(hk_sort_keys keys) {
-    return keys == HK_KEYS_F64 ? HK_SORT_STABLE_F64 : keys == HK_KEYS_I64 ? HK_SORT_STABLE_I64 : HK_SORT_STABLE_U64;
+    switch (keys) {
+    case HK_KEYS_F64: return HK_SORT_STABLE_F64;
+    case HK_KEYS_I64: return HK_SORT_STABLE_I64;
+    case HK_KEYS_U64: return HK_SORT_STABLE_U64;
+    case HK_KEYS_F32: return HK_SORT_STABLE_F32;
+    case HK_KEYS_I32: return HK_SORT_STABLE_I32;
+    default: return HK_SORT_STABLE_U32;
+    }
 }
 
 // True when `x` is one an in-place sort of the kernels may write: writeable,
-// and with elements that do not overlap, so that each is written once. A
-// step of zero or of less than an element is NumPy's (np.lib.stride_tricks
-// makes such arrays, and can leave them writeable).
-static bool sort_stable_writes(PyArrayObject *x) {
+// and with elements that do not overlap, so that each is written once.
+static bool sort_stable_writes(PyArrayObject *x, size_t elem) {
     const npy_intp stride = PyArray_STRIDES(x)[0];
-    return PyArray_ISWRITEABLE(x) && (stride >= (npy_intp)sizeof(uint64_t) || stride <= -(npy_intp)sizeof(uint64_t));
+    return PyArray_ISWRITEABLE(x) && (stride >= (npy_intp)elem || stride <= -(npy_intp)elem);
 }
 
 PyObject *hk_try_sort_stable(PyArrayObject *x, hk_sort_keys keys) {
     npy_intp n = PyArray_SIZE(x);
     if (n < HK_SORT_STABLE_MIN_N || !hk_stable_fits(n)) return NULL;
+    const size_t elem = hk_sort_elem_size(keys);
     const char *data = PyArray_BYTES(x);
     const npy_intp stride = PyArray_STRIDES(x)[0];
-    const bool in_place = stride == (npy_intp)sizeof(uint64_t) && PyArray_ISALIGNED(x);
+    const bool in_place = stride == (npy_intp)elem && PyArray_ISALIGNED(x);
 
     uint64_t *memory = NULL;
     if (!in_place) {
-        memory = hk_stable_memory(n);
+        memory = hk_stable_memory(keys, n);
         if (memory == NULL) return NULL;
-        hk_stable_copy(memory, data, stride, n);
+        hk_stable_copy(keys, memory, data, stride, n);
     }
-    const uint64_t *keys_at = in_place ? (const uint64_t *)data : memory;
+    const void *keys_at = in_place ? (const void *)data : (const void *)memory;
     const hk_stable_plan plan = hk_stable_look(keys, keys_at, n);
-    // The array np.sort returns: a new one-dimensional array of the same
-    // element type, as `asanyarray(a).copy(order="K")` makes it.
     PyArray_Descr *descr = PyArray_DESCR(x);
     Py_INCREF(descr);
     PyObject *result = PyArray_NewFromDescr(&PyArray_Type, descr, 1, &n, NULL, NULL, 0, NULL);
     if (result == NULL) {
-        // No memory for the result, which is NumPy's to report.
         PyErr_Clear();
         free(memory);
         return NULL;
     }
-    uint64_t *out = PyArray_DATA((PyArrayObject *)result);
+    void *out = PyArray_DATA((PyArrayObject *)result);
     if (plan == HK_STABLE_ASCENDING || plan == HK_STABLE_LEAVE) {
-        memcpy(out, keys_at, (size_t)n * sizeof(uint64_t));
+        memcpy(out, keys_at, (size_t)n * elem);
         if (plan == HK_STABLE_LEAVE) {
-            // Nearly in order: NumPy's timsort sorts the copy, as NumPy's own
-            // np.sort would have after making the same copy.
             free(memory);
             if (PyArray_Sort((PyArrayObject *)result, 0, NPY_STABLESORT) < 0) {
                 PyErr_Clear();
@@ -544,20 +644,35 @@ PyObject *hk_try_sort_stable(PyArrayObject *x, hk_sort_keys keys) {
             return result;
         }
     } else if (plan == HK_STABLE_DESCENDING) {
-        // No two elements are equal, so the reversed order is the only sorted one.
-        for (npy_intp i = 0; i < n; i++) out[i] = keys_at[n - 1 - i];
+        if (elem == sizeof(uint32_t)) {
+            const uint32_t *src = keys_at;
+            uint32_t *dst = out;
+            for (npy_intp i = 0; i < n; i++) dst[i] = src[n - 1 - i];
+        } else {
+            const uint64_t *src = keys_at;
+            uint64_t *dst = out;
+            for (npy_intp i = 0; i < n; i++) dst[i] = src[n - 1 - i];
+        }
     } else {
         if (memory == NULL) {
-            memory = hk_stable_memory(n);
+            memory = hk_stable_memory(keys, n);
             if (memory == NULL) {
                 Py_DECREF(result);
                 return NULL;
             }
-            hk_stable_copy(memory, data, stride, n);
+            hk_stable_copy(keys, memory, data, stride, n);
         }
         HK_BEGIN_NOGIL(n)
         const int64_t *order = hk_stable_argsort(keys, memory, n);
-        for (npy_intp i = 0; i < n; i++) out[i] = memory[order[i]];
+        if (elem == sizeof(uint32_t)) {
+            const uint32_t *src = (const uint32_t *)memory;
+            uint32_t *dst = out;
+            for (npy_intp i = 0; i < n; i++) dst[i] = src[order[i]];
+        } else {
+            const uint64_t *src = memory;
+            uint64_t *dst = out;
+            for (npy_intp i = 0; i < n; i++) dst[i] = src[order[i]];
+        }
         HK_END_NOGIL
     }
     free(memory);
@@ -567,16 +682,17 @@ PyObject *hk_try_sort_stable(PyArrayObject *x, hk_sort_keys keys) {
 
 int hk_try_sort_stable_in_place(PyArrayObject *x, hk_sort_keys keys) {
     const npy_intp n = PyArray_SIZE(x);
-    if (n < HK_SORT_STABLE_MIN_N || !hk_stable_fits(n) || !sort_stable_writes(x)) return 0;
+    const size_t elem = hk_sort_elem_size(keys);
+    if (n < HK_SORT_STABLE_MIN_N || !hk_stable_fits(n) || !sort_stable_writes(x, elem)) return 0;
     char *data = PyArray_BYTES(x);
     const npy_intp stride = PyArray_STRIDES(x)[0];
-    const bool in_place = stride == (npy_intp)sizeof(uint64_t) && PyArray_ISALIGNED(x);
+    const bool in_place = stride == (npy_intp)elem && PyArray_ISALIGNED(x);
 
     uint64_t *memory = NULL;
     if (!in_place) {
-        memory = hk_stable_memory(n);
+        memory = hk_stable_memory(keys, n);
         if (memory == NULL) return 0;
-        hk_stable_copy(memory, data, stride, n);
+        hk_stable_copy(keys, memory, data, stride, n);
     }
     const hk_stable_plan plan = hk_stable_look(keys, in_place ? (const void *)data : (const void *)memory, n);
     if (plan == HK_STABLE_LEAVE) {
@@ -584,36 +700,49 @@ int hk_try_sort_stable_in_place(PyArrayObject *x, hk_sort_keys keys) {
         return 0;
     }
     if (plan == HK_STABLE_DESCENDING) {
-        // No two elements are equal: the elements in reverse.
         if (in_place) {
-            uint64_t *x64 = (uint64_t *)data;
-            for (npy_intp i = 0, j = n - 1; i < j; i++, j--) {
-                const uint64_t t = x64[i];
-                x64[i] = x64[j];
-                x64[j] = t;
+            if (elem == sizeof(uint32_t)) {
+                uint32_t *x32 = (uint32_t *)data;
+                for (npy_intp i = 0, j = n - 1; i < j; i++, j--) {
+                    const uint32_t t = x32[i];
+                    x32[i] = x32[j];
+                    x32[j] = t;
+                }
+            } else {
+                uint64_t *x64 = (uint64_t *)data;
+                for (npy_intp i = 0, j = n - 1; i < j; i++, j--) {
+                    const uint64_t t = x64[i];
+                    x64[i] = x64[j];
+                    x64[j] = t;
+                }
             }
         } else {
-            for (npy_intp i = 0; i < n; i++) memcpy(data + i * stride, &memory[n - 1 - i], sizeof(uint64_t));
+            const char *src = (const char *)memory;
+            for (npy_intp i = 0; i < n; i++) memcpy(data + i * stride, src + (size_t)(n - 1 - i) * elem, elem);
         }
     } else if (plan == HK_STABLE_SORT) {
         if (memory == NULL) {
-            memory = hk_stable_memory(n);
+            memory = hk_stable_memory(keys, n);
             if (memory == NULL) return 0;
-            hk_stable_copy(memory, data, stride, n);
+            hk_stable_copy(keys, memory, data, stride, n);
         }
         HK_BEGIN_NOGIL(n)
         const int64_t *order = hk_stable_argsort(keys, memory, n);
         if (in_place) {
-            uint64_t *x64 = (uint64_t *)data;
-            for (npy_intp i = 0; i < n; i++) x64[i] = memory[order[i]];
+            if (elem == sizeof(uint32_t)) {
+                const uint32_t *src = (const uint32_t *)memory;
+                uint32_t *x32 = (uint32_t *)data;
+                for (npy_intp i = 0; i < n; i++) x32[i] = src[order[i]];
+            } else {
+                uint64_t *x64 = (uint64_t *)data;
+                for (npy_intp i = 0; i < n; i++) x64[i] = memory[order[i]];
+            }
         } else {
-            // The elements are written in order, each at its own place, as
-            // NumPy copies its sorted buffer back.
-            for (npy_intp i = 0; i < n; i++) memcpy(data + i * stride, &memory[order[i]], sizeof(uint64_t));
+            const char *src = (const char *)memory;
+            for (npy_intp i = 0; i < n; i++) memcpy(data + i * stride, src + (size_t)order[i] * elem, elem);
         }
         HK_END_NOGIL
     }
-    // HK_STABLE_ASCENDING: the array is sorted already and stays as it is.
     free(memory);
     hk_take(sort_stable_kernel(keys));
     return 1;
@@ -623,17 +752,25 @@ int hk_try_sort_stable_in_place(PyArrayObject *x, hk_sort_keys keys) {
 
 bool hk_lexsort_key(hk_sort_keys keys, const void *v, npy_intp *tosort, npy_intp n) {
     if (n < LEXSORT_MIN_N || !hk_stable_fits(n)) return false;
-    uint64_t *memory = hk_stable_memory(n);
+    uint64_t *memory = hk_stable_memory(keys, n);
     if (memory == NULL) return false;
-    // The keys in the order of `tosort`. np.lexsort hands the first key's
-    // function 0, 1, 2, ...; the gather is then a copy, and the indices the
-    // kernel returns are the answer as they are.
-    const uint64_t *values = v;
+    const bool is_32 = hk_sort_keys_is_32(keys);
     bool identity = true;
-    for (npy_intp k = 0; k < n; k++) {
-        const npy_intp i = tosort[k];
-        identity &= i == k;
-        memory[k] = values[i];
+    if (is_32) {
+        const uint32_t *values = v;
+        uint32_t *dst = (uint32_t *)memory;
+        for (npy_intp k = 0; k < n; k++) {
+            const npy_intp i = tosort[k];
+            identity &= i == k;
+            dst[k] = values[i];
+        }
+    } else {
+        const uint64_t *values = v;
+        for (npy_intp k = 0; k < n; k++) {
+            const npy_intp i = tosort[k];
+            identity &= i == k;
+            memory[k] = values[i];
+        }
     }
     const hk_stable_plan plan = hk_stable_look(keys, memory, n);
     if (plan == HK_STABLE_LEAVE) {
@@ -641,7 +778,6 @@ bool hk_lexsort_key(hk_sort_keys keys, const void *v, npy_intp *tosort, npy_intp
         return false;
     }
     if (plan == HK_STABLE_DESCENDING) {
-        // No two keys are equal: `tosort` in reverse.
         for (npy_intp i = 0, j = n - 1; i < j; i++, j--) {
             const npy_intp t = tosort[i];
             tosort[i] = tosort[j];
@@ -652,14 +788,13 @@ bool hk_lexsort_key(hk_sort_keys keys, const void *v, npy_intp *tosort, npy_intp
         if (identity) {
             for (npy_intp k = 0; k < n; k++) tosort[k] = (npy_intp)order[k];
         } else {
-            // The gathered keys are not needed any more; their place holds
-            // the indices as they came.
-            npy_intp *before = (npy_intp *)memory;
+            // `order[n..2n)` is unused scratch after hk_stable_argsort returns,
+            // holding n npy_intp values for both 32-bit and 64-bit keys.
+            npy_intp *before = (npy_intp *)(order + n);
             memcpy(before, tosort, (size_t)n * sizeof(npy_intp));
             for (npy_intp k = 0; k < n; k++) tosort[k] = before[order[k]];
         }
     }
-    // HK_STABLE_ASCENDING: `tosort` is in order already and stays as it is.
     free(memory);
     return true;
 }

@@ -74,12 +74,17 @@ typedef enum {
     HK_HISTOGRAM_F64, HK_BINCOUNT_U8, HK_ISIN_I64,
     HK_SEARCHSORTED_F64, HK_SEARCHSORTED_RIGHT_F64, HK_INTERP_F64,
     HK_WHERE_F64, HK_CUMMAX_I64, HK_CUMFMAX_F64, HK_FMAX_REDUCE_F64, HK_ANY_ROWS_BOOL,
-    HK_BINCOUNT_I16, HK_BINCOUNT_I64, HK_UNIQUE_I64,
+    HK_BINCOUNT_I16, HK_BINCOUNT_I64,
+    HK_BINCOUNT_WEIGHTS_I64, HK_BINCOUNT_WEIGHTS_I32, HK_BINCOUNT_WEIGHTS_I16, HK_BINCOUNT_WEIGHTS_U8,
+    HK_UNIQUE_I64, HK_UNIQUE_I32,
     HK_ARGSORT_F64, HK_ARGSORT_I64, HK_ARGSORT_U64,
+    HK_ARGSORT_F32, HK_ARGSORT_I32, HK_ARGSORT_U32,
     // The argsort kernels again, counted apart for the other calls they
     // serve: np.sort(x, kind='stable') and each key of np.lexsort (sort_stable.c).
     HK_SORT_STABLE_F64, HK_SORT_STABLE_I64, HK_SORT_STABLE_U64,
+    HK_SORT_STABLE_F32, HK_SORT_STABLE_I32, HK_SORT_STABLE_U32,
     HK_LEXSORT_F64, HK_LEXSORT_I64, HK_LEXSORT_U64,
+    HK_LEXSORT_F32, HK_LEXSORT_I32, HK_LEXSORT_U32,
     HK_SEARCHSORTED_I64, HK_SEARCHSORTED_RIGHT_I64, HK_ANY_COLS_BOOL, HK_SUM_F32,
     HK_NONZERO_2D_BOOL, HK_SUM_F64, HK_ISIN_I32, HK_COMPRESS_U8, HK_COMPRESS_I16, HK_WHERE_F32,
     HK_SEARCHSORTED_F32, HK_SEARCHSORTED_RIGHT_F32,
@@ -87,6 +92,8 @@ typedef enum {
     HK_CUMMAX_F64,
     HK_NANMEAN_F64, HK_NANVAR_F64,
     HK_UNIQUE_COUNTS_I64, HK_UNIQUE_INVERSE_I64,
+    HK_UNIQUE_COUNTS_I32, HK_UNIQUE_INVERSE_I32,
+    HK_UNIQUE_RADIX_I64, HK_UNIQUE_RADIX_I32,
     // np.arctan2 on float64: exact on ARM64, clean-room <= 1 ULP on both
     // architectures under install(inexact=True) (hook_loop.c).
     HK_ATAN2_F64, HK_ATAN2_INEXACT_F64,
@@ -112,7 +119,8 @@ typedef enum {
     HK_NANMEAN_ROWS_F64, HK_NANSTD_ROWS_F64, HK_NANMIN_ROWS_F64, HK_NANMAX_ROWS_F64,
     HK_NANMEAN_ALL_F64, HK_NANSTD_ALL_F64, HK_NANMIN_ALL_F64, HK_NANMAX_ALL_F64,
     // Built into the binding.
-    HK_CLIP_I64, HK_ROUND_F64, HK_MEDIAN_F64, HK_QUANTILE_F64, HK_PERCENTILE_F64, HK_NANMEDIAN_F64,
+    HK_CLIP_I64, HK_ROUND_F64, HK_MEDIAN_F64, HK_MEDIAN_F32, HK_QUANTILE_F64, HK_QUANTILE_F32,
+    HK_PERCENTILE_F64, HK_PERCENTILE_F32, HK_NANMEDIAN_F64,
     HK_CUMSUM_ROWS_F64, HK_CUMPROD_ROWS_F64, HK_CUMMAX_ROWS_F64, HK_CUMFMAX_ROWS_F64,
     HK_ARGMAX_ROWS_F32, HK_ARGMAX_ROWS_F64, HK_ARGMIN_ROWS_F32, HK_ARGMIN_ROWS_F64,
     HK_SORT_ROWS_F64, HK_SORT_ROWS_I64, HK_ARGSORT_ROWS_F64, HK_ARGSORT_ROWS_I64,
@@ -153,6 +161,7 @@ typedef enum {
     // apart from the stable kinds: an array with no two equal elements has one
     // sorted order, which the stable sort is (sort_stable.c).
     HK_ARGSORT_DEFAULT_F64, HK_ARGSORT_DEFAULT_I64, HK_ARGSORT_DEFAULT_U64,
+    HK_ARGSORT_DEFAULT_F32, HK_ARGSORT_DEFAULT_I32, HK_ARGSORT_DEFAULT_U32,
     // The int64 argsort kernel serving np.argsort of datetime64 and
     // timedelta64, of the stable kinds and of the default kind, on keys whose
     // order puts NaT last (HK_KEYS_TIME).
@@ -785,7 +794,21 @@ PyObject *hk_try_argsort_rows(PyObject *array, NPY_SORTKIND kind);
 // turns NaT into the int64 maximum and keeps the order of every other value;
 // the kernel is given NaT one above the largest time's key instead
 // (hk_stable_argsort; docs/sort-design.md, "Times").
-typedef enum { HK_KEYS_F64, HK_KEYS_I64, HK_KEYS_U64, HK_KEYS_TIME, HK_KEYS_NONE } hk_sort_keys;
+typedef enum {
+    HK_KEYS_F64, HK_KEYS_I64, HK_KEYS_U64,
+    HK_KEYS_F32, HK_KEYS_I32, HK_KEYS_U32,
+    HK_KEYS_TIME, HK_KEYS_NONE
+} hk_sort_keys;
+
+// True when `keys` is one of the 32-bit element types (float32, int32, uint32).
+static inline bool hk_sort_keys_is_32(hk_sort_keys keys) {
+    return keys == HK_KEYS_F32 || keys == HK_KEYS_I32 || keys == HK_KEYS_U32;
+}
+
+// Element size in bytes for `keys`.
+static inline size_t hk_sort_elem_size(hk_sort_keys keys) {
+    return hk_sort_keys_is_32(keys) ? sizeof(uint32_t) : sizeof(uint64_t);
+}
 
 // Which kernel sorts elements of NumPy type `type_num`, or HK_KEYS_NONE.
 // Datetimes are HK_KEYS_NONE: only the argsort takes them.
@@ -841,15 +864,15 @@ hk_stable_plan hk_stable_look_spread(hk_sort_keys keys, const void *data, npy_in
 // True when the kernels are defined for `n` elements (below 2^26).
 bool hk_stable_fits(npy_intp n);
 
-// The memory of one stable sort of `n` keys: four words per element, the
-// keys in the first n and the kernel's output after them. NULL when it cannot
-// be had. Freed with free().
-uint64_t *hk_stable_memory(npy_intp n);
+// The memory of one stable sort of `n` keys: a copy of the keys followed by
+// the kernel's scratch output (3n words for 64-bit, 2n for 32-bit). NULL when
+// it cannot be had. Freed with free().
+uint64_t *hk_stable_memory(hk_sort_keys keys, npy_intp n);
 
-// Copy the `n` elements of a one-dimensional array of 8-byte elements, which
+// Copy the `n` elements of a one-dimensional array of `keys` elements, which
 // lie `stride` bytes apart from `data`, to `copy`. An element may sit at an
-// address that is not a multiple of 8, so each is moved as bytes.
-void hk_stable_copy(uint64_t *copy, const char *data, npy_intp stride, npy_intp n);
+// unaligned address, so each is moved as bytes.
+void hk_stable_copy(hk_sort_keys keys, uint64_t *copy, const char *data, npy_intp stride, npy_intp n);
 
 // Run the argsort kernel on the `n` keys at the start of `memory`, from
 // hk_stable_memory. Returns where the indices that sort them stably are, in
