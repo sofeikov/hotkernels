@@ -18,8 +18,9 @@ concurrency:
 
 jobs:
   # Which jobs the change needs, from the paths it touches: none for a change
-  # to documentation alone, and numpy-range on a pull request only when it
-  # touches what that job checks. The rules are in .github/scripts/ci-scope.sh.
+  # to documentation alone; package, lazy, numpy-range, and per-architecture
+  # `judge check` jobs on a pull request only when the change touches what each
+  # checks. The rules are in .github/scripts/ci-scope.sh.
   scope:
     runs-on: ubuntu-latest
     permissions:
@@ -27,6 +28,8 @@ jobs:
       pull-requests: read
     outputs:
       tests: ${{ steps.scope.outputs.tests }}
+      package_tests: ${{ steps.scope.outputs.package_tests }}
+      lazy_tests: ${{ steps.scope.outputs.lazy_tests }}
       numpy_range: ${{ steps.scope.outputs.numpy_range }}
       judge_kernels: ${{ steps.scope.outputs.judge_kernels }}
     steps:
@@ -101,7 +104,9 @@ jobs:
       # alone: that the operands of np.maximum and of np.minimum may change
       # places. Builds the fused kernels and the layer's C core. See
       # docs/lazy-laws-design.md.
-      - run: uv run --group dev pytest -n "$DELIVERY_JOBS" tests/test_lazy_laws.py
+      - name: lazy fusion laws
+        if: github.event_name != 'pull_request' || needs.scope.outputs.lazy_tests == 'true'
+        run: uv run --group dev pytest -n "$DELIVERY_JOBS" tests/test_lazy_laws.py
       # Kernels whose reference C differs by architecture (interp_f64 against
       # NumPy's ARM64 FMA build; nanstd_*_f64 against bottleneck's ARM64 build).
       # Kept in `judge` rather than fanned out across extra macOS jobs so the
@@ -121,7 +126,7 @@ jobs:
   # docs/lazy-pep523-replay-design.md.
   replay:
     needs: [runner, scope]
-    if: needs.scope.outputs.tests == 'true'
+    if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.lazy_tests == 'true')
     runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
     strategy:
       fail-fast: false
@@ -138,7 +143,7 @@ jobs:
   # NumPy in uv.lock. Runs alongside `judge` and `numpy-range`.
   delivery:
     needs: [runner, scope]
-    if: needs.scope.outputs.tests == 'true'
+    if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.package_tests == 'true')
     runs-on: ${{ needs.runner.outputs.runner }} # Apple Silicon either way
     env:
       # Worker processes of `delivery check`. Six runners share the
@@ -216,7 +221,7 @@ jobs:
   # supported CPython version.
   replay-linux:
     needs: scope
-    if: needs.scope.outputs.tests == 'true'
+    if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.lazy_tests == 'true')
     runs-on: ubuntu-latest # x86-64, with clang installed
     strategy:
       fail-fast: false
@@ -262,7 +267,7 @@ jobs:
   # would do nothing and the delivery check would say so.
   delivery-linux:
     needs: scope
-    if: needs.scope.outputs.tests == 'true'
+    if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.package_tests == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -274,7 +279,7 @@ jobs:
   # NumPy's own test suite on Linux x86-64, with and without hotkernels.
   numpy-tests-linux:
     needs: scope
-    if: needs.scope.outputs.tests == 'true'
+    if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.package_tests == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -291,7 +296,7 @@ jobs:
   # commit, and shards across three runners to stay off the critical path.
   binding-guard-pages:
     needs: scope
-    if: needs.scope.outputs.tests == 'true'
+    if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.package_tests == 'true')
     runs-on: ubuntu-latest # x86-64
     strategy:
       fail-fast: false
@@ -311,7 +316,7 @@ jobs:
   # the sanitizer's report. Sharded across two runners in `--memory-only` mode.
   binding-sanitize:
     needs: scope
-    if: needs.scope.outputs.tests == 'true'
+    if: needs.scope.outputs.tests == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.package_tests == 'true')
     runs-on: ubuntu-latest # x86-64, with GCC and its sanitizer runtimes
     strategy:
       fail-fast: false
