@@ -241,7 +241,35 @@ Measured from Python across representative sizes:
 ### What changed in the building: four-step blocking and pruned batch paths
 
 1. **Bailey four-step blocking did not beat straight Stockham.** Benchmarking `fft_cols_inexact_c128` + blocked transpose + row FFTs against straight `fft_inexact_c128` in C showed the best single-transpose variant running at **0.92x** ($N = 262{,}144$: 1.965 vs 1.806 ms) and **0.52x** ($N = 1{,}048{,}576$: 17.59 vs 9.12 ms) on Apple M1 Pro (where the 12 MB SLC holds streaming passes cleanly), and **0.77x** ($N = 262{,}144$: 2.069 vs 1.585 ms) / **1.07x** ($N = 1{,}048{,}576$: 10.54 vs 11.28 ms) on Intel i5-14600KF while requiring an extra 16 MB twiddle table. Four-step blocking was therefore omitted.
-2. **Pruned multi-slice `c128` `axis=-1` and `axis=0` `rfft`.** Measuring all proposed Phase 2 batch paths on both architectures showed multi-slice `c128` `axis=-1` tying or trailing NumPy (`0.96x–0.99x` on `(64, 256)`/`(64, 1024)` on M1 Pro; `0.97x–1.00x` on `(8, 16384)`/`(64, 4096)` on i5-14600KF) and `axis=0` `rfft` losing `0.62x–0.98x` across `(256, 16)..(4096, 64)` on M1 Pro because `pocketfft` works directly in real space without pack/unpack copies. Both were left to NumPy; conversely, multi-slice `axis=-1` `c64`/`f32` wins `2.24x–12.43x` on both machines and non-last-axis `fft_cols_inexact_c128` (`fft`/`ifft`) wins `1.10x–7.31x`, so both ship.
+2. **Pruned multi-slice `c128` `axis=-1` and initial Phase 2 `axis=0` `rfft`.** Measuring Phase 2 batch paths on both architectures showed multi-slice `c128` `axis=-1` tying or trailing NumPy (`0.96x–0.99x` on `(64, 256)`/`(64, 1024)` on M1 Pro; `0.97x–1.00x` on `(8, 16384)`/`(64, 4096)` on i5-14600KF). Multi-slice `c128` `axis=-1` remains on NumPy. Phase 3 revisits non-last-axis `rfft`/`irfft` with pair-of-columns packing for even column counts and even/odd row packing for odd column counts (see below), beating NumPy on both architectures.
+
+## Phase 3 results (native ARM64 and x86-64)
+
+Measured from Python with `hotkernels.install(inexact=True)` against plain NumPy 2.5.5 on Apple M1 Pro (ARM64, macOS) and Intel Core i5-14600KF (x86-64, Linux). All eight FFT operations pass `uv run delivery check` on both architectures (`fft`: 189, `ifft`: 189, `rfft`: 160, `irfft`: 171, `fft2`: 45, `ifft2`: 45, `rfft2`: 41, `irfft2`: 41; 0 failures).
+
+| Category & call | Size / shape | M1 Pro (ARM64) | i5-14600KF (x86-64)* |
+|---|---|---:|---:|
+| `np.fft.rfft(m, axis=0)` (`f64`, even cols) | `(256,8)` / `(1024,8)` / `(4096,8)` / `(16384,8)` / `(65536,8)` | 1.84x / 1.23x / 1.09x / 1.31x / 1.19x | 2.59x / 1.81x / 1.69x / 1.60x / 1.40x |
+| `np.fft.rfft(m, axis=0)` (`f64`, odd cols) | `(1024,5)` / `(4096,7)` / `(16384,5)` | 1.17x / 1.10x / 1.19x | 1.39x / 1.16x / 1.22x |
+| `np.fft.irfft(m, axis=0)` (`c128`, even cols) | `(129,8)` / `(513,8)` / `(2049,8)` / `(8193,8)` / `(32769,8)` | 2.13x / 1.31x / 1.21x / 1.40x / 1.43x | 2.58x / 1.65x / 1.64x / 1.54x / 1.35x |
+| `np.fft.irfft(m, axis=0)` (`c128`, odd cols) | `(513,5)` / `(2049,7)` / `(8193,5)` | 1.30x / 1.20x / 1.35x | 1.78x / 1.28x / 1.30x |
+| `np.fft.fft2(m)` (`c128`, pow2) | `(64,64)` / `(256,256)` / `(512,512)` / `(1024,1024)` / `(2048,2048)` ortho | 1.69x / 1.51x / 1.50x / 1.04x / 1.07x | 3.03x / 1.55x / 1.48x / 2.11x / 2.01x |
+| `np.fft.ifft2(m)` (`c128`, pow2) | `(256,256)` / `(1024,1024)` | 1.50x / 1.15x | 1.87x / 2.39x |
+| `np.fft.fft2(m)` (`c128`, smooth 2-3-5) | `(240,240)` / `(480,640)` | NumPy (gated) | 1.52x / 1.43x |
+| `np.fft.fft2(m)` (`c64`, pow2) | `(256,256)` / `(1024,1024)` | 2.25x / 2.18x | 3.74x / 6.74x |
+| `np.fft.rfft2(m)` (`f64`, pow2) | `(64,64)` / `(256,256)` / `(512,512)` / `(1024,1024)` / `(2048,2048)` | 2.11x / 0.87x / 0.94x / 0.98x / 0.85x | 3.39x / 1.79x / 1.60x / 1.37x / 1.45x |
+| `np.fft.rfft2(m)` (`f32`, pow2) | `(256,256)` / `(1024,1024)` | 1.53x / 1.86x | 3.24x / 3.49x |
+| `np.fft.irfft2(m)` (`c128`, pow2) | `(256,129)` / `(1024,513)` / `(2048,1025)` | 1.06x / 1.15x / 1.14x | 1.58x / 1.26x / 1.37x |
+| `np.fft.irfft2(m)` (`c64`, pow2) | `(1024,513)` | 1.19x | 1.56x |
+| `prysm_zernike` (large, `np.fft` backend) | 1024×1024 pupil (2048×2048 `fft2`) | 305.07 → 253.24 ms (**1.20x**) | 619.16 → 455.75 ms (**1.36x**) |
+
+*Measured with `judge check` also active on the x86-64 host; unloaded ratios on `(1024,1024)` `fft2`/`c64` reached 2.47x / 8.32x. Note that `prysm_zernike` also benefits from the other `inexact=True` math kernels (`sin`, `cos`, `r**m`).
+
+### What changed in the building (Phase 3)
+
+1. **Staging-block transpose, padded tile strides, and branchless `irfft_pack`.** Rewriting all 2D transpose/gather/scatter helpers with L1-resident staging blocks (8×8 `complex128`, 16×16 `complex64`), padding `row_ld`, `tmp_ld`, and `col_ld` by 64 bytes (`+4` `c128` / `+8` `c64`), and removing the per-iteration early return from `irfft_pack_f64`/`f32` turned `irfft2 c64 (1024,513)` on x86-64 from `0.74x` (2.70 ms) to `1.56x–1.66x` (1.22–1.80 ms) and sped up `irfft2 c128 (1024,513)` from `1.11x` to `1.26x–1.37x`.
+2. **ARM64 zero-transpose 2D and x86-64-only smooth 2D.** On Apple M1 Pro, the extra transpose pass over large `complex128` matrices hurt `fft2`/`ifft2`/`irfft2` relative to zero-transpose `fft_cols_inexact_c128`, and non-power-of-two smooth 2-3-5 2D shapes ran at `0.65x–0.76x` against `pocketfft` (versus `1.29x–1.52x` on x86-64). ARM64 therefore sets `HK_FFT2_TRANSPOSE_MIN_ROWS` above `HK_FFT_COLS_MAX_ROWS` to stay on `fft_cols_inexact_c128` for power-of-two 2D transforms and leaves non-power-of-two smooth 2D shapes to NumPy.
+3. **`rfft2` on `float64` on ARM64.** At `(64,64)`, zero-transpose `rfft2` runs `2.11x` faster than NumPy on M1 Pro; from `(256,256)` to `(2048,2048)` it trails slightly (`0.85x–0.98x`) because `pocketfft` transforms columns in real space. It remains enabled for uniform `float64` `rfft2` coverage and wins `1.37x–3.39x` on x86-64.
 
 ## References
 
