@@ -197,6 +197,16 @@ def _matches(got: np.ndarray, expected: np.ndarray, ulp: int | None,
         return np.ascontiguousarray(got).view(unsigned) == np.ascontiguousarray(expected).view(unsigned)
     special = ~np.isfinite(expected) | ~np.isfinite(got)
     identical = (got == expected) | (np.isnan(got) & np.isnan(expected))
+    if scale is None:
+        # In IEEE-754 bit order, ±inf is 1 ULP past ±DBL_MAX / ±FLT_MAX.
+        one_inf = (np.isinf(got) & np.isfinite(expected)) | (np.isinf(expected) & np.isfinite(got))
+        if np.any(one_inf):
+            unsigned = f"u{got.dtype.itemsize}"
+            mag_mask = np.uint64((1 << (8 * got.dtype.itemsize - 1)) - 1)
+            g_mag = (np.ascontiguousarray(got).view(unsigned).astype(np.uint64) & mag_mask).astype(np.int64)
+            e_mag = (np.ascontiguousarray(expected).view(unsigned).astype(np.uint64) & mag_mask).astype(np.int64)
+            overflow_close = one_inf & (np.signbit(got) == np.signbit(expected)) & (np.abs(g_mag - e_mag) <= ulp)
+            identical = identical | overflow_close
     with np.errstate(invalid="ignore", over="ignore"):
         if scale is None:
             magnitude = np.maximum(np.abs(got), np.abs(expected))

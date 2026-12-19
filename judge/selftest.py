@@ -42,7 +42,7 @@ from .spec import (DEFAULT_SCALARS, EDGES_CLASS, FLOAT_DTYPES, NAN_NEGATIVE, NAN
                    TOLERANCE_REL_L2, TOLERANCE_ULP, USED_RETURN, Declines, In, InOut, Kernel, Out, Scalar, ScalarSet,
                    Scratch, Size, Times, drawn_class, element_count, load_spec, np_dtype, parse_drawn_set)
 from .stack import parse_disassembly, parse_listing, stack_issues
-from .worker import CALLING_CONVENTION, MEMORY_SAFETY, WRONG_RESULT, _matches_rel_l2
+from .worker import CALLING_CONVENTION, MEMORY_SAFETY, WRONG_RESULT, _matches, _matches_rel_l2
 
 log = logging.getLogger(__name__)
 
@@ -1809,6 +1809,18 @@ def _complex_fft_outcomes() -> list[Outcome]:
     outcomes.append(Outcome("relative L2 tolerance check", rel_ok,
                             "handles near-zero bins, huge/subnormal scaling, zeros, and non-finite"
                             if rel_ok else "mismatch in _matches_rel_l2"))
+
+    # IEEE-754 overflow-boundary adjacency: ±DBL_MAX is 1 ULP from ±inf.
+    dmax = np.finfo(np.float64).max
+    ovf_got = np.array([dmax, np.nextafter(dmax, 0.0), -dmax, dmax], dtype=np.float64)
+    ovf_exp = np.array([np.inf, np.inf, np.inf, np.inf], dtype=np.float64)
+    ovf_tol = _matches(ovf_got, ovf_exp, 1)
+    ovf_exact = _matches(ovf_got, ovf_exp, None)
+    ovf_ok = (bool(ovf_tol[0]) and not bool(ovf_tol[1]) and not bool(ovf_tol[2])
+              and not bool(ovf_exact.any()))
+    outcomes.append(Outcome("overflow-boundary ULP adjacency", ovf_ok,
+                            "accepts same-sign max/inf at ulp=1 and rejects farther, opposite-sign, and exact mode"
+                            if ovf_ok else f"unexpected mask tol={ovf_tol.tolist()} exact={ovf_exact.tolist()}"))
 
     # Complex64 (c64), Times(str) for 2D column layouts, callable Scratch capacity, extra_sizes, bench_sizes.
     c64_spec = Kernel(
