@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import enum
 import operator
+import os
 import sys
 import time
 import weakref
@@ -1755,6 +1756,14 @@ POOL = sys.platform != "darwin"
 # 512 MiB covers `veros_eos`, `hdiff`, `veros_isoneutral`, `veros_tke`, `salib_sobol`, `astropy_models`, and
 # `black_scholes` at their large sizes while bounding resident pooled memory.
 POOL_CAP_BYTES = 512 * 1024 * 1024
+# Environment variable controlling the default thread count for multi-core fused execution.
+THREADS_ENV = "HOTKERNELS_THREADS"
+# Default thread count when neither `enable(threads=...)` nor `HOTKERNELS_THREADS` is set.
+DEFAULT_THREADS = 1
+# Maximum thread count chosen when `threads=0` or `HOTKERNELS_THREADS=auto`.
+AUTO_MAX_THREADS = 4
+# Environment variables that indicate an external BLAS or OpenMP thread limit to avoid oversubscription.
+_EXTERNAL_THREAD_ENVS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
 # Lines of the program remembered at most as ones whose kernel raised an exception NumPy reports.
 FLAGGED_LIMIT = 4096
 # The floating-point exceptions `_fused` reports, by the name `np.errstate` has for each. Filled by `enable`.
@@ -2347,7 +2356,7 @@ class _Group:
             if self.result != Result.STORE:
                 if self.non_temporal:
                     return Overwrite.THROUGH
-                if (self.watched & self.can_raise) and not GUARD_WHOLE:
+                if (self.watched & self.can_raise) and (not GUARD_WHOLE or _parallel_eligible(self.shape)):
                     return Overwrite.THROUGH
         return Overwrite.INTO_ARRAY
 
@@ -2370,7 +2379,7 @@ class _Group:
         """
         if self.non_temporal or (self.hard & self.can_raise):
             return None
-        if (self.watched & self.can_raise) and not GUARD_WHOLE:
+        if (self.watched & self.can_raise) and (not GUARD_WHOLE or _parallel_eligible(shape)):
             return None
         # Determine the target strides NumPy/out_of_order would give without keeping a ref to any candidate's array.
         target_strides: tuple[int, ...] | None = None
@@ -4449,8 +4458,100 @@ def _install_package(inexact: bool = False) -> None:
     _installed_here = hotkernels.report().installed
 
 
+def _auto_threads() -> int:
+    """Choose a bounded default worker count that avoids oversubscribing beside BLAS/OpenMP.
+
+    Returns:
+        Thread count between 1 and `AUTO_MAX_THREADS`.
+    """
+    available = os.cpu_count() or 1
+    chosen = min(available, AUTO_MAX_THREADS)
+    for name in _EXTERNAL_THREAD_ENVS:
+        raw = os.environ.get(name, "").strip()
+        if raw.isdigit() and int(raw) >= 1:
+            chosen = min(chosen, int(raw))
+    return max(1, chosen)
+
+
+def _resolve_threads(threads: int | None) -> int:
+    """Resolve an explicit thread count or `HOTKERNELS_THREADS` environment setting.
+
+    Args:
+        threads: Explicit thread count (`>= 1`), `0` for automatic selection,
+            or `None` to consult `HOTKERNELS_THREADS` and fall back to
+            `DEFAULT_THREADS`.
+
+    Returns:
+        Positive thread count to pass to `_fused.set_threads`.
+
+    Raises:
+        ValueError: When `threads` is negative or `HOTKERNELS_THREADS` is invalid.
+    """
+    if threads is not None:
+        if threads < 0:
+            raise ValueError(f"threads must be >= 0, got {threads}")
+        return _auto_threads() if threads == 0 else int(threads)
+    raw = os.environ.get(THREADS_ENV, "").strip().lower()
+    if not raw:
+        return DEFAULT_THREADS
+    if raw == "auto":
+        return _auto_threads()
+    value = int(raw)
+    if value < 0:
+        raise ValueError(f"{THREADS_ENV} must be >= 0, got {value}")
+    return _auto_threads() if value == 0 else value
+
+
+def _parallel_eligible(shape: tuple[int, ...]) -> bool:
+    """Return whether a group of `shape` would run in parallel when unguarded.
+
+    Args:
+        shape: Shape of the group's output array.
+
+    Returns:
+        True when `_fused` has more than one thread configured and the
+        element count meets `_fused.get_parallel_threshold()`.
+    """
+    if _fused is None or _fused.get_threads() <= 1:
+        return False
+    elements = 1
+    for length in shape:
+        elements *= length
+    return elements >= _fused.get_parallel_threshold()
+
+
+def set_threads(threads: int) -> int:
+    """Configure the worker thread count for data-parallel fused execution.
+
+    Args:
+        threads: Positive thread count, or `0` to pick automatically while
+            respecting `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, and
+            `MKL_NUM_THREADS`.
+
+    Returns:
+        The active thread count reported by `_fused`, or `1` when `_fused` is
+        not loaded.
+    """
+    resolved = _resolve_threads(threads)
+    if _fused is None or not hasattr(_fused, "set_threads"):
+        return DEFAULT_THREADS
+    return int(_fused.set_threads(resolved))
+
+
+def get_threads() -> int:
+    """Return the active worker thread count for data-parallel fused execution.
+
+    Returns:
+        The thread count configured in `_fused`, or `1` when `_fused` is not
+        loaded.
+    """
+    if _fused is None or not hasattr(_fused, "get_threads"):
+        return DEFAULT_THREADS
+    return int(_fused.get_threads())
+
+
 def enable(install: bool = True, inexact: bool = False, pool: bool | None = None,
-           pool_bytes: int | None = None) -> bool:
+           pool_bytes: int | None = None, threads: int | None = None) -> bool:
     """Have computations planned for fusion from now on, with the package's own kernels installed as well.
 
     Args:
@@ -4464,6 +4565,10 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
             array allocations (>= 256 KiB). None uses `POOL`.
         pool_bytes: Maximum bytes the buffer pool may retain. None uses
             `POOL_CAP_BYTES`; 0 disables the pool.
+        threads: Worker thread count for data-parallel fused execution at
+            gather time (`1` = single-threaded, `0` = auto bounded by
+            `AUTO_MAX_THREADS` and BLAS/OpenMP env vars). None consults
+            `HOTKERNELS_THREADS` and otherwise defaults to `DEFAULT_THREADS`.
 
     Returns:
         True when the fused kernels are built and in use. False when the
@@ -4505,6 +4610,8 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
         _fused.pool_enable(cap)
     else:
         _fused.pool_disable(False)
+    if hasattr(_fused, "set_threads"):
+        _fused.set_threads(_resolve_threads(threads))
     if install and not _installed_here:
         _install_package(inexact=inexact)
     return True
@@ -4525,6 +4632,8 @@ def disable(keep_pool: bool = False) -> None:
     global _installed_here
     if _fused is not None:
         _fused.pool_disable(keep_pool)
+        if hasattr(_fused, "set_threads"):
+            _fused.set_threads(DEFAULT_THREADS)
     evaluate.planner = None
     array.assign_rows = None
     array.at_once_below(0)

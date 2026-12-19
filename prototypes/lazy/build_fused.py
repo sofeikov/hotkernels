@@ -53,6 +53,8 @@ LOCK_FILE = ".build.lock"
 TEMPLATES = LAYER / "templates"
 # Flags for the module: optimised, position-independent, a shared library, with the warnings on.
 FLAGS = ("-O2", "-fPIC", "-shared", "-Wall")
+# On POSIX platforms link pthread for the optional multi-core worker pool in `_fused.c`.
+POSIX_FLAGS = ("-pthread",)
 # On macOS an extension leaves Python's own symbols to be found when it is loaded.
 MACOS_FLAGS = ("-undefined", "dynamic_lookup")
 # The headers a `naive.c` counts on, which the judge supplies with the prototype it generates.
@@ -200,7 +202,8 @@ def build(force: bool = False) -> Path:
             flags = [] if kernel.source.suffix == ".s" else [*C_FLAGS, *(part for header in NAIVE_HEADERS for part in ("-include", header))]
             subprocess.run([CC, "-c", *flags, str(kernel.source), "-o", str(compiled)], check=True, capture_output=True, text=True)
             objects.append(str(compiled))
-        flags = [*FLAGS, *(MACOS_FLAGS if platform.system() == "Darwin" else ())]
+        flags = [*FLAGS, *(POSIX_FLAGS if platform.system() != "Windows" else ()),
+                 *(MACOS_FLAGS if platform.system() == "Darwin" else ())]
         includes = [f"-I{sysconfig.get_paths()['include']}", f"-I{numpy.get_include()}", f"-I{BUILD}"]
         # Link to a per-process path and rename atomically so parallel readers
         # cannot observe a half-written shared library.

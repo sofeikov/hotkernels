@@ -65,6 +65,7 @@ import gc
 import importlib
 import json
 import logging
+import os
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -202,7 +203,7 @@ def _finish(result: Any) -> list:
 
 
 def _run(program: corpus.Program, inputs: tuple, way: str, keep_pool: bool = False,
-         lazy_np: Any = None, use_replay: bool = False) -> list:
+         lazy_np: Any = None, use_replay: bool = False, threads: int | None = None) -> list:
     """Run a program one way, to its values.
 
     Args:
@@ -215,6 +216,7 @@ def _run(program: corpus.Program, inputs: tuple, way: str, keep_pool: bool = Fal
         lazy_np: Optional `LazyNumPy` stand-in to reuse across runs, preserving
             object identity for PEP 523 replay module guards.
         use_replay: Whether to enable PEP 523 tape replay during a FUSED run.
+        threads: Optional worker thread count forwarded to `fuse.enable`.
 
     Returns:
         Its results as `ndarray`s and numbers.
@@ -223,7 +225,7 @@ def _run(program: corpus.Program, inputs: tuple, way: str, keep_pool: bool = Fal
         return _finish(program.run(numpy, inputs))
     stand_in = get_lazy() if lazy_np is None else lazy_np
     if way == FUSED:
-        fuse.enable(install=False)  # `measure` sees to what is installed for each way.
+        fuse.enable(install=False, threads=threads)  # `measure` sees to what is installed for each way.
         if use_replay:
             replay.enable()
     try:
@@ -625,6 +627,7 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
          inexact: bool = typer.Option(False, help="Install hotkernels with inexact=True for the installed, lazy and fused ways."),
          replay_enabled: bool = typer.Option(True, "--replay/--no-replay",
                                              help="Also enable PEP 523 tape replay during the fused run when supported on this Python build."),
+         threads: Optional[int] = typer.Option(None, help="Worker thread count for fused execution (0 = auto, None = HOTKERNELS_THREADS or 1)."),
          alternate: bool = typer.Option(True, "--alternate/--one-after-another",
                                         help="Time the ways in turn, round after round, so that each meets the "
                                              "process in the same state; or every run of one way before the next."),
@@ -646,6 +649,7 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
         plain: Whether to time the lazy and the fused run with nothing installed as well.
         inexact: Whether to pass `inexact=True` to `hotkernels.enabled()` for the installed, lazy and fused ways.
         replay_enabled: Whether to enable PEP 523 tape replay during the fused run when supported.
+        threads: Optional worker thread count for fused execution.
         alternate: Whether the ways are timed in turn and not one after another.
         memory: Which allocator state(s) to time (`both`, `default`, or `kept`).
         history: Directory to write a history file under, or None.
@@ -686,15 +690,25 @@ def main(size: str = typer.Option(corpus.LARGE, help="The size the programs are 
     primary_state = states[0]
     measured: list[Row | None] = []
     kept_measured: list[Row | None] | None = None
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        if primary_state == mem.MemoryState.KEPT:
-            mem.keep_memory()
-        measured = _measure_all(chosen, size, runs, enabled, plain, alternate, history is not None, use_replay=use_replay)
-        if len(states) > 1 and states[1] == mem.MemoryState.KEPT:
-            mem.keep_memory()
-            kept_measured = _measure_all(chosen, size, runs, enabled, plain, alternate, history is not None,
-                                         use_replay=use_replay)
+    previous_threads = os.environ.get(fuse.THREADS_ENV)
+    if threads is not None:
+        os.environ[fuse.THREADS_ENV] = str(threads)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if primary_state == mem.MemoryState.KEPT:
+                mem.keep_memory()
+            measured = _measure_all(chosen, size, runs, enabled, plain, alternate, history is not None, use_replay=use_replay)
+            if len(states) > 1 and states[1] == mem.MemoryState.KEPT:
+                mem.keep_memory()
+                kept_measured = _measure_all(chosen, size, runs, enabled, plain, alternate, history is not None,
+                                             use_replay=use_replay)
+    finally:
+        if threads is not None:
+            if previous_threads is None:
+                os.environ.pop(fuse.THREADS_ENV, None)
+            else:
+                os.environ[fuse.THREADS_ENV] = previous_threads
     primary_rows = [row for row in measured if row]
     kept_rows = [row for row in kept_measured if row] if kept_measured is not None else None
     log.info("%s", render(primary_rows, size, runs, alternate, kept_rows=kept_rows, memory_state=primary_state,

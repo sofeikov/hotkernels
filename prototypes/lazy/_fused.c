@@ -47,6 +47,7 @@
 #endif
 #if !defined(_WIN32)
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
@@ -289,6 +290,442 @@ program_result(const fault_info *fault, int dimensions, const int *order)
         PyTuple_SET_ITEM(idx, axis, p);
     }
     return Py_BuildValue("(iNN)", fault->raised, ord, idx);
+}
+
+/* Persistent spin-then-park worker thread pool for data-parallel fused execution.
+ *
+ * Workers never touch Python objects or `PyMem_*`: each slot owns plain `malloc`-backed,
+ * 64-byte-aligned scratch memory and a `resolved_step` buffer. Callers release the GIL
+ * before acquiring `dispatch_lock` so lock order is always GIL-free -> `dispatch_lock` -> `work_lock`.
+ * When `configured_threads <= 1`, callers stay on the single-threaded path with zero overhead. */
+#define POOL_MAX_THREADS 32
+#define POOL_SPIN_ITERS 4000
+#define DEFAULT_PARALLEL_MIN_ELEMENTS 131072
+#define PARALLEL_MIN_CHUNK 16384
+
+#if !defined(_WIN32)
+static inline void
+pool_spin_pause(void)
+{
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield" : : : "memory");
+#elif defined(__x86_64__)
+    __asm__ __volatile__("pause" : : : "memory");
+#else
+    atomic_signal_fence(memory_order_seq_cst);
+#endif
+}
+
+typedef void (*pool_job_fn)(int tid, int n_threads, void *ctx);
+
+typedef struct {
+    _Alignas(64) void *scratch_raw;
+    double *scratch;
+    size_t scratch_cap;
+    void *resolved_buf;
+    Py_ssize_t resolved_cap;
+    unsigned int hw_flags;
+    int thread_id;
+} worker_slot;
+
+typedef struct {
+    pthread_mutex_t dispatch_lock;
+    pthread_mutex_t work_lock;
+    pthread_cond_t work_cv;
+    pthread_cond_t done_cv;
+    int atfork_registered;
+    int n_workers;
+    pthread_t workers[POOL_MAX_THREADS];
+    pool_job_fn job_fn;
+    void *job_ctx;
+
+    _Alignas(64) _Atomic uint64_t gen_and_threads;
+    _Alignas(64) _Atomic int done_count;
+    _Alignas(64) _Atomic int sleeping;
+    _Alignas(64) _Atomic int main_waiting;
+    _Alignas(64) _Atomic int shutting_down;
+    _Alignas(64) _Atomic int job_error;
+    _Alignas(64) _Atomic int configured_threads;
+    _Alignas(64) _Atomic npy_intp min_elements;
+
+    worker_slot slots[POOL_MAX_THREADS];
+} fused_thread_pool;
+
+static fused_thread_pool g_pool = {
+    .dispatch_lock = PTHREAD_MUTEX_INITIALIZER,
+    .work_lock = PTHREAD_MUTEX_INITIALIZER,
+    .work_cv = PTHREAD_COND_INITIALIZER,
+    .done_cv = PTHREAD_COND_INITIALIZER,
+    .atfork_registered = 0,
+    .n_workers = 0,
+    .configured_threads = 1,
+    .min_elements = DEFAULT_PARALLEL_MIN_ELEMENTS,
+};
+
+static double *
+worker_scratch_get(int tid, size_t count)
+{
+    worker_slot *slot = &g_pool.slots[tid];
+    if (count > slot->scratch_cap) {
+        size_t grown = count < 16384 ? 16384 : count;
+        void *raw = malloc(grown * sizeof(double) + 64);
+        if (raw == NULL) {
+            atomic_store_explicit(&g_pool.job_error, 1, memory_order_relaxed);
+            return NULL;
+        }
+        free(slot->scratch_raw);
+        slot->scratch_raw = raw;
+        slot->scratch = (double *)(((uintptr_t)raw + 63) & ~(uintptr_t)63);
+        slot->scratch_cap = grown;
+    }
+    return slot->scratch;
+}
+
+static void *
+worker_resolved_get(int tid, Py_ssize_t count, size_t elem_size)
+{
+    worker_slot *slot = &g_pool.slots[tid];
+    if (count > slot->resolved_cap) {
+        void *grown = realloc(slot->resolved_buf, (size_t)count * elem_size);
+        if (grown == NULL) {
+            atomic_store_explicit(&g_pool.job_error, 1, memory_order_relaxed);
+            return NULL;
+        }
+        slot->resolved_buf = grown;
+        slot->resolved_cap = count;
+    }
+    return slot->resolved_buf;
+}
+
+static void
+pool_atfork_prepare(void)
+{
+    pthread_mutex_lock(&g_pool.dispatch_lock);
+    pthread_mutex_lock(&g_pool.work_lock);
+}
+
+static void
+pool_atfork_parent(void)
+{
+    pthread_mutex_unlock(&g_pool.work_lock);
+    pthread_mutex_unlock(&g_pool.dispatch_lock);
+}
+
+static void
+pool_atfork_child(void)
+{
+    pthread_mutex_init(&g_pool.dispatch_lock, NULL);
+    pthread_mutex_init(&g_pool.work_lock, NULL);
+    pthread_cond_init(&g_pool.work_cv, NULL);
+    pthread_cond_init(&g_pool.done_cv, NULL);
+    g_pool.n_workers = 0;
+    g_pool.job_fn = NULL;
+    g_pool.job_ctx = NULL;
+    atomic_store_explicit(&g_pool.gen_and_threads, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.done_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.sleeping, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.main_waiting, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.shutting_down, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.job_error, 0, memory_order_relaxed);
+    for (int i = 0; i < POOL_MAX_THREADS; i++) {
+        g_pool.slots[i].scratch_raw = NULL;
+        g_pool.slots[i].scratch = NULL;
+        g_pool.slots[i].scratch_cap = 0;
+        g_pool.slots[i].resolved_buf = NULL;
+        g_pool.slots[i].resolved_cap = 0;
+        g_pool.slots[i].hw_flags = 0;
+    }
+}
+
+static void *
+pool_worker_main(void *arg)
+{
+    worker_slot *slot = (worker_slot *)arg;
+    int tid = slot->thread_id;
+    uint64_t seen_gen = 0;
+    for (;;) {
+        uint64_t packed = 0;
+        int got_work = 0;
+        for (int spin = 0; spin < POOL_SPIN_ITERS; spin++) {
+            if (atomic_load_explicit(&g_pool.shutting_down, memory_order_acquire)) {
+                return NULL;
+            }
+            packed = atomic_load_explicit(&g_pool.gen_and_threads, memory_order_acquire);
+            if ((packed >> 8) != seen_gen) {
+                got_work = 1;
+                break;
+            }
+            pool_spin_pause();
+        }
+        if (!got_work) {
+            pthread_mutex_lock(&g_pool.work_lock);
+            atomic_fetch_add_explicit(&g_pool.sleeping, 1, memory_order_seq_cst);
+            for (;;) {
+                if (atomic_load_explicit(&g_pool.shutting_down, memory_order_seq_cst)) {
+                    atomic_fetch_sub_explicit(&g_pool.sleeping, 1, memory_order_seq_cst);
+                    pthread_mutex_unlock(&g_pool.work_lock);
+                    return NULL;
+                }
+                packed = atomic_load_explicit(&g_pool.gen_and_threads, memory_order_seq_cst);
+                if ((packed >> 8) != seen_gen) {
+                    break;
+                }
+                pthread_cond_wait(&g_pool.work_cv, &g_pool.work_lock);
+            }
+            atomic_fetch_sub_explicit(&g_pool.sleeping, 1, memory_order_seq_cst);
+            pthread_mutex_unlock(&g_pool.work_lock);
+        }
+        uint64_t cur_gen = packed >> 8;
+        int active = (int)(packed & 0xffU);
+        seen_gen = cur_gen;
+        if (tid < active) {
+            hw_flags_clear();
+            g_pool.job_fn(tid, active, g_pool.job_ctx);
+            unsigned int hw = hw_flags_read();
+            slot->hw_flags = hw;
+            if (hw) {
+                hw_flags_clear();
+            }
+            int finished = atomic_fetch_add_explicit(&g_pool.done_count, 1, memory_order_seq_cst) + 1;
+            if (finished == active - 1 && atomic_load_explicit(&g_pool.main_waiting, memory_order_seq_cst)) {
+                pthread_mutex_lock(&g_pool.work_lock);
+                pthread_cond_signal(&g_pool.done_cv);
+                pthread_mutex_unlock(&g_pool.work_lock);
+            }
+        }
+    }
+}
+
+static void
+pool_ensure_workers_locked(int needed_workers)
+{
+    if (!g_pool.atfork_registered) {
+        pthread_atfork(pool_atfork_prepare, pool_atfork_parent, pool_atfork_child);
+        g_pool.atfork_registered = 1;
+    }
+    if (needed_workers > POOL_MAX_THREADS - 1) {
+        needed_workers = POOL_MAX_THREADS - 1;
+    }
+    while (g_pool.n_workers < needed_workers) {
+        int tid = g_pool.n_workers + 1;
+        g_pool.slots[tid].thread_id = tid;
+        if (pthread_create(&g_pool.workers[tid], NULL, pool_worker_main, &g_pool.slots[tid]) != 0) {
+            break;
+        }
+        g_pool.n_workers++;
+    }
+}
+
+static void
+pool_shutdown(void)
+{
+    pthread_mutex_lock(&g_pool.dispatch_lock);
+    if (g_pool.n_workers > 0) {
+        atomic_store_explicit(&g_pool.shutting_down, 1, memory_order_seq_cst);
+        pthread_mutex_lock(&g_pool.work_lock);
+        pthread_cond_broadcast(&g_pool.work_cv);
+        pthread_mutex_unlock(&g_pool.work_lock);
+        for (int i = 1; i <= g_pool.n_workers; i++) {
+            pthread_join(g_pool.workers[i], NULL);
+        }
+        g_pool.n_workers = 0;
+        atomic_store_explicit(&g_pool.shutting_down, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_pool.gen_and_threads, 0, memory_order_relaxed);
+    }
+    for (int i = 0; i < POOL_MAX_THREADS; i++) {
+        free(g_pool.slots[i].scratch_raw);
+        g_pool.slots[i].scratch_raw = NULL;
+        g_pool.slots[i].scratch = NULL;
+        g_pool.slots[i].scratch_cap = 0;
+        free(g_pool.slots[i].resolved_buf);
+        g_pool.slots[i].resolved_buf = NULL;
+        g_pool.slots[i].resolved_cap = 0;
+        g_pool.slots[i].hw_flags = 0;
+    }
+    pthread_mutex_unlock(&g_pool.dispatch_lock);
+}
+
+static inline int
+choose_threads(npy_intp total, npy_intp units)
+{
+    int cfg = atomic_load_explicit(&g_pool.configured_threads, memory_order_relaxed);
+    if (cfg <= 1 || units < 2) {
+        return 1;
+    }
+    npy_intp min_el = atomic_load_explicit(&g_pool.min_elements, memory_order_relaxed);
+    if (total < min_el) {
+        return 1;
+    }
+    npy_intp n = cfg;
+    if (n > units) {
+        n = units;
+    }
+    npy_intp per_thread = min_el < PARALLEL_MIN_CHUNK ? 1 : PARALLEL_MIN_CHUNK;
+    npy_intp by_size = total / per_thread;
+    if (by_size < n) {
+        n = by_size;
+    }
+    return (int)(n < 1 ? 1 : n);
+}
+
+/* Executes `fn(tid, actual_threads, ctx)` across up to `n_threads` threads (main runs `tid == 0`).
+ * Releases the GIL for the duration of the dispatch and OR-reduces hardware FP flags from all threads.
+ * Returns 0 on success or -1 if any worker encountered an allocation failure. */
+static int
+pool_dispatch(int n_threads, pool_job_fn fn, void *ctx, unsigned int *out_hw)
+{
+    int err = 0;
+    unsigned int all_hw = 0;
+    Py_BEGIN_ALLOW_THREADS
+    pthread_mutex_lock(&g_pool.dispatch_lock);
+    if (n_threads > POOL_MAX_THREADS) {
+        n_threads = POOL_MAX_THREADS;
+    }
+    if (n_threads > 1) {
+        pool_ensure_workers_locked(n_threads - 1);
+        if (n_threads > g_pool.n_workers + 1) {
+            n_threads = g_pool.n_workers + 1;
+        }
+    }
+    if (n_threads <= 1) {
+        hw_flags_clear();
+        atomic_store_explicit(&g_pool.job_error, 0, memory_order_relaxed);
+        fn(0, 1, ctx);
+        all_hw = hw_flags_read();
+        if (all_hw) {
+            hw_flags_clear();
+        }
+        err = atomic_load_explicit(&g_pool.job_error, memory_order_relaxed);
+        pthread_mutex_unlock(&g_pool.dispatch_lock);
+    } else {
+        int needed = n_threads - 1;
+        uint64_t next_gen = (atomic_load_explicit(&g_pool.gen_and_threads, memory_order_relaxed) >> 8) + 1;
+        g_pool.job_fn = fn;
+        g_pool.job_ctx = ctx;
+        atomic_store_explicit(&g_pool.done_count, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_pool.main_waiting, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_pool.job_error, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_pool.gen_and_threads, (next_gen << 8) | (uint64_t)n_threads, memory_order_seq_cst);
+        if (atomic_load_explicit(&g_pool.sleeping, memory_order_seq_cst) > 0) {
+            pthread_mutex_lock(&g_pool.work_lock);
+            pthread_cond_broadcast(&g_pool.work_cv);
+            pthread_mutex_unlock(&g_pool.work_lock);
+        }
+        hw_flags_clear();
+        fn(0, n_threads, ctx);
+        unsigned int main_hw = hw_flags_read();
+        g_pool.slots[0].hw_flags = main_hw;
+        if (main_hw) {
+            hw_flags_clear();
+        }
+        int done = 0;
+        for (int spin = 0; spin < POOL_SPIN_ITERS; spin++) {
+            if (atomic_load_explicit(&g_pool.done_count, memory_order_acquire) >= needed) {
+                done = 1;
+                break;
+            }
+            pool_spin_pause();
+        }
+        if (!done) {
+            atomic_store_explicit(&g_pool.main_waiting, 1, memory_order_seq_cst);
+            pthread_mutex_lock(&g_pool.work_lock);
+            while (atomic_load_explicit(&g_pool.done_count, memory_order_seq_cst) < needed) {
+                pthread_cond_wait(&g_pool.done_cv, &g_pool.work_lock);
+            }
+            pthread_mutex_unlock(&g_pool.work_lock);
+            atomic_store_explicit(&g_pool.main_waiting, 0, memory_order_relaxed);
+        }
+        for (int i = 0; i < n_threads; i++) {
+            all_hw |= g_pool.slots[i].hw_flags;
+            g_pool.slots[i].hw_flags = 0;
+        }
+        err = atomic_load_explicit(&g_pool.job_error, memory_order_relaxed);
+        pthread_mutex_unlock(&g_pool.dispatch_lock);
+    }
+    Py_END_ALLOW_THREADS
+    *out_hw = all_hw;
+    return err ? -1 : 0;
+}
+#else
+static inline int
+choose_threads(npy_intp total, npy_intp units)
+{
+    (void)total; (void)units;
+    return 1;
+}
+#endif
+
+static PyObject *
+fused_set_threads(PyObject *module, PyObject *arg)
+{
+    (void)module;
+    if (!PyLong_CheckExact(arg)) {
+        PyErr_SetString(PyExc_TypeError, "set_threads(n) takes an int");
+        return NULL;
+    }
+    long n = PyLong_AsLong(arg);
+    if (n == -1 && PyErr_Occurred()) {
+        return NULL;
+    }
+    if (n < 1) {
+        PyErr_SetString(PyExc_ValueError, "set_threads(n): n must be >= 1");
+        return NULL;
+    }
+#if !defined(_WIN32)
+    if (n > POOL_MAX_THREADS) {
+        n = POOL_MAX_THREADS;
+    }
+    atomic_store_explicit(&g_pool.configured_threads, (int)n, memory_order_relaxed);
+    return PyLong_FromLong(n);
+#else
+    return PyLong_FromLong(1);
+#endif
+}
+
+static PyObject *
+fused_get_threads(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    (void)module;
+#if !defined(_WIN32)
+    return PyLong_FromLong(atomic_load_explicit(&g_pool.configured_threads, memory_order_relaxed));
+#else
+    return PyLong_FromLong(1);
+#endif
+}
+
+static PyObject *
+fused_set_parallel_threshold(PyObject *module, PyObject *arg)
+{
+    (void)module;
+    if (!PyLong_CheckExact(arg)) {
+        PyErr_SetString(PyExc_TypeError, "set_parallel_threshold(min_elements) takes an int");
+        return NULL;
+    }
+    npy_intp min_el = PyLong_AsSsize_t(arg);
+    if (min_el == -1 && PyErr_Occurred()) {
+        return NULL;
+    }
+    if (min_el < 1) {
+        PyErr_SetString(PyExc_ValueError, "set_parallel_threshold(min_elements): must be >= 1");
+        return NULL;
+    }
+#if !defined(_WIN32)
+    atomic_store_explicit(&g_pool.min_elements, min_el, memory_order_relaxed);
+    return PyLong_FromSsize_t(min_el);
+#else
+    return PyLong_FromSsize_t(min_el);
+#endif
+}
+
+static PyObject *
+fused_get_parallel_threshold(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    (void)module;
+#if !defined(_WIN32)
+    return PyLong_FromSsize_t(atomic_load_explicit(&g_pool.min_elements, memory_order_relaxed));
+#else
+    return PyLong_FromSsize_t(DEFAULT_PARALLEL_MIN_ELEMENTS);
+#endif
 }
 
 typedef void (*elementwise_kernel)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
@@ -537,6 +974,153 @@ extent(const operand *read, int dimensions, const npy_intp *shape, const char **
  * fewer than eight elements left, which every kernel computes one at a time.
  * An operand that overlaps `out` in any other way is declined.
  */
+/* Shared indexing helpers for splitting outer axes and row walks across worker threads. */
+static inline npy_intp
+outer_total(int outer, const npy_intp *shape)
+{
+    npy_intp total = 1;
+    for (int axis = 0; axis < outer; axis++) {
+        total *= shape[axis];
+    }
+    return total;
+}
+
+static inline void
+split_range(npy_intp total, int tid, int n_threads, npy_intp *lo, npy_intp *hi)
+{
+    npy_intp base = total / n_threads;
+    npy_intp rem = total % n_threads;
+    *lo = (npy_intp)tid * base + (tid < rem ? tid : rem);
+    *hi = *lo + base + (tid < rem ? 1 : 0);
+}
+
+static void
+seek_outer_pos(operand *reads, int count, int outer, const npy_intp *shape, npy_intp linear, npy_intp *pos)
+{
+    npy_intp rem = linear;
+    for (int axis = outer - 1; axis >= 0; axis--) {
+        npy_intp idx = rem % shape[axis];
+        rem /= shape[axis];
+        pos[axis] = idx;
+        if (idx != 0) {
+            for (int place = 0; place < count; place++) {
+                if (reads[place].is_array) {
+                    reads[place].data += reads[place].strides[axis] * idx;
+                }
+            }
+        }
+    }
+}
+
+#if !defined(_WIN32)
+typedef struct {
+    elementwise_kernel call;
+    int vectors;
+    int scalars;
+    int outer;
+    int dimensions;
+    npy_intp run;
+    npy_intp outer_count;
+    const npy_intp *shape;
+    const operand *reads;
+    int in_place;
+} ew_par_ctx;
+
+static void
+ew_par_job(int tid, int n_threads, void *opaque)
+{
+    const ew_par_ctx *ctx = (const ew_par_ctx *)opaque;
+    int vectors = ctx->vectors, scalars = ctx->scalars, outer = ctx->outer;
+    uintptr_t integers[MOST_INTEGERS] = {0};
+    double floats[MOST_NUMBERS] = {0};
+    if (ctx->outer_count >= 2) {
+        npy_intp lo, hi;
+        split_range(ctx->outer_count, tid, n_threads, &lo, &hi);
+        if (lo >= hi) {
+            return;
+        }
+        operand reads[MOST_INTEGERS + MOST_NUMBERS];
+        memcpy(reads, ctx->reads, (size_t)(vectors + 1 + scalars) * sizeof(operand));
+        npy_intp position[MOST_DIMENSIONS] = {0};
+        seek_outer_pos(reads, vectors + 1 + scalars, outer, ctx->shape, lo, position);
+        npy_intp run = ctx->run;
+        npy_intp whole = ctx->in_place ? run - run % BLOCK : run;
+        npy_intp lengths[2] = {whole, run - whole};
+        for (npy_intp item = lo; item < hi; item++) {
+            for (int place = 0; place < scalars; place++) {
+                const operand *num = &reads[vectors + 1 + place];
+                floats[place] = num->is_array ? *(const double *)num->data : num->number;
+            }
+            npy_intp done = 0;
+            for (int part = 0; part < 2; part++) {
+                if (lengths[part] == 0) {
+                    continue;
+                }
+                for (int place = 0; place <= vectors; place++) {
+                    integers[place] = (uintptr_t)(reads[place].data + done * ELEMENT);
+                }
+                integers[vectors + 1] = (uintptr_t)lengths[part];
+                ctx->call(integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6],
+                          integers[7], floats[0], floats[1], floats[2], floats[3], floats[4], floats[5], floats[6],
+                          floats[7]);
+                done += lengths[part];
+            }
+            if (item + 1 < hi) {
+                for (int axis = outer - 1; axis >= 0; axis--) {
+                    if (++position[axis] < ctx->shape[axis]) {
+                        for (int place = 0; place <= vectors + scalars; place++) {
+                            if (reads[place].is_array) {
+                                reads[place].data += reads[place].strides[axis];
+                            }
+                        }
+                        break;
+                    }
+                    for (int place = 0; place <= vectors + scalars; place++) {
+                        if (reads[place].is_array) {
+                            reads[place].data -= reads[place].strides[axis] * (ctx->shape[axis] - 1);
+                        }
+                    }
+                    position[axis] = 0;
+                }
+            }
+        }
+    } else {
+        npy_intp chunks = (ctx->run + BLOCK - 1) / BLOCK;
+        npy_intp c_lo, c_hi;
+        split_range(chunks, tid, n_threads, &c_lo, &c_hi);
+        npy_intp start = c_lo * BLOCK;
+        npy_intp end = c_hi * BLOCK;
+        if (end > ctx->run) {
+            end = ctx->run;
+        }
+        if (start >= end) {
+            return;
+        }
+        for (int place = 0; place < scalars; place++) {
+            const operand *num = &ctx->reads[vectors + 1 + place];
+            floats[place] = num->is_array ? *(const double *)num->data : num->number;
+        }
+        npy_intp length = end - start;
+        npy_intp whole = ctx->in_place ? length - length % BLOCK : length;
+        npy_intp lengths[2] = {whole, length - whole};
+        npy_intp done = start;
+        for (int part = 0; part < 2; part++) {
+            if (lengths[part] == 0) {
+                continue;
+            }
+            for (int place = 0; place <= vectors; place++) {
+                integers[place] = (uintptr_t)(ctx->reads[place].data + done * ELEMENT);
+            }
+            integers[vectors + 1] = (uintptr_t)lengths[part];
+            ctx->call(integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6],
+                      integers[7], floats[0], floats[1], floats[2], floats[3], floats[4], floats[5], floats[6],
+                      floats[7]);
+            done += lengths[part];
+        }
+    }
+}
+#endif
+
 static PyObject *
 fused_elementwise(PyObject *module, PyObject *const *args, Py_ssize_t count)
 {
@@ -625,6 +1209,20 @@ fused_elementwise(PyObject *module, PyObject *const *args, Py_ssize_t count)
         outer = axis;
     }
     elementwise_kernel call = (elementwise_kernel)kernel->function;
+#if !defined(_WIN32)
+    {
+        npy_intp o_count = outer > 0 ? outer_total(outer, shape) : 1;
+        npy_intp total = o_count * run;
+        npy_intp units = o_count >= 2 ? o_count : (run + BLOCK - 1) / BLOCK;
+        int n_threads = choose_threads(total, units);
+        if (n_threads > 1) {
+            ew_par_ctx ctx = {call, vectors, scalars, outer, dimensions, run, o_count, shape, reads, in_place};
+            unsigned int hw = 0;
+            pool_dispatch(n_threads, ew_par_job, &ctx, &hw);
+            return PyLong_FromLong(hw_flags_to_fe(hw));
+        }
+    }
+#endif
     uintptr_t integers[MOST_INTEGERS] = {0};
     double floats[MOST_NUMBERS] = {0};
     /* The lengths of the calls of one run: the run, or its whole blocks and then the elements left over. */
@@ -951,6 +1549,171 @@ joined_from(operand **arrays, int count, int dimensions, const npy_intp *shape)
  *
  * A copy for each array that lies otherwise, within the cache, in place of a pass over memory for each step.
  * Returns 1 when the program was made, 0 when it was not and nothing was done, or -1 with an error set. */
+static void
+seek_row_walk(row_walk *walk, const operand *arr, char **row_ptr, npy_intp start_el,
+              int inner, npy_intp width, const npy_intp *shape)
+{
+    npy_intp row_idx = start_el / width;
+    walk->start = row_idx * width;
+    walk->done = 0;
+    *row_ptr = arr->data;
+    npy_intp rem = row_idx;
+    for (int axis = inner - 1; axis >= 0; axis--) {
+        npy_intp idx = rem % shape[axis];
+        rem /= shape[axis];
+        walk->position[axis] = idx;
+        if (idx != 0) {
+            *row_ptr += arr->strides[axis] * idx;
+        }
+    }
+    if (rem != 0) {
+        walk->done = 1;
+    }
+}
+
+#if !defined(_WIN32)
+typedef struct {
+    const program_step *steps;
+    Py_ssize_t step_count;
+    operand *reads;
+    int arrays;
+    const double *floats;
+    int dimensions;
+    const npy_intp *shape;
+    npy_intp block;
+    int buffers;
+    int scattered;
+    npy_intp total;
+    const int *direct;
+    operand **gathered;
+    const int *gathered_at;
+    int gathered_count;
+    const int *inner_of;
+    const npy_intp *width_of;
+    int inner_out;
+    npy_intp width_out;
+} flat_par_ctx;
+
+static void
+flat_par_job(int tid, int n_threads, void *opaque)
+{
+    const flat_par_ctx *ctx = (const flat_par_ctx *)opaque;
+    npy_intp block = ctx->block, total = ctx->total;
+    npy_intp num_blocks = (total + block - 1) / block;
+    npy_intp b_lo, b_hi;
+    split_range(num_blocks, tid, n_threads, &b_lo, &b_hi);
+    npy_intp start_lo = b_lo * block;
+    npy_intp start_hi = b_hi * block;
+    if (start_hi > total) {
+        start_hi = total;
+    }
+    if (start_lo >= start_hi) {
+        return;
+    }
+    size_t scratch_elems = (size_t)(ctx->buffers + 1 + ctx->gathered_count) * (size_t)block;
+    double *memory = worker_scratch_get(tid, scratch_elems);
+    if (memory == NULL) {
+        return;
+    }
+    double *result = memory + (size_t)ctx->buffers * (size_t)block;
+    double *copies = result + block;
+    operand *target = &ctx->reads[ctx->arrays];
+    char *rows[MOST_OPERANDS], *out_row = NULL;
+    row_walk reading[MOST_OPERANDS], writing;
+    for (int each = 0; each < ctx->gathered_count; each++) {
+        seek_row_walk(&reading[each], ctx->gathered[each], &rows[each], start_lo,
+                      ctx->inner_of[each], ctx->width_of[each], ctx->shape);
+    }
+    if (ctx->scattered) {
+        seek_row_walk(&writing, target, &out_row, start_lo, ctx->inner_out, ctx->width_out, ctx->shape);
+    } else {
+        memset(&writing, 0, sizeof(writing));
+        writing.done = 1;
+    }
+    int last = ctx->dimensions - 1;
+    for (npy_intp start = start_lo; start < start_hi; start += block) {
+        npy_intp length = start_hi - start < block ? start_hi - start : block;
+        for (int each = 0; each < ctx->gathered_count; each++) {
+            row_walk *walk = &reading[each];
+            npy_intp step = ctx->gathered[each]->strides[last], width = ctx->width_of[each];
+            double *copy = copies + (size_t)each * (size_t)block;
+            while (!walk->done && walk->start < start + length) {
+                if (step == 0 && ctx->inner_of[each] > 0 && walk->start >= start) {
+                    int line = ctx->inner_of[each] - 1;
+                    npy_intp fit = (start + length - walk->start) / width;
+                    npy_intp left = ctx->shape[line] - 1 - walk->position[line];
+                    npy_intp many = fit < left ? fit : left;
+                    if (many > 0) {
+                        npy_intp apart = ctx->gathered[each]->strides[line];
+                        fill_rows(copy + (walk->start - start), rows[each], many, width, apart);
+                        walk->position[line] += many;
+                        rows[each] += many * apart;
+                        walk->start += many * width;
+                        continue;
+                    }
+                }
+                npy_intp from = walk->start > start ? walk->start : start;
+                npy_intp upto = walk->start + width < start + length ? walk->start + width : start + length;
+                gather_run(copy + (from - start), rows[each] + (from - walk->start) * step, upto - from, step);
+                if (walk->start + width > start + length) {
+                    break;
+                }
+                next_row(walk, &ctx->gathered[each], &rows[each], 1, ctx->inner_of[each], width, ctx->shape);
+            }
+        }
+        for (Py_ssize_t each = 0; each < ctx->step_count; each++) {
+            const program_step *step = &ctx->steps[each];
+            int vectors = step->kernel->vectors, scalars = step->kernel->scalars;
+            uintptr_t integers[MOST_INTEGERS] = {0};
+            double values[MOST_NUMBERS] = {0};
+            for (int place = 0; place < vectors; place++) {
+                int from = step->reads[place];
+                if (from >= MOST_OPERANDS) {
+                    integers[place] = (uintptr_t)(memory + (size_t)(from - MOST_OPERANDS) * (size_t)block);
+                } else if (ctx->direct[from]) {
+                    integers[place] = (uintptr_t)(ctx->reads[from].data + start * ELEMENT);
+                } else {
+                    integers[place] = (uintptr_t)(copies + (size_t)ctx->gathered_at[from] * (size_t)block);
+                }
+            }
+            if (step->writes != RESULT) {
+                integers[vectors] = (uintptr_t)(memory + (size_t)(step->writes - MOST_OPERANDS) * (size_t)block);
+            } else {
+                integers[vectors] = ctx->scattered ? (uintptr_t)result : (uintptr_t)(target->data + start * ELEMENT);
+            }
+            integers[vectors + 1] = (uintptr_t)length;
+            for (int place = 0; place < scalars; place++) {
+                values[place] = ctx->floats[step->numbers[place]];
+            }
+            ((elementwise_kernel)step->kernel->function)(
+                integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6], integers[7],
+                values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7]);
+        }
+        while (ctx->scattered && !writing.done && writing.start < start + length) {
+            npy_intp from = writing.start > start ? writing.start : start;
+            npy_intp upto = writing.start + ctx->width_out < start + length ? writing.start + ctx->width_out : start + length;
+            npy_intp step = target->strides[last];
+            char *to = out_row + (from - writing.start) * step;
+            const double *source = result + (from - start);
+            if (step == ELEMENT) {
+                double *row = (double *)to;
+                for (npy_intp each = 0; each < upto - from; each++) {
+                    row[each] = source[each];
+                }
+            } else {
+                for (npy_intp each = 0; each < upto - from; each++) {
+                    *(double *)(to + each * step) = source[each];
+                }
+            }
+            if (writing.start + ctx->width_out > start + length) {
+                break;
+            }
+            next_row(&writing, &target, &out_row, 1, ctx->inner_out, ctx->width_out, ctx->shape);
+        }
+    }
+}
+#endif
+
 static int
 program_flat(const program_step *steps, Py_ssize_t step_count, operand *reads, int arrays, const double *floats,
              int dimensions, const npy_intp *shape, npy_intp block, int buffers, int in_place,
@@ -1017,6 +1780,25 @@ program_flat(const program_step *steps, Py_ssize_t step_count, operand *reads, i
     if (block > total) {
         block = total + (BLOCK - total % BLOCK) % BLOCK;
     }
+#if !defined(_WIN32)
+    if (!guarded_hw && !in_place) {
+        npy_intp num_blocks = (total + block - 1) / block;
+        int n_threads = choose_threads(total, num_blocks);
+        if (n_threads > 1) {
+            flat_par_ctx ctx = {
+                steps, step_count, reads, arrays, floats, dimensions, shape, block, buffers, scattered, total,
+                direct, gathered, gathered_at, gathered_count, inner_of, width_of, inner_out, width_out
+            };
+            unsigned int hw = 0;
+            if (pool_dispatch(n_threads, flat_par_job, &ctx, &hw) < 0) {
+                PyErr_NoMemory();
+                return -1;
+            }
+            fault->raised = hw_flags_to_fe(hw);
+            return 1;
+        }
+    }
+#endif
     /* The steps' buffers, then the result's, then one for each array gathered: a block each. */
     double *memory = scratch_get((size_t)(buffers + 1 + gathered_count) * (size_t)block);
     if (memory == NULL) {
@@ -1162,6 +1944,202 @@ program_flat(const program_step *steps, Py_ssize_t step_count, operand *reads, i
  * than `FEWEST_READ`.
  *
  * Returns 1 when the program was made this way, 0 when it does not apply and nothing was done, -1 with an error. */
+#if !defined(_WIN32)
+typedef struct {
+    const program_step *steps;
+    Py_ssize_t step_count;
+    const operand *reads;
+    int arrays;
+    int numbers_given;
+    int dimensions;
+    const npy_intp *shape;
+    npy_intp block;
+    int buffers;
+    int first;
+    const npy_intp *pitch;
+    const npy_intp *period;
+    const npy_intp *own;
+    const npy_intp *tile_at;
+    size_t needed;
+    npy_intp extent;
+    npy_intp outer_count;
+    int split_first;
+    const double *shared_floats;
+    const double *shared_tiles;
+} spanned_par_ctx;
+
+static void
+spanned_fill_tiles(double *memory, const operand *reads, int arrays, const npy_intp *period,
+                   const npy_intp *own, const npy_intp *tile_at, npy_intp block, const char **copied)
+{
+    for (int place = 0; place < arrays; place++) {
+        if (!period[place] || reads[place].data == copied[place]) {
+            continue;
+        }
+        double *tile = memory + tile_at[place];
+        npy_intp held = period[place], length = block + period[place];
+        memcpy(tile, reads[place].data, (size_t)own[place] * sizeof(double));
+        for (npy_intp each = own[place]; each < held; each++) {
+            tile[each] = tile[0];
+        }
+        while (held < length) {
+            npy_intp more = held < length - held ? held : length - held;
+            memcpy(tile + held, tile, (size_t)more * sizeof(double));
+            held += more;
+        }
+        copied[place] = reads[place].data;
+    }
+}
+
+static void
+spanned_run_range(double *memory, const double *tile_base, const operand *reads, int arrays,
+                  const double *floats, const program_step *steps, Py_ssize_t step_count,
+                  int dimensions, const npy_intp *shape, npy_intp block, int buffers,
+                  int first, const npy_intp *pitch, const npy_intp *period, const npy_intp *tile_at,
+                  npy_intp r_lo, npy_intp r_hi, npy_intp full_extent)
+{
+    const operand *target = &reads[arrays];
+    int last = dimensions - 1;
+    npy_intp width = shape[last];
+    npy_intp out_step = target->strides[last];
+    double *result = memory + (size_t)buffers * (size_t)block;
+    npy_intp row_base = r_lo * pitch[first];
+    npy_intp inner_extent = full_extent - (shape[first] - 1) * pitch[first];
+    npy_intp sub_extent = (r_hi - r_lo - 1) * pitch[first] + inner_extent;
+    npy_intp sub_rows_first = r_hi - r_lo;
+    npy_intp row[MOST_DIMENSIONS] = {0};
+    npy_intp row_at = 0;
+    char *row_out = target->data + r_lo * target->strides[first];
+    int rows_left = 1;
+    for (npy_intp start = 0; start < sub_extent; start += block) {
+        npy_intp length = sub_extent - start < block ? sub_extent - start : block;
+        for (Py_ssize_t each = 0; each < step_count; each++) {
+            const program_step *step = &steps[each];
+            int vectors = step->kernel->vectors, scalars = step->kernel->scalars;
+            uintptr_t integers[MOST_INTEGERS] = {0};
+            double values[MOST_NUMBERS] = {0};
+            for (int place = 0; place < vectors; place++) {
+                int from = step->reads[place];
+                if (from >= MOST_OPERANDS) {
+                    integers[place] = (uintptr_t)(memory + (size_t)(from - MOST_OPERANDS) * (size_t)block);
+                } else if (period[from]) {
+                    integers[place] = (uintptr_t)(tile_base + tile_at[from] + (row_base + start) % period[from]);
+                } else {
+                    integers[place] = (uintptr_t)(reads[from].data + (row_base + start) * ELEMENT);
+                }
+            }
+            integers[vectors] = step->writes == RESULT ? (uintptr_t)result
+                                                       : (uintptr_t)(memory + (size_t)(step->writes - MOST_OPERANDS) * (size_t)block);
+            integers[vectors + 1] = (uintptr_t)length;
+            for (int place = 0; place < scalars; place++) {
+                values[place] = floats[step->numbers[place]];
+            }
+            ((elementwise_kernel)step->kernel->function)(
+                integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6], integers[7],
+                values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7]);
+        }
+        while (rows_left && row_at < start + length) {
+            npy_intp from = row_at > start ? row_at : start;
+            npy_intp upto = row_at + width < start + length ? row_at + width : start + length;
+            if (out_step == ELEMENT && upto - from < SHORTEST_ROW) {
+                double *to = (double *)(row_out + (from - row_at) * ELEMENT);
+                const double *made = result + (from - start);
+                for (npy_intp each = 0; each < upto - from; each++) {
+                    to[each] = made[each];
+                }
+            } else if (out_step == ELEMENT) {
+                memcpy(row_out + (from - row_at) * ELEMENT, result + (from - start), (size_t)(upto - from) * sizeof(double));
+            } else {
+                for (npy_intp each = from; each < upto; each++) {
+                    *(double *)(row_out + (each - row_at) * out_step) = result[each - start];
+                }
+            }
+            if (row_at + width > start + length) {
+                break;
+            }
+            int axis = last - 1;
+            for (; axis >= first; axis--) {
+                npy_intp limit = (axis == first) ? sub_rows_first : shape[axis];
+                if (++row[axis] < limit) {
+                    row_at += pitch[axis];
+                    row_out += target->strides[axis];
+                    break;
+                }
+                row_at -= (limit - 1) * pitch[axis];
+                row_out -= (limit - 1) * target->strides[axis];
+                row[axis] = 0;
+            }
+            rows_left = axis >= first;
+        }
+    }
+}
+
+static void
+spanned_par_job(int tid, int n_threads, void *opaque)
+{
+    const spanned_par_ctx *ctx = (const spanned_par_ctx *)opaque;
+    if (ctx->split_first) {
+        npy_intp r_lo, r_hi;
+        split_range(ctx->shape[ctx->first], tid, n_threads, &r_lo, &r_hi);
+        if (r_lo >= r_hi) {
+            return;
+        }
+        size_t local_needed = (size_t)(ctx->buffers + 1) * (size_t)ctx->block;
+        double *memory = worker_scratch_get(tid, local_needed);
+        if (memory == NULL) {
+            return;
+        }
+        spanned_run_range(memory, ctx->shared_tiles, ctx->reads, ctx->arrays, ctx->shared_floats,
+                          ctx->steps, ctx->step_count, ctx->dimensions, ctx->shape, ctx->block, ctx->buffers,
+                          ctx->first, ctx->pitch, ctx->period, ctx->tile_at, r_lo, r_hi, ctx->extent);
+    } else {
+        npy_intp lo, hi;
+        split_range(ctx->outer_count, tid, n_threads, &lo, &hi);
+        if (lo >= hi) {
+            return;
+        }
+        double *memory = worker_scratch_get(tid, ctx->needed);
+        if (memory == NULL) {
+            return;
+        }
+        operand reads[2 * MOST_OPERANDS + 1];
+        memcpy(reads, ctx->reads, (size_t)(ctx->arrays + 1 + ctx->numbers_given) * sizeof(operand));
+        const operand *numbers = &reads[ctx->arrays + 1];
+        npy_intp position[MOST_DIMENSIONS] = {0};
+        seek_outer_pos(reads, ctx->arrays + 1 + ctx->numbers_given, ctx->first, ctx->shape, lo, position);
+        double floats[MOST_OPERANDS];
+        const char *copied[MOST_OPERANDS] = {NULL};
+        for (npy_intp item = lo; item < hi; item++) {
+            for (int place = 0; place < ctx->numbers_given; place++) {
+                floats[place] = numbers[place].is_array ? *(const double *)numbers[place].data : numbers[place].number;
+            }
+            spanned_fill_tiles(memory, reads, ctx->arrays, ctx->period, ctx->own, ctx->tile_at, ctx->block, copied);
+            spanned_run_range(memory, memory, reads, ctx->arrays, floats, ctx->steps, ctx->step_count,
+                              ctx->dimensions, ctx->shape, ctx->block, ctx->buffers, ctx->first,
+                              ctx->pitch, ctx->period, ctx->tile_at, 0, ctx->shape[ctx->first], ctx->extent);
+            if (item + 1 < hi) {
+                for (int axis = ctx->first - 1; axis >= 0; axis--) {
+                    if (++position[axis] < ctx->shape[axis]) {
+                        for (int place = 0; place <= ctx->arrays + ctx->numbers_given; place++) {
+                            if (reads[place].is_array) {
+                                reads[place].data += reads[place].strides[axis];
+                            }
+                        }
+                        break;
+                    }
+                    for (int place = 0; place <= ctx->arrays + ctx->numbers_given; place++) {
+                        if (reads[place].is_array) {
+                            reads[place].data -= reads[place].strides[axis] * (ctx->shape[axis] - 1);
+                        }
+                    }
+                    position[axis] = 0;
+                }
+            }
+        }
+    }
+}
+#endif
+
 static int
 program_spanned(const program_step *steps, Py_ssize_t step_count, operand *reads, int arrays, operand *numbers,
                 int numbers_given, int dimensions, const npy_intp *shape, npy_intp block, int buffers,
@@ -1251,6 +2229,77 @@ program_spanned(const program_step *steps, Py_ssize_t step_count, operand *reads
     if (memory == NULL) {
         return -1;
     }
+#if !defined(_WIN32)
+    if (!guarded_hw) {
+        npy_intp o_count = first > 0 ? outer_total(first, shape) : 1;
+        npy_intp total = 1;
+        for (int axis = 0; axis < dimensions; axis++) {
+            total *= shape[axis];
+        }
+        int cfg_t = choose_threads(total, o_count >= shape[first] ? o_count : shape[first]);
+        if (cfg_t > 1) {
+            if (o_count >= cfg_t) {
+                int n_threads = choose_threads(total, o_count);
+                spanned_par_ctx ctx = {
+                    steps, step_count, reads, arrays, numbers_given, dimensions, shape, block, buffers,
+                    first, pitch, period, own, tile_at, needed, extent, o_count, 0, NULL, NULL
+                };
+                unsigned int hw = 0;
+                if (pool_dispatch(n_threads, spanned_par_job, &ctx, &hw) < 0) {
+                    PyErr_NoMemory();
+                    return -1;
+                }
+                fault->raised = hw_flags_to_fe(hw);
+                return 1;
+            }
+            if (shape[first] >= 2) {
+                int n_threads = choose_threads(total, shape[first]);
+                if (n_threads > 1) {
+                    npy_intp position[MOST_DIMENSIONS] = {0};
+                    double floats[MOST_OPERANDS];
+                    const char *copied[MOST_OPERANDS] = {NULL};
+                    unsigned int all_hw = 0;
+                    for (npy_intp item = 0; item < o_count; item++) {
+                        for (int place = 0; place < numbers_given; place++) {
+                            floats[place] = numbers[place].is_array ? *(const double *)numbers[place].data : numbers[place].number;
+                        }
+                        spanned_fill_tiles(memory, reads, arrays, period, own, tile_at, block, copied);
+                        spanned_par_ctx ctx = {
+                            steps, step_count, reads, arrays, numbers_given, dimensions, shape, block, buffers,
+                            first, pitch, period, own, tile_at, needed, extent, 1, 1, floats, memory
+                        };
+                        unsigned int hw = 0;
+                        if (pool_dispatch(n_threads, spanned_par_job, &ctx, &hw) < 0) {
+                            PyErr_NoMemory();
+                            return -1;
+                        }
+                        all_hw |= hw;
+                        if (item + 1 < o_count) {
+                            for (int axis = first - 1; axis >= 0; axis--) {
+                                if (++position[axis] < shape[axis]) {
+                                    for (int place = 0; place <= arrays + numbers_given; place++) {
+                                        if (reads[place].is_array) {
+                                            reads[place].data += reads[place].strides[axis];
+                                        }
+                                    }
+                                    break;
+                                }
+                                for (int place = 0; place <= arrays + numbers_given; place++) {
+                                    if (reads[place].is_array) {
+                                        reads[place].data -= reads[place].strides[axis] * (shape[axis] - 1);
+                                    }
+                                }
+                                position[axis] = 0;
+                            }
+                        }
+                    }
+                    fault->raised = hw_flags_to_fe(all_hw);
+                    return 1;
+                }
+            }
+        }
+    }
+#endif
     double *result = memory + (size_t)buffers * (size_t)block;
     npy_intp out_step = target->strides[last];
     npy_intp position[MOST_DIMENSIONS] = {0};
@@ -1574,6 +2623,77 @@ program_rows(const row_kernel *made, const program_step *step, operand *reads, i
  *
  * `step` is the program's one step. The dimension outside the rows is walked here with the rows, and the ones
  * outside that are stepped. Returns 0. */
+#if !defined(_WIN32)
+typedef struct {
+    const program_step *step;
+    const operand *reads;
+    int arrays;
+    int numbers_given;
+    int dimensions;
+    const npy_intp *shape;
+    npy_intp outer_count;
+} stored_par_ctx;
+
+static void
+stored_par_job(int tid, int n_threads, void *opaque)
+{
+    const stored_par_ctx *ctx = (const stored_par_ctx *)opaque;
+    int last = ctx->dimensions - 1, along = ctx->dimensions - 2;
+    npy_intp rows = ctx->shape[along], width = ctx->shape[last];
+    npy_intp total_rows = ctx->outer_count * rows;
+    npy_intp lo, hi;
+    split_range(total_rows, tid, n_threads, &lo, &hi);
+    if (lo >= hi) {
+        return;
+    }
+    operand reads[2 * MOST_OPERANDS + 1];
+    memcpy(reads, ctx->reads, (size_t)(ctx->arrays + 1 + ctx->numbers_given) * sizeof(operand));
+    operand *target = &reads[ctx->arrays];
+    const operand *first = &reads[ctx->step->reads[0]];
+    const operand *second = &reads[ctx->step->reads[1]];
+    const operand *third = &reads[ctx->step->reads[2]];
+    npy_intp spread = target->strides[last];
+    npy_intp position[MOST_DIMENSIONS] = {0};
+    npy_intp outer_idx = lo / rows;
+    npy_intp row = lo % rows;
+    if (along > 0 && outer_idx > 0) {
+        seek_outer_pos(reads, ctx->arrays + 1 + ctx->numbers_given, along, ctx->shape, outer_idx, position);
+    }
+    double made[SHORTEST_RUN];
+    for (npy_intp done = lo; done < hi; done++) {
+        const double *a = (const double *)(first->data + row * first->strides[along]);
+        const double *b = (const double *)(second->data + row * second->strides[along]);
+        const double *c = (const double *)(third->data + row * third->strides[along]);
+        char *out = target->data + row * target->strides[along];
+        for (npy_intp each = 0; each < width; each++) {
+            made[each] = a[each] * (b[each] * c[each]);
+        }
+        for (npy_intp each = 0; each < width; each++) {
+            *(double *)(out + each * spread) = made[each];
+        }
+        if (done + 1 < hi && ++row >= rows) {
+            row = 0;
+            for (int axis = along - 1; axis >= 0; axis--) {
+                if (++position[axis] < ctx->shape[axis]) {
+                    for (int place = 0; place <= ctx->arrays + ctx->numbers_given; place++) {
+                        if (reads[place].is_array) {
+                            reads[place].data += reads[place].strides[axis];
+                        }
+                    }
+                    break;
+                }
+                for (int place = 0; place <= ctx->arrays + ctx->numbers_given; place++) {
+                    if (reads[place].is_array) {
+                        reads[place].data -= reads[place].strides[axis] * (ctx->shape[axis] - 1);
+                    }
+                }
+                position[axis] = 0;
+            }
+        }
+    }
+}
+#endif
+
 static int
 program_stored(const program_step *step, operand *reads, int arrays, int numbers_given, int dimensions, const npy_intp *shape)
 {
@@ -1581,6 +2701,20 @@ program_stored(const program_step *step, operand *reads, int arrays, int numbers
     const operand *first = &reads[step->reads[0]], *second = &reads[step->reads[1]], *third = &reads[step->reads[2]];
     int last = dimensions - 1, along = dimensions - 2;
     npy_intp rows = shape[along], width = shape[last], spread = target->strides[last];
+#if !defined(_WIN32)
+    {
+        npy_intp o_count = along > 0 ? outer_total(along, shape) : 1;
+        npy_intp total_rows = o_count * rows;
+        npy_intp total = total_rows * width;
+        int n_threads = choose_threads(total, total_rows);
+        if (n_threads > 1) {
+            stored_par_ctx ctx = {step, reads, arrays, numbers_given, dimensions, shape, o_count};
+            unsigned int hw = 0;
+            pool_dispatch(n_threads, stored_par_job, &ctx, &hw);
+            return (int)hw;
+        }
+    }
+#endif
     npy_intp position[MOST_DIMENSIONS] = {0};
     double made[SHORTEST_RUN];
     for (;;) {
@@ -1641,6 +2775,143 @@ typedef struct {
  * `outer` is how many dimensions are stepped, `run` the elements of a run, `memory` the steps' buffers and `copies`
  * the buffers of the arrays that repeat, each a block. The result is never one of the arrays read: the caller has
  * the general walk for that. Returns 0, or -1 with an error set. */
+#if !defined(_WIN32)
+typedef struct {
+    const program_step *steps;
+    Py_ssize_t step_count;
+    const operand *reads;
+    int arrays;
+    int numbers_given;
+    const npy_intp *period;
+    const int *repeating;
+    int repeated;
+    int buffers;
+    npy_intp block;
+    npy_intp run;
+    int outer;
+    const npy_intp *shape;
+    npy_intp outer_count;
+} runs_par_ctx;
+
+static void
+runs_par_job(int tid, int n_threads, void *opaque)
+{
+    const runs_par_ctx *ctx = (const runs_par_ctx *)opaque;
+    npy_intp lo, hi;
+    split_range(ctx->outer_count, tid, n_threads, &lo, &hi);
+    if (lo >= hi) {
+        return;
+    }
+    size_t scratch_elems = (size_t)(ctx->buffers + ctx->repeated) * (size_t)ctx->block;
+    double *memory = scratch_elems ? worker_scratch_get(tid, scratch_elems) : NULL;
+    if (scratch_elems && memory == NULL) {
+        return;
+    }
+    double *copies = memory + (size_t)ctx->buffers * (size_t)ctx->block;
+    resolved_step *resolved = (resolved_step *)worker_resolved_get(tid, ctx->step_count, sizeof(resolved_step));
+    if (resolved == NULL) {
+        return;
+    }
+    operand reads[2 * MOST_OPERANDS + 1];
+    memcpy(reads, ctx->reads, (size_t)(ctx->arrays + 1 + ctx->numbers_given) * sizeof(operand));
+    operand *target = &reads[ctx->arrays];
+    operand *numbers = &reads[ctx->arrays + 1];
+    npy_intp position[MOST_DIMENSIONS] = {0};
+    seek_outer_pos(reads, ctx->arrays + 1 + ctx->numbers_given, ctx->outer, ctx->shape, lo, position);
+
+    char *fixed[MOST_BUFFERS + MOST_OPERANDS];
+    for (Py_ssize_t each = 0; each < ctx->step_count; each++) {
+        const program_step *step = &ctx->steps[each];
+        resolved_step *made = &resolved[each];
+        made->function = (elementwise_kernel)step->kernel->function;
+        made->vectors = step->kernel->vectors;
+        made->scalars = step->kernel->scalars;
+        for (int place = 0; place < made->vectors; place++) {
+            int from = step->reads[place];
+            if (from >= MOST_OPERANDS) {
+                fixed[from - MOST_OPERANDS] = (char *)(memory + (size_t)(from - MOST_OPERANDS) * (size_t)ctx->block);
+                made->from[place] = &fixed[from - MOST_OPERANDS];
+            } else if (ctx->period[from]) {
+                fixed[MOST_BUFFERS + ctx->repeating[from]] = (char *)(copies + (size_t)ctx->repeating[from] * (size_t)ctx->block);
+                made->from[place] = &fixed[MOST_BUFFERS + ctx->repeating[from]];
+            } else {
+                made->from[place] = &reads[from].data;
+            }
+        }
+        if (step->writes == RESULT) {
+            made->into = &target->data;
+        } else {
+            fixed[step->writes - MOST_OPERANDS] = (char *)(memory + (size_t)(step->writes - MOST_OPERANDS) * (size_t)ctx->block);
+            made->into = &fixed[step->writes - MOST_OPERANDS];
+        }
+        for (int place = 0; place < made->scalars; place++) {
+            made->numbers[place] = step->numbers[place];
+        }
+    }
+    double floats[MOST_OPERANDS];
+    int moving = 0;
+    for (int place = 0; place < ctx->numbers_given; place++) {
+        floats[place] = numbers[place].is_array ? *(const double *)numbers[place].data : numbers[place].number;
+        moving = moving || numbers[place].is_array;
+    }
+    const char *copied[MOST_OPERANDS] = {NULL};
+    uintptr_t integers[MOST_INTEGERS] = {0};
+    double values[MOST_NUMBERS] = {0};
+    for (npy_intp item = lo; item < hi; item++) {
+        for (int place = 0; moving && place < ctx->numbers_given; place++) {
+            if (numbers[place].is_array) {
+                floats[place] = *(const double *)numbers[place].data;
+            }
+        }
+        for (int place = 0; place < ctx->arrays; place++) {
+            if (ctx->period[place] && reads[place].data != copied[place]) {
+                double *copy = copies + (size_t)ctx->repeating[place] * (size_t)ctx->block;
+                npy_intp held = ctx->period[place] < ctx->block ? ctx->period[place] : ctx->block;
+                memcpy(copy, reads[place].data, (size_t)held * sizeof(double));
+                while (held < ctx->block) {
+                    npy_intp more = held < ctx->block - held ? held : ctx->block - held;
+                    memcpy(copy + held, copy, (size_t)more * sizeof(double));
+                    held += more;
+                }
+                copied[place] = reads[place].data;
+            }
+        }
+        for (Py_ssize_t each = 0; each < ctx->step_count; each++) {
+            const resolved_step *step = &resolved[each];
+            int vectors = step->vectors;
+            for (int place = 0; place < vectors; place++) {
+                integers[place] = (uintptr_t)*step->from[place];
+            }
+            integers[vectors] = (uintptr_t)*step->into;
+            integers[vectors + 1] = (uintptr_t)ctx->run;
+            for (int place = 0; place < step->scalars; place++) {
+                values[place] = floats[step->numbers[place]];
+            }
+            step->function(integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6], integers[7],
+                           values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7]);
+        }
+        if (item + 1 < hi) {
+            for (int axis = ctx->outer - 1; axis >= 0; axis--) {
+                if (++position[axis] < ctx->shape[axis]) {
+                    for (int place = 0; place <= ctx->arrays + ctx->numbers_given; place++) {
+                        if (reads[place].is_array) {
+                            reads[place].data += reads[place].strides[axis];
+                        }
+                    }
+                    break;
+                }
+                for (int place = 0; place <= ctx->arrays + ctx->numbers_given; place++) {
+                    if (reads[place].is_array) {
+                        reads[place].data -= reads[place].strides[axis] * (ctx->shape[axis] - 1);
+                    }
+                }
+                position[axis] = 0;
+            }
+        }
+    }
+}
+#endif
+
 static int
 program_runs(const program_step *steps, Py_ssize_t step_count, operand *reads, int arrays, int numbers_given, const npy_intp *period,
              const int *repeating, double *memory, double *copies, npy_intp block, npy_intp run, int outer, const npy_intp *shape)
@@ -1961,6 +3232,183 @@ program_cache_matches(const compiled_program *cp, npy_intp block, int arrays, in
 
 /* Executes a parsed fused program on raw operand descriptors.
  * Returns 1 on success (with `fault->raised` set), 0 on DECLINED, or -1 on Python error. */
+#if !defined(_WIN32)
+typedef struct {
+    const program_step *steps;
+    Py_ssize_t step_count;
+    const operand *reads;
+    int arrays;
+    int numbers_given;
+    int buffers;
+    const npy_intp *period;
+    const int *repeating;
+    int repeated;
+    npy_intp block;
+    npy_intp run;
+    int outer;
+    const npy_intp *shape;
+    npy_intp outer_count;
+    int in_place;
+    int split_inner;
+    int split_by_block;
+    const double *shared_floats;
+    const double *shared_copies;
+} prog_par_ctx;
+
+static void
+prog_par_job(int tid, int n_threads, void *opaque)
+{
+    const prog_par_ctx *ctx = (const prog_par_ctx *)opaque;
+    if (ctx->split_inner) {
+        size_t scratch_elems = ctx->buffers ? (size_t)ctx->buffers * (size_t)ctx->block : 0;
+        double *memory = scratch_elems ? worker_scratch_get(tid, scratch_elems) : NULL;
+        if (scratch_elems && memory == NULL) {
+            return;
+        }
+        const operand *target = &ctx->reads[ctx->arrays];
+        npy_intp unit = ctx->split_by_block ? ctx->block : BLOCK;
+        npy_intp num_units = (ctx->run + unit - 1) / unit;
+        npy_intp u_lo, u_hi;
+        split_range(num_units, tid, n_threads, &u_lo, &u_hi);
+        npy_intp start_lo = u_lo * unit;
+        npy_intp start_hi = u_hi * unit;
+        if (start_hi > ctx->run) {
+            start_hi = ctx->run;
+        }
+        for (npy_intp start = start_lo; start < start_hi; start += unit) {
+            npy_intp length = start_hi - start < unit ? start_hi - start : unit;
+            npy_intp whole = ctx->in_place ? length - length % BLOCK : length;
+            npy_intp lengths[2] = {whole, length - whole};
+            npy_intp done = start;
+            for (int part = 0; part < 2; part++) {
+                if (lengths[part] == 0) {
+                    continue;
+                }
+                for (Py_ssize_t each = 0; each < ctx->step_count; each++) {
+                    const program_step *step = &ctx->steps[each];
+                    int vectors = step->kernel->vectors, scalars = step->kernel->scalars;
+                    uintptr_t integers[MOST_INTEGERS] = {0};
+                    double values[MOST_NUMBERS] = {0};
+                    for (int place = 0; place < vectors; place++) {
+                        int from = step->reads[place];
+                        if (from >= MOST_OPERANDS) {
+                            integers[place] = (uintptr_t)(memory + (size_t)(from - MOST_OPERANDS) * (size_t)ctx->block);
+                        } else if (ctx->period[from]) {
+                            integers[place] = (uintptr_t)(ctx->shared_copies + (size_t)ctx->repeating[from] * (size_t)ctx->block + (done - start));
+                        } else {
+                            integers[place] = (uintptr_t)(ctx->reads[from].data + done * ELEMENT);
+                        }
+                    }
+                    integers[vectors] = step->writes == RESULT ? (uintptr_t)(target->data + done * ELEMENT)
+                                                               : (uintptr_t)(memory + (size_t)(step->writes - MOST_OPERANDS) * (size_t)ctx->block);
+                    integers[vectors + 1] = (uintptr_t)lengths[part];
+                    for (int place = 0; place < scalars; place++) {
+                        values[place] = ctx->shared_floats[step->numbers[place]];
+                    }
+                    ((elementwise_kernel)step->kernel->function)(
+                        integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6], integers[7],
+                        values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7]);
+                }
+                done += lengths[part];
+            }
+        }
+    } else {
+        npy_intp lo, hi;
+        split_range(ctx->outer_count, tid, n_threads, &lo, &hi);
+        if (lo >= hi) {
+            return;
+        }
+        size_t scratch_elems = (size_t)(ctx->buffers + ctx->repeated) * (size_t)ctx->block;
+        double *memory = scratch_elems ? worker_scratch_get(tid, scratch_elems) : NULL;
+        if (scratch_elems && memory == NULL) {
+            return;
+        }
+        double *copies = memory + (size_t)ctx->buffers * (size_t)ctx->block;
+        operand reads[2 * MOST_OPERANDS + 1];
+        memcpy(reads, ctx->reads, (size_t)(ctx->arrays + 1 + ctx->numbers_given) * sizeof(operand));
+        operand *target = &reads[ctx->arrays];
+        operand *numbers = &reads[ctx->arrays + 1];
+        npy_intp position[MOST_DIMENSIONS] = {0};
+        seek_outer_pos(reads, ctx->arrays + 1 + ctx->numbers_given, ctx->outer, ctx->shape, lo, position);
+        double floats[MOST_OPERANDS];
+        const char *copied[MOST_OPERANDS] = {NULL};
+        for (npy_intp item = lo; item < hi; item++) {
+            for (int place = 0; place < ctx->numbers_given; place++) {
+                floats[place] = numbers[place].is_array ? *(const double *)numbers[place].data : numbers[place].number;
+            }
+            for (int place = 0; place < ctx->arrays; place++) {
+                if (ctx->period[place] && reads[place].data != copied[place]) {
+                    double *copy = copies + (size_t)ctx->repeating[place] * (size_t)ctx->block;
+                    npy_intp held = ctx->period[place] < ctx->block ? ctx->period[place] : ctx->block;
+                    memcpy(copy, reads[place].data, (size_t)held * sizeof(double));
+                    while (held < ctx->block) {
+                        npy_intp more = held < ctx->block - held ? held : ctx->block - held;
+                        memcpy(copy + held, copy, (size_t)more * sizeof(double));
+                        held += more;
+                    }
+                    copied[place] = reads[place].data;
+                }
+            }
+            for (npy_intp start = 0; start < ctx->run; start += ctx->block) {
+                npy_intp length = ctx->run - start < ctx->block ? ctx->run - start : ctx->block;
+                npy_intp whole = ctx->in_place ? length - length % BLOCK : length;
+                npy_intp lengths[2] = {whole, length - whole};
+                npy_intp done = start;
+                for (int part = 0; part < 2; part++) {
+                    if (lengths[part] == 0) {
+                        continue;
+                    }
+                    for (Py_ssize_t each = 0; each < ctx->step_count; each++) {
+                        const program_step *step = &ctx->steps[each];
+                        int vectors = step->kernel->vectors, scalars = step->kernel->scalars;
+                        uintptr_t integers[MOST_INTEGERS] = {0};
+                        double values[MOST_NUMBERS] = {0};
+                        for (int place = 0; place < vectors; place++) {
+                            int from = step->reads[place];
+                            if (from >= MOST_OPERANDS) {
+                                integers[place] = (uintptr_t)(memory + (size_t)(from - MOST_OPERANDS) * (size_t)ctx->block);
+                            } else if (ctx->period[from]) {
+                                integers[place] = (uintptr_t)(copies + (size_t)ctx->repeating[from] * (size_t)ctx->block + (done - start));
+                            } else {
+                                integers[place] = (uintptr_t)(reads[from].data + done * ELEMENT);
+                            }
+                        }
+                        integers[vectors] = step->writes == RESULT ? (uintptr_t)(target->data + done * ELEMENT)
+                                                                   : (uintptr_t)(memory + (size_t)(step->writes - MOST_OPERANDS) * (size_t)ctx->block);
+                        integers[vectors + 1] = (uintptr_t)lengths[part];
+                        for (int place = 0; place < scalars; place++) {
+                            values[place] = floats[step->numbers[place]];
+                        }
+                        ((elementwise_kernel)step->kernel->function)(
+                            integers[0], integers[1], integers[2], integers[3], integers[4], integers[5], integers[6], integers[7],
+                            values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7]);
+                    }
+                    done += lengths[part];
+                }
+            }
+            if (item + 1 < hi) {
+                for (int axis = ctx->outer - 1; axis >= 0; axis--) {
+                    if (++position[axis] < ctx->shape[axis]) {
+                        for (int place = 0; place <= ctx->arrays + ctx->numbers_given; place++) {
+                            if (reads[place].is_array) {
+                                reads[place].data += reads[place].strides[axis];
+                            }
+                        }
+                        break;
+                    }
+                    for (int place = 0; place <= ctx->arrays + ctx->numbers_given; place++) {
+                        if (reads[place].is_array) {
+                            reads[place].data -= reads[place].strides[axis] * (ctx->shape[axis] - 1);
+                        }
+                    }
+                    position[axis] = 0;
+                }
+            }
+        }
+    }
+}
+#endif
+
 static int
 exec_program_raw(compiled_program *cp, const program_step *steps, Py_ssize_t step_count, int arrays, int numbers_given,
                  int buffers, const raw_op_desc *op_descs, const raw_op_desc *out_desc, npy_intp block, long watched,
@@ -2173,8 +3621,8 @@ exec_program_raw(compiled_program *cp, const program_step *steps, Py_ssize_t ste
     }
     if (by_stored) {
         hw_flags_clear();
-        program_stored(&steps[0], reads, arrays, numbers_given, dimensions, shape);
-        fault->raised = hw_flags_to_fe(hw_flags_read());
+        int stored_hw = program_stored(&steps[0], reads, arrays, numbers_given, dimensions, shape);
+        fault->raised = hw_flags_to_fe((unsigned int)stored_hw | hw_flags_read());
         return 1;
     }
     if (!stepped && run < SHORTEST_RUN) {
@@ -2248,6 +3696,24 @@ exec_program_raw(compiled_program *cp, const program_step *steps, Py_ssize_t ste
     npy_intp position[MOST_DIMENSIONS] = {0};
     hw_flags_clear();
     if (!in_place && block >= run && outer > 0) {
+#if !defined(_WIN32)
+        npy_intp o_count = outer_total(outer, shape);
+        npy_intp total = o_count * run;
+        int n_threads = choose_threads(total, o_count);
+        if (n_threads > 1) {
+            runs_par_ctx ctx = {
+                steps, step_count, reads, arrays, numbers_given, period, repeating, repeated, buffers,
+                block, run, outer, shape, o_count
+            };
+            unsigned int hw = 0;
+            if (pool_dispatch(n_threads, runs_par_job, &ctx, &hw) < 0) {
+                PyErr_NoMemory();
+                return -1;
+            }
+            fault->raised = hw_flags_to_fe(hw);
+            return 1;
+        }
+#endif
         int walked = program_runs(steps, step_count, reads, arrays, numbers_given, period, repeating, memory, copies,
                                   block, run, outer, shape);
         if (walked < 0) {
@@ -2256,6 +3722,61 @@ exec_program_raw(compiled_program *cp, const program_step *steps, Py_ssize_t ste
         fault->raised = hw_flags_to_fe(hw_flags_read());
         return 1;
     }
+#if !defined(_WIN32)
+    if (!guarded_hw) {
+        npy_intp o_count = outer > 0 ? outer_total(outer, shape) : 1;
+        npy_intp total = o_count * run;
+        if (o_count >= 2) {
+            int n_threads = choose_threads(total, o_count);
+            if (n_threads > 1) {
+                prog_par_ctx ctx = {
+                    steps, step_count, reads, arrays, numbers_given, buffers, period, repeating, repeated,
+                    block, run, outer, shape, o_count, in_place, 0, 0, NULL, NULL
+                };
+                unsigned int hw = 0;
+                if (pool_dispatch(n_threads, prog_par_job, &ctx, &hw) < 0) {
+                    PyErr_NoMemory();
+                    return -1;
+                }
+                fault->raised = hw_flags_to_fe(hw);
+                return 1;
+            }
+        } else {
+            int split_by_block = (step_count > 1 || longest > 0);
+            npy_intp unit = split_by_block ? block : BLOCK;
+            npy_intp num_units = (run + unit - 1) / unit;
+            int n_threads = choose_threads(total, num_units);
+            if (n_threads > 1) {
+                for (int place = 0; place < numbers_given; place++) {
+                    floats[place] = numbers[place].is_array ? *(const double *)numbers[place].data : numbers[place].number;
+                }
+                for (int place = 0; place < arrays; place++) {
+                    if (period[place]) {
+                        double *copy = copies + (size_t)repeating[place] * (size_t)block;
+                        npy_intp held = period[place] < block ? period[place] : block;
+                        memcpy(copy, reads[place].data, (size_t)held * sizeof(double));
+                        while (held < block) {
+                            npy_intp more = held < block - held ? held : block - held;
+                            memcpy(copy + held, copy, (size_t)more * sizeof(double));
+                            held += more;
+                        }
+                    }
+                }
+                prog_par_ctx ctx = {
+                    steps, step_count, reads, arrays, numbers_given, buffers, period, repeating, repeated,
+                    block, run, outer, shape, 1, in_place, 1, split_by_block, floats, copies
+                };
+                unsigned int hw = 0;
+                if (pool_dispatch(n_threads, prog_par_job, &ctx, &hw) < 0) {
+                    PyErr_NoMemory();
+                    return -1;
+                }
+                fault->raised = hw_flags_to_fe(hw);
+                return 1;
+            }
+        }
+    }
+#endif
     int committed_any = 0;
     for (;;) {
         for (int place = 0; place < numbers_given; place++) {
@@ -2771,6 +4292,162 @@ sum_adjacent_rows(double *to, const char *pa, const char *pb, npy_intp rows, int
  * `out` is a C-contiguous float64 array of as many elements as they have rows. NumPy's `np.sum(x, axis=-1)` calls
  * its loop once for each row of such an array, which costs more than a short row's arithmetic: 38 ms for four
  * million rows of two. Returns the exceptions raised, or DECLINED for arrays it does not take. */
+#if !defined(_WIN32)
+typedef struct {
+    double *to;
+    const char *pa;
+    const char *pb;
+    int dimensions;
+    int along;
+    int width;
+    npy_intp rows;
+    const npy_intp *shape;
+    const npy_intp *sa;
+    const npy_intp *sb;
+    int adjacent;
+    int divide;
+    double by;
+    npy_intp outer_count;
+} row_sums_par_ctx;
+
+static void
+row_sums_dispatch_slice(double *to, const char *pa, const char *pb, npy_intp rows, int width,
+                        npy_intp sa_along, npy_intp sb_along, npy_intp sa_last, npy_intp sb_last,
+                        int adjacent, int divide, double by)
+{
+#if defined(__aarch64__)
+    if (adjacent) {
+        if (!divide) {
+            switch (width) {
+            case 2: sum_adjacent_rows(to, pa, pb, rows, 2, sa_along, sb_along, 0, 1.0); break;
+            case 3: sum_adjacent_rows(to, pa, pb, rows, 3, sa_along, sb_along, 0, 1.0); break;
+            case 4: sum_adjacent_rows(to, pa, pb, rows, 4, sa_along, sb_along, 0, 1.0); break;
+            case 5: sum_adjacent_rows(to, pa, pb, rows, 5, sa_along, sb_along, 0, 1.0); break;
+            case 6: sum_adjacent_rows(to, pa, pb, rows, 6, sa_along, sb_along, 0, 1.0); break;
+            default: sum_adjacent_rows(to, pa, pb, rows, 7, sa_along, sb_along, 0, 1.0); break;
+            }
+        } else {
+            switch (width) {
+            case 2: sum_adjacent_rows(to, pa, pb, rows, 2, sa_along, sb_along, 1, by); break;
+            case 3: sum_adjacent_rows(to, pa, pb, rows, 3, sa_along, sb_along, 1, by); break;
+            case 4: sum_adjacent_rows(to, pa, pb, rows, 4, sa_along, sb_along, 1, by); break;
+            case 5: sum_adjacent_rows(to, pa, pb, rows, 5, sa_along, sb_along, 1, by); break;
+            case 6: sum_adjacent_rows(to, pa, pb, rows, 6, sa_along, sb_along, 1, by); break;
+            default: sum_adjacent_rows(to, pa, pb, rows, 7, sa_along, sb_along, 1, by); break;
+            }
+        }
+        return;
+    }
+#else
+    if (adjacent) {
+        if (!divide) {
+            switch (width) {
+            case 1: sum_rows(to, pa, pb, rows, 1, sa_along, sb_along, sizeof(double), sizeof(double), 0, 1.0); break;
+            case 2: sum_rows(to, pa, pb, rows, 2, sa_along, sb_along, sizeof(double), sizeof(double), 0, 1.0); break;
+            case 3: sum_rows(to, pa, pb, rows, 3, sa_along, sb_along, sizeof(double), sizeof(double), 0, 1.0); break;
+            case 4: sum_rows(to, pa, pb, rows, 4, sa_along, sb_along, sizeof(double), sizeof(double), 0, 1.0); break;
+            case 5: sum_rows(to, pa, pb, rows, 5, sa_along, sb_along, sizeof(double), sizeof(double), 0, 1.0); break;
+            case 6: sum_rows(to, pa, pb, rows, 6, sa_along, sb_along, sizeof(double), sizeof(double), 0, 1.0); break;
+            default: sum_rows(to, pa, pb, rows, 7, sa_along, sb_along, sizeof(double), sizeof(double), 0, 1.0); break;
+            }
+        } else {
+            switch (width) {
+            case 1: sum_rows(to, pa, pb, rows, 1, sa_along, sb_along, sizeof(double), sizeof(double), 1, by); break;
+            case 2: sum_rows(to, pa, pb, rows, 2, sa_along, sb_along, sizeof(double), sizeof(double), 1, by); break;
+            case 3: sum_rows(to, pa, pb, rows, 3, sa_along, sb_along, sizeof(double), sizeof(double), 1, by); break;
+            case 4: sum_rows(to, pa, pb, rows, 4, sa_along, sb_along, sizeof(double), sizeof(double), 1, by); break;
+            case 5: sum_rows(to, pa, pb, rows, 5, sa_along, sb_along, sizeof(double), sizeof(double), 1, by); break;
+            case 6: sum_rows(to, pa, pb, rows, 6, sa_along, sb_along, sizeof(double), sizeof(double), 1, by); break;
+            default: sum_rows(to, pa, pb, rows, 7, sa_along, sb_along, sizeof(double), sizeof(double), 1, by); break;
+            }
+        }
+        return;
+    }
+#endif
+    if (!divide) {
+        switch (width) {
+        case 1: sum_rows(to, pa, pb, rows, 1, sa_along, sb_along, sa_last, sb_last, 0, 1.0); break;
+        case 2: sum_rows(to, pa, pb, rows, 2, sa_along, sb_along, sa_last, sb_last, 0, 1.0); break;
+        case 3: sum_rows(to, pa, pb, rows, 3, sa_along, sb_along, sa_last, sb_last, 0, 1.0); break;
+        case 4: sum_rows(to, pa, pb, rows, 4, sa_along, sb_along, sa_last, sb_last, 0, 1.0); break;
+        case 5: sum_rows(to, pa, pb, rows, 5, sa_along, sb_along, sa_last, sb_last, 0, 1.0); break;
+        case 6: sum_rows(to, pa, pb, rows, 6, sa_along, sb_along, sa_last, sb_last, 0, 1.0); break;
+        default: sum_rows(to, pa, pb, rows, 7, sa_along, sb_along, sa_last, sb_last, 0, 1.0); break;
+        }
+    } else {
+        switch (width) {
+        case 1: sum_rows(to, pa, pb, rows, 1, sa_along, sb_along, sa_last, sb_last, 1, by); break;
+        case 2: sum_rows(to, pa, pb, rows, 2, sa_along, sb_along, sa_last, sb_last, 1, by); break;
+        case 3: sum_rows(to, pa, pb, rows, 3, sa_along, sb_along, sa_last, sb_last, 1, by); break;
+        case 4: sum_rows(to, pa, pb, rows, 4, sa_along, sb_along, sa_last, sb_last, 1, by); break;
+        case 5: sum_rows(to, pa, pb, rows, 5, sa_along, sb_along, sa_last, sb_last, 1, by); break;
+        case 6: sum_rows(to, pa, pb, rows, 6, sa_along, sb_along, sa_last, sb_last, 1, by); break;
+        default: sum_rows(to, pa, pb, rows, 7, sa_along, sb_along, sa_last, sb_last, 1, by); break;
+        }
+    }
+}
+
+static void
+row_sums_par_job(int tid, int n_threads, void *opaque)
+{
+    const row_sums_par_ctx *ctx = (const row_sums_par_ctx *)opaque;
+    int last = ctx->dimensions - 1, along = ctx->along;
+    if (ctx->outer_count >= 2) {
+        npy_intp lo, hi;
+        split_range(ctx->outer_count, tid, n_threads, &lo, &hi);
+        if (lo >= hi) {
+            return;
+        }
+        const char *pa = ctx->pa, *pb = ctx->pb;
+        npy_intp position[MOST_DIMENSIONS] = {0};
+        npy_intp rem = lo;
+        for (int axis = along - 1; axis >= 0; axis--) {
+            npy_intp idx = rem % ctx->shape[axis];
+            rem /= ctx->shape[axis];
+            position[axis] = idx;
+            if (idx != 0) {
+                pa += ctx->sa[axis] * idx;
+                if (pb != NULL) {
+                    pb += ctx->sb[axis] * idx;
+                }
+            }
+        }
+        double *to = ctx->to + lo * ctx->rows;
+        for (npy_intp item = lo; item < hi; item++) {
+            row_sums_dispatch_slice(to, pa, pb, ctx->rows, ctx->width, ctx->sa[along], ctx->sb[along],
+                                    ctx->sa[last], ctx->sb[last], ctx->adjacent, ctx->divide, ctx->by);
+            to += ctx->rows;
+            if (item + 1 < hi) {
+                for (int axis = along - 1; axis >= 0; axis--) {
+                    if (++position[axis] < ctx->shape[axis]) {
+                        pa += ctx->sa[axis];
+                        if (pb != NULL) {
+                            pb += ctx->sb[axis];
+                        }
+                        break;
+                    }
+                    pa -= ctx->sa[axis] * (ctx->shape[axis] - 1);
+                    if (pb != NULL) {
+                        pb -= ctx->sb[axis] * (ctx->shape[axis] - 1);
+                    }
+                    position[axis] = 0;
+                }
+            }
+        }
+    } else {
+        npy_intp r_lo, r_hi;
+        split_range(ctx->rows, tid, n_threads, &r_lo, &r_hi);
+        if (r_lo >= r_hi) {
+            return;
+        }
+        const char *pa = ctx->pa + r_lo * ctx->sa[along];
+        const char *pb = ctx->pb != NULL ? ctx->pb + r_lo * ctx->sb[along] : NULL;
+        row_sums_dispatch_slice(ctx->to + r_lo, pa, pb, r_hi - r_lo, ctx->width, ctx->sa[along], ctx->sb[along],
+                                ctx->sa[last], ctx->sb[last], ctx->adjacent, ctx->divide, ctx->by);
+    }
+}
+#endif
+
 static PyObject *
 fused_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count)
 {
@@ -2813,6 +4490,20 @@ fused_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count)
                    && (pb == NULL || sb[last] == sizeof(double));
 #else
     int adjacent = sa[last] == sizeof(double) && (pb == NULL || sb[last] == sizeof(double));
+#endif
+#if !defined(_WIN32)
+    {
+        npy_intp o_count = along > 0 ? outer_total(along, shape) : 1;
+        npy_intp total = PyArray_SIZE(first);
+        npy_intp units = o_count >= 2 ? o_count : rows;
+        int n_threads = choose_threads(total, units);
+        if (n_threads > 1) {
+            row_sums_par_ctx ctx = {to, pa, pb, dimensions, along, width, rows, shape, sa, sb, adjacent, divide, by, o_count};
+            unsigned int hw = 0;
+            pool_dispatch(n_threads, row_sums_par_job, &ctx, &hw);
+            return PyLong_FromLong(hw_flags_to_fe(hw));
+        }
+    }
 #endif
     hw_flags_clear();
     for (;;) {
@@ -3116,6 +4807,71 @@ redo_not_a_number_rows(double *to, const char *const *columns, const npy_intp *s
  * float is added to each of the column's elements as it is read, and rounded, and None reads them as they are.
  * `np.dstack((x - 1, y))` is the columns `x` and `y` with the addends -1.0 and None, and no array of `x - 1`.
  * Returns the exceptions raised, the additions' among them, or DECLINED for arrays it does not take. */
+#if !defined(_WIN32)
+typedef struct {
+    double *to;
+    const char *const *columns;
+    const npy_intp *lines;
+    const npy_intp *steps;
+    const double *added;
+    const char *pb;
+    npy_intp n_lines;
+    npy_intp rows;
+    int width;
+    npy_intp sb0;
+    npy_intp sb1;
+    npy_intp sb2;
+    int first;
+    int folded;
+    int adjacent;
+    int adding;
+    int divide;
+    double by;
+} stacked_par_ctx;
+
+static void
+stacked_par_job(int tid, int n_threads, void *opaque)
+{
+    const stacked_par_ctx *ctx = (const stacked_par_ctx *)opaque;
+    npy_intp lo, hi;
+    split_range(ctx->n_lines, tid, n_threads, &lo, &hi);
+    if (lo >= hi) {
+        return;
+    }
+    const char *cols[LONGEST_SUMMED_ROW];
+    for (int each = 0; each < ctx->width; each++) {
+        cols[each] = ctx->columns[each] + lo * ctx->lines[each];
+    }
+    const char *pb = ctx->pb + lo * ctx->sb0;
+    double *to = ctx->to + lo * ctx->rows;
+    for (npy_intp line = lo; line < hi; line++) {
+        int unordered;
+        if (!ctx->divide) {
+            unordered = ctx->adding
+                ? sum_stacked_line(to, cols, ctx->steps, ctx->added, pb, ctx->rows, ctx->width, ctx->sb1, ctx->sb2,
+                                   ctx->first, ctx->adjacent, 1, 0, 1.0)
+                : sum_stacked_line(to, cols, ctx->steps, ctx->added, pb, ctx->rows, ctx->width, ctx->sb1, ctx->sb2,
+                                   ctx->first, ctx->adjacent, 0, 0, 1.0);
+        } else {
+            unordered = ctx->adding
+                ? sum_stacked_line(to, cols, ctx->steps, ctx->added, pb, ctx->rows, ctx->width, ctx->sb1, ctx->sb2,
+                                   ctx->first, ctx->adjacent, 1, 1, ctx->by)
+                : sum_stacked_line(to, cols, ctx->steps, ctx->added, pb, ctx->rows, ctx->width, ctx->sb1, ctx->sb2,
+                                   ctx->first, ctx->adjacent, 0, 1, ctx->by);
+        }
+        if (unordered) {
+            redo_not_a_number_rows(to, cols, ctx->steps, ctx->added, pb, ctx->rows, ctx->width, ctx->sb1, ctx->sb2,
+                                   ctx->first, ctx->folded, ctx->divide, ctx->by);
+        }
+        to += ctx->rows;
+        pb += ctx->sb0;
+        for (int each = 0; each < ctx->width; each++) {
+            cols[each] += ctx->lines[each];
+        }
+    }
+}
+#endif
+
 static PyObject *
 fused_stacked_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count)
 {
@@ -3183,6 +4939,19 @@ fused_stacked_row_sums(PyObject *module, PyObject *const *args, Py_ssize_t count
     npy_intp rows = shape[1];
     int divide = divisor != 0;
     double by = divide ? (double)divisor : 1.0;
+#if !defined(_WIN32)
+    {
+        npy_intp total = shape[0] * shape[1];
+        int n_threads = choose_threads(total, shape[0]);
+        if (n_threads > 1) {
+            stacked_par_ctx ctx = {to, columns, lines, steps, added, pb, shape[0], rows, width,
+                                   sb[0], sb[1], sb[2], (int)first, folded, adjacent, adding, divide, by};
+            unsigned int hw = 0;
+            pool_dispatch(n_threads, stacked_par_job, &ctx, &hw);
+            return PyLong_FromLong(hw_flags_to_fe(hw));
+        }
+    }
+#endif
     hw_flags_clear();
     for (npy_intp line = 0; line < shape[0]; line++) {
         int unordered;
@@ -4199,6 +5968,14 @@ static PyMethodDef methods[] = {
      "pool_stats() -> dict of buffer pool hits, misses, cached bytes, and live blocks"},
     {"pool_reset_stats", fused_pool_reset_stats, METH_NOARGS,
      "pool_reset_stats() -> reset buffer pool hit/miss/eviction counters"},
+    {"set_threads", fused_set_threads, METH_O,
+     "set_threads(n) -> configure worker thread count for data-parallel fused execution"},
+    {"get_threads", fused_get_threads, METH_NOARGS,
+     "get_threads() -> current configured worker thread count"},
+    {"set_parallel_threshold", fused_set_parallel_threshold, METH_O,
+     "set_parallel_threshold(min_elements) -> configure minimum element count to parallelize"},
+    {"get_parallel_threshold", fused_get_parallel_threshold, METH_NOARGS,
+     "get_parallel_threshold() -> current minimum element count to parallelize"},
     {NULL, NULL, 0, NULL},
 };
 
@@ -4226,6 +6003,12 @@ PyInit__fused(void)
     if (module == NULL) {
         return NULL;
     }
+#if !defined(_WIN32)
+    if (Py_AtExit(pool_shutdown) < 0) {
+        Py_DECREF(module);
+        return NULL;
+    }
+#endif
     /* What `fuse.py` compares the answers with. */
     if (PyModule_AddIntConstant(module, "DECLINED", DECLINED) < 0
         || PyModule_AddIntConstant(module, "INVALID", FE_INVALID) < 0
