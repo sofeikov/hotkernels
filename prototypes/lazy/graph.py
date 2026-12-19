@@ -193,6 +193,10 @@ class Observer(Protocol):
 # The observer in effect, or None. One at a time; `record.py` sets it for the
 # length of a `with` block.
 observer: Observer | None = None
+# Optional callback invoked after a new pending node is registered (and, for a write,
+# after the target cell points to the new node so the old node's refcount is exact).
+# `fuse.enable(async_dispatch=True)` sets this; None adds zero overhead when disabled.
+on_deferred: Callable[["Node"], None] | None = None
 
 
 @dataclass(eq=False, slots=True, weakref_slot=True)
@@ -374,6 +378,17 @@ def leaf(value: Any, source: str = "array", kind: str = "", strict: bool = False
     return node
 
 
+def notify_deferred(node: Node) -> None:
+    """Invoke the registered `on_deferred` callback for a newly created pending node.
+
+    Args:
+        node: The pending node that was just registered (and attached to its cell for writes).
+    """
+    callback = on_deferred
+    if callback is not None:
+        callback(node)
+
+
 def deferred(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict,
              shape: tuple[int, ...], dtype: np.dtype, kind: str, strict: bool = False,
              origin: "Origin | None" = None, spec: int = 0, frame: FrameType | None = None) -> Node:
@@ -410,6 +425,8 @@ def deferred(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict
     COUNTS.deferred += 1
     if observer is not None:
         observer.made(node, name)
+    if kind != "write" and on_deferred is not None:
+        on_deferred(node)
     return node
 
 

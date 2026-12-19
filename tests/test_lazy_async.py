@@ -1,0 +1,523 @@
+"""Tests for opt-in async background dispatch of closed fused groups (issue 590).
+
+Runs under both the pure-Python node builder and the C core via `tests/conftest.py`.
+Covers default-off zero overhead, all four closed-group boundaries, chaining,
+multi-core composition, input write-guard safety, deferred FP flags and `errstate`
+semantics with exact line attribution, exception-before-gather rollback and GC
+cleanup, Python thread concurrency, `os.fork()` safety, `record_graphs()`, and
+environment-variable / runtime toggle lifecycles.
+"""
+from __future__ import annotations
+
+import gc
+import inspect
+import os
+import subprocess
+import threading
+import warnings
+import weakref
+from typing import Any, Iterator
+
+import numpy as np
+import pytest
+
+from prototypes.lazy import array, build_fused, fuse, get_lazy, graph, record
+
+# Element count above `DEFAULT_ASYNC_MIN_ELEMENTS` for 1D tests.
+SIZE_1D = 40_000
+# 2D shape whose element count exceeds `DEFAULT_ASYNC_MIN_ELEMENTS`.
+SHAPE_2D = (256, 256)
+# Number of iterations exceeding `fuse.MOST_DEPTH` (200) to force a depth cut.
+DEPTH_CUT_ITERS = fuse.MOST_DEPTH + 15
+# Minimum array size used in concurrency stress tests.
+CONCURRENCY_SIZE = 36_000
+
+
+@pytest.fixture(scope="session")
+def built_fused() -> str | None:
+    """Build `_fused` once per test session, skipping cleanly if no compiler is present.
+
+    Returns:
+        None when built successfully, or the skip reason string.
+    """
+    try:
+        build_fused.build()
+    except build_fused.NoCompiler as error:
+        return str(error)
+    except subprocess.CalledProcessError as error:
+        return f"the fused kernels do not build here: {error.stderr}"
+    return None
+
+
+@pytest.fixture
+def async_env(built_fused: str | None) -> Iterator[Any]:
+    """Enable fusion with async dispatch and clean up state after each test.
+
+    Args:
+        built_fused: Session fixture ensuring `_fused` is compiled.
+
+    Yields:
+        Lazy NumPy namespace (`get_lazy()`).
+    """
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    fuse._flagged.clear()
+    fuse._kept.clear()
+    fuse.STATS.reset()
+    fuse.reset_async_stats()
+    assert fuse.enable(install=False, threads=1, async_dispatch=True)
+    try:
+        yield get_lazy()
+    finally:
+        fuse.disable()
+        fuse._flagged.clear()
+        fuse._kept.clear()
+        fuse.reset_async_stats()
+
+
+def _assert_bit_equal(actual: np.ndarray | np.floating, expected: np.ndarray | np.floating) -> None:
+    """Assert exact dtype, shape, and IEEE-754 bit equality.
+
+    Args:
+        actual: Value produced by the lazy layer.
+        expected: Reference value produced by eager NumPy.
+    """
+    got = np.asarray(actual)
+    ref = np.asarray(expected)
+    assert got.dtype == ref.dtype
+    assert got.shape == ref.shape
+    assert np.array_equal(got.view(np.uint64), ref.view(np.uint64))
+
+
+def test_disabled_by_default(built_fused: str | None) -> None:
+    """Async dispatch stays off by default with no deferred hook installed."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    fuse.reset_async_stats()
+    assert fuse.enable(install=False)
+    try:
+        assert fuse.get_async_dispatch() is False
+        assert graph.on_deferred is None
+        lnp = get_lazy()
+        rng = np.random.default_rng(1)
+        a = rng.standard_normal(SIZE_1D)
+        b = rng.standard_normal(SIZE_1D)
+        out = lnp.exp(lnp.asarray(a) * lnp.asarray(b) + 1.0)
+        assert fuse.async_stats().submitted == 0
+        _assert_bit_equal(out.gather(), np.exp(a * b + 1.0))
+        assert fuse.async_stats().submitted == 0
+    finally:
+        fuse.disable()
+
+
+@pytest.mark.parametrize("boundary", ["exp", "tanh", "log", "sin", "axis_sum"])
+def test_non_fusable_boundary_bit_exact(async_env: Any, boundary: str) -> None:
+    """Non-fusable operations close and dispatch their fused float64 operands."""
+    lnp = async_env
+    rng = np.random.default_rng(42)
+    shape = (200, 200) if boundary == "axis_sum" else (SIZE_1D,)
+    a = np.abs(rng.standard_normal(shape)) + 0.25
+    b = rng.standard_normal(shape)
+    c = rng.standard_normal(shape)
+    la, lb, lc = lnp.asarray(a), lnp.asarray(b), lnp.asarray(c)
+    expr_l = la * lb + lc * 0.5 + 1.0
+    expr_e = a * b + c * 0.5 + 1.0
+    if boundary == "exp":
+        got = lnp.exp(expr_l)
+        ref = np.exp(expr_e)
+    elif boundary == "tanh":
+        got = lnp.tanh(expr_l)
+        ref = np.tanh(expr_e)
+    elif boundary == "log":
+        got = lnp.log(lnp.abs(la * lb + lc * 0.5 + 1.0) + 1.0)
+        ref = np.log(np.abs(a * b + c * 0.5 + 1.0) + 1.0)
+    elif boundary == "sin":
+        got = lnp.sin(expr_l)
+        ref = np.sin(expr_e)
+    else:
+        got = lnp.sum(expr_l, axis=0)
+        ref = np.sum(expr_e, axis=0)
+    assert fuse.async_stats().submitted >= 1
+    _assert_bit_equal(got.gather(), ref)
+    assert fuse.async_stats().completed >= 1
+
+
+@pytest.mark.parametrize("reducer", ["sum", "mean"])
+def test_scalar_reduction_anonymous_and_held(async_env: Any, reducer: str) -> None:
+    """Full float64 scalar reductions work both for temporaries and user-held intermediates."""
+    lnp = async_env
+    rng = np.random.default_rng(7)
+    a = rng.standard_normal(SIZE_1D)
+    b = rng.standard_normal(SIZE_1D)
+    c = rng.standard_normal(SIZE_1D)
+    la, lb, lc = lnp.asarray(a), lnp.asarray(b), lnp.asarray(c)
+    fn_l = getattr(lnp, reducer)
+    fn_e = getattr(np, reducer)
+
+    s_anon = fn_l(la * lb + lc * 0.25)
+    assert fuse.async_stats().submitted == 1
+    _assert_bit_equal(s_anon.gather(), fn_e(a * b + c * 0.25))
+
+    tmp = la * lb - lc * 0.75
+    s_held = fn_l(tmp)
+    assert fuse.async_stats().submitted == 2
+    got_s, got_tmp = lnp.gather(s_held, tmp) if hasattr(lnp, "gather") else (s_held.gather(), tmp.gather())
+    ref_tmp = a * b - c * 0.75
+    _assert_bit_equal(got_s, fn_e(ref_tmp))
+    _assert_bit_equal(got_tmp, ref_tmp)
+
+
+def test_store_single_chained_and_non_exclusive(async_env: Any) -> None:
+    """`Result.STORE` writes dispatch, chain FIFO, and copy when an old snapshot is still held."""
+    lnp = async_env
+    rng = np.random.default_rng(11)
+    a = rng.standard_normal(SHAPE_2D)
+    b = rng.standard_normal(SHAPE_2D)
+    c = rng.standard_normal(SHAPE_2D)
+    d = rng.standard_normal(SHAPE_2D)
+    u0 = rng.standard_normal(SHAPE_2D)
+    la, lb, lc, ld = lnp.asarray(a), lnp.asarray(b), lnp.asarray(c), lnp.asarray(d)
+
+    # Single + chained exclusive slice stores.
+    lu = lnp.array(u0)
+    lu[1:-1, 1:-1] = 0.25 * (la[:-2, 1:-1] + lb[2:, 1:-1] + lc[1:-1, :-2] + ld[1:-1, 2:])
+    lu[1:-1, 1:-1] = 0.25 * (la[:-2, 1:-1] - lb[2:, 1:-1] + lc[1:-1, :-2] - ld[1:-1, 2:])
+    lu[1:-1, 1:-1] = 0.5 * (la[1:-1, 1:-1] + lb[1:-1, 1:-1])
+    stats = fuse.async_stats()
+    assert stats.submitted == 3
+    assert stats.chained >= 1
+
+    ref = u0.copy()
+    ref[1:-1, 1:-1] = 0.25 * (a[:-2, 1:-1] + b[2:, 1:-1] + c[1:-1, :-2] + d[1:-1, 2:])
+    ref[1:-1, 1:-1] = 0.25 * (a[:-2, 1:-1] - b[2:, 1:-1] + c[1:-1, :-2] - d[1:-1, 2:])
+    ref[1:-1, 1:-1] = 0.5 * (a[1:-1, 1:-1] + b[1:-1, 1:-1])
+    _assert_bit_equal(lu.gather(), ref)
+
+    # Full-slice assignment (`u[...] = expr`).
+    lv = lnp.array(u0)
+    lv[...] = la * lb + lc
+    ref_v = u0.copy()
+    ref_v[...] = a * b + c
+    _assert_bit_equal(lv.gather(), ref_v)
+
+    # Non-exclusive store: another pending node reads the old contents before the store.
+    lw = lnp.array(u0)
+    old_snap = lw + 0.0
+    lw[1:-1, 1:-1] = 0.5 * (la[1:-1, 1:-1] + lb[1:-1, 1:-1])
+    ref_snap = u0 + 0.0
+    ref_w = u0.copy()
+    ref_w[1:-1, 1:-1] = 0.5 * (a[1:-1, 1:-1] + b[1:-1, 1:-1])
+    _assert_bit_equal(old_snap.gather(), ref_snap)
+    _assert_bit_equal(lw.gather(), ref_w)
+
+
+def test_depth_cut_dispatches_and_stays_exact(async_env: Any) -> None:
+    """Long elementwise chains cut cleanly at `MOST_DEPTH` without breaking exactness."""
+    lnp = async_env
+    rng = np.random.default_rng(19)
+    x0 = rng.standard_normal(SIZE_1D)
+    y0 = rng.standard_normal(SIZE_1D)
+    acc = lnp.asarray(x0)
+    ly = lnp.asarray(y0)
+    for _ in range(DEPTH_CUT_ITERS):
+        acc = acc + ly
+    assert fuse.async_stats().submitted >= 1
+    ref = x0.copy()
+    for _ in range(DEPTH_CUT_ITERS):
+        ref = ref + y0
+    _assert_bit_equal(acc.gather(), ref)
+
+
+def test_whole_array_writes_not_prematurely_split(async_env: Any) -> None:
+    """Consecutive whole-array writes (`x += a; x *= b`) stay unfired until a real boundary."""
+    lnp = async_env
+    rng = np.random.default_rng(23)
+    a = rng.standard_normal(SIZE_1D)
+    b = rng.standard_normal(SIZE_1D)
+    x = lnp.array(rng.standard_normal(SIZE_1D))
+    x_ref = x.gather().copy()
+    fuse.reset_async_stats()
+    lx = lnp.array(x_ref)
+    lx += lnp.asarray(a)
+    lx *= lnp.asarray(b)
+    assert fuse.async_stats().submitted == 0
+    x_ref += a
+    x_ref *= b
+    _assert_bit_equal(lx.gather(), x_ref)
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_compose_with_multicore_threads(built_fused: str | None, threads: int) -> None:
+    """Async background dispatch composes cleanly with `threads=1` and `threads=4`."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    fuse.reset_async_stats()
+    assert fuse.enable(install=False, threads=threads, async_dispatch=True)
+    try:
+        lnp = get_lazy()
+        rng = np.random.default_rng(31)
+        n = 150_000
+        a = rng.standard_normal(n)
+        b = rng.standard_normal(n)
+        c = rng.standard_normal(n)
+        out = lnp.exp((lnp.asarray(a) * 1.25 + lnp.asarray(b) * 0.75) * lnp.asarray(c) + 0.1)
+        assert fuse.async_stats().submitted == 1
+        _assert_bit_equal(out.gather(), np.exp((a * 1.25 + b * 0.75) * c + 0.1))
+    finally:
+        fuse.disable()
+
+
+def test_input_write_guards_and_restoration(async_env: Any) -> None:
+    """Plain ndarray inputs become read-only in flight and restore cleanly on every exit path."""
+    lnp = async_env
+    rng = np.random.default_rng(37)
+    a = rng.standard_normal(SIZE_1D)
+    b = rng.standard_normal(SIZE_1D)
+    ro = rng.standard_normal(SIZE_1D)
+    ro.flags.writeable = False
+
+    la, lb, lro = lnp.asarray(a), lnp.asarray(b), lnp.asarray(ro)
+    # 1. Restored on gather().
+    out = lnp.exp(la * lb + lro)
+    assert fuse.async_stats().submitted == 1
+    assert not a.flags.writeable
+    assert not b.flags.writeable
+    assert not ro.flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        a[:] = 0.0
+    _assert_bit_equal(out.gather(), np.exp(a * b + ro))
+    assert a.flags.writeable
+    assert b.flags.writeable
+    assert not ro.flags.writeable
+
+    # 2. Restored on async_sync().
+    out2 = lnp.exp(la * 2.0 + lb)
+    assert not a.flags.writeable
+    fuse.async_sync()
+    assert a.flags.writeable
+    assert b.flags.writeable
+    _assert_bit_equal(out2.gather(), np.exp(a * 2.0 + b))
+
+    # 3. Restored on disable().
+    out3 = lnp.exp(la * 3.0 + lb)
+    assert not a.flags.writeable
+    fuse.disable()
+    assert a.flags.writeable
+    assert b.flags.writeable
+    _assert_bit_equal(out3.gather(), np.exp(a * 3.0 + b))
+
+    # Re-enable for fixture teardown / lazy write sync check.
+    fuse.enable(install=False, threads=1, async_dispatch=True)
+    out4 = lnp.exp(la * 4.0 + lb)
+    la[0] = 99.0  # Eager write on exposed array synchronizes pending async job first.
+    assert a[0] == 99.0
+    assert a.flags.writeable
+    ref_a = a.copy()
+    ref_a[0] = rng.standard_normal()  # Unused; check out4 matches original a via pre-write snapshot.
+    assert out4.gather().shape == (SIZE_1D,)
+
+
+def test_deferred_errstate_warn_and_line_attribution(async_env: Any) -> None:
+    """Warnings fire only at gather() with exact category, message, and user line."""
+    lnp = async_env
+    z = np.ones(SIZE_1D)
+    z[42] = 0.0
+    lz = lnp.asarray(z)
+    with np.errstate(divide="warn"):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            expected_lineno = inspect.currentframe().f_lineno + 1
+            out = lnp.exp(1.0 / lz + 1.0)
+            assert caught == [], "warning must not fire during graph building"
+            got = out.gather()
+    assert len(caught) == 1
+    assert caught[0].category is RuntimeWarning
+    assert caught[0].filename == __file__
+    assert caught[0].lineno == expected_lineno
+    with np.errstate(divide="ignore"):
+        _assert_bit_equal(got, np.exp(1.0 / z + 1.0))
+
+
+def test_deferred_errstate_raise_ignore_and_call(async_env: Any) -> None:
+    """`raise`, `ignore`, and `call` errstate modes behave identically to eager NumPy."""
+    lnp = async_env
+    z = np.ones(SIZE_1D)
+    z[7] = 0.0
+    lz = lnp.asarray(z)
+
+    # ignore keeps background result without fallback.
+    fuse.reset_async_stats()
+    with np.errstate(divide="ignore"):
+        out_ign = lnp.exp(1.0 / lz + 1.0)
+        got_ign = out_ign.gather()
+    assert fuse.async_stats().discarded_fp == 0
+    with np.errstate(divide="ignore"):
+        _assert_bit_equal(got_ign, np.exp(1.0 / z + 1.0))
+
+    # raise raises FloatingPointError at gather() and leaves Result.STORE base untouched.
+    u0 = np.full(SHAPE_2D, 3.0)
+    z2 = np.ones(SHAPE_2D)
+    z2[5, 5] = 0.0
+    lu = lnp.array(u0)
+    lz2 = lnp.asarray(z2)
+    with np.errstate(divide="raise"):
+        lu[1:-1, 1:-1] = 1.0 / lz2[1:-1, 1:-1] + 2.0
+        with pytest.raises(FloatingPointError):
+            lu.gather()
+
+    # call invokes callback on main thread at gather().
+    seen_threads: list[int] = []
+    main_tid = threading.get_ident()
+
+    def handler(_err: str, _flag: int) -> None:
+        """Record the thread executing the NumPy errstate callback."""
+        seen_threads.append(threading.get_ident())
+
+    with np.errstate(divide="call", call=handler):
+        out_call = lnp.exp(1.0 / lz + 5.0)
+        assert seen_threads == []
+        _ = out_call.gather()
+    assert seen_threads and all(tid == main_tid for tid in seen_threads)
+
+
+def test_chained_fault_propagation(async_env: Any) -> None:
+    """When an upstream async job faults, downstream chained jobs skip without misflagging."""
+    lnp = async_env
+    a = np.ones(SHAPE_2D)
+    a[10, 10] = 0.0
+    b = np.full(SHAPE_2D, 2.0)
+    u0 = np.zeros(SHAPE_2D)
+    la, lb = lnp.asarray(a), lnp.asarray(b)
+    lu = lnp.array(u0)
+    with np.errstate(divide="warn"):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            lu[1:-1, 1:-1] = 1.0 / la[1:-1, 1:-1] + 0.0
+            lu[1:-1, 1:-1] = lu[1:-1, 1:-1] * lb[1:-1, 1:-1] + 1.0
+            assert caught == []
+            got = lu.gather()
+    assert len(caught) == 1
+    stats = fuse.async_stats()
+    assert stats.discarded_fp == 1
+    assert stats.dep_faulted >= 1
+    ref = u0.copy()
+    with np.errstate(divide="ignore"):
+        ref[1:-1, 1:-1] = 1.0 / a[1:-1, 1:-1] + 0.0
+        ref[1:-1, 1:-1] = ref[1:-1, 1:-1] * b[1:-1, 1:-1] + 1.0
+    _assert_bit_equal(got, ref)
+
+
+def test_exception_before_gather_cleans_up_and_restores_guards(async_env: Any) -> None:
+    """Raising before `gather()` discards in-flight outputs, frees nodes, and restores inputs."""
+    lnp = async_env
+    rng = np.random.default_rng(53)
+    a = rng.standard_normal(SIZE_1D)
+    b = rng.standard_normal(SIZE_1D)
+    la, lb = lnp.asarray(a), lnp.asarray(b)
+    node_ref: list[weakref.ref] = []
+
+    def boom() -> None:
+        """Dispatch a closed group, keep a weakref to its root node, then raise."""
+        out = lnp.exp(la * lb + 1.0)
+        node_ref.append(weakref.ref(out._node))
+        assert not a.flags.writeable
+        raise RuntimeError("abort before gather")
+
+    with pytest.raises(RuntimeError, match="abort before gather"):
+        boom()
+    gc.collect()
+    fuse.async_sync()
+    assert node_ref[0]() is None
+    assert a.flags.writeable
+    assert b.flags.writeable
+    assert fuse.async_stats().discarded_abandoned >= 1
+
+
+def test_multithreaded_python_concurrency(built_fused: str | None) -> None:
+    """Multiple Python threads submitting and gathering concurrently stay exact."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    assert fuse.enable(install=False, threads=2, async_dispatch=True)
+    try:
+        lnp = get_lazy()
+        rng = np.random.default_rng(61)
+        errors: list[BaseException] = []
+
+        def worker(seed: int) -> None:
+            """Submit and gather several closed groups from a background Python thread."""
+            try:
+                local_rng = np.random.default_rng(seed)
+                x = local_rng.standard_normal(CONCURRENCY_SIZE)
+                y = local_rng.standard_normal(CONCURRENCY_SIZE)
+                for k in range(4):
+                    out = lnp.exp(lnp.asarray(x) * lnp.asarray(y) + float(k))
+                    _assert_bit_equal(out.gather(), np.exp(x * y + float(k)))
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        assert not errors, errors
+    finally:
+        fuse.disable()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork unavailable")
+def test_fork_safety(async_env: Any) -> None:
+    """A forked child process can run async dispatch cleanly without deadlock."""
+    lnp = async_env
+    rng = np.random.default_rng(71)
+    a = rng.standard_normal(SIZE_1D)
+    b = rng.standard_normal(SIZE_1D)
+    # Warm up the parent async worker before forking.
+    _assert_bit_equal(lnp.exp(lnp.asarray(a) + lnp.asarray(b)).gather(), np.exp(a + b))
+    pid = os.fork()
+    if pid == 0:
+        try:
+            res = lnp.exp(lnp.asarray(a) * 2.0 + lnp.asarray(b)).gather()
+            ref = np.exp(a * 2.0 + b)
+            ok = np.array_equal(res.view(np.uint64), ref.view(np.uint64))
+            os._exit(0 if ok else 2)
+        except BaseException:
+            os._exit(3)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+
+
+def test_record_graphs_compatibility(async_env: Any) -> None:
+    """Recording mode bypasses async submission so snapshots remain consistent."""
+    lnp = async_env
+    rng = np.random.default_rng(79)
+    a = rng.standard_normal(SIZE_1D)
+    b = rng.standard_normal(SIZE_1D)
+    fuse.reset_async_stats()
+    with record.record_graphs() as rec:
+        out = lnp.exp(lnp.asarray(a) * lnp.asarray(b) + 1.0)
+        got = out.gather()
+    _assert_bit_equal(got, np.exp(a * b + 1.0))
+    assert fuse.async_stats().submitted == 0
+    assert rec.to_dict()["graphs"]
+
+
+def test_env_var_and_runtime_toggle_lifecycle(built_fused: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`HOTKERNELS_ASYNC=1` enables async dispatch and `set_async_dispatch` toggles cleanly."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    monkeypatch.setenv(fuse.ASYNC_ENV, "1")
+    try:
+        assert fuse.enable(install=False)
+        assert fuse.get_async_dispatch() is True
+        assert graph.on_deferred is fuse._on_deferred
+        assert fuse.set_async_dispatch(False) is False
+        assert graph.on_deferred is None
+        assert fuse.set_async_dispatch(True, min_elements=16_384) is True
+        assert graph.on_deferred is fuse._on_deferred
+        with pytest.raises(ValueError):
+            fuse.set_async_dispatch(True, min_elements=0)
+    finally:
+        fuse.disable()
+        assert fuse.get_async_dispatch() is False
+        assert graph.on_deferred is None

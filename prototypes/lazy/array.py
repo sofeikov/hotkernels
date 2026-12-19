@@ -42,7 +42,7 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 49
+CORE_VERSION = 50
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -1619,8 +1619,12 @@ def _defer_write(target: "LazyArray", name: str, perform: Callable[..., Any], op
     if len(graph.NOT_COMPUTED) >= graph.PENDING_LIMIT:
         evaluate.compute_pending(Trigger(graph.LIMIT, "the limit of pending nodes"))
     held = cell.node
-    cell.node = graph.deferred(run, name, (held,) + _snapshot_bare(read), {}, held.shape, held.dtype, rules.WRITE,
-                               strict, None, held.spec, frame)
+    node = graph.deferred(run, name, (held,) + _snapshot_bare(read), {}, held.shape, held.dtype, rules.WRITE,
+                          strict, None, held.spec, frame)
+    cell.node = node
+    # Drop `held` before notifying so `evaluate.reusable()` sees exact refcounts on the old contents.
+    held = None
+    graph.notify_deferred(node)
 
 
 def _shape_of(operand: Any) -> tuple[int, ...] | None:
