@@ -38,9 +38,11 @@
 // (hooks.py, docs/atan2-design.md).
 //
 // Under install(inexact=True), both ARM64 and x86-64 also hook the float64
-// loops of `cos`, `sin`, `exp`, `cbrt`, and `power`: clean-room kernels
+// loops of `cos`, `sin`, `exp`, `cbrt`, and `power`, and the float32 loops of
+// `cos`, `sin`, `exp`, `log`, `tanh`, and `arctan2`: clean-room kernels
 // (within 1 ULP of exact) with no dependency on any C library (hooks.py,
-// docs/lazy-inexact-design.md, docs/power-design.md).
+// docs/lazy-inexact-design.md, docs/power-design.md,
+// docs/float32-math-design.md).
 //
 // A replaced loop costs about 0.6 ns on every call it passes on to NumPy's,
 // which only ufunc.reduceat notices: it calls the loop once per run. So the
@@ -106,6 +108,8 @@ enum {
     LOOP_REMAINDER_F64,
     LOOP_ARCTAN2_F64,
     LOOP_COS_F64, LOOP_SIN_F64, LOOP_EXP_F64, LOOP_CBRT_F64,
+    LOOP_ARCTAN2_F32,
+    LOOP_COS_F32, LOOP_SIN_F32, LOOP_EXP_F32, LOOP_LOG_F32, LOOP_TANH_F32,
     LOOP_POWER_F64,
     LOOP_COUNT
 };
@@ -941,6 +945,146 @@ HK_UNARY_INEXACT_LOOP(loop_cbrt_f64, LOOP_CBRT_F64, cbrt_inexact_f64, HK_CBRT_IN
 #define LOOP_EXP_F64_WRAPPER loop_exp_f64
 #define LOOP_CBRT_F64_WRAPPER loop_cbrt_f64
 
+// -------------------------------------------------- inexact float32 math
+//
+// Under install(inexact=True), both ARM64 and x86-64 hook the float32 loops
+// of `cos`, `sin`, `exp`, `log`, `tanh`, and `arctan2`. Each kernel is a
+// clean-room leaf function within 1 ULP of exact, handles arbitrary alignment,
+// preserves IEEE-754 special values and floating-point flags, and supports
+// in-place aliasing (`out == x`, and `out == y` for `arctan2`). Strided or
+// broadcast operands are processed in blocks of ARCTAN2_BLOCK elements on the
+// stack using the float32 clear-overlap and gather/scatter helpers below.
+
+static inline const char *f32_lowest(const char *p, npy_intp n, npy_intp step) {
+    return step < 0 ? p + (n - 1) * step : p;
+}
+
+static inline size_t f32_span(npy_intp n, npy_intp step) {
+    const npy_intp stride = step < 0 ? -step : step;
+    return (size_t)((n - 1) * stride) + sizeof(float);
+}
+
+static bool f32_input_clear(const char *in, npy_intp in_step, const char *out, npy_intp out_step, npy_intp n) {
+    if (in == out && in_step == out_step) return true;
+    return hk_disjoint(f32_lowest(in, n, in_step), f32_span(n, in_step),
+                       f32_lowest(out, n, out_step), f32_span(n, out_step));
+}
+
+static const float *f32_gather(const char *p, npy_intp step, npy_intp m, float *block) {
+    if (step == (npy_intp)sizeof(float)) return (const float *)p;
+    for (npy_intp i = 0; i < m; i++) memcpy(&block[i], p + i * step, sizeof(float));
+    return block;
+}
+
+typedef void (*unary_f32_kernel_fn)(const float *, float *, size_t);
+typedef void (*arctan2_f32_kernel_fn)(const float *, const float *, float *, size_t);
+
+static void unary_f32_blocks(char **args, npy_intp n, npy_intp const *steps, unary_f32_kernel_fn kernel) {
+    float x_block[ARCTAN2_BLOCK], out_block[ARCTAN2_BLOCK];
+    const char *x = args[UNARY_IN];
+    char *out = args[UNARY_OUT];
+    const bool out_contiguous = steps[UNARY_OUT] == (npy_intp)sizeof(float);
+    for (npy_intp done = 0; done < n;) {
+        const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
+        const float *xp = f32_gather(x, steps[UNARY_IN], m, x_block);
+        float *op = out_contiguous ? (float *)out : out_block;
+        kernel(xp, op, (size_t)m);
+        if (!out_contiguous)
+            for (npy_intp i = 0; i < m; i++) memcpy(out + i * steps[UNARY_OUT], &out_block[i], sizeof(float));
+        x += m * steps[UNARY_IN];
+        out += m * steps[UNARY_OUT];
+        done += m;
+    }
+}
+
+static void dispatch_unary_inexact_f32(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data,
+                                       int loop_index, unary_f32_kernel_fn kernel, hk_kernel id) {
+    if (!hk_inexact) {
+        HK_LEAVE();
+        loops[loop_index].original(args, dimensions, steps, data);
+        return;
+    }
+    const npy_intp n = dimensions[0];
+    const npy_intp size = (npy_intp)sizeof(float);
+    const npy_intp out_step = steps[UNARY_OUT];
+    char *out = args[UNARY_OUT];
+    if (n > 0 && out_step != 0 && f32_input_clear(args[UNARY_IN], steps[UNARY_IN], out, out_step, n)) {
+        if (steps[UNARY_IN] == size && out_step == size)
+            kernel((const float *)args[UNARY_IN], (float *)out, (size_t)n);
+        else
+            unary_f32_blocks(args, n, steps, kernel);
+        hk_take(id);
+        return;
+    }
+    HK_LEAVE();
+    loops[loop_index].original(args, dimensions, steps, data);
+}
+
+#define HK_UNARY_INEXACT_F32_LOOP(wrapper, loop_index, kernel, kernel_id)                    \
+    static void wrapper(char **args, npy_intp const *dimensions, npy_intp const *steps,      \
+                        void *data) {                                                        \
+        dispatch_unary_inexact_f32(args, dimensions, steps, data, (loop_index), (kernel),    \
+                                   (kernel_id));                                             \
+    }
+
+HK_UNARY_INEXACT_F32_LOOP(loop_cos_f32, LOOP_COS_F32, cos_inexact_f32, HK_COS_INEXACT_F32)
+HK_UNARY_INEXACT_F32_LOOP(loop_sin_f32, LOOP_SIN_F32, sin_inexact_f32, HK_SIN_INEXACT_F32)
+HK_UNARY_INEXACT_F32_LOOP(loop_exp_f32, LOOP_EXP_F32, exp_inexact_f32, HK_EXP_INEXACT_F32)
+HK_UNARY_INEXACT_F32_LOOP(loop_log_f32, LOOP_LOG_F32, log_inexact_f32, HK_LOG_INEXACT_F32)
+HK_UNARY_INEXACT_F32_LOOP(loop_tanh_f32, LOOP_TANH_F32, tanh_inexact_f32, HK_TANH_INEXACT_F32)
+
+static void arctan2_f32_blocks(char **args, npy_intp n, npy_intp const *steps, arctan2_f32_kernel_fn kernel) {
+    float y_block[ARCTAN2_BLOCK], x_block[ARCTAN2_BLOCK], out_block[ARCTAN2_BLOCK];
+    const char *y = args[ARCTAN2_Y], *x = args[ARCTAN2_X];
+    char *out = args[ARCTAN2_OUT];
+    const bool out_contiguous = steps[ARCTAN2_OUT] == (npy_intp)sizeof(float);
+    for (npy_intp done = 0; done < n;) {
+        const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
+        const float *yp = f32_gather(y, steps[ARCTAN2_Y], m, y_block);
+        const float *xp = f32_gather(x, steps[ARCTAN2_X], m, x_block);
+        float *op = out_contiguous ? (float *)out : out_block;
+        kernel(yp, xp, op, (size_t)m);
+        if (!out_contiguous)
+            for (npy_intp i = 0; i < m; i++) memcpy(out + i * steps[ARCTAN2_OUT], &out_block[i], sizeof(float));
+        y += m * steps[ARCTAN2_Y];
+        x += m * steps[ARCTAN2_X];
+        out += m * steps[ARCTAN2_OUT];
+        done += m;
+    }
+}
+
+static void loop_arctan2_f32(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data) {
+    if (!hk_inexact) {
+        HK_LEAVE();
+        loops[LOOP_ARCTAN2_F32].original(args, dimensions, steps, data);
+        return;
+    }
+    const npy_intp n = dimensions[0];
+    const npy_intp size = (npy_intp)sizeof(float);
+    const npy_intp out_step = steps[ARCTAN2_OUT];
+    char *out = args[ARCTAN2_OUT];
+    if (n > 0 && out_step != 0 &&
+        f32_input_clear(args[ARCTAN2_Y], steps[ARCTAN2_Y], out, out_step, n) &&
+        f32_input_clear(args[ARCTAN2_X], steps[ARCTAN2_X], out, out_step, n)) {
+        if (steps[ARCTAN2_Y] == size && steps[ARCTAN2_X] == size && out_step == size)
+            arctan2_inexact_f32((const float *)args[ARCTAN2_Y], (const float *)args[ARCTAN2_X], (float *)out,
+                                (size_t)n);
+        else
+            arctan2_f32_blocks(args, n, steps, arctan2_inexact_f32);
+        hk_take(HK_ARCTAN2_INEXACT_F32);
+        return;
+    }
+    HK_LEAVE();
+    loops[LOOP_ARCTAN2_F32].original(args, dimensions, steps, data);
+}
+
+#define LOOP_ARCTAN2_F32_WRAPPER loop_arctan2_f32
+#define LOOP_COS_F32_WRAPPER loop_cos_f32
+#define LOOP_SIN_F32_WRAPPER loop_sin_f32
+#define LOOP_EXP_F32_WRAPPER loop_exp_f32
+#define LOOP_LOG_F32_WRAPPER loop_log_f32
+#define LOOP_TANH_F32_WRAPPER loop_tanh_f32
+
 // -------------------------------------------------- inexact float64 power
 //
 // Under install(inexact=True), both ARM64 and x86-64 hook the float64 `dd->d`
@@ -1055,6 +1199,12 @@ static void loop_power_f64(char **args, npy_intp const *dimensions, npy_intp con
 #define LOOP_SIN_F64_WRAPPER NULL
 #define LOOP_EXP_F64_WRAPPER NULL
 #define LOOP_CBRT_F64_WRAPPER NULL
+#define LOOP_ARCTAN2_F32_WRAPPER NULL
+#define LOOP_COS_F32_WRAPPER NULL
+#define LOOP_SIN_F32_WRAPPER NULL
+#define LOOP_EXP_F32_WRAPPER NULL
+#define LOOP_LOG_F32_WRAPPER NULL
+#define LOOP_TANH_F32_WRAPPER NULL
 #define LOOP_POWER_F64_WRAPPER NULL
 #endif
 
@@ -1115,6 +1265,12 @@ static hk_loop loops[LOOP_COUNT] = {
     [LOOP_SIN_F64] = {"sin", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_SIN_F64_WRAPPER, NULL},
     [LOOP_EXP_F64] = {"exp", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_EXP_F64_WRAPPER, NULL},
     [LOOP_CBRT_F64] = {"cbrt", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_CBRT_F64_WRAPPER, NULL},
+    [LOOP_ARCTAN2_F32] = {"arctan2", BINARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_ARCTAN2_F32_WRAPPER, NULL},
+    [LOOP_COS_F32] = {"cos", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_COS_F32_WRAPPER, NULL},
+    [LOOP_SIN_F32] = {"sin", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_SIN_F32_WRAPPER, NULL},
+    [LOOP_EXP_F32] = {"exp", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_EXP_F32_WRAPPER, NULL},
+    [LOOP_LOG_F32] = {"log", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_LOG_F32_WRAPPER, NULL},
+    [LOOP_TANH_F32] = {"tanh", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_TANH_F32_WRAPPER, NULL},
     [LOOP_POWER_F64] = {"power", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_POWER_F64_WRAPPER, NULL},
 };
 
@@ -1243,6 +1399,12 @@ hk_hook hk_loop_hooks[] = {
     {"loop.sin.f64", loop_apply, loop_remove, LOOP_SIN_F64, false},
     {"loop.exp.f64", loop_apply, loop_remove, LOOP_EXP_F64, false},
     {"loop.cbrt.f64", loop_apply, loop_remove, LOOP_CBRT_F64, false},
+    {"loop.arctan2.f32", loop_apply, loop_remove, LOOP_ARCTAN2_F32, false},
+    {"loop.cos.f32", loop_apply, loop_remove, LOOP_COS_F32, false},
+    {"loop.sin.f32", loop_apply, loop_remove, LOOP_SIN_F32, false},
+    {"loop.exp.f32", loop_apply, loop_remove, LOOP_EXP_F32, false},
+    {"loop.log.f32", loop_apply, loop_remove, LOOP_LOG_F32, false},
+    {"loop.tanh.f32", loop_apply, loop_remove, LOOP_TANH_F32, false},
     {"loop.power.f64", loop_apply, loop_remove, LOOP_POWER_F64, false},
 #endif
     {NULL, NULL, NULL, 0, false},

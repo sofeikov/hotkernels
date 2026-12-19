@@ -433,7 +433,12 @@ def install(inexact: bool = False, bottleneck: bool = True) -> None:
             `exp_inexact_f64`, `cbrt_inexact_f64`, `pow_int_inexact_f64`, and
             `pow_inexact_f64` for `np.arctan2`, `np.cos`, `np.sin`, `np.exp`,
             `np.cbrt`, and `np.power` / `**` (within 1 ULP of exact on both
-            ARM64 and x86-64), and the clean-room power-of-two FFT
+            ARM64 and x86-64), the clean-room float32 math kernels
+            `cos_inexact_f32`, `sin_inexact_f32`, `exp_inexact_f32`,
+            `log_inexact_f32`, `tanh_inexact_f32`, and `arctan2_inexact_f32`
+            for `np.cos`, `np.sin`, `np.exp`, `np.log`, `np.tanh`, and
+            `np.arctan2` on `float32` (within 1 ULP of exact on both
+            architectures), and the clean-room power-of-two FFT
             kernel `fft_inexact_c128` for `np.fft.fft`, `np.fft.ifft`,
             `np.fft.rfft`, and `np.fft.irfft` on `complex128`/`float64`
             (within relative L2 error `16 * eps * max(1, log2(n))` on both

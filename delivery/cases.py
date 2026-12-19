@@ -45,6 +45,7 @@ from hotkernels.hooks import (
     HAS_POWER_INEXACT,
     HAS_UNARY_INEXACT,
     LEXSORT_MIN_N,
+    LOG,
     NONZERO_1D,
     ON_ARM64,
     POW_INT_MAX_ABS_K,
@@ -54,6 +55,7 @@ from hotkernels.hooks import (
     SIN,
     SORT_STABLE_MIN_N,
     SUM_I64_MAX_N,
+    TANH,
 )
 from judge import cases as judge_cases
 from judge.spec import DEFAULT_SCALARS, Kernel, load_spec, np_dtype
@@ -11165,6 +11167,10 @@ class _DegreesTolerance:
     tolerance_ulp: int = 2
     # Unused relative-L2 bound (this tolerance is ULP-based).
     tolerance_rel_l2: object = None
+    # Modulus for cyclic angle comparison: on ARM64 macOS, atan2f(0, -x) rounds pi
+    # down to 0x40490fda (179.99998 deg) while correctly-rounded pi is 0x40490fdb
+    # (180.0 % 180 = 0.0 deg), which matches glibc on x86-64.
+    tolerance_wrap: float = 180.0
 
     @staticmethod
     def tolerance_scale(_y: np.ndarray, _x: np.ndarray) -> float:
@@ -11194,7 +11200,53 @@ def atan2_cases(inexact: bool = False) -> Iterator[Case]:
     tolerance = spec("atan2_inexact_f64") if inexact else None
     yield from _atan2_value_cases(kernel, tolerance)
     yield from _atan2_edge_cases(kernel, tolerance)
-    yield from _atan2_layout_cases(kernel, tolerance)
+    if inexact:
+        f32_kernel = "arctan2_inexact_f32" if HAS_UNARY_INEXACT else None
+        f32_tol = spec("arctan2_inexact_f32")
+        yield from _atan2_f32_value_cases(f32_kernel, f32_tol)
+        yield from _atan2_f32_edge_cases(f32_kernel, f32_tol)
+    yield from _atan2_layout_cases(kernel, tolerance, inexact=inexact)
+
+
+def _atan2_f32_value_cases(kernel: str | None, tolerance: Kernel | None) -> Iterator[Case]:
+    """Yield float32 value-class cases for `np.arctan2(y, x)` under `install(inexact=True)`."""
+    random_y = {n: partial(values, "f32", n, arg="y") for n in VALUE_SIZES}
+    random_x = {n: partial(values, "f32", n, arg="x") for n in VALUE_SIZES}
+    for n, _cls, label, make in value_arrays("f32", arg="y"):
+        yield Case(ATAN2, f"np.arctan2(y, x) f32 {label} x=random", partial(_atan2_pair, make, random_x[n]), _atan2,
+                   kernel, tolerance=tolerance)
+    for n, _cls, label, make in value_arrays("f32", arg="x"):
+        yield Case(ATAN2, f"np.arctan2(y, x) f32 {label} y=random", partial(_atan2_pair, random_y[n], make), _atan2,
+                   kernel, tolerance=tolerance)
+
+
+def _atan2_f32_edges() -> tuple[np.ndarray, np.ndarray]:
+    """Build every ordered pair of float32 edge values (zeros, infs, NaNs, axes, extremes)."""
+    vals = np.array([0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 2.0, -2.0,
+                     np.finfo(np.float32).smallest_subnormal, -np.finfo(np.float32).smallest_subnormal,
+                     np.finfo(np.float32).tiny, np.finfo(np.float32).max, -np.finfo(np.float32).max,
+                     float("inf"), float("-inf"), float("nan")], dtype=np.float32)
+    return np.repeat(vals, len(vals)), np.tile(vals, len(vals))
+
+
+def _atan2_f32_edge_cases(kernel: str | None, tolerance: Kernel | None) -> Iterator[Case]:
+    """Yield float32 edge, errstate, and large-array cases for `np.arctan2`."""
+    makers = [
+        ("every pair of edge values", _atan2_f32_edges),
+        ("signalling and negative NaNs n=1000",
+         partial(_atan2_pair, partial(unusual_nans, "f32", 1000), partial(values, "f32", 1000, arg="x"))),
+    ]
+    for label, make in makers:
+        for setting in ("raise", "warn", "ignore"):
+            yield Case(ATAN2, f"np.errstate(all={setting!r}) np.arctan2(y, x) f32 {label}", make,
+                       partial(_atan2_errstate, setting), kernel, tolerance=tolerance)
+    for n in ATAN2_LARGE_SIZES:
+        yield Case(ATAN2, f"np.arctan2(y, x) f32 n={n} normal",
+                   lambda n=n: tuple(a.astype(np.float32) for a in _atan2_normal(n)), _atan2, kernel,
+                   tolerance=tolerance)
+        yield Case(ATAN2, f"np.rad2deg(np.arctan2(y, x)) % 180 f32 n={n} gradients",
+                   lambda n=n: tuple(a.astype(np.float32) for a in _atan2_gradients(n)), _atan2_degrees, kernel,
+                   tolerance=_ATAN2_DEGREES_TOLERANCE if tolerance is not None else None)
 
 
 def _atan2_value_cases(kernel: str | None, tolerance: Kernel | None) -> Iterator[Case]:
@@ -11240,36 +11292,47 @@ def _atan2_edge_cases(kernel: str | None, tolerance: Kernel | None) -> Iterator[
 
 
 def _atan2_layout_expect(kernel: str | None, dtype: str, n: int, kind: str,
-                         y_variant: Variant, x_variant: Variant) -> str | None:
+                         y_variant: Variant, x_variant: Variant, f32_kernel: str | None = None) -> str | None:
     """Say whether the loop takes one case of the layout sweep.
 
     Args:
-        kernel: Expected kernel name for a taken call, or None when unbound.
+        kernel: Expected kernel name for a taken float64 call, or None when unbound.
         dtype: One of ATAN2_SWEPT_TYPES.
         n: Element count.
-        kind: TAKES, NEVER or MAYBE, for plain float64 arrays.
+        kind: TAKES, NEVER or MAYBE, for plain float arrays.
         y_variant: The layout of y.
         x_variant: The layout of x.
+        f32_kernel: Expected kernel name for a taken float32 call, or None when unbound.
 
     Returns:
-        The kernel's name for a plain float64 call it takes; ANY where NumPy
-        decides (another layout, a spelling that MAYBE takes, integers that
-        NumPy converts to float64 first); None otherwise, and wherever the
-        loop is not built.
+        The kernel's name for a plain call it takes; ANY where NumPy
+        decides; None otherwise, and wherever the loop is not built.
     """
-    if kernel is None or kind == NEVER or n == 0:
+    if kind == NEVER or n == 0:
         return None
     if dtype == "f64":
+        if kernel is None:
+            return None
         taken = kind == TAKES and {y_variant.name, x_variant.name} <= set(ATAN2_TAKEN_LAYOUTS) \
             and y_variant.dims == x_variant.dims
         return kernel if taken else ANY
     if dtype == "f32":
+        if f32_kernel is not None:
+            taken = kind == TAKES and {y_variant.name, x_variant.name} <= set(ATAN2_TAKEN_LAYOUTS) \
+                and y_variant.dims == x_variant.dims
+            return f32_kernel if taken else ANY
+        if kernel is None:
+            return None
         return ANY if "list" in (y_variant.name, x_variant.name) else None
+    if kernel is None:
+        return None
     return ANY
 
 
-def _atan2_layout_cases(kernel: str | None, tolerance: Kernel | None) -> Iterator[Case]:
+def _atan2_layout_cases(kernel: str | None, tolerance: Kernel | None, inexact: bool = False) -> Iterator[Case]:
     """Yield every spelling with y and then x in every layout, the other contiguous, for every swept type, empty and at the layout sizes."""
+    f32_kernel = "arctan2_inexact_f32" if (inexact and HAS_UNARY_INEXACT) else None
+    f32_tol = spec("arctan2_inexact_f32") if inexact else None
     for dtype in ATAN2_SWEPT_TYPES:
         for n in (0, *LAYOUT_SIZES):
             for text, call, kind in ATAN2_SPELLINGS:
@@ -11281,10 +11344,11 @@ def _atan2_layout_cases(kernel: str | None, tolerance: Kernel | None) -> Iterato
                     for which, y_variant, x_variant in pairs:
                         make = partial(_atan2_pair, partial(_atan2_built, dtype, n, y_variant, "y"),
                                        partial(_atan2_built, dtype, n, x_variant, "x"))
-                        case_tol = (_ATAN2_DEGREES_TOLERANCE if call is _atan2_degrees else tolerance) \
-                            if tolerance is not None else None
+                        base_tol = f32_tol if dtype == "f32" else tolerance
+                        case_tol = (_ATAN2_DEGREES_TOLERANCE if call is _atan2_degrees else base_tol) \
+                            if base_tol is not None else None
                         yield Case(ATAN2, f"{text} {dtype} n={n} {which} layout={variant.name}", make, call,
-                                   _atan2_layout_expect(kernel, dtype, n, kind, y_variant, x_variant),
+                                   _atan2_layout_expect(kernel, dtype, n, kind, y_variant, x_variant, f32_kernel),
                                    tolerance=case_tol)
 
 
@@ -11293,24 +11357,25 @@ def _atan2_built(dtype: str, n: int, variant: Variant, arg: str) -> object:
     return variant.build(values(dtype, n, arg=arg))
 
 
-# -------------------------------------------------- unary inexact float64
+# ------------------------------------------- unary inexact float64 & float32
 
-# The four unary float64 inexact math ops (`np.cos`, `np.sin`, `np.exp`,
-# `np.cbrt`), mapped to (ufunc, kernel name).
-UNARY_INEXACT_OPS: dict[str, tuple[np.ufunc, str]] = {
-    COS: (np.cos, "cos_inexact_f64"),
-    SIN: (np.sin, "sin_inexact_f64"),
-    EXP: (np.exp, "exp_inexact_f64"),
-    CBRT: (np.cbrt, "cbrt_inexact_f64"),
+# The unary inexact math ops mapped to (ufunc, {dtype: kernel name}).
+UNARY_INEXACT_OPS: dict[str, tuple[np.ufunc, dict[str, str]]] = {
+    COS: (np.cos, {"f64": "cos_inexact_f64", "f32": "cos_inexact_f32"}),
+    SIN: (np.sin, {"f64": "sin_inexact_f64", "f32": "sin_inexact_f32"}),
+    EXP: (np.exp, {"f64": "exp_inexact_f64", "f32": "exp_inexact_f32"}),
+    CBRT: (np.cbrt, {"f64": "cbrt_inexact_f64"}),
+    LOG: (np.log, {"f32": "log_inexact_f32"}),
+    TANH: (np.tanh, {"f32": "tanh_inexact_f32"}),
 }
 # Types swept in the unary inexact layout sweep.
 UNARY_INEXACT_SWEPT_TYPES = ("f64", "f32", "i64")
-# Layouts where the unary inexact loop is guaranteed to take a plain f64 call.
+# Layouts where the unary inexact loop is guaranteed to take a plain float call.
 UNARY_INEXACT_TAKEN_LAYOUTS = ("contiguous", "unaligned", "strided", "reversed", "readonly", "2d_c", "2d_f")
 # Large sizes checked for each unary inexact kernel.
 UNARY_INEXACT_LARGE_SIZES = (4096, 16384)
-# Edge values per operation for errstate checks where IEEE-754, glibc, and
-# Apple libm agree on reported floating-point flags.
+# Edge values per operation for float64 errstate checks where IEEE-754, glibc,
+# and Apple libm agree on reported floating-point flags.
 UNARY_INEXACT_ERRSTATE_VALUES: dict[str, tuple[tuple[str, tuple[float, ...]], ...]] = {
     COS: (
         ("ordinary+huge", (0.0, -0.0, 0.5, -1.5, np.pi / 2.0, float(2**20), -1e50, 1e200, float("nan"))),
@@ -11328,6 +11393,36 @@ UNARY_INEXACT_ERRSTATE_VALUES: dict[str, tuple[tuple[str, tuple[float, ...]], ..
     ),
     CBRT: (
         ("all-classes", (0.0, -0.0, 1.0, -8.0, 27.0, 1e-315, -1e-315, 1e300, float("inf"), float("-inf"), float("nan"))),
+    ),
+}
+# Edge values per operation for float32 errstate checks where macOS ARM64 and
+# Linux x86-64 NumPy agree on reported flags (omits subnormal input for exp,
+# where macOS libm and glibc disagree).
+UNARY_INEXACT_F32_ERRSTATE_VALUES: dict[str, tuple[tuple[str, tuple[float, ...]], ...]] = {
+    COS: (
+        ("ordinary+huge", (0.0, -0.0, 0.5, -1.5, np.pi / 2.0, float(2**14), -1e10, 1e30, float("nan"))),
+        ("infinities", (float("inf"), float("-inf"), 0.0, 1.0)),
+        ("subnormal", (1e-40, -1e-40, 0.0, 1.0)),
+    ),
+    SIN: (
+        ("ordinary+huge", (0.0, -0.0, 0.5, -1.5, np.pi / 2.0, float(2**14), -1e10, 1e30, float("nan"))),
+        ("infinities", (float("inf"), float("-inf"), 0.0, 1.0)),
+        ("subnormal", (1e-40, -1e-40, 0.0, 1.0)),
+    ),
+    EXP: (
+        ("ordinary+infinities", (0.0, -0.0, 1.0, -1.0, 80.0, -80.0, float("inf"), float("-inf"), float("nan"))),
+        ("overflow", (100.0, 89.0, 0.0, 1.0)),
+        ("underflow", (-105.0, -200.0, 0.0, 1.0)),
+    ),
+    LOG: (
+        ("positive+subnormal", (1.0, 0.5, 2.0, 1e-40, float(np.finfo(np.float32).smallest_subnormal),
+                                float("inf"), float("nan"))),
+        ("zero", (0.0, -0.0, 1.0)),
+        ("negative", (-1.0, -1e-40, float("-inf"), 1.0)),
+    ),
+    TANH: (
+        ("all-classes", (0.0, -0.0, 2.0**-12, -2.0**-12, 0.625, -0.625, 9.010913, 9.010914, -20.0, 20.0,
+                         1e-40, -1e-40, float("inf"), float("-inf"), float("nan"))),
     ),
 }
 
@@ -11353,19 +11448,24 @@ def _unary_errstate(ufunc: np.ufunc, setting: str, x: np.ndarray) -> np.ndarray:
         return ufunc(x)
 
 
-def _unary_arr(vals: tuple[float, ...]) -> tuple[np.ndarray]:
-    """Return a 1-tuple containing a float64 array of `vals`."""
-    return (np.array(vals, dtype=np.float64),)
+def _unary_arr(vals: tuple[float, ...], dtype: object = np.float64) -> tuple[np.ndarray]:
+    """Return a 1-tuple containing an array of `vals` in `dtype`."""
+    return (np.array(vals, dtype=dtype),)
 
 
-def _unary_large(op: str, n: int) -> tuple[np.ndarray]:
-    """Build a large float64 input exercising the vector fast path of `op`."""
+def _unary_large(op: str, n: int, dtype: object = np.float64) -> tuple[np.ndarray]:
+    """Build a large input exercising the vector fast path of `op`."""
     rng = np.random.default_rng(SEED + n)
     if op == EXP:
-        return (rng.uniform(-700.0, 700.0, n),)
+        hi = 80.0 if dtype == np.float32 else 700.0
+        return (rng.uniform(-hi, hi, n).astype(dtype),)
+    if op == LOG:
+        return (rng.uniform(0.01, 100.0, n).astype(dtype),)
+    if op == TANH:
+        return (rng.uniform(-10.0, 10.0, n).astype(dtype),)
     if op == CBRT:
-        return (rng.standard_normal(n),)
-    return (rng.uniform(-100.0, 100.0, n),)
+        return (rng.standard_normal(n).astype(dtype),)
+    return (rng.uniform(-100.0, 100.0, n).astype(dtype),)
 
 
 def _unary_built(dtype: str, n: int, variant: Variant) -> tuple[object]:
@@ -11374,45 +11474,55 @@ def _unary_built(dtype: str, n: int, variant: Variant) -> tuple[object]:
 
 
 def unary_inexact_cases(op: str) -> Iterator[Case]:
-    """Yield the `delivery check` cases for one unary float64 inexact math op under `install(inexact=True)`.
+    """Yield the `delivery check` cases for one unary inexact math op under `install(inexact=True)`.
 
     Args:
-        op: One of COS, SIN, EXP, CBRT.
+        op: One of COS, SIN, EXP, CBRT, LOG, TANH.
 
     Yields:
         The cases covering value classes, errstate flags, layouts, and overlap.
     """
-    ufunc, kernel_name = UNARY_INEXACT_OPS[op]
-    kernel = kernel_name if HAS_UNARY_INEXACT else None
-    tolerance = spec(kernel_name)
-    for n, _cls, label, make in value_arrays("f64", arg="x"):
-        yield Case(op, f"np.{op}(x) f64 {label}", partial(_made, make), partial(_unary_call, ufunc), kernel,
-                   tolerance=tolerance)
-    for label, vals in UNARY_INEXACT_ERRSTATE_VALUES[op]:
-        for setting in ("raise", "warn", "ignore"):
-            yield Case(op, f"np.errstate(all={setting!r}) np.{op}(x) f64 {label}", partial(_unary_arr, vals),
-                       partial(_unary_errstate, ufunc, setting), kernel, tolerance=tolerance)
-    for n in UNARY_INEXACT_LARGE_SIZES:
-        yield Case(op, f"np.{op}(x) f64 n={n} large", partial(_unary_large, op, n), partial(_unary_call, ufunc), kernel,
-                   tolerance=tolerance)
-        yield Case(op, f"np.{op}(x, out=x) f64 n={n} in place", partial(_unary_large, op, n),
-                   partial(_unary_inplace, ufunc), kernel, tolerance=tolerance)
-    yield Case(op, f"np.{op}(x[1:], out=x[:-1]) f64 overlap", partial(_unary_large, op, 64),
-               partial(_unary_overlap, ufunc), ANY, tolerance=tolerance)
+    ufunc, by_dtype = UNARY_INEXACT_OPS[op]
+    for dtype, kernel_name in by_dtype.items():
+        np_dt = np.float64 if dtype == "f64" else np.float32
+        kernel = kernel_name if HAS_UNARY_INEXACT else None
+        tolerance = spec(kernel_name)
+        errstate_map = UNARY_INEXACT_ERRSTATE_VALUES if dtype == "f64" else UNARY_INEXACT_F32_ERRSTATE_VALUES
+        for n, _cls, label, make in value_arrays(dtype, arg="x"):
+            yield Case(op, f"np.{op}(x) {dtype} {label}", partial(_made, make), partial(_unary_call, ufunc), kernel,
+                       tolerance=tolerance)
+        for label, vals in errstate_map[op]:
+            for setting in ("raise", "warn", "ignore"):
+                yield Case(op, f"np.errstate(all={setting!r}) np.{op}(x) {dtype} {label}",
+                           partial(_unary_arr, vals, np_dt), partial(_unary_errstate, ufunc, setting), kernel,
+                           tolerance=tolerance)
+        for n in UNARY_INEXACT_LARGE_SIZES:
+            yield Case(op, f"np.{op}(x) {dtype} n={n} large", partial(_unary_large, op, n, np_dt),
+                       partial(_unary_call, ufunc), kernel, tolerance=tolerance)
+            yield Case(op, f"np.{op}(x, out=x) {dtype} n={n} in place", partial(_unary_large, op, n, np_dt),
+                       partial(_unary_inplace, ufunc), kernel, tolerance=tolerance)
+        yield Case(op, f"np.{op}(x[1:], out=x[:-1]) {dtype} overlap", partial(_unary_large, op, 64, np_dt),
+                   partial(_unary_overlap, ufunc), ANY, tolerance=tolerance)
+    f64_tol = spec(by_dtype["f64"]) if "f64" in by_dtype else None
+    f32_tol = spec(by_dtype["f32"]) if "f32" in by_dtype else None
+    has_any = HAS_UNARY_INEXACT
     for dtype in UNARY_INEXACT_SWEPT_TYPES:
+        dtype_tol = f32_tol if dtype == "f32" else (f64_tol or f32_tol)
         for n in (0, *LAYOUT_SIZES):
             for variant in variants_for(dtype, n):
-                if kernel is None or n == 0:
+                if not has_any or n == 0:
                     expect = None
-                elif dtype == "f64":
-                    expect = kernel if variant.name in UNARY_INEXACT_TAKEN_LAYOUTS else ANY
+                elif dtype in by_dtype:
+                    expect = by_dtype[dtype] if variant.name in UNARY_INEXACT_TAKEN_LAYOUTS else ANY
                 elif dtype == "f32":
-                    expect = ANY if "list" in variant.name else None
+                    expect = ANY if ("f64" in by_dtype and "list" in variant.name) else None
+                elif dtype == "f64":
+                    expect = None
                 else:
-                    expect = ANY
+                    expect = ANY if "f64" in by_dtype else (ANY if "list" in variant.name else None)
                 yield Case(op, f"np.{op}(x) {dtype} n={n} layout={variant.name}",
                            partial(_unary_built, dtype, n, variant), partial(_unary_call, ufunc), expect,
-                           tolerance=tolerance)
+                           tolerance=dtype_tol)
 
 
 # -------------------------------------------------- inexact float64 power
@@ -15397,6 +15507,8 @@ INEXACT_OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "cos": partial(unary_inexact_cases, COS),
     "sin": partial(unary_inexact_cases, SIN),
     "exp": partial(unary_inexact_cases, EXP),
+    "log": partial(unary_inexact_cases, LOG),
+    "tanh": partial(unary_inexact_cases, TANH),
     "cbrt": partial(unary_inexact_cases, CBRT),
     "power": power_inexact_cases,
     "fft": partial(fft_inexact_cases, "fft"),

@@ -975,6 +975,23 @@ COS_INEXACT_F64 = "cos_inexact_f64" if HAS_UNARY_INEXACT else None
 SIN_INEXACT_F64 = "sin_inexact_f64" if HAS_UNARY_INEXACT else None
 EXP_INEXACT_F64 = "exp_inexact_f64" if HAS_UNARY_INEXACT else None
 CBRT_INEXACT_F64 = "cbrt_inexact_f64" if HAS_UNARY_INEXACT else None
+COS_INEXACT_F32 = "cos_inexact_f32" if HAS_UNARY_INEXACT else None
+SIN_INEXACT_F32 = "sin_inexact_f32" if HAS_UNARY_INEXACT else None
+EXP_INEXACT_F32 = "exp_inexact_f32" if HAS_UNARY_INEXACT else None
+LOG_INEXACT_F32 = "log_inexact_f32" if HAS_UNARY_INEXACT else None
+TANH_INEXACT_F32 = "tanh_inexact_f32" if HAS_UNARY_INEXACT else None
+ARCTAN2_INEXACT_F32 = "arctan2_inexact_f32" if HAS_UNARY_INEXACT else None
+
+
+def _positive_f32(n: int) -> tuple[np.ndarray]:
+    """Build positive float32 values in `[0.01, 100.0]` for timing `np.log`."""
+    return (_rng(n).uniform(0.01, 100.0, n).astype(np.float32),)
+
+
+def _two_f32(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build two standard normal float32 arrays for timing `np.arctan2`."""
+    rng = _rng(n)
+    return (rng.standard_normal(n).astype(np.float32), rng.standard_normal(n).astype(np.float32))
 POW_INT_INEXACT_F64 = "pow_int_inexact_f64" if HAS_POWER_INEXACT else None
 POW_INEXACT_F64 = "pow_inexact_f64" if HAS_POWER_INEXACT else None
 
@@ -1192,6 +1209,12 @@ TAKEN: tuple[Timed, ...] = (
     Timed("sin", "np.sin(x)", "float64", partial(_floats, np.float64), np.sin, SIN_INEXACT_F64, inexact=True),
     Timed("exp", "np.exp(x)", "float64", partial(_floats, np.float64), np.exp, EXP_INEXACT_F64, inexact=True),
     Timed("cbrt", "np.cbrt(x)", "float64", partial(_floats, np.float64), np.cbrt, CBRT_INEXACT_F64, inexact=True),
+    Timed("cos", "np.cos(x)", "float32", partial(_floats, np.float32), np.cos, COS_INEXACT_F32, inexact=True),
+    Timed("sin", "np.sin(x)", "float32", partial(_floats, np.float32), np.sin, SIN_INEXACT_F32, inexact=True),
+    Timed("exp", "np.exp(x)", "float32", partial(_floats, np.float32), np.exp, EXP_INEXACT_F32, inexact=True),
+    Timed("log", "np.log(x)", "float32", _positive_f32, np.log, LOG_INEXACT_F32, inexact=True),
+    Timed("tanh", "np.tanh(x)", "float32", partial(_floats, np.float32), np.tanh, TANH_INEXACT_F32, inexact=True),
+    Timed("arctan2", "np.arctan2(y, x)", "float32", _two_f32, np.arctan2, ARCTAN2_INEXACT_F32, inexact=True),
     Timed("power", "x ** 3", "float64", _positive_floats, lambda x: x**3, POW_INT_INEXACT_F64, inexact=True),
     Timed("power", "x ** 7", "float64", _positive_floats, lambda x: x**7, POW_INT_INEXACT_F64, inexact=True),
     Timed("power", "x ** 2.4", "float64", _positive_floats, lambda x: x**2.4, POW_INEXACT_F64, inexact=True),

@@ -93,6 +93,11 @@ typedef enum {
     // np.cos, np.sin, np.exp, np.cbrt on float64: clean-room <= 1 ULP on both
     // architectures under install(inexact=True) (hook_loop.c).
     HK_COS_INEXACT_F64, HK_SIN_INEXACT_F64, HK_EXP_INEXACT_F64, HK_CBRT_INEXACT_F64,
+    // np.cos, np.sin, np.exp, np.log, np.tanh, np.arctan2 on float32:
+    // clean-room <= 1 ULP from exact on both architectures under
+    // install(inexact=True) (hook_loop.c, docs/float32-math-design.md).
+    HK_COS_INEXACT_F32, HK_SIN_INEXACT_F32, HK_EXP_INEXACT_F32, HK_LOG_INEXACT_F32, HK_TANH_INEXACT_F32,
+    HK_ARCTAN2_INEXACT_F32,
     // np.power / ** on float64: clean-room <= 1 ULP on both architectures under
     // install(inexact=True) (hook_loop.c, docs/power-design.md).
     HK_POW_INT_INEXACT_F64, HK_POW_INEXACT_F64,
@@ -951,6 +956,11 @@ PyObject *hk_try_clip(PyObject *array, PyObject *lo, PyObject *hi, PyObject *out
 #define HK_SIN_INEXACT_F64_ALIAS 1
 #define HK_EXP_INEXACT_F64_ALIAS 1
 #define HK_CBRT_INEXACT_F64_ALIAS 1
+#define HK_COS_INEXACT_F32_ALIAS 1
+#define HK_SIN_INEXACT_F32_ALIAS 1
+#define HK_EXP_INEXACT_F32_ALIAS 1
+#define HK_LOG_INEXACT_F32_ALIAS 1
+#define HK_TANH_INEXACT_F32_ALIAS 1
 #define HK_POW_INT_INEXACT_F64_ALIAS 1
 #define HK_POW_INEXACT_F64_ALIAS 1
 
