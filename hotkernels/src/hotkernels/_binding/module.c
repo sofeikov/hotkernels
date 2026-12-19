@@ -41,6 +41,8 @@ const char *const hk_kernel_names[HK_KERNEL_COUNT] = {
     "unique_radix_i64", "unique_radix_i32",
     "atan2_f64", "atan2_inexact_f64",
     "cos_inexact_f64", "sin_inexact_f64", "exp_inexact_f64", "cbrt_inexact_f64",
+    "tanh_inexact_f64", "log_inexact_f64", "log1p_inexact_f64", "tan_inexact_f64",
+    "hypot_inexact_f64",
     "cos_inexact_f32", "sin_inexact_f32", "exp_inexact_f32", "log_inexact_f32", "tanh_inexact_f32",
     "arctan2_inexact_f32",
     "pow_int_inexact_f64", "pow_inexact_f64",

@@ -127,7 +127,7 @@ ATAN2_INEXACT_ULP = 1
 # float32 inexact math loops (`np.cos`, `np.sin`, `np.exp`, `np.log`, `np.tanh`,
 # `np.arctan2`): clean-room kernels on both ARM64 and x86-64 under
 # install(inexact=True).
-COS, SIN, EXP, CBRT, LOG, TANH = "cos", "sin", "exp", "cbrt", "log", "tanh"
+COS, SIN, EXP, CBRT, LOG, TANH, LOG1P, TAN, HYPOT = "cos", "sin", "exp", "cbrt", "log", "tanh", "log1p", "tan", "hypot"
 HAS_UNARY_INEXACT = ON_ARM64 or ON_X86_64
 UNARY_INEXACT_NOT_BUILT = "ARM64 and x86-64 only: see docs/lazy-inexact-design.md"
 # Maximum ULP difference from NumPy allowed by each unary inexact probe.
@@ -140,6 +140,13 @@ COS_INEXACT_ULP = 1
 SIN_INEXACT_ULP = 1
 EXP_INEXACT_ULP = 1
 CBRT_INEXACT_ULP = 4
+TANH_INEXACT_ULP = 1
+LOG_INEXACT_ULP = 1
+LOG1P_INEXACT_ULP = 1
+# tan_inexact_f64 is <= 0.66 ULP from exact tan(x); macOS ARM64 libm deviates
+# up to 2.5 ULP from exact (4 ULP bound, matching cbrt_inexact_f64).
+TAN_INEXACT_ULP = 4
+HYPOT_INEXACT_ULP = 1
 COS_F32_INEXACT_ULP = 5
 SIN_F32_INEXACT_ULP = 5
 EXP_F32_INEXACT_ULP = 5
@@ -839,6 +846,106 @@ def _cbrt_probe() -> list[np.ndarray]:
     ], dtype=np.float64)
     x = np.concatenate([ordinary, edges])
     return [np.cbrt(x), np.cbrt(x[::2]), np.cbrt(x[::-1]), np.cbrt(x, out=x)]
+
+
+def _tanh_probe() -> list[np.ndarray]:
+    """Probe the float64 tanh loop on ordinary, switch, saturation, special, strided, and in-place inputs.
+
+    Avoids subnormals (though NumPy raises no flag on them) so install() stays
+    flag-free under `np.errstate`.
+
+    Returns:
+        The results of `np.tanh(x)`, `np.tanh(x[::2])`, `np.tanh(x[::-1])`, and
+        `np.tanh(x, out=x)`, in that order.
+    """
+    rng = np.random.default_rng(PROBE_UNARY_SEED + 3)
+    ordinary = rng.uniform(-10.0, 10.0, PROBE_UNARY_N)
+    edges = np.array([
+        0.0, -0.0, 2.0**-28, -2.0**-28, 0.75, -0.75, 19.0, 20.0, -20.0,
+        float("inf"), float("-inf"), float("nan"),
+    ], dtype=np.float64)
+    x = np.concatenate([ordinary, edges])
+    return [np.tanh(x), np.tanh(x[::2]), np.tanh(x[::-1]), np.tanh(x, out=x)]
+
+
+def _log_probe() -> list[np.ndarray]:
+    """Probe the float64 log loop on positive, boundary, special, strided, and in-place inputs.
+
+    Keeps finite inputs strictly positive so install() raises no flag under
+    `np.errstate`.
+
+    Returns:
+        The results of `np.log(x)`, `np.log(x[::2])`, `np.log(x[::-1])`, and
+        `np.log(x, out=x)`, in that order.
+    """
+    rng = np.random.default_rng(PROBE_UNARY_SEED + 4)
+    ordinary = rng.uniform(0.01, 100.0, PROBE_UNARY_N)
+    edges = np.array([
+        1.0, 0.5, 2.0, math.e, math.sqrt(0.5), math.sqrt(2.0), 1e-100, 1e100,
+        float("inf"), float("nan"),
+    ], dtype=np.float64)
+    x = np.concatenate([ordinary, edges])
+    return [np.log(x), np.log(x[::2]), np.log(x[::-1]), np.log(x, out=x)]
+
+
+def _log1p_probe() -> list[np.ndarray]:
+    """Probe the float64 log1p loop on small, general, huge, special, strided, and in-place inputs.
+
+    Keeps finite inputs strictly above -1.0 and omits subnormals so install()
+    raises no flag under `np.errstate`.
+
+    Returns:
+        The results of `np.log1p(x)`, `np.log1p(x[::2])`, `np.log1p(x[::-1])`,
+        and `np.log1p(x, out=x)`, in that order.
+    """
+    rng = np.random.default_rng(PROBE_UNARY_SEED + 5)
+    ordinary = rng.uniform(-0.5, 10.0, PROBE_UNARY_N)
+    edges = np.array([
+        0.0, -0.0, -0.25, 0.25, math.sqrt(0.5) - 1.0, math.sqrt(2.0) - 1.0,
+        1e-15, -1e-15, 2.0**53, 1e100, float("inf"), float("nan"),
+    ], dtype=np.float64)
+    x = np.concatenate([ordinary, edges])
+    return [np.log1p(x), np.log1p(x[::2]), np.log1p(x[::-1]), np.log1p(x, out=x)]
+
+
+def _tan_probe() -> list[np.ndarray]:
+    """Probe the float64 tan loop on ordinary, huge, special, strided, and in-place inputs.
+
+    Avoids `±inf` and subnormals so install() raises no flag under `np.errstate`.
+
+    Returns:
+        The results of `np.tan(x)`, `np.tan(x[::2])`, `np.tan(x[::-1])`, and
+        `np.tan(x, out=x)`, in that order.
+    """
+    rng = np.random.default_rng(PROBE_UNARY_SEED + 6)
+    ordinary = rng.uniform(-100.0, 100.0, PROBE_UNARY_N)
+    edges = np.array([
+        0.0, -0.0, math.pi / 4.0, -math.pi / 4.0, math.pi / 2.0, -math.pi / 2.0,
+        math.pi, -math.pi, 1e-100, -1e-100, float(2**20), float(-(2**20)),
+        1e12, -1e50, 1e200, float("nan"),
+    ], dtype=np.float64)
+    x = np.concatenate([ordinary, edges])
+    return [np.tan(x), np.tan(x[::2]), np.tan(x[::-1]), np.tan(x, out=x)]
+
+
+def _hypot_probe() -> list[np.ndarray]:
+    """Probe the float64 hypot loop on ordinary, scaled, special, strided, broadcast, and in-place inputs.
+
+    Omits overflowing pairs and subnormal pairs so install() raises no flag
+    under `np.errstate`.
+
+    Returns:
+        The results of `np.hypot(x, y)`, `np.hypot(x[::2], y[1::2])`,
+        `np.hypot(x[::-1], 3.0)`, and `np.hypot(x, y, out=x)`, in that order.
+    """
+    rng = np.random.default_rng(PROBE_UNARY_SEED + 7)
+    ox = rng.standard_normal(PROBE_UNARY_N) * 10.0
+    oy = rng.standard_normal(PROBE_UNARY_N) * 10.0
+    ex = np.array([0.0, -0.0, 3.0, 1e200, 1e-200, 1e100, float("inf"), 1.0, float("nan"), 1.0], dtype=np.float64)
+    ey = np.array([0.0, -0.0, 4.0, 1e200, 1e-200, 1e-100, 1.0, float("-inf"), 1.0, float("nan")], dtype=np.float64)
+    x = np.concatenate([ox, ex])
+    y = np.concatenate([oy, ey])
+    return [np.hypot(x, y), np.hypot(x[::2], y[1::2]), np.hypot(x[::-1], 3.0), np.hypot(x, y, out=x)]
 
 
 def _unary_trig_f32_probe(ufunc: np.ufunc) -> list[np.ndarray]:
@@ -2614,6 +2721,11 @@ HOOKS: tuple[Hook, ...] = (
         Hook("loop.sin.f64", INNER_LOOP, (Probe("sin_inexact_f64", partial(_unary_trig_probe, np.sin), inexact=True, ulp=SIN_INEXACT_ULP),)),
         Hook("loop.exp.f64", INNER_LOOP, (Probe("exp_inexact_f64", _exp_probe, inexact=True, ulp=EXP_INEXACT_ULP),)),
         Hook("loop.cbrt.f64", INNER_LOOP, (Probe("cbrt_inexact_f64", _cbrt_probe, inexact=True, ulp=CBRT_INEXACT_ULP),)),
+        Hook("loop.tanh.f64", INNER_LOOP, (Probe("tanh_inexact_f64", _tanh_probe, inexact=True, ulp=TANH_INEXACT_ULP),)),
+        Hook("loop.log.f64", INNER_LOOP, (Probe("log_inexact_f64", _log_probe, inexact=True, ulp=LOG_INEXACT_ULP),)),
+        Hook("loop.log1p.f64", INNER_LOOP, (Probe("log1p_inexact_f64", _log1p_probe, inexact=True, ulp=LOG1P_INEXACT_ULP),)),
+        Hook("loop.tan.f64", INNER_LOOP, (Probe("tan_inexact_f64", _tan_probe, inexact=True, ulp=TAN_INEXACT_ULP),)),
+        Hook("loop.hypot.f64", INNER_LOOP, (Probe("hypot_inexact_f64", _hypot_probe, inexact=True, ulp=HYPOT_INEXACT_ULP),)),
         Hook("loop.arctan2.f32", INNER_LOOP, (Probe("arctan2_inexact_f32", _arctan2_f32_probe, inexact=True, ulp=ATAN2_F32_INEXACT_ULP),)),
         Hook("loop.cos.f32", INNER_LOOP, (Probe("cos_inexact_f32", partial(_unary_trig_f32_probe, np.cos), inexact=True, ulp=COS_F32_INEXACT_ULP),)),
         Hook("loop.sin.f32", INNER_LOOP, (Probe("sin_inexact_f32", partial(_unary_trig_f32_probe, np.sin), inexact=True, ulp=SIN_F32_INEXACT_ULP),)),
@@ -3148,6 +3260,16 @@ KERNELS: tuple[KernelInfo, ...] = (
                unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
     KernelInfo("cbrt_inexact_f64", "np.cbrt", "float64", CBRT, ("loop.cbrt.f64",),
                unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("tanh_inexact_f64", "np.tanh", "float64", TANH, ("loop.tanh.f64",),
+               unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("log_inexact_f64", "np.log", "float64", LOG, ("loop.log.f64",),
+               unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("log1p_inexact_f64", "np.log1p", "float64", LOG1P, ("loop.log1p.f64",),
+               unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("tan_inexact_f64", "np.tan", "float64", TAN, ("loop.tan.f64",),
+               unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("hypot_inexact_f64", "np.hypot", "float64", HYPOT, ("loop.hypot.f64",),
+               unbound_reason=None if HAS_UNARY_INEXACT else UNARY_INEXACT_NOT_BUILT),
     # Clean-room float32 math kernels (<= 1 ULP from exact) on ARM64 and
     # x86-64 under install(inexact=True) (docs/float32-math-design.md).
     KernelInfo("cos_inexact_f32", "np.cos", "float32", COS, ("loop.cos.f32",),

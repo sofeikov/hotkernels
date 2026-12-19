@@ -97,9 +97,12 @@ typedef enum {
     // np.arctan2 on float64: exact on ARM64, clean-room <= 1 ULP on both
     // architectures under install(inexact=True) (hook_loop.c).
     HK_ATAN2_F64, HK_ATAN2_INEXACT_F64,
-    // np.cos, np.sin, np.exp, np.cbrt on float64: clean-room <= 1 ULP on both
-    // architectures under install(inexact=True) (hook_loop.c).
+    // np.cos, np.sin, np.exp, np.cbrt, np.tanh, np.log, np.log1p, np.tan, np.hypot
+    // on float64: clean-room <= 1 ULP from exact on both architectures under
+    // install(inexact=True) (hook_loop.c).
     HK_COS_INEXACT_F64, HK_SIN_INEXACT_F64, HK_EXP_INEXACT_F64, HK_CBRT_INEXACT_F64,
+    HK_TANH_INEXACT_F64, HK_LOG_INEXACT_F64, HK_LOG1P_INEXACT_F64, HK_TAN_INEXACT_F64,
+    HK_HYPOT_INEXACT_F64,
     // np.cos, np.sin, np.exp, np.log, np.tanh, np.arctan2 on float32:
     // clean-room <= 1 ULP from exact on both architectures under
     // install(inexact=True) (hook_loop.c, docs/float32-math-design.md).
