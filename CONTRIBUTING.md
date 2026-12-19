@@ -118,7 +118,7 @@ The macOS jobs of a pull request run on the maintainer's own Mac when it is onli
 
 - A newer push to a pull request cancels its unfinished run. On `main` the running run finishes and a newer push replaces the one still waiting.
 - A change to documentation alone (Markdown anywhere, `docs/`, `docsite/`) skips the test jobs; they show as skipped.
-- On a pull request, `numpy-range` runs only when the change touches what it checks on ARM64, and the per-architecture `judge check` kernels run only when the change touches `judge/`, those four kernels, or the lock. The rules are in [`.github/scripts/ci-scope.sh`](.github/scripts/ci-scope.sh).
+- On a pull request, package jobs (`delivery`, `delivery-linux`, `numpy-tests-linux`, `binding-guard-pages`, `binding-sanitize`) run only when the change touches `hotkernels/`, `kernels/`, `delivery/`, `judge/`, or shared lock/build/workflow files. Lazy jobs (`replay`, `replay-linux`, and `tests/test_lazy_laws.py` in `judge`) run only when the change touches `prototypes/lazy/`, `tests/test_lazy_*.py`, `tests/conftest.py`, `judge/`, or those shared files. `numpy-range` runs only when the change touches what it checks on ARM64, and the per-architecture `judge check` kernels run only when the change touches `judge/`, those four kernels, or the lock. The rules are in [`.github/scripts/ci-scope.sh`](.github/scripts/ci-scope.sh).
 - To run every job on any branch: `gh workflow run ci.yml --ref <branch>`.
 
 The same Mac runs `.github/workflows/nightly.yml` at 02:00 UTC: it times the workloads, then the lazy layer's fusion corpus four ways, and pushes both runs to the `perf-history` branch. A night when the Mac is offline or busy has no run.
