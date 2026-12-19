@@ -1210,6 +1210,21 @@ def _ix_lists(n: int) -> tuple:
     return (list(range(n)), list(range(IX_COLUMNS)))
 
 
+# Fewest elements for which `rng.standard_normal` takes the fused PCG64 + Ziggurat
+# loop (STANDARD_NORMAL_MIN_N in hook_random.c).
+STANDARD_NORMAL_MIN_N = 256
+
+
+def _rng_size(n: int) -> tuple[np.random.Generator, int]:
+    """Return a seeded PCG64 Generator and 1D element count for timing `rng.standard_normal`."""
+    return (np.random.default_rng(SEED), n)
+
+
+def _rng_matrix(n: int) -> tuple[np.random.Generator, tuple[int, int]]:
+    """Return a seeded PCG64 Generator and `(n // 4, 4)` shape for timing `rng.standard_normal`."""
+    return (np.random.default_rng(SEED), (max(1, n // 4), 4))
+
+
 def _ix_mask_list(n: int) -> tuple:
     """Build the arguments of np.ix_ left to NumPy: a list of `n` bools, a mask, and a list of IX_COLUMNS ints."""
     return ((_rng(n).random(n) < HALF).tolist(), list(range(IX_COLUMNS)))
@@ -1336,6 +1351,10 @@ TAKEN: tuple[Timed, ...] = (
           "flatnonzero_bool", sizes=FLATNONZERO_SIZES),
     Timed("ix_", "np.ix_(rows, cols)", f"lists of n and {IX_COLUMNS} Python ints", _ix_lists, np.ix_, "ix_i64",
           sizes=IX_SIZES),
+    Timed("standard_normal", "rng.standard_normal(n)", "float64, PCG64",
+          _rng_size, lambda rng, size: rng.standard_normal(size), "standard_normal_f64", min_n=STANDARD_NORMAL_MIN_N),
+    Timed("standard_normal", "rng.standard_normal((n // 4, 4))", "float64, PCG64",
+          _rng_matrix, lambda rng, shape: rng.standard_normal(shape), "standard_normal_f64", min_n=STANDARD_NORMAL_MIN_N),
     Timed("nanmean", "np.nanmean(x)", "float64, 10% NaN", _floats_with_nans, np.nanmean, "nanmean_f64"),
     Timed("nanvar", "np.nanvar(x)", "float64, 10% NaN", _floats_with_nans, np.nanvar, "nanvar_f64"),
     Timed("nanvar", "np.nanstd(x)", "float64, 10% NaN", _floats_with_nans, np.nanstd, "nanvar_f64"),

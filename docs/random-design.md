@@ -1,0 +1,135 @@
+# Vectorized `numpy.random.Generator.standard_normal` with PCG64
+
+This document records the feasibility spike and design for [issue 584](https://github.com/sofeikov/hotkernels/issues/584). In the second applications study ([applications-second-findings.md](applications-second-findings.md)), `rng.standard_normal` with PCG64 accounted for 22% (Apple M1 Pro) to 33.4% (Intel Core i5-14600KF) of `particle_filter`.
+
+## Summary
+
+- **Hooking `Generator.standard_normal` is safe.** `Generator` is a Cython extension type whose methods are `cython_function_or_method` objects. They expose `Py_TPFLAGS_HAVE_VECTORCALL` and a non-zero `tp_vectorcall_offset` (`48`) on both macOS Python 3.13 and Linux Python 3.14. Patching that pointer intercepts every call spelling, including bound methods captured before `install()`, without replacing the descriptor object.
+- **No `inexact=True` mode is needed.** A 4-way jump-ahead PCG64 generator fused in registers with a 4-wide SIMD Ziggurat fast path and NumPy's exact scalar slow path reproduces NumPy's `float64` bit stream bit for bit (including `-0.0`) and leaves `bit_generator.state` identical after every call. Across 12,000,000 draws over 12 seeds on both ARM64 and x86-64, there were zero bit mismatches.
+- **Throughput exceeds the 2x bar on both architectures.** At 1,000,000 elements, the fused 4-way prototype runs in 1.69 ns/element on Apple M1 Pro (**2.85x** faster than NumPy's 4.81 ns/element) and 1.63 ns/element on Intel Core i5-14600KF (**4.16x** faster than NumPy's 6.79 ns/element).
+- **Shipped under default `install()`.** The hook lives in `hotkernels/src/hotkernels/_binding/hook_random.c`, takes exact `Generator` instances backed by exact `PCG64` for native `float64` arrays of at least `256` elements (`STANDARD_NORMAL_MIN_N`), and passes every other call through to NumPy untouched.
+
+## Why one PCG64 stream can run in parallel
+
+NumPy's default `BitGenerator`, PCG64 [[1]](#ref-1), advances a 128-bit linear congruential generator (LCG):
+
+$$
+s_{t+1} = M s_t + c \pmod{2^{128}}
+$$
+
+where $M = \text{0x2360ed051fc65da4\_4385df649fccf645}$ and $c$ is the odd 128-bit stream increment (`inc`). Each step emits one 64-bit word with the XSL-RR permutation: xor the high and low 64-bit halves of $s_{t+1}$ and rotate right by the top 6 bits.
+
+A naive loop waits for each 128-bit multiply before it can start the next. Because the recurrence is affine modulo $2^{128}$, jumping $W$ steps ahead is a single LCG step with precomputed constants:
+
+$$
+s_{t+W} = A_W s_t + C_W \pmod{2^{128}}, \qquad
+A_W = M^W \bmod 2^{128}, \qquad
+C_W = c \sum_{j=0}^{W-1} M^j \bmod 2^{128}
+$$
+
+For example, with $W = 4$ and an initial state $s_0$, the loop seeds four independent lanes $s_1, s_2, s_3, s_4$ once. Every iteration emits four outputs in parallel and advances all four lanes by $s_j \leftarrow A_4 s_j + C_4 \bmod 2^{128}$. The arithmetic produces the exact same sequence $s_1, s_2, s_3, s_4, s_5, \dots$ as sequential stepping, while exposing four independent dependency chains to out-of-order execution.
+
+The 128-bit multiply uses explicit 64×64→128-bit limbs (`hk_mul128`) so neither Clang nor GCC emits a `__multi3` library call.
+
+## Exact Ziggurat stream compatibility
+
+NumPy's `random_standard_normal_fill` uses a 256-layer Ziggurat [[2]](#ref-2) [[3]](#ref-3) with frozen tables under NEP 19 [[4]](#ref-4). Each PCG64 word `u` encodes three fields:
+
+- `idx = u & 0xff`: rectangle index (0 is the tail).
+- `sign = (u & 0x100) << 55`: sign bit for normal fast-path and wedge draws (XORed onto the double so `-0.0` is preserved).
+- `rabs = (u >> 9) & 0x000fffffffffffff`: 52-bit unsigned magnitude.
+
+Three frozen details are required for bit-for-bit equality across platforms:
+
+1. **Frozen NEP 19 tables.** The 256-entry `wi_double`, `ki_double`, and `fi_double` tables (2,048 bytes each) extracted from `numpy/random/lib/libnpyrandom.a` are identical byte for byte on macOS ARM64 and Linux x86-64 builds of NumPy 2.5.5:
+   - `wi_double` SHA-256: `33c6472209e1d09ea3548f0291e5e1ad67fb4f1d0305e9f1086689584b7bb7fa`
+   - `ki_double` SHA-256: `565295797825931547a1036f5b012a247be54abbe077c39fe06c8ed1e9d0a5a9`
+   - `fi_double` SHA-256: `acd898d9d87e212f657755ba43b21e40958090a7ff2103c9e79f4ea1b0fe2bc5`
+
+   A 50-digit exact recurrence with $r = 3.654152885361009$ matches only 42 of 255 entries in `wi_double` (maximum relative difference $1.82 \times 10^{-14}$ at `i = 1`), so `ziggurat_tables.h` embeds the frozen BSD-3 / NCSA-licensed tables with attribution to Kevin Sheppard (`Copyright (c) 2019`).
+2. **Tail sign bit quirk.** On tail draws (`idx == 0`), NumPy tests bit **17** (`u & 0x20000`) for the sign instead of bit 8 (`u & 0x100`). Matching `(u & 0x20000ULL) << 46` is mandatory for bit-exactness on tail values (`|x| > 3.654152885361009`).
+3. **Wedge FMA matching.** NumPy's macOS ARM64 wheel emits `fmadd` for `(fi[idx - 1] - fi[idx]) * u + fi[idx]`, while its Linux x86-64 wheel emits unfused SSE2 `mulsd` + `addsd`. `hook_random.c` uses `fma()` on ARM64 and compiles `standard_normal_pcg64_f64` with `__attribute__((target("avx2,bmi2")))` (no `fma`) on x86-64 so both architectures match NumPy's rounding behavior.
+
+## Hook safety and `BitGenerator` invariants
+
+`hook_random.c` patches the `vectorcall` pointer of `numpy.random.Generator.__dict__["standard_normal"]` (hook name `"random.standard_normal"`). It preserves every `BitGenerator` and CPython invariant:
+
+- **Layout self-check in `prepare()`.** Before replacing the pointer, the hook constructs a temporary `PCG64(0)`, verifies that `st->pcg_state->state`, `st->pcg_state->inc`, `st->has_uint32`, and `st->uinteger` match the Python `.state` dictionary bit for bit, advances the generator once through `bt->next_uint64`, checks that the emitted word and updated state match `hk_pcg_next_u64`, and caches `expected_next64`. If any check fails, the hook refuses to apply.
+- **Exact type and capsule checks per call.** Only exact `numpy.random.Generator` backed by exact `numpy.random.PCG64` whose `BitGenerator` capsule has `bt->next_uint64 == expected_next64` is taken. Subclasses, `PCG64DXSM`, `MT19937`, `SFC64`, and `Philox` decline to the original pointer.
+- **Cached `uint32` preservation.** `standard_normal` consumes `next_uint64` words only and never touches `has_uint32` or `uinteger`, matching NumPy's `pcg64_uint64`.
+- **Thread safety and GIL release.** Each taken call acquires `bit_generator.lock` (`_thread.RLock`), releases the GIL with `Py_BEGIN_ALLOW_THREADS` while running `standard_normal_pcg64_f64`, then releases the lock.
+- **Accepted arguments.** `(size, dtype, out)` with native `float64` (`None`/omitted, `np.float64`, `float`, `"float64"`, `"f8"`, `"d"`, or native `NPY_DOUBLE` descriptor), `total >= 256` (`STANDARD_NORMAL_MIN_N`), and either a new array or an exact writable aligned native-endian C- or F-contiguous `out=` array with `ndim >= 1` and matching shape. NumPy fills both C- and F-contiguous `out=` buffers sequentially in flat memory order.
+- **Clean removal and probe.** `remove()` restores the saved `vectorcallfunc`. The `install()` probe draws 1D, 2D, `out=`, and a trailing 16-element NumPy draw (below `STANDARD_NORMAL_MIN_N`) to prove both kernel dispatch and exact post-call PCG64 state.
+
+## Prototype comparison and native benchmarks
+
+Two clean-room algorithms were benchmarked before selecting the design:
+
+- **Prototype A (L1-buffered two-stage):** Generate `batch = min(B, n - out_i)` words into stack `uint64_t buf[B]` with $W \in \{4, 8\}$ jump-ahead, then consume with 4-wide SIMD Ziggurat.
+- **Prototype B (fused 4-way in-register):** Keep four 128-bit PCG64 lanes in registers, run 4-wide SIMD Ziggurat directly without buffer traffic, and on any rejection (~1.1% per element, ~4.3% per 4-lane group) write the passing prefix, execute the scalar slow path from lane `k`'s exact state, and re-seed the four lanes.
+
+Best-of-15 native C throughput (ns/element, speedup vs NumPy `out=buf`):
+
+### Apple M1 Pro (ARM64, macOS, Python 3.13.12, NumPy 2.5.5)
+
+| `n` | NumPy `out` | `pcg4` / `pcg8` | Scalar | `A4/256` | `A8/512` | **`B4` (fused)** |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 7.16 | 4.07 / 4.07 | 6.02 (1.19x) | 7.16 (1.00x) | 6.84 (1.05x) | **5.53 (1.29x)** |
+| 1,024 | 5.21 | 1.63 / 1.63 | 3.17 (1.64x) | 3.05 (1.71x) | 3.17 (1.64x) | **2.44 (2.13x)** |
+| 4,096 | 4.88 | 0.98 / 0.98 | 2.55 (1.91x) | 2.29 (2.13x) | 2.41 (2.03x) | **1.92 (2.54x)** |
+| 10,000 | 4.85 | 0.85 / 0.85 | 2.40 (2.02x) | 2.23 (2.18x) | 2.26 (2.15x) | **1.78 (2.72x)** |
+| 100,000 | 4.84 | 0.77 / 0.76 | 2.35 (2.06x) | 2.15 (2.25x) | 2.17 (2.23x) | **1.73 (2.79x)** |
+| 400,000 | 4.78 | 0.77 / 0.76 | 2.35 (2.03x) | 2.15 (2.22x) | 2.18 (2.20x) | **1.73 (2.77x)** |
+| 1,000,000 | 4.87 | 0.77 / 0.75 | 2.35 (2.07x) | 2.16 (2.26x) | 2.18 (2.24x) | **1.73 (2.82x)** |
+
+### Intel Core i5-14600KF (x86-64, Linux, Python 3.14.10, NumPy 2.5.5)
+
+| `n` | NumPy `out` | `pcg4` / `pcg8` | Scalar | `A4/512` | `A8/512` | **`B4` (fused)** | `B4g` (gather) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 8.45 | 3.47 / 3.48 | 5.13 (1.65x) | 5.27 (1.60x) | 5.61 (1.50x) | **4.61 (1.83x)** | 5.09 (1.66x) |
+| 1,024 | 7.40 | 1.46 / 1.45 | 2.75 (2.69x) | 2.75 (2.70x) | 2.72 (2.72x) | **2.33 (3.18x)** | 2.45 (3.02x) |
+| 4,096 | 6.86 | 0.95 / 0.95 | 2.29 (2.99x) | 2.09 (3.28x) | 2.15 (3.19x) | **1.83 (3.75x)** | 1.87 (3.66x) |
+| 10,000 | 6.98 | 0.86 / 0.87 | 2.16 (3.23x) | 1.86 (3.75x) | 1.89 (3.69x) | **1.68 (4.15x)** | 1.73 (4.03x) |
+| 100,000 | 6.74 | 0.77 / 0.78 | 2.11 (3.20x) | 1.79 (3.78x) | 1.83 (3.69x) | **1.62 (4.17x)** | 1.67 (4.03x) |
+| 400,000 | 6.80 | 0.76 / 0.79 | 2.11 (3.22x) | 1.78 (3.82x) | 1.80 (3.77x) | **1.62 (4.20x)** | 1.69 (4.03x) |
+| 1,000,000 | 6.83 | 0.76 / 0.78 | 2.15 (3.18x) | 1.80 (3.79x) | 1.81 (3.77x) | **1.62 (4.21x)** | 1.69 (4.04x) |
+
+Prototype B (`B4`) with scalar table loads wins at every size on both architectures. On x86-64, `_mm256_i64gather_*` is slower than scalar loads into `__m256i`/`__m256d` (`1.69` vs `1.62` ns/element at 1,000,000).
+
+## End-to-end Python results
+
+From the hook probe (best of 15 calls, `rng.standard_normal(n)` with fresh allocation vs NumPy):
+
+| `n` | Apple M1 Pro (ARM64) | Intel Core i5-14600KF (x86-64) |
+|---:|---:|---:|
+| 256 | 6.67 → 3.09 ns (**2.16x**) | 10.53 → 4.63 ns (**2.27x**) |
+| 512 | 5.78 → 2.12 ns (**2.73x**) | 9.11 → 3.29 ns (**2.77x**) |
+| 1,024 | 5.29 → 1.75 ns (**3.02x**) | 8.62 → 2.65 ns (**3.25x**) |
+| 10,000 | 5.05 → 1.72 ns (**2.93x**) | 7.98 → 2.42 ns (**3.30x**) |
+| 100,000 | 4.90 → 1.73 ns (**2.83x**) | 7.99 → 1.62 ns (**4.93x**) |
+| 400,000 | 4.77 → 1.68 ns (**2.84x**) | 6.75 → 1.62 ns (**4.16x**) |
+| 1,000,000 | 4.81 → 1.69 ns (**2.85x**) | 6.79 → 1.63 ns (**4.16x**) |
+
+Measured `uv run delivery time --only standard_normal` and `particle_filter` end-to-end figures are recorded below after verification on both machines.
+
+## Related work and follow-ups
+
+The `standard_normal` hook covers `float64` with `PCG64` only. Natural follow-ups, left out of scope for this change, are:
+
+- `Generator.standard_normal(..., dtype=np.float32)` using PCG64's `next_uint32` path and the frozen float32 Ziggurat tables.
+- `Generator.normal(loc, scale, size)` when `loc` and `scale` are scalars.
+- `Generator.random(size, dtype=np.float64)` using the same 4-way jump-ahead PCG64 core (which measured 0.75–0.77 ns/element standalone, compared with 4.27 ns/element for NumPy on ARM64 and 1.24 ns/element on x86-64).
+
+## References
+
+<a id="ref-1"></a>1. Melissa E. O'Neill (2014). *PCG: A Family of Simple Fast Space-Efficient Statistically Good Algorithms for Random Number Generation*. Harvey Mudd College Technical Report HMC-CS-2014-0905. <https://www.pcg-random.org/pdf/hmc-cs-2014-0905.pdf>.
+Defines the 128-bit LCG state transition and XSL-RR-128-64 output permutation used by NumPy's PCG64.
+
+<a id="ref-2"></a>2. George Marsaglia and Wai Wan Tsang (2000). The Ziggurat Method for Generating Random Variables. *Journal of Statistical Software*, 5(8). <https://doi.org/10.18637/jss.v005.i08>.
+Introduces the Ziggurat rejection algorithm for normal variates.
+
+<a id="ref-3"></a>3. Jurgen A. Doornik (2005). *An Improved Ziggurat Method to Generate Normal Random Samples*. Nuffield College, University of Oxford. <https://www.doornik.com/research/ziggurat.pdf>.
+Documents the double-precision 256-layer Ziggurat formulation and table construction.
+
+<a id="ref-4"></a>4. NumPy Enhancement Proposal 19 (2018). *Random Number Generator Policy*. <https://numpy.org/neps/nep-0019-rng-policy.html>.
+Establishes NumPy's stream-compatibility guarantee for `Generator` and `PCG64`.

@@ -231,6 +231,15 @@ PROBE_ATAN2_SPECIALS = (
     0xFFF8000000001234, 0x7FF8000000000000, 0x3FF0000000000000, 0xBFF8000000000000,
 )
 
+# Fewest elements for which `rng.standard_normal` takes the fused PCG64 + Ziggurat
+# loop (STANDARD_NORMAL_MIN_N in hook_random.c).
+STANDARD_NORMAL_MIN_N = 256
+# Seed and sizes of the `rng.standard_normal` probe.
+PROBE_RANDOM_SEED = 584
+PROBE_RANDOM_N = 1024
+PROBE_RANDOM_SHAPE = (16, 20)
+PROBE_RANDOM_TAIL = 16
+
 # Element count of a probe array. Large enough for every size threshold in
 # the binding, small enough that install() stays fast.
 PROBE_N = 1000
@@ -2788,6 +2797,24 @@ def _lane_flags() -> tuple[bool, np.ndarray, np.ndarray]:
     return raised, result, a + a
 
 
+def _random_standard_normal() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Probe the `random.standard_normal` hook across 1D, 2D, `out=`, and a trailing NumPy draw.
+
+    The trailing 16-element draw is below STANDARD_NORMAL_MIN_N, so NumPy serves
+    it and any drift in post-call PCG64 state fails the probe.
+
+    Returns:
+        The 1D draw, 2D draw, filled `out=` buffer, and trailing NumPy draw.
+    """
+    rng = np.random.default_rng(PROBE_RANDOM_SEED)
+    a = rng.standard_normal(PROBE_RANDOM_N)
+    b = rng.standard_normal(PROBE_RANDOM_SHAPE)
+    out = np.empty(PROBE_RANDOM_SHAPE, dtype=np.float64)
+    rng.standard_normal(out=out)
+    tail = rng.standard_normal(PROBE_RANDOM_TAIL)
+    return a, b, out, tail
+
+
 # Every hook, in the order install() applies them: the deepest first.
 HOOKS: tuple[Hook, ...] = (
     Hook("slot.argmax.f32", TYPE_SLOT, (Probe("argmax_f32", partial(_argext_method, np.float32, "argmax", 1.0)),)),
@@ -3215,6 +3242,8 @@ HOOKS: tuple[Hook, ...] = (
            module=BOTTLENECK_MODULE)
       for function in ("nanmean", "nanstd", "nanmin", "nanmax")),
     Hook("bottleneck.nanmedian", BOTTLENECK, (Probe("nanmedian_f64", _bn_nanmedian),), module=BOTTLENECK_MODULE),
+    # Cython method hook on numpy.random.Generator.standard_normal (PCG64, float64).
+    Hook("random.standard_normal", FUNCTION, (Probe("standard_normal_f64", _random_standard_normal),)),
     # The ufunc lane, last: the inner-loop hooks above can change which loop
     # NumPy hands it.
     Hook("ufunc.call", UFUNC, (
@@ -3583,4 +3612,7 @@ KERNELS: tuple[KernelInfo, ...] = (
     # The selection of np.median over the numbers among all the elements:
     # `bn.nanmedian(a)`, as Astropy's sigma clipping calls it.
     KernelInfo("nanmedian_f64", "bn.nanmedian", "float64", "bn.nanmedian", ("bottleneck.nanmedian",), builtin=True),
+    # Fused 4-way PCG64 + SIMD Ziggurat for `rng.standard_normal`, exact bit stream.
+    KernelInfo("standard_normal_f64", "rng.standard_normal", "float64", "standard_normal",
+               ("random.standard_normal",), builtin=True),
 )

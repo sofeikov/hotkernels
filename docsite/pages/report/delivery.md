@@ -148,6 +148,7 @@ A call passed on by one hook can meet another below it, and the deeper hook make
 | `x < y`, `x < 0.5`, `x == y`, `x != 0.5` and the other comparisons on float64 | Ufunc call, then the inner loop of `less`, `greater`, `equal` or the rest (Apple Silicon) | A loop of the binding's at every size, `less_f64` and five more: up to 16,384 elements the lane calls it as the loop NumPy would, above that NumPy does |
 | `bn.nanmean`, `bn.nanstd`, `bn.nanmin`, `bn.nanmax` | bottleneck | A `*_cols_f64` kernel when the kept axis is contiguous, a `*_rows_f64` kernel when the reduced one is, a `*_all_f64` kernel for `axis=None` or a one-dimensional array |
 | `bn.nanmedian(a)` | bottleneck | A loop of the binding's, `nanmedian_f64`: the median's selection over the numbers |
+| `rng.standard_normal(size)` | function (`hook_random.c`) | A loop of the binding's, `standard_normal_f64`: fused 4-way jump-ahead PCG64 + SIMD Ziggurat, exact bit stream and state |
 
 Which element types and arguments each one takes is in [the table of Get started]([[ root ]]start/#what-gets-faster), and with every condition the binding tests in [Which hook serves which kernel](https://github.com/sofeikov/hotkernels/blob/main/docs/delivery-design.md#which-hook-serves-which-kernel), in the design of the binding. Try it here. The figure below encodes the binding's rules: the hooks a call meets, the checks each one makes, and what serves it.
 

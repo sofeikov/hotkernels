@@ -317,6 +317,10 @@ LIMITS: tuple[Limit, ...] = (
     Limit("POW_INT_MAX_ABS_K",
           mirrors=(Mirror(ROUTER_JS, "POW_INT_MAX_ABS_K"), Mirror(HOOKS_PY, "POW_INT_MAX_ABS_K")),
           quotes=(Quote(START_MD, "np.power("), Quote(DESIGN_MD, "np.power("), Quote(PACKAGE_README))),
+    Limit("STANDARD_NORMAL_MIN_N",
+          mirrors=(Mirror(ROUTER_JS, "STANDARD_NORMAL_MIN_N"), Mirror(HOOKS_PY, "STANDARD_NORMAL_MIN_N"),
+                   Mirror(CASES_PY, "STANDARD_NORMAL_MIN_N"), Mirror(TIMING_PY, "STANDARD_NORMAL_MIN_N")),
+          quotes=(Quote(START_MD, "rng.standard_normal("),)),
 )
 
 # What the check compares, copy by copy, as its report lists it.
@@ -641,6 +645,8 @@ def call_patterns(kernel: Kernel, compare_operators: dict[str, str]) -> list[re.
             patterns.add(rf"\.{re.escape(name)}\b")
         elif kind == "bottleneck":
             patterns.add(rf"\b{re.escape(name)}\b")
+        elif kind == "random":
+            patterns.add(rf"rng\.{re.escape(name)}\b")
         elif kind == "loop":
             patterns.add(rf"np\.{re.escape(name)}\b")
             if name in compare_operators:
