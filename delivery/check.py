@@ -212,7 +212,8 @@ def capture(case: Case, arguments: tuple | None = None, guarded: bool = False) -
                    arguments if case.tolerance else None)
 
 
-def _arrays_match_tolerance(a: object, b: object, ulp: int, scale: np.ndarray | None) -> bool:
+def _arrays_match_tolerance(a: object, b: object, ulp: int, scale: np.ndarray | None,
+                            wrap: float | None = None) -> bool:
     """Compare two values recursively, allowing `ulp` ULP on finite floating-point elements.
 
     Args:
@@ -221,6 +222,8 @@ def _arrays_match_tolerance(a: object, b: object, ulp: int, scale: np.ndarray | 
         ulp: Allowed difference in units in the last place.
         scale: Per-element scale magnitude array, or None to use the larger
             of the two elements compared.
+        wrap: Optional modulus for cyclic comparisons (for example `180.0` for
+            angles modulo 180 degrees), or None for linear distance.
 
     Returns:
         True when both values have matching types, shapes and dtypes, exact
@@ -229,7 +232,7 @@ def _arrays_match_tolerance(a: object, b: object, ulp: int, scale: np.ndarray | 
     if type(a) is not type(b):
         return False
     if isinstance(a, (tuple, list)):
-        return len(a) == len(b) and all(_arrays_match_tolerance(x, y, ulp, scale) for x, y in zip(a, b))
+        return len(a) == len(b) and all(_arrays_match_tolerance(x, y, ulp, scale, wrap) for x, y in zip(a, b))
     if isinstance(a, np.floating):
         a = np.asarray(a)
         b = np.asarray(b)
@@ -246,7 +249,11 @@ def _arrays_match_tolerance(a: object, b: object, ulp: int, scale: np.ndarray | 
             magnitude = np.maximum(np.abs(a), np.abs(b))
         else:
             magnitude = np.minimum(np.abs(scale), np.finfo(a.dtype).max).astype(a.dtype)
-        close = np.abs(b - a) <= ulp * np.spacing(magnitude)
+        diff = np.abs(b - a)
+        if wrap is not None:
+            period = np.asarray(wrap, dtype=a.dtype)
+            diff = np.minimum(diff, np.abs(period - diff))
+        close = diff <= ulp * np.spacing(magnitude)
     return bool(np.where(special, identical, close).all())
 
 
@@ -302,7 +309,8 @@ def _within_tolerance(case: Case, expected: Outcome, got: Outcome) -> bool:
     scale = None
     if case.tolerance.tolerance_scale is not None:
         scale = np.asarray(case.tolerance.tolerance_scale(*(np.asarray(a).ravel() for a in case.make())), dtype=np.float64)
-    return _arrays_match_tolerance(expected.raw, got.raw, case.tolerance.tolerance_ulp, scale)
+    wrap = getattr(case.tolerance, "tolerance_wrap", None)
+    return _arrays_match_tolerance(expected.raw, got.raw, case.tolerance.tolerance_ulp, scale, wrap)
 
 
 def _arguments_within_tolerance(case: Case, expected: Outcome, got: Outcome) -> bool:
@@ -744,6 +752,15 @@ def installation_checks() -> Summary:
                          (np.exp, "exp_inexact_f64"), (np.cbrt, "cbrt_inexact_f64")):
         ufunc(np.ones(1000))
         checks.append((f"inexact {ufunc.__name__} is taken under install(inexact=True)",
+                       binding.counters()[0][kname] == 1))
+    np.arctan2(np.ones(1000, dtype=np.float32), np.ones(1000, dtype=np.float32))
+    checks.append(("inexact float32 arctan2 is taken under install(inexact=True)",
+                   binding.counters()[0]["arctan2_inexact_f32"] == 1))
+    for ufunc, kname in ((np.cos, "cos_inexact_f32"), (np.sin, "sin_inexact_f32"),
+                         (np.exp, "exp_inexact_f32"), (np.log, "log_inexact_f32"),
+                         (np.tanh, "tanh_inexact_f32")):
+        ufunc(np.ones(1000, dtype=np.float32))
+        checks.append((f"inexact float32 {ufunc.__name__} is taken under install(inexact=True)",
                        binding.counters()[0][kname] == 1))
     np.power(np.full(1000, 1.5), 3)
     checks.append(("inexact power (int k) is taken under install(inexact=True)",

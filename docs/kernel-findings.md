@@ -1365,6 +1365,27 @@ Built for [issue 507](https://github.com/sofeikov/hotkernels/issues/507) on both
 - **`fft_smooth_inexact_c128` (2-3-5 smooth composite `1..1,048,576`):** Deterministic Stockham radix order (all 4s, optional 2, all 3s, all 5s) with generalized even/odd-`half` real unpack/pack for even `rfft`/`irfft` down to `n = 6`: `1.63x` vs naive C / `4.48x` vs NumPy on M1 Pro (`1.69x` / `6.18x` on i5-14600KF), and `1.26x–12.1x` vs NumPy from Python (`12..960,000`).
 - **`fft_inexact_c64` (power-of-two `complex64`/`float32` `1..1,048,576`, single and batched `axis=-1`):** Processes 4 interleaved `complex64` butterflies per `ymm` / 2 per NEON `ld2` with `|v| >= 2^97` (`0x70000000`) decline: `2.53x` vs naive C / `10.9x` vs NumPy on M1 Pro (`3.07x` / `18.6x` on i5-14600KF), and `1.52x–16.4x` vs NumPy from Python including `2.24x–12.4x` on batched `axis=-1`.
 
+## Clean-room inexact float32 math (`cos_inexact_f32`, `sin_inexact_f32`, `exp_inexact_f32`, `log_inexact_f32`, `tanh_inexact_f32`, `arctan2_inexact_f32`)
+
+Built for [issue 574](https://github.com/sofeikov/hotkernels/issues/574): six clean-room, table-free leaf assembly kernels on both ARM64 NEON and x86-64 AVX2+FMA, installed only with `hotkernels.install(inexact=True)` (design, accuracy, and Python timings in [docs/float32-math-design.md](float32-math-design.md)).
+
+| Kernel | Method | Accuracy vs exact | M1 Pro: 1M vs NumPy (vs C) | i5-14600KF: 1M vs NumPy (vs C) |
+|---|---|---|---|---|
+| `cos_inexact_f32` | 4-term 10-bit Cody–Waite + `TwoSum` + unified degree-4-in-$r^2$ poly + 192-bit Payne–Hanek fallback | $\le 1$ ULP | 1.91x (7.54x) | 1.26x (9.01x) |
+| `sin_inexact_f32` | Same unified single-polynomial core with input sign XOR | $\le 1$ ULP | 1.85x (6.78x) | 1.20x (8.66x) |
+| `exp_inexact_f32` | `MAGIC_BIAS = 0x4b40007f` + degree-6 minimax + `float64` transition bands | $\le 1$ ULP | 4.98x (4.72x) | 3.71x (12.8x) |
+| `log_inexact_f32` | Centered `OFF = 0x3f3504f3` + degree-10 2-way Horner (no table, no division) | $\le 1$ ULP | 5.06x (4.67x) | 4.23x (8.48x) |
+| `tanh_inexact_f32` | Branchless pre-FP integer masking + degree-11 small poly / `1 - 2/(exp(2a)+1)` | $\le 1$ ULP | 1.20x (3.76x) | 2.56x (5.82x) |
+| `arctan2_inexact_f32` | Octant reduction + `r_lo` residual + degree-9 odd minimax + `float64` promotion | $\le 1$ ULP | 8.64x (8.48x) | 8.98x (9.58x) |
+
+Key findings:
+
+- **Single `fdiv.4s` beats `frecpe`+2 NR on Apple M1 Pro.** In `tanh_inexact_f32`, replacing `fdiv.4s` with `frecpe.4s` plus two `frecps.4s` refinement steps regressed in both 8-wide (3.76x → 3.35x vs naive C) and 4-wide (3.76x → 3.22x) loops, so ARM64 keeps `Lvec4` with `fdiv.4s`.
+- **Platform `atan2f(0.0f, -x)` rounding differs by 1 ULP.** macOS ARM64 `libm` returns `0x40490fda` (`3.1415925f`), whereas Linux glibc and correctly rounded `float32` $\pi$ give `0x40490fdb` (`3.1415927f`). Both kernels return `0x40490fdb`, and `delivery/cases.py` compares `rad2deg(arctan2) % 180` modulo 180°.
+- **x86-64 scalar `cos`/`sin` must square `r` in `float32` for `FE_UNDERFLOW`.** Promoting `r` to `float64` before squaring suppresses the underflow flag that `.Lvec8` and glibc raise on subnormal inputs (`1e-40`, `1e-20`). One `vmulss xmm3, xmm1, xmm1` aligns `.Lscalar` with `.Lvec8`.
+- **x86-64 close-output stall at 4M–16M.** On Intel Core i5-14600KF, placing the output 16 bytes behind the input stays near 1.0x up to 1M elements and drops to 0.25x–0.53x at 4M–16M elements (even for `exp` and `log` with `.Lvec16` load-ahead), while remaining 1.84x–3.74x faster than naive C.
+- **NumPy 2.5.5 uses Intel SVML `_la` on AVX-512 CPUs.** On AVX-512 x86-64 runners, NumPy dispatches `float32` `cos`, `sin`, `exp`, `log`, `tanh`, and `arctan2` to low-accuracy SVML loops (`svml_z0_*_s_la.s`), which deviate up to 4 ULP from exact. The specs and install-time probes therefore allow 5 ULP against NumPy while all six kernels stay within 1 ULP of exact.
+
 ## What is next
 
 - Re-run every kernel locked after this is merged, record the results and generate the leaderboard.
