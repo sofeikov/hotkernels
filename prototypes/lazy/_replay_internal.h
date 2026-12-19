@@ -176,6 +176,17 @@ fp_flags_read(void)
 }
 #endif
 
+static inline unsigned int
+fp_mask_from_fe(unsigned int fe)
+{
+    unsigned int out = 0;
+    if (fe & (unsigned int)FE_INVALID) out |= FP_INVALID;
+    if (fe & (unsigned int)FE_DIVBYZERO) out |= FP_DIVBYZERO;
+    if (fe & (unsigned int)FE_OVERFLOW) out |= FP_OVERFLOW;
+    if (fe & (unsigned int)FE_UNDERFLOW) out |= FP_UNDERFLOW;
+    return out;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Dict watcher and Tape IR data structures                                  */
 /* ------------------------------------------------------------------------- */
@@ -875,6 +886,7 @@ enum {
     OP_FUSED_REDUCE = 24,
     OP_OUTER_ADD_K1 = 25,
     OP_FUSED_SCALAR_LOOP = 26,
+    OP_FUSED_PROGRAM = 27,
 };
 
 enum {
@@ -998,6 +1010,40 @@ typedef struct {
     FlapStep steps[MAX_FLAP_STEPS];
 } FlapProgram;
 
+/* Mirror of `_fused.c`'s `raw_op_desc` ABI for direct C execution of compiled DAGs. */
+typedef struct {
+    int is_array;
+    char *data;
+    int ndim;
+    const npy_intp *dims;
+    const npy_intp *strides;
+    double number;
+} FusedRawOpDesc;
+
+typedef int (*fused_exec_compiled_fn)(
+    void *cp_ptr,
+    const void *op_descs,
+    int n_op_descs,
+    const void *out_desc,
+    npy_intp block,
+    long watched,
+    unsigned int *out_flags
+);
+
+typedef struct {
+    PyObject *prog_cap;            /* strong ref to `_fused.compile_program` capsule */
+    void *cp_ptr;                  /* extracted `compiled_program *` */
+    fused_exec_compiled_fn exec_fn;/* extracted `fused_exec_compiled_c` */
+    int n_arrays;
+    int *array_bufs;               /* buf_ids for array operands */
+    int n_scalars;
+    int *scalar_kinds;             /* 0 = const, 1 = scalar_slot, 2 = buf_0d */
+    int *scalar_slots;             /* scalar slot or buf_id when kind != 0 */
+    double *scalar_consts;         /* constant float value when kind == 0 */
+    int out_buf;
+    npy_intp block;
+} FusedProgSpec;
+
 typedef struct {
     int opcode;
     int subop;             /* bcast mode / reduce kind / argmin kind / set,scatter,mask mode */
@@ -1031,6 +1077,7 @@ typedef struct {
     npy_intp idx_coeffs[MAX_DIMS][MAX_DIM_TERMS];
     npy_intp idx_const[MAX_DIMS];
     int flap_index;        /* index into Tape.flaps for OP_FUSED_SCALAR_LOOP, else -1 */
+    int fused_prog_idx;    /* index into Tape.fused_progs for OP_FUSED_PROGRAM, else -1 */
 } TapeOp;
 
 enum {
@@ -1093,6 +1140,9 @@ typedef struct Tape {
 
     int n_flaps;
     FlapProgram *flaps;
+
+    int n_fused_progs;
+    FusedProgSpec *fused_progs;
 
     int n_rets;
     int ret_root;

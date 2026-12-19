@@ -970,6 +970,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
     }
 
     fp_flags_clear();
+    unsigned int acc_fp_flags = 0;
 
     void **ptrs = t->live_ptrs;
     ScalarVal *scalars = t->scalars;
@@ -1511,6 +1512,70 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             if (!replay_exec_fused_scalar_loop(t, op, ptrs)) goto runtime_fallback;
             break;
         }
+        case OP_FUSED_PROGRAM: {
+            const FusedProgSpec *fp = &t->fused_progs[op->fused_prog_idx];
+            int total_descs = fp->n_arrays + 1 + fp->n_scalars;
+            FusedRawOpDesc descs_stack[257];
+            if (total_descs > 257) goto runtime_fallback;
+            memset(descs_stack, 0, (size_t)total_descs * sizeof(FusedRawOpDesc));
+            for (int j = 0; j < fp->n_arrays; j++) {
+                const BufSpec *ab = &t->bufs[fp->array_bufs[j]];
+                descs_stack[j].is_array = 1;
+                descs_stack[j].data = (char *)ptrs[fp->array_bufs[j]];
+                descs_stack[j].ndim = ab->ndim;
+                descs_stack[j].dims = ab->dims;
+                descs_stack[j].strides = ab->strides;
+            }
+            for (int j = 0; j < fp->n_scalars; j++) {
+                int idx = fp->n_arrays + 1 + j;
+                if (fp->scalar_kinds[j] == 0) {
+                    descs_stack[idx].is_array = 0;
+                    descs_stack[idx].number = fp->scalar_consts[j];
+                } else if (fp->scalar_kinds[j] == 1) {
+                    descs_stack[idx].is_array = 0;
+                    descs_stack[idx].number = scalars[fp->scalar_slots[j]].u.d;
+                } else {
+                    const BufSpec *sb = &t->bufs[fp->scalar_slots[j]];
+                    descs_stack[idx].is_array = 1;
+                    descs_stack[idx].data = (char *)ptrs[fp->scalar_slots[j]];
+                    descs_stack[idx].ndim = sb->ndim;
+                    descs_stack[idx].dims = sb->dims;
+                    descs_stack[idx].strides = sb->strides;
+                }
+            }
+            const BufSpec *ob = &t->bufs[fp->out_buf];
+            FusedRawOpDesc out_desc;
+            out_desc.is_array = 1;
+            out_desc.data = (char *)ptrs[fp->out_buf];
+            out_desc.ndim = ob->ndim;
+            out_desc.dims = ob->dims;
+            out_desc.strides = ob->strides;
+            out_desc.number = 0.0;
+            /* Preserve any FP flags raised by earlier ops before `exec_program_raw` clears them.
+             * Full-tape rollback already runs on shadow/scratch/output buffers, so pass watched=0
+             * to avoid per-block guarding overhead; `prog_flags` still reports `fault.raised`. */
+            acc_fp_flags |= fp_flags_read();
+            unsigned int prog_flags = 0;
+            int frc = fp->exec_fn(fp->cp_ptr, descs_stack, total_descs, &out_desc,
+                                  fp->block, 0, &prog_flags);
+            if (frc < 0) {
+                tape_discard_outputs(t);
+                t->in_use = 0;
+                return -1;
+            }
+            if (frc == 0) {
+                fp_flags_clear();
+                goto runtime_fallback;
+            }
+            unsigned int norm_flags = fp_mask_from_fe(prog_flags);
+            acc_fp_flags |= norm_flags;
+            fp_flags_clear();
+            if ((norm_flags & err_mask) != 0) {
+                replay_g_stats.fp_fallbacks++;
+                goto discard_and_fallback;
+            }
+            break;
+        }
         case OP_WHERE: {
             const BufSpec *cond = &t->bufs[op->in_bufs[0]];
             int scalar_x = op->in_bufs[1] < 0;
@@ -1581,8 +1646,8 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         pc++;
     }
 
-    /* Check hardware FP flags against active np.errstate mask. */
-    if ((fp_flags_read() & err_mask) != 0) {
+    /* Check hardware FP flags (including any accumulated across OP_FUSED_PROGRAM) against active np.errstate mask. */
+    if (((fp_flags_read() | acc_fp_flags) & err_mask) != 0) {
         fp_flags_clear();
         replay_g_stats.fp_fallbacks++;
         goto discard_and_fallback;
