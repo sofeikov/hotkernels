@@ -98,6 +98,8 @@ compress_f64:
     vpcmpeqb ymm1, ymm0, [rsi]          # 0xff where the mask byte is zero
     vpmovmskb eax, ymm1
     not     eax                         # one bit per selected element
+    test    eax, eax
+    jz      .Lnext_block
     popcnt  r11d, eax
     cmp     r11d, SPARSE_MAX
     ja      .Ldense
@@ -127,6 +129,7 @@ compress_f64:
     vmovsd    xmm2, [rdi + r8 * 8]
     vmovsd    [rdx + r9 * 8 + 24], xmm2
     add     r9, r11
+.Lnext_block:
     add     rsi, 32
     add     rdi, 256
     cmp     rsi, rbx

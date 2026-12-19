@@ -20,9 +20,20 @@ What the compiler does with `naive.c` (`clang -O3 -march=native`): the scalar lo
 - **Kept:** yes
 - **Notes:** few_selected 1.53x (1.60x at 1,024, 1.98x at 65,536, 1.37x at 1,048,576), half_selected no significant difference. The sparse block costs about 30 instruction slots against 63 for eight table steps, and makes four 8-byte stores where the table path makes eight of 32 bytes. **No weak spot between the two densities the judge times.** Micro-benchmark outside the judge, 65,536 elements, random masks, ns per element at 1% / 5% / 10% / 12% / 15% / 20% / 30% / 50% selected: 0.055 / 0.056 / 0.058 / 0.067 / 0.085 / 0.111 / 0.130 / 0.144 with this change, 0.100 / 0.099 / 0.107 / 0.108 / 0.111 / 0.116 / 0.129 / 0.141 without. Near the threshold the branch is mispredicted often, and the kernel is still not slower than the table path alone, because that path is held by its stores and not by the front end.
 
+## 3. Skip empty 32-element blocks without touching `x` or `out`
+
+- **Idea:** when `not eax` is zero in `.Lblock`, branch directly to `.Lnext_block` (`add rsi, 32; add rdi, 256; cmp rsi, rbx; jne .Lblock`) without executing `popcnt` or the four dummy `vmovsd` loads from `x[31]` and stores to `out`. At 0.1% density (`azimint_naive`), ~97% of 32-element blocks are empty, and the dummy loads pulled ~400 KB of `data` cache lines per bin into the 2 MB L2 alongside `radius` (1.6 MB) and `mask` (0.2 MB), evicting `radius` and slowing the subsequent `r1 <= radius` scan.
+- **check:** pass (50,327 cases)
+- **compare:** significantly faster, 1.054x [1.049 – 1.059]
+- **Kept:** yes
+- **Notes:** `few_selected` 1.12x [1.11 – 1.13] overall (1.14x–1.26x at 64..262,144 elements), `half_selected` 0.99x [0.99 – 1.00] (no regression at >= 64). On `azimint_naive` (M, 200,000 elements, Intel Core i5-14600KF pinned `taskset -c 0`), total runtime dropped from 61.1–61.7 ms (0.98–0.99x, historically 71.51 ms / 0.85x before PR #499) to **47.04 ms (1.29x vs plain NumPy 60.85 ms)**: the `data[mask]` phase fell from 19.27 ms to 4.58 ms (4.21x) and the `mask` phase stayed at 39.90 ms vs 40.00 ms plain. `mandelbrot2` (M, 950 × 950) improved from 138.64 ms plain to **123.48 ms (1.12x)** (historically 155.72 ms / 0.94x). Direct `x[mask]` at `n=200,000, p=0.0` went from 0.46x (11.4 µs vs 5.2 µs) to **2.34x (2.2 µs)**.
+
 ## Where it stands
 
-Final `judge run`:
+Final `judge run` (after attempt 3, Intel Core i5-14600KF, load 0.91 -> 1.03):
+Overall: **1.96x [1.89 – 2.03] over naive C**, **19.4x [19.08 – 19.77] over NumPy** (`half_selected`: 1.33x / 22.1x; `few_selected`: 2.89x / 17.1x; close placement: 1.09x vs apart / 1.27x vs naive C).
+
+Previous final `judge run` (after attempt 2):
 
 `half_selected`:
 
