@@ -33,7 +33,7 @@
 #endif
 
 // The methods that are hooked, as indices into `methods`.
-enum { M_ASTYPE, M_SUM, M_NONZERO, M_CUMSUM, M_SEARCHSORTED, M_ARGMAX, M_ARGMIN, M_CLIP, M_ACCUMULATE, M_REDUCEAT,
+enum { M_ASTYPE, M_SUM, M_MEAN, M_VAR, M_STD, M_NONZERO, M_CUMSUM, M_SEARCHSORTED, M_ARGMAX, M_ARGMIN, M_CLIP, M_ACCUMULATE, M_REDUCEAT,
        M_ANY, M_ROUND, M_ARGSORT, M_SORT, M_TAKE, M_PUT, M_COUNT };
 
 // The type whose method table holds a hooked method. The ufunc type is reached
@@ -251,33 +251,122 @@ static PyObject *method_astype(PyObject *self, PyObject *const *args, Py_ssize_t
     return ((hk_fast_keywords)(void (*)(void))methods[M_ASTYPE].original)(self, args, nargs, kwnames);
 }
 
-// --------------------------------------------------------------------- sum
+// ------------------------------------------------------ sum, mean, var, std
 
-// x.sum(axis, dtype, out) with `axis` the last axis and `dtype` and `out`
-// absent or None, by position or by keyword: hk_try_sum_rows. The method's
-// other parameters, keepdims, initial and where, given at all, leave the
-// call to NumPy.
-static HK_NOINLINE PyObject *try_sum_rows_method(PyObject *self, PyObject *const *args, Py_ssize_t nargs,
-                                                 PyObject *kwnames) {
-    enum { AXIS, DTYPE, OUT, PARAMETERS };
-    static const char *const names[PARAMETERS] = {"axis", "dtype", "out"};
-    PyObject *bound[PARAMETERS];
-    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) HK_DECLINE(NULL);
-    if (bound[AXIS] == NULL || !hk_is_absent(bound[DTYPE]) || !hk_is_absent(bound[OUT])) HK_DECLINE(NULL);
-    return hk_try_sum_rows(self, bound[AXIS]);
+// numpy._NoValue, cached for method.sum / method.mean / method.var / method.std.
+static PyObject *method_no_value;
+
+static int prepare_method_no_value(void) {
+    if (method_no_value != NULL) return 0;
+    PyObject *numpy = PyImport_ImportModule("numpy");
+    if (numpy == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    method_no_value = PyObject_GetAttrString(numpy, "_NoValue");
+    Py_DECREF(numpy);
+    if (method_no_value == NULL) PyErr_Clear();
+    return 0;
 }
 
-// x.sum() with no arguments, and x.sum(axis=-1) along short rows.
+static inline bool method_keyword_unset(PyObject *value) {
+    return value == NULL || (method_no_value != NULL && value == method_no_value);
+}
+
+// x.sum(axis, dtype, out, keepdims, initial, where) with `dtype` and `out`
+// absent or None, `initial` and `where` unset: hk_try_sum_axis.
+static HK_NOINLINE PyObject *try_sum_axis_method(PyObject *self, PyObject *const *args, Py_ssize_t nargs,
+                                                 PyObject *kwnames) {
+    enum { AXIS, DTYPE, OUT, KEEPDIMS, INITIAL, WHERE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"axis", "dtype", "out", "keepdims", "initial", "where"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, PARAMETERS, bound)) HK_DECLINE(NULL);
+    if (!hk_is_absent(bound[DTYPE]) || !hk_is_absent(bound[OUT]) || !method_keyword_unset(bound[INITIAL]) ||
+        !method_keyword_unset(bound[WHERE])) {
+        HK_DECLINE(NULL);
+    }
+    return hk_try_sum_axis(self, bound[AXIS], bound[KEEPDIMS], method_no_value);
+}
+
+// x.sum() with no arguments, and x.sum(axis=..., keepdims=...) via reduce_axis.c.
 static PyObject *method_sum(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     if (nargs == 0 && kwnames == NULL) {
         PyObject *result = hk_try_sum(self);
         if (result != NULL) return result;
     } else if (hk_is_plain_array(self)) {
-        PyObject *result = try_sum_rows_method(self, args, nargs, kwnames);
+        PyObject *result = try_sum_axis_method(self, args, nargs, kwnames);
         if (result != NULL) return result;
     }
     hk_pass(HK_OP_SUM);
     return ((hk_fast_keywords)(void (*)(void))methods[M_SUM].original)(self, args, nargs, kwnames);
+}
+
+// x.mean(axis, dtype, out, keepdims, *, where): hk_try_mean_axis.
+static HK_NOINLINE PyObject *try_mean_method(PyObject *self, PyObject *const *args, Py_ssize_t nargs,
+                                             PyObject *kwnames) {
+    enum { AXIS, DTYPE, OUT, KEEPDIMS, WHERE, PARAMETERS };
+    static const char *const names[PARAMETERS] = {"axis", "dtype", "out", "keepdims", "where"};
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, WHERE, bound)) HK_DECLINE(NULL);
+    if (!hk_is_absent(bound[DTYPE]) || !hk_is_absent(bound[OUT]) || !method_keyword_unset(bound[WHERE])) {
+        HK_DECLINE(NULL);
+    }
+    return hk_try_mean_axis(self, bound[AXIS], bound[KEEPDIMS], method_no_value);
+}
+
+static PyObject *method_mean(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    if (hk_is_plain_array(self)) {
+        const int type_num = PyArray_TYPE((PyArrayObject *)self);
+        if (type_num == NPY_DOUBLE || type_num == NPY_FLOAT) {
+            PyObject *result = try_mean_method(self, args, nargs, kwnames);
+            if (result != NULL) return result;
+        }
+    }
+    hk_pass(HK_OP_MEAN);
+    return ((hk_fast_keywords)(void (*)(void))methods[M_MEAN].original)(self, args, nargs, kwnames);
+}
+
+// x.var / x.std(axis, dtype, out, ddof, keepdims, *, where, mean).
+static HK_NOINLINE PyObject *try_var_std_method(PyObject *self, PyObject *const *args, Py_ssize_t nargs,
+                                                PyObject *kwnames, bool is_std) {
+    enum { AXIS, DTYPE, OUT, DDOF, KEEPDIMS, WHERE, MEAN, PARAMETERS };
+    static const char *const names[PARAMETERS] = {
+        "axis", "dtype", "out", "ddof", "keepdims", "where", "mean",
+    };
+    PyObject *bound[PARAMETERS];
+    if (!hk_bind_arguments(args, nargs, kwnames, names, PARAMETERS, WHERE, bound)) HK_DECLINE(NULL);
+    if (!hk_is_absent(bound[DTYPE]) || !hk_is_absent(bound[OUT]) || !method_keyword_unset(bound[WHERE]) ||
+        !method_keyword_unset(bound[MEAN])) {
+        HK_DECLINE(NULL);
+    }
+    if (is_std) {
+        return hk_try_std_axis(self, bound[AXIS], bound[DDOF], bound[KEEPDIMS], method_no_value);
+    }
+    return hk_try_var_axis(self, bound[AXIS], bound[DDOF], bound[KEEPDIMS], method_no_value);
+}
+
+static PyObject *method_var(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    if (hk_is_plain_array(self)) {
+        const int type_num = PyArray_TYPE((PyArrayObject *)self);
+        if (type_num == NPY_DOUBLE || type_num == NPY_FLOAT) {
+            PyObject *result = try_var_std_method(self, args, nargs, kwnames, false);
+            if (result != NULL) return result;
+        }
+    }
+    hk_pass(HK_OP_VAR);
+    return ((hk_fast_keywords)(void (*)(void))methods[M_VAR].original)(self, args, nargs, kwnames);
+}
+
+static PyObject *method_std(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    if (hk_is_plain_array(self)) {
+        const int type_num = PyArray_TYPE((PyArrayObject *)self);
+        if (type_num == NPY_DOUBLE || type_num == NPY_FLOAT) {
+            PyObject *result = try_var_std_method(self, args, nargs, kwnames, true);
+            if (result != NULL) return result;
+        }
+    }
+    hk_pass(HK_OP_STD);
+    return ((hk_fast_keywords)(void (*)(void))methods[M_STD].original)(self, args, nargs, kwnames);
 }
 
 // ----------------------------------------------------------------- nonzero
@@ -3419,7 +3508,10 @@ static PyObject *method_put(PyObject *self, PyObject *args, PyObject *kwargs) {
 
 static hk_method methods[M_COUNT] = {
     [M_ASTYPE] = HK_METHOD("astype", OWNER_NDARRAY, astype_prepare, METH_FASTCALL | METH_KEYWORDS, method_astype),
-    [M_SUM] = HK_METHOD("sum", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS, method_sum),
+    [M_SUM] = HK_METHOD("sum", OWNER_NDARRAY, prepare_method_no_value, METH_FASTCALL | METH_KEYWORDS, method_sum),
+    [M_MEAN] = HK_METHOD("mean", OWNER_NDARRAY, prepare_method_no_value, METH_FASTCALL | METH_KEYWORDS, method_mean),
+    [M_VAR] = HK_METHOD("var", OWNER_NDARRAY, prepare_method_no_value, METH_FASTCALL | METH_KEYWORDS, method_var),
+    [M_STD] = HK_METHOD("std", OWNER_NDARRAY, prepare_method_no_value, METH_FASTCALL | METH_KEYWORDS, method_std),
     [M_NONZERO] = HK_METHOD("nonzero", OWNER_NDARRAY, NULL, METH_VARARGS, method_nonzero),
     [M_CUMSUM] = HK_METHOD("cumsum", OWNER_NDARRAY, accumulate_prepare, METH_VARARGS | METH_KEYWORDS, method_cumsum),
     [M_SEARCHSORTED] = HK_METHOD("searchsorted", OWNER_NDARRAY, NULL, METH_FASTCALL | METH_KEYWORDS,
@@ -3486,6 +3578,9 @@ static int method_remove(int index) {
 hk_hook hk_method_hooks[] = {
     {"method.astype", method_apply, method_remove, M_ASTYPE, false},
     {"method.sum", method_apply, method_remove, M_SUM, false},
+    {"method.mean", method_apply, method_remove, M_MEAN, false},
+    {"method.var", method_apply, method_remove, M_VAR, false},
+    {"method.std", method_apply, method_remove, M_STD, false},
     {"method.nonzero", method_apply, method_remove, M_NONZERO, false},
     {"method.cumsum", method_apply, method_remove, M_CUMSUM, false},
     {"method.searchsorted", method_apply, method_remove, M_SEARCHSORTED, false},

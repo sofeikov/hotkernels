@@ -121,7 +121,8 @@ A call passed on by one hook can meet another below it, and the deeper hook make
 | `np.where(mask)`, `np.where(mask, a, b)` | Function | The `nonzero` kernels; `where_f64`, `where_f32` |
 | `m.any(axis=1)`, `m.any(axis=0)`; `np.any(m, axis=...)` | Method; function | `any_rows_bool`, `any_cols_bool` |
 | `np.sum(x)`; `x.sum()` | Function; method | The `sum` kernels; on int64 arrays of up to 4,096 elements (65,536 on x86-64) a loop of the binding's, `sum_i64` |
-| `np.sum(x, axis=-1)`; `x.sum(axis=-1)` on rows of 1 to 7 float32 or float64 elements | Function; method | Loops of the binding's, `sum_rows_f64` and `sum_rows_f32` |
+| `np.sum(x, axis=...)`; `x.sum(axis=...)` on aligned C-ordered float32 or float64 arrays | Function; method | Loops of the binding's, `sum_rows_f64` and `sum_rows_f32` (reusing `sum_f64`/`sum_f32` for `inner == 1, mid >= 8`) |
+| `np.mean(x, ...)`, `x.mean(...)`, `np.var(x, ...)`, `x.var(...)`, `np.std(x, ...)`, `x.std(...)` | Function; method | Loops of the binding's, `mean_f64`, `mean_f32`, `var_f64`, `var_f32`, `std_f64`, `std_f32` |
 | `np.count_nonzero`, `np.bincount`, `np.histogram`, `np.isin`, `np.interp`, `np.unique` | Function | Each its own kernels |
 | `np.cumsum(x)`, `x.cumsum()`, and with `out=` an array clear of `x` or, on int64, `x` itself | Method | The `cumsum` kernels |
 | `x.astype(np.float32)` | Method | `cast_u8_f32`; from float64, on arrays of up to 1,024 elements (131,072 on x86-64), a loop of the binding's, `cast_f64_f32` |

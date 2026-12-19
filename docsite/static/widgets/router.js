@@ -535,25 +535,35 @@ const STATEMENTS = [
       { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous (any shape)", given: ["only the array is passed: no axis, dtype, out, keepdims, initial or where"] }) },
     ],
   },
-  { // hook_function.c try_sum_rows_function and hk_try_sum_rows (SUM_ROWS_MAX_COLS); x.sum(axis=-1) has the same checks at the method hook.
-    family: COUNT, code: "np.sum(x, axis=-1)", array: "x", sizes: false,
-    types: [T("float32", builtin("sum_rows_f32", "several rows at once")), T("float64", builtin("sum_rows_f64", "several rows at once")), OTHER],
+  { // hook_function.c try_sum_axis_function and reduce_axis.c hk_try_sum_axis; x.sum(...) has the same checks at method.sum.
+    family: COUNT, code: "np.sum(x, axis=...)", array: "x", sizes: false,
+    types: [T("float32", builtin("sum_rows_f32", "left-to-right (1–7), sum_f32 (>=8), or column-tiled (axis=0)")), T("float64", builtin("sum_rows_f64", "left-to-right (1–7), sum_f64 (>=8), or column-tiled (axis=0)")), OTHER],
     typeText: "elements are float32 or float64",
-    extra: { label: "Rows", options: [{ label: "2 elements", ok: true }, { label: "7 elements", ok: true }, { label: "8 elements", ok: false }],
-      check: "the last axis has 1 to 7 elements: NumPy adds such a row from left to right, and a longer one in another order" },
+    extra: { label: "Axis", options: [{ label: "axis=-1 (any width)", ok: true }, { label: "axis=0 / middle", ok: true }, { label: "contiguous tuple", ok: true }, { label: "non-contiguous tuple", ok: false }],
+      check: "axis is None, a single Python int, or a contiguous tuple of Python ints" },
     path: [
       { hook: "function", skips: true,
-        checks: (c) => common(c, { layout: "x has two or more dimensions, is in C order and aligned to its element size", given: ["axis is the number -1 or the last axis's, by position or by name", "dtype and out left out or None; no keepdims, initial or where", "the additions raise no flag NumPy reports (an overflow, infinities of both signs, a signalling NaN): otherwise the result is dropped and NumPy computes it and warns"] }) },
+        checks: (c) => common(c, { layout: "x is in C order and aligned to its element size", given: ["axis is None, a Python int, or a contiguous tuple of Python ints", "keepdims left out or a bool; dtype and out left out or None; no initial or where", "the result is finite and no reported floating-point flag is raised: otherwise NumPy computes it and warns"] }) },
     ],
   },
-  { // hook_function.c try_mean and mean_of: the sum kernel and NumPy's division by the count.
-    family: COUNT, code: "np.mean(x)", array: "x",
-    types: [T("float64", kernel("sum_f64", "and one division, counted as mean_f64")), OTHER],
-    typeText: "elements are float64",
+  { // hook_function.c try_mean / hook_method.c method_mean and reduce_axis.c hk_try_mean_axis.
+    family: COUNT, code: "np.mean(x, ...)", array: "x",
+    types: [T("float64", builtin("mean_f64", "reuses sum_f64 on inner==1")), T("float32", builtin("mean_f32", "reuses sum_f32 on inner==1")), OTHER],
+    typeText: "elements are float64 or float32",
     path: [
-      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous in C order (any shape) and aligned to 8 bytes", given: [
-        "axis left out or None, or 0 or -1 for one dimension; dtype and out left out or None; keepdims left out or False; no where",
-        "the sum is finite and the mean is not below the smallest normal double: otherwise the result is dropped and NumPy computes it and warns"] }) },
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous in C order (any shape) and aligned to its element size", given: [
+        "axis left out, None, a Python int, or a contiguous tuple; keepdims left out or a bool; dtype and out left out or None; no where",
+        "reduced axis is non-empty, the sum is finite, and the mean is not subnormal: otherwise NumPy computes it and warns"] }) },
+    ],
+  },
+  { // hook_function.c try_var_std / hook_method.c method_var / method_std and reduce_axis.c.
+    family: COUNT, code: "np.var(x, ...) / np.std(x, ...)", array: "x",
+    types: [T("float64", builtin("var_f64 / std_f64", "two-pass, no full temporary")), T("float32", builtin("var_f32 / std_f32", "two-pass, no full temporary")), OTHER],
+    typeText: "elements are float64 or float32",
+    path: [
+      { hook: "function", skips: true, checks: (c) => common(c, { layout: "x is contiguous in C order (any shape) and aligned to its element size", given: [
+        "axis left out, None, a Python int, or a contiguous tuple; ddof a Python int with 0 <= ddof < reduced_len; keepdims left out or a bool",
+        "no dtype, out, where, mean or correction; all intermediates finite, no subnormal quotient, no reported flag"] }) },
     ],
   },
   { // hook_function.c try_nanmean and nan_reduce.

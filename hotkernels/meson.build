@@ -102,7 +102,7 @@ if kernel_arch != ''
     [binding / 'module.c', binding / 'hook_slot.c', binding / 'hook_loop.c',
      binding / 'hook_function.c', binding / 'hook_method.c', binding / 'hook_index.c',
      binding / 'hook_bottleneck.c', binding / 'hook_ufunc.c', binding / 'sort_rows.c',
-     binding / 'sort_stable.c', binding / 'fft.c', binding / 'profile.c'] + asm_sources,
+     binding / 'sort_stable.c', binding / 'reduce_axis.c', binding / 'fft.c', binding / 'profile.c'] + asm_sources,
     include_directories: include_directories(numpy_include, is_system: true),
     c_args: ['-O3', '-I' + kernel_set],
     override_options: ['c_std=c11', 'warning_level=2'],
@@ -119,7 +119,7 @@ if kernel_arch != ''
   decline_sources = files(binding / 'hook_bottleneck.c', binding / 'hook_function.c', binding / 'hook_index.c',
                           binding / 'hook_loop.c', binding / 'hook_method.c', binding / 'hook_slot.c',
                           binding / 'hook_ufunc.c', binding / 'sort_rows.c', binding / 'sort_stable.c',
-                          binding / 'fft.c')
+                          binding / 'reduce_axis.c', binding / 'fft.c')
   custom_target('declines',
     input: decline_sources,
     output: 'declines.json',

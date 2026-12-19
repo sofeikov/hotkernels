@@ -156,7 +156,8 @@ typedef enum {
     // (hook_function.c): np.nanargmax by the argmax kernels, np.mean by
     // sum_f64 and np.flatnonzero by nonzero_from_bool, each counted apart from
     // the kernel's own calls; and np.ix_ by a loop of the binding's own.
-    HK_NANARGMAX_F32, HK_NANARGMAX_F64, HK_MEAN_F64, HK_FLATNONZERO_BOOL, HK_IX_I64,
+    HK_NANARGMAX_F32, HK_NANARGMAX_F64, HK_MEAN_F64, HK_MEAN_F32, HK_VAR_F64, HK_VAR_F32, HK_STD_F64, HK_STD_F32,
+    HK_FLATNONZERO_BOOL, HK_IX_I64,
     // Short-array loops of the binding's own for calls whose compiled C is
     // already at the processor's limit, so that no kernel has anything to
     // add: np.sum on int64 (hook_function.c), and float64 to float32 and
@@ -183,7 +184,7 @@ typedef enum {
     HK_OP_HISTOGRAM, HK_OP_BINCOUNT, HK_OP_ISIN, HK_OP_SEARCHSORTED, HK_OP_INTERP,
     HK_OP_WHERE, HK_OP_ACCUMULATE, HK_OP_REDUCEAT, HK_OP_ANY, HK_OP_ROUND, HK_OP_MEDIAN, HK_OP_QUANTILE, HK_OP_PERCENTILE,
     HK_OP_UNIQUE, HK_OP_ARGSORT, HK_OP_UFUNC, HK_OP_COMPARE, HK_OP_SORT, HK_OP_TAKE, HK_OP_TAKE_ALONG_AXIS, HK_OP_NANMEAN, HK_OP_NANVAR, HK_OP_SCATTER, HK_OP_LEXSORT,
-    HK_OP_NANARGMAX, HK_OP_MEAN, HK_OP_FLATNONZERO, HK_OP_IX,
+    HK_OP_NANARGMAX, HK_OP_MEAN, HK_OP_VAR, HK_OP_STD, HK_OP_FLATNONZERO, HK_OP_IX,
     HK_OP_FFT, HK_OP_IFFT, HK_OP_RFFT, HK_OP_IRFFT,
     // bottleneck's functions: a call counted here was left to bottleneck.
     HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX, HK_OP_BN_NANMEDIAN,
@@ -738,15 +739,14 @@ static inline bool hk_as_int64(PyObject *obj, int64_t *out) {
 PyObject *hk_try_sum(PyObject *array);
 PyObject *hk_try_argext(PyObject *array, bool want_max);
 
-// The sum along the last axis of a plain, aligned, C-ordered float32 or
-// float64 array of two or more dimensions whose last axis has 1 to 7
-// elements, as the new array of the other axes NumPy's `np.sum(x, axis=-1)`
-// returns: a loop of the binding's own, sum_rows_f64 or sum_rows_f32, which
-// adds each row in NumPy's order. `axis` is the caller's argument and must be
-// the Python int -1 or ndim - 1; the caller has tested that `dtype` and `out`
-// are absent or None and that nothing else was given. A call whose additions
-// raise a flag NumPy reports is NumPy's. In hook_function.c.
-PyObject *hk_try_sum_rows(PyObject *array, PyObject *axis);
+// General axis reductions (`sum`, `mean`, `var`, `std`) for plain, aligned,
+// native-endian, C-contiguous float64 and float32 arrays along any single axis
+// or contiguous tuple of axes, with optional keepdims and ddof. In
+// reduce_axis.c; see docs/axis-reductions-design.md.
+PyObject *hk_try_sum_axis(PyObject *array, PyObject *axis, PyObject *keepdims, PyObject *no_value);
+PyObject *hk_try_mean_axis(PyObject *array, PyObject *axis, PyObject *keepdims, PyObject *no_value);
+PyObject *hk_try_var_axis(PyObject *array, PyObject *axis, PyObject *ddof, PyObject *keepdims, PyObject *no_value);
+PyObject *hk_try_std_axis(PyObject *array, PyObject *axis, PyObject *ddof, PyObject *keepdims, PyObject *no_value);
 
 // argmax or argmin along the last axis of a matrix, as the new
 // one-dimensional np.intp array NumPy's `m.argmax(axis=1)` returns: the
