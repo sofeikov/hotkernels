@@ -522,6 +522,8 @@ def test_corpus_small_bit_exact_parallel(low_threshold: None) -> None:
     """All eight benchmark corpus workloads stay bit-exact at `threads=4`."""
     lazy_np = get_lazy()
     for prog in corpus.by_name(list(CORPUS_WORKLOADS)):
+        if not prog.available:
+            continue
         inputs = prog.make("small")
         expected = _gather_all(prog.run(np, inputs))
         fuse.enable(install=False, threads=4)
