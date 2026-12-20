@@ -13,13 +13,24 @@ const version = document.body.dataset.version || "";
 
 // ------------------------------------------------------------------ theme
 
+const themeToggle = document.querySelector(".theme-toggle");
+
+function updateThemeLabel(theme) {
+  if (!themeToggle) return;
+  const label = theme === "dark" ? "Switch to light mode" : "Switch to dark mode";
+  themeToggle.setAttribute("aria-label", label);
+  themeToggle.setAttribute("title", label);
+}
+
 function setTheme(theme) {
   root.dataset.theme = theme;
+  updateThemeLabel(theme);
   try { localStorage.setItem(THEME_KEY, theme); } catch (e) { /* private window: the choice lasts for the page */ }
   document.dispatchEvent(new CustomEvent(THEME_EVENT, { detail: theme }));
 }
 
-document.querySelector(".theme-toggle")?.addEventListener("click", () => {
+updateThemeLabel(root.dataset.theme || "light");
+themeToggle?.addEventListener("click", () => {
   setTheme(root.dataset.theme === "dark" ? "light" : "dark");
 });
 
@@ -131,19 +142,27 @@ async function mountWidget(el) {
 
 // ------------------------------------------------- small page conveniences
 
+function copyButtonHandler(button, getText) {
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(getText());
+      button.textContent = "Copied";
+    } catch (e) {
+      button.textContent = "Select and copy";
+    }
+    setTimeout(() => { button.textContent = "Copy"; }, 1600);
+  });
+}
+
 function addCopyButtons() {
   for (const pre of document.querySelectorAll("pre.code")) {
     const button = Object.assign(document.createElement("button"), { className: "copy", type: "button", textContent: "Copy" });
-    button.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(pre.querySelector("code").textContent);
-        button.textContent = "Copied";
-      } catch (e) {
-        button.textContent = "Select and copy";
-      }
-      setTimeout(() => { button.textContent = "Copy"; }, 1600);
-    });
+    button.setAttribute("aria-label", "Copy code");
+    copyButtonHandler(button, () => pre.querySelector("code").textContent);
     pre.appendChild(button);
+  }
+  for (const button of document.querySelectorAll("[data-copy]")) {
+    copyButtonHandler(button, () => button.dataset.copy);
   }
 }
 

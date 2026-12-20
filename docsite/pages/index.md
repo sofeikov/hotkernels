@@ -1,14 +1,17 @@
 <section class="hero">
-<p class="eyebrow">NumPy on Apple Silicon and x86-64 Linux</p>
 <div class="hero-grid">
-<div>
+<div class="hero-copy">
+<p class="eyebrow">NumPy on Apple Silicon and x86-64 Linux</p>
 <h1>The slow parts of NumPy, <em>rewritten underneath it</em>.</h1>
-<p class="lede">hotkernels accelerates NumPy with two complementary engines: 100 hand-written single-call kernels (ARM64 NEON on Apple Silicon, x86-64 AVX2 on Linux) installed with one line, and 125 fused kernels for whole <code>float64</code> and <code>float32</code> expressions — reachable via opt-in PEP 523 replay (<code>install(replay=True)</code>) or explicit lazy graphs (<code>get_lazy()</code> + <code>fuse.enable()</code>). Every kernel is checked against NumPy's own output, and a call no kernel takes costs about a nanosecond more than before.</p>
+<p class="lede">hotkernels accelerates NumPy with 100 hand-written single-call kernels (ARM64 NEON and x86-64 AVX2) and 125 fused kernels for whole <code>float64</code> and <code>float32</code> expressions — via <code>install(replay=True)</code> or <code>get_lazy()</code> + <code>fuse.enable()</code>. Every kernel is checked against NumPy, and unhooked calls add ~1 ns.</p>
 <div class="cta">
 <a class="btn primary" href="[[ root ]]start/">Get started</a>
 <a class="btn" href="[[ root ]]report/">Read how it works</a>
+<a class="btn ghost" href="#how-much-faster">See benchmarks ↓</a>
 </div>
 </div>
+<div class="hero-card">
+<div class="hero-install"><span class="prompt" aria-hidden="true">$</span><code>pip install hotkernels</code><button class="copy-cmd" type="button" data-copy="pip install hotkernels" aria-label="Copy install command">Copy</button></div>
 <pre class="code"><code><span class="kn">import</span> numpy <span class="k">as</span> np
 <span class="kn">import</span> hotkernels
 <span></span>
@@ -18,6 +21,7 @@ x = np.random.standard_normal(<span class="m">1_000_000</span>)
 x[x > <span class="m">0</span>]           <span class="c"># 16x faster</span>
 np.clip(x, <span class="m">-1</span>, <span class="m">1</span>)   <span class="c"># 5x faster</span>
 np.argmax(x)       <span class="c"># 7x faster</span></code></pre>
+</div>
 </div>
 </section>
 
@@ -39,7 +43,7 @@ Each bar is one NumPy call on an array of 1,048,576 elements, timed as a native 
 
 ## What stands behind the numbers
 
-- **Checked against NumPy, not against a description of it.** Every kernel is compared with NumPy's own output on inputs that include NaN, infinities, signed zeros, ties and denormals. Seventy-six of the 100 match bit for bit, 64 of them NumPy and 12 the functions of bottleneck they stand in for. The twenty-four inexact kernels (the two float `cumsum` kernels, clean-room `np.arctan2`, `np.cos`, `np.sin`, `np.exp`, `np.cbrt`, `np.tanh`, `np.log`, `np.log1p`, `np.tan`, `np.hypot` and `np.power` / `**` kernels on float64 within 1 ULP of exact, clean-room `np.cos`, `np.sin`, `np.exp`, `np.log`, `np.tanh` and `np.arctan2` kernels on float32 within 1 ULP of exact, and four clean-room FFT kernels serving `np.fft.fft`, `ifft`, `rfft`, `irfft`, `fft2`, `ifft2`, `rfft2` and `irfft2` across power-of-two, 2-3-5 smooth, non-last-axis `axis=0`, direct 2D and `complex64`/`float32` transforms on both architectures) stay inside a declared error bound and are installed only on request.
+- **Checked against NumPy, not against a description of it.** Every kernel is compared with NumPy's own output on inputs that include NaN, infinities, signed zeros, ties and denormals. Seventy-six of the 100 match bit for bit: 64 match NumPy and 12 match bottleneck. The 24 inexact kernels are opt-in and stay within declared error bounds: float `cumsum`, float64 and float32 math ufuncs within 1 ULP, and four FFT kernels. See [What gets faster]([[ root ]]start/#what-gets-faster) for the full list.
 - **Memory-safe by test.** Each kernel is run with its buffers pressed against pages the process may not touch. Reading or writing one byte outside a buffer crashes the check.
 - **Assembly only where it wins.** A kernel keeps its assembly only if it is measurably faster than the compiled C. Where it is not, the C ships.
 - **Nothing breaks when a kernel does not apply.** A strided array, another element type, an argument a kernel does not implement: the call goes to NumPy exactly as written. With hotkernels installed, NumPy's own test suite gives the same outcome for each of its 47,234 tests.
