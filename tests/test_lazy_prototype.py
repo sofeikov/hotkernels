@@ -215,16 +215,16 @@ def test_handing_out_an_array_computes_everything_pending_first():
 
 def test_eager_calls_and_cuts_are_logged_apart_and_once_per_line(caplog):
     """A call made at once is an INFO line of one logger; a write or a value needed is a DEBUG line of another."""
-    caplog.set_level(logging.DEBUG, logger="prototypes.lazy")
+    caplog.set_level(logging.DEBUG, logger="hotkernels.lazy")
     graph.COUNTS.reset()
     x = lazy.asarray(numpy.arange(4.0))
     for _ in range(3):
         float((x * 2).sum())
     numpy.argsort(x)
     x[0] = 9.0
-    lines = [(entry.name, entry.levelname, entry.getMessage()) for entry in caplog.records if entry.name.startswith("prototypes.lazy")]
+    lines = [(entry.name, entry.levelname, entry.getMessage()) for entry in caplog.records if entry.name.startswith("hotkernels.lazy")]
     assert [(name, level) for name, level, _ in lines] == [
-        ("prototypes.lazy.cut", "DEBUG"), ("prototypes.lazy.eager", "INFO"), ("prototypes.lazy.cut", "DEBUG")]
+        ("hotkernels.lazy.cut", "DEBUG"), ("hotkernels.lazy.eager", "INFO"), ("hotkernels.lazy.cut", "DEBUG")]
     assert lines[0][2].startswith("needed: float() at test_lazy_prototype.py:")
     assert lines[1][2].startswith("eager: np.argsort at test_lazy_prototype.py:")
     assert lines[2][2].startswith("write: x[index] = v at test_lazy_prototype.py:")
@@ -233,12 +233,12 @@ def test_eager_calls_and_cuts_are_logged_apart_and_once_per_line(caplog):
 
 def test_at_info_only_eager_calls_are_logged(caplog):
     """With the package's logger at INFO, a line says what NumPy had to compute at once and nothing else."""
-    caplog.set_level(logging.INFO, logger="prototypes.lazy")
+    caplog.set_level(logging.INFO, logger="hotkernels.lazy")
     x = lazy.asarray(numpy.arange(4.0))
     float((x * 2).sum())
     numpy.sort(x)
     x[1] = 9.0
-    lines = [entry.getMessage() for entry in caplog.records if entry.name.startswith("prototypes.lazy")]
+    lines = [entry.getMessage() for entry in caplog.records if entry.name.startswith("hotkernels.lazy")]
     assert len(lines) == 1 and lines[0].startswith("eager: np.sort at ")
 
 
