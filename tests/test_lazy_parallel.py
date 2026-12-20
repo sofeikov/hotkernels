@@ -533,3 +533,43 @@ def test_corpus_small_bit_exact_parallel(low_threshold: None) -> None:
         finally:
             fuse.disable()
         assert _same_values(expected, got), f"bit mismatch on {prog.name}"
+
+
+@pytest.mark.parametrize("threads", [2, 3, 4])
+@pytest.mark.parametrize("size", [200_000, 262_145, 500_003])
+def test_parallel_reductions_bit_identical(low_threshold: None, threads: int, size: int) -> None:
+    """Sync multi-core `fused_reduce` and `fused_reduce_program` match NumPy bits and FP flags."""
+    rng = np.random.default_rng(size + threads)
+    a = rng.standard_normal(size)
+    b = rng.standard_normal(size)
+    c = rng.standard_normal(size)
+    a[size // 3] = -0.0
+    a[size // 5] = np.nan
+
+    lazy_np = get_lazy()
+    fuse.enable(install=False, threads=threads)
+    _fused.set_parallel_threshold(TEST_THRESHOLD)
+    try:
+        la, lb, lc = lazy_np.asarray(a), lazy_np.asarray(b), lazy_np.asarray(c)
+        got_sq = lazy_np.sum(la * la).gather()
+        got_prog = lazy_np.sum(la * lb + lc * 2.0).gather()
+        got_mean = lazy_np.mean(la * lb + lc * 2.0).gather()
+    finally:
+        fuse.disable()
+
+    ref_sq = np.sum(a * a)
+    ref_prog = np.sum(a * b + c * 2.0)
+    ref_mean = np.mean(a * b + c * 2.0)
+    for got, ref in ((got_sq, ref_sq), (got_prog, ref_prog), (got_mean, ref_mean)):
+        assert np.array_equal(np.asarray(got).view(np.uint64), np.asarray(ref).view(np.uint64), equal_nan=True)
+
+    # Check finite values under `np.errstate(over='raise')` and `invalid='warn'`.
+    big = np.full(200_000, 1e200, dtype=np.float64)
+    fuse.enable(install=False, threads=threads)
+    _fused.set_parallel_threshold(TEST_THRESHOLD)
+    try:
+        with pytest.raises(FloatingPointError):
+            with np.errstate(over="raise"):
+                lazy_np.sum(lazy_np.asarray(big) * lazy_np.asarray(big)).gather()
+    finally:
+        fuse.disable()

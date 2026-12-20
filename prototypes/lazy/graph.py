@@ -338,9 +338,11 @@ sync_watermark_bytes: Callable[[int, int, int], None] | None = None
 add_watermark_bytes: Callable[[int, int], tuple[int, int]] | None = None
 # Bound by `array.py` when `_core` is active so C mirrors `_flush_armed`.
 set_flush_armed: Callable[[bool], None] | None = None
-# Optional callback registered by `fuse.py` returning `(extra_base_refs, extra_views, extra_boundary_bytes)`
-# held by in-flight async jobs so `pending_memory_audit()` sees true unheld refcounts and eager outputs.
-async_audit_hook: Callable[[], tuple[dict[int, int], dict[int, set[int]], int]] | None = None
+# Optional callback registered by `fuse.py` returning
+# `(extra_base_refs, extra_views, extra_boundary_bytes, skip_boundary_nodes)`
+# so `pending_memory_audit()` sees true unheld refcounts, eager outputs, and
+# already-committed async writes.
+async_audit_hook: Callable[[], tuple[dict[int, int], dict[int, set[int]], int, set[int]]] | None = None
 
 # Approximate pending byte counters (plain ints only: zero object retention).
 _approx_leaf_bytes = 0
@@ -958,6 +960,31 @@ def pending_memory_audit() -> tuple[int, int, int]:
         `WATERMARK_MIN_BYTES`.
     """
     live = [node for ref in list(_pending) if (node := ref()) is not None and node.pending]
+    audit_hook = async_audit_hook
+    if audit_hook is not None:
+        extra_refs, extra_views, extra_boundary, skip_boundary_nodes = audit_hook()
+    else:
+        extra_refs, extra_views, extra_boundary, skip_boundary_nodes = {}, {}, 0, set()
+
+    # Deduplicate chained in-place writes so N updates to the same target count once.
+    live_writes = {node.number: node for node in live if node.kind == _WRITE_KIND}
+    write_readers: dict[int, int] = {}
+    if live_writes:
+        for node in live:
+            for arg in node.args:
+                if type(arg) is Node and arg.number in live_writes:
+                    num = arg.number
+                    write_readers[num] = write_readers.get(num, 0) + 1
+    superseded_writes: set[int] = set()
+    for node in live_writes.values():
+        if node.args and type(node.args[0]) is Node:
+            prev = node.args[0]
+            pnum = prev.number
+            if pnum in live_writes and write_readers.get(pnum, 0) == 1 and not prev.exposed:
+                superseded_writes.add(pnum)
+    # Drop write-tracking dicts holding `Node` objects before refcount checks below.
+    live_writes = prev = None
+
     node_refs: dict[int, int] = {}
     leaf_map: dict[int, Node] = {}
     base_map: dict[int, np.ndarray] = {}
@@ -966,10 +993,11 @@ def pending_memory_audit() -> tuple[int, int, int]:
     base_direct_raw: dict[int, int] = {}
     base_view_ids: dict[int, set[int]] = {}
     node_value_refs: dict[int, int] = {}
-    boundary_bytes = 0
+    boundary_bytes = extra_boundary
 
     for node in live:
-        if is_boundary_operation(node.operation, node.kind):
+        if (node.number not in superseded_writes and node.number not in skip_boundary_nodes
+                and is_boundary_operation(node.operation, node.kind)):
             out_bytes = _shape_nbytes(node.shape, node.dtype)
             if out_bytes >= WATERMARK_MIN_BYTES:
                 boundary_bytes += out_bytes
@@ -1015,12 +1043,8 @@ def pending_memory_audit() -> tuple[int, int, int]:
 
     # Drop loop locals so they do not inflate `_count_ref` below.
     node = arg = value = base = None
-    audit_hook = async_audit_hook
-    if audit_hook is not None:
-        extra_refs, extra_views, extra_boundary = audit_hook()
-        boundary_bytes += extra_boundary
-    else:
-        extra_refs, extra_views = {}, {}
+    # Calibrate per audit so PEP 523 frame evaluators (e.g. `replay`) cannot skew `_DICT_ALONE`.
+    dict_alone = _calibrate_dict_alone()
     pinned_bytes = 0
     unheld_bytes = 0
     for bid, nbytes in base_bytes.items():
@@ -1030,7 +1054,7 @@ def pending_memory_audit() -> tuple[int, int, int]:
         if node_ids:
             for number in node_ids:
                 # A computed leaf node held only by `live` (once per arg slot) and `leaf_map`.
-                if _count_ref(leaf_map[number]) > node_refs[number] + _DICT_ALONE:
+                if _count_ref(leaf_map[number]) > node_refs[number] + dict_alone:
                     unheld = False
                     break
         if unheld:
@@ -1049,7 +1073,7 @@ def pending_memory_audit() -> tuple[int, int, int]:
                 + base_direct_raw.get(bid, 0)
                 + view_count
                 + extra_refs.get(bid, 0)
-                + _DICT_ALONE
+                + dict_alone
             )
             if _count_ref(base_map[bid]) <= expected:
                 unheld_bytes += nbytes

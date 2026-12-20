@@ -26,6 +26,8 @@ Tracking exact deduplicated live bytes on every node creation would require walk
 2. **Exact deduplicated audit** (`graph.pending_memory_audit()`):
    - Runs only when the approximate sum crosses the active threshold and cooldown.
    - Walks live pending nodes in `list(_pending)` and deduplicates backing allocations by `id(base)`.
+   - Deduplicates chained in-place writes (counting only the latest write in an unexposed single-reader chain) and skips already-committed reaped async `Result.STORE` nodes so repeated updates to one array do not inflate `boundary_bytes`.
+   - Reaps finished async jobs first and accounts for remaining async references and eager `Result.ARRAY` outputs via `graph.async_audit_hook`.
    - Returns `(pinned_bytes, unheld_bytes, boundary_bytes)`.
    - Separates **unheld** pinned leaves (held solely by the pending graph) from **user-held** input arrays using a calibrated reference-count baseline (`_DICT_ALONE`), counting both `Node.value` views and raw `ndarray` views via `id(view)`.
    - Releases all temporary references before returning so nothing stays alive past the audit.
