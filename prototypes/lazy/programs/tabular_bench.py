@@ -74,6 +74,11 @@ def _time_best(fn: Callable[[], Any], rounds: int) -> float:
     return best
 
 
+def _g(val: Any) -> Any:
+    """Gather a `LazyArray`, or return an already-computed value."""
+    return val.gather() if hasattr(val, "gather") else val
+
+
 def _run_all(n: int, rounds: int) -> list[BenchRow]:
     """Run all Dictionary, RLE, and fallback-threshold benchmarks."""
     rng = np.random.default_rng(RNG_SEED)
@@ -122,31 +127,31 @@ def _run_all(n: int, rounds: int) -> list[BenchRow]:
              "includes materialize"),
             ("dict unique (|D|=30)",
              lambda: np.unique(cat_dense),
-             lambda: lz.unique(d_cat).gather(),
+             lambda: _g(lz.unique(d_cat)),
              "O(|D|) sorted"),
             ("dict isin (|D|=30)",
              lambda: np.isin(cat_dense, cat_pal[:5]),
-             lambda: lz.count_nonzero(lz.isin(d_cat, cat_pal[:5])).gather(),
+             lambda: _g(lz.count_nonzero(lz.isin(d_cat, cat_pal[:5]))),
              "palette + bitmask"),
             ("dict int64 sum (|D|=9, reg)",
              lambda: np.sum(qty_dense),
-             lambda: lz.sum(d_qty).gather(),
+             lambda: _g(lz.sum(d_qty)),
              "register accum"),
             ("dict int64 sum (|D|=200, cached)",
              lambda: np.sum(store_dense),
-             lambda: lz.sum(d_store).gather(),
+             lambda: _g(lz.sum(d_store)),
              "cached bincount"),
             ("rle sum (int64, R/N=0.001)",
              lambda: np.sum(rle_dense),
-             lambda: lz.sum(r_col).gather(),
+             lambda: _g(lz.sum(r_col)),
              "O(R)"),
             ("rle min+max (R/N=0.001)",
              lambda: (np.min(rle_dense), np.max(rle_dense)),
-             lambda: (lz.min(r_col).gather(), lz.max(r_col).gather()),
+             lambda: (_g(lz.min(r_col)), _g(lz.max(r_col))),
              "O(R)"),
             ("rle unique (R/N=0.001)",
              lambda: np.unique(rle_dense),
-             lambda: lz.unique(r_col).gather(),
+             lambda: _g(lz.unique(r_col)),
              "O(R log R)"),
             ("rle cumsum (unmat, R/N=0.001)",
              lambda: np.cumsum(rle_dense),
@@ -154,15 +159,15 @@ def _run_all(n: int, rounds: int) -> list[BenchRow]:
              "RLELinear O(R)"),
             ("rle cumsum (mat, R/N=0.001)",
              lambda: np.cumsum(rle_dense),
-             lambda: lz.cumsum(r_col).gather(),
+             lambda: _g(lz.cumsum(r_col)),
              "includes linear fill"),
             ("fallback encode_dict (high card)",
              lambda: high_card,
-             lambda: encode_dictionary(high_card).gather(),
+             lambda: _g(encode_dictionary(high_card)),
              "prefix probe reject"),
             ("fallback encode_rle (high runs)",
              lambda: high_card,
-             lambda: encode_rle(high_card).gather(),
+             lambda: _g(encode_rle(high_card)),
              "prefix probe reject"),
         ]
 

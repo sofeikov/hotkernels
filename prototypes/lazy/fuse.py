@@ -4407,7 +4407,6 @@ def _eval_dict_node(node: Node, quiet: Any = None) -> bool:
                     return True
                 return False
             if op is np.unique:
-                # Signed zero tie-break: NumPy's `np.unique` keeps the sign of the first `-0.0`/`+0.0` seen in sort order.
                 if d.dtype.kind == "f" and not d.sorted_palette:
                     return False
                 used_pal = d.palette if d.palette_exact else d.palette[d.used_mask()]
