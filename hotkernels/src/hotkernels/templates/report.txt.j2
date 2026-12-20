@@ -9,7 +9,7 @@ hotkernels {{ report.version }}: not installed: {{ report.unsupported }}
 {% elif not report.installed %}
 hotkernels {{ report.version }}: not installed (NumPy {{ report.numpy_version }}). Call hotkernels.install().
 {% else %}
-hotkernels {{ report.version }}: installed, {{ report.installed_count }} of {{ report.kernel_count }} kernels (NumPy {{ report.numpy_version }})
+hotkernels {{ report.version }}: installed, {{ report.installed_count }} of {{ report.kernel_count }} kernels (NumPy {{ report.numpy_version }}){{ ", " ~ report.threads ~ " threads" if report.threads > 1 else "" }}
 {% endif %}
 {% if report.installed %}
 

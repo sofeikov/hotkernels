@@ -367,11 +367,491 @@ void hk_stable_copy(hk_sort_keys keys, uint64_t *copy, const char *data, npy_int
     for (npy_intp i = 0; i < n; i++) memcpy(dst + (size_t)i * elem, data + i * stride, elem);
 }
 
+// -------------------------------------------------------- parallel radix sort
+
+// Maximum passes any parallel plan needs: 2 pair passes + ceil(64 / 8) = 10.
+#define HK_PAR_MAX_PASSES 10
+// Digit width for packed-word passes in parallel radix sort (2048 buckets = 8 KiB/thread).
+#define HK_PAR_DIGIT_BITS 11
+// Largest single-pass shed without pairs (2048 buckets = 8 KiB/thread).
+#define HK_PAR_MAX_SHED_ONE 11
+// Stack-local histogram limit in parallel radix sort workers.
+#define HK_PAR_MAX_BUCKETS (1u << HK_PAR_DIGIT_BITS)
+
+static inline uint64_t par_key_f64(double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    const uint64_t sign = 0x8000000000000000ull;
+    const uint64_t infinity = 0x7ff0000000000000ull;
+    const uint64_t magnitude = bits & ~sign;
+    if (magnitude > infinity) return ~0ull;
+    return (bits & sign) ? sign - magnitude : sign + magnitude;
+}
+
+static inline uint64_t par_key_i64(int64_t v) {
+    return (uint64_t)v ^ 0x8000000000000000ull;
+}
+
+static inline uint32_t par_key_f32(float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    const uint32_t sign = 0x80000000u;
+    const uint32_t infinity = 0x7f800000u;
+    const uint32_t magnitude = bits & ~sign;
+    if (magnitude > infinity) return ~0u;
+    return (bits & sign) ? sign - magnitude : sign + magnitude;
+}
+
+static inline uint32_t par_key_i32(int32_t v) {
+    return (uint32_t)v ^ 0x80000000u;
+}
+
+static inline int par_bit_width(uint64_t v) {
+    return v ? 64 - __builtin_clzll(v) : 0;
+}
+
+typedef struct {
+    hk_sort_keys keys;
+    const void *x;
+    const uint64_t *src;
+    uint64_t *dst;
+    size_t n;
+    int lo;
+    int shift;
+    int dropped;
+    int idx_bits;
+    uint64_t mask;
+    uint64_t index_mask;
+    size_t buckets;
+    uint32_t *hist;
+    uint64_t thread_any[HK_PAR_SORT_MAX_THREADS];
+    uint64_t thread_all[HK_PAR_SORT_MAX_THREADS];
+    // 0: range scan, 1: count raw keys, 2: count pairs, 3: count packed,
+    // 4: scatter raw->pairs, 5: scatter pairs->packed, 6: scatter pairs->idx,
+    // 7: scatter raw->packed, 8: scatter raw->idx, 9: scatter packed->packed,
+    // 10: scatter packed->idx, 11: fill identity idx.
+    int mode;
+} radix_par_ctx;
+
+#define HK_PAR_RANGE_CASE(TYPE, EXPR)                                                          \
+    do {                                                                                       \
+        const TYPE *px = (const TYPE *)c->x;                                                   \
+        for (size_t i = s; i < e; i++) {                                                       \
+            const uint64_t k = (EXPR);                                                         \
+            any |= k;                                                                          \
+            all &= k;                                                                          \
+        }                                                                                      \
+    } while (0)
+
+#define HK_PAR_COUNT_KEYS_CASE(TYPE, EXPR)                                                     \
+    do {                                                                                       \
+        const TYPE *px = (const TYPE *)c->x;                                                   \
+        for (size_t i = s; i < e; i++) {                                                       \
+            const uint64_t kw = (EXPR) >> lo;                                                  \
+            h[(kw >> sh) & m]++;                                                               \
+        }                                                                                      \
+    } while (0)
+
+#define HK_PAR_SCATTER_PAIRS_CASE(TYPE, EXPR)                                                  \
+    do {                                                                                       \
+        const TYPE *px = (const TYPE *)c->x;                                                   \
+        for (size_t i = s; i < e; i++) {                                                       \
+            const uint64_t kw = (EXPR) >> lo;                                                  \
+            uint64_t *p = dst + 2u * (size_t)h[kw & m]++;                                      \
+            p[0] = kw;                                                                         \
+            p[1] = (uint64_t)i;                                                                \
+        }                                                                                      \
+    } while (0)
+
+#define HK_PAR_SCATTER_RAW_PACKED_CASE(TYPE, EXPR)                                             \
+    do {                                                                                       \
+        const TYPE *px = (const TYPE *)c->x;                                                   \
+        for (size_t i = s; i < e; i++) {                                                       \
+            const uint64_t kw = (EXPR) >> lo;                                                  \
+            dst[h[(kw >> sh) & m]++] = ((kw >> dropped) << b) | (uint64_t)i;                   \
+        }                                                                                      \
+    } while (0)
+
+#define HK_PAR_SCATTER_RAW_IDX_CASE(TYPE, EXPR)                                                \
+    do {                                                                                       \
+        const TYPE *px = (const TYPE *)c->x;                                                   \
+        for (size_t i = s; i < e; i++) {                                                       \
+            const uint64_t kw = (EXPR) >> lo;                                                  \
+            dst[h[(kw >> sh) & m]++] = (uint64_t)i;                                            \
+        }                                                                                      \
+    } while (0)
+
+#define HK_PAR_DISPATCH_KEYS(MACRO)                                                            \
+    switch (c->keys) {                                                                         \
+    case HK_KEYS_F64: MACRO(double, par_key_f64(px[i])); break;                                \
+    case HK_KEYS_I64: MACRO(int64_t, par_key_i64(px[i])); break;                               \
+    case HK_KEYS_U64: MACRO(uint64_t, px[i]); break;                                           \
+    case HK_KEYS_F32: MACRO(float, par_key_f32(px[i])); break;                                 \
+    case HK_KEYS_I32: MACRO(int32_t, par_key_i32(px[i])); break;                               \
+    default: MACRO(uint32_t, px[i]); break;                                                    \
+    }
+
+static void radix_par_job(int tid, int n_threads, void *opaque) {
+    radix_par_ctx *c = (radix_par_ctx *)opaque;
+    size_t s, e;
+    hk_split_range(c->n, 1u, tid, n_threads, &s, &e);
+    const size_t buckets = c->buckets;
+    uint32_t lh[HK_PAR_MAX_BUCKETS];
+    uint32_t * restrict h_global = c->hist ? c->hist + (size_t)tid * buckets : NULL;
+    const bool use_local = (h_global != NULL) && (buckets <= HK_PAR_MAX_BUCKETS);
+    uint32_t * restrict h = use_local ? lh : h_global;
+    const int sh = c->shift;
+    const uint64_t m = c->mask;
+    const int lo = c->lo;
+    const int dropped = c->dropped;
+    const int b = c->idx_bits;
+
+    switch (c->mode) {
+    case 0: {
+        uint64_t any = 0, all = ~0ull;
+        HK_PAR_DISPATCH_KEYS(HK_PAR_RANGE_CASE);
+        c->thread_any[tid] = any;
+        c->thread_all[tid] = all;
+        return;
+    }
+    case 1:
+        memset(h, 0, buckets * sizeof(uint32_t));
+        HK_PAR_DISPATCH_KEYS(HK_PAR_COUNT_KEYS_CASE);
+        if (use_local) memcpy(h_global, lh, buckets * sizeof(uint32_t));
+        return;
+    case 2: {
+        memset(h, 0, buckets * sizeof(uint32_t));
+        const uint64_t *src = c->src;
+        for (size_t i = s; i < e; i++) {
+            h[(src[2u * i] >> sh) & m]++;
+        }
+        if (use_local) memcpy(h_global, lh, buckets * sizeof(uint32_t));
+        return;
+    }
+    case 3: {
+        memset(h, 0, buckets * sizeof(uint32_t));
+        const uint64_t *src = c->src;
+        for (size_t i = s; i < e; i++) {
+            h[(src[i] >> sh) & m]++;
+        }
+        if (use_local) memcpy(h_global, lh, buckets * sizeof(uint32_t));
+        return;
+    }
+    case 4: {
+        if (use_local) memcpy(lh, h_global, buckets * sizeof(uint32_t));
+        uint64_t *dst = c->dst;
+        HK_PAR_DISPATCH_KEYS(HK_PAR_SCATTER_PAIRS_CASE);
+        return;
+    }
+    case 5: {
+        if (use_local) memcpy(lh, h_global, buckets * sizeof(uint32_t));
+        const uint64_t *src = c->src;
+        uint64_t *dst = c->dst;
+        for (size_t i = s; i < e; i++) {
+            const uint64_t kw = src[2u * i];
+            dst[h[(kw >> sh) & m]++] = ((kw >> dropped) << b) | src[2u * i + 1u];
+        }
+        return;
+    }
+    case 6: {
+        if (use_local) memcpy(lh, h_global, buckets * sizeof(uint32_t));
+        const uint64_t *src = c->src;
+        uint64_t *dst = c->dst;
+        for (size_t i = s; i < e; i++) {
+            dst[h[(src[2u * i] >> sh) & m]++] = src[2u * i + 1u];
+        }
+        return;
+    }
+    case 7: {
+        if (use_local) memcpy(lh, h_global, buckets * sizeof(uint32_t));
+        uint64_t *dst = c->dst;
+        HK_PAR_DISPATCH_KEYS(HK_PAR_SCATTER_RAW_PACKED_CASE);
+        return;
+    }
+    case 8: {
+        if (use_local) memcpy(lh, h_global, buckets * sizeof(uint32_t));
+        uint64_t *dst = c->dst;
+        HK_PAR_DISPATCH_KEYS(HK_PAR_SCATTER_RAW_IDX_CASE);
+        return;
+    }
+    case 9: {
+        if (use_local) memcpy(lh, h_global, buckets * sizeof(uint32_t));
+        const uint64_t *src = c->src;
+        uint64_t *dst = c->dst;
+        for (size_t i = s; i < e; i++) {
+            const uint64_t v = src[i];
+            dst[h[(v >> sh) & m]++] = v;
+        }
+        return;
+    }
+    case 10: {
+        if (use_local) memcpy(lh, h_global, buckets * sizeof(uint32_t));
+        const uint64_t *src = c->src;
+        uint64_t *dst = c->dst;
+        const uint64_t idx_mask = c->index_mask;
+        for (size_t i = s; i < e; i++) {
+            const uint64_t v = src[i];
+            dst[h[(v >> sh) & m]++] = v & idx_mask;
+        }
+        return;
+    }
+    default: {
+        uint64_t *dst = c->dst;
+        for (size_t i = s; i < e; i++) dst[i] = (uint64_t)i;
+        return;
+    }
+    }
+}
+
+static bool radix_prefix_sum_and_check_live(uint32_t *hist, size_t buckets, int nt, size_t n, bool must_keep) {
+    if (!must_keep) {
+        size_t nonzero = 0;
+        for (size_t d = 0; d < buckets; d++) {
+            uint64_t total = 0;
+            for (int t = 0; t < nt; t++) total += hist[(size_t)t * buckets + d];
+            if (total == n) return false;
+            if (total != 0) nonzero++;
+            if (nonzero >= 2) break;
+        }
+    }
+    uint32_t offset = 0;
+    for (size_t d = 0; d < buckets; d++) {
+        for (int t = 0; t < nt; t++) {
+            const size_t idx = (size_t)t * buckets + d;
+            const uint32_t count = hist[idx];
+            hist[idx] = offset;
+            offset += count;
+        }
+    }
+    return true;
+}
+
+static bool stable_argsort_parallel(hk_sort_keys keys, uint64_t *memory, npy_intp n_intp, int nt) {
+    if (nt > HK_PAR_SORT_MAX_THREADS) nt = HK_PAR_SORT_MAX_THREADS;
+    const size_t n = (size_t)n_intp;
+    const bool is_32 = hk_sort_keys_is_32(keys);
+    uint64_t *r = memory + stable_copy_words(keys, n_intp);
+    uint64_t *s1 = r + n;
+    uint64_t *s2 = is_32 ? NULL : (s1 + n);
+
+    radix_par_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.keys = keys;
+    ctx.x = memory;
+    ctx.n = n;
+    ctx.mode = 0;
+    hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+
+    uint64_t any = 0, all = ~0ull;
+    for (int t = 0; t < nt; t++) {
+        any |= ctx.thread_any[t];
+        all &= ctx.thread_all[t];
+    }
+    const uint64_t differ = any ^ all;
+    if (differ == 0) {
+        ctx.dst = r;
+        ctx.mode = 11;
+        hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+        return true;
+    }
+
+    const int lo = __builtin_ctzll(differ);
+    const int w = par_bit_width(differ) - lo;
+    const int b = par_bit_width(n - 1u);
+    const int key_cap = 64;
+    int shed = w + b - key_cap;
+    if (shed < 0) shed = 0;
+
+    int bits[HK_PAR_MAX_PASSES], off[HK_PAR_MAX_PASSES];
+    int passes = 0, used = 0;
+    const bool pairs_needed = (!is_32) && (shed > HK_PAR_MAX_SHED_ONE);
+    if (pairs_needed) {
+        bits[0] = (shed + 1) / 2;
+        bits[1] = shed / 2;
+        passes = 2;
+        used = shed;
+    } else if (shed > 0) {
+        bits[0] = shed;
+        passes = 1;
+        used = shed;
+    }
+    for (int rest = w - used; rest > 0;) {
+        const int left = (rest + HK_PAR_DIGIT_BITS - 1) / HK_PAR_DIGIT_BITS;
+        const int d = (rest + left - 1) / left;
+        bits[passes++] = d;
+        rest -= d;
+    }
+    off[0] = 0;
+    for (int j = 1; j < passes; j++) off[j] = off[j - 1] + bits[j - 1];
+
+    size_t max_buckets = 0;
+    for (int j = 0; j < passes; j++) {
+        const size_t bk = (size_t)1 << bits[j];
+        if (bk > max_buckets) max_buckets = bk;
+    }
+    uint32_t *hist = malloc((size_t)nt * max_buckets * sizeof(uint32_t));
+    if (hist == NULL) return false;
+
+    const int dropped = shed > 0 ? used : 0;
+    const uint64_t index_mask = (1ull << b) - 1u;
+    ctx.lo = lo;
+    ctx.dropped = dropped;
+    ctx.idx_bits = b;
+    ctx.index_mask = index_mask;
+    ctx.hist = hist;
+
+    // Count all live passes up front to pick the parity that lands in `r`.
+    // When `pairs_needed`, passes 0 and 1 are always kept; remaining passes
+    // can be skipped if `differ` already excludes them.
+    int live[HK_PAR_MAX_PASSES];
+    int nlive = 0;
+    for (int j = 0; j < passes; j++) {
+        const bool sheds = pairs_needed ? (j < 2) : (j == 0 && shed > 0);
+        const uint64_t pmask = ((1ull << bits[j]) - 1u) << (lo + off[j]);
+        if (sheds || (differ & pmask) != 0) {
+            live[nlive++] = j;
+        }
+    }
+
+    uint64_t *src = NULL;
+    uint64_t *dst = NULL;
+    int q = 0;
+
+    if (pairs_needed) {
+        const int packed_left = nlive - 2;
+        uint64_t *pairs = (packed_left & 1) ? r : s1;
+        uint64_t *packed = (packed_left & 1) ? s2 : r;
+
+        ctx.buckets = (size_t)1 << bits[0];
+        ctx.mask = (1ull << bits[0]) - 1u;
+        ctx.shift = off[0];
+        ctx.mode = 1;
+        hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+        radix_prefix_sum_and_check_live(hist, ctx.buckets, nt, n, true);
+        ctx.dst = pairs;
+        ctx.mode = 4;
+        hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+
+        ctx.buckets = (size_t)1 << bits[1];
+        ctx.mask = (1ull << bits[1]) - 1u;
+        ctx.shift = off[1];
+        ctx.src = pairs;
+        ctx.mode = 2;
+        hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+        radix_prefix_sum_and_check_live(hist, ctx.buckets, nt, n, true);
+        if (packed_left == 0) {
+            ctx.dst = r;
+            ctx.mode = 6;
+            hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+            free(hist);
+            return true;
+        }
+        ctx.dst = packed;
+        ctx.mode = 5;
+        hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+        src = packed;
+        dst = (packed_left & 1) ? r : s1;
+        q = 2;
+    } else {
+        const int j = live[0];
+        ctx.buckets = (size_t)1 << bits[j];
+        ctx.mask = (1ull << bits[j]) - 1u;
+        ctx.shift = off[j];
+        ctx.mode = 1;
+        hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+        radix_prefix_sum_and_check_live(hist, ctx.buckets, nt, n, true);
+        if (nlive == 1) {
+            ctx.dst = r;
+            ctx.mode = 8;
+            hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+            free(hist);
+            return true;
+        }
+        uint64_t *first = (nlive & 1) ? r : s1;
+        ctx.dst = first;
+        ctx.mode = 7;
+        hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+        src = first;
+        dst = (nlive & 1) ? s1 : r;
+        q = 1;
+    }
+
+    for (; q < nlive - 1; q++) {
+        const int j = live[q];
+        ctx.buckets = (size_t)1 << bits[j];
+        ctx.mask = (1ull << bits[j]) - 1u;
+        ctx.shift = b + off[j] - dropped;
+        ctx.src = src;
+        ctx.dst = dst;
+        ctx.mode = 3;
+        hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+        radix_prefix_sum_and_check_live(hist, ctx.buckets, nt, n, true);
+        ctx.mode = 9;
+        hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+        uint64_t *swap = src;
+        src = dst;
+        dst = swap;
+    }
+    {
+        const int j = live[q];
+        ctx.buckets = (size_t)1 << bits[j];
+        ctx.mask = (1ull << bits[j]) - 1u;
+        ctx.shift = b + off[j] - dropped;
+        ctx.src = src;
+        ctx.dst = r;
+        ctx.mode = 3;
+        hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+        radix_prefix_sum_and_check_live(hist, ctx.buckets, nt, n, true);
+        ctx.mode = 10;
+        hk_pool_dispatch_auto(nt, radix_par_job, &ctx, NULL);
+    }
+
+    free(hist);
+    return true;
+}
+
+typedef struct {
+    const void *src;
+    void *dst;
+    const int64_t *order;
+    size_t n;
+    size_t elem;
+    npy_intp dst_stride;
+} gather_par_ctx;
+
+static void gather_par_job(int tid, int n_threads, void *opaque) {
+    const gather_par_ctx *c = (const gather_par_ctx *)opaque;
+    size_t s, e;
+    hk_split_range(c->n, 16u, tid, n_threads, &s, &e);
+    if (s >= e) return;
+    if (c->dst_stride == (npy_intp)c->elem) {
+        if (c->elem == sizeof(uint32_t)) {
+            const uint32_t *src = (const uint32_t *)c->src;
+            uint32_t *dst = (uint32_t *)c->dst;
+            for (size_t i = s; i < e; i++) dst[i] = src[c->order[i]];
+        } else {
+            const uint64_t *src = (const uint64_t *)c->src;
+            uint64_t *dst = (uint64_t *)c->dst;
+            for (size_t i = s; i < e; i++) dst[i] = src[c->order[i]];
+        }
+    } else {
+        const char *src = (const char *)c->src;
+        char *dst = (char *)c->dst;
+        for (size_t i = s; i < e; i++) {
+            memcpy(dst + (npy_intp)i * c->dst_stride, src + (size_t)c->order[i] * c->elem, c->elem);
+        }
+    }
+}
+
 const int64_t *hk_stable_argsort(hk_sort_keys keys, uint64_t *memory, npy_intp n) {
     int64_t *out = (int64_t *)(memory + stable_copy_words(keys, n));
     if (keys == HK_KEYS_TIME) {
         time_keys(memory, n);
         keys = HK_KEYS_I64;
+    }
+    const int nt = hk_choose_threads((size_t)n, (size_t)(n / 4096) + 1u, HK_PAR_MIN_SORT, HK_PAR_CHUNK_SORT);
+    if (nt > 1 && stable_argsort_parallel(keys, memory, n, nt)) {
+        return out;
     }
     if (keys == HK_KEYS_F64) argsort_f64((const double *)memory, out, (size_t)n);
     else if (keys == HK_KEYS_I64) argsort_i64((const int64_t *)memory, out, (size_t)n);
@@ -576,7 +1056,72 @@ TIE_SORTED_TEST_32(sorted_ties_i32, tie_key_int32, TIE_IN_ORDER)
 TIE_SORTED_TEST_32(lying_ties_f32, tie_key_f32, TIE_AS_THEY_LIE)
 TIE_SORTED_TEST_32(lying_ties_i32, tie_key_int32, TIE_AS_THEY_LIE)
 
+typedef struct {
+    hk_sort_keys keys;
+    const void *data;
+    const int64_t *order;
+    size_t n;
+    _Atomic bool tied;
+} tie_par_ctx;
+
+static void tie_par_job(int tid, int n_threads, void *opaque) {
+    tie_par_ctx *c = (tie_par_ctx *)opaque;
+    if (atomic_load_explicit(&c->tied, memory_order_relaxed)) return;
+    size_t s, e;
+    hk_split_range(c->n, 64u, tid, n_threads, &s, &e);
+    if (s == 0) s = 1;
+    if (s >= e) return;
+    const int64_t *order = c->order;
+    bool found = false;
+    if (hk_sort_keys_is_32(c->keys)) {
+        const uint32_t *x = (const uint32_t *)c->data;
+        if (c->keys == HK_KEYS_F32) {
+            uint32_t prev = tie_key_f32(x[order[s - 1u]]);
+            for (size_t i = s; i < e; i++) {
+                const uint32_t k = tie_key_f32(x[order[i]]);
+                if (k == prev) { found = true; break; }
+                prev = k;
+            }
+        } else {
+            uint32_t prev = x[order[s - 1u]];
+            for (size_t i = s; i < e; i++) {
+                const uint32_t k = x[order[i]];
+                if (k == prev) { found = true; break; }
+                prev = k;
+            }
+        }
+    } else {
+        const uint64_t *x = (const uint64_t *)c->data;
+        if (c->keys == HK_KEYS_F64) {
+            uint64_t prev = tie_key_f64(x[order[s - 1u]]);
+            for (size_t i = s; i < e; i++) {
+                const uint64_t k = tie_key_f64(x[order[i]]);
+                if (k == prev) { found = true; break; }
+                prev = k;
+            }
+        } else {
+            uint64_t prev = x[order[s - 1u]];
+            for (size_t i = s; i < e; i++) {
+                const uint64_t k = x[order[i]];
+                if (k == prev) { found = true; break; }
+                prev = k;
+            }
+        }
+    }
+    if (found) atomic_store_explicit(&c->tied, true, memory_order_relaxed);
+}
+
 bool hk_stable_sorted_ties(hk_sort_keys keys, const void *data, const int64_t *order, npy_intp n) {
+    if (order != NULL && n >= 2) {
+        const int nt = hk_choose_threads((size_t)n, ((size_t)n + 63u) / 64u,
+                                         HK_PAR_MIN_SORT, HK_PAR_CHUNK_SORT);
+        if (nt > 1) {
+            tie_par_ctx ctx = {keys, data, order, (size_t)n, false};
+            atomic_init(&ctx.tied, false);
+            hk_pool_dispatch_auto(nt, tie_par_job, &ctx, NULL);
+            return atomic_load_explicit(&ctx.tied, memory_order_relaxed);
+        }
+    }
     if (hk_sort_keys_is_32(keys)) {
         if (order == NULL) return keys == HK_KEYS_F32 ? lying_ties_f32(data, NULL, n) : lying_ties_i32(data, NULL, n);
         return keys == HK_KEYS_F32 ? sorted_ties_f32(data, order, n) : sorted_ties_i32(data, order, n);
@@ -664,7 +1209,12 @@ PyObject *hk_try_sort_stable(PyArrayObject *x, hk_sort_keys keys) {
         }
         HK_BEGIN_NOGIL(n)
         const int64_t *order = hk_stable_argsort(keys, memory, n);
-        if (elem == sizeof(uint32_t)) {
+        const int gnt = hk_choose_threads((size_t)n, ((size_t)n + 15u) / 16u,
+                                          HK_PAR_MIN_SORT, HK_PAR_CHUNK_SORT);
+        if (gnt > 1) {
+            gather_par_ctx gctx = {memory, out, order, (size_t)n, elem, (npy_intp)elem};
+            hk_pool_dispatch_nogil(gnt, gather_par_job, &gctx, NULL);
+        } else if (elem == sizeof(uint32_t)) {
             const uint32_t *src = (const uint32_t *)memory;
             uint32_t *dst = out;
             for (npy_intp i = 0; i < n; i++) dst[i] = src[order[i]];
@@ -728,7 +1278,12 @@ int hk_try_sort_stable_in_place(PyArrayObject *x, hk_sort_keys keys) {
         }
         HK_BEGIN_NOGIL(n)
         const int64_t *order = hk_stable_argsort(keys, memory, n);
-        if (in_place) {
+        const int gnt = hk_choose_threads((size_t)n, ((size_t)n + 15u) / 16u,
+                                          HK_PAR_MIN_SORT, HK_PAR_CHUNK_SORT);
+        if (gnt > 1) {
+            gather_par_ctx gctx = {memory, data, order, (size_t)n, elem, in_place ? (npy_intp)elem : stride};
+            hk_pool_dispatch_nogil(gnt, gather_par_job, &gctx, NULL);
+        } else if (in_place) {
             if (elem == sizeof(uint32_t)) {
                 const uint32_t *src = (const uint32_t *)memory;
                 uint32_t *x32 = (uint32_t *)data;

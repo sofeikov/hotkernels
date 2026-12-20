@@ -8,6 +8,9 @@
 _Atomic uint64_t hk_taken[HK_KERNEL_COUNT];
 _Atomic uint64_t hk_passed[HK_OPERATION_COUNT];
 bool hk_inexact = false;
+const hk_pool_api *hk_pool = NULL;
+_Atomic int hk_threads = 1;
+_Atomic npy_intp hk_parallel_threshold_override = 0;
 _Thread_local hk_argext_call hk_argext_mark;
 PyTypeObject *hk_ndarray_type;
 
@@ -279,6 +282,56 @@ static PyObject *binding_set_inexact(PyObject *module, PyObject *flag) {
     Py_RETURN_NONE;
 }
 
+// set_threads(n) -> int: configure worker threads for compute-bound eager kernels.
+static PyObject *binding_set_threads(PyObject *module, PyObject *arg) {
+    (void)module;
+    if (!PyLong_CheckExact(arg)) {
+        PyErr_SetString(PyExc_TypeError, "set_threads(n) takes an int");
+        return NULL;
+    }
+    long n = PyLong_AsLong(arg);
+    if (n == -1 && PyErr_Occurred()) return NULL;
+    if (n < 1) {
+        PyErr_SetString(PyExc_ValueError, "set_threads(n): n must be >= 1");
+        return NULL;
+    }
+    if (n > HK_POOL_MAX_THREADS) n = HK_POOL_MAX_THREADS;
+    if (hk_pool == NULL) n = 1;
+    atomic_store_explicit(&hk_threads, (int)n, memory_order_relaxed);
+    return PyLong_FromLong(n);
+}
+
+// get_threads() -> int: return the configured worker thread count.
+static PyObject *binding_get_threads(PyObject *module, PyObject *unused) {
+    (void)module;
+    (void)unused;
+    return PyLong_FromLong(atomic_load_explicit(&hk_threads, memory_order_relaxed));
+}
+
+// set_parallel_threshold(n) -> int: override per-family min elements (0 restores defaults).
+static PyObject *binding_set_parallel_threshold(PyObject *module, PyObject *arg) {
+    (void)module;
+    if (!PyLong_CheckExact(arg)) {
+        PyErr_SetString(PyExc_TypeError, "set_parallel_threshold(min_elements) takes an int");
+        return NULL;
+    }
+    const npy_intp min_el = PyLong_AsSsize_t(arg);
+    if (min_el == -1 && PyErr_Occurred()) return NULL;
+    if (min_el < 0) {
+        PyErr_SetString(PyExc_ValueError, "set_parallel_threshold(min_elements): must be >= 0");
+        return NULL;
+    }
+    atomic_store_explicit(&hk_parallel_threshold_override, min_el, memory_order_relaxed);
+    return PyLong_FromSsize_t(min_el);
+}
+
+// get_parallel_threshold() -> int: return the override threshold (0 means family defaults).
+static PyObject *binding_get_parallel_threshold(PyObject *module, PyObject *unused) {
+    (void)module;
+    (void)unused;
+    return PyLong_FromSsize_t(atomic_load_explicit(&hk_parallel_threshold_override, memory_order_relaxed));
+}
+
 static PyMethodDef binding_methods[] = {
     {"hooks", binding_hooks, METH_NOARGS, "Return the name of every hook, deepest first."},
     {"apply", binding_apply, METH_O, "Point NumPy at the binding for one hook."},
@@ -290,6 +343,10 @@ static PyMethodDef binding_methods[] = {
     {"reset_counters", binding_reset_counters, METH_NOARGS, "Set every counter to zero."},
     {"forget", (PyCFunction)(void (*)(void))binding_forget, METH_FASTCALL, "Take calls off a kernel's counter."},
     {"set_inexact", binding_set_inexact, METH_O, "Allow or forbid kernels that are not bit-identical to NumPy."},
+    {"set_threads", binding_set_threads, METH_O, "Configure worker threads for eager multi-core execution."},
+    {"get_threads", binding_get_threads, METH_NOARGS, "Return the configured eager worker thread count."},
+    {"set_parallel_threshold", binding_set_parallel_threshold, METH_O, "Override per-family parallel threshold (0 = default)."},
+    {"get_parallel_threshold", binding_get_parallel_threshold, METH_NOARGS, "Return the parallel threshold override (0 = default)."},
     {"set_profiling", hk_binding_set_profiling, METH_O, "Start or stop recording why calls are left to NumPy."},
     {"profile_mark", hk_binding_profile_mark, METH_NOARGS, "Open a watched call on this thread."},
     {"profile_outcome", hk_binding_profile_outcome, METH_NOARGS, "Close this thread's innermost watched call and say what it came to."},
@@ -306,5 +363,18 @@ PyMODINIT_FUNC PyInit__binding(void) {
     import_array();
     import_umath();
     hk_ndarray_type = &PyArray_Type;
+    PyObject *pool_mod = PyImport_ImportModule("hotkernels._pool");
+    if (pool_mod != NULL) {
+        PyObject *cap = PyObject_GetAttrString(pool_mod, "_C_API");
+        if (cap != NULL && PyCapsule_IsValid(cap, HK_POOL_CAPSULE_NAME)) {
+            const hk_pool_api *pool_api = (const hk_pool_api *)PyCapsule_GetPointer(cap, HK_POOL_CAPSULE_NAME);
+            if (pool_api != NULL && pool_api->version == HK_POOL_API_VERSION) {
+                hk_pool = pool_api;
+            }
+        }
+        Py_XDECREF(cap);
+        Py_DECREF(pool_mod);
+    }
+    if (PyErr_Occurred()) PyErr_Clear();
     return PyModule_Create(&binding_module);
 }

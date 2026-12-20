@@ -406,10 +406,14 @@ DEFINE_REDUCE_INNER1(reduce_inner1_f32, float, FLT_MIN, short_sum_rows_f32, row_
 // occurred, signalling the caller to fall back to NumPy.
 #define DEFINE_REDUCE_INNER_N(NAME, CTYPE, TILE, MIN_NORMAL, SQRT_FN)                      \
     static HK_TARGET_KERNEL_LEVEL bool NAME(const CTYPE * __restrict x, size_t outer,      \
-                                            size_t mid, size_t inner, size_t denom,        \
-                                            hk_red_kind kind, CTYPE * __restrict out) {    \
+                                            size_t mid, size_t inner,                      \
+                                            size_t col_start, size_t col_end,              \
+                                            size_t denom, hk_red_kind kind,                \
+                                            CTYPE * __restrict out) {                      \
         if (mid == 0) {                                                                    \
-            memset(out, 0, outer * inner * sizeof(CTYPE));                                 \
+            for (size_t o = 0; o < outer; o++) {                                           \
+                memset(out + o * inner + col_start, 0, (col_end - col_start) * sizeof(CTYPE)); \
+            }                                                                              \
             return false;                                                                  \
         }                                                                                  \
         const bool is_sum = (kind == HK_RED_SUM);                                          \
@@ -426,8 +430,8 @@ DEFINE_REDUCE_INNER1(reduce_inner1_f32, float, FLT_MIN, short_sum_rows_f32, row_
         for (size_t o = 0; o < outer; o++) {                                                   \
             const CTYPE *slab = x + o * mid * inner;                                           \
             CTYPE *out_slab = out + o * inner;                                                 \
-            for (size_t c0 = 0; c0 < inner; c0 += (TILE)) {                                    \
-                const size_t w = (inner - c0 < (TILE)) ? (inner - c0) : (TILE);                \
+            for (size_t c0 = col_start; c0 < col_end; c0 += (TILE)) {                          \
+                const size_t w = (col_end - c0 < (TILE)) ? (col_end - c0) : (TILE);            \
                 CTYPE * __restrict o_tile = out_slab + c0;                                     \
                 if (is_sum || is_mean) {                                                       \
                     for (size_t k = 0; k < w; k++) o_tile[k] = (CTYPE)0.0;                     \
@@ -550,6 +554,282 @@ DEFINE_REDUCE_INNER1(reduce_inner1_f32, float, FLT_MIN, short_sum_rows_f32, row_
 DEFINE_REDUCE_INNER_N(reduce_inner_n_f64, double, REDUCE_COL_TILE_F64, DBL_MIN, sqrt)
 DEFINE_REDUCE_INNER_N(reduce_inner_n_f32, float, REDUCE_COL_TILE_F32, FLT_MIN, sqrtf)
 
+// -------------------------------------------------- parallel reduction helpers
+
+// Maximum power-of-two subtrees used for whole-array 1D pairwise reductions.
+#define HK_PAIRWISE_MAX_PARTS 8
+
+// Split `[0, n)` at the top levels of NumPy's deterministic pairwise summation
+// tree (`half = len/2 - (len/2)%8`) into `parts` contiguous leaf ranges.
+static int choose_pairwise_parts(size_t n, int max_threads) {
+    int p = 1;
+    while (p * 2 <= max_threads && p * 2 <= HK_PAIRWISE_MAX_PARTS) {
+        if (n / (size_t)(p * 2) <= PAIRWISE_BLOCK) break;
+        p *= 2;
+    }
+    return p;
+}
+
+static void split_pairwise_ranges(size_t n, int parts, size_t starts[], size_t lens[]) {
+    starts[0] = 0;
+    lens[0] = n;
+    for (int step = 1; step < parts; step *= 2) {
+        for (int i = step - 1; i >= 0; i--) {
+            const size_t s = starts[i];
+            const size_t len = lens[i];
+            size_t half = len / 2u;
+            half -= half % PAIRWISE_LANES;
+            starts[2 * i] = s;
+            lens[2 * i] = half;
+            starts[2 * i + 1] = s + half;
+            lens[2 * i + 1] = len - half;
+        }
+    }
+}
+
+typedef struct {
+    const void *x;
+    size_t starts[HK_PAIRWISE_MAX_PARTS];
+    size_t lens[HK_PAIRWISE_MAX_PARTS];
+    double sums_f64[HK_PAIRWISE_MAX_PARTS];
+    float sums_f32[HK_PAIRWISE_MAX_PARTS];
+    double mean_f64;
+    float mean_f32;
+    bool is_f64;
+    bool sq_pass;
+    _Atomic bool any_bad;
+} red_1d_par_ctx;
+
+static void red_1d_par_job(int tid, int n_threads, void *opaque) {
+    (void)n_threads;
+    red_1d_par_ctx *c = (red_1d_par_ctx *)opaque;
+    const size_t s = c->starts[tid];
+    const size_t len = c->lens[tid];
+    if (c->is_f64) {
+        const double *x = (const double *)c->x + s;
+        if (c->sq_pass) {
+            c->sums_f64[tid] = pairwise_sq_f64(x, len, c->mean_f64);
+        } else {
+            double total;
+            if (sum_f64(x, &total, len) == HK_KERNEL_DECLINED) {
+                atomic_store_explicit(&c->any_bad, true, memory_order_relaxed);
+                return;
+            }
+            c->sums_f64[tid] = total;
+        }
+    } else {
+        const float *x = (const float *)c->x + s;
+        if (c->sq_pass) {
+            c->sums_f32[tid] = pairwise_sq_f32(x, len, c->mean_f32);
+        } else {
+            float total;
+            if (sum_f32(x, &total, len) == HK_KERNEL_DECLINED) {
+                atomic_store_explicit(&c->any_bad, true, memory_order_relaxed);
+                return;
+            }
+            c->sums_f32[tid] = total;
+        }
+    }
+}
+
+static bool reduce_1d_parallel_f64(const double *x, size_t mid, size_t denom, hk_red_kind kind,
+                                   int parts, double *out, unsigned int *out_hw) {
+    red_1d_par_ctx ctx;
+    ctx.x = x;
+    ctx.is_f64 = true;
+    ctx.sq_pass = false;
+    ctx.mean_f64 = 0.0;
+    ctx.mean_f32 = 0.0f;
+    atomic_init(&ctx.any_bad, false);
+    split_pairwise_ranges(mid, parts, ctx.starts, ctx.lens);
+    unsigned int hw = 0;
+    hk_pool_dispatch_auto(parts, red_1d_par_job, &ctx, &hw);
+    if (atomic_load_explicit(&ctx.any_bad, memory_order_relaxed) || hw != 0) {
+        *out_hw = hw;
+        return true;
+    }
+    for (int stride = 1; stride < parts; stride *= 2) {
+        for (int i = 0; i < parts; i += 2 * stride) {
+            ctx.sums_f64[i] += ctx.sums_f64[i + stride];
+        }
+    }
+    const double total = 0.0 + ctx.sums_f64[0];
+    if (!isfinite(total)) {
+        *out_hw = 0;
+        return true;
+    }
+    if (kind == HK_RED_SUM) {
+        *out = total;
+        *out_hw = hk_hw_flags_read();
+        return *out_hw != 0;
+    }
+    const double m = total / (double)mid;
+    if (total != 0.0 && fabs(m) < DBL_MIN) {
+        *out_hw = 0;
+        return true;
+    }
+    if (kind == HK_RED_MEAN) {
+        *out = m;
+        *out_hw = hk_hw_flags_read();
+        return *out_hw != 0;
+    }
+    ctx.sq_pass = true;
+    ctx.mean_f64 = m;
+    unsigned int hw2 = 0;
+    hk_pool_dispatch_auto(parts, red_1d_par_job, &ctx, &hw2);
+    if (hw2 != 0) {
+        *out_hw = hw2;
+        return true;
+    }
+    for (int stride = 1; stride < parts; stride *= 2) {
+        for (int i = 0; i < parts; i += 2 * stride) {
+            ctx.sums_f64[i] += ctx.sums_f64[i + stride];
+        }
+    }
+    const double ss = 0.0 + ctx.sums_f64[0];
+    if (!isfinite(ss)) {
+        *out_hw = 0;
+        return true;
+    }
+    const double v = ss / (double)denom;
+    if (ss != 0.0 && fabs(v) < DBL_MIN) {
+        *out_hw = 0;
+        return true;
+    }
+    *out = (kind == HK_RED_STD) ? sqrt(v) : v;
+    *out_hw = hk_hw_flags_read();
+    return *out_hw != 0;
+}
+
+static bool reduce_1d_parallel_f32(const float *x, size_t mid, size_t denom, hk_red_kind kind,
+                                   int parts, float *out, unsigned int *out_hw) {
+    red_1d_par_ctx ctx;
+    ctx.x = x;
+    ctx.is_f64 = false;
+    ctx.sq_pass = false;
+    ctx.mean_f64 = 0.0;
+    ctx.mean_f32 = 0.0f;
+    atomic_init(&ctx.any_bad, false);
+    split_pairwise_ranges(mid, parts, ctx.starts, ctx.lens);
+    unsigned int hw = 0;
+    hk_pool_dispatch_auto(parts, red_1d_par_job, &ctx, &hw);
+    if (atomic_load_explicit(&ctx.any_bad, memory_order_relaxed) || hw != 0) {
+        *out_hw = hw;
+        return true;
+    }
+    for (int stride = 1; stride < parts; stride *= 2) {
+        for (int i = 0; i < parts; i += 2 * stride) {
+            ctx.sums_f32[i] += ctx.sums_f32[i + stride];
+        }
+    }
+    const float total = 0.0f + ctx.sums_f32[0];
+    if (!isfinite(total)) {
+        *out_hw = 0;
+        return true;
+    }
+    if (kind == HK_RED_SUM) {
+        *out = total;
+        *out_hw = hk_hw_flags_read();
+        return *out_hw != 0;
+    }
+    const float m = (float)((double)total / (double)mid);
+    if (total != 0.0f && fabsf(m) < FLT_MIN) {
+        *out_hw = 0;
+        return true;
+    }
+    if (kind == HK_RED_MEAN) {
+        *out = m;
+        *out_hw = hk_hw_flags_read();
+        return *out_hw != 0;
+    }
+    ctx.sq_pass = true;
+    ctx.mean_f32 = m;
+    unsigned int hw2 = 0;
+    hk_pool_dispatch_auto(parts, red_1d_par_job, &ctx, &hw2);
+    if (hw2 != 0) {
+        *out_hw = hw2;
+        return true;
+    }
+    for (int stride = 1; stride < parts; stride *= 2) {
+        for (int i = 0; i < parts; i += 2 * stride) {
+            ctx.sums_f32[i] += ctx.sums_f32[i + stride];
+        }
+    }
+    const float ss = 0.0f + ctx.sums_f32[0];
+    if (!isfinite(ss)) {
+        *out_hw = 0;
+        return true;
+    }
+    const float v = (float)((double)ss / (double)denom);
+    if (ss != 0.0f && fabsf(v) < FLT_MIN) {
+        *out_hw = 0;
+        return true;
+    }
+    *out = (kind == HK_RED_STD) ? sqrtf(v) : v;
+    *out_hw = hk_hw_flags_read();
+    return *out_hw != 0;
+}
+
+typedef struct {
+    const void *x;
+    void *out;
+    size_t outer;
+    size_t mid;
+    size_t inner;
+    size_t denom;
+    size_t align;
+    hk_red_kind kind;
+    bool is_f64;
+    bool split_outer;
+    _Atomic bool any_bad;
+} red_axis_par_ctx;
+
+static void red_axis_par_job(int tid, int n_threads, void *opaque) {
+    red_axis_par_ctx *c = (red_axis_par_ctx *)opaque;
+    bool bad = false;
+    if (c->inner == 1u) {
+        size_t o0, o1;
+        hk_split_range(c->outer, c->align, tid, n_threads, &o0, &o1);
+        if (o0 >= o1) return;
+        const size_t count = o1 - o0;
+        if (c->is_f64) {
+            bad = reduce_inner1_f64((const double *)c->x + o0 * c->mid, count, c->mid,
+                                    c->denom, c->kind, (double *)c->out + o0);
+        } else {
+            bad = reduce_inner1_f32((const float *)c->x + o0 * c->mid, count, c->mid,
+                                    c->denom, c->kind, (float *)c->out + o0);
+        }
+    } else if (c->split_outer) {
+        size_t o0, o1;
+        hk_split_range(c->outer, 1u, tid, n_threads, &o0, &o1);
+        if (o0 >= o1) return;
+        const size_t count = o1 - o0;
+        if (c->is_f64) {
+            bad = reduce_inner_n_f64((const double *)c->x + o0 * c->mid * c->inner, count,
+                                     c->mid, c->inner, 0, c->inner, c->denom, c->kind,
+                                     (double *)c->out + o0 * c->inner);
+        } else {
+            bad = reduce_inner_n_f32((const float *)c->x + o0 * c->mid * c->inner, count,
+                                     c->mid, c->inner, 0, c->inner, c->denom, c->kind,
+                                     (float *)c->out + o0 * c->inner);
+        }
+    } else {
+        size_t c0, c1;
+        hk_split_range(c->inner, c->align, tid, n_threads, &c0, &c1);
+        if (c0 >= c1) return;
+        if (c->is_f64) {
+            bad = reduce_inner_n_f64((const double *)c->x, c->outer, c->mid, c->inner,
+                                     c0, c1, c->denom, c->kind, (double *)c->out);
+        } else {
+            bad = reduce_inner_n_f32((const float *)c->x, c->outer, c->mid, c->inner,
+                                     c0, c1, c->denom, c->kind, (float *)c->out);
+        }
+    }
+    if (bad) {
+        atomic_store_explicit(&c->any_bad, true, memory_order_relaxed);
+    }
+}
+
 // Map (kind, type_num, out_ndim) to the counter incremented when taken.
 static hk_kernel reduction_counter(hk_red_kind kind, int type_num, int out_ndim) {
     const bool is_f64 = (type_num == NPY_DOUBLE);
@@ -597,7 +877,19 @@ static PyObject *try_reduce_axis(PyObject *array, PyObject *axis, PyObject *ddof
         } scalar;
         hk_clear_reported_float_flags();
         bool bad;
-        {
+        unsigned int all_hw = 0;
+        const int max_t = hk_choose_threads((size_t)n, (size_t)(plan.mid / (PAIRWISE_BLOCK * 2)),
+                                            HK_PAR_MIN_REDUCE_1D, HK_PAR_CHUNK_REDUCE);
+        const int parts = max_t > 1 ? choose_pairwise_parts((size_t)plan.mid, max_t) : 1;
+        if (parts > 1 && plan.mid > 0) {
+            if (type_num == NPY_DOUBLE) {
+                bad = reduce_1d_parallel_f64(PyArray_DATA(a), (size_t)plan.mid, denom, kind,
+                                             parts, &scalar.f64, &all_hw);
+            } else {
+                bad = reduce_1d_parallel_f32(PyArray_DATA(a), (size_t)plan.mid, denom, kind,
+                                             parts, &scalar.f32, &all_hw);
+            }
+        } else {
             HK_BEGIN_NOGIL(n)
             if (type_num == NPY_DOUBLE) {
                 bad = reduce_inner1_f64(PyArray_DATA(a), 1, (size_t)plan.mid, denom, kind, &scalar.f64);
@@ -606,7 +898,7 @@ static PyObject *try_reduce_axis(PyObject *array, PyObject *axis, PyObject *ddof
             }
             HK_END_NOGIL
         }
-        if (bad || hk_float_flags_reported()) {
+        if (bad || all_hw != 0 || hk_float_flags_reported()) {
             hk_clear_reported_float_flags();
             HK_DECLINE(NULL);
         }
@@ -632,10 +924,16 @@ static PyObject *try_reduce_axis(PyObject *array, PyObject *axis, PyObject *ddof
 
     hk_clear_reported_float_flags();
     bool bad;
-    {
+    unsigned int all_hw = 0;
+    const bool is_f64 = (type_num == NPY_DOUBLE);
+    const int cfg = hk_threads_configured();
+    const bool split_outer = (plan.inner == 1) || (plan.outer >= (npy_intp)(cfg > 1 ? cfg : 2));
+    const size_t units = split_outer ? (size_t)plan.outer : (size_t)plan.inner;
+    const int nt = hk_choose_threads((size_t)n, units, HK_PAR_MIN_REDUCE, HK_PAR_CHUNK_REDUCE);
+    if (nt <= 1) {
         HK_BEGIN_NOGIL(n)
         if (plan.inner == 1) {
-            if (type_num == NPY_DOUBLE) {
+            if (is_f64) {
                 bad = reduce_inner1_f64(PyArray_DATA(a), (size_t)plan.outer, (size_t)plan.mid, denom, kind,
                                         PyArray_DATA((PyArrayObject *)result));
             } else {
@@ -643,19 +941,34 @@ static PyObject *try_reduce_axis(PyObject *array, PyObject *axis, PyObject *ddof
                                         PyArray_DATA((PyArrayObject *)result));
             }
         } else {
-            if (type_num == NPY_DOUBLE) {
+            if (is_f64) {
                 bad = reduce_inner_n_f64(PyArray_DATA(a), (size_t)plan.outer, (size_t)plan.mid,
-                                         (size_t)plan.inner, denom, kind,
+                                         (size_t)plan.inner, 0, (size_t)plan.inner, denom, kind,
                                          PyArray_DATA((PyArrayObject *)result));
             } else {
                 bad = reduce_inner_n_f32(PyArray_DATA(a), (size_t)plan.outer, (size_t)plan.mid,
-                                         (size_t)plan.inner, denom, kind,
+                                         (size_t)plan.inner, 0, (size_t)plan.inner, denom, kind,
                                          PyArray_DATA((PyArrayObject *)result));
             }
         }
         HK_END_NOGIL
+    } else {
+        red_axis_par_ctx ctx;
+        ctx.x = PyArray_DATA(a);
+        ctx.out = PyArray_DATA((PyArrayObject *)result);
+        ctx.outer = (size_t)plan.outer;
+        ctx.mid = (size_t)plan.mid;
+        ctx.inner = (size_t)plan.inner;
+        ctx.denom = denom;
+        ctx.align = (plan.inner == 1) ? 1u : (is_f64 ? 16u : 32u);
+        ctx.kind = kind;
+        ctx.is_f64 = is_f64;
+        ctx.split_outer = split_outer;
+        atomic_init(&ctx.any_bad, false);
+        hk_pool_dispatch_auto(nt, red_axis_par_job, &ctx, &all_hw);
+        bad = atomic_load_explicit(&ctx.any_bad, memory_order_relaxed);
     }
-    if (bad || hk_float_flags_reported()) {
+    if (bad || all_hw != 0 || hk_float_flags_reported()) {
         hk_clear_reported_float_flags();
         Py_DECREF(result);
         HK_DECLINE(NULL);

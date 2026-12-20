@@ -41,6 +41,8 @@ CC = "clang"
 LAYER = Path(__file__).resolve().parent
 # Canonical C sources inside the hotkernels package.
 C_DIR = LAYER.parent.parent / "hotkernels" / "src" / "hotkernels" / "_fused"
+# Shared pool header directory included by `_fused.c`.
+POOL_INCLUDE = LAYER.parent.parent / "hotkernels" / "src" / "hotkernels" / "_pool"
 # The fused kernels, one directory each.
 KERNELS = LAYER / "kernels"
 # The source of the module that calls them, and the name it is imported by.
@@ -200,7 +202,8 @@ def build(force: bool = False) -> Path:
     built = target()
     # The architecture's directory of each kernel as well: removing its `kernel.s` changes what is built from it
     # (the C reference then), and leaves no newer file behind, but the directory's own time.
-    sources = [SOURCE, BITMASK_SOURCE, BITMASK_HEADER, SYMBOLIC_SOURCE, SYMBOLIC_HEADER,
+    sources = [SOURCE, POOL_INCLUDE / "hk_pool.h",
+               BITMASK_SOURCE, BITMASK_HEADER, SYMBOLIC_SOURCE, SYMBOLIC_HEADER,
                DICT_RLE_SOURCE, DICT_RLE_HEADER, BITPACKED_SOURCE, BITPACKED_HEADER,
                ALP_SOURCE, ALP_HEADER,
                Path(__file__), TEMPLATES / TABLE_TEMPLATE,
@@ -243,7 +246,8 @@ def build(force: bool = False) -> Path:
         objects.append(str(alp_obj))
         flags = [*FLAGS, *(POSIX_FLAGS if platform.system() != "Windows" else ()),
                  *(MACOS_FLAGS if platform.system() == "Darwin" else ())]
-        includes = [f"-I{sysconfig.get_paths()['include']}", f"-I{numpy.get_include()}", f"-I{BUILD}"]
+        includes = [f"-I{sysconfig.get_paths()['include']}", f"-I{numpy.get_include()}", f"-I{BUILD}",
+                    f"-I{POOL_INCLUDE}"]
         # Link to a per-process path and rename atomically so parallel readers
         # cannot observe a half-written shared library.
         staged = built.with_name(f".{built.name}.{os.getpid()}.tmp")

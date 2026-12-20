@@ -1269,6 +1269,23 @@ static PyArrayObject *interp_as_f64(PyObject *array) {
 // Sample points that are not increasing are not detected. NumPy does not
 // detect them either; both give a meaningless result, not the same one, and
 // the kernel stays inside its buffers whatever the data.
+typedef struct {
+    const double *x;
+    const double *xp;
+    const double *fp;
+    double *out;
+    size_t points;
+    size_t queries;
+} interp_par_ctx;
+
+static void interp_par_job(int tid, int n_threads, void *opaque) {
+    const interp_par_ctx *c = (const interp_par_ctx *)opaque;
+    size_t s, e;
+    hk_split_range(c->queries, 16u, tid, n_threads, &s, &e);
+    if (s >= e) return;
+    interp_f64(c->x + s, c->xp, c->fp, c->out + s, c->points, e - s);
+}
+
 static HK_NOINLINE PyObject *try_interp(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
     // X, XP and FP come first: they also index `arrays` below.
     enum { X, XP, FP, LEFT, RIGHT, PERIOD, PARAMETERS };
@@ -1305,8 +1322,18 @@ static HK_NOINLINE PyObject *try_interp(PyObject *const *args, Py_ssize_t nargs,
         HK_BEGIN_NOGIL(queries)
         clean = !may_hold_nan || !hk_has_nan(PyArray_DATA(arrays[XP]), (size_t)points);
         if (clean) {
-            interp_f64(PyArray_DATA(arrays[X]), PyArray_DATA(arrays[XP]), PyArray_DATA(arrays[FP]),
-                       PyArray_DATA((PyArrayObject *)result), (size_t)points, (size_t)queries);
+            const int nt = hk_choose_threads((size_t)queries, ((size_t)queries + 15u) / 16u,
+                                             HK_PAR_MIN_INTERP, HK_PAR_CHUNK_INTERP);
+            if (nt > 1) {
+                interp_par_ctx ctx = {
+                    PyArray_DATA(arrays[X]), PyArray_DATA(arrays[XP]), PyArray_DATA(arrays[FP]),
+                    PyArray_DATA((PyArrayObject *)result), (size_t)points, (size_t)queries,
+                };
+                hk_pool_dispatch_nogil(nt, interp_par_job, &ctx, NULL);
+            } else {
+                interp_f64(PyArray_DATA(arrays[X]), PyArray_DATA(arrays[XP]), PyArray_DATA(arrays[FP]),
+                           PyArray_DATA((PyArrayObject *)result), (size_t)points, (size_t)queries);
+            }
         }
         HK_END_NOGIL
     }

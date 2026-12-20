@@ -1048,6 +1048,18 @@ def installation_checks() -> Summary:
         checks.append(("enabled() installs for its block", hotkernels.report().installed))
     checks.append(("enabled() uninstalls what it installed", not hotkernels.report().installed))
 
+    # Multi-core configuration: explicit threads, context restore, and uninstall reset.
+    hotkernels.install(threads=2)
+    checks.append(("install(threads=2) sets report().threads",
+                   hotkernels.report().threads == 2 and hotkernels.get_threads() == 2))
+    with hotkernels.enabled(threads=3):
+        checks.append(("enabled(threads=3) updates threads inside block",
+                       hotkernels.report().threads == 3 and hotkernels.get_threads() == 3))
+    checks.append(("enabled(threads=3) restores threads on exit",
+                   hotkernels.report().threads == 2 and hotkernels.get_threads() == 2))
+    hotkernels.uninstall()
+    checks.append(("uninstall() resets get_threads() to 1", hotkernels.get_threads() == 1))
+
     failures = tuple(Failure(statement, "does not hold", "true", "false") for statement, holds in checks if not holds)
     return Summary(INSTALLATION, len(checks), 0, failures)
 

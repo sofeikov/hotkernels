@@ -792,16 +792,15 @@ static const double *arctan2_gather(const char *p, npy_intp step, npy_intp m, do
 // Signature of the float64 arctan2 kernels (exact and inexact).
 typedef void (*arctan2_kernel_fn)(const double *, const double *, double *, size_t);
 
-// The kernel over operands that do not all step by one element: blocks of
-// ARCTAN2_BLOCK elements gathered from y and x, the results stored into the
-// output directly when it steps by one element and scattered otherwise. Each
-// element's result depends on its own y and x alone, so the blocks give what
-// one pass would, and what NumPy's loop gives element by element.
-static void arctan2_blocks(char **args, npy_intp n, npy_intp const *steps, arctan2_kernel_fn kernel) {
+// Run a binary float64 kernel over strided or broadcast operands on `[start, end)`.
+static void arctan2_blocks_range(char **args, npy_intp start, npy_intp end, npy_intp const *steps,
+                                 arctan2_kernel_fn kernel) {
     double y_block[ARCTAN2_BLOCK], x_block[ARCTAN2_BLOCK], out_block[ARCTAN2_BLOCK];
-    const char *y = args[ARCTAN2_Y], *x = args[ARCTAN2_X];
-    char *out = args[ARCTAN2_OUT];
+    const char *y = args[ARCTAN2_Y] + start * steps[ARCTAN2_Y];
+    const char *x = args[ARCTAN2_X] + start * steps[ARCTAN2_X];
+    char *out = args[ARCTAN2_OUT] + start * steps[ARCTAN2_OUT];
     const bool out_contiguous = steps[ARCTAN2_OUT] == (npy_intp)sizeof(double);
+    const npy_intp n = end - start;
     for (npy_intp done = 0; done < n;) {
         const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
         const double *yp = arctan2_gather(y, steps[ARCTAN2_Y], m, y_block);
@@ -815,6 +814,50 @@ static void arctan2_blocks(char **args, npy_intp n, npy_intp const *steps, arcta
         out += m * steps[ARCTAN2_OUT];
         done += m;
     }
+}
+
+// Parallel job descriptor for binary float64 math ufunc loops.
+typedef struct {
+    char **args;
+    npy_intp const *steps;
+    size_t n;
+    bool contiguous;
+    arctan2_kernel_fn kernel;
+} binary_f64_par_ctx;
+
+static void binary_f64_par_job(int tid, int n_threads, void *opaque) {
+    const binary_f64_par_ctx *c = (const binary_f64_par_ctx *)opaque;
+    size_t start, end;
+    hk_split_range(c->n, 16u, tid, n_threads, &start, &end);
+    if (start >= end) return;
+    if (c->contiguous) {
+        c->kernel((const double *)c->args[ARCTAN2_Y] + start,
+                  (const double *)c->args[ARCTAN2_X] + start,
+                  (double *)c->args[ARCTAN2_OUT] + start,
+                  end - start);
+    } else {
+        arctan2_blocks_range(c->args, (npy_intp)start, (npy_intp)end, c->steps, c->kernel);
+    }
+}
+
+static void run_binary_f64_math(char **args, npy_intp n, npy_intp const *steps, arctan2_kernel_fn kernel) {
+    const npy_intp size = (npy_intp)sizeof(double);
+    const bool contiguous = steps[ARCTAN2_Y] == size && steps[ARCTAN2_X] == size && steps[ARCTAN2_OUT] == size;
+    const int nt = hk_choose_threads((size_t)n, ((size_t)n + 15u) / 16u,
+                                     HK_PAR_MIN_MATH_F64, HK_PAR_CHUNK_MATH_F64);
+    if (nt <= 1) {
+        if (contiguous)
+            kernel((const double *)args[ARCTAN2_Y], (const double *)args[ARCTAN2_X],
+                   (double *)args[ARCTAN2_OUT], (size_t)n);
+        else
+            arctan2_blocks_range(args, 0, n, steps, kernel);
+        return;
+    }
+    const unsigned int pre_hw = hk_hw_flags_read();
+    unsigned int all_hw = 0;
+    binary_f64_par_ctx ctx = {args, steps, (size_t)n, contiguous, kernel};
+    hk_pool_dispatch_auto(nt, binary_f64_par_job, &ctx, &all_hw);
+    hk_hw_flags_raise(pre_hw | all_hw);
 }
 
 // The hook's loop for float64 arctan2. It takes a call whose output does not
@@ -845,7 +888,6 @@ static void loop_arctan2_f64(char **args, npy_intp const *dimensions, npy_intp c
     }
 #endif
     const npy_intp n = dimensions[0];
-    const npy_intp size = (npy_intp)sizeof(double);
     const npy_intp out_step = steps[ARCTAN2_OUT];
     char *out = args[ARCTAN2_OUT];
     if (n > 0 && out_step != 0 &&
@@ -858,10 +900,7 @@ static void loop_arctan2_f64(char **args, npy_intp const *dimensions, npy_intp c
         const arctan2_kernel_fn kernel = atan2_inexact_f64;
         const hk_kernel id = HK_ATAN2_INEXACT_F64;
 #endif
-        if (steps[ARCTAN2_Y] == size && steps[ARCTAN2_X] == size && out_step == size)
-            kernel((const double *)args[ARCTAN2_Y], (const double *)args[ARCTAN2_X], (double *)out, (size_t)n);
-        else
-            arctan2_blocks(args, n, steps, kernel);
+        run_binary_f64_math(args, n, steps, kernel);
         hk_take(id);
         return;
     }
@@ -885,13 +924,14 @@ static void loop_arctan2_f64(char **args, npy_intp const *dimensions, npy_intp c
 // Signature of the unary float64 inexact kernels.
 typedef void (*unary_f64_kernel_fn)(const double *, double *, size_t);
 
-// Run a unary float64 kernel over strided or broadcast operands in blocks of
-// ARCTAN2_BLOCK elements on the stack.
-static void unary_f64_blocks(char **args, npy_intp n, npy_intp const *steps, unary_f64_kernel_fn kernel) {
+// Run a unary float64 kernel over strided or broadcast operands on `[start, end)`.
+static void unary_f64_blocks_range(char **args, npy_intp start, npy_intp end, npy_intp const *steps,
+                                   unary_f64_kernel_fn kernel) {
     double x_block[ARCTAN2_BLOCK], out_block[ARCTAN2_BLOCK];
-    const char *x = args[UNARY_IN];
-    char *out = args[UNARY_OUT];
+    const char *x = args[UNARY_IN] + start * steps[UNARY_IN];
+    char *out = args[UNARY_OUT] + start * steps[UNARY_OUT];
     const bool out_contiguous = steps[UNARY_OUT] == (npy_intp)sizeof(double);
+    const npy_intp n = end - start;
     for (npy_intp done = 0; done < n;) {
         const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
         const double *xp = arctan2_gather(x, steps[UNARY_IN], m, x_block);
@@ -905,7 +945,29 @@ static void unary_f64_blocks(char **args, npy_intp n, npy_intp const *steps, una
     }
 }
 
-// Shared dispatcher for the four unary inexact float64 ufunc loops.
+typedef struct {
+    char **args;
+    npy_intp const *steps;
+    size_t n;
+    bool contiguous;
+    unary_f64_kernel_fn kernel;
+} unary_f64_par_ctx;
+
+static void unary_f64_par_job(int tid, int n_threads, void *opaque) {
+    const unary_f64_par_ctx *c = (const unary_f64_par_ctx *)opaque;
+    size_t start, end;
+    hk_split_range(c->n, 16u, tid, n_threads, &start, &end);
+    if (start >= end) return;
+    if (c->contiguous) {
+        c->kernel((const double *)c->args[UNARY_IN] + start,
+                  (double *)c->args[UNARY_OUT] + start,
+                  end - start);
+    } else {
+        unary_f64_blocks_range(c->args, (npy_intp)start, (npy_intp)end, c->steps, c->kernel);
+    }
+}
+
+// Shared dispatcher for unary inexact float64 ufunc loops.
 static void dispatch_unary_inexact_f64(char **args, npy_intp const *dimensions, npy_intp const *steps, void *data,
                                        int loop_index, unary_f64_kernel_fn kernel, hk_kernel id) {
     if (!hk_inexact) {
@@ -918,10 +980,21 @@ static void dispatch_unary_inexact_f64(char **args, npy_intp const *dimensions, 
     const npy_intp out_step = steps[UNARY_OUT];
     char *out = args[UNARY_OUT];
     if (n > 0 && out_step != 0 && arctan2_input_clear(args[UNARY_IN], steps[UNARY_IN], out, out_step, n)) {
-        if (steps[UNARY_IN] == size && out_step == size)
-            kernel((const double *)args[UNARY_IN], (double *)out, (size_t)n);
-        else
-            unary_f64_blocks(args, n, steps, kernel);
+        const bool contiguous = steps[UNARY_IN] == size && out_step == size;
+        const int nt = hk_choose_threads((size_t)n, ((size_t)n + 15u) / 16u,
+                                         HK_PAR_MIN_MATH_F64, HK_PAR_CHUNK_MATH_F64);
+        if (nt <= 1) {
+            if (contiguous)
+                kernel((const double *)args[UNARY_IN], (double *)out, (size_t)n);
+            else
+                unary_f64_blocks_range(args, 0, n, steps, kernel);
+        } else {
+            const unsigned int pre_hw = hk_hw_flags_read();
+            unsigned int all_hw = 0;
+            unary_f64_par_ctx ctx = {args, steps, (size_t)n, contiguous, kernel};
+            hk_pool_dispatch_auto(nt, unary_f64_par_job, &ctx, &all_hw);
+            hk_hw_flags_raise(pre_hw | all_hw);
+        }
         hk_take(id);
         return;
     }
@@ -952,17 +1025,12 @@ static void loop_hypot_f64(char **args, npy_intp const *dimensions, npy_intp con
         return;
     }
     const npy_intp n = dimensions[0];
-    const npy_intp size = (npy_intp)sizeof(double);
     const npy_intp out_step = steps[BINARY_OUT];
     char *out = args[BINARY_OUT];
     if (n > 0 && out_step != 0 &&
         arctan2_input_clear(args[BINARY_IN1], steps[BINARY_IN1], out, out_step, n) &&
         arctan2_input_clear(args[BINARY_IN2], steps[BINARY_IN2], out, out_step, n)) {
-        if (steps[BINARY_IN1] == size && steps[BINARY_IN2] == size && out_step == size)
-            hypot_inexact_f64((const double *)args[BINARY_IN1], (const double *)args[BINARY_IN2], (double *)out,
-                              (size_t)n);
-        else
-            arctan2_blocks(args, n, steps, hypot_inexact_f64);
+        run_binary_f64_math(args, n, steps, hypot_inexact_f64);
         hk_take(HK_HYPOT_INEXACT_F64);
         return;
     }
@@ -1014,11 +1082,13 @@ static const float *f32_gather(const char *p, npy_intp step, npy_intp m, float *
 typedef void (*unary_f32_kernel_fn)(const float *, float *, size_t);
 typedef void (*arctan2_f32_kernel_fn)(const float *, const float *, float *, size_t);
 
-static void unary_f32_blocks(char **args, npy_intp n, npy_intp const *steps, unary_f32_kernel_fn kernel) {
+static void unary_f32_blocks_range(char **args, npy_intp start, npy_intp end, npy_intp const *steps,
+                                   unary_f32_kernel_fn kernel) {
     float x_block[ARCTAN2_BLOCK], out_block[ARCTAN2_BLOCK];
-    const char *x = args[UNARY_IN];
-    char *out = args[UNARY_OUT];
+    const char *x = args[UNARY_IN] + start * steps[UNARY_IN];
+    char *out = args[UNARY_OUT] + start * steps[UNARY_OUT];
     const bool out_contiguous = steps[UNARY_OUT] == (npy_intp)sizeof(float);
+    const npy_intp n = end - start;
     for (npy_intp done = 0; done < n;) {
         const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
         const float *xp = f32_gather(x, steps[UNARY_IN], m, x_block);
@@ -1029,6 +1099,28 @@ static void unary_f32_blocks(char **args, npy_intp n, npy_intp const *steps, una
         x += m * steps[UNARY_IN];
         out += m * steps[UNARY_OUT];
         done += m;
+    }
+}
+
+typedef struct {
+    char **args;
+    npy_intp const *steps;
+    size_t n;
+    bool contiguous;
+    unary_f32_kernel_fn kernel;
+} unary_f32_par_ctx;
+
+static void unary_f32_par_job(int tid, int n_threads, void *opaque) {
+    const unary_f32_par_ctx *c = (const unary_f32_par_ctx *)opaque;
+    size_t start, end;
+    hk_split_range(c->n, 32u, tid, n_threads, &start, &end);
+    if (start >= end) return;
+    if (c->contiguous) {
+        c->kernel((const float *)c->args[UNARY_IN] + start,
+                  (float *)c->args[UNARY_OUT] + start,
+                  end - start);
+    } else {
+        unary_f32_blocks_range(c->args, (npy_intp)start, (npy_intp)end, c->steps, c->kernel);
     }
 }
 
@@ -1044,10 +1136,21 @@ static void dispatch_unary_inexact_f32(char **args, npy_intp const *dimensions, 
     const npy_intp out_step = steps[UNARY_OUT];
     char *out = args[UNARY_OUT];
     if (n > 0 && out_step != 0 && f32_input_clear(args[UNARY_IN], steps[UNARY_IN], out, out_step, n)) {
-        if (steps[UNARY_IN] == size && out_step == size)
-            kernel((const float *)args[UNARY_IN], (float *)out, (size_t)n);
-        else
-            unary_f32_blocks(args, n, steps, kernel);
+        const bool contiguous = steps[UNARY_IN] == size && out_step == size;
+        const int nt = hk_choose_threads((size_t)n, ((size_t)n + 31u) / 32u,
+                                         HK_PAR_MIN_MATH_F32, HK_PAR_CHUNK_MATH_F32);
+        if (nt <= 1) {
+            if (contiguous)
+                kernel((const float *)args[UNARY_IN], (float *)out, (size_t)n);
+            else
+                unary_f32_blocks_range(args, 0, n, steps, kernel);
+        } else {
+            const unsigned int pre_hw = hk_hw_flags_read();
+            unsigned int all_hw = 0;
+            unary_f32_par_ctx ctx = {args, steps, (size_t)n, contiguous, kernel};
+            hk_pool_dispatch_auto(nt, unary_f32_par_job, &ctx, &all_hw);
+            hk_hw_flags_raise(pre_hw | all_hw);
+        }
         hk_take(id);
         return;
     }
@@ -1068,11 +1171,14 @@ HK_UNARY_INEXACT_F32_LOOP(loop_exp_f32, LOOP_EXP_F32, exp_inexact_f32, HK_EXP_IN
 HK_UNARY_INEXACT_F32_LOOP(loop_log_f32, LOOP_LOG_F32, log_inexact_f32, HK_LOG_INEXACT_F32)
 HK_UNARY_INEXACT_F32_LOOP(loop_tanh_f32, LOOP_TANH_F32, tanh_inexact_f32, HK_TANH_INEXACT_F32)
 
-static void arctan2_f32_blocks(char **args, npy_intp n, npy_intp const *steps, arctan2_f32_kernel_fn kernel) {
+static void arctan2_f32_blocks_range(char **args, npy_intp start, npy_intp end, npy_intp const *steps,
+                                     arctan2_f32_kernel_fn kernel) {
     float y_block[ARCTAN2_BLOCK], x_block[ARCTAN2_BLOCK], out_block[ARCTAN2_BLOCK];
-    const char *y = args[ARCTAN2_Y], *x = args[ARCTAN2_X];
-    char *out = args[ARCTAN2_OUT];
+    const char *y = args[ARCTAN2_Y] + start * steps[ARCTAN2_Y];
+    const char *x = args[ARCTAN2_X] + start * steps[ARCTAN2_X];
+    char *out = args[ARCTAN2_OUT] + start * steps[ARCTAN2_OUT];
     const bool out_contiguous = steps[ARCTAN2_OUT] == (npy_intp)sizeof(float);
+    const npy_intp n = end - start;
     for (npy_intp done = 0; done < n;) {
         const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
         const float *yp = f32_gather(y, steps[ARCTAN2_Y], m, y_block);
@@ -1085,6 +1191,29 @@ static void arctan2_f32_blocks(char **args, npy_intp n, npy_intp const *steps, a
         x += m * steps[ARCTAN2_X];
         out += m * steps[ARCTAN2_OUT];
         done += m;
+    }
+}
+
+typedef struct {
+    char **args;
+    npy_intp const *steps;
+    size_t n;
+    bool contiguous;
+    arctan2_f32_kernel_fn kernel;
+} binary_f32_par_ctx;
+
+static void binary_f32_par_job(int tid, int n_threads, void *opaque) {
+    const binary_f32_par_ctx *c = (const binary_f32_par_ctx *)opaque;
+    size_t start, end;
+    hk_split_range(c->n, 32u, tid, n_threads, &start, &end);
+    if (start >= end) return;
+    if (c->contiguous) {
+        c->kernel((const float *)c->args[ARCTAN2_Y] + start,
+                  (const float *)c->args[ARCTAN2_X] + start,
+                  (float *)c->args[ARCTAN2_OUT] + start,
+                  end - start);
+    } else {
+        arctan2_f32_blocks_range(c->args, (npy_intp)start, (npy_intp)end, c->steps, c->kernel);
     }
 }
 
@@ -1101,11 +1230,22 @@ static void loop_arctan2_f32(char **args, npy_intp const *dimensions, npy_intp c
     if (n > 0 && out_step != 0 &&
         f32_input_clear(args[ARCTAN2_Y], steps[ARCTAN2_Y], out, out_step, n) &&
         f32_input_clear(args[ARCTAN2_X], steps[ARCTAN2_X], out, out_step, n)) {
-        if (steps[ARCTAN2_Y] == size && steps[ARCTAN2_X] == size && out_step == size)
-            arctan2_inexact_f32((const float *)args[ARCTAN2_Y], (const float *)args[ARCTAN2_X], (float *)out,
-                                (size_t)n);
-        else
-            arctan2_f32_blocks(args, n, steps, arctan2_inexact_f32);
+        const bool contiguous = steps[ARCTAN2_Y] == size && steps[ARCTAN2_X] == size && out_step == size;
+        const int nt = hk_choose_threads((size_t)n, ((size_t)n + 31u) / 32u,
+                                         HK_PAR_MIN_MATH_F32, HK_PAR_CHUNK_MATH_F32);
+        if (nt <= 1) {
+            if (contiguous)
+                arctan2_inexact_f32((const float *)args[ARCTAN2_Y], (const float *)args[ARCTAN2_X], (float *)out,
+                                    (size_t)n);
+            else
+                arctan2_f32_blocks_range(args, 0, n, steps, arctan2_inexact_f32);
+        } else {
+            const unsigned int pre_hw = hk_hw_flags_read();
+            unsigned int all_hw = 0;
+            binary_f32_par_ctx ctx = {args, steps, (size_t)n, contiguous, arctan2_inexact_f32};
+            hk_pool_dispatch_auto(nt, binary_f32_par_job, &ctx, &all_hw);
+            hk_hw_flags_raise(pre_hw | all_hw);
+        }
         hk_take(HK_ARCTAN2_INEXACT_F32);
         return;
     }
@@ -1132,12 +1272,13 @@ static void loop_arctan2_f32(char **args, npy_intp const *dimensions, npy_intp c
 // Largest |k| routed to the double-double integer exponentiation kernel.
 #define POW_INT_MAX_ABS_K 16
 
-// Run `pow_int_inexact_f64` over strided operands in 256-element stack blocks.
-static void pow_int_blocks(char **args, npy_intp n, npy_intp const *steps, int64_t k) {
+// Run `pow_int_inexact_f64` over strided operands on `[start, end)`.
+static void pow_int_blocks_range(char **args, npy_intp start, npy_intp end, npy_intp const *steps, int64_t k) {
     double x_block[ARCTAN2_BLOCK], out_block[ARCTAN2_BLOCK];
-    const char *x = args[BINARY_IN1];
-    char *out = args[BINARY_OUT];
+    const char *x = args[BINARY_IN1] + start * steps[BINARY_IN1];
+    char *out = args[BINARY_OUT] + start * steps[BINARY_OUT];
     const bool out_contiguous = steps[BINARY_OUT] == (npy_intp)sizeof(double);
+    const npy_intp n = end - start;
     for (npy_intp done = 0; done < n;) {
         const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
         const double *xp = arctan2_gather(x, steps[BINARY_IN1], m, x_block);
@@ -1151,14 +1292,14 @@ static void pow_int_blocks(char **args, npy_intp n, npy_intp const *steps, int64
     }
 }
 
-// Run `pow_inexact_f64` with a broadcast scalar exponent `y_val`, filling
-// `y_block` once and reusing it across all 256-element chunks.
-static void pow_scalar_blocks(char **args, npy_intp n, npy_intp const *steps, double y_val) {
+// Run `pow_inexact_f64` with a broadcast scalar exponent `y_val` on `[start, end)`.
+static void pow_scalar_blocks_range(char **args, npy_intp start, npy_intp end, npy_intp const *steps, double y_val) {
     double x_block[ARCTAN2_BLOCK], y_block[ARCTAN2_BLOCK], out_block[ARCTAN2_BLOCK];
+    const npy_intp n = end - start;
     const npy_intp fill = n < ARCTAN2_BLOCK ? n : ARCTAN2_BLOCK;
     for (npy_intp i = 0; i < fill; i++) y_block[i] = y_val;
-    const char *x = args[BINARY_IN1];
-    char *out = args[BINARY_OUT];
+    const char *x = args[BINARY_IN1] + start * steps[BINARY_IN1];
+    char *out = args[BINARY_OUT] + start * steps[BINARY_OUT];
     const bool out_contiguous = steps[BINARY_OUT] == (npy_intp)sizeof(double);
     for (npy_intp done = 0; done < n;) {
         const npy_intp m = n - done < ARCTAN2_BLOCK ? n - done : ARCTAN2_BLOCK;
@@ -1171,6 +1312,41 @@ static void pow_scalar_blocks(char **args, npy_intp n, npy_intp const *steps, do
         out += m * steps[BINARY_OUT];
         done += m;
     }
+}
+
+typedef struct {
+    char **args;
+    npy_intp const *steps;
+    size_t n;
+    bool contiguous;
+    int64_t k;
+} pow_int_par_ctx;
+
+static void pow_int_par_job(int tid, int n_threads, void *opaque) {
+    const pow_int_par_ctx *c = (const pow_int_par_ctx *)opaque;
+    size_t start, end;
+    hk_split_range(c->n, 16u, tid, n_threads, &start, &end);
+    if (start >= end) return;
+    if (c->contiguous)
+        pow_int_inexact_f64((const double *)c->args[BINARY_IN1] + start,
+                            (double *)c->args[BINARY_OUT] + start, end - start, c->k);
+    else
+        pow_int_blocks_range(c->args, (npy_intp)start, (npy_intp)end, c->steps, c->k);
+}
+
+typedef struct {
+    char **args;
+    npy_intp const *steps;
+    size_t n;
+    double y_val;
+} pow_scalar_par_ctx;
+
+static void pow_scalar_par_job(int tid, int n_threads, void *opaque) {
+    const pow_scalar_par_ctx *c = (const pow_scalar_par_ctx *)opaque;
+    size_t start, end;
+    hk_split_range(c->n, 16u, tid, n_threads, &start, &end);
+    if (start >= end) return;
+    pow_scalar_blocks_range(c->args, (npy_intp)start, (npy_intp)end, c->steps, c->y_val);
 }
 
 // Inner-loop hook for float64 `power` (`np.power`, `**`).
@@ -1203,22 +1379,40 @@ static void loop_power_f64(char **args, npy_intp const *dimensions, npy_intp con
                 }
                 if (y_val >= -(double)POW_INT_MAX_ABS_K && y_val <= (double)POW_INT_MAX_ABS_K && trunc(y_val) == y_val) {
                     const int64_t k = (int64_t)y_val;
-                    if (x_step == size && out_step == size)
-                        pow_int_inexact_f64((const double *)args[BINARY_IN1], (double *)out, (size_t)n, k);
-                    else
-                        pow_int_blocks(args, n, steps, k);
+                    const bool contiguous = x_step == size && out_step == size;
+                    const int nt = hk_choose_threads((size_t)n, ((size_t)n + 15u) / 16u,
+                                                     HK_PAR_MIN_MATH_F64, HK_PAR_CHUNK_MATH_F64);
+                    if (nt <= 1) {
+                        if (contiguous)
+                            pow_int_inexact_f64((const double *)args[BINARY_IN1], (double *)out, (size_t)n, k);
+                        else
+                            pow_int_blocks_range(args, 0, n, steps, k);
+                    } else {
+                        const unsigned int pre_hw = hk_hw_flags_read();
+                        unsigned int all_hw = 0;
+                        pow_int_par_ctx ctx = {args, steps, (size_t)n, contiguous, k};
+                        hk_pool_dispatch_auto(nt, pow_int_par_job, &ctx, &all_hw);
+                        hk_hw_flags_raise(pre_hw | all_hw);
+                    }
                     hk_take(HK_POW_INT_INEXACT_F64);
                     return;
                 }
             }
-            pow_scalar_blocks(args, n, steps, y_val);
+            const int nt = hk_choose_threads((size_t)n, ((size_t)n + 15u) / 16u,
+                                             HK_PAR_MIN_MATH_F64, HK_PAR_CHUNK_MATH_F64);
+            if (nt <= 1) {
+                pow_scalar_blocks_range(args, 0, n, steps, y_val);
+            } else {
+                const unsigned int pre_hw = hk_hw_flags_read();
+                unsigned int all_hw = 0;
+                pow_scalar_par_ctx ctx = {args, steps, (size_t)n, y_val};
+                hk_pool_dispatch_auto(nt, pow_scalar_par_job, &ctx, &all_hw);
+                hk_hw_flags_raise(pre_hw | all_hw);
+            }
             hk_take(HK_POW_INEXACT_F64);
             return;
         }
-        if (x_step == size && y_step == size && out_step == size)
-            pow_inexact_f64((const double *)args[BINARY_IN1], (const double *)args[BINARY_IN2], (double *)out, (size_t)n);
-        else
-            arctan2_blocks(args, n, steps, pow_inexact_f64);
+        run_binary_f64_math(args, n, steps, pow_inexact_f64);
         hk_take(HK_POW_INEXACT_F64);
         return;
     }

@@ -47,6 +47,7 @@
 #include "_dict_rle.h"
 #include "_bitpacked.h"
 #include "_alp_spike.h"
+#include "hk_pool.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -106,145 +107,11 @@
 /* The exceptions a caller is told of. Inexact is not one: nearly every operation raises it. */
 #define REPORTED (FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW)
 
-/* Inline hardware floating-point status register helpers: avoids libc `feclearexcept`/`fetestexcept` call
- * overhead and lets block-guarded in-place walks check watched flags after every 32 KiB L1 block in ~2 ns. */
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
-/* ARM64 FPSR cumulative bits: IOC(0)=INVALID, DZC(1)=DIVBYZERO, OFC(2)=OVERFLOW, UFC(3)=UNDERFLOW. */
-static inline void
-hw_flags_clear(void)
-{
-    __asm__ __volatile__("msr fpsr, %0" : : "r"((uint64_t)0));
-}
-
-static inline unsigned int
-hw_flags_mask(int fe_mask)
-{
-    unsigned int hw = 0;
-    if (fe_mask & FE_INVALID) {
-        hw |= 0x01U;
-    }
-    if (fe_mask & FE_DIVBYZERO) {
-        hw |= 0x02U;
-    }
-    if (fe_mask & FE_OVERFLOW) {
-        hw |= 0x04U;
-    }
-    if (fe_mask & FE_UNDERFLOW) {
-        hw |= 0x08U;
-    }
-    return hw;
-}
-
-static inline int
-hw_flags_to_fe(unsigned int hw)
-{
-    int fe = 0;
-    if (hw & 0x01U) {
-        fe |= FE_INVALID;
-    }
-    if (hw & 0x02U) {
-        fe |= FE_DIVBYZERO;
-    }
-    if (hw & 0x04U) {
-        fe |= FE_OVERFLOW;
-    }
-    if (hw & 0x08U) {
-        fe |= FE_UNDERFLOW;
-    }
-    return fe;
-}
-
-static inline unsigned int
-hw_flags_read(void)
-{
-    uint64_t status;
-    __asm__ __volatile__("mrs %0, fpsr" : "=r"(status));
-    return (unsigned int)(status & 0x0fU);
-}
-#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
-/* x86-64 MXCSR sticky bits: IE(0)=INVALID, ZE(2)=DIVBYZERO, OE(3)=OVERFLOW, UE(4)=UNDERFLOW; all sticky = 0x3f. */
-#define MXCSR_REPORTED 0x1dU
-#define MXCSR_STICKY 0x3fU
-
-static inline void
-hw_flags_clear(void)
-{
-    unsigned int mxcsr;
-    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
-    mxcsr &= ~MXCSR_STICKY;
-    __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr));
-}
-
-static inline unsigned int
-hw_flags_mask(int fe_mask)
-{
-    unsigned int hw = 0;
-    if (fe_mask & FE_INVALID) {
-        hw |= 0x01U;
-    }
-    if (fe_mask & FE_DIVBYZERO) {
-        hw |= 0x04U;
-    }
-    if (fe_mask & FE_OVERFLOW) {
-        hw |= 0x08U;
-    }
-    if (fe_mask & FE_UNDERFLOW) {
-        hw |= 0x10U;
-    }
-    return hw;
-}
-
-static inline int
-hw_flags_to_fe(unsigned int hw)
-{
-    int fe = 0;
-    if (hw & 0x01U) {
-        fe |= FE_INVALID;
-    }
-    if (hw & 0x04U) {
-        fe |= FE_DIVBYZERO;
-    }
-    if (hw & 0x08U) {
-        fe |= FE_OVERFLOW;
-    }
-    if (hw & 0x10U) {
-        fe |= FE_UNDERFLOW;
-    }
-    return fe;
-}
-
-static inline unsigned int
-hw_flags_read(void)
-{
-    unsigned int mxcsr;
-    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
-    return mxcsr & MXCSR_REPORTED;
-}
-#else
-static inline void
-hw_flags_clear(void)
-{
-    feclearexcept(FE_ALL_EXCEPT);
-}
-
-static inline unsigned int
-hw_flags_mask(int fe_mask)
-{
-    return (unsigned int)(fe_mask & REPORTED);
-}
-
-static inline int
-hw_flags_to_fe(unsigned int hw)
-{
-    return (int)(hw & REPORTED);
-}
-
-static inline unsigned int
-hw_flags_read(void)
-{
-    return (unsigned int)fetestexcept(REPORTED);
-}
-#endif
+/* Hardware FP flag helpers live in `hk_pool.h` so `_binding` and `_fused` share them. */
+#define hw_flags_clear hk_hw_flags_clear
+#define hw_flags_mask hk_hw_flags_mask
+#define hw_flags_to_fe hk_hw_flags_to_fe
+#define hw_flags_read hk_hw_flags_read
 
 /* What a block-guarded in-place walk records when a watched FP flag fires before committing a block. */
 typedef struct {
@@ -297,31 +164,18 @@ program_result(const fault_info *fault, int dimensions, const int *order)
     return Py_BuildValue("(iNN)", fault->raised, ord, idx);
 }
 
-/* Persistent spin-then-park worker thread pool for data-parallel fused execution.
+/* Thread-pool dispatch delegates to the shared `hotkernels._pool` worker pool.
  *
  * Workers never touch Python objects or `PyMem_*`: each slot owns plain `malloc`-backed,
  * 64-byte-aligned scratch memory and a `resolved_step` buffer. Callers release the GIL
- * before acquiring `dispatch_lock` so lock order is always GIL-free -> `dispatch_lock` -> `work_lock`.
- * When `configured_threads <= 1`, callers stay on the single-threaded path with zero overhead. */
-#define POOL_MAX_THREADS 32
-#define POOL_SPIN_ITERS 4000
+ * before calling `dispatch_nogil`. When `configured_threads <= 1`, callers stay on the
+ * single-threaded path with zero overhead. */
+#define POOL_MAX_THREADS HK_POOL_MAX_THREADS
 #define DEFAULT_PARALLEL_MIN_ELEMENTS 131072
 #define PARALLEL_MIN_CHUNK 16384
 
 #if !defined(_WIN32)
-static inline void
-pool_spin_pause(void)
-{
-#if defined(__aarch64__)
-    __asm__ __volatile__("yield" : : : "memory");
-#elif defined(__x86_64__)
-    __asm__ __volatile__("pause" : : : "memory");
-#else
-    atomic_signal_fence(memory_order_seq_cst);
-#endif
-}
-
-typedef void (*pool_job_fn)(int tid, int n_threads, void *ctx);
+typedef hk_pool_job_fn pool_job_fn;
 
 typedef struct {
     _Alignas(64) void *scratch_raw;
@@ -329,41 +183,32 @@ typedef struct {
     size_t scratch_cap;
     void *resolved_buf;
     Py_ssize_t resolved_cap;
-    unsigned int hw_flags;
-    int thread_id;
 } worker_slot;
 
 typedef struct {
-    pthread_mutex_t dispatch_lock;
-    pthread_mutex_t work_lock;
-    pthread_cond_t work_cv;
-    pthread_cond_t done_cv;
-    int n_workers;
-    pthread_t workers[POOL_MAX_THREADS];
-    pool_job_fn job_fn;
-    void *job_ctx;
-
-    _Alignas(64) _Atomic uint64_t gen_and_threads;
-    _Alignas(64) _Atomic int done_count;
-    _Alignas(64) _Atomic int sleeping;
-    _Alignas(64) _Atomic int main_waiting;
-    _Alignas(64) _Atomic int shutting_down;
-    _Alignas(64) _Atomic int job_error;
     _Alignas(64) _Atomic int configured_threads;
     _Alignas(64) _Atomic npy_intp min_elements;
-
+    _Alignas(64) _Atomic int local_job_error;
     worker_slot slots[POOL_MAX_THREADS];
 } fused_thread_pool;
 
+static const hk_pool_api *g_shared_pool = NULL;
+
 static fused_thread_pool g_pool = {
-    .dispatch_lock = PTHREAD_MUTEX_INITIALIZER,
-    .work_lock = PTHREAD_MUTEX_INITIALIZER,
-    .work_cv = PTHREAD_COND_INITIALIZER,
-    .done_cv = PTHREAD_COND_INITIALIZER,
-    .n_workers = 0,
     .configured_threads = 1,
     .min_elements = DEFAULT_PARALLEL_MIN_ELEMENTS,
+    .local_job_error = 0,
 };
+
+static inline void
+pool_record_error(void)
+{
+    if (g_shared_pool != NULL) {
+        g_shared_pool->set_error();
+    } else {
+        atomic_store_explicit(&g_pool.local_job_error, 1, memory_order_relaxed);
+    }
+}
 
 static double *
 worker_scratch_get(int tid, size_t count)
@@ -373,7 +218,7 @@ worker_scratch_get(int tid, size_t count)
         size_t grown = count < 16384 ? 16384 : count;
         void *raw = malloc(grown * sizeof(double) + 64);
         if (raw == NULL) {
-            atomic_store_explicit(&g_pool.job_error, 1, memory_order_relaxed);
+            pool_record_error();
             return NULL;
         }
         free(slot->scratch_raw);
@@ -391,7 +236,7 @@ worker_resolved_get(int tid, Py_ssize_t count, size_t elem_size)
     if (count > slot->resolved_cap) {
         void *grown = realloc(slot->resolved_buf, (size_t)count * elem_size);
         if (grown == NULL) {
-            atomic_store_explicit(&g_pool.job_error, 1, memory_order_relaxed);
+            pool_record_error();
             return NULL;
         }
         slot->resolved_buf = grown;
@@ -408,7 +253,9 @@ static void async_atfork_child(void);
 static void async_shutdown(void);
 #endif
 
-/* Declared early so `pool_atfork_*` guards the buffer pool mutex beside `g_pool` and `g_async`. */
+/* Declared early so `pool_atfork_*` guards the buffer pool mutex beside `g_async`.
+ * Because `_fused` imports `hotkernels._pool` before calling `fused_register_atfork()`,
+ * LIFO prepare ordering drains `async` and locks `pool_lock` before `_pool` locks workers. */
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t fused_atfork_once = PTHREAD_ONCE_INIT;
 
@@ -416,8 +263,6 @@ static void
 pool_atfork_prepare(void)
 {
     async_atfork_prepare();
-    pthread_mutex_lock(&g_pool.dispatch_lock);
-    pthread_mutex_lock(&g_pool.work_lock);
     pthread_mutex_lock(&pool_lock);
 }
 
@@ -425,8 +270,6 @@ static void
 pool_atfork_parent(void)
 {
     pthread_mutex_unlock(&pool_lock);
-    pthread_mutex_unlock(&g_pool.work_lock);
-    pthread_mutex_unlock(&g_pool.dispatch_lock);
     async_atfork_parent();
 }
 
@@ -434,86 +277,14 @@ static void
 pool_atfork_child(void)
 {
     async_atfork_child();
-    pthread_mutex_init(&g_pool.dispatch_lock, NULL);
-    pthread_mutex_init(&g_pool.work_lock, NULL);
     pthread_mutex_init(&pool_lock, NULL);
-    pthread_cond_init(&g_pool.work_cv, NULL);
-    pthread_cond_init(&g_pool.done_cv, NULL);
-    g_pool.n_workers = 0;
-    g_pool.job_fn = NULL;
-    g_pool.job_ctx = NULL;
-    atomic_store_explicit(&g_pool.gen_and_threads, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_pool.done_count, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_pool.sleeping, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_pool.main_waiting, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_pool.shutting_down, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_pool.job_error, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pool.local_job_error, 0, memory_order_relaxed);
     for (int i = 0; i < POOL_MAX_THREADS; i++) {
         g_pool.slots[i].scratch_raw = NULL;
         g_pool.slots[i].scratch = NULL;
         g_pool.slots[i].scratch_cap = 0;
         g_pool.slots[i].resolved_buf = NULL;
         g_pool.slots[i].resolved_cap = 0;
-        g_pool.slots[i].hw_flags = 0;
-    }
-}
-
-static void *
-pool_worker_main(void *arg)
-{
-    worker_slot *slot = (worker_slot *)arg;
-    int tid = slot->thread_id;
-    uint64_t seen_gen = 0;
-    for (;;) {
-        uint64_t packed = 0;
-        int got_work = 0;
-        for (int spin = 0; spin < POOL_SPIN_ITERS; spin++) {
-            if (atomic_load_explicit(&g_pool.shutting_down, memory_order_acquire)) {
-                return NULL;
-            }
-            packed = atomic_load_explicit(&g_pool.gen_and_threads, memory_order_acquire);
-            if ((packed >> 8) != seen_gen) {
-                got_work = 1;
-                break;
-            }
-            pool_spin_pause();
-        }
-        if (!got_work) {
-            pthread_mutex_lock(&g_pool.work_lock);
-            atomic_fetch_add_explicit(&g_pool.sleeping, 1, memory_order_seq_cst);
-            for (;;) {
-                if (atomic_load_explicit(&g_pool.shutting_down, memory_order_seq_cst)) {
-                    atomic_fetch_sub_explicit(&g_pool.sleeping, 1, memory_order_seq_cst);
-                    pthread_mutex_unlock(&g_pool.work_lock);
-                    return NULL;
-                }
-                packed = atomic_load_explicit(&g_pool.gen_and_threads, memory_order_seq_cst);
-                if ((packed >> 8) != seen_gen) {
-                    break;
-                }
-                pthread_cond_wait(&g_pool.work_cv, &g_pool.work_lock);
-            }
-            atomic_fetch_sub_explicit(&g_pool.sleeping, 1, memory_order_seq_cst);
-            pthread_mutex_unlock(&g_pool.work_lock);
-        }
-        uint64_t cur_gen = packed >> 8;
-        int active = (int)(packed & 0xffU);
-        seen_gen = cur_gen;
-        if (tid < active) {
-            hw_flags_clear();
-            g_pool.job_fn(tid, active, g_pool.job_ctx);
-            unsigned int hw = hw_flags_read();
-            slot->hw_flags = hw;
-            if (hw) {
-                hw_flags_clear();
-            }
-            int finished = atomic_fetch_add_explicit(&g_pool.done_count, 1, memory_order_seq_cst) + 1;
-            if (finished == active - 1 && atomic_load_explicit(&g_pool.main_waiting, memory_order_seq_cst)) {
-                pthread_mutex_lock(&g_pool.work_lock);
-                pthread_cond_signal(&g_pool.done_cv);
-                pthread_mutex_unlock(&g_pool.work_lock);
-            }
-        }
     }
 }
 
@@ -530,39 +301,9 @@ fused_register_atfork(void)
 }
 
 static void
-pool_ensure_workers_locked(int needed_workers)
-{
-    fused_register_atfork();
-    if (needed_workers > POOL_MAX_THREADS - 1) {
-        needed_workers = POOL_MAX_THREADS - 1;
-    }
-    while (g_pool.n_workers < needed_workers) {
-        int tid = g_pool.n_workers + 1;
-        g_pool.slots[tid].thread_id = tid;
-        if (pthread_create(&g_pool.workers[tid], NULL, pool_worker_main, &g_pool.slots[tid]) != 0) {
-            break;
-        }
-        g_pool.n_workers++;
-    }
-}
-
-static void
 pool_shutdown(void)
 {
     async_shutdown();
-    pthread_mutex_lock(&g_pool.dispatch_lock);
-    if (g_pool.n_workers > 0) {
-        atomic_store_explicit(&g_pool.shutting_down, 1, memory_order_seq_cst);
-        pthread_mutex_lock(&g_pool.work_lock);
-        pthread_cond_broadcast(&g_pool.work_cv);
-        pthread_mutex_unlock(&g_pool.work_lock);
-        for (int i = 1; i <= g_pool.n_workers; i++) {
-            pthread_join(g_pool.workers[i], NULL);
-        }
-        g_pool.n_workers = 0;
-        atomic_store_explicit(&g_pool.shutting_down, 0, memory_order_relaxed);
-        atomic_store_explicit(&g_pool.gen_and_threads, 0, memory_order_relaxed);
-    }
     for (int i = 0; i < POOL_MAX_THREADS; i++) {
         free(g_pool.slots[i].scratch_raw);
         g_pool.slots[i].scratch_raw = NULL;
@@ -571,15 +312,13 @@ pool_shutdown(void)
         free(g_pool.slots[i].resolved_buf);
         g_pool.slots[i].resolved_buf = NULL;
         g_pool.slots[i].resolved_cap = 0;
-        g_pool.slots[i].hw_flags = 0;
     }
-    pthread_mutex_unlock(&g_pool.dispatch_lock);
 }
 
 static inline int
 choose_threads_for(int cfg, npy_intp total, npy_intp units)
 {
-    if (cfg <= 1 || units < 2) {
+    if (cfg <= 1 || units < 2 || g_shared_pool == NULL) {
         return 1;
     }
     npy_intp min_el = atomic_load_explicit(&g_pool.min_elements, memory_order_relaxed);
@@ -611,75 +350,18 @@ choose_threads(npy_intp total, npy_intp units)
 static int
 pool_dispatch_nogil(int n_threads, pool_job_fn fn, void *ctx, unsigned int *out_hw)
 {
-    int err = 0;
-    unsigned int all_hw = 0;
-    pthread_mutex_lock(&g_pool.dispatch_lock);
-    if (n_threads > POOL_MAX_THREADS) {
-        n_threads = POOL_MAX_THREADS;
+    if (g_shared_pool != NULL) {
+        return g_shared_pool->dispatch_nogil(n_threads, fn, ctx, out_hw);
     }
-    if (n_threads > 1) {
-        pool_ensure_workers_locked(n_threads - 1);
-        if (n_threads > g_pool.n_workers + 1) {
-            n_threads = g_pool.n_workers + 1;
-        }
-    }
-    if (n_threads <= 1) {
+    hw_flags_clear();
+    atomic_store_explicit(&g_pool.local_job_error, 0, memory_order_relaxed);
+    fn(0, 1, ctx);
+    unsigned int all_hw = hw_flags_read();
+    if (all_hw) {
         hw_flags_clear();
-        atomic_store_explicit(&g_pool.job_error, 0, memory_order_relaxed);
-        fn(0, 1, ctx);
-        all_hw = hw_flags_read();
-        if (all_hw) {
-            hw_flags_clear();
-        }
-        err = atomic_load_explicit(&g_pool.job_error, memory_order_relaxed);
-        pthread_mutex_unlock(&g_pool.dispatch_lock);
-    } else {
-        int needed = n_threads - 1;
-        uint64_t next_gen = (atomic_load_explicit(&g_pool.gen_and_threads, memory_order_relaxed) >> 8) + 1;
-        g_pool.job_fn = fn;
-        g_pool.job_ctx = ctx;
-        atomic_store_explicit(&g_pool.done_count, 0, memory_order_relaxed);
-        atomic_store_explicit(&g_pool.main_waiting, 0, memory_order_relaxed);
-        atomic_store_explicit(&g_pool.job_error, 0, memory_order_relaxed);
-        atomic_store_explicit(&g_pool.gen_and_threads, (next_gen << 8) | (uint64_t)n_threads, memory_order_seq_cst);
-        if (atomic_load_explicit(&g_pool.sleeping, memory_order_seq_cst) > 0) {
-            pthread_mutex_lock(&g_pool.work_lock);
-            pthread_cond_broadcast(&g_pool.work_cv);
-            pthread_mutex_unlock(&g_pool.work_lock);
-        }
-        hw_flags_clear();
-        fn(0, n_threads, ctx);
-        unsigned int main_hw = hw_flags_read();
-        g_pool.slots[0].hw_flags = main_hw;
-        if (main_hw) {
-            hw_flags_clear();
-        }
-        int done = 0;
-        for (int spin = 0; spin < POOL_SPIN_ITERS; spin++) {
-            if (atomic_load_explicit(&g_pool.done_count, memory_order_acquire) >= needed) {
-                done = 1;
-                break;
-            }
-            pool_spin_pause();
-        }
-        if (!done) {
-            atomic_store_explicit(&g_pool.main_waiting, 1, memory_order_seq_cst);
-            pthread_mutex_lock(&g_pool.work_lock);
-            while (atomic_load_explicit(&g_pool.done_count, memory_order_seq_cst) < needed) {
-                pthread_cond_wait(&g_pool.done_cv, &g_pool.work_lock);
-            }
-            pthread_mutex_unlock(&g_pool.work_lock);
-            atomic_store_explicit(&g_pool.main_waiting, 0, memory_order_relaxed);
-        }
-        for (int i = 0; i < n_threads; i++) {
-            all_hw |= g_pool.slots[i].hw_flags;
-            g_pool.slots[i].hw_flags = 0;
-        }
-        err = atomic_load_explicit(&g_pool.job_error, memory_order_relaxed);
-        pthread_mutex_unlock(&g_pool.dispatch_lock);
     }
     *out_hw = all_hw;
-    return err ? -1 : 0;
+    return atomic_load_explicit(&g_pool.local_job_error, memory_order_relaxed) ? -1 : 0;
 }
 
 /* Executes `fn(tid, actual_threads, ctx)` across up to `n_threads` threads (main runs `tid == 0`).
@@ -9927,6 +9609,22 @@ PyInit__fused(void)
         return NULL;
     }
 #if !defined(_WIN32)
+    /* Import the shared thread pool before registering `_fused`'s atfork/AtExit handlers
+     * so LIFO prepare/shutdown ordering drains `async` before `_pool` locks or joins workers. */
+    PyObject *pool_mod = PyImport_ImportModule("hotkernels._pool");
+    if (pool_mod != NULL) {
+        PyObject *cap = PyObject_GetAttrString(pool_mod, "_C_API");
+        if (cap != NULL && PyCapsule_IsValid(cap, HK_POOL_CAPSULE_NAME)) {
+            const hk_pool_api *pool_api = (const hk_pool_api *)PyCapsule_GetPointer(cap, HK_POOL_CAPSULE_NAME);
+            if (pool_api != NULL && pool_api->version == HK_POOL_API_VERSION) {
+                g_shared_pool = pool_api;
+            }
+        }
+        Py_XDECREF(cap);
+        Py_DECREF(pool_mod);
+    }
+    if (PyErr_Occurred()) PyErr_Clear();
+    fused_register_atfork();
     if (Py_AtExit(pool_shutdown) < 0) {
         Py_DECREF(module);
         return NULL;
