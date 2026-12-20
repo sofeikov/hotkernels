@@ -53,8 +53,8 @@ static _PyFrameEvalFunction prev_eval_frame = NULL;
 
 #if REPLAY_SUPPORTED
 
-static int
-code_is_permanently_ineligible(PyCodeObject *code)
+static inline int
+code_flags_ineligible(PyCodeObject *code)
 {
     if ((code->co_flags & CO_OPTIMIZED) == 0 ||
         (code->co_flags & (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR |
@@ -62,6 +62,15 @@ code_is_permanently_ineligible(PyCodeObject *code)
         return 1;
     }
     if (code->co_kwonlyargcount != 0 || code->co_argcount > MAX_ARGS) {
+        return 1;
+    }
+    return 0;
+}
+
+static int
+code_is_permanently_ineligible(PyCodeObject *code)
+{
+    if (code_flags_ineligible(code)) {
         return 1;
     }
     if (code->co_filename != NULL && PyUnicode_Check(code->co_filename)) {
@@ -156,11 +165,17 @@ args_or_globals_suggest_numpy(PyCodeObject *code, struct _PyInterpreterFrame *fr
             return 1;
         }
     }
-    if (f_globals != NULL && PyDict_Check(f_globals) && replay_numpy_module != NULL) {
-        Py_ssize_t pos = 0;
-        PyObject *k, *v;
-        while (PyDict_Next(f_globals, &pos, &k, &v)) {
-            if (v == replay_numpy_module || PyArray_CheckExact(v) || is_lazy_array_object(v)) {
+    if (code->co_nfreevars > 0) {
+        return 1;
+    }
+    if (f_globals != NULL && PyDict_Check(f_globals) && code->co_names != NULL && PyTuple_Check(code->co_names)) {
+        Py_ssize_t n_names = PyTuple_GET_SIZE(code->co_names);
+        for (Py_ssize_t i = 0; i < n_names; i++) {
+            PyObject *name = PyTuple_GET_ITEM(code->co_names, i);
+            PyObject *v = PyDict_GetItem(f_globals, name);
+            if (v != NULL && (v == replay_numpy_module || PyArray_CheckExact(v) || is_lazy_array_object(v)
+                              || PyFunction_Check(v) || PyObject_TypeCheck(v, &PyUFunc_Type)
+                              || strcmp(Py_TYPE(v)->tp_name, "LazyNumPy") == 0)) {
                 return 1;
             }
         }
@@ -234,7 +249,7 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
     }
 
     PyCodeObject *code = frame_get_code(frame);
-    if (code == NULL) {
+    if (code == NULL || code_flags_ineligible(code)) {
         return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
     }
     void *extra = NULL;
@@ -245,11 +260,13 @@ replay_eval_frame(PyThreadState *tstate, struct _PyInterpreterFrame *frame, int 
     if (extra == REJECTED_SENTINEL) {
         return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
     }
+    CodeEntry *entry = (CodeEntry *)extra;
+    if (entry != NULL && entry->gen == replay_generation && entry->rejected) {
+        return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
+    }
     if (frame_is_instrumented(tstate, code) || !frame_can_pop_fast(tstate, frame)) {
         return _PyEval_EvalFrameDefault(tstate, frame, throwflag);
     }
-
-    CodeEntry *entry = (CodeEntry *)extra;
     if (entry == NULL) {
         if (code_is_permanently_ineligible(code)) {
             PyUnstable_Code_SetExtra((PyObject *)code, replay_code_extra_index, REJECTED_SENTINEL);
@@ -439,7 +456,7 @@ py_clear(PyObject *self, PyObject *Py_UNUSED(ignored))
     replay_generation++;
     for (CodeEntry *e = replay_live_entries; e != NULL; e = e->next) {
         replay_code_entry_clear_tapes(e);
-        e->gen = replay_generation;
+        /* Leave `e->gen` stale so the next call re-runs eligibility checks. */
         e->calls = 0;
         e->pending_skips = 0;
         e->rejected = 0;

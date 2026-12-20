@@ -3368,3 +3368,69 @@ def test_pending_mask_expression_exception_and_forgotten_formula():
     m2_np = x2[:, 0] > 0.0
     want_lost = x2[m2_np].ravel() * 2.0 + x2[m2_np].ravel() * 3.0
     assert same(want_lost, expr_lost.gather()) and fuse.STATS.fused_nodes >= 2 and calls() >= 1
+
+
+def test_bare_small_array_snapshots_deduplicated_in_fusion() -> None:
+    """Bit-identical small bare array snapshots merge before `_copies()`, while distinct bits stay separate."""
+    shape = (200, 201, 26)
+    small_shape = (1, 201, 1)
+    rng = numpy.random.default_rng(SEED)
+    a_full = rng.random((200, 201, 78))
+    b_full = rng.random((200, 201, 78))
+    c_full = rng.random((200, 201, 78))
+    s_base = rng.random(small_shape)
+    s_same = s_base.copy()
+    s_diff = s_base.copy()
+    s_diff[0, 0, 0] += 1e-6
+
+    # Stepped arrays along the last axis so `_copies()` counts them as stepped.
+    a = a_full[:, :, ::3]
+    b = b_full[:, :, ::3]
+    c = c_full[:, :, ::3]
+    assert a.shape == shape
+
+    # Distinct small arrays with identical shape/strides, including `-0.0` vs `+0.0`, must NOT merge.
+    pos_zero = numpy.zeros(small_shape, dtype=numpy.float64)
+    neg_zero = numpy.copysign(numpy.zeros(small_shape, dtype=numpy.float64), -1.0)
+    node_stub = fuse.Node(0, "add", numpy.add, (), {}, shape, numpy.dtype(numpy.float64))
+    term_stub = fuse.Term(fuse.Op.ADD, (), node_stub)
+    expr_zero = fuse.Expression(
+        node_stub, term_stub, [s_base, s_same, s_diff, pos_zero, neg_zero], fuse.Result.ARRAY, shape
+    )
+    fuse._dedupe_bare_operands(expr_zero)
+    assert expr_zero.operands[1] is expr_zero.operands[0]
+    assert expr_zero.operands[2] is not expr_zero.operands[0]
+    assert expr_zero.operands[4] is not expr_zero.operands[3]
+
+    # End-to-end check: repeated small bare array reads in a multi-op stepped expression
+    # merge inside `fuse._dedupe_bare_operands` and stay bit-identical to NumPy.
+    la = lazy.asarray(a)
+    lb = lazy.asarray(b)
+    lc = lazy.asarray(c)
+    ls1 = s_base.copy()
+    ls2 = s_base.copy()
+    ls3 = s_base.copy()
+    ls4 = s_base.copy()
+    # Single-use tree of 18 ops: `OPERATIONS_A_COPY * (3 stepped + 1 filled) = 12 <= 18` passes once
+    # bit-identical snapshots collapse, whereas 4 distinct filled snapshots give `21 > 18`.
+    def expr_fn(x: Any, y: Any, z: Any, w1: Any, w2: Any, w3: Any, w4: Any) -> Any:
+        """Compute a single-use 18-op tree over three stepped arrays and repeated small rows."""
+        return (
+            (((x + y) * 0.5 + z) * w1 + (x - z) * w2)
+            + (numpy.abs(y * w3 - z * w4) + (x * w1 + z * w2))
+            + (y * w3 - x * w4)
+        )
+
+    want = expr_fn(a, b, c, s_base, s_base, s_base, s_base)
+    saved_bare = fuse.BARE_ARRAYS
+    fuse.BARE_ARRAYS = True
+    try:
+        array.at_once_below(fuse.AT_ONCE_BELOW)
+        fuse.STATS.reset()
+        got = expr_fn(la, lb, lc, ls1, ls2, ls3, ls4).gather()
+        assert same(want, got)
+        assert fuse.STATS.declined == 0
+        assert fuse.STATS.fused_nodes >= 10
+    finally:
+        fuse.BARE_ARRAYS = saved_bare
+        array.at_once_below(0)

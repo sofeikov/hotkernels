@@ -710,3 +710,113 @@ def test_replay_fuses_multi_op_dags_and_preserves_fp_flags() -> None:
         replay.disable()
         replay.clear()
         fuse.disable(keep_pool=True)
+
+
+def test_wdist_replays_without_runtime_fallback() -> None:
+    """`loops.wdist` at `large` hits replay cleanly with zero runtime fallbacks and exact bits."""
+    _skip_if_unsupported()
+    prog = corpus.by_name(["wdist"])[0]
+    inputs = prog.make("large")
+    expected = prog.run(np, inputs)
+    lazy_np = get_lazy()
+    fuse.enable(install=False)
+    try:
+        with hotkernels.enabled():
+            replay.clear()
+            replay.enable()
+            try:
+                out = None
+                for _ in range(4):
+                    out = array.gather(prog.run(lazy_np, inputs))[0]
+                st = replay.stats()
+            finally:
+                replay.disable()
+        assert _same_bits(out, expected)
+        assert st["hits"] >= 1
+        assert st["runtime_fallbacks"] == 0
+    finally:
+        replay.disable()
+        replay.clear()
+        fuse.disable(keep_pool=True)
+
+
+def test_non_loop_large_output_not_replayed() -> None:
+    """Non-loop functions returning more than `MAX_TAPE_ELEMS` elements do not compile tapes."""
+    _skip_if_unsupported()
+
+    def select_where(mask: np.ndarray, a: np.ndarray, b: float) -> np.ndarray:
+        """Select elements of `a` or scalar `b` according to `mask`."""
+        return np.where(mask, a, b)
+
+    n = replay_ir.MAX_TAPE_ELEMS + 1
+    mask = (np.arange(n) % 2) == 0
+    a = np.linspace(0.0, 1.0, n, dtype=np.float64)
+    expected = select_where(mask, a, 1.0)
+    lazy_np = get_lazy()
+    fuse.enable(install=False)
+    try:
+        with hotkernels.enabled():
+            replay.clear()
+            replay.enable(warmup=1)
+            try:
+                for _ in range(3):
+                    got = array.gather(select_where(lazy_np.asarray(mask), a, 1.0))[0]
+                st = replay.stats()
+            finally:
+                replay.disable()
+        assert _same_bits(got, expected)
+        assert st["tapes_compiled"] == 0
+        assert st["hits"] == 0
+    finally:
+        replay.disable()
+        replay.clear()
+        fuse.disable(keep_pool=True)
+
+
+def _pure_int_wrap(position: int, offset: int, bound: int) -> int:
+    """Wrap an integer index without touching module globals or NumPy objects."""
+    return (position + offset) % bound
+
+
+def test_pure_int_helper_in_numpy_module_skips_trace() -> None:
+    """Pure integer helpers inside modules importing NumPy skip tracing; NumPy-global helpers still replay."""
+    _skip_if_unsupported()
+
+    def make_zeros_plus(val: float) -> np.ndarray:
+        """Build a float64 array using only a float argument and module-global `np`."""
+        return np.zeros(64) + val
+
+    def call_np_helper(x: np.ndarray) -> np.ndarray:
+        """Invoke a module-global NumPy function on `x`."""
+        return np.sin(x) + 1.0
+
+    # 1. Pure integer helper in a module that has `np` in globals must not trigger trace callbacks.
+    replay.clear()
+    replay.enable(warmup=1)
+    try:
+        got_ints = [_pure_int_wrap(i, -2, 5) for i in range(10)]
+        st_wrap = replay.stats()
+        assert got_ints == [(i - 2) % 5 for i in range(10)]
+        assert st_wrap["traces"] == 0
+        assert st_wrap["tapes_compiled"] == 0
+
+        # 2. Float-only function referencing module-global `np` via `co_names` still traces and replays.
+        ref_r = make_zeros_plus(3.0)
+        make_zeros_plus(3.0)
+        got_r = make_zeros_plus(3.0)
+        st_range = replay.stats()
+        assert st_range["hits"] >= 1
+
+        # 3. Array function referencing `np` in globals still traces and replays.
+        hits_before = st_range["hits"]
+        arr = np.linspace(0.1, 1.0, 64, dtype=np.float64)
+        ref_h = call_np_helper(arr)
+        call_np_helper(arr)
+        got_h = call_np_helper(arr)
+        st_helper = replay.stats()
+        assert st_helper["hits"] > hits_before
+    finally:
+        replay.disable()
+        replay.clear()
+    assert _same_bits(got_r, ref_r)
+    assert _same_bits(got_h, ref_h)
