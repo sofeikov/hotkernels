@@ -2194,7 +2194,11 @@ bm_nonzero(const uint64_t *src, int64_t *dst, size_t n, size_t capacity)
                     bits &= bits - 1ULL;                                                    \
                 }                                                                           \
             } else {                                                                        \
-                size_t limit = (n - base) < 64 ? (n - base) : 64;                           \
+                /* Stop at the highest set bit so we never store past `out[total_cnt - 1]`. */ \
+                size_t limit = (size_t)(64 - __builtin_clzll(bits));                        \
+                if (limit > (n - base)) {                                                   \
+                    limit = n - base;                                                       \
+                }                                                                           \
                 for (size_t k = 0; k < limit; k++) {                                        \
                     out[pos] = src[base + k];                                               \
                     pos += (size_t)((bits >> k) & 1ULL);                                    \
