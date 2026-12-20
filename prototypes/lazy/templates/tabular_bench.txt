@@ -1,0 +1,5 @@
+Dictionary and RLE tabular benchmark ({{ arch }}, {{ python }}, NumPy {{ numpy_version }}, N = {{ "{:,}".format(n) }}, best of {{ rounds }})
+
+{% for row in rows %}
+  {{ "{:<34}".format(row.name) }}  numpy={{ "{:8.3f}".format(row.numpy_ms) }} ms  comp={{ "{:8.3f}".format(row.comp_ms) }} ms  speedup={{ "{:8.2f}".format(row.speedup) }}x  ({{ row.note }})
+{% endfor %}

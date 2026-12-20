@@ -47,6 +47,8 @@ SOURCE, MODULE = LAYER / "_fused.c", "_fused"
 BITMASK_SOURCE, BITMASK_HEADER = LAYER / "_bitmask.c", LAYER / "_bitmask.h"
 # Pure C11/SIMD symbolic array kernels linked into `_fused` (compiled with `-ffp-contract=off`).
 SYMBOLIC_SOURCE, SYMBOLIC_HEADER = LAYER / "_symbolic.c", LAYER / "_symbolic.h"
+# Pure C11/SIMD Dictionary and RLE kernels linked into `_fused`.
+DICT_RLE_SOURCE, DICT_RLE_HEADER = LAYER / "_dict_rle.c", LAYER / "_dict_rle.h"
 # Where the generated table and the kernels' objects go. Not committed: the name is in `.gitignore`.
 BUILD = LAYER / "build"
 # The table `_fused.c` includes, and the template it is written from.
@@ -187,6 +189,7 @@ def build(force: bool = False) -> Path:
     # The architecture's directory of each kernel as well: removing its `kernel.s` changes what is built from it
     # (the C reference then), and leaves no newer file behind, but the directory's own time.
     sources = [SOURCE, BITMASK_SOURCE, BITMASK_HEADER, SYMBOLIC_SOURCE, SYMBOLIC_HEADER,
+               DICT_RLE_SOURCE, DICT_RLE_HEADER,
                Path(__file__), TEMPLATES / TABLE_TEMPLATE,
                *(kernel.source for kernel in fused),
                *(kernel.directory / "spec.py" for kernel in fused),
@@ -216,6 +219,9 @@ def build(force: bool = False) -> Path:
         sym_flags = ["-O3", "-std=c11", "-Wall", "-fPIC", "-ffp-contract=off"]
         subprocess.run([CC, "-c", *sym_flags, str(SYMBOLIC_SOURCE), "-o", str(symbolic_obj)], check=True, capture_output=True, text=True)
         objects.append(str(symbolic_obj))
+        dict_rle_obj = BUILD / "_dict_rle.o"
+        subprocess.run([CC, "-c", *bm_flags, str(DICT_RLE_SOURCE), "-o", str(dict_rle_obj)], check=True, capture_output=True, text=True)
+        objects.append(str(dict_rle_obj))
         flags = [*FLAGS, *(POSIX_FLAGS if platform.system() != "Windows" else ()),
                  *(MACOS_FLAGS if platform.system() == "Darwin" else ())]
         includes = [f"-I{sysconfig.get_paths()['include']}", f"-I{numpy.get_include()}", f"-I{BUILD}"]
