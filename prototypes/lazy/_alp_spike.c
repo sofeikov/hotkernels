@@ -3,6 +3,7 @@
  * Compiled with `-ffp-contract=off` so decimal decode matches IEEE-754 bitwise
  * round-trip checks without FMA drift.
  */
+#define _POSIX_C_SOURCE 200809L
 #include "_alp_spike.h"
 
 #include <math.h>
