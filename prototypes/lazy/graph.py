@@ -21,6 +21,8 @@ from typing import Any, Callable, Protocol
 
 import numpy as np
 
+from .compressed import Bitmask, RepKind, is_compressed
+
 
 
 class _NoRecord:
@@ -279,6 +281,10 @@ class Node:
     # with a length that is not known. It is what `rules.plan` remembers its
     # answers by; nothing else reads it.
     spec: int = 0
+    # Physical representation tag (`compressed.RepKind` integer value).
+    # `0` (`RepKind.DENSE`) means `value` is an unwrapped `np.ndarray` or
+    # `np.generic`; non-zero marks a `CompressedValue` or a pending hint.
+    rep: int = 0
 
     @property
     def pending(self) -> bool:
@@ -426,23 +432,24 @@ def fallback(kind: str, call: str) -> None:
 
 
 def leaf(value: Any, source: str = "array", kind: str = "", strict: bool = False, exposed: bool = False,
-         origin: "Origin | None" = None) -> Node:
+         origin: "Origin | None" = None, rep: int = 0) -> Node:
     """Make a node for an array or NumPy scalar that already exists.
 
     Args:
-        value: An `ndarray` or a NumPy scalar. It is held by reference, not copied.
+        value: An `ndarray`, a NumPy scalar, or a `CompressedValue`. It is held by reference, not copied.
         source: What made the array, for an observer: "array" for one that
             came from outside, or the call's name, such as "np.zeros".
         kind: AT_ONCE for the result of a call made at once; empty otherwise.
         strict: Whether the array refuses to give its values without `gather()`.
         exposed: Whether the array's memory may be known outside the layer.
         origin: The line that wrote the operation, for a view that was taken at once; None otherwise.
+        rep: Physical representation tag (`compressed.RepKind`), `0` for dense.
 
     Returns:
         A computed node with that value.
     """
     node = Node(next(_numbers), "array", None, (), {}, value.shape, value.dtype, origin, None, value, None, kind, strict,
-                exposed)
+                exposed, 0, int(rep))
     if observer is not None:
         observer.made(node, source)
     return node
@@ -461,7 +468,8 @@ def notify_deferred(node: Node) -> None:
 
 def deferred(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict,
              shape: tuple[int, ...], dtype: np.dtype, kind: str, strict: bool = False,
-             origin: "Origin | None" = None, spec: int = 0, frame: FrameType | None = None) -> Node:
+             origin: "Origin | None" = None, spec: int = 0, frame: FrameType | None = None,
+             rep: int = 0) -> Node:
     """Make a pending node and add it to the pending list.
 
     Args:
@@ -490,7 +498,7 @@ def deferred(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict
     node = Node(next(_numbers), name, operation, args, kwargs, shape, dtype,
                 origin or caller(frame or sys._getframe(1)),
                 remembered[1] if remembered[0] is _error_settings.get() else errstate(),
-                None, None, kind, strict, False, spec)
+                None, None, kind, strict, False, spec, int(rep))
     _pending.add(weakref.ref(node, _forget))
     COUNTS.deferred += 1
     if MEMORY_WATERMARK > 0:
@@ -821,16 +829,24 @@ def is_boundary_operation(operation: Any, kind: str) -> bool:
     return operation not in _FUSABLE_OPERATIONS
 
 
-def _shape_nbytes(shape: tuple[int, ...], dtype: np.dtype) -> int:
+def _shape_nbytes(shape: tuple[int, ...], dtype: np.dtype, rep: int = 0) -> int:
     """Estimate the output buffer size in bytes for a node with a known shape.
 
     Args:
         shape: Result shape, possibly containing unknown-length stand-ins.
         dtype: Element type of the result.
+        rep: Physical representation tag (`compressed.RepKind`).
 
     Returns:
-        Estimated size in bytes, or 0 when the shape contains an unknown length.
+        Estimated physical size in bytes, or 0 when the shape contains an unknown length.
     """
+    if rep == RepKind.BITMASK:
+        elements = 1
+        for length in shape:
+            if length >= UNKNOWN_FLOOR:
+                return 0
+            elements *= length
+        return (elements + 7) // 8
     size = dtype.itemsize
     for length in shape:
         if length >= UNKNOWN_FLOOR:
@@ -868,11 +884,13 @@ def note_pending_bytes(node: Node) -> None:
             value = arg.value
             if isinstance(value, np.ndarray) and value.nbytes >= WATERMARK_MIN_BYTES:
                 leaf_add += _array_base_nbytes(value)
+            elif is_compressed(value) and value.physical_nbytes >= WATERMARK_MIN_BYTES:
+                leaf_add += value.physical_nbytes
         elif isinstance(arg, np.ndarray) and arg.nbytes >= WATERMARK_MIN_BYTES:
             leaf_add += _array_base_nbytes(arg)
     boundary_add = 0
     if is_boundary_operation(node.operation, node.kind):
-        out_bytes = _shape_nbytes(node.shape, node.dtype)
+        out_bytes = _shape_nbytes(node.shape, node.dtype, node.rep)
         if out_bytes >= WATERMARK_MIN_BYTES:
             boundary_add = out_bytes
     if not leaf_add and not boundary_add:
@@ -998,7 +1016,7 @@ def pending_memory_audit() -> tuple[int, int, int]:
     for node in live:
         if (node.number not in superseded_writes and node.number not in skip_boundary_nodes
                 and is_boundary_operation(node.operation, node.kind)):
-            out_bytes = _shape_nbytes(node.shape, node.dtype)
+            out_bytes = _shape_nbytes(node.shape, node.dtype, node.rep)
             if out_bytes >= WATERMARK_MIN_BYTES:
                 boundary_bytes += out_bytes
         for arg in node.args:
@@ -1006,7 +1024,29 @@ def pending_memory_audit() -> tuple[int, int, int]:
                 number = arg.number
                 node_refs[number] = node_refs.get(number, 0) + 1
                 value = arg.value
-                if isinstance(value, np.ndarray) and value.nbytes >= WATERMARK_MIN_BYTES:
+                if type(value) is Bitmask:
+                    backing = value.words
+                    if backing.nbytes >= WATERMARK_MIN_BYTES:
+                        leaf_map[number] = arg
+                        base = backing.base if isinstance(backing.base, np.ndarray) else backing
+                        bid = id(base)
+                        if bid not in base_map:
+                            base_map[bid] = base
+                            base_bytes[bid] = base.nbytes
+                        holders = base_node_ids.get(bid)
+                        if holders is None:
+                            base_node_ids[bid] = {number}
+                        else:
+                            holders.add(number)
+                        if backing is base:
+                            node_value_refs[bid] = node_value_refs.get(bid, 0) + 1
+                        else:
+                            views = base_view_ids.get(bid)
+                            if views is None:
+                                base_view_ids[bid] = {id(backing)}
+                            else:
+                                views.add(id(backing))
+                elif isinstance(value, np.ndarray) and value.nbytes >= WATERMARK_MIN_BYTES:
                     leaf_map[number] = arg
                     base = value.base if isinstance(value.base, np.ndarray) else value
                     bid = id(base)
@@ -1042,7 +1082,7 @@ def pending_memory_audit() -> tuple[int, int, int]:
                         views.add(id(arg))
 
     # Drop loop locals so they do not inflate `_count_ref` below.
-    node = arg = value = base = None
+    node = arg = value = backing = base = None
     # Calibrate per audit so PEP 523 frame evaluators (e.g. `replay`) cannot skew `_DICT_ALONE`.
     dict_alone = _calibrate_dict_alone()
     pinned_bytes = 0

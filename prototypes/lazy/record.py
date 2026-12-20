@@ -35,7 +35,7 @@ from typing import Any, Iterable
 
 import numpy as np
 
-from . import graph, report, view
+from . import compressed, graph, report, view
 from .graph import Node, Trigger
 
 # A group holding more operations than this is drawn folded by the page.
@@ -143,13 +143,18 @@ class GraphNode:
     # For EARLIER, the index of the graph that computed it; None when it was
     # computed before the recording began, and for every other kind.
     graph: int | None
+    # Physical representation name ("dense", "bitmask", etc.).
+    rep: str = "dense"
+    # Backing bytes used by the physical representation (0 for pure descriptors).
+    physical_nbytes: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Return the node as built-in types, for JSON."""
         return {"id": self.id, "kind": self.kind, "name": self.name, "category": self.category,
                 "dtype": self.dtype, "shape": list(self.shape), "nbytes": self.nbytes, "where": self.where,
                 "code": self.code, "operands": list(self.operands), "arguments": list(self.arguments),
-                "state": self.state, "graph": self.graph}
+                "state": self.state, "graph": self.graph, "rep": self.rep,
+                "physical_nbytes": self.physical_nbytes}
 
 
 @dataclass(frozen=True)
@@ -359,6 +364,10 @@ class _Record:
     state: str
     # Index of the graph that computed it; None while it has not been computed.
     graph: int | None = None
+    # Physical representation name ("dense", "bitmask", etc.).
+    rep: str = "dense"
+    # Backing bytes used by the physical representation.
+    physical_nbytes: int = 0
 
 
 class Recording:
@@ -489,6 +498,13 @@ class Recording:
             for number in numbers:
                 record = self._records[number]
                 record.graph, record.state = index, FAILED if number in failed else COMPUTED
+            if isinstance(fusion, dict):
+                for node_id, rep_name in fusion.get("node_reps", {}).items():
+                    record = self._records.get(node_id)
+                    if record is not None:
+                        record.rep = rep_name
+                        if rep_name == "bitmask":
+                            record.physical_nbytes = (record.nbytes + 7) // 8
             origin = graph.caller()
             self._files.add(origin.filename)
             fusion_enabled = fusion is not None or _fusion_active()
@@ -669,13 +685,16 @@ class Recording:
         # A length that depends on values is recorded as None, and the size as 0: neither is known.
         shape = graph.shown(node.shape)
         nbytes = int(np.prod(node.shape, dtype=np.int64)) * node.dtype.itemsize if graph.is_known(node.shape) else 0
+        rep_name = compressed.REP_NAMES.get(int(node.rep), "dense")
         if not node.pending:
+            physical = compressed.physical_nbytes_of(node.value)
             name = source if node.origin is None else node.name
             return _Record(node.number, INPUT, name, node.kind or ARRAY, str(node.dtype), shape, nbytes,
-                           path, line, (), (), frames, None, node.state)
+                           path, line, (), (), frames, None, node.state, None, rep_name, physical)
+        physical = (nbytes + 7) // 8 if int(node.rep) == int(compressed.RepKind.BITMASK) else nbytes
         operands, arguments = self._arguments(node, path, line)
         return _Record(node.number, OPERATION, node.name, node.kind, str(node.dtype), shape, nbytes,
-                       path, line, operands, arguments, frames, weakref.ref(node), PENDING)
+                       path, line, operands, arguments, frames, weakref.ref(node), PENDING, None, rep_name, physical)
 
     def _arguments(self, node: Node, path: str, line: int) -> tuple[tuple[int, ...], tuple[int | str, ...]]:
         """Describe a pending node's arguments.
@@ -871,7 +890,7 @@ def _node(record: _Record, kind: str) -> GraphNode:
     inside = kind == OPERATION
     return GraphNode(record.id, kind, record.name, record.category, record.dtype, record.shape, record.nbytes,
                      where, code, record.operands if inside else (), record.arguments if inside else (),
-                     record.state, record.graph if kind == EARLIER else None)
+                     record.state, record.graph if kind == EARLIER else None, record.rep, record.physical_nbytes)
 
 
 def _place(path: str, line: int) -> tuple[str, str]:

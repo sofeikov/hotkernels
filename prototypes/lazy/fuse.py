@@ -53,7 +53,8 @@ from typing import Any, Iterable, Iterator
 import numpy as np
 import shaperules
 
-from . import array, evaluate, graph, laws, rules
+from . import array, compressed, evaluate, graph, laws, rules
+from .compressed import Bitmask, RepKind
 from .graph import Node
 
 # The element type every operand and result of a fused expression has.
@@ -73,6 +74,55 @@ KIND_STORE = "store"
 KIND_REDUCTION = "reduction"
 KIND_ROW_SUM = "row_sum"
 KIND_STACKED_ROW_SUM = "stacked_row_sum"
+KIND_BITMASK = "bitmask"
+
+# Enable 1-bit packed boolean mask intermediates and SIMD kernels by default (issue 594).
+BITMASKS = True
+# Runtime toggle mirroring `enable(bitmasks=...)`.
+_bitmasks_enabled = False
+# Comparison ufunc -> `_bitmask.h` opcode.
+_BM_CMP_CODES: dict[Any, int] = {
+    np.greater: 0, np.greater_equal: 1, np.less: 2, np.less_equal: 3, np.equal: 4, np.not_equal: 5,
+}
+# Opcode flip when normalizing `scalar op array` to `array op scalar`.
+_BM_CMP_FLIP: dict[int, int] = {0: 2, 1: 3, 2: 0, 3: 1, 4: 4, 5: 5}
+# Binary bitwise/logical ufunc -> `_bitmask.h` combine opcode.
+_BM_BINOP_CODES: dict[Any, int] = {
+    np.bitwise_and: 0, np.logical_and: 0,
+    np.bitwise_or: 1, np.logical_or: 1,
+    np.bitwise_xor: 2, np.logical_xor: 2,
+}
+# In-place boolean write node names -> `_bitmask.h` combine opcode.
+_BM_INPLACE_NAMES: dict[str, int] = {"x &= y": 0, "x |= y": 1, "x ^= y": 2}
+# Unary NOT ufuncs handled on packed mask words.
+_BM_NOT_OPS: frozenset[Any] = frozenset({np.invert, np.logical_not})
+# Unary floating-point predicates -> `_bitmask.h` predicate opcode.
+_BM_PRED_CODES: dict[Any, int] = {np.isfinite: 0, np.isnan: 1, np.isinf: 2}
+# Full boolean reductions supported directly on packed mask words.
+_BM_REDUCE_OPS: frozenset[Any] = frozenset({np.any, np.all, np.count_nonzero, np.sum})
+# Input dtypes supported by comparison, `where`, and `maskfill` bitmask kernels.
+_BM_IN_DTYPES: frozenset[np.dtype] = frozenset({
+    np.dtype(np.float64), np.dtype(np.float32), np.dtype(np.int64), np.dtype(np.int32),
+})
+# Input dtypes supported by `bitmask_compress` (`x[mask]`).
+_BM_COMPRESS_DTYPES: frozenset[np.dtype] = _BM_IN_DTYPES | frozenset({
+    np.dtype(np.complex128), np.dtype(np.uint8), BOOLEAN,
+})
+# Dtypes accepted by `_core.c`'s `set_bitmasks` deferral filter.
+_BM_DEFER_DTYPES: frozenset[np.dtype] = _BM_IN_DTYPES | frozenset({BOOLEAN})
+# Ufuncs kept deferred by `_core.c` when bitmasks are enabled.
+_BM_WAITS: frozenset[Any] = (
+    frozenset(_BM_CMP_CODES) | frozenset(_BM_PRED_CODES) | frozenset(_BM_BINOP_CODES) | _BM_NOT_OPS
+)
+# Human-readable opcode labels for recording/diagnostics.
+_BM_CMP_LABELS: tuple[str, ...] = ("gt", "ge", "lt", "le", "eq", "ne")
+_BM_BINOP_LABELS: tuple[str, ...] = ("and", "or", "xor")
+_BM_PRED_LABELS: tuple[str, ...] = ("isfinite", "isnan", "isinf")
+# Maximum float-exact integer magnitude for lossless Python int -> float64 conversion.
+_BM_F64_EXACT_INT = 1 << 53
+_BM_F32_EXACT_INT = 1 << 24
+_BM_I64_MIN, _BM_I64_MAX = -(1 << 63), (1 << 63) - 1
+_BM_I32_MIN, _BM_I32_MAX = -(1 << 31), (1 << 31) - 1
 
 # Reasons a planned group was given up at runtime (or tail-replayed).
 REASON_LAYOUT = "array layout"
@@ -2861,7 +2911,7 @@ _GROUP_LENT_ALONE = _calibrated_group_lending()
 class Plan:
     """Which nodes of one computation are computed together: what `evaluate` asks a planner for."""
 
-    __slots__ = ("inner", "groups", "direct_stores", "unfused_hints", "_snapshots", "_laws", "has_unknown")
+    __slots__ = ("inner", "groups", "direct_stores", "unfused_hints", "_snapshots", "_laws", "has_unknown", "_node_reps")
 
     def __init__(self, has_unknown: bool = False) -> None:
         """Start with nothing planned.
@@ -2884,6 +2934,8 @@ class Plan:
         self._laws: dict[int, tuple[str, ...]] = {}
         # Whether pending nodes with unknown shapes remain to be replanned once their lengths become known.
         self.has_unknown: bool = has_unknown
+        # Planned physical representations recorded for `record_graphs()` (node id -> rep name).
+        self._node_reps: dict[int, str] = {}
 
     def replan(self, todo: list[Node], record: bool = False) -> set[int]:
         """Plan remaining pending nodes after an unknown length became known, merging into this plan in place.
@@ -2920,6 +2972,7 @@ class Plan:
         self.groups.update(more.groups)
         self.direct_stores.update(more.direct_stores)
         self.unfused_hints.update(more.unfused_hints)
+        self._node_reps.update(more._node_reps)
         return more.inner
 
     def snapshot(self, todo: Iterable[Node] = ()) -> None:
@@ -2987,6 +3040,7 @@ class Plan:
             "groups": entries,
             "unfused_hints": dict(self.unfused_hints),
             "laws": {node_id: list(applied) for node_id, applied in self._laws.items()},
+            "node_reps": dict(self._node_reps),
         }
 
     def run(self, group: _Group, node: Node, quiet: Any = None) -> bool:
@@ -3502,6 +3556,783 @@ def _plan_row_sum(total: Node, product: Node | None, stack: Node | None, columns
     planned.groups[total.number] = _RowSum(sources, members, watched, total.name == Op.MEAN)
 
 
+# ---- Bitpacked boolean mask planner and evaluator (issue 594) ----
+
+
+def _bm_size(shape: tuple[int, ...]) -> int:
+    """Return element count for a concrete shape, or -1 if any length is unknown."""
+    if not graph.is_known(shape):
+        return -1
+    return _elements(shape)
+
+
+def _bm_scalar_for(val: Any, dtype: np.dtype) -> tuple[bool, Any]:
+    """Convert a Python/NumPy scalar losslessly to match `dtype` with NumPy 2 promotion rules.
+
+    Args:
+        val: Candidate scalar operand.
+        dtype: Target array dtype (`float64`, `float32`, `int64`, or `int32`).
+
+    Returns:
+        `(True, converted_scalar)` when lossless and promotion-identical to NumPy, else `(False, None)`.
+    """
+    if isinstance(val, (Node, np.ndarray)):
+        return False, None
+    tv = type(val)
+    if dtype == np.float64 and (tv is float or tv is np.float64):
+        return True, float(val)
+    if dtype == np.float64 and tv is int:
+        if abs(val) <= _BM_F64_EXACT_INT:
+            return True, float(val)
+        return False, None
+    if not isinstance(val, (int, float, bool, np.integer, np.floating, np.bool_)):
+        return False, None
+    try:
+        if np.result_type(dtype, val) != dtype:
+            return False, None
+    except TypeError:
+        return False, None
+    if dtype == np.float64:
+        if isinstance(val, (int, bool, np.integer, np.bool_)):
+            iv = int(val)
+            if abs(iv) > _BM_F64_EXACT_INT:
+                return False, None
+            return True, float(iv)
+        return True, float(val)
+    if dtype == np.float32:
+        if isinstance(val, (int, bool, np.integer, np.bool_)):
+            iv = int(val)
+            if abs(iv) > _BM_F32_EXACT_INT:
+                return False, None
+            return True, float(iv)
+        fv = float(val)
+        f32 = float(np.float32(fv))
+        if np.isnan(fv) or f32 == fv:
+            return True, f32
+        # For Python float compared against float32 under NEP 50, NumPy casts the float to float32.
+        if type(val) is float:
+            return True, f32
+        return False, None
+    if dtype == np.int64:
+        if not isinstance(val, (int, bool, np.integer, np.bool_)):
+            return False, None
+        iv = int(val)
+        if _BM_I64_MIN <= iv <= _BM_I64_MAX:
+            return True, iv
+        return False, None
+    if dtype == np.int32:
+        if not isinstance(val, (int, bool, np.integer, np.bool_)):
+            return False, None
+        iv = int(val)
+        if _BM_I32_MIN <= iv <= _BM_I32_MAX:
+            return True, iv
+        return False, None
+    return False, None
+
+
+def _bm_extract_array(arg: Any) -> np.ndarray | None:
+    """Return a dense C-contiguous `ndarray` for a computed `Node` or raw `ndarray`, else None."""
+    val = arg.value if type(arg) is Node else arg
+    if type(val) is np.ndarray and val.flags.c_contiguous:
+        return val
+    return None
+
+
+def _bm_extract_mask(arg: Any) -> Bitmask | None:
+    """Return a `Bitmask` for a computed `Node` holding one, else None."""
+    if type(arg) is Node and type(arg.value) is Bitmask:
+        return arg.value
+    return None
+
+
+def _bm_is_0d_node(arg: Any) -> bool:
+    """Return True when `arg` is a 0-d `Node` that acts as a scalar value."""
+    return type(arg) is Node and arg.shape == ()
+
+
+def _bm_match_scalar_cmp(node: Node) -> tuple[Any, int, Any, np.dtype] | None:
+    """Match a pending comparison between a supported array and a lossless scalar or 0-d `Node`.
+
+    Normalizes `scalar op array` to `array flip(op) scalar`.
+
+    Returns:
+        `(array_operand, op_code, scalar_or_node, dtype)` or None.
+    """
+    op = _BM_CMP_CODES.get(node.operation)
+    if op is None or node.kwargs or len(node.args) != 2 or node.dtype != BOOLEAN:
+        return None
+    a, b = node.args
+    a_is_arr = (type(a) is Node and a.shape != ()) or (type(a) is np.ndarray and a.ndim > 0)
+    b_is_arr = (type(b) is Node and b.shape != ()) or (type(b) is np.ndarray and b.ndim > 0)
+    if a_is_arr == b_is_arr:
+        return None
+    if a_is_arr:
+        arr, sc, code = a, b, op
+    else:
+        arr, sc, code = b, a, _BM_CMP_FLIP[op]
+    dt = arr.dtype
+    if dt not in _BM_IN_DTYPES:
+        return None
+    shape = arr.shape
+    if shape != node.shape:
+        return None
+    if not (len(shape) == 1 and shape[0] < graph.UNKNOWN_FLOOR) and not graph.is_known(shape):
+        return None
+    if _bm_is_0d_node(sc):
+        try:
+            if np.result_type(dt, sc.dtype) != dt:
+                return None
+        except TypeError:
+            return None
+        return arr, code, sc, dt
+    ok, converted = _bm_scalar_for(sc, dt)
+    if not ok:
+        return None
+    return arr, code, converted, dt
+
+
+def _bm_match_array_cmp(node: Node) -> tuple[Any, Any, int, np.dtype] | None:
+    """Match a pending comparison between two matching-dtype, matching-shape arrays."""
+    op = _BM_CMP_CODES.get(node.operation)
+    if op is None or node.kwargs or len(node.args) != 2 or node.dtype != BOOLEAN:
+        return None
+    a, b = node.args
+    if type(a) not in (Node, np.ndarray) or type(b) not in (Node, np.ndarray):
+        return None
+    dt = a.dtype
+    if dt not in _BM_IN_DTYPES or b.dtype != dt:
+        return None
+    if not graph.is_known(a.shape) or a.shape != b.shape or a.shape != node.shape:
+        return None
+    return a, b, op, dt
+
+
+def _bm_match_unary_pred(node: Node) -> tuple[Any, int, np.dtype] | None:
+    """Match `np.isfinite`, `np.isnan`, or `np.isinf` on `float64` or `float32`."""
+    pred = _BM_PRED_CODES.get(node.operation)
+    if pred is None or node.kwargs or len(node.args) != 1 or node.dtype != BOOLEAN:
+        return None
+    arr = node.args[0]
+    if type(arr) not in (Node, np.ndarray):
+        return None
+    dt = arr.dtype
+    if dt not in (np.float64, np.float32) or not graph.is_known(arr.shape) or arr.shape != node.shape:
+        return None
+    return arr, pred, dt
+
+
+def _bm_match_write_op(node: Node) -> tuple[str, Any] | None:
+    """Classify a deferred write node that operates on packed boolean masks.
+
+    Returns:
+        `("inplace_not", None)`, `("inplace_binop", combine_code)`,
+        `("maskfill", (template, whole))`, or None.
+    """
+    if node.kind != rules.WRITE or type(node.operation) is not array._Write:
+        return None
+    wop = node.operation
+    if wop.steps:
+        return None
+    perform = wop.perform
+    if type(perform) is array._AssignThrough:
+        return "maskfill", (perform.template, perform.whole)
+    if type(perform) is array._Into and perform.function in _BM_NOT_OPS and len(node.args) == 1:
+        return "inplace_not", None
+    if node.name in _BM_INPLACE_NAMES and len(node.args) == 2:
+        return "inplace_binop", _BM_INPLACE_NAMES[node.name]
+    return None
+
+
+def _bm_is_mask_consumer(node: Node, mask_id: int) -> bool:
+    """Return True when `node` accepts a `Bitmask` directly without materializing it."""
+    op = node.operation
+    if op in _BM_BINOP_CODES and not node.kwargs and len(node.args) == 2:
+        a, b = node.args
+        return (type(a) in (Node, np.ndarray) and type(b) in (Node, np.ndarray)
+                and a.dtype == BOOLEAN and b.dtype == BOOLEAN and a.shape == b.shape)
+    if op in _BM_NOT_OPS and not node.kwargs and len(node.args) == 1:
+        return True
+    if op in _BM_REDUCE_OPS and len(node.args) == 1 and node.args[0].number == mask_id:
+        if not node.kwargs or (len(node.kwargs) == 1 and "keepdims" in node.kwargs):
+            return True
+    if node.kind == rules.NONZERO and not node.kwargs and len(node.args) == 1:
+        if op is np.flatnonzero:
+            return True
+        if node.name == "nonzero[0]" and len(node.args[0].shape) == 1:
+            return True
+    if type(op) is array._Select and len(node.args) == 2:
+        sel = op
+        if len(sel.template) == 1 and isinstance(sel.template[0], array._Slot) and node.args[1].number == mask_id:
+            base = node.args[0]
+            if type(base) in (Node, np.ndarray) and base.dtype in _BM_COMPRESS_DTYPES:
+                if graph.is_known(base.shape) and base.shape == node.args[1].shape:
+                    return True
+    if op is np.where and len(node.args) == 3 and not node.kwargs and node.args[0].number == mask_id:
+        if node.dtype in _BM_IN_DTYPES and graph.is_known(node.shape):
+            return True
+    wmatch = _bm_match_write_op(node)
+    if wmatch is not None:
+        wkind, winfo = wmatch
+        if wkind == "maskfill":
+            template, _ = winfo
+            if (len(template) == 1 and isinstance(template[0], array._Slot)
+                    and len(node.args) == 3 and node.args[2].number == mask_id
+                    and node.dtype in _BM_IN_DTYPES and graph.is_known(node.shape)
+                    and node.args[0].shape == node.args[2].shape):
+                return True
+        elif wkind in ("inplace_not", "inplace_binop"):
+            return True
+    return False
+
+
+def _bm_reusable_mask(write: Node) -> bool:
+    """Return True when a boolean write's `Bitmask` words buffer may be overwritten in place."""
+    if not write.args:
+        return False
+    old = write.args[0]
+    if type(old) is not Node or old.operation is not None or old.failure is not None or old.exposed:
+        return False
+    bm = old.value
+    if type(bm) is not Bitmask or bm.words.base is not None or not bm.words.flags.writeable:
+        return False
+    # Sole owner check: the write node holds `old`, and `old.value` holds `bm`, and `bm.words` has no views.
+    return sys.getrefcount(old) <= 3 and sys.getrefcount(bm) <= 3 and sys.getrefcount(bm.words) <= 2
+
+
+def _bm_settle(node: Node, value: Any, rep: int, quiet: Any) -> None:
+    """Store a computed result on `node`, update unknown shape if needed, and settle it."""
+    node.value = value
+    node.rep = int(rep)
+    if not graph.is_known(node.shape):
+        node.shape = value.shape
+    origin = node.origin
+    graph.settle(node)
+    if quiet is not None and getattr(quiet, "caught", None):
+        quiet.note(origin)
+
+
+def _eval_compressed_node(node: Node, quiet: Any = None) -> bool:
+    """Execute one bitmask producer or consumer node using `_fused` SIMD bitmask kernels.
+
+    Returns:
+        True when `node` was computed and settled. False when preconditions fail
+        and `evaluate._compute_one` should fall back to dense NumPy.
+    """
+    if _fused is None or not _bitmasks_enabled:
+        return False
+    op = node.operation
+    args = node.args
+    for arg in args:
+        if type(arg) is Node and (arg.operation is not None or arg.failure is not None):
+            return False
+
+    # 0. Fast path for boolean indexing `x[mask]` (`_Select` with 1 mask slot).
+    if type(op) is array._Select and len(args) == 2:
+        if len(op.template) != 1 or not isinstance(op.template[0], array._Slot):
+            return False
+        bm = _bm_extract_mask(args[1])
+        data = _bm_extract_array(args[0])
+        if bm is None or data is None or data.shape != bm.shape or data.dtype not in _BM_COMPRESS_DTYPES:
+            return False
+        out = _fused.bitmask_compress(data, bm.words, bm.size)
+        if out is None:
+            return False
+        _bm_settle(node, out, RepKind.DENSE, quiet)
+        return True
+
+    # 1. Bitwise / logical binary ops on two Bitmasks (or Bitmask + dense bool array).
+    if op in _BM_BINOP_CODES and not node.kwargs and len(args) == 2 and node.dtype == BOOLEAN:
+        a, b = args
+        bma, bmb = _bm_extract_mask(a), _bm_extract_mask(b)
+        if bma is None and bmb is None:
+            return False
+        shape = node.shape
+        if not graph.is_known(shape):
+            return False
+        size = _elements(shape)
+        if bma is None:
+            arr = _bm_extract_array(a)
+            if arr is None or arr.dtype != BOOLEAN or arr.shape != shape:
+                return False
+            bma = Bitmask.from_dense(arr)
+        if bmb is None:
+            arr = _bm_extract_array(b)
+            if arr is None or arr.dtype != BOOLEAN or arr.shape != shape:
+                return False
+            bmb = Bitmask.from_dense(arr)
+        if bma.shape != shape or bmb.shape != shape:
+            return False
+        words = _fused.bitmask_binop(bma.words, bmb.words, _BM_BINOP_CODES[op], size)
+        _bm_settle(node, Bitmask(words, shape, size, clean=True), RepKind.BITMASK, quiet)
+        return True
+
+    # 2. Unary NOT on a Bitmask.
+    if op in _BM_NOT_OPS and not node.kwargs and len(args) == 1 and node.dtype == BOOLEAN:
+        bm = _bm_extract_mask(args[0])
+        if bm is None:
+            return False
+        words = _fused.bitmask_not(bm.words, bm.size)
+        _bm_settle(node, Bitmask(words, bm.shape, bm.size, clean=True), RepKind.BITMASK, quiet)
+        return True
+
+    # 3. Full reductions: any, all, count_nonzero, sum on a Bitmask.
+    if op in _BM_REDUCE_OPS and len(args) == 1:
+        bm = _bm_extract_mask(args[0])
+        if bm is None:
+            return False
+        if node.kwargs and not (len(node.kwargs) == 1 and "keepdims" in node.kwargs):
+            return False
+        keepdims = bool(node.kwargs.get("keepdims", False))
+        if op is np.any:
+            val: Any = np.bool_(_fused.bitmask_any(bm.words, bm.size))
+        elif op is np.all:
+            val = np.bool_(_fused.bitmask_all(bm.words, bm.size))
+        else:
+            val = node.dtype.type(_fused.bitmask_count(bm.words, bm.size))
+        if keepdims:
+            val = np.full(node.shape, val, dtype=node.dtype)
+        _bm_settle(node, val, RepKind.DENSE, quiet)
+        return True
+
+    # 4. flatnonzero and 1D nonzero on a Bitmask.
+    if node.kind == rules.NONZERO and not node.kwargs and len(args) == 1:
+        bm = _bm_extract_mask(args[0])
+        if bm is None:
+            return False
+        if op is np.flatnonzero or (node.name == "nonzero[0]" and len(bm.shape) == 1):
+            indices = _fused.bitmask_nonzero(bm.words, bm.size)
+            _bm_settle(node, indices, RepKind.DENSE, quiet)
+            return True
+        return False
+
+    # 6. `np.where(mask, a, b)` with a Bitmask condition.
+    if op is np.where and len(args) == 3 and not node.kwargs:
+        bm = _bm_extract_mask(args[0])
+        if bm is None or node.dtype not in _BM_IN_DTYPES:
+            return False
+        dt = node.dtype
+        shape = node.shape
+        if bm.shape != shape:
+            return False
+        a_arg, b_arg = args[1], args[2]
+        a_val = a_arg.value if type(a_arg) is Node else a_arg
+        b_val = b_arg.value if type(b_arg) is Node else b_arg
+        if type(a_val) is np.ndarray and a_val.ndim > 0:
+            if a_val.dtype != dt or not a_val.flags.c_contiguous or a_val.shape != shape:
+                return False
+            a_in: Any = a_val
+        else:
+            ok, a_in = _bm_scalar_for(a_val, dt)
+            if not ok:
+                return False
+        if type(b_val) is np.ndarray and b_val.ndim > 0:
+            if b_val.dtype != dt or not b_val.flags.c_contiguous or b_val.shape != shape:
+                return False
+            b_in: Any = b_val
+        else:
+            ok, b_in = _bm_scalar_for(b_val, dt)
+            if not ok:
+                return False
+        out = _fused.bitmask_where(bm.words, a_in, b_in, bm.size, dt)
+        if out is None:
+            return False
+        if len(shape) != 1:
+            out = out.reshape(shape)
+        _bm_settle(node, out, RepKind.DENSE, quiet)
+        return True
+
+    # 7. Writes: in-place mask ops (`np.logical_not(I, out=I)`, `I &= m2`) and masked assignment `x[m] = val`.
+    wmatch = _bm_match_write_op(node)
+    if wmatch is not None:
+        wkind, winfo = wmatch
+        if wkind == "inplace_not":
+            bm = _bm_extract_mask(args[0])
+            if bm is None:
+                return False
+            if _bm_reusable_mask(node):
+                words = _fused.bitmask_not(bm.words, bm.size, bm.words)
+                args[0].value = None
+                _bm_settle(node, Bitmask(words, bm.shape, bm.size), RepKind.BITMASK, quiet)
+            else:
+                words = _fused.bitmask_not(bm.words, bm.size)
+                _bm_settle(node, Bitmask(words, bm.shape, bm.size), RepKind.BITMASK, quiet)
+            return True
+        if wkind == "inplace_binop":
+            bma, bmb = _bm_extract_mask(args[0]), _bm_extract_mask(args[1])
+            if bma is None or bmb is None or bma.shape != bmb.shape:
+                return False
+            if _bm_reusable_mask(node):
+                words = _fused.bitmask_binop(bma.words, bmb.words, winfo, bma.size, bma.words)
+                args[0].value = None
+                _bm_settle(node, Bitmask(words, bma.shape, bma.size), RepKind.BITMASK, quiet)
+            else:
+                words = _fused.bitmask_binop(bma.words, bmb.words, winfo, bma.size)
+                _bm_settle(node, Bitmask(words, bma.shape, bma.size), RepKind.BITMASK, quiet)
+            return True
+        if wkind == "maskfill":
+            template, _ = winfo
+            if len(template) != 1 or not isinstance(template[0], array._Slot) or len(args) != 3:
+                return False
+            bm = _bm_extract_mask(args[2])
+            if bm is None:
+                return False
+            old_meta = args[0].value
+            if type(old_meta) is not np.ndarray or old_meta.shape != bm.shape or old_meta.dtype not in _BM_IN_DTYPES:
+                return False
+            if not old_meta.flags.c_contiguous:
+                return False
+            dt = old_meta.dtype
+            v_arg = args[1]
+            v_val = v_arg.value if type(v_arg) is Node else v_arg
+            if type(v_val) is np.ndarray and v_val.ndim > 0:
+                if v_val.dtype != dt or not v_val.flags.c_contiguous:
+                    return False
+                if v_val.base is old_meta or v_val is old_meta:
+                    return False
+                val_in: Any = v_val
+            else:
+                ok, val_in = _bm_scalar_for(v_val, dt)
+                if not ok:
+                    return False
+            # Drop `old_meta` before checking `evaluate.reusable(node)` so our local does not inflate refcount.
+            del old_meta
+            if evaluate.reusable(node):
+                target = args[0].value
+                moved = args[0]
+            else:
+                target = args[0].value.copy()
+                moved = None
+            if not _fused.bitmask_maskfill(target, bm.words, val_in, bm.size):
+                return False
+            if moved is not None:
+                moved.value = None
+            _bm_settle(node, target, RepKind.DENSE, quiet)
+            return True
+
+    return False
+
+
+class _BitmaskRangeGroup:
+    """Fused 1-pass `(x op1 c1) <and|or|xor> (x op2 c2)` emitting a `Bitmask`."""
+
+    __slots__ = ("sources", "members", "target", "kind", "names", "status", "reason", "detail",
+                 "arr_arg", "op1", "c1", "op2", "c2", "combine", "shape", "size")
+
+    def __init__(self, arr_arg: Any, op1: int, c1: Any, op2: int, c2: Any, combine: int,
+                 shape: tuple[int, ...], members: list[Node]) -> None:
+        self.sources: tuple = (arr_arg,)
+        self.members: tuple = tuple(members)
+        self.target: Node | None = None
+        self.kind = KIND_BITMASK
+        self.names = (f"bitmask_range_{_BM_CMP_LABELS[op1]}_{_BM_BINOP_LABELS[combine]}_{_BM_CMP_LABELS[op2]}",)
+        self.status = STATUS_PLANNED
+        self.reason = ""
+        self.detail = ""
+        self.arr_arg = arr_arg
+        self.op1, self.c1 = op1, c1
+        self.op2, self.c2 = op2, c2
+        self.combine = combine
+        self.shape = shape
+        self.size = _elements(shape)
+
+    def run(self, node: Node, quiet: Any = None) -> bool:
+        """Compute the fused range predicate directly into a `Bitmask`."""
+        arr = _bm_extract_array(self.arr_arg)
+        if arr is None or arr.shape != self.shape or arr.dtype not in _BM_IN_DTYPES:
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
+            return False
+        c1, c2 = self.c1, self.c2
+        if type(c1) is Node:
+            ok, c1 = _bm_scalar_for(c1.value, arr.dtype)
+            if not ok:
+                self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
+                return False
+        if type(c2) is Node:
+            ok, c2 = _bm_scalar_for(c2.value, arr.dtype)
+            if not ok:
+                self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
+                return False
+        words = _fused.bitmask_cmp_range(arr, self.op1, c1, self.op2, c2, self.combine)
+        if words is None:
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
+            return False
+        _bm_settle(node, Bitmask(words, self.shape, self.size, clean=True), RepKind.BITMASK, quiet)
+        self.status = STATUS_RAN
+        return True
+
+
+class _BitmaskCmpGroup:
+    """Single comparison or unary FP predicate emitting a `Bitmask`."""
+
+    __slots__ = ("sources", "members", "target", "kind", "names", "status", "reason", "detail",
+                 "mode", "a", "b", "code", "shape", "size")
+
+    def __init__(self, mode: str, a: Any, b: Any, code: int, shape: tuple[int, ...]) -> None:
+        self.sources: tuple = (a, b) if mode == "array" else (a,)
+        self.members: tuple = ()
+        self.target: Node | None = None
+        self.kind = KIND_BITMASK
+        if mode == "pred":
+            label = f"bitmask_{_BM_PRED_LABELS[code]}"
+        elif mode == "scalar":
+            label = f"bitmask_cmp_scalar_{_BM_CMP_LABELS[code]}"
+        else:
+            label = f"bitmask_cmp_{_BM_CMP_LABELS[code]}"
+        self.names = (label,)
+        self.status = STATUS_PLANNED
+        self.reason = ""
+        self.detail = ""
+        self.mode = mode
+        self.a = a
+        self.b = b
+        self.code = code
+        self.shape = shape
+        self.size = _elements(shape)
+
+    def run(self, node: Node, quiet: Any = None) -> bool:
+        """Compute the comparison or unary predicate directly into a `Bitmask`."""
+        arr_a = _bm_extract_array(self.a)
+        if arr_a is None or arr_a.shape != self.shape:
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
+            return False
+        if self.mode == "scalar":
+            sc = self.b
+            if type(sc) is Node:
+                ok, sc = _bm_scalar_for(sc.value, arr_a.dtype)
+                if not ok:
+                    self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
+                    return False
+            words = _fused.bitmask_cmp_scalar(arr_a, self.code, sc)
+        elif self.mode == "array":
+            arr_b = _bm_extract_array(self.b)
+            if arr_b is None or arr_b.shape != self.shape or arr_b.dtype != arr_a.dtype:
+                self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
+                return False
+            words = _fused.bitmask_cmp_array(arr_a, arr_b, self.code)
+        else:
+            words = _fused.bitmask_unary_pred(arr_a, self.code)
+        if words is None:
+            self.status, self.reason = STATUS_GIVEN_UP, REASON_LAYOUT
+            return False
+        _bm_settle(node, Bitmask(words, self.shape, self.size, clean=True), RepKind.BITMASK, quiet)
+        self.status = STATUS_RAN
+        return True
+
+
+class _BitmaskOpGroup:
+    """Single bitmask consumer executed through `_eval_compressed_node`."""
+
+    __slots__ = ("sources", "members", "target", "kind", "names", "status", "reason", "detail")
+
+    def __init__(self, node: Node) -> None:
+        self.sources: tuple = tuple(arg for arg in node.args if type(arg) is Node)
+        self.members: tuple = ()
+        self.target: Node | None = None
+        self.kind = KIND_BITMASK
+        self.names = (f"bitmask_{node.name}",)
+        self.status = STATUS_PLANNED
+        self.reason = ""
+        self.detail = ""
+
+    def run(self, node: Node, quiet: Any = None) -> bool:
+        """Run the consumer on its `Bitmask` operand(s)."""
+        ok = _eval_compressed_node(node, quiet)
+        self.status = STATUS_RAN if ok else STATUS_GIVEN_UP
+        if not ok:
+            self.reason = REASON_LAYOUT
+        return ok
+
+
+def _plan_bitmasks(todo: list[Node], planned: Plan, dry_run: bool = False,
+                   skip: set[int] | None = None) -> None:
+    """Plan 1-bit packed boolean mask producers, fused range predicates, and consumers.
+
+    Runs after `_plan_expression` so single-use `np.where(x > c, a, b)` stays
+    register-fused in a single `float64` pass (0 mask bytes written).
+
+    Args:
+        todo: Pending nodes of this computation, newest first.
+        planned: Plan being populated in place.
+        dry_run: When True, do not mutate `node.rep`.
+        skip: Node numbers already claimed by earlier async groups, or None.
+    """
+    if _fused is None or not _bitmasks_enabled:
+        return
+    if planned.inner or planned.groups or planned.direct_stores or skip:
+        claimed = planned.inner | planned.groups.keys() | planned.direct_stores.keys()
+        if skip:
+            claimed = claimed | skip
+    else:
+        claimed = set()
+    # Fast exit: skip completely on dense mask-free computations.
+    has_bool = False
+    has_range_cand = False
+    for node in todo:
+        if node.number in claimed:
+            continue
+        if node.dtype == BOOLEAN:
+            has_bool = True
+            if not has_range_cand and node.operation in _BM_BINOP_CODES and not node.kwargs and len(node.args) == 2:
+                has_range_cand = True
+                break
+            continue
+        for arg in node.args:
+            if type(arg) is Node and (arg.dtype == BOOLEAN or arg.rep == RepKind.BITMASK):
+                has_bool = True
+                break
+    if not has_bool:
+        return
+
+    # Compute uses/held BEFORE building any dict/list holding `Node` references,
+    # otherwise extra container references inflate `sys.getrefcount` inside `held_among`.
+    if has_range_cand:
+        unread: dict[int, int] = {}
+        uses = count_uses(todo, unread)
+        held = held_among(todo, uses, unread)
+    else:
+        uses = {}
+        held = set()
+
+    todo_ids = {node.number for node in todo}
+    consumers: dict[int, list[Node]] = {}
+    mask_ids: set[int] = set()
+    for node in todo:
+        if node.number in claimed:
+            continue
+        for arg in node.args:
+            if type(arg) is Node:
+                anum = arg.number
+                if anum in todo_ids:
+                    consumers.setdefault(anum, []).append(node)
+                if arg.rep == RepKind.BITMASK:
+                    mask_ids.add(anum)
+    # `todo` from `needed()` is already topological newest-first, so `reversed(todo)` visits producers first.
+    oldest_first = [node for node in reversed(todo) if node.number not in claimed]
+    sc_cache: dict[int, tuple[Any, int, Any, np.dtype] | None] = {}
+
+    # Pass 1: fused range predicates `(x op1 c1) <op> (x op2 c2)` -> Bitmask.
+    if has_range_cand:
+        for node in oldest_first:
+            nid = node.number
+            if nid in planned.inner or nid in planned.groups:
+                continue
+            comb = _BM_BINOP_CODES.get(node.operation)
+            if comb is None or node.kwargs or len(node.args) != 2 or node.dtype != BOOLEAN:
+                continue
+            size = _bm_size(node.shape)
+            if size < MIN_ELEMENTS:
+                continue
+            left, right = node.args
+            if type(left) is not Node or type(right) is not Node:
+                continue
+            if left.number == right.number or left.number in claimed or right.number in claimed:
+                continue
+            if left.number in planned.inner or right.number in planned.inner:
+                continue
+            if left.number in planned.groups or right.number in planned.groups:
+                continue
+            if left.number in held or right.number in held:
+                continue
+            if uses.get(left.number, 0) != 1 or uses.get(right.number, 0) != 1:
+                continue
+            lnum = left.number
+            if lnum in sc_cache:
+                ml = sc_cache[lnum]
+            else:
+                ml = _bm_match_scalar_cmp(left)
+                sc_cache[lnum] = ml
+            if ml is None:
+                continue
+            rnum = right.number
+            if rnum in sc_cache:
+                mr = sc_cache[rnum]
+            else:
+                mr = _bm_match_scalar_cmp(right)
+                sc_cache[rnum] = mr
+            if mr is None:
+                continue
+            arr_l, op1, c1, dt_l = ml
+            arr_r, op2, c2, dt_r = mr
+            if arr_l is not arr_r or dt_l != dt_r:
+                continue
+            # Emit Bitmask only when fed into a mask consumer.
+            node_cons = consumers.get(nid, ())
+            if not node_cons or not any(_bm_is_mask_consumer(c, nid) for c in node_cons):
+                continue
+            planned.groups[nid] = _BitmaskRangeGroup(arr_l, op1, c1, op2, c2, comb, node.shape, [left, right])
+            planned.inner.add(left.number)
+            planned.inner.add(right.number)
+            mask_ids.add(nid)
+            planned._node_reps[nid] = "bitmask"
+            if not dry_run:
+                node.rep = int(RepKind.BITMASK)
+
+    # Pass 2: single comparisons and unary FP predicates feeding a mask consumer.
+    for node in oldest_first:
+        nid = node.number
+        if nid in planned.inner or nid in planned.groups:
+            continue
+        size = _bm_size(node.shape)
+        if size < MIN_ELEMENTS:
+            continue
+        node_cons = consumers.get(nid, ())
+        if not node_cons or not any(_bm_is_mask_consumer(c, nid) for c in node_cons):
+            continue
+        if nid in sc_cache:
+            sc = sc_cache[nid]
+        else:
+            sc = _bm_match_scalar_cmp(node)
+            sc_cache[nid] = sc
+        if sc is not None:
+            arr, code, scalar, _dt = sc
+            planned.groups[nid] = _BitmaskCmpGroup("scalar", arr, scalar, code, node.shape)
+            mask_ids.add(nid)
+            planned._node_reps[nid] = "bitmask"
+            if not dry_run:
+                node.rep = int(RepKind.BITMASK)
+            continue
+        ac = _bm_match_array_cmp(node)
+        if ac is not None:
+            a, b, code, _dt = ac
+            planned.groups[nid] = _BitmaskCmpGroup("array", a, b, code, node.shape)
+            mask_ids.add(nid)
+            planned._node_reps[nid] = "bitmask"
+            if not dry_run:
+                node.rep = int(RepKind.BITMASK)
+            continue
+        up = _bm_match_unary_pred(node)
+        if up is not None:
+            arr, pred, _dt = up
+            planned.groups[nid] = _BitmaskCmpGroup("pred", arr, None, pred, node.shape)
+            mask_ids.add(nid)
+            planned._node_reps[nid] = "bitmask"
+            if not dry_run:
+                node.rep = int(RepKind.BITMASK)
+
+    # Pass 3: propagate bitmask consumers (bitwise ops, reductions, nonzero, compress, where, writes).
+    for node in oldest_first:
+        nid = node.number
+        if nid in planned.inner or nid in planned.groups:
+            continue
+        hit = next((arg.number for arg in node.args if type(arg) is Node and arg.number in mask_ids), None)
+        if hit is None:
+            continue
+        if not _bm_is_mask_consumer(node, hit):
+            continue
+        planned.groups[nid] = _BitmaskOpGroup(node)
+        wmatch = _bm_match_write_op(node)
+        produces_mask = (
+            node.operation in _BM_BINOP_CODES
+            or node.operation in _BM_NOT_OPS
+            or (wmatch is not None and wmatch[0] in ("inplace_not", "inplace_binop"))
+        )
+        if produces_mask:
+            mask_ids.add(nid)
+            planned._node_reps[nid] = "bitmask"
+            if not dry_run:
+                node.rep = int(RepKind.BITMASK)
+
+
 def _plan_nodes(todo: list[Node], dry_run: bool = False, skip: set[int] | None = None) -> Plan | None:
     """Build a fusion plan over `todo`, optionally without updating `STATS` or mutating direct-store nodes.
 
@@ -3560,7 +4391,7 @@ def _plan_nodes(todo: list[Node], dry_run: bool = False, skip: set[int] | None =
     rewritten, large, unknown = _rewrite_writes(todo, MIN_ELEMENTS, skip=effective_skip)
     if not dry_run:
         STATS.whole_writes += rewritten
-    if not large and not async_groups:
+    if not large and not async_groups and not _bitmasks_enabled:
         return Plan(has_unknown=True) if unknown else None
     planned = Plan(has_unknown=unknown)
     if async_groups:
@@ -3581,6 +4412,8 @@ def _plan_nodes(todo: list[Node], dry_run: bool = False, skip: set[int] | None =
             if not dry_run:
                 STATS.expressions += 1
             _plan_expression(expression, planned, bool(expression.shared), dry_run=dry_run)
+    if _bitmasks_enabled:
+        _plan_bitmasks(todo, planned, dry_run=dry_run, skip=effective_skip)
     return planned if planned.groups or planned.inner or planned.unfused_hints or unknown else None
 
 
@@ -5268,6 +6101,8 @@ def _on_deferred(node: Node) -> None:
     active_count = sum(1 for item in _async_inflight.values() if not item.reaped)
     if active_count >= ASYNC_MAX_INFLIGHT:
         return
+    if node.rep != RepKind.DENSE or any(type(arg) is Node and arg.rep != RepKind.DENSE for arg in node.args):
+        return
     _async_in_hook = True
     try:
         kind = node.kind
@@ -5429,7 +6264,7 @@ def reset_async_stats() -> None:
 def enable(install: bool = True, inexact: bool = False, pool: bool | None = None,
            pool_bytes: int | None = None, threads: int | None = None,
            async_dispatch: bool | None = None, async_min_elements: int | None = None,
-           memory_watermark: int | None = None) -> bool:
+           memory_watermark: int | None = None, bitmasks: bool | None = None) -> bool:
     """Have computations planned for fusion from now on, with the package's own kernels installed as well.
 
     Args:
@@ -5455,13 +6290,15 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
         memory_watermark: Override `graph.MEMORY_WATERMARK` while fusion is
             enabled (`0` disables watermark flushing). None leaves the current
             watermark unchanged.
+        bitmasks: Whether to enable 1-bit packed boolean mask intermediates
+            and SIMD kernels (issue 594). None uses `BITMASKS`.
 
     Returns:
         True when the fused kernels are built and in use. False when the
         module that calls them is not built (`python -m
         prototypes.lazy.build_fused`): nothing changes then.
     """
-    global _fused, _WAITS, _saved_watermark
+    global _fused, _WAITS, _saved_watermark, _bitmasks_enabled
     if _fused is None:
         try:
             from . import _fused as module
@@ -5490,6 +6327,18 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
     array.call_loops(array.BY_LOOP if CALL_LOOPS else None)
     array.quick_numbers(QUICK_NUMBERS, BARE_NUMBERS)
     array.bare_arrays(BARE_ARRAYS)
+    use_bitmasks = BITMASKS if bitmasks is None else bool(bitmasks)
+    has_bm = hasattr(_fused, "bitmask_pack") and hasattr(_fused, "bitmask_unpack")
+    if use_bitmasks and has_bm:
+        _bitmasks_enabled = True
+        compressed.set_kernels(_fused.bitmask_pack, _fused.bitmask_unpack)
+        array.set_bitmasks(True, _BM_WAITS, BOOLEAN, _BM_DEFER_DTYPES)
+        evaluate.compressed_eval = _eval_compressed_node
+    else:
+        _bitmasks_enabled = False
+        compressed.set_kernels(None, None)
+        array.set_bitmasks(False)
+        evaluate.compressed_eval = None
     use_pool = POOL if pool is None else pool
     cap = POOL_CAP_BYTES if pool_bytes is None else pool_bytes
     if use_pool and cap > 0:
@@ -5523,9 +6372,13 @@ def disable(keep_pool: bool = False) -> None:
             cached blocks warm for the next `enable()` (used by timing tools
             that alternate between NumPy and fused rounds of one program).
     """
-    global _installed_here, _saved_watermark, _async_min_elements
+    global _installed_here, _saved_watermark, _async_min_elements, _bitmasks_enabled
     _async_cancel_all()
     _async_min_elements = DEFAULT_ASYNC_MIN_ELEMENTS
+    _bitmasks_enabled = False
+    compressed.set_kernels(None, None)
+    array.set_bitmasks(False)
+    evaluate.compressed_eval = None
     if _saved_watermark is not None:
         graph.MEMORY_WATERMARK = _saved_watermark
         _saved_watermark = None

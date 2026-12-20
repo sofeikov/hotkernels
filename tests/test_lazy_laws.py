@@ -67,6 +67,7 @@ REPEATS = 17
 # The records by what is held of them.
 SIDED = [law.name for law in laws.LAWS if law.kind in (laws.Kind.READING, laws.Kind.MATCHING)]
 FUSION = [law.name for law in laws.LAWS if law.kind is laws.Kind.FUSION]
+COMPRESSED = [law.name for law in laws.LAWS if law.kind is laws.Kind.COMPRESSED]
 WITH_COUNTEREXAMPLE = [law.name for law in laws.LAWS if law.counterexample is not None]
 CANDIDATES = [law.name for law in laws.LAWS if law.kind is laws.Kind.CANDIDATE]
 CANDIDATES_SIDED = [name for name in CANDIDATES if laws.by_name(name).written is not None]
@@ -462,6 +463,20 @@ def test_a_fusion_law_is_numpys_and_is_applied_only_where_its_condition_holds(na
                 assert same(plain(program.run, arrays, numbers), got), (program.name, shapes, special)
                 applied = fuse.STATS.shared > 0 if name == "two-readers" else computed_by_the_layer()
                 assert applied == program.fused, (program.name, shapes, special)
+
+
+@pytest.mark.parametrize("name", COMPRESSED)
+def test_a_compressed_law_matches_numpy_bit_for_bit(name: str):
+    """Each program of a compressed law gives NumPy's exact bits across boundary lengths and special values."""
+    law = laws.by_name(name)
+    for program in law.programs:
+        for shapes in shapes_of(program):
+            for special in (False, True):
+                arrays = program_arrays(program, shapes, special)
+                numbers = list(NUMBERS[:program.numbers])
+                got = through_the_layer(program.run, arrays, numbers)
+                expected = plain(program.run, arrays, numbers)
+                assert same(expected, got), (name, program.name, shapes, special)
 
 
 @pytest.mark.parametrize("name", [law.name for law in laws.LAWS if law.kind is laws.Kind.READING])

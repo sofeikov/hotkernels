@@ -61,6 +61,8 @@ class Kind(enum.StrEnum):
     MATCHING = enum.auto()
     # A result need not be written to memory.
     FUSION = enum.auto()
+    # A compressed physical representation executes directly in place of dense bytes.
+    COMPRESSED = enum.auto()
     # An equation that would not give NumPy's bits.
     REJECTED = enum.auto()
     # A law that gives NumPy's bits and is not applied: tried, and not worth its cost on the programs measured.
@@ -68,7 +70,7 @@ class Kind(enum.StrEnum):
 
 
 # The kinds the layer applies.
-APPLIED = frozenset({Kind.READING, Kind.MATCHING, Kind.FUSION})
+APPLIED = frozenset({Kind.READING, Kind.MATCHING, Kind.FUSION, Kind.COMPRESSED})
 
 
 class Architecture(enum.StrEnum):
@@ -799,6 +801,33 @@ LAWS: tuple[Law, ...] = (
         condition="a negation flips the sign of a NaN",
         written=lambda x: (-x) ** 2, computed=lambda x: x ** 2, arrays=1,
         counterexample=((DEFAULT_NAN,),)),
+    Law(name="bitmask-bitwise", kind=Kind.COMPRESSED,
+        statement="&, |, ^, ~ on packed 1-bit masks match NumPy byte-mask logic",
+        condition="comparisons on float64/float32/int64/int32 feeding bitwise/logical ops, padding bits zeroed",
+        limits=(Limit.MIN_ELEMENTS,),
+        programs=(
+            Program("range and logic", lambda a, b: ~(((a >= -0.5) & (a < 0.5)) | (b > 0.0)), 2, 0, (), True),
+            Program("xor of comparisons", lambda a, b: (a > 0.0) ^ (b < 0.0), 2, 0, (), True),
+        )),
+    Law(name="bitmask-reduce", kind=Kind.COMPRESSED,
+        statement="any, all, count_nonzero, sum on packed 1-bit masks match NumPy",
+        condition="full reduction without axis on a bitmask with zeroed padding bits",
+        limits=(Limit.MIN_ELEMENTS,),
+        programs=(
+            Program("count of range", lambda a: np.count_nonzero((a >= -0.5) & (a < 0.5)), 1, 0, (), True),
+            Program("any all sum", lambda a, b: (np.any((a > 0.0) & (b > 0.0)),
+                                                 np.all((a > -10.0) | (b < 10.0)),
+                                                 np.sum(a > 0.0)), 2, 0, (), True),
+        )),
+    Law(name="bitmask-select", kind=Kind.COMPRESSED,
+        statement="nonzero, x[mask], where, and masked setitem read packed 1-bit masks",
+        condition="C-contiguous arrays of supported dtypes and matching shape",
+        limits=(Limit.MIN_ELEMENTS,),
+        programs=(
+            Program("flatnonzero", lambda a: np.flatnonzero((a >= -0.25) & (a < 0.25)), 1, 0, (), True),
+            Program("compress", lambda a, b: a[(b >= -0.5) & (b < 0.5)], 2, 0, (), True),
+            Program("where", lambda a, b, c: np.where((a >= -0.5) & (a < 0.5), b, c), 3, 0, (), True),
+        )),
 )
 
 
@@ -918,11 +947,11 @@ def _refuse(law: Law) -> str | None:
         return "only a candidate has operands on which its sides' flags differ"
     if law.kind is Kind.CANDIDATE:
         return _refuse_candidate(law)
-    if law.kind is Kind.FUSION:
+    if law.kind in (Kind.FUSION, Kind.COMPRESSED):
         if not law.programs or not any(program.fused for program in law.programs):
-            return "a fusion law needs a program the layer fuses"
+            return "a fusion or compressed law needs a program the layer applies"
         if law.written is not None or law.computed is not None:
-            return "a fusion law has programs, not sides"
+            return "a fusion or compressed law has programs, not sides"
     elif law.written is None or law.computed is None or not law.arrays:
         return "it needs both sides, and an array for them to read"
     if law.kind is Kind.REJECTED:

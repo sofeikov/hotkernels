@@ -42,6 +42,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <numpy/arrayobject.h>
+#include "_bitmask.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -7788,6 +7789,678 @@ fused_exec_compiled_ptr(PyObject *module, PyObject *Py_UNUSED(ignored))
                          "hotkernels_fused_exec_compiled", NULL);
 }
 
+/* ---- Python wrappers for bitpacked boolean mask kernels (issue 594) ---- */
+
+#define BM_GIL_THRESHOLD ((size_t)32768U)
+
+static int
+bm_check_words(PyObject *obj, size_t n, const uint64_t **out_ptr)
+{
+    if (!PyArray_Check(obj)) {
+        PyErr_SetString(PyExc_TypeError, "bitmask words must be an ndarray");
+        return -1;
+    }
+    PyArrayObject *arr = (PyArrayObject *)obj;
+    if (PyArray_TYPE(arr) != NPY_UINT64 || PyArray_NDIM(arr) != 1 || !PyArray_IS_C_CONTIGUOUS(arr)) {
+        PyErr_SetString(PyExc_ValueError, "bitmask words must be a 1D C-contiguous uint64 array");
+        return -1;
+    }
+    size_t expected = bm_word_count(n);
+    if ((size_t)PyArray_SIZE(arr) != expected) {
+        PyErr_Format(PyExc_ValueError, "bitmask words length %zd != expected %zu for n=%zu",
+                     PyArray_SIZE(arr), expected, n);
+        return -1;
+    }
+    *out_ptr = (const uint64_t *)PyArray_DATA(arr);
+    return 0;
+}
+
+static PyArrayObject *
+bm_alloc_words(size_t n)
+{
+    npy_intp dim = (npy_intp)bm_word_count(n);
+    return (PyArrayObject *)PyArray_SimpleNew(1, &dim, NPY_UINT64);
+}
+
+static int
+bm_dtype_code(PyArrayObject *arr)
+{
+    switch (PyArray_TYPE(arr)) {
+    case NPY_DOUBLE: return BM_DT_F64;
+    case NPY_FLOAT:  return BM_DT_F32;
+    case NPY_INT64:  return BM_DT_I64;
+    case NPY_INT32:  return BM_DT_I32;
+    default:         return -1;
+    }
+}
+
+static int
+bm_scalar_bits(PyObject *obj, int type_num, void *out)
+{
+    switch (type_num) {
+    case NPY_DOUBLE: {
+        double v = PyFloat_AsDouble(obj);
+        if (v == -1.0 && PyErr_Occurred()) return -1;
+        memcpy(out, &v, sizeof(v));
+        return 0;
+    }
+    case NPY_FLOAT: {
+        double dv = PyFloat_AsDouble(obj);
+        if (dv == -1.0 && PyErr_Occurred()) return -1;
+        float v = (float)dv;
+        memcpy(out, &v, sizeof(v));
+        return 0;
+    }
+    case NPY_INT64: {
+        long long lv = PyLong_AsLongLong(obj);
+        if (lv == -1 && PyErr_Occurred()) return -1;
+        int64_t v = (int64_t)lv;
+        memcpy(out, &v, sizeof(v));
+        return 0;
+    }
+    case NPY_INT32: {
+        long lv = PyLong_AsLong(obj);
+        if (lv == -1 && PyErr_Occurred()) return -1;
+        int32_t v = (int32_t)lv;
+        memcpy(out, &v, sizeof(v));
+        return 0;
+    }
+    default:
+        PyErr_SetString(PyExc_TypeError, "unsupported scalar dtype for bitmask kernel");
+        return -1;
+    }
+}
+
+static PyObject *
+py_bitmask_pack(PyObject *module, PyObject *arg)
+{
+    (void)module;
+    if (!PyArray_Check(arg)) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_pack expects a bool ndarray");
+        return NULL;
+    }
+    PyArrayObject *arr = (PyArrayObject *)arg;
+    if (PyArray_TYPE(arr) != NPY_BOOL || !PyArray_IS_C_CONTIGUOUS(arr)) {
+        PyErr_SetString(PyExc_ValueError, "bitmask_pack expects a C-contiguous bool ndarray");
+        return NULL;
+    }
+    size_t n = (size_t)PyArray_SIZE(arr);
+    PyArrayObject *out = bm_alloc_words(n);
+    if (out == NULL) return NULL;
+    const uint8_t *src = (const uint8_t *)PyArray_DATA(arr);
+    uint64_t *dst = (uint64_t *)PyArray_DATA(out);
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        bm_pack(src, dst, n);
+        Py_END_ALLOW_THREADS
+    } else {
+        bm_pack(src, dst, n);
+    }
+    return (PyObject *)out;
+}
+
+static PyObject *
+py_bitmask_unpack(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_unpack(words, n)");
+        return NULL;
+    }
+    Py_ssize_t sn = PyLong_AsSsize_t(args[1]);
+    if (sn < 0) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "n must be >= 0");
+        return NULL;
+    }
+    size_t n = (size_t)sn;
+    const uint64_t *src = NULL;
+    if (bm_check_words(args[0], n, &src) < 0) return NULL;
+    npy_intp dim = sn;
+    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(1, &dim, NPY_BOOL);
+    if (out == NULL) return NULL;
+    uint8_t *dst = (uint8_t *)PyArray_DATA(out);
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        bm_unpack(src, dst, n);
+        Py_END_ALLOW_THREADS
+    } else {
+        bm_unpack(src, dst, n);
+    }
+    return (PyObject *)out;
+}
+
+static PyObject *
+py_bitmask_cmp_scalar(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_cmp_scalar(arr, op, scalar)");
+        return NULL;
+    }
+    if (!PyArray_Check(args[0])) {
+        PyErr_SetString(PyExc_TypeError, "arr must be an ndarray");
+        return NULL;
+    }
+    PyArrayObject *arr = (PyArrayObject *)args[0];
+    int dt = bm_dtype_code(arr);
+    if (dt < 0 || !PyArray_IS_C_CONTIGUOUS(arr)) {
+        Py_RETURN_NONE;
+    }
+    long op = PyLong_AsLong(args[1]);
+    if (op < 0 || op > 5) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "invalid comparison op");
+        return NULL;
+    }
+    uint8_t sbuf[8];
+    if (bm_scalar_bits(args[2], PyArray_TYPE(arr), sbuf) < 0) return NULL;
+    size_t n = (size_t)PyArray_SIZE(arr);
+    PyArrayObject *out = bm_alloc_words(n);
+    if (out == NULL) return NULL;
+    const void *src = PyArray_DATA(arr);
+    uint64_t *dst = (uint64_t *)PyArray_DATA(out);
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        if (dt == BM_DT_F64) { double c; memcpy(&c, sbuf, 8); bm_cmp_scalar_f64((const double *)src, dst, n, (int)op, c); }
+        else if (dt == BM_DT_F32) { float c; memcpy(&c, sbuf, 4); bm_cmp_scalar_f32((const float *)src, dst, n, (int)op, c); }
+        else if (dt == BM_DT_I64) { int64_t c; memcpy(&c, sbuf, 8); bm_cmp_scalar_i64((const int64_t *)src, dst, n, (int)op, c); }
+        else { int32_t c; memcpy(&c, sbuf, 4); bm_cmp_scalar_i32((const int32_t *)src, dst, n, (int)op, c); }
+        Py_END_ALLOW_THREADS
+    } else {
+        if (dt == BM_DT_F64) { double c; memcpy(&c, sbuf, 8); bm_cmp_scalar_f64((const double *)src, dst, n, (int)op, c); }
+        else if (dt == BM_DT_F32) { float c; memcpy(&c, sbuf, 4); bm_cmp_scalar_f32((const float *)src, dst, n, (int)op, c); }
+        else if (dt == BM_DT_I64) { int64_t c; memcpy(&c, sbuf, 8); bm_cmp_scalar_i64((const int64_t *)src, dst, n, (int)op, c); }
+        else { int32_t c; memcpy(&c, sbuf, 4); bm_cmp_scalar_i32((const int32_t *)src, dst, n, (int)op, c); }
+    }
+    return (PyObject *)out;
+}
+
+static PyObject *
+py_bitmask_cmp_array(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_cmp_array(a, b, op)");
+        return NULL;
+    }
+    if (!PyArray_Check(args[0]) || !PyArray_Check(args[1])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *a = (PyArrayObject *)args[0];
+    PyArrayObject *b = (PyArrayObject *)args[1];
+    int dt = bm_dtype_code(a);
+    if (dt < 0 || PyArray_TYPE(a) != PyArray_TYPE(b) || !PyArray_IS_C_CONTIGUOUS(a)
+        || !PyArray_IS_C_CONTIGUOUS(b) || PyArray_SIZE(a) != PyArray_SIZE(b)) {
+        Py_RETURN_NONE;
+    }
+    long op = PyLong_AsLong(args[2]);
+    if (op < 0 || op > 5) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "invalid comparison op");
+        return NULL;
+    }
+    size_t n = (size_t)PyArray_SIZE(a);
+    PyArrayObject *out = bm_alloc_words(n);
+    if (out == NULL) return NULL;
+    const void *pa = PyArray_DATA(a);
+    const void *pb = PyArray_DATA(b);
+    uint64_t *dst = (uint64_t *)PyArray_DATA(out);
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        if (dt == BM_DT_F64) bm_cmp_array_f64((const double *)pa, (const double *)pb, dst, n, (int)op);
+        else if (dt == BM_DT_F32) bm_cmp_array_f32((const float *)pa, (const float *)pb, dst, n, (int)op);
+        else if (dt == BM_DT_I64) bm_cmp_array_i64((const int64_t *)pa, (const int64_t *)pb, dst, n, (int)op);
+        else bm_cmp_array_i32((const int32_t *)pa, (const int32_t *)pb, dst, n, (int)op);
+        Py_END_ALLOW_THREADS
+    } else {
+        if (dt == BM_DT_F64) bm_cmp_array_f64((const double *)pa, (const double *)pb, dst, n, (int)op);
+        else if (dt == BM_DT_F32) bm_cmp_array_f32((const float *)pa, (const float *)pb, dst, n, (int)op);
+        else if (dt == BM_DT_I64) bm_cmp_array_i64((const int64_t *)pa, (const int64_t *)pb, dst, n, (int)op);
+        else bm_cmp_array_i32((const int32_t *)pa, (const int32_t *)pb, dst, n, (int)op);
+    }
+    return (PyObject *)out;
+}
+
+static PyObject *
+py_bitmask_cmp_range(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs != 6) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_cmp_range(arr, op1, c1, op2, c2, combine)");
+        return NULL;
+    }
+    if (!PyArray_Check(args[0])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *arr = (PyArrayObject *)args[0];
+    int dt = bm_dtype_code(arr);
+    if (dt < 0 || !PyArray_IS_C_CONTIGUOUS(arr)) {
+        Py_RETURN_NONE;
+    }
+    long op1 = PyLong_AsLong(args[1]);
+    long op2 = PyLong_AsLong(args[3]);
+    long comb = PyLong_AsLong(args[5]);
+    if (op1 < 0 || op1 > 5 || op2 < 0 || op2 > 5 || comb < 0 || comb > 2) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "invalid range comparison code");
+        return NULL;
+    }
+    uint8_t s1[8], s2[8];
+    if (bm_scalar_bits(args[2], PyArray_TYPE(arr), s1) < 0) return NULL;
+    if (bm_scalar_bits(args[4], PyArray_TYPE(arr), s2) < 0) return NULL;
+    size_t n = (size_t)PyArray_SIZE(arr);
+    PyArrayObject *out = bm_alloc_words(n);
+    if (out == NULL) return NULL;
+    const void *src = PyArray_DATA(arr);
+    uint64_t *dst = (uint64_t *)PyArray_DATA(out);
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        if (dt == BM_DT_F64) { double c1, c2; memcpy(&c1, s1, 8); memcpy(&c2, s2, 8); bm_cmp_range_f64((const double *)src, dst, n, (int)op1, c1, (int)op2, c2, (int)comb); }
+        else if (dt == BM_DT_F32) { float c1, c2; memcpy(&c1, s1, 4); memcpy(&c2, s2, 4); bm_cmp_range_f32((const float *)src, dst, n, (int)op1, c1, (int)op2, c2, (int)comb); }
+        else if (dt == BM_DT_I64) { int64_t c1, c2; memcpy(&c1, s1, 8); memcpy(&c2, s2, 8); bm_cmp_range_i64((const int64_t *)src, dst, n, (int)op1, c1, (int)op2, c2, (int)comb); }
+        else { int32_t c1, c2; memcpy(&c1, s1, 4); memcpy(&c2, s2, 4); bm_cmp_range_i32((const int32_t *)src, dst, n, (int)op1, c1, (int)op2, c2, (int)comb); }
+        Py_END_ALLOW_THREADS
+    } else {
+        if (dt == BM_DT_F64) { double c1, c2; memcpy(&c1, s1, 8); memcpy(&c2, s2, 8); bm_cmp_range_f64((const double *)src, dst, n, (int)op1, c1, (int)op2, c2, (int)comb); }
+        else if (dt == BM_DT_F32) { float c1, c2; memcpy(&c1, s1, 4); memcpy(&c2, s2, 4); bm_cmp_range_f32((const float *)src, dst, n, (int)op1, c1, (int)op2, c2, (int)comb); }
+        else if (dt == BM_DT_I64) { int64_t c1, c2; memcpy(&c1, s1, 8); memcpy(&c2, s2, 8); bm_cmp_range_i64((const int64_t *)src, dst, n, (int)op1, c1, (int)op2, c2, (int)comb); }
+        else { int32_t c1, c2; memcpy(&c1, s1, 4); memcpy(&c2, s2, 4); bm_cmp_range_i32((const int32_t *)src, dst, n, (int)op1, c1, (int)op2, c2, (int)comb); }
+    }
+    return (PyObject *)out;
+}
+
+static PyObject *
+py_bitmask_unary_pred(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_unary_pred(arr, pred)");
+        return NULL;
+    }
+    if (!PyArray_Check(args[0])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *arr = (PyArrayObject *)args[0];
+    int tnum = PyArray_TYPE(arr);
+    if ((tnum != NPY_DOUBLE && tnum != NPY_FLOAT) || !PyArray_IS_C_CONTIGUOUS(arr)) {
+        Py_RETURN_NONE;
+    }
+    long pred = PyLong_AsLong(args[1]);
+    if (pred < 0 || pred > 2) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "invalid predicate code");
+        return NULL;
+    }
+    size_t n = (size_t)PyArray_SIZE(arr);
+    PyArrayObject *out = bm_alloc_words(n);
+    if (out == NULL) return NULL;
+    const void *src = PyArray_DATA(arr);
+    uint64_t *dst = (uint64_t *)PyArray_DATA(out);
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        if (tnum == NPY_DOUBLE) bm_unary_pred_f64((const double *)src, dst, n, (int)pred);
+        else bm_unary_pred_f32((const float *)src, dst, n, (int)pred);
+        Py_END_ALLOW_THREADS
+    } else {
+        if (tnum == NPY_DOUBLE) bm_unary_pred_f64((const double *)src, dst, n, (int)pred);
+        else bm_unary_pred_f32((const float *)src, dst, n, (int)pred);
+    }
+    return (PyObject *)out;
+}
+
+static PyObject *
+py_bitmask_binop(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs < 4 || nargs > 5) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_binop(w1, w2, op, n[, out])");
+        return NULL;
+    }
+    Py_ssize_t sn = PyLong_AsSsize_t(args[3]);
+    if (sn < 0) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "n must be >= 0");
+        return NULL;
+    }
+    size_t n = (size_t)sn;
+    const uint64_t *a = NULL, *b = NULL;
+    if (bm_check_words(args[0], n, &a) < 0 || bm_check_words(args[1], n, &b) < 0) return NULL;
+    long op = PyLong_AsLong(args[2]);
+    if (op < 0 || op > 2) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "invalid binop code");
+        return NULL;
+    }
+    PyArrayObject *out = NULL;
+    if (nargs == 5 && args[4] != Py_None) {
+        const uint64_t *chk = NULL;
+        if (bm_check_words(args[4], n, &chk) < 0) return NULL;
+        out = (PyArrayObject *)Py_NewRef(args[4]);
+    } else {
+        out = bm_alloc_words(n);
+        if (out == NULL) return NULL;
+    }
+    uint64_t *dst = (uint64_t *)PyArray_DATA(out);
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        bm_binop(a, b, dst, n, (int)op);
+        Py_END_ALLOW_THREADS
+    } else {
+        bm_binop(a, b, dst, n, (int)op);
+    }
+    return (PyObject *)out;
+}
+
+static PyObject *
+py_bitmask_not(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs < 2 || nargs > 3) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_not(w, n[, out])");
+        return NULL;
+    }
+    Py_ssize_t sn = PyLong_AsSsize_t(args[1]);
+    if (sn < 0) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, "n must be >= 0");
+        return NULL;
+    }
+    size_t n = (size_t)sn;
+    const uint64_t *src = NULL;
+    if (bm_check_words(args[0], n, &src) < 0) return NULL;
+    PyArrayObject *out = NULL;
+    if (nargs == 3 && args[2] != Py_None) {
+        const uint64_t *chk = NULL;
+        if (bm_check_words(args[2], n, &chk) < 0) return NULL;
+        out = (PyArrayObject *)Py_NewRef(args[2]);
+    } else {
+        out = bm_alloc_words(n);
+        if (out == NULL) return NULL;
+    }
+    uint64_t *dst = (uint64_t *)PyArray_DATA(out);
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        bm_not(src, dst, n);
+        Py_END_ALLOW_THREADS
+    } else {
+        bm_not(src, dst, n);
+    }
+    return (PyObject *)out;
+}
+
+static PyObject *
+py_bitmask_any(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_any(words, n)");
+        return NULL;
+    }
+    Py_ssize_t sn = PyLong_AsSsize_t(args[1]);
+    if (sn < 0) return NULL;
+    size_t n = (size_t)sn;
+    const uint64_t *src = NULL;
+    if (bm_check_words(args[0], n, &src) < 0) return NULL;
+    int res;
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        res = bm_any(src, n);
+        Py_END_ALLOW_THREADS
+    } else {
+        res = bm_any(src, n);
+    }
+    return PyBool_FromLong(res);
+}
+
+static PyObject *
+py_bitmask_all(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_all(words, n)");
+        return NULL;
+    }
+    Py_ssize_t sn = PyLong_AsSsize_t(args[1]);
+    if (sn < 0) return NULL;
+    size_t n = (size_t)sn;
+    const uint64_t *src = NULL;
+    if (bm_check_words(args[0], n, &src) < 0) return NULL;
+    int res;
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        res = bm_all(src, n);
+        Py_END_ALLOW_THREADS
+    } else {
+        res = bm_all(src, n);
+    }
+    return PyBool_FromLong(res);
+}
+
+static PyObject *
+py_bitmask_count(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_count(words, n)");
+        return NULL;
+    }
+    Py_ssize_t sn = PyLong_AsSsize_t(args[1]);
+    if (sn < 0) return NULL;
+    size_t n = (size_t)sn;
+    const uint64_t *src = NULL;
+    if (bm_check_words(args[0], n, &src) < 0) return NULL;
+    size_t res;
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        res = bm_count(src, n);
+        Py_END_ALLOW_THREADS
+    } else {
+        res = bm_count(src, n);
+    }
+    return PyLong_FromSize_t(res);
+}
+
+static PyObject *
+py_bitmask_nonzero(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_nonzero(words, n)");
+        return NULL;
+    }
+    Py_ssize_t sn = PyLong_AsSsize_t(args[1]);
+    if (sn < 0) return NULL;
+    size_t n = (size_t)sn;
+    const uint64_t *src = NULL;
+    if (bm_check_words(args[0], n, &src) < 0) return NULL;
+    size_t cnt;
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        cnt = bm_count(src, n);
+        Py_END_ALLOW_THREADS
+    } else {
+        cnt = bm_count(src, n);
+    }
+    npy_intp dim = (npy_intp)cnt;
+    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(1, &dim, NPY_INT64);
+    if (out == NULL) return NULL;
+    if (cnt > 0) {
+        int64_t *dst = (int64_t *)PyArray_DATA(out);
+        if (n >= BM_GIL_THRESHOLD) {
+            Py_BEGIN_ALLOW_THREADS
+            bm_nonzero(src, dst, n, cnt);
+            Py_END_ALLOW_THREADS
+        } else {
+            bm_nonzero(src, dst, n, cnt);
+        }
+    }
+    return (PyObject *)out;
+}
+
+static PyObject *
+py_bitmask_compress(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_compress(data, words, n)");
+        return NULL;
+    }
+    if (!PyArray_Check(args[0])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *data = (PyArrayObject *)args[0];
+    Py_ssize_t sn = PyLong_AsSsize_t(args[2]);
+    if (sn < 0) return NULL;
+    size_t n = (size_t)sn;
+    if (!PyArray_IS_C_CONTIGUOUS(data) || (size_t)PyArray_SIZE(data) != n) {
+        Py_RETURN_NONE;
+    }
+    size_t itemsize = (size_t)PyArray_ITEMSIZE(data);
+    int tnum = PyArray_TYPE(data);
+    if (tnum != NPY_DOUBLE && tnum != NPY_FLOAT && tnum != NPY_INT64 && tnum != NPY_INT32
+        && tnum != NPY_CDOUBLE && tnum != NPY_UINT8 && tnum != NPY_BOOL) {
+        Py_RETURN_NONE;
+    }
+    const uint64_t *mask = NULL;
+    if (bm_check_words(args[1], n, &mask) < 0) return NULL;
+    size_t cnt;
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        cnt = bm_count(mask, n);
+        Py_END_ALLOW_THREADS
+    } else {
+        cnt = bm_count(mask, n);
+    }
+    npy_intp dim = (npy_intp)cnt;
+    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(1, &dim, tnum);
+    if (out == NULL) return NULL;
+    if (cnt > 0) {
+        const void *src = PyArray_DATA(data);
+        void *dst = PyArray_DATA(out);
+        if (n >= BM_GIL_THRESHOLD) {
+            Py_BEGIN_ALLOW_THREADS
+            bm_compress(src, mask, dst, n, itemsize);
+            Py_END_ALLOW_THREADS
+        } else {
+            bm_compress(src, mask, dst, n, itemsize);
+        }
+    }
+    return (PyObject *)out;
+}
+
+static PyObject *
+py_bitmask_where(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs != 5) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_where(words, a, b, n, dtype)");
+        return NULL;
+    }
+    Py_ssize_t sn = PyLong_AsSsize_t(args[3]);
+    if (sn < 0) return NULL;
+    size_t n = (size_t)sn;
+    const uint64_t *mask = NULL;
+    if (bm_check_words(args[0], n, &mask) < 0) return NULL;
+    PyArray_Descr *descr = NULL;
+    if (!PyArray_DescrConverter(args[4], &descr)) return NULL;
+    int tnum = descr->type_num;
+    size_t itemsize = (size_t)PyDataType_ELSIZE(descr);
+    Py_DECREF(descr);
+    if (tnum != NPY_DOUBLE && tnum != NPY_FLOAT && tnum != NPY_INT64 && tnum != NPY_INT32) {
+        Py_RETURN_NONE;
+    }
+    uint8_t abuf[8] = {0}, bbuf[8] = {0};
+    const void *ap = NULL, *bp = NULL;
+    int a_sc = 0, b_sc = 0;
+    if (PyArray_Check(args[1]) && PyArray_NDIM((PyArrayObject *)args[1]) > 0) {
+        PyArrayObject *aa = (PyArrayObject *)args[1];
+        if (PyArray_TYPE(aa) != tnum || !PyArray_IS_C_CONTIGUOUS(aa) || (size_t)PyArray_SIZE(aa) != n) {
+            Py_RETURN_NONE;
+        }
+        ap = PyArray_DATA(aa);
+    } else {
+        if (bm_scalar_bits(args[1], tnum, abuf) < 0) return NULL;
+        ap = abuf;
+        a_sc = 1;
+    }
+    if (PyArray_Check(args[2]) && PyArray_NDIM((PyArrayObject *)args[2]) > 0) {
+        PyArrayObject *bb = (PyArrayObject *)args[2];
+        if (PyArray_TYPE(bb) != tnum || !PyArray_IS_C_CONTIGUOUS(bb) || (size_t)PyArray_SIZE(bb) != n) {
+            Py_RETURN_NONE;
+        }
+        bp = PyArray_DATA(bb);
+    } else {
+        if (bm_scalar_bits(args[2], tnum, bbuf) < 0) return NULL;
+        bp = bbuf;
+        b_sc = 1;
+    }
+    npy_intp dim = sn;
+    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(1, &dim, tnum);
+    if (out == NULL) return NULL;
+    void *dst = PyArray_DATA(out);
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        bm_where(mask, ap, a_sc, bp, b_sc, dst, n, itemsize);
+        Py_END_ALLOW_THREADS
+    } else {
+        bm_where(mask, ap, a_sc, bp, b_sc, dst, n, itemsize);
+    }
+    return (PyObject *)out;
+}
+
+static PyObject *
+py_bitmask_maskfill(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    (void)module;
+    if (nargs != 4) {
+        PyErr_SetString(PyExc_TypeError, "bitmask_maskfill(target, words, val, n)");
+        return NULL;
+    }
+    if (!PyArray_Check(args[0])) {
+        Py_RETURN_FALSE;
+    }
+    PyArrayObject *target = (PyArrayObject *)args[0];
+    Py_ssize_t sn = PyLong_AsSsize_t(args[3]);
+    if (sn < 0) return NULL;
+    size_t n = (size_t)sn;
+    int tnum = PyArray_TYPE(target);
+    if ((tnum != NPY_DOUBLE && tnum != NPY_FLOAT && tnum != NPY_INT64 && tnum != NPY_INT32)
+        || !PyArray_IS_C_CONTIGUOUS(target) || !PyArray_ISWRITEABLE(target)
+        || (size_t)PyArray_SIZE(target) != n) {
+        Py_RETURN_FALSE;
+    }
+    const uint64_t *mask = NULL;
+    if (bm_check_words(args[1], n, &mask) < 0) return NULL;
+    size_t itemsize = (size_t)PyArray_ITEMSIZE(target);
+    uint8_t vbuf[8] = {0};
+    const void *vp = NULL;
+    int mode = BM_VAL_SCALAR;
+    if (PyArray_Check(args[2]) && PyArray_NDIM((PyArrayObject *)args[2]) > 0) {
+        PyArrayObject *va = (PyArrayObject *)args[2];
+        if (PyArray_TYPE(va) != tnum || !PyArray_IS_C_CONTIGUOUS(va) || PyArray_DATA(va) == PyArray_DATA(target)) {
+            Py_RETURN_FALSE;
+        }
+        size_t vsz = (size_t)PyArray_SIZE(va);
+        if (vsz == n) {
+            mode = BM_VAL_FULL;
+        } else {
+            size_t cnt = bm_count(mask, n);
+            if (vsz == cnt) {
+                mode = BM_VAL_COMPRESSED;
+            } else {
+                Py_RETURN_FALSE;
+            }
+        }
+        vp = PyArray_DATA(va);
+    } else {
+        if (bm_scalar_bits(args[2], tnum, vbuf) < 0) return NULL;
+        vp = vbuf;
+        mode = BM_VAL_SCALAR;
+    }
+    void *dst = PyArray_DATA(target);
+    if (n >= BM_GIL_THRESHOLD) {
+        Py_BEGIN_ALLOW_THREADS
+        bm_maskfill(dst, mask, vp, mode, n, itemsize);
+        Py_END_ALLOW_THREADS
+    } else {
+        bm_maskfill(dst, mask, vp, mode, n, itemsize);
+    }
+    Py_RETURN_TRUE;
+}
+
 static PyMethodDef methods[] = {
     {"stacked_row_sums", (PyCFunction)(void (*)(void))fused_stacked_row_sums, METH_FASTCALL,
      "stacked_row_sums(out, columns, other, first, count, addends) -> the exceptions raised, or DECLINED"},
@@ -7851,6 +8524,35 @@ static PyMethodDef methods[] = {
      "async_queue_depth() -> number of queued plus running async jobs"},
     {"async_set_writeable", (PyCFunction)(void (*)(void))fused_async_set_writeable, METH_FASTCALL,
      "async_set_writeable(arr, writeable) -> previous writeable state"},
+    {"bitmask_pack", py_bitmask_pack, METH_O, "bitmask_pack(bool_arr) -> 1D uint64 packed words"},
+    {"bitmask_unpack", (PyCFunction)(void (*)(void))py_bitmask_unpack, METH_FASTCALL,
+     "bitmask_unpack(words, n) -> 1D bool array"},
+    {"bitmask_cmp_scalar", (PyCFunction)(void (*)(void))py_bitmask_cmp_scalar, METH_FASTCALL,
+     "bitmask_cmp_scalar(arr, op, scalar) -> 1D uint64 packed words or None"},
+    {"bitmask_cmp_array", (PyCFunction)(void (*)(void))py_bitmask_cmp_array, METH_FASTCALL,
+     "bitmask_cmp_array(a, b, op) -> 1D uint64 packed words or None"},
+    {"bitmask_cmp_range", (PyCFunction)(void (*)(void))py_bitmask_cmp_range, METH_FASTCALL,
+     "bitmask_cmp_range(arr, op1, c1, op2, c2, combine) -> 1D uint64 packed words or None"},
+    {"bitmask_unary_pred", (PyCFunction)(void (*)(void))py_bitmask_unary_pred, METH_FASTCALL,
+     "bitmask_unary_pred(arr, pred) -> 1D uint64 packed words or None"},
+    {"bitmask_binop", (PyCFunction)(void (*)(void))py_bitmask_binop, METH_FASTCALL,
+     "bitmask_binop(w1, w2, op, n[, out]) -> 1D uint64 packed words"},
+    {"bitmask_not", (PyCFunction)(void (*)(void))py_bitmask_not, METH_FASTCALL,
+     "bitmask_not(w, n[, out]) -> 1D uint64 packed words"},
+    {"bitmask_any", (PyCFunction)(void (*)(void))py_bitmask_any, METH_FASTCALL,
+     "bitmask_any(words, n) -> bool"},
+    {"bitmask_all", (PyCFunction)(void (*)(void))py_bitmask_all, METH_FASTCALL,
+     "bitmask_all(words, n) -> bool"},
+    {"bitmask_count", (PyCFunction)(void (*)(void))py_bitmask_count, METH_FASTCALL,
+     "bitmask_count(words, n) -> int"},
+    {"bitmask_nonzero", (PyCFunction)(void (*)(void))py_bitmask_nonzero, METH_FASTCALL,
+     "bitmask_nonzero(words, n) -> 1D int64 array"},
+    {"bitmask_compress", (PyCFunction)(void (*)(void))py_bitmask_compress, METH_FASTCALL,
+     "bitmask_compress(data, words, n) -> 1D array or None"},
+    {"bitmask_where", (PyCFunction)(void (*)(void))py_bitmask_where, METH_FASTCALL,
+     "bitmask_where(words, a, b, n, dtype) -> 1D array or None"},
+    {"bitmask_maskfill", (PyCFunction)(void (*)(void))py_bitmask_maskfill, METH_FASTCALL,
+     "bitmask_maskfill(target, words, val, n) -> bool"},
     {NULL, NULL, 0, NULL},
 };
 
