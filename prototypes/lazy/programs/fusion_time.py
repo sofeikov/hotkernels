@@ -544,7 +544,8 @@ def write_history(directory: Path, meta: dict, programs: list[corpus.Program], r
     import hotkernels
     full = H.run_meta(meta, [size], source, started, hotkernels.__version__)
     full.update(load_average_end=T.load_average(), libraries=_library_versions(programs), runs=runs,
-                core=array.core_in_use(), fused_kernels=len({kernel.name for kernel in fuse.LIBRARY.values()}),
+                core=array.core_in_use(),
+                fused_kernels=len({kernel.name for kernel in (*fuse.LIBRARY.values(), *fuse.LIBRARY_F32.values())}),
                 replay=use_replay)
     path = H.run_path(directory, H.slug(meta["cpu"]) or UNKNOWN_MACHINE, started, full["commit"], H.FUSION_DIR)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -585,7 +586,7 @@ def render(rows: list[Row], size: str, runs: int, alternate: bool,
         size=size, runs=runs, alternate=alternate, ns_per_ms=NS_PER_MS, bytes_per_mb=BYTES_PER_MB, core=array.core_in_use(),
         replay=use_replay, numpy=NUMPY, installed=INSTALLED, lazy=LAZY, fused=FUSED,
         calls=sorted(calls.items(), key=lambda item: item[1], reverse=True),
-        kernels=len({kernel.name for kernel in fuse.LIBRARY.values()})).strip("\n")
+        kernels=len({kernel.name for kernel in (*fuse.LIBRARY.values(), *fuse.LIBRARY_F32.values())})).strip("\n")
 
 
 def _measure_all(chosen: list[corpus.Program], size: str, runs: int, enabled: Callable[[], Any], plain: bool,

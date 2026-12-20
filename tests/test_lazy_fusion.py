@@ -812,18 +812,20 @@ def test_a_flag_raised_between_rows_drops_the_result_and_numpy_computes_it():
 
 
 def test_other_element_types_are_not_fused():
-    """Only float64 is fused: float32 arrays and integers are computed by NumPy's calls, with NumPy's types."""
+    """Float64 and float32 fuse independently; integers and mixed float64/float32 stay with NumPy's calls."""
     a, b = arrays(2, (500,))
     single, whole = a.astype(numpy.float32), numpy.arange(500)
+    got_f32 = (lazy.asarray(single) + 0.5 * lazy.asarray(single)).gather()
+    assert same(single + 0.5 * single, got_f32)
+    assert calls() == 1
     cases = [
-        (single + 0.5 * single, lazy.asarray(single) + 0.5 * lazy.asarray(single)),
         (a + 2 * whole, lazy.asarray(a) + 2 * lazy.asarray(whole)),
         (a + numpy.float32(0.5) * b, lazy.asarray(a) + numpy.float32(0.5) * lazy.asarray(b)),
         (whole + 3 * whole, lazy.asarray(whole) + 3 * lazy.asarray(whole)),
     ]
     for expected, got in cases:
         assert same(expected, got.gather())
-    assert calls() == 0
+    assert calls() == 1
 
 
 # Whole numbers and booleans as NumPy has them, of every integer type: small ones, the ends of each type, and
@@ -1540,8 +1542,8 @@ def test_a_kernel_written_from_its_shape_is_called_for_it_and_gives_numpys_bits(
             expected = spec.oracle(*operands, *numbers)
             got = gathered(lambda: spec.oracle(*(lazy.asarray(operand) for operand in operands), *numbers))
         assert same(expected, got), length
-    # One operation by itself is no expression: it is NumPy's call. Anything larger is this kernel's, once a length.
-    assert fuse.STATS.calls == ({} if shape.count("(") == 1 else {name: 3})
+    # One operation by itself is no expression except `frac` (`x % 1.0`). Anything larger is this kernel's, once a length.
+    assert fuse.STATS.calls == ({name: 3} if shape == "frac(V0)" or shape.count("(") > 1 else {})
 
 
 def test_the_kernels_in_the_repository_are_what_the_tool_writes(tmp_path: Any, monkeypatch: pytest.MonkeyPatch):

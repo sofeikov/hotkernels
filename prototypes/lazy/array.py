@@ -3614,7 +3614,7 @@ def use_core(core: Any) -> None:
     _core = core
 
 
-def at_once_below(limit: int, fusible: frozenset | None = None, dtype: np.dtype | None = None,
+def at_once_below(limit: int, fusible: frozenset | None = None, dtype: np.dtype | frozenset[np.dtype] | None = None,
                   masks: frozenset = frozenset()) -> int:
     """Have small calls made as the program writes them, instead of written as nodes; or stop doing so.
 
@@ -3634,19 +3634,19 @@ def at_once_below(limit: int, fusible: frozenset | None = None, dtype: np.dtype 
 
     With `fusible` given, a call of any size is made at once as well when
     no kernel could make it: its callable is not one of `fusible`, or its
-    result is not of `dtype`. A comparison, a selection by a mask, a matrix
-    product, `np.exp`, anything complex or float32. Nothing written on top
+    result is not of `dtype` (one dtype or a frozenset of dtypes). A comparison,
+    a selection by a mask, a matrix product, `np.exp`, anything complex. Nothing written on top
     of such a call could be computed together with it, so its node would
     cost its writing, its planning and its turn in the computing loop, and
     buy nothing. A call a kernel can make still waits, whatever its size.
-    So does a comparison of `masks` of an array of `dtype` with a number,
+    So does a comparison of `masks` of a `float64` array with a number,
     in that order, whose result is a mask: a kernel selects by it, so the
     `np.where` written on top of it can be computed with it.
 
     Args:
         limit: A count of elements, or 0 for no call made at once.
         fusible: The callables a fused kernel can make, as a node has them; None for no such rule.
-        dtype: The element type the kernels make them on.
+        dtype: The element type, or frozenset of element types, the kernels make them on.
         masks: The comparisons a fused kernel selects by, which wait as the callables of `fusible` do.
 
     Returns:

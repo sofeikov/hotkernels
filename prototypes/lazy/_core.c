@@ -38,6 +38,7 @@
 #endif
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <math.h>
 #include <stddef.h>
 #include <structmember.h> /* `PyMemberDef`, which Python.h itself brings only from 3.12 on. */
 #if (defined(__APPLE__) && defined(__aarch64__)) || (defined(__linux__) && defined(__x86_64__))
@@ -198,7 +199,7 @@ static long long lent = 0;
  * both. A call of any size that is not one of these on that type is made at once when its operands have their
  * values: nothing above it could be computed together with it, so its node would only cost. NULL for none given,
  * where only small calls and views are made at once. */
-static PyObject *fusible_calls = NULL, *fusible_dtype = NULL;
+static PyObject *fusible_calls = NULL, *fusible_dtype = NULL, *fusible_dtype_f32 = NULL;
 /* How many times `fusible_calls` was set: what a stand-in's function was found to be in it holds for one count. */
 static long fusible_generation = 0;
 /* Those of `fusible_calls` whose result is a mask and not of `fusible_dtype`: the comparisons a kernel selects by
@@ -1471,6 +1472,20 @@ whole_kind(PyObject *dtype)
     return PyTypeNum_ISINTEGER(number) || PyTypeNum_ISBOOL(number);
 }
 
+static int
+whole_kind_for(PyObject *dtype, int is_f32)
+{
+    if (!PyArray_DescrCheck(dtype)) {
+        return 0;
+    }
+    PyArray_Descr *descr = (PyArray_Descr *)dtype;
+    int number = descr->type_num;
+    if (!(PyTypeNum_ISINTEGER(number) || PyTypeNum_ISBOOL(number))) {
+        return 0;
+    }
+    return is_f32 ? descr->elsize <= 2 : 1;
+}
+
 /* Whether a call is a comparison a kernel selects by, written as the kernel reads it: `callable` is one of
  * `fusible_masks`, `first` is an array, a node or a lazy array, and `second` a number of Python's or NumPy's. `x <=
  * 0.5` is; `0.5 <= x` and `x <= y` are not, and are made at once like any comparison, since no kernel would take
@@ -1539,18 +1554,23 @@ ready_now(PyObject *operation, PyObject *args, PyObject *kwargs, PyObject *shape
             if (fusible_calls == NULL) {
                 return 0;
             }
-            int same_type = dtype == fusible_dtype;
+            int is_f64 = fusible_dtype != NULL && dtype == fusible_dtype;
+            int is_f32 = fusible_dtype_f32 != NULL && dtype == fusible_dtype_f32;
+            int same_type = is_f64 || is_f32;
             if (!same_type && PyTuple_GET_SIZE(args) == 2) {
-                /* A comparison a kernel selects by gives a mask: what it reads decides. */
-                same_type = selected_by(operation, PyTuple_GET_ITEM(args, 0), PyTuple_GET_ITEM(args, 1));
+                /* A comparison a kernel selects by gives a mask: what it reads decides (float64 only). */
+                same_type = fusible_dtype != NULL
+                            && selected_by(operation, PyTuple_GET_ITEM(args, 0), PyTuple_GET_ITEM(args, 1));
+                is_f64 = same_type;
             }
+            PyObject *wanted_dtype = is_f32 ? fusible_dtype_f32 : fusible_dtype;
             for (Py_ssize_t place = 0; same_type && place < PyTuple_GET_SIZE(args); place++) {
                 /* `abs(z)` of a complex array gives float64 and is no kernel's: every array read has to be of the type,
                  * or one whole number, which a kernel takes as it takes a number written in the program. */
                 PyObject *arg = PyTuple_GET_ITEM(args, place);
-                same_type = Py_TYPE(arg) != Node || SLOT(arg, node_at[N_DTYPE]) == fusible_dtype
+                same_type = Py_TYPE(arg) != Node || SLOT(arg, node_at[N_DTYPE]) == wanted_dtype
                             || (PyTuple_CheckExact(SLOT(arg, node_at[N_SHAPE])) && PyTuple_GET_SIZE(SLOT(arg, node_at[N_SHAPE])) == 0
-                                && whole_kind(SLOT(arg, node_at[N_DTYPE])));
+                                && whole_kind_for(SLOT(arg, node_at[N_DTYPE]), is_f32));
             }
             if (same_type) {
                 int waits = PySet_Contains(fusible_calls, operation);
@@ -6248,6 +6268,8 @@ ufunc_on_elide(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int
     PyObject *result = Miss;
     int arrays = 0, scalars = 0; /* Operands with dimensions or held by a lazy array; NumPy's scalars of the program's. */
     int large = 0, other_type = 0; /* Whether an operand has `small_limit` elements or more; is of another type. */
+    int max_whole_size = 0;
+    PyObject *seen_dtype = NULL;
     for (Py_ssize_t place = 0; place < count; place++) {
         PyObject *operand = operands[place];
         if (Py_TYPE(operand) == Lazy) {
@@ -6269,9 +6291,23 @@ ufunc_on_elide(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int
             }
             large = large || size >= small_limit;
             /* An array of another type, but for one whole number: a kernel takes that as a number (`leaf_kind`). */
-            other_type = other_type || (Py_TYPE(value) == Ndarray && (PyObject *)PyArray_DESCR((PyArrayObject *)value) != fusible_dtype
-                                        && !(PyArray_NDIM((PyArrayObject *)value) == 0
-                                             && whole_kind((PyObject *)PyArray_DESCR((PyArrayObject *)value))));
+            if (Py_TYPE(value) == Ndarray) {
+                PyArray_Descr *descr = PyArray_DESCR((PyArrayObject *)value);
+                PyObject *dt = (PyObject *)descr;
+                if (dt == fusible_dtype || (fusible_dtype_f32 != NULL && dt == fusible_dtype_f32)) {
+                    if (seen_dtype == NULL) {
+                        seen_dtype = dt;
+                    } else if (seen_dtype != dt) {
+                        other_type = 1;
+                    }
+                } else if (PyArray_NDIM((PyArrayObject *)value) == 0 && whole_kind(dt)) {
+                    if (descr->elsize > max_whole_size) {
+                        max_whole_size = descr->elsize;
+                    }
+                } else {
+                    other_type = 1;
+                }
+            }
             values[place] = value;
             arrays++;
         } else if (Py_TYPE(operand) == Ndarray) {
@@ -6281,9 +6317,21 @@ ufunc_on_elide(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int
                 goto done;
             }
             large = large || PyArray_SIZE((PyArrayObject *)operand) >= small_limit;
-            other_type = other_type || ((PyObject *)PyArray_DESCR((PyArrayObject *)operand) != fusible_dtype
-                                        && !(PyArray_NDIM((PyArrayObject *)operand) == 0
-                                             && whole_kind((PyObject *)PyArray_DESCR((PyArrayObject *)operand))));
+            PyArray_Descr *descr = PyArray_DESCR((PyArrayObject *)operand);
+            PyObject *dt = (PyObject *)descr;
+            if (dt == fusible_dtype || (fusible_dtype_f32 != NULL && dt == fusible_dtype_f32)) {
+                if (seen_dtype == NULL) {
+                    seen_dtype = dt;
+                } else if (seen_dtype != dt) {
+                    other_type = 1;
+                }
+            } else if (PyArray_NDIM((PyArrayObject *)operand) == 0 && whole_kind(dt)) {
+                if (descr->elsize > max_whole_size) {
+                    max_whole_size = descr->elsize;
+                }
+            } else {
+                other_type = 1;
+            }
             values[place] = operand;
             arrays++;
         } else if (PyFloat_CheckExact(operand) || PyLong_CheckExact(operand) || PyBool_Check(operand)
@@ -6316,11 +6364,14 @@ ufunc_on_elide(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int
         if (should_defer_bitmask_values(ufunc, values, count)) {
             goto done;
         }
-        if (!other_type) {
+        if (seen_dtype != NULL && seen_dtype == fusible_dtype_f32 && max_whole_size > 2) {
+            other_type = 1;
+        }
+        if (!other_type && seen_dtype != NULL) {
             int waits = PySet_Contains(fusible_calls, ufunc);
             if (waits > 0 && fusible_masks != NULL && PySet_Contains(fusible_masks, ufunc) == 1) {
-                /* A comparison waits only as a kernel reads it, an array and then a number. */
-                waits = count == 2 && selected_by(ufunc, operands[0], operands[1]);
+                /* A comparison waits only as a kernel reads it, a float64 array and then a number. */
+                waits = seen_dtype == fusible_dtype && count == 2 && selected_by(ufunc, operands[0], operands[1]);
             }
             if (waits != 0) {
                 PyErr_Clear(); /* A callable that cannot be looked up is none of them, but is left to its node. */
@@ -8634,8 +8685,8 @@ static PyTypeObject *FExpression, *FTerm, *FLeaf, *FViewOf, *FWholeCall;
 enum { E_ROOT, E_TERM, E_OPERANDS, E_RESULT, E_SHAPE, E_TARGET, E_SIGNATURE, E_NODES, E_ERRSTATES, E_SHARED, E_FIELDS };
 static const char *const EXPRESSION_FIELDS[E_FIELDS] = {"root", "term", "operands", "result", "shape", "target",
                                                         "signature", "nodes", "errstates", "shared"};
-enum { T_OP, T_OPERANDS, T_NODE, T_FIELDS };
-static const char *const TERM_FIELDS[T_FIELDS] = {"op", "operands", "node"};
+enum { T_OP, T_OPERANDS, T_NODE, T_EXTRA, T_FIELDS };
+static const char *const TERM_FIELDS[T_FIELDS] = {"op", "operands", "node", "extra"};
 enum { LEAF_KIND, LEAF_PLACE, LEAF_FIELDS };
 static const char *const LEAF_FIELD_NAMES[LEAF_FIELDS] = {"kind", "place"};
 enum { V_OLD, V_STEPS, V_FIELDS };
@@ -8651,11 +8702,16 @@ static PyObject *f_masks;            /* `fuse.MASKS` */
 static PyObject *f_reductions;       /* `fuse.REDUCTIONS` */
 static PyObject *f_square_exponents; /* `fuse.SQUARE_EXPONENTS` */
 static PyObject *f_square, *f_where, *f_vector, *f_scalar, *f_array, *f_store, *f_mul; /* Its names, "mul" among them */
-static PyObject *f_float64, *f_boolean; /* `fuse.FLOAT64` and `fuse.BOOLEAN` */
-static PyObject *f_power, *f_pow, *f_multiply; /* `np.power`, `operator.pow` and `np.multiply` */
+static PyObject *f_sub, *f_floor, *f_frac; /* "sub", "floor", "frac" */
+static PyObject *f_float64, *f_float32, *f_boolean; /* `fuse.FLOAT64`, `fuse.FLOAT32` and `fuse.BOOLEAN` */
+static PyObject *f_power, *f_pow, *f_multiply, *f_mod, *f_remainder; /* `np.power`, `operator.pow`, `np.multiply`, `operator.mod`, `np.remainder` */
+static PyObject *f_mod_one_divisors; /* `fuse.MOD_ONE_DIVISORS` */
 static PyObject *f_is_basic_index;   /* `rules.is_basic_index` */
 static long long f_exact_integer;    /* `fuse.EXACT_INTEGER` */
+static long long f_exact_integer_f32; /* `fuse.EXACT_INTEGER_F32` */
+static double f_flt_max;             /* `fuse.FLT_MAX` */
 static PyObject *f_whole_scalars;    /* `fuse.WHOLE_SCALARS` */
+static PyObject *f_whole_scalars_f32; /* `fuse.WHOLE_SCALARS_F32` */
 static PyObject *f_scaled;           /* `fuse.SCALED`: `np.radians` and the others, by the constant each multiplies by */
 static Py_ssize_t f_most_depth;      /* `fuse.MOST_DEPTH` */
 static Py_ssize_t f_most_shared_paths; /* `fuse.MOST_SHARED_PATHS` */
@@ -8872,16 +8928,23 @@ call_of(PyObject *node, PyObject **operation, PyObject ***items, Py_ssize_t *cou
     return 0;
 }
 
-/* Whether an object is a NumPy scalar of a whole-number or boolean type: `type(arg) in fuse.WHOLE_SCALARS`. */
+/* Whether an object is a NumPy scalar of a whole-number or boolean type. */
 static int
-whole_scalar(PyObject *arg)
+whole_scalar_for(PyObject *arg, int is_f32)
 {
-    int found = PySet_Contains(f_whole_scalars, (PyObject *)Py_TYPE(arg));
+    PyObject *table = is_f32 ? f_whole_scalars_f32 : f_whole_scalars;
+    int found = PySet_Contains(table, (PyObject *)Py_TYPE(arg));
     if (found < 0) {
         PyErr_Clear(); /* A type that cannot be looked up is none of them. */
         return 0;
     }
     return found;
+}
+
+static int
+whole_scalar(PyObject *arg)
+{
+    return whole_scalar_for(arg, 0);
 }
 
 /* `fuse.operation_of(node)`: 1 with the operation's name in a pattern (borrowed) and its operands; 0 for None;
@@ -8903,20 +8966,23 @@ operation_of(PyObject *node, PyObject **name, PyObject ***items, Py_ssize_t *cou
     if (PyErr_Occurred()) {
         return -1;
     }
-    PyObject *factor = PyDict_GetItemWithError(f_scaled, operation);
-    if (factor != NULL) {
-        if (*count != 1) {
-            return 0;
+    PyObject *node_dtype = SLOT(node, node_at[N_DTYPE]);
+    if (dtype_is(node_dtype, f_float64)) {
+        PyObject *factor = PyDict_GetItemWithError(f_scaled, operation);
+        if (factor != NULL) {
+            if (*count != 1) {
+                return 0;
+            }
+            spare[0] = (*items)[0];
+            spare[1] = factor; /* Kept alive by `fuse.SCALED`. */
+            *items = spare;
+            *count = 2;
+            *name = f_mul;
+            return 1;
         }
-        spare[0] = (*items)[0];
-        spare[1] = factor; /* Kept alive by `fuse.SCALED`. */
-        *items = spare;
-        *count = 2;
-        *name = f_mul;
-        return 1;
-    }
-    if (PyErr_Occurred()) {
-        return -1;
+        if (PyErr_Occurred()) {
+            return -1;
+        }
     }
     if ((operation == f_power || operation == f_pow) && *count >= 2) {
         PyObject *exponent = (*items)[1];
@@ -8932,62 +8998,94 @@ operation_of(PyObject *node, PyObject **name, PyObject ***items, Py_ssize_t *cou
             }
         }
     }
+    if ((operation == f_remainder || operation == f_mod) && *count == 2) {
+        PyObject *divisor = (*items)[1];
+        if (!PyBool_Check(divisor) && Py_TYPE(divisor) != &PyBoolArrType_Type
+            && (PyLong_CheckExact(divisor) || PyFloat_CheckExact(divisor)
+                || Py_TYPE(divisor) == &PyDoubleArrType_Type || Py_TYPE(divisor) == &PyFloatArrType_Type
+                || whole_scalar(divisor))) {
+            int is_one = PySequence_Contains(f_mod_one_divisors, divisor);
+            if (is_one < 0) {
+                return -1;
+            }
+            if (is_one) {
+                *name = f_frac;
+                *count = 1;
+                return 1;
+            }
+        }
+    }
     return 0;
 }
 
-/* `fuse._leaf_kind(arg, shape)`: `fuse.LeafKind.VECTOR` or `fuse.LeafKind.SCALAR` (borrowed), or `Miss` for None. */
+/* `fuse._leaf_kind(arg, shape, dtype)`: `fuse.LeafKind.VECTOR` or `fuse.LeafKind.SCALAR` (borrowed), or `Miss` for None. */
 static PyObject *
-leaf_kind(PyObject *arg, PyObject *shape)
+leaf_kind(PyObject *arg, PyObject *shape, PyObject *wanted)
 {
-    if (PyFloat_CheckExact(arg) || Py_TYPE(arg) == &PyDoubleArrType_Type) {
+    int is_f32 = dtype_is(wanted, f_float32);
+    if (PyFloat_CheckExact(arg)) {
+        if (is_f32) {
+            double val = PyFloat_AS_DOUBLE(arg);
+            return (!isfinite(val) || fabs(val) <= f_flt_max) ? f_scalar : Miss;
+        }
+        return f_scalar;
+    }
+    if (is_f32) {
+        if (Py_TYPE(arg) == &PyFloatArrType_Type) {
+            return f_scalar;
+        }
+        if (Py_TYPE(arg) == &PyDoubleArrType_Type) {
+            return Miss;
+        }
+    } else if (Py_TYPE(arg) == &PyDoubleArrType_Type) {
         return f_scalar;
     }
     if (PyLong_CheckExact(arg)) {
         int overflow = 0;
         long long value = PyLong_AsLongLongAndOverflow(arg, &overflow);
-        return !overflow && value >= -f_exact_integer && value <= f_exact_integer ? f_scalar : Miss;
+        long long limit = is_f32 ? f_exact_integer_f32 : f_exact_integer;
+        return !overflow && value >= -limit && value <= limit ? f_scalar : Miss;
     }
-    if (whole_scalar(arg)) {
-        return f_scalar; /* `np.int64(3)`: the float64 NumPy's conversion gives, whatever its value. */
+    if (whole_scalar_for(arg, is_f32)) {
+        return f_scalar;
     }
-    long long wanted = last_length(shape), own;
+    long long wanted_len = last_length(shape), own;
+    int wanted_num = is_f32 ? NPY_FLOAT : NPY_DOUBLE;
     if (Py_TYPE(arg) == Node) {
         PyObject *dtype = SLOT(arg, node_at[N_DTYPE]), *has = SLOT(arg, node_at[N_SHAPE]);
-        if (dtype != f_float64) {
-            /* Another object that may still be the type: `arg.dtype != FLOAT64 or not arg.dtype.isnative`. */
-            PyObject *native = dtype_is(dtype, f_float64) ? PyObject_GetAttr(dtype, s_isnative) : NULL;
+        if (dtype != wanted) {
+            PyObject *native = dtype_is(dtype, wanted) ? PyObject_GetAttr(dtype, s_isnative) : NULL;
             int is_native = native != NULL && PyObject_IsTrue(native) == 1;
             Py_XDECREF(native);
             PyErr_Clear();
             if (!is_native) {
-                /* One whole number is a number, as its NumPy scalar is; with a dimension it is another type's array. */
-                return PyTuple_GET_SIZE(has) == 0 && whole_kind(dtype) ? f_scalar : Miss;
+                return PyTuple_GET_SIZE(has) == 0 && whole_kind_for(dtype, is_f32) ? f_scalar : Miss;
             }
         }
         if (PyTuple_GET_SIZE(has) == 0) {
             return f_scalar;
         }
         own = last_length(has);
-        if (own == 1 && wanted != 1) {
+        if (own == 1 && wanted_len != 1) {
             return f_scalar;
         }
-        return own == wanted && shape_known(has) ? f_vector : Miss;
+        return own == wanted_len && shape_known(has) ? f_vector : Miss;
     }
     if (Py_TYPE(arg) == Ndarray) {
         PyArrayObject *array = (PyArrayObject *)arg;
         PyArray_Descr *descr = PyArray_DESCR(array);
-        if ((PyObject *)descr != f_float64 && !(descr->type_num == NPY_DOUBLE && PyArray_ISNBO(descr->byteorder)
-                                                && dtype_is((PyObject *)descr, f_float64))) {
-            return PyArray_NDIM(array) == 0 && whole_kind((PyObject *)descr) ? f_scalar : Miss;
+        if ((PyObject *)descr != wanted && !(descr->type_num == wanted_num && PyArray_ISNBO(descr->byteorder)
+                                             && dtype_is((PyObject *)descr, wanted))) {
+            return PyArray_NDIM(array) == 0 && whole_kind_for((PyObject *)descr, is_f32) ? f_scalar : Miss;
         }
         if (PyArray_NDIM(array) == 0) {
             return f_scalar;
         }
         own = (long long)PyArray_DIM(array, PyArray_NDIM(array) - 1);
-        if (own == 1 && wanted != 1) {
+        if (own == 1 && wanted_len != 1) {
             return f_scalar;
         }
-        return own == wanted ? f_vector : Miss; /* An array's lengths are all known. */
+        return own == wanted_len ? f_vector : Miss; /* An array's lengths are all known. */
     }
     return Miss;
 }
@@ -9030,19 +9128,28 @@ new_leaf(PyObject *kind, Py_ssize_t place)
     return leaf;
 }
 
-/* `Term(op, operands, node)`. Steals the reference to `operands`. */
+/* `Term(op, operands, node, extra)`. Steals the references to `operands` and `extra`. */
 static PyObject *
-new_term(PyObject *op, PyObject *operands, PyObject *node)
+new_term_extra(PyObject *op, PyObject *operands, PyObject *node, PyObject *extra)
 {
     PyObject *term = FTerm->tp_alloc(FTerm, 0);
     if (term == NULL) {
         Py_DECREF(operands);
+        Py_DECREF(extra);
         return NULL;
     }
     SLOT(term, term_at[T_OP]) = Py_NewRef(op);
     SLOT(term, term_at[T_OPERANDS]) = operands;
     SLOT(term, term_at[T_NODE]) = Py_NewRef(node);
+    SLOT(term, term_at[T_EXTRA]) = extra;
     return term;
+}
+
+/* `Term(op, operands, node)`. Steals the reference to `operands`. */
+static PyObject *
+new_term(PyObject *op, PyObject *operands, PyObject *node)
+{
+    return new_term_extra(op, operands, node, Py_NewRef(empty_tuple));
 }
 
 /* `ViewOf(old, steps)`. */
@@ -9207,6 +9314,23 @@ walk_tree(PyObject *part, TermMap *seen, PyObject *nodes, PyObject *errstates)
     if (!known && PyList_Append(errstates, settings) < 0) {
         return NULL;
     }
+    PyObject *extra = SLOT(part, term_at[T_EXTRA]);
+    if (PyTuple_CheckExact(extra)) {
+        for (Py_ssize_t e = 0; e < PyTuple_GET_SIZE(extra); e++) {
+            PyObject *enode = PyTuple_GET_ITEM(extra, e);
+            if (PyList_Append(nodes, enode) < 0) {
+                return NULL;
+            }
+            PyObject *esettings = SLOT(enode, node_at[N_ERRSTATE]);
+            int eknown = 0;
+            for (Py_ssize_t each = 0; !eknown && each < PyList_GET_SIZE(errstates); each++) {
+                eknown = PyList_GET_ITEM(errstates, each) == esettings;
+            }
+            if (!eknown && PyList_Append(errstates, esettings) < 0) {
+                return NULL;
+            }
+        }
+    }
     PyObject *operands = SLOT(part, term_at[T_OPERANDS]);
     Py_ssize_t count = PyTuple_GET_SIZE(operands);
     PyObject *written = PyTuple_New(count + 1);
@@ -9303,12 +9427,15 @@ out:
 }
 
 static PyObject *read_operation(Finder *finder, PyObject *node, PyObject *name, PyObject **written, Py_ssize_t count,
-                                PyObject *shape, PyObject *operands);
+                                PyObject *shape, PyObject *operands, PyObject *dtype);
 
 /* `_Finder._operand`: a term, a leaf, `Miss` for None, or NULL with an error set. */
 static PyObject *
-read_operand(Finder *finder, PyObject *arg, PyObject *shape, PyObject *operands, int mask)
+read_operand(Finder *finder, PyObject *arg, PyObject *shape, PyObject *operands, int mask, PyObject *dtype)
 {
+    if (mask && !dtype_is(dtype, f_float64)) {
+        return Miss;
+    }
     if (Py_TYPE(arg) == Node && finder->depth < f_most_depth) {
         Taken *taken = inner_of(finder, arg, shape);
         if (taken != NULL) {
@@ -9323,9 +9450,9 @@ read_operand(Finder *finder, PyObject *arg, PyObject *shape, PyObject *operands,
                 if (is_mask < 0) {
                     return NULL;
                 }
-                if (is_mask == mask && dtype_is(SLOT(arg, node_at[N_DTYPE]), mask ? f_boolean : f_float64)) {
+                if (is_mask == mask && dtype_is(SLOT(arg, node_at[N_DTYPE]), mask ? f_boolean : dtype)) {
                     finder->depth++;
-                    PyObject *term = read_operation(finder, arg, name, items, count, shape, operands);
+                    PyObject *term = read_operation(finder, arg, name, items, count, shape, operands, dtype);
                     finder->depth--;
                     if (term == NULL) {
                         return NULL;
@@ -9344,7 +9471,7 @@ read_operand(Finder *finder, PyObject *arg, PyObject *shape, PyObject *operands,
     if (mask) {
         return Miss;
     }
-    PyObject *kind = Py_TYPE(arg) == FViewOf ? f_vector : leaf_kind(arg, shape);
+    PyObject *kind = Py_TYPE(arg) == FViewOf ? f_vector : leaf_kind(arg, shape, dtype);
     if (kind == Miss) {
         return Miss;
     }
@@ -9364,7 +9491,7 @@ read_operand(Finder *finder, PyObject *arg, PyObject *shape, PyObject *operands,
 /* `_Finder._operation`: a term, `Miss` for None with nothing added to `operands`, or NULL with an error set. */
 static PyObject *
 read_operation(Finder *finder, PyObject *node, PyObject *name, PyObject **written, Py_ssize_t count, PyObject *shape,
-               PyObject *operands)
+               PyObject *operands, PyObject *dtype)
 {
     Py_ssize_t mark = PyList_GET_SIZE(operands), inside = finder->journal_count;
     int is_where = same_text(name, f_where);
@@ -9373,7 +9500,7 @@ read_operation(Finder *finder, PyObject *node, PyObject *name, PyObject **writte
         return NULL;
     }
     for (Py_ssize_t place = 0; place < count; place++) {
-        PyObject *part = read_operand(finder, written[place], shape, operands, is_where && place == 0);
+        PyObject *part = read_operand(finder, written[place], shape, operands, is_where && place == 0, dtype);
         if (part == NULL || part == Miss) {
             Py_DECREF(parts);
             if (part == NULL || PyList_SetSlice(operands, mark, PyList_GET_SIZE(operands), NULL) < 0) {
@@ -9395,12 +9522,44 @@ read_operation(Finder *finder, PyObject *node, PyObject *name, PyObject **writte
             return one ? new_term(f_square, one, node) : NULL;
         }
     }
+    if (count == 2 && same_text(name, f_sub)) {
+        /* `x - np.floor(x)` folds into `frac(x)` with the `floor` node kept in `Term.extra`. */
+        PyObject *first = PyTuple_GET_ITEM(parts, 0), *second = PyTuple_GET_ITEM(parts, 1);
+        if (Py_TYPE(first) == FLeaf && same_text(SLOT(first, leaf_at[LEAF_KIND]), f_vector)
+            && Py_TYPE(second) == FTerm && same_text(SLOT(second, term_at[T_OP]), f_floor)) {
+            PyObject *sec_ops = SLOT(second, term_at[T_OPERANDS]);
+            if (PyTuple_GET_SIZE(sec_ops) == 1) {
+                PyObject *inner = PyTuple_GET_ITEM(sec_ops, 0);
+                if (Py_TYPE(inner) == FLeaf
+                    && same_text(SLOT(inner, leaf_at[LEAF_KIND]), f_vector)
+                    && PyObject_RichCompareBool(SLOT(inner, leaf_at[LEAF_PLACE]),
+                                                SLOT(first, leaf_at[LEAF_PLACE]), Py_EQ) == 1) {
+                    PyObject *sec_extra = SLOT(second, term_at[T_EXTRA]);
+                    Py_ssize_t n_extra = PyTuple_CheckExact(sec_extra) ? PyTuple_GET_SIZE(sec_extra) : 0;
+                    PyObject *extra = PyTuple_New(1 + n_extra);
+                    PyObject *one = extra ? PyTuple_Pack(1, first) : NULL;
+                    if (extra == NULL || one == NULL) {
+                        Py_XDECREF(extra);
+                        Py_XDECREF(one);
+                        Py_DECREF(parts);
+                        return NULL;
+                    }
+                    PyTuple_SET_ITEM(extra, 0, Py_NewRef(SLOT(second, term_at[T_NODE])));
+                    for (Py_ssize_t e = 0; e < n_extra; e++) {
+                        PyTuple_SET_ITEM(extra, 1 + e, Py_NewRef(PyTuple_GET_ITEM(sec_extra, e)));
+                    }
+                    Py_DECREF(parts);
+                    return new_term_extra(f_frac, one, node, extra);
+                }
+            }
+        }
+    }
     return new_term(name, parts, node);
 }
 
 /* `_Finder._term`. */
 static PyObject *
-read_term(Finder *finder, PyObject *node, PyObject *shape, PyObject *operands, int inner)
+read_term(Finder *finder, PyObject *node, PyObject *shape, PyObject *operands, int inner, PyObject *dtype)
 {
     PyObject *name, **items, *spare[2];
     Py_ssize_t count;
@@ -9408,7 +9567,7 @@ read_term(Finder *finder, PyObject *node, PyObject *shape, PyObject *operands, i
     if (read <= 0) {
         return read < 0 ? NULL : Miss;
     }
-    PyObject *term = read_operation(finder, node, name, items, count, shape, operands);
+    PyObject *term = read_operation(finder, node, name, items, count, shape, operands, dtype);
     if (term != NULL && term != Miss && inner) {
         Taken *taken = taken_of(finder, node);
         if (taken == NULL || put_inside(finder, taken) < 0) {
@@ -9443,7 +9602,7 @@ read_reduction(Finder *finder, PyObject *root, PyObject *operands)
     if (PyTuple_GET_SIZE(shape) == 0 || inner_of(finder, reduced, shape) == NULL || !has_elements(shape, finder->fewest)) {
         return Miss;
     }
-    PyObject *inner = read_term(finder, reduced, shape, operands, 1);
+    PyObject *inner = read_term(finder, reduced, shape, operands, 1, f_float64);
     if (inner == NULL || inner == Miss) {
         return inner;
     }
@@ -9463,9 +9622,22 @@ read_store(Finder *finder, PyObject *root, PyObject *operands)
     PyObject *write = SLOT(root, node_at[N_OPERATION]), *args = SLOT(root, node_at[N_ARGS]);
     Py_ssize_t given = PyTuple_GET_SIZE(args);
     PyObject *old = given ? PyTuple_GET_ITEM(args, 0) : NULL;
-    if (old == NULL || Py_TYPE(old) != Node || !dtype_is(SLOT(old, node_at[N_DTYPE]), f_float64)
-        || !shape_known(SLOT(old, node_at[N_SHAPE]))) {
+    if (old == NULL || Py_TYPE(old) != Node || !shape_known(SLOT(old, node_at[N_SHAPE]))) {
         return Miss;
+    }
+    PyObject *old_dtype = SLOT(old, node_at[N_DTYPE]);
+    PyObject *dtype = dtype_is(old_dtype, f_float64) ? f_float64 : (dtype_is(old_dtype, f_float32) ? f_float32 : NULL);
+    if (dtype == NULL) {
+        return Miss;
+    }
+    PyObject *native = old_dtype == dtype ? NULL : PyObject_GetAttr(old_dtype, s_isnative);
+    if (old_dtype != dtype) {
+        int is_native = native != NULL && PyObject_IsTrue(native) == 1;
+        Py_XDECREF(native);
+        PyErr_Clear();
+        if (!is_native) {
+            return Miss;
+        }
     }
     PyObject *steps = SLOT(write, write_at[W_STEPS]), *perform = SLOT(write, write_at[W_PERFORM]);
     Py_ssize_t views = PyTuple_GET_SIZE(steps);
@@ -9487,10 +9659,11 @@ read_store(Finder *finder, PyObject *root, PyObject *operands)
             return part;
         }
         PyObject *stored = given >= 2 ? PyTuple_GET_ITEM(args, 1) : NULL;
-        if (PyTuple_GET_SIZE(part) == 0 || stored == NULL || Py_TYPE(stored) != Node || inner_of(finder, stored, part) == NULL) {
+        if (PyTuple_GET_SIZE(part) == 0 || stored == NULL || Py_TYPE(stored) != Node
+            || !dtype_is(SLOT(stored, node_at[N_DTYPE]), dtype) || inner_of(finder, stored, part) == NULL) {
             goto done;
         }
-        term = read_term(finder, stored, part, operands, 1);
+        term = read_term(finder, stored, part, operands, 1, dtype);
         if (term == NULL) {
             goto fail;
         }
@@ -9500,7 +9673,7 @@ read_store(Finder *finder, PyObject *root, PyObject *operands)
         }
         PyObject *tail = PyTuple_Pack(1, index);
         PyObject *kwargs = tail ? PyDict_New() : NULL;
-        PyObject *step = kwargs ? new_step(getitem, s_getitem, tail, kwargs, part, f_float64, SLOT(root, node_at[N_ORIGIN]), 0) : NULL;
+        PyObject *step = kwargs ? new_step(getitem, s_getitem, tail, kwargs, part, dtype, SLOT(root, node_at[N_ORIGIN]), 0) : NULL;
         PyObject *all = step ? steps_with(steps, step) : NULL;
         target = all ? new_viewof(old, all) : NULL;
         Py_XDECREF(tail);
@@ -9519,7 +9692,7 @@ read_store(Finder *finder, PyObject *root, PyObject *operands)
     }
     PyObject *last = PyTuple_GET_ITEM(steps, views - 1);
     part = Py_NewRef(SLOT(last, step_at[S_SHAPE]));
-    if (PyTuple_GET_SIZE(part) == 0 || !shape_known(part) || !dtype_is(SLOT(last, step_at[S_DTYPE]), f_float64)) {
+    if (PyTuple_GET_SIZE(part) == 0 || !shape_known(part) || !dtype_is(SLOT(last, step_at[S_DTYPE]), dtype)) {
         goto done;
     }
     target = new_viewof(old, steps);
@@ -9557,7 +9730,7 @@ read_store(Finder *finder, PyObject *root, PyObject *operands)
         }
     }
     if (name != NULL) {
-        term = read_operation(finder, root, name, written, count, part, operands);
+        term = read_operation(finder, root, name, written, count, part, operands, dtype);
     }
     if (written != kept) {
         PyMem_Free(written);
@@ -9606,10 +9779,22 @@ read_expression(Finder *finder, PyObject *root)
     } else if (same_text(kind, write_kind) && Py_TYPE(made) == Write
                && (PyTuple_GET_SIZE(SLOT(made, write_at[W_STEPS])) != 0 || Py_TYPE(SLOT(made, write_at[W_PERFORM])) == Assign)) {
         result = read_store(finder, root, operands);
-    } else if (PyTuple_GET_SIZE(shape) != 0 && dtype_is(SLOT(root, node_at[N_DTYPE]), f_float64)
-               && has_elements(shape, finder->fewest)) {
-        PyObject *term = read_term(finder, root, shape, operands, 0);
-        result = term == NULL || term == Miss ? term : new_expression(root, term, operands, f_array, shape, Py_None);
+    } else if (PyTuple_GET_SIZE(shape) != 0 && has_elements(shape, finder->fewest)) {
+        PyObject *rdtype = SLOT(root, node_at[N_DTYPE]);
+        PyObject *dtype = dtype_is(rdtype, f_float64) ? f_float64 : (dtype_is(rdtype, f_float32) ? f_float32 : NULL);
+        if (dtype != NULL) {
+            int ok = 1;
+            if (rdtype != dtype) {
+                PyObject *native = PyObject_GetAttr(rdtype, s_isnative);
+                ok = native != NULL && PyObject_IsTrue(native) == 1;
+                Py_XDECREF(native);
+                PyErr_Clear();
+            }
+            if (ok) {
+                PyObject *term = read_term(finder, root, shape, operands, 0, dtype);
+                result = term == NULL || term == Miss ? term : new_expression(root, term, operands, f_array, shape, Py_None);
+            }
+        }
     }
     Py_DECREF(operands);
     return result;
@@ -9640,8 +9825,13 @@ worth_alone(PyObject *expression)
 {
     PyObject *shape = SLOT(expression, expression_at[E_SHAPE]), *operands = SLOT(expression, expression_at[E_OPERANDS]);
     PyObject *term = SLOT(expression, expression_at[E_TERM]);
-    if (!same_text(SLOT(expression, expression_at[E_RESULT]), f_array) || !PyTuple_CheckExact(shape)
-        || PyTuple_GET_SIZE(shape) < 2 || !PyList_CheckExact(operands)) {
+    if (!same_text(SLOT(expression, expression_at[E_RESULT]), f_array)) {
+        return 0;
+    }
+    if (Py_TYPE(term) == FTerm && same_text(SLOT(term, term_at[T_OP]), f_frac)) {
+        return 1;
+    }
+    if (!PyTuple_CheckExact(shape) || PyTuple_GET_SIZE(shape) < 2 || !PyList_CheckExact(operands)) {
         return 0;
     }
     Py_ssize_t dimensions = PyTuple_GET_SIZE(shape);
@@ -9657,7 +9847,9 @@ worth_alone(PyObject *expression)
     if (length <= 0 || length >= f_short_row) {
         return 0;
     }
-    int by_rows = Py_TYPE(term) == FTerm ? PySequence_Contains(f_row_operations, SLOT(term, term_at[T_OP])) : 0;
+    int by_rows = (Py_TYPE(term) == FTerm
+                   && dtype_is(SLOT(SLOT(expression, expression_at[E_ROOT]), node_at[N_DTYPE]), f_float64))
+                  ? PySequence_Contains(f_row_operations, SLOT(term, term_at[T_OP])) : 0;
     if (by_rows < 0) {
         PyErr_Clear();
         by_rows = 0;
@@ -9874,9 +10066,22 @@ one_operation(PyObject *node)
 {
     PyObject *shape = SLOT(node, node_at[N_SHAPE]);
     if (!same_text(SLOT(node, node_at[N_KIND]), elementwise_kind)
-        || !dtype_is(SLOT(node, node_at[N_DTYPE]), f_float64)
         || PyTuple_GET_SIZE(shape) == 0 || !shape_known(shape)) {
         return Miss;
+    }
+    PyObject *ndtype = SLOT(node, node_at[N_DTYPE]);
+    PyObject *dtype = dtype_is(ndtype, f_float64) ? f_float64 : (dtype_is(ndtype, f_float32) ? f_float32 : NULL);
+    if (dtype == NULL) {
+        return Miss;
+    }
+    if (ndtype != dtype) {
+        PyObject *native = PyObject_GetAttr(ndtype, s_isnative);
+        int is_native = native != NULL && PyObject_IsTrue(native) == 1;
+        Py_XDECREF(native);
+        PyErr_Clear();
+        if (!is_native) {
+            return Miss;
+        }
     }
     PyObject *name, **items, *spare[2];
     Py_ssize_t count;
@@ -9899,7 +10104,7 @@ one_operation(PyObject *node)
     }
     for (Py_ssize_t each = 0; each < count; each++) {
         PyObject *arg = items[each];
-        PyObject *kind = leaf_kind(arg, shape);
+        PyObject *kind = leaf_kind(arg, shape, dtype);
         if (kind == Miss) {
             Py_DECREF(parts);
             Py_DECREF(operands);
@@ -9987,7 +10192,8 @@ written_again_remap(PyObject *part, const Py_ssize_t *moved, Py_ssize_t n_moved,
         Py_DECREF(parts);
         term = Py_NewRef(part);
     } else {
-        term = new_term(SLOT(part, term_at[T_OP]), parts, SLOT(part, term_at[T_NODE]));
+        term = new_term_extra(SLOT(part, term_at[T_OP]), parts, SLOT(part, term_at[T_NODE]),
+                              Py_NewRef(SLOT(part, term_at[T_EXTRA])));
         if (term == NULL) {
             return NULL;
         }
@@ -10045,7 +10251,8 @@ written_again_replace(PyObject *part, Py_ssize_t replace_place, PyObject *replac
         Py_DECREF(parts);
         term = Py_NewRef(part);
     } else {
-        term = new_term(SLOT(part, term_at[T_OP]), parts, SLOT(part, term_at[T_NODE]));
+        term = new_term_extra(SLOT(part, term_at[T_OP]), parts, SLOT(part, term_at[T_NODE]),
+                              Py_NewRef(SLOT(part, term_at[T_EXTRA])));
         if (term == NULL) {
             return NULL;
         }
@@ -10239,6 +10446,10 @@ share_expressions(Finder *finder, PyObject *found, int in_one_run)
                     if (!same) {
                         continue;
                     }
+                }
+                if (!dtype_is(SLOT(operand, node_at[N_DTYPE]),
+                              SLOT(SLOT(reader, expression_at[E_ROOT]), node_at[N_DTYPE]))) {
+                    continue;
                 }
                 Py_ssize_t at = taken->expr - 1;
                 PyObject *made = NULL;
@@ -10494,13 +10705,19 @@ module_find_setup(PyObject *module, PyObject *args, PyObject *given)
         || take(given, "masks", &PyFrozenSet_Type, &f_masks) || take(given, "reductions", &PyFrozenSet_Type, &f_reductions)
         || take(given, "square_exponents", &PyTuple_Type, &f_square_exponents)
         || take(given, "square", &PyUnicode_Type, &f_square) || take(given, "where", &PyUnicode_Type, &f_where)
+        || take(given, "sub", &PyUnicode_Type, &f_sub) || take(given, "floor", &PyUnicode_Type, &f_floor)
+        || take(given, "frac", &PyUnicode_Type, &f_frac)
         || take(given, "vector", &PyUnicode_Type, &f_vector) || take(given, "scalar", &PyUnicode_Type, &f_scalar)
         || take(given, "array", &PyUnicode_Type, &f_array) || take(given, "store", &PyUnicode_Type, &f_store)
         || take(given, "mul", &PyUnicode_Type, &f_mul) || take(given, "float64", NULL, &f_float64)
+        || take(given, "float32", NULL, &f_float32)
         || take(given, "boolean", NULL, &f_boolean) || take(given, "power", NULL, &f_power)
         || take(given, "pow", NULL, &f_pow) || take(given, "multiply", NULL, &f_multiply)
+        || take(given, "mod", NULL, &f_mod) || take(given, "remainder", NULL, &f_remainder)
+        || take(given, "mod_one_divisors", &PyTuple_Type, &f_mod_one_divisors)
         || take(given, "is_basic_index", NULL, &f_is_basic_index)
         || take(given, "whole_scalars", &PyFrozenSet_Type, &f_whole_scalars)
+        || take(given, "whole_scalars_f32", &PyFrozenSet_Type, &f_whole_scalars_f32)
         || take(given, "scaled", &PyDict_Type, &f_scaled)) {
         Py_XDECREF(expression);
         Py_XDECREF(term);
@@ -10510,13 +10727,18 @@ module_find_setup(PyObject *module, PyObject *args, PyObject *given)
         return NULL;
     }
     PyObject *exact = PyDict_GetItemString(given, "exact_integer"), *depth = PyDict_GetItemString(given, "most_depth");
+    PyObject *exact_f32 = PyDict_GetItemString(given, "exact_integer_f32");
+    PyObject *flt_max = PyDict_GetItemString(given, "flt_max");
     PyObject *shared_paths = PyDict_GetItemString(given, "most_shared_paths");
     PyObject *short_row = PyDict_GetItemString(given, "short_row"), *slight_row = PyDict_GetItemString(given, "slight_row");
-    if (exact == NULL || depth == NULL || shared_paths == NULL || short_row == NULL || slight_row == NULL) {
-        PyErr_SetString(PyExc_KeyError, "find_setup() was not given 'exact_integer', 'most_depth', 'most_shared_paths', 'short_row' and 'slight_row'");
+    if (exact == NULL || exact_f32 == NULL || flt_max == NULL || depth == NULL || shared_paths == NULL
+        || short_row == NULL || slight_row == NULL) {
+        PyErr_SetString(PyExc_KeyError, "find_setup() was not given 'exact_integer', 'exact_integer_f32', 'flt_max', 'most_depth', 'most_shared_paths', 'short_row' and 'slight_row'");
         return NULL;
     }
     f_exact_integer = PyLong_AsLongLong(exact);
+    f_exact_integer_f32 = PyLong_AsLongLong(exact_f32);
+    f_flt_max = PyFloat_AsDouble(flt_max);
     f_most_depth = PyLong_AsSsize_t(depth);
     f_most_shared_paths = PyLong_AsSsize_t(shared_paths);
     f_short_row = PyLong_AsSsize_t(short_row);
@@ -11006,18 +11228,45 @@ module_set_bitmasks(PyObject *module, PyObject *const *args, Py_ssize_t count)
     Py_RETURN_NONE;
 }
 
-/* `fusible(calls, dtype, masks)`: the callables a kernel can make, the element type it makes them on, and those of
- * the callables whose result is a mask; or None three times for none. See `fusible_calls` and `fusible_masks`. */
+/* `fusible(calls, dtype, masks)`: the callables a kernel can make, the element type (or frozenset of types) it makes
+ * them on, and those of the callables whose result is a mask; or None three times for none. See `fusible_calls` and
+ * `fusible_masks`. */
 static PyObject *
 module_fusible(PyObject *module, PyObject *const *args, Py_ssize_t count)
 {
     if (count != 3 || (args[0] != Py_None && (!PyFrozenSet_CheckExact(args[0]) || !PyFrozenSet_CheckExact(args[2])))) {
-        PyErr_SetString(PyExc_TypeError, "fusible(calls, dtype, masks) takes a frozenset, an element type and a frozenset, or None three times");
+        PyErr_SetString(PyExc_TypeError, "fusible(calls, dtype, masks) takes a frozenset, an element type (or frozenset of types) and a frozenset, or None three times");
         return NULL;
     }
     Py_XSETREF(fusible_calls, args[0] == Py_None ? NULL : Py_NewRef(args[0]));
     fusible_generation++; /* What a stand-in's function was found to be in `fusible_calls` is out of date. */
-    Py_XSETREF(fusible_dtype, args[0] == Py_None ? NULL : Py_NewRef(args[1]));
+    Py_XSETREF(fusible_dtype, NULL);
+    Py_XSETREF(fusible_dtype_f32, NULL);
+    if (args[0] != Py_None) {
+        if (PyFrozenSet_CheckExact(args[1])) {
+            PyObject *iter = PyObject_GetIter(args[1]);
+            if (iter == NULL) {
+                return NULL;
+            }
+            PyObject *item;
+            while ((item = PyIter_Next(iter)) != NULL) {
+                if (PyArray_DescrCheck(item) && ((PyArray_Descr *)item)->type_num == NPY_FLOAT) {
+                    Py_XSETREF(fusible_dtype_f32, Py_NewRef(item));
+                } else {
+                    Py_XSETREF(fusible_dtype, Py_NewRef(item));
+                }
+                Py_DECREF(item);
+            }
+            Py_DECREF(iter);
+            if (PyErr_Occurred()) {
+                return NULL;
+            }
+        } else if (PyArray_DescrCheck(args[1]) && ((PyArray_Descr *)args[1])->type_num == NPY_FLOAT) {
+            fusible_dtype_f32 = Py_NewRef(args[1]);
+        } else {
+            fusible_dtype = Py_NewRef(args[1]);
+        }
+    }
     Py_XSETREF(fusible_masks, args[0] == Py_None ? NULL : Py_NewRef(args[2]));
     Py_RETURN_NONE;
 }

@@ -185,7 +185,11 @@ def _fused_table() -> dict[str, tuple[Any, int, int, int]]:
     if _FUSED_CAPSULES is None:
         table: dict[str, tuple[Any, int, int, int]] = {}
         if _fused is not None and hasattr(_fused, "kernel_ptr"):
-            for idx, (name, vecs, scals, reduces) in enumerate(_fused.kernels()):
+            for idx, row in enumerate(_fused.kernels()):
+                name, vecs, scals, reduces = row[:4]
+                is_f32 = row[4] if len(row) > 4 else 0
+                if is_f32:
+                    continue
                 table[name] = (_fused.kernel_ptr(idx), vecs, scals, reduces)
         _FUSED_CAPSULES = table
     return _FUSED_CAPSULES
