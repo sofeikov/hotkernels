@@ -252,6 +252,58 @@ Key findings from the measurements:
 | **#597a `BITPACKED_INT`** | 16M narrow `int64` (`8, 12, 16, 20` bits) `sum`, `argmin`, `argmax`, comparison emitting `BITMASK`, `clip`, `searchsorted` (modeling `pandas_sales` and `mandelbrot2`) | Fused bitpacked kernels beat dense `hotkernels` by >= 2.0x at 8–16 bits and >= 1.5x at 20 bits at 16M DRAM-resident elements, 100% bit-exact. | Fall back to dense when block bit width `w > 24`. |
 | **#597b `ALP_FLOAT` spike** | 16M decimal `float64` (`price` 2-decimal, sensor 3-decimal, 0% and 2% exceptions) fused unpack + `sum`/`argmax`/comparison, 1-thread and 4-thread | >= 1.5x single-core AND >= 1.3x at `threads=4` over dense `hotkernels` on **both** ARM64 and x86-64, bit-exact pairwise `float64` output. | If exception patching or multi-core M1 Pro bandwidth drops fused ALP below 1.3x, close as **No-Go** and keep `float64` dense (or `DICTIONARY`/`RLE` when low-cardinality). |
 
+## Native measurements: bitpacked boolean masks (#594)
+
+All numbers below come from `uv run --group apps --group codebases python -m prototypes.lazy.programs.bitmask_bench` on two native hosts (best of 5 rounds). Every workload checks bit-exact equality against eager NumPy before timing:
+
+- **ARM64:** Apple M1 Pro, Python 3.13.12, NumPy 2.5.5 (`hotkernels`: 112 of 112 hooks).
+- **x86-64:** Intel Core i5-14600KF pinned to one P-core (`taskset -c 0`), Python 3.14.10 (`hotkernels`: 106 of 106 hooks).
+
+`Dense ms` runs `fuse.enable(bitmasks=False)`, which installs `hotkernels`. `Packed ms` runs `fuse.enable(bitmasks=True)` with 1-bit `Bitmask` intermediates and native SIMD kernels (ARM64 NEON or x86-64 AVX2/BMI2/POPCNT).
+
+### Microbenchmarks at 16,000,000 elements
+
+| Workload | M1 Pro NumPy ms | M1 Pro Dense ms | M1 Pro Packed ms | M1 Pro vs Dense | i5-14600KF NumPy ms | i5-14600KF Dense ms | i5-14600KF Packed ms | i5-14600KF vs Dense |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `range_and_count` | 18.378 | 9.348 | 5.179 | **1.80x** | 21.939 | 18.453 | 9.394 | **1.96x** |
+| `bit_chain_count` | 26.234 | 15.288 | 10.427 | **1.47x** | 38.067 | 29.794 | 18.849 | **1.58x** |
+| `mask_chain_count` (pre-built masks) | 4.544 | 4.909 | 0.546 | **9.00x** | 12.290 | 9.403 | 0.656 | **14.32x** |
+| `chain_any` | 11.684 | 5.779 | 4.706 | **1.23x** | 14.935 | 11.775 | 9.107 | **1.29x** |
+| `cmp_sum` | 14.727 | 5.984 | 2.879 | **2.08x** | 18.409 | 11.820 | 4.801 | **2.46x** |
+| `nonzero_0p5` (0.5% sel.) | 9.493 | 3.005 | 2.707 | **1.11x** | 6.952 | 5.622 | 4.664 | **1.21x** |
+| `nonzero_5` (5% sel.) | 19.173 | 3.470 | 3.519 | 0.99x | 15.556 | 5.875 | 5.263 | **1.12x** |
+| `nonzero_50` (50% sel.) | 16.604 | 4.898 | 4.414 | **1.11x** | 16.664 | 9.500 | 8.870 | **1.07x** |
+| `mask_nonzero_0p5` (pre-built mask) | 4.043 | 0.672 | 0.368 | **1.83x** | 2.169 | 0.533 | 0.284 | **1.88x** |
+| `mask_nonzero_5` (pre-built mask) | 13.665 | 1.088 | 1.188 | 0.92x | 10.677 | 0.960 | 0.818 | **1.17x** |
+| `compress_0p5` (0.5% sel.) | 12.594 | 5.773 | 3.546 | **1.63x** | 9.459 | 6.513 | 5.410 | **1.20x** |
+| `compress_5` (5% sel.) | 19.727 | 5.295 | 4.700 | **1.13x** | 19.852 | 9.888 | 9.085 | **1.09x** |
+| `compress_50` (50% sel.) | 80.271 | 6.690 | 8.175 | 0.82x | 63.844 | 12.810 | 13.723 | 0.93x |
+| `mask_compress_0p5` (pre-built mask) | 7.362 | 3.466 | 0.884 | **3.92x** | 3.357 | 1.735 | 0.843 | **2.06x** |
+| `where_f64` | 19.073 | 11.505 | 9.867 | **1.17x** | 57.536 | 21.183 | 18.139 | **1.17x** |
+| `maskfill_f64` | 21.436 | 8.122 | 10.889 | 0.75x | 30.974 | 15.614 | 22.116 | 0.71x |
+
+### Corpus targets and dense mask-free guards (`large` size)
+
+| Program | Role | M1 Pro NumPy ms | M1 Pro Dense ms | M1 Pro Packed ms | M1 Pro vs Dense | i5-14600KF NumPy ms | i5-14600KF Dense ms | i5-14600KF Packed ms | i5-14600KF vs Dense |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `azimint_naive` | target | 174.41 | 105.44 | 77.78 | **1.36x** | 56.44 | 41.02 | 66.62 | 0.62x |
+| `mandelbrot2` | target | 166.31 | 142.12 | 151.03 | 0.94x | 135.96 | 127.17 | 147.66 | 0.86x |
+| `dlfs_convnet` | target | 622.29 | 603.66 | 560.19 | **1.08x** | 822.56 | 695.66 | 696.95 | 1.00x |
+| `veros_eos` | guard | 124.06 | 74.99 | 74.27 | 1.01x | 250.18 | 95.70 | 95.95 | 1.00x |
+| `pvlib_solar` | guard | 2033.76 | 1813.59 | 1847.23 | 0.98x | 2881.47 | 2237.15 | 2237.62 | 1.00x |
+| `hdiff` | guard | 73.53 | 33.68 | 31.19 | **1.08x** | 260.55 | 62.68 | 65.69 | 0.95x |
+| `cavity_flow` | guard | 176.41 | 62.23 | 64.49 | 0.97x | 210.82 | 60.05 | 60.52 | 0.99x |
+
+### What changed in the building
+
+- **Chained bitwise/count pipeline (`mask_chain_count`):** 0.546 ms on M1 Pro (**9.00x** vs `hotkernels`, **8.33x** vs NumPy) and 0.656 ms on i5-14600KF (**14.32x** vs `hotkernels`, **18.72x** vs NumPy), well above the 4.0x threshold on both architectures.
+- **Sparse `nonzero`:** Pre-built `mask_nonzero_0p5` reaches **11.00x** vs NumPy (**1.83x** vs `hotkernels`) on M1 Pro and **7.64x** vs NumPy (**1.88x** vs `hotkernels`) on i5-14600KF. Pre-built `mask_nonzero_5` reaches **11.50x** vs NumPy (**0.92x** vs `hotkernels`) on M1 Pro and **13.05x** vs NumPy (**1.17x** vs `hotkernels`) on i5-14600KF.
+- **Sparse `compress`:** Pre-built `mask_compress_0p5` reaches **3.92x** vs `hotkernels` on M1 Pro and **2.06x** vs `hotkernels` on i5-14600KF; end-to-end `compress_0p5` reaches **1.63x** and **1.20x** vs `hotkernels`.
+- **Unsigned IEEE-754 interval fast path:** For strictly positive finite `float64` bounds, ARM64 NEON `bm_cmp_range_f64` uses 2-op integer range math (`sub` + unsigned compare), which is bit-exact for all $2^{64}$ IEEE-754 bit patterns including `-0.0`, `±inf`, and NaNs. On 1,000 × 200K `f64` positive bins this runs at 61.9 GB/s (25.86 ms vs 35.82 ms with FP compares).
+- **`bm_compress` tail-zero bounds fix:** Linux glibc malloc caught a buffer overflow in `DEFINE_COMPRESS` when a word with more than 16 set bits ended in zero bits. Stopping the loop at `64 - __builtin_clzll(bits)` prevents any write past the output array on all architectures.
+- **`azimint_naive` overhead:** At `corpus.LARGE` (`N = 200,000 × 1,000` bins), `res[i] = values_r12.mean()` triggers 1,000 per-bin `compute()` calls. Pure C range+compress takes ~32 ms on M1 Pro versus ~58 ms in `hotkernels`, while Python planning and dispatch add ~35 ms fixed overhead. On i5-14600KF, 1.6 MB arrays stay inside L2/L3 cache so that fixed per-bin Python overhead dominates (`66.62 ms` packed vs `41.02 ms` dense).
+- **Dense mask-free guards:** `_plan_bitmasks` exits on the first pass when a graph has no boolean or `BITMASK` node. All guards stay flat on i5-14600KF (`veros_eos` 1.00x, `pvlib_solar` 1.00x, `cavity_flow` 0.99x, `hdiff` 0.95x) and M1 Pro (`1.01x`, `0.98x`, `0.97x`, `1.08x`).
+
 ## Related work
 
 - **Column-oriented compressed execution:** C-Store [[5]](#ref-5) showed that running predicates and aggregations directly over RLE and dictionary-encoded columns avoids decompression traffic. MonetDB/X100 introduced PFOR and PFOR-DELTA [[6]](#ref-6) to trade a small CPU unpack cost for large RAM-to-cache bandwidth reductions.
