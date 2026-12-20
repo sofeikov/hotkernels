@@ -333,7 +333,6 @@ typedef struct {
     pthread_mutex_t work_lock;
     pthread_cond_t work_cv;
     pthread_cond_t done_cv;
-    int atfork_registered;
     int n_workers;
     pthread_t workers[POOL_MAX_THREADS];
     pool_job_fn job_fn;
@@ -356,7 +355,6 @@ static fused_thread_pool g_pool = {
     .work_lock = PTHREAD_MUTEX_INITIALIZER,
     .work_cv = PTHREAD_COND_INITIALIZER,
     .done_cv = PTHREAD_COND_INITIALIZER,
-    .atfork_registered = 0,
     .n_workers = 0,
     .configured_threads = 1,
     .min_elements = DEFAULT_PARALLEL_MIN_ELEMENTS,
@@ -405,17 +403,23 @@ static void async_atfork_child(void);
 static void async_shutdown(void);
 #endif
 
+/* Declared early so `pool_atfork_*` guards the buffer pool mutex beside `g_pool` and `g_async`. */
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t fused_atfork_once = PTHREAD_ONCE_INIT;
+
 static void
 pool_atfork_prepare(void)
 {
     async_atfork_prepare();
     pthread_mutex_lock(&g_pool.dispatch_lock);
     pthread_mutex_lock(&g_pool.work_lock);
+    pthread_mutex_lock(&pool_lock);
 }
 
 static void
 pool_atfork_parent(void)
 {
+    pthread_mutex_unlock(&pool_lock);
     pthread_mutex_unlock(&g_pool.work_lock);
     pthread_mutex_unlock(&g_pool.dispatch_lock);
     async_atfork_parent();
@@ -427,6 +431,7 @@ pool_atfork_child(void)
     async_atfork_child();
     pthread_mutex_init(&g_pool.dispatch_lock, NULL);
     pthread_mutex_init(&g_pool.work_lock, NULL);
+    pthread_mutex_init(&pool_lock, NULL);
     pthread_cond_init(&g_pool.work_cv, NULL);
     pthread_cond_init(&g_pool.done_cv, NULL);
     g_pool.n_workers = 0;
@@ -508,12 +513,21 @@ pool_worker_main(void *arg)
 }
 
 static void
+fused_register_atfork_impl(void)
+{
+    pthread_atfork(pool_atfork_prepare, pool_atfork_parent, pool_atfork_child);
+}
+
+static void
+fused_register_atfork(void)
+{
+    pthread_once(&fused_atfork_once, fused_register_atfork_impl);
+}
+
+static void
 pool_ensure_workers_locked(int needed_workers)
 {
-    if (!g_pool.atfork_registered) {
-        pthread_atfork(pool_atfork_prepare, pool_atfork_parent, pool_atfork_child);
-        g_pool.atfork_registered = 1;
-    }
+    fused_register_atfork();
     if (needed_workers > POOL_MAX_THREADS - 1) {
         needed_workers = POOL_MAX_THREADS - 1;
     }
@@ -5874,10 +5888,7 @@ async_worker_main(void *arg)
 static int
 async_ensure_worker_locked(void)
 {
-    if (!g_pool.atfork_registered) {
-        pthread_atfork(pool_atfork_prepare, pool_atfork_parent, pool_atfork_child);
-        g_pool.atfork_registered = 1;
-    }
+    fused_register_atfork();
     if (g_async.started) {
         return 0;
     }
@@ -6536,6 +6547,24 @@ fused_async_is_done(PyObject *module, PyObject *arg)
 }
 
 static PyObject *
+fused_async_kept_refs(PyObject *module, PyObject *arg)
+{
+    (void)module;
+    if (!PyCapsule_CheckExact(arg)) {
+        PyErr_SetString(PyExc_TypeError, "async_kept_refs(capsule) takes an async job capsule");
+        return NULL;
+    }
+    async_job *job = (async_job *)PyCapsule_GetPointer(arg, ASYNC_JOB_CAPSULE);
+    if (job == NULL) {
+        return NULL;
+    }
+    if (job->kept_refs == NULL) {
+        Py_RETURN_NONE;
+    }
+    return Py_NewRef(job->kept_refs);
+}
+
+static PyObject *
 fused_async_drain(PyObject *module, PyObject *Py_UNUSED(ignored))
 {
     (void)module;
@@ -6591,6 +6620,13 @@ fused_async_is_done(PyObject *module, PyObject *arg)
 {
     (void)module; (void)arg;
     Py_RETURN_TRUE;
+}
+
+static PyObject *
+fused_async_kept_refs(PyObject *module, PyObject *arg)
+{
+    (void)module; (void)arg;
+    Py_RETURN_NONE;
 }
 
 static PyObject *
@@ -6681,7 +6717,6 @@ typedef struct {
     size_t offset;
 } pool_cached_block;
 
-static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static size_t pool_page_size = 4096U;
 static size_t pool_cap_bytes = POOL_DEFAULT_CAP_BYTES;
 static int pool_caching = 0;
@@ -7089,6 +7124,7 @@ fused_pool_enable(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
         }
         cap = (size_t)given;
     }
+    fused_register_atfork();
     pool_cached_block evicted[POOL_MAX_BLOCKS];
     size_t evicted_count = 0;
     pthread_mutex_lock(&pool_lock);
@@ -7403,6 +7439,8 @@ static PyMethodDef methods[] = {
      "async_wait(capsule) -> (raised, faulted, dep_faulted, declined, committed, reduce_total)"},
     {"async_is_done", fused_async_is_done, METH_O,
      "async_is_done(capsule) -> bool"},
+    {"async_kept_refs", fused_async_kept_refs, METH_O,
+     "async_kept_refs(capsule) -> tuple of kept references or None"},
     {"async_drain", fused_async_drain, METH_NOARGS,
      "async_drain() -> block until the background async worker queue is empty"},
     {"async_queue_depth", fused_async_queue_depth, METH_NOARGS,

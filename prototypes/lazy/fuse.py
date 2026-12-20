@@ -3516,7 +3516,10 @@ def _plan_nodes(todo: list[Node], dry_run: bool = False, skip: set[int] | None =
     effective_skip = set(skip) if skip else None
     if _async_inflight and not dry_run:
         taking = {node.number for node in todo}
-        active_roots = [node for node in todo if node.number in _async_inflight]
+        active_roots = [
+            node for node in todo
+            if node.number in _async_inflight and (effective_skip is None or node.number not in effective_skip)
+        ]
         if active_roots:
             unread: dict[int, int] = {}
             uses = count_uses(todo, unread)
@@ -4649,11 +4652,32 @@ def get_threads() -> int:
     return int(_fused.get_threads())
 
 
-def _guard_inputs(arrays: Iterable[Any]) -> tuple[np.ndarray, ...]:
-    """Mark unique writable `np.ndarray` inputs read-only while an async job reads them.
+def _shares_base(arr: Any, base: np.ndarray | None) -> bool:
+    """Return whether `arr` is `base` or a view whose `.base` chain leads to `base`.
+
+    Args:
+        arr: Candidate array operand.
+        base: Target base array being written in place, or None.
+
+    Returns:
+        True when `base` is an array and `arr` shares it directly or through views.
+    """
+    if base is None:
+        return False
+    cur = arr
+    while type(cur) is np.ndarray:
+        if cur is base:
+            return True
+        cur = cur.base
+    return False
+
+
+def _guard_inputs(arrays: Iterable[Any], exclude: np.ndarray | None = None) -> tuple[np.ndarray, ...]:
+    """Mark unique writable `np.ndarray` inputs and their `.base` chains read-only while an async job reads them.
 
     Args:
         arrays: Operands supplied to the background worker.
+        exclude: Optional base array being written in place (never marked read-only).
 
     Returns:
         Tuple of unique `np.ndarray` objects whose guard count was incremented.
@@ -4663,20 +4687,22 @@ def _guard_inputs(arrays: Iterable[Any]) -> tuple[np.ndarray, ...]:
     seen: set[int] = set()
     guarded: list[np.ndarray] = []
     for item in arrays:
-        if type(item) is not np.ndarray:
-            continue
-        key = id(item)
-        if key in seen:
-            continue
-        seen.add(key)
-        entry = _guarded_inputs.get(key)
-        if entry is not None:
-            entry[1] += 1
-            guarded.append(item)
-        elif item.flags.writeable:
-            _fused.async_set_writeable(item, False)
-            _guarded_inputs[key] = [item, 1]
-            guarded.append(item)
+        cur: Any = item
+        while type(cur) is np.ndarray:
+            if exclude is not None and cur is exclude:
+                break
+            key = id(cur)
+            if key not in seen:
+                seen.add(key)
+                entry = _guarded_inputs.get(key)
+                if entry is not None:
+                    entry[1] += 1
+                    guarded.append(cur)
+                elif cur.flags.writeable:
+                    _fused.async_set_writeable(cur, False)
+                    _guarded_inputs[key] = [cur, 1]
+                    guarded.append(cur)
+            cur = cur.base
     return tuple(guarded)
 
 
@@ -4744,7 +4770,8 @@ class _AsyncJob:
         self.guards_released = False
         self.released = False
         # The array representing this job's result for downstream async chaining.
-        self.result_array: np.ndarray | None = commit_base if commit_base is not None else out
+        # Uncommitted `Result.STORE` holds only the written slice in `out`, never the full array.
+        self.result_array: np.ndarray | None = commit_base if result_kind == Result.STORE else out
         self.root_ref = weakref.ref(root_node, self._on_gc)
 
     def release_guards(self) -> None:
@@ -4824,10 +4851,6 @@ class _AsyncGroup:
             job.release_guards()
             job.capsule = None
             job.root_ref = None
-        if node.origin in _flagged:
-            job.out = job.commit_base = job.result_array = job.target = None
-            self.status, self.reason = STATUS_GIVEN_UP, REASON_FLAGGED
-            return False
         if declined:
             ASYNC_STATS.declined_layout += 1
             STATS.declined += 1
@@ -4875,6 +4898,7 @@ class _AsyncGroup:
             STATS.calls[name] = STATS.calls.get(name, 0) + 1
         STATS.fused_nodes += len(self.members)
         job.out = job.commit_base = job.result_array = job.target = None
+        self.sources, self.members = (), ()
         return True
 
 
@@ -4963,64 +4987,83 @@ def _async_resolve_source(source: Any, deps: dict[int, Any]) -> tuple[Any, bool]
     return val, True
 
 
-def _async_check_commit(root: Node, group: _Group, deps: dict[int, Any]) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Check whether a `Result.STORE` async group may commit directly into an exclusively owned array.
+def _async_check_commit(root: Node, group: _Group) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Check whether a `Result.STORE` async group may commit directly into a computed array.
 
     Args:
-        root: The `Result.STORE` write node.
+        root: The `Result.STORE` write node whose target operand is already computed.
         group: The planned `_Group`.
-        deps: Map from dependency job node number to its C capsule; updated when chaining.
 
     Returns:
         `(commit_view, commit_base)` when exclusive ownership holds, otherwise `(None, None)`.
     """
     old = root.args[0]
-    if type(old) is not Node or old.failure is not None or old.exposed or group.target is None:
+    if type(old) is not Node or old.operation is not None or old.failure is not None or old.exposed or group.target is None:
         return None, None
-    if old.operation is None:
-        held = group._held(root)
-        apart = group._apart(root)
-        del old
-        if not evaluate.reusable(root, held, apart):
-            return None, None
-        base = root.args[0].value
-        return group.target.of(base), base
-    old_job = _async_inflight.get(old.number)
-    if old_job is None or old_job.result_array is None:
-        return None, None
-    if old_job.result_kind == Result.STORE and old_job.commit_base is None:
-        return None, None
-    # Exclusive ownership check for an in-flight `old` node: mirror `evaluate.reusable`'s node refcount rule.
-    base = old_job.result_array
     held = group._held(root)
-    nodes, arrays = evaluate._old_contents(root)
-    spare_arrays = arrays - evaluate._ALONE[1]
+    apart = group._apart(root)
     del old
-    if nodes - held > evaluate._ALONE[0] or spare_arrays < 0:
+    if not evaluate.reusable(root, held, apart):
         return None, None
-    # Only allow chaining commit when no unexpected view references `base` outside the group.
-    if spare_arrays > 0:
-        written_view = group.target.of(base)
-        written_bytes = _bytes_of(written_view)
-        if written_bytes is None:
-            return None, None
-        allowed_views = 0
-        seen_views: set[int] = set()
-        for source in group.sources:
-            if type(source) is Node and source.number not in seen_views and source.operation is None:
-                val = source.value
-                if type(val) is np.ndarray and val.base is base:
-                    seen_views.add(source.number)
-                    read_bytes = _bytes_of(val)
-                    if (read_bytes is not None and (read_bytes[1] <= written_bytes[0] or written_bytes[1] <= read_bytes[0])) \
-                            or _disjoint_columns(written_view, val):
-                        allowed_views += 1
-        # `old_job` holds one ref to `base` (`result_array`) and either `out` or `commit_base`, plus C `kept_refs`.
-        # With live external refcounts on an in-flight buffer, fall back safely to temp + copy on gather.
-        return None, None
-    # `spare_arrays == 0` is impossible while `old_job` holds `base`; require exact in-flight owner count.
-    deps[old_job.node_number] = old_job.capsule
+    base = root.args[0].value
     return group.target.of(base), base
+
+
+def _async_audit_info() -> tuple[dict[int, int], dict[int, set[int]], int]:
+    """Report extra array references, view links, and eager outputs held by async dispatch.
+
+    Returns:
+        `(extra_refs, extra_views, extra_boundary_bytes)` containing only plain integers and sets of ints,
+        so `graph.pending_memory_audit()` retains no array references.
+    """
+    extra_refs: dict[int, int] = {}
+    extra_views: dict[int, set[int]] = {}
+    extra_boundary = 0
+
+    def _record_array(obj: Any) -> None:
+        """Record one exact ndarray slot or its `.base` view chain."""
+        if type(obj) is not np.ndarray:
+            return
+        if isinstance(obj.base, np.ndarray):
+            cur: Any = obj
+            while type(cur) is np.ndarray and isinstance(cur.base, np.ndarray):
+                nxt = cur.base
+                nid = id(nxt)
+                views = extra_views.get(nid)
+                if views is None:
+                    extra_views[nid] = {id(cur)}
+                else:
+                    views.add(id(cur))
+                cur = nxt
+        else:
+            oid = id(obj)
+            extra_refs[oid] = extra_refs.get(oid, 0) + 1
+
+    def _record_obj(obj: Any) -> None:
+        """Recursively record ndarray references inside tuples held by C capsules."""
+        if type(obj) is np.ndarray:
+            _record_array(obj)
+        elif type(obj) is tuple:
+            for item in obj:
+                _record_obj(item)
+
+    for entry in _guarded_inputs.values():
+        _record_array(entry[0])
+    get_kept = getattr(_fused, "async_kept_refs", None) if _fused is not None else None
+    for job in _async_inflight.values():
+        for arr in job.guarded:
+            _record_array(arr)
+        _record_array(job.out)
+        _record_array(job.commit_base)
+        _record_array(job.result_array)
+        if get_kept is not None and job.capsule is not None:
+            kept = get_kept(job.capsule)
+            if kept is not None:
+                _record_obj(kept)
+        if job.result_kind == Result.ARRAY and job.out is not None and job.out.nbytes >= graph.WATERMARK_MIN_BYTES:
+            extra_boundary += job.out.nbytes
+    entry = job = arr = kept = None
+    return extra_refs, extra_views, extra_boundary
 
 
 def _try_submit_async(root: Node) -> bool:
@@ -5086,10 +5129,10 @@ def _try_submit_async(root: Node) -> bool:
     commit_base: np.ndarray | None = None
     capsule: Any = None
     if group.kernel is not None:
-        guarded = _guard_inputs(operands[:group.kernel.vectors])
+        guarded = _guard_inputs(operands)
         capsule = _fused.async_submit_reduce(group.kernel.index, operands, group.watched & group.can_raise, dep_tuple)
     elif group.result in REDUCTIONS:
-        guarded = _guard_inputs(operands[:group.arrays])
+        guarded = _guard_inputs(operands)
         capsule = _fused.async_submit_reduce_program(group.steps, group.arrays, operands, BLOCK_ELEMENTS,
                                                      group.watched & group.can_raise, dep_tuple)
     elif group.result == Result.STORE:
@@ -5097,7 +5140,7 @@ def _try_submit_async(root: Node) -> bool:
             return False
         if root.args[0].operation is None:
             target_shape = group.target.of(root.args[0].value).shape
-            commit_view, commit_base = _async_check_commit(root, group, deps)
+            commit_view, commit_base = _async_check_commit(root, group)
         else:
             old = root.args[0]
             old_job = _async_inflight.get(old.number)
@@ -5119,8 +5162,8 @@ def _try_submit_async(root: Node) -> bool:
         dep_tuple = tuple(deps.values()) if deps else None
         like = _out_of_order(operands, target_shape)
         out = np.empty_like(like) if like is not None else np.empty(target_shape)
-        guard_list = [op for op in operands[:group.arrays] if op is not commit_base and getattr(op, "base", None) is not commit_base]
-        guarded = _guard_inputs(guard_list)
+        guard_list = [op for op in operands if type(op) is np.ndarray and not _shares_base(op, commit_base)]
+        guarded = _guard_inputs(guard_list, exclude=commit_base)
         if commit_view is not None and commit_base is not None:
             capsule = _fused.async_submit_program(group.compiled, operands, out, BLOCK_ELEMENTS,
                                                   group.watched & group.can_raise, dep_tuple, commit_view, commit_base)
@@ -5130,7 +5173,7 @@ def _try_submit_async(root: Node) -> bool:
     else:
         like = _out_of_order(operands, group.shape)
         out = np.empty_like(like) if like is not None else np.empty(group.shape)
-        guarded = _guard_inputs(operands[:group.arrays])
+        guarded = _guard_inputs(operands)
         capsule = _fused.async_submit_program(group.compiled, operands, out, BLOCK_ELEMENTS,
                                               group.watched & group.can_raise, dep_tuple)
     if capsule is None:
@@ -5142,6 +5185,8 @@ def _try_submit_async(root: Node) -> bool:
                     group.watched & group.can_raise, tuple(group.names), inner_numbers, group.shape,
                     guarded, root)
     _async_inflight[root.number] = job
+    if group.result == Result.ARRAY and out is not None:
+        graph.note_extra_boundary_bytes(out.nbytes)
     ASYNC_STATS.submitted += 1
     if deps:
         ASYNC_STATS.chained += 1
@@ -5212,16 +5257,29 @@ def _on_deferred(node: Node) -> None:
 
 
 def _async_cancel_all() -> None:
-    """Drain the async worker, restore all input guards, and clear in-flight bookkeeping."""
+    """Drain the async worker, settle committed in-place stores, restore guards, and clear bookkeeping."""
     global _async_enabled
     _async_enabled = False
     graph.on_deferred = None
+    graph.async_audit_hook = None
     if _fused is not None and hasattr(_fused, "async_drain"):
         _fused.async_drain()
     jobs = list(_async_inflight.values())
     _async_inflight.clear()
     _async_depth.clear()
-    for job in jobs:
+    for job in sorted(jobs, key=lambda item: item.node_number):
+        if (not job.released and job.capsule is not None and job.result_kind == Result.STORE
+                and job.commit_base is not None and _fused is not None and hasattr(_fused, "async_wait")):
+            _raised, faulted, _dep_faulted, declined, committed, _total = _fused.async_wait(job.capsule)
+            if committed and not faulted and not declined:
+                root = job.root_ref() if job.root_ref is not None else None
+                if root is not None and root.pending:
+                    old = root.args[0]
+                    if type(old) is Node:
+                        old.value = None
+                    root.value = job.commit_base
+                    graph.settle(root)
+                root = old = None
         job.released = True
         job.release_guards()
         job.capsule = None
@@ -5273,6 +5331,7 @@ def set_async_dispatch(enabled: bool, min_elements: int | None = None) -> bool:
         return False
     _async_enabled = True
     graph.on_deferred = _on_deferred
+    graph.async_audit_hook = _async_audit_info
     return True
 
 
@@ -5398,8 +5457,9 @@ def disable(keep_pool: bool = False) -> None:
             cached blocks warm for the next `enable()` (used by timing tools
             that alternate between NumPy and fused rounds of one program).
     """
-    global _installed_here, _saved_watermark
+    global _installed_here, _saved_watermark, _async_min_elements
     _async_cancel_all()
+    _async_min_elements = DEFAULT_ASYNC_MIN_ELEMENTS
     if _saved_watermark is not None:
         graph.MEMORY_WATERMARK = _saved_watermark
         _saved_watermark = None
