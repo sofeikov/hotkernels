@@ -644,6 +644,43 @@ def encode_rle(arr: Any, *, max_ratio: float = 0.10, probe_size: int = 4_096,
     return from_rle(values, run_ends, shape=dense.shape, strict=strict, exposed=False)
 
 
+def encode_bitpacked_int(arr: Any, *, mode: str = "auto", max_bit_width: int = 24,
+                         probe_size: int = 4_096, strict: bool = False) -> "LazyArray":
+    """Opt-in block-bitpack an `int64` array using FOR or DELTA encoding.
+
+    Runs a fast prefix width probe (`compressed._bp_probe_fn`) before scanning
+    the full buffer. Falls back cleanly to a dense `LazyArray` when the dtype
+    is not `int64`, the C encoder is unavailable, or the probed width exceeds
+    `max_bit_width`.
+
+    Args:
+        arr: Input array-like integer data.
+        mode: Encoding mode: ``"auto"``, ``"for"``, or ``"delta"``.
+        max_bit_width: Maximum probed bit width allowed before falling back to dense.
+        probe_size: Number of leading elements examined during the fast prefix probe.
+        strict: Forwarded to the returned `LazyArray`.
+
+    Returns:
+        A `LazyArray` backed by `BitpackedInt`, or a dense `LazyArray` on fallback.
+    """
+    if mode not in ("auto", "for", "delta"):
+        raise ValueError(f"mode must be 'auto', 'for', or 'delta', got {mode!r}")
+    dense = np.ascontiguousarray(arr)
+    if (dense.dtype != np.dtype(np.int64) or dense.size == 0
+            or compressed._bp_encode_fn is None or compressed._bp_probe_fn is None):
+        return wrap(dense, "encode_bitpacked_int", strict=strict, owned=False)
+    flat = dense.ravel()
+    pn = min(int(probe_size), flat.size)
+    if pn > 0 and max_bit_width < 64:
+        probed = compressed._bp_probe_fn(flat[:pn])
+        if probed is not None and probed[0] > max_bit_width:
+            return wrap(dense, "encode_bitpacked_int", strict=strict, owned=False)
+    forced_mode = -1 if mode == "auto" else (compressed.BP_MODE_FOR if mode == "for" else compressed.BP_MODE_DELTA)
+    payload, bases, bit_widths, modes, offsets, sorted_blocks = compressed._bp_encode_fn(flat, forced_mode)
+    bp = compressed.BitpackedInt(payload, bases, bit_widths, modes, offsets, dense.shape, dense.size, sorted_blocks)
+    return wrap_compressed(bp, "encode_bitpacked_int", strict=strict, exposed=False)
+
+
 def gather(*arrays: Any) -> tuple:
     """Compute several lazy arrays in one walk of the graph.
 

@@ -54,7 +54,9 @@ import numpy as np
 import shaperules
 
 from . import array, compressed, evaluate, graph, laws, namespace, rules
-from .compressed import Arange, Bitmask, Broadcast, Constant, Dictionary, Repeat, RepKind, RLE, RLELinear
+from .compressed import (
+    Arange, Bitmask, BitpackedInt, Broadcast, Constant, Dictionary, Repeat, RepKind, RLE, RLELinear,
+)
 from .graph import Node
 
 # The element type every operand and result of a fused expression has.
@@ -4654,14 +4656,146 @@ def _try_natural_rle_repeat(node: Node, quiet: Any) -> bool:
     return True
 
 
+def _eval_bitpacked_node(node: Node, quiet: Any = None) -> bool:
+    """Execute a node with a `BitpackedInt` operand directly on FOR/DELTA blocks."""
+    if _fused is None or not hasattr(_fused, "bitpacked_sum_i64"):
+        return False
+    op = node.operation
+    args = node.args
+    vals = [_sym_unwrap_value(a) for a in args]
+    types = [type(v) for v in vals]
+
+    # Single-operand reductions: sum, argmin, argmax.
+    if len(args) == 1 and types[0] is BitpackedInt and not node.kwargs:
+        bp: BitpackedInt = vals[0]
+        if op is np.sum and node.dtype == np.dtype(np.int64):
+            if bp.size == 0:
+                _bm_settle(node, np.int64(0), RepKind.DENSE, quiet)
+                return True
+            total = _fused.bitpacked_sum_i64(
+                bp.payload, bp.bases, bp.bit_widths, bp.modes, bp.offsets, bp.size,
+            )
+            _bm_settle(node, np.int64(total), RepKind.DENSE, quiet)
+            return True
+        if op is np.argmin and bp.size > 0:
+            idx = _fused.bitpacked_argmin_i64(
+                bp.payload, bp.bases, bp.bit_widths, bp.modes, bp.offsets, bp.size,
+            )
+            _bm_settle(node, np.int64(idx), RepKind.DENSE, quiet)
+            return True
+        if op is np.argmax and bp.size > 0:
+            idx = _fused.bitpacked_argmax_i64(
+                bp.payload, bp.bases, bp.bit_widths, bp.modes, bp.offsets, bp.size,
+            )
+            _bm_settle(node, np.int64(idx), RepKind.DENSE, quiet)
+            return True
+        return False
+
+    # `np.searchsorted(bp, needles, side=...)` on sorted 1D blocks.
+    if op is np.searchsorted and types and types[0] is BitpackedInt and len(args) in (2, 3):
+        bp = vals[0]
+        if not bp.sorted_blocks or len(bp.shape) != 1:
+            return False
+        kw = node.kwargs
+        if kw and not set(kw).issubset({"side", "sorter"}):
+            return False
+        if kw.get("sorter") is not None:
+            return False
+        side = vals[2] if len(args) == 3 else kw.get("side", "left")
+        if side not in ("left", "right"):
+            return False
+        side_right = 1 if side == "right" else 0
+        raw_needles = vals[1]
+        is_scalar = False
+        if isinstance(raw_needles, (int, np.integer)) and not isinstance(raw_needles, bool):
+            iv = int(raw_needles)
+            if not (_BM_I64_MIN <= iv <= _BM_I64_MAX):
+                return False
+            needles_arr = np.array([iv], dtype=np.int64)
+            is_scalar = True
+        elif (type(raw_needles) is np.ndarray and raw_needles.dtype == np.dtype(np.int64)
+              and raw_needles.flags.c_contiguous):
+            needles_arr = raw_needles
+        else:
+            return False
+        out = _fused.bitpacked_searchsorted_i64(
+            bp.payload, bp.bases, bp.bit_widths, bp.modes, bp.offsets, bp.size,
+            needles_arr, side_right,
+        )
+        if out is None:
+            return False
+        result = np.int64(out[0]) if is_scalar else out
+        _bm_settle(node, result, RepKind.DENSE, quiet)
+        return True
+
+    # `np.clip(bp, lo, hi)` with integer scalar bounds (`lo <= hi`).
+    if op is np.clip and len(args) == 3 and types[0] is BitpackedInt and not node.kwargs:
+        bp = vals[0]
+        if node.dtype != np.dtype(np.int64):
+            return False
+        lo_raw, hi_raw = vals[1], vals[2]
+        if lo_raw is None:
+            lo = _BM_I64_MIN
+        elif isinstance(lo_raw, (int, np.integer)) and not isinstance(lo_raw, bool):
+            lo = int(lo_raw)
+        else:
+            return False
+        if hi_raw is None:
+            hi = _BM_I64_MAX
+        elif isinstance(hi_raw, (int, np.integer)) and not isinstance(hi_raw, bool):
+            hi = int(hi_raw)
+        else:
+            return False
+        if not (_BM_I64_MIN <= lo <= _BM_I64_MAX and _BM_I64_MIN <= hi <= _BM_I64_MAX) or lo > hi:
+            return False
+        if bp.size == 0:
+            _bm_settle(node, np.empty(bp.shape, dtype=np.int64), RepKind.DENSE, quiet)
+            return True
+        flat = _fused.bitpacked_clip_i64(
+            bp.payload, bp.bases, bp.bit_widths, bp.modes, bp.offsets, bp.size, lo, hi,
+        )
+        out = flat.reshape(bp.shape) if flat.shape != bp.shape else flat
+        _bm_settle(node, out, RepKind.DENSE, quiet)
+        return True
+
+    # Scalar comparisons emitting a packed `Bitmask`.
+    if op in _BM_CMP_CODES and not node.kwargs and len(args) == 2 and _bitmasks_enabled and node.dtype == BOOLEAN:
+        a, b = vals
+        ta, tb = types
+        cmp_code = _BM_CMP_CODES[op]
+        if ta is BitpackedInt and isinstance(b, (int, np.integer)) and not isinstance(b, bool):
+            bp = a
+            scalar = int(b)
+        elif tb is BitpackedInt and isinstance(a, (int, np.integer)) and not isinstance(a, bool):
+            bp = b
+            scalar = int(a)
+            cmp_code = _BM_CMP_FLIP[cmp_code]
+        else:
+            return False
+        if not (_BM_I64_MIN <= scalar <= _BM_I64_MAX):
+            return False
+        words = _fused.bitpacked_cmp_bitmask_i64(
+            bp.payload, bp.bases, bp.bit_widths, bp.modes, bp.offsets, bp.size, cmp_code, scalar,
+        )
+        _bm_settle(node, Bitmask(words, bp.shape, bp.size, clean=True), RepKind.BITMASK, quiet)
+        return True
+
+    return False
+
+
 def _eval_compressed_node(node: Node, quiet: Any = None) -> bool:
-    """Execute one bitmask, symbolic, dictionary, or RLE node via SIMD kernels or O(1)/O(|D|)/O(R) paths.
+    """Execute one bitmask, symbolic, dictionary, RLE, or bitpacked node via SIMD kernels or O(1)/O(|D|)/O(R) paths.
 
     Returns:
         True when `node` was computed and settled. False when preconditions fail
         and `evaluate._compute_one` should fall back to dense NumPy.
     """
     if _compressed_ops_enabled:
+        for arg in node.args:
+            if type(arg) is Node and arg.rep == RepKind.BITPACKED_INT:
+                if _eval_bitpacked_node(node, quiet):
+                    return True
+                break
         has_dict_rle = any(type(arg) is Node and arg.rep in (RepKind.DICTIONARY, RepKind.RLE) for arg in node.args)
         if has_dict_rle:
             for arg in node.args:
@@ -7217,9 +7351,16 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
             _fused.rle_materialize, _fused.rle_cumsum_materialize,
         )
         compressed.set_probe_kernels(_fused.prefix_probe_dict, _fused.prefix_probe_rle)
+        if hasattr(_fused, "bitpacked_encode_i64"):
+            compressed.set_bitpacked_kernels(
+                _fused.bitpacked_encode_i64, _fused.bitpacked_decode_i64, _fused.bitpacked_probe_width_i64,
+            )
+        else:
+            compressed.set_bitpacked_kernels(None, None, None)
     else:
         compressed.set_dict_rle_kernels(None, None, None, None)
         compressed.set_probe_kernels(None, None)
+        compressed.set_bitpacked_kernels(None, None, None)
     if _bitmasks_enabled or _symbolic_enabled or _compressed_ops_enabled:
         evaluate.compressed_eval = _eval_compressed_node
     else:
@@ -7267,6 +7408,7 @@ def disable(keep_pool: bool = False) -> None:
     compressed.set_kernels(None, None)
     compressed.set_dict_rle_kernels(None, None, None, None)
     compressed.set_probe_kernels(None, None)
+    compressed.set_bitpacked_kernels(None, None, None)
     array.set_bitmasks(False)
     evaluate.compressed_eval = None
     if _saved_watermark is not None:
