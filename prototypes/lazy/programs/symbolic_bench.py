@@ -9,9 +9,12 @@ Run with:
 """
 from __future__ import annotations
 
+import json
 import logging
 import platform
 import resource
+import subprocess
+import sys
 import time
 import warnings
 from dataclasses import dataclass
@@ -201,15 +204,27 @@ def _run_microbenchmarks(n: int, rounds: int) -> list[MicroRow]:
 def _load_programs() -> dict[str, Any]:
     """Load corpus and codebase programs by name."""
     all_progs: dict[str, Any] = {}
-    for prog in corpus.PROGRAMS:
+    for prog in corpus.by_name():
         all_progs[prog.name] = prog
-    for prog in codebases.PROGRAMS:
+    for prog in codebases.programs():
         all_progs[prog.name] = prog
     return all_progs
 
 
+def _measure_single_subprocess(name: str, mode: str, rounds: int) -> tuple[float, float]:
+    """Run one `(program, mode)` in a fresh subprocess to isolate its true peak RSS."""
+    cmd = [sys.executable, "-m", "prototypes.lazy.programs.symbolic_bench",
+           "--single", name, "--mode", mode, "--rounds", str(rounds)]
+    proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("RESULT_JSON:"):
+            data = json.loads(line[len("RESULT_JSON:"):])
+            return float(data["ms"]), float(data["rss_mb"])
+    raise RuntimeError(f"missing RESULT_JSON from subprocess for {name}/{mode}: {proc.stdout}\n{proc.stderr}")
+
+
 def _run_corpus(rounds: int) -> list[CorpusRow]:
-    """Run corpus targets and dense regression guards."""
+    """Run corpus targets and dense regression guards with isolated per-mode peak RSS."""
     registry = _load_programs()
     rows: list[CorpusRow] = []
     for name, role in CORPUS_TARGETS:
@@ -217,25 +232,9 @@ def _run_corpus(rounds: int) -> list[CorpusRow]:
         if prog is None or not prog.available:
             log.info("skipping %s (unavailable)", name)
             continue
-        inputs = prog.make(corpus.LARGE)
-        numpy_ms = _time_best(lambda p=prog, inp=inputs: p.run(np, inp), rounds)
-
-        fuse.enable(symbolic=False, bitmasks=True)
-        try:
-            lz = get_lazy()
-            dense_ms = _time_best(lambda p=prog, inp=inputs, l=lz: _gather_all(p.run(l, inp)), rounds)
-            dense_rss = _rss_mb()
-        finally:
-            fuse.disable()
-
-        fuse.enable(symbolic=True, bitmasks=True)
-        try:
-            lz = get_lazy()
-            sym_ms = _time_best(lambda p=prog, inp=inputs, l=lz: _gather_all(p.run(l, inp)), rounds)
-            sym_rss = _rss_mb()
-        finally:
-            fuse.disable()
-
+        numpy_ms, _ = _measure_single_subprocess(name, "numpy", rounds)
+        dense_ms, dense_rss = _measure_single_subprocess(name, "dense", rounds)
+        sym_ms, sym_rss = _measure_single_subprocess(name, "sym", rounds)
         rows.append(CorpusRow(name, role, numpy_ms, dense_ms, sym_ms, dense_rss, sym_rss))
     return rows
 
@@ -245,9 +244,26 @@ def main(
     n: int = typer.Option(MICRO_N, help="Element count for microbenchmarks."),
     rounds: int = typer.Option(DEFAULT_ROUNDS, help="Timed rounds per workload (best kept)."),
     skip_corpus: bool = typer.Option(False, help="Run only microbenchmarks."),
+    single: str = typer.Option("", help="Internal: measure a single corpus program in isolation."),
+    mode: str = typer.Option("sym", help="Internal: mode for --single (numpy, dense, sym)."),
 ) -> None:
     """Run symbolic array benchmarks and print a summary table."""
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    if single:
+        registry = _load_programs()
+        prog = registry[single]
+        inputs = prog.make(corpus.LARGE)
+        if mode == "numpy":
+            ms = _time_best(lambda p=prog, inp=inputs: p.run(np, inp), rounds)
+        else:
+            fuse.enable(symbolic=(mode == "sym"), bitmasks=True)
+            try:
+                lz = get_lazy()
+                ms = _time_best(lambda p=prog, inp=inputs, l=lz: _gather_all(p.run(l, inp)), rounds)
+            finally:
+                fuse.disable()
+        sys.stdout.write(f"RESULT_JSON:{json.dumps({'ms': ms, 'rss_mb': _rss_mb()})}\n")
+        return
     micro_rows = _run_microbenchmarks(n, rounds)
     corpus_rows = [] if skip_corpus else _run_corpus(rounds)
     env = Environment(loader=FileSystemLoader(TEMPLATE_DIR), trim_blocks=True, lstrip_blocks=True)
