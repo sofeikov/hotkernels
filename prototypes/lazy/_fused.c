@@ -43,6 +43,7 @@
 #include <string.h>
 #include <numpy/arrayobject.h>
 #include "_bitmask.h"
+#include "_symbolic.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -8461,6 +8462,226 @@ py_bitmask_maskfill(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
     Py_RETURN_TRUE;
 }
 
+/* Python bindings for pure C11/SIMD symbolic array kernels (`_symbolic.c`). */
+
+static PyObject *
+py_symbolic_arange_binop(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 5) {
+        PyErr_SetString(PyExc_TypeError, "symbolic_arange_binop(arr, start, step, op, reverse) expects 5 args");
+        return NULL;
+    }
+    if (!PyArray_Check(args[0])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *arr = (PyArrayObject *)args[0];
+    if (!PyArray_IS_C_CONTIGUOUS(arr)) {
+        Py_RETURN_NONE;
+    }
+    int op = (int)PyLong_AsLong(args[3]);
+    int reverse = (int)PyLong_AsLong(args[4]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    int typenum = PyArray_TYPE(arr);
+    size_t n = (size_t)PyArray_SIZE(arr);
+    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(PyArray_NDIM(arr), PyArray_DIMS(arr), typenum);
+    if (out == NULL) {
+        return NULL;
+    }
+    if (typenum == NPY_DOUBLE) {
+        double start = PyFloat_AsDouble(args[1]);
+        double step = PyFloat_AsDouble(args[2]);
+        if (PyErr_Occurred()) {
+            Py_DECREF(out);
+            return NULL;
+        }
+        int flags = 0;
+        Py_BEGIN_ALLOW_THREADS
+        flags = sym_arange_binop_f64((const double *)PyArray_DATA(arr), start, step, op, reverse,
+                                     (double *)PyArray_DATA(out), n);
+        Py_END_ALLOW_THREADS
+        return Py_BuildValue("(Ni)", out, flags);
+    }
+    if (typenum == NPY_INT64 && op != SYM_OP_DIV) {
+        long long start = PyLong_AsLongLong(args[1]);
+        long long step = PyLong_AsLongLong(args[2]);
+        if (PyErr_Occurred()) {
+            Py_DECREF(out);
+            return NULL;
+        }
+        Py_BEGIN_ALLOW_THREADS
+        sym_arange_binop_i64((const int64_t *)PyArray_DATA(arr), (int64_t)start, (int64_t)step,
+                             op, reverse, (int64_t *)PyArray_DATA(out), n);
+        Py_END_ALLOW_THREADS
+        return Py_BuildValue("(Ni)", out, 0);
+    }
+    if (typenum == NPY_INT32 && op != SYM_OP_DIV) {
+        long start = PyLong_AsLong(args[1]);
+        long step = PyLong_AsLong(args[2]);
+        if (PyErr_Occurred()) {
+            Py_DECREF(out);
+            return NULL;
+        }
+        Py_BEGIN_ALLOW_THREADS
+        sym_arange_binop_i32((const int32_t *)PyArray_DATA(arr), (int32_t)start, (int32_t)step,
+                             op, reverse, (int32_t *)PyArray_DATA(out), n);
+        Py_END_ALLOW_THREADS
+        return Py_BuildValue("(Ni)", out, 0);
+    }
+    Py_DECREF(out);
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+py_symbolic_arange_affine(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 6) {
+        PyErr_SetString(PyExc_TypeError, "symbolic_arange_affine(arr, start, step, scale, offset, op) expects 6 args");
+        return NULL;
+    }
+    if (!PyArray_Check(args[0])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *arr = (PyArrayObject *)args[0];
+    if (!PyArray_IS_C_CONTIGUOUS(arr) || PyArray_TYPE(arr) != NPY_DOUBLE) {
+        Py_RETURN_NONE;
+    }
+    double start = PyFloat_AsDouble(args[1]);
+    double step = PyFloat_AsDouble(args[2]);
+    double scale = PyFloat_AsDouble(args[3]);
+    double offset = PyFloat_AsDouble(args[4]);
+    int op = (int)PyLong_AsLong(args[5]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    size_t n = (size_t)PyArray_SIZE(arr);
+    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(PyArray_NDIM(arr), PyArray_DIMS(arr), NPY_DOUBLE);
+    if (out == NULL) {
+        return NULL;
+    }
+    int flags = 0;
+    Py_BEGIN_ALLOW_THREADS
+    flags = sym_arange_affine_f64((const double *)PyArray_DATA(arr), start, step, scale, offset,
+                                  op, (double *)PyArray_DATA(out), n);
+    Py_END_ALLOW_THREADS
+    return Py_BuildValue("(Ni)", out, flags);
+}
+
+static PyObject *
+py_symbolic_arange_cmp_bitmask(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 5) {
+        PyErr_SetString(PyExc_TypeError, "symbolic_arange_cmp_bitmask(arr, start, step, cmp_op, reverse) expects 5 args");
+        return NULL;
+    }
+    if (!PyArray_Check(args[0])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *arr = (PyArrayObject *)args[0];
+    if (!PyArray_IS_C_CONTIGUOUS(arr)) {
+        Py_RETURN_NONE;
+    }
+    int cmp_op = (int)PyLong_AsLong(args[3]);
+    int reverse = (int)PyLong_AsLong(args[4]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    int typenum = PyArray_TYPE(arr);
+    size_t n = (size_t)PyArray_SIZE(arr);
+    npy_intp nwords = (npy_intp)((n + 63) / 64);
+    PyArrayObject *words = (PyArrayObject *)PyArray_SimpleNew(1, &nwords, NPY_UINT64);
+    if (words == NULL) {
+        return NULL;
+    }
+    if (typenum == NPY_DOUBLE) {
+        double start = PyFloat_AsDouble(args[1]);
+        double step = PyFloat_AsDouble(args[2]);
+        if (PyErr_Occurred()) {
+            Py_DECREF(words);
+            return NULL;
+        }
+        Py_BEGIN_ALLOW_THREADS
+        sym_arange_cmp_bitmask_f64((const double *)PyArray_DATA(arr), start, step, cmp_op, reverse,
+                                   (uint64_t *)PyArray_DATA(words), n);
+        Py_END_ALLOW_THREADS
+        return (PyObject *)words;
+    }
+    if (typenum == NPY_INT64) {
+        long long start = PyLong_AsLongLong(args[1]);
+        long long step = PyLong_AsLongLong(args[2]);
+        if (PyErr_Occurred()) {
+            Py_DECREF(words);
+            return NULL;
+        }
+        Py_BEGIN_ALLOW_THREADS
+        sym_arange_cmp_bitmask_i64((const int64_t *)PyArray_DATA(arr), (int64_t)start, (int64_t)step,
+                                   cmp_op, reverse, (uint64_t *)PyArray_DATA(words), n);
+        Py_END_ALLOW_THREADS
+        return (PyObject *)words;
+    }
+    Py_DECREF(words);
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+py_symbolic_repeat_binop(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 6) {
+        PyErr_SetString(PyExc_TypeError, "symbolic_repeat_binop(arr, src, repeats, axis, op, reverse) expects 6 args");
+        return NULL;
+    }
+    if (!PyArray_Check(args[0]) || !PyArray_Check(args[1])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *arr = (PyArrayObject *)args[0];
+    PyArrayObject *src = (PyArrayObject *)args[1];
+    if (!PyArray_IS_C_CONTIGUOUS(arr) || !PyArray_IS_C_CONTIGUOUS(src)
+        || PyArray_TYPE(arr) != NPY_DOUBLE || PyArray_TYPE(src) != NPY_DOUBLE) {
+        Py_RETURN_NONE;
+    }
+    size_t repeats = (size_t)PyLong_AsSize_t(args[2]);
+    int op = (int)PyLong_AsLong(args[4]);
+    int reverse = (int)PyLong_AsLong(args[5]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(PyArray_NDIM(arr), PyArray_DIMS(arr), NPY_DOUBLE);
+    if (out == NULL) {
+        return NULL;
+    }
+    int flags = 0;
+    if (args[3] == Py_None) {
+        size_t src_n = (size_t)PyArray_SIZE(src);
+        Py_BEGIN_ALLOW_THREADS
+        flags = sym_repeat_binop_f64((const double *)PyArray_DATA(arr), (const double *)PyArray_DATA(src),
+                                     src_n, repeats, op, reverse, (double *)PyArray_DATA(out));
+        Py_END_ALLOW_THREADS
+        return Py_BuildValue("(Ni)", out, flags);
+    }
+    int axis = (int)PyLong_AsLong(args[3]);
+    if (PyErr_Occurred()) {
+        Py_DECREF(out);
+        return NULL;
+    }
+    if (PyArray_NDIM(src) == 2 && (axis == 0 || axis == 1)) {
+        size_t rows = (size_t)PyArray_DIM(src, 0);
+        size_t cols = (size_t)PyArray_DIM(src, 1);
+        Py_BEGIN_ALLOW_THREADS
+        if (axis == 1) {
+            flags = sym_repeat_axis1_binop_f64((const double *)PyArray_DATA(arr), (const double *)PyArray_DATA(src),
+                                               rows, cols, repeats, op, reverse, (double *)PyArray_DATA(out));
+        } else {
+            flags = sym_repeat_axis0_binop_f64((const double *)PyArray_DATA(arr), (const double *)PyArray_DATA(src),
+                                               rows, cols, repeats, op, reverse, (double *)PyArray_DATA(out));
+        }
+        Py_END_ALLOW_THREADS
+        return Py_BuildValue("(Ni)", out, flags);
+    }
+    Py_DECREF(out);
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
     {"stacked_row_sums", (PyCFunction)(void (*)(void))fused_stacked_row_sums, METH_FASTCALL,
      "stacked_row_sums(out, columns, other, first, count, addends) -> the exceptions raised, or DECLINED"},
@@ -8553,6 +8774,14 @@ static PyMethodDef methods[] = {
      "bitmask_where(words, a, b, n, dtype) -> 1D array or None"},
     {"bitmask_maskfill", (PyCFunction)(void (*)(void))py_bitmask_maskfill, METH_FASTCALL,
      "bitmask_maskfill(target, words, val, n) -> bool"},
+    {"symbolic_arange_binop", (PyCFunction)(void (*)(void))py_symbolic_arange_binop, METH_FASTCALL,
+     "symbolic_arange_binop(arr, start, step, op, reverse) -> (ndarray, fp_flags) or None"},
+    {"symbolic_arange_affine", (PyCFunction)(void (*)(void))py_symbolic_arange_affine, METH_FASTCALL,
+     "symbolic_arange_affine(arr, start, step, scale, offset, op) -> (ndarray, fp_flags) or None"},
+    {"symbolic_arange_cmp_bitmask", (PyCFunction)(void (*)(void))py_symbolic_arange_cmp_bitmask, METH_FASTCALL,
+     "symbolic_arange_cmp_bitmask(arr, start, step, cmp_op, reverse) -> 1D uint64 packed words or None"},
+    {"symbolic_repeat_binop", (PyCFunction)(void (*)(void))py_symbolic_repeat_binop, METH_FASTCALL,
+     "symbolic_repeat_binop(arr, src, repeats, axis, op, reverse) -> (ndarray, fp_flags) or None"},
     {NULL, NULL, 0, NULL},
 };
 

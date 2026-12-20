@@ -45,6 +45,8 @@ KERNELS = LAYER / "kernels"
 SOURCE, MODULE = LAYER / "_fused.c", "_fused"
 # Pure C11/SIMD bitpacked boolean mask kernels linked into `_fused`.
 BITMASK_SOURCE, BITMASK_HEADER = LAYER / "_bitmask.c", LAYER / "_bitmask.h"
+# Pure C11/SIMD symbolic array kernels linked into `_fused` (compiled with `-ffp-contract=off`).
+SYMBOLIC_SOURCE, SYMBOLIC_HEADER = LAYER / "_symbolic.c", LAYER / "_symbolic.h"
 # Where the generated table and the kernels' objects go. Not committed: the name is in `.gitignore`.
 BUILD = LAYER / "build"
 # The table `_fused.c` includes, and the template it is written from.
@@ -184,7 +186,8 @@ def build(force: bool = False) -> Path:
     built = target()
     # The architecture's directory of each kernel as well: removing its `kernel.s` changes what is built from it
     # (the C reference then), and leaves no newer file behind, but the directory's own time.
-    sources = [SOURCE, BITMASK_SOURCE, BITMASK_HEADER, Path(__file__), TEMPLATES / TABLE_TEMPLATE,
+    sources = [SOURCE, BITMASK_SOURCE, BITMASK_HEADER, SYMBOLIC_SOURCE, SYMBOLIC_HEADER,
+               Path(__file__), TEMPLATES / TABLE_TEMPLATE,
                *(kernel.source for kernel in fused),
                *(kernel.directory / "spec.py" for kernel in fused),
                *(kernel.directory / ARCH for kernel in fused if (kernel.directory / ARCH).is_dir())]
@@ -209,6 +212,10 @@ def build(force: bool = False) -> Path:
         bm_flags = ["-O3", "-std=c11", "-Wall", "-fPIC"]
         subprocess.run([CC, "-c", *bm_flags, str(BITMASK_SOURCE), "-o", str(bitmask_obj)], check=True, capture_output=True, text=True)
         objects.append(str(bitmask_obj))
+        symbolic_obj = BUILD / "_symbolic.o"
+        sym_flags = ["-O3", "-std=c11", "-Wall", "-fPIC", "-ffp-contract=off"]
+        subprocess.run([CC, "-c", *sym_flags, str(SYMBOLIC_SOURCE), "-o", str(symbolic_obj)], check=True, capture_output=True, text=True)
+        objects.append(str(symbolic_obj))
         flags = [*FLAGS, *(POSIX_FLAGS if platform.system() != "Windows" else ()),
                  *(MACOS_FLAGS if platform.system() == "Darwin" else ())]
         includes = [f"-I{sysconfig.get_paths()['include']}", f"-I{numpy.get_include()}", f"-I{BUILD}"]

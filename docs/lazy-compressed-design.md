@@ -304,6 +304,47 @@ All numbers below come from `uv run --group apps --group codebases python -m pro
 - **`azimint_naive` overhead:** At `corpus.LARGE` (`N = 200,000 × 1,000` bins), `res[i] = values_r12.mean()` triggers 1,000 per-bin `compute()` calls. Pure C range+compress takes ~32 ms on M1 Pro versus ~58 ms in `hotkernels`, while Python planning and dispatch add ~35 ms fixed overhead. On i5-14600KF, 1.6 MB arrays stay inside L2/L3 cache so that fixed per-bin Python overhead dominates (`66.62 ms` packed vs `41.02 ms` dense).
 - **Dense mask-free guards:** `_plan_bitmasks` exits on the first pass when a graph has no boolean or `BITMASK` node. All guards stay flat on i5-14600KF (`veros_eos` 1.00x, `pvlib_solar` 1.00x, `cavity_flow` 0.99x, `hdiff` 0.95x) and M1 Pro (`1.01x`, `0.98x`, `0.97x`, `1.08x`).
 
+## Native measurements: symbolic arrays (#595)
+
+All numbers below come from `uv run --group apps --group codebases python -m prototypes.lazy.programs.symbolic_bench` on the same two native hosts (best of 5 rounds). Every microbenchmark checks bit-exact equality against eager NumPy before timing, and every corpus `(program, mode)` runs in its own subprocess for isolated peak RSS:
+
+- **ARM64:** Apple M1 Pro, Python 3.13.12, NumPy 2.5.5 (`hotkernels`: 112 of 112 hooks).
+- **x86-64:** Intel Core i5-14600KF pinned to one P-core (`taskset -c 0`), Python 3.14.10 (`hotkernels`: 106 of 106 hooks).
+
+`Dense ms` runs `fuse.enable(symbolic=False, bitmasks=True)`. `Sym ms` runs `fuse.enable(symbolic=True, bitmasks=True)`.
+
+### Microbenchmarks at 16,000,000 elements
+
+| Workload | M1 Pro NumPy ms | M1 Pro Dense ms | M1 Pro Sym ms | M1 Pro vs Dense | M1 Pro vs NumPy | i5-14600KF NumPy ms | i5-14600KF Dense ms | i5-14600KF Sym ms | i5-14600KF vs Dense | i5-14600KF vs NumPy |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `x + arange(N, f64)` | 11.610 | 9.805 | 8.653 | **1.13x** | **1.34x** | 32.088 | 16.874 | 10.355 | **1.63x** | **3.10x** |
+| `x * full(N, 0.5) + y` | 11.237 | 10.696 | 5.113 | **2.09x** | **2.20x** | 49.026 | 21.252 | 12.737 | **1.67x** | **3.85x** |
+| `zeros(N).sum()` | 4.106 | 3.622 | 0.015 | **241.47x** | **273.73x** | 2.205 | 6.531 | 0.017 | **391.29x** | **132.13x** |
+| `arange(N, i64).sum()` | 4.893 | 4.436 | 0.015 | **287.74x** | **317.38x** | 16.496 | 11.962 | 0.019 | **637.15x** | **878.64x** |
+| `x + broadcast_to(1K)` | 8.880 | 7.758 | 7.442 | **1.04x** | **1.19x** | 29.633 | 20.446 | 20.236 | 1.01x | **1.46x** |
+| `x + repeat(1K, 16K)` | 9.942 | 10.265 | 3.313 | **3.10x** | **3.00x** | 29.837 | 20.661 | 10.068 | **2.05x** | **2.96x** |
+
+### Corpus targets and dense guards (`large` size)
+
+| Program | Role | M1 Pro NumPy ms | M1 Pro Dense ms | M1 Pro Sym ms | M1 Pro vs Dense | M1 Pro RSS (MB) | i5-14600KF NumPy ms | i5-14600KF Dense ms | i5-14600KF Sym ms | i5-14600KF vs Dense |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `perlin_noise` | target | 1176.61 | 228.49 | 226.67 | 1.01x | 1424.7 → 1424.8 | 2429.10 | 360.79 | 361.44 | 1.00x |
+| `speech_mfcc` | target | 43.33 | 49.08 | 50.49 | 0.97x | 334.4 → 334.7 | 72.71 | 55.77 | 59.51 | 0.94x |
+| `dlfs_convnet` | target | 697.43 | 555.70 | 605.07 | 0.92x | 230.8 → 234.8 | 818.73 | 695.32 | 762.45 | 0.91x |
+| `prysm_zernike` | target | 286.11 | 257.41 | 248.51 | **1.04x** | 1113.1 → 1088.1 | 424.11 | 317.53 | 313.70 | 1.01x |
+| `veros_tke` | target | 105.24 | 94.39 | 103.63 | 0.91x | 822.3 → 841.6 | 212.71 | 153.75 | 156.44 | 0.98x |
+| `veros_eos` | guard | 144.63 | 80.34 | 73.52 | **1.09x** | 555.6 → 554.2 | 328.96 | 96.10 | 96.07 | 1.00x |
+| `pvlib_solar` | guard | 2209.81 | 1895.09 | 1910.37 | 0.99x | 559.4 → 560.4 | 2894.84 | 2229.21 | 2230.82 | 1.00x |
+| `hdiff` | guard | 77.78 | 30.71 | 30.42 | 1.01x | 800.0 → 800.3 | 525.36 | 126.26 | 124.76 | 1.01x |
+
+### What changed in the building (symbolic arrays)
+
+- **Zero-byte `Constant` scalar fusion and O(1) reductions:** `x * full(N, 0.5) + y` lowers `Constant` to `LeafKind.SCALAR` inside `fuse_add_scaled_f64`, cutting runtime by **2.09x** on M1 Pro (**2.20x** vs NumPy) and **1.67x** on i5-14600KF (**3.85x** vs NumPy). Exact O(1) reductions reach **241.5x / 391.3x** on `zeros(N).sum()` and **287.7x / 637.2x** on `arange(N, i64).sum()`.
+- **Zero-alloc `repeat` and `arange` SIMD kernels:** `x + repeat(1K, 16K)` reaches **3.10x** on M1 Pro and **2.05x** on i5-14600KF. `x + arange(N, f64)` reaches **1.63x** vs dense fusion (**3.10x** vs NumPy) on i5-14600KF and **1.13x** (**1.34x** vs NumPy) on M1 Pro; the M1 Pro gap vs the 3.0 ms copy roofline comes from `PyArray_SimpleNew` page-faulting a fresh 128 MiB buffer on each call (`raw _fused` runs ~9.5 ms single-threaded).
+- **Exact `np.arange` float64 rounding guard:** On non-power-of-two decimal steps (e.g., `step=0.1`), NumPy's `np.arange` computes `delta = (start + step) - start` (`0.09999999999999998`), which differs from `step` (`0.1`) at index 3+. `Arange` caches `f64_delta` and runs the SIMD kernel only when `f64_delta == step`, falling back to NumPy's exact bits otherwise.
+- **Dense regression guards:** `veros_eos` (`1.09x` / `1.00x`), `pvlib_solar` (`0.99x` / `1.00x`), and `hdiff` (`1.01x` / `1.01x`) remain flat on both architectures. On `dlfs_convnet` (`0.92x` / `0.91x`), calling `_has_symbolic_operand` + Python `_find_python` fallback for nodes holding `zeros` adds planning overhead because `zeros` buffers are written into in place and immediately materialize.
+- **Refcount safety in `fuse.find()`:** Scanning `todo` directly inside `find()` left `Node` loop variables alive when `held_among` ran `sys.getrefcount`. Moving the check into `_has_symbolic_operand(todo)` restored all 1,862 lazy tests to green.
+
 ## Related work
 
 - **Column-oriented compressed execution:** C-Store [[5]](#ref-5) showed that running predicates and aggregations directly over RLE and dictionary-encoded columns avoids decompression traffic. MonetDB/X100 introduced PFOR and PFOR-DELTA [[6]](#ref-6) to trade a small CPU unpack cost for large RAM-to-cache bandwidth reductions.

@@ -29,8 +29,375 @@ from typing import Any, Callable
 
 import numpy as np
 
-from . import array, graph
-from .array import LazyArray, _at_once, wrap
+from . import array, compressed, graph
+from .array import LazyArray, _at_once, wrap, wrap_compressed
+
+# Default minimum byte size for creating zero-byte / small-descriptor symbolic arrays (issue 595).
+SYMBOLIC_MIN_BYTES = 32_768
+# Runtime flag and byte floor configured by `fuse.enable(symbolic=...)`.
+_symbolic_enabled = False
+_symbolic_min_bytes = SYMBOLIC_MIN_BYTES
+# Constructors intercepted by `LazyNumPy._answer` (plain closures so `_core.c`'s `standin_call` never bypasses them).
+SYMBOLIC_MAKERS = frozenset({
+    "zeros", "ones", "full", "zeros_like", "ones_like", "full_like",
+    "arange", "broadcast_to", "repeat",
+})
+# NumPy dtypes accepted for `Arange` symbolic descriptors (exact length & SIMD kernel coverage).
+_ARANGE_DTYPES = frozenset({
+    np.dtype(np.int64), np.dtype(np.int32), np.dtype(np.uint64), np.dtype(np.uint32),
+    np.dtype(np.float64), np.dtype(np.float32),
+})
+
+
+def set_symbolic(enabled: bool, min_bytes: int = SYMBOLIC_MIN_BYTES) -> None:
+    """Enable or disable symbolic constructor interception on `get_lazy()`.
+
+    Args:
+        enabled: When True, large `zeros`/`ones`/`full`/`arange`/`broadcast_to`/`repeat`
+            calls return immutable `Symbolic` descriptors instead of allocating memory.
+        min_bytes: Minimum logical byte size (`nbytes`) required to stay symbolic.
+    """
+    global _symbolic_enabled, _symbolic_min_bytes
+    _symbolic_enabled = bool(enabled)
+    _symbolic_min_bytes = int(min_bytes)
+
+
+def _normalize_shape(shape: Any) -> tuple[int, ...] | None:
+    """Normalize a constructor shape argument, validating non-negative integer dimensions.
+
+    Args:
+        shape: Shape integer or sequence of integers.
+
+    Returns:
+        Concrete tuple of non-negative ints, or None if not a simple shape.
+
+    Raises:
+        ValueError: If any dimension is negative (matching NumPy).
+        TypeError: If a dimension cannot be interpreted as an integer.
+    """
+    if isinstance(shape, (int, np.integer)) and not isinstance(shape, bool):
+        dim = int(shape)
+        if dim < 0:
+            raise ValueError("negative dimensions are not allowed")
+        return (dim,)
+    if isinstance(shape, (tuple, list)):
+        dims = []
+        for item in shape:
+            if not isinstance(item, (int, np.integer)) or isinstance(item, bool):
+                return None
+            dim = int(item)
+            if dim < 0:
+                raise ValueError("negative dimensions are not allowed")
+            dims.append(dim)
+        return tuple(dims)
+    return None
+
+
+def _shape_size(shape: tuple[int, ...]) -> int:
+    """Return the total number of elements in a concrete shape tuple."""
+    total = 1
+    for dim in shape:
+        total *= dim
+    return total
+
+
+def _is_symbolic_order(order: Any) -> bool:
+    """Return True when `order` permits a C-order logical constant/arange descriptor."""
+    return order is None or order in ("C", "c", "K", "k", "A", "a")
+
+
+def _try_make_symbolic_constant(name: str, args: tuple, kwargs: dict,
+                                strict: bool) -> LazyArray | None:
+    """Attempt to construct a `Constant` symbolic `LazyArray` for `zeros`/`ones`/`full` and `*_like`.
+
+    Falls back to None (calling eager NumPy) for non-scalar fills, unsupported orders,
+    exotic dtypes, or arrays smaller than `_symbolic_min_bytes`.
+    """
+    if not _symbolic_enabled:
+        return None
+    if name in ("zeros", "ones", "full"):
+        if name in ("zeros", "ones"):
+            if not args and "shape" not in kwargs:
+                return None
+            raw_shape = args[0] if args else kwargs["shape"]
+            dtype_arg = args[1] if len(args) > 1 else kwargs.get("dtype", None)
+            order = args[2] if len(args) > 2 else kwargs.get("order", "C")
+            extra_ok = set(kwargs).issubset({"shape", "dtype", "order"})
+            if not extra_ok or len(args) > 3 or not _is_symbolic_order(order):
+                return None
+            shape = _normalize_shape(raw_shape)
+            if shape is None:
+                return None
+            dtype = np.dtype(np.float64 if dtype_arg is None else dtype_arg)
+            if dtype.kind not in ("f", "i", "u", "b"):
+                return None
+            fill = 0 if name == "zeros" else 1
+        else:
+            if len(args) < 2 and not ("shape" in kwargs or "fill_value" in kwargs):
+                return None
+            raw_shape = args[0] if len(args) >= 1 else kwargs.get("shape")
+            fill_arg = args[1] if len(args) >= 2 else kwargs.get("fill_value")
+            if raw_shape is None or fill_arg is None:
+                return None
+            dtype_arg = args[2] if len(args) >= 3 else kwargs.get("dtype", None)
+            order = args[3] if len(args) >= 4 else kwargs.get("order", "C")
+            extra_ok = set(kwargs).issubset({"shape", "fill_value", "dtype", "order"})
+            if not extra_ok or len(args) > 4 or not _is_symbolic_order(order):
+                return None
+            if not isinstance(fill_arg, (int, float, bool, np.number, np.bool_)):
+                return None
+            if isinstance(fill_arg, (complex, np.complexfloating)):
+                return None
+            shape = _normalize_shape(raw_shape)
+            if shape is None:
+                return None
+            dtype = np.asarray(fill_arg).dtype if dtype_arg is None else np.dtype(dtype_arg)
+            if dtype.kind not in ("f", "i", "u", "b"):
+                return None
+            fill = fill_arg
+        size = _shape_size(shape)
+        if size * dtype.itemsize < _symbolic_min_bytes:
+            return None
+        return wrap_compressed(compressed.Constant(fill, shape, dtype, size), f"np.{name}", strict=strict)
+
+    # `zeros_like`, `ones_like`, `full_like`: read shape/dtype without materializing input.
+    if not args and "a" not in kwargs:
+        return None
+    ref = args[0] if args else kwargs["a"]
+    if not isinstance(ref, (LazyArray, np.ndarray)):
+        return None
+    if isinstance(ref, LazyArray):
+        if not graph.is_known(ref._node.shape):
+            return None
+        ref_shape = ref._node.shape
+        ref_dtype = ref._node.dtype
+    else:
+        ref_shape = ref.shape
+        ref_dtype = ref.dtype
+    if name in ("zeros_like", "ones_like"):
+        if set(kwargs) - {"a", "dtype", "order", "subok", "shape"} or len(args) > 5:
+            return None
+        dtype_arg = args[1] if len(args) >= 2 else kwargs.get("dtype", None)
+        order = args[2] if len(args) >= 3 else kwargs.get("order", "K")
+        shape_arg = args[4] if len(args) >= 5 else kwargs.get("shape", None)
+        fill = 0 if name == "zeros_like" else 1
+    else:
+        if len(args) < 2 and "fill_value" not in kwargs:
+            return None
+        if set(kwargs) - {"a", "fill_value", "dtype", "order", "subok", "shape"} or len(args) > 6:
+            return None
+        fill_arg = args[1] if len(args) >= 2 else kwargs["fill_value"]
+        if not isinstance(fill_arg, (int, float, bool, np.number, np.bool_)):
+            return None
+        if isinstance(fill_arg, (complex, np.complexfloating)):
+            return None
+        dtype_arg = args[2] if len(args) >= 3 else kwargs.get("dtype", None)
+        order = args[3] if len(args) >= 4 else kwargs.get("order", "K")
+        shape_arg = args[5] if len(args) >= 6 else kwargs.get("shape", None)
+        fill = fill_arg
+    if not _is_symbolic_order(order):
+        return None
+    shape = ref_shape if shape_arg is None else _normalize_shape(shape_arg)
+    if shape is None:
+        return None
+    dtype = ref_dtype if dtype_arg is None else np.dtype(dtype_arg)
+    if dtype.kind not in ("f", "i", "u", "b"):
+        return None
+    size = _shape_size(shape)
+    if size * dtype.itemsize < _symbolic_min_bytes:
+        return None
+    return wrap_compressed(compressed.Constant(fill, shape, dtype, size), f"np.{name}", strict=strict)
+
+
+def _try_make_symbolic_arange(args: tuple, kwargs: dict, strict: bool) -> LazyArray | None:
+    """Attempt to construct an `Arange` symbolic `LazyArray` matching `np.arange` exactly."""
+    if not _symbolic_enabled:
+        return None
+    if set(kwargs) - {"start", "stop", "step", "dtype"} or len(args) > 4:
+        return None
+    dtype_arg = args[3] if len(args) >= 4 else kwargs.get("dtype", None)
+    if len(args) == 1 and "start" not in kwargs and "stop" not in kwargs:
+        start, stop, step = 0, args[0], kwargs.get("step", 1)
+    elif len(args) == 2:
+        start, stop, step = args[0], args[1], kwargs.get("step", 1)
+    elif len(args) >= 3:
+        start, stop, step = args[0], args[1], args[2]
+    else:
+        if "stop" not in kwargs:
+            return None
+        start = kwargs.get("start", 0)
+        stop = kwargs["stop"]
+        step = kwargs.get("step", 1)
+    if step is None:
+        step = 1
+    if not all(isinstance(v, (int, float, np.integer, np.floating)) and not isinstance(v, bool)
+               for v in (start, stop, step)):
+        return None
+    # Reject non-finite values and zero step via eager NumPy so exact exceptions match.
+    if step == 0:
+        raise ZeroDivisionError("division by zero")
+    if isinstance(start, (float, np.floating)) and not np.isfinite(start):
+        return None
+    if isinstance(stop, (float, np.floating)) and not np.isfinite(stop):
+        return None
+    if isinstance(step, (float, np.floating)) and not np.isfinite(step):
+        return None
+    if dtype_arg is None:
+        # Match NumPy's arange dtype resolution on a tiny probe without allocating the range.
+        if all(isinstance(v, (int, np.integer)) for v in (start, stop, step)):
+            dtype = np.dtype(np.int64)
+        else:
+            dtype = np.result_type(start, stop, step)
+    else:
+        dtype = np.dtype(dtype_arg)
+    if dtype not in _ARANGE_DTYPES:
+        return None
+    # Compute exact length matching NumPy's `_get_arange_length` for integer and float bounds.
+    if dtype.kind in ("i", "u"):
+        try:
+            s_i = int(start)
+            e_i = int(stop)
+            st_i = int(step)
+            if isinstance(start, (float, np.floating)) or isinstance(stop, (float, np.floating)) or isinstance(step, (float, np.floating)):
+                return None
+            if st_i == 0:
+                raise ZeroDivisionError("division by zero")
+            span = e_i - s_i
+            if (st_i > 0 and span <= 0) or (st_i < 0 and span >= 0):
+                length = 0
+            else:
+                abs_span = abs(span)
+                abs_step = abs(st_i)
+                length = (abs_span + abs_step - 1) // abs_step
+        except (OverflowError, ValueError):
+            return None
+        # Ensure endpoints fit in target integer dtype without wrap surprises.
+        info = np.iinfo(dtype)
+        if length > 0:
+            last = s_i + (length - 1) * st_i
+            if s_i < info.min or s_i > info.max or last < info.min or last > info.max:
+                return None
+    else:
+        try:
+            f_start = float(start)
+            f_stop = float(stop)
+            f_step = float(step)
+            delta = (f_stop - f_start) / f_step
+            if not np.isfinite(delta) or delta <= 0.0:
+                length = 0
+            else:
+                length = int(np.ceil(delta))
+        except (OverflowError, ValueError, ZeroDivisionError):
+            return None
+        # Verify float32 cast safety (fall back to eager NumPy if float64/float32 rounding could differ at boundary).
+        if dtype == np.dtype(np.float32):
+            return None
+    if length * dtype.itemsize < _symbolic_min_bytes:
+        return None
+    return wrap_compressed(compressed.Arange(start, stop, step, (length,), dtype), "np.arange", strict=strict)
+
+
+def _try_make_symbolic_broadcast(args: tuple, kwargs: dict, strict: bool) -> LazyArray | None:
+    """Attempt to construct a `Broadcast` (or `Constant`) symbolic `LazyArray` for `np.broadcast_to`."""
+    if not _symbolic_enabled or kwargs or len(args) != 2:
+        return None
+    arr, raw_shape = args
+    shape = _normalize_shape(raw_shape)
+    if shape is None:
+        return None
+    if isinstance(arr, LazyArray):
+        if arr._node.pending or arr._node.failure is not None:
+            return None
+        val = arr._node.value
+        arr_strict = arr._node.strict or strict
+    elif type(arr) is np.ndarray:
+        val = arr
+        arr_strict = strict
+    else:
+        return None
+    if type(val) is compressed.Constant:
+        # Validate broadcast compatibility via NumPy's shape rules before keeping Constant.
+        if len(shape) < len(val.shape):
+            return None
+        try:
+            out_shape = np.broadcast_shapes(val.shape, shape)
+        except ValueError:
+            return None
+        if out_shape != shape:
+            return None
+        size = _shape_size(shape)
+        if size * val.dtype.itemsize < _symbolic_min_bytes:
+            return None
+        return wrap_compressed(val.with_shape(shape), "np.broadcast_to", strict=arr_strict)
+    if type(val) is not np.ndarray:
+        return None
+    size = _shape_size(shape)
+    if size * val.dtype.itemsize < _symbolic_min_bytes or val.size >= size:
+        return None
+    try:
+        view = np.broadcast_to(val, shape)
+    except ValueError:
+        return None
+    return wrap_compressed(compressed.Broadcast(val, view.shape), "np.broadcast_to", strict=arr_strict)
+
+
+def _try_make_symbolic_repeat(args: tuple, kwargs: dict, strict: bool) -> LazyArray | None:
+    """Attempt to construct a `Repeat` (or `Constant`) symbolic `LazyArray` for uniform `np.repeat`."""
+    if not _symbolic_enabled:
+        return None
+    if set(kwargs) - {"a", "repeats", "axis"} or len(args) > 3:
+        return None
+    if len(args) < 2 and not ("a" in kwargs or "repeats" in kwargs):
+        return None
+    arr = args[0] if len(args) >= 1 else kwargs.get("a")
+    repeats = args[1] if len(args) >= 2 else kwargs.get("repeats")
+    axis = args[2] if len(args) >= 3 else kwargs.get("axis", None)
+    if arr is None or not isinstance(repeats, (int, np.integer)) or isinstance(repeats, bool):
+        return None
+    rep_i = int(repeats)
+    if rep_i < 2:
+        return None
+    if isinstance(arr, LazyArray):
+        if arr._node.pending or arr._node.failure is not None:
+            return None
+        val = arr._node.value
+        arr_strict = arr._node.strict or strict
+    elif type(arr) is np.ndarray:
+        val = arr
+        arr_strict = strict
+    else:
+        return None
+    if axis is not None:
+        if not isinstance(axis, (int, np.integer)) or isinstance(axis, bool):
+            return None
+        ax_i = int(axis)
+        ndim = val.ndim if type(val) is np.ndarray else len(val.shape)
+        if ax_i < 0:
+            ax_i += ndim
+        if ax_i < 0 or ax_i >= ndim:
+            return None
+        norm_axis: int | None = ax_i
+    else:
+        norm_axis = None
+    if type(val) is compressed.Constant:
+        if norm_axis is None:
+            out_shape = (val.size * rep_i,)
+        else:
+            out_shape = val.shape[:norm_axis] + (val.shape[norm_axis] * rep_i,) + val.shape[norm_axis + 1:]
+        size = _shape_size(out_shape)
+        if size * val.dtype.itemsize < _symbolic_min_bytes:
+            return None
+        return wrap_compressed(val.with_shape(out_shape), "np.repeat", strict=arr_strict)
+    if type(val) is not np.ndarray:
+        return None
+    if norm_axis is None:
+        out_shape = (val.size * rep_i,)
+    else:
+        out_shape = val.shape[:norm_axis] + (val.shape[norm_axis] * rep_i,) + val.shape[norm_axis + 1:]
+    size = _shape_size(out_shape)
+    if size * val.dtype.itemsize < _symbolic_min_bytes:
+        return None
+    return wrap_compressed(compressed.Repeat(val, rep_i, norm_axis, out_shape), "np.repeat", strict=arr_strict)
 
 # Functions that turn their first argument into an array and have no protocol
 # through which a lazy array could answer: NumPy would ask the lazy array for
@@ -410,9 +777,43 @@ class LazyNumPy:
             return attribute
         if self._module is np and name in CONVERTERS:
             return self._converter(attribute, name)
+        if self._module is np and name in SYMBOLIC_MAKERS:
+            return self._symbolic_maker(attribute, name)
         if self._module is np and name == SCALAR_QUESTION:
             return _scalar_question(attribute)
         return LazyCallable(attribute, self._strict)
+
+    def _symbolic_maker(self, function: Callable[..., Any], name: str) -> Callable[..., Any]:
+        """Wrap a constructor that may return a symbolic `LazyArray` when enabled.
+
+        Args:
+            function: The real NumPy function.
+            name: Function name (`zeros`, `ones`, `full`, `*_like`, `arange`, `broadcast_to`, `repeat`).
+
+        Returns:
+            A plain callable (not `LazyCallable`, so `_core.c`'s `standin_call` never bypasses it).
+        """
+        strict = self._strict
+        fallback = LazyCallable(function, strict)
+        source = f"np.{name}"
+
+        def make(*args: Any, **kwargs: Any) -> Any:
+            """Return a symbolic `LazyArray` when eligible, otherwise delegate normally."""
+            if _symbolic_enabled:
+                if name == "arange":
+                    sym = _try_make_symbolic_arange(args, kwargs, strict)
+                elif name == "broadcast_to":
+                    sym = _try_make_symbolic_broadcast(args, kwargs, strict)
+                elif name == "repeat":
+                    sym = _try_make_symbolic_repeat(args, kwargs, strict)
+                else:
+                    sym = _try_make_symbolic_constant(name, args, kwargs, strict)
+                if sym is not None:
+                    return sym
+            return fallback(*args, **kwargs)
+        make.__name__ = name
+        make.__qualname__ = source
+        return make
 
     def _converter(self, function: Callable[..., Any], name: str) -> Callable[..., Any]:
         """Wrap `np.array`, `np.asarray` and their like.

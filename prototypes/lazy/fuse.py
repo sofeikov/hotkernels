@@ -53,8 +53,8 @@ from typing import Any, Iterable, Iterator
 import numpy as np
 import shaperules
 
-from . import array, compressed, evaluate, graph, laws, rules
-from .compressed import Bitmask, RepKind
+from . import array, compressed, evaluate, graph, laws, namespace, rules
+from .compressed import Arange, Bitmask, Broadcast, Constant, Repeat, RepKind
 from .graph import Node
 
 # The element type every operand and result of a fused expression has.
@@ -78,8 +78,28 @@ KIND_BITMASK = "bitmask"
 
 # Enable 1-bit packed boolean mask intermediates and SIMD kernels by default (issue 594).
 BITMASKS = True
+# Enable zero-byte / small-descriptor symbolic arrays by default (issue 595).
+SYMBOLIC = True
+# Default minimum logical bytes for symbolic arrays (issue 595).
+SYMBOLIC_MIN_BYTES = namespace.SYMBOLIC_MIN_BYTES
 # Runtime toggle mirroring `enable(bitmasks=...)`.
 _bitmasks_enabled = False
+# Runtime toggle mirroring `enable(symbolic=...)`.
+_symbolic_enabled = False
+# Arithmetic ufunc -> `_symbolic.h` opcode.
+_SYM_OP_CODES: dict[Any, int] = {
+    np.add: 0, np.subtract: 1, np.multiply: 2, np.true_divide: 3,
+}
+# Exact integer reductions supported directly on symbolic descriptors.
+_SYM_EXACT_INT_SUM_DTYPES: frozenset[np.dtype] = frozenset({
+    np.dtype(np.int64), np.dtype(np.int32), np.dtype(np.int16), np.dtype(np.int8),
+    np.dtype(np.uint64), np.dtype(np.uint32), np.dtype(np.uint16), np.dtype(np.uint8),
+    np.dtype(np.bool_),
+})
+# Comparison/reduction ufuncs handled directly on symbolic descriptors.
+_SYM_MINMAX_OPS: frozenset[Any] = frozenset({np.min, np.amin, np.max, np.amax})
+_SYM_LOGIC_REDUCE_OPS: frozenset[Any] = frozenset({np.any, np.all, np.count_nonzero})
+_SYM_SUM_OPS: frozenset[Any] = frozenset({np.sum})
 # Comparison ufunc -> `_bitmask.h` opcode.
 _BM_CMP_CODES: dict[Any, int] = {
     np.greater: 0, np.greater_equal: 1, np.less: 2, np.less_equal: 3, np.equal: 4, np.not_equal: 5,
@@ -475,13 +495,22 @@ def _leaf_kind(arg: Any, shape: tuple[int, ...]) -> str | None:
     Returns:
         LeafKind.VECTOR for a float64 array as long as the shape along the innermost
         axis, LeafKind.SCALAR for a number, a float64 array of length one along it,
-        or an array without dimensions of a whole-number or boolean type,
-        and None for anything a fused kernel does not read: another element
-        type, a length that is not known.
+        an array without dimensions of a whole-number or boolean type, or a settled
+        `Constant` symbolic node of float64 dtype, and None for anything a fused
+        kernel does not read: another element type, a length that is not known.
     """
     if _is_number(arg):
         return LeafKind.SCALAR
     if type(arg) is not Node and type(arg) is not np.ndarray:
+        return None
+    if type(arg) is Node and arg.rep == RepKind.SYMBOLIC and arg.operation is None and arg.failure is None:
+        val = arg.value
+        if type(val) is Constant and val.dtype == FLOAT64 and val.dtype.isnative:
+            return LeafKind.SCALAR
+        if type(val) is Broadcast and val.dtype == FLOAT64 and val.dtype.isnative and graph.is_known(val.shape):
+            return LeafKind.SCALAR if val.shape[-1] == 1 != shape[-1] else (
+                LeafKind.VECTOR if val.shape[-1] == shape[-1] else None
+            )
         return None
     if arg.dtype != FLOAT64 or not arg.dtype.isnative:
         # One whole number, `np.asarray(3)` or `counts.sum()`, is a number as its NumPy scalar is (`_is_number`).
@@ -1036,6 +1065,19 @@ def _find_python(todo: list[Node], fewest: int = 1, alone: bool = False, share: 
     return found, finder.inside
 
 
+def _has_symbolic_operand(todo: list[Node]) -> bool:
+    """Return True when any pending node in `todo` directly reads a `SYMBOLIC` node.
+
+    Kept as a separate function so no `Node` loop variable remains alive in
+    `find()`'s frame when `held_among` checks reference counts.
+    """
+    for node in todo:
+        for arg in node.args:
+            if type(arg) is Node and arg.rep == RepKind.SYMBOLIC:
+                return True
+    return False
+
+
 def find(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = False,
          in_one_run: bool = True) -> tuple[list[Expression], set[int]]:
     """Read the expressions off the nodes one computation is about to take.
@@ -1059,6 +1101,20 @@ def find(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = F
         one expression at most; a node inside one is not the root of
         another.
     """
+    if _symbolic_enabled and _has_symbolic_operand(todo):
+        expressions, inside = _find_python(todo, fewest, alone, share, in_one_run)
+        for expression in expressions:
+            terms = list(terms_of(expression.term))
+            if expression.signature is None:
+                expression.signature = _signature(expression.term)
+            if expression.nodes is None:
+                expression.nodes = tuple(sorted((term.node for term in terms), key=_number))
+            if expression.errstates is None:
+                seen: dict[int, Any] = {}
+                for term in terms:
+                    seen[id(term.node.errstate)] = term.node.errstate
+                expression.errstates = tuple(seen.values())
+        return expressions, inside
     core = _reading_core()
     if core is not None:
         return core.find(todo, fewest, alone, share, in_one_run)
@@ -2343,8 +2399,12 @@ class _Group:
                 old = source.old
                 if old.operation is not None or old.failure is not None:
                     return None
-                source = source.of(old.value)
-            if type(source) is not np.ndarray or not source.ndim:
+                source = source.of(compressed.materialize_value(old.value))
+            if type(source) is Constant:
+                source = float(source.fill_value)
+            elif type(source) is Broadcast:
+                source = source.materialize()
+            elif type(source) is not np.ndarray or not source.ndim:
                 source = float(source)
             values.append(source)
         return tuple(values)
@@ -2691,6 +2751,8 @@ class _Group:
             return raised, out
         if type(old) is not Node or old.operation is not None or old.failure is not None:
             return _fused.DECLINED, None
+        if old.rep != RepKind.DENSE:
+            compressed.materialize_node(old, expose=False)
         memory = old.value
         through = self.result == Result.STORE and how != Overwrite.INTO_ARRAY
         made: int | tuple | None = None
@@ -3811,13 +3873,406 @@ def _bm_settle(node: Node, value: Any, rep: int, quiet: Any) -> None:
         quiet.note(origin)
 
 
+def _sym_exact_const_sum(const: Constant, node_dtype: np.dtype) -> tuple[bool, Any]:
+    """Return `(True, scalar)` when `sum(const)` is bit-exact in O(1), else `(False, None)`.
+
+    Exact cases:
+    - Empty array (`size == 0`): `+0.0` (or integer `0`).
+    - Integer or boolean dtype: exact arithmetic modulo target width.
+    - Float dtype: `+0.0`, `-0.0`, `±inf`, `NaN`, or exact integer/power-of-two fill
+      whose product `size * fill` incurs zero rounding (`abs(size * fill) <= 2^53` for f64,
+      `<= 2^24` for f32). General floats like `0.1` return `(False, None)` to avoid
+      diverging from NumPy's pairwise summation (`symbolic-sum-const-f64`).
+    """
+    n = const.size
+    fill = const.fill_value
+    if n == 0:
+        return True, node_dtype.type(0)
+    if node_dtype in _SYM_EXACT_INT_SUM_DTYPES:
+        total = n * int(fill)
+        if node_dtype == BOOLEAN:
+            return True, np.bool_(total != 0)
+        if node_dtype.kind == "u":
+            mask = (1 << (node_dtype.itemsize * 8)) - 1
+            return True, node_dtype.type(total & mask)
+        bits = node_dtype.itemsize * 8
+        mask = (1 << bits) - 1
+        wrapped = total & mask
+        if wrapped >= (1 << (bits - 1)):
+            wrapped -= (1 << bits)
+        return True, node_dtype.type(wrapped)
+    if node_dtype.kind == "f":
+        val = float(fill)
+        if np.isnan(val):
+            return True, node_dtype.type(fill)
+        if np.isinf(val):
+            return True, node_dtype.type(fill)
+        if val == 0.0:
+            # NumPy's pairwise sum of all `-0.0` stays `-0.0` when non-empty.
+            return True, node_dtype.type(fill)
+        if const.dtype.kind == "f":
+            limit = _BM_F64_EXACT_INT if node_dtype == FLOAT64 else _BM_F32_EXACT_INT
+            if val.is_integer() and abs(n * int(val)) <= limit:
+                return True, node_dtype.type(n * int(val))
+    return False, None
+
+
+def _sym_arange_int_sum(ar: Arange, node_dtype: np.dtype) -> tuple[bool, Any]:
+    """Return `(True, scalar)` for exact closed-form integer `sum(arange)`, else `(False, None)`."""
+    if ar.dtype.kind not in ("i", "u") or node_dtype.kind not in ("i", "u"):
+        return False, None
+    n = ar.size
+    if n == 0:
+        return True, node_dtype.type(0)
+    s = int(ar.start)
+    st = int(ar.step)
+    # Exact mathematical sum in Python arbitrary-precision integer.
+    total = (n * (2 * s + (n - 1) * st)) // 2
+    bits = node_dtype.itemsize * 8
+    mask = (1 << bits) - 1
+    if node_dtype.kind == "u":
+        return True, node_dtype.type(total & mask)
+    wrapped = total & mask
+    if wrapped >= (1 << (bits - 1)):
+        wrapped -= (1 << bits)
+    return True, node_dtype.type(wrapped)
+
+
+def _sym_arange_minmax(ar: Arange, is_max: bool) -> tuple[bool, Any]:
+    """Return `(True, scalar)` for exact O(1) `min`/`max` on an integer `Arange`."""
+    if ar.size == 0:
+        raise ValueError("zero-size array to reduction operation "
+                         f"{'maximum' if is_max else 'minimum'} which has no identity")
+    if ar.dtype.kind not in ("i", "u"):
+        return False, None
+    first = int(ar.start)
+    last = first + (ar.size - 1) * int(ar.step)
+    chosen = max(first, last) if is_max else min(first, last)
+    return True, ar.dtype.type(chosen)
+
+
+def _sym_unwrap_value(arg: Any) -> Any:
+    """Return the underlying value of a `Node` or literal argument."""
+    return arg.value if type(arg) is Node else arg
+
+
+def _sym_matches_dtype(dense: np.ndarray, scalar: Any, out_dtype: np.dtype) -> bool:
+    """Verify NEP-50-safe dtype promotion before substituting a scalar for a `Constant`."""
+    try:
+        return np.result_type(dense, scalar) == out_dtype
+    except TypeError:
+        return False
+
+
+def _sym_settle_flags(node: Node, value: Any, rep: RepKind, flags: int,
+                      dense_args: tuple[Any, ...], quiet: Any) -> bool:
+    """Settle a symbolic SIMD kernel result, or replay dense NumPy if a watched FP flag fired."""
+    watched = _watched_under(node.errstate) if node.errstate else 0
+    if flags & watched:
+        return False
+    _bm_settle(node, value, rep, quiet)
+    return True
+
+
+def _sym_const_axis_reduce(const: Constant, op: Any, axis: Any, keepdims: bool,
+                           node_dtype: np.dtype) -> tuple[bool, Any, RepKind]:
+    """Compute an exact `axis=` reduction on a `Constant` descriptor without allocating."""
+    ndim = len(const.shape)
+    if axis is None:
+        norm_axes = tuple(range(ndim))
+    elif isinstance(axis, (int, np.integer)) and not isinstance(axis, bool):
+        ax = int(axis)
+        if ax < 0:
+            ax += ndim
+        if ax < 0 or ax >= ndim:
+            return False, None, RepKind.DENSE
+        norm_axes = (ax,)
+    elif isinstance(axis, tuple) and all(isinstance(a, (int, np.integer)) and not isinstance(a, bool) for a in axis):
+        norm = []
+        for a in axis:
+            ax = int(a)
+            if ax < 0:
+                ax += ndim
+            if ax < 0 or ax >= ndim or ax in norm:
+                return False, None, RepKind.DENSE
+            norm.append(ax)
+        norm_axes = tuple(norm)
+    else:
+        return False, None, RepKind.DENSE
+    norm_set = set(norm_axes)
+    reduced_len = 1
+    for ax in norm_axes:
+        reduced_len *= const.shape[ax]
+    if keepdims:
+        out_shape = tuple(1 if idx in norm_set else dim for idx, dim in enumerate(const.shape))
+    else:
+        out_shape = tuple(dim for idx, dim in enumerate(const.shape) if idx not in norm_set)
+    out_size = _elements(out_shape)
+    if op in _SYM_MINMAX_OPS:
+        if reduced_len == 0:
+            raise ValueError("zero-size array to reduction operation "
+                             f"{'maximum' if op in (np.max, np.amax) else 'minimum'} which has no identity")
+        fill = node_dtype.type(const.fill_value)
+    elif op in _SYM_LOGIC_REDUCE_OPS:
+        nonzero = bool(const.fill_value != 0) if not (const.dtype.kind == "f" and np.isnan(const.fill_value)) else True
+        if op is np.any:
+            fill = np.bool_(reduced_len > 0 and nonzero)
+        elif op is np.all:
+            fill = np.bool_(reduced_len == 0 or nonzero)
+        else:
+            fill = node_dtype.type(reduced_len if nonzero else 0)
+    elif op in _SYM_SUM_OPS:
+        slice_const = Constant(const.fill_value, (reduced_len,), const.dtype, reduced_len)
+        ok, fill = _sym_exact_const_sum(slice_const, node_dtype)
+        if not ok:
+            return False, None, RepKind.DENSE
+    else:
+        return False, None, RepKind.DENSE
+    if not out_shape:
+        return True, fill, RepKind.DENSE
+    return True, Constant(fill, out_shape, node_dtype, out_size), RepKind.SYMBOLIC
+
+
+def _eval_symbolic_node(node: Node, quiet: Any = None) -> bool:
+    """Execute one node with symbolic (`Constant`, `Arange`, `Broadcast`, `Repeat`) operands.
+
+    Returns:
+        True when `node` was computed and settled. False to fall back cleanly to
+        transient materialization + dense NumPy.
+    """
+    op = node.operation
+    args = node.args
+    if not args:
+        return False
+    sym_vals = [_sym_unwrap_value(arg) for arg in args]
+    sym_types = [type(v) for v in sym_vals]
+
+    # 1. Exact O(1) reductions or view preservation on `Constant`.
+    if len(args) == 1 and sym_types[0] is Constant:
+        const = sym_vals[0]
+        if op in (np.reshape, np.transpose, np.squeeze, np.expand_dims, np.ravel):
+            view_res = array._try_symbolic_view(op, args if len(args) == 1 else (args[0],), node.kwargs)
+            if view_res is not None and type(view_res._node.value) is Constant:
+                _bm_settle(node, view_res._node.value, RepKind.SYMBOLIC, quiet)
+                return True
+    if len(args) == 2 and sym_types[0] is Constant and op in (np.reshape, np.transpose, np.squeeze, np.expand_dims):
+        view_res = array._try_symbolic_view(op, (args[0], sym_vals[1]), node.kwargs)
+        if view_res is not None and type(view_res._node.value) is Constant:
+            _bm_settle(node, view_res._node.value, RepKind.SYMBOLIC, quiet)
+            return True
+    if len(args) == 1 and sym_types[0] is Constant:
+        const = sym_vals[0]
+        if op in _SYM_MINMAX_OPS or op in _SYM_LOGIC_REDUCE_OPS or op in _SYM_SUM_OPS:
+            if node.kwargs:
+                if not set(node.kwargs).issubset({"axis", "keepdims"}):
+                    return False
+                ok, val, rep = _sym_const_axis_reduce(
+                    const, op, node.kwargs.get("axis", None), bool(node.kwargs.get("keepdims", False)), node.dtype
+                )
+                if ok:
+                    _bm_settle(node, val, rep, quiet)
+                    return True
+                return False
+            if op in _SYM_MINMAX_OPS:
+                if const.size == 0:
+                    raise ValueError("zero-size array to reduction operation "
+                                     f"{'maximum' if op in (np.max, np.amax) else 'minimum'} which has no identity")
+                _bm_settle(node, node.dtype.type(const.fill_value), RepKind.DENSE, quiet)
+                return True
+            if op in _SYM_LOGIC_REDUCE_OPS:
+                nonzero = bool(const.fill_value != 0) if not (const.dtype.kind == "f" and np.isnan(const.fill_value)) else True
+                if op is np.any:
+                    val: Any = np.bool_(const.size > 0 and nonzero)
+                elif op is np.all:
+                    val = np.bool_(const.size == 0 or nonzero)
+                else:
+                    val = node.dtype.type(const.size if nonzero else 0)
+                _bm_settle(node, val, RepKind.DENSE, quiet)
+                return True
+            ok, val = _sym_exact_const_sum(const, node.dtype)
+            if ok:
+                _bm_settle(node, val, RepKind.DENSE, quiet)
+                return True
+            return False
+        if isinstance(op, np.ufunc) and op.nin == 1 and op.nout == 1 and not node.kwargs and const.size >= 1:
+            # Constant folding on a 1-element array preserves warnings, FP flags, NaN payloads, and -0.0.
+            probe = np.array([const.fill_value], dtype=const.dtype)
+            res = op(probe)
+            out_const = Constant(res[0], const.shape, res.dtype, const.size)
+            _bm_settle(node, out_const, RepKind.SYMBOLIC, quiet)
+            return True
+        return False
+
+    # 2. Exact O(1) reductions on `Arange`.
+    if len(args) == 1 and sym_types[0] is Arange and not node.kwargs:
+        ar = sym_vals[0]
+        if op in _SYM_SUM_OPS:
+            ok, val = _sym_arange_int_sum(ar, node.dtype)
+            if ok:
+                _bm_settle(node, val, RepKind.DENSE, quiet)
+                return True
+            return False
+        if op in _SYM_MINMAX_OPS:
+            ok, val = _sym_arange_minmax(ar, op in (np.max, np.amax))
+            if ok:
+                _bm_settle(node, val, RepKind.DENSE, quiet)
+                return True
+            return False
+        if op in _SYM_LOGIC_REDUCE_OPS and ar.dtype.kind in ("i", "u"):
+            n = ar.size
+            if n == 0:
+                val = np.bool_(False) if op is np.any else (np.bool_(True) if op is np.all else node.dtype.type(0))
+                _bm_settle(node, val, RepKind.DENSE, quiet)
+                return True
+            s, st = int(ar.start), int(ar.step)
+            has_zero = (s == 0) or (st != 0 and (-s) % st == 0 and 0 <= (-s) // st < n)
+            if op is np.any:
+                val = np.bool_(not (n == 1 and s == 0))
+            elif op is np.all:
+                val = np.bool_(not has_zero)
+            else:
+                val = node.dtype.type(n - (1 if has_zero else 0))
+            _bm_settle(node, val, RepKind.DENSE, quiet)
+            return True
+        return False
+
+    # 3. Exact O(|source|) reductions on `Repeat`.
+    if len(args) == 1 and sym_types[0] is Repeat and not node.kwargs:
+        rep_val = sym_vals[0]
+        if op in _SYM_MINMAX_OPS:
+            if rep_val.size == 0:
+                raise ValueError("zero-size array to reduction operation "
+                                 f"{'maximum' if op in (np.max, np.amax) else 'minimum'} which has no identity")
+            _bm_settle(node, op(rep_val.source), RepKind.DENSE, quiet)
+            return True
+        if op in _SYM_LOGIC_REDUCE_OPS:
+            if rep_val.repeats == 0 or rep_val.source.size == 0:
+                val = np.bool_(False) if op is np.any else (np.bool_(True) if op is np.all else node.dtype.type(0))
+            elif op is np.any:
+                val = np.any(rep_val.source)
+            elif op is np.all:
+                val = np.all(rep_val.source)
+            else:
+                val = node.dtype.type(int(np.count_nonzero(rep_val.source)) * rep_val.repeats)
+            _bm_settle(node, val, RepKind.DENSE, quiet)
+            return True
+        if op in _SYM_SUM_OPS and node.dtype in _SYM_EXACT_INT_SUM_DTYPES:
+            src_sum = int(np.sum(rep_val.source, dtype=node.dtype)) if node.dtype != BOOLEAN else int(np.any(rep_val.source))
+            total = src_sum * rep_val.repeats
+            if node.dtype == BOOLEAN:
+                val = np.bool_(total != 0)
+            elif node.dtype.kind == "u":
+                val = node.dtype.type(total & ((1 << (node.dtype.itemsize * 8)) - 1))
+            else:
+                bits = node.dtype.itemsize * 8
+                mask = (1 << bits) - 1
+                wrapped = total & mask
+                if wrapped >= (1 << (bits - 1)):
+                    wrapped -= (1 << bits)
+                val = node.dtype.type(wrapped)
+            _bm_settle(node, val, RepKind.DENSE, quiet)
+            return True
+
+    # 4. Binary elementwise ufuncs involving `Constant`, `Arange`, or `Repeat`.
+    if isinstance(op, np.ufunc) and op.nin == 2 and op.nout == 1 and not node.kwargs and len(args) == 2:
+        a, b = sym_vals
+        ta, tb = sym_types
+        # Constant + Constant (same shape) or Constant + scalar -> Constant in O(1).
+        if ta is Constant and tb is Constant and a.shape == b.shape:
+            res = op(np.array([a.fill_value], dtype=a.dtype), np.array([b.fill_value], dtype=b.dtype))
+            _bm_settle(node, Constant(res[0], a.shape, res.dtype, a.size), RepKind.SYMBOLIC, quiet)
+            return True
+        if ta is Constant and (np.isscalar(b) or (tb is np.ndarray and b.ndim == 0)):
+            b_arr = np.array([b.item() if tb is np.ndarray else b])
+            res = op(np.array([a.fill_value], dtype=a.dtype), b_arr)
+            if res.dtype == node.dtype:
+                _bm_settle(node, Constant(res[0], a.shape, res.dtype, a.size), RepKind.SYMBOLIC, quiet)
+                return True
+        if tb is Constant and (np.isscalar(a) or (ta is np.ndarray and a.ndim == 0)):
+            a_arr = np.array([a.item() if ta is np.ndarray else a])
+            res = op(a_arr, np.array([b.fill_value], dtype=b.dtype))
+            if res.dtype == node.dtype:
+                _bm_settle(node, Constant(res[0], b.shape, res.dtype, b.size), RepKind.SYMBOLIC, quiet)
+                return True
+        # Dense + Constant or Constant + Dense -> substitute scalar when NEP-50 promotion matches.
+        if tb is Constant and ta is np.ndarray and a.shape == b.shape:
+            if _sym_matches_dtype(a, b.fill_value, node.dtype):
+                res = op(a, b.fill_value)
+                _bm_settle(node, res, RepKind.DENSE, quiet)
+                return True
+        if ta is Constant and tb is np.ndarray and a.shape == b.shape:
+            if _sym_matches_dtype(b, a.fill_value, node.dtype):
+                res = op(a.fill_value, b)
+                _bm_settle(node, res, RepKind.DENSE, quiet)
+                return True
+        # Dense + Arange (or Arange + Dense) via zero-alloc SIMD kernels.
+        if _fused is not None and hasattr(_fused, "symbolic_arange_binop"):
+            sym_code = _SYM_OP_CODES.get(op)
+            if sym_code is not None and (ta is Arange) != (tb is Arange):
+                reverse = 1 if ta is Arange else 0
+                ar = a if reverse else b
+                arr = b if reverse else a
+                if (type(arr) is np.ndarray and arr.ndim == 1 and arr.shape == ar.shape
+                        and arr.flags.c_contiguous and arr.dtype == ar.dtype and node.dtype == ar.dtype):
+                    # NumPy's float64 `arange` uses `delta = (start + step) - start`. Use the SIMD kernel
+                    # only when `delta == step` (exact IEEE-754 step) or integer dtype; otherwise fall back.
+                    if ar.dtype == FLOAT64 and ar.f64_delta != float(ar.step_val):
+                        return False
+                    start_arg = float(ar.start_val) if ar.dtype == FLOAT64 else int(ar.start_val)
+                    step_arg = float(ar.step_val) if ar.dtype == FLOAT64 else int(ar.step_val)
+                    res_pair = _fused.symbolic_arange_binop(arr, start_arg, step_arg, sym_code, reverse)
+                    if res_pair is not None:
+                        out_arr, flags = res_pair
+                        return _sym_settle_flags(node, out_arr, RepKind.DENSE, flags, sym_vals, quiet)
+            # Comparisons between dense and Arange emit packed Bitmask directly.
+            cmp_code = _BM_CMP_CODES.get(op)
+            if (cmp_code is not None and _bitmasks_enabled and node.dtype == BOOLEAN
+                    and (ta is Arange) != (tb is Arange) and hasattr(_fused, "symbolic_arange_cmp_bitmask")):
+                reverse = 1 if ta is Arange else 0
+                ar = a if reverse else b
+                arr = b if reverse else a
+                if (type(arr) is np.ndarray and arr.ndim == 1 and arr.shape == ar.shape
+                        and arr.flags.c_contiguous and arr.dtype == ar.dtype
+                        and ar.dtype in (FLOAT64, np.dtype(np.int64))):
+                    if ar.dtype == FLOAT64 and ar.f64_delta != float(ar.step_val):
+                        return False
+                    start_arg = float(ar.start_val) if ar.dtype == FLOAT64 else int(ar.start_val)
+                    step_arg = float(ar.step_val) if ar.dtype == FLOAT64 else int(ar.step_val)
+                    words = _fused.symbolic_arange_cmp_bitmask(arr, start_arg, step_arg, cmp_code, reverse)
+                    if words is not None:
+                        _bm_settle(node, Bitmask(words, ar.shape, ar.size, clean=True), RepKind.BITMASK, quiet)
+                        return True
+        # Dense + Repeat (or Repeat + Dense) via zero-alloc C kernels.
+        if _fused is not None and hasattr(_fused, "symbolic_repeat_binop"):
+            sym_code = _SYM_OP_CODES.get(op)
+            if sym_code is not None and (ta is Repeat) != (tb is Repeat):
+                reverse = 1 if ta is Repeat else 0
+                rep_val = a if reverse else b
+                arr = b if reverse else a
+                if (type(arr) is np.ndarray and arr.shape == rep_val.shape and arr.flags.c_contiguous
+                        and arr.dtype == FLOAT64 and rep_val.dtype == FLOAT64
+                        and rep_val.source.flags.c_contiguous):
+                    res_pair = _fused.symbolic_repeat_binop(
+                        arr, rep_val.source, rep_val.repeats, rep_val.axis, sym_code, reverse
+                    )
+                    if res_pair is not None:
+                        out_arr, flags = res_pair
+                        return _sym_settle_flags(node, out_arr, RepKind.DENSE, flags, sym_vals, quiet)
+
+    return False
+
+
 def _eval_compressed_node(node: Node, quiet: Any = None) -> bool:
-    """Execute one bitmask producer or consumer node using `_fused` SIMD bitmask kernels.
+    """Execute one bitmask or symbolic node using `_fused` SIMD kernels or O(1) descriptors.
 
     Returns:
         True when `node` was computed and settled. False when preconditions fail
         and `evaluate._compute_one` should fall back to dense NumPy.
     """
+    if _symbolic_enabled:
+        has_sym = any(type(arg) is Node and arg.rep == RepKind.SYMBOLIC for arg in node.args)
+        if has_sym and _eval_symbolic_node(node, quiet):
+            return True
     if _fused is None or not _bitmasks_enabled:
         return False
     op = node.operation
@@ -6309,7 +6764,8 @@ def reset_async_stats() -> None:
 def enable(install: bool = True, inexact: bool = False, pool: bool | None = None,
            pool_bytes: int | None = None, threads: int | None = None,
            async_dispatch: bool | None = None, async_min_elements: int | None = None,
-           memory_watermark: int | None = None, bitmasks: bool | None = None) -> bool:
+           memory_watermark: int | None = None, bitmasks: bool | None = None,
+           symbolic: bool | None = None) -> bool:
     """Have computations planned for fusion from now on, with the package's own kernels installed as well.
 
     Args:
@@ -6337,13 +6793,15 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
             watermark unchanged.
         bitmasks: Whether to enable 1-bit packed boolean mask intermediates
             and SIMD kernels (issue 594). None uses `BITMASKS`.
+        symbolic: Whether to enable zero-byte / small-descriptor symbolic
+            array representations (issue 595). None uses `SYMBOLIC`.
 
     Returns:
         True when the fused kernels are built and in use. False when the
         module that calls them is not built (`python -m
         prototypes.lazy.build_fused`): nothing changes then.
     """
-    global _fused, _WAITS, _saved_watermark, _bitmasks_enabled
+    global _fused, _WAITS, _saved_watermark, _bitmasks_enabled, _symbolic_enabled
     if _fused is None:
         try:
             from . import _fused as module
@@ -6378,11 +6836,16 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
         _bitmasks_enabled = True
         compressed.set_kernels(_fused.bitmask_pack, _fused.bitmask_unpack)
         array.set_bitmasks(True, _BM_WAITS, BOOLEAN, _BM_DEFER_DTYPES)
-        evaluate.compressed_eval = _eval_compressed_node
     else:
         _bitmasks_enabled = False
         compressed.set_kernels(None, None)
         array.set_bitmasks(False)
+    use_symbolic = SYMBOLIC if symbolic is None else bool(symbolic)
+    _symbolic_enabled = use_symbolic
+    namespace.set_symbolic(use_symbolic, SYMBOLIC_MIN_BYTES)
+    if _bitmasks_enabled or _symbolic_enabled:
+        evaluate.compressed_eval = _eval_compressed_node
+    else:
         evaluate.compressed_eval = None
     use_pool = POOL if pool is None else pool
     cap = POOL_CAP_BYTES if pool_bytes is None else pool_bytes
@@ -6417,10 +6880,12 @@ def disable(keep_pool: bool = False) -> None:
             cached blocks warm for the next `enable()` (used by timing tools
             that alternate between NumPy and fused rounds of one program).
     """
-    global _installed_here, _saved_watermark, _async_min_elements, _bitmasks_enabled
+    global _installed_here, _saved_watermark, _async_min_elements, _bitmasks_enabled, _symbolic_enabled
     _async_cancel_all()
     _async_min_elements = DEFAULT_ASYNC_MIN_ELEMENTS
     _bitmasks_enabled = False
+    _symbolic_enabled = False
+    namespace.set_symbolic(False)
     compressed.set_kernels(None, None)
     array.set_bitmasks(False)
     evaluate.compressed_eval = None

@@ -1,0 +1,11 @@
+Symbolic array benchmark ({{ arch }}, {{ python }}, NumPy {{ numpy_version }}, best of {{ rounds }})
+
+Microbenchmarks (N = {{ "{:,}".format(micro_n) }}):
+{% for row in micro_rows %}
+  {{ "{:<28}".format(row.name) }}  numpy={{ "{:7.3f}".format(row.numpy_ms) }} ms  dense={{ "{:7.3f}".format(row.dense_ms) }} ms  sym={{ "{:7.3f}".format(row.sym_ms) }} ms  vs_dense={{ "{:6.2f}".format(row.vs_dense) }}x  vs_np={{ "{:6.2f}".format(row.vs_numpy) }}x
+{% endfor %}
+
+Corpus targets & dense guards (large):
+{% for row in corpus_rows %}
+  {{ "{:<18}".format(row.name) }} [{{ "{:<6}".format(row.role) }}]  numpy={{ "{:7.2f}".format(row.numpy_ms) }} ms  dense={{ "{:7.2f}".format(row.dense_ms) }} ms  sym={{ "{:7.2f}".format(row.sym_ms) }} ms  vs_dense={{ "{:5.2f}".format(row.vs_dense) }}x  rss={{ "{:6.1f}".format(row.dense_rss_mb) }}->{{ "{:6.1f}".format(row.sym_rss_mb) }} MB
+{% endfor %}
