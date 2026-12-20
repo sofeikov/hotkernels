@@ -80,7 +80,7 @@ def test_a_lazy_array_says_what_it_is():
     """The type is LazyArray, the element type is NumPy's own, and printing computes nothing."""
     x = lazy.arange(6.0)
     y = x * 2 + 1
-    assert type(x) is LazyArray and str(type(x)) == "<class 'prototypes.lazy.LazyArray'>"
+    assert type(x) is LazyArray and str(type(x)) == "<class 'hotkernels.LazyArray'>"
     assert y.dtype is numpy.dtype("float64") and y.shape == (6,) and len(y) == 6 and y.ndim == 1 and y.size == 6
     assert repr(y) == str(y) == f"{y}" == "LazyArray(float64, shape=(6,), pending)"
     assert same(numpy.arange(6.0) * 2 + 1, y.gather())

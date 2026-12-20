@@ -15,7 +15,7 @@ repo = "https://github.com/sofeikov/hotkernels"
 path = ""
 source = "index.md"
 title = "hotkernels"
-summary = "Hand-written kernels for the NumPy operations where NumPy is slow, ARM64 NEON for Apple Silicon and x86-64 AVX2 for Linux, installed with one line and checked against NumPy bit for bit; and, in a prototype, kernels that compute a whole expression in one pass."
+summary = "Hand-written ARM64 NEON and x86-64 AVX2 single-call kernels, 125 fused kernels for whole float64 and float32 expressions, and opt-in PEP 523 replay for unmodified NumPy loops."
 layout = "home"
 
 [[page]]
@@ -108,7 +108,7 @@ path = "report/lazy"
 source = "report/lazy.md"
 title = "Writing the program down: a lazy layer"
 label = "A lazy layer"
-summary = "A design and a prototype for NumPy code whose operations become a graph, computed when the program asks, with NumPy's results bit for bit. The layer by itself makes nothing faster; its graph is what lets the next two chapters compute a whole expression in one pass."
+summary = "Shipped in hotkernels (`hotkernels.get_lazy()`, `hotkernels._core`): NumPy code whose operations become a graph, computed when the program asks, with NumPy's results bit for bit. Its graph is what lets the next two chapters compute a whole expression in one pass."
 layout = "report"
 
 [[page]]

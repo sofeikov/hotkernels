@@ -131,6 +131,18 @@ if kernel_arch != ''
   )
   install_data(kernel_set / 'kernels.json', install_dir: py.get_install_dir() / package)
 
+  # C fast-path core for the lazy graph and expression fusion layer.
+  core_dir = source / '_core'
+  py.extension_module('_core',
+    [core_dir / '_core.c'],
+    include_directories: include_directories(numpy_include, is_system: true),
+    c_args: ['-O3'],
+    override_options: ['c_std=c11', 'warning_level=1'],
+    dependencies: [dl_dep],
+    subdir: package,
+    install: true,
+  )
+
   # Fused kernel set for `hotkernels._fused` and `fused_kernels.json`.
   if fs.is_dir('fused-kernel-set')
     fused_kernel_set = meson.current_source_dir() / 'fused-kernel-set' / kernel_arch

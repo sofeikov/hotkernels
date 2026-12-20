@@ -24,10 +24,10 @@ log = logging.getLogger(__name__)
 
 # The compiler. The same one `judge/build.py` calls.
 CC = "clang"
-# The directory of the layer, where the source is and the module goes.
+# The directory of the layer, where the built module goes.
 LAYER = Path(__file__).resolve().parent
-# The source, and the name the module is imported by.
-SOURCE, MODULE = LAYER / "_core.c", "_core"
+# Canonical C source inside the hotkernels package.
+SOURCE, MODULE = LAYER.parent.parent / "hotkernels" / "src" / "hotkernels" / "_core" / "_core.c", "_core"
 # Flags for every platform: optimised, position-independent, a shared library, with frame pointers and warnings on.
 FLAGS = ("-O2", "-fno-omit-frame-pointer", "-fPIC", "-shared", "-Wall")
 # On macOS an extension leaves Python's own symbols to be found when it is loaded.

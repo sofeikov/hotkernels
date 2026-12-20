@@ -1,8 +1,8 @@
 <h1 align="center">hotkernels</h1>
 
 <p align="center">
-  <b>Hand-written ARM64 NEON and x86-64 AVX2 kernels behind single NumPy calls.</b><br>
-  One line to install, no changes to your code, bit-identical to NumPy by default.
+  <b>Single-call kernels, whole-expression fusion, and PEP 523 replay for NumPy.</b><br>
+  ARM64 NEON and x86-64 AVX2, bit-identical to NumPy by default.
 </p>
 
 <p align="center">
@@ -23,7 +23,10 @@
   <img alt="MIT license" src="https://img.shields.io/badge/license-MIT-green">
 </p>
 
-`hotkernels.install()` patches NumPy in place so supported calls run hand-tuned assembly kernels (or fast C where assembly does not beat the compiler). Any array, dtype, or argument a kernel does not handle falls back to NumPy with ~1 ns overhead.
+`hotkernels` accelerates NumPy in two complementary ways:
+
+1. **Single-call kernels (`hotkernels.install()`):** patches NumPy in place so 40 operations (and 4 `bottleneck` functions) run 100 hand-tuned assembly or fast C kernels. Any call a kernel does not handle falls back to NumPy with ~1 ns overhead.
+2. **Whole-expression fusion and PEP 523 replay:** runs multi-operation expressions in a single pass over memory using **125 judged fused kernels** (`float64` and `float32`, strided/channel layouts, `floor`/`x % 1.0`, and compressed bitmasks/dict/RLE) — either automatically on unmodified loops via `hotkernels.install(replay=True)` or explicitly via `hotkernels.get_lazy()` + `hotkernels.fuse.enable()`.
 
 ## Install & quickstart
 
@@ -35,6 +38,7 @@ pip install hotkernels
 import numpy as np
 import hotkernels
 
+# 1. Single-call kernels (zero code changes)
 hotkernels.install()            # NumPy now uses the kernels across the process
 
 x = np.random.standard_normal(1_000_000)
@@ -44,6 +48,29 @@ x[::2].sum()                    # strided view: falls back to NumPy unchanged
 
 print(hotkernels.report())      # what is installed, and call counts per kernel
 hotkernels.uninstall()          # restores NumPy
+```
+
+```python
+# 2. Automatic PEP 523 replay + loop lowering on unmodified NumPy loops (CPython 3.12-3.14)
+hotkernels.install(replay=True)
+
+def step(x, y):
+    return (x * y + x) - y
+
+# Warmed loops trace once, lower to C/fused kernels, and replay bit-identically.
+```
+
+```python
+# 3. Explicit lazy expression fusion (float64 & float32, strided channels, floor / x % 1.0)
+import numpy
+import hotkernels
+
+hotkernels.fuse.enable()        # enables 125 fused kernels and hotkernels.install()
+lnp = hotkernels.get_lazy()     # drop-in stand-in for `import numpy as np`
+a = lnp.asarray(numpy.random.standard_normal(1_000_000))
+b = lnp.asarray(numpy.random.standard_normal(1_000_000))
+out = (a * 2.0 + b).gather()    # one kernel pass over memory, NumPy's bits
+hotkernels.fuse.disable()
 ```
 
 - **Run unmodified scripts or test suites:** `python -m hotkernels script.py` (or `-m pytest`, `--replay`, `--report`, `--profile usage.json`).
@@ -128,18 +155,20 @@ p.save("numpy-usage.json")
 print(p)
 ```
 
-## Whole-expression fusion (prototype)
+## Whole-expression fusion
 
-This repository also contains a prototype lazy array layer in [`prototypes/lazy/`](prototypes/lazy/README.md) (not part of the PyPI package) that records float64 NumPy calls into a graph and executes whole expressions in one pass over memory using 81 fused kernels, falling back to `hotkernels.install()` for calls it cannot fuse:
+`hotkernels` ships the full lazy graph engine (`hotkernels._core`), **125 judged fused kernels** (`hotkernels._fused`), and the PEP 523 replay engine (`hotkernels._replay`). Expressions over large `float64` and `float32` arrays — including strided/channel views, `floor`, `x % 1.0`, and compressed bitmasks/dictionary/RLE arrays — run in one pass over memory while keeping NumPy's bits, and any call fusion cannot take falls back to `hotkernels.install()` kernels or NumPy.
 
-```python
-from prototypes.lazy import fuse, get_lazy
+| Program | M1 Pro: fused | M1 Pro: `install()` alone | i5-14600KF: fused | i5-14600KF: `install()` alone |
+|---|---|---|---|---|
+| `cavity_flow` (NPBench stencil solver) | **2.80x** | 1.00x | **3.09x** | 1.00x |
+| `hdiff` (NPBench horizontal diffusion) | **2.34x** | 1.05x | **2.31x** | 1.06x |
+| `veros_eos` (equation of state) | **1.68x** | 0.97x | **1.69x** | 1.00x |
+| `particle_filter` | **1.43x** | 1.12x | **1.18x** | 1.09x |
+| `sklearn_metrics` | **3.50x** | 3.56x | **3.19x** | 3.24x |
+| `min_char_rnn` (small arrays) | 0.98x | 1.12x | 0.97x | 1.15x |
 
-fuse.enable()      # turns on fused kernels and hotkernels.install()
-np = get_lazy()    # drop-in module for `import numpy as np`
-```
-
-On large array expressions where `install()` alone gains nothing, fusion speeds up `cavity_flow` (**2.80x** M1 Pro / **3.09x** i5-14600KF), `hdiff` (**2.34x** / **2.31x**), and `veros_eos` (**1.68x** / **1.69x**); on small arrays, graph construction costs more than it saves. See [prototypes/lazy/README.md](prototypes/lazy/README.md) and [docs/benchmarks.md](docs/benchmarks.md#whole-programs-fused-prototype).
+On large array expressions where `install()` alone gains nothing, fusion speeds up `cavity_flow` (**2.80x** M1 Pro / **3.09x** i5-14600KF), `hdiff` (**2.34x** / **2.31x**), and `veros_eos` (**1.68x** / **1.69x**); on small arrays, graph construction costs more than it saves (use `hotkernels.install(replay=True)` for small-array loops). See [Get started](https://sofeikov.github.io/hotkernels/start/#whole-expressions-fused) and [docs/benchmarks.md](docs/benchmarks.md#whole-programs-fused-prototype).
 
 ## Documentation & contributing
 

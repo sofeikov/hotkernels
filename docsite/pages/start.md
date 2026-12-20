@@ -64,6 +64,8 @@ That is the whole interface:
 | `hotkernels.uninstall()` | Puts every pointer back and disables replay if `install()` enabled it |
 | `with hotkernels.enabled():` | Installs for the duration of a block, and on leaving it puts hotkernels back as the block found it. Takes `inexact`, `bottleneck` and `replay` as `install()` does |
 | `hotkernels.report()` | What is installed, and how often each kernel ran |
+| `hotkernels.fuse.enable()` | Enables the 125 fused kernels (`float64` & `float32`, strided channels, `floor`/`x % 1.0`, compressed masks/dict/RLE) and calls `hotkernels.install()` |
+| `hotkernels.get_lazy()` | Returns a drop-in lazy stand-in for `numpy` that records operations into a graph and runs fused expressions on `gather()` |
 | `with hotkernels.profile() as p:` | Records which NumPy calls the block makes and what hotkernels did with each; `p.save(path)` writes it to attach to an issue. See [Tell us what your code calls](#tell-us-what-your-code-calls) |
 
 Importing the package changes nothing; only `install()` does. Calling it twice with the same arguments is harmless, and so is `uninstall()` without `install()`. Calling it with other arguments, `install(inexact=True)` after `install()` for instance, takes every hook out and puts them all back with the new arguments, and the counts in `report()` start again. So does `enabled()` with arguments that differ from the installation in force; `with hotkernels.enabled(inexact=True):` inside an `install()` turns the inexact kernels on for the block only.
@@ -291,11 +293,11 @@ uv run delivery numpy-tests   # NumPy's own test suite, both ways; a minute or t
 
 `delivery demo` is the quickest way to see the effect: an ordinary NumPy program on two million elements that runs in 45 ms on plain NumPy and 8.4 ms with the one line added, with the same results bit for bit.
 
-## Whole expressions, fused (prototype)
+## Whole expressions, fused
 
-`install()` makes each NumPy call faster on its own: `a * b + c` is still two calls and two passes over memory. The repository also holds a prototype that computes such an expression whole. A lazy stand-in for `numpy` writes the program down as a graph, and fusion computes each float64 expression in it in one pass, block by block, with NumPy's results bit for bit. `install()` is in effect with it, so a call fusion cannot take still reaches the package's kernels, and the rest goes to NumPy. It is not part of `pip install hotkernels`, and the package does not import it.
+`install()` makes each NumPy call faster on its own: `a * b + c` is still two calls and two passes over memory. `hotkernels` also ships a full lazy graph engine (`hotkernels._core`), **125 judged fused kernels** (`hotkernels._fused`), and a PEP 523 replay engine (`hotkernels._replay`) that compute whole expressions in one pass over memory, with NumPy's results bit for bit. `install()` stays in effect alongside them, so calls fusion cannot take still reach the single-call kernels, and the rest go to NumPy.
 
-What it gives whole programs at their large size, fused with `install()` in effect, against plain NumPy, with `install()` alone beside it:
+What expression fusion gives whole programs at their large size, fused with `install()` in effect, against plain NumPy, with `install()` alone beside it:
 
 | Program | M1 Pro: fused | M1 Pro: `install()` alone | i5-14600KF: fused | i5-14600KF: `install()` alone |
 |---|---|---|---|---|
@@ -306,33 +308,26 @@ What it gives whole programs at their large size, fused with `install()` in effe
 | scikit-learn metrics | 3.50x | 3.56x | 3.19x | 3.24x |
 | Character RNN, small arrays | 0.98x | 1.12x | 0.97x | 1.15x |
 
-- **It gains on expressions on large float64 arrays:** element-by-element arithmetic, maxima and minima, square roots, `np.where(a <= s, b, c)`, and sums along short rows. A comparison whose mask the program keeps, matrix products, `np.exp` and the other functions of a mathematics library, float32 and complex go to the package's kernels where one takes them, and to NumPy otherwise.
+- **Two ways to use it:**
+  1. **Unmodified NumPy loops (PEP 523 replay):** call `hotkernels.install(replay=True)` (or `python -m hotkernels --replay script.py`) on CPython 3.12–3.14 GIL builds. Hot loops trace once, lower to loop IR and fused kernels, and replay in C. On CPython 3.11, free-threaded builds, and unsupported platforms, `install()` keeps the single-call kernels active and records why replay is inactive in `report()`.
+  2. **Explicit lazy graphs (`get_lazy()` + `fuse.enable()`):** swap `import numpy as np` for `np = hotkernels.get_lazy()`, call `hotkernels.fuse.enable()`, and call `.gather()` (or `hotkernels.gather(...)`) when you need materialized NumPy arrays.
+- **What it fuses:** element-by-element arithmetic, maxima and minima, square roots, `floor`, `x % 1.0`, `np.where(a <= s, b, c)`, sums along short rows, strided and interleaved channel layouts, and compressed bitmasks, dictionary, and RLE arrays, across `float64` and `float32`.
 - **Where a program's gain is single calls, it is `install()`'s,** and the fused run keeps it, as for the scikit-learn metrics.
-- **On small arrays the graph costs more than it saves.** A program of many calls on small arrays, such as the character RNN, runs slower than with `install()` alone, and can fall behind plain NumPy.
-- **On ARM64 all eighty-one fused kernels are NEON assembly.** On x86-64 three are AVX2 and the rest are built from their C references, which clang vectorises as well.
-
-To try it, from a clone of the repository, on macOS or Linux x86-64, with clang:
-
-```bash
-uv sync
-uv run python -m prototypes.lazy.build_core     # the layer's C core: optional, the figures above were taken with it
-uv run python -m prototypes.lazy.build_fused    # build the fused kernels
-```
-
-Then, in `uv run python` from the repository's root:
+- **On small arrays the graph costs more than it saves.** A program of many calls on small arrays, such as the character RNN, runs slower with lazy graphs than with `install()` alone. Use `hotkernels.install(replay=True)` for hot small-array loops.
+- **On ARM64 all 125 fused kernels are NEON assembly.** On x86-64 47 are AVX2 assembly and 78 are built from their C references.
 
 ```python
 import numpy
-from prototypes.lazy import fuse, get_lazy
+import hotkernels
 
-fuse.enable()                   # also runs hotkernels.install(); False, and nothing changes, if the kernels are not built
-np = get_lazy()                 # stands where `import numpy as np` stood; patches nothing
+hotkernels.fuse.enable()        # also calls hotkernels.install()
+np = hotkernels.get_lazy()      # stands where `import numpy as np` stood; patches nothing
 weights = np.asarray(numpy.random.standard_normal(1_000_000))
 gradient = np.asarray(numpy.random.standard_normal(1_000_000))
 w = weights - 0.1 * gradient    # written down, not computed
 w.gather()                      # an ndarray with NumPy's bits: one kernel call, one pass
-fuse.STATS                      # what was planned, which kernels ran, what was left to NumPy
-fuse.disable()                  # also takes hotkernels out again, if enable() put it in
+hotkernels.fuse.STATS           # what was planned, which kernels ran, what was left to NumPy
+hotkernels.fuse.disable()       # also takes hotkernels out again, if enable() put it in
 ```
 
-The timing tools and the tests are in the prototype's [README](https://github.com/sofeikov/hotkernels/blob/main/prototypes/lazy/README.md). How the layer works is in [a lazy layer]([[ root ]]report/lazy/), how fusion works in [fusion]([[ root ]]report/fusion/), and every program it was measured on in [what fusion gained]([[ root ]]report/fusion-results/).
+How the layer works is in [a lazy layer]([[ root ]]report/lazy/), how fusion works in [fusion]([[ root ]]report/fusion/), and every program it was measured on in [what fusion gained]([[ root ]]report/fusion-results/).
