@@ -926,6 +926,21 @@ LAWS: tuple[Law, ...] = (
         computed=lambda x: np.array([np.dot(np.array([1.0, x[0], -1.0], dtype=np.float64), np.array([1.0, 6.0, 1.0], dtype=np.float64))], dtype=np.float64),
         arrays=1,
         counterexample=((1e-16,),)),
+    Law(name="bitpacked-fused-scan", kind=Kind.COMPRESSED,
+        statement="int64 sum, argmin, argmax, scalar comparisons, clip, and sorted searchsorted run directly on FOR/DELTA blocks",
+        condition="int64 data with block-packed FOR or DELTA encoding; non-empty for argmin/argmax; sorted for searchsorted",
+        limits=(Limit.MIN_ELEMENTS,),
+        programs=(
+            Program("bitpacked scan ops", lambda a: (np.sum(a), np.argmin(a), np.argmax(a)), 1, 0, (), True),
+        )),
+    Law(name="alp-sum-direct", kind=Kind.REJECTED,
+        statement="sum(alp(x)) = sum(scaled_int_mantissas) / 10**e",
+        condition="decimal float64 scaling is not exact under binary float64 addition; direct scaled integer sum differs from NumPy pairwise sum",
+        holds_on=frozenset(),
+        written=lambda x: np.array([np.sum(np.array([1.0, x[0], x[0], x[0], -1.0], dtype=np.float64))], dtype=np.float64),
+        computed=lambda x: np.array([np.sum(np.rint(np.array([1.0, x[0], x[0], x[0], -1.0], dtype=np.float64) * 10.0).astype(np.int64)) / 10.0], dtype=np.float64),
+        arrays=1,
+        counterexample=((0.1,),)),
 )
 
 

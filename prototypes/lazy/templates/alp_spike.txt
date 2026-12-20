@@ -1,0 +1,8 @@
+ALP float64 spike ({{ arch }}, {{ python }}, NumPy {{ numpy_version }}, N = {{ "{:,}".format(n) }}, threads={{ threads }}, best of {{ rounds }})
+
+{% for ds in datasets %}
+Dataset: {{ ds.name }} | ratio={{ "{:.2f}".format(ds.ratio) }}x | encode={{ "{:.1f}".format(ds.encode_ms) }} ms | roundtrip_bit_exact={{ ds.bit_exact }}
+{% for row in ds.rows %}
+  {{ "{:<18}".format(row.op) }}  np={{ "{:8.3f}".format(row.numpy_ms) }} ms  hk={{ "{:8.3f}".format(row.hk_ms) }} ms  alp={{ "{:8.3f}".format(row.alp_ms) }} ms  vs_hk={{ "{:6.2f}".format(row.speedup_vs_hk) }}x  vs_np={{ "{:6.2f}".format(row.speedup_vs_np) }}x  exact={{ row.exact }}
+{% endfor %}
+{% endfor %}

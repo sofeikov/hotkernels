@@ -376,6 +376,68 @@ All numbers below come from `uv run python -m prototypes.lazy.programs.tabular_b
 - **Prefix probe rejection takes 3–4 µs:** Scaling the `encode_dictionary` probe cap by `probe_n * max_ratio` (with a 4x margin for sampling variance) rejects 16M high-cardinality `float64` arrays in **0.003–0.004 ms** with zero full-array pass.
 - **Bit-exact `np.unique` signed-zero guard:** NumPy's `np.unique` retains the sign of the first `-0.0`/`+0.0` encountered in sort order. Unsorted float dictionary palettes fall back to dense NumPy on `np.unique` to preserve exact `-0.0` sign bits.
 
+## Native measurements: bitpacked integers and ALP spike (#597)
+
+All numbers below come from `prototypes/lazy/programs/bitpacked_bench.py` and `prototypes/lazy/programs/alp_spike.py` at `N = 16,000,000` (best of 5 rounds) on the same two native hosts:
+
+- **ARM64:** Apple M1 Pro, Python 3.13.12, NumPy 2.5.5 (`hotkernels`: 112 of 112 hooks).
+- **x86-64:** Intel Core i5-14600KF pinned to one P-core (`taskset -c 0`) for single-core runs and `taskset -c 0-3` for 4-thread ALP runs, Python 3.14.10 (`hotkernels`: 106 of 106 hooks).
+
+### Bitpacked `int64` (`FOR` / `DELTA`, `N = 16,000,000`)
+
+| Case (`N = 16M`) | Ratio | M1 Pro `hk` ms | M1 Pro `bp` ms | M1 Pro vs `hk` | i5-14600KF `hk` ms | i5-14600KF `bp` ms | i5-14600KF vs `hk` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `for/sum w=8` | 7.9x | 2.672 | 0.407 | **6.56x** | 4.966 | 0.268 | **18.51x** |
+| `for/argmin w=8` | 7.9x | 3.323 | 0.028 | **120.82x** | 5.658 | 0.041 | **136.86x** |
+| `for/argmax w=8` | 7.9x | 2.657 | 0.051 | **52.23x** | 5.698 | 0.063 | **90.06x** |
+| `for/cmp w=8` | 7.9x | 2.967 | 0.799 | **3.71x** | 6.045 | 0.486 | **12.43x** |
+| `for/clip w=8` | 7.9x | 3.173 | 6.245 | 0.51x | 16.029 | 18.174 | 0.88x |
+| `delta/sum w=8` | 7.9x | 2.222 | 1.977 | **1.12x** | 5.018 | 3.286 | **1.53x** |
+| `delta/search w=8` | 7.9x | 0.450 | 7.585 | 0.06x | 0.120 | 3.703 | 0.03x |
+| `for/sum w=12` | 5.3x | 2.320 | 1.060 | **2.19x** | 4.976 | 1.105 | **4.50x** |
+| `for/argmin w=12` | 5.3x | 3.285 | 0.029 | **113.12x** | 5.660 | 0.040 | **142.01x** |
+| `for/argmax w=12` | 5.3x | 2.628 | 0.865 | **3.04x** | 5.697 | 2.916 | **1.95x** |
+| `for/cmp w=12` | 5.3x | 3.500 | 2.152 | **1.63x** | 6.055 | 6.484 | 0.93x |
+| `for/clip w=12` | 5.3x | 3.606 | 6.347 | 0.57x | 16.088 | 19.369 | 0.83x |
+| `delta/sum w=12` | 5.3x | 2.839 | 6.437 | 0.44x | 4.970 | 4.181 | **1.19x** |
+| `delta/search w=12` | 5.3x | 0.367 | 6.816 | 0.05x | 0.115 | 5.068 | 0.02x |
+| `for/sum w=16` | 4.0x | 2.233 | 0.607 | **3.68x** | 4.977 | 1.128 | **4.41x** |
+| `for/argmin w=16` | 4.0x | 3.530 | 0.030 | **119.51x** | 5.628 | 0.041 | **138.07x** |
+| `for/argmax w=16` | 4.0x | 2.639 | 0.995 | **2.65x** | 5.679 | 1.326 | **4.28x** |
+| `for/cmp w=16` | 4.0x | 2.870 | 1.120 | **2.56x** | 6.056 | 1.436 | **4.22x** |
+| `for/clip w=16` | 4.0x | 3.708 | 5.772 | 0.64x | 15.910 | 18.021 | 0.88x |
+| `delta/sum w=16` | 4.0x | 2.230 | 1.870 | **1.19x** | 4.976 | 3.521 | **1.41x** |
+| `delta/search w=16` | 4.0x | 0.452 | 6.657 | 0.07x | 0.117 | 3.968 | 0.03x |
+| `for/sum w=20` | 3.2x | 2.203 | 1.480 | **1.49x** | 4.986 | 2.302 | **2.17x** |
+| `for/argmin w=20` | 3.2x | 3.202 | 0.034 | **93.03x** | 5.658 | 0.044 | **129.72x** |
+| `for/argmax w=20` | 3.2x | 2.719 | 1.499 | **1.81x** | 5.695 | 3.971 | **1.43x** |
+| `for/cmp w=20` | 3.2x | 2.876 | 5.461 | 0.53x | 6.036 | 6.471 | 0.93x |
+| `for/clip w=20` | 3.2x | 4.205 | 6.580 | 0.64x | 16.049 | 18.940 | 0.85x |
+| `delta/sum w=20` | 3.2x | 3.066 | 7.404 | 0.41x | 4.976 | 4.282 | **1.16x** |
+| `delta/search w=20` | 3.2x | 0.488 | 7.683 | 0.06x | 0.117 | 5.324 | 0.02x |
+
+### ALP lossless `float64` spike (`N = 16,000,000`)
+
+All four datasets round-trip bit-exactly (`roundtrip_bit_exact=True`), including `-0.0`, subnormals, infinities, and NaN payloads. `argmax` and `cmp_bitmask` match NumPy exactly. `sum` uses pairwise 8-lane block accumulation and is not bit-exact against NumPy's block tree (`exact=False` on every dataset on both CPUs).
+
+| Dataset | Ratio | M1 Pro enc ms | M1 Pro 1T vs `hk` (sum / argmax / cmp) | M1 Pro 4T vs `hk` (sum / argmax / cmp) | i5-14600KF enc ms | i5-14600KF 1T vs `hk` (sum / argmax / cmp) | i5-14600KF 4T vs `hk` (sum / argmax / cmp) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `price_2dec_0exc` | 2.17x | 166.9 | 0.43x / 0.10x / 0.05x | 1.48x / 0.35x / 0.24x | 135.5 | 0.46x / 0.24x / 0.11x | 1.04x / 0.64x / 0.32x |
+| `price_2dec_2exc` | 2.07x | 180.7 | 0.44x / 0.12x / 0.05x | 1.44x / 0.36x / 0.20x | 141.4 | 0.46x / 0.24x / 0.11x | 1.04x / 0.63x / 0.32x |
+| `sensor_3dec_0exc` | 2.06x | 192.7 | 0.16x / 0.07x / 0.03x | 0.54x / 0.36x / 0.11x | 139.1 | 0.32x / 0.20x / 0.08x | 0.70x / 0.47x / 0.21x |
+| `sensor_3dec_2exc` | 1.97x | 208.3 | 0.16x / 0.07x / 0.03x | 0.54x / 0.23x / 0.14x | 140.5 | 0.32x / 0.20x / 0.07x | 0.70x / 0.47x / 0.21x |
+
+**ALP verdict: No-Go.** The spike misses the Go/No-Go threshold (`>= 1.5x` single-core and `>= 1.3x` at `threads=4` over dense `hotkernels` on both ARM64 and x86-64 with bit-exact output) on every operation and dataset. Single-core `sum` peaks at **0.44x** on M1 Pro and **0.46x** on i5-14600KF; 4-thread `sum` reaches at most **1.48x** on M1 Pro and **1.04x** on i5-14600KF; encoding takes **135–208 ms** for ~2x compression; and pairwise `sum` is not bit-exact. `ALP_FLOAT` stays spike-only in `_alp_spike.{h,c}` and is not wired into lazy dispatch.
+
+### What changed in the building (bitpacked integers and ALP spike)
+
+- **FOR reductions clear or match targets on both CPUs:** On `for/sum`, `w=8` reaches **6.56x / 18.51x**, `w=12` reaches **2.19x / 4.50x**, `w=16` reaches **3.68x / 4.41x**, and `w=20` reaches **1.49x / 2.17x** (ARM64 sits 0.01x below the 1.5x mark at `w=20`). Zone-map-pruned `for/argmin` hits **93x–121x / 130x–142x**, and SIMD `for/argmax` hits **1.81x–52.2x / 1.43x–90.1x**.
+- **Fused comparisons emit packed `Bitmask` directly:** NEON `w=8/12/16` hits **3.71x / 1.63x / 2.56x**, and AVX2 `w=8/16` hits **12.43x / 4.22x** (fixing an initial 0.11x scalar `w=16` path on x86-64). Unvectorized `w=12/20` comparison loops run near dense speed on x86-64 (**0.93x**) and below dense on ARM64 `w=20` (**0.53x**).
+- **Documented trade-offs (`for/clip` and `delta/search`):** `for/clip` materializes a dense 128 MB `int64` output array, so it is dominated by DRAM write bandwidth (**0.51x–0.64x** on M1 Pro, **0.83x–0.88x** on i5-14600KF). `delta/search` with 10,000 random unsorted needles unpacks one full 1,024-element DELTA prefix-sum block per needle (**0.02x–0.07x** vs dense `np.searchsorted`), which performs ~24 cache reads per needle.
+- **Exact wrapping `delta/sum` and NEON/AVX2 kernels:** `_bitpacked.c` uses `vld3q_u8` (`w=12`) and `vqtbl1q_u8` (`w=20`) on ARM64, runtime-guarded `__attribute__((target("avx2")))` paths on x86-64, and the exact wrapping identity `count * base + sum((m - j) * delta[j])` for DELTA sums without a prefix-sum buffer.
+- **Linux C11 portability:** Both `_bitpacked.c` and `_alp_spike.c` define `_POSIX_C_SOURCE 200809L` so `posix_memalign` is declared under glibc `-std=c11`.
+- **ALP earliest-NaN tie fix:** `_alp_spike.c` preserves the earliest worker's NaN in multi-threaded `alp_argmax_f64`.
+
 ## Related work
 
 - **Column-oriented compressed execution:** C-Store [[5]](#ref-5) showed that running predicates and aggregations directly over RLE and dictionary-encoded columns avoids decompression traffic. MonetDB/X100 introduced PFOR and PFOR-DELTA [[6]](#ref-6) to trade a small CPU unpack cost for large RAM-to-cache bandwidth reductions.

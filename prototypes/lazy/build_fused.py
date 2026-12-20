@@ -49,6 +49,10 @@ BITMASK_SOURCE, BITMASK_HEADER = LAYER / "_bitmask.c", LAYER / "_bitmask.h"
 SYMBOLIC_SOURCE, SYMBOLIC_HEADER = LAYER / "_symbolic.c", LAYER / "_symbolic.h"
 # Pure C11/SIMD Dictionary and RLE kernels linked into `_fused`.
 DICT_RLE_SOURCE, DICT_RLE_HEADER = LAYER / "_dict_rle.c", LAYER / "_dict_rle.h"
+# Pure C11/SIMD FastLanes-style bitpacked int64 kernels linked into `_fused`.
+BITPACKED_SOURCE, BITPACKED_HEADER = LAYER / "_bitpacked.c", LAYER / "_bitpacked.h"
+# Time-boxed ALP lossless float64 spike kernels linked into `_fused` (compiled with `-ffp-contract=off`).
+ALP_SOURCE, ALP_HEADER = LAYER / "_alp_spike.c", LAYER / "_alp_spike.h"
 # Where the generated table and the kernels' objects go. Not committed: the name is in `.gitignore`.
 BUILD = LAYER / "build"
 # The table `_fused.c` includes, and the template it is written from.
@@ -189,7 +193,8 @@ def build(force: bool = False) -> Path:
     # The architecture's directory of each kernel as well: removing its `kernel.s` changes what is built from it
     # (the C reference then), and leaves no newer file behind, but the directory's own time.
     sources = [SOURCE, BITMASK_SOURCE, BITMASK_HEADER, SYMBOLIC_SOURCE, SYMBOLIC_HEADER,
-               DICT_RLE_SOURCE, DICT_RLE_HEADER,
+               DICT_RLE_SOURCE, DICT_RLE_HEADER, BITPACKED_SOURCE, BITPACKED_HEADER,
+               ALP_SOURCE, ALP_HEADER,
                Path(__file__), TEMPLATES / TABLE_TEMPLATE,
                *(kernel.source for kernel in fused),
                *(kernel.directory / "spec.py" for kernel in fused),
@@ -222,6 +227,12 @@ def build(force: bool = False) -> Path:
         dict_rle_obj = BUILD / "_dict_rle.o"
         subprocess.run([CC, "-c", *bm_flags, str(DICT_RLE_SOURCE), "-o", str(dict_rle_obj)], check=True, capture_output=True, text=True)
         objects.append(str(dict_rle_obj))
+        bp_obj = BUILD / "_bitpacked.o"
+        subprocess.run([CC, "-c", *bm_flags, str(BITPACKED_SOURCE), "-o", str(bp_obj)], check=True, capture_output=True, text=True)
+        objects.append(str(bp_obj))
+        alp_obj = BUILD / "_alp_spike.o"
+        subprocess.run([CC, "-c", *sym_flags, str(ALP_SOURCE), "-o", str(alp_obj)], check=True, capture_output=True, text=True)
+        objects.append(str(alp_obj))
         flags = [*FLAGS, *(POSIX_FLAGS if platform.system() != "Windows" else ()),
                  *(MACOS_FLAGS if platform.system() == "Darwin" else ())]
         includes = [f"-I{sysconfig.get_paths()['include']}", f"-I{numpy.get_include()}", f"-I{BUILD}"]
