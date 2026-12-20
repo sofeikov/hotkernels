@@ -1,10 +1,10 @@
 """Compressed physical representations for lazy array nodes.
 
 This module defines the `RepKind` integer tag carried on `graph.Node.rep`,
-the `Bitmask` 1-bit packed boolean representation, and the materialization
-helpers used at `.gather()`, escaping reads, and internal NumPy fallbacks.
-Dense nodes remain unwrapped `np.ndarray` or `np.generic` objects with
-`rep == RepKind.DENSE` (`0`).
+compressed payload classes (`Bitmask`, `Constant`, `Arange`, `Broadcast`,
+`Repeat`), and the materialization helpers used at `.gather()`, escaping
+reads, and internal NumPy fallbacks. Dense nodes remain unwrapped
+`np.ndarray` or `np.generic` objects with `rep == RepKind.DENSE` (`0`).
 
 The design is docs/lazy-compressed-design.md.
 """
@@ -228,6 +228,216 @@ class Bitmask:
         return f"Bitmask(shape={self.shape}, physical_nbytes={self.physical_nbytes})"
 
 
+class Constant:
+    """Immutable zero-byte descriptor for an array filled with one scalar value.
+
+    Stores only `fill_value`, logical `shape`, and `dtype` (`physical_nbytes == 0`).
+    Preserves exact IEEE-754 bits including `-0.0` and NaN payloads when
+    materialized with `np.full`.
+    """
+
+    __slots__ = ("fill_value", "shape", "dtype", "size")
+
+    # Physical representation tag matching `RepKind.SYMBOLIC`.
+    rep: int = int(RepKind.SYMBOLIC)
+
+    def __init__(self, fill_value: Any, shape: tuple[int, ...], dtype: np.dtype,
+                 size: int | None = None) -> None:
+        """Create a constant symbolic array descriptor.
+
+        Args:
+            fill_value: Scalar fill value coerced to `dtype`.
+            shape: Concrete non-negative logical shape tuple.
+            dtype: Logical NumPy element type.
+            size: Optional cached product of `shape`.
+        """
+        resolved_dtype = np.dtype(dtype)
+        resolved_shape = tuple(int(dim) for dim in shape)
+        self.fill_value = resolved_dtype.type(fill_value) if not isinstance(fill_value, np.generic) or fill_value.dtype != resolved_dtype else fill_value
+        self.shape = resolved_shape
+        self.dtype = resolved_dtype
+        self.size = int(size) if size is not None else _shape_size(resolved_shape)
+
+    @property
+    def physical_nbytes(self) -> int:
+        """Return backing buffer size in bytes (always 0 for a constant descriptor)."""
+        return 0
+
+    def materialize(self) -> np.ndarray:
+        """Allocate and fill an owned, writable, C-contiguous dense `ndarray`.
+
+        Returns:
+            Dense array of shape `self.shape` and dtype `self.dtype`.
+        """
+        return np.full(self.shape, self.fill_value, dtype=self.dtype)
+
+    def with_shape(self, shape: tuple[int, ...]) -> "Constant":
+        """Return a new `Constant` descriptor with the same fill value and a new shape.
+
+        Args:
+            shape: New concrete shape with the same element count.
+
+        Returns:
+            A new `Constant` descriptor (`physical_nbytes == 0`).
+        """
+        return Constant(self.fill_value, shape, self.dtype, self.size)
+
+    def __repr__(self) -> str:
+        """Return a short diagnostic summary without allocating."""
+        return f"Constant(fill={self.fill_value!r}, shape={self.shape}, dtype={self.dtype})"
+
+
+class Arange:
+    """Immutable zero-byte descriptor for a 1D arithmetic progression (`np.arange`).
+
+    Stores `(start, stop, step, shape, dtype)` (`physical_nbytes == 0`), plus
+    NumPy's effective `f64_delta = (start + step) - start` for float64 progressions.
+    Materialization delegates directly to `np.arange` to match NumPy's exact bits.
+    """
+
+    __slots__ = ("start", "stop", "step", "shape", "dtype", "size", "start_val", "step_val", "f64_delta")
+
+    # Physical representation tag matching `RepKind.SYMBOLIC`.
+    rep: int = int(RepKind.SYMBOLIC)
+
+    def __init__(self, start: Any, stop: Any, step: Any, shape: tuple[int, ...],
+                 dtype: np.dtype) -> None:
+        """Create an `Arange` symbolic descriptor.
+
+        Args:
+            start: Start argument as passed to `np.arange`.
+            stop: Stop argument as passed to `np.arange`.
+            step: Step argument as passed to `np.arange`.
+            shape: Pre-validated 1D logical shape `(n,)`.
+            dtype: Resolved NumPy element type.
+        """
+        resolved_dtype = np.dtype(dtype)
+        resolved_shape = (int(shape[0]),)
+        self.start = start
+        self.stop = stop
+        self.step = step
+        self.shape = resolved_shape
+        self.dtype = resolved_dtype
+        self.size = resolved_shape[0]
+        self.start_val = resolved_dtype.type(start)
+        self.step_val = resolved_dtype.type(step)
+        if resolved_dtype == np.dtype(np.float64):
+            f_start = float(self.start_val)
+            f_step = float(self.step_val)
+            self.f64_delta = (f_start + f_step) - f_start
+        else:
+            self.f64_delta = 0.0
+
+    @property
+    def physical_nbytes(self) -> int:
+        """Return backing buffer size in bytes (always 0 for an `Arange` descriptor)."""
+        return 0
+
+    def materialize(self) -> np.ndarray:
+        """Generate an owned, writable, C-contiguous dense `ndarray` via `np.arange`.
+
+        Returns:
+            Dense 1D array matching `np.arange(start, stop, step, dtype=dtype)`.
+        """
+        return np.arange(self.start, self.stop, self.step, dtype=self.dtype)
+
+    def __repr__(self) -> str:
+        """Return a short diagnostic summary without allocating."""
+        return f"Arange(start={self.start!r}, stop={self.stop!r}, step={self.step!r}, size={self.size}, dtype={self.dtype})"
+
+
+class Broadcast:
+    """Immutable symbolic descriptor for a broadcast view (`np.broadcast_to`).
+
+    Holds only the smaller `source` array and target `shape`. Materialization
+    returns NumPy's zero-copy read-only broadcast view.
+    """
+
+    __slots__ = ("source", "shape", "dtype", "size")
+
+    # Physical representation tag matching `RepKind.SYMBOLIC`.
+    rep: int = int(RepKind.SYMBOLIC)
+
+    def __init__(self, source: np.ndarray, shape: tuple[int, ...]) -> None:
+        """Create a broadcast symbolic descriptor.
+
+        Args:
+            source: Backing dense `ndarray` to broadcast.
+            shape: Target broadcast shape.
+        """
+        self.source = source
+        self.shape = tuple(int(dim) for dim in shape)
+        self.dtype = source.dtype
+        self.size = _shape_size(self.shape)
+
+    @property
+    def physical_nbytes(self) -> int:
+        """Return backing bytes owned/referenced by `source`."""
+        return int(self.source.nbytes)
+
+    def materialize(self) -> np.ndarray:
+        """Return a read-only zero-copy `np.broadcast_to` view.
+
+        Returns:
+            Read-only `ndarray` view with shape `self.shape`.
+        """
+        return np.broadcast_to(self.source, self.shape)
+
+    def __repr__(self) -> str:
+        """Return a short diagnostic summary."""
+        return f"Broadcast(source_shape={self.source.shape}, shape={self.shape}, dtype={self.dtype})"
+
+
+class Repeat:
+    """Immutable symbolic descriptor for a uniform scalar repeat (`np.repeat`).
+
+    Holds only the smaller `source` array, scalar `repeats`, and `axis`.
+    """
+
+    __slots__ = ("source", "repeats", "axis", "shape", "dtype", "size")
+
+    # Physical representation tag matching `RepKind.SYMBOLIC`.
+    rep: int = int(RepKind.SYMBOLIC)
+
+    def __init__(self, source: np.ndarray, repeats: int, axis: int | None,
+                 shape: tuple[int, ...]) -> None:
+        """Create a uniform-repeat symbolic descriptor.
+
+        Args:
+            source: Backing dense `ndarray`.
+            repeats: Non-negative integer repeat count applied uniformly.
+            axis: Normalized axis integer, or None for flattened repeat.
+            shape: Resulting logical shape.
+        """
+        self.source = source
+        self.repeats = int(repeats)
+        self.axis = axis
+        self.shape = tuple(int(dim) for dim in shape)
+        self.dtype = source.dtype
+        self.size = _shape_size(self.shape)
+
+    @property
+    def physical_nbytes(self) -> int:
+        """Return backing bytes owned/referenced by `source`."""
+        return int(self.source.nbytes)
+
+    def materialize(self) -> np.ndarray:
+        """Materialize the repeated array using `np.repeat`.
+
+        Returns:
+            Dense `ndarray` matching `np.repeat(source, repeats, axis=axis)`.
+        """
+        return np.repeat(self.source, self.repeats, axis=self.axis)
+
+    def __repr__(self) -> str:
+        """Return a short diagnostic summary."""
+        return f"Repeat(source_shape={self.source.shape}, repeats={self.repeats}, axis={self.axis}, shape={self.shape})"
+
+
+# Tuple of all immutable compressed payload classes for fast exact type checks.
+_COMPRESSED_TYPES: tuple[type, ...] = (Bitmask, Constant, Arange, Broadcast, Repeat)
+
+
 def is_compressed(value: Any) -> bool:
     """Return whether `value` is a compressed payload object rather than a dense array.
 
@@ -235,9 +445,9 @@ def is_compressed(value: Any) -> bool:
         value: A `Node.value` object.
 
     Returns:
-        True for `Bitmask` (and future compressed payload types).
+        True for any compressed payload instance in `_COMPRESSED_TYPES`.
     """
-    return type(value) is Bitmask
+    return type(value) in _COMPRESSED_TYPES
 
 
 def materialize_value(value: Any) -> Any:
@@ -247,9 +457,9 @@ def materialize_value(value: Any) -> Any:
         value: A `Node.value` (dense or compressed).
 
     Returns:
-        The dense `ndarray` (freshly unpacked for compressed values, or `value` unchanged).
+        The dense `ndarray` (freshly materialized for compressed values, or `value` unchanged).
     """
-    return value.materialize() if type(value) is Bitmask else value
+    return value.materialize() if type(value) in _COMPRESSED_TYPES else value
 
 
 def materialize_node(node: Any, expose: bool = False) -> Any:
@@ -264,7 +474,7 @@ def materialize_node(node: Any, expose: bool = False) -> Any:
     """
     if node.rep != RepKind.DENSE and node.operation is None and node.failure is None:
         value = node.value
-        if type(value) is Bitmask:
+        if type(value) in _COMPRESSED_TYPES:
             dense = value.materialize()
             node.value = dense
             node.rep = int(RepKind.DENSE)
@@ -278,12 +488,12 @@ def physical_nbytes_of(value: Any) -> int:
     """Return the physical backing byte size of a dense or compressed node value.
 
     Args:
-        value: A `Node.value` (dense `ndarray`, scalar, `Bitmask`, or None).
+        value: A `Node.value` (dense `ndarray`, scalar, compressed payload, or None).
 
     Returns:
-        Backing bytes for `Bitmask` or `ndarray`, or `0` for scalars and None.
+        Backing bytes for compressed payloads or `ndarray`, or `0` for scalars and None.
     """
-    if type(value) is Bitmask:
+    if type(value) in _COMPRESSED_TYPES:
         return value.physical_nbytes
     if isinstance(value, np.ndarray):
         base = value.base

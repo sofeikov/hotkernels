@@ -828,6 +828,53 @@ LAWS: tuple[Law, ...] = (
             Program("compress", lambda a, b: a[(b >= -0.5) & (b < 0.5)], 2, 0, (), True),
             Program("where", lambda a, b, c: np.where((a >= -0.5) & (a < 0.5), b, c), 3, 0, (), True),
         )),
+    Law(name="symbolic-const-reduce", kind=Kind.COMPRESSED,
+        statement="min, max, any, all, count_nonzero, and exact sum on Constant run in O(1)",
+        condition="non-empty Constant for min/max; integer, bool, +-0.0, +-inf, NaN, or exact integer floats for sum",
+        limits=(Limit.MIN_ELEMENTS,),
+        programs=(
+            Program("const reductions", lambda a: (
+                np.min(np.full(a.shape, 2.5, dtype=np.float64)),
+                np.max(np.full(a.shape, -0.0, dtype=np.float64)),
+                np.any(np.zeros(a.shape, dtype=np.float64)),
+                np.all(np.ones(a.shape, dtype=np.float64)),
+                np.count_nonzero(np.full(a.shape, 3.0, dtype=np.float64)),
+                np.sum(np.zeros(a.shape, dtype=np.float64)),
+                np.sum(np.full(a.shape, 2, dtype=np.int64)),
+            ), 1, 0, (), True),
+        )),
+    Law(name="symbolic-arange-sum-int", kind=Kind.COMPRESSED,
+        statement="integer sum on Arange uses exact closed-form n * (2*start + (n-1)*step) // 2",
+        condition="integer Arange dtype with exact modulo-width arithmetic",
+        limits=(Limit.MIN_ELEMENTS,),
+        programs=(
+            Program("arange int sum", lambda a: np.sum(np.arange(a.shape[0], dtype=np.int64)), 1, 0, (), True),
+        )),
+    Law(name="symbolic-const-fuse", kind=Kind.COMPRESSED,
+        statement="Constant float64 operands lower to scalar leaves inside fused expressions",
+        condition="float64 Constant whose NEP-50 promotion matches the output dtype",
+        limits=(Limit.MIN_ELEMENTS,),
+        programs=(
+            Program("const in fused expr", lambda a, b: a * np.full(a.shape, 0.5, dtype=np.float64) + b, 2, 0, (), True),
+        )),
+    Law(name="symbolic-arange-fuse", kind=Kind.COMPRESSED,
+        statement="Arange binary ops and comparisons execute directly in registers without materializing",
+        condition="1D C-contiguous array matching Arange dtype and shape, -ffp-contract=off",
+        limits=(Limit.MIN_ELEMENTS,),
+        programs=(
+            Program("arange add and cmp", lambda a: (
+                a + np.arange(a.shape[0], dtype=np.float64),
+                np.count_nonzero(a > np.arange(a.shape[0], dtype=np.float64)),
+            ), 1, 0, (), True),
+        )),
+    Law(name="symbolic-sum-const-f64", kind=Kind.REJECTED,
+        statement="sum(full(n, c)) = n * c",
+        condition="float64 addition is not associative; n * c differs from NumPy's pairwise sum",
+        holds_on=frozenset(),
+        written=lambda x: np.array([np.sum(np.full(1000, x[0], dtype=np.float64))], dtype=np.float64),
+        computed=lambda x: np.array([1000.0 * x[0]], dtype=np.float64),
+        arrays=1,
+        counterexample=((0.1,),)),
 )
 
 

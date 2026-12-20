@@ -436,6 +436,24 @@ def wrap(value: Any, source: str = "array", strict: bool = False, owned: bool = 
     return LazyArray(graph.leaf(value, source, strict=strict, exposed=not owned))
 
 
+def wrap_compressed(value: Any, source: str = "array", strict: bool = False,
+                    exposed: bool = False) -> "LazyArray":
+    """Make a lazy array backed by an immutable compressed payload.
+
+    Args:
+        value: A compressed payload instance (`Bitmask`, `Constant`, `Arange`,
+            `Broadcast`, `Repeat`, etc.).
+        source: What made the array, for a recording (for example, "np.zeros").
+        strict: Whether the array refuses to give its values without `gather()`.
+        exposed: Whether the backing buffers may be known outside the layer
+            (True for zero-copy external buffers such as Arrow arrays).
+
+    Returns:
+        A lazy array on a settled compressed node.
+    """
+    return LazyArray(graph.leaf(value, source, strict=strict, exposed=exposed, rep=int(value.rep)))
+
+
 def gather(*arrays: Any) -> tuple:
     """Compute several lazy arrays in one walk of the graph.
 
@@ -786,6 +804,97 @@ def _defer_or_call(operation: Callable[..., Any], name: str, call: str, args: tu
     return deferred if deferred is not None else _at_once(operation, call, args, {})
 
 
+def _is_whole_write_index(index: Any, shape: tuple[int, ...]) -> bool:
+    """Return whether `index` unconditionally overwrites every element of `shape`.
+
+    Args:
+        index: Subscript object passed to `__setitem__`.
+        shape: Concrete shape of the target array.
+
+    Returns:
+        True for `...` or a full slice `:` (per dimension when tuple).
+    """
+    if index is Ellipsis:
+        return True
+    if type(index) is slice:
+        return index.start is None and index.stop is None and index.step is None and len(shape) >= 1
+    if type(index) is tuple and len(index) == len(shape):
+        return all(type(part) is slice and part.start is None and part.stop is None and part.step is None
+                   for part in index)
+    return False
+
+
+def _try_symbolic_view(function: Callable[..., Any], args: tuple, kwargs: dict = {}) -> "LazyArray | None":
+    """Preserve a `Constant` symbolic descriptor across shape-only views.
+
+    Args:
+        function: `np.reshape`, `np.squeeze`, `np.expand_dims`, `np.transpose`, or `np.ravel`.
+        args: Positional arguments starting with the source `LazyArray`.
+        kwargs: Optional keyword arguments (supports `axis=` for `squeeze`/`expand_dims`).
+
+    Returns:
+        A new `Constant` `LazyArray` when `args[0]` is a settled `Constant`,
+        or None to fall through to normal view handling.
+    """
+    if not args or type(args[0]) is not LazyArray:
+        return None
+    src = args[0]
+    node = src._node
+    if node.pending or node.failure is not None or type(node.value) is not compressed.Constant:
+        return None
+    const = node.value
+    try:
+        if function is np.reshape and len(args) == 2 and not kwargs:
+            new_shape = _resolved_shape(args[1], const.size)
+        elif function is np.ravel and len(args) == 1 and not kwargs:
+            new_shape = (const.size,)
+        elif function is np.transpose and not kwargs:
+            if len(args) == 1 or (len(args) == 2 and args[1] is None):
+                new_shape = const.shape[::-1]
+            elif len(args) == 2:
+                axes = args[1]
+                if len(axes) != len(const.shape):
+                    return None
+                new_shape = tuple(const.shape[int(ax)] for ax in axes)
+            else:
+                return None
+        elif function is np.squeeze and set(kwargs).issubset({"axis"}):
+            axis = args[1] if len(args) == 2 else kwargs.get("axis", None)
+            if axis is None:
+                new_shape = tuple(dim for dim in const.shape if dim != 1)
+            else:
+                axes = (axis,) if isinstance(axis, (int, np.integer)) else tuple(axis)
+                norm = set()
+                for ax in axes:
+                    ax_i = int(ax)
+                    if ax_i < 0:
+                        ax_i += len(const.shape)
+                    if ax_i < 0 or ax_i >= len(const.shape) or const.shape[ax_i] != 1:
+                        return None
+                    norm.add(ax_i)
+                new_shape = tuple(dim for idx, dim in enumerate(const.shape) if idx not in norm)
+        elif function is np.expand_dims and set(kwargs).issubset({"axis"}):
+            if len(args) == 2:
+                axis = args[1]
+            elif len(args) == 1 and "axis" in kwargs:
+                axis = kwargs["axis"]
+            else:
+                return None
+            axes = (axis,) if isinstance(axis, (int, np.integer)) else tuple(axis)
+            out_ndim = len(const.shape) + len(axes)
+            norm_axes = sorted((int(ax) + out_ndim if int(ax) < 0 else int(ax)) for ax in axes)
+            if any(ax < 0 or ax >= out_ndim for ax in norm_axes) or len(set(norm_axes)) != len(norm_axes):
+                return None
+            src_iter = iter(const.shape)
+            norm_set = set(norm_axes)
+            new_shape = tuple(1 if idx in norm_set else next(src_iter) for idx in range(out_ndim))
+        else:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return wrap_compressed(const.with_shape(new_shape), f"np.{function.__name__}", strict=node.strict)
+
+
 def _view(function: Callable[..., Any], args: tuple, frame: FrameType) -> Any:
     """Make the call of a NumPy function that a method of a lazy array stands for.
 
@@ -801,6 +910,9 @@ def _view(function: Callable[..., Any], args: tuple, frame: FrameType) -> Any:
     Returns:
         A pending lazy array, or the result made at once.
     """
+    sym = _try_symbolic_view(function, args)
+    if sym is not None:
+        return sym
     deferred = _try_defer(function, function.__name__, args, {}, None, frame)
     # Not `deferred or ...`: a truth test of a lazy array would compute it.
     return deferred if deferred is not None else _at_once(function, f"np.{function.__name__}", args, {})
@@ -2793,6 +2905,10 @@ class LazyArray:
         place = _out_place(func)
         target = _named_out(place, args, kwargs)
         if func not in HANDLED_APART and target is None:
+            if func in (np.reshape, np.transpose, np.squeeze, np.expand_dims, np.ravel):
+                sym = _try_symbolic_view(func, args, kwargs)
+                if sym is not None:
+                    return sym
             # The common case, which none of the roads below takes.
             deferred = _try_defer(func, func.__name__, args, kwargs, None, sys._getframe(1))
             return deferred if deferred is not None else _at_once(func, f"np.{func.__name__}", args, kwargs)
@@ -2812,12 +2928,22 @@ class LazyArray:
             return target
         if func in WRITING_FUNCTIONS:
             return _write(func, call, args, kwargs, args[:1])
-        if (func in SHAPED_LIKE and isinstance(args[0], LazyArray) and graph.is_known(args[0]._node.shape)
-                and not _lazies_in((args[1:], kwargs))):
+        if func in SHAPED_LIKE and isinstance(args[0], LazyArray) and graph.is_known(args[0]._node.shape) \
+                and not _lazies_in((args[1:], kwargs)):
+            # Keep `zeros_like`/`ones_like`/`full_like` symbolic when enabled (even via real `numpy`).
+            from . import namespace as _ns
+            if _ns._symbolic_enabled and func in (np.zeros_like, np.ones_like, np.full_like):
+                sym = _ns._try_make_symbolic_constant(func.__name__, args, kwargs, args[0]._node.strict)
+                if sym is not None:
+                    return sym
             # Only the shape and element type of the argument are used, and
             # those are known: the new array is made without computing it.
             like = rules.ghost(args[0]._node)
             return LazyArray(graph.leaf(func(like, *args[1:], **kwargs), call, strict=args[0]._node.strict))
+        if func in (np.reshape, np.transpose, np.squeeze, np.expand_dims, np.ravel):
+            sym = _try_symbolic_view(func, args, kwargs)
+            if sym is not None:
+                return sym
         if func is np.nonzero and not kwargs:
             parts = _defer_nonzero(func, func.__name__, args)
             return parts if parts is not None else _at_once(func, call, args, kwargs)
@@ -2871,6 +2997,19 @@ class LazyArray:
         if isinstance(value, LazyArray) and value._cell is self._cell and self._is_view_at(value, index):
             # `x[i] += v`: Python takes the view, updates it, and assigns it back to where it already is.
             return
+        # Whole-array write onto an unexposed zero-byte symbolic array replaces its node without materializing it.
+        if (not self._steps and not self._node.exposed
+                and type(self._node.value) in (compressed.Constant, compressed.Arange)
+                and _is_whole_write_index(index, self._node.shape)):
+            if isinstance(value, LazyArray) and value._node.shape == self._node.shape and value._node.dtype == self._node.dtype:
+                self._cell.node = value._node
+                return
+            if isinstance(value, (int, float, bool, np.number, np.bool_)):
+                target_dtype = self._node.dtype
+                new_const = compressed.Constant(value, self._node.shape, target_dtype)
+                self._cell.node = graph.leaf(new_const, "setitem", strict=self._node.strict, exposed=False,
+                                             rep=int(compressed.RepKind.SYMBOLIC))
+                return
         if _may_defer_write(self):
             if _plain_assignment_fits(self, index, value):
                 _defer_write(self, "setitem", _Assign(_snapshot_bare(index)), (value,), sys._getframe(1))
@@ -3004,6 +3143,32 @@ class LazyArray:
         if not axes:
             return _view(np.transpose, (self,), sys._getframe(1))
         return _view(np.transpose, (self, axes[0] if len(axes) == 1 and not isinstance(axes[0], int) else axes), sys._getframe(1))
+
+    def squeeze(self, axis: Any = None) -> "LazyArray":
+        """Remove single-dimensional entries from the shape, preserving `Constant` descriptors.
+
+        Args:
+            axis: Optional axis or tuple of axes to squeeze.
+
+        Returns:
+            A squeezed lazy array.
+        """
+        args = (self,) if axis is None else (self, axis)
+        return _view(np.squeeze, args, sys._getframe(1))
+
+    def repeat(self, repeats: Any, axis: Any = None) -> "LazyArray":
+        """Repeat elements, keeping uniform scalar repeats symbolic when enabled.
+
+        Args:
+            repeats: Number of repetitions per element (int or array).
+            axis: Optional axis along which to repeat.
+
+        Returns:
+            A lazy array representing `self.repeat(repeats, axis=axis)`.
+        """
+        if axis is None:
+            return np.repeat(self, repeats)
+        return np.repeat(self, repeats, axis=axis)
 
     def swapaxes(self, first: int, second: int) -> "LazyArray":
         """Exchange two axes, deferred.

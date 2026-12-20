@@ -505,6 +505,8 @@ class Recording:
                         record.rep = rep_name
                         if rep_name == "bitmask":
                             record.physical_nbytes = (record.nbytes + 7) // 8
+                        elif rep_name == "symbolic":
+                            record.physical_nbytes = 0
             origin = graph.caller()
             self._files.add(origin.filename)
             fusion_enabled = fusion is not None or _fusion_active()
