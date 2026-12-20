@@ -72,7 +72,7 @@
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 51
+#define CORE_VERSION 52
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
@@ -11046,6 +11046,38 @@ module_sync_watermark_bytes(PyObject *module, PyObject *const *args, Py_ssize_t 
     Py_RETURN_NONE;
 }
 
+/* `add_watermark_bytes(leaf_add, boundary_add)`: add Python-side byte deltas to C approximate counters and return
+ * the combined `(pending_leaf_ref_bytes, pending_boundary_bytes)` tuple. */
+static PyObject *
+module_add_watermark_bytes(PyObject *module, PyObject *const *args, Py_ssize_t count)
+{
+    (void)module;
+    if (count != 2) {
+        PyErr_SetString(PyExc_TypeError, "add_watermark_bytes() takes exactly 2 arguments");
+        return NULL;
+    }
+    long long leaf_add = PyLong_AsLongLong(args[0]);
+    long long boundary_add = PyLong_AsLongLong(args[1]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    pending_leaf_ref_bytes += (int64_t)leaf_add;
+    pending_boundary_bytes += (int64_t)boundary_add;
+    PyObject *leaf_obj = PyLong_FromLongLong((long long)pending_leaf_ref_bytes);
+    if (leaf_obj == NULL) {
+        return NULL;
+    }
+    PyObject *boundary_obj = PyLong_FromLongLong((long long)pending_boundary_bytes);
+    if (boundary_obj == NULL) {
+        Py_DECREF(leaf_obj);
+        return NULL;
+    }
+    PyObject *result = PyTuple_Pack(2, leaf_obj, boundary_obj);
+    Py_DECREF(leaf_obj);
+    Py_DECREF(boundary_obj);
+    return result;
+}
+
 /* The most operands a node is computed with on the C stack; one of more is left to Python. */
 #define MOST_COMPUTED 8
 
@@ -11681,6 +11713,8 @@ static PyMethodDef methods[] = {
      "Give back the table of the pending set when nothing is pending. True when the set was empty."},
     {"sync_watermark_bytes", (PyCFunction)(void (*)(void))module_sync_watermark_bytes, METH_FASTCALL,
      "Synchronize the C core's approximate pending byte counters from Python's audit/reset."},
+    {"add_watermark_bytes", (PyCFunction)(void (*)(void))module_add_watermark_bytes, METH_FASTCALL,
+     "Add Python-side deltas to the C core's approximate pending byte counters and return the combined totals."},
     {"set_flush_armed", module_set_flush_armed, METH_O,
      "Mirror graph._flush_armed in the C core."},
     {"setup", (PyCFunction)(void (*)(void))module_setup, METH_VARARGS | METH_KEYWORDS,

@@ -403,3 +403,30 @@ def test_armed_flush_preserves_rhs_fusion_into_write(clean_lazy):
         assert fuse.STATS.fused_nodes >= 16
     finally:
         fuse.disable()
+
+
+def test_abs_and_square_are_fusable_not_watermark_boundaries() -> None:
+    """`np.absolute` and `np.square` are treated as fusable ops, not watermark boundaries."""
+    assert np.absolute in graph._FUSABLE_OPERATIONS
+    assert np.square in graph._FUSABLE_OPERATIONS
+    assert not graph.is_boundary_operation(np.absolute, "elementwise")
+    assert not graph.is_boundary_operation(np.square, "elementwise")
+
+
+def test_mixed_c_and_python_watermark_counters_unified(clean_lazy) -> None:
+    """`note_pending_bytes` updates C's combined counters when the C core is active."""
+    lazy = clean_lazy
+    graph.reset_pending_bytes()
+    a = np.ones(CHUNK_ELEMS, dtype=np.float64)
+    la = lazy.asarray(a)
+    leaf = la._node
+    fake = graph.Node(10**9, "exp", np.exp, (leaf,), {}, a.shape, a.dtype, kind="elementwise")
+    graph.note_pending_bytes(fake)
+    stats = graph.watermark_stats()
+    assert stats["approx_leaf_bytes"] >= a.nbytes
+    assert stats["approx_boundary_bytes"] >= a.nbytes
+    if graph.add_watermark_bytes is not None:
+        c_leaf, c_boundary = graph.add_watermark_bytes(0, 0)
+        assert c_leaf == stats["approx_leaf_bytes"]
+        assert c_boundary == stats["approx_boundary_bytes"]
+    graph.reset_pending_bytes()

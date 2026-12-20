@@ -521,3 +521,256 @@ def test_env_var_and_runtime_toggle_lifecycle(built_fused: str | None, monkeypat
         fuse.disable()
         assert fuse.get_async_dispatch() is False
         assert graph.on_deferred is None
+
+
+def test_async_watermark_stencil_does_not_recompute_inner_nodes(built_fused: str | None,
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """`_AsyncGroup.run()` clears `members` so watermark flushes never re-execute fused inner nodes."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    from prototypes.lazy import evaluate
+
+    recomputed: list[str] = []
+    real_compute_one = evaluate._compute_one
+
+    def _spy(node: Any, quiet: Any) -> None:
+        """Record any inner elementwise node re-executed via `_compute_one`."""
+        if node.name in ("add", "multiply"):
+            recomputed.append(node.name)
+        real_compute_one(node, quiet)
+
+    monkeypatch.setattr(evaluate, "_compute_one", _spy)
+    lnp = get_lazy()
+    rng = np.random.default_rng(11)
+    a0 = rng.standard_normal((512, 512))
+    b0 = rng.standard_normal((512, 512))
+    c0 = rng.standard_normal((512, 512))
+    d0 = rng.standard_normal((512, 512))
+    u0 = rng.standard_normal((512, 512))
+    u_ref = u0.copy()
+    for step in range(16):
+        if step % 2 == 0:
+            u_ref[1:-1, 1:-1] = 0.25 * (
+                a0[:-2, 1:-1] + b0[2:, 1:-1] + c0[1:-1, :-2] + d0[1:-1, 2:]
+            )
+        else:
+            u_ref[1:-1, 1:-1] = 0.25 * (
+                a0[:-2, 1:-1] - b0[2:, 1:-1] + c0[1:-1, :-2] - d0[1:-1, 2:]
+            )
+
+    fuse.enable(install=False, threads=1, async_dispatch=True, memory_watermark=8 * 1024 * 1024)
+    try:
+        fuse.reset_async_stats()
+        graph.reset_pending_bytes()
+        graph.reset_watermark_stats()
+        la, lb, lc, ld = lnp.asarray(a0), lnp.asarray(b0), lnp.asarray(c0), lnp.asarray(d0)
+        lu = lnp.array(u0)
+        for step in range(16):
+            if step % 2 == 0:
+                lu[1:-1, 1:-1] = 0.25 * (
+                    la[:-2, 1:-1] + lb[2:, 1:-1] + lc[1:-1, :-2] + ld[1:-1, 2:]
+                )
+            else:
+                lu[1:-1, 1:-1] = 0.25 * (
+                    la[:-2, 1:-1] - lb[2:, 1:-1] + lc[1:-1, :-2] - ld[1:-1, 2:]
+                )
+        got = lu.gather()
+        wm_stats = graph.watermark_stats()
+        a_stats = fuse.async_stats()
+    finally:
+        fuse.disable()
+
+    _assert_bit_equal(got, u_ref)
+    assert a_stats.submitted == 16
+    assert wm_stats["flushes"] >= 1
+    assert wm_stats["approx_leaf_bytes"] == 0
+    assert wm_stats["approx_boundary_bytes"] == 0
+    assert not recomputed
+
+
+def test_uncommitted_store_chaining_preserves_full_shape(built_fused: str | None) -> None:
+    """Uncommitted `Result.STORE` sets `result_array=None` so downstream async jobs keep the full array."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    lnp = get_lazy()
+    rng = np.random.default_rng(12)
+    u0 = rng.standard_normal((300, 300))
+    a0 = rng.standard_normal((300, 300))
+
+    u_ref = u0.copy()
+    u_ref[1:-1, 1:-1] = a0[1:-1, 1:-1] * 2.0 + 1.0
+    u_ref[1:-1, 1:-1] = u_ref[:-2, 1:-1] * 0.5 + 1.0
+    u_ref[1:-1, 1:-1] = u_ref[:-2, 1:-1] * 0.5 + 1.0
+    s_ref = np.sum(u_ref * 2.0 + 1.0)
+
+    fuse.enable(install=False, threads=1, async_dispatch=True)
+    try:
+        lu = lnp.array(u0)
+        la = lnp.asarray(a0)
+        # Keep an extra reference to the node so the first `Result.STORE` cannot commit in place.
+        lu_alias = lu
+        lu[1:-1, 1:-1] = la[1:-1, 1:-1] * 2.0 + 1.0
+        first_node = lu._node
+        assert first_node is not None
+        first_job = fuse._async_inflight.get(first_node.number)
+        if first_job is not None and first_job.commit_base is None:
+            assert first_job.result_array is None
+        lu[1:-1, 1:-1] = lu[:-2, 1:-1] * 0.5 + 1.0
+        lu[1:-1, 1:-1] = lu[:-2, 1:-1] * 0.5 + 1.0
+        total = lnp.sum(lu * 2.0 + 1.0)
+        got_u, got_s = lu.gather(), total.gather()
+        del lu_alias, first_node
+    finally:
+        fuse.disable()
+
+    assert got_u.shape == u_ref.shape
+    _assert_bit_equal(got_u, u_ref)
+    _assert_bit_equal(got_s, s_ref)
+
+
+def test_async_guards_view_base_and_outer_broadcast_arrays(built_fused: str | None) -> None:
+    """Async write guards cover `.base` chains of sliced views and outer-broadcasted array operands."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    lnp = get_lazy()
+    rng = np.random.default_rng(13)
+    raw_a = rng.standard_normal((300, 300))
+    raw_m = rng.standard_normal((32_800, 4))
+    raw_col = rng.standard_normal((32_800, 1))
+
+    fuse.enable(install=False, threads=1, async_dispatch=True)
+    try:
+        s = lnp.sum(lnp.asarray(raw_a)[1:-1, 1:-1] * 2.0 + 1.0)
+        assert fuse._async_inflight
+        assert raw_a.flags.writeable is False
+        got_s = s.gather()
+        assert raw_a.flags.writeable is True
+        _assert_bit_equal(got_s, np.sum(raw_a[1:-1, 1:-1] * 2.0 + 1.0))
+
+        e = lnp.exp(lnp.asarray(raw_m) * lnp.asarray(raw_col) + 1.0)
+        assert fuse._async_inflight
+        assert raw_m.flags.writeable is False
+        assert raw_col.flags.writeable is False
+        got_e = e.gather()
+        assert raw_m.flags.writeable is True
+        assert raw_col.flags.writeable is True
+        _assert_bit_equal(got_e, np.exp(raw_m * raw_col + 1.0))
+    finally:
+        fuse.disable()
+
+
+def test_async_watermark_audit_sees_unheld_inputs_and_eager_outputs(built_fused: str | None) -> None:
+    """`pending_memory_audit()` accounts for async held refs and eager `Result.ARRAY` output buffers."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    lnp = get_lazy()
+    rng = np.random.default_rng(14)
+
+    fuse.enable(install=False, threads=1, async_dispatch=True, memory_watermark=256 * 1024 * 1024)
+    try:
+        graph.reset_pending_bytes()
+        graph.reset_watermark_stats()
+        # Unheld 8 MiB array fed to an async reduction.
+        r = lnp.sum(lnp.asarray(rng.standard_normal(1_048_576)) * 2.0 + 1.0)
+        assert fuse._async_inflight
+        pinned, unheld, _boundary = graph.pending_memory_audit()
+        assert pinned >= 8 * 1024 * 1024
+        assert unheld >= 8 * 1024 * 1024
+        _ = r.gather()
+
+        # Eager `Result.ARRAY` async output is counted in `boundary_bytes` and approximate counters.
+        graph.reset_pending_bytes()
+        a = rng.standard_normal(1_048_576)
+        out = lnp.exp(lnp.asarray(a) * 2.0 + 1.0)
+        assert fuse._async_inflight
+        _p, _u, boundary = graph.pending_memory_audit()
+        assert boundary >= a.nbytes
+        assert graph.watermark_stats()["approx_boundary_bytes"] >= a.nbytes
+        _assert_bit_equal(out.gather(), np.exp(a * 2.0 + 1.0))
+    finally:
+        fuse.disable()
+
+
+def test_async_disable_resets_min_elements_and_settles_committed_store(built_fused: str | None) -> None:
+    """`fuse.disable()` restores `_async_min_elements`, and cancelling mid-flight settles committed stores."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    lnp = get_lazy()
+    rng = np.random.default_rng(15)
+    u0 = rng.standard_normal((300, 300))
+    a0 = rng.standard_normal((300, 300))
+    u_ref = u0.copy()
+    u_ref[1:-1, 1:-1] = a0[1:-1, 1:-1] * 2.0 + 1.0
+
+    fuse.enable(install=False, threads=1, async_dispatch=True, async_min_elements=16_384)
+    try:
+        assert fuse._async_min_elements == 16_384
+        lu = lnp.array(u0)
+        la = lnp.asarray(a0)
+        lu[1:-1, 1:-1] = la[1:-1, 1:-1] * 2.0 + 1.0
+        fuse.set_async_dispatch(False)
+        got = lu.gather()
+        _assert_bit_equal(got, u_ref)
+    finally:
+        fuse.disable()
+    assert fuse._async_min_elements == fuse.DEFAULT_ASYNC_MIN_ELEMENTS
+
+
+def test_async_plan_nodes_respects_skip_and_keeps_clean_finished_job(built_fused: str | None) -> None:
+    """`_plan_nodes` honours `skip` for async roots, and clean finished jobs ignore late `_flagged`."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    lnp = get_lazy()
+    rng = np.random.default_rng(16)
+    a = rng.standard_normal(SIZE_1D)
+
+    fuse.enable(install=False, threads=1, async_dispatch=True)
+    try:
+        fuse.reset_async_stats()
+        out = lnp.sum(lnp.asarray(a) * 2.0 + 1.0)
+        root = out._node
+        assert root is not None
+        assert root.number in fuse._async_inflight
+
+        planned = fuse._plan_nodes([root], skip={root.number})
+        assert planned is None or root.number not in planned.groups
+
+        fuse.async_sync()
+        fuse._flagged.add(root.origin)
+        try:
+            got = out.gather()
+        finally:
+            fuse._flagged.discard(root.origin)
+        _assert_bit_equal(got, np.sum(a * 2.0 + 1.0))
+        assert fuse.async_stats().completed == 1
+    finally:
+        fuse.disable()
+
+
+def test_fork_safety_with_multicore_async_and_pool(built_fused: str | None) -> None:
+    """`os.fork()` does not deadlock after initializing `g_pool`, `g_async`, and `pool_lock`."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    if not hasattr(os, "fork"):
+        pytest.skip("os.fork() not available")
+    script = (
+        "import os, numpy as np\n"
+        "from prototypes.lazy import fuse, get_lazy\n"
+        "fuse.enable(install=False, pool=True, threads=2, async_dispatch=True)\n"
+        "lnp = get_lazy()\n"
+        "a = np.ones(200_000)\n"
+        "s = lnp.sum(lnp.asarray(a) * 2.0 + 1.0).gather()\n"
+        "assert s == np.sum(a * 2.0 + 1.0)\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        "    b = np.ones(200_000)\n"
+        "    c = lnp.sum(lnp.asarray(b) * 3.0 + 1.0).gather()\n"
+        "    assert c == np.sum(b * 3.0 + 1.0)\n"
+        "    fuse.disable()\n"
+        "    os._exit(0)\n"
+        "_, status = os.waitpid(pid, 0)\n"
+        "fuse.disable()\n"
+        "assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0\n"
+    )
+    proc = subprocess.run([os.sys.executable, "-c", script], timeout=20, check=False, capture_output=True, text=True)
+    assert proc.returncode == 0, f"fork test failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"

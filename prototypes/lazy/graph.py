@@ -74,7 +74,7 @@ _FUSABLE_OPERATIONS: frozenset[Any] = frozenset({
     np.add, np.subtract, np.multiply, np.divide, np.true_divide,
     np.maximum, np.minimum, np.negative, np.sqrt, np.where,
     np.greater, np.greater_equal, np.less, np.less_equal, np.equal, np.not_equal,
-    np.radians, np.degrees, operator.pow, np.power,
+    np.radians, np.degrees, np.absolute, np.square, operator.pow, np.power,
 })
 
 # Guards every evaluation. Re-entrant, because computing everything pending
@@ -334,8 +334,13 @@ release: Callable[[], bool] | None = None
 flush_pending: Callable[[Trigger], None] | None = None
 # Bound by `array.py` when `_core` is active so C counters stay synchronized.
 sync_watermark_bytes: Callable[[int, int, int], None] | None = None
+# Bound by `array.py` when `_core` is active so Python byte deltas update C's combined counters.
+add_watermark_bytes: Callable[[int, int], tuple[int, int]] | None = None
 # Bound by `array.py` when `_core` is active so C mirrors `_flush_armed`.
 set_flush_armed: Callable[[bool], None] | None = None
+# Optional callback registered by `fuse.py` returning `(extra_base_refs, extra_views, extra_boundary_bytes)`
+# held by in-flight async jobs so `pending_memory_audit()` sees true unheld refcounts and eager outputs.
+async_audit_hook: Callable[[], tuple[dict[int, int], dict[int, set[int]], int]] | None = None
 
 # Approximate pending byte counters (plain ints only: zero object retention).
 _approx_leaf_bytes = 0
@@ -863,12 +868,37 @@ def note_pending_bytes(node: Node) -> None:
                 leaf_add += _array_base_nbytes(value)
         elif isinstance(arg, np.ndarray) and arg.nbytes >= WATERMARK_MIN_BYTES:
             leaf_add += _array_base_nbytes(arg)
-    if leaf_add:
-        _approx_leaf_bytes += leaf_add
+    boundary_add = 0
     if is_boundary_operation(node.operation, node.kind):
         out_bytes = _shape_nbytes(node.shape, node.dtype)
         if out_bytes >= WATERMARK_MIN_BYTES:
-            _approx_boundary_bytes += out_bytes
+            boundary_add = out_bytes
+    if not leaf_add and not boundary_add:
+        return
+    adder = add_watermark_bytes
+    if adder is not None:
+        _approx_leaf_bytes, _approx_boundary_bytes = adder(leaf_add, boundary_add)
+    else:
+        if leaf_add:
+            _approx_leaf_bytes += leaf_add
+        if boundary_add:
+            _approx_boundary_bytes += boundary_add
+
+
+def note_extra_boundary_bytes(nbytes: int) -> None:
+    """Add eagerly allocated output bytes (such as async `Result.ARRAY` buffers) to boundary counters.
+
+    Args:
+        nbytes: Size in bytes of the eagerly allocated output buffer.
+    """
+    global _approx_leaf_bytes, _approx_boundary_bytes
+    if nbytes < WATERMARK_MIN_BYTES:
+        return
+    adder = add_watermark_bytes
+    if adder is not None:
+        _approx_leaf_bytes, _approx_boundary_bytes = adder(0, nbytes)
+    else:
+        _approx_boundary_bytes += nbytes
 
 
 def reset_pending_bytes() -> None:
@@ -985,6 +1015,12 @@ def pending_memory_audit() -> tuple[int, int, int]:
 
     # Drop loop locals so they do not inflate `_count_ref` below.
     node = arg = value = base = None
+    audit_hook = async_audit_hook
+    if audit_hook is not None:
+        extra_refs, extra_views, extra_boundary = audit_hook()
+        boundary_bytes += extra_boundary
+    else:
+        extra_refs, extra_views = {}, {}
     pinned_bytes = 0
     unheld_bytes = 0
     for bid, nbytes in base_bytes.items():
@@ -998,10 +1034,21 @@ def pending_memory_audit() -> tuple[int, int, int]:
                     unheld = False
                     break
         if unheld:
+            merged_views = base_view_ids.get(bid)
+            async_views = extra_views.get(bid)
+            if merged_views and async_views:
+                view_count = len(merged_views | async_views)
+            elif async_views:
+                view_count = len(async_views)
+            elif merged_views:
+                view_count = len(merged_views)
+            else:
+                view_count = 0
             expected = (
                 node_value_refs.get(bid, 0)
                 + base_direct_raw.get(bid, 0)
-                + len(base_view_ids.get(bid, ()))
+                + view_count
+                + extra_refs.get(bid, 0)
                 + _DICT_ALONE
             )
             if _count_ref(base_map[bid]) <= expected:
@@ -1071,11 +1118,16 @@ def watermark_stats() -> dict[str, int]:
         Mapping with `flushes`, `audits`, `approx_leaf_bytes`,
         `approx_boundary_bytes`, and `watermark_bytes`.
     """
+    adder = add_watermark_bytes
+    if adder is not None:
+        approx_leaf, approx_boundary = adder(0, 0)
+    else:
+        approx_leaf, approx_boundary = _approx_leaf_bytes, _approx_boundary_bytes
     return {
         "flushes": _watermark_flushes,
         "audits": _watermark_audits,
-        "approx_leaf_bytes": _approx_leaf_bytes,
-        "approx_boundary_bytes": _approx_boundary_bytes,
+        "approx_leaf_bytes": approx_leaf,
+        "approx_boundary_bytes": approx_boundary,
         "watermark_bytes": MEMORY_WATERMARK,
     }
 
