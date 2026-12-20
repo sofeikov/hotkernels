@@ -137,8 +137,28 @@ UNKNOWN_LENGTH = -1
 # The types `_lazies_in` looks inside.
 COLLECTIONS = (list, tuple, dict)
 # NumPy functions `__array_function__` answers by a road of their own, before it tries to defer.
+NEVER_DEFERRED_CHECK = None
+def _compressed_set_op(func: Any, args: tuple, kwargs: dict) -> Any:
+    """Fast-path `np.unique` / `np.isin` directly on settled `Dictionary`/`RLE` arrays."""
+    if (func in (np.unique, np.isin) and args and type(args[0]) is LazyArray
+            and not args[0]._node.pending
+            and args[0]._node.rep in (compressed.RepKind.DICTIONARY, compressed.RepKind.RLE)
+            and evaluate.compressed_eval is not None):
+        node0 = args[0]._node
+        out_shape = node0.shape if func is np.isin else (graph.UNKNOWN_FLOOR,)
+        out_dtype = np.dtype(np.bool_) if func is np.isin else node0.dtype
+        dummy = graph.deferred(func, func.__name__, (node0,) + args[1:], kwargs,
+                               out_shape, out_dtype, rules.INDEXING, node0.strict)
+        if evaluate.compressed_eval(dummy, None):
+            return LazyArray(dummy) if type(dummy.value) is not tuple else tuple(
+                LazyArray(graph.leaf(part, f"np.{func.__name__}", strict=dummy.strict)) for part in dummy.value
+            )
+        graph.settle(dummy)
+    return None
+
+
 HANDLED_APART = (frozenset(SHAPE_QUESTIONS) | SHAPED_LIKE | WRITING_FUNCTIONS | SENDING_FUNCTIONS | TYPE_QUESTIONS
-                 | {np.nonzero, np.dstack})
+                 | {np.nonzero, np.dstack, np.unique, np.isin})
 # Element-by-element writes found to fit, remembered at most, before the memory is emptied.
 FIT_MEMORY_LIMIT = 4096
 # The kind of NumPy's element type for Python objects, whose deep copy copies each element.
@@ -3110,21 +3130,10 @@ class LazyArray:
         if func is np.dstack:
             stacked = _defer_dstack(args, kwargs)
             return stacked if stacked is not None else _at_once(func, call, args, kwargs)
-        # Fast-path Dictionary / RLE set operations (`np.unique`, `np.isin`) before eager fallback.
-        if (func in (np.unique, np.isin) and args and type(args[0]) is LazyArray
-                and not args[0]._node.pending and args[0]._node.rep in (compressed.RepKind.DICTIONARY, compressed.RepKind.RLE)
-                and evaluate.compressed_eval is not None):
-            dummy = graph.deferred(func, func.__name__, (args[0]._node,) + args[1:], kwargs,
-                                   (graph.UNKNOWN,), np.dtype(np.bool_) if func is np.isin else args[0]._node.dtype,
-                                   rules.INDEXING, strict=args[0]._node.strict)
-            if func is np.isin:
-                dummy.shape = args[0]._node.shape
-            if evaluate.compressed_eval(dummy, None):
-                return LazyArray(dummy) if type(dummy.value) is not tuple else tuple(
-                    LazyArray(graph.leaf(part, call, strict=dummy.strict)) for part in dummy.value
-                )
-            graph.settle(dummy)
-            return _at_once(func, call, args, kwargs)
+        if func in (np.unique, np.isin):
+            res = _compressed_set_op(func, args, kwargs)
+            if res is not None:
+                return res
         deferred = _try_defer(func, func.__name__, args, kwargs)
         return deferred if deferred is not None else _at_once(func, call, args, kwargs)
 
