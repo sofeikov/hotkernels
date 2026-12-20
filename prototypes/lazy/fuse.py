@@ -3879,7 +3879,7 @@ def _bm_settle(node: Node, value: Any, rep: int, quiet: Any) -> None:
     node.value = value
     node.rep = int(rep)
     if not graph.is_known(node.shape):
-        node.shape = value.shape
+        node.shape = value[0].shape if type(value) is tuple else value.shape
     origin = node.origin
     graph.settle(node)
     if quiet is not None and getattr(quiet, "caught", None):

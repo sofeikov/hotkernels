@@ -156,6 +156,14 @@ def _compressed_set_op(func: Any, args: tuple, kwargs: dict) -> Any:
                 LazyArray(graph.leaf(part, f"np.{func.__name__}", strict=dummy.strict)) for part in dummy.value
             )
         graph.settle(dummy)
+        # Call NumPy directly on the materialized value (avoids infinite recursion through `_at_once`).
+        if func is np.unique:
+            raw_vals = compressed.materialize_value(node0.value)
+            out_u = np.unique(raw_vals, *args[1:], **kwargs)
+            return LazyArray(graph.leaf(out_u, "np.unique", strict=node0.strict)) if type(out_u) is not tuple else tuple(
+                LazyArray(graph.leaf(part, "np.unique", strict=node0.strict)) for part in out_u
+            )
+        return _at_once(func, f"np.{func.__name__}", args, kwargs)
     return None
 
 
