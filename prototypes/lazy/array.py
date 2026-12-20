@@ -558,13 +558,17 @@ def encode_dictionary(arr: Any, *, max_cardinality: int = 65_536, max_ratio: flo
     if cap < 1:
         return wrap(dense, "encode_dictionary", strict=strict, owned=False)
     flat = dense.ravel()
+    pn = min(probe_size, n)
+    # Reject immediately if the prefix itself exceeds `max_ratio` (e.g., 4096 distinct in 4096 samples = 1.00 > 0.05).
+    # Allow a 4x margin for low-cardinality columns whose prefix sees nearly all categories.
+    probe_cap = min(cap, max(256, int(pn * max_ratio * 4)))
     if flat.dtype.itemsize == 8 and compressed._probe_dict_fn is not None:
-        probe_card = compressed._probe_dict_fn(flat, min(probe_size, n), cap)
-        if probe_card is not None and probe_card > cap:
+        probe_card = compressed._probe_dict_fn(flat, pn, probe_cap)
+        if probe_card is not None and probe_card > probe_cap:
             return wrap(dense, "encode_dictionary", strict=strict, owned=False)
     else:
-        probe_u = np.unique(flat[:min(probe_size, n)])
-        if probe_u.size > cap:
+        probe_u = np.unique(flat[:pn])
+        if probe_u.size > probe_cap:
             return wrap(dense, "encode_dictionary", strict=strict, owned=False)
     palette, inv = np.unique(flat, return_inverse=True)
     if palette.size > cap or palette.size > 65_536:
@@ -3106,6 +3110,21 @@ class LazyArray:
         if func is np.dstack:
             stacked = _defer_dstack(args, kwargs)
             return stacked if stacked is not None else _at_once(func, call, args, kwargs)
+        # Fast-path Dictionary / RLE set operations (`np.unique`, `np.isin`) before eager fallback.
+        if (func in (np.unique, np.isin) and args and type(args[0]) is LazyArray
+                and not args[0]._node.pending and args[0]._node.rep in (compressed.RepKind.DICTIONARY, compressed.RepKind.RLE)
+                and evaluate.compressed_eval is not None):
+            dummy = graph.deferred(func, func.__name__, (args[0]._node,) + args[1:], kwargs,
+                                   (graph.UNKNOWN,), np.dtype(np.bool_) if func is np.isin else args[0]._node.dtype,
+                                   rules.INDEXING, strict=args[0]._node.strict)
+            if func is np.isin:
+                dummy.shape = args[0]._node.shape
+            if evaluate.compressed_eval(dummy, None):
+                return LazyArray(dummy) if type(dummy.value) is not tuple else tuple(
+                    LazyArray(graph.leaf(part, call, strict=dummy.strict)) for part in dummy.value
+                )
+            graph.settle(dummy)
+            return _at_once(func, call, args, kwargs)
         deferred = _try_defer(func, func.__name__, args, kwargs)
         return deferred if deferred is not None else _at_once(func, call, args, kwargs)
 
