@@ -1211,6 +1211,43 @@ bp_cmp_for_u8_avx2(const uint8_t *src, size_t count, int cmp_op, uint8_t thr, ui
         words[wi] = bits;
     }
 }
+__attribute__((target("avx2")))
+static void
+bp_cmp_for_u16_avx2(const uint16_t *src, size_t count, int cmp_op, uint16_t thr, uint64_t *words)
+{
+    __m256i bias = _mm256_set1_epi16((short)0x8000);
+    __m256i all1 = _mm256_set1_epi16(-1);
+    __m256i vt = _mm256_xor_si256(_mm256_set1_epi16((short)thr), bias);
+    size_t i = 0;
+    size_t wi = 0;
+    for (; i + 64 <= count; i += 64, wi++) {
+        __m256i p[4];
+        for (int q = 0; q < 4; q++) {
+            __m256i v = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(src + i + q * 16)), bias);
+            switch (cmp_op) {
+            case 0: p[q] = _mm256_cmpgt_epi16(v, vt); break;
+            case 1: p[q] = _mm256_xor_si256(_mm256_cmpgt_epi16(vt, v), all1); break;
+            case 2: p[q] = _mm256_cmpgt_epi16(vt, v); break;
+            case 3: p[q] = _mm256_xor_si256(_mm256_cmpgt_epi16(v, vt), all1); break;
+            case 4: p[q] = _mm256_cmpeq_epi16(v, vt); break;
+            default: p[q] = _mm256_xor_si256(_mm256_cmpeq_epi16(v, vt), all1); break;
+            }
+        }
+        /* Pack 4x16 epi16 masks (0xFFFF/0x0000) into 2x32 epi8 masks in element order. */
+        __m256i b0 = _mm256_permute4x64_epi64(_mm256_packs_epi16(p[0], p[1]), 0xD8);
+        __m256i b1 = _mm256_permute4x64_epi64(_mm256_packs_epi16(p[2], p[3]), 0xD8);
+        uint32_t m0 = (uint32_t)_mm256_movemask_epi8(b0);
+        uint32_t m1 = (uint32_t)_mm256_movemask_epi8(b1);
+        words[wi] = (uint64_t)m0 | ((uint64_t)m1 << 32);
+    }
+    if (i < count) {
+        uint64_t bits = 0;
+        for (size_t k = i; k < count; k++) {
+            if (bp_cmp_u64(src[k], thr, cmp_op)) bits |= (UINT64_C(1) << (k - i));
+        }
+        words[wi] = bits;
+    }
+}
 #endif
 
 static inline void
@@ -1293,6 +1330,9 @@ bp_cmp_for_block_fused(const uint8_t *src, size_t count, uint8_t w, int cmp_op, 
         }
         return;
 #else
+#if defined(__x86_64__)
+        if (bp_has_avx2()) { bp_cmp_for_u16_avx2(s, count, cmp_op, (uint16_t)thr, words); return; }
+#endif
         for (size_t wi = 0; wi < bw_count; wi++) {
             size_t base_i = wi * 64, end_i = (base_i + 64 < count) ? (base_i + 64) : count;
             uint64_t bits = 0;
@@ -1338,47 +1378,6 @@ bp_cmp_for_block_fused(const uint8_t *src, size_t count, uint8_t w, int cmp_op, 
                     uint64_t v = raw_w[widx] >> boff;
                     if (boff + 12 > 64) v |= raw_w[widx + 1] << (64 - boff);
                     if (bp_cmp_u64(v & 0xFFFU, thr, cmp_op)) bits |= (UINT64_C(1) << (i - base_i));
-                }
-                words[wi] = bits;
-            }
-        }
-        return;
-#endif
-    }
-    if (w == 20) {
-#if defined(__aarch64__)
-        static const uint32_t w4[4] = { 1, 2, 4, 8 };
-        uint32x4_t vw = vld1q_u32(w4);
-        uint32x4_t vt = vdupq_n_u32((uint32_t)thr);
-        for (size_t wi = 0; wi < bw_count; wi++) {
-            size_t base_i = wi * 64;
-            if (base_i + 68 <= count) {
-                uint64_t out_w = 0;
-                const uint8_t *p = src + (base_i / 2) * 5;
-                for (int q = 0; q < 16; q++, p += 10) {
-                    uint32x4_t v = bp_neon_load4_w20(p);
-                    uint32x4_t pr;
-                    switch (cmp_op) {
-                    case 0: pr = vcgtq_u32(v, vt); break;
-                    case 1: pr = vcgeq_u32(v, vt); break;
-                    case 2: pr = vcltq_u32(v, vt); break;
-                    case 3: pr = vcleq_u32(v, vt); break;
-                    case 4: pr = vceqq_u32(v, vt); break;
-                    default: pr = vmvnq_u32(vceqq_u32(v, vt)); break;
-                    }
-                    out_w |= (uint64_t)vaddvq_u32(vandq_u32(pr, vw)) << (q * 4);
-                }
-                words[wi] = out_w;
-            } else {
-                uint64_t bits = 0;
-                const uint64_t *raw_w = (const uint64_t *)src;
-                size_t bit_pos = base_i * 20;
-                size_t end_i = (base_i + 64 < count) ? (base_i + 64) : count;
-                for (size_t i = base_i; i < end_i; i++, bit_pos += 20) {
-                    size_t widx = bit_pos >> 6, boff = bit_pos & 63;
-                    uint64_t v = raw_w[widx] >> boff;
-                    if (boff + 20 > 64) v |= raw_w[widx + 1] << (64 - boff);
-                    if (bp_cmp_u64(v & 0xFFFFFU, thr, cmp_op)) bits |= (UINT64_C(1) << (i - base_i));
                 }
                 words[wi] = bits;
             }
