@@ -16,8 +16,8 @@ package = 'hotkernels'
 source = 'src' / package
 
 py.install_sources(
-  [source / '__init__.py', source / '__main__.py', source / 'environment.py', source / 'hooks.py',
-   source / 'usage.py', source / 'report.py', source / 'replay.py'],
+  [source / '__init__.py', source / '__main__.py', source / '_threads.py', source / 'environment.py',
+   source / 'hooks.py', source / 'usage.py', source / 'report.py', source / 'replay.py'],
   subdir: package,
 )
 py.install_sources([source / 'templates' / 'usage.txt.j2', source / 'templates' / 'report.txt.j2'],
@@ -115,6 +115,20 @@ if kernel_arch != ''
 
   numpy_include = run_command(py, ['-c', 'import numpy; print(numpy.get_include())'], check: true).stdout().strip()
   dl_dep = meson.get_compiler('c').find_library('dl', required: false)
+  threads_dep = dependency('threads')
+  pool_dir = source / '_pool'
+  pool_include = '-I' + (meson.current_source_dir() / pool_dir)
+
+  # Shared persistent POSIX worker thread pool used by both `_binding` and `_fused`.
+  py.extension_module('_pool',
+    [pool_dir / '_pool.c'],
+    c_args: ['-O3', pool_include],
+    override_options: ['c_std=c11', 'warning_level=2'],
+    dependencies: [threads_dep],
+    subdir: package,
+    install: true,
+  )
+
   binding = source / '_binding'
   py.extension_module('_binding',
     [binding / 'module.c', binding / 'hook_slot.c', binding / 'hook_loop.c',
@@ -122,9 +136,9 @@ if kernel_arch != ''
      binding / 'hook_bottleneck.c', binding / 'hook_random.c', binding / 'hook_ufunc.c', binding / 'sort_rows.c',
      binding / 'sort_stable.c', binding / 'reduce_axis.c', binding / 'fft.c', binding / 'profile.c'] + asm_sources,
     include_directories: include_directories(numpy_include, is_system: true),
-    c_args: ['-O3', '-I' + kernel_set],
+    c_args: ['-O3', '-I' + kernel_set, pool_include],
     override_options: ['c_std=c11', 'warning_level=2'],
-    dependencies: [dl_dep],
+    dependencies: [dl_dep, threads_dep],
     link_with: kernel_libraries,
     subdir: package,
     install: true,
@@ -174,13 +188,12 @@ if kernel_arch != ''
     )
   endif
 
-  threads_dep = dependency('threads')
   fused_dir = source / '_fused'
   py.extension_module('_fused',
     [fused_dir / '_fused.c', fused_dir / '_bitmask.c', fused_dir / '_symbolic.c',
      fused_dir / '_dict_rle.c', fused_dir / '_bitpacked.c', fused_dir / '_alp_spike.c'] + fused_asm_sources,
     include_directories: include_directories(numpy_include, is_system: true),
-    c_args: ['-O3', '-ffp-contract=off', '-I' + fused_kernel_set, '-I' + (meson.current_source_dir() / fused_dir)],
+    c_args: ['-O3', '-ffp-contract=off', '-I' + fused_kernel_set, '-I' + (meson.current_source_dir() / fused_dir), pool_include],
     override_options: ['c_std=c11', 'warning_level=1'],
     dependencies: [threads_dep],
     link_with: fused_libraries,

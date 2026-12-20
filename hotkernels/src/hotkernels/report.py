@@ -98,6 +98,8 @@ class Report:
     replay_unsupported: str | None = None
     # Snapshot of replay counters when replay is active, or None.
     replay_stats: dict[str, int] | None = None
+    # Active worker thread count configured for multi-core execution.
+    threads: int = 1
 
     @property
     def installed_count(self) -> int:
@@ -162,7 +164,7 @@ def build(version: str, installed: bool, unsupported: str | None, inexact: bool,
           applied_hooks: frozenset[str], taken: dict[str, int], passed: dict[str, int],
           problems: tuple[str, ...], pending: dict[str, str] | None = None,
           replay: bool = False, replay_unsupported: str | None = None,
-          replay_stats: dict[str, int] | None = None) -> Report:
+          replay_stats: dict[str, int] | None = None, threads: int = 1) -> Report:
     """Assemble a report from the installation's state and the binding's counters.
 
     Args:
@@ -181,6 +183,7 @@ def build(version: str, installed: bool, unsupported: str | None, inexact: bool,
         replay: Whether PEP 523 replay is active.
         replay_unsupported: Why replay could not be enabled, or None.
         replay_stats: Counter snapshot from `hotkernels.replay.stats()`, or None.
+        threads: Active worker thread count configured for multi-core execution.
 
     Returns:
         The report.
@@ -213,7 +216,8 @@ def build(version: str, installed: bool, unsupported: str | None, inexact: bool,
             uncounted=info.operation is not None and bool(passed) and info.operation not in passed,
         ))
     return Report(version, installed, unsupported, inexact, numpy_version, tuple(rows), problems,
-                  replay=replay, replay_unsupported=replay_unsupported, replay_stats=replay_stats)
+                  replay=replay, replay_unsupported=replay_unsupported, replay_stats=replay_stats,
+                  threads=threads)
 
 
 def _thousands(value: int) -> str:

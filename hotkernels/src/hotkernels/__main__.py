@@ -31,6 +31,7 @@ INEXACT = "--inexact"
 REPLAY = "--replay"
 REPORT = "--report"
 PROFILE = "--profile"
+THREADS = "--threads"
 MODULE = "-m"
 HELP = ("-h", "--help")
 # Ends the options, for a script whose name starts with a dash.
@@ -40,14 +41,15 @@ END_OF_OPTIONS = "--"
 USAGE_ERROR = 2
 
 USAGE = """\
-usage: python -m hotkernels [--inexact] [--replay] [--report] [--profile FILE] script.py [args ...]
-       python -m hotkernels [--inexact] [--replay] [--report] [--profile FILE] -m module [args ...]
+usage: python -m hotkernels [--inexact] [--replay] [--threads N] [--report] [--profile FILE] script.py [args ...]
+       python -m hotkernels [--inexact] [--replay] [--threads N] [--report] [--profile FILE] -m module [args ...]
 
 Runs the script or module as python would, with hotkernels.install() in
 effect, and exits with its status.
 
   --inexact        also install the kernels that are not bit-identical to NumPy
   --replay         enable PEP 523 trace replay and loop IR lowering (CPython 3.12-3.14)
+  --threads N      worker threads for multi-core execution (positive int, 0, or auto)
   --report         print hotkernels.report() to standard error when it ends
   --profile FILE   record the NumPy calls it makes with hotkernels.profile(),
                    save them to FILE as JSON and print them to standard error"""
@@ -75,12 +77,38 @@ class Invocation:
     report: bool
     # Where to save a profile of the script's NumPy calls, or None for no profile.
     profile: str | None
+    # Worker thread count, or None to use HOTKERNELS_THREADS / default.
+    threads: int | None
     # The script's path, or the module's name when `is_module` is set.
     target: str
     # Whether `target` is a module to run as `python -m` would.
     is_module: bool
     # The arguments that follow the target, passed to it untouched.
     args: list[str] = field(default_factory=list)
+
+
+def _parse_threads(value: str) -> int:
+    """Parse a `--threads` option value (`auto`, `0`, or a positive integer).
+
+    Args:
+        value: Raw string value from the command line.
+
+    Returns:
+        Non-negative thread count (`0` means auto).
+
+    Raises:
+        UsageError: If the value is neither `auto` nor a non-negative integer.
+    """
+    text = value.strip().lower()
+    if text == "auto":
+        return 0
+    try:
+        count = int(text)
+    except ValueError as error:
+        raise UsageError(f"--threads expects a non-negative int or 'auto', got {value!r}") from error
+    if count < 0:
+        raise UsageError(f"--threads must be >= 0, got {count}")
+    return count
 
 
 def parse(argv: list[str]) -> Invocation | None:
@@ -94,6 +122,7 @@ def parse(argv: list[str]) -> Invocation | None:
     """
     inexact = replay = report = False
     profile = None
+    threads: int | None = None
     position = 0
     while position < len(argv):
         arg = argv[position]
@@ -105,6 +134,13 @@ def parse(argv: list[str]) -> Invocation | None:
             replay = True
         elif arg == REPORT:
             report = True
+        elif arg == THREADS:
+            if position + 1 == len(argv):
+                raise UsageError("--threads needs a thread count or 'auto'")
+            position += 1
+            threads = _parse_threads(argv[position])
+        elif arg.startswith(f"{THREADS}="):
+            threads = _parse_threads(arg[len(THREADS) + 1:])
         elif arg == PROFILE:
             if position + 1 == len(argv):
                 raise UsageError("--profile needs a file to save the profile to")
@@ -113,10 +149,10 @@ def parse(argv: list[str]) -> Invocation | None:
         elif arg == MODULE:
             if position + 1 == len(argv):
                 raise UsageError("-m needs a module name")
-            return Invocation(inexact, replay, report, profile, argv[position + 1], True, argv[position + 2:])
+            return Invocation(inexact, replay, report, profile, threads, argv[position + 1], True, argv[position + 2:])
         elif arg.startswith(MODULE) and not arg.startswith("--"):
             # Python's own -mmodule spelling, with no space.
-            return Invocation(inexact, replay, report, profile, arg[len(MODULE):], True, argv[position + 1:])
+            return Invocation(inexact, replay, report, profile, threads, arg[len(MODULE):], True, argv[position + 1:])
         elif arg == END_OF_OPTIONS:
             position += 1
             break
@@ -127,7 +163,7 @@ def parse(argv: list[str]) -> Invocation | None:
         position += 1
     if position == len(argv):
         raise UsageError("no script or module to run")
-    return Invocation(inexact, replay, report, profile, argv[position], False, argv[position + 1:])
+    return Invocation(inexact, replay, report, profile, threads, argv[position], False, argv[position + 1:])
 
 
 def run(invocation: Invocation) -> None:
@@ -140,7 +176,7 @@ def run(invocation: Invocation) -> None:
     Args:
         invocation: What to run.
     """
-    hotkernels.install(inexact=invocation.inexact, replay=invocation.replay)
+    hotkernels.install(inexact=invocation.inexact, replay=invocation.replay, threads=invocation.threads)
     sys.argv = [invocation.target, *invocation.args]
     profile = hotkernels.profile() if invocation.profile is not None else contextlib.nullcontext()
     try:

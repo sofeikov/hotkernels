@@ -1306,6 +1306,52 @@ static PyObject *searchsorted_scalar(PyArrayObject *a, PyObject *needle, hk_kern
 // np.errstate(invalid='raise'), so the call is passed on and NumPy does that.
 // A chunk is tested before it is converted, so no floating-point flag is left
 // raised. The chunks before it have been searched and are thrown away.
+typedef struct {
+    hk_kernel kernel;
+    const void *a;
+    const char *v;
+    int64_t *out;
+    size_t n;
+    size_t count;
+    size_t elem_size;
+    _Atomic bool signalling;
+} search_par_ctx;
+
+static void search_par_job(int tid, int n_threads, void *opaque) {
+    const search_par_ctx *c = (const search_par_ctx *)opaque;
+    size_t s, e;
+    hk_split_range(c->count, 16u, tid, n_threads, &s, &e);
+    if (s >= e) return;
+    run_search(c->kernel, c->a, c->v + s * c->elem_size, c->out + s, c->n, e - s);
+}
+
+static void search_f32_needles_par_job(int tid, int n_threads, void *opaque) {
+    search_par_ctx *c = (search_par_ctx *)opaque;
+    size_t s, e;
+    hk_split_range(c->count, 16u, tid, n_threads, &s, &e);
+    double chunk[SEARCH_F32_CHUNK];
+    for (size_t start = s; start < e; start += SEARCH_F32_CHUNK) {
+        if (atomic_load_explicit(&c->signalling, memory_order_relaxed)) return;
+        const size_t m = e - start < SEARCH_F32_CHUNK ? e - start : SEARCH_F32_CHUNK;
+        bool sig = false;
+        for (size_t i = 0; i < m; i++) {
+            uint32_t bits;
+            memcpy(&bits, c->v + (start + i) * sizeof(float), sizeof bits);
+            sig |= ((bits & F32_ABS_BITS) - SIGNALLING_NAN_FIRST) < SIGNALLING_NAN_SPAN;
+        }
+        if (sig) {
+            atomic_store_explicit(&c->signalling, true, memory_order_relaxed);
+            return;
+        }
+        for (size_t i = 0; i < m; i++) {
+            float needle;
+            memcpy(&needle, c->v + (start + i) * sizeof(float), sizeof needle);
+            chunk[i] = (double)needle;
+        }
+        run_search(c->kernel, c->a, chunk, c->out + start, c->n, m);
+    }
+}
+
 static PyObject *searchsorted_f32_needles(PyArrayObject *a, PyArrayObject *v, hk_kernel kernel) {
     PyObject *result = PyArray_SimpleNew(PyArray_NDIM(v), PyArray_DIMS(v), NPY_INTP);
     if (result == NULL) {
@@ -1319,7 +1365,21 @@ static PyObject *searchsorted_f32_needles(PyArrayObject *a, PyArrayObject *v, hk
     const size_t count = (size_t)PyArray_SIZE(v), n = (size_t)PyArray_SIZE(a);
     // True when a needle is a signalling NaN and the call is passed on.
     bool signalling = false;
-    {
+    const int nt = hk_choose_threads(count, (count + 15u) / 16u, HK_PAR_MIN_SEARCH, HK_PAR_CHUNK_SEARCH);
+    if (nt > 1) {
+        search_par_ctx ctx = {
+            .kernel = kernel,
+            .a = PyArray_DATA(a),
+            .v = needles,
+            .out = out,
+            .n = n,
+            .count = count,
+            .elem_size = sizeof(float),
+        };
+        atomic_init(&ctx.signalling, false);
+        hk_pool_dispatch_auto(nt, search_f32_needles_par_job, &ctx, NULL);
+        signalling = atomic_load_explicit(&ctx.signalling, memory_order_relaxed);
+    } else {
         HK_BEGIN_NOGIL(count)
         double chunk[SEARCH_F32_CHUNK];
         for (size_t start = 0; start < count; start += SEARCH_F32_CHUNK) {
@@ -1507,10 +1567,26 @@ static HK_NOINLINE PyObject *try_searchsorted(PyObject *self, PyObject *const *a
             HK_DECLINE(NULL);
         }
         const npy_intp count = PyArray_SIZE(v);
-        HK_BEGIN_NOGIL(count)
-        run_search(kernel, PyArray_DATA(a), PyArray_DATA(v), PyArray_DATA((PyArrayObject *)result),
-                   (size_t)PyArray_SIZE(a), (size_t)count);
-        HK_END_NOGIL
+        const int nt = hk_choose_threads((size_t)count, ((size_t)count + 15u) / 16u,
+                                         HK_PAR_MIN_SEARCH, HK_PAR_CHUNK_SEARCH);
+        if (nt > 1) {
+            search_par_ctx ctx = {
+                .kernel = kernel,
+                .a = PyArray_DATA(a),
+                .v = (const char *)PyArray_DATA(v),
+                .out = PyArray_DATA((PyArrayObject *)result),
+                .n = (size_t)PyArray_SIZE(a),
+                .count = (size_t)count,
+                .elem_size = (size_t)PyArray_ITEMSIZE(v),
+            };
+            atomic_init(&ctx.signalling, false);
+            hk_pool_dispatch_auto(nt, search_par_job, &ctx, NULL);
+        } else {
+            HK_BEGIN_NOGIL(count)
+            run_search(kernel, PyArray_DATA(a), PyArray_DATA(v), PyArray_DATA((PyArrayObject *)result),
+                       (size_t)PyArray_SIZE(a), (size_t)count);
+            HK_END_NOGIL
+        }
         Py_XDECREF(index);
     } else if (PyArray_TYPE(a) == NPY_DOUBLE && hk_is_flat(bound[V], NPY_FLOAT)) {
         result = searchsorted_f32_needles(a, (PyArrayObject *)bound[V], kernel);

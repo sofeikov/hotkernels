@@ -1397,6 +1397,354 @@ static void scatter_cols_c64(const float _Complex *src, size_t src_ld, size_t bc
     }
 }
 
+// ---- Batched parallel FFT helpers ------------------------------------------
+
+// Kind of per-slice batched FFT job executed across worker threads when outer >= 2.
+typedef enum {
+    FFT_JOB_C2C_COLS,
+    FFT_JOB_C2C_F32,
+    FFT_JOB_C2C_SMOOTH,
+    FFT_JOB_C2C_F64,
+    FFT_JOB_RFFT_COLS,
+    FFT_JOB_RFFT_F32,
+    FFT_JOB_RFFT_SMOOTH,
+    FFT_JOB_RFFT_F64,
+    FFT_JOB_IRFFT_COLS,
+    FFT_JOB_IRFFT_F32,
+    FFT_JOB_IRFFT_SMOOTH,
+    FFT_JOB_IRFFT_F64,
+} fft_batch_kind;
+
+typedef struct {
+    fft_batch_kind kind;
+    const void *in_base;
+    void *out_base;
+    const void *tw;
+    const void *rtw;
+    size_t outer;
+    size_t inner;
+    size_t in_dim;
+    size_t in_bins;
+    size_t n;
+    size_t half;
+    size_t k_n;
+    size_t k_cols;
+    size_t in_slice_bytes;
+    size_t out_slice_elems;
+    size_t kern_scratch_elems;
+    size_t extra_elems;
+    size_t work_elems;
+    int64_t direction;
+    double scale;
+    bool is_real_in;
+    bool is_inverse;
+    bool rfft_fast;
+    bool need_copy;
+    bool even_cols;
+    _Atomic size_t status;
+} fft_batch_ctx;
+
+static void fft_batch_par_job(int tid, int n_threads, void *opaque) {
+    fft_batch_ctx *c = (fft_batch_ctx *)opaque;
+    size_t o0, o1;
+    hk_split_range(c->outer, 1u, tid, n_threads, &o0, &o1);
+    if (o0 >= o1) return;
+    double _Complex stack_buf[HK_FFT_STACK_SCRATCH_N];
+    size_t local_status = 0;
+
+    switch (c->kind) {
+    case FFT_JOB_C2C_COLS: {
+        double _Complex *work = alloc_work_c128(c->work_elems, stack_buf);
+        if (work == NULL) { local_status = HK_KERNEL_DECLINED; break; }
+        double _Complex *scratch = work;
+        double _Complex *in_buf = c->need_copy ? (work + c->kern_scratch_elems) : NULL;
+        for (size_t o = o0; o < o1 && local_status == 0; o++) {
+            if (atomic_load_explicit(&c->status, memory_order_relaxed) != 0) return;
+            const void *slice_raw = (const char *)c->in_base + o * c->in_slice_bytes;
+            const double _Complex *slice_in = (const double _Complex *)slice_raw;
+            if (c->need_copy) {
+                prepare_c128_input(slice_raw, c->is_real_in, c->in_dim, c->inner, c->n, in_buf);
+                slice_in = in_buf;
+            }
+            local_status = fft_cols_inexact_c128(
+                slice_in, (const double _Complex *)c->tw,
+                (double _Complex *)c->out_base + o * c->out_slice_elems,
+                scratch, c->n, c->inner, c->direction, c->scale);
+        }
+        break;
+    }
+    case FFT_JOB_C2C_F32: {
+        float _Complex *work = alloc_work_c64(c->work_elems, stack_buf);
+        if (work == NULL) { local_status = HK_KERNEL_DECLINED; break; }
+        float _Complex *scratch = work;
+        float _Complex *in_buf = c->need_copy ? (work + c->k_n) : NULL;
+        for (size_t o = o0; o < o1 && local_status == 0; o++) {
+            if (atomic_load_explicit(&c->status, memory_order_relaxed) != 0) return;
+            const void *slice_raw = (const char *)c->in_base + o * c->in_slice_bytes;
+            float _Complex *slice_out = (float _Complex *)c->out_base + o * c->n;
+            if (c->rfft_fast) {
+                local_status = fft_inexact_c64((const float _Complex *)slice_raw,
+                                               (const float _Complex *)c->tw, slice_out,
+                                               scratch, c->k_n, -1, 1.0f);
+                if (local_status == 0) {
+                    rfft_unpack_f32((float *)slice_out, (const float *)c->rtw, c->k_n, (float)c->scale);
+                    mirror_real_c2c_f32((float *)slice_out, c->n, c->k_n, c->is_inverse);
+                }
+            } else {
+                const float _Complex *slice_in = (const float _Complex *)slice_raw;
+                if (c->need_copy) {
+                    prepare_c64_input(slice_raw, c->is_real_in, c->in_dim, c->n, in_buf);
+                    slice_in = in_buf;
+                }
+                local_status = fft_inexact_c64(slice_in, (const float _Complex *)c->tw, slice_out,
+                                               scratch, c->n, c->direction, (float)c->scale);
+            }
+        }
+        break;
+    }
+    case FFT_JOB_C2C_SMOOTH:
+    case FFT_JOB_C2C_F64: {
+        double _Complex *work = alloc_work_c128(c->work_elems, stack_buf);
+        if (work == NULL) { local_status = HK_KERNEL_DECLINED; break; }
+        double _Complex *scratch = work;
+        double _Complex *in_buf = c->need_copy ? (work + c->k_n) : NULL;
+        const bool smooth = (c->kind == FFT_JOB_C2C_SMOOTH);
+        for (size_t o = o0; o < o1 && local_status == 0; o++) {
+            if (atomic_load_explicit(&c->status, memory_order_relaxed) != 0) return;
+            const void *slice_raw = (const char *)c->in_base + o * c->in_slice_bytes;
+            double _Complex *slice_out = (double _Complex *)c->out_base + o * c->n;
+            if (c->rfft_fast) {
+                local_status = smooth
+                    ? fft_smooth_inexact_c128((const double _Complex *)slice_raw,
+                                              (const double _Complex *)c->tw, slice_out,
+                                              scratch, c->k_n, -1, 1.0)
+                    : fft_inexact_c128((const double _Complex *)slice_raw,
+                                       (const double _Complex *)c->tw, slice_out,
+                                       scratch, c->k_n, -1, 1.0);
+                if (local_status == 0) {
+                    rfft_unpack_f64((double *)slice_out, (const double *)c->rtw, c->k_n, c->scale);
+                    mirror_real_c2c_f64((double *)slice_out, c->n, c->k_n, c->is_inverse);
+                }
+            } else {
+                const double _Complex *slice_in = (const double _Complex *)slice_raw;
+                if (c->need_copy) {
+                    prepare_c128_input(slice_raw, c->is_real_in, c->in_dim, 1, c->n, in_buf);
+                    slice_in = in_buf;
+                }
+                local_status = smooth
+                    ? fft_smooth_inexact_c128(slice_in, (const double _Complex *)c->tw, slice_out,
+                                              scratch, c->n, c->direction, c->scale)
+                    : fft_inexact_c128(slice_in, (const double _Complex *)c->tw, slice_out,
+                                       scratch, c->n, c->direction, c->scale);
+            }
+        }
+        break;
+    }
+    case FFT_JOB_RFFT_COLS: {
+        double _Complex *work = alloc_work_c128(c->work_elems, stack_buf);
+        if (work == NULL) { local_status = HK_KERNEL_DECLINED; break; }
+        double _Complex *scratch = work;
+        double _Complex *aux_buf = work + c->kern_scratch_elems;
+        double _Complex *in_buf = (c->even_cols && c->need_copy) ? (aux_buf + c->extra_elems) : NULL;
+        const size_t in_slice_d = c->in_dim * c->inner;
+        for (size_t o = o0; o < o1 && local_status == 0; o++) {
+            if (atomic_load_explicit(&c->status, memory_order_relaxed) != 0) return;
+            const double *slice_raw = (const double *)c->in_base + o * in_slice_d;
+            double _Complex *slice_out = (double _Complex *)c->out_base + o * c->out_slice_elems;
+            if (c->even_cols) {
+                const double _Complex *z_in;
+                if (c->need_copy) {
+                    const size_t copy_elems = c->in_dim * c->k_cols;
+                    memcpy(in_buf, slice_raw, copy_elems * sizeof(double _Complex));
+                    memset(in_buf + copy_elems, 0, (c->extra_elems - copy_elems) * sizeof(double _Complex));
+                    z_in = in_buf;
+                } else {
+                    z_in = (const double _Complex *)slice_raw;
+                }
+                local_status = fft_cols_inexact_c128(z_in, (const double _Complex *)c->tw, aux_buf,
+                                                     scratch, c->n, c->k_cols, -1, 1.0);
+                if (local_status == 0) {
+                    rfft_cols_pair_unpack_f64((const double *)aux_buf, (hk_any_f64 *)slice_out,
+                                              c->n, c->k_cols, c->scale);
+                }
+            } else {
+                rfft_cols_odd_pack_f64((const hk_any_f64 *)slice_raw, (double *)aux_buf,
+                                       c->in_dim, c->n, c->inner);
+                local_status = fft_cols_inexact_c128(aux_buf, (const double _Complex *)c->tw, slice_out,
+                                                     scratch, c->half, c->inner, -1, 1.0);
+                if (local_status == 0) {
+                    rfft_cols_odd_unpack_f64((hk_any_f64 *)slice_out, (const double *)c->rtw,
+                                             c->half, c->inner, c->scale);
+                }
+            }
+        }
+        break;
+    }
+    case FFT_JOB_RFFT_F32: {
+        float _Complex *work = alloc_work_c64(c->work_elems, stack_buf);
+        if (work == NULL) { local_status = HK_KERNEL_DECLINED; break; }
+        float _Complex *scratch = work;
+        float *pad_f32 = c->need_copy ? (float *)(work + c->half) : NULL;
+        for (size_t o = o0; o < o1 && local_status == 0; o++) {
+            if (atomic_load_explicit(&c->status, memory_order_relaxed) != 0) return;
+            const float *slice_raw = (const float *)c->in_base + o * c->in_dim;
+            const float _Complex *z_in;
+            if (c->need_copy) {
+                memcpy(pad_f32, slice_raw, c->in_dim * sizeof(float));
+                memset(pad_f32 + c->in_dim, 0, (c->n - c->in_dim) * sizeof(float));
+                z_in = (const float _Complex *)pad_f32;
+            } else {
+                z_in = (const float _Complex *)slice_raw;
+            }
+            float _Complex *z_out = (float _Complex *)c->out_base + o * c->out_slice_elems;
+            local_status = fft_inexact_c64(z_in, (const float _Complex *)c->tw, z_out,
+                                           scratch, c->half, -1, 1.0f);
+            if (local_status == 0) {
+                rfft_unpack_f32((float *)z_out, (const float *)c->rtw, c->half, (float)c->scale);
+            }
+        }
+        break;
+    }
+    case FFT_JOB_RFFT_SMOOTH:
+    case FFT_JOB_RFFT_F64: {
+        double _Complex *work = alloc_work_c128(c->work_elems, stack_buf);
+        if (work == NULL) { local_status = HK_KERNEL_DECLINED; break; }
+        double _Complex *scratch = work;
+        double *pad_f64 = c->need_copy ? (double *)(work + c->half) : NULL;
+        const bool smooth = (c->kind == FFT_JOB_RFFT_SMOOTH);
+        for (size_t o = o0; o < o1 && local_status == 0; o++) {
+            if (atomic_load_explicit(&c->status, memory_order_relaxed) != 0) return;
+            const double *slice_raw = (const double *)c->in_base + o * c->in_dim;
+            const double _Complex *z_in;
+            if (c->need_copy) {
+                memcpy(pad_f64, slice_raw, c->in_dim * sizeof(double));
+                memset(pad_f64 + c->in_dim, 0, (c->n - c->in_dim) * sizeof(double));
+                z_in = (const double _Complex *)pad_f64;
+            } else {
+                z_in = (const double _Complex *)slice_raw;
+            }
+            double _Complex *z_out = (double _Complex *)c->out_base + o * c->out_slice_elems;
+            local_status = smooth
+                ? fft_smooth_inexact_c128(z_in, (const double _Complex *)c->tw, z_out,
+                                          scratch, c->half, -1, 1.0)
+                : fft_inexact_c128(z_in, (const double _Complex *)c->tw, z_out,
+                                   scratch, c->half, -1, 1.0);
+            if (local_status == 0) {
+                rfft_unpack_f64((double *)z_out, (const double *)c->rtw, c->half, c->scale);
+            }
+        }
+        break;
+    }
+    case FFT_JOB_IRFFT_COLS: {
+        double _Complex *work = alloc_work_c128(c->work_elems, stack_buf);
+        if (work == NULL) { local_status = HK_KERNEL_DECLINED; break; }
+        double _Complex *scratch = work;
+        double _Complex *pack_buf = work + c->kern_scratch_elems;
+        double _Complex *tmp_buf = c->even_cols ? NULL : (pack_buf + c->extra_elems);
+        const size_t in_slice_elems = c->in_bins * c->inner;
+        const size_t out_slice_d = c->n * c->inner;
+        for (size_t o = o0; o < o1 && local_status == 0; o++) {
+            if (atomic_load_explicit(&c->status, memory_order_relaxed) != 0) return;
+            const double _Complex *slice_in = (const double _Complex *)c->in_base + o * in_slice_elems;
+            double *slice_out = (double *)c->out_base + o * out_slice_d;
+            if (c->even_cols) {
+                if (!irfft_cols_pair_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
+                                              c->in_bins, c->n, c->k_cols)) {
+                    local_status = HK_KERNEL_DECLINED;
+                    break;
+                }
+                local_status = fft_cols_inexact_c128(pack_buf, (const double _Complex *)c->tw,
+                                                     (double _Complex *)slice_out,
+                                                     scratch, c->n, c->k_cols, 1, c->scale);
+            } else {
+                if (!irfft_cols_odd_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
+                                             (const double *)c->rtw, c->in_bins, c->half, c->inner)) {
+                    local_status = HK_KERNEL_DECLINED;
+                    break;
+                }
+                local_status = fft_cols_inexact_c128(pack_buf, (const double _Complex *)c->tw,
+                                                     tmp_buf, scratch,
+                                                     c->half, c->inner, 1, c->scale * 2.0);
+                if (local_status == 0) {
+                    irfft_cols_odd_unpack_f64((const double *)tmp_buf, (hk_any_f64 *)slice_out,
+                                              c->half, c->inner);
+                }
+            }
+        }
+        break;
+    }
+    case FFT_JOB_IRFFT_F32: {
+        float _Complex *work = alloc_work_c64(c->work_elems, stack_buf);
+        if (work == NULL) { local_status = HK_KERNEL_DECLINED; break; }
+        float _Complex *pack_buf = work;
+        float _Complex *scratch = work + c->half;
+        float _Complex *pad_buf = c->need_copy ? (work + c->n) : NULL;
+        for (size_t o = o0; o < o1 && local_status == 0; o++) {
+            if (atomic_load_explicit(&c->status, memory_order_relaxed) != 0) return;
+            const float _Complex *slice_in = (const float _Complex *)c->in_base + o * c->in_bins;
+            const float *pack_src;
+            if (c->need_copy) {
+                memcpy(pad_buf, slice_in, c->in_bins * sizeof(float _Complex));
+                memset(pad_buf + c->in_bins, 0, (c->half + 1u - c->in_bins) * sizeof(float _Complex));
+                pack_src = (const float *)pad_buf;
+            } else {
+                pack_src = (const float *)slice_in;
+            }
+            if (!irfft_pack_f32(pack_src, (float *)pack_buf, (const float *)c->rtw, c->half)) {
+                local_status = HK_KERNEL_DECLINED;
+                break;
+            }
+            local_status = fft_inexact_c64(pack_buf, (const float _Complex *)c->tw,
+                                           (float _Complex *)((float *)c->out_base + o * c->n),
+                                           scratch, c->half, 1, (float)(c->scale * 2.0));
+        }
+        break;
+    }
+    case FFT_JOB_IRFFT_SMOOTH:
+    case FFT_JOB_IRFFT_F64: {
+        double _Complex *work = alloc_work_c128(c->work_elems, stack_buf);
+        if (work == NULL) { local_status = HK_KERNEL_DECLINED; break; }
+        double _Complex *pack_buf = work;
+        double _Complex *scratch = work + c->half;
+        double _Complex *pad_buf = c->need_copy ? (work + c->n) : NULL;
+        const bool smooth = (c->kind == FFT_JOB_IRFFT_SMOOTH);
+        for (size_t o = o0; o < o1 && local_status == 0; o++) {
+            if (atomic_load_explicit(&c->status, memory_order_relaxed) != 0) return;
+            const double _Complex *slice_in = (const double _Complex *)c->in_base + o * c->in_bins;
+            const double *pack_src;
+            if (c->need_copy) {
+                memcpy(pad_buf, slice_in, c->in_bins * sizeof(double _Complex));
+                memset(pad_buf + c->in_bins, 0, (c->half + 1u - c->in_bins) * sizeof(double _Complex));
+                pack_src = (const double *)pad_buf;
+            } else {
+                pack_src = (const double *)slice_in;
+            }
+            if (!irfft_pack_f64(pack_src, (double *)pack_buf, (const double *)c->rtw, c->half)) {
+                local_status = HK_KERNEL_DECLINED;
+                break;
+            }
+            local_status = smooth
+                ? fft_smooth_inexact_c128(pack_buf, (const double _Complex *)c->tw,
+                                          (double _Complex *)((double *)c->out_base + o * c->n),
+                                          scratch, c->half, 1, c->scale * 2.0)
+                : fft_inexact_c128(pack_buf, (const double _Complex *)c->tw,
+                                   (double _Complex *)((double *)c->out_base + o * c->n),
+                                   scratch, c->half, 1, c->scale * 2.0);
+        }
+        break;
+    }
+    }
+    if (local_status != 0) {
+        atomic_store_explicit(&c->status, local_status, memory_order_relaxed);
+    }
+}
+
+static size_t run_fft_batch_par(int nt, fft_batch_ctx *ctx) {
+    atomic_init(&ctx->status, 0);
+    hk_pool_dispatch_auto(nt, fft_batch_par_job, ctx, NULL);
+    return atomic_load_explicit(&ctx->status, memory_order_relaxed);
+}
+
 // ---- Complex-to-complex: np.fft.fft and np.fft.ifft -----------------------
 
 static PyObject *try_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames, bool is_inverse) {
@@ -1461,6 +1809,7 @@ static PyObject *try_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwna
     const size_t in_dim = (size_t)dim_in;
     const size_t total_elems = outer * n * inner;
     const bool release_gil = total_elems >= HK_FFT_GIL_MIN_ELEMENTS;
+    const int batch_nt = outer >= 2 ? hk_choose_threads(total_elems, outer, HK_PAR_MIN_FFT, HK_PAR_CHUNK_FFT) : 1;
     size_t status = 0;
     hk_kernel counter = HK_FFT_INEXACT_C128;
 
@@ -1477,34 +1826,43 @@ static PyObject *try_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwna
         const size_t kern_scratch_elems = n * cap_cols;
         const bool need_copy = is_real_in || in_dim < n;
         const size_t copy_elems = need_copy ? (n * inner) : 0;
-        double _Complex *work = alloc_work_c128(kern_scratch_elems + copy_elems, stack_buf);
-        if (work == NULL) {
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        double _Complex *scratch = work;
-        double _Complex *in_buf = need_copy ? (work + kern_scratch_elems) : NULL;
-
         const char *in_base = (const char *)PyArray_DATA(a);
-        const size_t in_elem_bytes = (size_t)PyArray_ITEMSIZE(a);
-        const size_t in_slice_bytes = in_dim * inner * in_elem_bytes;
+        const size_t in_slice_bytes = in_dim * inner * (size_t)PyArray_ITEMSIZE(a);
         double _Complex *out_base = (double _Complex *)PyArray_DATA(out);
         const size_t out_slice_elems = n * inner;
 
-        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
-        for (size_t o = 0; o < outer && status == 0; o++) {
-            const void *slice_raw = in_base + o * in_slice_bytes;
-            const double _Complex *slice_in;
-            if (need_copy) {
-                prepare_c128_input(slice_raw, is_real_in, in_dim, inner, n, in_buf);
-                slice_in = in_buf;
-            } else {
-                slice_in = (const double _Complex *)slice_raw;
+        if (batch_nt > 1) {
+            fft_batch_ctx ctx = {
+                .kind = FFT_JOB_C2C_COLS, .in_base = in_base, .out_base = out_base, .tw = tw,
+                .outer = outer, .inner = inner, .in_dim = in_dim, .n = n,
+                .in_slice_bytes = in_slice_bytes, .out_slice_elems = out_slice_elems,
+                .kern_scratch_elems = kern_scratch_elems, .work_elems = kern_scratch_elems + copy_elems,
+                .direction = direction, .scale = scale, .is_real_in = is_real_in, .need_copy = need_copy,
+            };
+            status = run_fft_batch_par(batch_nt, &ctx);
+        } else {
+            double _Complex *work = alloc_work_c128(kern_scratch_elems + copy_elems, stack_buf);
+            if (work == NULL) {
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
             }
-            status = fft_cols_inexact_c128(
-                slice_in, tw, out_base + o * out_slice_elems, scratch, n, inner, direction, scale);
+            double _Complex *scratch = work;
+            double _Complex *in_buf = need_copy ? (work + kern_scratch_elems) : NULL;
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const void *slice_raw = in_base + o * in_slice_bytes;
+                const double _Complex *slice_in;
+                if (need_copy) {
+                    prepare_c128_input(slice_raw, is_real_in, in_dim, inner, n, in_buf);
+                    slice_in = in_buf;
+                } else {
+                    slice_in = (const double _Complex *)slice_raw;
+                }
+                status = fft_cols_inexact_c128(
+                    slice_in, tw, out_base + o * out_slice_elems, scratch, n, inner, direction, scale);
+            }
+            if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (saved != NULL) PyEval_RestoreThread(saved);
     } else if (is_f32_family) {
         counter = is_inverse ? HK_IFFT_INEXACT_C64 : HK_FFT_INEXACT_C64;
         const bool rfft_fast = is_real_in && in_dim >= n && hk_is_pow2_in_range(n, HK_FFT_RFFT_MIN_N, HK_FFT_MAX_N);
@@ -1517,41 +1875,51 @@ static PyObject *try_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwna
         }
         const bool need_copy = !rfft_fast && (is_real_in || in_dim < n);
         const size_t copy_elems = need_copy ? n : 0;
-        float _Complex *work = alloc_work_c64(k_n + copy_elems, stack_buf);
-        if (work == NULL) {
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        float _Complex *scratch = work;
-        float _Complex *in_buf = need_copy ? (work + k_n) : NULL;
-
         const char *in_base = (const char *)PyArray_DATA(a);
         const size_t in_slice_bytes = in_dim * (size_t)PyArray_ITEMSIZE(a);
         float _Complex *out_base = (float _Complex *)PyArray_DATA(out);
 
-        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
-        for (size_t o = 0; o < outer && status == 0; o++) {
-            const void *slice_raw = in_base + o * in_slice_bytes;
-            float _Complex *slice_out = out_base + o * n;
-            if (rfft_fast) {
-                status = fft_inexact_c64((const float _Complex *)slice_raw, tw, slice_out,
-                                         scratch, k_n, -1, 1.0f);
-                if (status == 0) {
-                    rfft_unpack_f32((float *)slice_out, rtw, k_n, (float)scale);
-                    mirror_real_c2c_f32((float *)slice_out, n, k_n, is_inverse);
-                }
-            } else {
-                const float _Complex *slice_in;
-                if (need_copy) {
-                    prepare_c64_input(slice_raw, is_real_in, in_dim, n, in_buf);
-                    slice_in = in_buf;
-                } else {
-                    slice_in = (const float _Complex *)slice_raw;
-                }
-                status = fft_inexact_c64(slice_in, tw, slice_out, scratch, n, direction, (float)scale);
+        if (batch_nt > 1) {
+            fft_batch_ctx ctx = {
+                .kind = FFT_JOB_C2C_F32, .in_base = in_base, .out_base = out_base, .tw = tw, .rtw = rtw,
+                .outer = outer, .in_dim = in_dim, .n = n, .k_n = k_n,
+                .in_slice_bytes = in_slice_bytes, .work_elems = k_n + copy_elems,
+                .direction = direction, .scale = scale, .is_real_in = is_real_in,
+                .is_inverse = is_inverse, .rfft_fast = rfft_fast, .need_copy = need_copy,
+            };
+            status = run_fft_batch_par(batch_nt, &ctx);
+        } else {
+            float _Complex *work = alloc_work_c64(k_n + copy_elems, stack_buf);
+            if (work == NULL) {
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
             }
+            float _Complex *scratch = work;
+            float _Complex *in_buf = need_copy ? (work + k_n) : NULL;
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const void *slice_raw = in_base + o * in_slice_bytes;
+                float _Complex *slice_out = out_base + o * n;
+                if (rfft_fast) {
+                    status = fft_inexact_c64((const float _Complex *)slice_raw, tw, slice_out,
+                                             scratch, k_n, -1, 1.0f);
+                    if (status == 0) {
+                        rfft_unpack_f32((float *)slice_out, rtw, k_n, (float)scale);
+                        mirror_real_c2c_f32((float *)slice_out, n, k_n, is_inverse);
+                    }
+                } else {
+                    const float _Complex *slice_in;
+                    if (need_copy) {
+                        prepare_c64_input(slice_raw, is_real_in, in_dim, n, in_buf);
+                        slice_in = in_buf;
+                    } else {
+                        slice_in = (const float _Complex *)slice_raw;
+                    }
+                    status = fft_inexact_c64(slice_in, tw, slice_out, scratch, n, direction, (float)scale);
+                }
+            }
+            if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (saved != NULL) PyEval_RestoreThread(saved);
     } else if (use_smooth) {
         counter = is_inverse ? HK_IFFT_SMOOTH_INEXACT_C128 : HK_FFT_SMOOTH_INEXACT_C128;
         const bool rfft_fast = is_real_in && in_dim >= n && n >= HK_FFT_RFFT_MIN_N && (n & 1u) == 0;
@@ -1567,43 +1935,53 @@ static PyObject *try_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwna
         }
         const bool need_copy = !rfft_fast && (is_real_in || in_dim < n);
         const size_t copy_elems = need_copy ? n : 0;
-        double _Complex *work = alloc_work_c128(k_n + copy_elems, stack_buf);
-        if (work == NULL) {
-            if (own_tw) free((void *)tw);
-            if (own_rtw) free((void *)rtw);
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        double _Complex *scratch = work;
-        double _Complex *in_buf = need_copy ? (work + k_n) : NULL;
-
         const char *in_base = (const char *)PyArray_DATA(a);
         const size_t in_slice_bytes = in_dim * (size_t)PyArray_ITEMSIZE(a);
         double _Complex *out_base = (double _Complex *)PyArray_DATA(out);
 
-        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
-        for (size_t o = 0; o < outer && status == 0; o++) {
-            const void *slice_raw = in_base + o * in_slice_bytes;
-            double _Complex *slice_out = out_base + o * n;
-            if (rfft_fast) {
-                status = fft_smooth_inexact_c128((const double _Complex *)slice_raw, tw, slice_out,
-                                                scratch, k_n, -1, 1.0);
-                if (status == 0) {
-                    rfft_unpack_f64((double *)slice_out, rtw, k_n, scale);
-                    mirror_real_c2c_f64((double *)slice_out, n, k_n, is_inverse);
-                }
-            } else {
-                const double _Complex *slice_in;
-                if (need_copy) {
-                    prepare_c128_input(slice_raw, is_real_in, in_dim, 1, n, in_buf);
-                    slice_in = in_buf;
-                } else {
-                    slice_in = (const double _Complex *)slice_raw;
-                }
-                status = fft_smooth_inexact_c128(slice_in, tw, slice_out, scratch, n, direction, scale);
+        if (batch_nt > 1) {
+            fft_batch_ctx ctx = {
+                .kind = FFT_JOB_C2C_SMOOTH, .in_base = in_base, .out_base = out_base, .tw = tw, .rtw = rtw,
+                .outer = outer, .in_dim = in_dim, .n = n, .k_n = k_n,
+                .in_slice_bytes = in_slice_bytes, .work_elems = k_n + copy_elems,
+                .direction = direction, .scale = scale, .is_real_in = is_real_in,
+                .is_inverse = is_inverse, .rfft_fast = rfft_fast, .need_copy = need_copy,
+            };
+            status = run_fft_batch_par(batch_nt, &ctx);
+        } else {
+            double _Complex *work = alloc_work_c128(k_n + copy_elems, stack_buf);
+            if (work == NULL) {
+                if (own_tw) free((void *)tw);
+                if (own_rtw) free((void *)rtw);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
             }
+            double _Complex *scratch = work;
+            double _Complex *in_buf = need_copy ? (work + k_n) : NULL;
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const void *slice_raw = in_base + o * in_slice_bytes;
+                double _Complex *slice_out = out_base + o * n;
+                if (rfft_fast) {
+                    status = fft_smooth_inexact_c128((const double _Complex *)slice_raw, tw, slice_out,
+                                                     scratch, k_n, -1, 1.0);
+                    if (status == 0) {
+                        rfft_unpack_f64((double *)slice_out, rtw, k_n, scale);
+                        mirror_real_c2c_f64((double *)slice_out, n, k_n, is_inverse);
+                    }
+                } else {
+                    const double _Complex *slice_in;
+                    if (need_copy) {
+                        prepare_c128_input(slice_raw, is_real_in, in_dim, 1, n, in_buf);
+                        slice_in = in_buf;
+                    } else {
+                        slice_in = (const double _Complex *)slice_raw;
+                    }
+                    status = fft_smooth_inexact_c128(slice_in, tw, slice_out, scratch, n, direction, scale);
+                }
+            }
+            if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (saved != NULL) PyEval_RestoreThread(saved);
         if (own_tw) free((void *)tw);
         if (own_rtw) free((void *)rtw);
     } else {
@@ -1618,41 +1996,51 @@ static PyObject *try_c2c(PyObject *const *args, Py_ssize_t nargs, PyObject *kwna
         }
         const bool need_copy = !rfft_fast && (is_real_in || in_dim < n);
         const size_t copy_elems = need_copy ? n : 0;
-        double _Complex *work = alloc_work_c128(k_n + copy_elems, stack_buf);
-        if (work == NULL) {
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        double _Complex *scratch = work;
-        double _Complex *in_buf = need_copy ? (work + k_n) : NULL;
-
         const char *in_base = (const char *)PyArray_DATA(a);
         const size_t in_slice_bytes = in_dim * (size_t)PyArray_ITEMSIZE(a);
         double _Complex *out_base = (double _Complex *)PyArray_DATA(out);
 
-        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
-        for (size_t o = 0; o < outer && status == 0; o++) {
-            const void *slice_raw = in_base + o * in_slice_bytes;
-            double _Complex *slice_out = out_base + o * n;
-            if (rfft_fast) {
-                status = fft_inexact_c128((const double _Complex *)slice_raw, tw, slice_out,
-                                          scratch, k_n, -1, 1.0);
-                if (status == 0) {
-                    rfft_unpack_f64((double *)slice_out, rtw, k_n, scale);
-                    mirror_real_c2c_f64((double *)slice_out, n, k_n, is_inverse);
-                }
-            } else {
-                const double _Complex *slice_in;
-                if (need_copy) {
-                    prepare_c128_input(slice_raw, is_real_in, in_dim, 1, n, in_buf);
-                    slice_in = in_buf;
-                } else {
-                    slice_in = (const double _Complex *)slice_raw;
-                }
-                status = fft_inexact_c128(slice_in, tw, slice_out, scratch, n, direction, scale);
+        if (batch_nt > 1) {
+            fft_batch_ctx ctx = {
+                .kind = FFT_JOB_C2C_F64, .in_base = in_base, .out_base = out_base, .tw = tw, .rtw = rtw,
+                .outer = outer, .in_dim = in_dim, .n = n, .k_n = k_n,
+                .in_slice_bytes = in_slice_bytes, .work_elems = k_n + copy_elems,
+                .direction = direction, .scale = scale, .is_real_in = is_real_in,
+                .is_inverse = is_inverse, .rfft_fast = rfft_fast, .need_copy = need_copy,
+            };
+            status = run_fft_batch_par(batch_nt, &ctx);
+        } else {
+            double _Complex *work = alloc_work_c128(k_n + copy_elems, stack_buf);
+            if (work == NULL) {
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
             }
+            double _Complex *scratch = work;
+            double _Complex *in_buf = need_copy ? (work + k_n) : NULL;
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const void *slice_raw = in_base + o * in_slice_bytes;
+                double _Complex *slice_out = out_base + o * n;
+                if (rfft_fast) {
+                    status = fft_inexact_c128((const double _Complex *)slice_raw, tw, slice_out,
+                                              scratch, k_n, -1, 1.0);
+                    if (status == 0) {
+                        rfft_unpack_f64((double *)slice_out, rtw, k_n, scale);
+                        mirror_real_c2c_f64((double *)slice_out, n, k_n, is_inverse);
+                    }
+                } else {
+                    const double _Complex *slice_in;
+                    if (need_copy) {
+                        prepare_c128_input(slice_raw, is_real_in, in_dim, 1, n, in_buf);
+                        slice_in = in_buf;
+                    } else {
+                        slice_in = (const double _Complex *)slice_raw;
+                    }
+                    status = fft_inexact_c128(slice_in, tw, slice_out, scratch, n, direction, scale);
+                }
+            }
+            if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (saved != NULL) PyEval_RestoreThread(saved);
     }
 
     if (status != 0) {
@@ -1728,6 +2116,7 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
         HK_DECLINE(NULL);
     }
     const bool release_gil = total_elems >= HK_FFT_GIL_MIN_ELEMENTS;
+    const int batch_nt = outer >= 2 ? hk_choose_threads(total_elems, outer, HK_PAR_MIN_FFT, HK_PAR_CHUNK_FFT) : 1;
     size_t status = 0;
     hk_kernel counter = HK_RFFT_INEXACT_F64;
 
@@ -1759,49 +2148,59 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
                 HK_DECLINE(NULL);
             }
         }
-        double _Complex *work = alloc_work_c128(work_elems, stack_buf);
-        if (work == NULL) {
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        double _Complex *scratch = work;
-        double _Complex *aux_buf = work + kern_scratch_elems;
-        double _Complex *in_buf = (even_cols && need_buf) ? (aux_buf + extra_elems) : NULL;
-
         const double *in_base = (const double *)PyArray_DATA(a);
         const size_t in_slice_d = in_dim * inner;
         double _Complex *out_base = (double _Complex *)PyArray_DATA(out);
         const size_t out_slice_elems = (half + 1) * inner;
 
-        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
-        for (size_t o = 0; o < outer && status == 0; o++) {
-            const double *slice_raw = in_base + o * in_slice_d;
-            double _Complex *slice_out = out_base + o * out_slice_elems;
-            if (even_cols) {
-                const double _Complex *z_in;
-                if (in_dim < n) {
-                    const size_t copy_elems = in_dim * k_cols;
-                    memcpy(in_buf, slice_raw, copy_elems * sizeof(double _Complex));
-                    memset(in_buf + copy_elems, 0, (extra_elems - copy_elems) * sizeof(double _Complex));
-                    z_in = in_buf;
+        if (batch_nt > 1) {
+            fft_batch_ctx ctx = {
+                .kind = FFT_JOB_RFFT_COLS, .in_base = in_base, .out_base = out_base, .tw = tw, .rtw = rtw,
+                .outer = outer, .inner = inner, .in_dim = in_dim, .n = n, .half = half,
+                .k_n = k_n, .k_cols = k_cols, .out_slice_elems = out_slice_elems,
+                .kern_scratch_elems = kern_scratch_elems, .extra_elems = extra_elems, .work_elems = work_elems,
+                .scale = scale, .even_cols = even_cols, .need_copy = (in_dim < n),
+            };
+            status = run_fft_batch_par(batch_nt, &ctx);
+        } else {
+            double _Complex *work = alloc_work_c128(work_elems, stack_buf);
+            if (work == NULL) {
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            double _Complex *scratch = work;
+            double _Complex *aux_buf = work + kern_scratch_elems;
+            double _Complex *in_buf = (even_cols && need_buf) ? (aux_buf + extra_elems) : NULL;
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const double *slice_raw = in_base + o * in_slice_d;
+                double _Complex *slice_out = out_base + o * out_slice_elems;
+                if (even_cols) {
+                    const double _Complex *z_in;
+                    if (in_dim < n) {
+                        const size_t copy_elems = in_dim * k_cols;
+                        memcpy(in_buf, slice_raw, copy_elems * sizeof(double _Complex));
+                        memset(in_buf + copy_elems, 0, (extra_elems - copy_elems) * sizeof(double _Complex));
+                        z_in = in_buf;
+                    } else {
+                        z_in = (const double _Complex *)slice_raw;
+                    }
+                    status = fft_cols_inexact_c128(z_in, tw, aux_buf, scratch, n, k_cols, -1, 1.0);
+                    if (status == 0) {
+                        rfft_cols_pair_unpack_f64((const double *)aux_buf, (hk_any_f64 *)slice_out,
+                                                  n, k_cols, scale);
+                    }
                 } else {
-                    z_in = (const double _Complex *)slice_raw;
-                }
-                status = fft_cols_inexact_c128(z_in, tw, aux_buf, scratch, n, k_cols, -1, 1.0);
-                if (status == 0) {
-                    rfft_cols_pair_unpack_f64((const double *)aux_buf, (hk_any_f64 *)slice_out,
-                                              n, k_cols, scale);
-                }
-            } else {
-                rfft_cols_odd_pack_f64((const hk_any_f64 *)slice_raw, (double *)aux_buf,
-                                       in_dim, n, inner);
-                status = fft_cols_inexact_c128(aux_buf, tw, slice_out, scratch, half, inner, -1, 1.0);
-                if (status == 0) {
-                    rfft_cols_odd_unpack_f64((hk_any_f64 *)slice_out, rtw, half, inner, scale);
+                    rfft_cols_odd_pack_f64((const hk_any_f64 *)slice_raw, (double *)aux_buf,
+                                           in_dim, n, inner);
+                    status = fft_cols_inexact_c128(aux_buf, tw, slice_out, scratch, half, inner, -1, 1.0);
+                    if (status == 0) {
+                        rfft_cols_odd_unpack_f64((hk_any_f64 *)slice_out, rtw, half, inner, scale);
+                    }
                 }
             }
+            if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (saved != NULL) PyEval_RestoreThread(saved);
     } else if (is_f32) {
         counter = HK_RFFT_INEXACT_F32;
         const float _Complex *tw_half = get_c64_pow2_twiddles(half);
@@ -1812,34 +2211,43 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
         }
         const bool need_pad = (in_dim < n);
         const size_t pad_c64 = need_pad ? half : 0;
-        float _Complex *work = alloc_work_c64(half + pad_c64, stack_buf);
-        if (work == NULL) {
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        float _Complex *scratch = work;
-        float *pad_f32 = need_pad ? (float *)(work + half) : NULL;
-
         const float *in_base = (const float *)PyArray_DATA(a);
         float _Complex *out_base = (float _Complex *)PyArray_DATA(out);
         const size_t out_slice_elems = half + 1;
 
-        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
-        for (size_t o = 0; o < outer && status == 0; o++) {
-            const float *slice_raw = in_base + o * in_dim;
-            const float _Complex *z_in;
-            if (need_pad) {
-                memcpy(pad_f32, slice_raw, in_dim * sizeof(float));
-                memset(pad_f32 + in_dim, 0, (n - in_dim) * sizeof(float));
-                z_in = (const float _Complex *)pad_f32;
-            } else {
-                z_in = (const float _Complex *)slice_raw;
+        if (batch_nt > 1) {
+            fft_batch_ctx ctx = {
+                .kind = FFT_JOB_RFFT_F32, .in_base = in_base, .out_base = out_base, .tw = tw_half, .rtw = rtw,
+                .outer = outer, .in_dim = in_dim, .n = n, .half = half,
+                .out_slice_elems = out_slice_elems, .work_elems = half + pad_c64,
+                .scale = scale, .need_copy = need_pad,
+            };
+            status = run_fft_batch_par(batch_nt, &ctx);
+        } else {
+            float _Complex *work = alloc_work_c64(half + pad_c64, stack_buf);
+            if (work == NULL) {
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
             }
-            float _Complex *z_out = out_base + o * out_slice_elems;
-            status = fft_inexact_c64(z_in, tw_half, z_out, scratch, half, -1, 1.0f);
-            if (status == 0) rfft_unpack_f32((float *)z_out, rtw, half, (float)scale);
+            float _Complex *scratch = work;
+            float *pad_f32 = need_pad ? (float *)(work + half) : NULL;
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const float *slice_raw = in_base + o * in_dim;
+                const float _Complex *z_in;
+                if (need_pad) {
+                    memcpy(pad_f32, slice_raw, in_dim * sizeof(float));
+                    memset(pad_f32 + in_dim, 0, (n - in_dim) * sizeof(float));
+                    z_in = (const float _Complex *)pad_f32;
+                } else {
+                    z_in = (const float _Complex *)slice_raw;
+                }
+                float _Complex *z_out = out_base + o * out_slice_elems;
+                status = fft_inexact_c64(z_in, tw_half, z_out, scratch, half, -1, 1.0f);
+                if (status == 0) rfft_unpack_f32((float *)z_out, rtw, half, (float)scale);
+            }
+            if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (saved != NULL) PyEval_RestoreThread(saved);
     } else if (use_smooth) {
         counter = HK_RFFT_SMOOTH_INEXACT_F64;
         bool own_tw = false, own_rtw = false;
@@ -1853,36 +2261,45 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
         }
         const bool need_pad = (in_dim < n);
         const size_t pad_c128 = need_pad ? half : 0;
-        double _Complex *work = alloc_work_c128(half + pad_c128, stack_buf);
-        if (work == NULL) {
-            if (own_tw) free((void *)tw_half);
-            if (own_rtw) free((void *)rtw);
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        double _Complex *scratch = work;
-        double *pad_f64 = need_pad ? (double *)(work + half) : NULL;
-
         const double *in_base = (const double *)PyArray_DATA(a);
         double _Complex *out_base = (double _Complex *)PyArray_DATA(out);
         const size_t out_slice_elems = half + 1;
 
-        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
-        for (size_t o = 0; o < outer && status == 0; o++) {
-            const double *slice_raw = in_base + o * in_dim;
-            const double _Complex *z_in;
-            if (need_pad) {
-                memcpy(pad_f64, slice_raw, in_dim * sizeof(double));
-                memset(pad_f64 + in_dim, 0, (n - in_dim) * sizeof(double));
-                z_in = (const double _Complex *)pad_f64;
-            } else {
-                z_in = (const double _Complex *)slice_raw;
+        if (batch_nt > 1) {
+            fft_batch_ctx ctx = {
+                .kind = FFT_JOB_RFFT_SMOOTH, .in_base = in_base, .out_base = out_base, .tw = tw_half, .rtw = rtw,
+                .outer = outer, .in_dim = in_dim, .n = n, .half = half,
+                .out_slice_elems = out_slice_elems, .work_elems = half + pad_c128,
+                .scale = scale, .need_copy = need_pad,
+            };
+            status = run_fft_batch_par(batch_nt, &ctx);
+        } else {
+            double _Complex *work = alloc_work_c128(half + pad_c128, stack_buf);
+            if (work == NULL) {
+                if (own_tw) free((void *)tw_half);
+                if (own_rtw) free((void *)rtw);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
             }
-            double _Complex *z_out = out_base + o * out_slice_elems;
-            status = fft_smooth_inexact_c128(z_in, tw_half, z_out, scratch, half, -1, 1.0);
-            if (status == 0) rfft_unpack_f64((double *)z_out, rtw, half, scale);
+            double _Complex *scratch = work;
+            double *pad_f64 = need_pad ? (double *)(work + half) : NULL;
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const double *slice_raw = in_base + o * in_dim;
+                const double _Complex *z_in;
+                if (need_pad) {
+                    memcpy(pad_f64, slice_raw, in_dim * sizeof(double));
+                    memset(pad_f64 + in_dim, 0, (n - in_dim) * sizeof(double));
+                    z_in = (const double _Complex *)pad_f64;
+                } else {
+                    z_in = (const double _Complex *)slice_raw;
+                }
+                double _Complex *z_out = out_base + o * out_slice_elems;
+                status = fft_smooth_inexact_c128(z_in, tw_half, z_out, scratch, half, -1, 1.0);
+                if (status == 0) rfft_unpack_f64((double *)z_out, rtw, half, scale);
+            }
+            if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (saved != NULL) PyEval_RestoreThread(saved);
         if (own_tw) free((void *)tw_half);
         if (own_rtw) free((void *)rtw);
     } else {
@@ -1895,34 +2312,43 @@ static PyObject *try_rfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kwn
         }
         const bool need_pad = (in_dim < n);
         const size_t pad_c128 = need_pad ? half : 0;
-        double _Complex *work = alloc_work_c128(half + pad_c128, stack_buf);
-        if (work == NULL) {
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        double _Complex *scratch = work;
-        double *pad_f64 = need_pad ? (double *)(work + half) : NULL;
-
         const double *in_base = (const double *)PyArray_DATA(a);
         double _Complex *out_base = (double _Complex *)PyArray_DATA(out);
         const size_t out_slice_elems = half + 1;
 
-        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
-        for (size_t o = 0; o < outer && status == 0; o++) {
-            const double *slice_raw = in_base + o * in_dim;
-            const double _Complex *z_in;
-            if (need_pad) {
-                memcpy(pad_f64, slice_raw, in_dim * sizeof(double));
-                memset(pad_f64 + in_dim, 0, (n - in_dim) * sizeof(double));
-                z_in = (const double _Complex *)pad_f64;
-            } else {
-                z_in = (const double _Complex *)slice_raw;
+        if (batch_nt > 1) {
+            fft_batch_ctx ctx = {
+                .kind = FFT_JOB_RFFT_F64, .in_base = in_base, .out_base = out_base, .tw = tw_half, .rtw = rtw,
+                .outer = outer, .in_dim = in_dim, .n = n, .half = half,
+                .out_slice_elems = out_slice_elems, .work_elems = half + pad_c128,
+                .scale = scale, .need_copy = need_pad,
+            };
+            status = run_fft_batch_par(batch_nt, &ctx);
+        } else {
+            double _Complex *work = alloc_work_c128(half + pad_c128, stack_buf);
+            if (work == NULL) {
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
             }
-            double _Complex *z_out = out_base + o * out_slice_elems;
-            status = fft_inexact_c128(z_in, tw_half, z_out, scratch, half, -1, 1.0);
-            if (status == 0) rfft_unpack_f64((double *)z_out, rtw, half, scale);
+            double _Complex *scratch = work;
+            double *pad_f64 = need_pad ? (double *)(work + half) : NULL;
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const double *slice_raw = in_base + o * in_dim;
+                const double _Complex *z_in;
+                if (need_pad) {
+                    memcpy(pad_f64, slice_raw, in_dim * sizeof(double));
+                    memset(pad_f64 + in_dim, 0, (n - in_dim) * sizeof(double));
+                    z_in = (const double _Complex *)pad_f64;
+                } else {
+                    z_in = (const double _Complex *)slice_raw;
+                }
+                double _Complex *z_out = out_base + o * out_slice_elems;
+                status = fft_inexact_c128(z_in, tw_half, z_out, scratch, half, -1, 1.0);
+                if (status == 0) rfft_unpack_f64((double *)z_out, rtw, half, scale);
+            }
+            if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (saved != NULL) PyEval_RestoreThread(saved);
     }
 
     if (status != 0) {
@@ -2004,6 +2430,7 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
 
     double _Complex stack_buf[HK_FFT_STACK_SCRATCH_N];
 
+    const int batch_nt = outer >= 2 ? hk_choose_threads(total_elems, outer, HK_PAR_MIN_FFT, HK_PAR_CHUNK_FFT) : 1;
     if (use_cols) {
         counter = HK_IRFFT_COLS_INEXACT_C128;
         const bool even_cols = (inner & 1u) == 0;
@@ -2029,47 +2456,57 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
                 HK_DECLINE(NULL);
             }
         }
-        double _Complex *work = alloc_work_c128(work_elems, stack_buf);
-        if (work == NULL) {
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        double _Complex *scratch = work;
-        double _Complex *pack_buf = work + kern_scratch_elems;
-        double _Complex *tmp_buf = even_cols ? NULL : (pack_buf + pack_elems);
-
         const double _Complex *in_base = (const double _Complex *)PyArray_DATA(a);
         const size_t in_slice_elems = in_bins * inner;
         double *out_base = (double *)PyArray_DATA(out);
         const size_t out_slice_d = n * inner;
 
-        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
-        for (size_t o = 0; o < outer && status == 0; o++) {
-            const double _Complex *slice_in = in_base + o * in_slice_elems;
-            double *slice_out = out_base + o * out_slice_d;
-            if (even_cols) {
-                if (!irfft_cols_pair_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
-                                             in_bins, n, k_cols)) {
-                    status = HK_KERNEL_DECLINED;
-                    break;
-                }
-                status = fft_cols_inexact_c128(pack_buf, tw, (double _Complex *)slice_out,
-                                               scratch, n, k_cols, 1, scale);
-            } else {
-                if (!irfft_cols_odd_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
-                                             rtw, in_bins, half, inner)) {
-                    status = HK_KERNEL_DECLINED;
-                    break;
-                }
-                status = fft_cols_inexact_c128(pack_buf, tw, tmp_buf, scratch,
-                                               half, inner, 1, scale * 2.0);
-                if (status == 0) {
-                    irfft_cols_odd_unpack_f64((const double *)tmp_buf, (hk_any_f64 *)slice_out,
-                                              half, inner);
+        if (batch_nt > 1) {
+            fft_batch_ctx ctx = {
+                .kind = FFT_JOB_IRFFT_COLS, .in_base = in_base, .out_base = out_base, .tw = tw, .rtw = rtw,
+                .outer = outer, .inner = inner, .in_bins = in_bins, .n = n, .half = half,
+                .k_n = k_n, .k_cols = k_cols, .kern_scratch_elems = kern_scratch_elems,
+                .extra_elems = pack_elems, .work_elems = work_elems,
+                .scale = scale, .even_cols = even_cols,
+            };
+            status = run_fft_batch_par(batch_nt, &ctx);
+        } else {
+            double _Complex *work = alloc_work_c128(work_elems, stack_buf);
+            if (work == NULL) {
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
+            }
+            double _Complex *scratch = work;
+            double _Complex *pack_buf = work + kern_scratch_elems;
+            double _Complex *tmp_buf = even_cols ? NULL : (pack_buf + pack_elems);
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const double _Complex *slice_in = in_base + o * in_slice_elems;
+                double *slice_out = out_base + o * out_slice_d;
+                if (even_cols) {
+                    if (!irfft_cols_pair_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
+                                                 in_bins, n, k_cols)) {
+                        status = HK_KERNEL_DECLINED;
+                        break;
+                    }
+                    status = fft_cols_inexact_c128(pack_buf, tw, (double _Complex *)slice_out,
+                                                   scratch, n, k_cols, 1, scale);
+                } else {
+                    if (!irfft_cols_odd_pack_f64((const hk_any_f64 *)slice_in, (double *)pack_buf,
+                                                 rtw, in_bins, half, inner)) {
+                        status = HK_KERNEL_DECLINED;
+                        break;
+                    }
+                    status = fft_cols_inexact_c128(pack_buf, tw, tmp_buf, scratch,
+                                                   half, inner, 1, scale * 2.0);
+                    if (status == 0) {
+                        irfft_cols_odd_unpack_f64((const double *)tmp_buf, (hk_any_f64 *)slice_out,
+                                                  half, inner);
+                    }
                 }
             }
+            if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (saved != NULL) PyEval_RestoreThread(saved);
     } else if (is_c64) {
         counter = HK_IRFFT_INEXACT_C64;
         const float _Complex *tw_half = get_c64_pow2_twiddles(half);
@@ -2078,37 +2515,45 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
             Py_DECREF(out);
             HK_DECLINE(NULL);
         }
-        float _Complex *work = alloc_work_c64(n + pad_elems, stack_buf);
-        if (work == NULL) {
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        float _Complex *pack_buf = work;
-        float _Complex *scratch = work + half;
-        float _Complex *pad_buf = need_pad ? (work + n) : NULL;
-
         const float _Complex *in_base = (const float _Complex *)PyArray_DATA(a);
         float *out_base = (float *)PyArray_DATA(out);
 
-        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
-        for (size_t o = 0; o < outer && status == 0; o++) {
-            const float _Complex *slice_in = in_base + o * in_bins;
-            const float *pack_src;
-            if (need_pad) {
-                memcpy(pad_buf, slice_in, in_bins * sizeof(float _Complex));
-                memset(pad_buf + in_bins, 0, (half + 1 - in_bins) * sizeof(float _Complex));
-                pack_src = (const float *)pad_buf;
-            } else {
-                pack_src = (const float *)slice_in;
+        if (batch_nt > 1) {
+            fft_batch_ctx ctx = {
+                .kind = FFT_JOB_IRFFT_F32, .in_base = in_base, .out_base = out_base, .tw = tw_half, .rtw = rtw,
+                .outer = outer, .in_bins = in_bins, .n = n, .half = half,
+                .work_elems = n + pad_elems, .scale = scale, .need_copy = need_pad,
+            };
+            status = run_fft_batch_par(batch_nt, &ctx);
+        } else {
+            float _Complex *work = alloc_work_c64(n + pad_elems, stack_buf);
+            if (work == NULL) {
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
             }
-            if (!irfft_pack_f32(pack_src, (float *)pack_buf, rtw, half)) {
-                status = HK_KERNEL_DECLINED;
-                break;
+            float _Complex *pack_buf = work;
+            float _Complex *scratch = work + half;
+            float _Complex *pad_buf = need_pad ? (work + n) : NULL;
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const float _Complex *slice_in = in_base + o * in_bins;
+                const float *pack_src;
+                if (need_pad) {
+                    memcpy(pad_buf, slice_in, in_bins * sizeof(float _Complex));
+                    memset(pad_buf + in_bins, 0, (half + 1 - in_bins) * sizeof(float _Complex));
+                    pack_src = (const float *)pad_buf;
+                } else {
+                    pack_src = (const float *)slice_in;
+                }
+                if (!irfft_pack_f32(pack_src, (float *)pack_buf, rtw, half)) {
+                    status = HK_KERNEL_DECLINED;
+                    break;
+                }
+                status = fft_inexact_c64(pack_buf, tw_half, (float _Complex *)(out_base + o * n),
+                                         scratch, half, 1, (float)(scale * 2.0));
             }
-            status = fft_inexact_c64(pack_buf, tw_half, (float _Complex *)(out_base + o * n),
-                                     scratch, half, 1, (float)(scale * 2.0));
+            if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (saved != NULL) PyEval_RestoreThread(saved);
     } else if (use_smooth) {
         counter = HK_IRFFT_SMOOTH_INEXACT_C128;
         bool own_tw = false, own_rtw = false;
@@ -2120,40 +2565,48 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
             Py_DECREF(out);
             HK_DECLINE(NULL);
         }
-        double _Complex *work = alloc_work_c128(n + pad_elems, stack_buf);
-        if (work == NULL) {
-            if (own_tw) free((void *)tw_half);
-            if (own_rtw) free((void *)rtw);
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        double _Complex *pack_buf = work;
-        double _Complex *scratch = work + half;
-        double _Complex *pad_buf = need_pad ? (work + n) : NULL;
-
         const double _Complex *in_base = (const double _Complex *)PyArray_DATA(a);
         double *out_base = (double *)PyArray_DATA(out);
 
-        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
-        for (size_t o = 0; o < outer && status == 0; o++) {
-            const double _Complex *slice_in = in_base + o * in_bins;
-            const double *pack_src;
-            if (need_pad) {
-                memcpy(pad_buf, slice_in, in_bins * sizeof(double _Complex));
-                memset(pad_buf + in_bins, 0, (half + 1 - in_bins) * sizeof(double _Complex));
-                pack_src = (const double *)pad_buf;
-            } else {
-                pack_src = (const double *)slice_in;
+        if (batch_nt > 1) {
+            fft_batch_ctx ctx = {
+                .kind = FFT_JOB_IRFFT_SMOOTH, .in_base = in_base, .out_base = out_base, .tw = tw_half, .rtw = rtw,
+                .outer = outer, .in_bins = in_bins, .n = n, .half = half,
+                .work_elems = n + pad_elems, .scale = scale, .need_copy = need_pad,
+            };
+            status = run_fft_batch_par(batch_nt, &ctx);
+        } else {
+            double _Complex *work = alloc_work_c128(n + pad_elems, stack_buf);
+            if (work == NULL) {
+                if (own_tw) free((void *)tw_half);
+                if (own_rtw) free((void *)rtw);
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
             }
-            if (!irfft_pack_f64(pack_src, (double *)pack_buf, rtw, half)) {
-                status = HK_KERNEL_DECLINED;
-                break;
+            double _Complex *pack_buf = work;
+            double _Complex *scratch = work + half;
+            double _Complex *pad_buf = need_pad ? (work + n) : NULL;
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const double _Complex *slice_in = in_base + o * in_bins;
+                const double *pack_src;
+                if (need_pad) {
+                    memcpy(pad_buf, slice_in, in_bins * sizeof(double _Complex));
+                    memset(pad_buf + in_bins, 0, (half + 1 - in_bins) * sizeof(double _Complex));
+                    pack_src = (const double *)pad_buf;
+                } else {
+                    pack_src = (const double *)slice_in;
+                }
+                if (!irfft_pack_f64(pack_src, (double *)pack_buf, rtw, half)) {
+                    status = HK_KERNEL_DECLINED;
+                    break;
+                }
+                status = fft_smooth_inexact_c128(pack_buf, tw_half,
+                                                 (double _Complex *)(out_base + o * n),
+                                                 scratch, half, 1, scale * 2.0);
             }
-            status = fft_smooth_inexact_c128(pack_buf, tw_half,
-                                             (double _Complex *)(out_base + o * n),
-                                             scratch, half, 1, scale * 2.0);
+            if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (saved != NULL) PyEval_RestoreThread(saved);
         if (own_tw) free((void *)tw_half);
         if (own_rtw) free((void *)rtw);
     } else {
@@ -2164,38 +2617,46 @@ static PyObject *try_irfft(PyObject *const *args, Py_ssize_t nargs, PyObject *kw
             Py_DECREF(out);
             HK_DECLINE(NULL);
         }
-        double _Complex *work = alloc_work_c128(n + pad_elems, stack_buf);
-        if (work == NULL) {
-            Py_DECREF(out);
-            HK_DECLINE(NULL);
-        }
-        double _Complex *pack_buf = work;
-        double _Complex *scratch = work + half;
-        double _Complex *pad_buf = need_pad ? (work + n) : NULL;
-
         const double _Complex *in_base = (const double _Complex *)PyArray_DATA(a);
         double *out_base = (double *)PyArray_DATA(out);
 
-        PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
-        for (size_t o = 0; o < outer && status == 0; o++) {
-            const double _Complex *slice_in = in_base + o * in_bins;
-            const double *pack_src;
-            if (need_pad) {
-                memcpy(pad_buf, slice_in, in_bins * sizeof(double _Complex));
-                memset(pad_buf + in_bins, 0, (half + 1 - in_bins) * sizeof(double _Complex));
-                pack_src = (const double *)pad_buf;
-            } else {
-                pack_src = (const double *)slice_in;
+        if (batch_nt > 1) {
+            fft_batch_ctx ctx = {
+                .kind = FFT_JOB_IRFFT_F64, .in_base = in_base, .out_base = out_base, .tw = tw_half, .rtw = rtw,
+                .outer = outer, .in_bins = in_bins, .n = n, .half = half,
+                .work_elems = n + pad_elems, .scale = scale, .need_copy = need_pad,
+            };
+            status = run_fft_batch_par(batch_nt, &ctx);
+        } else {
+            double _Complex *work = alloc_work_c128(n + pad_elems, stack_buf);
+            if (work == NULL) {
+                Py_DECREF(out);
+                HK_DECLINE(NULL);
             }
-            if (!irfft_pack_f64(pack_src, (double *)pack_buf, rtw, half)) {
-                status = HK_KERNEL_DECLINED;
-                break;
+            double _Complex *pack_buf = work;
+            double _Complex *scratch = work + half;
+            double _Complex *pad_buf = need_pad ? (work + n) : NULL;
+            PyThreadState *saved = release_gil ? PyEval_SaveThread() : NULL;
+            for (size_t o = 0; o < outer && status == 0; o++) {
+                const double _Complex *slice_in = in_base + o * in_bins;
+                const double *pack_src;
+                if (need_pad) {
+                    memcpy(pad_buf, slice_in, in_bins * sizeof(double _Complex));
+                    memset(pad_buf + in_bins, 0, (half + 1 - in_bins) * sizeof(double _Complex));
+                    pack_src = (const double *)pad_buf;
+                } else {
+                    pack_src = (const double *)slice_in;
+                }
+                if (!irfft_pack_f64(pack_src, (double *)pack_buf, rtw, half)) {
+                    status = HK_KERNEL_DECLINED;
+                    break;
+                }
+                status = fft_inexact_c128(pack_buf, tw_half,
+                                          (double _Complex *)(out_base + o * n),
+                                          scratch, half, 1, scale * 2.0);
             }
-            status = fft_inexact_c128(pack_buf, tw_half,
-                                      (double _Complex *)(out_base + o * n),
-                                      scratch, half, 1, scale * 2.0);
+            if (saved != NULL) PyEval_RestoreThread(saved);
         }
-        if (saved != NULL) PyEval_RestoreThread(saved);
     }
 
     if (status != 0) {

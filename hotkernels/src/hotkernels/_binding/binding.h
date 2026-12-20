@@ -39,6 +39,7 @@
 #endif
 
 #include "kernels.h"
+#include "hk_pool.h"
 
 // ---------------------------------------------------------------- counters
 
@@ -741,6 +742,105 @@ static inline bool hk_as_int64(PyObject *obj, int64_t *out) {
     PyThreadState *hk_saved_thread = (n) >= HK_NOGIL_MIN_N ? PyEval_SaveThread() : NULL;
 #define HK_END_NOGIL \
     if (hk_saved_thread) PyEval_RestoreThread(hk_saved_thread);
+
+// -------------------------------------------------- shared worker thread pool
+
+// Exported by `hotkernels._pool._C_API`; NULL if unavailable (falls back to 1 thread).
+extern const hk_pool_api *hk_pool;
+// Configured worker thread count (1 = single-threaded default).
+extern _Atomic int hk_threads;
+// Optional test override for per-family parallel minimum element count (0 = family default).
+extern _Atomic npy_intp hk_parallel_threshold_override;
+
+// Per-family parallel dispatch thresholds and minimum chunk sizes.
+#define HK_PAR_MIN_MATH_F64 16384u
+#define HK_PAR_CHUNK_MATH_F64 4096u
+#define HK_PAR_MIN_MATH_F32 32768u
+#define HK_PAR_CHUNK_MATH_F32 8192u
+#define HK_PAR_MIN_REDUCE 65536u
+#define HK_PAR_CHUNK_REDUCE 16384u
+#define HK_PAR_MIN_REDUCE_1D 262144u
+#define HK_PAR_MIN_SORT 262144u
+#define HK_PAR_CHUNK_SORT 8192u
+#define HK_PAR_SORT_MAX_THREADS 16
+#define HK_PAR_MIN_FFT 32768u
+#define HK_PAR_CHUNK_FFT 8192u
+#define HK_PAR_MIN_SEARCH 32768u
+#define HK_PAR_CHUNK_SEARCH 8192u
+#define HK_PAR_MIN_INTERP 32768u
+#define HK_PAR_CHUNK_INTERP 8192u
+
+// Return the configured thread count (relaxed load; 1 on default single-threaded runs).
+static inline int hk_threads_configured(void) {
+    return atomic_load_explicit(&hk_threads, memory_order_relaxed);
+}
+
+// Choose how many threads (1..cfg) should run a call of `total` work items split
+// across `units` independent chunks, using `default_min` and `min_chunk` unless
+// `hk_parallel_threshold_override > 0`.
+static inline int hk_choose_threads(size_t total, size_t units, size_t default_min, size_t min_chunk) {
+    const int cfg = atomic_load_explicit(&hk_threads, memory_order_relaxed);
+    if (__builtin_expect(cfg <= 1, 1)) return 1;
+    if (units < 2 || hk_pool == NULL) return 1;
+    const npy_intp ov = atomic_load_explicit(&hk_parallel_threshold_override, memory_order_relaxed);
+    const size_t min_el = ov > 0 ? (size_t)ov : default_min;
+    if (total < min_el) return 1;
+    size_t chunk = min_chunk;
+    if (ov > 0) {
+        const size_t cap = (size_t)ov / 4u;
+        const size_t ov_chunk = cap > 0 ? cap : 1u;
+        if (ov_chunk < chunk) chunk = ov_chunk;
+    }
+    if (chunk == 0) chunk = 1u;
+    size_t n = (size_t)cfg;
+    if (n > units) n = units;
+    const size_t by_size = total / chunk;
+    if (by_size < n) n = by_size;
+    return n < 2u ? 1 : (int)n;
+}
+
+// Partition `[0, total)` across `n_threads` workers aligned to `align` elements
+// to avoid false sharing across cache lines.
+static inline void hk_split_range(size_t total, size_t align, int tid, int n_threads,
+                                  size_t *start, size_t *end) {
+    if (align <= 1u || total < align * (size_t)n_threads) {
+        *start = (total * (size_t)tid) / (size_t)n_threads;
+        *end = (total * (size_t)(tid + 1)) / (size_t)n_threads;
+        return;
+    }
+    const size_t blocks = (total + align - 1u) / align;
+    const size_t b0 = (blocks * (size_t)tid) / (size_t)n_threads;
+    const size_t b1 = (blocks * (size_t)(tid + 1)) / (size_t)n_threads;
+    size_t s = b0 * align;
+    size_t e = b1 * align;
+    if (s > total) s = total;
+    if (e > total) e = total;
+    *start = s;
+    *end = e;
+}
+
+// Dispatch across the shared pool when the caller has ALREADY released the GIL.
+static inline int hk_pool_dispatch_nogil(int n_threads, hk_pool_job_fn fn, void *ctx, unsigned int *out_hw) {
+    if (hk_pool == NULL || n_threads <= 1) {
+        hk_hw_flags_clear();
+        fn(0, 1, ctx);
+        const unsigned int hw = hk_hw_flags_read();
+        if (hw != 0) hk_hw_flags_clear();
+        if (out_hw != NULL) *out_hw = hw;
+        return 0;
+    }
+    return hk_pool->dispatch_nogil(n_threads, fn, ctx, out_hw);
+}
+
+// Dispatch across the shared pool, releasing the GIL only if currently held.
+// Safe for both ufunc inner loops (where NumPy usually released the GIL) and
+// small-threshold tests (where NumPy may still hold it).
+static inline int hk_pool_dispatch_auto(int n_threads, hk_pool_job_fn fn, void *ctx, unsigned int *out_hw) {
+    PyThreadState *saved = PyGILState_Check() ? PyEval_SaveThread() : NULL;
+    const int rc = hk_pool_dispatch_nogil(n_threads, fn, ctx, out_hw);
+    if (saved != NULL) PyEval_RestoreThread(saved);
+    return rc;
+}
 
 // ----------------------------------------------- operations shared by hooks
 

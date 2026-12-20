@@ -252,6 +252,50 @@ static const bn_kernels NANMIN_KERNELS = {nanmin_cols_f64, HK_NANMIN_COLS_F64, n
 static const bn_kernels NANMAX_KERNELS = {nanmax_cols_f64, HK_NANMAX_COLS_F64, nanmax_rows_f64,
                                           HK_NANMAX_ROWS_F64, nanmax_all_f64, HK_NANMAX_ALL_F64};
 
+typedef struct {
+    const double *data;
+    double *out;
+    size_t rows;
+    size_t cols;
+    size_t step;
+    size_t align;
+    bool is_cols;
+    bool is_std;
+    matrix_kernel kernel;
+    int64_t ddof;
+} bn_par_ctx;
+
+static void bn_par_job(int tid, int n_threads, void *opaque) {
+    const bn_par_ctx *p = (const bn_par_ctx *)opaque;
+    if (p->is_cols) {
+        size_t j0, j1;
+        hk_split_range(p->cols, p->align, tid, n_threads, &j0, &j1);
+        if (j0 >= j1) return;
+        const size_t w = j1 - j0;
+        const size_t n_t = (p->rows - 1u) * p->step + w;
+        if (p->is_std)
+            nanstd_cols_f64(p->data + j0, p->out + j0, n_t, w, p->step, p->ddof);
+        else
+            p->kernel(p->data + j0, p->out + j0, n_t, w, p->step);
+    } else {
+        size_t r0, r1;
+        hk_split_range(p->rows, p->align, tid, n_threads, &r0, &r1);
+        if (r0 >= r1) return;
+        const size_t h = r1 - r0;
+        const size_t n_t = (h - 1u) * p->step + p->cols;
+        if (p->is_std)
+            nanstd_rows_f64(p->data + r0 * p->step, p->out + r0, n_t, p->cols, p->step, p->ddof);
+        else
+            p->kernel(p->data + r0 * p->step, p->out + r0, n_t, p->cols, p->step);
+    }
+}
+
+static size_t bn_choose_align(size_t units, size_t n_threads, size_t preferred) {
+    if (units >= preferred * n_threads) return preferred;
+    if (units >= 8u * n_threads) return 8u;
+    return 1u;
+}
+
 // The result of `nanmean`, `nanmin` or `nanmax` from one of its kernels, or
 // NULL with no exception set when the call is bottleneck's.
 static HK_NOINLINE PyObject *try_reduce(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames,
@@ -274,9 +318,28 @@ static HK_NOINLINE PyObject *try_reduce(PyObject *const *args, Py_ssize_t nargs,
     PyArrayObject *result = new_result(cols ? c.cols : c.rows);
     if (result == NULL) HK_DECLINE(NULL);
     double *out = (double *)PyArray_DATA(result);
-    HK_BEGIN_NOGIL(c.rows * c.cols)
-    (cols ? k->cols : k->rows)(c.data, out, c.n, c.cols, c.step);
-    HK_END_NOGIL
+    const size_t total = c.rows * c.cols;
+    const size_t units = cols ? c.cols : c.rows;
+    const int nt = hk_choose_threads(total, units, HK_PAR_MIN_REDUCE, HK_PAR_CHUNK_REDUCE);
+    if (nt <= 1) {
+        HK_BEGIN_NOGIL(total)
+        (cols ? k->cols : k->rows)(c.data, out, c.n, c.cols, c.step);
+        HK_END_NOGIL
+    } else {
+        bn_par_ctx ctx = {
+            .data = c.data,
+            .out = out,
+            .rows = c.rows,
+            .cols = c.cols,
+            .step = c.step,
+            .align = bn_choose_align(units, (size_t)nt, cols ? 32u : 8u),
+            .is_cols = cols,
+            .is_std = false,
+            .kernel = cols ? k->cols : k->rows,
+            .ddof = 0,
+        };
+        hk_pool_dispatch_auto(nt, bn_par_job, &ctx, NULL);
+    }
     hk_take(cols ? k->cols_counter : k->rows_counter);
     return (PyObject *)result;
 }
@@ -309,13 +372,32 @@ static HK_NOINLINE PyObject *try_nanstd(PyObject *const *args, Py_ssize_t nargs,
     PyArrayObject *result = new_result(cols ? c.cols : c.rows);
     if (result == NULL) HK_DECLINE(NULL);
     double *out = (double *)PyArray_DATA(result);
-    HK_BEGIN_NOGIL(c.rows * c.cols)
-    if (cols) {
-        nanstd_cols_f64(c.data, out, c.n, c.cols, c.step, (int64_t)ddof);
+    const size_t total = c.rows * c.cols;
+    const size_t units = cols ? c.cols : c.rows;
+    const int nt = hk_choose_threads(total, units, HK_PAR_MIN_REDUCE, HK_PAR_CHUNK_REDUCE);
+    if (nt <= 1) {
+        HK_BEGIN_NOGIL(total)
+        if (cols) {
+            nanstd_cols_f64(c.data, out, c.n, c.cols, c.step, (int64_t)ddof);
+        } else {
+            nanstd_rows_f64(c.data, out, c.n, c.cols, c.step, (int64_t)ddof);
+        }
+        HK_END_NOGIL
     } else {
-        nanstd_rows_f64(c.data, out, c.n, c.cols, c.step, (int64_t)ddof);
+        bn_par_ctx ctx = {
+            .data = c.data,
+            .out = out,
+            .rows = c.rows,
+            .cols = c.cols,
+            .step = c.step,
+            .align = bn_choose_align(units, (size_t)nt, cols ? 32u : 8u),
+            .is_cols = cols,
+            .is_std = true,
+            .kernel = NULL,
+            .ddof = (int64_t)ddof,
+        };
+        hk_pool_dispatch_auto(nt, bn_par_job, &ctx, NULL);
     }
-    HK_END_NOGIL
     hk_take(cols ? HK_NANSTD_COLS_F64 : HK_NANSTD_ROWS_F64);
     return (PyObject *)result;
 }

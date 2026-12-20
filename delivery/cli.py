@@ -93,6 +93,7 @@ def check(
     memory_only: bool = typer.Option(False, help="Skip plain-NumPy comparison and result hashing; exercise "
                                                  "hotkernels for memory safety and dispatch counts only."),
     shard: Optional[str] = typer.Option(None, help="Run one or more 1-based slices of the cases, e.g. `1/3` or `1-2/5`."),
+    threads: Optional[int] = typer.Option(None, min=0, help="Worker threads passed to hotkernels.install(threads=...)."),
 ) -> None:
     """Run every hooked NumPy call with and without hotkernels and compare them.
 
@@ -106,7 +107,10 @@ def check(
             that runs cases.
         memory_only: Whether to skip the plain-NumPy pass and result hashing.
         shard: Optional 1-based `INDICES/TOTAL` slice (e.g. `1/3`, `1-2/5`) for splitting across runners.
+        threads: Optional worker thread count (`0` = auto) propagated via `HOTKERNELS_THREADS`.
     """
+    if threads is not None:
+        os.environ["HOTKERNELS_THREADS"] = str(threads)
     parsed_shard = None
     if shard is not None:
         try:
@@ -638,6 +642,7 @@ def numpy_tests(
     jobs: int = typer.Option(1, min=1,
                              help="pytest-xdist workers per suite run (two runs execute concurrently)."),
     replay: bool = typer.Option(False, help="Also enable PEP 523 replay (hotkernels.install(replay=True))."),
+    threads: Optional[int] = typer.Option(None, min=0, help="Worker threads passed to hotkernels.install(threads=...)."),
 ) -> None:
     """Run NumPy's own tests with and without hotkernels and compare every outcome.
 
@@ -648,8 +653,9 @@ def numpy_tests(
         select: A pytest `-k` expression restricting the run.
         jobs: Number of pytest-xdist workers for each of the two concurrent runs.
         replay: Whether to enable PEP 523 replay during the hotkernels run.
+        threads: Optional worker thread count (`0` = auto) for the hotkernels run.
     """
-    comparison = numpy_suite.compare(select, workers=jobs, replay=replay)
+    comparison = numpy_suite.compare(select, workers=jobs, replay=replay, threads=threads)
     log.info("%s", render("numpy_tests.txt.j2", comparison=comparison,
                           limit=numpy_suite.RERUN_LIMIT).rstrip("\n"))
     raise typer.Exit(EXIT_OK if not comparison.differences else EXIT_FAILED)

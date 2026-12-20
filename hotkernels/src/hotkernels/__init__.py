@@ -36,6 +36,7 @@ import numpy as np
 
 from . import replay
 from . import report as _report
+from ._threads import DEFAULT_THREADS, resolve_threads as _resolve_threads
 from .environment import BINDING_MODULE, unsupported_reason
 from .hooks import BOTTLENECK_HOOKS, BOTTLENECK_MODULE, HOOKS, Hook, Probe, describe
 from .lazy import (
@@ -53,6 +54,7 @@ from .usage import Profile, Usage
 
 __all__ = [
     "install", "uninstall", "enabled", "report", "profile", "replay",
+    "set_threads", "get_threads",
     "get_lazy", "fuse", "gather", "LazyArray", "NotGathered",
     "record_graphs", "lazy_report", "explain",
     "Report", "Profile", "Usage", "__version__",
@@ -82,6 +84,10 @@ class _State:
     replay: bool = False
     # Whether install() itself enabled replay (so uninstall() disables it).
     replay_owned: bool = False
+    # Previous `_fused` thread count to restore when replay-owned threads are released.
+    replay_prev_fused_threads: int | None = None
+    # Active worker thread count configured on `_binding`.
+    threads: int = DEFAULT_THREADS
     # Why replay could not be enabled when requested; None otherwise.
     replay_unsupported: str | None = None
     # Why install() did nothing, when it did nothing.
@@ -443,12 +449,69 @@ def _remove_all(binding) -> list[str]:
     return problems
 
 
-def install(inexact: bool = False, bottleneck: bool = True, replay: bool = False) -> None:
+def _set_fused_threads(threads: int) -> None:
+    """Update `_fused`'s configured thread count if the extension is loaded."""
+    fused = sys.modules.get("hotkernels._fused")
+    if fused is not None and hasattr(fused, "set_threads"):
+        fused.set_threads(threads)
+
+
+def _get_fused_threads() -> int | None:
+    """Return `_fused`'s configured thread count if the extension is loaded."""
+    fused = sys.modules.get("hotkernels._fused")
+    if fused is not None and hasattr(fused, "get_threads"):
+        return int(fused.get_threads())
+    return None
+
+
+def set_threads(threads: int) -> int:
+    """Configure the worker thread count for multi-core eager execution.
+
+    Args:
+        threads: Positive thread count, or `0` to pick automatically while
+            respecting `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, and
+            `MKL_NUM_THREADS`.
+
+    Returns:
+        The active thread count reported by `_binding`, or `1` when the
+        extension is not installed or unavailable.
+    """
+    resolved = _resolve_threads(threads)
+    with _lock:
+        if unsupported_reason():
+            return DEFAULT_THREADS
+        binding = _load_binding()
+        active = int(binding.set_threads(resolved))
+        if _state.installed:
+            _state.threads = active
+            if _state.replay_owned:
+                _set_fused_threads(active)
+        return active
+
+
+def get_threads() -> int:
+    """Return the active worker thread count for multi-core eager execution.
+
+    Returns:
+        The thread count configured in `_binding`, or `1` when the extension
+        is unavailable.
+    """
+    with _lock:
+        if unsupported_reason():
+            return DEFAULT_THREADS
+        binding = _load_binding()
+        return int(binding.get_threads())
+
+
+def install(inexact: bool = False, bottleneck: bool = True, replay: bool = False,
+            threads: int | None = None) -> None:
     """Make NumPy use the kernels, for the whole process.
 
     Does nothing on a platform, Python build or NumPy that is not supported,
     and never raises because of one; `report()` then says why. Calling it
-    again with the same arguments does nothing.
+    again with the same arguments does nothing. Changing only `threads`
+    updates the active worker count without re-applying hooks or resetting
+    counters.
 
     Args:
         inexact: Also install the kernels whose results are not bit-identical
@@ -478,12 +541,23 @@ def install(inexact: bool = False, bottleneck: bool = True, replay: bool = False
             unmodified NumPy code on CPython 3.12, 3.13 and 3.14 GIL builds.
             On unsupported builds this is a clean no-op and `report()` records
             why replay is inactive.
+        threads: Worker thread count for compute-bound eager execution (`1` =
+            single-threaded, `0` = auto bounded by `AUTO_MAX_THREADS` and
+            BLAS/OpenMP env vars). None consults `HOTKERNELS_THREADS` and
+            otherwise defaults to `1`.
     """
     global _state
+    resolved_threads = _resolve_threads(threads)
     replay_mod = globals()["replay"]
     with _lock:
         if (_state.installed and _state.inexact == inexact and _state.bottleneck == bottleneck
                 and _state.replay == replay):
+            if _state.threads != resolved_threads:
+                binding = _load_binding()
+                active = int(binding.set_threads(resolved_threads))
+                _state.threads = active
+                if _state.replay_owned:
+                    _set_fused_threads(active)
             return
         reason = unsupported_reason()
         if reason:
@@ -495,26 +569,35 @@ def install(inexact: bool = False, bottleneck: bool = True, replay: bool = False
         _remove_all(binding)
         _drop_finder()
         binding.set_inexact(inexact)
+        active_threads = int(binding.set_threads(resolved_threads))
         problems = _apply_all(binding, [hook for hook in HOOKS if hook.module is None], inexact)
         if bottleneck and BOTTLENECK_MODULE in sys.modules:
             problems += _apply_bottleneck(binding)
         elif bottleneck:
             _add_finder()
         replay_owned = _state.replay_owned
+        replay_prev_fused_threads = _state.replay_prev_fused_threads
         replay_reason = None
         if replay:
             if replay_mod.supported():
                 if not replay_mod.is_enabled():
+                    replay_prev_fused_threads = _get_fused_threads()
                     replay_mod.enable()
                     replay_owned = True
+                if replay_owned:
+                    _set_fused_threads(active_threads)
             else:
                 replay_reason = replay_mod.unsupported_reason()
         elif replay_owned:
             replay_mod.disable()
+            if replay_prev_fused_threads is not None:
+                _set_fused_threads(replay_prev_fused_threads)
             replay_owned = False
+            replay_prev_fused_threads = None
         binding.reset_counters()
         _state = _State(installed=True, inexact=inexact, bottleneck=bottleneck, replay=replay,
-                        replay_owned=replay_owned, replay_unsupported=replay_reason, problems=problems)
+                        replay_owned=replay_owned, replay_prev_fused_threads=replay_prev_fused_threads,
+                        threads=active_threads, replay_unsupported=replay_reason, problems=problems)
         for problem in problems:
             log.warning("hotkernels: %s", problem)
         log.info("hotkernels installed: %d of %d hooks", len(HOOKS) - len(problems), len(HOOKS))
@@ -534,8 +617,11 @@ def uninstall() -> None:
         _drop_finder()
         problems = _remove_all(binding)
         binding.set_inexact(False)
+        binding.set_threads(DEFAULT_THREADS)
         if _state.replay_owned:
             replay_mod.disable()
+            if _state.replay_prev_fused_threads is not None:
+                _set_fused_threads(_state.replay_prev_fused_threads)
         _state = _State(problems=problems)
         for problem in problems:
             log.warning("hotkernels: %s", problem)
@@ -543,7 +629,8 @@ def uninstall() -> None:
 
 
 @contextlib.contextmanager
-def enabled(inexact: bool = False, bottleneck: bool = True, replay: bool = False) -> Iterator[None]:
+def enabled(inexact: bool = False, bottleneck: bool = True, replay: bool = False,
+            threads: int | None = None) -> Iterator[None]:
     """Install hotkernels for the duration of a `with` block.
 
     The kernels are installed for the whole process while the block runs, not
@@ -559,14 +646,15 @@ def enabled(inexact: bool = False, bottleneck: bool = True, replay: bool = False
         inexact: As for `install()`.
         bottleneck: As for `install()`.
         replay: As for `install()`.
+        threads: As for `install()`.
 
     Returns:
         A context manager that yields nothing.
     """
     with _lock:
         # The arguments of the installation the block finds, or None when it finds none.
-        found = (_state.inexact, _state.bottleneck, _state.replay) if _state.installed else None
-        install(inexact, bottleneck, replay)
+        found = (_state.inexact, _state.bottleneck, _state.replay, _state.threads) if _state.installed else None
+        install(inexact, bottleneck, replay, threads)
     try:
         yield
     finally:
@@ -599,7 +687,7 @@ def report() -> Report:
         return _report.build(__version__, _state.installed, _state.unsupported, _state.inexact, np.__version__,
                              applied, taken, passed, tuple(_state.problems), _pending_hooks(),
                              replay=replay_active, replay_unsupported=_state.replay_unsupported,
-                             replay_stats=replay_stats)
+                             replay_stats=replay_stats, threads=_state.threads)
 
 
 def profile() -> Profile:

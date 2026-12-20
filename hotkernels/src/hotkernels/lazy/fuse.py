@@ -53,6 +53,14 @@ from typing import Any, Iterable, Iterator
 
 import numpy as np
 
+from .._threads import (
+    AUTO_MAX_THREADS,
+    DEFAULT_THREADS,
+    EXTERNAL_THREAD_ENVS as _EXTERNAL_THREAD_ENVS,
+    THREADS_ENV,
+    auto_threads as _auto_threads,
+    resolve_threads as _resolve_threads,
+)
 from . import array, compressed, evaluate, graph, laws, namespace, rules
 from .compressed import (
     Arange, Bitmask, BitpackedInt, Broadcast, Constant, Dictionary, Repeat, RepKind, RLE, RLELinear,
@@ -1978,14 +1986,6 @@ POOL = sys.platform != "darwin"
 # 512 MiB covers `veros_eos`, `hdiff`, `veros_isoneutral`, `veros_tke`, `salib_sobol`, `astropy_models`, and
 # `black_scholes` at their large sizes while bounding resident pooled memory.
 POOL_CAP_BYTES = 512 * 1024 * 1024
-# Environment variable controlling the default thread count for multi-core fused execution.
-THREADS_ENV = "HOTKERNELS_THREADS"
-# Default thread count when neither `enable(threads=...)` nor `HOTKERNELS_THREADS` is set.
-DEFAULT_THREADS = 1
-# Maximum thread count chosen when `threads=0` or `HOTKERNELS_THREADS=auto`.
-AUTO_MAX_THREADS = 4
-# Environment variables that indicate an external BLAS or OpenMP thread limit to avoid oversubscription.
-_EXTERNAL_THREAD_ENVS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
 # Environment variable to enable async background dispatch of closed fused groups (issue 590).
 ASYNC_ENV = "HOTKERNELS_ASYNC"
 # Async background dispatch is opt-in and disabled by default so pure-NumPy workloads pay zero overhead.
@@ -6633,7 +6633,7 @@ def comparisons_selected_by(library: Iterable[str]) -> frozenset:
     return frozenset(found)
 
 
-def _install_package(inexact: bool = False) -> None:
+def _install_package(inexact: bool = False, threads: int | None = None) -> None:
     """Have `hotkernels.install()` in effect, unless it is already or the package is not there.
 
     The layer makes the calls the eager program makes, so the package's
@@ -6647,6 +6647,8 @@ def _install_package(inexact: bool = False) -> None:
             can opt in to the package's inexact float64 math kernels while
             keeping lazy/fused results bit-identical to eager runs under the
             same installation.
+        threads: Forwarded to `hotkernels.install(threads=threads)` so eager
+            calls share the resolved worker count configured for fusion.
     """
     global _installed_here
     try:
@@ -6655,52 +6657,8 @@ def _install_package(inexact: bool = False) -> None:
         return
     if hotkernels.report().installed:
         return
-    hotkernels.install(inexact=inexact)
+    hotkernels.install(inexact=inexact, threads=threads)
     _installed_here = hotkernels.report().installed
-
-
-def _auto_threads() -> int:
-    """Choose a bounded default worker count that avoids oversubscribing beside BLAS/OpenMP.
-
-    Returns:
-        Thread count between 1 and `AUTO_MAX_THREADS`.
-    """
-    available = os.cpu_count() or 1
-    chosen = min(available, AUTO_MAX_THREADS)
-    for name in _EXTERNAL_THREAD_ENVS:
-        raw = os.environ.get(name, "").strip()
-        if raw.isdigit() and int(raw) >= 1:
-            chosen = min(chosen, int(raw))
-    return max(1, chosen)
-
-
-def _resolve_threads(threads: int | None) -> int:
-    """Resolve an explicit thread count or `HOTKERNELS_THREADS` environment setting.
-
-    Args:
-        threads: Explicit thread count (`>= 1`), `0` for automatic selection,
-            or `None` to consult `HOTKERNELS_THREADS` and fall back to
-            `DEFAULT_THREADS`.
-
-    Returns:
-        Positive thread count to pass to `_fused.set_threads`.
-
-    Raises:
-        ValueError: When `threads` is negative or `HOTKERNELS_THREADS` is invalid.
-    """
-    if threads is not None:
-        if threads < 0:
-            raise ValueError(f"threads must be >= 0, got {threads}")
-        return _auto_threads() if threads == 0 else int(threads)
-    raw = os.environ.get(THREADS_ENV, "").strip().lower()
-    if not raw:
-        return DEFAULT_THREADS
-    if raw == "auto":
-        return _auto_threads()
-    value = int(raw)
-    if value < 0:
-        raise ValueError(f"{THREADS_ENV} must be >= 0, got {value}")
-    return _auto_threads() if value == 0 else value
 
 
 def _parallel_eligible(shape: tuple[int, ...]) -> bool:
@@ -7621,14 +7579,15 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
         if _saved_watermark is None:
             _saved_watermark = graph.MEMORY_WATERMARK
         graph.MEMORY_WATERMARK = memory_watermark
+    resolved_threads = _resolve_threads(threads)
     if hasattr(_fused, "set_threads"):
-        _fused.set_threads(_resolve_threads(threads))
+        _fused.set_threads(resolved_threads)
     if async_min_elements is not None:
         set_async_dispatch(_resolve_async_dispatch(async_dispatch), min_elements=async_min_elements)
     else:
         set_async_dispatch(_resolve_async_dispatch(async_dispatch))
     if install and not _installed_here:
-        _install_package(inexact=inexact)
+        _install_package(inexact=inexact, threads=resolved_threads)
     return True
 
 
