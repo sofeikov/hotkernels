@@ -28,6 +28,7 @@ import hotkernels
 
 # The command's options.
 INEXACT = "--inexact"
+REPLAY = "--replay"
 REPORT = "--report"
 PROFILE = "--profile"
 MODULE = "-m"
@@ -39,13 +40,14 @@ END_OF_OPTIONS = "--"
 USAGE_ERROR = 2
 
 USAGE = """\
-usage: python -m hotkernels [--inexact] [--report] [--profile FILE] script.py [args ...]
-       python -m hotkernels [--inexact] [--report] [--profile FILE] -m module [args ...]
+usage: python -m hotkernels [--inexact] [--replay] [--report] [--profile FILE] script.py [args ...]
+       python -m hotkernels [--inexact] [--replay] [--report] [--profile FILE] -m module [args ...]
 
 Runs the script or module as python would, with hotkernels.install() in
 effect, and exits with its status.
 
   --inexact        also install the kernels that are not bit-identical to NumPy
+  --replay         enable PEP 523 trace replay and loop IR lowering (CPython 3.12-3.14)
   --report         print hotkernels.report() to standard error when it ends
   --profile FILE   record the NumPy calls it makes with hotkernels.profile(),
                    save them to FILE as JSON and print them to standard error"""
@@ -67,6 +69,8 @@ class Invocation:
 
     # Whether to install the kernels that are not bit-identical to NumPy.
     inexact: bool
+    # Whether to enable PEP 523 replay and loop IR lowering.
+    replay: bool
     # Whether to print the report when the script ends.
     report: bool
     # Where to save a profile of the script's NumPy calls, or None for no profile.
@@ -88,7 +92,7 @@ def parse(argv: list[str]) -> Invocation | None:
     Returns:
         What to run, or None when help was asked for.
     """
-    inexact = report = False
+    inexact = replay = report = False
     profile = None
     position = 0
     while position < len(argv):
@@ -97,6 +101,8 @@ def parse(argv: list[str]) -> Invocation | None:
             return None
         if arg == INEXACT:
             inexact = True
+        elif arg == REPLAY:
+            replay = True
         elif arg == REPORT:
             report = True
         elif arg == PROFILE:
@@ -107,10 +113,10 @@ def parse(argv: list[str]) -> Invocation | None:
         elif arg == MODULE:
             if position + 1 == len(argv):
                 raise UsageError("-m needs a module name")
-            return Invocation(inexact, report, profile, argv[position + 1], True, argv[position + 2:])
+            return Invocation(inexact, replay, report, profile, argv[position + 1], True, argv[position + 2:])
         elif arg.startswith(MODULE) and not arg.startswith("--"):
             # Python's own -mmodule spelling, with no space.
-            return Invocation(inexact, report, profile, arg[len(MODULE):], True, argv[position + 1:])
+            return Invocation(inexact, replay, report, profile, arg[len(MODULE):], True, argv[position + 1:])
         elif arg == END_OF_OPTIONS:
             position += 1
             break
@@ -121,7 +127,7 @@ def parse(argv: list[str]) -> Invocation | None:
         position += 1
     if position == len(argv):
         raise UsageError("no script or module to run")
-    return Invocation(inexact, report, profile, argv[position], False, argv[position + 1:])
+    return Invocation(inexact, replay, report, profile, argv[position], False, argv[position + 1:])
 
 
 def run(invocation: Invocation) -> None:
@@ -134,7 +140,7 @@ def run(invocation: Invocation) -> None:
     Args:
         invocation: What to run.
     """
-    hotkernels.install(inexact=invocation.inexact)
+    hotkernels.install(inexact=invocation.inexact, replay=invocation.replay)
     sys.argv = [invocation.target, *invocation.args]
     profile = hotkernels.profile() if invocation.profile is not None else contextlib.nullcontext()
     try:

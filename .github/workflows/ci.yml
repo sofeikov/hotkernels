@@ -181,8 +181,7 @@ jobs:
         run: echo "UV_CACHE_DIR=$HOME/.cache/uv" >> "$GITHUB_ENV"
       - run: |
           uv run --python ${{ matrix.python }} --group dev python -m prototypes.lazy.build_core
-          uv run --python ${{ matrix.python }} --group dev --no-sync python -m prototypes.lazy.build_replay
-          uv run --python ${{ matrix.python }} --group dev --no-sync pytest -n 2 tests/test_lazy_replay_pep523.py tests/test_lazy_replay_parity.py tests/test_lazy_replay_large.py tests/test_lazy_replay_cache.py tests/test_lazy_replay_reductions.py tests/test_lazy_loop_bench.py tests/test_lazy_loop_writes.py tests/test_lazy_loop_ir.py tests/test_lazy_dependences.py tests/test_lazy_loop_transforms.py tests/test_lazy_loop_convergence.py
+          uv run --python ${{ matrix.python }} --group dev --no-sync pytest -n 2 tests/test_hotkernels_replay.py tests/test_lazy_replay_pep523.py tests/test_lazy_replay_parity.py tests/test_lazy_replay_large.py tests/test_lazy_replay_cache.py tests/test_lazy_replay_reductions.py tests/test_lazy_loop_bench.py tests/test_lazy_loop_writes.py tests/test_lazy_loop_ir.py tests/test_lazy_dependences.py tests/test_lazy_loop_transforms.py tests/test_lazy_loop_convergence.py
 
   # Every hooked NumPy call on ARM64 macOS, on the NumPy in uv.lock and Python
   # 3.14 (matching release.yml's cache). Runs alongside `numpy-tests`, `judge`,
@@ -313,8 +312,7 @@ jobs:
           cache-suffix: replay-linux-${{ matrix.python }}
       - run: |
           uv run --python ${{ matrix.python }} --group dev python -m prototypes.lazy.build_core
-          uv run --python ${{ matrix.python }} --group dev --no-sync python -m prototypes.lazy.build_replay
-          uv run --python ${{ matrix.python }} --group dev --no-sync pytest -n auto tests/test_lazy_replay_pep523.py tests/test_lazy_replay_parity.py tests/test_lazy_replay_large.py tests/test_lazy_replay_cache.py tests/test_lazy_replay_reductions.py tests/test_lazy_loop_bench.py tests/test_lazy_loop_writes.py tests/test_lazy_loop_ir.py tests/test_lazy_dependences.py tests/test_lazy_loop_transforms.py tests/test_lazy_loop_convergence.py
+          uv run --python ${{ matrix.python }} --group dev --no-sync pytest -n auto tests/test_hotkernels_replay.py tests/test_lazy_replay_pep523.py tests/test_lazy_replay_parity.py tests/test_lazy_replay_large.py tests/test_lazy_replay_cache.py tests/test_lazy_replay_reductions.py tests/test_lazy_loop_bench.py tests/test_lazy_loop_writes.py tests/test_lazy_loop_ir.py tests/test_lazy_dependences.py tests/test_lazy_loop_transforms.py tests/test_lazy_loop_convergence.py
 
   # Per-architecture `judge check` kernels on Linux x86-64, in parallel.
   judge-linux-kernels:
@@ -369,7 +367,9 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
-      - run: uv run delivery numpy-tests
+      - run: |
+          uv run delivery numpy-tests
+          uv run --group dev delivery numpy-tests --replay --jobs 4
 
   # The binding's memory safety with guard pages (issue 274). Every hotkernels
   # array ends at an inaccessible page, as the judge's buffers do: a kernel,

@@ -41,6 +41,9 @@ cache-keys = [
     { file = "../kernels/*/spec.py" },
     { file = "../kernels/*/naive.c" },
     { file = "../kernels/*/*/kernel.s" },
+    { file = "../prototypes/lazy/kernels/*/spec.py" },
+    { file = "../prototypes/lazy/kernels/*/naive.c" },
+    { file = "../prototypes/lazy/kernels/*/*/kernel.s" },
 ]
 
 # Wheels, built by cibuildwheel in .github/workflows/release.yml from the source
@@ -54,6 +57,7 @@ skip = ["cp3??t-*", "*-musllinux_*"]
 # extension loads, the self-test of every hook passes, and kernels are installed.
 test-command = [
     "python -c \"import hotkernels; hotkernels.install(); r = hotkernels.report(); assert r.installed_count > 0 and not r.problems, r\"",
+    "python -c \"import sys, numpy as np, hotkernels; hotkernels.install(replay=True); r = hotkernels.report(); exp = sys.version_info[:2] in ((3,12),(3,13),(3,14)); assert r.replay is exp and (exp or r.replay_unsupported), r; f = lambda x, y: (x * y + x) - y; a = np.ones(64); b = np.full(64, 2.0); [f(a, b) for _ in range(5)]; assert np.array_equal(f(a, b), (a * b + a) - b); hotkernels.uninstall()\"",
     "python -m hotkernels --help",
 ]
 

@@ -35,7 +35,7 @@ python -m hotkernels --report my_script.py  # print report() to standard error a
 python -m hotkernels --profile numpy-usage.json my_script.py  # save a profile of its NumPy calls
 ```
 
-`--inexact` installs the kernels that are not bit-identical to NumPy as well.
+`--inexact` installs the kernels that are not bit-identical to NumPy as well. `--replay` enables PEP 523 trace replay and loop IR lowering on CPython 3.12–3.14 GIL builds.
 
 ## Turn it on
 
@@ -59,9 +59,10 @@ That is the whole interface:
 |---|---|
 | `hotkernels.install()` | Points NumPy at every kernel that returns NumPy's result bit for bit |
 | `hotkernels.install(inexact=True)` | Also installs the nineteen that do not: `np.cumsum` on float32 and float64 (whose running sums can go down on non-negative data), clean-room `np.arctan2`, `np.cos`, `np.sin`, `np.exp`, `np.cbrt` and `np.power` / `**` on float64 (within 1 ULP of exact on both Apple Silicon and x86-64), clean-room `np.cos`, `np.sin`, `np.exp`, `np.log`, `np.tanh` and `np.arctan2` on float32 (within 1 ULP of exact on both architectures), and four clean-room FFT kernels serving `np.fft.fft`, `np.fft.ifft`, `np.fft.rfft`, `np.fft.irfft`, `np.fft.fft2`, `np.fft.ifft2`, `np.fft.rfft2` and `np.fft.irfft2` (within relative L2 error `16 * eps * max(1, log2(n))` for 1D and twice that for 2D on both architectures): see below |
+| `hotkernels.install(replay=True)` | Also enables PEP 523 trace replay, loop-IR lowering, and AOT fused-kernel execution for unmodified NumPy code on CPython 3.12–3.14 GIL builds. On unsupported builds it installs the standard hooks and records the reason in `report()`. Direct controls live on `hotkernels.replay` |
 | `hotkernels.install(bottleneck=False)` | Leaves bottleneck's functions alone: see [What gets faster](#what-gets-faster) |
-| `hotkernels.uninstall()` | Puts every pointer back |
-| `with hotkernels.enabled():` | Installs for the duration of a block, and on leaving it puts hotkernels back as the block found it. Takes `inexact` and `bottleneck` as `install()` does |
+| `hotkernels.uninstall()` | Puts every pointer back and disables replay if `install()` enabled it |
+| `with hotkernels.enabled():` | Installs for the duration of a block, and on leaving it puts hotkernels back as the block found it. Takes `inexact`, `bottleneck` and `replay` as `install()` does |
 | `hotkernels.report()` | What is installed, and how often each kernel ran |
 | `with hotkernels.profile() as p:` | Records which NumPy calls the block makes and what hotkernels did with each; `p.save(path)` writes it to attach to an issue. See [Tell us what your code calls](#tell-us-what-your-code-calls) |
 
@@ -98,7 +99,7 @@ np.sum             uint8       assembly  exact                        1         
 
 Both columns count the calls you wrote. `np.argmax(m, axis=1)` is one call, however many rows NumPy splits it into, whether a kernel took its rows or NumPy did. The rows marked C are loops built into hotkernels rather than kernels; the first line does not count them among the kernels. Nor does it count the row `elementwise ufuncs`, marked NumPy: NumPy's own loops, which hotkernels calls directly for small elementwise calls (see [Things worth knowing](#things-worth-knowing)). Its "Left to NumPy" counts every other ufunc call that reached the hook, including the ones NumPy's own Python functions make inside your calls. The rows `np.sort, stable` and `np.lexsort` are the stable `argsort` kernels serving those two calls, and the rows `np.argsort` the same kernels serving `np.argsort(x)` of the default kind, counted apart from `np.argsort, stable` and not counted again among the kernels, as are the rows of either for datetime64 and timedelta64, which the `int64` kernel serves; so are `np.nanargmax`, `np.mean` and `np.flatnonzero`, the `argmax`, `sum` and `nonzero` kernels serving those calls. `np.lexsort` is the one call counted once per key it sorts by, since each key is a sort of its own.
 
-`report()` returns a `hotkernels.Report`, which printing renders as the table. Its fields can be read too: `installed`, `inexact`, `unsupported` (why `install()` did nothing, or `None`), `version`, `numpy_version`, `problems` (one line per hook not in place), and `kernels`, one entry per row, with the same columns as fields: `name`, `numpy_call`, `elements`, `implementation`, `result`, `installed`, `note`, `calls` and `left_to_numpy`, and `served_by`, which names the kernel behind a row like `np.sort, stable` and is `None` on every other row. A test that must know a kernel ran can compare `calls` before and after.
+`report()` returns a `hotkernels.Report`, which printing renders as the table. Its fields can be read too: `installed`, `inexact`, `replay`, `replay_unsupported`, `replay_stats`, `unsupported` (why `install()` did nothing, or `None`), `version`, `numpy_version`, `problems` (one line per hook not in place), and `kernels`, one entry per row, with the same columns as fields: `name`, `numpy_call`, `elements`, `implementation`, `result`, `installed`, `note`, `calls` and `left_to_numpy`, and `served_by`, which names the kernel behind a row like `np.sort, stable` and is `None` on every other row. A test that must know a kernel ran can compare `calls` before and after.
 
 ## Tell us what your code calls
 

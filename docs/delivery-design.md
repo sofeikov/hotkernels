@@ -96,10 +96,10 @@ The whole interface:
 
 | Call | Does |
 |---|---|
-| `hotkernels.install(inexact=False)` | Applies every hook. Returns nothing. With `inexact=True` it also installs the kernels that are not bit-identical to NumPy |
-| `hotkernels.uninstall()` | Removes every hook. NumPy is exactly as it was |
-| `with hotkernels.enabled():` | `install()` on entry, with the arguments given; on exit hotkernels is as the block found it: `uninstall()` if the block did the installing, otherwise `install()` with the arguments in force before the block |
-| `hotkernels.report()` | Returns what is installed and how often each kernel ran. Printing it gives a table |
+| `hotkernels.install(inexact=False, bottleneck=True, replay=False)` | Applies every hook. Returns nothing. With `inexact=True` it also installs the kernels that are not bit-identical to NumPy. With `replay=True` it also enables PEP 523 replay and loop IR lowering on CPython 3.12–3.14 GIL builds (see [lazy-replay-packaging-design.md](lazy-replay-packaging-design.md)) |
+| `hotkernels.uninstall()` | Removes every hook and disables replay if `install()` enabled it. NumPy is exactly as it was |
+| `with hotkernels.enabled():` | `install()` on entry, with the arguments given (`inexact`, `bottleneck`, `replay`); on exit hotkernels is as the block found it: `uninstall()` if the block did the installing, otherwise `install()` with the arguments in force before the block |
+| `hotkernels.report()` | Returns what is installed, how often each kernel ran, and replay status/counters when requested. Printing it gives a table |
 | `with hotkernels.profile() as p:` | Records the NumPy calls the block makes and why each hooked call no kernel took was left to NumPy; `p.save(path)` writes it as JSON to attach to an issue. Added later: [profile-design.md](profile-design.md) |
 
 Rules:

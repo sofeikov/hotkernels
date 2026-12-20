@@ -23,17 +23,19 @@ log = logging.getLogger(__name__)
 
 # The compiler, matching `build_core.py` and `judge/build.py`.
 CC = "clang"
-# Directory containing the lazy prototype sources and built extensions.
+# Directory containing the lazy prototype built extensions.
 LAYER = Path(__file__).resolve().parent
+# Canonical C sources inside the hotkernels package.
+C_DIR = LAYER.parent.parent / "hotkernels" / "src" / "hotkernels" / "_replay"
 # C source and header files and Python extension module name.
 SOURCES = (
-    LAYER / "_replay.c",
-    LAYER / "_replay_parse.c",
-    LAYER / "_replay_cache.c",
-    LAYER / "_replay_kernels.c",
-    LAYER / "_replay_exec.c",
+    C_DIR / "_replay.c",
+    C_DIR / "_replay_parse.c",
+    C_DIR / "_replay_cache.c",
+    C_DIR / "_replay_kernels.c",
+    C_DIR / "_replay_exec.c",
 )
-HEADERS = (LAYER / "_replay_internal.h",)
+HEADERS = (C_DIR / "_replay_internal.h",)
 MODULE = "_replay"
 # Compiler flags: optimised, PIC, shared library, strict FP rounding (no FMA contraction), warnings on.
 FLAGS = ("-O2", "-fPIC", "-shared", "-ffp-contract=off", "-Wall")
