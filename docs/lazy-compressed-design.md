@@ -1,0 +1,273 @@
+# Compressed array representations in the lazy layer
+
+This document defines compressed physical representations for `prototypes/lazy/` under [issue 592](https://github.com/sofeikov/hotkernels/issues/592) and closes [issue 593](https://github.com/sofeikov/hotkernels/issues/593). It builds on [lazy-design.md](lazy-design.md), [lazy-fusion-design.md](lazy-fusion-design.md), and [lazy-laws-design.md](lazy-laws-design.md). It specifies the `Node` representation contract, materialization boundaries, dispatch and verification rules, the cost model, and a native workload survey on Apple Silicon (ARM64) and x86-64 with target benchmarks and go/no-go thresholds for [issue 594](https://github.com/sofeikov/hotkernels/issues/594), [issue 595](https://github.com/sofeikov/hotkernels/issues/595), [issue 596](https://github.com/sofeikov/hotkernels/issues/596), and [issue 597](https://github.com/sofeikov/hotkernels/issues/597).
+
+## Summary
+
+- **Zero-overhead dense path:** `Node` adds one integer slot, `rep`, defaulting to `RepKind.DENSE` (`0`). Dense nodes continue to store a plain `np.ndarray` or `np.generic` in `Node.value`. `_core.c` checks dense versus compressed with a single pointer comparison (`CORE_VERSION` moves from `51` to `52`).
+- **Six physical representations:** `DENSE`, `BITMASK` ([issue 594](https://github.com/sofeikov/hotkernels/issues/594)), `SYMBOLIC` ([issue 595](https://github.com/sofeikov/hotkernels/issues/595)), `DICTIONARY` and `RLE` ([issue 596](https://github.com/sofeikov/hotkernels/issues/596)), `BITPACKED_INT` ([issue 597](https://github.com/sofeikov/hotkernels/issues/597)), and `ALP_FLOAT` conditional on a time-boxed spike ([issue 597](https://github.com/sofeikov/hotkernels/issues/597)).
+- **Strict materialization boundaries:** `.gather()` and every escaping value materialize a bit-exact dense `np.ndarray`. Internal NumPy fallbacks materialize transiently without destroying a compressed node that other consumers still hold. `strict=True`, `errstate`, warnings, and `Origin` line attribution match eager NumPy.
+- **Bit-exactness rules out naive float shortcuts:** `prototypes/lazy/laws.py` registers compressed laws alongside explicit rejected equations. Verified counterexamples show that `n * c` (`symbolic-sum-const-f64`) and `bincount(codes) @ palette` (`dict-sum-f64`, `rle-sum-f64`) differ from NumPy's pairwise `float64` sum. They remain rejected under default bit-exact mode.
+- **No blind compression tax:** Only arrays born compressed (comparisons, `zeros`/`full`/`arange`/`broadcast_to`/`repeat`, `unique(return_inverse=True)`) or arriving compressed (Arrow/Parquet zero-copy ingestion) stay compressed by default. Compress-on-the-fly from dense `ndarray`s stays off by default.
+- **Survey findings:** Across the 42 existing scientific programs in `prototypes/lazy/programs/`, boolean masks dominate `azimint_naive` (600.0 MB, 98.2%, 0.0 MB fused away) and remain unfused in `mandelbrot2` (43.7 MB, reused 7 times per step), `dlfs_convnet` (33.0 MB ReLU masks), `skimage_delta_e` (32.5 MB), and `mpl_hillshade` (16.8 MB). Symbolic constructors and repeats account for 751.8 MB in `dlfs_convnet`, 559.2 MB in `perlin_noise` (`mgrid`, `.repeat()`, and `zeros`), 134.2 MB in `prysm_zernike`, and 115.2 MB (22.1%) in `speech_mfcc`. Categorical, RLE, narrow-`int64`, and ALP decimal columns are rare in the PDE corpus, so follow-up benchmarks must also include a tabular suite modeled on `delivery/apps/pandas_sales.py`.
+
+## Physical representation contract on `Node`
+
+### Representation tag and `CompressedValue`
+
+Every `Node` in `prototypes/lazy/graph.py` gains one integer slot:
+
+```python
+class RepKind(enum.IntEnum):
+    DENSE = 0
+    BITMASK = 1
+    SYMBOLIC = 2
+    DICTIONARY = 3
+    RLE = 4
+    BITPACKED_INT = 5
+    ALP_FLOAT = 6
+```
+
+Dense nodes are not wrapped. A computed dense node keeps `node.rep == RepKind.DENSE` and stores an unwrapped `np.ndarray` or `np.generic` directly in `node.value`. This preserves zero allocation overhead and keeps all existing dense invariants intact.
+
+A pending node uses `node.rep` as an expected representation hint (`RepKind.BITMASK` for eligible comparisons, `RepKind.SYMBOLIC` for deferred constructors). `fuse.py` and `graph.note_pending_bytes()` read that hint in O(1) without inspecting operands or building temporary objects.
+
+In `prototypes/lazy/_core.c`, `N_REP` joins `NODE_FIELDS`, bumping `CORE_VERSION` from `51` to `52`. Fast paths (`compute_plain`, `made_now`, `value_node`, and `run_nodes`) compare `SLOT(node, node_at[N_REP]) == rep_dense` against a cached singleton `PyLong` `0` and fall back to Python or compressed dispatch for any non-dense node.
+
+Non-dense computed nodes store a slotted, immutable object conforming to the `CompressedValue` protocol:
+
+- `rep: RepKind` — physical tag matching `node.rep`.
+- `shape: tuple[int, ...]` — logical array shape.
+- `dtype: np.dtype` — logical NumPy element type.
+- `physical_nbytes: int` — actual backing bytes owned or referenced (0 for pure descriptors).
+- `materialize() -> np.ndarray` — returns a contiguous, bit-exact dense `np.ndarray` matching NumPy's logical layout and values.
+
+Concrete example: evaluating `m = x > 0.0` on a 16,000,000-element `float64` array sets `m._node.rep = RepKind.BITMASK` while pending. After execution, `m._node.value` holds `Bitmask(words=<2 MB uint64 buffer>, shape=(16_000_000,))` with `physical_nbytes = 2_000_000`, compared with 16,000,000 logical bytes.
+
+```mermaid
+flowchart LR
+    P["Pending Node (rep hint)"] -->|"compressed path"| C["Computed Node (rep != DENSE, CompressedValue)"]
+    P -->|"dense path or fallback"| D["Computed Node (rep = DENSE, ndarray)"]
+    C -->|"transient fallback"| T["Temporary ndarray (CompressedValue kept)"]
+    C -->|".gather() or escape"| E["Materialized Node (rep = DENSE, exposed = True)"]
+    D -->|".gather() or escape"| E
+```
+
+### Payload schemas and invariants
+
+| `RepKind` | Issue | Payload fields | Alignment and invariants |
+|---|---|---|---|
+| `DENSE (0)` | — | Plain `np.ndarray` or `np.generic` | Existing `lazy-design.md` contract unchanged. |
+| `BITMASK (1)` | #594 | `words` (`uint64` buffer), `shape`, `dtype = np.bool_` | 64-byte-aligned buffer of `ceil(N / 64)` words, LSB-first bit order (matches Arrow/Polars and CTZ `tzcnt`/`rbit+clz`). Trailing padding bits beyond `N` are always 0. Logical C-order `shape`. |
+| `SYMBOLIC (2)` | #595 | `Constant(fill_value, shape, dtype)`, `Arange(start, stop, step, shape, dtype)`, `Broadcast(source, shape, strides)`, or `Repeat(source, repeats, axis, shape)` | `physical_nbytes = 0` for `Constant` and `Arange`; `source.nbytes` for `Broadcast` and `Repeat`. Immutable descriptors with no mutation through views. |
+| `DICTIONARY (3)` | #596 | `codes` (`uint8` for `\|D\| <= 256`, `uint16` for `\|D\| <= 65,536`), 1D `palette` (`dtype`, length `\|D\|`), `shape`, `palette_exact: bool`, `sorted_palette: bool` | Every code satisfies `0 <= code < len(palette)`. `palette_exact` is `True` only when every palette slot appears at least once in `codes`. `sorted_palette` is `True` for `unique(return_inverse=True)` output. |
+| `RLE (4)` | #596 | 1D `values` (length `R`, `dtype`), 1D `run_ends` (`int32`/`int64`), `shape` | Strictly increasing cumulative end offsets with `run_ends[-1] == N`, matching Apache Arrow Run-End Encoding for zero-copy ingestion and O(log R) random access via `searchsorted`. Run length `run_ends[i] - run_ends[i - 1]` takes one register subtraction. |
+| `BITPACKED_INT (5)` | #597 | Fixed 1,024-element blocks (FastLanes [[1]](#ref-1)): per-block header (`base: int64`, `bit_width: uint8` in `0..64`, `mode: FOR \| DELTA`) and 64-byte-aligned packed payload (`1024 * bit_width / 8` bytes) | One unpacked `int64` block is 8 KiB and fits inside L1 cache (1–2.5 KiB packed). Outliers stay isolated to one block. Block boundaries support multi-core dispatch (`fuse.enable(threads=N)`). |
+| `ALP_FLOAT (6)` | #597 spike | 1,024-element blocks with decimal exponent/factor pair `(e, f)`, bitpacked integer mantissas, and sparse exception list `(position, raw_f64_bits)` [[2]](#ref-2) | Implemented only if the time-boxed spike meets its go/no-go threshold below. Preserves exact IEEE-754 bits, including `-0.0`, subnormals, infinities, and NaN payloads. |
+
+Concrete example: a 1,000,000-element categorical column with 30 product categories stores a 1,000,000-byte `uint8` `codes` array and a 240-byte `float64` or string `palette`, for `physical_nbytes = 1_000_240` instead of 8,000,000 dense `float64` bytes.
+
+## Materialization boundaries and semantics
+
+`LazyArray` keeps compressed payloads strictly internal. No caller ever receives a `CompressedValue` object directly.
+
+| Boundary | Behavior | Semantics preserved |
+|---|---|---|
+| `.gather()` (`array.py:gather`, `LazyArray.gather`) | Calls `materialize(node)`, replaces `node.value` with the dense `np.ndarray`, sets `node.rep = RepKind.DENSE`, sets `node.exposed = True`, and returns that `ndarray`. | Bit-exact NumPy output and object identity (`x.gather() is x.gather()`). |
+| Implicit escapes (`__array__`, `__dlpack__`, `pickle`, `VALUE_METHODS`, `SENDING_FUNCTIONS`, `float()`/`int()`/`bool()`) | Under `strict=True`, raises `NotGathered` before any materialization. Under `strict=False`, computes and materializes. Scalar-only escapes on 0-d `Symbolic` or `RLE` nodes may extract the scalar without allocating a dense buffer. | Matches `lazy-design.md` strictness, logging, and trigger rules. |
+| Internal NumPy fallbacks (`_at_once`, unsupported ops in `_compute_one`) | Calls `value.materialize()` transiently to pass a dense `ndarray` to NumPy without overwriting `node.value` while other consumers hold the node. If the fallback is the sole remaining reader (by refcount check), it may drop or replace the payload immediately. | Prevents both premature decompression of reused compressed inputs and avoidable peak-memory doubling. |
+| Views (`_Step`) and writes (`_Cell`, `_Write`) | `CompressedValue` payloads are immutable. Shape-preserving views (`reshape`, `squeeze`, `expand_dims`, and `T` on `Symbolic`) may stay compressed. Incompatible views materialize on demand. Whole-array writes replace `_Cell.node`. Partial or exposed writes materialize the target to dense first. | `evaluate.reusable()` and `evaluate._lendable()` already check `type(memory) is np.ndarray`, so a `CompressedValue` is never mutated in place or lent as an `out=` buffer. |
+| `record_graphs()` and `explain()` (`record.py`) | `GraphNode` gains plain-data `rep: str = "dense"` and `physical_nbytes: int = 0`. `FusedGroup` and `FusionSummary` gain `rep_out: str = "dense"` and `materializations: int = 0`. | Zero live array or `CompressedValue` references in recorded `Graph` objects. |
+| Errors, warnings, and `np.errstate` | Constructors validate eagerly before creating `Symbolic` nodes (`np.arange(0, 10, 0)` raises `ZeroDivisionError`; negative shapes raise `ValueError`). Fused compressed kernels check sticky hardware FP flags (`fpsr` on ARM64, `mxcsr` on x86-64) and replay dense NumPy under `_Quiet` at `node.origin` if `(raised & watched) != 0`. | Matches eager NumPy exception types, `errstate` actions, warning counts, and line attribution. |
+| Dictionary palette warnings | If `palette_exact=False`, an unused palette entry (such as `-1.0` passed to `np.log`) must not emit a spurious warning. Run palette ufuncs only on verified used entries, or trap FP flags and replay dense if an unused slot flags. | Because NumPy emits at most one warning per ufunc call, a used invalid entry emits the exact same single warning at `node.origin`. |
+| Refcount, GC lifetime, watermark, and async | `CompressedValue` classes use `__slots__`, contain only flat `ndarray`s and scalars, and hold no `Node` or `LazyArray` references. `graph.note_pending_bytes()` and `graph.pending_memory_audit()` count `physical_nbytes`. Zero-copy external buffers (Arrow/Parquet) enter with `exposed = True` and `NPY_ARRAY_WRITEABLE = 0`. | Immediate buffer release with zero reference cycles; avoids false `MEMORY_WATERMARK` (256 MiB) flushes. `fuse.enable(async_dispatch=True)` skips non-dense nodes in `_on_deferred` until each representation has a GIL-free worker path. |
+
+Concrete example: if a user writes `m = x > 0.0; n = np.count_nonzero(m); y = np.exp(m.astype(np.float64))` and calls `gather(n, y)`, `m` stays a `BITMASK` for `count_nonzero`, and the fallback `astype` materializes a transient dense buffer only for that call without turning `m` dense for other readers.
+
+## Dispatch across `evaluate`, `fuse`, and `laws`
+
+```mermaid
+flowchart TD
+    G["Pending Graph (Node.rep hints)"] --> L["laws.py (Kind.COMPRESSED and Kind.REJECTED)"]
+    L --> F["fuse.py (register fusion > bitmask > symbolic/compressed leaves)"]
+    F -->|"fused compressed group"| K["C/ASM compressed kernel + FP flag check"]
+    F -->|"single compressed op"| E["evaluate._COMPRESSED_DISPATCH"]
+    E -->|"precondition fails or missing"| M["Transient materialize + dense NumPy under _Quiet"]
+    K -->|"FP flag raised"| M
+    E -->|"all args DENSE and rep == DENSE"| D["Existing compute_plain / NumPy fast path"]
+```
+
+### Compressed laws and rejected equations in `laws.py`
+
+`prototypes/lazy/laws.py` adds `Kind.COMPRESSED` and a `representation: RepKind` field on `Law`. Every compressed shortcut is a named, machine-checked record alongside explicit `Kind.REJECTED` counterexamples.
+
+| Law name | Kind | Representation | Statement and condition |
+|---|---|---|---|
+| `bitmask-bitwise` | `COMPRESSED` | `BITMASK` | `&`, `\|`, `^`, and `~` operate on `uint64` words directly; `~` masks trailing padding bits to 0. |
+| `bitmask-reduce` | `COMPRESSED` | `BITMASK` | `any`, `all`, `count_nonzero`, and `bool` `sum` run on `uint64` words via word-OR/AND and `popcnt`. |
+| `bitmask-select` | `COMPRESSED` | `BITMASK` | `nonzero`, `flatnonzero`, `x[mask]`, `where`, and masked `setitem` read packed mask words directly. |
+| `symbolic-const-reduce` | `COMPRESSED` | `SYMBOLIC` | `min`, `max`, `any`, `all`, and `count_nonzero` on non-empty `Constant` run in O(1). `sum` runs in O(1) only for exact `0.0`, `-0.0` (empty returns `+0.0`), `±inf`, `NaN`, or integer and exact power-of-two values where partial sums stay exact. |
+| `symbolic-arange-sum-int` | `COMPRESSED` | `SYMBOLIC` | Closed-form integer `sum` on `Arange` when intermediate arithmetic cannot overflow. |
+| `dict-palette-ufunc` | `COMPRESSED` | `DICTIONARY` | Unary and scalar elementwise ufuncs apply to `palette` in O(`\|D\|`). Bit-exact for all dtypes including NaN payloads and `-0.0`; guarded by `palette_exact` for FP warnings. |
+| `dict-set-ops` | `COMPRESSED` | `DICTIONARY` | `unique`, `isin`, `min`, `max`, `any`, and `all` run in O(`\|D\|`) when `palette_exact=True`. |
+| `dict-sum-int` | `COMPRESSED` | `DICTIONARY` | `bincount(codes) @ palette` for integer dtypes only; exact because integer addition is associative (modulo width). |
+| `rle-elementwise` | `COMPRESSED` | `RLE` | Unary and scalar elementwise ufuncs apply to `values` in O(`R`). |
+| `rle-reduce-exact` | `COMPRESSED` | `RLE` | `min`, `max`, `any`, `all`, `count_nonzero`, `unique`, and integer `sum`/`cumsum` run in O(`R`). |
+| `bitpacked-fused-scan` | `COMPRESSED` | `BITPACKED_INT` | In-register unpack fused with `sum`, `argmin`, `argmax`, comparisons (emitting `BITMASK`), `clip`, and `searchsorted` matches dense bits exactly. |
+| `symbolic-sum-const-f64` | `REJECTED` | `SYMBOLIC` | `n * c` differs from NumPy's pairwise `float64` sum. Counterexample: at `n = 1000`, `c = 0.1`, `np.sum(np.full(1000, 0.1))` gives `100.00000000000001` (`0x1.9000000000001p+6`), while `1000 * 0.1` gives `100.0` (`0x1.9000000000000p+6`). |
+| `dict-sum-f64` | `REJECTED` | `DICTIONARY` | `bincount(codes) @ palette` differs from NumPy's pairwise `float64` sum. Counterexample: for `palette = [1.0, 1e-16, -1.0]` and `codes = [0, 2, 1, 1, 1, 1, 1, 1]`, `np.sum(palette[codes])` gives `6e-16` (`0x1.59e05f1e2674dp-51`), while `bincount @ palette` gives `6.661338147750939e-16` (`0x1.8000000000000p-51`). |
+| `rle-sum-f64` | `REJECTED` | `RLE` | `np.dot(values, lengths)` differs from NumPy's pairwise `float64` sum for the same order-of-addition reason. Allowed only under explicit `inexact=True`. |
+| `symbolic-min-max-empty` | `REJECTED` | `SYMBOLIC` | Empty `Constant` or `Arange` must raise `ValueError`, not return `fill_value`. |
+| `alp-sum-direct` | `REJECTED` | `ALP_FLOAT` | Summing scaled integer mantissas directly instead of decoding to `float64` pairwise sum breaks bit-exactness. |
+
+### Planner rules in `fuse.py`
+
+1. **Register fusion beats bitpacked masks:** When a comparison feeds a single register-fused `np.where(x > c, a, b)` in one `float64` pass (0 mask bytes written), `fuse.py` keeps it register-fused. It emits `RepKind.BITMASK` only when the comparison feeds mask-accepting consumers (`&`, `|`, `^`, `~`, `any`, `all`, `count_nonzero`, `nonzero`, `x[mask]`, masked `setitem`) or is read more than once.
+2. **Symbolic leaves generate values in registers:** `Constant` lowers to `LeafKind.SCALAR`, `Arange` lowers to an induction pair `(start, step)`, and `Broadcast` lowers to a stride-0 read inside `_fused.c`. No intermediate array is allocated.
+3. **Compressed block leaves:** `BITPACKED_INT` operands enter fused unpack-and-compute kernels without materializing an unpacked buffer in memory.
+
+### Evaluator dispatch in `evaluate.py`
+
+In `_compute_one`, if `node.rep == RepKind.DENSE` and every `Node` operand has `rep == RepKind.DENSE`, execution takes the existing `compute_plain` or NumPy path unchanged. Otherwise, `_compute_one` looks up `_COMPRESSED_DISPATCH[(operation, rep_signature)]`. If no handler exists or a precondition fails (for example, `palette_exact=False` on `dict-set-ops`), it transiently materializes the non-dense operands and calls NumPy under `_Quiet`.
+
+### Bit-exactness verification
+
+Every compressed law is verified by `tests/test_lazy_laws.py` against plain NumPy [[3]](#ref-3). Every C or assembly kernel passes through the `judge` harness on adversarial values: quiet NaNs with payloads, signalling NaNs, `-0.0`, subnormals, infinities, empty shapes, boundary lengths (`1, 7, 8, 63, 64, 65, 1023, 1024, 1025, 4096, 4097`), and guarded/unaligned buffers.
+
+## Cost model: avoiding the compression tax
+
+A compressed representation pays off only when total encode and decode cost stays below the runtime saved across the $k$ consumers that read it:
+
+$$T_{\text{enc}} + \mathbf{1}_{\text{escapes}} \cdot T_{\text{dec}} < \sum_{j=1}^{k} \left( T_{\text{dense}, j} - T_{\text{comp}, j} \right)$$
+
+Three entry regimes determine whether the representation is used:
+
+1. **Born compressed ($T_{\text{enc}} \le 0$):** Comparisons emitting `BITMASK`, constructors emitting `SYMBOLIC`, and `unique(return_inverse=True)` emitting `DICTIONARY` avoid writing a dense buffer. They win at $k = 1$ whenever consumers stay in the compressed domain. If the result escapes dense, it wins once saved reads exceed $T_{\text{dec}}$. At 16M elements, `np.unpackbits` takes 0.80 ms on Apple M1 Pro and 0.40 ms on Intel Core i5-14600KF, while one packed `&` saves 0.79 ms on M1 Pro and 1.21 ms on i5-14600KF. That breaks even at $k \ge 1$ on x86-64 and $k \ge 2$ on ARM64.
+2. **Arrives compressed ($T_{\text{enc}} = 0$):** Zero-copy ingestion from Arrow or Parquet buffers (`from_arrow` / `from_compressed`) pays no encode tax and stays compressed until an unsupported operation or `.gather()`.
+3. **Compress-on-the-fly from dense ($T_{\text{enc}} > 0$):** **Disabled by default.** The layer never speculatively compresses a single-read dense `ndarray`. Opt-in encoding (or planner-triggered encoding with reuse $k \ge k^*$) uses a fast prefix probe over the first 1,024–4,096 elements (<5 µs), as in BtrBlocks [[4]](#ref-4), before touching the rest of the array.
+
+| Representation | Size floor | Distribution threshold | Minimum reuse $k^*$ (if $T_{\text{enc}} > 0$) |
+|---|---|---|---|
+| `BITMASK` | `N >= 32_768` (matches `AT_ONCE_BELOW`) | Any boolean array | Born compressed only; do not pack dense masks for 1 read |
+| `SYMBOLIC` | `nbytes >= 32_768` (4,096 `float64`s) | Constructor or broadcast | Born compressed ($T_{\text{enc}} \le 0$) |
+| `DICTIONARY` | `N >= 32_768` | `\|D\| <= 65_536` (prefer `<= 256` for `uint8`), `\|D\| / N <= 0.05` | Opt-in, or $k \ge 3$ (or 1 transcendental ufunc such as `exp`/`log`) |
+| `RLE` | `N >= 32_768` | `R / N <= 0.10` (mean run length >= 10) | Opt-in, or $k \ge 2$ |
+| `BITPACKED_INT` | `N >= 32_768` | Bit width `w <= 24` (ratio >= 2.67x) | Opt-in, or $k \ge 3$ scans |
+| `ALP_FLOAT` | `N >= 32_768` | Exception rate <= 5%, ratio >= 2.5x | Opt-in, or $k \ge 4$ scans (never on 1-read scientific floats) |
+
+Concrete example (winning): in `(x > lo) & (x < hi) -> np.count_nonzero`, the comparisons emit 2 MB `BITMASK`s instead of 16 MB byte arrays ($T_{\text{enc}} \le 0$), the result is a scalar ($T_{\text{dec}} = 0$), and every step saves 8x memory traffic.
+
+Concrete example (rejected): calling `np.sum(a)` once on a freshly loaded dense 16M `int64` array must stay dense. Scanning 128 MB to bitpack `a` before summing it reads and writes more bytes than a single streaming `sum`.
+
+## Workload survey and native hardware ceilings
+
+### Native hardware baselines
+
+Both machines were measured natively with NumPy 2.5.5 on a single core (x86-64 pinned with `taskset -c 0`):
+
+| Metric | Apple M1 Pro (ARM64, macOS, Py 3.13) | Intel Core i5-14600KF (x86-64, Linux, Py 3.14) |
+|---|---:|---:|
+| Cache hierarchy (L1d / L2 / L3) | 128 KiB / 12 MiB / — | 48 KiB / 2 MiB / 24 MiB |
+| 128 MiB `f64` `hotkernels sum_f64` (read) | 2.20 ms (**58.2 GB/s**) | 4.32 ms (**29.6 GB/s**) |
+| 128 MiB `f64` NumPy `sum` (read) | 3.07 ms (43.7 GB/s) | 5.46 ms (24.6 GB/s) |
+| 128 MiB `f64` copy (256 MiB R+W) | 3.03 ms (**88.7 GB/s**) | 6.14 ms (**43.7 GB/s**) |
+| 128 MiB `f64` add (384 MiB 2R+W) | 5.81 ms (**69.3 GB/s**) | 10.00 ms (**40.2 GB/s**) |
+| L2 copy (2 MiB ARM64 / 1 MiB x86-64) | 34.9 µs (**120.1 GB/s**) | 20.3 µs (**103.5 GB/s**) |
+
+Single-core DRAM read bandwidth on the Apple M1 Pro (58.2 GB/s) is about 2.0x that of one i5-14600KF P-core (29.6 GB/s). DRAM-bandwidth-bound compression wins therefore have more headroom on x86-64 single-core. Both architectures also gain sharply when a compressed array shrinks into L2 (12 MiB on M1 Pro) or L3 (24 MiB on i5-14600KF).
+
+### Existing scientific corpus (`prototypes/lazy/programs/`, `large` size)
+
+All 42 available programs (32 eager corpus + 10 codebase programs) were traced through `graph.observer` with `fuse.enable()` and `array.at_once_below(0)`. Programs with no meaningful mask, symbolic, repeat, or narrow-`int64` traffic are omitted from the table below.
+
+| Program | Total MB | Bool MB (unfused) | Symbolic MB (main sources) | Narrow `int64` MB | Notes and M1 Pro baseline (eager / lazy+fuse) |
+|---|---:|---:|---:|---:|---|
+| `azimint_naive` | 611.2 | **600.0** (600.0) | 0.01 | 0.0 | 98.2% bool: 200 bins × 1M `(r1 <= r) & (r < r2)` + `data[mask]` at ~0.5% selectivity (72.6% of 64-bit words zero). 179.36 ms / 58.75 ms. |
+| `local_maxima` | 48.1 | 47.05 (47.05) | 0.0 | 0.0 | **Not a target:** 360-element `(3, 4, 5, 6)` array inside 129,600 scalar `setitem` calls (below `AT_ONCE_BELOW`). |
+| `mandelbrot2` | 1,319.0 | **43.7** (43.7) | **50.6** (`zeros` 36.1, `mgrid` 14.4) | **51.4 / 51.4** | Mask `I` and `~I` reused **7 times** per step in `Xi[I]`, `Yi[I]`, `Z[I]`, `C[I]`; 11-bit coordinates. 165.75 ms / 145.59 ms. |
+| `mandelbrot1` | 1,106.9 | **33.4** (33.4) | 5.3 (`zeros`) | 1.8 / 1.8 | `less` feeding masked `setitem`. |
+| `dlfs_convnet` | 14,157.5 | **33.0** (33.0) | **751.8** (`zeros` 717.1, `arange` 27.7, `zeros_like` 6.9) | 13.8 / 13.8 | ReLU `less_equal` masks feeding `setitem`; 5.3% symbolic. 610.43 ms / 528.17 ms. |
+| `perlin_noise` | 14,033.9 | 0.0 | **369.1** (`mgrid` 335.5, `zeros` 33.6) + **190.1** `.repeat()` | 0.0 | 559.2 MB combined symbolic + constant-run 2D gradient repeat. 1,123.66 ms / 214.81 ms. |
+| `speech_mfcc` | 522.3 | 0.3 | **115.4** (`np.tile` 115.2) | 38.4 / 115.2 | **22.1%** symbolic (`np.tile`). 43.28 ms / 43.12 ms. |
+| `prysm_zernike` | 2,291.2 | 1.05 (1.05) | **134.2** (`ones_like` 67.1, `zeros` 67.1) | 0.0 | 5.9% symbolic. 266.16 ms / 241.64 ms. |
+| `veros_tke` | 2,919.9 | 11.5 (11.5) | **121.8** (`zeros_like` 93.5, `zeros` 28.3) | 0.0 | 4.2% symbolic; unfused `where`/`multiply`/`bitwise_and` masks. |
+| `veros_isoneutral` | 6,132.9 | 0.0 | **103.9** (`zeros_like` 95.2, `ones_like` 8.7) | 0.0 | 1.7% symbolic. |
+| `mpl_hillshade` | 2,986.5 | 33.6 (16.8) | 100.7 (`np.empty`) | 33.6 / 33.6 | Half of bool traffic already fused into `where`; remaining 16.8 MB feeds `setitem`. |
+| `skimage_delta_e` | 1,680.7 | **32.5** (32.5) | 0.0 | 0.0 | `invert`, `greater`, `less` feeding `setitem` and `where`. |
+| `hdiff` | 3,481.4 | 21.1 (**0.0**) | 0.0 | 0.0 | **100% of bool bytes already fused away** into `where`. Validates register-fusion priority. |
+| `flame` | 552.3 | 12.6 (12.6) | 20.7 (`zeros_like`/`zeros`) | 6.3 / 6.3 | Mixed masks and symbolic constructors. |
+| `astropy_models` | 1,686.1 | 0.0 | 25.2 (`mgrid` 16.8, `zeros` 8.4) | 33.6 / 33.6 | Modest symbolic grid and coordinate arrays. |
+| `particle_filter` | 2,342.7 | 4.0 (4.0) | 31.2 (`zeros` 16.0, `arange` 15.2) | 0.8 / 0.8 | Small symbolic and mask share. |
+| `pvlib_solar` | 21,190.1 | 6.3 (6.3) | 16.8 (`np.empty`) | 0.0 | Overwhelmingly dense transcendental `float64`; serves as dense regression guard. |
+
+Library-delegated programs (`pandas_sales`, `pandas_filter`, and `skimage_pipeline`) record 0 MB inside `LazyArray` because pandas and scikit-image call real NumPy internally. The PDE and scientific corpus contains almost no true categorical/dictionary columns or decimal-rounded `float64` columns. Follow-up subtasks #596 and #597 therefore need standalone lazy tabular benchmarks.
+
+### Representative tabular benchmark schema and native rooflines ($N = 16\text{M}$)
+
+`delivery/apps/pandas_sales.py` defines seven realistic columns that map directly onto every compressed representation:
+
+- `time` (sorted seconds since epoch) → ~8-bit delta `BITPACKED_INT`
+- `store` (200 stores) → 8-bit FOR `BITPACKED_INT` or `uint8` `DICTIONARY`
+- `category` (30 categories) → `uint8` `DICTIONARY`
+- `customer` (`0..400K`) → 19-bit FOR `BITPACKED_INT`
+- `quantity` (`-1..7`) → 4-bit FOR `BITPACKED_INT` or `uint8` `DICTIONARY`
+- `discount` (71 values, 2 decimals) → `uint8` `DICTIONARY` or 7-bit `ALP_FLOAT`
+- `price` (2-decimal `float64`) → ~16-bit `ALP_FLOAT`
+- Filter `(quantity > 0) & (price <= 900.0)` → 1-bit `BITMASK`
+
+The table below measures $N = 16\text{M}$ elements (128 MB `float64`/`int64`, 16 MB dense `bool`, 2 MB packed `BITMASK`) natively on both architectures, comparing plain NumPy, `hotkernels.install()` (where hooked), and the compressed proxy or DRAM roofline:
+
+| Operation ($N = 16\text{M}$) | M1 Pro NumPy | M1 Pro `install()` | M1 Pro compressed / roofline | i5-14600KF NumPy | i5-14600KF `install()` | i5-14600KF compressed / roofline |
+|---|---:|---:|---:|---:|---:|---:|
+| `m1 & m2` (16 MB → 2 MB) | 0.86 ms | — | 0.07 ms (**12.3x**) | 1.29 ms | — | 0.08 ms (**16.1x**) |
+| `any(all-False)` | 0.24 ms | — | 0.03 ms (**8.0x**) | 0.15 ms | — | 0.03 ms (**5.0x**) |
+| `count_nonzero(m50)` / `sum(m50)` | 0.57 / 3.29 ms | — | ~0.03–0.04 ms (**14x–100x**) | 0.40 / 3.34 ms | — | ~0.03–0.04 ms (**10x–110x**) |
+| `flatnonzero(m5)` (5% sel) | 13.67 ms | 1.09 ms | ~0.35–0.45 ms (~**2.5x–3.1x** vs `hk`) | 10.85 ms | 0.90 ms | ~0.26–0.36 ms (~**2.5x–3.5x** vs `hk`) |
+| `x[m5]` (5% sel, uniform) | 14.27 ms | 2.75 ms | ~2.0–2.5 ms (~**1.1x–1.4x** vs `hk`) | 15.06 ms | 5.11 ms | ~3.6–4.6 ms (~**1.1x–1.4x** vs `hk`) |
+| `np.packbits` / `np.unpackbits` cost | 0.49 / 0.80 ms | — | — | 0.33 / 0.40 ms | — | — |
+| `x + np.arange(N, f64)` | 9.58 ms | — | ~3.03 ms (**3.2x**) | 32.57 ms | — | ~6.14 ms (**5.3x**) |
+| `np.zeros(N).sum()` | 4.08 ms | — | <0.005 ms (**>800x**) | 2.23 ms | — | <0.005 ms (**>400x**) |
+| Dict `exp(x) * 2 + 1` (`\|D\| = 64`) | 101.98 ms | — | 1.3 µs (**>78,000x**); 19.05 ms mat. (**5.4x**) | 76.05 ms | — | 1.1 µs (**>69,000x**); 32.49 ms mat. (**2.3x**) |
+| Dict `unique` (`\|D\| = 64`) | 200.54 ms | — | <10 µs (**>20,000x**) | 64.45 ms | — | <10 µs (**>6,000x**) |
+| Dict `bincount(u8) @ pal` (non-exact `f64`) | 3.06 ms | 2.20 ms (`sum_f64`) | 3.70 ms (**0.59x vs `hk`!**) | 5.29 ms | 4.32 ms (`sum_f64`) | 3.39 ms (**1.27x vs `hk`**) |
+| RLE `sum` (`R = 16K`, `int64`) | 2.96 ms | — | 9.3 µs (**318x**) | 5.17 ms | — | 5.7 µs (**907x**) |
+| RLE `cumsum` (`R = 16K`) | 56.25 ms | — | <0.1 ms (**>560x**) | 35.11 ms | — | <0.1 ms (**>350x**) |
+| Narrow `i64` `sum` (128 MB) | 2.15 ms | — | `sum_u8`: 0.27 ms (**8.0x**) | 5.02 ms | — | `sum_u8`: 0.16 ms (**31.4x**, in L3) |
+| Narrow `i64` `argmax` / `> c` | 2.70 / 2.34 ms | 2.03 ms (`cnz`) | 8/12/16/20-bit: **8.0x/5.3x/4.0x/3.2x** DRAM | 5.68 / 5.36 ms | 4.55 ms (`cnz`) | 8/12/16/20-bit: **8.0x/5.3x/4.0x/3.2x** DRAM |
+
+Key findings from the measurements:
+
+- **Uniform 5% `x[m5]` vs sparse masks:** At uniform 5% selectivity, packed `compress` reads 8x less mask but still reads almost every 64-byte cache line of `x`, capping gains around 1.1x–1.4x over `hotkernels` (consistent with [polars-design.md](polars-design.md)). At <= 0.5% selectivity (like `azimint_naive`, where 72.6% of 64-bit mask words are zero) or clustered masks, skipping zero words skips cache lines of `x` and opens 2x–8x gains.
+- **Negative finding on `bincount(u8) @ pal`:** On Apple M1 Pro, `hotkernels bincount_u8 @ pal` takes 3.70 ms while `hotkernels sum_f64` takes 2.20 ms (**0.59x — slower**). Random 256-bin scatter-add runs around 4.3 GB/s versus 58.2 GB/s streaming `fadd`. On x86-64 it is only 1.27x vs `sum_f64` and 1.48x vs dense `int64` `sum`. Combined with the `dict-sum-f64` bit-exactness counterexample, #596 should not use `bincount @ pal` for default `float64` sums; for `int64` sums it should cache counts across reused queries or use register-only accumulators when `|D| <= 16`.
+- **NumPy widens narrow integers:** Plain NumPy `sum(u16)` (2.94 ms) and `sum(u8)` (3.05 ms) are slower than `sum(i64)` (2.15 ms) on M1 Pro because NumPy widens elements. `hotkernels sum_u8` reaches 0.27 ms on M1 Pro and 0.16 ms on i5-14600KF (where 16 MB fits inside the 24 MiB L3 cache). That confirms fused in-register assembly kernels are required for #597.
+- **ALP float headroom:** A 16-bit ALP block with 1% exceptions shrinks 128 MB `float64` to ~34 MB (3.76x DRAM roofline). Single-core decode stays below DRAM read bandwidth on both CPUs, but multi-core M1 Pro bandwidth saturation and exception patching can erase the margin, justifying a strict time-boxed spike.
+
+## Target benchmarks and go/no-go thresholds
+
+| Subtask | Target benchmarks | Go threshold (both ARM64 and x86-64) | No-go / fallback rule |
+|---|---|---|---|
+| **#594 `BITMASK`** | `azimint_naive`, `mandelbrot2`, `dlfs_convnet` (ReLU), plus 16M predicate chain `(x > lo) & (x < hi) & (y > 0) -> count_nonzero / nonzero / x[m]` at 0.5%, 5%, 50% selectivity | >= 1.5x on `azimint_naive` over `fuse.enable()`, >= 4.0x on 16M chained bitwise/count pipelines, >= 2.0x on sparse `nonzero` (<= 5%), <= 2% regression on dense mask-free workloads (`veros_eos`, `pvlib_solar`, `hdiff`), 100% bit-exact `.gather()`. | Keep register fusion for single-use `where(cmp, a, b)` (like `hdiff`). |
+| **#595 `SYMBOLIC`** | `perlin_noise`, `speech_mfcc`, `dlfs_convnet`, `prysm_zernike`, `veros_tke`, plus 16M `x + np.arange(N)` and `np.full` / `np.broadcast_to` pipelines | >= 2.0x on 16M `x + np.arange(N)`, >= 1.10x runtime and >= 15% peak-RSS reduction on at least two corpus programs, zero dense regression, all shortcuts registered in `laws.py`. | Exclude `symbolic-sum-const-f64` from default bit-exact mode. |
+| **#596 `DICTIONARY` and `RLE`** | New lazy tabular suite mirroring `delivery/apps/pandas_sales.py` (2M–16M rows) plus `perlin_noise` `.repeat()` | >= 5.0x on dictionary palette ufuncs (even including materialization for transcendental chains) and `unique`/`isin`; >= 10.0x on RLE reductions/scans at `R / N <= 0.01`; < 5% fallback overhead when `\|D\| / N > 0.05` or `R / N > 0.10`. | Drop `bincount @ pal` for `sum` where it is < 1.2x vs dense `hotkernels`, unless counts are reused or `\|D\| <= 16` register accumulation wins. |
+| **#597a `BITPACKED_INT`** | 16M narrow `int64` (`8, 12, 16, 20` bits) `sum`, `argmin`, `argmax`, comparison emitting `BITMASK`, `clip`, `searchsorted` (modeling `pandas_sales` and `mandelbrot2`) | Fused bitpacked kernels beat dense `hotkernels` by >= 2.0x at 8–16 bits and >= 1.5x at 20 bits at 16M DRAM-resident elements, 100% bit-exact. | Fall back to dense when block bit width `w > 24`. |
+| **#597b `ALP_FLOAT` spike** | 16M decimal `float64` (`price` 2-decimal, sensor 3-decimal, 0% and 2% exceptions) fused unpack + `sum`/`argmax`/comparison, 1-thread and 4-thread | >= 1.5x single-core AND >= 1.3x at `threads=4` over dense `hotkernels` on **both** ARM64 and x86-64, bit-exact pairwise `float64` output. | If exception patching or multi-core M1 Pro bandwidth drops fused ALP below 1.3x, close as **No-Go** and keep `float64` dense (or `DICTIONARY`/`RLE` when low-cardinality). |
+
+## Related work
+
+- **Column-oriented compressed execution:** C-Store [[5]](#ref-5) showed that running predicates and aggregations directly over RLE and dictionary-encoded columns avoids decompression traffic. MonetDB/X100 introduced PFOR and PFOR-DELTA [[6]](#ref-6) to trade a small CPU unpack cost for large RAM-to-cache bandwidth reductions.
+- **Bit-level and SIMD decoding:** BitWeaving [[7]](#ref-7) evaluates predicates directly on packed bit vectors. SIMD-BP128 [[8]](#ref-8) and FastLanes [[1]](#ref-1) organize bitpacked integers in transposed, branchless block layouts (1,024 elements in FastLanes) that decode faster than DRAM read bandwidth.
+- **Adaptive encoding and floats:** BtrBlocks [[4]](#ref-4) uses cheap sampling to pick lightweight encodings (dictionary, RLE, FOR) without compressing full columns blindly. ALP [[2]](#ref-2) encodes decimal-rounded IEEE-754 floats as bitpacked integers plus sparse exceptions.
+- **NumPy and Polars:** NumPy [[3]](#ref-3) fixes `ndarray` storage to strided dense bytes, which is why `hotkernels.install()` cannot change buffer layouts. Polars uses Arrow bitpacked masks and already beats dense byte masks on sparse `filter` ([polars-design.md](polars-design.md)).
+
+What carries over to `prototypes/lazy/` is the set of lightweight, SIMD-friendly layouts: 1-bit masks, zero-byte descriptors, Arrow-compatible RLE `run_ends`, 1,024-element L1-resident blocks, and O(1) prefix sampling. What does not carry over is database engines' tolerance for non-associative float sums or opaque storage formats: `LazyArray` must preserve NumPy's bit-exact IEEE-754 results at `.gather()` and keep the dense path unchanged.
+
+## References
+
+1. <a id="ref-1"></a>Azim Afroozeh, Peter Boncz. 2023. The FastLanes Compression Layout: Decoding > 100 Billion Integers per Second with Scalar Code. *Proceedings of the VLDB Endowment*, 16(9), 2132–2144. <https://doi.org/10.14778/3598581.3598587>. Defines the 1,024-element transposed block layout that `BITPACKED_INT` adopts for L1-resident SIMD unpacking.
+2. <a id="ref-2"></a>Azim Afroozeh, Leonardo X. Kuffo, Peter Boncz. 2023. ALP: Adaptive Lossless floating-Point Compression. *Proceedings of the ACM on Management of Data*, 1(4), 1–26. <https://doi.org/10.1145/3626717>. Defines the decimal-rounded integer plus exception encoding tested in the `ALP_FLOAT` spike.
+3. <a id="ref-3"></a>Charles R. Harris, K. Jarrod Millman, Stéfan J. van der Walt, Ralf Gommers, Pauli Virtanen, David Cournapeau et al. 2020. Array programming with NumPy. *Nature*, 585(7825), 357–362. <https://doi.org/10.1038/s41586-020-2649-2>. Defines the strided `ndarray` model and evaluation semantics that `.gather()` matches bit for bit.
+4. <a id="ref-4"></a>Maximilian Kuschewski, David Sauerwein, Adnan Alhomssi, Viktor Leis. 2023. BtrBlocks: Efficient Columnar Compression for Data Lakes. *Proceedings of the ACM on Management of Data*, 1(2), 1–26. <https://doi.org/10.1145/3589263>. Motivates fast prefix sampling before choosing a lightweight columnar encoding.
+5. <a id="ref-5"></a>Daniel Abadi, Samuel Madden, Miguel Ferreira. 2006. Integrating compression and execution in column-oriented database systems. *Proceedings of the 2006 ACM SIGMOD international conference on Management of data*, 671–682. <https://doi.org/10.1145/1142473.1142548>. Introduces direct compressed-domain execution over dictionary and RLE columns.
+6. <a id="ref-6"></a>M. Zukowski, S. Heman, N. Nes, P. Boncz. 2006. Super-Scalar RAM-CPU Cache Compression. *22nd International Conference on Data Engineering (ICDE'06)*, 59. <https://doi.org/10.1109/icde.2006.150>. Introduces PFOR and PFOR-DELTA patched frame-of-reference compression for RAM-bandwidth-bound scans.
+7. <a id="ref-7"></a>Yinan Li, Jignesh M. Patel. 2013. BitWeaving. *Proceedings of the 2013 ACM SIGMOD International Conference on Management of Data*, 289–300. <https://doi.org/10.1145/2463676.2465322>. Demonstrates word-parallel predicate evaluation directly on bit-packed vectors.
+8. <a id="ref-8"></a>D. Lemire, L. Boytsov. 2015. Decoding billions of integers per second through vectorization. *Software: Practice and Experience*, 45(1), 1–29. <https://doi.org/10.1002/spe.2203>. Establishes SIMD-BP128 vectorized integer bitpacking and unpack throughput analysis.
