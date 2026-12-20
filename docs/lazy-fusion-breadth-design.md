@@ -91,4 +91,63 @@ Inside `program_flat` and `flat_par_job`, non-contiguous operands are gathered i
 
 ## Verification and native timings
 
-Native timings and test results on ARM64 (Apple Silicon) and x86-64 (Linux) will be recorded in this section once the implementation is benchmarked on both machines.
+### Correctness checks
+
+- All 44 new kernels (`fuse_floor_v_f64`, `fuse_frac_v_f64`, and 42 `fuse_*_f32` kernels) pass `uv run judge check <name> --unlocked` natively on both ARM64 (Apple Silicon, NEON) and x86-64 (Linux, AVX2, including `vroundpd`/`vroundsd`/`vroundps`/`vroundss`).
+- All 488 tests in `tests/test_lazy_fusion_breadth.py` pass on ARM64 covering `float32` single and compound ops, NEP-50 scalar boundaries, `np.degrees`/`np.radians` rules, in-place writes, overlap handling, fault replay, 2/3/4-channel interleaved gather/scatter across lengths 1..65 and tile edges, trailing size-1 axis squeezing, disjoint channel aliasing, `floor`/`x % 1.0`/`x - np.floor(x)` lowering, `errstate` preservation, and Python/C reader parity.
+- Existing lazy prototype tests pass with `test_other_element_types_are_not_fused` updated to reflect `float32` fusion (integers and mixed `float64`/`float32` stay unfused) and `test_a_kernel_written_from_its_shape_is_called_for_it_and_gives_numpys_bits` updated to allow standalone `frac(V0)`.
+
+### Native codebase workloads (large size, quickest of 5 runs, `hotkernels.install()` active)
+
+**ARM64 (macOS, Apple Silicon, system allocator):**
+
+| Program | NumPy ms | Installed ms | Lazy ms | Fused ms | vs Lazy | vs NumPy | vs Inst. | Given up |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `perlin_noise` | 1125.88 | 426.51 | 430.46 | 197.15 | 2.18x | 5.71x | 2.16x | 0 |
+| `dlfs_convnet` | 594.91 | 512.83 | 552.23 | 594.08 | 0.93x | 1.00x | 0.86x | 32 |
+| `mpl_hillshade` | 201.10 | 185.60 | 190.60 | 183.25 | 1.04x | 1.10x | 1.01x | 0 |
+| `pvlib_solar` | 2168.74 | 2111.30 | 2099.80 | 1890.79 | 1.11x | 1.15x | 1.12x | 0 |
+| `skimage_delta_e` | 294.03 | 229.39 | 231.71 | 228.06 | 1.02x | 1.29x | 1.01x | 0 |
+| `sklearn_mlp` | 136.08 | 122.37 | 170.05 | 139.78 | 1.22x | 0.97x | 0.88x | 2 |
+| `salib_sobol` | 366.95 | 287.29 | 324.26 | 284.42 | 1.14x | 1.29x | 1.01x | 15 |
+| `prysm_zernike` | 281.32 | 283.11 | 247.30 | 240.98 | 1.03x | 1.17x | 1.17x | 14 |
+| `astropy_models` | 156.73 | 153.77 | 152.89 | 139.16 | 1.10x | 1.13x | 1.10x | 0 |
+| `speech_mfcc` | 42.56 | 43.44 | 48.50 | 48.49 | 1.00x | 0.88x | 0.90x | 0 |
+| `attention` | 29.16 | 29.79 | 29.19 | 26.82 | 1.09x | 1.09x | 1.11x | 0 |
+
+**x86-64 (Linux, pages given back):**
+
+| Program | NumPy ms | Installed ms | Lazy ms | Fused ms | vs Lazy | vs NumPy | vs Inst. | Given up |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `perlin_noise` | 2429.66 | 1552.65 | 1379.54 | 363.05 | 3.80x | 6.69x | 4.28x | 0 |
+| `dlfs_convnet` | 822.89 | 733.22 | 754.07 | 818.96 | 0.92x | 1.00x | 0.90x | 32 |
+| `mpl_hillshade` | 302.99 | 300.11 | 300.52 | 249.26 | 1.21x | 1.22x | 1.20x | 0 |
+| `pvlib_solar` | 2881.96 | 2831.91 | 2482.04 | 2229.67 | 1.11x | 1.29x | 1.27x | 0 |
+| `skimage_delta_e` | 406.80 | 395.94 | 363.87 | 350.09 | 1.04x | 1.16x | 1.13x | 0 |
+| `sklearn_mlp` | 163.18 | 151.62 | 209.45 | 158.63 | 1.32x | 1.03x | 0.96x | 2 |
+| `salib_sobol` | 784.69 | 566.61 | 600.76 | 411.51 | 1.46x | 1.91x | 1.38x | 15 |
+| `prysm_zernike` | 422.75 | 426.85 | 360.31 | 317.79 | 1.13x | 1.33x | 1.34x | 14 |
+| `astropy_models` | 205.24 | 205.17 | 157.46 | 144.69 | 1.09x | 1.42x | 1.42x | 0 |
+| `speech_mfcc` | 68.75 | 67.26 | 67.52 | 59.03 | 1.14x | 1.16x | 1.14x | 0 |
+| `attention` | 48.07 | 47.63 | 40.26 | 38.89 | 1.04x | 1.24x | 1.22x | 0 |
+
+Key effects measured against `main` on ARM64:
+- `perlin_noise` runs `fuse_frac_v_f64` 5 times (once per octave), moving from 228.17 ms (5.08x vs NumPy) to 197.15 ms (5.71x vs NumPy).
+- `mpl_hillshade` drops from 1 given-up group to 0 and writes 134.3 MB less (771.8 MB down to 637.5 MB).
+- `attention` fires `fuse_add_v_div_mul_v_sub_v_s_s_f32` inside its `float32` LayerNorm block.
+- `skimage_delta_e` stays at 0 given-up groups (228.06 ms vs 231.48 ms on `main`).
+- `dlfs_convnet`'s 32 given-up groups and `salib_sobol`'s 15 given-up groups are unchanged from `main` (unrelated columns stay declined under `walk-gathered`).
+
+### Native `float32` and `mod 1.0` microbenchmarks (4,000,000 elements, minimum of 15 runs)
+
+| Expression | ARM64 NumPy ms | ARM64 Fused ms | ARM64 Speedup | x86-64 NumPy ms | x86-64 Fused ms | x86-64 Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `f32_layernorm` | 2.00 | 1.44 | 1.39x | 4.66 | 2.29 | 2.04x |
+| `f32_adam_step` | 3.18 | 2.09 | 1.52x | 5.52 | 2.70 | 2.05x |
+| `f32_adam_v` | 1.95 | 0.78 | 2.49x | 4.81 | 1.47 | 3.26x |
+| `f32_affine` | 1.43 | 0.71 | 2.03x | 3.77 | 1.44 | 2.62x |
+| `f32_floor` | 0.49 | 0.54 | 0.90x | 0.91 | 1.06 | 0.86x |
+| `f32_mod_one` | 46.95 | 0.59 | 79.34x | 44.53 | 1.08 | 41.28x |
+| `f64_mod_one` | 48.03 | 0.94 | 51.07x | 44.50 | 2.41 | 18.43x |
+
+`f32_floor` is not marked `worth_alone`, so single-operation `np.floor` calls stay on NumPy; the kernel is used only inside compound expressions.

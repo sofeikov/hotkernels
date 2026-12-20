@@ -133,7 +133,7 @@ class TestFloat32Fusion:
         lambda m, x, y, z: (x + y) - z,
         lambda m, x, y, z: (x * y) + z,
         lambda m, x, y, z: (x / (m.abs(y) + np.float32(1.0))) + z,
-        lambda m, x, y, z: m.maximum(m.minimum(x, np.float32(2.0)), np.float32(-2.0)),
+        lambda m, x, y, z: m.maximum(np.float32(-2.0), m.minimum(np.float32(2.0), x)),
         lambda m, x, y, z: m.maximum(x, y) + m.minimum(y, z),
         lambda m, x, y, z: x * np.float32(2.5) + np.float32(1.25),
         lambda m, x, y, z: (np.float32(3.0) - x) / (y + np.float32(4.0)),
