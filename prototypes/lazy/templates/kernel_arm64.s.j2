@@ -1,19 +1,25 @@
-// void {{ name }}({% for array in arrays %}const double *{{ array }}, {% endfor %}double *out, size_t n{% for number in numbers %}, double {{ number }}{% endfor %});
+// void {{ name }}({% for array in arrays %}const {{ c_type }} *{{ array }}, {% endfor %}{{ c_type }} *out, size_t n{% for number in numbers %}, {{ c_type }} {{ number }}{% endfor %});
 // out[i] = {{ c }}
 //
-// {% for array in arrays %}x{{ loop.index0 }} = {{ array }}, {% endfor %}x{{ out }} = out, x{{ length }} = n{% for number in numbers %}, d{{ loop.index0 }} = {{ number }}{% endfor %}.
+// {% for array in arrays %}x{{ loop.index0 }} = {{ array }}, {% endfor %}x{{ out }} = out, x{{ length }} = n{% for number in numbers %}, {{ neon_scalar }}{{ loop.index0 }} = {{ number }}{% endfor %}.
 //
 // A fused kernel for the shape {{ shape }}, written by
 // prototypes/lazy/make_kernel.py from that name. Every operation is one
 // instruction that rounds once, in the order NumPy's passes make them: no
 // multiply-add, and a division is a division.
 //
-// Eight elements per iteration, four vectors of two. Every load of an
+{% if block == 8 %}// Eight elements per iteration, four vectors of two. Every load of an
 // iteration comes before its store, so out may be one of the arrays itself
 // for a length that is a multiple of eight or below eight. A remainder of 1
 // to 7 elements is one more block that ends exactly at the end of the arrays
 // and overlaps the block before it, computed from the arrays again: there
-// out must not overlap an array. Fewer than 8 elements are done one at a time.
+// out must not overlap an array. Fewer than 8 elements are done one at a time.{% else %}// {{ block }} elements per iteration, four 16-byte vectors. Every load of an
+// iteration comes before its store, so out may be one of the arrays itself
+// for a length that is a multiple of {{ block }} or below {{ block }}. A remainder of 1
+// to {{ block - 1 }} elements is one more block that ends exactly at the end of the arrays
+// and overlaps the block before it, computed from the arrays again: there
+// out must not overlap an array. Fewer than {{ block }} elements are done one at a time.{% endif %}
+
 
 .text
 .globl _{{ name }}
@@ -22,7 +28,7 @@ _{{ name }}:
     cmp     x{{ length }}, #{{ block }}
     b.lo    Lsmall
 {% for number in numbers %}
-    dup     v{{ top - loop.index0 }}.2d, v{{ loop.index0 }}.d[0]         // {{ number }} in every lane
+    dup     v{{ top - loop.index0 }}{{ neon_vec }}, v{{ loop.index0 }}.{{ neon_lane0 }}         // {{ number }} in every lane
 {% endfor %}
     sub     x8, x{{ length }}, #{{ block }}              // x8 = elements left after this block
 Lblock:
@@ -35,13 +41,13 @@ Lblock:
     add     x{{ out }}, x{{ out }}, #64
     subs    x8, x8, #{{ block }}
     b.hs    Lblock
-    adds    x8, x8, #{{ block }}              // elements left: 0 to 7
+    adds    x8, x8, #{{ block }}              // elements left: 0 to {{ block - 1 }}
     b.eq    Ldone
     sub     x9, x8, #{{ block }}              // back by what is missing from a whole block
 {% for array in arrays %}
-    add     x{{ loop.index0 }}, x{{ loop.index0 }}, x9, lsl #3
+    add     x{{ loop.index0 }}, x{{ loop.index0 }}, x9, lsl #{{ elem_shift }}
 {% endfor %}
-    add     x{{ out }}, x{{ out }}, x9, lsl #3
+    add     x{{ out }}, x{{ out }}, x9, lsl #{{ elem_shift }}
     mov     x8, #0
     b       Lblock
 Lsmall:

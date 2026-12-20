@@ -6,18 +6,18 @@
 {% if larger %}
 
 #if defined(__x86_64__)
-// `np.maximum` on x86-64: the processor's `maxpd` with a NaN of the first number carried through. A NaN if
+// `np.maximum` on x86-64: the processor's `max{{ "pd" if c_type == "double" else "ps" }}` with a NaN of the first number carried through. A NaN if
 // either is one, the first's if both are; of two zeros, the second, whichever its sign.
-static inline double larger(double x, double y) {
+static inline {{ c_type }} larger({{ c_type }} x, {{ c_type }} y) {
     return x != x ? x : (x > y ? x : y);
 }
 #else
 // `np.maximum`: the larger of two numbers; of two zeros the positive one; a NaN if either is one, the first's
 // if both are. C's `fmax` gives the number where one operand is a NaN, which is another function.
-static inline double larger(double x, double y) {
+static inline {{ c_type }} larger({{ c_type }} x, {{ c_type }} y) {
     if (x > y) return x;
     if (y > x) return y;
-    if (x == y) return x != 0.0 ? x : x + y;
+    if (x == y) return x != {{ zero }} ? x : x + y;
     return x != x ? x : y;
 }
 #endif
@@ -25,18 +25,18 @@ static inline double larger(double x, double y) {
 {% if smaller %}
 
 #if defined(__x86_64__)
-// `np.minimum` on x86-64: the processor's `minpd` with a NaN of the first number carried through. A NaN if
+// `np.minimum` on x86-64: the processor's `min{{ "pd" if c_type == "double" else "ps" }}` with a NaN of the first number carried through. A NaN if
 // either is one, the first's if both are; of two zeros, the second, whichever its sign.
-static inline double smaller(double x, double y) {
+static inline {{ c_type }} smaller({{ c_type }} x, {{ c_type }} y) {
     return x != x ? x : (x < y ? x : y);
 }
 #else
 // `np.minimum`: the smaller of two numbers; of two zeros the negative one; a NaN if either is one, the first's
 // if both are.
-static inline double smaller(double x, double y) {
+static inline {{ c_type }} smaller({{ c_type }} x, {{ c_type }} y) {
     if (x < y) return x;
     if (y < x) return y;
-    if (x == y) return x != 0.0 ? x : -((-x) + (-y));
+    if (x == y) return x != {{ zero }} ? x : -((-x) + (-y));
     return x != x ? x : y;
 }
 #endif
@@ -44,12 +44,12 @@ static inline double smaller(double x, double y) {
 
 void {{ name }}(
 {% for array in arrays %}
-    const double *{{ array }},
+    const {{ c_type }} *{{ array }},
 {% endfor %}
-    double *out,
+    {{ c_type }} *out,
     size_t n{{ "," if numbers }}
 {% for number in numbers %}
-    double {{ number }}{{ "," if not loop.last }}
+    {{ c_type }} {{ number }}{{ "," if not loop.last }}
 {% endfor %}
 ) {
     for (size_t i = 0; i < n; i++) {

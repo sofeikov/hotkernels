@@ -69,8 +69,8 @@ POSIX_FLAGS = ("-pthread",)
 MACOS_FLAGS = ("-undefined", "dynamic_lookup")
 # The headers a `naive.c` counts on, which the judge supplies with the prototype it generates.
 NAIVE_HEADERS = ("stddef.h", "stdint.h", "stdbool.h")
-# The element type every argument of a fused kernel has.
-ELEMENT_TYPE = "f64"
+# The element types a fused kernel may have.
+ELEMENT_TYPES = ("f64", "f32")
 # What a reduction returns and what any other fused kernel returns, as a spec names them.
 RETURNS_NUMBER, RETURNS_NOTHING = "f64", "void"
 
@@ -100,6 +100,8 @@ class Fused:
     scalars: int
     # True for a kernel that returns one number, False for one that fills an output array.
     reduces: bool
+    # Element type name: "f64" or "f32".
+    dtype: str = "f64"
 
     @property
     def source(self) -> Path:
@@ -113,7 +115,7 @@ def read(directory: Path) -> Fused:
 
     `_fused.c` calls every kernel one way: its input arrays first, then the
     output array unless it returns a number, then the length, then its
-    numbers. All of them are float64.
+    numbers. All arguments share one element type, float64 or float32.
 
     Args:
         directory: The kernel's directory.
@@ -129,10 +131,14 @@ def read(directory: Path) -> Fused:
     vectors, scalars = kinds.count(In), kinds.count(Scalar)
     reduces = spec.returns == RETURNS_NUMBER
     expected = [In] * vectors + ([] if reduces else [Out]) + [Size] + [Scalar] * scalars
-    typed = all(arg.dtype == ELEMENT_TYPE for arg in spec.args if not isinstance(arg, Size))
+    non_size = [arg for arg in spec.args if not isinstance(arg, Size)]
+    dtype = non_size[0].dtype if non_size else "f64"
+    typed = dtype in ELEMENT_TYPES and all(arg.dtype == dtype for arg in non_size)
+    if reduces and dtype != "f64":
+        typed = False
     if kinds != expected or not typed or spec.returns not in (RETURNS_NUMBER, RETURNS_NOTHING) or vectors < 1:
-        raise BadSpec(f"{spec.name}: a fused kernel takes float64 arrays, then its output, its length and its numbers")
-    return Fused(spec.name, directory, spec, vectors, scalars, reduces)
+        raise BadSpec(f"{spec.name}: a fused kernel takes float64 or float32 arrays, then its output, its length and its numbers")
+    return Fused(spec.name, directory, spec, vectors, scalars, reduces, dtype)
 
 
 def kernels() -> list[Fused]:

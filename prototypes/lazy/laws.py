@@ -102,6 +102,8 @@ class Table(enum.StrEnum):
     COMMUTATIVE = enum.auto()
     # NumPy's scalar types that are a number to a kernel by their float.
     WHOLE_SCALARS = enum.auto()
+    # The divisors of `%` that compute `x - np.floor(x)` bit for bit.
+    MOD_ONE_DIVISORS = enum.auto()
 
 
 class Limit(enum.StrEnum):
@@ -459,6 +461,16 @@ LAWS: tuple[Law, ...] = (
         condition="float64",
         written=lambda x, y: x ** 2.0 + y, computed=lambda x, y: np.square(x) + y, arrays=2,
         table=Table.SQUARE_EXPONENTS, entries=((2.0, None),), unlimited=SAME_INSTRUCTION),
+    Law(name="mod-one", kind=Kind.READING,
+        statement="x % 1 is x - np.floor(x)",
+        condition="float64 or float32; divisor is integer 1",
+        written=lambda x, y: (x % 1) + y, computed=lambda x, y: (x - np.floor(x)) + y, arrays=2,
+        table=Table.MOD_ONE_DIVISORS, entries=((1, None),), unlimited=SAME_INSTRUCTION),
+    Law(name="mod-one-float", kind=Kind.READING,
+        statement="x % 1.0 is x - np.floor(x)",
+        condition="float64 or float32; divisor is float 1.0",
+        written=lambda x, y: (x % 1.0) + y, computed=lambda x, y: (x - np.floor(x)) + y, arrays=2,
+        table=Table.MOD_ONE_DIVISORS, entries=((1.0, None),), unlimited=SAME_INSTRUCTION),
     Law(name=ReadByCode.SQUARE_PRODUCT, kind=Kind.READING,
         statement="x * x is the square of x",
         condition="float64; both operands the same array",

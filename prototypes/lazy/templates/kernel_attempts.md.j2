@@ -4,7 +4,7 @@ The kernel's spec is not on `main` yet, so the judge is run with `--unlocked`.
 
 ## 1. The loop `make_kernel.py` writes for the shape
 
-- **Idea:** `{{ shape }}` as {{ operations }} instruction{{ "s" if operations > 1 }} on four vectors of two per iteration, each rounding once, in the order of NumPy's passes; every load of an iteration before its store. A remainder of 1 to 7 elements is one more block that ends exactly at the end of the arrays, and fewer than 8 elements are done one at a time. Written by `prototypes/lazy/make_kernel.py`, not by hand.
+- **Idea:** `{{ shape }}` as {{ operations }} instruction{{ "s" if operations > 1 }} on four vectors ({{ block }} elements) per iteration, each rounding once, in the order of NumPy's passes; every load of an iteration before its store. A remainder of 1 to {{ block - 1 }} elements is one more block that ends exactly at the end of the arrays, and fewer than {{ block }} elements are done one at a time. Written by `prototypes/lazy/make_kernel.py`, not by hand.
 - **check:** pass
 - **compare:** n/a (first version)
 - **Kept:** yes

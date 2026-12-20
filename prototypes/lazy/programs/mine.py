@@ -151,7 +151,7 @@ class _Miner:
             home.ns += ns
             label = IN_EXPRESSIONS
         elif node.kind == rules.ELEMENTWISE:
-            simple = node.dtype == fuse.FLOAT64 and node.name in _SIMPLE_NAMES
+            simple = node.dtype in fuse.FUSIBLE_DTYPES and node.name in _SIMPLE_NAMES
             label = SIMPLE if simple else OTHER_ELEMENTWISE
             if not simple:
                 key = f"{node.name} {node.dtype}"
