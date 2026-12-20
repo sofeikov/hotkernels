@@ -1772,6 +1772,8 @@ DEFAULT_ASYNC_DISPATCH = False
 DEFAULT_ASYNC_MIN_ELEMENTS = 32_768
 # Maximum number of live in-flight async jobs before new boundaries wait for gather() or sync.
 ASYNC_MAX_INFLIGHT = 64
+# Hard cap on total un-gathered async jobs (including already-reaped finished jobs).
+ASYNC_MAX_RETAINED = 1024
 # Maximum entries retained in the lightweight elementwise depth tracker before clearing.
 ASYNC_DEPTH_LIMIT = 8192
 # Lines of the program remembered at most as ones whose kernel raised an exception NumPy reports.
@@ -4734,12 +4736,14 @@ class _AsyncJob:
 
     __slots__ = ("node_number", "capsule", "result_kind", "out", "commit_base", "target",
                  "watched", "names", "inner_numbers", "shape", "guarded", "guards_released",
-                 "released", "root_ref", "result_array")
+                 "released", "root_ref", "result_array", "direct_commit", "reaped",
+                 "reaped_committed")
 
     def __init__(self, node_number: int, capsule: Any, result_kind: str, out: np.ndarray | None,
                  commit_base: np.ndarray | None, target: ViewOf | None, watched: int,
                  names: tuple[str, ...], inner_numbers: frozenset[int], shape: tuple[int, ...],
-                 guarded: tuple[np.ndarray, ...], root_node: Node) -> None:
+                 guarded: tuple[np.ndarray, ...], root_node: Node,
+                 direct_commit: bool = False) -> None:
         """Record an enqueued background job and attach a weakref cleanup hook to `root_node`.
 
         Args:
@@ -4755,6 +4759,7 @@ class _AsyncJob:
             shape: Shape of the expression.
             guarded: Plain `np.ndarray` inputs whose `WRITEABLE` flag was cleared.
             root_node: Root `Node` (held weakly only).
+            direct_commit: True when the worker writes directly into `commit_view` without a temp copy.
         """
         self.node_number = node_number
         self.capsule = capsule
@@ -4769,6 +4774,9 @@ class _AsyncJob:
         self.guarded = guarded
         self.guards_released = False
         self.released = False
+        self.direct_commit = direct_commit
+        self.reaped = False
+        self.reaped_committed = False
         # The array representing this job's result for downstream async chaining.
         # Uncommitted `Result.STORE` holds only the written slice in `out`, never the full array.
         self.result_array: np.ndarray | None = commit_base if result_kind == Result.STORE else out
@@ -4875,7 +4883,8 @@ class _AsyncGroup:
             node.value = job.out
         else:
             old = node.args[0]
-            if committed and job.commit_base is not None:
+            effective_committed = bool(committed or job.direct_commit)
+            if effective_committed and job.commit_base is not None:
                 old.value = None
                 node.value = job.commit_base
                 evaluate.WRITES["in_place"] += 1
@@ -5009,16 +5018,46 @@ def _async_check_commit(root: Node, group: _Group) -> tuple[np.ndarray | None, n
     return group.target.of(base), base
 
 
-def _async_audit_info() -> tuple[dict[int, int], dict[int, set[int]], int]:
-    """Report extra array references, view links, and eager outputs held by async dispatch.
+def _reap_done_async_jobs() -> int:
+    """Release guards, C kept refs, and committed temp buffers of finished jobs without blocking.
 
     Returns:
-        `(extra_refs, extra_views, extra_boundary_bytes)` containing only plain integers and sets of ints,
-        so `graph.pending_memory_audit()` retains no array references.
+        Number of newly reaped finished jobs.
     """
+    if _fused is None or not _async_inflight:
+        return 0
+    reap = getattr(_fused, "async_reap_done", None)
+    if reap is None:
+        return 0
+    reaped_count = 0
+    for job in list(_async_inflight.values()):
+        if job.reaped or job.released or job.capsule is None:
+            continue
+        done, committed, faulted, declined = reap(job.capsule)
+        if not done:
+            continue
+        job.reaped = True
+        effective_committed = bool((committed or job.direct_commit) and not faulted and not declined)
+        job.reaped_committed = effective_committed
+        job.release_guards()
+        if faulted or declined or (job.result_kind == Result.STORE and effective_committed):
+            job.out = None
+        reaped_count += 1
+    return reaped_count
+
+
+def _async_audit_info() -> tuple[dict[int, int], dict[int, set[int]], int, set[int]]:
+    """Report extra array references, view links, eager outputs, and committed stores held by async dispatch.
+
+    Returns:
+        `(extra_refs, extra_views, extra_boundary_bytes, skip_boundary_nodes)` containing only plain
+        integers and sets of ints, so `graph.pending_memory_audit()` retains no array references.
+    """
+    _reap_done_async_jobs()
     extra_refs: dict[int, int] = {}
     extra_views: dict[int, set[int]] = {}
     extra_boundary = 0
+    skip_boundary_nodes: set[int] = set()
 
     def _record_array(obj: Any) -> None:
         """Record one exact ndarray slot or its `.base` view chain."""
@@ -5062,8 +5101,10 @@ def _async_audit_info() -> tuple[dict[int, int], dict[int, set[int]], int]:
                 _record_obj(kept)
         if job.result_kind == Result.ARRAY and job.out is not None and job.out.nbytes >= graph.WATERMARK_MIN_BYTES:
             extra_boundary += job.out.nbytes
+        if job.result_kind == Result.STORE and job.reaped_committed:
+            skip_boundary_nodes.add(job.node_number)
     entry = job = arr = kept = None
-    return extra_refs, extra_views, extra_boundary
+    return extra_refs, extra_views, extra_boundary, skip_boundary_nodes
 
 
 def _try_submit_async(root: Node) -> bool:
@@ -5077,7 +5118,11 @@ def _try_submit_async(root: Node) -> bool:
     """
     if _fused is None or root.number in _async_inflight or root.origin in _flagged:
         return False
-    if len(_async_inflight) >= ASYNC_MAX_INFLIGHT:
+    _reap_done_async_jobs()
+    if len(_async_inflight) >= ASYNC_MAX_RETAINED:
+        return False
+    active_count = sum(1 for item in _async_inflight.values() if not item.reaped)
+    if active_count >= ASYNC_MAX_INFLIGHT:
         return False
     local_todo = _async_collect_local(root)
     if not local_todo:
@@ -5127,6 +5172,7 @@ def _try_submit_async(root: Node) -> bool:
     out: np.ndarray | None = None
     commit_view: np.ndarray | None = None
     commit_base: np.ndarray | None = None
+    direct_commit = False
     capsule: Any = None
     if group.kernel is not None:
         guarded = _guard_inputs(operands)
@@ -5160,16 +5206,28 @@ def _try_submit_async(root: Node) -> bool:
                     commit_base = old_job.result_array
                     commit_view = group.target.of(commit_base)
         dep_tuple = tuple(deps.values()) if deps else None
-        like = _out_of_order(operands, target_shape)
-        out = np.empty_like(like) if like is not None else np.empty(target_shape)
+        watched = group.watched & group.can_raise
         guard_list = [op for op in operands if type(op) is np.ndarray and not _shares_base(op, commit_base)]
         guarded = _guard_inputs(guard_list, exclude=commit_base)
-        if commit_view is not None and commit_base is not None:
-            capsule = _fused.async_submit_program(group.compiled, operands, out, BLOCK_ELEMENTS,
-                                                  group.watched & group.can_raise, dep_tuple, commit_view, commit_base)
-        else:
-            capsule = _fused.async_submit_program(group.compiled, operands, out, BLOCK_ELEMENTS,
-                                                  group.watched & group.can_raise, dep_tuple)
+        if (commit_view is not None and commit_base is not None and watched == 0
+                and commit_view.flags.writeable
+                and not any(_shares_base(op, commit_base) for op in operands)):
+            capsule = _fused.async_submit_program(group.compiled, operands, commit_view, BLOCK_ELEMENTS, 0, dep_tuple)
+            if capsule is not None:
+                out = commit_view
+                direct_commit = True
+        if capsule is None:
+            like = _out_of_order(operands, target_shape)
+            out = np.empty_like(like) if like is not None else np.empty(target_shape)
+            if commit_view is not None and commit_base is not None:
+                capsule = _fused.async_submit_program(group.compiled, operands, out, BLOCK_ELEMENTS,
+                                                      watched, dep_tuple, commit_view, commit_base)
+            else:
+                capsule = _fused.async_submit_program(group.compiled, operands, out, BLOCK_ELEMENTS,
+                                                      watched, dep_tuple)
+        if (capsule is not None and not direct_commit and commit_base is not None
+                and hasattr(_fused, "async_has_commit") and not _fused.async_has_commit(capsule)):
+            commit_base = None
     else:
         like = _out_of_order(operands, group.shape)
         out = np.empty_like(like) if like is not None else np.empty(group.shape)
@@ -5183,7 +5241,7 @@ def _try_submit_async(root: Node) -> bool:
     inner_numbers = frozenset(m.number for m in group.members)
     job = _AsyncJob(root.number, capsule, group.result, out, commit_base, group.target,
                     group.watched & group.can_raise, tuple(group.names), inner_numbers, group.shape,
-                    guarded, root)
+                    guarded, root, direct_commit=direct_commit)
     _async_inflight[root.number] = job
     if group.result == Result.ARRAY and out is not None:
         graph.note_extra_boundary_bytes(out.nbytes)
@@ -5202,7 +5260,13 @@ def _on_deferred(node: Node) -> None:
     global _async_in_hook
     if not _async_enabled or _async_in_hook or graph.observer is not None:
         return
-    if _fused is None or len(_async_inflight) >= ASYNC_MAX_INFLIGHT:
+    if _fused is None:
+        return
+    _reap_done_async_jobs()
+    if len(_async_inflight) >= ASYNC_MAX_RETAINED:
+        return
+    active_count = sum(1 for item in _async_inflight.values() if not item.reaped)
+    if active_count >= ASYNC_MAX_INFLIGHT:
         return
     _async_in_hook = True
     try:
@@ -5271,7 +5335,8 @@ def _async_cancel_all() -> None:
         if (not job.released and job.capsule is not None and job.result_kind == Result.STORE
                 and job.commit_base is not None and _fused is not None and hasattr(_fused, "async_wait")):
             _raised, faulted, _dep_faulted, declined, committed, _total = _fused.async_wait(job.capsule)
-            if committed and not faulted and not declined:
+            effective_committed = bool(committed or job.direct_commit)
+            if effective_committed and not faulted and not declined:
                 root = job.root_ref() if job.root_ref is not None else None
                 if root is not None and root.pending:
                     old = root.args[0]
@@ -5345,6 +5410,7 @@ def async_sync() -> None:
     if _fused is None or not hasattr(_fused, "async_drain"):
         return
     _fused.async_drain()
+    _reap_done_async_jobs()
     for job in list(_async_inflight.values()):
         if _fused.async_is_done(job.capsule):
             job.release_guards()

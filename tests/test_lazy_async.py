@@ -566,6 +566,9 @@ def test_async_watermark_stencil_does_not_recompute_inner_nodes(built_fused: str
         la, lb, lc, ld = lnp.asarray(a0), lnp.asarray(b0), lnp.asarray(c0), lnp.asarray(d0)
         lu = lnp.array(u0)
         for step in range(16):
+            # Pass a fresh unheld copy per step so the watermark genuinely triggers even with write deduplication.
+            la = lnp.asarray(a0.copy())
+            lb = lnp.asarray(b0.copy())
             if step % 2 == 0:
                 lu[1:-1, 1:-1] = 0.25 * (
                     la[:-2, 1:-1] + lb[2:, 1:-1] + lc[1:-1, :-2] + ld[1:-1, 2:]
@@ -774,3 +777,250 @@ def test_fork_safety_with_multicore_async_and_pool(built_fused: str | None) -> N
     )
     proc = subprocess.run([os.sys.executable, "-c", script], timeout=20, check=False, capture_output=True, text=True)
     assert proc.returncode == 0, f"fork test failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+
+
+def test_async_reap_done_frees_committed_temp_and_unlocks_inputs(built_fused: str | None) -> None:
+    """Finished committed `Result.STORE` jobs are reaped non-blockingly, dropping temp buffers and guards."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    lnp = get_lazy()
+    rng = np.random.default_rng(21)
+    a0 = rng.standard_normal((512, 512))
+    b0 = rng.standard_normal((512, 512))
+    c0 = rng.standard_normal((512, 512))
+    d0 = rng.standard_normal((512, 512))
+    u0 = rng.standard_normal((512, 512))
+    u_ref = u0.copy()
+    for step in range(40):
+        if step % 2 == 0:
+            u_ref[1:-1, 1:-1] = 0.25 * (a0[:-2, 1:-1] + b0[2:, 1:-1] + c0[1:-1, :-2] + d0[1:-1, 2:])
+        else:
+            u_ref[1:-1, 1:-1] = 0.25 * (a0[:-2, 1:-1] - b0[2:, 1:-1] + c0[1:-1, :-2] - d0[1:-1, 2:])
+
+    fuse.enable(install=False, pool=True, pool_bytes=32 * 1024 * 1024, threads=1, async_dispatch=True,
+                memory_watermark=0)
+    try:
+        fuse.reset_pool_stats()
+        fuse.reset_async_stats()
+        la, lb, lc, ld = lnp.asarray(a0), lnp.asarray(b0), lnp.asarray(c0), lnp.asarray(d0)
+        lu = lnp.array(u0)
+        for step in range(40):
+            if step % 2 == 0:
+                lu[1:-1, 1:-1] = 0.25 * (la[:-2, 1:-1] + lb[2:, 1:-1] + lc[1:-1, :-2] + ld[1:-1, 2:])
+            else:
+                lu[1:-1, 1:-1] = 0.25 * (la[:-2, 1:-1] - lb[2:, 1:-1] + lc[1:-1, :-2] - ld[1:-1, 2:])
+        fuse.async_sync()
+        reaped = [job for job in fuse._async_inflight.values() if job.reaped]
+        assert len(reaped) == 40
+        assert all(job.out is None for job in reaped if job.result_kind == fuse.Result.STORE and job.reaped_committed)
+        assert a0.flags.writeable is True
+        pstats = fuse.pool_stats()
+        got = lu.gather()
+    finally:
+        fuse.disable()
+
+    _assert_bit_equal(got, u_ref)
+    assert pstats["evicted"] == 0
+
+
+def test_chained_writes_deduplicated_in_watermark_audit(built_fused: str | None) -> None:
+    """Chained in-place writes on user-held arrays count once, avoiding spurious watermark flushes."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    lnp = get_lazy()
+    rng = np.random.default_rng(22)
+    a0 = rng.standard_normal((512, 512))
+    b0 = rng.standard_normal((512, 512))
+    c0 = rng.standard_normal((512, 512))
+    d0 = rng.standard_normal((512, 512))
+    u0 = rng.standard_normal((512, 512))
+    u_ref = u0.copy()
+    for step in range(40):
+        if step % 2 == 0:
+            u_ref[1:-1, 1:-1] = 0.25 * (a0[:-2, 1:-1] + b0[2:, 1:-1] + c0[1:-1, :-2] + d0[1:-1, 2:])
+        else:
+            u_ref[1:-1, 1:-1] = 0.25 * (a0[:-2, 1:-1] - b0[2:, 1:-1] + c0[1:-1, :-2] - d0[1:-1, 2:])
+
+    # 40 * 2 MiB = 80 MiB >> 16 MiB watermark, yet all inputs are user-held and only one target array exists.
+    fuse.enable(install=False, pool=False, threads=1, async_dispatch=True, memory_watermark=16 * 1024 * 1024)
+    try:
+        graph.reset_pending_bytes()
+        graph.reset_watermark_stats()
+        la, lb, lc, ld = lnp.asarray(a0), lnp.asarray(b0), lnp.asarray(c0), lnp.asarray(d0)
+        lu = lnp.array(u0)
+        for step in range(40):
+            if step % 2 == 0:
+                lu[1:-1, 1:-1] = 0.25 * (la[:-2, 1:-1] + lb[2:, 1:-1] + lc[1:-1, :-2] + ld[1:-1, 2:])
+            else:
+                lu[1:-1, 1:-1] = 0.25 * (la[:-2, 1:-1] - lb[2:, 1:-1] + lc[1:-1, :-2] - ld[1:-1, 2:])
+        got = lu.gather()
+        wm_stats = graph.watermark_stats()
+    finally:
+        fuse.disable()
+
+    _assert_bit_equal(got, u_ref)
+    assert wm_stats["flushes"] == 0
+
+
+def test_store_direct_commit_parallel_copy_and_has_commit_fallback(built_fused: str | None) -> None:
+    """`Result.STORE` skips temp copy when safe, parallelizes 2D/3D commit copy, and falls back when uncopyable."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    lnp = get_lazy()
+    rng = np.random.default_rng(23)
+
+    # 1. Direct commit under `np.errstate(all='ignore')` with threads=1 and threads=4.
+    a2 = rng.standard_normal((512, 512))
+    b2 = rng.standard_normal((512, 512))
+    u2 = rng.standard_normal((512, 512))
+    ref2 = u2.copy()
+    ref2[1:-1, 1:-1] = a2[1:-1, 1:-1] * b2[1:-1, 1:-1] + 1.0
+    for threads in (1, 4):
+        fuse.enable(install=False, threads=threads, async_dispatch=True)
+        try:
+            with np.errstate(all="ignore"):
+                lu = lnp.array(u2)
+                la, lb = lnp.asarray(a2), lnp.asarray(b2)
+                lu[1:-1, 1:-1] = la[1:-1, 1:-1] * lb[1:-1, 1:-1] + 1.0
+                job = fuse._async_inflight.get(lu._node.number)
+                assert job is not None
+                assert job.direct_commit is True
+                assert job.commit_base is not None
+                if not job.reaped:
+                    assert job.out is not None and job.out.base is job.commit_base
+                got = lu.gather()
+            _assert_bit_equal(got, ref2)
+        finally:
+            fuse.disable()
+
+    # 2. Watched default errstate with threads=4 exercises parallel 2D and 3D `async_copy_rows`.
+    a3 = rng.standard_normal((24, 64, 160))
+    b3 = rng.standard_normal((24, 64, 160))
+    u3 = rng.standard_normal((24, 64, 160))
+    ref3 = u3.copy()
+    ref3[1:-1, 1:-1, 1:-1] = a3[1:-1, 1:-1, 1:-1] * 2.0 + b3[1:-1, 1:-1, 1:-1]
+    fuse.enable(install=False, threads=4, async_dispatch=True)
+    try:
+        lu2 = lnp.array(u2)
+        lu2[1:-1, 1:-1] = lnp.asarray(a2)[1:-1, 1:-1] * lnp.asarray(b2)[1:-1, 1:-1] + 1.0
+        _assert_bit_equal(lu2.gather(), ref2)
+
+        lu3 = lnp.array(u3)
+        lu3[1:-1, 1:-1, 1:-1] = lnp.asarray(a3)[1:-1, 1:-1, 1:-1] * 2.0 + lnp.asarray(b3)[1:-1, 1:-1, 1:-1]
+        _assert_bit_equal(lu3.gather(), ref3)
+    finally:
+        fuse.disable()
+
+    # 3. Non-contiguous last-axis slice write falls back to `has_commit=False` instead of declining.
+    a_str = rng.standard_normal((300, 300))
+    b_str = rng.standard_normal((300, 300))
+    u_str = rng.standard_normal((300, 600))
+    ref_str = u_str.copy()
+    ref_str[:, ::2] = a_str * 2.0 + b_str
+    fuse.enable(install=False, threads=1, async_dispatch=True)
+    try:
+        fuse.reset_async_stats()
+        lu_str = lnp.array(u_str)
+        lu_str[:, ::2] = lnp.asarray(a_str) * 2.0 + lnp.asarray(b_str)
+        job = fuse._async_inflight.get(lu_str._node.number)
+        assert job is not None
+        assert job.commit_base is None
+        assert job.result_array is None
+        assert fuse._fused.async_has_commit(job.capsule) is False
+        assert fuse.async_stats().submitted == 1
+        _assert_bit_equal(lu_str.gather(), ref_str)
+    finally:
+        fuse.disable()
+
+
+def test_async_multicore_reductions_bit_exact(built_fused: str | None) -> None:
+    """Async `reduce` and `reduce_program` with `threads=4` match NumPy bit-for-bit."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    lnp = get_lazy()
+    rng = np.random.default_rng(24)
+    a = rng.standard_normal(262_145)
+    b = rng.standard_normal(262_145)
+    c = rng.standard_normal(262_145)
+
+    fuse.enable(install=False, threads=4, async_dispatch=True)
+    try:
+        fuse._fused.set_parallel_threshold(131_072)
+        fuse.reset_async_stats()
+        la, lb, lc = lnp.asarray(a), lnp.asarray(b), lnp.asarray(c)
+        r_sq = lnp.sum(la * la)
+        r_prog = lnp.sum(la * lb + lc * 2.0)
+        r_mean = lnp.mean(la * lb + lc * 2.0)
+        assert fuse.async_stats().submitted == 3
+        _assert_bit_equal(r_sq.gather(), np.sum(a * a))
+        _assert_bit_equal(r_prog.gather(), np.sum(a * b + c * 2.0))
+        _assert_bit_equal(r_mean.gather(), np.mean(a * b + c * 2.0))
+    finally:
+        fuse.disable()
+
+
+def test_four_way_multicore_async_watermark_replay(built_fused: str | None) -> None:
+    """Compose `threads=4`, `async_dispatch=True`, triggered watermark, and PEP 523 `replay`."""
+    if built_fused is not None:
+        pytest.skip(built_fused)
+    from prototypes.lazy import replay
+
+    lnp = get_lazy()
+    rng = np.random.default_rng(25)
+    a0 = rng.standard_normal((512, 512))
+    b0 = rng.standard_normal((512, 512))
+    c0 = rng.standard_normal((512, 512))
+    d0 = rng.standard_normal((512, 512))
+    u0 = rng.standard_normal((512, 512))
+
+    def hot_fn(xp: Any, x: Any, y: Any) -> Any:
+        """Simple function warmed up and executed through PEP 523 replay."""
+        return (x * 1.5 + y * 0.5) - x * 0.25
+
+    ref_hot = hot_fn(np, a0, b0)
+    ref_u = u0.copy()
+    for step in range(12):
+        if step % 2 == 0:
+            ref_u[1:-1, 1:-1] = 0.25 * (a0[:-2, 1:-1] + b0[2:, 1:-1] + c0[1:-1, :-2] + d0[1:-1, 2:])
+        else:
+            ref_u[1:-1, 1:-1] = 0.25 * (a0[:-2, 1:-1] - b0[2:, 1:-1] + c0[1:-1, :-2] - d0[1:-1, 2:])
+    ref_sum = np.sum(ref_u * 2.0 + 1.0)
+
+    replay_active = replay.enable() if replay._replay is not None else False
+    fuse.enable(install=False, pool=True, threads=4, async_dispatch=True, memory_watermark=8 * 1024 * 1024)
+    try:
+        fuse._fused.set_parallel_threshold(131_072)
+        graph.reset_pending_bytes()
+        graph.reset_watermark_stats()
+        fuse.reset_async_stats()
+
+        for _ in range(5):
+            # PEP 523 replay can return a materialized `np.ndarray` directly after warmup.
+            res_hot = hot_fn(lnp, lnp.asarray(a0), lnp.asarray(b0))
+            got_hot = res_hot.gather() if hasattr(res_hot, "gather") else res_hot
+            _assert_bit_equal(got_hot, ref_hot)
+
+        lu = lnp.array(u0)
+        lc, ld = lnp.asarray(c0), lnp.asarray(d0)
+        for step in range(12):
+            # Fresh unheld arrays trigger watermark flushes alongside async chained stores.
+            la_step = lnp.asarray(a0.copy())
+            lb_step = lnp.asarray(b0.copy())
+            if step % 2 == 0:
+                lu[1:-1, 1:-1] = 0.25 * (la_step[:-2, 1:-1] + lb_step[2:, 1:-1] + lc[1:-1, :-2] + ld[1:-1, 2:])
+            else:
+                lu[1:-1, 1:-1] = 0.25 * (la_step[:-2, 1:-1] - lb_step[2:, 1:-1] + lc[1:-1, :-2] - ld[1:-1, 2:])
+        total = lnp.sum(lu * 2.0 + 1.0)
+        got_u, got_sum = lu.gather(), total.gather()
+        wm_stats = graph.watermark_stats()
+        a_stats = fuse.async_stats()
+    finally:
+        fuse.disable()
+        if replay_active:
+            replay.disable()
+            replay.clear()
+
+    _assert_bit_equal(got_u, ref_u)
+    _assert_bit_equal(got_sum, ref_sum)
+    assert wm_stats["flushes"] >= 1
+    assert a_stats.submitted >= 12
