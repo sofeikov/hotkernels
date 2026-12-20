@@ -37,22 +37,24 @@ log = logging.getLogger(__name__)
 
 # The compiler. The same one `judge/build.py` calls.
 CC = "clang"
-# The directory of the layer, where the source is and the module goes.
+# The directory of the layer, where the kernels and built module live.
 LAYER = Path(__file__).resolve().parent
+# Canonical C sources inside the hotkernels package.
+C_DIR = LAYER.parent.parent / "hotkernels" / "src" / "hotkernels" / "_fused"
 # The fused kernels, one directory each.
 KERNELS = LAYER / "kernels"
 # The source of the module that calls them, and the name it is imported by.
-SOURCE, MODULE = LAYER / "_fused.c", "_fused"
+SOURCE, MODULE = C_DIR / "_fused.c", "_fused"
 # Pure C11/SIMD bitpacked boolean mask kernels linked into `_fused`.
-BITMASK_SOURCE, BITMASK_HEADER = LAYER / "_bitmask.c", LAYER / "_bitmask.h"
+BITMASK_SOURCE, BITMASK_HEADER = C_DIR / "_bitmask.c", C_DIR / "_bitmask.h"
 # Pure C11/SIMD symbolic array kernels linked into `_fused` (compiled with `-ffp-contract=off`).
-SYMBOLIC_SOURCE, SYMBOLIC_HEADER = LAYER / "_symbolic.c", LAYER / "_symbolic.h"
+SYMBOLIC_SOURCE, SYMBOLIC_HEADER = C_DIR / "_symbolic.c", C_DIR / "_symbolic.h"
 # Pure C11/SIMD Dictionary and RLE kernels linked into `_fused`.
-DICT_RLE_SOURCE, DICT_RLE_HEADER = LAYER / "_dict_rle.c", LAYER / "_dict_rle.h"
+DICT_RLE_SOURCE, DICT_RLE_HEADER = C_DIR / "_dict_rle.c", C_DIR / "_dict_rle.h"
 # Pure C11/SIMD FastLanes-style bitpacked int64 kernels linked into `_fused`.
-BITPACKED_SOURCE, BITPACKED_HEADER = LAYER / "_bitpacked.c", LAYER / "_bitpacked.h"
+BITPACKED_SOURCE, BITPACKED_HEADER = C_DIR / "_bitpacked.c", C_DIR / "_bitpacked.h"
 # Time-boxed ALP lossless float64 spike kernels linked into `_fused` (compiled with `-ffp-contract=off`).
-ALP_SOURCE, ALP_HEADER = LAYER / "_alp_spike.c", LAYER / "_alp_spike.h"
+ALP_SOURCE, ALP_HEADER = C_DIR / "_alp_spike.c", C_DIR / "_alp_spike.h"
 # Where the generated table and the kernels' objects go. Not committed: the name is in `.gitignore`.
 BUILD = LAYER / "build"
 # The table `_fused.c` includes, and the template it is written from.

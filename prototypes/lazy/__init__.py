@@ -32,6 +32,7 @@ The modules, in the order to read them:
     fuse.py       fusion: expressions read off the graph, and the kernels that compute one in a single pass
     _fused.c      the call into a fused kernel, in C; optional, built by build_fused.py from kernels/
 """
+from . import array as _array
 from .array import (
     LazyArray, encode_bitpacked_int, encode_dictionary, encode_rle,
     from_arrow, from_dictionary, from_rle, gather,
@@ -40,6 +41,14 @@ from .graph import NotGathered
 from .namespace import get_lazy
 from .record import Graph, Recording, record_graphs
 from .report import lazy_report
+
+if _array._core is None:
+    try:
+        from . import _core as _local_core
+    except ImportError:
+        _local_core = None
+    if _local_core is not None:
+        _array.use_core(_local_core)
 
 __all__ = [
     "get_lazy", "gather", "record_graphs", "lazy_report", "LazyArray", "NotGathered", "Graph", "Recording",

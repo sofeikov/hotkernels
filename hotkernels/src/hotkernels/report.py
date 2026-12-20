@@ -92,6 +92,12 @@ class Report:
     kernels: tuple[KernelReport, ...]
     # One line per hook that could not be installed or removed cleanly.
     problems: tuple[str, ...]
+    # Whether PEP 523 replay is active in this process.
+    replay: bool = False
+    # Why replay was not enabled when requested, or None.
+    replay_unsupported: str | None = None
+    # Snapshot of replay counters when replay is active, or None.
+    replay_stats: dict[str, int] | None = None
 
     @property
     def installed_count(self) -> int:
@@ -154,7 +160,9 @@ def _note(info: KernelInfo, exact: bool, installed: bool, inexact: bool, hooks_a
 
 def build(version: str, installed: bool, unsupported: str | None, inexact: bool, numpy_version: str,
           applied_hooks: frozenset[str], taken: dict[str, int], passed: dict[str, int],
-          problems: tuple[str, ...], pending: dict[str, str] | None = None) -> Report:
+          problems: tuple[str, ...], pending: dict[str, str] | None = None,
+          replay: bool = False, replay_unsupported: str | None = None,
+          replay_stats: dict[str, int] | None = None) -> Report:
     """Assemble a report from the installation's state and the binding's counters.
 
     Args:
@@ -170,6 +178,9 @@ def build(version: str, installed: bool, unsupported: str | None, inexact: bool,
         problems: One line per hook that failed.
         pending: Hook name -> why it is not applied, for the hooks in
             bottleneck when they are left out or wait for its import.
+        replay: Whether PEP 523 replay is active.
+        replay_unsupported: Why replay could not be enabled, or None.
+        replay_stats: Counter snapshot from `hotkernels.replay.stats()`, or None.
 
     Returns:
         The report.
@@ -201,7 +212,8 @@ def build(version: str, installed: bool, unsupported: str | None, inexact: bool,
             served_by=info.served_by,
             uncounted=info.operation is not None and bool(passed) and info.operation not in passed,
         ))
-    return Report(version, installed, unsupported, inexact, numpy_version, tuple(rows), problems)
+    return Report(version, installed, unsupported, inexact, numpy_version, tuple(rows), problems,
+                  replay=replay, replay_unsupported=replay_unsupported, replay_stats=replay_stats)
 
 
 def _thousands(value: int) -> str:

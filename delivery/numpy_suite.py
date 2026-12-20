@@ -29,7 +29,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .pytest_plugin import INSTALL_VALUE, INSTALL_VARIABLE, OUTCOMES_VARIABLE
+from .pytest_plugin import INSTALL_VALUE, INSTALL_VARIABLE, OUTCOMES_VARIABLE, REPLAY_VARIABLE
 
 # The pytest plugin that installs hotkernels and records outcomes.
 PLUGIN = "delivery.pytest_plugin"
@@ -82,7 +82,7 @@ class Comparison:
 
 
 def _start_suite(install: bool, outcomes: Path, select: str | None, tests: Path | None = None,
-                 workers: int = 1) -> subprocess.Popen:
+                 workers: int = 1, replay: bool = False) -> subprocess.Popen:
     """Start one run of NumPy's tests in a subprocess that records every outcome.
 
     Args:
@@ -96,6 +96,7 @@ def _start_suite(install: bool, outcomes: Path, select: str | None, tests: Path 
             must start in the same directory.
         workers: Number of pytest-xdist workers for full-suite runs when xdist
             is installed; ignored for single-file differing-test reruns.
+        replay: Whether to enable PEP 523 replay when installing hotkernels.
 
     Returns:
         The running subprocess. Its exit status says whether tests failed,
@@ -103,6 +104,7 @@ def _start_suite(install: bool, outcomes: Path, select: str | None, tests: Path 
     """
     environment = dict(os.environ, **{OUTCOMES_VARIABLE: str(outcomes)})
     environment[INSTALL_VARIABLE] = INSTALL_VALUE if install else ""
+    environment[REPLAY_VARIABLE] = INSTALL_VALUE if (install and replay) else ""
     command = [sys.executable, "-m", "pytest", "-p", PLUGIN, "-q", "--no-header", "-p", "no:cacheprovider"]
     if tests is not None:
         # The node ids go through a file so that their number cannot exceed
@@ -152,7 +154,7 @@ def _differences(plain: dict[str, str], installed: dict[str, str],
 
 
 def _run_both(directory: Path, name: str, select: str | None, tests: Path | None = None,
-              together: bool = False, workers: int = 1) -> tuple[dict[str, str], dict[str, str]]:
+              together: bool = False, workers: int = 1, replay: bool = False) -> tuple[dict[str, str], dict[str, str]]:
     """Run the suite, or some of its tests, plain and with hotkernels.
 
     Args:
@@ -163,26 +165,27 @@ def _run_both(directory: Path, name: str, select: str | None, tests: Path | None
         together: Whether the two runs are made at the same time rather than
             one after the other.
         workers: Number of pytest-xdist workers per run when running together.
+        replay: Whether to enable PEP 523 replay during the hotkernels run.
 
     Returns:
         The outcomes on plain NumPy and with hotkernels installed.
     """
     plain_file, installed_file = directory / f"{name}-plain.json", directory / f"{name}-installed.json"
     if together:
-        runs = [_start_suite(False, plain_file, select, tests, workers=workers),
-                _start_suite(True, installed_file, select, tests, workers=workers)]
+        runs = [_start_suite(False, plain_file, select, tests, workers=workers, replay=False),
+                _start_suite(True, installed_file, select, tests, workers=workers, replay=replay)]
         for run in runs:
             run.wait()
     else:
-        _start_suite(False, plain_file, select, tests, workers=1).wait()
-        _start_suite(True, installed_file, select, tests, workers=1).wait()
+        _start_suite(False, plain_file, select, tests, workers=1, replay=False).wait()
+        _start_suite(True, installed_file, select, tests, workers=1, replay=replay).wait()
     return _read_outcomes(plain_file), _read_outcomes(installed_file)
 def _passed(outcomes: dict[str, str]) -> int:
     """Count the tests whose call phase passed."""
     return sum(1 for outcome in outcomes.values() if outcome == "call:passed")
 
 
-def compare(select: str | None = None, workers: int = 1) -> Comparison:
+def compare(select: str | None = None, workers: int = 1, replay: bool = False) -> Comparison:
     """Run the suite twice, run any differing test twice again, and compare.
 
     Args:
@@ -190,20 +193,21 @@ def compare(select: str | None = None, workers: int = 1) -> Comparison:
             for all of it.
         workers: Number of pytest-xdist workers per initial run. Differing-test
             reruns always execute serially in a single process.
+        replay: Whether to enable PEP 523 replay during the hotkernels run.
 
     Returns:
         The comparison. A test missing from one run counts as a difference.
     """
     with tempfile.TemporaryDirectory(prefix="delivery-numpy-") as name:
         directory = Path(name)
-        plain, installed = _run_both(directory, "suite", select, together=True, workers=workers)
+        plain, installed = _run_both(directory, "suite", select, together=True, workers=workers, replay=replay)
         tests = sorted(set(plain) | set(installed))
         first = _differences(plain, installed, tests)
         if not first or len(first) > RERUN_LIMIT:
             return Comparison(len(tests), _passed(plain), _passed(installed), first, (), False)
         ids = directory / "differing.txt"
         ids.write_text("".join(f"{difference.test}\n" for difference in first))
-        plain_again, installed_again = _run_both(directory, "again", None, ids)
+        plain_again, installed_again = _run_both(directory, "again", None, ids, replay=replay)
     # A test that neither second run reported was not run again, and keeps
     # its difference from the first runs rather than passing unseen.
     not_rerun = {d.test for d in first if d.test not in plain_again and d.test not in installed_again}

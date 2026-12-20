@@ -16,6 +16,9 @@ import hotkernels
 # Environment variable that, set to INSTALL_VALUE, makes the plugin call
 # hotkernels.install() before the tests.
 INSTALL_VARIABLE = "DELIVERY_INSTALL_HOTKERNELS"
+# Environment variable that, set to INSTALL_VALUE, passes replay=True to
+# hotkernels.install().
+REPLAY_VARIABLE = "DELIVERY_REPLAY_HOTKERNELS"
 INSTALL_VALUE = "1"
 # Environment variable naming the JSON file the outcomes are written to.
 OUTCOMES_VARIABLE = "DELIVERY_OUTCOMES_FILE"
@@ -33,7 +36,7 @@ def pytest_configure(config) -> None:
         config: The pytest configuration. Unused.
     """
     if os.environ.get(INSTALL_VARIABLE) == INSTALL_VALUE:
-        hotkernels.install()
+        hotkernels.install(replay=os.environ.get(REPLAY_VARIABLE) == INSTALL_VALUE)
 
 
 def pytest_runtest_logreport(report) -> None:

@@ -34,16 +34,21 @@ from typing import Iterator
 
 import numpy as np
 
+from . import replay
 from . import report as _report
 from .environment import BINDING_MODULE, unsupported_reason
 from .hooks import BOTTLENECK_HOOKS, BOTTLENECK_MODULE, HOOKS, Hook, Probe, describe
 from .report import Report
 from .usage import Profile, Usage
 
-__all__ = ["install", "uninstall", "enabled", "report", "profile", "Report", "Profile", "Usage", "__version__"]
+__all__ = ["install", "uninstall", "enabled", "report", "profile", "replay", "Report", "Profile", "Usage", "__version__"]
 
 # The installed release, from the package metadata; meson.build is its source.
-__version__ = importlib.metadata.version(__name__)
+# Fall back cleanly when imported from source during isolated sdist generation.
+try:
+    __version__ = importlib.metadata.version(__name__)
+except importlib.metadata.PackageNotFoundError:
+    __version__ = "0.0.0+uninstalled"
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +63,12 @@ class _State:
     inexact: bool = False
     # Whether the hooks in bottleneck were asked for.
     bottleneck: bool = True
+    # Whether PEP 523 replay was asked for.
+    replay: bool = False
+    # Whether install() itself enabled replay (so uninstall() disables it).
+    replay_owned: bool = False
+    # Why replay could not be enabled when requested; None otherwise.
+    replay_unsupported: str | None = None
     # Why install() did nothing, when it did nothing.
     unsupported: str | None = None
     # One line per hook that could not be installed or removed cleanly.
@@ -417,7 +428,7 @@ def _remove_all(binding) -> list[str]:
     return problems
 
 
-def install(inexact: bool = False, bottleneck: bool = True) -> None:
+def install(inexact: bool = False, bottleneck: bool = True, replay: bool = False) -> None:
     """Make NumPy use the kernels, for the whole process.
 
     Does nothing on a platform, Python build or NumPy that is not supported,
@@ -448,14 +459,21 @@ def install(inexact: bool = False, bottleneck: bool = True) -> None:
             results. If bottleneck
             is not imported yet, they are served from when it is; hotkernels
             never imports it.
+        replay: Also enable PEP 523 trace replay and loop IR lowering for
+            unmodified NumPy code on CPython 3.12, 3.13 and 3.14 GIL builds.
+            On unsupported builds this is a clean no-op and `report()` records
+            why replay is inactive.
     """
     global _state
+    replay_mod = globals()["replay"]
     with _lock:
-        if _state.installed and _state.inexact == inexact and _state.bottleneck == bottleneck:
+        if (_state.installed and _state.inexact == inexact and _state.bottleneck == bottleneck
+                and _state.replay == replay):
             return
         reason = unsupported_reason()
         if reason:
-            _state = _State(unsupported=reason)
+            replay_reason = replay_mod.unsupported_reason() if replay else None
+            _state = _State(replay=replay, replay_unsupported=replay_reason, unsupported=reason)
             log.info("hotkernels is not installed: %s", reason)
             return
         binding = _load_binding()
@@ -467,8 +485,21 @@ def install(inexact: bool = False, bottleneck: bool = True) -> None:
             problems += _apply_bottleneck(binding)
         elif bottleneck:
             _add_finder()
+        replay_owned = _state.replay_owned
+        replay_reason = None
+        if replay:
+            if replay_mod.supported():
+                if not replay_mod.is_enabled():
+                    replay_mod.enable()
+                    replay_owned = True
+            else:
+                replay_reason = replay_mod.unsupported_reason()
+        elif replay_owned:
+            replay_mod.disable()
+            replay_owned = False
         binding.reset_counters()
-        _state = _State(installed=True, inexact=inexact, bottleneck=bottleneck, problems=problems)
+        _state = _State(installed=True, inexact=inexact, bottleneck=bottleneck, replay=replay,
+                        replay_owned=replay_owned, replay_unsupported=replay_reason, problems=problems)
         for problem in problems:
             log.warning("hotkernels: %s", problem)
         log.info("hotkernels installed: %d of %d hooks", len(HOOKS) - len(problems), len(HOOKS))
@@ -480,6 +511,7 @@ def uninstall() -> None:
     Does nothing when hotkernels is not installed.
     """
     global _state
+    replay_mod = globals()["replay"]
     with _lock:
         if not _state.installed:
             return
@@ -487,6 +519,8 @@ def uninstall() -> None:
         _drop_finder()
         problems = _remove_all(binding)
         binding.set_inexact(False)
+        if _state.replay_owned:
+            replay_mod.disable()
         _state = _State(problems=problems)
         for problem in problems:
             log.warning("hotkernels: %s", problem)
@@ -494,7 +528,7 @@ def uninstall() -> None:
 
 
 @contextlib.contextmanager
-def enabled(inexact: bool = False, bottleneck: bool = True) -> Iterator[None]:
+def enabled(inexact: bool = False, bottleneck: bool = True, replay: bool = False) -> Iterator[None]:
     """Install hotkernels for the duration of a `with` block.
 
     The kernels are installed for the whole process while the block runs, not
@@ -509,14 +543,15 @@ def enabled(inexact: bool = False, bottleneck: bool = True) -> Iterator[None]:
     Args:
         inexact: As for `install()`.
         bottleneck: As for `install()`.
+        replay: As for `install()`.
 
     Returns:
         A context manager that yields nothing.
     """
     with _lock:
         # The arguments of the installation the block finds, or None when it finds none.
-        found = (_state.inexact, _state.bottleneck) if _state.installed else None
-        install(inexact, bottleneck)
+        found = (_state.inexact, _state.bottleneck, _state.replay) if _state.installed else None
+        install(inexact, bottleneck, replay)
     try:
         yield
     finally:
@@ -535,6 +570,7 @@ def report() -> Report:
         bit-identical to NumPy, how many calls it took, and how many calls
         reached its hook and were left to NumPy.
     """
+    replay_mod = globals()["replay"]
     with _lock:
         taken: dict[str, int] = {}
         passed: dict[str, int] = {}
@@ -543,8 +579,12 @@ def report() -> Report:
             binding = _load_binding()
             taken, passed = binding.counters()
             applied = frozenset(hook.name for hook in HOOKS if binding.applied(hook.name))
+        replay_active = replay_mod.is_enabled()
+        replay_stats = replay_mod.stats() if replay_active else None
         return _report.build(__version__, _state.installed, _state.unsupported, _state.inexact, np.__version__,
-                             applied, taken, passed, tuple(_state.problems), _pending_hooks())
+                             applied, taken, passed, tuple(_state.problems), _pending_hooks(),
+                             replay=replay_active, replay_unsupported=_state.replay_unsupported,
+                             replay_stats=replay_stats)
 
 
 def profile() -> Profile:

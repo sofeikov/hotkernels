@@ -63,6 +63,13 @@ Kernels marked "within tolerance" are not bit-identical to NumPy and are
 installed only by install(inexact=True).
 {% endif %}
 {% endif %}
+{% if report.replay %}
+
+Replay: enabled ({{ report.replay_stats["tapes_compiled"] | thousands }} tapes compiled, {{ report.replay_stats["hits"] | thousands }} hits, {{ report.replay_stats["misses"] | thousands }} misses, {{ report.replay_stats["runtime_fallbacks"] | thousands }} fallbacks)
+{% elif report.replay_unsupported %}
+
+Replay: unavailable ({{ report.replay_unsupported }})
+{% endif %}
 {% for problem in report.problems %}
 {% if loop.first %}
 

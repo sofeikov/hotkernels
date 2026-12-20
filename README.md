@@ -46,7 +46,8 @@ print(hotkernels.report())      # what is installed, and call counts per kernel
 hotkernels.uninstall()          # restores NumPy
 ```
 
-- **Run unmodified scripts or test suites:** `python -m hotkernels script.py` (or `-m pytest`, `--report`, `--profile usage.json`).
+- **Run unmodified scripts or test suites:** `python -m hotkernels script.py` (or `-m pytest`, `--replay`, `--report`, `--profile usage.json`).
+- **Opt-in PEP 523 replay:** `hotkernels.install(replay=True)` enables trace replay, loop-IR lowering, and AOT fused-kernel execution for unmodified NumPy loops on CPython 3.12–3.14 GIL builds (clean no-op on 3.11 and unsupported platforms).
 - **Opt-in inexact kernels:** `hotkernels.install(inexact=True)` adds 24 within-tolerance kernels (float32/float64 `np.cumsum`, clean-room float64 `arctan2`/`cos`/`sin`/`exp`/`cbrt`/`tanh`/`log`/`log1p`/`tan`/`hypot`/`power` and float32 `cos`/`sin`/`exp`/`log`/`tanh`/`arctan2` within 1 ULP, and power-of-two/smooth `np.fft.fft`/`ifft`/`rfft`/`irfft`).
 - **Scoped activation:** `with hotkernels.enabled():` installs kernels for one block and restores the prior state on exit.
 - **Portable everywhere:** Prebuilt wheels target macOS Apple Silicon (ARM64) and Linux x86-64 (`x86-64-v3`: AVX2, FMA, BMI1/2, LZCNT, MOVBE, POPCNT). On older CPUs or other platforms, `install()` is a safe no-op and `report()` explains why.

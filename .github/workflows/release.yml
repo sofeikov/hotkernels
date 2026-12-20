@@ -26,6 +26,7 @@ on:
     paths:
       - "hotkernels/**"
       - "kernels/**"
+      - "prototypes/lazy/kernels/**"
       - "judge/build.py"
       - "judge/spec.py"
       - "release/**"

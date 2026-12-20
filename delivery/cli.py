@@ -637,6 +637,7 @@ def numpy_tests(
     select: Optional[str] = typer.Option(None, help="A pytest -k expression, to run part of the suite."),
     jobs: int = typer.Option(1, min=1,
                              help="pytest-xdist workers per suite run (two runs execute concurrently)."),
+    replay: bool = typer.Option(False, help="Also enable PEP 523 replay (hotkernels.install(replay=True))."),
 ) -> None:
     """Run NumPy's own tests with and without hotkernels and compare every outcome.
 
@@ -646,8 +647,9 @@ def numpy_tests(
     Args:
         select: A pytest `-k` expression restricting the run.
         jobs: Number of pytest-xdist workers for each of the two concurrent runs.
+        replay: Whether to enable PEP 523 replay during the hotkernels run.
     """
-    comparison = numpy_suite.compare(select, workers=jobs)
+    comparison = numpy_suite.compare(select, workers=jobs, replay=replay)
     log.info("%s", render("numpy_tests.txt.j2", comparison=comparison,
                           limit=numpy_suite.RERUN_LIMIT).rstrip("\n"))
     raise typer.Exit(EXIT_OK if not comparison.differences else EXIT_FAILED)

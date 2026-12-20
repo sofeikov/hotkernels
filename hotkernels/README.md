@@ -47,6 +47,7 @@ hotkernels.uninstall()          # NumPy is exactly as it was
   - **`np.diff` no longer gives `x` back.** On `float32` values in [0.5, 1.5) `np.diff(np.cumsum(x))` is off from `x` by 0.28 at 100,000 elements and 10 at a million; NumPy's is within one unit in the last place.
 
   The sums are as accurate as NumPy's on most data, up to 3x less accurate on some, such as values that grow by a constant factor of 1.7 to 10 or data whose sequential sums are exact. Arrays shorter than 20 `float32` or 32 `float64` elements are summed in NumPy's order.
+- `hotkernels.install(replay=True)` also enables PEP 523 trace replay, loop-IR lowering, and AOT fused-kernel execution on unmodified NumPy code (CPython 3.12–3.14 GIL builds). On CPython 3.11, free-threaded builds, and unsupported platforms, it keeps the standard hooks active and records why replay is inactive in `report()`. Direct controls live on `hotkernels.replay` (`supported()`, `enable(warmup=2)`, `disable()`, `is_enabled()`, `clear()`, `stats()`).
 - `hotkernels.install(bottleneck=False)` leaves bottleneck's functions alone.
 - `with hotkernels.enabled():` installs for the duration of a block, and puts hotkernels back as it found it when the block ends; it takes the same arguments as `install()`.
 
@@ -66,6 +67,7 @@ For each NumPy function, method and ufunc your code calls: how often, how long i
 ```bash
 python -m hotkernels my_script.py --its --own --arguments
 python -m hotkernels -m pytest
+python -m hotkernels --replay my_script.py   # also enable PEP 523 replay (CPython 3.12-3.14)
 python -m hotkernels --report my_script.py   # print report() to standard error at the end
 python -m hotkernels --profile numpy-usage.json my_script.py   # save a profile of its NumPy calls
 ```

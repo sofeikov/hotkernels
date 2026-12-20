@@ -17,11 +17,29 @@ source = 'src' / package
 
 py.install_sources(
   [source / '__init__.py', source / '__main__.py', source / 'environment.py', source / 'hooks.py',
-   source / 'usage.py', source / 'report.py'],
+   source / 'usage.py', source / 'report.py', source / 'replay.py'],
   subdir: package,
 )
 py.install_sources([source / 'templates' / 'usage.txt.j2', source / 'templates' / 'report.txt.j2'],
                    subdir: package / 'templates')
+
+lazy_source = source / 'lazy'
+py.install_sources(
+  [lazy_source / '__init__.py', lazy_source / 'array.py', lazy_source / 'compressed.py',
+   lazy_source / 'dependences.py', lazy_source / 'evaluate.py', lazy_source / 'explain.py',
+   lazy_source / 'fuse.py', lazy_source / 'graph.py', lazy_source / 'laws.py',
+   lazy_source / 'loop_transforms.py', lazy_source / 'namespace.py', lazy_source / 'record.py',
+   lazy_source / 'replay_array.py', lazy_source / 'replay_ir.py', lazy_source / 'replay_opt.py',
+   lazy_source / 'replay_tracer.py', lazy_source / 'report.py', lazy_source / 'rules.py',
+   lazy_source / 'sizes.py', lazy_source / 'view.py'],
+  subdir: package / 'lazy',
+)
+py.install_sources(
+  [lazy_source / 'templates' / 'explain.txt.j2', lazy_source / 'templates' / 'graph.css',
+   lazy_source / 'templates' / 'graph.html.j2', lazy_source / 'templates' / 'graph.js',
+   lazy_source / 'templates' / 'laws.txt.j2', lazy_source / 'templates' / 'report.txt.j2'],
+  subdir: package / 'lazy' / 'templates',
+)
 
 # The kernels are assembly for two platforms: ARM64 on macOS and x86-64 on
 # Linux. `kernel_arch` is the name of a platform's directory under
@@ -112,6 +130,69 @@ if kernel_arch != ''
     install: true,
   )
   install_data(kernel_set / 'kernels.json', install_dir: py.get_install_dir() / package)
+
+  # Fused kernel set for `hotkernels._fused` and `fused_kernels.json`.
+  if fs.is_dir('fused-kernel-set')
+    fused_kernel_set = meson.current_source_dir() / 'fused-kernel-set' / kernel_arch
+  else
+    generate = files('tools/generate.py')
+    fused_kernel_set = meson.current_build_dir() / 'fused-kernel-set'
+    run_command(py, [generate, 'write-fused', fused_kernel_set, kernel_arch], check: true)
+  endif
+
+  fused_sources_dir = fused_kernel_set / 'sources'
+  fused_asm_sources = []
+  foreach name : run_command(read_file + [fused_kernel_set / 'assembly-sources.txt'], check: true).stdout().strip().split('\n')
+    if name != ''
+      fused_asm_sources += fused_sources_dir / name
+    endif
+  endforeach
+  fused_c_sources = []
+  foreach name : run_command(read_file + [fused_kernel_set / 'c-sources.txt'], check: true).stdout().strip().split('\n')
+    if name != ''
+      fused_c_sources += fused_sources_dir / name
+    endif
+  endforeach
+
+  fused_libraries = []
+  if fused_c_sources.length() > 0
+    fused_libraries += static_library('c_fused_kernels', fused_c_sources,
+      c_args: judge_c_flags,
+      override_options: ['c_std=c11', 'warning_level=0'],
+    )
+  endif
+
+  threads_dep = dependency('threads')
+  fused_dir = source / '_fused'
+  py.extension_module('_fused',
+    [fused_dir / '_fused.c', fused_dir / '_bitmask.c', fused_dir / '_symbolic.c',
+     fused_dir / '_dict_rle.c', fused_dir / '_bitpacked.c', fused_dir / '_alp_spike.c'] + fused_asm_sources,
+    include_directories: include_directories(numpy_include, is_system: true),
+    c_args: ['-O3', '-ffp-contract=off', '-I' + fused_kernel_set, '-I' + (meson.current_source_dir() / fused_dir)],
+    override_options: ['c_std=c11', 'warning_level=1'],
+    dependencies: [threads_dep],
+    link_with: fused_libraries,
+    subdir: package,
+    install: true,
+  )
+  install_data(fused_kernel_set / 'fused_kernels.json', install_dir: py.get_install_dir() / package)
+
+  # PEP 523 tape replay extension: CPython 3.12, 3.13, and 3.14 GIL builds only.
+  py_ver = py.language_version()
+  py_gil_disabled = run_command(py, ['-c', 'import sysconfig; print(1 if sysconfig.get_config_var("Py_GIL_DISABLED") else 0)'], check: true).stdout().strip()
+  if py_ver in ['3.12', '3.13', '3.14'] and py_gil_disabled == '0'
+    py_internal_include = run_command(py, ['-c', 'import os, sysconfig; print(os.path.join(sysconfig.get_paths()["include"], "internal"))'], check: true).stdout().strip()
+    replay_dir = source / '_replay'
+    py.extension_module('_replay',
+      [replay_dir / '_replay.c', replay_dir / '_replay_parse.c', replay_dir / '_replay_cache.c',
+       replay_dir / '_replay_kernels.c', replay_dir / '_replay_exec.c'],
+      include_directories: include_directories(numpy_include, py_internal_include, is_system: true),
+      c_args: ['-O3', '-ffp-contract=off', '-Wno-unused-function'],
+      override_options: ['c_std=c11', 'warning_level=1'],
+      subdir: package,
+      install: true,
+    )
+  endif
 
   # Where each hook declines a call, by file and line, with the condition as
   # written: what hotkernels.profile() shows for a call left to NumPy. Read
