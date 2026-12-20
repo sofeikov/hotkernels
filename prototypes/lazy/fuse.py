@@ -5127,6 +5127,50 @@ def _as_arrays(top: Term, tiles: dict[int, Tile]) -> frozenset[int]:
                      for operand in term.operands if type(operand) is Term and operand.node.number in tiles)
 
 
+def _dedupe_bare_operands(expression: Expression) -> None:
+    """Merge bit-identical small bare `ndarray` snapshots in `expression.operands`.
+
+    Under `BARE_ARRAYS=True`, `_snapshot_bare()` copies each small `ndarray` at
+    every deferred call site, giving repeated reads distinct data pointers. That
+    makes `_places_by_identity` and `_copies()` over-count filled operands.
+
+    Args:
+        expression: The expression whose `operands` list is canonicalized in place.
+    """
+    operands = expression.operands
+    small_indices: list[int] = []
+    for idx, operand in enumerate(operands):
+        if type(operand) is np.ndarray and operand.size < AT_ONCE_BELOW:
+            small_indices.append(idx)
+    if len(small_indices) < 2:
+        return
+    by_layout: dict[tuple[Any, ...], list[int]] = {}
+    for idx in small_indices:
+        arr = operands[idx]
+        key = (arr.shape, arr.dtype.str, arr.strides)
+        by_layout.setdefault(key, []).append(idx)
+    updated: list[Any] | None = None
+    for idxs in by_layout.values():
+        if len(idxs) < 2:
+            continue
+        seen_ids = {id(operands[idx]) for idx in idxs}
+        if len(seen_ids) < 2:
+            continue
+        canonical_by_bits: dict[bytes, np.ndarray] = {}
+        for idx in idxs:
+            arr = operands[idx]
+            bits = arr.tobytes()
+            canonical = canonical_by_bits.get(bits)
+            if canonical is None:
+                canonical_by_bits[bits] = arr
+            elif arr is not canonical:
+                if updated is None:
+                    updated = operands if isinstance(operands, list) else list(operands)
+                updated[idx] = canonical
+    if updated is not None and updated is not operands:
+        expression.operands = updated
+
+
 def _plan_expression(expression: Expression, planned: Plan, several: bool = False, dry_run: bool = False) -> None:
     """Plan the kernel calls of one expression, and a second program for one whose first may be given up.
 
@@ -5142,6 +5186,7 @@ def _plan_expression(expression: Expression, planned: Plan, several: bool = Fals
         several: Whether an intermediate that is read more than once is inside the expression (`_share`).
         dry_run: When True, do not update `STATS` or mutate direct-store nodes.
     """
+    _dedupe_bare_operands(expression)
     _plan_as_read(expression, planned, several, dry_run=dry_run)
     group = planned.groups.get(expression.root.number)
     if group is None or not group.steps or group.result in REDUCTIONS or not expression.shape or expression.shape[-1] >= ROW_VALUES_BELOW:

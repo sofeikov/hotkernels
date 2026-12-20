@@ -22,14 +22,225 @@ from .replay_ir import (
 
 # Minimum element count for emitting `OP_FUSED_PROGRAM` (matches `_fused.c`'s `SHORTEST_RUN = 32`).
 MIN_FUSED_PROGRAM_ELEMS = 32
+# Constants mirrored from `_fused.c` so `replay_opt` rejects layouts `exec_program_raw` declines.
+FUSED_MOST_DIMENSIONS = 8
+FUSED_LONGEST_PERIOD = 8192
+FUSED_SHORTEST_ROW = 16
+FUSED_SHORTEST_CALL = 2
+FUSED_FEWEST_READ = 3
+# Stack descriptor limit in `_replay_exec.c`'s `OP_FUSED_PROGRAM` handler (`descs_stack[257]`).
+FUSED_MAX_DESCS = 257
+# Element byte width for float64 (`double`).
+FUSED_ELEMENT_BYTES = 8
+
+
+def _is_c_contiguous_f64(b: _BufInfo) -> bool:
+    """Return True when `b` is a float64 buffer laid out in C order by flag or strides.
+
+    Args:
+        b: Buffer metadata record from the replay tracer.
+
+    Returns:
+        True if `b` holds contiguous float64 elements in C order.
+    """
+    if b.typenum != _replay.NPY_DOUBLE:
+        return False
+    if b.contiguous:
+        return True
+    if not b.shape:
+        return True
+    expected = FUSED_ELEMENT_BYTES
+    for dim, stride in zip(reversed(b.shape), reversed(b.strides)):
+        if dim > 1 and stride != expected:
+            return False
+        expected *= dim
+    return True
 
 
 def _is_f64_contig(bufs: list[_BufInfo], bid: int) -> bool:
     """Return True when `bufs[bid]` is a contiguous float64 buffer."""
     if bid < 0 or bid >= len(bufs):
         return False
-    b = bufs[bid]
-    return b.typenum == _replay.NPY_DOUBLE and b.contiguous
+    return _is_c_contiguous_f64(bufs[bid])
+
+
+def _fused_program_layout_ok(
+    bufs: list[_BufInfo],
+    out_b: int,
+    array_bufs: list[int],
+    scalar_kinds: list[int],
+    scalar_slots: list[int],
+    step_count: int,
+    first_step_arity: int,
+) -> bool:
+    """Return True when `_fused.c:exec_program_raw` accepts the operand and output layouts.
+
+    Mirrors `walk_order_raw`, `read_array_raw`, trailing axis collapsing, and the
+    short-run/stepped decline checks so ineligible programs stay as individual
+    `_replay` ops instead of hitting `runtime_fallback` on every call.
+
+    Args:
+        bufs: Tape buffer metadata list.
+        out_b: Index of the output buffer in `bufs`.
+        array_bufs: Buffer indices for array operands passed to the fused program.
+        scalar_kinds: Per-scalar kind tags (`0` const, `1` scalar slot, `2` array scalar).
+        scalar_slots: Per-scalar slot or buffer indices matching `scalar_kinds`.
+        step_count: Number of fused kernel steps in the program.
+        first_step_arity: Total `vectors + scalars` arity of step 0.
+
+    Returns:
+        True when `_fused.c` can execute the program without a layout decline.
+    """
+    total_descs = len(array_bufs) + 1 + len(scalar_kinds)
+    if total_descs > FUSED_MAX_DESCS:
+        return False
+    out_info = bufs[out_b]
+    dimensions = len(out_info.shape)
+    if not (1 <= dimensions <= FUSED_MOST_DIMENSIONS):
+        return False
+    out_dims = out_info.shape
+    out_strides = out_info.strides
+    if any(d <= 0 for d in out_dims):
+        return False
+
+    # Mirror `walk_order_raw`.
+    order = list(range(dimensions))
+    walk_shape = list(out_dims)
+    rises = False
+    previous = (1 << 63) - 1
+    for axis in range(dimensions):
+        if walk_shape[axis] != 1:
+            stride = out_strides[axis]
+            if stride > previous:
+                rises = True
+            previous = stride
+    is_sorted = rises
+    if is_sorted:
+        for axis in range(dimensions):
+            if walk_shape[axis] == 1 or out_strides[axis] <= 0:
+                return False
+        for place in range(1, dimensions):
+            axis = order[place]
+            at = place
+            stride = out_strides[axis]
+            while at > 0 and out_strides[order[at - 1]] < stride:
+                order[at] = order[at - 1]
+                at -= 1
+            order[at] = axis
+        walk_shape = [out_dims[order[axis]] for axis in range(dimensions)]
+
+    def _read_array_strides(info: _BufInfo, vector: bool) -> tuple[list[int], bool] | None:
+        """Mirror `read_array_raw` and return `(r_strides, stepped)` or None if declined."""
+        own = len(info.shape)
+        if own > dimensions:
+            return None
+        r_strides = [0] * dimensions
+        prev = (1 << 63) - 1
+        same = 0
+        for axis in range(dimensions):
+            theirs = order[axis] - (dimensions - own)
+            length = 1 if theirs < 0 else info.shape[theirs]
+            if length == 1:
+                r_strides[axis] = 0
+                same += 1
+                continue
+            if length != walk_shape[axis]:
+                return None
+            st = info.strides[theirs]
+            if st <= 0 or st > prev:
+                return None
+            if is_sorted and axis > 0 and st == prev and order[axis - 1] > order[axis]:
+                return None
+            prev = st
+            r_strides[axis] = st
+        if is_sorted and 0 < same < dimensions:
+            return None
+        inner = r_strides[dimensions - 1]
+        if vector:
+            is_stepped = inner != FUSED_ELEMENT_BYTES and inner != 0 and walk_shape[dimensions - 1] != 1
+            return r_strides, is_stepped
+        if inner != 0:
+            return None
+        return r_strides, False
+
+    out_read = _read_array_strides(out_info, True)
+    if out_read is None:
+        return False
+    target_strides, target_stepped = out_read
+
+    arr_strides_list: list[list[int]] = []
+    any_stepped = target_stepped
+    for ab in array_bufs:
+        ar = _read_array_strides(bufs[ab], True)
+        if ar is None:
+            return False
+        arr_strides_list.append(ar[0])
+        if ar[1]:
+            any_stepped = True
+
+    scalar_arr_strides: list[list[int]] = []
+    for kind, slot in zip(scalar_kinds, scalar_slots):
+        if kind == 2:
+            sr = _read_array_strides(bufs[slot], False)
+            if sr is None:
+                return False
+            scalar_arr_strides.append(sr[0])
+
+    # Mirror trailing joined-axis collapsing (`outer`, `run`, `period`, `valued`).
+    n_arrays = len(array_bufs)
+    outer = dimensions - 1
+    run = walk_shape[outer]
+    period = [0] * n_arrays
+    valued = False
+    for place in range(n_arrays):
+        if arr_strides_list[place][outer] == 0 and walk_shape[outer] != 1:
+            period[place] = 1
+            valued = True
+
+    while outer > 0:
+        axis = outer - 1
+        joined = True
+        repeats = [0] * n_arrays
+        if walk_shape[axis] != 1:
+            joined = target_strides[axis] == run * FUSED_ELEMENT_BYTES
+            for place in range(n_arrays):
+                if not joined:
+                    break
+                if period[place]:
+                    joined = arr_strides_list[place][axis] == 0
+                elif arr_strides_list[place][axis] != run * FUSED_ELEMENT_BYTES:
+                    if arr_strides_list[place][axis] == 0 and run <= FUSED_LONGEST_PERIOD:
+                        repeats[place] = run
+                    else:
+                        joined = False
+            for s_strides in scalar_arr_strides:
+                if not joined:
+                    break
+                joined = s_strides[axis] == 0
+        if not joined:
+            break
+        for place in range(n_arrays):
+            if repeats[place]:
+                period[place] = repeats[place]
+        run *= walk_shape[axis]
+        outer = axis
+
+    all_scalars_const = all(all(st == 0 for st in s_strides) for s_strides in scalar_arr_strides)
+    if any_stepped:
+        if not all_scalars_const:
+            return False
+        if walk_shape[-1] < MIN_FUSED_PROGRAM_ELEMS:
+            return False
+    else:
+        slight = step_count == 1 and outer > 0 and first_step_arity < FUSED_FEWEST_READ
+        short_row = run < FUSED_SHORTEST_ROW and (step_count > 1 or slight)
+        short_call = run < FUSED_SHORTEST_CALL and outer > 0
+        if short_row or short_call:
+            if not (valued and step_count > 1 and all_scalars_const):
+                return False
+        if run < MIN_FUSED_PROGRAM_ELEMS and walk_shape[-1] < MIN_FUSED_PROGRAM_ELEMS:
+            return False
+    return True
 
 
 def _is_f64_buf(bufs: list[_BufInfo], bid: int) -> bool:
@@ -481,9 +692,19 @@ def _fuse_elementwise_dags(
                         consumed.update(dag_indices - {root_idx})
                         continue
 
-            # `_fused.c`'s `exec_program_raw` declines runs shorter than `SHORTEST_RUN = 32`.
-            min_run = nelems if _is_f64_same_contig(bufs, out_b, array_bufs) else bufs[out_b].shape[-1]
-            if min_run < MIN_FUSED_PROGRAM_ELEMS:
+            # Mirror `_fused.c:exec_program_raw` layout and short-run gates before compiling.
+            target_check_b = out_b
+            step0 = group.steps[0]
+            first_step_arity = max(0, len(step0) - 2)
+            if not _fused_program_layout_ok(
+                bufs,
+                target_check_b,
+                array_bufs,
+                scalar_kinds,
+                scalar_slots,
+                len(group.steps),
+                first_step_arity,
+            ):
                 continue
             try:
                 prog_cap = _fused.compile_program(group.steps, group.arrays, len(scalar_kinds))

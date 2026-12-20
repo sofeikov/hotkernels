@@ -722,12 +722,12 @@ def _trace_and_compile_attempt(
                         for op in tracer.ops)
         if not has_loops:
             for b in tracer.bufs:
-                if b.kind in (_replay.BUF_SCRATCH, _replay.BUF_VIEW):
+                if b.kind in (_replay.BUF_SCRATCH, _replay.BUF_VIEW, _replay.BUF_OUTPUT):
                     nelems = 1
                     for d in b.shape:
                         nelems *= d
                     if nelems > MAX_TAPE_ELEMS:
-                        raise _TraceAbort("scratch array too large")
+                        raise _TraceAbort("buffer too large for non-loop tape")
 
         if has_loops:
             from . import dependences, loop_transforms
