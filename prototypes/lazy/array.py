@@ -145,9 +145,11 @@ def _compressed_set_op(func: Any, args: tuple, kwargs: dict) -> Any:
             and args[0]._node.rep in (compressed.RepKind.DICTIONARY, compressed.RepKind.RLE)
             and evaluate.compressed_eval is not None):
         node0 = args[0]._node
+        # Pass `test_elements` as a plain array/scalar in kwargs-free args.
+        clean_args = (node0,) + tuple(a._node if type(a) is LazyArray else a for a in args[1:])
         out_shape = node0.shape if func is np.isin else (graph.UNKNOWN_FLOOR,)
         out_dtype = np.dtype(np.bool_) if func is np.isin else node0.dtype
-        dummy = graph.deferred(func, func.__name__, (node0,) + args[1:], kwargs,
+        dummy = graph.deferred(func, func.__name__, clean_args, kwargs,
                                out_shape, out_dtype, rules.INDEXING, node0.strict)
         if evaluate.compressed_eval(dummy, None):
             return LazyArray(dummy) if type(dummy.value) is not tuple else tuple(
