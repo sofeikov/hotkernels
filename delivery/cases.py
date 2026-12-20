@@ -16731,6 +16731,121 @@ def ix_cases() -> Iterator[Case]:
                partial(_ix_arguments, lambda: [1, 2]), lambda r: np.ix_(r, cols=[1]), None)
 
 
+# Fewest elements for which `rng.standard_normal` takes the fused PCG64 + Ziggurat
+# loop (STANDARD_NORMAL_MIN_N in hook_random.c).
+STANDARD_NORMAL_MIN_N = 256
+# Sizes checked for `rng.standard_normal`, straddling STANDARD_NORMAL_MIN_N and
+# vector/tail boundaries.
+_RANDOM_SIZES = (1, 16, 255, 256, 257, 258, 259, 511, 512, 513, 1024, 10_000, 100_000)
+
+
+class _GeneratorSubclass(np.random.Generator):
+    """A Generator subclass, which the random hook must leave to NumPy."""
+
+
+class _PCG64Subclass(np.random.PCG64):
+    """A PCG64 subclass, which the random hook must leave to NumPy."""
+
+
+def _random_with_state(seed: int, call: Callable[[np.random.Generator], object],
+                       prefix_uint32: bool = False) -> tuple:
+    """Run `call` on a fresh PCG64 Generator and capture its result and post-call state.
+
+    Args:
+        seed: Seed for `np.random.default_rng`.
+        call: Callable taking the Generator and returning the draw result.
+        prefix_uint32: When True, draw a `uint32` first so `has_uint32` is 1.
+
+    Returns:
+        (result, bit_generator.state dict, trailing normal(16), trailing uint32(16)).
+    """
+    rng = np.random.default_rng(seed)
+    if prefix_uint32:
+        rng.integers(0, 1000, size=1, dtype=np.uint32)
+    result = call(rng)
+    state = rng.bit_generator.state
+    tail_f64 = rng.standard_normal(16)
+    tail_u32 = rng.integers(0, 1000, size=16, dtype=np.uint32)
+    return result, state, tail_f64, tail_u32
+
+
+def standard_normal_cases() -> Iterator[Case]:
+    """Yield stream-equality and decline cases for `Generator.standard_normal`."""
+    for n in _RANDOM_SIZES:
+        taken = "standard_normal_f64" if n >= STANDARD_NORMAL_MIN_N else None
+        yield Case("standard_normal", f"rng.standard_normal({n})",
+                   lambda: (None,), lambda _, n=n: _random_with_state(SEED + n, lambda r: r.standard_normal(n)), taken)
+    for label, shape in (("2D (100, 4)", (100, 4)), ("3D (8, 9, 10)", (8, 9, 10))):
+        yield Case("standard_normal", f"rng.standard_normal({label})",
+                   lambda: (None,), lambda _, s=shape: _random_with_state(SEED + sum(s), lambda r: r.standard_normal(s)),
+                   "standard_normal_f64")
+    for label, dt in (("np.float64", np.float64), ("float", float), ("'float64'", "float64"),
+                      ("'f8'", "f8"), ("'d'", "d"), ("np.dtype('float64')", np.dtype("float64")),
+                      ("np.dtype('<f8')", np.dtype("<f8"))):
+        yield Case("standard_normal", f"rng.standard_normal(500, dtype={label})",
+                   lambda: (None,),
+                   lambda _, dt=dt: _random_with_state(SEED + 7, lambda r: r.standard_normal(500, dtype=dt)),
+                   "standard_normal_f64")
+    yield Case("standard_normal", "rng.standard_normal(size=(20, 20))",
+               lambda: (None,), lambda _: _random_with_state(SEED + 11, lambda r: r.standard_normal(size=(20, 20))),
+               "standard_normal_f64")
+    yield Case("standard_normal", "rng.standard_normal(out=c_buf)",
+               lambda: (None,),
+               lambda _: _random_with_state(SEED + 13, lambda r: r.standard_normal(out=np.empty((20, 20)))),
+               "standard_normal_f64")
+    yield Case("standard_normal", "rng.standard_normal(out=f_buf)",
+               lambda: (None,),
+               lambda _: _random_with_state(SEED + 14, lambda r: r.standard_normal(out=np.empty((16, 20), order="F"))),
+               "standard_normal_f64")
+    yield Case("standard_normal", "rng.standard_normal(size=(20, 20), out=buf)",
+               lambda: (None,),
+               lambda _: _random_with_state(SEED + 15, lambda r: r.standard_normal(size=(20, 20), out=np.empty((20, 20)))),
+               "standard_normal_f64")
+    yield Case("standard_normal", "unbound Generator.standard_normal(rng, 500)",
+               lambda: (None,),
+               lambda _: _random_with_state(SEED + 17, lambda r: np.random.Generator.standard_normal(r, 500)),
+               "standard_normal_f64")
+    yield Case("standard_normal", "star-args and kwargs",
+               lambda: (None,),
+               lambda _: _random_with_state(SEED + 19, lambda r: r.standard_normal(*(500,), **{"dtype": np.float64})),
+               "standard_normal_f64")
+    yield Case("standard_normal", "functools.partial",
+               lambda: (None,),
+               lambda _: _random_with_state(SEED + 23, lambda r: partial(r.standard_normal, dtype=np.float64)(500)),
+               "standard_normal_f64")
+    yield Case("standard_normal", "with cached uint32 preserved",
+               lambda: (None,),
+               lambda _: _random_with_state(SEED + 29, lambda r: r.standard_normal(512), prefix_uint32=True),
+               "standard_normal_f64")
+    # Chained mixed-size calls crossing rejection and tail paths.
+    yield Case("standard_normal", "chained mixed sizes (tail + multi-seed)",
+               lambda: (None,),
+               lambda _: tuple(
+                   _random_with_state(s, lambda r: [r.standard_normal(k) for k in (256, 3, 513, 1, 2048)])
+                   for s in (0, 1, 2, 42)
+               ),
+               "standard_normal_f64")
+    # Declined cases.
+    yield Case("standard_normal", "scalar rng.standard_normal()",
+               lambda: (None,), lambda _: _random_with_state(SEED, lambda r: r.standard_normal()), None)
+    yield Case("standard_normal", "dtype=np.float32",
+               lambda: (None,), lambda _: _random_with_state(SEED, lambda r: r.standard_normal(1000, dtype=np.float32)), None)
+    yield Case("standard_normal", "out=non-contiguous",
+               lambda: (None,), lambda _: _random_with_state(SEED, lambda r: r.standard_normal(out=np.empty(2000)[::2])), None)
+    yield Case("standard_normal", "out=wrong shape",
+               lambda: (None,), lambda _: _random_with_state(SEED, lambda r: r.standard_normal(size=(10, 40), out=np.empty(300))), None)
+    yield Case("standard_normal", "out=readonly",
+               lambda: (None,), lambda _: _random_with_state(SEED, lambda r: r.standard_normal(out=_readonly(np.empty(500)))), None)
+    yield Case("standard_normal", "Generator subclass",
+               lambda: (None,), lambda _: _GeneratorSubclass(np.random.PCG64(SEED)).standard_normal(500), None)
+    yield Case("standard_normal", "PCG64 subclass",
+               lambda: (None,), lambda _: np.random.Generator(_PCG64Subclass(SEED)).standard_normal(500), None)
+    for name, cls in (("PCG64DXSM", np.random.PCG64DXSM), ("MT19937", np.random.MT19937),
+                      ("SFC64", np.random.SFC64), ("Philox", np.random.Philox)):
+        yield Case("standard_normal", f"BitGenerator {name}",
+                   lambda: (None,), lambda _, cls=cls: np.random.Generator(cls(SEED)).standard_normal(500), None)
+
+
 # Every operation that has a hook, with its exact cases.
 OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "argmax": partial(argext_cases, "argmax"),
@@ -16778,6 +16893,7 @@ OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "std": std_cases,
     "flatnonzero": flatnonzero_cases,
     "ix_": ix_cases,
+    "standard_normal": standard_normal_cases,
 }
 
 # Operations that have kernels which are not bit-identical to NumPy, with the

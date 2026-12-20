@@ -72,6 +72,8 @@ const FFT_COLS_MAX_ROWS = 262144;
 const FFT_RFFT_MIN_N = 4;
 // Largest |k| routed to pow_int_inexact_f64 (POW_INT_MAX_ABS_K in hook_loop.c).
 const POW_INT_MAX_ABS_K = 16;
+// Fewest elements routed to standard_normal_f64 (STANDARD_NORMAL_MIN_N in hook_random.c).
+const STANDARD_NORMAL_MIN_N = 256;
 // Fewest elements the in-place loops take, and their size,
 // by element type (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
 const INPLACE_MIN_N = { float64: 131072, float32: 65536 };
@@ -1582,6 +1584,16 @@ const STATEMENTS = [
     path: [
       { hook: "bottleneck", checks: (c) => common(c, { layout: "a is contiguous (any shape)",
         given: ["axis is left out or None, by position or by name, and there is no other argument", "NaNs are left out, as bottleneck leaves them out; no zero in the middle beside zeros of both signs", "bottleneck was imported, before install() or after it"] }) },
+    ],
+  },
+  { // hook_random.c call_standard_normal and standard_normal_pcg64_f64.
+    family: ELEM, code: "rng.standard_normal(size)", array: "out", fallback: "NumPy",
+    types: [T("float64", builtin("standard_normal_f64")), OTHER], typeText: "dtype is float64 (or omitted)",
+    path: [
+      { hook: "function", checks: (c) => common(c, {
+        size: { text: `at least ${STANDARD_NORMAL_MIN_N} elements`, ok: (n) => n >= STANDARD_NORMAL_MIN_N },
+        layout: "new array, or writable aligned C- or F-contiguous out= of matching shape",
+        given: ["exact numpy.random.Generator backed by exact PCG64", "matches NumPy's bit stream and post-call PCG64 state bit for bit"] }) },
     ],
   },
 ];
