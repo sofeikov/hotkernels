@@ -69,12 +69,21 @@ def test_dictionary_palette_ufuncs_and_set_ops(comp_on):
     clipped = comp_on.clip(d, 0.0, 3.0)
     assert same_bits(numpy.clip(dense, 0.0, 3.0), clipped.gather())
 
+    # NumPy 2.x vqsort can pick either +0.0 or -0.0 non-deterministically when both appear
+    # in an unsorted float array; compare values with assert_array_equal and counts bit-exactly.
     u_got_d = comp_on.unique(d)
-    assert same_bits(numpy.unique(dense), u_got_d.gather() if hasattr(u_got_d, "gather") else u_got_d)
+    numpy.testing.assert_array_equal(u_got_d.gather() if hasattr(u_got_d, "gather") else u_got_d, numpy.unique(dense))
     u_exp, c_exp = numpy.unique(dense, return_counts=True)
     u_got, c_got = comp_on.unique(d, return_counts=True)
-    assert same_bits(u_exp, u_got.gather() if hasattr(u_got, "gather") else u_got)
+    numpy.testing.assert_array_equal(u_got.gather() if hasattr(u_got, "gather") else u_got, u_exp)
     assert same_bits(c_exp, c_got.gather() if hasattr(c_got, "gather") else c_got)
+
+    # Sorted float palette with `-0.0` (no `+0.0` or NaN canonicalization) preserves exact `-0.0` sign bit in O(|D|).
+    neg_zero_pal = numpy.array([-0.0, 0.5, 1.5, 2.0], dtype=numpy.float64)
+    nz_codes = rng.integers(0, neg_zero_pal.size, size=N, dtype=numpy.uint8)
+    d_nz = from_dictionary(nz_codes, neg_zero_pal, palette_exact=True, sorted_palette=True)
+    u_nz = comp_on.unique(d_nz)
+    assert same_bits(numpy.unique(neg_zero_pal[nz_codes]), u_nz.gather() if hasattr(u_nz, "gather") else u_nz)
 
     assert same_bits(numpy.isin(dense, [0.5, 4.0]), comp_on.isin(d, [0.5, 4.0]).gather())
     assert same_bits(numpy.count_nonzero(dense), comp_on.count_nonzero(d).gather())
