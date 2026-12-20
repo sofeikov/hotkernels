@@ -12,8 +12,8 @@ It is written for someone who has used NumPy for years, is comfortable with the 
 - **They reach unmodified code** by changing a handful of function pointers inside NumPy. A call no kernel takes costs about a nanosecond more. [Chapter 7]([[ root ]]report/delivery/).
 - **Several results are narrower than their headline**, and the judge has blind spots. [Chapter 8]([[ root ]]report/results/).
 - **Every kernel exists for x86-64 with AVX2 as well**, written against the same specs and the same judge. On an Intel Core i5-14600KF NumPy already has vector loops for `argmax`, `clip` and `astype`, so those gain less; where NumPy is still scalar the gains are of the same kind as on ARM64. [Chapter 9]([[ root ]]report/x86-64/).
-- **A kernel for a whole expression needs the expression whole**, which no hook sees. A lazy layer, designed and prototyped but not in the package, writes NumPy code down as a graph and computes it on request, with NumPy's results bit for bit. [Chapter 10]([[ root ]]report/lazy/).
-- **On that graph, fusion computes an expression in one pass**, with eighty-one kernels that keep NumPy's bits and are checked by the judge. With `hotkernels.install()` in effect, against plain NumPy, the programs made of expressions on large arrays run up to 2.80x faster on an Apple M1 Pro and 3.09x on an Intel Core i5-14600KF, both the cavity flow, where `install()` alone gives 1.00x; of the twenty-six programs measured, one is behind NumPy on the M1 Pro, by 2%, and four on the i5-14600KF, by 3% to 15%. It is a prototype too. [Chapters 11]([[ root ]]report/fusion/) and [12]([[ root ]]report/fusion-results/).
+- **A kernel for a whole expression needs the expression whole**, which no hook sees. The lazy layer shipped in `hotkernels` (`hotkernels.get_lazy()`, `hotkernels._core`) writes NumPy code down as a graph and computes it on request, with NumPy's results bit for bit. [Chapter 10]([[ root ]]report/lazy/).
+- **On that graph, fusion computes an expression in one pass**, with 125 fused kernels (`float64` and `float32`, strided/channel layouts, `floor`, `x % 1.0`, and compressed bitmasks, dictionary, and RLE) that keep NumPy's bits and are checked by the judge, reachable via `hotkernels.fuse.enable()` or automatically on unmodified loops via `hotkernels.install(replay=True)`. With `hotkernels.install()` in effect, against plain NumPy, the programs made of expressions on large arrays run up to 2.80x faster on an Apple M1 Pro and 3.09x on an Intel Core i5-14600KF, both the cavity flow, where `install()` alone gives 1.00x. [Chapters 11]([[ root ]]report/fusion/) and [12]([[ root ]]report/fusion-results/).
 - **The workloads are timed run by run**, on plain NumPy and with `install()`, and the fusion corpus beside them installed and fused, so a change to the package or to the lazy layer that made them faster or slower shows where it landed. [Chapter 13]([[ root ]]report/history/).
 
 ## The whole system on one page
@@ -26,8 +26,9 @@ flowchart TD
   judge["<b>Judge</b><br/>lint, thousands of cases on guarded memory,<br/>calling convention, bootstrap timing"]
   log["attempts.md<br/>every attempt, kept or not"]
   kernels["<b>100 kernels</b><br/>ARM64 NEON and x86-64 AVX2,<br/>assembly where it beats the C"]
-  fused["<b>81 fused kernels</b><br/>the lazy layer's prototype,<br/>not in the package"]
+  fused["<b>125 fused kernels</b><br/>float64, float32, channels,<br/>floor/frac, compressed masks"]
   binding["<b>Binding</b><br/>seven kinds of hook, into NumPy and bottleneck"]
+  replay["<b>PEP 523 replay</b><br/>hotkernels.install(replay=True)<br/>CPython 3.12–3.14"]
   check["<b>Delivery check</b><br/>771,485 calls with and without,<br/>plus NumPy's own test suite"]
   user["<b>Your code</b><br/>import hotkernels; hotkernels.install()"]
 
@@ -38,7 +39,9 @@ flowchart TD
   agent --> log
   judge -->|"final verdict"| kernels
   judge -->|"final verdict"| fused
-  fused -->|"from a clone: fuse.enable(),<br/>with install() in effect"| user
+  fused -->|"hotkernels.fuse.enable() +<br/>hotkernels.get_lazy()"| user
+  fused --> replay
+  replay -->|"unmodified loops"| user
   kernels --> binding
   binding --> check
   check --> user

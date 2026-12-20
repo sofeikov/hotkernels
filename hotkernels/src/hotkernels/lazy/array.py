@@ -37,7 +37,9 @@ from .graph import Node, NotGathered, Trigger
 
 try:
     # The quick road for writing a node, in C. The layer is the same without it; see `use_core`.
-    from .. import _core as _built_core
+    import importlib as _importlib
+    _core_mod = _importlib.import_module("hotkernels._core")
+    _built_core = _core_mod if callable(getattr(_core_mod, "try_defer", None)) else None
 except ImportError:
     _built_core = None
 
@@ -2647,7 +2649,7 @@ class LazyArray:
 
     __slots__ = ("_held", "_steps", "_seen", "__weakref__")
     # So that type(x) prints the name a user imports, not the file the class is written in.
-    __module__ = "prototypes.lazy"
+    __module__ = "hotkernels"
     # Arrays compare element by element, so they cannot be hashed. As for `ndarray`.
     __hash__ = None
 

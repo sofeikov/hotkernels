@@ -3,7 +3,7 @@
 <div class="hero-grid">
 <div>
 <h1>The slow parts of NumPy, <em>rewritten underneath it</em>.</h1>
-<p class="lede">hotkernels replaces the loops inside 40 NumPy operations, and four functions of bottleneck, with hand-written kernels: ARM64 NEON on Apple Silicon and x86-64 AVX2 on Linux. Your code does not change. Every kernel is checked against NumPy's own output, and a call no kernel takes costs about a nanosecond more than before.</p>
+<p class="lede">hotkernels accelerates NumPy with two complementary engines: 100 hand-written single-call kernels (ARM64 NEON on Apple Silicon, x86-64 AVX2 on Linux) installed with one line, and 125 fused kernels for whole <code>float64</code> and <code>float32</code> expressions — reachable via opt-in PEP 523 replay (<code>install(replay=True)</code>) or explicit lazy graphs (<code>get_lazy()</code> + <code>fuse.enable()</code>). Every kernel is checked against NumPy's own output, and a call no kernel takes costs about a nanosecond more than before.</p>
 <div class="cta">
 <a class="btn primary" href="[[ root ]]start/">Get started</a>
 <a class="btn" href="[[ root ]]report/">Read how it works</a>
@@ -22,9 +22,9 @@ np.argmax(x)       <span class="c"># 7x faster</span></code></pre>
 </section>
 
 <div class="stats">
-<div><b>100</b><span>kernels for 40 NumPy operations and four functions of bottleneck</span></div>
-<div><b>5x+</b><span>faster than NumPy for 31 of the 44 measured on an Apple M1 Pro, at a million elements</span></div>
-<div><b>76 / 100</b><span>return NumPy's result, or bottleneck's, bit for bit; the other twenty-four are opt-in</span></div>
+<div><b>100</b><span>single-call kernels for 40 NumPy operations and four functions of bottleneck</span></div>
+<div><b>125</b><span>fused kernels for whole <code>float64</code> &amp; <code>float32</code> expressions and strided channels</span></div>
+<div><b>76 / 100</b><span>single-call kernels match NumPy or bottleneck bit for bit; the other twenty-four are opt-in</span></div>
 <div><b>~1 ns</b><span>added to a call that no kernel takes</span></div>
 </div>
 
@@ -46,9 +46,9 @@ Each bar is one NumPy call on an array of 1,048,576 elements, timed as a native 
 
 There are limits, and the site does not hide them: each figure is from one machine and says which, an Apple M1 Pro for the ARM64 kernels, an Intel Core i5-14600KF for [the x86-64 kernels]([[ root ]]report/x86-64/), and an Apple M4 Max for the workloads tracked [over time]([[ root ]]report/history/); one or two element types per operation, and a few results that depend on the arguments. They are set out in [what the numbers do not say]([[ root ]]report/results/).
 
-## Whole expressions, fused (prototype)
+## Whole expressions, fused
 
-`install()` makes each NumPy call faster on its own, so `a * b + c` is still two calls and two passes over memory. The repository also holds a prototype that computes such an expression whole. A lazy stand-in for `numpy` writes the program down as a graph, and fusion computes each float64 expression in it in one pass, with eighty-one kernels checked by the judge and NumPy's results bit for bit. It runs with `install()` in effect: what fusion cannot take goes to the package's kernels, and the rest to NumPy. It is not part of `pip install hotkernels`; [Get started]([[ root ]]start/#whole-expressions-fused-prototype) says how to try it from a clone.
+`install()` makes each NumPy call faster on its own, so `a * b + c` is still two calls and two passes over memory. `hotkernels` also ships **125 judged fused kernels** that compute whole `float64` and `float32` expressions — including strided/channel views, `floor`, `x % 1.0`, and compressed bitmasks, dictionary, and RLE arrays — in a single pass over memory, bit-identical to NumPy. Use `hotkernels.install(replay=True)` for automatic PEP 523 replay and loop lowering on unmodified loops (CPython 3.12–3.14), or `hotkernels.get_lazy()` with `hotkernels.fuse.enable()` for explicit lazy graphs. Both run with `install()` in effect, so calls fusion cannot take go to the single-call kernels or to NumPy. See [Get started]([[ root ]]start/#whole-expressions-fused).
 
 Whole programs at their large size, fused with `install()` in effect, against plain NumPy, with `install()` alone beside it:
 
@@ -78,6 +78,6 @@ The report walks through all of it from the ground up. It assumes you know NumPy
 <a class="card" href="[[ root ]]report/delivery/"><h3>Into NumPy</h3><p>Seven kinds of hook that route unmodified code to the kernels, including <code>x[mask]</code>, which is not a function at all, and <code>a + b</code>.</p><span class="more">Chapter 7 →</span></a>
 <a class="card" href="[[ root ]]report/results/"><h3>Results, and what they do not say</h3><p>Every number, where it came from, and the cases where the result is narrower than the headline.</p><span class="more">Chapter 8 →</span></a>
 <a class="card" href="[[ root ]]report/x86-64/"><h3>x86-64 with AVX2</h3><p>The same 100 kernels for Linux on x86-64, against a NumPy that already has vector loops for some of these calls.</p><span class="more">Chapter 9 →</span></a>
-<a class="card" href="[[ root ]]report/lazy/"><h3>A whole expression at once</h3><p>A prototype, not in the package: NumPy code written down as a graph with NumPy's bits, and kernels that compute an expression from it in one pass.</p><span class="more">Chapters 10 to 12 →</span></a>
+<a class="card" href="[[ root ]]report/lazy/"><h3>A whole expression at once</h3><p>Shipped in <code>hotkernels</code>: NumPy code written down as a graph with NumPy's bits, and 125 fused kernels that compute an expression in one pass.</p><span class="more">Chapters 10 to 12 →</span></a>
 <a class="card" href="[[ root ]]report/history/"><h3>Over time</h3><p>The workloads and the lazy layer's fused programs, run by run, with the merges that changed them marked where they landed.</p><span class="more">Chapter 13 →</span></a>
 </div>

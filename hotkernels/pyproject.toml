@@ -18,6 +18,8 @@ dependencies = [
     # The oldest NumPy the hooks reproduce; see OLDEST_NUMPY in environment.py.
     # CI runs `delivery check` on exactly this release and on the newest.
     "numpy>=2.3",
+    # Symbolic unknown-length shape rules for lazy expression graphs.
+    "shaperules>=0.19.0",
 ]
 
 [project.urls]
@@ -58,6 +60,7 @@ skip = ["cp3??t-*", "*-musllinux_*"]
 test-command = [
     "python -c \"import hotkernels; hotkernels.install(); r = hotkernels.report(); assert r.installed_count > 0 and not r.problems, r\"",
     "python -c \"import sys, numpy as np, hotkernels; hotkernels.install(replay=True); r = hotkernels.report(); exp = sys.version_info[:2] in ((3,12),(3,13),(3,14)); assert r.replay is exp and (exp or r.replay_unsupported), r; f = lambda x, y: (x * y + x) - y; a = np.ones(64); b = np.full(64, 2.0); [f(a, b) for _ in range(5)]; assert np.array_equal(f(a, b), (a * b + a) - b); hotkernels.uninstall()\"",
+    "python -c \"import numpy, hotkernels; assert hotkernels.fuse.enable(); lnp = hotkernels.get_lazy(); x = lnp.asarray(numpy.linspace(0.0, 1.0, 65536)); y = lnp.asarray(numpy.linspace(1.0, 2.0, 65536)); z = (x * 2.0 + y).gather(); assert numpy.array_equal(z, x.gather() * 2.0 + y.gather()); x32 = lnp.asarray(numpy.linspace(0.0, 1.0, 65536, dtype=numpy.float32)); y32 = lnp.asarray(numpy.linspace(1.0, 2.0, 65536, dtype=numpy.float32)); z32 = (x32 * numpy.float32(2.0) + y32).gather(); assert numpy.array_equal(z32, x32.gather() * numpy.float32(2.0) + y32.gather()); hotkernels.fuse.disable()\"",
     "python -m hotkernels --help",
 ]
 

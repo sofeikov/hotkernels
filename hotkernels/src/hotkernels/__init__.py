@@ -38,10 +38,25 @@ from . import replay
 from . import report as _report
 from .environment import BINDING_MODULE, unsupported_reason
 from .hooks import BOTTLENECK_HOOKS, BOTTLENECK_MODULE, HOOKS, Hook, Probe, describe
+from .lazy import (
+    LazyArray,
+    NotGathered,
+    explain,
+    fuse,
+    gather,
+    get_lazy,
+    lazy_report,
+    record_graphs,
+)
 from .report import Report
 from .usage import Profile, Usage
 
-__all__ = ["install", "uninstall", "enabled", "report", "profile", "replay", "Report", "Profile", "Usage", "__version__"]
+__all__ = [
+    "install", "uninstall", "enabled", "report", "profile", "replay",
+    "get_lazy", "fuse", "gather", "LazyArray", "NotGathered",
+    "record_graphs", "lazy_report", "explain",
+    "Report", "Profile", "Usage", "__version__",
+]
 
 # The installed release, from the package metadata; meson.build is its source.
 # Fall back cleanly when imported from source during isolated sdist generation.

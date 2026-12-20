@@ -1,13 +1,13 @@
 # hotkernels
 
-Faster NumPy on Apple Silicon and on x86-64 Linux, with one line and no other change to your code.
+Faster NumPy on Apple Silicon and on x86-64 Linux: single-call assembly kernels, whole-expression fusion, and PEP 523 trace replay, bit-identical to NumPy by default.
 
 ```python
 import hotkernels
 hotkernels.install()
 ```
 
-`install()` points NumPy at hand-written assembly kernels, ARM64 NEON or x86-64 AVX2, for the calls where NumPy is slowest. Every kernel is checked against NumPy's own output, including NaN, infinities, signed zeros and ties, and is memory-safe by test. A call no kernel handles goes to NumPy exactly as it was written.
+`install()` points NumPy at hand-written assembly kernels, ARM64 NEON or x86-64 AVX2, for the calls where NumPy is slowest. `install(replay=True)` adds PEP 523 trace replay and loop lowering on unmodified NumPy loops (CPython 3.12–3.14 GIL builds). `hotkernels.get_lazy()` and `hotkernels.fuse.enable()` fuse whole `float64` and `float32` expressions into one pass over memory using 125 judged fused kernels. Every kernel is checked against NumPy's own output, including NaN, infinities, signed zeros and ties, and is memory-safe by test. A call no kernel handles goes to NumPy exactly as it was written.
 
 ## Install
 
@@ -50,6 +50,25 @@ hotkernels.uninstall()          # NumPy is exactly as it was
 - `hotkernels.install(replay=True)` also enables PEP 523 trace replay, loop-IR lowering, and AOT fused-kernel execution on unmodified NumPy code (CPython 3.12–3.14 GIL builds). On CPython 3.11, free-threaded builds, and unsupported platforms, it keeps the standard hooks active and records why replay is inactive in `report()`. Direct controls live on `hotkernels.replay` (`supported()`, `enable(warmup=2)`, `disable()`, `is_enabled()`, `clear()`, `stats()`).
 - `hotkernels.install(bottleneck=False)` leaves bottleneck's functions alone.
 - `with hotkernels.enabled():` installs for the duration of a block, and puts hotkernels back as it found it when the block ends; it takes the same arguments as `install()`.
+
+## Whole-expression fusion
+
+Use `hotkernels.get_lazy()` with `hotkernels.fuse.enable()` to record `float64` and `float32` NumPy expressions into a graph and run them in one pass over memory with 125 judged fused kernels (strided/channel views, `floor`, `x % 1.0`, and compressed bitmasks, dictionary, and RLE arrays included). Calls fusion cannot take still reach `hotkernels.install()` kernels or NumPy.
+
+```python
+import numpy
+import hotkernels
+
+hotkernels.fuse.enable()        # also calls hotkernels.install()
+lnp = hotkernels.get_lazy()     # stand-in for `import numpy as np`
+weights = lnp.asarray(numpy.random.standard_normal(1_000_000))
+gradient = lnp.asarray(numpy.random.standard_normal(1_000_000))
+w = weights - 0.1 * gradient    # deferred, not computed yet
+result = w.gather()             # one kernel call, one pass, NumPy's bits
+hotkernels.fuse.disable()
+```
+
+On large array expressions where `install()` alone gains nothing, fusion speeds up `cavity_flow` (**2.80x** M1 Pro / **3.09x** i5-14600KF), `hdiff` (**2.34x** / **2.31x**), and `veros_eos` (**1.68x** / **1.69x**). On small arrays, graph construction costs more than it saves; use `hotkernels.install(replay=True)` for hot small-array loops.
 
 ## Telling us what your code calls
 
