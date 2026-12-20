@@ -112,7 +112,7 @@ button.cell:hover { border-color: var(--hot); }
   --k-view: #2f8a74;        --k-view-soft: #dcf0e9;
   --k-write: #6f8a1f;       --k-write-soft: #ebf2d3;
   --k-atonce: #b3261e;      --k-atonce-soft: #f8dedb;
-  --g1: #d9480f; --g2: #3f6fa8; --g3: #2c7a4b;
+  --g1: #c23d0a; --g2: #2f5d94; --g3: #1f6a3d;
 }
 :root[data-theme="dark"] {
   --k-input: #a0988a;       --k-input-soft: #27231d;
