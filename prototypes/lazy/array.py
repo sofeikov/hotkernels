@@ -137,8 +137,38 @@ UNKNOWN_LENGTH = -1
 # The types `_lazies_in` looks inside.
 COLLECTIONS = (list, tuple, dict)
 # NumPy functions `__array_function__` answers by a road of their own, before it tries to defer.
+NEVER_DEFERRED_CHECK = None
+def _compressed_set_op(func: Any, args: tuple, kwargs: dict) -> Any:
+    """Fast-path `np.unique` / `np.isin` directly on settled `Dictionary`/`RLE` arrays."""
+    if (func in (np.unique, np.isin) and args and type(args[0]) is LazyArray
+            and not args[0]._node.pending
+            and args[0]._node.rep in (compressed.RepKind.DICTIONARY, compressed.RepKind.RLE)
+            and evaluate.compressed_eval is not None):
+        node0 = args[0]._node
+        # Pass `test_elements` as a plain array/scalar in kwargs-free args.
+        clean_args = (node0,) + tuple(a._node if type(a) is LazyArray else a for a in args[1:])
+        out_shape = node0.shape if func is np.isin else (graph.UNKNOWN_FLOOR,)
+        out_dtype = np.dtype(np.bool_) if func is np.isin else node0.dtype
+        dummy = graph.deferred(func, func.__name__, clean_args, kwargs,
+                               out_shape, out_dtype, rules.INDEXING, node0.strict)
+        if evaluate.compressed_eval(dummy, None):
+            return LazyArray(dummy) if type(dummy.value) is not tuple else tuple(
+                LazyArray(graph.leaf(part, f"np.{func.__name__}", strict=dummy.strict)) for part in dummy.value
+            )
+        graph.settle(dummy)
+        # Call NumPy directly on the materialized value (avoids infinite recursion through `_at_once`).
+        if func is np.unique:
+            raw_vals = compressed.materialize_value(node0.value)
+            out_u = np.unique(raw_vals, *args[1:], **kwargs)
+            return LazyArray(graph.leaf(out_u, "np.unique", strict=node0.strict)) if type(out_u) is not tuple else tuple(
+                LazyArray(graph.leaf(part, "np.unique", strict=node0.strict)) for part in out_u
+            )
+        return _at_once(func, f"np.{func.__name__}", args, kwargs)
+    return None
+
+
 HANDLED_APART = (frozenset(SHAPE_QUESTIONS) | SHAPED_LIKE | WRITING_FUNCTIONS | SENDING_FUNCTIONS | TYPE_QUESTIONS
-                 | {np.nonzero, np.dstack})
+                 | {np.nonzero, np.dstack, np.unique, np.isin})
 # Element-by-element writes found to fit, remembered at most, before the memory is emptied.
 FIT_MEMORY_LIMIT = 4096
 # The kind of NumPy's element type for Python objects, whose deep copy copies each element.
@@ -452,6 +482,166 @@ def wrap_compressed(value: Any, source: str = "array", strict: bool = False,
         A lazy array on a settled compressed node.
     """
     return LazyArray(graph.leaf(value, source, strict=strict, exposed=exposed, rep=int(value.rep)))
+
+
+def from_dictionary(codes: np.ndarray, palette: np.ndarray, *,
+                    shape: tuple[int, ...] | None = None,
+                    palette_exact: bool = False,
+                    sorted_palette: bool = False,
+                    strict: bool = False,
+                    exposed: bool = False) -> "LazyArray":
+    """Wrap pre-encoded dictionary buffers (`codes`, `palette`) as a `LazyArray`.
+
+    Args:
+        codes: C-contiguous `uint8` or `uint16` code array.
+        palette: 1D C-contiguous palette array.
+        shape: Optional logical shape (defaults to `codes.shape`).
+        palette_exact: True when every palette slot appears at least once in `codes`.
+        sorted_palette: True when `palette` is sorted.
+        strict: Raise `NotGathered` on escaping reads.
+        exposed: Mark external zero-copy buffers read-only/exposed.
+
+    Returns:
+        A settled `Dictionary` `LazyArray`.
+    """
+    payload = compressed.Dictionary(codes, palette, shape=shape,
+                                    palette_exact=palette_exact, sorted_palette=sorted_palette)
+    return wrap_compressed(payload, "from_dictionary", strict=strict, exposed=exposed)
+
+
+def from_rle(values: np.ndarray, run_ends: np.ndarray, *,
+             shape: tuple[int, ...] | None = None,
+             strict: bool = False,
+             exposed: bool = False) -> "LazyArray":
+    """Wrap Arrow-compatible Run-End Encoded buffers as a `LazyArray`.
+
+    Args:
+        values: 1D C-contiguous run values.
+        run_ends: 1D strictly increasing cumulative end offsets (`int32`/`int64`).
+        shape: Optional logical shape (defaults to `(run_ends[-1],)`).
+        strict: Raise `NotGathered` on escaping reads.
+        exposed: Mark external zero-copy buffers read-only/exposed.
+
+    Returns:
+        A settled `RLE` `LazyArray`.
+    """
+    payload = compressed.RLE(values, run_ends, shape=shape)
+    return wrap_compressed(payload, "from_rle", strict=strict, exposed=exposed)
+
+
+def _readonly_view(arr: np.ndarray) -> np.ndarray:
+    """Return a zero-copy read-only NumPy view (`WRITEABLE = False`) of `arr`."""
+    view = arr.view()
+    view.flags.writeable = False
+    return view
+
+
+def from_arrow(arrow_array: Any, *, strict: bool = False) -> "LazyArray":
+    """Zero-copy ingest an Arrow `DictionaryArray`, `RunEndEncodedArray`, or `BooleanArray`.
+
+    Supports both real `pyarrow` arrays (without importing `pyarrow` eagerly)
+    and duck-typed Arrow-compatible objects exposing `indices`/`dictionary`,
+    `run_ends`/`values`, or `to_numpy`. External buffers are marked read-only
+    and `exposed=True`.
+    """
+    if hasattr(arrow_array, "indices") and hasattr(arrow_array, "dictionary"):
+        codes = _readonly_view(np.asarray(arrow_array.indices.to_numpy(zero_copy_only=True)))
+        if codes.dtype not in (np.dtype(np.uint8), np.dtype(np.uint16)):
+            codes = codes.astype(np.uint8 if arrow_array.dictionary.length <= 256 else np.uint16, copy=True)
+            codes.flags.writeable = False
+        palette = _readonly_view(np.asarray(arrow_array.dictionary.to_numpy(zero_copy_only=True)))
+        return from_dictionary(codes, palette, strict=strict, exposed=True)
+    if hasattr(arrow_array, "run_ends") and hasattr(arrow_array, "values"):
+        run_ends = _readonly_view(np.asarray(arrow_array.run_ends.to_numpy(zero_copy_only=True)))
+        values = _readonly_view(np.asarray(arrow_array.values.to_numpy(zero_copy_only=True)))
+        return from_rle(values, run_ends, strict=strict, exposed=True)
+    if hasattr(arrow_array, "buffers") and str(getattr(arrow_array, "type", "")) == "bool":
+        bufs = arrow_array.buffers()
+        if len(bufs) >= 2 and bufs[1] is not None:
+            raw = np.frombuffer(bufs[1], dtype=np.uint8)
+            n = len(arrow_array)
+            nwords = compressed.word_count(n)
+            padded = np.zeros(nwords * 8, dtype=np.uint8)
+            copy_len = min(raw.size, padded.size)
+            padded[:copy_len] = raw[:copy_len]
+            words = padded.view(np.uint64)
+            compressed._zero_tail(words, n)
+            words.flags.writeable = False
+            return wrap_compressed(compressed.Bitmask(words, (n,), n, clean=True), "from_arrow",
+                                   strict=strict, exposed=True)
+    dense = _readonly_view(np.asarray(arrow_array.to_numpy() if hasattr(arrow_array, "to_numpy") else arrow_array))
+    return wrap(dense, "from_arrow", strict=strict, owned=False)
+
+
+def encode_dictionary(arr: Any, *, max_cardinality: int = 65_536, max_ratio: float = 0.05,
+                      probe_size: int = 4_096, strict: bool = False) -> "LazyArray":
+    """Opt-in dictionary encode a dense array after a fast prefix cardinality probe.
+
+    Falls back cleanly to a dense `LazyArray` when cardinality or `|D| / N`
+    exceeds the thresholds, avoiding wasted full-array encoding passes.
+    """
+    dense = np.ascontiguousarray(arr)
+    n = dense.size
+    if n < 32_768 or dense.dtype.kind not in ("f", "i", "u", "b"):
+        return wrap(dense, "encode_dictionary", strict=strict, owned=False)
+    cap = min(max_cardinality, int(n * max_ratio))
+    if cap < 1:
+        return wrap(dense, "encode_dictionary", strict=strict, owned=False)
+    flat = dense.ravel()
+    pn = min(probe_size, n)
+    # Reject immediately if the prefix itself exceeds `max_ratio` (e.g., 4096 distinct in 4096 samples = 1.00 > 0.05).
+    # Allow a 4x margin for low-cardinality columns whose prefix sees nearly all categories.
+    probe_cap = min(cap, max(256, int(pn * max_ratio * 4)))
+    if flat.dtype.itemsize == 8 and compressed._probe_dict_fn is not None:
+        probe_card = compressed._probe_dict_fn(flat, pn, probe_cap)
+        if probe_card is not None and probe_card > probe_cap:
+            return wrap(dense, "encode_dictionary", strict=strict, owned=False)
+    else:
+        probe_u = np.unique(flat[:pn])
+        if probe_u.size > probe_cap:
+            return wrap(dense, "encode_dictionary", strict=strict, owned=False)
+    palette, inv = np.unique(flat, return_inverse=True)
+    if palette.size > cap or palette.size > 65_536:
+        return wrap(dense, "encode_dictionary", strict=strict, owned=False)
+    code_dtype = np.uint8 if palette.size <= 256 else np.uint16
+    codes = np.ascontiguousarray(inv.astype(code_dtype, copy=False))
+    pal_c = np.ascontiguousarray(palette)
+    return from_dictionary(codes, pal_c, shape=dense.shape, palette_exact=True,
+                           sorted_palette=True, strict=strict, exposed=False)
+
+
+def encode_rle(arr: Any, *, max_ratio: float = 0.10, probe_size: int = 4_096,
+               strict: bool = False) -> "LazyArray":
+    """Opt-in Arrow Run-End Encode a dense array after a fast prefix run-count probe.
+
+    Falls back cleanly to a dense `LazyArray` when `R / N > max_ratio`.
+    """
+    dense = np.ascontiguousarray(arr)
+    n = dense.size
+    if n < 32_768 or dense.dtype.kind not in ("f", "i", "u", "b"):
+        return wrap(dense, "encode_rle", strict=strict, owned=False)
+    flat = dense.ravel()
+    pn = min(probe_size, n)
+    if flat.dtype.itemsize == 8 and compressed._probe_rle_fn is not None:
+        probe_runs = compressed._probe_rle_fn(flat, pn)
+    else:
+        raw_p = flat[:pn].view(f"u{flat.dtype.itemsize}") if flat.dtype.kind == "f" else flat[:pn]
+        probe_runs = int(np.count_nonzero(raw_p[1:] != raw_p[:-1])) + 1
+    if probe_runs is not None and (probe_runs / pn) > max_ratio:
+        return wrap(dense, "encode_rle", strict=strict, owned=False)
+    raw = flat.view(f"u{flat.dtype.itemsize}") if flat.dtype.kind == "f" else flat
+    change = np.flatnonzero(raw[1:] != raw[:-1]) + 1
+    num_runs = change.size + 1
+    if num_runs / n > max_ratio:
+        return wrap(dense, "encode_rle", strict=strict, owned=False)
+    starts = np.empty(num_runs, dtype=np.int64)
+    starts[0] = 0
+    starts[1:] = change
+    run_ends = np.empty(num_runs, dtype=np.int64)
+    run_ends[:-1] = change
+    run_ends[-1] = n
+    values = np.ascontiguousarray(flat[starts])
+    return from_rle(values, run_ends, shape=dense.shape, strict=strict, exposed=False)
 
 
 def gather(*arrays: Any) -> tuple:
@@ -2950,6 +3140,10 @@ class LazyArray:
         if func is np.dstack:
             stacked = _defer_dstack(args, kwargs)
             return stacked if stacked is not None else _at_once(func, call, args, kwargs)
+        if func in (np.unique, np.isin):
+            res = _compressed_set_op(func, args, kwargs)
+            if res is not None:
+                return res
         deferred = _try_defer(func, func.__name__, args, kwargs)
         return deferred if deferred is not None else _at_once(func, call, args, kwargs)
 

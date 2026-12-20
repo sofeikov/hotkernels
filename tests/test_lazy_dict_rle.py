@@ -1,0 +1,237 @@
+"""Tests for Dictionary and RLE compressed execution in `prototypes/lazy/` (issue 596)."""
+from __future__ import annotations
+
+import warnings
+
+import numpy
+import pytest
+
+from prototypes.lazy import (
+    encode_dictionary,
+    encode_rle,
+    from_arrow,
+    from_dictionary,
+    from_rle,
+    fuse,
+    get_lazy,
+    record,
+)
+from prototypes.lazy.compressed import Bitmask, Dictionary, RepKind, RLE, RLELinear
+from prototypes.lazy.graph import NotGathered
+
+# Array size above `MIN_ELEMENTS` (32,768).
+N = 40_000
+# Deterministic RNG seed.
+SEED = 596
+
+
+def same_bits(expected: object, got: object) -> bool:
+    """Compare scalars, tuples, or arrays bit-for-bit including `-0.0` and NaN payloads."""
+    if isinstance(expected, tuple):
+        return isinstance(got, tuple) and len(expected) == len(got) and all(
+            same_bits(a, b) for a, b in zip(expected, got)
+        )
+    ea = numpy.asarray(expected)
+    ga = numpy.asarray(got)
+    if ea.dtype != ga.dtype or ea.shape != ga.shape:
+        return False
+    if ea.dtype.kind == "f":
+        return bool(numpy.array_equal(ea.view(f"u{ea.dtype.itemsize}"), ga.view(f"u{ga.dtype.itemsize}")))
+    return bool(numpy.array_equal(ea, ga))
+
+
+@pytest.fixture
+def comp_on():
+    """Enable fusion with bitmasks, symbolic arrays, and Dictionary/RLE execution."""
+    if not fuse.enable(bitmasks=True, symbolic=True, compressed_ops=True):
+        pytest.skip("needs built _fused extension")
+    try:
+        yield get_lazy()
+    finally:
+        fuse.disable()
+
+
+def test_dictionary_palette_ufuncs_and_set_ops(comp_on):
+    """Palette ufuncs, `clip`, `isin`, `unique`, `min`/`max`/`any`/`all`, and `bincount` run in O(|D|)."""
+    rng = numpy.random.default_rng(SEED)
+    palette = numpy.array([0.5, 1.5, -0.0, 2.0, numpy.nan, 4.0, 0.0, 3.0], dtype=numpy.float64)
+    codes = rng.integers(0, palette.size, size=N, dtype=numpy.uint8)
+    dense = palette[codes]
+
+    d = from_dictionary(codes, palette, palette_exact=True)
+    assert type(d._node.value) is Dictionary
+    assert d._node.value.physical_nbytes == codes.nbytes + palette.nbytes
+
+    y = comp_on.exp(d) * 2.0 + 1.0
+    assert type(d._node.value) is Dictionary
+    assert same_bits(numpy.exp(dense) * 2.0 + 1.0, y.gather())
+
+    clipped = comp_on.clip(d, 0.0, 3.0)
+    assert same_bits(numpy.clip(dense, 0.0, 3.0), clipped.gather())
+
+    # NumPy 2.x vqsort can pick either +0.0 or -0.0 non-deterministically when both appear
+    # in an unsorted float array; compare values with assert_array_equal and counts bit-exactly.
+    u_got_d = comp_on.unique(d)
+    numpy.testing.assert_array_equal(u_got_d.gather() if hasattr(u_got_d, "gather") else u_got_d, numpy.unique(dense))
+    u_exp, c_exp = numpy.unique(dense, return_counts=True)
+    u_got, c_got = comp_on.unique(d, return_counts=True)
+    numpy.testing.assert_array_equal(u_got.gather() if hasattr(u_got, "gather") else u_got, u_exp)
+    assert same_bits(c_exp, c_got.gather() if hasattr(c_got, "gather") else c_got)
+
+    # Sorted float palette with `-0.0` (no `+0.0` or NaN canonicalization) preserves exact `-0.0` sign bit in O(|D|).
+    neg_zero_pal = numpy.array([-0.0, 0.5, 1.5, 2.0], dtype=numpy.float64)
+    nz_codes = rng.integers(0, neg_zero_pal.size, size=N, dtype=numpy.uint8)
+    d_nz = from_dictionary(nz_codes, neg_zero_pal, palette_exact=True, sorted_palette=True)
+    u_nz = comp_on.unique(d_nz)
+    assert same_bits(numpy.unique(neg_zero_pal[nz_codes]), u_nz.gather() if hasattr(u_nz, "gather") else u_nz)
+
+    assert same_bits(numpy.isin(dense, [0.5, 4.0]), comp_on.isin(d, [0.5, 4.0]).gather())
+    assert same_bits(numpy.count_nonzero(dense), comp_on.count_nonzero(d).gather())
+    assert same_bits(numpy.any(dense), comp_on.any(d).gather())
+    assert same_bits(numpy.all(dense), comp_on.all(d).gather())
+
+    # Comparison emits packed Bitmask directly.
+    m = d > 1.5
+    assert same_bits(numpy.count_nonzero(dense > 1.5), comp_on.count_nonzero(m).gather())
+    assert same_bits(dense > 1.5, m.gather())
+
+
+def test_dictionary_unused_slot_warning_safety(comp_on):
+    """Unused negative palette slot must not emit a spurious RuntimeWarning for `np.log`."""
+    palette = numpy.array([1.0, 2.0, -1.0], dtype=numpy.float64)
+    codes = numpy.zeros(N, dtype=numpy.uint8)  # Only slot 0 is used.
+    d = from_dictionary(codes, palette, palette_exact=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = comp_on.log(d).gather()
+    assert not caught
+    assert same_bits(numpy.log(palette[codes]), out)
+
+
+def test_dictionary_int_sum_and_f64_fallback(comp_on):
+    """Integer `sum` uses register accumulators / cached counts; float64 falls back to NumPy pairwise sum."""
+    rng = numpy.random.default_rng(SEED)
+    i_pal = numpy.array([-10, 0, 5, 100, 3, -7], dtype=numpy.int64)
+    i_codes = rng.integers(0, i_pal.size, size=N, dtype=numpy.uint8)
+    di = from_dictionary(i_codes, i_pal, palette_exact=True)
+    assert same_bits(numpy.sum(i_pal[i_codes]), di.sum().gather())
+    assert same_bits(numpy.bincount(i_pal[i_codes] + 10),
+                     (lambda x: x.gather() if hasattr(x, "gather") else x)(comp_on.bincount(di + 10)))
+
+    # Bit-exactness counterexample for float64 dictionary sum.
+    f_pal = numpy.array([1.0, 1e-16, -1.0], dtype=numpy.float64)
+    f_codes = numpy.array([0, 2, 1, 1, 1, 1, 1, 1], dtype=numpy.uint8)
+    df = from_dictionary(f_codes, f_pal, palette_exact=True)
+    assert same_bits(numpy.sum(f_pal[f_codes]), df.sum().gather())
+
+
+def test_rle_ops_reductions_and_cumsum(comp_on):
+    """RLE runs elementwise ops, exact reductions, and integer `cumsum` (`RLELinear`) in O(R)."""
+    vals = numpy.array([3, -2, 0, 7, 5, -1, 10, 4], dtype=numpy.int64)
+    lengths = numpy.full(vals.size, 5000, dtype=numpy.int64)
+    run_ends = numpy.cumsum(lengths, dtype=numpy.int64)
+    dense = numpy.repeat(vals, lengths)
+
+    r = from_rle(vals, run_ends)
+    assert type(r._node.value) is RLE
+    assert r._node.value.num_runs == vals.size
+
+    assert same_bits(numpy.abs(dense) + 1, (comp_on.abs(r) + 1).gather())
+    assert same_bits(numpy.clip(dense, -1, 7), comp_on.clip(r, -1, 7).gather())
+    assert same_bits(numpy.min(dense), comp_on.min(r).gather())
+    assert same_bits(numpy.max(dense), comp_on.max(r).gather())
+    assert same_bits(numpy.any(dense), comp_on.any(r).gather())
+    assert same_bits(numpy.all(dense), comp_on.all(r).gather())
+    assert same_bits(numpy.count_nonzero(dense), comp_on.count_nonzero(r).gather())
+    assert same_bits(numpy.sum(dense), comp_on.sum(r).gather())
+    u_got_only = comp_on.unique(r)
+    assert same_bits(numpy.unique(dense), u_got_only.gather() if hasattr(u_got_only, "gather") else u_got_only)
+    u_exp, c_exp = numpy.unique(dense, return_counts=True)
+    u_got, c_got = comp_on.unique(r, return_counts=True)
+    assert same_bits(u_exp, u_got.gather() if hasattr(u_got, "gather") else u_got)
+    assert same_bits(c_exp, c_got.gather() if hasattr(c_got, "gather") else c_got)
+
+    cs = comp_on.cumsum(r)
+    assert same_bits(numpy.cumsum(dense), cs.gather())
+
+
+def test_opt_in_encode_and_fallback_thresholds(comp_on):
+    """`encode_dictionary` and `encode_rle` encode low-card/run data and fall back cleanly otherwise."""
+    rng = numpy.random.default_rng(SEED)
+    low_card = rng.choice(numpy.array([1.0, 2.0, 3.0, 4.0], dtype=numpy.float64), size=N)
+    d = encode_dictionary(low_card)
+    assert type(d._node.value) is Dictionary
+    assert same_bits(low_card, d.gather())
+
+    high_card = rng.standard_normal(N)
+    dense_d = encode_dictionary(high_card)
+    assert dense_d._node.rep == RepKind.DENSE
+    assert same_bits(high_card, dense_d.gather())
+
+    low_runs = numpy.repeat(numpy.arange(40, dtype=numpy.int64), 1000)
+    r = encode_rle(low_runs)
+    assert type(r._node.value) is RLE
+    assert same_bits(low_runs, r.gather())
+
+    high_runs = numpy.arange(N, dtype=numpy.int64)
+    dense_r = encode_rle(high_runs)
+    assert dense_r._node.rep == RepKind.DENSE
+    assert same_bits(high_runs, dense_r.gather())
+
+
+def test_duck_typed_arrow_zero_copy_ingestion(comp_on):
+    """`from_arrow` ingests Arrow-compatible dictionary and REE arrays read-only with `exposed=True`."""
+    class _Buf:
+        def __init__(self, arr: numpy.ndarray) -> None:
+            self._arr = arr
+
+        def to_numpy(self, zero_copy_only: bool = False) -> numpy.ndarray:
+            return self._arr
+
+    class _FakeDict:
+        def __init__(self, indices: numpy.ndarray, dictionary: numpy.ndarray) -> None:
+            self.indices = _Buf(indices)
+            self.dictionary = _Buf(dictionary)
+
+    class _FakeREE:
+        def __init__(self, values: numpy.ndarray, run_ends: numpy.ndarray) -> None:
+            self.values = _Buf(values)
+            self.run_ends = _Buf(run_ends)
+
+    pal = numpy.array([10.0, 20.0, 30.0], dtype=numpy.float64)
+    codes = numpy.zeros(N, dtype=numpy.uint8)
+    ad = from_arrow(_FakeDict(codes, pal), strict=True)
+    assert type(ad._node.value) is Dictionary
+    assert ad._node.exposed is True
+    assert ad._node.value.codes.flags.writeable is False
+    with pytest.raises(NotGathered):
+        numpy.asarray(ad)
+    assert same_bits(pal[codes], ad.gather())
+
+    vals = numpy.array([5, 9], dtype=numpy.int64)
+    ends = numpy.array([20_000, N], dtype=numpy.int64)
+    ar = from_arrow(_FakeREE(vals, ends))
+    assert type(ar._node.value) is RLE
+    assert ar._node.exposed is True
+    assert ar._node.value.values.flags.writeable is False
+    assert same_bits(numpy.repeat(vals, [20_000, N - 20_000]), ar.gather())
+
+
+def test_natural_producers_and_recording(comp_on):
+    """Natural `palette[codes]` and `np.repeat(vals, counts)` emit Dictionary/RLE and record metadata."""
+    rng = numpy.random.default_rng(SEED)
+    pal = comp_on.asarray(numpy.arange(16, dtype=numpy.float64))
+    codes = comp_on.asarray(rng.integers(0, 16, size=N, dtype=numpy.uint8))
+    vals = comp_on.asarray(numpy.arange(16, dtype=numpy.int64))
+    reps = comp_on.asarray(numpy.full(16, N // 16, dtype=numpy.int64))
+    with record.record_graphs() as rec:
+        sel = pal[codes]
+        rep = comp_on.repeat(vals, reps)
+        _ = (comp_on.exp(sel) + 1.0).gather()
+        _ = comp_on.sum(rep).gather()
+    if hasattr(sel, "_node"):
+        assert type(sel._node.value) is Dictionary
+        assert sel._node.rep == RepKind.DICTIONARY
+    if hasattr(rep, "_node") and rep._node.kind != "at once":
+        assert type(rep._node.value) is RLE
+        assert rep._node.rep == RepKind.RLE

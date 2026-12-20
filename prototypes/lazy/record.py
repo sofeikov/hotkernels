@@ -507,6 +507,8 @@ class Recording:
                             record.physical_nbytes = (record.nbytes + 7) // 8
                         elif rep_name == "symbolic":
                             record.physical_nbytes = 0
+                        elif rep_name in ("dictionary", "rle"):
+                            record.physical_nbytes = min(record.physical_nbytes, record.nbytes)
             origin = graph.caller()
             self._files.add(origin.filename)
             fusion_enabled = fusion is not None or _fusion_active()

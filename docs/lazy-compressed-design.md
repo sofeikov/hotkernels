@@ -345,6 +345,37 @@ All numbers below come from `uv run --group apps --group codebases python -m pro
 - **Dense regression guards:** `veros_eos` (`1.09x` / `1.00x`), `pvlib_solar` (`0.99x` / `1.00x`), and `hdiff` (`1.01x` / `1.01x`) remain flat on both architectures. On `dlfs_convnet` (`0.92x` / `0.91x`), calling `_has_symbolic_operand` + Python `_find_python` fallback for nodes holding `zeros` adds planning overhead because `zeros` buffers are written into in place and immediately materialize.
 - **Refcount safety in `fuse.find()`:** Scanning `todo` directly inside `find()` left `Node` loop variables alive when `held_among` ran `sys.getrefcount`. Moving the check into `_has_symbolic_operand(todo)` restored all 1,862 lazy tests to green.
 
+## Native measurements: dictionary and RLE (#596)
+
+All numbers below come from `uv run python -m prototypes.lazy.programs.tabular_bench` on the same two native hosts at `N = 16,000,000` (best of 5 rounds), modeling `delivery/apps/pandas_sales.py` columns (`category` `|D|=30`, `store` `|D|=200`, `quantity` `|D|=9`) plus RLE (`R = 16,000`, `R / N = 0.001`) and high-cardinality/run-count fallback probes:
+
+- **ARM64:** Apple M1 Pro, Python 3.13.12, NumPy 2.5.5 (`hotkernels`: 112 of 112 hooks).
+- **x86-64:** Intel Core i5-14600KF pinned to one P-core (`taskset -c 0`), Python 3.14.10 (`hotkernels`: 106 of 106 hooks).
+
+| Workload (`N = 16M`) | M1 Pro NumPy ms | M1 Pro Comp ms | M1 Pro Speedup | i5-14600KF NumPy ms | i5-14600KF Comp ms | i5-14600KF Speedup | Note |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `dict exp(x)*2+1` (unmat, `\|D\|=30`) | 43.598 | 0.001 | **40,257x** | 57.016 | 0.001 | **48,483x** | palette only |
+| `dict exp(x)*2+1` (mat, `\|D\|=30`) | 43.603 | 4.018 | **10.85x** | 57.261 | 8.138 | **7.04x** | includes materialize |
+| `dict unique` (`\|D\|=30`) | 171.232 | 0.007 | **24,033x** | 49.095 | 0.008 | **6,285x** | O(`\|D\|`) sorted |
+| `dict isin` (`\|D\|=30`, → bitmask) | 16.557 | 5.508 | **3.01x** | 29.344 | 6.484 | **4.53x** | palette + bitmask |
+| `dict int64 sum` (`\|D\|=9`, reg) | 2.426 | 6.664 | 0.36x | 4.910 | 4.272 | **1.15x** | register accum |
+| `dict int64 sum` (`\|D\|=200`, cached) | 2.910 | 0.014 | **210.36x** | 4.925 | 0.016 | **301.79x** | cached bincount |
+| `rle sum` (`int64`, `R/N=0.001`) | 2.279 | 0.035 | **65.27x** | 4.977 | 0.037 | **133.37x** | O(`R`) |
+| `rle min+max` (`R/N=0.001`) | 4.604 | 0.025 | **181.74x** | 9.460 | 0.026 | **370.89x** | O(`R`) |
+| `rle unique` (`R/N=0.001`) | 6.876 | 0.013 | **520.62x** | 10.286 | 0.012 | **872.40x** | O(`R log R`) |
+| `rle cumsum` (unmat, `R/N=0.001`) | 3.188 | 0.001 | **5,881x** | 7.647 | 0.001 | **14,678x** | `RLELinear` O(`R`) |
+| `rle cumsum` (mat, `R/N=0.001`) | 3.168 | 2.368 | **1.34x** | 7.639 | 7.895 | 0.97x | includes linear fill |
+| `encode_dictionary` (high card) | — | 0.004 | — | — | 0.003 | — | prefix probe reject |
+| `encode_rle` (high runs) | — | 0.003 | — | — | 0.003 | — | prefix probe reject |
+
+### What changed in the building (dictionary and RLE)
+
+- **Palette ufuncs and set ops beat the 5.0x threshold on both CPUs:** Materialized `dict exp(x)*2+1` hits **10.85x** on M1 Pro and **7.04x** on i5-14600KF (unmaterialized **>40,000x**). `dict unique` hits **24,033x / 6,285x**, and `dict isin` emitting a `Bitmask` hits **3.01x / 4.53x**.
+- **RLE reductions clear 10x by a wide margin:** At `R/N = 0.001`, `rle sum` hits **65.3x / 133.4x**, `rle min+max` **181.7x / 370.9x**, `rle unique` **520.6x / 872.4x**, and unmaterialized `RLELinear` `cumsum` **5,881x / 14,678x**.
+- **Uncached `dict int64 sum` vs cached `bincount`:** The `|D|=9` uncached register-accumulator histogram runs at **0.36x** on Apple M1 Pro (store-to-load forwarding bottleneck on 16-entry `c0`/`c1` arrays vs wide streaming `add`), and **1.15x** on i5-14600KF. Once `bincount` is cached across reused queries (`|D|=200`), `sum` jumps to **210.4x / 301.8x**. Float64 dictionary and RLE sums stay rejected under default bit-exact mode (`dict-sum-f64`, `rle-sum-f64`).
+- **Prefix probe rejection takes 3–4 µs:** Scaling the `encode_dictionary` probe cap by `probe_n * max_ratio` (with a 4x margin for sampling variance) rejects 16M high-cardinality `float64` arrays in **0.003–0.004 ms** with zero full-array pass.
+- **Bit-exact `np.unique` signed-zero guard:** NumPy's `np.unique` retains the sign of the first `-0.0`/`+0.0` encountered in sort order. Unsorted float dictionary palettes fall back to dense NumPy on `np.unique` to preserve exact `-0.0` sign bits.
+
 ## Related work
 
 - **Column-oriented compressed execution:** C-Store [[5]](#ref-5) showed that running predicates and aggregations directly over RLE and dictionary-encoded columns avoids decompression traffic. MonetDB/X100 introduced PFOR and PFOR-DELTA [[6]](#ref-6) to trade a small CPU unpack cost for large RAM-to-cache bandwidth reductions.

@@ -881,7 +881,8 @@ def _compute_one(node: Node, quiet: _Quiet) -> None:
         Exception: The failure of an operand, or what the NumPy call raised,
             with a note naming the line that wrote the operation.
     """
-    has_compressed = node.rep != 0 or any(type(arg) is Node and arg.rep != 0 for arg in node.args)
+    has_compressed = (node.rep != 0 or any(type(arg) is Node and arg.rep != 0 for arg in node.args)
+                      or node.name == "getitem" or node.operation is np.repeat)
     if has_compressed and compressed_eval is not None:
         if node.errstate is not quiet.active:
             quiet.under(node.errstate)

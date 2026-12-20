@@ -44,6 +44,7 @@
 #include <numpy/arrayobject.h>
 #include "_bitmask.h"
 #include "_symbolic.h"
+#include "_dict_rle.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -8682,6 +8683,255 @@ py_symbolic_repeat_binop(PyObject *module, PyObject *const *args, Py_ssize_t nar
     Py_RETURN_NONE;
 }
 
+/* Python bindings for pure C11/SIMD Dictionary and RLE kernels (`_dict_rle.c`). */
+
+static PyObject *
+py_dict_materialize(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 2 || !PyArray_Check(args[0]) || !PyArray_Check(args[1])) {
+        PyErr_SetString(PyExc_TypeError, "dict_materialize(codes, palette) expects two ndarrays");
+        return NULL;
+    }
+    PyArrayObject *codes = (PyArrayObject *)args[0];
+    PyArrayObject *palette = (PyArrayObject *)args[1];
+    if (!PyArray_IS_C_CONTIGUOUS(codes) || !PyArray_IS_C_CONTIGUOUS(palette) || PyArray_NDIM(palette) != 1) {
+        Py_RETURN_NONE;
+    }
+    int ctype = PyArray_TYPE(codes);
+    if (ctype != NPY_UINT8 && ctype != NPY_UINT16) {
+        Py_RETURN_NONE;
+    }
+    size_t n = (size_t)PyArray_SIZE(codes);
+    npy_intp itemsize = PyArray_ITEMSIZE(palette);
+    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(PyArray_NDIM(codes), PyArray_DIMS(codes), PyArray_TYPE(palette));
+    if (out == NULL) {
+        return NULL;
+    }
+    const void *cptr = PyArray_DATA(codes);
+    const void *pptr = PyArray_DATA(palette);
+    void *optr = PyArray_DATA(out);
+    if (itemsize == 8) {
+        Py_BEGIN_ALLOW_THREADS
+        if (ctype == NPY_UINT8) dict_mat_u8_8B((const uint8_t *)cptr, (const uint64_t *)pptr, (uint64_t *)optr, n);
+        else dict_mat_u16_8B((const uint16_t *)cptr, (const uint64_t *)pptr, (uint64_t *)optr, n);
+        Py_END_ALLOW_THREADS
+        return (PyObject *)out;
+    }
+    if (itemsize == 4) {
+        Py_BEGIN_ALLOW_THREADS
+        if (ctype == NPY_UINT8) dict_mat_u8_4B((const uint8_t *)cptr, (const uint32_t *)pptr, (uint32_t *)optr, n);
+        else dict_mat_u16_4B((const uint16_t *)cptr, (const uint32_t *)pptr, (uint32_t *)optr, n);
+        Py_END_ALLOW_THREADS
+        return (PyObject *)out;
+    }
+    if (itemsize == 1) {
+        Py_BEGIN_ALLOW_THREADS
+        if (ctype == NPY_UINT8) dict_mat_u8_1B((const uint8_t *)cptr, (const uint8_t *)pptr, (uint8_t *)optr, n);
+        else dict_mat_u16_1B((const uint16_t *)cptr, (const uint8_t *)pptr, (uint8_t *)optr, n);
+        Py_END_ALLOW_THREADS
+        return (PyObject *)out;
+    }
+    Py_DECREF(out);
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+py_dict_bincount(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 2 || !PyArray_Check(args[0])) {
+        PyErr_SetString(PyExc_TypeError, "dict_bincount(codes, n_palette) expects (ndarray, int)");
+        return NULL;
+    }
+    PyArrayObject *codes = (PyArrayObject *)args[0];
+    if (!PyArray_IS_C_CONTIGUOUS(codes)) {
+        Py_RETURN_NONE;
+    }
+    int ctype = PyArray_TYPE(codes);
+    if (ctype != NPY_UINT8 && ctype != NPY_UINT16) {
+        Py_RETURN_NONE;
+    }
+    npy_intp npal = (npy_intp)PyLong_AsSsize_t(args[1]);
+    if (PyErr_Occurred() || npal < 0) {
+        return NULL;
+    }
+    PyArrayObject *counts = (PyArrayObject *)PyArray_ZEROS(1, &npal, NPY_INT64, 0);
+    if (counts == NULL) {
+        return NULL;
+    }
+    size_t n = (size_t)PyArray_SIZE(codes);
+    Py_BEGIN_ALLOW_THREADS
+    if (ctype == NPY_UINT8) dict_bincount_u8((const uint8_t *)PyArray_DATA(codes), n, (int64_t *)PyArray_DATA(counts), (size_t)npal);
+    else dict_bincount_u16((const uint16_t *)PyArray_DATA(codes), n, (int64_t *)PyArray_DATA(counts), (size_t)npal);
+    Py_END_ALLOW_THREADS
+    return (PyObject *)counts;
+}
+
+static PyObject *
+py_dict_sum_i64_small(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 2 || !PyArray_Check(args[0]) || !PyArray_Check(args[1])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *codes = (PyArrayObject *)args[0];
+    PyArrayObject *palette = (PyArrayObject *)args[1];
+    if (!PyArray_IS_C_CONTIGUOUS(codes) || !PyArray_IS_C_CONTIGUOUS(palette)
+        || PyArray_TYPE(palette) != NPY_INT64 || PyArray_SIZE(palette) > 16) {
+        Py_RETURN_NONE;
+    }
+    int ctype = PyArray_TYPE(codes);
+    if (ctype != NPY_UINT8 && ctype != NPY_UINT16) {
+        Py_RETURN_NONE;
+    }
+    size_t n = (size_t)PyArray_SIZE(codes);
+    size_t npal = (size_t)PyArray_SIZE(palette);
+    int64_t total = 0;
+    Py_BEGIN_ALLOW_THREADS
+    if (ctype == NPY_UINT8) total = dict_sum_i64_small_u8((const uint8_t *)PyArray_DATA(codes), (const int64_t *)PyArray_DATA(palette), n, npal);
+    else total = dict_sum_i64_small_u16((const uint16_t *)PyArray_DATA(codes), (const int64_t *)PyArray_DATA(palette), n, npal);
+    Py_END_ALLOW_THREADS
+    return PyLong_FromLongLong((long long)total);
+}
+
+static PyObject *
+py_dict_cmp_bitmask(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 2 || !PyArray_Check(args[0]) || !PyArray_Check(args[1])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *codes = (PyArrayObject *)args[0];
+    PyArrayObject *bpal = (PyArrayObject *)args[1];
+    if (!PyArray_IS_C_CONTIGUOUS(codes) || !PyArray_IS_C_CONTIGUOUS(bpal) || PyArray_TYPE(bpal) != NPY_BOOL) {
+        Py_RETURN_NONE;
+    }
+    int ctype = PyArray_TYPE(codes);
+    if (ctype != NPY_UINT8 && ctype != NPY_UINT16) {
+        Py_RETURN_NONE;
+    }
+    size_t n = (size_t)PyArray_SIZE(codes);
+    npy_intp nwords = (npy_intp)((n + 63) / 64);
+    PyArrayObject *words = (PyArrayObject *)PyArray_SimpleNew(1, &nwords, NPY_UINT64);
+    if (words == NULL) {
+        return NULL;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    if (ctype == NPY_UINT8) dict_cmp_bitmask_u8((const uint8_t *)PyArray_DATA(codes), (const uint8_t *)PyArray_DATA(bpal), (uint64_t *)PyArray_DATA(words), n);
+    else dict_cmp_bitmask_u16((const uint16_t *)PyArray_DATA(codes), (const uint8_t *)PyArray_DATA(bpal), (uint64_t *)PyArray_DATA(words), n);
+    Py_END_ALLOW_THREADS
+    return (PyObject *)words;
+}
+
+static PyObject *
+py_rle_materialize(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 3 || !PyArray_Check(args[0]) || !PyArray_Check(args[1])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *values = (PyArrayObject *)args[0];
+    PyArrayObject *run_ends = (PyArrayObject *)args[1];
+    npy_intp n = (npy_intp)PyLong_AsSsize_t(args[2]);
+    if (PyErr_Occurred() || !PyArray_IS_C_CONTIGUOUS(values) || !PyArray_IS_C_CONTIGUOUS(run_ends)
+        || PyArray_TYPE(run_ends) != NPY_INT64) {
+        return PyErr_Occurred() ? NULL : Py_NewRef(Py_None);
+    }
+    size_t num_runs = (size_t)PyArray_SIZE(values);
+    npy_intp itemsize = PyArray_ITEMSIZE(values);
+    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(1, &n, PyArray_TYPE(values));
+    if (out == NULL) {
+        return NULL;
+    }
+    const int64_t *ends = (const int64_t *)PyArray_DATA(run_ends);
+    if (itemsize == 8) {
+        Py_BEGIN_ALLOW_THREADS
+        rle_mat_8B((const uint64_t *)PyArray_DATA(values), ends, num_runs, (uint64_t *)PyArray_DATA(out), (size_t)n);
+        Py_END_ALLOW_THREADS
+        return (PyObject *)out;
+    }
+    if (itemsize == 4) {
+        Py_BEGIN_ALLOW_THREADS
+        rle_mat_4B((const uint32_t *)PyArray_DATA(values), ends, num_runs, (uint32_t *)PyArray_DATA(out), (size_t)n);
+        Py_END_ALLOW_THREADS
+        return (PyObject *)out;
+    }
+    if (itemsize == 1) {
+        Py_BEGIN_ALLOW_THREADS
+        rle_mat_1B((const uint8_t *)PyArray_DATA(values), ends, num_runs, (uint8_t *)PyArray_DATA(out), (size_t)n);
+        Py_END_ALLOW_THREADS
+        return (PyObject *)out;
+    }
+    Py_DECREF(out);
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+py_rle_cumsum_materialize(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 4 || !PyArray_Check(args[0]) || !PyArray_Check(args[1]) || !PyArray_Check(args[2])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *bases = (PyArrayObject *)args[0];
+    PyArrayObject *steps = (PyArrayObject *)args[1];
+    PyArrayObject *run_ends = (PyArrayObject *)args[2];
+    npy_intp n = (npy_intp)PyLong_AsSsize_t(args[3]);
+    if (PyErr_Occurred() || !PyArray_IS_C_CONTIGUOUS(bases) || !PyArray_IS_C_CONTIGUOUS(steps)
+        || !PyArray_IS_C_CONTIGUOUS(run_ends) || PyArray_TYPE(bases) != NPY_INT64
+        || PyArray_TYPE(steps) != NPY_INT64 || PyArray_TYPE(run_ends) != NPY_INT64) {
+        return PyErr_Occurred() ? NULL : Py_NewRef(Py_None);
+    }
+    PyArrayObject *out = (PyArrayObject *)PyArray_SimpleNew(1, &n, NPY_INT64);
+    if (out == NULL) {
+        return NULL;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    rle_cumsum_mat_i64((const int64_t *)PyArray_DATA(bases), (const int64_t *)PyArray_DATA(steps),
+                       (const int64_t *)PyArray_DATA(run_ends), (size_t)PyArray_SIZE(bases),
+                       (int64_t *)PyArray_DATA(out), (size_t)n);
+    Py_END_ALLOW_THREADS
+    return (PyObject *)out;
+}
+
+static PyObject *
+py_prefix_probe_dict(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 3 || !PyArray_Check(args[0])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *arr = (PyArrayObject *)args[0];
+    if (!PyArray_IS_C_CONTIGUOUS(arr) || PyArray_ITEMSIZE(arr) != 8) {
+        Py_RETURN_NONE;
+    }
+    size_t probe_n = (size_t)PyLong_AsSize_t(args[1]);
+    size_t max_card = (size_t)PyLong_AsSize_t(args[2]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    size_t avail = (size_t)PyArray_SIZE(arr);
+    if (probe_n > avail) {
+        probe_n = avail;
+    }
+    return PyLong_FromSize_t(prefix_probe_distinct_8B((const uint64_t *)PyArray_DATA(arr), probe_n, max_card));
+}
+
+static PyObject *
+py_prefix_probe_rle(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 2 || !PyArray_Check(args[0])) {
+        Py_RETURN_NONE;
+    }
+    PyArrayObject *arr = (PyArrayObject *)args[0];
+    if (!PyArray_IS_C_CONTIGUOUS(arr) || PyArray_ITEMSIZE(arr) != 8) {
+        Py_RETURN_NONE;
+    }
+    size_t probe_n = (size_t)PyLong_AsSize_t(args[1]);
+    if (PyErr_Occurred()) {
+        return NULL;
+    }
+    size_t avail = (size_t)PyArray_SIZE(arr);
+    if (probe_n > avail) {
+        probe_n = avail;
+    }
+    return PyLong_FromSize_t(prefix_probe_runs_8B((const uint64_t *)PyArray_DATA(arr), probe_n));
+}
+
 static PyMethodDef methods[] = {
     {"stacked_row_sums", (PyCFunction)(void (*)(void))fused_stacked_row_sums, METH_FASTCALL,
      "stacked_row_sums(out, columns, other, first, count, addends) -> the exceptions raised, or DECLINED"},
@@ -8782,6 +9032,22 @@ static PyMethodDef methods[] = {
      "symbolic_arange_cmp_bitmask(arr, start, step, cmp_op, reverse) -> 1D uint64 packed words or None"},
     {"symbolic_repeat_binop", (PyCFunction)(void (*)(void))py_symbolic_repeat_binop, METH_FASTCALL,
      "symbolic_repeat_binop(arr, src, repeats, axis, op, reverse) -> (ndarray, fp_flags) or None"},
+    {"dict_materialize", (PyCFunction)(void (*)(void))py_dict_materialize, METH_FASTCALL,
+     "dict_materialize(codes, palette) -> ndarray or None"},
+    {"dict_bincount", (PyCFunction)(void (*)(void))py_dict_bincount, METH_FASTCALL,
+     "dict_bincount(codes, n_palette) -> int64 counts array or None"},
+    {"dict_sum_i64_small", (PyCFunction)(void (*)(void))py_dict_sum_i64_small, METH_FASTCALL,
+     "dict_sum_i64_small(codes, palette) -> int or None"},
+    {"dict_cmp_bitmask", (PyCFunction)(void (*)(void))py_dict_cmp_bitmask, METH_FASTCALL,
+     "dict_cmp_bitmask(codes, bool_palette) -> 1D uint64 words or None"},
+    {"rle_materialize", (PyCFunction)(void (*)(void))py_rle_materialize, METH_FASTCALL,
+     "rle_materialize(values, run_ends, n) -> 1D ndarray or None"},
+    {"rle_cumsum_materialize", (PyCFunction)(void (*)(void))py_rle_cumsum_materialize, METH_FASTCALL,
+     "rle_cumsum_materialize(bases, steps, run_ends, n) -> 1D int64 ndarray or None"},
+    {"prefix_probe_dict", (PyCFunction)(void (*)(void))py_prefix_probe_dict, METH_FASTCALL,
+     "prefix_probe_dict(arr, probe_n, max_card) -> int or None"},
+    {"prefix_probe_rle", (PyCFunction)(void (*)(void))py_prefix_probe_rle, METH_FASTCALL,
+     "prefix_probe_rle(arr, probe_n) -> int or None"},
     {NULL, NULL, 0, NULL},
 };
 

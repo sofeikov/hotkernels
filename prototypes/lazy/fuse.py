@@ -54,7 +54,7 @@ import numpy as np
 import shaperules
 
 from . import array, compressed, evaluate, graph, laws, namespace, rules
-from .compressed import Arange, Bitmask, Broadcast, Constant, Repeat, RepKind
+from .compressed import Arange, Bitmask, Broadcast, Constant, Dictionary, Repeat, RepKind, RLE, RLELinear
 from .graph import Node
 
 # The element type every operand and result of a fused expression has.
@@ -82,10 +82,19 @@ BITMASKS = True
 SYMBOLIC = True
 # Default minimum logical bytes for symbolic arrays (issue 595).
 SYMBOLIC_MIN_BYTES = namespace.SYMBOLIC_MIN_BYTES
+# Enable Dictionary and RLE compressed execution by default (issue 596).
+COMPRESSED_OPS = True
 # Runtime toggle mirroring `enable(bitmasks=...)`.
 _bitmasks_enabled = False
 # Runtime toggle mirroring `enable(symbolic=...)`.
 _symbolic_enabled = False
+# Runtime toggle mirroring `enable(compressed_ops=...)`.
+_compressed_ops_enabled = False
+# Maximum cardinality and ratio for natural `palette[codes]` -> Dictionary output.
+_DICT_MAX_CARD = 65_536
+_DICT_MAX_RATIO = 0.05
+# Maximum run ratio for natural `np.repeat(values, counts)` -> RLE output.
+_RLE_MAX_RATIO = 0.10
 # Arithmetic ufunc -> `_symbolic.h` opcode.
 _SYM_OP_CODES: dict[Any, int] = {
     np.add: 0, np.subtract: 1, np.multiply: 2, np.true_divide: 3,
@@ -503,7 +512,7 @@ def _leaf_kind(arg: Any, shape: tuple[int, ...]) -> str | None:
         return LeafKind.SCALAR
     if type(arg) is not Node and type(arg) is not np.ndarray:
         return None
-    if type(arg) is Node and arg.rep == RepKind.SYMBOLIC and arg.operation is None and arg.failure is None:
+    if type(arg) is Node and arg.rep != RepKind.DENSE and arg.operation is None and arg.failure is None:
         val = arg.value
         if type(val) is Constant and val.dtype == FLOAT64 and val.dtype.isnative:
             return LeafKind.SCALAR
@@ -1065,15 +1074,17 @@ def _find_python(todo: list[Node], fewest: int = 1, alone: bool = False, share: 
     return found, finder.inside
 
 
-def _has_symbolic_operand(todo: list[Node]) -> bool:
-    """Return True when any pending node in `todo` directly reads a `SYMBOLIC` node.
+def _has_non_dense_operand(todo: list[Node]) -> bool:
+    """Return True when any pending node in `todo` reads a non-dense node.
 
     Kept as a separate function so no `Node` loop variable remains alive in
     `find()`'s frame when `held_among` checks reference counts.
     """
     for node in todo:
+        if node.rep != RepKind.DENSE:
+            return True
         for arg in node.args:
-            if type(arg) is Node and arg.rep == RepKind.SYMBOLIC:
+            if type(arg) is Node and arg.rep != RepKind.DENSE:
                 return True
     return False
 
@@ -1101,7 +1112,7 @@ def find(todo: list[Node], fewest: int = 1, alone: bool = False, share: bool = F
         one expression at most; a node inside one is not the root of
         another.
     """
-    if _symbolic_enabled and _has_symbolic_operand(todo):
+    if (_symbolic_enabled or _compressed_ops_enabled) and _has_non_dense_operand(todo):
         expressions, inside = _find_python(todo, fewest, alone, share, in_one_run)
         for expression in expressions:
             terms = list(terms_of(expression.term))
@@ -2404,6 +2415,8 @@ class _Group:
                 source = float(source.fill_value)
             elif type(source) is Broadcast:
                 source = source.materialize()
+            elif compressed.is_compressed(source):
+                return None
             elif type(source) is not np.ndarray or not source.ndim:
                 source = float(source)
             values.append(source)
@@ -3866,7 +3879,7 @@ def _bm_settle(node: Node, value: Any, rep: int, quiet: Any) -> None:
     node.value = value
     node.rep = int(rep)
     if not graph.is_known(node.shape):
-        node.shape = value.shape
+        node.shape = value[0].shape if type(value) is tuple else value.shape
     origin = node.origin
     graph.settle(node)
     if quiet is not None and getattr(quiet, "caught", None):
@@ -4262,13 +4275,409 @@ def _eval_symbolic_node(node: Node, quiet: Any = None) -> bool:
     return False
 
 
+def _dict_apply_palette_ufunc(d: Dictionary, fn: Callable[[np.ndarray], np.ndarray],
+                              node: Node, quiet: Any) -> tuple[bool, np.ndarray | None]:
+    """Apply an elementwise callable to `d.palette` with unused-slot warning safety.
+
+    When `d.palette_exact` is False, an unused slot (such as `-1.0` passed to
+    `np.log`) must not emit a spurious FP warning. If a warning fires, we run
+    only on verified used slots and compute unused slots silently.
+    """
+    import warnings as _warnings
+    if d.palette_exact or d.palette.size == 0:
+        out_pal = fn(d.palette)
+        return True, out_pal
+    with _warnings.catch_warnings(record=True) as caught:
+        _warnings.simplefilter("always")
+        out_pal = fn(d.palette)
+    if not caught:
+        return True, out_pal
+    used = d.used_mask()
+    if not np.any(used):
+        with np.errstate(all="ignore"):
+            out_pal = fn(d.palette)
+        return True, out_pal
+    with _warnings.catch_warnings(record=True) as used_caught:
+        _warnings.simplefilter("always")
+        used_res = fn(d.palette[used])
+    out_pal = np.empty(d.palette.size, dtype=used_res.dtype)
+    out_pal[used] = used_res
+    unused = ~used
+    if np.any(unused):
+        with np.errstate(all="ignore"):
+            out_pal[unused] = fn(d.palette[unused])
+    if used_caught and quiet is not None and hasattr(quiet, "found"):
+        for w in used_caught:
+            quiet.found.append((w, node.origin))
+    return True, out_pal
+
+
+def _dict_int_sum(d: Dictionary, node_dtype: np.dtype) -> tuple[bool, Any]:
+    """Compute exact integer/bool `sum(d)` using register accumulators or cached counts."""
+    if node_dtype not in _SYM_EXACT_INT_SUM_DTYPES or d.dtype not in _SYM_EXACT_INT_SUM_DTYPES:
+        return False, None
+    if d.size == 0:
+        return True, node_dtype.type(0)
+    if (d.dtype == np.dtype(np.int64) and node_dtype == np.dtype(np.int64)
+            and d.palette.size <= 16 and _fused is not None and hasattr(_fused, "dict_sum_i64_small")):
+        res = _fused.dict_sum_i64_small(d.codes, d.palette)
+        if res is not None:
+            return True, np.int64(res)
+    counts = d.counts()
+    pal_i = d.palette.astype(np.int64, copy=False)
+    total = int(np.sum(counts * pal_i, dtype=np.int64))
+    if node_dtype == BOOLEAN:
+        return True, np.bool_(total != 0)
+    if node_dtype.kind == "u":
+        return True, node_dtype.type(total & ((1 << (node_dtype.itemsize * 8)) - 1))
+    bits = node_dtype.itemsize * 8
+    mask = (1 << bits) - 1
+    wrapped = total & mask
+    if wrapped >= (1 << (bits - 1)):
+        wrapped -= (1 << bits)
+    return True, node_dtype.type(wrapped)
+
+
+def _rle_int_sum(r: RLE, node_dtype: np.dtype) -> tuple[bool, Any]:
+    """Compute exact integer/bool `sum(r)` in O(R)."""
+    if node_dtype not in _SYM_EXACT_INT_SUM_DTYPES or r.dtype not in _SYM_EXACT_INT_SUM_DTYPES:
+        return False, None
+    if r.size == 0:
+        return True, node_dtype.type(0)
+    lengths = r.run_lengths()
+    vals = r.values.astype(np.int64, copy=False)
+    total = int(np.sum(vals * lengths, dtype=np.int64))
+    if node_dtype == BOOLEAN:
+        return True, np.bool_(total != 0)
+    if node_dtype.kind == "u":
+        return True, node_dtype.type(total & ((1 << (node_dtype.itemsize * 8)) - 1))
+    bits = node_dtype.itemsize * 8
+    mask = (1 << bits) - 1
+    wrapped = total & mask
+    if wrapped >= (1 << (bits - 1)):
+        wrapped -= (1 << bits)
+    return True, node_dtype.type(wrapped)
+
+
+def _eval_dict_node(node: Node, quiet: Any = None) -> bool:
+    """Execute a node with `Dictionary` operand(s) in O(|D|) without materializing dense bytes."""
+    op = node.operation
+    args = node.args
+    vals = [_sym_unwrap_value(a) for a in args]
+    types = [type(v) for v in vals]
+
+    # Single-operand Dictionary ops.
+    if len(args) == 1 and types[0] is Dictionary:
+        d: Dictionary = vals[0]
+        # Unary ufuncs -> apply to palette in O(|D|).
+        if isinstance(op, np.ufunc) and op.nin == 1 and op.nout == 1 and not node.kwargs:
+            ok, out_pal = _dict_apply_palette_ufunc(d, op, node, quiet)
+            if ok and out_pal is not None and out_pal.dtype == node.dtype:
+                _bm_settle(node, d.with_palette(out_pal), RepKind.DICTIONARY, quiet)
+                return True
+            return False
+        # Exact reductions.
+        if not node.kwargs:
+            if op in _SYM_MINMAX_OPS:
+                if d.size == 0:
+                    raise ValueError("zero-size array to reduction operation "
+                                     f"{'maximum' if op in (np.max, np.amax) else 'minimum'} which has no identity")
+                used_pal = d.palette if d.palette_exact else d.palette[d.used_mask()]
+                _bm_settle(node, node.dtype.type(op(used_pal)), RepKind.DENSE, quiet)
+                return True
+            if op in _SYM_LOGIC_REDUCE_OPS:
+                if d.size == 0:
+                    res: Any = np.bool_(False) if op is np.any else (np.bool_(True) if op is np.all else node.dtype.type(0))
+                elif op is np.any:
+                    used_pal = d.palette if d.palette_exact else d.palette[d.used_mask()]
+                    res = np.bool_(np.any(used_pal))
+                elif op is np.all:
+                    used_pal = d.palette if d.palette_exact else d.palette[d.used_mask()]
+                    res = np.bool_(np.all(used_pal))
+                else:
+                    counts = d.counts()
+                    nz = d.palette != 0
+                    res = node.dtype.type(int(np.sum(counts[nz], dtype=np.int64)))
+                _bm_settle(node, res, RepKind.DENSE, quiet)
+                return True
+            if op in _SYM_SUM_OPS:
+                ok, res = _dict_int_sum(d, node.dtype)
+                if ok:
+                    _bm_settle(node, res, RepKind.DENSE, quiet)
+                    return True
+                return False
+            if op is np.unique:
+                if d.dtype.kind == "f" and not d.sorted_palette:
+                    return False
+                used_pal = d.palette if d.palette_exact else d.palette[d.used_mask()]
+                res_u = used_pal if d.sorted_palette else np.unique(used_pal)
+                _bm_settle(node, res_u.copy(), RepKind.DENSE, quiet)
+                return True
+            if op is np.bincount and len(d.shape) == 1 and d.dtype.kind in ("i", "u"):
+                used_pal = d.palette if d.palette_exact else d.palette[d.used_mask()]
+                if used_pal.size == 0:
+                    _bm_settle(node, np.empty(0, dtype=np.int64), RepKind.DENSE, quiet)
+                    return True
+                if np.min(used_pal) < 0:
+                    raise ValueError("'list' argument must have no negative elements")
+                counts = d.counts()
+                max_v = int(np.max(used_pal))
+                out_bc = np.zeros(max_v + 1, dtype=np.int64)
+                np.add.at(out_bc, d.palette.astype(np.intp, copy=False), counts)
+                _bm_settle(node, out_bc, RepKind.DENSE, quiet)
+                return True
+        if op is np.unique and set(node.kwargs) == {"return_counts"} and node.kwargs["return_counts"]:
+            if d.dtype.kind == "f" and not d.sorted_palette:
+                return False
+            counts = d.counts()
+            used = d.used_mask()
+            used_pal = d.palette if d.palette_exact else d.palette[used]
+            used_cnt = counts if d.palette_exact else counts[used]
+            if d.sorted_palette:
+                _bm_settle(node, (used_pal.copy(), used_cnt.copy()), RepKind.DENSE, quiet)
+                return True
+            order = np.argsort(used_pal)
+            s_pal = used_pal[order]
+            s_cnt = used_cnt[order]
+            u_pal, inv = np.unique(s_pal, return_inverse=True)
+            if u_pal.size == s_pal.size:
+                _bm_settle(node, (u_pal, s_cnt), RepKind.DENSE, quiet)
+            else:
+                agg = np.zeros(u_pal.size, dtype=np.int64)
+                np.add.at(agg, inv, s_cnt)
+                _bm_settle(node, (u_pal, agg), RepKind.DENSE, quiet)
+            return True
+        return False
+
+    # `np.clip(d, lo, hi)` on palette in O(|D|).
+    if op is np.clip and len(args) == 3 and types[0] is Dictionary and not node.kwargs:
+        d = vals[0]
+        lo, hi = vals[1], vals[2]
+        if (lo is None or np.isscalar(lo)) and (hi is None or np.isscalar(hi)):
+            out_pal = np.clip(d.palette, lo, hi)
+            if out_pal.dtype == node.dtype:
+                _bm_settle(node, d.with_palette(out_pal), RepKind.DICTIONARY, quiet)
+                return True
+        return False
+
+    # `np.isin(d, test)` on palette in O(|D|).
+    if op is np.isin and len(args) == 2 and types[0] is Dictionary and not node.kwargs:
+        d = vals[0]
+        test_arr = vals[1]
+        if type(test_arr) is np.ndarray or np.isscalar(test_arr) or isinstance(test_arr, (list, tuple, set)):
+            hit_pal = np.isin(d.palette, test_arr)
+            if _bitmasks_enabled and _fused is not None and hasattr(_fused, "dict_cmp_bitmask") and d.size >= MIN_ELEMENTS:
+                words = _fused.dict_cmp_bitmask(d.codes, hit_pal)
+                if words is not None:
+                    _bm_settle(node, Bitmask(words, d.shape, d.size, clean=True), RepKind.BITMASK, quiet)
+                    return True
+            _bm_settle(node, d.with_palette(hit_pal), RepKind.DICTIONARY, quiet)
+            return True
+        return False
+
+    # Binary scalar ufuncs `(Dictionary, scalar)` or `(scalar, Dictionary)` -> O(|D|).
+    if isinstance(op, np.ufunc) and op.nin == 2 and op.nout == 1 and not node.kwargs and len(args) == 2:
+        a, b = vals
+        ta, tb = types
+        if ta is Dictionary and (np.isscalar(b) or (tb is np.ndarray and b.ndim == 0)):
+            b_val = b.item() if tb is np.ndarray else b
+            ok, out_pal = _dict_apply_palette_ufunc(a, lambda p: op(p, b_val), node, quiet)
+            if ok and out_pal is not None and out_pal.dtype == node.dtype:
+                if op in _BM_CMP_CODES and out_pal.dtype == BOOLEAN and _bitmasks_enabled and a.size >= MIN_ELEMENTS:
+                    if _fused is not None and hasattr(_fused, "dict_cmp_bitmask"):
+                        words = _fused.dict_cmp_bitmask(a.codes, out_pal)
+                        if words is not None:
+                            _bm_settle(node, Bitmask(words, a.shape, a.size, clean=True), RepKind.BITMASK, quiet)
+                            return True
+                _bm_settle(node, a.with_palette(out_pal), RepKind.DICTIONARY, quiet)
+                return True
+        if tb is Dictionary and (np.isscalar(a) or (ta is np.ndarray and a.ndim == 0)):
+            a_val = a.item() if ta is np.ndarray else a
+            ok, out_pal = _dict_apply_palette_ufunc(b, lambda p: op(a_val, p), node, quiet)
+            if ok and out_pal is not None and out_pal.dtype == node.dtype:
+                if op in _BM_CMP_CODES and out_pal.dtype == BOOLEAN and _bitmasks_enabled and b.size >= MIN_ELEMENTS:
+                    if _fused is not None and hasattr(_fused, "dict_cmp_bitmask"):
+                        words = _fused.dict_cmp_bitmask(b.codes, out_pal)
+                        if words is not None:
+                            _bm_settle(node, Bitmask(words, b.shape, b.size, clean=True), RepKind.BITMASK, quiet)
+                            return True
+                _bm_settle(node, b.with_palette(out_pal), RepKind.DICTIONARY, quiet)
+                return True
+
+    return False
+
+
+def _eval_rle_node(node: Node, quiet: Any = None) -> bool:
+    """Execute a node with `RLE` or `RLELinear` operand(s) in O(R) without expanding."""
+    op = node.operation
+    args = node.args
+    vals = [_sym_unwrap_value(a) for a in args]
+    types = [type(v) for v in vals]
+
+    # Single-operand RLE ops.
+    if len(args) == 1 and types[0] is RLE:
+        r: RLE = vals[0]
+        if isinstance(op, np.ufunc) and op.nin == 1 and op.nout == 1 and not node.kwargs:
+            out_vals = op(r.values)
+            if out_vals.dtype == node.dtype:
+                _bm_settle(node, r.with_values(out_vals), RepKind.RLE, quiet)
+                return True
+            return False
+        if not node.kwargs:
+            if op in _SYM_MINMAX_OPS:
+                if r.size == 0:
+                    raise ValueError("zero-size array to reduction operation "
+                                     f"{'maximum' if op in (np.max, np.amax) else 'minimum'} which has no identity")
+                _bm_settle(node, node.dtype.type(op(r.values)), RepKind.DENSE, quiet)
+                return True
+            if op in _SYM_LOGIC_REDUCE_OPS:
+                if r.size == 0:
+                    res: Any = np.bool_(False) if op is np.any else (np.bool_(True) if op is np.all else node.dtype.type(0))
+                elif op is np.any:
+                    res = np.bool_(np.any(r.values))
+                elif op is np.all:
+                    res = np.bool_(np.all(r.values))
+                else:
+                    lengths = r.run_lengths()
+                    res = node.dtype.type(int(np.sum(lengths[r.values != 0], dtype=np.int64)))
+                _bm_settle(node, res, RepKind.DENSE, quiet)
+                return True
+            if op is np.unique:
+                _bm_settle(node, np.unique(r.values), RepKind.DENSE, quiet)
+                return True
+            if op in _SYM_SUM_OPS:
+                ok, res = _rle_int_sum(r, node.dtype)
+                if ok:
+                    _bm_settle(node, res, RepKind.DENSE, quiet)
+                    return True
+                return False
+            if op is np.cumsum and len(r.shape) == 1 and node.dtype == np.dtype(np.int64) and r.dtype == np.dtype(np.int64):
+                if r.size == 0:
+                    _bm_settle(node, np.empty(0, dtype=np.int64), RepKind.DENSE, quiet)
+                    return True
+                lengths = r.run_lengths()
+                steps = r.values.astype(np.int64, copy=True)
+                run_totals = steps * lengths
+                prefix = np.cumsum(run_totals, dtype=np.int64)
+                bases = np.empty(r.num_runs, dtype=np.int64)
+                bases[0] = steps[0]
+                if r.num_runs > 1:
+                    bases[1:] = prefix[:-1] + steps[1:]
+                ends_i64 = r.run_ends if r.run_ends.dtype == np.dtype(np.int64) else r.run_ends.astype(np.int64)
+                _bm_settle(node, RLELinear(bases, steps, ends_i64, r.shape, node.dtype, r.size), RepKind.RLE, quiet)
+                return True
+        if op is np.unique and set(node.kwargs) == {"return_counts"} and node.kwargs["return_counts"]:
+            lengths = r.run_lengths()
+            u_vals, inv = np.unique(r.values, return_inverse=True)
+            agg = np.zeros(u_vals.size, dtype=np.int64)
+            np.add.at(agg, inv, lengths)
+            _bm_settle(node, (u_vals, agg), RepKind.DENSE, quiet)
+            return True
+        return False
+
+    # `np.clip(r, lo, hi)` on run values in O(R).
+    if op is np.clip and len(args) == 3 and types[0] is RLE and not node.kwargs:
+        r = vals[0]
+        lo, hi = vals[1], vals[2]
+        if (lo is None or np.isscalar(lo)) and (hi is None or np.isscalar(hi)):
+            out_vals = np.clip(r.values, lo, hi)
+            if out_vals.dtype == node.dtype:
+                _bm_settle(node, r.with_values(out_vals), RepKind.RLE, quiet)
+                return True
+        return False
+
+    # Binary scalar ufuncs `(RLE, scalar)` or `(scalar, RLE)` -> O(R).
+    if isinstance(op, np.ufunc) and op.nin == 2 and op.nout == 1 and not node.kwargs and len(args) == 2:
+        a, b = vals
+        ta, tb = types
+        if ta is RLE and (np.isscalar(b) or (tb is np.ndarray and b.ndim == 0)):
+            b_val = b.item() if tb is np.ndarray else b
+            out_vals = op(a.values, b_val)
+            if out_vals.dtype == node.dtype:
+                _bm_settle(node, a.with_values(out_vals), RepKind.RLE, quiet)
+                return True
+        if tb is RLE and (np.isscalar(a) or (ta is np.ndarray and a.ndim == 0)):
+            a_val = a.item() if ta is np.ndarray else a
+            out_vals = op(a_val, b.values)
+            if out_vals.dtype == node.dtype:
+                _bm_settle(node, b.with_values(out_vals), RepKind.RLE, quiet)
+                return True
+
+    return False
+
+
+def _try_natural_dict_select(node: Node, quiet: Any) -> bool:
+    """Emit `Dictionary` directly for `palette[codes]` when small palette & `uint8`/`uint16` codes."""
+    op = node.operation
+    args = node.args
+    if len(args) != 2 or node.kwargs:
+        return False
+    if type(op) is array._Select:
+        if len(op.template) != 1 or not isinstance(op.template[0], array._Slot):
+            return False
+    elif op is not operator.getitem:
+        return False
+    pal = _sym_unwrap_value(args[0])
+    codes = _sym_unwrap_value(args[1])
+    if (type(pal) is not np.ndarray or type(codes) is not np.ndarray
+            or pal.ndim != 1 or not pal.flags.c_contiguous or not codes.flags.c_contiguous):
+        return False
+    if codes.dtype not in (np.dtype(np.uint8), np.dtype(np.uint16)):
+        return False
+    if pal.size == 0 or pal.size > _DICT_MAX_CARD or codes.size < MIN_ELEMENTS:
+        return False
+    if pal.size / codes.size > _DICT_MAX_RATIO:
+        return False
+    if int(codes.max()) >= pal.size:
+        return False
+    _bm_settle(node, Dictionary(codes, pal, codes.shape, codes.size, clean=True), RepKind.DICTIONARY, quiet)
+    return True
+
+
+def _try_natural_rle_repeat(node: Node, quiet: Any) -> bool:
+    """Emit `RLE` directly for `np.repeat(values, run_lengths)` when `R / N <= _RLE_MAX_RATIO`."""
+    if node.operation is not np.repeat or node.kwargs or len(node.args) != 2:
+        return False
+    vals = _sym_unwrap_value(node.args[0])
+    reps = _sym_unwrap_value(node.args[1])
+    if (type(vals) is not np.ndarray or type(reps) is not np.ndarray
+            or vals.ndim != 1 or reps.ndim != 1 or vals.size != reps.size
+            or not vals.flags.c_contiguous or reps.dtype.kind not in ("i", "u")):
+        return False
+    if vals.size == 0 or np.any(reps <= 0):
+        return False
+    run_ends = np.cumsum(reps, dtype=np.int64)
+    total = int(run_ends[-1])
+    if total < MIN_ELEMENTS or vals.size / total > _RLE_MAX_RATIO:
+        return False
+    _bm_settle(node, RLE(vals, run_ends, (total,), total, clean=True), RepKind.RLE, quiet)
+    return True
+
+
 def _eval_compressed_node(node: Node, quiet: Any = None) -> bool:
-    """Execute one bitmask or symbolic node using `_fused` SIMD kernels or O(1) descriptors.
+    """Execute one bitmask, symbolic, dictionary, or RLE node via SIMD kernels or O(1)/O(|D|)/O(R) paths.
 
     Returns:
         True when `node` was computed and settled. False when preconditions fail
         and `evaluate._compute_one` should fall back to dense NumPy.
     """
+    if _compressed_ops_enabled:
+        has_dict_rle = any(type(arg) is Node and arg.rep in (RepKind.DICTIONARY, RepKind.RLE) for arg in node.args)
+        if has_dict_rle:
+            for arg in node.args:
+                if type(arg) is Node:
+                    if arg.rep == RepKind.DICTIONARY:
+                        if _eval_dict_node(node, quiet):
+                            return True
+                        break
+                    if arg.rep == RepKind.RLE:
+                        if _eval_rle_node(node, quiet):
+                            return True
+                        break
+        if _try_natural_dict_select(node, quiet):
+            return True
+        if _try_natural_rle_repeat(node, quiet):
+            return True
     if _symbolic_enabled:
         has_sym = any(type(arg) is Node and arg.rep == RepKind.SYMBOLIC for arg in node.args)
         if has_sym and _eval_symbolic_node(node, quiet):
@@ -6765,7 +7174,7 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
            pool_bytes: int | None = None, threads: int | None = None,
            async_dispatch: bool | None = None, async_min_elements: int | None = None,
            memory_watermark: int | None = None, bitmasks: bool | None = None,
-           symbolic: bool | None = None) -> bool:
+           symbolic: bool | None = None, compressed_ops: bool | None = None) -> bool:
     """Have computations planned for fusion from now on, with the package's own kernels installed as well.
 
     Args:
@@ -6795,13 +7204,15 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
             and SIMD kernels (issue 594). None uses `BITMASKS`.
         symbolic: Whether to enable zero-byte / small-descriptor symbolic
             array representations (issue 595). None uses `SYMBOLIC`.
+        compressed_ops: Whether to enable Dictionary and RLE compressed
+            execution (issue 596). None uses `COMPRESSED_OPS`.
 
     Returns:
         True when the fused kernels are built and in use. False when the
         module that calls them is not built (`python -m
         prototypes.lazy.build_fused`): nothing changes then.
     """
-    global _fused, _WAITS, _saved_watermark, _bitmasks_enabled, _symbolic_enabled
+    global _fused, _WAITS, _saved_watermark, _bitmasks_enabled, _symbolic_enabled, _compressed_ops_enabled
     if _fused is None:
         try:
             from . import _fused as module
@@ -6843,7 +7254,18 @@ def enable(install: bool = True, inexact: bool = False, pool: bool | None = None
     use_symbolic = SYMBOLIC if symbolic is None else bool(symbolic)
     _symbolic_enabled = use_symbolic
     namespace.set_symbolic(use_symbolic, SYMBOLIC_MIN_BYTES)
-    if _bitmasks_enabled or _symbolic_enabled:
+    use_comp = COMPRESSED_OPS if compressed_ops is None else bool(compressed_ops)
+    _compressed_ops_enabled = use_comp
+    if use_comp and hasattr(_fused, "dict_materialize"):
+        compressed.set_dict_rle_kernels(
+            _fused.dict_materialize, _fused.dict_bincount,
+            _fused.rle_materialize, _fused.rle_cumsum_materialize,
+        )
+        compressed.set_probe_kernels(_fused.prefix_probe_dict, _fused.prefix_probe_rle)
+    else:
+        compressed.set_dict_rle_kernels(None, None, None, None)
+        compressed.set_probe_kernels(None, None)
+    if _bitmasks_enabled or _symbolic_enabled or _compressed_ops_enabled:
         evaluate.compressed_eval = _eval_compressed_node
     else:
         evaluate.compressed_eval = None
@@ -6880,13 +7302,16 @@ def disable(keep_pool: bool = False) -> None:
             cached blocks warm for the next `enable()` (used by timing tools
             that alternate between NumPy and fused rounds of one program).
     """
-    global _installed_here, _saved_watermark, _async_min_elements, _bitmasks_enabled, _symbolic_enabled
+    global _installed_here, _saved_watermark, _async_min_elements, _bitmasks_enabled, _symbolic_enabled, _compressed_ops_enabled
     _async_cancel_all()
     _async_min_elements = DEFAULT_ASYNC_MIN_ELEMENTS
     _bitmasks_enabled = False
     _symbolic_enabled = False
+    _compressed_ops_enabled = False
     namespace.set_symbolic(False)
     compressed.set_kernels(None, None)
+    compressed.set_dict_rle_kernels(None, None, None, None)
+    compressed.set_probe_kernels(None, None)
     array.set_bitmasks(False)
     evaluate.compressed_eval = None
     if _saved_watermark is not None:

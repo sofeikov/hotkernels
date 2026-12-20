@@ -62,6 +62,25 @@ MATERIALIZATIONS: dict[str, int] = {"count": 0}
 # Optional C/SIMD pack and unpack hooks registered by `fuse.enable()`.
 _pack_fn: Callable[[np.ndarray], np.ndarray] | None = None
 _unpack_fn: Callable[[np.ndarray, int], np.ndarray] | None = None
+# Optional C/SIMD Dictionary and RLE hooks registered by `fuse.enable()`.
+_dict_mat_fn: Callable[[np.ndarray, np.ndarray], np.ndarray | None] | None = None
+_dict_bincount_fn: Callable[[np.ndarray, int], np.ndarray | None] | None = None
+_rle_mat_fn: Callable[[np.ndarray, np.ndarray, int], np.ndarray | None] | None = None
+_rle_cumsum_mat_fn: Callable[[np.ndarray, np.ndarray, np.ndarray, int], np.ndarray | None] | None = None
+
+
+def set_dict_rle_kernels(
+    dict_mat: Callable[[np.ndarray, np.ndarray], np.ndarray | None] | None,
+    dict_bincount: Callable[[np.ndarray, int], np.ndarray | None] | None,
+    rle_mat: Callable[[np.ndarray, np.ndarray, int], np.ndarray | None] | None,
+    rle_cumsum_mat: Callable[[np.ndarray, np.ndarray, np.ndarray, int], np.ndarray | None] | None,
+) -> None:
+    """Register or clear accelerated C/SIMD Dictionary and RLE materialization hooks."""
+    global _dict_mat_fn, _dict_bincount_fn, _rle_mat_fn, _rle_cumsum_mat_fn
+    _dict_mat_fn = dict_mat
+    _dict_bincount_fn = dict_bincount
+    _rle_mat_fn = rle_mat
+    _rle_cumsum_mat_fn = rle_cumsum_mat
 
 
 def set_kernels(pack: Callable[[np.ndarray], np.ndarray] | None,
@@ -434,8 +453,249 @@ class Repeat:
         return f"Repeat(source_shape={self.source.shape}, repeats={self.repeats}, axis={self.axis}, shape={self.shape})"
 
 
+class Dictionary:
+    """Immutable dictionary-encoded array (`codes` into a compact 1D `palette`).
+
+    `codes` is C-contiguous `uint8` (`|D| <= 256`) or `uint16` (`|D| <= 65_536`).
+    `palette_exact` is True only when every palette slot appears at least once
+    in `codes`. `_counts_cache` caches `bincount(codes)` across reused queries.
+    """
+
+    __slots__ = ("codes", "palette", "shape", "dtype", "size", "palette_exact",
+                 "sorted_palette", "_counts_cache")
+
+    # Physical representation tag matching `RepKind.DICTIONARY`.
+    rep: int = int(RepKind.DICTIONARY)
+
+    def __init__(self, codes: np.ndarray, palette: np.ndarray, shape: tuple[int, ...] | None = None,
+                 size: int | None = None, palette_exact: bool = False,
+                 sorted_palette: bool = False, clean: bool = False) -> None:
+        """Create a dictionary-encoded payload.
+
+        Args:
+            codes: C-contiguous `uint8` or `uint16` code array.
+            palette: 1D C-contiguous palette array of length `|D|`.
+            shape: Optional logical shape; defaults to `codes.shape`.
+            size: Optional cached total element count.
+            palette_exact: True if every slot in `palette` is referenced by at least one code.
+            sorted_palette: True if `palette` is strictly sorted (e.g. from `unique`).
+            clean: Skip validation when caller already guarantees invariants.
+        """
+        resolved_shape = codes.shape if shape is None else tuple(int(d) for d in shape)
+        resolved_size = _shape_size(resolved_shape) if size is None else int(size)
+        if not clean:
+            if codes.dtype not in (np.dtype(np.uint8), np.dtype(np.uint16)) or not codes.flags.c_contiguous:
+                raise ValueError("Dictionary codes must be C-contiguous uint8 or uint16")
+            if palette.ndim != 1 or not palette.flags.c_contiguous:
+                raise ValueError("Dictionary palette must be a 1D C-contiguous array")
+            if codes.size != resolved_size:
+                raise ValueError(f"Dictionary codes size {codes.size} does not match shape {resolved_shape}")
+        self.codes = codes
+        self.palette = palette
+        self.shape = resolved_shape
+        self.dtype = palette.dtype
+        self.size = resolved_size
+        self.palette_exact = bool(palette_exact)
+        self.sorted_palette = bool(sorted_palette)
+        self._counts_cache: np.ndarray | None = None
+
+    @property
+    def physical_nbytes(self) -> int:
+        """Return backing bytes for `codes` plus `palette`."""
+        return int(self.codes.nbytes + self.palette.nbytes)
+
+    def counts(self) -> np.ndarray:
+        """Return cached per-palette-slot occurrence counts (`int64[|D|]`)."""
+        if self._counts_cache is None:
+            if _dict_bincount_fn is not None:
+                res = _dict_bincount_fn(self.codes, self.palette.size)
+                if res is not None:
+                    self._counts_cache = res
+                    return res
+            self._counts_cache = np.bincount(self.codes.ravel(), minlength=self.palette.size).astype(np.int64, copy=False)
+        return self._counts_cache
+
+    def used_mask(self) -> np.ndarray:
+        """Return a boolean mask over `palette` indicating slots present in `codes`."""
+        if self.palette_exact:
+            return np.ones(self.palette.size, dtype=BOOL_DTYPE)
+        return self.counts() > 0
+
+    def with_palette(self, new_palette: np.ndarray, *, sorted_palette: bool = False) -> "Dictionary":
+        """Return a new `Dictionary` sharing `self.codes` and cached counts with `new_palette`."""
+        out = Dictionary(self.codes, new_palette, self.shape, self.size,
+                         palette_exact=self.palette_exact, sorted_palette=sorted_palette, clean=True)
+        out._counts_cache = self._counts_cache
+        return out
+
+    def materialize(self) -> np.ndarray:
+        """Decode into a contiguous dense `ndarray` matching `palette[codes]`."""
+        if self.size == 0:
+            return np.empty(self.shape, dtype=self.dtype)
+        if _dict_mat_fn is not None:
+            out = _dict_mat_fn(self.codes, self.palette)
+            if out is not None:
+                return out.reshape(self.shape) if out.shape != self.shape else out
+        return self.palette[self.codes].reshape(self.shape)
+
+    def __repr__(self) -> str:
+        """Return a short diagnostic summary without decoding."""
+        return (f"Dictionary(shape={self.shape}, dtype={self.dtype}, "
+                f"card={self.palette.size}, physical_nbytes={self.physical_nbytes})")
+
+
+class RLE:
+    """Immutable Apache Arrow Run-End Encoded array (`values`, `run_ends`).
+
+    `run_ends` holds strictly increasing cumulative end offsets (`int64` or
+    `int32`) with `run_ends[-1] == size` for non-empty arrays.
+    """
+
+    __slots__ = ("values", "run_ends", "shape", "dtype", "size")
+
+    # Physical representation tag matching `RepKind.RLE`.
+    rep: int = int(RepKind.RLE)
+
+    def __init__(self, values: np.ndarray, run_ends: np.ndarray, shape: tuple[int, ...] | None = None,
+                 size: int | None = None, clean: bool = False) -> None:
+        """Create an Arrow-compatible RLE payload."""
+        if not clean:
+            if values.ndim != 1 or not values.flags.c_contiguous:
+                raise ValueError("RLE values must be a 1D C-contiguous array")
+            if run_ends.ndim != 1 or not run_ends.flags.c_contiguous or run_ends.dtype not in (np.dtype(np.int32), np.dtype(np.int64)):
+                raise ValueError("RLE run_ends must be a 1D C-contiguous int32 or int64 array")
+            if values.size != run_ends.size:
+                raise ValueError("RLE values and run_ends must have the same length")
+            if run_ends.size > 0 and np.any(np.diff(run_ends) <= 0):
+                raise ValueError("RLE run_ends must be strictly increasing")
+        resolved_size = (int(run_ends[-1]) if run_ends.size else 0) if size is None else int(size)
+        resolved_shape = (resolved_size,) if shape is None else tuple(int(d) for d in shape)
+        if not clean and run_ends.size > 0 and int(run_ends[-1]) != resolved_size:
+            raise ValueError(f"RLE run_ends[-1] ({int(run_ends[-1])}) != size ({resolved_size})")
+        self.values = values
+        self.run_ends = run_ends
+        self.shape = resolved_shape
+        self.dtype = values.dtype
+        self.size = resolved_size
+
+    @property
+    def num_runs(self) -> int:
+        """Return number of encoded runs."""
+        return int(self.values.size)
+
+    @property
+    def physical_nbytes(self) -> int:
+        """Return backing bytes for `values` plus `run_ends`."""
+        return int(self.values.nbytes + self.run_ends.nbytes)
+
+    def run_lengths(self) -> np.ndarray:
+        """Return per-run element counts as `int64[R]`."""
+        if self.values.size == 0:
+            return np.empty(0, dtype=np.int64)
+        ends = self.run_ends.astype(np.int64, copy=False)
+        return np.diff(ends, prepend=0)
+
+    def with_values(self, new_values: np.ndarray) -> "RLE":
+        """Return a new `RLE` sharing `self.run_ends` with `new_values`."""
+        return RLE(new_values, self.run_ends, self.shape, self.size, clean=True)
+
+    def materialize(self) -> np.ndarray:
+        """Expand into a contiguous dense `ndarray`."""
+        if self.size == 0:
+            return np.empty(self.shape, dtype=self.dtype)
+        ends_i64 = self.run_ends if self.run_ends.dtype == np.dtype(np.int64) else self.run_ends.astype(np.int64)
+        if _rle_mat_fn is not None:
+            out = _rle_mat_fn(self.values, ends_i64, self.size)
+            if out is not None:
+                return out.reshape(self.shape) if out.shape != self.shape else out
+        return np.repeat(self.values, self.run_lengths()).reshape(self.shape)
+
+    def __repr__(self) -> str:
+        """Return a short diagnostic summary without expanding."""
+        return f"RLE(shape={self.shape}, dtype={self.dtype}, runs={self.num_runs}, physical_nbytes={self.physical_nbytes})"
+
+
+class RLELinear:
+    """Exact O(R) representation for integer `cumsum(RLE)`.
+
+    Element `j` in run `i` (with start `s = 0 if i == 0 else run_ends[i - 1]`)
+    equals `bases[i] + (j - s) * steps[i]` modulo 64-bit integer width.
+    """
+
+    __slots__ = ("bases", "steps", "run_ends", "shape", "dtype", "size")
+
+    # Physical representation tag matching `RepKind.RLE`.
+    rep: int = int(RepKind.RLE)
+
+    def __init__(self, bases: np.ndarray, steps: np.ndarray, run_ends: np.ndarray,
+                 shape: tuple[int, ...], dtype: np.dtype, size: int | None = None) -> None:
+        """Create an `RLELinear` payload representing exact integer `cumsum` of an `RLE`."""
+        self.bases = bases
+        self.steps = steps
+        self.run_ends = run_ends
+        self.shape = tuple(int(d) for d in shape)
+        self.dtype = np.dtype(dtype)
+        self.size = _shape_size(self.shape) if size is None else int(size)
+
+    @property
+    def physical_nbytes(self) -> int:
+        """Return backing bytes for `bases`, `steps`, and `run_ends`."""
+        return int(self.bases.nbytes + self.steps.nbytes + self.run_ends.nbytes)
+
+    def last(self) -> np.generic:
+        """Return the final cumulative sum element in O(1)."""
+        if self.size == 0:
+            return self.dtype.type(0)
+        start = 0 if self.run_ends.size == 1 else int(self.run_ends[-2])
+        end = int(self.run_ends[-1])
+        val = int(self.bases[-1]) + (end - 1 - start) * int(self.steps[-1])
+        return self.dtype.type(val & ((1 << 64) - 1) if self.dtype.kind == "u" else _wrap_i64(val))
+
+    def materialize(self) -> np.ndarray:
+        """Expand into a contiguous dense `ndarray`."""
+        if self.size == 0:
+            return np.empty(self.shape, dtype=self.dtype)
+        if self.dtype == np.dtype(np.int64) and _rle_cumsum_mat_fn is not None:
+            out = _rle_cumsum_mat_fn(self.bases, self.steps, self.run_ends, self.size)
+            if out is not None:
+                return out.reshape(self.shape) if out.shape != self.shape else out
+        flat = np.empty(self.size, dtype=self.dtype)
+        start = 0
+        for r in range(self.run_ends.size):
+            end = int(self.run_ends[r])
+            idx = np.arange(end - start, dtype=np.int64)
+            flat[start:end] = (self.bases[r] + idx * self.steps[r]).astype(self.dtype, copy=False)
+            start = end
+        return flat.reshape(self.shape)
+
+    def __repr__(self) -> str:
+        """Return a short diagnostic summary without expanding."""
+        return f"RLELinear(shape={self.shape}, dtype={self.dtype}, runs={self.run_ends.size})"
+
+
+def _wrap_i64(val: int) -> int:
+    """Wrap arbitrary-precision integer to signed 64-bit two's complement."""
+    wrapped = val & ((1 << 64) - 1)
+    return wrapped - (1 << 64) if wrapped >= (1 << 63) else wrapped
+
+
+# Optional C/SIMD prefix probe hooks registered by `fuse.enable()`.
+_probe_dict_fn: Callable[[np.ndarray, int, int], int | None] | None = None
+_probe_rle_fn: Callable[[np.ndarray, int], int | None] | None = None
+
+
+def set_probe_kernels(
+    probe_dict: Callable[[np.ndarray, int, int], int | None] | None,
+    probe_rle: Callable[[np.ndarray, int], int | None] | None,
+) -> None:
+    """Register or clear C prefix probe hooks for opt-in encoding."""
+    global _probe_dict_fn, _probe_rle_fn
+    _probe_dict_fn = probe_dict
+    _probe_rle_fn = probe_rle
+
+
 # Tuple of all immutable compressed payload classes for fast exact type checks.
-_COMPRESSED_TYPES: tuple[type, ...] = (Bitmask, Constant, Arange, Broadcast, Repeat)
+_COMPRESSED_TYPES: tuple[type, ...] = (Bitmask, Constant, Arange, Broadcast, Repeat, Dictionary, RLE, RLELinear)
 
 
 def is_compressed(value: Any) -> bool:
