@@ -32,7 +32,7 @@ from typing import Any, Callable, Iterator
 
 import numpy as np
 
-from . import evaluate, explain, graph, record, rules
+from . import compressed, evaluate, explain, graph, record, rules
 from .graph import Node, NotGathered, Trigger
 
 try:
@@ -42,7 +42,7 @@ except ImportError:
     _built_core = None
 
 # The version of `_core.c` this file was written against. A module built from another is not used.
-CORE_VERSION = 52
+CORE_VERSION = 53
 
 # NumPy functions that answer from the shape alone, and the attribute that answers each.
 SHAPE_QUESTIONS = {np.shape: "shape", np.ndim: "ndim", np.size: "size"}
@@ -453,7 +453,8 @@ def gather(*arrays: Any) -> tuple:
     for array in arrays:
         if isinstance(array, LazyArray):
             array._expose()
-    return tuple(array._node.value if isinstance(array, LazyArray) else array for array in arrays)
+    return tuple(compressed.materialize_node(array._node, expose=True) if isinstance(array, LazyArray) else array
+                 for array in arrays)
 
 
 def _unwrapped(args: tuple) -> tuple:
@@ -530,16 +531,18 @@ def _lazies_in(obj: Any) -> list["LazyArray"]:
 
 
 def _valued(obj: Any) -> Any:
-    """Replace every lazy array in an argument by its value, which must be computed.
+    """Replace every lazy array in an argument by its dense value, which must be computed.
+
+    Compressed values are materialized transiently without mutating the node.
 
     Args:
         obj: An argument, or a list, tuple or dict of arguments.
 
     Returns:
-        The same structure with values where lazy arrays were.
+        The same structure with dense values where lazy arrays were.
     """
     if isinstance(obj, LazyArray):
-        return obj._node.value
+        return compressed.materialize_value(obj._node.value)
     if isinstance(obj, dict):
         return {key: _valued(item) for key, item in obj.items()}
     if isinstance(obj, (list, tuple)):
@@ -993,6 +996,8 @@ def _write(operation: Callable[..., Any], name: str, args: tuple, kwargs: dict, 
     if all(isinstance(target, LazyArray) for target in targets):
         graph.fallback(graph.WRITE, name)
         evaluate.compute_pending(Trigger(graph.WRITE, name))
+        for target in targets:
+            compressed.materialize_node(target._node, expose=False)
     else:
         # Lazy values are written into an `ndarray`. Something pending may
         # read that `ndarray`, so everything pending is computed before it changes.
@@ -1190,7 +1195,7 @@ def _leaving(what: str, convert: Callable[..., Any], everything: bool = False,
                   f"{what} needs the values of a lazy array: call .gather() first")
         if everything:
             self._expose()
-        return convert(self._node.value, *args, **kwargs)
+        return convert(compressed.materialize_node(self._node, expose=everything), *args, **kwargs)
     # The C core's road converts an array that has its value with `convert` itself, which raises the same
     # `TypeError` for an array with a dimension, so it needs no word of `shaped`.
     leave.road = ("leave", convert, what, everything)
@@ -1477,8 +1482,9 @@ class _Select:
         Returns:
             What NumPy gives for the index.
         """
-        parts = tuple(found[part.place] if isinstance(part, _Slot) else part for part in self.template)
-        return base[parts if self.whole else parts[0]]
+        parts = tuple(compressed.materialize_value(found[part.place]) if isinstance(part, _Slot) else part
+                      for part in self.template)
+        return compressed.materialize_value(base)[parts if self.whole else parts[0]]
 
 
 @dataclass(eq=False, slots=True)
@@ -1498,8 +1504,9 @@ class _AssignThrough:
             assigned: The value assigned.
             *found: The values of the index's pending arrays, in the order of their slots.
         """
-        parts = tuple(found[part.place] if isinstance(part, _Slot) else part for part in self.template)
-        view[parts if self.whole else parts[0]] = assigned
+        parts = tuple(compressed.materialize_value(found[part.place]) if isinstance(part, _Slot) else part
+                      for part in self.template)
+        view[parts if self.whole else parts[0]] = compressed.materialize_value(assigned)
 
 
 def _is_number(node: Node) -> bool:
@@ -1778,7 +1785,7 @@ def _index_parts(index: Any) -> tuple[Callable[[tuple], Any], list["LazyArray"],
             if _lazies_in(item):
                 return None
             template.append(item)
-        elif not item._node.pending:
+        elif not item._node.pending and item._node.rep == compressed.RepKind.DENSE:
             template.append(item._node.value)
         elif item.dtype.kind not in "biu":
             return None
@@ -1961,7 +1968,7 @@ def _element(target: "LazyArray", index: Any) -> "LazyArray | None":
         IndexError: NumPy's, for a position out of bounds.
     """
     node = target._node
-    if node.pending or node.failure is not None or node.dtype.kind not in rules.DEFERRED_KINDS:
+    if node.pending or node.failure is not None or node.rep != compressed.RepKind.DENSE or node.dtype.kind not in rules.DEFERRED_KINDS:
         return None
     items = index if isinstance(index, tuple) else (index,)
     if len(items) != len(node.shape):
@@ -2372,7 +2379,11 @@ class LazyArray:
 
     def _expose(self) -> None:
         """Note that the array's memory is known outside the layer from now on, so a write into it is made at once."""
-        self._cell.node.exposed = True
+        cell_node = self._cell.node
+        compressed.materialize_node(cell_node, expose=True)
+        seen = self._seen
+        if type(seen) is tuple and seen[1] is not cell_node:
+            compressed.materialize_node(seen[1], expose=True)
 
     # ---- Known without computing.
 
@@ -2493,7 +2504,7 @@ class LazyArray:
         """
         evaluate.compute([self._node], Trigger(graph.GATHER, "gather"))
         self._expose()
-        return self._node.value
+        return compressed.materialize_node(self._node, expose=True)
 
     # ---- Everything else that needs values: computed and logged, or refused for a strict array.
 
@@ -2581,7 +2592,7 @@ class LazyArray:
                   f"{PICKLING} needs the values of a lazy array: call .gather() first")
         if everything:
             self._expose()
-        return _unpickled, (self._node.value,)
+        return _unpickled, (compressed.materialize_node(self._node, expose=everything),)
 
     def __reduce__(self) -> tuple:
         """Pickle the values as `__reduce_ex__` does for protocol 2, as `ndarray.__reduce__` gives them in-band.
@@ -2632,7 +2643,7 @@ class LazyArray:
             return repr(self)
         what = f"Formatting with '{spec}'"
         _hand_out(what, self._node.strict, False, [self._node], f"{what} needs the values of a lazy array: call .gather() first")
-        return format(self._node.value, spec)
+        return format(compressed.materialize_value(self._node.value), spec)
 
     def __getattr__(self, name: str) -> Any:
         """Answer a method this class does not define with `ndarray`'s, made at once.
@@ -2674,7 +2685,7 @@ class LazyArray:
             what = f"The attribute .{name}"
             _hand_out(what, self._node.strict, True, [self._node], f"{what} needs the values of a lazy array: call .gather() first")
             self._expose()
-            return getattr(self._node.value, name)
+            return getattr(compressed.materialize_node(self._node, expose=True), name)
         method, call = _method(name), f"ndarray.{name}"
         if name in WRITING_METHODS:
             return lambda *args, **kwargs: _write(method, call, (self,) + args, kwargs, (self,))
@@ -3254,6 +3265,24 @@ def at_once_below(limit: int, fusible: frozenset | None = None, dtype: np.dtype 
     waits = limit and fusible is not None
     _core.fusible(fusible | masks if waits else None, dtype if waits else None, masks if waits else None)
     return _core.at_once_below(limit)
+
+
+def set_bitmasks(enabled: bool, waits: frozenset | None = None, bool_dtype: np.dtype | None = None,
+                 in_dtypes: frozenset | None = None) -> None:
+    """Configure deferral of large boolean-returning ops in `_core.c`.
+
+    Args:
+        enabled: True to defer eligible comparisons and boolean logic for bitmask planning.
+        waits: Frozenset of NumPy ufuncs returning `bool` that may emit a `Bitmask`.
+        bool_dtype: NumPy `bool` dtype object.
+        in_dtypes: Frozenset of supported input dtype objects.
+    """
+    if _core is None or not hasattr(_core, "set_bitmasks"):
+        return
+    if not enabled:
+        _core.set_bitmasks(False, None, None, None)
+    else:
+        _core.set_bitmasks(True, waits, bool_dtype, in_dtypes)
 
 
 def views_stand_alone(alive: bool) -> None:

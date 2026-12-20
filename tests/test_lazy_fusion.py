@@ -2185,7 +2185,7 @@ def test_a_comparison_a_kernel_selects_by_waits_for_its_selection():
     assert fuse.comparisons_selected_by(["where(gt(mul(V0,sub(V1,V2)),S0),S1,V3)", "add(V0,V1)"]) == frozenset()
     if not array.core_in_use():
         pytest.skip("calls are made at once by the C core only")
-    assert fuse.enable()  # As a program has it: small calls and calls no kernel could make are made at once.
+    assert fuse.enable(bitmasks=False)  # With bitmasks off, non-`<=` comparisons are made at once.
     values = arrays(1, (fuse.AT_ONCE_BELOW,))[0]
     whole = numpy.arange(fuse.AT_ONCE_BELOW)
     x, k = lazy.asarray(values), lazy.asarray(whole)

@@ -608,7 +608,7 @@ def test_an_operator_on_numbers_is_the_numpy_scalars_own(at_once: None):
 
 def test_a_large_call_no_kernel_could_make_is_made_at_once_by_the_core():
     """A comparison, `np.exp` and `np.logical_and` on arrays past the limit, with fusion on: NumPy's call at that line."""
-    if not array.core_in_use() or not fuse.enable():
+    if not array.core_in_use() or not fuse.enable(bitmasks=False):
         pytest.skip("needs the C core and the fused kernels")
     try:
         data = numpy.random.default_rng(SEED).standard_normal(2 * fuse.AT_ONCE_BELOW)

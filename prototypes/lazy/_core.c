@@ -72,17 +72,17 @@
 
 /* Raised by one whenever this file and the Python it stands for change together, so that a module built from an
  * older source is not used: array.py asks for the number it was written against. */
-#define CORE_VERSION 52
+#define CORE_VERSION 53
 
 /* A field of an instance of a class with `__slots__`, by its offset. */
 #define SLOT(object, offset) (*(PyObject **)((char *)(object) + (offset)))
 
 /* The fields of `graph.Node`, in the order its dataclass declares them. */
 enum { N_NUMBER, N_NAME, N_OPERATION, N_ARGS, N_KWARGS, N_SHAPE, N_DTYPE, N_ORIGIN, N_ERRSTATE, N_VALUE, N_FAILURE,
-       N_KIND, N_STRICT, N_EXPOSED, N_SPEC, N_FIELDS };
+       N_KIND, N_STRICT, N_EXPOSED, N_SPEC, N_REP, N_FIELDS };
 static const char *const NODE_FIELDS[N_FIELDS] = {
     "number", "name", "operation", "args", "kwargs", "shape", "dtype", "origin", "errstate", "value", "failure",
-    "kind", "strict", "exposed", "spec"};
+    "kind", "strict", "exposed", "spec", "rep"};
 /* The fields of `array.LazyArray`. */
 enum { L_HELD, L_STEPS, L_SEEN, L_FIELDS };
 static const char *const LAZY_FIELDS[L_FIELDS] = {"_held", "_steps", "_seen"};
@@ -205,6 +205,11 @@ static long fusible_generation = 0;
  * (`np.where(x <= 0.5, a, b)`). Such a call waits like the others when it is written as the kernel reads it, an
  * array of the type and then a number; NULL for none. See `selected_by`. */
 static PyObject *fusible_masks = NULL;
+/* Bitpacked boolean mask deferral settings configured by `fuse.enable()`. */
+static int bitmasks_enabled = 0;
+static PyObject *bitmask_waits = NULL;
+static PyObject *bitmask_bool_dtype = NULL;
+static PyObject *bitmask_in_dtypes = NULL;
 static PyObject *compute_small = NULL; /* `array._compute_for_small`: computes the node of a lazy array. */
 static PyObject *at_once_kind;       /* `graph.AT_ONCE` */
 static PyObject *handled_apart;      /* `array.HANDLED_APART`: the functions `__array_function__` has a way of its own for */
@@ -1367,12 +1372,91 @@ at_the_limit(void)
     return PySet_GET_SIZE(pending) >= most;
 }
 
-/* Whether a node has its value: computed, not failed, and the value not taken by a write made in place. */
+/* Whether a node's physical representation tag is dense (`RepKind.DENSE == 0`). */
+static inline int
+is_dense_rep(PyObject *node)
+{
+    PyObject *rep = SLOT(node, node_at[N_REP]);
+    if (rep == zero) {
+        return 1;
+    }
+    if (PyLong_Check(rep)) {
+        long val = PyLong_AsLong(rep);
+        if (val == -1 && PyErr_Occurred()) {
+            PyErr_Clear();
+            return 0;
+        }
+        return val == 0;
+    }
+    return 0;
+}
+
+/* Whether a node has a dense value: computed, not failed, dense representation, and not taken by an in-place write. */
 static int
 has_value(PyObject *node)
 {
     return SLOT(node, node_at[N_OPERATION]) == Py_None && SLOT(node, node_at[N_FAILURE]) == Py_None
-        && SLOT(node, node_at[N_VALUE]) != Py_None;
+        && SLOT(node, node_at[N_VALUE]) != Py_None && is_dense_rep(node);
+}
+
+/* Whether a large boolean-returning call should stay deferred for bitmask planning. */
+static int
+should_defer_bitmask(PyObject *operation, PyObject *args, Py_ssize_t nargs, PyObject *out_dtype)
+{
+    if (!bitmasks_enabled || bitmask_waits == NULL || bitmask_bool_dtype == NULL || bitmask_in_dtypes == NULL) {
+        return 0;
+    }
+    if (out_dtype != bitmask_bool_dtype) {
+        return 0;
+    }
+    int found = PySet_Contains(bitmask_waits, operation);
+    if (found <= 0) {
+        PyErr_Clear();
+        return 0;
+    }
+    for (Py_ssize_t i = 0; i < nargs; i++) {
+        PyObject *arg = PyTuple_GET_ITEM(args, i);
+        PyObject *dt = NULL;
+        if (Py_TYPE(arg) == Node) {
+            dt = SLOT(arg, node_at[N_DTYPE]);
+        } else if (Py_TYPE(arg) == Ndarray) {
+            dt = (PyObject *)PyArray_DESCR((PyArrayObject *)arg);
+        } else {
+            continue;
+        }
+        int ok = PySet_Contains(bitmask_in_dtypes, dt);
+        if (ok <= 0) {
+            PyErr_Clear();
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Variant of `should_defer_bitmask` for `ufunc_now`'s C operand value array. */
+static int
+should_defer_bitmask_values(PyObject *ufunc, PyObject *const *values, Py_ssize_t count)
+{
+    if (!bitmasks_enabled || bitmask_waits == NULL || bitmask_in_dtypes == NULL) {
+        return 0;
+    }
+    int found = PySet_Contains(bitmask_waits, ufunc);
+    if (found <= 0) {
+        PyErr_Clear();
+        return 0;
+    }
+    for (Py_ssize_t i = 0; i < count; i++) {
+        if (Py_TYPE(values[i]) != Ndarray) {
+            continue;
+        }
+        PyObject *dt = (PyObject *)PyArray_DESCR((PyArrayObject *)values[i]);
+        int ok = PySet_Contains(bitmask_in_dtypes, dt);
+        if (ok <= 0) {
+            PyErr_Clear();
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* Whether an element type holds whole numbers or booleans: `dtype.kind in fuse.WHOLE_KINDS`, by NumPy's own
@@ -1444,6 +1528,10 @@ ready_now(PyObject *operation, PyObject *args, PyObject *kwargs, PyObject *shape
             size *= count;
         }
         if (!small || size >= small_limit) {
+            /* Keep large eligible comparisons and boolean logic deferred for bitmask planning. */
+            if (should_defer_bitmask(operation, args, nargs, dtype)) {
+                return 0;
+            }
             /* A large result. It is still made now if no kernel could make this call: a comparison, a selection, a
              * matrix product, a call into a mathematics library, anything on another element type. What reads it
              * later reads an array either way. A call a kernel can make waits, so that what is written on top of
@@ -1583,6 +1671,7 @@ value_node(PyObject *value, PyObject *name, PyObject *shape, PyObject *dtype, Py
     SLOT(node, node_at[N_STRICT]) = Py_NewRef(strict);
     SLOT(node, node_at[N_EXPOSED]) = Py_NewRef(Py_False);
     SLOT(node, node_at[N_SPEC]) = Py_NewRef(spec);
+    SLOT(node, node_at[N_REP]) = Py_NewRef(zero);
     PyObject_GC_Track(node);
     PyObject *observer = PyDict_GetItemWithError(graph_names, s_observer);
     if (observer != NULL && observer != Py_None) {
@@ -1770,6 +1859,7 @@ deferred(PyObject *operation, PyObject *name, PyObject *args, PyObject *kwargs, 
     SLOT(node, node_at[N_STRICT]) = Py_NewRef(strict);
     SLOT(node, node_at[N_EXPOSED]) = Py_NewRef(Py_False);
     SLOT(node, node_at[N_SPEC]) = Py_NewRef(spec);
+    SLOT(node, node_at[N_REP]) = Py_NewRef(zero);
     PyObject_GC_Track(node);
     reference = PyWeakref_NewRef(node, forget);
     if (reference == NULL || PySet_Add(pending, reference) < 0) {
@@ -6223,6 +6313,9 @@ ufunc_on_elide(PyObject *ufunc, PyObject *const *operands, Py_ssize_t count, int
         if (fusible_calls == NULL) {
             goto done;
         }
+        if (should_defer_bitmask_values(ufunc, values, count)) {
+            goto done;
+        }
         if (!other_type) {
             int waits = PySet_Contains(fusible_calls, ufunc);
             if (waits > 0 && fusible_masks != NULL && PySet_Contains(fusible_masks, ufunc) == 1) {
@@ -9604,7 +9697,7 @@ worth_alone(PyObject *expression)
                     PyErr_Clear();
                     pending_view = 0;
                 }
-            } else {
+            } else if (is_dense_rep(operand)) {
                 value = SLOT(operand, node_at[N_VALUE]);
             }
         } else if (Py_TYPE(operand) == Ndarray) {
@@ -9755,6 +9848,9 @@ in_one_run_operand(PyObject *operand)
     if (Py_TYPE(operand) == Node) {
         if (SLOT(operand, node_at[N_OPERATION]) != Py_None) {
             return !same_text(SLOT(operand, node_at[N_KIND]), view_kind);
+        }
+        if (!is_dense_rep(operand)) {
+            return 0;
         }
         operand = SLOT(operand, node_at[N_VALUE]);
     }
@@ -10878,6 +10974,38 @@ module_views_alone(PyObject *module, PyObject *on)
     Py_RETURN_NONE;
 }
 
+/* `set_bitmasks(enabled, waits, bool_dtype, in_dtypes)`: configure deferral of large boolean-returning ops
+ * for bitmask planning in `fuse.py`. */
+static PyObject *
+module_set_bitmasks(PyObject *module, PyObject *const *args, Py_ssize_t count)
+{
+    (void)module;
+    if (count != 4) {
+        PyErr_SetString(PyExc_TypeError, "set_bitmasks(enabled, waits, bool_dtype, in_dtypes)");
+        return NULL;
+    }
+    int on = PyObject_IsTrue(args[0]);
+    if (on < 0) {
+        return NULL;
+    }
+    if (!on) {
+        bitmasks_enabled = 0;
+        Py_CLEAR(bitmask_waits);
+        Py_CLEAR(bitmask_bool_dtype);
+        Py_CLEAR(bitmask_in_dtypes);
+        Py_RETURN_NONE;
+    }
+    if (!PyFrozenSet_CheckExact(args[1]) || !PyFrozenSet_CheckExact(args[3])) {
+        PyErr_SetString(PyExc_TypeError, "waits and in_dtypes must be frozensets");
+        return NULL;
+    }
+    Py_XSETREF(bitmask_waits, Py_NewRef(args[1]));
+    Py_XSETREF(bitmask_bool_dtype, Py_NewRef(args[2]));
+    Py_XSETREF(bitmask_in_dtypes, Py_NewRef(args[3]));
+    bitmasks_enabled = 1;
+    Py_RETURN_NONE;
+}
+
 /* `fusible(calls, dtype, masks)`: the callables a kernel can make, the element type it makes them on, and those of
  * the callables whose result is a mask; or None three times for none. See `fusible_calls` and `fusible_masks`. */
 static PyObject *
@@ -11161,7 +11289,7 @@ lendable(PyObject *node, PyObject *operation, PyObject *args, Py_ssize_t count)
 static int
 plain_now(PyObject *node)
 {
-    if (Py_TYPE(node) != Node) {
+    if (Py_TYPE(node) != Node || !is_dense_rep(node)) {
         return 0;
     }
     PyObject *operation = SLOT(node, node_at[N_OPERATION]), *args = SLOT(node, node_at[N_ARGS]);
@@ -11695,6 +11823,8 @@ static PyMethodDef methods[] = {
      "Make a write at once, in place, when nothing is pending and at_once_below is set. True when it was made."},
     {"fusible", (PyCFunction)(void (*)(void))module_fusible, METH_FASTCALL,
      "Name the callables a kernel can make and their element type: a large call that is none of them is made at once."},
+    {"set_bitmasks", (PyCFunction)(void (*)(void))module_set_bitmasks, METH_FASTCALL,
+     "Configure deferral of large boolean-returning ops for bitmask planning."},
     {"quick_numbers", module_quick_numbers, METH_VARARGS,
      "Have single elements and numbers read, written and added by the core's own roads, or by NumPy's."},
     {"bare_arrays", module_bare_arrays, METH_O,

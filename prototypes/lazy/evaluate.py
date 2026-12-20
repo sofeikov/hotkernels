@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterable, Protocol
 
 import numpy as np
 
-from . import graph, rules, sizes
+from . import compressed, graph, rules, sizes
 from .graph import Node, Trigger
 
 
@@ -62,6 +62,9 @@ planner: Callable[[list[Node]], Plan | None] | None = None
 # Told what each call took: called with the node, after it has its value, and the nanoseconds. None unless a
 # measuring tool has set it.
 meter: Callable[[Node, int], None] | None = None
+# Optional evaluator hook for nodes with a non-dense `rep` or non-dense operand.
+# `fuse.enable()` sets this when bitpacked boolean masks are active.
+compressed_eval: Callable[[Node, "_Quiet"], bool] | None = None
 # The C core's way of computing one node whose call is plain, or None: `array.use_core` sets it. It does what
 # `_compute_one` does for a node that is no write, has no keyword and reads values that are there, and says
 # False, having done nothing, for any other.
@@ -436,11 +439,11 @@ def _taker(plan: Plan | None, progress: _Progress, quiet: _Quiet, todo: list[Nod
     """
     def take(node: Node) -> None:
         """Take one node: the plan's way if it has one, by its own call otherwise."""
+        old_shape = node.shape if known is not None else None
         if plan is None or not _planned(plan, node, progress, quiet):
-            old_shape = node.shape if known is not None else None
             _step(node, progress, quiet)
-            if old_shape is not None and todo and plan.has_unknown:
-                _after_step(node, old_shape, plan, todo, known, names)
+        if old_shape is not None and todo and plan is not None and plan.has_unknown:
+            _after_step(node, old_shape, plan, todo, known, names)
     return take
 
 
@@ -468,10 +471,11 @@ def _pending_taker(plan: Plan | None, progress: _Progress, quiet: _Quiet, todo: 
             _fail(node, inherited)
             progress.numbers.append(node.number)
             progress.failed.add(node.number)
-        elif plan is None or not _planned(plan, node, progress, quiet):
+        else:
             old_shape = node.shape if known is not None else None
-            _step(node, progress, quiet)
-            if old_shape is not None and todo and plan.has_unknown:
+            if plan is None or not _planned(plan, node, progress, quiet):
+                _step(node, progress, quiet)
+            if old_shape is not None and todo and plan is not None and plan.has_unknown:
                 _after_step(node, old_shape, plan, todo, known, names, skipped)
     return take
 
@@ -805,7 +809,7 @@ def _lendable(node: Node) -> Node | None:
     value = None
     for place in range(len(args)):
         arg = args[place]
-        if type(arg) is not Node or arg.operation is not None or arg.failure is not None or arg.exposed:
+        if type(arg) is not Node or arg.operation is not None or arg.failure is not None or arg.exposed or arg.rep != 0:
             continue
         memory = arg.value
         if (type(memory) is not np.ndarray or memory.base is not None or not memory.flags.writeable
@@ -852,7 +856,7 @@ def reusable(write: Node, held: int = 0, apart: int = 0) -> bool:
     """
     args = write.args
     old = args[0] if args else None
-    if type(old) is not Node or old.operation is not None or old.failure is not None or old.exposed:
+    if type(old) is not Node or old.operation is not None or old.failure is not None or old.exposed or old.rep != 0:
         return False
     memory = old.value
     if type(memory) is not np.ndarray or memory.base is not None or not memory.flags.writeable:
@@ -877,7 +881,22 @@ def _compute_one(node: Node, quiet: _Quiet) -> None:
         Exception: The failure of an operand, or what the NumPy call raised,
             with a note naming the line that wrote the operation.
     """
-    if compute_plain is not None and node.errstate is quiet.active:
+    has_compressed = node.rep != 0 or any(type(arg) is Node and arg.rep != 0 for arg in node.args)
+    if has_compressed and compressed_eval is not None:
+        if node.errstate is not quiet.active:
+            quiet.under(node.errstate)
+        origin = node.origin
+        try:
+            done = compressed_eval(node, quiet)
+        except Exception as error:
+            error.add_note(f"in the lazy operation '{node.name}' written at {origin.filename}:{origin.lineno}")
+            _fail(node, error)
+            raise
+        if done:
+            if quiet.caught:
+                quiet.note(origin)
+            return
+    if not has_compressed and compute_plain is not None and node.errstate is quiet.active:
         origin = node.origin
         try:
             done = compute_plain(node)
@@ -908,7 +927,7 @@ def _compute_one(node: Node, quiet: _Quiet) -> None:
             if arg.failure is not None:
                 _fail(node, arg.failure)
                 raise arg.failure
-            arg = arg.value
+            arg = compressed.materialize_value(arg.value)
         values.append(arg)
     if node.errstate is not quiet.active:
         quiet.under(node.errstate)
@@ -923,6 +942,7 @@ def _compute_one(node: Node, quiet: _Quiet) -> None:
         # would find no value there rather than the new contents under the old name.
         moved.value = None
     node.value = value
+    node.rep = int(compressed.RepKind.DENSE)
     if not graph.is_known(node.shape):
         node.shape = np.shape(value)  # The length a mask selected is known now.
     origin = node.origin

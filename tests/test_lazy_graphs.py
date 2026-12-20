@@ -528,5 +528,7 @@ def test_recording_captures_replanned_pending_mask_fused_group(fusion_on):
     assert ref() is None
     assert len(recording.graphs) == 1
     groups = recording.graphs[0].fusion
-    assert len(groups) == 1
-    assert groups[0].status == fuse.STATUS_RAN and len(groups[0].members) == 3 and groups[0].kernels
+    program_groups = [group for group in groups if group.kind == fuse.KIND_PROGRAM]
+    assert len(program_groups) == 1
+    assert program_groups[0].status == fuse.STATUS_RAN and len(program_groups[0].members) == 3 and program_groups[0].kernels
+    assert any(group.kind == fuse.KIND_BITMASK and group.status == fuse.STATUS_RAN for group in groups)

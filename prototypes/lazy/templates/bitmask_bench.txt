@@ -1,0 +1,16 @@
+Bitpacked boolean mask benchmark (issue 594)
+Host: {{ host }} | Python: {{ python }} | NumPy: {{ numpy }} | Best of {{ rounds }}
+
+=== Microbenchmarks (eager NumPy / bitmasks=False / bitmasks=True) ===
+{{ "%-22s %10s %10s %10s %10s %9s %9s" | format("Workload", "Size", "NumPy ms", "Dense ms", "Packed ms", "vs NumPy", "vs Dense") }}
+{{ "-" * 86 }}
+{% for row in micro_rows -%}
+{{ "%-22s %10d %10.3f %10.3f %10.3f %8.2fx %8.2fx" | format(row.name, row.size, row.numpy_ms, row.dense_ms, row.packed_ms, row.vs_numpy, row.vs_dense) }}
+{% endfor %}
+
+=== Corpus targets and dense mask-free guards (large size) ===
+{{ "%-20s %10s %10s %10s %9s %9s %8s" | format("Program", "NumPy ms", "Dense ms", "Packed ms", "vs NumPy", "vs Dense", "Role") }}
+{{ "-" * 82 }}
+{% for row in corpus_rows -%}
+{{ "%-20s %10.2f %10.2f %10.2f %8.2fx %8.2fx %8s" | format(row.name, row.numpy_ms, row.dense_ms, row.packed_ms, row.vs_numpy, row.vs_dense, row.role) }}
+{% endfor %}
