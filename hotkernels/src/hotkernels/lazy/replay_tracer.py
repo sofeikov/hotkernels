@@ -1128,16 +1128,19 @@ def _is_break_if_zero_site(code: types.CodeType, lasti: int) -> bool:
             _for_start, for_end_off = enclosing_for
             end_for_idx = pos_by_off.get(for_end_off)
             if end_for_idx is not None:
-                # Allowed break landing offsets: END_FOR, after END_FOR, or after END_FOR + POP_TOP.
+                # Allowed break landing offsets: END_FOR, after END_FOR, or after END_FOR + POP_TOP/POP_ITER.
                 allowed_targets = {for_end_off}
                 cur_idx = end_for_idx
-                while cur_idx < len(instrs) and instrs[cur_idx].opname in ("END_FOR", "POP_TOP"):
+                while cur_idx < len(instrs) and instrs[cur_idx].opname in ("END_FOR", "POP_TOP", "POP_ITER"):
                     allowed_targets.add(instrs[cur_idx].offset)
                     cur_idx += 1
                 if cur_idx < len(instrs):
                     allowed_targets.add(instrs[cur_idx].offset)
-                # Walk forward from the `len(x)` call through TO_BOOL / UNARY_NOT to the jump.
-                j_idx = call_idx + 1
+                # Python 3.12 invokes `__bool__` inside POP_JUMP_IF_*, while 3.13/3.14 invoke it inside TO_BOOL.
+                if instrs[call_idx].opname in ("POP_JUMP_IF_TRUE", "POP_JUMP_IF_FALSE", "TO_BOOL", "UNARY_NOT"):
+                    j_idx = call_idx
+                else:
+                    j_idx = call_idx + 1
                 while j_idx < len(instrs) and instrs[j_idx].opname in ("TO_BOOL", "UNARY_NOT"):
                     j_idx += 1
                 if j_idx < len(instrs):
@@ -1149,7 +1152,7 @@ def _is_break_if_zero_site(code: types.CodeType, lasti: int) -> bool:
                             idx = start
                             while idx < len(instrs) and len(sig) < 8:
                                 ins = instrs[idx]
-                                if ins.opname in ("END_FOR", "POP_TOP", "CACHE"):
+                                if ins.opname in ("END_FOR", "POP_TOP", "POP_ITER", "NOT_TAKEN", "CACHE"):
                                     idx += 1
                                     continue
                                 if ins.opname == "RETURN_CONST":
@@ -1170,11 +1173,12 @@ def _is_break_if_zero_site(code: types.CodeType, lasti: int) -> bool:
 
                         target_off = jump.argval
                         # For `if not len(x): break`, CPython emits POP_JUMP_IF_TRUE (skip break)
-                        # followed immediately by the break sequence (POP_TOP; JUMP_FORWARD -> exit).
-                        # CPython 3.13+ may thread `break` directly to the post-loop `return`.
+                        # followed immediately by the break sequence (optional NOT_TAKEN, POP_TOP,
+                        # JUMP_FORWARD -> exit). CPython 3.13+ may thread `break` directly to the
+                        # post-loop `return`.
                         if jump.opname == "POP_JUMP_IF_TRUE":
                             b_idx = j_idx + 1
-                            while b_idx < len(instrs) and instrs[b_idx].opname == "POP_TOP":
+                            while b_idx < len(instrs) and instrs[b_idx].opname in ("NOT_TAKEN", "POP_TOP"):
                                 b_idx += 1
                             if b_idx < len(instrs) and instrs[b_idx].opname in ("JUMP_FORWARD", "JUMP_ABSOLUTE"):
                                 if instrs[b_idx].argval in allowed_targets:
