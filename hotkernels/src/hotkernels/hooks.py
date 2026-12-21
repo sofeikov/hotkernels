@@ -249,14 +249,19 @@ PROBE_ATAN2_SPECIALS = (
     0xFFF8000000001234, 0x7FF8000000000000, 0x3FF0000000000000, 0xBFF8000000000000,
 )
 
-# Fewest elements for which `rng.standard_normal` takes the fused PCG64 + Ziggurat
-# loop (STANDARD_NORMAL_MIN_N in hook_random.c).
+# Fewest elements for which `rng.standard_normal`, `rng.normal`, and
+# `rng.random` take their fused 4-way PCG64 loops (hook_random.c).
 STANDARD_NORMAL_MIN_N = 256
-# Seed and sizes of the `rng.standard_normal` probe.
+NORMAL_MIN_N = 256
+RANDOM_MIN_N = 256
+# Seed, sizes, and FMA-sensitive normal parameters for the random probes.
 PROBE_RANDOM_SEED = 584
 PROBE_RANDOM_N = 1024
+PROBE_RANDOM_F32_N = 2048
 PROBE_RANDOM_SHAPE = (16, 20)
 PROBE_RANDOM_TAIL = 16
+PROBE_NORMAL_LOC = 3.141592653589793
+PROBE_NORMAL_SCALE = 2.718281828459045
 
 # Element count of a probe array. Large enough for every size threshold in
 # the binding, small enough that install() stays fast.
@@ -2856,6 +2861,58 @@ def _random_standard_normal() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nd
     return a, b, out, tail
 
 
+def _random_standard_normal_f32() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Probe `random.standard_normal` on float32 with both `has_uint32` states.
+
+    Covers a large 1D draw (exercising wedge/tail rejections), a 2D draw, a
+    prefixed `uint32` draw so `has_uint32 == 1`, a float32 `out=` buffer, and
+    trailing float32/uint32 NumPy draws to catch any PCG64 cache drift.
+
+    Returns:
+        1D draw, 2D draw, unaligned-cache 1D draw, `out=` buffer, trailing
+        float32 normal draw, and trailing uint32 draw.
+    """
+    rng = np.random.default_rng(PROBE_RANDOM_SEED + 1)
+    a = rng.standard_normal(PROBE_RANDOM_F32_N, dtype=np.float32)
+    b = rng.standard_normal(PROBE_RANDOM_SHAPE, dtype=np.float32)
+    rng.integers(0, 1000, size=1, dtype=np.uint32)
+    c = rng.standard_normal(PROBE_RANDOM_N + 1, dtype=np.float32)
+    out = np.empty(PROBE_RANDOM_SHAPE, dtype=np.float32)
+    rng.standard_normal(dtype=np.float32, out=out)
+    tail_f32 = rng.standard_normal(PROBE_RANDOM_TAIL, dtype=np.float32)
+    tail_u32 = rng.integers(0, 1000, size=PROBE_RANDOM_TAIL, dtype=np.uint32)
+    return a, b, c, out, tail_f32, tail_u32
+
+
+def _random_normal() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Probe the `random.normal` hook with FMA-sensitive scalars and signed zero.
+
+    Returns:
+        1D draw, 2D draw, `loc=-0.0, scale=0.0` draw, and trailing NumPy draw.
+    """
+    rng = np.random.default_rng(PROBE_RANDOM_SEED + 2)
+    a = rng.normal(PROBE_NORMAL_LOC, PROBE_NORMAL_SCALE, size=PROBE_RANDOM_N)
+    b = rng.normal(-2.0, 0.5, size=PROBE_RANDOM_SHAPE)
+    c = rng.normal(-0.0, 0.0, size=PROBE_RANDOM_N)
+    tail = rng.normal(1.0, 2.0, size=PROBE_RANDOM_TAIL)
+    return a, b, c, tail
+
+
+def _random_random() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Probe the `random.random` hook across 1D, 2D, `out=`, and a trailing NumPy draw.
+
+    Returns:
+        The 1D draw, 2D draw, filled `out=` buffer, and trailing NumPy draw.
+    """
+    rng = np.random.default_rng(PROBE_RANDOM_SEED + 3)
+    a = rng.random(PROBE_RANDOM_N)
+    b = rng.random(PROBE_RANDOM_SHAPE)
+    out = np.empty(PROBE_RANDOM_SHAPE, dtype=np.float64)
+    rng.random(out=out)
+    tail = rng.random(PROBE_RANDOM_TAIL)
+    return a, b, out, tail
+
+
 # Every hook, in the order install() applies them: the deepest first.
 HOOKS: tuple[Hook, ...] = (
     Hook("slot.argmax.f32", TYPE_SLOT, (Probe("argmax_f32", partial(_argext_method, np.float32, "argmax", 1.0)),)),
@@ -3310,8 +3367,13 @@ HOOKS: tuple[Hook, ...] = (
                     inexact=True, ulp=EXPIT_F32_INEXACT_ULP),),
              module=SCIPY_SPECIAL_MODULE),
     ) if HAS_SCIPY_INEXACT else ()),
-    # Cython method hook on numpy.random.Generator.standard_normal (PCG64, float64).
-    Hook("random.standard_normal", FUNCTION, (Probe("standard_normal_f64", _random_standard_normal),)),
+    # Cython method hooks on numpy.random.Generator (PCG64).
+    Hook("random.standard_normal", FUNCTION, (
+        Probe("standard_normal_f64", _random_standard_normal),
+        Probe("standard_normal_f32", _random_standard_normal_f32),
+    )),
+    Hook("random.normal", FUNCTION, (Probe("normal_f64", _random_normal),)),
+    Hook("random.random", FUNCTION, (Probe("random_f64", _random_random),)),
     # The ufunc lane, last: the inner-loop hooks above can change which loop
     # NumPy hands it.
     Hook("ufunc.call", UFUNC, (
@@ -3696,7 +3758,13 @@ KERNELS: tuple[KernelInfo, ...] = (
     # The selection of np.median over the numbers among all the elements:
     # `bn.nanmedian(a)`, as Astropy's sigma clipping calls it.
     KernelInfo("nanmedian_f64", "bn.nanmedian", "float64", "bn.nanmedian", ("bottleneck.nanmedian",), builtin=True),
-    # Fused 4-way PCG64 + SIMD Ziggurat for `rng.standard_normal`, exact bit stream.
+    # Fused 4-way PCG64 + SIMD Ziggurat / uniform loops, exact bit stream.
     KernelInfo("standard_normal_f64", "rng.standard_normal", "float64", "standard_normal",
                ("random.standard_normal",), builtin=True),
+    KernelInfo("standard_normal_f32", "rng.standard_normal", "float32", "standard_normal",
+               ("random.standard_normal",), builtin=True),
+    KernelInfo("normal_f64", "rng.normal", "float64", "normal",
+               ("random.normal",), builtin=True),
+    KernelInfo("random_f64", "rng.random", "float64", "random",
+               ("random.random",), builtin=True),
 )
