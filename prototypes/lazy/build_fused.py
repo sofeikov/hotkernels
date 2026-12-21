@@ -45,8 +45,12 @@ C_DIR = LAYER.parent.parent / "hotkernels" / "src" / "hotkernels" / "_fused"
 POOL_INCLUDE = LAYER.parent.parent / "hotkernels" / "src" / "hotkernels" / "_pool"
 # The fused kernels, one directory each.
 KERNELS = LAYER / "kernels"
+# Package kernels directory holding the clean-room SIMD math kernels.
+MATH_KERNELS = LAYER.parent.parent / "kernels"
 # The source of the module that calls them, and the name it is imported by.
 SOURCE, MODULE = C_DIR / "_fused.c", "_fused"
+# Thin C tile wrappers for binary math kernels with one scalar operand.
+MATH_STEPS_HEADER = C_DIR / "_math_steps.h"
 # Pure C11/SIMD bitpacked boolean mask kernels linked into `_fused`.
 BITMASK_SOURCE, BITMASK_HEADER = C_DIR / "_bitmask.c", C_DIR / "_bitmask.h"
 # Pure C11/SIMD symbolic array kernels linked into `_fused` (compiled with `-ffp-contract=off`).
@@ -106,10 +110,16 @@ class Fused:
     reduces: bool
     # Element type name: "f64" or "f32".
     dtype: str = "f64"
+    # True for an inexact clean-room math step kernel.
+    inexact: bool = False
+    # Optional override source path for backing math kernels outside `prototypes/lazy/kernels/`.
+    source_override: Path | None = None
 
     @property
     def source(self) -> Path:
         """The file that is built: the assembly for this machine's architecture, or the C where there is none."""
+        if self.source_override is not None:
+            return self.source_override
         assembly = self.directory / ARCH / "kernel.s"
         return assembly if assembly.exists() else self.directory / "naive.c"
 
@@ -184,6 +194,42 @@ def _build_lock() -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+# Path to `hotkernels/tools/generate.py`, the single source of truth for inexact math step lists.
+GENERATE_SCRIPT = LAYER.parent.parent / "hotkernels" / "tools" / "generate.py"
+
+
+def _load_generate_module():
+    """Load `hotkernels/tools/generate.py` as a module without polluting `sys.path`."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_hk_tools_generate", GENERATE_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def math_sources() -> list[tuple[str, Path]]:
+    """Return `(name, source_path)` pairs for clean-room math kernels linked into `_fused`."""
+    gen = _load_generate_module()
+    found: list[tuple[str, Path]] = []
+    for name in gen.FUSED_INEXACT_MATH_KERNELS:
+        kdir = MATH_KERNELS / name
+        asm = kdir / ARCH / "kernel.s"
+        found.append((name, asm if asm.exists() else kdir / "naive.c"))
+    return found
+
+
+def math_entries() -> list[Fused]:
+    """Return `Fused` table descriptors for all inexact math step entries."""
+    gen = _load_generate_module()
+    entries: list[Fused] = []
+    for name, vectors, scalars, dtype, _pattern, _vo, _so, _is_wrapper in gen.FUSED_INEXACT_MATH_ENTRIES:
+        kdir = MATH_KERNELS / name
+        entries.append(Fused(name, kdir, None, vectors, scalars, False, dtype, inexact=True))  # type: ignore[arg-type]
+    return entries
+
+
 def build(force: bool = False) -> Path:
     """Build the module if it is not built, or is older than a source.
 
@@ -198,18 +244,27 @@ def build(force: bool = False) -> Path:
         BadSpec: For a kernel `_fused.c` could not call.
         subprocess.CalledProcessError: When the compiler refuses a source; its output is in the error.
     """
+    gen = _load_generate_module()
     fused = kernels()
+    m_sources = math_sources()
+    m_entries = math_entries()
+    all_entries = [*fused, *m_entries]
+    extern_symbols = [k.name for k in fused] + [
+        name for name, *_rest, is_wrapper in gen.FUSED_INEXACT_MATH_ENTRIES
+        if not is_wrapper and name not in gen.FUSED_MATH_HEADER_SYMBOLS
+    ]
     built = target()
     # The architecture's directory of each kernel as well: removing its `kernel.s` changes what is built from it
     # (the C reference then), and leaves no newer file behind, but the directory's own time.
-    sources = [SOURCE, POOL_INCLUDE / "hk_pool.h",
+    sources = [SOURCE, POOL_INCLUDE / "hk_pool.h", MATH_STEPS_HEADER,
                BITMASK_SOURCE, BITMASK_HEADER, SYMBOLIC_SOURCE, SYMBOLIC_HEADER,
                DICT_RLE_SOURCE, DICT_RLE_HEADER, BITPACKED_SOURCE, BITPACKED_HEADER,
                ALP_SOURCE, ALP_HEADER,
                Path(__file__), TEMPLATES / TABLE_TEMPLATE,
                *(kernel.source for kernel in fused),
                *(kernel.directory / "spec.py" for kernel in fused),
-               *(kernel.directory / ARCH for kernel in fused if (kernel.directory / ARCH).is_dir())]
+               *(kernel.directory / ARCH for kernel in fused if (kernel.directory / ARCH).is_dir()),
+               *(path for _name, path in m_sources)]
     if not force and _is_fresh(built, sources):
         return built
     if shutil.which(CC) is None:
@@ -220,12 +275,23 @@ def build(force: bool = False) -> Path:
             return built
         environment = Environment(loader=FileSystemLoader(TEMPLATES), undefined=StrictUndefined, trim_blocks=True,
                                   lstrip_blocks=True)
-        (BUILD / TABLE).write_text(environment.get_template(TABLE_TEMPLATE).render(kernels=fused))
+        (BUILD / TABLE).write_text(
+            environment.get_template(TABLE_TEMPLATE).render(
+                kernels=all_entries,
+                extern_symbols=extern_symbols,
+                has_math_steps=True,
+            )
+        )
         objects = []
         for kernel in fused:
             compiled = BUILD / f"{kernel.name}.o"
             flags = [] if kernel.source.suffix == ".s" else [*C_FLAGS, *(part for header in NAIVE_HEADERS for part in ("-include", header))]
             subprocess.run([CC, "-c", *flags, str(kernel.source), "-o", str(compiled)], check=True, capture_output=True, text=True)
+            objects.append(str(compiled))
+        for math_name, math_src in m_sources:
+            compiled = BUILD / f"{math_name}.o"
+            flags = [] if math_src.suffix == ".s" else [*C_FLAGS, *(part for header in NAIVE_HEADERS for part in ("-include", header))]
+            subprocess.run([CC, "-c", *flags, str(math_src), "-o", str(compiled)], check=True, capture_output=True, text=True)
             objects.append(str(compiled))
         bitmask_obj = BUILD / "_bitmask.o"
         bm_flags = ["-O3", "-std=c11", "-Wall", "-fPIC"]
@@ -247,7 +313,7 @@ def build(force: bool = False) -> Path:
         flags = [*FLAGS, *(POSIX_FLAGS if platform.system() != "Windows" else ()),
                  *(MACOS_FLAGS if platform.system() == "Darwin" else ())]
         includes = [f"-I{sysconfig.get_paths()['include']}", f"-I{numpy.get_include()}", f"-I{BUILD}",
-                    f"-I{POOL_INCLUDE}"]
+                    f"-I{C_DIR}", f"-I{POOL_INCLUDE}"]
         # Link to a per-process path and rename atomically so parallel readers
         # cannot observe a half-written shared library.
         staged = built.with_name(f".{built.name}.{os.getpid()}.tmp")

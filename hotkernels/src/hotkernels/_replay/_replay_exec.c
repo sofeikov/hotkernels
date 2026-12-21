@@ -1290,14 +1290,24 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             break;
         }
         case OP_FUSED_ELEM: {
-            const double *v0 = op->n_vecs > 0 ? (const double *)ptrs[op->in_bufs[0]] : NULL;
-            const double *v1 = op->n_vecs > 1 ? (const double *)ptrs[op->in_bufs[1]] : NULL;
-            const double *v2 = op->n_vecs > 2 ? (const double *)ptrs[op->in_bufs[2]] : NULL;
-            const double *v3 = op->n_vecs > 3 ? (const double *)ptrs[op->in_bufs[3]] : NULL;
-            double s0 = op->in_scalar0 >= 0 ? scalars[op->in_scalar0].u.d : op->c0;
-            double s1 = op->in_scalar1 >= 0 ? scalars[op->in_scalar1].u.d : op->c1;
-            replay_dispatch_fused_elem(op->fused_fn, op->n_vecs, op->n_scalars,
-                                       v0, v1, v2, v3, (double *)ptrs[op->out_buf], (size_t)op->n, s0, s1);
+            double s0 = op->in_scalar0 >= 0 ? scalar_as_double(&scalars[op->in_scalar0]) : op->c0;
+            double s1 = op->in_scalar1 >= 0 ? scalar_as_double(&scalars[op->in_scalar1]) : op->c1;
+            if (t->bufs[op->out_buf].typenum == NPY_FLOAT) {
+                const float *v0 = op->n_vecs > 0 ? (const float *)ptrs[op->in_bufs[0]] : NULL;
+                const float *v1 = op->n_vecs > 1 ? (const float *)ptrs[op->in_bufs[1]] : NULL;
+                const float *v2 = op->n_vecs > 2 ? (const float *)ptrs[op->in_bufs[2]] : NULL;
+                const float *v3 = op->n_vecs > 3 ? (const float *)ptrs[op->in_bufs[3]] : NULL;
+                replay_dispatch_fused_elem_f32(op->fused_fn, op->n_vecs, op->n_scalars,
+                                               v0, v1, v2, v3, (float *)ptrs[op->out_buf], (size_t)op->n,
+                                               (float)s0, (float)s1);
+            } else {
+                const double *v0 = op->n_vecs > 0 ? (const double *)ptrs[op->in_bufs[0]] : NULL;
+                const double *v1 = op->n_vecs > 1 ? (const double *)ptrs[op->in_bufs[1]] : NULL;
+                const double *v2 = op->n_vecs > 2 ? (const double *)ptrs[op->in_bufs[2]] : NULL;
+                const double *v3 = op->n_vecs > 3 ? (const double *)ptrs[op->in_bufs[3]] : NULL;
+                replay_dispatch_fused_elem(op->fused_fn, op->n_vecs, op->n_scalars,
+                                           v0, v1, v2, v3, (double *)ptrs[op->out_buf], (size_t)op->n, s0, s1);
+            }
             break;
         }
         case OP_FUSED_REDUCE: {
@@ -1581,7 +1591,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
                     descs_stack[idx].number = fp->scalar_consts[j];
                 } else if (fp->scalar_kinds[j] == 1) {
                     descs_stack[idx].is_array = 0;
-                    descs_stack[idx].number = scalars[fp->scalar_slots[j]].u.d;
+                    descs_stack[idx].number = scalar_as_double(&scalars[fp->scalar_slots[j]]);
                 } else {
                     const BufSpec *sb = &t->bufs[fp->scalar_slots[j]];
                     descs_stack[idx].is_array = 1;

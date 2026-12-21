@@ -185,8 +185,8 @@ _LOOP_TRANSFORMS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 class _LoopCaptureFailed(Exception):
     """Raised when a counted loop cannot be represented as a loop node; retry unrolled."""
 
-# Cached mapping of AOT fused kernel name -> (capsule, vectors, scalars, reduces).
-_FUSED_CAPSULES: dict[str, tuple[Any, int, int, int]] | None = None
+# Cached mapping of AOT fused kernel name -> (capsule, vectors, scalars, reduces, is_f32, is_inexact).
+_FUSED_CAPSULES: dict[str, tuple[Any, int, int, int, int, int]] | None = None
 _FUSED_EXEC_COMPILED_CAP: Any = None
 # Cache of code objects that passed/failed static bytecode purity check.
 _PURITY_CACHE: weakref.WeakKeyDictionary[types.CodeType, bool] = weakref.WeakKeyDictionary()
@@ -196,18 +196,17 @@ class _TraceAbort(Exception):
     """Internal control-flow signal raised when an operation cannot be traced."""
 
 
-def _fused_table() -> dict[str, tuple[Any, int, int, int]]:
-    """Load and cache AOT fused kernel pointers from `_fused`."""
+def _fused_table() -> dict[str, tuple[Any, int, int, int, int, int]]:
+    """Load and cache AOT fused kernel pointers from `_fused` (both float64 and float32)."""
     global _FUSED_CAPSULES
     if _FUSED_CAPSULES is None:
-        table: dict[str, tuple[Any, int, int, int]] = {}
+        table: dict[str, tuple[Any, int, int, int, int, int]] = {}
         if _fused is not None and hasattr(_fused, "kernel_ptr"):
             for idx, row in enumerate(_fused.kernels()):
                 name, vecs, scals, reduces = row[:4]
                 is_f32 = row[4] if len(row) > 4 else 0
-                if is_f32:
-                    continue
-                table[name] = (_fused.kernel_ptr(idx), vecs, scals, reduces)
+                is_inexact = row[5] if len(row) > 5 else 0
+                table[name] = (_fused.kernel_ptr(idx), vecs, scals, reduces, is_f32, is_inexact)
         _FUSED_CAPSULES = table
     return _FUSED_CAPSULES
 

@@ -1493,6 +1493,9 @@ void replay_bcast_col_r_div(const double *a, const double * restrict b, double *
 void replay_dispatch_fused_elem(void *fn, int n_vecs, int n_scalars,
                                 const double *v0, const double *v1, const double *v2, const double *v3,
                                 double *out, size_t n, double s0, double s1);
+void replay_dispatch_fused_elem_f32(void *fn, int n_vecs, int n_scalars,
+                                    const float *v0, const float *v1, const float *v2, const float *v3,
+                                    float *out, size_t n, float s0, float s1);
 double replay_dispatch_fused_reduce(void *fn, int n_vecs, int n_scalars,
                                     const double *v0, const double *v1, size_t n, double s0);
 int replay_exec_fused_scalar_loop(Tape *t, const TapeOp *op, void **ptrs);

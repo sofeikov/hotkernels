@@ -465,14 +465,66 @@ typedef void (*elementwise_kernel_f32)(uintptr_t, uintptr_t, uintptr_t, uintptr_
 typedef double (*reduction_kernel)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
                                    double, double, double, double, double, double, double, double);
 
+/* Runtime gate for clean-room inexact math steps in `_fused`.
+ * Default 0 keeps `_fused` strictly bit-identical to NumPy unless explicitly enabled. */
+#if !defined(_WIN32)
+static _Atomic int g_inexact_enabled = 0;
+
+static inline int
+fused_inexact_allowed(void)
+{
+    return atomic_load_explicit(&g_inexact_enabled, memory_order_acquire);
+}
+
+static inline void
+fused_set_inexact_flag(int flag)
+{
+    atomic_store_explicit(&g_inexact_enabled, flag ? 1 : 0, memory_order_release);
+}
+#else
+static int g_inexact_enabled = 0;
+
+static inline int
+fused_inexact_allowed(void)
+{
+    return g_inexact_enabled;
+}
+
+static inline void
+fused_set_inexact_flag(int flag)
+{
+    g_inexact_enabled = flag ? 1 : 0;
+}
+#endif
+
+static PyObject *
+fused_set_inexact(PyObject *module, PyObject *arg)
+{
+    (void)module;
+    int flag = PyObject_IsTrue(arg);
+    if (flag < 0) {
+        return NULL;
+    }
+    fused_set_inexact_flag(flag);
+    return PyBool_FromLong(flag);
+}
+
+static PyObject *
+fused_get_inexact(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    (void)module;
+    return PyBool_FromLong(fused_inexact_allowed());
+}
+
 /* One row of the table: a kernel and how many arrays and numbers it reads. */
 typedef struct {
     const char *name;
     void (*function)(void);
     int vectors;
     int scalars;
-    int reduces; /* 1 for a kernel that returns one number, 0 for one that fills `out`. */
-    int is_f32;  /* 1 for float32 kernels (16-elem block, float scalars), 0 for float64 (8-elem block, double scalars). */
+    int reduces;    /* 1 for a kernel that returns one number, 0 for one that fills `out`. */
+    int is_f32;     /* 1 for float32 kernels (16-elem block, float scalars), 0 for float64 (8-elem block, double scalars). */
+    int is_inexact; /* 1 for clean-room inexact math steps gated by `g_inexact_enabled`. */
 } fused_kernel;
 
 static inline void
@@ -953,6 +1005,9 @@ fused_elementwise(PyObject *module, PyObject *const *args, Py_ssize_t count)
         return NULL;
     }
     const fused_kernel *kernel = &KERNELS[index];
+    if (kernel->is_inexact && !fused_inexact_allowed()) {
+        return PyLong_FromLong(DECLINED);
+    }
     int is_f32 = kernel->is_f32;
     npy_intp elem = is_f32 ? 4 : 8;
     npy_intp kblock = is_f32 ? 16 : 8;
@@ -3365,6 +3420,7 @@ typedef struct {
     int numbers_given;
     int buffers;
     int is_f32;
+    int has_inexact;
     program_step steps[MOST_STEPS];
     void *scratch_raw;
     double *scratch;
@@ -3408,7 +3464,7 @@ cp_scratch_get(compiled_program *cp, size_t count)
 
 static int
 parse_program_steps(PyObject *steps_obj, long arrays, int numbers_given, Py_ssize_t *out_step_count,
-                    program_step *steps, int *out_buffers, int *out_is_f32)
+                    program_step *steps, int *out_buffers, int *out_is_f32, int *out_has_inexact)
 {
     Py_ssize_t step_count = PyTuple_GET_SIZE(steps_obj);
     if (step_count < 1 || step_count > MOST_STEPS || arrays < 0 || arrays > MOST_OPERANDS
@@ -3418,6 +3474,7 @@ parse_program_steps(PyObject *steps_obj, long arrays, int numbers_given, Py_ssiz
     }
     int buffers = 0;
     int is_f32 = -1;
+    int has_inexact = 0;
     for (Py_ssize_t place = 0; place < step_count; place++) {
         PyObject *written = PyTuple_GET_ITEM(steps_obj, place);
         program_step *step = &steps[place];
@@ -3428,6 +3485,9 @@ parse_program_steps(PyObject *steps_obj, long arrays, int numbers_given, Py_ssiz
             return -1;
         }
         step->kernel = &KERNELS[index];
+        if (step->kernel->is_inexact) {
+            has_inexact = 1;
+        }
         if (is_f32 < 0) {
             is_f32 = step->kernel->is_f32;
         } else if (step->kernel->is_f32 != is_f32) {
@@ -3469,6 +3529,9 @@ parse_program_steps(PyObject *steps_obj, long arrays, int numbers_given, Py_ssiz
     *out_step_count = step_count;
     *out_buffers = buffers;
     *out_is_f32 = is_f32 < 0 ? 0 : is_f32;
+    if (out_has_inexact != NULL) {
+        *out_has_inexact = has_inexact;
+    }
     return 0;
 }
 
@@ -3698,9 +3761,12 @@ prog_par_job(int tid, int n_threads, void *opaque)
 
 static int
 exec_program_raw(compiled_program *cp, const program_step *steps, Py_ssize_t step_count, int arrays, int numbers_given,
-                 int buffers, int is_f32, const raw_op_desc *op_descs, const raw_op_desc *out_desc, npy_intp block,
-                 long watched, fault_info *fault, int *out_dimensions, int *out_order)
+                 int buffers, int is_f32, int has_inexact, const raw_op_desc *op_descs, const raw_op_desc *out_desc,
+                 npy_intp block, long watched, fault_info *fault, int *out_dimensions, int *out_order)
 {
+    if (has_inexact && !fused_inexact_allowed()) {
+        return 0;
+    }
     npy_intp elem = is_f32 ? 4 : 8;
     npy_intp kblock = is_f32 ? 16 : 8;
     int orig_dimensions = out_desc->ndim;
@@ -4345,9 +4411,12 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
     int numbers_given = (int)(given - arrays);
     program_step steps[MOST_STEPS];
     Py_ssize_t step_count = 0;
-    int buffers = 0, is_f32 = 0;
-    if (parse_program_steps(args[0], arrays, numbers_given, &step_count, steps, &buffers, &is_f32) < 0) {
+    int buffers = 0, is_f32 = 0, has_inexact = 0;
+    if (parse_program_steps(args[0], arrays, numbers_given, &step_count, steps, &buffers, &is_f32, &has_inexact) < 0) {
         return NULL;
+    }
+    if (has_inexact && !fused_inexact_allowed()) {
+        return PyLong_FromLong(DECLINED);
     }
     raw_op_desc op_descs[2 * MOST_OPERANDS + 1];
     raw_op_desc out_desc;
@@ -4356,8 +4425,8 @@ fused_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
     }
     fault_info fault;
     int dimensions = 0, order[MOST_DIMENSIONS] = {0};
-    int rc = exec_program_raw(NULL, steps, step_count, (int)arrays, numbers_given, buffers, is_f32, op_descs, &out_desc,
-                              block, watched, &fault, &dimensions, order);
+    int rc = exec_program_raw(NULL, steps, step_count, (int)arrays, numbers_given, buffers, is_f32, has_inexact,
+                              op_descs, &out_desc, block, watched, &fault, &dimensions, order);
     if (rc < 0) {
         return NULL;
     }
@@ -4392,7 +4461,8 @@ fused_compile_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
     }
     cp->arrays = (int)arrays;
     cp->numbers_given = (int)numbers_given;
-    if (parse_program_steps(args[0], arrays, (int)numbers_given, &cp->step_count, cp->steps, &cp->buffers, &cp->is_f32) < 0) {
+    if (parse_program_steps(args[0], arrays, (int)numbers_given, &cp->step_count, cp->steps, &cp->buffers,
+                            &cp->is_f32, &cp->has_inexact) < 0) {
         PyMem_Free(cp);
         return NULL;
     }
@@ -4431,6 +4501,9 @@ fused_run_compiled(PyObject *module, PyObject *const *args, Py_ssize_t count)
         PyErr_SetString(PyExc_ValueError, "run_compiled: operand count mismatch");
         return NULL;
     }
+    if (cp->has_inexact && !fused_inexact_allowed()) {
+        return PyLong_FromLong(DECLINED);
+    }
     raw_op_desc op_descs[2 * MOST_OPERANDS + 1];
     raw_op_desc out_desc;
     if (!extract_py_op_descs(args[1], cp->arrays, cp->numbers_given, (PyArrayObject *)args[2], cp->is_f32, op_descs, &out_desc)) {
@@ -4439,7 +4512,7 @@ fused_run_compiled(PyObject *module, PyObject *const *args, Py_ssize_t count)
     fault_info fault;
     int dimensions = 0, order[MOST_DIMENSIONS] = {0};
     int rc = exec_program_raw(cp, cp->steps, cp->step_count, cp->arrays, cp->numbers_given, cp->buffers, cp->is_f32,
-                              op_descs, &out_desc, block, watched, &fault, &dimensions, order);
+                              cp->has_inexact, op_descs, &out_desc, block, watched, &fault, &dimensions, order);
     if (rc < 0) {
         return NULL;
     }
@@ -4449,7 +4522,7 @@ fused_run_compiled(PyObject *module, PyObject *const *args, Py_ssize_t count)
     return program_result(&fault, dimensions, order);
 }
 
-/* kernels() -> a tuple of (name, arrays, numbers, reduces, is_f32), one per row of the table, in its order. */
+/* kernels() -> a tuple of (name, arrays, numbers, reduces, is_f32, is_inexact), one per row of the table, in its order. */
 static PyObject *
 fused_kernels(PyObject *module, PyObject *unused)
 {
@@ -4458,8 +4531,8 @@ fused_kernels(PyObject *module, PyObject *unused)
         return NULL;
     }
     for (int index = 0; index < KERNEL_COUNT; index++) {
-        PyObject *row = Py_BuildValue("(siiii)", KERNELS[index].name, KERNELS[index].vectors, KERNELS[index].scalars,
-                                      KERNELS[index].reduces, KERNELS[index].is_f32);
+        PyObject *row = Py_BuildValue("(siiiii)", KERNELS[index].name, KERNELS[index].vectors, KERNELS[index].scalars,
+                                      KERNELS[index].reduces, KERNELS[index].is_f32, KERNELS[index].is_inexact);
         if (row == NULL) {
             Py_DECREF(rows);
             return NULL;
@@ -5520,6 +5593,9 @@ fused_reduce_program(PyObject *module, PyObject *const *args, Py_ssize_t count)
         if (index < 0 || index >= KERNEL_COUNT || KERNELS[index].reduces || KERNELS[index].is_f32) {
             PyErr_SetString(PyExc_ValueError, "reduce_program: a step names no float64 elementwise kernel");
             return NULL;
+        }
+        if (KERNELS[index].is_inexact && !fused_inexact_allowed()) {
+            return PyLong_FromLong(DECLINED);
         }
         step->kernel = &KERNELS[index];
         int vectors = step->kernel->vectors, scalars = step->kernel->scalars;
@@ -6647,7 +6723,7 @@ fused_async_submit_program(PyObject *module, PyObject *const *args, Py_ssize_t c
         PyErr_SetString(PyExc_ValueError, "async_submit_program: operand count mismatch");
         return NULL;
     }
-    if (cp->is_f32) {
+    if (cp->is_f32 || (cp->has_inexact && !fused_inexact_allowed())) {
         Py_RETURN_NONE;
     }
     PyArrayObject *out = (PyArrayObject *)args[2];
@@ -6977,12 +7053,13 @@ fused_async_submit_reduce_program(PyObject *module, PyObject *const *args, Py_ss
     job->block = block;
     job->watched = watched;
     job->use_threads = async_thread_budget();
-    int is_f32 = 0;
-    if (parse_program_steps(args[0], arrays, numbers_given, &job->step_count, job->steps, &job->buffers, &is_f32) < 0) {
+    int is_f32 = 0, has_inexact = 0;
+    if (parse_program_steps(args[0], arrays, numbers_given, &job->step_count, job->steps, &job->buffers,
+                            &is_f32, &has_inexact) < 0) {
         free(job);
         return NULL;
     }
-    if (is_f32) {
+    if (is_f32 || (has_inexact && !fused_inexact_allowed())) {
         free(job);
         Py_RETURN_NONE;
     }
@@ -7953,7 +8030,7 @@ fused_exec_compiled_c(void *cp_ptr, const void *op_descs_ptr, int n_op_descs,
     fault_info fault;
     int dimensions = 0, order[MOST_DIMENSIONS] = {0};
     int rc = exec_program_raw(cp, cp->steps, cp->step_count, cp->arrays, cp->numbers_given,
-                              cp->buffers, cp->is_f32, op_descs, out_desc, block, watched,
+                              cp->buffers, cp->is_f32, cp->has_inexact, op_descs, out_desc, block, watched,
                               &fault, &dimensions, order);
     if (rc < 0) {
         return -1;
@@ -9454,7 +9531,11 @@ static PyMethodDef methods[] = {
      "reduce(kernel, operands) -> (value, the exceptions raised), or DECLINED"},
     {"row_sums", (PyCFunction)(void (*)(void))fused_row_sums, METH_FASTCALL,
      "row_sums(out, first, second, count) -> the exceptions raised, or DECLINED"},
-    {"kernels", fused_kernels, METH_NOARGS, "kernels() -> ((name, arrays, numbers, reduces), ...)"},
+    {"kernels", fused_kernels, METH_NOARGS, "kernels() -> ((name, arrays, numbers, reduces, is_f32, is_inexact), ...)"},
+    {"set_inexact", fused_set_inexact, METH_O,
+     "set_inexact(flag) -> enable or disable execution of inexact clean-room math step kernels"},
+    {"get_inexact", fused_get_inexact, METH_NOARGS,
+     "get_inexact() -> whether inexact clean-room math step kernels are enabled"},
     {"kernel_ptr", fused_kernel_ptr, METH_O, "kernel_ptr(index) -> PyCapsule holding the kernel's C function pointer"},
     {"exec_compiled_ptr", fused_exec_compiled_ptr, METH_NOARGS,
      "exec_compiled_ptr() -> PyCapsule holding fused_exec_compiled_c"},

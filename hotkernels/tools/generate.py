@@ -83,6 +83,65 @@ NAIVE_HEADERS = ("stddef.h", "stdint.h", "stdbool.h")
 FUSED_ELEMENT_TYPES = ("f64", "f32")
 FUSED_RETURNS_NUMBER = "f64"
 FUSED_RETURNS_NOTHING = "void"
+# Clean-room SIMD math kernel directories under `kernels/` assembled into `_fused`
+# for L1-tiled inexact math steps (gated by `_fused.set_inexact(True)`).
+FUSED_INEXACT_MATH_KERNELS = (
+    "cos_inexact_f64",
+    "sin_inexact_f64",
+    "exp_inexact_f64",
+    "log_inexact_f64",
+    "tanh_inexact_f64",
+    "cbrt_inexact_f64",
+    "tan_inexact_f64",
+    "log1p_inexact_f64",
+    "atan2_inexact_f64",
+    "pow_inexact_f64",
+    "pow_int_inexact_f64",
+    "hypot_inexact_f64",
+    "cos_inexact_f32",
+    "sin_inexact_f32",
+    "exp_inexact_f32",
+    "log_inexact_f32",
+    "tanh_inexact_f32",
+    "arctan2_inexact_f32",
+)
+# Symbols declared with typed C prototypes inside `_fused/_math_steps.h`.
+FUSED_MATH_HEADER_SYMBOLS = frozenset({
+    "pow_int_inexact_f64",
+    "pow_inexact_f64",
+    "atan2_inexact_f64",
+    "hypot_inexact_f64",
+    "arctan2_inexact_f32",
+})
+# `(name, vectors, scalars, dtype, pattern, vector_order, scalar_order, is_wrapper)`
+# for every inexact math step entry appended to `KERNELS[]` after the 125 exact kernels.
+FUSED_INEXACT_MATH_ENTRIES = (
+    ("cos_inexact_f64", 1, 0, "f64", "cos(V0)", (0,), (), False),
+    ("sin_inexact_f64", 1, 0, "f64", "sin(V0)", (0,), (), False),
+    ("exp_inexact_f64", 1, 0, "f64", "exp(V0)", (0,), (), False),
+    ("log_inexact_f64", 1, 0, "f64", "log(V0)", (0,), (), False),
+    ("tanh_inexact_f64", 1, 0, "f64", "tanh(V0)", (0,), (), False),
+    ("cbrt_inexact_f64", 1, 0, "f64", "cbrt(V0)", (0,), (), False),
+    ("tan_inexact_f64", 1, 0, "f64", "tan(V0)", (0,), (), False),
+    ("log1p_inexact_f64", 1, 0, "f64", "log1p(V0)", (0,), (), False),
+    ("atan2_inexact_f64", 2, 0, "f64", "arctan2(V0,V1)", (0, 1), (), False),
+    ("fused_atan2_vs_inexact_f64", 1, 1, "f64", "arctan2(V0,S0)", (0,), (0,), True),
+    ("fused_atan2_sv_inexact_f64", 1, 1, "f64", "arctan2(S0,V0)", (0,), (0,), True),
+    ("pow_inexact_f64", 2, 0, "f64", "pow(V0,V1)", (0, 1), (), False),
+    ("fused_pow_vs_inexact_f64", 1, 1, "f64", "pow(V0,S0)", (0,), (0,), True),
+    ("fused_pow_sv_inexact_f64", 1, 1, "f64", "pow(S0,V0)", (0,), (0,), True),
+    ("hypot_inexact_f64", 2, 0, "f64", "hypot(V0,V1)", (0, 1), (), False),
+    ("fused_hypot_vs_inexact_f64", 1, 1, "f64", "hypot(V0,S0)", (0,), (0,), True),
+    ("fused_hypot_sv_inexact_f64", 1, 1, "f64", "hypot(S0,V0)", (0,), (0,), True),
+    ("cos_inexact_f32", 1, 0, "f32", "cos(V0)", (0,), (), False),
+    ("sin_inexact_f32", 1, 0, "f32", "sin(V0)", (0,), (), False),
+    ("exp_inexact_f32", 1, 0, "f32", "exp(V0)", (0,), (), False),
+    ("log_inexact_f32", 1, 0, "f32", "log(V0)", (0,), (), False),
+    ("tanh_inexact_f32", 1, 0, "f32", "tanh(V0)", (0,), (), False),
+    ("arctan2_inexact_f32", 2, 0, "f32", "arctan2(V0,V1)", (0, 1), (), False),
+    ("fused_arctan2_vs_inexact_f32", 1, 1, "f32", "arctan2(V0,S0)", (0,), (0,), True),
+    ("fused_arctan2_sv_inexact_f32", 1, 1, "f32", "arctan2(S0,V0)", (0,), (0,), True),
+)
 # Set by `meson dist` for its dist scripts: the root of the unpacked
 # distribution, which is the package's directory.
 MESON_DIST_ROOT = "MESON_DIST_ROOT"
@@ -207,6 +266,8 @@ def _write_fused_kernel_set(out_dir: Path, arch: str) -> None:
         reduces: bool
         # Element type tag: "f64" or "f32".
         dtype: str
+        # True when the kernel is an inexact clean-room math step.
+        inexact: bool = False
 
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -216,6 +277,7 @@ def _write_fused_kernel_set(out_dir: Path, arch: str) -> None:
                       trim_blocks=True, lstrip_blocks=True, keep_trailing_newline=True)
     preamble = "".join(f"#include <{header}>\n" for header in NAIVE_HEADERS)
     entries: list[_FusedEntry] = []
+    extern_symbols: list[str] = []
     metadata: list[dict] = []
     names: dict[str, list[str]] = {ASSEMBLY: [], C: []}
     for index, spec_path in enumerate(sorted(FUSED_KERNELS_DIR.glob("*/spec.py"))):
@@ -242,7 +304,8 @@ def _write_fused_kernel_set(out_dir: Path, arch: str) -> None:
             non_temporal = False
             (sources_dir / copied).write_text(preamble + source.read_text())
         names[kind].append(copied)
-        entries.append(_FusedEntry(spec.name, vectors, scalars, reduces, dtype))
+        entries.append(_FusedEntry(spec.name, vectors, scalars, reduces, dtype, inexact=False))
+        extern_symbols.append(spec.name)
         np_dtype = lazy_fuse.FLOAT32 if dtype == "f32" else lazy_fuse.FLOAT64
         pattern, vector_order, scalar_order = lazy_fuse.pattern_of(spec.oracle, vectors, scalars, dtype=np_dtype)
         metadata.append({
@@ -252,12 +315,46 @@ def _write_fused_kernel_set(out_dir: Path, arch: str) -> None:
             "scalars": scalars,
             "reduces": reduces,
             "dtype": dtype,
+            "inexact": False,
             "non_temporal": non_temporal,
             "pattern": pattern,
             "vector_order": list(vector_order),
             "scalar_order": list(scalar_order),
         })
-    (out_dir / FUSED_HEADER).write_text(env.get_template("fused_kernels.h.j2").render(kernels=entries))
+    for math_name in FUSED_INEXACT_MATH_KERNELS:
+        math_dir = KERNELS_DIR / math_name
+        kind, source = _source(math_dir, arch)
+        copied = f"{math_name}{source.suffix}"
+        if kind == ASSEMBLY:
+            shutil.copyfile(source, sources_dir / copied)
+        else:
+            (sources_dir / copied).write_text(preamble + source.read_text())
+        names[kind].append(copied)
+    for name, vectors, scalars, dtype, pattern, vector_order, scalar_order, is_wrapper in FUSED_INEXACT_MATH_ENTRIES:
+        index = len(entries)
+        entries.append(_FusedEntry(name, vectors, scalars, False, dtype, inexact=True))
+        if not is_wrapper and name not in FUSED_MATH_HEADER_SYMBOLS:
+            extern_symbols.append(name)
+        metadata.append({
+            "name": name,
+            "index": index,
+            "vectors": vectors,
+            "scalars": scalars,
+            "reduces": False,
+            "dtype": dtype,
+            "inexact": True,
+            "non_temporal": False,
+            "pattern": pattern,
+            "vector_order": list(vector_order),
+            "scalar_order": list(scalar_order),
+        })
+    (out_dir / FUSED_HEADER).write_text(
+        env.get_template("fused_kernels.h.j2").render(
+            kernels=entries,
+            extern_symbols=extern_symbols,
+            has_math_steps=True,
+        )
+    )
     (out_dir / FUSED_TABLE).write_text(json.dumps(metadata, indent=2) + "\n")
     lines = env.get_template("lines.txt.j2")
     for kind, list_file in LIST_FILES.items():

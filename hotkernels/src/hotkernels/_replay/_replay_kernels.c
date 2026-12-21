@@ -1842,8 +1842,50 @@ replay_dispatch_fused_elem(void *fn, int n_vecs, int n_scalars,
     } else if (n_vecs == 4) {
         if (n_scalars == 0) {
             ((void (*)(const double *, const double *, const double *, const double *, double *, size_t))fn)(v0, v1, v2, v3, out, n);
-        } else {
+        } else if (n_scalars == 1) {
             ((void (*)(const double *, const double *, const double *, const double *, double *, size_t, double))fn)(v0, v1, v2, v3, out, n, s0);
+        } else {
+            ((void (*)(const double *, const double *, const double *, const double *, double *, size_t, double, double))fn)(v0, v1, v2, v3, out, n, s0, s1);
+        }
+    }
+}
+
+void
+replay_dispatch_fused_elem_f32(void *fn, int n_vecs, int n_scalars,
+                               const float *v0, const float *v1, const float *v2, const float *v3,
+                               float *out, size_t n, float s0, float s1)
+{
+    if (n_vecs == 1) {
+        if (n_scalars == 0) {
+            ((void (*)(const float *, float *, size_t))fn)(v0, out, n);
+        } else if (n_scalars == 1) {
+            ((void (*)(const float *, float *, size_t, float))fn)(v0, out, n, s0);
+        } else {
+            ((void (*)(const float *, float *, size_t, float, float))fn)(v0, out, n, s0, s1);
+        }
+    } else if (n_vecs == 2) {
+        if (n_scalars == 0) {
+            ((void (*)(const float *, const float *, float *, size_t))fn)(v0, v1, out, n);
+        } else if (n_scalars == 1) {
+            ((void (*)(const float *, const float *, float *, size_t, float))fn)(v0, v1, out, n, s0);
+        } else {
+            ((void (*)(const float *, const float *, float *, size_t, float, float))fn)(v0, v1, out, n, s0, s1);
+        }
+    } else if (n_vecs == 3) {
+        if (n_scalars == 0) {
+            ((void (*)(const float *, const float *, const float *, float *, size_t))fn)(v0, v1, v2, out, n);
+        } else if (n_scalars == 1) {
+            ((void (*)(const float *, const float *, const float *, float *, size_t, float))fn)(v0, v1, v2, out, n, s0);
+        } else {
+            ((void (*)(const float *, const float *, const float *, float *, size_t, float, float))fn)(v0, v1, v2, out, n, s0, s1);
+        }
+    } else if (n_vecs == 4) {
+        if (n_scalars == 0) {
+            ((void (*)(const float *, const float *, const float *, const float *, float *, size_t))fn)(v0, v1, v2, v3, out, n);
+        } else if (n_scalars == 1) {
+            ((void (*)(const float *, const float *, const float *, const float *, float *, size_t, float))fn)(v0, v1, v2, v3, out, n, s0);
+        } else {
+            ((void (*)(const float *, const float *, const float *, const float *, float *, size_t, float, float))fn)(v0, v1, v2, v3, out, n, s0, s1);
         }
     }
 }
