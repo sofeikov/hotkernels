@@ -73,9 +73,10 @@ const FFT_RFFT_MIN_N = 4;
 // Largest |k| routed to pow_int_inexact_f64 (POW_INT_MAX_ABS_K in hook_loop.c).
 const POW_INT_MAX_ABS_K = 16;
 // Fewest elements routed to standard_normal_f64 / standard_normal_f32,
-// normal_f64, and random_f64 (hook_random.c).
+// normal_f64, uniform_f64, and random_f64 / random_f32 (hook_random.c).
 const STANDARD_NORMAL_MIN_N = 256;
 const NORMAL_MIN_N = 256;
+const UNIFORM_MIN_N = 256;
 const RANDOM_MIN_N = 256;
 // Fewest elements the in-place loops take, and their size,
 // by element type (INPLACE_MIN_N_F64 and INPLACE_MIN_N_F32 in hook_loop.c).
@@ -1664,14 +1665,25 @@ const STATEMENTS = [
         given: ["exact numpy.random.Generator backed by exact PCG64", "finite scalar loc and scale with non-negative sign bit (scale=-0.0 goes to NumPy)", "matches NumPy's bit stream and post-call PCG64 state bit for bit"] }) },
     ],
   },
-  { // hook_random.c call_random and random_pcg64_f64.
+  { // hook_random.c call_uniform and uniform_pcg64_f64.
+    family: ELEM, code: "rng.uniform(low, high, size)", array: "out", fallback: "NumPy",
+    types: [T("float64", builtin("uniform_f64")), OTHER], typeText: "scalar low and high",
+    path: [
+      { hook: "function", checks: (c) => common(c, {
+        size: { text: `at least ${UNIFORM_MIN_N} elements`, ok: (n) => n >= UNIFORM_MIN_N },
+        layout: "new float64 array (size must be an int or non-empty tuple of ints)",
+        given: ["exact numpy.random.Generator backed by exact PCG64", "high - low is finite and not negative (-0.0 counts as negative): NumPy raises its error otherwise", "matches NumPy's bit stream and post-call PCG64 state bit for bit"] }) },
+    ],
+  },
+  { // hook_random.c call_random and random_pcg64_{f64,f32}.
     family: ELEM, code: "rng.random(size)", array: "out", fallback: "NumPy",
-    types: [T("float64", builtin("random_f64")), OTHER], typeText: "dtype is float64 (or omitted)",
+    types: [T("float64", builtin("random_f64")), T("float32", builtin("random_f32")), OTHER],
+    typeText: "dtype is float64 (or omitted) or float32",
     path: [
       { hook: "function", checks: (c) => common(c, {
         size: { text: `at least ${RANDOM_MIN_N} elements`, ok: (n) => n >= RANDOM_MIN_N },
         layout: "new array, or writable aligned C- or F-contiguous out= of matching shape",
-        given: ["exact numpy.random.Generator backed by exact PCG64", "matches NumPy's bit stream and post-call PCG64 state bit for bit"] }) },
+        given: ["exact numpy.random.Generator backed by exact PCG64", "matches NumPy's bit stream and post-call PCG64 state bit for bit (including has_uint32/uinteger on float32)"] }) },
     ],
   },
 ];

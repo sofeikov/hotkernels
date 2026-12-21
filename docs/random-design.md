@@ -223,6 +223,52 @@ Each fills from the words after `s` and returns the last state it reached, witho
 
 Each method had a copy of the same thirty lines: check the generator, make the output, take the lock, release the interpreter lock, fill, and undo it all in the right order on failure. `serve_draw` now does this once for a fill passed as a function pointer, `bind_method` checks the receiver and binds the arguments, and `standard_normal` and `random`, which have the same signature, share `try_typed_draw`. What a method has of its own is its scalars and its fill.
 
+### Results on ARM64
+
+`uv run delivery time --only uniform` and `--only random` on an Apple M1 Pro (Python 3.13.12, NumPy 2.5.5), at load averages of 7.8 and 7.7. NumPy and hotkernels are timed in turn in one process.
+
+| Call | Elements | NumPy | hotkernels | Faster by |
+|---|---:|---:|---:|---:|
+| `rng.uniform(-1.5, 2.5, size=n)` | 4,096 | 19.0 µs | 3.53 µs | **5.39x** |
+| `rng.uniform(-1.5, 2.5, size=n)` | 1,048,576 | 4.57 ms | 803 µs | **5.70x** |
+| `rng.uniform(-1.5, 2.5, size=(n // 4, 4))` | 4,096 | 19.4 µs | 3.55 µs | **5.48x** |
+| `rng.uniform(-1.5, 2.5, size=(n // 4, 4))` | 1,048,576 | 4.57 ms | 799 µs | **5.72x** |
+| `rng.random(n, dtype=float32)` | 4,096 | 9.37 µs | 1.94 µs | **4.82x** |
+| `rng.random(n, dtype=float32)` | 1,048,576 | 2.28 ms | 406 µs | **5.63x** |
+| `rng.random((n // 4, 4), dtype=float32)` | 4,096 | 9.42 µs | 1.95 µs | **4.83x** |
+| `rng.random((n // 4, 4), dtype=float32)` | 1,048,576 | 2.32 ms | 407 µs | **5.68x** |
+| `rng.uniform(-1.5, 2.5, size=n)` (declined) | 16 | 1.29 µs | 1.31 µs | +1.3% |
+| `rng.random(n, dtype=float32)` (declined) | 16 | 542 ns | 567 ns | +4.6% |
+
+`rng.random` on `float64`, whose loop is now the same function as `uniform`'s with the affine step compiled out, was timed in the same run: 5.58x at 1,048,576 elements, against 5.51x before.
+
+There are no x86-64 timings: the native machine could not be reached. The x86-64 loops were compiled, and the assembly holds no fused multiply-add.
+
+**The affine step costs nothing.** As native functions on 65,536 elements the `float64` fill runs at 0.78 ns per element with and without it, and the `float32` fill at 0.38 ns, half as much for half the words. That is what making the words alone takes (`pcg4` in [the prototype table](#prototype-comparison-and-native-benchmarks), 0.77 ns): the 128-bit multiplications of the four lanes are the whole cost.
+
+**Where the threshold could be.** With the thresholds set to 1, every draw is faster than NumPy's on the M1 Pro, down to a single element. At a load average of 33, in microseconds per call:
+
+| Elements | `uniform` | | `random`, `float32` | | `random`, `float64` | |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1.34 → 0.31 | 4.4x | 0.59 → 0.33 | 1.7x | 0.49 → 0.30 | 1.6x |
+| 16 | 1.38 → 0.32 | 4.4x | 0.60 → 0.33 | 1.8x | 0.53 → 0.31 | 1.7x |
+| 64 | 1.58 → 0.34 | 4.6x | 0.69 → 0.34 | 2.0x | 0.74 → 0.34 | 2.2x |
+| 255 | 2.48 → 0.52 | 4.8x | 1.12 → 0.42 | 2.7x | 1.61 → 0.52 | 3.1x |
+
+At one element the gain is NumPy's own call path, which for `uniform` makes two arrays of the bounds and calls `np.isfinite` before it draws. The threshold stays at 256 elements, the value of every other random hook (`UNIFORM_MIN_N`, and `RANDOM_MIN_N` for both element types): that is the smallest size the hooks have been timed at on both architectures, and lowering it for all of them needs timings on x86-64 first.
+
+### How it was checked
+
+- **Through NumPy.** `delivery check --only uniform` and `--only random` compare the result, the state after it, and the draws that follow it. `tests/test_random_hooks.py` adds draws of 10,000,000 elements, every length from 254 to 273, chains that mix all the hooked draws, and each form of argument that goes to NumPy, with its result or its error and the state it leaves; the `float32` and `uniform` calls are made both with and without a cached half word.
+- **As C functions.** The loops were compiled on their own and compared with NumPy's expressions, one element at a time, on 40,000 draws of 0 to 20,000 elements (61 million in all) from random states, with AddressSanitizer and UndefinedBehaviorSanitizer as well. Each draw was also made in two pieces, the second from the state jumped ahead to a random word, and gave the same bytes and the same final state as in one.
+- **The x86-64 path, by emulation only.** The machine used runs no x86-64 code, so the same comparison was made with the AVX2 intrinsics replaced by scalar functions that do what Intel's guide says of each. This checks the logic of the loops. That compiled AVX2 code gives NumPy's bits on x86-64 is for the Linux jobs of CI to show.
+
+### Considered and left out
+
+- **Converting with the fixed-point form of `ucvtf`** (`vcvtq_n_f64_u64(x, 53)`) in place of a conversion and a multiplication by 2^-53. Timed as a native function, it gives the same bits in the same 0.78 ns per element. The `float32` loop uses it since it is the shorter way to write it; the `float64` loop, which was there before, does not.
+- **Folding 2^-53 into the range**, `low + (range * 2^-53) * (u >> 11)`, to save a multiplication. The product with the range can be subnormal, where it rounds, and then the bits are not NumPy's; and as above, there is no time to save.
+- **Taking arrays of bounds.** NumPy broadcasts them against `size` through its iterator, one element at a time. That would need a loop of its own, and no program studied here has asked for it.
+
 ## References
 
 <a id="ref-1"></a>1. Melissa E. O'Neill (2014). *PCG: A Family of Simple Fast Space-Efficient Statistically Good Algorithms for Random Number Generation*. Harvey Mudd College Technical Report HMC-CS-2014-0905. <https://www.pcg-random.org/pdf/hmc-cs-2014-0905.pdf>.
