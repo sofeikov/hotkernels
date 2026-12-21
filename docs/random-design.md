@@ -134,13 +134,46 @@ Measured with `uv run delivery time --only standard_normal` and `uv run --group 
 
 \* Load average 6.01 (`delivery time`) / 5.51 (`delivery apps`). \*\* Load average 10.39.
 
-## Related work and follow-ups
+## Extensions: `random`, `normal`, and `standard_normal` (`float32`)
 
-The `standard_normal` hook covers `float64` with `PCG64` only. Natural follow-ups, left out of scope for this change, are:
+Issue #631 extends `hook_random.c` with three additional paths sharing the same 4-way jump-ahead PCG64 core, `verify_pcg64_layout()` self-check, `bit_generator.lock` acquisition, and GIL release:
 
-- `Generator.standard_normal(..., dtype=np.float32)` using PCG64's `next_uint32` path and the frozen float32 Ziggurat tables.
-- `Generator.normal(loc, scale, size)` when `loc` and `scale` are scalars.
-- `Generator.random(size, dtype=np.float64)` using the same 4-way jump-ahead PCG64 core (which measured 0.75–0.77 ns/element standalone, compared with 4.27 ns/element for NumPy on ARM64 and 1.24 ns/element on x86-64).
+1. **`Generator.random(size, dtype=float64, out=None)` (`random_f64`).** Generates 4 uniform `float64` values in `[0, 1)` per iteration. ARM64 NEON uses `vcvtq_f64_u64(u >> 11) * 2^-53`. x86-64 AVX2 maps the low 52 bits of `u >> 11` into `[0.5, 1.0)` via `0x3fe0000000000000` and subtracts `0.0` or `0.5` selected by bit 63 of `u` (which equals bit 52 of `u >> 11`); this is exact for all `2^53` inputs by Sterbenz's lemma. Does not touch `has_uint32` or `uinteger`.
+2. **`Generator.normal(loc=0.0, scale=1.0, size=None)` (`normal_f64`).** Fuses `loc + scale * z` in registers into the 4-way PCG64 + SIMD Ziggurat loop. Accepts Python `float`/`int` and `np.float64`/`np.float32`/`np.int64`/`np.int32` scalars that are finite with a non-negative `scale` sign bit (`signbit(scale)` declines `-0.0` as well as negative values, since NumPy raises `ValueError: scale < 0` on `-0.0`). On ARM64 it uses `fma(scale, z, loc)` (`vfmaq_f64`); on x86-64 it uses unfused `loc + scale * z` (no `fma` target attribute) to match NumPy's `_random_normal`. It always evaluates the affine step—even for `loc == 0.0, scale == 1.0`—so `0.0 + 1.0 * (-0.0)` produces `+0.0` as NumPy does.
+3. **`Generator.standard_normal(size, dtype=float32, out=None)` (`standard_normal_f32`).** Uses PCG64's `next_uint32` stream (low 32 bits of each `uint64` word first, then cached high 32 bits in `uinteger` with `has_uint32` toggled; `uinteger` is left intact when drained). Any pre-existing `has_uint32 == 1` entry is drained with one scalar draw before entering the 4-way PCG64 loop, which yields 8 `uint32` words (8 `float32` outputs) per iteration. On rejection at lane `k`, it restores `s`, `u32_cache`, and `has_uint32 = ((k & 1) == 0)`, runs the exact scalar slow path, and re-aligns. It embeds NumPy's frozen `float32` Ziggurat tables (little-endian raw bytes, 1,024 bytes each, in `ziggurat_tables.h`):
+   - `wi_float` SHA-256: `7e876b6f831f031c494d3f21c00f1845928d7ba8984b207e08b3fcba766a67fd`
+   - `ki_float` SHA-256: `b00c1701b8ee9b5e5bb285bef552e979942af25328141d131b0ad8183643fd39`
+   - `fi_float` SHA-256: `3ec75aef4fc5308b6f948d1fd8d0eef691a752eebbaa91914fc111948aea6ad8`
+   The `float32` slow path matches NumPy's `random_standard_normal_f`: bit 17 (`0x20000U << 14`) tail sign, `fmaf` (ARM64) or unfused `mul+add` (x86-64) wedge height, and `double`-precision `exp(-0.5 * xd * xd)` comparison.
+
+`verify_pcg64_layout()` now checks `next_uint64`, `next_double` (bit-for-bit), and two consecutive `next_uint32` calls (verifying `has_uint32` and `uinteger` persistence), caching `expected_next64`, `expected_next32`, and `expected_next_double`.
+
+### Native ARM64 `delivery time` results (Apple M1 Pro, Python 3.13.12, NumPy 2.5.5)
+
+| Call | Elements | NumPy | hotkernels | Faster by |
+|---|---:|---:|---:|---:|
+| `rng.standard_normal(n)` | 4,096 | 20.6 µs | 7.33 µs | **2.81x** |
+| `rng.standard_normal(n)` | 1,048,576 | 5.14 ms | 1.82 ms | **2.83x** |
+| `rng.standard_normal((n // 4, 4))` | 4,096 | 20.5 µs | 7.36 µs | **2.78x** |
+| `rng.standard_normal((n // 4, 4))` | 1,048,576 | 5.24 ms | 1.83 ms | **2.86x** |
+| `rng.standard_normal(n, dtype=float32)` | 4,096 | 16.1 µs | 6.93 µs | **2.33x** |
+| `rng.standard_normal(n, dtype=float32)` | 1,048,576 | 4.01 ms | 1.72 ms | **2.33x** |
+| `rng.standard_normal((n // 4, 4), dtype=float32)` | 4,096 | 16.7 µs | 6.91 µs | **2.41x** |
+| `rng.standard_normal((n // 4, 4), dtype=float32)` | 1,048,576 | 4.02 ms | 1.66 ms | **2.42x** |
+| `rng.normal(1.5, 2.5, size=n)` | 4,096 | 20.8 µs | 7.52 µs | **2.76x** |
+| `rng.normal(1.5, 2.5, size=n)` | 1,048,576 | 5.41 ms | 1.97 ms | **2.74x** |
+| `rng.normal(1.5, 2.5, size=(n // 4, 4))` | 4,096 | 21.8 µs | 7.87 µs | **2.77x** |
+| `rng.normal(1.5, 2.5, size=(n // 4, 4))` | 1,048,576 | 5.66 ms | 1.96 ms | **2.89x** |
+| `rng.random(n)` | 4,096 | 18.9 µs | 3.70 µs | **5.09x** |
+| `rng.random(n)` | 1,048,576 | 4.52 ms | 821 µs | **5.51x** |
+| `rng.random((n // 4, 4))` | 4,096 | 18.0 µs | 3.63 µs | **4.95x** |
+| `rng.random((n // 4, 4))` | 1,048,576 | 4.48 ms | 832 µs | **5.38x** |
+| `rng.standard_normal(n)` (declined) | 16 | 501 ns | 522 ns | +4.2% |
+| `rng.standard_normal(n, dtype=float32)` (declined) | 16 | 589 ns | 604 ns | +2.5% |
+| `rng.normal(1.5, 2.5, size=n)` (declined) | 16 | 667 ns | 691 ns | +3.6% |
+| `rng.random(n)` (declined) | 16 | 516 ns | 526 ns | +2.0% |
+
+Measured under load (load average 12.54 for `standard_normal`, 18.74 for `normal`, 29.88 for `random`). The dedicated x86-64 machine was unreachable over SSH during this run; x86-64 correctness, sanitizer, guard-page, and NumPy suite checks run on GitHub Actions CI.
 
 ## References
 

@@ -321,6 +321,14 @@ LIMITS: tuple[Limit, ...] = (
           mirrors=(Mirror(ROUTER_JS, "STANDARD_NORMAL_MIN_N"), Mirror(HOOKS_PY, "STANDARD_NORMAL_MIN_N"),
                    Mirror(CASES_PY, "STANDARD_NORMAL_MIN_N"), Mirror(TIMING_PY, "STANDARD_NORMAL_MIN_N")),
           quotes=(Quote(START_MD, "rng.standard_normal("),)),
+    Limit("NORMAL_MIN_N",
+          mirrors=(Mirror(ROUTER_JS, "NORMAL_MIN_N"), Mirror(HOOKS_PY, "NORMAL_MIN_N"),
+                   Mirror(CASES_PY, "NORMAL_MIN_N"), Mirror(TIMING_PY, "NORMAL_MIN_N")),
+          quotes=(Quote(START_MD, "rng.normal("),)),
+    Limit("RANDOM_MIN_N",
+          mirrors=(Mirror(ROUTER_JS, "RANDOM_MIN_N"), Mirror(HOOKS_PY, "RANDOM_MIN_N"),
+                   Mirror(CASES_PY, "RANDOM_MIN_N"), Mirror(TIMING_PY, "RANDOM_MIN_N")),
+          quotes=(Quote(START_MD, "rng.random("),)),
 )
 
 # What the check compares, copy by copy, as its report lists it.

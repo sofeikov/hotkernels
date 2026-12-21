@@ -85,7 +85,7 @@ const char *const hk_kernel_names[HK_KERNEL_COUNT] = {
     "argsort_default_f64", "argsort_default_i64", "argsort_default_u64",
     "argsort_default_f32", "argsort_default_i32", "argsort_default_u32",
     "argsort_datetime", "argsort_timedelta", "argsort_default_datetime", "argsort_default_timedelta",
-    "standard_normal_f64",
+    "standard_normal_f64", "standard_normal_f32", "normal_f64", "random_f64",
 };
 
 // Operation names, in the order of hk_operation.
@@ -99,7 +99,7 @@ const char *const hk_operation_names[HK_OPERATION_COUNT] = {
     "fft", "ifft", "rfft", "irfft",
     "fft2", "ifft2", "rfft2", "irfft2",
     "bn.nanmean", "bn.nanstd", "bn.nanmin", "bn.nanmax", "bn.nanmedian",
-    "standard_normal",
+    "standard_normal", "normal", "random",
 };
 
 // Every table of hooks, in the order hooks are listed to Python: deepest first.
