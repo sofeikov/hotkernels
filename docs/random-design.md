@@ -1,4 +1,4 @@
-# Vectorized `numpy.random.Generator.standard_normal` with PCG64
+# Vectorized `numpy.random.Generator` draws with PCG64
 
 This document records the feasibility spike and design for [issue 584](https://github.com/sofeikov/hotkernels/issues/584). In the second applications study ([applications-second-findings.md](applications-second-findings.md)), `rng.standard_normal` with PCG64 accounted for 22% (Apple M1 Pro) to 33.4% (Intel Core i5-14600KF) of `particle_filter`.
 
@@ -175,6 +175,54 @@ Issue #631 extends `hook_random.c` with three additional paths sharing the same 
 
 Measured under load (load average 12.54 for `standard_normal`, 18.74 for `normal`, 29.88 for `random`). The dedicated x86-64 machine was unreachable over SSH during this run; x86-64 correctness, sanitizer, guard-page, and NumPy suite checks run on GitHub Actions CI.
 
+## `uniform`, and `random` on `float32`
+
+Two more everyday draws, part of [issue 642](https://github.com/sofeikov/hotkernels/issues/642), run on the same four lanes: `Generator.uniform(low, high, size)` with scalar bounds (`uniform_f64`) and `Generator.random(size, dtype=float32, out=None)` (`random_f32`). Neither rejects anything, so both use a fixed number of words: one per double, one for each pair of floats.
+
+### What NumPy computes
+
+**`uniform`.** NumPy takes `low` and `high` as C doubles, subtracts them once, and draws `low + (high - low) * next_double` for each element [[5]](#ref-5) [[6]](#ref-6). The rounded difference is what matters, not `high`. Two checks come before the first word is drawn, both on the difference:
+
+| Difference | NumPy | Example |
+|---|---|---|
+| Not finite | `OverflowError: high - low range exceeds valid bounds` | A bound that is infinite or NaN, or `uniform(-1e308, 1e308)`, whose bounds are both finite |
+| Sign bit set | `ValueError: high - low < 0` | `high < low`, and `uniform(0.0, -0.0)`, since `-0.0 - 0.0` is `-0.0` |
+| Otherwise | Draws | `uniform(3.0, 3.0)`, all 3.0, with one word used for each element; `uniform(-0.0, 0.0)` and `uniform(-0.0, -0.0)`, all `+0.0` |
+
+The hook makes the same subtraction and hands both failing cases to NumPy, which raises its own error. Since a difference is only finite when both bounds are, that one test covers them.
+
+The macOS ARM64 wheel compiles the expression to a single `fmadd` (read from the disassembly of `random_uniform`, and confirmed by comparing 100,000 draws with `math.fma`: every one agrees, and the unfused expression does not). The x86-64 wheel is built for a baseline without FMA, so there it is a multiplication and an addition. This is `normal`'s `loc + scale * z` again, and both use the one helper, `hk_affine`.
+
+**`random` on `float32`.** Each element is `(next_uint32 >> 8) * 2^-24` [[5]](#ref-5). A 24-bit integer is exact as a `float32` and so is its product with a power of two, so nothing rounds and the architecture does not matter. What has to be right is PCG64's cache of half a word. `next_uint32` returns the low half of a new word, keeps the high half in `uinteger` and sets `has_uint32`; the next call returns the kept half and clears the flag but leaves `uinteger` as it was, and `bit_generator.state` shows it. For a draw of `n` elements this comes to:
+
+1. If a half is cached, element 0 is that half.
+2. Of the `m` elements left, `m // 2` words give two each, the low half first. `uinteger` ends as the high half of the last word, although it has been used.
+3. If `m` is odd, one more word gives the last element, and its high half stays cached with `has_uint32 = 1`.
+
+The high half of the last word needs no bookkeeping in the loop: PCG64's output is a function of the state after the step, so it is computed again from the final state.
+
+### Which arguments are taken
+
+`uniform` takes `low` and `high` as `normal` takes `loc` and `scale`: a Python `float` or `int`, or `np.float64`, `np.float32`, `np.int64` or `np.int32`, each converted as `float()` converts it. Everything else that NumPy accepts goes to NumPy: arrays and sequences, which it broadcasts, zero-dimensional arrays, `bool`, the other scalar types, and an integer too large for a double. The method has no `dtype` and no `out`. `size` is an `int` or a non-empty tuple of them, as for `normal`; `uniform(a, b)` without one returns a Python float and stays with NumPy.
+
+`random` on `float32` takes what `standard_normal` takes on `float32`: the same spellings of `dtype`, and `out` in C or Fortran order.
+
+### Fills that can start anywhere
+
+Because the number of words per element is fixed, element `i` of a draw is always word `i` of the stream (word `i // 2` for `float32`, once a cached half is used up). The loops are written as functions of a starting state and nothing else:
+
+```c
+hk_u128 random_words_f64(hk_u128 s, hk_u128 inc, double *out, size_t n);
+hk_u128 uniform_words_f64(hk_u128 s, hk_u128 inc, double *out, size_t n, double low, double range);
+hk_u128 random_words_f32(hk_u128 s, hk_u128 inc, float *out, size_t words);
+```
+
+Each fills from the words after `s` and returns the last state it reached, without reading or writing the generator. A draw can then be cut at any word: the piece that starts at word `k` is the same function called with the state jumped `k` steps ahead, $s_k = A_k s_0 + C_k$, which takes at most 128 squarings. The generator's own fields, `state`, `has_uint32` and `uinteger`, are written once, by the function around the loop, and depend only on the count. The normal draws cannot be cut this way: how many words an element uses depends on the words.
+
+### One path for every method
+
+Each method had a copy of the same thirty lines: check the generator, make the output, take the lock, release the interpreter lock, fill, and undo it all in the right order on failure. `serve_draw` now does this once for a fill passed as a function pointer, `bind_method` checks the receiver and binds the arguments, and `standard_normal` and `random`, which have the same signature, share `try_typed_draw`. What a method has of its own is its scalars and its fill.
+
 ## References
 
 <a id="ref-1"></a>1. Melissa E. O'Neill (2014). *PCG: A Family of Simple Fast Space-Efficient Statistically Good Algorithms for Random Number Generation*. Harvey Mudd College Technical Report HMC-CS-2014-0905. <https://www.pcg-random.org/pdf/hmc-cs-2014-0905.pdf>.
@@ -188,3 +236,9 @@ Documents the double-precision 256-layer Ziggurat formulation and table construc
 
 <a id="ref-4"></a>4. NumPy Enhancement Proposal 19 (2018). *Random Number Generator Policy*. <https://numpy.org/neps/nep-0019-rng-policy.html>.
 Establishes NumPy's stream-compatibility guarantee for `Generator` and `PCG64`.
+
+<a id="ref-5"></a>5. NumPy developers (2026). `numpy/random/src/distributions/distributions.c`, NumPy 2.5.5. <https://github.com/numpy/numpy/blob/v2.5.5/numpy/random/src/distributions/distributions.c>.
+The C expressions of `random_uniform` and `next_float`, which the fills reproduce bit for bit.
+
+<a id="ref-6"></a>6. NumPy developers (2026). `numpy/random/_generator.pyx`, NumPy 2.5.5. <https://github.com/numpy/numpy/blob/v2.5.5/numpy/random/_generator.pyx>.
+`Generator.uniform`: how the range is computed and which bounds raise, with the checks themselves in `_common.pyx` beside it.
