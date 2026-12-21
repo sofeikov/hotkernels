@@ -8,6 +8,8 @@
  */
 #include "_bitmask.h"
 
+#include <fenv.h>
+#include <math.h>
 #include <string.h>
 
 #if defined(__aarch64__)
@@ -246,7 +248,7 @@ bm_unpack(const uint64_t *src, uint8_t *dst, size_t n)
 
 /* ---- Scalar comparison helpers ---- */
 
-#define DEFINE_SCALAR_CMP(NAME, T)                                     \
+#define DEFINE_SCALAR_CMP_INT(NAME, T)                                 \
     static inline int                                                  \
     cmp_##NAME(T a, T b, int op)                                       \
     {                                                                  \
@@ -260,10 +262,24 @@ bm_unpack(const uint64_t *src, uint8_t *dst, size_t n)
         }                                                              \
     }
 
-DEFINE_SCALAR_CMP(f64, double)
-DEFINE_SCALAR_CMP(f32, float)
-DEFINE_SCALAR_CMP(i64, int64_t)
-DEFINE_SCALAR_CMP(i32, int32_t)
+#define DEFINE_SCALAR_CMP_FP(NAME, T)                                  \
+    static inline int                                                  \
+    cmp_##NAME(T a, T b, int op)                                       \
+    {                                                                  \
+        switch (op) {                                                  \
+        case BM_CMP_GT: return isgreater(a, b);                        \
+        case BM_CMP_GE: return isgreaterequal(a, b);                   \
+        case BM_CMP_LT: return isless(a, b);                           \
+        case BM_CMP_LE: return islessequal(a, b);                      \
+        case BM_CMP_EQ: return a == b;                                 \
+        default:        return a != b;                                 \
+        }                                                              \
+    }
+
+DEFINE_SCALAR_CMP_FP(f64, double)
+DEFINE_SCALAR_CMP_FP(f32, float)
+DEFINE_SCALAR_CMP_INT(i64, int64_t)
+DEFINE_SCALAR_CMP_INT(i32, int32_t)
 
 static inline uint64_t
 combine_word(uint64_t a, uint64_t b, int combine)
@@ -1157,6 +1173,7 @@ bm_cmp_scalar_f64(const double *src, uint64_t *dst, size_t n, int op, double sca
 #endif
     size_t full = n >> 6;
 #if defined(__aarch64__)
+    int had_invalid = fetestexcept(FE_INVALID);
     float64x2_t vc = vdupq_n_f64(scalar);
     switch (op) {
     case BM_CMP_GT: neon_cmp_scalar_f64_gt(src, dst, full, vc); break;
@@ -1165,6 +1182,9 @@ bm_cmp_scalar_f64(const double *src, uint64_t *dst, size_t n, int op, double sca
     case BM_CMP_LE: neon_cmp_scalar_f64_le(src, dst, full, vc); break;
     case BM_CMP_EQ: neon_cmp_scalar_f64_eq(src, dst, full, vc); break;
     default:        neon_cmp_scalar_f64_ne(src, dst, full, vc); break;
+    }
+    if (!had_invalid) {
+        feclearexcept(FE_INVALID);
     }
 #else
     for (size_t i = 0; i < full; i++) {
@@ -1201,6 +1221,7 @@ bm_cmp_scalar_f32(const float *src, uint64_t *dst, size_t n, int op, float scala
 #endif
     size_t full = n >> 6;
 #if defined(__aarch64__)
+    int had_invalid = fetestexcept(FE_INVALID);
     float32x4_t vc = vdupq_n_f32(scalar);
     switch (op) {
     case BM_CMP_GT: neon_cmp_scalar_f32_gt(src, dst, full, vc); break;
@@ -1209,6 +1230,9 @@ bm_cmp_scalar_f32(const float *src, uint64_t *dst, size_t n, int op, float scala
     case BM_CMP_LE: neon_cmp_scalar_f32_le(src, dst, full, vc); break;
     case BM_CMP_EQ: neon_cmp_scalar_f32_eq(src, dst, full, vc); break;
     default:        neon_cmp_scalar_f32_ne(src, dst, full, vc); break;
+    }
+    if (!had_invalid) {
+        feclearexcept(FE_INVALID);
     }
 #else
     for (size_t i = 0; i < full; i++) {
@@ -1333,6 +1357,7 @@ bm_cmp_array_f64(const double *a, const double *b, uint64_t *dst, size_t n, int 
 #endif
     size_t full = n >> 6;
 #if defined(__aarch64__)
+    int had_invalid = fetestexcept(FE_INVALID);
     switch (op) {
     case BM_CMP_GT: neon_cmp_array_f64_gt(a, b, dst, full); break;
     case BM_CMP_GE: neon_cmp_array_f64_ge(a, b, dst, full); break;
@@ -1340,6 +1365,9 @@ bm_cmp_array_f64(const double *a, const double *b, uint64_t *dst, size_t n, int 
     case BM_CMP_LE: neon_cmp_array_f64_le(a, b, dst, full); break;
     case BM_CMP_EQ: neon_cmp_array_f64_eq(a, b, dst, full); break;
     default:        neon_cmp_array_f64_ne(a, b, dst, full); break;
+    }
+    if (!had_invalid) {
+        feclearexcept(FE_INVALID);
     }
 #else
     for (size_t i = 0; i < full; i++) {
@@ -1378,6 +1406,7 @@ bm_cmp_array_f32(const float *a, const float *b, uint64_t *dst, size_t n, int op
 #endif
     size_t full = n >> 6;
 #if defined(__aarch64__)
+    int had_invalid = fetestexcept(FE_INVALID);
     switch (op) {
     case BM_CMP_GT: neon_cmp_array_f32_gt(a, b, dst, full); break;
     case BM_CMP_GE: neon_cmp_array_f32_ge(a, b, dst, full); break;
@@ -1385,6 +1414,9 @@ bm_cmp_array_f32(const float *a, const float *b, uint64_t *dst, size_t n, int op
     case BM_CMP_LE: neon_cmp_array_f32_le(a, b, dst, full); break;
     case BM_CMP_EQ: neon_cmp_array_f32_eq(a, b, dst, full); break;
     default:        neon_cmp_array_f32_ne(a, b, dst, full); break;
+    }
+    if (!had_invalid) {
+        feclearexcept(FE_INVALID);
     }
 #else
     for (size_t i = 0; i < full; i++) {
@@ -1513,6 +1545,7 @@ bm_cmp_range_f64(const double *src, uint64_t *dst, size_t n, int op1, double c1,
 #endif
     size_t full = n >> 6;
 #if defined(__aarch64__)
+    int had_invalid = fetestexcept(FE_INVALID);
     uint64_t u1 = 0, u2 = 0;
     memcpy(&u1, &c1, sizeof(u1));
     memcpy(&u2, &c2, sizeof(u2));
@@ -1564,6 +1597,9 @@ bm_cmp_range_f64(const double *src, uint64_t *dst, size_t n, int op1, double c1,
             dst[i] = neon_pack_64_u8_masks(c[0], c[1], c[2], c[3]);
         }
     }
+    if (!had_invalid) {
+        feclearexcept(FE_INVALID);
+    }
 #else
     for (size_t i = 0; i < full; i++) {
         const double *p = src + (i << 6);
@@ -1603,6 +1639,7 @@ bm_cmp_range_f32(const float *src, uint64_t *dst, size_t n, int op1, float c1, i
 #endif
     size_t full = n >> 6;
 #if defined(__aarch64__)
+    int had_invalid = fetestexcept(FE_INVALID);
     float32x4_t vc1 = vdupq_n_f32(c1);
     float32x4_t vc2 = vdupq_n_f32(c2);
     for (size_t i = 0; i < full; i++) {
@@ -1622,6 +1659,9 @@ bm_cmp_range_f32(const float *src, uint64_t *dst, size_t n, int op1, float c1, i
             c[g] = neon_narrow_16x32(r[0], r[1], r[2], r[3]);
         }
         dst[i] = neon_pack_64_u8_masks(c[0], c[1], c[2], c[3]);
+    }
+    if (!had_invalid) {
+        feclearexcept(FE_INVALID);
     }
 #else
     for (size_t i = 0; i < full; i++) {
@@ -2182,7 +2222,11 @@ bm_nonzero(const uint64_t *src, int64_t *dst, size_t n, size_t capacity)
                 continue;                                                                   \
             }                                                                               \
             if (bits == ~0ULL) {                                                            \
-                memcpy(out + pos, src + base, 64 * sizeof(T));                              \
+                if (out != src) {                                                           \
+                    memcpy(out + pos, src + base, 64 * sizeof(T));                          \
+                } else if (pos != base) {                                                   \
+                    memmove(out + pos, src + base, 64 * sizeof(T));                         \
+                }                                                                           \
                 pos += 64;                                                                  \
                 continue;                                                                   \
             }                                                                               \
@@ -2242,7 +2286,7 @@ bm_compress(const void *data, const uint64_t *mask, void *dst, size_t n, size_t 
             size_t base = i << 6;
             while (bits != 0) {
                 int tz = __builtin_ctzll(bits);
-                memcpy(out + pos * itemsize, src + (base + (size_t)tz) * itemsize, itemsize);
+                memmove(out + pos * itemsize, src + (base + (size_t)tz) * itemsize, itemsize);
                 pos++;
                 bits &= bits - 1ULL;
             }
@@ -2299,8 +2343,10 @@ bm_compress(const void *data, const uint64_t *mask, void *dst, size_t n, size_t 
         }                                                                                                     \
     }
 
+DEFINE_WHERE(1, uint8_t)
 DEFINE_WHERE(4, uint32_t)
 DEFINE_WHERE(8, uint64_t)
+DEFINE_WHERE(16, bm_u128)
 
 void
 bm_where(const uint64_t *mask, const void *a, int a_is_scalar, const void *b, int b_is_scalar,
@@ -2309,10 +2355,12 @@ bm_where(const uint64_t *mask, const void *a, int a_is_scalar, const void *b, in
     if (n == 0) {
         return;
     }
-    if (itemsize == 4) {
-        bm_where_4(mask, a, a_is_scalar, b, b_is_scalar, dst, n);
-    } else if (itemsize == 8) {
-        bm_where_8(mask, a, a_is_scalar, b, b_is_scalar, dst, n);
+    switch (itemsize) {
+    case 1:  bm_where_1(mask, a, a_is_scalar, b, b_is_scalar, dst, n); break;
+    case 4:  bm_where_4(mask, a, a_is_scalar, b, b_is_scalar, dst, n); break;
+    case 8:  bm_where_8(mask, a, a_is_scalar, b, b_is_scalar, dst, n); break;
+    case 16: bm_where_16(mask, a, a_is_scalar, b, b_is_scalar, dst, n); break;
+    default: break;
     }
 }
 
@@ -2364,8 +2412,10 @@ bm_where(const uint64_t *mask, const void *a, int a_is_scalar, const void *b, in
         }                                                                                                     \
     }
 
+DEFINE_MASKFILL(1, uint8_t)
 DEFINE_MASKFILL(4, uint32_t)
 DEFINE_MASKFILL(8, uint64_t)
+DEFINE_MASKFILL(16, bm_u128)
 
 void
 bm_maskfill(void *target, const uint64_t *mask, const void *val, int val_mode, size_t n, size_t itemsize)
@@ -2373,9 +2423,11 @@ bm_maskfill(void *target, const uint64_t *mask, const void *val, int val_mode, s
     if (n == 0) {
         return;
     }
-    if (itemsize == 4) {
-        bm_maskfill_4(target, mask, val, val_mode, n);
-    } else if (itemsize == 8) {
-        bm_maskfill_8(target, mask, val, val_mode, n);
+    switch (itemsize) {
+    case 1:  bm_maskfill_1(target, mask, val, val_mode, n); break;
+    case 4:  bm_maskfill_4(target, mask, val, val_mode, n); break;
+    case 8:  bm_maskfill_8(target, mask, val, val_mode, n); break;
+    case 16: bm_maskfill_16(target, mask, val, val_mode, n); break;
+    default: break;
     }
 }

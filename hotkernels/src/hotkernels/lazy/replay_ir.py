@@ -559,6 +559,8 @@ class _BufInfo:
     origin_obj: Any = None
     # Dynamic byte-offset terms for a dynamic BUF_VIEW: (dyn_idx, byte_coeff) pairs.
     dyn_terms: tuple[tuple[int, int], ...] = ()
+    # Dynamic active length slot for 1D contiguous dynamic buffers, or -1 for static buffers.
+    len_dyn_idx: int = -1
 
 
 @dataclass
@@ -660,6 +662,8 @@ class _LoopFrame:
     count_dyn_idx: int = -1
     # Detected cyclic buffer rotation: local name -> (canonical_slot, next_slot).
     rotations: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Carried dynamic length slots for peeled dynamic-length array loops: canonical_len -> next_len.
+    carried_dyn_lens: dict[int, int] = field(default_factory=dict)
     # Loop-local rebound array locals overwritten each iteration: local name -> body buf_id.
     loop_local_rebound: dict[str, int] = field(default_factory=dict)
 
@@ -739,6 +743,62 @@ OP_SPECS: dict[int, OpSpec] = (
             "OP_FUSED_PROGRAM", reads_in_bufs=True, writes_out_buf=True,
         ),
         _replay.OP_ROTATE: OpSpec("OP_ROTATE", no_buf_write=True),
+        _replay.OP_DYN_TO_SCALAR: OpSpec(
+            "OP_DYN_TO_SCALAR", scalar_out=True, no_buf_write=True, dep_known=False,
+        ),
+        _replay.OP_COPY_DYN: OpSpec("OP_COPY_DYN", no_buf_write=True, dep_known=False),
+        _replay.OP_LOOP_BREAK_IF_ZERO: OpSpec(
+            "OP_LOOP_BREAK_IF_ZERO", no_buf_write=True, dep_known=False,
+        ),
+        _replay.OP_MGRID_2D: OpSpec("OP_MGRID_2D", writes_out_buf=True, dep_known=False),
+        _replay.OP_SCATTER_2D: OpSpec(
+            "OP_SCATTER_2D", reads_in_bufs=True, writes_out_buf=True, rmw_out_buf=True,
+            partial_write=True, dep_known=False,
+        ),
+        _replay.OP_BM_PACK: OpSpec(
+            "OP_BM_PACK", reads_in_bufs=True, writes_out_buf=True, dep_known=False,
+        ),
+        _replay.OP_BM_UNPACK: OpSpec(
+            "OP_BM_UNPACK", reads_in_bufs=True, writes_out_buf=True, dep_known=False,
+        ),
+        _replay.OP_BM_CMP_SCALAR: OpSpec(
+            "OP_BM_CMP_SCALAR", reads_in_bufs=True, writes_out_buf=True, dep_known=False,
+        ),
+        _replay.OP_BM_CMP_ARRAY: OpSpec(
+            "OP_BM_CMP_ARRAY", reads_in_bufs=True, writes_out_buf=True, dep_known=False,
+        ),
+        _replay.OP_BM_CMP_RANGE: OpSpec(
+            "OP_BM_CMP_RANGE", reads_in_bufs=True, writes_out_buf=True, dep_known=False,
+        ),
+        _replay.OP_BM_UNARY_PRED: OpSpec(
+            "OP_BM_UNARY_PRED", reads_in_bufs=True, writes_out_buf=True, dep_known=False,
+        ),
+        _replay.OP_BM_BINOP: OpSpec(
+            "OP_BM_BINOP", reads_in_bufs=True, writes_out_buf=True, dep_known=False,
+        ),
+        _replay.OP_BM_NOT: OpSpec(
+            "OP_BM_NOT", reads_in_bufs=True, writes_out_buf=True, dep_known=False,
+        ),
+        _replay.OP_BM_REDUCE: OpSpec(
+            "OP_BM_REDUCE", reads_in_bufs=True, scalar_out=True, no_buf_write=True, dep_known=False,
+        ),
+        _replay.OP_BM_NONZERO: OpSpec(
+            "OP_BM_NONZERO", reads_in_bufs=True, writes_out_buf=True, dep_known=False,
+        ),
+        _replay.OP_BM_COMPRESS: OpSpec(
+            "OP_BM_COMPRESS", reads_in_bufs=True, writes_out_buf=True, dep_known=False,
+        ),
+        _replay.OP_BM_WHERE: OpSpec(
+            "OP_BM_WHERE", reads_in_bufs=True, writes_out_buf=True, dep_known=False,
+        ),
+        _replay.OP_BM_MASKFILL: OpSpec(
+            "OP_BM_MASKFILL", reads_in_bufs=True, writes_out_buf=True, rmw_out_buf=True,
+            partial_write=True, dep_known=False,
+        ),
+        _replay.OP_BM_SCATTER_2D: OpSpec(
+            "OP_BM_SCATTER_2D", reads_in_bufs=True, writes_out_buf=True, rmw_out_buf=True,
+            partial_write=True, dep_known=False,
+        ),
     }
     if _replay is not None
     else {}
@@ -859,6 +919,8 @@ def _finalize_loop_ops(ops: list[dict[str, Any]]) -> None:
         elif role == "end":
             op["k"] = pairs[op["loop_id"]]["begin"]
             op.setdefault("count_dyn_idx", -1)
+        elif op.get("opcode") == _replay.OP_LOOP_BREAK_IF_ZERO and "loop_id" in op:
+            op["k"] = pairs[op["loop_id"]]["end"]
         for key in [k for k in op if isinstance(k, str) and k.startswith("_")]:
             op.pop(key, None)
 

@@ -1,9 +1,12 @@
 """Dual-execution tape tracer and counted-loop induction proxies for PEP 523 replay."""
 from __future__ import annotations
 
+import dis
 import logging
 import operator
 import sys
+import types
+import weakref
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -355,6 +358,8 @@ class _Tracer:
     count_int_candidates: list[_CountInt] = field(default_factory=list)
     # `(buf_id, count_dyn_idx)` pairs for loop-local rebound buffers live after a dynamic loop.
     rebound_after_dyn_loop: list[tuple[int, int]] = field(default_factory=list)
+    # Monotonic counter bumped on every in-place mutation so mask-slice shortcuts stay valid.
+    mutation_epoch: int = 0
 
     def current_mode(self) -> str:
         """Return the execution mode of the innermost active loop, or `record`."""
@@ -439,14 +444,79 @@ class _Tracer:
         local_before = frame.locals_before or {}
         mapping: dict[int, int] = {}
         from .replay_array import TracedArray, _TracedScalar
+        body_read_roots: set[int] = set()
+        for op in self.ops[frame.op_start:]:
+            reads, _ = _op_reads_writes(op)
+            for bid in reads:
+                if 0 <= bid < len(self.bufs):
+                    body_read_roots.add(_root_of(self.bufs, bid))
+        arr_rot_candidates: list[tuple[str, TracedArray, TracedArray]] = []
         for name, a in after1.items():
+            if name.startswith("."):
+                continue
             b = local_before.get(name)
             if isinstance(b, _TracedScalar) and isinstance(a, _TracedScalar):
                 if b._scalar_id != a._scalar_id:
                     mapping[b._scalar_id] = a._scalar_id
                     frame.carried_scalars[name] = a._scalar_id
             elif isinstance(b, TracedArray) and isinstance(a, TracedArray) and b._buf_id != a._buf_id:
-                raise _LoopCaptureFailed("carried array rebinding unsupported")
+                if (not a._view and not a._transposed
+                        and a._buf_id >= frame.buf_start
+                        and self.bufs[a._buf_id].kind == _replay.BUF_SCRATCH
+                        and 0 <= b._buf_id < len(self.bufs)
+                        and _root_of(self.bufs, b._buf_id) not in body_read_roots):
+                    continue
+                arr_rot_candidates.append((name, b, a))
+        if arr_rot_candidates:
+            rot_names = {name for name, _, _ in arr_rot_candidates}
+            canon_ids: list[int] = []
+            next_ids: list[int] = []
+            canon_lens: list[int] = []
+            next_lens: list[int] = []
+            for _name, b, a in arr_rot_candidates:
+                if (b._view or b._transposed or a._view or a._transposed
+                        or b._buf_id >= frame.buf_start or a._buf_id < frame.buf_start):
+                    raise _LoopCaptureFailed("carried array rebinding unsupported")
+                bi = self.bufs[b._buf_id]
+                ai = self.bufs[a._buf_id]
+                if (bi.kind != _replay.BUF_SCRATCH or ai.kind != _replay.BUF_SCRATCH
+                        or not bi.contiguous or not ai.contiguous
+                        or bi.typenum != ai.typenum or bi.shape != ai.shape
+                        or bi.strides != ai.strides):
+                    raise _LoopCaptureFailed("carried array layout mismatch")
+                if bi.len_dyn_idx < 0 or ai.len_dyn_idx < 0:
+                    raise _LoopCaptureFailed("peeled carried array must be dynamic-length")
+                canon_ids.append(b._buf_id)
+                next_ids.append(a._buf_id)
+                canon_lens.append(bi.len_dyn_idx)
+                next_lens.append(ai.len_dyn_idx)
+            len_pairs: dict[int, int] = {}
+            for bl, al in zip(canon_lens, next_lens):
+                prev_al = len_pairs.get(bl)
+                if prev_al is not None and prev_al != al:
+                    raise _LoopCaptureFailed("inconsistent carried dynamic length mapping")
+                len_pairs[bl] = al
+            if (len(set(canon_ids)) != len(canon_ids) or len(set(next_ids)) != len(next_ids)
+                    or set(canon_ids) & set(next_ids)
+                    or set(len_pairs.keys()) & set(len_pairs.values())):
+                raise _LoopCaptureFailed("aliasing carried dynamic arrays unsupported")
+            canon_root_set = set(canon_ids)
+            for other_name, other_val in local_before.items():
+                if other_name in rot_names or other_name.startswith("."):
+                    continue
+                if isinstance(other_val, TracedArray) and 0 <= other_val._buf_id < len(self.bufs):
+                    if _root_of(self.bufs, other_val._buf_id) in canon_root_set:
+                        raise _LoopCaptureFailed("aliased local references carried array")
+            for bl, al in len_pairs.items():
+                frame.carried_dyn_lens[bl] = al
+            for (name, b, a), bl, _al in zip(arr_rot_candidates, canon_lens, next_lens):
+                frame.rotations[name] = (b._buf_id, a._buf_id)
+                if frame.frame_obj is not None:
+                    _set_frame_local(
+                        frame.frame_obj,
+                        name,
+                        TracedArray(a._val, self, b._buf_id, len_dyn_idx=bl),
+                    )
         _rewrite_scalar_ids(self.ops[frame.prologue_start:], mapping)
         frame.peel_scalar_map = dict(mapping)
         frame.start += 1
@@ -490,6 +560,10 @@ class _Tracer:
                 cur = loc.get(name)
                 if not isinstance(cur, TracedArray) or cur._buf_id != next_id:
                     raise _LoopCaptureFailed("buffer rotation mismatch in validated iteration")
+                if frame.carried_dyn_lens:
+                    expected_len = self.bufs[next_id].len_dyn_idx
+                    if cur._len_dyn_idx != expected_len:
+                        raise _LoopCaptureFailed("dynamic length rotation mismatch in validated iteration")
 
     def reset_validation_step(self, frame: _LoopFrame) -> None:
         """Reset validation cursors for another iteration of a nested loop.
@@ -507,7 +581,11 @@ class _Tracer:
                 cur = loc.get(name)
                 if not isinstance(cur, TracedArray) or cur._buf_id != next_id:
                     raise _LoopCaptureFailed("buffer rotation mismatch in validated iteration")
-                _set_frame_local(frame.frame_obj, name, TracedArray(cur._val, self, canon_id))
+                clen = self.bufs[canon_id].len_dyn_idx
+                _set_frame_local(
+                    frame.frame_obj, name,
+                    TracedArray(cur._val, self, canon_id, len_dyn_idx=clen),
+                )
         frame.validation.reset()
 
     def begin_nested_validation(self, start: int, count: int, count_dyn_idx: int = -1) -> _LoopFrame:
@@ -644,7 +722,11 @@ class _Tracer:
             for name, (canon_id, _next_id) in frame.rotations.items():
                 if name in loc:
                     concrete = _unwrap_plain(loc[name])
-                    _set_frame_local(frame.frame_obj, name, TracedArray(concrete, self, canon_id))
+                    clen = self.bufs[canon_id].len_dyn_idx
+                    _set_frame_local(
+                        frame.frame_obj, name,
+                        TracedArray(concrete, self, canon_id, len_dyn_idx=clen),
+                    )
         if frame.loop_local_rebound and frame.frame_obj is not None:
             from .replay_array import TracedArray
             loc = frame.frame_obj.f_locals
@@ -664,13 +746,27 @@ class _Tracer:
             prologue_op["_peeled_count"] = int(frame.count + 1)
             prologue_op["_peeled_scalar_map"] = dict(frame.peel_scalar_map)
             prologue_op["_peeled_carried"] = dict(frame.carried_scalars)
+        if frame.carried_dyn_lens:
+            for canon_len, next_len in frame.carried_dyn_lens.items():
+                self.ops.append({
+                    "opcode": _replay.OP_COPY_DYN,
+                    "out": int(canon_len),
+                    "dyn_idx": int(next_len),
+                })
         if frame.rotations:
-            canon_ids = tuple(c for c, _n in frame.rotations.values())
-            next_ids = tuple(n for _c, n in frame.rotations.values())
+            canon_list = [c for c, _n in frame.rotations.values()]
+            next_list = [n for _c, n in frame.rotations.values()]
+            if set(canon_list) == set(next_list):
+                from_ids = tuple(next_list)
+                to_ids = tuple(canon_list)
+            else:
+                # 2-cycle ping-pong swap pairs so OP_ROTATE remains a valid permutation.
+                from_ids = tuple(next_list) + tuple(canon_list)
+                to_ids = tuple(canon_list) + tuple(next_list)
             self.ops.append({
                 "opcode": _replay.OP_ROTATE,
-                "from_bufs": next_ids,
-                "to_bufs": canon_ids,
+                "from_bufs": from_ids,
+                "to_bufs": to_ids,
             })
         begin = {
             "opcode": _replay.OP_LOOP_BEGIN,
@@ -736,6 +832,51 @@ class _Tracer:
         ))
         if kind == _replay.BUF_INPUT:
             self.input_buf_ids.add(bid)
+        return bid
+
+    def new_dynamic_buf(self, typenum: int, capacity: int, len_dyn_idx: int,
+                        kind: int | None = None) -> int:
+        """Allocate a 1D C-contiguous buffer slot with a runtime active length `len_dyn_idx`.
+
+        Args:
+            typenum: NumPy type number (`_replay.NPY_*`).
+            capacity: Static maximum element count.
+            len_dyn_idx: Dynamic integer slot holding the active element count.
+            kind: Buffer role (defaults to `BUF_SCRATCH`).
+
+        Returns:
+            Buffer slot ID in `self.bufs`.
+        """
+        from .replay_ir import _typenum_to_dtype
+
+        if kind is None:
+            kind = _replay.BUF_SCRATCH
+
+        if capacity > MAX_TAPE_BASE_ELEMS:
+            raise _TraceAbort(f"dynamic buffer capacity {capacity} out of replay limits")
+        itemsize = int(_typenum_to_dtype(typenum).itemsize)
+        shape = (int(capacity),)
+        strides = (itemsize,)
+        val = self._validate_state()
+        if val is not None:
+            if val.buf_cursor >= len(val.template.buf_ids):
+                raise _LoopCaptureFailed("extra dynamic buffer allocation in loop iteration")
+            bid = val.template.buf_ids[val.buf_cursor]
+            info = self.bufs[bid]
+            if (info.kind != kind or info.typenum != typenum or info.shape != shape
+                    or info.strides != strides or info.len_dyn_idx != int(len_dyn_idx)):
+                raise _LoopCaptureFailed("dynamic buffer spec changed between loop iterations")
+            val.buf_cursor += 1
+            return bid
+        bid = len(self.bufs)
+        self.bufs.append(_BufInfo(
+            kind=kind,
+            typenum=int(typenum),
+            shape=shape,
+            strides=strides,
+            contiguous=True,
+            len_dyn_idx=int(len_dyn_idx),
+        ))
         return bid
 
     def new_input(self, arr: np.ndarray, origin_obj: Any = None) -> tuple[int, np.ndarray]:
@@ -947,6 +1088,162 @@ class _Tracer:
                         raise _TraceAbort("in-place mutation of aliased inputs unsupported")
             info.mutated = True
         self.bufs[buf_id].mutated = True
+        self.mutation_epoch += 1
+
+
+# Cache of `(code, lasti) -> bool` for verified `if not len(x): break` guards.
+_BREAK_IF_ZERO_CACHE: weakref.WeakKeyDictionary[types.CodeType, dict[int, bool]] = weakref.WeakKeyDictionary()
+
+
+def _is_break_if_zero_site(code: types.CodeType, lasti: int) -> bool:
+    """Return True when the caller bytecode at `lasti` is `if not len(x): break` on the enclosing loop.
+
+    Checks that the false branch of the conditional jump immediately following
+    the `len(x)` call targets the enclosing `FOR_ITER`'s exit (`END_FOR` or the
+    instruction immediately after `END_FOR`, skipping only `POP_TOP` cleanup).
+
+    Args:
+        code: Caller Python code object.
+        lasti: Byte offset of the `CALL` instruction invoking `len(x)`.
+
+    Returns:
+        True when the branch is proven to be an early `break` of the innermost `for` loop.
+    """
+    per_code = _BREAK_IF_ZERO_CACHE.get(code)
+    if per_code is not None and lasti in per_code:
+        return per_code[lasti]
+    instrs = list(dis.get_instructions(code))
+    pos_by_off = {ins.offset: idx for idx, ins in enumerate(instrs)}
+    call_idx = pos_by_off.get(lasti)
+    ok = False
+    if call_idx is not None:
+        # Locate the innermost FOR_ITER whose jump target encloses `lasti`.
+        enclosing_for: tuple[int, int] | None = None
+        for fi in range(call_idx - 1, -1, -1):
+            ins = instrs[fi]
+            if ins.opname == "FOR_ITER" and isinstance(ins.argval, int) and ins.argval > lasti:
+                enclosing_for = (ins.offset, ins.argval)
+                break
+        if enclosing_for is not None:
+            _for_start, for_end_off = enclosing_for
+            end_for_idx = pos_by_off.get(for_end_off)
+            if end_for_idx is not None:
+                # Allowed break landing offsets: END_FOR, after END_FOR, or after END_FOR + POP_TOP/POP_ITER.
+                allowed_targets = {for_end_off}
+                cur_idx = end_for_idx
+                while cur_idx < len(instrs) and instrs[cur_idx].opname in ("END_FOR", "POP_TOP", "POP_ITER"):
+                    allowed_targets.add(instrs[cur_idx].offset)
+                    cur_idx += 1
+                if cur_idx < len(instrs):
+                    allowed_targets.add(instrs[cur_idx].offset)
+                # Python 3.12 invokes `__bool__` inside POP_JUMP_IF_*, while 3.13/3.14 invoke it inside TO_BOOL.
+                if instrs[call_idx].opname in ("POP_JUMP_IF_TRUE", "POP_JUMP_IF_FALSE", "TO_BOOL", "UNARY_NOT"):
+                    j_idx = call_idx
+                else:
+                    j_idx = call_idx + 1
+                while j_idx < len(instrs) and instrs[j_idx].opname in ("TO_BOOL", "UNARY_NOT"):
+                    j_idx += 1
+                if j_idx < len(instrs):
+                    jump = instrs[j_idx]
+                    if jump.opname in ("POP_JUMP_IF_TRUE", "POP_JUMP_IF_FALSE"):
+                        def _return_sig(start: int) -> tuple[tuple[str, Any], ...]:
+                            """Return a normalized signature if `start` immediately returns a local/const."""
+                            sig: list[tuple[str, Any]] = []
+                            idx = start
+                            while idx < len(instrs) and len(sig) < 8:
+                                ins = instrs[idx]
+                                if ins.opname in ("END_FOR", "POP_TOP", "POP_ITER", "NOT_TAKEN", "CACHE"):
+                                    idx += 1
+                                    continue
+                                if ins.opname == "RETURN_CONST":
+                                    sig.append(("RETURN_CONST", ins.argval))
+                                    return tuple(sig)
+                                if ins.opname == "RETURN_VALUE":
+                                    sig.append(("RETURN_VALUE", None))
+                                    return tuple(sig)
+                                if ins.opname in (
+                                    "LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_FAST_CHECK",
+                                    "LOAD_CONST", "LOAD_DEREF",
+                                ):
+                                    sig.append(("LOAD", ins.opname, ins.argval))
+                                    idx += 1
+                                    continue
+                                return ()
+                            return ()
+
+                        target_off = jump.argval
+                        # For `if not len(x): break`, CPython emits POP_JUMP_IF_TRUE (skip break)
+                        # followed immediately by the break sequence (optional NOT_TAKEN, POP_TOP,
+                        # JUMP_FORWARD -> exit). CPython 3.13+ may thread `break` directly to the
+                        # post-loop `return`.
+                        if jump.opname == "POP_JUMP_IF_TRUE":
+                            b_idx = j_idx + 1
+                            while b_idx < len(instrs) and instrs[b_idx].opname in ("NOT_TAKEN", "POP_TOP"):
+                                b_idx += 1
+                            if b_idx < len(instrs) and instrs[b_idx].opname in ("JUMP_FORWARD", "JUMP_ABSOLUTE"):
+                                if instrs[b_idx].argval in allowed_targets:
+                                    ok = True
+                            elif b_idx < len(instrs):
+                                br_sig = _return_sig(b_idx)
+                                if br_sig and br_sig == _return_sig(end_for_idx):
+                                    ok = True
+                        elif jump.opname == "POP_JUMP_IF_FALSE":
+                            if target_off in allowed_targets:
+                                ok = True
+                            elif target_off in pos_by_off:
+                                br_sig = _return_sig(pos_by_off[target_off])
+                                if br_sig and br_sig == _return_sig(end_for_idx):
+                                    ok = True
+    if per_code is None:
+        per_code = {}
+        _BREAK_IF_ZERO_CACHE[code] = per_code
+    per_code[lasti] = ok
+    return ok
+
+
+class _TracedLen(int):
+    """Concrete Python int holding a dynamic buffer's active length `dyn_idx`."""
+
+    def __new__(cls, val: int, tracer: _Tracer, dyn_idx: int) -> _TracedLen:
+        """Create a tagged length value for a dynamic-length `TracedArray`.
+
+        Args:
+            val: Concrete active element count.
+            tracer: Active trace recorder.
+            dyn_idx: Dynamic integer slot storing the active count.
+
+        Returns:
+            A `_TracedLen` instance behaving as an `int`.
+        """
+        obj = super().__new__(cls, int(val))
+        obj._tracer = tracer
+        obj._dyn_idx = int(dyn_idx)
+        return obj
+
+    def __bool__(self) -> bool:
+        """Allow `if not len(x): break` inside a captured counted loop."""
+        tracer = self._tracer
+        if tracer.current_mode() == "plain":
+            return bool(int.__int__(self))
+        if int.__int__(self) == 0:
+            raise _LoopCaptureFailed("dynamic length was zero during tracing")
+        if not tracer.loop_frames:
+            raise _TraceAbort("branch on dynamic length outside captured loop")
+        frame = tracer.loop_frames[-1]
+        if frame.mode not in ("record", "validate"):
+            raise _LoopCaptureFailed("branch on dynamic length in unsupported loop mode")
+        try:
+            caller = sys._getframe(1)
+        except ValueError as exc:
+            raise _LoopCaptureFailed("could not inspect caller frame for break guard") from exc
+        if not _is_break_if_zero_site(caller.f_code, caller.f_lasti):
+            raise _LoopCaptureFailed("branch on dynamic length is not a simple loop break")
+        tracer.emit({
+            "opcode": _replay.OP_LOOP_BREAK_IF_ZERO,
+            "dyn_idx": int(self._dyn_idx),
+            "loop_id": frame.loop_id,
+        })
+        return True
 
 
 class _TracedInt(int):

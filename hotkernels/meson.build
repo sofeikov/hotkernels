@@ -189,14 +189,21 @@ if kernel_arch != ''
   endif
 
   fused_dir = source / '_fused'
+  fused_include = '-I' + (meson.current_source_dir() / fused_dir)
+  bitmask_lib = static_library('bitmask_kernels',
+    [fused_dir / '_bitmask.c'],
+    c_args: ['-O3', '-ffp-contract=off', fused_include],
+    override_options: ['c_std=c11', 'warning_level=1'],
+    pic: true,
+  )
   py.extension_module('_fused',
-    [fused_dir / '_fused.c', fused_dir / '_bitmask.c', fused_dir / '_symbolic.c',
+    [fused_dir / '_fused.c', fused_dir / '_symbolic.c',
      fused_dir / '_dict_rle.c', fused_dir / '_bitpacked.c', fused_dir / '_alp_spike.c'] + fused_asm_sources,
     include_directories: include_directories(numpy_include, is_system: true),
-    c_args: ['-O3', '-ffp-contract=off', '-I' + fused_kernel_set, '-I' + (meson.current_source_dir() / fused_dir), pool_include],
+    c_args: ['-O3', '-ffp-contract=off', '-I' + fused_kernel_set, fused_include, pool_include],
     override_options: ['c_std=c11', 'warning_level=1'],
     dependencies: [threads_dep],
-    link_with: fused_libraries,
+    link_with: fused_libraries + [bitmask_lib],
     subdir: package,
     install: true,
   )
@@ -212,8 +219,9 @@ if kernel_arch != ''
       [replay_dir / '_replay.c', replay_dir / '_replay_parse.c', replay_dir / '_replay_cache.c',
        replay_dir / '_replay_kernels.c', replay_dir / '_replay_exec.c'],
       include_directories: include_directories(numpy_include, py_internal_include, is_system: true),
-      c_args: ['-O3', '-ffp-contract=off', '-Wno-unused-function'],
+      c_args: ['-O3', '-ffp-contract=off', '-Wno-unused-function', fused_include],
       override_options: ['c_std=c11', 'warning_level=1'],
+      link_with: [bitmask_lib],
       subdir: package,
       install: true,
     )

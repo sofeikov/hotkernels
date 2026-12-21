@@ -611,6 +611,7 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "BUF_VIEW", BUF_VIEW) < 0 ||
         PyModule_AddIntConstant(m, "BUF_UNUSED", BUF_UNUSED) < 0 ||
         PyModule_AddIntConstant(m, "BUF_LARGE_SCRATCH", BUF_LARGE_SCRATCH) < 0 ||
+        PyModule_AddIntConstant(m, "BUF_BITMASK", BUF_BITMASK) < 0 ||
         PyModule_AddIntConstant(m, "IN_ARG_ARRAY", IN_ARG_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "IN_DICT_ARRAY", IN_DICT_ARRAY) < 0 ||
         PyModule_AddIntConstant(m, "IN_GLOBAL_ARRAY", IN_GLOBAL_ARRAY) < 0 ||
@@ -659,6 +660,43 @@ PyInit__replay(void)
         PyModule_AddIntConstant(m, "OP_FUSED_SCALAR_LOOP", OP_FUSED_SCALAR_LOOP) < 0 ||
         PyModule_AddIntConstant(m, "OP_FUSED_PROGRAM", OP_FUSED_PROGRAM) < 0 ||
         PyModule_AddIntConstant(m, "OP_ROTATE", OP_ROTATE) < 0 ||
+        PyModule_AddIntConstant(m, "OP_DYN_TO_SCALAR", OP_DYN_TO_SCALAR) < 0 ||
+        PyModule_AddIntConstant(m, "OP_COPY_DYN", OP_COPY_DYN) < 0 ||
+        PyModule_AddIntConstant(m, "OP_LOOP_BREAK_IF_ZERO", OP_LOOP_BREAK_IF_ZERO) < 0 ||
+        PyModule_AddIntConstant(m, "OP_MGRID_2D", OP_MGRID_2D) < 0 ||
+        PyModule_AddIntConstant(m, "OP_SCATTER_2D", OP_SCATTER_2D) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_PACK", OP_BM_PACK) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_UNPACK", OP_BM_UNPACK) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_CMP_SCALAR", OP_BM_CMP_SCALAR) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_CMP_ARRAY", OP_BM_CMP_ARRAY) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_CMP_RANGE", OP_BM_CMP_RANGE) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_UNARY_PRED", OP_BM_UNARY_PRED) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_BINOP", OP_BM_BINOP) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_NOT", OP_BM_NOT) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_REDUCE", OP_BM_REDUCE) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_NONZERO", OP_BM_NONZERO) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_COMPRESS", OP_BM_COMPRESS) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_WHERE", OP_BM_WHERE) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_MASKFILL", OP_BM_MASKFILL) < 0 ||
+        PyModule_AddIntConstant(m, "OP_BM_SCATTER_2D", OP_BM_SCATTER_2D) < 0 ||
+        PyModule_AddIntConstant(m, "BM_CMP_GT", BM_CMP_GT) < 0 ||
+        PyModule_AddIntConstant(m, "BM_CMP_GE", BM_CMP_GE) < 0 ||
+        PyModule_AddIntConstant(m, "BM_CMP_LT", BM_CMP_LT) < 0 ||
+        PyModule_AddIntConstant(m, "BM_CMP_LE", BM_CMP_LE) < 0 ||
+        PyModule_AddIntConstant(m, "BM_CMP_EQ", BM_CMP_EQ) < 0 ||
+        PyModule_AddIntConstant(m, "BM_CMP_NE", BM_CMP_NE) < 0 ||
+        PyModule_AddIntConstant(m, "BM_OP_AND", BM_OP_AND) < 0 ||
+        PyModule_AddIntConstant(m, "BM_OP_OR", BM_OP_OR) < 0 ||
+        PyModule_AddIntConstant(m, "BM_OP_XOR", BM_OP_XOR) < 0 ||
+        PyModule_AddIntConstant(m, "BM_PRED_ISFINITE", BM_PRED_ISFINITE) < 0 ||
+        PyModule_AddIntConstant(m, "BM_PRED_ISNAN", BM_PRED_ISNAN) < 0 ||
+        PyModule_AddIntConstant(m, "BM_PRED_ISINF", BM_PRED_ISINF) < 0 ||
+        PyModule_AddIntConstant(m, "BM_RED_COUNT", BM_RED_COUNT) < 0 ||
+        PyModule_AddIntConstant(m, "BM_RED_ANY", BM_RED_ANY) < 0 ||
+        PyModule_AddIntConstant(m, "BM_RED_ALL", BM_RED_ALL) < 0 ||
+        PyModule_AddIntConstant(m, "BM_VAL_SCALAR", BM_VAL_SCALAR) < 0 ||
+        PyModule_AddIntConstant(m, "BM_VAL_FULL", BM_VAL_FULL) < 0 ||
+        PyModule_AddIntConstant(m, "BM_VAL_COMPRESSED", BM_VAL_COMPRESSED) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_HAS_INITIAL", RED_FLAG_HAS_INITIAL) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_KEEPDIMS", RED_FLAG_KEEPDIMS) < 0 ||
         PyModule_AddIntConstant(m, "RED_FLAG_WHERE_FALSE", RED_FLAG_WHERE_FALSE) < 0 ||

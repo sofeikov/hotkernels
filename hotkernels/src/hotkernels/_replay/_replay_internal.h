@@ -30,6 +30,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "_bitmask.h"
+
 #define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
 #define NPY_TARGET_VERSION NPY_2_0_API_VERSION
 #define PY_ARRAY_UNIQUE_SYMBOL hotkernels_replay_ARRAY_API
@@ -277,6 +279,7 @@ enum {
     BUF_VIEW = 3,
     BUF_UNUSED = 4,
     BUF_LARGE_SCRATCH = 5,
+    BUF_BITMASK = 6,
 };
 
 typedef struct {
@@ -785,11 +788,15 @@ typedef struct {
     int dyn_nterms;        /* dynamic offset terms for a loop-dependent BUF_VIEW */
     int dyn_slots[MAX_DIM_TERMS];
     npy_intp dyn_coeffs[MAX_DIM_TERMS];
+    int len_dyn_idx;       /* dyn_ints slot holding active length for 1D contiguous dynamic buffers, else -1 */
 } BufSpec;
 
 static inline int
 buf_is_c_contiguous(const BufSpec *b)
 {
+    if (b->nelems == 0) {
+        return 1;
+    }
     npy_intp stride = (npy_intp)dtype_itemsize(b->typenum);
     for (int d = b->ndim - 1; d >= 0; d--) {
         if (b->dims[d] != 1 && b->strides[d] != stride) {
@@ -890,6 +897,32 @@ enum {
     OP_FUSED_SCALAR_LOOP = 26,
     OP_FUSED_PROGRAM = 27,
     OP_ROTATE = 28,
+    OP_DYN_TO_SCALAR = 29,
+    OP_COPY_DYN = 30,
+    OP_LOOP_BREAK_IF_ZERO = 31,
+    OP_MGRID_2D = 32,
+    OP_SCATTER_2D = 33,
+    OP_BM_PACK = 34,
+    OP_BM_UNPACK = 35,
+    OP_BM_CMP_SCALAR = 36,
+    OP_BM_CMP_ARRAY = 37,
+    OP_BM_CMP_RANGE = 38,
+    OP_BM_UNARY_PRED = 39,
+    OP_BM_BINOP = 40,
+    OP_BM_NOT = 41,
+    OP_BM_REDUCE = 42,
+    OP_BM_NONZERO = 43,
+    OP_BM_COMPRESS = 44,
+    OP_BM_WHERE = 45,
+    OP_BM_MASKFILL = 46,
+    OP_BM_SCATTER_2D = 47,
+};
+
+/* Reduction subop codes for OP_BM_REDUCE. */
+enum {
+    BM_RED_COUNT = 0,
+    BM_RED_ANY = 1,
+    BM_RED_ALL = 2,
 };
 
 #define MAX_ROTATE_BUFS 16
@@ -955,6 +988,11 @@ enum {
     FAST_SET_ELEM_1D_AFFINE = 23,
     FAST_SET_ELEM_ADD_1D_AFFINE = 24,
     FAST_GATHER_2D_ARANGE_F64 = 25,
+    FAST_UNARY_DYN_CONTIG = 26,
+    FAST_BIN_DYN_CONTIG = 27,
+    FAST_BIN_DYN_SCALAR_L = 28,
+    FAST_BIN_DYN_SCALAR_R = 29,
+    FAST_RED_DYN_ALL = 30,
 };
 
 enum {
@@ -1091,6 +1129,8 @@ typedef struct {
     int fused_prog_idx;    /* index into Tape.fused_progs for OP_FUSED_PROGRAM, else -1 */
     int count_dyn_idx;     /* dyn_ints slot holding dynamic trip count for OP_LOOP_BEGIN/END, else -1 */
     int rotate_idx;        /* index into Tape.rotates for OP_ROTATE, else -1 */
+    int bm_op2;            /* second comparison op for OP_BM_CMP_RANGE */
+    int bm_combine;        /* combine op (BM_OP_AND/OR/XOR) for OP_BM_CMP_RANGE */
 } TapeOp;
 
 enum {
@@ -1469,8 +1509,33 @@ void replay_exec_mask_ufunc_scalar(const BufSpec *mask, BufSpec *dst, const void
                                    PyUFuncGenericFunction fn, void *data, int dst_type);
 int replay_exec_take_axis(const BufSpec *src, const BufSpec *idx, BufSpec *out, int axis);
 int replay_exec_gather_2d(const BufSpec *src, const BufSpec *row_idx, const BufSpec *col_idx, BufSpec *out);
+static inline npy_intp
+buf_active_nelems(const Tape *t, const BufSpec *b)
+{
+    if (b->len_dyn_idx < 0) {
+        return b->nelems;
+    }
+    if (b->len_dyn_idx >= t->n_dyn_ints) {
+        return -1;
+    }
+    npy_intp cur = t->dyn_ints[b->len_dyn_idx];
+    if (cur < 0 || cur > b->nelems) {
+        return -1;
+    }
+    return cur;
+}
+
 int replay_exec_scatter_axis(const BufSpec *idx, const BufSpec *val, BufSpec *dst,
                              const void *scalar_bytes, int is_scalar);
+int replay_exec_scatter_2d(const BufSpec *row_idx, const BufSpec *col_idx, const BufSpec *val,
+                           BufSpec *dst, const void *scalar_bytes, int is_scalar, npy_intp L);
+int replay_exec_bm_scatter_2d(const uint64_t *mask, const BufSpec *row_src, const BufSpec *col_src,
+                              const BufSpec *val_src, BufSpec *dst, const void *scalar_bytes,
+                              int is_scalar, npy_intp n);
+void replay_exec_mgrid_2d(int64_t *dst, npy_intp rows, npy_intp cols, int axis,
+                          int64_t start, int64_t step);
+int replay_exec_reduce_dyn_all(const Tape *t, const TapeOp *op, const BufSpec *in0,
+                               ScalarVal *out_scalar);
 void replay_exec_matmul_gen(BufSpec *a, BufSpec *b, BufSpec *c, PyUFuncGenericFunction fn, void *data);
 int replay_exec_reduce_last(BufSpec *in, BufSpec *out, int subop, int typenum, npy_intp rowlen);
 int replay_exec_argmin_last(BufSpec *in, npy_intp *dyn_ints, int dyn_idx, int subop, int typenum);

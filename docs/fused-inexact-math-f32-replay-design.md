@@ -85,4 +85,36 @@ Wiring the 42 exact `float32` fused kernels (and the 8 `float32` inexact math en
 
 ## Native timings
 
-Measurements on `pvlib_solar`, `veros_isoneutral`, `skimage_delta_e`, `astropy_models`, and `attention` will be recorded here after running natively on ARM64 and x86-64.
+### ARM64 (Apple M1 Pro, macOS, system allocator, quickest of 5 alternating runs)
+
+Problem sizes: `attention` (256 tokens of width 256, 4 heads, 4 blocks), `veros_isoneutral` (`204 × 204 × 26`), `pvlib_solar` (1,051,200 timestamps), `skimage_delta_e` (two `1,024 × 1,024` images), `astropy_models` (`1,024 × 1,024`, 12 sources).
+
+`fusion_time --size large --inexact` (`threads=1`, PEP 523 replay enabled; fused matches `install(inexact=True)` bit for bit):
+
+| Program | NumPy ms | Installed ms | Lazy ms | Fused ms | vs NumPy | vs Inst. | Lazy MB | Fused MB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `attention` | 29.62 | 15.83 | 15.72 | 13.52 | 2.19x | 1.17x | 174.7 | 106.8 |
+| `veros_isoneutral` | 224.43 | 220.48 | 222.20 | 172.59 | 1.30x | 1.28x | 3,230.5 | 653.4 |
+| `pvlib_solar` | 2,063.78 | 1,582.02 | 1,569.91 | 1,273.14 | 1.62x | 1.24x | 18,532.7 | 987.1 |
+| `skimage_delta_e` | 292.29 | 170.59 | 174.19 | 171.30 | 1.71x | 1.00x | 1,129.9 | 270.6 |
+| `astropy_models` | 155.04 | 116.40 | 117.09 | 108.54 | 1.43x | 1.07x | 1,543.5 | 67.1 |
+
+Inexact math steps invoked inside L1 tiles across those five runs: `cos_inexact_f64` (276), `sin_inexact_f64` (78), `fused_pow_vs_inexact_f64` (38), `tanh_inexact_f64` (20), `exp_inexact_f64` (13), `atan2_inexact_f64` (4), `tan_inexact_f64` (3), `cbrt_inexact_f64` (2), `hypot_inexact_f64` (2), plus `fuse_add_v_div_mul_v_sub_v_s_s_f32` (1) in `attention`.
+
+`fusion_time --size large --inexact --threads 4` (PEP 523 replay enabled):
+
+| Program | NumPy ms | Installed ms | Lazy ms | Fused ms | vs NumPy | vs Inst. |
+|---|---:|---:|---:|---:|---:|---:|
+| `attention` | 30.70 | 14.04 | 16.57 | 10.38 | 2.96x | 1.35x |
+| `veros_isoneutral` | 229.47 | 191.68 | 213.00 | 106.43 | 2.16x | 1.80x |
+| `pvlib_solar` | 2,138.75 | 954.91 | 1,228.23 | 395.89 | 5.40x | 2.41x |
+| `skimage_delta_e` | 303.93 | 123.17 | 132.57 | 116.73 | 2.60x | 1.06x |
+| `astropy_models` | 152.81 | 71.73 | 82.58 | 46.70 | 3.27x | 1.54x |
+
+Exact `attention` (`inexact=False`, bit-identical to NumPy):
+- `fusion_time --size large --program attention`: NumPy 31.39 ms, Installed 30.61 ms, Lazy 31.36 ms, Fused 28.64 ms (1.10x vs NumPy, 1.07x vs Installed; 174.7 MB → 140.3 MB written).
+- Eager `hotkernels.install(replay=True)` (quickest of 15 runs): NumPy 29.12 ms, Replay 26.65 ms (1.09x vs NumPy, 69 replay hits, 3 tapes compiled, bit-exact).
+
+### x86-64 (Linux)
+
+Correctness on x86-64 is verified by GitHub Actions CI. Native x86-64 `fusion_time` timings are not yet recorded.
