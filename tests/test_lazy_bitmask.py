@@ -435,3 +435,53 @@ def test_range_predicate_fusion_plans_single_range_group() -> None:
     rmax_np = rad.max()
     expected2 = data[np.logical_and(rmax_np * 10 / 100 <= rad, rad < rmax_np * 11 / 100)]
     _assert_same_bits(expected2, out2.gather())
+
+
+def test_maskfill_reuses_target_in_place() -> None:
+    """`x[mask] = scalar` under `_BitmaskOpGroup` reuses an unexposed target buffer in place."""
+    rng = np.random.default_rng(617)
+    arr = rng.standard_normal(LARGE_N)
+    lnp = get_lazy()
+    lx = lnp.copy(arr)
+    # Force computation of the copy while keeping `lx` unexposed.
+    orig_ptr = lx._node.value.__array_interface__["data"][0] if not lx._node.pending else None
+    # Match `example`'s pattern: `mask` compares `abs(lx)` so the producer group does not hold `lx`.
+    mask = np.abs(lx) > 1.0
+    lx[mask] = 0.0
+    assert lx._node.pending
+    compressed.MATERIALIZATIONS["count"] = 0
+    out = lx.gather()
+    expected = arr.copy()
+    expected[np.abs(expected) > 1.0] = 0.0
+    _assert_same_bits(expected, out)
+    assert compressed.MATERIALIZATIONS["count"] == 0
+    if orig_ptr is not None:
+        assert out.__array_interface__["data"][0] == orig_ptr
+
+
+def test_inplace_logical_not_stays_bitmask() -> None:
+    """`np.logical_not(m, m)` and `np.logical_not(m, out=other)` keep `Bitmask` with zero materializations."""
+    rng = np.random.default_rng(618)
+    a = rng.standard_normal(LARGE_N)
+    b = rng.standard_normal(LARGE_N)
+    lnp = get_lazy()
+    la, lb = lnp.asarray(a), lnp.asarray(b)
+
+    # In-place `np.logical_not(m, m)`.
+    m = la > 0.0
+    np.logical_not(m, m)
+    compressed.MATERIALIZATIONS["count"] = 0
+    got_inplace = lb[m].gather()
+    assert m._node.rep == RepKind.BITMASK
+    assert compressed.MATERIALIZATIONS["count"] == 0
+    _assert_same_bits(b[np.logical_not(a > 0.0)], got_inplace)
+
+    # Distinct output `np.logical_not(src, out=dst)`.
+    src = la > 0.25
+    dst = la < -0.25
+    np.logical_not(src, out=dst)
+    compressed.MATERIALIZATIONS["count"] = 0
+    got_out = lb[dst].gather()
+    assert dst._node.rep == RepKind.BITMASK
+    assert compressed.MATERIALIZATIONS["count"] == 0
+    _assert_same_bits(b[np.logical_not(a > 0.25)], got_out)

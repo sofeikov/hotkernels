@@ -155,6 +155,8 @@ _BM_DEFER_DTYPES: frozenset[np.dtype] = _BM_IN_DTYPES | frozenset({BOOLEAN})
 _BM_WAITS: frozenset[Any] = (
     frozenset(_BM_CMP_CODES) | frozenset(_BM_PRED_CODES) | frozenset(_BM_BINOP_CODES) | _BM_NOT_OPS
 )
+# Producer ufuncs considered by Pass 2 of `_plan_bitmasks`.
+_BM_CMP_OR_PRED: frozenset[Any] = frozenset(_BM_CMP_CODES) | frozenset(_BM_PRED_CODES)
 # Human-readable opcode labels for recording/diagnostics.
 _BM_CMP_LABELS: tuple[str, ...] = ("gt", "ge", "lt", "le", "eq", "ne")
 _BM_BINOP_LABELS: tuple[str, ...] = ("and", "or", "xor")
@@ -439,6 +441,17 @@ def _spare_references(nodes: list) -> list[int]:
 # What `_spare_references` reports for an object that its list alone refers to: the list's reference and the ones
 # the count itself makes. Measured, not assumed, since an interpreter may count its own references differently.
 _ALONE = _spare_references([object()])[0]
+
+
+def _calibrate_local_alone() -> int:
+    """Measure `sys.getrefcount` of an object held only by one list and one local variable."""
+    holder = [object()]
+    item = holder[0]
+    return sys.getrefcount(item)
+
+
+# Baseline refcount for a pending node inside `todo` bound to a single local variable.
+_LOCAL_ALONE = _calibrate_local_alone()
 
 
 def held_among(todo: list[Node], uses: dict[int, int], unread: dict[int, int] | None = None) -> set[int]:
@@ -3986,7 +3999,7 @@ def _bm_match_write_op(node: Node) -> tuple[str, Any] | None:
     perform = wop.perform
     if type(perform) is array._AssignThrough:
         return "maskfill", (perform.template, perform.whole)
-    if type(perform) is array._Into and perform.function in _BM_NOT_OPS and len(node.args) == 1:
+    if type(perform) is array._Into and perform.function in _BM_NOT_OPS and len(node.args) == 2:
         return "inplace_not", None
     if node.name in _BM_INPLACE_NAMES and len(node.args) == 2:
         return "inplace_binop", _BM_INPLACE_NAMES[node.name]
@@ -4030,13 +4043,41 @@ def _bm_is_mask_consumer(node: Node, mask_id: int) -> bool:
                     and node.dtype in _BM_IN_DTYPES and graph.is_known(node.shape)
                     and node.args[0].shape == node.args[2].shape):
                 return True
-        elif wkind in ("inplace_not", "inplace_binop"):
-            return True
+        elif wkind == "inplace_not":
+            return (
+                node.dtype == BOOLEAN
+                and len(node.args) == 2
+                and type(node.args[0]) is Node
+                and type(node.args[1]) is Node
+                and node.args[0].dtype == BOOLEAN
+                and node.args[1].dtype == BOOLEAN
+                and node.args[0].shape == node.args[1].shape
+                and node.args[1].number == mask_id
+            )
+        elif wkind == "inplace_binop":
+            return (
+                node.dtype == BOOLEAN
+                and len(node.args) == 2
+                and type(node.args[0]) is Node
+                and type(node.args[1]) in (Node, np.ndarray)
+                and node.args[0].dtype == BOOLEAN
+                and node.args[1].dtype == BOOLEAN
+                and node.args[0].shape == node.args[1].shape
+            )
     return False
 
 
-def _bm_reusable_mask(write: Node) -> bool:
-    """Return True when a boolean write's `Bitmask` words buffer may be overwritten in place."""
+def _bm_reusable_mask(write: Node, held: int = 0) -> bool:
+    """Return True when a boolean write's `Bitmask` words buffer may be overwritten in place.
+
+    Args:
+        write: Pending boolean write node whose first operand is the target node.
+        held: Number of extra references to `write.args[0]` held by the caller's plan.
+
+    Returns:
+        True when `write.args[0]` holds an unexposed, uniquely owned `Bitmask`
+        whose `words` buffer can be mutated in place.
+    """
     if not write.args:
         return False
     old = write.args[0]
@@ -4045,8 +4086,10 @@ def _bm_reusable_mask(write: Node) -> bool:
     bm = old.value
     if type(bm) is not Bitmask or bm.words.base is not None or not bm.words.flags.writeable:
         return False
-    # Sole owner check: the write node holds `old`, and `old.value` holds `bm`, and `bm.words` has no views.
-    return sys.getrefcount(old) <= 3 and sys.getrefcount(bm) <= 3 and sys.getrefcount(bm.words) <= 2
+    # Sole owner check: the write node holds `old` (plus any alias occurrences in `write.args[1:]`),
+    # the plan may hold `held` references, `old.value` holds `bm`, and `bm.words` has no views.
+    extra_args = sum(1 for a in write.args[1:] if a is old)
+    return sys.getrefcount(old) <= 3 + held + extra_args and sys.getrefcount(bm) <= 3 and sys.getrefcount(bm.words) <= 2
 
 
 def _bm_settle(node: Node, value: Any, rep: int, quiet: Any) -> None:
@@ -4989,6 +5032,21 @@ def _eval_compressed_node(node: Node, quiet: Any = None) -> bool:
         has_sym = any(type(arg) is Node and arg.rep == RepKind.SYMBOLIC for arg in node.args)
         if has_sym and _eval_symbolic_node(node, quiet):
             return True
+    return _eval_bitmask_node(node, quiet, held=0)
+
+
+def _eval_bitmask_node(node: Node, quiet: Any = None, held: int = 0) -> bool:
+    """Execute one bitmask consumer node via SIMD kernels.
+
+    Args:
+        node: Pending consumer node operating on one or more `Bitmask` operands.
+        quiet: Warning/error context passed through from `evaluate.py`.
+        held: Number of extra references to `node.args[0]` held by the caller's plan.
+
+    Returns:
+        True when `node` was computed and settled. False when preconditions fail
+        and `evaluate._compute_one` should fall back to dense NumPy.
+    """
     if _fused is None or not _bitmasks_enabled:
         return False
     op = node.operation
@@ -5117,28 +5175,35 @@ def _eval_compressed_node(node: Node, quiet: Any = None) -> bool:
     if wmatch is not None:
         wkind, winfo = wmatch
         if wkind == "inplace_not":
-            bm = _bm_extract_mask(args[0])
-            if bm is None:
+            if len(args) != 2:
                 return False
-            if _bm_reusable_mask(node):
-                words = _fused.bitmask_not(bm.words, bm.size, bm.words)
+            can_reuse = _bm_reusable_mask(node, held=held)
+            src_bm = _bm_extract_mask(args[1])
+            if src_bm is None or args[0].shape != src_bm.shape:
+                return False
+            if can_reuse and type(args[0].value) is Bitmask and args[0].value.size == src_bm.size:
+                dst_words = args[0].value.words
+                words = _fused.bitmask_not(src_bm.words, src_bm.size, dst_words)
                 args[0].value = None
-                _bm_settle(node, Bitmask(words, bm.shape, bm.size), RepKind.BITMASK, quiet)
+                _bm_settle(node, Bitmask(words, src_bm.shape, src_bm.size, clean=True), RepKind.BITMASK, quiet)
             else:
-                words = _fused.bitmask_not(bm.words, bm.size)
-                _bm_settle(node, Bitmask(words, bm.shape, bm.size), RepKind.BITMASK, quiet)
+                words = _fused.bitmask_not(src_bm.words, src_bm.size)
+                _bm_settle(node, Bitmask(words, src_bm.shape, src_bm.size, clean=True), RepKind.BITMASK, quiet)
             return True
         if wkind == "inplace_binop":
+            if len(args) != 2:
+                return False
+            can_reuse = _bm_reusable_mask(node, held=held)
             bma, bmb = _bm_extract_mask(args[0]), _bm_extract_mask(args[1])
             if bma is None or bmb is None or bma.shape != bmb.shape:
                 return False
-            if _bm_reusable_mask(node):
+            if can_reuse:
                 words = _fused.bitmask_binop(bma.words, bmb.words, winfo, bma.size, bma.words)
                 args[0].value = None
-                _bm_settle(node, Bitmask(words, bma.shape, bma.size), RepKind.BITMASK, quiet)
+                _bm_settle(node, Bitmask(words, bma.shape, bma.size, clean=True), RepKind.BITMASK, quiet)
             else:
                 words = _fused.bitmask_binop(bma.words, bmb.words, winfo, bma.size)
-                _bm_settle(node, Bitmask(words, bma.shape, bma.size), RepKind.BITMASK, quiet)
+                _bm_settle(node, Bitmask(words, bma.shape, bma.size, clean=True), RepKind.BITMASK, quiet)
             return True
         if wkind == "maskfill":
             template, _ = winfo
@@ -5165,9 +5230,9 @@ def _eval_compressed_node(node: Node, quiet: Any = None) -> bool:
                 ok, val_in = _bm_scalar_for(v_val, dt)
                 if not ok:
                     return False
-            # Drop `old_meta` before checking `evaluate.reusable(node)` so our local does not inflate refcount.
+            # Drop `old_meta` before checking `evaluate.reusable(node, held)` so our local does not inflate refcount.
             del old_meta
-            if evaluate.reusable(node):
+            if evaluate.reusable(node, held):
                 target = args[0].value
                 moved = args[0]
             else:
@@ -5291,7 +5356,7 @@ class _BitmaskCmpGroup:
 
 
 class _BitmaskOpGroup:
-    """Single bitmask consumer executed through `_eval_compressed_node`."""
+    """Single bitmask consumer executed through `_eval_bitmask_node`."""
 
     __slots__ = ("sources", "members", "target", "kind", "names", "status", "reason", "detail")
 
@@ -5307,7 +5372,8 @@ class _BitmaskOpGroup:
 
     def run(self, node: Node, quiet: Any = None) -> bool:
         """Run the consumer on its `Bitmask` operand(s)."""
-        ok = _eval_compressed_node(node, quiet)
+        held = sum(1 for source in self.sources if source is node.args[0]) if node.args else 0
+        ok = _eval_bitmask_node(node, quiet, held=held)
         self.status = STATUS_RAN if ok else STATUS_GIVEN_UP
         if not ok:
             self.reason = REASON_LAYOUT
@@ -5329,179 +5395,245 @@ def _plan_bitmasks(todo: list[Node], planned: Plan, dry_run: bool = False,
     """
     if _fused is None or not _bitmasks_enabled:
         return
-    if planned.inner or planned.groups or planned.direct_stores or skip:
-        claimed = planned.inner | planned.groups.keys() | planned.direct_stores.keys()
+    node_t = Node
+    bool_dt = BOOLEAN
+    min_el = MIN_ELEMENTS
+    unknown_floor = graph.UNKNOWN_FLOOR
+    bitmask_rep = int(RepKind.BITMASK)
+    planned_inner = planned.inner
+    planned_groups = planned.groups
+    binop_codes = _BM_BINOP_CODES
+    cmp_codes = _BM_CMP_CODES
+    cmp_or_pred = _BM_CMP_OR_PRED
+    not_ops = _BM_NOT_OPS
+    node_reps = planned._node_reps
+    local_limit = _LOCAL_ALONE + 1
+
+    if planned_inner or planned_groups or planned.direct_stores or skip:
+        claimed = planned_inner | planned_groups.keys() | planned.direct_stores.keys()
         if skip:
             claimed = claimed | skip
     else:
         claimed = set()
-    # Fast exit: skip completely on dense mask-free computations.
+    # Fast exit & single forward scan over `todo` (newest-first).
+    # `consumers` records only nodes with a pending `bool` or `BITMASK` operand, so
+    # numeric comparisons (operands in `_BM_IN_DTYPES`) never appear as values in
+    # `consumers`, keeping `sys.getrefcount` exact for Pass 1's single-use check.
     has_bool = False
+    bool_count = 0
     has_range_cand = False
-    for node in todo:
-        if node.number in claimed:
-            continue
-        if node.dtype == BOOLEAN:
-            has_bool = True
-            if not has_range_cand and node.operation in _BM_BINOP_CODES and not node.kwargs and len(node.args) == 2:
-                has_range_cand = True
-                break
-            continue
-        for arg in node.args:
-            if type(arg) is Node and (arg.dtype == BOOLEAN or arg.rep == RepKind.BITMASK):
-                has_bool = True
-                break
-    if not has_bool:
-        return
-
-    # Compute uses/held BEFORE building any dict/list holding `Node` references,
-    # otherwise extra container references inflate `sys.getrefcount` inside `held_among`.
-    if has_range_cand:
-        unread: dict[int, int] = {}
-        uses = count_uses(todo, unread)
-        held = held_among(todo, uses, unread)
-    else:
-        uses = {}
-        held = set()
-
-    todo_ids = {node.number for node in todo}
     consumers: dict[int, list[Node]] = {}
     mask_ids: set[int] = set()
     for node in todo:
         if node.number in claimed:
             continue
+        if node.dtype == bool_dt:
+            has_bool = True
+            bool_count += 1
+            if not has_range_cand and node.operation in binop_codes and not node.kwargs and len(node.args) == 2:
+                has_range_cand = True
         for arg in node.args:
-            if type(arg) is Node:
-                anum = arg.number
-                if anum in todo_ids:
-                    consumers.setdefault(anum, []).append(node)
-                if arg.rep == RepKind.BITMASK:
-                    mask_ids.add(anum)
-    # `todo` from `needed()` is already topological newest-first, so `reversed(todo)` visits producers first.
-    oldest_first = [node for node in reversed(todo) if node.number not in claimed]
+            if type(arg) is node_t and (arg.dtype == bool_dt or arg.rep == bitmask_rep):
+                has_bool = True
+                if arg.operation is not None:
+                    anum = arg.number
+                    cons = consumers.get(anum)
+                    if cons is None:
+                        consumers[anum] = [node]
+                    else:
+                        cons.append(node)
+                elif arg.rep == bitmask_rep:
+                    mask_ids.add(arg.number)
+    if not has_bool:
+        return
+
     sc_cache: dict[int, tuple[Any, int, Any, np.dtype] | None] = {}
+    verified_ids: set[int] = set()
 
     # Pass 1: fused range predicates `(x op1 c1) <op> (x op2 c2)` -> Bitmask.
     if has_range_cand:
-        for node in oldest_first:
+        for node in reversed(todo):
             nid = node.number
-            if nid in planned.inner or nid in planned.groups:
+            if nid in claimed or nid in planned_inner or nid in planned_groups:
                 continue
-            comb = _BM_BINOP_CODES.get(node.operation)
-            if comb is None or node.kwargs or len(node.args) != 2 or node.dtype != BOOLEAN:
+            comb = binop_codes.get(node.operation)
+            if comb is None or node.kwargs or len(node.args) != 2 or node.dtype != bool_dt:
                 continue
-            size = _bm_size(node.shape)
-            if size < MIN_ELEMENTS:
+            shape = node.shape
+            size = shape[0] if len(shape) == 1 else _bm_size(shape)
+            if size < min_el or size >= unknown_floor:
                 continue
             left, right = node.args
-            if type(left) is not Node or type(right) is not Node:
+            if type(left) is not node_t or type(right) is not node_t:
                 continue
-            if left.number == right.number or left.number in claimed or right.number in claimed:
+            if left.operation not in cmp_codes or right.operation not in cmp_codes:
                 continue
-            if left.number in planned.inner or right.number in planned.inner:
+            lnum, rnum = left.number, right.number
+            if lnum == rnum or lnum in claimed or rnum in claimed:
                 continue
-            if left.number in planned.groups or right.number in planned.groups:
+            if lnum in planned_inner or rnum in planned_inner:
                 continue
-            if left.number in held or right.number in held:
+            if lnum in planned_groups or rnum in planned_groups:
                 continue
-            if uses.get(left.number, 0) != 1 or uses.get(right.number, 0) != 1:
-                continue
-            lnum = left.number
-            if lnum in sc_cache:
-                ml = sc_cache[lnum]
-            else:
-                ml = _bm_match_scalar_cmp(left)
-                sc_cache[lnum] = ml
+            ml = sc_cache[lnum] if lnum in sc_cache else _bm_match_scalar_cmp(left)
             if ml is None:
+                sc_cache[lnum] = None
                 continue
-            rnum = right.number
-            if rnum in sc_cache:
-                mr = sc_cache[rnum]
-            else:
-                mr = _bm_match_scalar_cmp(right)
-                sc_cache[rnum] = mr
+            mr = sc_cache[rnum] if rnum in sc_cache else _bm_match_scalar_cmp(right)
             if mr is None:
+                sc_cache[lnum] = ml
+                sc_cache[rnum] = None
                 continue
             arr_l, op1, c1, dt_l = ml
             arr_r, op2, c2, dt_r = mr
             if arr_l is not arr_r or dt_l != dt_r:
+                sc_cache[lnum] = ml
+                sc_cache[rnum] = mr
+                continue
+            # Single-use and unheld check: `ml`/`mr` prove both inputs are in `_BM_IN_DTYPES`
+            # (never `bool`), so neither `left` nor `right` is stored as a value in `consumers`.
+            if sys.getrefcount(left) > local_limit or sys.getrefcount(right) > local_limit:
+                sc_cache[lnum] = ml
+                sc_cache[rnum] = mr
                 continue
             # Emit Bitmask only when fed into a mask consumer.
-            node_cons = consumers.get(nid, ())
-            if not node_cons or not any(_bm_is_mask_consumer(c, nid) for c in node_cons):
+            node_cons = consumers.get(nid)
+            if not node_cons:
                 continue
-            planned.groups[nid] = _BitmaskRangeGroup(arr_l, op1, c1, op2, c2, comb, node.shape, [left, right])
-            planned.inner.add(left.number)
-            planned.inner.add(right.number)
+            matched_cons = False
+            for c in node_cons:
+                if _bm_is_mask_consumer(c, nid):
+                    verified_ids.add(c.number)
+                    matched_cons = True
+                    break
+            if not matched_cons:
+                continue
+            planned_groups[nid] = _BitmaskRangeGroup(arr_l, op1, c1, op2, c2, comb, shape, [left, right])
+            planned_inner.add(lnum)
+            planned_inner.add(rnum)
             mask_ids.add(nid)
-            planned._node_reps[nid] = "bitmask"
+            node_reps[nid] = "bitmask"
+            bool_count -= 3
             if not dry_run:
-                node.rep = int(RepKind.BITMASK)
+                node.rep = bitmask_rep
 
     # Pass 2: single comparisons and unary FP predicates feeding a mask consumer.
-    for node in oldest_first:
-        nid = node.number
-        if nid in planned.inner or nid in planned.groups:
-            continue
-        size = _bm_size(node.shape)
-        if size < MIN_ELEMENTS:
-            continue
-        node_cons = consumers.get(nid, ())
-        if not node_cons or not any(_bm_is_mask_consumer(c, nid) for c in node_cons):
-            continue
-        if nid in sc_cache:
-            sc = sc_cache[nid]
-        else:
-            sc = _bm_match_scalar_cmp(node)
-            sc_cache[nid] = sc
-        if sc is not None:
-            arr, code, scalar, _dt = sc
-            planned.groups[nid] = _BitmaskCmpGroup("scalar", arr, scalar, code, node.shape)
-            mask_ids.add(nid)
-            planned._node_reps[nid] = "bitmask"
-            if not dry_run:
-                node.rep = int(RepKind.BITMASK)
-            continue
-        ac = _bm_match_array_cmp(node)
-        if ac is not None:
-            a, b, code, _dt = ac
-            planned.groups[nid] = _BitmaskCmpGroup("array", a, b, code, node.shape)
-            mask_ids.add(nid)
-            planned._node_reps[nid] = "bitmask"
-            if not dry_run:
-                node.rep = int(RepKind.BITMASK)
-            continue
-        up = _bm_match_unary_pred(node)
-        if up is not None:
-            arr, pred, _dt = up
-            planned.groups[nid] = _BitmaskCmpGroup("pred", arr, None, pred, node.shape)
-            mask_ids.add(nid)
-            planned._node_reps[nid] = "bitmask"
-            if not dry_run:
-                node.rep = int(RepKind.BITMASK)
+    if bool_count > 0:
+        for node in reversed(todo):
+            nid = node.number
+            if nid in claimed or nid in planned_inner or nid in planned_groups:
+                continue
+            if node.dtype != bool_dt or node.operation not in cmp_or_pred:
+                continue
+            shape = node.shape
+            size = shape[0] if len(shape) == 1 else _bm_size(shape)
+            if size < min_el or size >= unknown_floor:
+                continue
+            node_cons = consumers.get(nid)
+            if not node_cons:
+                continue
+            matched_cons = False
+            for c in node_cons:
+                if _bm_is_mask_consumer(c, nid):
+                    verified_ids.add(c.number)
+                    matched_cons = True
+                    break
+            if not matched_cons:
+                continue
+            if nid in sc_cache:
+                sc = sc_cache[nid]
+            else:
+                sc = _bm_match_scalar_cmp(node)
+                sc_cache[nid] = sc
+            if sc is not None:
+                arr, code, scalar, _dt = sc
+                planned_groups[nid] = _BitmaskCmpGroup("scalar", arr, scalar, code, shape)
+                mask_ids.add(nid)
+                node_reps[nid] = "bitmask"
+                if not dry_run:
+                    node.rep = bitmask_rep
+                continue
+            ac = _bm_match_array_cmp(node)
+            if ac is not None:
+                a, b, code, _dt = ac
+                planned_groups[nid] = _BitmaskCmpGroup("array", a, b, code, shape)
+                mask_ids.add(nid)
+                node_reps[nid] = "bitmask"
+                if not dry_run:
+                    node.rep = bitmask_rep
+                continue
+            up = _bm_match_unary_pred(node)
+            if up is not None:
+                arr, pred, _dt = up
+                planned_groups[nid] = _BitmaskCmpGroup("pred", arr, None, pred, shape)
+                mask_ids.add(nid)
+                node_reps[nid] = "bitmask"
+                if not dry_run:
+                    node.rep = bitmask_rep
+
+    if not mask_ids:
+        return
 
     # Pass 3: propagate bitmask consumers (bitwise ops, reductions, nonzero, compress, where, writes).
-    for node in oldest_first:
+    for node in reversed(todo):
         nid = node.number
-        if nid in planned.inner or nid in planned.groups:
+        if nid in claimed or nid in planned_inner or nid in planned_groups:
             continue
-        hit = next((arg.number for arg in node.args if type(arg) is Node and arg.number in mask_ids), None)
+        hit = next((arg.number for arg in node.args if type(arg) is node_t and arg.number in mask_ids), None)
         if hit is None:
             continue
-        if not _bm_is_mask_consumer(node, hit):
+        if nid not in verified_ids and not _bm_is_mask_consumer(node, hit):
             continue
-        planned.groups[nid] = _BitmaskOpGroup(node)
-        wmatch = _bm_match_write_op(node)
-        produces_mask = (
-            node.operation in _BM_BINOP_CODES
-            or node.operation in _BM_NOT_OPS
-            or (wmatch is not None and wmatch[0] in ("inplace_not", "inplace_binop"))
-        )
+        planned_groups[nid] = _BitmaskOpGroup(node)
+        op = node.operation
+        if op in binop_codes or op in not_ops:
+            produces_mask = True
+        else:
+            wmatch = _bm_match_write_op(node)
+            produces_mask = wmatch is not None and wmatch[0] in ("inplace_not", "inplace_binop")
         if produces_mask:
             mask_ids.add(nid)
-            planned._node_reps[nid] = "bitmask"
+            node_reps[nid] = "bitmask"
             if not dry_run:
-                node.rep = int(RepKind.BITMASK)
+                node.rep = bitmask_rep
+
+
+def _has_float_expression(todo: list[Node], skip: set[int] | None) -> bool:
+    """Return True when `todo` contains a node that could participate in float expression or row-sum fusion.
+
+    Skips bitmask-only graphs (comparisons, boolean ops, indexing, and scalar
+    reductions over indexing results such as `np.mean(data[mask])`) so
+    `_plan_nodes` avoids running `_short_row_sums` and `find` on them.
+
+    Args:
+        todo: Pending nodes of this computation, newest first.
+        skip: Node numbers already planned in an earlier pass, or None.
+
+    Returns:
+        True when expression or row-sum discovery should run on `todo`.
+    """
+    node_t = Node
+    fusible = FUSIBLE_DTYPES
+    min_el = MIN_ELEMENTS
+    indexing = rules.INDEXING
+    reduction = rules.REDUCTION
+    write = rules.WRITE
+    for node in todo:
+        if skip and node.number in skip:
+            continue
+        if node.dtype not in fusible:
+            continue
+        kind = node.kind
+        if kind == indexing:
+            continue
+        if _elements(node.shape) >= min_el:
+            return True
+        if kind == reduction or kind == write:
+            for arg in node.args:
+                if (type(arg) is node_t and arg.dtype in fusible
+                        and arg.kind != indexing and _elements(arg.shape) >= min_el):
+                    return True
+    return False
 
 
 def _plan_nodes(todo: list[Node], dry_run: bool = False, skip: set[int] | None = None) -> Plan | None:
@@ -5568,7 +5700,7 @@ def _plan_nodes(todo: list[Node], dry_run: bool = False, skip: set[int] | None =
     if async_groups:
         planned.groups.update(async_groups)
         planned.inner.update(async_inner)
-    if large:
+    if large and _has_float_expression(todo, effective_skip):
         # Before the expressions are read: a product a sum along rows adds is computed with the sum, not by itself.
         row_sums = _short_row_sums(todo, skip=effective_skip)
         expressions, _ = (_find_python(todo, MIN_ELEMENTS, share=SHARE, in_one_run=SHARE_IN_ONE_RUN, skip=effective_skip)

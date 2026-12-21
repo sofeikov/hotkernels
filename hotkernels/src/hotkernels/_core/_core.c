@@ -3921,6 +3921,10 @@ in_place(PyObject *target, PyObject *other, PyObject *apply, PyObject *name, PyO
     if (Py_TYPE(node) != Node || PyTuple_GET_SIZE(SLOT(node, node_at[N_SHAPE])) == 0 || writable(target) == NULL) {
         goto done; /* A number is not written in place, and the rest Python decides. */
     }
+    if (small_limit > 0 && PySet_GET_SIZE(pending) == 0
+        && SLOT(node, node_at[N_OPERATION]) == Py_None && !is_dense_rep(node)) {
+        goto done; /* Let Python materialize a symbolic Constant on eager in-place writes. */
+    }
     read = Py_TYPE(other) == Lazy ? node_of(other) : Py_NewRef(other);
     if (read == NULL) {
         goto fail;
