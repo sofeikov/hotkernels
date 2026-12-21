@@ -31,7 +31,15 @@ import numpy as np
 
 import hotkernels
 from hotkernels.environment import BINDING_MODULE
-from hotkernels.hooks import BOTTLENECK_HOOKS, FUNCTION, HOOKS, KERNELS, METHOD
+from hotkernels.hooks import (
+    BOTTLENECK_HOOKS,
+    FUNCTION,
+    HAS_SCIPY_INEXACT,
+    HOOKS,
+    KERNELS,
+    METHOD,
+    SCIPY_HOOKS,
+)
 
 from . import guard_pages as G
 from .cases import ANY, INEXACT_OPERATIONS, OPERATIONS, Case
@@ -373,6 +381,8 @@ def _arrays_match_tolerance(a: object, b: object, ulp: int, scale: np.ndarray | 
         if scale is None:
             magnitude = np.maximum(np.abs(a), np.abs(b))
         else:
+            if scale.size == a.size and scale.shape != a.shape:
+                scale = scale.reshape(a.shape)
             magnitude = np.minimum(np.abs(scale), np.finfo(a.dtype).max).astype(a.dtype)
         diff = np.abs(b - a)
         if wrap is not None:
@@ -454,7 +464,10 @@ def _arguments_within_tolerance(case: Case, expected: Outcome, got: Outcome) -> 
     rel_l2 = getattr(case.tolerance, "tolerance_rel_l2", None)
     if rel_l2 is not None:
         return _arrays_match_rel_l2(expected.raw_arguments, got.raw_arguments, rel_l2)
-    return _arrays_match_tolerance(expected.raw_arguments, got.raw_arguments, case.tolerance.tolerance_ulp, None)
+    scale = None
+    if case.tolerance.tolerance_scale is not None:
+        scale = np.asarray(case.tolerance.tolerance_scale(*(np.asarray(a).ravel() for a in case.make())), dtype=np.float64)
+    return _arrays_match_tolerance(expected.raw_arguments, got.raw_arguments, case.tolerance.tolerance_ulp, scale)
 
 
 def _shorten(value: object) -> str:
@@ -786,7 +799,7 @@ calls = {k.name: k.calls for k in hotkernels.report().kernels}["nanstd_cols_f64"
 assert calls == 1, f"the late import was not served: {calls} calls"
 hotkernels.uninstall()
 assert bottleneck.nanstd(x, axis=0, ddof=1).tobytes() == taken.tobytes(), "results differ"
-assert not any(type(f).__name__ == "_BottleneckFinder" for f in sys.meta_path), "the finder is left behind"
+assert not any(type(f).__name__ == "_DeferredModuleFinder" for f in sys.meta_path), "the finder is left behind"
 print("ok")
 """
 
@@ -973,6 +986,17 @@ def installation_checks() -> Summary:
     checks.append(("inexact power is left to NumPy by install()",
                    binding.counters()[0]["pow_int_inexact_f64"] == 0
                    and binding.counters()[0]["pow_inexact_f64"] == 0))
+    if HAS_SCIPY_INEXACT:
+        import scipy.special as sp
+
+        sp.erf(np.ones(1000, dtype=np.float64))
+        sp.erfc(np.ones(1000, dtype=np.float64))
+        sp.expit(np.ones(1000, dtype=np.float64))
+        checks.append(("scipy.special is left alone by install()",
+                       not any(binding.applied(h) for h in SCIPY_HOOKS)
+                       and binding.counters()[0]["erf_inexact_f64"] == 0
+                       and binding.counters()[0]["erfc_inexact_f64"] == 0
+                       and binding.counters()[0]["expit_inexact_f64"] == 0))
     with hotkernels.enabled():
         pass
     checks.append(("enabled() leaves an existing installation in place", hotkernels.report().installed))
@@ -1031,12 +1055,31 @@ def installation_checks() -> Summary:
     np.fft.irfft(np.ones(33, dtype=np.complex128))
     checks.append(("inexact np.fft.irfft is taken under install(inexact=True)",
                    binding.counters()[0]["irfft_inexact_c128"] == 1))
+    if HAS_SCIPY_INEXACT:
+        import scipy.special as sp
+
+        for fname, k64, k32 in (("erf", "erf_inexact_f64", "erf_inexact_f32"),
+                                ("erfc", "erfc_inexact_f64", "erfc_inexact_f32"),
+                                ("expit", "expit_inexact_f64", "expit_inexact_f32")):
+            fn = getattr(sp, fname)
+            fn(np.ones(1000, dtype=np.float64))
+            fn(np.ones(1000, dtype=np.float32))
+            checks.append((f"inexact scipy.special.{fname} is taken under install(inexact=True)",
+                           binding.counters()[0][k64] == 1 and binding.counters()[0][k32] == 1))
+        checks.append(("scipy.special hooks are applied under install(inexact=True)",
+                       all(binding.applied(h) for h in SCIPY_HOOKS)))
 
     hotkernels.uninstall()
     binding.reset_counters()
     _exercise()
     checks.append(("no hook is applied after uninstall()", not any(binding.applied(name) for name in binding.hooks())))
     checks.append(("no kernel takes a call after uninstall()", _kernel_calls(binding) == 0))
+    if HAS_SCIPY_INEXACT:
+        import scipy.special as sp
+
+        sp.erf(np.ones(1000, dtype=np.float64))
+        checks.append(("scipy.special.erf is restored after uninstall()",
+                       binding.counters()[0]["erf_inexact_f64"] == 0))
     checks.append(("NumPy's objects are the same objects after uninstall()", all(a is b for a, b in zip(before, _numpy_objects()))))
     checks.append(("bottleneck's functions are the same objects after uninstall()",
                    all(a is b for a, b in zip(bottleneck_before, _bottleneck_objects()))))

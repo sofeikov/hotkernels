@@ -34,6 +34,7 @@ NEEDS_INEXACT = "not installed: needs install(inexact=True)"
 # Why a kernel served through bottleneck is not installed, when that is by design.
 LEFT_OUT = "not installed: install(bottleneck=False)"
 WAITING = "waiting: bottleneck is not imported yet"
+WAITING_SCIPY = "waiting: scipy.special is not imported yet"
 
 
 @dataclass(frozen=True)

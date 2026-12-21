@@ -655,6 +655,8 @@ def call_patterns(kernel: Kernel, compare_operators: dict[str, str]) -> list[re.
             patterns.add(rf"\b{re.escape(name)}\b")
         elif kind == "random":
             patterns.add(rf"rng\.{re.escape(name)}\b")
+        elif kind == "scipy":
+            patterns.add(rf"scipy\.special\.{re.escape(name)}\b")
         elif kind == "loop":
             patterns.add(rf"np\.{re.escape(name)}\b")
             if name in compare_operators:
@@ -663,10 +665,13 @@ def call_patterns(kernel: Kernel, compare_operators: dict[str, str]) -> list[re.
         part = part.strip()
         operator = re.fullmatch(r"\w+ (\S+) \w+", part)
         function = re.match(r"np\.(\w+)", part)
+        scipy_fn = re.match(r"scipy\.special\.(\w+)", part)
         if operator:
             patterns.add(rf" {re.escape(operator.group(1))} ")
         elif function:
             patterns.add(rf"np\.{re.escape(function.group(1))}\b")
+        elif scipy_fn:
+            patterns.add(rf"scipy\.special\.{re.escape(scipy_fn.group(1))}\b")
         elif "[" in part:
             patterns.add(re.escape(part))
     return [re.compile(pattern) for pattern in sorted(patterns)]
@@ -1127,7 +1132,7 @@ def _row_kernels(cell: str, kernels: dict[str, Kernel]) -> set[str]:
             word = module + word
         module = word.rsplit(".", 1)[0] if "." in word else ""
         names.update({word, word.removeprefix("np."), word.removeprefix("np.fft."),
-                      word.replace("bottleneck.", "bn.")})
+                      word.removeprefix("scipy.special."), word.replace("bottleneck.", "bn.")})
     return {kernel.name for kernel in kernels.values() if kernel.operation in names or kernel.numpy_call in names}
 
 

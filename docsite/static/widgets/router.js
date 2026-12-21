@@ -1554,6 +1554,60 @@ const STATEMENTS = [
         note: "On ARM64, non-power-of-two smooth 2D shapes go to NumPy." },
     ],
   },
+  { // hook_loop.c loop_scipy_erf_f64 / loop_scipy_erf_f32 under install(inexact=True) (docs/scipy-special-design.md).
+    family: ELEM, code: "scipy.special.erf(x)", array: "x", sizes: false, fallback: "scipy",
+    layouts: [{ label: "contiguous", ok: true }, { label: "strided, x[::2]", ok: false }],
+    types: [T("float64", inexactKernel("erf_inexact_f64")), T("float32", inexactKernel("erf_inexact_f32")), OTHER],
+    typeText: "float64 takes erf_inexact_f64 and float32 takes erf_inexact_f32 under install(inexact=True)",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: false, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "loop", note: LOOP_NOTE,
+        checks: (c) => [
+          check("install(inexact=True) was asked for: default install() does not hook scipy.special", Boolean(c.extra.inexact)),
+          check("scipy.special was imported, before install(inexact=True) or after it", true),
+          check("the output does not step by zero, and is x itself or shares no memory with it", true),
+        ],
+        serve: (c) => kernel(c.type.label === "float32" ? "erf_inexact_f32" : "erf_inexact_f64", c.layoutOk
+          ? "clean-room SIMD minimax erf, zero FP flags, quieted NaN"
+          : "clean-room SIMD erf on blocks of 256 gathered from strided x") },
+    ],
+  },
+  { // hook_loop.c loop_scipy_erfc_f64 / loop_scipy_erfc_f32 under install(inexact=True) (docs/scipy-special-design.md).
+    family: ELEM, code: "scipy.special.erfc(x)", array: "x", sizes: false, fallback: "scipy",
+    layouts: [{ label: "contiguous", ok: true }, { label: "strided, x[::2]", ok: false }],
+    types: [T("float64", inexactKernel("erfc_inexact_f64")), T("float32", inexactKernel("erfc_inexact_f32")), OTHER],
+    typeText: "float64 takes erfc_inexact_f64 and float32 takes erfc_inexact_f32 under install(inexact=True)",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: false, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "loop", note: LOOP_NOTE,
+        checks: (c) => [
+          check("install(inexact=True) was asked for: default install() does not hook scipy.special", Boolean(c.extra.inexact)),
+          check("scipy.special was imported, before install(inexact=True) or after it", true),
+          check("the output does not step by zero, and is x itself or shares no memory with it", true),
+        ],
+        serve: (c) => kernel(c.type.label === "float32" ? "erfc_inexact_f32" : "erfc_inexact_f64", c.layoutOk
+          ? "clean-room TwoProd compensated erfc with subnormal slow path, zero FP flags"
+          : "clean-room SIMD erfc on blocks of 256 gathered from strided x") },
+    ],
+  },
+  { // hook_loop.c loop_scipy_expit_f64 / loop_scipy_expit_f32 under install(inexact=True) (docs/scipy-special-design.md).
+    family: ELEM, code: "scipy.special.expit(x)", array: "x", sizes: false, fallback: "scipy",
+    layouts: [{ label: "contiguous", ok: true }, { label: "strided, x[::2]", ok: false }],
+    types: [T("float64", inexactKernel("expit_inexact_f64")), T("float32", inexactKernel("expit_inexact_f32")), OTHER],
+    typeText: "float64 takes expit_inexact_f64 and float32 takes expit_inexact_f32 under install(inexact=True)",
+    extra: { label: "Installed with", options: [{ label: "install()", ok: false, inexact: false }, { label: "install(inexact=True)", ok: true, inexact: true }] },
+    path: [
+      { hook: "loop", note: LOOP_NOTE,
+        checks: (c) => [
+          check("install(inexact=True) was asked for: default install() does not hook scipy.special", Boolean(c.extra.inexact)),
+          check("scipy.special was imported, before install(inexact=True) or after it", true),
+          check("the output does not step by zero, and is x itself or shares no memory with it", true),
+        ],
+        serve: (c) => kernel(c.type.label === "float32" ? "expit_inexact_f32" : "expit_inexact_f64", c.layoutOk
+          ? "clean-room SIMD exp(-x) + 1/(1+e) with subnormal slow path, zero FP flags"
+          : "clean-room SIMD expit on blocks of 256 gathered from strided x") },
+    ],
+  },
   { // hook_bottleneck.c call_nanmean and the column kernels.
     family: BN, code: "bn.nanmean(a, axis=0)", array: "a", sizes: false, fallback: "bottleneck",
     types: [T("float64", kernel("nanmean_cols_f64")), OTHER], typeText: "elements are float64",

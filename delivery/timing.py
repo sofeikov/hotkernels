@@ -38,6 +38,7 @@ from hotkernels.hooks import (
     HAS_INPLACE_LOOPS,
     HAS_POWER_INEXACT,
     HAS_REMAINDER_LOOP,
+    HAS_SCIPY_INEXACT,
     HAS_UNARY_INEXACT,
     LEXSORT_MIN_N,
     NONZERO_1D,
@@ -1007,6 +1008,33 @@ EXP_INEXACT_F32 = "exp_inexact_f32" if HAS_UNARY_INEXACT else None
 LOG_INEXACT_F32 = "log_inexact_f32" if HAS_UNARY_INEXACT else None
 TANH_INEXACT_F32 = "tanh_inexact_f32" if HAS_UNARY_INEXACT else None
 ARCTAN2_INEXACT_F32 = "arctan2_inexact_f32" if HAS_UNARY_INEXACT else None
+ERF_INEXACT_F64 = "erf_inexact_f64" if HAS_SCIPY_INEXACT else None
+ERFC_INEXACT_F64 = "erfc_inexact_f64" if HAS_SCIPY_INEXACT else None
+EXPIT_INEXACT_F64 = "expit_inexact_f64" if HAS_SCIPY_INEXACT else None
+ERF_INEXACT_F32 = "erf_inexact_f32" if HAS_SCIPY_INEXACT else None
+ERFC_INEXACT_F32 = "erfc_inexact_f32" if HAS_SCIPY_INEXACT else None
+EXPIT_INEXACT_F32 = "expit_inexact_f32" if HAS_SCIPY_INEXACT else None
+
+
+def _scipy_erf(x: np.ndarray) -> np.ndarray:
+    """Run `scipy.special.erf(x)`."""
+    import scipy.special as sp
+
+    return sp.erf(x)
+
+
+def _scipy_erfc(x: np.ndarray) -> np.ndarray:
+    """Run `scipy.special.erfc(x)`."""
+    import scipy.special as sp
+
+    return sp.erfc(x)
+
+
+def _scipy_expit(x: np.ndarray) -> np.ndarray:
+    """Run `scipy.special.expit(x)`."""
+    import scipy.special as sp
+
+    return sp.expit(x)
 
 
 def _positive_f32(n: int) -> tuple[np.ndarray]:
@@ -1302,6 +1330,18 @@ TAKEN: tuple[Timed, ...] = (
     Timed("exp", "np.exp(x)", "float32", partial(_floats, np.float32), np.exp, EXP_INEXACT_F32, inexact=True),
     Timed("log", "np.log(x)", "float32", _positive_f32, np.log, LOG_INEXACT_F32, inexact=True),
     Timed("tanh", "np.tanh(x)", "float32", partial(_floats, np.float32), np.tanh, TANH_INEXACT_F32, inexact=True),
+    Timed("erf", "scipy.special.erf(x)", "float64", partial(_floats, np.float64), _scipy_erf, ERF_INEXACT_F64,
+          inexact=True),
+    Timed("erfc", "scipy.special.erfc(x)", "float64", partial(_floats, np.float64), _scipy_erfc, ERFC_INEXACT_F64,
+          inexact=True),
+    Timed("expit", "scipy.special.expit(x)", "float64", partial(_floats, np.float64), _scipy_expit, EXPIT_INEXACT_F64,
+          inexact=True),
+    Timed("erf", "scipy.special.erf(x)", "float32", partial(_floats, np.float32), _scipy_erf, ERF_INEXACT_F32,
+          inexact=True),
+    Timed("erfc", "scipy.special.erfc(x)", "float32", partial(_floats, np.float32), _scipy_erfc, ERFC_INEXACT_F32,
+          inexact=True),
+    Timed("expit", "scipy.special.expit(x)", "float32", partial(_floats, np.float32), _scipy_expit, EXPIT_INEXACT_F32,
+          inexact=True),
     Timed("arctan2", "np.arctan2(y, x)", "float32", _two_f32, np.arctan2, ARCTAN2_INEXACT_F32, inexact=True),
     Timed("power", "x ** 3", "float64", _positive_floats, lambda x: x**3, POW_INT_INEXACT_F64, inexact=True),
     Timed("power", "x ** 7", "float64", _positive_floats, lambda x: x**7, POW_INT_INEXACT_F64, inexact=True),

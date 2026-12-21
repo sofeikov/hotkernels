@@ -1159,6 +1159,10 @@ def _indexed_shape(operation: Callable[..., Any], args: tuple, kwargs: dict) -> 
     quick = _positions_shape(args[0].shape, items, isinstance(index, tuple))
     if quick is not None:
         return quick
+    if (len(items) == 1 and type(items[0]) is Node and items[0].dtype == np.bool_
+            and items[0].shape == args[0].shape and len(args[0].shape) >= 1
+            and graph.is_known(args[0].shape) and 0 not in args[0].shape):
+        return (graph.unknown_length(items[0]),)
     stood_in = tuple(index_stand_in(item) for item in items)
     shape = np.broadcast_to(np.zeros((), NO_SIZE), args[0].shape)[stood_in if isinstance(index, tuple) else stood_in[0]].shape
     mark = next((index_mark(item) for item in items if index_mark(item) is not None), None)

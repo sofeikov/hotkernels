@@ -2486,6 +2486,19 @@ def _in_place(apply: Callable[[Any, Any], Any], symbol: str, ufunc: np.ufunc) ->
             if _number_operands(self, other):
                 return _on_numbers(NUMBER_OPERATORS[ufunc], ufunc, (self, other), sys._getframe(1), apply)
             return _defer_or_call(ufunc, ufunc.__name__, f"np.{ufunc.__name__}", (self, other), sys._getframe(1))
+        # Materialize an unexposed symbolic Constant on the first in-place write against a
+        # computed dense operand when `at_once_below` is active, so repeated updates (`density += ...`)
+        # stay on `_core.c`'s `ufunc_into_now` fast path instead of building a deferred chain.
+        if (_at_once_limit > 0 and not graph._pending and graph.observer is None and not self._steps
+                and node.operation is None and node.failure is None and not node.strict
+                and node.rep == compressed.RepKind.SYMBOLIC and type(node.value) is compressed.Constant):
+            other_node = other._node if isinstance(other, LazyArray) else None
+            if other_node is None or (other_node.operation is None and other_node.failure is None
+                                      and not other_node.strict and other_node.rep == compressed.RepKind.DENSE):
+                compressed.materialize_node(node, expose=False)
+                other_val = other_node.value if other_node is not None else other
+                result = apply(node.value, other_val)
+                return self if result is node.value else LazyArray(graph.leaf(result, symbol, graph.AT_ONCE, node.strict))
         if _may_defer_write(self) and _fits_elementwise(apply, self, (other,)):
             # Drop our local ref to the old node before `_defer_write` can run a
             # watermark flush, so `_old_contents` sees no spare ref and writes in place.
