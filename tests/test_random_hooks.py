@@ -1,8 +1,11 @@
 """Stream-exactness, state-parity, and thread-safety tests for random hooks."""
 from __future__ import annotations
 
+import hashlib
+import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -17,6 +20,10 @@ NORMAL_SCALE = 2.718281828459045
 # FMA-sensitive bounds for Generator.uniform.
 UNIFORM_LOW = -2.718281828459045
 UNIFORM_HIGH = 3.141592653589793
+# Scale for Generator.exponential whose products round.
+EXPONENTIAL_SCALE = 2.718281828459045
+# Where the exponential Ziggurat's tail begins: a value above it came from `log1p`.
+EXPONENTIAL_TAIL = 7.697117470131050
 # Seeds used across stream and chained tests.
 STREAM_SEED = 631
 MIXED_SEEDS = (0, 1, 42, 631)
@@ -24,8 +31,14 @@ MIXED_SEEDS = (0, 1, 42, 631)
 THREAD_COUNT = 4
 THREAD_REPS = 16
 THREAD_DRAW_SIZE = 512
-# Fewest elements the hooks take (UNIFORM_MIN_N and RANDOM_MIN_N in hook_random.c).
+# Fewest elements the hooks take (STANDARD_NORMAL_MIN_N and the others in hook_random.c).
 MIN_N = 256
+# The loops of hook_random.c, by the name report() gives them.
+KERNELS = ("standard_normal_f64", "standard_normal_f32", "normal_f64", "random_f64", "random_f32", "uniform_f64",
+           "standard_exponential_f64", "standard_exponential_f32", "exponential_f64")
+# The header with the frozen Ziggurat tables, and the C types of its arrays.
+TABLES_H = Path(__file__).resolve().parents[1] / "hotkernels/src/hotkernels/_binding/ziggurat_tables.h"
+TABLE_TYPES = {"double": np.float64, "uint64_t": np.uint64, "float": np.float32, "uint32_t": np.uint32}
 # Element counts around the threshold and around the loops' four words per step.
 EDGE_SIZES = (*range(MIN_N - 2, MIN_N + 18), 511, 512, 513, 1023, 4099)
 
@@ -48,8 +61,9 @@ def _draw_stream(seed: int, kind: str) -> tuple[np.ndarray, dict, np.ndarray, np
 
     Args:
         seed: Seed passed to `np.random.default_rng`.
-        kind: One of `"random"`, `"random_f32"`, `"uniform"`, `"normal"`, or
-            `"standard_normal_f32"`.
+        kind: One of `"random"`, `"random_f32"`, `"uniform"`, `"normal"`,
+            `"standard_normal_f32"`, `"standard_exponential"`,
+            `"standard_exponential_f32"`, or `"exponential"`.
 
     Returns:
         Tuple of (main array, post-call `bit_generator.state`, trailing float32
@@ -68,6 +82,13 @@ def _draw_stream(seed: int, kind: str) -> tuple[np.ndarray, dict, np.ndarray, np
         out = rng.normal(NORMAL_LOC, NORMAL_SCALE, size=STREAM_N)
     elif kind == "standard_normal_f32":
         out = rng.standard_normal(STREAM_N, dtype=np.float32)
+    elif kind == "standard_exponential":
+        out = rng.standard_exponential(STREAM_N)
+    elif kind == "standard_exponential_f32":
+        rng.integers(0, 1000, size=1, dtype=np.uint32)
+        out = rng.standard_exponential(STREAM_N, dtype=np.float32)
+    elif kind == "exponential":
+        out = rng.exponential(EXPONENTIAL_SCALE, size=STREAM_N)
     else:
         raise ValueError(f"Unknown kind: {kind}")
     state = rng.bit_generator.state
@@ -76,7 +97,8 @@ def _draw_stream(seed: int, kind: str) -> tuple[np.ndarray, dict, np.ndarray, np
     return out, state, tail_f32, tail_u32
 
 
-@pytest.mark.parametrize("kind", ("random", "random_f32", "uniform", "normal", "standard_normal_f32"))
+@pytest.mark.parametrize("kind", ("random", "random_f32", "uniform", "normal", "standard_normal_f32",
+                                  "standard_exponential", "standard_exponential_f32", "exponential"))
 def test_stream_exact_10m(kind: str) -> None:
     """Verify 10M-draw bit-exact stream parity and post-call PCG64 state.
 
@@ -98,6 +120,9 @@ def test_stream_exact_10m(kind: str) -> None:
         neg_zero_bits = np.uint32(0x80000000)
         assert np.any(_bits(ref_out) == neg_zero_bits)
         assert np.array_equal(_bits(got_out) == neg_zero_bits, _bits(ref_out) == neg_zero_bits)
+    if kind.startswith("standard_exponential"):
+        # Confirm the stream reaches the Ziggurat's tail.
+        assert np.count_nonzero(ref_out > EXPONENTIAL_TAIL) > 1000
 
 
 def _run_mixed_sequence(seed: int) -> tuple[list[np.ndarray], list[dict]]:
@@ -129,6 +154,10 @@ def _run_mixed_sequence(seed: int) -> tuple[list[np.ndarray], list[dict]]:
     record(rng.uniform(size=(13, 21)))
     record(rng.random(258, dtype=np.float32))
     record(rng.normal(-0.0, 0.0, size=259))
+    record(rng.standard_exponential(257, dtype=np.float32))
+    record(rng.standard_exponential(511))
+    record(rng.standard_exponential(33, dtype=np.float32, method="inv"))
+    record(rng.exponential(EXPONENTIAL_SCALE, size=(13, 23)))
 
     out_c_f64 = np.empty((16, 20), dtype=np.float64, order="C")
     rng.random(out=out_c_f64)
@@ -151,6 +180,10 @@ def _run_mixed_sequence(seed: int) -> tuple[list[np.ndarray], list[dict]]:
     out_f_f32 = np.empty((16, 21), dtype=np.float32, order="F")
     rng.standard_normal(dtype=np.float32, out=out_f_f32)
     record(out_f_f32)
+
+    out_exp_f32 = np.empty((19, 17), dtype=np.float32, order="F")
+    rng.standard_exponential(dtype=np.float32, out=out_exp_f32)
+    record(out_exp_f32)
 
     record(rng.standard_normal(15, dtype=np.float32))
     record(rng.integers(0, 1000, size=7, dtype=np.uint32))
@@ -226,7 +259,7 @@ def _check_calls(checks: list[Checked]) -> None:
                 got = _run_call(call, cached)
                 after = {row.name: row.calls for row in hotkernels.report().kernels}
                 assert got == expected[name, cached], (name, cached)
-                served = {name for name in ("random_f64", "random_f32", "uniform_f64") if after[name] > before[name]}
+                served = {name for name in KERNELS if after[name] > before[name]}
                 assert served == ({kernel} if kernel else set()), (name, cached)
 
 
@@ -238,7 +271,49 @@ def test_sizes_around_the_threshold() -> None:
         checks.append((f"random, {n}", lambda rng, n=n: rng.random(n, dtype=np.float32), "random_f32" if taken else None))
         checks.append((f"uniform, {n}", lambda rng, n=n: rng.uniform(UNIFORM_LOW, UNIFORM_HIGH, n),
                        "uniform_f64" if taken else None))
+        checks.append((f"standard_normal, {n}", lambda rng, n=n: rng.standard_normal(n, dtype=np.float32),
+                       "standard_normal_f32" if taken else None))
+        for dtype, kernel in ((np.float64, "standard_exponential_f64"), (np.float32, "standard_exponential_f32")):
+            checks.append((f"standard_exponential {kernel}, {n}",
+                           lambda rng, n=n, t=dtype: rng.standard_exponential(n, dtype=t), kernel if taken else None))
+        checks.append((f"exponential, {n}", lambda rng, n=n: rng.exponential(EXPONENTIAL_SCALE, n),
+                       "exponential_f64" if taken else None))
     _check_calls(checks)
+
+
+# Element counts and seeds of the short draws below. Together they put rejections
+# in every lane, beside each other, and at the end of the output.
+SHORT_SIZES = (MIN_N, MIN_N + 1, MIN_N + 7, MIN_N + 9)
+SHORT_SEEDS = 400
+
+
+@pytest.mark.parametrize("name", ("standard_normal", "standard_exponential", "standard_exponential_f64"))
+def test_many_short_ziggurat_draws(name: str) -> None:
+    """Verify bits and state of short Ziggurat draws from many seeds, with and without a cached half word.
+
+    A long stream meets each way a draw can end only once; many short ones meet
+    all of them, rejections among the last elements included.
+
+    Args:
+        name: The method, on float32 unless the name ends in `_f64`.
+    """
+    dtype = np.float64 if name.endswith("_f64") else np.float32
+    method = name.removesuffix("_f64")
+
+    def draw() -> list[tuple[bytes, dict]]:
+        """Return the bytes and the final state of every draw."""
+        results = []
+        for seed in range(SHORT_SEEDS):
+            rng = np.random.default_rng(seed)
+            for n in SHORT_SIZES:
+                array = getattr(rng, method)(n, dtype=dtype)
+                results.append((array.tobytes(), rng.bit_generator.state))
+        return results
+
+    hotkernels.uninstall()
+    expected = draw()
+    with hotkernels.enabled():
+        assert draw() == expected
 
 
 def test_random_f32_out() -> None:
@@ -254,6 +329,46 @@ def test_random_f32_out() -> None:
     out = np.empty((17, 19), np.float32)
     with hotkernels.enabled():
         assert np.random.default_rng(0).random(dtype=np.float32, out=out) is out
+
+
+def test_standard_exponential_out() -> None:
+    """Verify `standard_exponential` fills `out=` in memory order, in both orders, and returns it."""
+    checks: list[Checked] = []
+    for dtype, kernel in ((np.float64, "standard_exponential_f64"), (np.float32, "standard_exponential_f32")):
+        for shape in ((16, 20), (17, 19), (5, 7, 11)):
+            for order in ("C", "F"):
+                checks.append((f"{kernel} {shape} {order}, out only", lambda rng, s=shape, o=order, t=dtype:
+                               rng.standard_exponential(dtype=t, out=np.empty(s, t, order=o)), kernel))
+                checks.append((f"{kernel} {shape} {order}, size and out", lambda rng, s=shape, o=order, t=dtype:
+                               rng.standard_exponential(s, t, "zig", np.empty(s, t, order=o)), kernel))
+    _check_calls(checks)
+    out = np.empty((17, 19))
+    with hotkernels.enabled():
+        assert np.random.default_rng(0).standard_exponential(out=out) is out
+
+
+# Scales `exponential` serves: zero, both ends of what a double holds, and the
+# scalar types the hook reads.
+SCALE_TAKEN = (0.0, 1.0, 5e-324, 1.7e308, 3, 2**53 + 1, np.float64(0.1), np.float32(0.1), np.int64(2**62 + 1),
+               np.int32(3))
+
+# Scales NumPy raises on, and scales it accepts that the hook does not read.
+SCALE_LEFT = (-1.0, -0.0, float("nan"), float("inf"), float("-inf"), 10**400, "1", None, 1 + 0j,
+              True, np.bool_(True), np.float16(0.1), np.uint64(3), np.longdouble(0.5), np.array(0.5), np.ones(500),
+              [1.0] * 500, np.ones(3))
+
+
+@pytest.mark.parametrize(("scales", "kernel"), ((SCALE_TAKEN, "exponential_f64"), (SCALE_LEFT, None)),
+                         ids=("taken", "left"))
+def test_exponential_scales(scales: tuple[object, ...], kernel: str | None) -> None:
+    """Verify the scales the hook reads, and that others give NumPy's result or error.
+
+    Args:
+        scales: Values of `scale`.
+        kernel: Counter of the loop that must serve them, or None.
+    """
+    _check_calls([(f"{index}: {scale!r}", lambda rng, scale=scale: rng.exponential(scale, 500), kernel)
+                  for index, scale in enumerate(scales)])
 
 
 # Bounds `uniform` serves: equal ones, signed zeros, the scalar types the hook
@@ -312,6 +427,36 @@ CALLS_LEFT: dict[str, Callable[[np.random.Generator], object]] = {
     "random, zero-dimensional out=": lambda rng: rng.random(dtype=np.float32, out=np.empty((), np.float32)),
     "random, small out=": lambda rng: rng.random(dtype=np.float32, out=np.empty(MIN_N - 1, np.float32)),
     "random, out= is a list": lambda rng: rng.random(dtype=np.float32, out=[0.0] * 500),
+    "standard_exponential, method='inv'": lambda rng: rng.standard_exponential(500, method="inv"),
+    "standard_exponential, method='inv', float32": lambda rng: rng.standard_exponential(500, np.float32, "inv"),
+    "standard_exponential, unknown method": lambda rng: rng.standard_exponential(500, method="Zig"),
+    "standard_exponential, method=None": lambda rng: rng.standard_exponential(500, method=None),
+    "standard_exponential, method of a str subclass": lambda rng: rng.standard_exponential(500, method=np.str_("zig")),
+    "standard_exponential, no size": lambda rng: rng.standard_exponential(),
+    "standard_exponential, no size, float32": lambda rng: rng.standard_exponential(dtype=np.float32),
+    "standard_exponential, size=()": lambda rng: rng.standard_exponential(()),
+    "standard_exponential, size=0": lambda rng: rng.standard_exponential(0),
+    "standard_exponential, size=-1": lambda rng: rng.standard_exponential(-1),
+    "standard_exponential, size is a list": lambda rng: rng.standard_exponential([20, 20]),
+    "standard_exponential, float16": lambda rng: rng.standard_exponential(500, np.float16),
+    "standard_exponential, other byte order": lambda rng: rng.standard_exponential(500, ">f8"),
+    "standard_exponential, out= of another type": lambda rng: rng.standard_exponential(out=np.empty(500, np.float32)),
+    "standard_exponential, out= of another shape": lambda rng: rng.standard_exponential(
+        (10, 40), out=np.empty((40, 10))),
+    "standard_exponential, strided out=": lambda rng: rng.standard_exponential(out=np.empty(1000)[::2]),
+    "standard_exponential, misaligned out=": lambda rng: rng.standard_exponential(
+        out=np.zeros(4001, np.uint8)[1:].view(np.float64)),
+    "standard_exponential, small out=": lambda rng: rng.standard_exponential(out=np.empty(MIN_N - 1)),
+    "standard_exponential, too many arguments": lambda rng: rng.standard_exponential(500, np.float64, "zig", None, 1),
+    "standard_exponential, unknown argument": lambda rng: rng.standard_exponential(500, scale=2.0),
+    "exponential, no size": lambda rng: rng.exponential(2.0),
+    "exponential, size=()": lambda rng: rng.exponential(size=()),
+    "exponential, size=0": lambda rng: rng.exponential(size=0),
+    "exponential, size=-1": lambda rng: rng.exponential(size=-1),
+    "exponential, size is a list": lambda rng: rng.exponential(size=[20, 20]),
+    "exponential, size is a NumPy integer": lambda rng: rng.exponential(size=np.int64(500)),
+    "exponential, out=": lambda rng: rng.exponential(size=500, out=np.empty(500)),
+    "exponential, argument given twice": lambda rng: rng.exponential(1.0, 500, scale=1.0),
 }
 
 
@@ -328,29 +473,39 @@ def test_bound_methods_captured_before_install() -> None:
     ref_n = rng_ref.normal(NORMAL_LOC, NORMAL_SCALE, size=512)
     ref_s32 = rng_ref.standard_normal(512, dtype=np.float32)
     ref_u = rng_ref.uniform(UNIFORM_LOW, UNIFORM_HIGH, 512)
+    ref_e = rng_ref.standard_exponential(512)
+    ref_x = rng_ref.exponential(EXPONENTIAL_SCALE, 512)
 
     rng_hk = np.random.default_rng(STREAM_SEED)
     bound_r = rng_hk.random
     bound_n = rng_hk.normal
     bound_s32 = rng_hk.standard_normal
     bound_u = rng_hk.uniform
+    bound_e = rng_hk.standard_exponential
+    bound_x = rng_hk.exponential
 
     with hotkernels.enabled():
         got_r = bound_r(512)
         got_n = bound_n(NORMAL_LOC, NORMAL_SCALE, size=512)
         got_s32 = bound_s32(512, dtype=np.float32)
         got_u = bound_u(UNIFORM_LOW, UNIFORM_HIGH, 512)
+        got_e = bound_e(512)
+        got_x = bound_x(EXPONENTIAL_SCALE, 512)
         rep = hotkernels.report()
 
     assert np.array_equal(_bits(got_r), _bits(ref_r))
     assert np.array_equal(_bits(got_n), _bits(ref_n))
     assert np.array_equal(_bits(got_s32), _bits(ref_s32))
     assert np.array_equal(_bits(got_u), _bits(ref_u))
+    assert np.array_equal(_bits(got_e), _bits(ref_e))
+    assert np.array_equal(_bits(got_x), _bits(ref_x))
     counts = {row.name: row.calls for row in rep.kernels}
     assert counts["random_f64"] >= 1
     assert counts["normal_f64"] >= 1
     assert counts["standard_normal_f32"] >= 1
     assert counts["uniform_f64"] >= 1
+    assert counts["standard_exponential_f64"] >= 1
+    assert counts["exponential_f64"] >= 1
 
 
 def test_multithreaded_shared_generator() -> None:
@@ -360,7 +515,7 @@ def test_multithreaded_shared_generator() -> None:
     def worker(idx: int) -> bool:
         """Issue interleaved draws of every hooked method."""
         for step in range(THREAD_REPS):
-            choice = (idx + step) % 6
+            choice = (idx + step) % 8
             if choice == 0:
                 arr = rng.random(THREAD_DRAW_SIZE)
             elif choice == 1:
@@ -371,6 +526,10 @@ def test_multithreaded_shared_generator() -> None:
                 arr = rng.random(THREAD_DRAW_SIZE + 1, dtype=np.float32)
             elif choice == 4:
                 arr = rng.uniform(-1.0, 1.0, THREAD_DRAW_SIZE)
+            elif choice == 5:
+                arr = rng.standard_exponential(THREAD_DRAW_SIZE + 1, dtype=np.float32)
+            elif choice == 6:
+                arr = rng.exponential(2.0, THREAD_DRAW_SIZE)
             else:
                 arr = rng.standard_normal(THREAD_DRAW_SIZE)
             if not np.all(np.isfinite(arr)):
@@ -381,3 +540,25 @@ def test_multithreaded_shared_generator() -> None:
         with ThreadPoolExecutor(max_workers=THREAD_COUNT) as pool:
             results = list(pool.map(worker, range(THREAD_COUNT)))
     assert all(results)
+
+
+def test_ziggurat_tables_are_numpys() -> None:
+    """Verify every table of ziggurat_tables.h against its recorded digest and the installed NumPy.
+
+    NumPy ships the compiled object the tables come from, `libnpyrandom.a`, and
+    each must be in it byte for byte.
+    """
+    text = TABLES_H.read_text(encoding="ascii")
+    digests = dict(re.findall(r"^//   (\w+): ([0-9a-f]{64})$", text, re.MULTILINE))
+    arrays = re.findall(r"static const (\w+) hk_zig_(\w+)\[256\] = \{(.*?)\};", text, re.DOTALL)
+    assert len(arrays) == len(digests) == 12
+    library = Path(np.random.__file__).parent / "lib" / "libnpyrandom.a"
+    compiled = library.read_bytes() if library.exists() else None
+    for c_type, short_name, body in arrays:
+        dtype = TABLE_TYPES[c_type]
+        items = [item.strip() for item in body.split(",") if item.strip()]
+        values = [float.fromhex(item.rstrip("f")) if "p" in item else int(item.rstrip("UL"), 16) for item in items]
+        data = np.array(values, dtype=dtype).tobytes()
+        name = short_name.removesuffix("_f") + ("_float" if dtype in (np.float32, np.uint32) else "_double")
+        assert hashlib.sha256(data).hexdigest() == digests[name], name
+        assert compiled is None or data in compiled, name

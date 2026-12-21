@@ -250,13 +250,16 @@ PROBE_ATAN2_SPECIALS = (
 )
 
 # Fewest elements for which `rng.standard_normal`, `rng.normal`, `rng.uniform`,
-# and `rng.random` take their fused 4-way PCG64 loops (hook_random.c).
+# `rng.standard_exponential`, `rng.exponential`, and `rng.random` take their fused
+# 4-way PCG64 loops (hook_random.c).
 STANDARD_NORMAL_MIN_N = 256
 NORMAL_MIN_N = 256
 UNIFORM_MIN_N = 256
+STANDARD_EXPONENTIAL_MIN_N = 256
+EXPONENTIAL_MIN_N = 256
 RANDOM_MIN_N = 256
-# Seed, sizes, and FMA-sensitive normal and uniform parameters for the random
-# probes.
+# Seed, sizes, and FMA-sensitive normal, uniform and exponential parameters for
+# the random probes.
 PROBE_RANDOM_SEED = 584
 PROBE_RANDOM_N = 1024
 PROBE_RANDOM_F32_N = 2048
@@ -266,6 +269,11 @@ PROBE_NORMAL_LOC = 3.141592653589793
 PROBE_NORMAL_SCALE = 2.718281828459045
 PROBE_UNIFORM_LOW = -2.718281828459045
 PROBE_UNIFORM_HIGH = 3.141592653589793
+PROBE_EXPONENTIAL_SCALE = 2.718281828459045
+# Seed and size of an exponential draw whose values include the Ziggurat's tail,
+# which one draw in 2,200 reaches, on both element types.
+PROBE_EXPONENTIAL_SEED = 591
+PROBE_EXPONENTIAL_N = 2048
 
 # Element count of a probe array. Large enough for every size threshold in
 # the binding, small enough that install() stays fast.
@@ -2952,6 +2960,45 @@ def _random_uniform() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     return a, b, c, tail
 
 
+def _random_standard_exponential(dtype: type) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Probe `random.standard_exponential` with wedge and tail rejections.
+
+    The odd draw follows a single `uint32`, so on float32 it starts from a cached
+    half word. The trailing draws are below STANDARD_EXPONENTIAL_MIN_N or not
+    hooked, so NumPy serves them and any drift in the state fails the probe.
+
+    Args:
+        dtype: `np.float64` or `np.float32`.
+
+    Returns:
+        1D draw, odd 1D draw after a `uint32`, `out=` buffer, trailing draw of
+        `dtype`, and trailing uint32 draw.
+    """
+    rng = np.random.default_rng(PROBE_EXPONENTIAL_SEED)
+    a = rng.standard_exponential(PROBE_EXPONENTIAL_N, dtype=dtype)
+    rng.integers(0, 1000, size=1, dtype=np.uint32)
+    b = rng.standard_exponential(PROBE_RANDOM_N + 1, dtype=dtype, method="zig")
+    out = np.empty(PROBE_RANDOM_SHAPE, dtype=dtype)
+    rng.standard_exponential(dtype=dtype, out=out)
+    tail = rng.standard_exponential(PROBE_RANDOM_TAIL, dtype=dtype)
+    tail_u32 = rng.integers(0, 1000, size=PROBE_RANDOM_TAIL, dtype=np.uint32)
+    return a, b, out, tail, tail_u32
+
+
+def _random_exponential() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Probe the `random.exponential` hook with an inexact scale and a zero one.
+
+    Returns:
+        1D draw, 2D draw, `scale=0.0` draw, and trailing NumPy draw.
+    """
+    rng = np.random.default_rng(PROBE_EXPONENTIAL_SEED)
+    a = rng.exponential(PROBE_EXPONENTIAL_SCALE, size=PROBE_EXPONENTIAL_N)
+    b = rng.exponential(0.1, size=PROBE_RANDOM_SHAPE)
+    c = rng.exponential(0.0, size=PROBE_RANDOM_N)
+    tail = rng.exponential(2.0, size=PROBE_RANDOM_TAIL)
+    return a, b, c, tail
+
+
 # Every hook, in the order install() applies them: the deepest first.
 HOOKS: tuple[Hook, ...] = (
     Hook("slot.argmax.f32", TYPE_SLOT, (Probe("argmax_f32", partial(_argext_method, np.float32, "argmax", 1.0)),)),
@@ -3417,6 +3464,11 @@ HOOKS: tuple[Hook, ...] = (
         Probe("random_f32", _random_random_f32),
     )),
     Hook("random.uniform", FUNCTION, (Probe("uniform_f64", _random_uniform),)),
+    Hook("random.standard_exponential", FUNCTION, (
+        Probe("standard_exponential_f64", partial(_random_standard_exponential, np.float64)),
+        Probe("standard_exponential_f32", partial(_random_standard_exponential, np.float32)),
+    )),
+    Hook("random.exponential", FUNCTION, (Probe("exponential_f64", _random_exponential),)),
     # The ufunc lane, last: the inner-loop hooks above can change which loop
     # NumPy hands it.
     Hook("ufunc.call", UFUNC, (
@@ -3814,4 +3866,10 @@ KERNELS: tuple[KernelInfo, ...] = (
                ("random.random",), builtin=True),
     KernelInfo("uniform_f64", "rng.uniform", "float64", "uniform",
                ("random.uniform",), builtin=True),
+    KernelInfo("standard_exponential_f64", "rng.standard_exponential", "float64", "standard_exponential",
+               ("random.standard_exponential",), builtin=True),
+    KernelInfo("standard_exponential_f32", "rng.standard_exponential", "float32", "standard_exponential",
+               ("random.standard_exponential",), builtin=True),
+    KernelInfo("exponential_f64", "rng.exponential", "float64", "exponential",
+               ("random.exponential",), builtin=True),
 )
