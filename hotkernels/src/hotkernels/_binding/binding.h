@@ -185,8 +185,9 @@ typedef enum {
     // order puts NaT last (HK_KEYS_TIME).
     HK_ARGSORT_DATETIME, HK_ARGSORT_TIMEDELTA, HK_ARGSORT_DEFAULT_DATETIME, HK_ARGSORT_DEFAULT_TIMEDELTA,
     // numpy.random.Generator.standard_normal (float64/float32), normal (float64),
-    // and random (float64) on PCG64 (hook_random.c).
-    HK_STANDARD_NORMAL_F64, HK_STANDARD_NORMAL_F32, HK_NORMAL_F64, HK_RANDOM_F64,
+    // random (float64/float32), and uniform (float64) on PCG64 (hook_random.c).
+    HK_STANDARD_NORMAL_F64, HK_STANDARD_NORMAL_F32, HK_NORMAL_F64, HK_RANDOM_F64, HK_RANDOM_F32,
+    HK_UNIFORM_F64,
     HK_KERNEL_COUNT
 } hk_kernel;
 
@@ -204,8 +205,8 @@ typedef enum {
     HK_OP_FFT2, HK_OP_IFFT2, HK_OP_RFFT2, HK_OP_IRFFT2,
     // bottleneck's functions: a call counted here was left to bottleneck.
     HK_OP_BN_NANMEAN, HK_OP_BN_NANSTD, HK_OP_BN_NANMIN, HK_OP_BN_NANMAX, HK_OP_BN_NANMEDIAN,
-    // numpy.random.Generator.standard_normal, normal, and random (hook_random.c).
-    HK_OP_STANDARD_NORMAL, HK_OP_NORMAL, HK_OP_RANDOM,
+    // numpy.random.Generator.standard_normal, normal, random, and uniform (hook_random.c).
+    HK_OP_STANDARD_NORMAL, HK_OP_NORMAL, HK_OP_RANDOM, HK_OP_UNIFORM,
     HK_OPERATION_COUNT
 } hk_operation;
 
