@@ -40,11 +40,15 @@ from hotkernels.hooks import (
     CAST_I16_I64_MAX_N,
     CBRT,
     COS,
+    ERF,
+    ERFC,
     EXP,
+    EXPIT,
     HAS_ATAN2_INEXACT,
     HAS_FFT_INEXACT,
     HAS_INPLACE_LOOPS,
     HAS_POWER_INEXACT,
+    HAS_SCIPY_INEXACT,
     HAS_UNARY_INEXACT,
     HYPOT,
     LEXSORT_MIN_N,
@@ -12196,6 +12200,167 @@ def unary_inexact_cases(op: str) -> Iterator[Case]:
                            tolerance=case_tol)
 
 
+# ---------------------------------------- scipy.special unary inexact kernels
+
+# Tolerance floors covering `scipy.special.erfc`'s early flush to 0.0 on
+# [26.64, 27.3) where the kernel produces accurate subnormals.
+_SCIPY_ERFC_FLUSH_LO = 26.6
+_SCIPY_ERFC_FLUSH_HI = 27.3
+_SCIPY_ERFC_FLUSH_SCALE = 1e-294
+# Worst-case ULP gap vs `scipy.special.erf` float64 (5 ULP SciPy + 1 ULP kernel).
+_SCIPY_ERF_F64_ULP = 6
+# Worst-case ULP gap vs `scipy.special.erfc` float64 (509 ULP SciPy + 4 ULP kernel + margin).
+_SCIPY_ERFC_F64_ULP = 520
+# Sizes for SciPy large/in-place checks (matching unary inexact ops).
+_SCIPY_LARGE_SIZES = (4096, 16384)
+# Edge value tuples checked under `np.errstate(all=setting)` (none raise FP flags).
+_SCIPY_ERRSTATE_F64: dict[str, tuple[float, ...]] = {
+    ERF: (0.0, -0.0, 2.0**-28, -2.0**-28, 0.5, -0.5, 1.0, -1.0, 4.0, -4.0, 6.0, -6.0,
+          5e-324, -5e-324, float("inf"), float("-inf"), float("nan")),
+    ERFC: (0.0, -0.0, 0.5, -0.5, 1.904517906777301, 3.0, -3.0, -5.8635847487551684,
+           26.54, 26.64174755704633, 27.0, 27.285, 28.0, 5e-324, -5e-324,
+           float("inf"), float("-inf"), float("nan")),
+    EXPIT: (0.0, -0.0, 1e-15, -1e-15, 0.5, -0.5, 10.0, -10.0, 36.7368005696771,
+            -36.8143392042968, -708.0, -745.0, -1000.0, 1000.0, 5e-324, -5e-324,
+            float("inf"), float("-inf"), float("nan")),
+}
+_SCIPY_ERRSTATE_F32: dict[str, tuple[float, ...]] = {
+    ERF: (0.0, -0.0, 2.0**-14, -2.0**-14, 0.5, -0.5, 1.0, -1.0, 3.9, -3.9, 5.0, -5.0,
+          1e-40, -1e-40, float("inf"), float("-inf"), float("nan")),
+    ERFC: (0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 4.0, -4.0, 9.5, 10.0, 10.1, 12.0,
+           1e-40, -1e-40, float("inf"), float("-inf"), float("nan")),
+    EXPIT: (0.0, -0.0, 1e-8, -1e-8, 0.5, -0.5, 8.0, -8.0, 16.7, -16.700891,
+            -88.0, -104.0, -200.0, 200.0, 1e-40, -1e-40,
+            float("inf"), float("-inf"), float("nan")),
+}
+
+
+@dataclass(frozen=True)
+class _ErfF64Tolerance:
+    """Tolerance spec comparing `erf_inexact_f64` against `scipy.special.erf`."""
+
+    # Maximum allowed ULP difference against `scipy.special.erf`.
+    tolerance_ulp: int = _SCIPY_ERF_F64_ULP
+    # Unused relative-L2 bound (this tolerance is ULP-based).
+    tolerance_rel_l2: object = None
+    # Unused scale override (uses max(|expected|, |got|)).
+    tolerance_scale: object = None
+
+
+@dataclass(frozen=True)
+class _ErfcF64Tolerance:
+    """Tolerance spec comparing `erfc_inexact_f64` against `scipy.special.erfc`."""
+
+    # Maximum allowed ULP difference against `scipy.special.erfc`.
+    tolerance_ulp: int = _SCIPY_ERFC_F64_ULP
+    # Unused relative-L2 bound (this tolerance is ULP-based).
+    tolerance_rel_l2: object = None
+
+    @staticmethod
+    def tolerance_scale(x: np.ndarray) -> np.ndarray:
+        """Return `|math.erfc(v)|`, floored across SciPy's early-flush range."""
+        x_f64 = np.asarray(x, dtype=np.float64)
+        ref = np.array([math.erfc(v) for v in x_f64.tolist()], dtype=np.float64)
+        with np.errstate(invalid="ignore"):
+            in_flush = (x_f64 >= _SCIPY_ERFC_FLUSH_LO) & (x_f64 < _SCIPY_ERFC_FLUSH_HI)
+        return np.where(in_flush, np.maximum(np.abs(ref), _SCIPY_ERFC_FLUSH_SCALE), np.abs(ref))
+
+
+_SCIPY_ERF_F64_TOLERANCE = _ErfF64Tolerance()
+_SCIPY_ERFC_F64_TOLERANCE = _ErfcF64Tolerance()
+
+
+def _scipy_large(op: str, n: int, dtype: object) -> tuple[np.ndarray]:
+    """Build a large finite input covering all branches of a `scipy.special` kernel.
+
+    Args:
+        op: One of ERF, ERFC, EXPIT.
+        n: Element count.
+        dtype: `np.float64` or `np.float32`.
+
+    Returns:
+        A 1-tuple holding the input array.
+    """
+    rng = np.random.default_rng(SEED + n)
+    if op == ERFC:
+        hi = 11.0 if dtype == np.float32 else 28.0
+        lo = -5.0 if dtype == np.float32 else -7.0
+        return (rng.uniform(lo, hi, n).astype(dtype),)
+    if op == EXPIT:
+        bound = 110.0 if dtype == np.float32 else 760.0
+        return (rng.uniform(-bound, bound, n).astype(dtype),)
+    bound = 6.0 if dtype == np.float32 else 7.0
+    return (rng.uniform(-bound, bound, n).astype(dtype),)
+
+
+def _scipy_complex(n: int) -> tuple[np.ndarray]:
+    """Build a `complex128` array that must fall back to SciPy."""
+    rng = np.random.default_rng(SEED + n)
+    return (rng.standard_normal(n) + 1j * rng.standard_normal(n),)
+
+
+def scipy_inexact_cases(op: str) -> Iterator[Case]:
+    """Yield `delivery check` cases for one `scipy.special` op under `install(inexact=True)`.
+
+    Args:
+        op: One of ERF, ERFC, EXPIT.
+
+    Yields:
+        Cases covering value classes, errstate flags, large/in-place arrays,
+        partial overlap, layouts, and complex fallbacks.
+    """
+    import scipy.special as sp
+
+    ufunc = getattr(sp, op)
+    by_dtype = {"f64": f"{op}_inexact_f64", "f32": f"{op}_inexact_f32"}
+    tol_by_dtype = {
+        "f64": (_SCIPY_ERF_F64_TOLERANCE if op == ERF
+                else _SCIPY_ERFC_F64_TOLERANCE if op == ERFC
+                else spec("expit_inexact_f64")),
+        "f32": spec(f"{op}_inexact_f32"),
+    }
+    for dtype, kernel_name in by_dtype.items():
+        np_dt = np.float64 if dtype == "f64" else np.float32
+        kernel = kernel_name if HAS_SCIPY_INEXACT else None
+        tolerance = tol_by_dtype[dtype]
+        errstate_vals = _SCIPY_ERRSTATE_F64[op] if dtype == "f64" else _SCIPY_ERRSTATE_F32[op]
+        for n, _cls, label, make in value_arrays(dtype, arg="x"):
+            yield Case(op, f"scipy.special.{op}(x) {dtype} {label}", partial(_made, make),
+                       partial(_unary_call, ufunc), kernel, tolerance=tolerance)
+        for setting in ("raise", "warn", "ignore"):
+            yield Case(op, f"np.errstate(all={setting!r}) scipy.special.{op}(x) {dtype}",
+                       partial(_unary_arr, errstate_vals, np_dt),
+                       partial(_unary_errstate, ufunc, setting), kernel, tolerance=tolerance)
+        for n in _SCIPY_LARGE_SIZES:
+            yield Case(op, f"scipy.special.{op}(x) {dtype} n={n} large",
+                       partial(_scipy_large, op, n, np_dt),
+                       partial(_unary_call, ufunc), kernel, tolerance=tolerance)
+            yield Case(op, f"scipy.special.{op}(x, out=x) {dtype} n={n} in place",
+                       partial(_scipy_large, op, n, np_dt),
+                       partial(_unary_inplace, ufunc), kernel, tolerance=tolerance)
+        yield Case(op, f"scipy.special.{op}(x[1:], out=x[:-1]) {dtype} overlap",
+                   partial(_scipy_large, op, 64, np_dt),
+                   partial(_unary_overlap, ufunc), ANY, tolerance=tolerance)
+    for dtype in UNARY_INEXACT_SWEPT_TYPES:
+        for n in (0, *LAYOUT_SIZES):
+            for variant in variants_for(dtype, n):
+                if not HAS_SCIPY_INEXACT or n == 0:
+                    expect = None
+                    case_tol = None
+                elif dtype in by_dtype:
+                    expect = by_dtype[dtype] if variant.name in UNARY_INEXACT_TAKEN_LAYOUTS else ANY
+                    case_tol = tol_by_dtype["f64"] if "list" in variant.name else tol_by_dtype[dtype]
+                else:
+                    expect = ANY
+                    case_tol = tol_by_dtype["f64"]
+                yield Case(op, f"scipy.special.{op}(x) {dtype} n={n} layout={variant.name}",
+                           partial(_unary_built, dtype, n, variant),
+                           partial(_unary_call, ufunc), expect, tolerance=case_tol)
+    if op != EXPIT:
+        yield Case(op, f"scipy.special.{op}(z) complex128", partial(_scipy_complex, 64),
+                   partial(_unary_call, ufunc), None)
+
+
 # -------------------------------------------------- inexact float64 power
 
 # Exact scalar exponents left to NumPy's own fast paths.
@@ -16908,6 +17073,9 @@ INEXACT_OPERATIONS: dict[str, Callable[[], Iterator[Case]]] = {
     "log1p": partial(unary_inexact_cases, LOG1P),
     "tanh": partial(unary_inexact_cases, TANH),
     "tan": partial(unary_inexact_cases, TAN),
+    "erf": partial(scipy_inexact_cases, ERF),
+    "erfc": partial(scipy_inexact_cases, ERFC),
+    "expit": partial(scipy_inexact_cases, EXPIT),
     "hypot": hypot_inexact_cases,
     "cbrt": partial(unary_inexact_cases, CBRT),
     "power": power_inexact_cases,

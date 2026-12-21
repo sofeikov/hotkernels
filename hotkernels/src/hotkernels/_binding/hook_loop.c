@@ -73,7 +73,10 @@ enum { UNARY_IN, UNARY_OUT, UNARY_OPERANDS };
 
 // One hooked loop.
 typedef struct {
-    // Name of the ufunc in numpy._core.umath.
+    // Module that defines the ufunc, or NULL for numpy._core.umath. Non-NULL
+    // modules are looked up with PyImport_GetModule and never imported.
+    const char *module;
+    // Name of the ufunc in `module` (or numpy._core.umath when module is NULL).
     const char *ufunc;
     // Number of operands of its loop, inputs and output: the length of the
     // signature PyUFunc_ReplaceLoopBySignature matches.
@@ -112,6 +115,8 @@ enum {
     LOOP_ARCTAN2_F32,
     LOOP_COS_F32, LOOP_SIN_F32, LOOP_EXP_F32, LOOP_LOG_F32, LOOP_TANH_F32,
     LOOP_POWER_F64,
+    LOOP_SCIPY_ERF_F64, LOOP_SCIPY_ERFC_F64, LOOP_SCIPY_EXPIT_F64,
+    LOOP_SCIPY_ERF_F32, LOOP_SCIPY_ERFC_F32, LOOP_SCIPY_EXPIT_F32,
     LOOP_COUNT
 };
 
@@ -1421,8 +1426,110 @@ static void loop_power_f64(char **args, npy_intp const *dimensions, npy_intp con
 }
 
 #define LOOP_POWER_F64_WRAPPER loop_power_f64
+
+// -------------------------------------------------- scipy.special ufuncs
+//
+// Under install(inexact=True), both ARM64 and x86-64 hook the float64 and
+// float32 loops of `scipy.special.{erf, erfc, expit}` once `scipy.special`
+// is imported. None of those six ufuncs raises reported FP exception flags
+// (FE_INVALID, FE_DIVBYZERO, FE_OVERFLOW, FE_UNDERFLOW) in SciPy, so both the
+// single-threaded and multi-threaded paths clear reported flags after running
+// the kernel and never raise worker flags.
+
+static void dispatch_scipy_unary_inexact_f64(char **args, npy_intp const *dimensions, npy_intp const *steps,
+                                             void *data, int loop_index, unary_f64_kernel_fn kernel, hk_kernel id) {
+    if (!hk_inexact) {
+        HK_LEAVE();
+        loops[loop_index].original(args, dimensions, steps, data);
+        return;
+    }
+    const npy_intp n = dimensions[0];
+    const npy_intp size = (npy_intp)sizeof(double);
+    const npy_intp out_step = steps[UNARY_OUT];
+    char *out = args[UNARY_OUT];
+    if (n > 0 && out_step != 0 && arctan2_input_clear(args[UNARY_IN], steps[UNARY_IN], out, out_step, n)) {
+        const bool contiguous = steps[UNARY_IN] == size && out_step == size;
+        const int nt = hk_choose_threads((size_t)n, ((size_t)n + 15u) / 16u,
+                                         HK_PAR_MIN_MATH_F64, HK_PAR_CHUNK_MATH_F64);
+        if (nt <= 1) {
+            if (contiguous)
+                kernel((const double *)args[UNARY_IN], (double *)out, (size_t)n);
+            else
+                unary_f64_blocks_range(args, 0, n, steps, kernel);
+        } else {
+            unary_f64_par_ctx ctx = {args, steps, (size_t)n, contiguous, kernel};
+            hk_pool_dispatch_auto(nt, unary_f64_par_job, &ctx, NULL);
+        }
+        hk_clear_reported_float_flags();
+        hk_take(id);
+        return;
+    }
+    HK_LEAVE();
+    loops[loop_index].original(args, dimensions, steps, data);
+}
+
+static void dispatch_scipy_unary_inexact_f32(char **args, npy_intp const *dimensions, npy_intp const *steps,
+                                             void *data, int loop_index, unary_f32_kernel_fn kernel, hk_kernel id) {
+    if (!hk_inexact) {
+        HK_LEAVE();
+        loops[loop_index].original(args, dimensions, steps, data);
+        return;
+    }
+    const npy_intp n = dimensions[0];
+    const npy_intp size = (npy_intp)sizeof(float);
+    const npy_intp out_step = steps[UNARY_OUT];
+    char *out = args[UNARY_OUT];
+    if (n > 0 && out_step != 0 && f32_input_clear(args[UNARY_IN], steps[UNARY_IN], out, out_step, n)) {
+        const bool contiguous = steps[UNARY_IN] == size && out_step == size;
+        const int nt = hk_choose_threads((size_t)n, ((size_t)n + 31u) / 32u,
+                                         HK_PAR_MIN_MATH_F32, HK_PAR_CHUNK_MATH_F32);
+        if (nt <= 1) {
+            if (contiguous)
+                kernel((const float *)args[UNARY_IN], (float *)out, (size_t)n);
+            else
+                unary_f32_blocks_range(args, 0, n, steps, kernel);
+        } else {
+            unary_f32_par_ctx ctx = {args, steps, (size_t)n, contiguous, kernel};
+            hk_pool_dispatch_auto(nt, unary_f32_par_job, &ctx, NULL);
+        }
+        hk_clear_reported_float_flags();
+        hk_take(id);
+        return;
+    }
+    HK_LEAVE();
+    loops[loop_index].original(args, dimensions, steps, data);
+}
+
+#define HK_SCIPY_UNARY_F64_LOOP(wrapper, loop_index, kernel, kernel_id)                      \
+    static void wrapper(char **args, npy_intp const *dimensions, npy_intp const *steps,      \
+                        void *data) {                                                        \
+        dispatch_scipy_unary_inexact_f64(args, dimensions, steps, data, (loop_index),        \
+                                         (kernel), (kernel_id));                             \
+    }
+
+#define HK_SCIPY_UNARY_F32_LOOP(wrapper, loop_index, kernel, kernel_id)                      \
+    static void wrapper(char **args, npy_intp const *dimensions, npy_intp const *steps,      \
+                        void *data) {                                                        \
+        dispatch_scipy_unary_inexact_f32(args, dimensions, steps, data, (loop_index),        \
+                                         (kernel), (kernel_id));                             \
+    }
+
+HK_SCIPY_UNARY_F64_LOOP(loop_scipy_erf_f64, LOOP_SCIPY_ERF_F64, erf_inexact_f64, HK_ERF_INEXACT_F64)
+HK_SCIPY_UNARY_F64_LOOP(loop_scipy_erfc_f64, LOOP_SCIPY_ERFC_F64, erfc_inexact_f64, HK_ERFC_INEXACT_F64)
+HK_SCIPY_UNARY_F64_LOOP(loop_scipy_expit_f64, LOOP_SCIPY_EXPIT_F64, expit_inexact_f64, HK_EXPIT_INEXACT_F64)
+HK_SCIPY_UNARY_F32_LOOP(loop_scipy_erf_f32, LOOP_SCIPY_ERF_F32, erf_inexact_f32, HK_ERF_INEXACT_F32)
+HK_SCIPY_UNARY_F32_LOOP(loop_scipy_erfc_f32, LOOP_SCIPY_ERFC_F32, erfc_inexact_f32, HK_ERFC_INEXACT_F32)
+HK_SCIPY_UNARY_F32_LOOP(loop_scipy_expit_f32, LOOP_SCIPY_EXPIT_F32, expit_inexact_f32, HK_EXPIT_INEXACT_F32)
+
+#define LOOP_SCIPY_ERF_F64_WRAPPER loop_scipy_erf_f64
+#define LOOP_SCIPY_ERFC_F64_WRAPPER loop_scipy_erfc_f64
+#define LOOP_SCIPY_EXPIT_F64_WRAPPER loop_scipy_expit_f64
+#define LOOP_SCIPY_ERF_F32_WRAPPER loop_scipy_erf_f32
+#define LOOP_SCIPY_ERFC_F32_WRAPPER loop_scipy_erfc_f32
+#define LOOP_SCIPY_EXPIT_F32_WRAPPER loop_scipy_expit_f32
 #else
-// Not installed on other architectures: see docs/atan2-design.md, docs/lazy-inexact-design.md, and docs/power-design.md.
+// Not installed on other architectures: see docs/atan2-design.md, docs/lazy-inexact-design.md,
+// docs/power-design.md, and docs/scipy-special-design.md.
 #define LOOP_ARCTAN2_F64_WRAPPER NULL
 #define LOOP_COS_F64_WRAPPER NULL
 #define LOOP_SIN_F64_WRAPPER NULL
@@ -1440,6 +1547,12 @@ static void loop_power_f64(char **args, npy_intp const *dimensions, npy_intp con
 #define LOOP_LOG_F32_WRAPPER NULL
 #define LOOP_TANH_F32_WRAPPER NULL
 #define LOOP_POWER_F64_WRAPPER NULL
+#define LOOP_SCIPY_ERF_F64_WRAPPER NULL
+#define LOOP_SCIPY_ERFC_F64_WRAPPER NULL
+#define LOOP_SCIPY_EXPIT_F64_WRAPPER NULL
+#define LOOP_SCIPY_ERF_F32_WRAPPER NULL
+#define LOOP_SCIPY_ERFC_F32_WRAPPER NULL
+#define LOOP_SCIPY_EXPIT_F32_WRAPPER NULL
 #endif
 
 #if defined(__aarch64__)
@@ -1478,62 +1591,93 @@ static void loop_power_f64(char **args, npy_intp const *dimensions, npy_intp con
 #endif
 
 static hk_loop loops[LOOP_COUNT] = {
-    [LOOP_CLIP_F32] = {"clip", CLIP_OPERANDS, NPY_FLOAT, NPY_FLOAT, loop_clip_f32, NULL},
-    [LOOP_CLIP_F64] = {"clip", CLIP_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, loop_clip_f64, NULL},
-    [LOOP_ADD_F64] = {"add", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_ADD_F64_WRAPPER, NULL},
-    [LOOP_SUBTRACT_F64] = {"subtract", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_SUBTRACT_F64_WRAPPER, NULL},
-    [LOOP_ADD_F32] = {"add", BINARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_ADD_F32_WRAPPER, NULL},
-    [LOOP_SUBTRACT_F32] = {"subtract", BINARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_SUBTRACT_F32_WRAPPER, NULL},
-    [LOOP_MULTIPLY_F64] = {"multiply", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_MULTIPLY_F64_WRAPPER, NULL},
-    [LOOP_DIVIDE_F64] = {"divide", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_DIVIDE_F64_WRAPPER, NULL},
-    [LOOP_LESS_F64] = {"less", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_LESS_F64_WRAPPER, NULL},
-    [LOOP_LESS_EQUAL_F64] = {"less_equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_LESS_EQUAL_F64_WRAPPER, NULL},
-    [LOOP_GREATER_F64] = {"greater", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_GREATER_F64_WRAPPER, NULL},
-    [LOOP_GREATER_EQUAL_F64] = {"greater_equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL,
+    [LOOP_CLIP_F32] = {NULL, "clip", CLIP_OPERANDS, NPY_FLOAT, NPY_FLOAT, loop_clip_f32, NULL},
+    [LOOP_CLIP_F64] = {NULL, "clip", CLIP_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, loop_clip_f64, NULL},
+    [LOOP_ADD_F64] = {NULL, "add", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_ADD_F64_WRAPPER, NULL},
+    [LOOP_SUBTRACT_F64] = {NULL, "subtract", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_SUBTRACT_F64_WRAPPER, NULL},
+    [LOOP_ADD_F32] = {NULL, "add", BINARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_ADD_F32_WRAPPER, NULL},
+    [LOOP_SUBTRACT_F32] = {NULL, "subtract", BINARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_SUBTRACT_F32_WRAPPER, NULL},
+    [LOOP_MULTIPLY_F64] = {NULL, "multiply", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_MULTIPLY_F64_WRAPPER, NULL},
+    [LOOP_DIVIDE_F64] = {NULL, "divide", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_DIVIDE_F64_WRAPPER, NULL},
+    [LOOP_LESS_F64] = {NULL, "less", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_LESS_F64_WRAPPER, NULL},
+    [LOOP_LESS_EQUAL_F64] = {NULL, "less_equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_LESS_EQUAL_F64_WRAPPER, NULL},
+    [LOOP_GREATER_F64] = {NULL, "greater", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_GREATER_F64_WRAPPER, NULL},
+    [LOOP_GREATER_EQUAL_F64] = {NULL, "greater_equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL,
                                 LOOP_GREATER_EQUAL_F64_WRAPPER, NULL},
-    [LOOP_EQUAL_F64] = {"equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_EQUAL_F64_WRAPPER, NULL},
-    [LOOP_NOT_EQUAL_F64] = {"not_equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_NOT_EQUAL_F64_WRAPPER, NULL},
-    [LOOP_REMAINDER_F64] = {"remainder", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_REMAINDER_F64_WRAPPER, NULL},
-    [LOOP_ARCTAN2_F64] = {"arctan2", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_ARCTAN2_F64_WRAPPER, NULL},
-    [LOOP_COS_F64] = {"cos", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_COS_F64_WRAPPER, NULL},
-    [LOOP_SIN_F64] = {"sin", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_SIN_F64_WRAPPER, NULL},
-    [LOOP_EXP_F64] = {"exp", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_EXP_F64_WRAPPER, NULL},
-    [LOOP_CBRT_F64] = {"cbrt", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_CBRT_F64_WRAPPER, NULL},
-    [LOOP_TANH_F64] = {"tanh", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_TANH_F64_WRAPPER, NULL},
-    [LOOP_LOG_F64] = {"log", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_LOG_F64_WRAPPER, NULL},
-    [LOOP_LOG1P_F64] = {"log1p", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_LOG1P_F64_WRAPPER, NULL},
-    [LOOP_TAN_F64] = {"tan", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_TAN_F64_WRAPPER, NULL},
-    [LOOP_HYPOT_F64] = {"hypot", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_HYPOT_F64_WRAPPER, NULL},
-    [LOOP_ARCTAN2_F32] = {"arctan2", BINARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_ARCTAN2_F32_WRAPPER, NULL},
-    [LOOP_COS_F32] = {"cos", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_COS_F32_WRAPPER, NULL},
-    [LOOP_SIN_F32] = {"sin", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_SIN_F32_WRAPPER, NULL},
-    [LOOP_EXP_F32] = {"exp", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_EXP_F32_WRAPPER, NULL},
-    [LOOP_LOG_F32] = {"log", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_LOG_F32_WRAPPER, NULL},
-    [LOOP_TANH_F32] = {"tanh", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_TANH_F32_WRAPPER, NULL},
-    [LOOP_POWER_F64] = {"power", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_POWER_F64_WRAPPER, NULL},
+    [LOOP_EQUAL_F64] = {NULL, "equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_EQUAL_F64_WRAPPER, NULL},
+    [LOOP_NOT_EQUAL_F64] = {NULL, "not_equal", BINARY_OPERANDS, NPY_DOUBLE, NPY_BOOL, LOOP_NOT_EQUAL_F64_WRAPPER, NULL},
+    [LOOP_REMAINDER_F64] = {NULL, "remainder", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_REMAINDER_F64_WRAPPER, NULL},
+    [LOOP_ARCTAN2_F64] = {NULL, "arctan2", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_ARCTAN2_F64_WRAPPER, NULL},
+    [LOOP_COS_F64] = {NULL, "cos", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_COS_F64_WRAPPER, NULL},
+    [LOOP_SIN_F64] = {NULL, "sin", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_SIN_F64_WRAPPER, NULL},
+    [LOOP_EXP_F64] = {NULL, "exp", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_EXP_F64_WRAPPER, NULL},
+    [LOOP_CBRT_F64] = {NULL, "cbrt", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_CBRT_F64_WRAPPER, NULL},
+    [LOOP_TANH_F64] = {NULL, "tanh", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_TANH_F64_WRAPPER, NULL},
+    [LOOP_LOG_F64] = {NULL, "log", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_LOG_F64_WRAPPER, NULL},
+    [LOOP_LOG1P_F64] = {NULL, "log1p", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_LOG1P_F64_WRAPPER, NULL},
+    [LOOP_TAN_F64] = {NULL, "tan", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_TAN_F64_WRAPPER, NULL},
+    [LOOP_HYPOT_F64] = {NULL, "hypot", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_HYPOT_F64_WRAPPER, NULL},
+    [LOOP_ARCTAN2_F32] = {NULL, "arctan2", BINARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_ARCTAN2_F32_WRAPPER, NULL},
+    [LOOP_COS_F32] = {NULL, "cos", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_COS_F32_WRAPPER, NULL},
+    [LOOP_SIN_F32] = {NULL, "sin", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_SIN_F32_WRAPPER, NULL},
+    [LOOP_EXP_F32] = {NULL, "exp", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_EXP_F32_WRAPPER, NULL},
+    [LOOP_LOG_F32] = {NULL, "log", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_LOG_F32_WRAPPER, NULL},
+    [LOOP_TANH_F32] = {NULL, "tanh", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT, LOOP_TANH_F32_WRAPPER, NULL},
+    [LOOP_POWER_F64] = {NULL, "power", BINARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE, LOOP_POWER_F64_WRAPPER, NULL},
+    [LOOP_SCIPY_ERF_F64] = {"scipy.special", "erf", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE,
+                            LOOP_SCIPY_ERF_F64_WRAPPER, NULL},
+    [LOOP_SCIPY_ERFC_F64] = {"scipy.special", "erfc", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE,
+                             LOOP_SCIPY_ERFC_F64_WRAPPER, NULL},
+    [LOOP_SCIPY_EXPIT_F64] = {"scipy.special", "expit", UNARY_OPERANDS, NPY_DOUBLE, NPY_DOUBLE,
+                              LOOP_SCIPY_EXPIT_F64_WRAPPER, NULL},
+    [LOOP_SCIPY_ERF_F32] = {"scipy.special", "erf", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT,
+                            LOOP_SCIPY_ERF_F32_WRAPPER, NULL},
+    [LOOP_SCIPY_ERFC_F32] = {"scipy.special", "erfc", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT,
+                             LOOP_SCIPY_ERFC_F32_WRAPPER, NULL},
+    [LOOP_SCIPY_EXPIT_F32] = {"scipy.special", "expit", UNARY_OPERANDS, NPY_FLOAT, NPY_FLOAT,
+                              LOOP_SCIPY_EXPIT_F32_WRAPPER, NULL},
 };
 
-// Return the ufunc numpy._core.umath.<name> as a new reference, or NULL with
-// an exception set.
-static PyObject *get_ufunc(const char *name) {
+// Return the ufunc object for `loop` as a new reference, or NULL with an
+// exception set. Modules named by `loop->module` are looked up with
+// PyImport_GetModule (never imported) and type-checked as NumPy ufuncs.
+static PyObject *get_ufunc(const hk_loop *loop) {
+    if (loop->module != NULL) {
+        PyObject *name = PyUnicode_FromString(loop->module);
+        if (name == NULL) return NULL;
+        PyObject *mod = PyImport_GetModule(name);
+        Py_DECREF(name);
+        if (mod == NULL) {
+            if (!PyErr_Occurred())
+                PyErr_Format(PyExc_RuntimeError, "%s is not imported", loop->module);
+            return NULL;
+        }
+        PyObject *ufunc = PyObject_GetAttrString(mod, loop->ufunc);
+        Py_DECREF(mod);
+        if (ufunc == NULL) return NULL;
+        if (!PyObject_TypeCheck(ufunc, &PyUFunc_Type)) {
+            Py_DECREF(ufunc);
+            PyErr_Format(PyExc_TypeError, "%s.%s is not a NumPy ufunc", loop->module, loop->ufunc);
+            return NULL;
+        }
+        return ufunc;
+    }
     PyObject *umath = PyImport_ImportModule("numpy._core.umath");
     if (umath == NULL) HK_DECLINE(NULL);
-    PyObject *ufunc = PyObject_GetAttrString(umath, name);
+    PyObject *ufunc = PyObject_GetAttrString(umath, loop->ufunc);
     Py_DECREF(umath);
     return ufunc;
 }
 
-// Swap the loop of entry `index` to `replacement`, storing the loop that was
-// there in `previous`. Returns 0, or -1 with an exception set.
-static int swap_loop(int index, PyUFuncGenericFunction replacement, PyUFuncGenericFunction *previous) {
+// Swap the loop of entry `index` on `ufunc` to `replacement`, storing the loop
+// that was there in `previous`. Returns 0, or -1 with an exception set.
+static int swap_loop_on(PyObject *ufunc, int index, PyUFuncGenericFunction replacement,
+                        PyUFuncGenericFunction *previous) {
     const hk_loop *loop = &loops[index];
-    PyObject *ufunc = get_ufunc(loop->ufunc);
-    if (ufunc == NULL) return -1;
     int signature[MAX_OPERANDS];
     for (int i = 0; i < loop->operands - 1; i++) signature[i] = loop->type_num;
     signature[loop->operands - 1] = loop->out_type_num;
     int status = PyUFunc_ReplaceLoopBySignature((PyUFuncObject *)ufunc, replacement, signature, previous);
-    Py_DECREF(ufunc);
     if (status != 0) {
         if (!PyErr_Occurred()) PyErr_Format(PyExc_RuntimeError, "the %s ufunc has no loop for this type", loop->ufunc);
         return -1;
@@ -1557,43 +1701,52 @@ static int find_slot(PyUFuncObject *ufunc, int index) {
 }
 
 // Point the loop at the binding. See hk_hook.apply. The ufunc and the loop's
-// slot and data are kept for hk_replaced_loop; a loop whose slot is not
-// found is still replaced, and hk_replaced_loop never names it.
+// slot and data are kept for hk_replaced_loop and loop_remove; a loop whose
+// slot is not found is still replaced, and hk_replaced_loop never names it.
 static int loop_apply(int index) {
     hk_loop *loop = &loops[index];
     if (loop->wrapper == NULL) {
         PyErr_Format(PyExc_RuntimeError, "the %s loop is not built for this architecture", loop->ufunc);
         return -1;
     }
-    if (swap_loop(index, loop->wrapper, &loop->original) != 0) return -1;
-    PyObject *ufunc = get_ufunc(loop->ufunc);
-    if (ufunc == NULL) {
-        PyErr_Clear();
-        return 0;
+    PyObject *ufunc = get_ufunc(loop);
+    if (ufunc == NULL) return -1;
+    if (swap_loop_on(ufunc, index, loop->wrapper, &loop->original) != 0) {
+        Py_DECREF(ufunc);
+        return -1;
     }
     const int slot = find_slot((PyUFuncObject *)ufunc, index);
-    if (slot < 0) {
-        Py_DECREF(ufunc);
-        return 0;
+    if (slot >= 0) {
+        loop->slot = slot;
+        loop->data = ((PyUFuncObject *)ufunc)->data[slot];
     }
-    loop->slot = slot;
-    loop->data = ((PyUFuncObject *)ufunc)->data[slot];
     loop->object = ufunc;
     return 0;
 }
 
-// Put NumPy's loop back. See hk_hook.remove. If something else replaced the
-// loop after the binding did, its loop is put back and left in place.
+// Put the original loop back. See hk_hook.remove. Restores directly on the
+// saved ufunc object so uninstall() works even if sys.modules changed.
 static int loop_remove(int index) {
-    Py_CLEAR(loops[index].object);
-    PyUFuncGenericFunction found = NULL, ignored = NULL;
-    if (swap_loop(index, loops[index].original, &found) != 0) {
-        PyErr_Clear();
-        return 0;
+    PyObject *ufunc = loops[index].object;
+    loops[index].object = NULL;
+    if (ufunc == NULL) {
+        ufunc = get_ufunc(&loops[index]);
+        if (ufunc == NULL) {
+            PyErr_Clear();
+            return 0;
+        }
     }
-    if (found == loops[index].wrapper) return 1;
-    if (swap_loop(index, found, &ignored) != 0) PyErr_Clear();
-    return 0;
+    PyUFuncGenericFunction found = NULL, ignored = NULL;
+    int restored = 0;
+    if (swap_loop_on(ufunc, index, loops[index].original, &found) != 0) {
+        PyErr_Clear();
+    } else if (found == loops[index].wrapper) {
+        restored = 1;
+    } else {
+        if (swap_loop_on(ufunc, index, found, &ignored) != 0) PyErr_Clear();
+    }
+    Py_DECREF(ufunc);
+    return restored;
 }
 
 // See binding.h. The binding's loop must still be the ufunc's: a loop that
@@ -1650,6 +1803,12 @@ hk_hook hk_loop_hooks[] = {
     {"loop.log.f32", loop_apply, loop_remove, LOOP_LOG_F32, false},
     {"loop.tanh.f32", loop_apply, loop_remove, LOOP_TANH_F32, false},
     {"loop.power.f64", loop_apply, loop_remove, LOOP_POWER_F64, false},
+    {"scipy.erf.f64", loop_apply, loop_remove, LOOP_SCIPY_ERF_F64, false},
+    {"scipy.erfc.f64", loop_apply, loop_remove, LOOP_SCIPY_ERFC_F64, false},
+    {"scipy.expit.f64", loop_apply, loop_remove, LOOP_SCIPY_EXPIT_F64, false},
+    {"scipy.erf.f32", loop_apply, loop_remove, LOOP_SCIPY_ERF_F32, false},
+    {"scipy.erfc.f32", loop_apply, loop_remove, LOOP_SCIPY_ERFC_F32, false},
+    {"scipy.expit.f32", loop_apply, loop_remove, LOOP_SCIPY_EXPIT_F32, false},
 #endif
     {NULL, NULL, NULL, 0, false},
 };

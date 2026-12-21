@@ -112,6 +112,11 @@ typedef enum {
     // np.power / ** on float64: clean-room <= 1 ULP on both architectures under
     // install(inexact=True) (hook_loop.c, docs/power-design.md).
     HK_POW_INT_INEXACT_F64, HK_POW_INEXACT_F64,
+    // scipy.special.{erf, erfc, expit} on float64 and float32: clean-room leaf
+    // kernels on both architectures under install(inexact=True) (hook_loop.c,
+    // docs/scipy-special-design.md).
+    HK_ERF_INEXACT_F64, HK_ERFC_INEXACT_F64, HK_EXPIT_INEXACT_F64,
+    HK_ERF_INEXACT_F32, HK_ERFC_INEXACT_F32, HK_EXPIT_INEXACT_F32,
     // np.fft.fft, ifft, rfft, irfft: clean-room Stockham radix-4/2, cross-column
     // batch, smooth 2-3-5, and single-precision leaf kernels on both
     // architectures under install(inexact=True) (fft.c).
@@ -1102,6 +1107,12 @@ PyObject *hk_try_clip(PyObject *array, PyObject *lo, PyObject *hi, PyObject *out
 #define HK_LOG1P_INEXACT_F64_ALIAS 1
 #define HK_TAN_INEXACT_F64_ALIAS 1
 #define HK_HYPOT_INEXACT_F64_ALIAS 1
+#define HK_ERF_INEXACT_F64_ALIAS 1
+#define HK_ERFC_INEXACT_F64_ALIAS 1
+#define HK_EXPIT_INEXACT_F64_ALIAS 1
+#define HK_ERF_INEXACT_F32_ALIAS 1
+#define HK_ERFC_INEXACT_F32_ALIAS 1
+#define HK_EXPIT_INEXACT_F32_ALIAS 1
 
 // Clip the `n` elements at `data` to [lo, hi] in place with the clip kernel
 // `kernel` (HK_CLIP_F32 or HK_CLIP_F64; for float32 the bounds are float32

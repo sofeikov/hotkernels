@@ -1404,6 +1404,26 @@ Key findings:
 - **x86-64 close-output stall at 4M–16M.** On Intel Core i5-14600KF, placing the output 16 bytes behind the input stays near 1.0x up to 1M elements and drops to 0.25x–0.53x at 4M–16M elements (even for `exp` and `log` with `.Lvec16` load-ahead), while remaining 1.84x–3.74x faster than naive C.
 - **NumPy 2.5.5 uses Intel SVML `_la` on AVX-512 CPUs.** On AVX-512 x86-64 runners, NumPy dispatches `float32` `cos`, `sin`, `exp`, `log`, `tanh`, and `arctan2` to low-accuracy SVML loops (`svml_z0_*_s_la.s`), which deviate up to 4 ULP from exact. The specs and install-time probes therefore allow 5 ULP against NumPy while all six kernels stay within 1 ULP of exact.
 
+## Clean-room `scipy.special` kernels (`erf`, `erfc`, `expit`)
+
+Built for [issue 630](https://github.com/sofeikov/hotkernels/issues/630): six clean-room, table-free leaf assembly kernels on both ARM64 NEON and x86-64 AVX2+FMA, hooked lazily under `hotkernels.install(inexact=True)` with zero dependency on `scipy` (design and full tables in [docs/scipy-special-design.md](scipy-special-design.md)).
+
+| Kernel | Method | Accuracy | M1 Pro: 1M Python (`delivery time`) | M1 Pro: 1M kernel vs naive C (`--unlocked`) |
+|---|---|---|---:|---:|
+| `erf_inexact_f64` | Odd deg-11 poly + `[6/7]` `erfcx` tail + `TwoProd` | `<= 6 ULP` vs SciPy (`<= 1-2` vs exact) | 3.51x (`13.7 -> 3.9 ms`) | 2.55x (`random`) / 2.94x (`black_scholes`) |
+| `erf_inexact_f32` | Odd deg-5 poly + `[3/4]` `erfcx` tail + `TwoProd` | `<= 2 ULP` vs SciPy | 10.64x (`14.9 -> 1.4 ms`) | 1.92x (`random`) / 2.80x (`black_scholes`) |
+| `erfc_inexact_f64` | Deg-8 small + `[7/7]` mid + `[6/6]` tail + split-exp subnormals | `<= 4 ULP` vs exact (`<= 10` vs `math.erfc`) | 1.73x (`14.4 -> 8.33 ms`) | 1.39x (`random`) / 4.46x (`tail`) |
+| `erfc_inexact_f32` | `f32` deg-4 small + `f64` `[4/5]` tail | `<= 2 ULP` vs SciPy | 2.12x (`15.2 -> 7.13 ms`) | 2.78x (`random`) / 7.13x (`tail`) |
+| `expit_inexact_f64` | Cody–Waite deg-12 `exp(-x)` + reciprocal + split-exp subnormals | `<= 4 ULP` vs SciPy (`<= 2` vs exact) | 5.68x (`7.91 -> 1.39 ms`) | 4.87x (`random`) / 4.87x (`logits`) |
+| `expit_inexact_f32` | 2-term Cody–Waite deg-6 `exp(-x)` + reciprocal + `f64` subnormals | `<= 4 ULP` vs SciPy (`<= 2` vs exact) | 5.20x (`2.39 ms -> 459 µs`) | 3.76x (`random`) / 3.72x (`logits`) |
+
+Key findings:
+
+- **`scipy.special.erfc` float64 skips compensated squaring.** It multiplies `erfcx(x) * exp(-x*x)` directly, deviating up to `509 ULP` from `math.erfc` on `[0.5, 26.64]` and flushing early at `x = 26.6417` instead of `27.285`.
+- **macOS `libm` `math.erfc` deviates up to `6 ULP` on `[0.5, 3.0)`.** At `x = 1.7576833061205357`, `math.erfc` is `-6 ULP` from exact 80-digit `Decimal` while `erfc_inexact_f64` is `+1 ULP`.
+- **Isolated wheel builds must not import `scipy` from `spec.py`.** `meson.build` runs `generate.py` inside a build environment without `scipy`, so the five SciPy-oracle specs import `scipy.special` inside `oracle(x)`.
+- **Black-Scholes 1M speedup:** on Apple M1 Pro, `sp.erf` pricing drops from `38.51 ms` to `17.52 ms` (**2.20x**) single-threaded and `9.87 ms` (**3.90x**) with `threads=4`.
+
 ## What is next
 
 - Re-run every kernel locked after this is merged, record the results and generate the leaderboard.
