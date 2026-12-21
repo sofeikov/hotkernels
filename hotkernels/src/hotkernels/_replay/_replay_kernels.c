@@ -37,6 +37,7 @@ numpy_pairwise_sum_raw(const double *a, npy_intp n)
         return res;
     }
     npy_intp m = n / 2;
+    m -= m % 8;
     return numpy_pairwise_sum_raw(a, m) + numpy_pairwise_sum_raw(a + m, n - m);
 }
 
@@ -83,6 +84,7 @@ numpy_pairwise_sum_f32_raw(const float *a, npy_intp n)
         return res;
     }
     npy_intp m = n / 2;
+    m -= m % 8;
     return numpy_pairwise_sum_f32_raw(a, m) + numpy_pairwise_sum_f32_raw(a + m, n - m);
 }
 
@@ -124,6 +126,7 @@ numpy_pairwise_sum_dev2_f32_raw(const float *a, npy_intp n, float mean)
         return res;
     }
     npy_intp m = n / 2;
+    m -= m % 8;
     return numpy_pairwise_sum_dev2_f32_raw(a, m, mean) +
            numpy_pairwise_sum_dev2_f32_raw(a + m, n - m, mean);
 }
@@ -160,6 +163,7 @@ numpy_pairwise_sum_dev2_d64_raw(const double *a, npy_intp n, double mean)
         return res;
     }
     npy_intp m = n / 2;
+    m -= m % 8;
     return numpy_pairwise_sum_dev2_d64_raw(a, m, mean) +
            numpy_pairwise_sum_dev2_d64_raw(a + m, n - m, mean);
 }
@@ -2428,5 +2432,244 @@ replay_exec_scatter_axis(const BufSpec *idx, const BufSpec *val, BufSpec *dst,
             }
         }
     }
+    return 1;
+}
+
+int
+replay_exec_scatter_2d(const BufSpec *row_idx, const BufSpec *col_idx, const BufSpec *val,
+                       BufSpec *dst, const void *scalar_bytes, int is_scalar, npy_intp L)
+{
+    if (dst->ndim != 2 || row_idx->ndim != 1 || col_idx->ndim != 1) return 0;
+    if (L == 0) return 1;
+    npy_intp M = dst->dims[0], N = dst->dims[1];
+    npy_intp s0 = dst->strides[0], s1 = dst->strides[1];
+    size_t es = (size_t)dtype_itemsize(dst->typenum);
+    const char *rp = (const char *)row_idx->base_ptr;
+    const char *cp = (const char *)col_idx->base_ptr;
+    npy_intp rs = row_idx->strides[0], cs = col_idx->strides[0];
+    int rt = row_idx->typenum, ct = col_idx->typenum;
+    char *dp = (char *)dst->base_ptr;
+
+    /* Bounds-check every coordinate before mutating dst. */
+    for (npy_intp k = 0; k < L; k++) {
+        int64_t r = read_index_elem(rp + k * rs, rt);
+        int64_t c = read_index_elem(cp + k * cs, ct);
+        if (r < 0) r += M;
+        if (c < 0) c += N;
+        if (r < 0 || r >= M || c < 0 || c >= N) return 0;
+    }
+
+    if (is_scalar) {
+        for (npy_intp k = 0; k < L; k++) {
+            int64_t r = read_index_elem(rp + k * rs, rt);
+            int64_t c = read_index_elem(cp + k * cs, ct);
+            if (r < 0) r += M;
+            if (c < 0) c += N;
+            memcpy(dp + (npy_intp)r * s0 + (npy_intp)c * s1, scalar_bytes, es);
+        }
+        return 1;
+    }
+
+    const char *vp = (const char *)val->base_ptr;
+    npy_intp vs = (val->nelems == 1 && L > 1) ? 0 : val->strides[0];
+    for (npy_intp k = 0; k < L; k++) {
+        int64_t r = read_index_elem(rp + k * rs, rt);
+        int64_t c = read_index_elem(cp + k * cs, ct);
+        if (r < 0) r += M;
+        if (c < 0) c += N;
+        memcpy(dp + (npy_intp)r * s0 + (npy_intp)c * s1, vp + k * vs, es);
+    }
+    return 1;
+}
+
+int
+replay_exec_bm_scatter_2d(const uint64_t *mask, const BufSpec *row_src, const BufSpec *col_src,
+                          const BufSpec *val_src, BufSpec *dst, const void *scalar_bytes,
+                          int is_scalar, npy_intp n)
+{
+    if (dst->ndim != 2 || row_src->ndim != 1 || col_src->ndim != 1) return 0;
+    if (n <= 0) return 1;
+    npy_intp M = dst->dims[0], N = dst->dims[1];
+    npy_intp s0 = dst->strides[0], s1 = dst->strides[1];
+    size_t es = (size_t)dtype_itemsize(dst->typenum);
+    char *dp = (char *)dst->base_ptr;
+    size_t nwords = bm_word_count((size_t)n);
+
+    /* Fast path for contiguous int64 coordinate arrays (e.g. mandelbrot2). */
+    if (row_src->typenum == NPY_INT64 && col_src->typenum == NPY_INT64 &&
+        buf_is_c_contiguous(row_src) && buf_is_c_contiguous(col_src)) {
+        const int64_t *rp = (const int64_t *)row_src->base_ptr;
+        const int64_t *cp = (const int64_t *)col_src->base_ptr;
+        if (is_scalar && es == 8) {
+            uint64_t sval = 0;
+            memcpy(&sval, scalar_bytes, 8);
+            for (size_t wi = 0; wi < nwords; wi++) {
+                uint64_t bits = mask[wi];
+                if (bits == 0) continue;
+                size_t base = wi << 6;
+                while (bits != 0) {
+                    int tz = __builtin_ctzll(bits);
+                    size_t k = base + (size_t)tz;
+                    int64_t r = rp[k];
+                    int64_t c = cp[k];
+                    if (r < 0) r += M;
+                    if (c < 0) c += N;
+                    if ((uint64_t)r >= (uint64_t)M || (uint64_t)c >= (uint64_t)N) return 0;
+                    memcpy(dp + (npy_intp)r * s0 + (npy_intp)c * s1, &sval, 8);
+                    bits &= bits - 1ULL;
+                }
+            }
+            return 1;
+        }
+        if (!is_scalar && es == 16 && buf_is_c_contiguous(val_src)) {
+            const char *vp = (const char *)val_src->base_ptr;
+            for (size_t wi = 0; wi < nwords; wi++) {
+                uint64_t bits = mask[wi];
+                if (bits == 0) continue;
+                size_t base = wi << 6;
+                while (bits != 0) {
+                    int tz = __builtin_ctzll(bits);
+                    size_t k = base + (size_t)tz;
+                    int64_t r = rp[k];
+                    int64_t c = cp[k];
+                    if (r < 0) r += M;
+                    if (c < 0) c += N;
+                    if ((uint64_t)r >= (uint64_t)M || (uint64_t)c >= (uint64_t)N) return 0;
+                    memcpy(dp + (npy_intp)r * s0 + (npy_intp)c * s1, vp + k * 16, 16);
+                    bits &= bits - 1ULL;
+                }
+            }
+            return 1;
+        }
+    }
+
+    const char *rp = (const char *)row_src->base_ptr;
+    const char *cp = (const char *)col_src->base_ptr;
+    npy_intp rs = row_src->strides[0], cs = col_src->strides[0];
+    int rt = row_src->typenum, ct = col_src->typenum;
+    const char *vp = is_scalar ? NULL : (const char *)val_src->base_ptr;
+    npy_intp vs = is_scalar ? 0 : val_src->strides[0];
+
+    for (size_t wi = 0; wi < nwords; wi++) {
+        uint64_t bits = mask[wi];
+        if (bits == 0) continue;
+        size_t base = wi << 6;
+        while (bits != 0) {
+            int tz = __builtin_ctzll(bits);
+            npy_intp k = (npy_intp)(base + (size_t)tz);
+            int64_t r = read_index_elem(rp + k * rs, rt);
+            int64_t c = read_index_elem(cp + k * cs, ct);
+            if (r < 0) r += M;
+            if (c < 0) c += N;
+            if ((uint64_t)r >= (uint64_t)M || (uint64_t)c >= (uint64_t)N) return 0;
+            const void *src_p = is_scalar ? scalar_bytes : (const void *)(vp + k * vs);
+            memcpy(dp + (npy_intp)r * s0 + (npy_intp)c * s1, src_p, es);
+            bits &= bits - 1ULL;
+        }
+    }
+    return 1;
+}
+
+void
+replay_exec_mgrid_2d(int64_t *dst, npy_intp rows, npy_intp cols, int axis,
+                     int64_t start, int64_t step)
+{
+    if (rows <= 0 || cols <= 0) return;
+    if (axis == 0) {
+        for (npy_intp r = 0; r < rows; r++) {
+            int64_t v = start + (int64_t)r * step;
+            int64_t *row = dst + r * cols;
+            for (npy_intp c = 0; c < cols; c++) {
+                row[c] = v;
+            }
+        }
+    } else {
+        for (npy_intp c = 0; c < cols; c++) {
+            dst[c] = start + (int64_t)c * step;
+        }
+        size_t row_bytes = (size_t)cols * sizeof(int64_t);
+        for (npy_intp r = 1; r < rows; r++) {
+            memcpy(dst + r * cols, dst, row_bytes);
+        }
+    }
+}
+
+int
+replay_exec_reduce_dyn_all(const Tape *t, const TapeOp *op, const BufSpec *in0,
+                           ScalarVal *out_scalar)
+{
+    npy_intp L = buf_active_nelems(t, in0);
+    if (L < 0) return 0;
+    if (L == 0 && (op->subop == RED_MEAN || op->subop == RED_MAX || op->subop == RED_MIN)) {
+        return 0;
+    }
+    if (in0->typenum == NPY_DOUBLE && op->out_typenum == NPY_DOUBLE) {
+        if (op->subop == RED_SUM) {
+            double s = (L == 0) ? 0.0 : replay_numpy_pairwise_sum((const double *)in0->base_ptr, L);
+            scalar_set_double(out_scalar, s);
+            return 1;
+        }
+        if (op->subop == RED_MEAN) {
+            double s = replay_numpy_pairwise_sum((const double *)in0->base_ptr, L);
+            scalar_set_double(out_scalar, s / (double)L);
+            return 1;
+        }
+        if (L > 0 && (op->subop == RED_MAX || op->subop == RED_MIN)) {
+            BufSpec in_view = *in0;
+            in_view.dims[0] = L;
+            in_view.nelems = L;
+            double out_d = 0.0;
+            BufSpec out_view;
+            memset(&out_view, 0, sizeof(out_view));
+            out_view.typenum = NPY_DOUBLE;
+            out_view.ndim = 0;
+            out_view.nelems = 1;
+            out_view.base_ptr = &out_d;
+            if (!replay_exec_reduce_last(&in_view, &out_view, op->subop, NPY_DOUBLE, L)) {
+                return 0;
+            }
+            scalar_set_double(out_scalar, out_d);
+            return 1;
+        }
+    }
+    if (in0->typenum == NPY_FLOAT && op->out_typenum == NPY_FLOAT && L > 0 &&
+        (op->subop == RED_SUM || op->subop == RED_MEAN || op->subop == RED_MAX || op->subop == RED_MIN)) {
+        BufSpec in_view = *in0;
+        in_view.dims[0] = L;
+        in_view.nelems = L;
+        float out_f = 0.0f;
+        BufSpec out_view;
+        memset(&out_view, 0, sizeof(out_view));
+        out_view.typenum = NPY_FLOAT;
+        out_view.ndim = 0;
+        out_view.nelems = 1;
+        out_view.base_ptr = &out_f;
+        if (!replay_exec_reduce_last(&in_view, &out_view, op->subop, NPY_FLOAT, L)) {
+            return 0;
+        }
+        copy_scalar_bytes(out_scalar, &out_f, NPY_FLOAT);
+        return 1;
+    }
+    if (op->ufunc == NULL) {
+        return 0;
+    }
+    PyUFuncGenericFunction fn = op->ufunc->functions[op->ufunc_type_idx];
+    void *data = op->ufunc->data ? op->ufunc->data[op->ufunc_type_idx] : NULL;
+    BufSpec in_view = *in0;
+    in_view.dims[0] = L;
+    in_view.nelems = L;
+    unsigned char out_bytes[16];
+    memset(out_bytes, 0, sizeof(out_bytes));
+    BufSpec out_view;
+    memset(&out_view, 0, sizeof(out_view));
+    out_view.typenum = op->out_typenum;
+    out_view.ndim = 0;
+    out_view.nelems = 1;
+    out_view.base_ptr = out_bytes;
+    if (!replay_exec_reduce_gen(&in_view, NULL, &out_view, op->subop, 0, 1,
+                                op->in_typenums[0], op->out_typenum, NULL, fn, data)) {
+        return 0;
+    }
+    copy_scalar_bytes(out_scalar, out_bytes, op->out_typenum);
     return 1;
 }
