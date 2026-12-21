@@ -41,6 +41,10 @@ NUMPY_LOOPS = "NumPy"
 # The module that defines bottleneck's functions. A bottleneck hook is applied
 # only when it is in sys.modules; hotkernels never imports it.
 BOTTLENECK_MODULE = "bottleneck.reduce"
+# The module that defines scipy.special's ufuncs. Its hooks are applied only
+# under install(inexact=True) and only once it is in sys.modules; hotkernels
+# never imports scipy.
+SCIPY_SPECIAL_MODULE = "scipy.special"
 # Shape of the matrix the bottleneck probes reduce along axis 0, and the seed
 # of its values. With these, the square and the add of nanstd rounded once
 # give another result than rounded twice in several columns, so a bottleneck
@@ -155,6 +159,20 @@ EXP_F32_INEXACT_ULP = 5
 LOG_F32_INEXACT_ULP = 5
 TANH_F32_INEXACT_ULP = 5
 ATAN2_F32_INEXACT_ULP = 5
+# Clean-room scipy.special ufunc hooks (`erf`, `erfc`, `expit`) on float64 and
+# float32 under install(inexact=True) (docs/scipy-special-design.md).
+ERF, ERFC, EXPIT = "erf", "erfc", "expit"
+HAS_SCIPY_INEXACT = ON_ARM64 or ON_X86_64
+SCIPY_INEXACT_NOT_BUILT = "ARM64 and x86-64 only: see docs/scipy-special-design.md"
+# Maximum ULP difference from scipy.special allowed by each install probe.
+# scipy.special.erf deviates up to 5 ULP near |x|=0.47; scipy.special.erfc
+# deviates up to ~32 ULP inside [-6, 6]; scipy.special.expit deviates up to 2 ULP.
+ERF_INEXACT_ULP = 6
+ERFC_INEXACT_ULP = 32
+EXPIT_INEXACT_ULP = 4
+ERF_F32_INEXACT_ULP = 2
+ERFC_F32_INEXACT_ULP = 2
+EXPIT_F32_INEXACT_ULP = 4
 # Seed and sample count for the unary inexact float64/float32 probes.
 PROBE_UNARY_SEED = 315
 PROBE_UNARY_N = 256
@@ -2797,6 +2815,29 @@ def _lane_flags() -> tuple[bool, np.ndarray, np.ndarray]:
     return raised, result, a + a
 
 
+def _scipy_unary_probe(func_name: str, dtype: type, lo: float, hi: float) -> list[np.ndarray]:
+    """Probe a `scipy.special` unary ufunc without importing `scipy`.
+
+    `scipy.special` must already be in `sys.modules`. Tests contiguous,
+    strided, reversed, and in-place (`out=x`) calls alongside specials.
+
+    Args:
+        func_name: Attribute name on `scipy.special` (`"erf"`, `"erfc"`, or `"expit"`).
+        dtype: Element type (`np.float64` or `np.float32`).
+        lo: Lower bound of uniform random samples.
+        hi: Upper bound of uniform random samples.
+
+    Returns:
+        Results of `fn(x)`, `fn(x[::2])`, `fn(x[::-1])`, and `fn(x, out=x)`.
+    """
+    fn = getattr(sys.modules[SCIPY_SPECIAL_MODULE], func_name)
+    rng = np.random.default_rng(PROBE_UNARY_SEED + 30 + (1 if dtype == np.float32 else 0))
+    ordinary = rng.uniform(lo, hi, PROBE_UNARY_N).astype(dtype)
+    edges = np.array([0.0, -0.0, 0.5, -0.5, 1.0, -1.0, float("inf"), float("-inf"), float("nan")], dtype=dtype)
+    x = np.concatenate([ordinary, edges])
+    return [fn(x), fn(x[::2]), fn(x[::-1]), fn(x, out=x)]
+
+
 def _random_standard_normal() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Probe the `random.standard_normal` hook across 1D, 2D, `out=`, and a trailing NumPy draw.
 
@@ -3242,6 +3283,33 @@ HOOKS: tuple[Hook, ...] = (
            module=BOTTLENECK_MODULE)
       for function in ("nanmean", "nanstd", "nanmin", "nanmax")),
     Hook("bottleneck.nanmedian", BOTTLENECK, (Probe("nanmedian_f64", _bn_nanmedian),), module=BOTTLENECK_MODULE),
+    # scipy.special ufuncs, applied only under install(inexact=True) once scipy.special is imported.
+    *((
+        Hook("scipy.erf.f64", INNER_LOOP,
+             (Probe("erf_inexact_f64", partial(_scipy_unary_probe, ERF, np.float64, -6.0, 6.0),
+                    inexact=True, ulp=ERF_INEXACT_ULP),),
+             module=SCIPY_SPECIAL_MODULE),
+        Hook("scipy.erfc.f64", INNER_LOOP,
+             (Probe("erfc_inexact_f64", partial(_scipy_unary_probe, ERFC, np.float64, -6.0, 6.0),
+                    inexact=True, ulp=ERFC_INEXACT_ULP),),
+             module=SCIPY_SPECIAL_MODULE),
+        Hook("scipy.expit.f64", INNER_LOOP,
+             (Probe("expit_inexact_f64", partial(_scipy_unary_probe, EXPIT, np.float64, -10.0, 10.0),
+                    inexact=True, ulp=EXPIT_INEXACT_ULP),),
+             module=SCIPY_SPECIAL_MODULE),
+        Hook("scipy.erf.f32", INNER_LOOP,
+             (Probe("erf_inexact_f32", partial(_scipy_unary_probe, ERF, np.float32, -4.0, 4.0),
+                    inexact=True, ulp=ERF_F32_INEXACT_ULP),),
+             module=SCIPY_SPECIAL_MODULE),
+        Hook("scipy.erfc.f32", INNER_LOOP,
+             (Probe("erfc_inexact_f32", partial(_scipy_unary_probe, ERFC, np.float32, -4.0, 10.0),
+                    inexact=True, ulp=ERFC_F32_INEXACT_ULP),),
+             module=SCIPY_SPECIAL_MODULE),
+        Hook("scipy.expit.f32", INNER_LOOP,
+             (Probe("expit_inexact_f32", partial(_scipy_unary_probe, EXPIT, np.float32, -10.0, 10.0),
+                    inexact=True, ulp=EXPIT_F32_INEXACT_ULP),),
+             module=SCIPY_SPECIAL_MODULE),
+    ) if HAS_SCIPY_INEXACT else ()),
     # Cython method hook on numpy.random.Generator.standard_normal (PCG64, float64).
     Hook("random.standard_normal", FUNCTION, (Probe("standard_normal_f64", _random_standard_normal),)),
     # The ufunc lane, last: the inner-loop hooks above can change which loop
@@ -3258,6 +3326,8 @@ HOOKS: tuple[Hook, ...] = (
 
 # The hooks in bottleneck, which install(bottleneck=False) leaves out.
 BOTTLENECK_HOOKS = tuple(hook.name for hook in HOOKS if hook.module == BOTTLENECK_MODULE)
+# The hooks in scipy.special, applied only under install(inexact=True).
+SCIPY_HOOKS = tuple(hook.name for hook in HOOKS if hook.module == SCIPY_SPECIAL_MODULE)
 
 # The hooks that deliver the compress kernels: `x[mask]`, `np.compress` and `np.extract`.
 COMPRESS_HOOKS = ("index.get", "function.compress", "function.extract")
@@ -3466,6 +3536,20 @@ KERNELS: tuple[KernelInfo, ...] = (
                unbound_reason=None if HAS_POWER_INEXACT else POWER_INEXACT_NOT_BUILT, alias=True),
     KernelInfo("pow_inexact_f64", "np.power", "float64", POWER, ("loop.power.f64",),
                unbound_reason=None if HAS_POWER_INEXACT else POWER_INEXACT_NOT_BUILT, alias=True),
+    # Clean-room scipy.special ufunc kernels on ARM64 and x86-64 under
+    # install(inexact=True) (docs/scipy-special-design.md).
+    KernelInfo("erf_inexact_f64", "scipy.special.erf", "float64", ERF, ("scipy.erf.f64",),
+               unbound_reason=None if HAS_SCIPY_INEXACT else SCIPY_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("erfc_inexact_f64", "scipy.special.erfc", "float64", ERFC, ("scipy.erfc.f64",),
+               unbound_reason=None if HAS_SCIPY_INEXACT else SCIPY_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("expit_inexact_f64", "scipy.special.expit", "float64", EXPIT, ("scipy.expit.f64",),
+               unbound_reason=None if HAS_SCIPY_INEXACT else SCIPY_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("erf_inexact_f32", "scipy.special.erf", "float32", ERF, ("scipy.erf.f32",),
+               unbound_reason=None if HAS_SCIPY_INEXACT else SCIPY_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("erfc_inexact_f32", "scipy.special.erfc", "float32", ERFC, ("scipy.erfc.f32",),
+               unbound_reason=None if HAS_SCIPY_INEXACT else SCIPY_INEXACT_NOT_BUILT, alias=True),
+    KernelInfo("expit_inexact_f32", "scipy.special.expit", "float32", EXPIT, ("scipy.expit.f32",),
+               unbound_reason=None if HAS_SCIPY_INEXACT else SCIPY_INEXACT_NOT_BUILT, alias=True),
     # Clean-room FFT/IFFT/RFFT/IRFFT (1D pow2 c128, cross-column batch c128,
     # smooth 2-3-5 c128, and pow2 c64) on ARM64 and x86-64 under
     # install(inexact=True) (docs/fft-design.md).

@@ -3,7 +3,7 @@
 <div class="hero-copy">
 <p class="eyebrow">NumPy on Apple Silicon and x86-64 Linux</p>
 <h1>The slow parts of NumPy, <em>rewritten underneath it</em>.</h1>
-<p class="lede">hotkernels accelerates NumPy with 100 hand-written single-call kernels (ARM64 NEON and x86-64 AVX2) and 125 fused kernels for whole <code>float64</code> and <code>float32</code> expressions — via <code>install(replay=True)</code> or <code>get_lazy()</code> + <code>fuse.enable()</code>. Every kernel is checked against NumPy, and unhooked calls add ~1 ns.</p>
+<p class="lede">hotkernels accelerates NumPy with 106 hand-written single-call kernels (ARM64 NEON and x86-64 AVX2) and 125 fused kernels for whole <code>float64</code> and <code>float32</code> expressions — via <code>install(replay=True)</code> or <code>get_lazy()</code> + <code>fuse.enable()</code>. Every kernel is checked against NumPy, and unhooked calls add ~1 ns.</p>
 <div class="cta">
 <a class="btn primary" href="[[ root ]]start/">Get started</a>
 <a class="btn" href="[[ root ]]report/">Read how it works</a>
@@ -26,9 +26,9 @@ np.argmax(x)       <span class="c"># 7x faster</span></code></pre>
 </section>
 
 <div class="stats">
-<div><b>100</b><span>single-call kernels for 40 NumPy operations and four functions of bottleneck</span></div>
+<div><b>106</b><span>single-call kernels for 40 NumPy operations, four functions of bottleneck, and three of scipy.special</span></div>
 <div><b>125</b><span>fused kernels for whole <code>float64</code> &amp; <code>float32</code> expressions and strided channels</span></div>
-<div><b>76 / 100</b><span>single-call kernels match NumPy or bottleneck bit for bit; the other twenty-four are opt-in</span></div>
+<div><b>76 / 106</b><span>single-call kernels match NumPy or bottleneck bit for bit; the other thirty are opt-in</span></div>
 <div><b>~1 ns</b><span>added to a call that no kernel takes</span></div>
 </div>
 
@@ -43,7 +43,7 @@ Each bar is one NumPy call on an array of 1,048,576 elements, timed as a native 
 
 ## What stands behind the numbers
 
-- **Checked against NumPy, not against a description of it.** Every kernel is compared with NumPy's own output on inputs that include NaN, infinities, signed zeros, ties and denormals. Seventy-six of the 100 match bit for bit: 64 match NumPy and 12 match bottleneck. The 24 inexact kernels are opt-in and stay within declared error bounds: float `cumsum`, float64 and float32 math ufuncs within 1 ULP, and four FFT kernels. See [What gets faster]([[ root ]]start/#what-gets-faster) for the full list.
+- **Checked against NumPy, not against a description of it.** Every kernel is compared with NumPy's own output on inputs that include NaN, infinities, signed zeros, ties and denormals. Seventy-six of the 106 match bit for bit: 64 match NumPy and 12 match bottleneck. The 30 inexact kernels are opt-in and stay within declared error bounds: float `cumsum`, float64 and float32 math ufuncs within 1 ULP, `scipy.special` `erf`/`erfc`/`expit`, and four FFT kernels. See [What gets faster]([[ root ]]start/#what-gets-faster) for the full list.
 - **Memory-safe by test.** Each kernel is run with its buffers pressed against pages the process may not touch. Reading or writing one byte outside a buffer crashes the check.
 - **Assembly only where it wins.** A kernel keeps its assembly only if it is measurably faster than the compiled C. Where it is not, the C ships.
 - **Nothing breaks when a kernel does not apply.** A strided array, another element type, an argument a kernel does not implement: the call goes to NumPy exactly as written. With hotkernels installed, NumPy's own test suite gives the same outcome for each of its 47,234 tests.
@@ -81,7 +81,7 @@ The report walks through all of it from the ground up. It assumes you know NumPy
 <a class="card" href="[[ root ]]report/selection/"><h3>The kernels</h3><p>How <code>x[mask]</code> runs without a branch, why float <code>cumsum</code> cannot be both exact and fast, and a histogram that replaces arithmetic with a proof.</p><span class="more">Chapters 5 and 6 →</span></a>
 <a class="card" href="[[ root ]]report/delivery/"><h3>Into NumPy</h3><p>Seven kinds of hook that route unmodified code to the kernels, including <code>x[mask]</code>, which is not a function at all, and <code>a + b</code>.</p><span class="more">Chapter 7 →</span></a>
 <a class="card" href="[[ root ]]report/results/"><h3>Results, and what they do not say</h3><p>Every number, where it came from, and the cases where the result is narrower than the headline.</p><span class="more">Chapter 8 →</span></a>
-<a class="card" href="[[ root ]]report/x86-64/"><h3>x86-64 with AVX2</h3><p>The same 100 kernels for Linux on x86-64, against a NumPy that already has vector loops for some of these calls.</p><span class="more">Chapter 9 →</span></a>
+<a class="card" href="[[ root ]]report/x86-64/"><h3>x86-64 with AVX2</h3><p>The same 106 kernels for Linux on x86-64, against a NumPy that already has vector loops for some of these calls.</p><span class="more">Chapter 9 →</span></a>
 <a class="card" href="[[ root ]]report/lazy/"><h3>A whole expression at once</h3><p>Shipped in <code>hotkernels</code>: NumPy code written down as a graph with NumPy's bits, and 125 fused kernels that compute an expression in one pass.</p><span class="more">Chapters 10 to 12 →</span></a>
 <a class="card" href="[[ root ]]report/history/"><h3>Over time</h3><p>The workloads and the lazy layer's fused programs, run by run, with the merges that changed them marked where they landed.</p><span class="more">Chapter 13 →</span></a>
 </div>

@@ -38,7 +38,7 @@ from . import replay
 from . import report as _report
 from ._threads import DEFAULT_THREADS, resolve_threads as _resolve_threads
 from .environment import BINDING_MODULE, unsupported_reason
-from .hooks import BOTTLENECK_HOOKS, BOTTLENECK_MODULE, HOOKS, Hook, Probe, describe
+from .hooks import BOTTLENECK_HOOKS, BOTTLENECK_MODULE, HOOKS, SCIPY_HOOKS, SCIPY_SPECIAL_MODULE, Hook, Probe, describe
 from .lazy import (
     LazyArray,
     NotGathered,
@@ -301,16 +301,18 @@ def _apply_all(binding, hooks: list[Hook], inexact: bool) -> list[str]:
     return [problem for problem in problems if problem]
 
 
-class _BottleneckLoader(importlib.abc.Loader):
-    """Loads `bottleneck.reduce` with its own loader, then applies the bottleneck hooks."""
+class _DeferredModuleLoader(importlib.abc.Loader):
+    """Loads a target module with its own loader, then applies its deferred hooks."""
 
-    def __init__(self, loader) -> None:
+    def __init__(self, loader, fullname: str) -> None:
         """Wrap the loader the import system found.
 
         Args:
-            loader: The loader of `bottleneck.reduce`'s spec.
+            loader: The loader of the target module's spec.
+            fullname: Dotted module name being loaded.
         """
         self.loader = loader
+        self.fullname = fullname
 
     def create_module(self, spec):
         """Create the module as its own loader does.
@@ -324,28 +326,36 @@ class _BottleneckLoader(importlib.abc.Loader):
         return self.loader.create_module(spec)
 
     def exec_module(self, module) -> None:
-        """Run the module as its own loader does, then apply the bottleneck hooks.
+        """Run the module as its own loader does, then apply its deferred hooks.
 
         Args:
             module: The module, already in sys.modules.
         """
         self.loader.exec_module(module)
-        _bottleneck_imported()
+        _deferred_module_imported(self.fullname)
 
     def __getattr__(self, name: str):
         """Answer anything else as the module's own loader does."""
         return getattr(self.loader, name)
 
 
-class _BottleneckFinder(importlib.abc.MetaPathFinder):
-    """Notices the import of `bottleneck.reduce`, so its hooks can be applied then.
+class _DeferredModuleFinder(importlib.abc.MetaPathFinder):
+    """Notices imports of deferred hook target modules (`bottleneck.reduce`, `scipy.special`).
 
-    It finds nothing itself. For `bottleneck.reduce` it asks the finders after
-    it, and wraps the loader of the spec they return.
+    It finds nothing itself. For a watched module name it asks the finders
+    after it, and wraps the loader of the spec they return.
     """
 
+    def __init__(self, targets: set[str]) -> None:
+        """Create a finder watching `targets`.
+
+        Args:
+            targets: Dotted module names to hook once imported.
+        """
+        self.targets = set(targets)
+
     def find_spec(self, fullname: str, path, target=None):
-        """Return the spec the other finders give `bottleneck.reduce`, with a wrapped loader.
+        """Return the spec the other finders give a watched module, with a wrapped loader.
 
         Args:
             fullname: The module being imported.
@@ -353,10 +363,9 @@ class _BottleneckFinder(importlib.abc.MetaPathFinder):
             target: The module being reloaded, or None.
 
         Returns:
-            The spec, or None for any other module, which the finders after
-            this one then look for as usual.
+            The spec, or None for any module not currently watched.
         """
-        if fullname != BOTTLENECK_MODULE:
+        if fullname not in self.targets:
             return None
         for finder in sys.meta_path:
             find = getattr(finder, "find_spec", None)
@@ -366,21 +375,30 @@ class _BottleneckFinder(importlib.abc.MetaPathFinder):
             if spec is None:
                 continue
             if spec.loader is not None:
-                spec.loader = _BottleneckLoader(spec.loader)
+                spec.loader = _DeferredModuleLoader(spec.loader, fullname)
             return spec
         return None
 
 
-# The finder that waits for bottleneck, while it is in sys.meta_path.
-_finder: _BottleneckFinder | None = None
+# The finder that waits for optional modules, while it is in sys.meta_path.
+_finder: _DeferredModuleFinder | None = None
 
 
-def _add_finder() -> None:
-    """Put the finder at the front of sys.meta_path, once."""
+def _add_finder(targets: set[str]) -> None:
+    """Ensure the deferred finder is in `sys.meta_path` watching `targets`.
+
+    Args:
+        targets: Dotted module names to watch.
+    """
     global _finder
+    if not targets:
+        _drop_finder()
+        return
     if _finder is None:
-        _finder = _BottleneckFinder()
+        _finder = _DeferredModuleFinder(targets)
         sys.meta_path.insert(0, _finder)
+    else:
+        _finder.targets = set(targets)
 
 
 def _drop_finder() -> None:
@@ -407,26 +425,65 @@ def _apply_bottleneck(binding) -> list[str]:
     return _apply_all(binding, [hook for hook in HOOKS if hook.name in BOTTLENECK_HOOKS], False)
 
 
-def _bottleneck_imported() -> None:
-    """Apply the bottleneck hooks when bottleneck is imported after install().
+def _apply_scipy(binding) -> list[str]:
+    """Apply the hooks in scipy.special, each proved by its probe against scipy.special itself.
 
-    The counters were reset by install(), so the probes' own calls are taken
-    off again. Never raises: an import must not fail because of hotkernels.
+    `scipy.special` must be in `sys.modules`. A hook whose attribute is not a
+    ufunc or whose probe fails is left off.
+
+    Args:
+        binding: The extension module.
+
+    Returns:
+        One line per hook that is not in place.
+    """
+    return _apply_all(binding, [hook for hook in HOOKS if hook.name in SCIPY_HOOKS], True)
+
+
+def _forget_probe_calls(binding, before: dict[str, int]) -> None:
+    """Subtract calls recorded by deferred probes from the binding counters.
+
+    Args:
+        binding: The extension module.
+        before: Counter snapshot captured before running the deferred probes.
+    """
+    after = binding.counters()[0]
+    for kernel, calls in after.items():
+        if calls > before[kernel]:
+            binding.forget(kernel, calls - before[kernel])
+
+
+def _deferred_module_imported(fullname: str) -> None:
+    """Apply deferred hooks when a watched module is imported after `install()`.
+
+    Never raises: an import must not fail because of hotkernels.
+
+    Args:
+        fullname: The dotted module name that just finished loading.
     """
     with _lock:
-        _drop_finder()
-        if not (_state.installed and _state.bottleneck):
+        if _finder is not None:
+            _finder.targets.discard(fullname)
+            if not _finder.targets:
+                _drop_finder()
+        if not _state.installed:
+            return
+        if fullname == BOTTLENECK_MODULE and not _state.bottleneck:
+            return
+        if fullname == SCIPY_SPECIAL_MODULE and not _state.inexact:
             return
         try:
             binding = _load_binding()
             before = binding.counters()[0]
-            problems = _apply_bottleneck(binding)
-            after = binding.counters()[0]
-            for kernel, calls in after.items():
-                if calls > before[kernel]:
-                    binding.forget(kernel, calls - before[kernel])
+            if fullname == BOTTLENECK_MODULE:
+                problems = _apply_bottleneck(binding)
+            elif fullname == SCIPY_SPECIAL_MODULE:
+                problems = _apply_scipy(binding)
+            else:
+                problems = []
+            _forget_probe_calls(binding, before)
         except Exception as error:  # Never let the user's import fail.
-            problems = [f"bottleneck hooks: could not be applied ({error})"]
+            problems = [f"{fullname} hooks: could not be applied ({error})"]
         _state.problems.extend(problems)
         for problem in problems:
             log.warning("hotkernels: %s", problem)
@@ -531,7 +588,10 @@ def install(inexact: bool = False, bottleneck: bool = True, replay: bool = False
             kernel `fft_inexact_c128` for `np.fft.fft`, `np.fft.ifft`,
             `np.fft.rfft`, and `np.fft.irfft` on `complex128`/`float64`
             (within relative L2 error `16 * eps * max(1, log2(n))` on both
-            architectures).
+            architectures), and the clean-room `scipy.special` kernels for
+            `scipy.special.erf`, `scipy.special.erfc`, and
+            `scipy.special.expit` on `float64` and `float32` (hooked lazily
+            once `scipy.special` is imported; hotkernels never imports `scipy`).
         bottleneck: Also serve bottleneck's `nanmean`, `nanstd`, `nanmin`,
             `nanmax` and `nanmedian`, bit-identical to bottleneck's own
             results. If bottleneck
@@ -571,10 +631,17 @@ def install(inexact: bool = False, bottleneck: bool = True, replay: bool = False
         binding.set_inexact(inexact)
         active_threads = int(binding.set_threads(resolved_threads))
         problems = _apply_all(binding, [hook for hook in HOOKS if hook.module is None], inexact)
+        waiting_targets: set[str] = set()
         if bottleneck and BOTTLENECK_MODULE in sys.modules:
             problems += _apply_bottleneck(binding)
         elif bottleneck:
-            _add_finder()
+            waiting_targets.add(BOTTLENECK_MODULE)
+        if inexact and SCIPY_SPECIAL_MODULE in sys.modules:
+            problems += _apply_scipy(binding)
+        elif inexact:
+            waiting_targets.add(SCIPY_SPECIAL_MODULE)
+        if waiting_targets:
+            _add_finder(waiting_targets)
         replay_owned = _state.replay_owned
         replay_prev_fused_threads = _state.replay_prev_fused_threads
         replay_reason = None
@@ -721,17 +788,22 @@ def profile() -> Profile:
 
 
 def _pending_hooks() -> dict[str, str]:
-    """Say why each hook in bottleneck that is not applied is not, when that is by design.
+    """Say why each deferred hook that is not applied is not, when that is by design.
 
     Returns:
-        Hook name -> the reason, for the hooks left out by
-        `install(bottleneck=False)` or waiting for bottleneck to be imported.
-        A hook that failed is not here: install() lists it as a problem.
+        Hook name -> the reason, for bottleneck hooks left out by
+        `install(bottleneck=False)` or waiting for bottleneck to be imported,
+        and `scipy.special` hooks waiting for `scipy.special` under
+        `install(inexact=True)`. A hook that failed is not here: install()
+        lists it as a problem.
     """
     if not _state.installed:
         return {}
+    pending: dict[str, str] = {}
     if not _state.bottleneck:
-        return dict.fromkeys(BOTTLENECK_HOOKS, _report.LEFT_OUT)
-    if _finder is not None:
-        return dict.fromkeys(BOTTLENECK_HOOKS, _report.WAITING)
-    return {}
+        pending.update(dict.fromkeys(BOTTLENECK_HOOKS, _report.LEFT_OUT))
+    elif _finder is not None and BOTTLENECK_MODULE in _finder.targets:
+        pending.update(dict.fromkeys(BOTTLENECK_HOOKS, _report.WAITING))
+    if _state.inexact and _finder is not None and SCIPY_SPECIAL_MODULE in _finder.targets:
+        pending.update(dict.fromkeys(SCIPY_HOOKS, _report.WAITING_SCIPY))
+    return pending
