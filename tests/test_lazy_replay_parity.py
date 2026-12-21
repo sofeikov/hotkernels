@@ -519,21 +519,27 @@ def test_boolean_masks_empty_mask_fp_safety_and_fallbacks() -> None:
     finally:
         replay.disable()
 
-    # Data-dependent length read (`a[m]` returned) and 1-arg `np.where(m)` fall back safely.
+    # Data-dependent length read (`a[m]` returned) replays bit-exact; 1-arg `np.where(m)` falls back.
     def varlen_read(a: np.ndarray) -> np.ndarray:
         return a[a > 0.0]
 
     def varlen_where(a: np.ndarray) -> tuple[np.ndarray, ...]:
         return np.where(a > 0.0)
 
-    for fn in (varlen_read, varlen_where):
+    for fn, expect_hit in ((varlen_read, True), (varlen_where, False)):
         ref = fn(x0.copy())
         replay.clear()
         replay.enable(warmup=1)
         try:
             for _ in range(REPLAY_CALLS):
                 _assert_bit_exact(fn(x0.copy()), ref)
-            assert replay.stats()["hits"] == 0
+            st = replay.stats()
+            if expect_hit:
+                assert st["hits"] >= 1
+                assert st["fp_fallbacks"] == 0
+                assert st["runtime_fallbacks"] == 0
+            else:
+                assert st["hits"] == 0
         finally:
             replay.disable()
 

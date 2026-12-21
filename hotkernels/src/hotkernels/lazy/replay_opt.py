@@ -35,15 +35,15 @@ FUSED_ELEMENT_BYTES = 8
 
 
 def _is_c_contiguous_f64(b: _BufInfo) -> bool:
-    """Return True when `b` is a float64 buffer laid out in C order by flag or strides.
+    """Return True when `b` is a static float64 buffer laid out in C order by flag or strides.
 
     Args:
         b: Buffer metadata record from the replay tracer.
 
     Returns:
-        True if `b` holds contiguous float64 elements in C order.
+        True if `b` holds contiguous static float64 elements in C order.
     """
-    if b.typenum != _replay.NPY_DOUBLE:
+    if b.kind == _replay.BUF_BITMASK or b.len_dyn_idx >= 0 or b.typenum != _replay.NPY_DOUBLE:
         return False
     if b.contiguous:
         return True
@@ -244,10 +244,12 @@ def _fused_program_layout_ok(
 
 
 def _is_f64_buf(bufs: list[_BufInfo], bid: int) -> bool:
-    """Return True when `bufs[bid]` is a float64 buffer with rank 1..8 and non-zero size."""
+    """Return True when `bufs[bid]` is a static float64 buffer with rank 1..8 and non-zero size."""
     if bid < 0 or bid >= len(bufs):
         return False
     b = bufs[bid]
+    if b.kind == _replay.BUF_BITMASK or b.len_dyn_idx >= 0:
+        return False
     if b.typenum != _replay.NPY_DOUBLE or not (1 <= len(b.shape) <= 8):
         return False
     return all(d > 0 for d in b.shape)
@@ -276,7 +278,8 @@ def _is_elementwise_fusable(op: dict[str, Any], bufs: list[_BufInfo], fuse: Any)
             return False
         out_b = op["out"]
         if uf in fuse.COMPARISONS:
-            if not (0 <= out_b < len(bufs) and bufs[out_b].typenum == _replay.NPY_BOOL):
+            if not (0 <= out_b < len(bufs) and bufs[out_b].typenum == _replay.NPY_BOOL
+                    and bufs[out_b].kind != _replay.BUF_BITMASK and bufs[out_b].len_dyn_idx < 0):
                 return False
         elif not _is_f64_buf(bufs, out_b):
             return False
@@ -299,7 +302,8 @@ def _is_elementwise_fusable(op: dict[str, Any], bufs: list[_BufInfo], fuse: Any)
         if len(in_bufs) < 3 or not _is_f64_buf(bufs, op["out"]):
             return False
         cond_b, x_b, y_b = in_bufs[0], in_bufs[1], in_bufs[2]
-        if not (0 <= cond_b < len(bufs) and bufs[cond_b].typenum == _replay.NPY_BOOL):
+        if not (0 <= cond_b < len(bufs) and bufs[cond_b].typenum == _replay.NPY_BOOL
+                and bufs[cond_b].kind != _replay.BUF_BITMASK and bufs[cond_b].len_dyn_idx < 0):
             return False
         if x_b >= 0 and not _is_f64_buf(bufs, x_b):
             return False
@@ -351,7 +355,10 @@ def _fuse_elementwise_dags(
     out_ops: list[dict[str, Any]] = []
     n_ops = len(ops)
     seg_start = 0
-    barriers = (_replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END, _replay.OP_SET_DYN_CONST, _replay.OP_ROTATE)
+    barriers = (
+        _replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END, _replay.OP_SET_DYN_CONST,
+        _replay.OP_ROTATE, _replay.OP_LOOP_BREAK_IF_ZERO,
+    )
 
     def _c_strides(shape: tuple[int, ...], itemsize: int = 8) -> tuple[int, ...]:
         """Compute C-contiguous byte strides for a shape."""
@@ -840,6 +847,688 @@ def _remap_op_bufs(op: dict[str, Any], remap: dict[int, int], remap_writes: bool
                     step["buf"] = _resolve_remap(remap, bid)
 
 
+_BM_CMP_MAP: dict[Any, int] = (
+    {
+        np.greater: _replay.BM_CMP_GT,
+        np.greater_equal: _replay.BM_CMP_GE,
+        np.less: _replay.BM_CMP_LT,
+        np.less_equal: _replay.BM_CMP_LE,
+        np.equal: _replay.BM_CMP_EQ,
+        np.not_equal: _replay.BM_CMP_NE,
+    }
+    if _replay is not None
+    else {}
+)
+
+_BM_CMP_FLIP: dict[int, int] = (
+    {
+        _replay.BM_CMP_GT: _replay.BM_CMP_LT,
+        _replay.BM_CMP_GE: _replay.BM_CMP_LE,
+        _replay.BM_CMP_LT: _replay.BM_CMP_GT,
+        _replay.BM_CMP_LE: _replay.BM_CMP_GE,
+        _replay.BM_CMP_EQ: _replay.BM_CMP_EQ,
+        _replay.BM_CMP_NE: _replay.BM_CMP_NE,
+    }
+    if _replay is not None
+    else {}
+)
+
+_BM_BINOP_MAP: dict[Any, int] = (
+    {
+        np.bitwise_and: _replay.BM_OP_AND,
+        np.logical_and: _replay.BM_OP_AND,
+        np.bitwise_or: _replay.BM_OP_OR,
+        np.logical_or: _replay.BM_OP_OR,
+        np.bitwise_xor: _replay.BM_OP_XOR,
+        np.logical_xor: _replay.BM_OP_XOR,
+    }
+    if _replay is not None
+    else {}
+)
+
+_BM_PRED_MAP: dict[Any, int] = (
+    {
+        np.isfinite: _replay.BM_PRED_ISFINITE,
+        np.isnan: _replay.BM_PRED_ISNAN,
+        np.isinf: _replay.BM_PRED_ISINF,
+    }
+    if _replay is not None
+    else {}
+)
+
+_BM_SUPPORTED_CMP_TYPES: frozenset[int] = (
+    frozenset({_replay.NPY_DOUBLE, _replay.NPY_FLOAT, _replay.NPY_INT64, _replay.NPY_INT32})
+    if _replay is not None
+    else frozenset()
+)
+
+_BM_SUPPORTED_PRED_TYPES: frozenset[int] = (
+    frozenset({_replay.NPY_DOUBLE, _replay.NPY_FLOAT})
+    if _replay is not None
+    else frozenset()
+)
+
+
+def _is_contig_buf(bufs: list[_BufInfo], bid: int) -> bool:
+    """Return True when `bufs[bid]` is a valid C-contiguous buffer."""
+    if bid < 0 or bid >= len(bufs):
+        return False
+    b = bufs[bid]
+    if b.kind == _replay.BUF_BITMASK:
+        return True
+    if b.contiguous:
+        return True
+    if not b.shape:
+        return True
+    expected = _typenum_to_dtype(b.typenum).itemsize
+    for dim, stride in zip(reversed(b.shape), reversed(b.strides)):
+        if dim > 1 and stride != expected:
+            return False
+        expected *= dim
+    return True
+
+
+def _buf_nelems(b: _BufInfo) -> int:
+    """Return the static capacity element count for a buffer."""
+    n = 1
+    for d in b.shape:
+        n *= int(d)
+    return n
+
+
+def _is_bm_producer_op(op: dict[str, Any], bufs: list[_BufInfo]) -> bool:
+    """Return True when `op` can write its boolean output directly into a `BUF_BITMASK`."""
+    oc = op["opcode"]
+    out_b = op.get("out", -1)
+    if out_b < 0 or out_b >= len(bufs):
+        return False
+    ob = bufs[out_b]
+    if ob.typenum != _replay.NPY_BOOL or not _is_contig_buf(bufs, out_b):
+        return False
+    if oc == _replay.OP_UFUNC_BINARY:
+        uf = op.get("ufunc")
+        in_bufs = op.get("in_bufs", ())
+        if len(in_bufs) < 2:
+            return False
+        b0, b1 = in_bufs[0], in_bufs[1]
+        if uf in _BM_CMP_MAP:
+            in_t = op.get("in_typenums", ())
+            if len(in_t) < 2 or in_t[0] != in_t[1] or in_t[0] not in _BM_SUPPORTED_CMP_TYPES:
+                return False
+            if b0 >= 0 and b1 >= 0:
+                return (bufs[b0].typenum == in_t[0] and bufs[b1].typenum == in_t[0]
+                        and _is_contig_buf(bufs, b0) and _is_contig_buf(bufs, b1)
+                        and bufs[b0].shape == ob.shape and bufs[b1].shape == ob.shape
+                        and bufs[b0].len_dyn_idx == ob.len_dyn_idx
+                        and bufs[b1].len_dyn_idx == ob.len_dyn_idx)
+            arr_b = b0 if b0 >= 0 else b1
+            if arr_b < 0:
+                return False
+            return (bufs[arr_b].typenum == in_t[0] and _is_contig_buf(bufs, arr_b)
+                    and bufs[arr_b].shape == ob.shape and bufs[arr_b].len_dyn_idx == ob.len_dyn_idx)
+        if uf in _BM_BINOP_MAP:
+            if b0 < 0 or b1 < 0:
+                return False
+            return (bufs[b0].typenum == _replay.NPY_BOOL and bufs[b1].typenum == _replay.NPY_BOOL
+                    and _is_contig_buf(bufs, b0) and _is_contig_buf(bufs, b1)
+                    and bufs[b0].shape == ob.shape and bufs[b1].shape == ob.shape
+                    and bufs[b0].len_dyn_idx == ob.len_dyn_idx
+                    and bufs[b1].len_dyn_idx == ob.len_dyn_idx)
+        return False
+    if oc == _replay.OP_UFUNC_UNARY:
+        uf = op.get("ufunc")
+        in_bufs = op.get("in_bufs", ())
+        if not in_bufs or in_bufs[0] < 0:
+            return False
+        b0 = in_bufs[0]
+        if uf in _BM_PRED_MAP:
+            in_t = op.get("in_typenums", ())
+            if not in_t or in_t[0] not in _BM_SUPPORTED_PRED_TYPES:
+                return False
+            return (bufs[b0].typenum == in_t[0] and _is_contig_buf(bufs, b0)
+                    and bufs[b0].shape == ob.shape and bufs[b0].len_dyn_idx == ob.len_dyn_idx)
+        if uf in (np.logical_not, np.invert):
+            return (bufs[b0].typenum == _replay.NPY_BOOL and _is_contig_buf(bufs, b0)
+                    and bufs[b0].shape == ob.shape and bufs[b0].len_dyn_idx == ob.len_dyn_idx)
+    return False
+
+
+def _lower_bitmasks(
+    ops: list[dict[str, Any]],
+    bufs: list[_BufInfo],
+    output_buf_ids: set[int],
+    side_effect_roots: set[int],
+    view_parents: set[int],
+) -> list[dict[str, Any]]:
+    """Lower eligible boolean intermediates to 1-bit `BUF_BITMASK` and fuse mask patterns.
+
+    Runs *after* `_fuse_elementwise_dags` so register fusion keeps priority on
+    single-use `np.where(cmp, a, b)`. Applies:
+      1. Bool-to-`BUF_BITMASK` conversion with `OP_BM_PACK`/`OP_BM_UNPACK` at boundaries.
+      2. Range comparison fusion (`(x op1 c1) & (x op2 c2)` -> `OP_BM_CMP_RANGE`).
+      3. Masked 2D scatter fusion (`dst[xi[m], yi[m]] = val` -> `OP_BM_SCATTER_2D`).
+      4. In-place loop compaction folding (`Z2 = compress(Z1, m); rotate` -> in-place).
+    """
+    bitmask_trigger_ops = (
+        _replay.OP_BM_COMPRESS,
+        _replay.OP_BM_NONZERO,
+        _replay.OP_BM_REDUCE,
+        _replay.OP_BM_MASKFILL,
+    )
+    has_bool = any(
+        b.typenum == _replay.NPY_BOOL for b in bufs
+    ) or any(op["opcode"] in bitmask_trigger_ops for op in ops)
+    if not has_bool:
+        return ops
+
+    # Step 1: Decide which contiguous bool scratch buffers become BUF_BITMASK.
+    # Require every write to be a bitmask-capable producer (or none if only packed).
+    writers_of: dict[int, list[dict[str, Any]]] = {}
+    for op in ops:
+        for w in _op_writes(op):
+            writers_of.setdefault(w, []).append(op)
+
+    eligible: set[int] = set()
+    for bid, b in enumerate(bufs):
+        if (b.kind != _replay.BUF_SCRATCH or b.typenum != _replay.NPY_BOOL
+                or bid in output_buf_ids or bid in view_parents
+                or not _is_contig_buf(bufs, bid) or _buf_nelems(b) == 0):
+            continue
+        ws = writers_of.get(bid, [])
+        if ws and all(_is_bm_producer_op(w, bufs) for w in ws):
+            eligible.add(bid)
+
+    # Propagate: if a binary bool / logical_not op writes to an eligible bitmask,
+    # its inputs can also be packed on demand if they are not already eligible.
+    for bid in eligible:
+        bufs[bid].kind = _replay.BUF_BITMASK
+
+    # Helpers to pack dense bool -> bitmask and unpack bitmask -> dense bool lazily per segment.
+    barriers = (
+        _replay.OP_LOOP_BEGIN, _replay.OP_LOOP_END, _replay.OP_SET_DYN_CONST,
+        _replay.OP_ROTATE, _replay.OP_LOOP_BREAK_IF_ZERO,
+    )
+    pack_cache: dict[int, int] = {}
+    unpack_cache: dict[int, int] = {}
+    lowered: list[dict[str, Any]] = []
+
+    def _ensure_bitmask(bid: int) -> int:
+        if bufs[bid].kind == _replay.BUF_BITMASK:
+            return bid
+        if bid in pack_cache:
+            return pack_cache[bid]
+        b = bufs[bid]
+        p_bid = len(bufs)
+        bufs.append(_BufInfo(
+            kind=_replay.BUF_BITMASK,
+            typenum=_replay.NPY_BOOL,
+            shape=b.shape,
+            strides=(1,),
+            contiguous=True,
+            len_dyn_idx=b.len_dyn_idx,
+        ))
+        lowered.append({
+            "opcode": _replay.OP_BM_PACK,
+            "in_bufs": (bid,),
+            "out": p_bid,
+        })
+        pack_cache[bid] = p_bid
+        return p_bid
+
+    def _ensure_dense(bid: int) -> int:
+        if bufs[bid].kind != _replay.BUF_BITMASK:
+            return bid
+        if bid in unpack_cache:
+            return unpack_cache[bid]
+        b = bufs[bid]
+        u_bid = len(bufs)
+        strides = [1] * len(b.shape)
+        acc = 1
+        for d in range(len(b.shape) - 1, -1, -1):
+            strides[d] = acc
+            acc *= int(b.shape[d])
+        bufs.append(_BufInfo(
+            kind=_replay.BUF_SCRATCH,
+            typenum=_replay.NPY_BOOL,
+            shape=b.shape,
+            strides=tuple(strides),
+            contiguous=True,
+            len_dyn_idx=b.len_dyn_idx,
+        ))
+        lowered.append({
+            "opcode": _replay.OP_BM_UNPACK,
+            "in_bufs": (bid,),
+            "out": u_bid,
+        })
+        unpack_cache[bid] = u_bid
+        return u_bid
+
+    def _invalidate(written_bid: int) -> None:
+        wroot = _root_of(bufs, written_bid)
+        for cache in (pack_cache, unpack_cache):
+            stale = [
+                k for k, v in cache.items()
+                if _root_of(bufs, k) == wroot or _root_of(bufs, v) == wroot
+            ]
+            for k in stale:
+                del cache[k]
+
+    def _copy_scalar_args(src_op: dict[str, Any], src_side: int, dst_op: dict[str, Any], dst_side: int) -> None:
+        sid = src_op.get(f"in_scalar{src_side}")
+        if isinstance(sid, int) and sid >= 0:
+            dst_op[f"in_scalar{dst_side}"] = sid
+        else:
+            dst_op[f"in_scalar{dst_side}"] = -1
+            if f"c{src_side}v" in src_op:
+                dst_op[f"c{dst_side}v"] = src_op[f"c{src_side}v"]
+                dst_op[f"c{dst_side}_typenum"] = src_op[f"c{src_side}_typenum"]
+            elif f"c{src_side}" in src_op:
+                dst_op[f"c{dst_side}"] = src_op[f"c{src_side}"]
+
+    for op in ops:
+        oc = op["opcode"]
+        if oc in barriers:
+            pack_cache.clear()
+            unpack_cache.clear()
+            lowered.append(op)
+            continue
+
+        # Rewrite producers targeting BUF_BITMASK.
+        out_b = op.get("out", -1)
+        if oc == _replay.OP_UFUNC_BINARY and 0 <= out_b < len(bufs) and bufs[out_b].kind == _replay.BUF_BITMASK:
+            uf = op.get("ufunc")
+            b0, b1 = op["in_bufs"][0], op["in_bufs"][1]
+            if uf in _BM_CMP_MAP:
+                cmp_code = _BM_CMP_MAP[uf]
+                if b0 >= 0 and b1 >= 0:
+                    lowered.append({
+                        "opcode": _replay.OP_BM_CMP_ARRAY,
+                        "subop": cmp_code,
+                        "in_bufs": (b0, b1),
+                        "out": out_b,
+                    })
+                elif b0 >= 0:
+                    new_op: dict[str, Any] = {
+                        "opcode": _replay.OP_BM_CMP_SCALAR,
+                        "subop": cmp_code,
+                        "in_bufs": (b0,),
+                        "out": out_b,
+                    }
+                    _copy_scalar_args(op, 1, new_op, 0)
+                    lowered.append(new_op)
+                else:
+                    new_op = {
+                        "opcode": _replay.OP_BM_CMP_SCALAR,
+                        "subop": _BM_CMP_FLIP[cmp_code],
+                        "in_bufs": (b1,),
+                        "out": out_b,
+                    }
+                    _copy_scalar_args(op, 0, new_op, 0)
+                    lowered.append(new_op)
+                _invalidate(out_b)
+                continue
+            if uf in _BM_BINOP_MAP:
+                p0 = _ensure_bitmask(b0)
+                p1 = _ensure_bitmask(b1)
+                lowered.append({
+                    "opcode": _replay.OP_BM_BINOP,
+                    "subop": _BM_BINOP_MAP[uf],
+                    "in_bufs": (p0, p1),
+                    "out": out_b,
+                })
+                _invalidate(out_b)
+                continue
+
+        if oc == _replay.OP_UFUNC_UNARY and 0 <= out_b < len(bufs) and bufs[out_b].kind == _replay.BUF_BITMASK:
+            uf = op.get("ufunc")
+            b0 = op["in_bufs"][0]
+            if uf in _BM_PRED_MAP:
+                lowered.append({
+                    "opcode": _replay.OP_BM_UNARY_PRED,
+                    "subop": _BM_PRED_MAP[uf],
+                    "in_bufs": (b0,),
+                    "out": out_b,
+                })
+                _invalidate(out_b)
+                continue
+            if uf in (np.logical_not, np.invert):
+                p0 = _ensure_bitmask(b0)
+                lowered.append({
+                    "opcode": _replay.OP_BM_NOT,
+                    "in_bufs": (p0,),
+                    "out": out_b,
+                })
+                _invalidate(out_b)
+                continue
+
+        # Rewrite bitmask-native consumers.
+        if oc == _replay.OP_BM_COMPRESS:
+            src_b, msk_b = op["in_bufs"][0], op["in_bufs"][1]
+            pm = _ensure_bitmask(msk_b)
+            new_op = dict(op)
+            new_op["in_bufs"] = (src_b, pm)
+            lowered.append(new_op)
+            _invalidate(out_b)
+            continue
+
+        if oc == _replay.OP_BM_NONZERO:
+            msk_b = op["in_bufs"][0]
+            pm = _ensure_bitmask(msk_b)
+            new_op = dict(op)
+            new_op["in_bufs"] = (pm,)
+            lowered.append(new_op)
+            _invalidate(out_b)
+            continue
+
+        if oc == _replay.OP_BM_REDUCE:
+            msk_b = op["in_bufs"][0]
+            pm = _ensure_bitmask(msk_b)
+            new_op = dict(op)
+            new_op["in_bufs"] = (pm,)
+            lowered.append(new_op)
+            continue
+
+        if (oc == _replay.OP_REDUCE and op.get("subop") == _replay.RED_SUM
+                and bool(int(op.get("k", 0)) & _replay.RED_FLAG_SCALAR_OUT)
+                and op.get("in_bufs", (-1, -1))[1] < 0
+                and not (int(op.get("k", 0)) & (_replay.RED_FLAG_HAS_INITIAL | _replay.RED_FLAG_WHERE_FALSE))
+                and op.get("in_typenums", (-1,))[0] == _replay.NPY_BOOL
+                and op.get("out_typenum") == _replay.NPY_INT64):
+            b0 = op["in_bufs"][0]
+            if bufs[b0].kind == _replay.BUF_BITMASK:
+                lowered.append({
+                    "opcode": _replay.OP_BM_REDUCE,
+                    "subop": _replay.BM_RED_COUNT,
+                    "in_bufs": (b0,),
+                    "out": op["out"],
+                    "out_typenum": _replay.NPY_INT64,
+                })
+                continue
+
+        if oc == _replay.OP_BM_MASKFILL:
+            msk_b, val_b = op["in_bufs"][0], op["in_bufs"][1]
+            pm = _ensure_bitmask(msk_b)
+            new_op = dict(op)
+            new_op["in_bufs"] = (pm, val_b)
+            lowered.append(new_op)
+            _invalidate(out_b)
+            continue
+
+        if oc == _replay.OP_MASK_ASSIGN and op.get("subop") == _replay.MASK_SET:
+            msk_b = op["in_bufs"][0]
+            if (bufs[msk_b].kind == _replay.BUF_BITMASK
+                    and _is_contig_buf(bufs, out_b)
+                    and bufs[msk_b].shape == bufs[out_b].shape
+                    and _typenum_to_dtype(bufs[out_b].typenum).itemsize in (1, 4, 8, 16)):
+                new_op = {
+                    "opcode": _replay.OP_BM_MASKFILL,
+                    "subop": _replay.BM_VAL_SCALAR,
+                    "in_bufs": (msk_b,),
+                    "out": out_b,
+                }
+                _copy_scalar_args(op, 0, new_op, 0)
+                lowered.append(new_op)
+                _invalidate(out_b)
+                continue
+
+        if oc == _replay.OP_WHERE:
+            msk_b, x_b, y_b = op["in_bufs"][0], op["in_bufs"][1], op["in_bufs"][2]
+            if (bufs[msk_b].kind == _replay.BUF_BITMASK
+                    and _is_contig_buf(bufs, out_b)
+                    and bufs[msk_b].shape == bufs[out_b].shape
+                    and (x_b < 0 or _is_contig_buf(bufs, x_b))
+                    and (y_b < 0 or _is_contig_buf(bufs, y_b))
+                    and _typenum_to_dtype(bufs[out_b].typenum).itemsize in (1, 4, 8, 16)):
+                if y_b == out_b and x_b >= 0 and x_b != out_b:
+                    lowered.append({
+                        "opcode": _replay.OP_BM_MASKFILL,
+                        "subop": _replay.BM_VAL_FULL,
+                        "in_bufs": (msk_b, x_b),
+                        "out": out_b,
+                    })
+                else:
+                    new_op = {
+                        "opcode": _replay.OP_BM_WHERE,
+                        "in_bufs": (msk_b, x_b, y_b),
+                        "out": out_b,
+                    }
+                    _copy_scalar_args(op, 0, new_op, 0)
+                    _copy_scalar_args(op, 1, new_op, 1)
+                    lowered.append(new_op)
+                _invalidate(out_b)
+                continue
+
+        # Any other op reading a BUF_BITMASK must receive an unpacked dense bool buffer.
+        reads, written = _op_reads_writes(op)
+        if any(0 <= b < len(bufs) and bufs[b].kind == _replay.BUF_BITMASK for b in reads):
+            if "in_bufs" in op:
+                new_in = tuple(
+                    _ensure_dense(b) if (0 <= b < len(bufs) and bufs[b].kind == _replay.BUF_BITMASK) else b
+                    for b in op["in_bufs"]
+                )
+                op = dict(op)
+                op["in_bufs"] = new_in
+        lowered.append(op)
+        if written is not None:
+            _invalidate(written)
+
+    # Step 2: Range comparison fusion within straight-line segments.
+    read_counts: dict[int, int] = {}
+    write_counts: dict[int, int] = {}
+    for op in lowered:
+        reads, _ = _op_reads_writes(op)
+        for b in reads:
+            read_counts[b] = read_counts.get(b, 0) + 1
+        for w in _op_writes(op):
+            write_counts[w] = write_counts.get(w, 0) + 1
+
+    cmp_defs: dict[int, tuple[int, dict[str, Any], int, int]] = {}
+    buf_ver: dict[int, int] = {}
+    scalar_ver: dict[int, int] = {}
+    dead_indices: set[int] = set()
+    fused_range: list[dict[str, Any]] = []
+    for op in lowered:
+        oc = op["opcode"]
+        if oc in barriers:
+            cmp_defs.clear()
+            fused_range.append(op)
+            continue
+        if oc == _replay.OP_BM_CMP_SCALAR:
+            out_b = op["out"]
+            src_b = op["in_bufs"][0]
+            s_id = int(op.get("in_scalar0", -1))
+            s_v = scalar_ver.get(s_id, 0) if s_id >= 0 else 0
+            idx = len(fused_range)
+            fused_range.append(op)
+            buf_ver[out_b] = buf_ver.get(out_b, 0) + 1
+            cmp_defs[out_b] = (idx, op, buf_ver.get(src_b, 0), s_v)
+            continue
+        if oc == _replay.OP_BM_BINOP:
+            m1, m2 = op["in_bufs"][0], op["in_bufs"][1]
+            out_b = op["out"]
+            d1 = cmp_defs.get(m1)
+            d2 = cmp_defs.get(m2)
+            if (d1 is not None and d2 is not None and m1 != m2
+                    and m1 != out_b and m2 != out_b
+                    and read_counts.get(m1, 0) == 1 and read_counts.get(m2, 0) == 1
+                    and write_counts.get(m1, 0) == 1 and write_counts.get(m2, 0) == 1
+                    and m1 not in output_buf_ids and m2 not in output_buf_ids):
+                i1, op1, src_v1, s_v1 = d1
+                i2, op2, src_v2, s_v2 = d2
+                src1 = op1["in_bufs"][0]
+                src2 = op2["in_bufs"][0]
+                sid1 = int(op1.get("in_scalar0", -1))
+                sid2 = int(op2.get("in_scalar0", -1))
+                if (src1 == src2
+                        and buf_ver.get(src1, 0) == src_v1
+                        and buf_ver.get(src2, 0) == src_v2
+                        and (sid1 < 0 or scalar_ver.get(sid1, 0) == s_v1)
+                        and (sid2 < 0 or scalar_ver.get(sid2, 0) == s_v2)):
+                    range_op: dict[str, Any] = {
+                        "opcode": _replay.OP_BM_CMP_RANGE,
+                        "subop": op1["subop"],
+                        "bm_op2": op2["subop"],
+                        "bm_combine": op["subop"],
+                        "in_bufs": (src1,),
+                        "out": out_b,
+                    }
+                    _copy_scalar_args(op1, 0, range_op, 0)
+                    _copy_scalar_args(op2, 0, range_op, 1)
+                    dead_indices.add(i1)
+                    dead_indices.add(i2)
+                    cmp_defs.pop(m1, None)
+                    cmp_defs.pop(m2, None)
+                    fused_range.append(range_op)
+                    buf_ver[out_b] = buf_ver.get(out_b, 0) + 1
+                    continue
+        if op.get("opcode") in (
+            _replay.OP_UFUNC_SCALAR, _replay.OP_DYN_TO_SCALAR, _replay.OP_BUF_TO_SCALAR,
+            _replay.OP_GET_ELEM, _replay.OP_FUSED_REDUCE, _replay.OP_BM_REDUCE,
+        ) or (oc == _replay.OP_REDUCE and bool(int(op.get("k", 0)) & _replay.RED_FLAG_SCALAR_OUT)):
+            so = op.get("out")
+            if isinstance(so, int) and so >= 0:
+                scalar_ver[so] = scalar_ver.get(so, 0) + 1
+        for w in _op_writes(op):
+            buf_ver[w] = buf_ver.get(w, 0) + 1
+            cmp_defs.pop(w, None)
+        fused_range.append(op)
+
+    ops = [op for idx, op in enumerate(fused_range) if idx not in dead_indices]
+
+    # Step 3: Masked 2D scatter fusion (`dst[xi[m], yi[m]] = val` -> `OP_BM_SCATTER_2D`).
+    comp_defs: dict[int, tuple[int, int, int, int]] = {}
+    buf_ver.clear()
+    fused_scatter: list[dict[str, Any]] = []
+    for op in ops:
+        oc = op["opcode"]
+        if oc in barriers:
+            comp_defs.clear()
+            fused_scatter.append(op)
+            continue
+        if oc == _replay.OP_BM_COMPRESS:
+            src_b, msk_b = op["in_bufs"][0], op["in_bufs"][1]
+            dst_b = op["out"]
+            if src_b != dst_b and msk_b != dst_b:
+                comp_defs[dst_b] = (src_b, msk_b, buf_ver.get(src_b, 0), buf_ver.get(msk_b, 0))
+            buf_ver[dst_b] = buf_ver.get(dst_b, 0) + 1
+            fused_scatter.append(op)
+            continue
+        if oc == _replay.OP_SCATTER_2D:
+            rc, cc, vc = op["in_bufs"][0], op["in_bufs"][1], op["in_bufs"][2]
+            dst_b = op["out"]
+            dst_root = _root_of(bufs, dst_b)
+            dr = comp_defs.get(rc)
+            dc = comp_defs.get(cc)
+            dv = comp_defs.get(vc) if vc >= 0 else None
+            if (dr is not None and dc is not None and dr[1] == dc[1]
+                    and buf_ver.get(dr[0], 0) == dr[2] and buf_ver.get(dr[1], 0) == dr[3]
+                    and buf_ver.get(dc[0], 0) == dc[2] and buf_ver.get(dc[1], 0) == dc[3]
+                    and _root_of(bufs, dr[0]) != dst_root
+                    and _root_of(bufs, dc[0]) != dst_root
+                    and _root_of(bufs, dr[1]) != dst_root
+                    and (vc < 0 or (dv is not None and dv[1] == dr[1]
+                                    and buf_ver.get(dv[0], 0) == dv[2]
+                                    and _root_of(bufs, dv[0]) != dst_root))):
+                sc_op: dict[str, Any] = {
+                    "opcode": _replay.OP_BM_SCATTER_2D,
+                    "in_bufs": (dr[1], dr[0], dc[0], dv[0] if dv is not None else -1),
+                    "out": dst_b,
+                }
+                if vc < 0:
+                    _copy_scalar_args(op, 0, sc_op, 0)
+                buf_ver[dst_b] = buf_ver.get(dst_b, 0) + 1
+                comp_defs.pop(dst_b, None)
+                fused_scatter.append(sc_op)
+                continue
+        for w in _op_writes(op):
+            buf_ver[w] = buf_ver.get(w, 0) + 1
+            comp_defs.pop(w, None)
+        fused_scatter.append(op)
+    ops = fused_scatter
+
+    # Step 4: In-place loop compaction folding for 2-cycle ping-pong OP_ROTATE swaps.
+    for begin_idx, end_idx in _loop_spans(ops):
+        rot_pos = -1
+        for k in range(end_idx - 1, begin_idx, -1):
+            if ops[k]["opcode"] == _replay.OP_ROTATE:
+                rot_pos = k
+                break
+        if rot_pos < 0:
+            continue
+        rot_op = ops[rot_pos]
+        from_b = list(rot_op.get("from_bufs", ()))
+        to_b = list(rot_op.get("to_bufs", ()))
+        pair_map = dict(zip(from_b, to_b))
+        # Find 2-cycles (a -> b, b -> a) where a is written only by one OP_BM_COMPRESS(b, m -> a).
+        handled: set[int] = set()
+        drop_pairs: set[tuple[int, int]] = set()
+        global_reads: dict[int, int] = {}
+        global_writes: dict[int, int] = {}
+        for idx, op in enumerate(ops):
+            if idx == rot_pos:
+                continue
+            r_list, _ = _op_reads_writes(op)
+            for rb in r_list:
+                global_reads[rb] = global_reads.get(rb, 0) + 1
+            for wb in _op_writes(op):
+                global_writes[wb] = global_writes.get(wb, 0) + 1
+
+        for next_id, canon_id in pair_map.items():
+            if next_id in handled or canon_id in handled:
+                continue
+            if next_id == canon_id or pair_map.get(canon_id) != next_id:
+                continue
+            if next_id in view_parents or canon_id in view_parents:
+                continue
+            if next_id in output_buf_ids or next_id in side_effect_roots:
+                continue
+            if global_reads.get(next_id, 0) != 0 or global_writes.get(next_id, 0) != 1:
+                continue
+            comp_pos = -1
+            for k in range(begin_idx + 1, rot_pos):
+                op = ops[k]
+                if op["opcode"] == _replay.OP_BM_COMPRESS and op["out"] == next_id:
+                    comp_pos = k
+                    break
+            if comp_pos < 0:
+                continue
+            comp_op = ops[comp_pos]
+            src_id, msk_id = comp_op["in_bufs"][0], comp_op["in_bufs"][1]
+            if src_id != canon_id or _root_of(bufs, msk_id) == _root_of(bufs, canon_id):
+                continue
+            canon_root = _root_of(bufs, canon_id)
+            safe_after = True
+            for k in range(comp_pos + 1, rot_pos):
+                r_list, _ = _op_reads_writes(ops[k])
+                w_list = _op_writes(ops[k])
+                if any(_root_of(bufs, b) == canon_root for b in r_list + w_list):
+                    safe_after = False
+                    break
+            if not safe_after:
+                continue
+            # Rewrite to in-place compaction and drop the ping-pong swap!
+            comp_op["out"] = canon_id
+            drop_pairs.add((next_id, canon_id))
+            drop_pairs.add((canon_id, next_id))
+            handled.add(next_id)
+            handled.add(canon_id)
+
+        if drop_pairs:
+            new_from = []
+            new_to = []
+            for fb, tb in zip(from_b, to_b):
+                if (fb, tb) not in drop_pairs:
+                    new_from.append(fb)
+                    new_to.append(tb)
+            if new_from:
+                rot_op["from_bufs"] = tuple(new_from)
+                rot_op["to_bufs"] = tuple(new_to)
+            else:
+                ops[rot_pos] = {"_dead": True, "opcode": -1}
+
+    return [op for op in ops if not op.get("_dead")]
+
+
 def _optimize_tape(
     ops: list[dict[str, Any]],
     bufs: list[_BufInfo],
@@ -1024,6 +1713,9 @@ def _optimize_tape(
         ops, bufs, output_buf_ids, side_effect_roots, view_parents, read_counts, write_counts,
     )
 
+    # Pass 2c: Lower eligible boolean intermediates to 1-bit BUF_BITMASK and fuse mask ops.
+    ops = _lower_bitmasks(ops, bufs, output_buf_ids, side_effect_roots, view_parents)
+
     def _expand_reads(ids: list[int]) -> list[int]:
         """Expand buffer ids through BUF_VIEW parents for liveness and reuse."""
         out: list[int] = []
@@ -1119,14 +1811,14 @@ def _optimize_tape(
     scratch_ids = sorted(
         (
             bid for bid, b in enumerate(bufs)
-            if (b.kind == _replay.BUF_SCRATCH and bid in first_use
+            if (b.kind in (_replay.BUF_SCRATCH, _replay.BUF_BITMASK) and bid in first_use
                 and bid not in output_buf_ids and bid not in rotated_bufs)
         ),
         key=lambda bid: first_use[bid],
     )
     for bid in scratch_ids:
         b = bufs[bid]
-        key = (b.typenum, b.shape)
+        key = (b.kind, b.typenum, b.shape, b.len_dyn_idx)
         start = first_use[bid]
         end = last_use[bid]
         reused = None
@@ -1205,7 +1897,7 @@ def _plan_scratch_arena(
                 written == w
                 and w not in reads
                 and op["opcode"] not in PARTIAL_WRITE_OPCODES
-                and bufs[w].kind == _replay.BUF_SCRATCH
+                and bufs[w].kind in (_replay.BUF_SCRATCH, _replay.BUF_BITMASK)
             )
             if not is_full:
                 has_partial_write.update(_expand_ancestors([w]))
@@ -1217,7 +1909,7 @@ def _plan_scratch_arena(
 
     # Returned view bases must remain intact until return materialisation.
     for bid in used_bufs:
-        if bid not in first_use and bufs[bid].kind == _replay.BUF_SCRATCH:
+        if bid not in first_use and bufs[bid].kind in (_replay.BUF_SCRATCH, _replay.BUF_BITMASK):
             first_use[bid] = 0
             last_use[bid] = len(ops)
             first_full_write[bid] = False
@@ -1226,7 +1918,7 @@ def _plan_scratch_arena(
     # initialised buffers so dirty bytes are never overwritten by another slot.
     for loop_begin, loop_end in _loop_spans(ops):
         for bid, b in enumerate(bufs):
-            if b.kind != _replay.BUF_SCRATCH or bid not in first_use:
+            if b.kind not in (_replay.BUF_SCRATCH, _replay.BUF_BITMASK) or bid not in first_use:
                 continue
             fu = first_use[bid]
             lu = last_use[bid]
@@ -1242,7 +1934,7 @@ def _plan_scratch_arena(
                 last_use[bid] = max(lu, loop_end)
 
     for bid in list(first_use):
-        if bufs[bid].kind == _replay.BUF_SCRATCH and (
+        if bufs[bid].kind in (_replay.BUF_SCRATCH, _replay.BUF_BITMASK) and (
             not first_full_write.get(bid, False) or bid in has_partial_write
         ):
             first_use[bid] = 0
@@ -1250,7 +1942,7 @@ def _plan_scratch_arena(
 
     scratch_ids = [
         bid for bid, b in enumerate(bufs)
-        if bid in used_bufs and b.kind == _replay.BUF_SCRATCH and bid not in output_buf_ids
+        if bid in used_bufs and b.kind in (_replay.BUF_SCRATCH, _replay.BUF_BITMASK) and bid not in output_buf_ids
     ]
     scratch_ids.sort(key=lambda bid: (first_use.get(bid, 0), bid))
 
@@ -1264,7 +1956,10 @@ def _plan_scratch_arena(
         nelems = 1
         for d in b.shape:
             nelems *= d
-        nbytes = max(nelems, 1) * _typenum_to_dtype(b.typenum).itemsize
+        if b.kind == _replay.BUF_BITMASK:
+            nbytes = max((nelems + 63) // 64, 1) * 8
+        else:
+            nbytes = max(nelems, 1) * _typenum_to_dtype(b.typenum).itemsize
         aligned = ((nbytes + SCRATCH_ALIGN - 1) // SCRATCH_ALIGN) * SCRATCH_ALIGN
         start = first_use.get(bid, 0)
         end = last_use.get(bid, len(ops))

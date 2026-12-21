@@ -732,8 +732,29 @@ build_return_node(Tape *t, int idx)
 {
     const RetNode *r = &t->rets[idx];
     switch (r->kind) {
-    case RET_ARRAY:
+    case RET_ARRAY: {
+        const BufSpec *b = &t->bufs[r->slot];
+        if (b->len_dyn_idx >= 0) {
+            if (t->out_arrs[r->slot] != NULL) {
+                return Py_NewRef((PyObject *)t->out_arrs[r->slot]);
+            }
+            npy_intp cur_len = buf_active_nelems(t, b);
+            if (cur_len < 0) {
+                return NULL;
+            }
+            PyArrayObject *arr = (PyArrayObject *)PyArray_SimpleNew(1, &cur_len, b->typenum);
+            if (arr == NULL) {
+                return NULL;
+            }
+            if (cur_len > 0) {
+                memcpy(PyArray_DATA(arr), t->live_ptrs[r->slot],
+                       (size_t)cur_len * (size_t)dtype_itemsize(b->typenum));
+            }
+            t->out_arrs[r->slot] = arr;
+            return Py_NewRef((PyObject *)arr);
+        }
         return Py_NewRef((PyObject *)t->out_arrs[r->slot]);
+    }
     case RET_INPUT_ARRAY: {
         for (int i = 0; i < t->n_inputs; i++) {
             InputSpec *in = &t->inputs[i];
@@ -952,7 +973,7 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         t->out_arrs[i] = NULL;
         b->shadow_ptr = NULL;
         b->orig_ptr = NULL;
-        if (b->kind == BUF_SCRATCH) {
+        if (b->kind == BUF_SCRATCH || b->kind == BUF_BITMASK) {
             t->live_ptrs[i] = b->scratch_ptr;
         } else if (b->kind == BUF_OUTPUT || b->kind == BUF_LARGE_SCRATCH) {
             PyArrayObject *arr = (PyArrayObject *)PyArray_SimpleNew(b->ndim, b->dims, b->typenum);
@@ -1165,6 +1186,19 @@ replay_tape_execute(Tape *t, PyObject **out_result)
         case OP_UFUNC_UNARY: {
             PyUFuncGenericFunction fn = op->ufunc->functions[op->ufunc_type_idx];
             void *data = op->ufunc->data ? op->ufunc->data[op->ufunc_type_idx] : NULL;
+            if (op->fast_kind == FAST_UNARY_DYN_CONTIG) {
+                npy_intp cur_n = buf_active_nelems(t, &t->bufs[op->in_bufs[0]]);
+                if (cur_n < 0 || cur_n > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+                if (cur_n > 0) {
+                    char *args[2] = {(char *)ptrs[op->in_bufs[0]], (char *)ptrs[op->out_buf]};
+                    npy_intp dims[1] = {cur_n};
+                    npy_intp es_in = (npy_intp)dtype_itemsize(op->in_typenums[0]);
+                    npy_intp es_out = (npy_intp)dtype_itemsize(op->out_typenum);
+                    npy_intp steps[2] = {es_in, es_out};
+                    fn(args, dims, steps, data);
+                }
+                break;
+            }
             if (op->fast_kind == FAST_UNARY_F64_CONTIG) {
                 char *args[2] = {(char *)ptrs[op->in_bufs[0]], (char *)ptrs[op->out_buf]};
                 npy_intp dims[1] = {op->n};
@@ -1180,7 +1214,68 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             PyUFuncGenericFunction fn = op->ufunc->functions[op->ufunc_type_idx];
             void *data = op->ufunc->data ? op->ufunc->data[op->ufunc_type_idx] : NULL;
             double sval;
-            if (op->fast_kind == FAST_BIN_F64_CONTIG) {
+            if (op->fast_kind == FAST_BIN_DYN_CONTIG) {
+                npy_intp n0 = buf_active_nelems(t, &t->bufs[op->in_bufs[0]]);
+                npy_intp n1 = buf_active_nelems(t, &t->bufs[op->in_bufs[1]]);
+                if (n0 < 0 || n1 < 0 || n0 != n1 || n0 > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+                if (n0 > 0) {
+                    char *args[3] = {
+                        (char *)ptrs[op->in_bufs[0]],
+                        (char *)ptrs[op->in_bufs[1]],
+                        (char *)ptrs[op->out_buf],
+                    };
+                    npy_intp dims[1] = {n0};
+                    npy_intp steps[3] = {
+                        (npy_intp)dtype_itemsize(op->in_typenums[0]),
+                        (npy_intp)dtype_itemsize(op->in_typenums[1]),
+                        (npy_intp)dtype_itemsize(op->out_typenum),
+                    };
+                    fn(args, dims, steps, data);
+                }
+                break;
+            } else if (op->fast_kind == FAST_BIN_DYN_SCALAR_R) {
+                npy_intp cur_n = buf_active_nelems(t, &t->bufs[op->in_bufs[0]]);
+                if (cur_n < 0 || cur_n > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+                if (cur_n > 0) {
+                    unsigned char s1b[16];
+                    const ScalarVal *sv = op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v;
+                    if (!scalar_to_bytes(sv, op->in_typenums[1], s1b)) goto runtime_fallback;
+                    char *args[3] = {
+                        (char *)ptrs[op->in_bufs[0]],
+                        (char *)s1b,
+                        (char *)ptrs[op->out_buf],
+                    };
+                    npy_intp dims[1] = {cur_n};
+                    npy_intp steps[3] = {
+                        (npy_intp)dtype_itemsize(op->in_typenums[0]),
+                        0,
+                        (npy_intp)dtype_itemsize(op->out_typenum),
+                    };
+                    fn(args, dims, steps, data);
+                }
+                break;
+            } else if (op->fast_kind == FAST_BIN_DYN_SCALAR_L) {
+                npy_intp cur_n = buf_active_nelems(t, &t->bufs[op->in_bufs[1]]);
+                if (cur_n < 0 || cur_n > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+                if (cur_n > 0) {
+                    unsigned char s0b[16];
+                    const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+                    if (!scalar_to_bytes(sv, op->in_typenums[0], s0b)) goto runtime_fallback;
+                    char *args[3] = {
+                        (char *)s0b,
+                        (char *)ptrs[op->in_bufs[1]],
+                        (char *)ptrs[op->out_buf],
+                    };
+                    npy_intp dims[1] = {cur_n};
+                    npy_intp steps[3] = {
+                        0,
+                        (npy_intp)dtype_itemsize(op->in_typenums[1]),
+                        (npy_intp)dtype_itemsize(op->out_typenum),
+                    };
+                    fn(args, dims, steps, data);
+                }
+                break;
+            } else if (op->fast_kind == FAST_BIN_F64_CONTIG) {
                 char *args[3] = {
                     (char *)ptrs[op->in_bufs[0]],
                     (char *)ptrs[op->in_bufs[1]],
@@ -1310,6 +1405,12 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             break;
         }
         case OP_REDUCE: {
+            if (op->fast_kind == FAST_RED_DYN_ALL) {
+                if (!replay_exec_reduce_dyn_all(t, op, &t->bufs[op->in_bufs[0]], &scalars[op->out_buf])) {
+                    goto runtime_fallback;
+                }
+                break;
+            }
             if (op->fast_kind == FAST_RED_SUM_ALL_F64) {
                 scalar_set_double(&scalars[op->out_buf],
                                   replay_numpy_pairwise_sum((const double *)ptrs[op->in_bufs[0]], op->n));
@@ -1687,6 +1788,309 @@ replay_tape_execute(Tape *t, PyObject **out_result)
             double thr = op->c0;
             for (npy_intp j = 0; j < cb->nelems; j++) {
                 if ((double)cnt[j] <= thr) goto runtime_fallback;
+            }
+            break;
+        }
+        case OP_DYN_TO_SCALAR: {
+            int64_t v = (int64_t)op->idx_const[0];
+            for (int k = 0; k < op->idx_nterms[0]; k++) {
+                v += (int64_t)op->idx_coeffs[0][k] * (int64_t)dyn[op->idx_slots[0][k]];
+            }
+            memset(&scalars[op->out_buf], 0, sizeof(ScalarVal));
+            if (!replay_cast_bytes(&v, NPY_INT64, &scalars[op->out_buf].u, op->out_typenum)) {
+                goto runtime_fallback;
+            }
+            scalars[op->out_buf].typenum = op->out_typenum;
+            break;
+        }
+        case OP_COPY_DYN: {
+            dyn[op->out_buf] = dyn[op->dyn_idx];
+            break;
+        }
+        case OP_LOOP_BREAK_IF_ZERO: {
+            if (dyn[op->dyn_idx] == 0) {
+                pc = (int)op->k + 1;
+                continue;
+            }
+            break;
+        }
+        case OP_MGRID_2D: {
+            const BufSpec *db = &t->bufs[op->out_buf];
+            replay_exec_mgrid_2d((int64_t *)ptrs[op->out_buf], db->dims[0], db->dims[1],
+                                 op->subop, (int64_t)op->n, (int64_t)op->m);
+            break;
+        }
+        case OP_SCATTER_2D: {
+            const BufSpec *rb = &t->bufs[op->in_bufs[0]];
+            const BufSpec *cb = &t->bufs[op->in_bufs[1]];
+            npy_intp lr = buf_active_nelems(t, rb);
+            npy_intp lc = buf_active_nelems(t, cb);
+            if (lr < 0 || lc < 0 || lr != lc) goto runtime_fallback;
+            int is_scalar = op->in_bufs[2] < 0;
+            const BufSpec *vb = is_scalar ? NULL : &t->bufs[op->in_bufs[2]];
+            if (!is_scalar) {
+                npy_intp lv = buf_active_nelems(t, vb);
+                if (lv < 0 || (lv != lr && lv != 1)) goto runtime_fallback;
+            }
+            BufSpec *db = &t->bufs[op->out_buf];
+            unsigned char sbuf[16];
+            if (is_scalar) {
+                const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+                if (!scalar_to_bytes(sv, db->typenum, sbuf)) goto runtime_fallback;
+            }
+            if (!replay_exec_scatter_2d(rb, cb, vb, db, sbuf, is_scalar, lr)) {
+                goto runtime_fallback;
+            }
+            break;
+        }
+        case OP_BM_PACK: {
+            const BufSpec *sb = &t->bufs[op->in_bufs[0]];
+            npy_intp n = buf_active_nelems(t, sb);
+            if (n < 0 || n > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+            bm_pack((const uint8_t *)ptrs[op->in_bufs[0]], (uint64_t *)ptrs[op->out_buf], (size_t)n);
+            break;
+        }
+        case OP_BM_UNPACK: {
+            const BufSpec *sb = &t->bufs[op->in_bufs[0]];
+            npy_intp n = buf_active_nelems(t, sb);
+            if (n < 0 || n > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+            bm_unpack((const uint64_t *)ptrs[op->in_bufs[0]], (uint8_t *)ptrs[op->out_buf], (size_t)n);
+            break;
+        }
+        case OP_BM_CMP_SCALAR: {
+            const BufSpec *sb = &t->bufs[op->in_bufs[0]];
+            npy_intp n = buf_active_nelems(t, sb);
+            if (n < 0 || n > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+            const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+            uint64_t *dst = (uint64_t *)ptrs[op->out_buf];
+            const void *src = ptrs[op->in_bufs[0]];
+            switch (sb->typenum) {
+            case NPY_DOUBLE: {
+                double c;
+                if (!scalar_to_bytes(sv, NPY_DOUBLE, &c)) goto runtime_fallback;
+                bm_cmp_scalar_f64((const double *)src, dst, (size_t)n, op->subop, c);
+                break;
+            }
+            case NPY_FLOAT: {
+                float c;
+                if (!scalar_to_bytes(sv, NPY_FLOAT, &c)) goto runtime_fallback;
+                bm_cmp_scalar_f32((const float *)src, dst, (size_t)n, op->subop, c);
+                break;
+            }
+            case NPY_INT64: {
+                int64_t c;
+                if (!scalar_to_bytes(sv, NPY_INT64, &c)) goto runtime_fallback;
+                bm_cmp_scalar_i64((const int64_t *)src, dst, (size_t)n, op->subop, c);
+                break;
+            }
+            case NPY_INT32: {
+                int32_t c;
+                if (!scalar_to_bytes(sv, NPY_INT32, &c)) goto runtime_fallback;
+                bm_cmp_scalar_i32((const int32_t *)src, dst, (size_t)n, op->subop, c);
+                break;
+            }
+            default:
+                goto runtime_fallback;
+            }
+            break;
+        }
+        case OP_BM_CMP_ARRAY: {
+            const BufSpec *a = &t->bufs[op->in_bufs[0]];
+            const BufSpec *b = &t->bufs[op->in_bufs[1]];
+            npy_intp na = buf_active_nelems(t, a);
+            npy_intp nb = buf_active_nelems(t, b);
+            if (na < 0 || nb < 0 || na != nb || na > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+            uint64_t *dst = (uint64_t *)ptrs[op->out_buf];
+            const void *pa = ptrs[op->in_bufs[0]];
+            const void *pb = ptrs[op->in_bufs[1]];
+            switch (a->typenum) {
+            case NPY_DOUBLE: bm_cmp_array_f64((const double *)pa, (const double *)pb, dst, (size_t)na, op->subop); break;
+            case NPY_FLOAT:  bm_cmp_array_f32((const float *)pa, (const float *)pb, dst, (size_t)na, op->subop); break;
+            case NPY_INT64:  bm_cmp_array_i64((const int64_t *)pa, (const int64_t *)pb, dst, (size_t)na, op->subop); break;
+            case NPY_INT32:  bm_cmp_array_i32((const int32_t *)pa, (const int32_t *)pb, dst, (size_t)na, op->subop); break;
+            default: goto runtime_fallback;
+            }
+            break;
+        }
+        case OP_BM_CMP_RANGE: {
+            const BufSpec *sb = &t->bufs[op->in_bufs[0]];
+            npy_intp n = buf_active_nelems(t, sb);
+            if (n < 0 || n > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+            const ScalarVal *sv0 = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+            const ScalarVal *sv1 = op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v;
+            uint64_t *dst = (uint64_t *)ptrs[op->out_buf];
+            const void *src = ptrs[op->in_bufs[0]];
+            switch (sb->typenum) {
+            case NPY_DOUBLE: {
+                double c1, c2;
+                if (!scalar_to_bytes(sv0, NPY_DOUBLE, &c1) || !scalar_to_bytes(sv1, NPY_DOUBLE, &c2)) goto runtime_fallback;
+                bm_cmp_range_f64((const double *)src, dst, (size_t)n, op->subop, c1, op->bm_op2, c2, op->bm_combine);
+                break;
+            }
+            case NPY_FLOAT: {
+                float c1, c2;
+                if (!scalar_to_bytes(sv0, NPY_FLOAT, &c1) || !scalar_to_bytes(sv1, NPY_FLOAT, &c2)) goto runtime_fallback;
+                bm_cmp_range_f32((const float *)src, dst, (size_t)n, op->subop, c1, op->bm_op2, c2, op->bm_combine);
+                break;
+            }
+            case NPY_INT64: {
+                int64_t c1, c2;
+                if (!scalar_to_bytes(sv0, NPY_INT64, &c1) || !scalar_to_bytes(sv1, NPY_INT64, &c2)) goto runtime_fallback;
+                bm_cmp_range_i64((const int64_t *)src, dst, (size_t)n, op->subop, c1, op->bm_op2, c2, op->bm_combine);
+                break;
+            }
+            case NPY_INT32: {
+                int32_t c1, c2;
+                if (!scalar_to_bytes(sv0, NPY_INT32, &c1) || !scalar_to_bytes(sv1, NPY_INT32, &c2)) goto runtime_fallback;
+                bm_cmp_range_i32((const int32_t *)src, dst, (size_t)n, op->subop, c1, op->bm_op2, c2, op->bm_combine);
+                break;
+            }
+            default:
+                goto runtime_fallback;
+            }
+            break;
+        }
+        case OP_BM_UNARY_PRED: {
+            const BufSpec *sb = &t->bufs[op->in_bufs[0]];
+            npy_intp n = buf_active_nelems(t, sb);
+            if (n < 0 || n > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+            uint64_t *dst = (uint64_t *)ptrs[op->out_buf];
+            const void *src = ptrs[op->in_bufs[0]];
+            if (sb->typenum == NPY_DOUBLE) {
+                bm_unary_pred_f64((const double *)src, dst, (size_t)n, op->subop);
+            } else if (sb->typenum == NPY_FLOAT) {
+                bm_unary_pred_f32((const float *)src, dst, (size_t)n, op->subop);
+            } else {
+                goto runtime_fallback;
+            }
+            break;
+        }
+        case OP_BM_BINOP: {
+            const BufSpec *a = &t->bufs[op->in_bufs[0]];
+            const BufSpec *b = &t->bufs[op->in_bufs[1]];
+            npy_intp na = buf_active_nelems(t, a);
+            npy_intp nb = buf_active_nelems(t, b);
+            if (na < 0 || nb < 0 || na != nb || na > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+            bm_binop((const uint64_t *)ptrs[op->in_bufs[0]], (const uint64_t *)ptrs[op->in_bufs[1]],
+                     (uint64_t *)ptrs[op->out_buf], (size_t)na, op->subop);
+            break;
+        }
+        case OP_BM_NOT: {
+            const BufSpec *a = &t->bufs[op->in_bufs[0]];
+            npy_intp na = buf_active_nelems(t, a);
+            if (na < 0 || na > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+            bm_not((const uint64_t *)ptrs[op->in_bufs[0]], (uint64_t *)ptrs[op->out_buf], (size_t)na);
+            break;
+        }
+        case OP_BM_REDUCE: {
+            const BufSpec *a = &t->bufs[op->in_bufs[0]];
+            npy_intp na = buf_active_nelems(t, a);
+            if (na < 0) goto runtime_fallback;
+            const uint64_t *src = (const uint64_t *)ptrs[op->in_bufs[0]];
+            memset(&scalars[op->out_buf], 0, sizeof(ScalarVal));
+            if (op->subop == BM_RED_COUNT) {
+                scalars[op->out_buf].typenum = NPY_INT64;
+                scalars[op->out_buf].u.i64 = (int64_t)bm_count(src, (size_t)na);
+            } else if (op->subop == BM_RED_ANY) {
+                scalars[op->out_buf].typenum = NPY_BOOL;
+                scalars[op->out_buf].u.b = (npy_bool)bm_any(src, (size_t)na);
+            } else {
+                scalars[op->out_buf].typenum = NPY_BOOL;
+                scalars[op->out_buf].u.b = (npy_bool)bm_all(src, (size_t)na);
+            }
+            break;
+        }
+        case OP_BM_NONZERO: {
+            const BufSpec *msk = &t->bufs[op->in_bufs[0]];
+            npy_intp n = buf_active_nelems(t, msk);
+            if (n < 0 || n > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+            const uint64_t *mp = (const uint64_t *)ptrs[op->in_bufs[0]];
+            size_t cnt = bm_count(mp, (size_t)n);
+            if (cnt > 0) {
+                bm_nonzero(mp, (int64_t *)ptrs[op->out_buf], (size_t)n, cnt);
+            }
+            dyn[op->dyn_idx] = (npy_intp)cnt;
+            break;
+        }
+        case OP_BM_COMPRESS: {
+            const BufSpec *src = &t->bufs[op->in_bufs[0]];
+            const BufSpec *msk = &t->bufs[op->in_bufs[1]];
+            npy_intp ns = buf_active_nelems(t, src);
+            npy_intp nm = buf_active_nelems(t, msk);
+            if (ns < 0 || nm < 0 || ns != nm || ns > t->bufs[op->out_buf].nelems) goto runtime_fallback;
+            size_t cnt = bm_compress(ptrs[op->in_bufs[0]], (const uint64_t *)ptrs[op->in_bufs[1]],
+                                     ptrs[op->out_buf], (size_t)ns, (size_t)dtype_itemsize(src->typenum));
+            dyn[op->dyn_idx] = (npy_intp)cnt;
+            break;
+        }
+        case OP_BM_WHERE: {
+            const BufSpec *msk = &t->bufs[op->in_bufs[0]];
+            const BufSpec *dst = &t->bufs[op->out_buf];
+            npy_intp n = buf_active_nelems(t, msk);
+            if (n < 0 || n > dst->nelems) goto runtime_fallback;
+            int a_sc = op->in_bufs[1] < 0;
+            int b_sc = op->in_bufs[2] < 0;
+            unsigned char sa[16] = {0}, sb[16] = {0};
+            const void *ap = a_sc ? (const void *)sa : ptrs[op->in_bufs[1]];
+            const void *bp = b_sc ? (const void *)sb : ptrs[op->in_bufs[2]];
+            if (a_sc) {
+                const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+                if (!scalar_to_bytes(sv, dst->typenum, sa)) goto runtime_fallback;
+            }
+            if (b_sc) {
+                const ScalarVal *sv = op->in_scalar1 >= 0 ? &scalars[op->in_scalar1] : &op->c1v;
+                if (!scalar_to_bytes(sv, dst->typenum, sb)) goto runtime_fallback;
+            }
+            bm_where((const uint64_t *)ptrs[op->in_bufs[0]], ap, a_sc, bp, b_sc,
+                     ptrs[op->out_buf], (size_t)n, (size_t)dtype_itemsize(dst->typenum));
+            break;
+        }
+        case OP_BM_MASKFILL: {
+            const BufSpec *msk = &t->bufs[op->in_bufs[0]];
+            BufSpec *dst = &t->bufs[op->out_buf];
+            npy_intp n = buf_active_nelems(t, msk);
+            if (n < 0 || n > dst->nelems) goto runtime_fallback;
+            unsigned char sbuf[16] = {0};
+            const void *vp = sbuf;
+            if (op->subop == BM_VAL_SCALAR) {
+                const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+                if (!scalar_to_bytes(sv, dst->typenum, sbuf)) goto runtime_fallback;
+            } else {
+                const BufSpec *vb = &t->bufs[op->in_bufs[1]];
+                if (op->subop == BM_VAL_COMPRESSED) {
+                    npy_intp lv = buf_active_nelems(t, vb);
+                    size_t cnt = bm_count((const uint64_t *)ptrs[op->in_bufs[0]], (size_t)n);
+                    if (lv < 0 || (size_t)lv != cnt) goto runtime_fallback;
+                }
+                vp = ptrs[op->in_bufs[1]];
+            }
+            bm_maskfill(ptrs[op->out_buf], (const uint64_t *)ptrs[op->in_bufs[0]],
+                        vp, op->subop, (size_t)n, (size_t)dtype_itemsize(dst->typenum));
+            break;
+        }
+        case OP_BM_SCATTER_2D: {
+            const BufSpec *msk = &t->bufs[op->in_bufs[0]];
+            const BufSpec *rb = &t->bufs[op->in_bufs[1]];
+            const BufSpec *cb = &t->bufs[op->in_bufs[2]];
+            npy_intp nm = buf_active_nelems(t, msk);
+            npy_intp nr = buf_active_nelems(t, rb);
+            npy_intp nc = buf_active_nelems(t, cb);
+            if (nm < 0 || nr < 0 || nc < 0 || nm != nr || nm != nc) goto runtime_fallback;
+            int is_scalar = op->in_bufs[3] < 0;
+            const BufSpec *vb = is_scalar ? NULL : &t->bufs[op->in_bufs[3]];
+            if (!is_scalar) {
+                npy_intp nv = buf_active_nelems(t, vb);
+                if (nv < 0 || nv != nm) goto runtime_fallback;
+            }
+            BufSpec *db = &t->bufs[op->out_buf];
+            unsigned char sbuf[16];
+            if (is_scalar) {
+                const ScalarVal *sv = op->in_scalar0 >= 0 ? &scalars[op->in_scalar0] : &op->c0v;
+                if (!scalar_to_bytes(sv, db->typenum, sbuf)) goto runtime_fallback;
+            }
+            if (!replay_exec_bm_scatter_2d((const uint64_t *)ptrs[op->in_bufs[0]],
+                                           rb, cb, vb, db, sbuf, is_scalar, nm)) {
+                goto runtime_fallback;
             }
             break;
         }

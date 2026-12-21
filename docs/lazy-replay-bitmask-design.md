@@ -79,4 +79,39 @@ Elementwise `OP_UFUNC_UNARY`, `OP_UFUNC_BINARY`, and `OP_REDUCE` also gain dynam
 - **Bounds and aliasing:** `OP_SCATTER_2D` checks all `(r, c)` indices before writing; `OP_BM_SCATTER_2D` checks every set-bit coordinate and rolls back via shadow copies on out-of-bounds. `OP_BM_MASKFILL(BM_VAL_COMPRESSED)` verifies the compressed array's active length equals `bm_count(mask, n)`.
 - **FP flags:** Hardware flags (`FPSR` on ARM64, `MXCSR` on x86-64) are checked against the active `np.errstate` mask before commit.
 - **Dynamic return arrays:** If a returned `TracedArray` has `len_dyn_idx >= 0`, `build_return_node` allocates an exact-sized 1D `ndarray` of length `dyn[len_dyn_idx]` and copies the active prefix.
-- **Zero dense regression:** Register-fused `np.where(x > c, a, b)` runs in `_fuse_elementwise_dags` before `_lower_bitmasks` and keeps using `OP_FUSED_PROGRAM`.
+- **Zero dense regression:** Register-fused expressions run in `_fuse_elementwise_dags` before `_lower_bitmasks` and keep using `OP_FUSED_PROGRAM`. When `fuse.plan_for_outer` returns `None` (for example, standalone `np.where(x > c, a, b)`), `_lower_bitmasks` lowers it to `OP_BM_CMP_SCALAR` plus `OP_BM_WHERE`.
+
+## What changed in the building
+
+- **Pairwise sum split alignment:** NumPy's `pairwise_sum_DOUBLE` and `pairwise_sum_FLOAT` split at `m = n / 2; m -= m % 8;`. Updating all four `numpy_pairwise_sum*` helpers in `_replay_kernels.c` to match made `azimint_naive` bin means bit-exact.
+- **Quiet NaN comparisons on ARM64:** In `_bitmask.c`, scalar float helpers (`cmp_f64`, `cmp_f32`) switched to `isgreater`/`isgreaterequal`/`isless`/`islessequal`, and ARM64 NEON float compare paths save and restore `FE_INVALID` when previously clear so quiet NaNs never trigger spurious replay `fp_fallbacks` (matching NumPy).
+- **Zero-element contiguity:** `buf_is_c_contiguous` in `_replay_internal.h` returns `1` for `nelems == 0` so empty NumPy arrays carrying stride `0` are accepted by `OP_BM_PACK` and other bitmask ops.
+- **Dynamic `min`/`max` reductions:** `replay_exec_reduce_dyn_all` in `_replay_kernels.c` now routes `NPY_DOUBLE` `RED_MAX` and `RED_MIN` (for `L > 0`) to `replay_exec_reduce_last`, matching the `NPY_FLOAT` fast path.
+- **Loop peeling and scatter probe:** `finish_peel_record` in `replay_tracer.py` filters out loop-local temporaries not read in `body_read_roots` (such as `I` in `mandelbrot2`). `TracedArray.__setitem__` skips its `__getitem__` view probe for paired 2D integer scatter (`is_paired_scatter2d`), eliminating discarded static `OP_GATHER_2D` allocations.
+- **Masked augmented assignment and `len(z)` writes:** `_masked_inplace_writeback` refreshes `self._mask_slice` with the updated `mutation_epoch` so the trailing `a[m] = tmp` emitted by Python for `a[m] += s` does not overwrite `a` with the pre-op compressed copy. `_dyn_int_to_scalar`, `_dynamic_set`, and `_static_write` now convert `_TracedLen` via `OP_DYN_TO_SCALAR` instead of baking in a constant.
+- **CPython 3.13 threaded `break` and `np.zeros`:** `_is_break_if_zero_site` also accepts a `break` block threaded directly to an identical post-`END_FOR` return sequence (without matching distinct early `return` statements). `np.zeros(shape, dtype)` accepts positional `dtype`.
+
+## Native ARM64 measurements
+
+Measured on Apple M1 Pro (ARM64, Python 3.13.12, NumPy 2.5.5) with `uv run --no-sync python -m prototypes.lazy.programs.replay_time --size large --runs 5` (best of 5 rounds; every result verified bit-exact against plain NumPy). The x86-64 host (`100.68.165.35`) was unreachable during this run, so only native ARM64 timings are reported here.
+
+Isolated target run (`--program azimint_naive --program mandelbrot2`):
+
+| Program | NumPy ms | Installed ms | Lazy+fuse ms | Replay ms | vs Installed | vs NumPy | vs Lazy | Tape ops | Exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `azimint_naive` | 177.98 | 58.14 | 60.50 | **29.17** | **1.99x** | **6.10x** | **2.07x** | 15 | yes |
+| `mandelbrot2` | 166.70 | 140.36 | 141.16 | **117.21** | **1.20x** | **1.42x** | **1.20x** | 42 | yes |
+
+Seven-program regression check (same session, all 7 programs in one run):
+
+| Program | NumPy ms | Installed ms | Lazy+fuse ms | Replay ms | vs Installed | vs NumPy | vs Lazy | Hits | Tape ops | Exact |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `perceptron` | 33.26 | 21.54 | 23.22 | 16.43 | 1.31x | 2.03x | 1.41x | 950 | 70 | yes |
+| `char_rnn` | 33.91 | 28.09 | 30.96 | 13.53 | 2.08x | 2.51x | 2.29x | 150 | 661 | yes |
+| `veros_eos` | 122.86 | 122.46 | 74.67 | 74.43 | 1.65x | 1.65x | 1.00x | 0 | 0 | yes |
+| `cavity_flow` | 165.22 | 159.86 | 65.87 | 39.67 | 4.03x | 4.16x | 1.66x | 5 | 36 | yes |
+| `hdiff` | 124.96 | 127.94 | 61.49 | 45.95 | 2.78x | 2.72x | 1.34x | 0 | 0 | yes |
+| `azimint_naive` | 233.77 | 108.67 | 105.49 | 34.72 | 3.13x | 6.73x | 3.04x | 5 | 15 | yes |
+| `mandelbrot2` | 292.41 | 271.23 | 268.60 | 169.83 | 1.60x | 1.72x | 1.58x | 5 | 42 | yes |
+
+`mandelbrot2` collapses from 449 unrolled ops (28.4 MB scratch) to 42 rolled ops (5.1 MB scratch) with `OP_MGRID_2D`, `OP_LOOP_BREAK_IF_ZERO`, `OP_BM_CMP_SCALAR`, `OP_BM_SCATTER_2D`, `OP_BM_NOT`, in-place `OP_BM_COMPRESS`, and `OP_COPY_DYN`.

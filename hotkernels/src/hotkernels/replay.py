@@ -60,7 +60,7 @@ from .lazy.replay_ir import (
     _typenum_to_dtype,
 )
 from .lazy.replay_opt import _optimize_tape, _plan_scratch_arena
-from .lazy.replay_tracer import _CountInt, _TracedArange, _TracedInt, _TracedRange, _Tracer
+from .lazy.replay_tracer import _CountInt, _TracedArange, _TracedInt, _TracedLen, _TracedRange, _Tracer
 
 log = logging.getLogger(__name__)
 
@@ -123,6 +123,11 @@ def _build_return_template(
             idx = len(rets)
             rets.append({"kind": _replay.RET_INPUT_ARRAY, "slot": val._buf_id})
             return idx, origin_obj
+        elif val._len_dyn_idx >= 0:
+            output_bufs.add(val._buf_id)
+            idx = len(rets)
+            rets.append({"kind": _replay.RET_ARRAY, "slot": val._buf_id})
+            return idx, val._val
         output_bufs.add(val._buf_id)
         idx = len(rets)
         rets.append({"kind": _replay.RET_ARRAY, "slot": val._buf_id})
@@ -665,6 +670,15 @@ def _trace_and_compile_attempt(
         if capture_loops and "range" not in f_globals:
             f_globals["range"] = _TracedRange(tracer)
             added_global_keys.append("range")
+        if capture_loops and "len" not in f_globals:
+            def _traced_len(x: Any) -> Any:
+                """Return `_TracedLen` for dynamic-length arrays inside a captured loop."""
+                if isinstance(x, TracedArray) and x._len_dyn_idx >= 0 and x._tracer.current_mode() != "plain":
+                    return _TracedLen(len(x._val), x._tracer, x._len_dyn_idx)
+                return len(x)
+
+            f_globals["len"] = _traced_len
+            added_global_keys.append("len")
 
         raw_result = func(*wrapped_args)
         if tracer.loop_frames:
@@ -712,11 +726,16 @@ def _trace_and_compile_attempt(
         if not tracer.ops and not view_bufs:
             raise _TraceAbort("no NumPy ops recorded")
 
-        # Mark returned buffers as BUF_OUTPUT (fresh ndarray per replay).
+        # Mark static returned buffers as BUF_OUTPUT (fresh ndarray per replay).
+        # Dynamic-length returned buffers stay BUF_SCRATCH/BUF_LARGE_SCRATCH;
+        # `build_return_node` allocates an exact-sized copy at return time.
+        static_output_bufs: set[int] = set()
         for bid in output_bufs:
             if tracer.bufs[bid].kind == _replay.BUF_INPUT:
                 raise _TraceAbort("returning input buffer directly unsupported")
-            tracer.bufs[bid].kind = _replay.BUF_OUTPUT
+            if tracer.bufs[bid].len_dyn_idx < 0:
+                tracer.bufs[bid].kind = _replay.BUF_OUTPUT
+                static_output_bufs.add(bid)
 
         # Populate bounds arrays for IN_INT_LIST inputs.
         for spec_idx, offset, length in tracer.int_list_specs:
@@ -782,6 +801,7 @@ def _trace_and_compile_attempt(
         _finalize_loop_ops(opt_ops)
 
         # Promote rotated or oversized loop scratch buffers to per-call BUF_LARGE_SCRATCH.
+        # Never promote BUF_BITMASK (it is 8x smaller and always lives in scratch_arena).
         if has_loops:
             rotated_bufs: set[int] = set()
             for op in opt_ops:
@@ -812,7 +832,7 @@ def _trace_and_compile_attempt(
                 work.append(b.parent)
 
         scratch_offsets, arena_bytes = _plan_scratch_arena(
-            opt_ops, tracer.bufs, output_bufs, used_bufs,
+            opt_ops, tracer.bufs, static_output_bufs, used_bufs,
         )
         if arena_bytes > MAX_TAPE_SCRATCH_BYTES:
             raise _TraceAbort("tape scratch memory exceeds budget")
@@ -834,6 +854,7 @@ def _trace_and_compile_attempt(
                 "offset": b.offset,
                 "mutated": mutated,
                 "dyn_terms": b.dyn_terms,
+                "len_dyn_idx": b.len_dyn_idx,
                 "scratch_offset": scratch_offsets.get(bid, 0),
             })
 
