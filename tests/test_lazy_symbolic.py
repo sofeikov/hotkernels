@@ -78,23 +78,20 @@ def test_symbolic_constructors_stay_compressed(sym_on):
 
 def test_symbolic_like_does_not_materialize_input(sym_on):
     """`zeros_like`/`ones_like`/`full_like` stay symbolic without materializing a pending input."""
-    x = sym_on.asarray(numpy.ones(N_F64, dtype=numpy.float64))
+    n = fuse.MIN_ELEMENTS
+    x = sym_on.asarray(numpy.ones(n, dtype=numpy.float64))
     pending = x + 1.0
-    # Under C core `bare_arrays=True`, a single-op result may compute eagerly; test with a 2-op pending or shape check.
-    if hasattr(pending, "_node"):
-        assert pending._node.pending
+    assert pending._node.pending
     zl = sym_on.zeros_like(pending)
     ol = numpy.ones_like(pending)  # Even through real `numpy.__array_function__`.
     fl = sym_on.full_like(pending, -2.5)
-    if hasattr(pending, "_node"):
-        assert pending._node.pending
+    assert pending._node.pending
     assert type(zl._node.value) is Constant
-    if hasattr(ol, "_node"):
-        assert type(ol._node.value) is Constant
+    assert type(ol._node.value) is Constant
     assert type(fl._node.value) is Constant
-    assert same_bits(numpy.zeros(N_F64), zl.gather())
-    assert same_bits(numpy.ones(N_F64), ol.gather() if hasattr(ol, "gather") else ol)
-    assert same_bits(numpy.full(N_F64, -2.5), fl.gather())
+    assert same_bits(numpy.zeros(n), zl.gather())
+    assert same_bits(numpy.ones(n), ol.gather())
+    assert same_bits(numpy.full(n, -2.5), fl.gather())
 
 
 def test_symbolic_validation_errors(sym_on):
@@ -291,3 +288,38 @@ def test_symbolic_strict_and_recording(sym_on):
     sym_nodes = [node for node in all_nodes if node.rep == "symbolic"]
     assert len(sym_nodes) >= 2
     assert all(node.physical_nbytes == 0 for node in sym_nodes)
+
+
+def test_symbolic_inplace_add_materializes_once(sym_on):
+    """In-place `+=` on a symbolic `Constant` with a dense operand materializes once (cold and warm cache)."""
+    n = fuse.MIN_ELEMENTS
+    dense = numpy.zeros(n, dtype=numpy.float64)
+    dense[::3] = 1.5
+    dense[1::3] = -0.0
+    # Run twice so the second pass exercises `_core.c`'s warm `fitting` cache fallthrough.
+    for _ in range(2):
+        z = sym_on.zeros(n, dtype=numpy.float64)
+        assert type(z._node.value) is Constant and z._node.rep == RepKind.SYMBOLIC
+        z += dense
+        expected = numpy.zeros(n, dtype=numpy.float64)
+        expected += dense
+        if z._node.pending:
+            assert same_bits(expected, z.gather())
+        else:
+            assert z._node.rep == RepKind.DENSE
+            assert same_bits(expected, z.gather())
+
+
+def test_symbolic_zeros_like_small_bare_ndarray_stays_dense(sym_on):
+    """`zeros_like` of a small bare `ndarray` stays dense when `at_once_below` is active."""
+    from prototypes.lazy import array
+    small_bare_n = 8_000
+    assert small_bare_n < fuse.MIN_ELEMENTS
+    ref = numpy.empty(small_bare_n, dtype=numpy.float64)
+    out = sym_on.zeros_like(ref)
+    if type(out) is numpy.ndarray:
+        assert same_bits(numpy.zeros_like(ref), out)
+    else:
+        if array._at_once_limit > 0:
+            assert out._node.rep == RepKind.DENSE
+        assert same_bits(numpy.zeros_like(ref), out.gather())

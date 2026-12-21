@@ -206,6 +206,10 @@ def _try_make_symbolic_constant(name: str, args: tuple, kwargs: dict,
     size = _shape_size(shape)
     if size * dtype.itemsize < _symbolic_min_bytes:
         return None
+    # Keep `*_like(small_bare_ndarray)` dense when `at_once_below` is active so
+    # in-place updates on scratch accumulators stay on `_core.c`'s fast path.
+    if type(ref) is np.ndarray and array._at_once_limit > 0 and size < array._at_once_limit:
+        return None
     return wrap_compressed(compressed.Constant(fill, shape, dtype, size), f"np.{name}", strict=strict)
 
 
