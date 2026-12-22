@@ -469,13 +469,88 @@ The 64-bit method needs the high half of a 128-bit product, which neither NEON n
 |---|---|---|
 | `choice(a, size)` | `self.integers(0, n, size=size, dtype=np.int64)`, then `a.take` if `a` is an array | The `integers` hook, and the hooks of `take` |
 | `choice(a)` | The same with `size=()` | The `integers` hook |
-| `choice(a, size, p=p)` | `self.random(size)`, `p.cumsum()`, `searchsorted` | The hooks of those three |
-| `choice(a, size, replace=False, p=p)` | `self.random` for what is still missing, again until nothing is | The same, for rounds of 256 elements or more |
+| `choice(a, size, p=p)` | `self.random(size)`, `p.cumsum()`, `searchsorted` | The hooks of `random`, for 256 elements or more, and of `searchsorted`. `np.cumsum` on `float64` has only an inexact kernel, which the default `install()` leaves out |
+| `choice(a, size, replace=False, p=p)` | `self.random`, `np.cumsum`, `searchsorted` and `np.unique`, again until nothing is missing | The hooks of `searchsorted` and `unique`. The size it gives `random` is an `np.int64`, which the random hooks do not read |
 | `choice(a, size, replace=False)` | A loop in C that draws one index at a time and keeps a hash set or swaps | Nothing |
 
 These inner calls go through the same vectorcall pointers as a call from Python, which is why the hooks see them. `Generator.bytes` calls `integers` in the same way.
 
 The last row stays with NumPy. A prototype wrote both of its algorithms anew in C with the draws of the loop above. It gave NumPy's indices and gained 1.14x at 256 of 512 elements, 1.22x at 4,096 of 8,192 and 1.55x at 1,048,576 of 2,097,152. The hash set and the swaps take most of the time, and the draws do not.
+
+### Where the code is
+
+The state of `PCG64`, its output function and the four lanes moved from `hook_random.c` to `pcg64.h`, unchanged. The integer loops are in `random_integers.h`. Neither file knows of Python, so both compile into a harness without it. A **plan** holds what is worked out once per call: the kind of unit, `low`, `R`, `T`, and whether step 3 always runs. The two shuffle tables, 2 KB and 256 bytes, are computed when the hook is installed. `try_integers` in `hook_random.c` reads the arguments and uses `serve_draw` for arrays, like the other methods.
+
+### Results of `integers`
+
+`uv run delivery time --only integers` on an Apple M1 Pro (Python 3.13.12, NumPy 2.5.5), at a load average of 8.0. NumPy and hotkernels are timed in turn in one process.
+
+| Call | 16 elements | 4,096 elements | 1,048,576 elements | At 1,048,576 |
+|---|---:|---:|---:|---:|
+| `rng.integers(0, 10, size=n)` | 7.92x | 5.36x | **5.36x** | 2.48 ms → 462 µs |
+| `rng.integers(0, 10**9, size=n)` | 7.57x | 8.39x | **8.47x** | 5.41 ms → 639 µs |
+| `rng.integers(0, 10**12, size=n)` | 7.63x | 3.81x | **3.68x** | 4.62 ms → 1.26 ms |
+| `rng.integers(2**64, size=n, dtype=uint64)` | 7.96x | 5.75x | **5.72x** | 4.63 ms → 809 µs |
+| `rng.integers(0, 10, size=n, dtype=int32)` | 6.86x | 5.20x | **5.21x** | 2.37 ms → 456 µs |
+| `rng.integers(2**32, size=n, dtype=uint32)` | 8.48x | 5.74x | **5.77x** | 2.37 ms → 411 µs |
+| `rng.integers(0, 1000, size=n, dtype=int16)` | 7.21x | 6.28x | **6.18x** | 1.89 ms → 306 µs |
+| `rng.integers(0, 1000, size=n, dtype=uint16)` | 7.94x | 6.30x | **6.12x** | 1.87 ms → 305 µs |
+| `rng.integers(-5, 5, size=n, dtype=int8)` | 7.28x | 7.96x | **8.59x** | 1.56 ms → 181 µs |
+| `rng.integers(0, 256, size=n, dtype=uint8)` | 8.14x | 9.07x | **9.55x** | 1.01 ms → 106 µs |
+| `rng.integers(0, 2, size=n, dtype=bool)` | 8.41x | 10.05x | **15.08x** | 433 µs → 28.7 µs |
+| `rng.choice(1000, size=n)` | 2.03x | 3.34x | **5.12x** | 2.40 ms → 469 µs |
+| `rng.choice(items, size=n)`, 1,000 `float64` items | 2.04x | 4.14x | **5.82x** | 4.75 ms → 817 µs |
+
+Calls that reach the hook and go to NumPy, `rng.integers(0, highs)` with an array of bounds, cost 1.4% more at 16 elements and 0.2% or less from 4,096.
+
+**Short draws**, in nanoseconds per call, at a load average of 6.0:
+
+| Call | NumPy | hotkernels | Faster by |
+|---|---:|---:|---:|
+| `rng.integers(10)` | 914 | 198 | 4.61x |
+| `rng.integers(0, 100, dtype=np.uint8)` | 1,276 | 233 | 5.47x |
+| `rng.integers(0, 10, size=1)` | 2,322 | 309 | 7.51x |
+| `rng.integers(0, 10, size=64)` | 2,399 | 332 | 7.21x |
+| `rng.integers(0, 10, size=255)` | 2,912 | 446 | 6.53x |
+| `rng.choice(1000)` | 3,190 | 646 | 4.94x |
+| `rng.choice(1000, 1)` | 4,061 | 2,059 | 1.97x |
+
+**The loops alone**, as native functions on 1,048,576 elements, in nanoseconds per element, at a load average of 23. "One at a time" draws one unit after another with this C, and the last column has the four lanes and the packing. NumPy's column is the function of its own `libnpyrandom.a`.
+
+| Element type and range | NumPy | One at a time | Vector loop |
+|---|---:|---:|---:|
+| `int64`, 10 values | 2.27 | 1.26 | **0.41** |
+| `int64`, 10^9 values | 4.95 | 1.35 | **0.61** |
+| `int64`, 3 · 10^9 values | 9.55 | 1.82 | **0.82** |
+| `int64`, 10^12 values | 4.35 | 1.84 | **1.27** |
+| `int64`, 3 · 2^62 + 1 values | 11.21 | 2.47 | **1.69** |
+| `int64`, all values | 4.29 | 1.68 | **0.77** |
+| `int16`, 1,000 values | 1.78 | 0.94 | **0.28** |
+| `int16`, 30,000 values | 6.15 | 1.03 | **0.30** |
+| `uint8`, 100 values | 6.11 | 1.10 | **0.22** |
+| `uint8`, all values | 0.96 | 0.52 | **0.10** |
+| `bool` | 0.42 | 0.41 | **0.03** |
+
+NumPy's time depends on how often it rejects, since each rejection is a branch that the processor may guess wrong. Where rejections are common, the vector loop has no such branch.
+
+**Choosing how to pack before the loop starts is worth it both ways.** With the test for "no rejection" always made, 10^9 values take 1.43 ns per element instead of 0.61, and ten `uint8` values 0.43 instead of 0.17. With step 3 always done, ten `int64` values take 0.56 ns instead of 0.41.
+
+There are no x86-64 timings, because the native machine could not be reached.
+
+### How the integers were checked
+
+- **As C functions.** The loops were compiled on their own and compared with calls of the installed NumPy, values and state: 147,476 calls and 254 million elements, with ranges that reject from never to nearly half of the units, and both states of the cached half word. NumPy 2.3.0 and 2.4.6 gave the same on 36,173 calls each. Builds with AddressSanitizer and UndefinedBehaviorSanitizer passed on 66,000 fills of exactly sized buffers. The portable C, which stands in where neither NEON nor AVX2 is available, gave NumPy's values and state on 36,173 calls.
+- **Through NumPy.** `delivery check --only integers` compares the result, the state after it and the draws that follow. `tests/test_random_hooks.py` adds draws of 10,000,001 elements for 21 ranges, every length from 1 to 99 and around 256 and 512, chains that mix all the hooked draws, and each form of argument that goes to NumPy, with its result or error.
+- **`choice`.** The tests name the kernel that serves each spelling, or that none does, and compare the elements and the state.
+- **On x86-64.** The machine used runs no x86-64 code. The AVX2 steps were run there with scalar functions in place of the intrinsics, and the compiled assembly holds no fused multiply-add. The compiled AVX2 code itself runs in the Linux jobs of CI, which make the comparisons through NumPy.
+
+### What was left out of `integers`
+
+- **A hook for `choice`.** It would save the Python work around the draw, which is most of the 2 µs left at small sizes. It would also have to copy how `choice` reads `a`, `p`, `axis` and `shuffle`, for each NumPy version. The inner calls give the gain on long draws without any of that.
+- **Ranges of one value.** NumPy draws nothing for them and fills an array. No loop here would be faster.
+- **Float bounds**, such as `integers(0, 1e6)`. NumPy accepts them, so the result is right, but it takes NumPy's time. `start.md` tells users to write integers.
+- **Arrays of bounds**, for the reason given for [`uniform`](#considered-and-left-out).
+- **Splitting one draw over cores by its number of elements.** It works where nothing is rejected: whole element types, ranges of a power of two, and `bool`. For other ranges the place of element `i` in the stream depends on every rejection before it.
 
 ## References
 
