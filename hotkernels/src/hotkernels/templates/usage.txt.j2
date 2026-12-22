@@ -1,7 +1,7 @@
 {# What printing a hotkernels.profile() gives: a status line, the NumPy calls seen by time, the hooked calls left to NumPy with where the binding declined them, and the kernels that ran. #}
 {% set count_width = 10 %}
 {% set time_width = 10 %}
-{% set call_width = 24 %}
+{% set call_width = 32 %}
 {% set caller_width = 14 %}
 {% set argument_width = 34 %}
 hotkernels {{ usage.version }}, NumPy {{ usage.numpy_version }}, Python {{ usage.python_version }}, {{ usage.platform }}: {{ "installed" if usage.installed else "not installed" }}{{ ", inexact" if usage.inexact }}. Profiled for {{ usage.seconds | duration }}.
