@@ -16908,6 +16908,11 @@ RANDOM_MIN_N = 256
 # Sizes checked for each hooked `Generator` method, straddling the minimum
 # thresholds and vector/tail boundaries.
 _RANDOM_SIZES = (1, 16, 255, 256, 257, 258, 259, 511, 512, 513, 1024, 10_000, 100_000)
+# Fewest PCG64 words, one per float64 and one per two float32, for which
+# `rng.random` and `rng.uniform` use several threads under `install(threads=N)`
+# (binding.h), and the draws checked around it. Under `--threads N` they are cut.
+RANDOM_PAR_MIN_WORDS = 262_144
+_RANDOM_PAR_WORDS = (RANDOM_PAR_MIN_WORDS - 1, RANDOM_PAR_MIN_WORDS, 2 * RANDOM_PAR_MIN_WORDS + 3)
 # FMA-sensitive `(loc, scale)` pair for checking `Generator.normal` rounding parity.
 _NORMAL_FMA_LOC = 3.141592653589793
 _NORMAL_FMA_SCALE = 2.718281828459045
@@ -17219,6 +17224,10 @@ def random_cases() -> Iterator[Case]:
         taken = "random_f64" if n >= RANDOM_MIN_N else None
         yield Case("random", f"rng.random({n})",
                    lambda: (None,), lambda _, n=n: _random_with_state(SEED + 300 + n, lambda r: r.random(n)), taken)
+    for n in _RANDOM_PAR_WORDS:
+        yield Case("random", f"rng.random({n})",
+                   lambda: (None,), lambda _, n=n: _random_with_state(SEED + 300 + n, lambda r: r.random(n)),
+                   "random_f64")
     for label, shape in (("2D (100, 4)", (100, 4)), ("3D (8, 9, 10)", (8, 9, 10))):
         yield Case("random", f"rng.random({label})",
                    lambda: (None,), lambda _, s=shape: _random_with_state(SEED + 300 + sum(s), lambda r: r.random(s)),
@@ -17277,6 +17286,12 @@ def random_cases() -> Iterator[Case]:
                        lambda _, n=n, p=prefix: _random_with_state(
                            SEED + 400 + n, lambda r: r.random(n, dtype=np.float32), prefix_uint32=p),
                        taken)
+    for words, prefix in itertools.product(_RANDOM_PAR_WORDS, (False, True)):
+        yield Case("random", f"rng.random({2 * words + 1}, dtype=np.float32){' with prefix uint32' if prefix else ''}",
+                   lambda: (None,),
+                   lambda _, n=2 * words + 1, p=prefix: _random_with_state(
+                       SEED + 400 + n, lambda r: r.random(n, dtype=np.float32), prefix_uint32=p),
+                   "random_f32")
     for label, shape in (("2D (100, 4)", (100, 4)), ("3D (8, 9, 10)", (8, 9, 10)), ("3D odd (7, 9, 11)", (7, 9, 11))):
         yield Case("random", f"rng.random({label}, dtype=np.float32)",
                    lambda: (None,),
@@ -17367,7 +17382,7 @@ def random_cases() -> Iterator[Case]:
 
 def uniform_cases() -> Iterator[Case]:
     """Yield stream-equality and decline cases for `Generator.uniform`."""
-    for n in _RANDOM_SIZES:
+    for n in (*_RANDOM_SIZES, *_RANDOM_PAR_WORDS):
         taken = "uniform_f64" if n >= UNIFORM_MIN_N else None
         yield Case("uniform", f"rng.uniform({_UNIFORM_FMA_LOW}, {_UNIFORM_FMA_HIGH}, size={n})",
                    lambda: (None,),

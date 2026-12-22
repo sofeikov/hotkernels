@@ -1,9 +1,10 @@
 """Tests for opt-in multi-core execution of compute-bound eager hotkernels calls.
 
-Exercises the shared `hotkernels._pool` worker pool, all four parallelized eager
+Exercises the shared `hotkernels._pool` worker pool, the parallelized eager
 families (inexact math ufuncs, 2D bottleneck and axis reductions, parallel radix
 `argsort`/`sort`/`lexsort`/`unique`, batched FFT, `searchsorted`/`digitize`,
-and `interp`), hardware FP exception flag OR-reduction, rollback parity,
+`interp`, and the PCG64 draws of `Generator.random` and `Generator.uniform`),
+hardware FP exception flag OR-reduction, rollback parity,
 coexistence with `hotkernels.fuse`, Python thread concurrency, `os.fork()`
 safety, public APIs, `HOTKERNELS_THREADS`, BLAS/OpenMP caps, and the CLI.
 """
@@ -14,7 +15,8 @@ import subprocess
 import sys
 import threading
 import warnings
-from typing import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Iterator
 
 import numpy as np
 import pytest
@@ -26,6 +28,14 @@ from hotkernels import _binding, _fused, _pool
 TEST_THRESHOLD = 128
 # Thread counts verified across correctness tests.
 THREAD_COUNTS = (1, 2, 4)
+# PCG64 words from which `rng.random` and `rng.uniform` are cut over threads
+# (HK_PAR_MIN_RANDOM in binding.h): one per float64, one per two float32.
+RANDOM_PAR_MIN_WORDS = 262_144
+# Element counts of draws under TEST_THRESHOLD and just above it, with blocks of
+# every small length and a last block that is cut short.
+RANDOM_SIZES = (*range(126, 134), *range(255, 264), 511, 1023, 1024, 4099, 33_333)
+# The half word a Generator that starts with one has in its cache.
+CACHED_UINTEGER = 0xDEADBEEF
 
 
 def _assert_bits_equal(actual: np.ndarray, expected: np.ndarray) -> None:
@@ -303,6 +313,160 @@ def test_batched_fft_searchsorted_and_interp() -> None:
         assert caught
 
 
+# A draw of `n` elements from a Generator.
+Draw = Callable[[np.random.Generator, int], np.ndarray]
+
+
+def _out_draw(dtype: type, order: str) -> Draw:
+    """Return a draw of `random` into a matrix of the caller's.
+
+    Args:
+        dtype: `np.float64` or `np.float32`.
+        order: "C" or "F", the order of the matrix. It has three columns.
+    """
+    return lambda rng, n: rng.random(dtype=dtype, out=np.zeros((n // 3, 3), dtype=dtype, order=order))
+
+
+# The draws that are cut over threads, by name. The bounds of `uniform` make its
+# affine step round.
+RANDOM_DRAWS: dict[str, Draw] = {
+    "random_f64": lambda rng, n: rng.random(n),
+    "random_f32": lambda rng, n: rng.random(n, dtype=np.float32),
+    "uniform": lambda rng, n: rng.uniform(-2.718281828459045, 3.141592653589793, n),
+    "random_f64_out_c": _out_draw(np.float64, "C"),
+    "random_f64_out_f": _out_draw(np.float64, "F"),
+    "random_f32_out_c": _out_draw(np.float32, "C"),
+    "random_f32_out_f": _out_draw(np.float32, "F"),
+}
+
+
+def _generator(seed: int, cached: bool) -> np.random.Generator:
+    """Return a Generator on PCG64.
+
+    Args:
+        seed: Seed passed to `np.random.default_rng`.
+        cached: Whether it starts with half a word cached.
+    """
+    rng = np.random.default_rng(seed)
+    if cached:
+        rng.bit_generator.state = {**rng.bit_generator.state, "has_uint32": 1, "uinteger": CACHED_UINTEGER}
+    return rng
+
+
+def _chain(draw: Draw, sizes: tuple[int, ...], cached: bool) -> list[tuple[np.ndarray, dict]]:
+    """Draw every size in turn from one Generator.
+
+    Args:
+        draw: The draw.
+        sizes: Element counts.
+        cached: Whether the Generator starts with half a word cached.
+
+    Returns:
+        Each result, with the `bit_generator.state` it left.
+    """
+    rng = _generator(644, cached)
+    return [(draw(rng, n), rng.bit_generator.state) for n in sizes]
+
+
+def _assert_chains_equal(actual: list[tuple[np.ndarray, dict]], expected: list[tuple[np.ndarray, dict]]) -> None:
+    """Assert that two results of `_chain` have the same bits, layouts and states."""
+    assert len(actual) == len(expected)
+    for (got, got_state), (ref, ref_state) in zip(actual, expected):
+        _assert_bits_equal(got, ref)
+        assert got.strides == ref.strides
+        assert got_state == ref_state
+
+
+@pytest.mark.parametrize("cached", (False, True))
+@pytest.mark.parametrize("name", RANDOM_DRAWS)
+def test_random_draws_do_not_depend_on_threads(name: str, cached: bool) -> None:
+    """PCG64 draws match NumPy's bits and post-call state at every thread count, chained."""
+    draw = RANDOM_DRAWS[name]
+    expected = _chain(draw, RANDOM_SIZES, cached)
+    _binding.set_parallel_threshold(TEST_THRESHOLD)
+    for threads in (1, 2, 3, 4, 8):
+        hotkernels.install(threads=threads)
+        _assert_chains_equal(_chain(draw, RANDOM_SIZES, cached), expected)
+
+
+@pytest.mark.parametrize("name", RANDOM_DRAWS)
+def test_random_draws_at_the_real_threshold(name: str) -> None:
+    """PCG64 draws around and far above the size where threads start match NumPy, state included."""
+    per_word = 2 if "f32" in name else 1
+    sizes = tuple(per_word * words + odd for words in (RANDOM_PAR_MIN_WORDS - 1, RANDOM_PAR_MIN_WORDS, 3_000_001)
+                  for odd in range(per_word + 1))
+    expected = _chain(RANDOM_DRAWS[name], sizes, cached=False)
+    for threads in (2, 4):
+        hotkernels.install(threads=threads)
+        _assert_chains_equal(_chain(RANDOM_DRAWS[name], sizes, cached=False), expected)
+
+
+# Prints the pool's worker count after draws just below and at the threshold, then
+# after a Ziggurat draw and at one thread, in a process whose pool nothing used.
+WORKERS_SCRIPT = f"""
+import numpy as np, hotkernels
+from hotkernels import _pool
+rng = np.random.default_rng(1)
+n = {RANDOM_PAR_MIN_WORDS}
+hotkernels.install(threads=1)
+rng.random(4 * n)
+hotkernels.set_threads(4)
+rng.standard_normal(2 * n), rng.integers(0, 10, 2 * n), rng.standard_exponential(2 * n)
+rng.random(n - 1), rng.uniform(size=n - 1), rng.random(2 * n - 1, dtype=np.float32)
+print(_pool.worker_count())
+DRAW
+print(_pool.worker_count())
+"""
+
+
+@pytest.mark.parametrize("draw", ("rng.random(n)", "rng.uniform(size=n)", "rng.random(2 * n + 1, dtype=np.float32)"))
+def test_random_draws_use_the_pool_from_the_threshold(draw: str) -> None:
+    """The pool's workers start for a draw of RANDOM_PAR_MIN_WORDS words, and for nothing below or beside it.
+
+    The float32 draw before it leaves half a word cached, which gives the first
+    of its elements.
+
+    Args:
+        draw: The statement that must start them.
+    """
+    result = subprocess.run([sys.executable, "-c", WORKERS_SCRIPT.replace("DRAW", draw)],
+                            capture_output=True, text=True, check=True)
+    assert result.stdout.split() == ["0", "3"]
+
+
+def test_python_threads_draw_while_the_pool_is_on() -> None:
+    """Python threads that share a Generator each get one unbroken piece of its stream; others get their own stream."""
+    draws, workers, n = 12, 6, 5001
+    whole = np.random.default_rng(7)
+    pieces = {whole.random(n).tobytes() for _ in range(draws * workers)}
+    end_state = whole.bit_generator.state
+    own_expected = [_chain(RANDOM_DRAWS["random_f32"], (n,) * draws, cached) for cached in (False, True)]
+    x = np.linspace(-1.0, 1.0, 4096)
+
+    _binding.set_parallel_threshold(TEST_THRESHOLD)
+    hotkernels.install(inexact=True, threads=4)
+    tanh = np.tanh(x)
+    shared = np.random.default_rng(7)
+
+    def worker(index: int) -> list[bytes]:
+        """Draw from the shared Generator and from one of its own, with other calls on the pool between."""
+        got = []
+        own = _generator(644, bool(index % 2))
+        for step in range(draws):
+            got.append(shared.random(n).tobytes())
+            mine = own.random(n, dtype=np.float32)
+            expected, state = own_expected[index % 2][step]
+            _assert_bits_equal(mine, expected)
+            assert own.bit_generator.state == state
+            _assert_bits_equal(np.tanh(x), tanh)
+        return got
+
+    with ThreadPoolExecutor(workers) as executor:
+        got = [piece for part in executor.map(worker, range(workers)) for piece in part]
+    assert len(pieces) == len(got) and set(got) == pieces
+    assert shared.bit_generator.state == end_state
+
+
 def test_concurrent_python_threads_and_fork_safety() -> None:
     """Multiple Python threads calling hooked kernels concurrently and `os.fork()` stay safe."""
     _binding.set_parallel_threshold(TEST_THRESHOLD)
@@ -335,6 +499,7 @@ def test_concurrent_python_threads_and_fork_safety() -> None:
         try:
             _assert_bits_equal(np.tanh(x), expected_tanh)
             _assert_bits_equal(np.argsort(x, kind="stable"), expected_sort)
+            _assert_bits_equal(np.random.default_rng(5).uniform(-1.0, 1.0, 2048), x)
             os._exit(0)
         except BaseException:
             os._exit(1)
