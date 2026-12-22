@@ -1,6 +1,7 @@
 // Random hooks: the vectorcall pointers inside Generator.standard_normal,
 // Generator.normal, Generator.uniform, Generator.random,
-// Generator.standard_exponential, and Generator.exponential.
+// Generator.standard_exponential, Generator.exponential, and
+// Generator.integers.
 //
 // `numpy.random.Generator` is a Cython extension type whose methods are
 // `cython_function_or_method` objects. Like NumPy's built-in functions,
@@ -11,8 +12,8 @@
 //
 // When called on an exact `Generator` backed by an exact `PCG64` BitGenerator
 // for at least `STANDARD_NORMAL_MIN_N` / `NORMAL_MIN_N` / `UNIFORM_MIN_N` /
-// `RANDOM_MIN_N` / `STANDARD_EXPONENTIAL_MIN_N` / `EXPONENTIAL_MIN_N` elements,
-// each wrapper acquires `bit_generator.lock`, releases
+// `RANDOM_MIN_N` / `STANDARD_EXPONENTIAL_MIN_N` / `EXPONENTIAL_MIN_N` /
+// `INTEGERS_MIN_N` elements, each wrapper acquires `bit_generator.lock`, releases
 // the GIL, and runs a fused 4-way jump-ahead PCG64 loop that matches NumPy's
 // exact bit stream and post-call PCG64 state (including `-0.0`,
 // `has_uint32`/`uinteger` cache state, FMA/SSE2 rounding parity, and NumPy's
@@ -21,20 +22,19 @@
 //
 // Each `try_*` function parses one method's arguments and hands a fill to
 // `serve_draw`, which owns everything the methods share: the output array, the
-// PCG64 checks, the lock, the GIL and the count.
+// PCG64 checks, the lock, the GIL and the count. The PCG64 core is in pcg64.h,
+// and the loops of `integers` are in random_integers.h.
+//
+// `Generator.choice` has no hook: with replacement it calls `self.integers` or
+// `self.random`, through the pointers replaced here.
 //
 // See docs/random-design.md.
 #include "binding.h"
+#include "pcg64.h"
+#include "random_integers.h"
 #include "ziggurat_tables.h"
 
 #include <numpy/random/bitgen.h>
-
-#if defined(__x86_64__)
-#include <immintrin.h>
-#define HK_RANDOM_TARGET __attribute__((target("avx2,bmi2")))
-#else
-#define HK_RANDOM_TARGET
-#endif
 
 // Fewest output elements for which each `Generator` method takes its fused
 // 4-way PCG64 path (docs/random-design.md).
@@ -44,6 +44,9 @@
 #define STANDARD_EXPONENTIAL_MIN_N 256
 #define EXPONENTIAL_MIN_N 256
 #define RANDOM_MIN_N 256
+// `integers` calls np.prod(size), in Python, before it draws: over 2 us a call,
+// which the hook saves at any size. An empty draw is left to NumPy.
+#define INTEGERS_MIN_N 1
 
 // Parameter indices for Generator.standard_normal and Generator.random:
 // (size=None, dtype=float64, out=None).
@@ -67,6 +70,11 @@ static const char *const SE_PARAMS[SE_PARAM_COUNT] = {"size", "dtype", "method",
 enum { EXPO_SCALE, EXPO_SIZE, EXPO_PARAM_COUNT };
 static const char *const EXPO_PARAMS[EXPO_PARAM_COUNT] = {"scale", "size"};
 
+// Parameter indices for Generator.integers(low, high=None, size=None,
+// dtype=int64, endpoint=False).
+enum { INT_LOW, INT_HIGH, INT_SIZE, INT_DTYPE, INT_ENDPOINT, INT_PARAM_COUNT };
+static const char *const INT_PARAMS[INT_PARAM_COUNT] = {"low", "high", "size", "dtype", "endpoint"};
+
 // Hook table indices for the Generator methods.
 enum {
     HK_RAND_SLOT_STANDARD_NORMAL = 0,
@@ -75,24 +83,9 @@ enum {
     HK_RAND_SLOT_UNIFORM = 3,
     HK_RAND_SLOT_STANDARD_EXPONENTIAL = 4,
     HK_RAND_SLOT_EXPONENTIAL = 5,
-    HK_RAND_SLOT_COUNT = 6,
+    HK_RAND_SLOT_INTEGERS = 6,
+    HK_RAND_SLOT_COUNT = 7,
 };
-
-// The 128-bit integer type used by PCG64 on 64-bit ARM64 and x86-64.
-__extension__ typedef unsigned __int128 hk_u128;
-
-// NumPy's PCG64 internal state structs (verified at prepare() time against a
-// live PCG64 instance's Python `.state` dict and output functions).
-typedef struct {
-    hk_u128 state;
-    hk_u128 inc;
-} hk_pcg128_state;
-
-typedef struct {
-    hk_pcg128_state *pcg_state;
-    int has_uint32;
-    uint32_t uinteger;
-} hk_pcg64_state;
 
 // One patched Generator method vectorcall slot.
 typedef struct {
@@ -110,19 +103,6 @@ typedef struct {
     PyObject *lock;
     hk_pcg64_state *state;
 } hk_pcg64_ctx;
-
-// PCG64 LCG multiplier (Melissa O'Neill, 2014).
-static const hk_u128 HK_PCG_MULT = (((hk_u128)0x2360ed051fc65da4ULL) << 64) | 0x4385df649fccf645ULL;
-// 2- and 3-step jump-ahead multipliers M^2 and M^3 mod 2^128.
-static const hk_u128 HK_PCG_A2 = (((hk_u128)0x17bce35bdf69743cULL) << 64) | 0x529ed9eb20e0ae99ULL;
-static const hk_u128 HK_PCG_A3 = (((hk_u128)0x25f041404bd80e82ULL) << 64) | 0xeb5ae837ed42153dULL;
-// 2- and 3-step jump-ahead increment factors 1 + M and 1 + M + M^2 mod 2^128.
-static const hk_u128 HK_PCG_MINC2 = (((hk_u128)0x2360ed051fc65da4ULL) << 64) | 0x4385df649fccf646ULL;
-static const hk_u128 HK_PCG_MINC3 = (((hk_u128)0x3b1dd060ff2fd1e0ULL) << 64) | 0x9624b94fc0ada4dfULL;
-// 4-step jump-ahead multiplier A_4 = M^4 mod 2^128.
-static const hk_u128 HK_PCG_A4 = (((hk_u128)0xf4dd417327db7a9bULL) << 64) | 0xd194dfbe42d45771ULL;
-// 4-step jump-ahead increment factor sum_{j=0}^{3} M^j mod 2^128.
-static const hk_u128 HK_PCG_MINC4 = (((hk_u128)0x610e11a14b07e063ULL) << 64) | 0x817fa187adefba1cULL;
 
 // Cached Python objects and expected BitGenerator function pointers, populated
 // once in prepare_random().
@@ -149,6 +129,7 @@ static PyObject *call_uniform(PyObject *callable, PyObject *const *args, size_t 
 static PyObject *call_standard_exponential(PyObject *callable, PyObject *const *args, size_t nargsf,
                                            PyObject *kwnames);
 static PyObject *call_exponential(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
+static PyObject *call_integers(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames);
 
 static hk_random_slot random_slots[HK_RAND_SLOT_COUNT] = {
     {"standard_normal", call_standard_normal, NULL, 0, NULL},
@@ -157,54 +138,10 @@ static hk_random_slot random_slots[HK_RAND_SLOT_COUNT] = {
     {"uniform", call_uniform, NULL, 0, NULL},
     {"standard_exponential", call_standard_exponential, NULL, 0, NULL},
     {"exponential", call_exponential, NULL, 0, NULL},
+    {"integers", call_integers, NULL, 0, NULL},
 };
 
-// ------------------------------------------------------------ PCG64 helpers
-
-// Pack high and low 64-bit limbs into a 128-bit unsigned integer.
-static inline hk_u128 hk_make_u128(uint64_t hi, uint64_t lo) {
-    return (((hk_u128)hi) << 64) | (hk_u128)lo;
-}
-
-// Multiply two 128-bit integers mod 2^128 using 64x64->128 primitives so the
-// compiler never emits a `__multi3` library call.
-static inline hk_u128 hk_mul128(hk_u128 a, hk_u128 b) {
-    const uint64_t a_lo = (uint64_t)a;
-    const uint64_t a_hi = (uint64_t)(a >> 64);
-    const uint64_t b_lo = (uint64_t)b;
-    const uint64_t b_hi = (uint64_t)(b >> 64);
-    const hk_u128 p0 = (hk_u128)a_lo * (hk_u128)b_lo;
-    const uint64_t hi = (uint64_t)(p0 >> 64) + a_lo * b_hi + a_hi * b_lo;
-    return hk_make_u128(hi, (uint64_t)p0);
-}
-
-// PCG64 XSL-RR-128-64 output permutation.
-static inline uint64_t hk_pcg_output(hk_u128 s) {
-    const uint64_t x = (uint64_t)(s >> 64) ^ (uint64_t)s;
-    const unsigned int rot = (unsigned int)(s >> 122);
-    return (x >> rot) | (x << ((-rot) & 63U));
-}
-
-// Advance one PCG64 step and return the output word.
-static inline uint64_t hk_pcg_next_u64(hk_u128 *s, hk_u128 inc) {
-    const hk_u128 ns = hk_mul128(*s, HK_PCG_MULT) + inc;
-    *s = ns;
-    return hk_pcg_output(ns);
-}
-
-// Draw one uint32 from PCG64, matching NumPy's `next_uint32` cache protocol.
-// When returning the cached high half, `u32_cache` is intentionally left
-// unchanged because NumPy exposes it in `.state` even when `has_uint32 == 0`.
-static inline uint32_t hk_pcg_next_u32(hk_u128 *s, hk_u128 inc, int *has_u32, uint32_t *u32_cache) {
-    if (*has_u32) {
-        *has_u32 = 0;
-        return *u32_cache;
-    }
-    const uint64_t w = hk_pcg_next_u64(s, inc);
-    *has_u32 = 1;
-    *u32_cache = (uint32_t)(w >> 32);
-    return (uint32_t)(w & 0xffffffffULL);
-}
+// ------------------------------------------------------------ conversions
 
 // Convert a PCG64 uint64 to a uniform double in [0, 1), matching NumPy.
 static inline double hk_u64_to_double(uint64_t u) {
@@ -283,29 +220,6 @@ static inline double hk_affine(double factor, double v, double offset) {
 // the generator nor its uint32 cache. Element `i` of a draw is word `i` (or
 // `i / 2`) of the stream whatever came before it, so any piece of a draw can be
 // filled on its own from the state jumped ahead to its first word.
-
-// Four consecutive PCG64 states.
-typedef struct {
-    hk_u128 s0, s1, s2, s3;
-} hk_pcg_lanes;
-
-// The four states that follow `s`.
-static inline hk_pcg_lanes hk_lanes_after(hk_u128 s, hk_u128 inc) {
-    hk_pcg_lanes l;
-    l.s0 = hk_mul128(s, HK_PCG_MULT) + inc;
-    l.s1 = hk_mul128(l.s0, HK_PCG_MULT) + inc;
-    l.s2 = hk_mul128(l.s1, HK_PCG_MULT) + inc;
-    l.s3 = hk_mul128(l.s2, HK_PCG_MULT) + inc;
-    return l;
-}
-
-// Move every lane four steps on. `c4` is `inc * HK_PCG_MINC4`.
-static inline void hk_lanes_step(hk_pcg_lanes *l, hk_u128 c4) {
-    l->s0 = hk_mul128(l->s0, HK_PCG_A4) + c4;
-    l->s1 = hk_mul128(l->s1, HK_PCG_A4) + c4;
-    l->s2 = hk_mul128(l->s2, HK_PCG_A4) + c4;
-    l->s3 = hk_mul128(l->s3, HK_PCG_A4) + c4;
-}
 
 // The double that one word gives: `u` in [0, 1), or `low + range * u`.
 static inline double hk_word_to_uniform(uint64_t word, bool affine, double low, double range) {
@@ -863,31 +777,6 @@ static void prepare_zig_pairs(void) {
         exponential_pairs_f[i] = (hk_zig_pair_f){hk_zig_ke_f[i], hk_zig_we_f[i]};
         normal_pairs_f[i] = (hk_zig_pair_f){hk_zig_ki_f[i], hk_zig_wi_f[i]};
     }
-}
-
-// The increments of jumps by one to four steps, for one stream.
-typedef struct {
-    hk_u128 c1, c2, c3, c4;
-} hk_pcg_jumps;
-
-static inline hk_pcg_jumps hk_jumps_of(hk_u128 inc) {
-    hk_pcg_jumps j;
-    j.c1 = inc;
-    j.c2 = hk_mul128(inc, HK_PCG_MINC2);
-    j.c3 = hk_mul128(inc, HK_PCG_MINC3);
-    j.c4 = hk_mul128(inc, HK_PCG_MINC4);
-    return j;
-}
-
-// The four states that follow `s`, as `hk_lanes_after` gives them, but each made
-// from `s` itself, so that none waits for the one before it.
-static inline hk_pcg_lanes hk_lanes_jump(hk_u128 s, const hk_pcg_jumps *j) {
-    hk_pcg_lanes l;
-    l.s0 = hk_mul128(s, HK_PCG_MULT) + j->c1;
-    l.s1 = hk_mul128(s, HK_PCG_A2) + j->c2;
-    l.s2 = hk_mul128(s, HK_PCG_A3) + j->c3;
-    l.s3 = hk_mul128(s, HK_PCG_A4) + j->c4;
-    return l;
 }
 
 // Whether the wedge of layer `idx` > 0 keeps `x`, given the uniform `v`.
@@ -1668,6 +1557,203 @@ static PyObject *try_uniform(PyObject *const *args, Py_ssize_t nargs, PyObject *
     return serve_draw(args[0], &target, NPY_DOUBLE, fill_uniform_f64, &params, HK_UNIFORM_F64);
 }
 
+// ------------------------------------------------------------ integers
+
+// One of the nine element types of `integers`.
+typedef struct {
+    int type_num;
+    int width; // bytes
+    bool is_signed;
+    hk_kernel kernel;
+} hk_int_type;
+
+// The element type of a native descriptor's type number. NumPy compares
+// dtypes, so `longlong` is int64 to it, and the result is int64 as well.
+static bool integer_type(int type_num, hk_int_type *type) {
+    switch (type_num) {
+    case NPY_LONG: case NPY_LONGLONG: *type = (hk_int_type){NPY_INT64, 8, true, HK_INTEGERS_I64}; return true;
+    case NPY_ULONG: case NPY_ULONGLONG: *type = (hk_int_type){NPY_UINT64, 8, false, HK_INTEGERS_U64}; return true;
+    case NPY_INT: *type = (hk_int_type){NPY_INT32, 4, true, HK_INTEGERS_I32}; return true;
+    case NPY_UINT: *type = (hk_int_type){NPY_UINT32, 4, false, HK_INTEGERS_U32}; return true;
+    case NPY_SHORT: *type = (hk_int_type){NPY_INT16, 2, true, HK_INTEGERS_I16}; return true;
+    case NPY_USHORT: *type = (hk_int_type){NPY_UINT16, 2, false, HK_INTEGERS_U16}; return true;
+    case NPY_BYTE: *type = (hk_int_type){NPY_INT8, 1, true, HK_INTEGERS_I8}; return true;
+    case NPY_UBYTE: *type = (hk_int_type){NPY_UINT8, 1, false, HK_INTEGERS_U8}; return true;
+    case NPY_BOOL: *type = (hk_int_type){NPY_BOOL, 1, false, HK_INTEGERS_BOOL}; return true;
+    default: HK_DECLINE(false);
+    }
+}
+
+// The type number of a NumPy integer scalar type, or NPY_NOTYPE for any other
+// object. The table is not static: the addresses come from NumPy at run time.
+static int integer_scalar_type_num(const void *type) {
+    const struct {
+        const void *type;
+        int type_num;
+    } scalars[] = {
+        {&PyLongArrType_Type, NPY_LONG}, {&PyIntArrType_Type, NPY_INT}, {&PyUByteArrType_Type, NPY_UBYTE},
+        {&PyULongArrType_Type, NPY_ULONG}, {&PyUIntArrType_Type, NPY_UINT}, {&PyByteArrType_Type, NPY_BYTE},
+        {&PyShortArrType_Type, NPY_SHORT}, {&PyUShortArrType_Type, NPY_USHORT},
+        {&PyLongLongArrType_Type, NPY_LONGLONG}, {&PyULongLongArrType_Type, NPY_ULONGLONG},
+    };
+    for (size_t i = 0; i < sizeof(scalars) / sizeof(scalars[0]); i++) {
+        if (type == scalars[i].type) return scalars[i].type_num;
+    }
+    return NPY_NOTYPE;
+}
+
+// Read `dtype`, NULL when absent. None is not absent: np.dtype(None) is float64,
+// which NumPy raises on.
+static bool parse_integer_dtype(PyObject *dtype, hk_int_type *type) {
+    static const struct {
+        const char *name;
+        int type_num;
+    } names[] = {
+        {"int64", NPY_INT64}, {"i8", NPY_INT64}, {"int", NPY_INT64}, {"int32", NPY_INT32}, {"i4", NPY_INT32},
+        {"int16", NPY_INT16}, {"i2", NPY_INT16}, {"int8", NPY_INT8}, {"i1", NPY_INT8},
+        {"uint64", NPY_UINT64}, {"u8", NPY_UINT64}, {"uint32", NPY_UINT32}, {"u4", NPY_UINT32},
+        {"uint16", NPY_UINT16}, {"u2", NPY_UINT16}, {"uint8", NPY_UINT8}, {"u1", NPY_UINT8},
+        {"bool", NPY_BOOL},
+    };
+    if (dtype == NULL || dtype == (PyObject *)&PyLong_Type) return integer_type(NPY_INT64, type);
+    if (dtype == (PyObject *)&PyBool_Type || dtype == (PyObject *)&PyBoolArrType_Type) {
+        return integer_type(NPY_BOOL, type);
+    }
+    if (PyArray_DescrCheck(dtype)) {
+        PyArray_Descr *descr = (PyArray_Descr *)dtype;
+        if (!PyDataType_ISNOTSWAPPED(descr)) HK_DECLINE(false);
+        return integer_type(descr->type_num, type);
+    }
+    if (PyUnicode_CheckExact(dtype)) {
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            if (PyUnicode_CompareWithASCIIString(dtype, names[i].name) == 0) {
+                return integer_type(names[i].type_num, type);
+            }
+        }
+        HK_DECLINE(false);
+    }
+    return integer_type(integer_scalar_type_num(dtype), type);
+}
+
+// Wide enough for every bound: from -2^63 to 2^64, the open end of uint64.
+__extension__ typedef __int128 hk_i128;
+
+// Read a bound: a Python int or a NumPy integer scalar in [-2^63, 2^64].
+static bool parse_integer_bound(PyObject *obj, hk_i128 *out) {
+    PyObject *value;
+    if (PyLong_CheckExact(obj)) {
+        value = Py_NewRef(obj);
+    } else if (integer_scalar_type_num(Py_TYPE(obj)) != NPY_NOTYPE) {
+        value = PyNumber_Index(obj);
+    } else {
+        HK_DECLINE(false);
+    }
+    if (value == NULL) {
+        PyErr_Clear();
+        HK_DECLINE(false);
+    }
+    int overflow = 0;
+    const long long small = PyLong_AsLongLongAndOverflow(value, &overflow);
+    if (overflow <= 0) {
+        Py_DECREF(value);
+        // Below -2^63 every element type is out of bounds.
+        if (overflow < 0) HK_DECLINE(false);
+        *out = small;
+        return true;
+    }
+    // 2^64 itself does not fit an unsigned long long, so read the value less one.
+    PyObject *one = PyLong_FromLong(1);
+    PyObject *less = one != NULL ? PyNumber_Subtract(value, one) : NULL;
+    const unsigned long long large = less != NULL ? PyLong_AsUnsignedLongLong(less) : 0;
+    Py_XDECREF(less);
+    Py_XDECREF(one);
+    Py_DECREF(value);
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+        HK_DECLINE(false);
+    }
+    *out = (hk_i128)large + 1;
+    return true;
+}
+
+// `params` is the hk_int_plan.
+static void fill_integers(hk_pcg64_state *st, void *data, size_t n, const void *params) {
+    hk_fill_integers(st, (const hk_int_plan *)params, data, n);
+}
+
+// Serve `integers` without a size. The interpreter lock is kept, since releasing
+// it takes longer than one draw. `dtype` is the bound argument: NumPy returns a
+// Python number for the type `int` or `bool` itself, and its own scalar for
+// everything else.
+static PyObject *serve_one_integer(PyObject *self, const hk_int_plan *plan, const hk_int_type *type,
+                                   const PyObject *dtype) {
+    hk_pcg64_ctx ctx;
+    if (!extract_pcg64_ctx(self, &ctx)) HK_DECLINE(NULL);
+    if (!acquire_pcg64_lock(&ctx)) {
+        release_pcg64_ctx(&ctx);
+        HK_DECLINE(NULL);
+    }
+    uint64_t element = 0; // in its first `width` bytes; both machines are little-endian
+    hk_fill_integers(ctx.state, plan, &element, 1);
+    const bool released = release_pcg64_lock(&ctx);
+    release_pcg64_ctx(&ctx);
+    if (!released) return NULL;
+    hk_take(type->kernel);
+    if (dtype == (const PyObject *)&PyLong_Type) return PyLong_FromLongLong((long long)element);
+    if (dtype == (const PyObject *)&PyBool_Type) return PyBool_FromLong((long)element);
+    PyObject *result = hk_scalar(type->type_num, &element);
+    // The stream has moved on, so NumPy cannot be asked instead.
+    if (result == NULL && !PyErr_Occurred()) PyErr_NoMemory();
+    return result;
+}
+
+// Try to serve a `Generator.integers` call. Returns NULL to decline.
+static PyObject *try_integers(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+    PyObject *bound[INT_PARAM_COUNT];
+    if (!bind_method(args, nargs, kwnames, INT_PARAMS, INT_PARAM_COUNT, bound)) HK_DECLINE(NULL);
+    if (bound[INT_LOW] == NULL) HK_DECLINE(NULL);
+    // `integers(high)` draws from [0, high).
+    hk_i128 low = 0;
+    hk_i128 high = 0;
+    if (bound[INT_HIGH] == NULL || bound[INT_HIGH] == Py_None) {
+        if (!parse_integer_bound(bound[INT_LOW], &high)) HK_DECLINE(NULL);
+    } else {
+        if (!parse_integer_bound(bound[INT_LOW], &low)) HK_DECLINE(NULL);
+        if (!parse_integer_bound(bound[INT_HIGH], &high)) HK_DECLINE(NULL);
+    }
+    hk_int_type type;
+    if (!parse_integer_dtype(bound[INT_DTYPE], &type)) HK_DECLINE(NULL);
+    PyObject *endpoint = bound[INT_ENDPOINT];
+    if (endpoint != NULL && endpoint != Py_True && endpoint != Py_False) HK_DECLINE(NULL);
+    if (endpoint != Py_True) high -= 1;
+
+    const int bits = type.type_num == NPY_BOOL ? 1 : 8 * type.width;
+    const hk_i128 lowest = type.is_signed ? -((hk_i128)1 << (bits - 1)) : 0;
+    const hk_i128 highest = ((hk_i128)1 << (type.is_signed ? bits - 1 : bits)) - 1;
+    if (low < lowest || high > highest) HK_DECLINE(NULL); // NumPy raises
+    // No value at all, which NumPy raises on, or one, which it fills in without
+    // drawing.
+    if (low >= high) HK_DECLINE(NULL);
+    const hk_int_plan plan = type.type_num == NPY_BOOL
+        ? hk_plan_bools()
+        : hk_plan_integers(type.width, (uint64_t)low, (uint64_t)(high - low));
+
+    PyObject *size = bound[INT_SIZE];
+    if (size == NULL || size == Py_None) return serve_one_integer(args[0], &plan, &type, bound[INT_DTYPE]);
+    hk_draw_target target;
+    if (PyTuple_CheckExact(size) && PyTuple_GET_SIZE(size) == 0) {
+        // `choice(a)` draws its one index with this size: a zero-dimensional array.
+        target.ndim = 0;
+        target.total = 1;
+        target.out = NULL;
+    } else if (!parse_new_target(size, INTEGERS_MIN_N, &target)) {
+        HK_DECLINE(NULL);
+    }
+    return serve_draw(args[0], &target, type.type_num, fill_integers, &plan, type.kernel);
+}
+
+// ------------------------------------------------------------ the wrappers
+
 // Vectorcall wrapper installed on Generator.standard_normal.
 static PyObject *call_standard_normal(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames) {
     PyObject *result = try_typed_draw(args, PyVectorcall_NARGS(nargsf), kwnames, STANDARD_NORMAL_MIN_N,
@@ -1719,6 +1805,14 @@ static PyObject *call_exponential(PyObject *callable, PyObject *const *args, siz
     if (result != NULL || PyErr_Occurred()) return result;
     hk_pass(HK_OP_EXPONENTIAL);
     return random_slots[HK_RAND_SLOT_EXPONENTIAL].orig_vcall(callable, args, nargsf, kwnames);
+}
+
+// Vectorcall wrapper installed on Generator.integers.
+static PyObject *call_integers(PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames) {
+    PyObject *result = try_integers(args, PyVectorcall_NARGS(nargsf), kwnames);
+    if (result != NULL || PyErr_Occurred()) return result;
+    hk_pass(HK_OP_INTEGERS);
+    return random_slots[HK_RAND_SLOT_INTEGERS].orig_vcall(callable, args, nargsf, kwnames);
 }
 
 // ------------------------------------------------------------ apply and remove
@@ -1841,7 +1935,7 @@ static int verify_pcg64_layout(PyObject *pcg_cls) {
     return ok ? 0 : -1;
 }
 
-// Intern attribute names, cache NumPy types, build the table pairs, and verify
+// Intern attribute names, cache NumPy types, build the loops' tables, and verify
 // PCG64 layout once.
 static int prepare_random(void) {
     if (random_prepared) return 0;
@@ -1879,6 +1973,7 @@ static int prepare_random(void) {
     }
 
     prepare_zig_pairs();
+    hk_prepare_integers();
     Py_XSETREF(generator_type, (PyTypeObject *)gen_cls);
     Py_XSETREF(pcg64_type, (PyTypeObject *)pcg_cls);
     random_prepared = true;
@@ -1933,5 +2028,6 @@ hk_hook hk_random_hooks[] = {
     {"random.uniform", random_apply, random_remove, HK_RAND_SLOT_UNIFORM, false},
     {"random.standard_exponential", random_apply, random_remove, HK_RAND_SLOT_STANDARD_EXPONENTIAL, false},
     {"random.exponential", random_apply, random_remove, HK_RAND_SLOT_EXPONENTIAL, false},
+    {"random.integers", random_apply, random_remove, HK_RAND_SLOT_INTEGERS, false},
     {NULL, NULL, NULL, 0, false},
 };

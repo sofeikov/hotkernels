@@ -274,6 +274,10 @@ PROBE_EXPONENTIAL_SCALE = 2.718281828459045
 # which one draw in 2,200 reaches, on both element types.
 PROBE_EXPONENTIAL_SEED = 591
 PROBE_EXPONENTIAL_N = 2048
+# Odd sizes of the `integers` probe, so that its draws leave and find a cached
+# half word.
+PROBE_INTEGERS_N = 1025
+PROBE_INTEGERS_SHAPE = (15, 17)
 
 # Element count of a probe array. Large enough for every size threshold in
 # the binding, small enough that install() stays fast.
@@ -2929,8 +2933,9 @@ def _random_random_f32() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray
     """Probe `random.random` on float32 from both `has_uint32` states.
 
     The odd draw leaves half a word cached, so the draw into `out=` starts from
-    `has_uint32 == 1`. The trailing draws are below RANDOM_MIN_N or not hooked,
-    so NumPy serves them and any drift in the cached half word fails the probe.
+    `has_uint32 == 1`. The trailing draws are below RANDOM_MIN_N or of `integers`,
+    which is hooked after this one, so NumPy serves them and any drift in the
+    cached half word fails the probe.
 
     Returns:
         2D draw, odd 1D draw, `out=` buffer drawn from a cached half word,
@@ -2964,8 +2969,9 @@ def _random_standard_exponential(dtype: type) -> tuple[np.ndarray, np.ndarray, n
     """Probe `random.standard_exponential` with wedge and tail rejections.
 
     The odd draw follows a single `uint32`, so on float32 it starts from a cached
-    half word. The trailing draws are below STANDARD_EXPONENTIAL_MIN_N or not
-    hooked, so NumPy serves them and any drift in the state fails the probe.
+    half word. The trailing draws are below STANDARD_EXPONENTIAL_MIN_N or of
+    `integers`, which is hooked after this one, so NumPy serves them and any drift
+    in the state fails the probe.
 
     Args:
         dtype: `np.float64` or `np.float32`.
@@ -2997,6 +3003,57 @@ def _random_exponential() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarra
     c = rng.exponential(0.0, size=PROBE_RANDOM_N)
     tail = rng.exponential(2.0, size=PROBE_RANDOM_TAIL)
     return a, b, c, tail
+
+
+def _random_integers(dtype: type) -> tuple[object, ...]:
+    """Probe `random.integers` on one integer type with each way it reads the stream.
+
+    A range of `2**(b - 1) + 1` values rejects nearly half of the units of `b`
+    bits, which is the most any range can. The whole range of the type rejects
+    none. The trailing draws are below the other methods' thresholds, so NumPy
+    serves them and any drift in the state fails the probe.
+
+    Args:
+        dtype: NumPy integer type to draw.
+
+    Returns:
+        Draws from a small range, a range with many rejections and the whole
+        range, on 64-bit types a second one with many rejections, which comes
+        from 32-bit units, then a scalar, and trailing float32 and float64 draws.
+    """
+    rng = np.random.default_rng(PROBE_RANDOM_SEED + 6)
+    info = np.iinfo(dtype)
+    low = int(info.min)
+    draws = [
+        rng.integers(0, 10, size=PROBE_INTEGERS_N, dtype=dtype),
+        rng.integers(low, low + 2 ** (info.bits - 1) + 1, size=PROBE_INTEGERS_N, dtype=dtype),
+        rng.integers(low, int(info.max), size=PROBE_INTEGERS_SHAPE, dtype=dtype, endpoint=True),
+    ]
+    if info.bits == 64:
+        draws.append(rng.integers(low, low + 2**31 + 1, size=PROBE_INTEGERS_N, dtype=dtype))
+    draws.append(rng.integers(100, dtype=dtype))
+    return (*draws, rng.standard_normal(PROBE_RANDOM_TAIL, dtype=np.float32), rng.random(PROBE_RANDOM_TAIL))
+
+
+def _random_integers_bool() -> tuple[object, ...]:
+    """Probe `random.integers` on `bool`, from both `has_uint32` states.
+
+    Returns:
+        2D draw, which leaves half a word cached, 1D draw, scalar, and trailing
+        NumPy draws on float32 and float64.
+    """
+    rng = np.random.default_rng(PROBE_RANDOM_SEED + 7)
+    a = rng.integers(0, 2, size=PROBE_INTEGERS_SHAPE, dtype=np.bool_)
+    b = rng.integers(0, 1, size=PROBE_INTEGERS_N, dtype=bool, endpoint=True)
+    c = rng.integers(2, dtype=np.bool_)
+    return a, b, c, rng.standard_normal(PROBE_RANDOM_TAIL, dtype=np.float32), rng.random(PROBE_RANDOM_TAIL)
+
+
+# The integer types `rng.integers` draws, by the name of their kernel.
+INTEGERS_KERNELS: tuple[tuple[str, type], ...] = (
+    ("integers_i64", np.int64), ("integers_i32", np.int32), ("integers_i16", np.int16), ("integers_i8", np.int8),
+    ("integers_u64", np.uint64), ("integers_u32", np.uint32), ("integers_u16", np.uint16), ("integers_u8", np.uint8),
+)
 
 
 # Every hook, in the order install() applies them: the deepest first.
@@ -3469,6 +3526,11 @@ HOOKS: tuple[Hook, ...] = (
         Probe("standard_exponential_f32", partial(_random_standard_exponential, np.float32)),
     )),
     Hook("random.exponential", FUNCTION, (Probe("exponential_f64", _random_exponential),)),
+    # After the others, whose probes check their state with draws of `integers`.
+    Hook("random.integers", FUNCTION, (
+        *(Probe(kernel, partial(_random_integers, dtype)) for kernel, dtype in INTEGERS_KERNELS),
+        Probe("integers_bool", _random_integers_bool),
+    )),
     # The ufunc lane, last: the inner-loop hooks above can change which loop
     # NumPy hands it.
     Hook("ufunc.call", UFUNC, (
@@ -3872,4 +3934,6 @@ KERNELS: tuple[KernelInfo, ...] = (
                ("random.standard_exponential",), builtin=True),
     KernelInfo("exponential_f64", "rng.exponential", "float64", "exponential",
                ("random.exponential",), builtin=True),
+    *(KernelInfo(kernel, "rng.integers", np.dtype(dtype).name, "integers", ("random.integers",), builtin=True)
+      for kernel, dtype in (*INTEGERS_KERNELS, ("integers_bool", np.bool_))),
 )
