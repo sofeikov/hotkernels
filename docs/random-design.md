@@ -592,11 +592,11 @@ The order is always the same:
 4. Run the pool, which has a lock of its own.
 5. Write the state, take the interpreter lock again, and release the generator's lock.
 
-The pool's threads never need the interpreter lock or a generator's lock. So whoever has the pool always finishes, and a thread that waits for it cannot block the one it waits for. Two Python threads that share a `Generator` take turns, as with NumPy.
+The pool's threads never need the interpreter lock or a generator's lock. So whoever has the pool always finishes. Two Python threads that share a `Generator` take turns, as with NumPy.
 
 ### Python threads that draw at the same time
 
-NumPy's guide for drawing in parallel gives each Python thread a `Generator` of its own. The calls do not hold the interpreter lock, so eight Python threads draw on eight cores. The pool runs one call at a time. If each of those calls waited for it, the eight threads would take turns.
+NumPy's guide to filling an array from several threads gives each Python thread a `Generator` of its own [[9]](#ref-9). The calls do not hold the interpreter lock, so eight Python threads draw on eight cores. The pool runs one call at a time. If each of those calls waited for it, the eight threads would take turns.
 
 So a draw never waits for the pool. **If another call has the pool, the calling thread fills the draw alone**, as with `threads=1`. For this the pool has `try_dispatch_nogil`, which returns at once when it is busy.
 
@@ -689,3 +689,6 @@ The multiplication with rejection that NumPy uses for bounded integers, and why 
 
 <a id="ref-8"></a>8. F. B. Brown (1994). Random number generation with arbitrary strides. *Transactions of the American Nuclear Society*, 71, 202–203. <https://www.osti.gov/biblio/89100>.
 The jump of a linear congruential generator over any number of steps by repeated squaring, which NumPy's `PCG64.advance` and the split of one draw over threads both use.
+
+<a id="ref-9"></a>9. NumPy developers (2026). *Multithreaded generation*. NumPy reference guide. <https://numpy.org/doc/stable/reference/random/multithreading.html>.
+The pattern of one generator for each Python thread, which a draw on the pool must not slow down.
