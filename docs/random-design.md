@@ -1,4 +1,4 @@
-# Vectorized `numpy.random.Generator` draws with PCG64
+# Vectorized `numpy.random` draws with PCG64 and MT19937
 
 This document records the feasibility spike and design for [issue 584](https://github.com/sofeikov/hotkernels/issues/584). In the second applications study ([applications-second-findings.md](applications-second-findings.md)), `rng.standard_normal` with PCG64 accounted for 22% (Apple M1 Pro) to 33.4% (Intel Core i5-14600KF) of `particle_filter`.
 
@@ -664,6 +664,81 @@ There are no x86-64 timings, because the native machine could not be reached. Th
 - **`integers` where nothing is rejected.** Whole element types, ranges of a power of two and `bool` could use the same split. One thread already writes `uint8` at about 10 GB/s, and such ranges are the smaller part of the calls. They stay on one thread.
 - **The Ziggurat draws.** Threads could draw blocks speculatively and join them where the streams meet. Each block would then depend on how many words the one before it used, and that is work for a design of its own.
 
+## The legacy functions: `np.random.rand` and `np.random.randn`
+
+`np.random.rand`, `np.random.randn` and the other functions of the module are methods of one global `RandomState`. It draws from the Mersenne Twister, MT19937 [[10]](#ref-10), and not from PCG64. NumPy keeps them for old programs, and there are many. [Issue 645](https://github.com/sofeikov/hotkernels/issues/645) asks if they are worth a hook. **They are: a prototype gives NumPy's bits and NumPy's `get_state()` at 3.4x the speed for both, at 4,096 elements, and 3.5x to 3.7x at 1,048,576.** The bar was 1.5x.
+
+### What NumPy computes for them
+
+**The generator.** MT19937 holds 624 words of 32 bits and a position. It hands out the words one after another, each through four shifts and xors, the *tempering*. When a word is needed and the position is 624, the *twist* first replaces all 624 words:
+
+$$
+k_i \leftarrow k_{i+397} \oplus A(\text{top bit of } k_i,\ \text{low 31 bits of } k_{i+1}), \qquad \text{indices modulo } 624
+$$
+
+**`rand`.** Two words `a` and `b` make one double, `((a >> 5) * 2^26 + (b >> 6)) / 2^53`. Both operations are exact.
+
+**`randn`.** This is the polar method of Marsaglia and Bray [[11]](#ref-11), in the function `legacy_gauss` [[12]](#ref-12):
+
+1. Draw `x1 = 2d - 1` and `x2 = 2d' - 1` from two doubles.
+2. Let `r2 = x1*x1 + x2*x2`. If `r2 >= 1` or `r2 == 0`, go back to 1. This happens for 21% of the pairs.
+3. Let `f = sqrt(-2 log(r2) / r2)`. Return `f * x2`, and keep `f * x1` for the next element.
+
+The kept value is the pair `has_gauss` and `gauss` of the `RandomState`. For example, `randn(3)` makes two pairs, returns three of the values, and leaves the fourth in `gauss` with `has_gauss = 1`. The next `randn` starts with it.
+
+On ARM64 the wheels compute `r2` as `fma(x1, x1, x2*x2)`, on x86-64 with two products and a sum. No other step is affected.
+
+### Why vector code can give the same bits
+
+- **The twist** reads 397 words ahead or 227 words back. Both are more than a vector, so four words (NEON) or eight (AVX2) can be computed together, in place.
+- **The tempering and the conversion** work on each word alone. All steps are exact, so their order does not matter.
+- **The attempts of `randn`** use four words each, whether they are accepted or not. So a rejection only closes a gap, as in [`integers`](#a-rejection-only-closes-a-gap): a whole block is converted, and the accepted attempts are moved to the front without a branch.
+- **`log` must be the C library's own.** NumPy calls `log` for each pair, and its last bit depends on the library. The loop calls the same function, one value at a time. The division and the square root are correctly rounded everywhere, so they are done in vectors.
+
+`log` takes 4.0 ns per call on the M1 Pro, for two elements. That is about half of the time of `randn` and the limit to its gain. A vector `log` that is allowed another last bit, under `install(inexact=True)`, would save little: `log_inexact_f64` is 1.54x as fast as the library's ([kernel-findings.md](kernel-findings.md)), so `randn` would gain 1.2x more. It would also give a seeded program other numbers, which is what people keep `np.random.seed` for. **There is no inexact form.**
+
+### The state after the call, for MT19937
+
+`get_state()` returns the 624 words, the position, `has_gauss` and `gauss`. All must be NumPy's:
+
+- **The twist is lazy.** After a draw that uses the last word of a block, the position is 624 and the words are still the old ones. The twist comes with the next word that is needed.
+- **The position can be odd.** `RandomState(seed)` starts at 624, but `RandomState()` without a seed, and so the global one, starts at 623. Then one double in each block takes its first word before the twist and its second after it. An attempt of `randn` can be split in the same way.
+- **The last block of `randn`** stops at the attempt that gives the last element.
+- **`gauss` after an even number of elements is 0.0.** NumPy stores the second value of each pair there and clears it when it returns it. `set_state` can make a state with `has_gauss = 0` and another `gauss`, and the first pair must overwrite it.
+- **`has_gauss` can be a number other than 0 and 1**, through `set_state`. NumPy tests it for nonzero.
+
+### Which methods to hook
+
+`rand` and `random` call `self.random_sample(size=...)`, and `randn` calls `self.standard_normal(size=...)`. NumPy makes these calls through the same method objects that Python code sees. So two hooks serve every spelling:
+
+| Hook | Serves |
+|---|---|
+| `random.legacy_random_sample`, on `RandomState.random_sample` | `np.random.rand`, `random`, `random_sample`, `ranf` and `sample`, the same methods of any `RandomState`, and `np.random.choice(a, size, p=p)`, which draws with it |
+| `random.legacy_standard_normal`, on `RandomState.standard_normal` | `np.random.randn` and `standard_normal`, and the same methods of any `RandomState` |
+
+The kernels are `legacy_random_sample_f64` and `legacy_standard_normal_f64`. `np.random.normal` and `np.random.uniform` call NumPy's C code directly and reach neither hook.
+
+### Reading a `RandomState` safely
+
+PCG64's state is reached through the capsule that every bit generator offers. `has_gauss` and `gauss` have no such interface. `get_state()` copies all 624 words into a new array, which costs more than a short draw. So the hook reads them from the object itself, in the order in which `mtrand.pyx` declares its fields [[13]](#ref-13):
+
+```
+vtable | _bit_generator | _bitgen (5 pointers, a copy of the capsule's) | _aug_state: pointer to _bitgen, has_gauss, gauss
+```
+
+**The layout is tested before a hook is applied,** on a `RandomState` made for the purpose. The object must be large enough for the fields. `_bit_generator` must be the object that the attribute of that name returns, and the pointer in `_aug_state` must point to `_bitgen`. Values given to `set_state` must be found at the assumed places, and a value written there must be found by `get_state`. The words and the position of the MT19937 must agree as well, and its `next_double` must agree with the loop's across a twist. If one test fails, these two hooks are not installed, and the others are.
+
+**Each call then checks** that:
+
+- the object is an exact `RandomState`, and its bit generator an exact `MT19937`
+- the functions in `_bitgen` are the ones found in the test
+- `_bitgen` and the capsule of `_bit_generator` have the same state pointer. `_bit_generator` is a public attribute that a program can replace, but NumPy goes on drawing from the copy.
+- the position is between 0 and 624. NumPy 2.4 lets `set_state` store any number.
+
+The last two are tested with the lock held, since `np.random.set_bit_generator` can change the generator while the call waits for it. The lock is the bit generator's, which is also the one NumPy takes. Because nothing is kept between two calls, `np.random.seed`, `set_state`, `set_bit_generator` and pickling work as before.
+
+**Taken:** `size` as an `int` or a non-empty tuple of them, with at least 256 elements, as for the other hooks. Everything else goes to NumPy.
+
 ## References
 
 <a id="ref-1"></a>1. Melissa E. O'Neill (2014). *PCG: A Family of Simple Fast Space-Efficient Statistically Good Algorithms for Random Number Generation*. Harvey Mudd College Technical Report HMC-CS-2014-0905. <https://www.pcg-random.org/pdf/hmc-cs-2014-0905.pdf>.
@@ -692,3 +767,15 @@ The jump of a linear congruential generator over any number of steps by repeated
 
 <a id="ref-9"></a>9. NumPy developers (2026). *Multithreaded generation*. NumPy reference guide. <https://numpy.org/doc/stable/reference/random/multithreading.html>.
 The pattern of one generator for each Python thread, which a draw on the pool must not slow down.
+
+<a id="ref-10"></a>10. Makoto Matsumoto and Takuji Nishimura (1998). Mersenne twister: a 623-dimensionally equidistributed uniform pseudo-random number generator. *ACM Transactions on Modeling and Computer Simulation*, 8(1), 3–30. <https://doi.org/10.1145/272991.272995>.
+The generator behind `RandomState`: its twist, its tempering, and why the state is 624 words.
+
+<a id="ref-11"></a>11. G. Marsaglia and T. A. Bray (1964). A Convenient Method for Generating Normal Variables. *SIAM Review*, 6(3), 260–264. <https://doi.org/10.1137/1006063>.
+The polar method, which NumPy's `legacy_gauss` uses for its pairs of normal values.
+
+<a id="ref-12"></a>12. NumPy developers (2026). `numpy/random/src/legacy/legacy-distributions.c`, NumPy 2.5.5. <https://github.com/numpy/numpy/blob/v2.5.5/numpy/random/src/legacy/legacy-distributions.c>.
+The C expressions of `legacy_gauss`, frozen since NumPy 1.16, which the loop of `randn` reproduces bit for bit. The generator itself is in `src/mt19937/` beside it.
+
+<a id="ref-13"></a>13. NumPy developers (2026). `numpy/random/mtrand.pyx`, NumPy 2.5.5. <https://github.com/numpy/numpy/blob/v2.5.5/numpy/random/mtrand.pyx>.
+The fields of `RandomState`, which methods call each other, and how a bit generator is replaced.
