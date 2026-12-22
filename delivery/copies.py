@@ -344,6 +344,8 @@ LIMITS: tuple[Limit, ...] = (
           mirrors=(Mirror(ROUTER_JS, "RANDOM_MIN_N"), Mirror(HOOKS_PY, "RANDOM_MIN_N"),
                    Mirror(CASES_PY, "RANDOM_MIN_N"), Mirror(TIMING_PY, "RANDOM_MIN_N")),
           quotes=(Quote(START_MD, "rng.random("),)),
+    Limit("HK_PAR_MIN_RANDOM", mirrors=(Mirror(CASES_PY, "RANDOM_PAR_MIN_WORDS"),),
+          quotes=(Quote(START_MD, "rng.random("), Quote(START_MD, "rng.uniform("))),
 )
 
 # What the check compares, copy by copy, as its report lists it.

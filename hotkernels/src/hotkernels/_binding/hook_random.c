@@ -25,6 +25,11 @@
 // PCG64 checks, the lock, the GIL and the count. The PCG64 core is in pcg64.h,
 // and the loops of `integers` are in random_integers.h.
 //
+// `random` and `uniform` use a fixed number of words per element, so under
+// `install(threads=N)` a draw of `HK_PAR_MIN_RANDOM` words or more is cut into
+// blocks that the threads of the shared pool fill, with the same bits and the
+// same final state for every `N`. See `draw_words`.
+//
 // `Generator.choice` has no hook: with replacement it calls `self.integers` or
 // `self.random`, through the pointers replaced here.
 //
@@ -220,7 +225,21 @@ static inline double hk_affine(double factor, double v, double offset) {
 // after `s` and return the state of the last word they used, touching neither
 // the generator nor its uint32 cache. Element `i` of a draw is word `i` (or
 // `i / 2`) of the stream whatever came before it, so any piece of a draw can be
-// filled on its own from the state jumped ahead to its first word.
+// filled on its own from the state jumped ahead to its first word, which is how
+// `draw_words` runs one draw on several threads.
+
+// `offset + factor * v`, the parameters of the affine fills.
+typedef struct {
+    double offset;
+    double factor;
+} hk_affine_params;
+
+// Fills the output of `words` words from the words after `s` and returns the
+// last state. Every fill writes HK_WORD_BYTES per word. `params` is the fill's.
+typedef hk_u128 (*hk_word_fill)(hk_u128 s, hk_u128 inc, void *out, size_t words, const void *params);
+
+// Bytes of output one word gives: a double, or two floats.
+#define HK_WORD_BYTES 8u
 
 // The double that one word gives: `u` in [0, 1), or `low + range * u`.
 static inline double hk_word_to_uniform(uint64_t word, bool affine, double low, double range) {
@@ -282,21 +301,27 @@ static inline __attribute__((always_inline)) HK_RANDOM_TARGET hk_u128 hk_fill_do
     return s;
 }
 
-// `n` doubles in [0, 1) from the `n` words after `s`; returns the last state.
-static HK_RANDOM_TARGET hk_u128 random_words_f64(hk_u128 s, hk_u128 inc, double *out, size_t n) {
-    return hk_fill_doubles(s, inc, out, n, false, 0.0, 1.0);
+// One double in [0, 1) per word. An hk_word_fill without parameters.
+static HK_RANDOM_TARGET hk_u128 random_words_f64(hk_u128 s, hk_u128 inc, void *data, size_t words,
+                                                 const void *params) {
+    (void)params;
+    return hk_fill_doubles(s, inc, (double *)data, words, false, 0.0, 1.0);
 }
 
-// `n` doubles `low + range * u` from the `n` words after `s`; returns the last
-// state.
-static HK_RANDOM_TARGET hk_u128 uniform_words_f64(hk_u128 s, hk_u128 inc, double *out, size_t n,
-                                                  double low, double range) {
-    return hk_fill_doubles(s, inc, out, n, true, low, range);
+// One double `low + range * u` per word. An hk_word_fill whose `params` is an
+// hk_affine_params.
+static HK_RANDOM_TARGET hk_u128 uniform_words_f64(hk_u128 s, hk_u128 inc, void *data, size_t words,
+                                                  const void *params) {
+    const hk_affine_params *p = (const hk_affine_params *)params;
+    return hk_fill_doubles(s, inc, (double *)data, words, true, p->offset, p->factor);
 }
 
-// `2 * words` floats in [0, 1) from the `words` words after `s`, the low half
-// of each word first; returns the last state.
-static HK_RANDOM_TARGET hk_u128 random_words_f32(hk_u128 s, hk_u128 inc, float *out, size_t words) {
+// Two floats in [0, 1) per word, its low half first. An hk_word_fill without
+// parameters.
+static HK_RANDOM_TARGET hk_u128 random_words_f32(hk_u128 s, hk_u128 inc, void *data, size_t words,
+                                                 const void *params) {
+    (void)params;
+    float *out = (float *)data;
     size_t i = 0;
     if (words >= 4) {
         const hk_u128 c4 = hk_mul128(inc, HK_PCG_MINC4);
@@ -340,14 +365,79 @@ static HK_RANDOM_TARGET hk_u128 random_words_f32(hk_u128 s, hk_u128 inc, float *
     return s;
 }
 
-// `Generator.random` on float64.
-static void random_pcg64_f64(hk_pcg64_state *st, double *out, size_t n) {
-    st->pcg_state->state = random_words_f64(st->pcg_state->state, st->pcg_state->inc, out, n);
+// Words in the blocks that threads claim: 64 KB of output, about 6 us of work,
+// against at most 0.1 us for the jump to where a block starts.
+#define HK_RANDOM_BLOCK_WORDS 8192u
+// A draw has at least this many blocks for each thread. Only draws below the
+// usual threshold, which tests make, get smaller blocks for it.
+#define HK_RANDOM_BLOCKS_PER_THREAD 4u
+
+// One draw that several threads fill. All of it but `next` is read only while
+// they run.
+typedef struct {
+    // The state before the draw, and the stream's increment.
+    hk_u128 state;
+    hk_u128 inc;
+    // The loop, and what it takes.
+    hk_word_fill fill;
+    const void *params;
+    // The output, and its length in words.
+    char *out;
+    size_t words;
+    // Words in a block, the last one excepted.
+    size_t block;
+    // The first word that no thread has claimed.
+    _Atomic size_t next;
+} hk_split_draw;
+
+// Claim and fill blocks until none is left. A thread that is held up claims
+// fewer, so the draw does not wait for a fixed share of it. An hk_pool_job_fn:
+// it runs without the GIL and must not use Python or the generator.
+static void split_draw_job(int tid, int n_threads, void *ctx) {
+    (void)tid;
+    (void)n_threads;
+    hk_split_draw *draw = (hk_split_draw *)ctx;
+    for (;;) {
+        const size_t start = atomic_fetch_add_explicit(&draw->next, draw->block, memory_order_relaxed);
+        if (start >= draw->words) return;
+        const size_t left = draw->words - start;
+        draw->fill(hk_pcg_jump(draw->state, draw->inc, start), draw->inc, draw->out + start * HK_WORD_BYTES,
+                   left < draw->block ? left : draw->block, draw->params);
+    }
 }
 
+// Run `fill` over the `words` words after `s`, on the pool's threads when there
+// are enough words, and return the last state. The caller holds the generator's
+// lock and not the GIL.
+//
+// When another caller has the pool, this thread fills the draw alone. Programs
+// give each of their Python threads a Generator of its own to draw in parallel,
+// and waiting for the pool would make those threads take turns.
+static hk_u128 draw_words(hk_u128 s, hk_u128 inc, hk_word_fill fill, void *out, size_t words, const void *params) {
+    const int threads = hk_choose_threads(words, words, HK_PAR_MIN_RANDOM, HK_PAR_CHUNK_RANDOM);
+    if (threads <= 1) return fill(s, inc, out, words, params);
+
+    const size_t most = words / ((size_t)threads * HK_RANDOM_BLOCKS_PER_THREAD);
+    hk_split_draw draw = {
+        .state = s, .inc = inc, .fill = fill, .params = params, .out = (char *)out, .words = words,
+        .block = most >= HK_RANDOM_BLOCK_WORDS ? HK_RANDOM_BLOCK_WORDS : most > 0 ? most : 1,
+    };
+    atomic_init(&draw.next, 0);
+    // The pool clears this thread's floating-point status. Put it back, with what
+    // the threads raised, which is what the loop leaves behind on one thread.
+    const unsigned int flags_before = hk_hw_flags_read();
+    unsigned int flags_raised = 0;
+    if (hk_pool->try_dispatch_nogil(threads, split_draw_job, &draw, &flags_raised) == HK_POOL_BUSY) {
+        return fill(s, inc, out, words, params);
+    }
+    hk_hw_flags_raise(flags_before | flags_raised);
+    return hk_pcg_jump(s, inc, words);
+}
+
+// A draw of one double per word: `Generator.random` on float64, and
 // `Generator.uniform`.
-static void uniform_pcg64_f64(hk_pcg64_state *st, double *out, size_t n, double low, double range) {
-    st->pcg_state->state = uniform_words_f64(st->pcg_state->state, st->pcg_state->inc, out, n, low, range);
+static void draw_doubles(hk_pcg64_state *st, hk_word_fill fill, double *out, size_t n, const void *params) {
+    st->pcg_state->state = draw_words(st->pcg_state->state, st->pcg_state->inc, fill, out, n, params);
 }
 
 // `Generator.random` on float32: the cached half of an earlier word first, then
@@ -364,7 +454,7 @@ static void random_pcg64_f32(hk_pcg64_state *st, float *out, size_t n) {
     }
     const size_t words = n / 2;
     if (words > 0) {
-        s = random_words_f32(s, inc, out, words);
+        s = draw_words(s, inc, random_words_f32, out, words, NULL);
         st->uinteger = (uint32_t)(hk_pcg_output(s) >> 32);
     }
     if (n % 2 != 0) {
@@ -1427,12 +1517,6 @@ static bool bind_method(PyObject *const *args, Py_ssize_t nargs, PyObject *kwnam
     return true;
 }
 
-// `offset + factor * v`, the parameters of the affine fills.
-typedef struct {
-    double offset;
-    double factor;
-} hk_affine_params;
-
 static void fill_standard_normal_f64(hk_pcg64_state *st, void *data, size_t n, const void *params) {
     (void)params;
     standard_normal_pcg64_f64(st->pcg_state, (double *)data, n);
@@ -1449,8 +1533,7 @@ static void fill_normal_f64(hk_pcg64_state *st, void *data, size_t n, const void
 }
 
 static void fill_random_f64(hk_pcg64_state *st, void *data, size_t n, const void *params) {
-    (void)params;
-    random_pcg64_f64(st, (double *)data, n);
+    draw_doubles(st, random_words_f64, (double *)data, n, params);
 }
 
 static void fill_random_f32(hk_pcg64_state *st, void *data, size_t n, const void *params) {
@@ -1459,8 +1542,7 @@ static void fill_random_f32(hk_pcg64_state *st, void *data, size_t n, const void
 }
 
 static void fill_uniform_f64(hk_pcg64_state *st, void *data, size_t n, const void *params) {
-    const hk_affine_params *p = (const hk_affine_params *)params;
-    uniform_pcg64_f64(st, (double *)data, n, p->offset, p->factor);
+    draw_doubles(st, uniform_words_f64, (double *)data, n, params);
 }
 
 static void fill_standard_exponential_f64(hk_pcg64_state *st, void *data, size_t n, const void *params) {

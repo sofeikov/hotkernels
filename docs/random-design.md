@@ -210,12 +210,12 @@ The high half of the last word needs no bookkeeping in the loop: PCG64's output 
 Because the number of words per element is fixed, element `i` of a draw is always word `i` of the stream (word `i // 2` for `float32`, once a cached half is used up). The loops are written as functions of a starting state and nothing else:
 
 ```c
-hk_u128 random_words_f64(hk_u128 s, hk_u128 inc, double *out, size_t n);
-hk_u128 uniform_words_f64(hk_u128 s, hk_u128 inc, double *out, size_t n, double low, double range);
-hk_u128 random_words_f32(hk_u128 s, hk_u128 inc, float *out, size_t words);
+hk_u128 random_words_f64(hk_u128 s, hk_u128 inc, void *out, size_t words, const void *params);
+hk_u128 uniform_words_f64(hk_u128 s, hk_u128 inc, void *out, size_t words, const void *params);
+hk_u128 random_words_f32(hk_u128 s, hk_u128 inc, void *out, size_t words, const void *params);
 ```
 
-Each fills from the words after `s` and returns the last state it reached, without reading or writing the generator. A draw can then be cut at any word: the piece that starts at word `k` is the same function called with the state jumped `k` steps ahead, $s_k = A_k s_0 + C_k$, which takes at most 128 squarings. The generator's own fields, `state`, `has_uint32` and `uinteger`, are written once, by the function around the loop, and depend only on the count. The normal draws cannot be cut this way: how many words an element uses depends on the words.
+`params` holds `low` and the range for `uniform`, and is empty for the other two. Each fills from the words after `s` and returns the last state it reached, without reading or writing the generator. A draw can then be cut at any word: the piece that starts at word `k` is the same function called with the state jumped `k` steps ahead, $s_k = A_k s_0 + C_k$, which takes at most 128 squarings. The generator's own fields, `state`, `has_uint32` and `uinteger`, are written once, by the function around the loop, and depend only on the count. The normal draws cannot be cut this way: how many words an element uses depends on the words.
 
 ### One path for every method
 
@@ -553,6 +553,118 @@ There are no x86-64 timings, because the native machine could not be reached.
 - **Arrays of bounds**, for the reason given for [`uniform`](#considered-and-left-out).
 - **Splitting one draw over cores by its number of elements.** It works where nothing is rejected: whole element types, ranges of a power of two, and `bool`. For other ranges the place of element `i` in the stream depends on every rejection before it.
 
+## One draw on several cores
+
+With `hotkernels.install(threads=N)`, a long `Generator.random` (`float64` and `float32`) or `Generator.uniform` runs on up to `N` threads of the shared pool ([eager-multicore-design.md](eager-multicore-design.md)). It answers [issue 644](https://github.com/sofeikov/hotkernels/issues/644): **yes, one stream can be drawn on several cores and stay NumPy's stream, and it is worth it from 262,144 words.** The elements and the state after the call do not depend on `N`.
+
+### Why these three draws can be cut
+
+They use a fixed number of words: one for a `float64`, one for two `float32`. So the place of every element in the stream is known before the draw starts. A thread that fills the words from `k` on needs only the state after `k` steps:
+
+$$
+s_k = M^k s_0 + c \sum_{j=0}^{k-1} M^j \pmod{2^{128}}
+$$
+
+For example, to draw 1,000,000 numbers in two halves, the second thread jumps from $s_0$ to $s_{500000}$ and starts there. It writes the same half a million numbers that one thread would have written.
+
+The jump takes one step for each binary digit of `k`, by repeated squaring [[8]](#ref-8). NumPy's own `PCG64.advance(k)` uses the same method. It costs up to about 0.1 µs (`hk_pcg_jump` in `pcg64.h`).
+
+The Ziggurat draws (`standard_normal`, `normal`, `standard_exponential`, `exponential`) cannot be cut this way. How many words an element uses depends on the words, so no thread knows where its elements start. The same holds for `integers` with a range that rejects.
+
+### How a draw is cut
+
+- **The unit is one word,** which is 8 bytes of output for all three draws. One function therefore serves them all, with the loop passed as a pointer.
+- **Threads claim blocks of 8,192 words** (64 KB, about 6 µs of work) from an atomic counter. Each claim jumps from $s_0$ to the start of its block. On a busy machine, or on slow and fast cores together, a thread that is held up then takes fewer blocks, and the others do not wait for a fixed share of it. The jump is under 2% of a block.
+- **Threads are used from 262,144 words** (`HK_PAR_MIN_RANDOM`), with at least 65,536 words for each. That is 262,144 elements of `float64` and 524,288 of `float32`. Four threads start at that size, and eight from 524,288 words. Below it the call takes the one-thread loop, after one comparison.
+- **Workers read only a copy of the state and the increment.** The calling thread writes the generator's fields once, after all blocks are done. The last state is one more jump, by the whole count.
+- **The floating-point status** is what one thread leaves. `uniform` raises underflow for a range such as `(1e-310, 3e-310)`. The threads' flags are joined with those the calling thread had before.
+
+On `float32`, only the whole words are cut. The calling thread uses a cached half word first, and draws the odd element at the end after the pool has finished, so `has_uint32` and `uinteger` are handled by the same code as with one thread. The words that are left decide about threads: with a half word cached, a draw of exactly 524,288 elements needs one word fewer than the minimum and stays on one thread.
+
+`draw_words` in `hook_random.c` does all of this, for any fill that uses a fixed number of words.
+
+### Locks
+
+The order is always the same:
+
+1. Make the output, with the interpreter lock held.
+2. Take `bit_generator.lock`. It gives up the interpreter lock while it waits.
+3. Release the interpreter lock.
+4. Run the pool, which has a lock of its own.
+5. Write the state, take the interpreter lock again, and release the generator's lock.
+
+The pool's threads never need the interpreter lock or a generator's lock. So whoever has the pool always finishes. Two Python threads that share a `Generator` take turns, as with NumPy.
+
+### Python threads that draw at the same time
+
+NumPy's guide to filling an array from several threads gives each Python thread a `Generator` of its own [[9]](#ref-9). The calls do not hold the interpreter lock, so eight Python threads draw on eight cores. The pool runs one call at a time. If each of those calls waited for it, the eight threads would take turns.
+
+So a draw never waits for the pool. **If another call has the pool, the calling thread fills the draw alone**, as with `threads=1`. For this the pool has `try_dispatch_nogil`, which returns at once when it is busy.
+
+In nanoseconds per element, for draws of 1,048,576 `float64` elements into arrays that are used again, over all Python threads together (Apple M1 Pro, best of 12):
+
+| Python threads | NumPy | `threads=1` | `threads=4`, waiting for the pool | `threads=4` |
+|---:|---:|---:|---:|---:|
+| 1 | 4.36 | 0.79 | 0.87 | **0.21** |
+| 2 | 2.24 | 0.41 | 0.47 | **0.20** |
+| 4 | 1.14 | 0.21 | 0.72 | **0.19** |
+| 8 | 0.78 | 0.22 | 0.91 | **0.18** |
+
+The column of the waiting form was measured before the change, at a load average of 24. There one Python thread gained nothing from four cores, so its first two rows say little. The other columns are from a run at 10. With four and eight Python threads in that earlier run, `threads=1` took 0.29 and 0.20 ns, so waiting made the draws 2.5 and 4.5 times slower.
+
+### Results with several threads
+
+An Apple M1 Pro (8 performance and 2 efficiency cores, Python 3.13.12, NumPy 2.5.5), at a load average of 11. NumPy and each thread count are timed in turn in one process. Before each call another draw runs on the calling thread alone, so the workers are asleep when it starts, as in a program that draws now and then. Milliseconds, best of 6 to 150 calls, with the median in brackets:
+
+| Call | Elements | NumPy | 1 thread | 2 threads | 4 threads | 8 threads | 4 threads against 1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `rng.random(n)` | 131,072 | 0.566 (0.58) | 0.104 (0.11) | 0.104 (0.11) | 0.104 (0.11) | 0.104 (0.11) | not split |
+| `rng.random(n)` | 262,144 | 1.12 (1.17) | 0.205 (0.21) | 0.118 (0.13) | 0.068 (0.08) | 0.068 (0.08) | **3.03x** |
+| `rng.random(n)` | 1,048,576 | 4.48 (4.67) | 0.820 (0.86) | 0.445 (0.47) | 0.243 (0.26) | 0.226 (0.25) | **3.37x** |
+| `rng.random(n)` | 4,194,304 | 18.2 (18.8) | 3.35 (3.47) | 1.75 (1.80) | 0.904 (1.11) | 0.828 (1.05) | **3.70x** |
+| `rng.random(n)` | 16,777,216 | 74.6 (75.3) | 13.6 (14.0) | 7.00 (7.21) | 3.63 (4.37) | 2.99 (4.15) | **3.75x** |
+| `rng.uniform(-1.5, 2.5, n)` | 262,144 | 1.14 (1.19) | 0.200 (0.21) | 0.124 (0.14) | 0.071 (0.10) | 0.082 (0.09) | **2.83x** |
+| `rng.uniform(-1.5, 2.5, n)` | 1,048,576 | 4.54 (4.61) | 0.798 (0.81) | 0.438 (0.46) | 0.238 (0.26) | 0.196 (0.24) | **3.36x** |
+| `rng.uniform(-1.5, 2.5, n)` | 16,777,216 | 74.6 (75.3) | 13.1 (13.3) | 6.79 (7.01) | 3.44 (3.54) | 2.60 (3.16) | **3.81x** |
+| `rng.random(n, dtype=float32)` | 262,144 | 0.576 (0.59) | 0.103 (0.11) | 0.103 (0.11) | 0.103 (0.11) | 0.103 (0.11) | not split |
+| `rng.random(n, dtype=float32)` | 524,288 | 1.15 (1.19) | 0.205 (0.21) | 0.123 (0.14) | 0.076 (0.10) | 0.080 (0.10) | **2.72x** |
+| `rng.random(n, dtype=float32)` | 1,048,576 | 2.28 (2.37) | 0.408 (0.43) | 0.232 (0.25) | 0.133 (0.16) | 0.125 (0.16) | **3.06x** |
+| `rng.random(n, dtype=float32)` | 16,777,216 | 37.5 (37.9) | 6.59 (6.84) | 3.52 (3.62) | 1.88 (2.23) | 1.64 (1.83) | **3.51x** |
+
+On four threads, `rng.random(1_048_576)` is 18 times as fast as NumPy. One thread is 5.5 times as fast.
+
+- **The gain flattens after four threads.** Four take 0.21 to 0.23 ns per `float64` from 1,048,576 elements, and eight 0.16 to 0.22 ns, which is 37 to 52 GB/s of output. One thread writes 10 GB/s. That is far from what the memory takes, since the 128-bit multiplications are its limit.
+- **Memory that is new is slower.** macOS clears each page at its first use. For 4,194,304 elements in pages never used before, NumPy took 20.9 ms, one thread 5.53 ms, four 2.45 ms and eight 1.99 ms: four threads gain 2.3x there, not 3.7x. A program that keeps its arrays pays this. One that frees them gets the same pages again.
+- **`uv run delivery time`** with `HOTKERNELS_THREADS=4` gives, at 1,048,576 elements, 12.8x over NumPy for `random` on `float64` and on `float32`, and 13.0x for `uniform`, at load averages of 11.7 and 10.9. With one thread it gives 5.5x, 5.6x and 5.6x. Its draws come one after another, with the threads still awake. At 4,096 elements the setting makes no difference.
+
+**Why 262,144 words.** The draws below were cut from 16,384 words up, by a test setting. Microseconds for `rng.random(out=x)` on `float64`, best of 400 with the median in brackets, workers asleep:
+
+| Elements | 1 thread | 2 threads | 4 threads | 8 threads |
+|---:|---:|---:|---:|---:|
+| 16,384 | 13.2 (13.8) | 10.3 (18.1) | 10.2 (31.4) | 10.6 (31.5) |
+| 32,768 | 27.0 (27.4) | 24.9 (53.1) | 20.8 (60.2) | 36.0 (70.5) |
+| 65,536 | 52.2 (55.0) | 32.6 (55.9) | 31.7 (62.1) | 34.3 (67.9) |
+| 131,072 | 104 (108) | 61.2 (86.7) | 52.7 (84.2) | 50.3 (81.5) |
+| 262,144 | 207 (217) | 118 (139) | 72.1 (117) | 70.2 (108) |
+
+Waking the workers costs tens of microseconds in the median call. So the best call gains early, but the median one loses up to 65,536 elements. At 131,072 it gains 1.2x to 1.3x, for up to eight cores of work. At 262,144 it gains 1.6x to 2.0x, and that is the first size where the gain is worth the cores.
+
+There are no x86-64 timings, because the native machine could not be reached. The minimum and the block size rest on ARM64.
+
+### How the split was checked
+
+- **Through NumPy.** `tests/test_eager_parallel.py` compares elements, memory layout and state with NumPy at 1, 2, 3, 4 and 8 threads: 22 sizes in a chain, for both element types of `random` and for `uniform`, new arrays and `out=` in both orders, with and without a cached half word. The minimum is lowered for this, so that small draws are cut too. Another test uses the real minimum, with sizes around it and 3,000,001 words. A third starts a new process and checks that the workers start at 262,144 words and not one below, and never for the draws that cannot be cut.
+- **Several Python threads.** Six threads share one `Generator` and have one each, with `np.tanh` on the pool in between. Every draw from the shared one is an unbroken piece of the stream, and no piece is missing. A longer run had eight threads, a thread that changed the thread count all the time, and 689 forks: 231,000 rounds, without a wrong draw or a hang.
+- **`delivery check --threads 4`** makes its comparisons with the pool on. Its cases for `random` and `uniform` have draws on both sides of the minimum.
+- **As C functions.** The split was compiled with the pool's own source, without Python, and compared with one thread on 38 million elements at 2 to 8 threads, and with six callers at once. ThreadSanitizer, AddressSanitizer and UndefinedBehaviorSanitizer find nothing.
+
+### Considered and left out of the split
+
+- **A fixed share for each thread.** It needs one jump for each thread and not one for each block, but the slowest thread then decides when the draw ends. On four threads of a quiet machine it is as fast as blocks. On eight, some of which land on slow cores or share one with another program, it takes 0.18 ns per element at 4,194,304 elements against 0.12 ns.
+- **Other block sizes.** On four and eight threads, 4,096, 16,384 and 32,768 words gave times within about 10% of 8,192, in either direction. With 65,536 words a block is a fixed share again at the smallest size, and is slower on eight threads.
+- **`integers` where nothing is rejected.** Whole element types, ranges of a power of two and `bool` could use the same split. One thread already writes `uint8` at about 10 GB/s, and such ranges are the smaller part of the calls. They stay on one thread.
+- **The Ziggurat draws.** Threads could draw blocks speculatively and join them where the streams meet. Each block would then depend on how many words the one before it used, and that is work for a design of its own.
+
 ## References
 
 <a id="ref-1"></a>1. Melissa E. O'Neill (2014). *PCG: A Family of Simple Fast Space-Efficient Statistically Good Algorithms for Random Number Generation*. Harvey Mudd College Technical Report HMC-CS-2014-0905. <https://www.pcg-random.org/pdf/hmc-cs-2014-0905.pdf>.
@@ -575,3 +687,9 @@ The C expressions of `random_uniform` and `next_float`, and the bounded integers
 
 <a id="ref-7"></a>7. Daniel Lemire (2019). Fast Random Integer Generation in an Interval. *ACM Transactions on Modeling and Computer Simulation*, 29(1), 1–12. <https://doi.org/10.1145/3230636>.
 The multiplication with rejection that NumPy uses for bounded integers, and why its result has no bias.
+
+<a id="ref-8"></a>8. F. B. Brown (1994). Random number generation with arbitrary strides. *Transactions of the American Nuclear Society*, 71, 202–203. <https://www.osti.gov/biblio/89100>.
+The jump of a linear congruential generator over any number of steps by repeated squaring, which NumPy's `PCG64.advance` and the split of one draw over threads both use.
+
+<a id="ref-9"></a>9. NumPy developers (2026). *Multithreaded generation*. NumPy reference guide. <https://numpy.org/doc/stable/reference/random/multithreading.html>.
+The pattern of one generator for each Python thread, which a draw on the pool must not slow down.

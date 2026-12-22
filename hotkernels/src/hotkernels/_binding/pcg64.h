@@ -79,6 +79,23 @@ static inline uint64_t hk_pcg_next_u64(hk_u128 *s, hk_u128 inc) {
     return hk_pcg_output(ns);
 }
 
+// The state `steps` steps after `s`, by repeated squaring: `mult` and `plus` are
+// one jump by 2^k steps, `all_mult` and `all_plus` the jump by the binary digits
+// of `steps` seen so far. The method of `PCG64.advance`.
+static inline hk_u128 hk_pcg_jump(hk_u128 s, hk_u128 inc, uint64_t steps) {
+    hk_u128 mult = HK_PCG_MULT, plus = inc;
+    hk_u128 all_mult = 1, all_plus = 0;
+    for (; steps != 0; steps >>= 1) {
+        if (steps & 1) {
+            all_mult = hk_mul128(all_mult, mult);
+            all_plus = hk_mul128(all_plus, mult) + plus;
+        }
+        plus = hk_mul128(mult + 1, plus);
+        mult = hk_mul128(mult, mult);
+    }
+    return hk_mul128(all_mult, s) + all_plus;
+}
+
 // Draw one uint32 from PCG64, matching NumPy's `next_uint32` cache protocol.
 // When returning the cached high half, `u32_cache` is intentionally left
 // unchanged because NumPy exposes it in `.state` even when `has_uint32 == 0`.

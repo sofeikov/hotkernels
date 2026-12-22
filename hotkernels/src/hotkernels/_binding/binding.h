@@ -782,6 +782,9 @@ extern _Atomic npy_intp hk_parallel_threshold_override;
 #define HK_PAR_CHUNK_SEARCH 8192u
 #define HK_PAR_MIN_INTERP 32768u
 #define HK_PAR_CHUNK_INTERP 8192u
+// Random draws count PCG64 words: one float64 or two float32 each.
+#define HK_PAR_MIN_RANDOM 262144u
+#define HK_PAR_CHUNK_RANDOM 65536u
 
 // Return the configured thread count (relaxed load; 1 on default single-threaded runs).
 static inline int hk_threads_configured(void) {

@@ -16,7 +16,9 @@
 /* Spin iterations before a worker or the main thread parks on its condition variable. */
 #define HK_POOL_SPIN_ITERS 4000
 /* ABI version of hk_pool_api. */
-#define HK_POOL_API_VERSION 1
+#define HK_POOL_API_VERSION 2
+/* What `try_dispatch_nogil` returns when it ran nothing. */
+#define HK_POOL_BUSY 1
 /* Fully qualified capsule name passed to PyCapsule_Import(). */
 #define HK_POOL_CAPSULE_NAME "hotkernels._pool._C_API"
 
@@ -34,6 +36,9 @@ typedef struct {
     int (*dispatch_nogil)(int n_threads, hk_pool_job_fn fn, void *ctx, unsigned int *out_hw);
     /* Record an error for the currently executing job. Safe to call from workers. */
     void (*set_error)(void);
+    /* As `dispatch_nogil`, but when another caller has the pool it returns
+     * HK_POOL_BUSY at once, without running `fn`, instead of waiting for it. */
+    int (*try_dispatch_nogil)(int n_threads, hk_pool_job_fn fn, void *ctx, unsigned int *out_hw);
 } hk_pool_api;
 
 /* Pause hint used in spin-wait loops. */
